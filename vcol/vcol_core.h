@@ -121,7 +121,11 @@ uint64_t vcol_tuner_recommend_rows(
     uint64_t max_rows
 );
 
-/* === VCL5 Mmap Reader Lifecycle === */
+/* CRC32 (IEEE 802.3, as zlib) and strict RFC 3629 UTF-8 validation, shared with the C reader */
+uint32_t vcol_crc32(const uint8_t *data, uint64_t len);
+int vcol_valid_utf8(const uint8_t *s, uint64_t n);
+
+/* === VCL7 Mmap Reader Lifecycle === */
 VcolMmapReader* vcol_open(const char *filepath, int *out_err);
 /* Opens the VCL7 file that occupies [offset, offset+length) of `filepath` (a row group of a
  * VCL8 container). offset must be 8-aligned. length == 0 means "to the end of the file". */

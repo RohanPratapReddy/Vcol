@@ -224,3 +224,5 @@ __marimo__/
 
 # DMP
 .dmp/
+# C CLI build output
+vcol/vcol

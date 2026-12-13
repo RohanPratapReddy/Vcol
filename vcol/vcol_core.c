@@ -66,6 +66,7 @@ static void crc32_init_table(void) {
     }
 }
 
+uint32_t vcol_crc32(const uint8_t *data, uint64_t len);
 static uint32_t crc32_simple(const uint8_t *data, uint64_t len) {
     pthread_once(&g_crc_once, crc32_init_table);
     uint32_t crc = 0xFFFFFFFFU;
@@ -227,6 +228,7 @@ static const VcolSection* find_sec(const VcolSection *s, uint32_t n, uint32_t ki
 }
 
 /* Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing above U+10FFFF. */
+int vcol_valid_utf8(const uint8_t *s, uint64_t n);
 static int valid_utf8(const uint8_t *s, uint64_t n) {
     uint64_t i = 0;
     while (i < n) {
@@ -392,6 +394,9 @@ static int validate_header(const uint8_t *h, uint64_t hl, uint64_t data_len) {
         if (read_u32_le(h + ref->off + i * 4) >= chk->count) return 0;
     return 1;
 }
+
+uint32_t vcol_crc32(const uint8_t *data, uint64_t len) { return crc32_simple(data, len); }
+int vcol_valid_utf8(const uint8_t *s, uint64_t n) { return valid_utf8(s, n); }
 
 /* =====================================================================
  * 1. VCL7 Memory-Mapped Reader (Zero-RCE, Strict Bounds Checking, Zero Leaks)

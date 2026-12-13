@@ -198,7 +198,7 @@ Time zones: timezone-aware datetimes are stored as UTC instants with `tz_aware` 
 | 1 | zstd | Standard zstd frame |
 | 2 | zlib | Standard zlib stream |
 | 16 | bss | Byte-stream splitting of fixed-width values, applied before the file codec |
-| 17 | nibble | Two 4-bit values per byte, low nibble first |
+| 17 | nibble | Two 4-bit values per byte, **high nibble first** (element 0 in bits 7-4); an odd count leaves the last low nibble zero |
 | 18 | text_zstd_dict | Text column compressed with zstd and an embedded dictionary (§6.1) |
 
 Code 19 and above are reserved. The Python `AdaptiveTextCodec` (Huffman plus LZMA) is not part of VCL7.
@@ -280,3 +280,9 @@ Rules: offsets are 8-aligned, ascending, non-overlapping and lie before the foot
 11. The C validator mirrors the Python one: UTF-8 names, column ownership, row-count and validity-size consistency, MSB directory order, transform and row-permutation records. A randomized test checks that C never accepts a header Python rejects.
 12. The writer chooses between two layouts of the same format: grouped (rows ordered by chunk path, needs a row permutation) and flat (input order, one chunk, no permutation). Both are ordinary VCL7 files; `auto` keeps the smaller one.
 13. Files written by the first VCL7 build stay readable: the old transform `param` (21 for `int_delta`, else 0) is the same value as the new bit field with `orig_ltype = 0` and `tz_aware = 0`.
+
+## C reader and CLI
+
+`vcol_read.c` / `vcol_cli.c` decode VCL7 files and VCL8 containers without Python (`make vcol`; needs zlib, and libzstd.so.1 at run time for zstd/text columns).
+`vcol inspect|verify|dump`; dump emits CSV or JSONL in original input order, with `--columns`, `--where col=value` (equality, `null` matches nulls), `--limit`, `--row-id`.
+Allocation is capped by `--max-column-bytes` (default 1 GiB). Parquet-fallback files are rejected. Floats print as the shortest string that round-trips; datetimes as `YYYY-MM-DDTHH:MM:SS.ffffff` (`Z` when tz-aware).
