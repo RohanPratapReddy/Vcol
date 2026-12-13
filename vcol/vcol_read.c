@@ -16,6 +16,13 @@
 #include <string.h>
 #include <zlib.h>
 
+/* Fuzz builds (-DVCOL_FUZZ_SKIP_CRC) skip checksum comparison so mutated bytes reach the decoders. Never for release. */
+#ifdef VCOL_FUZZ_SKIP_CRC
+#define CRC_BAD(buf, len, exp) (((void)(buf), (void)(len), (void)(exp), 0))
+#else
+#define CRC_BAD(buf, len, exp) (vcol_crc32((buf), (len)) != (exp))
+#endif
+
 /* ------------------------------------------------------------------ small helpers */
 
 static void errf(char *err, size_t n, const char *fmt, ...) {
@@ -532,7 +539,7 @@ int vcolf_verify(const VcolFile *f, char *err, size_t errlen) {
     for (uint32_t i = 0; i < f->n_cols; ++i) {
         const ColRec *c = &f->cols[i];
         const uint8_t *b = blob_ptr(f, c->boff, c->blen);
-        if (!b || vcol_crc32(b, c->blen) != c->crc) {
+        if (!b || CRC_BAD(b, c->blen, c->crc)) {
             errf(err, errlen, "CRC mismatch in column %u (%.*s)", i, (int)c->name_len, (const char *)c->name);
             return -1;
         }
@@ -540,7 +547,7 @@ int vcolf_verify(const VcolFile *f, char *err, size_t errlen) {
     for (uint32_t i = 0; i < f->n_chunks; ++i) {
         const ChunkRec *c = &f->chunks[i];
         const uint8_t *b = blob_ptr(f, c->boff, c->blen);
-        if (!b || vcol_crc32(b, c->blen) != c->crc) {
+        if (!b || CRC_BAD(b, c->blen, c->crc)) {
             errf(err, errlen, "CRC mismatch in chunk %u", i);
             return -1;
         }
@@ -587,7 +594,7 @@ static int load_col(VcolFile *f, uint32_t gid, char *err, size_t errlen) {
     const ColRec *c = &f->cols[gid];
     const uint8_t *blob = blob_ptr(f, c->boff, c->blen);
     if (!blob) { errf(err, errlen, "column %u: blob out of bounds", gid); return -1; }
-    if (vcol_crc32(blob, c->blen) != c->crc) {
+    if (CRC_BAD(blob, c->blen, c->crc)) {
         errf(err, errlen, "CRC mismatch in column %u (%.*s)", gid, (int)c->name_len, (const char *)c->name);
         return -1;
     }
@@ -667,6 +674,11 @@ static int build_ids(VcolFile *f, char *err, size_t errlen) {
     if (f->ids_done) return 0;
     uint32_t nl = f->n_linked;
     if (nl == 0) { f->ids_done = 1; return 0; }
+    if (f->ids) {                       /* a previous attempt failed part-way: release it before retrying */
+        for (uint32_t k = 0; k < nl; ++k) free(f->ids[k]);
+        free(f->ids); f->ids = NULL;
+    }
+    free(f->max_id); f->max_id = NULL;
     f->ids = (uint32_t **)xcalloc(nl, sizeof(uint32_t *));
     f->max_id = (uint32_t *)xcalloc(nl, sizeof(uint32_t));
     if (!f->ids || !f->max_id) { errf(err, errlen, "out of memory"); return -1; }
@@ -701,7 +713,7 @@ static int build_ids(VcolFile *f, char *err, size_t errlen) {
     for (uint32_t cid = 0; cid < f->n_chunks; ++cid) {
         const ChunkRec *c = &f->chunks[cid];
         const uint8_t *blob = blob_ptr(f, c->boff, c->blen);
-        if (!blob || vcol_crc32(blob, c->blen) != c->crc) { errf(err, errlen, "CRC mismatch in chunk %u", cid); free(base); return -1; }
+        if (!blob || CRC_BAD(blob, c->blen, c->crc)) { errf(err, errlen, "CRC mismatch in chunk %u", cid); free(base); return -1; }
         uint64_t n = c->n_rows;
         if (c->start > f->rows || n > f->rows - c->start) { errf(err, errlen, "chunk %u: rows out of range", cid); free(base); return -1; }
         uint64_t expect = (f->file_codec == CODEC_NONE) ? 8 : 4;

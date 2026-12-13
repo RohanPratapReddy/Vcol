@@ -67,6 +67,11 @@ static void crc32_init_table(void) {
 }
 
 uint32_t vcol_crc32(const uint8_t *data, uint64_t len);
+#ifdef VCOL_FUZZ_SKIP_CRC
+#define VCOL_HDR_CRC_OK(p, n, c) (((void)(p), (void)(n), (void)(c), 1))
+#else
+#define VCOL_HDR_CRC_OK(p, n, c) (crc32_simple((p), (n)) == (c))
+#endif
 static uint32_t crc32_simple(const uint8_t *data, uint64_t len) {
     pthread_once(&g_crc_once, crc32_init_table);
     uint32_t crc = 0xFFFFFFFFU;
@@ -473,7 +478,7 @@ VcolMmapReader* vcol_open_at(const char *filepath, uint64_t offset, uint64_t len
             ok = (header_len == 0);
         } else {
             ok = header_len > 0 &&
-                 crc32_simple(base + VCOL_PREFIX_SIZE, header_len) == header_crc &&
+                 VCOL_HDR_CRC_OK(base + VCOL_PREFIX_SIZE, header_len, header_crc) &&
                  validate_header(base + VCOL_PREFIX_SIZE, header_len, data_len);
         }
     }

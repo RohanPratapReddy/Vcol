@@ -15,3 +15,10 @@ clean:
 	rm -f vcol libvcol_core.so
 
 .PHONY: all clean
+
+# libFuzzer harness (needs clang). CRC checks are skipped in this build only.
+fuzz: fuzz/fuzz_reader.c vcol_read.c vcol_core.c vcol_read.h vcol_core.h
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
+	    fuzz/fuzz_reader.c vcol_read.c vcol_core.c -o fuzz/fuzz_reader -ldl -lz -lm
+
+.PHONY: fuzz

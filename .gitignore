@@ -226,3 +226,8 @@ __marimo__/
 .dmp/
 # C CLI build output
 vcol/vcol
+
+vcol/fuzz/fuzz_reader
+vcol/fuzz/crash-*
+vcol/fuzz/leak-*
+vcol/fuzz/timeout-*

@@ -288,5 +288,16 @@ class Hostile(Base):
         self.assertEqual(p.returncode, 1)
 
 
+class FuzzRegressions(Base):
+    """Inputs the libFuzzer run once broke the reader with must now exit cleanly."""
+
+    def test_regression_seeds(self):
+        d = os.path.join(HERE, "..", "fuzz", "regress")
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            with self.subTest(seed=name):
+                p = run(["dump", "--format", "jsonl", os.path.join(d, name)])
+                self.assertIn(p.returncode, (0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
