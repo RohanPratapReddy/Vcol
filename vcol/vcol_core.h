@@ -12,21 +12,23 @@ extern "C" {
 #define VCOL_MAGIC_0 'V'
 #define VCOL_MAGIC_1 'C'
 #define VCOL_MAGIC_2 'L'
-#define VCOL_MAGIC_3 '5'
-#define VCOL_FORMAT_VER 5
-#define VCOL_PREFIX_SIZE 16
+#define VCOL_MAGIC_3 '7'
+#define VCOL_FORMAT_MAJOR 7
+#define VCOL_PREFIX_SIZE 32
+#define VCOL_FLAG_PARQUET 1
 #define VCOL_MAX_HEADER_BYTES (64ULL * 1024ULL * 1024ULL)
 
-/* Multi-Row-Group Streaming Container (VCL6) */
+/* Multi-Row-Group Streaming Container (VCL8) */
 #define VCOL_STREAM_MAGIC_0 'V'
 #define VCOL_STREAM_MAGIC_1 'C'
 #define VCOL_STREAM_MAGIC_2 'L'
-#define VCOL_STREAM_MAGIC_3 '6'
-#define VCOL_STREAM_END_0   '6'
+#define VCOL_STREAM_MAGIC_3 '8'
+#define VCOL_STREAM_END_0   '8'
 #define VCOL_STREAM_END_1   'L'
 #define VCOL_STREAM_END_2   'C'
 #define VCOL_STREAM_END_3   'V'
-#define VCOL_STREAM_VER     6
+#define VCOL_STREAM_VER     8
+#define VCOL_TRAILER_SIZE   32
 
 #define VCOL_CODEC_NONE 0
 #define VCOL_CODEC_ZSTD 1
@@ -36,11 +38,14 @@ typedef struct VcolMmapReader {
     int fd;
     uint8_t *base;
     uint64_t file_size;
-    uint16_t version;
-    uint8_t backend_flag;
+    uint16_t version;        /* minor version from the prefix */
+    uint8_t backend_flag;    /* prefix flags (bit0: parquet fallback) */
     uint8_t codec_flag;
     uint64_t header_len;
+    uint64_t data_len;
     uint64_t data_base;
+    uint8_t *map_base;       /* start of the whole-file mapping (base may point inside it) */
+    uint64_t map_len;
 } VcolMmapReader;
 
 /* Dynamic Resource-Aware Stream Window Tuner (AIMD + /proc/meminfo) */
@@ -69,6 +74,7 @@ typedef struct VcolStreamCursor {
     uint64_t *chunk_lens;
     uint32_t *chunk_start_rows;
     uint32_t *chunk_n_rows;
+    uint32_t *chunk_crcs;
 
     uint32_t num_tables;
     uint8_t  *table_bit_widths;
@@ -117,6 +123,9 @@ uint64_t vcol_tuner_recommend_rows(
 
 /* === VCL5 Mmap Reader Lifecycle === */
 VcolMmapReader* vcol_open(const char *filepath, int *out_err);
+/* Opens the VCL7 file that occupies [offset, offset+length) of `filepath` (a row group of a
+ * VCL8 container). offset must be 8-aligned. length == 0 means "to the end of the file". */
+VcolMmapReader* vcol_open_at(const char *filepath, uint64_t offset, uint64_t length, int *out_err);
 void vcol_close(VcolMmapReader *reader);
 
 const uint8_t* vcol_get_header_ptr(const VcolMmapReader *reader, uint64_t *out_len);
@@ -128,9 +137,9 @@ uint8_t vcol_get_codec_flag(const VcolMmapReader *reader);
 /* === VCL5 Single-File Writer === */
 int64_t vcol_write_file(
     const char *filepath,
-    uint8_t backend_flag,
+    uint8_t flags,
     uint8_t codec_flag,
-    const uint8_t *header_json,
+    const uint8_t *header,
     uint64_t header_len,
     const uint8_t *const *blobs,
     const uint64_t *blob_lens,
@@ -175,6 +184,7 @@ VcolStreamCursor* vcol_stream_open(
     const uint64_t *chunk_lens,
     const uint32_t *chunk_start_rows,
     const uint32_t *chunk_n_rows,
+    const uint32_t *chunk_crcs,
     uint32_t num_tables,
     const uint8_t *table_bit_widths,
     uint32_t num_preds,
@@ -184,6 +194,9 @@ VcolStreamCursor* vcol_stream_open(
     uint64_t max_window_bytes,
     uint64_t target_batch_us
 );
+/* Returns the number of hits written, 0 at EOF, or a negative error:
+ *   -1 bad args, -2 codec not NONE, -3 out of memory, -4 short read,
+ *   -5/-6 malformed chunk, -7 chunk CRC mismatch. */
 int64_t vcol_stream_next_zc(
     VcolStreamCursor *cursor,
     uint32_t *out_rows,

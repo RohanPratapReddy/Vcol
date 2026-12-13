@@ -2,12 +2,12 @@
 vcol_py.py — Thin, Type-Safe Python Wrapper for libvcol_core.so (C11)
 =====================================================================
 Includes:
-  1. VcolCReader (VCL5):
+  1. VcolCReader (VCL7):
        - Zero-RCE mmap reader with strict ctypes bindings
        - query_and(): fast full-result query
        - query_stream(): C11 pread() + POSIX_FADV_DONTNEED streaming iterator
          with dynamic autoscaling & autoshrinking stream window (VcolStreamTuner)
-  2. VcolStreamWriter & VcolStreamReader (VCL6 Multi-Row-Group Streaming):
+  2. VcolStreamWriter & VcolStreamReader (VCL8 Multi-Row-Group Streaming):
        - Streams multi-GB datasets directly to disk with flat bounded RAM
        - Autoscales/autoshrinks Row-Group batch sizes based on live /proc/meminfo
          available RAM and EWMA batch latency
@@ -18,35 +18,34 @@ from __future__ import annotations
 
 import ctypes
 import io
-import json
+import zlib
 import os
 import subprocess
-import tempfile
 from typing import Any, Generator, Iterator
 
 import numpy as np
 
+from vcol_format import (
+    FLAG_PARQUET,
+    PREFIX_SIZE,
+    TRAILER_SIZE,
+    VcolFormatError,
+    build_footer,
+    parse_footer,
+)
 from volumetric_engine import (
-    AdaptiveTextCodec,
-    ALLOWED_DTYPES,
     CODEC_NONE,
-    CODEC_ZLIB,
+    _eq,
+    split_null_predicates,
     CODEC_ZSTD,
     DecomposingVolumetricEngine,
     HAS_PYARROW,
-    HAS_ZSTD,
-    _align8,
-    compress_bytes,
-    decompress_bytes,
-    pack_chunk_zero_rowids,
-    plan_table_index_meta,
-    split_id_by_breaks,
-    translate_predicates,
-    unpack_chunk_zero_rowids,
+    VcolReaderBase,
+    assemble_vcol_bytes,
+    build_vcol_parts,
 )
 
 if HAS_PYARROW:
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
 
@@ -115,6 +114,9 @@ def _load_c_lib() -> ctypes.CDLL:
     lib.vcol_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
     lib.vcol_open.restype = ctypes.c_void_p
 
+    lib.vcol_open_at.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int)]
+    lib.vcol_open_at.restype = ctypes.c_void_p
+
     lib.vcol_close.argtypes = [ctypes.c_void_p]
     lib.vcol_close.restype = None
 
@@ -169,7 +171,7 @@ def _load_c_lib() -> ctypes.CDLL:
     lib.vcol_stream_open.argtypes = [
         ctypes.c_char_p, ctypes.c_uint8, ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8),
         ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
@@ -256,7 +258,8 @@ class DynamicStreamTuner:
 
 
 # =====================================================================
-# 2. C-Backed VCL5 Single-File Writer (save_vcol_c)
+# =====================================================================
+# 2. C-Backed VCL7 Single-File Writer (save_vcol_c)
 # =====================================================================
 
 def save_vcol_c(engine: DecomposingVolumetricEngine, filepath: str, zero_copy: bool = False) -> int:
@@ -266,181 +269,86 @@ def save_vcol_c(engine: DecomposingVolumetricEngine, filepath: str, zero_copy: b
         pq_buf = engine.parquet_bytes
         ptrs = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.c_char_p(pq_buf), ctypes.c_void_p))
         lens = (ctypes.c_uint64 * 1)(len(pq_buf))
-        written = _LIB.vcol_write_file(path_bytes, 1, CODEC_ZSTD, None, 0, ptrs, lens, 1)
+        written = _LIB.vcol_write_file(path_bytes, FLAG_PARQUET, CODEC_ZSTD, None, 0, ptrs, lens, 1)
         if written < 0:
             raise OSError(f"vcol_write_file (parquet) failed with code {written}")
         return int(written)
 
-    codec_flag = CODEC_NONE if zero_copy else (CODEC_ZSTD if HAS_ZSTD else CODEC_ZLIB)
-    store = engine.store
-    n_rows = store.n_rows
-
-    blobs: list[bytes] = []
-    rel_cursor = 0
-
-    col_table: dict[str, list[Any]] = {}
-    table_col_map: dict[str, list[int]] = {}
-    name_to_gid: dict[str, int] = {}
-    global_col_id = 0
-
-    for tid, col_names in store.table_catalog.items():
-        table_col_map[str(tid)] = []
-        for local_cid, col_name in enumerate(col_names):
-            arr = store.tables[tid][local_cid]
-            if (tid, local_cid) in engine.compressed_text_blobs:
-                blob = engine.compressed_text_blobs[(tid, local_cid)]
-                codec_name = "adaptive_text"
-                dtype_str = "utf8"
-            elif store.col_is_bss.get((tid, local_cid), False) and codec_flag != CODEC_NONE:
-                raw_arr = np.ascontiguousarray(arr)
-                bss_out = np.empty(raw_arr.nbytes, dtype=np.uint8)
-                _LIB.vcol_bss_encode(raw_arr.ctypes.data, len(raw_arr), raw_arr.dtype.itemsize, bss_out.ctypes.data)
-                blob = compress_bytes(bss_out.tobytes(), codec_flag)
-                codec_name = "bss"
-                dtype_str = str(arr.dtype)
-            else:
-                blob = compress_bytes(np.ascontiguousarray(arr).tobytes(), codec_flag)
-                codec_name = "raw_numpy"
-                dtype_str = str(arr.dtype)
-
-            off = rel_cursor
-            length = len(blob)
-            blobs.append(blob)
-            rel_cursor += _align8(length)
-
-            col_table[str(global_col_id)] = [
-                col_name, tid, off, length, dtype_str, len(arr),
-                codec_name, bool(store.col_is_sorted.get((tid, local_cid), False)),
-            ]
-            table_col_map[str(tid)].append(global_col_id)
-            name_to_gid[col_name] = global_col_id
-            global_col_id += 1
-
-    chunk_index: list[list[int]] = []
-    path_to_chunk_id: dict[tuple, int] = {}
-    for chunk_id, (chunk_path, (per_table_lsbs, start_row, n_chunk)) in enumerate(store.linker.chunks.items()):
-        path_to_chunk_id[chunk_path] = chunk_id
-        blob = pack_chunk_zero_rowids(
-            store.linker.table_ids, store.linker.table_index_meta, per_table_lsbs, n_chunk, codec_flag,
-        )
-        off = rel_cursor
-        length = len(blob)
-        blobs.append(blob)
-        rel_cursor += _align8(length)
-        chunk_index.append([chunk_id, off, length, start_row, n_chunk])
-
-    table_index_meta: dict[str, dict[str, Any]] = {}
-    if store.table_catalog.get(0):
-        table_index_meta["0"] = plan_table_index_meta(None, n_rows, is_unique_table=True)
-    for tid, meta in store.linker.table_index_meta.items():
-        table_index_meta[str(tid)] = meta
-
-    compact_transforms = {
-        raw_col: [kind, [name_to_gid[sc] for sc in sub_cols]]
-        for raw_col, (kind, sub_cols) in engine.schema_transforms.items()
-    }
-    msb_dir = {
-        f"{tid}:{','.join(map(str, msb_tuple))}": [path_to_chunk_id[p] for p in paths]
-        for (tid, msb_tuple), paths in store.linker.msb_hash_dir.items()
-    }
-
-    header_dict = {
-        "row_count": n_rows,
-        "data_bytes": rel_cursor,
-        "col_table": col_table,
-        "table_col_map": table_col_map,
-        "table_index_meta": table_index_meta,
-        "schema_transforms": compact_transforms,
-        "linker_table_ids": store.linker.table_ids,
-        "chunk_index": chunk_index,
-        "msb_hash_dir": msb_dir,
-    }
-    header_raw = json.dumps(header_dict, separators=(",", ":")).encode("utf-8")
-
-    num_blobs = len(blobs)
-    c_ptrs = (ctypes.c_void_p * num_blobs)()
-    c_lens = (ctypes.c_uint64 * num_blobs)()
-    for i, b in enumerate(blobs):
+    parts = build_vcol_parts(engine, zero_copy)
+    num_blobs = len(parts.blobs)
+    c_ptrs = (ctypes.c_void_p * max(1, num_blobs))()
+    c_lens = (ctypes.c_uint64 * max(1, num_blobs))()
+    for i, b in enumerate(parts.blobs):
         c_ptrs[i] = ctypes.cast(ctypes.c_char_p(b), ctypes.c_void_p)
         c_lens[i] = len(b)
-
-    hdr_ptr = ctypes.cast(ctypes.c_char_p(header_raw), ctypes.c_void_p)
-    written = _LIB.vcol_write_file(
-        path_bytes, 0, codec_flag, hdr_ptr, len(header_raw), c_ptrs, c_lens, num_blobs
-    )
+    hdr_ptr = ctypes.cast(ctypes.c_char_p(parts.header), ctypes.c_void_p)
+    written = _LIB.vcol_write_file(path_bytes, 0, parts.codec, hdr_ptr, len(parts.header), c_ptrs, c_lens, num_blobs)
     if written < 0:
         raise OSError(f"vcol_write_file failed with code {written}")
     return int(written)
 
 
 # =====================================================================
-# 3. C-Backed VCL5 Reader (with Dynamic Disk Streaming Cursor!)
+# 3. C-Backed VCL7 Reader (with Dynamic Disk Streaming Cursor!)
 # =====================================================================
 
-class VcolCReader:
-    def __init__(self, filepath: str):
+class VcolCReader(VcolReaderBase):
+    """
+    mmap reader whose open path (prefix, CRC, full header validation) runs in C.
+    Columns are copied out of the mapping, so arrays stay valid after close().
+    """
+    _ZERO_COPY = False
+
+    def __init__(self, filepath: str, offset: int = 0, length: int = 0):
+        """
+        Opens a VCL7 file, or - with `offset`/`length` - the VCL7 row group stored at that extent of a
+        VCL8 container, without copying it out. `length=0` means "to the end of the file".
+        """
         self.filepath = filepath
+        self._file_offset = int(offset)
         self._handle: int | None = None
-        self._col_cache: dict[int, np.ndarray] = {}
+        self._data = None
         self._pq_table: Any = None
 
         err = ctypes.c_int(0)
-        handle = _LIB.vcol_open(filepath.encode("utf-8"), ctypes.byref(err))
+        handle = _LIB.vcol_open_at(filepath.encode("utf-8"), self._file_offset, length, ctypes.byref(err))
         if not handle:
-            raise OSError(f"vcol_open failed for {filepath!r} (errno={err.value})")
+            raise OSError(f"vcol_open failed for {filepath!r} (errno={err.value}); "
+                          "file is missing, truncated, corrupt or not VCL7")
         self._handle = handle
-
-        backend_flag = int(_LIB.vcol_get_backend_flag(handle))
-        self._codec_flag = int(_LIB.vcol_get_codec_flag(handle))
-
-        if backend_flag == 1:
-            self.header = {"version": 5, "backend": "parquet", "codec": "zstd", "zero_rce": True, "engine": "C11"}
-            if HAS_PYARROW:
-                file_sz = int(_LIB.vcol_get_file_size(handle))
-                ptr = _LIB.vcol_get_data_ptr(handle, 0, file_sz - 16)
-                raw_pq = ctypes.string_at(ptr, file_sz - 16)
-                self._pq_table = pq.read_table(io.BytesIO(raw_pq))
-            return
-
-        hdr_len = ctypes.c_uint64(0)
-        hdr_ptr = _LIB.vcol_get_header_ptr(handle, ctypes.byref(hdr_len))
-        if not hdr_ptr or hdr_len.value == 0:
+        try:
+            file_size = int(_LIB.vcol_get_file_size(handle))
+            hl = ctypes.c_uint64(0)
+            hptr = _LIB.vcol_get_header_ptr(handle, ctypes.byref(hl))
+            head_len = PREFIX_SIZE + int(hl.value)
+            self._parse_head(ctypes.string_at(hptr - PREFIX_SIZE, head_len), file_size)
+            data_len = self._prefix["data_len"]
+            dptr = _LIB.vcol_get_data_ptr(handle, 0, data_len)
+            if not dptr:
+                raise VcolFormatError("data region out of bounds")
+            self._data = memoryview((ctypes.c_char * data_len).from_address(dptr)).cast("B")
+            if self.is_parquet:
+                self.header = {"version": 7, "backend": "parquet", "codec": "zstd", "zero_rce": True, "engine": "C11"}
+                if HAS_PYARROW:
+                    self._pq_table = pq.read_table(io.BytesIO(bytes(self._data)))
+                return
+            self.header["engine"] = "C11"
+            self._c_bit_widths = (ctypes.c_uint8 * max(1, len(self._linker_tids)))(
+                *[self._table_index_meta[t]["index_bits"] for t in self._linker_tids]
+            )
+        except BaseException:
             self.close()
-            raise ValueError("Empty or invalid .vcol header.")
-
-        self._data_base = 16 + int(hdr_len.value)
-        self.meta = json.loads(ctypes.string_at(hdr_ptr, hdr_len.value).decode("utf-8"))
-        codec_names = {CODEC_NONE: "zero_copy_mmap_C", CODEC_ZSTD: "zstd_C", CODEC_ZLIB: "zlib_C"}
-        self.header = {
-            "version": 5,
-            "backend": "volumetric",
-            "codec": codec_names.get(self._codec_flag, "unknown"),
-            "row_count": self.meta["row_count"],
-            "zero_rce": True,
-            "engine": "C11",
-        }
-
-        self._col_table = {int(k): v for k, v in self.meta["col_table"].items()}
-        self._table_index_meta = {int(k): v for k, v in self.meta["table_index_meta"].items()}
-        self._name_to_gid = {entry[0]: gid for gid, entry in self._col_table.items()}
-        self._transforms = {
-            raw_col: (kind, [self._col_table[gid][0] for gid in gids])
-            for raw_col, (kind, gids) in self.meta["schema_transforms"].items()
-        }
-        self._chunk_lookup = {
-            cid: (off, length, start_row, n_rows)
-            for cid, off, length, start_row, n_rows in self.meta["chunk_index"]
-        }
-
-        self._linker_tids: list[int] = self.meta["linker_table_ids"]
-        self._tid_to_dim = {tid: idx for idx, tid in enumerate(self._linker_tids)}
-        self._c_bit_widths = (ctypes.c_uint8 * len(self._linker_tids))(
-            *[self._table_index_meta[tid]["index_bits"] for tid in self._linker_tids]
-        )
+            raise
 
     def close(self) -> None:
-        self._col_cache.clear()
-        if self._handle is not None:
+        if getattr(self, "_col_cache", None) is not None:
+            self._col_cache.clear()
+        self._perm = None
+        data = getattr(self, "_data", None)
+        if data is not None:
+            data.release()
+            self._data = None
+        if getattr(self, "_handle", None) is not None:
             _LIB.vcol_close(self._handle)
             self._handle = None
 
@@ -453,150 +361,30 @@ class VcolCReader:
     def __del__(self) -> None:
         self.close()
 
-    def load_column(self, col_id: int) -> np.ndarray:
-        if col_id in self._col_cache:
-            return self._col_cache[col_id]
-        _, _, rel_off, length, dtype_str, count, codec_name, _ = self._col_table[col_id]
-        if codec_name != "adaptive_text" and dtype_str not in ALLOWED_DTYPES:
-            raise ValueError(f"Disallowed dtype: {dtype_str!r}")
+    def _bss_decode(self, buf: bytes, dtype: np.dtype, count: int) -> np.ndarray:
+        out = np.empty(count, dtype=dtype)
+        _LIB.vcol_bss_decode(ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p), count, dtype.itemsize, out.ctypes.data)
+        return out
 
-        ptr = _LIB.vcol_get_data_ptr(self._handle, rel_off, length)
+    def _scan_chunk(self, cid: int, checks: list[tuple[int, int]]) -> np.ndarray:
+        if self._codec_flag != CODEC_NONE:
+            return super()._scan_chunk(cid, checks)
+        _, start, n_rows = self._chunk_view(cid)          # bounds + CRC check
+        off, length, _, _ = self._chunk_lookup[cid]
+        ptr = _LIB.vcol_get_data_ptr(self._handle, off, length)
         if not ptr:
-            raise ValueError(f"Out-of-bounds column access for col_id={col_id}")
-
-        raw_bytes = ctypes.string_at(ptr, length)
-        if codec_name == "adaptive_text":
-            arr = np.array(AdaptiveTextCodec.decompress_column(raw_bytes))
-        elif codec_name == "bss":
-            dec = decompress_bytes(raw_bytes, self._codec_flag)
-            dt = np.dtype(dtype_str)
-            out = np.empty(count, dtype=dt)
-            _LIB.vcol_bss_decode(ctypes.cast(ctypes.c_char_p(dec), ctypes.c_void_p), count, dt.itemsize, out.ctypes.data)
-            arr = out
-        elif self._codec_flag == CODEC_NONE:
-            arr = np.frombuffer(raw_bytes, dtype=np.dtype(dtype_str), count=count)
-        else:
-            arr = np.frombuffer(decompress_bytes(raw_bytes, self._codec_flag), dtype=np.dtype(dtype_str))
-
-        self._col_cache[col_id] = arr
-        return arr
-
-    def _resolve_predicates(self, predicates: dict[str, Any]):
-        mapped_preds = translate_predicates(predicates, self._transforms)
-        table_preds: dict[int, int] = {}
-        t0_filters: list[tuple[int, Any]] = []
-
-        for sub_col, target_val in mapped_preds.items():
-            gid = self._name_to_gid.get(sub_col)
-            if gid is None:
-                return None, None
-            tid = self._col_table[gid][1]
-            is_sorted = self._col_table[gid][7]
-
-            if tid == 0:
-                t0_filters.append((gid, target_val))
-                continue
-
-            arr = self.load_column(gid)
-            if is_sorted:
-                pos = int(np.searchsorted(arr, target_val))
-                if pos >= len(arr) or arr[pos] != target_val:
-                    return None, None
-                sid = pos
-            else:
-                hits = np.flatnonzero(arr == target_val)
-                if len(hits) == 0:
-                    return None, None
-                sid = int(hits[0])
-
-            if tid in table_preds and table_preds[tid] != sid:
-                return None, None
-            table_preds[tid] = sid
-        return table_preds, t0_filters
-
-    def query_and(self, predicates: dict[str, Any]) -> np.ndarray:
-        if self.header["backend"] == "parquet":
-            mask = None
-            for col, val in predicates.items():
-                cond = pc.equal(self._pq_table[col], val)
-                mask = cond if mask is None else pc.and_(mask, cond)
-            return np.flatnonzero(mask.to_numpy(zero_copy_only=False)).astype(np.uint32)
-
-        table_preds, t0_filters = self._resolve_predicates(predicates)
-        if table_preds is None:
-            return np.array([], dtype=np.uint32)
-
-        if table_preds:
-            msb_dir = self.meta["msb_hash_dir"]
-            candidate_cids: set[int] | None = None
-            pred_dims: list[int] = []
-            pred_lsbs: list[int] = []
-            lsb_checks: list[tuple[int, int]] = []
-
-            for tid, target_sid in table_preds.items():
-                msb_tuple, target_lsb = split_id_by_breaks(target_sid, self._table_index_meta[tid]["bit_breaks"])
-                key = f"{tid}:{','.join(map(str, msb_tuple))}"
-                cids = set(msb_dir.get(key, []))
-                if not cids:
-                    return np.array([], dtype=np.uint32)
-                candidate_cids = cids if candidate_cids is None else (candidate_cids & cids)
-                if not candidate_cids:
-                    return np.array([], dtype=np.uint32)
-                pred_dims.append(self._tid_to_dim[tid])
-                pred_lsbs.append(target_lsb)
-                lsb_checks.append((tid, target_lsb))
-
-            matched_rows = []
-            if self._codec_flag == CODEC_NONE:
-                n_preds = len(pred_dims)
-                c_dims = (ctypes.c_uint32 * n_preds)(*pred_dims)
-                c_lsbs = (ctypes.c_uint32 * n_preds)(*pred_lsbs)
-                num_tables = len(self._linker_tids)
-
-                for cid in candidate_cids:
-                    rel_off, length, start_row, n_rows = self._chunk_lookup[cid]
-                    ptr = _LIB.vcol_get_data_ptr(self._handle, rel_off, length)
-                    if not ptr:
-                        raise ValueError(f"Out-of-bounds chunk access for cid={cid}")
-                    out_buf = np.empty(n_rows, dtype=np.uint32)
-                    n_hit = _LIB.vcol_filter_chunk_zc(
-                        ptr, length, num_tables, self._c_bit_widths,
-                        n_preds, c_dims, c_lsbs, start_row,
-                        out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-                        n_rows,
-                    )
-                    if n_hit < 0:
-                        raise RuntimeError(f"vcol_filter_chunk_zc error {n_hit}")
-                    if n_hit > 0:
-                        matched_rows.append(out_buf[:n_hit])
-            else:
-                needed_tids = set(table_preds.keys())
-                for cid in candidate_cids:
-                    rel_off, length, start_row, n_rows = self._chunk_lookup[cid]
-                    ptr = _LIB.vcol_get_data_ptr(self._handle, rel_off, length)
-                    if not ptr:
-                        raise ValueError(f"Out-of-bounds chunk access for cid={cid}")
-                    per_table_lsbs, _ = unpack_chunk_zero_rowids(
-                        ctypes.string_at(ptr, length),
-                        self._linker_tids, self._table_index_meta, self._codec_flag,
-                        needed_tids=needed_tids,
-                    )
-                    mask = np.ones(n_rows, dtype=np.bool_)
-                    for tid, target_lsb in lsb_checks:
-                        mask &= (per_table_lsbs[tid] == target_lsb)
-                    if np.any(mask):
-                        matched_rows.append((start_row + np.flatnonzero(mask)).astype(np.uint32))
-
-            rows = np.concatenate(matched_rows) if matched_rows else np.array([], dtype=np.uint32)
-        else:
-            rows = np.arange(self.header["row_count"], dtype=np.uint32)
-
-        for gid, target_val in t0_filters:
-            if len(rows) == 0:
-                return rows
-            arr = self.load_column(gid)
-            rows = rows[arr[rows] == target_val]
-        return rows
+            raise ValueError(f"Out-of-bounds chunk access for cid={cid}")
+        n_preds = len(checks)
+        c_dims = (ctypes.c_uint32 * n_preds)(*[self._tid_to_dim[t] for t, _ in checks])
+        c_lsbs = (ctypes.c_uint32 * n_preds)(*[lsb for _, lsb in checks])
+        out_buf = np.empty(n_rows, dtype=np.uint32)
+        n_hit = _LIB.vcol_filter_chunk_zc(
+            ptr, length, len(self._linker_tids), self._c_bit_widths, n_preds, c_dims, c_lsbs, start,
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), n_rows,
+        )
+        if n_hit < 0:
+            raise RuntimeError(f"vcol_filter_chunk_zc error {n_hit}")
+        return out_buf[:n_hit].copy()
 
     def query_stream(
         self,
@@ -607,153 +395,143 @@ class VcolCReader:
         target_batch_us: int = 10_000,
     ) -> Generator[tuple[np.ndarray, dict[str, Any]], None, None]:
         """
-        True Disk-Streaming Lookup Iterator (pread + POSIX_FADV_DONTNEED):
-          - Yields (matched_row_ids_batch, telemetry_dict) with bounded memory.
-          - Dynamically autoscales and autoshrinks the byte window per batch
-            based on live available RAM and execution latency.
+        Disk-streaming lookup iterator. Yields (original_row_ids_batch, telemetry) with bounded
+        memory; the byte window autoscales and autoshrinks with RAM and latency. Batches follow
+        chunk order, so ids are ascending within a batch but not across batches. Every chunk is
+        CRC-checked before it is scanned (in C for the pread() cursor used with codec NONE).
         """
-        if self.header["backend"] == "parquet":
+        if self.is_parquet:
             rows = self.query_and(predicates)
             if len(rows):
                 yield rows, {"window_bytes": len(rows) * 4, "mem_avail_mb": get_system_memory_mb()[0]}
             return
 
-        table_preds, t0_filters = self._resolve_predicates(predicates)
+        value_preds, _ = split_null_predicates(predicates)
+        table_preds, t0_filters = self._resolve_predicates(value_preds)
         if table_preds is None:
             return
-
         if not table_preds:
             rows = self.query_and(predicates)
             for s in range(0, len(rows), batch_cap_rows):
                 yield rows[s : s + batch_cap_rows], {"window_bytes": batch_cap_rows * 4, "mem_avail_mb": get_system_memory_mb()[0]}
             return
 
-        msb_dir = self.meta["msb_hash_dir"]
-        candidate_cids: set[int] | None = None
-        pred_dims: list[int] = []
-        pred_lsbs: list[int] = []
-        lsb_checks: list[tuple[int, int]] = []
+        ordered_cids, checks = self._candidates(table_preds)
+        if ordered_cids is None:
+            return
+        pred_dims = [self._tid_to_dim[t] for t, _ in checks]
+        pred_lsbs = [lsb for _, lsb in checks]
 
-        for tid, target_sid in table_preds.items():
-            msb_tuple, target_lsb = split_id_by_breaks(target_sid, self._table_index_meta[tid]["bit_breaks"])
-            key = f"{tid}:{','.join(map(str, msb_tuple))}"
-            cids = set(msb_dir.get(key, []))
-            if not cids:
-                return
-            candidate_cids = cids if candidate_cids is None else (candidate_cids & cids)
-            if not candidate_cids:
-                return
-            pred_dims.append(self._tid_to_dim[tid])
-            pred_lsbs.append(target_lsb)
-            lsb_checks.append((tid, target_lsb))
-
-        ordered_cids = sorted(candidate_cids)
+        def finish(batch: np.ndarray) -> np.ndarray:
+            for gid, target_val in t0_filters:
+                batch = batch[_eq(self.load_column(gid)[batch], target_val)]
+            return self._finish_rows(batch, predicates)
 
         if self._codec_flag == CODEC_NONE:
-            # Pure C11 pread() + POSIX_FADV_DONTNEED + AIMD Tuner Stream!
             n_ch = len(ordered_cids)
-            c_offs   = (ctypes.c_uint64 * n_ch)(*[self._data_base + self._chunk_lookup[c][0] for c in ordered_cids])
+            parsed_chunks = self._parsed["chunks"]
+            c_offs   = (ctypes.c_uint64 * n_ch)(*[self._file_offset + self._data_base + self._chunk_lookup[c][0]
+                                                  for c in ordered_cids])
             c_lens   = (ctypes.c_uint64 * n_ch)(*[self._chunk_lookup[c][1] for c in ordered_cids])
             c_starts = (ctypes.c_uint32 * n_ch)(*[self._chunk_lookup[c][2] for c in ordered_cids])
             c_nrows  = (ctypes.c_uint32 * n_ch)(*[self._chunk_lookup[c][3] for c in ordered_cids])
+            c_crcs   = (ctypes.c_uint32 * n_ch)(*[parsed_chunks[c]["crc32"] for c in ordered_cids])
             n_preds  = len(pred_dims)
             c_dims   = (ctypes.c_uint32 * n_preds)(*pred_dims)
             c_lsbs   = (ctypes.c_uint32 * n_preds)(*pred_lsbs)
-
             cursor = _LIB.vcol_stream_open(
                 self.filepath.encode("utf-8"), CODEC_NONE, n_ch,
-                c_offs, c_lens, c_starts, c_nrows,
+                c_offs, c_lens, c_starts, c_nrows, c_crcs,
                 len(self._linker_tids), self._c_bit_widths,
                 n_preds, c_dims, c_lsbs,
                 min_window_bytes, max_window_bytes, target_batch_us,
             )
             if not cursor:
                 raise OSError("vcol_stream_open failed.")
-
             out_buf = np.empty(batch_cap_rows, dtype=np.uint32)
             cur_win = ctypes.c_uint64(0)
-            mem_av  = ctypes.c_uint64(0)
+            mem_av = ctypes.c_uint64(0)
             try:
                 while True:
                     n_hit = _LIB.vcol_stream_next_zc(
-                        cursor,
-                        out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-                        batch_cap_rows,
-                        ctypes.byref(cur_win),
-                        ctypes.byref(mem_av),
+                        cursor, out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), batch_cap_rows,
+                        ctypes.byref(cur_win), ctypes.byref(mem_av),
                     )
+                    if n_hit == -7:
+                        raise VcolFormatError("CRC mismatch in a chunk read by the streaming cursor")
                     if n_hit < 0:
                         raise RuntimeError(f"vcol_stream_next_zc error {n_hit}")
                     if n_hit == 0:
                         break
-                    batch = out_buf[:n_hit].copy()
-                    for gid, target_val in t0_filters:
-                        arr = self.load_column(gid)
-                        batch = batch[arr[batch] == target_val]
+                    batch = finish(out_buf[:n_hit].copy())
                     if len(batch) > 0:
-                        yield batch, {
-                            "window_bytes": int(cur_win.value),
-                            "mem_avail_mb": round(mem_av.value / (1024.0 * 1024.0), 1),
-                        }
+                        yield batch, {"window_bytes": int(cur_win.value),
+                                      "mem_avail_mb": round(mem_av.value / (1024.0 * 1024.0), 1)}
             finally:
                 _LIB.vcol_stream_close(cursor)
-        else:
-            # Compressed chunk streaming with DynamicStreamTuner
-            tuner = DynamicStreamTuner(min_window_bytes, max_window_bytes, target_batch_us)
-            needed_tids = set(table_preds.keys())
-            acc_rows: list[np.ndarray] = []
-            acc_bytes = 0
-            import time as _time
-            t0 = _time.perf_counter()
+            return
 
-            for cid in ordered_cids:
-                rel_off, length, start_row, n_rows = self._chunk_lookup[cid]
-                ptr = _LIB.vcol_get_data_ptr(self._handle, rel_off, length)
-                per_table_lsbs, _ = unpack_chunk_zero_rowids(
-                    ctypes.string_at(ptr, length),
-                    self._linker_tids, self._table_index_meta, self._codec_flag,
-                    needed_tids=needed_tids,
-                )
-                mask = np.ones(n_rows, dtype=np.bool_)
-                for tid, target_lsb in lsb_checks:
-                    mask &= (per_table_lsbs[tid] == target_lsb)
-                if np.any(mask):
-                    batch = (start_row + np.flatnonzero(mask)).astype(np.uint32)
-                    for gid, target_val in t0_filters:
-                        arr = self.load_column(gid)
-                        batch = batch[arr[batch] == target_val]
-                    if len(batch):
-                        acc_rows.append(batch)
-                acc_bytes += length
+        import time as _time
+        tuner = DynamicStreamTuner(min_window_bytes, max_window_bytes, target_batch_us)
+        acc_rows: list[np.ndarray] = []
+        acc_bytes = 0
+        t0 = _time.perf_counter()
+        for cid in ordered_cids:
+            batch = self._scan_chunk(cid, checks)
+            for gid, target_val in t0_filters:
+                batch = batch[_eq(self.load_column(gid)[batch], target_val)]
+            if len(batch):
+                acc_rows.append(batch)
+            acc_bytes += self._chunk_lookup[cid][1]
+            if acc_bytes >= tuner.current_window_bytes:
+                elapsed_us = int((_time.perf_counter() - t0) * 1_000_000)
+                next_win = tuner.update(acc_bytes, elapsed_us)
+                if acc_rows:
+                    out = self._finish_rows(np.concatenate(acc_rows), predicates)
+                    acc_rows.clear()
+                    if len(out):
+                        yield out, {"window_bytes": next_win, "mem_avail_mb": round(tuner.mem_avail_mb, 1)}
+                acc_bytes = 0
+                t0 = _time.perf_counter()
+        if acc_rows:
+            out = self._finish_rows(np.concatenate(acc_rows), predicates)
+            if len(out):
+                yield out, {"window_bytes": tuner.current_window_bytes,
+                            "mem_avail_mb": round(tuner.mem_avail_mb, 1)}
 
-                if acc_bytes >= tuner.current_window_bytes:
-                    elapsed_us = int((_time.perf_counter() - t0) * 1_000_000)
-                    next_win = tuner.update(acc_bytes, elapsed_us)
-                    if acc_rows:
-                        yield np.concatenate(acc_rows), {
-                            "window_bytes": next_win,
-                            "mem_avail_mb": round(tuner.mem_avail_mb, 1),
-                        }
-                        acc_rows.clear()
-                    acc_bytes = 0
-                    t0 = _time.perf_counter()
 
-            if acc_rows:
-                yield np.concatenate(acc_rows), {
-                    "window_bytes": tuner.current_window_bytes,
-                    "mem_avail_mb": round(tuner.mem_avail_mb, 1),
-                }
+def _numeric_stats(vals: Any) -> tuple | None:
+    """(min, max) over the non-null, non-NaN numeric values of a column, or None if not numeric."""
+    if isinstance(vals, np.ma.MaskedArray):
+        vals = vals.compressed()
+    if isinstance(vals, np.ndarray) and vals.dtype.kind != "O":
+        if vals.dtype.kind in "iu" and len(vals):
+            return int(vals.min()), int(vals.max())
+        if vals.dtype.kind == "f":
+            vals = vals[~np.isnan(vals)]
+            return (float(vals.min()), float(vals.max())) if len(vals) else None
+        return None
+    lst = [v for v in (vals.tolist() if isinstance(vals, np.ndarray) else vals) if v is not None]
+    if not lst or any(isinstance(v, bool) for v in lst):
+        return None
+    if all(isinstance(v, int) for v in lst):
+        return min(lst), max(lst)
+    if all(isinstance(v, (int, float)) for v in lst):
+        fl = [float(v) for v in lst if v == v]
+        return (min(fl), max(fl)) if fl else None
+    return None
 
 
 # =====================================================================
-# 4. VCL6 Multi-Row-Group Streaming Writer & Reader (Multi-GB Scale!)
+# 4. VCL8 Multi-Row-Group Streaming Writer & Reader (Multi-GB Scale!)
 # =====================================================================
 
 class VcolStreamWriter:
     """
-    Streams arbitrarily large (multi-GB) datasets into a Zero-RCE VCL6 container
-    of independent VCL5 Row Groups with flat bounded RAM.
-    Uses C11 VcolStreamTuner to dynamically autoscale/autoshrink Row-Group sizes.
+    Streams arbitrarily large (multi-GB) datasets into a Zero-RCE VCL8 container of
+    independent VCL7 row groups with flat bounded RAM. Each row group carries its own row
+    permutation, so global row numbers are `row_offset + local original row`.
+    Uses the C11 VcolStreamTuner to autoscale/autoshrink row-group sizes.
     """
     def __init__(
         self,
@@ -778,38 +556,22 @@ class VcolStreamWriter:
         return self.tuner.recommend_rows(est_bytes_per_row, min_rows, max_rows)
 
     def write_row_group(self, batch_data: dict[str, list | np.ndarray]) -> dict[str, Any]:
-        """Encodes one Row Group to VCL5, streams it to disk, and frees it from RAM immediately."""
+        """Encodes one row group to VCL7, streams it to disk, and frees it from RAM immediately."""
         import time as _time
         t0 = _time.perf_counter()
 
-        # Normalize numpy arrays to lists only if needed for preprocessing; keep min/max stats for pruning
-        min_max: dict[str, list[Any]] = {}
-        raw_dict: dict[str, list] = {}
+        stats: dict[str, tuple] = {}
         n_rows = 0
         for col, vals in batch_data.items():
-            if isinstance(vals, np.ndarray):
-                n_rows = len(vals)
-                if vals.dtype.kind in ("i", "u", "f"):
-                    min_max[col] = [vals.min().item(), vals.max().item()]
-                raw_dict[col] = vals.tolist()
-            else:
-                n_rows = len(vals)
-                if n_rows > 0 and isinstance(vals[0], (int, float, str)):
-                    min_max[col] = [min(vals), max(vals)]
-                raw_dict[col] = vals
+            n_rows = len(vals)
+            st = _numeric_stats(vals)
+            if st is not None:
+                stats[col] = st
+        raw_dict = batch_data
 
         eng = DecomposingVolumetricEngine(zero_copy=self.zero_copy)
         eng.fit(raw_dict, compare_parquet=False)
-
-        with tempfile.NamedTemporaryFile(suffix=".vcol", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            save_vcol_c(eng, tmp_path, zero_copy=self.zero_copy)
-            with open(tmp_path, "rb") as tf:
-                rg_bytes = tf.read()
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        rg_bytes = assemble_vcol_bytes(build_vcol_parts(eng, self.zero_copy))
 
         out_off = ctypes.c_uint64(0)
         out_next_win = ctypes.c_uint64(0)
@@ -829,7 +591,8 @@ class VcolStreamWriter:
             "length": len(rg_bytes),
             "row_offset": self._total_rows,
             "n_rows": n_rows,
-            "min_max": min_max,
+            "crc32": zlib.crc32(rg_bytes) & 0xFFFFFFFF,
+            "stats": stats,
         }
         self._rg_directory.append(entry)
         self._total_rows += n_rows
@@ -843,13 +606,9 @@ class VcolStreamWriter:
     def finalize(self) -> int:
         if not self._handle:
             return 0
-        dir_payload = json.dumps({
-            "version": 6,
-            "total_rows": self._total_rows,
-            "row_groups": self._rg_directory,
-        }, separators=(",", ":")).encode("utf-8")
-        ptr = ctypes.cast(ctypes.c_char_p(dir_payload), ctypes.c_void_p)
-        final_sz = _LIB.vcol_rg_writer_finalize(self._handle, ptr, len(dir_payload))
+        footer = build_footer(self._rg_directory)
+        ptr = ctypes.cast(ctypes.c_char_p(footer), ctypes.c_void_p)
+        final_sz = _LIB.vcol_rg_writer_finalize(self._handle, ptr, len(footer))
         self._handle = None
         if final_sz < 0:
             raise OSError(f"vcol_rg_writer_finalize failed: {final_sz}")
@@ -872,14 +631,17 @@ class VcolStreamWriter:
 
 class VcolStreamReader:
     """
-    Zero-RCE Multi-Row-Group Streaming Reader for VCL6 files:
-      - Reads ONLY the tiny EOF Row-Group Directory via C11 pread + CRC32 verify.
-      - Prunes entire Row Groups via min/max stats without touching their bytes.
-      - Streams surviving Row Groups one at a time via VcolCReader.query_stream()
-        with dynamic autoscaling/autoshrinking window.
+    Zero-RCE multi-row-group reader for VCL8 files: reads only the binary footer (CRC-checked
+    in C), prunes whole row groups by min/max stats, then opens each surviving row group in place
+    (an mmap'd extent of the container; nothing is copied to temporary files).
+
+    Every header and every column/chunk blob that is actually read is CRC-checked. The per-row-group
+    CRC in the footer covers the whole extent (including padding) and is checked by verify(), or on
+    every open when the reader is created with verify_row_groups=True.
     """
-    def __init__(self, filepath: str):
+    def __init__(self, filepath: str, verify_row_groups: bool = False):
         self.filepath = filepath
+        self.verify_row_groups = verify_row_groups
         dir_ptr = ctypes.c_void_p(0)
         dir_len = ctypes.c_uint64(0)
         rc = _LIB.vcol_rg_read_directory(filepath.encode("utf-8"), ctypes.byref(dir_ptr), ctypes.byref(dir_len))
@@ -887,21 +649,45 @@ class VcolStreamReader:
             raise ValueError(f"vcol_rg_read_directory failed for {filepath!r} (code={rc})")
         try:
             raw = ctypes.string_at(dir_ptr.value, dir_len.value)
-            self.directory = json.loads(raw.decode("utf-8"))
         finally:
             _LIB.vcol_free_buffer(dir_ptr)
-
-        self.total_rows: int = self.directory["total_rows"]
-        self.row_groups: list[dict[str, Any]] = self.directory["row_groups"]
+        footer_off = os.path.getsize(filepath) - TRAILER_SIZE - len(raw)
+        self.row_groups: list[dict[str, Any]] = parse_footer(raw, footer_off)
+        self.total_rows: int = sum(rg["n_rows"] for rg in self.row_groups)
 
     def _rg_can_match(self, rg: dict[str, Any], predicates: dict[str, Any]) -> bool:
-        mm = rg.get("min_max", {})
+        st = rg.get("stats", {})
         for col, val in predicates.items():
-            if col in mm:
-                lo, hi = mm[col]
-                if val < lo or val > hi:
+            if col in st and isinstance(val, (int, float)) and not isinstance(val, bool):
+                lo, hi = st[col]
+                if val != val or val < lo or val > hi:
                     return False
         return True
+
+    def _open_rg(self, rg: dict[str, Any]) -> VcolCReader:
+        rdr = VcolCReader(self.filepath, rg["offset"], rg["length"])
+        if self.verify_row_groups:
+            try:
+                self._check_rg_crc(rdr, rg)
+            except BaseException:
+                rdr.close()
+                raise
+        return rdr
+
+    @staticmethod
+    def _check_rg_crc(rdr: VcolCReader, rg: dict[str, Any]) -> None:
+        hl = ctypes.c_uint64(0)
+        hptr = _LIB.vcol_get_header_ptr(rdr._handle, ctypes.byref(hl))
+        extent = (ctypes.c_char * rg["length"]).from_address(hptr - PREFIX_SIZE)
+        if (zlib.crc32(memoryview(extent).cast("B")) & 0xFFFFFFFF) != rg["crc32"]:
+            raise VcolFormatError(f"row group {rg['rg_id']}: CRC mismatch")
+
+    def verify(self) -> None:
+        """Strict mode: the row-group CRCs plus every column and chunk CRC of every row group."""
+        for rg in self.row_groups:
+            with VcolCReader(self.filepath, rg["offset"], rg["length"]) as rdr:
+                self._check_rg_crc(rdr, rg)
+                rdr.verify()
 
     def query_stream(
         self,
@@ -911,27 +697,28 @@ class VcolStreamReader:
         max_window_bytes: int = 16 * 1024 * 1024,
         target_batch_us: int = 10_000,
     ) -> Iterator[tuple[np.ndarray, dict[str, Any]]]:
-        """Streams global matching row IDs across all non-pruned Row Groups."""
-        with open(self.filepath, "rb") as f:
-            for rg in self.row_groups:
-                if not self._rg_can_match(rg, predicates):
-                    continue
-                f.seek(rg["offset"])
-                rg_blob = f.read(rg["length"])
-                with tempfile.NamedTemporaryFile(suffix=".vcol", delete=False) as tmp:
-                    tmp.write(rg_blob)
-                    tmp_path = tmp.name
-                try:
-                    with VcolCReader(tmp_path) as rdr:
-                        for local_rows, telem in rdr.query_stream(
-                            predicates,
-                            batch_cap_rows=batch_cap_rows,
-                            min_window_bytes=min_window_bytes,
-                            max_window_bytes=max_window_bytes,
-                            target_batch_us=target_batch_us,
-                        ):
-                            telem["rg_id"] = rg["rg_id"]
-                            yield (rg["row_offset"] + local_rows).astype(np.uint64), telem
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+        """Streams global (original-order) matching row ids across all non-pruned row groups."""
+        for rg in self.row_groups:
+            if not self._rg_can_match(rg, predicates):
+                continue
+            with self._open_rg(rg) as rdr:
+                for local_rows, telem in rdr.query_stream(
+                    predicates,
+                    batch_cap_rows=batch_cap_rows,
+                    min_window_bytes=min_window_bytes,
+                    max_window_bytes=max_window_bytes,
+                    target_batch_us=target_batch_us,
+                ):
+                    telem["rg_id"] = rg["rg_id"]
+                    yield (rg["row_offset"] + local_rows).astype(np.uint64), telem
+
+    def read_columns(self, columns: list[str] | None = None) -> dict[str, np.ndarray]:
+        """Reads (a projection of) the whole container back, in original row order."""
+        parts: dict[str, list[np.ndarray]] = {}
+        for rg in self.row_groups:
+            with self._open_rg(rg) as rdr:
+                for name, arr in rdr.read_columns(columns).items():
+                    parts.setdefault(name, []).append(arr)
+        return {name: (np.ma.concatenate(chunks) if any(isinstance(c, np.ma.MaskedArray) for c in chunks)
+                       else np.concatenate(chunks))
+                for name, chunks in parts.items()}
