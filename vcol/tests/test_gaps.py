@@ -25,8 +25,8 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.path = os.path.join(self.tmp, "t.vcol")
 
-    def save(self, data, zero_copy=False, c_writer=False):
-        eng = ve.DecomposingVolumetricEngine(zero_copy=zero_copy)
+    def save(self, data, zero_copy=False, c_writer=False, layout="auto"):
+        eng = ve.DecomposingVolumetricEngine(zero_copy=zero_copy, layout=layout)
         eng.fit(data, compare_parquet=False)
         (vp.save_vcol_c if c_writer else ve.save_vcol)(eng, self.path, zero_copy=zero_copy)
         return eng
@@ -150,6 +150,76 @@ class Nulls(Base):
                 r.read_table()
 
 
+class ArrowOut(Base):
+    def test_read_arrow_matches_read_columns(self):
+        import pyarrow as pa
+        data = nullable_data(4000)
+        data["tz"] = [datetime(2024, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=i) for i in range(4000)]
+        data["nul"] = ["a\x00", "b", "c\x01"] * 1333 + ["z"]
+        data["f32"] = np.random.default_rng(1).random(4000).astype(np.float32)
+        self.save(data)
+        for R in self.readers():
+            with R(self.path) as r:
+                t = r.read_arrow()
+                cols = r.read_columns()
+                self.assertEqual(t.column_names, list(data))
+                for k in data:
+                    got = t[k].to_pylist()
+                    ref = cols[k]
+                    if isinstance(ref, np.ma.MaskedArray):
+                        exp = [None if m else v for v, m in zip(ref.data.tolist(), np.ma.getmaskarray(ref))]
+                    else:
+                        exp = ref.tolist()
+                    if k in ("ts",):
+                        exp = [None if e is None else e.astype("datetime64[us]").item() for e in
+                               [None if x is None else np.datetime64(x) for x in exp]]
+                    if k == "tz":
+                        got = [g.replace(tzinfo=None) for g in got]
+                        exp = [np.datetime64(x, "us").item() if not hasattr(x, "year") else x for x in exp]
+                    self.assertEqual(got, exp, k)
+                self.assertTrue(pa.types.is_dictionary(t["region"].type))
+                self.assertEqual(t["tz"].type.tz, "UTC")
+                self.assertEqual(t["f32"].type, pa.float32())
+                self.assertEqual(r.read_arrow(["code"]).num_columns, 1)
+
+
+class Layout(Base):
+    def data(self, n=20000):
+        rng = np.random.default_rng(12)
+        return {"u": rng.integers(0, 1800, n).astype(str), "v": rng.integers(0, 900, n) / 10, "w": rng.integers(0, 9, n),
+                "n": [None if x else int(i) for i, x in enumerate(rng.random(n) < 0.1)]}
+
+    def test_each_layout_round_trips_and_queries_identically(self):
+        data = self.data()
+        exp_q = {"u": data["u"][7], "w": int(data["w"][7])}
+        want = np.flatnonzero((data["u"] == exp_q["u"]) & (data["w"] == exp_q["w"]))
+        for layout in ("volumetric", "flat", "auto"):
+            for zc in (False, True):
+                eng = self.save(data, zero_copy=zc, layout=layout)
+                self.assertEqual(eng.chosen_layout in ("volumetric", "flat"), True)
+                for R in self.readers():
+                    with R(self.path) as r:
+                        r.verify()
+                        out = r.read_table()
+                        self.assertTrue(np.array_equal(out["u"], data["u"]), (layout, zc))
+                        self.assertTrue(np.array_equal(out["v"], data["v"]), (layout, zc))
+                        self.assertTrue(np.array_equal(r.query_and(exp_q), want), (layout, zc, R.__name__))
+                        self.assertEqual(len(r.query_and({"n": None})), sum(x is None for x in data["n"]))
+
+    def test_flat_layout_has_no_permutation_and_auto_never_loses(self):
+        data = self.data()
+        sizes = {}
+        for layout in ("volumetric", "flat", "auto"):
+            self.save(data, layout=layout)
+            sizes[layout] = os.path.getsize(self.path)
+            with ve.VcolReader(self.path) as r:
+                if layout == "flat":
+                    self.assertIsNone(r._parsed["row_perm"])
+        self.assertEqual(sizes["auto"], min(sizes["volumetric"], sizes["flat"]))
+        with self.assertRaises(ValueError):
+            ve.DecomposingVolumetricEngine(layout="bogus")
+
+
 class Floats(Base):
     def test_nan_inf_negzero_bit_exact(self):
         v = np.array([0.5, np.nan, -0.0, 0.0, np.inf, -np.inf, 1.1, np.nan, 2.25, 0.5] * 40)
@@ -246,6 +316,17 @@ class Timezones(Base):
             with R(self.path) as r:
                 self.assertEqual(len(r.query_and({"t": datetime(2020, 1, 2, 10, 30, 5)})), 0)
                 self.assertEqual(len(r.query_and({"t": datetime(2020, 1, 2, 10, 30, 0)})), 15)
+
+
+class CivilDates(unittest.TestCase):
+    def test_civil_to_us_matches_numpy_over_a_wide_range(self):
+        rng = np.random.default_rng(6)
+        us = rng.integers(-62_135_596_800_000_000 * 2, 253_402_300_799_000_000 * 2, 200_000)   # years ~ -3970 .. 15970
+        us = np.concatenate([us, [0, -1, 1, 86_399_999_999, -86_400_000_000, 951_782_400_000_000, 4_107_542_400_000_000]])
+        parts = ve._datetime_parts("c", us)
+        g = lambda k: parts[f"c__{k}"].astype(np.int64)   # noqa: E731
+        got = ve.civil_to_us(g("year"), g("month"), g("day"), g("hour"), g("minute"), g("second"), g("ms"), g("us"))
+        self.assertTrue(np.array_equal(got.astype(np.int64), us))
 
 
 class Streaming(Base):
@@ -474,7 +555,7 @@ class RowPerm(Base):
         rng = np.random.default_rng(8)
         n = 30000
         data = {"a": rng.integers(0, 2000, n).astype(str), "b": rng.integers(0, 1001, n) / 10}
-        eng = ve.DecomposingVolumetricEngine()
+        eng = ve.DecomposingVolumetricEngine(layout="volumetric")
         eng.fit(data, compare_parquet=False)
         parts = ve.build_vcol_parts(eng)
         hdr = vf.parse_header(parts.header, parts.data_len, None)
@@ -492,7 +573,7 @@ class RowPerm(Base):
     def test_zero_copy_keeps_plain_permutation(self):
         rng = np.random.default_rng(9)
         data = {"a": rng.integers(0, 2000, 8000).astype(str), "b": rng.integers(0, 1001, 8000) / 10}
-        self.save(data, zero_copy=True)
+        self.save(data, zero_copy=True, layout="volumetric")
         with ve.VcolReader(self.path) as r:
             self.assertEqual(r._parsed["row_perm"]["mode"], 1)
             self.assertTrue(np.array_equal(r.read_table()["a"], data["a"]))

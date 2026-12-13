@@ -21,9 +21,8 @@ import io
 import json
 import math
 import mmap
-import os
+import operator
 import struct
-import tempfile
 import zlib
 from datetime import datetime, timezone
 from typing import Any
@@ -229,6 +228,18 @@ def decompose_datetime(col_name: str, us: np.ndarray) -> dict[str, np.ndarray]:
     return {k: v for k, v in parts.items() if np.any(v != 0) or k.endswith(("__year", "__month", "__day"))}
 
 
+def civil_to_us(year, month, day, hour, minute, second, ms, us) -> np.ndarray:
+    """Calendar fields (proleptic Gregorian, UTC) -> datetime64[us]; integer arithmetic only (Hinnant's days_from_civil)."""
+    y = year - (month <= 2)
+    era = y // 400
+    yoe = y - era * 400
+    doy = (153 * ((month + 9) % 12) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    days = era * 146_097 + doe - 719_468
+    total = days * _US_PER_DAY + ((hour * 60 + minute) * 60 + second) * 1_000_000 + ms * 1000 + us
+    return total.astype("datetime64[us]")
+
+
 def _datetime_to_us(val: Any) -> int:
     """One datetime / datetime64 value -> int64 microseconds since the epoch (UTC)."""
     if isinstance(val, np.datetime64):
@@ -368,6 +379,19 @@ def _is_int_t(t: type) -> bool:
     return issubclass(t, (int, np.integer)) and not _is_bool_t(t)
 
 
+_EPOCH_ORDINAL = 719_163          # datetime(1970, 1, 1).toordinal()
+
+
+def _naive_datetimes_to_us(values: list) -> np.ndarray:
+    """int64 microseconds since the epoch for naive datetimes (about 7x faster than np.array(..., 'datetime64[us]'))."""
+    n = len(values)
+    get = operator.attrgetter
+    days = np.fromiter(map(datetime.toordinal, values), np.int64, n) - _EPOCH_ORDINAL
+    hour, minute, second, micro = (np.fromiter(map(get(a), values), np.int64, n)
+                                   for a in ("hour", "minute", "second", "microsecond"))
+    return days * _US_PER_DAY + ((hour * 60 + minute) * 60 + second) * 1_000_000 + micro
+
+
 def normalize_column(name: str, vals: Any) -> NormalizedColumn:
     """
     Turns caller data (list / ndarray / masked array, with None = null) into
@@ -410,15 +434,20 @@ def normalize_column(name: str, vals: Any) -> NormalizedColumn:
     n = len(lst)
     if n == 0:
         raise ValueError(f"column {name!r} is empty")
-    present = np.fromiter((v is not None for v in lst), dtype=np.bool_, count=n)
+    has_null = None in lst                               # C-speed scan; the per-value work below is skipped otherwise
+    if has_null:
+        present = np.fromiter((v is not None for v in lst), dtype=np.bool_, count=n)
+        non_null = [v for v in lst if v is not None]
+    else:
+        present = np.ones(n, dtype=np.bool_)
+        non_null = lst
     if valid is not None:
         present &= valid
-    non_null = [v for v in lst if v is not None]
     if not non_null:                                  # all null: type is unknowable, store empty text
         return NormalizedColumn("text", np.array([""] * n), present)
     types = set(map(type, non_null))
     fill = non_null[0]
-    filled = lst if present.all() else [v if v is not None else fill for v in lst]
+    filled = [v if v is not None else fill for v in lst] if has_null else lst
     if all(issubclass(t, datetime) for t in types):
         aware = {v.tzinfo is not None for v in non_null}
         if len(aware) != 1:
@@ -428,8 +457,7 @@ def normalize_column(name: str, vals: Any) -> NormalizedColumn:
             filled = [v.astimezone(timezone.utc).replace(tzinfo=None) for v in filled]
         else:
             tz = None
-        us = np.array(filled, dtype="datetime64[us]").astype(np.int64)
-        return NormalizedColumn("datetime", us, present, 0, tz)
+        return NormalizedColumn("datetime", _naive_datetimes_to_us(filled), present, 0, tz)
     if all(_is_bool_t(t) for t in types):
         return NormalizedColumn("bool", np.array(filled, dtype=np.bool_), present, LT_BOOL)
     if all(_is_int_t(t) for t in types):
@@ -440,7 +468,9 @@ def normalize_column(name: str, vals: Any) -> NormalizedColumn:
     if all(_is_int_t(t) or issubclass(t, (float, np.floating)) for t in types):
         return NormalizedColumn("float", np.array(filled, dtype=np.float64), present)
     if all(issubclass(t, str) for t in types):
-        return NormalizedColumn("text", np.array([esc_text(x) for x in filled]), present)
+        if "\x00" in "".join(filled) or "\x01" in "".join(filled):      # rare: escape only when it can matter
+            filled = [esc_text(x) for x in filled]
+        return NormalizedColumn("text", np.array(filled), present)
     raise ValueError(f"column {name!r} has unsupported or mixed value types: "
                      f"{sorted(t.__name__ for t in types)}")
 
@@ -643,6 +673,25 @@ def unpack_chunk_zero_rowids(
     return per_table_lsbs, n_rows
 
 
+def _unique_rows(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    np.unique(m, axis=0, return_inverse=True) (rows in lexicographic order). Packs each row into one
+    mixed-radix uint64 key when it fits, which turns a structured row sort into a plain integer sort.
+    """
+    radix = [int(m[:, k].max()) + 1 for k in range(m.shape[1])]
+    span = 1
+    for r in radix:
+        span *= r
+    if span >= 1 << 63:
+        u, inv = np.unique(m, axis=0, return_inverse=True)
+        return u, inv.reshape(-1)
+    key = np.zeros(len(m), dtype=np.uint64)
+    for k, r in enumerate(radix):                       # column 0 is the most significant digit
+        key = key * np.uint64(r) + m[:, k].astype(np.uint64)
+    _, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    return m[first], inv.reshape(-1)
+
+
 class VolumetricLinkerTable:
     def __init__(self, max_vol_dims: int = 2, force_flat_4byte: bool = False):
         self.max_vol_dims = max_vol_dims
@@ -691,7 +740,7 @@ class VolumetricLinkerTable:
                 msb_cols.append((ids >> lsb_bits).astype(np.uint32))
 
         msb_matrix = np.column_stack(msb_cols)
-        unique_msbs, inverse = np.unique(msb_matrix, axis=0, return_inverse=True)
+        unique_msbs, inverse = _unique_rows(msb_matrix)
         order = np.argsort(inverse, kind="stable").astype(np.uint32)
         self.physical_row_order = order
 
@@ -751,6 +800,22 @@ class VolumetricLinkerTable:
 # 5. Vectorized Multi-Table Store & Decomposing Engine (.vcol v5.1)
 # =====================================================================
 
+def unique_inverse(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """np.unique(arr, return_inverse=True), but strings are hashed instead of sorted element by element."""
+    if arr.dtype.kind != "U" or len(arr) < 2048:
+        u, inv = np.unique(arr, return_inverse=True)
+        return u, inv.reshape(-1)
+    lst = arr.tolist()
+    firsts = list(dict.fromkeys(lst))                    # C-speed distinct values, first-seen order
+    index = {v: i for i, v in enumerate(firsts)}
+    codes = np.fromiter(map(index.__getitem__, lst), dtype=np.int64, count=len(lst))
+    farr = np.array(firsts)
+    order = np.argsort(farr, kind="stable")              # only the distinct values are sorted
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.arange(len(order))
+    return farr[order], rank[codes]
+
+
 class MultiTableVolumetricStore:
     def __init__(self, use_tiny_pointers: bool = False):
         self.use_tiny_pointers = use_tiny_pointers
@@ -787,7 +852,7 @@ class MultiTableVolumetricStore:
                 self.col_is_bss[(0, col_id)] = True
                 continue
 
-            uniques, inverse = np.unique(arr, return_inverse=True)
+            uniques, inverse = unique_inverse(arr)
             ids = inverse.astype(np.uint32)
 
             if len(uniques) == self.n_rows:
@@ -909,7 +974,18 @@ class DecomposingVolumetricEngine:
         use_tiny_pointers: bool = False,
         zero_copy: bool = False,
         parquet_compression: str = "zstd",
+        layout: str = "auto",
     ):
+        """
+        layout: "volumetric" groups rows into chunks by their dictionary-id prefixes (fast selective queries,
+        but needs a stored row permutation); "flat" keeps rows in input order (no permutation, one chunk);
+        "auto" starts volumetric and also tries flat when the permutation is a large share of the file,
+        keeping the smaller result.
+        """
+        if layout not in ("auto", "volumetric", "flat"):
+            raise ValueError("layout must be 'auto', 'volumetric' or 'flat'")
+        self.layout = layout
+        self.use_tiny_pointers = use_tiny_pointers
         self.store = MultiTableVolumetricStore(use_tiny_pointers=use_tiny_pointers)
         self.zero_copy = zero_copy
         self.parquet_compression = parquet_compression
@@ -971,22 +1047,24 @@ class DecomposingVolumetricEngine:
 
     def fit(self, raw_data: dict[str, list], compare_parquet: bool = True) -> dict[str, Any]:
         expanded, bss_cols = self._preprocess_columns(raw_data)
-        self.store.fit(expanded, bss_cols)
-
-        self.compressed_text_blobs.clear()
-        for tid, cols in self.store.tables.items():
-            for cid, arr in cols.items():
-                if arr.dtype.kind in ("U", "S", "O"):
-                    self.compressed_text_blobs[(tid, cid)] = TextDictCodec.encode(arr.tolist())
-
         self.active_backend = "volumetric"
-        with tempfile.NamedTemporaryFile(suffix=".vcol", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            self.vcol_bytes = save_vcol(self, tmp_path, zero_copy=self.zero_copy)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        sizes: dict[str, int] = {}
+        if self.layout in ("auto", "volumetric"):
+            parts = self._fit_layout(expanded, bss_cols, max_vol_dims=2)
+            sizes["volumetric"] = PREFIX_SIZE + len(parts.header) + parts.data_len
+            try_flat = self.layout == "auto" and parts.perm_bytes > 0.05 * sizes["volumetric"]
+        else:
+            try_flat = True
+        if try_flat:
+            keep = self.store, self.compressed_text_blobs
+            parts = self._fit_layout(expanded, bss_cols, max_vol_dims=0)
+            sizes["flat"] = PREFIX_SIZE + len(parts.header) + parts.data_len
+            if "volumetric" in sizes and sizes["volumetric"] <= sizes["flat"]:
+                self.store, self.compressed_text_blobs = keep       # the reordered layout was smaller
+                sizes.pop("flat")
+        self.chosen_layout = min(sizes, key=sizes.get)
+        self.vcol_bytes = sizes[self.chosen_layout]
+        del parts
 
         text_bytes = sum(len(b[0]) for b in self.compressed_text_blobs.values())
 
@@ -1026,6 +1104,18 @@ class DecomposingVolumetricEngine:
             "expanded_cols": len(expanded),
             "merged_tables": max(0, len(self.store.table_catalog) - 1),
         }
+
+    def _fit_layout(self, expanded: dict[str, np.ndarray], bss_cols: set[str], max_vol_dims: int) -> "VcolParts":
+        """Builds the store for one layout and returns its serialised parts (size only; nothing hits disk)."""
+        self.store = MultiTableVolumetricStore(use_tiny_pointers=self.use_tiny_pointers)
+        self.store.linker = VolumetricLinkerTable(max_vol_dims=max_vol_dims)
+        self.store.fit(expanded, bss_cols)
+        self.compressed_text_blobs = {}
+        for tid, cols in self.store.tables.items():
+            for cid, arr in cols.items():
+                if arr.dtype.kind in ("U", "S", "O"):
+                    self.compressed_text_blobs[(tid, cid)] = TextDictCodec.encode(arr.tolist())
+        return build_vcol_parts(self, self.zero_copy)
 
     def query_and(self, predicates: dict[str, Any]) -> np.ndarray:
         for c in predicates:
@@ -1108,6 +1198,8 @@ def translate_predicates(
 
 class VcolParts:
     """Everything needed to write a VCL7 file: header bytes plus unpadded data blobs."""
+    perm_bytes = 0          # stored size of the row permutation (0 when rows keep input order)
+
     def __init__(self, header: bytes, blobs: list[bytes], codec: int, data_len: int):
         self.header = header
         self.blobs = blobs
@@ -1235,9 +1327,12 @@ def build_vcol_parts(engine: DecomposingVolumetricEngine, zero_copy: bool = Fals
     msb_dir = [(tid, msb_tuple, [path_to_chunk[p] for p in paths])
                for (tid, msb_tuple), paths in store.linker.msb_hash_dir.items()]
 
+    perm_bytes = columns[row_perm["col_index"]]["blob_len"] if row_perm else 0
     header = build_header({"tables": tables, "columns": columns, "chunks": chunks, "msb_dir": msb_dir,
                            "transforms": transforms, "row_perm": row_perm, "meta_json": meta_json})
-    return VcolParts(header, blobs, codec_flag, cursor)
+    parts = VcolParts(header, blobs, codec_flag, cursor)
+    parts.perm_bytes = perm_bytes
+    return parts
 
 
 def save_vcol(engine: DecomposingVolumetricEngine, filepath: str, zero_copy: bool = False) -> int:
@@ -1618,16 +1713,7 @@ class VcolReaderBase:
         for c in wanted:
             if c not in self._transforms:
                 raise KeyError(c)
-        perm = self._load_perm()
-        ids = self._linked_ids() if self._linker_tids else {}
-        if perm is not None:
-            # permute the narrow dictionary ids once per table, then gather values straight into input order
-            moved = {}
-            for tid, idx in ids.items():
-                o = np.empty_like(idx)
-                o[perm] = idx
-                moved[tid] = o
-            ids = moved
+        perm, ids = self._ids_in_input_order()
         out: dict[str, np.ndarray] = {}
         for raw in wanted:
             kind, subs = self._transforms[raw]
@@ -1641,8 +1727,66 @@ class VcolReaderBase:
             out[raw] = np.ma.masked_array(phys, mask=~valid) if valid is not None else phys
         return out
 
+    def _ids_in_input_order(self) -> tuple[np.ndarray | None, dict[int, np.ndarray]]:
+        """(row permutation, dictionary id of every row per linked table), ids already in input order."""
+        perm = self._load_perm()
+        ids = self._linked_ids() if self._linker_tids else {}
+        if perm is not None:
+            # permute the narrow dictionary ids once per table, then gather values straight into input order
+            moved = {}
+            for tid, idx in ids.items():
+                o = np.empty_like(idx)
+                o[perm] = idx
+                moved[tid] = o
+            ids = moved
+        return perm, ids
+
     def read_table(self) -> dict[str, np.ndarray]:
         return self.read_columns(None)
+
+    def read_arrow(self, columns: list[str] | None = None):
+        """
+        The same data as read_columns() as a pyarrow.Table. Dictionary-encoded text columns are returned as
+        Arrow DictionaryArrays built straight from the stored dictionary and row ids (no per-row string
+        gather), nulls become Arrow nulls, and timezone-aware columns get a timestamp[us, tz] type.
+        """
+        if not HAS_PYARROW:
+            raise ImportError("pyarrow is required for read_arrow()")
+        if self.is_parquet:
+            t = self._pq_table
+            return t.select(columns) if columns else t
+        wanted = columns or self.column_names()
+        for c in wanted:
+            if c not in self._transforms:
+                raise KeyError(c)
+        info = self.column_info()
+        perm, ids = self._ids_in_input_order()
+        arrays = []
+        for raw in wanted:
+            kind, subs = self._transforms[raw]
+            gid = self._name_to_gid[subs[0]]
+            tid = self._col_table[gid][1]
+            valid = self._validity_original(raw)
+            mask = None if valid is None else ~valid
+            if kind == "text_adaptive" and tid != 0:
+                dictionary = unesc_array(self.load_column(gid))
+                idx = ids[tid]
+                if len(idx) and int(idx.max()) >= len(dictionary):
+                    raise VcolFormatError(f"column {raw!r}: dictionary id out of range")
+                arrays.append(pa.DictionaryArray.from_arrays(
+                    idx.astype(np.int32), pa.array(dictionary.tolist(), type=pa.string()), mask=mask))
+                continue
+            vals = self._decode_logical(raw, kind, subs, ids, perm)
+            _s, orig_lt, _t = split_param(self._tparams.get(raw, 0))
+            if orig_lt == LT_BOOL:
+                vals = vals.astype(np.bool_)
+            elif orig_lt and orig_lt != LT_TIMESTAMP:
+                vals = vals.astype(LTYPE_TO_DTYPE[orig_lt])
+            typ = pa.timestamp("us", tz=info[raw]["tz"]) if info[raw]["tz"] else None
+            if vals.dtype.kind == "O":
+                vals = vals.tolist()
+            arrays.append(pa.array(vals, type=typ, mask=mask))
+        return pa.table(arrays, names=wanted)
 
     def _decode_logical(self, raw: str, kind: str, subs: list[str], ids: dict[int, np.ndarray],
                         perm: np.ndarray | None = None) -> np.ndarray:
@@ -1653,12 +1797,10 @@ class VcolReaderBase:
             return col(subs[0]).astype(np.float64) / float(int(kind.split(":")[1]))
         if kind == "datetime":
             p = {sc[len(raw) + 2:]: col(sc) for sc in subs}
-            z = np.zeros(self.header["row_count"], dtype=np.int64)
+            n = len(p["year"])
+            z = np.zeros(n, dtype=np.int64)
             g = lambda k: p[k].astype(np.int64) if k in p else z  # noqa: E731
-            d = (g("year") - 1970).astype("datetime64[Y]").astype("datetime64[M]") + (g("month") - 1).astype("timedelta64[M]")
-            d = d.astype("datetime64[D]") + (g("day") - 1).astype("timedelta64[D]")
-            us = ((g("hour") * 60 + g("minute")) * 60 + g("second")) * 1_000_000 + g("ms") * 1000 + g("us")
-            return d.astype("datetime64[us]") + us.astype("timedelta64[us]")
+            return civil_to_us(g("year"), g("month"), g("day"), g("hour"), g("minute"), g("second"), g("ms"), g("us"))
         arr = col(subs[0])
         if arr.dtype.kind in "iu":
             return arr.astype(np.int64)
