@@ -53,11 +53,13 @@ def lib():
         "v9_ext_blob": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
         "v9_text_table": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
         "v9_text_find": (ctypes.c_int, [vp, u32, cp, u64, ctypes.POINTER(ctypes.c_int64), cp, sz]),
-        "v9_verify": (ctypes.c_int, [vp, cp, sz]), "v9_free": (None, [vp]),
+        "v9_verify": (ctypes.c_int, [vp, cp, sz]), "v9_free": (None, [vp]), "v9_have_zstd": (ctypes.c_int, []),
     }
     for name, (res, args) in sig.items():
         f = getattr(L, name)
         f.restype, f.argtypes = res, args
+    if not L.v9_have_zstd():
+        raise Unavailable("libzstd.so.1 was not found (the Python reader is used instead)")
     _lib = L
     return L
 

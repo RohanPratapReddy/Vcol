@@ -60,6 +60,8 @@ typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;
 /* Rows (ascending, physical order) where all predicates hold. *rows is malloc'ed (free with v9_free). */
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
 void v9_free(void *p);
+/* 1 when libzstd.so.1 can be loaded (needed for compressed blocks), else 0. */
+int v9_have_zstd(void);
 /* Caps the size of any single decoded column and of a full-table result (default 4 GiB). */
 void v9_set_limit(V9File *f, uint64_t max_column_bytes);
 

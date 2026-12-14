@@ -31,3 +31,8 @@ asan9: tests/threads_check.c vcol9_read.c vcol9_read.h
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/threads_check.c vcol9_read.c -o tests/threads_check_asan -ldl -lz -lm -lpthread
 
 .PHONY: fuzz9 replay9 tsan9 asan9
+
+# distributable wheel (needs: pip install build setuptools wheel). The C library is optional at install time.
+wheel:
+	python -m pip wheel . --no-deps -w dist
+.PHONY: wheel

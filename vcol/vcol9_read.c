@@ -210,6 +210,7 @@ int64_t v9_find_col(const V9File *f, const char *name, uint32_t len) {
     return -1;
 }
 void v9_free(void *p) { free(p); }
+int v9_have_zstd(void) { return zstd_load(NULL, 0) == 0; }
 void v9_set_limit(V9File *f, uint64_t max_column_bytes) { f->max_bytes = max_column_bytes; }
 
 static int valid_utf8(const uint8_t *s, uint64_t n) {
