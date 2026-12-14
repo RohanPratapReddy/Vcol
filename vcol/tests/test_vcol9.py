@@ -1,4 +1,4 @@
-import os, sys, shutil, itertools, numpy as np
+import os, sys, shutil, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vcol9 as proto
 import tempfile

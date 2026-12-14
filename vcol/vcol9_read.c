@@ -142,6 +142,7 @@ typedef struct {
     int zone_float;
     /* extension */
     int kind; int32_t param; uint32_t valid; uint32_t count; uint64_t b_off, b_len, raw_len; uint32_t b_crc; int has_ext;
+    uint8_t *tcache;              /* verified, decompressed string table (text columns), filled on first use */
 } Col;
 
 struct V9File {
@@ -151,6 +152,7 @@ struct V9File {
     Col *cols; uint32_t nc;
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
     Ctx ctx;                /* default context used by the single-threaded entry points */
+    pthread_mutex_t tmu;    /* guards the string-table caches */
 };
 
 static const uint8_t DT_ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
@@ -168,7 +170,8 @@ static void free_streams(Col *c) {
 
 void v9_close(V9File *f) {
     if (!f) return;
-    for (uint32_t i = 0; i < f->nc; i++) free_streams(&f->cols[i]);
+    for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); }
+    pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
     if (f->map) munmap(f->map, f->map_len);
     free(f);
@@ -212,6 +215,8 @@ void v9_set_limit(V9File *f, uint64_t max_column_bytes) { f->max_bytes = max_col
 static int valid_utf8(const uint8_t *s, uint64_t n) {
     uint64_t i = 0;
     while (i < n) {
+        while (i + 8 <= n) { uint64_t w; memcpy(&w, s + i, 8); if (w & 0x8080808080808080ull) break; i += 8; }
+        if (i >= n) break;
         uint8_t c = s[i];
         if (c < 0x80) { i++; continue; }
         int k; uint32_t cp;
@@ -404,6 +409,7 @@ fail:
 
 V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size_t errlen) {
     V9File *f = (V9File *)calloc(1, sizeof *f);
+    if (f) pthread_mutex_init(&f->tmu, NULL);
     if (!f) { errf(err, errlen, "out of memory"); return NULL; }
     f->buf = buf; f->len = len; f->flags = flags; f->max_bytes = 1ull << 32;
     if (len < 56 + 32 + FOOT) FAIL("truncated file");
@@ -976,6 +982,67 @@ done:
     return rc;
 }
 
+/* ------------------------------------------------------------------ text tables */
+/* Checks a decompressed string table: offsets, UTF-8, strict byte order. */
+static int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t count, char *err, size_t errlen) {
+    if (raw_len < 4ull * (count + 1ull)) { errf(err, errlen, "string table too short"); return -1; }
+    uint64_t hdr = 4ull * (count + 1ull), body = raw_len - hdr;
+    if (rd32(raw) != 0 || rd32(raw + 4ull * count) != body) { errf(err, errlen, "bad string offsets"); return -1; }
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t a = rd32(raw + 4ull * k), b = rd32(raw + 4ull * (k + 1));
+        if (b < a || b > body) { errf(err, errlen, "bad string offsets"); return -1; }
+        if (!valid_utf8(raw + hdr + a, b - a)) { errf(err, errlen, "string is not UTF-8"); return -1; }
+        if (k) {
+            uint32_t pa = rd32(raw + 4ull * (k - 1));
+            uint64_t l1 = a - pa, l2 = b - a, m = l1 < l2 ? l1 : l2;
+            int d = memcmp(raw + hdr + pa, raw + hdr + a, (size_t)m);
+            if (d > 0 || (d == 0 && l1 >= l2)) { errf(err, errlen, "strings are not strictly sorted"); return -1; }
+        }
+    }
+    return 0;
+}
+
+/* Cached, verified string table of a text column: decoded and checked once per open file; do not free. */
+int v9_text_table(V9File *f, uint32_t col, const uint8_t **blob, uint64_t *len, char *err, size_t errlen) {
+    *blob = NULL; *len = 0;
+    if (col >= f->nc || !f->cols[col].has_ext || f->cols[col].kind != V9_TEXT) { errf(err, errlen, "column has no string table"); return -1; }
+    Col *c = &f->cols[col];
+    int rc = 0;
+    pthread_mutex_lock(&f->tmu);
+    if (!c->tcache) {
+        uint8_t *raw; uint64_t n;
+        if (v9_ext_blob(f, col, &raw, &n, err, errlen) != 0) rc = -1;
+        else if (text_check(raw, n, c->count, err, errlen) != 0) { free(raw); rc = -1; }
+        else c->tcache = raw;
+    }
+    pthread_mutex_unlock(&f->tmu);
+    if (rc) return -1;
+    *blob = c->tcache; *len = c->raw_len;
+    return 0;
+}
+
+/* Binary search of `key` in a text column's string table: 1 found (*idx set), 0 absent, -1 error. */
+int v9_text_find(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen) {
+    const uint8_t *raw; uint64_t n;
+    if (v9_text_table(f, col, &raw, &n, err, errlen) != 0) return -1;
+    uint32_t cnt = f->cols[col].count;
+    const uint8_t *body = raw + 4ull * (cnt + 1ull);
+    uint64_t lo = 0, hi = cnt;
+    while (lo < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        uint32_t a = rd32(raw + 4 * mid), b = rd32(raw + 4 * (mid + 1));
+        uint64_t l = b - a, m = l < klen ? l : klen;
+        int d = memcmp(body + a, key, (size_t)m);
+        if (d == 0) d = l < klen ? -1 : l > klen;
+        if (d < 0) lo = mid + 1; else hi = mid;
+    }
+    if (lo < cnt) {
+        uint32_t a = rd32(raw + 4 * lo), b = rd32(raw + 4 * (lo + 1));
+        if (b - a == klen && memcmp(body + a, key, (size_t)klen) == 0) { *idx = (int64_t)lo; return 1; }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ verify */
 typedef struct { uint64_t lo, hi; } Span;
 static int span_cmp(const void *a, const void *b) { const Span *x = (const Span *)a, *y = (const Span *)b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
@@ -985,9 +1052,9 @@ static int verify_text(V9File *f, uint32_t ci, char *err, size_t errlen) {
     uint8_t *raw = NULL;
     const uint8_t *src = f->buf + f->hlen + c->b_off;
     if (!SUMS_OFF && crc32_of(src, c->b_len) != c->b_crc) FAIL("extension blob CRC mismatch");
-    if (c->b_len == c->raw_len) raw = (uint8_t *)memcpy(malloc((size_t)c->raw_len), src, (size_t)c->raw_len);
+    if (c->raw_len > f->max_bytes || c->raw_len > (1ull << 32)) FAIL("string table exceeds the size limit");
+    if (c->b_len == c->raw_len) { raw = (uint8_t *)malloc((size_t)c->raw_len + 1); if (raw) memcpy(raw, src, (size_t)c->raw_len); }
     else {
-        if (c->raw_len > (1ull << 32)) FAIL("string table too large");
         if (zstd_load(err, errlen) != 0) goto fail;
         raw = (uint8_t *)malloc((size_t)c->raw_len);
         if (!raw) FAIL("out of memory");
@@ -995,19 +1062,7 @@ static int verify_text(V9File *f, uint32_t ci, char *err, size_t errlen) {
         if (Z.is_err(got) || got != c->raw_len) FAIL("corrupt string table");
     }
     if (!raw) FAIL("out of memory");
-    uint64_t hdr = 4ull * (c->count + 1ull), body = c->raw_len - hdr;
-    if (rd32(raw) != 0 || rd32(raw + 4ull * c->count) != body) FAIL("bad string offsets");
-    for (uint32_t k = 0; k < c->count; k++) {
-        uint32_t a = rd32(raw + 4ull * k), b = rd32(raw + 4ull * (k + 1));
-        if (b < a || b > body) FAIL("bad string offsets");
-        if (!valid_utf8(raw + hdr + a, b - a)) FAIL("string is not UTF-8");
-        if (k) {
-            uint32_t pa = rd32(raw + 4ull * (k - 1));
-            uint64_t l1 = a - pa, l2 = b - a, m = l1 < l2 ? l1 : l2;
-            int d = memcmp(raw + hdr + pa, raw + hdr + a, (size_t)m);
-            if (d > 0 || (d == 0 && l1 >= l2)) FAIL("strings are not strictly sorted");
-        }
-    }
+    if (text_check(raw, c->raw_len, c->count, err, errlen) != 0) goto fail;
     free(raw);
     return 0;
 fail:

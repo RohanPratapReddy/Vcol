@@ -42,6 +42,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             uint8_t tb[64];
             for (uint32_t c = 0; c < nc && c < 8; c++) { (void)v9_take(f, c, rows, 3, tb, 3ull * v9_col_itemsize(f, c), err, sizeof err); (void)v9_take(f, c, rows, 4, tb, 0, err, sizeof err); }
         }
+        for (uint32_t c = 0; c < nc && c < 64; c++) {      /* cached string tables and binary search, before and after verify */
+            const uint8_t *blob; uint64_t bl; int64_t idx;
+            if (v9_text_table(f, c, &blob, &bl, err, sizeof err) == 0 && bl) {
+                (void)v9_text_find(f, c, blob + (bl > 4 ? bl - 4 : 0), bl > 4 ? 4 : bl, &idx, err, sizeof err);
+                (void)v9_text_find(f, c, (const uint8_t *)"", 0, &idx, err, sizeof err);
+            }
+            (void)v9_text_find(f, c, (const uint8_t *)"a", 1, &idx, err, sizeof err);
+        }
         v9_close(f);
     }
     free(copy);

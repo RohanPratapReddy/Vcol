@@ -51,6 +51,8 @@ def lib():
         "v9_take": (ctypes.c_int, [vp, u32, ctypes.POINTER(u64), u64, vp, u64, cp, sz]),
         "v9_fetch": (ctypes.c_int, [vp, ctypes.POINTER(_Pred), u32, ctypes.POINTER(ctypes.POINTER(u64)), ctypes.POINTER(u64), cp, sz]),
         "v9_ext_blob": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
+        "v9_text_table": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
+        "v9_text_find": (ctypes.c_int, [vp, u32, cp, u64, ctypes.POINTER(ctypes.c_int64), cp, sz]),
         "v9_verify": (ctypes.c_int, [vp, cp, sz]), "v9_free": (None, [vp]),
     }
     for name, (res, args) in sig.items():
@@ -113,6 +115,20 @@ class CoreC:
             return ctypes.string_at(out, ln.value)
         finally:
             self.L.v9_free(out)
+
+    def text_table(self, i):
+        """Verified string table as a read-only buffer owned by the open file (valid until close)."""
+        out, ln = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_uint64()
+        self._check(self.L.v9_text_table(self.h, i, ctypes.byref(out), ctypes.byref(ln), self.err, len(self.err)))
+        return memoryview((ctypes.c_uint8 * ln.value).from_address(ctypes.addressof(out.contents))).toreadonly() if ln.value else memoryview(b"")
+
+    def text_find(self, i, key):
+        """Index of the string `key` (bytes) in the sorted table, or -1."""
+        idx = ctypes.c_int64()
+        rc = self.L.v9_text_find(self.h, i, key, len(key), ctypes.byref(idx), self.err, len(self.err))
+        if rc < 0:
+            raise LayoutError(self.err.value.decode())
+        return idx.value if rc else -1
 
     def verify(self):
         self._check(self.L.v9_verify(self.h, self.err, len(self.err)))

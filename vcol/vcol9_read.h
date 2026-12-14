@@ -42,6 +42,11 @@ int v9_read_column(V9File *f, uint32_t col, void *out, uint64_t out_bytes, char 
 /* Verified, decompressed string table of a text column (malloc'ed; free with v9_free). */
 int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err, size_t errlen);
 
+/* Cached, verified string table (count+1 u32 offsets, then UTF-8 bytes); owned by the file, valid until v9_close. */
+int v9_text_table(V9File *f, uint32_t col, const uint8_t **blob, uint64_t *len, char *err, size_t errlen);
+/* Binary search of a string in a text column: 1 found (id in *idx), 0 absent, -1 error. */
+int v9_text_find(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen);
+
 /* Values of one column at the given physical rows, in the order given (blocks are decoded once per run of rows in the same block). */
 int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen);
 

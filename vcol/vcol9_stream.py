@@ -85,6 +85,11 @@ def rechunk(source, rows=CHUNK):
 
 
 # ----------------------------------------------------------------------------- logical columns
+def _strings(a):
+    """The strings of a text chunk as a Python list."""
+    return a.tolist() if a.dtype == object else a.astype(str).tolist()
+
+
 class LCol:
     """One user column: decides (pass A) and applies (passes B, C) the logical -> physical mapping."""
 
@@ -107,9 +112,9 @@ class LCol:
             return
         if vt._is_text(a):
             kind, dt = vt.K_TEXT, None
-            strs = a.astype(str) if a.dtype.kind in "US" else np.array([str(x) for x in a], dtype=str)
-            u = np.unique(strs)
-            self.uniq = u if self.uniq is None else np.unique(np.concatenate([self.uniq, u]))
+            if self.uniq is None:
+                self.uniq = set()
+            self.uniq.update(_strings(a))                    # Python str order = code point order = UTF-8 byte order
             if len(self.uniq) > TEXT_LIMIT:
                 raise LayoutError(f"{self.name}: more than {TEXT_LIMIT} distinct strings are not supported")
         elif a.dtype.kind == "M":
@@ -161,7 +166,9 @@ class LCol:
                 if vt._smaller(a, m, level):
                     self.scale = k
         if self.kind == vt.K_TEXT:
-            self.table = self.uniq if self.uniq is not None else np.array([""])
+            self.table = sorted(self.uniq) if self.uniq else [""]
+            self.uniq = None
+            self.ids = {x: j for j, x in enumerate(self.table)}
         self.first = []
 
     # -- passes B and C
@@ -193,9 +200,8 @@ class LCol:
         a, valid = self._prep(vals)
         out = []
         if self.kind == vt.K_TEXT:
-            strs = a.astype(str) if a.dtype.kind in "US" else np.array([str(x) for x in a], dtype=str)
             n = len(self.table)
-            data = np.searchsorted(self.table, strs).astype("u1" if n <= 256 else "u2" if n <= 65536 else "u4")
+            data = np.fromiter(map(self.ids.__getitem__, _strings(a)), dtype="u1" if n <= 256 else "u2" if n <= 65536 else "u4", count=len(a))
         elif self.kind == vt.K_DATETIME:
             data, valid = a.astype("i8"), None
         elif self.kind == vt.K_BOOL:
@@ -514,7 +520,7 @@ def _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, a
             vname = vt.VALID + nm if (vt.VALID + nm) in pcols else None
             blob, raw_len = b"", 0
             if kind == vt.K_TEXT:
-                enc = [s.encode() for s in lc.table.tolist()]
+                enc = [s.encode() for s in lc.table]
                 offs = np.zeros(len(enc) + 1, "<u4")
                 offs[1:] = np.cumsum([len(e) for e in enc], dtype=np.uint64)
                 raw = offs.tobytes() + b"".join(enc)

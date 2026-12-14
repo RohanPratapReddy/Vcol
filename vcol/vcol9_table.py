@@ -31,18 +31,18 @@ def _split_nulls(vals):
         return np.ma.getdata(vals), (valid if not valid.all() else None)
     a = np.asarray(vals, dtype=object) if isinstance(vals, (list, tuple)) else np.asarray(vals)
     if a.dtype == object:
-        valid = np.array([x is not None for x in a], bool)
+        valid = np.not_equal(a, None)
         if not valid.all():
-            first = next((x for x in a if x is not None), None)
+            first = a[valid][0] if valid.any() else None
             fill = "" if isinstance(first, str) else (False if isinstance(first, (bool, np.bool_)) else 0)
-            a = np.array([fill if x is None else x for x in a], dtype=object)
+            a = np.where(valid, a, fill).astype(object)
             return a, valid
     return a, None
 
 
 def _typed(a):
     if a.dtype == object:
-        if len(a) and all(isinstance(x, str) for x in a):
+        if len(a) and set(map(type, a)) == {str}:
             return a
         try:
             return np.array(a.tolist())
@@ -138,7 +138,7 @@ class Table:
         self.nrows = r.nrows
         self.names = [x for x in r.names if x[0] != "\x00"]
         self.perm_col = None
-        self._strs, self._perm, self._inv = {}, None, None
+        self._strs, self._text, self._perm, self._inv = {}, {}, None, None
         for ci, e in r.ext.items():
             k = e["kind"]
             if k not in (K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM, K_PLAIN):
@@ -173,30 +173,73 @@ class Table:
         return i, self.r.ext.get(i, dict(kind=K_PLAIN, param=0, valid=core.NO_COL))
 
     def strings(self, i):
+        """(offsets, body bytes, count) of a text column. The C reader has verified (and caches) the table; the Python reader checks it here."""
         if i not in self._strs:
             e = self.r.ext[i]
-            raw = self.r.text_blob(i) if hasattr(self.r, "text_blob") else self.r.blob(e)
             cnt = e["count"]
+            c_side = hasattr(self.r, "text_table")
+            raw = self.r.text_table(i) if c_side else self.r.blob(e)
             if len(raw) < 4 * (cnt + 1):
                 raise LayoutError("string table too short")
-            offs = np.frombuffer(raw, "<u4", cnt + 1)
-            body = raw[4 * (cnt + 1):]
+            offs = np.frombuffer(raw, "<u4", cnt + 1).copy()    # never keep a view into memory the C reader owns
+            body = bytes(raw[4 * (cnt + 1):])
             if offs[0] != 0 or int(offs[-1]) != len(body) or (np.diff(offs.astype(np.int64)) < 0).any():
                 raise LayoutError("bad string offsets")
-            try:
-                items = [body[offs[j]:offs[j + 1]].decode() for j in range(cnt)]
-            except UnicodeDecodeError:
-                raise LayoutError("string table is not UTF-8")
-            self._strs[i] = (np.array(items + [None], dtype=object)[:cnt], [x.encode() for x in items])
+            if not c_side:
+                try:
+                    body.decode()
+                except UnicodeDecodeError:
+                    raise LayoutError("string table is not UTF-8")
+            self._strs[i] = (offs, body, cnt)
         return self._strs[i]
+
+    def _object_table(self, i):
+        """All strings of a column as an object array (built once per open table; rows then share these objects)."""
+        tab = self._text.get(i)
+        if tab is None:
+            offs, body, cnt = self.strings(i)
+            lo, hi = offs[:-1].tolist(), offs[1:].tolist()
+            if body.isascii():
+                text = body.decode()
+                items = list(map(text.__getitem__, map(slice, lo, hi)))
+            else:
+                items = [body[a:b].decode() for a, b in zip(lo, hi)]
+            tab = self._text[i] = np.empty(cnt, dtype=object)
+            tab[:] = items
+        return tab
+
+    def _string_at(self, i, ids):
+        """Python strings for the given ids (object array). Many ids: index the cached table. A few ids: decode only their own bytes."""
+        offs, body, cnt = self.strings(i)
+        if len(ids) * 4 >= cnt:
+            return self._object_table(i)[ids]
+        u, inv = np.unique(ids, return_inverse=True)
+        vals = np.empty(len(u), dtype=object)
+        vals[:] = [body[a:b].decode() for a, b in zip(offs[u].tolist(), offs[u + 1].tolist())]
+        return vals[inv]
+
+    def _find_string(self, i, b):
+        """Index of the UTF-8 string b in the sorted table, or -1."""
+        if hasattr(self.r, "text_find"):
+            return self.r.text_find(i, b)
+        offs, body, cnt = self.strings(i)
+        lo, hi = 0, cnt
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if body[offs[mid]:offs[mid + 1]] < b:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo if lo < cnt and body[offs[lo]:offs[lo + 1]] == b else -1
 
     def _decode(self, i, e, data, valid):
         k = e["kind"]
         if k == K_TEXT:
-            strs, _ = self.strings(i)
-            if len(data) and int(data.max()) >= len(strs):
+            cnt = e["count"]
+            if len(data) and int(data.max()) >= cnt:
                 raise LayoutError("text id out of range")
-            out = strs[data.astype(np.int64)] if len(strs) else np.array([None] * len(data), dtype=object)
+            ids = data.astype(np.int64)
+            out = self._string_at(i, ids) if cnt else np.array([None] * len(data), dtype=object)
             if valid is not None:
                 out = out.copy()
                 out[~valid] = None
@@ -305,18 +348,14 @@ class Table:
         if k == K_TEXT:
             if not isinstance(v, str):
                 return None
-            _, enc = self.strings(i)
-            b = v.encode()
-            lo, hi = 0, len(enc)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if enc[mid] < b:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            if lo >= len(enc) or enc[lo] != b:
+            try:
+                b = v.encode()
+            except UnicodeEncodeError:
                 return None
-            out[name] = lo
+            j = self._find_string(i, b)
+            if j < 0:
+                return None
+            out[name] = j
         elif k == K_DATETIME:
             t = np.datetime64(v, UNITS[e["param"]])
             if np.isnat(t):
