@@ -1,0 +1,1022 @@
+[
+ {
+  "rows": 100000,
+  "cols": 33,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.07,
+  "low_card_redundancy": 0.715,
+  "low_card_cols": 25,
+  "avg_distinct_ratio": 0.0611,
+  "indep_entropy_B": 1703720,
+  "types": {
+   "int": 25,
+   "float": 8
+  },
+  "vcol_write_ms": 654.46,
+  "vcol_bytes": 2973904,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 869.75,
+  "vcol_zc_bytes": 4915648,
+  "pq_write_ms": 119.68,
+  "pq_bytes": 2876281,
+  "pq19_bytes": 2509053,
+  "pq_over_vcol": 0.97,
+  "pq19_over_vcol": 0.84,
+  "raw_bytes": 26400000,
+  "read_np_vcol_ms": 53.19,
+  "read_np_pq_ms": 15.86,
+  "read_arrow_vcol_ms": 56.46,
+  "read_arrow_pq_ms": 10.68,
+  "proj_num_vcol_ms": 29.34,
+  "proj_num_pq_ms": 2.01,
+  "fetch_common": {
+   "cols": [
+    "Number_of_Casualties"
+   ],
+   "hits": 48033,
+   "vcol_ms": 9.54,
+   "pq_ms": 3.28
+  },
+  "fetch_rare": {
+   "cols": [
+    "Longitude"
+   ],
+   "hits": 1,
+   "vcol_ms": 3.58,
+   "pq_ms": 4.15
+  },
+  "fetch_and2": {
+   "cols": [
+    "Was_Vehicle_Left_Hand_Drive?",
+    "Number_of_Casualties"
+   ],
+   "hits": 47947,
+   "vcol_ms": 10.29,
+   "pq_ms": 3.33
+  },
+  "dataset": "tb_clf_cat_road-safety",
+  "total_rows": 111762,
+  "wall_s": 6.1
+ },
+ {
+  "rows": 111762,
+  "cols": 33,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.069,
+  "low_card_redundancy": 0.715,
+  "low_card_cols": 25,
+  "avg_distinct_ratio": 0.0597,
+  "indep_entropy_B": 1912725,
+  "types": {
+   "int": 25,
+   "float": 8
+  },
+  "vcol_write_ms": 712.3,
+  "vcol_bytes": 3261448,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 953.19,
+  "vcol_zc_bytes": 5486328,
+  "pq_write_ms": 141.51,
+  "pq_bytes": 3156533,
+  "pq19_bytes": 2741226,
+  "pq_over_vcol": 0.97,
+  "pq19_over_vcol": 0.84,
+  "raw_bytes": 29505168,
+  "read_np_vcol_ms": 58.06,
+  "read_np_pq_ms": 16.26,
+  "read_arrow_vcol_ms": 59.32,
+  "read_arrow_pq_ms": 10.18,
+  "proj_num_vcol_ms": 33.07,
+  "proj_num_pq_ms": 1.8,
+  "fetch_common": {
+   "cols": [
+    "Number_of_Casualties"
+   ],
+   "hits": 53410,
+   "vcol_ms": 9.75,
+   "pq_ms": 2.89
+  },
+  "fetch_rare": {
+   "cols": [
+    "Longitude"
+   ],
+   "hits": 1,
+   "vcol_ms": 3.89,
+   "pq_ms": 4.17
+  },
+  "fetch_and2": {
+   "cols": [
+    "Was_Vehicle_Left_Hand_Drive?",
+    "Number_of_Casualties"
+   ],
+   "hits": 29483,
+   "vcol_ms": 10.06,
+   "pq_ms": 3.21
+  },
+  "dataset": "tb_clf_cat_road-safety",
+  "total_rows": 111762,
+  "wall_s": 6.5
+ },
+ {
+  "rows": 100000,
+  "cols": 25,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.075,
+  "low_card_redundancy": NaN,
+  "low_card_cols": 0,
+  "avg_distinct_ratio": 0.3419,
+  "indep_entropy_B": 4179625,
+  "types": {
+   "float": 24,
+   "int": 1
+  },
+  "vcol_write_ms": 942.92,
+  "vcol_bytes": 6780560,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 568.41,
+  "vcol_zc_bytes": 11356016,
+  "pq_write_ms": 186.91,
+  "pq_bytes": 8844270,
+  "pq19_bytes": 7868606,
+  "pq_over_vcol": 1.3,
+  "pq19_over_vcol": 1.16,
+  "raw_bytes": 20000000,
+  "read_np_vcol_ms": 107.48,
+  "read_np_pq_ms": 14.41,
+  "read_arrow_vcol_ms": 107.99,
+  "read_arrow_pq_ms": 12.73,
+  "proj_num_vcol_ms": 76.97,
+  "proj_num_pq_ms": 2.27,
+  "fetch_common": {
+   "cols": [
+    "jet_3_pt"
+   ],
+   "hits": 31,
+   "vcol_ms": 8.99,
+   "pq_ms": 2.85
+  },
+  "fetch_rare": {
+   "cols": [
+    "missing_energy_phi"
+   ],
+   "hits": 1,
+   "vcol_ms": 5.34,
+   "pq_ms": 4.42
+  },
+  "fetch_and2": {
+   "cols": [
+    "lepton_eta",
+    "jet_3_pt"
+   ],
+   "hits": 1,
+   "vcol_ms": 3.62,
+   "pq_ms": 4.18
+  },
+  "dataset": "tb_clf_num_Higgs",
+  "total_rows": 940160,
+  "wall_s": 8.9
+ },
+ {
+  "rows": 940160,
+  "cols": 25,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.075,
+  "low_card_redundancy": NaN,
+  "low_card_cols": 1,
+  "avg_distinct_ratio": 0.1571,
+  "indep_entropy_B": 41472399,
+  "types": {
+   "float": 24,
+   "int": 1
+  },
+  "vcol_write_ms": 12236.24,
+  "vcol_bytes": 59142864,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 8829.31,
+  "vcol_zc_bytes": 91783240,
+  "pq_write_ms": 1211.04,
+  "pq_bytes": 65433921,
+  "pq19_bytes": 60491366,
+  "pq_over_vcol": 1.11,
+  "pq19_over_vcol": 1.02,
+  "raw_bytes": 188032000,
+  "read_np_vcol_ms": 784.35,
+  "read_np_pq_ms": 136.15,
+  "read_arrow_vcol_ms": 744.32,
+  "read_arrow_pq_ms": 69.38,
+  "proj_num_vcol_ms": 471.27,
+  "proj_num_pq_ms": 9.12,
+  "fetch_common": {
+   "cols": [
+    "jet_3_pt"
+   ],
+   "hits": 213,
+   "vcol_ms": 85.32,
+   "pq_ms": 12.4
+  },
+  "fetch_rare": {
+   "cols": [
+    "missing_energy_phi"
+   ],
+   "hits": 1,
+   "vcol_ms": 37.53,
+   "pq_ms": 24.87
+  },
+  "fetch_and2": {
+   "cols": [
+    "target",
+    "jet_3_pt"
+   ],
+   "hits": 50,
+   "vcol_ms": 90.5,
+   "pq_ms": 12.64
+  },
+  "dataset": "tb_clf_num_Higgs",
+  "total_rows": 940160,
+  "wall_s": 65.5
+ },
+ {
+  "rows": 72998,
+  "cols": 51,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.82,
+  "low_card_redundancy": NaN,
+  "low_card_cols": 1,
+  "avg_distinct_ratio": 0.8216,
+  "indep_entropy_B": 7071491,
+  "types": {
+   "float": 50,
+   "bool": 1
+  },
+  "vcol_write_ms": 733.28,
+  "vcol_bytes": 23990136,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 453.34,
+  "vcol_zc_bytes": 28521736,
+  "pq_write_ms": 443.62,
+  "pq_bytes": 28869721,
+  "pq19_bytes": 20166176,
+  "pq_over_vcol": 1.2,
+  "pq19_over_vcol": 0.84,
+  "raw_bytes": 29272198,
+  "read_np_vcol_ms": 161.79,
+  "read_np_pq_ms": 32.53,
+  "read_arrow_vcol_ms": 161.27,
+  "read_arrow_pq_ms": 24.96,
+  "proj_num_vcol_ms": 81.88,
+  "proj_num_pq_ms": 3.44,
+  "fetch_common": {
+   "cols": [
+    "ParticleID_0"
+   ],
+   "hits": 173,
+   "vcol_ms": 6.53,
+   "pq_ms": 3.54
+  },
+  "fetch_rare": {
+   "cols": [
+    "ParticleID_25"
+   ],
+   "hits": 1,
+   "vcol_ms": 6.46,
+   "pq_ms": 3.56
+  },
+  "fetch_and2": {
+   "cols": [
+    "signal",
+    "ParticleID_0"
+   ],
+   "hits": 1,
+   "vcol_ms": 8.1,
+   "pq_ms": 3.76
+  },
+  "dataset": "tb_clf_num_MiniBooNE",
+  "total_rows": 72998,
+  "wall_s": 14.8
+ },
+ {
+  "rows": 100000,
+  "cols": 11,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.202,
+  "low_card_redundancy": 0.486,
+  "low_card_cols": 4,
+  "avg_distinct_ratio": 0.0127,
+  "indep_entropy_B": 1006877,
+  "types": {
+   "float": 10,
+   "int": 1
+  },
+  "vcol_write_ms": 249.45,
+  "vcol_bytes": 1231104,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 363.63,
+  "vcol_zc_bytes": 1763696,
+  "pq_write_ms": 33.44,
+  "pq_bytes": 1182493,
+  "pq19_bytes": 1175276,
+  "pq_over_vcol": 0.96,
+  "pq19_over_vcol": 0.95,
+  "raw_bytes": 8800000,
+  "read_np_vcol_ms": 18.43,
+  "read_np_pq_ms": 3.6,
+  "read_arrow_vcol_ms": 18.07,
+  "read_arrow_pq_ms": 4.29,
+  "proj_num_vcol_ms": 11.9,
+  "proj_num_pq_ms": 1.61,
+  "fetch_common": {
+   "cols": [
+    "X4"
+   ],
+   "hits": 6966,
+   "vcol_ms": 3.74,
+   "pq_ms": 2.17
+  },
+  "fetch_rare": {
+   "cols": [
+    "X6"
+   ],
+   "hits": 1,
+   "vcol_ms": 3.58,
+   "pq_ms": 1.93
+  },
+  "fetch_and2": {
+   "cols": [
+    "X3",
+    "X4"
+   ],
+   "hits": 35,
+   "vcol_ms": 3.6,
+   "pq_ms": 2.74
+  },
+  "dataset": "tb_clf_num_covertype",
+  "total_rows": 566602,
+  "wall_s": 2.3
+ },
+ {
+  "rows": 566602,
+  "cols": 11,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.17,
+  "low_card_redundancy": 0.482,
+  "low_card_cols": 5,
+  "avg_distinct_ratio": 0.0026,
+  "indep_entropy_B": 5786381,
+  "types": {
+   "float": 10,
+   "int": 1
+  },
+  "vcol_write_ms": 1924.74,
+  "vcol_bytes": 5514192,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 2413.71,
+  "vcol_zc_bytes": 9478312,
+  "pq_write_ms": 166.57,
+  "pq_bytes": 6307187,
+  "pq19_bytes": 6162554,
+  "pq_over_vcol": 1.14,
+  "pq19_over_vcol": 1.12,
+  "raw_bytes": 49860976,
+  "read_np_vcol_ms": 100.63,
+  "read_np_pq_ms": 41.17,
+  "read_arrow_vcol_ms": 98.36,
+  "read_arrow_pq_ms": 15.39,
+  "proj_num_vcol_ms": 66.3,
+  "proj_num_pq_ms": 8.69,
+  "fetch_common": {
+   "cols": [
+    "X2"
+   ],
+   "hits": 6140,
+   "vcol_ms": 16.33,
+   "pq_ms": 8.1
+  },
+  "fetch_rare": {
+   "cols": [
+    "X10"
+   ],
+   "hits": 1,
+   "vcol_ms": 19.46,
+   "pq_ms": 9.23
+  },
+  "fetch_and2": {
+   "cols": [
+    "Y",
+    "X2"
+   ],
+   "hits": 517,
+   "vcol_ms": 8.97,
+   "pq_ms": 8.6
+  },
+  "dataset": "tb_clf_num_covertype",
+  "total_rows": 566602,
+  "wall_s": 7.9
+ },
+ {
+  "rows": 100000,
+  "cols": 6,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.086,
+  "low_card_redundancy": 0.004,
+  "low_card_cols": 2,
+  "avg_distinct_ratio": 0.0066,
+  "indep_entropy_B": 508010,
+  "types": {
+   "int": 2,
+   "float": 4
+  },
+  "vcol_write_ms": 258.32,
+  "vcol_bytes": 578952,
+  "layout": "flat",
+  "vcol_zc_write_ms": 197.07,
+  "vcol_zc_bytes": 968304,
+  "pq_write_ms": 15.63,
+  "pq_bytes": 547106,
+  "pq19_bytes": 543366,
+  "pq_over_vcol": 0.94,
+  "pq19_over_vcol": 0.94,
+  "raw_bytes": 4800000,
+  "read_np_vcol_ms": 7.38,
+  "read_np_pq_ms": 3.78,
+  "read_arrow_vcol_ms": 7.14,
+  "read_arrow_pq_ms": 3.2,
+  "proj_num_vcol_ms": 3.55,
+  "proj_num_pq_ms": 1.41,
+  "fetch_common": {
+   "cols": [
+    "Distance"
+   ],
+   "hits": 999,
+   "vcol_ms": 2.11,
+   "pq_ms": 2.21
+  },
+  "fetch_rare": {
+   "cols": [
+    "CRSArrTime"
+   ],
+   "hits": 1,
+   "vcol_ms": 2.3,
+   "pq_ms": 2.12
+  },
+  "fetch_and2": {
+   "cols": [
+    "Month",
+    "Distance"
+   ],
+   "hits": 4,
+   "vcol_ms": 2.24,
+   "pq_ms": 2.45
+  },
+  "dataset": "tb_reg_cat_Airlines_DepDelay_1M",
+  "total_rows": 1000000,
+  "wall_s": 1.7
+ },
+ {
+  "rows": 1000000,
+  "cols": 6,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.087,
+  "low_card_redundancy": 0.004,
+  "low_card_cols": 2,
+  "avg_distinct_ratio": 0.0009,
+  "indep_entropy_B": 5247432,
+  "types": {
+   "int": 2,
+   "float": 4
+  },
+  "vcol_write_ms": 3285.47,
+  "vcol_bytes": 5256808,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 2529.09,
+  "vcol_zc_bytes": 9524432,
+  "pq_write_ms": 146.24,
+  "pq_bytes": 5540404,
+  "pq19_bytes": 5441097,
+  "pq_over_vcol": 1.05,
+  "pq19_over_vcol": 1.04,
+  "raw_bytes": 48000000,
+  "read_np_vcol_ms": 114.77,
+  "read_np_pq_ms": 34.96,
+  "read_arrow_vcol_ms": 115.22,
+  "read_arrow_pq_ms": 13.46,
+  "proj_num_vcol_ms": 85.69,
+  "proj_num_pq_ms": 8.47,
+  "fetch_common": {
+   "cols": [
+    "CRSDepTime"
+   ],
+   "hits": 16532,
+   "vcol_ms": 13.97,
+   "pq_ms": 20.05
+  },
+  "fetch_rare": {
+   "cols": [
+    "Distance"
+   ],
+   "hits": 1,
+   "vcol_ms": 23.3,
+   "pq_ms": 10.48
+  },
+  "fetch_and2": {
+   "cols": [
+    "Month",
+    "CRSDepTime"
+   ],
+   "hits": 328,
+   "vcol_ms": 13.8,
+   "pq_ms": 15.35
+  },
+  "dataset": "tb_reg_cat_Airlines_DepDelay_1M",
+  "total_rows": 1000000,
+  "wall_s": 9.6
+ },
+ {
+  "rows": 100000,
+  "cols": 125,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.068,
+  "low_card_redundancy": 0.385,
+  "low_card_cols": 30,
+  "avg_distinct_ratio": 0.0094,
+  "indep_entropy_B": 2322777,
+  "types": {
+   "int": 110,
+   "float": 15
+  },
+  "vcol_write_ms": 1611.66,
+  "vcol_bytes": 3437680,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 1266.85,
+  "vcol_zc_bytes": 9230136,
+  "pq_write_ms": 254.6,
+  "pq_bytes": 3740441,
+  "pq19_bytes": 3676821,
+  "pq_over_vcol": 1.09,
+  "pq19_over_vcol": 1.07,
+  "raw_bytes": 100000000,
+  "read_np_vcol_ms": 181.73,
+  "read_np_pq_ms": 50.63,
+  "read_arrow_vcol_ms": 174.96,
+  "read_arrow_pq_ms": 22.88,
+  "proj_num_vcol_ms": 99.84,
+  "proj_num_pq_ms": 2.66,
+  "fetch_common": {
+   "cols": [
+    "cat63"
+   ],
+   "hits": 99947,
+   "vcol_ms": 18.91,
+   "pq_ms": 4.06
+  },
+  "fetch_rare": {
+   "cols": [
+    "loss"
+   ],
+   "hits": 1,
+   "vcol_ms": 4.11,
+   "pq_ms": 4.8
+  },
+  "fetch_and2": {
+   "cols": [
+    "cat1",
+    "cat63"
+   ],
+   "hits": 24563,
+   "vcol_ms": 15.88,
+   "pq_ms": 3.95
+  },
+  "dataset": "tb_reg_cat_Allstate_Claims_Severity",
+  "total_rows": 188318,
+  "wall_s": 11.7
+ },
+ {
+  "rows": 188318,
+  "cols": 125,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.069,
+  "low_card_redundancy": 0.383,
+  "low_card_cols": 30,
+  "avg_distinct_ratio": 0.008,
+  "indep_entropy_B": 4395188,
+  "types": {
+   "int": 110,
+   "float": 15
+  },
+  "vcol_write_ms": 3568.66,
+  "vcol_bytes": 6288360,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 3055.84,
+  "vcol_zc_bytes": 17210280,
+  "pq_write_ms": 479.03,
+  "pq_bytes": 6832207,
+  "pq19_bytes": 6732084,
+  "pq_over_vcol": 1.09,
+  "pq19_over_vcol": 1.07,
+  "raw_bytes": 188318000,
+  "read_np_vcol_ms": 341.36,
+  "read_np_pq_ms": 93.23,
+  "read_arrow_vcol_ms": 322.47,
+  "read_arrow_pq_ms": 37.31,
+  "proj_num_vcol_ms": 179.51,
+  "proj_num_pq_ms": 2.94,
+  "fetch_common": {
+   "cols": [
+    "cat63"
+   ],
+   "hits": 188239,
+   "vcol_ms": 34.2,
+   "pq_ms": 4.06
+  },
+  "fetch_rare": {
+   "cols": [
+    "loss"
+   ],
+   "hits": 1,
+   "vcol_ms": 6.08,
+   "pq_ms": 7.07
+  },
+  "fetch_and2": {
+   "cols": [
+    "cat1",
+    "cat63"
+   ],
+   "hits": 46762,
+   "vcol_ms": 29.49,
+   "pq_ms": 5.3
+  },
+  "dataset": "tb_reg_cat_Allstate_Claims_Severity",
+  "total_rows": 188318,
+  "wall_s": 23.7
+ },
+ {
+  "rows": 100000,
+  "cols": 12,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.228,
+  "low_card_redundancy": 0.746,
+  "low_card_cols": 9,
+  "avg_distinct_ratio": 0.0008,
+  "indep_entropy_B": 542332,
+  "types": {
+   "int": 5,
+   "float": 7
+  },
+  "vcol_write_ms": 178.69,
+  "vcol_bytes": 282608,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 230.61,
+  "vcol_zc_bytes": 1058856,
+  "pq_write_ms": 28.84,
+  "pq_bytes": 368364,
+  "pq19_bytes": 329534,
+  "pq_over_vcol": 1.3,
+  "pq19_over_vcol": 1.17,
+  "raw_bytes": 9600000,
+  "read_np_vcol_ms": 19.51,
+  "read_np_pq_ms": 6.87,
+  "read_arrow_vcol_ms": 19.7,
+  "read_arrow_pq_ms": 7.99,
+  "proj_num_vcol_ms": 17.2,
+  "proj_num_pq_ms": 1.31,
+  "fetch_common": {
+   "cols": [
+    "windspeed_avg"
+   ],
+   "hits": 8175,
+   "vcol_ms": 3.09,
+   "pq_ms": 2.51
+  },
+  "fetch_rare": {
+   "cols": [
+    "delay"
+   ],
+   "hits": 1,
+   "vcol_ms": 2.47,
+   "pq_ms": 2.3
+  },
+  "fetch_and2": {
+   "cols": [
+    "direction",
+    "windspeed_avg"
+   ],
+   "hits": 1396,
+   "vcol_ms": 3.1,
+   "pq_ms": 8.8
+  },
+  "dataset": "tb_reg_cat_delays_zurich_transport",
+  "total_rows": 5210000,
+  "wall_s": 2.2
+ },
+ {
+  "rows": 1000000,
+  "cols": 12,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.145,
+  "low_card_redundancy": 0.741,
+  "low_card_cols": 11,
+  "avg_distinct_ratio": 0.0002,
+  "indep_entropy_B": 6589920,
+  "types": {
+   "int": 5,
+   "float": 7
+  },
+  "vcol_write_ms": 4327.63,
+  "vcol_bytes": 2734056,
+  "layout": "flat",
+  "vcol_zc_write_ms": 3518.86,
+  "vcol_zc_bytes": 11022184,
+  "pq_write_ms": 269.33,
+  "pq_bytes": 3984224,
+  "pq19_bytes": 3501600,
+  "pq_over_vcol": 1.46,
+  "pq19_over_vcol": 1.28,
+  "raw_bytes": 96000000,
+  "read_np_vcol_ms": 123.24,
+  "read_np_pq_ms": 54.87,
+  "read_arrow_vcol_ms": 124.01,
+  "read_arrow_pq_ms": 20.53,
+  "proj_num_vcol_ms": 49.07,
+  "proj_num_pq_ms": 7.3,
+  "fetch_common": {
+   "cols": [
+    "windspeed_avg"
+   ],
+   "hits": 57532,
+   "vcol_ms": 21.58,
+   "pq_ms": 14.52
+  },
+  "fetch_rare": {
+   "cols": [
+    "delay"
+   ],
+   "hits": 1,
+   "vcol_ms": 21.44,
+   "pq_ms": 11.91
+  },
+  "fetch_and2": {
+   "cols": [
+    "direction",
+    "windspeed_avg"
+   ],
+   "hits": 28661,
+   "vcol_ms": 25.53,
+   "pq_ms": 16.17
+  },
+  "dataset": "tb_reg_cat_delays_zurich_transport",
+  "total_rows": 5210000,
+  "wall_s": 13.2
+ },
+ {
+  "rows": 100000,
+  "cols": 4,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.42,
+  "low_card_redundancy": NaN,
+  "low_card_cols": 0,
+  "avg_distinct_ratio": 0.736,
+  "indep_entropy_B": 699466,
+  "types": {
+   "int": 1,
+   "float": 3
+  },
+  "vcol_write_ms": 106.13,
+  "vcol_bytes": 1988760,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 71.75,
+  "vcol_zc_bytes": 2601352,
+  "pq_write_ms": 43.89,
+  "pq_bytes": 2778263,
+  "pq19_bytes": 2270476,
+  "pq_over_vcol": 1.4,
+  "pq19_over_vcol": 1.14,
+  "raw_bytes": 3200000,
+  "read_np_vcol_ms": 7.11,
+  "read_np_pq_ms": 5.39,
+  "read_arrow_vcol_ms": 7.28,
+  "read_arrow_pq_ms": 4.44,
+  "proj_num_vcol_ms": 2.93,
+  "proj_num_pq_ms": 3.22,
+  "fetch_common": {
+   "cols": [
+    "Average_Medicare_Payments"
+   ],
+   "hits": 5,
+   "vcol_ms": 2.51,
+   "pq_ms": 4.29
+  },
+  "fetch_rare": {
+   "cols": [
+    "Average_Covered_Charges"
+   ],
+   "hits": 1,
+   "vcol_ms": 2.59,
+   "pq_ms": 4.05
+  },
+  "fetch_and2": {
+   "cols": [
+    "Total_Discharges",
+    "Average_Medicare_Payments"
+   ],
+   "hits": 1,
+   "vcol_ms": 2.45,
+   "pq_ms": 4.3
+  },
+  "dataset": "tb_reg_cat_medical_charges",
+  "total_rows": 163065,
+  "wall_s": 1.9
+ },
+ {
+  "rows": 163065,
+  "cols": 4,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.408,
+  "low_card_redundancy": NaN,
+  "low_card_cols": 0,
+  "avg_distinct_ratio": 0.7288,
+  "indep_entropy_B": 1184271,
+  "types": {
+   "int": 1,
+   "float": 3
+  },
+  "vcol_write_ms": 181.96,
+  "vcol_bytes": 3231696,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 132.06,
+  "vcol_zc_bytes": 4241264,
+  "pq_write_ms": 95.54,
+  "pq_bytes": 4326312,
+  "pq19_bytes": 3573872,
+  "pq_over_vcol": 1.34,
+  "pq19_over_vcol": 1.11,
+  "raw_bytes": 5218080,
+  "read_np_vcol_ms": 11.87,
+  "read_np_pq_ms": 8.14,
+  "read_arrow_vcol_ms": 12.15,
+  "read_arrow_pq_ms": 6.71,
+  "proj_num_vcol_ms": 4.63,
+  "proj_num_pq_ms": 5.35,
+  "fetch_common": {
+   "cols": [
+    "Average_Medicare_Payments"
+   ],
+   "hits": 5,
+   "vcol_ms": 4.19,
+   "pq_ms": 6.22
+  },
+  "fetch_rare": {
+   "cols": [
+    "Average_Covered_Charges"
+   ],
+   "hits": 1,
+   "vcol_ms": 3.66,
+   "pq_ms": 5.5
+  },
+  "fetch_and2": {
+   "cols": [
+    "Total_Discharges",
+    "Average_Medicare_Payments"
+   ],
+   "hits": 1,
+   "vcol_ms": 4.38,
+   "pq_ms": 6.09
+  },
+  "dataset": "tb_reg_cat_medical_charges",
+  "total_rows": 163065,
+  "wall_s": 3.2
+ },
+ {
+  "rows": 100000,
+  "cols": 10,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.091,
+  "low_card_redundancy": 0.463,
+  "low_card_cols": 8,
+  "avg_distinct_ratio": 0.0042,
+  "indep_entropy_B": 519965,
+  "types": {
+   "int": 7,
+   "float": 3
+  },
+  "vcol_write_ms": 315.09,
+  "vcol_bytes": 452184,
+  "layout": "flat",
+  "vcol_zc_write_ms": 248.91,
+  "vcol_zc_bytes": 1072832,
+  "pq_write_ms": 24.16,
+  "pq_bytes": 467846,
+  "pq19_bytes": 453444,
+  "pq_over_vcol": 1.03,
+  "pq19_over_vcol": 1.0,
+  "raw_bytes": 8000000,
+  "read_np_vcol_ms": 9.25,
+  "read_np_pq_ms": 3.41,
+  "read_arrow_vcol_ms": 9.91,
+  "read_arrow_pq_ms": 3.91,
+  "proj_num_vcol_ms": 4.15,
+  "proj_num_pq_ms": 1.35,
+  "fetch_common": {
+   "cols": [
+    "tolls_amount"
+   ],
+   "hits": 97968,
+   "vcol_ms": 2.5,
+   "pq_ms": 2.23
+  },
+  "fetch_rare": {
+   "cols": [
+    "total_amount"
+   ],
+   "hits": 1,
+   "vcol_ms": 2.13,
+   "pq_ms": 2.46
+  },
+  "fetch_and2": {
+   "cols": [
+    "lpep_pickup_datetime_day",
+    "tolls_amount"
+   ],
+   "hits": 22142,
+   "vcol_ms": 2.53,
+   "pq_ms": 2.64
+  },
+  "dataset": "tb_reg_num_nyc-taxi-green-dec-2016",
+  "total_rows": 581835,
+  "wall_s": 2.0
+ },
+ {
+  "rows": 581835,
+  "cols": 10,
+  "skipped": [],
+  "null_share": 0.0,
+  "mean_abs_pearson": 0.083,
+  "low_card_redundancy": 0.548,
+  "low_card_cols": 8,
+  "avg_distinct_ratio": 0.0013,
+  "indep_entropy_B": 3405870,
+  "types": {
+   "int": 7,
+   "float": 3
+  },
+  "vcol_write_ms": 2370.9,
+  "vcol_bytes": 2423312,
+  "layout": "volumetric",
+  "vcol_zc_write_ms": 1860.9,
+  "vcol_zc_bytes": 6729896,
+  "pq_write_ms": 118.14,
+  "pq_bytes": 2661359,
+  "pq19_bytes": 2580556,
+  "pq_over_vcol": 1.1,
+  "pq19_over_vcol": 1.06,
+  "raw_bytes": 46546800,
+  "read_np_vcol_ms": 110.99,
+  "read_np_pq_ms": 26.27,
+  "read_arrow_vcol_ms": 107.42,
+  "read_arrow_pq_ms": 12.52,
+  "proj_num_vcol_ms": 71.92,
+  "proj_num_pq_ms": 6.09,
+  "fetch_common": {
+   "cols": [
+    "lpep_pickup_datetime_minute"
+   ],
+   "hits": 9996,
+   "vcol_ms": 13.99,
+   "pq_ms": 7.72
+  },
+  "fetch_rare": {
+   "cols": [
+    "total_amount"
+   ],
+   "hits": 1,
+   "vcol_ms": 6.62,
+   "pq_ms": 9.07
+  },
+  "fetch_and2": {
+   "cols": [
+    "passenger_count",
+    "lpep_pickup_datetime_minute"
+   ],
+   "hits": 178,
+   "vcol_ms": 14.73,
+   "pq_ms": 10.33
+  },
+  "dataset": "tb_reg_num_nyc-taxi-green-dec-2016",
+  "total_rows": 581835,
+  "wall_s": 7.6
+ }
+]

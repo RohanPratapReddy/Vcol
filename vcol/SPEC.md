@@ -200,8 +200,9 @@ Time zones: timezone-aware datetimes are stored as UTC instants with `tz_aware` 
 | 16 | bss | Byte-stream splitting of fixed-width values, applied before the file codec |
 | 17 | nibble | Two 4-bit values per byte, **high nibble first** (element 0 in bits 7-4); an odd count leaves the last low nibble zero |
 | 18 | text_zstd_dict | Text column compressed with zstd and an embedded dictionary (§6.1) |
+| 19 | blocked | Numeric column stored as independently compressed blocks behind a checked index (§6.2) |
 
-Code 19 and above are reserved. The Python `AdaptiveTextCodec` (Huffman plus LZMA) is not part of VCL7.
+Code 20 and above are reserved. The Python `AdaptiveTextCodec` (Huffman plus LZMA) is not part of VCL7.
 
 A reader MUST reject a file that uses a codec it does not implement. `raw_len` is checked against a reader-configured cap before decoding.
 
@@ -224,6 +225,44 @@ u8  frame[...]          (one zstd frame of the decoded form, compressed with the
 
 A reader checks `dict_len` against the blob length, `offsets` monotonic and in range, and each value is valid UTF-8.
 
+### 6.2 Blocked columns (`blocked`)
+
+For numeric columns (not text, not validity) that are large enough for random access to matter. A reader can
+answer a lookup by decoding one block instead of the whole column. The decoded form is the same as for the
+other numeric codecs: `n_values` values of the logical type, `raw_len = n_values * itemsize`.
+
+Stored blob (all integers little-endian):
+
+```
+u32 version        (1)
+u32 block_values   (MUST equal 65536 / itemsize)
+u32 n_blocks       (MUST equal ceil(n_values / block_values))
+u32 flags          bit0 = values are byte-stream-split inside each block
+                   bit1 = FIRST keys present      bit2 = PREFIX keys present   (bits 1 and 2 are exclusive)
+u32 index_crc32    CRC-32 of everything from `offsets` to the end of `keys`
+u32 offsets[n_blocks + 1]   (offsets[0] = 0, non-decreasing, offsets[n_blocks] = payload length; relative to the payload)
+u32 crcs[n_blocks]          CRC-32 of each compressed block
+u64 keys[n_blocks]          only when bit1 or bit2 is set
+u8  payload[...]            the blocks, each one a complete file-codec frame (zstd or zlib)
+```
+
+Block `b` decodes to `block_values` values (the last block holds the remainder). Blocks use the file codec,
+so there is no reason to write a blocked column into a file whose file codec is `none` (those files are read in place); a reader still decodes one correctly, treating each block as stored.
+
+- **FIRST keys**: `keys[b]` is the first value of block `b`, widened to 64 bits. Used only for a column with the SORTED flag,
+  so a reader binary-searches the keys, then searches inside one block.
+- **PREFIX keys**: only for the row-permutation column in delta mode (mode 2). `keys[b]` is the running sum, modulo 2^32, of all
+  stored deltas before block `b`. Decoding block `b` therefore starts from `keys[b]`.
+
+A reader that answers a query from a blocked column checks the index CRC and the CRC of each block it reads. The
+whole-blob CRC in the COLUMNS record is still the CRC of the stored blob and is checked by full verification.
+
+Consequence: when the row permutation is blocked, a query checks that each permutation value it reads is in range, but the
+check that the permutation is a bijection happens when the column is decoded in full (`verify`, `dump`, or a full read).
+
+A writer should use this codec only when the blocked form is not much larger than the single-blob form (the
+reference writer allows 6%) and only for columns of at least 256 KiB raw.
+
 ## 7. Validation (reader MUST enforce)
 
 1. Prefix and CRC checks from §2.1.
@@ -233,7 +272,7 @@ A reader checks `dict_len` against the blob length, `offsets` monotonic and in r
 5. CHUNKS ordering, `chunk_id == index`, and total rows match.
 6. MSB_DIR sort order and CHUNK_REFS range checks.
 7. Blob CRCs verified on first access (or all at open in strict mode).
-8. Decompressed size must equal `raw_len`.
+8. Decompressed size must equal `raw_len`. Blocked columns (§6.2): geometry fixed by the format, index CRC, offsets monotonic and ending at the payload length, per-block CRC and decoded size; the codec is not allowed on text or validity columns.
 9. Validity: `has_validity` agrees with `validity_col`; the target is a validity column (logical type 15, `table_id` `0xFFFFFFFF`, `n_values` = row count, `raw_len` = `ceil(n / 8)`, zero padding bits); transform `param` has no unknown bits and `orig_ltype <= 13`; every transform has at least one sub-column; META_JSON, when read, is a bounded JSON object whose `tz` keys name existing columns.
 
 ## 8. Versioning

@@ -1,5 +1,5 @@
 """The standalone C tool (`vcol inspect|verify|dump`) must agree with the Python reader and survive bad files."""
-import csv, io, json, os, struct, subprocess, sys, tempfile, unittest, zlib
+import csv, io, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -289,14 +289,25 @@ class Hostile(Base):
 
 
 class FuzzRegressions(Base):
-    """Inputs the libFuzzer run once broke the reader with must now exit cleanly."""
+    """Inputs the fuzzer once broke the reader with must now be handled cleanly (checksums skipped, as in the fuzz build)."""
 
     def test_regression_seeds(self):
-        d = os.path.join(HERE, "..", "fuzz", "regress")
-        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-            with self.subTest(seed=name):
-                p = run(["dump", "--format", "jsonl", os.path.join(d, name)])
-                self.assertIn(p.returncode, (0, 1))
+        d = os.path.join(ROOT, "fuzz", "regress")
+        seeds = [os.path.join(d, n) for n in sorted(os.listdir(d))] if os.path.isdir(d) else []
+        self.assertTrue(seeds)
+        out = os.path.join(tempfile.mkdtemp(prefix="vcolreplay"), "replay")
+        self.addCleanup(shutil.rmtree, os.path.dirname(out), ignore_errors=True)
+        cmd = ["gcc", "-g", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-DVCOL_FUZZ_SKIP_CRC",
+               "-std=gnu11", os.path.join(ROOT, "fuzz", "replay_main.c"), os.path.join(ROOT, "fuzz", "fuzz_reader.c"),
+               os.path.join(ROOT, "vcol_read.c"), os.path.join(ROOT, "vcol_core.c"), "-o", out, "-ldl", "-lz", "-lm"]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True)
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            self.skipTest(f"no sanitizer toolchain: {getattr(e, 'stderr', e)}")
+        for seed in seeds:
+            with self.subTest(seed=os.path.basename(seed)):
+                p = subprocess.run([out, seed], capture_output=True, timeout=60, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1"})
+                self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace")[-600:])
 
 
 if __name__ == "__main__":

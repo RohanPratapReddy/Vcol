@@ -53,7 +53,7 @@ except ImportError:
 # =====================================================================
 
 from vcol_format import (  # noqa: E402
-    CODEC_BSS, CODEC_NONE, CODEC_TEXT_ZSTD_DICT, CODEC_ZLIB, CODEC_ZSTD, DTYPE_TO_LTYPE, FLAG_PARQUET,
+    CODEC_BLOCKED, CODEC_BSS, CODEC_NONE, CODEC_TEXT_ZSTD_DICT, CODEC_ZLIB, CODEC_ZSTD, DTYPE_TO_LTYPE, FLAG_PARQUET,
     LT_BOOL, LT_DECIMAL, LT_FLOAT32, LT_TIMESTAMP, LT_UINT32, LT_UTF8, LT_VALIDITY,
     LTYPE_TO_DTYPE, column_dtype_str, make_param, NO_TABLE, PREFIX_SIZE, VcolFormatError,
     build_header, build_prefix, parse_header, parse_meta_json, parse_prefix, split_param, to_reader_meta,
@@ -125,6 +125,87 @@ def bss_decode(buf: bytes | memoryview, dtype: np.dtype, count: int) -> np.ndarr
     itemsize = dtype.itemsize
     mat = np.frombuffer(buf, dtype=np.uint8).reshape(itemsize, count)
     return np.ascontiguousarray(mat.T).view(dtype).ravel()
+
+
+# ---------------------------------------------------------------------
+# Blocked numeric columns (codec 19, see SPEC.md "Blocked columns")
+# ---------------------------------------------------------------------
+BLOCK_BYTES = 64 * 1024                 # raw bytes per block
+BLOCKED_MIN_RAW = 256 * 1024            # smaller columns are stored as one blob
+BLOCKED_MAX_GROWTH = 1.06               # a blocked column may be at most 6% larger than the one-blob encoding
+BLK_VERSION = 1
+BLK_F_BSS, BLK_F_FIRST, BLK_F_PREFIX = 1, 2, 4
+_BLK_HEAD = struct.Struct("<5I")
+
+
+def block_values(itemsize: int) -> int:
+    return max(1, BLOCK_BYTES // itemsize)
+
+
+def encode_blocked(raw: np.ndarray, codec_flag: int, bss: bool = False, keys: str = "none") -> bytes:
+    """
+    Independently compressed blocks of `block_values` values behind a small checked index.
+    keys: "first" stores each block's first value (sorted dictionaries: binary search over blocks),
+          "prefix" stores the running sum of the values before each block (delta-coded row permutation).
+    """
+    raw = np.ascontiguousarray(raw)
+    n, isz = len(raw), raw.dtype.itemsize
+    bv = block_values(isz)
+    nb = (n + bv - 1) // bv
+    blocks = []
+    for s in range(0, n, bv):
+        part = raw[s:s + bv]
+        blocks.append(compress_bytes(bss_encode(part) if bss else part.tobytes(), codec_flag))
+    offs = np.zeros(nb + 1, dtype="<u4")
+    offs[1:] = np.cumsum([len(b) for b in blocks], dtype=np.uint64)
+    crcs = np.array([zlib.crc32(b) & 0xFFFFFFFF for b in blocks], dtype="<u4")
+    flags = (BLK_F_BSS if bss else 0)
+    key_bytes = b""
+    if keys == "first":
+        flags |= BLK_F_FIRST
+        key_bytes = np.ascontiguousarray(raw[::bv]).view(f"<u{isz}").astype("<u8").tobytes()
+    elif keys == "prefix":
+        flags |= BLK_F_PREFIX
+        cs = np.cumsum(raw.astype(np.uint64), dtype=np.uint64) & np.uint64(0xFFFFFFFF)
+        k = np.zeros(nb, dtype="<u8")
+        k[1:] = cs[bv - 1::bv][:nb - 1]
+        key_bytes = k.tobytes()
+    index = offs.tobytes() + crcs.tobytes() + key_bytes
+    head = _BLK_HEAD.pack(BLK_VERSION, bv, nb, flags, zlib.crc32(index) & 0xFFFFFFFF)
+    return head + index + b"".join(blocks)
+
+
+def decode_blocked(view: memoryview | bytes, dtype: np.dtype, n: int, codec_flag: int) -> np.ndarray:
+    """All values of a blocked column (a prefix-keyed permutation column yields its stored deltas)."""
+    isz = dtype.itemsize
+    if len(view) < _BLK_HEAD.size:
+        raise VcolFormatError("blocked column: truncated")
+    version, bv, nb, flags, index_crc = _BLK_HEAD.unpack_from(view, 0)
+    if version != BLK_VERSION or flags & ~7 or bv != block_values(isz) or nb != (n + bv - 1) // bv:
+        raise VcolFormatError("blocked column: bad block geometry")
+    key_len = 8 * nb if flags & (BLK_F_FIRST | BLK_F_PREFIX) else 0
+    if flags & BLK_F_FIRST and flags & BLK_F_PREFIX:
+        raise VcolFormatError("blocked column: conflicting key flags")
+    pay = _BLK_HEAD.size + 4 * (nb + 1) + 4 * nb + key_len
+    if pay > len(view):
+        raise VcolFormatError("blocked column: truncated index")
+    if (zlib.crc32(view[_BLK_HEAD.size:pay]) & 0xFFFFFFFF) != index_crc:
+        raise VcolFormatError("blocked column: index CRC mismatch")
+    offs = np.frombuffer(view, dtype="<u4", count=nb + 1, offset=_BLK_HEAD.size)
+    crcs = np.frombuffer(view, dtype="<u4", count=nb, offset=_BLK_HEAD.size + 4 * (nb + 1))
+    if offs[0] != 0 or (np.diff(offs.astype(np.int64)) < 0).any() or int(offs[-1]) != len(view) - pay:
+        raise VcolFormatError("blocked column: bad block offsets")
+    out = np.empty(n, dtype=dtype)
+    for b in range(nb):
+        s, e = b * bv, min(n, (b + 1) * bv)
+        comp = view[pay + int(offs[b]):pay + int(offs[b + 1])]
+        if (zlib.crc32(comp) & 0xFFFFFFFF) != int(crcs[b]):
+            raise VcolFormatError(f"blocked column: block {b} CRC mismatch")
+        buf = decompress_bytes(comp, codec_flag, (e - s) * isz)
+        if len(buf) != (e - s) * isz:
+            raise VcolFormatError(f"blocked column: block {b} has the wrong size")
+        out[s:e] = bss_decode(buf, dtype, e - s) if flags & BLK_F_BSS else np.frombuffer(buf, dtype=dtype)
+    return out
 
 
 def pack_nibbles(arr: np.ndarray) -> bytes:
@@ -975,15 +1056,22 @@ class DecomposingVolumetricEngine:
         zero_copy: bool = False,
         parquet_compression: str = "zstd",
         layout: str = "auto",
+        blocks: str = "auto",
     ):
         """
         layout: "volumetric" groups rows into chunks by their dictionary-id prefixes (fast selective queries,
         but needs a stored row permutation); "flat" keeps rows in input order (no permutation, one chunk);
         "auto" starts volumetric and also tries flat when the permutation is a large share of the file,
         keeping the smaller result.
+        blocks: "auto" stores large sorted dictionaries, per-row columns and the row permutation as independently
+        compressed blocks when that costs at most 6% in size (a lookup then decodes one block instead of the whole
+        column); "never" always stores one blob per column (smallest files, slower selective fetches).
         """
         if layout not in ("auto", "volumetric", "flat"):
             raise ValueError("layout must be 'auto', 'volumetric' or 'flat'")
+        if blocks not in ("auto", "never"):
+            raise ValueError("blocks must be 'auto' or 'never'")
+        self.blocks = blocks
         self.layout = layout
         self.use_tiny_pointers = use_tiny_pointers
         self.store = MultiTableVolumetricStore(use_tiny_pointers=use_tiny_pointers)
@@ -1249,10 +1337,18 @@ def build_vcol_parts(engine: DecomposingVolumetricEngine, zero_copy: bool = Fals
                 ltype = LT_DECIMAL if name in scaled_exp else DTYPE_TO_LTYPE[dt]
                 raw = np.ascontiguousarray(arr)
                 raw_len = raw.nbytes
-                if store.col_is_bss.get((tid, local), False) and codec_flag != CODEC_NONE:
+                use_bss = store.col_is_bss.get((tid, local), False) and codec_flag != CODEC_NONE
+                if use_bss:
                     blob, codec = compress_bytes(bss_encode(raw), codec_flag), CODEC_BSS
                 else:
                     blob, codec = compress_bytes(raw.tobytes(), codec_flag), codec_flag
+                is_sorted_dict = tid != 0 and bool(store.col_is_sorted.get((tid, local), False))
+                if (engine.blocks == "auto" and codec_flag != CODEC_NONE and raw_len >= BLOCKED_MIN_RAW
+                        and (tid == 0 or is_sorted_dict)):
+                    # random access inside the column: a lookup decodes one block, not the column
+                    blocked = encode_blocked(raw, codec_flag, bss=use_bss, keys="first" if is_sorted_dict else "none")
+                    if len(blocked) <= BLOCKED_MAX_GROWTH * len(blob):
+                        blob, codec = blocked, CODEC_BLOCKED
             columns.append({
                 "name": name, "table_id": tid, "local_col": local, "ltype": ltype, "codec": codec,
                 "sorted": bool(store.col_is_sorted.get((tid, local), False)),
@@ -1293,6 +1389,11 @@ def build_vcol_parts(engine: DecomposingVolumetricEngine, zero_copy: bool = Fals
             cands.append((2, codec_flag, compress_bytes(delta.tobytes(), codec_flag)))
             cands.append((2, CODEC_BSS, compress_bytes(bss_encode(delta), codec_flag)))
         mode, pcodec, pblob = min(cands, key=lambda c: len(c[2]))
+        if engine.blocks == "auto" and codec_flag != CODEC_NONE and 4 * n_rows >= BLOCKED_MIN_RAW:
+            blocked = (encode_blocked(delta, codec_flag, bss=pcodec == CODEC_BSS, keys="prefix") if mode == 2
+                       else encode_blocked(plain, codec_flag))
+            if len(blocked) <= BLOCKED_MAX_GROWTH * len(pblob):
+                pcodec, pblob = CODEC_BLOCKED, blocked
         columns.append({
             "name": ROW_PERM_NAME, "table_id": NO_TABLE, "local_col": 0, "ltype": LT_UINT32,
             "codec": pcodec, "sorted": False, "decimal_exp": 0,
@@ -1456,7 +1557,9 @@ class VcolReaderBase:
             dt = np.dtype(column_dtype_str(c))
             if raw_len != n * dt.itemsize:
                 raise VcolFormatError(f"column {col_id}: raw_len does not match n_values")
-            if codec == CODEC_BSS:
+            if codec == CODEC_BLOCKED:
+                arr = decode_blocked(view, dt, n, self._codec_flag)
+            elif codec == CODEC_BSS:
                 dec = decompress_bytes(view, self._codec_flag, raw_len)
                 arr = self._bss_decode(dec, dt, n)
             elif codec == CODEC_NONE:

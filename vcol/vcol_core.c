@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <zlib.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,28 +56,22 @@ static inline uint64_t now_monotonic_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
-static uint32_t g_crc_table[256];
-static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
-
-static void crc32_init_table(void) {
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
-        g_crc_table[i] = c;
-    }
-}
-
 uint32_t vcol_crc32(const uint8_t *data, uint64_t len);
 #ifdef VCOL_FUZZ_SKIP_CRC
 #define VCOL_HDR_CRC_OK(p, n, c) (((void)(p), (void)(n), (void)(c), 1))
 #else
 #define VCOL_HDR_CRC_OK(p, n, c) (crc32_simple((p), (n)) == (c))
 #endif
+/* CRC-32 (IEEE 802.3, the same value as Python's zlib.crc32), computed by zlib's slicing implementation. */
 static uint32_t crc32_simple(const uint8_t *data, uint64_t len) {
-    pthread_once(&g_crc_once, crc32_init_table);
-    uint32_t crc = 0xFFFFFFFFU;
-    for (uint64_t i = 0; i < len; ++i) crc = g_crc_table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
-    return ~crc;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    while (len > 0) {
+        uInt step = len > (1u << 30) ? (1u << 30) : (uInt)len;
+        crc = crc32(crc, data, step);
+        data += step;
+        len -= step;
+    }
+    return (uint32_t)crc;
 }
 
 /* =====================================================================
@@ -309,7 +304,8 @@ static int validate_header(const uint8_t *h, uint64_t hl, uint64_t data_len) {
         if (!in_range(name_off, name_len, str->len)) return 0;
         if (!valid_utf8(h + str->off + name_off, name_len)) return 0;
         if ((boff & 7) || !in_range(boff, blen, data_len)) return 0;
-        if (r[17] != 0 && r[17] != 1 && r[17] != 2 && r[17] != 16 && r[17] != 17 && r[17] != 18) return 0;   /* codec */
+        if (r[17] != 0 && r[17] != 1 && r[17] != 2 && r[17] != 16 && r[17] != 17 && r[17] != 18 && r[17] != 19) return 0;   /* codec */
+        if (r[17] == 19 && (r[16] == 12 || r[16] == 15)) return 0;      /* blocked: numeric columns only */
         if (r[16] < 1 || r[16] > 15) return 0;                         /* logical type */
         if (r[18] & ~3U) return 0;                                     /* col_flags */
         if (r[19] > 18 || (r[19] && r[16] != 14)) return 0;            /* decimal_exp */

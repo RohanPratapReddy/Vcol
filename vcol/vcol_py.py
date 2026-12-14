@@ -26,6 +26,7 @@ from typing import Any, Generator, Iterator
 import numpy as np
 
 from vcol_format import (
+    TRANSFORM_KINDS,
     FLAG_PARQUET,
     PREFIX_SIZE,
     TRAILER_SIZE,
@@ -35,8 +36,11 @@ from vcol_format import (
 )
 from volumetric_engine import (
     CODEC_NONE,
+    NoMatch,
     _eq,
     split_null_predicates,
+    translate_predicates,
+    unesc_text,
     CODEC_ZSTD,
     DecomposingVolumetricEngine,
     HAS_PYARROW,
@@ -68,23 +72,43 @@ class _CStreamTuner(ctypes.Structure):
     ]
 
 
+class _CPred(ctypes.Structure):
+    """Mirror of VcolPred (vcol_read.h)."""
+    _fields_ = [
+        ("column", ctypes.c_void_p), ("column_len", ctypes.c_uint32), ("kind", ctypes.c_int32),
+        ("i", ctypes.c_int64), ("u", ctypes.c_uint64), ("d", ctypes.c_double),
+        ("s", ctypes.c_void_p), ("slen", ctypes.c_uint64),
+    ]
+
+
+class _CTransformInfo(ctypes.Structure):
+    """Mirror of VcolTransformInfo (vcol_read.h)."""
+    _fields_ = [("kind", ctypes.c_int32), ("param", ctypes.c_uint32), ("nsub", ctypes.c_uint32),
+                ("scale_exp", ctypes.c_uint32), ("nullable", ctypes.c_int32)]
+
+
+P_INT, P_UINT, P_FLOAT, P_TEXT = 0, 1, 2, 3
+
+
 def _load_c_lib() -> ctypes.CDLL:
     here = os.path.dirname(os.path.abspath(__file__))
     so_path = os.path.join(here, "libvcol_core.so")
     c_path = os.path.join(here, "vcol_core.c")
     h_path = os.path.join(here, "vcol_core.h")
+    srcs = [c_path] + [os.path.join(here, n) for n in ("vcol_read.c", "vcol_read.h")]
 
     # Auto-compile (or recompile if vcol_core.c / vcol_core.h is newer than .so)
     needs_build = not os.path.exists(so_path)
     if not needs_build and os.path.exists(c_path):
         so_mtime = os.path.getmtime(so_path)
-        if os.path.getmtime(c_path) > so_mtime or (os.path.exists(h_path) and os.path.getmtime(h_path) > so_mtime):
+        if any(os.path.exists(s) and os.path.getmtime(s) > so_mtime for s in srcs + [h_path]):
             needs_build = True
 
     if needs_build:
         if not os.path.exists(c_path):
             raise FileNotFoundError(f"Missing C source: {c_path}")
-        cmd = ["gcc", "-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", c_path, "-o", so_path]
+        cmd = ["gcc", "-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", c_path, os.path.join(here, "vcol_read.c"),
+               "-o", so_path, "-ldl", "-lz", "-lm"]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"Failed to compile vcol_core.c:\n{res.stderr}")
@@ -211,6 +235,27 @@ def _load_c_lib() -> ctypes.CDLL:
     lib.vcol_bsearch_f64.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
     lib.vcol_bsearch_f64.restype = ctypes.c_int64
 
+    lib.vcolf_open.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                               ctypes.c_char_p, ctypes.c_size_t]
+    lib.vcolf_open.restype = ctypes.c_void_p
+    lib.vcolf_close.argtypes = [ctypes.c_void_p]
+    lib.vcolf_close.restype = None
+    lib.vcolf_query.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CPred), ctypes.c_uint32,
+                                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)), ctypes.c_char_p, ctypes.c_size_t]
+    lib.vcolf_query.restype = ctypes.c_int64
+    lib.vcolf_to_original.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
+    lib.vcolf_to_original.restype = ctypes.c_int
+    lib.vcolf_fetch.argtypes = lib.vcolf_query.argtypes
+    lib.vcolf_fetch.restype = ctypes.c_int64
+    lib.vcolf_transform_index.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    lib.vcolf_transform_index.restype = ctypes.c_int32
+    lib.vcolf_transform_info.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(_CTransformInfo)]
+    lib.vcolf_transform_info.restype = ctypes.c_int
+    lib.vcolf_transform_sub_name.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    lib.vcolf_transform_sub_name.restype = ctypes.c_void_p
+    lib.vcolf_free_rows.argtypes = [ctypes.c_void_p]
+    lib.vcolf_free_rows.restype = None
+
     return lib
 
 
@@ -306,9 +351,12 @@ class VcolCReader(VcolReaderBase):
         """
         self.filepath = filepath
         self._file_offset = int(offset)
+        self._length_arg = int(length)
+        self._cfile = None              # None: not opened yet; 0: opening failed (use the Python path)
         self._handle: int | None = None
         self._data = None
         self._pq_table: Any = None
+        self._lazy_pending = False
 
         err = ctypes.c_int(0)
         handle = _LIB.vcol_open_at(filepath.encode("utf-8"), self._file_offset, length, ctypes.byref(err))
@@ -316,6 +364,16 @@ class VcolCReader(VcolReaderBase):
             raise OSError(f"vcol_open failed for {filepath!r} (errno={err.value}); "
                           "file is missing, truncated, corrupt or not VCL7")
         self._handle = handle
+        # The C open above already validated the prefix, header CRC and the whole header structure. The Python
+        # view of the header (needed for full reads, Arrow output, column_info ...) is built on first use, so a
+        # plain equality fetch never pays for it.
+        self._lazy_pending = True
+
+    def _ensure_parsed(self) -> None:
+        if not self._lazy_pending:
+            return
+        self._lazy_pending = False
+        handle = self._handle
         try:
             file_size = int(_LIB.vcol_get_file_size(handle))
             hl = ctypes.c_uint64(0)
@@ -340,7 +398,18 @@ class VcolCReader(VcolReaderBase):
             self.close()
             raise
 
+    def __getattr__(self, name: str):
+        # Only reached when normal lookup fails: an attribute the lazy header parse would have created.
+        if name.startswith("__") or not self.__dict__.get("_lazy_pending", False):
+            raise AttributeError(name)
+        self._ensure_parsed()
+        return object.__getattribute__(self, name)
+
     def close(self) -> None:
+        self._lazy_pending = False
+        if getattr(self, "_cfile", 0):
+            _LIB.vcolf_close(self._cfile)
+            self._cfile = 0
         if getattr(self, "_col_cache", None) is not None:
             self._col_cache.clear()
         self._perm = None
@@ -365,6 +434,145 @@ class VcolCReader(VcolReaderBase):
         out = np.empty(count, dtype=dtype)
         _LIB.vcol_bss_decode(ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p), count, dtype.itemsize, out.ctypes.data)
         return out
+
+    # -- C fetch path ---------------------------------------------------
+    use_c_query = True              # False forces the pure-Python query path (reference for the tests)
+
+    def _c_file(self):
+        h = getattr(self, "_cfile", None)
+        if h is None:
+            err = ctypes.create_string_buffer(256)
+            h = _LIB.vcolf_open(self.filepath.encode("utf-8"), self._file_offset, self._length_arg, 0, err, len(err)) or 0
+            self._cfile = h
+        return h
+
+    @staticmethod
+    def _to_c_preds(mapped: dict[str, Any]):
+        """Stored-column predicates -> (VcolPred array, keepalive) or None when a value cannot match anything
+        (raises TypeError when it is not a type the C path understands)."""
+        arr = (_CPred * len(mapped))()
+        keep: list[Any] = []
+        for k, (name, val) in enumerate(mapped.items()):
+            nb = name.encode("utf-8")
+            keep.append(nb)
+            p = arr[k]
+            p.column = ctypes.cast(ctypes.c_char_p(nb), ctypes.c_void_p)
+            p.column_len = len(nb)
+            if isinstance(val, (bool, np.bool_)):
+                p.kind, p.i = P_INT, int(val)
+            elif isinstance(val, (int, np.integer)):
+                v = int(val)
+                if -(1 << 63) <= v < (1 << 63):
+                    p.kind, p.i = P_INT, v
+                elif v < (1 << 64):
+                    p.kind, p.u = P_UINT, v
+                else:
+                    return None
+            elif isinstance(val, (float, np.floating)):
+                p.kind, p.d = P_FLOAT, float(val)
+            elif isinstance(val, str):
+                try:
+                    sb = unesc_text(val).encode("utf-8")
+                except UnicodeEncodeError:
+                    return None                      # a lone surrogate cannot equal any stored (valid UTF-8) string
+                keep.append(sb)
+                p.kind, p.s, p.slen = P_TEXT, ctypes.cast(ctypes.c_char_p(sb), ctypes.c_void_p), len(sb)
+            else:
+                raise TypeError(type(val))
+        return arr, keep
+
+    def _c_fetch(self, predicates: dict[str, Any]) -> np.ndarray | None:
+        """Complete equality fetch in C without the Python header. None = use the general path."""
+        if not self.use_c_query or any(v is None for v in predicates.values()):
+            return None
+        h = self._c_file()
+        if not h:
+            return None
+        schema: dict[str, tuple[str, list[str]]] = {}
+        params: dict[str, int] = {}
+        info = _CTransformInfo()
+        for col in predicates:
+            idx = _LIB.vcolf_transform_index(h, col.encode("utf-8"), len(col.encode("utf-8")))
+            if idx < 0:
+                raise KeyError(col)
+            _LIB.vcolf_transform_info(h, idx, ctypes.byref(info))
+            kind = TRANSFORM_KINDS[info.kind]
+            if kind in ("float_scaled", "float_scaled_bss"):
+                kind = f"{kind}:{10 ** info.scale_exp}"
+            subs = []
+            ln = ctypes.c_uint32(0)
+            for k in range(info.nsub):
+                ptr = _LIB.vcolf_transform_sub_name(h, idx, k, ctypes.byref(ln))
+                subs.append(ctypes.string_at(ptr, ln.value).decode("utf-8"))
+            schema[col] = (kind, subs)
+            params[col] = info.param
+        try:
+            mapped = translate_predicates(predicates, schema, params)
+        except NoMatch:
+            return np.array([], dtype=np.uint32)
+        try:
+            conv = self._to_c_preds(mapped)
+        except TypeError:
+            return None
+        if conv is None:
+            return np.array([], dtype=np.uint32)
+        arr, _keep = conv
+        rows = ctypes.POINTER(ctypes.c_uint32)()
+        err = ctypes.create_string_buffer(256)
+        n = _LIB.vcolf_fetch(h, arr, len(mapped), ctypes.byref(rows), err, len(err))
+        if n < 0:
+            raise VcolFormatError(err.value.decode("utf-8", "replace") or "query failed")
+        try:
+            return np.ctypeslib.as_array(rows, shape=(n,)).copy() if n else np.array([], dtype=np.uint32)
+        finally:
+            if rows:
+                _LIB.vcolf_free_rows(ctypes.cast(rows, ctypes.c_void_p))
+
+    def query_and(self, predicates: dict[str, Any]) -> np.ndarray:
+        fast = self._c_fetch(predicates)
+        if fast is not None:
+            return fast
+        self._ensure_parsed()
+        return super().query_and(predicates)
+
+    def _to_original(self, rows: np.ndarray) -> np.ndarray:
+        h = self._c_file() if self.use_c_query else 0
+        if not h or len(rows) == 0:
+            return super()._to_original(rows)
+        out = np.array(rows, dtype=np.uint32, order="C", copy=True)
+        err = ctypes.create_string_buffer(256)
+        if _LIB.vcolf_to_original(h, out.ctypes.data, len(out), err, len(err)) != 0:
+            raise VcolFormatError(err.value.decode("utf-8", "replace") or "row permutation failed")
+        return out
+
+    def _physical_query(self, predicates: dict[str, Any]) -> np.ndarray:
+        h = self._c_file() if self.use_c_query else 0
+        if not h:
+            return super()._physical_query(predicates)
+        for c in predicates:
+            if c not in self._transforms:
+                raise KeyError(c)
+        try:
+            mapped = translate_predicates(predicates, self._transforms, self._tparams)
+        except NoMatch:
+            return np.array([], dtype=np.uint32)
+        try:
+            conv = self._to_c_preds(mapped)
+        except TypeError:
+            return super()._physical_query(predicates)
+        if conv is None:
+            return np.array([], dtype=np.uint32)
+        arr, _keep = conv
+        rows = ctypes.POINTER(ctypes.c_uint32)()
+        err = ctypes.create_string_buffer(256)
+        n = _LIB.vcolf_query(h, arr, len(mapped), ctypes.byref(rows), err, len(err))
+        if n < 0:
+            raise VcolFormatError(err.value.decode("utf-8", "replace") or "query failed")
+        try:
+            return np.ctypeslib.as_array(rows, shape=(n,)).copy() if n else np.array([], dtype=np.uint32)
+        finally:
+            if rows:
+                _LIB.vcolf_free_rows(ctypes.cast(rows, ctypes.c_void_p))
 
     def _scan_chunk(self, cid: int, checks: list[tuple[int, int]]) -> np.ndarray:
         if self._codec_flag != CODEC_NONE:

@@ -52,8 +52,8 @@ NO_COLUMN = 0xFFFFFFFF
 
 # Codecs (COLUMNS.codec and prefix default_codec)
 CODEC_NONE, CODEC_ZSTD, CODEC_ZLIB = 0, 1, 2
-CODEC_BSS, CODEC_NIBBLE, CODEC_TEXT_ZSTD_DICT = 16, 17, 18
-_KNOWN_CODECS = {0, 1, 2, 16, 17, 18}
+CODEC_BSS, CODEC_NIBBLE, CODEC_TEXT_ZSTD_DICT, CODEC_BLOCKED = 16, 17, 18, 19
+_KNOWN_CODECS = {0, 1, 2, 16, 17, 18, 19}
 
 # Logical types
 LT_INT8, LT_INT16, LT_INT32, LT_INT64 = 1, 2, 3, 4
@@ -348,6 +348,8 @@ def parse_header(header: bytes | memoryview, data_len: int, header_crc32: int | 
             _fail(f"column {i}: bad decimal_exp")
         if (codec == CODEC_TEXT_ZSTD_DICT) != (ltype == LT_UTF8):
             _fail(f"column {i}: text codec / type mismatch")
+        if codec == CODEC_BLOCKED and ltype in (LT_UTF8, LT_VALIDITY):
+            _fail(f"column {i}: the blocked codec is for numeric columns")
         if vcol != NO_COLUMN and vcol >= c_n:
             _fail(f"column {i}: bad validity column")
         columns.append({
@@ -503,7 +505,8 @@ def to_reader_meta(parsed: dict[str, Any]) -> dict[str, Any]:
     cols = parsed["columns"]
     col_table = {}
     for gid, c in enumerate(cols):
-        codec_name = {CODEC_TEXT_ZSTD_DICT: "text_zstd_dict", CODEC_BSS: "bss"}.get(c["codec"], "raw_numpy")
+        codec_name = {CODEC_TEXT_ZSTD_DICT: "text_zstd_dict", CODEC_BSS: "bss",
+                      CODEC_BLOCKED: "blocked"}.get(c["codec"], "raw_numpy")
         col_table[gid] = [c["name"], c["table_id"], c["blob_off"], c["blob_len"], column_dtype_str(c),
                           c["n_values"], codec_name, c["sorted"]]
     index_meta = {}

@@ -5,8 +5,8 @@ SAN     ?=
 
 all: vcol libvcol_core.so
 
-libvcol_core.so: vcol_core.c vcol_core.h
-	$(CC) $(CFLAGS) $(SAN) -shared -fPIC vcol_core.c -o $@
+libvcol_core.so: vcol_core.c vcol_core.h vcol_read.c vcol_read.h
+	$(CC) $(CFLAGS) $(SAN) -shared -fPIC vcol_core.c vcol_read.c -o $@ -ldl -lz -lm
 
 vcol: vcol_cli.c vcol_read.c vcol_read.h vcol_core.c vcol_core.h
 	$(CC) $(CFLAGS) $(SAN) vcol_cli.c vcol_read.c vcol_core.c -o $@ -ldl -lz -lm
@@ -22,3 +22,10 @@ fuzz: fuzz/fuzz_reader.c vcol_read.c vcol_core.c vcol_read.h vcol_core.h
 	    fuzz/fuzz_reader.c vcol_read.c vcol_core.c -o fuzz/fuzz_reader -ldl -lz -lm
 
 .PHONY: fuzz
+
+# replay saved fuzz inputs without libFuzzer (any compiler with sanitizers)
+replay: fuzz/replay_main.c fuzz/fuzz_reader.c vcol_read.c vcol_core.c
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
+	    fuzz/replay_main.c fuzz/fuzz_reader.c vcol_read.c vcol_core.c -o fuzz/replay -ldl -lz -lm
+
+.PHONY: replay
