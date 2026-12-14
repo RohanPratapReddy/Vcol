@@ -1,0 +1,56 @@
+#ifndef VCOL9_READ_H
+#define VCOL9_READ_H
+/*
+ * VCL9 reader (C). Parses and validates a whole file image, decodes columns, runs equality fetches.
+ * Not thread-safe per V9File (one scratch buffer). zstd is loaded with dlopen (libzstd.so.1); no headers needed.
+ * Every offset, length, count and width in the file is checked before use (see SPEC9.md section 7).
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct V9File V9File;
+
+enum { V9_PLAIN = 0, V9_TEXT = 1, V9_DATETIME = 2, V9_SCALED = 3, V9_BOOL = 4, V9_PERM = 5 };
+#define V9_NO_COL 0xFFFFFFFFu
+
+#define V9_SKIP_CRC 1   /* do not check per-block CRC-32 on reads (header, footer and master are always checked) */
+
+/* Opens an image in memory (the caller keeps `buf` alive and unchanged until v9_close). NULL + err on failure. */
+V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size_t errlen);
+/* Maps `path` read-only and opens it. */
+V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen);
+void v9_close(V9File *f);
+
+uint64_t v9_nrows(const V9File *f);
+uint32_t v9_ncols(const V9File *f);
+const char *v9_col_name(const V9File *f, uint32_t i, uint32_t *len);   /* not NUL-terminated */
+int v9_col_dtype(const V9File *f, uint32_t i);                          /* 1..10, see SPEC9.md section 3 */
+int v9_col_itemsize(const V9File *f, uint32_t i);
+int v9_col_kind(const V9File *f, uint32_t i);                           /* V9_* */
+int32_t v9_col_param(const V9File *f, uint32_t i);
+uint32_t v9_col_valid(const V9File *f, uint32_t i);                     /* validity column index or V9_NO_COL */
+int64_t v9_find_col(const V9File *f, const char *name, uint32_t len);   /* index or -1 */
+
+/* Decodes the physical column into `out` (nrows * itemsize bytes, little-endian values). 0 or -1 + err. */
+int v9_read_column(V9File *f, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen);
+
+/* Equality predicate on the physical value of a column. */
+typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;
+
+/* Rows (ascending, physical order) where all predicates hold. *rows is malloc'ed (free with v9_free). */
+int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
+void v9_free(void *p);
+/* Caps the size of any single decoded column and of a full-table result (default 4 GiB). */
+void v9_set_limit(V9File *f, uint64_t max_column_bytes);
+
+/* Full verification: every block CRC and decode, padding, dictionaries, extension blobs, permutation. 0 or -1 + err. */
+int v9_verify(V9File *f, char *err, size_t errlen);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
