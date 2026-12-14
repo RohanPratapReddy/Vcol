@@ -114,6 +114,8 @@ jobs:
           VCOL_REQUIRE_C: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
           CIBW_ENVIRONMENT_PASS_LINUX: VCOL_REQUIRE_C
           CIBW_BUILD: "cp312-*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28           # the default image has GCC 10.2, too old to build NumPy for the test step
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
           CIBW_BEFORE_ALL_LINUX: "yum install -y zlib-devel || apk add zlib-dev || true"
