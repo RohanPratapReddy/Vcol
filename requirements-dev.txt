@@ -1,0 +1,11 @@
+# Development: tests, linting, building the packages.   pip install -r requirements-dev.txt
+-r vcol/requirements.txt
+-r vcol/requirements-extras.txt
+pyflakes             # static check run before every commit
+pyyaml               # parses .github/workflows/ci.yml in the CI check
+build                # python -m build for sdists and wheels
+wheel
+setuptools>=77
+# the two packages, editable, from this checkout (the C reader is built the first time vcol is imported if gcc and make are present)
+-e ./vcol
+-e ./vcolio

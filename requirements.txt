@@ -1,0 +1,6 @@
+# Install both packages from this checkout:  pip install -r requirements.txt
+# (runtime dependencies only; add -r vcol/requirements-extras.txt for pandas / polars / pyarrow / Excel / DuckDB,
+#  or use requirements-dev.txt for development)
+-r vcol/requirements.txt
+./vcol
+./vcolio

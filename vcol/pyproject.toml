@@ -10,12 +10,47 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["numpy", "zstandard"]
-classifiers = ["Programming Language :: Python :: 3", "Operating System :: POSIX :: Linux", "Operating System :: MacOS"]
+keywords = ["columnar", "file-format", "parquet", "arrow", "pandas", "polars", "compression"]
+dependencies = [
+    "numpy>=1.26",
+    "zstandard>=0.22",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Repository = "https://github.com/RohanPratapReddy/Vcol"
+Specification = "https://github.com/RohanPratapReddy/Vcol/blob/main/vcol/SPEC.md"
 
 [project.optional-dependencies]
-convert = ["pyarrow"]
-excel = ["pyarrow", "openpyxl"]
+# convert Parquet / Arrow IPC / CSV / JSONL, and use Table.to_arrow()
+convert = ["pyarrow>=15"]
+# .xlsx in and out
+excel = ["pyarrow>=15", "openpyxl>=3.1"]
+# vcol.read(..., engine="pandas") and Table.to_pandas()
+pandas = ["pandas>=2.1", "pyarrow>=15"]
+# vcol.read(..., engine="polars") and Table.to_polars()
+polars = ["polars", "pyarrow>=15"]
+# SQL over a Table (the Arrow PyCapsule interface)
+duckdb = ["duckdb", "pyarrow>=15"]
+all = ["pyarrow>=15", "openpyxl>=3.1", "pandas>=2.1", "polars", "duckdb"]
+# what the test suite and the release build need
+dev = ["vcol[all]", "pyflakes", "pyyaml", "build", "wheel"]
 
 [project.scripts]
 vcol = "vcol.cli:main"
