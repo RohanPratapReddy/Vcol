@@ -32,14 +32,22 @@ replay: fuzz/replay_main.c fuzz/fuzz_reader.c vcol_read.c vcol_core.c
 
 # ---- VCL9 reader (vcol9_read.c)
 libvcol9.so: vcol9_read.c vcol9_read.h
-	$(CC) $(CFLAGS) $(SAN) -shared -fPIC vcol9_read.c -o $@ -ldl -lz -lm
+	$(CC) $(CFLAGS) $(SAN) -shared -fPIC vcol9_read.c -o $@ -ldl -lz -lm -lpthread
 
 fuzz9: fuzz/fuzz_vcol9.c vcol9_read.c vcol9_read.h
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
-	    fuzz/fuzz_vcol9.c vcol9_read.c -o fuzz/fuzz_vcol9 -ldl -lz -lm
+	    fuzz/fuzz_vcol9.c vcol9_read.c -o fuzz/fuzz_vcol9 -ldl -lz -lm -lpthread
 
 replay9: fuzz/replay_main.c fuzz/fuzz_vcol9.c vcol9_read.c
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
-	    fuzz/replay_main.c fuzz/fuzz_vcol9.c vcol9_read.c -o fuzz/replay9 -ldl -lz -lm
+	    fuzz/replay_main.c fuzz/fuzz_vcol9.c vcol9_read.c -o fuzz/replay9 -ldl -lz -lm -lpthread
 
 .PHONY: fuzz9 replay9
+
+tsan9: tests/threads_check.c vcol9_read.c vcol9_read.h
+	clang -g -O1 -fsanitize=thread -std=gnu11 tests/threads_check.c vcol9_read.c -o tests/threads_check -ldl -lz -lm -lpthread
+
+asan9: tests/threads_check.c vcol9_read.c vcol9_read.h
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/threads_check.c vcol9_read.c -o tests/threads_check_asan -ldl -lz -lm -lpthread
+
+.PHONY: tsan9 asan9

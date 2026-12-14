@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,6 +118,8 @@ static int zstd_load(char *err, size_t errlen) {
 }
 
 /* ------------------------------------------------------------------ model */
+typedef struct { uint8_t *scratch; uint8_t *tmp; } Ctx;      /* per-thread buffers: BLOCK + 64 bytes each */
+
 typedef struct {
     uint64_t off;           /* absolute file offset of the stream */
     uint64_t *starts;       /* nb + 1 cumulative block offsets */
@@ -147,8 +150,7 @@ struct V9File {
     uint64_t ncols, nrows, hlen, dend, moff, mlen;
     Col *cols; uint32_t nc;
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
-    uint8_t *scratch;       /* BLOCK + 16 payload bytes */
-    uint8_t *tmp;           /* BLOCK + 16 decoded bytes */
+    Ctx ctx;                /* default context used by the single-threaded entry points */
 };
 
 static const uint8_t DT_ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
@@ -167,7 +169,7 @@ static void free_streams(Col *c) {
 void v9_close(V9File *f) {
     if (!f) return;
     for (uint32_t i = 0; i < f->nc; i++) free_streams(&f->cols[i]);
-    free(f->cols); free(f->scratch); free(f->tmp);
+    free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
     if (f->map) munmap(f->map, f->map_len);
     free(f);
 }
@@ -180,6 +182,26 @@ int v9_col_itemsize(const V9File *f, uint32_t i) { return f->cols[i].isz; }
 int v9_col_kind(const V9File *f, uint32_t i) { return f->cols[i].kind; }
 int32_t v9_col_param(const V9File *f, uint32_t i) { return f->cols[i].param; }
 uint32_t v9_col_valid(const V9File *f, uint32_t i) { return f->cols[i].valid; }
+uint32_t v9_col_count(const V9File *f, uint32_t i) { return f->cols[i].count; }
+
+int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
+    *out = NULL; *len = 0;
+    if (col >= f->nc || !f->cols[col].has_ext || f->cols[col].kind != V9_TEXT) { errf(err, errlen, "column has no extension blob"); return -1; }
+    Col *c = &f->cols[col];
+    const uint8_t *src = f->buf + f->hlen + c->b_off;
+    if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(src, c->b_len) != c->b_crc) { errf(err, errlen, "extension blob CRC mismatch"); return -1; }
+    if (c->raw_len > f->max_bytes) { errf(err, errlen, "extension blob exceeds the size limit"); return -1; }
+    uint8_t *raw = (uint8_t *)malloc((size_t)c->raw_len + 1);
+    if (!raw) { errf(err, errlen, "out of memory"); return -1; }
+    if (c->b_len == c->raw_len) memcpy(raw, src, (size_t)c->raw_len);
+    else {
+        if (zstd_load(err, errlen) != 0) { free(raw); return -1; }
+        size_t got = Z.dec(raw, (size_t)c->raw_len, src, (size_t)c->b_len);
+        if (Z.is_err(got) || got != c->raw_len) { errf(err, errlen, "corrupt string table"); free(raw); return -1; }
+    }
+    *out = raw; *len = c->raw_len;
+    return 0;
+}
 int64_t v9_find_col(const V9File *f, const char *name, uint32_t len) {
     for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].name_len == len && memcmp(f->cols[i].name, name, len) == 0) return i;
     return -1;
@@ -232,29 +254,56 @@ static uint64_t payload_len(const Stream *S, uint64_t cnt) {
     return 8 + (cnt * S->bits + 7) / 8;
 }
 
-static void put_le(uint8_t *dst, uint64_t v, int isz) { for (int k = 0; k < isz; k++) dst[k] = (uint8_t)(v >> (8 * k)); }
+static inline void put_le(uint8_t *dst, uint64_t v, int isz) {
+    switch (isz) {
+    case 1: dst[0] = (uint8_t)v; break;
+    case 2: { uint16_t t = (uint16_t)v; memcpy(dst, &t, 2); break; }
+    case 4: { uint32_t t = (uint32_t)v; memcpy(dst, &t, 4); break; }
+    default: memcpy(dst, &v, 8); break;
+    }
+}
 
-/* Decodes block b of S into out (cnt * isz bytes). */
-static int blk_decode(V9File *f, const Stream *S, uint32_t b, uint8_t *out, char *err, size_t errlen) {
+/* out[j] = dict[ids[j]] for j < cnt; returns 0, or -1 when an id is out of range. Specialised on id width and value size. */
+static int gather(uint8_t *out, const uint8_t *dict, uint64_t dn, const uint8_t *ids, int idw, int isz, uint64_t cnt) {
+    uint64_t bad = 0;
+#define G(IDT, VT) for (uint64_t j = 0; j < cnt; j++) { IDT id; memcpy(&id, ids + j * sizeof(IDT), sizeof(IDT)); bad |= (uint64_t)(id >= dn); \
+        VT v; memcpy(&v, dict + (id < dn ? id : 0) * sizeof(VT), sizeof(VT)); memcpy(out + j * sizeof(VT), &v, sizeof(VT)); } break;
+#define BYVAL(IDT) switch (isz) { case 1: G(IDT, uint8_t) case 2: G(IDT, uint16_t) case 4: G(IDT, uint32_t) default: G(IDT, uint64_t) }
+    switch (idw) { case 1: BYVAL(uint8_t) break; case 2: BYVAL(uint16_t) break; default: BYVAL(uint32_t) break; }
+#undef BYVAL
+#undef G
+    return bad ? -1 : 0;
+}
+
+/* Returns the verified, decompressed payload of block b (points into the file for stored-raw blocks, else into x->scratch). */
+static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uint8_t **pl, uint64_t *cntp, uint64_t *plenp, char *err, size_t errlen) {
     const uint8_t *src = f->buf + S->off + S->starts[b];
     uint64_t slen = S->starts[b + 1] - S->starts[b];
     uint64_t cnt = S->n - (uint64_t)b * S->bv; if (cnt > S->bv) cnt = S->bv;
     if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(src, slen) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
     uint64_t plen = payload_len(S, cnt);
     if (plen > BLOCK + 8) { errf(err, errlen, "block too large"); return -1; }
-    const uint8_t *pl;
-    if (slen == plen) pl = src;
+    if (slen == plen) *pl = src;
     else {
         if (zstd_load(err, errlen) != 0) return -1;
-        size_t got = Z.dec(f->scratch, (size_t)plen, src, (size_t)slen);
+        size_t got = Z.dec(x->scratch, (size_t)plen, src, (size_t)slen);
         if (Z.is_err(got) || got != plen) { errf(err, errlen, "corrupt zstd block"); return -1; }
-        pl = f->scratch;
+        *pl = x->scratch;
     }
+    *cntp = cnt; *plenp = plen;
+    return 0;
+}
+
+/* Expands a payload into native little-endian values (cnt * isz bytes). */
+static void blk_unpack(const Stream *S, const uint8_t *pl, uint64_t cnt, uint8_t *out) {
+    uint64_t plen = payload_len(S, cnt);
     int isz = S->isz;
     if (S->pack == P_PLAIN) {
         if (!S->bss || isz == 1) memcpy(out, pl, (size_t)plen);
+        else if (isz == 4) { for (uint64_t j = 0; j < cnt; j++) { out[4 * j] = pl[j]; out[4 * j + 1] = pl[cnt + j]; out[4 * j + 2] = pl[2 * cnt + j]; out[4 * j + 3] = pl[3 * cnt + j]; } }
+        else if (isz == 8) { for (uint64_t j = 0; j < cnt; j++) for (int k = 0; k < 8; k++) out[8 * j + k] = pl[(uint64_t)k * cnt + j]; }
         else for (uint64_t j = 0; j < cnt; j++) for (int k = 0; k < isz; k++) out[j * isz + k] = pl[(uint64_t)k * cnt + j];
-        return 0;
+        return;
     }
     uint64_t first = rd64(pl);
     const uint8_t *d = pl + 8;
@@ -267,16 +316,36 @@ static int blk_decode(V9File *f, const Stream *S, uint32_t b, uint8_t *out, char
             acc += u;
             put_le(out + j * isz, acc, isz);
         }
-        return 0;
+        return;
     }
     int bits = S->bits;
     uint64_t acc = first;
+    uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1), plen_d = plen - 8;
     for (uint64_t j = 0; j < cnt; j++) {
-        uint64_t bit = j * (uint64_t)bits, v = 0;
-        for (int k = 0; k < bits; k++, bit++) v |= (uint64_t)((d[bit >> 3] >> (bit & 7)) & 1) << k;
+        uint64_t bit = j * (uint64_t)bits, v;
+        uint64_t byte = bit >> 3;
+        if (bits <= 56 && byte + 8 <= plen_d) { v = (rd64(d + byte) >> (bit & 7)) & mask; }
+        else { v = 0; for (int k = 0; k < bits; k++, bit++) v |= (uint64_t)((d[bit >> 3] >> (bit & 7)) & 1) << k; }
         if (S->pack == P_BITS) put_le(out + j * isz, first + v, isz);
         else { uint64_t dd = (v >> 1) ^ (0 - (v & 1)); acc += dd; put_le(out + j * isz, acc, isz); }
     }
+}
+
+/* Decodes block b of S into out (cnt * isz bytes). */
+static int blk_decode(V9File *f, Ctx *x, const Stream *S, uint32_t b, uint8_t *out, char *err, size_t errlen) {
+    const uint8_t *pl; uint64_t cnt, plen;
+    if (blk_payload(f, x, S, b, &pl, &cnt, &plen, err, errlen) != 0) return -1;
+    blk_unpack(S, pl, cnt, out);
+    return 0;
+}
+
+/* Pointer to the native values of block b: in place when the payload is plain and not byte-split (stored-raw blocks are never copied). */
+static int blk_values(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uint8_t **vals, uint64_t *cntp, char *err, size_t errlen) {
+    const uint8_t *pl; uint64_t plen;
+    if (blk_payload(f, x, S, b, &pl, cntp, &plen, err, errlen) != 0) return -1;
+    if (S->pack == P_PLAIN && (!S->bss || S->isz == 1)) { *vals = pl; return 0; }
+    blk_unpack(S, pl, *cntp, x->tmp);
+    *vals = x->tmp;
     return 0;
 }
 
@@ -375,9 +444,9 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (f->ncols * 40ull > mlen) FAIL("master too short");
     f->nc = (uint32_t)f->ncols;
     f->cols = (Col *)calloc(f->nc, sizeof(Col));
-    f->scratch = (uint8_t *)malloc(BLOCK + 64);
-    f->tmp = (uint8_t *)malloc(BLOCK + 64);
-    if (!f->cols || !f->scratch || !f->tmp) FAIL("out of memory");
+    f->ctx.scratch = (uint8_t *)malloc(BLOCK + 64);
+    f->ctx.tmp = (uint8_t *)malloc(BLOCK + 64);
+    if (!f->cols || !f->ctx.scratch || !f->ctx.tmp) FAIL("out of memory");
     f->hlen = hlen; f->dend = dend; f->moff = moff; f->mlen = mlen;
 
     /* column table */
@@ -520,10 +589,10 @@ fail:
 }
 
 /* ------------------------------------------------------------------ column decode */
-static int dict_load(V9File *f, Col *c, uint8_t **out, int strict, char *err, size_t errlen) {
+static int dict_load(V9File *f, Ctx *x, Col *c, uint8_t **out, int strict, char *err, size_t errlen) {
     uint8_t *buf = (uint8_t *)malloc((size_t)c->dn * c->isz + 8);
     if (!buf) { errf(err, errlen, "out of memory"); return -1; }
-    for (uint32_t b = 0; b < c->d.nb; b++) if (blk_decode(f, &c->d, b, buf + (uint64_t)b * c->d.bv * c->isz, err, errlen) != 0) { free(buf); return -1; }
+    for (uint32_t b = 0; b < c->d.nb; b++) if (blk_decode(f, x, &c->d, b, buf + (uint64_t)b * c->d.bv * c->isz, err, errlen) != 0) { free(buf); return -1; }
     if (strict) {
         for (uint64_t j = 0; j < c->dn; j++) {
             const uint8_t *p = buf + j * c->isz;
@@ -538,26 +607,22 @@ static int dict_load(V9File *f, Col *c, uint8_t **out, int strict, char *err, si
     return 0;
 }
 
-static int read_col_impl(V9File *f, Col *c, uint8_t *out, int strict, char *err, size_t errlen) {
+static int read_col_impl(V9File *f, Ctx *x, Col *c, uint8_t *out, int strict, char *err, size_t errlen) {
     uint64_t isz = c->isz;
     if (!c->isdict) {
-        for (uint32_t b = 0; b < c->l0.nb; b++) if (blk_decode(f, &c->l0, b, out + (uint64_t)b * c->l0.bv * isz, err, errlen) != 0) return -1;
+        for (uint32_t b = 0; b < c->l0.nb; b++) if (blk_decode(f, x, &c->l0, b, out + (uint64_t)b * c->l0.bv * isz, err, errlen) != 0) return -1;
         if (strict && c->dtype == 8) for (uint64_t j = 0; j < f->nrows; j++) if ((int64_t)rd64(out + j * 8) < 0) { errf(err, errlen, "uint64 value out of range"); return -1; }
         return 0;
     }
     uint8_t *dict = NULL;
-    if (dict_load(f, c, &dict, strict, err, errlen) != 0) return -1;
+    if (dict_load(f, x, c, &dict, strict, err, errlen) != 0) return -1;
     if (c->isconst) { for (uint64_t j = 0; j < f->nrows; j++) memcpy(out + j * isz, dict, isz); free(dict); return 0; }
     uint32_t idw = c->l0.isz;
     for (uint32_t b = 0; b < c->l0.nb; b++) {
-        if (blk_decode(f, &c->l0, b, f->tmp, err, errlen) != 0) { free(dict); return -1; }
+        if (blk_decode(f, x, &c->l0, b, x->tmp, err, errlen) != 0) { free(dict); return -1; }
         uint64_t cnt = f->nrows - (uint64_t)b * c->l0.bv; if (cnt > c->l0.bv) cnt = c->l0.bv;
         uint8_t *o = out + (uint64_t)b * c->l0.bv * isz;
-        for (uint64_t j = 0; j < cnt; j++) {
-            uint64_t id = idw == 1 ? f->tmp[j] : idw == 2 ? rd16(f->tmp + 2 * j) : rd32(f->tmp + 4 * j);
-            if (id >= c->dn) { errf(err, errlen, "dictionary id out of range"); free(dict); return -1; }
-            memcpy(o + j * isz, dict + id * isz, isz);
-        }
+        if (gather(o, dict, c->dn, x->tmp, (int)idw, (int)isz, cnt) != 0) { errf(err, errlen, "dictionary id out of range"); free(dict); return -1; }
     }
     free(dict);
     return 0;
@@ -566,18 +631,20 @@ static int read_col_impl(V9File *f, Col *c, uint8_t *out, int strict, char *err,
 int v9_read_column(V9File *f, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen) {
     if (col >= f->nc) { errf(err, errlen, "no such column"); return -1; }
     Col *c = &f->cols[col];
+    Ctx *x = &f->ctx;
     if (f->nrows > f->max_bytes / c->isz) { errf(err, errlen, "column exceeds the size limit"); return -1; }
     if (out_bytes != f->nrows * c->isz) { errf(err, errlen, "output buffer must hold exactly nrows * itemsize bytes"); return -1; }
-    return read_col_impl(f, c, (uint8_t *)out, 0, err, errlen);
+    return read_col_impl(f, x, c, (uint8_t *)out, 0, err, errlen);
 }
 
 /* ------------------------------------------------------------------ fetch */
 typedef struct {
     Col *c; int edt; uint32_t esz; Stream *S; int match_float; int64_t ti; double td;
     uint8_t *cand; uint64_t est; int always; int never;
+    uint64_t want; int raw_ok;     /* raw little-endian bits of the target, usable when equality of bits == equality of values */
 } Plan;
 
-static int plan_pred(V9File *f, const V9Pred *p, Plan *pl, char *err, size_t errlen) {
+static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, size_t errlen) {
     memset(pl, 0, sizeof *pl);
     if (p->col >= f->nc) { errf(err, errlen, "no such column"); return -1; }
     Col *c = &f->cols[p->col];
@@ -605,7 +672,7 @@ static int plan_pred(V9File *f, const V9Pred *p, Plan *pl, char *err, size_t err
     pl->ti = ti; pl->td = td;
     if (c->isconst) {
         uint8_t *dict = NULL;
-        if (dict_load(f, c, &dict, 0, err, errlen) != 0) return -1;
+        if (dict_load(f, x, c, &dict, 0, err, errlen) != 0) return -1;
         int eq = c->isf ? ld_flt(dict, c->dtype) == td : ld_int(dict, c->dtype) == ti;
         free(dict);
         if (eq) pl->always = 1; else pl->never = 1;
@@ -630,19 +697,26 @@ static int plan_pred(V9File *f, const V9Pred *p, Plan *pl, char *err, size_t err
             if (lo == 0) { pl->never = 1; return 0; }
             blk = lo - 1;
         }
-        if (blk_decode(f, D, (uint32_t)blk, f->tmp, err, errlen) != 0) return -1;
+        if (blk_decode(f, x, D, (uint32_t)blk, x->tmp, err, errlen) != 0) return -1;
         uint64_t cnt = D->n - blk * D->bv; if (cnt > D->bv) cnt = D->bv;
         uint64_t lo = 0, hi = cnt;
         while (lo < hi) {
             uint64_t mid = lo + (hi - lo) / 2;
-            const uint8_t *q = f->tmp + mid * c->isz;
+            const uint8_t *q = x->tmp + mid * c->isz;
             int lt = c->isf ? ld_flt(q, c->dtype) < td : ld_int(q, c->dtype) < ti;
             if (lt) lo = mid + 1; else hi = mid;
         }
-        if (lo >= cnt || !(c->isf ? ld_flt(f->tmp + lo * c->isz, c->dtype) == td : ld_int(f->tmp + lo * c->isz, c->dtype) == ti)) { pl->never = 1; return 0; }
+        if (lo >= cnt || !(c->isf ? ld_flt(x->tmp + lo * c->isz, c->dtype) == td : ld_int(x->tmp + lo * c->isz, c->dtype) == ti)) { pl->never = 1; return 0; }
         pl->match_float = 0; pl->ti = (int64_t)(blk * D->bv + lo);
         use_float_zone = 0;
         pl->est = f->nrows / c->dn; if (!pl->est) pl->est = 1;
+    }
+    if (pl->match_float) {
+        if (pl->edt == 9) { float v = (float)pl->td; uint32_t u; memcpy(&u, &v, 4); pl->want = u; } else memcpy(&pl->want, &pl->td, 8);
+        pl->raw_ok = pl->td != 0;                                   /* +0 and -0 are equal values with different bits */
+    } else {
+        pl->want = pl->esz == 8 ? (uint64_t)pl->ti : ((uint64_t)pl->ti & ((1ull << (8 * pl->esz)) - 1));
+        pl->raw_ok = 1;
     }
     pl->cand = (uint8_t *)malloc(c->l0.nb ? c->l0.nb : 1);
     if (!pl->cand) { errf(err, errlen, "out of memory"); return -1; }
@@ -661,7 +735,51 @@ static int plan_pred(V9File *f, const V9Pred *p, Plan *pl, char *err, size_t err
 }
 
 static int hit(const Plan *pl, const uint8_t *p) {
+    if (pl->raw_ok) { uint64_t u = 0; memcpy(&u, p, pl->esz); return u == pl->want; }
     return pl->match_float ? ld_flt(p, pl->edt) == pl->td : ld_int(p, pl->edt) == pl->ti;
+}
+
+typedef struct { uint64_t *p, n, cap; int oom; } RowBuf;
+static void rb_push(RowBuf *r, uint64_t v) {
+    if (r->n == r->cap) {
+        uint64_t nc = r->cap ? r->cap * 2 : 1024;
+        uint64_t *g = (uint64_t *)realloc(r->p, (size_t)nc * 8);
+        if (!g) { r->oom = 1; return; }
+        r->p = g; r->cap = nc;
+    }
+    r->p[r->n++] = v;
+}
+
+/* Rows of one block whose value equals the target: compares in place, no per-value decode. */
+static void scan_values(const Plan *p, const uint8_t *vals, uint64_t cnt, uint64_t base, RowBuf *out) {
+    if (p->raw_ok) {
+        uint64_t w = p->want;
+        switch (p->esz) {
+#define SCAN(T) { T t = (T)w; for (uint64_t j = 0; j < cnt; j++) { T v; memcpy(&v, vals + j * sizeof(T), sizeof(T)); if (v == t) rb_push(out, base + j); } } break;
+        case 1: SCAN(uint8_t) case 2: SCAN(uint16_t) case 4: SCAN(uint32_t) default: SCAN(uint64_t)
+#undef SCAN
+        }
+        return;
+    }
+    for (uint64_t j = 0; j < cnt; j++) if (hit(p, vals + j * p->esz)) rb_push(out, base + j);
+}
+
+/* Bit-packed block: compares the packed fields with the (target - min) value, never expanding the block. Returns 0 when not applicable. */
+static int scan_packed(const Plan *p, const Stream *S, const uint8_t *pl, uint64_t cnt, uint64_t base, RowBuf *out) {
+    int bits = S->bits, isz = S->isz;
+    if (S->pack != P_BITS || bits >= 8 * isz || bits > 56 || !p->raw_ok || p->match_float) return 0;
+    uint64_t first = rd64(pl), m = isz == 8 ? ~0ull : ((1ull << (8 * isz)) - 1);
+    uint64_t need = (p->want - first) & m;
+    if (need >> bits) return 1;                                    /* the target is outside this block's range */
+    const uint8_t *d = pl + 8;
+    uint64_t plen_d = (cnt * (uint64_t)bits + 7) / 8, mask = (1ull << bits) - 1;
+    for (uint64_t j = 0; j < cnt; j++) {
+        uint64_t bit = j * (uint64_t)bits, byte = bit >> 3, v;
+        if (byte + 8 <= plen_d) v = (rd64(d + byte) >> (bit & 7)) & mask;
+        else { v = 0; for (int k = 0; k < bits; k++, bit++) v |= (uint64_t)((d[bit >> 3] >> (bit & 7)) & 1) << k; }
+        if (v == need) rb_push(out, base + j);
+    }
+    return 1;
 }
 
 static int cmp_plan(const void *a, const void *b) {
@@ -670,6 +788,7 @@ static int cmp_plan(const void *a, const void *b) {
 }
 
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
+    Ctx *x = &f->ctx;
     Plan *pl = (Plan *)calloc(n ? n : 1, sizeof(Plan));
     uint64_t *cur = NULL, *nxt = NULL, ncur = 0, cap = 0;
     int rc = -1;
@@ -680,7 +799,7 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
     int never = 0;
     for (uint32_t i = 0; i < n; i++) {
         Plan tmp;
-        if (plan_pred(f, &preds[i], &tmp, err, errlen) != 0) { free(tmp.cand); goto done_fail; }
+        if (plan_pred(f, x, &preds[i], &tmp, err, errlen) != 0) { free(tmp.cand); goto done_fail; }
         if (tmp.never) never = 1;
         if (tmp.always || tmp.never) { free(tmp.cand); continue; }
         pl[m++] = tmp;
@@ -698,21 +817,20 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
         Plan *p = &pl[k];
         Stream *S = p->S;
         if (k == 0) {
+            RowBuf rb = {cur, ncur, cap, 0};
             for (uint32_t b = 0; b < S->nb; b++) {
                 if (!p->cand[b]) continue;
-                if (blk_decode(f, S, b, f->tmp, err, errlen) != 0) goto done_fail;
-                uint64_t cnt = S->n - (uint64_t)b * S->bv; if (cnt > S->bv) cnt = S->bv;
-                for (uint64_t j = 0; j < cnt; j++) {
-                    if (!hit(p, f->tmp + j * p->esz)) continue;
-                    if (ncur == cap) {
-                        uint64_t nc2 = cap ? cap * 2 : 1024;
-                        uint64_t *g = (uint64_t *)realloc(cur, (size_t)nc2 * 8);
-                        if (!g) { errf(err, errlen, "out of memory"); goto done_fail; }
-                        cur = g; cap = nc2;
-                    }
-                    cur[ncur++] = (uint64_t)b * S->bv + j;
+                const uint8_t *pl, *vals; uint64_t cnt, plen;
+                if (S->pack == P_BITS) {
+                    if (blk_payload(f, x, S, b, &pl, &cnt, &plen, err, errlen) != 0) { cur = rb.p; goto done_fail; }
+                    if (scan_packed(p, S, pl, cnt, (uint64_t)b * S->bv, &rb)) continue;
                 }
+                if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { cur = rb.p; goto done_fail; }
+                scan_values(p, vals, cnt, (uint64_t)b * S->bv, &rb);
+                if (rb.oom) break;
             }
+            cur = rb.p; ncur = rb.n; cap = rb.cap;
+            if (rb.oom) { errf(err, errlen, "out of memory"); goto done_fail; }
         } else {
             uint64_t w = 0, i = 0;
             nxt = cur;                                       /* filter in place */
@@ -721,8 +839,9 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
                 uint64_t e = i;
                 while (e < ncur && cur[e] / S->bv == b) e++;
                 if (p->cand[b]) {
-                    if (blk_decode(f, S, b, f->tmp, err, errlen) != 0) goto done_fail;
-                    for (uint64_t t = i; t < e; t++) if (hit(p, f->tmp + (cur[t] - (uint64_t)b * S->bv) * p->esz)) cur[w++] = cur[t];
+                    const uint8_t *vals; uint64_t cnt;
+                    if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) goto done_fail;
+                    for (uint64_t t = i; t < e; t++) if (hit(p, vals + (cur[t] - (uint64_t)b * S->bv) * p->esz)) cur[w++] = cur[t];
                 }
                 i = e;
             }
@@ -743,6 +862,117 @@ done:
         if (ncur == 0) { free(cur); cur = NULL; }
         *rows = cur; *count = ncur;
     }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ take (random rows) */
+int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out_, uint64_t out_bytes, char *err, size_t errlen) {
+    if (col >= f->nc) { errf(err, errlen, "no such column"); return -1; }
+    Col *c = &f->cols[col];
+    Ctx *x = &f->ctx;
+    uint8_t *out = (uint8_t *)out_, *dict = NULL;
+    uint64_t isz = c->isz;
+    if (n > f->max_bytes / isz || out_bytes != n * isz) { errf(err, errlen, "output buffer must hold exactly n * itemsize bytes"); return -1; }
+    for (uint64_t i = 0; i < n; i++) if (rows[i] >= f->nrows) { errf(err, errlen, "row out of range"); return -1; }
+    if (c->isdict && dict_load(f, x, c, &dict, 0, err, errlen) != 0) return -1;
+    if (c->isconst) { for (uint64_t i = 0; i < n; i++) memcpy(out + i * isz, dict, isz); free(dict); return 0; }
+    const Stream *S = &c->l0;
+    uint32_t cur = UINT32_MAX;
+    const uint8_t *vals = NULL; uint64_t cnt = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t b = (uint32_t)(rows[i] / S->bv);
+        if (b != cur) {
+            if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { free(dict); return -1; }
+            cur = b;
+        }
+        const uint8_t *p = vals + (rows[i] - (uint64_t)b * S->bv) * S->isz;
+        if (!c->isdict) { memcpy(out + i * isz, p, isz); continue; }
+        uint64_t id = S->isz == 1 ? p[0] : S->isz == 2 ? rd16(p) : rd32(p);
+        if (id >= c->dn) { errf(err, errlen, "dictionary id out of range"); free(dict); return -1; }
+        memcpy(out + i * isz, dict + id * isz, isz);
+    }
+    free(dict);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ parallel multi-column read */
+typedef struct { uint32_t col; uint32_t blk; } Task;
+typedef struct {
+    V9File *f; Col **cols; uint8_t **outs; uint8_t **dicts; const uint32_t *slot; Task *tasks; uint64_t ntasks, next;
+    int failed; char err[256]; pthread_mutex_t mu;
+} Par;
+
+static void *par_worker(void *arg) {
+    Par *P = (Par *)arg;
+    V9File *f = P->f;
+    Ctx x; x.scratch = (uint8_t *)malloc(BLOCK + 64); x.tmp = (uint8_t *)malloc(BLOCK + 64);
+    char err[256]; err[0] = 0;
+    int bad = !x.scratch || !x.tmp;
+    if (bad) snprintf(err, sizeof err, "out of memory");
+    for (;;) {
+        uint64_t k = __atomic_fetch_add(&P->next, 1, __ATOMIC_RELAXED);
+        if (k >= P->ntasks || bad || __atomic_load_n(&P->failed, __ATOMIC_RELAXED)) break;
+        uint32_t slot = P->tasks[k].col, b = P->tasks[k].blk;
+        Col *c = P->cols[slot];
+        uint64_t isz = c->isz;
+        uint8_t *o = P->outs[slot] + (uint64_t)b * c->l0.bv * isz;
+        if (!c->isdict) { if (blk_decode(f, &x, &c->l0, b, o, err, sizeof err) != 0) bad = 1; continue; }
+        if (blk_decode(f, &x, &c->l0, b, x.tmp, err, sizeof err) != 0) { bad = 1; continue; }
+        uint64_t cnt = f->nrows - (uint64_t)b * c->l0.bv; if (cnt > c->l0.bv) cnt = c->l0.bv;
+        uint32_t idw = c->l0.isz;
+        if (gather(o, P->dicts[slot], c->dn, x.tmp, (int)idw, (int)isz, cnt) != 0) { snprintf(err, sizeof err, "dictionary id out of range"); bad = 1; }
+    }
+    if (bad) {
+        pthread_mutex_lock(&P->mu);
+        if (!P->failed) { P->failed = 1; memcpy(P->err, err, sizeof err); }
+        pthread_mutex_unlock(&P->mu);
+    }
+    free(x.scratch); free(x.tmp);
+    return NULL;
+}
+
+int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *outs, uint32_t nthreads, char *err, size_t errlen) {
+    Par P; memset(&P, 0, sizeof P);
+    P.f = f;
+    uint64_t total = 0;
+    int rc = -1;
+    uint32_t nt = 0;
+    pthread_t *th = NULL;
+    P.cols = (Col **)calloc(n ? n : 1, sizeof(Col *));
+    P.outs = (uint8_t **)calloc(n ? n : 1, sizeof(uint8_t *));
+    P.dicts = (uint8_t **)calloc(n ? n : 1, sizeof(uint8_t *));
+    if (!P.cols || !P.outs || !P.dicts) { errf(err, errlen, "out of memory"); goto done; }
+    for (uint32_t i = 0; i < n; i++) {
+        if (cols[i] >= f->nc) { errf(err, errlen, "no such column"); goto done; }
+        P.cols[i] = &f->cols[cols[i]]; P.outs[i] = (uint8_t *)outs[i];
+        if (f->nrows > f->max_bytes / P.cols[i]->isz) { errf(err, errlen, "column exceeds the size limit"); goto done; }
+        if (!P.cols[i]->isconst) total += P.cols[i]->l0.nb;
+    }
+    for (uint32_t i = 0; i < n; i++) {                        /* dictionaries and constants are decoded once, serially */
+        Col *c = P.cols[i];
+        if (!c->isdict) continue;
+        if (dict_load(f, &f->ctx, c, &P.dicts[i], 0, err, errlen) != 0) goto done;
+        if (c->isconst) for (uint64_t j = 0; j < f->nrows; j++) memcpy(P.outs[i] + j * c->isz, P.dicts[i], c->isz);
+    }
+    P.tasks = (Task *)malloc((size_t)(total ? total : 1) * sizeof(Task));
+    if (!P.tasks) { errf(err, errlen, "out of memory"); goto done; }
+    for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b};
+    if (nthreads == 0) { long cpus = sysconf(_SC_NPROCESSORS_ONLN); nthreads = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus; }
+    if (nthreads > P.ntasks) nthreads = (uint32_t)P.ntasks;
+    if (nthreads == 0) { rc = 0; goto done; }
+    (void)zstd_load(NULL, 0);                                   /* load libzstd once, before any thread needs it */
+    pthread_mutex_init(&P.mu, NULL);
+    th = (pthread_t *)calloc(nthreads, sizeof(pthread_t));
+    if (!th) { errf(err, errlen, "out of memory"); pthread_mutex_destroy(&P.mu); goto done; }
+    for (; nt < nthreads; nt++) if (pthread_create(&th[nt], NULL, par_worker, &P) != 0) break;
+    if (nt == 0) par_worker(&P), nt = 0;                       /* could not start any thread: do the work here */
+    for (uint32_t i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    pthread_mutex_destroy(&P.mu);
+    if (P.failed) { errf(err, errlen, "%s", P.err); goto done; }
+    rc = 0;
+done:
+    if (P.dicts) for (uint32_t i = 0; i < n; i++) free(P.dicts[i]);
+    free(P.cols); free(P.outs); free(P.dicts); free(P.tasks); free(th);
     return rc;
 }
 
@@ -786,6 +1016,7 @@ fail:
 }
 
 int v9_verify(V9File *f, char *err, size_t errlen) {
+    Ctx *x = &f->ctx;
     int saved = f->flags;
     f->flags &= ~V9_SKIP_CRC;
     uint8_t *buf = NULL, *seen = NULL;
@@ -811,7 +1042,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         if (f->nrows > f->max_bytes / c->isz) FAIL("column exceeds the size limit");
         buf = (uint8_t *)malloc((size_t)(f->nrows * c->isz));
         if (!buf) FAIL("out of memory");
-        if (read_col_impl(f, c, buf, 1, err, errlen) != 0) goto fail;
+        if (read_col_impl(f, x, c, buf, 1, err, errlen) != 0) goto fail;
         if (c->has_ext) {
             if (c->kind == V9_TEXT) {
                 if (verify_text(f, i, err, errlen) != 0) goto fail;
@@ -823,7 +1054,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
             if (c->valid != V9_NO_COL) {
                 uint8_t *vb = (uint8_t *)malloc((size_t)f->nrows);
                 if (!vb) FAIL("out of memory");
-                int bad = read_col_impl(f, &f->cols[c->valid], vb, 1, err, errlen) != 0;
+                int bad = read_col_impl(f, x, &f->cols[c->valid], vb, 1, err, errlen) != 0;
                 for (uint64_t j = 0; !bad && j < f->nrows; j++) if (vb[j] > 1) { errf(err, errlen, "validity values must be 0 or 1"); bad = 1; }
                 free(vb);
                 if (bad) goto fail;

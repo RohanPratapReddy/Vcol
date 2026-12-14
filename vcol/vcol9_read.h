@@ -33,10 +33,21 @@ int v9_col_itemsize(const V9File *f, uint32_t i);
 int v9_col_kind(const V9File *f, uint32_t i);                           /* V9_* */
 int32_t v9_col_param(const V9File *f, uint32_t i);
 uint32_t v9_col_valid(const V9File *f, uint32_t i);                     /* validity column index or V9_NO_COL */
+uint32_t v9_col_count(const V9File *f, uint32_t i);                     /* strings in a text column's table */
 int64_t v9_find_col(const V9File *f, const char *name, uint32_t len);   /* index or -1 */
 
 /* Decodes the physical column into `out` (nrows * itemsize bytes, little-endian values). 0 or -1 + err. */
 int v9_read_column(V9File *f, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen);
+
+/* Verified, decompressed string table of a text column (malloc'ed; free with v9_free). */
+int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err, size_t errlen);
+
+/* Values of one column at the given physical rows, in the order given (blocks are decoded once per run of rows in the same block). */
+int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen);
+
+/* Decodes several columns in parallel (columns and blocks are spread over `nthreads` threads; 0 = up to 8 CPUs).
+ * outs[i] must hold nrows * itemsize(cols[i]) bytes. */
+int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *outs, uint32_t nthreads, char *err, size_t errlen);
 
 /* Equality predicate on the physical value of a column. */
 typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;

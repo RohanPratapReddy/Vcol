@@ -158,8 +158,20 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
 
 
 class Table:
-    def __init__(self, path, crc=True):
-        self.r = core.Reader(path, crc=crc)
+    def __init__(self, path, crc=True, backend="auto"):
+        """backend: "c" (C reader, parallel decode), "python" (reference reader), "auto" (C when it can be loaded)."""
+        self.r = None
+        if backend in ("auto", "c"):
+            try:
+                import vcol9_fast
+                self.r = vcol9_fast.CoreC(path, crc=crc)
+            except vcol9_fast.Unavailable:
+                if backend == "c":
+                    raise
+            except vcol9_fast.LayoutError as e:
+                raise LayoutError(str(e))
+        if self.r is None:
+            self.r = core.Reader(path, crc=crc)
         try:
             self._init()
         except Exception:
@@ -208,7 +220,7 @@ class Table:
     def strings(self, i):
         if i not in self._strs:
             e = self.r.ext[i]
-            raw = self.r.blob(e)
+            raw = self.r.text_blob(i) if hasattr(self.r, "text_blob") else self.r.blob(e)
             cnt = e["count"]
             if len(raw) < 4 * (cnt + 1):
                 raise LayoutError("string table too short")
@@ -279,6 +291,41 @@ class Table:
                 o2[p] = valid
                 valid = o2
         return self._decode(i, e, data, valid)
+
+    def read_all(self, names=None, threads=0):
+        """Logical columns as {name: array}; the C backend decodes all physical columns in parallel."""
+        names = list(names or self.names)
+        need = []
+        for n in names:
+            i, e = self._rec(n)
+            need.append(n)
+            if e["valid"] != core.NO_COL:
+                need.append(self.r.names[e["valid"]])
+        if self.perm_col is not None:
+            need.append(PERM)
+        need = list(dict.fromkeys(need))
+        phys = self.r.columns(need, threads) if hasattr(self.r, "columns") else {k: self.r.column(k) for k in need}
+        p = None
+        if self.perm_col is not None:
+            p = phys[PERM].astype(np.int64)
+            if len(np.unique(p)) != len(p) or p.max() >= self.nrows:
+                raise LayoutError("row permutation is not a bijection")
+            self._perm = p
+        out = {}
+        for n in names:
+            i, e = self._rec(n)
+            data = phys[n]
+            valid = phys[self.r.names[e["valid"]]].astype(bool) if e["valid"] != core.NO_COL else None
+            if p is not None:
+                o = np.empty_like(data)
+                o[p] = data
+                data = o
+                if valid is not None:
+                    o2 = np.empty_like(valid)
+                    o2[p] = valid
+                    valid = o2
+            out[n] = self._decode(i, e, data, valid)
+        return out
 
     def take(self, name, rows):
         """Values at ORIGINAL row numbers."""

@@ -29,6 +29,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if (v9_fetch(f, &p, 1, &rows, &cnt, err, sizeof err) == 0) v9_free(rows);
             }
         }
+        {   /* take and the parallel multi-column read, under the same size cap */
+            uint64_t n = v9_nrows(f), total = 0;
+            uint32_t k = nc < 8 ? nc : 8;
+            uint32_t cols[8]; void *outs[8]; int ok = k > 0;
+            for (uint32_t c = 0; c < k; c++) { cols[c] = c; total += n * (uint64_t)v9_col_itemsize(f, c); outs[c] = NULL; }
+            if (total > (1u << 24)) ok = 0;
+            for (uint32_t c = 0; ok && c < k; c++) { outs[c] = malloc(n * (uint64_t)v9_col_itemsize(f, c) + 1); if (!outs[c]) ok = 0; }
+            if (ok) (void)v9_read_columns(f, cols, k, outs, 2, err, sizeof err);
+            for (uint32_t c = 0; c < k; c++) free(outs[c]);
+            uint64_t rows[4] = {0, n / 2, n ? n - 1 : 0, n};      /* the last row is out of range on purpose */
+            uint8_t tb[64];
+            for (uint32_t c = 0; c < nc && c < 8; c++) { (void)v9_take(f, c, rows, 3, tb, 3ull * v9_col_itemsize(f, c), err, sizeof err); (void)v9_take(f, c, rows, 4, tb, 0, err, sizeof err); }
+        }
         v9_close(f);
     }
     free(copy);

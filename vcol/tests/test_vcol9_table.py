@@ -57,14 +57,18 @@ def brute(cols, preds):
 
 
 class TableTests(unittest.TestCase):
-    def roundtrip(self, **kw):
+    def roundtrip(self, backend="python", **kw):
         cols = make()
         with tempfile.TemporaryDirectory() as d:
             p = d + "/t.vcol"
             vt.write_table(cols, p, **kw)
-            with vt.Table(p) as t:
+            with vt.Table(p, backend=backend) as t:
                 t.verify()
                 self.assertEqual(set(t.names), set(cols))
+                self.assertEqual(type(t.r).__name__, "CoreC" if backend == "c" else "Reader")
+                allc = t.read_all()
+                for k, v in cols.items():
+                    self.assertTrue(same(allc[k], v if not isinstance(v, list) else np.array(v, dtype=object)), ("read_all", k))
                 for k, v in cols.items():
                     got = t.column(k)
                     self.assertTrue(same(got, v if not isinstance(v, list) else np.array(v, dtype=object)), k)
@@ -87,14 +91,17 @@ class TableTests(unittest.TestCase):
         return cols
 
     def test_plain(self):
-        self.roundtrip()
+        for be in ("python", "c"):
+            self.roundtrip(backend=be)
 
     def test_clustered(self):
-        self.roundtrip(cluster_by="small")
+        for be in ("python", "c"):
+            self.roundtrip(backend=be, cluster_by="small")
 
     def test_zero_profile_and_levels(self):
-        self.roundtrip(profile="zero")
-        self.roundtrip(level=19)
+        for be in ("python", "c"):
+            self.roundtrip(backend=be, profile="zero")
+            self.roundtrip(backend=be, level=19)
 
     def test_scaled_float_exact(self):
         cols = {"p": np.round(np.random.default_rng(1).random(30_000) * 500, 2)}
