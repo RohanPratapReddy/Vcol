@@ -13,6 +13,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        exclude:                                  # macOS runners queue for minutes each: test the oldest and newest Python there, all five on Linux
+          - {os: macos-latest, python: "3.11"}
+          - {os: macos-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.13"}
     defaults:
       run:
         working-directory: vcol
