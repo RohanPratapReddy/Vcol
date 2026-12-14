@@ -759,6 +759,11 @@ static int hit(const Plan *pl, const uint8_t *p) {
     return pl->match_float ? ld_flt(p, pl->edt) == pl->td : ld_int(p, pl->edt) == pl->ti;
 }
 
+static uint32_t cpu_threads(void) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    return cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus;
+}
+
 typedef struct { uint64_t *p, n, cap; int oom; } RowBuf;
 static void rb_push(RowBuf *r, uint64_t v) {
     if (r->n == r->cap) {
@@ -807,10 +812,36 @@ static int cmp_plan(const void *a, const void *b) {
     return x->est < y->est ? -1 : x->est > y->est;
 }
 
+/* First predicate of a fetch: blocks that survive the zone map are scanned by several threads, each over a contiguous run of blocks with its own
+ * scratch buffers; the per-thread row lists are joined in block order, so the result is the same as a single-threaded scan. */
+typedef struct { V9File *f; const Plan *p; const uint32_t *blks; uint64_t lo, hi; RowBuf rb; int bad; char err[256]; } ScanJob;
+
+static void scan_block(V9File *f, Ctx *x, const Plan *p, uint32_t b, RowBuf *rb, char *err, size_t errlen, int *bad) {
+    const Stream *S = p->S;
+    const uint8_t *pay, *vals; uint64_t cnt, plen;
+    if (S->pack == P_BITS) {
+        if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { *bad = 1; return; }
+        if (scan_packed(p, S, pay, cnt, (uint64_t)b * S->bv, rb)) return;
+    }
+    if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { *bad = 1; return; }
+    scan_values(p, vals, cnt, (uint64_t)b * S->bv, rb);
+}
+
+static void *scan_worker(void *arg) {
+    ScanJob *J = (ScanJob *)arg;
+    Ctx x; x.scratch = (uint8_t *)malloc(BLOCK + 64); x.tmp = (uint8_t *)malloc(BLOCK + 64);
+    if (!x.scratch || !x.tmp) { snprintf(J->err, sizeof J->err, "out of memory"); J->bad = 1; }
+    for (uint64_t k = J->lo; k < J->hi && !J->bad && !J->rb.oom; k++) scan_block(J->f, &x, J->p, J->blks[k], &J->rb, J->err, sizeof J->err, &J->bad);
+    free(x.scratch); free(x.tmp);
+    return NULL;
+}
+
+#define PAR_SCAN_BLOCKS 6          /* fewer surviving blocks than this are scanned on the calling thread */
+
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
     Ctx *x = &f->ctx;
     Plan *pl = (Plan *)calloc(n ? n : 1, sizeof(Plan));
-    uint64_t *cur = NULL, *nxt = NULL, ncur = 0, cap = 0;
+    uint64_t *cur = NULL, *nxt = NULL, ncur = 0;
     int rc = -1;
     uint32_t m = 0;
     *rows = NULL; *count = 0;
@@ -837,20 +868,40 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
         Plan *p = &pl[k];
         Stream *S = p->S;
         if (k == 0) {
-            RowBuf rb = {cur, ncur, cap, 0};
-            for (uint32_t b = 0; b < S->nb; b++) {
-                if (!p->cand[b]) continue;
-                const uint8_t *pay, *vals; uint64_t cnt, plen;
-                if (S->pack == P_BITS) {
-                    if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { cur = rb.p; goto done_fail; }
-                    if (scan_packed(p, S, pay, cnt, (uint64_t)b * S->bv, &rb)) continue;
-                }
-                if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { cur = rb.p; goto done_fail; }
-                scan_values(p, vals, cnt, (uint64_t)b * S->bv, &rb);
-                if (rb.oom) break;
+            uint32_t *blks = (uint32_t *)malloc(sizeof(uint32_t) * (S->nb ? S->nb : 1));
+            if (!blks) { errf(err, errlen, "out of memory"); goto done_fail; }
+            uint64_t nc = 0;
+            for (uint32_t b = 0; b < S->nb; b++) if (p->cand[b]) blks[nc++] = b;
+            uint32_t nt = nc >= PAR_SCAN_BLOCKS ? cpu_threads() : 1;
+            if ((uint64_t)nt > nc / 2) nt = (uint32_t)(nc / 2 > 0 ? nc / 2 : 1);
+            ScanJob jobs[8]; pthread_t th[8]; int started[8] = {0};
+            for (uint32_t t = 0; t < nt; t++) {
+                memset(&jobs[t], 0, sizeof jobs[t]);
+                jobs[t].f = f; jobs[t].p = p; jobs[t].blks = blks; jobs[t].lo = nc * t / nt; jobs[t].hi = nc * (t + 1) / nt;
             }
-            cur = rb.p; ncur = rb.n; cap = rb.cap;
-            if (rb.oom) { errf(err, errlen, "out of memory"); goto done_fail; }
+            if (nt == 1) {                                   /* common small case: no threads, the file's own scratch buffers */
+                for (uint64_t q = 0; q < nc && !jobs[0].bad && !jobs[0].rb.oom; q++) scan_block(f, x, p, blks[q], &jobs[0].rb, jobs[0].err, sizeof jobs[0].err, &jobs[0].bad);
+            } else {
+                for (uint32_t t = 1; t < nt; t++) started[t] = pthread_create(&th[t], NULL, scan_worker, &jobs[t]) == 0;
+                scan_worker(&jobs[0]);
+                for (uint32_t t = 1; t < nt; t++) { if (started[t]) pthread_join(th[t], NULL); else scan_worker(&jobs[t]); }
+            }
+            free(blks);
+            int bad = 0, oom = 0; uint64_t total = 0;
+            for (uint32_t t = 0; t < nt; t++) { if (jobs[t].bad && !bad) { bad = 1; memcpy(err, jobs[t].err, errlen < sizeof jobs[t].err ? errlen : sizeof jobs[t].err); if (errlen) err[errlen - 1] = 0; } oom |= jobs[t].rb.oom; total += jobs[t].rb.n; }
+            if (bad || oom) {
+                for (uint32_t t = 0; t < nt; t++) free(jobs[t].rb.p);
+                if (oom && !bad) errf(err, errlen, "out of memory");
+                goto done_fail;
+            }
+            if (nt == 1) { cur = jobs[0].rb.p; ncur = jobs[0].rb.n; }
+            else {
+                cur = (uint64_t *)malloc((size_t)(total ? total : 1) * 8);
+                if (!cur) { for (uint32_t t = 0; t < nt; t++) free(jobs[t].rb.p); errf(err, errlen, "out of memory"); goto done_fail; }
+                uint64_t o = 0;
+                for (uint32_t t = 0; t < nt; t++) { if (jobs[t].rb.n) memcpy(cur + o, jobs[t].rb.p, (size_t)jobs[t].rb.n * 8); o += jobs[t].rb.n; free(jobs[t].rb.p); }
+                ncur = total;
+            }
         } else {
             uint64_t w = 0, i = 0;
             nxt = cur;                                       /* filter in place */
@@ -1015,11 +1066,6 @@ static const char *text_check_range(const uint8_t *raw, uint64_t hdr, uint64_t b
 
 typedef struct { const uint8_t *raw; uint64_t hdr, body; uint32_t lo, hi; const char *why; } ChkJob;
 static void *chk_worker(void *arg) { ChkJob *j = (ChkJob *)arg; j->why = text_check_range(j->raw, j->hdr, j->body, j->lo, j->hi); return NULL; }
-
-static uint32_t cpu_threads(void) {
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    return cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus;
-}
 
 /* Checks a decompressed string table: offsets, UTF-8, strict byte order. Large tables are checked by several threads. */
 static int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t count, char *err, size_t errlen) {

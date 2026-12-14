@@ -64,12 +64,15 @@ jobs:
           git checkout -q FETCH_HEAD
           git log --oneline -1
       - run: sudo apt-get update && sudo apt-get install -y clang libzstd1 zlib1g-dev
+      - run: python -m pip install numpy zstandard
+      - name: multi-block input for the thread checks
+        run: python tests/make_threads_input.py threads_input.vcol
       - name: thread sanitizer
-        run: make tsan9 && ./tests/threads_check
+        run: make tsan9 && ./tests/threads_check conformance/*.vcol threads_input.vcol
       - name: address/undefined sanitizer
-        run: make asan9 && ./tests/threads_check_asan
+        run: make asan9 && ./tests/threads_check_asan conformance/*.vcol threads_input.vcol && make replay9 && ./fuzz/replay9 fuzz/regress/*.vcol
       - name: fuzz (60 s)
-        run: make fuzz9 && mkdir -p corpus && cp conformance/*.vcol corpus/ && ./fuzz/fuzz_vcol9 -max_total_time=60 -rss_limit_mb=2048 corpus
+        run: make fuzz9 && mkdir -p corpus && cp conformance/*.vcol fuzz/regress/*.vcol corpus/ && ./fuzz/fuzz_vcol9 -max_total_time=60 -rss_limit_mb=2048 corpus
 
   wheels:
     name: wheels (${{ matrix.os }})

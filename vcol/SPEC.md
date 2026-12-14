@@ -126,7 +126,7 @@ One parser implements sections 1-7; the Python reader (`vcol/core.py`) is the re
 - **Limits**: any single decoded column or full-table result is capped (default 4 GiB, `v9_set_limit`); the cap also applies to string-table blobs. Counts, offsets and widths are range-checked before allocation.
 - **Operations**: metadata (`v9_nrows`, `v9_ncols`, column name, dtype, kind, param, validity index, string count, `v9_find_col`); `v9_read_column` and `v9_read_columns` (columns and blocks decoded on up to 8 threads straight into the caller's buffers); `v9_take` (values at given rows, each block decoded once per run of rows); `v9_fetch` (section 8, equality predicates, ascending physical rows); `v9_text_table` (verified string table, cached for the life of the file) and `v9_text_find` (binary search by UTF-8 bytes); `v9_verify` (section 7.4; memory is one block per column plus the dictionaries and one bit per row for a permutation, whatever the row count); `v9_text_tables` (prepares several string tables on several threads).
 - **Dictionary cache**: a column's decoded dictionary is cached per open file under a mutex, so repeated `take` and `fetch` calls do not reload it.
-- **Threads**: `v9_read_columns` decodes on several threads internally (checked with ThreadSanitizer). A `V9File` keeps one scratch buffer, so calls on the same handle must not overlap; use one handle per thread (a file may be opened several times). Concurrent use of `take`, `fetch` and text lookups on one handle is not part of the contract.
+- **Threads**: `v9_read_columns`, the first-predicate scan of `v9_fetch` and `v9_text_tables` use several threads internally (checked with ThreadSanitizer and AddressSanitizer on multi-block files, `tests/threads_check.c`). A `V9File` keeps one scratch buffer for the single-threaded paths, so calls on the same handle must not overlap; use one handle per thread (a file may be opened several times). Concurrent use of `take`, `fetch` and text lookups on one handle from several caller threads is not part of the contract.
 - **Safety checks run in CI**: AddressSanitizer/UBSan, ThreadSanitizer, a 60 s fuzz run. The C file builds without warnings under gcc and clang (`-Wall -Wextra -Werror`).
 
 ## 12. Engines (informative)
@@ -135,7 +135,7 @@ Both engines use the same layout and the same parser; they differ in how a file 
 
 **Small engine (read side, tables up to about 1 GB, file mapped)**
 - Whole-table read: C decode into the caller's arrays, one task per column or block range; blocks stored raw are copied without decompression.
-- Equality fetch: section 8, in C, including zone-map pruning and packed compares; text predicates use `v9_text_find`.
+- Equality fetch: section 8, in C, including zone-map pruning and packed compares; text predicates use `v9_text_find`. When 6 or more blocks of the first predicate survive the zone map they are scanned on up to 8 threads (contiguous runs of blocks, own scratch buffers, row lists joined in block order, so the result is identical to a single-threaded scan).
 - `Table.take(column, rows)`: sparse selections use `v9_take`; selections touching 4 or more blocks (and a column of at most 256 MiB) decode the column in parallel and index it.
 - Text columns: string table cached in C, strings built lazily in Python; many ids share objects.
 - Without the C library the Python reader gives identical results, more slowly.
