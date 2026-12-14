@@ -20,6 +20,7 @@ jobs:
       # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
       - name: checkout (SHA-256 repository)
         shell: bash
+        working-directory: ${{ github.workspace }}
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -52,6 +53,7 @@ jobs:
       # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
       - name: checkout (SHA-256 repository)
         shell: bash
+        working-directory: ${{ github.workspace }}
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -81,6 +83,7 @@ jobs:
       # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
       - name: checkout (SHA-256 repository)
         shell: bash
+        working-directory: ${{ github.workspace }}
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

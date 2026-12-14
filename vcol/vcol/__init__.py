@@ -11,7 +11,7 @@ fast (ctypes front end of the C reader), convert (Parquet / Arrow / CSV / JSONL 
 """
 from .core import LayoutError
 from .fast import available as c_reader_available
-from .table import Table, append_stream, append_table, write_table
+from .table import Table, append_stream, append_table, compact, compact_async, write_table
 
 __version__ = "0.9.0"
-__all__ = ["c_reader_available", "LayoutError", "Table", "write_table", "append_table", "append_stream", "__version__"]
+__all__ = ["c_reader_available", "LayoutError", "Table", "write_table", "append_table", "append_stream", "compact", "compact_async", "__version__"]

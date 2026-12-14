@@ -64,6 +64,7 @@ def lib():
         "v9_fetch": (ctypes.c_int, [vp, ctypes.POINTER(_Pred), u32, ctypes.POINTER(ctypes.POINTER(u64)), ctypes.POINTER(u64), cp, sz]),
         "v9_ext_blob": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
         "v9_text_table": (ctypes.c_int, [vp, u32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(u64), cp, sz]),
+        "v9_text_tables": (ctypes.c_int, [vp, ctypes.POINTER(u32), u32, u32, cp, sz]),
         "v9_text_find": (ctypes.c_int, [vp, u32, cp, u64, ctypes.POINTER(ctypes.c_int64), cp, sz]),
         "v9_verify": (ctypes.c_int, [vp, cp, sz]), "v9_free": (None, [vp]), "v9_have_zstd": (ctypes.c_int, []),
     }
@@ -135,6 +136,13 @@ class CoreC:
         out, ln = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_uint64()
         self._check(self.L.v9_text_table(self.h, i, ctypes.byref(out), ctypes.byref(ln), self.err, len(self.err)))
         return memoryview((ctypes.c_uint8 * ln.value).from_address(ctypes.addressof(out.contents))).toreadonly() if ln.value else memoryview(b"")
+
+    def text_tables(self, ids, threads=0):
+        """Prepares (decodes, verifies, caches) the string tables of several text columns on several threads. The GIL is released meanwhile."""
+        arr = (ctypes.c_uint32 * len(ids))(*ids)
+        err = ctypes.create_string_buffer(300)
+        if self.L.v9_text_tables(self.h, arr, len(ids), threads, err, len(err)) != 0:
+            raise LayoutError(err.value.decode())
 
     def text_find(self, i, key):
         """Index of the string `key` (bytes) in the sorted table, or -1."""

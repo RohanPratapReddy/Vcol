@@ -12,7 +12,8 @@ pip install "vcol[excel]"        # adds pyarrow + openpyxl: also .xlsx
 vcol convert data.parquet data.vcol          # also .arrow .csv .jsonl .xlsx (either direction)
 vcol append data.vcol more.parquet           # add rows (the file is rewritten atomically)
 vcol inspect data.vcol
-vcol verify data.vcol
+vcol verify data.vcol                        # memory use is one block per column, not one column
+vcol compact data.vcol                       # re-encode at zstd level 19: write fast now, compact later (replaces the file only if smaller)
 vcol dump data.vcol --where city=lima --columns city,price --limit 10
 ```
 
@@ -37,5 +38,6 @@ Support and testing
 - Defined in `.github/workflows/ci.yml` but never run by the author: Linux aarch64 and macOS (tests and wheels), Windows (pure-Python wheel).
   No ARM or macOS machine or emulator was available; the clang build is only a stand-in for Apple's compiler.
 - The C reader needs `libzstd` at run time (loaded with dlopen); without it, or without the C library, `Table` falls back to the Python reader.
+- `vcol.compact(path)` / `compact_async(path)` does the slow level-19 encoding after the fast write (verified before it replaces the file).
 - Appending rewrites the file (the header holds every column's block table). Clustered files (`cluster_by`) cannot be appended to.
 - Excel cannot hold everything: see the docstring of `vcol.convert` (row limit, integers beyond 2^53, NaN and "" become empty cells).

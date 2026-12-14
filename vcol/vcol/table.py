@@ -149,16 +149,13 @@ def _conform(chunk, types, names):
     return out
 
 
-def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None):
-    """Appends rows to an existing file. `new_source` is a function returning an iterator of dicts {column: values} (it is called twice or more).
-    The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
-    and written together with the new ones to a temporary file that replaces `path` only when complete. A file with a row permutation
-    (cluster_by) cannot be appended to, because the clustering key is not recorded. Returns {rows_before, rows_added, rows}."""
+def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads):
+    """Writes the rows of `path` followed by the rows of `new_source` to `tmp`. Returns (rows_before, rows_added)."""
     from . import stream as vs
     added = {"n": 0}
     with Table(path) as t:
         if t.perm_col is not None:
-            raise LayoutError("cannot append to a clustered file (rewrite it with write_table and cluster_by instead)")
+            raise LayoutError("cannot rewrite a clustered file (rewrite it with write_table and cluster_by instead)")
         names, before = list(t.names), t.nrows
         types = _first_row_types(t)
 
@@ -171,15 +168,56 @@ def append_stream(path, new_source, level=None, profile="default", allow=("bss",
                 ch = _conform(ch, types, names)
                 added["n"] += len(ch[names[0]])
                 yield ch
-        tmp = f"{path}.append{os.getpid()}"
         try:
             vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads)
         except BaseException:
             if os.path.exists(tmp):
                 os.remove(tmp)
             raise
+    return before, added["n"]
+
+
+def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None):
+    """Appends rows to an existing file. `new_source` is a function returning an iterator of dicts {column: values} (it is called twice or more).
+    The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
+    and written together with the new ones to a temporary file that replaces `path` only when complete. A file with a row permutation
+    (cluster_by) cannot be appended to, because the clustering key is not recorded. Returns {rows_before, rows_added, rows}."""
+    tmp = f"{path}.append{os.getpid()}"
+    before, added = _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads)
     os.replace(tmp, path)
-    return {"rows_before": before, "rows_added": added["n"], "rows": before + added["n"]}
+    return {"rows_before": before, "rows_added": added, "rows": before + added}
+
+
+def compact(path, level=19, profile="default", allow=("bss", "delta", "bits"), threads=None):
+    """Re-encodes a file at a higher compression level (the slow part of the 'small' profile, moved off the write path):
+    write fast now, compact later. The new file is written next to the old one, fully verified, and replaces it only if it is smaller;
+    otherwise the old file is kept. Same rows, same values. Clustered files are refused. Returns {bytes_before, bytes_after, replaced}.
+    On Windows the replace fails while another process has the file open."""
+    tmp = f"{path}.compact{os.getpid()}"
+    before = os.path.getsize(path)
+    _rewrite(path, lambda: iter(()), tmp, level, profile, allow, None, threads)
+    try:
+        with Table(tmp) as t:
+            t.verify()
+        after = os.path.getsize(tmp)
+        if after >= before:
+            os.remove(tmp)
+            return {"bytes_before": before, "bytes_after": before, "replaced": False}
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return {"bytes_before": before, "bytes_after": after, "replaced": True}
+
+
+def compact_async(path, **kw):
+    """Runs compact() on a background thread (the encoder and zstd release the GIL). Returns a concurrent.futures.Future."""
+    from concurrent.futures import ThreadPoolExecutor
+    ex = ThreadPoolExecutor(1)
+    fut = ex.submit(compact, path, **kw)
+    ex.shutdown(wait=False)
+    return fut
 
 
 def append_table(path, columns, **kw):
@@ -272,12 +310,7 @@ class Table:
         tab = self._text.get(i)
         if tab is None:
             offs, body, cnt = self.strings(i)
-            lo, hi = offs[:-1].tolist(), offs[1:].tolist()
-            if body.isascii():
-                text = body.decode()
-                items = list(map(text.__getitem__, map(slice, lo, hi)))
-            else:
-                items = [body[a:b].decode() for a, b in zip(lo, hi)]
+            items = [body[a:b].decode() for a, b in zip(offs[:-1].tolist(), offs[1:].tolist())]    # measured faster than one decode plus slicing, even for ASCII
             tab = self._text[i] = np.empty(cnt, dtype=object)
             tab[:] = items
         return tab
@@ -383,9 +416,26 @@ class Table:
             if len(np.unique(p)) != len(p) or p.max() >= self.nrows:
                 raise LayoutError("row permutation is not a bijection")
             self._perm = p
+        pending = {}
+        text_ids = [self._rec(n)[0] for n in names if self._rec(n)[1]["kind"] == K_TEXT]
+        pool = None
+        if hasattr(self.r, "text_tables") and text_ids:
+            # C threads (GIL released) decode and verify the string tables while this thread builds the Python strings of the finished ones
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=min(4, len(text_ids)))
+            pending = {i: pool.submit(self.r.text_tables, [i], 0) for i in text_ids if i not in self._strs}
+        try:
+            return self._read_all_columns(names, phys, p, pending)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+
+    def _read_all_columns(self, names, phys, p, pending):
         out = {}
         for n in names:
             i, e = self._rec(n)
+            if i in pending:
+                pending.pop(i).result()
             data = phys[n]
             valid = phys[self.r.names[e["valid"]]].astype(bool) if e["valid"] != core.NO_COL else None
             if p is not None:
@@ -483,14 +533,33 @@ class Table:
         return rows
 
     def verify(self):
+        """Checks the whole file. Memory is one block per column, the dictionaries and one bit per row for a permutation."""
         self.r.verify()
-        self.perm()
+        if not hasattr(self.r, "iter_column"):
+            return True                    # the C reader's verify already checked text ids, bool, validity and the permutation
+        valid_cols = {e["valid"] for e in self.r.ext.values() if e["valid"] != core.NO_COL}
         for i, e in self.r.ext.items():
             if e["kind"] == K_TEXT:
                 self.strings(i)
-                ids = self.r.column(self.r.names[i])
-                if len(ids) and int(ids.max()) >= e["count"]:
-                    raise LayoutError("text id out of range")
-            if e["valid"] != core.NO_COL and self.r.column(self.r.names[e["valid"]]).max(initial=0) > 1:
-                raise LayoutError("validity values must be 0 or 1")
+                for ids in self.r.iter_column(self.r.names[i]):
+                    if len(ids) and int(ids.max()) >= e["count"]:
+                        raise LayoutError("text id out of range")
+            if e["kind"] == K_BOOL:
+                for v in self.r.iter_column(self.r.names[i]):
+                    if len(v) and int(v.max()) > 1:
+                        raise LayoutError("bool values must be 0 or 1")
+            if e["kind"] == K_PERM:
+                seen = np.zeros(self.nrows // 8 + 1, np.uint8)
+                for v in self.r.iter_column(self.r.names[i]):
+                    v = v.astype(np.int64)
+                    if len(v) and (int(v.max()) >= self.nrows or len(np.unique(v)) != len(v)):
+                        raise LayoutError("row permutation is not a bijection")
+                    byte, bit = v >> 3, (1 << (v & 7)).astype(np.uint8)
+                    if (seen[byte] & bit).any():
+                        raise LayoutError("row permutation is not a bijection")
+                    np.bitwise_or.at(seen, byte, bit)
+        for i in valid_cols:
+            for v in self.r.iter_column(self.r.names[i]):
+                if len(v) and int(v.max()) > 1:
+                    raise LayoutError("validity values must be 0 or 1")
         return True

@@ -997,22 +997,65 @@ done:
 }
 
 /* ------------------------------------------------------------------ text tables */
-/* Checks a decompressed string table: offsets, UTF-8, strict byte order. */
-static int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t count, char *err, size_t errlen) {
-    if (raw_len < 4ull * (count + 1ull)) { errf(err, errlen, "string table too short"); return -1; }
-    uint64_t hdr = 4ull * (count + 1ull), body = raw_len - hdr;
-    if (rd32(raw) != 0 || rd32(raw + 4ull * count) != body) { errf(err, errlen, "bad string offsets"); return -1; }
-    for (uint32_t k = 0; k < count; k++) {
+/* Checks strings lo..hi-1 of a decompressed string table: offsets, UTF-8, strict byte order (the pair with string lo-1 included). */
+static const char *text_check_range(const uint8_t *raw, uint64_t hdr, uint64_t body, uint32_t lo, uint32_t hi) {
+    for (uint32_t k = lo; k < hi; k++) {
         uint32_t a = rd32(raw + 4ull * k), b = rd32(raw + 4ull * (k + 1));
-        if (b < a || b > body) { errf(err, errlen, "bad string offsets"); return -1; }
-        if (!valid_utf8(raw + hdr + a, b - a)) { errf(err, errlen, "string is not UTF-8"); return -1; }
+        if (b < a || b > body) return "bad string offsets";
+        if (!valid_utf8(raw + hdr + a, b - a)) return "string is not UTF-8";
         if (k) {
             uint32_t pa = rd32(raw + 4ull * (k - 1));
             uint64_t l1 = a - pa, l2 = b - a, m = l1 < l2 ? l1 : l2;
             int d = memcmp(raw + hdr + pa, raw + hdr + a, (size_t)m);
-            if (d > 0 || (d == 0 && l1 >= l2)) { errf(err, errlen, "strings are not strictly sorted"); return -1; }
+            if (d > 0 || (d == 0 && l1 >= l2)) return "strings are not strictly sorted";
         }
     }
+    return NULL;
+}
+
+typedef struct { const uint8_t *raw; uint64_t hdr, body; uint32_t lo, hi; const char *why; } ChkJob;
+static void *chk_worker(void *arg) { ChkJob *j = (ChkJob *)arg; j->why = text_check_range(j->raw, j->hdr, j->body, j->lo, j->hi); return NULL; }
+
+static uint32_t cpu_threads(void) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    return cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus;
+}
+
+/* Checks a decompressed string table: offsets, UTF-8, strict byte order. Large tables are checked by several threads. */
+static int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t count, char *err, size_t errlen) {
+    if (raw_len < 4ull * (count + 1ull)) { errf(err, errlen, "string table too short"); return -1; }
+    uint64_t hdr = 4ull * (count + 1ull), body = raw_len - hdr;
+    if (rd32(raw) != 0 || rd32(raw + 4ull * count) != body) { errf(err, errlen, "bad string offsets"); return -1; }
+    uint32_t nt = (raw_len >= (4u << 20) && count >= 4096) ? cpu_threads() : 1;
+    if (nt > 1) {
+        ChkJob jobs[8]; pthread_t th[8]; int started[8] = {0};
+        for (uint32_t t = 0; t < nt; t++) {
+            jobs[t] = (ChkJob){raw, hdr, body, (uint32_t)((uint64_t)count * t / nt), (uint32_t)((uint64_t)count * (t + 1) / nt), NULL};
+            if (t) started[t] = pthread_create(&th[t], NULL, chk_worker, &jobs[t]) == 0;
+        }
+        chk_worker(&jobs[0]);
+        for (uint32_t t = 1; t < nt; t++) { if (started[t]) pthread_join(th[t], NULL); else chk_worker(&jobs[t]); }
+        for (uint32_t t = 0; t < nt; t++) if (jobs[t].why) { errf(err, errlen, "%s", jobs[t].why); return -1; }
+        return 0;
+    }
+    const char *why = text_check_range(raw, hdr, body, 0, count);
+    if (why) { errf(err, errlen, "%s", why); return -1; }
+    return 0;
+}
+
+/* Decodes, checks and caches the string table of a column. The heavy work runs outside the lock, so several columns can be prepared at once. */
+static int text_prepare(V9File *f, uint32_t col, char *err, size_t errlen) {
+    Col *c = &f->cols[col];
+    pthread_mutex_lock(&f->tmu);
+    int have = c->tcache != NULL;
+    pthread_mutex_unlock(&f->tmu);
+    if (have) return 0;
+    uint8_t *raw; uint64_t n;
+    if (v9_ext_blob(f, col, &raw, &n, err, errlen) != 0) return -1;
+    if (text_check(raw, n, c->count, err, errlen) != 0) { free(raw); return -1; }
+    pthread_mutex_lock(&f->tmu);
+    if (!c->tcache) c->tcache = raw; else free(raw);
+    pthread_mutex_unlock(&f->tmu);
     return 0;
 }
 
@@ -1020,18 +1063,40 @@ static int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t count, char
 int v9_text_table(V9File *f, uint32_t col, const uint8_t **blob, uint64_t *len, char *err, size_t errlen) {
     *blob = NULL; *len = 0;
     if (col >= f->nc || !f->cols[col].has_ext || f->cols[col].kind != V9_TEXT) { errf(err, errlen, "column has no string table"); return -1; }
-    Col *c = &f->cols[col];
-    int rc = 0;
-    pthread_mutex_lock(&f->tmu);
-    if (!c->tcache) {
-        uint8_t *raw; uint64_t n;
-        if (v9_ext_blob(f, col, &raw, &n, err, errlen) != 0) rc = -1;
-        else if (text_check(raw, n, c->count, err, errlen) != 0) { free(raw); rc = -1; }
-        else c->tcache = raw;
+    if (text_prepare(f, col, err, errlen) != 0) return -1;
+    *blob = f->cols[col].tcache; *len = f->cols[col].raw_len;
+    return 0;
+}
+
+typedef struct { V9File *f; const uint32_t *cols; uint32_t n, next; int failed; char err[256]; pthread_mutex_t mu; } TabJob;
+static void *tab_worker(void *arg) {
+    TabJob *J = (TabJob *)arg;
+    for (;;) {
+        uint32_t k = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (k >= J->n || __atomic_load_n(&J->failed, __ATOMIC_RELAXED)) break;
+        char err[256]; err[0] = 0;
+        if (text_prepare(J->f, J->cols[k], err, sizeof err) != 0) {
+            pthread_mutex_lock(&J->mu);
+            if (!J->failed) { J->failed = 1; memcpy(J->err, err, sizeof err); }
+            pthread_mutex_unlock(&J->mu);
+        }
     }
-    pthread_mutex_unlock(&f->tmu);
-    if (rc) return -1;
-    *blob = c->tcache; *len = c->raw_len;
+    return NULL;
+}
+
+/* Prepares the string tables of several text columns on up to `nthreads` threads (0 = up to 8 CPUs). */
+int v9_text_tables(V9File *f, const uint32_t *cols, uint32_t n, uint32_t nthreads, char *err, size_t errlen) {
+    for (uint32_t i = 0; i < n; i++)
+        if (cols[i] >= f->nc || !f->cols[cols[i]].has_ext || f->cols[cols[i]].kind != V9_TEXT) { errf(err, errlen, "column has no string table"); return -1; }
+    if (nthreads == 0) nthreads = cpu_threads();
+    if (nthreads > n) nthreads = n;
+    TabJob J = {f, cols, n, 0, 0, {0}, PTHREAD_MUTEX_INITIALIZER};
+    pthread_t th[8]; uint32_t started = 0;
+    if (nthreads > 8) nthreads = 8;
+    for (uint32_t t = 1; t < nthreads; t++) if (pthread_create(&th[started], NULL, tab_worker, &J) == 0) started++;
+    tab_worker(&J);
+    for (uint32_t t = 0; t < started; t++) pthread_join(th[t], NULL);
+    if (J.failed) { errf(err, errlen, "%s", J.err); return -1; }
     return 0;
 }
 
@@ -1106,42 +1171,60 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         pos = sp[k].hi;
     }
     for (uint64_t j = pos; j < f->dend; j++) if (f->buf[j]) FAIL("non-zero padding");
+    /* One block of every column at a time: memory is one block (at most 512 KiB), the dictionaries and one bit per row for a permutation,
+     * whatever the number of rows. */
+    uint8_t *is_valid = (uint8_t *)calloc((size_t)f->nc + 1, 1);
+    if (!is_valid) FAIL("out of memory");
+    for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].has_ext && f->cols[i].valid != V9_NO_COL) is_valid[f->cols[i].valid] = 1;
+    buf = (uint8_t *)malloc(65536 * 8 + 64);
+    if (!buf) { free(is_valid); FAIL("out of memory"); }
     for (uint32_t i = 0; i < f->nc; i++) {
         Col *c = &f->cols[i];
-        if (f->nrows > f->max_bytes / c->isz) FAIL("column exceeds the size limit");
-        buf = (uint8_t *)malloc((size_t)(f->nrows * c->isz));
-        if (!buf) FAIL("out of memory");
-        if (read_col_impl(f, x, c, buf, 1, err, errlen) != 0) goto fail;
-        if (c->has_ext) {
-            if (c->kind == V9_TEXT) {
-                if (verify_text(f, i, err, errlen) != 0) goto fail;
-                for (uint64_t j = 0; j < f->nrows; j++) {
-                    uint64_t id = c->isz == 1 ? buf[j] : c->isz == 2 ? rd16(buf + 2 * j) : rd32(buf + 4 * j);
-                    if (id >= c->count) FAIL("text id out of range");
-                }
-            }
-            if (c->valid != V9_NO_COL) {
-                uint8_t *vb = (uint8_t *)malloc((size_t)f->nrows);
-                if (!vb) FAIL("out of memory");
-                int bad = read_col_impl(f, x, &f->cols[c->valid], vb, 1, err, errlen) != 0;
-                for (uint64_t j = 0; !bad && j < f->nrows; j++) if (vb[j] > 1) { errf(err, errlen, "validity values must be 0 or 1"); bad = 1; }
-                free(vb);
-                if (bad) goto fail;
-            }
-            if (c->kind == V9_BOOL) for (uint64_t j = 0; j < f->nrows; j++) if (buf[j] > 1) FAIL("bool values must be 0 or 1");
-            if (c->kind == V9_PERM) {
-                seen = (uint8_t *)calloc((size_t)(f->nrows / 8 + 1), 1);
-                if (!seen) FAIL("out of memory");
-                for (uint64_t j = 0; j < f->nrows; j++) {
-                    uint64_t v = rd32(buf + 4 * j);
-                    if (v >= f->nrows || (seen[v >> 3] >> (v & 7) & 1)) FAIL("row permutation is not a bijection");
-                    seen[v >> 3] |= (uint8_t)(1 << (v & 7));
-                }
-                free(seen); seen = NULL;
-            }
+        if (c->has_ext && c->kind == V9_TEXT && verify_text(f, i, err, errlen) != 0) { free(is_valid); goto fail; }
+        if (c->has_ext && c->kind == V9_PERM) {
+            seen = (uint8_t *)calloc((size_t)(f->nrows / 8 + 1), 1);
+            if (!seen) { free(is_valid); FAIL("out of memory"); }
         }
-        free(buf); buf = NULL;
+        uint8_t *dict = NULL;
+        if (c->isdict && dict_load(f, x, c, &dict, 1, err, errlen) != 0) { free(is_valid); goto fail; }
+        uint64_t isz = c->isz, nblk = c->isconst ? (f->nrows + 8191) / 8192 : c->l0.nb;
+        for (uint64_t b = 0; b < nblk; b++) {
+            uint64_t cnt, first;
+            if (c->isconst) {
+                first = b * 8192; cnt = f->nrows - first; if (cnt > 8192) cnt = 8192;
+                for (uint64_t j = 0; j < cnt; j++) memcpy(buf + j * isz, dict, isz);
+            } else {
+                first = b * c->l0.bv; cnt = f->nrows - first; if (cnt > c->l0.bv) cnt = c->l0.bv;
+                if (!c->isdict) {
+                    if (blk_decode(f, x, &c->l0, (uint32_t)b, buf, err, errlen) != 0) { free(dict); free(is_valid); goto fail; }
+                } else {
+                    if (blk_decode(f, x, &c->l0, (uint32_t)b, x->tmp, err, errlen) != 0) { free(dict); free(is_valid); goto fail; }
+                    if (gather(buf, dict, c->dn, x->tmp, (int)c->l0.isz, (int)isz, cnt) != 0) { errf(err, errlen, "dictionary id out of range"); free(dict); free(is_valid); goto fail; }
+                }
+            }
+            const char *bad = NULL;
+            for (uint64_t j = 0; j < cnt && !bad; j++) {
+                const uint8_t *p = buf + j * isz;
+                if (c->dtype == 8 && (int64_t)rd64(p) < 0) bad = "uint64 value out of range";
+                else if (c->has_ext && c->kind == V9_TEXT) {
+                    uint64_t id = isz == 1 ? p[0] : isz == 2 ? rd16(p) : rd32(p);
+                    if (id >= c->count) bad = "text id out of range";
+                } else if (c->has_ext && c->kind == V9_BOOL) { if (p[0] > 1) bad = "bool values must be 0 or 1"; }
+                else if (c->has_ext && c->kind == V9_PERM) {
+                    uint64_t v = rd32(p);
+                    if (v >= f->nrows || (seen[v >> 3] >> (v & 7) & 1)) bad = "row permutation is not a bijection";
+                    else seen[v >> 3] |= (uint8_t)(1 << (v & 7));
+                }
+                if (!bad && is_valid[i] && p[0] > 1) bad = "validity values must be 0 or 1";
+            }
+            if (bad) { errf(err, errlen, "%s", bad); free(dict); free(is_valid); goto fail; }
+            (void)first;
+        }
+        free(dict);
+        free(seen); seen = NULL;
     }
+    free(is_valid);
+    free(buf); buf = NULL;
     free(sp); f->flags = saved;
     return 0;
 fail:

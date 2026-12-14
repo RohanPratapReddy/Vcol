@@ -5,6 +5,7 @@
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
     vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|small|zero] [--columns a,b] [--force]
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
+    vcol compact FILE [--level N]   (re-encodes FILE at a higher zstd level, default 19; verified, replaces FILE only if smaller)
                  (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
 
 `--where col=null` matches nulls. Rows come out in their original order. Exit status: 0 ok, 1 invalid file, 2 usage error.
@@ -142,6 +143,9 @@ def main(argv=None):
     ap_.add_argument("src")
     ap_.add_argument("--skip-unsupported", action="store_true")
     ap_.add_argument("--level", type=int)
+    k = sub.add_parser("compact")
+    k.add_argument("file")
+    k.add_argument("--level", type=int, default=19)
     c = sub.add_parser("convert")
     c.add_argument("src")
     c.add_argument("dst")
@@ -164,6 +168,9 @@ def main(argv=None):
             from . import convert as vcol_convert
             r = vcol_convert.append_file(args.file, args.src, skip_unsupported=args.skip_unsupported, level=args.level)
             print(f"{args.file}: {r['rows_before']:,} + {r['rows_added']:,} = {r['rows']:,} rows")
+        elif args.cmd == "compact":
+            r = vt.compact(args.file, level=args.level)
+            print(f"{args.file}: {r['bytes_before']:,} -> {r['bytes_after']:,} bytes" + ("" if r["replaced"] else " (not smaller, kept as is)"))
         elif args.cmd == "convert":
             from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,

@@ -586,6 +586,19 @@ class Reader:
     def _all(self, S):
         return np.concatenate([self._blk(S, b) for b in range(S.nb)])
 
+    def iter_column(self, name):
+        """Yields the decoded values of a column one block at a time (memory: one block and the dictionary)."""
+        P = self.parts[self.idx[name]]
+        if P.pack == P_CONST:
+            v = self._all(P.d)[0]
+            for lo in range(0, self.nrows, 8192):
+                yield np.full(min(8192, self.nrows - lo), v, P.dtype)
+            return
+        d = self._all(P.d) if P.isdict else None
+        for b in range(P.l0.nb):
+            a = self._blk(P.l0, b)
+            yield d[a] if d is not None else a
+
     def column(self, name):
         P = self.parts[self.idx[name]]
         if P.pack == P_CONST:

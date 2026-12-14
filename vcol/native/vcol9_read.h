@@ -44,6 +44,8 @@ int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err
 
 /* Cached, verified string table (count+1 u32 offsets, then UTF-8 bytes); owned by the file, valid until v9_close. */
 int v9_text_table(V9File *f, uint32_t col, const uint8_t **blob, uint64_t *len, char *err, size_t errlen);
+/* Prepares the verified string tables of several text columns in parallel (0 threads = up to 8 CPUs); later v9_text_table calls are free. */
+int v9_text_tables(V9File *f, const uint32_t *cols, uint32_t n, uint32_t nthreads, char *err, size_t errlen);
 /* Binary search of a string in a text column: 1 found (id in *idx), 0 absent, -1 error. */
 int v9_text_find(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen);
 
