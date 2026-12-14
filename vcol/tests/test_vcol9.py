@@ -1,6 +1,6 @@
 import os, sys, shutil, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import vcol9 as proto
+from vcol import core as proto
 import tempfile
 T = tempfile.mkdtemp(prefix="vcol9_")
 rng = np.random.default_rng(7); n = 150_001

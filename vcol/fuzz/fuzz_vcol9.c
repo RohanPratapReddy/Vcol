@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../vcol9_read.h"
+#include "../native/vcol9_read.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     uint8_t *copy = (uint8_t *)malloc(size ? size : 1);      /* exact-size heap copy so over-reads are caught */

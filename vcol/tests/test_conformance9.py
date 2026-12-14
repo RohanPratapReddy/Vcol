@@ -10,7 +10,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, ROOT + "/conformance")
 import make_vectors  # noqa: E402
-import vcol9_table as vt  # noqa: E402
+from vcol import table as vt  # noqa: E402
 
 NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks"]
 

@@ -8,8 +8,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-import vcol9_fast  # noqa: E402
-import vcol9_table as vt  # noqa: E402
+from vcol import fast as vcol9_fast  # noqa: E402
+from vcol import table as vt  # noqa: E402
 
 TMP = os.environ.get("TMPDIR") or None
 

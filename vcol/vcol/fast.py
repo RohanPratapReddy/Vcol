@@ -1,4 +1,4 @@
-"""ctypes front end for the C reader (vcol9_read.c). Same interface as vcol9.Reader for what vcol9_table.Table needs."""
+"""ctypes front end for the C reader (native/vcol9_read.c). Same interface as core.Reader for what table.Table needs."""
 import ctypes
 import os
 import shutil
@@ -6,9 +6,10 @@ import subprocess
 
 import numpy as np
 
-from vcol9 import LayoutError  # noqa: F401  (one exception class for both readers)
+from .core import LayoutError  # noqa: F401  (one exception class for both readers)
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))           # the package directory
+ROOT = os.path.dirname(HERE)                                  # the project directory (only in a source checkout)
 LIB = os.path.join(HERE, "libvcol9.so")
 SKIP_CRC = 1
 NO_COL = 0xFFFFFFFF
@@ -30,13 +31,15 @@ def lib():
     global _lib
     if _lib is not None:
         return _lib
-    src = os.path.join(HERE, "vcol9_read.c")
-    if not os.path.exists(LIB) or (os.path.exists(src) and os.path.getmtime(LIB) < os.path.getmtime(src)):
+    src = os.path.join(ROOT, "native", "vcol9_read.c")
+    if os.path.exists(src) and (not os.path.exists(LIB) or os.path.getmtime(LIB) < os.path.getmtime(src)):    # source checkout: (re)build
         if shutil.which("make") is None or shutil.which("gcc") is None:
             raise Unavailable("libvcol9.so is missing and no C compiler is available")
-        r = subprocess.run(["make", "-C", HERE, "libvcol9.so"], capture_output=True)
+        r = subprocess.run(["make", "-C", ROOT, "vcol/libvcol9.so"], capture_output=True)
         if r.returncode != 0:
             raise Unavailable("could not build libvcol9.so: " + r.stderr.decode()[-300:])
+    if not os.path.exists(LIB):
+        raise Unavailable("libvcol9.so is not installed (the Python reader is used instead)")
     try:
         L = ctypes.CDLL(LIB)
     except OSError as e:

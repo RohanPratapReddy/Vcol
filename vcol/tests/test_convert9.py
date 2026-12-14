@@ -14,8 +14,8 @@ import pyarrow.csv as pcsv  # noqa: E402
 import pyarrow.ipc as ipc  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
-import vcol_convert as vc  # noqa: E402
-import vcol9_table as vt  # noqa: E402
+from vcol import convert as vc  # noqa: E402
+from vcol import table as vt  # noqa: E402
 
 TMP = os.environ.get("TMPDIR") or None
 
@@ -170,11 +170,83 @@ class ConvertTests(unittest.TestCase):
             self.assertTrue(np.array_equal(v.column("i64"), np.arange(50000, dtype=np.int64) * 7 - 5))
             self.assertEqual(v.take("txt", np.array([0, 1, 49999])).tolist(), [self.t["txt"][i].as_py() for i in (0, 1, 49999)])
 
+    def test_excel_roundtrip(self):
+        import datetime
+        import openpyxl
+        n = 3000
+        r = np.random.default_rng(3)
+        f = np.round(r.random(n) * 1e6, 3)
+        f[7] = 0.1 + 0.2                                           # a value whose shortest repr matters
+        src = {"i": np.arange(n, dtype=np.int64) - 100, "f": f, "s": [None if i % 9 == 0 else ["é", "日本", "x y", ""][i % 4] for i in range(n)],
+               "ok": r.random(n) < 0.5, "t": np.datetime64("2024-05-01T10:00:00", "us") + np.arange(n).astype("timedelta64[s]"),
+               "ni": np.ma.MaskedArray(np.arange(n), mask=np.arange(n) % 5 == 0)}
+        vt.write_table(src, self.p("x.vcol"))
+        vc.convert(self.p("x.vcol"), self.p("x.xlsx"))
+        wb = openpyxl.load_workbook(self.p("x.xlsx"), read_only=True)
+        rows = list(wb.worksheets[0].iter_rows(values_only=True))
+        self.assertEqual(rows[0], ("i", "f", "s", "ok", "t", "ni"))
+        wb.close()
+        self.assertEqual(len(rows), n + 1)
+        self.assertIsNone(rows[1][2])
+        self.assertTrue(len(rows[1]) <= 5 or rows[1][5] is None)          # openpyxl drops trailing empty cells
+        self.assertIsInstance(rows[1][4], datetime.datetime)
+        vc.convert(self.p("x.xlsx"), self.p("y.vcol"))
+        with vt.Table(self.p("y.vcol")) as y:
+            self.assertEqual(y.nrows, n)
+            self.assertTrue(np.array_equal(y.column("i"), src["i"]))
+            self.assertTrue(np.array_equal(y.column("f").view(np.uint64), f.view(np.uint64)))      # floats survive exactly
+            self.assertEqual(y.column("s").tolist(), [None if x == "" else x for x in src["s"]])      # Excel cannot tell "" from an empty cell
+            self.assertTrue(np.array_equal(y.column("ok"), src["ok"]))
+            self.assertTrue(np.array_equal(y.column("t"), src["t"]))
+            got = y.column("ni")
+            self.assertTrue(np.array_equal(np.ma.getmaskarray(got), np.ma.getmaskarray(src["ni"])))
+
+    def test_excel_limits_and_mixed_columns_are_refused(self):
+        import openpyxl
+        vt.write_table({"big": np.array([1, 2**60], dtype=np.int64)}, self.p("b.vcol"))
+        with self.assertRaises(vc.ConvertError) as cm:
+            vc.convert(self.p("b.vcol"), self.p("b.xlsx"))
+        self.assertIn("2^53", str(cm.exception))
+        vt.write_table({"s": ["a" * 40000, "b"]}, self.p("l.vcol"))
+        with self.assertRaises(vc.ConvertError):
+            vc.convert(self.p("l.vcol"), self.p("l.xlsx"))
+        old = vc.XLSX_MAX_ROWS
+        vc.XLSX_MAX_ROWS = 10
+        try:
+            vt.write_table({"a": np.arange(11)}, self.p("lim.vcol"))
+            with self.assertRaises(vc.ConvertError):
+                vc.convert(self.p("lim.vcol"), self.p("lim.xlsx"))
+        finally:
+            vc.XLSX_MAX_ROWS = old
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["a", "b", "c"])
+        ws.append([1, "x", None])
+        ws.append(["two", "y", None])                               # column a mixes a number and a text
+        wb.save(self.p("m.xlsx"))
+        with self.assertRaises(vc.ConvertError) as cm:
+            vc.convert(self.p("m.xlsx"), self.p("m.vcol"))
+        self.assertIn("'a'", str(cm.exception))
+        self.assertFalse(os.path.exists(self.p("m.vcol")))
+        ws.delete_rows(3)
+        wb.save(self.p("m.xlsx"))
+        r = vc.convert(self.p("m.xlsx"), self.p("m.vcol"))          # column c is empty: dropped and reported
+        self.assertEqual(r["skipped"], ["c"])
+
+    def test_excel_nan_becomes_an_empty_cell_and_append_from_excel(self):
+        vt.write_table({"v": np.array([1.5, np.nan, 3.0]), "k": np.array([1, 2, 3])}, self.p("n.vcol"))
+        vc.convert(self.p("n.vcol"), self.p("n.xlsx"))
+        vc.append_file(self.p("n.vcol"), self.p("n.xlsx"))
+        with vt.Table(self.p("n.vcol")) as t:
+            self.assertEqual(t.nrows, 6)
+            v = t.column("v")
+            self.assertEqual(np.ma.getmaskarray(v).tolist(), [False, False, False, False, True, False])    # the NaN came back as a null
+
     def test_cli(self):
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "vcol_cli.py"), "convert", self.pq, self.p("cli.vcol")], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-m", "vcol", "convert", self.pq, self.p("cli.vcol")], capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("50,000 rows, 16 columns", r.stdout)
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "vcol_cli.py"), "convert", self.pq, self.p("cli.vcol")], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-m", "vcol", "convert", self.pq, self.p("cli.vcol")], capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(r.returncode, 1)
         self.assertIn("exists", r.stderr)
 

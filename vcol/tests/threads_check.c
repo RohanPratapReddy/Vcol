@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../vcol9_read.h"
+#include "../native/vcol9_read.h"
 
 int main(int argc, char **argv) {
     char err[256];

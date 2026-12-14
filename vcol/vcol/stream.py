@@ -9,7 +9,7 @@ VCL9 stream writer (M5): bounded memory, parallel, sample-based encoding choice.
 
 Encoding choice looks at SAMPLE units of 65536 rows: units 0-3, every 8th unit and the last one. Whole-column facts
 (min/max span, delta bit width, distinct values) come from pass B, so the sample only decides which candidate is smallest.
-write_table() (in vcol9_table.py) uses this writer too, so the same input always gives the same bytes.
+write_table() (in table.py) uses this writer too, so the same input always gives the same bytes.
 """
 import hashlib
 import os
@@ -19,9 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-import vcol9 as core
-import vcol9_table as vt
-from vcol9 import LayoutError
+from . import core
+from . import table as vt
+from .core import LayoutError
 
 UNIT = 65536                     # rows per sample unit; every block holds a divisor of this many values
 CHUNK = UNIT * 4                 # rows per processing chunk

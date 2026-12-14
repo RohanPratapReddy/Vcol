@@ -62,7 +62,7 @@ def case(a):
     import pyarrow.ipc as ipc
     import pyarrow.parquet as pq
     import datasets as ds
-    import vcol9_table as vt
+    from vcol import table as vt
     data, skipped = ds.load(f"{a.dir}/{a.name}/data.parquet", a.rows)
     n, names = ds.n_rows(data), list(data)
     T = f"{a.work}/{a.name}"
@@ -170,7 +170,7 @@ def corruption(data, tbl, T, flips):
     import numpy as np
     import pyarrow.ipc as ipc
     import pyarrow.parquet as pq
-    import vcol9_table as vt
+    from vcol import table as vt
     k = min(100_000, tbl.num_rows)
     sub = {c: (v[:k] if not isinstance(v, list) else v[:k]) for c, v in data.items()}
     st = tbl.slice(0, k)

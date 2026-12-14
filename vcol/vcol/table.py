@@ -1,5 +1,5 @@
 """
-VCL9 table layer: logical columns on top of the numeric core in vcol9.py.
+VCL9 table layer: logical columns on top of the numeric core in core.py.
 
   text        sorted string table (extension blob) + integer ids          -> object array of str
   nulls       hidden u1 validity column  "\\x00valid:<name>"               -> numpy masked array / None in text
@@ -9,10 +9,12 @@ VCL9 table layer: logical columns on top of the numeric core in vcol9.py.
   row order   optional clustering by one column; hidden u4 "\\x00perm"      -> every result is in original row numbers
 """
 
+import os
+
 import numpy as np
 
-import vcol9 as core
-from vcol9 import LayoutError
+from . import core
+from .core import LayoutError
 
 K_PLAIN, K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM = 0, 1, 2, 3, 4, 5
 UNITS = ["Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"]
@@ -99,7 +101,7 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
                 threads=None, spill_dir=None):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict.
     cluster_by: sort rows by this column and store the permutation (results stay in original row numbers)."""
-    import vcol9_stream as vs
+    from . import stream as vs
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
     if cluster_by is not None:
         if cluster_by not in cols:
@@ -114,15 +116,87 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
                            threads=threads, spill_dir=spill_dir, perm_column=cluster_by is not None)
 
 
+APPEND_BATCH = 1 << 18
+
+
+def _first_row_types(t):
+    """{name: (kind, dtype or None, masked)} of an open Table, taken from its first row."""
+    out = {}
+    for n in t.names:
+        v = t.take(n, np.array([0], dtype=np.int64))
+        out[n] = ("text" if v.dtype == object else "num", None if v.dtype == object else v.dtype, isinstance(v, np.ma.MaskedArray))
+    return out
+
+
+def _conform(chunk, types, names):
+    """Reorders and casts one chunk of new rows to the column types of the existing file; refuses anything that would change a type."""
+    if set(chunk) != set(names):
+        missing, extra = sorted(set(names) - set(chunk)), sorted(set(chunk) - set(names))
+        raise LayoutError("appended columns differ from the file" + (f"; missing {missing}" if missing else "") + (f"; unexpected {extra}" if extra else ""))
+    out = {}
+    for n in names:
+        v = chunk[n]
+        a = np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v
+        kind, dt, _ = types[n]
+        is_text = a.dtype.kind in "USO" and (a.dtype != object or _is_text(a) or len(a) == 0 or all(x is None for x in a[:1000]))
+        if (kind == "text") != is_text:
+            raise LayoutError(f"{n}: appended values are {'text' if is_text else 'not text'} but the column is {'text' if kind == 'text' else 'numeric'}")
+        if kind == "num" and a.dtype != dt:
+            if a.dtype.kind == "M" or dt.kind == "M" or not np.can_cast(a.dtype, dt, "safe") or (a.dtype.kind in "iu" and dt.kind == "f"):
+                raise LayoutError(f"{n}: appended values are {a.dtype} but the column is {dt}")
+            a = a.astype(dt)
+        out[n] = a
+    return out
+
+
+def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None):
+    """Appends rows to an existing file. `new_source` is a function returning an iterator of dicts {column: values} (it is called twice or more).
+    The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
+    and written together with the new ones to a temporary file that replaces `path` only when complete. A file with a row permutation
+    (cluster_by) cannot be appended to, because the clustering key is not recorded. Returns {rows_before, rows_added, rows}."""
+    from . import stream as vs
+    added = {"n": 0}
+    with Table(path) as t:
+        if t.perm_col is not None:
+            raise LayoutError("cannot append to a clustered file (rewrite it with write_table and cluster_by instead)")
+        names, before = list(t.names), t.nrows
+        types = _first_row_types(t)
+
+        def source():
+            added["n"] = 0
+            for lo in range(0, before, APPEND_BATCH):
+                ids = np.arange(lo, min(before, lo + APPEND_BATCH), dtype=np.int64)
+                yield {n: t.take(n, ids) for n in names}
+            for ch in new_source():
+                ch = _conform(ch, types, names)
+                added["n"] += len(ch[names[0]])
+                yield ch
+        tmp = f"{path}.append{os.getpid()}"
+        try:
+            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+    os.replace(tmp, path)
+    return {"rows_before": before, "rows_added": added["n"], "rows": before + added["n"]}
+
+
+def append_table(path, columns, **kw):
+    """Appends the rows of `columns` (dict name -> list / ndarray / masked array) to an existing file. See append_stream."""
+    cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
+    return append_stream(path, lambda: iter([cols]), **kw)
+
+
 class Table:
     def __init__(self, path, crc=True, backend="auto"):
         """backend: "c" (C reader, parallel decode), "python" (reference reader), "auto" (C when it can be loaded)."""
         self.r = None
         if backend in ("auto", "c"):
             try:
-                import vcol9_fast
-                self.r = vcol9_fast.CoreC(path, crc=crc)
-            except vcol9_fast.Unavailable:
+                from . import fast
+                self.r = fast.CoreC(path, crc=crc)
+            except fast.Unavailable:
                 if backend == "c":
                     raise
         if self.r is None:
@@ -258,7 +332,7 @@ class Table:
         v = e["valid"]
         if v == core.NO_COL:
             return None
-        arr = self.r.column(self.r.names[v]) if rows is None else self.r.take(self.r.names[v], rows)
+        arr = self.r.column(self.r.names[v]) if rows is None else self._phys(self.r.names[v], rows)
         return arr.astype(bool)
 
     def perm(self):
@@ -325,6 +399,21 @@ class Table:
             out[n] = self._decode(i, e, data, valid)
         return out
 
+    PARALLEL_BLOCKS = 4              # a selection that touches at least this many blocks is read as a whole column (decoded in parallel), then indexed
+    DENSE_MAX_BYTES = 256 << 20      # ... unless that column would be larger than this
+
+    def _phys(self, name, rows):
+        """Physical values at physical rows. Selections inside a few blocks decode only those blocks; wider ones use the parallel column read."""
+        r = self.r
+        if hasattr(r, "columns") and len(rows):
+            isz = r.parts[r.idx[name]].dtype.itemsize
+            if self.nrows * isz <= self.DENSE_MAX_BYTES:
+                bv = 65536 // isz                       # values per block (an upper bound on block span for dictionary columns)
+                lo, hi = int(rows.min()) // bv, int(rows.max()) // bv
+                if hi - lo + 1 >= self.PARALLEL_BLOCKS and (len(rows) >= self.PARALLEL_BLOCKS * 2) and len(np.unique(rows // bv)) >= self.PARALLEL_BLOCKS:
+                    return r.column(name)[rows]
+        return r.take(name, rows)
+
     def take(self, name, rows):
         """Values at ORIGINAL row numbers."""
         i, e = self._rec(name)
@@ -332,7 +421,7 @@ class Table:
         if len(rows) and (rows.min() < 0 or rows.max() >= self.nrows):
             raise IndexError("row out of range")
         ph = self._inverse()[rows] if self.perm_col is not None else rows
-        return self._decode(i, e, self.r.take(name, ph), self._valid(e, ph))
+        return self._decode(i, e, self._phys(name, ph), self._valid(e, ph))
 
     def _translate(self, name, v):
         """-> dict of physical predicates, or None when nothing can match."""

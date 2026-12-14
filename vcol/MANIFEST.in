@@ -1,4 +1,5 @@
-include README.md SPEC.md Makefile vcol9_read.c vcol9_read.h
+include README.md SPEC.md Makefile
+recursive-include native *.c *.h
 recursive-include conformance *.vcol *.json *.py
 recursive-include tests *.py *.c
 recursive-include fuzz *.c

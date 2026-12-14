@@ -596,6 +596,8 @@ class Reader:
     def _take_stream(self, S, rows):
         rows = np.asarray(rows, dtype=np.int64)
         out = np.empty(len(rows), S.dt)
+        if len(rows) == 0:
+            return out
         o = np.argsort(rows, kind="stable")
         rs = rows[o]
         bi = rs // S.bv

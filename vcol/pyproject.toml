@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,16 +7,18 @@ name = "vcol"
 version = "0.9.0"
 description = "VCL9: a columnar file format that is small, fast to query and safe to open (every byte is checksummed, corrupt files are rejected)"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["numpy", "zstandard"]
-classifiers = ["Programming Language :: Python :: 3", "Operating System :: POSIX :: Linux", "License :: OSI Approved :: Apache Software License"]
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: POSIX :: Linux", "Operating System :: MacOS"]
 
 [project.optional-dependencies]
 convert = ["pyarrow"]
+excel = ["pyarrow", "openpyxl"]
 
 [project.scripts]
-vcol = "vcol_cli:main"
+vcol = "vcol.cli:main"
 
 [tool.setuptools]
-py-modules = ["vcol9", "vcol9_table", "vcol9_fast", "vcol9_stream", "vcol_convert", "vcol_cli"]
+packages = ["vcol"]

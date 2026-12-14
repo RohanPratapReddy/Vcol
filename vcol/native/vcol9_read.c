@@ -107,13 +107,15 @@ static int zstd_load(char *err, size_t errlen) {
         Z.tried = 1;
         Z.h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!Z.h) Z.h = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
+        if (!Z.h) Z.h = dlopen("libzstd.1.dylib", RTLD_NOW | RTLD_LOCAL);       /* macOS */
+        if (!Z.h) Z.h = dlopen("libzstd.dylib", RTLD_NOW | RTLD_LOCAL);
         if (Z.h) {
             *(void **)&Z.dec = dlsym(Z.h, "ZSTD_decompress");
             *(void **)&Z.is_err = dlsym(Z.h, "ZSTD_isError");
             if (!Z.dec || !Z.is_err) Z.h = NULL;
         }
     }
-    if (!Z.h) { errf(err, errlen, "this file needs zstd but libzstd.so.1 could not be loaded"); return -1; }
+    if (!Z.h) { errf(err, errlen, "this file needs zstd but libzstd could not be loaded"); return -1; }
     return 0;
 }
 
@@ -143,6 +145,7 @@ typedef struct {
     /* extension */
     int kind; int32_t param; uint32_t valid; uint32_t count; uint64_t b_off, b_len, raw_len; uint32_t b_crc; int has_ext;
     uint8_t *tcache;              /* verified, decompressed string table (text columns), filled on first use */
+    uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
 } Col;
 
 struct V9File {
@@ -170,7 +173,7 @@ static void free_streams(Col *c) {
 
 void v9_close(V9File *f) {
     if (!f) return;
-    for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); }
+    for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
     if (f->map) munmap(f->map, f->map_len);
@@ -614,6 +617,17 @@ static int dict_load(V9File *f, Ctx *x, Col *c, uint8_t **out, int strict, char 
     return 0;
 }
 
+/* The decoded dictionary of a column, kept for the life of the open file so repeated take / fetch calls do not decode it again. */
+static int dict_cached(V9File *f, Ctx *x, Col *c, const uint8_t **out, char *err, size_t errlen) {
+    int rc = 0;
+    pthread_mutex_lock(&f->tmu);
+    if (!c->dcache) rc = dict_load(f, x, c, &c->dcache, 0, err, errlen);
+    pthread_mutex_unlock(&f->tmu);
+    if (rc) return -1;
+    *out = c->dcache;
+    return 0;
+}
+
 static int read_col_impl(V9File *f, Ctx *x, Col *c, uint8_t *out, int strict, char *err, size_t errlen) {
     uint64_t isz = c->isz;
     if (!c->isdict) {
@@ -678,10 +692,9 @@ static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, si
     }
     pl->ti = ti; pl->td = td;
     if (c->isconst) {
-        uint8_t *dict = NULL;
-        if (dict_load(f, x, c, &dict, 0, err, errlen) != 0) return -1;
+        const uint8_t *dict = NULL;
+        if (dict_cached(f, x, c, &dict, err, errlen) != 0) return -1;
         int eq = c->isf ? ld_flt(dict, c->dtype) == td : ld_int(dict, c->dtype) == ti;
-        free(dict);
         if (eq) pl->always = 1; else pl->never = 1;
         return 0;
     }
@@ -877,28 +890,28 @@ int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out
     if (col >= f->nc) { errf(err, errlen, "no such column"); return -1; }
     Col *c = &f->cols[col];
     Ctx *x = &f->ctx;
-    uint8_t *out = (uint8_t *)out_, *dict = NULL;
+    uint8_t *out = (uint8_t *)out_;
+    const uint8_t *dict = NULL;
     uint64_t isz = c->isz;
     if (n > f->max_bytes / isz || out_bytes != n * isz) { errf(err, errlen, "output buffer must hold exactly n * itemsize bytes"); return -1; }
     for (uint64_t i = 0; i < n; i++) if (rows[i] >= f->nrows) { errf(err, errlen, "row out of range"); return -1; }
-    if (c->isdict && dict_load(f, x, c, &dict, 0, err, errlen) != 0) return -1;
-    if (c->isconst) { for (uint64_t i = 0; i < n; i++) memcpy(out + i * isz, dict, isz); free(dict); return 0; }
+    if (c->isdict && dict_cached(f, x, c, &dict, err, errlen) != 0) return -1;
+    if (c->isconst) { for (uint64_t i = 0; i < n; i++) memcpy(out + i * isz, dict, isz); return 0; }
     const Stream *S = &c->l0;
     uint32_t cur = UINT32_MAX;
     const uint8_t *vals = NULL; uint64_t cnt = 0;
     for (uint64_t i = 0; i < n; i++) {
         uint32_t b = (uint32_t)(rows[i] / S->bv);
         if (b != cur) {
-            if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { free(dict); return -1; }
+            if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) return -1;
             cur = b;
         }
         const uint8_t *p = vals + (rows[i] - (uint64_t)b * S->bv) * S->isz;
         if (!c->isdict) { memcpy(out + i * isz, p, isz); continue; }
         uint64_t id = S->isz == 1 ? p[0] : S->isz == 2 ? rd16(p) : rd32(p);
-        if (id >= c->dn) { errf(err, errlen, "dictionary id out of range"); free(dict); return -1; }
+        if (id >= c->dn) { errf(err, errlen, "dictionary id out of range"); return -1; }
         memcpy(out + i * isz, dict + id * isz, isz);
     }
-    free(dict);
     return 0;
 }
 

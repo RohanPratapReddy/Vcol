@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
 """vcol: inspect, verify and dump VCL9 files.
 
     vcol inspect FILE [--json]
     vcol verify  FILE [--python]
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
     vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|small|zero] [--columns a,b] [--force]
-                 (formats from the extensions: .vcol .parquet .arrow .csv .jsonl; one side must be .vcol; needs pyarrow)
+    vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
+                 (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
 
 `--where col=null` matches nulls. Rows come out in their original order. Exit status: 0 ok, 1 invalid file, 2 usage error.
 """
@@ -17,9 +17,8 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import vcol9 as core  # noqa: E402
-import vcol9_table as vt  # noqa: E402
+from . import core
+from . import table as vt
 
 KIND = {0: "plain", 1: "text", 2: "datetime", 3: "scaled-float", 4: "bool", 5: "row-permutation"}
 
@@ -138,6 +137,11 @@ def main(argv=None):
     d.add_argument("--format", choices=["csv", "jsonl"], default="csv")
     d.add_argument("--limit", type=int)
     d.add_argument("--row-id", action="store_true")
+    ap_ = sub.add_parser("append")
+    ap_.add_argument("file")
+    ap_.add_argument("src")
+    ap_.add_argument("--skip-unsupported", action="store_true")
+    ap_.add_argument("--level", type=int)
     c = sub.add_parser("convert")
     c.add_argument("src")
     c.add_argument("dst")
@@ -156,8 +160,12 @@ def main(argv=None):
             with vt.Table(args.file, backend="python" if args.python else "auto") as t:
                 t.verify()
             print("ok")
+        elif args.cmd == "append":
+            from . import convert as vcol_convert
+            r = vcol_convert.append_file(args.file, args.src, skip_unsupported=args.skip_unsupported, level=args.level)
+            print(f"{args.file}: {r['rows_before']:,} + {r['rows_added']:,} = {r['rows']:,} rows")
         elif args.cmd == "convert":
-            import vcol_convert
+            from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
                       profile=args.profile, force=args.force, columns=args.columns.split(",") if args.columns else None)
             r = vcol_convert.convert(args.src, args.dst, **kw)

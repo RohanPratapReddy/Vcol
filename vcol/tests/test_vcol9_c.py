@@ -12,9 +12,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-import vcol9  # noqa: E402
+from vcol import core as vcol9  # noqa: E402
 
-LIB = os.path.join(ROOT, "libvcol9.so")
+LIB = os.path.join(ROOT, "vcol", "libvcol9.so")
 NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks"]
 
 
@@ -23,10 +23,10 @@ class Pred(ctypes.Structure):
 
 
 def load():
-    if not os.path.exists(LIB) or os.path.getmtime(LIB) < os.path.getmtime(os.path.join(ROOT, "vcol9_read.c")):
+    if not os.path.exists(LIB) or os.path.getmtime(LIB) < os.path.getmtime(os.path.join(ROOT, "native", "vcol9_read.c")):
         if shutil.which("gcc") is None:
             raise unittest.SkipTest("no C compiler")
-        subprocess.run(["make", "-C", ROOT, "libvcol9.so"], check=True, capture_output=True)
+        subprocess.run(["make", "-C", ROOT, "vcol/libvcol9.so"], check=True, capture_output=True)
     lib = ctypes.CDLL(LIB)
     lib.v9_open_path.restype = ctypes.c_void_p
     lib.v9_open_path.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]

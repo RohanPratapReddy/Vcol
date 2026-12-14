@@ -11,12 +11,12 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-import vcol9_table as vt  # noqa: E402
-import vcol_cli  # noqa: E402
+from vcol import table as vt  # noqa: E402
+from vcol import cli as vcol_cli  # noqa: E402
 
 
 def run(*args):
-    p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "vcol_cli.py"), *args], capture_output=True, text=True)
+    p = subprocess.run([sys.executable, "-m", "vcol", *args], capture_output=True, text=True, cwd=ROOT)
     return p.returncode, p.stdout, p.stderr
 
 
