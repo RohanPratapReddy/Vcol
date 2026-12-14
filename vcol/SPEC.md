@@ -1,6 +1,6 @@
 # VCL9 format specification
 
-Status: current. VCL9 is the only format; the earlier VCL7/VCL8 formats were removed (see git history before commit "Remove VCL7/VCL8"). Reference implementation: `vcol9.py` (core) and `vcol9_table.py` (logical columns). All integers are little-endian. All offsets and lengths are in bytes unless stated. A file is read from its end: footer, then master table, then header.
+Status: current. VCL9 is the only format; the earlier VCL7/VCL8 formats were removed (see git history before commit "Remove VCL7/VCL8"). Reference implementation (Python package `vcol`): `vcol/core.py` (physical layer, reader and writer), `vcol/table.py` (logical columns, append), `vcol/stream.py` (bounded-memory writer). Fast reader: `native/vcol9_read.c` (section 11). Sections 1-9 are normative; sections 10-12 describe the reference writer, parser and engines (informative); section 13 lists what the format does not have. All integers are little-endian. All offsets and lengths are in bytes unless stated. A file is read from its end: footer, then master table, then header.
 
 ## 1. File order
 
@@ -114,4 +114,50 @@ Translate each predicate into a physical id or value; skip blocks whose zone map
 
 ## 10. Writers (informative)
 
-Nothing in this section is needed to read a file. The reference stream writer (`vcol9_stream.py`) works in three passes over its source (logical decisions, physical statistics, encoding), regroups rows into chunks of 262,144 rows so block boundaries never depend on how the source was chunked, encodes blocks on a thread pool, spills them to a file next to the output, and writes the header last. Memory is bounded by the chunk size and the number of distinct values (at most 2^20 per dictionary column, 2^23 distinct strings). Encodings are chosen by trial compression of a sample of 65,536-row units (the first four, every 8th, at most 24 more, and the last), using whole-column facts (value span, delta width, distinct values) from the statistics pass; the result depends only on the data, never on chunking or thread count. Row clustering needs a global sort and is therefore only available when the whole table is in memory.
+Nothing in this section is needed to read a file. The reference stream writer (`vcol/stream.py`) works in three passes over its source (logical decisions, physical statistics, encoding), regroups rows into chunks of 262,144 rows so block boundaries never depend on how the source was chunked, encodes blocks on a thread pool, spills them to a file next to the output, and writes the header last. Memory is bounded by the chunk size and the number of distinct values (at most 2^20 per dictionary column, 2^23 distinct strings). Encodings are chosen by trial compression of a sample of 65,536-row units (the first four, every 8th, at most 24 more, and the last), using whole-column facts (value span, delta width, distinct values) from the statistics pass; the result depends only on the data, never on chunking or thread count. Row clustering needs a global sort and is therefore only available when the whole table is in memory.
+
+## 11. Parser (informative; C reader `native/vcol9_read.c`, header `vcol9_read.h`)
+
+One parser implements sections 1-7; the Python reader (`vcol/core.py`) is the reference it must agree with, and the conformance vectors (section 9) plus a libFuzzer harness (`fuzz/`) keep them in step.
+
+- **Open order**: footer, master table (CRC), header (SHA-256 of the header and of the master), column and partition tables, master records, extension records. Any failure rejects the file; nothing is repaired. Footer, header and master are always checked. Per-block CRC-32 is checked on every block read unless the caller opens with `V9_SKIP_CRC` after a full `v9_verify`.
+- **Input**: a memory image (`v9_open_buf`, caller keeps it alive) or a read-only mapping (`v9_open_path`). The file is never written.
+- **Compression**: blocks stored raw need no library. zstd blocks need libzstd, loaded at run time with dlopen (`v9_have_zstd()`); without it the reader reports the file as unusable and the package falls back to the Python reader.
+- **Limits**: any single decoded column or full-table result is capped (default 4 GiB, `v9_set_limit`); the cap also applies to string-table blobs. Counts, offsets and widths are range-checked before allocation.
+- **Operations**: metadata (`v9_nrows`, `v9_ncols`, column name, dtype, kind, param, validity index, string count, `v9_find_col`); `v9_read_column` and `v9_read_columns` (columns and blocks decoded on up to 8 threads straight into the caller's buffers); `v9_take` (values at given rows, each block decoded once per run of rows); `v9_fetch` (section 8, equality predicates, ascending physical rows); `v9_text_table` (verified string table, cached for the life of the file) and `v9_text_find` (binary search by UTF-8 bytes); `v9_verify` (section 7.4).
+- **Dictionary cache**: a column's decoded dictionary is cached per open file under a mutex, so repeated `take` and `fetch` calls do not reload it.
+- **Threads**: `v9_read_columns` decodes on several threads internally (checked with ThreadSanitizer). A `V9File` keeps one scratch buffer, so calls on the same handle must not overlap; use one handle per thread (a file may be opened several times). Concurrent use of `take`, `fetch` and text lookups on one handle is not part of the contract.
+- **Safety checks run in CI**: AddressSanitizer/UBSan, ThreadSanitizer, a 60 s fuzz run. The C file builds without warnings under gcc and clang (`-Wall -Wextra -Werror`).
+
+## 12. Engines (informative)
+
+Both engines use the same layout and the same parser; they differ in how a file is produced or consumed.
+
+**Small engine (read side, tables up to about 1 GB, file mapped)**
+- Whole-table read: C decode into the caller's arrays, one task per column or block range; blocks stored raw are copied without decompression.
+- Equality fetch: section 8, in C, including zone-map pruning and packed compares; text predicates use `v9_text_find`.
+- `Table.take(column, rows)`: sparse selections use `v9_take`; selections touching 4 or more blocks (and a column of at most 256 MiB) decode the column in parallel and index it.
+- Text columns: string table cached in C, strings built lazily in Python; many ids share objects.
+- Without the C library the Python reader gives identical results, more slowly.
+
+**Stream engine (write side, tables larger than RAM)**
+- `vcol/stream.py`, section 10. Output is byte-identical whatever the chunking or thread count. Verified at 40M rows with a peak of about 300 MB.
+- `append`: rewrite to a temporary file next to the original (old rows in batches, then the new rows), then an atomic rename. Output equals writing all rows at once. Column types must match (same text or numeric kind, safe same-kind casts only, integer to float refused, datetime unit must match). Files with a row permutation are refused. Cost grows with file size; there is no in-place append.
+- Converters (`vcol/convert.py`): Parquet, Arrow IPC, CSV, JSONL and Excel (.xlsx) in and out, streaming, atomic output; unsupported types are refused by name or dropped on request. Excel limits: 1,048,575 rows, integers up to 2^53, cells up to 32,767 characters, one type per column.
+
+## 13. Not in VCL9
+
+These were designed in the earlier layout notes and are **not** part of this format version. Their fields are fixed (rejected if set), so a later version can add them:
+
+| Feature | Where it is fixed in VCL9 |
+|---|---|
+| Transform table and virtual or hidden sub-columns | header transform table size is 0 |
+| Per-column histograms, exact match counts | master `hist_off` is 0 |
+| Multi-level chunking (upper levels) | partition `levels` must be 1 |
+| Per-block filters (e.g. bloom) | long-record filter fields are 0 |
+| Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 |
+| Decimal dtype, 2-byte dtype codes, 16-bit floats | dtype codes stop at f8 (10); decimals only as the scaled-float kind |
+| Implicit column and partition indexes | indexes are always written |
+| In-place append, row-group container | append is a rewrite (section 12) |
+| Row clustering of streamed data | clustering needs a global sort, so only in-memory tables |
+

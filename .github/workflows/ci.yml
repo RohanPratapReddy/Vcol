@@ -17,7 +17,18 @@ jobs:
       run:
         working-directory: vcol
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -38,7 +49,18 @@ jobs:
       run:
         working-directory: vcol
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
       - run: sudo apt-get update && sudo apt-get install -y clang libzstd1 zlib1g-dev
       - name: thread sanitizer
         run: make tsan9 && ./tests/threads_check
@@ -56,7 +78,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
       - uses: pypa/cibuildwheel@v2.23
         with:
           package-dir: vcol
