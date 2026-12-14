@@ -20,10 +20,11 @@ PROBE = """
 import resource, sys
 sys.path.insert(0, sys.argv[1])
 from vcol import table as vt
+unit = 1024 * 1024 if sys.platform == 'darwin' else 1024          # ru_maxrss is in bytes on macOS, kilobytes on Linux
 base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 with vt.Table(sys.argv[2], backend=sys.argv[3]) as t:
     t.verify()
-print(base // 1024, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+print(base // unit, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // unit)
 """
 
 

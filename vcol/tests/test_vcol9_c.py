@@ -28,6 +28,8 @@ def load():
             raise unittest.SkipTest("no C compiler")
         subprocess.run(["make", "-C", ROOT, "vcol/libvcol9.so"], check=True, capture_output=True)
     lib = ctypes.CDLL(LIB)
+    if not lib.v9_have_zstd():
+        raise unittest.SkipTest("libzstd cannot be loaded")
     lib.v9_open_path.restype = ctypes.c_void_p
     lib.v9_open_path.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
     lib.v9_close.argtypes = [ctypes.c_void_p]

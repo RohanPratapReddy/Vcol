@@ -38,6 +38,7 @@ Support and testing
 - Defined in `.github/workflows/ci.yml` but never run by the author: Linux aarch64 and macOS (tests and wheels), Windows (pure-Python wheel).
   No ARM or macOS machine or emulator was available; the clang build is only a stand-in for Apple's compiler.
 - The C reader needs `libzstd` at run time (loaded with dlopen); without it, or without the C library, `Table` falls back to the Python reader.
+- `Table.to_arrow()` returns a pyarrow table with text as dictionary arrays and no Python string objects (the fast way to read text-heavy tables). `write_table(..., raw_text=True)` / `vcol convert --raw-text` stores string tables uncompressed: bigger files, no decompression on read.
 - `vcol.compact(path)` / `compact_async(path)` does the slow level-19 encoding after the fast write (verified before it replaces the file).
 - Appending rewrites the file (the header holds every column's block table). Clustered files (`cluster_by`) cannot be appended to.
 - Excel cannot hold everything: see the docstring of `vcol.convert` (row limit, integers beyond 2^53, NaN and "" become empty cells).

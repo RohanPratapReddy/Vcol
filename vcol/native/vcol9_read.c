@@ -109,6 +109,10 @@ static int zstd_load(char *err, size_t errlen) {
         if (!Z.h) Z.h = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
         if (!Z.h) Z.h = dlopen("libzstd.1.dylib", RTLD_NOW | RTLD_LOCAL);       /* macOS */
         if (!Z.h) Z.h = dlopen("libzstd.dylib", RTLD_NOW | RTLD_LOCAL);
+        /* macOS: Homebrew (Apple silicon, Intel) and MacPorts install outside the default dlopen search path */
+        static const char *const extra[] = {"/opt/homebrew/lib/libzstd.1.dylib", "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.1.dylib",
+                                            "/usr/local/lib/libzstd.dylib", "/opt/local/lib/libzstd.1.dylib", "/opt/local/lib/libzstd.dylib"};
+        for (size_t k = 0; !Z.h && k < sizeof extra / sizeof extra[0]; k++) Z.h = dlopen(extra[k], RTLD_NOW | RTLD_LOCAL);
         if (Z.h) {
             *(void **)&Z.dec = dlsym(Z.h, "ZSTD_decompress");
             *(void **)&Z.is_err = dlsym(Z.h, "ZSTD_isError");

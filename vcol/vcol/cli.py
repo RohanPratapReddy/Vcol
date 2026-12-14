@@ -3,7 +3,7 @@
     vcol inspect FILE [--json]
     vcol verify  FILE [--python]
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
-    vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|small|zero] [--columns a,b] [--force]
+    vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|zero] [--raw-text] [--columns a,b] [--force]
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
     vcol compact FILE [--level N]   (re-encodes FILE at a higher zstd level, default 19; verified, replaces FILE only if smaller)
                  (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
@@ -154,6 +154,7 @@ def main(argv=None):
     c.add_argument("--skip-unsupported", action="store_true", help="drop columns of unsupported types instead of failing")
     c.add_argument("--level", type=int, help="zstd level for the stored blocks (default 3; 19 = smallest)")
     c.add_argument("--profile", choices=["default", "zero"], default="default", help="zero = stored raw blocks (fastest reads, larger file)")
+    c.add_argument("--raw-text", action="store_true", help="store string tables uncompressed (bigger file, faster text reads)")
     c.add_argument("--columns", help="export only these columns (from .vcol)")
     c.add_argument("--force", action="store_true", help="overwrite the destination")
     args = ap.parse_args(argv)
@@ -174,7 +175,7 @@ def main(argv=None):
         elif args.cmd == "convert":
             from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
-                      profile=args.profile, force=args.force, columns=args.columns.split(",") if args.columns else None)
+                      profile=args.profile, force=args.force, raw_text=args.raw_text, columns=args.columns.split(",") if args.columns else None)
             r = vcol_convert.convert(args.src, args.dst, **kw)
             print(f"{args.src} -> {args.dst}: {r['rows']:,} rows, {r['columns']} columns" + (f", skipped {', '.join(r['skipped'])}" if r.get("skipped") else ""))
         else:

@@ -280,7 +280,7 @@ def _to_xlsx(t, names, tmp):
         wb.save(tmp)
 
 
-def to_vcol(src, dst, fmt=None, skip_unsupported=False, level=None, profile="default", threads=None, force=False):
+def to_vcol(src, dst, fmt=None, skip_unsupported=False, level=None, profile="default", threads=None, force=False, raw_text=False):
     """Converts a Parquet / Arrow IPC / CSV / JSONL / Excel file into a .vcol file. Returns {rows, columns, skipped}."""
     fmt = format_of(src, fmt)
     pa = _arrow() if fmt != "xlsx" else None
@@ -317,7 +317,7 @@ def to_vcol(src, dst, fmt=None, skip_unsupported=False, level=None, profile="def
     tmp = f"{dst}.tmp{os.getpid()}"
     kw = {} if level is None else {"final_level": level}
     try:
-        vs.write_stream(source, tmp, profile=profile, threads=threads or 0, **kw)
+        vs.write_stream(source, tmp, profile=profile, threads=threads or 0, raw_text=raw_text, **kw)
         os.replace(tmp, dst)
     except BaseException:
         if os.path.exists(tmp):
@@ -442,7 +442,7 @@ def append_file(dst, src, fmt=None, skip_unsupported=False, level=None, profile=
 def convert(src, dst, **kw):
     sf, df = format_of(src, kw.pop("from_format", None)), format_of(dst, kw.pop("to_format", None))
     if df == "vcol":
-        return to_vcol(src, dst, fmt=sf, **{k: v for k, v in kw.items() if k in ("skip_unsupported", "level", "profile", "threads", "force")})
+        return to_vcol(src, dst, fmt=sf, **{k: v for k, v in kw.items() if k in ("skip_unsupported", "level", "profile", "threads", "force", "raw_text")})
     if sf == "vcol":
         return from_vcol(src, dst, fmt=df, **{k: v for k, v in kw.items() if k in ("columns", "force", "compression")})
     raise ConvertError("one side must be a .vcol file")

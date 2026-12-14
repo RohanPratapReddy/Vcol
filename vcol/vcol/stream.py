@@ -356,7 +356,7 @@ def _encode_task(arr, cfg, level, u=None, idw=0):
 
 
 # ----------------------------------------------------------------------------- the writer
-def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, spill_dir=None, perm_column=False):
+def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, spill_dir=None, perm_column=False, raw_text=False):
     """Writes the VCL9 file `path` from `source` (see module doc). Returns a summary dict."""
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
@@ -431,7 +431,7 @@ def write_stream(source, path, level=None, profile="default", allow=("bss", "del
                 st["zmax"] += zmax
         spill.close()
         spill = open(spill_path, "rb")
-        return _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, allow)
+        return _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, allow, raw_text or zero)
     finally:
         pool.shutdown(wait=True)
         if spill is not None:
@@ -440,7 +440,7 @@ def write_stream(source, path, level=None, profile="default", allow=("bss", "del
             os.remove(spill_path)
 
 
-def _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, allow):
+def _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, allow, raw_text=False):
     names = order
     ncols = len(names)
     parts = []
@@ -524,9 +524,12 @@ def _assemble(path, order, pcols, dec, info, lcols, store, nrows, spill, zero, a
                 offs = np.zeros(len(enc) + 1, "<u4")
                 offs[1:] = np.cumsum([len(e) for e in enc], dtype=np.uint64)
                 raw = offs.tobytes() + b"".join(enc)
-                import zstandard as zs
-                c_ = zs.ZstdCompressor(level=core.LEVEL if store is None else store).compress(raw)
-                blob, raw_len = (c_ if len(c_) < len(raw) else raw), len(raw)
+                if raw_text:
+                    blob, raw_len = raw, len(raw)
+                else:
+                    import zstandard as zs
+                    c_ = zs.ZstdCompressor(level=core.LEVEL if store is None else store).compress(raw)
+                    blob, raw_len = (c_ if len(c_) < len(raw) else raw), len(raw)
             if kind != vt.K_PLAIN or vname:
                 ext_list.append((i, kind, 0, param, names.index(vname) if vname else core.NO_COL, count, blob, raw_len))
         for (ci, kind, fl_, param, vidx, cnt_, blob, raw_len) in ext_list:

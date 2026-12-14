@@ -98,9 +98,10 @@ def _order_key(vals):
 
 
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
-                threads=None, spill_dir=None):
+                threads=None, spill_dir=None, raw_text=False):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict.
-    cluster_by: sort rows by this column and store the permutation (results stay in original row numbers)."""
+    cluster_by: sort rows by this column and store the permutation (results stay in original row numbers).
+    raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading."""
     from . import stream as vs
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
     if cluster_by is not None:
@@ -113,7 +114,7 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
         cols = {k: v[order] for k, v in cols.items()}
         cols[PERM] = order.astype("u4")
     return vs.write_stream(lambda: iter([cols]), path, level=level, profile=profile, allow=allow, final_level=final_level,
-                           threads=threads, spill_dir=spill_dir, perm_column=cluster_by is not None)
+                           threads=threads, spill_dir=spill_dir, perm_column=cluster_by is not None, raw_text=raw_text)
 
 
 APPEND_BATCH = 1 << 18
@@ -149,7 +150,7 @@ def _conform(chunk, types, names):
     return out
 
 
-def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads):
+def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads, raw_text=False):
     """Writes the rows of `path` followed by the rows of `new_source` to `tmp`. Returns (rows_before, rows_added)."""
     from . import stream as vs
     added = {"n": 0}
@@ -169,7 +170,7 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads)
                 added["n"] += len(ch[names[0]])
                 yield ch
         try:
-            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads)
+            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text)
         except BaseException:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -177,13 +178,13 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads)
     return before, added["n"]
 
 
-def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None):
+def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False):
     """Appends rows to an existing file. `new_source` is a function returning an iterator of dicts {column: values} (it is called twice or more).
     The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
     and written together with the new ones to a temporary file that replaces `path` only when complete. A file with a row permutation
     (cluster_by) cannot be appended to, because the clustering key is not recorded. Returns {rows_before, rows_added, rows}."""
     tmp = f"{path}.append{os.getpid()}"
-    before, added = _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads)
+    before, added = _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
     os.replace(tmp, path)
     return {"rows_before": before, "rows_added": added, "rows": before + added}
 
@@ -397,9 +398,8 @@ class Table:
                 valid = o2
         return self._decode(i, e, data, valid)
 
-    def read_all(self, names=None, threads=0):
-        """Logical columns as {name: array}; the C backend decodes all physical columns in parallel."""
-        names = list(names or self.names)
+    def _read_physical(self, names, threads=0):
+        """-> (physical arrays by name, row permutation or None) for the logical columns `names` (their validity columns included)."""
         need = []
         for n in names:
             i, e = self._rec(n)
@@ -416,38 +416,93 @@ class Table:
             if len(np.unique(p)) != len(p) or p.max() >= self.nrows:
                 raise LayoutError("row permutation is not a bijection")
             self._perm = p
-        pending = {}
+        return phys, p
+
+    def _unpermute(self, n, e, phys, p):
+        """-> (data, valid or None) of one logical column in original row order."""
+        data = phys[n]
+        valid = phys[self.r.names[e["valid"]]].astype(bool) if e["valid"] != core.NO_COL else None
+        if p is not None:
+            o = np.empty_like(data)
+            o[p] = data
+            data = o
+            if valid is not None:
+                o2 = np.empty_like(valid)
+                o2[p] = valid
+                valid = o2
+        return data, valid
+
+    def _start_tables(self, ids):
+        """Starts preparing the string tables of text columns `ids` on C threads (GIL released). -> (pool, {id: future}) or (None, {})."""
+        if not (hasattr(self.r, "text_tables") and ids):
+            return None, {}
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=min(4, len(ids)))
+        return pool, {i: pool.submit(self.r.text_tables, [i], 0) for i in ids if i not in self._strs}
+
+    def read_all(self, names=None, threads=0):
+        """Logical columns as {name: array}; the C backend decodes all physical columns in parallel.
+        Text columns come back as object arrays of Python strings (see to_arrow for a form that creates no Python objects)."""
+        names = list(names or self.names)
+        phys, p = self._read_physical(names, threads)
         text_ids = [self._rec(n)[0] for n in names if self._rec(n)[1]["kind"] == K_TEXT]
-        pool = None
-        if hasattr(self.r, "text_tables") and text_ids:
-            # C threads (GIL released) decode and verify the string tables while this thread builds the Python strings of the finished ones
-            from concurrent.futures import ThreadPoolExecutor
-            pool = ThreadPoolExecutor(max_workers=min(4, len(text_ids)))
-            pending = {i: pool.submit(self.r.text_tables, [i], 0) for i in text_ids if i not in self._strs}
+        pool, pending = self._start_tables(text_ids)   # C threads prepare the string tables while this thread builds the strings of finished ones
         try:
-            return self._read_all_columns(names, phys, p, pending)
+            out = {}
+            for n in names:
+                i, e = self._rec(n)
+                if i in pending:
+                    pending.pop(i).result()
+                data, valid = self._unpermute(n, e, phys, p)
+                out[n] = self._decode(i, e, data, valid)
+            return out
         finally:
             if pool is not None:
                 pool.shutdown(wait=True)
 
-    def _read_all_columns(self, names, phys, p, pending):
-        out = {}
-        for n in names:
-            i, e = self._rec(n)
-            if i in pending:
-                pending.pop(i).result()
-            data = phys[n]
-            valid = phys[self.r.names[e["valid"]]].astype(bool) if e["valid"] != core.NO_COL else None
-            if p is not None:
-                o = np.empty_like(data)
-                o[p] = data
-                data = o
-                if valid is not None:
-                    o2 = np.empty_like(valid)
-                    o2[p] = valid
-                    valid = o2
-            out[n] = self._decode(i, e, data, valid)
-        return out
+    def to_arrow(self, names=None, text="dictionary", threads=0):
+        """The table as a pyarrow.Table without creating Python objects for strings.
+        text="dictionary": a text column becomes a dictionary array (ids + the string table as Arrow buffers; cheapest);
+        text="string": plain Arrow strings. Nulls stay null. Needs pyarrow."""
+        import pyarrow as pa
+        from . import convert as vc
+        if text not in ("dictionary", "string"):
+            raise ValueError('text must be "dictionary" or "string"')
+        names = list(names or self.names)
+        phys, p = self._read_physical(names, threads)
+        text_ids = [self._rec(n)[0] for n in names if self._rec(n)[1]["kind"] == K_TEXT]
+        pool, pending = self._start_tables(text_ids)
+        try:
+            cols = []
+            for n in names:
+                i, e = self._rec(n)
+                data, valid = self._unpermute(n, e, phys, p)
+                if e["kind"] != K_TEXT:
+                    cols.append(vc._arrow_array(self._decode(i, e, data, valid), pa))
+                    continue
+                if i in pending:
+                    pending.pop(i).result()
+                cnt = e["count"]
+                if len(data) and int(data.max()) >= cnt:
+                    raise LayoutError("text id out of range")
+                if cnt == 0:
+                    dic = pa.array([], pa.string())
+                    offs, body = np.zeros(1, np.uint32), b""
+                else:
+                    offs, body, _ = self.strings(i)
+                if cnt == 0:
+                    pass
+                elif len(body) < 2 ** 31:
+                    dic = pa.StringArray.from_buffers(cnt, pa.py_buffer(offs.astype("<i4").tobytes()), pa.py_buffer(body))
+                else:
+                    dic = pa.LargeStringArray.from_buffers(cnt, pa.py_buffer(offs.astype("<i8").tobytes()), pa.py_buffer(body))
+                idx = pa.array(data.astype(np.int32 if cnt < 2 ** 31 else np.int64), mask=None if valid is None else ~valid)
+                arr = pa.DictionaryArray.from_arrays(idx, dic)
+                cols.append(arr.dictionary_decode() if text == "string" else arr)
+            return pa.table(cols, names=names)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
     PARALLEL_BLOCKS = 4              # a selection that touches at least this many blocks is read as a whole column (decoded in parallel), then indexed
     DENSE_MAX_BYTES = 256 << 20      # ... unless that column would be larger than this
