@@ -38,6 +38,8 @@ Support and testing
 - Defined in `.github/workflows/ci.yml` but never run by the author: Linux aarch64 and macOS (tests and wheels), Windows (pure-Python wheel).
   No ARM or macOS machine or emulator was available; the clang build is only a stand-in for Apple's compiler.
 - The C reader needs `libzstd` at run time (loaded with dlopen); without it, or without the C library, `Table` falls back to the Python reader.
+- pandas, polars, pyarrow, DuckDB: `vcol.read(path, engine="pandas"|"polars"|"arrow"|"numpy", columns=[...], where={"city": "lima"})` and `vcol.write(obj, path)` (a DataFrame, a pyarrow or polars table, anything with `__arrow_c_stream__`, or a dict of arrays). `Table.to_pandas()`, `to_polars()`, `to_arrow()` do the same from an open table, and a `Table` is readable directly by `pyarrow.table(t)`, `polars.DataFrame(t)` and DuckDB through the Arrow PyCapsule protocol. Nulls become pandas nullable `Int64` / `boolean` (or NaN for floats); `text="category"` gives the fast path. pandas NaN is stored as null unless `nan_as_null=False`.
+- `vcolio` (separate package in `../vcolio`): the same thing shaped like the json module: `vcolio.dump / dumps / load / loads`.
 - `Table.to_arrow()` returns a pyarrow table with text as dictionary arrays and no Python string objects (the fast way to read text-heavy tables). `write_table(..., raw_text=True)` / `vcol convert --raw-text` stores string tables uncompressed: bigger files, no decompression on read.
 - `vcol.compact(path)` / `compact_async(path)` does the slow level-19 encoding after the fast write (verified before it replaces the file).
 - Appending rewrites the file (the header holds every column's block table). Clustered files (`cluster_by`) cannot be appended to.

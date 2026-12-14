@@ -504,6 +504,20 @@ class Table:
             if pool is not None:
                 pool.shutdown(wait=True)
 
+    def to_pandas(self, names=None, where=None, text="object", nullable=True):
+        """pandas.DataFrame (see vcol.interop.to_pandas). where={column: value} reads only the matching rows."""
+        from . import interop
+        return interop.to_pandas(self, names, where, text, nullable)
+
+    def to_polars(self, names=None, where=None, text="string"):
+        """polars.DataFrame (see vcol.interop.to_polars)."""
+        from . import interop
+        return interop.to_polars(self, names, where, text)
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        """Arrow PyCapsule interface: pyarrow.table(t), polars.DataFrame(t), duckdb and pandas (>= 2.2) read a Table directly."""
+        return self.to_arrow(text="string").__arrow_c_stream__(requested_schema)
+
     PARALLEL_BLOCKS = 4              # a selection that touches at least this many blocks is read as a whole column (decoded in parallel), then indexed
     DENSE_MAX_BYTES = 256 << 20      # ... unless that column would be larger than this
 

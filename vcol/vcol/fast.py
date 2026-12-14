@@ -87,6 +87,7 @@ class CoreC:
 
     def __init__(self, path, crc=True):
         self.L = lib()
+        os.stat(path)                                   # a missing or unreadable path is an OSError (FileNotFoundError, PermissionError), as with the Python reader
         self.err = ctypes.create_string_buffer(300)
         self.h = self.L.v9_open_path(os.fsencode(path), 0 if crc else SKIP_CRC, self.err, len(self.err))
         if not self.h:

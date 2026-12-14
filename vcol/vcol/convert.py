@@ -50,13 +50,17 @@ def format_of(path, forced=None):
 
 
 # ----------------------------------------------------------------------------- arrow -> numpy columns
+def _is_view(t, pa):
+    return hasattr(pa.types, "is_string_view") and pa.types.is_string_view(t)          # polars exports strings this way
+
+
 def _supported(t, pa):
     if pa.types.is_dictionary(t):
         return _supported(t.value_type, pa)
     if pa.types.is_timestamp(t):
         return t.tz is None
     return (pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t) or pa.types.is_string(t)
-            or pa.types.is_large_string(t) or pa.types.is_date32(t)) and not pa.types.is_float16(t)
+            or pa.types.is_large_string(t) or _is_view(t, pa) or pa.types.is_date32(t)) and not pa.types.is_float16(t)
 
 
 def _column(col, pa):
@@ -64,6 +68,8 @@ def _column(col, pa):
     t = col.type
     if pa.types.is_dictionary(t):
         col, t = col.dictionary_decode(), t.value_type
+    if _is_view(t, pa):
+        col, t = col.cast(pa.large_string()), pa.large_string()
     nulls = col.null_count
     if pa.types.is_string(t) or pa.types.is_large_string(t):
         return col.to_pylist() if nulls else np.asarray(col.to_numpy(zero_copy_only=False), dtype=object)
