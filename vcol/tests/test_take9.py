@@ -9,6 +9,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from vcol import table as vt  # noqa: E402
 
+from vcol import fast as _fast  # noqa: E402
+
+HAVE_C = _fast.available()
+BACKENDS = ("c", "python") if HAVE_C else ("python",)
 TMP = os.environ.get("TMPDIR") or None
 
 
@@ -42,7 +46,7 @@ class TakeTests(unittest.TestCase):
         yield "empty", np.array([], dtype=np.int64)
 
     def check(self, path):
-        for be in ("c", "python"):
+        for be in BACKENDS:
             with vt.Table(path, backend=be) as t:
                 for label, rows in self.selections():
                     for name, col in self.src.items():
@@ -62,6 +66,7 @@ class TakeTests(unittest.TestCase):
     def test_take_on_a_clustered_file(self):
         self.check(self.pathc)
 
+    @unittest.skipUnless(HAVE_C, "C reader not available")
     def test_repeated_calls_on_one_open_table_agree(self):
         rows = np.random.default_rng(1).integers(0, 400_000, 3000)
         with vt.Table(self.path, backend="c") as t:
@@ -70,6 +75,7 @@ class TakeTests(unittest.TestCase):
                 for c, f in zip(("cat", "price", "city"), first):
                     self.assertTrue(np.array_equal(t.take(c, rows), f))
 
+    @unittest.skipUnless(HAVE_C, "C reader not available")
     def test_fetch_after_take_uses_consistent_dictionaries(self):
         with vt.Table(self.path, backend="c") as t:
             t.take("cat", np.arange(10))

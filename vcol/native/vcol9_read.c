@@ -520,13 +520,13 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
         if (!c->isdict && pack != P_PLAIN && (c->isf || pack == P_CONST)) FAIL("integer packing on a non-integer column");
         if (mo + REC > tab_end) FAIL("master records overrun the table");
         const uint8_t *r = master + mo;
-        uint8_t flags = r[0], dt = r[1], itemw = r[2], sw = r[3];
+        uint8_t rflags = r[0], dt = r[1], itemw = r[2], sw = r[3];
         uint32_t s_off = rd32(r + 4), s_len = rd32(r + 8), d_off = rd32(r + 12), d_len = rd32(r + 16), dn = rd32(r + 20), s_crc = rd32(r + 24), d_crc = rd32(r + 28), hist = rd32(r + 32);
         uint8_t denc = r[36], dbits = r[37];
         if (r[38] || r[39]) FAIL("reserved master bytes are not zero");
         mo += REC;
-        if (dt != c->dtype || itemw != itemw_t || hist != 0 || (flags & ~(1 | 2 | 4 | 16)) || !(flags & 16) || (sw != 2 && sw != 4)) FAIL("master record %u is inconsistent", i);
-        int is_long = flags & 1;
+        if (dt != c->dtype || itemw != itemw_t || hist != 0 || (rflags & ~(1 | 2 | 4 | 16)) || !(rflags & 16) || (sw != 2 && sw != 4)) FAIL("master record %u is inconsistent", i);
+        int is_long = rflags & 1;
         c->itemw = itemw; c->dn = dn;
         uint32_t idw = c->isdict ? id_width(dn) : c->isz;
         uint32_t selem = c->isconst ? c->isz : idw;            /* element size of the main stream */
@@ -551,7 +551,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
         uint64_t nb = 0, nd = 0;
         const uint8_t *sz = NULL, *cr = NULL, *dsz = NULL, *dcr = NULL;
         if (is_long) {
-            if (((flags & 2) != 0) != c->has_l0 || ((flags & 4) != 0) != c->has_d) FAIL("record flags do not match the column");
+            if (((rflags & 2) != 0) != c->has_l0 || ((rflags & 4) != 0) != c->has_d) FAIL("record rflags do not match the column");
             if (c->isconst) FAIL("constant column in long form");
             if (mo + REC > tab_end) FAIL("master records overrun the table");
             const uint8_t *lr = master + mo;
@@ -574,7 +574,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
             #undef TAKE
             min_arrays = a;
         } else {
-            if (flags & 6) FAIL("record flags do not match the column");
+            if (rflags & 6) FAIL("record rflags do not match the column");
             nb = c->has_l0 ? 1 : 0; nd = c->has_d ? 1 : 0;
         }
         if (c->has_l0) {
@@ -840,10 +840,10 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
             RowBuf rb = {cur, ncur, cap, 0};
             for (uint32_t b = 0; b < S->nb; b++) {
                 if (!p->cand[b]) continue;
-                const uint8_t *pl, *vals; uint64_t cnt, plen;
+                const uint8_t *pay, *vals; uint64_t cnt, plen;
                 if (S->pack == P_BITS) {
-                    if (blk_payload(f, x, S, b, &pl, &cnt, &plen, err, errlen) != 0) { cur = rb.p; goto done_fail; }
-                    if (scan_packed(p, S, pl, cnt, (uint64_t)b * S->bv, &rb)) continue;
+                    if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { cur = rb.p; goto done_fail; }
+                    if (scan_packed(p, S, pay, cnt, (uint64_t)b * S->bv, &rb)) continue;
                 }
                 if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) { cur = rb.p; goto done_fail; }
                 scan_values(p, vals, cnt, (uint64_t)b * S->bv, &rb);

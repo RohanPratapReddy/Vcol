@@ -409,9 +409,12 @@ class Table:
             isz = r.parts[r.idx[name]].dtype.itemsize
             if self.nrows * isz <= self.DENSE_MAX_BYTES:
                 bv = 65536 // isz                       # values per block (an upper bound on block span for dictionary columns)
-                lo, hi = int(rows.min()) // bv, int(rows.max()) // bv
-                if hi - lo + 1 >= self.PARALLEL_BLOCKS and (len(rows) >= self.PARALLEL_BLOCKS * 2) and len(np.unique(rows // bv)) >= self.PARALLEL_BLOCKS:
-                    return r.column(name)[rows]
+                blk = rows // bv
+                if len(blk) >= self.PARALLEL_BLOCKS * 2 and int(blk.max()) - int(blk.min()) + 1 >= self.PARALLEL_BLOCKS:
+                    ordered = bool(np.all(blk[1:] >= blk[:-1]))           # fetch results are sorted: count block changes instead of sorting
+                    touched = 1 + int(np.count_nonzero(blk[1:] != blk[:-1])) if ordered else len(np.unique(blk))
+                    if touched >= self.PARALLEL_BLOCKS:
+                        return r.column(name)[rows]
         return r.take(name, rows)
 
     def take(self, name, rows):

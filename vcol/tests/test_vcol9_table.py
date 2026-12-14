@@ -6,7 +6,10 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from vcol import table as vt
+from vcol import fast as _fast  # noqa: E402
+from vcol import table as vt  # noqa: E402
+
+BACKENDS = ("python", "c") if _fast.available() else ("python",)
 
 
 def make(n=40_000, seed=5):
@@ -91,15 +94,15 @@ class TableTests(unittest.TestCase):
         return cols
 
     def test_plain(self):
-        for be in ("python", "c"):
+        for be in BACKENDS:
             self.roundtrip(backend=be)
 
     def test_clustered(self):
-        for be in ("python", "c"):
+        for be in BACKENDS:
             self.roundtrip(backend=be, cluster_by="small")
 
     def test_zero_profile_and_levels(self):
-        for be in ("python", "c"):
+        for be in BACKENDS:
             self.roundtrip(backend=be, profile="zero")
             self.roundtrip(backend=be, level=19)
 

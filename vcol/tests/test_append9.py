@@ -12,6 +12,9 @@ sys.path.insert(0, ROOT)
 from vcol import LayoutError, append_table, write_table  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
+from vcol import fast as _fast  # noqa: E402
+
+BACKENDS = ("c", "python") if _fast.available() else ("python",)
 TMP = os.environ.get("TMPDIR") or None
 
 
@@ -48,7 +51,7 @@ class AppendTests(unittest.TestCase):
         self.dir.cleanup()
 
     def same(self, path, src):
-        for be in ("c", "python"):
+        for be in BACKENDS:
             with vt.Table(path, backend=be) as t:
                 t.verify()
                 got = t.read_all()

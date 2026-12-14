@@ -30,10 +30,12 @@ Large inputs stream: `vcol.stream.write_stream(source, path)` takes a function t
 bounded. Supported column types: integers, floats, booleans, strings, datetimes (no time zone), with nulls.
 
 Support and testing
-- Tested: Linux x86_64, Python 3.10, 3.11, 3.12, 3.13, 3.14 (full test suite), the manylinux wheel installed in clean `python:3.10-slim` and
-  `python:3.12-slim` containers without a compiler, with and without libzstd (without it the pure-Python reader is used).
-- Defined in `.github/workflows/ci.yml` but not run by the author: Linux aarch64 and macOS (tests, sanitizers, fuzz, wheels). Windows gets a
-  pure-Python wheel (no C reader); it is not tested.
+- Tested on Linux x86_64: Python 3.10, 3.11, 3.12, 3.13, 3.14 (full suite); the same suite with no C library and no compiler (pure-Python
+  reader only, C-specific tests skipped); the manylinux wheel installed in a clean `python:3.12-slim` container with no compiler and no source tree,
+  running the full suite against the installed package; TSan, ASan/UBSan and a 60 s fuzz run (the commands in the CI workflow); the C reader builds
+  warning-free with gcc and with clang (`-Wall -Wextra -Wshadow -Werror`).
+- Defined in `.github/workflows/ci.yml` but never run by the author: Linux aarch64 and macOS (tests and wheels), Windows (pure-Python wheel).
+  No ARM or macOS machine or emulator was available; the clang build is only a stand-in for Apple's compiler.
 - The C reader needs `libzstd` at run time (loaded with dlopen); without it, or without the C library, `Table` falls back to the Python reader.
 - Appending rewrites the file (the header holds every column's block table). Clustered files (`cluster_by`) cannot be appended to.
 - Excel cannot hold everything: see the docstring of `vcol.convert` (row limit, integers beyond 2^53, NaN and "" become empty cells).

@@ -20,6 +20,15 @@ class Unavailable(Exception):
     pass
 
 
+def available():
+    """True when the C reader can be used (the library exists or can be built, and libzstd can be loaded)."""
+    try:
+        lib()
+        return True
+    except Unavailable:
+        return False
+
+
 class _Pred(ctypes.Structure):
     _fields_ = [("col", ctypes.c_uint32), ("is_float", ctypes.c_int), ("i", ctypes.c_int64), ("d", ctypes.c_double)]
 

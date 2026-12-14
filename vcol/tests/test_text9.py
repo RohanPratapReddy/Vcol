@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 from vcol import fast as vcol9_fast  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
+HAVE_C = vcol9_fast.available()
+BACKENDS = ("c", "python") if HAVE_C else ("python",)
 TMP = os.environ.get("TMPDIR") or None
 
 
@@ -40,7 +42,7 @@ class TextTests(unittest.TestCase):
         cls.dir.cleanup()
 
     def backends(self):
-        for be in ("c", "python"):
+        for be in BACKENDS:
             yield be, vt.Table(self.path, backend=be)
 
     def test_read_equals_source_on_both_backends(self):
@@ -69,6 +71,7 @@ class TextTests(unittest.TestCase):
                 exp = np.array([i for i in range(len(self.nul)) if self.nul[i] is None])
                 self.assertTrue(np.array_equal(t.fetch({"n": None}), exp))
 
+    @unittest.skipUnless(HAVE_C, "C reader not available")
     def test_c_text_find_matches_a_linear_search(self):
         with vcol9_fast.CoreC(self.path) as r:
             i = r.idx["t"]
@@ -78,12 +81,14 @@ class TextTests(unittest.TestCase):
                 self.assertEqual(got, table.index(s) if s in table else -1, s)
             self.assertEqual(r.text_find(i, b""), table.index(""))
 
+    @unittest.skipUnless(HAVE_C, "C reader not available")
     def test_strings_survive_closing_the_file(self):
         with vt.Table(self.path, backend="c") as t:
             col = t.column("t")
             t.strings(t.r.idx["t"])
         self.assertEqual(col.tolist(), self.text)
 
+    @unittest.skipUnless(HAVE_C, "C reader not available")
     def test_text_table_rejects_a_corrupt_table(self):
         b = bytearray(open(self.path, "rb").read())
         with vcol9_fast.CoreC(self.path) as r:

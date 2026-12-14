@@ -10,6 +10,9 @@ sys.path.insert(0, os.path.dirname(HERE))
 from vcol import stream as vs  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
+from vcol import fast as _fast  # noqa: E402
+
+BACKENDS = ("python", "c") if _fast.available() else ("python",)
 TMP = os.environ.get("TMPDIR") or None
 UNITS = 400
 
@@ -59,7 +62,7 @@ class StreamTests(unittest.TestCase):
         cols = data(300_000)
         with tempfile.TemporaryDirectory(dir=TMP) as d:
             vs.write_stream(chunked(cols, [50_000]), f"{d}/s.vcol", threads=3)
-            for be in ("python", "c"):
+            for be in BACKENDS:
                 with vt.Table(f"{d}/s.vcol", backend=be) as t:
                     t.verify()
                     allc = t.read_all()
