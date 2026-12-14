@@ -10,7 +10,6 @@ VCL9 table layer: logical columns on top of the numeric core in vcol9.py.
 """
 
 import numpy as np
-import zstandard as zs
 
 import vcol9 as core
 from vcol9 import LayoutError
@@ -86,75 +85,33 @@ def _smaller(a, b, level):
     return sb < sa
 
 
-def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None):
-    """columns: dict name -> list / ndarray / masked array. Returns the core build summary."""
-    lvl = core.LEVEL if level is None else level
-    phys, ext, n = {}, [], None
-    pending = []                                                       # (name, kind, param, text_blob, count, valid_name)
-    for name, vals in columns.items():
-        if not isinstance(name, str) or not name or name[0] == "\x00":
-            raise LayoutError(f"bad column name {name!r}")
-        a, valid = _split_nulls(vals)
-        a = _typed(a)
-        if n is None:
-            n = len(a)
-        elif len(a) != n:
-            raise LayoutError(f"column {name!r} has {len(a)} rows, expected {n}")
-        kind, param, blob, count = K_PLAIN, 0, None, 0
-        if _is_text(a):
-            strs = a.astype(str) if a.dtype.kind in "US" else np.array([str(x) for x in a], dtype=object)
-            uniq = np.array(sorted(set(strs.tolist() if hasattr(strs, "tolist") else strs), key=lambda x: x.encode()), dtype=object)
-            pos = {u: i for i, u in enumerate(uniq)}
-            ids = np.fromiter((pos[x] for x in strs), dtype=np.int64, count=n)
-            enc = [u.encode() for u in uniq]
-            offs = np.zeros(len(enc) + 1, "<u4")
-            offs[1:] = np.cumsum([len(e) for e in enc], dtype=np.uint64)
-            raw = offs.tobytes() + b"".join(enc)
-            c = zs.ZstdCompressor(level=lvl).compress(raw)
-            blob = c if len(c) < len(raw) else raw
-            kind, count, param = K_TEXT, len(uniq), len(raw)
-            data = ids.astype("u1" if len(uniq) <= 256 else "u2" if len(uniq) <= 65536 else "u4")
-        elif a.dtype.kind == "M":
-            unit = np.datetime_data(a.dtype)[0]
-            if unit not in UNITS:
-                raise LayoutError(f"{name}: unsupported datetime unit {unit}")
-            kind, param, data = K_DATETIME, UNITS.index(unit), a.astype("i8")
-            valid = None
-        elif a.dtype == np.bool_:
-            kind, data = K_BOOL, a.astype("u1")
-        else:
-            data = a
-            if a.dtype == np.float64:
-                sc = _try_scaled(a if valid is None else _ffill(a, valid))
-                if sc and _smaller(a, sc[1], lvl):
-                    kind, param, data = K_SCALED, sc[0], sc[1]
-            if kind == K_PLAIN and data.dtype.kind not in "iuf":
-                raise LayoutError(f"{name}: unsupported dtype {a.dtype}")
-        if valid is not None:
-            data = _ffill(data, valid)
-            phys[VALID + name] = valid.astype("u1")
-        phys[name] = data
-        pending.append((name, kind, param, blob, count, VALID + name if valid is not None else None, len(raw) if kind == K_TEXT else 0))
-    n = n or 0
+def _order_key(vals):
+    a, valid = _split_nulls(vals)
+    a = _typed(a)
+    if _is_text(a):
+        a = a.astype(str) if a.dtype.kind in "US" else np.array([str(x) for x in a], dtype=str)
+    if valid is None:
+        return np.argsort(a, kind="stable")
+    return np.lexsort((a, ~valid))                     # nulls last, then by value (stable)
+
+
+def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
+                threads=None, spill_dir=None):
+    """columns: dict name -> list / ndarray / masked array. Returns a summary dict.
+    cluster_by: sort rows by this column and store the permutation (results stay in original row numbers)."""
+    import vcol9_stream as vs
+    cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
     if cluster_by is not None:
-        if cluster_by not in phys:
+        if cluster_by not in cols:
             raise LayoutError(f"cluster_by column {cluster_by!r} not found")
+        n = len(cols[cluster_by])
         if n >= 2 ** 32:
             raise LayoutError("too many rows to cluster")
-        order = np.argsort(phys[cluster_by], kind="stable")
-        phys = {k: v[order] for k, v in phys.items()}
-        phys[PERM] = order.astype("u4")
-    names = list(phys)
-    idx = {k: i for i, k in enumerate(names)}
-    for name, kind, param, blob, count, vname, raw_len in pending:
-        if kind != K_PLAIN or vname:
-            ext.append((idx[name], kind, 0, param if kind != K_TEXT else 0, idx[vname] if vname else core.NO_COL, count,
-                        blob if blob is not None else b"", raw_len))
-    if PERM in phys:
-        ext.append((idx[PERM], K_PERM, 0, 0, core.NO_COL, 0, b"", 0))
-    # a blob-less record needs len == raw so Reader.blob() treats it as stored raw
-    ext = [(c, k, f, p, v, cnt, b, (r if k == K_TEXT else 0)) for (c, k, f, p, v, cnt, b, r) in ext]
-    return core.build(phys, path, level=level, profile=profile, allow=allow, final_level=final_level, ext=ext)
+        order = _order_key(cols[cluster_by])
+        cols = {k: v[order] for k, v in cols.items()}
+        cols[PERM] = order.astype("u4")
+    return vs.write_stream(lambda: iter([cols]), path, level=level, profile=profile, allow=allow, final_level=final_level,
+                           threads=threads, spill_dir=spill_dir, perm_column=cluster_by is not None)
 
 
 class Table:

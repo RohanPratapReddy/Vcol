@@ -11,6 +11,7 @@ import hashlib
 import mmap
 import os
 import struct
+import threading
 import warnings
 import zlib
 
@@ -32,13 +33,17 @@ LONG = struct.Struct("<IIIIIBBHIIII")           # n_blocks arrays_off n_chunks u
 DICT, BSS = 0x20, 0x10
 P_PLAIN, P_CONST, P_DELTA, P_BITS, P_DBITS = 0, 3, 4, 5, 6
 LEVEL = 6
-_CCACHE = {}
+_TLS = threading.local()
 
 
 def comp(level):
-    if level not in _CCACHE:
-        _CCACHE[level] = zs.ZstdCompressor(level=level)
-    return _CCACHE[level]
+    """One compressor per thread and level: zstd contexts are not thread-safe."""
+    cache = getattr(_TLS, "c", None)
+    if cache is None:
+        cache = _TLS.c = {}
+    if level not in cache:
+        cache[level] = zs.ZstdCompressor(level=level)
+    return cache[level]
 
 
 _D = zs.ZstdDecompressor()

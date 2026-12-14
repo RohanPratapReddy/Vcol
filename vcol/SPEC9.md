@@ -111,3 +111,7 @@ Translate each predicate into a physical id or value; skip blocks whose zone map
 ## 9. Conformance
 
 `conformance/` holds vectors (`*.vcol` with expected values in `*.json`) that every reader must decode identically, and `conformance/make_vectors.py` regenerates them. A conforming reader must also reject every file produced by flipping any single bit of any vector.
+
+## 10. Writers (informative)
+
+Nothing in this section is needed to read a file. The reference stream writer (`vcol9_stream.py`) works in three passes over its source (logical decisions, physical statistics, encoding), regroups rows into chunks of 262,144 rows so block boundaries never depend on how the source was chunked, encodes blocks on a thread pool, spills them to a file next to the output, and writes the header last. Memory is bounded by the chunk size and the number of distinct values (at most 2^20 per dictionary column, 2^23 distinct strings). Encodings are chosen by trial compression of a sample of 65,536-row units (the first four, every 8th, at most 24 more, and the last), using whole-column facts (value span, delta width, distinct values) from the statistics pass; the result depends only on the data, never on chunking or thread count. Row clustering needs a global sort and is therefore only available when the whole table is in memory.
