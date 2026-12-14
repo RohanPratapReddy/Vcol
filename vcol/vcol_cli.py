@@ -4,6 +4,8 @@
     vcol inspect FILE [--json]
     vcol verify  FILE [--python]
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
+    vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|small|zero] [--columns a,b] [--force]
+                 (formats from the extensions: .vcol .parquet .arrow .csv .jsonl; one side must be .vcol; needs pyarrow)
 
 `--where col=null` matches nulls. Rows come out in their original order. Exit status: 0 ok, 1 invalid file, 2 usage error.
 """
@@ -136,6 +138,16 @@ def main(argv=None):
     d.add_argument("--format", choices=["csv", "jsonl"], default="csv")
     d.add_argument("--limit", type=int)
     d.add_argument("--row-id", action="store_true")
+    c = sub.add_parser("convert")
+    c.add_argument("src")
+    c.add_argument("dst")
+    c.add_argument("--from", dest="from_format", choices=["parquet", "arrow", "csv", "jsonl", "vcol"])
+    c.add_argument("--to", dest="to_format", choices=["parquet", "arrow", "csv", "jsonl", "vcol"])
+    c.add_argument("--skip-unsupported", action="store_true", help="drop columns of unsupported types instead of failing")
+    c.add_argument("--level", type=int, help="zstd level for the stored blocks (default 3; 19 = smallest)")
+    c.add_argument("--profile", choices=["default", "zero"], default="default", help="zero = stored raw blocks (fastest reads, larger file)")
+    c.add_argument("--columns", help="export only these columns (from .vcol)")
+    c.add_argument("--force", action="store_true", help="overwrite the destination")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -144,9 +156,15 @@ def main(argv=None):
             with vt.Table(args.file, backend="python" if args.python else "auto") as t:
                 t.verify()
             print("ok")
+        elif args.cmd == "convert":
+            import vcol_convert
+            kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
+                      profile=args.profile, force=args.force, columns=args.columns.split(",") if args.columns else None)
+            r = vcol_convert.convert(args.src, args.dst, **kw)
+            print(f"{args.src} -> {args.dst}: {r['rows']:,} rows, {r['columns']} columns" + (f", skipped {', '.join(r['skipped'])}" if r.get("skipped") else ""))
         else:
             dump(args.file, args.columns.split(",") if args.columns else None, args.where, args.format, args.limit, args.row_id, sys.stdout)
-    except (core.LayoutError, OSError, ValueError, KeyError) as e:
+    except (core.LayoutError, OSError, ValueError, KeyError, ImportError, NotImplementedError) as e:
         print(f"vcol: {e}", file=sys.stderr)
         return 1
     return 0
