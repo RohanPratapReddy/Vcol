@@ -1,4 +1,4 @@
-/* VCL9 reader. See SPEC9.md. Every size and offset read from the file is validated before it is used. */
+/* VCL9 reader. See SPEC.md. Every size and offset read from the file is validated before it is used. */
 #define _GNU_SOURCE
 #include "vcol9_read.h"
 

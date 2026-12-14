@@ -125,8 +125,6 @@ class Table:
             except vcol9_fast.Unavailable:
                 if backend == "c":
                     raise
-            except vcol9_fast.LayoutError as e:
-                raise LayoutError(str(e))
         if self.r is None:
             self.r = core.Reader(path, crc=crc)
         try:

@@ -6,6 +6,8 @@ import subprocess
 
 import numpy as np
 
+from vcol9 import LayoutError  # noqa: F401  (one exception class for both readers)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(HERE, "libvcol9.so")
 SKIP_CRC = 1
@@ -14,10 +16,6 @@ DT = {1: "i1", 2: "i2", 3: "i4", 4: "i8", 5: "u1", 6: "u2", 7: "u4", 8: "u8", 9:
 
 
 class Unavailable(Exception):
-    pass
-
-
-class LayoutError(Exception):
     pass
 
 

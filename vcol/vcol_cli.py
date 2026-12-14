@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""vcol: inspect, verify and dump VCL9 files.
+
+    vcol inspect FILE [--json]
+    vcol verify  FILE [--python]
+    vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
+
+`--where col=null` matches nulls. Rows come out in their original order. Exit status: 0 ok, 1 invalid file, 2 usage error.
+"""
+import argparse
+import csv
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vcol9 as core  # noqa: E402
+import vcol9_table as vt  # noqa: E402
+
+KIND = {0: "plain", 1: "text", 2: "datetime", 3: "scaled-float", 4: "bool", 5: "row-permutation"}
+
+
+def encoding_name(P):
+    if not P.l0 and P.pack == core.P_CONST:
+        return "constant"
+    pack = {0: "plain", 4: "delta", 5: "bit-packed", 6: "delta+bit-packed"}[P.pack]
+    return ("dictionary+" if P.isdict else "") + pack + ("+byte-split" if P.bss else "")
+
+
+def inspect(path, as_json):
+    with core.Reader(path) as r, vt.Table(path, backend="python") as t:
+        cols = []
+        for i, name in enumerate(r.names):
+            P, e = r.parts[i], r.ext.get(i)
+            size = (int(P.l0.starts[-1]) if P.l0 else 0) + (int(P.d.starts[-1]) if P.d else 0)
+            cols.append(dict(name=name.replace("\x00", "\\0"), dtype=P.dtype.str.lstrip("<|="), kind=KIND[e["kind"]] if e else "plain",
+                             encoding=encoding_name(P), blocks=P.l0.nb if P.l0 else 0, dictionary=P.dn, stored_bytes=size,
+                             zone_maps=P.l0 is not None and P.l0.nb > 1, nullable=bool(e and e["valid"] != core.NO_COL)))
+        info = dict(format="VCL9", file_bytes=os.path.getsize(path), rows=r.nrows, columns=len([c for c in cols if not c["name"].startswith("\\0")]),
+                    row_permutation=t.perm_col is not None, data=cols)
+    if as_json:
+        print(json.dumps(info, indent=1))
+        return
+    print(f"VCL9  {info['file_bytes']:,} bytes  {info['rows']:,} rows  {info['columns']} columns" + ("  (row-permuted)" if info["row_permutation"] else ""))
+    w = max(len(c["name"]) for c in cols)
+    for c in cols:
+        flags = ("nullable " if c["nullable"] else "") + ("zones" if c["zone_maps"] else "")
+        print(f"  {c['name']:<{w}}  {c['dtype']:<4} {c['kind']:<15} {c['encoding']:<28} blocks={c['blocks']:<5} dict={c['dictionary']:<8} {c['stored_bytes']:>12,} B  {flags}")
+
+
+def typed(t, name, text):
+    i, e = t._rec(name)
+    if text == "null":
+        return None
+    kind, dt = e["kind"], t.r.parts[i].dtype
+    if kind == vt.K_TEXT:
+        return text
+    if kind == vt.K_BOOL:
+        if text.lower() in ("true", "1"):
+            return True
+        if text.lower() in ("false", "0"):
+            return False
+        raise ValueError(f"{name}: expected true/false")
+    if kind == vt.K_DATETIME:
+        return np.datetime64(text)
+    if kind == vt.K_SCALED or dt.kind == "f":
+        return float(text)
+    return int(text)
+
+
+def cell(v):
+    if v is None or v is np.ma.masked:
+        return None
+    if isinstance(v, np.datetime64):
+        return None if np.isnat(v) else str(v)
+    if isinstance(v, (np.bool_, bool)):
+        return bool(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.floating):
+        return float(v)
+    return v
+
+
+def dump(path, columns, where, fmt, limit, row_id, out):
+    with vt.Table(path) as t:
+        names = columns or t.names
+        for n in names:
+            if n not in t.names:
+                raise ValueError(f"no such column: {n}")
+        preds = {}
+        for w in where:
+            if "=" not in w:
+                raise ValueError(f"--where expects col=value, got {w!r}")
+            k, v = w.split("=", 1)
+            if k not in t.names:
+                raise ValueError(f"no such column: {k}")
+            preds[k] = typed(t, k, v)
+        rows = t.fetch(preds) if preds else None
+        total = len(rows) if rows is not None else t.nrows
+        if limit is not None:
+            total = min(total, limit)
+        wr = csv.writer(out, lineterminator="\n") if fmt == "csv" else None
+        head = (["_row"] if row_id else []) + names
+        if wr:
+            wr.writerow(head)
+        for s in range(0, total, 65536):
+            ids = rows[s:min(s + 65536, total)] if rows is not None else np.arange(s, min(s + 65536, total), dtype=np.int64)
+            cols = {n: t.take(n, ids) for n in names}
+            for j, rid in enumerate(ids):
+                vals = [cell(cols[n][j]) for n in names]
+                if wr:
+                    wr.writerow([("" if v is None else v) for v in ([int(rid)] if row_id else []) + vals])
+                else:
+                    rec = ({"_row": int(rid)} if row_id else {})
+                    rec.update(dict(zip(names, vals)))
+                    out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return total
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="vcol", description="Inspect, verify and dump VCL9 files.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("inspect")
+    a.add_argument("file")
+    a.add_argument("--json", action="store_true")
+    v = sub.add_parser("verify")
+    v.add_argument("file")
+    v.add_argument("--python", action="store_true", help="use the reference Python reader instead of the C reader")
+    d = sub.add_parser("dump")
+    d.add_argument("file")
+    d.add_argument("--columns")
+    d.add_argument("--where", action="append", default=[])
+    d.add_argument("--format", choices=["csv", "jsonl"], default="csv")
+    d.add_argument("--limit", type=int)
+    d.add_argument("--row-id", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "inspect":
+            inspect(args.file, args.json)
+        elif args.cmd == "verify":
+            with vt.Table(args.file, backend="python" if args.python else "auto") as t:
+                t.verify()
+            print("ok")
+        else:
+            dump(args.file, args.columns.split(",") if args.columns else None, args.where, args.format, args.limit, args.row_id, sys.stdout)
+    except (core.LayoutError, OSError, ValueError, KeyError) as e:
+        print(f"vcol: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
