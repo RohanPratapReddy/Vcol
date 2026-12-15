@@ -77,9 +77,9 @@ jobs:
       - name: multi-block input for the thread checks
         run: python tests/make_threads_input.py threads_input.vcol
       - name: thread sanitizer
-        run: make tsan9 && ./tests/threads_check conformance/*.vcol threads_input.vcol && ./tests/engine_check threads_input.vcol engine_work_tsan && ./tests/writer_check writer_work_tsan && ./tests/table_check table_work_tsan
+        run: make tsan9 && ./tests/threads_check conformance/*.vcol threads_input.vcol && ./tests/engine_check threads_input.vcol engine_work_tsan && ./tests/writer_check writer_work_tsan && ./tests/table_check table_work_tsan && ./tests/filter_check filter_work_tsan
       - name: address/undefined sanitizer
-        run: make asan9 && ./tests/threads_check_asan conformance/*.vcol threads_input.vcol && ./tests/engine_check_asan threads_input.vcol engine_work_asan && ./tests/writer_check_asan writer_work_asan && ./tests/table_check_asan table_work_asan && make replay9 && ./fuzz/replay9 fuzz/regress/*.vcol
+        run: make asan9 && ./tests/threads_check_asan conformance/*.vcol threads_input.vcol && ./tests/engine_check_asan threads_input.vcol engine_work_asan && ./tests/writer_check_asan writer_work_asan && ./tests/table_check_asan table_work_asan && ./tests/filter_check_asan filter_work_asan && make replay9 && ./fuzz/replay9 fuzz/regress/*.vcol
       - name: fuzz (60 s)
         run: make fuzz9 && mkdir -p corpus && cp conformance/*.vcol fuzz/regress/*.vcol corpus/ && ./fuzz/fuzz_vcol9 -max_total_time=60 -rss_limit_mb=2048 corpus
 

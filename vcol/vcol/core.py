@@ -410,19 +410,24 @@ class Reader:
             raise LayoutError("bad master header")
         self.nrows, self.base, self.dend = nrows, hlen, dend
         self.ext = {}
+        self.optional = []           # optional extension records (block filters): used by the C reader, skipped here
         ext_off = struct.unpack_from("<I", master, 8)[0]
         if ext_off:
             if ext_off % 8 or ext_off + 8 > len(master) or bytes(master[ext_off:ext_off + 4]) != b"XTBL":
                 raise LayoutError("bad extension section")
             nrec = struct.unpack_from("<I", master, ext_off + 4)[0]
-            if nrec > ncols or ext_off + 8 + nrec * EXT_SZ != len(master):
+            if nrec > 2 * ncols or ext_off + 8 + nrec * EXT_SZ != len(master):
                 raise LayoutError("extension size mismatch")
             for k in range(nrec):
                 ci, kind, fl_, _r, param, vidx, cnt_, boff, blen, bcrc, raw_len = EXT.unpack_from(master, ext_off + 8 + k * EXT_SZ)
-                if ci >= ncols or ci in self.ext or (vidx != NO_COL and (vidx >= ncols or vidx == ci)) or boff % 8 or hlen + boff + blen > dend:
+                optional = fl_ == 1
+                if ci >= ncols or (ci in self.ext and not optional) or (vidx != NO_COL and (vidx >= ncols or vidx == ci)) or boff % 8 or hlen + boff + blen > dend:
                     raise LayoutError("bad extension record")
-                if fl_ or _r or any(master[ext_off + 8 + k * EXT_SZ + 44:ext_off + 8 + (k + 1) * EXT_SZ]):
+                if (fl_ & ~1) or _r or any(master[ext_off + 8 + k * EXT_SZ + 44:ext_off + 8 + (k + 1) * EXT_SZ]):
                     raise LayoutError("reserved extension bytes are not zero")
+                if optional:
+                    self.optional.append(dict(col=ci, kind=kind, off=boff, len=blen, crc=bcrc))
+                    continue
                 self.ext[ci] = dict(kind=kind, flags=fl_, param=param, valid=vidx, count=cnt_, off=boff, len=blen, crc=bcrc, raw=raw_len)
         tab_end = ext_off or len(master)
         self.parts, off, poff = [], 16, 0
@@ -638,6 +643,7 @@ class Reader:
                 if S is not None:
                     spans.append((S.off, S.off + int(S.starts[-1])))
         spans += [(self.base + e["off"], self.base + e["off"] + e["len"]) for e in self.ext.values() if e["len"]]
+        spans += [(self.base + e["off"], self.base + e["off"] + e["len"]) for e in self.optional if e["len"]]
         pos = self.base
         for lo, hi in sorted(spans):
             if lo < pos:
@@ -650,6 +656,9 @@ class Reader:
 
     def verify(self):
         self._check_padding()
+        for e in self.optional:
+            if zlib.crc32(bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]])) != e["crc"]:
+                raise LayoutError("optional record CRC mismatch")
         for P in self.parts:
             if P.l0:
                 for b in range(P.l0.nb):

@@ -172,6 +172,9 @@ typedef struct {
     /* extension */
     int kind; int32_t param; uint32_t valid; uint32_t count; uint64_t b_off, b_len, raw_len; uint32_t b_crc; int has_ext;
     uint8_t *tcache;              /* verified, decompressed string table (text columns), filled on first use */
+    /* block filter (optional ext record of kind 6): fmode 0 none, 1 exact bitmap of the ids of each block, 2 Bloom filter of the keys */
+    uint8_t fmode; uint32_t fbits; const uint8_t *fdata;
+    uint64_t f_off, f_len; uint32_t f_crc; int f_has;
     uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
 } Col;
 
@@ -204,6 +207,24 @@ static uint8_t *flags_new(size_t n) {
 static void flags_ref(uint8_t *f) { if (f) __atomic_add_fetch((int *)(f - 16), 1, __ATOMIC_RELAXED); }
 static void flags_unref(uint8_t *f) {
     if (f && __atomic_sub_fetch((int *)(f - 16), 1, __ATOMIC_ACQ_REL) == 0) free(f - 16);
+}
+
+static uint64_t fmix(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+/* Could `key` be in block b? (False positives only.) The key is the dictionary id of a dictionary column, otherwise the value: an integer
+ * as int64, a float as the bits of its double with -0.0 turned into +0.0. */
+static int filter_has(const Col *c, uint32_t b, uint64_t key) {
+    const uint8_t *f = c->fdata + (uint64_t)b * (c->fbits / 8);
+    if (c->fmode == 1) return key < c->fbits && ((f[key >> 3] >> (key & 7)) & 1);
+    uint64_t h = fmix(key);
+    uint32_t h1 = (uint32_t)h, h2 = (uint32_t)(h >> 32) | 1u;
+    for (uint32_t j = 0; j < 3; j++) { uint32_t bit = (h1 + j * h2) & (c->fbits - 1); if (!((f[bit >> 3] >> (bit & 7)) & 1)) return 0; }
+    return 1;
 }
 
 static void free_streams(Col *c) {
@@ -616,15 +637,24 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (ext_off) {
         if (ext_off % 8 || !in_range(ext_off, 8, mlen) || memcmp(master + ext_off, "XTBL", 4) != 0) FAIL("bad extension section");
         uint32_t nrec = rd32(master + ext_off + 4);
-        if (nrec > f->nc || ext_off + 8ull + (uint64_t)nrec * EXTREC != mlen) FAIL("extension size mismatch");
+        if (nrec > 2ull * f->nc || ext_off + 8ull + (uint64_t)nrec * EXTREC != mlen) FAIL("extension size mismatch");
         for (uint32_t k = 0; k < nrec; k++) {
             const uint8_t *r = master + ext_off + 8 + (uint64_t)k * EXTREC;
             uint32_t ci = rd32(r), vi = rd32(r + 12);
-            if (ci >= f->nc || f->cols[ci].has_ext || (vi != V9_NO_COL && vi >= f->nc) || vi == ci) FAIL("bad extension record");
-            if (r[5] != 0 || rd16(r + 6) != 0 || rd32(r + 44) != 0) FAIL("reserved extension bytes are not zero");
+            int optional = r[5] == 1;                           /* bit 0: a reader that does not know the kind skips the record */
+            if (ci >= f->nc || (!optional && f->cols[ci].has_ext) || (vi != V9_NO_COL && vi >= f->nc) || vi == ci) FAIL("bad extension record");
+            if ((r[5] & ~1) || rd16(r + 6) != 0 || rd32(r + 44) != 0) FAIL("reserved extension bytes are not zero");
             uint64_t bo = rd64(r + 20), bl = rd64(r + 28);
             if (bo % 8 || !in_range(bo, bl, dend - hlen)) FAIL("extension blob outside the data region");
             Col *c = &f->cols[ci];
+            if (optional) {
+                if (r[4] != 6) continue;                        /* unknown optional kind: skipped */
+                uint32_t pm = rd32(r + 8), bits = rd32(r + 16);
+                if (c->f_has || vi != V9_NO_COL || rd32(r + 40) != bl || (pm >> 16) || (pm & 255) < 1 || (pm & 255) > 2) FAIL("bad block filter record");
+                c->f_has = 1; c->fmode = (uint8_t)(pm & 255); c->fbits = bits; c->f_off = bo; c->f_len = bl; c->f_crc = rd32(r + 36);
+                if (c->fmode == 1 ? (pm >> 8) != 0 : (pm >> 8) != 3) FAIL("bad block filter record");
+                continue;
+            }
             c->has_ext = 1; c->kind = r[4]; c->param = (int32_t)rd32(r + 8); c->valid = vi; c->count = rd32(r + 16);
             c->b_off = bo; c->b_len = bl; c->b_crc = rd32(r + 36); c->raw_len = rd32(r + 40);
         }
@@ -724,6 +754,16 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (poff != psz) FAIL("partition table size mismatch");
     if (mo > tab_end) FAIL("master overrun");
     if (any_long ? (first_aoff != mo || min_arrays != tab_end) : mo != tab_end) FAIL("master has unexplained bytes");
+    for (uint32_t i = 0; i < f->nc; i++) {                  /* block filters: shape, then CRC (they are small and read on every equality scan) */
+        Col *c = &f->cols[i];
+        if (!c->f_has) continue;
+        if (!c->has_l0 || c->l0.nb < 2) FAIL("block filter on a column with fewer than two blocks");
+        if (c->fmode == 1) { if (!c->isdict || c->dn > 4096 || c->fbits != ((c->dn + 63) & ~(uint64_t)63)) FAIL("bad block filter size"); }
+        else if (c->fbits < 64 || c->fbits > 8192 || (c->fbits & (c->fbits - 1))) FAIL("bad block filter size");
+        if (c->f_len != (uint64_t)c->l0.nb * (c->fbits / 8)) FAIL("block filter length does not match the block count");
+        c->fdata = f->buf + hlen + c->f_off;
+        if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(c->fdata, c->f_len) != c->f_crc) FAIL("block filter CRC mismatch");
+    }
     if (check_col_ext(f, err, errlen) != 0) goto fail;
     return f;
 fail:
@@ -879,6 +919,13 @@ static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, si
         if (c->zmin) {
             if (use_float_zone && pl->match_float) { double lo, hi; memcpy(&lo, c->zmin + 8 * (uint64_t)b, 8); memcpy(&hi, c->zmax + 8 * (uint64_t)b, 8); keep = lo <= pl->td && pl->td <= hi; }
             else { int64_t lo, hi; memcpy(&lo, c->zmin + 8 * (uint64_t)b, 8); memcpy(&hi, c->zmax + 8 * (uint64_t)b, 8); keep = lo <= pl->ti && pl->ti <= hi; }
+        }
+        if (keep && c->fmode) {
+            uint64_t key;
+            if (c->isdict) key = (uint64_t)pl->ti;
+            else if (pl->match_float) { double d = pl->td == 0 ? 0.0 : pl->td; memcpy(&key, &d, 8); }
+            else key = (uint64_t)pl->ti;
+            keep = filter_has(c, b, key);
         }
         pl->cand[b] = (uint8_t)keep; kept += keep;
     }
@@ -1365,7 +1412,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
     int saved = f->flags;
     f->flags &= ~V9_SKIP_CRC;
     uint8_t *buf = NULL, *seen = NULL;
-    Span *sp = (Span *)malloc(sizeof(Span) * (2 * (size_t)f->nc + (size_t)f->nc + 1));
+    Span *sp = (Span *)malloc(sizeof(Span) * (4 * (size_t)f->nc + 1));
     if (!sp) FAIL("out of memory");
     size_t ns = 0;
     for (uint32_t i = 0; i < f->nc; i++) {
@@ -1373,6 +1420,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         if (c->has_l0) { sp[ns].lo = c->l0.off; sp[ns++].hi = c->l0.off + c->l0.starts[c->l0.nb]; }
         if (c->has_d) { sp[ns].lo = c->d.off; sp[ns++].hi = c->d.off + c->d.starts[c->d.nb]; }
         if (c->has_ext && c->b_len) { sp[ns].lo = f->hlen + c->b_off; sp[ns++].hi = f->hlen + c->b_off + c->b_len; }
+        if (c->f_has) { sp[ns].lo = f->hlen + c->f_off; sp[ns++].hi = f->hlen + c->f_off + c->f_len; }
     }
     qsort(sp, ns, sizeof(Span), span_cmp);
     uint64_t pos = f->hlen;
@@ -1427,6 +1475,15 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
                     else seen[v >> 3] |= (uint8_t)(1 << (v & 7));
                 }
                 if (!bad && is_valid[i] && p[0] > 1) bad = "validity values must be 0 or 1";
+            }
+            if (!bad && c->fmode) {                         /* a filter that excludes a value of its block would hide rows */
+                for (uint64_t j = 0; j < cnt; j++) {
+                    uint64_t key;
+                    if (c->isdict) { const uint8_t *q = x->tmp + j * c->l0.isz; key = c->l0.isz == 1 ? q[0] : c->l0.isz == 2 ? rd16(q) : rd32(q); }
+                    else if (c->isf) { double d = ld_flt(buf + j * isz, c->dtype); if (d != d) continue; if (d == 0) d = 0.0; memcpy(&key, &d, 8); }
+                    else key = (uint64_t)ld_int(buf + j * isz, c->dtype);
+                    if (!filter_has(c, (uint32_t)b, key)) { bad = "block filter excludes a value that the block holds"; break; }
+                }
             }
             if (bad) { errf(err, errlen, "%s", bad); free(dict); free(is_valid); goto fail; }
             (void)first;

@@ -240,3 +240,5 @@ vcol/tests/writer_check
 vcol/tests/writer_check_asan
 vcol/tests/table_check
 vcol/tests/table_check_asan
+vcol/tests/filter_check
+vcol/tests/filter_check_asan

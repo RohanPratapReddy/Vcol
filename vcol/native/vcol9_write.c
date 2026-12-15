@@ -46,7 +46,11 @@ static int bitlen(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
 
 typedef struct { int pack, bss, bits; } Cfg;
 typedef union { int64_t i; double d; } Z64;
-typedef struct { uint8_t *buf; uint32_t len, crc; Z64 zmin, zmax; } Blk;
+/* Per-block filter material (see SPEC section 6, kind 6): `fbm` is the exact bitmap of the ids of a block, `fk` its distinct keys when there are
+ * at most FCAP of them (`fn` = FNONE when there are more). Both are temporary: build_filters folds them into one array per column. */
+#define FCAP 819u
+#define FNONE 0xFFFFFFFFu
+typedef struct { uint8_t *buf; uint32_t len, crc; Z64 zmin, zmax; uint8_t *fbm; uint64_t *fk; uint32_t fn; } Blk;
 
 /* ---------------------------------------------------------------- worker scratch and parallel loop */
 typedef struct {
@@ -54,6 +58,7 @@ typedef struct {
     uint8_t *pl, *cb;
     int64_t *tmp;
     size_t cbcap;
+    int fmode, fbits;                    /* filter wanted for the blocks of the current task: 0 none, 1 bitmap of ids, 2 keys */
 } Worker;
 
 static int worker_init(Worker *w, int level) {
@@ -254,6 +259,53 @@ static size_t make_payload(Worker *w, int dt, const uint8_t *src, size_t cnt, Cf
     return 8 + cnt * (size_t)isz;
 }
 
+static uint64_t fmix(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+/* the filter material of one block (w->fmode): ids set in a bitmap, or the distinct canonical keys (-0.0 is +0.0; NaN is left out,
+ * since no equality predicate matches it) */
+static int block_filter(Worker *w, int dt, const uint8_t *src, size_t cnt, Blk *out) {
+    if (w->fmode == 1) {
+        out->fbm = calloc((size_t)w->fbits / 8 + 8, 1);
+        if (!out->fbm) return -1;
+        for (size_t i = 0; i < cnt; i++) { uint64_t id = (uint64_t)w->tmp[i]; if (id < (uint64_t)w->fbits) out->fbm[id >> 3] |= (uint8_t)(1u << (id & 7)); }
+        return 0;
+    }
+    enum { SL = 2048 };
+    uint64_t tab[SL];
+    uint8_t used[SL];
+    uint64_t keys[FCAP];
+    memset(used, 0, sizeof used);
+    uint32_t n = 0;
+    int fl = kind_of(dt) == 'f';
+    for (size_t i = 0; i < cnt; i++) {
+        uint64_t k;
+        if (fl) {
+            double v;
+            if (dt == 9) { float f; memcpy(&f, src + i * 4, 4); v = f; } else memcpy(&v, src + i * 8, 8);
+            if (v != v) continue;
+            if (v == 0) v = 0.0;
+            memcpy(&k, &v, 8);
+        } else k = (uint64_t)w->tmp[i];
+        size_t s = (size_t)(fmix(k) & (SL - 1));
+        while (used[s] && tab[s] != k) s = (s + 1) & (SL - 1);
+        if (used[s]) continue;
+        if (n == FCAP) { out->fn = FNONE; return 0; }
+        used[s] = 1; tab[s] = k; keys[n++] = k;
+    }
+    out->fn = n;
+    if (n) {
+        out->fk = malloc((size_t)n * 8);
+        if (!out->fk) return -1;
+        memcpy(out->fk, keys, (size_t)n * 8);
+    }
+    return 0;
+}
+
 /* Encodes one block. keep = 0: only the stored size is wanted (returned in out->len). Returns 0 or -1. */
 static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg, int level, int keep, Blk *out) {
     size_t plen = make_payload(w, dt, src, cnt, cfg);
@@ -270,6 +322,7 @@ static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg,
     if (!out->buf) return -1;
     memcpy(out->buf, use, ulen);
     out->crc = (uint32_t)crc32(0, use, (uInt)ulen);
+    if (w->fmode && block_filter(w, dt, src, cnt, out)) return -1;
     if (kind_of(dt) == 'f') {
         double lo = 0, hi = 0;
         int seen = 0;
@@ -350,6 +403,8 @@ typedef struct {
     int idw, idt, dzb;
     uint64_t nb, ndb;
     Blk *blk, *dblk;
+    int fmode, fbits;                    /* block filter: 0 none, 1 bitmap of ids, 2 Bloom filter of keys; bits per block */
+    uint8_t *fbuf;                       /* nb filters of fbits/8 bytes */
     int bad;                             /* unsupported values */
 } PC;
 
@@ -557,6 +612,51 @@ static void decide(void *vctx, size_t ci, Worker *w) {
 /* ---------------------------------------------------------------- encoding tasks */
 #define TASK_BLOCKS 16
 typedef struct { uint32_t col; int which; uint64_t lo, hi; } Task;
+/* One filter per block, probes: bit (h1 + j*h2) mod bits, j = 0..2, h1 and h2 the halves of fmix(key), h2 odd */
+#define FPROBES 3
+static void bloom_add(uint8_t *f, int bits, uint64_t key) {
+    uint64_t h = fmix(key);
+    uint32_t h1 = (uint32_t)h, h2 = (uint32_t)(h >> 32) | 1u;
+    for (uint32_t j = 0; j < FPROBES; j++) { uint32_t b = (h1 + j * h2) & (uint32_t)(bits - 1); f[b >> 3] |= (uint8_t)(1u << (b & 7)); }
+}
+
+static void drop_filter_material(PC *p) {
+    for (uint64_t b = 0; b < p->nb; b++) { free(p->blk[b].fbm); free(p->blk[b].fk); p->blk[b].fbm = NULL; p->blk[b].fk = NULL; }
+}
+
+/* Folds the per-block material into the column's filter array, or drops the filter when it would not exclude enough blocks:
+ * a value that the column holds is expected to pass at most half of the blocks. Returns -1 on out of memory. */
+static int build_filter(PC *p) {
+    if (!p->fmode) return 0;
+    size_t nb = (size_t)p->nb;
+    if (p->fmode == 2) {
+        uint32_t mx = 0;
+        for (size_t b = 0; b < nb; b++) { if (p->blk[b].fn == FNONE) { mx = FNONE; break; } if (p->blk[b].fn > mx) mx = p->blk[b].fn; }
+        if (mx == FNONE) { p->fmode = 0; drop_filter_material(p); return 0; }
+        int bits = 64;
+        while (bits < 10 * (int)(mx ? mx : 1) && bits < 8192) bits *= 2;
+        p->fbits = bits;
+    }
+    size_t fb = (size_t)p->fbits / 8;
+    p->fbuf = calloc(nb * fb + 8, 1);
+    if (!p->fbuf) { drop_filter_material(p); return -1; }
+    double pass = 0;
+    for (size_t b = 0; b < nb; b++) {
+        uint8_t *dst = p->fbuf + b * fb;
+        if (p->fmode == 1) memcpy(dst, p->blk[b].fbm, fb);
+        else for (uint32_t i = 0; i < p->blk[b].fn; i++) bloom_add(dst, p->fbits, p->blk[b].fk[i]);
+        /* the share of the column's distinct values that this block holds = the chance that a value the column holds passes the filter of
+         * this block (unknown column-wide count: the filter is kept) */
+        size_t held = 0;
+        if (p->fmode == 1) for (size_t i = 0; i < fb; i++) held += (size_t)__builtin_popcount(dst[i]);
+        else held = p->blk[b].fn;
+        pass += p->nu ? (held >= p->nu ? 1.0 : (double)held / (double)p->nu) : 0.0;
+    }
+    drop_filter_material(p);
+    if (pass / (double)nb > 0.5) { free(p->fbuf); p->fbuf = NULL; p->fmode = 0; }
+    return 0;
+}
+
 typedef struct { Ctx *x; Task *t; } EncCtx;
 
 static void encode_task(void *vctx, size_t ti, Worker *w) {
@@ -568,6 +668,8 @@ static void encode_task(void *vctx, size_t ti, Worker *w) {
         int dt = p->mode == 1 ? p->idt : p->dt;
         size_t isz = (size_t)ISZ[dt], bv = BLOCK / isz;
         uint8_t *ids = NULL;
+        w->fmode = p->fmode;
+        w->fbits = p->fbits;
         if (p->mode == 1) {
             ids = malloc((t->hi - t->lo) * bv * isz + 8);
             if (!ids) { x->failed = 1; return; }
@@ -582,6 +684,7 @@ static void encode_task(void *vctx, size_t ti, Worker *w) {
             if (enc_block(w, dt, src, c, p->cfg, x->store, 1, &p->blk[b])) { x->failed = 1; break; }
         }
         free(ids);
+        w->fmode = 0;
     } else {                                                     /* dictionary values */
         size_t isz = (size_t)p->isz, bv = BLOCK / isz;
         for (uint64_t b = t->lo; b < t->hi; b++) {
@@ -687,6 +790,10 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
             p->nb = (p->n + bv - 1) / bv;
             if (p->mode == 1) p->ndb = (p->nu + (BLOCK / (uint64_t)p->isz) - 1) / (BLOCK / (uint64_t)p->isz);
         }
+        if (p->mode != 2 && p->nb > 1) {                  /* a filter can only exclude blocks when there are several */
+            if (p->mode == 1 && p->nu <= 4096) { p->fmode = 1; p->fbits = (int)((p->nu + 63) & ~(uint64_t)63); }
+            else p->fmode = 2;
+        }
         p->blk = calloc(p->nb ? p->nb : 1, sizeof(Blk));
         p->dblk = calloc(p->ndb ? p->ndb : 1, sizeof(Blk));
         if (!p->blk || !p->dblk) { werr(err, errlen, "out of memory"); goto done; }
@@ -703,6 +810,8 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     par_for(nt, threads, zero ? -1 : x.store, encode_task, &ec, &failed);
     LAP("encode");
     if (failed || x.failed) { werr(err, errlen, "encoding failed"); goto done; }
+    for (uint32_t i = 0; i < ncols; i++) if (build_filter(&x.pc[i])) { werr(err, errlen, "out of memory"); goto done; }
+    LAP("filters");
 
     /* header body */
     int nlw = 0;
@@ -814,6 +923,28 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     }
     for (uint32_t e = 0; e < next; e++) free(eb[e].buf);
     free(eb);
+    uint32_t nfilt = 0;
+    for (uint32_t i = 0; i < ncols; i++) {              /* block filters: optional records of kind 6, stored raw */
+        PC *p = &x.pc[i];
+        if (!p->fmode) continue;
+        size_t flen = (size_t)p->nb * ((size_t)p->fbits / 8);
+        bpad(&out);
+        uint64_t boff = out.len - hdr_len;
+        bput(&out, p->fbuf, flen);
+        bu32(&extrecs, i);
+        bu8(&extrecs, 6);
+        bu8(&extrecs, 1);                                /* flags: bit 0 = optional */
+        bu16(&extrecs, 0);
+        bu32(&extrecs, (uint32_t)(p->fmode | (p->fmode == 2 ? FPROBES << 8 : 0)));
+        bu32(&extrecs, 0xFFFFFFFFu);
+        bu32(&extrecs, (uint32_t)p->fbits);              /* count: bits per block */
+        bu64(&extrecs, boff);
+        bu64(&extrecs, flen);
+        bu32(&extrecs, (uint32_t)crc32(0, p->fbuf, (uInt)flen));
+        bu32(&extrecs, (uint32_t)flen);
+        bu32(&extrecs, 0);
+        nfilt++;
+    }
     bpad(&out);
     uint64_t data_end = out.len;
 
@@ -902,12 +1033,12 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu32(&master, 0);
         bput(&master, mrecs.b, mrecs.len);
         bput(&master, marr.b, marr.len);
-        if (next) {
+        if (next + nfilt) {
             bpad(&master);
             uint32_t ml = (uint32_t)master.len;
             memcpy(master.b + 8, &ml, 4);
             bput(&master, "XTBL", 4);
-            bu32(&master, next);
+            bu32(&master, next + nfilt);
             bput(&master, extrecs.b, extrecs.len);
         }
     }
@@ -970,6 +1101,8 @@ done:
     free(recs.b);
     for (uint32_t i = 0; i < ncols; i++) {
         PC *p = &x.pc[i];
+        if (p->blk) drop_filter_material(p);
+        free(p->fbuf);
         for (uint64_t b = 0; b < p->nb && p->blk; b++) free(p->blk[b].buf);
         for (uint64_t b = 0; b < p->ndb && p->dblk; b++) free(p->dblk[b].buf);
         free(p->blk); free(p->dblk); free(p->u); free(p->sample);

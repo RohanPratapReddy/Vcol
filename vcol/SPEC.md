@@ -84,7 +84,7 @@ Readers verify that the summed block sizes equal the stream length, block counts
 
 ## 6. Extension section (logical columns)
 
-`XTBL`, record count (u32), then 48-byte records: `col_index`(u32), `kind`(1), `flags`(1, 0), reserved(2), `param`(i32), `valid_index`(u32, `0xFFFFFFFF` if none), `count`(u32), `blob_off`(u64, from data start, multiple of 8), `blob_len`(u64), `blob_crc`(u32), `raw_len`(u32), 4 padding. At most one record per column; all indices must be valid; blobs lie in the data region.
+`XTBL`, record count (u32), then 48-byte records: `col_index`(u32), `kind`(1), `flags`(1, 0), reserved(2), `param`(i32), `valid_index`(u32, `0xFFFFFFFF` if none), `count`(u32), `blob_off`(u64, from data start, multiple of 8), `blob_len`(u64), `blob_crc`(u32), `raw_len`(u32), 4 padding. At most one record per column and class (one logical record of kinds 0 to 5, and one optional record); all indices must be valid; blobs lie in the data region. `flags` is 0, or 1 for an *optional* record, which carries an accelerator only: a reader that does not know its kind skips it (it still checks the indices, the blob range and that the blob lies in the data region, and the blob is covered by the padding check), and ignoring it never changes an answer. The record count is at most twice the column count.
 
 | kind | Meaning | Physical column |
 |---|---|---|
@@ -94,6 +94,8 @@ Readers verify that the summed block sizes equal the stream length, block counts
 | 3 | scaled float | i8; value = integer / 10^`param`, `param` 0..6, written only when bit-exact |
 | 4 | bool | u1 holding 0 or 1 |
 | 5 | row permutation | u4 column named `\0perm`: physical row i holds original row perm[i]; must be a bijection |
+
+**Block filter (kind 6, optional, `flags` = 1).** One record per column that has at least two blocks in its value stream (not constant columns). It lets an equality scan skip blocks the zone map cannot exclude (values spread over the whole range, but few per block). `param` = `mode | (probes << 8)`: mode 1 is an exact bitmap of dictionary ids (only dictionary columns with at most 4096 entries; probes 0), mode 2 is a Bloom filter (probes 3). `count` = bits per block: mode 1 `(dict_count + 63) & ~63`, mode 2 a power of two from 64 to 8192. `valid_index` = `0xFFFFFFFF`; `blob_off`/`blob_len` locate the filters (stored raw, `raw_len == blob_len`, CRC-32 in `blob_crc`): `n_blocks` filters of `count / 8` bytes each, in block order. The key of a value is its dictionary id for a dictionary column; otherwise its value: an integer as a signed 64-bit number, a float (32-bit widened) as the bits of its double with -0.0 replaced by +0.0 (NaN is never a key: no equality predicate matches it). Mode 1: bit `id` of the block's filter is set when the id occurs in the block. Mode 2: `h = fmix(key)` with `fmix(z)`: `z += 0x9E3779B97F4A7C15; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; return z ^ (z >> 31)` (64-bit wrapping); `h1` = the low 32 bits of `h`, `h2` = its high 32 bits OR 1; probe `j` (0, 1, 2) sets bit `(h1 + j * h2) mod 2^32 & (count - 1)`. A filter must hold every key of its block (no false negatives; false positives are allowed): `verify` rejects a file in which a block holds a key that its filter excludes. A reader tests the filter after the zone map and decodes only the blocks that pass. The writer builds a filter only when it pays: a Bloom filter needs at most 819 distinct keys in every block (sized to the largest, about 10 bits per key), and it is dropped when a value the column holds would pass more than half of the blocks on average. Random columns, and columns in which every block holds every value, get none.
 
 String blob (stored raw when `blob_len == raw_len`, else zstd): `count+1` u32 offsets starting at 0 and ending at the byte length, then UTF-8 bytes. Strings are sorted by their UTF-8 bytes and unique. Nulls: `valid_index` names a u1 column called `\0valid:<name>`; 1 = value present. Null slots in the data column hold an arbitrary value (writers forward-fill). Column names starting with `\0` are reserved for hidden columns.
 
@@ -106,7 +108,7 @@ String blob (stored raw when `blob_len == raw_len`, else zstd): `count+1` u32 of
 
 ## 8. Equality fetch (informative)
 
-Translate each predicate into a physical id or value; skip blocks whose zone map excludes it; order predicates by estimated matches (dictionary: rows / dictionary count; otherwise surviving blocks times block rows); decode only the surviving blocks of the first predicate, then check later predicates only at the surviving rows. For nullable columns add `valid == 1`; a null predicate becomes `valid == 0`. With a row permutation, map physical rows back through the permutation and sort.
+Translate each predicate into a physical id or value; skip blocks whose zone map excludes it, then blocks whose filter (section 6, kind 6) excludes it; order predicates by estimated matches (dictionary: rows / dictionary count; otherwise surviving blocks times block rows); decode only the surviving blocks of the first predicate, then check later predicates only at the surviving rows. For nullable columns add `valid == 1`; a null predicate becomes `valid == 0`. With a row permutation, map physical rows back through the permutation and sort.
 
 ## 9. Conformance
 
@@ -171,7 +173,6 @@ These were designed in the earlier layout notes and are **not** part of this for
 | Transform table and virtual or hidden sub-columns | header transform table size is 0 |
 | Per-column histograms, exact match counts | master `hist_off` is 0 |
 | Multi-level chunking (upper levels) | partition `levels` must be 1 |
-| Per-block filters (e.g. bloom) | long-record filter fields are 0 |
 | Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 |
 | Decimal dtype, 2-byte dtype codes, 16-bit floats | dtype codes stop at f8 (10); decimals only as the scaled-float kind |
 | Implicit column and partition indexes | indexes are always written |

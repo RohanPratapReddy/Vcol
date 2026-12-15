@@ -22,7 +22,7 @@ vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread
 
 clean:
-	rm -f tests/table_check tests/table_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
+	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
 
 .PHONY: all clean ext
 
@@ -42,12 +42,14 @@ tsan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	clang -g -O1 -fsanitize=thread -std=gnu11 tests/engine_check.c $(SRC) -o tests/engine_check -ldl -lz -lm -lpthread
 	clang -g -O1 -fsanitize=thread -std=gnu11 tests/writer_check.c $(SRC) -o tests/writer_check -ldl -lz -lm -lpthread
 	clang -g -O1 -fsanitize=thread -std=gnu11 tests/table_check.c $(SRC) -o tests/table_check -ldl -lz -lm -lpthread
+	clang -g -O1 -fsanitize=thread -std=gnu11 tests/filter_check.c $(SRC) -o tests/filter_check -ldl -lz -lm -lpthread
 
 asan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/threads_check.c $(SRC) -o tests/threads_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/engine_check.c $(SRC) -o tests/engine_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/writer_check.c $(SRC) -o tests/writer_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/table_check.c $(SRC) -o tests/table_check_asan -ldl -lz -lm -lpthread
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/filter_check.c $(SRC) -o tests/filter_check_asan -ldl -lz -lm -lpthread
 
 .PHONY: fuzz9 replay9 tsan9 asan9
 
