@@ -24,181 +24,181 @@ t/s = tasks per second (higher is better); p50 / p95 = per-task latency in ms; m
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 1825.4 | 0.53 | 1.02 | 0.8 | 0.038 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 5390.0 | 0.54 | 0.96 | 2.1 | 0.022 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 6463.1 | 0.8 | 1.68 | 3.6 | 0.021 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 3844.0 | 0.23 | 0.48 | 2.2 | 0.018 | 0.9515 | yes |
-| vcol C engine, 512 MB heap | 3 | 9313.0 | 0.28 | 0.64 | 3.1 | 0.02 | 0.9515 | yes |
-| vcol C engine, 512 MB heap | 6 | 10704.4 | 0.44 | 1.0 | 4.4 | 0.019 | 0.9515 | yes |
-| parquet zstd | 1 | 204.5 | 5.0 | 6.97 | 10.9 | 0.355 |  | yes |
-| parquet zstd | 3 | 590.8 | 4.97 | 7.7 | 37.7 | 0.317 |  | yes |
-| parquet zstd | 6 | 857.9 | 6.55 | 11.63 | 90.9 | 0.307 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 1393.9 | 0.67 | 1.1 | 2.7 | 0.093 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 2138.3 | 0.86 | 4.08 | 3.0 | 0.063 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 4099.2 | 1.26 | 2.9 | 7.3 | 0.067 |  | yes |
-| arrow IPC raw (mmap) | 1 | 1433.2 | 0.68 | 1.01 | 0.7 | 0.053 |  | yes |
-| arrow IPC raw (mmap) | 3 | 2990.6 | 1.0 | 1.54 | 3.0 | 0.049 |  | yes |
-| arrow IPC raw (mmap) | 6 | 4059.9 | 1.21 | 3.14 | 7.3 | 0.05 |  | yes |
+| vcol C engine, no cache | 1 | 1515.5 | 0.63 | 1.08 | 0.8 | 0.022 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 4428.1 | 0.63 | 1.15 | 1.9 | 0.021 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 5060.4 | 1.03 | 2.31 | 3.5 | 0.022 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 3988.2 | 0.22 | 0.49 | 1.4 | 0.028 | 0.9466403162055336 | yes |
+| vcol C engine, 512 MB heap | 3 | 9531.1 | 0.26 | 0.58 | 2.2 | 0.025 | 0.9466403162055336 | yes |
+| vcol C engine, 512 MB heap | 6 | 8754.7 | 0.52 | 1.45 | 3.7 | 0.068 | 0.9466403162055336 | yes |
+| parquet zstd | 1 | 186.2 | 5.48 | 7.56 | 21.7 | 0.365 |  | yes |
+| parquet zstd | 3 | 595.3 | 5.03 | 7.18 | 31.7 | 0.362 |  | yes |
+| parquet zstd | 6 | 790.1 | 7.06 | 12.96 | 90.9 | 0.336 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 1350.6 | 0.73 | 1.01 | 2.7 | 0.087 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 3068.9 | 0.98 | 1.32 | 3.0 | 0.065 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 3315.9 | 1.43 | 4.19 | 7.3 | 0.067 |  | yes |
+| arrow IPC raw (mmap) | 1 | 1274.4 | 0.77 | 1.11 | 0.7 | 0.057 |  | yes |
+| arrow IPC raw (mmap) | 3 | 3262.5 | 0.91 | 1.28 | 3.0 | 0.052 |  | yes |
+| arrow IPC raw (mmap) | 6 | 3945.4 | 1.21 | 3.67 | 7.3 | 0.053 |  | yes |
 
 ### tb_reg_cat_diamonds
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 1257.0 | 0.75 | 1.33 | 1.3 | 0.02 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 2995.9 | 0.84 | 1.84 | 3.9 | 0.02 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 5191.1 | 1.02 | 2.06 | 7.6 | 0.019 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 5497.6 | 0.08 | 0.57 | 6.2 | 0.017 | 0.9364499634769905 | yes |
-| vcol C engine, 512 MB heap | 3 | 11704.1 | 0.13 | 0.78 | 8.4 | 0.02 | 0.9364499634769905 | yes |
-| vcol C engine, 512 MB heap | 6 | 13094.5 | 0.3 | 1.12 | 12.0 | 0.019 | 0.9364499634769905 | yes |
-| parquet zstd | 1 | 413.4 | 2.37 | 3.17 | 24.7 | 0.316 |  | yes |
-| parquet zstd | 3 | 1202.8 | 2.33 | 3.92 | 39.7 | 0.314 |  | yes |
-| parquet zstd | 6 | 1644.0 | 3.39 | 6.11 | 112.8 | 0.321 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 2318.5 | 0.4 | 0.83 | 0.8 | 0.07 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 5311.6 | 0.52 | 1.03 | 1.1 | 0.063 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 4939.3 | 0.91 | 2.97 | 1.5 | 0.06 |  | yes |
-| arrow IPC raw (mmap) | 1 | 2154.7 | 0.41 | 0.9 | 0.8 | 0.056 |  | yes |
-| arrow IPC raw (mmap) | 3 | 4543.9 | 0.59 | 1.21 | 1.1 | 0.05 |  | yes |
-| arrow IPC raw (mmap) | 6 | 4880.8 | 0.95 | 2.86 | 3.5 | 0.056 |  | yes |
+| vcol C engine, no cache | 1 | 1304.8 | 0.68 | 1.27 | 1.3 | 0.022 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 3461.2 | 0.8 | 1.4 | 2.8 | 0.019 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 4385.1 | 1.2 | 2.56 | 6.8 | 0.025 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 4624.5 | 0.1 | 0.66 | 6.2 | 0.033 | 0.9354604786076868 | yes |
+| vcol C engine, 512 MB heap | 3 | 9918.4 | 0.16 | 0.94 | 8.0 | 0.024 | 0.9354604786076868 | yes |
+| vcol C engine, 512 MB heap | 6 | 11843.8 | 0.29 | 1.43 | 11.6 | 0.026 | 0.9354604786076868 | yes |
+| parquet zstd | 1 | 369.9 | 2.61 | 3.85 | 24.3 | 0.33 |  | yes |
+| parquet zstd | 3 | 1206.0 | 2.37 | 3.47 | 45.6 | 0.39 |  | yes |
+| parquet zstd | 6 | 1539.2 | 3.46 | 6.99 | 106.7 | 0.336 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 2252.1 | 0.4 | 0.87 | 0.8 | 0.074 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 4963.2 | 0.55 | 1.14 | 1.1 | 0.063 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 4780.4 | 1.0 | 2.86 | 1.5 | 0.079 |  | yes |
+| arrow IPC raw (mmap) | 1 | 2030.1 | 0.45 | 0.93 | 0.8 | 0.06 |  | yes |
+| arrow IPC raw (mmap) | 3 | 4063.7 | 0.66 | 1.48 | 1.1 | 0.054 |  | yes |
+| arrow IPC raw (mmap) | 6 | 4591.8 | 1.02 | 3.07 | 3.5 | 0.056 |  | yes |
 
 ### tb_clf_num_covertype
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 206.8 | 4.83 | 6.6 | 4.9 | 0.019 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 623.8 | 4.69 | 6.91 | 25.8 | 0.018 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 749.1 | 7.39 | 13.24 | 40.0 | 0.018 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 726.2 | 1.18 | 3.49 | 58.6 | 0.019 | 0.9295436349079264 | yes |
-| vcol C engine, 512 MB heap | 3 | 2054.1 | 1.03 | 3.99 | 72.1 | 0.02 | 0.9295436349079264 | yes |
-| vcol C engine, 512 MB heap | 6 | 2497.3 | 1.62 | 7.61 | 91.9 | 0.022 | 0.9295436349079264 | yes |
-| parquet zstd | 1 | 46.2 | 22.25 | 27.0 | 28.8 | 0.316 |  | yes |
-| parquet zstd | 3 | 138.9 | 21.75 | 28.31 | 88.6 | 0.317 |  | yes |
-| parquet zstd | 6 | 197.0 | 30.02 | 42.14 | 196.3 | 0.312 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 162.6 | 6.28 | 10.84 | 3.4 | 0.277 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 455.9 | 6.19 | 10.76 | 7.5 | 0.154 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 496.3 | 10.43 | 28.87 | 14.7 | 0.178 |  | yes |
-| arrow IPC raw (mmap) | 1 | 159.0 | 6.6 | 9.71 | 3.7 | 0.068 |  | yes |
-| arrow IPC raw (mmap) | 3 | 375.5 | 7.85 | 13.83 | 7.6 | 0.064 |  | yes |
-| arrow IPC raw (mmap) | 6 | 545.7 | 10.61 | 25.05 | 12.7 | 0.067 |  | yes |
+| vcol C engine, no cache | 1 | 198.5 | 5.11 | 6.99 | 5.0 | 0.029 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 592.0 | 5.03 | 7.49 | 19.6 | 0.022 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 760.8 | 7.61 | 12.04 | 31.9 | 0.029 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 665.8 | 1.23 | 4.12 | 58.5 | 0.093 | 0.9277777777777778 | yes |
+| vcol C engine, 512 MB heap | 3 | 2101.4 | 1.03 | 3.65 | 76.5 | 0.056 | 0.9277777777777778 | yes |
+| vcol C engine, 512 MB heap | 6 | 2706.8 | 1.49 | 6.31 | 88.0 | 0.046 | 0.9277777777777778 | yes |
+| parquet zstd | 1 | 42.7 | 23.89 | 30.65 | 18.9 | 0.331 |  | yes |
+| parquet zstd | 3 | 135.0 | 22.29 | 29.88 | 99.1 | 0.332 |  | yes |
+| parquet zstd | 6 | 185.5 | 31.66 | 44.02 | 198.1 | 0.329 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 165.5 | 5.72 | 9.66 | 3.4 | 0.283 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 334.5 | 8.86 | 18.36 | 7.2 | 0.164 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 566.3 | 10.34 | 25.24 | 12.7 | 0.163 |  | yes |
+| arrow IPC raw (mmap) | 1 | 144.8 | 7.07 | 10.95 | 3.4 | 0.066 |  | yes |
+| arrow IPC raw (mmap) | 3 | 368.4 | 8.19 | 14.57 | 7.8 | 0.062 |  | yes |
+| arrow IPC raw (mmap) | 6 | 534.5 | 11.59 | 24.41 | 12.7 | 0.064 |  | yes |
 
 ### tb_reg_cat_medical_charges
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 161.4 | 6.24 | 8.17 | 1.7 | 0.019 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 459.2 | 6.49 | 8.78 | 5.7 | 0.018 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 758.4 | 7.21 | 13.29 | 14.8 | 0.025 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 1812.6 | 0.44 | 0.84 | 7.6 | 0.019 | 0.9544637507489515 | yes |
-| vcol C engine, 512 MB heap | 3 | 6359.4 | 0.39 | 0.89 | 10.3 | 0.023 | 0.9544637507489515 | yes |
-| vcol C engine, 512 MB heap | 6 | 5765.2 | 0.69 | 2.96 | 15.1 | 0.021 | 0.9544637507489515 | yes |
-| parquet zstd | 1 | 69.7 | 14.46 | 18.51 | 23.8 | 0.372 |  | yes |
-| parquet zstd | 3 | 218.1 | 13.62 | 18.62 | 37.0 | 0.312 |  | yes |
-| parquet zstd | 6 | 316.3 | 18.5 | 27.26 | 112.8 | 0.323 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 478.5 | 2.2 | 2.74 | 1.0 | 0.077 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 1115.0 | 2.82 | 3.73 | 5.7 | 0.069 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 1438.6 | 3.53 | 8.68 | 8.6 | 0.066 |  | yes |
-| arrow IPC raw (mmap) | 1 | 492.8 | 2.19 | 2.46 | 3.0 | 0.057 |  | yes |
-| arrow IPC raw (mmap) | 3 | 821.7 | 2.95 | 7.89 | 5.7 | 0.053 |  | yes |
-| arrow IPC raw (mmap) | 6 | 1461.3 | 3.39 | 8.67 | 10.6 | 0.054 |  | yes |
+| vcol C engine, no cache | 1 | 158.7 | 6.43 | 7.64 | 1.7 | 0.026 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 486.0 | 6.21 | 7.42 | 5.2 | 0.025 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 395.3 | 13.77 | 24.68 | 10.7 | 0.026 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 2558.0 | 0.36 | 0.76 | 7.6 | 0.032 | 0.9539748953974896 | yes |
+| vcol C engine, 512 MB heap | 3 | 5713.0 | 0.44 | 1.01 | 10.9 | 0.029 | 0.9539748953974896 | yes |
+| vcol C engine, 512 MB heap | 6 | 9341.7 | 0.5 | 1.27 | 14.8 | 0.028 | 0.9539748953974896 | yes |
+| parquet zstd | 1 | 66.2 | 15.28 | 19.8 | 21.2 | 0.354 |  | yes |
+| parquet zstd | 3 | 190.2 | 15.64 | 21.62 | 37.1 | 0.342 |  | yes |
+| parquet zstd | 6 | 279.5 | 20.14 | 32.23 | 114.7 | 0.339 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 428.1 | 2.34 | 3.67 | 1.0 | 0.09 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 749.7 | 4.25 | 5.46 | 5.7 | 0.069 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 1462.5 | 3.62 | 8.12 | 8.6 | 0.075 |  | yes |
+| arrow IPC raw (mmap) | 1 | 470.7 | 2.22 | 3.33 | 3.0 | 0.065 |  | yes |
+| arrow IPC raw (mmap) | 3 | 1026.5 | 2.95 | 4.36 | 5.7 | 0.056 |  | yes |
+| arrow IPC raw (mmap) | 6 | 1252.8 | 4.2 | 9.56 | 10.6 | 0.058 |  | yes |
 
 ### tb_clf_num_Higgs
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 137.7 | 4.79 | 21.94 | 25.4 | 0.02 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 416.4 | 4.42 | 22.33 | 183.0 | 0.025 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 507.0 | 7.24 | 36.86 | 350.0 | 0.019 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 548.6 | 0.14 | 9.66 | 215.7 | 0.019 | 0.9028620988725065 | yes |
-| vcol C engine, 512 MB heap | 3 | 1373.8 | 0.18 | 10.96 | 335.8 | 0.019 | 0.9028620988725065 | yes |
-| vcol C engine, 512 MB heap | 6 | 1672.0 | 0.26 | 17.91 | 518.7 | 0.018 | 0.9028620988725065 | yes |
-| parquet zstd | 1 | 21.9 | 43.46 | 67.51 | 20.7 | 0.398 |  | yes |
-| parquet zstd | 3 | 72.2 | 41.09 | 59.54 | 123.3 | 0.335 |  | yes |
-| parquet zstd | 6 | 108.3 | 54.34 | 82.99 | 408.8 | 0.307 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 209.0 | 4.77 | 6.35 | 3.6 | 1.151 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 576.1 | 5.06 | 7.34 | 9.0 | 0.479 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 594.5 | 7.97 | 23.4 | 17.2 | 0.42 |  | yes |
-| arrow IPC raw (mmap) | 1 | 174.5 | 5.67 | 7.59 | 3.6 | 0.118 |  | yes |
-| arrow IPC raw (mmap) | 3 | 396.1 | 6.06 | 15.01 | 9.0 | 0.086 |  | yes |
-| arrow IPC raw (mmap) | 6 | 747.9 | 6.45 | 15.86 | 17.2 | 0.098 |  | yes |
+| vcol C engine, no cache | 1 | 136.2 | 5.09 | 22.45 | 10.8 | 0.121 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 446.6 | 4.13 | 22.27 | 46.9 | 0.115 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 529.5 | 6.95 | 34.76 | 100.7 | 0.141 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 561.3 | 0.13 | 8.62 | 194.1 | 0.454 | 0.898981324278438 | yes |
+| vcol C engine, 512 MB heap | 3 | 1736.7 | 0.15 | 8.69 | 230.2 | 0.241 | 0.898981324278438 | yes |
+| vcol C engine, 512 MB heap | 6 | 1720.6 | 0.17 | 15.74 | 260.9 | 0.198 | 0.898981324278438 | yes |
+| parquet zstd | 1 | 22.4 | 42.09 | 64.98 | 20.7 | 0.336 |  | yes |
+| parquet zstd | 3 | 70.5 | 42.3 | 60.16 | 157.1 | 0.318 |  | yes |
+| parquet zstd | 6 | 104.5 | 56.83 | 84.71 | 387.0 | 0.315 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 180.2 | 5.33 | 7.93 | 3.6 | 0.939 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 528.3 | 5.46 | 8.01 | 9.0 | 0.476 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 665.0 | 7.84 | 18.0 | 17.2 | 0.445 |  | yes |
+| arrow IPC raw (mmap) | 1 | 168.4 | 5.74 | 8.75 | 3.6 | 0.108 |  | yes |
+| arrow IPC raw (mmap) | 3 | 496.9 | 5.9 | 8.46 | 9.0 | 0.089 |  | yes |
+| arrow IPC raw (mmap) | 6 | 715.8 | 7.32 | 15.04 | 17.2 | 0.092 |  | yes |
 
 ### tb_reg_cat_Airlines_DepDelay_1M
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 110.2 | 8.36 | 15.05 | 16.7 | 0.019 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 347.3 | 7.93 | 14.95 | 48.1 | 0.029 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 470.4 | 11.51 | 22.39 | 90.9 | 0.021 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 450.8 | 0.5 | 7.53 | 66.4 | 0.019 | 0.9423487544483986 | yes |
-| vcol C engine, 512 MB heap | 3 | 1325.0 | 0.47 | 8.78 | 90.4 | 0.019 | 0.9423487544483986 | yes |
-| vcol C engine, 512 MB heap | 6 | 1777.3 | 0.9 | 11.82 | 143.7 | 0.019 | 0.9423487544483986 | yes |
-| parquet zstd | 1 | 37.4 | 26.11 | 35.36 | 0.5 | 0.337 |  | yes |
-| parquet zstd | 3 | 108.4 | 26.95 | 37.78 | 113.1 | 0.351 |  | yes |
-| parquet zstd | 6 | 163.5 | 35.63 | 51.03 | 243.9 | 0.376 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 92.7 | 9.67 | 19.78 | 4.1 | 0.27 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 235.8 | 11.05 | 25.63 | 13.5 | 0.18 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 351.0 | 14.04 | 39.32 | 25.9 | 0.188 |  | yes |
-| arrow IPC raw (mmap) | 1 | 100.4 | 8.89 | 17.66 | 4.3 | 0.087 |  | yes |
-| arrow IPC raw (mmap) | 3 | 258.1 | 10.28 | 20.66 | 13.6 | 0.075 |  | yes |
-| arrow IPC raw (mmap) | 6 | 371.2 | 13.38 | 34.58 | 28.0 | 0.064 |  | yes |
+| vcol C engine, no cache | 1 | 104.7 | 8.66 | 15.32 | 16.6 | 0.032 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 322.0 | 8.16 | 16.45 | 50.2 | 0.022 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 435.7 | 12.89 | 24.9 | 93.1 | 0.031 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 413.5 | 0.54 | 8.25 | 66.3 | 0.135 | 0.9425939050318922 | yes |
+| vcol C engine, 512 MB heap | 3 | 919.3 | 0.69 | 11.79 | 96.5 | 0.075 | 0.9425939050318922 | yes |
+| vcol C engine, 512 MB heap | 6 | 1702.1 | 0.95 | 13.44 | 137.3 | 0.041 | 0.9425939050318922 | yes |
+| parquet zstd | 1 | 35.8 | 26.67 | 37.62 | 0.5 | 0.356 |  | yes |
+| parquet zstd | 3 | 108.8 | 26.98 | 38.29 | 102.0 | 0.364 |  | yes |
+| parquet zstd | 6 | 164.5 | 35.85 | 50.99 | 250.0 | 0.349 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 94.1 | 9.7 | 19.56 | 4.3 | 0.275 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 260.2 | 9.88 | 21.08 | 13.5 | 0.199 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 359.7 | 14.46 | 35.31 | 26.2 | 0.164 |  | yes |
+| arrow IPC raw (mmap) | 1 | 98.0 | 9.13 | 18.0 | 4.3 | 0.081 |  | yes |
+| arrow IPC raw (mmap) | 3 | 254.2 | 10.79 | 21.09 | 13.6 | 0.067 |  | yes |
+| arrow IPC raw (mmap) | 6 | 320.1 | 16.55 | 43.67 | 27.9 | 0.116 |  | yes |
 
 ### imdb
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 154.4 | 6.68 | 7.1 | 32.3 | 0.024 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 383.2 | 7.35 | 8.17 | 181.6 | 0.021 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 458.4 | 9.68 | 20.04 | 408.6 | 0.019 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 160.3 | 6.47 | 7.08 | 32.8 | 0.018 | 0.9927360774818402 | yes |
-| vcol C engine, 512 MB heap | 3 | 357.8 | 7.58 | 13.65 | 100.4 | 0.019 | 0.9927360774818402 | yes |
-| vcol C engine, 512 MB heap | 6 | 615.4 | 8.49 | 16.73 | 204.7 | 0.019 | 0.9927360774818402 | yes |
-| parquet zstd | 1 | 12.7 | 82.12 | 92.58 | 34.0 | 0.335 |  | yes |
-| parquet zstd | 3 | 33.1 | 89.05 | 134.23 | 336.1 | 0.313 |  | yes |
-| parquet zstd | 6 | 51.0 | 106.75 | 194.51 | 711.5 | 0.332 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 210.9 | 4.89 | 5.35 | 0.3 | 0.126 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 513.5 | 5.82 | 8.69 | 36.3 | 0.147 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 652.5 | 7.95 | 16.56 | 102.7 | 0.113 |  | yes |
-| arrow IPC raw (mmap) | 1 | 249.8 | 4.11 | 4.57 | 17.2 | 0.054 |  | yes |
-| arrow IPC raw (mmap) | 3 | 542.4 | 5.36 | 6.8 | 59.6 | 0.056 |  | yes |
-| arrow IPC raw (mmap) | 6 | 723.9 | 7.06 | 15.88 | 123.7 | 0.051 |  | yes |
+| vcol C engine, no cache | 1 | 156.4 | 6.65 | 7.19 | 32.3 | 0.131 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 383.8 | 7.87 | 9.4 | 97.8 | 0.34 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 548.3 | 10.98 | 13.68 | 195.6 | 0.227 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 159.1 | 6.48 | 6.92 | 32.5 | 0.119 | 0.9903498190591074 | yes |
+| vcol C engine, 512 MB heap | 3 | 443.0 | 6.88 | 7.85 | 97.9 | 0.212 | 0.9903498190591074 | yes |
+| vcol C engine, 512 MB heap | 6 | 580.4 | 10.21 | 15.78 | 196.2 | 0.248 | 0.9903498190591074 | yes |
+| parquet zstd | 1 | 12.1 | 84.97 | 102.33 | 33.9 | 0.429 |  | yes |
+| parquet zstd | 3 | 33.5 | 90.24 | 121.07 | 353.8 | 0.358 |  | yes |
+| parquet zstd | 6 | 49.9 | 110.33 | 214.98 | 695.7 | 0.364 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 208.1 | 4.93 | 5.58 | 0.2 | 0.13 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 545.8 | 5.66 | 6.35 | 36.5 | 0.116 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 696.7 | 7.41 | 16.35 | 102.9 | 0.108 |  | yes |
+| arrow IPC raw (mmap) | 1 | 253.1 | 4.1 | 4.41 | 17.2 | 0.056 |  | yes |
+| arrow IPC raw (mmap) | 3 | 606.0 | 5.16 | 5.76 | 59.6 | 0.054 |  | yes |
+| arrow IPC raw (mmap) | 6 | 736.3 | 7.01 | 15.23 | 123.7 | 0.049 |  | yes |
 
 ### ag_news
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 213.2 | 4.72 | 5.7 | 20.5 | 0.02 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 511.9 | 5.29 | 6.95 | 117.3 | 0.032 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 599.1 | 7.36 | 15.32 | 265.8 | 0.025 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 243.0 | 4.14 | 5.35 | 21.9 | 0.021 | 0.9903147699757869 | yes |
-| vcol C engine, 512 MB heap | 3 | 607.0 | 4.23 | 6.26 | 80.5 | 0.018 | 0.9903147699757869 | yes |
-| vcol C engine, 512 MB heap | 6 | 845.4 | 5.4 | 10.18 | 123.7 | 0.019 | 0.9903147699757869 | yes |
-| parquet zstd | 1 | 16.2 | 64.11 | 72.2 | 30.0 | 0.361 |  | yes |
-| parquet zstd | 3 | 43.7 | 68.71 | 90.21 | 195.4 | 0.31 |  | yes |
-| parquet zstd | 6 | 65.5 | 82.61 | 156.84 | 397.3 | 0.319 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 245.4 | 4.05 | 6.61 | 24.4 | 0.165 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 690.7 | 4.5 | 5.36 | 93.1 | 0.116 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 915.2 | 5.6 | 11.89 | 161.6 | 0.11 |  | yes |
-| arrow IPC raw (mmap) | 1 | 246.8 | 4.2 | 4.9 | 22.5 | 0.058 |  | yes |
-| arrow IPC raw (mmap) | 3 | 653.6 | 4.67 | 5.86 | 97.1 | 0.054 |  | yes |
-| arrow IPC raw (mmap) | 6 | 956.6 | 5.45 | 11.5 | 151.6 | 0.059 |  | yes |
+| vcol C engine, no cache | 1 | 215.4 | 4.77 | 5.36 | 20.6 | 0.099 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 549.5 | 5.34 | 7.77 | 41.8 | 0.218 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 790.8 | 6.5 | 13.59 | 80.6 | 0.194 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 240.0 | 4.1 | 5.79 | 21.9 | 0.101 | 0.9879372738238842 | yes |
+| vcol C engine, 512 MB heap | 3 | 677.9 | 4.42 | 5.43 | 44.3 | 0.375 | 0.9879372738238842 | yes |
+| vcol C engine, 512 MB heap | 6 | 995.4 | 5.35 | 10.67 | 81.3 | 0.186 | 0.9879372738238842 | yes |
+| parquet zstd | 1 | 15.7 | 65.85 | 75.67 | 30.0 | 0.339 |  | yes |
+| parquet zstd | 3 | 43.3 | 69.12 | 92.7 | 206.7 | 0.32 |  | yes |
+| parquet zstd | 6 | 69.8 | 78.19 | 149.29 | 378.5 | 0.328 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 246.8 | 4.08 | 5.68 | 24.6 | 0.118 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 474.1 | 5.55 | 11.32 | 85.1 | 0.113 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 894.7 | 5.79 | 12.96 | 143.6 | 0.118 |  | yes |
+| arrow IPC raw (mmap) | 1 | 221.6 | 4.61 | 5.78 | 22.5 | 0.054 |  | yes |
+| arrow IPC raw (mmap) | 3 | 628.1 | 4.87 | 6.12 | 101.1 | 0.061 |  | yes |
+| arrow IPC raw (mmap) | 6 | 910.2 | 5.62 | 12.35 | 157.6 | 0.056 |  | yes |
 
 ### data_jobs
 
 | format | W | t/s | p50 ms | p95 ms | peak mem MB | setup s | heap hit rate | checked |
 |---|--:|--:|--:|--:|--:|--:|--:|:-:|
-| vcol C engine, no cache | 1 | 56.9 | 16.31 | 32.44 | 9.4 | 0.018 | 0.0 | yes |
-| vcol C engine, no cache | 3 | 174.0 | 15.29 | 33.52 | 140.8 | 0.018 | 0.0 | yes |
-| vcol C engine, no cache | 6 | 218.8 | 21.61 | 60.09 | 382.4 | 0.018 | 0.0 | yes |
-| vcol C engine, 512 MB heap | 1 | 94.7 | 9.49 | 25.82 | 144.8 | 0.018 | 0.9585997980477954 | yes |
-| vcol C engine, 512 MB heap | 3 | 268.8 | 9.22 | 27.92 | 259.1 | 0.021 | 0.9585997980477954 | yes |
-| vcol C engine, 512 MB heap | 6 | 410.8 | 12.01 | 36.78 | 253.8 | 0.018 | 0.9585997980477954 | yes |
-| parquet zstd | 1 | 5.3 | 204.48 | 271.25 | 173.6 | 0.309 |  | yes |
-| parquet zstd | 3 | 15.8 | 188.25 | 280.51 | 323.4 | 0.362 |  | yes |
-| parquet zstd | 6 | 24.6 | 231.59 | 394.21 | 776.5 | 0.352 |  | yes |
-| arrow IPC zstd (loaded) | 1 | 47.9 | 21.74 | 28.05 | 9.9 | 0.902 |  | yes |
-| arrow IPC zstd (loaded) | 3 | 119.0 | 24.92 | 40.7 | 27.7 | 0.418 |  | yes |
-| arrow IPC zstd (loaded) | 6 | 185.1 | 28.94 | 56.53 | 55.6 | 0.427 |  | yes |
-| arrow IPC raw (mmap) | 1 | 45.0 | 22.95 | 30.75 | 9.4 | 0.098 |  | yes |
-| arrow IPC raw (mmap) | 3 | 122.6 | 25.19 | 32.62 | 33.9 | 0.078 |  | yes |
-| arrow IPC raw (mmap) | 6 | 173.6 | 30.86 | 62.03 | 47.7 | 0.079 |  | yes |
+| vcol C engine, no cache | 1 | 57.2 | 15.85 | 33.23 | 6.5 | 0.22 | 0.0 | yes |
+| vcol C engine, no cache | 3 | 175.4 | 15.36 | 32.82 | 40.4 | 0.381 | 0.0 | yes |
+| vcol C engine, no cache | 6 | 276.4 | 18.54 | 40.46 | 89.6 | 0.439 | 0.0 | yes |
+| vcol C engine, 512 MB heap | 1 | 90.3 | 9.73 | 28.89 | 151.3 | 0.304 | 0.9545001660577881 | yes |
+| vcol C engine, 512 MB heap | 3 | 278.0 | 9.53 | 26.19 | 170.0 | 0.401 | 0.9545001660577881 | yes |
+| vcol C engine, 512 MB heap | 6 | 409.7 | 11.64 | 38.22 | 195.9 | 0.503 | 0.9545001660577881 | yes |
+| parquet zstd | 1 | 5.3 | 207.0 | 257.71 | 171.4 | 0.37 |  | yes |
+| parquet zstd | 3 | 15.4 | 191.56 | 285.15 | 559.0 | 0.36 |  | yes |
+| parquet zstd | 6 | 23.5 | 248.33 | 395.99 | 798.0 | 0.383 |  | yes |
+| arrow IPC zstd (loaded) | 1 | 47.2 | 22.03 | 26.91 | 9.6 | 0.881 |  | yes |
+| arrow IPC zstd (loaded) | 3 | 120.0 | 24.77 | 38.4 | 25.6 | 0.438 |  | yes |
+| arrow IPC zstd (loaded) | 6 | 175.8 | 29.67 | 59.05 | 41.5 | 0.452 |  | yes |
+| arrow IPC raw (mmap) | 1 | 44.8 | 22.93 | 29.91 | 9.3 | 0.102 |  | yes |
+| arrow IPC raw (mmap) | 3 | 108.7 | 26.46 | 43.38 | 31.7 | 0.08 |  | yes |
+| arrow IPC raw (mmap) | 6 | 179.5 | 30.5 | 56.57 | 45.3 | 0.081 |  | yes |
 
 ## Writes: 24 batches by W concurrent writers
 
@@ -208,99 +208,99 @@ vcol writes one segment per batch; retries = lost optimistic commits. Parquet / 
 
 | format | W | seconds | rows/s | MB | retries | peak mem MB | checked |
 |---|--:|--:|--:|--:|--:|--:|:-:|
-| vcol optimistic commit | 1 | 1.335 | 24,390 | 0.31 | 0 | 2.0 | yes |
-| vcol optimistic commit | 3 | 1.518 | 21,448 | 0.31 | 24 | 3.5 | yes |
-| vcol optimistic commit | 6 | 1.363 | 23,891 | 0.31 | 70 | 6.5 | yes |
-| vcol pessimistic commit | 1 | 1.687 | 19,299 | 0.31 | 0 | 2.0 | yes |
-| vcol pessimistic commit | 3 | 1.132 | 28,758 | 0.31 | 0 | 3.7 | yes |
-| vcol pessimistic commit | 6 | 1.527 | 21,321 | 0.31 | 0 | 6.9 | yes |
-| parquet part files | 1 | 0.054 | 600,480 | 0.47 | 0 | 4.9 | yes |
-| parquet part files | 3 | 0.024 | 1,377,443 | 0.47 | 0 | 21.6 | yes |
-| parquet part files | 6 | 0.021 | 1,527,886 | 0.47 | 0 | 34.7 | yes |
-| arrow IPC zstd parts | 1 | 0.047 | 697,523 | 1.3 | 0 | 2.9 | yes |
-| arrow IPC zstd parts | 3 | 0.035 | 922,996 | 1.3 | 0 | 5.0 | yes |
-| arrow IPC zstd parts | 6 | 0.035 | 919,188 | 1.3 | 0 | 5.2 | yes |
-| arrow IPC raw parts | 1 | 0.012 | 2,690,061 | 5.47 | 0 | 0.3 | yes |
-| arrow IPC raw parts | 3 | 0.006 | 5,228,444 | 5.47 | 0 | 2.4 | yes |
-| arrow IPC raw parts | 6 | 0.007 | 4,673,017 | 5.47 | 0 | 2.5 | yes |
+| vcol optimistic commit | 1 | 1.353 | 24,071 | 0.31 | 0 | 1.9 | yes |
+| vcol optimistic commit | 3 | 1.183 | 27,520 | 0.31 | 23 | 3.8 | yes |
+| vcol optimistic commit | 6 | 0.904 | 36,007 | 0.31 | 70 | 6.8 | yes |
+| vcol pessimistic commit | 1 | 1.624 | 20,049 | 0.31 | 0 | 2.0 | yes |
+| vcol pessimistic commit | 3 | 1.298 | 25,076 | 0.31 | 0 | 3.7 | yes |
+| vcol pessimistic commit | 6 | 0.896 | 36,337 | 0.31 | 0 | 7.1 | yes |
+| parquet part files | 1 | 0.052 | 620,686 | 0.47 | 0 | 4.9 | yes |
+| parquet part files | 3 | 0.026 | 1,275,858 | 0.47 | 0 | 21.6 | yes |
+| parquet part files | 6 | 0.02 | 1,620,055 | 0.47 | 0 | 34.6 | yes |
+| arrow IPC zstd parts | 1 | 0.048 | 674,019 | 1.3 | 0 | 2.9 | yes |
+| arrow IPC zstd parts | 3 | 0.035 | 918,695 | 1.3 | 0 | 5.0 | yes |
+| arrow IPC zstd parts | 6 | 0.035 | 929,497 | 1.3 | 0 | 5.2 | yes |
+| arrow IPC raw parts | 1 | 0.013 | 2,547,710 | 5.47 | 0 | 0.3 | yes |
+| arrow IPC raw parts | 3 | 0.006 | 5,251,618 | 5.47 | 0 | 0.4 | yes |
+| arrow IPC raw parts | 6 | 0.006 | 5,182,678 | 5.47 | 0 | 2.5 | yes |
 
 ### tb_reg_cat_diamonds
 
 | format | W | seconds | rows/s | MB | retries | peak mem MB | checked |
 |---|--:|--:|--:|--:|--:|--:|:-:|
-| vcol optimistic commit | 1 | 2.112 | 25,538 | 0.43 | 0 | 1.9 | yes |
-| vcol optimistic commit | 3 | 1.418 | 38,032 | 0.43 | 5 | 4.3 | yes |
-| vcol optimistic commit | 6 | 1.155 | 46,715 | 0.43 | 70 | 8.1 | yes |
-| vcol pessimistic commit | 1 | 2.481 | 21,741 | 0.43 | 0 | 1.8 | yes |
-| vcol pessimistic commit | 3 | 1.499 | 35,982 | 0.43 | 0 | 4.4 | yes |
-| vcol pessimistic commit | 6 | 1.243 | 43,411 | 0.43 | 0 | 8.1 | yes |
-| parquet part files | 1 | 0.044 | 1,220,932 | 0.6 | 0 | 4.9 | yes |
-| parquet part files | 3 | 0.021 | 2,531,221 | 0.6 | 0 | 13.5 | yes |
-| parquet part files | 6 | 0.015 | 3,635,247 | 0.6 | 0 | 28.1 | yes |
-| arrow IPC zstd parts | 1 | 0.04 | 1,338,886 | 0.87 | 0 | 0.8 | yes |
-| arrow IPC zstd parts | 3 | 0.032 | 1,682,450 | 0.87 | 0 | 0.9 | yes |
-| arrow IPC zstd parts | 6 | 0.032 | 1,667,363 | 0.87 | 0 | 1.0 | yes |
-| arrow IPC raw parts | 1 | 0.011 | 5,091,155 | 4.42 | 0 | 0.3 | yes |
-| arrow IPC raw parts | 3 | 0.005 | 10,152,891 | 4.42 | 0 | 0.4 | yes |
-| arrow IPC raw parts | 6 | 0.006 | 9,277,798 | 4.42 | 0 | 0.5 | yes |
+| vcol optimistic commit | 1 | 1.93 | 27,949 | 0.43 | 0 | 1.9 | yes |
+| vcol optimistic commit | 3 | 0.903 | 59,747 | 0.43 | 5 | 4.4 | yes |
+| vcol optimistic commit | 6 | 1.224 | 44,067 | 0.43 | 68 | 8.2 | yes |
+| vcol pessimistic commit | 1 | 1.784 | 30,234 | 0.43 | 0 | 1.9 | yes |
+| vcol pessimistic commit | 3 | 1.055 | 51,145 | 0.43 | 0 | 4.4 | yes |
+| vcol pessimistic commit | 6 | 1.099 | 49,077 | 0.43 | 0 | 7.9 | yes |
+| parquet part files | 1 | 0.045 | 1,207,397 | 0.6 | 0 | 4.9 | yes |
+| parquet part files | 3 | 0.018 | 2,983,097 | 0.6 | 0 | 13.5 | yes |
+| parquet part files | 6 | 0.017 | 3,135,516 | 0.6 | 0 | 26.0 | yes |
+| arrow IPC zstd parts | 1 | 0.04 | 1,362,551 | 0.87 | 0 | 0.8 | yes |
+| arrow IPC zstd parts | 3 | 0.031 | 1,733,996 | 0.87 | 0 | 0.9 | yes |
+| arrow IPC zstd parts | 6 | 0.032 | 1,669,294 | 0.87 | 0 | 1.0 | yes |
+| arrow IPC raw parts | 1 | 0.013 | 4,102,030 | 4.42 | 0 | 0.3 | yes |
+| arrow IPC raw parts | 3 | 0.006 | 9,313,142 | 4.42 | 0 | 0.4 | yes |
+| arrow IPC raw parts | 6 | 0.006 | 8,731,435 | 4.42 | 0 | 0.5 | yes |
 
 ### tb_clf_num_covertype
 
 | format | W | seconds | rows/s | MB | retries | peak mem MB | checked |
 |---|--:|--:|--:|--:|--:|--:|:-:|
-| vcol optimistic commit | 1 | 4.902 | 115,591 | 5.97 | 0 | 6.5 | yes |
-| vcol optimistic commit | 3 | 1.893 | 299,247 | 5.97 | 3 | 18.9 | yes |
-| vcol optimistic commit | 6 | 1.542 | 367,331 | 5.97 | 44 | 37.0 | yes |
-| vcol pessimistic commit | 1 | 5.346 | 105,983 | 5.97 | 0 | 6.4 | yes |
-| vcol pessimistic commit | 3 | 1.9 | 298,143 | 5.97 | 0 | 18.7 | yes |
-| vcol pessimistic commit | 6 | 1.571 | 360,634 | 5.97 | 0 | 37.0 | yes |
-| parquet part files | 1 | 0.249 | 2,274,166 | 7.16 | 0 | 16.8 | yes |
-| parquet part files | 3 | 0.096 | 5,879,542 | 7.16 | 0 | 42.4 | yes |
-| parquet part files | 6 | 0.071 | 8,026,263 | 7.16 | 0 | 50.2 | yes |
-| arrow IPC zstd parts | 1 | 0.414 | 1,368,335 | 16.58 | 0 | 0.3 | yes |
-| arrow IPC zstd parts | 3 | 0.353 | 1,604,556 | 16.58 | 0 | 2.4 | yes |
-| arrow IPC zstd parts | 6 | 0.353 | 1,603,814 | 16.58 | 0 | 0.7 | yes |
-| arrow IPC raw parts | 1 | 0.063 | 8,928,385 | 50.3 | 0 | 0.3 | yes |
-| arrow IPC raw parts | 3 | 0.022 | 25,483,506 | 50.3 | 0 | 0.4 | yes |
-| arrow IPC raw parts | 6 | 0.021 | 27,511,078 | 50.3 | 0 | 0.5 | yes |
+| vcol optimistic commit | 1 | 5.049 | 112,219 | 5.97 | 0 | 6.5 | yes |
+| vcol optimistic commit | 3 | 2.22 | 255,216 | 5.97 | 6 | 18.9 | yes |
+| vcol optimistic commit | 6 | 1.63 | 347,582 | 5.97 | 34 | 37.0 | yes |
+| vcol pessimistic commit | 1 | 4.841 | 117,046 | 5.97 | 0 | 6.4 | yes |
+| vcol pessimistic commit | 3 | 1.763 | 321,427 | 5.97 | 0 | 18.8 | yes |
+| vcol pessimistic commit | 6 | 1.324 | 427,877 | 5.97 | 0 | 37.0 | yes |
+| parquet part files | 1 | 0.258 | 2,196,570 | 7.16 | 0 | 16.8 | yes |
+| parquet part files | 3 | 0.093 | 6,090,919 | 7.16 | 0 | 36.4 | yes |
+| parquet part files | 6 | 0.07 | 8,080,261 | 7.16 | 0 | 48.2 | yes |
+| arrow IPC zstd parts | 1 | 0.44 | 1,287,299 | 16.58 | 0 | 0.2 | yes |
+| arrow IPC zstd parts | 3 | 0.364 | 1,555,373 | 16.58 | 0 | 2.4 | yes |
+| arrow IPC zstd parts | 6 | 0.361 | 1,571,262 | 16.58 | 0 | 2.5 | yes |
+| arrow IPC raw parts | 1 | 0.062 | 9,206,923 | 50.3 | 0 | 0.3 | yes |
+| arrow IPC raw parts | 3 | 0.025 | 22,323,782 | 50.3 | 0 | 2.4 | yes |
+| arrow IPC raw parts | 6 | 0.021 | 26,603,292 | 50.3 | 0 | 0.5 | yes |
 
 ### tb_clf_num_Higgs
 
 | format | W | seconds | rows/s | MB | retries | peak mem MB | checked |
 |---|--:|--:|--:|--:|--:|--:|:-:|
-| vcol optimistic commit | 1 | 18.526 | 50,746 | 67.57 | 0 | 27.8 | yes |
-| vcol optimistic commit | 3 | 6.7 | 140,322 | 67.57 | 8 | 80.1 | yes |
-| vcol optimistic commit | 6 | 4.047 | 232,326 | 67.57 | 27 | 155.2 | yes |
-| vcol pessimistic commit | 1 | 17.913 | 52,484 | 67.57 | 0 | 31.9 | yes |
-| vcol pessimistic commit | 3 | 6.436 | 146,089 | 67.57 | 0 | 77.9 | yes |
-| vcol pessimistic commit | 6 | 3.983 | 236,020 | 67.57 | 0 | 155.7 | yes |
-| parquet part files | 1 | 2.393 | 392,839 | 87.33 | 0 | 1.8 | yes |
-| parquet part files | 3 | 0.889 | 1,057,863 | 87.33 | 0 | 51.7 | yes |
-| parquet part files | 6 | 0.587 | 1,602,885 | 87.33 | 0 | 121.3 | yes |
-| arrow IPC zstd parts | 1 | 1.846 | 509,237 | 110.12 | 0 | 2.3 | yes |
-| arrow IPC zstd parts | 3 | 1.535 | 612,437 | 110.12 | 0 | 0.3 | yes |
-| arrow IPC zstd parts | 6 | 1.581 | 594,537 | 110.12 | 0 | 4.8 | yes |
-| arrow IPC raw parts | 1 | 0.201 | 4,680,080 | 189.44 | 0 | 0.4 | yes |
-| arrow IPC raw parts | 3 | 0.075 | 12,476,351 | 189.44 | 0 | 2.5 | yes |
-| arrow IPC raw parts | 6 | 0.062 | 15,168,277 | 189.44 | 0 | 0.6 | yes |
+| vcol optimistic commit | 1 | 18.048 | 52,090 | 67.57 | 0 | 27.4 | yes |
+| vcol optimistic commit | 3 | 6.264 | 150,096 | 67.57 | 3 | 79.9 | yes |
+| vcol optimistic commit | 6 | 3.805 | 247,114 | 67.57 | 2 | 153.6 | yes |
+| vcol pessimistic commit | 1 | 19.741 | 47,624 | 67.57 | 0 | 31.8 | yes |
+| vcol pessimistic commit | 3 | 6.84 | 137,454 | 67.57 | 0 | 79.9 | yes |
+| vcol pessimistic commit | 6 | 4.2 | 223,872 | 67.57 | 0 | 157.6 | yes |
+| parquet part files | 1 | 2.587 | 363,349 | 87.33 | 0 | 0.0 | yes |
+| parquet part files | 3 | 0.964 | 975,218 | 87.33 | 0 | 49.9 | yes |
+| parquet part files | 6 | 0.595 | 1,580,053 | 87.33 | 0 | 89.4 | yes |
+| arrow IPC zstd parts | 1 | 1.907 | 492,982 | 110.12 | 0 | 1.2 | yes |
+| arrow IPC zstd parts | 3 | 1.588 | 592,171 | 110.12 | 0 | 0.3 | yes |
+| arrow IPC zstd parts | 6 | 1.615 | 582,065 | 110.12 | 0 | 0.6 | yes |
+| arrow IPC raw parts | 1 | 0.262 | 3,586,120 | 189.44 | 0 | 0.3 | yes |
+| arrow IPC raw parts | 3 | 0.079 | 11,909,562 | 189.44 | 0 | 2.5 | yes |
+| arrow IPC raw parts | 6 | 0.052 | 18,051,410 | 189.44 | 0 | 0.6 | yes |
 
 ### ag_news
 
 | format | W | seconds | rows/s | MB | retries | peak mem MB | checked |
 |---|--:|--:|--:|--:|--:|--:|:-:|
-| vcol optimistic commit | 1 | 2.565 | 46,776 | 9.69 | 0 | 7.2 | yes |
-| vcol optimistic commit | 3 | 1.028 | 116,742 | 9.69 | 7 | 20.5 | yes |
-| vcol optimistic commit | 6 | 0.796 | 150,691 | 9.69 | 47 | 36.7 | yes |
-| vcol pessimistic commit | 1 | 2.32 | 51,729 | 9.69 | 0 | 7.2 | yes |
-| vcol pessimistic commit | 3 | 1.027 | 116,798 | 9.69 | 0 | 20.3 | yes |
-| vcol pessimistic commit | 6 | 1.082 | 110,902 | 9.69 | 0 | 40.2 | yes |
-| parquet part files | 1 | 0.291 | 413,051 | 10.26 | 0 | 5.3 | yes |
-| parquet part files | 3 | 0.11 | 1,093,787 | 10.26 | 0 | 17.8 | yes |
-| parquet part files | 6 | 0.077 | 1,559,238 | 10.26 | 0 | 36.8 | yes |
-| arrow IPC zstd parts | 1 | 0.189 | 636,387 | 11.83 | 0 | 1.0 | yes |
-| arrow IPC zstd parts | 3 | 0.161 | 743,185 | 11.83 | 0 | 1.0 | yes |
-| arrow IPC zstd parts | 6 | 0.163 | 737,569 | 11.83 | 0 | 1.1 | yes |
-| arrow IPC raw parts | 1 | 0.022 | 5,542,529 | 29.87 | 0 | 0.3 | yes |
-| arrow IPC raw parts | 3 | 0.009 | 12,800,055 | 29.87 | 0 | 0.4 | yes |
-| arrow IPC raw parts | 6 | 0.009 | 12,701,159 | 29.87 | 0 | 0.5 | yes |
+| vcol optimistic commit | 1 | 2.008 | 59,757 | 9.69 | 0 | 7.2 | yes |
+| vcol optimistic commit | 3 | 1.561 | 76,892 | 9.69 | 8 | 20.7 | yes |
+| vcol optimistic commit | 6 | 0.817 | 146,887 | 9.69 | 55 | 40.5 | yes |
+| vcol pessimistic commit | 1 | 2.384 | 50,333 | 9.69 | 0 | 7.1 | yes |
+| vcol pessimistic commit | 3 | 1.076 | 111,474 | 9.69 | 0 | 20.6 | yes |
+| vcol pessimistic commit | 6 | 1.739 | 69,008 | 9.69 | 0 | 35.9 | yes |
+| parquet part files | 1 | 0.312 | 384,367 | 10.26 | 0 | 5.2 | yes |
+| parquet part files | 3 | 0.111 | 1,077,480 | 10.26 | 0 | 23.8 | yes |
+| parquet part files | 6 | 0.081 | 1,482,479 | 10.26 | 0 | 32.8 | yes |
+| arrow IPC zstd parts | 1 | 0.194 | 619,325 | 11.83 | 0 | 1.0 | yes |
+| arrow IPC zstd parts | 3 | 0.166 | 723,077 | 11.83 | 0 | 1.0 | yes |
+| arrow IPC zstd parts | 6 | 0.175 | 685,612 | 11.83 | 0 | 1.1 | yes |
+| arrow IPC raw parts | 1 | 0.027 | 4,370,982 | 29.87 | 0 | 0.3 | yes |
+| arrow IPC raw parts | 3 | 0.011 | 10,846,560 | 29.87 | 0 | 0.4 | yes |
+| arrow IPC raw parts | 6 | 0.009 | 12,800,472 | 29.87 | 0 | 0.5 | yes |
 
