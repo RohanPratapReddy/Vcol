@@ -94,7 +94,7 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
     raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading."""
     from . import fast, stream as vs
     if not fast.writer_available():
-        raise LayoutError("writing needs the C library (libvcol9) and libzstd")
+        raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)

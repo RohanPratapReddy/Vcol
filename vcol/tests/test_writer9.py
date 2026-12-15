@@ -139,6 +139,22 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(out["plain"].tolist(), cols["plain"])
         self.assertEqual(out["s"].tolist(), cols["s"])
 
+    def test_arrow_arrays_and_numpy_scalars_are_read_in_c(self):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("pyarrow is not installed")
+        vals = [None if k % 5 == 0 else f"s{k % 41}é" for k in range(30_000)]
+        cols = {"small": pa.array(vals), "large": pa.array(vals, type=pa.large_string()), "i": np.arange(30_000), "d": [np.datetime64("2021-01-01", "D") + k for k in range(30_000)]}
+        p = os.path.join(self.dir.name, "arrow.vcol")
+        vt.write_table(cols, p)
+        with vt.Table(p) as t:
+            t.verify()
+            out = t.read_all()
+        self.assertEqual(out["small"].tolist(), vals)
+        self.assertEqual(out["large"].tolist(), vals)
+        self.assertEqual(out["d"].astype("i8").tolist(), [int((np.datetime64("2021-01-01", "D") + k).astype("i8")) for k in range(30_000)])
+
     def test_chunked_source_gives_the_same_file_as_one_table(self):
         cols = table(120_000)
         one = os.path.join(self.dir.name, "one.vcol")

@@ -1,19 +1,30 @@
-# Builds the C reader (vcol/libvcol9.so) and its test/fuzz tools. No other native code is needed.
+# Builds the C extension (vcol/_vcolc*.so) and its test/fuzz tools. No other native code is needed.
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Werror -std=gnu11
 SAN     ?=
 SRC     = native/vcol9_read.c native/vcol9_engine.c native/vcol9_write.c
 HDR     = native/vcol9_read.h native/vcol9_engine.h native/vcol9_write.h
 
-all: vcol/libvcol9.so
+# The Python extension vcol/_vcolc<suffix>: the C sources plus native/vcol9_py.c (needs the Python and NumPy headers of $(PY)).
+# The same shared object is also loaded with ctypes for the plain C entry points, so locks and caches are one set per process.
+PY      ?= python3
+EXT     := $(shell $(PY) -c "import sysconfig;print(sysconfig.get_config_var('EXT_SUFFIX'))" 2>/dev/null)
+PYINC   := $(shell $(PY) -c "import sysconfig,numpy;print('-I'+sysconfig.get_paths()['include']+' -I'+numpy.get_include())" 2>/dev/null)
+
+all: ext
+
+ext: vcol/_vcolc$(EXT)
+
+vcol/_vcolc$(EXT): $(SRC) native/vcol9_py.c $(HDR)
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -Wno-cast-function-type $(SAN) -shared -fPIC -fvisibility=default $(PYINC) $(SRC) native/vcol9_py.c -o $@ -ldl -lz -lm -lpthread
 
 vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread
 
 clean:
-	rm -f tests/table_check tests/table_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
+	rm -f tests/table_check tests/table_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
 
-.PHONY: all clean
+.PHONY: all clean ext
 
 # libFuzzer harness (needs clang). Checksums are skipped in this build only, so mutations reach the decoders.
 fuzz9: fuzz/fuzz_vcol9.c $(SRC) $(HDR)

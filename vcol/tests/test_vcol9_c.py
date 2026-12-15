@@ -14,7 +14,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 from vcol import core as vcol9  # noqa: E402
 
-LIB = os.path.join(ROOT, "vcol", "libvcol9.so")
 NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks"]
 
 
@@ -23,11 +22,11 @@ class Pred(ctypes.Structure):
 
 
 def load():
-    if not os.path.exists(LIB) or os.path.getmtime(LIB) < os.path.getmtime(os.path.join(ROOT, "native", "vcol9_read.c")):
-        if shutil.which("gcc") is None:
-            raise unittest.SkipTest("no C compiler")
-        subprocess.run(["make", "-C", ROOT, "vcol/libvcol9.so"], check=True, capture_output=True)
-    lib = ctypes.CDLL(LIB)
+    from vcol import fast
+    try:
+        lib = ctypes.CDLL(fast.ext().__file__)
+    except fast.Unavailable as e:
+        raise unittest.SkipTest(str(e))
     if not lib.v9_have_zstd():
         raise unittest.SkipTest("libzstd cannot be loaded")
     lib.v9_open_path.restype = ctypes.c_void_p

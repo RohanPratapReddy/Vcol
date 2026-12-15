@@ -69,7 +69,7 @@ def rechunk(source, rows=CHUNK):
 def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False):
     """Writes the VCL9 file `path` from `source` (see module doc) with the C writer. Returns a summary dict."""
     if not fast.writer_available():
-        raise LayoutError("writing needs the C library (libvcol9) and libzstd")
+        raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
