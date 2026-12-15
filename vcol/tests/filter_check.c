@@ -26,6 +26,8 @@ int main(int argc, char **argv) {
     int64_t *a = malloc(N * 8), *c = malloc(N * 8), *r = malloc(N * 8);
     double *f = malloc(N * 8);
     int32_t *s = malloc(N * 4);
+    int64_t *q = malloc(N * 8);
+    { int64_t v = -1000; for (uint64_t j = 0; j < N; j++) { v += (int64_t)(rnd() % 3 == 0); q[j] = v; } }     /* sorted, long runs of ties across blocks */
     for (uint64_t i = 0; i < N; i += CH) {
         int64_t va[40], vc[30];
         double vf[40];
@@ -34,10 +36,10 @@ int main(int argc, char **argv) {
         for (uint64_t j = i; j < i + CH && j < N; j++) { a[j] = va[rnd() % 40]; c[j] = vc[rnd() % 30]; f[j] = vf[rnd() % 40]; }
     }
     for (uint64_t j = 0; j < N; j++) { r[j] = (int64_t)(rnd() % 1000000000); s[j] = (int32_t)(rnd() % 40); if (j % 97 == 0) f[j] = -0.0; if (j % 101 == 1) f[j] = 0.0; }
-    V9WCol cols[5] = {{"a", 1, 4, a}, {"c", 1, 4, c}, {"f", 1, 10, f}, {"r", 1, 4, r}, {"s", 1, 3, s}};
+    V9WCol cols[6] = {{"a", 1, 4, a}, {"c", 1, 4, c}, {"f", 1, 10, f}, {"r", 1, 4, r}, {"s", 1, 3, s}, {"q", 1, 4, q}};
     V9WOpts o = {3, 3, -1, V9W_BSS | V9W_DELTA | V9W_BITS, 4};
     uint64_t size = 0;
-    CHECK(v9w_write(path, cols, 5, N, NULL, 0, &o, &size, err, sizeof err) == 0);
+    CHECK(v9w_write(path, cols, 6, N, NULL, 0, &o, &size, err, sizeof err) == 0);
     V9File *fh = v9_open_path(path, 0, err, sizeof err);
     CHECK(fh);
     CHECK(v9_verify(fh, err, sizeof err) == 0);
@@ -59,8 +61,17 @@ int main(int argc, char **argv) {
             probes++;
         }
     }
+    for (int t = 0; t < 60; t++) {                      /* the sorted column: values present, at both ends, and absent */
+        V9Pred p = {5, 0, t == 0 ? q[0] : t == 1 ? q[N - 1] : t == 2 ? -5000 : t == 3 ? q[N - 1] + 1 : q[rnd() % N], 0};
+        uint64_t *rows = NULL, cnt = 0, want = 0;
+        CHECK(v9_fetch(fh, &p, 1, &rows, &cnt, err, sizeof err) == 0);
+        for (uint64_t j = 0; j < N; j++) if (q[j] == p.i) { CHECK(want < cnt && rows[want] == j); want++; }
+        CHECK(want == cnt);
+        free(rows);
+        probes++;
+    }
     v9_close(fh);
-    free(a); free(c); free(r); free(f); free(s);
+    free(a); free(c); free(r); free(f); free(s); free(q);
     printf("filter-ok probes=%d size=%llu\n", probes, (unsigned long long)size);
     return 0;
 }

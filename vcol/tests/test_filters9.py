@@ -125,5 +125,81 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(filter_cols(small), [])         # one block: nothing to exclude
 
 
+def sorted_columns(n=300_000, seed=21):
+    r = np.random.default_rng(seed)
+    f = np.sort(r.integers(0, 4000, n)).astype("f8") / 8.0
+    f[f == 0.0] = -0.0                                  # -0.0 and +0.0 are equal; both are fine in a sorted run
+    return {"i": np.sort(r.integers(-5000, 5000, n)).astype("i8"), "f": f, "u": np.sort(r.integers(0, 60000, n)).astype("u2"),
+            "t": np.sort(np.array([f"s{v:05d}" for v in r.integers(0, 3000, n)])), "r": r.integers(0, 10 ** 9, n).astype("i8")}
+
+
+@unittest.skipUnless(HAVE, "C extension not available")
+class SortedColumnTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory(dir=TMP)
+        cls.cols = sorted_columns()
+        cls.path = cls.dir.name + "/s.vcol"
+        vt.write_table(cls.cols, cls.path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_sorted_columns_are_marked_and_others_are_not(self):
+        got = sorted(e["col"] for e in core.Reader(self.path).optional if e["kind"] == 7)
+        names = list(self.cols)
+        self.assertEqual(got, [names.index(k) for k in ("i", "f", "u", "t")])
+
+    def test_binary_search_over_blocks_gives_the_scan_answer(self):
+        t = vt.Table(self.path)
+        c = self.cols
+        probes = []
+        for k in ("i", "f", "u", "t"):
+            v = c[k]
+            for j in (0, len(v) - 1, len(v) // 2, 12345):
+                probes.append((k, v[j]))
+        probes += [("i", 99999), ("i", -99999), ("f", 12345.5), ("u", 65535), ("t", "zzz"), ("t", "a"), ("f", 0.0), ("f", -0.0)]
+        for k, val in probes:
+            q = {k: (val.item() if hasattr(val, "item") else val)}
+            got = t.fetch(q)
+            want = np.nonzero(c[k] == val)[0].tolist()
+            self.assertEqual(sorted(int(i) for i in (got["rows"] if isinstance(got, dict) else got)), want, (k, val))
+        self.assertTrue(t.verify())
+
+    def test_dataset_reader_agrees(self):
+        ds = eng.Dataset.create(self.dir.name + "/ds")
+        ds.append(self.cols)
+        c = self.cols
+        probes = [{"i": int(c["i"][777])}, {"i": 7777}, {"t": str(c["t"][4321])}, {"u": int(c["u"][-1])}, {"i": int(c["i"][0]), "u": int(c["u"][0])}]
+        want = [np.nonzero(c["i"] == c["i"][777])[0].tolist(), [], np.nonzero(c["t"] == c["t"][4321])[0].tolist(),
+                np.nonzero(c["u"] == c["u"][-1])[0].tolist(), np.nonzero((c["i"] == c["i"][0]) & (c["u"] == c["u"][0]))[0].tolist()]
+        for cache in (0, 64):
+            with ds.reader(workers=2, cache_mb=cache) as rd:
+                self.assertEqual([rd.rows(q).tolist() for q in probes], want)
+
+    def test_warm_up_can_repeat_while_queries_run(self):
+        import threading
+        ds = eng.Dataset.create(self.dir.name + "/ds2")
+        ds.append(self.cols)
+        want = np.nonzero(self.cols["i"] == self.cols["i"][777])[0].tolist()
+        with ds.reader(workers=3, cache_mb=64) as rd:
+            stop, bad = [False], []
+
+            def client():
+                while not stop[0]:
+                    if rd.rows({"i": int(self.cols["i"][777])}).tolist() != want:
+                        bad.append(1)
+            th = [threading.Thread(target=client) for _ in range(4)]
+            for x in th:
+                x.start()
+            for k in range(6):
+                rd.warm(verify=bool(k & 1))
+            stop[0] = True
+            for x in th:
+                x.join()
+        self.assertEqual(bad, [])
+
+
 if __name__ == "__main__":
     unittest.main()

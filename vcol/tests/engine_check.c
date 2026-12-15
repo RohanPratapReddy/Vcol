@@ -192,6 +192,14 @@ int main(int argc, char **argv) {
         CHECK(v9e_verify_state(eng, msg, sizeof msg) == 1);
         v9e_close(eng);
     }
+    {   /* a warm-up repeated while clients query the same engine: the write lock keeps them apart */
+        eng = v9e_open(ds, 4, 64u << 20, 0, err, sizeof err);
+        CHECK(eng);
+        for (long c = 0; c < 8; c++) pthread_create(&th[c], NULL, client, (void *)c);
+        for (int k = 0; k < 6; k++) { V9EWarm w; CHECK(v9e_warm(eng, k & 1, 0.5, NULL, 0, &w, err, sizeof err) == 0); }
+        for (int c = 0; c < 8; c++) pthread_join(th[c], NULL);
+        v9e_close(eng);
+    }
     {   /* queries by name: translation to physical values happens in C */
         eng = v9e_open(ds, 4, 16u << 20, 0, err, sizeof err);
         CHECK(eng);

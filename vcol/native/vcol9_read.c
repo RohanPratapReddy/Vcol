@@ -175,6 +175,7 @@ typedef struct {
     /* block filter (optional ext record of kind 6): fmode 0 none, 1 exact bitmap of the ids of each block, 2 Bloom filter of the keys */
     uint8_t fmode; uint32_t fbits; const uint8_t *fdata;
     uint64_t f_off, f_len; uint32_t f_crc; int f_has;
+    int sorted;                   /* optional record kind 7: the stored values never decrease along the rows (checked by v9_verify) */
     uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
 } Col;
 
@@ -648,6 +649,11 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
             if (bo % 8 || !in_range(bo, bl, dend - hlen)) FAIL("extension blob outside the data region");
             Col *c = &f->cols[ci];
             if (optional) {
+                if (r[4] == 7) {                                /* sorted column: no blob, nothing else set */
+                    if (c->sorted || vi != V9_NO_COL || bl || bo || rd32(r + 8) || rd32(r + 16) || rd32(r + 36) || rd32(r + 40)) FAIL("bad sorted-column record");
+                    c->sorted = 1;
+                    continue;
+                }
                 if (r[4] != 6) continue;                        /* unknown optional kind: skipped */
                 uint32_t pm = rd32(r + 8), bits = rd32(r + 16);
                 if (c->f_has || vi != V9_NO_COL || rd32(r + 40) != bl || (pm >> 16) || (pm & 255) < 1 || (pm & 255) > 2) FAIL("bad block filter record");
@@ -756,6 +762,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (any_long ? (first_aoff != mo || min_arrays != tab_end) : mo != tab_end) FAIL("master has unexplained bytes");
     for (uint32_t i = 0; i < f->nc; i++) {                  /* block filters: shape, then CRC (they are small and read on every equality scan) */
         Col *c = &f->cols[i];
+        if (c->sorted && (!c->has_l0 || c->l0.nb < 2 || !c->zmin)) FAIL("sorted column with fewer than two blocks");
         if (!c->f_has) continue;
         if (!c->has_l0 || c->l0.nb < 2) FAIL("block filter on a column with fewer than two blocks");
         if (c->fmode == 1) { if (!c->isdict || c->dn > 4096 || c->fbits != ((c->dn + 63) & ~(uint64_t)63)) FAIL("bad block filter size"); }
@@ -914,6 +921,32 @@ static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, si
     pl->cand = (uint8_t *)malloc(c->l0.nb ? c->l0.nb : 1);
     if (!pl->cand) { errf(err, errlen, "out of memory"); return -1; }
     uint64_t kept = 0;
+    if (c->sorted && c->zmin) {                         /* the zone maps ascend: the blocks that can hold the value are one run, found by two binary searches */
+        uint32_t nb = c->l0.nb, lo = 0, hi = nb;
+        int fz = use_float_zone && pl->match_float;
+        while (lo < hi) {                               /* first block whose maximum is >= the value */
+            uint32_t mid = lo + (hi - lo) / 2;
+            int lt;
+            if (fz) { double v; memcpy(&v, c->zmax + 8 * (uint64_t)mid, 8); lt = v < pl->td; }
+            else { int64_t v; memcpy(&v, c->zmax + 8 * (uint64_t)mid, 8); lt = v < pl->ti; }
+            if (lt) lo = mid + 1; else hi = mid;
+        }
+        uint32_t first = lo;
+        hi = nb;
+        while (lo < hi) {                               /* first block whose minimum is > the value */
+            uint32_t mid = lo + (hi - lo) / 2;
+            int le;
+            if (fz) { double v; memcpy(&v, c->zmin + 8 * (uint64_t)mid, 8); le = v <= pl->td; }
+            else { int64_t v; memcpy(&v, c->zmin + 8 * (uint64_t)mid, 8); le = v <= pl->ti; }
+            if (le) lo = mid + 1; else hi = mid;
+        }
+        memset(pl->cand, 0, nb);
+        for (uint32_t b = first; b < lo; b++) pl->cand[b] = 1;
+        kept = lo > first ? lo - first : 0;
+        if (!c->isdict) pl->est = kept * c->l0.bv;
+        if (kept == 0) pl->never = 1;
+        return 0;
+    }
     for (uint32_t b = 0; b < c->l0.nb; b++) {
         int keep = 1;
         if (c->zmin) {
@@ -1447,6 +1480,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         uint8_t *dict = NULL;
         if (c->isdict && dict_load(f, x, c, &dict, 1, err, errlen) != 0) { free(is_valid); goto fail; }
         uint64_t isz = c->isz, nblk = c->isconst ? (f->nrows + 8191) / 8192 : c->l0.nb;
+        int have_prev = 0; uint64_t prev_id = 0; double prev_d = 0; int64_t prev_i = 0;
         for (uint64_t b = 0; b < nblk; b++) {
             uint64_t cnt, first;
             if (c->isconst) {
@@ -1475,6 +1509,24 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
                     else seen[v >> 3] |= (uint8_t)(1 << (v & 7));
                 }
                 if (!bad && is_valid[i] && p[0] > 1) bad = "validity values must be 0 or 1";
+            }
+            if (!bad && c->sorted) {                        /* values never decrease; no NaN */
+                for (uint64_t j = 0; j < cnt && !bad; j++) {
+                    int lt;
+                    if (c->isdict) {
+                        const uint8_t *q = x->tmp + j * c->l0.isz;
+                        uint64_t id = c->l0.isz == 1 ? q[0] : c->l0.isz == 2 ? rd16(q) : rd32(q);
+                        lt = have_prev && id < prev_id; prev_id = id;
+                    } else if (c->isf) {
+                        double d = ld_flt(buf + j * isz, c->dtype);
+                        lt = d != d || (have_prev && d < prev_d); prev_d = d;
+                    } else {
+                        int64_t v = ld_int(buf + j * isz, c->dtype);
+                        lt = have_prev && v < prev_i; prev_i = v;
+                    }
+                    have_prev = 1;
+                    if (lt) bad = "column is marked sorted but its values decrease";
+                }
             }
             if (!bad && c->fmode) {                         /* a filter that excludes a value of its block would hide rows */
                 for (uint64_t j = 0; j < cnt; j++) {

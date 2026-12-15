@@ -745,6 +745,7 @@ int v9e_vacuum(const char *dir, uint32_t keep, uint32_t *removed, char *err, siz
 
 /* ================================================================= engine */
 struct V9Engine {
+    pthread_rwlock_t warm_lock;      /* queries hold the read side, v9e_warm the write side */
     char dir[1024];
     Manifest man;
     uint64_t *base;          /* first global row of each segment; base[nseg] = total */
@@ -775,6 +776,7 @@ static V9File *handle(V9Engine *e, uint32_t seg, uint32_t wid, char *err, size_t
 V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint64_t version, char *err, size_t errlen) {
     V9Engine *e = calloc(1, sizeof *e);
     if (!e) { seterr(0, err, errlen, "out of memory"); return NULL; }
+    pthread_rwlock_init(&e->warm_lock, NULL);
     snprintf(e->dir, sizeof e->dir, "%s", dir);
     if (!workers) { long c = sysconf(_SC_NPROCESSORS_ONLN); workers = c < 1 ? 1 : (uint32_t)c; }
     if (workers > 256) workers = 256;
@@ -860,6 +862,7 @@ void v9e_close(V9Engine *e) {
         heap_evict(e->heap, 1);
         free(e->heap);
     }
+    pthread_rwlock_destroy(&e->warm_lock);
     free(e->base);
     free(e->ci); free(e->hidx);
     manifest_free(&e->man);
@@ -974,7 +977,7 @@ static uint32_t inner_threads(const V9Engine *e, uint32_t ntasks) {
     return t ? t : 1;
 }
 
-int v9e_fetch(V9Engine *e, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
+static int fetch_(V9Engine *e, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
     uint32_t ns = e->man.nseg;
     *rows = NULL;
     *count = 0;
@@ -1003,7 +1006,7 @@ int v9e_fetch(V9Engine *e, const V9Pred *preds, uint32_t n, uint64_t **rows, uin
     return rc;
 }
 
-int v9e_fetch_jobs(V9Engine *e, uint32_t nj, const uint32_t *segs, const V9Pred *preds, const uint32_t *npreds, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+static int fetch_jobs_(V9Engine *e, uint32_t nj, const uint32_t *segs, const V9Pred *preds, const uint32_t *npreds, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
     FetchJob *jobs = calloc(nj ? nj : 1, sizeof *jobs);
     if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
     uint32_t o = 0;
@@ -1074,7 +1077,7 @@ static void take_task(void *a, uint32_t wid) {
     free(loc);
 }
 
-int v9e_take(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+static int take_(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen) {
     if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
     uint64_t isz = (uint64_t)v9_col_itemsize(e->meta, col);
     if (out_bytes != n * isz) return seterr(V9E_ERR, err, errlen, "output buffer has the wrong size");
@@ -1122,7 +1125,7 @@ static void col_task(void *a, uint32_t wid) {
     heap_release(e->heap, ent);
 }
 
-int v9e_read_column(V9Engine *e, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+static int read_column_(V9Engine *e, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen) {
     if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
     uint64_t isz = (uint64_t)v9_col_itemsize(e->meta, col);
     if (out_bytes != e->base[e->man.nseg] * isz) return seterr(V9E_ERR, err, errlen, "output buffer has the wrong size");
@@ -1194,7 +1197,7 @@ static void find_task(void *a, uint32_t wid) {
     heap_release(j->e->heap, ent);
 }
 
-int v9e_text_find(V9Engine *e, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen) {
+static int text_find_(V9Engine *e, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen) {
     uint32_t ns = e->man.nseg;
     FindJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
     if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
@@ -1269,7 +1272,7 @@ static void text_copy_task(void *a, uint32_t wid) {
     }
 }
 
-int v9e_take_text(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, uint64_t **offsets, uint8_t **data, uint64_t *data_len, char *err, size_t errlen) {
+static int take_text_(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, uint64_t **offsets, uint8_t **data, uint64_t *data_len, char *err, size_t errlen) {
     *offsets = NULL; *data = NULL; *data_len = 0;
     if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
     uint32_t ns = e->man.nseg;
@@ -1317,7 +1320,7 @@ int v9e_take_text(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, u
 }
 
 /* ---- logical values: scaled doubles and null masks decoded in C ---- */
-int v9e_logical(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, uint8_t *mask, char *err, size_t errlen) {
+static int logical_(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, uint8_t *mask, char *err, size_t errlen) {
     if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
     int kind = v9_col_kind(e->meta, col);
     uint64_t total = rows ? n : e->base[e->man.nseg];
@@ -1328,7 +1331,7 @@ int v9e_logical(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, voi
     int64_t *phys = scaled ? malloc(total * 8 + 8) : NULL;
     if (scaled && !phys) return seterr(V9E_ERR, err, errlen, "out of memory");
     void *dst = scaled ? (void *)phys : out;
-    int rc = rows ? v9e_take(e, col, rows, n, dst, total * isz, err, errlen) : v9e_read_column(e, col, dst, total * isz, err, errlen);
+    int rc = rows ? take_(e, col, rows, n, dst, total * isz, err, errlen) : read_column_(e, col, dst, total * isz, err, errlen);
     if (!rc && scaled) {
         double p = 1.0, *o = out;
         for (int32_t k = v9_col_param(e->meta, col); k > 0; k--) p *= 10.0;
@@ -1337,7 +1340,7 @@ int v9e_logical(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, voi
     free(phys);
     uint32_t vc = v9_col_valid(e->meta, col);
     if (!rc && mask && vc != V9_NO_COL) {
-        rc = rows ? v9e_take(e, vc, rows, n, mask, total, err, errlen) : v9e_read_column(e, vc, mask, total, err, errlen);
+        rc = rows ? take_(e, vc, rows, n, mask, total, err, errlen) : read_column_(e, vc, mask, total, err, errlen);
         if (!rc) for (uint64_t i = 0; i < total; i++) mask[i] = mask[i] == 0;      /* 1 = null, as NumPy masks */
     }
     return rc;
@@ -1505,7 +1508,7 @@ void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_
 
 typedef struct { uint32_t col; const uint8_t *key; uint64_t klen; } QText;
 
-int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+static int query_many_(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
     uint32_t ns = e->man.nseg, tw = 0;
     for (uint32_t q = 0; q < nq; q++) { tw += nw[q]; rows[q] = NULL; counts[q] = 0; }
     V9Pred *base = malloc((2 * (size_t)tw + 1) * sizeof *base);            /* at most a value predicate and a validity predicate per condition */
@@ -1586,7 +1589,7 @@ int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *
             segs[nj] = s; np[nj] = npp - b0; own[nj] = q; nj++;
         }
     }
-    if (!rc && nj) rc = v9e_fetch_jobs(e, nj, segs, pp, np, jr, jc, err, errlen);
+    if (!rc && nj) rc = fetch_jobs_(e, nj, segs, pp, np, jr, jc, err, errlen);
     if (!rc) {
         for (uint32_t j = 0; j < nj; j++) counts[own[j]] += jc[j];
         for (uint32_t q = 0; q < nq && !rc; q++) {
@@ -1656,7 +1659,7 @@ static void warm_col_task(void *a, uint32_t wid) {
     if (!j->rc) heap_release(e->heap, ent);
 }
 
-int v9e_warm(V9Engine *e, int verify, double fraction, const uint32_t *prefer, uint32_t nprefer, V9EWarm *out, char *err, size_t errlen) {
+static int warm_(V9Engine *e, int verify, double fraction, const uint32_t *prefer, uint32_t nprefer, V9EWarm *out, char *err, size_t errlen) {
     V9EWarm w; memset(&w, 0, sizeof w);
     uint32_t ns = e->man.nseg, nw = e->workers;
     int rc = 0;
@@ -1745,4 +1748,68 @@ int v9e_verify_state(V9Engine *e, char *msg, size_t n) {
     int s = __atomic_load_n(&e->vstate, __ATOMIC_ACQUIRE);
     if (s == 2 && msg && n) snprintf(msg, n, "%s", e->verr);
     return s;
+}
+
+/* Queries run under the read side of warm_lock; v9e_warm takes the write side, so a warm-up never overlaps a query on the same engine. */
+int v9e_fetch(V9Engine *e, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = fetch_(e, preds, n, rows, count, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_fetch_jobs(V9Engine *e, uint32_t nj, const uint32_t *segs, const V9Pred *preds, const uint32_t *npreds, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = fetch_jobs_(e, nj, segs, preds, npreds, rows, counts, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_take(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = take_(e, col, rows, n, out, out_bytes, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_read_column(V9Engine *e, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = read_column_(e, col, out, out_bytes, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_text_find(V9Engine *e, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = text_find_(e, col, key, klen, idx, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_take_text(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, uint64_t **offsets, uint8_t **data, uint64_t *data_len, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = take_text_(e, col, rows, n, offsets, data, data_len, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_logical(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, uint8_t *mask, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = logical_(e, col, rows, n, out, out_bytes, mask, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+    pthread_rwlock_rdlock(&e->warm_lock);
+    int rc = query_many_(e, nq, nw, w, rows, counts, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
+}
+
+int v9e_warm(V9Engine *e, int verify, double fraction, const uint32_t *prefer, uint32_t nprefer, V9EWarm *out, char *err, size_t errlen) {
+    pthread_rwlock_wrlock(&e->warm_lock);
+    int rc = warm_(e, verify, fraction, prefer, nprefer, out, err, errlen);
+    pthread_rwlock_unlock(&e->warm_lock);
+    return rc;
 }

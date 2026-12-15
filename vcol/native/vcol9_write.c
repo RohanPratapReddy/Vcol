@@ -50,7 +50,7 @@ typedef union { int64_t i; double d; } Z64;
  * at most FCAP of them (`fn` = FNONE when there are more). Both are temporary: build_filters folds them into one array per column. */
 #define FCAP 819u
 #define FNONE 0xFFFFFFFFu
-typedef struct { uint8_t *buf; uint32_t len, crc; Z64 zmin, zmax; uint8_t *fbm; uint64_t *fk; uint32_t fn; } Blk;
+typedef struct { uint8_t *buf; uint32_t len, crc; Z64 zmin, zmax; uint8_t *fbm; uint64_t *fk; uint32_t fn; uint8_t asc; } Blk;
 
 /* ---------------------------------------------------------------- worker scratch and parallel loop */
 typedef struct {
@@ -323,13 +323,15 @@ static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg,
     memcpy(out->buf, use, ulen);
     out->crc = (uint32_t)crc32(0, use, (uInt)ulen);
     if (w->fmode && block_filter(w, dt, src, cnt, out)) return -1;
+    out->asc = 1;
     if (kind_of(dt) == 'f') {
         double lo = 0, hi = 0;
         int seen = 0;
         for (size_t i = 0; i < cnt; i++) {
             double v;
             if (dt == 9) { float f; memcpy(&f, src + i * 4, 4); v = f; } else memcpy(&v, src + i * 8, 8);
-            if (v != v) continue;
+            if (v != v) { out->asc = 0; continue; }
+            if (seen && v < hi) out->asc = 0;
             if (!seen) { lo = hi = v; seen = 1; } else { if (v < lo) lo = v; if (v > hi) hi = v; }
         }
         if (!seen) { lo = __builtin_inf(); hi = -__builtin_inf(); }
@@ -337,7 +339,7 @@ static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg,
         out->zmax.d = hi;
     } else {
         int64_t lo = w->tmp[0], hi = w->tmp[0];
-        for (size_t i = 1; i < cnt; i++) { if (w->tmp[i] < lo) lo = w->tmp[i]; if (w->tmp[i] > hi) hi = w->tmp[i]; }
+        for (size_t i = 1; i < cnt; i++) { if (w->tmp[i] < w->tmp[i - 1]) out->asc = 0; if (w->tmp[i] < lo) lo = w->tmp[i]; if (w->tmp[i] > hi) hi = w->tmp[i]; }
         out->zmin.i = lo;
         out->zmax.i = hi;
     }
@@ -403,6 +405,7 @@ typedef struct {
     int idw, idt, dzb;
     uint64_t nb, ndb;
     Blk *blk, *dblk;
+    int sorted;                          /* the stored values never decrease from one row to the next (optional record kind 7) */
     int fmode, fbits;                    /* block filter: 0 none, 1 bitmap of ids, 2 Bloom filter of keys; bits per block */
     uint8_t *fbuf;                       /* nb filters of fbits/8 bytes */
     int bad;                             /* unsupported values */
@@ -657,6 +660,18 @@ static int build_filter(PC *p) {
     return 0;
 }
 
+/* sorted: every block ascends inside and the blocks follow each other (an all-NaN block or a NaN breaks it) */
+static void mark_sorted(PC *p) {
+    p->sorted = 0;
+    if (p->mode == 2 || p->nb < 2) return;
+    int fl = p->mode == 0 && p->kind == 'f';
+    for (uint64_t b = 0; b < p->nb; b++) {
+        if (!p->blk[b].asc) return;
+        if (b && (fl ? p->blk[b - 1].zmax.d > p->blk[b].zmin.d : p->blk[b - 1].zmax.i > p->blk[b].zmin.i)) return;
+    }
+    p->sorted = 1;
+}
+
 typedef struct { Ctx *x; Task *t; } EncCtx;
 
 static void encode_task(void *vctx, size_t ti, Worker *w) {
@@ -810,6 +825,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     par_for(nt, threads, zero ? -1 : x.store, encode_task, &ec, &failed);
     LAP("encode");
     if (failed || x.failed) { werr(err, errlen, "encoding failed"); goto done; }
+    for (uint32_t i = 0; i < ncols; i++) mark_sorted(&x.pc[i]);
     for (uint32_t i = 0; i < ncols; i++) if (build_filter(&x.pc[i])) { werr(err, errlen, "out of memory"); goto done; }
     LAP("filters");
 
@@ -942,6 +958,22 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu64(&extrecs, flen);
         bu32(&extrecs, (uint32_t)crc32(0, p->fbuf, (uInt)flen));
         bu32(&extrecs, (uint32_t)flen);
+        bu32(&extrecs, 0);
+        nfilt++;
+    }
+    for (uint32_t i = 0; i < ncols; i++) {              /* sorted columns: optional records of kind 7 without a blob */
+        if (!x.pc[i].sorted) continue;
+        bu32(&extrecs, i);
+        bu8(&extrecs, 7);
+        bu8(&extrecs, 1);
+        bu16(&extrecs, 0);
+        bu32(&extrecs, 0);
+        bu32(&extrecs, 0xFFFFFFFFu);
+        bu32(&extrecs, 0);
+        bu64(&extrecs, 0);
+        bu64(&extrecs, 0);
+        bu32(&extrecs, 0);
+        bu32(&extrecs, 0);
         bu32(&extrecs, 0);
         nfilt++;
     }
