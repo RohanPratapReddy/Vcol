@@ -147,8 +147,11 @@ class Dataset:
         _check(_L().v9e_vacuum(_b(self.path), keep_versions, ctypes.byref(n), err, len(err)), err)
         return n.value
 
-    def reader(self, workers=0, cache_mb=256, version=0):
+    def reader(self, workers=0, cache_mb=256, version=0, warm=True):
         """A snapshot reader (the C type vcol._vcolc.Reader): `workers` C threads (0 = one per CPU), a heap of `cache_mb` MB (0 = no cache).
         rows / rows_many / count / select / select_many / read / stats / clear_cache / close; arguments are parsed and results (NumPy arrays, masked arrays,
-        Arrow large_string arrays or str objects) are built in C."""
-        return fast.ext().Reader(self.path, workers, cache_mb, version)
+        Arrow large_string arrays or str objects) are built in C.
+        warm=True (default): opening is the slow, one-time stage. Every segment's file handles, column types, block tables and zone maps are loaded, every block
+        is checked once (CRC), dictionaries and string tables are decoded, and the decoded columns are loaded into the heap (up to half of it); queries after
+        that read cached or memory-mapped data only. reader.warmed says what was loaded; reader.warm() repeats it; warm=False opens lazily."""
+        return fast.ext().Reader(self.path, workers, cache_mb, version, warm)

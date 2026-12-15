@@ -86,6 +86,20 @@ class ReadPathTests(unittest.TestCase):
             idx = np.flatnonzero(self.cols["small"] == where["small"])
             self.assertEqual(res["seq"], self.cols["seq"][idx].tolist())
 
+    def test_table_warm_up(self):
+        with vt.Table(self.path, warm=True) as t:
+            w = t.warm()
+            self.assertGreater(w["blocks_verified"], 0)
+            for name, v in self.cols.items():
+                self.assertTrue(np.array_equal(t.column(name), v, equal_nan=v.dtype.kind == "f"), name)
+        b = bytearray(open(self.path, "rb").read())
+        b[len(b) // 2] ^= 0x01
+        bad = self.dir.name + "/bad2.vcol"
+        open(bad, "wb").write(b)
+        with self.assertRaises(Exception):
+            vt.Table(bad, warm=True)
+        vt.Table(bad).close()                                          # lazy open does not look at the blocks
+
     def test_corruption_is_found_by_the_first_read(self):
         b = bytearray(open(self.path, "rb").read())
         b[len(b) // 3] ^= 0x10

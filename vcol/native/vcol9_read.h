@@ -78,6 +78,13 @@ int v9_have_zstd(void);
 /* Caps the size of any single decoded column and of a full-table result (default 4 GiB). */
 void v9_set_limit(V9File *f, uint64_t max_column_bytes);
 
+/* Warm-up of one open file: with verify, every block's CRC is checked once (and remembered, so later reads skip it) and the mapping is prefaulted; the
+ * dictionaries of dictionary columns and the string tables of text columns are decoded and cached. 0 or -1 + err. */
+typedef struct { uint64_t blocks, dicts, tables; } V9WarmStats;
+int v9_warm(V9File *f, int verify, V9WarmStats *st, char *err, size_t errlen);
+/* Makes dst (another handle of the same file) use the block-CRC flags of src; src must outlive dst. */
+void v9_share_checks(V9File *dst, const V9File *src);
+
 /* Full verification: every block CRC and decode, padding, dictionaries, extension blobs, permutation. 0 or -1 + err. */
 int v9_verify(V9File *f, char *err, size_t errlen);
 

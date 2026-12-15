@@ -183,6 +183,7 @@ struct V9File {
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
     Ctx ctx;                /* default context used by the single-threaded entry points */
     pthread_mutex_t tmu;    /* guards the string-table caches */
+    int ok_shared;          /* the block-CRC flags belong to another handle of the same file */
 };
 
 static const uint8_t DT_ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
@@ -201,6 +202,7 @@ static void free_streams(Col *c) {
 
 void v9_close(V9File *f) {
     if (!f) return;
+    if (f->ok_shared) for (uint32_t i = 0; i < f->nc; i++) f->cols[i].l0.ok = f->cols[i].d.ok = NULL;
     for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
@@ -345,15 +347,21 @@ static int gather(uint8_t *out, const uint8_t *dict, uint64_t dn, const uint8_t 
     return bad ? -1 : 0;
 }
 
+/* Verifies the CRC of block b once per open file (see Stream.ok). */
+static int blk_check(V9File *f, const Stream *S, uint32_t b, char *err, size_t errlen) {
+    if (SUMS_OFF || (f->flags & V9_SKIP_CRC) || __atomic_load_n(&S->ok[b], __ATOMIC_RELAXED)) return 0;
+    const uint8_t *src = f->buf + S->off + S->starts[b];
+    if (crc32_of(src, S->starts[b + 1] - S->starts[b]) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
+    __atomic_store_n(&S->ok[b], 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
 /* Returns the verified, decompressed payload of block b (points into the file for stored-raw blocks, else into x->scratch). */
 static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uint8_t **pl, uint64_t *cntp, uint64_t *plenp, char *err, size_t errlen) {
     const uint8_t *src = f->buf + S->off + S->starts[b];
     uint64_t slen = S->starts[b + 1] - S->starts[b];
     uint64_t cnt = S->n - (uint64_t)b * S->bv; if (cnt > S->bv) cnt = S->bv;
-    if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && !__atomic_load_n(&S->ok[b], __ATOMIC_RELAXED)) {
-        if (crc32_of(src, slen) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
-        __atomic_store_n(&S->ok[b], 1, __ATOMIC_RELAXED);
-    }
+    if (blk_check(f, S, b, err, errlen) != 0) return -1;
     uint64_t plen = payload_len(S, cnt);
     if (plen > BLOCK + 8) { errf(err, errlen, "block too large"); return -1; }
     if (slen == plen) *pl = src;
@@ -1438,4 +1446,47 @@ V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
     if (!f) { munmap(m, (size_t)st.st_size); return NULL; }
     f->map = m; f->map_len = (uint64_t)st.st_size;
     return f;
+}
+
+/* ------------------------------------------------------------------ warm-up */
+int v9_warm(V9File *f, int verify, V9WarmStats *st, char *err, size_t errlen) {
+    if (verify && f->map) madvise(f->map, f->map_len, MADV_WILLNEED);
+    for (uint32_t i = 0; i < f->nc; i++) {
+        Col *c = &f->cols[i];
+        if (verify) {
+            Stream *ss[2] = {&c->l0, c->isdict ? &c->d : NULL};
+            for (int k = 0; k < 2; k++) {
+                Stream *S = ss[k];
+                if (!S || !S->starts || !S->ok) continue;
+                for (uint32_t b = 0; b < S->nb; b++) { if (blk_check(f, S, b, err, errlen) != 0) return -1; if (st) st->blocks++; }
+            }
+        }
+        if (c->isdict) {
+            const uint8_t *d;
+            if (dict_cached(f, &f->ctx, c, &d, err, errlen) != 0) return -1;
+            if (st) st->dicts++;
+        }
+        if (c->kind == V9_TEXT) {
+            const uint8_t *blob; uint64_t n;
+            if (v9_text_table(f, i, &blob, &n, err, errlen) != 0) return -1;
+            if (st) st->tables++;
+        }
+    }
+    return 0;
+}
+
+void v9_share_checks(V9File *dst, const V9File *src) {
+    if (dst->nc != src->nc || dst->ok_shared) return;          /* different layout, or already sharing */
+    for (uint32_t i = 0; i < dst->nc; i++) {
+        Col *d = &dst->cols[i];
+        const Col *s = &src->cols[i];
+        if (d->l0.nb != s->l0.nb || d->d.nb != s->d.nb) return;
+    }
+    for (uint32_t i = 0; i < dst->nc; i++) {
+        Col *d = &dst->cols[i];
+        const Col *s = &src->cols[i];
+        free(d->l0.ok); free(d->d.ok);
+        d->l0.ok = s->l0.ok; d->d.ok = s->d.ok;
+    }
+    dst->ok_shared = 1;
 }

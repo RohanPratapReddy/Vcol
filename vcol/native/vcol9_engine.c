@@ -733,6 +733,8 @@ struct V9Engine {
     V9File **handles;        /* [seg * workers + worker], opened by the worker that uses it */
     V9File *meta;            /* first segment, read for column metadata only */
     uint32_t ncols;
+    V9ColInfo *ci;           /* metadata of every column, built at open */
+    uint32_t *hidx, hmask;   /* open-addressing hash of the column names: index + 1, 0 = empty */
 };
 
 static V9File *handle(V9Engine *e, uint32_t seg, uint32_t wid, char *err, size_t errlen) {
@@ -765,6 +767,22 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
         e->meta = v9_open_path(p, 0, err, errlen);
         if (!e->meta) goto fail;
         e->ncols = v9_ncols(e->meta);
+        e->ci = calloc((size_t)e->ncols + 1, sizeof *e->ci);
+        uint32_t cap = 8;
+        while (cap < e->ncols * 2 + 2) cap <<= 1;
+        e->hidx = calloc(cap, 4);
+        if (!e->ci || !e->hidx) goto fail;
+        e->hmask = cap - 1;
+        for (uint32_t i = 0; i < e->ncols; i++) {
+            V9ColInfo *o = &e->ci[i];
+            o->index = i; o->valid = v9_col_valid(e->meta, i); o->count = v9_col_count(e->meta, i);
+            o->kind = v9_col_kind(e->meta, i); o->dtype = v9_col_dtype(e->meta, i); o->itemsize = v9_col_itemsize(e->meta, i); o->param = v9_col_param(e->meta, i);
+            uint32_t l;
+            const char *n = v9_col_name(e->meta, i, &l);
+            uint32_t h = (uint32_t)fnv((const uint8_t *)n, l) & e->hmask;
+            while (e->hidx[h]) h = (h + 1) & e->hmask;
+            e->hidx[h] = i + 1;
+        }
     }
     if (cache_bytes) {
         e->heap = calloc(1, sizeof *e->heap);
@@ -817,6 +835,7 @@ void v9e_close(V9Engine *e) {
         free(e->heap);
     }
     free(e->base);
+    free(e->ci); free(e->hidx);
     manifest_free(&e->man);
     free(e);
 }
@@ -1286,13 +1305,12 @@ const char *v9e_col_name(const V9Engine *e, uint32_t i, uint32_t *len) {
 }
 int v9e_col_find(const V9Engine *e, const char *name, uint32_t len, V9ColInfo *o) {
     if (!e->meta) return -1;
-    for (uint32_t i = 0; i < e->ncols; i++) {
-        uint32_t l;
+    uint32_t h = (uint32_t)fnv((const uint8_t *)name, len) & e->hmask;
+    while (e->hidx[h]) {
+        uint32_t i = e->hidx[h] - 1, l;
         const char *n = v9_col_name(e->meta, i, &l);
-        if (l != len || memcmp(n, name, len)) continue;
-        o->index = i; o->valid = v9_col_valid(e->meta, i); o->count = v9_col_count(e->meta, i);
-        o->kind = v9_col_kind(e->meta, i); o->dtype = v9_col_dtype(e->meta, i); o->itemsize = v9_col_itemsize(e->meta, i); o->param = v9_col_param(e->meta, i);
-        return 0;
+        if (l == len && !memcmp(n, name, len)) { *o = e->ci[i]; return 0; }
+        h = (h + 1) & e->hmask;
     }
     return -1;
 }
@@ -1540,5 +1558,96 @@ int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *
     if (rc) for (uint32_t q = 0; q < nq; q++) { free(rows[q]); rows[q] = NULL; counts[q] = 0; }
     free(segs); free(np); free(own); free(pp); free(jr); free(jc); free(found); free(fj);
     free(base); free(tx); free(bo); free(to); free(dead);
+    return rc;
+}
+
+/* ---- warm-up: handles, checks, dictionaries, string tables and (up to half the heap) decoded columns, all loaded once at the start ---- */
+typedef struct { V9Engine *e; uint32_t seg, w; int verify; V9WarmStats st; int rc; char err[256]; } WarmJob;
+
+static void warm_open_task(void *a, uint32_t wid) {
+    (void)wid;
+    WarmJob *j = a;
+    v9_set_thread_limit(1);
+    V9Engine *e = j->e;
+    V9File **slot = &e->handles[(size_t)j->seg * e->workers + j->w];
+    if (!*slot) {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[j->seg].file);
+        *slot = v9_open_path(p, 0, j->err, sizeof j->err);
+        if (!*slot) { j->rc = V9E_ERR; return; }
+    }
+    V9File *f = *slot;
+    if (j->w > 0) {                                           /* the first handle of the segment has checked every block: the others share its flags */
+        V9File *first = e->handles[(size_t)j->seg * e->workers];
+        if (first && j->verify) v9_share_checks(f, first);
+    }
+    if (v9_warm(f, j->w == 0 ? j->verify : 0, &j->st, j->err, sizeof j->err)) { j->rc = V9E_ERR; return; }
+    if (j->w == 0 && e->heap) {                               /* string tables go into the heap, shared by all workers */
+        for (uint32_t col = 0; col < e->ncols && !j->rc; col++) {
+            if (v9_col_kind(f, col) != V9_TEXT) continue;
+            HEntry *ent; uint32_t cnt;
+            j->rc = seg_text(e, j->seg, col, 0, &ent, &cnt, j->err, sizeof j->err);
+            if (!j->rc) heap_release(e->heap, ent);
+        }
+    }
+}
+
+typedef struct { V9Engine *e; uint32_t seg, col; uint64_t bytes; int rc; char err[256]; } WarmCol;
+
+static void warm_col_task(void *a, uint32_t wid) {
+    WarmCol *j = a;
+    v9_set_thread_limit(1);
+    V9Engine *e = j->e;
+    V9File *f = handle(e, j->seg, wid, j->err, sizeof j->err);
+    if (!f) { j->rc = V9E_ERR; return; }
+    uint8_t key[96];
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[j->seg].file);
+    key[kl++] = 1; key[kl++] = 'C';
+    memcpy(key + kl, &j->col, 4); kl += 4;
+    ColCtx c = {f, j->col, j->bytes};
+    HEntry *ent;
+    j->rc = heap_get(e->heap, key, kl, col_load, &c, &ent, j->err, sizeof j->err);
+    if (!j->rc) heap_release(e->heap, ent);
+}
+
+int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t errlen) {
+    V9EWarm w; memset(&w, 0, sizeof w);
+    uint32_t ns = e->man.nseg, nw = e->workers;
+    int rc = 0;
+    for (uint32_t phase = 0; phase < 2 && !rc; phase++) {
+        uint32_t per = phase == 0 ? 1 : nw - 1, n = ns * per;
+        if (!n) continue;
+        WarmJob *jobs = calloc(n, sizeof *jobs);
+        if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+        for (uint32_t s = 0; s < ns; s++)
+            for (uint32_t k = 0; k < per; k++) { WarmJob *j = &jobs[s * per + k]; j->e = e; j->seg = s; j->w = phase == 0 ? 0 : k + 1; j->verify = verify; }
+        pool_run(&e->pool, warm_open_task, jobs, sizeof *jobs, n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (jobs[i].rc && !rc) rc = seterr(jobs[i].rc, err, errlen, "%s", jobs[i].err);
+            w.handles++; w.blocks += jobs[i].st.blocks; w.dicts += jobs[i].st.dicts; w.tables += jobs[i].st.tables;
+        }
+        free(jobs);
+    }
+    if (!rc && data && e->heap && ns) {
+        uint64_t room = e->heap->budget / 2, used = 0;
+        WarmCol *jobs = calloc((size_t)e->ncols * ns + 1, sizeof *jobs);
+        if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+        uint32_t n = 0;
+        for (uint32_t col = 0; col < e->ncols; col++) {
+            if (e->ci[col].kind == V9_PERM) continue;
+            uint64_t need = e->base[ns] * (uint64_t)e->ci[col].itemsize;
+            if (used + need > room) continue;
+            used += need;
+            for (uint32_t s = 0; s < ns; s++) { WarmCol *j = &jobs[n++]; j->e = e; j->seg = s; j->col = col; j->bytes = e->man.segs[s].rows * (uint64_t)e->ci[col].itemsize; }
+            w.cols++;
+        }
+        pool_run(&e->pool, warm_col_task, jobs, sizeof *jobs, n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (jobs[i].rc && !rc) rc = seterr(jobs[i].rc, err, errlen, "%s", jobs[i].err);
+            else if (!jobs[i].rc) w.bytes += jobs[i].bytes;
+        }
+        free(jobs);
+    }
+    if (out) *out = w;
     return rc;
 }

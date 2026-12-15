@@ -48,6 +48,11 @@ void v9e_lock_stats(uint64_t out[2]);                                          /
 /* workers = 0: one per CPU. cache_bytes = 0 disables the heap. version = 0: newest manifest. */
 V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint64_t version, char *err, size_t errlen);
 void v9e_close(V9Engine *e);
+/* Loads everything a query would otherwise load on first use, so later queries find it cached: a handle of every segment for every worker (master tables,
+ * column types, block tables, zone maps), the CRC of every block (verify; later reads skip it), dictionaries, string tables, and with data != 0 the decoded
+ * columns, in schema order, until half of the heap is used. Slow once, then queries touch only cached or mapped memory. */
+typedef struct { uint64_t handles, blocks, dicts, tables, cols, bytes; } V9EWarm;
+int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t errlen);
 uint64_t v9e_version(const V9Engine *e);
 uint64_t v9e_nrows(const V9Engine *e);
 uint32_t v9e_nsegments(const V9Engine *e);

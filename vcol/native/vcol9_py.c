@@ -18,6 +18,7 @@
 
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -591,6 +592,7 @@ typedef struct {
     V9Engine *e;
     PyObject *names, *files, *bounds;
     uint64_t version, nrows;
+    PyObject *warmed;                    /* what the warm-up at open loaded (dict), or None */
 } ReaderObj;
 
 static PyObject *eng_error(int rc, const char *msg) {
@@ -598,13 +600,26 @@ static PyObject *eng_error(int rc, const char *msg) {
     return fail("%s", msg);
 }
 
+static PyObject *warm_dict(const V9EWarm *w, double secs) {
+    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:K,s:K,s:d}", "handles", (unsigned long long)w->handles, "blocks_verified", (unsigned long long)w->blocks, "dictionaries",
+                         (unsigned long long)w->dicts, "string_tables", (unsigned long long)w->tables, "columns_cached", (unsigned long long)w->cols, "bytes_cached",
+                         (unsigned long long)w->bytes, "seconds", secs);
+}
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 static int reader_init(ReaderObj *self, PyObject *args, PyObject *kw) {
-    (void)kw;
+    static char *kws[] = {"path", "workers", "cache_mb", "version", "warm", NULL};
     PyObject *pathobj;
     unsigned workers = 0;
     double cache_mb = 256;
     unsigned long long version = 0;
-    if (!PyArg_ParseTuple(args, "O|IdK", &pathobj, &workers, &cache_mb, &version)) return -1;
+    int warm = 1;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O|IdKp", kws, &pathobj, &workers, &cache_mb, &version, &warm)) return -1;
     PyObject *pb = PyOS_FSPath(pathobj);
     PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
     Py_XDECREF(pb);
@@ -619,6 +634,16 @@ static int reader_init(ReaderObj *self, PyObject *args, PyObject *kw) {
     Py_DECREF(enc);
     if (!e) { eng_error(0, err); return -1; }
     self->e = e;
+    if (warm) {
+        V9EWarm w;
+        int rc;
+        double t0 = now_s();
+        Py_BEGIN_ALLOW_THREADS
+        rc = v9e_warm(e, 1, 1, &w, err, sizeof err);
+        Py_END_ALLOW_THREADS
+        if (rc) { v9e_close(e); self->e = NULL; eng_error(0, err); return -1; }
+        self->warmed = warm_dict(&w, now_s() - t0);
+    }
     self->version = v9e_version(e);
     self->nrows = v9e_nrows(e);
     uint32_t ns = v9e_nsegments(e), nc = v9e_ncols(e);
@@ -652,14 +677,33 @@ static PyObject *reader_close(ReaderObj *self, PyObject *noargs) {
 
 static void reader_dealloc(ReaderObj *self) {
     if (self->e) v9e_close(self->e);
-    Py_XDECREF(self->names); Py_XDECREF(self->files); Py_XDECREF(self->bounds);
+    Py_XDECREF(self->names); Py_XDECREF(self->files); Py_XDECREF(self->bounds); Py_XDECREF(self->warmed);
     Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static int check_open(ReaderObj *r) { if (!r->e) { fail("the reader is closed"); return -1; } return 0; }
+
+static PyObject *reader_warm(ReaderObj *self, PyObject *args, PyObject *kw) {
+    static char *kws[] = {"verify", "data", NULL};
+    int verify = 1, data = 1;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|pp", kws, &verify, &data) || check_open(self)) return NULL;
+    char err[400] = {0};
+    V9EWarm w;
+    int rc;
+    V9Engine *e = self->e;
+    double t0 = now_s();
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9e_warm(e, verify, data, &w, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) return eng_error(0, err);
+    PyObject *d = warm_dict(&w, now_s() - t0);
+    if (d) { Py_XDECREF(self->warmed); Py_INCREF(d); self->warmed = d; }
+    return d;
 }
 
 static PyObject *reader_enter(ReaderObj *self, PyObject *noargs) { (void)noargs; Py_INCREF(self); return (PyObject *)self; }
 static PyObject *reader_exit(ReaderObj *self, PyObject *args) { (void)args; return reader_close(self, NULL); }
 
-static int check_open(ReaderObj *r) { if (!r->e) { fail("the reader is closed"); return -1; } return 0; }
 
 /* ---- conditions */
 typedef struct { V9Where *w; uint32_t *nw; uint32_t nq, total; PyObject *keep; } Conds;
@@ -1042,6 +1086,7 @@ static PyMemberDef reader_members[] = {
     {"names", T_OBJECT_EX, offsetof(ReaderObj, names), READONLY, "column names"},
     {"files", T_OBJECT_EX, offsetof(ReaderObj, files), READONLY, "segment files"},
     {"bounds", T_OBJECT_EX, offsetof(ReaderObj, bounds), READONLY, "first global row of every segment (+ total)"},
+    {"warmed", T_OBJECT, offsetof(ReaderObj, warmed), READONLY, "what the warm-up at open loaded (dict), None when warm=False"},
     {NULL, 0, 0, 0, NULL}};
 
 static PyMethodDef reader_methods[] = {
@@ -1052,6 +1097,7 @@ static PyMethodDef reader_methods[] = {
     {"select_many", (PyCFunction)reader_select_many, METH_VARARGS | METH_KEYWORDS, "select_many([(columns, where), ...], text='object')"},
     {"read", (PyCFunction)reader_read, METH_VARARGS | METH_KEYWORDS, "read(columns=None, text='object'): whole columns"},
     {"stats", (PyCFunction)reader_stats, METH_NOARGS, "cache and worker statistics"},
+    {"warm", (PyCFunction)reader_warm, METH_VARARGS | METH_KEYWORDS, "warm(verify=True, data=True): loads handles, block checks, dictionaries, string tables and columns now; returns what was loaded"},
     {"clear_cache", (PyCFunction)reader_clear_cache, METH_NOARGS, "empties the heap"},
     {"close", (PyCFunction)reader_close, METH_NOARGS, "closes the engine"},
     {"__enter__", (PyCFunction)reader_enter, METH_NOARGS, NULL},
@@ -1808,6 +1854,23 @@ static PyObject *file_verify(FileObj *self, PyObject *noargs) {
     Py_RETURN_TRUE;
 }
 
+static PyObject *file_warm(FileObj *self, PyObject *noargs) {
+    (void)noargs;
+    if (file_open(self)) return NULL;
+    char err[400] = {0};
+    V9WarmStats st = {0, 0, 0};
+    int rc;
+    V9File *f = self->f;
+    double t0 = now_s();
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9_warm(f, 1, &st, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) return fail("%s", err);
+    if (ensure_perm(self)) return NULL;
+    return Py_BuildValue("{s:K,s:K,s:K,s:d}", "blocks_verified", (unsigned long long)st.blocks, "dictionaries", (unsigned long long)st.dicts, "string_tables",
+                         (unsigned long long)st.tables, "seconds", now_s() - t0);
+}
+
 static PyObject *file_prepare_tables(FileObj *self, PyObject *ids) {
     if (file_open(self)) return NULL;
     PyObject *seq = PySequence_Fast(ids, "ids");
@@ -1842,6 +1905,7 @@ static PyMethodDef file_methods[] = {
     {"strings", (PyCFunction)file_strings, METH_O, "(offsets, body, count) of a text column"},
     {"prepare_tables", (PyCFunction)file_prepare_tables, METH_O, "decode and verify several string tables in parallel"},
     {"verify", (PyCFunction)file_verify, METH_NOARGS, "full verification"},
+    {"warm", (PyCFunction)file_warm, METH_NOARGS, "checks every block once, decodes dictionaries and string tables, verifies the permutation: later reads find them cached"},
     {"close", (PyCFunction)file_close, METH_NOARGS, "closes the file"},
     {"__enter__", (PyCFunction)file_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)file_exit, METH_VARARGS, NULL},

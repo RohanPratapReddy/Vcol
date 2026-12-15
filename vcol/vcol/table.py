@@ -213,7 +213,7 @@ def append_table(path, columns, **kw):
 
 
 class Table:
-    def __init__(self, path, crc=True, backend="auto"):
+    def __init__(self, path, crc=True, backend="auto", warm=False):
         """backend: "c" (C reader, parallel decode), "python" (reference reader), "auto" (C when it can be loaded)."""
         self.r = None
         if backend in ("auto", "c"):
@@ -227,6 +227,8 @@ class Table:
             self.r = core.Reader(path, crc=crc)
         try:
             self._init()
+            if warm:
+                self.warm()
         except Exception:
             self.r.close()
             raise
@@ -254,6 +256,11 @@ class Table:
             v = e["valid"]
             if v != core.NO_COL and (r.names[v] != VALID + r.names[ci] or r.parts[v].dtype != np.dtype("u1")):
                 raise LayoutError("bad validity column")
+
+    def warm(self):
+        """The slow first stage: every block is checked once (CRC), dictionaries and string tables are decoded, the row permutation is verified and the file
+        is read into the page cache. Later reads find all of it cached. -> what was loaded (C backend only; the Python reader returns None)."""
+        return self.r.f.warm() if getattr(self.r, "native", False) else None
 
     def close(self):
         self.r.close()

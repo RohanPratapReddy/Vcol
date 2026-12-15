@@ -188,19 +188,51 @@ class ReaderTests(Base):
     def test_cache_hits_and_eviction(self):
         ds = self.fill(3)
         q = [(["id"], {"grp": g % 3}) for g in range(30)]
-        with ds.reader(workers=4, cache_mb=64) as rd:
+        with ds.reader(workers=4, cache_mb=64, warm=False) as rd:
             rd.select_many(q)
             rd.select_many(q)
             st = rd.stats()
         self.assertEqual(st["misses"], 12)                   # 3 distinct predicates x 3 segments, plus the dense id column of each segment, loaded once
         self.assertGreaterEqual(st["hits"] + st["waits"], 81)
-        with ds.reader(workers=2, cache_mb=0.05) as rd:          # a 52 KB heap evicts but stays correct and bounded
+        with ds.reader(workers=2, cache_mb=0.05, warm=False) as rd:          # a 52 KB heap evicts but stays correct and bounded
             for g in range(7):
                 rd.read(["v", "id"])
                 rd.select(["id"], {"grp": g})
             st = rd.stats()
         self.assertLessEqual(st["used_mb"], 0.06)
         self.assertGreater(st["evictions"], 0)
+
+    def test_warm_up_loads_everything_once_and_changes_no_answer(self):
+        ds = self.fill(3)
+        qs = [(["id", "v", "city"], {"grp": g}) for g in range(7)] + [(["id"], {"city": "lima"}), (["id"], {"m": None})]
+        with ds.reader(workers=3, cache_mb=64, warm=False) as cold:
+            self.assertIsNone(cold.warmed)
+            ref = [{k: v.tolist() for k, v in r.items()} for r in cold.select_many(qs)]
+        with ds.reader(workers=3, cache_mb=64) as rd:                  # warm by default
+            w = rd.warmed
+            self.assertEqual(w["handles"], 3 * 3)                      # every segment, every worker
+            self.assertGreater(w["blocks_verified"], 0)
+            self.assertGreater(w["columns_cached"], 0)
+            self.assertGreater(w["bytes_cached"], 0)
+            before = rd.stats()
+            got = [{k: v.tolist() for k, v in r.items()} for r in rd.select_many(qs)]
+            after = rd.stats()
+            self.assertEqual(got, ref)
+            self.assertEqual(rd.read(["id", "v"])["id"].tolist(), np.concatenate([batch(k)["id"] for k in range(3)]).tolist())
+            self.assertGreater(rd.stats()["hits"], after["hits"])      # columns come from the heap
+            again = rd.warm()                                          # a second warm-up finds everything loaded
+            self.assertEqual(again["handles"], 9)
+            self.assertEqual(rd.stats()["misses"], after["misses"])
+
+    def test_warm_up_finds_corruption_at_open_and_lazy_open_does_not(self):
+        ds = self.fill(2)
+        seg = os.path.join(ds.path, [f for f in sorted(os.listdir(ds.path)) if f.endswith(".vcol")][0])
+        b = bytearray(open(seg, "rb").read())
+        b[len(b) // 2] ^= 0x40
+        open(seg, "wb").write(b)
+        with self.assertRaises(Exception):
+            ds.reader(workers=2, cache_mb=8)
+        ds.reader(workers=2, cache_mb=8, warm=False).close()
 
     def test_many_client_threads_share_one_reader(self):
         ds = self.fill()
