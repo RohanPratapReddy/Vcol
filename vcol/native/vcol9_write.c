@@ -746,12 +746,64 @@ int v9w_available(void) { return v9z_have_compress(); }
 
 typedef struct { uint8_t *buf; int64_t len; } EBlob;
 typedef struct { const V9WExt *ext; EBlob *eb; int level, threads; } EBCtx;
+#define K_TEXT_ 1
+/* Text tables of 8 MiB or more are written as independent frames of 4 MiB of content each (concatenated frames are one valid zstd stream, so every
+ * reader still decodes them with one call); the reader decodes the frames on several threads. */
+#define TFRAME (4u << 20)
+typedef struct { const uint8_t *src; size_t nf, next, n; int level; uint8_t **out; int64_t *len; int bad; pthread_mutex_t mu; } FJob;
+static void *frame_worker(void *a) {
+    FJob *J = a;
+    void *cc = v9z_cctx_new();
+    for (;;) {
+        pthread_mutex_lock(&J->mu);
+        size_t i = J->next++;
+        pthread_mutex_unlock(&J->mu);
+        if (i >= J->nf) break;
+        size_t off = i * (size_t)TFRAME, n = J->n - off < TFRAME ? J->n - off : TFRAME;
+        size_t cap = v9z_bound(n);
+        J->out[i] = malloc(cap);
+        int64_t r = (J->out[i] && cc) ? v9z_compress(cc, J->out[i], cap, J->src + off, n, J->level) : -1;
+        if (r < 0) { pthread_mutex_lock(&J->mu); J->bad = 1; pthread_mutex_unlock(&J->mu); }
+        J->len[i] = r;
+    }
+    if (cc) v9z_cctx_free(cc);
+    return NULL;
+}
+static int64_t compress_frames(uint8_t **dst, const uint8_t *src, size_t n, int level, int threads) {
+    size_t nf = (n + TFRAME - 1) / TFRAME;
+    uint8_t **outs = calloc(nf, sizeof *outs);
+    int64_t *lens = calloc(nf, sizeof *lens);
+    int64_t total = -1;
+    if (outs && lens) {
+        FJob J = {src, nf, 0, n, level, outs, lens, 0, PTHREAD_MUTEX_INITIALIZER};
+        pthread_t th[16];
+        int nt = threads < 1 ? 1 : threads > 16 ? 16 : threads, started = 0;
+        if ((size_t)nt > nf) nt = (int)nf;
+        for (int t = 1; t < nt; t++) if (pthread_create(&th[started], NULL, frame_worker, &J) == 0) started++;
+        frame_worker(&J);
+        for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+        if (!J.bad) {
+            total = 0;
+            for (size_t i = 0; i < nf; i++) total += lens[i];
+            *dst = malloc((size_t)total + 1);
+            if (!*dst) total = -1;
+            else { size_t o = 0; for (size_t i = 0; i < nf; i++) { memcpy(*dst + o, outs[i], (size_t)lens[i]); o += (size_t)lens[i]; } }
+        }
+    }
+    if (outs) for (size_t i = 0; i < nf; i++) free(outs[i]);
+    free(outs); free(lens);
+    return total;
+}
 static void blob_task(void *vctx, size_t e, Worker *w) {
     (void)w;
     EBCtx *c = vctx;
     const V9WExt *E = &c->ext[e];
     c->eb[e].len = -1;
     if (!E->compress || !E->blob_len) return;
+    if (E->kind == K_TEXT_ && E->blob_len >= 2ull * TFRAME) {
+        c->eb[e].len = compress_frames(&c->eb[e].buf, E->blob, (size_t)E->blob_len, c->level, c->threads);
+        return;
+    }
     size_t need = v9z_bound((size_t)E->blob_len);
     c->eb[e].buf = malloc(need);
     if (!c->eb[e].buf) return;
@@ -1183,7 +1235,6 @@ done:
 
 #define TEXT_LIMIT (1u << 23)
 #define K_PLAIN_ 0
-#define K_TEXT_ 1
 #define K_DATETIME_ 2
 #define K_SCALED_ 3
 #define K_BOOL_ 4

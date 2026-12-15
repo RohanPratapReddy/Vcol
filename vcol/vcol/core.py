@@ -565,7 +565,16 @@ class Reader:
             raise LayoutError("extension blob CRC mismatch")
         if rec["len"] == rec["raw"]:
             return b
-        out = _D.decompress(b, max_output_size=rec["raw"])
+        parts, rest, left = [], b, rec["raw"]          # a table may be several zstd frames back to back (SPEC section 6)
+        while rest:
+            o = _D.decompressobj()
+            part = o.decompress(rest)
+            parts.append(part)
+            left -= len(part)
+            rest = o.unused_data
+            if left < 0 or (not part and rest):
+                raise LayoutError("extension blob size mismatch")
+        out = b"".join(parts)
         if len(out) != rec["raw"]:
             raise LayoutError("extension blob size mismatch")
         return out

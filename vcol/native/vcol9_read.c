@@ -114,6 +114,8 @@ static struct {
     size_t (*ccomp)(void *, void *, size_t, const void *, size_t, int);
     size_t (*setp)(void *, int, int);
     size_t (*comp2)(void *, void *, size_t, const void *, size_t);
+    size_t (*frame_size)(const void *, size_t);                    /* ZSTD_findFrameCompressedSize */
+    unsigned long long (*content_size)(const void *, size_t);     /* ZSTD_getFrameContentSize */
 } Z;
 static pthread_once_t zstd_once = PTHREAD_ONCE_INIT;
 static void zstd_init(void) {
@@ -136,6 +138,8 @@ static void zstd_init(void) {
             *(void **)&Z.ccomp = dlsym(Z.h ? Z.h : NULL, "ZSTD_compressCCtx");
             *(void **)&Z.setp = dlsym(Z.h ? Z.h : NULL, "ZSTD_CCtx_setParameter");      /* optional: multithreaded compression of big blobs */
             *(void **)&Z.comp2 = dlsym(Z.h ? Z.h : NULL, "ZSTD_compress2");
+            *(void **)&Z.frame_size = dlsym(Z.h ? Z.h : NULL, "ZSTD_findFrameCompressedSize");      /* optional: parallel decoding of a table written as several frames */
+            *(void **)&Z.content_size = dlsym(Z.h ? Z.h : NULL, "ZSTD_getFrameContentSize");
         }
     }
 }
@@ -255,6 +259,51 @@ int32_t v9_col_param(const V9File *f, uint32_t i) { return f->cols[i].param; }
 uint32_t v9_col_valid(const V9File *f, uint32_t i) { return f->cols[i].valid; }
 uint32_t v9_col_count(const V9File *f, uint32_t i) { return f->cols[i].count; }
 
+/* A string table may be stored as several independent zstd frames back to back (the writer does that for tables of 8 MiB or more, 4 MiB of content per
+ * frame). One ZSTD_decompress call decodes them in order; this decodes the frames on up to 8 threads when every frame declares its size. */
+typedef struct { uint8_t *dst; const uint8_t *src; size_t dlen, slen; } ZFrame;
+typedef struct { ZFrame *fr; size_t n, next, bad; pthread_mutex_t mu; } ZJob;
+static void *zframe_worker(void *a) {
+    ZJob *J = a;
+    for (;;) {
+        pthread_mutex_lock(&J->mu);
+        size_t i = J->next++;
+        pthread_mutex_unlock(&J->mu);
+        if (i >= J->n) return NULL;
+        size_t got = Z.dec(J->fr[i].dst, J->fr[i].dlen, J->fr[i].src, J->fr[i].slen);
+        if (Z.is_err(got) || got != J->fr[i].dlen) { pthread_mutex_lock(&J->mu); J->bad = 1; pthread_mutex_unlock(&J->mu); }
+    }
+}
+static int zdec_table(uint8_t *dst, size_t rawlen, const uint8_t *src, size_t blen) {
+    if (rawlen >= (8u << 20) && Z.frame_size && Z.content_size) {
+        size_t nf = 0, cap = 16, pos = 0, tot = 0;
+        ZFrame *fr = (ZFrame *)malloc(cap * sizeof *fr);
+        int ok = fr != NULL;
+        while (ok && pos < blen) {
+            size_t fs = Z.frame_size(src + pos, blen - pos);
+            unsigned long long cs = Z.content_size(src + pos, fs);
+            if (Z.is_err(fs) || fs == 0 || cs >= (unsigned long long)-2 || tot + cs > rawlen) { ok = 0; break; }
+            if (nf == cap) { ZFrame *g = (ZFrame *)realloc(fr, cap * 2 * sizeof *fr); if (!g) { ok = 0; break; } fr = g; cap *= 2; }
+            fr[nf].dst = dst + tot; fr[nf].src = src + pos; fr[nf].dlen = (size_t)cs; fr[nf].slen = fs;
+            nf++; tot += (size_t)cs; pos += fs;
+        }
+        if (ok && nf > 1 && tot == rawlen) {
+            ZJob J = {fr, nf, 0, 0, PTHREAD_MUTEX_INITIALIZER};
+            pthread_t th[8];
+            size_t nt = nf < 8 ? nf : 8, started = 0;
+            for (size_t t = 1; t < nt; t++) if (pthread_create(&th[started], NULL, zframe_worker, &J) == 0) started++;
+            zframe_worker(&J);
+            for (size_t t = 0; t < started; t++) pthread_join(th[t], NULL);
+            int bad = (int)J.bad;
+            free(fr);
+            return bad ? -1 : 0;
+        }
+        free(fr);
+    }
+    size_t got = Z.dec(dst, rawlen, src, blen);
+    return (Z.is_err(got) || got != rawlen) ? -1 : 0;
+}
+
 int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
     *out = NULL; *len = 0;
     if (col >= f->nc || !f->cols[col].has_ext || f->cols[col].kind != V9_TEXT) { errf(err, errlen, "column has no extension blob"); return -1; }
@@ -267,8 +316,7 @@ int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err
     if (c->b_len == c->raw_len) memcpy(raw, src, (size_t)c->raw_len);
     else {
         if (zstd_load(err, errlen) != 0) { free(raw); return -1; }
-        size_t got = Z.dec(raw, (size_t)c->raw_len, src, (size_t)c->b_len);
-        if (Z.is_err(got) || got != c->raw_len) { errf(err, errlen, "corrupt string table"); free(raw); return -1; }
+        if (zdec_table(raw, (size_t)c->raw_len, src, (size_t)c->b_len) != 0) { errf(err, errlen, "corrupt string table"); free(raw); return -1; }
     }
     *out = raw; *len = c->raw_len;
     return 0;
@@ -1661,8 +1709,7 @@ static int verify_text(V9File *f, uint32_t ci, char *err, size_t errlen) {
         if (zstd_load(err, errlen) != 0) goto fail;
         raw = (uint8_t *)malloc((size_t)c->raw_len);
         if (!raw) FAIL("out of memory");
-        size_t got = Z.dec(raw, (size_t)c->raw_len, src, (size_t)c->b_len);
-        if (Z.is_err(got) || got != c->raw_len) FAIL("corrupt string table");
+        if (zdec_table(raw, (size_t)c->raw_len, src, (size_t)c->b_len) != 0) FAIL("corrupt string table");
     }
     if (!raw) FAIL("out of memory");
     if (text_check(raw, c->raw_len, c->count, err, errlen) != 0) goto fail;
