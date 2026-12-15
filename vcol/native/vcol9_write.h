@@ -16,8 +16,9 @@ extern "C" {
 typedef struct {
     const char *name;
     uint32_t name_len;
-    int dtype;               /* 1..10, SPEC.md section 3 */
+    int dtype;               /* 1..11, SPEC.md section 3 (11 = binary16, format revision 2) */
     const void *data;        /* nrows little-endian values */
+    int scale1;              /* 0: an ordinary column; n > 0: a decimal64 column (dtype 4, revision 2) with n - 1 decimal places */
 } V9WCol;
 
 typedef struct {
@@ -55,7 +56,7 @@ typedef struct {
     const char *name;
     uint32_t name_len;
     int kind;                /* V9T_* */
-    int dtype;               /* V9T_NUM: SPEC.md section 3 code 1..10 */
+    int dtype;               /* V9T_NUM: SPEC.md section 3 code 1..11 */
     int unit;                /* V9T_DATETIME: index into Y M W D h m s ms us ns */
     const void *data;        /* V9T_NUM / V9T_BOOL (one byte per value) / V9T_DATETIME (int64 ticks, NaT = INT64_MIN) / V9T_TEXT_UCS4 (uint32 code points) */
     const uint8_t *valid;    /* nrows bytes, 0 = null; NULL = no nulls (ignored for datetimes: NaT is their null) */
@@ -63,6 +64,7 @@ typedef struct {
     const int64_t *offsets;  /* V9T_TEXT_ARROW: nrows + 1 offsets into text */
     const uint8_t *text;     /* V9T_TEXT_ARROW: UTF-8 bytes */
     uint32_t width;          /* V9T_TEXT_UCS4: code points per item (fixed width, padded with zeros) */
+    int scale1;              /* V9T_NUM with dtype 4: 0 = integers, n > 0 = decimal64 with n - 1 decimal places */
 } V9TCol;
 
 typedef struct {

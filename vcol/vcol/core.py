@@ -22,7 +22,9 @@ MAGIC = bytes.fromhex("56434C39")
 END_MAGIC = b"FLCVFCLV"
 FOOT = 72
 BLOCK = 65536
-DT_CODES = {"i1": 1, "i2": 2, "i4": 3, "i8": 4, "u1": 5, "u2": 6, "u4": 7, "u8": 8, "f4": 9, "f8": 10}
+DT_CODES = {"i1": 1, "i2": 2, "i4": 3, "i8": 4, "u1": 5, "u2": 6, "u4": 7, "u8": 8, "f4": 9, "f8": 10, "f2": 11}   # 11 and the decimal code 12 are format revision 2
+K_DECIMAL = 100          # in memory only: a decimal64 column (dtype code 12 in the column table, i8 in the master table); `param` is the scale
+MAX_DECIMAL_SCALE = 18
 CODE_DT = {v: np.dtype(k) for k, v in DT_CODES.items()}
 SHORT = struct.Struct("<BBBBIIIIIIIIBB2x")      # flags dtype itemw sizew s_off s_len d_off d_len d_n s_crc d_crc hist_off dict_enc  (44 B -> pad)
 SHORT_SZ = 40
@@ -63,6 +65,68 @@ class Range:
 
     def __repr__(self):
         return "Range(lo=%r, hi=%r, lo_open=%r, hi_open=%r)" % (self.lo, self.hi, self.lo_open, self.hi_open)
+
+
+class DecimalColumn(np.ndarray):
+    """int64 unscaled values of a decimal column with `_vcol_scale` decimal places (what the writer receives for decimal.Decimal values)."""
+    _vcol_scale = 0
+
+
+def decimal_column(values, scale=None):
+    """decimal.Decimal values (None = null) -> DecimalColumn, or a masked array of one when there are nulls. The number of decimal places is the largest
+    one any value needs (0 to 18), or `scale` when that is given (it must be at least what the values need); a value that does not fit int64 once scaled
+    raises LayoutError. A masked array's masked entries are nulls. Returns None when `values` holds no Decimal."""
+    import decimal
+    if isinstance(values, np.ma.MaskedArray):
+        vals = [None if m else x for x, m in zip(np.ma.getdata(values).tolist(), np.ma.getmaskarray(values))]
+    else:
+        vals = list(values)
+    ds = [v for v in vals if v is not None]
+    if not ds or not all(isinstance(v, (decimal.Decimal, int)) and not isinstance(v, bool) for v in ds) or not any(isinstance(v, decimal.Decimal) for v in ds):
+        return None
+    need = 0
+    for v in ds:
+        if isinstance(v, decimal.Decimal):
+            if not v.is_finite():
+                raise LayoutError("decimal columns hold finite values only")
+            need = max(need, -v.as_tuple().exponent)
+    if scale is not None and need > scale:
+        raise LayoutError(f"a value needs {need} decimal places but the column has {scale}")
+    scale = need if scale is None else scale
+    if scale > MAX_DECIMAL_SCALE:
+        raise LayoutError(f"a decimal column holds at most {MAX_DECIMAL_SCALE} decimal places (a value needs {scale})")
+    out, mask = np.zeros(len(vals), dtype=np.int64), np.zeros(len(vals), dtype=bool)
+    for i, v in enumerate(vals):
+        if v is None:
+            mask[i] = True
+            continue
+        n = int(decimal.Decimal(v).scaleb(scale))
+        if not -2**63 <= n < 2**63:
+            raise LayoutError("a decimal value does not fit eight bytes at its scale")
+        out[i] = n
+    arr = out.view(DecimalColumn)
+    arr._vcol_scale = scale
+    if mask.any():
+        m = np.ma.MaskedArray(arr, mask=mask)
+        m._vcol_scale = scale
+        return m
+    return arr
+
+
+def decimal_places(values):
+    """Largest number of decimal places any decimal.Decimal in `values` needs (None entries and masked entries are skipped), or None when there is no Decimal."""
+    import decimal
+    if isinstance(values, np.ma.MaskedArray):
+        values = np.ma.getdata(values)[~np.ma.getmaskarray(values)]
+    best = None
+    for v in values:
+        if isinstance(v, decimal.Decimal):
+            if not v.is_finite():
+                raise LayoutError("decimal columns hold finite values only")
+            best = max(best or 0, -v.as_tuple().exponent)
+        elif v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            return None if best is None else best
+    return best
 
 
 class LayoutError(Exception):
@@ -369,7 +433,7 @@ class Reader:
             raise LayoutError("bad footer")
         if zlib.crc32(foot[:60]) != struct.unpack_from("<I", foot, 60)[0]:
             raise LayoutError("footer CRC mismatch")
-        _fv, _r, fsize, hlen, dstart, dend, moff, mlen = struct.unpack_from("<HHQQQQQQ", foot, 4)
+        fver, _r, fsize, hlen, dstart, dend, moff, mlen = struct.unpack_from("<HHQQQQQQ", foot, 4)
         mcrc = struct.unpack_from("<I", foot, 56)[0]
         if fsize != size:
             raise LayoutError("file size mismatch (truncated or extended)")
@@ -380,7 +444,9 @@ class Reader:
             raise LayoutError("master lookup CRC mismatch")
         if mm[:4] != MAGIC:
             raise LayoutError("bad magic")
-        if bytes(mm[4:8]) != bytes([0, 0x10, 0, 0]):
+        if fver not in (1, 2) or _r:
+            raise LayoutError("unsupported footer version")
+        if bytes(mm[4:8]) != bytes([0, 0x10 if fver == 1 else 0x20, 0, 0]):
             raise LayoutError("unsupported header flags")
         f2, hl2 = struct.unpack_from("<QQ", mm, 8)
         if f2 != size or hl2 != hlen:
@@ -408,12 +474,17 @@ class Reader:
         if any(self.mv[qm + 32:hlen]):
             raise LayoutError("non-zero header padding")
         nlw, cw = 1 << ((col_flag >> 2) & 3), 1 << (part_flag & 3)
-        self.names, self.idx, off, dts = [], {}, 0, []
+        self.names, self.idx, off, dts, dec = [], {}, 0, [], {}
         for i in range(ncols):
             ln = int.from_bytes(coltab[off:off + nlw], "little")
-            if ln == 0 or coltab[off + nlw + 1] != 0:
+            dt_, fl_c = coltab[off + nlw], coltab[off + nlw + 1]
+            if dt_ == 12 and fver == 2 and fl_c <= MAX_DECIMAL_SCALE:
+                dec[i] = fl_c
+            elif ln == 0 or fl_c != 0 or dt_ == 0 or dt_ > (11 if fver == 2 else 10):
                 raise LayoutError("bad column entry")
-            dts.append(coltab[off + nlw])
+            if ln == 0:
+                raise LayoutError("bad column entry")
+            dts.append(4 if dt_ == 12 else dt_)             # a decimal column is read as i8 (the master table says 4)
             name = coltab[off + nlw + 2:off + nlw + 2 + ln].decode()
             if name in self.idx:
                 raise LayoutError("duplicate column name")
@@ -445,6 +516,14 @@ class Reader:
                     self.optional.append(dict(col=ci, kind=kind, off=boff, len=blen, crc=bcrc))
                     continue
                 self.ext[ci] = dict(kind=kind, flags=fl_, param=param, valid=vidx, count=cnt_, off=boff, len=blen, crc=bcrc, raw=raw_len)
+        for ci, sc in dec.items():                     # decimal columns (revision 2): the scale is in the column table
+            e = self.ext.get(ci)
+            if e is None:
+                self.ext[ci] = dict(kind=K_DECIMAL, flags=0, param=sc, valid=NO_COL, count=0, off=0, len=0, crc=0, raw=0)
+            elif e["kind"] == 0:
+                e["kind"], e["param"] = K_DECIMAL, sc
+            else:
+                raise LayoutError("bad decimal column")
         tab_end = ext_off or len(master)
         self.parts, off, poff = [], 16, 0
         any_long, first_aoff, amax = False, 0, 0

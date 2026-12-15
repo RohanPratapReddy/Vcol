@@ -18,7 +18,7 @@ Status: current. VCL9 is the only format; the earlier VCL7/VCL8 formats were rem
 | Off | Size | Field |
 |---|---|---|
 | 0 | 4 | `VCLF` |
-| 4 | 2 | footer version (1) |
+| 4 | 2 | footer version (1, or 2 when the file uses a revision-2 feature, section 14) |
 | 6 | 2 | reserved (0) |
 | 8 | 8 | file size |
 | 16 | 8 | `hdr_len` |
@@ -37,7 +37,7 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 | Off | Size | Field |
 |---|---|---|
 | 0 | 4 | `VCL9` (56 43 4C 39) |
-| 4 | 4 | flags: bytes `00 10 00 00` exactly; any other value is rejected |
+| 4 | 4 | flags: bytes `00 10 00 00` exactly for footer version 1, `00 20 00 00` exactly for footer version 2; any other value is rejected |
 | 8 | 8 | file size (must equal footer) |
 | 16 | 8 | `hdr_len` (must equal footer) |
 | 24 | 32 | SHA-256 of header bytes `56..hdr_len` |
@@ -54,9 +54,9 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 | .. | 32 | SHA-256 of the master table |
 | .. | .. | zero padding up to `hdr_len` |
 
-Column entry: `name_len` (`1<<nlw` bytes), `dtype` (1), `flags` (1, must be 0), name (UTF-8, not empty, unique). The entries must fill `csz` exactly.
+Column entry: `name_len` (`1<<nlw` bytes), `dtype` (1), `flags` (1: must be 0, except for dtype 12 where it is the number of decimal places, section 14), name (UTF-8, not empty, unique). The entries must fill `csz` exactly.
 
-dtype codes: 1 i1, 2 i2, 3 i4, 4 i8, 5 u1, 6 u2, 7 u4, 8 u8 (values below 2^63), 9 f4, 10 f8.
+dtype codes: 1 i1, 2 i2, 3 i4, 4 i8, 5 u1, 6 u2, 7 u4, 8 u8 (values below 2^63), 9 f4, 10 f8; with footer version 2 also 11 f2 (IEEE 754 binary16) and 12 decimal64 (section 14).
 
 Partition entry (one per column, in column order): `n_cols` (`1<<cw` bytes, must be 1), `col_index` (`1<<cw`, must equal the entry's position), `kind` (1, must be 0), `enc` (1), `codec` (1, 255), `block_flag` (1; 16 when the column has more than one block, else 0), `item_width` (1), `levels` (1, must be 1), `level_width` (1, 0), `values_per_block` (u32).
 
@@ -104,6 +104,8 @@ Readers verify that the summed block sizes equal the stream length, block counts
 **Value counts (kind 8, optional, `flags` = 1).** One record per dictionary column (not constant ones) that has a dictionary written by the writer's analysis: the number of rows that hold each dictionary value, in dictionary order. `param` = bytes per count (4, or 8 when the table has 2^32 rows or more), `count` = dictionary entries, `valid_index` `0xFFFFFFFF`, `blob_len` = `count * param` (raw, `raw_len == blob_len`, CRC-32 in `blob_crc`), little-endian. The counts add up to the row count; a reader rejects a file where they do not. They count stored values: for a nullable column the null slots hold forward-filled values, so a reader may answer a count from them only when the condition does not involve a validity column. They give the exact number of rows for an equality, and for a range the sum over its ids, without reading a block (`v9_count`, `Table.count`).
 
 **Clustering key (kind 9, optional, `flags` = 1).** On the row-permutation column (kind 5) of a clustered file: the blob is the UTF-8 name of the column the rows were sorted by (1 to 65535 bytes, raw, CRC-32 in `blob_crc`, `count` 0, `param` 0). It names a column that exists. It changes no value; it lets append and compact rewrite the file with the same clustering.
+
+**Upper-level zone maps (kind 10, optional, `flags` = 1).** A second level of chunking: one record for a column that has zone maps (not a constant column) and 256 or more blocks. `param` = blocks per group (the writer uses 64), `count` = groups = `ceil(blocks / param)`, `valid_index` `0xFFFFFFFF`, blob = the minimum of every group's block minimums, then the maximum of every group's block maximums (`count` 8-byte values each, int64, or doubles where the zone maps are doubles), raw, CRC-32 in `blob_crc`, `blob_len = 16 * count`. A reader checks that each value is exactly the extreme of its group's block zone maps and rejects the file otherwise (a forged bound would hide blocks); a reader that does not know the kind ignores it. A scan compares the group's bounds first and skips all its blocks at once when they exclude the value or range.
 
 String blob (stored raw when `blob_len == raw_len`, else zstd): `count+1` u32 offsets starting at 0 and ending at the byte length, then UTF-8 bytes. Strings are sorted by their UTF-8 bytes and unique. Nulls: `valid_index` names a u1 column called `\0valid:<name>`; 1 = value present. Null slots in the data column hold an arbitrary value (writers forward-fill). Column names starting with `\0` are reserved for hidden columns.
 
@@ -186,11 +188,21 @@ These were designed in the earlier layout notes. Their fields are fixed (rejecte
 | Range predicates | | **done** in the readers and engine (section 8), not a format feature |
 | Clustering key | | **done**: optional record kind 9; append and compact keep the clustering |
 | Transform table and virtual or hidden sub-columns | header transform table size is 0 | not built: needs a definition of what a transform is (derived columns evaluated at read: date parts, case folding, ...) and a writer that chooses them |
-| Multi-level chunking (upper levels) | partition `levels` must be 1 | not built: blocks are the only level; the zone maps, filters and the sorted marker prune at block level, and datasets prune at segment level |
+| Multi-level chunking (upper levels) | partition `levels` must be 1 | **done as an optional record** (kind 10, section 6): zone maps of groups of 64 blocks. The partition table's `levels` field stays 1: no new block level is stored, only a second level of bounds over the existing blocks |
 | Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 | not built: would make an AND of several equalities one id compare; needs a writer decision on which columns to merge |
-| Decimal dtype, 2-byte dtype codes, 16-bit floats | dtype codes stop at f8 (10) | not built. Decimals with up to 6 digits are exact through the scaled-float kind; 2-byte codes are not needed while there are 10 types |
+| Decimal dtype, 16-bit floats | dtype codes stop at f8 (10) | **done** in revision 2 (section 14): dtype 11 f2, dtype 12 decimal64. 2-byte dtype codes are not needed (12 types) |
 | Implicit column and partition indexes | indexes are always written | rejected: it would save about 8 bytes per column and make the tables harder to validate |
 | In-place append, row-group container | append is a rewrite (section 12) | not built: it needs a new container (several groups, each with its own table of contents, and a chained footer) and therefore a new format version. A *dataset* (a directory of segment files, section 12) appends without rewriting anything |
 | Row clustering of streamed data | clustering needs a global sort | not built: only tables held in memory (or spilled by the C writer) can be clustered |
 
 Optional records (section 6) need no new version: a reader that does not know a kind skips it, and ignoring one never changes an answer.
+
+## 14. Format revision 2
+
+A file whose footer version is 2 may use the features below; a footer version 1 file may not (a reader rejects it). The writer stamps version 2 only when a column needs it, so a file without these features is byte for byte what version 1 produces and stays readable by version 1 readers. A version 1 reader rejects a version 2 file at the footer ("unsupported footer version"); it never misreads one.
+
+- **Header flags** are `00 20 00 00` instead of `00 10 00 00` for footer version 2.
+- **dtype 11, f2**: IEEE 754 binary16, two bytes, little endian. It is a float type like f4 and f8: zone maps hold doubles, `-0.0` and NaN keep a column out of a dictionary, a dictionary of f2 holds neither NaN nor `-0.0`, equality compares values (`+0` equals `-0`; NaN equals nothing), and a query value that is not exactly a binary16 number (0.1) matches nothing. The master table and partition table record f2 as dtype 11 with item width 2.
+- **dtype 12, decimal64**: a signed 64-bit integer holding value times 10^scale, with the scale (0 to 18) in the **flags byte of the column entry**. The master and partition tables record the column as dtype 4 (i8) with item width 8, so every encoding, zone map, dictionary and block filter works as for i8 and orders values the way the decimals compare. Validity (nulls) works as for any column. A reader returns exact decimals (`decimal.Decimal` in Python, `decimal128(38, scale)` in Arrow); a predicate value with more decimal places than the column has matches nothing, and a range bound rounds inward. The writer picks the largest number of places any value needs and refuses a value that does not fit eight bytes or needs more than 18 places. Datasets (section 12) hold decimal columns: every segment of a dataset uses the same number of places (the writer takes it from the first segment), the engine parses a condition value exactly (the text of a `decimal.Decimal`, an integer, or a float's shortest text), and returns `decimal.Decimal` values. A table written in several chunks (a stream) needs one number of places for the whole column, so the writer makes one pass over the source to find the largest before the first chunk is written.
+
+Conformance vector: `conformance/revision2.vcol`.

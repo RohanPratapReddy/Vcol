@@ -52,6 +52,7 @@ typedef struct {
     V9TCol c;
     void *own[MAXOWN]; int nown;
     PyObject *refs[MAXOWN]; int nrefs;
+    int scale_attr;                 /* decimal places from a DecimalColumn, or -1 */
 } ColIn;
 
 static int own_ptr(ColIn *x, void *p) { if (x->nown >= MAXOWN) { free(p); return -1; } x->own[x->nown++] = p; return 0; }
@@ -62,7 +63,7 @@ static void colin_free(ColIn *x) {
     x->nown = x->nrefs = 0;
 }
 
-static PyObject *np_ma_getdata, *np_ma_getmaskarray, *np_ma_masked_array, *np_array, *MaskedArrayType;
+static PyObject *np_ma_getdata, *np_ma_getmaskarray, *np_ma_masked_array, *np_array, *MaskedArrayType, *decimal_cls;
 static const char *UNIT_NAMES[10] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
 
 static int unit_index(const char *s) {
@@ -255,9 +256,10 @@ static int col_from_array(PyArrayObject *arr, const uint8_t *valid, ColIn *x, co
         int sz = (int)PyArray_ITEMSIZE(c), code = 0;
         if (kind == 'i') code = sz == 1 ? 1 : sz == 2 ? 2 : sz == 4 ? 3 : sz == 8 ? 4 : 0;
         else if (kind == 'u') code = sz == 1 ? 5 : sz == 2 ? 6 : sz == 4 ? 7 : sz == 8 ? 8 : 0;
-        else code = sz == 4 ? 9 : sz == 8 ? 10 : 0;
+        else code = sz == 2 ? 11 : sz == 4 ? 9 : sz == 8 ? 10 : 0;
         if (!code) return (fail("%s: unsupported dtype %c%d", name, kind, sz), -1);
         x->c.kind = V9T_NUM; x->c.dtype = code; x->c.data = data;
+        if (code == 4 && x->scale_attr >= 0) x->c.scale1 = x->scale_attr + 1;     /* a vcol decimal column: int64 values with a number of decimal places */
         return 0;
     }
     return (fail("%s: unsupported dtype (kind %c)", name, kind), -1);
@@ -319,6 +321,14 @@ static int col_from_py(PyObject *name_obj, PyObject *v, ColIn *x, uint64_t *n_ou
     const char *name = PyUnicode_Check(name_obj) ? PyUnicode_AsUTF8AndSize(name_obj, &nl) : NULL;
     if (!name || !nl || name[0] == 0) { PyErr_Clear(); return (fail("bad column name %R", name_obj), -1); }
     x->c.name = name; x->c.name_len = (uint32_t)nl;
+    x->scale_attr = -1;
+    if (PyObject_HasAttrString(v, "_vcol_scale")) {                                   /* vcol.DecimalColumn: set on the array or on the masked array holding it */
+        PyObject *sc = PyObject_GetAttrString(v, "_vcol_scale");
+        long s = sc ? PyLong_AsLong(sc) : -1;
+        Py_XDECREF(sc);
+        if (s < 0 || s > 18) { PyErr_Clear(); return (fail("%s: a decimal column has 0 to 18 decimal places", name), -1); }
+        x->scale_attr = (int)s;
+    }
     PyObject *cur = NULL, *mask = NULL;
     int ismasked = PyObject_IsInstance(v, MaskedArrayType);
     if (ismasked < 0) return -1;
@@ -825,6 +835,17 @@ static int where_value1(V9Where *w, PyObject *v, int is_time, PyObject *keep, in
         if (PyList_Append(keep, v)) return -1;
         return 0;
     }
+    if (decimal_cls && PyObject_IsInstance(v, decimal_cls) == 1) {                   /* decimal.Decimal: its text (a decimal column parses it exactly) */
+        PyObject *s = PyObject_Str(v);
+        if (!s) return -1;
+        Py_ssize_t sz;
+        const char *u = PyUnicode_AsUTF8AndSize(s, &sz);
+        if (!u) { Py_DECREF(s); return -1; }
+        w->vt = V9W_STR; w->s = (const uint8_t *)u; w->slen = (uint64_t)sz;
+        int r = PyList_Append(keep, s);
+        Py_DECREF(s);
+        return r ? -1 : 0;
+    }
     if (PyBool_Check(v) || PyArray_IsScalar(v, Bool)) { w->vt = V9W_BOOL; w->i = PyObject_IsTrue(v) ? 1 : 0; return 0; }
     if (PyLong_Check(v) || PyArray_IsScalar(v, Integer)) {
         PyObject *l = PyNumber_Long(v);
@@ -916,7 +937,30 @@ static PyObject *reader_rows_many(ReaderObj *self, PyObject *wheres) {
 }
 
 /* ---- results */
-static const int NPY_OF_DTYPE[11] = {0, NPY_INT8, NPY_INT16, NPY_INT32, NPY_INT64, NPY_UINT8, NPY_UINT16, NPY_UINT32, NPY_UINT64, NPY_FLOAT32, NPY_FLOAT64};
+static const int NPY_OF_DTYPE[12] = {0, NPY_INT8, NPY_INT16, NPY_INT32, NPY_INT64, NPY_UINT8, NPY_UINT16, NPY_UINT32, NPY_UINT64, NPY_FLOAT32, NPY_FLOAT64, NPY_HALF};
+
+/* An object array of decimal.Decimal from unscaled int64 values: value * 10^-sc. `flag` (may be NULL) marks nulls (flag_is_valid: 1 = valid, else 1 = null). */
+static PyObject *decimal_array(const int64_t *s, npy_intp n, const uint8_t *flag, int flag_is_valid, int sc) {
+    if (!decimal_cls) return PyErr_Format(PyExc_RuntimeError, "decimal module missing");
+    PyObject *out = PyArray_SimpleNew(1, &n, NPY_OBJECT);
+    if (!out) return NULL;
+    PyObject **it = PyArray_DATA((PyArrayObject *)out);
+    for (npy_intp i = 0; i < n; i++) it[i] = NULL;
+    for (npy_intp i = 0; i < n; i++) {
+        PyObject *v;
+        int null = flag && (flag_is_valid ? !flag[i] : flag[i] != 0);
+        if (null) { v = Py_None; Py_INCREF(v); }
+        else {
+            PyObject *iv = PyLong_FromLongLong(s[i]), *t = iv ? PyObject_CallFunctionObjArgs(decimal_cls, iv, NULL) : NULL;
+            Py_XDECREF(iv);
+            v = t && sc ? PyObject_CallMethod(t, "scaleb", "i", -sc) : t;
+            if (t && sc) Py_DECREF(t);
+        }
+        if (!v) { Py_DECREF(out); return NULL; }
+        it[i] = v;
+    }
+    return out;
+}
 
 static PyObject *masked(PyObject *data, PyObject *mask) {
     PyObject *r = PyObject_CallFunctionObjArgs(np_ma_masked_array, data, mask, NULL);
@@ -997,6 +1041,12 @@ static PyObject *column_at(ReaderObj *r, PyObject *name_obj, const uint64_t *row
     rc = v9e_logical(e, ci.index, rows, n, buf, bytes, mk, err, sizeof err);          /* mask: 1 = null */
     Py_END_ALLOW_THREADS
     if (rc) { Py_DECREF(out); Py_XDECREF(mask); eng_error(rc, err); return NULL; }
+    if (ci.scale >= 0 && ci.kind != V9_TEXT) {                                       /* decimal64: exact decimal.Decimal objects */
+        PyObject *dv = decimal_array((const int64_t *)buf, (npy_intp)dim, mk, 0, ci.scale);
+        Py_DECREF(out);
+        Py_XDECREF(mask);
+        return dv;
+    }
     if (ci.kind == V9_DATETIME) {
         char fmt[16];
         snprintf(fmt, sizeof fmt, "M8[%s]", UNIT_NAMES[ci.param]);
@@ -1259,7 +1309,7 @@ static PyObject *file_meta(FileObj *self, PyObject *noargs) {
     for (uint32_t i = 0; l && i < self->ncols; i++) {
         uint32_t nl;
         const char *nm = v9_col_name(self->f, i, &nl);
-        PyObject *t = Py_BuildValue("(s#iiiII)", nm, (Py_ssize_t)nl, v9_col_dtype(self->f, i), v9_col_kind(self->f, i), (int)v9_col_param(self->f, i), v9_col_valid(self->f, i), v9_col_count(self->f, i));
+        PyObject *t = Py_BuildValue("(s#iiiIIi)", nm, (Py_ssize_t)nl, v9_col_dtype(self->f, i), v9_col_kind(self->f, i), (int)v9_col_param(self->f, i), v9_col_valid(self->f, i), v9_col_count(self->f, i), v9_col_scale(self->f, i));
         if (!t) { Py_DECREF(l); return NULL; }
         PyList_SET_ITEM(l, i, t);
     }
@@ -1594,6 +1644,11 @@ static PyObject *make_logical(FileObj *self, uint32_t col, PyObject *data, PyObj
             Py_END_ALLOW_THREADS
         }
         Py_DECREF(data);
+    } else if (v9_col_scale(self->f, col) >= 0) {              /* decimal64 (format revision 2): an object array of decimal.Decimal, None where null */
+        PyArrayObject *a = (PyArrayObject *)data;
+        out = decimal_array(PyArray_DATA(a), PyArray_DIM(a, 0), valid ? PyArray_DATA((PyArrayObject *)valid) : NULL, 1, v9_col_scale(self->f, col));
+        Py_DECREF(data);
+        return out;                                         /* nulls are already None */
     } else if (kind == V9_BOOL) {
         out = PyObject_CallMethod(data, "astype", "s", "?");
         Py_DECREF(data);
@@ -1824,7 +1879,7 @@ static PyObject *file_fetch_x(FileObj *self, PyObject *preds, int count_only) {
     while (PyDict_Next(preds, &pos, &k, &v)) {
         uint32_t c;
         if (file_col(self, k, &c)) goto done;
-        V9ColInfo ci = {c, v9_col_valid(self->f, c), v9_col_count(self->f, c), v9_col_kind(self->f, c), v9_col_dtype(self->f, c), v9_col_itemsize(self->f, c), v9_col_param(self->f, c)};
+        V9ColInfo ci = {c, v9_col_valid(self->f, c), v9_col_count(self->f, c), v9_col_kind(self->f, c), v9_col_dtype(self->f, c), v9_col_itemsize(self->f, c), v9_col_param(self->f, c), v9_col_scale(self->f, c)};
         V9Where w;
         memset(&w, 0, sizeof w);
         if (where_value(&w, v, ci.kind == V9_DATETIME, keep)) goto done;
@@ -2013,7 +2068,7 @@ static PyObject *file_prepare_tables(FileObj *self, PyObject *ids) {
 
 static PyMemberDef file_members[] = {{"nrows", T_ULONGLONG, offsetof(FileObj, nrows), READONLY, "rows"}, {"perm_col", T_LONGLONG, offsetof(FileObj, perm_col), READONLY, "index of the row permutation column or -1"}, {NULL, 0, 0, 0, NULL}};
 static PyMethodDef file_methods[] = {
-    {"meta", (PyCFunction)file_meta, METH_NOARGS, "[(name, dtype, kind, param, valid column, string count)]"},
+    {"meta", (PyCFunction)file_meta, METH_NOARGS, "[(name, dtype, kind, param, valid column, string count, decimal places or -1)]"},
     {"columns", (PyCFunction)file_columns, METH_VARARGS, "columns([indices], threads=0): physical columns decoded in parallel"},
     {"take_physical", (PyCFunction)file_take_physical, METH_VARARGS, "take_physical(index, physical rows)"},
     {"read_all", (PyCFunction)file_read_all, METH_VARARGS | METH_KEYWORDS, "read_all(names=None, threads=0, text='object') -> {name: array}"},
@@ -2048,6 +2103,12 @@ PyMODINIT_FUNC PyInit__vcolc(void) {
     import_array();
     PyObject *ma = PyImport_ImportModule("numpy.ma"), *np = PyImport_ImportModule("numpy");
     if (!ma || !np) return NULL;
+    {
+        PyObject *dm = PyImport_ImportModule("decimal");
+        decimal_cls = dm ? PyObject_GetAttrString(dm, "Decimal") : NULL;
+        Py_XDECREF(dm);
+        if (!decimal_cls) return NULL;
+    }
     np_ma_getdata = PyObject_GetAttrString(ma, "getdata");
     np_ma_getmaskarray = PyObject_GetAttrString(ma, "getmaskarray");
     np_ma_masked_array = PyObject_GetAttrString(ma, "MaskedArray");

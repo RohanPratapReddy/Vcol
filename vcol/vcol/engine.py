@@ -19,7 +19,9 @@ import ctypes
 import os
 import uuid
 
-from . import fast, table as vt
+import numpy as np
+
+from . import core, fast, table as vt
 from .core import LayoutError
 
 ERR, DEADLOCK, TIMEOUT, CONFLICT, SCHEMA = -1, -2, -3, -4, -5
@@ -125,6 +127,7 @@ class Dataset:
         if mode not in ("optimistic", "pessimistic"):
             raise ValueError('mode must be "optimistic" or "pessimistic"')
         tmp = os.path.join(self.path, f".seg-{uuid.uuid4().hex}.part")
+        columns = self._decimal_scales(columns)
         try:
             vt.write_table(columns, tmp, **write_kw)
             with vt.Table(tmp) as t:
@@ -141,6 +144,34 @@ class Dataset:
                               ctypes.byref(ver), ctypes.byref(retries), err, len(err))
         _check(rc, err)
         return dict(version=ver.value, retries=retries.value)
+
+    def _decimal_scales(self, columns):
+        """Decimal columns (decimal.Decimal values) of a new segment get the number of decimal places the dataset already has for that column (segments must
+        agree); a column the dataset does not have yet gets the places its values need."""
+        found = {}
+        for k, v in columns.items():
+            if isinstance(v, (list, tuple)) or (isinstance(v, np.ndarray) and v.dtype == object):
+                d = core.decimal_column(v)
+                if d is not None:
+                    found[k] = v
+        if not found:
+            return columns
+        have = {}
+        try:
+            with self.reader(workers=1, cache_mb=0, warm=False) as rd:
+                first = rd.files[0] if len(rd.files) else None
+            if first:
+                with vt.Table(first if os.path.isabs(first) else os.path.join(self.path, first)) as t:
+                    for n in t.names:
+                        e = t._rec(n)[1]
+                        if e["kind"] == core.K_DECIMAL:
+                            have[n] = e["param"]
+        except (OSError, ValueError, RuntimeError):
+            pass
+        out = dict(columns)
+        for k, v in found.items():
+            out[k] = core.decimal_column(v, scale=have.get(k))
+        return out
 
     def vacuum(self, keep_versions=3):
         n, err = ctypes.c_uint32(), _errbuf()

@@ -1,4 +1,5 @@
 """Regenerates the VCL9 conformance vectors: deterministic inputs, files, and expected values (JSON)."""
+import decimal
 import json
 import os
 import sys
@@ -14,6 +15,8 @@ def jsonable(a):
     if isinstance(a, np.ma.MaskedArray):
         return [None if m else x for x, m in zip(np.ma.getdata(a).tolist(), np.ma.getmaskarray(a))]
     a = np.asarray(a)
+    if a.dtype == object and any(isinstance(x, decimal.Decimal) for x in a[:50]):
+        return [None if x is None else str(x) for x in a]
     if a.dtype.kind == "M":
         return [str(x) for x in a]
     return a.tolist()
@@ -45,6 +48,16 @@ def _sorted(r, n=20_000):
             "noise": r.integers(0, 10 ** 9, n).astype("i8")}
 
 
+def _revision2(r, n=4000):
+    """Footer version 2 (SPEC section 14): a binary16 column (infinities and both zeros, no NaN so the JSON compares) and decimal64 columns with nulls."""
+    h = (r.normal(size=n) * 30).astype(np.float16)
+    h[3], h[4], h[5] = np.float16("inf"), np.float16("-inf"), np.float16(-0.0)
+    D = decimal.Decimal
+    money = [None if i % 17 == 3 else D(int(v)).scaleb(-2) for i, v in enumerate(r.integers(-10 ** 7, 10 ** 7, n))]
+    fine = [D(int(v)).scaleb(-18) for v in r.integers(-4 * 10 ** 18, 4 * 10 ** 18, n)]
+    return {"half": h, "money": np.array(money, dtype=object), "fine": np.array(fine, dtype=object), "n": np.arange(n, dtype="i4")}
+
+
 def vectors():
     r = np.random.default_rng(2024)
     n = 3000
@@ -61,6 +74,7 @@ def vectors():
         "raw_blocks": ({"x": r.integers(0, 1000, 20_000).astype("i4")}, {"profile": "zero"}),
         "filters": (_local(r), {}),
         "sorted": (_sorted(r), {}),
+        "revision2": (_revision2(r), {}),
     }
 
 

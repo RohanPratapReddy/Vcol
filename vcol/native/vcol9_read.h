@@ -32,6 +32,8 @@ int v9_col_dtype(const V9File *f, uint32_t i);                          /* 1..10
 int v9_col_itemsize(const V9File *f, uint32_t i);
 int v9_col_kind(const V9File *f, uint32_t i);                           /* V9_* */
 int32_t v9_col_param(const V9File *f, uint32_t i);
+/* Decimal places of a decimal64 column (dtype code 12, read as i8), or -1 when the column is not one. */
+int v9_col_scale(const V9File *f, uint32_t i);
 uint32_t v9_col_valid(const V9File *f, uint32_t i);                     /* validity column index or V9_NO_COL */
 uint32_t v9_col_count(const V9File *f, uint32_t i);                     /* strings in a text column's table */
 int64_t v9_find_col(const V9File *f, const char *name, uint32_t len);   /* index or -1 */

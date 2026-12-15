@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <zlib.h>
+#include <math.h>
 
 #include "vcol9_read.h"
 
@@ -40,7 +41,18 @@ static int werr(char *err, size_t n, const char *fmt, ...) {
     return -1;
 }
 
-static const int ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
+static const int ISZ[12] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 2};       /* 11: binary16 (format revision 2) */
+static double h2d_(uint16_t h) {
+    int e = (h >> 10) & 31, m = h & 1023;
+    double v = e == 0 ? ldexp((double)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexp((double)(m | 1024), e - 25);
+    return (h >> 15) ? -v : v;
+}
+/* value of element i of a float column (codes 9, 10 and 11) as a double */
+static double ldf_(int dt, const uint8_t *p) {
+    if (dt == 9) { float f; memcpy(&f, p, 4); return f; }
+    if (dt == 11) { uint16_t h; memcpy(&h, p, 2); return h2d_(h); }
+    double v; memcpy(&v, p, 8); return v;
+}
 static char kind_of(int dt) { return dt <= 4 ? 'i' : dt <= 8 ? 'u' : 'f'; }
 static int bitlen(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
 
@@ -138,6 +150,7 @@ static uint64_t key_of(int dt, const uint8_t *p) {
     case 7: { uint32_t v; memcpy(&v, p, 4); return v; }
     case 8: { uint64_t v; memcpy(&v, p, 8); return v; }
     case 9: { uint32_t b; memcpy(&b, p, 4); return (b & 0x80000000u) ? (uint32_t)~b : (b | 0x80000000u); }
+    case 11: { uint16_t b; memcpy(&b, p, 2); return (b & 0x8000u) ? (uint16_t)~b : (uint16_t)(b | 0x8000u); }
     default: { uint64_t b; memcpy(&b, p, 8); return (b & 0x8000000000000000ull) ? ~b : (b | 0x8000000000000000ull); }
     }
 }
@@ -153,6 +166,7 @@ static void from_key(int dt, uint64_t k, uint8_t *o) {
     case 7: { uint32_t v = (uint32_t)k; memcpy(o, &v, 4); break; }
     case 8: memcpy(o, &k, 8); break;
     case 9: { uint32_t b = (uint32_t)((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~(uint32_t)k); memcpy(o, &b, 4); break; }
+    case 11: { uint16_t b = (uint16_t)((k & 0x8000u) ? (k & 0x7FFFu) : (uint16_t)~(uint16_t)k); memcpy(o, &b, 2); break; }
     default: { uint64_t b = (k & 0x8000000000000000ull) ? (k & 0x7FFFFFFFFFFFFFFFull) : ~k; memcpy(o, &b, 8); break; }
     }
 }
@@ -286,7 +300,7 @@ static int block_filter(Worker *w, int dt, const uint8_t *src, size_t cnt, Blk *
         uint64_t k;
         if (fl) {
             double v;
-            if (dt == 9) { float f; memcpy(&f, src + i * 4, 4); v = f; } else memcpy(&v, src + i * 8, 8);
+            v = ldf_(dt, src + i * (size_t)ISZ[dt]);
             if (v != v) continue;
             if (v == 0) v = 0.0;
             memcpy(&k, &v, 8);
@@ -329,7 +343,7 @@ static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg,
         int seen = 0;
         for (size_t i = 0; i < cnt; i++) {
             double v;
-            if (dt == 9) { float f; memcpy(&f, src + i * 4, 4); v = f; } else memcpy(&v, src + i * 8, 8);
+            v = ldf_(dt, src + i * (size_t)ISZ[dt]);
             if (v != v) { out->asc = 0; continue; }
             if (seen && v < hi) out->asc = 0;
             if (!seen) { lo = hi = v; seen = 1; } else { if (v < lo) lo = v; if (v > hi) hi = v; }
@@ -470,6 +484,10 @@ static void analyse(void *vctx, size_t ci, Worker *w) {
                 uint32_t b;
                 memcpy(&b, d + i * 4, 4);
                 if (b == 0x80000000u || (b & 0x7F800000u) == 0x7F800000u) { if (b == 0x80000000u || (b & 0x7FFFFFu)) { p->dict_ok = 0; break; } }
+            } else if (p->dt == 11) {
+                uint16_t b;
+                memcpy(&b, d + i * 2, 2);
+                if (b == 0x8000u || ((b & 0x7C00u) == 0x7C00u && (b & 0x3FFu))) { p->dict_ok = 0; break; }
             } else {
                 uint64_t b;
                 memcpy(&b, d + i * 8, 8);
@@ -682,6 +700,8 @@ static void mark_sorted(PC *p) {
     p->sorted = 1;
 }
 
+#define UG_G 64                                          /* blocks per group of an upper-level zone map (optional record kind 10) */
+#define UG_MIN 256                                       /* columns with fewer blocks get none: a scan of their zone map is already short */
 typedef struct { Ctx *x; Task *t; } EncCtx;
 
 static void encode_task(void *vctx, size_t ti, Worker *w) {
@@ -829,6 +849,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     x.pc = calloc(ncols, sizeof *x.pc);
     if (!x.pc) return werr(err, errlen, "out of memory");
     int rc = -1;
+    int rev2 = 0;                                       /* the file uses a feature of format revision 2 (SPEC section 14): footer version 2 */
     Task *tasks = NULL;
     Buf out = {0}, master = {0}, arrays = {0}, recs = {0};
     FILE *f = NULL;
@@ -836,7 +857,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         PC *p = &x.pc[i];
         p->c = &cols[i];
         p->dt = cols[i].dtype;
-        if (p->dt < 1 || p->dt > 10) { werr(err, errlen, "column %u: unsupported dtype", i); goto done; }
+        if (p->dt < 1 || p->dt > 11 || (cols[i].scale1 && p->dt != 4)) { werr(err, errlen, "column %u: unsupported dtype", i); goto done; }
         p->isz = ISZ[p->dt];
         p->kind = kind_of(p->dt);
         p->n = nrows;
@@ -898,8 +919,9 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     Buf coltab = {0}, parttab = {0}, body = {0};
     for (uint32_t i = 0; i < ncols; i++) {
         bw(&coltab, cols[i].name_len, 1 << nlw);
-        bu8(&coltab, (unsigned)cols[i].dtype);
-        bu8(&coltab, 0);
+        bu8(&coltab, cols[i].scale1 ? 12u : (unsigned)cols[i].dtype);          /* 12: decimal64, the flags byte is the scale */
+        bu8(&coltab, cols[i].scale1 ? (unsigned)(cols[i].scale1 - 1) : 0u);
+        if (cols[i].scale1 || cols[i].dtype == 11) rev2 = 1;
         bput(&coltab, cols[i].name, cols[i].name_len);
     }
     int *encb = calloc(ncols, sizeof(int)), *itemws = calloc(ncols, sizeof(int));
@@ -1045,6 +1067,39 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu32(&extrecs, 0);
         nfilt++;
     }
+    for (uint32_t i = 0; i < ncols; i++) {              /* upper-level zone maps: optional records of kind 10 (min and max over groups of UG_G blocks) */
+        PC *p = &x.pc[i];
+        if (p->mode == 2 || p->nb < UG_MIN) continue;
+        int fl = p->mode == 0 && p->kind == 'f';
+        uint32_t ng = (uint32_t)((p->nb + UG_G - 1) / UG_G);
+        bpad(&out);
+        uint64_t boff = out.len - hdr_len, start = out.len;
+        for (int hi = 0; hi < 2; hi++)
+            for (uint32_t g = 0; g < ng; g++) {
+                uint64_t b0 = (uint64_t)g * UG_G, b1 = b0 + UG_G < p->nb ? b0 + UG_G : p->nb;
+                Z64 z = hi ? p->blk[b0].zmax : p->blk[b0].zmin;
+                for (uint64_t b = b0 + 1; b < b1; b++) {
+                    Z64 y = hi ? p->blk[b].zmax : p->blk[b].zmin;
+                    if (fl ? (hi ? y.d > z.d : y.d < z.d) : (hi ? y.i > z.i : y.i < z.i)) z = y;
+                }
+                bu64(&out, fl ? 0 : (uint64_t)z.i);
+                if (fl) memcpy(out.b + out.len - 8, &z.d, 8);
+            }
+        uint64_t blen = out.len - start;
+        bu32(&extrecs, i);
+        bu8(&extrecs, 10);
+        bu8(&extrecs, 1);
+        bu16(&extrecs, 0);
+        bu32(&extrecs, UG_G);                            /* param: blocks per group */
+        bu32(&extrecs, 0xFFFFFFFFu);
+        bu32(&extrecs, ng);                              /* count: groups */
+        bu64(&extrecs, boff);
+        bu64(&extrecs, blen);
+        bu32(&extrecs, (uint32_t)crc32(0, out.b + start, (uInt)blen));
+        bu32(&extrecs, (uint32_t)blen);
+        bu32(&extrecs, 0);
+        nfilt++;
+    }
     for (uint32_t i = 0; i < ncols; i++) {              /* sorted columns: optional records of kind 7 without a blob */
         if (!x.pc[i].sorted) continue;
         bu32(&extrecs, i);
@@ -1165,7 +1220,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         uint64_t file_sz = out.len + 72, master_off = data_end;
         Buf foot = {0};
         bput(&foot, "VCLF", 4);
-        bu16(&foot, 1);
+        bu16(&foot, rev2 ? 2 : 1);
         bu16(&foot, 0);
         bu64(&foot, file_sz);
         bu64(&foot, hdr_len);
@@ -1187,7 +1242,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         uint8_t dg[32];
         v9_sha256(sb, body_room, dg);
         memcpy(out.b, "VCL9", 4);
-        out.b[4] = 0; out.b[5] = 0x10; out.b[6] = 0; out.b[7] = 0;
+        out.b[4] = 0; out.b[5] = rev2 ? 0x20 : 0x10; out.b[6] = 0; out.b[7] = 0;
         memcpy(out.b + 8, &file_sz, 8);
         uint64_t hl = hdr_len;
         memcpy(out.b + 16, &hl, 8);
@@ -1542,7 +1597,7 @@ static uint64_t order_key(const LC *l, uint64_t i) {
     char kd = kind_of(c->dtype);
     if (kd == 'f') {
         double d;
-        if (c->dtype == 9) { float f; memcpy(&f, p, 4); d = f; } else memcpy(&d, p, 8);
+        d = ldf_(c->dtype, p);
         if (d != d) return ~0ull;
         if (d == 0) d = 0.0;
         uint64_t b;
@@ -1768,7 +1823,7 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     for (uint32_t i = 0; i < ncols; i++) {
         const V9TCol *c = &cols[i];
         if (!c->name_len || c->name_len > 65000 || c->name[0] == 0) return werr(err, errlen, "bad column name");
-        if (c->kind == V9T_NUM && (c->dtype < 1 || c->dtype > 10)) return werr(err, errlen, "%.*s: unsupported dtype", (int)c->name_len, c->name);
+        if (c->kind == V9T_NUM && (c->dtype < 1 || c->dtype > 11 || (c->scale1 && c->dtype != 4))) return werr(err, errlen, "%.*s: unsupported dtype", (int)c->name_len, c->name);
         if (c->kind == V9T_DATETIME && (c->unit < 0 || c->unit > 9)) return werr(err, errlen, "%.*s: unsupported datetime unit", (int)c->name_len, c->name);
         if ((c->kind == V9T_TEXT_ARROW && (!c->offsets || !c->text)) || (c->kind == V9T_TEXT_UCS4 && !c->width) || (!c->data && c->kind != V9T_TEXT_ARROW))
             return werr(err, errlen, "%.*s: missing data", (int)c->name_len, c->name);
@@ -1828,7 +1883,7 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
             pc[k++] = (V9WCol){names[i], cols[i].name_len + 7, 5, l->vcol};
             vi = k - 1;
         }
-        pc[k++] = (V9WCol){cols[i].name, cols[i].name_len, l->pdt, l->data};
+        pc[k++] = (V9WCol){cols[i].name, cols[i].name_len, l->pdt, l->data, (cols[i].kind == V9T_NUM && l->ekind == K_PLAIN_ && cols[i].dtype == 4) ? cols[i].scale1 : 0};
         if (l->ekind != K_PLAIN_ || vi != NO_COL)
             pe[nex++] = (V9WExt){k - 1, (uint32_t)l->ekind, l->eparam, vi, l->ekind == K_TEXT_ ? l->tcount : 0, l->ekind == K_TEXT_ ? l->blob : NULL,
                                  l->ekind == K_TEXT_ ? l->bloblen : 0, l->ekind == K_TEXT_ && !opt->raw_text && !zero};
@@ -1858,7 +1913,7 @@ done:
  * pages the input in and out instead of the process holding it. */
 typedef struct {
     char *name; uint32_t name_len;
-    int kind, dtype, unit, has_valid;
+    int kind, dtype, unit, has_valid, scale1;
     FILE *fd, *fv, *fo, *ft;                 /* data, validity bytes, text offsets, text bytes */
     char pd[1200], pv[1200], po[1200], pt[1200];
     uint64_t tbase;                          /* text bytes written so far */
@@ -1898,7 +1953,7 @@ static int spill_open(V9Spill *s, SCol *c, uint32_t idx, const V9TCol *in, char 
     if (!c->name) return werr(err, errlen, "out of memory");
     memcpy(c->name, in->name, in->name_len); c->name[in->name_len] = 0; c->name_len = in->name_len;
     c->kind = (in->kind == V9T_TEXT_UCS4) ? V9T_TEXT_ARROW : in->kind;
-    c->dtype = in->dtype; c->unit = in->unit;
+    c->dtype = in->dtype; c->unit = in->unit; c->scale1 = in->scale1;
     int text = c->kind == V9T_TEXT_ARROW;
     snprintf(c->pd, sizeof c->pd, "%s.spill%d.%u.d", s->path, (int)getpid(), idx);
     snprintf(c->pv, sizeof c->pv, "%s.spill%d.%u.v", s->path, (int)getpid(), idx);
@@ -1950,7 +2005,7 @@ int v9s_push(V9Spill *s, const V9TCol *cols, uint32_t ncols, uint64_t nrows, cha
         if (!c) return werr(err, errlen, "chunk has a column the first chunk did not have: %.*s", (int)cols[i].name_len, cols[i].name);
         const V9TCol *in = &cols[i];
         int k = in->kind == V9T_TEXT_UCS4 ? V9T_TEXT_ARROW : in->kind;
-        if (k != c->kind || (k == V9T_NUM && in->dtype != c->dtype) || (k == V9T_DATETIME && in->unit != c->unit))
+        if (k != c->kind || (k == V9T_NUM && (in->dtype != c->dtype || in->scale1 != c->scale1)) || (k == V9T_DATETIME && in->unit != c->unit))
             return werr(err, errlen, "column %s changes type between chunks", c->name);
         if (put_valid(c, in, nrows, s->nrows, err, errlen)) return -1;
         if (k == V9T_TEXT_ARROW) {
@@ -2006,7 +2061,7 @@ int v9s_finish(V9Spill *s, uint64_t *file_size, char *err, size_t errlen) {
     for (uint32_t i = 0; i < nc; i++) {
         SCol *c = &s->c[i];
         V9TCol *t = &tc[i];
-        t->name = c->name; t->name_len = c->name_len; t->kind = c->kind; t->dtype = c->dtype; t->unit = c->unit;
+        t->name = c->name; t->name_len = c->name_len; t->kind = c->kind; t->dtype = c->dtype; t->unit = c->unit; t->scale1 = c->scale1;
         uint64_t n = s->nrows;
         if (c->kind == V9T_TEXT_ARROW) {
             int64_t last = (int64_t)c->tbase;

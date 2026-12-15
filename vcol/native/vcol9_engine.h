@@ -93,7 +93,7 @@ void v9e_stats(const V9Engine *e, uint64_t out[8]);
 void v9e_cache_clear(V9Engine *e);
 
 /* ---- column metadata and queries by name (everything a caller needs to translate arguments happens here, in C) ---- */
-typedef struct { uint32_t index, valid, count; int kind, dtype, itemsize, param; } V9ColInfo;   /* kind: V9_* ; valid: validity column or V9_NO_COL; count: strings of a text table in the first segment */
+typedef struct { uint32_t index, valid, count; int kind, dtype, itemsize, param, scale; } V9ColInfo;   /* kind: V9_* ; valid: validity column or V9_NO_COL; count: strings of a text table in the first segment */
 uint32_t v9e_ncols(const V9Engine *e);
 const char *v9e_col_name(const V9Engine *e, uint32_t i, uint32_t *len);          /* not NUL-terminated */
 int v9e_col_find(const V9Engine *e, const char *name, uint32_t len, V9ColInfo *out);   /* 0, or -1 when there is no such column */

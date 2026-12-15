@@ -76,6 +76,25 @@ def write_stream(source, path, level=None, profile="default", allow=("bss", "del
     return _write_c(source, path, lvl, store, allow, zero, threads, raw_text or zero)
 
 
+def _decimal_scales(kept, source):
+    """Columns of the first chunks that hold decimal.Decimal values need one number of decimal places for the whole table, which is only known after every
+    chunk has been seen: one extra pass over the source finds the largest (so a source that is written with decimals must be callable again)."""
+    names = set()
+    for ch in kept:
+        for k, v in ch.items():
+            if isinstance(v, np.ndarray) and v.dtype == object and core.decimal_places(v[:256]) is not None:
+                names.add(k)
+    if not names:
+        return None
+    scales = {k: 0 for k in names}
+    for ch in rechunk(source):
+        for k in names:
+            p = core.decimal_places(ch[k]) if k in ch else None
+            if p is not None and p > scales[k]:
+                scales[k] = p
+    return scales
+
+
 def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=None, cluster_by=None):
     """The C path: everything from the user's arrays to the finished file (text tables, ids, nulls, scaling, clustering, encodings, blocks) happens in C.
     Python only hands the chunks of the source over as buffers. Tables above C_WRITER_LIMIT bytes are spilled to disk by the C writer (v9s_*) and written
@@ -94,7 +113,8 @@ def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=N
                 total += sum(getattr(v, "nbytes", 8 * len(v)) for v in ch.values())
                 if total <= C_WRITER_LIMIT:
                     continue
-                sw = fast.SpillWriter(path, lv, st, allow_bits, threads or 0, sc, raw_text, dl, cluster_by)
+                dscales = _decimal_scales(kept, source)
+                sw = fast.SpillWriter(path, lv, st, allow_bits, threads or 0, sc, raw_text, dl, cluster_by, dscales)
                 for k in kept:
                     sw.push(k)
                 kept = []

@@ -7,13 +7,13 @@ import sys
 
 import numpy as np
 
-from .core import LayoutError  # noqa: F401  (one exception class for both readers)
+from .core import K_DECIMAL, LayoutError  # noqa: F401  (one exception class for both readers)
 
 HERE = os.path.dirname(os.path.abspath(__file__))           # the package directory
 ROOT = os.path.dirname(HERE)                                  # the project directory (only in a source checkout)
 SKIP_CRC = 1
 NO_COL = 0xFFFFFFFF
-DT = {1: "i1", 2: "i2", 3: "i4", 4: "i8", 5: "u1", 6: "u2", 7: "u4", 8: "u8", 9: "f4", 10: "f8"}
+DT = {1: "i1", 2: "i2", 3: "i4", 4: "i8", 5: "u1", 6: "u2", 7: "u4", 8: "u8", 9: "f4", 10: "f8", 11: "f2"}
 
 
 class Unavailable(Exception):
@@ -30,7 +30,7 @@ def available():
 
 
 class _WCol(ctypes.Structure):
-    _fields_ = [("name", ctypes.c_char_p), ("name_len", ctypes.c_uint32), ("dtype", ctypes.c_int), ("data", ctypes.c_void_p)]
+    _fields_ = [("name", ctypes.c_char_p), ("name_len", ctypes.c_uint32), ("dtype", ctypes.c_int), ("data", ctypes.c_void_p), ("scale1", ctypes.c_int)]
 
 
 class _WExt(ctypes.Structure):
@@ -125,11 +125,13 @@ class CoreC:
         self.f = ext().File(os.fspath(path), bool(crc))
         self.nrows = int(self.f.nrows)
         self.names, self.idx, self.parts, self.ext = [], {}, [], {}
-        for i, (name, dt, kind, param, valid, count) in enumerate(self.f.meta()):
+        for i, (name, dt, kind, param, valid, count, scale) in enumerate(self.f.meta()):
             self.names.append(name)
             self.idx[name] = i
             self.parts.append(_Part(DT[dt]))
-            if kind or valid != NO_COL:
+            if scale >= 0:
+                self.ext[i] = dict(kind=K_DECIMAL, param=scale, valid=valid, count=0)        # decimal64 (format revision 2): int64 with `scale` decimal places
+            elif kind or valid != NO_COL:
                 self.ext[i] = dict(kind=kind, param=param, valid=valid, count=count)
 
     def close(self):
@@ -181,7 +183,7 @@ def write_physical(path, columns, ext, level, store_level, allow, threads=0, dec
             a = a.astype(a.dtype.newbyteorder("<"))
         nb = name.encode()
         keep += [a, nb]
-        arr[i] = _WCol(nb, len(nb), codes[a.dtype.str.lstrip("<|=")], a.ctypes.data)
+        arr[i] = _WCol(nb, len(nb), codes[a.dtype.str.lstrip("<|=")], a.ctypes.data, 0)
     earr = (_WExt * max(1, len(ext)))()
     for i, (ci, kind, param, vidx, count, blob, compress) in enumerate(ext):
         keep.append(blob)
@@ -197,9 +199,42 @@ def write_physical(path, columns, ext, level, store_level, allow, threads=0, dec
 def write_columns(path, columns, level, store_level, allow, threads=0, scale_level=14, raw_text=False, cluster_by=None, decide_level=-1):
     """Writes a VCL9 file from user columns (dict name -> array / list / masked array / Arrow array) with the C writer. level < 0: profile "zero".
     Returns {"file", "rows", "columns"}. Parsing the Python objects and the whole write happen in the extension."""
+    columns = _decimals(columns)
     return ext().write_columns(os.fspath(path), columns, level, store_level, allow, threads or 0, scale_level, bool(raw_text), cluster_by, decide_level)
 
 
-def SpillWriter(path, level, store_level, allow, threads=0, scale_level=14, raw_text=False, decide_level=-1, cluster_by=None):
-    """push(chunk dict) ... finish(): tables of any size, spilled to disk by C (see native/vcol9_write.c)."""
-    return ext().SpillWriter(os.fspath(path), level, store_level, allow, threads or 0, scale_level, bool(raw_text), decide_level, cluster_by)
+def _decimals(columns):
+    """Object arrays that hold decimal.Decimal values become decimal64 columns (format revision 2). A column that is already a DecimalColumn stays."""
+    from .core import decimal_column
+    out = None
+    for k, v in columns.items():
+        if isinstance(v, np.ndarray) and v.dtype == object and len(v):
+            d = decimal_column(v)
+            if d is not None:
+                out = dict(columns) if out is None else out
+                out[k] = d
+    return columns if out is None else out
+
+
+def SpillWriter(path, level, store_level, allow, threads=0, scale_level=14, raw_text=False, decide_level=-1, cluster_by=None, decimal_scales=None):
+    """push(chunk dict) ... finish(): tables of any size, spilled to disk by C (see native/vcol9_write.c).
+    decimal_scales: {column: decimal places} for columns whose chunks hold decimal.Decimal values (every chunk must use the same number of places)."""
+    sw = ext().SpillWriter(os.fspath(path), level, store_level, allow, threads or 0, scale_level, bool(raw_text), decide_level, cluster_by)
+    scales = dict(decimal_scales or {})
+
+    class _Decimals:
+        def push(self, chunk):
+            if scales:
+                from .core import decimal_column
+                chunk = dict(chunk)
+                for k, s in scales.items():
+                    v = chunk.get(k)
+                    if isinstance(v, np.ndarray) and v.dtype == object:
+                        d = decimal_column(v, scale=s)
+                        if d is not None:
+                            chunk[k] = d
+            return sw.push(chunk)
+
+        def __getattr__(self, name):
+            return getattr(sw, name)
+    return _Decimals()

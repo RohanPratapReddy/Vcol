@@ -428,7 +428,7 @@ static char *schema_sig(V9File *f) {
         uint32_t l;
         const unsigned char *nm = (const unsigned char *)v9_col_name(f, i, &l);
         for (uint32_t k = 0; k < l; k++) p += sprintf(p, "%02x", nm[k]);
-        p += sprintf(p, ",%d,%d,%d,%d,%d;", v9_col_dtype(f, i), v9_col_itemsize(f, i), v9_col_kind(f, i), (int)v9_col_param(f, i), v9_col_valid(f, i) != V9_NO_COL);
+        p += sprintf(p, ",%d,%d,%d,%d,%d,%d;", v9_col_dtype(f, i), v9_col_itemsize(f, i), v9_col_kind(f, i), (int)v9_col_param(f, i), v9_col_valid(f, i) != V9_NO_COL, v9_col_scale(f, i));
     }
     return s;
 }
@@ -803,7 +803,7 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
         for (uint32_t i = 0; i < e->ncols; i++) {
             V9ColInfo *o = &e->ci[i];
             o->index = i; o->valid = v9_col_valid(e->meta, i); o->count = v9_col_count(e->meta, i);
-            o->kind = v9_col_kind(e->meta, i); o->dtype = v9_col_dtype(e->meta, i); o->itemsize = v9_col_itemsize(e->meta, i); o->param = v9_col_param(e->meta, i);
+            o->kind = v9_col_kind(e->meta, i); o->dtype = v9_col_dtype(e->meta, i); o->itemsize = v9_col_itemsize(e->meta, i); o->param = v9_col_param(e->meta, i); o->scale = v9_col_scale(e->meta, i);
             uint32_t l;
             const char *n = v9_col_name(e->meta, i, &l);
             uint32_t h = (uint32_t)fnv((const uint8_t *)n, l) & e->hmask;
@@ -1491,6 +1491,69 @@ static int bound_scaled(int param, int vt, int64_t i, double d, int excl, int is
     return 0;
 }
 
+/* A condition value on a decimal64 column (dtype 12) as integer counts of 10^-scale: floor and ceiling (equal when the value is an exact multiple).
+ * The value arrives as the text of a decimal.Decimal (V9W_STR), an integer, or a float (its shortest round-trip text, so 0.1 is the decimal 0.1).
+ * 0 ok; 1 not a number; the result is clamped by the caller (*huge = +1 / -1 when the value is beyond every int64). */
+static int dec_scaled(int scale, int vt, int64_t i, double d, const uint8_t *s, uint64_t slen, __int128 *fl, __int128 *ce, int *huge) {
+    typedef unsigned __int128 u128;
+    char tmp[40];
+    *huge = 0;
+    if (vt == V9W_INT || vt == V9W_BOOL) { __int128 v = i; for (int k = 0; k < scale; k++) v *= 10; *fl = *ce = v; return 0; }
+    if (vt == V9W_FLOAT) {
+        if (isnan(d)) return 1;
+        if (isinf(d)) { *huge = d > 0 ? 1 : -1; *fl = *ce = 0; return 0; }
+        snprintf(tmp, sizeof tmp, "%.17g", d);
+        double back = 0;
+        for (int pr = 1; pr <= 17; pr++) { snprintf(tmp, sizeof tmp, "%.*g", pr, d); back = strtod(tmp, NULL); if (back == d) break; }
+        s = (const uint8_t *)tmp; slen = strlen(tmp);
+    } else if (vt != V9W_STR) return 1;
+    uint64_t k = 0;
+    int neg = 0;
+    if (k < slen && (s[k] == '-' || s[k] == '+')) neg = s[k++] == '-';
+    if (k < slen && (s[k] == 'I' || s[k] == 'i')) { *huge = neg ? -1 : 1; *fl = *ce = 0; return 0; }          /* Infinity */
+    u128 M = 0;
+    int nd = 0, frac = 0, seen_dot = 0, any = 0, dropped = 0, sticky = 0;
+    for (; k < slen; k++) {
+        if (s[k] == '.') { if (seen_dot) return 1; seen_dot = 1; continue; }
+        if (s[k] < '0' || s[k] > '9') break;
+        any = 1;
+        int dg = s[k] - '0';
+        if (M == 0 && dg == 0) { if (seen_dot) frac++; continue; }
+        if (nd >= 36) { dropped++; sticky |= dg != 0; if (seen_dot) { /* a dropped fractional digit does not count */ } continue; }
+        M = M * 10 + (u128)dg; nd++;
+        if (seen_dot) frac++;
+    }
+    if (!any) return 1;
+    long ex = 0;
+    if (k < slen && (s[k] == 'e' || s[k] == 'E')) {
+        k++;
+        int en = 0;
+        if (k < slen && (s[k] == '-' || s[k] == '+')) en = s[k++] == '-';
+        int ed = 0;
+        for (; k < slen && s[k] >= '0' && s[k] <= '9'; k++) { if (ex < 100000) ex = ex * 10 + (s[k] - '0'); ed = 1; }
+        if (!ed) return 1;
+        if (en) ex = -ex;
+    }
+    if (k != slen) return 1;
+    if (M == 0) { *fl = *ce = 0; return 0; }
+    long e10 = ex - frac + dropped + scale;                              /* value * 10^scale = M * 10^e10 */
+    if (e10 >= 0) {
+        if (e10 + nd > 37) { *huge = neg ? -1 : 1; *fl = *ce = 0; return 0; }
+        for (long j = 0; j < e10; j++) M *= 10;
+        *fl = *ce = neg ? -(__int128)M : (__int128)M;
+        return 0;
+    }
+    long n = -e10;
+    if (n > 38) { *fl = neg ? -1 : 0; *ce = neg ? 0 : 1; return 0; }
+    u128 pw = 1;
+    for (long j = 0; j < n; j++) pw *= 10;
+    u128 q = M / pw, rem = M % pw;
+    int inexact = rem != 0 || sticky;
+    if (neg) { *fl = -((__int128)q + (inexact ? 1 : 0)); *ce = -(__int128)q; }
+    else { *fl = (__int128)q; *ce = (__int128)q + (inexact ? 1 : 0); }
+    return 0;
+}
+
 /* The range form of v9e_condition. */
 static void condition_range(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, V9TextCond *tc, int *dead) {
     int has_lo = (x->op & V9P_LO) != 0, has_hi = (x->op & V9P_HI) != 0;
@@ -1500,6 +1563,23 @@ static void condition_range(const V9ColInfo *ci, const V9Where *x, V9Pred out[2]
     V9Pred pr;
     memset(&pr, 0, sizeof pr);
     pr.col = ci->index; pr.op = V9P_RANGE;
+    if (ci->scale >= 0) {                                                 /* decimal64: bounds in the stored integers, rounded inward */
+        __int128 lo = 0, hi = 0, fl, ce;
+        int hg;
+        if (has_lo) {
+            if (dec_scaled(ci->scale, x->vt, x->i, x->d, x->s, x->slen, &fl, &ce, &hg)) { *dead = 2; return; }
+            if (hg > 0) { *dead = 1; return; }
+            if (hg == 0) { lo = lox ? fl + 1 : ce; if (lo > INT64_MAX) { *dead = 1; return; } if (lo < INT64_MIN) lo = INT64_MIN; pr.op |= V9P_LO; pr.i = (int64_t)lo; }
+        }
+        if (has_hi) {
+            if (dec_scaled(ci->scale, x->vt2, x->i2, x->d2, x->s2, x->slen2, &fl, &ce, &hg)) { *dead = 2; return; }
+            if (hg < 0) { *dead = 1; return; }
+            if (hg == 0) { hi = hix ? ce - 1 : fl; if (hi < INT64_MIN) { *dead = 1; return; } if (hi > INT64_MAX) hi = INT64_MAX; pr.op |= V9P_HI; pr.i2 = (int64_t)hi; }
+        }
+        if (!(pr.op & (V9P_LO | V9P_HI))) return;
+        out[(*nout)++] = pr;
+        return;
+    }
     switch (ci->kind) {
     case V9_TEXT:
         if ((has_lo && x->vt != V9W_STR) || (has_hi && x->vt2 != V9W_STR)) { *dead = 2; return; }
@@ -1551,6 +1631,13 @@ void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_
         return;
     }
     if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 1, 0.0};
+    if (ci->scale >= 0) {                                                 /* decimal64: an equality needs an exact multiple of the scale */
+        __int128 fl, ce;
+        int hg;
+        if (dec_scaled(ci->scale, x->vt, x->i, x->d, x->s, x->slen, &fl, &ce, &hg) || hg || fl != ce || fl > INT64_MAX || fl < INT64_MIN) { *dead = 1; return; }
+        out[(*nout)++] = (V9Pred){ci->index, 0, (int64_t)fl, 0.0};
+        return;
+    }
     switch (ci->kind) {
     case V9_TEXT:
         if (x->vt != V9W_STR) *dead = 1; else { tc->has = 1; tc->col = ci->index; tc->key = x->s; tc->klen = x->slen; tc->op = 0; }
@@ -1578,7 +1665,7 @@ void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_
         else out[(*nout)++] = (V9Pred){ci->index, 0, x->i, 0.0};
         break;
     default: {
-        int colf = ci->dtype == 9 || ci->dtype == 10;
+        int colf = ci->dtype == 9 || ci->dtype == 10 || ci->dtype == 11;
         if (x->vt == V9W_STR) { *dead = 1; break; }
         int isf = colf || x->vt == V9W_FLOAT;
         if (isf) out[(*nout)++] = (V9Pred){ci->index, 1, 0, x->vt == V9W_FLOAT ? x->d : (double)x->i};

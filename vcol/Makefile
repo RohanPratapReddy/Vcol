@@ -50,6 +50,7 @@ asan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/writer_check.c $(SRC) -o tests/writer_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/table_check.c $(SRC) -o tests/table_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/filter_check.c $(SRC) -o tests/filter_check_asan -ldl -lz -lm -lpthread
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/dec_check.c $(SRC) -o tests/dec_check_asan -ldl -lz -lm -lpthread
 
 .PHONY: fuzz9 replay9 tsan9 asan9
 

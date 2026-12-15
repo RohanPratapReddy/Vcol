@@ -87,6 +87,19 @@ def _smaller(a, b, level):
     return sb < sa
 
 
+def _decimals(data, scale, valid=None):
+    """Object array of decimal.Decimal from int64 unscaled values (None where invalid)."""
+    import decimal
+    q = decimal.Decimal(1).scaleb(-scale)
+    out = np.empty(len(data), dtype=object)
+    vals = data.tolist()
+    for i, v in enumerate(vals):
+        out[i] = decimal.Decimal(v).scaleb(-scale) if scale else decimal.Decimal(v)
+    if valid is not None:
+        out[~valid] = None
+    return out
+
+
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
                 threads=None, raw_text=False):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict. Everything happens in C (see stream.py).
@@ -110,6 +123,9 @@ def _first_row_types(t):
     out = {}
     for n in t.names:
         v = t.take(n, np.array([0], dtype=np.int64))
+        if t._rec(n)[1]["kind"] == core.K_DECIMAL:
+            out[n] = ("decimal", None, True)
+            continue
         out[n] = ("text" if v.dtype == object else "num", None if v.dtype == object else v.dtype, isinstance(v, np.ma.MaskedArray))
     return out
 
@@ -124,6 +140,12 @@ def _conform(chunk, types, names):
         v = chunk[n]
         a = np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v
         kind, dt, _ = types[n]
+        if kind == "decimal":
+            import decimal
+            if a.dtype != object or not all(x is None or (isinstance(x, (decimal.Decimal, int)) and not isinstance(x, bool)) for x in a):
+                raise LayoutError(f"{n}: appended values must be decimal.Decimal (or int) for a decimal column")
+            out[n] = a
+            continue
         is_text = a.dtype.kind in "USO" and (a.dtype != object or _is_text(a) or len(a) == 0 or all(x is None for x in a[:1000]))
         if (kind == "text") != is_text:
             raise LayoutError(f"{n}: appended values are {'text' if is_text else 'not text'} but the column is {'text' if kind == 'text' else 'numeric'}")
@@ -272,7 +294,7 @@ class Table:
         self._strs, self._text, self._perm, self._inv = {}, {}, None, None
         for ci, e in r.ext.items():
             k = e["kind"]
-            if k not in (K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM, K_PLAIN):
+            if k not in (K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM, K_PLAIN, core.K_DECIMAL):
                 raise LayoutError("unknown column kind")
             if k == K_PERM:
                 if r.names[ci] != PERM or r.parts[ci].dtype != np.dtype("u4") or r.parts[ci].pack == core.P_CONST and self.nrows > 1:
@@ -403,6 +425,9 @@ class Table:
             return out
         if k == K_DATETIME:
             return data.view(f"M8[{UNITS[e['param']]}]")
+        if k == core.K_DECIMAL:
+            out = _decimals(data, e["param"], valid)
+            return out
         if k == K_SCALED:
             out = data / 10.0 ** e["param"]
         elif k == K_BOOL:
@@ -528,6 +553,17 @@ class Table:
         if text not in ("dictionary", "string"):
             raise ValueError('text must be "dictionary" or "string"')
         names = list(names or self.names)
+        decs = [n for n in names if self._rec(n)[1]["kind"] == core.K_DECIMAL]
+        if decs:                                          # decimal64 columns (revision 2) become Arrow decimal128(38, scale)
+            rest = [n for n in names if n not in decs]
+            base = self.to_arrow(rest, text, threads) if rest else None
+            cols = {}
+            for n in names:
+                if n in decs:
+                    cols[n] = pa.array(self.column(n).tolist(), type=pa.decimal128(38, self._rec(n)[1]["param"]))
+                else:
+                    cols[n] = base[n]
+            return pa.table(cols)
         if getattr(self.r, "native", False):
             for n in names:
                 self._rec(n)
@@ -651,13 +687,59 @@ class Table:
             out[name] = v
         return out
 
+    def _decimal_preds(self, preds, ranges_too):
+        """Conditions on decimal columns in the stored (unscaled int64) domain: a value that has no exact representation at the column's scale matches
+        nothing; a range bound rounds inward. Returns the new dict, or None when some condition can match no row."""
+        import decimal
+        out = dict(preds)
+        for name, v in preds.items():
+            e = self._rec(name)[1]
+            if e["kind"] != core.K_DECIMAL:
+                continue
+            s = e["param"]
+
+            def unscaled(x, mode):
+                try:
+                    d = x if isinstance(x, decimal.Decimal) else decimal.Decimal(str(x)) if isinstance(x, float) else decimal.Decimal(x)
+                except (decimal.InvalidOperation, TypeError, ValueError):
+                    return None
+                u = d.scaleb(s)
+                if not u.is_finite():
+                    return None
+                return int(u.to_integral_value(rounding=mode))
+            if v is None:
+                continue
+            if isinstance(v, core.Range):
+                if not ranges_too:
+                    continue
+                lo = hi = None
+                if v.lo is not None:
+                    lo = unscaled(v.lo, decimal.ROUND_CEILING if not v.lo_open else decimal.ROUND_FLOOR)
+                    if lo is not None and v.lo_open:
+                        lo += 1
+                if v.hi is not None:
+                    hi = unscaled(v.hi, decimal.ROUND_FLOOR if not v.hi_open else decimal.ROUND_CEILING)
+                    if hi is not None and v.hi_open:
+                        hi -= 1
+                out[name] = core.Range(lo, hi)
+            else:
+                try:
+                    d = v if isinstance(v, decimal.Decimal) else decimal.Decimal(str(v)) if isinstance(v, float) else decimal.Decimal(v)
+                except (decimal.InvalidOperation, TypeError, ValueError):
+                    return None
+                u = d.scaleb(s)
+                if not u.is_finite() or u != u.to_integral_value():
+                    return None
+                out[name] = int(u)
+        return out
+
     def fetch(self, preds):
         """Rows (original numbers, ascending) where every column equals its value; None matches nulls."""
         self._wait()
         if getattr(self.r, "native", False):
             for name in preds:
                 self._rec(name)
-            return self.r.f.fetch(dict(preds))
+            return self.r.f.fetch(dict(preds))              # decimal conditions are parsed exactly in C
         ranges = {k: v for k, v in preds.items() if isinstance(v, core.Range)}
         if ranges:                                       # the reference reader: compare the decoded columns
             rest = {k: v for k, v in preds.items() if k not in ranges}
@@ -669,6 +751,9 @@ class Table:
                 keep &= self._in_range(name, rg)
             return np.nonzero(keep)[0].astype(np.int64)
         phys = {}
+        preds = self._decimal_preds(preds, False)
+        if preds is None:
+            return np.empty(0, np.int64)
         for name, v in preds.items():
             t = self._translate(name, v)
             if t is None:
@@ -717,6 +802,14 @@ class Table:
             conv = lambda x: x
             if a.dtype.kind == "f":
                 ok &= ~np.isnan(a)
+        if a.dtype == object:                            # text or decimals: compare only the values that exist
+            for i in np.nonzero(ok)[0]:
+                x = a[i]
+                if rg.lo is not None and not (x > rg.lo if rg.lo_open else x >= rg.lo):
+                    ok[i] = False
+                elif rg.hi is not None and not (x < rg.hi if rg.hi_open else x <= rg.hi):
+                    ok[i] = False
+            return ok
         if rg.lo is not None:
             lo = conv(rg.lo)
             ok &= (a > lo) if rg.lo_open else (a >= lo)

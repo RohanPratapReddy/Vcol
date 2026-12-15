@@ -12,7 +12,7 @@ sys.path.insert(0, ROOT + "/conformance")
 import make_vectors  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
-NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted"]
+NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted", "revision2"]
 
 
 def as_list(a):
