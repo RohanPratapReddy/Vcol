@@ -1,0 +1,1510 @@
+/* VCL9 engine: worker pool, LRU heap, segment datasets, locks with deadlock detection, optimistic and pessimistic commits. See vcol9_engine.h. */
+#define _GNU_SOURCE
+#include "vcol9_engine.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static int seterr(int code, char *err, size_t n, const char *fmt, ...) {
+    if (err && n) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err, n, fmt, ap);
+        va_end(ap);
+    }
+    return code;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+static uint64_t rand64(void) {
+    static __thread uint64_t st;
+    if (!st) {
+        uint64_t seed = 0;
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            if (read(fd, &seed, sizeof seed) != (ssize_t)sizeof seed) seed = 0;
+            close(fd);
+        }
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        st = seed ^ ((uint64_t)t.tv_nsec << 20) ^ ((uint64_t)getpid() << 40) ^ (uint64_t)(uintptr_t)&st ^ 0x9E3779B97F4A7C15ull;
+        if (!st) st = 1;
+    }
+    st ^= st << 13;
+    st ^= st >> 7;
+    st ^= st << 17;
+    return st;
+}
+
+static void sleep_ms_f(double ms) {
+    struct timespec t = {(time_t)(ms / 1000), (long)((ms - (double)((time_t)(ms / 1000)) * 1000) * 1e6)};
+    nanosleep(&t, NULL);
+}
+
+/* ================================================================= heap */
+typedef struct HEntry {
+    uint8_t *key;
+    size_t klen;
+    uint64_t hash;
+    uint8_t *val;
+    size_t vlen, size;
+    int refs;
+    int state;      /* 0 loading, 1 ready */
+    int orphan;     /* too large to keep: freed on its last release */
+    int borrowed;   /* val belongs to someone else (a cached string table of a V9File): never freed here */
+    struct HEntry *hnext, *lprev, *lnext;
+} HEntry;
+
+#define HBUCKETS 4096
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    HEntry *b[HBUCKETS];
+    HEntry *head, *tail;     /* head = most recently used */
+    uint64_t budget, used, entries, hits, misses, waits, evictions;
+} Heap;
+
+static uint64_t fnv(const uint8_t *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static void heap_unlink_lru(Heap *h, HEntry *e) {
+    if (e->lprev) e->lprev->lnext = e->lnext; else h->head = e->lnext;
+    if (e->lnext) e->lnext->lprev = e->lprev; else h->tail = e->lprev;
+    e->lprev = e->lnext = NULL;
+}
+
+static void heap_unlink_hash(Heap *h, HEntry *e) {
+    HEntry **pp = &h->b[e->hash % HBUCKETS];
+    while (*pp && *pp != e) pp = &(*pp)->hnext;
+    if (*pp) *pp = e->hnext;
+    e->hnext = NULL;
+}
+
+static void entry_free(HEntry *e) {
+    free(e->key);
+    if (!e->borrowed) free(e->val);
+    free(e);
+}
+
+/* Called with the mutex held: drops unreferenced least-recently-used entries until the budget is met (all of them when all = 1). */
+static void heap_evict(Heap *h, int all) {
+    HEntry *e = h->tail;
+    while (e && (all || h->used > h->budget)) {
+        HEntry *prev = e->lprev;
+        if (e->refs == 0) {
+            heap_unlink_lru(h, e);
+            heap_unlink_hash(h, e);
+            h->used -= e->size;
+            h->entries--;
+            h->evictions += all ? 0 : 1;
+            entry_free(e);
+        }
+        e = prev;
+    }
+}
+
+typedef int (*Loader)(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen);
+
+/* Single-flight: when several workers want the same missing key, one loads it and the others wait. *out is pinned until heap_release. */
+static int heap_get(Heap *h, const uint8_t *key, size_t klen, Loader load, void *ctx, HEntry **out, char *err, size_t errlen) {
+    uint64_t hv = fnv(key, klen);
+    HEntry *e = NULL;
+    if (h) {
+        int waited = 0;
+        pthread_mutex_lock(&h->m);
+        for (;;) {
+            for (e = h->b[hv % HBUCKETS]; e; e = e->hnext)
+                if (e->hash == hv && e->klen == klen && memcmp(e->key, key, klen) == 0) break;
+            if (!e) break;
+            if (e->state == 1) {
+                e->refs++;
+                heap_unlink_lru(h, e);
+                e->lnext = h->head;
+                if (h->head) h->head->lprev = e;
+                h->head = e;
+                if (!h->tail) h->tail = e;
+                h->hits++;
+                pthread_mutex_unlock(&h->m);
+                *out = e;
+                return 0;
+            }
+            if (!waited) { h->waits++; waited = 1; }
+            pthread_cond_wait(&h->c, &h->m);
+        }
+    }
+    e = calloc(1, sizeof *e);
+    uint8_t *k = malloc(klen ? klen : 1);
+    if (!e || !k) {
+        free(e);
+        free(k);
+        if (h) pthread_mutex_unlock(&h->m);
+        return seterr(V9E_ERR, err, errlen, "out of memory");
+    }
+    memcpy(k, key, klen);
+    e->key = k; e->klen = klen; e->hash = hv; e->refs = 1;
+    if (h) {
+        e->hnext = h->b[hv % HBUCKETS];
+        h->b[hv % HBUCKETS] = e;
+        h->misses++;
+        pthread_mutex_unlock(&h->m);
+    } else {
+        e->orphan = 1;
+    }
+    uint8_t *val = NULL;
+    size_t vlen = 0;
+    int borrowed = 0;
+    int rc = load(ctx, &val, &vlen, &borrowed, err, errlen);
+    if (h) pthread_mutex_lock(&h->m);
+    if (rc) {
+        if (h) {
+            heap_unlink_hash(h, e);
+            pthread_cond_broadcast(&h->c);
+            pthread_mutex_unlock(&h->m);
+        }
+        entry_free(e);
+        return rc;
+    }
+    e->val = val; e->vlen = vlen; e->size = vlen + klen + sizeof *e; e->state = 1; e->borrowed = borrowed;
+    if (h) {
+        if (e->size > h->budget) {
+            heap_unlink_hash(h, e);
+            e->orphan = 1;
+        } else {
+            e->lnext = h->head;
+            if (h->head) h->head->lprev = e;
+            h->head = e;
+            if (!h->tail) h->tail = e;
+            h->used += e->size;
+            h->entries++;
+            heap_evict(h, 0);
+        }
+        pthread_cond_broadcast(&h->c);
+        pthread_mutex_unlock(&h->m);
+    }
+    *out = e;
+    return 0;
+}
+
+static void heap_release(Heap *h, HEntry *e) {
+    if (!h) { entry_free(e); return; }
+    pthread_mutex_lock(&h->m);
+    e->refs--;
+    if (e->refs == 0 && e->orphan) {
+        pthread_mutex_unlock(&h->m);
+        entry_free(e);
+        return;
+    }
+    if (e->refs == 0 && h->used > h->budget) heap_evict(h, 0);
+    pthread_mutex_unlock(&h->m);
+}
+
+/* ================================================================= worker pool */
+typedef struct Group { pthread_mutex_t m; pthread_cond_t c; uint32_t pending; } Group;
+typedef struct Task { void (*fn)(void *, uint32_t); void *arg; Group *g; struct Task *next; } Task;
+typedef struct Pool {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    Task *head, *tail;
+    int stop;
+    uint32_t n;
+    pthread_t *th;
+    uint64_t ran;
+} Pool;
+typedef struct { Pool *p; uint32_t wid; } PoolArg;
+
+static void *pool_main(void *a) {
+    PoolArg *pa = a;
+    Pool *p = pa->p;
+    uint32_t wid = pa->wid;
+    for (;;) {
+        pthread_mutex_lock(&p->m);
+        while (!p->head && !p->stop) pthread_cond_wait(&p->c, &p->m);
+        if (!p->head) { pthread_mutex_unlock(&p->m); break; }
+        Task *t = p->head;
+        p->head = t->next;
+        if (!p->head) p->tail = NULL;
+        p->ran++;
+        pthread_mutex_unlock(&p->m);
+        t->fn(t->arg, wid);
+        pthread_mutex_lock(&t->g->m);
+        if (--t->g->pending == 0) pthread_cond_signal(&t->g->c);
+        pthread_mutex_unlock(&t->g->m);
+    }
+    return NULL;
+}
+
+/* Runs fn(args + i * stride, worker) for i < count on the pool and waits for all of them. Must not be called from a pool thread. */
+static int pool_run(Pool *p, void (*fn)(void *, uint32_t), void *args, size_t stride, uint32_t count) {
+    if (!count) return 0;
+    Task *ts = malloc(sizeof *ts * count);
+    if (!ts) return -1;
+    Group g = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, count};
+    for (uint32_t i = 0; i < count; i++) {
+        ts[i].fn = fn; ts[i].arg = (char *)args + i * stride; ts[i].g = &g; ts[i].next = NULL;
+    }
+    pthread_mutex_lock(&p->m);
+    for (uint32_t i = 0; i < count; i++) {
+        if (p->tail) p->tail->next = &ts[i]; else p->head = &ts[i];
+        p->tail = &ts[i];
+    }
+    pthread_cond_broadcast(&p->c);
+    pthread_mutex_unlock(&p->m);
+    pthread_mutex_lock(&g.m);
+    while (g.pending) pthread_cond_wait(&g.c, &g.m);
+    pthread_mutex_unlock(&g.m);
+    free(ts);
+    return 0;
+}
+
+/* ================================================================= manifests */
+typedef struct { char file[64]; uint64_t rows, bytes; } SegInfo;
+typedef struct { uint64_t version; char *schema; SegInfo *segs; uint32_t nseg; } Manifest;
+
+static void manifest_free(Manifest *m) {
+    free(m->schema);
+    free(m->segs);
+    memset(m, 0, sizeof *m);
+}
+
+static void manifest_path(const char *dir, uint64_t v, char *out, size_t n) {
+    snprintf(out, n, "%s/MANIFEST-%08llu.txt", dir, (unsigned long long)v);
+}
+
+/* Highest manifest version in dir (0 = none). */
+static uint64_t latest_version(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    uint64_t best = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        unsigned long long v;
+        char tail[8];
+        if (sscanf(de->d_name, "MANIFEST-%8llu.%7s", &v, tail) == 2 && strcmp(tail, "txt") == 0 && strlen(de->d_name) == 21 && v > best) best = v;
+    }
+    closedir(d);
+    return best;
+}
+
+static char *slurp(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size > (off_t)(64 << 20)) { close(fd); return NULL; }
+    char *b = malloc((size_t)st.st_size + 1);
+    if (!b) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, b + got, (size_t)st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    b[got] = 0;
+    if (len) *len = got;
+    return b;
+}
+
+static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, size_t errlen) {
+    char path[1200];
+    manifest_path(dir, v, path, sizeof path);
+    char *txt = slurp(path, NULL);
+    if (!txt) return seterr(V9E_ERR, err, errlen, "cannot read %s: %s", path, strerror(errno));
+    memset(m, 0, sizeof *m);
+    uint32_t cap = 0;
+    int ok = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(txt, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "VCOLDS ", 7) == 0) ok = 1;
+        else if (strncmp(line, "version ", 8) == 0) m->version = strtoull(line + 8, NULL, 10);
+        else if (strncmp(line, "schema", 6) == 0) {
+            free(m->schema);
+            m->schema = strdup(line[6] == ' ' ? line + 7 : "");
+        } else if (strncmp(line, "seg ", 4) == 0) {
+            char f[64];
+            unsigned long long r, b;
+            if (sscanf(line + 4, "%63s %llu %llu", f, &r, &b) != 3 || strncmp(f, "seg-", 4) != 0 || strchr(f, '/')) { ok = 0; break; }
+            if (m->nseg == cap) {
+                cap = cap ? cap * 2 : 16;
+                SegInfo *n = realloc(m->segs, cap * sizeof *n);
+                if (!n) { ok = 0; break; }
+                m->segs = n;
+            }
+            memcpy(m->segs[m->nseg].file, f, sizeof f);
+            m->segs[m->nseg].rows = r; m->segs[m->nseg].bytes = b;
+            m->nseg++;
+        }
+    }
+    free(txt);
+    if (!ok || m->version != v || !m->schema) {
+        manifest_free(m);
+        return seterr(V9E_ERR, err, errlen, "%s is not a valid manifest", path);
+    }
+    return 0;
+}
+
+static void fsync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+}
+
+/* Creates MANIFEST-<version> if it does not exist: 0 created, 1 exists already, -1 error. */
+static int manifest_cas(const char *dir, const Manifest *m, char *err, size_t errlen) {
+    char tmp[1200], fin[1200];
+    snprintf(tmp, sizeof tmp, "%s/.manifest-%016llx.tmp", dir, (unsigned long long)rand64());
+    manifest_path(dir, m->version, fin, sizeof fin);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return seterr(-1, err, errlen, "cannot write %s: %s", tmp, strerror(errno));
+    fprintf(f, "VCOLDS 1\nversion %llu\nschema %s\n", (unsigned long long)m->version, m->schema);
+    for (uint32_t i = 0; i < m->nseg; i++)
+        fprintf(f, "seg %s %llu %llu\n", m->segs[i].file, (unsigned long long)m->segs[i].rows, (unsigned long long)m->segs[i].bytes);
+    fflush(f);
+    fsync(fileno(f));
+    if (fclose(f)) { unlink(tmp); return seterr(-1, err, errlen, "cannot write %s", tmp); }
+    int rc = 0;
+    if (link(tmp, fin) != 0) rc = errno == EEXIST ? 1 : seterr(-1, err, errlen, "cannot commit %s: %s", fin, strerror(errno));
+    unlink(tmp);
+    if (rc == 0) fsync_dir(dir);
+    return rc;
+}
+
+int v9e_dataset_init(const char *dir, char *err, size_t errlen) {
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", dir, strerror(errno));
+    if (latest_version(dir)) return 0;
+    Manifest m = {1, (char *)"", NULL, 0};
+    int rc = manifest_cas(dir, &m, err, errlen);
+    return rc < 0 ? V9E_ERR : 0;
+}
+
+/* The schema of an open file as one token: hex name, dtype, itemsize, kind, param, validity per column. */
+static char *schema_sig(V9File *f) {
+    uint32_t n = v9_ncols(f);
+    size_t cap = 64;
+    for (uint32_t i = 0; i < n; i++) { uint32_t l; v9_col_name(f, i, &l); cap += 2 * (size_t)l + 64; }
+    char *s = malloc(cap), *p = s;
+    if (!s) return NULL;
+    *p = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t l;
+        const unsigned char *nm = (const unsigned char *)v9_col_name(f, i, &l);
+        for (uint32_t k = 0; k < l; k++) p += sprintf(p, "%02x", nm[k]);
+        p += sprintf(p, ",%d,%d,%d,%d,%d;", v9_col_dtype(f, i), v9_col_itemsize(f, i), v9_col_kind(f, i), (int)v9_col_param(f, i), v9_col_valid(f, i) != V9_NO_COL);
+    }
+    return s;
+}
+
+/* ================================================================= locks and deadlock detection */
+#define MAXTX 256
+#define MAXRES 256
+typedef struct { int used; uint64_t id; int aborted; int waiting; } LTxn;
+typedef struct { int used; char path[1024]; int owner; int count; char token[96]; } LRes;
+static pthread_mutex_t lm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lc = PTHREAD_COND_INITIALIZER;
+static LTxn txs[MAXTX];
+static LRes ress[MAXRES];
+static uint64_t next_txn_id = 1, n_deadlocks, n_lock_waits;
+
+int v9e_txn_begin(void) {
+    pthread_mutex_lock(&lm);
+    int slot = -1;
+    for (int i = 0; i < MAXTX; i++)
+        if (!txs[i].used) { slot = i; break; }
+    if (slot >= 0) {
+        txs[slot].used = 1; txs[slot].id = next_txn_id++; txs[slot].aborted = 0; txs[slot].waiting = -1;
+    }
+    pthread_mutex_unlock(&lm);
+    return slot;
+}
+
+/* With lm held: the youngest transaction of a waits-for cycle through `start`, -1 when `start` is in no cycle. */
+static int find_victim(int start) {
+    int seen[MAXTX], ns = 0, cur = start;
+    for (;;) {
+        seen[ns++] = cur;
+        int r = txs[cur].waiting;
+        if (r < 0) return -1;
+        int nxt = ress[r].owner;
+        if (nxt < 0) return -1;
+        if (nxt == start) {
+            int v = seen[0];
+            for (int i = 1; i < ns; i++) if (txs[seen[i]].id > txs[v].id) v = seen[i];
+            return v;
+        }
+        for (int i = 0; i < ns; i++) if (seen[i] == nxt) return -1;
+        if (ns >= MAXTX) return -1;
+        cur = nxt;
+    }
+}
+
+static int lockfile_stale(const char *path) {
+    char buf[160] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    struct stat st;
+    int have = fstat(fd, &st) == 0;
+    close(fd);
+    if (n > 0) {
+        long pid = strtol(buf, NULL, 10);
+        if (pid > 0 && pid != (long)getpid() && kill((pid_t)pid, 0) != 0 && errno == ESRCH) return 1;
+    }
+    return have && time(NULL) - st.st_mtime > 600;
+}
+
+static int file_lock(const char *key, const char *token, uint64_t deadline, char *err, size_t errlen) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/.lock", key);
+    double delay = 0.2;
+    for (;;) {
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
+        if (fd >= 0) {
+            ssize_t w = write(fd, token, strlen(token));
+            close(fd);
+            return w < 0 ? seterr(V9E_ERR, err, errlen, "cannot write %s", path) : 0;
+        }
+        if (errno != EEXIST) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", path, strerror(errno));
+        if (lockfile_stale(path)) { unlink(path); continue; }
+        if (now_ms() > deadline) return seterr(V9E_TIMEOUT, err, errlen, "timeout waiting for the lock file %s", path);
+        sleep_ms_f(delay);
+        if (delay < 10) delay *= 1.5;
+    }
+}
+
+static void file_unlock(const char *key, const char *token) {
+    char path[1100], buf[160] = {0};
+    snprintf(path, sizeof path, "%s/.lock", key);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n > 0 && strcmp(buf, token) == 0) unlink(path);
+}
+
+int v9e_lock(int txn, const char *dir, int timeout_ms, char *err, size_t errlen) {
+    char key[1024], rp[PATH_MAX];
+    if (txn < 0 || txn >= MAXTX) return seterr(V9E_ERR, err, errlen, "bad transaction");
+    if (!realpath(dir, rp)) return seterr(V9E_ERR, err, errlen, "cannot resolve %s: %s", dir, strerror(errno));
+    if (strlen(rp) >= sizeof key) return seterr(V9E_ERR, err, errlen, "path too long");
+    memcpy(key, rp, strlen(rp) + 1);
+    uint64_t deadline = now_ms() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms);
+    int waited = 0, slot = -1;
+    pthread_mutex_lock(&lm);
+    for (;;) {
+        if (txs[txn].aborted) {
+            txs[txn].aborted = 0;
+            txs[txn].waiting = -1;
+            pthread_mutex_unlock(&lm);
+            return seterr(V9E_DEADLOCK, err, errlen, "transaction %llu aborted to break a deadlock", (unsigned long long)txs[txn].id);
+        }
+        int found = -1, freeslot = -1;
+        for (int i = 0; i < MAXRES; i++) {
+            if (ress[i].used && strcmp(ress[i].path, key) == 0) { found = i; break; }
+            if (!ress[i].used && freeslot < 0) freeslot = i;
+        }
+        if (found >= 0 && ress[found].owner == txn) {
+            ress[found].count++;
+            pthread_mutex_unlock(&lm);
+            return 0;
+        }
+        if (found < 0) {
+            if (freeslot < 0) { pthread_mutex_unlock(&lm); return seterr(V9E_ERR, err, errlen, "too many locks"); }
+            slot = freeslot;
+            ress[slot].used = 1; ress[slot].owner = txn; ress[slot].count = 0;
+            snprintf(ress[slot].path, sizeof ress[slot].path, "%s", key);
+            snprintf(ress[slot].token, sizeof ress[slot].token, "%d:%d:%016llx", (int)getpid(), txn, (unsigned long long)rand64());
+            txs[txn].waiting = -1;
+            break;
+        }
+        txs[txn].waiting = found;
+        int victim = find_victim(txn);
+        if (victim == txn) {
+            txs[txn].waiting = -1;
+            n_deadlocks++;
+            pthread_mutex_unlock(&lm);
+            return seterr(V9E_DEADLOCK, err, errlen, "deadlock: transaction %llu chosen as the victim waiting for %s", (unsigned long long)txs[txn].id, key);
+        }
+        if (victim >= 0) {
+            txs[victim].aborted = 1;
+            n_deadlocks++;
+            pthread_cond_broadcast(&lc);
+        }
+        if (!waited) { n_lock_waits++; waited = 1; }
+        uint64_t now = now_ms();
+        if (now >= deadline) {
+            txs[txn].waiting = -1;
+            pthread_mutex_unlock(&lm);
+            return seterr(V9E_TIMEOUT, err, errlen, "timeout waiting for %s", key);
+        }
+        uint64_t left = deadline - now;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t add = left < 20 ? left : 20;
+        ts.tv_nsec += (long)(add * 1000000);
+        ts.tv_sec += ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        pthread_cond_timedwait(&lc, &lm, &ts);
+    }
+    char token[96];
+    snprintf(token, sizeof token, "%s", ress[slot].token);
+    pthread_mutex_unlock(&lm);
+    int rc = file_lock(key, token, deadline, err, errlen);
+    pthread_mutex_lock(&lm);
+    if (rc) {
+        ress[slot].used = 0;
+        pthread_cond_broadcast(&lc);
+    } else {
+        ress[slot].count = 1;
+    }
+    pthread_mutex_unlock(&lm);
+    return rc;
+}
+
+void v9e_unlock_all(int txn) {
+    if (txn < 0 || txn >= MAXTX) return;
+    pthread_mutex_lock(&lm);
+    for (int i = 0; i < MAXRES; i++) {
+        if (ress[i].used && ress[i].owner == txn) {
+            file_unlock(ress[i].path, ress[i].token);
+            ress[i].used = 0;
+        }
+    }
+    txs[txn].used = 0;
+    txs[txn].waiting = -1;
+    txs[txn].aborted = 0;
+    pthread_cond_broadcast(&lc);
+    pthread_mutex_unlock(&lm);
+}
+
+void v9e_lock_stats(uint64_t out[2]) {
+    pthread_mutex_lock(&lm);
+    out[0] = n_deadlocks;
+    out[1] = n_lock_waits;
+    pthread_mutex_unlock(&lm);
+}
+
+/* ================================================================= commit protocols */
+int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, int timeout_ms, uint32_t max_retries,
+                uint64_t *version, uint32_t *retries, char *err, size_t errlen) {
+    int rc = 0, own = -1;
+    char final_path[1200] = {0}, lockpath[1200];
+    const char *cleanup = segpath;
+    char *sig = NULL;
+    Manifest cur = {0};
+    uint64_t deadline = now_ms() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms);
+    uint32_t tries = 0;
+    if (retries) *retries = 0;
+
+    V9File *f = v9_open_path(segpath, 0, err, errlen);
+    if (!f) { unlink(segpath); return V9E_ERR; }
+    uint64_t rows = v9_nrows(f);
+    sig = schema_sig(f);
+    v9_close(f);
+    struct stat st;
+    if (!sig || stat(segpath, &st)) { free(sig); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot stat %s", segpath); }
+    snprintf(final_path, sizeof final_path, "%s/seg-%016llx.vcol", dir, (unsigned long long)rand64());
+    const char *base = strrchr(final_path, '/') + 1;
+    SegInfo seg;
+    memset(&seg, 0, sizeof seg);
+    snprintf(seg.file, sizeof seg.file, "%s", base);
+    seg.rows = rows; seg.bytes = (uint64_t)st.st_size;
+    if (rename(segpath, final_path) != 0) { free(sig); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot move %s into the dataset: %s", segpath, strerror(errno)); }
+    cleanup = final_path;
+
+    if (pessimistic) {
+        if (txn < 0) { own = txn = v9e_txn_begin(); if (txn < 0) { rc = seterr(V9E_ERR, err, errlen, "too many transactions"); goto done; } }
+        rc = v9e_lock(txn, dir, timeout_ms, err, errlen);
+        if (rc) goto done;
+    }
+    snprintf(lockpath, sizeof lockpath, "%s/.lock", dir);
+    for (;;) {
+        uint64_t v = latest_version(dir);
+        if (!v || manifest_read(dir, v, &cur, err, errlen)) { if (v) rc = V9E_ERR; else rc = seterr(V9E_ERR, err, errlen, "%s is not a dataset", dir); goto done; }
+        if (cur.schema[0] && strcmp(cur.schema, sig) != 0) { rc = seterr(V9E_SCHEMA, err, errlen, "the segment's columns do not match the dataset's"); goto done; }
+        if (!pessimistic) {                                           /* wait out a pessimistic holder; commits by others are fine */
+            double d = 0.2;
+            while (access(lockpath, F_OK) == 0 && !lockfile_stale(lockpath)) {
+                if (now_ms() > deadline) { rc = seterr(V9E_TIMEOUT, err, errlen, "timeout waiting for the lock on %s", dir); goto done; }
+                sleep_ms_f(d);
+                if (d < 5) d *= 1.5;
+            }
+        }
+        SegInfo *ns = malloc((cur.nseg + 1) * sizeof *ns);
+        char *sc = strdup(cur.schema[0] ? cur.schema : sig);
+        if (!ns || !sc) { free(ns); free(sc); rc = seterr(V9E_ERR, err, errlen, "out of memory"); goto done; }
+        if (cur.nseg) memcpy(ns, cur.segs, cur.nseg * sizeof *ns);
+        ns[cur.nseg] = seg;
+        Manifest nm = {v + 1, sc, ns, cur.nseg + 1};
+        int c = manifest_cas(dir, &nm, err, errlen);
+        free(ns);
+        free(sc);
+        if (c < 0) { rc = V9E_ERR; goto done; }
+        manifest_free(&cur);
+        if (c == 0) {
+            if (version) *version = v + 1;
+            cleanup = NULL;
+            rc = 0;
+            goto done;
+        }
+        tries++;
+        if (retries) *retries = tries;
+        if (tries > max_retries) { rc = seterr(V9E_CONFLICT, err, errlen, "gave up after %u lost commits", tries); goto done; }
+        double cap = 0.05 * (tries < 40 ? tries : 40);
+        sleep_ms_f((double)(rand64() % 1000) / 1000.0 * (cap > 5 ? 5 : cap) + 0.01);
+    }
+done:
+    manifest_free(&cur);
+    free(sig);
+    if (cleanup) unlink(cleanup);
+    if (own >= 0) v9e_unlock_all(own);
+    return rc;
+}
+
+int v9e_vacuum(const char *dir, uint32_t keep, uint32_t *removed, char *err, size_t errlen) {
+    if (keep < 1) keep = 1;
+    uint64_t latest = latest_version(dir);
+    if (!latest) return seterr(V9E_ERR, err, errlen, "%s is not a dataset", dir);
+    uint64_t first = latest >= keep ? latest - keep + 1 : 1;
+    size_t cap = 1 << 16, len = 0;
+    char *live = malloc(cap);
+    if (!live) return seterr(V9E_ERR, err, errlen, "out of memory");
+    live[0] = 0;
+    for (uint64_t v = first; v <= latest; v++) {
+        Manifest m;
+        if (manifest_read(dir, v, &m, NULL, 0)) continue;
+        for (uint32_t i = 0; i < m.nseg; i++) {
+            size_t l = strlen(m.segs[i].file) + 2;
+            if (len + l + 1 > cap) { cap = (len + l) * 2; char *n = realloc(live, cap); if (!n) { free(live); manifest_free(&m); return seterr(V9E_ERR, err, errlen, "out of memory"); } live = n; }
+            len += (size_t)sprintf(live + len, "|%s|", m.segs[i].file);
+        }
+        manifest_free(&m);
+    }
+    for (uint64_t v = 1; v < first; v++) {
+        char p[1200];
+        manifest_path(dir, v, p, sizeof p);
+        unlink(p);
+    }
+    uint32_t n = 0;
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        size_t l = strlen(de->d_name);
+        if (l > 9 && strncmp(de->d_name, "seg-", 4) == 0 && strcmp(de->d_name + l - 5, ".vcol") == 0) {
+            char pat[300], p[1200];
+            snprintf(pat, sizeof pat, "|%s|", de->d_name);
+            if (!strstr(live, pat)) {
+                snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+                if (unlink(p) == 0) n++;
+            }
+        }
+    }
+    if (d) closedir(d);
+    free(live);
+    if (removed) *removed = n;
+    return 0;
+}
+
+/* ================================================================= engine */
+struct V9Engine {
+    char dir[1024];
+    Manifest man;
+    uint64_t *base;          /* first global row of each segment; base[nseg] = total */
+    uint32_t workers;
+    Pool pool;
+    Heap *heap;
+    V9File **handles;        /* [seg * workers + worker], opened by the worker that uses it */
+    V9File *meta;            /* first segment, read for column metadata only */
+    uint32_t ncols;
+};
+
+static V9File *handle(V9Engine *e, uint32_t seg, uint32_t wid, char *err, size_t errlen) {
+    V9File **slot = &e->handles[(size_t)seg * e->workers + wid];
+    if (!*slot) {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[seg].file);
+        *slot = v9_open_path(p, 0, err, errlen);
+    }
+    return *slot;
+}
+
+V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint64_t version, char *err, size_t errlen) {
+    V9Engine *e = calloc(1, sizeof *e);
+    if (!e) { seterr(0, err, errlen, "out of memory"); return NULL; }
+    snprintf(e->dir, sizeof e->dir, "%s", dir);
+    if (!workers) { long c = sysconf(_SC_NPROCESSORS_ONLN); workers = c < 1 ? 1 : (uint32_t)c; }
+    if (workers > 256) workers = 256;
+    e->workers = workers;
+    uint64_t v = version ? version : latest_version(dir);
+    if (!v) { seterr(0, err, errlen, "%s is not a dataset", dir); free(e); return NULL; }
+    if (manifest_read(dir, v, &e->man, err, errlen)) { free(e); return NULL; }
+    e->base = calloc((size_t)e->man.nseg + 1, sizeof *e->base);
+    e->handles = calloc((size_t)e->man.nseg * workers + 1, sizeof *e->handles);
+    if (!e->base || !e->handles) goto fail;
+    for (uint32_t i = 0; i < e->man.nseg; i++) e->base[i + 1] = e->base[i] + e->man.segs[i].rows;
+    if (e->man.nseg) {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", dir, e->man.segs[0].file);
+        e->meta = v9_open_path(p, 0, err, errlen);
+        if (!e->meta) goto fail;
+        e->ncols = v9_ncols(e->meta);
+    }
+    if (cache_bytes) {
+        e->heap = calloc(1, sizeof *e->heap);
+        if (!e->heap) goto fail;
+        pthread_mutex_init(&e->heap->m, NULL);
+        pthread_cond_init(&e->heap->c, NULL);
+        e->heap->budget = cache_bytes;
+    }
+    pthread_mutex_init(&e->pool.m, NULL);
+    pthread_cond_init(&e->pool.c, NULL);
+    e->pool.th = calloc(workers, sizeof(pthread_t));
+    PoolArg *pa = calloc(workers, sizeof *pa);
+    if (!e->pool.th || !pa) { free(pa); goto fail; }
+    e->pool.n = 0;
+    for (uint32_t i = 0; i < workers; i++) {
+        pa[i].p = &e->pool; pa[i].wid = i;
+        if (pthread_create(&e->pool.th[i], NULL, pool_main, &pa[i])) break;
+        e->pool.n++;
+    }
+    /* the PoolArg array is kept alive in the pool for the thread's lifetime */
+    e->pool.ran = 0;
+    e->handles[(size_t)e->man.nseg * workers] = (V9File *)pa;     /* spare slot: owner of pa, freed in v9e_close */
+    if (e->pool.n != workers) { seterr(0, err, errlen, "cannot start worker threads"); v9e_close(e); return NULL; }
+    return e;
+fail:
+    seterr(0, err, errlen, "cannot open the engine (%s)", err && err[0] ? err : "out of memory");
+    free(e->base);
+    free(e->handles);
+    if (e->meta) v9_close(e->meta);
+    free(e->heap);
+    manifest_free(&e->man);
+    free(e);
+    return NULL;
+}
+
+void v9e_close(V9Engine *e) {
+    if (!e) return;
+    pthread_mutex_lock(&e->pool.m);
+    e->pool.stop = 1;
+    pthread_cond_broadcast(&e->pool.c);
+    pthread_mutex_unlock(&e->pool.m);
+    for (uint32_t i = 0; i < e->pool.n; i++) pthread_join(e->pool.th[i], NULL);
+    free(e->pool.th);
+    free(e->handles[(size_t)e->man.nseg * e->workers]);
+    for (size_t i = 0; i < (size_t)e->man.nseg * e->workers; i++) if (e->handles[i]) v9_close(e->handles[i]);
+    free(e->handles);
+    if (e->meta) v9_close(e->meta);
+    if (e->heap) {
+        heap_evict(e->heap, 1);
+        free(e->heap);
+    }
+    free(e->base);
+    manifest_free(&e->man);
+    free(e);
+}
+
+uint64_t v9e_version(const V9Engine *e) { return e->man.version; }
+uint64_t v9e_nrows(const V9Engine *e) { return e->base[e->man.nseg]; }
+uint32_t v9e_nsegments(const V9Engine *e) { return e->man.nseg; }
+uint64_t v9e_segment_rows(const V9Engine *e, uint32_t s) { return s < e->man.nseg ? e->man.segs[s].rows : 0; }
+const char *v9e_segment_file(const V9Engine *e, uint32_t s) { return s < e->man.nseg ? e->man.segs[s].file : NULL; }
+
+void v9e_stats(const V9Engine *e, uint64_t out[8]) {
+    memset(out, 0, 8 * sizeof *out);
+    if (e->heap) {
+        Heap *h = e->heap;
+        pthread_mutex_lock(&h->m);
+        out[0] = h->hits; out[1] = h->misses; out[2] = h->waits; out[3] = h->evictions; out[4] = h->used; out[5] = h->entries; out[7] = h->budget;
+        pthread_mutex_unlock(&h->m);
+    }
+    out[6] = e->pool.ran;
+}
+
+void v9e_cache_clear(V9Engine *e) {
+    if (!e->heap) return;
+    pthread_mutex_lock(&e->heap->m);
+    heap_evict(e->heap, 1);
+    pthread_mutex_unlock(&e->heap->m);
+}
+
+/* ---- fetch ---- */
+static size_t pred_key(const char *file, const V9Pred *p, uint32_t n, uint8_t *k) {
+    size_t o = (size_t)snprintf((char *)k, 80, "%s", file);
+    k[o++] = 1; k[o++] = 'F';
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(k + o, &p[i].col, 4); o += 4;
+        int32_t fl = p[i].is_float ? 1 : 0;
+        memcpy(k + o, &fl, 4); o += 4;
+        memcpy(k + o, &p[i].i, 8); o += 8;
+        memcpy(k + o, &p[i].d, 8); o += 8;
+    }
+    return o;
+}
+
+typedef struct { V9File *f; const V9Pred *p; uint32_t n; } FetchCtx;
+static int fetch_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
+    FetchCtx *c = ctx;
+    *borrowed = 0;
+    uint64_t *rows = NULL, cnt = 0;
+    if (v9_fetch(c->f, c->p, c->n, &rows, &cnt, err, errlen)) return V9E_ERR;
+    *val = (uint8_t *)rows;                           /* ownership passes to the heap entry (freed with free) */
+    *len = (size_t)cnt * 8;
+    return 0;
+}
+
+/* Local rows of one segment for the predicates, pinned in the heap (or private when there is no heap). */
+static int seg_fetch(V9Engine *e, uint32_t seg, uint32_t wid, const V9Pred *p, uint32_t n, HEntry **ent, char *err, size_t errlen) {
+    V9File *f = handle(e, seg, wid, err, errlen);
+    if (!f) return V9E_ERR;
+    uint8_t key[96 + 24 * 16];
+    if (n > 16) return seterr(V9E_ERR, err, errlen, "at most 16 predicates");
+    size_t kl = pred_key(e->man.segs[seg].file, p, n, key);
+    FetchCtx c = {f, p, n};
+    return heap_get(e->heap, key, kl, fetch_load, &c, ent, err, errlen);
+}
+
+typedef struct {
+    V9Engine *e; uint32_t seg, inner; const V9Pred *p; uint32_t n;
+    uint64_t *rows; uint64_t cnt; int rc; char err[256];
+} FetchJob;
+
+static void fetch_task(void *a, uint32_t wid) {
+    FetchJob *j = a;
+    v9_set_thread_limit(j->inner);
+    HEntry *ent;
+    j->rc = seg_fetch(j->e, j->seg, wid, j->p, j->n, &ent, j->err, sizeof j->err);
+    if (j->rc) return;
+    j->cnt = ent->vlen / 8;
+    j->rows = malloc(ent->vlen ? ent->vlen : 1);
+    if (!j->rows) j->rc = seterr(V9E_ERR, j->err, sizeof j->err, "out of memory");
+    else {
+        uint64_t b = j->e->base[j->seg];
+        const uint64_t *src = (const uint64_t *)(const void *)ent->val;
+        for (uint64_t i = 0; i < j->cnt; i++) j->rows[i] = src[i] + b;
+    }
+    heap_release(j->e->heap, ent);
+}
+
+static uint32_t inner_threads(const V9Engine *e, uint32_t ntasks) {
+    uint32_t par = ntasks < e->workers ? ntasks : e->workers;
+    uint32_t t = par ? e->workers / par : 1;
+    return t ? t : 1;
+}
+
+int v9e_fetch(V9Engine *e, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
+    uint32_t ns = e->man.nseg;
+    *rows = NULL;
+    *count = 0;
+    FetchJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    for (uint32_t i = 0; i < ns; i++) { jobs[i].e = e; jobs[i].seg = i; jobs[i].p = preds; jobs[i].n = n; jobs[i].inner = inner_threads(e, ns); }
+    pool_run(&e->pool, fetch_task, jobs, sizeof *jobs, ns);
+    int rc = 0;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < ns; i++) {
+        if (jobs[i].rc && !rc) rc = seterr(jobs[i].rc, err, errlen, "%s", jobs[i].err);
+        total += jobs[i].cnt;
+    }
+    if (!rc) {
+        uint64_t *out = malloc(total ? total * 8 : 1);
+        if (!out) rc = seterr(V9E_ERR, err, errlen, "out of memory");
+        else {
+            uint64_t o = 0;
+            for (uint32_t i = 0; i < ns; i++) { if (jobs[i].cnt) memcpy(out + o, jobs[i].rows, jobs[i].cnt * 8); o += jobs[i].cnt; }
+            *rows = out;
+            *count = total;
+        }
+    }
+    for (uint32_t i = 0; i < ns; i++) free(jobs[i].rows);
+    free(jobs);
+    return rc;
+}
+
+int v9e_fetch_jobs(V9Engine *e, uint32_t nj, const uint32_t *segs, const V9Pred *preds, const uint32_t *npreds, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+    FetchJob *jobs = calloc(nj ? nj : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < nj; i++) {
+        if (segs[i] >= e->man.nseg) { free(jobs); return seterr(V9E_ERR, err, errlen, "no such segment"); }
+        jobs[i].e = e; jobs[i].seg = segs[i]; jobs[i].p = preds + o; jobs[i].n = npreds[i]; jobs[i].inner = inner_threads(e, nj);
+        o += npreds[i];
+    }
+    pool_run(&e->pool, fetch_task, jobs, sizeof *jobs, nj);
+    int rc = 0;
+    for (uint32_t i = 0; i < nj; i++) {
+        if (jobs[i].rc && !rc) rc = seterr(jobs[i].rc, err, errlen, "%s", jobs[i].err);
+        rows[i] = jobs[i].rows;
+        counts[i] = jobs[i].cnt;
+    }
+    if (rc) for (uint32_t i = 0; i < nj; i++) { free(rows[i]); rows[i] = NULL; counts[i] = 0; }
+    free(jobs);
+    return rc;
+}
+
+/* ---- take and column reads ---- */
+typedef struct { V9Engine *e; uint32_t seg, col; const uint64_t *rows; uint64_t n; void *out; int rc; char err[256]; } TakeJob;
+
+static void take_task(void *a, uint32_t wid) {
+    TakeJob *j = a;
+    v9_set_thread_limit(1);
+    if (!j->n) return;
+    V9File *f = handle(j->e, j->seg, wid, j->err, sizeof j->err);
+    if (!f) { j->rc = V9E_ERR; return; }
+    uint64_t *loc = malloc(j->n * 8);
+    if (!loc) { j->rc = seterr(V9E_ERR, j->err, sizeof j->err, "out of memory"); return; }
+    uint64_t b = j->e->base[j->seg];
+    for (uint64_t i = 0; i < j->n; i++) loc[i] = j->rows[i] - b;
+    uint64_t isz = (uint64_t)v9_col_itemsize(f, j->col);
+    if (v9_take(f, j->col, loc, j->n, j->out, j->n * isz, j->err, sizeof j->err)) j->rc = V9E_ERR;
+    free(loc);
+}
+
+int v9e_take(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+    if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
+    uint64_t isz = (uint64_t)v9_col_itemsize(e->meta, col);
+    if (out_bytes != n * isz) return seterr(V9E_ERR, err, errlen, "output buffer has the wrong size");
+    uint32_t ns = e->man.nseg;
+    TakeJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    uint64_t i = 0;
+    for (uint32_t s = 0; s < ns; s++) {
+        uint64_t lo = i;
+        while (i < n && rows[i] < e->base[s + 1]) {
+            if (rows[i] < e->base[s] || (i > lo && rows[i] < rows[i - 1])) { free(jobs); return seterr(V9E_ERR, err, errlen, "rows must be ascending"); }
+            i++;
+        }
+        jobs[s].e = e; jobs[s].seg = s; jobs[s].col = col; jobs[s].rows = rows + lo; jobs[s].n = i - lo; jobs[s].out = (char *)out + lo * isz;
+    }
+    if (i != n) { free(jobs); return seterr(V9E_ERR, err, errlen, "row id beyond the dataset"); }
+    pool_run(&e->pool, take_task, jobs, sizeof *jobs, ns);
+    int rc = 0;
+    for (uint32_t s = 0; s < ns; s++) if (jobs[s].rc && !rc) rc = seterr(jobs[s].rc, err, errlen, "%s", jobs[s].err);
+    free(jobs);
+    return rc;
+}
+
+typedef struct { V9Engine *e; uint32_t seg, col; uint64_t isz; void *out; int rc; char err[256]; } ColJob;
+typedef struct { V9File *f; uint32_t col; uint64_t bytes; } ColCtx;
+
+static int col_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
+    ColCtx *c = ctx;
+    *borrowed = 0;
+    uint8_t *b = malloc(c->bytes ? c->bytes : 1);
+    if (!b) return seterr(V9E_ERR, err, errlen, "out of memory");
+    if (v9_read_column(c->f, c->col, b, c->bytes, err, errlen)) { free(b); return V9E_ERR; }
+    *val = b;
+    *len = (size_t)c->bytes;
+    return 0;
+}
+
+static void col_task(void *a, uint32_t wid) {
+    ColJob *j = a;
+    v9_set_thread_limit(1);
+    V9Engine *e = j->e;
+    V9File *f = handle(e, j->seg, wid, j->err, sizeof j->err);
+    if (!f) { j->rc = V9E_ERR; return; }
+    uint64_t bytes = e->man.segs[j->seg].rows * j->isz;
+    if (!e->heap) {
+        if (v9_read_column(f, j->col, j->out, bytes, j->err, sizeof j->err)) j->rc = V9E_ERR;
+        return;
+    }
+    uint8_t key[96];
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[j->seg].file);
+    key[kl++] = 1; key[kl++] = 'C';
+    memcpy(key + kl, &j->col, 4); kl += 4;
+    ColCtx c = {f, j->col, bytes};
+    HEntry *ent;
+    j->rc = heap_get(e->heap, key, kl, col_load, &c, &ent, j->err, sizeof j->err);
+    if (j->rc) return;
+    memcpy(j->out, ent->val, bytes);
+    heap_release(e->heap, ent);
+}
+
+int v9e_read_column(V9Engine *e, uint32_t col, void *out, uint64_t out_bytes, char *err, size_t errlen) {
+    if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
+    uint64_t isz = (uint64_t)v9_col_itemsize(e->meta, col);
+    if (out_bytes != e->base[e->man.nseg] * isz) return seterr(V9E_ERR, err, errlen, "output buffer has the wrong size");
+    uint32_t ns = e->man.nseg;
+    ColJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    for (uint32_t s = 0; s < ns; s++) { jobs[s].e = e; jobs[s].seg = s; jobs[s].col = col; jobs[s].isz = isz; jobs[s].out = (char *)out + e->base[s] * isz; }
+    pool_run(&e->pool, col_task, jobs, sizeof *jobs, ns);
+    int rc = 0;
+    for (uint32_t s = 0; s < ns; s++) if (jobs[s].rc && !rc) rc = seterr(jobs[s].rc, err, errlen, "%s", jobs[s].err);
+    free(jobs);
+    return rc;
+}
+
+/* ---- text: string tables shared through the heap, lookups and gathers in C ---- */
+typedef struct { V9File *f; uint32_t col; } TextCtx;
+static int text_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
+    TextCtx *c = ctx;
+    const uint8_t *blob;
+    uint64_t n;
+    if (v9_text_table(c->f, c->col, &blob, &n, err, errlen)) return V9E_ERR;
+    *val = (uint8_t *)(uintptr_t)blob;                  /* owned by the V9File, immutable once built, valid until the engine closes */
+    *len = (size_t)n;
+    *borrowed = 1;
+    return 0;
+}
+
+/* The verified string table (count + 1 u32 offsets, then the UTF-8 bytes) of one segment, pinned until heap_release. */
+static int seg_text(V9Engine *e, uint32_t seg, uint32_t col, uint32_t wid, HEntry **ent, uint32_t *count, char *err, size_t errlen) {
+    V9File *f = handle(e, seg, wid, err, errlen);
+    if (!f) return V9E_ERR;
+    uint8_t key[96];
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[seg].file);
+    key[kl++] = 1; key[kl++] = 'T';
+    memcpy(key + kl, &col, 4); kl += 4;
+    TextCtx c = {f, col};
+    *count = v9_col_count(f, col);
+    return heap_get(e->heap, key, kl, text_load, &c, ent, err, errlen);
+}
+
+typedef struct { V9Engine *e; uint32_t seg, col; const uint8_t *key; uint64_t klen; int64_t idx; int rc; char err[256]; } FindJob;
+
+static void find_task(void *a, uint32_t wid) {
+    FindJob *j = a;
+    v9_set_thread_limit(1);
+    HEntry *ent;
+    uint32_t cnt;
+    j->idx = -1;
+    j->rc = seg_text(j->e, j->seg, j->col, wid, &ent, &cnt, j->err, sizeof j->err);
+    if (j->rc) return;
+    const uint8_t *raw = ent->val, *body = raw + 4ull * (cnt + 1ull);
+    uint64_t lo = 0, hi = cnt;
+    while (lo < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        uint32_t a0, b0;
+        memcpy(&a0, raw + 4 * mid, 4);
+        memcpy(&b0, raw + 4 * (mid + 1), 4);
+        uint64_t l = b0 - a0, m = l < j->klen ? l : j->klen;
+        int d = memcmp(body + a0, j->key, (size_t)m);
+        if (d == 0) d = l < j->klen ? -1 : l > j->klen;
+        if (d < 0) lo = mid + 1; else hi = mid;
+    }
+    if (lo < cnt) {
+        uint32_t a0, b0;
+        memcpy(&a0, raw + 4 * lo, 4);
+        memcpy(&b0, raw + 4 * (lo + 1), 4);
+        if (b0 - a0 == j->klen && memcmp(body + a0, j->key, (size_t)j->klen) == 0) j->idx = (int64_t)lo;
+    }
+    heap_release(j->e->heap, ent);
+}
+
+int v9e_text_find(V9Engine *e, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen) {
+    uint32_t ns = e->man.nseg;
+    FindJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    for (uint32_t s = 0; s < ns; s++) { jobs[s].e = e; jobs[s].seg = s; jobs[s].col = col; jobs[s].key = key; jobs[s].klen = klen; }
+    pool_run(&e->pool, find_task, jobs, sizeof *jobs, ns);
+    int rc = 0;
+    for (uint32_t s = 0; s < ns; s++) {
+        if (jobs[s].rc && !rc) rc = seterr(jobs[s].rc, err, errlen, "%s", jobs[s].err);
+        idx[s] = jobs[s].idx;
+    }
+    free(jobs);
+    return rc;
+}
+
+typedef struct {
+    V9Engine *e; uint32_t seg, col; const uint64_t *rows; uint64_t n;
+    uint64_t *off;          /* global output offsets, n_total + 1 entries */
+    uint64_t first;         /* index of this segment's first row in the output */
+    uint8_t *data;
+    uint64_t base;          /* byte offset of this segment's strings in data */
+    uint64_t *rel;          /* n + 1 cumulative lengths within the segment */
+    uint32_t *ids;
+    HEntry *ent;
+    uint32_t cnt;
+    int rc; char err[256];
+} TextJob;
+
+static void text_len_task(void *a, uint32_t wid) {
+    TextJob *j = a;
+    v9_set_thread_limit(1);
+    if (!j->n) return;
+    j->rc = seg_text(j->e, j->seg, j->col, wid, &j->ent, &j->cnt, j->err, sizeof j->err);
+    if (j->rc) return;
+    V9File *f = handle(j->e, j->seg, wid, j->err, sizeof j->err);
+    uint64_t isz = (uint64_t)v9_col_itemsize(f, j->col);
+    uint8_t *raw = malloc(j->n * isz);
+    j->ids = malloc(j->n * 4);
+    j->rel = malloc((j->n + 1) * 8);
+    uint64_t *loc = malloc(j->n * 8);
+    if (!raw || !j->ids || !j->rel || !loc) { j->rc = seterr(V9E_ERR, j->err, sizeof j->err, "out of memory"); free(raw); free(loc); return; }
+    uint64_t b = j->e->base[j->seg];
+    for (uint64_t i = 0; i < j->n; i++) loc[i] = j->rows[i] - b;
+    if (v9_take(f, j->col, loc, j->n, raw, j->n * isz, j->err, sizeof j->err)) j->rc = V9E_ERR;
+    free(loc);
+    if (!j->rc) {
+        const uint8_t *tab = j->ent->val;
+        j->rel[0] = 0;
+        for (uint64_t i = 0; i < j->n && !j->rc; i++) {
+            uint64_t id = isz == 1 ? raw[i] : isz == 2 ? ((const uint16_t *)(const void *)raw)[i] : isz == 4 ? ((const uint32_t *)(const void *)raw)[i] : 0;
+            if (id >= j->cnt) { j->rc = seterr(V9E_ERR, j->err, sizeof j->err, "text id out of range"); break; }
+            uint32_t a0, b0;
+            memcpy(&a0, tab + 4 * id, 4);
+            memcpy(&b0, tab + 4 * (id + 1), 4);
+            j->ids[i] = (uint32_t)id;
+            j->rel[i + 1] = j->rel[i] + (b0 - a0);
+        }
+    }
+    free(raw);
+}
+
+static void text_copy_task(void *a, uint32_t wid) {
+    (void)wid;
+    TextJob *j = a;
+    if (!j->n || j->rc) return;
+    const uint8_t *tab = j->ent->val, *body = tab + 4ull * (j->cnt + 1ull);
+    for (uint64_t i = 0; i < j->n; i++) {
+        uint32_t a0, b0;
+        memcpy(&a0, tab + 4 * (uint64_t)j->ids[i], 4);
+        memcpy(&b0, tab + 4 * ((uint64_t)j->ids[i] + 1), 4);
+        memcpy(j->data + j->base + j->rel[i], body + a0, b0 - a0);
+        j->off[j->first + i] = j->base + j->rel[i];
+    }
+}
+
+int v9e_take_text(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, uint64_t **offsets, uint8_t **data, uint64_t *data_len, char *err, size_t errlen) {
+    *offsets = NULL; *data = NULL; *data_len = 0;
+    if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
+    uint32_t ns = e->man.nseg;
+    TextJob *jobs = calloc(ns ? ns : 1, sizeof *jobs);
+    if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    uint64_t i = 0;
+    for (uint32_t s = 0; s < ns; s++) {
+        uint64_t lo = i;
+        while (i < n && rows[i] < e->base[s + 1]) {
+            if (rows[i] < e->base[s] || (i > lo && rows[i] < rows[i - 1])) { free(jobs); return seterr(V9E_ERR, err, errlen, "rows must be ascending"); }
+            i++;
+        }
+        jobs[s].e = e; jobs[s].seg = s; jobs[s].col = col; jobs[s].rows = rows + lo; jobs[s].n = i - lo; jobs[s].first = lo;
+    }
+    if (i != n) { free(jobs); return seterr(V9E_ERR, err, errlen, "row id beyond the dataset"); }
+    pool_run(&e->pool, text_len_task, jobs, sizeof *jobs, ns);
+    int rc = 0;
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < ns; s++) {
+        if (jobs[s].rc && !rc) rc = seterr(jobs[s].rc, err, errlen, "%s", jobs[s].err);
+        jobs[s].base = total;
+        if (!jobs[s].rc && jobs[s].n) total += jobs[s].rel[jobs[s].n];
+    }
+    uint64_t *off = NULL;
+    uint8_t *buf = NULL;
+    if (!rc) {
+        off = malloc((n + 1) * 8);
+        buf = malloc(total ? total : 1);
+        if (!off || !buf) rc = seterr(V9E_ERR, err, errlen, "out of memory");
+        else {
+            for (uint32_t s = 0; s < ns; s++) { jobs[s].off = off; jobs[s].data = buf; }
+            pool_run(&e->pool, text_copy_task, jobs, sizeof *jobs, ns);
+            off[n] = total;
+        }
+    }
+    for (uint32_t s = 0; s < ns; s++) {
+        if (jobs[s].ent) heap_release(e->heap, jobs[s].ent);
+        free(jobs[s].ids);
+        free(jobs[s].rel);
+    }
+    free(jobs);
+    if (rc) { free(off); free(buf); return rc; }
+    *offsets = off; *data = buf; *data_len = total;
+    return 0;
+}
+
+/* ---- logical values: scaled doubles and null masks decoded in C ---- */
+int v9e_logical(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, uint8_t *mask, char *err, size_t errlen) {
+    if (!e->meta || col >= e->ncols) return seterr(V9E_ERR, err, errlen, "no such column");
+    int kind = v9_col_kind(e->meta, col);
+    uint64_t total = rows ? n : e->base[e->man.nseg];
+    uint64_t isz = (uint64_t)v9_col_itemsize(e->meta, col);
+    int scaled = kind == V9_SCALED;
+    if (out_bytes != total * (scaled ? 8 : isz)) return seterr(V9E_ERR, err, errlen, "output buffer has the wrong size");
+    if (kind == V9_TEXT) return seterr(V9E_ERR, err, errlen, "text columns are read with v9e_take_text");
+    int64_t *phys = scaled ? malloc(total * 8 + 8) : NULL;
+    if (scaled && !phys) return seterr(V9E_ERR, err, errlen, "out of memory");
+    void *dst = scaled ? (void *)phys : out;
+    int rc = rows ? v9e_take(e, col, rows, n, dst, total * isz, err, errlen) : v9e_read_column(e, col, dst, total * isz, err, errlen);
+    if (!rc && scaled) {
+        double p = 1.0, *o = out;
+        for (int32_t k = v9_col_param(e->meta, col); k > 0; k--) p *= 10.0;
+        for (uint64_t i = 0; i < total; i++) o[i] = (double)phys[i] / p;
+    }
+    free(phys);
+    uint32_t vc = v9_col_valid(e->meta, col);
+    if (!rc && mask && vc != V9_NO_COL) {
+        rc = rows ? v9e_take(e, vc, rows, n, mask, total, err, errlen) : v9e_read_column(e, vc, mask, total, err, errlen);
+        if (!rc) for (uint64_t i = 0; i < total; i++) mask[i] = mask[i] == 0;      /* 1 = null, as NumPy masks */
+    }
+    return rc;
+}
+
+/* ---- column metadata and queries by name ---- */
+uint32_t v9e_ncols(const V9Engine *e) { return e->ncols; }
+const char *v9e_col_name(const V9Engine *e, uint32_t i, uint32_t *len) {
+    if (!e->meta || i >= e->ncols) { *len = 0; return NULL; }
+    return v9_col_name(e->meta, i, len);
+}
+int v9e_col_find(const V9Engine *e, const char *name, uint32_t len, V9ColInfo *o) {
+    if (!e->meta) return -1;
+    for (uint32_t i = 0; i < e->ncols; i++) {
+        uint32_t l;
+        const char *n = v9_col_name(e->meta, i, &l);
+        if (l != len || memcmp(n, name, len)) continue;
+        o->index = i; o->valid = v9_col_valid(e->meta, i); o->count = v9_col_count(e->meta, i);
+        o->kind = v9_col_kind(e->meta, i); o->dtype = v9_col_dtype(e->meta, i); o->itemsize = v9_col_itemsize(e->meta, i); o->param = v9_col_param(e->meta, i);
+        return 0;
+    }
+    return -1;
+}
+
+
+/* ---- datetimes: ISO 8601 text and unit conversion, like NumPy's datetime64 (Y M W D h m s ms us ns since 1970-01-01) */
+static int64_t days_from_civil(int64_t y, int m, int d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static void civil_from_days(int64_t z, int64_t *y, int *m, int *d) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, yy = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = yy + (*m <= 2);
+}
+static const int64_t UNIT_NS[10] = {0, 0, 7ll * 86400000000000ll, 86400000000000ll, 3600000000000ll, 60000000000ll, 1000000000ll, 1000000ll, 1000ll, 1ll};
+static int64_t floordiv(int64_t a, int64_t b) { int64_t q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
+
+/* value in unit `from` -> unit `to`, truncating towards -infinity when the target is coarser; -1 on overflow. NaT stays NaT. */
+static int time_convert(int64_t v, int from, int to, int64_t *out) {
+    if (v == INT64_MIN || from == to) { *out = v; return 0; }
+    int64_t months;
+    if (from <= 1) months = from == 0 ? v * 12 : v;                         /* Y or M */
+    else months = 0;
+    if (from <= 1 && to <= 1) { *out = to == 0 ? floordiv(months, 12) : months; return 0; }
+    if (from <= 1) {                                                        /* calendar unit -> finer: first day of the period */
+        int64_t y = floordiv(months, 12);
+        int m = (int)(months - y * 12) + 1;
+        int64_t days = days_from_civil(1970 + y, m, 1);
+        return __builtin_mul_overflow(days, UNIT_NS[3] / UNIT_NS[to], out) ? -1 : 0;
+    }
+    if (to <= 1) {                                                          /* finer -> Y / M */
+        int64_t days;
+        if (UNIT_NS[from] >= UNIT_NS[3]) { if (__builtin_mul_overflow(v, UNIT_NS[from] / UNIT_NS[3], &days)) return -1; }
+        else days = floordiv(v, UNIT_NS[3] / UNIT_NS[from]);
+        int64_t y; int m, d;
+        civil_from_days(days, &y, &m, &d);
+        *out = to == 0 ? y - 1970 : (y - 1970) * 12 + (m - 1);
+        return 0;
+    }
+    if (UNIT_NS[from] >= UNIT_NS[to]) return __builtin_mul_overflow(v, UNIT_NS[from] / UNIT_NS[to], out) ? -1 : 0;
+    *out = floordiv(v, UNIT_NS[to] / UNIT_NS[from]);
+    return 0;
+}
+
+static int digits(const uint8_t *s, size_t n, size_t *p, int count, int64_t *v) {
+    int64_t r = 0;
+    for (int k = 0; k < count; k++) { if (*p >= n || s[*p] < '0' || s[*p] > '9') return -1; r = r * 10 + (s[(*p)++] - '0'); }
+    *v = r;
+    return 0;
+}
+
+/* ISO 8601 -> ticks of `unit`. -1: not a date, or a finer part than the unit can hold (so no value can match). "NaT" gives INT64_MIN. */
+static int parse_iso(const uint8_t *s, size_t n, int unit, int64_t *out) {
+    if (n == 3 && !memcmp(s, "NaT", 3)) { *out = INT64_MIN; return 0; }
+    size_t p = 0;
+    int64_t y, mo = 1, d = 1, h = 0, mi = 0, sec = 0, frac = 0;
+    int finest = 0;                                                         /* 0 Y, 1 M, 3 D, 4 h, 5 m, 6 s, 9 ns */
+    if (digits(s, n, &p, 4, &y)) return -1;
+    if (p < n && s[p] == '-') { p++; if (digits(s, n, &p, 2, &mo) || mo < 1 || mo > 12) return -1; finest = 1; }
+    if (finest == 1 && p < n && s[p] == '-') { p++; if (digits(s, n, &p, 2, &d) || d < 1 || d > 31) return -1; finest = 3; }
+    if (finest == 3 && p < n && (s[p] == 'T' || s[p] == ' ')) {
+        p++;
+        if (digits(s, n, &p, 2, &h) || h > 23) return -1;
+        finest = 4;
+        if (p < n && s[p] == ':') { p++; if (digits(s, n, &p, 2, &mi) || mi > 59) return -1; finest = 5; }
+        if (finest == 5 && p < n && s[p] == ':') { p++; if (digits(s, n, &p, 2, &sec) || sec > 60) return -1; finest = 6; }
+        if (finest == 6 && p < n && s[p] == '.') {
+            p++;
+            int k = 0;
+            while (p < n && s[p] >= '0' && s[p] <= '9') { if (k < 9) { frac = frac * 10 + (s[p] - '0'); k++; } else if (s[p] != '0') return -1; p++; }
+            if (!k) return -1;
+            for (; k < 9; k++) frac *= 10;
+            finest = 9;
+        }
+    }
+    if (p != n) return -1;
+    int64_t days = days_from_civil(y, (int)mo, (int)d);
+    /* the value must be exactly representable in the unit */
+    int64_t ns_of_day = (((h * 60 + mi) * 60 + sec) * 1000000000ll) + frac;
+    if (unit == 0) { if (mo != 1 || d != 1 || ns_of_day) return -1; *out = y - 1970; return 0; }
+    if (unit == 1) { if (d != 1 || ns_of_day) return -1; *out = (y - 1970) * 12 + (mo - 1); return 0; }
+    if (unit == 2) { if (ns_of_day || floordiv(days, 7) * 7 != days) return -1; *out = days / 7; return 0; }
+    int64_t u = UNIT_NS[unit];
+    if (ns_of_day % u) return -1;
+    int64_t per_day = UNIT_NS[3] / u, v;
+    if (unit == 3) { *out = days; return 0; }
+    if (__builtin_mul_overflow(days, per_day, &v) || __builtin_add_overflow(v, ns_of_day / u, out)) return -1;
+    (void)finest;
+    return 0;
+}
+
+typedef struct { uint32_t col; const uint8_t *key; uint64_t klen; } QText;
+
+int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
+    uint32_t ns = e->man.nseg, tw = 0;
+    for (uint32_t q = 0; q < nq; q++) { tw += nw[q]; rows[q] = NULL; counts[q] = 0; }
+    V9Pred *base = malloc((2 * (size_t)tw + 1) * sizeof *base);            /* at most a value predicate and a validity predicate per condition */
+    QText *tx = malloc(((size_t)tw + 1) * sizeof *tx);
+    uint32_t *bo = calloc((size_t)nq + 1, 4), *to = calloc((size_t)nq + 1, 4);
+    uint8_t *dead = calloc((size_t)nq + 1, 1);
+    if (!base || !tx || !bo || !to || !dead) { free(base); free(tx); free(bo); free(to); free(dead); return seterr(V9E_ERR, err, errlen, "out of memory"); }
+    int rc = 0;
+    uint32_t nb = 0, nt = 0, wi = 0;
+    for (uint32_t q = 0; q < nq && !rc; q++) {
+        bo[q] = nb; to[q] = nt;
+        for (uint32_t k = 0; k < nw[q]; k++, wi++) {
+            const V9Where *x = &w[wi];
+            V9ColInfo ci;
+            if (v9e_col_find(e, x->col, x->col_len, &ci)) { rc = seterr(V9E_ERR, err, errlen, "no such column: %.*s", (int)x->col_len, x->col); break; }
+            if (dead[q]) continue;
+            if (ci.kind == V9_PERM) { dead[q] = 1; continue; }
+            if (x->vt == V9W_NEVER) { dead[q] = 1; continue; }
+            if (x->vt == V9W_NULL) {
+                if (ci.kind == V9_DATETIME) base[nb++] = (V9Pred){ci.index, 0, INT64_MIN, 0.0};
+                else if (ci.valid != V9_NO_COL) base[nb++] = (V9Pred){ci.valid, 0, 0, 0.0};
+                else dead[q] = 1;
+                continue;
+            }
+            if (ci.valid != V9_NO_COL) base[nb++] = (V9Pred){ci.valid, 0, 1, 0.0};
+            switch (ci.kind) {
+            case V9_TEXT:
+                if (x->vt != V9W_STR) dead[q] = 1; else tx[nt++] = (QText){ci.index, x->s, x->slen};
+                break;
+            case V9_DATETIME: {
+                int64_t t = 0;
+                if (x->vt == V9W_TIME) { if (time_convert(x->i, x->unit < 0 ? ci.param : x->unit, ci.param, &t)) { dead[q] = 1; break; } }
+                else if (x->vt == V9W_STR) { if (parse_iso(x->s, x->slen, ci.param, &t)) { dead[q] = 1; break; } }
+                else if (x->vt == V9W_INT) t = x->i;                      /* ticks of the column's own unit */
+                else { dead[q] = 1; break; }
+                base[nb++] = (V9Pred){ci.index, 0, t, 0.0};
+                break;
+            }
+            case V9_SCALED: {
+                if (x->vt != V9W_INT && x->vt != V9W_FLOAT && x->vt != V9W_BOOL) { dead[q] = 1; break; }
+                double v = x->vt == V9W_FLOAT ? x->d : (double)x->i, p = 1.0;
+                for (int j = ci.param; j > 0; j--) p *= 10.0;
+                double m = rint(v * p);
+                if (!isfinite(m) || fabs(m) >= 4611686018427387904.0 || m / p != v) dead[q] = 1;
+                else base[nb++] = (V9Pred){ci.index, 0, (int64_t)m, 0.0};
+                break;
+            }
+            case V9_BOOL:
+                if ((x->vt != V9W_INT && x->vt != V9W_BOOL) || (x->i != 0 && x->i != 1)) dead[q] = 1;
+                else base[nb++] = (V9Pred){ci.index, 0, x->i, 0.0};
+                break;
+            default: {
+                int colf = ci.dtype == 9 || ci.dtype == 10;
+                if (x->vt == V9W_STR) { dead[q] = 1; break; }
+                int isf = colf || x->vt == V9W_FLOAT;
+                if (isf) base[nb++] = (V9Pred){ci.index, 1, 0, x->vt == V9W_FLOAT ? x->d : (double)x->i};
+                else base[nb++] = (V9Pred){ci.index, 0, x->i, 0.0};
+            }
+            }
+        }
+    }
+    bo[nq] = nb; to[nq] = nt;
+    int64_t *found = NULL;
+    FindJob *fj = NULL;
+    if (!rc && nt && ns) {
+        found = malloc((size_t)nt * ns * 8);
+        fj = calloc((size_t)nt * ns, sizeof *fj);
+        if (!found || !fj) rc = seterr(V9E_ERR, err, errlen, "out of memory");
+        else {
+            for (uint32_t t = 0; t < nt; t++)
+                for (uint32_t s = 0; s < ns; s++) {
+                    FindJob *j = &fj[(size_t)t * ns + s];
+                    j->e = e; j->seg = s; j->col = tx[t].col; j->key = tx[t].key; j->klen = tx[t].klen;
+                }
+            pool_run(&e->pool, find_task, fj, sizeof *fj, nt * ns);
+            for (size_t i = 0; i < (size_t)nt * ns; i++) {
+                if (fj[i].rc && !rc) rc = seterr(fj[i].rc, err, errlen, "%s", fj[i].err);
+                found[i] = fj[i].idx;
+            }
+        }
+    }
+    uint32_t *segs = NULL, *np = NULL, *own = NULL;
+    V9Pred *pp = NULL;
+    uint64_t **jr = NULL, *jc = NULL;
+    uint32_t nj = 0;
+    if (!rc) {
+        size_t cap = (size_t)nq * ns + 1;
+        segs = malloc(cap * 4); np = malloc(cap * 4); own = malloc(cap * 4);
+        size_t pcap = 0;
+        for (uint32_t q = 0; q < nq; q++) pcap += (size_t)ns * ((bo[q + 1] - bo[q]) + (to[q + 1] - to[q]));
+        pp = malloc((pcap + 1) * sizeof *pp);
+        jr = calloc(cap, sizeof *jr); jc = calloc(cap, 8);
+        if (!segs || !np || !own || !pp || !jr || !jc) rc = seterr(V9E_ERR, err, errlen, "out of memory");
+    }
+    uint32_t npp = 0;
+    for (uint32_t q = 0; q < nq && !rc; q++) {
+        if (dead[q]) continue;
+        if (nw[q] == 0) {                                       /* no condition: every row */
+            uint64_t tot = e->base[ns], *all = malloc(tot ? tot * 8 : 1);
+            if (!all) { rc = seterr(V9E_ERR, err, errlen, "out of memory"); break; }
+            for (uint64_t i = 0; i < tot; i++) all[i] = i;
+            rows[q] = all; counts[q] = tot;
+            continue;
+        }
+        for (uint32_t s = 0; s < ns; s++) {
+            int skip = 0;
+            for (uint32_t t = to[q]; t < to[q + 1]; t++) if (found[(size_t)t * ns + s] < 0) skip = 1;
+            if (skip) continue;
+            uint32_t b0 = npp;
+            for (uint32_t i = bo[q]; i < bo[q + 1]; i++) pp[npp++] = base[i];
+            for (uint32_t t = to[q]; t < to[q + 1]; t++) pp[npp++] = (V9Pred){tx[t].col, 0, found[(size_t)t * ns + s], 0.0};
+            segs[nj] = s; np[nj] = npp - b0; own[nj] = q; nj++;
+        }
+    }
+    if (!rc && nj) rc = v9e_fetch_jobs(e, nj, segs, pp, np, jr, jc, err, errlen);
+    if (!rc) {
+        for (uint32_t j = 0; j < nj; j++) counts[own[j]] += jc[j];
+        for (uint32_t q = 0; q < nq && !rc; q++) {
+            if (nw[q] == 0 || dead[q] || !counts[q]) continue;
+            rows[q] = malloc(counts[q] * 8);
+            if (!rows[q]) rc = seterr(V9E_ERR, err, errlen, "out of memory");
+        }
+        uint64_t *fill = calloc((size_t)nq + 1, 8);
+        if (!fill) rc = rc ? rc : seterr(V9E_ERR, err, errlen, "out of memory");
+        for (uint32_t j = 0; j < nj && !rc; j++)
+            if (jc[j]) { memcpy(rows[own[j]] + fill[own[j]], jr[j], jc[j] * 8); fill[own[j]] += jc[j]; }
+        free(fill);
+    }
+    for (uint32_t j = 0; j < nj; j++) if (jr) v9_free(jr[j]);
+    if (rc) for (uint32_t q = 0; q < nq; q++) { free(rows[q]); rows[q] = NULL; counts[q] = 0; }
+    free(segs); free(np); free(own); free(pp); free(jr); free(jc); free(found); free(fj);
+    free(base); free(tx); free(bo); free(to); free(dead);
+    return rc;
+}

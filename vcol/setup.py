@@ -24,7 +24,7 @@ class PlainWheel(bdist_wheel):
 
 LIBS = ["z", "m"] + (["dl", "pthread"] if sys.platform.startswith("linux") else [])     # macOS has dlopen and pthreads in libSystem
 EXT = [] if sys.platform == "win32" else [
-    Extension("vcol.libvcol9", sources=["native/vcol9_read.c"], depends=["native/vcol9_read.h"], libraries=LIBS,
+    Extension("vcol.libvcol9", sources=["native/vcol9_read.c", "native/vcol9_engine.c", "native/vcol9_write.c"], depends=["native/vcol9_read.h", "native/vcol9_engine.h", "native/vcol9_write.h"], libraries=LIBS,
               extra_compile_args=["-O2", "-std=gnu11", "-fvisibility=default"],
               optional=os.environ.get("VCOL_REQUIRE_C") != "1")]            # release builds set VCOL_REQUIRE_C=1: a missing C reader is an error there
 

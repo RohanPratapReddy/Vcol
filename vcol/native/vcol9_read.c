@@ -101,10 +101,20 @@ static uint32_t crc32_of(const uint8_t *p, uint64_t n) {
 }
 
 /* ------------------------------------------------------------------ libzstd via dlopen */
-static struct { void *h; int tried; size_t (*dec)(void *, size_t, const void *, size_t); unsigned (*is_err)(size_t); } Z;
-static int zstd_load(char *err, size_t errlen) {
-    if (!Z.tried) {
-        Z.tried = 1;
+static struct {
+    void *h;
+    size_t (*dec)(void *, size_t, const void *, size_t);
+    unsigned (*is_err)(size_t);
+    size_t (*bound)(size_t);
+    void *(*cnew)(void);
+    size_t (*cfree)(void *);
+    size_t (*ccomp)(void *, void *, size_t, const void *, size_t, int);
+    size_t (*setp)(void *, int, int);
+    size_t (*comp2)(void *, void *, size_t, const void *, size_t);
+} Z;
+static pthread_once_t zstd_once = PTHREAD_ONCE_INIT;
+static void zstd_init(void) {
+    {
         Z.h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!Z.h) Z.h = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
         if (!Z.h) Z.h = dlopen("libzstd.1.dylib", RTLD_NOW | RTLD_LOCAL);       /* macOS */
@@ -117,8 +127,17 @@ static int zstd_load(char *err, size_t errlen) {
             *(void **)&Z.dec = dlsym(Z.h, "ZSTD_decompress");
             *(void **)&Z.is_err = dlsym(Z.h, "ZSTD_isError");
             if (!Z.dec || !Z.is_err) Z.h = NULL;
+            *(void **)&Z.bound = dlsym(Z.h ? Z.h : NULL, "ZSTD_compressBound");      /* optional: only the writer needs these */
+            *(void **)&Z.cnew = dlsym(Z.h ? Z.h : NULL, "ZSTD_createCCtx");
+            *(void **)&Z.cfree = dlsym(Z.h ? Z.h : NULL, "ZSTD_freeCCtx");
+            *(void **)&Z.ccomp = dlsym(Z.h ? Z.h : NULL, "ZSTD_compressCCtx");
+            *(void **)&Z.setp = dlsym(Z.h ? Z.h : NULL, "ZSTD_CCtx_setParameter");      /* optional: multithreaded compression of big blobs */
+            *(void **)&Z.comp2 = dlsym(Z.h ? Z.h : NULL, "ZSTD_compress2");
         }
     }
+}
+static int zstd_load(char *err, size_t errlen) {
+    pthread_once(&zstd_once, zstd_init);                        /* threads may open files at the same time */
     if (!Z.h) { errf(err, errlen, "this file needs zstd but libzstd could not be loaded"); return -1; }
     return 0;
 }
@@ -217,6 +236,37 @@ int64_t v9_find_col(const V9File *f, const char *name, uint32_t len) {
     return -1;
 }
 void v9_free(void *p) { free(p); }
+/* ---- internals shared with the writer (vcol9_write.c) ---- */
+int v9z_have_compress(void) { return zstd_load(NULL, 0) == 0 && Z.bound && Z.cnew && Z.cfree && Z.ccomp; }
+void *v9z_cctx_new(void) { return v9z_have_compress() ? Z.cnew() : NULL; }
+void v9z_cctx_free(void *c) { if (c && Z.cfree) Z.cfree(c); }
+size_t v9z_bound(size_t n) { return Z.bound(n); }
+/* compressed size of src at `level`, or -1 */
+int64_t v9z_compress(void *cctx, void *dst, size_t cap, const void *src, size_t n, int level) {
+    size_t r = Z.ccomp(cctx, dst, cap, src, n, level);
+    return Z.is_err(r) ? -1 : (int64_t)r;
+}
+/* one frame compressed on `workers` zstd threads (a fresh context is used); falls back to one thread when libzstd has no multithreading */
+int64_t v9z_compress_mt(void *dst, size_t cap, const void *src, size_t n, int level, int workers) {
+    if (workers > 1 && Z.setp && Z.comp2 && Z.cnew && Z.cfree) {
+        void *c = Z.cnew();
+        if (c) {
+            size_t a = Z.setp(c, 100 /* ZSTD_c_compressionLevel */, level), b = Z.setp(c, 400 /* ZSTD_c_nbWorkers */, workers);
+            if (!Z.is_err(a) && !Z.is_err(b)) {
+                size_t r = Z.comp2(c, dst, cap, src, n);
+                Z.cfree(c);
+                return Z.is_err(r) ? -1 : (int64_t)r;
+            }
+            Z.cfree(c);
+        }
+    }
+    void *c = Z.cnew ? Z.cnew() : NULL;
+    if (!c) return -1;
+    int64_t r = v9z_compress(c, dst, cap, src, n, level);
+    Z.cfree(c);
+    return r;
+}
+void v9_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { sha256(p, n, out); }
 int v9_have_zstd(void) { return zstd_load(NULL, 0) == 0; }
 void v9_set_limit(V9File *f, uint64_t max_column_bytes) { f->max_bytes = max_column_bytes; }
 
@@ -763,7 +813,17 @@ static int hit(const Plan *pl, const uint8_t *p) {
     return pl->match_float ? ld_flt(p, pl->edt) == pl->td : ld_int(p, pl->edt) == pl->ti;
 }
 
+/* Threads the reader may use inside one call: up to 8 CPUs, or a per-thread limit set with v9_set_thread_limit (the engine does this so the
+ * workers share the machine), or the number in the environment variable VCOL_THREADS (1..8). */
+static __thread uint32_t tl_limit;
+void v9_set_thread_limit(uint32_t n) { tl_limit = n; }
 static uint32_t cpu_threads(void) {
+    if (tl_limit) return tl_limit > 8 ? 8 : tl_limit;
+    const char *e = getenv("VCOL_THREADS");
+    if (e && *e) {
+        long n = strtol(e, NULL, 10);
+        if (n >= 1) return n > 8 ? 8 : (uint32_t)n;
+    }
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     return cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus;
 }
@@ -1032,7 +1092,7 @@ int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *ou
     P.tasks = (Task *)malloc((size_t)(total ? total : 1) * sizeof(Task));
     if (!P.tasks) { errf(err, errlen, "out of memory"); goto done; }
     for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b};
-    if (nthreads == 0) { long cpus = sysconf(_SC_NPROCESSORS_ONLN); nthreads = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus; }
+    if (nthreads == 0) nthreads = cpu_threads();
     if (nthreads > P.ntasks) nthreads = (uint32_t)P.ntasks;
     if (nthreads == 0) { rc = 0; goto done; }
     (void)zstd_load(NULL, 0);                                   /* load libzstd once, before any thread needs it */

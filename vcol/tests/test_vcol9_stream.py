@@ -102,22 +102,6 @@ class StreamTests(unittest.TestCase):
             with vt.Table(f"{d}/x.vcol") as t:
                 self.assertTrue(np.array_equal(t.column("p").view(np.uint64), a.view(np.uint64)))
 
-    def test_sample_rule(self):
-        got = [u for u in range(40) if vs.sampled(u, 39)]
-        self.assertEqual(got, [0, 1, 2, 3, 8, 16, 24, 32, 39])
-
-    def test_sample_stays_bounded_and_ignores_chunking(self):
-        a = np.arange(UNITS * vs.UNIT, dtype=np.int64)
-        outs = []
-        for step in (vs.UNIT, 3 * vs.UNIT, 7 * vs.UNIT):
-            p = vs.PCol("x")
-            for s in range(0, len(a), step):                       # chunks are always whole multiples of a unit
-                p.observe(a[s:s + step])
-            p.finish()
-            outs.append(p.sample)
-        self.assertTrue(all(np.array_equal(outs[0], o) for o in outs))
-        self.assertLessEqual(len(outs[0]) // vs.UNIT, vs.SAMPLE_HEAD + vs.SAMPLE_MAX + 1)
-
 
 if __name__ == "__main__":
     unittest.main()

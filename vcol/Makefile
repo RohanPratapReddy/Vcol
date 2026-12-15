@@ -2,8 +2,8 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Werror -std=gnu11
 SAN     ?=
-SRC     = native/vcol9_read.c
-HDR     = native/vcol9_read.h
+SRC     = native/vcol9_read.c native/vcol9_engine.c native/vcol9_write.c
+HDR     = native/vcol9_read.h native/vcol9_engine.h native/vcol9_write.h
 
 all: vcol/libvcol9.so
 
@@ -11,7 +11,7 @@ vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread
 
 clean:
-	rm -f vcol/libvcol9.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
+	rm -f tests/table_check tests/table_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
 
 .PHONY: all clean
 
@@ -26,11 +26,17 @@ replay9: fuzz/replay_main.c fuzz/fuzz_vcol9.c $(SRC)
 	    fuzz/replay_main.c fuzz/fuzz_vcol9.c $(SRC) -o fuzz/replay9 -ldl -lz -lm -lpthread
 
 # thread checks for the parallel reader
-tsan9: tests/threads_check.c $(SRC) $(HDR)
+tsan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	clang -g -O1 -fsanitize=thread -std=gnu11 tests/threads_check.c $(SRC) -o tests/threads_check -ldl -lz -lm -lpthread
+	clang -g -O1 -fsanitize=thread -std=gnu11 tests/engine_check.c $(SRC) -o tests/engine_check -ldl -lz -lm -lpthread
+	clang -g -O1 -fsanitize=thread -std=gnu11 tests/writer_check.c $(SRC) -o tests/writer_check -ldl -lz -lm -lpthread
+	clang -g -O1 -fsanitize=thread -std=gnu11 tests/table_check.c $(SRC) -o tests/table_check -ldl -lz -lm -lpthread
 
-asan9: tests/threads_check.c $(SRC) $(HDR)
+asan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/threads_check.c $(SRC) -o tests/threads_check_asan -ldl -lz -lm -lpthread
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/engine_check.c $(SRC) -o tests/engine_check_asan -ldl -lz -lm -lpthread
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/writer_check.c $(SRC) -o tests/writer_check_asan -ldl -lz -lm -lpthread
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/table_check.c $(SRC) -o tests/table_check_asan -ldl -lz -lm -lpthread
 
 .PHONY: fuzz9 replay9 tsan9 asan9
 

@@ -62,6 +62,17 @@ typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;
 /* Rows (ascending, physical order) where all predicates hold. *rows is malloc'ed (free with v9_free). */
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
 void v9_free(void *p);
+/* Limits the threads used inside later calls of the calling thread (0 = no limit: up to 8 CPUs or VCOL_THREADS). */
+void v9_set_thread_limit(uint32_t n);
+
+/* ---- internals shared with vcol9_write.c ---- */
+int v9z_have_compress(void);
+void *v9z_cctx_new(void);
+void v9z_cctx_free(void *c);
+size_t v9z_bound(size_t n);
+int64_t v9z_compress(void *cctx, void *dst, size_t cap, const void *src, size_t n, int level);
+int64_t v9z_compress_mt(void *dst, size_t cap, const void *src, size_t n, int level, int workers);
+void v9_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]);
 /* 1 when libzstd.so.1 can be loaded (needed for compressed blocks), else 0. */
 int v9_have_zstd(void);
 /* Caps the size of any single decoded column and of a full-table result (default 4 GiB). */

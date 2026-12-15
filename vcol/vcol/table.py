@@ -87,34 +87,19 @@ def _smaller(a, b, level):
     return sb < sa
 
 
-def _order_key(vals):
-    a, valid = _split_nulls(vals)
-    a = _typed(a)
-    if _is_text(a):
-        a = a.astype(str) if a.dtype.kind in "US" else np.array([str(x) for x in a], dtype=str)
-    if valid is None:
-        return np.argsort(a, kind="stable")
-    return np.lexsort((a, ~valid))                     # nulls last, then by value (stable)
-
-
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
-                threads=None, spill_dir=None, raw_text=False):
-    """columns: dict name -> list / ndarray / masked array. Returns a summary dict.
+                threads=None, raw_text=False):
+    """columns: dict name -> list / ndarray / masked array. Returns a summary dict. Everything happens in C (see stream.py).
     cluster_by: sort rows by this column and store the permutation (results stay in original row numbers).
     raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading."""
-    from . import stream as vs
+    from . import fast, stream as vs
+    if not fast.writer_available():
+        raise LayoutError("writing needs the C library (libvcol9) and libzstd")
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
-    if cluster_by is not None:
-        if cluster_by not in cols:
-            raise LayoutError(f"cluster_by column {cluster_by!r} not found")
-        n = len(cols[cluster_by])
-        if n >= 2 ** 32:
-            raise LayoutError("too many rows to cluster")
-        order = _order_key(cols[cluster_by])
-        cols = {k: v[order] for k, v in cols.items()}
-        cols[PERM] = order.astype("u4")
-    return vs.write_stream(lambda: iter([cols]), path, level=level, profile=profile, allow=allow, final_level=final_level,
-                           threads=threads, spill_dir=spill_dir, perm_column=cluster_by is not None, raw_text=raw_text)
+    zero = profile == "zero"
+    lvl = None if zero else (core.LEVEL if level is None else level)
+    store = lvl if final_level is None or lvl is None else final_level
+    return vs._write_c(None, path, lvl, store, allow, zero, threads, raw_text or zero, columns=cols, cluster_by=cluster_by)
 
 
 APPEND_BATCH = 1 << 18

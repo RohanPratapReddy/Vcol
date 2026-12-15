@@ -234,3 +234,9 @@ vcol/fuzz/oom-*
 vcol/tests/threads_check
 vcol/tests/threads_check_asan
 vcol/dist/
+vcol/tests/engine_check
+vcol/tests/engine_check_asan
+vcol/tests/writer_check
+vcol/tests/writer_check_asan
+vcol/tests/table_check
+vcol/tests/table_check_asan
