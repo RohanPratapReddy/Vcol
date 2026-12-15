@@ -1371,6 +1371,55 @@ static int parse_iso(const uint8_t *s, size_t n, int unit, int64_t *out) {
     return 0;
 }
 
+
+/* One condition `column == value` -> up to two physical predicates (validity and value) or, for a text column, the key to look up in the string table
+ * (*key, *klen, *tcol). *dead = 1: nothing can match. Shared by the dataset engine and the single-file reader. */
+void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, const uint8_t **key, uint64_t *klen, uint32_t *tcol, int *dead) {
+    *nout = 0; *key = NULL; *dead = 0;
+    if (ci->kind == V9_PERM || x->vt == V9W_NEVER) { *dead = 1; return; }
+    if (x->vt == V9W_NULL) {
+        if (ci->kind == V9_DATETIME) out[(*nout)++] = (V9Pred){ci->index, 0, INT64_MIN, 0.0};
+        else if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 0, 0.0};
+        else *dead = 1;
+        return;
+    }
+    if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 1, 0.0};
+    switch (ci->kind) {
+    case V9_TEXT:
+        if (x->vt != V9W_STR) *dead = 1; else { *key = x->s; *klen = x->slen; *tcol = ci->index; }
+        break;
+    case V9_DATETIME: {
+        int64_t t = 0;
+        if (x->vt == V9W_TIME) { if (time_convert(x->i, x->unit < 0 ? ci->param : x->unit, ci->param, &t)) { *dead = 1; break; } }
+        else if (x->vt == V9W_STR) { if (parse_iso(x->s, x->slen, ci->param, &t)) { *dead = 1; break; } }
+        else if (x->vt == V9W_INT) t = x->i;                      /* ticks of the column's own unit */
+        else { *dead = 1; break; }
+        out[(*nout)++] = (V9Pred){ci->index, 0, t, 0.0};
+        break;
+    }
+    case V9_SCALED: {
+        if (x->vt != V9W_INT && x->vt != V9W_FLOAT && x->vt != V9W_BOOL) { *dead = 1; break; }
+        double v = x->vt == V9W_FLOAT ? x->d : (double)x->i, p = 1.0;
+        for (int j = ci->param; j > 0; j--) p *= 10.0;
+        double m = rint(v * p);
+        if (!isfinite(m) || fabs(m) >= 4611686018427387904.0 || m / p != v) *dead = 1;
+        else out[(*nout)++] = (V9Pred){ci->index, 0, (int64_t)m, 0.0};
+        break;
+    }
+    case V9_BOOL:
+        if ((x->vt != V9W_INT && x->vt != V9W_BOOL) || (x->i != 0 && x->i != 1)) *dead = 1;
+        else out[(*nout)++] = (V9Pred){ci->index, 0, x->i, 0.0};
+        break;
+    default: {
+        int colf = ci->dtype == 9 || ci->dtype == 10;
+        if (x->vt == V9W_STR) { *dead = 1; break; }
+        int isf = colf || x->vt == V9W_FLOAT;
+        if (isf) out[(*nout)++] = (V9Pred){ci->index, 1, 0, x->vt == V9W_FLOAT ? x->d : (double)x->i};
+        else out[(*nout)++] = (V9Pred){ci->index, 0, x->i, 0.0};
+    }
+    }
+}
+
 typedef struct { uint32_t col; const uint8_t *key; uint64_t klen; } QText;
 
 int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
@@ -1390,49 +1439,15 @@ int v9e_query_many(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *
             V9ColInfo ci;
             if (v9e_col_find(e, x->col, x->col_len, &ci)) { rc = seterr(V9E_ERR, err, errlen, "no such column: %.*s", (int)x->col_len, x->col); break; }
             if (dead[q]) continue;
-            if (ci.kind == V9_PERM) { dead[q] = 1; continue; }
-            if (x->vt == V9W_NEVER) { dead[q] = 1; continue; }
-            if (x->vt == V9W_NULL) {
-                if (ci.kind == V9_DATETIME) base[nb++] = (V9Pred){ci.index, 0, INT64_MIN, 0.0};
-                else if (ci.valid != V9_NO_COL) base[nb++] = (V9Pred){ci.valid, 0, 0, 0.0};
-                else dead[q] = 1;
-                continue;
-            }
-            if (ci.valid != V9_NO_COL) base[nb++] = (V9Pred){ci.valid, 0, 1, 0.0};
-            switch (ci.kind) {
-            case V9_TEXT:
-                if (x->vt != V9W_STR) dead[q] = 1; else tx[nt++] = (QText){ci.index, x->s, x->slen};
-                break;
-            case V9_DATETIME: {
-                int64_t t = 0;
-                if (x->vt == V9W_TIME) { if (time_convert(x->i, x->unit < 0 ? ci.param : x->unit, ci.param, &t)) { dead[q] = 1; break; } }
-                else if (x->vt == V9W_STR) { if (parse_iso(x->s, x->slen, ci.param, &t)) { dead[q] = 1; break; } }
-                else if (x->vt == V9W_INT) t = x->i;                      /* ticks of the column's own unit */
-                else { dead[q] = 1; break; }
-                base[nb++] = (V9Pred){ci.index, 0, t, 0.0};
-                break;
-            }
-            case V9_SCALED: {
-                if (x->vt != V9W_INT && x->vt != V9W_FLOAT && x->vt != V9W_BOOL) { dead[q] = 1; break; }
-                double v = x->vt == V9W_FLOAT ? x->d : (double)x->i, p = 1.0;
-                for (int j = ci.param; j > 0; j--) p *= 10.0;
-                double m = rint(v * p);
-                if (!isfinite(m) || fabs(m) >= 4611686018427387904.0 || m / p != v) dead[q] = 1;
-                else base[nb++] = (V9Pred){ci.index, 0, (int64_t)m, 0.0};
-                break;
-            }
-            case V9_BOOL:
-                if ((x->vt != V9W_INT && x->vt != V9W_BOOL) || (x->i != 0 && x->i != 1)) dead[q] = 1;
-                else base[nb++] = (V9Pred){ci.index, 0, x->i, 0.0};
-                break;
-            default: {
-                int colf = ci.dtype == 9 || ci.dtype == 10;
-                if (x->vt == V9W_STR) { dead[q] = 1; break; }
-                int isf = colf || x->vt == V9W_FLOAT;
-                if (isf) base[nb++] = (V9Pred){ci.index, 1, 0, x->vt == V9W_FLOAT ? x->d : (double)x->i};
-                else base[nb++] = (V9Pred){ci.index, 0, x->i, 0.0};
-            }
-            }
+            V9Pred pr[2];
+            uint32_t np = 0, tcol = 0;
+            const uint8_t *key = NULL;
+            uint64_t klen = 0;
+            int d = 0;
+            v9e_condition(&ci, x, pr, &np, &key, &klen, &tcol, &d);
+            if (d) { dead[q] = 1; continue; }
+            for (uint32_t k2 = 0; k2 < np; k2++) base[nb++] = pr[k2];
+            if (key) tx[nt++] = (QText){tcol, key, klen};
         }
     }
     bo[nq] = nb; to[nq] = nt;

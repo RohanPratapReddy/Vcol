@@ -17,6 +17,7 @@
 #include <numpy/arrayscalars.h>
 
 #include <stdarg.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -549,8 +550,9 @@ static void cap_schema_free(PyObject *cap) {
     if (s) { if (s->release) s->release(s); free(s); }
 }
 
-/* takes ownership of offsets and data (malloc'ed); valid: n bytes, 1 = not null, or NULL */
-static PyObject *arrow_large_string(uint64_t n, const uint8_t *valid, uint64_t *offsets, uint8_t *data) {
+/* Arrow string array from buffers. fmt "U" = large_string (int64 offsets), "u" = string (int32 offsets). Takes ownership of offsets and data (malloc'ed);
+ * valid: n bytes, 1 = not null, or NULL. */
+static PyObject *arrow_strings(const char *fmt, uint64_t n, const uint8_t *valid, void *offsets, uint8_t *data) {
     static PyObject *arrcls = NULL;
     if (!arrcls) {
         PyObject *pa = PyImport_ImportModule("pyarrow");
@@ -573,7 +575,7 @@ static PyObject *arrow_large_string(uint64_t n, const uint8_t *valid, uint64_t *
     p->bufs[0] = nulls ? p->bitmap : NULL; p->bufs[1] = offsets; p->bufs[2] = data;
     a->length = (int64_t)n; a->null_count = nulls; a->offset = 0; a->n_buffers = 3; a->n_children = 0; a->buffers = p->bufs;
     a->release = arrow_array_release; a->private_data = p;
-    s->format = "U"; s->name = ""; s->flags = 2; s->release = arrow_schema_release;       /* flag 2 = nullable */
+    s->format = fmt; s->name = ""; s->flags = 2; s->release = arrow_schema_release;       /* flag 2 = nullable */
     PyObject *ca = PyCapsule_New(a, "arrow_array", cap_array_free), *cs = PyCapsule_New(s, "arrow_schema", cap_schema_free);
     if (!ca || !cs) { Py_XDECREF(ca); Py_XDECREF(cs); return NULL; }
     PyObject *r = PyObject_CallMethod(arrcls, "_import_from_c_capsule", "OO", cs, ca);
@@ -581,6 +583,7 @@ static PyObject *arrow_large_string(uint64_t n, const uint8_t *valid, uint64_t *
     Py_DECREF(cs);
     return r;
 }
+static PyObject *arrow_large_string(uint64_t n, const uint8_t *valid, uint64_t *offsets, uint8_t *data) { return arrow_strings("U", n, valid, offsets, data); }
 
 /* ------------------------------------------------------------------ Reader */
 typedef struct {
@@ -1059,6 +1062,794 @@ static PyTypeObject ReaderType = {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "vcol
                                   .tp_flags = Py_TPFLAGS_DEFAULT, .tp_methods = reader_methods, .tp_members = reader_members, .tp_init = (initproc)reader_init,
                                   .tp_new = PyType_GenericNew};
 
+/* ------------------------------------------------------------------ File: one .vcol file (the logical reader) */
+typedef struct {
+    PyObject_HEAD
+    V9File *f;
+    uint64_t nrows;
+    uint32_t ncols;
+    int64_t perm_col;                    /* column index of the row permutation, or -1 */
+    uint32_t *perm, *inv;                /* verified permutation (physical row -> original row) and its inverse, built on first use */
+    PyObject ***tcache;                  /* per text column: decoded strings by id, filled on demand (rows share the objects) */
+} FileObj;
+
+static void file_release(FileObj *self) {
+    if (self->tcache) {
+        for (uint32_t i = 0; i < self->ncols; i++) {
+            if (!self->tcache[i]) continue;
+            uint32_t cnt = v9_col_count(self->f, i);
+            for (uint32_t j = 0; j < cnt; j++) Py_XDECREF(self->tcache[i][j]);
+            free(self->tcache[i]);
+        }
+        free(self->tcache);
+        self->tcache = NULL;
+    }
+    free(self->perm); free(self->inv);
+    self->perm = self->inv = NULL;
+    if (self->f) { v9_close(self->f); self->f = NULL; }
+}
+
+static int file_init(FileObj *self, PyObject *args, PyObject *kw) {
+    (void)kw;
+    PyObject *pathobj;
+    int crc = 1;
+    if (!PyArg_ParseTuple(args, "O|p", &pathobj, &crc)) return -1;
+    PyObject *pb = PyOS_FSPath(pathobj);
+    PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
+    if (!enc) { Py_XDECREF(pb); return -1; }
+    struct stat st;
+    if (stat(PyBytes_AS_STRING(enc), &st)) { PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, pb); Py_DECREF(pb); Py_DECREF(enc); return -1; }
+    Py_DECREF(pb);
+    char err[400] = {0};
+    V9File *f;
+    const char *cpath = PyBytes_AS_STRING(enc);
+    Py_BEGIN_ALLOW_THREADS
+    f = v9_open_path(cpath, crc ? 0 : V9_SKIP_CRC, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    Py_DECREF(enc);
+    if (!f) { fail("%s", err); return -1; }
+    self->f = f;
+    self->nrows = v9_nrows(f);
+    self->ncols = v9_ncols(f);
+    self->perm_col = -1;
+    self->tcache = calloc(self->ncols ? self->ncols : 1, sizeof *self->tcache);
+    for (uint32_t i = 0; i < self->ncols; i++) if (v9_col_kind(f, i) == V9_PERM) self->perm_col = i;
+    if (!self->tcache) { PyErr_NoMemory(); return -1; }
+    return 0;
+}
+
+static void file_dealloc(FileObj *self) { file_release(self); Py_TYPE(self)->tp_free((PyObject *)self); }
+static PyObject *file_close(FileObj *self, PyObject *noargs) { (void)noargs; file_release(self); Py_RETURN_NONE; }
+static PyObject *file_enter(FileObj *self, PyObject *noargs) { (void)noargs; Py_INCREF(self); return (PyObject *)self; }
+static PyObject *file_exit(FileObj *self, PyObject *args) { (void)args; return file_close(self, NULL); }
+static int file_open(FileObj *f) { if (!f->f) { fail("the file is closed"); return -1; } return 0; }
+
+/* [(name, dtype code, kind, param, validity column or 0xFFFFFFFF, string count)] for every column */
+static PyObject *file_meta(FileObj *self, PyObject *noargs) {
+    (void)noargs;
+    if (file_open(self)) return NULL;
+    PyObject *l = PyList_New(self->ncols);
+    for (uint32_t i = 0; l && i < self->ncols; i++) {
+        uint32_t nl;
+        const char *nm = v9_col_name(self->f, i, &nl);
+        PyObject *t = Py_BuildValue("(s#iiiII)", nm, (Py_ssize_t)nl, v9_col_dtype(self->f, i), v9_col_kind(self->f, i), (int)v9_col_param(self->f, i), v9_col_valid(self->f, i), v9_col_count(self->f, i));
+        if (!t) { Py_DECREF(l); return NULL; }
+        PyList_SET_ITEM(l, i, t);
+    }
+    return l;
+}
+
+static PyObject *new_phys_array(FileObj *self, uint32_t col, npy_intp n) {
+    return PyArray_SimpleNew(1, &n, NPY_OF_DTYPE[v9_col_dtype(self->f, col)]);
+}
+
+/* physical columns decoded in parallel: list of ndarrays */
+static PyObject *read_phys(FileObj *self, const uint32_t *cols, uint32_t n, uint32_t threads) {
+    PyObject *list = PyList_New(n);
+    void **outs = calloc(n + 1, sizeof *outs);
+    if (!list || !outs) { Py_XDECREF(list); free(outs); return PyErr_NoMemory(); }
+    for (uint32_t i = 0; i < n; i++) {
+        PyObject *a = new_phys_array(self, cols[i], (npy_intp)self->nrows);
+        if (!a) { Py_DECREF(list); free(outs); return NULL; }
+        PyList_SET_ITEM(list, i, a);
+        outs[i] = PyArray_DATA((PyArrayObject *)a);
+    }
+    char err[400] = {0};
+    int rc;
+    V9File *f = self->f;
+    Py_BEGIN_ALLOW_THREADS
+    rc = n ? v9_read_columns(f, cols, n, outs, threads, err, sizeof err) : 0;
+    Py_END_ALLOW_THREADS
+    free(outs);
+    if (rc) { Py_DECREF(list); return fail("%s", err); }
+    return list;
+}
+
+static PyObject *file_columns(FileObj *self, PyObject *args) {
+    PyObject *idx;
+    unsigned threads = 0;
+    if (!PyArg_ParseTuple(args, "O|I", &idx, &threads) || file_open(self)) return NULL;
+    PyObject *seq = PySequence_Fast(idx, "columns");
+    if (!seq) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    uint32_t *cols = malloc((size_t)n * 4 + 4);
+    if (!cols) { Py_DECREF(seq); return PyErr_NoMemory(); }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        long v = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, i));
+        if ((v == -1 && PyErr_Occurred()) || v < 0 || (uint64_t)v >= self->ncols) { free(cols); Py_DECREF(seq); if (!PyErr_Occurred()) PyErr_SetString(PyExc_IndexError, "no such column"); return NULL; }
+        cols[i] = (uint32_t)v;
+    }
+    Py_DECREF(seq);
+    PyObject *r = read_phys(self, cols, (uint32_t)n, threads);
+    free(cols);
+    return r;
+}
+
+static PyArrayObject *rows_u64(PyObject *rows, int check_bounds, uint64_t nrows) {
+    PyArrayObject *a = (PyArrayObject *)PyArray_FROM_OTF(rows, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_FORCECAST);
+    if (!a) return NULL;
+    if (PyArray_NDIM(a) != 1) { Py_DECREF(a); PyErr_SetString(PyExc_ValueError, "rows must be one-dimensional"); return NULL; }
+    if (check_bounds) {
+        const int64_t *p = PyArray_DATA(a);
+        for (npy_intp i = 0; i < PyArray_SIZE(a); i++) if (p[i] < 0 || (uint64_t)p[i] >= nrows) { Py_DECREF(a); PyErr_SetString(PyExc_IndexError, "row out of range"); return NULL; }
+    }
+    return a;
+}
+
+/* physical values of column `col` at physical rows; selections spread over many blocks read the whole column (decoded in parallel) and index it */
+static PyObject *phys_take(FileObj *self, uint32_t col, const uint64_t *rows, uint64_t n) {
+    npy_intp dim = (npy_intp)n;
+    PyObject *out = new_phys_array(self, col, dim);
+    if (!out) return NULL;
+    uint64_t isz = (uint64_t)v9_col_itemsize(self->f, col);
+    char err[400] = {0};
+    int rc = 0;
+    V9File *f = self->f;
+    void *buf = PyArray_DATA((PyArrayObject *)out);
+    uint64_t nrows = self->nrows;
+    Py_BEGIN_ALLOW_THREADS
+    int dense = 0;
+    if (n >= 8 && nrows * isz <= (256ull << 20)) {
+        uint64_t bv = 65536 / isz, mn = UINT64_MAX, mx = 0, touched = 0, prev = UINT64_MAX;
+        int ordered = 1;
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t b = rows[i] / bv;
+            if (b < mn) mn = b;
+            if (b > mx) mx = b;
+            if (i && b < prev) ordered = 0;
+            if (b != prev) touched++;
+            prev = b;
+        }
+        if (mx - mn + 1 >= 4 && (ordered ? touched : mx - mn + 1) >= 4) dense = 1;      /* unordered: the span bounds the number of distinct blocks */
+    }
+    if (dense) {
+        uint8_t *all = malloc(nrows * isz + 8);
+        if (!all) rc = -2;
+        else {
+            uint32_t cols[1] = {col};
+            void *outs[1] = {all};
+            rc = v9_read_columns(f, cols, 1, outs, 0, err, sizeof err);
+            if (!rc) for (uint64_t i = 0; i < n; i++) memcpy((uint8_t *)buf + i * isz, all + rows[i] * isz, (size_t)isz);
+            free(all);
+        }
+    } else rc = v9_take(f, col, rows, n, buf, n * isz, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc == -2) { Py_DECREF(out); return PyErr_NoMemory(); }
+    if (rc) { Py_DECREF(out); return fail("%s", err); }
+    return out;
+}
+
+static PyObject *file_take_physical(FileObj *self, PyObject *args) {
+    unsigned col;
+    PyObject *rows;
+    if (!PyArg_ParseTuple(args, "IO", &col, &rows) || file_open(self)) return NULL;
+    if (col >= self->ncols) { PyErr_SetString(PyExc_IndexError, "no such column"); return NULL; }
+    PyArrayObject *r = rows_u64(rows, 0, 0);
+    if (!r) return NULL;
+    PyObject *o = phys_take(self, col, PyArray_DATA(r), (uint64_t)PyArray_SIZE(r));
+    Py_DECREF(r);
+    return o;
+}
+
+/* the permutation, verified once: physical row -> original row (a bijection) */
+static int ensure_perm(FileObj *self) {
+    if (self->perm_col < 0 || self->perm) return 0;
+    uint32_t col = (uint32_t)self->perm_col;
+    uint64_t n = self->nrows;
+    PyObject *l = read_phys(self, &col, 1, 0);
+    if (!l) return -1;
+    PyArrayObject *a = (PyArrayObject *)PyList_GET_ITEM(l, 0);
+    uint32_t *p = malloc((n + 1) * 4), *inv = malloc((n + 1) * 4);
+    uint8_t *seen = calloc(n / 8 + 2, 1);
+    int ok = p && inv && seen;
+    if (ok) {
+        memcpy(p, PyArray_DATA(a), n * 4);
+        Py_BEGIN_ALLOW_THREADS
+        for (uint64_t i = 0; i < n && ok; i++) {
+            uint32_t v = p[i];
+            if (v >= n || (seen[v >> 3] >> (v & 7) & 1)) ok = 0;
+            else { seen[v >> 3] |= (uint8_t)(1u << (v & 7)); inv[v] = (uint32_t)i; }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    Py_DECREF(l);
+    free(seen);
+    if (!ok) { free(p); free(inv); if (!PyErr_Occurred()) fail("row permutation is not a bijection"); return -1; }
+    self->perm = p; self->inv = inv;
+    return 0;
+}
+
+/* dst[perm[i]] = src[i] */
+static void scatter(void *dst, const void *src, const uint32_t *perm, uint64_t n, int isz) {
+    switch (isz) {
+    case 1: for (uint64_t i = 0; i < n; i++) ((uint8_t *)dst)[perm[i]] = ((const uint8_t *)src)[i]; break;
+    case 2: for (uint64_t i = 0; i < n; i++) ((uint16_t *)dst)[perm[i]] = ((const uint16_t *)src)[i]; break;
+    case 4: for (uint64_t i = 0; i < n; i++) ((uint32_t *)dst)[perm[i]] = ((const uint32_t *)src)[i]; break;
+    default: for (uint64_t i = 0; i < n; i++) ((uint64_t *)dst)[perm[i]] = ((const uint64_t *)src)[i]; break;
+    }
+}
+
+/* data in original row order: the same array, or a scattered copy when the file is clustered */
+static PyObject *unpermute(FileObj *self, PyObject *phys) {
+    if (self->perm_col < 0) { Py_INCREF(phys); return phys; }
+    PyArrayObject *a = (PyArrayObject *)phys;
+    PyObject *out = PyArray_SimpleNew(1, (npy_intp[]){PyArray_DIM(a, 0)}, PyArray_TYPE(a));
+    if (!out) return NULL;
+    uint64_t n = self->nrows;
+    int isz = (int)PyArray_ITEMSIZE(a);
+    Py_BEGIN_ALLOW_THREADS
+    scatter(PyArray_DATA((PyArrayObject *)out), PyArray_DATA(a), self->perm, n, isz);
+    Py_END_ALLOW_THREADS
+    return out;
+}
+
+enum { TEXT_OBJECT = 0, TEXT_ARROW_DICT = 1, TEXT_ARROW_STRING = 2 };
+
+static const uint8_t *table_of(FileObj *self, uint32_t col, uint32_t *cnt) {
+    const uint8_t *blob = NULL;
+    uint64_t len = 0;
+    char err[400] = {0};
+    int rc;
+    V9File *f = self->f;
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9_text_table(f, col, &blob, &len, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) { fail("%s", err); return NULL; }
+    *cnt = v9_col_count(f, col);
+    return blob;
+}
+
+static uint64_t id_at(const void *ids, int isz, uint64_t i) {
+    return isz == 1 ? ((const uint8_t *)ids)[i] : isz == 2 ? ((const uint16_t *)ids)[i] : ((const uint32_t *)ids)[i];
+}
+
+/* validity array (u1, 1 = valid) -> bool mask array (True = null) */
+static PyObject *null_mask(PyObject *valid) {
+    PyArrayObject *v = (PyArrayObject *)valid;
+    npy_intp n = PyArray_DIM(v, 0);
+    PyObject *m = PyArray_SimpleNew(1, &n, NPY_BOOL);
+    if (!m) return NULL;
+    const uint8_t *s = PyArray_DATA(v);
+    uint8_t *d = PyArray_DATA((PyArrayObject *)m);
+    for (npy_intp i = 0; i < n; i++) d[i] = s[i] == 0;
+    return m;
+}
+
+/* text ids (original order) -> object array of str / None, or an Arrow array */
+static PyObject *text_column(FileObj *self, uint32_t col, PyObject *ids, PyObject *valid, int mode) {
+    PyArrayObject *ia = (PyArrayObject *)ids;
+    uint64_t n = (uint64_t)PyArray_DIM(ia, 0);
+    int isz = (int)PyArray_ITEMSIZE(ia);
+    const void *idp = PyArray_DATA(ia);
+    const uint8_t *vp = valid ? PyArray_DATA((PyArrayObject *)valid) : NULL;
+    uint32_t cnt = 0;
+    const uint8_t *tab = table_of(self, col, &cnt);
+    if (!tab) return NULL;
+    if (cnt == 0 && mode == TEXT_OBJECT) {
+        npy_intp dim = (npy_intp)n;
+        PyObject *out = PyArray_SimpleNew(1, &dim, NPY_OBJECT);
+        if (!out) return NULL;
+        PyObject **it = PyArray_DATA((PyArrayObject *)out);
+        for (uint64_t i = 0; i < n; i++) { it[i] = Py_None; Py_INCREF(Py_None); }
+        return out;
+    }
+    for (uint64_t i = 0; i < n; i++) if (id_at(idp, isz, i) >= cnt) return fail("text id out of range");
+    const uint8_t *body = tab + 4ull * (cnt + 1ull);
+    const uint32_t *offs = (const uint32_t *)(const void *)tab;           /* count + 1 little-endian u32 (the table is verified and aligned by the reader) */
+    if (mode == TEXT_OBJECT) {
+        npy_intp dim = (npy_intp)n;
+        PyObject *out = PyArray_SimpleNew(1, &dim, NPY_OBJECT);
+        if (!out) return NULL;
+        PyObject **it = PyArray_DATA((PyArrayObject *)out);
+        for (uint64_t i = 0; i < n; i++) it[i] = NULL;
+        PyObject **cache = self->tcache[col];
+        if (!cache) { cache = self->tcache[col] = calloc(cnt ? cnt : 1, sizeof *cache); if (!cache) { Py_DECREF(out); return PyErr_NoMemory(); } }
+        for (uint64_t i = 0; i < n; i++) {
+            PyObject *s;
+            if (vp && !vp[i]) { s = Py_None; Py_INCREF(s); }
+            else {
+                uint64_t id = id_at(idp, isz, i);
+                s = cache[id];
+                if (!s) {
+                    uint32_t a = offs[id], b = offs[id + 1];
+                    s = cache[id] = PyUnicode_DecodeUTF8((const char *)body + a, (Py_ssize_t)(b - a), "strict");
+                    if (!s) { for (uint64_t j = 0; j < i; j++) Py_XDECREF(it[j]); for (uint64_t j = i; j < n; j++) it[j] = NULL; Py_DECREF(out); return NULL; }
+                }
+                Py_INCREF(s);
+            }
+            it[i] = s;
+        }
+        return out;
+    }
+    if (mode == TEXT_ARROW_STRING) {
+        uint64_t *off = malloc((n + 1) * 8), total = 0;
+        if (!off) return PyErr_NoMemory();
+        for (uint64_t i = 0; i < n; i++) {
+            off[i] = total;
+            if (vp && !vp[i]) continue;
+            uint64_t id = id_at(idp, isz, i);
+            total += offs[id + 1] - offs[id];
+        }
+        off[n] = total;
+        uint8_t *data = malloc(total + 8);
+        if (!data) { free(off); return PyErr_NoMemory(); }
+        for (uint64_t i = 0; i < n; i++) {
+            if (vp && !vp[i]) continue;
+            uint64_t id = id_at(idp, isz, i);
+            memcpy(data + off[i], body + offs[id], offs[id + 1] - offs[id]);
+        }
+        PyObject *arr = arrow_strings("U", n, vp, off, data);
+        if (arr && total < (1ull << 31)) {                   /* plain string, as pyarrow's dictionary_decode gives */
+            PyObject *pa = PyImport_ImportModule("pyarrow");
+            PyObject *st = pa ? PyObject_CallMethod(pa, "string", NULL) : NULL;
+            PyObject *cast = st ? PyObject_CallMethod(arr, "cast", "O", st) : NULL;
+            Py_XDECREF(pa); Py_XDECREF(st); Py_DECREF(arr);
+            return cast;
+        }
+        return arr;
+    }
+    /* dictionary array: ids as int32 / int64 indices over the string table */
+    uint64_t bodylen = offs[cnt];
+    int small = bodylen < (1ull << 31);
+    void *doffs = malloc(((uint64_t)cnt + 1) * (small ? 4 : 8));
+    uint8_t *dbody = malloc(bodylen + 8);
+    if (!doffs || !dbody) { free(doffs); free(dbody); return PyErr_NoMemory(); }
+    for (uint32_t j = 0; j <= cnt; j++) { if (small) ((int32_t *)doffs)[j] = (int32_t)offs[j]; else ((int64_t *)doffs)[j] = (int64_t)offs[j]; }
+    memcpy(dbody, body, bodylen);
+    PyObject *dic = arrow_strings(small ? "u" : "U", cnt, NULL, doffs, dbody);
+    if (!dic) return NULL;
+    npy_intp dim = (npy_intp)n;
+    int idtype = cnt < (1u << 31) ? NPY_INT32 : NPY_INT64;
+    PyObject *idx = PyArray_SimpleNew(1, &dim, idtype);
+    if (!idx) { Py_DECREF(dic); return NULL; }
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t id = id_at(idp, isz, i);
+        if (idtype == NPY_INT32) ((int32_t *)PyArray_DATA((PyArrayObject *)idx))[i] = (int32_t)id; else ((int64_t *)PyArray_DATA((PyArrayObject *)idx))[i] = (int64_t)id;
+    }
+    PyObject *pa = PyImport_ImportModule("pyarrow"), *mask = valid ? null_mask(valid) : NULL, *arr = NULL, *ia2 = NULL;
+    if (pa) {
+        PyObject *kw = PyDict_New();
+        if (mask && kw) PyDict_SetItemString(kw, "mask", mask);
+        PyObject *fn = PyObject_GetAttrString(pa, "array"), *a1 = PyTuple_Pack(1, idx);
+        ia2 = fn && a1 && kw ? PyObject_Call(fn, a1, kw) : NULL;
+        Py_XDECREF(fn); Py_XDECREF(a1); Py_XDECREF(kw);
+        PyObject *da = PyObject_GetAttrString(pa, "DictionaryArray");
+        arr = ia2 && da ? PyObject_CallMethod(da, "from_arrays", "OO", ia2, dic) : NULL;
+        Py_XDECREF(da);
+    }
+    Py_XDECREF(pa); Py_XDECREF(mask); Py_XDECREF(ia2); Py_DECREF(idx); Py_DECREF(dic);
+    return arr;
+}
+
+/* a decoded logical column: `data` is in original row order (new ref consumed), valid (u1 array) or NULL */
+static PyObject *make_logical(FileObj *self, uint32_t col, PyObject *data, PyObject *valid, int tmode) {
+    int kind = v9_col_kind(self->f, col);
+    PyObject *out = NULL;
+    if (kind == V9_TEXT) { out = text_column(self, col, data, valid, tmode); Py_DECREF(data); return out; }
+    if (kind == V9_DATETIME) {
+        char fmt[16];
+        snprintf(fmt, sizeof fmt, "M8[%s]", UNIT_NAMES[v9_col_param(self->f, col)]);
+        out = PyObject_CallMethod(data, "view", "s", fmt);
+        Py_DECREF(data);
+        return out;
+    }
+    if (kind == V9_SCALED) {
+        PyArrayObject *a = (PyArrayObject *)data;
+        npy_intp n = PyArray_DIM(a, 0);
+        out = PyArray_SimpleNew(1, &n, NPY_FLOAT64);
+        if (out) {
+            double p = 1.0;
+            for (int k = v9_col_param(self->f, col); k > 0; k--) p *= 10.0;
+            const int64_t *s = PyArray_DATA(a);
+            double *d = PyArray_DATA((PyArrayObject *)out);
+            Py_BEGIN_ALLOW_THREADS
+            for (npy_intp i = 0; i < n; i++) d[i] = (double)s[i] / p;
+            Py_END_ALLOW_THREADS
+        }
+        Py_DECREF(data);
+    } else if (kind == V9_BOOL) {
+        out = PyObject_CallMethod(data, "astype", "s", "?");
+        Py_DECREF(data);
+    } else out = data;
+    if (!out) return NULL;
+    if (valid) { PyObject *m = null_mask(valid); if (!m) { Py_DECREF(out); return NULL; } return masked(out, m); }
+    return out;
+}
+
+static int parse_tmode(PyObject *t, int *mode) {
+    const char *s = t && t != Py_None ? PyUnicode_AsUTF8(t) : "object";
+    if (!s) return -1;
+    if (!strcmp(s, "object")) *mode = TEXT_OBJECT;
+    else if (!strcmp(s, "dictionary")) *mode = TEXT_ARROW_DICT;
+    else if (!strcmp(s, "string")) *mode = TEXT_ARROW_STRING;
+    else return (fail("text must be \"object\", \"dictionary\" or \"string\""), -1);
+    return 0;
+}
+
+static int file_col(FileObj *self, PyObject *name, uint32_t *col) {
+    Py_ssize_t kl;
+    const char *nm = PyUnicode_Check(name) ? PyUnicode_AsUTF8AndSize(name, &kl) : NULL;
+    int64_t i = nm ? v9_find_col(self->f, nm, (uint32_t)kl) : -1;
+    if (i < 0 || (kl && nm[0] == 0)) { PyErr_Clear(); PyErr_SetObject(PyExc_KeyError, name); return -1; }
+    *col = (uint32_t)i;
+    return 0;
+}
+
+/* the logical columns `names` (default: all) as {name: array}; one parallel read of every physical column involved */
+static PyObject *read_logical(FileObj *self, PyObject *names, unsigned threads, int tmode, int as_list) {
+    PyObject *seq = NULL;
+    Py_ssize_t m;
+    if (names && names != Py_None) { seq = PySequence_Fast(names, "names"); if (!seq) return NULL; m = PySequence_Fast_GET_SIZE(seq); }
+    else {
+        seq = PyList_New(0);
+        for (uint32_t i = 0; seq && i < self->ncols; i++) {
+            uint32_t nl;
+            const char *nm = v9_col_name(self->f, i, &nl);
+            if (nl && nm[0] == 0) continue;
+            PyObject *s = PyUnicode_DecodeUTF8(nm, nl, "strict");
+            if (!s || PyList_Append(seq, s)) { Py_XDECREF(s); Py_DECREF(seq); return NULL; }
+            Py_DECREF(s);
+        }
+        if (!seq) return NULL;
+        m = PyList_GET_SIZE(seq);
+    }
+    uint32_t *cols = malloc(((size_t)m * 2 + 2) * 4), *where = malloc(((size_t)m * 2 + 2) * 4);
+    uint32_t *need = malloc(((size_t)m * 2 + 2) * 4), nn = 0;
+    int *slot_data = malloc(((size_t)m + 1) * sizeof(int)), *slot_valid = malloc(((size_t)m + 1) * sizeof(int));
+    PyObject *res = NULL, *phys = NULL;
+    if (!cols || !where || !need || !slot_data || !slot_valid) { PyErr_NoMemory(); goto done; }
+    for (Py_ssize_t i = 0; i < m; i++) {
+        PyObject *nm = PySequence_Fast_GET_ITEM(seq, i);
+        uint32_t c;
+        if (file_col(self, nm, &c)) goto done;
+        cols[i] = c;
+        uint32_t v = v9_col_valid(self->f, c);
+        int sd = -1, sv = -1;
+        for (uint32_t k = 0; k < nn; k++) { if (need[k] == c) sd = (int)k; if (v != V9_NO_COL && need[k] == v) sv = (int)k; }
+        if (sd < 0) { need[nn] = c; sd = (int)nn++; }
+        if (v != V9_NO_COL && sv < 0) { need[nn] = v; sv = (int)nn++; }
+        slot_data[i] = sd; slot_valid[i] = sv;
+    }
+    {
+        /* string tables are prepared in parallel before the columns are decoded */
+        uint32_t tc[256], ntc = 0;
+        for (Py_ssize_t i = 0; i < m && ntc < 256; i++) if (v9_col_kind(self->f, cols[i]) == V9_TEXT) tc[ntc++] = cols[i];
+        if (ntc) {
+            char err[400] = {0};
+            int rc;
+            V9File *f = self->f;
+            Py_BEGIN_ALLOW_THREADS
+            rc = v9_text_tables(f, tc, ntc, 0, err, sizeof err);
+            Py_END_ALLOW_THREADS
+            if (rc) { fail("%s", err); goto done; }
+        }
+    }
+    if (ensure_perm(self)) goto done;
+    phys = read_phys(self, need, nn, threads);
+    if (!phys) goto done;
+    res = as_list ? PyList_New(m) : PyDict_New();
+    for (Py_ssize_t i = 0; res && i < m; i++) {
+        PyObject *d = unpermute(self, PyList_GET_ITEM(phys, slot_data[i]));
+        PyObject *v = slot_valid[i] >= 0 ? unpermute(self, PyList_GET_ITEM(phys, slot_valid[i])) : NULL;
+        if (!d || (slot_valid[i] >= 0 && !v)) { Py_XDECREF(d); Py_XDECREF(v); Py_DECREF(res); res = NULL; break; }
+        PyObject *col = make_logical(self, cols[i], d, v, tmode);
+        Py_XDECREF(v);
+        if (!col) { Py_DECREF(res); res = NULL; break; }
+        if (as_list) PyList_SET_ITEM(res, i, col);
+        else { if (PyDict_SetItem(res, PySequence_Fast_GET_ITEM(seq, i), col)) { Py_DECREF(col); Py_DECREF(res); res = NULL; break; } Py_DECREF(col); }
+    }
+done:
+    Py_XDECREF(phys);
+    Py_XDECREF(seq);
+    free(cols); free(where); free(need); free(slot_data); free(slot_valid);
+    return res;
+}
+
+static PyObject *file_read_all(FileObj *self, PyObject *args, PyObject *kw) {
+    static char *kws[] = {"names", "threads", "text", NULL};
+    PyObject *names = Py_None, *text = Py_None;
+    unsigned threads = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|OIO", kws, &names, &threads, &text) || file_open(self)) return NULL;
+    int tmode;
+    if (parse_tmode(text, &tmode)) return NULL;
+    return read_logical(self, names, threads, tmode, 0);
+}
+
+static PyObject *file_column(FileObj *self, PyObject *name) {
+    if (file_open(self)) return NULL;
+    PyObject *one = PyList_New(1);
+    Py_INCREF(name);
+    PyList_SET_ITEM(one, 0, name);
+    PyObject *l = read_logical(self, one, 0, TEXT_OBJECT, 1);
+    Py_DECREF(one);
+    if (!l) return NULL;
+    PyObject *r = PyList_GET_ITEM(l, 0);
+    Py_INCREF(r);
+    Py_DECREF(l);
+    return r;
+}
+
+/* arrow table: columns as Arrow arrays; text as dictionary arrays ("dictionary") or plain strings ("string") */
+static PyObject *file_to_arrow(FileObj *self, PyObject *args, PyObject *kw) {
+    static char *kws[] = {"names", "text", "threads", NULL};
+    PyObject *names = Py_None, *text = Py_None;
+    unsigned threads = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|OOI", kws, &names, &text, &threads) || file_open(self)) return NULL;
+    const char *ts = text == Py_None ? "dictionary" : PyUnicode_AsUTF8(text);
+    if (!ts || (strcmp(ts, "dictionary") && strcmp(ts, "string"))) { if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "text must be \"dictionary\" or \"string\""); return NULL; }
+    int tmode = !strcmp(ts, "string") ? TEXT_ARROW_STRING : TEXT_ARROW_DICT;
+    PyObject *pa = PyImport_ImportModule("pyarrow");
+    if (!pa) return NULL;
+    PyObject *nl = names == Py_None ? NULL : PySequence_List(names);
+    if (!nl) {
+        if (names != Py_None) { Py_DECREF(pa); return NULL; }
+        nl = PyList_New(0);
+        for (uint32_t i = 0; i < self->ncols; i++) {
+            uint32_t l;
+            const char *nm = v9_col_name(self->f, i, &l);
+            if (l && nm[0] == 0) continue;
+            PyObject *s = PyUnicode_DecodeUTF8(nm, l, "strict");
+            if (!s || PyList_Append(nl, s)) { Py_XDECREF(s); Py_DECREF(nl); Py_DECREF(pa); return NULL; }
+            Py_DECREF(s);
+        }
+    }
+    PyObject *cols = read_logical(self, nl, threads, tmode, 1), *arrays = NULL, *tbl = NULL;
+    if (cols) {
+        arrays = PyList_New(PyList_GET_SIZE(cols));
+        PyObject *arr_fn = PyObject_GetAttrString(pa, "array"), *tsfn = PyObject_GetAttrString(pa, "timestamp"), *d32 = PyObject_CallMethod(pa, "date32", NULL);
+        for (Py_ssize_t i = 0; arrays && i < PyList_GET_SIZE(cols); i++) {
+            PyObject *v = PyList_GET_ITEM(cols, i), *a = NULL;
+            uint32_t c;
+            if (file_col(self, PyList_GET_ITEM(nl, i), &c)) { Py_CLEAR(arrays); break; }
+            if (v9_col_kind(self->f, c) == V9_TEXT) { Py_INCREF(v); a = v; }
+            else if (PyObject_IsInstance(v, MaskedArrayType) == 1) {
+                PyObject *data = PyObject_CallFunctionObjArgs(np_ma_getdata, v, NULL), *mask = PyObject_CallFunctionObjArgs(np_ma_getmaskarray, v, NULL), *kwd = PyDict_New();
+                if (data && mask && kwd && !PyDict_SetItemString(kwd, "mask", mask)) { PyObject *t1 = PyTuple_Pack(1, data); a = t1 ? PyObject_Call(arr_fn, t1, kwd) : NULL; Py_XDECREF(t1); }
+                Py_XDECREF(data); Py_XDECREF(mask); Py_XDECREF(kwd);
+            } else if (PyArray_Check(v) && PyArray_DESCR((PyArrayObject *)v)->kind == 'M') {
+                int u = v9_col_param(self->f, c);
+                if (u == 3) { PyObject *kwd = PyDict_New(), *t1 = PyTuple_Pack(1, v); if (kwd && t1 && !PyDict_SetItemString(kwd, "type", d32)) a = PyObject_Call(arr_fn, t1, kwd); Py_XDECREF(kwd); Py_XDECREF(t1); }
+                else if (u >= 6) {
+                    PyObject *ty = PyObject_CallFunction(tsfn, "s", UNIT_NAMES[u]), *kwd = PyDict_New(), *t1 = PyTuple_Pack(1, v);
+                    if (ty && kwd && t1 && !PyDict_SetItemString(kwd, "type", ty)) a = PyObject_Call(arr_fn, t1, kwd);
+                    Py_XDECREF(ty); Py_XDECREF(kwd); Py_XDECREF(t1);
+                } else { PyErr_Format(PyExc_ValueError, "datetime unit %s cannot be exported (use s, ms, us, ns or D)", UNIT_NAMES[u]); }
+            } else a = PyObject_CallFunctionObjArgs(arr_fn, v, NULL);
+            if (!a) { Py_CLEAR(arrays); break; }
+            PyList_SET_ITEM(arrays, i, a);
+        }
+        Py_XDECREF(arr_fn); Py_XDECREF(tsfn); Py_XDECREF(d32);
+        if (arrays) {
+            PyObject *kwd = PyDict_New(), *fn = PyObject_GetAttrString(pa, "table"), *t1 = PyTuple_Pack(1, arrays);
+            if (kwd && fn && t1 && !PyDict_SetItemString(kwd, "names", nl)) tbl = PyObject_Call(fn, t1, kwd);
+            Py_XDECREF(kwd); Py_XDECREF(fn); Py_XDECREF(t1);
+        }
+    }
+    Py_XDECREF(cols); Py_XDECREF(arrays); Py_DECREF(nl); Py_DECREF(pa);
+    return tbl;
+}
+
+/* values at ORIGINAL row numbers */
+static PyObject *file_take(FileObj *self, PyObject *args, PyObject *kw) {
+    static char *kws[] = {"name", "rows", "text", NULL};
+    PyObject *name, *rows, *text = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|O", kws, &name, &rows, &text) || file_open(self)) return NULL;
+    uint32_t col;
+    int tmode;
+    if (file_col(self, name, &col) || parse_tmode(text, &tmode)) return NULL;
+    PyArrayObject *r = rows_u64(rows, 1, self->nrows);
+    if (!r) return NULL;
+    uint64_t n = (uint64_t)PyArray_SIZE(r);
+    uint64_t *ph = malloc((n + 1) * 8);
+    if (!ph) { Py_DECREF(r); return PyErr_NoMemory(); }
+    const int64_t *src = PyArray_DATA(r);
+    PyObject *res = NULL, *data = NULL, *valid = NULL;
+    if (ensure_perm(self)) goto done;
+    for (uint64_t i = 0; i < n; i++) ph[i] = self->perm_col >= 0 ? self->inv[src[i]] : (uint64_t)src[i];
+    data = phys_take(self, col, ph, n);
+    if (!data) goto done;
+    uint32_t vc = v9_col_valid(self->f, col);
+    if (vc != V9_NO_COL) { valid = phys_take(self, vc, ph, n); if (!valid) goto done; }
+    res = make_logical(self, col, data, valid, tmode);
+    data = NULL;
+done:
+    Py_XDECREF(data); Py_XDECREF(valid);
+    free(ph);
+    Py_DECREF(r);
+    return res;
+}
+
+static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+
+/* rows (original numbers, ascending) where every column equals its value; None matches nulls */
+static PyObject *file_fetch(FileObj *self, PyObject *preds) {
+    if (file_open(self)) return NULL;
+    if (!PyDict_Check(preds)) { PyErr_SetString(PyExc_TypeError, "preds must be a dict {column: value}"); return NULL; }
+    Py_ssize_t nc = PyDict_Size(preds);
+    V9Pred *ps = malloc(((size_t)nc * 2 + 2) * sizeof *ps);
+    PyObject *keep = PyList_New(0), *res = NULL;
+    uint64_t *rows = NULL, cnt = 0;
+    if (!ps || !keep) { free(ps); Py_XDECREF(keep); return PyErr_NoMemory(); }
+    uint32_t np = 0;
+    int dead = 0;
+    Py_ssize_t pos = 0;
+    PyObject *k, *v;
+    while (PyDict_Next(preds, &pos, &k, &v)) {
+        uint32_t c;
+        if (file_col(self, k, &c)) goto done;
+        V9ColInfo ci = {c, v9_col_valid(self->f, c), v9_col_count(self->f, c), v9_col_kind(self->f, c), v9_col_dtype(self->f, c), v9_col_itemsize(self->f, c), v9_col_param(self->f, c)};
+        V9Where w;
+        memset(&w, 0, sizeof w);
+        if (where_value(&w, v, ci.kind == V9_DATETIME, keep)) goto done;
+        V9Pred pr[2];
+        uint32_t n2 = 0, tcol = 0;
+        const uint8_t *key = NULL;
+        uint64_t klen = 0;
+        int d = 0;
+        v9e_condition(&ci, &w, pr, &n2, &key, &klen, &tcol, &d);
+        if (d) { dead = 1; continue; }
+        if (key) {
+            int64_t idx = -1;
+            char err[400] = {0};
+            int rc;
+            V9File *f = self->f;
+            Py_BEGIN_ALLOW_THREADS
+            rc = v9_text_find(f, tcol, key, klen, &idx, err, sizeof err);
+            Py_END_ALLOW_THREADS
+            if (rc < 0) { fail("%s", err); goto done; }
+            if (!rc) { dead = 1; continue; }
+            pr[n2++] = (V9Pred){tcol, 0, idx, 0.0};
+        }
+        for (uint32_t j = 0; j < n2; j++) {                                    /* the same physical column twice must agree */
+            int dup = 0;
+            for (uint32_t q = 0; q < np; q++)
+                if (ps[q].col == pr[j].col) { dup = 1; if (ps[q].is_float != pr[j].is_float || ps[q].i != pr[j].i || ps[q].d != pr[j].d) dead = 1; }
+            if (!dup) ps[np++] = pr[j];
+        }
+    }
+    if (dead) { npy_intp z = 0; res = PyArray_SimpleNew(1, &z, NPY_INT64); goto done; }
+    if (ensure_perm(self)) goto done;
+    {
+        char err[400] = {0};
+        int rc;
+        V9File *f = self->f;
+        uint32_t perm_col = (uint32_t)self->perm_col;
+        int clustered = self->perm_col >= 0;
+        const uint32_t *perm = self->perm;
+        Py_BEGIN_ALLOW_THREADS
+        rc = v9_fetch(f, ps, np, &rows, &cnt, err, sizeof err);
+        if (!rc && clustered && cnt) {                                         /* physical rows -> original numbers, ascending */
+            for (uint64_t i = 0; i < cnt; i++) rows[i] = perm[rows[i]];
+            qsort(rows, (size_t)cnt, 8, cmp_u64);
+        }
+        Py_END_ALLOW_THREADS
+        (void)perm_col;
+        if (rc) { fail("%s", err); goto done; }
+    }
+    {
+        npy_intp n = (npy_intp)cnt;
+        res = PyArray_SimpleNew(1, &n, NPY_INT64);
+        if (res && cnt) memcpy(PyArray_DATA((PyArrayObject *)res), rows, (size_t)cnt * 8);
+    }
+done:
+    v9_free(rows);
+    free(ps);
+    Py_DECREF(keep);
+    return res;
+}
+
+static PyObject *file_text_find(FileObj *self, PyObject *args) {
+    unsigned col;
+    Py_buffer key;
+    if (!PyArg_ParseTuple(args, "Iy*", &col, &key) || file_open(self)) return NULL;
+    int64_t idx = -1;
+    char err[400] = {0};
+    int rc;
+    V9File *f = self->f;
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9_text_find(f, col, key.buf, (uint64_t)key.len, &idx, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&key);
+    if (rc < 0) return fail("%s", err);
+    return PyLong_FromLongLong(rc ? idx : -1);
+}
+
+/* (offsets as a uint32 array, string bytes, count): copies, valid after close */
+static PyObject *file_strings(FileObj *self, PyObject *arg) {
+    if (file_open(self)) return NULL;
+    long col = PyLong_AsLong(arg);
+    if (col == -1 && PyErr_Occurred()) return NULL;
+    if (col < 0 || (uint64_t)col >= self->ncols || v9_col_kind(self->f, (uint32_t)col) != V9_TEXT) { PyErr_SetString(PyExc_IndexError, "not a text column"); return NULL; }
+    uint32_t cnt;
+    const uint8_t *tab = table_of(self, (uint32_t)col, &cnt);
+    if (!tab) return NULL;
+    npy_intp n = (npy_intp)cnt + 1;
+    PyObject *offs = PyArray_SimpleNew(1, &n, NPY_UINT32);
+    if (!offs) return NULL;
+    memcpy(PyArray_DATA((PyArrayObject *)offs), tab, (size_t)n * 4);
+    uint32_t last = ((const uint32_t *)(const void *)tab)[cnt];
+    PyObject *body = PyBytes_FromStringAndSize((const char *)tab + 4 * ((size_t)cnt + 1), last);
+    PyObject *r = body ? Py_BuildValue("(OOI)", offs, body, cnt) : NULL;
+    Py_DECREF(offs);
+    Py_XDECREF(body);
+    return r;
+}
+
+static PyObject *file_verify(FileObj *self, PyObject *noargs) {
+    (void)noargs;
+    if (file_open(self)) return NULL;
+    char err[400] = {0};
+    int rc;
+    V9File *f = self->f;
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9_verify(f, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) return fail("%s", err);
+    Py_RETURN_TRUE;
+}
+
+static PyObject *file_prepare_tables(FileObj *self, PyObject *ids) {
+    if (file_open(self)) return NULL;
+    PyObject *seq = PySequence_Fast(ids, "ids");
+    if (!seq) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    uint32_t *c = malloc((size_t)n * 4 + 4);
+    if (!c) { Py_DECREF(seq); return PyErr_NoMemory(); }
+    for (Py_ssize_t i = 0; i < n; i++) c[i] = (uint32_t)PyLong_AsUnsignedLong(PySequence_Fast_GET_ITEM(seq, i));
+    Py_DECREF(seq);
+    char err[400] = {0};
+    int rc;
+    V9File *f = self->f;
+    Py_BEGIN_ALLOW_THREADS
+    rc = v9_text_tables(f, c, (uint32_t)n, 0, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    free(c);
+    if (rc) return fail("%s", err);
+    Py_RETURN_NONE;
+}
+
+static PyMemberDef file_members[] = {{"nrows", T_ULONGLONG, offsetof(FileObj, nrows), READONLY, "rows"}, {"perm_col", T_LONGLONG, offsetof(FileObj, perm_col), READONLY, "index of the row permutation column or -1"}, {NULL, 0, 0, 0, NULL}};
+static PyMethodDef file_methods[] = {
+    {"meta", (PyCFunction)file_meta, METH_NOARGS, "[(name, dtype, kind, param, valid column, string count)]"},
+    {"columns", (PyCFunction)file_columns, METH_VARARGS, "columns([indices], threads=0): physical columns decoded in parallel"},
+    {"take_physical", (PyCFunction)file_take_physical, METH_VARARGS, "take_physical(index, physical rows)"},
+    {"read_all", (PyCFunction)file_read_all, METH_VARARGS | METH_KEYWORDS, "read_all(names=None, threads=0, text='object') -> {name: array}"},
+    {"column", (PyCFunction)file_column, METH_O, "one logical column"},
+    {"to_arrow", (PyCFunction)file_to_arrow, METH_VARARGS | METH_KEYWORDS, "to_arrow(names=None, text='dictionary', threads=0) -> pyarrow.Table"},
+    {"take", (PyCFunction)file_take, METH_VARARGS | METH_KEYWORDS, "take(name, original rows, text='object')"},
+    {"fetch", (PyCFunction)file_fetch, METH_O, "fetch({column: value}) -> original rows"},
+    {"text_find", (PyCFunction)file_text_find, METH_VARARGS, "text_find(index, bytes)"},
+    {"strings", (PyCFunction)file_strings, METH_O, "(offsets, body, count) of a text column"},
+    {"prepare_tables", (PyCFunction)file_prepare_tables, METH_O, "decode and verify several string tables in parallel"},
+    {"verify", (PyCFunction)file_verify, METH_NOARGS, "full verification"},
+    {"close", (PyCFunction)file_close, METH_NOARGS, "closes the file"},
+    {"__enter__", (PyCFunction)file_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)file_exit, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL}};
+
+static PyTypeObject FileType = {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "vcol._vcolc.File", .tp_basicsize = sizeof(FileObj), .tp_dealloc = (destructor)file_dealloc,
+                                .tp_flags = Py_TPFLAGS_DEFAULT, .tp_methods = file_methods, .tp_members = file_members, .tp_init = (initproc)file_init, .tp_new = PyType_GenericNew};
+
 /* ------------------------------------------------------------------ module */
 static PyMethodDef module_methods[] = {
     {"write_columns", write_columns_impl, METH_VARARGS,
@@ -1079,11 +1870,12 @@ PyMODINIT_FUNC PyInit__vcolc(void) {
     Py_DECREF(ma);
     Py_DECREF(np);
     if (!np_ma_getdata || !np_ma_getmaskarray || !np_ma_masked_array || !np_array) return NULL;
-    if (PyType_Ready(&SpillType) < 0 || PyType_Ready(&ReaderType) < 0) return NULL;
+    if (PyType_Ready(&SpillType) < 0 || PyType_Ready(&ReaderType) < 0 || PyType_Ready(&FileType) < 0) return NULL;
     PyObject *m = PyModule_Create(&moduledef);
     if (!m) return NULL;
     Py_INCREF(&SpillType);
     Py_INCREF(&ReaderType);
-    if (PyModule_AddObject(m, "SpillWriter", (PyObject *)&SpillType) || PyModule_AddObject(m, "Reader", (PyObject *)&ReaderType)) return NULL;
+    Py_INCREF(&FileType);
+    if (PyModule_AddObject(m, "SpillWriter", (PyObject *)&SpillType) || PyModule_AddObject(m, "Reader", (PyObject *)&ReaderType) || PyModule_AddObject(m, "File", (PyObject *)&FileType)) return NULL;
     return m;
 }

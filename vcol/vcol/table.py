@@ -272,6 +272,9 @@ class Table:
 
     def strings(self, i):
         """(offsets, body bytes, count) of a text column. The C reader has verified (and caches) the table; the Python reader checks it here."""
+        if getattr(self.r, "native", False) and i not in self._strs:
+            offs, body, cnt = self.r.f.strings(i)
+            self._strs[i] = (offs, body, cnt)
         if i not in self._strs:
             e = self.r.ext[i]
             cnt = e["count"]
@@ -370,6 +373,9 @@ class Table:
         return self._inv
 
     def column(self, name):
+        if getattr(self.r, "native", False):
+            self._rec(name)
+            return self.r.f.column(name)
         i, e = self._rec(name)
         data, valid = self.r.column(name), self._valid(e)
         p = self.perm()
@@ -429,6 +435,10 @@ class Table:
         """Logical columns as {name: array}; the C backend decodes all physical columns in parallel.
         Text columns come back as object arrays of Python strings (see to_arrow for a form that creates no Python objects)."""
         names = list(names or self.names)
+        if getattr(self.r, "native", False):
+            for n in names:
+                self._rec(n)
+            return self.r.f.read_all(names, threads, "object")
         phys, p = self._read_physical(names, threads)
         text_ids = [self._rec(n)[0] for n in names if self._rec(n)[1]["kind"] == K_TEXT]
         pool, pending = self._start_tables(text_ids)   # C threads prepare the string tables while this thread builds the strings of finished ones
@@ -454,6 +464,10 @@ class Table:
         if text not in ("dictionary", "string"):
             raise ValueError('text must be "dictionary" or "string"')
         names = list(names or self.names)
+        if getattr(self.r, "native", False):
+            for n in names:
+                self._rec(n)
+            return self.r.f.to_arrow(names, text, threads)
         phys, p = self._read_physical(names, threads)
         text_ids = [self._rec(n)[0] for n in names if self._rec(n)[1]["kind"] == K_TEXT]
         pool, pending = self._start_tables(text_ids)
@@ -524,6 +538,8 @@ class Table:
     def take(self, name, rows):
         """Values at ORIGINAL row numbers."""
         i, e = self._rec(name)
+        if getattr(self.r, "native", False):
+            return self.r.f.take(name, rows, "object")
         rows = np.asarray(rows, dtype=np.int64)
         if len(rows) and (rows.min() < 0 or rows.max() >= self.nrows):
             raise IndexError("row out of range")
@@ -572,6 +588,10 @@ class Table:
 
     def fetch(self, preds):
         """Rows (original numbers, ascending) where every column equals its value; None matches nulls."""
+        if getattr(self.r, "native", False):
+            for name in preds:
+                self._rec(name)
+            return self.r.f.fetch(dict(preds))
         phys = {}
         for name, v in preds.items():
             t = self._translate(name, v)
