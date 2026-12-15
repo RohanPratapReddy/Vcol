@@ -115,10 +115,13 @@ class AppendTests(unittest.TestCase):
         self.assertEqual(open(self.path, "rb").read(), before)
         self.assertEqual(os.listdir(self.dir.name), ["t.vcol"])
 
-    def test_clustered_files_are_refused(self):
+    def test_clustered_files_keep_their_clustering(self):
         write_table(make(0, 300, 1), self.path, cluster_by="cat")
-        with self.assertRaises(LayoutError):
-            append_table(self.path, make(300, 310, 2))
+        res = append_table(self.path, make(300, 310, 2))
+        self.assertEqual(res["rows"], 310)
+        with vt.Table(self.path) as t:
+            self.assertEqual(t.cluster_key, "cat")
+            t.verify()
 
     def test_failure_midway_keeps_the_original(self):
         a = make(0, 500, 1)

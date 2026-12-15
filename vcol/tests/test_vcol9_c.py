@@ -18,7 +18,7 @@ NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks"]
 
 
 class Pred(ctypes.Structure):
-    _fields_ = [("col", ctypes.c_uint32), ("is_float", ctypes.c_int), ("i", ctypes.c_int64), ("d", ctypes.c_double)]
+    _fields_ = [("col", ctypes.c_uint32), ("is_float", ctypes.c_int), ("i", ctypes.c_int64), ("d", ctypes.c_double), ("op", ctypes.c_int), ("i2", ctypes.c_int64), ("d2", ctypes.c_double)]
 
 
 def load():

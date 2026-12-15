@@ -70,6 +70,55 @@ int main(int argc, char **argv) {
         free(rows);
         probes++;
     }
+    for (int col = 0; col < 4; col++) {                  /* ranges: random bounds and flags against a plain loop (columns a, c, f and the sorted q) */
+        int ci = col == 0 ? 0 : col == 1 ? 1 : col == 2 ? 2 : 5;
+        for (int t = 0; t < 80; t++) {
+            int64_t v1 = col == 0 ? a[rnd() % N] : col == 1 ? c[rnd() % N] : col == 3 ? q[rnd() % N] : 0, v2 = col == 0 ? a[rnd() % N] : col == 1 ? c[rnd() % N] : col == 3 ? q[rnd() % N] : 0;
+            double d1 = f[rnd() % N], d2 = f[rnd() % N];
+            if (col == 2 && t % 7 == 0) d1 = -0.0;
+            if (col != 2 && v1 > v2) { int64_t x = v1; v1 = v2; v2 = x; }
+            if (col == 2 && d1 > d2) { double x = d1; d1 = d2; d2 = x; }
+            int op = V9P_RANGE;
+            unsigned m = (unsigned)(rnd() % 16);
+            if (m & 1) op |= V9P_LO;
+            if (m & 2) op |= V9P_HI;
+            if (m & 4) op |= V9P_LOX;
+            if (m & 8) op |= V9P_HIX;
+            if (!(op & (V9P_LO | V9P_HI))) op |= V9P_LO;
+            V9Pred p = {(uint32_t)ci, col == 2, v1, d1, op, v2, d2};
+            uint64_t *rows = NULL, cnt = 0, want = 0;
+            CHECK(v9_fetch(fh, &p, 1, &rows, &cnt, err, sizeof err) == 0);
+            for (uint64_t j = 0; j < N; j++) {
+                int in;
+                if (col == 2) in = (!(op & V9P_LO) || ((op & V9P_LOX) ? f[j] > d1 : f[j] >= d1)) && (!(op & V9P_HI) || ((op & V9P_HIX) ? f[j] < d2 : f[j] <= d2));
+                else {
+                    int64_t x = col == 0 ? a[j] : col == 1 ? c[j] : q[j];
+                    in = (!(op & V9P_LO) || ((op & V9P_LOX) ? x > v1 : x >= v1)) && (!(op & V9P_HI) || ((op & V9P_HIX) ? x < v2 : x <= v2));
+                }
+                if (in) { CHECK(want < cnt && rows[want] == j); want++; }
+            }
+            CHECK(want == cnt);
+            free(rows);
+            probes++;
+        }
+    }
+    for (int t = 0; t < 60; t++) {                      /* counts: equality and ranges on the dictionary columns, from the stored value counts or by scanning */
+        int ci = t & 1 ? 0 : 1;
+        int64_t v = ci == 0 ? a[rnd() % N] : c[rnd() % N], w = t % 3 == 0 ? v + 1000 : v + (int64_t)(rnd() % 5000);
+        V9Pred p = {(uint32_t)ci, 0, v, 0.0, 0, 0, 0.0};
+        if (t % 3 == 1) { p.op = V9P_RANGE | V9P_LO | V9P_HI | (t % 2 ? V9P_LOX : 0); p.i2 = w; }
+        uint64_t got = 0, want = 0;
+        int fastc = 0;
+        CHECK(v9_count(fh, &p, 1, &got, &fastc, err, sizeof err) == 0);
+        for (uint64_t j = 0; j < N; j++) {
+            int64_t x = ci == 0 ? a[j] : c[j];
+            int in = p.op ? (((p.op & V9P_LOX) ? x > v : x >= v) && x <= w) : x == v;
+            want += in;
+        }
+        CHECK(got == want);
+        probes++;
+    }
+    { uint32_t kl = 7; CHECK(v9_cluster_key(fh, &kl) == NULL); }
     v9_close(fh);
     free(a); free(c); free(r); free(f); free(s); free(q);
     printf("filter-ok probes=%d size=%llu\n", probes, (unsigned long long)size);

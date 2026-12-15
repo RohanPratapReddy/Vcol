@@ -11,6 +11,8 @@ Status: current. VCL9 is the only format; the earlier VCL7/VCL8 formats were rem
 
 `hdr_len`, `data_end` (= `master_off`) and `master_off` are multiples of 8. Every byte of the data region that is not owned by a stream or blob is alignment padding and MUST be zero.
 
+**Identification.** File extension `.vcol`. Media type `application/vnd.vcol` (proposed: it is not registered with IANA; `packaging/vcol-mime.xml` is a shared-mime-info entry). A file starts with the bytes `VCL9` and ends with the 8 bytes `FLCVFCLV`; `vcol.MEDIA_TYPE` holds the media type and `mimetypes.guess_type("x.vcol")` knows it once `vcol` is imported.
+
 ## 2. Footer (72 bytes, at `size-72`)
 
 | Off | Size | Field |
@@ -99,6 +101,10 @@ Readers verify that the summed block sizes equal the stream length, block counts
 
 **Sorted column (kind 7, optional, `flags` = 1).** One record per column that has at least two blocks in its value stream and whose stored values never decrease from one row to the next (for a dictionary column: the ids; floats hold no NaN). Every other field is 0 (`valid_index` `0xFFFFFFFF`, no blob). It says that the zone arrays of the column (section 5) ascend, so the blocks that can hold a value are one contiguous run, found by two binary searches over the block maximums and minimums instead of a pass over all of them. Clustering a table by a column (`cluster_by`, section 10) makes that column sorted, and so does writing rows in order. `verify` rejects a file in which a column marked sorted decreases anywhere. A reader that ignores the record scans the zone arrays as before.
 
+**Value counts (kind 8, optional, `flags` = 1).** One record per dictionary column (not constant ones) that has a dictionary written by the writer's analysis: the number of rows that hold each dictionary value, in dictionary order. `param` = bytes per count (4, or 8 when the table has 2^32 rows or more), `count` = dictionary entries, `valid_index` `0xFFFFFFFF`, `blob_len` = `count * param` (raw, `raw_len == blob_len`, CRC-32 in `blob_crc`), little-endian. The counts add up to the row count; a reader rejects a file where they do not. They count stored values: for a nullable column the null slots hold forward-filled values, so a reader may answer a count from them only when the condition does not involve a validity column. They give the exact number of rows for an equality, and for a range the sum over its ids, without reading a block (`v9_count`, `Table.count`).
+
+**Clustering key (kind 9, optional, `flags` = 1).** On the row-permutation column (kind 5) of a clustered file: the blob is the UTF-8 name of the column the rows were sorted by (1 to 65535 bytes, raw, CRC-32 in `blob_crc`, `count` 0, `param` 0). It names a column that exists. It changes no value; it lets append and compact rewrite the file with the same clustering.
+
 String blob (stored raw when `blob_len == raw_len`, else zstd): `count+1` u32 offsets starting at 0 and ending at the byte length, then UTF-8 bytes. Strings are sorted by their UTF-8 bytes and unique. Nulls: `valid_index` names a u1 column called `\0valid:<name>`; 1 = value present. Null slots in the data column hold an arbitrary value (writers forward-fill). Column names starting with `\0` are reserved for hidden columns.
 
 ## 7. Reader obligations
@@ -110,7 +116,7 @@ String blob (stored raw when `blob_len == raw_len`, else zstd): `count+1` u32 of
 
 ## 8. Equality fetch (informative)
 
-Translate each predicate into a physical id or value; skip blocks whose zone map excludes it, then blocks whose filter (section 6, kind 6) excludes it; order predicates by estimated matches (dictionary: rows / dictionary count; otherwise surviving blocks times block rows); decode only the surviving blocks of the first predicate, then check later predicates only at the surviving rows. For nullable columns add `valid == 1`; a null predicate becomes `valid == 0`. With a row permutation, map physical rows back through the permutation and sort.
+A predicate is an equality or a range (lower and upper bound, each open, inclusive or exclusive; NaN and nulls are in no range). A range on a dictionary column becomes the ids from the first value that satisfies the lower bound to the last that satisfies the upper bound (binary searches over the dictionary blocks' first keys, then inside one block); on a text column the bounds are looked up bytewise in the sorted string table (`v9_text_bound`); on a scaled-decimal column a bound that is not a multiple of the scale falls between two stored values and is rounded inward; on a datetime column the bounds are converted to the column's unit (a bound that cannot be converted exactly is an error, not an empty answer) and NaT is never in a range. Zone maps keep the blocks whose [min, max] meets the range; for a sorted column (kind 7) the blocks are one run found by binary search; block filters are used for equality only. Translate each predicate into a physical id or value; skip blocks whose zone map excludes it, then blocks whose filter (section 6, kind 6) excludes it; order predicates by estimated matches (dictionary: rows / dictionary count; otherwise surviving blocks times block rows); decode only the surviving blocks of the first predicate, then check later predicates only at the surviving rows. For nullable columns add `valid == 1`; a null predicate becomes `valid == 0`. With a row permutation, map physical rows back through the permutation and sort.
 
 ## 9. Conformance
 
@@ -162,23 +168,28 @@ Both engines use the same layout and the same parser; they differ in how a file 
 
 **Stream engine (write side, tables larger than RAM)**
 - `vcol/stream.py`, section 10. Output is byte-identical whatever the chunking or thread count. Verified at 40M rows with a peak of about 300 MB.
-- `append`: rewrite to a temporary file next to the original (old rows in batches, then the new rows), then an atomic rename. Output equals writing all rows at once. Column types must match (same text or numeric kind, safe same-kind casts only, integer to float refused, datetime unit must match). Files with a row permutation are refused. Cost grows with file size; there is no in-place append.
-- `compact(path, level=19)` / `vcol compact FILE`: re-encodes a file at a higher zstd level (write fast now, compact later; `compact_async` runs it on a background thread). The new file is written next to the old one, fully verified, and replaces it only if it is smaller. Same restrictions as append (no clustered files).
+- `append`: rewrite to a temporary file next to the original (old rows in batches, then the new rows), then an atomic rename. Output equals writing all rows at once. Column types must match (same text or numeric kind, safe same-kind casts only, integer to float refused, datetime unit must match). A clustered file (row permutation) is rewritten with the clustering key it records (kind 9): the old rows come first, then the new rows, then all rows are sorted again by the key; the whole table is held in memory for that. Files that do not record their key are refused. Cost grows with file size; there is no in-place append.
+- `compact(path, level=19)` / `vcol compact FILE`: re-encodes a file at a higher zstd level (write fast now, compact later; `compact_async` runs it on a background thread). The new file is written next to the old one, fully verified, and replaces it only if it is smaller. Same restrictions as append (a clustered file keeps its key and is held in memory while it is rewritten).
 - Interop (`vcol/interop.py`): `read` / `write` and `Table.to_pandas`, `to_polars`, `to_arrow`, `__arrow_c_stream__` bridge to pandas, polars, pyarrow and DuckDB; a `where` filter uses the equality fetch of section 8 so only matching rows are decoded. Anything that is not representable (time-zone timestamps, nested types, decimals) is refused by name, or dropped on request. The package `vcolio` (separate distribution) is a json-shaped front end (`dump`, `dumps`, `load`, `loads`) over these functions.
 - Converters (`vcol/convert.py`): Parquet, Arrow IPC, CSV, JSONL and Excel (.xlsx) in and out, streaming, atomic output; unsupported types are refused by name or dropped on request. Excel limits: 1,048,575 rows, integers up to 2^53, cells up to 32,767 characters, one type per column.
 
 ## 13. Not in VCL9
 
-These were designed in the earlier layout notes and are **not** part of this format version. Their fields are fixed (rejected if set), so a later version can add them:
+These were designed in the earlier layout notes. Their fields are fixed (rejected if set), so a later version can add them. Status as of this version:
 
-| Feature | Where it is fixed in VCL9 |
-|---|---|
-| Transform table and virtual or hidden sub-columns | header transform table size is 0 |
-| Per-column histograms, exact match counts | master `hist_off` is 0 |
-| Multi-level chunking (upper levels) | partition `levels` must be 1 |
-| Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 |
-| Decimal dtype, 2-byte dtype codes, 16-bit floats | dtype codes stop at f8 (10); decimals only as the scaled-float kind |
-| Implicit column and partition indexes | indexes are always written |
-| In-place append, row-group container | append is a rewrite (section 12) |
-| Row clustering of streamed data | clustering needs a global sort, so only in-memory tables |
+| Feature | Where it is fixed in VCL9 | Status |
+|---|---|---|
+| Per-block filters | | **done**: optional record kind 6 (section 6) |
+| Sorted-column marker | | **done**: optional record kind 7 |
+| Exact match counts | master `hist_off` is 0 | **done for dictionary columns**: optional record kind 8 (counts per value). Numeric histograms for columns without a dictionary are not built; `hist_off` stays 0 |
+| Range predicates | | **done** in the readers and engine (section 8), not a format feature |
+| Clustering key | | **done**: optional record kind 9; append and compact keep the clustering |
+| Transform table and virtual or hidden sub-columns | header transform table size is 0 | not built: needs a definition of what a transform is (derived columns evaluated at read: date parts, case folding, ...) and a writer that chooses them |
+| Multi-level chunking (upper levels) | partition `levels` must be 1 | not built: blocks are the only level; the zone maps, filters and the sorted marker prune at block level, and datasets prune at segment level |
+| Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 | not built: would make an AND of several equalities one id compare; needs a writer decision on which columns to merge |
+| Decimal dtype, 2-byte dtype codes, 16-bit floats | dtype codes stop at f8 (10) | not built. Decimals with up to 6 digits are exact through the scaled-float kind; 2-byte codes are not needed while there are 10 types |
+| Implicit column and partition indexes | indexes are always written | rejected: it would save about 8 bytes per column and make the tables harder to validate |
+| In-place append, row-group container | append is a rewrite (section 12) | not built: it needs a new container (several groups, each with its own table of contents, and a chained footer) and therefore a new format version. A *dataset* (a directory of segment files, section 12) appends without rewriting anything |
+| Row clustering of streamed data | clustering needs a global sort | not built: only tables held in memory (or spilled by the C writer) can be clustered |
 
+Optional records (section 6) need no new version: a reader that does not know a kind skips it, and ignoring one never changes an answer.

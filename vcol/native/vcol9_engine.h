@@ -100,10 +100,15 @@ int v9e_col_find(const V9Engine *e, const char *name, uint32_t len, V9ColInfo *o
 
 enum { V9W_NULL = 0, V9W_INT = 1, V9W_FLOAT = 2, V9W_STR = 3, V9W_BOOL = 4, V9W_TIME = 5, V9W_NEVER = 6 };
 /* column == value. V9W_NULL matches nulls; V9W_TIME holds an int64 in `unit` (INT64_MIN = NaT) and is rescaled to the column's unit; a V9W_STR value for a datetime column is parsed as ISO 8601 (YYYY[-MM[-DD[Thh[:mm[:ss[.f]]]]]] or NaT); V9W_NEVER = a value the column cannot hold (matches nothing). */
-typedef struct { const char *col; uint32_t col_len; int vt; int64_t i; double d; const uint8_t *s; uint64_t slen; int unit; } V9Where;   /* unit: of i for V9W_TIME (index into Y M W D h m s ms us ns), -1 = the column's own */
+typedef struct { const char *col; uint32_t col_len; int vt; int64_t i; double d; const uint8_t *s; uint64_t slen; int unit;
+                 int op; int vt2; int64_t i2; double d2; const uint8_t *s2; uint64_t slen2; int unit2; } V9Where;   /* unit: of i for V9W_TIME (index into Y M W D h m s ms us ns), -1 = the column's own */
+/* op = 0: column == value. op & V9P_RANGE: the column lies between the value (lower bound, when V9P_LO is set; excluded with V9P_LOX) and the second value
+ * (vt2 / i2 / d2 / s2 / slen2 / unit2, upper bound, V9P_HI, V9P_HIX); a missing bound is open. Nulls are in no range; text compares bytewise (UTF-8 order). */
+/* A condition on a text column, to be resolved against each segment's string table: key (and key2 for a range) are looked up there. */
+typedef struct { int has; uint32_t col; const uint8_t *key; uint64_t klen; const uint8_t *key2; uint64_t klen2; int op; } V9TextCond;
 /* One condition -> up to two physical predicates (a validity test and the value) or, for a text column, the key to look up in the string table (*key / *klen /
  * *tcol; the caller finds its id in each file's table). *dead = 1: nothing can match. Also used by the single-file reader. */
-void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, const uint8_t **key, uint64_t *klen, uint32_t *tcol, int *dead);
+void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, V9TextCond *tc, int *dead);
 /* nq queries, query q has nw[q] conditions (all must hold) taken in order from w. Text values are looked up in every segment's string table, scaled decimals
  * and datetimes are converted, null tests use the validity columns; all segments of all queries are scanned together by the workers.
  * rows[q] (malloc'ed, v9_free) holds the ascending global row ids, counts[q] how many. A query without conditions returns every row. */

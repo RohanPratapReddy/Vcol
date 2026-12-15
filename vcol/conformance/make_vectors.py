@@ -19,6 +19,32 @@ def jsonable(a):
     return a.tolist()
 
 
+def _local(r, n=100_000):
+    """Every block holds a few values of a wide range, so block filters (SPEC section 6, kind 6) are written: an id bitmap for the integer and
+    text columns, a Bloom filter for the floats (they hold a -0.0, so they stay raw and are not turned into a dictionary)."""
+    a = np.empty(n, "i4")
+    x = np.empty(n, "f4")
+    word = np.empty(n, dtype=object)
+    names = np.array([f"w{v:04d}" for v in range(5000)], dtype=object)
+    for s in range(0, n, 2048):
+        m = min(2048, n - s)
+        a[s:s + m] = r.choice(5000, 30, replace=False)[r.integers(0, 30, m)]
+        word[s:s + m] = names[r.choice(5000, 30, replace=False)[r.integers(0, 30, m)]]
+    for s in range(0, n, 4096):
+        m = min(4096, n - s)
+        x[s:s + m] = r.choice(10 ** 6, 40, replace=False)[r.integers(0, 40, m)] / 4.0
+    x[5::997] = -0.0                                      # a -0.0 keeps the column out of a dictionary
+    x[6::997] = 0.0
+    return {"a": a, "x": x, "word": word.tolist(), "noise": r.integers(0, 40, n).astype("i4")}
+
+
+def _sorted(r, n=20_000):
+    """Columns whose values never decrease: sorted-column records (kind 7)."""
+    f = np.sort(r.integers(0, 3000, n)).astype("f8") / 8.0
+    return {"i": np.sort(r.integers(-4000, 4000, n)).astype("i8"), "f": f, "word": np.sort(np.array([f"s{v:04d}" for v in r.integers(0, 900, n)], dtype=object)).tolist(),
+            "noise": r.integers(0, 10 ** 9, n).astype("i8")}
+
+
 def vectors():
     r = np.random.default_rng(2024)
     n = 3000
@@ -33,6 +59,8 @@ def vectors():
                      "price": np.round(r.random(n) * 100, 2), "flag": r.random(n) < 0.5}, {}),
         "clustered": ({"k": r.integers(0, 6, n).astype("i4"), "v": r.random(n)}, {"cluster_by": "k"}),
         "raw_blocks": ({"x": r.integers(0, 1000, 20_000).astype("i4")}, {"profile": "zero"}),
+        "filters": (_local(r), {}),
+        "sorted": (_sorted(r), {}),
     }
 
 

@@ -405,6 +405,7 @@ typedef struct {
     int idw, idt, dzb;
     uint64_t nb, ndb;
     Blk *blk, *dblk;
+    uint64_t *cnt;                       /* rows holding each dictionary value (analysis; kept only for dictionary columns) */
     int sorted;                          /* the stored values never decrease from one row to the next (optional record kind 7) */
     int fmode, fbits;                    /* block filter: 0 none, 1 bitmap of ids, 2 Bloom filter of keys; bits per block */
     uint8_t *fbuf;                       /* nb filters of fbits/8 bytes */
@@ -483,7 +484,16 @@ static void analyse(void *vctx, size_t ci, Worker *w) {
         for (size_t i = 0; i < n; i++) k[i] = key_of(p->dt, d + i * isz);
         sort_keys(k, t, n);
         size_t u = 0;
-        for (size_t i = 0; i < n; i++) if (i == 0 || k[i] != k[i - 1]) k[u++] = k[i];
+        for (size_t i = 0; i < n; i++) if (i == 0 || k[i] != k[i - 1]) u++;
+        if (u <= DICT_LIMIT) {
+            p->cnt = calloc(u ? u : 1, 8);
+            if (!p->cnt) { free(k); free(t); mem_release((uint64_t)n * 16); x->failed = 1; return; }
+        }
+        u = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (i == 0 || k[i] != k[i - 1]) { if (p->cnt) p->cnt[u] = 0; k[u++] = k[i]; }
+            if (p->cnt && u <= DICT_LIMIT) p->cnt[u - 1]++;
+        }
         if (u > DICT_LIMIT) p->dict_ok = 0;
         else {
             p->u = malloc(u * isz);
@@ -926,7 +936,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bput(&out, blob, blen);
         bu32(&extrecs, E->col);
         bu8(&extrecs, E->kind);
-        bu8(&extrecs, 0);
+        bu8(&extrecs, E->optional ? 1 : 0);
         bu16(&extrecs, 0);
         bput(&extrecs, &E->param, 4);
         bu32(&extrecs, E->valid_col);
@@ -958,6 +968,28 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu64(&extrecs, flen);
         bu32(&extrecs, (uint32_t)crc32(0, p->fbuf, (uInt)flen));
         bu32(&extrecs, (uint32_t)flen);
+        bu32(&extrecs, 0);
+        nfilt++;
+    }
+    for (uint32_t i = 0; i < ncols; i++) {              /* value counts: optional records of kind 8 (rows per dictionary value, in dictionary order) */
+        PC *p = &x.pc[i];
+        if (p->mode != 1 || !p->cnt) continue;
+        int w8 = nrows > 0xFFFFFFFFull;
+        bpad(&out);
+        uint64_t boff = out.len - hdr_len, start = out.len;
+        for (uint64_t j = 0; j < p->nu; j++) { if (w8) bu64(&out, p->cnt[j]); else bu32(&out, (uint32_t)p->cnt[j]); }
+        uint64_t blen = out.len - start;
+        bu32(&extrecs, i);
+        bu8(&extrecs, 8);
+        bu8(&extrecs, 1);
+        bu16(&extrecs, 0);
+        bu32(&extrecs, w8 ? 8u : 4u);                    /* param: bytes per count */
+        bu32(&extrecs, 0xFFFFFFFFu);
+        bu32(&extrecs, (uint32_t)p->nu);                 /* count: dictionary entries */
+        bu64(&extrecs, boff);
+        bu64(&extrecs, blen);
+        bu32(&extrecs, (uint32_t)crc32(0, out.b + start, (uInt)blen));
+        bu32(&extrecs, (uint32_t)blen);
         bu32(&extrecs, 0);
         nfilt++;
     }
@@ -1137,7 +1169,7 @@ done:
         free(p->fbuf);
         for (uint64_t b = 0; b < p->nb && p->blk; b++) free(p->blk[b].buf);
         for (uint64_t b = 0; b < p->ndb && p->dblk; b++) free(p->dblk[b].buf);
-        free(p->blk); free(p->dblk); free(p->u); free(p->sample);
+        free(p->blk); free(p->dblk); free(p->u); free(p->sample); free(p->cnt);
     }
     free(tasks);
     free(x.pc);
@@ -1730,7 +1762,7 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     for (uint32_t i = 0; i < ncols; i++) npc += 1 + (x.lc[i].vcol != NULL);
     if (ord) npc++;
     pc = calloc(npc, sizeof *pc);
-    pe = calloc(ncols + 1, sizeof *pe);
+    pe = calloc(ncols + 2, sizeof *pe);
     names = calloc(ncols + 1, sizeof *names);
     if (!pc || !pe || !names) { werr(err, errlen, "out of memory"); goto done; }
     uint32_t k = 0;
@@ -1753,6 +1785,7 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     if (ord) {
         pc[k++] = (V9WCol){"\x00perm", 5, 7, ord};
         pe[nex++] = (V9WExt){k - 1, K_PERM_, 0, NO_COL, 0, NULL, 0, 0};
+        pe[nex++] = (V9WExt){k - 1, 9, 0, NO_COL, 0, (const uint8_t *)cols[opt->cluster_col].name, cols[opt->cluster_col].name_len, 0, 1};     /* the clustering key's name (optional kind 9) */
         perm_n = 1;
     }
     (void)perm_n;

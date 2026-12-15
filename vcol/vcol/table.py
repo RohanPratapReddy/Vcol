@@ -140,10 +140,10 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
     from . import stream as vs
     added = {"n": 0}
     with Table(path) as t:
-        if t.perm_col is not None:
-            raise LayoutError("cannot rewrite a clustered file (rewrite it with write_table and cluster_by instead)")
         names, before = list(t.names), t.nrows
         types = _first_row_types(t)
+        if t.perm_col is not None:
+            return _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
 
         def source():
             added["n"] = 0
@@ -163,11 +163,35 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
     return before, added["n"]
 
 
+def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile, allow, final_level, threads, raw_text):
+    """A clustered file is rewritten with the same clustering key (the file records it): clustering needs a global sort, so the whole table is held in
+    memory here, the old rows first and the new rows after them, then sorted again by the key."""
+    key = t.cluster_key
+    if key is None:
+        raise LayoutError("this clustered file does not record its key (written by an older version); rewrite it with write_table and cluster_by")
+    parts = {n: [t.column(n)] for n in names}
+    added = 0
+    for ch in new_source():
+        ch = _conform(ch, types, names)
+        added += len(ch[names[0]])
+        for n in names:
+            parts[n].append(ch[n])
+    cols = {}
+    for n in names:
+        ps = parts[n]
+        if any(isinstance(x, np.ma.MaskedArray) for x in ps):
+            cols[n] = np.ma.concatenate([np.ma.asarray(x) for x in ps])
+        else:
+            cols[n] = np.concatenate([np.asarray(x) for x in ps]) if len(ps) > 1 else ps[0]
+    write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text)
+    return before, added
+
+
 def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False):
     """Appends rows to an existing file. `new_source` is a function returning an iterator of dicts {column: values} (it is called twice or more).
     The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
-    and written together with the new ones to a temporary file that replaces `path` only when complete. A file with a row permutation
-    (cluster_by) cannot be appended to, because the clustering key is not recorded. Returns {rows_before, rows_added, rows}."""
+    and written together with the new ones to a temporary file that replaces `path` only when complete. A clustered file (cluster_by) is
+    rewritten with the same key, with the whole table held in memory (older files that do not record their key are refused). Returns {rows_before, rows_added, rows}."""
     tmp = f"{path}.append{os.getpid()}"
     before, added = _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
     os.replace(tmp, path)
@@ -177,7 +201,7 @@ def append_stream(path, new_source, level=None, profile="default", allow=("bss",
 def compact(path, level=19, profile="default", allow=("bss", "delta", "bits"), threads=None):
     """Re-encodes a file at a higher compression level (the slow part of the 'small' profile, moved off the write path):
     write fast now, compact later. The new file is written next to the old one, fully verified, and replaces it only if it is smaller;
-    otherwise the old file is kept. Same rows, same values. Clustered files are refused. Returns {bytes_before, bytes_after, replaced}.
+    otherwise the old file is kept. Same rows, same values; a clustered file keeps its key (the whole table is held in memory while it is rewritten). Returns {bytes_before, bytes_after, replaced}.
     On Windows the replace fails while another process has the file open."""
     tmp = f"{path}.compact{os.getpid()}"
     before = os.path.getsize(path)
@@ -634,6 +658,16 @@ class Table:
             for name in preds:
                 self._rec(name)
             return self.r.f.fetch(dict(preds))
+        ranges = {k: v for k, v in preds.items() if isinstance(v, core.Range)}
+        if ranges:                                       # the reference reader: compare the decoded columns
+            rest = {k: v for k, v in preds.items() if k not in ranges}
+            keep = np.ones(self.nrows, bool)
+            if rest:
+                keep = np.zeros(self.nrows, bool)
+                keep[self.fetch(rest)] = True
+            for name, rg in ranges.items():
+                keep &= self._in_range(name, rg)
+            return np.nonzero(keep)[0].astype(np.int64)
         phys = {}
         for name, v in preds.items():
             t = self._translate(name, v)
@@ -647,6 +681,49 @@ class Table:
         if self.perm_col is not None and len(rows):
             rows = np.sort(self.r.take(PERM, rows).astype(np.int64))
         return rows
+
+    def count(self, preds):
+        """Number of rows where every column matches (values or vcol.Range). With one condition on a dictionary column the answer comes from the value counts
+        the writer stored (no block is read); otherwise the matching rows are found and counted. -> int"""
+        self._wait()
+        if getattr(self.r, "native", False):
+            for name in preds:
+                self._rec(name)
+            return int(self.r.f.count(dict(preds))[0])
+        return int(len(self.fetch(preds)))
+
+    @property
+    def cluster_key(self):
+        """Name of the column the rows are clustered by (cluster_by), or None."""
+        self._wait()
+        if self.perm_col is None:
+            return None
+        if getattr(self.r, "native", False):
+            return self.r.f.cluster_key()
+        return self.r.cluster_key()
+
+    def _in_range(self, name, rg):
+        col = self.column(name)
+        mask = np.ma.getmaskarray(col) if isinstance(col, np.ma.MaskedArray) else np.zeros(len(col), bool)
+        a = np.ma.getdata(col) if isinstance(col, np.ma.MaskedArray) else np.asarray(col)
+        ok = ~mask
+        if a.dtype.kind == "M":
+            conv = lambda x: np.datetime64(x, np.datetime_data(a.dtype)[0])
+            ok &= a != np.datetime64("NaT")
+        elif a.dtype == object:
+            conv = lambda x: x
+            ok &= np.array([x is not None for x in a], bool)
+        else:
+            conv = lambda x: x
+            if a.dtype.kind == "f":
+                ok &= ~np.isnan(a)
+        if rg.lo is not None:
+            lo = conv(rg.lo)
+            ok &= (a > lo) if rg.lo_open else (a >= lo)
+        if rg.hi is not None:
+            hi = conv(rg.hi)
+            ok &= (a < hi) if rg.hi_open else (a <= hi)
+        return ok
 
     def verify(self):
         """Checks the whole file. Memory is one block per column, the dictionaries and one bit per row for a permutation."""

@@ -27,6 +27,10 @@ with Table("t.vcol") as t:                 # C reader when available, Python rea
 append_table("t.vcol", {"id": more_ids, "city": more_cities, "price": more_prices})   # rewrites the file; column types must match
 ```
 
+Why vcol and when not to use it: [docs/WHY_VCOL.md](docs/WHY_VCOL.md) (including where it loses to Parquet and Arrow).
+
+Range conditions: `t.fetch({"age": vcol.Range(lo=30, hi=39), "city": "lima"})`, also in `vcol.read(..., where=...)` and `Reader.rows`; `lo_open` / `hi_open` exclude a bound; numbers, dates, scaled decimals, bools and text (bytewise order) are supported.
+
 Large inputs stream: `vcol.stream.write_stream(source, path)` takes a function that returns an iterator of column chunks and keeps memory
 bounded. Supported column types: integers, floats, booleans, strings, datetimes (no time zone), with nulls.
 
@@ -42,5 +46,6 @@ Support and testing
 - `vcolio` (separate package in `../vcolio`): the same thing shaped like the json module: `vcolio.dump / dumps / load / loads`.
 - `Table.to_arrow()` returns a pyarrow table with text as dictionary arrays and no Python string objects (the fast way to read text-heavy tables). `write_table(..., raw_text=True)` / `vcol convert --raw-text` stores string tables uncompressed: bigger files, no decompression on read.
 - `vcol.compact(path)` / `compact_async(path)` does the slow level-19 encoding after the fast write (verified before it replaces the file).
-- Appending rewrites the file (the header holds every column's block table). Clustered files (`cluster_by`) cannot be appended to.
+- Appending rewrites the file (the header holds every column's block table); a dataset (a directory of segment files, `vcol.engine`) appends without rewriting. Clustered files (`cluster_by`) record their key, so `append_table` and `compact` rewrite them with the same clustering (the whole table is held in memory while they do).
+- `Table.count({...})` answers a count from stored value counts when one dictionary column decides it (no block is read); `Table.cluster_key` names the clustering column.
 - Excel cannot hold everything: see the docstring of `vcol.convert` (row limit, integers beyond 2^53, NaN and "" become empty cells).

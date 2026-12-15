@@ -49,6 +49,22 @@ def comp(level):
 _D = zs.ZstdDecompressor()
 
 
+class Range:
+    """A condition `lo <= column <= hi` for `where` / `fetch`: Range(lo=5, hi=9), Range(lo=3) (at least 3), Range(hi=0, hi_open=True) (below 0).
+    lo_open / hi_open exclude the bound. Works on numbers, dates (np.datetime64, datetime, ISO strings), scaled decimals, bools and text (bytewise order of the UTF-8
+    strings); nulls and NaN are in no range."""
+    _vcol_range = True
+    __slots__ = ("lo", "hi", "lo_open", "hi_open")
+
+    def __init__(self, lo=None, hi=None, lo_open=False, hi_open=False):
+        if lo is None and hi is None:
+            raise ValueError("a Range needs at least one bound")
+        self.lo, self.hi, self.lo_open, self.hi_open = lo, hi, bool(lo_open), bool(hi_open)
+
+    def __repr__(self):
+        return "Range(lo=%r, hi=%r, lo_open=%r, hi_open=%r)" % (self.lo, self.hi, self.lo_open, self.hi_open)
+
+
 class LayoutError(Exception):
     pass
 
@@ -634,6 +650,13 @@ class Reader:
             return np.full(len(rows), self._all(P.d)[0], P.dtype)
         v = self._take_stream(P.l0, rows)
         return self._take_stream(P.d, v.astype(np.int64)) if P.isdict else v
+
+    def cluster_key(self):
+        """Name of the clustering column (optional record of kind 9 on the permutation column), or None."""
+        for e in self.optional:
+            if e["kind"] == 9:
+                return bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]]).decode("utf-8")
+        return None
 
     def _check_padding(self):
         """Every byte of the data region that no stream or blob owns is alignment padding and must be zero."""

@@ -903,6 +903,9 @@ static size_t pred_key(const char *file, const V9Pred *p, uint32_t n, uint8_t *k
         memcpy(k + o, &fl, 4); o += 4;
         memcpy(k + o, &p[i].i, 8); o += 8;
         memcpy(k + o, &p[i].d, 8); o += 8;
+        memcpy(k + o, &p[i].op, 4); o += 4;                       /* a range is a different question from an equality on its lower bound */
+        memcpy(k + o, &p[i].i2, 8); o += 8;
+        memcpy(k + o, &p[i].d2, 8); o += 8;
     }
     return o;
 }
@@ -942,7 +945,7 @@ static int fetch_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char
 static int seg_fetch(V9Engine *e, uint32_t seg, uint32_t wid, const V9Pred *p, uint32_t n, HEntry **ent, char *err, size_t errlen) {
     V9File *f = handle(e, seg, wid, err, errlen);
     if (!f) return V9E_ERR;
-    uint8_t key[96 + 24 * 16];
+    uint8_t key[96 + 44 * 16];
     if (n > 16) return seterr(V9E_ERR, err, errlen, "at most 16 predicates");
     size_t kl = pred_key(e->man.segs[seg].file, p, n, key);
     FetchCtx c = {f, p, n, e, seg};
@@ -1166,7 +1169,8 @@ static int seg_text(V9Engine *e, uint32_t seg, uint32_t col, uint32_t wid, HEntr
     return heap_get(e->heap, key, kl, text_load, &c, ent, err, errlen);
 }
 
-typedef struct { V9Engine *e; uint32_t seg, col; const uint8_t *key; uint64_t klen; int64_t idx; int rc; char err[256]; } FindJob;
+/* mode 0: the id of the key, -1 when it is not in the table; 1: the id of the first string >= key; 2: of the first string > key; skip: nothing to look up */
+typedef struct { V9Engine *e; uint32_t seg, col; const uint8_t *key; uint64_t klen; int64_t idx; int rc; char err[256]; int mode, skip; } FindJob;
 
 static void find_task(void *a, uint32_t wid) {
     FindJob *j = a;
@@ -1174,6 +1178,7 @@ static void find_task(void *a, uint32_t wid) {
     HEntry *ent;
     uint32_t cnt;
     j->idx = -1;
+    if (j->skip) return;
     j->rc = seg_text(j->e, j->seg, j->col, wid, &ent, &cnt, j->err, sizeof j->err);
     if (j->rc) return;
     const uint8_t *raw = ent->val, *body = raw + 4ull * (cnt + 1ull);
@@ -1188,12 +1193,14 @@ static void find_task(void *a, uint32_t wid) {
         if (d == 0) d = l < j->klen ? -1 : l > j->klen;
         if (d < 0) lo = mid + 1; else hi = mid;
     }
+    int eq = 0;
     if (lo < cnt) {
         uint32_t a0, b0;
         memcpy(&a0, raw + 4 * lo, 4);
         memcpy(&b0, raw + 4 * (lo + 1), 4);
-        if (b0 - a0 == j->klen && memcmp(body + a0, j->key, (size_t)j->klen) == 0) j->idx = (int64_t)lo;
+        eq = b0 - a0 == j->klen && memcmp(body + a0, j->key, (size_t)j->klen) == 0;
     }
+    j->idx = j->mode == 0 ? (eq ? (int64_t)lo : -1) : (int64_t)lo + (j->mode == 2 && eq);
     heap_release(j->e->heap, ent);
 }
 
@@ -1460,9 +1467,83 @@ static int parse_iso(const uint8_t *s, size_t n, int unit, int64_t *out) {
 
 /* One condition `column == value` -> up to two physical predicates (validity and value) or, for a text column, the key to look up in the string table
  * (*key, *klen, *tcol). *dead = 1: nothing can match. Shared by the dataset engine and the single-file reader. */
-void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, const uint8_t **key, uint64_t *klen, uint32_t *tcol, int *dead) {
-    *nout = 0; *key = NULL; *dead = 0;
-    if (ci->kind == V9_PERM || x->vt == V9W_NEVER) { *dead = 1; return; }
+/* One bound of a range on a datetime column, in the column's ticks. 0 ok, 1 nothing can match (NaT), 2 the bound cannot be used. */
+static int bound_time(const V9ColInfo *ci, int vt, int64_t i, const uint8_t *s, uint64_t slen, int unit, int64_t *t) {
+    if (vt == V9W_TIME) { if (time_convert(i, unit < 0 ? ci->param : unit, ci->param, t)) return 2; }
+    else if (vt == V9W_STR) { if (parse_iso(s, slen, ci->param, t)) return 2; }
+    else if (vt == V9W_INT) *t = i;
+    else return 2;
+    return *t == INT64_MIN ? 1 : 0;
+}
+
+/* One bound of a range on a scaled-decimal column, as an integer count of 10^-param. 0 ok (*out, *excl), 1 nothing can match, 3 the bound is beyond every value
+ * (no bound). A value that is not an exact multiple of the scale falls between two stored values: it becomes the nearest stored value inside the range, inclusive. */
+static int bound_scaled(int param, int vt, int64_t i, double d, int excl, int is_hi, int64_t *out, int *excl_out) {
+    if (vt != V9W_INT && vt != V9W_FLOAT && vt != V9W_BOOL) return 4;
+    double v = vt == V9W_FLOAT ? d : (double)i, p = 1.0;
+    if (isnan(v)) return 1;
+    for (int j = param; j > 0; j--) p *= 10.0;
+    double m = v * p;
+    if (!(fabs(m) < 4611686018427387904.0)) return (m > 0) == (is_hi != 0) ? 3 : 1;
+    double r = rint(m);
+    if (r / p == v) { *out = (int64_t)r; *excl_out = excl; return 0; }
+    *out = (int64_t)(is_hi ? floor(m) : ceil(m)); *excl_out = 0;
+    return 0;
+}
+
+/* The range form of v9e_condition. */
+static void condition_range(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, V9TextCond *tc, int *dead) {
+    int has_lo = (x->op & V9P_LO) != 0, has_hi = (x->op & V9P_HI) != 0;
+    int lox = has_lo && (x->op & V9P_LOX), hix = has_hi && (x->op & V9P_HIX);
+    if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 1, 0.0, 0, 0, 0.0};
+    if (!has_lo && !has_hi) { *dead = 2; return; }
+    V9Pred pr;
+    memset(&pr, 0, sizeof pr);
+    pr.col = ci->index; pr.op = V9P_RANGE;
+    switch (ci->kind) {
+    case V9_TEXT:
+        if ((has_lo && x->vt != V9W_STR) || (has_hi && x->vt2 != V9W_STR)) { *dead = 2; return; }
+        tc->has = 1; tc->col = ci->index; tc->key = x->s; tc->klen = x->slen; tc->key2 = x->s2; tc->klen2 = x->slen2; tc->op = x->op;
+        return;
+    case V9_DATETIME: {
+        int64_t lo = INT64_MIN + 1, hi = 0;                           /* a missing lower bound still leaves NaT (the minimum) out */
+        int r;
+        if (has_lo) { if ((r = bound_time(ci, x->vt, x->i, x->s, x->slen, x->unit, &lo))) { *dead = r; return; } }
+        if (has_hi) { if ((r = bound_time(ci, x->vt2, x->i2, x->s2, x->slen2, x->unit2, &hi))) { *dead = r; return; } }
+        pr.i = lo; pr.i2 = hi; pr.op |= V9P_LO | (has_hi ? V9P_HI : 0) | (lox ? V9P_LOX : 0) | (hix ? V9P_HIX : 0);
+        out[(*nout)++] = pr;
+        return;
+    }
+    case V9_SCALED: {
+        int64_t lo = 0, hi = 0; int le = 0, he = 0, r;
+        if (has_lo) { r = bound_scaled(ci->param, x->vt, x->i, x->d, lox, 0, &lo, &le); if (r == 4) { *dead = 2; return; } if (r == 1) { *dead = 1; return; } if (r == 0) { pr.op |= V9P_LO | (le ? V9P_LOX : 0); pr.i = lo; } }
+        if (has_hi) { r = bound_scaled(ci->param, x->vt2, x->i2, x->d2, hix, 1, &hi, &he); if (r == 4) { *dead = 2; return; } if (r == 1) { *dead = 1; return; } if (r == 0) { pr.op |= V9P_HI | (he ? V9P_HIX : 0); pr.i2 = hi; } }
+        if (!(pr.op & (V9P_LO | V9P_HI))) return;
+        out[(*nout)++] = pr;
+        return;
+    }
+    case V9_BOOL:
+        if ((has_lo && x->vt != V9W_INT && x->vt != V9W_BOOL) || (has_hi && x->vt2 != V9W_INT && x->vt2 != V9W_BOOL)) { *dead = 2; return; }
+        if (has_lo) { pr.op |= V9P_LO | (lox ? V9P_LOX : 0); pr.i = x->i; }
+        if (has_hi) { pr.op |= V9P_HI | (hix ? V9P_HIX : 0); pr.i2 = x->i2; }
+        out[(*nout)++] = pr;
+        return;
+    default: {
+        if ((has_lo && x->vt != V9W_INT && x->vt != V9W_FLOAT && x->vt != V9W_BOOL) || (has_hi && x->vt2 != V9W_INT && x->vt2 != V9W_FLOAT && x->vt2 != V9W_BOOL)) { *dead = 2; return; }
+        int isf = (has_lo && x->vt == V9W_FLOAT) || (has_hi && x->vt2 == V9W_FLOAT);
+        pr.is_float = isf;
+        if (has_lo) { pr.op |= V9P_LO | (lox ? V9P_LOX : 0); pr.i = x->i; pr.d = x->vt == V9W_FLOAT ? x->d : (double)x->i; }
+        if (has_hi) { pr.op |= V9P_HI | (hix ? V9P_HIX : 0); pr.i2 = x->i2; pr.d2 = x->vt2 == V9W_FLOAT ? x->d2 : (double)x->i2; }
+        out[(*nout)++] = pr;
+    }
+    }
+}
+
+void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_t *nout, V9TextCond *tc, int *dead) {
+    *nout = 0; *dead = 0; memset(tc, 0, sizeof *tc);
+    if (ci->kind == V9_PERM) { *dead = 1; return; }
+    if (x->op & V9P_RANGE) { condition_range(ci, x, out, nout, tc, dead); return; }
+    if (x->vt == V9W_NEVER) { *dead = 1; return; }
     if (x->vt == V9W_NULL) {
         if (ci->kind == V9_DATETIME) out[(*nout)++] = (V9Pred){ci->index, 0, INT64_MIN, 0.0};
         else if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 0, 0.0};
@@ -1472,7 +1553,7 @@ void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_
     if (ci->valid != V9_NO_COL) out[(*nout)++] = (V9Pred){ci->valid, 0, 1, 0.0};
     switch (ci->kind) {
     case V9_TEXT:
-        if (x->vt != V9W_STR) *dead = 1; else { *key = x->s; *klen = x->slen; *tcol = ci->index; }
+        if (x->vt != V9W_STR) *dead = 1; else { tc->has = 1; tc->col = ci->index; tc->key = x->s; tc->klen = x->slen; tc->op = 0; }
         break;
     case V9_DATETIME: {
         int64_t t = 0;
@@ -1506,13 +1587,12 @@ void v9e_condition(const V9ColInfo *ci, const V9Where *x, V9Pred out[2], uint32_
     }
 }
 
-typedef struct { uint32_t col; const uint8_t *key; uint64_t klen; } QText;
 
 static int query_many_(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Where *w, uint64_t **rows, uint64_t *counts, char *err, size_t errlen) {
     uint32_t ns = e->man.nseg, tw = 0;
     for (uint32_t q = 0; q < nq; q++) { tw += nw[q]; rows[q] = NULL; counts[q] = 0; }
     V9Pred *base = malloc((2 * (size_t)tw + 1) * sizeof *base);            /* at most a value predicate and a validity predicate per condition */
-    QText *tx = malloc(((size_t)tw + 1) * sizeof *tx);
+    V9TextCond *tx = malloc(((size_t)tw + 1) * sizeof *tx);
     uint32_t *bo = calloc((size_t)nq + 1, 4), *to = calloc((size_t)nq + 1, 4);
     uint8_t *dead = calloc((size_t)nq + 1, 1);
     if (!base || !tx || !bo || !to || !dead) { free(base); free(tx); free(bo); free(to); free(dead); return seterr(V9E_ERR, err, errlen, "out of memory"); }
@@ -1527,30 +1607,37 @@ static int query_many_(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Whe
             if (dead[q]) continue;
             V9Pred pr[2];
             uint32_t np = 0, tcol = 0;
-            const uint8_t *key = NULL;
-            uint64_t klen = 0;
+            V9TextCond tcnd;
             int d = 0;
-            v9e_condition(&ci, x, pr, &np, &key, &klen, &tcol, &d);
+            (void)tcol;
+            v9e_condition(&ci, x, pr, &np, &tcnd, &d);
+            if (d == 2) { rc = seterr(V9E_ERR, err, errlen, "a range bound does not fit column %.*s", (int)x->col_len, x->col); break; }
             if (d) { dead[q] = 1; continue; }
             for (uint32_t k2 = 0; k2 < np; k2++) base[nb++] = pr[k2];
-            if (key) tx[nt++] = (QText){tcol, key, klen};
+            if (tcnd.has) tx[nt++] = tcnd;
         }
     }
     bo[nq] = nb; to[nq] = nt;
     int64_t *found = NULL;
     FindJob *fj = NULL;
     if (!rc && nt && ns) {
-        found = malloc((size_t)nt * ns * 8);
-        fj = calloc((size_t)nt * ns, sizeof *fj);
+        found = malloc((size_t)nt * ns * 16);                       /* two slots per (text condition, segment): the key and, for a range, the upper key */
+        fj = calloc((size_t)nt * ns * 2, sizeof *fj);
         if (!found || !fj) rc = seterr(V9E_ERR, err, errlen, "out of memory");
         else {
             for (uint32_t t = 0; t < nt; t++)
-                for (uint32_t s = 0; s < ns; s++) {
-                    FindJob *j = &fj[(size_t)t * ns + s];
-                    j->e = e; j->seg = s; j->col = tx[t].col; j->key = tx[t].key; j->klen = tx[t].klen;
-                }
-            pool_run(&e->pool, find_task, fj, sizeof *fj, nt * ns);
-            for (size_t i = 0; i < (size_t)nt * ns; i++) {
+                for (uint32_t s = 0; s < ns; s++)
+                    for (int k = 0; k < 2; k++) {
+                        FindJob *j = &fj[((size_t)t * ns + s) * 2 + k];
+                        int range = (tx[t].op & V9P_RANGE) != 0;
+                        j->e = e; j->seg = s; j->col = tx[t].col;
+                        j->key = k ? tx[t].key2 : tx[t].key; j->klen = k ? tx[t].klen2 : tx[t].klen;
+                        if (!range) { j->mode = 0; j->skip = k; }
+                        else if (k == 0) { j->mode = (tx[t].op & V9P_LOX) ? 2 : 1; j->skip = !(tx[t].op & V9P_LO); }
+                        else { j->mode = (tx[t].op & V9P_HIX) ? 1 : 2; j->skip = !(tx[t].op & V9P_HI); }
+                    }
+            pool_run(&e->pool, find_task, fj, sizeof *fj, (size_t)nt * ns * 2);
+            for (size_t i = 0; i < (size_t)nt * ns * 2; i++) {
                 if (fj[i].rc && !rc) rc = seterr(fj[i].rc, err, errlen, "%s", fj[i].err);
                 found[i] = fj[i].idx;
             }
@@ -1581,11 +1668,22 @@ static int query_many_(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Whe
         }
         for (uint32_t s = 0; s < ns; s++) {
             int skip = 0;
-            for (uint32_t t = to[q]; t < to[q + 1]; t++) if (found[(size_t)t * ns + s] < 0) skip = 1;
-            if (skip) continue;
             uint32_t b0 = npp;
             for (uint32_t i = bo[q]; i < bo[q + 1]; i++) pp[npp++] = base[i];
-            for (uint32_t t = to[q]; t < to[q + 1]; t++) pp[npp++] = (V9Pred){tx[t].col, 0, found[(size_t)t * ns + s], 0.0};
+            for (uint32_t t = to[q]; t < to[q + 1] && !skip; t++) {
+                int64_t f0 = found[((size_t)t * ns + s) * 2], f1 = found[((size_t)t * ns + s) * 2 + 1];
+                if (!(tx[t].op & V9P_RANGE)) {
+                    if (f0 < 0) skip = 1; else pp[npp++] = (V9Pred){tx[t].col, 0, f0, 0.0, 0, 0, 0.0};
+                } else {                                                   /* the ids f0 .. f1 - 1 of the sorted string table */
+                    V9Pred r = {tx[t].col, 0, 0, 0.0, V9P_RANGE, 0, 0.0};
+                    if (tx[t].op & V9P_LO) { r.op |= V9P_LO; r.i = f0; }
+                    if (tx[t].op & V9P_HI) { r.op |= V9P_HI; r.i2 = f1 - 1; }
+                    if ((tx[t].op & V9P_LO) && (tx[t].op & V9P_HI) && f0 > f1 - 1) skip = 1;
+                    else if ((tx[t].op & V9P_HI) && f1 == 0) skip = 1;
+                    else pp[npp++] = r;
+                }
+            }
+            if (skip) { npp = b0; continue; }
             segs[nj] = s; np[nj] = npp - b0; own[nj] = q; nj++;
         }
     }

@@ -28,6 +28,7 @@ typedef struct {
     const uint8_t *blob;     /* extension blob (the string table of a text column), may be NULL */
     uint64_t blob_len;
     int compress;            /* 1: compress the blob at the store level (stored raw when that is not smaller) */
+    int optional;            /* 1: an optional record (SPEC section 6): readers that do not know its kind skip it; may share a column with one required record */
 } V9WExt;
 
 enum { V9W_BSS = 1, V9W_DELTA = 2, V9W_BITS = 4 };

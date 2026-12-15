@@ -5,7 +5,7 @@
     tbl = vcol.read("t.vcol", engine="arrow")
     vcol.write(df, "t.vcol")                     # a DataFrame, a pyarrow Table, a polars DataFrame, anything with __arrow_c_stream__, or a dict of arrays
 
-`where` is an equality filter ({column: value}, None matches nulls) answered by the file's zone maps and dictionaries; only matching rows are decoded.
+`where` is a filter ({column: value}, None matches nulls, vcol.Range(lo, hi) for between) answered by the file's zone maps and dictionaries; only matching rows are decoded.
 Everything except numpy needs pyarrow; pandas / polars are imported only when asked for.
 """
 

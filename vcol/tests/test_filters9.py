@@ -34,7 +34,7 @@ def local_columns(n=400_000, ch=8192, seed=11):
 
 
 def filter_cols(path):
-    return sorted(e["col"] for e in core.Reader(path).optional)
+    return sorted(e["col"] for e in core.Reader(path).optional if e["kind"] == 6)
 
 
 @unittest.skipUnless(HAVE, "C extension not available")

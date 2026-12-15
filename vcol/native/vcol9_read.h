@@ -48,6 +48,8 @@ int v9_text_table(V9File *f, uint32_t col, const uint8_t **blob, uint64_t *len, 
 int v9_text_tables(V9File *f, const uint32_t *cols, uint32_t n, uint32_t nthreads, char *err, size_t errlen);
 /* Binary search of a string in a text column: 1 found (id in *idx), 0 absent, -1 error. */
 int v9_text_find(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int64_t *idx, char *err, size_t errlen);
+/* Id of the first string that is >= key (upper = 0) or > key (upper = 1); the number of strings when there is none. 0 or -1. */
+int v9_text_bound(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int upper, uint64_t *idx, char *err, size_t errlen);
 
 /* Values of one column at the given physical rows, in the order given (blocks are decoded once per run of rows in the same block). */
 int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out, uint64_t out_bytes, char *err, size_t errlen);
@@ -56,14 +58,21 @@ int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out
  * outs[i] must hold nrows * itemsize(cols[i]) bytes. */
 int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *outs, uint32_t nthreads, char *err, size_t errlen);
 
-/* Equality predicate on the physical value of a column. */
-typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;
+/* Predicate on the physical value of a column. op = 0: equality with (i, d). op & V9P_RANGE: the value lies between a lower bound (i, d, present when
+ * V9P_LO is set, excluded when V9P_LOX is) and an upper bound (i2, d2, V9P_HI, V9P_HIX); a missing bound is open. is_float selects d / d2 instead of i / i2
+ * (for a float column an integer bound is converted). NaN is in no range. */
+enum { V9P_RANGE = 1, V9P_LO = 2, V9P_HI = 4, V9P_LOX = 8, V9P_HIX = 16 };
+typedef struct { uint32_t col; int is_float; int64_t i; double d; int op; int64_t i2; double d2; } V9Pred;
 
 /* Rows (ascending, physical order) where all predicates hold. *rows is malloc'ed (free with v9_free). */
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
 /* The same result as v9_fetch, scanning decoded physical columns (dec[i]: nrows values of the column of preds[i], as v9_read_column gives them) instead
  * of the encoded blocks. rows is malloc'ed (v9_free). */
 int v9_fetch_dec(V9File *f, const V9Pred *preds, uint32_t n, const uint8_t *const *dec, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
+/* The name of the column the rows are clustered by (not NUL-terminated), or NULL. */
+const uint8_t *v9_cluster_key(const V9File *f, uint32_t *len);
+/* Number of rows where all predicates hold; one predicate on a dictionary column with value counts is answered from the counts (*exact_fast = 1). */
+int v9_count(V9File *f, const V9Pred *preds, uint32_t n, uint64_t *count, int *exact_fast, char *err, size_t errlen);
 void v9_free(void *p);
 /* Limits the threads used inside later calls of the calling thread (0 = no limit: up to 8 CPUs or VCOL_THREADS). */
 void v9_set_thread_limit(uint32_t n);

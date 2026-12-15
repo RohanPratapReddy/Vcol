@@ -35,7 +35,7 @@ class _WCol(ctypes.Structure):
 
 class _WExt(ctypes.Structure):
     _fields_ = [("col", ctypes.c_uint32), ("kind", ctypes.c_uint32), ("param", ctypes.c_int32), ("valid_col", ctypes.c_uint32), ("count", ctypes.c_uint32),
-                ("blob", ctypes.c_void_p), ("blob_len", ctypes.c_uint64), ("compress", ctypes.c_int)]
+                ("blob", ctypes.c_void_p), ("blob_len", ctypes.c_uint64), ("compress", ctypes.c_int), ("optional", ctypes.c_int)]
 
 
 class _WOpts(ctypes.Structure):
@@ -185,7 +185,7 @@ def write_physical(path, columns, ext, level, store_level, allow, threads=0, dec
     earr = (_WExt * max(1, len(ext)))()
     for i, (ci, kind, param, vidx, count, blob, compress) in enumerate(ext):
         keep.append(blob)
-        earr[i] = _WExt(ci, kind, param, vidx, count, ctypes.cast(ctypes.c_char_p(blob), ctypes.c_void_p) if blob else None, len(blob), int(compress))
+        earr[i] = _WExt(ci, kind, param, vidx, count, ctypes.cast(ctypes.c_char_p(blob), ctypes.c_void_p) if blob else None, len(blob), int(compress), 0)
     opt = _WOpts(level, store_level, decide_level, allow, threads or 0)
     size, err = ctypes.c_uint64(), ctypes.create_string_buffer(300)
     if L.v9w_write(os.fsencode(path), arr, len(columns), n, earr, len(ext), ctypes.byref(opt), ctypes.byref(size), err, len(err)):

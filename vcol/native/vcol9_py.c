@@ -769,8 +769,33 @@ static int unit_from_npy(int base) {
                     case NPY_FR_s: return 6; case NPY_FR_ms: return 7; case NPY_FR_us: return 8; case NPY_FR_ns: return 9; default: return -2; }
 }
 
-/* one value -> V9Where (vt, i, d, s, unit); refs to anything the pointers need are appended to keep */
+static int where_value1(V9Where *w, PyObject *v, int is_time, PyObject *keep, int as_bound);
+
+/* a value or a vcol.Range -> V9Where; refs to anything the pointers need are appended to keep */
 static int where_value(V9Where *w, PyObject *v, int is_time, PyObject *keep) {
+    if (v != Py_None && PyObject_HasAttrString(v, "_vcol_range")) {
+        PyObject *lo = PyObject_GetAttrString(v, "lo"), *hi = PyObject_GetAttrString(v, "hi"), *lx = PyObject_GetAttrString(v, "lo_open"), *hx = PyObject_GetAttrString(v, "hi_open");
+        int rc = -1;
+        if (lo && hi && lx && hx) {
+            w->op = V9P_RANGE;
+            rc = 0;
+            if (lo != Py_None) { w->op |= V9P_LO | (PyObject_IsTrue(lx) ? V9P_LOX : 0); rc = where_value1(w, lo, is_time, keep, 1); }
+            if (!rc && hi != Py_None) {
+                V9Where t;
+                memset(&t, 0, sizeof t);
+                rc = where_value1(&t, hi, is_time, keep, 1);
+                if (!rc) { w->op |= V9P_HI | (PyObject_IsTrue(hx) ? V9P_HIX : 0); w->vt2 = t.vt; w->i2 = t.i; w->d2 = t.d; w->s2 = t.s; w->slen2 = t.slen; w->unit2 = t.unit; }
+            }
+            if (!rc && !(w->op & (V9P_LO | V9P_HI))) { fail("a Range needs at least one bound"); rc = -1; }
+        }
+        Py_XDECREF(lo); Py_XDECREF(hi); Py_XDECREF(lx); Py_XDECREF(hx);
+        return rc;
+    }
+    return where_value1(w, v, is_time, keep, 0);
+}
+
+/* one value -> V9Where (vt, i, d, s, unit); as_bound: an integer too large for 64 bits becomes a float (a bound beyond every value) instead of "never" */
+static int where_value1(V9Where *w, PyObject *v, int is_time, PyObject *keep, int as_bound) {
     w->unit = -1;
     if (v == Py_None) { w->vt = V9W_NULL; return 0; }
     if (PyArray_IsScalar(v, Datetime)) {
@@ -787,7 +812,7 @@ static int where_value(V9Where *w, PyObject *v, int is_time, PyObject *keep) {
     if (is_time && !PyUnicode_Check(v) && PyObject_HasAttrString(v, "isoformat")) {
         PyObject *s = PyObject_CallMethod(v, "isoformat", NULL);
         if (!s) { PyErr_Clear(); w->vt = V9W_NEVER; return 0; }
-        int r = where_value(w, s, is_time, keep);
+        int r = where_value1(w, s, is_time, keep, as_bound);
         if (PyList_Append(keep, s)) { Py_DECREF(s); return -1; }
         Py_DECREF(s);
         return r;
@@ -807,6 +832,7 @@ static int where_value(V9Where *w, PyObject *v, int is_time, PyObject *keep) {
         int ovf = 0;
         long long x = PyLong_AsLongLongAndOverflow(l, &ovf);
         Py_DECREF(l);
+        if (ovf && as_bound) { double dv = PyLong_AsDouble(v); if (dv == -1.0 && PyErr_Occurred()) PyErr_Clear(); w->vt = V9W_FLOAT; w->d = ovf > 0 ? 1e19 : -1e19; return 0; }
         if (ovf) { w->vt = V9W_NEVER; return 0; }
         if (x == -1 && PyErr_Occurred()) return -1;
         w->vt = V9W_INT; w->i = x;
@@ -1783,7 +1809,7 @@ done:
 static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 
 /* rows (original numbers, ascending) where every column equals its value; None matches nulls */
-static PyObject *file_fetch(FileObj *self, PyObject *preds) {
+static PyObject *file_fetch_x(FileObj *self, PyObject *preds, int count_only) {
     if (file_open(self)) return NULL;
     if (!PyDict_Check(preds)) { PyErr_SetString(PyExc_TypeError, "preds must be a dict {column: value}"); return NULL; }
     Py_ssize_t nc = PyDict_Size(preds);
@@ -1803,32 +1829,59 @@ static PyObject *file_fetch(FileObj *self, PyObject *preds) {
         memset(&w, 0, sizeof w);
         if (where_value(&w, v, ci.kind == V9_DATETIME, keep)) goto done;
         V9Pred pr[2];
-        uint32_t n2 = 0, tcol = 0;
-        const uint8_t *key = NULL;
-        uint64_t klen = 0;
+        uint32_t n2 = 0;
+        V9TextCond tc;
         int d = 0;
-        v9e_condition(&ci, &w, pr, &n2, &key, &klen, &tcol, &d);
+        v9e_condition(&ci, &w, pr, &n2, &tc, &d);
+        if (d == 2) { PyErr_SetString(PyExc_ValueError, "a range bound does not fit the column"); goto done; }
         if (d) { dead = 1; continue; }
-        if (key) {
+        if (tc.has && !(tc.op & V9P_RANGE)) {
             int64_t idx = -1;
             char err[400] = {0};
             int rc;
             V9File *f = self->f;
             Py_BEGIN_ALLOW_THREADS
-            rc = v9_text_find(f, tcol, key, klen, &idx, err, sizeof err);
+            rc = v9_text_find(f, tc.col, tc.key, tc.klen, &idx, err, sizeof err);
             Py_END_ALLOW_THREADS
             if (rc < 0) { fail("%s", err); goto done; }
             if (!rc) { dead = 1; continue; }
-            pr[n2++] = (V9Pred){tcol, 0, idx, 0.0};
+            pr[n2++] = (V9Pred){tc.col, 0, idx, 0.0, 0, 0, 0.0};
+        } else if (tc.has) {                                                   /* text range: the ids lo .. hi - 1 of the sorted string table */
+            uint64_t a = 0, b = 0;
+            char err[400] = {0};
+            int rc = 0;
+            V9File *f = self->f;
+            Py_BEGIN_ALLOW_THREADS
+            if (tc.op & V9P_LO) rc = v9_text_bound(f, tc.col, tc.key, tc.klen, (tc.op & V9P_LOX) != 0, &a, err, sizeof err);
+            if (!rc && (tc.op & V9P_HI)) rc = v9_text_bound(f, tc.col, tc.key2, tc.klen2, (tc.op & V9P_HIX) == 0, &b, err, sizeof err);
+            Py_END_ALLOW_THREADS
+            if (rc < 0) { fail("%s", err); goto done; }
+            V9Pred r = {tc.col, 0, 0, 0.0, V9P_RANGE, 0, 0.0};
+            if (tc.op & V9P_LO) { r.op |= V9P_LO; r.i = (int64_t)a; }
+            if (tc.op & V9P_HI) { r.op |= V9P_HI; r.i2 = (int64_t)b - 1; }
+            if (((tc.op & V9P_HI) && b == 0) || ((tc.op & V9P_LO) && (tc.op & V9P_HI) && a > b - 1)) { dead = 1; continue; }
+            pr[n2++] = r;
         }
         for (uint32_t j = 0; j < n2; j++) {                                    /* the same physical column twice must agree */
             int dup = 0;
             for (uint32_t q = 0; q < np; q++)
-                if (ps[q].col == pr[j].col) { dup = 1; if (ps[q].is_float != pr[j].is_float || ps[q].i != pr[j].i || ps[q].d != pr[j].d) dead = 1; }
+                if (ps[q].col == pr[j].col) { dup = 1; if (ps[q].is_float != pr[j].is_float || ps[q].i != pr[j].i || ps[q].d != pr[j].d || ps[q].op != pr[j].op || ps[q].i2 != pr[j].i2 || ps[q].d2 != pr[j].d2) dead = 1; }
             if (!dup) ps[np++] = pr[j];
         }
     }
-    if (dead) { npy_intp z = 0; res = PyArray_SimpleNew(1, &z, NPY_INT64); goto done; }
+    if (dead) { if (count_only) { res = Py_BuildValue("(iO)", 0, Py_True); goto done; } npy_intp z = 0; res = PyArray_SimpleNew(1, &z, NPY_INT64); goto done; }
+    if (count_only) {                                                            /* the number of rows, from the value counts when one dictionary predicate decides it */
+        char err[400] = {0};
+        uint64_t total = 0;
+        int rc, fast = 0;
+        V9File *f = self->f;
+        Py_BEGIN_ALLOW_THREADS
+        rc = v9_count(f, ps, np, &total, &fast, err, sizeof err);
+        Py_END_ALLOW_THREADS
+        if (rc) { fail("%s", err); goto done; }
+        res = Py_BuildValue("(KO)", (unsigned long long)total, fast ? Py_True : Py_False);
+        goto done;
+    }
     if (ensure_perm(self)) goto done;
     {
         char err[400] = {0};
@@ -1858,6 +1911,18 @@ done:
     Py_DECREF(keep);
     return res;
 }
+
+static PyObject *file_cluster_key(FileObj *self, PyObject *unused) {
+    (void)unused;
+    if (file_open(self)) return NULL;
+    uint32_t n = 0;
+    const uint8_t *k = v9_cluster_key(self->f, &n);
+    if (!k) Py_RETURN_NONE;
+    return PyUnicode_DecodeUTF8((const char *)k, (Py_ssize_t)n, "strict");
+}
+
+static PyObject *file_fetch(FileObj *self, PyObject *preds) { return file_fetch_x(self, preds, 0); }
+static PyObject *file_count(FileObj *self, PyObject *preds) { return file_fetch_x(self, preds, 1); }
 
 static PyObject *file_text_find(FileObj *self, PyObject *args) {
     unsigned col;
@@ -1956,6 +2021,8 @@ static PyMethodDef file_methods[] = {
     {"to_arrow", (PyCFunction)file_to_arrow, METH_VARARGS | METH_KEYWORDS, "to_arrow(names=None, text='dictionary', threads=0) -> pyarrow.Table"},
     {"take", (PyCFunction)file_take, METH_VARARGS | METH_KEYWORDS, "take(name, original rows, text='object')"},
     {"fetch", (PyCFunction)file_fetch, METH_O, "fetch({column: value}) -> original rows"},
+    {"cluster_key", (PyCFunction)file_cluster_key, METH_NOARGS, "name of the clustering column or None"},
+    {"count", (PyCFunction)file_count, METH_O, "count({column: value}) -> (rows, answered from the stored value counts)"},
     {"text_find", (PyCFunction)file_text_find, METH_VARARGS, "text_find(index, bytes)"},
     {"strings", (PyCFunction)file_strings, METH_O, "(offsets, body, count) of a text column"},
     {"prepare_tables", (PyCFunction)file_prepare_tables, METH_O, "decode and verify several string tables in parallel"},

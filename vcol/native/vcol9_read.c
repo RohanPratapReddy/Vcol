@@ -175,6 +175,8 @@ typedef struct {
     /* block filter (optional ext record of kind 6): fmode 0 none, 1 exact bitmap of the ids of each block, 2 Bloom filter of the keys */
     uint8_t fmode; uint32_t fbits; const uint8_t *fdata;
     uint64_t f_off, f_len; uint32_t f_crc; int f_has;
+    const uint8_t *cnts; uint32_t cnt_w, cnt_n; uint64_t c_off, c_len; uint32_t c_crc; int c_has;   /* optional record kind 8: rows per dictionary value (u4 or u8 each) */
+    uint64_t k_off, k_len; uint32_t k_crc; int k_has;   /* optional record kind 9 (on the permutation column): name of the clustering key */
     int sorted;                   /* optional record kind 7: the stored values never decrease along the rows (checked by v9_verify) */
     uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
 } Col;
@@ -187,6 +189,7 @@ struct V9File {
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
     Ctx ctx;                /* default context used by the single-threaded entry points */
     pthread_mutex_t tmu;    /* guards the string-table caches */
+    uint64_t (*ospan)[2]; uint32_t nospan;   /* byte ranges of optional records this reader does not know (the padding check must treat them as owned) */
 };
 
 static const uint8_t DT_ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
@@ -237,7 +240,7 @@ void v9_close(V9File *f) {
     if (!f) return;
     for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
-    free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
+    free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp); free(f->ospan);
     if (f->map) munmap(f->map, f->map_len);
     free(f);
 }
@@ -654,7 +657,26 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
                     c->sorted = 1;
                     continue;
                 }
-                if (r[4] != 6) continue;                        /* unknown optional kind: skipped */
+                if (r[4] == 9) {                                /* name of the clustering key */
+                    if (c->k_has || vi != V9_NO_COL || bl == 0 || bl > 65535 || rd32(r + 40) != bl || rd32(r + 8) || rd32(r + 16)) FAIL("bad clustering-key record");
+                    c->k_has = 1; c->k_off = bo; c->k_len = bl; c->k_crc = rd32(r + 36);
+                    continue;
+                }
+                if (r[4] == 8) {                                /* rows per dictionary value */
+                    uint32_t w = rd32(r + 8), cn = rd32(r + 16);
+                    if (c->c_has || vi != V9_NO_COL || (w != 4 && w != 8) || bl != (uint64_t)cn * w || rd32(r + 40) != bl) FAIL("bad value-count record");
+                    c->c_has = 1; c->cnt_w = w; c->c_off = bo; c->c_len = bl; c->c_crc = rd32(r + 36); c->cnt_n = cn;
+                    continue;
+                }
+                if (r[4] != 6) {                                /* unknown optional kind: skipped, but its blob is not padding */
+                    if (bl) {
+                        uint64_t (*g)[2] = (uint64_t (*)[2])realloc(f->ospan, ((size_t)f->nospan + 1) * sizeof *g);
+                        if (!g) FAIL("out of memory");
+                        f->ospan = g;
+                        g[f->nospan][0] = hlen + bo; g[f->nospan][1] = hlen + bo + bl; f->nospan++;
+                    }
+                    continue;
+                }
                 uint32_t pm = rd32(r + 8), bits = rd32(r + 16);
                 if (c->f_has || vi != V9_NO_COL || rd32(r + 40) != bl || (pm >> 16) || (pm & 255) < 1 || (pm & 255) > 2) FAIL("bad block filter record");
                 c->f_has = 1; c->fmode = (uint8_t)(pm & 255); c->fbits = bits; c->f_off = bo; c->f_len = bl; c->f_crc = rd32(r + 36);
@@ -763,6 +785,22 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     for (uint32_t i = 0; i < f->nc; i++) {                  /* block filters: shape, then CRC (they are small and read on every equality scan) */
         Col *c = &f->cols[i];
         if (c->sorted && (!c->has_l0 || c->l0.nb < 2 || !c->zmin)) FAIL("sorted column with fewer than two blocks");
+        if (c->k_has) {
+            if (!c->has_ext || c->kind != V9_PERM) FAIL("clustering key on a column that is not the row permutation");
+            const uint8_t *nm = f->buf + hlen + c->k_off;
+            if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(nm, c->k_len) != c->k_crc) FAIL("clustering-key CRC mismatch");
+            int found = 0;
+            for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].name_len == c->k_len && memcmp(f->cols[j].name, nm, c->k_len) == 0 && f->cols[j].name[0] != 0) found = 1;
+            if (!found) FAIL("clustering key is not a column");
+        }
+        if (c->c_has) {
+            if (!c->isdict || c->isconst || c->cnt_n != c->dn) FAIL("value counts on a column without a matching dictionary");
+            c->cnts = f->buf + hlen + c->c_off;
+            if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(c->cnts, c->c_len) != c->c_crc) FAIL("value-count CRC mismatch");
+            uint64_t tot = 0;
+            for (uint32_t j = 0; j < c->dn; j++) tot += c->cnt_w == 4 ? rd32(c->cnts + 4ull * j) : rd64(c->cnts + 8ull * j);
+            if (tot != f->nrows) FAIL("value counts do not add up to the row count");
+        }
         if (!c->f_has) continue;
         if (!c->has_l0 || c->l0.nb < 2) FAIL("block filter on a column with fewer than two blocks");
         if (c->fmode == 1) { if (!c->isdict || c->dn > 4096 || c->fbits != ((c->dn + 63) & ~(uint64_t)63)) FAIL("bad block filter size"); }
@@ -843,13 +881,150 @@ typedef struct {
     Col *c; int edt; uint32_t esz; Stream *S; int match_float; int64_t ti; double td;
     uint8_t *cand; uint64_t est; int always; int never;
     uint64_t want; int raw_ok;     /* raw little-endian bits of the target, usable when equality of bits == equality of values */
+    int rng; int64_t rlo, rhi; double dlo, dhi; int lox, hix;   /* range predicate: integer bounds (inclusive) or float bounds with their exclusion flags */
 } Plan;
+
+/* The bounds of a range predicate in the domain of the column's values: integers as inclusive int64 limits clamped to the dtype, floats as doubles. */
+typedef struct { int never, isf, lox, hix; int64_t lo, hi; double dlo, dhi; } RBounds;
+
+static void rng_bounds(const Col *c, const V9Pred *p, RBounds *r) {
+    memset(r, 0, sizeof *r);
+    r->isf = c->isf;
+    int has_lo = (p->op & V9P_LO) != 0, has_hi = (p->op & V9P_HI) != 0;
+    int lox = has_lo && (p->op & V9P_LOX), hix = has_hi && (p->op & V9P_HIX);
+    if (c->isf) {
+        double l = has_lo ? (p->is_float ? p->d : (double)p->i) : -INFINITY, h = has_hi ? (p->is_float ? p->d2 : (double)p->i2) : INFINITY;
+        if (isnan(l) || isnan(h)) { r->never = 1; return; }
+        r->dlo = l; r->dhi = h; r->lox = lox; r->hix = hix;
+        return;
+    }
+    int64_t tlo, thi;
+    switch (c->dtype) {
+    case 1: tlo = -128; thi = 127; break; case 2: tlo = -32768; thi = 32767; break; case 3: tlo = INT32_MIN; thi = INT32_MAX; break;
+    case 5: tlo = 0; thi = 255; break; case 6: tlo = 0; thi = 65535; break; case 7: tlo = 0; thi = UINT32_MAX; break;
+    case 8: tlo = 0; thi = INT64_MAX; break; default: tlo = INT64_MIN; thi = INT64_MAX;
+    }
+    int64_t lo = tlo, hi = thi;
+    if (has_lo) {
+        if (p->is_float) {
+            double d = p->d;
+            if (isnan(d)) { r->never = 1; return; }
+            if (d >= 9.2e18) { r->never = 1; return; }
+            if (d > -9.2e18) { double f = lox ? floor(d) + 1.0 : ceil(d); if (f > (double)lo) lo = (int64_t)f; }
+        } else if (lox) { if (p->i == INT64_MAX) { r->never = 1; return; } if (p->i + 1 > lo) lo = p->i + 1; }
+        else if (p->i > lo) lo = p->i;
+    }
+    if (has_hi) {
+        if (p->is_float) {
+            double d = p->d2;
+            if (isnan(d)) { r->never = 1; return; }
+            if (d <= -9.2e18) { r->never = 1; return; }
+            if (d < 9.2e18) { double f = hix ? ceil(d) - 1.0 : floor(d); if (f < (double)hi) hi = (int64_t)f; }
+        } else if (hix) { if (p->i2 == INT64_MIN) { r->never = 1; return; } if (p->i2 - 1 < hi) hi = p->i2 - 1; }
+        else if (p->i2 < hi) hi = p->i2;
+    }
+    if (lo > hi) { r->never = 1; return; }
+    r->lo = lo; r->hi = hi;
+}
+
+/* Index of the first dictionary value that is >= the target (upper = 0) or > the target (upper = 1); dn when there is none. */
+static int dict_pos(V9File *f, Ctx *x, Col *c, int64_t ti, double td, int upper, uint64_t *out, char *err, size_t errlen) {
+    Stream *D = &c->d;
+    uint64_t blk = 0;
+    if (c->fk) {                                        /* last block whose first key is <= target */
+        uint64_t lo = 0, hi = D->nb;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            int le;
+            if (c->isf) { double k; memcpy(&k, c->fk + 8 * mid, 8); le = k <= td; }
+            else { int64_t k; memcpy(&k, c->fk + 8 * mid, 8); le = k <= ti; }
+            if (le) lo = mid + 1; else hi = mid;
+        }
+        if (lo == 0) { *out = 0; return 0; }
+        blk = lo - 1;
+    }
+    if (blk_decode(f, x, D, (uint32_t)blk, x->tmp, err, errlen) != 0) return -1;
+    uint64_t cnt = D->n - blk * D->bv; if (cnt > D->bv) cnt = D->bv;
+    uint64_t lo = 0, hi = cnt;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        const uint8_t *q = x->tmp + mid * c->isz;
+        int before = c->isf ? (upper ? ld_flt(q, c->dtype) <= td : ld_flt(q, c->dtype) < td) : (upper ? ld_int(q, c->dtype) <= ti : ld_int(q, c->dtype) < ti);
+        if (before) lo = mid + 1; else hi = mid;
+    }
+    *out = blk * D->bv + lo;
+    return 0;
+}
+
+/* Zone map tests of a range plan: is block b entirely below / above the range? */
+static int zone_below(const Col *c, const Plan *pl, uint32_t b) {
+    if (c->zone_float && pl->match_float) { double v; memcpy(&v, c->zmax + 8 * (uint64_t)b, 8); return pl->lox ? v <= pl->dlo : v < pl->dlo; }
+    int64_t v; memcpy(&v, c->zmax + 8 * (uint64_t)b, 8); return v < pl->rlo;
+}
+static int zone_above(const Col *c, const Plan *pl, uint32_t b) {
+    if (c->zone_float && pl->match_float) { double v; memcpy(&v, c->zmin + 8 * (uint64_t)b, 8); return pl->hix ? v >= pl->dhi : v > pl->dhi; }
+    int64_t v; memcpy(&v, c->zmin + 8 * (uint64_t)b, 8); return v > pl->rhi;
+}
+
+static int plan_range(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, size_t errlen) {
+    Col *c = &f->cols[p->col];
+    RBounds r;
+    rng_bounds(c, p, &r);
+    if (r.never) { pl->never = 1; return 0; }
+    pl->rng = 1;
+    if (c->isconst) {
+        const uint8_t *dict = NULL;
+        if (dict_cached(f, x, c, &dict, err, errlen) != 0) return -1;
+        int in;
+        if (c->isf) { double v = ld_flt(dict, c->dtype); in = (r.lox ? v > r.dlo : v >= r.dlo) && (r.hix ? v < r.dhi : v <= r.dhi); }
+        else { int64_t v = ld_int(dict, c->dtype); in = v >= r.lo && v <= r.hi; }
+        if (in) pl->always = 1; else pl->never = 1;
+        return 0;
+    }
+    pl->S = &c->l0;
+    pl->edt = c->isdict ? (c->l0.isz == 1 ? 5 : c->l0.isz == 2 ? 6 : 7) : c->dtype;
+    pl->esz = c->l0.isz;
+    pl->raw_ok = 0;
+    if (c->isdict) {                                    /* the values in range are the ids a .. b-1 of the sorted dictionary */
+        uint64_t a = 0, b = c->dn;
+        if ((p->op & V9P_LO) && dict_pos(f, x, c, r.lo, r.dlo, c->isf ? r.lox : 0, &a, err, errlen) != 0) return -1;
+        if ((p->op & V9P_HI) && dict_pos(f, x, c, r.hi, r.dhi, c->isf ? !r.hix : 1, &b, err, errlen) != 0) return -1;
+        if (a >= b) { pl->never = 1; return 0; }
+        pl->match_float = 0; pl->rlo = (int64_t)a; pl->rhi = (int64_t)b - 1;
+        pl->est = f->nrows / c->dn * (b - a); if (!pl->est) pl->est = 1;
+    } else if (c->isf) {
+        pl->match_float = 1; pl->dlo = r.dlo; pl->dhi = r.dhi; pl->lox = r.lox; pl->hix = r.hix;
+    } else {
+        pl->match_float = 0; pl->rlo = r.lo; pl->rhi = r.hi;
+    }
+    uint32_t nb = c->l0.nb;
+    pl->cand = (uint8_t *)malloc(nb ? nb : 1);
+    if (!pl->cand) { errf(err, errlen, "out of memory"); return -1; }
+    uint64_t kept = 0;
+    if (!c->zmin) { memset(pl->cand, 1, nb); kept = nb; }
+    else if (c->sorted) {                               /* ascending zone maps: the blocks that can hold a value of the range are one run */
+        uint32_t lo = 0, hi = nb;
+        while (lo < hi) { uint32_t mid = lo + (hi - lo) / 2; if (zone_below(c, pl, mid)) lo = mid + 1; else hi = mid; }
+        uint32_t first = lo;
+        hi = nb;
+        while (lo < hi) { uint32_t mid = lo + (hi - lo) / 2; if (!zone_above(c, pl, mid)) lo = mid + 1; else hi = mid; }
+        memset(pl->cand, 0, nb);
+        for (uint32_t b = first; b < lo; b++) pl->cand[b] = 1;
+        kept = lo > first ? lo - first : 0;
+    } else {
+        for (uint32_t b = 0; b < nb; b++) { int keep = !zone_below(c, pl, b) && !zone_above(c, pl, b); pl->cand[b] = (uint8_t)keep; kept += keep; }
+    }
+    if (!c->isdict) pl->est = kept * c->l0.bv;
+    if (kept == 0) pl->never = 1;
+    return 0;
+}
 
 static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, size_t errlen) {
     memset(pl, 0, sizeof *pl);
     if (p->col >= f->nc) { errf(err, errlen, "no such column"); return -1; }
     Col *c = &f->cols[p->col];
     pl->c = c;
+    if (p->op & V9P_RANGE) return plan_range(f, x, p, pl, err, errlen);
     int64_t ti = 0; double td = 0;
     if (c->isf) {
         td = p->is_float ? p->d : (double)p->i;
@@ -968,6 +1143,11 @@ static int plan_pred(V9File *f, Ctx *x, const V9Pred *p, Plan *pl, char *err, si
 }
 
 static int hit(const Plan *pl, const uint8_t *p) {
+    if (pl->rng) {
+        if (pl->match_float) { double v = ld_flt(p, pl->edt); return (pl->lox ? v > pl->dlo : v >= pl->dlo) && (pl->hix ? v < pl->dhi : v <= pl->dhi); }
+        int64_t v = ld_int(p, pl->edt);
+        return v >= pl->rlo && v <= pl->rhi;
+    }
     if (pl->raw_ok) { uint64_t u = 0; memcpy(&u, p, pl->esz); return u == pl->want; }
     return pl->match_float ? ld_flt(p, pl->edt) == pl->td : ld_int(p, pl->edt) == pl->ti;
 }
@@ -1172,6 +1352,40 @@ done:
         *rows = cur; *count = ncur;
     }
     return rc;
+}
+
+/* The name of the clustering key (not NUL-terminated), or NULL when the file has none. */
+const uint8_t *v9_cluster_key(const V9File *f, uint32_t *len) {
+    for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].k_has) { *len = (uint32_t)f->cols[i].k_len; return f->buf + f->hlen + f->cols[i].k_off; }
+    return NULL;
+}
+
+/* Number of rows where all predicates hold. One predicate on a dictionary column that has value counts is answered from the counts (equality: one entry,
+ * range: the entries of its ids), without reading a block; anything else counts the rows v9_fetch finds. *exact_fast says which. */
+int v9_count(V9File *f, const V9Pred *preds, uint32_t n, uint64_t *count, int *exact_fast, char *err, size_t errlen) {
+    *count = 0;
+    if (exact_fast) *exact_fast = 0;
+    if (n == 1 && preds[0].col < f->nc && f->cols[preds[0].col].cnts) {
+        Plan pl;
+        if (plan_pred(f, &f->ctx, &preds[0], &pl, err, errlen) != 0) { free(pl.cand); return -1; }
+        free(pl.cand);
+        const Col *c = &f->cols[preds[0].col];
+        if (pl.never) { if (exact_fast) *exact_fast = 1; return 0; }
+        if (!pl.always && c->isdict && c->cnts) {
+            uint64_t a = pl.rng ? (uint64_t)pl.rlo : (uint64_t)pl.ti, b = pl.rng ? (uint64_t)pl.rhi : (uint64_t)pl.ti, tot = 0;
+            if (b >= c->dn) b = c->dn - 1;
+            for (uint64_t j = a; j <= b; j++) tot += c->cnt_w == 4 ? rd32(c->cnts + 4 * j) : rd64(c->cnts + 8 * j);
+            *count = tot;
+            if (exact_fast) *exact_fast = 1;
+            return 0;
+        }
+        if (pl.always) { *count = f->nrows; if (exact_fast) *exact_fast = 1; return 0; }
+    }
+    uint64_t *rows = NULL, cnt = 0;
+    if (v9_fetch(f, preds, n, &rows, &cnt, err, errlen) != 0) return -1;
+    v9_free(rows);
+    *count = cnt;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ take (random rows) */
@@ -1413,6 +1627,25 @@ int v9_text_find(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int
     return 0;
 }
 
+/* Id of the first string of the table that is >= key (upper = 0) or > key (upper = 1); the number of strings when there is none. */
+int v9_text_bound(V9File *f, uint32_t col, const uint8_t *key, uint64_t klen, int upper, uint64_t *idx, char *err, size_t errlen) {
+    const uint8_t *raw; uint64_t n;
+    if (v9_text_table(f, col, &raw, &n, err, errlen) != 0) return -1;
+    uint32_t cnt = f->cols[col].count;
+    const uint8_t *body = raw + 4ull * (cnt + 1ull);
+    uint64_t lo = 0, hi = cnt;
+    while (lo < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        uint32_t a = rd32(raw + 4 * mid), b = rd32(raw + 4 * (mid + 1));
+        uint64_t l = b - a, m = l < klen ? l : klen;
+        int d = memcmp(body + a, key, (size_t)m);
+        if (d == 0) d = l < klen ? -1 : l > klen;
+        if (upper ? d <= 0 : d < 0) lo = mid + 1; else hi = mid;
+    }
+    *idx = lo;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ verify */
 typedef struct { uint64_t lo, hi; } Span;
 static int span_cmp(const void *a, const void *b) { const Span *x = (const Span *)a, *y = (const Span *)b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
@@ -1445,7 +1678,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
     int saved = f->flags;
     f->flags &= ~V9_SKIP_CRC;
     uint8_t *buf = NULL, *seen = NULL;
-    Span *sp = (Span *)malloc(sizeof(Span) * (4 * (size_t)f->nc + 1));
+    Span *sp = (Span *)malloc(sizeof(Span) * (6 * (size_t)f->nc + (size_t)f->nospan + 1));
     if (!sp) FAIL("out of memory");
     size_t ns = 0;
     for (uint32_t i = 0; i < f->nc; i++) {
@@ -1454,7 +1687,10 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         if (c->has_d) { sp[ns].lo = c->d.off; sp[ns++].hi = c->d.off + c->d.starts[c->d.nb]; }
         if (c->has_ext && c->b_len) { sp[ns].lo = f->hlen + c->b_off; sp[ns++].hi = f->hlen + c->b_off + c->b_len; }
         if (c->f_has) { sp[ns].lo = f->hlen + c->f_off; sp[ns++].hi = f->hlen + c->f_off + c->f_len; }
+        if (c->c_has) { sp[ns].lo = f->hlen + c->c_off; sp[ns++].hi = f->hlen + c->c_off + c->c_len; }
+        if (c->k_has) { sp[ns].lo = f->hlen + c->k_off; sp[ns++].hi = f->hlen + c->k_off + c->k_len; }
     }
+    for (uint32_t k = 0; k < f->nospan; k++) { sp[ns].lo = f->ospan[k][0]; sp[ns++].hi = f->ospan[k][1]; }
     qsort(sp, ns, sizeof(Span), span_cmp);
     uint64_t pos = f->hlen;
     for (size_t k = 0; k < ns; k++) {
@@ -1607,12 +1843,13 @@ void v9_share_checks(V9File *dst, const V9File *src) {
 }
 
 /* ------------------------------------------------------------------ fetch over decoded columns */
-typedef struct { int never, isf, dt; int64_t ti; double td; } DecT;
+typedef struct { int never, isf, dt; int64_t ti; double td; int rng; RBounds rb; } DecT;
 
 /* The value of one predicate in the domain of its column; never = nothing can match (same rules as plan_pred). */
 static void dec_target(const Col *c, const V9Pred *p, DecT *t) {
     memset(t, 0, sizeof *t);
     t->dt = c->dtype; t->isf = c->isf;
+    if (p->op & V9P_RANGE) { t->rng = 1; rng_bounds(c, p, &t->rb); t->never = t->rb.never; return; }
     if (c->isf) {
         double td = p->is_float ? p->d : (double)p->i;
         if (!p->is_float && (int64_t)td != p->i && fabs(td) < 9.2e18) { t->never = 1; return; }
@@ -1651,8 +1888,30 @@ static inline int dec_eq(const DecT *t, const uint8_t *a, uint64_t j) {
     }
 }
 
+static inline int dec_in_range(const DecT *t, const uint8_t *a, uint64_t j) {
+    const RBounds *r = &t->rb;
+    if (t->isf) {
+        double v = t->dt == 9 ? (double)((const float *)(const void *)a)[j] : ((const double *)(const void *)a)[j];
+        return (r->lox ? v > r->dlo : v >= r->dlo) && (r->hix ? v < r->dhi : v <= r->dhi);
+    }
+    int64_t v;
+    switch (t->dt) {
+    case 1: v = (int8_t)a[j]; break; case 2: v = ((const int16_t *)(const void *)a)[j]; break; case 3: v = ((const int32_t *)(const void *)a)[j]; break;
+    case 5: v = a[j]; break; case 6: v = ((const uint16_t *)(const void *)a)[j]; break; case 7: v = ((const uint32_t *)(const void *)a)[j]; break;
+    default: v = ((const int64_t *)(const void *)a)[j]; break;
+    }
+    return v >= r->lo && v <= r->hi;
+}
+
 /* Every row of a decoded column that equals the target: the loop is specialised per type so the compiler can vectorise the comparison. */
 static void dec_scan(const DecT *t, const uint8_t *a, uint64_t n, RowBuf *rb) {
+    if (t->rng) {
+#define SR(T) { const T *q = (const T *)(const void *)a; const int64_t lo = t->rb.lo, hi = t->rb.hi; for (uint64_t j = 0; j < n; j++) { int64_t v = (int64_t)q[j]; if (v >= lo && v <= hi) rb_push(rb, j); } } return;
+        switch (t->dt) { case 1: SR(int8_t) case 2: SR(int16_t) case 3: SR(int32_t) case 4: SR(int64_t) case 5: SR(uint8_t) case 6: SR(uint16_t) case 7: SR(uint32_t) case 8: SR(int64_t) default: break; }
+#undef SR
+        for (uint64_t j = 0; j < n; j++) if (dec_in_range(t, a, j)) rb_push(rb, j);
+        return;
+    }
 #define SC(T, V) { T tv = (T)(V); const T *q = (const T *)(const void *)a; for (uint64_t j = 0; j < n; j++) if (q[j] == tv) rb_push(rb, j); } break;
     switch (t->dt) {
     case 1: SC(int8_t, t->ti) case 2: SC(int16_t, t->ti) case 3: SC(int32_t, t->ti) case 4: SC(int64_t, t->ti)
@@ -1678,7 +1937,7 @@ int v9_fetch_dec(V9File *f, const V9Pred *preds, uint32_t n, const uint8_t *cons
     dec_scan(&t[0], dec[0], f->nrows, &rb);
     for (uint32_t i = 1; i < n && !rb.oom; i++) {
         uint64_t w = 0;
-        for (uint64_t k = 0; k < rb.n; k++) if (dec_eq(&t[i], dec[i], rb.p[k])) rb.p[w++] = rb.p[k];
+        for (uint64_t k = 0; k < rb.n; k++) if (t[i].rng ? dec_in_range(&t[i], dec[i], rb.p[k]) : dec_eq(&t[i], dec[i], rb.p[k])) rb.p[w++] = rb.p[k];
         rb.n = w;
     }
     if (rb.oom) { free(rb.p); errf(err, errlen, "out of memory"); goto out; }

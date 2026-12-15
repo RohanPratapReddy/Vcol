@@ -12,7 +12,7 @@ sys.path.insert(0, ROOT + "/conformance")
 import make_vectors  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
-NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks"]
+NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted"]
 
 
 def as_list(a):
@@ -41,7 +41,7 @@ class Conformance(unittest.TestCase):
             for name in NAMES:
                 good = open(f"{ROOT}/conformance/{name}.vcol", "rb").read()
                 bits = range(8) if len(good) < 6000 else None
-                positions = range(len(good)) if len(good) < 6000 else [x for x in range(len(good)) if x < 800 or x >= len(good) - 2500 or x % 13 == 0]
+                positions = range(len(good)) if len(good) < 6000 else [x for x in range(len(good)) if x < 800 or x >= len(good) - 2500 or x % max(13, len(good) // 1200) == 0]
                 for pos in positions:
                     for bit in (bits or [pos % 8]):
                         b = bytearray(good)

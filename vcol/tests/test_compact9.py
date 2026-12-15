@@ -68,12 +68,12 @@ class CompactTests(unittest.TestCase):
         with vt.Table(self.path) as t2:
             self.same(t2)
 
-    def test_clustered_files_are_refused_and_untouched(self):
+    def test_clustered_files_keep_their_key(self):
         vt.write_table(self.d, self.path, cluster_by="x")
-        before = open(self.path, "rb").read()
-        with self.assertRaises(vcol.LayoutError):
-            vcol.compact(self.path)
-        self.assertEqual(open(self.path, "rb").read(), before)
+        vcol.compact(self.path)
+        with vt.Table(self.path) as t:
+            self.assertEqual(t.cluster_key, "x")
+            t.verify()
         self.assertEqual(os.listdir(self.dir.name), ["c.vcol"])
 
     def test_cli(self):
