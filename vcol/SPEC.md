@@ -48,9 +48,10 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 | 74 | 1 | reserved (0) |
 | 75 | 4 | column table size `csz` |
 | 79 | 4 | partition table size `psz` |
-| 83 | 4 | transform table size (0 in this version) |
+| 83 | 4 | transform table size `xsz` (0 unless the file has virtual columns, section 14; footer version 2 only) |
 | 87 | 4+csz+4 | `CTAB`, column table, `ctab` |
 | .. | 4+psz+4 | `PTAB`, partition table, `ptab` |
+| .. | 4+xsz+4 | `XTAB`, transform table, `xtab` (only when `xsz` > 0) |
 | .. | 32 | SHA-256 of the master table |
 | .. | .. | zero padding up to `hdr_len` |
 
@@ -187,7 +188,7 @@ These were designed in the earlier layout notes. Their fields are fixed (rejecte
 | Exact match counts | master `hist_off` is 0 | **done for dictionary columns**: optional record kind 8 (counts per value). Numeric histograms for columns without a dictionary are not built; `hist_off` stays 0 |
 | Range predicates | | **done** in the readers and engine (section 8), not a format feature |
 | Clustering key | | **done**: optional record kind 9; append and compact keep the clustering |
-| Transform table and virtual or hidden sub-columns | header transform table size is 0 | not built: needs a definition of what a transform is (derived columns evaluated at read: date parts, case folding, ...) and a writer that chooses them |
+| Transform table and virtual columns | header transform table size `xsz` | **done** (section 14): six transforms (year, month, day, hour, weekday of a datetime column; bucket of an integer column) computed at read time; the writer takes the definitions from the caller. Case folding and other string transforms, and hidden sub-columns, are not defined |
 | Multi-level chunking (upper levels) | partition `levels` must be 1 | **done as an optional record** (kind 10, section 6): zone maps of groups of 64 blocks. The partition table's `levels` field stays 1: no new block level is stored, only a second level of bounds over the existing blocks |
 | Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 | not built: would make an AND of several equalities one id compare; needs a writer decision on which columns to merge |
 | Decimal dtype, 16-bit floats | dtype codes stop at f8 (10) | **done** in revision 2 (section 14): dtype 11 f2, dtype 12 decimal64. 2-byte dtype codes are not needed (12 types) |
@@ -205,4 +206,17 @@ A file whose footer version is 2 may use the features below; a footer version 1 
 - **dtype 11, f2**: IEEE 754 binary16, two bytes, little endian. It is a float type like f4 and f8: zone maps hold doubles, `-0.0` and NaN keep a column out of a dictionary, a dictionary of f2 holds neither NaN nor `-0.0`, equality compares values (`+0` equals `-0`; NaN equals nothing), and a query value that is not exactly a binary16 number (0.1) matches nothing. The master table and partition table record f2 as dtype 11 with item width 2.
 - **dtype 12, decimal64**: a signed 64-bit integer holding value times 10^scale, with the scale (0 to 18) in the **flags byte of the column entry**. The master and partition tables record the column as dtype 4 (i8) with item width 8, so every encoding, zone map, dictionary and block filter works as for i8 and orders values the way the decimals compare. Validity (nulls) works as for any column. A reader returns exact decimals (`decimal.Decimal` in Python, `decimal128(38, scale)` in Arrow); a predicate value with more decimal places than the column has matches nothing, and a range bound rounds inward. The writer picks the largest number of places any value needs and refuses a value that does not fit eight bytes or needs more than 18 places. Datasets (section 12) hold decimal columns: every segment of a dataset uses the same number of places (the writer takes it from the first segment), the engine parses a condition value exactly (the text of a `decimal.Decimal`, an integer, or a float's shortest text), and returns `decimal.Decimal` values. A table written in several chunks (a stream) needs one number of places for the whole column, so the writer makes one pass over the source to find the largest before the first chunk is written.
 
-Conformance vector: `conformance/revision2.vcol`.
+- **Transform table: virtual columns.** A virtual column has a name, is not stored and is computed when read from one stored column. `xsz` (header offset 83) is the size of the table; it must be 0 in a footer version 1 file. When `xsz` > 0 the header holds `XTAB`, the entries, `xtab` between the partition table and the master SHA-256. Each entry is: name length (`nlw` bytes, the width the column table uses), op (1 byte), source name length (`nlw` bytes), step (int64), name, source name (UTF-8, no NUL byte, no terminator). Entries follow each other and fill the table exactly. The name must not equal a stored column's name or an earlier entry's, and the source must be a stored column: a datetime column for ops 1 to 5, a plain integer column (any integer type except u8) for op 6. The step is 0 for ops 1 to 5 and at least 1 for op 6. A reader that finds anything else rejects the file.
+
+  | op | name | value (of a datetime column in unit U, or an integer) | type |
+  |---|---|---|---|
+  | 1 | year | calendar year in the proleptic Gregorian calendar (unit Y: 1970 + tick) | int32 |
+  | 2 | month | 1 to 12 | int8 |
+  | 3 | day | day of the month, 1 to 31 | int8 |
+  | 4 | hour | 0 to 23 (0 for units coarser than hours) | int8 |
+  | 5 | weekday | Monday = 0 to Sunday = 6 (1970-01-01 is a Thursday) | int8 |
+  | 6 | bucket | floor(value / step), rounding towards negative infinity | int64 |
+
+  A datetime value gives a null for ops 1 to 5 when it is NaT (the smallest int64), or when it is more than 2^31 years, 2^35 months, 2^37 weeks, 2^40 days, 2^40 x 24 hours, 2^40 x 1440 minutes or 2^40 x 86400 seconds from the epoch, or (op 1) when its year does not fit int32; so does a null source. A bucket has no nulls of its own. Weeks (unit W) start at the epoch, so a tick of W is 7 days. A reader exposes virtual columns next to the stored ones; they cannot be written to, and a rewrite (append, compact) keeps the table. A condition on a year or a bucket is a condition on its source column (year 2023 is the range from 2023-01-01 up to but excluding 2024-01-01 in the unit of the column; bucket b is the range b x step up to but excluding (b + 1) x step), so zone maps and block filters prune it; a condition on another transform is checked on the computed values of the rows the other conditions leave.
+
+Conformance vectors: `conformance/revision2.vcol`, `conformance/virtual.vcol` (the expected virtual values are in `virtual.json` under `$virtual`).

@@ -51,6 +51,39 @@ def comp(level):
 _D = zs.ZstdDecompressor()
 
 
+def virtual_values(op, step, ticks, unit):
+    """The reference computation of the virtual columns (SPEC section 14): -> (values, invalid mask or None). ops 1 year, 2 month, 3 day, 4 hour, 5 weekday
+    (Monday = 0) of datetime ticks (int64 in `unit`, NaT = INT64_MIN is invalid); 6 floor(value / step) of integers."""
+    if op == 6:
+        return ticks // np.int64(step), None
+    bad = ticks == np.iinfo(np.int64).min
+    lim = (1 << 31, 1 << 35, 1 << 37, 1 << 40, (1 << 40) * 24, (1 << 40) * 1440, (1 << 40) * 86400, 0, 0, 0)[unit]
+    if lim:
+        bad = bad | (np.abs(np.where(bad, 0, ticks)) > lim)
+    t = np.where(bad, 0, ticks)
+    if unit >= 3:                                         # whole days by integer division: numpy's unit conversion overflows near the ends of the int64 range
+        per_day = (1, 24, 1440, 86400, 86400000, 86400000000, 86400000000000)[unit - 3]
+        di = t // np.int64(per_day)
+        hour = (t - di * np.int64(per_day)) // np.int64(per_day // 24 if per_day > 1 else 1) if per_day > 1 else np.zeros_like(t)
+        days = di.astype("M8[D]")
+    else:
+        days = t.astype(f"M8[{'YMW'[unit]}]").astype("M8[D]")
+        hour = np.zeros_like(t)
+    if op == 1:
+        yr = days.astype("M8[Y]").astype(np.int64) + 1970
+        bad = bad | (yr > np.iinfo(np.int32).max) | (yr < np.iinfo(np.int32).min)
+        out = np.where(bad, 0, yr).astype(np.int32)
+    elif op == 2:
+        out = (days.astype("M8[M]").astype(np.int64) % 12 + 1).astype(np.int8)
+    elif op == 3:
+        out = ((days - days.astype("M8[M]")).astype(np.int64) + 1).astype(np.int8)
+    elif op == 4:
+        out = hour.astype(np.int8)
+    else:
+        out = ((days.astype(np.int64) + 3) % 7).astype(np.int8)
+    return out, (bad if bad.any() else None)
+
+
 class Range:
     """A condition `lo <= column <= hi` for `where` / `fetch`: Range(lo=5, hi=9), Range(lo=3) (at least 3), Range(hi=0, hi_open=True) (below 0).
     lo_open / hi_open exclude the bound. Works on numbers, dates (np.datetime64, datetime, ISO strings), scaled decimals, bools and text (bytewise order of the UTF-8
@@ -458,7 +491,7 @@ class Reader:
             raise LayoutError("empty table")
         col_flag, part_flag = mm[72], mm[73]
         csz, psz, xsz = struct.unpack_from("<III", mm, 75)
-        if (col_flag & 3) != 1 or col_flag >> 4 or part_flag > 3 or mm[74] != 0 or xsz != 0:
+        if (col_flag & 3) != 1 or col_flag >> 4 or part_flag > 3 or mm[74] != 0 or (xsz != 0 and fver != 2):
             raise LayoutError("bad header flags")
         q = 87
         if bytes(mm[q:q + 4]) != b"CTAB" or bytes(mm[q + 4 + csz:q + 8 + csz]) != b"ctab":
@@ -469,11 +502,18 @@ class Reader:
             raise LayoutError("bad partition table markers")
         parttab = bytes(mm[q2 + 4:q2 + 4 + psz])
         qm = q2 + 8 + psz
+        xtab = b""
+        if xsz:                                          # transform table: virtual columns (revision 2)
+            if bytes(mm[qm:qm + 4]) != b"XTAB" or bytes(mm[qm + 4 + xsz:qm + 8 + xsz]) != b"xtab":
+                raise LayoutError("bad transform table markers")
+            xtab = bytes(mm[qm + 4:qm + 4 + xsz])
+            qm += 8 + xsz
         if hashlib.sha256(master).digest() != bytes(mm[qm:qm + 32]):
             raise LayoutError("master lookup checksum mismatch")
         if any(self.mv[qm + 32:hlen]):
             raise LayoutError("non-zero header padding")
         nlw, cw = 1 << ((col_flag >> 2) & 3), 1 << (part_flag & 3)
+        self._xtab, self._nlw = xtab, nlw
         self.names, self.idx, off, dts, dec = [], {}, 0, [], {}
         for i in range(ncols):
             ln = int.from_bytes(coltab[off:off + nlw], "little")
@@ -524,6 +564,7 @@ class Reader:
                 e["kind"], e["param"] = K_DECIMAL, sc
             else:
                 raise LayoutError("bad decimal column")
+        self.transforms = self._parse_transforms()
         tab_end = ext_off or len(master)
         self.parts, off, poff = [], 16, 0
         any_long, first_aoff, amax = False, 0, 0
@@ -636,6 +677,29 @@ class Reader:
             raise LayoutError("partition table size mismatch")
         if (first_aoff != off or amax != tab_end) if any_long else off != tab_end:
             raise LayoutError("master has unexplained bytes")
+
+    def _parse_transforms(self):
+        """[(name, op, source column, param)]: virtual columns. op 1 year, 2 month, 3 day, 4 hour, 5 weekday of a datetime column; 6 bucket of an integer column."""
+        x, nlw, o, out, names = self._xtab, self._nlw, 0, [], set(self.names)
+        while o < len(x):
+            if o + 2 * nlw + 9 > len(x):
+                raise LayoutError("transform table overruns its size")
+            ln = int.from_bytes(x[o:o + nlw], "little")
+            op = x[o + nlw]
+            sl = int.from_bytes(x[o + nlw + 1:o + 2 * nlw + 1], "little")
+            pm = struct.unpack_from("<q", x, o + 2 * nlw + 1)[0]
+            o += 2 * nlw + 9
+            if ln == 0 or sl == 0 or o + ln + sl > len(x) or not 1 <= op <= 6 or (pm < 1 if op == 6 else pm != 0):
+                raise LayoutError("bad virtual column entry")
+            name, src = x[o:o + ln].decode(), x[o + ln:o + ln + sl].decode()
+            o += ln + sl
+            if "\0" in name or name in names:
+                raise LayoutError("bad or duplicate virtual column name")
+            if src not in self.idx or src[0] == "\0":
+                raise LayoutError("a virtual column reads a column that does not exist")
+            names.add(name)
+            out.append((name, op, src, pm))
+        return out
 
     def blob(self, rec):
         """Extension blob of one record: CRC-checked, decompressed when it was stored compressed."""

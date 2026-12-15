@@ -12,7 +12,7 @@ sys.path.insert(0, ROOT + "/conformance")
 import make_vectors  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
-NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted", "revision2"]
+NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted", "revision2", "virtual"]
 
 
 def as_list(a):
@@ -23,12 +23,16 @@ class Conformance(unittest.TestCase):
     def test_vectors_decode_to_expected_values(self):
         for name in NAMES:
             exp = json.load(open(f"{ROOT}/conformance/{name}.json"))
+            virt = exp.pop("$virtual", {})
             with vt.Table(f"{ROOT}/conformance/{name}.vcol") as t:
                 t.verify()
                 self.assertEqual(sorted(t.names), sorted(exp), name)
                 for k, v in exp.items():
                     got = as_list(t.column(k))
                     self.assertEqual(got, v, (name, k))
+                self.assertEqual([x[0] for x in t.transforms], list(virt))
+                for k, v in virt.items():
+                    self.assertEqual(as_list(t.column(k)), v, (name, k))
 
     def test_committed_vectors_match_the_generator(self):
         with tempfile.TemporaryDirectory() as d:

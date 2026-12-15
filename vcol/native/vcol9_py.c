@@ -401,6 +401,31 @@ static int cluster_index(PyObject *columns, PyObject *cluster_by, int *idx) {
     return (fail("cluster_by column %R not found", cluster_by), -1);
 }
 
+/* transforms: [(name, op, source column name, param)] -> V9WXform array (the strings point into the list's objects: keep the list alive) */
+static int parse_xforms(PyObject *list, V9WXform **out, uint32_t *n) {
+    *out = NULL; *n = 0;
+    if (!list || list == Py_None) return 0;
+    PyObject *seq = PySequence_Fast(list, "transforms");
+    if (!seq) return -1;
+    Py_ssize_t m = PySequence_Fast_GET_SIZE(seq);
+    V9WXform *x = calloc((size_t)m + 1, sizeof *x);
+    if (!x) { Py_DECREF(seq); PyErr_NoMemory(); return -1; }
+    for (Py_ssize_t i = 0; i < m; i++) {
+        PyObject *t = PySequence_Fast_GET_ITEM(seq, i), *nm, *src;
+        int op; long long pm;
+        if (!PyTuple_Check(t) || PyTuple_GET_SIZE(t) != 4 || !PyArg_ParseTuple(t, "OiOL", &nm, &op, &src, &pm) || !PyUnicode_Check(nm) || !PyUnicode_Check(src)) {
+            free(x); Py_DECREF(seq); PyErr_Clear(); fail("a transform is (name, op, source column, param)"); return -1;
+        }
+        Py_ssize_t a, b;
+        x[i].name = PyUnicode_AsUTF8AndSize(nm, &a); x[i].src = PyUnicode_AsUTF8AndSize(src, &b);
+        if (!x[i].name || !x[i].src) { free(x); Py_DECREF(seq); return -1; }
+        x[i].name_len = (uint32_t)a; x[i].src_len = (uint32_t)b; x[i].op = op; x[i].param = pm;
+    }
+    Py_DECREF(seq);                                          /* the tuples (and their strings) stay alive through the caller's list */
+    *out = x; *n = (uint32_t)m;
+    return 0;
+}
+
 static V9TOpts make_opts(int level, int store_level, int allow, unsigned threads, int scale_level, int raw_text, int decide_level, int cluster) {
     V9TOpts o;
     memset(&o, 0, sizeof o);
@@ -409,13 +434,92 @@ static V9TOpts make_opts(int level, int store_level, int allow, unsigned threads
     return o;
 }
 
+/* ------------------------------------------------------------------ virtual columns */
+static inline int64_t floordiv64(int64_t a, int64_t b) { int64_t q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
+/* days since 1970-01-01 -> civil date (proleptic Gregorian, H. Hinnant) */
+static void civil_from_days(int64_t z, int64_t *y, int *m, int *d) {
+    z += 719468;
+    int64_t era = floordiv64(z, 146097);
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yy = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = yy + (*m <= 2);
+}
+/* a tick farther than this from the epoch (about 3 billion years) is invalid, for every transform; 0: no limit needed */
+static const int64_t XF_LIMIT[10] = {1LL << 31, 1LL << 35, 1LL << 37, 1LL << 40, (1LL << 40) * 24, (1LL << 40) * 1440, (1LL << 40) * 86400, 0, 0, 0};
+static const int64_t TICKS_PER_DAY[10] = {0, 0, 7, 1, 24, 1440, 86400, 86400000LL, 86400000000LL, 86400000000000LL};     /* units Y M W D h m s ms us ns; W is 7 days per tick */
+
+/* transform(op, param, int64 array, unit) -> (result array, invalid mask or None): the virtual columns of format revision 2. ops: 1 year, 2 month, 3 day,
+ * 4 hour, 5 weekday (Monday = 0) of datetime ticks in `unit` (NaT = INT64_MIN is invalid); 6 floor(value / param) of integers. */
+static PyObject *xform_compute(PyObject *self, PyObject *args) {
+    (void)self;
+    int op, unit;
+    long long param;
+    PyObject *arr;
+    if (!PyArg_ParseTuple(args, "iLOi", &op, &param, &arr, &unit)) return NULL;
+    PyArrayObject *a = (PyArrayObject *)PyArray_FROM_OTF(arr, NPY_INT64, NPY_ARRAY_IN_ARRAY);
+    if (!a) return NULL;
+    if (op < 1 || op > 6 || unit < 0 || unit > 9 || (op == 6 && param < 1)) { Py_DECREF(a); return fail("bad transform"); }
+    npy_intp n = PyArray_SIZE(a);
+    int rtype = op == 1 ? NPY_INT32 : op == 6 ? NPY_INT64 : NPY_INT8;
+    PyObject *out = PyArray_SimpleNew(1, &n, rtype);
+    PyObject *inv = op == 6 ? NULL : PyArray_SimpleNew(1, &n, NPY_BOOL);
+    if (!out || (op != 6 && !inv)) { Py_DECREF(a); Py_XDECREF(out); Py_XDECREF(inv); return NULL; }
+    const int64_t *s = PyArray_DATA(a);
+    uint8_t *iv = inv ? PyArray_DATA((PyArrayObject *)inv) : NULL;
+    void *o = PyArray_DATA((PyArrayObject *)out);
+    int any = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp i = 0; i < n; i++) {
+        if (op == 6) { ((int64_t *)o)[i] = floordiv64(s[i], param); continue; }
+        int64_t t = s[i];
+        if (t == INT64_MIN || (XF_LIMIT[unit] && (t > XF_LIMIT[unit] || t < -XF_LIMIT[unit]))) { iv[i] = 1; any = 1; if (op == 1) ((int32_t *)o)[i] = 0; else ((int8_t *)o)[i] = 0; continue; }
+        iv[i] = 0;
+        int64_t days, y = 0;
+        int m = 1, d = 1, hour = 0;
+        if (unit == 0) { y = 1970 + t; days = 0; }
+        else if (unit == 1) { y = 1970 + floordiv64(t, 12); m = (int)(t - floordiv64(t, 12) * 12) + 1; days = 0; }
+        else if (unit == 2) days = t * 7;
+        else if (unit == 3) days = t;
+        else { int64_t pd = TICKS_PER_DAY[unit]; days = floordiv64(t, pd); hour = (int)((t - days * pd) / (pd / 24)); }
+        if (unit >= 2) civil_from_days(days, &y, &m, &d);
+        if (unit < 2) {                                         /* a year or month tick starts on the first day */
+            int64_t yy = y; int mm = m;
+            int64_t yb = yy - (mm <= 2), era = floordiv64(yb, 400), yoe = yb - era * 400;
+            int64_t doy = (153 * (mm + (mm > 2 ? -3 : 9)) + 2) / 5;
+            int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            days = era * 146097 + doe - 719468;
+        }
+        if (op == 1 && (y > INT32_MAX || y < INT32_MIN)) { iv[i] = 1; any = 1; ((int32_t *)o)[i] = 0; continue; }
+        switch (op) {
+        case 1: ((int32_t *)o)[i] = (int32_t)y; break;
+        case 2: ((int8_t *)o)[i] = (int8_t)m; break;
+        case 3: ((int8_t *)o)[i] = (int8_t)d; break;
+        case 4: ((int8_t *)o)[i] = (int8_t)hour; break;
+        default: ((int8_t *)o)[i] = (int8_t)(((days % 7) + 7 + 3) % 7); break;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    Py_DECREF(a);
+    if (!inv) return Py_BuildValue("(NO)", out, Py_None);
+    if (!any) { Py_DECREF(inv); return Py_BuildValue("(NO)", out, Py_None); }
+    return Py_BuildValue("(NN)", out, inv);
+}
+
 /* explicit signature handling (PyArg_ParseTuple with FSConverter needs the object kept alive) */
 static PyObject *write_columns_impl(PyObject *self, PyObject *args) {
     (void)self;
-    PyObject *pathobj, *columns, *cluster_by = Py_None;
+    PyObject *pathobj, *columns, *cluster_by = Py_None, *transforms = Py_None;
     int level, store_level, allow, scale_level = 14, raw_text = 0, decide_level = -1;
     unsigned threads = 0;
-    if (!PyArg_ParseTuple(args, "OOiii|IipOi", &pathobj, &columns, &level, &store_level, &allow, &threads, &scale_level, &raw_text, &cluster_by, &decide_level)) return NULL;
+    if (!PyArg_ParseTuple(args, "OOiii|IipOiO", &pathobj, &columns, &level, &store_level, &allow, &threads, &scale_level, &raw_text, &cluster_by, &decide_level, &transforms)) return NULL;
+    V9WXform *xf = NULL;
+    uint32_t nxf = 0;
+    if (parse_xforms(transforms, &xf, &nxf)) return NULL;
     PyObject *pb = PyOS_FSPath(pathobj);
     if (!pb) return NULL;
     PyObject *enc = PyUnicode_EncodeFSDefault(pb);
@@ -425,12 +529,13 @@ static PyObject *write_columns_impl(PyObject *self, PyObject *args) {
     uint32_t nc = 0;
     uint64_t rows = 0;
     int cc;
-    if (cols_from_dict(columns, &cols, &nc, &rows) || cluster_index(columns, cluster_by, &cc)) { Py_DECREF(enc); if (cols) cols_free(cols, nc); return NULL; }
-    if (!rows) { cols_free(cols, nc); Py_DECREF(enc); return fail("empty table"); }
+    if (cols_from_dict(columns, &cols, &nc, &rows) || cluster_index(columns, cluster_by, &cc)) { Py_DECREF(enc); free(xf); if (cols) cols_free(cols, nc); return NULL; }
+    if (!rows) { cols_free(cols, nc); Py_DECREF(enc); free(xf); return fail("empty table"); }
     V9TCol *tc = malloc(nc * sizeof *tc);
-    if (!tc) { cols_free(cols, nc); Py_DECREF(enc); return PyErr_NoMemory(); }
+    if (!tc) { cols_free(cols, nc); Py_DECREF(enc); free(xf); return PyErr_NoMemory(); }
     for (uint32_t i = 0; i < nc; i++) tc[i] = cols[i].c;
     V9TOpts o = make_opts(level, store_level, allow, threads, scale_level, raw_text, decide_level, cc);
+    o.w.xf = xf; o.w.nxf = nxf;
     char err[400] = {0};
     uint64_t size = 0;
     int rc;
@@ -439,6 +544,7 @@ static PyObject *write_columns_impl(PyObject *self, PyObject *args) {
     rc = v9t_write(cpath, tc, nc, rows, &o, &size, err, sizeof err);
     Py_END_ALLOW_THREADS
     free(tc);
+    free(xf);
     cols_free(cols, nc);
     Py_DECREF(enc);
     if (rc) return fail("%s", err);
@@ -454,14 +560,15 @@ typedef struct {
     PyObject *cluster_by;
     uint64_t rows;
     PyObject *names;
+    V9WXform *xf; PyObject *xfkeep;      /* virtual columns of the table being written */
 } SpillObj;
 
 static int spill_init(SpillObj *self, PyObject *args, PyObject *kw) {
     (void)kw;
-    PyObject *pathobj, *cluster_by = Py_None;
+    PyObject *pathobj, *cluster_by = Py_None, *transforms = Py_None;
     int level, store_level, allow, scale_level = 14, raw_text = 0, decide_level = -1;
     unsigned threads = 0;
-    if (!PyArg_ParseTuple(args, "Oiii|IipiO", &pathobj, &level, &store_level, &allow, &threads, &scale_level, &raw_text, &decide_level, &cluster_by)) return -1;
+    if (!PyArg_ParseTuple(args, "Oiii|IipiOO", &pathobj, &level, &store_level, &allow, &threads, &scale_level, &raw_text, &decide_level, &cluster_by, &transforms)) return -1;
     PyObject *pb = PyOS_FSPath(pathobj);
     PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
     Py_XDECREF(pb);
@@ -470,6 +577,9 @@ static int spill_init(SpillObj *self, PyObject *args, PyObject *kw) {
     Py_DECREF(enc);
     if (!self->path) { PyErr_NoMemory(); return -1; }
     self->opt = make_opts(level, store_level, allow, threads, scale_level, raw_text, decide_level, -1);
+    if (parse_xforms(transforms, &self->xf, &self->opt.w.nxf)) return -1;
+    self->opt.w.xf = self->xf;
+    if (transforms != Py_None) { Py_INCREF(transforms); self->xfkeep = transforms; }
     Py_INCREF(cluster_by);
     self->cluster_by = cluster_by;
     return 0;
@@ -478,6 +588,8 @@ static int spill_init(SpillObj *self, PyObject *args, PyObject *kw) {
 static void spill_dealloc(SpillObj *self) {
     if (self->s) v9s_abort(self->s);
     free(self->path);
+    free(self->xf);
+    Py_XDECREF(self->xfkeep);
     Py_XDECREF(self->cluster_by);
     Py_XDECREF(self->names);
     Py_TYPE(self)->tp_free((PyObject *)self);
@@ -1967,6 +2079,23 @@ done:
     return res;
 }
 
+static PyObject *file_transforms(FileObj *self, PyObject *unused) {
+    (void)unused;
+    if (file_open(self)) return NULL;
+    uint32_t n = v9_nxform(self->f);
+    PyObject *l = PyList_New(n);
+    for (uint32_t k = 0; l && k < n; k++) {
+        const uint8_t *nm; uint32_t nl, sc; int op; int64_t pm;
+        v9_xform(self->f, k, &nm, &nl, &op, &sc, &pm);
+        uint32_t sl;
+        const char *sn = v9_col_name(self->f, sc, &sl);
+        PyObject *t = Py_BuildValue("(s#is#L)", (const char *)nm, (Py_ssize_t)nl, op, sn, (Py_ssize_t)sl, (long long)pm);
+        if (!t) { Py_DECREF(l); return NULL; }
+        PyList_SET_ITEM(l, k, t);
+    }
+    return l;
+}
+
 static PyObject *file_cluster_key(FileObj *self, PyObject *unused) {
     (void)unused;
     if (file_open(self)) return NULL;
@@ -2077,6 +2206,7 @@ static PyMethodDef file_methods[] = {
     {"take", (PyCFunction)file_take, METH_VARARGS | METH_KEYWORDS, "take(name, original rows, text='object')"},
     {"fetch", (PyCFunction)file_fetch, METH_O, "fetch({column: value}) -> original rows"},
     {"cluster_key", (PyCFunction)file_cluster_key, METH_NOARGS, "name of the clustering column or None"},
+    {"transforms", (PyCFunction)file_transforms, METH_NOARGS, "[(name, op, source column, param)]: the virtual columns"},
     {"count", (PyCFunction)file_count, METH_O, "count({column: value}) -> (rows, answered from the stored value counts)"},
     {"text_find", (PyCFunction)file_text_find, METH_VARARGS, "text_find(index, bytes)"},
     {"strings", (PyCFunction)file_strings, METH_O, "(offsets, body, count) of a text column"},
@@ -2093,6 +2223,7 @@ static PyTypeObject FileType = {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "vcol._
 
 /* ------------------------------------------------------------------ module */
 static PyMethodDef module_methods[] = {
+    {"transform", xform_compute, METH_VARARGS, "transform(op, param, int64 array, unit) -> (values, invalid mask or None): virtual columns (SPEC section 14)"},
     {"write_columns", write_columns_impl, METH_VARARGS,
      "write_columns(path, columns, level, store_level, allow, threads=0, scale_level=14, raw_text=False, cluster_by=None, decide_level=-1) -> dict"},
     {NULL, NULL, 0, NULL}};

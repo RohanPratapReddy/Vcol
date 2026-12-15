@@ -58,6 +58,29 @@ def _revision2(r, n=4000):
     return {"half": h, "money": np.array(money, dtype=object), "fine": np.array(fine, dtype=object), "n": np.arange(n, dtype="i4")}
 
 
+def _virtual(r, n=3000):
+    """A transform table (SPEC section 14): date parts of a datetime column (with a NaT) and a bucket of an integer column. The expected values of the virtual columns are
+    computed here with numpy, independently of the library, and written under \"$virtual\" in the JSON."""
+    ts = np.datetime64("1969-12-30T23:59:58", "s") + np.sort(r.integers(0, 3 * 366 * 86400, n)).astype("timedelta64[s]")
+    ts[11] = np.datetime64("NaT")
+    ids = np.arange(n, dtype="i8") * 37 - 9000
+    return {"ts": ts, "id": ids}
+
+
+VIRTUAL = {"year": ("year", "ts"), "month": ("month", "ts"), "day": ("day", "ts"), "hour": ("hour", "ts"), "weekday": ("weekday", "ts"), "bucket": ("bucket", "id", 1000)}
+
+
+def virtual_expected(cols):
+    ts, ids = cols["ts"], cols["id"]
+    bad = np.isnat(ts)
+    d = ts.astype("M8[D]")
+    out = {"year": ts.astype("M8[Y]").astype(np.int64) + 1970, "month": ts.astype("M8[M]").astype(np.int64) % 12 + 1,
+           "day": (d - ts.astype("M8[M]")).astype(np.int64) + 1, "hour": (ts.astype("M8[h]") - d).astype(np.int64), "weekday": (d.astype(np.int64) + 3) % 7}
+    res = {k: [None if bad[i] else int(v[i]) for i in range(len(v))] for k, v in out.items()}
+    res["bucket"] = (ids // 1000).tolist()
+    return res
+
+
 def vectors():
     r = np.random.default_rng(2024)
     n = 3000
@@ -75,12 +98,16 @@ def vectors():
         "filters": (_local(r), {}),
         "sorted": (_sorted(r), {}),
         "revision2": (_revision2(r), {}),
+        "virtual": (_virtual(r), {"virtual": VIRTUAL}),
     }
 
 
 if __name__ == "__main__":
     for name, (cols, kw) in vectors().items():
         vt.write_table(cols, f"{HERE}/{name}.vcol", **kw)
+        exp = {k: jsonable(v) for k, v in cols.items()}
+        if "virtual" in kw:
+            exp["$virtual"] = virtual_expected(cols)
         with open(f"{HERE}/{name}.json", "w") as f:
-            json.dump({k: jsonable(v) for k, v in cols.items()}, f)
+            json.dump(exp, f)
         print(name, os.path.getsize(f"{HERE}/{name}.vcol"), "bytes")

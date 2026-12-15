@@ -9,6 +9,7 @@ VCL9 table layer: logical columns on top of the numeric core in core.py.
   row order   optional clustering by one column; hidden u4 "\\x00perm"      -> every result is in original row numbers
 """
 
+import math
 import os
 
 import numpy as np
@@ -100,11 +101,35 @@ def _decimals(data, scale, valid=None):
     return out
 
 
+VIRTUAL_OPS = {"year": 1, "month": 2, "day": 3, "hour": 4, "weekday": 5, "bucket": 6}
+
+
+def _xforms(virtual):
+    """{name: ("year" | "month" | "day" | "hour" | "weekday", source)} or {name: ("bucket", source, step)} -> [(name, op code, source, param)] for the writer.
+    A list of such tuples (as Table.transforms returns it) passes through."""
+    if not virtual:
+        return None
+    out = []
+    items = virtual.items() if isinstance(virtual, dict) else [(x[0], x[1:]) for x in virtual]
+    for name, spec in items:
+        op, src = spec[0], spec[1]
+        op = VIRTUAL_OPS.get(op) if isinstance(op, str) else op
+        if op not in VIRTUAL_OPS.values() or not isinstance(src, str) or not isinstance(name, str):
+            raise ValueError(f"bad virtual column {name!r}: use (\"year\" | \"month\" | \"day\" | \"hour\" | \"weekday\", source) or (\"bucket\", source, step)")
+        if isinstance(spec[0], str) and len(spec) > 2 and spec[0] != "bucket":
+            raise ValueError(f"bad virtual column {name!r}: only a bucket has a step")
+        out.append((name, op, src, int(spec[2]) if len(spec) > 2 else 0))
+    return out
+
+
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
-                threads=None, raw_text=False):
+                threads=None, raw_text=False, virtual=None):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict. Everything happens in C (see stream.py).
     cluster_by: sort rows by this column and store the permutation (results stay in original row numbers).
-    raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading."""
+    raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading.
+    virtual: computed columns recorded in the file (format revision 2), evaluated when read and never stored: {"year": ("year", "ts"), "day": ("bucket", "id", 1000)}.
+    A datetime column gives "year", "month", "day", "hour", "weekday" (Monday = 0); an integer column gives "bucket" (floor(value / step)). Conditions on "year" and
+    "bucket" become ranges on the source column, so blocks are skipped by the zone maps as for any stored column."""
     from . import fast, stream as vs
     if not fast.writer_available():
         raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
@@ -112,7 +137,7 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
-    return vs._write_c(None, path, lvl, store, allow, zero, threads, raw_text or zero, columns=cols, cluster_by=cluster_by)
+    return vs._write_c(None, path, lvl, store, allow, zero, threads, raw_text or zero, columns=cols, cluster_by=cluster_by, transforms=_xforms(virtual))
 
 
 APPEND_BATCH = 1 << 18
@@ -177,7 +202,7 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
                 added["n"] += len(ch[names[0]])
                 yield ch
         try:
-            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text)
+            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text, transforms=_xforms(t.transforms))
         except BaseException:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -205,7 +230,7 @@ def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile,
             cols[n] = np.ma.concatenate([np.ma.asarray(x) for x in ps])
         else:
             cols[n] = np.concatenate([np.asarray(x) for x in ps]) if len(ps) > 1 else ps[0]
-    write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text)
+    write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text, virtual=t.transforms)
     return before, added
 
 
@@ -292,6 +317,16 @@ class Table:
         self.names = [x for x in r.names if x[0] != "\x00"]
         self.perm_col = None
         self._strs, self._text, self._perm, self._inv = {}, {}, None, None
+        self.transforms = [tuple(x) for x in getattr(r, "transforms", ())]          # virtual columns (format revision 2): (name, op, source column, step)
+        self.virtual = {}
+        for name, op, src, pm in self.transforms:
+            sk = r.ext.get(r.idx[src], {}).get("kind", K_PLAIN)
+            if op == VIRTUAL_OPS["bucket"]:
+                if sk != K_PLAIN or r.parts[r.idx[src]].dtype.kind not in "iu" or r.parts[r.idx[src]].dtype == np.dtype("u8"):
+                    raise LayoutError("a virtual column reads a column of the wrong kind")
+            elif sk != K_DATETIME:
+                raise LayoutError("a virtual column reads a column of the wrong kind")
+            self.virtual[name] = (op, src, pm)
         for ci, e in r.ext.items():
             k = e["kind"]
             if k not in (K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM, K_PLAIN, core.K_DECIMAL):
@@ -460,6 +495,8 @@ class Table:
 
     def column(self, name):
         self._wait()
+        if name in self.virtual:
+            return self._virtual_values(name, self.column(self.virtual[name][1]))
         if getattr(self.r, "native", False):
             self._rec(name)
             return self.r.f.column(name)
@@ -523,6 +560,11 @@ class Table:
         Text columns come back as object arrays of Python strings (see to_arrow for a form that creates no Python objects)."""
         self._wait()
         names = list(names or self.names)
+        if any(n in self.virtual for n in names):
+            stored = [n for n in names if n not in self.virtual]
+            need = stored + [self.virtual[n][1] for n in names if n in self.virtual and self.virtual[n][1] not in stored]
+            got = self.read_all(need, threads)
+            return {n: (self._virtual_values(n, got[self.virtual[n][1]]) if n in self.virtual else got[n]) for n in names}
         if getattr(self.r, "native", False):
             for n in names:
                 self._rec(n)
@@ -553,6 +595,10 @@ class Table:
         if text not in ("dictionary", "string"):
             raise ValueError('text must be "dictionary" or "string"')
         names = list(names or self.names)
+        if any(n in self.virtual for n in names):         # virtual columns (revision 2) are computed from their source columns
+            stored = [n for n in names if n not in self.virtual]
+            base = self.to_arrow(stored, text, threads) if stored else None
+            return pa.table({n: (vc._arrow_array(self.column(n), pa) if n in self.virtual else base[n]) for n in names})
         decs = [n for n in names if self._rec(n)[1]["kind"] == core.K_DECIMAL]
         if decs:                                          # decimal64 columns (revision 2) become Arrow decimal128(38, scale)
             rest = [n for n in names if n not in decs]
@@ -638,6 +684,8 @@ class Table:
     def take(self, name, rows):
         """Values at ORIGINAL row numbers."""
         self._wait()
+        if name in self.virtual:
+            return self._virtual_values(name, self.take(self.virtual[name][1], rows))
         i, e = self._rec(name)
         if getattr(self.r, "native", False):
             return self.r.f.take(name, rows, "object")
@@ -646,6 +694,64 @@ class Table:
             raise IndexError("row out of range")
         ph = self._inverse()[rows] if self.perm_col is not None else rows
         return self._decode(i, e, self._phys(name, ph), self._valid(e, ph))
+
+    def _virtual_values(self, name, src):
+        """The virtual column `name` from the values of its source column (datetime64 ticks or integers; nulls stay masked)."""
+        op, _, pm = self.virtual[name]
+        mask = np.ma.getmaskarray(src) if isinstance(src, np.ma.MaskedArray) else None
+        data = np.ma.getdata(src) if mask is not None else np.asarray(src)
+        unit = UNITS.index(np.datetime_data(data.dtype)[0]) if op != 6 else 0
+        ticks = data.view("i8") if op != 6 else data.astype(np.int64)
+        if getattr(self.r, "native", False):
+            from . import fast
+            out, bad = fast.ext().transform(op, pm, ticks, unit)
+        else:
+            out, bad = core.virtual_values(op, pm, ticks, unit)
+        if bad is not None:
+            mask = bad if mask is None else (mask | bad)
+        return out if mask is None else np.ma.masked_array(out, mask=mask)
+
+    def _virtual_preds(self, preds):
+        """Conditions on virtual columns -> (conditions on stored columns, [(virtual name, condition)] to check on the computed values). A year or a bucket
+        becomes a range on its source column (the zone maps and filters work on it); the other transforms are checked on the computed values."""
+        out = {k: v for k, v in preds.items() if k not in self.virtual}
+        scan = []
+        for k, v in preds.items():
+            if k not in self.virtual:
+                continue
+            op, src, pm = self.virtual[k]
+            if op not in (1, 6) or v is None:
+                scan.append((k, v))
+                continue
+            rg = v if isinstance(v, core.Range) else core.Range(lo=v, hi=v)
+            lo = hi = None
+            try:
+                if rg.lo is not None:
+                    lo = math.floor(rg.lo) + 1 if rg.lo_open and float(rg.lo) == math.floor(rg.lo) else math.ceil(rg.lo)
+                if rg.hi is not None:
+                    hi = math.ceil(rg.hi) - 1 if rg.hi_open and float(rg.hi) == math.ceil(rg.hi) else math.floor(rg.hi)
+            except (TypeError, ValueError, OverflowError):
+                scan.append((k, v))
+                continue
+            if not isinstance(v, core.Range) and (lo is None or lo != v):    # a non-integer value equals no year / bucket
+                return None, None
+            if lo is not None and hi is not None and lo > hi:
+                return None, None
+            if op == 1:
+                unit = UNITS[self.r.ext[self.r.idx[src]]["param"]]
+                if (lo is not None and not 0 <= lo <= 9999) or (hi is not None and not -1 <= hi <= 9998):      # outside the four-digit years: check the computed values
+                    scan.append((k, v))
+                    continue
+                a = np.datetime64(f"{lo:04d}", unit) if lo is not None else None
+                b = np.datetime64(f"{hi + 1:04d}", unit) if hi is not None else None
+                sr = core.Range(lo=a, hi=b, hi_open=True) if a is not None and b is not None else core.Range(lo=a) if a is not None else core.Range(hi=b, hi_open=True)
+            else:
+                sr = core.Range(lo=None if lo is None else lo * pm, hi=None if hi is None else (hi + 1) * pm, hi_open=True)
+            if src in out and out[src] != sr:
+                scan.append((k, v))
+            else:
+                out[src] = sr
+        return out, scan
 
     def _translate(self, name, v):
         """-> dict of physical predicates, or None when nothing can match."""
@@ -733,9 +839,35 @@ class Table:
                 out[name] = int(u)
         return out
 
+    def _fetch_virtual(self, preds):
+        stored, scan = self._virtual_preds(preds)
+        if stored is None:
+            return np.empty(0, np.int64)
+        rows = self.fetch(stored) if stored else np.arange(self.nrows, dtype=np.int64)
+        for k, v in scan:
+            if not len(rows):
+                break
+            vals = self.take(k, rows)
+            mask = np.ma.getmaskarray(vals)
+            data = np.ma.getdata(vals)
+            if v is None:
+                keep = mask
+            elif isinstance(v, core.Range):
+                keep = ~mask
+                if v.lo is not None:
+                    keep &= (data > v.lo) if v.lo_open else (data >= v.lo)
+                if v.hi is not None:
+                    keep &= (data < v.hi) if v.hi_open else (data <= v.hi)
+            else:
+                keep = ~mask & (data == v)
+            rows = rows[keep]
+        return rows
+
     def fetch(self, preds):
         """Rows (original numbers, ascending) where every column equals its value; None matches nulls."""
         self._wait()
+        if any(k in self.virtual for k in preds):
+            return self._fetch_virtual(preds)
         if getattr(self.r, "native", False):
             for name in preds:
                 self._rec(name)
@@ -771,6 +903,8 @@ class Table:
         """Number of rows where every column matches (values or vcol.Range). With one condition on a dictionary column the answer comes from the value counts
         the writer stored (no block is read); otherwise the matching rows are found and counted. -> int"""
         self._wait()
+        if any(k in self.virtual for k in preds):
+            return int(len(self._fetch_virtual(preds)))
         if getattr(self.r, "native", False):
             for name in preds:
                 self._rec(name)

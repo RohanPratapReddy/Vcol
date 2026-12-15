@@ -66,14 +66,14 @@ def rechunk(source, rows=CHUNK):
 
 
 # ----------------------------------------------------------------------------- logical columns
-def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False):
+def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False, transforms=None):
     """Writes the VCL9 file `path` from `source` (see module doc) with the C writer. Returns a summary dict."""
     if not fast.writer_available():
         raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
-    return _write_c(source, path, lvl, store, allow, zero, threads, raw_text or zero)
+    return _write_c(source, path, lvl, store, allow, zero, threads, raw_text or zero, transforms=transforms)
 
 
 def _decimal_scales(kept, source):
@@ -95,7 +95,7 @@ def _decimal_scales(kept, source):
     return scales
 
 
-def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=None, cluster_by=None):
+def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=None, cluster_by=None, transforms=None):
     """The C path: everything from the user's arrays to the finished file (text tables, ids, nulls, scaling, clustering, encodings, blocks) happens in C.
     Python only hands the chunks of the source over as buffers. Tables above C_WRITER_LIMIT bytes are spilled to disk by the C writer (v9s_*) and written
     from the mapped spill files, so their size is not limited by memory."""
@@ -103,7 +103,7 @@ def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=N
     lv, st, sc, dl = -1 if zero else lvl, -1 if zero else (core.LEVEL if store is None else store), core.LEVEL if lvl is None else lvl, int(os.environ.get("VCOL_DECIDE_LEVEL", "-1"))
     if columns is not None:
         if sum(getattr(v, "nbytes", 8 * len(v)) for v in columns.values()) <= C_WRITER_LIMIT:
-            return fast.write_columns(path, columns, lv, st, allow_bits, threads or 0, sc, raw_text, cluster_by, dl)
+            return fast.write_columns(path, columns, lv, st, allow_bits, threads or 0, sc, raw_text, cluster_by, dl, transforms)
         source = lambda: iter([columns])
     kept, total, sw = [], 0, None
     try:
@@ -114,7 +114,7 @@ def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=N
                 if total <= C_WRITER_LIMIT:
                     continue
                 dscales = _decimal_scales(kept, source)
-                sw = fast.SpillWriter(path, lv, st, allow_bits, threads or 0, sc, raw_text, dl, cluster_by, dscales)
+                sw = fast.SpillWriter(path, lv, st, allow_bits, threads or 0, sc, raw_text, dl, cluster_by, dscales, transforms)
                 for k in kept:
                     sw.push(k)
                 kept = []
@@ -127,7 +127,7 @@ def _write_c(source, path, lvl, store, allow, zero, threads, raw_text, columns=N
         for ch in kept:
             for k, v in ch.items():
                 pieces.setdefault(k, []).append(v)
-        return fast.write_columns(path, {k: _cat(v) for k, v in pieces.items()}, lv, st, allow_bits, threads or 0, sc, raw_text, cluster_by, dl)
+        return fast.write_columns(path, {k: _cat(v) for k, v in pieces.items()}, lv, st, allow_bits, threads or 0, sc, raw_text, cluster_by, dl, transforms)
     finally:
         if sw is not None:
             sw.abort()

@@ -32,6 +32,9 @@ int v9_col_dtype(const V9File *f, uint32_t i);                          /* 1..10
 int v9_col_itemsize(const V9File *f, uint32_t i);
 int v9_col_kind(const V9File *f, uint32_t i);                           /* V9_* */
 int32_t v9_col_param(const V9File *f, uint32_t i);
+/* Virtual columns (transform table, format revision 2). */
+uint32_t v9_nxform(const V9File *f);
+int v9_xform(const V9File *f, uint32_t k, const uint8_t **name, uint32_t *name_len, int *op, uint32_t *src_col, int64_t *param);
 /* Decimal places of a decimal64 column (dtype code 12, read as i8), or -1 when the column is not one. */
 int v9_col_scale(const V9File *f, uint32_t i);
 uint32_t v9_col_valid(const V9File *f, uint32_t i);                     /* validity column index or V9_NO_COL */

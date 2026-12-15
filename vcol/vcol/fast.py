@@ -124,6 +124,7 @@ class CoreC:
     def __init__(self, path, crc=True):
         self.f = ext().File(os.fspath(path), bool(crc))
         self.nrows = int(self.f.nrows)
+        self.transforms = self.f.transforms()                 # virtual columns (format revision 2): [(name, op, source column, param)]
         self.names, self.idx, self.parts, self.ext = [], {}, [], {}
         for i, (name, dt, kind, param, valid, count, scale) in enumerate(self.f.meta()):
             self.names.append(name)
@@ -196,11 +197,11 @@ def write_physical(path, columns, ext, level, store_level, allow, threads=0, dec
 
 
 # ----------------------------------------------------------------------------- logical write and engine reader: implemented in the C extension (native/vcol9_py.c)
-def write_columns(path, columns, level, store_level, allow, threads=0, scale_level=14, raw_text=False, cluster_by=None, decide_level=-1):
+def write_columns(path, columns, level, store_level, allow, threads=0, scale_level=14, raw_text=False, cluster_by=None, decide_level=-1, transforms=None):
     """Writes a VCL9 file from user columns (dict name -> array / list / masked array / Arrow array) with the C writer. level < 0: profile "zero".
     Returns {"file", "rows", "columns"}. Parsing the Python objects and the whole write happen in the extension."""
     columns = _decimals(columns)
-    return ext().write_columns(os.fspath(path), columns, level, store_level, allow, threads or 0, scale_level, bool(raw_text), cluster_by, decide_level)
+    return ext().write_columns(os.fspath(path), columns, level, store_level, allow, threads or 0, scale_level, bool(raw_text), cluster_by, decide_level, transforms)
 
 
 def _decimals(columns):
@@ -216,10 +217,10 @@ def _decimals(columns):
     return columns if out is None else out
 
 
-def SpillWriter(path, level, store_level, allow, threads=0, scale_level=14, raw_text=False, decide_level=-1, cluster_by=None, decimal_scales=None):
+def SpillWriter(path, level, store_level, allow, threads=0, scale_level=14, raw_text=False, decide_level=-1, cluster_by=None, decimal_scales=None, transforms=None):
     """push(chunk dict) ... finish(): tables of any size, spilled to disk by C (see native/vcol9_write.c).
     decimal_scales: {column: decimal places} for columns whose chunks hold decimal.Decimal values (every chunk must use the same number of places)."""
-    sw = ext().SpillWriter(os.fspath(path), level, store_level, allow, threads or 0, scale_level, bool(raw_text), decide_level, cluster_by)
+    sw = ext().SpillWriter(os.fspath(path), level, store_level, allow, threads or 0, scale_level, bool(raw_text), decide_level, cluster_by, transforms)
     scales = dict(decimal_scales or {})
 
     class _Decimals:

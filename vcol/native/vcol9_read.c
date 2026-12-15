@@ -187,11 +187,13 @@ typedef struct {
     uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
 } Col;
 
+struct XForm { const uint8_t *name, *src; uint32_t name_len, src_len, src_col; uint8_t op; int64_t param; };
 struct V9File {
     const uint8_t *buf; uint64_t len; int flags;
     void *map; uint64_t map_len;
     uint64_t ncols, nrows, hlen, dend, moff, mlen;
     Col *cols; uint32_t nc;
+    struct XForm *xf; uint32_t nxf;     /* virtual columns (transform table, revision 2) */
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
     Ctx ctx;                /* default context used by the single-threaded entry points */
     pthread_mutex_t tmu;    /* guards the string-table caches */
@@ -273,7 +275,7 @@ void v9_close(V9File *f) {
     if (!f) return;
     for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
-    free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp); free(f->ospan);
+    free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp); free(f->ospan); free(f->xf);
     if (f->map) munmap(f->map, f->map_len);
     free(f);
 }
@@ -286,6 +288,13 @@ int v9_col_itemsize(const V9File *f, uint32_t i) { return f->cols[i].isz; }
 int v9_col_kind(const V9File *f, uint32_t i) { return f->cols[i].kind; }
 int32_t v9_col_param(const V9File *f, uint32_t i) { return f->cols[i].param; }
 uint32_t v9_col_valid(const V9File *f, uint32_t i) { return f->cols[i].valid; }
+uint32_t v9_nxform(const V9File *f) { return f->nxf; }
+/* Virtual column k (format revision 2): its name, the transform (1 year, 2 month, 3 day, 4 hour, 5 weekday, 6 bucket), the stored column it is computed from and the step. */
+int v9_xform(const V9File *f, uint32_t k, const uint8_t **name, uint32_t *name_len, int *op, uint32_t *src_col, int64_t *param) {
+    if (k >= f->nxf) return -1;
+    *name = f->xf[k].name; *name_len = f->xf[k].name_len; *op = f->xf[k].op; *src_col = f->xf[k].src_col; *param = f->xf[k].param;
+    return 0;
+}
 int v9_col_scale(const V9File *f, uint32_t i) { return f->cols[i].is_dec ? (int)f->cols[i].dec_scale : -1; }     /* decimal places of a decimal column, else -1 */
 uint32_t v9_col_count(const V9File *f, uint32_t i) { return f->cols[i].count; }
 
@@ -676,7 +685,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if ((col_flag & 3) != 1 || (col_flag >> 4) || (part_flag > 3) || buf[74] != 0) FAIL("bad header flags");
     uint32_t nlw = 1u << ((col_flag >> 2) & 3), cw = 1u << part_flag;
     uint32_t csz = rd32(buf + 75), psz = rd32(buf + 79), xsz = rd32(buf + 83);
-    if (xsz != 0) FAIL("transform table is not supported");
+    if (xsz != 0 && fver != 2) FAIL("transform table in a version 1 file");
     uint64_t q = HDR_FIXED;
     if (!in_range(q, 8ull + csz, hlen) || memcmp(buf + q, "CTAB", 4) || memcmp(buf + q + 4 + csz, "ctab", 4)) FAIL("bad column table markers");
     const uint8_t *coltab = buf + q + 4;
@@ -684,6 +693,12 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (!in_range(q2, 8ull + psz, hlen) || memcmp(buf + q2, "PTAB", 4) || memcmp(buf + q2 + 4 + psz, "ptab", 4)) FAIL("bad partition table markers");
     const uint8_t *parttab = buf + q2 + 4;
     uint64_t qm = q2 + 8 + psz;
+    const uint8_t *xtab = NULL;
+    if (xsz) {                                                  /* transform table: virtual columns */
+        if (!in_range(qm, 8ull + xsz, hlen) || memcmp(buf + qm, "XTAB", 4) || memcmp(buf + qm + 4 + xsz, "xtab", 4)) FAIL("bad transform table markers");
+        xtab = buf + qm + 4;
+        qm += 8ull + xsz;
+    }
     if (!in_range(qm, 32, hlen)) FAIL("header too short");
     sha256(master, mlen, dg);
     if (!SUMS_OFF && memcmp(dg, buf + qm, 32) != 0) FAIL("master lookup checksum mismatch");
@@ -920,6 +935,36 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
         if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(c->fdata, c->f_len) != c->f_crc) FAIL("block filter CRC mismatch");
     }
     if (check_col_ext(f, err, errlen) != 0) goto fail;
+    if (xsz) {                                                  /* entries: name_len, op, src_len, param (8), name, src; all validated against the columns */
+        uint64_t o = 0;
+        f->xf = (struct XForm *)calloc(xsz / (2ull * nlw + 9) + 1, sizeof *f->xf);
+        if (!f->xf) FAIL("out of memory");
+        while (o < xsz) {
+            if (o + 2ull * nlw + 9 > xsz) FAIL("transform table overruns its size");
+            uint64_t ln = 0, sl = 0;
+            for (uint32_t k = 0; k < nlw; k++) ln |= (uint64_t)xtab[o + k] << (8 * k);
+            uint8_t op = xtab[o + nlw];
+            for (uint32_t k = 0; k < nlw; k++) sl |= (uint64_t)xtab[o + nlw + 1 + k] << (8 * k);
+            int64_t pm; memcpy(&pm, xtab + o + 2 * nlw + 1, 8);
+            o += 2ull * nlw + 9;
+            if (ln == 0 || ln > MAX_NAME || sl == 0 || sl > MAX_NAME || o + ln + sl > xsz || op < 1 || op > 6 || (op == 6 ? pm < 1 : pm != 0)) FAIL("bad virtual column entry");
+            struct XForm *X = &f->xf[f->nxf];
+            X->name = xtab + o; X->name_len = (uint32_t)ln; X->src = xtab + o + ln; X->src_len = (uint32_t)sl; X->op = op; X->param = pm;
+            o += ln + sl;
+            if (memchr(X->name, 0, ln) || !valid_utf8(X->name, ln)) FAIL("bad virtual column name");
+            for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].name_len == ln && memcmp(f->cols[j].name, X->name, ln) == 0) FAIL("a virtual column has the name of a stored column");
+            for (uint32_t j = 0; j < f->nxf; j++) if (f->xf[j].name_len == ln && memcmp(f->xf[j].name, X->name, ln) == 0) FAIL("duplicate virtual column name");
+            int64_t sc = -1;
+            for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].name_len == sl && memcmp(f->cols[j].name, X->src, sl) == 0 && f->cols[j].name[0] != 0) sc = j;
+            if (sc < 0) FAIL("a virtual column reads a column that does not exist");
+            const Col *S = &f->cols[sc];
+            int ok = op == 6 ? (S->kind == V9_PLAIN && S->dtype >= 1 && S->dtype <= 7 && !S->is_dec) : S->kind == V9_DATETIME;
+            if (!ok) FAIL("a virtual column reads a column of the wrong kind");
+            X->src_col = (uint32_t)sc;
+            f->nxf++;
+        }
+        if (o != xsz) FAIL("transform table size mismatch");
+    }
     return f;
 fail:
     v9_close(f);

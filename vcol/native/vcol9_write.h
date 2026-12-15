@@ -34,12 +34,23 @@ typedef struct {
 
 enum { V9W_BSS = 1, V9W_DELTA = 2, V9W_BITS = 4 };
 
+/* A virtual column (format revision 2, SPEC section 14): computed at read time from one stored column, not stored itself. */
+enum { V9X_YEAR = 1, V9X_MONTH = 2, V9X_DAY = 3, V9X_HOUR = 4, V9X_WEEKDAY = 5, V9X_BUCKET = 6 };
+typedef struct {
+    const char *name; uint32_t name_len;
+    int op;                  /* V9X_*: 1..5 read a datetime column, 6 (floor(value / param)) an integer column */
+    const char *src; uint32_t src_len;       /* the stored column it is computed from, by name */
+    int64_t param;           /* V9X_BUCKET: the step (>= 1); 0 otherwise */
+} V9WXform;
+
 typedef struct {
     int level;               /* zstd level used to choose encodings; < 0: no codec, every block stored raw (profile "zero") */
     int store_level;         /* zstd level of the stored blocks (same as level unless a final level was asked for) */
     int decide_level;        /* zstd level of the trial compressions that choose encodings; < 0: use `level` */
     int allow;               /* V9W_* bits */
     uint32_t threads;        /* 0 = one per CPU, at most 64 */
+    const V9WXform *xf;      /* virtual columns (transform table), or NULL */
+    uint32_t nxf;
 } V9WOpts;
 
 /* Writes `path`. Returns 0 or -1 with a message in err. *file_size is the size written. */

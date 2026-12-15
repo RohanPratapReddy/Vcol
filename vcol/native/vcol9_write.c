@@ -915,6 +915,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     /* header body */
     int nlw = 0;
     for (uint32_t i = 0; i < ncols; i++) { int c = wcode(cols[i].name_len); if (c > nlw) nlw = c; }
+    for (uint32_t i = 0; i < opt->nxf; i++) { int c = wcode(opt->xf[i].name_len), d = wcode(opt->xf[i].src_len); if (c > nlw) nlw = c; if (d > nlw) nlw = d; }
     int cw = wcode(ncols);
     Buf coltab = {0}, parttab = {0}, body = {0};
     for (uint32_t i = 0; i < ncols; i++) {
@@ -924,8 +925,27 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         if (cols[i].scale1 || cols[i].dtype == 11) rev2 = 1;
         bput(&coltab, cols[i].name, cols[i].name_len);
     }
+    Buf xtab = {0};                                     /* transform table: virtual columns (revision 2) */
+    for (uint32_t k = 0; k < opt->nxf; k++) {
+        const V9WXform *X = &opt->xf[k];
+        int ok = X->name && X->name_len && !memchr(X->name, 0, X->name_len) && X->src && X->src_len && X->op >= V9X_YEAR && X->op <= V9X_BUCKET && (X->op == V9X_BUCKET ? X->param >= 1 : X->param == 0);
+        int src_found = 0;
+        for (uint32_t i = 0; ok && i < ncols; i++) {
+            if (cols[i].name_len == X->name_len && memcmp(cols[i].name, X->name, X->name_len) == 0) ok = 0;
+            if (cols[i].name_len == X->src_len && memcmp(cols[i].name, X->src, X->src_len) == 0 && cols[i].name[0] != 0) src_found = 1;
+        }
+        for (uint32_t j = 0; ok && j < k; j++) if (opt->xf[j].name_len == X->name_len && memcmp(opt->xf[j].name, X->name, X->name_len) == 0) ok = 0;
+        if (!ok || !src_found) { free(xtab.b); free(coltab.b); werr(err, errlen, "bad virtual column %.*s", (int)X->name_len, X->name ? X->name : ""); goto done; }
+        bw(&xtab, X->name_len, 1 << nlw);
+        bu8(&xtab, (unsigned)X->op);
+        bw(&xtab, X->src_len, 1 << nlw);
+        bu64(&xtab, (uint64_t)X->param);
+        bput(&xtab, X->name, X->name_len);
+        bput(&xtab, X->src, X->src_len);
+        rev2 = 1;
+    }
     int *encb = calloc(ncols, sizeof(int)), *itemws = calloc(ncols, sizeof(int));
-    if (!encb || !itemws) { free(encb); free(itemws); free(coltab.b); werr(err, errlen, "out of memory"); goto done; }
+    if (!encb || !itemws) { free(encb); free(itemws); free(coltab.b); free(xtab.b); werr(err, errlen, "out of memory"); goto done; }
     for (uint32_t i = 0; i < ncols; i++) {
         PC *p = &x.pc[i];
         int idwv;
@@ -957,13 +977,15 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     bu8(&body, 0);
     bu32(&body, (uint32_t)coltab.len);
     bu32(&body, (uint32_t)parttab.len);
-    bu32(&body, 0);
+    bu32(&body, (uint32_t)xtab.len);
     bput(&body, "CTAB", 4);
     bput(&body, coltab.b, coltab.len);
     bput(&body, "ctab", 4);
     bput(&body, "PTAB", 4);
     bput(&body, parttab.b, parttab.len);
     bput(&body, "ptab", 4);
+    if (xtab.len) { bput(&body, "XTAB", 4); bput(&body, xtab.b, xtab.len); bput(&body, "xtab", 4); }
+    free(xtab.b);
     free(coltab.b);
     free(parttab.b);
     size_t hdr_len = 56 + body.len + 32;
@@ -1820,6 +1842,13 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     uint32_t threads = opt->w.threads;
     if (!threads) { long c = sysconf(_SC_NPROCESSORS_ONLN); threads = c < 1 ? 1 : (uint32_t)c; }
     if (threads > 64) threads = 64;
+    for (uint32_t k = 0; k < opt->w.nxf; k++) {                           /* virtual columns need a source of the right kind */
+        const V9WXform *X = &opt->w.xf[k];
+        const V9TCol *s = NULL;
+        for (uint32_t i = 0; i < ncols; i++) if (cols[i].name_len == X->src_len && memcmp(cols[i].name, X->src, X->src_len) == 0) s = &cols[i];
+        int ok = s && (X->op == V9X_BUCKET ? (s->kind == V9T_NUM && s->dtype >= 1 && s->dtype <= 7 && !s->scale1) : s->kind == V9T_DATETIME);
+        if (!ok) return werr(err, errlen, "virtual column %.*s: its source must be %s", (int)X->name_len, X->name, X->op == V9X_BUCKET ? "an integer column" : "a datetime column");
+    }
     for (uint32_t i = 0; i < ncols; i++) {
         const V9TCol *c = &cols[i];
         if (!c->name_len || c->name_len > 65000 || c->name[0] == 0) return werr(err, errlen, "bad column name");
