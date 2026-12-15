@@ -214,6 +214,8 @@ def append_table(path, columns, **kw):
 
 class Table:
     def __init__(self, path, crc=True, backend="auto", warm=False):
+        """warm=True: the first stage (see warm()) runs before the constructor returns; warm="background": it runs on a thread, names / nrows / dtypes are
+        available at once and the first call that reads data waits for it."""
         """backend: "c" (C reader, parallel decode), "python" (reference reader), "auto" (C when it can be loaded)."""
         self.r = None
         if backend in ("auto", "c"):
@@ -227,7 +229,12 @@ class Table:
             self.r = core.Reader(path, crc=crc)
         try:
             self._init()
-            if warm:
+            self._warm_thread = self._warm_error = None
+            if warm == "background":
+                import threading
+                self._warm_thread = threading.Thread(target=self._warm_run, daemon=True)
+                self._warm_thread.start()
+            elif warm:
                 self.warm()
         except Exception:
             self.r.close()
@@ -257,12 +264,34 @@ class Table:
             if v != core.NO_COL and (r.names[v] != VALID + r.names[ci] or r.parts[v].dtype != np.dtype("u1")):
                 raise LayoutError("bad validity column")
 
+    def _warm_run(self):
+        try:
+            self.warm()
+        except Exception as e:                       # reported by the first call that waits for it
+            self._warm_error = e
+
+    def _wait(self):
+        """Data calls come here first: when a background warm-up is running they wait for it (it uses the file's buffers)."""
+        t = getattr(self, "_warm_thread", None)
+        if t is not None:
+            t.join()
+            self._warm_thread = None
+            if self._warm_error is not None:
+                e, self._warm_error = self._warm_error, None
+                raise e
+
     def warm(self):
         """The slow first stage: every block is checked once (CRC), dictionaries and string tables are decoded, the row permutation is verified and the file
         is read into the page cache. Later reads find all of it cached. -> what was loaded (C backend only; the Python reader returns None)."""
-        return self.r.f.warm() if getattr(self.r, "native", False) else None
+        if not getattr(self.r, "native", False):
+            return None
+        return self.r.f.warm()
 
     def close(self):
+        t = getattr(self, "_warm_thread", None)
+        if t is not None:
+            t.join()
+            self._warm_thread = None
         self.r.close()
 
     def __enter__(self):
@@ -279,6 +308,7 @@ class Table:
 
     def strings(self, i):
         """(offsets, body bytes, count) of a text column. The C reader has verified (and caches) the table; the Python reader checks it here."""
+        self._wait()
         if getattr(self.r, "native", False) and i not in self._strs:
             offs, body, cnt = self.r.f.strings(i)
             self._strs[i] = (offs, body, cnt)
@@ -380,6 +410,7 @@ class Table:
         return self._inv
 
     def column(self, name):
+        self._wait()
         if getattr(self.r, "native", False):
             self._rec(name)
             return self.r.f.column(name)
@@ -441,6 +472,7 @@ class Table:
     def read_all(self, names=None, threads=0):
         """Logical columns as {name: array}; the C backend decodes all physical columns in parallel.
         Text columns come back as object arrays of Python strings (see to_arrow for a form that creates no Python objects)."""
+        self._wait()
         names = list(names or self.names)
         if getattr(self.r, "native", False):
             for n in names:
@@ -466,6 +498,7 @@ class Table:
         """The table as a pyarrow.Table without creating Python objects for strings.
         text="dictionary": a text column becomes a dictionary array (ids + the string table as Arrow buffers; cheapest);
         text="string": plain Arrow strings. Nulls stay null. Needs pyarrow."""
+        self._wait()
         import pyarrow as pa
         from . import convert as vc
         if text not in ("dictionary", "string"):
@@ -544,6 +577,7 @@ class Table:
 
     def take(self, name, rows):
         """Values at ORIGINAL row numbers."""
+        self._wait()
         i, e = self._rec(name)
         if getattr(self.r, "native", False):
             return self.r.f.take(name, rows, "object")
@@ -595,6 +629,7 @@ class Table:
 
     def fetch(self, preds):
         """Rows (original numbers, ascending) where every column equals its value; None matches nulls."""
+        self._wait()
         if getattr(self.r, "native", False):
             for name in preds:
                 self._rec(name)
@@ -615,6 +650,7 @@ class Table:
 
     def verify(self):
         """Checks the whole file. Memory is one block per column, the dictionaries and one bit per row for a permutation."""
+        self._wait()
         self.r.verify()
         if not hasattr(self.r, "iter_column"):
             return True                    # the C reader's verify already checked text ids, bool, validity and the permutation

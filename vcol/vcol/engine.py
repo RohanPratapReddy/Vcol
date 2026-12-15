@@ -147,11 +147,14 @@ class Dataset:
         _check(_L().v9e_vacuum(_b(self.path), keep_versions, ctypes.byref(n), err, len(err)), err)
         return n.value
 
-    def reader(self, workers=0, cache_mb=256, version=0, warm=True):
+    def reader(self, workers=0, cache_mb=256, version=0, warm=True, warm_fraction=0.5, warm_columns=None):
         """A snapshot reader (the C type vcol._vcolc.Reader): `workers` C threads (0 = one per CPU), a heap of `cache_mb` MB (0 = no cache).
         rows / rows_many / count / select / select_many / read / stats / clear_cache / close; arguments are parsed and results (NumPy arrays, masked arrays,
         Arrow large_string arrays or str objects) are built in C.
         warm=True (default): opening is the slow, one-time stage. Every segment's file handles, column types, block tables and zone maps are loaded, every block
-        is checked once (CRC), dictionaries and string tables are decoded, and the decoded columns are loaded into the heap (up to half of it); queries after
-        that read cached or memory-mapped data only. reader.warmed says what was loaded; reader.warm() repeats it; warm=False opens lazily."""
-        return fast.ext().Reader(self.path, workers, cache_mb, version, warm)
+        is checked once (CRC), dictionaries and string tables are decoded, and decoded columns are loaded into the heap; queries after that read cached or
+        memory-mapped data only. reader.warmed says what was loaded; reader.warm() repeats it; warm=False opens lazily.
+        warm_fraction: share of the heap the preloaded columns may use. warm_columns: names preloaded first; the rest follow from the smallest up.
+        warm="lazy-verify": opens fast (no block check, no column preloaded: reader.warm() loads them later); a background thread checks every block, reader.verification() says 'running' / 'ok' / 'corrupt',
+        and once corruption is found every call of the reader raises LayoutError."""
+        return fast.ext().Reader(self.path, workers, cache_mb, version, warm, warm_fraction, warm_columns)

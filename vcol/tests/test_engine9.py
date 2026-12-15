@@ -234,6 +234,60 @@ class ReaderTests(Base):
             ds.reader(workers=2, cache_mb=8)
         ds.reader(workers=2, cache_mb=8, warm=False).close()
 
+    def test_warm_policy_prefers_named_columns_then_the_smallest(self):
+        ds = self.fill(3)
+        with ds.reader(workers=2, cache_mb=64, warm=False) as rd:
+            total = rd.warm(fraction=1.0)["bytes_cached"]
+        with ds.reader(workers=2, cache_mb=64, warm=True, warm_fraction=0.0) as rd:
+            self.assertEqual(rd.warmed["bytes_cached"], 0)               # metadata, checks, dictionaries only
+        with ds.reader(workers=2, cache_mb=64, warm_fraction=1.0) as rd:
+            self.assertEqual(rd.warmed["bytes_cached"], total)
+        with ds.reader(workers=2, cache_mb=64, warm_fraction=1.0, warm_columns=["v"]) as rd:
+            self.assertEqual(rd.warmed["bytes_cached"], total)
+        small = None
+        for frac in (0.0005, 0.001, 0.002):                             # a heap too small for everything: something is cached, never more than the share
+            with ds.reader(workers=2, cache_mb=1, warm_fraction=frac, warm_columns=["v"]) as rd:
+                self.assertLessEqual(rd.warmed["bytes_cached"], 1024 * 1024 * frac)
+                small = rd.warmed["bytes_cached"]
+        with self.assertRaises(KeyError):
+            ds.reader(workers=2, cache_mb=8, warm_columns=["nope"])
+
+    def test_lazy_verify_checks_in_the_background(self):
+        ds = eng.Dataset.create(os.path.join(self.dir.name, "big"))
+        ds.append({"x": np.random.default_rng(1).normal(size=400_000), "y": np.random.default_rng(2).normal(size=400_000)})   # many blocks, no dictionaries
+        with ds.reader(workers=2, cache_mb=16, warm="lazy-verify") as rd:
+            self.assertEqual(rd.warmed["blocks_verified"], 0)           # nothing was checked at open
+            for _ in range(600):
+                if rd.verification()[0] != "running":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(rd.verification()[0], "ok")
+            self.assertEqual(len(rd.read(["x"])["x"]), 400_000)
+        seg = os.path.join(ds.path, [f for f in sorted(os.listdir(ds.path)) if f.endswith(".vcol")][0])
+        good = open(seg, "rb").read()
+        found_later = 0
+        for frac in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9):                  # damage in different places: a dictionary is read at open, data blocks later
+            b = bytearray(good)
+            b[int(len(b) * frac)] ^= 0x40
+            open(seg, "wb").write(b)
+            try:
+                rd = ds.reader(workers=2, cache_mb=16, warm="lazy-verify")
+            except Exception:
+                continue                                                 # damage in something that is decoded at open
+            with rd:
+                for _ in range(600):
+                    if rd.verification()[0] != "running":
+                        break
+                    time.sleep(0.01)
+                if rd.verification()[0] == "corrupt":
+                    found_later += 1
+                    with self.assertRaises(Exception):
+                        rd.read(["x"])
+        open(seg, "wb").write(good)
+        self.assertGreater(found_later, 0)
+        with self.assertRaises(ValueError):
+            ds.reader(warm="sometimes")
+
     def test_many_client_threads_share_one_reader(self):
         ds = self.fill()
         want = {g: np.concatenate([batch(k)["id"][batch(k)["grp"] == g] for k in range(6)]) for g in range(7)}

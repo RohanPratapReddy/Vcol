@@ -164,6 +164,34 @@ int main(int argc, char **argv) {
         v9e_cache_clear(eng);
         v9e_close(eng);
     }
+    for (int cache = 0; cache < 2; cache++) {   /* warm-up: handles, shared CRC flags, dictionaries, string tables, cached columns; then concurrent clients */
+        eng = v9e_open(ds, 4, cache ? (64u << 20) : 0, 0, err, sizeof err);
+        CHECK(eng);
+        V9EWarm w1, w2;
+        CHECK(v9e_warm(eng, 1, 0.5, NULL, 0, &w1, err, sizeof err) == 0);
+        CHECK(w1.handles == 4 * (uint64_t)v9e_nsegments(eng) && w1.blocks > 0);
+        if (cache) CHECK(w1.cols > 0 && w1.bytes > 0); else CHECK(w1.cols == 0);
+        CHECK(v9e_warm(eng, 1, 0.5, NULL, 0, &w2, err, sizeof err) == 0);          /* a second warm-up finds everything loaded and frees nothing twice */
+        CHECK(w2.handles == w1.handles);
+        for (long c = 0; c < 8; c++) pthread_create(&th[c], NULL, client, (void *)c);
+        for (int c = 0; c < 8; c++) pthread_join(th[c], NULL);
+        v9e_close(eng);
+    }
+    {   /* background verification runs next to the clients, and the preferred column is cached first */
+        eng = v9e_open(ds, 4, 64u << 20, 0, err, sizeof err);
+        CHECK(eng);
+        CHECK(v9e_verify_background(eng) == 0);
+        uint32_t pref[1] = {col_w};
+        V9EWarm w;
+        CHECK(v9e_warm(eng, 0, 0.001, pref, 1, &w, err, sizeof err) == 0);   /* a tiny fraction: only what fits, nothing breaks */
+        for (long c = 0; c < 8; c++) pthread_create(&th[c], NULL, client, (void *)c);
+        for (int c = 0; c < 8; c++) pthread_join(th[c], NULL);
+        int st;
+        char msg[256];
+        for (int i = 0; i < 6000 && (st = v9e_verify_state(eng, msg, sizeof msg)) == 0; i++) usleep(10000);
+        CHECK(v9e_verify_state(eng, msg, sizeof msg) == 1);
+        v9e_close(eng);
+    }
     {   /* queries by name: translation to physical values happens in C */
         eng = v9e_open(ds, 4, 16u << 20, 0, err, sizeof err);
         CHECK(eng);

@@ -205,6 +205,27 @@ static int heap_get(Heap *h, const uint8_t *key, size_t klen, Loader load, void 
     return 0;
 }
 
+/* A ready entry, pinned, or NULL (absent or still loading); never loads. */
+static HEntry *heap_peek(Heap *h, const uint8_t *key, size_t klen) {
+    if (!h) return NULL;
+    uint64_t hv = fnv(key, klen);
+    HEntry *e = NULL;
+    pthread_mutex_lock(&h->m);
+    for (e = h->b[hv % HBUCKETS]; e; e = e->hnext)
+        if (e->hash == hv && e->klen == klen && memcmp(e->key, key, klen) == 0) break;
+    if (e && e->state == 1) {
+        e->refs++;
+        heap_unlink_lru(h, e);
+        e->lnext = h->head;
+        if (h->head) h->head->lprev = e;
+        h->head = e;
+        if (!h->tail) h->tail = e;
+        h->hits++;
+    } else e = NULL;
+    pthread_mutex_unlock(&h->m);
+    return e;
+}
+
 static void heap_release(Heap *h, HEntry *e) {
     if (!h) { entry_free(e); return; }
     pthread_mutex_lock(&h->m);
@@ -734,6 +755,10 @@ struct V9Engine {
     V9File *meta;            /* first segment, read for column metadata only */
     uint32_t ncols;
     V9ColInfo *ci;           /* metadata of every column, built at open */
+    pthread_t vthread;       /* background verification of every block (warm = lazy-verify) */
+    int vstarted;
+    int vstate;              /* 0 pending / not started, 1 every block verified, 2 corruption found (verr) */
+    char verr[512];
     uint32_t *hidx, hmask;   /* open-addressing hash of the column names: index + 1, 0 = empty */
 };
 
@@ -820,6 +845,7 @@ fail:
 
 void v9e_close(V9Engine *e) {
     if (!e) return;
+    if (e->vstarted) pthread_join(e->vthread, NULL);
     pthread_mutex_lock(&e->pool.m);
     e->pool.stop = 1;
     pthread_cond_broadcast(&e->pool.c);
@@ -878,12 +904,32 @@ static size_t pred_key(const char *file, const V9Pred *p, uint32_t n, uint8_t *k
     return o;
 }
 
-typedef struct { V9File *f; const V9Pred *p; uint32_t n; } FetchCtx;
+typedef struct { V9File *f; const V9Pred *p; uint32_t n; struct V9Engine *e; uint32_t seg; } FetchCtx;
 static int fetch_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
     FetchCtx *c = ctx;
     *borrowed = 0;
     uint64_t *rows = NULL, cnt = 0;
-    if (v9_fetch(c->f, c->p, c->n, &rows, &cnt, err, errlen)) return V9E_ERR;
+    int done = 0;
+    if (c->e && c->e->heap && c->n && c->n <= 16) {            /* every predicate column already decoded in the heap: scan that memory, no blocks are decoded */
+        HEntry *held[16];
+        const uint8_t *dec[16];
+        uint32_t got = 0;
+        for (; got < c->n; got++) {
+            uint8_t key[96];
+            size_t kl = (size_t)snprintf((char *)key, 80, "%s", c->e->man.segs[c->seg].file);
+            key[kl++] = 1; key[kl++] = 'C';
+            memcpy(key + kl, &c->p[got].col, 4); kl += 4;
+            held[got] = heap_peek(c->e->heap, key, kl);
+            if (!held[got]) break;
+            dec[got] = held[got]->val;
+        }
+        if (got == c->n) {
+            if (v9_fetch_dec(c->f, c->p, c->n, dec, &rows, &cnt, err, errlen)) { for (uint32_t i = 0; i < got; i++) heap_release(c->e->heap, held[i]); return V9E_ERR; }
+            done = 1;
+        }
+        for (uint32_t i = 0; i < got; i++) heap_release(c->e->heap, held[i]);
+    }
+    if (!done && v9_fetch(c->f, c->p, c->n, &rows, &cnt, err, errlen)) return V9E_ERR;
     *val = (uint8_t *)rows;                           /* ownership passes to the heap entry (freed with free) */
     *len = (size_t)cnt * 8;
     return 0;
@@ -896,7 +942,7 @@ static int seg_fetch(V9Engine *e, uint32_t seg, uint32_t wid, const V9Pred *p, u
     uint8_t key[96 + 24 * 16];
     if (n > 16) return seterr(V9E_ERR, err, errlen, "at most 16 predicates");
     size_t kl = pred_key(e->man.segs[seg].file, p, n, key);
-    FetchCtx c = {f, p, n};
+    FetchCtx c = {f, p, n, e, seg};
     return heap_get(e->heap, key, kl, fetch_load, &c, ent, err, errlen);
 }
 
@@ -1610,7 +1656,7 @@ static void warm_col_task(void *a, uint32_t wid) {
     if (!j->rc) heap_release(e->heap, ent);
 }
 
-int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t errlen) {
+int v9e_warm(V9Engine *e, int verify, double fraction, const uint32_t *prefer, uint32_t nprefer, V9EWarm *out, char *err, size_t errlen) {
     V9EWarm w; memset(&w, 0, sizeof w);
     uint32_t ns = e->man.nseg, nw = e->workers;
     int rc = 0;
@@ -1628,12 +1674,28 @@ int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t 
         }
         free(jobs);
     }
-    if (!rc && data && e->heap && ns) {
-        uint64_t room = e->heap->budget / 2, used = 0;
-        WarmCol *jobs = calloc((size_t)e->ncols * ns + 1, sizeof *jobs);
-        if (!jobs) return seterr(V9E_ERR, err, errlen, "out of memory");
+    if (!rc && fraction > 0 && e->heap && ns) {
+        /* Which columns: the ones the caller prefers first, then the rest from the smallest up (more columns fit that way), each only if it still fits in
+         * `fraction` of the heap. */
+        uint64_t room = (uint64_t)((double)e->heap->budget * (fraction > 1 ? 1 : fraction)), used = 0;
+        uint32_t nc = e->ncols, *order = malloc(((size_t)nc + 1) * 4);
+        uint8_t *taken = calloc((size_t)nc + 1, 1);
+        WarmCol *jobs = calloc((size_t)nc * ns + 1, sizeof *jobs);
+        if (!order || !taken || !jobs) { free(order); free(taken); free(jobs); return seterr(V9E_ERR, err, errlen, "out of memory"); }
+        uint32_t no = 0;
+        for (uint32_t i = 0; i < nprefer; i++) if (prefer[i] < nc && !taken[prefer[i]]) { taken[prefer[i]] = 1; order[no++] = prefer[i]; }
+        uint32_t rest = no;
+        for (uint32_t col = 0; col < nc; col++) if (!taken[col]) order[no++] = col;
+        for (uint32_t i = rest; i < no; i++) {                       /* insertion sort of the rest by size; stable, columns are few */
+            uint32_t v = order[i];
+            uint64_t sz = e->ci[v].itemsize;
+            uint32_t k = i;
+            while (k > rest && (uint64_t)e->ci[order[k - 1]].itemsize > sz) { order[k] = order[k - 1]; k--; }
+            order[k] = v;
+        }
         uint32_t n = 0;
-        for (uint32_t col = 0; col < e->ncols; col++) {
+        for (uint32_t i = 0; i < no; i++) {
+            uint32_t col = order[i];
             if (e->ci[col].kind == V9_PERM) continue;
             uint64_t need = e->base[ns] * (uint64_t)e->ci[col].itemsize;
             if (used + need > room) continue;
@@ -1641,6 +1703,7 @@ int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t 
             for (uint32_t s = 0; s < ns; s++) { WarmCol *j = &jobs[n++]; j->e = e; j->seg = s; j->col = col; j->bytes = e->man.segs[s].rows * (uint64_t)e->ci[col].itemsize; }
             w.cols++;
         }
+        free(order); free(taken);
         pool_run(&e->pool, warm_col_task, jobs, sizeof *jobs, n);
         for (uint32_t i = 0; i < n; i++) {
             if (jobs[i].rc && !rc) rc = seterr(jobs[i].rc, err, errlen, "%s", jobs[i].err);
@@ -1650,4 +1713,36 @@ int v9e_warm(V9Engine *e, int verify, int data, V9EWarm *out, char *err, size_t 
     }
     if (out) *out = w;
     return rc;
+}
+
+static void *verify_main(void *a) {
+    V9Engine *e = a;
+    char err[200] = {0};
+    for (uint32_t s = 0; s < e->man.nseg; s++) {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[s].file);
+        V9File *f = v9_open_path(p, 0, err, sizeof err);
+        int bad = f == NULL;
+        if (f) { bad = v9_warm(f, 1, NULL, err, sizeof err) != 0; v9_close(f); }
+        if (bad) {
+            snprintf(e->verr, sizeof e->verr, "%s: %s", e->man.segs[s].file, err);
+            __atomic_store_n(&e->vstate, 2, __ATOMIC_RELEASE);
+            return NULL;
+        }
+    }
+    __atomic_store_n(&e->vstate, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int v9e_verify_background(V9Engine *e) {
+    if (e->vstarted) return 0;
+    if (pthread_create(&e->vthread, NULL, verify_main, e) != 0) return -1;
+    e->vstarted = 1;
+    return 0;
+}
+
+int v9e_verify_state(V9Engine *e, char *msg, size_t n) {
+    int s = __atomic_load_n(&e->vstate, __ATOMIC_ACQUIRE);
+    if (s == 2 && msg && n) snprintf(msg, n, "%s", e->verr);
+    return s;
 }

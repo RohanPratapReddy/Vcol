@@ -156,7 +156,7 @@ typedef struct {
     uint32_t nb, bv;
     uint8_t isz, pack, bss, bits;
     uint8_t crc1[4];        /* inline CRC of a single-block stream */
-    uint8_t *ok;            /* nb flags: block CRC already verified in this open file (the file is mapped read-only and segments are immutable) */
+    uint8_t *ok;            /* nb flags (reference counted, see flags_new): block CRC already verified (the file is mapped read-only and segments are immutable) */
 } Stream;
 
 typedef struct {
@@ -183,7 +183,6 @@ struct V9File {
     uint64_t max_bytes;     /* cap on any single decoded column (decompression-bomb guard) */
     Ctx ctx;                /* default context used by the single-threaded entry points */
     pthread_mutex_t tmu;    /* guards the string-table caches */
-    int ok_shared;          /* the block-CRC flags belong to another handle of the same file */
 };
 
 static const uint8_t DT_ISZ[11] = {0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
@@ -195,14 +194,25 @@ static uint64_t ceil_div(uint64_t a, uint64_t b) { return a / b + (a % b != 0); 
 static uint64_t pad8(uint64_t n) { return (n + 7) & ~7ull; }
 static uint32_t id_width(uint64_t dn) { return dn <= 256 ? 1 : dn <= 65536 ? 2 : 4; }
 
+/* Block-CRC flags: one array per stream, shared by every handle of the same file that is warmed together. A 16-byte header in front holds the reference count. */
+static uint8_t *flags_new(size_t n) {
+    uint8_t *m = (uint8_t *)calloc(1, 16 + n + 1);
+    if (!m) return NULL;
+    *(int *)m = 1;
+    return m + 16;
+}
+static void flags_ref(uint8_t *f) { if (f) __atomic_add_fetch((int *)(f - 16), 1, __ATOMIC_RELAXED); }
+static void flags_unref(uint8_t *f) {
+    if (f && __atomic_sub_fetch((int *)(f - 16), 1, __ATOMIC_ACQ_REL) == 0) free(f - 16);
+}
+
 static void free_streams(Col *c) {
     free(c->l0.starts); free(c->d.starts); c->l0.starts = c->d.starts = NULL;
-    free(c->l0.ok); free(c->d.ok); c->l0.ok = c->d.ok = NULL;
+    flags_unref(c->l0.ok); flags_unref(c->d.ok); c->l0.ok = c->d.ok = NULL;
 }
 
 void v9_close(V9File *f) {
     if (!f) return;
-    if (f->ok_shared) for (uint32_t i = 0; i < f->nc; i++) f->cols[i].l0.ok = f->cols[i].d.ok = NULL;
     for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp);
@@ -307,7 +317,7 @@ static int make_stream(V9File *f, Stream *S, uint64_t off, uint64_t len, uint64_
     S->starts = (uint64_t *)malloc((size_t)(nb + 1) * 8);
     if (!S->starts) { errf(err, errlen, "out of memory"); return -1; }
     S->starts[0] = 0;
-    S->ok = (uint8_t *)calloc((size_t)nb + 1, 1);
+    S->ok = flags_new((size_t)nb);
     if (!S->ok) { errf(err, errlen, "out of memory"); return -1; }
     for (uint32_t b = 0; b < nb; b++) {
         uint64_t s = sizes ? (sw == 2 ? rd16(sizes + 2 * (uint64_t)b) : rd32(sizes + 4 * (uint64_t)b)) : single_len;
@@ -1476,17 +1486,96 @@ int v9_warm(V9File *f, int verify, V9WarmStats *st, char *err, size_t errlen) {
 }
 
 void v9_share_checks(V9File *dst, const V9File *src) {
-    if (dst->nc != src->nc || dst->ok_shared) return;          /* different layout, or already sharing */
+    if (dst->nc != src->nc) return;
+    for (uint32_t i = 0; i < dst->nc; i++)
+        if (dst->cols[i].l0.nb != src->cols[i].l0.nb || dst->cols[i].d.nb != src->cols[i].d.nb) return;
     for (uint32_t i = 0; i < dst->nc; i++) {
         Col *d = &dst->cols[i];
         const Col *s = &src->cols[i];
-        if (d->l0.nb != s->l0.nb || d->d.nb != s->d.nb) return;
+        if (d->l0.ok != s->l0.ok) { flags_ref(s->l0.ok); flags_unref(d->l0.ok); d->l0.ok = s->l0.ok; }       /* already sharing: nothing to do */
+        if (d->d.ok != s->d.ok) { flags_ref(s->d.ok); flags_unref(d->d.ok); d->d.ok = s->d.ok; }
     }
-    for (uint32_t i = 0; i < dst->nc; i++) {
-        Col *d = &dst->cols[i];
-        const Col *s = &src->cols[i];
-        free(d->l0.ok); free(d->d.ok);
-        d->l0.ok = s->l0.ok; d->d.ok = s->d.ok;
+}
+
+/* ------------------------------------------------------------------ fetch over decoded columns */
+typedef struct { int never, isf, dt; int64_t ti; double td; } DecT;
+
+/* The value of one predicate in the domain of its column; never = nothing can match (same rules as plan_pred). */
+static void dec_target(const Col *c, const V9Pred *p, DecT *t) {
+    memset(t, 0, sizeof *t);
+    t->dt = c->dtype; t->isf = c->isf;
+    if (c->isf) {
+        double td = p->is_float ? p->d : (double)p->i;
+        if (!p->is_float && (int64_t)td != p->i && fabs(td) < 9.2e18) { t->never = 1; return; }
+        if (isnan(td)) { t->never = 1; return; }
+        if (c->dtype == 9 && (double)(float)td != td) { t->never = 1; return; }
+        t->td = td;
+        return;
     }
-    dst->ok_shared = 1;
+    int64_t ti;
+    if (p->is_float) {
+        if (!(fabs(p->d) < 9.2e18) || p->d != floor(p->d)) { t->never = 1; return; }
+        ti = (int64_t)p->d;
+    } else ti = p->i;
+    int64_t lo, hi;
+    switch (c->dtype) {
+    case 1: lo = -128; hi = 127; break; case 2: lo = -32768; hi = 32767; break; case 3: lo = INT32_MIN; hi = INT32_MAX; break;
+    case 5: lo = 0; hi = 255; break; case 6: lo = 0; hi = 65535; break; case 7: lo = 0; hi = UINT32_MAX; break;
+    case 8: lo = 0; hi = INT64_MAX; break; default: lo = INT64_MIN; hi = INT64_MAX;
+    }
+    if (ti < lo || ti > hi) { t->never = 1; return; }
+    t->ti = ti;
+}
+
+static inline int dec_eq(const DecT *t, const uint8_t *a, uint64_t j) {
+    switch (t->dt) {
+    case 1: return (int8_t)a[j] == (int8_t)t->ti;
+    case 2: { int16_t v; memcpy(&v, a + 2 * j, 2); return v == (int16_t)t->ti; }
+    case 3: { int32_t v; memcpy(&v, a + 4 * j, 4); return v == (int32_t)t->ti; }
+    case 4: { int64_t v; memcpy(&v, a + 8 * j, 8); return v == t->ti; }
+    case 5: return a[j] == (uint8_t)t->ti;
+    case 6: { uint16_t v; memcpy(&v, a + 2 * j, 2); return v == (uint16_t)t->ti; }
+    case 7: { uint32_t v; memcpy(&v, a + 4 * j, 4); return v == (uint32_t)t->ti; }
+    case 8: { uint64_t v; memcpy(&v, a + 8 * j, 8); return v == (uint64_t)t->ti; }
+    case 9: { float v; memcpy(&v, a + 4 * j, 4); return (double)v == t->td; }
+    default: { double v; memcpy(&v, a + 8 * j, 8); return v == t->td; }
+    }
+}
+
+/* Every row of a decoded column that equals the target: the loop is specialised per type so the compiler can vectorise the comparison. */
+static void dec_scan(const DecT *t, const uint8_t *a, uint64_t n, RowBuf *rb) {
+#define SC(T, V) { T tv = (T)(V); const T *q = (const T *)(const void *)a; for (uint64_t j = 0; j < n; j++) if (q[j] == tv) rb_push(rb, j); } break;
+    switch (t->dt) {
+    case 1: SC(int8_t, t->ti) case 2: SC(int16_t, t->ti) case 3: SC(int32_t, t->ti) case 4: SC(int64_t, t->ti)
+    case 5: SC(uint8_t, t->ti) case 6: SC(uint16_t, t->ti) case 7: SC(uint32_t, t->ti) case 8: SC(uint64_t, t->ti)
+    case 9: SC(float, t->td) default: SC(double, t->td)
+    }
+#undef SC
+}
+
+int v9_fetch_dec(V9File *f, const V9Pred *preds, uint32_t n, const uint8_t *const *dec, uint64_t **rows, uint64_t *count, char *err, size_t errlen) {
+    *rows = NULL; *count = 0;
+    if (n == 0) { errf(err, errlen, "no predicate"); return -1; }
+    DecT *t = (DecT *)calloc(n, sizeof *t);
+    if (!t) { errf(err, errlen, "out of memory"); return -1; }
+    int rc = -1, never = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (preds[i].col >= f->nc || !dec[i]) { errf(err, errlen, "no such column"); goto out; }
+        dec_target(&f->cols[preds[i].col], &preds[i], &t[i]);
+        never |= t[i].never;
+    }
+    if (never) { rc = 0; goto out; }
+    RowBuf rb = {0};
+    dec_scan(&t[0], dec[0], f->nrows, &rb);
+    for (uint32_t i = 1; i < n && !rb.oom; i++) {
+        uint64_t w = 0;
+        for (uint64_t k = 0; k < rb.n; k++) if (dec_eq(&t[i], dec[i], rb.p[k])) rb.p[w++] = rb.p[k];
+        rb.n = w;
+    }
+    if (rb.oom) { free(rb.p); errf(err, errlen, "out of memory"); goto out; }
+    if (rb.n == 0) free(rb.p); else { *rows = rb.p; *count = rb.n; }
+    rc = 0;
+out:
+    free(t);
+    return rc;
 }

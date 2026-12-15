@@ -100,6 +100,47 @@ class ReadPathTests(unittest.TestCase):
             vt.Table(bad, warm=True)
         vt.Table(bad).close()                                          # lazy open does not look at the blocks
 
+    def test_table_background_warm(self):
+        with vt.Table(self.path, warm="background") as t:
+            self.assertEqual(t.nrows, len(self.cols["seq"]))             # metadata does not wait
+            self.assertEqual(sorted(t.names), sorted(self.cols))
+            self.assertTrue(np.array_equal(t.column("seq"), self.cols["seq"]))     # data waits for the warm-up
+            self.assertGreater(t.warm()["blocks_verified"], 0)
+        b = bytearray(open(self.path, "rb").read())
+        b[len(b) // 2] ^= 0x01
+        bad = self.dir.name + "/bad3.vcol"
+        open(bad, "wb").write(b)
+        t = vt.Table(bad, warm="background")                             # the open itself succeeds; the first data call reports the damage
+        with self.assertRaises(Exception):
+            t.column("seq")
+        t.close()
+
+    def test_scans_over_cached_columns_agree_with_scans_of_the_blocks(self):
+        r = np.random.default_rng(9)
+        n = 150_000
+        cols = {"f": r.normal(size=n), "g": r.normal(size=n).astype("f4"), "k": r.integers(0, 40, n).astype("i2"), "u": r.integers(0, 250, n).astype("u1"),
+                "w": r.integers(-2 ** 40, 2 ** 40, n).astype("i8"), "t": np.array(["a", "bb", "ccc", "dd"], dtype=object)[r.integers(0, 4, n)]}
+        cols["f"][::997] = 0.0
+        cols["f"][5::997] = -0.0
+        cols["f"][7::1999] = np.nan
+        masked = np.ma.MaskedArray(r.integers(0, 5, n), mask=r.random(n) < 0.1)
+        cols["m"] = masked
+        ds = eng.Dataset.create(self.dir.name + "/scan")
+        ds.append(cols)
+        probes = [{"f": 0.0}, {"f": -0.0}, {"f": float(cols["f"][11])}, {"f": float("nan")}, {"g": float(cols["g"][3])}, {"g": 0.1}, {"k": 7}, {"k": 70000}, {"k": 7.5},
+                  {"u": 255}, {"u": -1}, {"w": int(cols["w"][5])}, {"w": float(cols["w"][5])}, {"k": 7, "u": int(cols["u"][np.flatnonzero(cols["k"] == 7)[0]])},
+                  {"k": 7, "f": 0.0}, {"m": None}, {"m": 3}, {"m": 3, "k": 2}, {"t": "ccc"}, {"t": "ccc", "k": 5}, {"t": "zz"}, {"k": None}]
+        res = {}
+        for tag, kw in (("blocks", dict(cache_mb=0)), ("cached", dict(cache_mb=128))):
+            with ds.reader(workers=3, **kw) as rd:
+                if tag == "cached":
+                    self.assertGreater(rd.warmed["columns_cached"], 0)
+                res[tag] = [rd.rows(q).tolist() for q in probes]
+        for q, a, b in zip(probes, res["blocks"], res["cached"]):
+            self.assertEqual(a, b, q)
+        self.assertGreater(len(res["cached"][0]), 0)
+        self.assertGreater(len(res["cached"][6]), 0)
+
     def test_corruption_is_found_by_the_first_read(self):
         b = bytearray(open(self.path, "rb").read())
         b[len(b) // 3] ^= 0x10

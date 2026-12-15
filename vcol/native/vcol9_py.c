@@ -606,6 +606,27 @@ static PyObject *warm_dict(const V9EWarm *w, double secs) {
                          (unsigned long long)w->bytes, "seconds", secs);
 }
 
+/* names (a sequence of str, or None) -> column indices of the engine; returns count, or -1 with an exception set. *out is malloc'ed. */
+static int64_t warm_prefer(V9Engine *e, PyObject *names, uint32_t **out) {
+    *out = NULL;
+    if (!names || names == Py_None) return 0;
+    PyObject *seq = PySequence_Fast(names, "warm_columns must be a sequence of column names");
+    if (!seq) return -1;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    uint32_t *idx = malloc(((size_t)n + 1) * 4);
+    if (!idx) { Py_DECREF(seq); PyErr_NoMemory(); return -1; }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        Py_ssize_t l;
+        const char *nm = PyUnicode_AsUTF8AndSize(PySequence_Fast_GET_ITEM(seq, i), &l);
+        V9ColInfo ci;
+        if (!nm || v9e_col_find(e, nm, (uint32_t)l, &ci)) { if (!PyErr_Occurred()) PyErr_Format(PyExc_KeyError, "no such column: %s", nm); free(idx); Py_DECREF(seq); return -1; }
+        idx[i] = ci.index;
+    }
+    Py_DECREF(seq);
+    *out = idx;
+    return n;
+}
+
 static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -613,13 +634,22 @@ static double now_s(void) {
 }
 
 static int reader_init(ReaderObj *self, PyObject *args, PyObject *kw) {
-    static char *kws[] = {"path", "workers", "cache_mb", "version", "warm", NULL};
-    PyObject *pathobj;
+    static char *kws[] = {"path", "workers", "cache_mb", "version", "warm", "warm_fraction", "warm_columns", NULL};
+    PyObject *pathobj, *warmobj = Py_True, *wcols = Py_None;
     unsigned workers = 0;
-    double cache_mb = 256;
+    double cache_mb = 256, fraction = 0.5;
     unsigned long long version = 0;
-    int warm = 1;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "O|IdKp", kws, &pathobj, &workers, &cache_mb, &version, &warm)) return -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O|IdKOdO", kws, &pathobj, &workers, &cache_mb, &version, &warmobj, &fraction, &wcols)) return -1;
+    int warm = 1, lazy_verify = 0;
+    if (PyUnicode_Check(warmobj)) {
+        const char *w = PyUnicode_AsUTF8(warmobj);
+        if (!w) return -1;
+        if (strcmp(w, "lazy-verify")) { PyErr_SetString(PyExc_ValueError, "warm must be True, False or \"lazy-verify\""); return -1; }
+        lazy_verify = 1;
+    } else {
+        warm = PyObject_IsTrue(warmobj);
+        if (warm < 0) return -1;
+    }
     PyObject *pb = PyOS_FSPath(pathobj);
     PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
     Py_XDECREF(pb);
@@ -634,14 +664,19 @@ static int reader_init(ReaderObj *self, PyObject *args, PyObject *kw) {
     Py_DECREF(enc);
     if (!e) { eng_error(0, err); return -1; }
     self->e = e;
-    if (warm) {
+    if (warm || lazy_verify) {
         V9EWarm w;
         int rc;
+        uint32_t *pref;
+        int64_t np = warm_prefer(e, wcols, &pref);
+        if (np < 0) { v9e_close(e); self->e = NULL; return -1; }
         double t0 = now_s();
         Py_BEGIN_ALLOW_THREADS
-        rc = v9e_warm(e, 1, 1, &w, err, sizeof err);
+        rc = v9e_warm(e, !lazy_verify, lazy_verify ? 0.0 : fraction, pref, (uint32_t)np, &w, err, sizeof err);   /* lazy-verify: no column is read at open */
+        if (!rc && lazy_verify) rc = v9e_verify_background(e);
         Py_END_ALLOW_THREADS
-        if (rc) { v9e_close(e); self->e = NULL; eng_error(0, err); return -1; }
+        free(pref);
+        if (rc) { v9e_close(e); self->e = NULL; eng_error(0, err[0] ? err : "could not start the background verification"); return -1; }
         self->warmed = warm_dict(&w, now_s() - t0);
     }
     self->version = v9e_version(e);
@@ -681,20 +716,39 @@ static void reader_dealloc(ReaderObj *self) {
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
-static int check_open(ReaderObj *r) { if (!r->e) { fail("the reader is closed"); return -1; } return 0; }
+static int check_open(ReaderObj *r) {
+    if (!r->e) { fail("the reader is closed"); return -1; }
+    char msg[256];
+    if (v9e_verify_state(r->e, msg, sizeof msg) == 2) { fail("corruption found by the background check: %s", msg); return -1; }
+    return 0;
+}
+
+static PyObject *reader_verification(ReaderObj *self, PyObject *noargs) {
+    (void)noargs;
+    if (!self->e) { fail("the reader is closed"); return NULL; }
+    char msg[256] = {0};
+    int s = v9e_verify_state(self->e, msg, sizeof msg);
+    return Py_BuildValue("(ss)", s == 0 ? "running" : s == 1 ? "ok" : "corrupt", msg);
+}
 
 static PyObject *reader_warm(ReaderObj *self, PyObject *args, PyObject *kw) {
-    static char *kws[] = {"verify", "data", NULL};
-    int verify = 1, data = 1;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "|pp", kws, &verify, &data) || check_open(self)) return NULL;
+    static char *kws[] = {"verify", "fraction", "columns", NULL};
+    int verify = 1;
+    double fraction = 0.5;
+    PyObject *cols = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|pdO", kws, &verify, &fraction, &cols) || check_open(self)) return NULL;
     char err[400] = {0};
     V9EWarm w;
     int rc;
     V9Engine *e = self->e;
+    uint32_t *pref;
+    int64_t np = warm_prefer(e, cols, &pref);
+    if (np < 0) return NULL;
     double t0 = now_s();
     Py_BEGIN_ALLOW_THREADS
-    rc = v9e_warm(e, verify, data, &w, err, sizeof err);
+    rc = v9e_warm(e, verify, fraction, pref, (uint32_t)np, &w, err, sizeof err);
     Py_END_ALLOW_THREADS
+    free(pref);
     if (rc) return eng_error(0, err);
     PyObject *d = warm_dict(&w, now_s() - t0);
     if (d) { Py_XDECREF(self->warmed); Py_INCREF(d); self->warmed = d; }
@@ -1097,7 +1151,8 @@ static PyMethodDef reader_methods[] = {
     {"select_many", (PyCFunction)reader_select_many, METH_VARARGS | METH_KEYWORDS, "select_many([(columns, where), ...], text='object')"},
     {"read", (PyCFunction)reader_read, METH_VARARGS | METH_KEYWORDS, "read(columns=None, text='object'): whole columns"},
     {"stats", (PyCFunction)reader_stats, METH_NOARGS, "cache and worker statistics"},
-    {"warm", (PyCFunction)reader_warm, METH_VARARGS | METH_KEYWORDS, "warm(verify=True, data=True): loads handles, block checks, dictionaries, string tables and columns now; returns what was loaded"},
+    {"warm", (PyCFunction)reader_warm, METH_VARARGS | METH_KEYWORDS, "warm(verify=True, fraction=0.5, columns=None): loads handles, block checks, dictionaries, string tables and columns (those named first, then the smallest) until fraction of the heap is used; returns what was loaded"},
+    {"verification", (PyCFunction)reader_verification, METH_NOARGS, "state of the background block check (warm='lazy-verify'): ('running' | 'ok' | 'corrupt', message)"},
     {"clear_cache", (PyCFunction)reader_clear_cache, METH_NOARGS, "empties the heap"},
     {"close", (PyCFunction)reader_close, METH_NOARGS, "closes the engine"},
     {"__enter__", (PyCFunction)reader_enter, METH_NOARGS, NULL},

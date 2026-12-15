@@ -61,6 +61,9 @@ typedef struct { uint32_t col; int is_float; int64_t i; double d; } V9Pred;
 
 /* Rows (ascending, physical order) where all predicates hold. *rows is malloc'ed (free with v9_free). */
 int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
+/* The same result as v9_fetch, scanning decoded physical columns (dec[i]: nrows values of the column of preds[i], as v9_read_column gives them) instead
+ * of the encoded blocks. rows is malloc'ed (v9_free). */
+int v9_fetch_dec(V9File *f, const V9Pred *preds, uint32_t n, const uint8_t *const *dec, uint64_t **rows, uint64_t *count, char *err, size_t errlen);
 void v9_free(void *p);
 /* Limits the threads used inside later calls of the calling thread (0 = no limit: up to 8 CPUs or VCOL_THREADS). */
 void v9_set_thread_limit(uint32_t n);
