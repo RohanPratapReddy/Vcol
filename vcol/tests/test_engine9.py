@@ -192,7 +192,7 @@ class ReaderTests(Base):
             rd.select_many(q)
             rd.select_many(q)
             st = rd.stats()
-        self.assertEqual(st["misses"], 9)                    # 3 distinct predicates x 3 segments, loaded once
+        self.assertEqual(st["misses"], 12)                   # 3 distinct predicates x 3 segments, plus the dense id column of each segment, loaded once
         self.assertGreaterEqual(st["hits"] + st["waits"], 81)
         with ds.reader(workers=2, cache_mb=0.05) as rd:          # a 52 KB heap evicts but stays correct and bounded
             for g in range(7):

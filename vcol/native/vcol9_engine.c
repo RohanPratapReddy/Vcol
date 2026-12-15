@@ -960,6 +960,20 @@ int v9e_fetch_jobs(V9Engine *e, uint32_t nj, const uint32_t *segs, const V9Pred 
 }
 
 /* ---- take and column reads ---- */
+typedef struct { V9File *f; uint32_t col; uint64_t bytes; } ColCtx;
+
+static int col_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
+    ColCtx *c = ctx;
+    *borrowed = 0;
+    uint8_t *b = malloc(c->bytes ? c->bytes : 1);
+    if (!b) return seterr(V9E_ERR, err, errlen, "out of memory");
+    if (v9_read_column(c->f, c->col, b, c->bytes, err, errlen)) { free(b); return V9E_ERR; }
+    *val = b;
+    *len = (size_t)c->bytes;
+    return 0;
+}
+
+
 typedef struct { V9Engine *e; uint32_t seg, col; const uint64_t *rows; uint64_t n; void *out; int rc; char err[256]; } TakeJob;
 
 static void take_task(void *a, uint32_t wid) {
@@ -973,6 +987,24 @@ static void take_task(void *a, uint32_t wid) {
     uint64_t b = j->e->base[j->seg];
     for (uint64_t i = 0; i < j->n; i++) loc[i] = j->rows[i] - b;
     uint64_t isz = (uint64_t)v9_col_itemsize(f, j->col);
+    if (j->e->heap) {                                /* a selection spread over at least half of the column's blocks: the decoded column is cached in the heap and indexed */
+        uint64_t bv = 65536 / isz, nrows = j->e->man.segs[j->seg].rows, nblk = (nrows + bv - 1) / bv, touched = 0, last = UINT64_MAX;
+        for (uint64_t i = 0; i < j->n; i++) { uint64_t bk = loc[i] / bv; if (bk != last) { touched++; last = bk; } }
+        if (touched * 2 >= nblk && nrows * isz <= j->e->heap->budget / 4) {
+            uint8_t key[96];
+            size_t kl = (size_t)snprintf((char *)key, 80, "%s", j->e->man.segs[j->seg].file);
+            key[kl++] = 1; key[kl++] = 'C';
+            memcpy(key + kl, &j->col, 4); kl += 4;
+            ColCtx cc = {f, j->col, nrows * isz};
+            HEntry *ent;
+            j->rc = heap_get(j->e->heap, key, kl, col_load, &cc, &ent, j->err, sizeof j->err);
+            if (j->rc) { free(loc); return; }
+            for (uint64_t i = 0; i < j->n; i++) memcpy((char *)j->out + i * isz, ent->val + loc[i] * isz, isz);
+            heap_release(j->e->heap, ent);
+            free(loc);
+            return;
+        }
+    }
     if (v9_take(f, j->col, loc, j->n, j->out, j->n * isz, j->err, sizeof j->err)) j->rc = V9E_ERR;
     free(loc);
 }
@@ -1002,19 +1034,6 @@ int v9e_take(V9Engine *e, uint32_t col, const uint64_t *rows, uint64_t n, void *
 }
 
 typedef struct { V9Engine *e; uint32_t seg, col; uint64_t isz; void *out; int rc; char err[256]; } ColJob;
-typedef struct { V9File *f; uint32_t col; uint64_t bytes; } ColCtx;
-
-static int col_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char *err, size_t errlen) {
-    ColCtx *c = ctx;
-    *borrowed = 0;
-    uint8_t *b = malloc(c->bytes ? c->bytes : 1);
-    if (!b) return seterr(V9E_ERR, err, errlen, "out of memory");
-    if (v9_read_column(c->f, c->col, b, c->bytes, err, errlen)) { free(b); return V9E_ERR; }
-    *val = b;
-    *len = (size_t)c->bytes;
-    return 0;
-}
-
 static void col_task(void *a, uint32_t wid) {
     ColJob *j = a;
     v9_set_thread_limit(1);

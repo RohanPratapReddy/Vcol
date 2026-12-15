@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -153,6 +156,7 @@ typedef struct {
     uint32_t nb, bv;
     uint8_t isz, pack, bss, bits;
     uint8_t crc1[4];        /* inline CRC of a single-block stream */
+    uint8_t *ok;            /* nb flags: block CRC already verified in this open file (the file is mapped read-only and segments are immutable) */
 } Stream;
 
 typedef struct {
@@ -192,6 +196,7 @@ static uint32_t id_width(uint64_t dn) { return dn <= 256 ? 1 : dn <= 65536 ? 2 :
 
 static void free_streams(Col *c) {
     free(c->l0.starts); free(c->d.starts); c->l0.starts = c->d.starts = NULL;
+    free(c->l0.ok); free(c->d.ok); c->l0.ok = c->d.ok = NULL;
 }
 
 void v9_close(V9File *f) {
@@ -300,6 +305,8 @@ static int make_stream(V9File *f, Stream *S, uint64_t off, uint64_t len, uint64_
     S->starts = (uint64_t *)malloc((size_t)(nb + 1) * 8);
     if (!S->starts) { errf(err, errlen, "out of memory"); return -1; }
     S->starts[0] = 0;
+    S->ok = (uint8_t *)calloc((size_t)nb + 1, 1);
+    if (!S->ok) { errf(err, errlen, "out of memory"); return -1; }
     for (uint32_t b = 0; b < nb; b++) {
         uint64_t s = sizes ? (sw == 2 ? rd16(sizes + 2 * (uint64_t)b) : rd32(sizes + 4 * (uint64_t)b)) : single_len;
         if (s == 0 || s > len - S->starts[b]) { errf(err, errlen, "bad block size"); return -1; }
@@ -343,7 +350,10 @@ static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uin
     const uint8_t *src = f->buf + S->off + S->starts[b];
     uint64_t slen = S->starts[b + 1] - S->starts[b];
     uint64_t cnt = S->n - (uint64_t)b * S->bv; if (cnt > S->bv) cnt = S->bv;
-    if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(src, slen) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
+    if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && !__atomic_load_n(&S->ok[b], __ATOMIC_RELAXED)) {
+        if (crc32_of(src, slen) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
+        __atomic_store_n(&S->ok[b], 1, __ATOMIC_RELAXED);
+    }
     uint64_t plen = payload_len(S, cnt);
     if (plen > BLOCK + 8) { errf(err, errlen, "block too large"); return -1; }
     if (slen == plen) *pl = src;
@@ -363,8 +373,40 @@ static void blk_unpack(const Stream *S, const uint8_t *pl, uint64_t cnt, uint8_t
     int isz = S->isz;
     if (S->pack == P_PLAIN) {
         if (!S->bss || isz == 1) memcpy(out, pl, (size_t)plen);
-        else if (isz == 4) { for (uint64_t j = 0; j < cnt; j++) { out[4 * j] = pl[j]; out[4 * j + 1] = pl[cnt + j]; out[4 * j + 2] = pl[2 * cnt + j]; out[4 * j + 3] = pl[3 * cnt + j]; } }
-        else if (isz == 8) { for (uint64_t j = 0; j < cnt; j++) for (int k = 0; k < 8; k++) out[8 * j + k] = pl[(uint64_t)k * cnt + j]; }
+        else if (isz == 4) {
+            uint64_t j = 0;
+#ifdef __SSE2__
+            for (; j + 16 <= cnt; j += 16) {                       /* 16 values per step: byte planes -> interleaved values */
+                __m128i p0 = _mm_loadu_si128((const __m128i *)(pl + j)), p1 = _mm_loadu_si128((const __m128i *)(pl + cnt + j));
+                __m128i p2 = _mm_loadu_si128((const __m128i *)(pl + 2 * cnt + j)), p3 = _mm_loadu_si128((const __m128i *)(pl + 3 * cnt + j));
+                __m128i a0 = _mm_unpacklo_epi8(p0, p1), a1 = _mm_unpackhi_epi8(p0, p1), b0 = _mm_unpacklo_epi8(p2, p3), b1 = _mm_unpackhi_epi8(p2, p3);
+                _mm_storeu_si128((__m128i *)(out + 4 * j), _mm_unpacklo_epi16(a0, b0));
+                _mm_storeu_si128((__m128i *)(out + 4 * j + 16), _mm_unpackhi_epi16(a0, b0));
+                _mm_storeu_si128((__m128i *)(out + 4 * j + 32), _mm_unpacklo_epi16(a1, b1));
+                _mm_storeu_si128((__m128i *)(out + 4 * j + 48), _mm_unpackhi_epi16(a1, b1));
+            }
+#endif
+            for (; j < cnt; j++) { out[4 * j] = pl[j]; out[4 * j + 1] = pl[cnt + j]; out[4 * j + 2] = pl[2 * cnt + j]; out[4 * j + 3] = pl[3 * cnt + j]; }
+        }
+        else if (isz == 8) {
+            uint64_t j = 0;
+#ifdef __SSE2__
+            for (; j + 16 <= cnt; j += 16) {
+                __m128i P[8];
+                for (int k = 0; k < 8; k++) P[k] = _mm_loadu_si128((const __m128i *)(pl + (uint64_t)k * cnt + j));
+                __m128i q01l = _mm_unpacklo_epi8(P[0], P[1]), q01h = _mm_unpackhi_epi8(P[0], P[1]), q23l = _mm_unpacklo_epi8(P[2], P[3]), q23h = _mm_unpackhi_epi8(P[2], P[3]);
+                __m128i q45l = _mm_unpacklo_epi8(P[4], P[5]), q45h = _mm_unpackhi_epi8(P[4], P[5]), q67l = _mm_unpacklo_epi8(P[6], P[7]), q67h = _mm_unpackhi_epi8(P[6], P[7]);
+                __m128i x[4], y[4];                                  /* 4-byte items of values 0-3, 4-7, 8-11, 12-15 from planes 0-3 (x) and 4-7 (y) */
+                x[0] = _mm_unpacklo_epi16(q01l, q23l); x[1] = _mm_unpackhi_epi16(q01l, q23l); x[2] = _mm_unpacklo_epi16(q01h, q23h); x[3] = _mm_unpackhi_epi16(q01h, q23h);
+                y[0] = _mm_unpacklo_epi16(q45l, q67l); y[1] = _mm_unpackhi_epi16(q45l, q67l); y[2] = _mm_unpacklo_epi16(q45h, q67h); y[3] = _mm_unpackhi_epi16(q45h, q67h);
+                for (int g = 0; g < 4; g++) {
+                    _mm_storeu_si128((__m128i *)(out + 8 * j + 32 * g), _mm_unpacklo_epi32(x[g], y[g]));
+                    _mm_storeu_si128((__m128i *)(out + 8 * j + 32 * g + 16), _mm_unpackhi_epi32(x[g], y[g]));
+                }
+            }
+#endif
+            for (; j < cnt; j++) for (int k = 0; k < 8; k++) out[8 * j + k] = pl[(uint64_t)k * cnt + j];
+        }
         else for (uint64_t j = 0; j < cnt; j++) for (int k = 0; k < isz; k++) out[j * isz + k] = pl[(uint64_t)k * cnt + j];
         return;
     }
@@ -410,6 +452,25 @@ static int blk_values(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uint
     blk_unpack(S, pl, *cntp, x->tmp);
     *vals = x->tmp;
     return 0;
+}
+
+/* One value of a block without expanding the block: plain, byte-split and bit-packed payloads. Returns 0 for delta payloads (decode the block instead). */
+static inline int blk_point(const Stream *S, const uint8_t *pl, uint64_t cnt, uint64_t j, uint8_t *out) {
+    int isz = S->isz;
+    if (S->pack == P_PLAIN) {
+        if (!S->bss || isz == 1) { memcpy(out, pl + j * isz, (size_t)isz); return 1; }
+        for (int k = 0; k < isz; k++) out[k] = pl[(uint64_t)k * cnt + j];
+        return 1;
+    }
+    if (S->pack != P_BITS) return 0;
+    int bits = S->bits;
+    uint64_t first = rd64(pl), mask = bits == 64 ? ~0ull : ((1ull << bits) - 1), v, bit = j * (uint64_t)bits, byte = bit >> 3;
+    const uint8_t *d = pl + 8;
+    uint64_t plen_d = (cnt * (uint64_t)bits + 7) / 8;
+    if (bits <= 56 && byte + 8 <= plen_d) v = (rd64(d + byte) >> (bit & 7)) & mask;
+    else { v = 0; for (int k = 0; k < bits; k++, bit++) v |= (uint64_t)((d[bit >> 3] >> (bit & 7)) & 1) << k; }
+    put_le(out, first + v, isz);
+    return 1;
 }
 
 static int64_t ld_int(const uint8_t *p, int dtype) {
@@ -883,6 +944,21 @@ typedef struct { V9File *f; const Plan *p; const uint32_t *blks; uint64_t lo, hi
 static void scan_block(V9File *f, Ctx *x, const Plan *p, uint32_t b, RowBuf *rb, char *err, size_t errlen, int *bad) {
     const Stream *S = p->S;
     const uint8_t *pay, *vals; uint64_t cnt, plen;
+    if (S->pack == P_PLAIN && S->bss && S->isz > 1 && p->raw_ok && p->esz == S->isz) {
+        /* byte-split block: look for the target's first byte in plane 0 (memchr), then check the other planes of the few candidates; no expansion */
+        if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { *bad = 1; return; }
+        uint8_t t[8];
+        for (int k = 0; k < S->isz; k++) t[k] = (uint8_t)(p->want >> (8 * k));
+        const uint8_t *q = pay, *end = pay + cnt;
+        while (q < end && (q = (const uint8_t *)memchr(q, t[0], (size_t)(end - q))) != NULL) {
+            uint64_t j = (uint64_t)(q - pay);
+            int ok = 1;
+            for (int k = 1; k < S->isz && ok; k++) ok = pay[(uint64_t)k * cnt + j] == t[k];
+            if (ok) rb_push(rb, (uint64_t)b * S->bv + j);
+            q++;
+        }
+        return;
+    }
     if (S->pack == P_BITS) {
         if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { *bad = 1; return; }
         if (scan_packed(p, S, pay, cnt, (uint64_t)b * S->bv, rb)) return;
@@ -1014,14 +1090,21 @@ int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out
     if (c->isconst) { for (uint64_t i = 0; i < n; i++) memcpy(out + i * isz, dict, isz); return 0; }
     const Stream *S = &c->l0;
     uint32_t cur = UINT32_MAX;
-    const uint8_t *vals = NULL; uint64_t cnt = 0;
+    const uint8_t *vals = NULL, *pl = NULL; uint64_t cnt = 0, plen = 0;
+    int point = 0;
     for (uint64_t i = 0; i < n; i++) {
         uint32_t b = (uint32_t)(rows[i] / S->bv);
         if (b != cur) {
-            if (blk_values(f, x, S, b, &vals, &cnt, err, errlen) != 0) return -1;
+            if (blk_payload(f, x, S, b, &pl, &cnt, &plen, err, errlen) != 0) return -1;
+            point = S->pack == P_PLAIN || S->pack == P_BITS;
+            if (!point) { blk_unpack(S, pl, cnt, x->tmp); vals = x->tmp; }
             cur = b;
         }
-        const uint8_t *p = vals + (rows[i] - (uint64_t)b * S->bv) * S->isz;
+        uint64_t j = rows[i] - (uint64_t)b * S->bv;
+        uint8_t one[8];
+        const uint8_t *p;
+        if (point) { blk_point(S, pl, cnt, j, one); p = one; }
+        else p = vals + j * S->isz;
         if (!c->isdict) { memcpy(out + i * isz, p, isz); continue; }
         uint64_t id = S->isz == 1 ? p[0] : S->isz == 2 ? rd16(p) : rd32(p);
         if (id >= c->dn) { errf(err, errlen, "dictionary id out of range"); return -1; }
