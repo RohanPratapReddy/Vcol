@@ -1382,7 +1382,8 @@ static int file_init(FileObj *self, PyObject *args, PyObject *kw) {
     (void)kw;
     PyObject *pathobj;
     int crc = 1;
-    if (!PyArg_ParseTuple(args, "O|p", &pathobj, &crc)) return -1;
+    unsigned long long roff = 0, rlen = 0;                        /* a VCL9 image inside a larger file (container, SPEC section 15) */
+    if (!PyArg_ParseTuple(args, "O|pKK", &pathobj, &crc, &roff, &rlen)) return -1;
     PyObject *pb = PyOS_FSPath(pathobj);
     PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
     if (!enc) { Py_XDECREF(pb); return -1; }
@@ -1393,7 +1394,7 @@ static int file_init(FileObj *self, PyObject *args, PyObject *kw) {
     V9File *f;
     const char *cpath = PyBytes_AS_STRING(enc);
     Py_BEGIN_ALLOW_THREADS
-    f = v9_open_path(cpath, crc ? 0 : V9_SKIP_CRC, err, sizeof err);
+    f = rlen ? v9_open_range(cpath, roff, rlen, crc ? 0 : V9_SKIP_CRC, err, sizeof err) : v9_open_path(cpath, crc ? 0 : V9_SKIP_CRC, err, sizeof err);
     Py_END_ALLOW_THREADS
     Py_DECREF(enc);
     if (!f) { fail("%s", err); return -1; }

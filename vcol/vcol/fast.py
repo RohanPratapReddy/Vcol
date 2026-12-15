@@ -121,8 +121,8 @@ class CoreC:
 
     native = True
 
-    def __init__(self, path, crc=True):
-        self.f = ext().File(os.fspath(path), bool(crc))
+    def __init__(self, path, crc=True, offset=0, length=0):
+        self.f = ext().File(os.fspath(path), bool(crc), int(offset), int(length)) if length else ext().File(os.fspath(path), bool(crc))
         self.nrows = int(self.f.nrows)
         self.transforms = self.f.transforms()                 # virtual columns (format revision 2): [(name, op, source column, param)]
         self.names, self.idx, self.parts, self.ext = [], {}, [], {}

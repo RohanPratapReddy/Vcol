@@ -23,6 +23,7 @@ enum { V9_PLAIN = 0, V9_TEXT = 1, V9_DATETIME = 2, V9_SCALED = 3, V9_BOOL = 4, V
 V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size_t errlen);
 /* Maps `path` read-only and opens it. */
 V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen);
+V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, char *err, size_t errlen);   /* the image at bytes [off, off+len) of a file (off % 8 == 0) */
 void v9_close(V9File *f);
 
 uint64_t v9_nrows(const V9File *f);

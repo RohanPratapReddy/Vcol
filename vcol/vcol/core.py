@@ -445,9 +445,10 @@ class Part:
 
 
 class Reader:
-    def __init__(self, path, crc=True):
+    def __init__(self, path, crc=True, offset=0, length=0):
         self.f = open(path, "rb")
         self.crc = crc
+        self._range = (offset, length) if length else None        # a VCL9 image inside a larger file (container, SPEC section 15)
         try:
             self._open()
         except Exception:
@@ -456,10 +457,18 @@ class Reader:
 
     def _open(self):
         size = os.fstat(self.f.fileno()).st_size
+        if self._range:
+            off, ln = self._range
+            if off % 8 or off + ln > size:
+                raise LayoutError("bad file range")
+            size = ln
         if size < 56 + 32 + FOOT:
             raise LayoutError("truncated file")
-        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
-        self.mv = memoryview(self.mm)
+        self._map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._base = self.mv = memoryview(self._map)
+        if self._range:
+            self.mv = self._base[off:off + ln]
+        self.mm = self.mv
         mm = self.mm
         foot = bytes(mm[size - FOOT:size])
         if foot[-8:] != END_MAGIC or foot[:4] != b"VCLF":
@@ -727,11 +736,11 @@ class Reader:
         return 1 if dn <= 256 else 2 if dn <= 65536 else 4
 
     def close(self):
-        for attr in ("mv", "mm"):
+        for attr in ("mv", "_base", "_map"):
             o = getattr(self, attr, None)
             if o is not None:
                 try:
-                    o.release() if attr == "mv" else o.close()
+                    o.close() if attr == "_map" else o.release()
                 except BufferError:
                     pass
         self.f.close()

@@ -1990,6 +1990,25 @@ V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
     return f;
 }
 
+/* A VCL9 image that sits inside a larger file (the container of SPEC section 15): bytes [off, off + len) of `path`; off is a multiple of 8. */
+V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, char *err, size_t errlen) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {
+        close(fd); errf(err, errlen, "bad file range"); return NULL;
+    }
+    long pg = sysconf(_SC_PAGESIZE);
+    uint64_t base = off - off % (uint64_t)(pg > 0 ? pg : 4096), delta = off - base;
+    void *m = mmap(NULL, (size_t)(len + delta), PROT_READ, MAP_PRIVATE, fd, (off_t)base);
+    close(fd);
+    if (m == MAP_FAILED) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
+    V9File *f = v9_open_buf((const uint8_t *)m + delta, len, flags, err, errlen);
+    if (!f) { munmap(m, (size_t)(len + delta)); return NULL; }
+    f->map = m; f->map_len = len + delta;
+    return f;
+}
+
 /* ------------------------------------------------------------------ warm-up */
 int v9_warm(V9File *f, int verify, V9WarmStats *st, char *err, size_t errlen) {
     if (verify && f->map) madvise(f->map, f->map_len, MADV_WILLNEED);

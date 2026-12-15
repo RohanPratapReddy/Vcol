@@ -245,19 +245,21 @@ def append_stream(path, new_source, level=None, profile="default", allow=("bss",
     return {"rows_before": before, "rows_added": added, "rows": before + added}
 
 
-def compact(path, level=19, profile="default", allow=("bss", "delta", "bits"), threads=None):
+def compact(path, level=19, profile="default", allow=("bss", "delta", "bits"), threads=None):  # a container is rewritten as one plain file whatever its size
     """Re-encodes a file at a higher compression level (the slow part of the 'small' profile, moved off the write path):
     write fast now, compact later. The new file is written next to the old one, fully verified, and replaces it only if it is smaller;
     otherwise the old file is kept. Same rows, same values; a clustered file keeps its key (the whole table is held in memory while it is rewritten). Returns {bytes_before, bytes_after, replaced}.
     On Windows the replace fails while another process has the file open."""
     tmp = f"{path}.compact{os.getpid()}"
     before = os.path.getsize(path)
+    from . import container
+    was_container = container.is_container(path)
     _rewrite(path, lambda: iter(()), tmp, level, profile, allow, None, threads)
     try:
         with Table(tmp) as t:
             t.verify()
         after = os.path.getsize(tmp)
-        if after >= before:
+        if after >= before and not was_container:
             os.remove(tmp)
             return {"bytes_before": before, "bytes_after": before, "replaced": False}
         os.replace(tmp, path)
@@ -284,20 +286,39 @@ def append_table(path, columns, **kw):
 
 
 class Table:
-    def __init__(self, path, crc=True, backend="auto", warm=False):
+    def __new__(cls, path=None, *args, **kw):
+        if cls is Table and path is not None and kw.get("_range") is None:       # a container (SPEC section 15) opens as a ContainerTable
+            from . import container
+            try:
+                if container.is_container(path):
+                    return object.__new__(ContainerTable)
+            except OSError:
+                pass
+        return object.__new__(cls)
+
+    def __init__(self, path, crc=True, backend="auto", warm=False, _range=None):
         """warm=True: the first stage (see warm()) runs before the constructor returns; warm="background": it runs on a thread, names / nrows / dtypes are
         available at once and the first call that reads data waits for it."""
         """backend: "c" (C reader, parallel decode), "python" (reference reader), "auto" (C when it can be loaded)."""
+        from . import container
+        with container.read_lock(None if _range else path):        # an appender holds the exclusive lock until its trailer is written
+            if _range is None and type(self) is Table and container.is_container(path):      # the first append turned the file into a container while we waited
+                self.__class__ = ContainerTable
+                ContainerTable._open_locked(self, path, crc, backend)
+                return
+            self._open(path, crc, backend, warm, _range)
+
+    def _open(self, path, crc, backend, warm, _range):
         self.r = None
         if backend in ("auto", "c"):
             try:
                 from . import fast
-                self.r = fast.CoreC(path, crc=crc)
+                self.r = fast.CoreC(path, crc=crc, offset=_range[0], length=_range[1]) if _range else fast.CoreC(path, crc=crc)
             except fast.Unavailable:
                 if backend == "c":
                     raise
         if self.r is None:
-            self.r = core.Reader(path, crc=crc)
+            self.r = core.Reader(path, crc=crc, offset=_range[0], length=_range[1]) if _range else core.Reader(path, crc=crc)
         try:
             self._init()
             self._warm_thread = self._warm_error = None
@@ -984,3 +1005,161 @@ class Table:
                 if len(v) and int(v.max()) > 1:
                     raise LayoutError("validity values must be 0 or 1")
         return True
+
+
+def _concat(parts):
+    if len(parts) == 1:
+        return parts[0]
+    if any(isinstance(p, np.ma.MaskedArray) for p in parts):
+        return np.ma.concatenate([np.ma.asarray(p) for p in parts])
+    return np.concatenate(parts)
+
+
+class ContainerTable(Table):
+    """A container file (SPEC section 15) as one table: the segments of a column group are read in row order, the groups side by side. Same methods as Table."""
+
+    def __init__(self, path, crc=True, backend="auto", warm=False, _range=None):
+        from . import container
+        with container.read_lock(path):
+            self._open_locked(path, crc, backend)
+
+    def _open_locked(self, path, crc, backend):
+        from . import container
+        self.r = None
+        self.path = os.fspath(path)
+        self._open_container(path, crc, backend)
+        self.perm_col = None
+        self._warm_thread = self._warm_error = None
+
+    def _open_container(self, path, crc, backend):
+        from . import container
+        tr = container.read_trailer(path)
+        self.nrows, self.generation = tr["rows"], tr["gen"]
+        self._tabs, self.group_names, self.group_transforms = [], [], []
+        try:
+            for g in range(tr["ngroups"]):
+                segs = sorted((s for s in tr["segments"] if s["group"] == g), key=lambda s: s["row_start"])
+                tabs = [Table(path, crc=crc, backend=backend, _range=(s["off"], s["len"])) for s in segs]
+                want = None
+                self._tabs.append(tabs)
+                for t, s in zip(tabs, segs):
+                    if t.nrows != s["nrows"]:
+                        raise LayoutError("a segment holds a different number of rows than the list says")
+                    if t.names != tabs[0].names or t.transforms != tabs[0].transforms or t.perm_col is not None and False:
+                        raise LayoutError("the segments of a column group differ in their columns")
+                    if t is not tabs[0]:                                          # the decoded type of every column must be the same (a chunk may store a column scaled or plain)
+                        want, got = want or _first_row_types(tabs[0]), _first_row_types(t)
+                        for n in t.names:
+                            if want[n][:2] != got[n][:2]:
+                                raise LayoutError(f"{n}: the segments of a column group disagree on the type")
+                self.group_names.append(list(tabs[0].names))
+                self.group_transforms.append(list(tabs[0].transforms))
+            self._gof, self.names, self.transforms, self.virtual = {}, [], [], {}
+            for g, ns in enumerate(self.group_names):
+                for n in ns + [x[0] for x in self.group_transforms[g]]:
+                    if n in self._gof:
+                        raise LayoutError(f"column {n!r} is in two column groups")
+                    self._gof[n] = g
+                self.names += ns
+                self.transforms += self.group_transforms[g]
+                self.virtual.update(self._tabs[g][0].virtual)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for tabs in getattr(self, "_tabs", ()):
+            for t in tabs:
+                t.close()
+        self._tabs = []
+
+    def warm(self):
+        return None
+
+    def _group(self, name):
+        if name not in self._gof:
+            raise KeyError(name)
+        return self._gof[name]
+
+    def _rec(self, name):
+        return self._tabs[self._group(name)][0]._rec(name)
+
+    @property
+    def cluster_key(self):
+        return None
+
+    def _starts(self, g):
+        return np.cumsum([0] + [t.nrows for t in self._tabs[g]])
+
+    def column(self, name):
+        return _concat([t.column(name) for t in self._tabs[self._group(name)]])
+
+    def take(self, name, rows):
+        g = self._group(name)
+        rows = np.asarray(rows, dtype=np.int64)
+        if len(rows) and (rows.min() < 0 or rows.max() >= self.nrows):
+            raise IndexError("row out of range")
+        st = self._starts(g)
+        seg = np.searchsorted(st, rows, side="right") - 1
+        order = np.argsort(seg, kind="stable")
+        parts = []
+        for s in np.unique(seg):
+            sel = rows[order[seg[order] == s]]
+            parts.append(self._tabs[g][s].take(name, sel - st[s]))
+        if not parts:
+            return self._tabs[g][0].take(name, rows)
+        cat = _concat(parts)
+        inv = np.empty(len(order), dtype=np.int64)
+        inv[order] = np.arange(len(order))
+        return cat[inv]
+
+    def read_all(self, names=None, threads=0):
+        names = list(names or self.names)
+        by_group = {}
+        for n in names:
+            by_group.setdefault(self._group(n), []).append(n)
+        got = {}
+        for g, ns in by_group.items():
+            per = [t.read_all(ns, threads) for t in self._tabs[g]]
+            for n in ns:
+                got[n] = _concat([p[n] for p in per])
+        return {n: got[n] for n in names}
+
+    def fetch(self, preds):
+        by_group = {}
+        for k, v in preds.items():
+            by_group.setdefault(self._group(k), {})[k] = v
+        if not by_group:
+            return np.arange(self.nrows, dtype=np.int64)
+        rows = None
+        for g, sub in by_group.items():
+            st = self._starts(g)
+            parts = [t.fetch(sub) + st[i] for i, t in enumerate(self._tabs[g])]
+            r = np.concatenate(parts).astype(np.int64) if parts else np.empty(0, np.int64)
+            rows = r if rows is None else np.intersect1d(rows, r, assume_unique=True)
+            if not len(rows):
+                break
+        return rows
+
+    def count(self, preds):
+        groups = {self._group(k) for k in preds}
+        if len(groups) == 1:
+            return int(sum(t.count(preds) for t in self._tabs[next(iter(groups))]))
+        return int(len(self.fetch(preds)))
+
+    def to_arrow(self, names=None, text="dictionary", threads=0):
+        import pyarrow as pa
+        names = list(names or self.names)
+        by_group = {}
+        for n in names:
+            by_group.setdefault(self._group(n), []).append(n)
+        cols = {}
+        for g, ns in by_group.items():
+            tb = pa.concat_tables([t.to_arrow(ns, text, threads) for t in self._tabs[g]])
+            for n in ns:
+                cols[n] = tb.column(n)
+        return pa.table({n: cols[n] for n in names})
+
+    def verify(self):
+        from . import container
+        return container.verify_chain(self.path)

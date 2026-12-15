@@ -81,6 +81,32 @@ def virtual_expected(cols):
     return res
 
 
+def _container(r):
+    """A container (SPEC section 15): a plain file, an appended chunk, an added column group, a chunk with every column. The expected values are the whole table."""
+    words = np.array(["alpha", "beta", "gamma", "é", None], dtype=object)
+
+    def part(n, off):
+        return {"id": np.arange(off, off + n, dtype="i8") * 3, "w": words[r.integers(0, 5, n)], "ts": np.datetime64("2024-03-01", "s") + np.arange(off, off + n).astype("m8[m]")}
+    a, b, d = part(1200, 0), part(300, 1200), part(100, 1500)
+    z = r.integers(-500, 500, 1600).astype("i2")
+    steps = [("rows", b), ("group", {"z": z[:1500]}), ("rows", {**d, "z": z[1500:]})]
+    full = {k: np.concatenate([a[k], b[k], d[k]]) for k in a}
+    full["z"] = z
+    return full, {"container": (a, steps)}
+
+
+def write_vector(cols, kw, path):
+    kw = dict(kw)
+    if "container" in kw:
+        from vcol import add_columns, append_chunk
+        first, steps = kw.pop("container")
+        vt.write_table(first, path, **kw)
+        for what, data in steps:
+            (append_chunk if what == "rows" else add_columns)(path, data)
+        return
+    vt.write_table(cols, path, **kw)
+
+
 def vectors():
     r = np.random.default_rng(2024)
     n = 3000
@@ -99,12 +125,13 @@ def vectors():
         "sorted": (_sorted(r), {}),
         "revision2": (_revision2(r), {}),
         "virtual": (_virtual(r), {"virtual": VIRTUAL}),
+        "container": _container(r),
     }
 
 
 if __name__ == "__main__":
     for name, (cols, kw) in vectors().items():
-        vt.write_table(cols, f"{HERE}/{name}.vcol", **kw)
+        write_vector(cols, kw, f"{HERE}/{name}.vcol")
         exp = {k: jsonable(v) for k, v in cols.items()}
         if "virtual" in kw:
             exp["$virtual"] = virtual_expected(cols)

@@ -12,7 +12,7 @@ sys.path.insert(0, ROOT + "/conformance")
 import make_vectors  # noqa: E402
 from vcol import table as vt  # noqa: E402
 
-NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted", "revision2", "virtual"]
+NAMES = ["numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted", "revision2", "virtual", "container"]
 
 
 def as_list(a):
@@ -37,7 +37,7 @@ class Conformance(unittest.TestCase):
     def test_committed_vectors_match_the_generator(self):
         with tempfile.TemporaryDirectory() as d:
             for name, (cols, kw) in make_vectors.vectors().items():
-                vt.write_table(cols, f"{d}/{name}.vcol", **kw)
+                make_vectors.write_vector(cols, kw, f"{d}/{name}.vcol")
                 self.assertEqual(open(f"{d}/{name}.vcol", "rb").read(), open(f"{ROOT}/conformance/{name}.vcol", "rb").read(), name)
 
     def test_every_single_bit_flip_is_rejected(self):

@@ -172,7 +172,7 @@ Both engines use the same layout and the same parser; they differ in how a file 
 
 **Stream engine (write side, tables larger than RAM)**
 - `vcol/stream.py`, section 10. Output is byte-identical whatever the chunking or thread count. Verified at 40M rows with a peak of about 300 MB.
-- `append`: rewrite to a temporary file next to the original (old rows in batches, then the new rows), then an atomic rename. Output equals writing all rows at once. Column types must match (same text or numeric kind, safe same-kind casts only, integer to float refused, datetime unit must match). A clustered file (row permutation) is rewritten with the clustering key it records (kind 9): the old rows come first, then the new rows, then all rows are sorted again by the key; the whole table is held in memory for that. Files that do not record their key are refused. Cost grows with file size; there is no in-place append.
+- `append`: rewrite to a temporary file next to the original (old rows in batches, then the new rows), then an atomic rename. Output equals writing all rows at once. Column types must match (same text or numeric kind, safe same-kind casts only, integer to float refused, datetime unit must match). A clustered file (row permutation) is rewritten with the clustering key it records (kind 9): the old rows come first, then the new rows, then all rows are sorted again by the key; the whole table is held in memory for that. Files that do not record their key are refused. Cost grows with file size. `append_chunk` (section 15) appends without rewriting.
 - `compact(path, level=19)` / `vcol compact FILE`: re-encodes a file at a higher zstd level (write fast now, compact later; `compact_async` runs it on a background thread). The new file is written next to the old one, fully verified, and replaces it only if it is smaller. Same restrictions as append (a clustered file keeps its key and is held in memory while it is rewritten).
 - Interop (`vcol/interop.py`): `read` / `write` and `Table.to_pandas`, `to_polars`, `to_arrow`, `__arrow_c_stream__` bridge to pandas, polars, pyarrow and DuckDB; a `where` filter uses the equality fetch of section 8 so only matching rows are decoded. Anything that is not representable (time-zone timestamps, nested types, decimals) is refused by name, or dropped on request. The package `vcolio` (separate distribution) is a json-shaped front end (`dump`, `dumps`, `load`, `loads`) over these functions.
 - Converters (`vcol/convert.py`): Parquet, Arrow IPC, CSV, JSONL and Excel (.xlsx) in and out, streaming, atomic output; unsupported types are refused by name or dropped on request. Excel limits: 1,048,575 rows, integers up to 2^53, cells up to 32,767 characters, one type per column.
@@ -193,7 +193,7 @@ These were designed in the earlier layout notes. Their fields are fixed (rejecte
 | Merged multi-column partitions (tuple dictionaries) | partition `n_cols` must be 1 | not built: would make an AND of several equalities one id compare; needs a writer decision on which columns to merge |
 | Decimal dtype, 16-bit floats | dtype codes stop at f8 (10) | **done** in revision 2 (section 14): dtype 11 f2, dtype 12 decimal64. 2-byte dtype codes are not needed (12 types) |
 | Implicit column and partition indexes | indexes are always written | rejected: it would save about 8 bytes per column and make the tables harder to validate |
-| In-place append, row-group container | append is a rewrite (section 12) | not built: it needs a new container (several groups, each with its own table of contents, and a chained footer) and therefore a new format version. A *dataset* (a directory of segment files, section 12) appends without rewriting anything |
+| In-place append, row-group container | append is a rewrite (section 12) | **done** as the container of section 15 (footer-less trailer chain, revision 3): segments appended after the last byte, column groups for new columns, `repair`. Not done: one global dictionary over chunks, the engine reading containers |
 | Row clustering of streamed data | clustering needs a global sort | not built: only tables held in memory (or spilled by the C writer) can be clustered |
 
 Optional records (section 6) need no new version: a reader that does not know a kind skips it, and ignoring one never changes an answer.
@@ -220,3 +220,48 @@ A file whose footer version is 2 may use the features below; a footer version 1 
   A datetime value gives a null for ops 1 to 5 when it is NaT (the smallest int64), or when it is more than 2^31 years, 2^35 months, 2^37 weeks, 2^40 days, 2^40 x 24 hours, 2^40 x 1440 minutes or 2^40 x 86400 seconds from the epoch, or (op 1) when its year does not fit int32; so does a null source. A bucket has no nulls of its own. Weeks (unit W) start at the epoch, so a tick of W is 7 days. A reader exposes virtual columns next to the stored ones; they cannot be written to, and a rewrite (append, compact) keeps the table. A condition on a year or a bucket is a condition on its source column (year 2023 is the range from 2023-01-01 up to but excluding 2024-01-01 in the unit of the column; bucket b is the range b x step up to but excluding (b + 1) x step), so zone maps and block filters prune it; a condition on another transform is checked on the computed values of the rows the other conditions leave.
 
 Conformance vectors: `conformance/revision2.vcol`, `conformance/virtual.vcol` (the expected virtual values are in `virtual.json` under `$virtual`).
+
+## 15. Container files (format revision 3)
+
+A container is a file that holds a sequence of complete VCL9 images, **segments**, followed by a list of them and a trailer. Appending rows or adding columns writes new segments, a new list and a new trailer after the last byte of the file; no byte that is already there is changed, moved or reinterpreted. A segment is an ordinary VCL9 file of this specification (header, data, master, footer; footer version 1 or 2) that happens to lie inside a larger file, so it carries its own dictionaries, zone maps, filters, counts and checksums: a chunk of appended rows is self-contained, and everything in sections 1 to 14 applies to it unchanged. A reader opens a segment as the byte range `[off, off + len)` of the file (`off` a multiple of 8).
+
+```
+[ segment 0 | (pad) segment 1 | ... | list | trailer(72) | (pad) segment k | ... | list | trailer(72) ]
+  VCL9 image                                 generation 1                         generation g (the last)
+```
+
+A file that was written as a plain VCL9 file becomes a container by its first append: segment 0 is the original file, byte for byte, and the first trailer follows the new segments. A container starts with `VCL9` like any VCL9 file but ends with `TRLCVCLV` instead of `FLCVFCLV`, so a reader of footer versions 1 and 2 rejects it at the footer and never misreads it.
+
+**Trailer (72 bytes, at the end of the file).**
+
+| Off | Size | Field |
+|---|---|---|
+| 0 | 4 | `VCLT` |
+| 4 | 2 | version (3) |
+| 6 | 2 | reserved (0) |
+| 8 | 8 | file size (the end of this trailer) |
+| 16 | 8 | generation number (1 for the first trailer, then one more each) |
+| 24 | 8 | end of the previous generation: the size of the file before this append (for generation 1 the size of the original plain file, which is segment 0) |
+| 32 | 8 | offset of the segment list (multiple of 8) |
+| 40 | 4 | number of segments `n` |
+| 44 | 4 | number of column groups |
+| 48 | 8 | total rows |
+| 56 | 4 | CRC-32 of the segment list |
+| 60 | 4 | CRC-32 of trailer bytes 0..60 |
+| 64 | 8 | `TRLCVCLV` |
+
+**Segment list** (`n` entries of 48 bytes, ending exactly where the trailer starts): `off`, `len`, `row_start`, `nrows` (u64 each), `group` (u32), `flags` (u32, 0), `footer_crc` (u32: CRC-32 of the segment's last 72 bytes, which binds the list to the segment's master checksum), reserved (u32, 0). The list holds every segment of the file, the older ones first, unchanged.
+
+**Column groups.** The segments of one group hold the same columns, in the same order and with the same decoded types, and tile the rows `0..total` in order (the first starts at row 0, each next starts where the previous ended). Several groups hold different columns of the same rows: adding columns appends one segment holding only the new columns for all existing rows, as a new group; appending rows afterwards writes one segment per group. A column name is in exactly one group (virtual columns of section 14 belong to the group of their source column). A segment never refers to another segment: a virtual column reads a column of its own segment.
+
+**Reader checks** (a failed check rejects the file): the trailer fields and both CRCs; the list ends where the trailer starts; every entry lies inside `[0, list offset)`, the entries do not overlap, `row_start + nrows` is within the total, the group number is below the group count, `flags` and the reserved field are 0, and `footer_crc` matches the segment's footer; every group tiles the rows; each segment opens as a VCL9 image with `nrows` rows; the segments of a group agree on column names, order and decoded types (a column may be stored scaled in one segment and plain in another when both decode to the same type). A reader never repairs a file: one that does not end in a trailer or a footer is refused.
+
+**Full check (`verify`).** Walks the chain: the previous end of each generation is the end of an earlier valid trailer, or (for generation 1) of segment 0; each older list is a prefix of the next; every byte of the file is a segment, a list or trailer of some generation, or zero padding; every segment verifies as in section 7.
+
+**Appending.** The writer takes the writers' lock (`<file>.lock`, one appender at a time; a second one is refused) and then an exclusive advisory lock on the file itself, which readers hold shared only while they open it, so that nobody opens a half-written append; it checks that the file still ends where it started, then writes, in this order: the new segments, the new list, then (after the data is on disk) the trailer. A crash before the trailer is complete leaves a file that does not end in a valid trailer; readers refuse it and `repair` fixes it. Rows are appended in the types of the existing columns (a type change is refused before anything is written); a text column in a chunk without any value is written as a text column. Compaction rewrites a container as one plain VCL9 file.
+
+**Repair** is a separate function (`vcol.repair(path, fix=False, backup=None)`); readers and writers never call it. It finds the newest end of the file at which a trailer (or the original file's footer) is valid and every segment verifies, and reports the bytes after it as an incomplete append; with `fix=True` it cuts the file back there (after copying it to `backup` when given). When the only fault is a stale trailer checksum (the fields are sane and the list parses with the checksums recomputed), and every segment verifies, it recomputes the two trailer CRCs. A checksum is never recomputed over data that fails its own checks: repair falls back to an earlier generation, or reports that none verifies and changes nothing.
+
+**Not in this revision.** One global dictionary over all chunks (each chunk has its own; a lookup checks every chunk of the group), the special-values table and sparse columns, and the engine and datasets (section 12) reading containers: the engine opens plain files only.
+
+Conformance vector: `conformance/container.vcol`.
