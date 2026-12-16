@@ -82,10 +82,6 @@ class Merge(unittest.TestCase):
         for bad in ([["country"]], [["country", "country"]], [["country", "nope"]], [["country", "amt"]]):
             with self.assertRaises(ValueError, msg=bad):
                 vt.write_table(cols, self.dir.name + "/b.vcol", merge=bad)
-        nul = dict(cols)
-        nul["city"] = np.ma.MaskedArray(cols["city"], mask=np.arange(100) == 3)
-        with self.assertRaises(ValueError):
-            vt.write_table(nul, self.dir.name + "/b.vcol", merge=[["country", "city"]])
 
     def test_names_that_lie_are_rejected(self):
         import json
@@ -175,11 +171,10 @@ class MergeStream(unittest.TestCase):
         with self.assertRaises(ValueError):
             vs.write_stream(src, self.dir.name + "/c.vcol", merge=[["a", "b"]])
 
-    def test_nulls_and_bad_groups_are_refused(self):
+    def test_all_null_and_bad_groups_are_refused(self):
         from vcol import stream as vs
-        src = lambda: iter([{"a": np.ma.masked_array(["x", "y"], mask=[False, True]), "b": np.array([1, 2])}])
-        with self.assertRaises(ValueError):
-            vs.write_stream(src, self.dir.name + "/n.vcol", merge=[["a", "b"]])
+        with self.assertRaises(ValueError):                                          # a component of untyped nulls (None only) has no kind to merge
+            vs.write_stream(lambda: iter([{"a": np.array([None, None], dtype=object), "b": np.array([1, 2])}]), self.dir.name + "/n.vcol", merge=[["a", "b"]])
         with self.assertRaises(ValueError):
             vs.write_stream(lambda: iter([{"a": np.arange(3), "b": np.arange(3)}]), self.dir.name + "/n.vcol", merge=[["a", "nope"]])
 

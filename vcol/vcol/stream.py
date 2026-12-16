@@ -29,7 +29,7 @@ def _as_array(v):
         return v
     if isinstance(v, (list, tuple)):
         return np.asarray(v, dtype=object)
-    return np.asarray(v)
+    return v if isinstance(v, np.ndarray) else np.asarray(v)             # a DecimalColumn keeps its type (and its number of places)
 
 
 def rechunk(source, rows=CHUNK):
@@ -66,10 +66,16 @@ def rechunk(source, rows=CHUNK):
 
 
 # ----------------------------------------------------------------------------- logical columns
+def _rescale(x, frm, to):
+    """Unscaled decimal integers (or one integer) from `frm` places to `to` >= frm places."""
+    return x * (10 ** (to - frm)) if to != frm else x
+
+
 def _merge_plan(source, groups):
-    """One pass over the source for merged keys (SPEC section 17): the distinct strings (text), the smallest and largest value (integer) of every component
-    column. -> {column: (kind, minimum, radix, sorted strings or None)}. A text id is the rank of the string among the distinct ones, as the writer assigns it."""
-    from .table import _merge_classify
+    """One pass over the source for merged keys (SPEC section 17): for every component column its kind, whether it holds nulls, and what the codes need: the
+    distinct strings (text; with "" when there are nulls, as the writer's string table has it), the smallest and largest value (integer, datetime, decimal, float),
+    the number of decimal places (decimal, float). -> {column: dict(kind, mn, radix, nullable, scale, u)}; `radix` counts the null code."""
+    from .table import _merge_classify, MAX_FLOAT_SCALE
     names = []
     for g in groups:
         g = list(g)
@@ -81,89 +87,148 @@ def _merge_plan(source, groups):
         for n in names:
             if n not in ch:
                 raise ValueError(f"a merge group names the column {n!r}, which the table does not have")
-            kind, a = _merge_classify(n, _as_array(ch[n]))
-            if not len(a):
+            kind, a, valid, scale = _merge_classify(n, _as_array(ch[n]))
+            st = seen.setdefault(n, dict(kind=None, lo=None, hi=None, strs=set(), null=False, scale=0, rows=0))
+            st["rows"] += len(a)
+            if valid is not None and not valid.all():
+                st["null"] = True
+            if kind is None:
+                continue
+            if st["kind"] is not None and st["kind"] != kind:
+                raise ValueError(f"column {n!r} changes type between chunks")
+            st["kind"] = kind
+            av = a[valid] if valid is not None else a
+            if not len(av):
                 continue
             if kind == "t":
                 try:
                     import pyarrow as pa
-                    vals = pa.array(a.tolist(), type=pa.large_string()).dictionary_encode().dictionary.to_pylist()
+                    vals = pa.array(av.tolist(), type=pa.large_string()).dictionary_encode().dictionary.to_pylist()
                 except ImportError:
-                    vals = np.unique(a).tolist()
-                st = seen.setdefault(n, ["t", set()])
-                st[1].update(vals)
-            elif kind == "b":
-                seen.setdefault(n, ["b"])
-            else:
-                lo, hi = int(a.min()), int(a.max())
-                st = seen.setdefault(n, ["i", lo, hi])
-                st[1], st[2] = min(st[1], lo), max(st[2], hi)
-            if seen[n][0] != kind:
-                raise ValueError(f"column {n!r} changes type between chunks")
+                    vals = np.unique(av).tolist()
+                st["strs"].update(vals)
+            elif kind != "b":
+                if kind in "mf" and scale > st["scale"]:
+                    if kind == "m" and st["lo"] is not None:
+                        st["lo"], st["hi"] = _rescale(st["lo"], st["scale"], scale), _rescale(st["hi"], st["scale"], scale)
+                    st["scale"] = scale
+                lo, hi = av.min(), av.max()
+                if kind == "m":
+                    lo, hi = _rescale(int(lo), scale, st["scale"]), _rescale(int(hi), scale, st["scale"])
+                elif kind != "f":
+                    lo, hi = int(lo), int(hi)
+                else:
+                    lo, hi = float(lo), float(hi)
+                st["lo"] = lo if st["lo"] is None else min(st["lo"], lo)
+                st["hi"] = hi if st["hi"] is None else max(st["hi"], hi)
     plan = {}
     for n in names:
-        if n not in seen:
+        st = seen.get(n)
+        if st is None or st["rows"] == 0:
             raise ValueError(f"column {n!r} has no rows to merge")
-        st = seen[n]
-        if st[0] == "t":
-            u = sorted(st[1])
-            plan[n] = ("t", 0, len(u), np.array(u, dtype=object))
-        elif st[0] == "b":
-            plan[n] = ("b", 0, 2, None)
-        else:
-            if st[2] - st[1] + 1 >= 1 << 62:
+        kind, null = st["kind"], st["null"]
+        if kind is None:
+            raise ValueError(f"column {n!r} holds only nulls: there is nothing to merge")
+        mn, base, u = 0, 0, None
+        if kind == "t":
+            u = sorted(st["strs"] | ({""} if null else set()))
+            base = len(u)
+            u = np.array(u, dtype=object)
+        elif kind == "b":
+            base = 2
+        elif st["lo"] is not None:
+            lo, hi = st["lo"], st["hi"]
+            if kind == "f":
+                p = 10.0 ** st["scale"]
+                lo, hi = int(np.rint(lo * p)), int(np.rint(hi * p))
+            mn, base = lo, hi - lo + 1
+            if base >= 1 << 62:
                 raise ValueError(f"column {n!r}: the range of the values is too wide to merge")
-            plan[n] = ("i", st[1], st[2] - st[1] + 1, None)
+        if kind in "mf" and st["scale"] > (core.MAX_DECIMAL_SCALE if kind == "m" else MAX_FLOAT_SCALE):
+            raise ValueError(f"column {n!r}: too many decimal places to merge")
+        plan[n] = dict(kind=kind, mn=mn, radix=base + (1 if null else 0), nullable=null, scale=st["scale"] if kind in "mf" else 0, u=u)
     return plan
+
+
+def _merge_codes(n, c, a, valid, scale):
+    """int64 codes of one chunk of component column `n` under the plan entry `c` (null -> 0). The source must return the data of the planning pass."""
+    from .table import _float_scale
+    kind, mn, radix, null = c["kind"], c["mn"], c["radix"], c["nullable"]
+    again = f"column {n!r}: the source returned different data the second time it was read"
+    cnt = len(a)
+    if valid is not None and not valid.all() and not null:
+        raise ValueError(again)
+    av = a[valid] if valid is not None else a
+    if kind is None:                                           # a chunk of nothing but nulls
+        if not null and len(av):
+            raise ValueError(again)
+        return np.zeros(cnt, np.int64)
+    if kind == "t":
+        u = c["u"]
+        try:
+            import pyarrow as pa
+            import pyarrow.compute as pc
+            r = pc.index_in(pa.array(av.tolist(), type=pa.large_string()), value_set=pa.array(u.tolist(), type=pa.large_string()))
+            if r.null_count:
+                raise ValueError(again)
+            base = r.to_numpy(zero_copy_only=False).astype(np.int64)
+        except ImportError:
+            base = np.searchsorted(u, av.astype(object)).astype(np.int64)
+            if len(base) and (base.max() >= len(u) or (u[np.minimum(base, len(u) - 1)] != av.astype(object)).any()):
+                raise ValueError(again)
+    elif kind == "b":
+        base = av.astype(np.int64)
+    elif kind == "f":
+        p = 10.0 ** c["scale"]
+        m = np.rint(av * p)
+        if len(av) and (not np.isfinite(av).all() or float(np.abs(m).max()) >= 2.0 ** 52 or not np.array_equal(m / p, av)):
+            raise ValueError(again)
+        base = m.astype(np.int64) - mn
+    elif kind == "m":
+        if scale > c["scale"]:
+            raise ValueError(again)
+        base = _rescale(av.astype(np.int64), scale, c["scale"]) - mn
+    else:
+        base = av.astype(np.int64) - mn
+    shift = 1 if null else 0
+    if len(base) and (base.min() < 0 or base.max() >= radix - shift):
+        raise ValueError(again)
+    if valid is None:
+        return base + shift
+    out = np.zeros(cnt, np.int64)
+    out[valid] = base + shift
+    return out
 
 
 def _merged(source, groups):
     """`source` with the hidden key columns added to every chunk (the plan comes from one extra pass, so the source must be callable again)."""
     import json
-    from .table import MERGE, _merge_classify
+    from .table import MERGE, _merge_classify, _merge_spec_entry
     plan = _merge_plan(source, groups)
     specs = []
     for g in groups:
         spec, total = [], 1
         for n in g:
-            kind, mn, radix, _ = plan[n]
-            total *= radix
+            c = plan[n]
+            total *= c["radix"]
             if total >= 1 << 63:
                 raise ValueError(f"the columns {list(g)!r} have too many value combinations to merge")
-            spec.append([n, kind, mn, radix])
-        specs.append((MERGE + json.dumps(spec, separators=(",", ":")), spec))
+            spec.append(_merge_spec_entry(n, c["kind"], c["mn"], c["radix"], c["nullable"], c["scale"]))
+        specs.append((MERGE + json.dumps(spec, separators=(",", ":")), list(g)))
 
     def gen():
         for ch in source():
             ch = dict(ch)
             codes = {}
-            for n, (kind, mn, radix, u) in plan.items():
-                kk, a = _merge_classify(n, _as_array(ch[n]))
-                if kk != kind:
+            for n, c in plan.items():
+                kk, a, valid, scale = _merge_classify(n, _as_array(ch[n]))
+                if kk is not None and kk != c["kind"]:
                     raise ValueError(f"column {n!r} changes type between chunks")
-                if kind == "t":
-                    try:
-                        import pyarrow as pa
-                        import pyarrow.compute as pc
-                        r = pc.index_in(pa.array(a.tolist(), type=pa.large_string()), value_set=pa.array(u.tolist(), type=pa.large_string()))
-                        if r.null_count:
-                            raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
-                        codes[n] = r.to_numpy(zero_copy_only=False).astype(np.int64)
-                    except ImportError:
-                        r = np.searchsorted(u, a.astype(object)).astype(np.int64)
-                        if len(r) and (r.max() >= len(u) or (u[np.minimum(r, len(u) - 1)] != a.astype(object)).any()):
-                            raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
-                        codes[n] = r
-                elif kind == "b":
-                    codes[n] = a.astype(np.int64)
-                else:
-                    codes[n] = a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64)
-                    if len(a) and (codes[n].min() < 0 or codes[n].max() >= radix):
-                        raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
-            for name, spec in specs:
+                codes[n] = _merge_codes(n, c, a, valid, scale)
+            for name, g in specs:
                 key = None
-                for n, kind, mn, radix in spec:
-                    key = codes[n] if key is None else key * radix + codes[n]
+                for n in g:
+                    key = codes[n] if key is None else key * plan[n]["radix"] + codes[n]
                 ch[name] = key.astype(np.uint64)
             yield ch
     return gen

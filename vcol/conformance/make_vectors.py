@@ -80,6 +80,18 @@ def _merge(r, n=4000):
     return {"country": country, "city": city, "year": r.integers(1990, 2025, n).astype("i4"), "flag": r.random(n) < 0.3, "amt": np.round(r.random(n) * 100, 2)}
 
 
+def _merge_kinds(r, n=3000):
+    """Merged-key components of every kind (SPEC section 17): nullable text, integer and bool, a datetime with NaT, decimals and floats that are exact decimals."""
+    import decimal
+    names = np.array(["US", "DE", "", "é", "日本"], dtype=object)
+    return {"name": np.ma.MaskedArray(names[r.integers(0, 5, n)], mask=r.random(n) < 0.15), "n": np.ma.MaskedArray(r.integers(-5, 20, n).astype("i4"), mask=r.random(n) < 0.2),
+            "flag": np.ma.MaskedArray(r.random(n) < 0.4, mask=r.random(n) < 0.1),
+            "when": np.where(r.random(n) < 0.1, np.datetime64("NaT"), np.datetime64("2024-03-01", "s") + r.integers(0, 30, n).astype("m8[s]") * 60),
+            "price": np.array([decimal.Decimal(int(x)).scaleb(-2) for x in r.integers(100, 300, n)], dtype=object),
+            "tax": np.array([None if r.random() < 0.1 else decimal.Decimal(int(x)).scaleb(-3) for x in r.integers(0, 20, n)], dtype=object),
+            "cost": np.round(r.integers(0, 50, n) / 4, 2), "mcost": np.ma.MaskedArray(np.round(r.integers(0, 40, n) * 0.1, 1), mask=r.random(n) < 0.2)}
+
+
 def _virtual(r, n=3000):
     """A transform table (SPEC section 14): date parts of a datetime column (with a NaT) and a bucket of an integer column. The expected values of the virtual columns are
     computed here with numpy, independently of the library, and written under \"$virtual\" in the JSON."""
@@ -150,6 +162,7 @@ def vectors():
         "container": _container(r),
         "sparse": (_sparse(r), {}),
         "merge": (_merge(r), {"merge": [["country", "city"], ["city", "year", "flag"]]}),
+        "merge_kinds": (_merge_kinds(r), {"merge": [["name", "n"], ["flag", "n"], ["when", "name"], ["price", "tax"], ["cost", "mcost"]]}),
     }
 
 

@@ -26,7 +26,7 @@ def same(a, b):
         return bool((np.ma.getdata(a)[m] == np.ma.getdata(b)[m]).all())
     if b.dtype == object:
         return a.dtype == object and a.tolist() == b.tolist()
-    return a.dtype == b.dtype and np.array_equal(a, b, equal_nan=b.dtype.kind == "f")
+    return a.dtype == b.dtype and np.array_equal(a, b, equal_nan=b.dtype.kind in "fM")
 
 
 def table(n=30000, seed=3):

@@ -122,75 +122,110 @@ def _xforms(virtual):
     return out
 
 
+MERGE_KINDS = "tbidmf"
+MAX_FLOAT_SCALE = 9
+_NAT = int(np.iinfo(np.int64).min)
+
+
+def _float_scale(a):
+    """Smallest number of decimal places (0..9) at which every value of the float64 array `a` is an exact decimal (the nearest double to some n / 10^k), or None."""
+    if not len(a):
+        return 0
+    if not np.isfinite(a).all():
+        return None
+    for k in range(MAX_FLOAT_SCALE + 1):
+        p = 10.0 ** k
+        m = np.rint(a * p)
+        if float(np.abs(m).max()) < 2.0 ** 52 and np.array_equal(m / p, a):
+            return k
+    return None
+
+
 def _merge_classify(n, v):
-    """(kind, array) of a column that may be merged: "t" text, "b" bool, "i" integer (not u8: its values may not fit a signed key); no nulls."""
+    """(kind, values, valid, scale) of a column that may be merged (SPEC section 17). kind: "t" text, "b" bool, "i" integer (not u8: its values may not fit a
+    signed key), "d" datetime (ticks; NaT is a null), "m" decimal (unscaled int64 with `scale` places), "f" float64 whose values are exact decimals (`scale` = the
+    least number of places that makes them so), or None for a column that is all null. valid: bool array, None when there is no null. Values under a null are
+    fillers."""
+    valid = None
+    dscale = None
     if isinstance(v, np.ma.MaskedArray):
-        if np.ma.getmaskarray(v).any():
-            raise ValueError(f"column {n!r} has nulls: only columns without nulls can be merged")
+        m = np.ma.getmaskarray(v)
+        dscale = getattr(v, "_vcol_scale", None)
+        if m.any():
+            valid = ~m
         v = np.ma.getdata(v)
-    a = np.asarray(v)
+    a = v if isinstance(v, np.ndarray) else np.asarray(v)
+    if isinstance(a, core.DecimalColumn) or dscale is not None:
+        return "m", np.asarray(a).astype(np.int64), valid, int(dscale if dscale is not None else a._vcol_scale)
     if a.dtype == object:
         items = a.tolist()
-        if all(isinstance(x, str) for x in items):
-            pass
-        elif all(isinstance(x, (bool, np.bool_)) for x in items):
-            a = np.array(items, bool)
-        elif all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in items):
-            a = np.array(items, np.int64)
+        isnull = np.fromiter((x is None for x in items), bool, len(items))
+        if isnull.any():
+            valid = ~isnull if valid is None else valid & ~isnull
+        nn = [x for x in items if x is not None]
+        if not nn:
+            return None, a, valid if valid is not None else np.zeros(len(items), bool), None
+        import decimal
+        if all(isinstance(x, str) for x in nn):
+            a = np.array(["" if x is None else x for x in items], dtype=object)
+        elif all(isinstance(x, (bool, np.bool_)) for x in nn):
+            a = np.array([False if x is None else bool(x) for x in items], bool)
+        elif all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in nn):
+            try:
+                a = np.array([0 if x is None else int(x) for x in items], np.int64)
+            except OverflowError:
+                raise ValueError(f"column {n!r} has integers that do not fit eight bytes")
+        elif any(isinstance(x, decimal.Decimal) for x in nn) and all(isinstance(x, (decimal.Decimal, int)) and not isinstance(x, bool) for x in nn):
+            d = core.decimal_column(np.array(nn, dtype=object))
+            full = np.zeros(len(items), np.int64)
+            full[valid if valid is not None else slice(None)] = np.asarray(d).astype(np.int64)
+            return "m", full, valid, int(d._vcol_scale)
+        elif all(isinstance(x, (float, np.floating)) for x in nn):
+            a = np.array([0.0 if x is None else float(x) for x in items], np.float64)
         else:
-            raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
-    if a.dtype == object or a.dtype.kind in "US":
-        return "t", a
-    if a.dtype.kind == "b":
-        return "b", a
-    if a.dtype.kind in "iu":
-        return "i", a
-    raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+            raise ValueError(f"column {n!r} cannot be merged (text, bool, integer, datetime, decimal and exact-decimal float columns)")
+    k = a.dtype.kind
+    if k == "O" or k == "U":
+        return "t", a.astype(object) if k == "U" else a, valid, None
+    if k == "b":
+        return "b", a, valid, None
+    if k in "iu":
+        if a.dtype == np.dtype("u8"):
+            raise ValueError(f"column {n!r}: a uint64 column cannot be merged (its values may not fit a signed key)")
+        return "i", a, valid, None
+    if k == "M":
+        if np.datetime_data(a.dtype)[0] not in UNITS:
+            raise ValueError(f"column {n!r}: datetime unit {np.datetime_data(a.dtype)[0]!r} is not supported")
+        t = a.view("i8")
+        nat = t == _NAT
+        if nat.any():
+            valid = ~nat if valid is None else valid & ~nat
+        return "d", t, valid, None
+    if k == "f" and a.dtype == np.dtype("f8"):
+        sc = _float_scale(a[valid] if valid is not None else a)
+        if sc is None:
+            raise ValueError(f"column {n!r} cannot be merged: its values are not exact decimals of at most {MAX_FLOAT_SCALE} places (NaN and infinity are not allowed)")
+        return "f", a, valid, sc
+    raise ValueError(f"column {n!r} cannot be merged (text, bool, integer, datetime, decimal and exact-decimal float columns)")
+
+
+def _merge_spec_entry(name, kind, mn, radix, nullable, scale):
+    """The JSON element of one component: [column, kind, minimum, radix], with the null flag when the component is nullable, and the flag and the decimal
+    places for decimal and float components."""
+    e = [name, kind, mn, radix]
+    if kind in "mf":
+        e += [1 if nullable else 0, scale]
+    elif nullable:
+        e += [1]
+    return e
 
 
 def _merge_keys(cols, groups):
-    """Hidden merged-key columns (SPEC section 17): for each group of columns, one u8 column holding the mixed-radix key of the group's components (a text
-    column contributes its string id, a bool its value, an integer column value - minimum), so a condition on every column of the group is one equality on one
-    column. The column's name records the components: MERGE + JSON [[name, kind, minimum, radix], ...]. Returns {hidden name: keys}."""
-    import json
-    out = {}
-    for group in groups:
-        group = list(group)
-        if len(group) < 2 or len(set(group)) != len(group) or any(n not in cols for n in group):
-            raise ValueError(f"a merge group needs two or more different columns of the table: {group!r}")
-        spec, key, total = [], None, 1
-        for n in group:
-            kind, a = _merge_classify(n, cols[n])
-            if kind == "t":
-                mn = 0
-                try:                                         # pyarrow hashes the strings (fast); the rank is then taken over the distinct ones only
-                    import pyarrow as pa
-                    d = pa.array(a.tolist(), type=pa.large_string()).dictionary_encode()
-                    vals = d.dictionary.to_pylist()
-                    order = np.argsort(np.array(vals, dtype=object), kind="stable") if len(vals) < 1 << 24 else None
-                    if order is None:
-                        raise ImportError
-                    rank = np.empty(len(vals), np.int64)
-                    rank[order] = np.arange(len(vals))
-                    code, radix = rank[d.indices.to_numpy(zero_copy_only=False).astype(np.int64)], len(vals)
-                except ImportError:
-                    u, code = np.unique(a.astype(object) if a.dtype.kind != "O" else a, return_inverse=True)
-                    radix, code = len(u), code.astype(np.int64)
-            elif kind == "b":
-                mn, radix, code = 0, 2, a.astype(np.int64)
-            else:
-                mn = int(a.min())
-                radix = int(a.max()) - mn + 1
-                if radix >= 1 << 62:
-                    raise ValueError(f"column {n!r}: the range of the values is too wide to merge")
-                code = a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64)
-            total *= radix
-            if total >= 1 << 63:
-                raise ValueError(f"the columns {group!r} have too many value combinations to merge")
-            spec.append([n, kind, mn, radix])
-            key = code if key is None else key * radix + code
-        out[MERGE + json.dumps(spec, separators=(",", ":"))] = key.astype(np.uint64)
-    return out
+    """Hidden merged-key columns (SPEC section 17): for each group of columns, one u8 column holding the mixed-radix key of the group's components, so a condition
+    on every column of the group is one equality on one column. The column's name records the components. Returns {hidden name: keys}."""
+    from .stream import _merged
+    ch = next(iter(_merged(lambda: iter([cols]), [list(g) for g in groups])()))
+    return {k: v for k, v in ch.items() if k.startswith(MERGE)}
 
 
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
@@ -490,7 +525,8 @@ class Table:
 
     @staticmethod
     def _parse_merges(r):
-        """{hidden name: [(column, kind, minimum, radix), ...]} of the merged-key columns (SPEC section 17); every check a reader needs before it trusts the name."""
+        """{hidden name: [(column, kind, minimum, radix, nullable, scale), ...]} of the merged-key columns (SPEC section 17); every check a reader needs before it
+        trusts the name."""
         import json
         out = {}
         for ci, name in enumerate(r.names):
@@ -498,23 +534,78 @@ class Table:
                 continue
             try:
                 spec = json.loads(name[len(MERGE):])
-                comps = [(str(c[0]), str(c[1]), int(c[2]), int(c[3])) for c in spec]
+                comps = []
+                for c in spec:
+                    kind = str(c[1])
+                    if kind not in MERGE_KINDS or not 4 <= len(c) <= 6 or len(c) > 4 and c[4] not in (0, 1) or (kind in "mf") != (len(c) == 6) or kind not in "mf" and len(c) == 6:
+                        raise ValueError
+                    comps.append((str(c[0]), kind, int(c[2]), int(c[3]), bool(c[4]) if len(c) > 4 else False, int(c[5]) if len(c) > 5 else 0))
             except (ValueError, TypeError, IndexError):
                 raise LayoutError("bad merged-key column name")
             total = 1
             if len(comps) < 2 or len({c[0] for c in comps}) != len(comps) or r.parts[ci].dtype != np.dtype("u8") or ci in r.ext:
                 raise LayoutError("bad merged-key column")
-            for n, kind, mn, radix in comps:
+            for n, kind, mn, radix, null, scale in comps:
                 j = r.idx.get(n)
-                e = r.ext.get(j, dict(kind=K_PLAIN, valid=core.NO_COL)) if j is not None else None
-                want = {"t": K_TEXT, "b": K_BOOL, "i": K_PLAIN}.get(kind)
-                if e is None or n[0] == "\x00" or e["kind"] != want or e["valid"] != core.NO_COL or radix < 1 or total * radix >= 1 << 63:
+                e = r.ext.get(j, dict(kind=K_PLAIN, valid=core.NO_COL, param=0)) if j is not None else None
+                if e is None or n[0] == "\x00" or radix < 1 or (kind in "tb" and mn != 0) or total * radix >= 1 << 63:
                     raise LayoutError("bad merged-key column")
-                if kind == "i" and (r.parts[j].dtype.kind not in "iu" or r.parts[j].dtype == np.dtype("u8")) or kind == "b" and radix != 2:
+                ck, dt = e["kind"], r.parts[j].dtype
+                ok = {"t": ck == K_TEXT, "b": ck == K_BOOL and radix == 2 + null, "i": ck == K_PLAIN and dt.kind in "iu" and dt != np.dtype("u8"), "d": ck == K_DATETIME,
+                      "m": ck == core.K_DECIMAL and e["param"] == scale, "f": (ck == K_PLAIN and dt == np.dtype("f8") or ck == K_SCALED) and 0 <= scale <= MAX_FLOAT_SCALE}[kind]
+                has_valid = e["valid"] != core.NO_COL
+                if not ok or (kind != "d" and has_valid != null) or (kind == "d" and has_valid):
                     raise LayoutError("bad merged-key column")
                 total *= radix
             out[name] = comps
         return out
+
+    def _merge_code(self, n, kind, mn, radix, null, scale, v):
+        """The code of the value `v` of component `n`: an int, None when no row can hold the value, or False when this component's condition cannot be turned into a
+        code (the group is then left alone)."""
+        import decimal
+        if v is None:
+            return 0 if null else False
+        shift = 1 if null else 0
+        if kind == "t":
+            t = self._translate(n, v)
+            if t is None or n not in t:
+                return None
+            base = int(t[n])
+        elif kind == "b":
+            if not isinstance(v, (bool, np.bool_, int)) or v not in (0, 1):
+                return None
+            base = int(v)
+        elif kind == "i":
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+                return False
+            base = int(v) - mn
+        elif kind == "d":
+            try:
+                t = np.datetime64(v, UNITS[self._rec(n)[1]["param"]])
+            except (ValueError, TypeError):
+                return False
+            if np.isnat(t):
+                return 0 if null else None
+            base = int(t.astype("i8")) - mn
+        elif kind == "m":
+            try:
+                d = v if isinstance(v, decimal.Decimal) else decimal.Decimal(str(v)) if isinstance(v, float) else decimal.Decimal(v)
+            except (decimal.InvalidOperation, TypeError, ValueError):
+                return False
+            u = d.scaleb(scale)
+            if not u.is_finite() or u != u.to_integral_value():
+                return None
+            base = int(u) - mn
+        else:                                                    # "f": the value must be the nearest double to n / 10^scale
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+                return False
+            x, p = float(v), 10.0 ** scale
+            m = float(np.rint(x * p)) if np.isfinite(x) else float("nan")
+            if not np.isfinite(m) or abs(m) >= 2.0 ** 52 or m / p != x:
+                return None
+            base = int(m) - mn
+        return base + shift if 0 <= base < radix - shift else None
 
     def _merge_rewrite(self, preds):
         """Conditions on every column of a merged group become one equality on its key column. -> (conditions, True when no row can match)."""
@@ -525,35 +616,68 @@ class Table:
             if not all(c[0] in preds for c in comps):
                 continue
             vals = [preds[c[0]] for c in comps]
-            if any(v is None or isinstance(v, core.Range) for v in vals):
+            if any(isinstance(v, core.Range) for v in vals):
                 continue
             key, ok = 0, True
-            for (n, kind, mn, radix), v in zip(comps, vals):
-                t = self._translate(n, v)
-                if t is None or n not in t:
+            for (n, kind, mn, radix, null, scale), v in zip(comps, vals):
+                code = self._merge_code(n, kind, mn, radix, null, scale, v)
+                if code is None:
                     return preds, True
-                code = t[n]
-                if kind == "i":
-                    if isinstance(code, (bool, np.bool_)) or not isinstance(code, (int, np.integer)):
-                        ok = False
-                        break
-                    code = int(code) - mn
-                    if not 0 <= code < radix:
-                        return preds, True
-                key = key * radix + int(code)
+                if code is False:
+                    ok = False
+                    break
+                key = key * radix + code
             if ok:
                 for c in comps:
                     del preds[c[0]]
                 preds[mname] = key
         return preds, False
 
+    def _component_codes(self, n, kind, mn, radix, null, scale):
+        """int64 codes of component `n` in the stored row order, recomputed from the column (what verify compares the key column with)."""
+        i, e = self._rec(n)
+        r = self.r
+        bad = LayoutError("a merged-key component is outside its range")
+        valid = self._valid(e)
+        if kind == "d":
+            base = np.asarray(r.column(n)).astype(np.int64)
+            valid = base != _NAT
+            if not null and not valid.all():
+                raise bad
+        elif kind == "f":
+            raw = np.asarray(r.column(n))
+            x = raw / 10.0 ** e["param"] if e["kind"] == K_SCALED else raw.astype(np.float64)
+            p = 10.0 ** scale
+            xv = x[valid] if valid is not None else x
+            m = np.rint(xv * p)
+            if len(xv) and (not np.isfinite(xv).all() or float(np.abs(m).max()) >= 2.0 ** 52 or not np.array_equal(m / p, xv)):
+                raise bad
+            base = np.zeros(len(x), np.int64)
+            base[valid if valid is not None else slice(None)] = m.astype(np.int64) - mn
+            mn = 0
+        else:
+            base = np.asarray(r.column(n)).astype(np.int64)
+        if kind in "tb":
+            mn = 0
+        if kind != "f":
+            base = base - mn
+        shift = 1 if null else 0
+        bv = base[valid] if valid is not None else base
+        if len(bv) and (int(bv.min()) < 0 or int(bv.max()) >= radix - shift):
+            raise bad
+        if kind == "t" and null and int(e["count"]) + 1 != radix:
+            raise bad
+        if valid is None:
+            return base + shift
+        out = np.zeros(len(base), np.int64)
+        out[valid] = bv + shift
+        return out
+
     def _verify_merges(self):
         for mname, comps in self.merges.items():
             key = None
-            for n, kind, mn, radix in comps:
-                a = np.asarray(self.r.column(n)).astype(np.int64) - mn
-                if len(a) and (int(a.min()) < 0 or int(a.max()) >= radix):
-                    raise LayoutError("a merged-key component is outside its range")
+            for n, kind, mn, radix, null, scale in comps:
+                a = self._component_codes(n, kind, mn, radix, null, scale)
                 key = a if key is None else key * radix + a
             if not np.array_equal(np.asarray(self.r.column(mname)).astype(np.uint64), key.astype(np.uint64)):
                 raise LayoutError("a merged-key column does not match its components")

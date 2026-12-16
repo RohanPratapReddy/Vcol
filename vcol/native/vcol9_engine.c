@@ -435,10 +435,10 @@ int v9e_dataset_init(const char *dir, char *err, size_t errlen) {
     return rc < 0 ? V9E_ERR : 0;
 }
 
-/* ---- merged-key columns (SPEC section 17): the hidden column name is "\0merge:" + JSON [[column, kind, minimum, radix], ...] ---- */
+/* ---- merged-key columns (SPEC section 17): the hidden column name is "\0merge:" + JSON [[column, kind, minimum, radix(, nullable(, places))], ...] ---- */
 #define MERGE_PFX "\0merge:"
 #define MERGE_PFX_LEN 7
-typedef struct { uint32_t col; char kind; int64_t mn, radix; } MComp;
+typedef struct { uint32_t col; char kind; int64_t mn, radix; int null, scale; } MComp;      /* null: code 0 is the null, the others are shifted by one */
 typedef struct { uint32_t mcol, nc; MComp *c; } MGroup;
 typedef struct { uint32_t ng; MGroup *g; } SegMerge;
 
@@ -517,7 +517,8 @@ static int merge_parse(V9File *f, uint32_t mcol, MGroup *g) {
     while (p < e && *p == '[') {
         char name[512], kind[8];
         size_t nl, kl;
-        int64_t mn, radix;
+        int64_t mn, radix, flag = 0, scale = 0;
+        int nint = 0;
         p = jws(p + 1, e);
         if (!(p = jstr(p, e, name, sizeof name, &nl))) goto bad;
         p = jws(p, e); if (p >= e || *p != ',') goto bad; p = jws(p + 1, e);
@@ -526,20 +527,32 @@ static int merge_parse(V9File *f, uint32_t mcol, MGroup *g) {
         if (!(p = jint(p, e, &mn))) goto bad;
         p = jws(p, e); if (p >= e || *p != ',') goto bad; p = jws(p + 1, e);
         if (!(p = jint(p, e, &radix))) goto bad;
-        p = jws(p, e); if (p >= e || *p != ']') goto bad; p = jws(p + 1, e);
-        if (radix < 1 || (kind[0] != 't' && kind[0] != 'b' && kind[0] != 'i') || (kind[0] == 'b' && radix != 2)) goto bad;
+        p = jws(p, e);
+        if (p < e && *p == ',') { p = jws(p + 1, e); if (!(p = jint(p, e, &flag))) goto bad; nint++; p = jws(p, e); }
+        if (p < e && *p == ',') { p = jws(p + 1, e); if (!(p = jint(p, e, &scale))) goto bad; nint++; p = jws(p, e); }
+        if (p >= e || *p != ']') goto bad;
+        p = jws(p + 1, e);
+        int kmf = kind[0] == 'm' || kind[0] == 'f';
+        if (!strchr("tbidmf", kind[0]) || (flag != 0 && flag != 1) || (kmf ? nint != 2 : nint > 1)) goto bad;
+        if (radix < 1 || (kind[0] == 'b' && radix != 2 + flag) || ((kind[0] == 't' || kind[0] == 'b') && mn != 0)) goto bad;
+        if ((kind[0] == 'm' && (scale < 0 || scale > 18)) || (kind[0] == 'f' && (scale < 0 || scale > 9))) goto bad;
         total *= (unsigned __int128)radix;
         if (total >= ((unsigned __int128)1 << 63)) goto bad;
         uint32_t ci = UINT32_MAX, nc = v9_ncols(f);
         for (uint32_t i = 0; i < nc; i++) { uint32_t cl; const char *cn = v9_col_name(f, i, &cl); if (cl == nl && memcmp(cn, name, nl) == 0) { ci = i; break; } }
-        if (ci == UINT32_MAX || name[0] == 0 || v9_col_valid(f, ci) != V9_NO_COL) goto bad;
-        int ck = v9_col_kind(f, ci), dt = v9_col_dtype(f, ci);
+        if (ci == UINT32_MAX || name[0] == 0) goto bad;
+        int has_valid = v9_col_valid(f, ci) != V9_NO_COL;
+        int ck = v9_col_kind(f, ci), dt = v9_col_dtype(f, ci), dscale = v9_col_scale(f, ci);
+        if (kind[0] == 'd' ? has_valid : has_valid != (int)flag) goto bad;
         if (kind[0] == 't' && ck != V9_TEXT) goto bad;
         if (kind[0] == 'b' && ck != V9_BOOL) goto bad;
-        if (kind[0] == 'i' && (ck != V9_PLAIN || dt == 8 || dt == 9 || dt == 10 || dt == 11 || dt == 12)) goto bad;
+        if (kind[0] == 'i' && (ck != V9_PLAIN || dscale >= 0 || dt == 8 || dt == 9 || dt == 10 || dt == 11)) goto bad;
+        if (kind[0] == 'd' && ck != V9_DATETIME) goto bad;
+        if (kind[0] == 'm' && (ck != V9_PLAIN || dscale != (int)scale)) goto bad;
+        if (kind[0] == 'f' && !((ck == V9_PLAIN && dt == 10 && dscale < 0) || ck == V9_SCALED)) goto bad;
         for (uint32_t k = 0; k < g->nc; k++) if (g->c[k].col == ci) goto bad;
         if (g->nc == cap) { cap *= 2; MComp *nn = realloc(g->c, cap * sizeof *nn); if (!nn) goto bad; g->c = nn; }
-        g->c[g->nc++] = (MComp){ci, kind[0], mn, radix};
+        g->c[g->nc++] = (MComp){ci, kind[0], mn, radix, (int)flag, (int)scale};
         if (p < e && *p == ',') p = jws(p + 1, e);
     }
     if (p >= e || *p != ']' || jws(p + 1, e) != e || g->nc < 2) goto bad;
@@ -581,6 +594,7 @@ static int merge_rewrite(const SegMerge *sm, V9Pred *p, uint32_t *n) {
         if (g->nc > 64) continue;
         int ok = 1;
         for (uint32_t k = 0; k < g->nc && ok; k++) {
+            if (g->c[k].kind == 'f') { ok = 0; break; }                                   /* float components are rewritten by the Python layer only */
             uint32_t found = 0, cnt = 0;
             for (uint32_t j = 0; j < *n; j++) if (p[j].col == g->c[k].col) { found = j; cnt++; }
             if (cnt != 1 || p[found].op != 0 || p[found].is_float) ok = 0; else at[k] = found;
@@ -588,9 +602,14 @@ static int merge_rewrite(const SegMerge *sm, V9Pred *p, uint32_t *n) {
         if (!ok) continue;
         uint64_t key = 0;
         for (uint32_t k = 0; k < g->nc; k++) {
-            int64_t code = p[at[k]].i - (g->c[k].kind == 'i' ? g->c[k].mn : 0);
-            if (code < 0 || code >= g->c[k].radix) return -1;                           /* the value is outside the component's range: nothing matches */
-            key = key * (uint64_t)g->c[k].radix + (uint64_t)code;
+            const MComp *c = &g->c[k];
+            __int128 code;
+            if (c->kind == 'd' && p[at[k]].i == INT64_MIN) { if (!c->null) return -1; code = 0; }            /* NaT: the null code */
+            else {
+                code = (__int128)p[at[k]].i - (c->kind == 't' || c->kind == 'b' ? 0 : c->mn) + (c->null ? 1 : 0);
+                if (code < (c->null ? 1 : 0) || code >= c->radix) return -1;                              /* the value is outside the component's range: nothing matches */
+            }
+            key = key * (uint64_t)c->radix + (uint64_t)code;
         }
         uint32_t w = 0;
         for (uint32_t j = 0; j < *n; j++) {

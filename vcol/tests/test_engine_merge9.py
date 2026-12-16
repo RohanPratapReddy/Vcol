@@ -87,5 +87,46 @@ class EngineMerge(unittest.TestCase):
             ds.append(batch(1))
 
 
+@unittest.skipUnless(fast.available() and fast.writer_available(), "the C engine needs libvcol9.so and libzstd")
+class EngineMergeKinds(unittest.TestCase):
+    """Nullable, datetime and decimal components in datasets (float components are answered by the Python layer of a single file only)."""
+
+    def test_segments_with_nullable_datetime_and_decimal_components(self):
+        import decimal
+        D = decimal.Decimal
+        with tempfile.TemporaryDirectory(dir=TMP) as d:
+            ds = eng.Dataset.create(d + "/ds")
+            parts = []
+            for k in range(3):
+                r = np.random.default_rng(40 + k)
+                n = 5000
+                part = {"s": np.ma.masked_array(NAMES[r.integers(0, 4 + k, n)], mask=r.random(n) < 0.2),
+                        "n": np.ma.masked_array(r.integers(-3 + k, 9 + 2 * k, n).astype("i4"), mask=r.random(n) < 0.2),
+                        "t": np.where(r.random(n) < 0.1, np.datetime64("NaT"), np.datetime64("2024-01-01", "s") + r.integers(0, 6 + 3 * k, n).astype("m8[s]")),
+                        "p": np.array([D(int(x)).scaleb(-2) for x in r.integers(0, 6 + k, n)], dtype=object), "v": np.arange(k * n, (k + 1) * n)}
+                ds.append(part, merge=[["s", "n"], ["t", "s"], ["p", "n"]])
+                parts.append(part)
+            allc = {c: (np.ma.concatenate([p[c] for p in parts]) if isinstance(parts[0][c], np.ma.MaskedArray) else np.concatenate([p[c] for p in parts])) for c in parts[0]}
+            with ds.reader(workers=3) as rd:
+                cases = [{"s": "c1", "n": 2}, {"s": None, "n": 2}, {"s": "c2", "n": None}, {"s": None, "n": None}, {"s": "c1", "n": 99},
+                         {"t": np.datetime64("2024-01-01T00:00:03"), "s": "c0"}, {"t": None, "s": "c1"}, {"t": np.datetime64("2030-01-01T00:00:00"), "s": "c1"},
+                         {"p": D("0.03"), "n": 1}, {"p": D("0.03"), "n": None}, {"p": D("0.037"), "n": 1}]
+                for cond in cases:
+                    m = np.ones(len(allc["v"]), bool)
+                    for c, v in cond.items():
+                        a = allc[c]
+                        if isinstance(a, np.ma.MaskedArray):
+                            mk = np.ma.getmaskarray(a)
+                            m &= mk if v is None else (~mk & (np.ma.getdata(a) == v))
+                        elif a.dtype.kind == "M":
+                            m &= np.isnat(a) if v is None else (a == v)
+                        else:
+                            m &= np.array([x == v for x in a])
+                    want = allc["v"][m]
+                    got = rd.select(["v"], dict(cond))["v"]
+                    self.assertTrue(np.array_equal(np.sort(got), want), cond)
+                    self.assertEqual(rd.count(dict(cond)), len(want), cond)
+
+
 if __name__ == "__main__":
     unittest.main()
