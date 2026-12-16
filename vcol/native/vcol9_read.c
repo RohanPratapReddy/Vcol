@@ -1682,6 +1682,33 @@ int v9_count(V9File *f, const V9Pred *preds, uint32_t n, uint64_t *count, int *e
         }
         if (pl.always) { *count = f->nrows; if (exact_fast) *exact_fast = 1; return 0; }
     }
+    if (n == 1 && preds[0].col < f->nc && f->cols[preds[0].col].has_l0 && !f->cols[preds[0].col].isdict && f->cols[preds[0].col].l0.pack == P_SPARSE) {
+        /* one equality on a sparse column: the exceptions are counted block by block; the default target is the block's rows minus its exceptions */
+        Plan pl;
+        if (plan_pred(f, &f->ctx, &preds[0], &pl, err, errlen) != 0) { free(pl.cand); return -1; }
+        const Stream *S = pl.S;
+        if (!pl.never && !pl.always && !pl.rng && pl.raw_ok && pl.esz == S->isz) {
+            uint8_t t[8], v[8];
+            put_le(t, pl.want, (int)S->isz);
+            int is_def = memcmp(t, S->defv, (size_t)S->isz) == 0;
+            uint64_t tot = 0;
+            for (uint32_t b = 0; b < S->nb; b++) {
+                if (!pl.cand[b]) continue;
+                const uint8_t *pay; uint64_t cnt, plen;
+                if (blk_payload(f, &f->ctx, S, b, &pay, &cnt, &plen, err, errlen) != 0) { free(pl.cand); return -1; }
+                uint32_t w = rd32(pay), k = w & 0x3FFFFFFFu;
+                if (w == 0xFFFFFFFFu) { for (uint64_t j = 0; j < cnt; j++) tot += memcmp(pay + 4 + j * S->isz, t, (size_t)S->isz) == 0; continue; }
+                if (is_def) { tot += cnt - k; continue; }
+                for (uint32_t i = 0; i < k; i++) { sp_val(pay, k, i, (int)S->isz, (int)((w >> 30) & 1), v); tot += memcmp(v, t, (size_t)S->isz) == 0; }
+            }
+            free(pl.cand);
+            *count = tot;
+            if (exact_fast) *exact_fast = 1;
+            return 0;
+        }
+        free(pl.cand);
+        if (pl.never) return 0;
+    }
     uint64_t *rows = NULL, cnt = 0;
     if (v9_fetch(f, preds, n, &rows, &cnt, err, errlen) != 0) return -1;
     v9_free(rows);

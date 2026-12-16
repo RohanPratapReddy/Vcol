@@ -47,6 +47,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(info["columns"], 5)
         self.assertTrue(info["row_permutation"])
 
+    def test_inspect_sparse_container_and_repair(self):
+        import numpy as np
+        import vcol
+        d = os.path.join(self.dir.name if hasattr(self, "dir") else os.path.dirname(self.path), "cont")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "c.vcol")
+        a = np.zeros(200_000)
+        rg = np.random.default_rng(3)
+        m = rg.random(len(a)) < 0.005
+        a[m] = rg.normal(size=int(m.sum())) * 1e3
+        vcol.write_table({"x": a, "k": np.arange(200_000, dtype="i8")}, p)
+        rc, out, _ = run("inspect", p)
+        self.assertEqual(rc, 0)
+        self.assertIn("sparse", out)
+        self.assertIn("special values in use: Zero", out)
+        vcol.append_chunk(p, {"x": a[:100], "k": np.arange(100, dtype="i8")})
+        rc, out, _ = run("inspect", p)
+        self.assertEqual(rc, 0)
+        self.assertIn("container", out)
+        rc, out, _ = run("repair", p)
+        self.assertEqual(rc, 0)
+        self.assertIn(": ok", out)
+        good = open(p, "rb").read()
+        with open(p, "ab") as f:
+            f.write(b"half an append" * 50)
+        rc, out, _ = run("repair", p)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(open(p, "rb").read(), good + b"half an append" * 50)      # without --fix nothing changes
+        rc, out, _ = run("repair", p, "--fix")
+        self.assertEqual(rc, 0)
+        self.assertEqual(open(p, "rb").read(), good)
+        rc, out, _ = run("verify", p)
+        self.assertEqual(rc, 0)
+
     def test_verify_both_readers_and_corruption(self):
         self.assertEqual(run("verify", self.path)[1].strip(), "ok")
         self.assertEqual(run("verify", self.path, "--python")[1].strip(), "ok")

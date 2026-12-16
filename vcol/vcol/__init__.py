@@ -19,7 +19,7 @@ from .interop import read, write
 from .container import add_columns, advise, append_chunk, repair
 from .table import Table, append_stream, append_table, compact, compact_async, write_table
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 MEDIA_TYPE = "application/vnd.vcol"
 import mimetypes as _mimetypes  # noqa: E402
 

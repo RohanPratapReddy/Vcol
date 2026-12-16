@@ -822,7 +822,15 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
     e->base = calloc((size_t)e->man.nseg + 1, sizeof *e->base);
     e->handles = calloc((size_t)e->man.nseg * workers + 1, sizeof *e->handles);
     if (!e->base || !e->handles) goto fail;
-    for (uint32_t i = 0; i < e->man.nseg; i++) e->base[i + 1] = e->base[i] + e->man.segs[i].rows;
+    for (uint32_t i = 0; i < e->man.nseg; i++) {
+        /* The manifest is plain text: its row counts size every output buffer, so each is checked against the segment itself (one open of its header). */
+        V9File *sf = open_seg(dir, &e->man.segs[i], err, errlen);
+        if (!sf) goto fail;
+        uint64_t real = v9_nrows(sf);
+        v9_close(sf);
+        if (real != e->man.segs[i].rows || e->base[i] > UINT64_MAX / 2 - real) { seterr(0, err, errlen, "row count differs from the manifest: segment %s", e->man.segs[i].file); goto fail; }
+        e->base[i + 1] = e->base[i] + real;
+    }
     if (e->man.nseg) {
         e->meta = open_seg(dir, &e->man.segs[0], err, errlen);
         if (!e->meta) goto fail;
@@ -868,7 +876,11 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
     if (e->pool.n != workers) { seterr(0, err, errlen, "cannot start worker threads"); v9e_close(e); return NULL; }
     return e;
 fail:
-    seterr(0, err, errlen, "cannot open the engine (%s)", err && err[0] ? err : "out of memory");
+    {
+        char why[512];                                                      /* a copy: the format below writes into the same buffer */
+        snprintf(why, sizeof why, "%s", err && err[0] ? err : "out of memory");
+        seterr(0, err, errlen, "cannot open the engine (%s)", why);
+    }
     free(e->base);
     free(e->handles);
     if (e->meta) v9_close(e->meta);

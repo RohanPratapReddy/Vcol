@@ -121,6 +121,8 @@ class Sparse(unittest.TestCase):
                 self.assertTrue(np.array_equal(np.asarray(t.column("x")), a))
                 self.assertEqual(sorted(int(i) for i in t.fetch({"x": 99})), [40 * 8192 + 17])
                 self.assertEqual(len(t.fetch({"x": 0})), int((a == 0).sum()))
+                for v in (0, 99, int(a[33 * 8192 + 5]), 12345):
+                    self.assertEqual(t.count({"x": v}), int((a == v).sum()), v)      # counts from the block headers, dense blocks included
                 self.assertEqual(t.take("x", [33 * 8192 + 3, 40 * 8192 + 17, 0]).tolist(), [int(a[33 * 8192 + 3]), 99, 0])
         r = core.Reader(p)
         try:

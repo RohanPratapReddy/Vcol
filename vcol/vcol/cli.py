@@ -5,6 +5,7 @@
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
     vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|zero] [--raw-text] [--columns a,b] [--force]
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
+    vcol repair FILE [--fix] [--backup P]   (after an interrupted append: reports, and with --fix cuts the file back to its last good end; readers never repair)
     vcol advise FILE                (segments, column groups, and whether a compact is due; changes nothing)
     vcol compact FILE [--level N]   (re-encodes FILE at a higher zstd level, default 19; verified, replaces FILE only if smaller)
                  (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
@@ -56,12 +57,19 @@ def inspect(path, as_json):
             cols.append(dict(name=name.replace("\x00", "\\0"), dtype=P.dtype.str.lstrip("<|="), kind=KIND[e["kind"]] if e else "plain",
                              encoding=encoding_name(P), blocks=P.l0.nb if P.l0 else 0, dictionary=P.dn, stored_bytes=size,
                              zone_maps=P.l0 is not None and P.l0.nb > 1, nullable=bool(e and e["valid"] != core.NO_COL)))
+        used = getattr(r, "_used", None)
+        rows = ["NULL", "NaN", "+Inf", "-Inf", "Zero", "None", "NIL", "Undefined", "NA", "NaT", "One", "-One"]
         info = dict(format="VCL9", file_bytes=os.path.getsize(path), rows=r.nrows, columns=len([c for c in cols if not c["name"].startswith("\\0")]),
-                    row_permutation=t.perm_col is not None, data=cols)
+                    row_permutation=t.perm_col is not None, special_values=[rows[i] for i in range(12) if used and used >> i & 1] if used is not None else None,
+                    virtual=[dict(name=n, op=o, source=sc, step=pm) for n, o, sc, pm in t.transforms], data=cols)
     if as_json:
         print(json.dumps(info, indent=1))
         return
     print(f"VCL9  {info['file_bytes']:,} bytes  {info['rows']:,} rows  {info['columns']} columns" + ("  (row-permuted)" if info["row_permutation"] else ""))
+    if info["special_values"] is not None:
+        print("  special values in use: " + (", ".join(info["special_values"]) or "none"))
+    for v in info["virtual"]:
+        print(f"  virtual column {v['name']}: op {v['op']} of {v['source']}" + (f" (step {v['step']})" if v["step"] else ""))
     w = max(len(c["name"]) for c in cols)
     for c in cols:
         flags = ("nullable " if c["nullable"] else "") + ("zones" if c["zone_maps"] else "")
@@ -159,6 +167,10 @@ def main(argv=None):
     ap_.add_argument("src")
     ap_.add_argument("--skip-unsupported", action="store_true")
     ap_.add_argument("--level", type=int)
+    rp = sub.add_parser("repair")
+    rp.add_argument("file")
+    rp.add_argument("--fix", action="store_true", help="apply the repair (without it nothing is changed)")
+    rp.add_argument("--backup", help="copy the original here before changing it")
     ad = sub.add_parser("advise")
     ad.add_argument("file")
     k = sub.add_parser("compact")
@@ -187,6 +199,13 @@ def main(argv=None):
             from . import convert as vcol_convert
             r = vcol_convert.append_file(args.file, args.src, skip_unsupported=args.skip_unsupported, level=args.level)
             print(f"{args.file}: {r['rows_before']:,} + {r['rows_added']:,} = {r['rows']:,} rows")
+        elif args.cmd == "repair":
+            from . import container
+            r = container.repair(args.file, fix=args.fix, backup=args.backup)
+            print(f"{args.file}: {r['status']}" + (f", {r['dropped_bytes']:,} bytes after byte {r['truncate_to']:,} are an incomplete append" if r["truncate_to"] is not None else "")
+                  + (", stale checksums rebuilt" if r["rebuilt_checksums"] else "") + (" (repaired)" if r["fixed"] else ""))
+            if r["status"] not in ("ok",) and not r["fixed"]:
+                return 2
         elif args.cmd == "advise":
             from . import container
             r = container.advise(args.file)

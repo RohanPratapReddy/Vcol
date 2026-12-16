@@ -27,6 +27,10 @@ with Table("t.vcol") as t:                 # C reader when available, Python rea
 append_table("t.vcol", {"id": more_ids, "city": more_cities, "price": more_prices})   # rewrites the file; column types must match
 ```
 
+Containers, new columns and repair: `vcol.append_chunk(path, rows)` adds rows after the last byte of the file (a container, SPEC section 15) without rewriting it; `vcol.add_columns(path, cols)` adds columns as a new column group; `vcol.compact(path)` folds the segments back into one. After an interrupted append, `vcol repair FILE` reports what is left over and `--fix [--backup P]` cuts the file back to its last good end (readers never repair). `vcol advise FILE` says, from the file's shape, whether to compact; it changes nothing. A dataset takes a container with `Dataset.append_container`.
+
+Columns that are almost all one value (0, 1, -1, NaN, NaT, +/-Inf) are stored sparse (SPEC section 16): only the exceptions are kept, and an equality lookup scans only those. The writer picks this by itself. `write_table(..., merge=[["country", "city"]])` adds a hidden key column so that an AND of equalities on those columns is one equality (SPEC section 17). `vcol inspect` shows both, and the special values in use.
+
 Why vcol and when not to use it: [docs/WHY_VCOL.md](docs/WHY_VCOL.md) (including where it loses to Parquet and Arrow).
 
 Range conditions: `t.fetch({"age": vcol.Range(lo=30, hi=39), "city": "lima"})`, also in `vcol.read(..., where=...)` and `Reader.rows`; `lo_open` / `hi_open` exclude a bound; numbers, dates, scaled decimals, bools and text (bytewise order) are supported.

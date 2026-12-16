@@ -54,6 +54,25 @@ class DatasetTests(Base):
             self.assertEqual(np.ma.getmaskarray(whole["m"]).sum(), sum(int(p["m"].mask.sum()) for p in parts))
             self.assertEqual(rd.count({"grp": 3}), sum(int((p["grp"] == 3).sum()) for p in parts))
 
+    def test_manifest_row_count_must_match_the_segment(self):
+        ds = eng.Dataset.create(self.path)
+        ds.append(batch(0))
+        ds.append(batch(1))
+        man = os.path.join(self.path, sorted(f for f in os.listdir(self.path) if f.startswith("MANIFEST"))[-1])
+        lines = open(man).read().split("\n")
+        for i, ln in enumerate(lines):
+            if ln.startswith("seg "):
+                w = ln.split()
+                w[2] = str(int(w[2]) + 14449130196700)           # a damaged row count must not size any buffer
+                lines[i] = " ".join(w)
+                break
+        open(man, "w").write("\n".join(lines))
+        with self.assertRaises(Exception) as cm:
+            with ds.reader(workers=2) as rd:
+                rd.read(["id"])
+        self.assertNotIsInstance(cm.exception, MemoryError)
+        self.assertIn("row count", str(cm.exception))
+
     def test_schema_mismatch_and_failed_write_leave_nothing(self):
         ds = eng.Dataset.create(self.path)
         ds.append(batch(0))
