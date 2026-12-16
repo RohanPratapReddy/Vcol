@@ -196,7 +196,7 @@ These were designed in the earlier layout notes. Their fields are fixed (rejecte
 | Decimal dtype, 16-bit floats | dtype codes stop at f8 (10) | **done** in revision 2 (section 14): dtype 11 f2, dtype 12 decimal64. 2-byte dtype codes are not needed (12 types) |
 | Implicit column and partition indexes | indexes are always written | rejected: it would save about 8 bytes per column and make the tables harder to validate |
 | In-place append, row-group container | append is a rewrite (section 12) | **done** as the container of section 15 (footer-less trailer chain, revision 3): segments appended after the last byte, column groups for new columns, `repair`. The engine lists a container's segments as dataset segments (section 12, `Dataset.append_container`). Not built: one global dictionary over chunks (benchmarked: string lookup is at most 7.5% of a lookup at 256 chunks, compaction fixes the rest) |
-| Row clustering of streamed data | clustering needs a global sort | not built: only tables held in memory (or spilled by the C writer) can be clustered |
+| Row clustering of streamed data | clustering needs a global sort | **done**: `write_stream(cluster_by=)`, `vcol convert --cluster-by`, and appending to or compacting a clustered file stream through the C writer (spilled to disk); the sort holds about 27 bytes per row in memory, so memory is bounded by the row count, not by the table's width. A clustered file at most 256 MB wide is still rewritten in memory (faster there) |
 
 Optional records (section 6) need no new version: a reader that does not know a kind skips it, and ignoring one never changes an answer.
 

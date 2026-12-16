@@ -196,6 +196,8 @@ def _merge_keys(cols, groups):
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
                 threads=None, raw_text=False, virtual=None, merge=None):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict. Everything happens in C (see stream.py).
+    profile: "default", "zero", or "small" (written at the default level and returned at once; a background compaction at `level`, default 19, replaces the file
+    when it finishes, if smaller: summary["compaction"] is its Future, and the file must not be appended to before it is done).
     cluster_by: sort rows by this column and store the permutation (results stay in original row numbers).
     raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading.
     virtual: computed columns recorded in the file (format revision 2), evaluated when read and never stored: {"year": ("year", "ts"), "day": ("bucket", "id", 1000)}.
@@ -209,10 +211,18 @@ def write_table(columns, path, level=None, profile="default", allow=("bss", "del
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
     if merge:
         cols.update(_merge_keys(cols, merge))
+    if profile not in vs.PROFILES:
+        raise ValueError(f"profile must be one of {', '.join(vs.PROFILES)}")
+    small = profile == "small"
+    if small:                                  # written fast now, re-encoded at level 19 by a background compaction (summary["compaction"] is its Future)
+        profile, small_level, level = "default", (19 if level is None else level), None
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
-    return vs._write_c(None, path, lvl, store, allow, zero, threads, raw_text or zero, columns=cols, cluster_by=cluster_by, transforms=_xforms(virtual))
+    out = vs._write_c(None, path, lvl, store, allow, zero, threads, raw_text or zero, columns=cols, cluster_by=cluster_by, transforms=_xforms(virtual))
+    if small:
+        out["compaction"] = vs._compact_later(path, small_level, allow, threads)
+    return out
 
 
 APPEND_BATCH = 1 << 18
@@ -260,6 +270,8 @@ def _conform(chunk, types, names):
 def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads, raw_text=False):
     """Writes the rows of `path` followed by the rows of `new_source` to `tmp`. Returns (rows_before, rows_added)."""
     from . import stream as vs
+    if profile == "small":
+        raise ValueError('profile "small" is for new files: append at the default profile and call compact() afterwards')
     added = {"n": 0}
     with Table(path) as t:
         names, before = list(t.names), t.nrows
@@ -286,12 +298,20 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
     return before, added["n"]
 
 
+CLUSTER_MEMORY = 256 << 20          # a clustered file whose columns fit in this many bytes is rewritten in memory; a larger one is streamed (spilled to disk by the C writer)
+CLUSTER_BATCH_BYTES = 256 << 20    # memory for one batch of old rows while streaming
+
+
 def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile, allow, final_level, threads, raw_text):
-    """A clustered file is rewritten with the same clustering key (the file records it): clustering needs a global sort, so the whole table is held in
-    memory here, the old rows first and the new rows after them, then sorted again by the key."""
+    """A clustered file is rewritten with the same clustering key (the file records it), the old rows first and the new rows after them, then sorted again.
+    Small tables are held in memory for that. A table above CLUSTER_MEMORY bytes is streamed: the old rows are read in their original order in batches (a
+    batch of ORIGINAL row numbers is scattered over the clustered file, so batches are large and few) and the C writer spills and sorts on disk."""
     key = t.cluster_key
     if key is None and t.perm_col is not None:
         raise LayoutError("this clustered file does not record its key (written by an older version); rewrite it with write_table and cluster_by")
+    isz = sum(t.r.parts[t.r.idx[n]].dtype.itemsize if n in t.r.idx else 8 for n in names)
+    if before * isz > CLUSTER_MEMORY:
+        return _rewrite_clustered_stream(t, names, before, types, key, new_source, tmp, level, profile, allow, final_level, threads, raw_text, isz)
     parts = {n: [t.column(n)] for n in names}
     added = 0
     for ch in new_source():
@@ -309,6 +329,30 @@ def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile,
     write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text, virtual=t.transforms,
                 merge=[[c[0] for c in comps] for comps in t.merges.values()] or None)
     return before, added
+
+
+def _rewrite_clustered_stream(t, names, before, types, key, new_source, tmp, level, profile, allow, final_level, threads, raw_text, isz):
+    from . import stream as vs
+    added = {"n": 0}
+    batch = max(APPEND_BATCH, CLUSTER_BATCH_BYTES // max(isz, 1))
+
+    def source():
+        added["n"] = 0
+        for lo in range(0, before, batch):
+            ids = np.arange(lo, min(before, lo + batch), dtype=np.int64)
+            yield {n: t.take(n, ids) for n in names}
+        for ch in new_source():
+            ch = _conform(ch, types, names)
+            added["n"] += len(ch[names[0]])
+            yield ch
+    try:
+        vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text, transforms=_xforms(t.transforms),
+                        merge=[[c[0] for c in comps] for comps in t.merges.values()] or None, cluster_by=key)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return before, added["n"]
 
 
 def append_stream(path, new_source, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False):

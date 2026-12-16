@@ -169,18 +169,41 @@ def _merged(source, groups):
     return gen
 
 
-def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False, transforms=None, merge=None):
+def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False, transforms=None, merge=None, cluster_by=None):
     """Writes the VCL9 file `path` from `source` (see module doc) with the C writer. Returns a summary dict.
+    profile: "default"; "zero" (nothing compressed); "small": the plan's two-pass write: the file is written at the default level and returned at once, and a
+    background compaction at zstd level `level` (default 19) replaces it when done, if smaller; the summary has that Future under "compaction".
     merge=[[column, column, ...], ...]: hidden merged-key columns (SPEC section 17), as in write_table; the source is read once more first (to learn the
-    distinct values and the ranges), so it must be callable again."""
+    distinct values and the ranges), so it must be callable again.
+    cluster_by: a column name: the rows are sorted by it and the permutation is stored (as in write_table); streams of any size work, because the C writer spills
+    chunks to disk and sorts from the spill files. The sort itself still holds its order and keys for the whole table in memory (measured: about 27 bytes per row
+    on top of the writer's own working set), so memory is bounded by the number of rows, not by the table's width."""
     if not fast.writer_available():
         raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
+    if profile not in PROFILES:
+        raise ValueError(f"profile must be one of {', '.join(PROFILES)}")
     if merge:
         source = _merged(source, [list(g) for g in merge])
+    small = profile == "small"
+    if small:                                  # write fast now; the level-19 pass runs afterwards in the background (see below)
+        profile, small_level, level = "default", (19 if level is None else level), None
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
-    return _write_c(source, path, lvl, store, allow, zero, threads, raw_text or zero, transforms=transforms)
+    out = _write_c(source, path, lvl, store, allow, zero, threads, raw_text or zero, cluster_by=cluster_by, transforms=transforms)
+    if small:
+        out["compaction"] = _compact_later(path, small_level, allow, threads)
+    return out
+
+
+PROFILES = ("default", "zero", "small")
+
+
+def _compact_later(path, level, allow, threads):
+    """The second half of the "small" profile: a Future of table.compact(path, level) that runs on a background thread. The file is complete and readable as soon as
+    the write returns; the compaction replaces it (atomically, only if smaller) when it finishes. Do not append to or replace the file until the Future is done."""
+    from . import table as vt
+    return vt.compact_async(path, level=level, allow=allow, threads=threads)
 
 
 def _decimal_scales(kept, source):

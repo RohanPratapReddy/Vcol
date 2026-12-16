@@ -3,7 +3,7 @@
     vcol inspect FILE [--json]
     vcol verify  FILE [--python]
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
-    vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|zero] [--raw-text] [--columns a,b] [--force]
+    vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|zero|small] [--raw-text] [--cluster-by COL] [--columns a,b] [--force]
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
     vcol repair FILE [--fix] [--backup P]   (after an interrupted append: reports, and with --fix cuts the file back to its last good end; readers never repair)
     vcol advise FILE                (segments, column groups, and whether a compact is due; changes nothing)
@@ -183,7 +183,8 @@ def main(argv=None):
     c.add_argument("--to", dest="to_format", choices=["parquet", "arrow", "csv", "jsonl", "vcol"])
     c.add_argument("--skip-unsupported", action="store_true", help="drop columns of unsupported types instead of failing")
     c.add_argument("--level", type=int, help="zstd level for the stored blocks (default 3; 19 = smallest)")
-    c.add_argument("--profile", choices=["default", "zero"], default="default", help="zero = stored raw blocks (fastest reads, larger file)")
+    c.add_argument("--profile", choices=["default", "zero", "small"], default="default", help="zero = stored raw blocks (fastest reads, larger file); small = write at the default level, then re-encode at --level (default 19) and keep that if smaller")
+    c.add_argument("--cluster-by", help="sort the rows by this column and store the permutation (lookups on it skip blocks; reading restores the row order)")
     c.add_argument("--raw-text", action="store_true", help="store string tables uncompressed (bigger file, faster text reads)")
     c.add_argument("--columns", help="export only these columns (from .vcol)")
     c.add_argument("--force", action="store_true", help="overwrite the destination")
@@ -220,9 +221,12 @@ def main(argv=None):
         elif args.cmd == "convert":
             from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
-                      profile=args.profile, force=args.force, raw_text=args.raw_text, columns=args.columns.split(",") if args.columns else None)
+                      profile=args.profile, force=args.force, raw_text=args.raw_text, cluster_by=args.cluster_by, columns=args.columns.split(",") if args.columns else None)
             r = vcol_convert.convert(args.src, args.dst, **kw)
             print(f"{args.src} -> {args.dst}: {r['rows']:,} rows, {r['columns']} columns" + (f", skipped {', '.join(r['skipped'])}" if r.get("skipped") else ""))
+            if r.get("compaction"):
+                c = r["compaction"]
+                print(f"  compacted: {c['bytes_before']:,} -> {c['bytes_after']:,} bytes" + ("" if c["replaced"] else " (not smaller, kept as written)"))
         else:
             dump(args.file, args.columns.split(",") if args.columns else None, args.where, args.format, args.limit, args.row_id, sys.stdout)
     except (core.LayoutError, OSError, ValueError, KeyError, ImportError, NotImplementedError) as e:
