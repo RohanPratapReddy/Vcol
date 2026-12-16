@@ -9,6 +9,10 @@ HDR     = native/vcol9_read.h native/vcol9_engine.h native/vcol9_write.h
 # The same shared object is also loaded with ctypes for the plain C entry points, so locks and caches are one set per process.
 PY      ?= python3
 EXT     := $(shell $(PY) -c "import sysconfig;print(sysconfig.get_config_var('EXT_SUFFIX'))" 2>/dev/null)
+# macOS: a Python extension leaves the interpreter's symbols undefined at link time (resolved when it is loaded), and the system linker refuses that unless told.
+ifeq ($(shell uname -s),Darwin)
+EXTLD   = -undefined dynamic_lookup
+endif
 PYINC   := $(shell $(PY) -c "import sysconfig,numpy;print('-I'+sysconfig.get_paths()['include']+' -I'+numpy.get_include())" 2>/dev/null)
 
 all: ext
@@ -16,7 +20,7 @@ all: ext
 ext: vcol/_vcolc$(EXT)
 
 vcol/_vcolc$(EXT): $(SRC) native/vcol9_py.c $(HDR)
-	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -Wno-cast-function-type $(SAN) -shared -fPIC -fvisibility=default $(PYINC) $(SRC) native/vcol9_py.c -o $@ -ldl -lz -lm -lpthread
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -Wno-cast-function-type $(SAN) -shared -fPIC -fvisibility=default $(PYINC) $(SRC) native/vcol9_py.c -o $@ $(EXTLD) -ldl -lz -lm -lpthread
 
 vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread

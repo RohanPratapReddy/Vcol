@@ -139,6 +139,9 @@ class Dataset:
             if os.path.exists(tmp):
                 os.remove(tmp)
             raise
+        return self._publish_file(tmp, mode, txn, timeout, max_retries)
+
+    def _publish_file(self, tmp, mode, txn, timeout, max_retries):
         ver, retries, err = ctypes.c_uint64(), ctypes.c_uint32(), _errbuf()
         rc = _L().v9e_publish(_b(self.path), _b(tmp), int(mode == "pessimistic"), txn.id if txn else -1, int(timeout * 1000), max_retries,
                               ctypes.byref(ver), ctypes.byref(retries), err, len(err))
@@ -148,7 +151,9 @@ class Dataset:
     def append_container(self, path, mode="optimistic", txn=None, timeout=60.0, max_retries=100000):
         """Adds the segments of a container file (SPEC section 15) to the dataset in one commit: the file is copied into the dataset and each of its segments
         becomes a dataset segment (a byte range of the copy), so a table grown by append_chunk can be queried by the worker pool and the cache. The container
-        must have one column group (every segment holds every column) and the dataset's columns. The original file is not touched. Returns {version, retries}."""
+        must have the dataset's columns. A container with one column group is copied as it is. One with several (columns added later with add_columns: their
+        segments cover other row ranges) is rewritten as one plain segment, streaming, because a dataset segment is one file holding every column. The original
+        file is not touched. Returns {version, retries}."""
         import shutil
         from . import container
         if mode not in ("optimistic", "pessimistic"):
@@ -158,7 +163,16 @@ class Dataset:
                 raise LayoutError("not a container: use append for column data")
             tr = container.read_trailer(path)
             if tr["ngroups"] != 1:
-                raise LayoutError("a container with several column groups cannot be a dataset segment")
+                tmp = os.path.join(self.path, f".seg-{uuid.uuid4().hex}.part")
+                try:
+                    vt._rewrite(path, lambda: iter(()), tmp, None, "default", ("bss", "delta", "bits"), None, None)
+                    with open(tmp, "rb") as f:
+                        os.fsync(f.fileno())
+                except BaseException:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    raise
+                return self._publish_file(tmp, mode, txn, timeout, max_retries)
             segs = sorted(tr["segments"], key=lambda s: s["row_start"])
             tmp = os.path.join(self.path, f".seg-{uuid.uuid4().hex}.part")
             try:

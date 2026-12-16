@@ -60,9 +60,6 @@ class EngineContainer(unittest.TestCase):
         with self.assertRaises(vcol.LayoutError):
             ds.append_container(c)                                       # a plain file is not a container
         vcol.append_chunk(c, batch(1))
-        vcol.add_columns(c, {"extra": np.arange(6000)})
-        with self.assertRaises(vcol.LayoutError):
-            ds.append_container(c)                                       # two column groups
         d = self.dir.name + "/d.vcol"
         vcol.write_table({"other": np.arange(10)}, d)
         vcol.append_chunk(d, {"other": np.arange(10)})
@@ -70,6 +67,23 @@ class EngineContainer(unittest.TestCase):
         with self.assertRaises(eng.SchemaError):
             ds.append_container(d)                                       # other columns
         self.assertEqual([f for f in os.listdir(ds.path) if f.startswith(".seg")], [])
+
+    def test_several_column_groups_become_one_plain_segment(self):
+        c = self.dir.name + "/c.vcol"
+        vcol.write_table(batch(0), c)
+        vcol.append_chunk(c, batch(1))
+        vcol.add_columns(c, {"extra": np.arange(6000) * 3})            # a second group: its segment covers rows the first group holds in two segments
+        vcol.append_chunk(c, {**batch(2), "extra": np.arange(6000, 9000) * 3})
+        ds = eng.Dataset.create(self.dir.name + "/ds")
+        before = os.listdir(c and self.dir.name)
+        self.assertEqual(ds.append_container(c)["version"], 2)
+        with ds.reader(workers=2) as rd, vcol.Table(c) as t:
+            self.assertEqual(rd.nrows, t.nrows)
+            self.assertEqual(len(rd.files), 1)
+            for col in ("id", "grp", "extra", "v"):
+                self.assertTrue(np.array_equal(np.asarray(rd.read([col])[col]), np.asarray(t.column(col))), col)
+            self.assertEqual(sorted(rd.select(["id"], {"grp": 3, "extra": 9})["id"].tolist()), sorted(int(i) for i in t.take("id", t.fetch({"grp": 3, "extra": 9}))))
+        self.assertEqual(sorted(os.listdir(self.dir.name)), sorted(before + []))
 
 
 if __name__ == "__main__":

@@ -122,6 +122,32 @@ def _xforms(virtual):
     return out
 
 
+def _merge_classify(n, v):
+    """(kind, array) of a column that may be merged: "t" text, "b" bool, "i" integer (not u8: its values may not fit a signed key); no nulls."""
+    if isinstance(v, np.ma.MaskedArray):
+        if np.ma.getmaskarray(v).any():
+            raise ValueError(f"column {n!r} has nulls: only columns without nulls can be merged")
+        v = np.ma.getdata(v)
+    a = np.asarray(v)
+    if a.dtype == object:
+        items = a.tolist()
+        if all(isinstance(x, str) for x in items):
+            pass
+        elif all(isinstance(x, (bool, np.bool_)) for x in items):
+            a = np.array(items, bool)
+        elif all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in items):
+            a = np.array(items, np.int64)
+        else:
+            raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+    if a.dtype == object or a.dtype.kind in "US":
+        return "t", a
+    if a.dtype.kind == "b":
+        return "b", a
+    if a.dtype.kind in "iu":
+        return "i", a
+    raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+
+
 def _merge_keys(cols, groups):
     """Hidden merged-key columns (SPEC section 17): for each group of columns, one u8 column holding the mixed-radix key of the group's components (a text
     column contributes its string id, a bool its value, an integer column value - minimum), so a condition on every column of the group is one equality on one
@@ -134,24 +160,9 @@ def _merge_keys(cols, groups):
             raise ValueError(f"a merge group needs two or more different columns of the table: {group!r}")
         spec, key, total = [], None, 1
         for n in group:
-            v = cols[n]
-            if isinstance(v, np.ma.MaskedArray):
-                if np.ma.getmaskarray(v).any():
-                    raise ValueError(f"column {n!r} has nulls: only columns without nulls can be merged")
-                v = np.ma.getdata(v)
-            a = np.asarray(v)
-            if a.dtype == object:
-                items = a.tolist()
-                if all(isinstance(x, str) for x in items):
-                    pass
-                elif all(isinstance(x, (bool, np.bool_)) for x in items):
-                    a = np.array(items, bool)
-                elif all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in items):
-                    a = np.array(items, np.int64)
-                else:
-                    raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
-            if a.dtype == object or a.dtype.kind in "US":
-                kind, mn = "t", 0
+            kind, a = _merge_classify(n, cols[n])
+            if kind == "t":
+                mn = 0
                 try:                                         # pyarrow hashes the strings (fast); the rank is then taken over the distinct ones only
                     import pyarrow as pa
                     d = pa.array(a.tolist(), type=pa.large_string()).dictionary_encode()
@@ -165,16 +176,14 @@ def _merge_keys(cols, groups):
                 except ImportError:
                     u, code = np.unique(a.astype(object) if a.dtype.kind != "O" else a, return_inverse=True)
                     radix, code = len(u), code.astype(np.int64)
-            elif a.dtype.kind == "b":
-                kind, mn, radix, code = "b", 0, 2, a.astype(np.int64)
-            elif a.dtype.kind in "iu":
+            elif kind == "b":
+                mn, radix, code = 0, 2, a.astype(np.int64)
+            else:
                 mn = int(a.min())
                 radix = int(a.max()) - mn + 1
                 if radix >= 1 << 62:
                     raise ValueError(f"column {n!r}: the range of the values is too wide to merge")
-                kind, code = "i", (a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64))
-            else:
-                raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+                code = a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64)
             total *= radix
             if total >= 1 << 63:
                 raise ValueError(f"the columns {group!r} have too many value combinations to merge")
@@ -255,7 +264,7 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
     with Table(path) as t:
         names, before = list(t.names), t.nrows
         types = _first_row_types(t)
-        if t.perm_col is not None or t.merges:                  # held in memory: clustering needs a global sort, merged keys need every value
+        if t.perm_col is not None:                              # held in memory: clustering needs a global sort
             return _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
 
         def source():
@@ -268,7 +277,8 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
                 added["n"] += len(ch[names[0]])
                 yield ch
         try:
-            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text, transforms=_xforms(t.transforms))
+            vs.write_stream(source, tmp, level=level, profile=profile, allow=allow, final_level=final_level, threads=threads, raw_text=raw_text, transforms=_xforms(t.transforms),
+                            merge=[[c[0] for c in comps] for comps in t.merges.values()] or None)      # merged keys are rebuilt over the old and the new rows
         except BaseException:
             if os.path.exists(tmp):
                 os.remove(tmp)

@@ -435,7 +435,177 @@ int v9e_dataset_init(const char *dir, char *err, size_t errlen) {
     return rc < 0 ? V9E_ERR : 0;
 }
 
-/* The schema of an open file as one token: hex name, dtype, itemsize, kind, param, validity per column. */
+/* ---- merged-key columns (SPEC section 17): the hidden column name is "\0merge:" + JSON [[column, kind, minimum, radix], ...] ---- */
+#define MERGE_PFX "\0merge:"
+#define MERGE_PFX_LEN 7
+typedef struct { uint32_t col; char kind; int64_t mn, radix; } MComp;
+typedef struct { uint32_t mcol, nc; MComp *c; } MGroup;
+typedef struct { uint32_t ng; MGroup *g; } SegMerge;
+
+static int is_merge_name(const char *n, uint32_t l) { return l > MERGE_PFX_LEN && memcmp(n, MERGE_PFX, MERGE_PFX_LEN) == 0; }
+
+static const char *jws(const char *p, const char *e) { while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) p++; return p; }
+
+/* A JSON string at p (after the opening quote is checked) decoded to UTF-8 into buf (cap bytes); returns the position after the closing quote, or NULL. */
+static const char *jstr(const char *p, const char *e, char *buf, size_t cap, size_t *outlen) {
+    if (p >= e || *p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (p < e && *p != '"') {
+        uint32_t cp;
+        if (*p == '\\') {
+            if (++p >= e) return NULL;
+            switch (*p) {
+            case '"': cp = '"'; break; case '\\': cp = '\\'; break; case '/': cp = '/'; break; case 'b': cp = 8; break; case 'f': cp = 12; break;
+            case 'n': cp = 10; break; case 'r': cp = 13; break; case 't': cp = 9; break;
+            case 'u': {
+                if (e - p < 5) return NULL;
+                cp = 0;
+                for (int k = 1; k <= 4; k++) { char c = p[k]; cp = cp * 16 + (uint32_t)(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99); }
+                for (int k = 1; k <= 4; k++) { char c = p[k]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return NULL; }
+                p += 4;
+                if (cp >= 0xD800 && cp < 0xDC00) {                                  /* a surrogate pair */
+                    if (e - p < 7 || p[1] != '\\' || p[2] != 'u') return NULL;
+                    uint32_t lo = 0;
+                    for (int k = 3; k <= 6; k++) { char c = p[k]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return NULL; lo = lo * 16 + (uint32_t)(c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10); }
+                    if (lo < 0xDC00 || lo > 0xDFFF) return NULL;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    p += 6;
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) return NULL;
+                break;
+            }
+            default: return NULL;
+            }
+            p++;
+        } else { cp = (unsigned char)*p++; if (cp >= 0x80) { if (n + 1 > cap) return NULL; buf[n++] = (char)cp; continue; } }   /* raw UTF-8 bytes pass through */
+        if (cp < 0x80) { if (n + 1 > cap) return NULL; buf[n++] = (char)cp; }
+        else if (cp < 0x800) { if (n + 2 > cap) return NULL; buf[n++] = (char)(0xC0 | cp >> 6); buf[n++] = (char)(0x80 | (cp & 63)); }
+        else if (cp < 0x10000) { if (n + 3 > cap) return NULL; buf[n++] = (char)(0xE0 | cp >> 12); buf[n++] = (char)(0x80 | ((cp >> 6) & 63)); buf[n++] = (char)(0x80 | (cp & 63)); }
+        else { if (n + 4 > cap) return NULL; buf[n++] = (char)(0xF0 | cp >> 18); buf[n++] = (char)(0x80 | ((cp >> 12) & 63)); buf[n++] = (char)(0x80 | ((cp >> 6) & 63)); buf[n++] = (char)(0x80 | (cp & 63)); }
+    }
+    if (p >= e) return NULL;
+    *outlen = n;
+    return p + 1;
+}
+
+static const char *jint(const char *p, const char *e, int64_t *v) {
+    int neg = 0;
+    if (p < e && *p == '-') { neg = 1; p++; }
+    if (p >= e || *p < '0' || *p > '9') return NULL;
+    uint64_t x = 0;
+    while (p < e && *p >= '0' && *p <= '9') { if (x > (UINT64_MAX - 9) / 10 || x > (uint64_t)INT64_MAX / 10) return NULL; x = x * 10 + (uint64_t)(*p - '0'); p++; }
+    *v = neg ? -(int64_t)x : (int64_t)x;
+    return p;
+}
+
+/* Reads the merged-key column `mcol` of file f into g. 0 when the name and the columns it names are valid (the checks of Table._parse_merges), else -1: the
+ * caller then simply does not use the group (conditions on its columns stay as they are, which is always correct). */
+static int merge_parse(V9File *f, uint32_t mcol, MGroup *g) {
+    uint32_t l;
+    const char *nm = v9_col_name(f, mcol, &l);
+    memset(g, 0, sizeof *g);
+    if (!is_merge_name(nm, l) || v9_col_dtype(f, mcol) != 8 || v9_col_kind(f, mcol) != V9_PLAIN || v9_col_valid(f, mcol) != V9_NO_COL) return -1;
+    const char *p = nm + MERGE_PFX_LEN, *e = nm + l;
+    uint32_t cap = 4;
+    g->c = malloc(cap * sizeof *g->c);
+    if (!g->c) return -1;
+    g->mcol = mcol;
+    p = jws(p, e);
+    if (p >= e || *p != '[') goto bad;
+    p = jws(p + 1, e);
+    unsigned __int128 total = 1;
+    while (p < e && *p == '[') {
+        char name[512], kind[8];
+        size_t nl, kl;
+        int64_t mn, radix;
+        p = jws(p + 1, e);
+        if (!(p = jstr(p, e, name, sizeof name, &nl))) goto bad;
+        p = jws(p, e); if (p >= e || *p != ',') goto bad; p = jws(p + 1, e);
+        if (!(p = jstr(p, e, kind, sizeof kind, &kl)) || kl != 1) goto bad;
+        p = jws(p, e); if (p >= e || *p != ',') goto bad; p = jws(p + 1, e);
+        if (!(p = jint(p, e, &mn))) goto bad;
+        p = jws(p, e); if (p >= e || *p != ',') goto bad; p = jws(p + 1, e);
+        if (!(p = jint(p, e, &radix))) goto bad;
+        p = jws(p, e); if (p >= e || *p != ']') goto bad; p = jws(p + 1, e);
+        if (radix < 1 || (kind[0] != 't' && kind[0] != 'b' && kind[0] != 'i') || (kind[0] == 'b' && radix != 2)) goto bad;
+        total *= (unsigned __int128)radix;
+        if (total >= ((unsigned __int128)1 << 63)) goto bad;
+        uint32_t ci = UINT32_MAX, nc = v9_ncols(f);
+        for (uint32_t i = 0; i < nc; i++) { uint32_t cl; const char *cn = v9_col_name(f, i, &cl); if (cl == nl && memcmp(cn, name, nl) == 0) { ci = i; break; } }
+        if (ci == UINT32_MAX || name[0] == 0 || v9_col_valid(f, ci) != V9_NO_COL) goto bad;
+        int ck = v9_col_kind(f, ci), dt = v9_col_dtype(f, ci);
+        if (kind[0] == 't' && ck != V9_TEXT) goto bad;
+        if (kind[0] == 'b' && ck != V9_BOOL) goto bad;
+        if (kind[0] == 'i' && (ck != V9_PLAIN || dt == 8 || dt == 9 || dt == 10 || dt == 11 || dt == 12)) goto bad;
+        for (uint32_t k = 0; k < g->nc; k++) if (g->c[k].col == ci) goto bad;
+        if (g->nc == cap) { cap *= 2; MComp *nn = realloc(g->c, cap * sizeof *nn); if (!nn) goto bad; g->c = nn; }
+        g->c[g->nc++] = (MComp){ci, kind[0], mn, radix};
+        if (p < e && *p == ',') p = jws(p + 1, e);
+    }
+    if (p >= e || *p != ']' || jws(p + 1, e) != e || g->nc < 2) goto bad;
+    return 0;
+bad:
+    free(g->c);
+    memset(g, 0, sizeof *g);
+    return -1;
+}
+
+/* The merged-key groups of a segment (a group that does not parse is left out). */
+static void segmerge_load(V9File *f, SegMerge *sm) {
+    uint32_t nc = v9_ncols(f);
+    sm->ng = 0; sm->g = NULL;
+    for (uint32_t i = 0; i < nc; i++) {
+        uint32_t l;
+        const char *n = v9_col_name(f, i, &l);
+        if (!is_merge_name(n, l)) continue;
+        MGroup g;
+        if (merge_parse(f, i, &g) != 0) continue;
+        MGroup *ng = realloc(sm->g, ((size_t)sm->ng + 1) * sizeof *ng);
+        if (!ng) { free(g.c); continue; }
+        sm->g = ng; sm->g[sm->ng++] = g;
+    }
+}
+
+static void segmerge_free(SegMerge *sm) {
+    if (!sm) return;
+    for (uint32_t i = 0; i < sm->ng; i++) free(sm->g[i].c);
+    free(sm->g);
+    sm->g = NULL; sm->ng = 0;
+}
+
+/* Conditions on every column of a group become one equality on its key column. p[0..*n) are the segment's physical predicates. -1: no row can match. */
+static int merge_rewrite(const SegMerge *sm, V9Pred *p, uint32_t *n) {
+    for (uint32_t gi = 0; gi < sm->ng; gi++) {
+        const MGroup *g = &sm->g[gi];
+        uint32_t at[64];
+        if (g->nc > 64) continue;
+        int ok = 1;
+        for (uint32_t k = 0; k < g->nc && ok; k++) {
+            uint32_t found = 0, cnt = 0;
+            for (uint32_t j = 0; j < *n; j++) if (p[j].col == g->c[k].col) { found = j; cnt++; }
+            if (cnt != 1 || p[found].op != 0 || p[found].is_float) ok = 0; else at[k] = found;
+        }
+        if (!ok) continue;
+        uint64_t key = 0;
+        for (uint32_t k = 0; k < g->nc; k++) {
+            int64_t code = p[at[k]].i - (g->c[k].kind == 'i' ? g->c[k].mn : 0);
+            if (code < 0 || code >= g->c[k].radix) return -1;                           /* the value is outside the component's range: nothing matches */
+            key = key * (uint64_t)g->c[k].radix + (uint64_t)code;
+        }
+        uint32_t w = 0;
+        for (uint32_t j = 0; j < *n; j++) {
+            int drop = 0;
+            for (uint32_t k = 0; k < g->nc; k++) if (at[k] == j) drop = 1;
+            if (!drop) p[w++] = p[j];
+        }
+        p[w++] = (V9Pred){g->mcol, 0, (int64_t)key, 0.0, 0, 0, 0.0};
+        *n = w;
+    }
+    return 0;
+}
+
+/* The schema of an open file as one token: hex name, dtype, itemsize, kind, param, validity per column. The name of a merged-key column keeps its components
+ * and drops their minimum and radix, which differ from segment to segment (they come from that segment's own dictionaries). */
 static char *schema_sig(V9File *f) {
     uint32_t n = v9_ncols(f);
     size_t cap = 64;
@@ -446,7 +616,12 @@ static char *schema_sig(V9File *f) {
     for (uint32_t i = 0; i < n; i++) {
         uint32_t l;
         const unsigned char *nm = (const unsigned char *)v9_col_name(f, i, &l);
-        for (uint32_t k = 0; k < l; k++) p += sprintf(p, "%02x", nm[k]);
+        MGroup mg;
+        if (is_merge_name((const char *)nm, l) && merge_parse(f, i, &mg) == 0) {
+            p += sprintf(p, "merge");
+            for (uint32_t c = 0; c < mg.nc; c++) p += sprintf(p, ":%u%c", mg.c[c].col, mg.c[c].kind);
+            free(mg.c);
+        } else for (uint32_t k = 0; k < l; k++) p += sprintf(p, "%02x", nm[k]);
         p += sprintf(p, ",%d,%d,%d,%d,%d,%d;", v9_col_dtype(f, i), v9_col_itemsize(f, i), v9_col_kind(f, i), (int)v9_col_param(f, i), v9_col_valid(f, i) != V9_NO_COL, v9_col_scale(f, i));
     }
     return s;
@@ -793,6 +968,7 @@ struct V9Engine {
     Heap *heap;
     V9File **handles;        /* [seg * workers + worker], opened by the worker that uses it */
     V9File *meta;            /* first segment, read for column metadata only */
+    SegMerge *smg;           /* [seg]: the merged-key groups of each segment (they differ: radices come from the segment's own dictionaries) */
     uint32_t ncols;
     V9ColInfo *ci;           /* metadata of every column, built at open */
     pthread_t vthread;       /* background verification of every block (warm = lazy-verify) */
@@ -821,12 +997,14 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
     if (manifest_read(dir, v, &e->man, err, errlen)) { free(e); return NULL; }
     e->base = calloc((size_t)e->man.nseg + 1, sizeof *e->base);
     e->handles = calloc((size_t)e->man.nseg * workers + 1, sizeof *e->handles);
-    if (!e->base || !e->handles) goto fail;
+    e->smg = calloc((size_t)e->man.nseg + 1, sizeof *e->smg);
+    if (!e->base || !e->handles || !e->smg) goto fail;
     for (uint32_t i = 0; i < e->man.nseg; i++) {
         /* The manifest is plain text: its row counts size every output buffer, so each is checked against the segment itself (one open of its header). */
         V9File *sf = open_seg(dir, &e->man.segs[i], err, errlen);
         if (!sf) goto fail;
         uint64_t real = v9_nrows(sf);
+        segmerge_load(sf, &e->smg[i]);
         v9_close(sf);
         if (real != e->man.segs[i].rows || e->base[i] > UINT64_MAX / 2 - real) { seterr(0, err, errlen, "row count differs from the manifest: segment %s", e->man.segs[i].file); goto fail; }
         e->base[i + 1] = e->base[i] + real;
@@ -881,6 +1059,8 @@ fail:
         snprintf(why, sizeof why, "%s", err && err[0] ? err : "out of memory");
         seterr(0, err, errlen, "cannot open the engine (%s)", why);
     }
+    if (e->smg) for (uint32_t i = 0; i < e->man.nseg; i++) segmerge_free(&e->smg[i]);
+    free(e->smg);
     free(e->base);
     free(e->handles);
     if (e->meta) v9_close(e->meta);
@@ -908,6 +1088,8 @@ void v9e_close(V9Engine *e) {
         free(e->heap);
     }
     pthread_rwlock_destroy(&e->warm_lock);
+    if (e->smg) for (uint32_t i = 0; i < e->man.nseg; i++) segmerge_free(&e->smg[i]);
+    free(e->smg);
     free(e->base);
     free(e->ci); free(e->hidx);
     manifest_free(&e->man);
@@ -1814,6 +1996,10 @@ static int query_many_(V9Engine *e, uint32_t nq, const uint32_t *nw, const V9Whe
                     else if ((tx[t].op & V9P_HI) && f1 == 0) skip = 1;
                     else pp[npp++] = r;
                 }
+            }
+            if (!skip && e->smg[s].ng) {                                 /* conditions on all columns of a merged group become one equality on the segment's own key column */
+                uint32_t cnt = npp - b0;
+                if (merge_rewrite(&e->smg[s], pp + b0, &cnt) != 0) skip = 1; else npp = b0 + cnt;
             }
             if (skip) { npp = b0; continue; }
             segs[nj] = s; np[nj] = npp - b0; own[nj] = q; nj++;

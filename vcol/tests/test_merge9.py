@@ -135,5 +135,68 @@ class Merge(unittest.TestCase):
             self.assertEqual(len(t.merges), 1)
 
 
+@unittest.skipUnless(HAVE, "C extension not available")
+class MergeStream(unittest.TestCase):
+    """Streaming writes build the keys too: one extra pass learns the distinct values and ranges, the chunks then carry their keys."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(dir=TMP)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def source(self, parts=4):
+        chunks = [data(30_000, seed=10 + k) for k in range(parts)]
+        return chunks, lambda: iter(chunks)
+
+    def test_stream_keys_equal_the_in_memory_keys(self):
+        from vcol import stream as vs
+        chunks, src = self.source()
+        groups = [["country", "city"], ["city", "year", "flag"]]
+        p, q = self.dir.name + "/s.vcol", self.dir.name + "/t.vcol"
+        vs.write_stream(src, p, merge=groups)
+        vt.write_table({k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}, q, merge=groups)
+        with vt.Table(p) as a, vt.Table(q) as b:
+            a.verify()
+            self.assertEqual(a.merges, b.merges)
+            for name in a.merges:
+                self.assertTrue(np.array_equal(np.asarray(a.r.column(name)), np.asarray(b.r.column(name))))
+            allc = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}
+            want = np.flatnonzero((allc["country"] == "JP") & (allc["city"] == "c"))
+            self.assertEqual(a.fetch({"country": "JP", "city": "c"}).tolist(), want.tolist())
+
+    def test_a_source_that_changes_between_passes_is_refused(self):
+        from vcol import stream as vs
+        calls = {"n": 0}
+
+        def src():
+            calls["n"] += 1
+            yield {"a": np.array(["x", "y" if calls["n"] == 1 else "z"], dtype=object), "b": np.array([1, 2])}
+        with self.assertRaises(ValueError):
+            vs.write_stream(src, self.dir.name + "/c.vcol", merge=[["a", "b"]])
+
+    def test_nulls_and_bad_groups_are_refused(self):
+        from vcol import stream as vs
+        src = lambda: iter([{"a": np.ma.masked_array(["x", "y"], mask=[False, True]), "b": np.array([1, 2])}])
+        with self.assertRaises(ValueError):
+            vs.write_stream(src, self.dir.name + "/n.vcol", merge=[["a", "b"]])
+        with self.assertRaises(ValueError):
+            vs.write_stream(lambda: iter([{"a": np.arange(3), "b": np.arange(3)}]), self.dir.name + "/n.vcol", merge=[["a", "nope"]])
+
+    def test_append_stream_rebuilds_keys_without_holding_the_table(self):
+        chunks, src = self.source(2)
+        p = self.dir.name + "/a.vcol"
+        vt.write_table(chunks[0], p, merge=[["country", "city"]])
+        more = data(20_000, seed=77)
+        more["city"][:5] = "zz"                                   # a value the file did not have: the radix grows
+        vt.append_table(p, more)
+        with vt.Table(p) as t:
+            t.verify()
+            allc = {k: np.concatenate([chunks[0][k], more[k]]) for k in more}
+            self.assertEqual(t.fetch({"country": "JP", "city": "zz"}).tolist(), np.flatnonzero((allc["country"] == "JP") & (allc["city"] == "zz")).tolist())
+            self.assertEqual(t.count({"country": "US", "city": "a"}), int(((allc["country"] == "US") & (allc["city"] == "a")).sum()))
+            self.assertTrue(any("zz" not in n for n in t.merges))
+
+
 if __name__ == "__main__":
     unittest.main()

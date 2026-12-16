@@ -66,10 +66,117 @@ def rechunk(source, rows=CHUNK):
 
 
 # ----------------------------------------------------------------------------- logical columns
-def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False, transforms=None):
-    """Writes the VCL9 file `path` from `source` (see module doc) with the C writer. Returns a summary dict."""
+def _merge_plan(source, groups):
+    """One pass over the source for merged keys (SPEC section 17): the distinct strings (text), the smallest and largest value (integer) of every component
+    column. -> {column: (kind, minimum, radix, sorted strings or None)}. A text id is the rank of the string among the distinct ones, as the writer assigns it."""
+    from .table import _merge_classify
+    names = []
+    for g in groups:
+        g = list(g)
+        if len(g) < 2 or len(set(g)) != len(g):
+            raise ValueError(f"a merge group needs two or more different columns of the table: {g!r}")
+        names += [n for n in g if n not in names]
+    seen = {}
+    for ch in source():
+        for n in names:
+            if n not in ch:
+                raise ValueError(f"a merge group names the column {n!r}, which the table does not have")
+            kind, a = _merge_classify(n, _as_array(ch[n]))
+            if not len(a):
+                continue
+            if kind == "t":
+                try:
+                    import pyarrow as pa
+                    vals = pa.array(a.tolist(), type=pa.large_string()).dictionary_encode().dictionary.to_pylist()
+                except ImportError:
+                    vals = np.unique(a).tolist()
+                st = seen.setdefault(n, ["t", set()])
+                st[1].update(vals)
+            elif kind == "b":
+                seen.setdefault(n, ["b"])
+            else:
+                lo, hi = int(a.min()), int(a.max())
+                st = seen.setdefault(n, ["i", lo, hi])
+                st[1], st[2] = min(st[1], lo), max(st[2], hi)
+            if seen[n][0] != kind:
+                raise ValueError(f"column {n!r} changes type between chunks")
+    plan = {}
+    for n in names:
+        if n not in seen:
+            raise ValueError(f"column {n!r} has no rows to merge")
+        st = seen[n]
+        if st[0] == "t":
+            u = sorted(st[1])
+            plan[n] = ("t", 0, len(u), np.array(u, dtype=object))
+        elif st[0] == "b":
+            plan[n] = ("b", 0, 2, None)
+        else:
+            if st[2] - st[1] + 1 >= 1 << 62:
+                raise ValueError(f"column {n!r}: the range of the values is too wide to merge")
+            plan[n] = ("i", st[1], st[2] - st[1] + 1, None)
+    return plan
+
+
+def _merged(source, groups):
+    """`source` with the hidden key columns added to every chunk (the plan comes from one extra pass, so the source must be callable again)."""
+    import json
+    from .table import MERGE, _merge_classify
+    plan = _merge_plan(source, groups)
+    specs = []
+    for g in groups:
+        spec, total = [], 1
+        for n in g:
+            kind, mn, radix, _ = plan[n]
+            total *= radix
+            if total >= 1 << 63:
+                raise ValueError(f"the columns {list(g)!r} have too many value combinations to merge")
+            spec.append([n, kind, mn, radix])
+        specs.append((MERGE + json.dumps(spec, separators=(",", ":")), spec))
+
+    def gen():
+        for ch in source():
+            ch = dict(ch)
+            codes = {}
+            for n, (kind, mn, radix, u) in plan.items():
+                kk, a = _merge_classify(n, _as_array(ch[n]))
+                if kk != kind:
+                    raise ValueError(f"column {n!r} changes type between chunks")
+                if kind == "t":
+                    try:
+                        import pyarrow as pa
+                        import pyarrow.compute as pc
+                        r = pc.index_in(pa.array(a.tolist(), type=pa.large_string()), value_set=pa.array(u.tolist(), type=pa.large_string()))
+                        if r.null_count:
+                            raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
+                        codes[n] = r.to_numpy(zero_copy_only=False).astype(np.int64)
+                    except ImportError:
+                        r = np.searchsorted(u, a.astype(object)).astype(np.int64)
+                        if len(r) and (r.max() >= len(u) or (u[np.minimum(r, len(u) - 1)] != a.astype(object)).any()):
+                            raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
+                        codes[n] = r
+                elif kind == "b":
+                    codes[n] = a.astype(np.int64)
+                else:
+                    codes[n] = a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64)
+                    if len(a) and (codes[n].min() < 0 or codes[n].max() >= radix):
+                        raise ValueError(f"column {n!r}: the source returned different data the second time it was read")
+            for name, spec in specs:
+                key = None
+                for n, kind, mn, radix in spec:
+                    key = codes[n] if key is None else key * radix + codes[n]
+                ch[name] = key.astype(np.uint64)
+            yield ch
+    return gen
+
+
+def write_stream(source, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, threads=None, raw_text=False, transforms=None, merge=None):
+    """Writes the VCL9 file `path` from `source` (see module doc) with the C writer. Returns a summary dict.
+    merge=[[column, column, ...], ...]: hidden merged-key columns (SPEC section 17), as in write_table; the source is read once more first (to learn the
+    distinct values and the ranges), so it must be callable again."""
     if not fast.writer_available():
         raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
+    if merge:
+        source = _merged(source, [list(g) for g in merge])
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
