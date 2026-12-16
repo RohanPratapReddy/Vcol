@@ -450,7 +450,7 @@ def build(data, path, level=None, profile="default", allow=("bss", "delta", "bit
         f.write(out)
     cnt = {}
     for p in parts:
-        k = ("dict+" if p["enc"] & DICT else "") + {0: "plain", 3: "const", 4: "delta", 5: "bitpack", 6: "delta+bitpack"}[p["enc"] & 15] + ("+bss" if p["enc"] & BSS else "")
+        k = ("dict+" if p["enc"] & DICT else "") + {0: "plain", 3: "const", 4: "delta", 5: "bitpack", 6: "delta+bitpack", 7: "sparse"}[p["enc"] & 15] + ("+bss" if p["enc"] & BSS else "")
         cnt[k] = cnt.get(k, 0) + 1
     return {"file": len(out), "header": hdr_len, "master": len(master), "data": data_end - hdr_len, "encodings": cnt}
 

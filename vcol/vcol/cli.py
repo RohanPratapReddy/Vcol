@@ -28,11 +28,26 @@ KIND = {0: "plain", 1: "text", 2: "datetime", 3: "scaled-float", 4: "bool", 5: "
 def encoding_name(P):
     if not P.l0 and P.pack == core.P_CONST:
         return "constant"
-    pack = {0: "plain", 4: "delta", 5: "bit-packed", 6: "delta+bit-packed"}[P.pack]
+    pack = {0: "plain", 4: "delta", 5: "bit-packed", 6: "delta+bit-packed", 7: "sparse"}[P.pack]
     return ("dictionary+" if P.isdict else "") + pack + ("+byte-split" if P.bss else "")
 
 
 def inspect(path, as_json):
+    from . import container
+    if container.is_container(path):                                  # a container (SPEC section 15): its groups and segments, then every column
+        r = container.advise(path)
+        with vt.Table(path) as t:
+            info = dict(format="VCL9 container", file_bytes=r["bytes"], rows=r["rows"], columns=len(t.names), segments=r["segments"], groups=r["groups"],
+                        generation=t.generation, per_group=[dict(g, columns=list(t.group_names[g["group"]])) for g in r["per_group"]], findings=r["findings"])
+        if as_json:
+            print(json.dumps(info, indent=1))
+            return
+        print(f"VCL9 container  {info['file_bytes']:,} bytes  {info['rows']:,} rows  {info['columns']} columns  {info['segments']} segments in {info['groups']} column groups  generation {info['generation']}")
+        for g in info["per_group"]:
+            print(f"  group {g['group']}: {g['segments']} segments, {g['rows']:,} rows, {g['bytes']:,} bytes: {', '.join(g['columns'])}")
+        for f in info["findings"]:
+            print("  " + f)
+        return
     with core.Reader(path) as r, vt.Table(path, backend="python") as t:
         cols = []
         for i, name in enumerate(r.names):
