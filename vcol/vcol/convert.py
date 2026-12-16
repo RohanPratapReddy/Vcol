@@ -409,7 +409,7 @@ def from_vcol(src, dst, fmt=None, columns=None, force=False, compression="zstd")
                         w.write_batch(b)
             elif fmt == "csv":
                 import pyarrow.csv as pcsv
-                with pcsv.CSVWriter(tmp, schema) as w:
+                with pa.OSFile(tmp, "wb") as sink, pcsv.CSVWriter(sink, schema) as w:
                     w.write_batch(first)
                     for b in it:
                         w.write_batch(b)

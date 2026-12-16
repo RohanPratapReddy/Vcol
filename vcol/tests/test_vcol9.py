@@ -52,6 +52,6 @@ def bad(name, b):
     except proto.LayoutError: return True
 ok = [bad("data", bytes(bytearray(good[:info['header'] + 300]) + bytes([good[info['header'] + 300] ^ 1]) + good[info['header'] + 301:])),
       bad("trunc", good[:-1]), bad("append", good + b"\0"), bad("header", bytes([good[0]]) + good[1:60] + bytes([good[60] ^ 1]) + good[61:])]
-assert all(ok); print("tamper checks ok"); shutil.rmtree(T); print("all ok")
+assert all(ok); print("tamper checks ok"); shutil.rmtree(T, ignore_errors=True); print("all ok")
 
 shutil.rmtree(T, ignore_errors=True)
