@@ -1453,7 +1453,7 @@ typedef struct {
     uint8_t *data;
     uint64_t base;          /* byte offset of this segment's strings in data */
     uint64_t *rel;          /* n + 1 cumulative lengths within the segment */
-    uint32_t *ids;
+    uint32_t *ids;          /* byte offset of each row's string in the string table's body */
     HEntry *ent;
     uint32_t cnt;
     int rc; char err[256];
@@ -1485,7 +1485,7 @@ static void text_len_task(void *a, uint32_t wid) {
             uint32_t a0, b0;
             memcpy(&a0, tab + 4 * id, 4);
             memcpy(&b0, tab + 4 * (id + 1), 4);
-            j->ids[i] = (uint32_t)id;
+            j->ids[i] = a0;
             j->rel[i + 1] = j->rel[i] + (b0 - a0);
         }
     }
@@ -1497,11 +1497,11 @@ static void text_copy_task(void *a, uint32_t wid) {
     TextJob *j = a;
     if (!j->n || j->rc) return;
     const uint8_t *tab = j->ent->val, *body = tab + 4ull * (j->cnt + 1ull);
+    /* the strings sit in value order, so consecutive rows read scattered places: the start of a row a few steps ahead is fetched while the current one is copied */
+    enum { AHEAD = 6 };
     for (uint64_t i = 0; i < j->n; i++) {
-        uint32_t a0, b0;
-        memcpy(&a0, tab + 4 * (uint64_t)j->ids[i], 4);
-        memcpy(&b0, tab + 4 * ((uint64_t)j->ids[i] + 1), 4);
-        memcpy(j->data + j->base + j->rel[i], body + a0, b0 - a0);
+        if (i + AHEAD < j->n) { const uint8_t *q = body + j->ids[i + AHEAD]; __builtin_prefetch(q, 0, 0); __builtin_prefetch(q + 64, 0, 0); }
+        memcpy(j->data + j->base + j->rel[i], body + j->ids[i], j->rel[i + 1] - j->rel[i]);
         j->off[j->first + i] = j->base + j->rel[i];
     }
 }

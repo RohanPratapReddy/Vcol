@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1754,11 +1755,17 @@ int v9_take(V9File *f, uint32_t col, const uint64_t *rows, uint64_t n, void *out
 }
 
 /* ------------------------------------------------------------------ parallel multi-column read */
-typedef struct { uint32_t col; uint32_t blk; } Task;
+typedef struct { uint32_t col; uint32_t blk; uint32_t kind; } Task;       /* kind 0: a block of a plain column; 1: a block of a column's dictionary; 2: a block of ids to gather */
 typedef struct {
-    V9File *f; Col **cols; uint8_t **outs; uint8_t **dicts; const uint32_t *slot; Task *tasks; uint64_t ntasks, next;
+    V9File *f; Col **cols; uint8_t **outs; uint8_t **dicts; uint32_t *pend; Task *tasks; uint64_t ntasks, next;
     int failed; char err[256]; pthread_mutex_t mu;
 } Par;
+
+static void par_fail(Par *P, const char *err) {
+    pthread_mutex_lock(&P->mu);
+    if (!P->failed) { P->failed = 1; snprintf(P->err, sizeof P->err, "%s", err); }
+    pthread_mutex_unlock(&P->mu);
+}
 
 static void *par_worker(void *arg) {
     Par *P = (Par *)arg;
@@ -1773,18 +1780,24 @@ static void *par_worker(void *arg) {
         uint32_t slot = P->tasks[k].col, b = P->tasks[k].blk;
         Col *c = P->cols[slot];
         uint64_t isz = c->isz;
+        if (P->tasks[k].kind == 1) {                                /* a block of the dictionary: decoded into the column's dictionary buffer */
+            if (blk_decode(f, &x, &c->d, b, P->dicts[slot] + (uint64_t)b * c->d.bv * isz, err, sizeof err) != 0) { bad = 1; par_fail(P, err); continue; }
+            __atomic_fetch_sub(&P->pend[slot], 1, __ATOMIC_RELEASE);
+            continue;
+        }
         uint8_t *o = P->outs[slot] + (uint64_t)b * c->l0.bv * isz;
-        if (!c->isdict) { if (blk_decode(f, &x, &c->l0, b, o, err, sizeof err) != 0) bad = 1; continue; }
-        if (blk_decode(f, &x, &c->l0, b, x.tmp, err, sizeof err) != 0) { bad = 1; continue; }
+        if (!c->isdict) { if (blk_decode(f, &x, &c->l0, b, o, err, sizeof err) != 0) { bad = 1; par_fail(P, err); } continue; }
+        if (blk_decode(f, &x, &c->l0, b, x.tmp, err, sizeof err) != 0) { bad = 1; par_fail(P, err); continue; }
+        while (__atomic_load_n(&P->pend[slot], __ATOMIC_ACQUIRE) != 0) {     /* the dictionary blocks are all claimed before any id block: this wait is short */
+            if (__atomic_load_n(&P->failed, __ATOMIC_RELAXED)) { bad = 1; break; }
+            sched_yield();
+        }
+        if (bad) { snprintf(err, sizeof err, "dictionary could not be decoded"); continue; }
         uint64_t cnt = f->nrows - (uint64_t)b * c->l0.bv; if (cnt > c->l0.bv) cnt = c->l0.bv;
         uint32_t idw = c->l0.isz;
         if (gather(o, P->dicts[slot], c->dn, x.tmp, (int)idw, (int)isz, cnt) != 0) { snprintf(err, sizeof err, "dictionary id out of range"); bad = 1; }
     }
-    if (bad) {
-        pthread_mutex_lock(&P->mu);
-        if (!P->failed) { P->failed = 1; memcpy(P->err, err, sizeof err); }
-        pthread_mutex_unlock(&P->mu);
-    }
+    if (bad) par_fail(P, err);
     free(x.scratch); free(x.tmp);
     return NULL;
 }
@@ -1806,15 +1819,27 @@ int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *ou
         if (f->nrows > f->max_bytes / P.cols[i]->isz) { errf(err, errlen, "column exceeds the size limit"); goto done; }
         if (!P.cols[i]->isconst) total += P.cols[i]->l0.nb;
     }
-    for (uint32_t i = 0; i < n; i++) {                        /* dictionaries and constants are decoded once, serially */
+    P.pend = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
+    if (!P.pend) { errf(err, errlen, "out of memory"); goto done; }
+    for (uint32_t i = 0; i < n; i++) {                        /* a constant column is its single dictionary value (decoded here); the other dictionaries are decoded by the workers */
         Col *c = P.cols[i];
         if (!c->isdict) continue;
-        if (dict_load(f, &f->ctx, c, &P.dicts[i], 0, err, errlen) != 0) goto done;
-        if (c->isconst) for (uint64_t j = 0; j < f->nrows; j++) memcpy(P.outs[i] + j * c->isz, P.dicts[i], c->isz);
+        if (c->isconst) {
+            if (dict_load(f, &f->ctx, c, &P.dicts[i], 0, err, errlen) != 0) goto done;
+            for (uint64_t j = 0; j < f->nrows; j++) memcpy(P.outs[i] + j * c->isz, P.dicts[i], c->isz);
+            continue;
+        }
+        P.dicts[i] = (uint8_t *)malloc((size_t)c->dn * c->isz + 8);
+        if (!P.dicts[i]) { errf(err, errlen, "out of memory"); goto done; }
+        P.pend[i] = c->d.nb;
+        total += c->d.nb;
     }
     P.tasks = (Task *)malloc((size_t)(total ? total : 1) * sizeof(Task));
     if (!P.tasks) { errf(err, errlen, "out of memory"); goto done; }
-    for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b};
+    /* order: every dictionary block first, then the plain columns, then the id blocks (by then the dictionaries are done) */
+    for (uint32_t i = 0; i < n; i++) if (P.cols[i]->isdict && !P.cols[i]->isconst) for (uint32_t b = 0; b < P.cols[i]->d.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 1};
+    for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst && !P.cols[i]->isdict) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 0};
+    for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst && P.cols[i]->isdict) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 2};
     if (nthreads == 0) nthreads = cpu_threads();
     if (nthreads > P.ntasks) nthreads = (uint32_t)P.ntasks;
     if (nthreads == 0) { rc = 0; goto done; }
@@ -1830,7 +1855,7 @@ int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *ou
     rc = 0;
 done:
     if (P.dicts) for (uint32_t i = 0; i < n; i++) free(P.dicts[i]);
-    free(P.cols); free(P.outs); free(P.dicts); free(P.tasks); free(th);
+    free(P.cols); free(P.outs); free(P.dicts); free(P.tasks); free(P.pend); free(th);
     return rc;
 }
 

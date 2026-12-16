@@ -441,13 +441,16 @@ static int build_kinds(int dt, int allow, int bits, int zb, int zero, int delta_
     return n;
 }
 
-/* the first smallest encoding; *size = its stored size, or -1 */
+/* the smallest encoding (the first of equals); *size = its stored size, or -1. Byte-split values decode faster than plain ones when the data is high-entropy
+ * (the exponent plane compresses, the mantissa planes are stored as literals), so a byte-split candidate also wins when it is at most 2% larger. */
 static int pick(Worker *w, int dt, const uint8_t *a, size_t n, const Cfg *ks, int nk, int level, Cfg *best, int64_t *size) {
     *size = -1;
+    double adj = 0;
     for (int i = 0; i < nk; i++) {
         int64_t s = trial_size(w, dt, a, n, ks[i], level);
         if (s < 0) return -1;
-        if (*size < 0 || s < *size) { *size = s; *best = ks[i]; }
+        double q = ks[i].bss ? (double)s * 0.98 : (double)s;
+        if (*size < 0 || q < adj) { *size = s; *best = ks[i]; adj = q; }
     }
     return 0;
 }

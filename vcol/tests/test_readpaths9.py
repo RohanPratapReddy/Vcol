@@ -153,5 +153,49 @@ class ReadPathTests(unittest.TestCase):
                 t.verify()
 
 
+@unittest.skipUnless(HAVE, "C extension not available")
+class ParallelDictionaries(unittest.TestCase):
+    """read_all decodes the dictionary blocks of every column on the worker threads, then the id blocks; a damaged dictionary block must end the read with an
+    error (no waiting for a dictionary that will never be finished)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(dir=TMP)
+        r = np.random.default_rng(9)
+        n = 400_000
+        self.cols = {f"d{i}": r.normal(size=K)[r.integers(0, K, n)] for i, K in enumerate((300, 900, 3000, 9000, 20000, 30000, 600, 5000))}      # dictionary columns of several sizes
+        self.cols.update({"w": r.normal(size=n), "k": r.integers(0, 40, n).astype("i2"), "t": np.array(["a", "b", "c"], dtype=object)[r.integers(0, 3, n)]})
+        self.path = self.dir.name + "/p.vcol"
+        vt.write_table(self.cols, self.path)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_read_all_equals_the_single_column_reads(self):
+        with vt.Table(self.path) as t:
+            whole = t.read_all()
+            for n in self.cols:
+                self.assertTrue(np.array_equal(np.asarray(whole[n]), np.asarray(t.column(n))), n)
+            for n in ("d0", "d5", "w", "k"):
+                self.assertTrue(np.array_equal(np.asarray(whole[n]), self.cols[n]), n)
+
+    def test_a_damaged_dictionary_block_ends_the_read(self):
+        from vcol import core
+        r = core.Reader(self.path)
+        try:
+            P = r.parts[r.names.index("d3")]
+            self.assertTrue(P.d is not None)
+            off = P.d.off + int(P.d.starts[0]) + 20
+        finally:
+            r.close()
+        b = bytearray(open(self.path, "rb").read())
+        b[off] ^= 0x55
+        bad = self.dir.name + "/bad.vcol"
+        open(bad, "wb").write(b)
+        for _ in range(5):
+            with self.assertRaises(Exception):
+                with vt.Table(bad) as t:
+                    t.read_all()
+
+
 if __name__ == "__main__":
     unittest.main()
