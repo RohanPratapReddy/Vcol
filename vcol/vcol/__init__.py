@@ -16,7 +16,7 @@ fast (ctypes front end of the C reader), convert (Parquet / Arrow / CSV / JSONL 
 from .core import DecimalColumn, LayoutError, Range
 from .fast import available as c_reader_available
 from .interop import read, write
-from .container import add_columns, append_chunk, repair
+from .container import add_columns, advise, append_chunk, repair
 from .table import Table, append_stream, append_table, compact, compact_async, write_table
 
 __version__ = "0.9.0"
@@ -24,4 +24,4 @@ MEDIA_TYPE = "application/vnd.vcol"
 import mimetypes as _mimetypes  # noqa: E402
 
 _mimetypes.add_type(MEDIA_TYPE, ".vcol")
-__all__ = ["c_reader_available", "LayoutError", "Range", "Table", "write_table", "append_table", "append_stream", "append_chunk", "add_columns", "repair", "compact", "compact_async", "read", "write", "MEDIA_TYPE", "__version__"]
+__all__ = ["c_reader_available", "LayoutError", "Range", "Table", "write_table", "append_table", "append_stream", "append_chunk", "add_columns", "advise", "repair", "compact", "compact_async", "read", "write", "MEDIA_TYPE", "__version__"]

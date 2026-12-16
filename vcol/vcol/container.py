@@ -451,3 +451,44 @@ def repair(path, fix=False, backup=None):
         return rep
     rep["status"], rep["fixed"] = "repaired", True
     return rep
+
+
+def advise(path, add=None, max_segments=16, max_groups=8, small=0.02):
+    """Rule-based advice on how to keep `path` fast; nothing is changed. Returns a dict:
+    rows, bytes, segments, groups, per_group [{group, segments, rows, bytes, smallest_rows, small_segments}], probes (segments a condition touches), compact (bool),
+    findings (text), and, when `add` (a dict of new columns) is given, `add` = {new_bytes, as_group: {bytes_written, groups_after}, rewrite: {bytes_written}, choice}.
+    Rules: compaction is advised when a column group has more than `max_segments` segments (every condition visits each segment: zone maps and dictionaries are
+    per segment), when at least 4 segments of a group hold less than `small` of that group's rows each and they are more than half of its segments, or when
+    there are more than `max_groups` column groups. New columns are advised as a column group (nothing old is rewritten) unless that would pass `max_groups`;
+    then the whole table is rewritten with them (`compact` after `add_columns`, or `write_table`)."""
+    from . import table as vt
+    st = _state(path)
+    segs = st["segments"]
+    per, findings = [], []
+    for g in range(st["ngroups"]):
+        gs = [s for s in segs if s["group"] == g]
+        rows = sum(s["nrows"] for s in gs)
+        small_n = sum(1 for s in gs if rows and s["nrows"] < small * rows)
+        per.append(dict(group=g, segments=len(gs), rows=rows, bytes=sum(s["len"] for s in gs), smallest_rows=min((s["nrows"] for s in gs), default=0), small_segments=small_n))
+        if len(gs) > max_segments:
+            findings.append(f"group {g} has {len(gs)} segments (more than {max_segments}): every condition visits each one")
+        if len(gs) >= 4 and small_n * 2 > len(gs):
+            findings.append(f"group {g}: {small_n} of {len(gs)} segments hold under {small:.0%} of its rows")
+    if st["ngroups"] > max_groups:
+        findings.append(f"{st['ngroups']} column groups (more than {max_groups}): a condition on columns of different groups is answered per group and intersected")
+    out = dict(rows=st["rows"], bytes=st["size"], segments=len(segs), groups=st["ngroups"], per_group=per, probes=len(segs), compact=bool(findings), findings=findings)
+    if add:
+        cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in add.items()}
+        if {len(v) for v in cols.values()} != {st["rows"]}:
+            raise LayoutError(f"the new columns must have {st['rows']} rows")
+        tmp = f"{path}.advise{os.getpid()}"
+        try:
+            vt.write_table(cols, tmp)
+            new_bytes = os.path.getsize(tmp)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        group_ok = st["ngroups"] + 1 <= max_groups
+        out["add"] = dict(new_bytes=new_bytes, as_group=dict(bytes_written=new_bytes, groups_after=st["ngroups"] + 1),
+                          rewrite=dict(bytes_written=st["size"] + new_bytes), choice="add_columns" if group_ok else "rewrite")
+    return out

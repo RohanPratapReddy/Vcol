@@ -5,6 +5,7 @@
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
     vcol convert SRC DST [--skip-unsupported] [--level N] [--profile default|zero] [--raw-text] [--columns a,b] [--force]
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
+    vcol advise FILE                (segments, column groups, and whether a compact is due; changes nothing)
     vcol compact FILE [--level N]   (re-encodes FILE at a higher zstd level, default 19; verified, replaces FILE only if smaller)
                  (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
 
@@ -143,6 +144,8 @@ def main(argv=None):
     ap_.add_argument("src")
     ap_.add_argument("--skip-unsupported", action="store_true")
     ap_.add_argument("--level", type=int)
+    ad = sub.add_parser("advise")
+    ad.add_argument("file")
     k = sub.add_parser("compact")
     k.add_argument("file")
     k.add_argument("--level", type=int, default=19)
@@ -169,6 +172,14 @@ def main(argv=None):
             from . import convert as vcol_convert
             r = vcol_convert.append_file(args.file, args.src, skip_unsupported=args.skip_unsupported, level=args.level)
             print(f"{args.file}: {r['rows_before']:,} + {r['rows_added']:,} = {r['rows']:,} rows")
+        elif args.cmd == "advise":
+            from . import container
+            r = container.advise(args.file)
+            print(f"{args.file}: {r['rows']:,} rows, {r['bytes']:,} bytes, {r['segments']} segments in {r['groups']} column groups")
+            for line in r["findings"] or ["nothing to do"]:
+                print("  " + line)
+            if r["compact"]:
+                print("  advice: vcol compact FILE")
         elif args.cmd == "compact":
             r = vt.compact(args.file, level=args.level)
             print(f"{args.file}: {r['bytes_before']:,} -> {r['bytes_after']:,} bytes" + ("" if r["replaced"] else " (not smaller, kept as is)"))
