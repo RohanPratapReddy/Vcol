@@ -13,8 +13,8 @@ def extensions():
     if sys.platform == "win32":
         return []
     import numpy
-    return [Extension("vcol._vcolc", sources=["native/vcol9_read.c", "native/vcol9_engine.c", "native/vcol9_write.c", "native/vcol9_py.c"],
-                      depends=["native/vcol9_read.h", "native/vcol9_engine.h", "native/vcol9_write.h"], libraries=LIBS, include_dirs=[numpy.get_include()],
+    return [Extension("vcol._vcolc", sources=["native/vcol9_read.c", "native/vcol9_engine.c", "native/vcol9_write.c", "native/vcol.c", "native/vcol9_py.c"],
+                      depends=["native/vcol9_read.h", "native/vcol9_engine.h", "native/vcol9_write.h", "native/vcol.h"], libraries=LIBS, include_dirs=[numpy.get_include()],
                       extra_compile_args=["-O2", "-std=gnu11", "-fvisibility=default"],
                       define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")],
                       optional=os.environ.get("VCOL_REQUIRE_C") != "1")]            # release builds set VCOL_REQUIRE_C=1: a missing extension is an error there

@@ -4,3 +4,4 @@ recursive-include conformance *.vcol *.json *.py
 recursive-include tests *.py *.c
 recursive-include fuzz *.c
 include requirements.txt requirements-extras.txt
+recursive-include examples *.c

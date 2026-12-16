@@ -19,16 +19,52 @@ all: ext
 
 ext: vcol/_vcolc$(EXT)
 
-vcol/_vcolc$(EXT): $(SRC) native/vcol9_py.c $(HDR)
-	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -Wno-cast-function-type $(SAN) -shared -fPIC -fvisibility=default $(PYINC) $(SRC) native/vcol9_py.c -o $@ $(EXTLD) -ldl -lz -lm -lpthread
+vcol/_vcolc$(EXT): $(SRC) native/vcol.c native/vcol.h native/vcol9_py.c $(HDR)
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -Wno-cast-function-type $(SAN) -shared -fPIC -fvisibility=default $(PYINC) $(SRC) native/vcol.c native/vcol9_py.c -o $@ $(EXTLD) -ldl -lz -lm -lpthread
 
 vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread
 
-clean:
-	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan
+# libvcol: the C library (native/vcol.h). build/lib/libvcol.so, libvcol.a and vcol.pc; `make install PREFIX=/usr/local`. Needs only libc, zlib and (at run time, found with dlopen) libzstd.so.1.
+PREFIX  ?= /usr/local
+LIBDIR  = build/lib
+LIBSRC  = $(SRC) native/vcol.c
+LIBFLAGS = $(CFLAGS) -Wno-missing-field-initializers
+VERSION = $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/__init__.py)
 
-.PHONY: all clean ext
+lib: $(LIBDIR)/libvcol.so $(LIBDIR)/libvcol.a $(LIBDIR)/vcol.pc
+
+$(LIBDIR)/libvcol.so: $(LIBSRC) native/vcol.h $(HDR)
+	mkdir -p $(LIBDIR)
+	$(CC) $(LIBFLAGS) $(SAN) -shared -fPIC -fvisibility=hidden $(LIBSRC) -o $@ -ldl -lz -lm -lpthread
+
+$(LIBDIR)/libvcol.a: $(LIBSRC) native/vcol.h $(HDR)
+	mkdir -p $(LIBDIR)/obj
+	for f in $(LIBSRC); do $(CC) $(LIBFLAGS) $(SAN) -fPIC -c $$f -o $(LIBDIR)/obj/$$(basename $$f .c).o || exit 1; done
+	rm -f $@ && ar rcs $@ $(LIBDIR)/obj/*.o
+
+$(LIBDIR)/vcol.pc: vcol/__init__.py Makefile
+	mkdir -p $(LIBDIR)
+	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol (VCL9) columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: -ldl -lz -lm -lpthread\nCflags: -I$${includedir}\n' > $@
+
+tests/lib_check: tests/lib_check.c $(LIBDIR)/libvcol.a
+	$(CC) -O1 -g -Wall -Wextra -Wno-missing-field-initializers -std=gnu11 $(SAN) tests/lib_check.c $(LIBDIR)/libvcol.a -o $@ -ldl -lz -lm -lpthread
+
+libcheck: tests/lib_check
+	cd tests && ./lib_check
+
+install: lib
+	rm -f $(LIBDIR)/vcol.pc && $(MAKE) --no-print-directory $(LIBDIR)/vcol.pc PREFIX=$(PREFIX)
+	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
+	install -m 755 $(LIBDIR)/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
+	install -m 644 $(LIBDIR)/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
+	install -m 644 $(LIBDIR)/vcol.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/vcol.pc
+	install -m 644 native/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
+
+clean:
+	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan tests/lib_check tests/lib_check_asan
+
+.PHONY: all clean ext lib install libcheck
 
 # libFuzzer harness (needs clang). Checksums are skipped in this build only, so mutations reach the decoders.
 fuzz9: fuzz/fuzz_vcol9.c $(SRC) $(HDR)

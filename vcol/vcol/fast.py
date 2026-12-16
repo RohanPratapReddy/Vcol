@@ -44,7 +44,7 @@ class _WOpts(ctypes.Structure):
 
 _lib = None
 _ext = None
-SOURCES = ("vcol9_read.c", "vcol9_engine.c", "vcol9_write.c", "vcol9_py.c", "vcol9_read.h", "vcol9_engine.h", "vcol9_write.h")
+SOURCES = ("vcol9_read.c", "vcol9_engine.c", "vcol9_write.c", "vcol.c", "vcol9_py.c", "vcol9_read.h", "vcol9_engine.h", "vcol9_write.h", "vcol.h")
 
 
 def _ext_file():
