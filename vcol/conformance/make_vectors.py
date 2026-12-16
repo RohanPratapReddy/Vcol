@@ -129,6 +129,20 @@ def _container(r):
     return full, {"container": (a, steps)}
 
 
+def _virtual_text(r, n=2000):
+    """Text transforms (SPEC section 14, ops 7 and 8): characters and UTF-8 bytes of a text column with nulls and non-ASCII values."""
+    words = np.array(["", "a", "é", "日本語", "hello", "😀x", None], dtype=object)
+    return {"w": words[r.integers(0, 7, n)], "id": np.arange(n, dtype="i8")}
+
+
+VIRTUAL_TEXT = {"chars": ("length", "w"), "nbytes": ("bytes", "w")}
+
+
+def virtual_text_expected(cols):
+    w = cols["w"]
+    return {"chars": [None if x is None else len(x) for x in w], "nbytes": [None if x is None else len(x.encode()) for x in w]}
+
+
 def write_vector(cols, kw, path):
     kw = dict(kw)
     if "container" in kw:
@@ -163,6 +177,7 @@ def vectors():
         "sparse": (_sparse(r), {}),
         "merge": (_merge(r), {"merge": [["country", "city"], ["city", "year", "flag"]]}),
         "merge_kinds": (_merge_kinds(r), {"merge": [["name", "n"], ["flag", "n"], ["when", "name"], ["price", "tax"], ["cost", "mcost"]]}),
+        "virtual_text": (_virtual_text(r), {"virtual": VIRTUAL_TEXT}),
     }
 
 
@@ -171,7 +186,7 @@ if __name__ == "__main__":
         write_vector(cols, kw, f"{HERE}/{name}.vcol")
         exp = {k: jsonable(v) for k, v in cols.items()}
         if "virtual" in kw:
-            exp["$virtual"] = virtual_expected(cols)
+            exp["$virtual"] = virtual_expected(cols) if "ts" in cols else virtual_text_expected(cols)
         with open(f"{HERE}/{name}.json", "w") as f:
             json.dump(exp, f)
         print(name, os.path.getsize(f"{HERE}/{name}.vcol"), "bytes")

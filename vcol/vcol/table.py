@@ -9,12 +9,14 @@ VCL9 table layer: logical columns on top of the numeric core in core.py.
   row order   optional clustering by one column; hidden u4 "\\x00perm"      -> every result is in original row numbers
 """
 
+import decimal
 import math
 import os
+import struct
 
 import numpy as np
 
-from . import core
+from . import core, hist
 from .core import LayoutError
 
 K_PLAIN, K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM = 0, 1, 2, 3, 4, 5
@@ -101,7 +103,7 @@ def _decimals(data, scale, valid=None):
     return out
 
 
-VIRTUAL_OPS = {"year": 1, "month": 2, "day": 3, "hour": 4, "weekday": 5, "bucket": 6}
+VIRTUAL_OPS = {"year": 1, "month": 2, "day": 3, "hour": 4, "weekday": 5, "bucket": 6, "length": 7, "bytes": 8}
 
 
 def _xforms(virtual):
@@ -115,7 +117,7 @@ def _xforms(virtual):
         op, src = spec[0], spec[1]
         op = VIRTUAL_OPS.get(op) if isinstance(op, str) else op
         if op not in VIRTUAL_OPS.values() or not isinstance(src, str) or not isinstance(name, str):
-            raise ValueError(f"bad virtual column {name!r}: use (\"year\" | \"month\" | \"day\" | \"hour\" | \"weekday\", source) or (\"bucket\", source, step)")
+            raise ValueError(f"bad virtual column {name!r}: use (\"year\" | \"month\" | \"day\" | \"hour\" | \"weekday\", source) or (\"bucket\", source, step) or (\"length\" | \"bytes\", text source)")
         if isinstance(spec[0], str) and len(spec) > 2 and spec[0] != "bucket":
             raise ValueError(f"bad virtual column {name!r}: only a bucket has a step")
         out.append((name, op, src, int(spec[2]) if len(spec) > 2 else 0))
@@ -499,7 +501,10 @@ class Table:
         self.virtual = {}
         for name, op, src, pm in self.transforms:
             sk = r.ext.get(r.idx[src], {}).get("kind", K_PLAIN)
-            if op == VIRTUAL_OPS["bucket"]:
+            if op >= VIRTUAL_OPS["length"]:
+                if sk != K_TEXT:
+                    raise LayoutError("a virtual column reads a column of the wrong kind")
+            elif op == VIRTUAL_OPS["bucket"]:
                 if sk != K_PLAIN or r.parts[r.idx[src]].dtype.kind not in "iu" or r.parts[r.idx[src]].dtype == np.dtype("u8"):
                     raise LayoutError("a virtual column reads a column of the wrong kind")
             elif sk != K_DATETIME:
@@ -1035,6 +1040,8 @@ class Table:
     def _virtual_values(self, name, src):
         """The virtual column `name` from the values of its source column (datetime64 ticks or integers; nulls stay masked)."""
         op, _, pm = self.virtual[name]
+        if op >= VIRTUAL_OPS["length"]:
+            return self._text_virtual(op, src)
         mask = np.ma.getmaskarray(src) if isinstance(src, np.ma.MaskedArray) else None
         data = np.ma.getdata(src) if mask is not None else np.asarray(src)
         unit = UNITS.index(np.datetime_data(data.dtype)[0]) if op != 6 else 0
@@ -1044,6 +1051,21 @@ class Table:
             out, bad = fast.ext().transform(op, pm, ticks, unit)
         else:
             out, bad = core.virtual_values(op, pm, ticks, unit)
+        if bad is not None:
+            mask = bad if mask is None else (mask | bad)
+        return out if mask is None else np.ma.masked_array(out, mask=mask)
+
+    def _text_virtual(self, op, src):
+        """Length in characters (op 7) or UTF-8 bytes (op 8) of a text column; a null stays null."""
+        mask = np.ma.getmaskarray(src) if isinstance(src, np.ma.MaskedArray) else None
+        data = np.ma.getdata(src) if mask is not None else np.asarray(src, dtype=object)
+        if getattr(self.r, "native", False):
+            from . import fast
+            out, bad = fast.ext().text_transform(op, data)
+        else:
+            bad = np.array([not isinstance(s, str) for s in data], bool)
+            out = np.array([0 if b else len(s) if op == 7 else len(s.encode()) for s, b in zip(data, bad)], np.int32)
+            bad = bad if bad.any() else None
         if bad is not None:
             mask = bad if mask is None else (mask | bad)
         return out if mask is None else np.ma.masked_array(out, mask=mask)
@@ -1299,11 +1321,106 @@ class Table:
             ok &= (a < hi) if rg.hi_open else (a <= hi)
         return ok
 
+    def _hist_raw(self, name):
+        """(first, last, counts, is_float) of the histogram record of a stored column, or None; first and last are physical values."""
+        if not getattr(self.r, "native", False):
+            return None
+        i, e = self._rec(name)
+        h = self.r.f.histogram(name)
+        if h is None:
+            return None
+        k0, k1, counts = h
+        fl = self.r.parts[i].dtype.kind == "f" and e["kind"] != K_SCALED
+        if fl:
+            lo, hi = (struct.unpack("<d", struct.pack("<Q", k)) [0] for k in (k0, k1))
+        else:
+            lo, hi = (k - (1 << 64) if k >= 1 << 63 else k for k in (k0, k1))
+        return lo, hi, counts, fl
+
+    def histogram(self, name):
+        """The equi-width histogram of a numeric column (SPEC section 6, record kind 11): {"lo", "hi", "counts"} with the smallest and largest value as the column
+        returns them and 64 bucket counts, or None when the file has none for it (small columns, text, bool, nullable columns, columns with NaN or infinity)."""
+        h = self._hist_raw(name)
+        if h is None:
+            return None
+        lo, hi, counts, _ = h
+        e = self._rec(name)[1]
+        conv = lambda v: (np.datetime64(int(v), UNITS[e["param"]]) if e["kind"] == K_DATETIME else decimal.Decimal(int(v)).scaleb(-e["param"]) if e["kind"] == core.K_DECIMAL
+                          else v / 10.0 ** e["param"] if e["kind"] == K_SCALED else v)
+        return {"lo": conv(lo), "hi": conv(hi), "counts": counts}
+
+    def _hist_range(self, name, v):
+        """The physical values of `name` that satisfy a condition (a value or vcol.Range), as two ranges (a, b) of ints or doubles (None: open): the wide one holds
+        every such value and the narrow one only such values. None when the condition cannot be turned into a range."""
+        i, e = self._rec(name)
+        rg = v if isinstance(v, core.Range) else core.Range(lo=v, hi=v)
+        k = e["kind"]
+        isf = self.r.parts[i].dtype.kind == "f" and k != K_SCALED
+
+        def phys(x, up):                      # -> (physical bound rounded up for a lower bound and down for an upper one, whether it is exactly x)
+            if k == K_DATETIME:
+                return int(np.datetime64(x, UNITS[e["param"]]).astype("i8")), True
+            if k in (core.K_DECIMAL, K_SCALED):
+                d = (x if isinstance(x, decimal.Decimal) else decimal.Decimal(repr(float(x)) if isinstance(x, (float, np.floating)) else str(x))).scaleb(e["param"])
+                r = d.to_integral_value(decimal.ROUND_CEILING if up else decimal.ROUND_FLOOR)
+                return int(r), r == d
+            if isf:
+                return float(x), True
+            if isinstance(x, (float, np.floating)):
+                r = math.ceil(x) if up else math.floor(x)
+                return r, r == x
+            return int(x), True
+        try:
+            out = []
+            for x, up, open_ in ((rg.lo, True, rg.lo_open), (rg.hi, False, rg.hi_open)):
+                if x is None:
+                    out.append((None, None))
+                    continue
+                b, exact = phys(x, up)
+                out.append((b, b + (0 if not (open_ and exact) or isf else 1 if up else -1)))
+        except (TypeError, ValueError, OverflowError, decimal.InvalidOperation):
+            return None
+        return (out[0][0], out[1][0]), (out[0][1], out[1][1])
+
+    def estimate(self, preds):
+        """(low, high): bounds that hold for the number of rows where every condition holds, from the histograms alone (no block is read). Conditions are
+        values or vcol.Range on numeric columns; a column without a histogram (or a condition that is not a range) only caps the answer at the row count.
+        low == high is the exact count."""
+        self._wait()
+        n = self.nrows
+        lows, high = [], n
+        for name, v in preds.items():
+            if name in self.virtual or v is None or name not in self.r.idx or self.perm_col == name:
+                lows.append(0)
+                continue
+            h = self._hist_raw(name)
+            rg = self._hist_range(name, v) if h is not None else None
+            if h is None or rg is None:
+                lows.append(0)
+                continue
+            lo, hi, counts, fl = h
+            f = hist.bounds_float if fl else hist.bounds_int
+            lows.append(f(counts, lo, hi, *rg[1])[0])
+            high = min(high, f(counts, lo, hi, *rg[0])[1])
+        low = max(0, sum(lows) - (len(lows) - 1) * n) if lows else n
+        return min(low, high), high
+
+    def _verify_hist(self):
+        for name in self.names:
+            h = self._hist_raw(name) if not name.startswith("\0") else None
+            if h is None:
+                continue
+            lo, hi, counts, fl = h
+            c = hist.recount(self.r.column(name), fl, lo, hi)
+            if c is None or not np.array_equal(c, counts):
+                raise LayoutError("a histogram does not match its column")
+
     def verify(self):
         """Checks the whole file. Memory is one block per column, the dictionaries and one bit per row for a permutation."""
         self._wait()
         self.r.verify()
         self._verify_merges()
+        self._verify_hist()
         if not hasattr(self.r, "iter_column"):
             return True                    # the C reader's verify already checked text ids, bool, validity and the permutation
         valid_cols = {e["valid"] for e in self.r.ext.values() if e["valid"] != core.NO_COL}

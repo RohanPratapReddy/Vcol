@@ -513,6 +513,35 @@ static PyObject *xform_compute(PyObject *self, PyObject *args) {
     return Py_BuildValue("(NN)", out, inv);
 }
 
+/* text_transform(op, object array) -> (int32 array, invalid mask or None): virtual columns 7 (characters) and 8 (UTF-8 bytes) of a text column; None (a null) is invalid */
+static PyObject *text_transform(PyObject *self, PyObject *args) {
+    (void)self;
+    int op;
+    PyObject *arr;
+    if (!PyArg_ParseTuple(args, "iO", &op, &arr)) return NULL;
+    if (op != 7 && op != 8) return fail("bad transform");
+    PyArrayObject *a = (PyArrayObject *)PyArray_FROM_OTF(arr, NPY_OBJECT, NPY_ARRAY_IN_ARRAY);
+    if (!a) return NULL;
+    npy_intp n = PyArray_SIZE(a);
+    PyObject *out = PyArray_SimpleNew(1, &n, NPY_INT32), *inv = PyArray_SimpleNew(1, &n, NPY_BOOL);
+    if (!out || !inv) { Py_DECREF(a); Py_XDECREF(out); Py_XDECREF(inv); return NULL; }
+    int32_t *o = PyArray_DATA((PyArrayObject *)out);
+    uint8_t *iv = PyArray_DATA((PyArrayObject *)inv);
+    PyObject **s = PyArray_DATA(a);
+    int any = 0;
+    for (npy_intp i = 0; i < n; i++) {
+        PyObject *v = s[i];
+        if (!v || !PyUnicode_Check(v)) { o[i] = 0; iv[i] = 1; any = 1; continue; }
+        Py_ssize_t len = PyUnicode_GET_LENGTH(v);
+        if (op == 8) { if (!PyUnicode_AsUTF8AndSize(v, &len)) { Py_DECREF(a); Py_DECREF(out); Py_DECREF(inv); return NULL; } }
+        if (len > INT32_MAX) { o[i] = 0; iv[i] = 1; any = 1; continue; }
+        o[i] = (int32_t)len; iv[i] = 0;
+    }
+    Py_DECREF(a);
+    if (!any) { Py_DECREF(inv); return Py_BuildValue("(NO)", out, Py_None); }
+    return Py_BuildValue("(NN)", out, inv);
+}
+
 /* explicit signature handling (PyArg_ParseTuple with FSConverter needs the object kept alive) */
 static PyObject *write_columns_impl(PyObject *self, PyObject *args) {
     (void)self;
@@ -2109,6 +2138,21 @@ static PyObject *file_cluster_key(FileObj *self, PyObject *unused) {
     return PyUnicode_DecodeUTF8((const char *)k, (Py_ssize_t)n, "strict");
 }
 
+/* histogram(name) -> (first key, last key, counts as a uint64 array) of the column's histogram record (SPEC section 6, kind 11), or None */
+static PyObject *file_histogram(FileObj *self, PyObject *name) {
+    uint32_t col, nb, w;
+    uint64_t k0, k1;
+    const uint8_t *cn;
+    if (file_col(self, name, &col)) return NULL;
+    if (v9_hist(self->f, col, &k0, &k1, &nb, &cn, &w)) Py_RETURN_NONE;
+    npy_intp n = nb;
+    PyObject *arr = PyArray_SimpleNew(1, &n, NPY_UINT64);
+    if (!arr) return NULL;
+    uint64_t *o = PyArray_DATA((PyArrayObject *)arr);
+    for (uint32_t j = 0; j < nb; j++) { if (w == 4) { uint32_t v; memcpy(&v, cn + 4ull * j, 4); o[j] = v; } else memcpy(&o[j], cn + 8ull * j, 8); }
+    return Py_BuildValue("(KKN)", (unsigned long long)k0, (unsigned long long)k1, arr);
+}
+
 static PyObject *file_fetch(FileObj *self, PyObject *preds) { return file_fetch_x(self, preds, 0); }
 static PyObject *file_count(FileObj *self, PyObject *preds) { return file_fetch_x(self, preds, 1); }
 
@@ -2211,6 +2255,7 @@ static PyMethodDef file_methods[] = {
     {"fetch", (PyCFunction)file_fetch, METH_O, "fetch({column: value}) -> original rows"},
     {"cluster_key", (PyCFunction)file_cluster_key, METH_NOARGS, "name of the clustering column or None"},
     {"transforms", (PyCFunction)file_transforms, METH_NOARGS, "[(name, op, source column, param)]: the virtual columns"},
+    {"histogram", (PyCFunction)file_histogram, METH_O, "histogram(column) -> (first key, last key, bucket counts) or None (SPEC section 6, kind 11)"},
     {"count", (PyCFunction)file_count, METH_O, "count({column: value}) -> (rows, answered from the stored value counts)"},
     {"text_find", (PyCFunction)file_text_find, METH_VARARGS, "text_find(index, bytes)"},
     {"strings", (PyCFunction)file_strings, METH_O, "(offsets, body, count) of a text column"},
@@ -2227,6 +2272,7 @@ static PyTypeObject FileType = {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "vcol._
 
 /* ------------------------------------------------------------------ module */
 static PyMethodDef module_methods[] = {
+    {"text_transform", text_transform, METH_VARARGS, "text_transform(op, object array) -> (int32 lengths, invalid mask or None): virtual columns 7 and 8 (SPEC section 14)"},
     {"transform", xform_compute, METH_VARARGS, "transform(op, param, int64 array, unit) -> (values, invalid mask or None): virtual columns (SPEC section 14)"},
     {"write_columns", write_columns_impl, METH_VARARGS,
      "write_columns(path, columns, level, store_level, allow, threads=0, scale_level=14, raw_text=False, cluster_by=None, decide_level=-1) -> dict"},

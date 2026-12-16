@@ -187,6 +187,7 @@ typedef struct {
     uint64_t f_off, f_len; uint32_t f_crc; int f_has;
     const uint8_t *cnts; uint32_t cnt_w, cnt_n; uint64_t c_off, c_len; uint32_t c_crc; int c_has;   /* optional record kind 8: rows per dictionary value (u4 or u8 each) */
     uint64_t k_off, k_len; uint32_t k_crc; int k_has;   /* optional record kind 9 (on the permutation column): name of the clustering key */
+    const uint8_t *hblob; uint32_t h_w, h_n; uint64_t h_off, h_len; uint32_t h_crc; int h_has;   /* optional record kind 11: equi-width histogram (first key, last key, counts) */
     const uint8_t *umin, *umax; uint32_t ug_size, ug_n; uint64_t u_off, u_len; uint32_t u_crc; int u_has;   /* optional record kind 10: zone maps of groups of ug_size blocks */
     int sorted;                   /* optional record kind 7: the stored values never decrease along the rows (checked by v9_verify) */
     uint8_t *dcache;              /* decoded dictionary values, filled on first use by take / fetch (not verified: v9_verify checks the dictionary) */
@@ -313,6 +314,13 @@ int v9_col_itemsize(const V9File *f, uint32_t i) { return f->cols[i].isz; }
 int v9_col_kind(const V9File *f, uint32_t i) { return f->cols[i].kind; }
 int32_t v9_col_param(const V9File *f, uint32_t i) { return f->cols[i].param; }
 uint32_t v9_col_valid(const V9File *f, uint32_t i) { return f->cols[i].valid; }
+/* The histogram of a column (optional record kind 11): first and last key, buckets, their counts (nb values of w bytes, little endian). 0, or -1 when there is none. */
+int v9_hist(const V9File *f, uint32_t i, uint64_t *k0, uint64_t *k1, uint32_t *nb, const uint8_t **counts, uint32_t *w) {
+    if (i >= f->nc || !f->cols[i].h_has) return -1;
+    const Col *c = &f->cols[i];
+    *k0 = rd64(c->hblob); *k1 = rd64(c->hblob + 8); *nb = c->h_n; *counts = c->hblob + 16; *w = c->h_w;
+    return 0;
+}
 uint32_t v9_nxform(const V9File *f) { return f->nxf; }
 /* Virtual column k (format revision 2): its name, the transform (1 year, 2 month, 3 day, 4 hour, 5 weekday, 6 bucket), the stored column it is computed from and the step. */
 int v9_xform(const V9File *f, uint32_t k, const uint8_t **name, uint32_t *name_len, int *op, uint32_t *src_col, int64_t *param) {
@@ -847,6 +855,12 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
                     c->u_has = 1; c->ug_size = g; c->ug_n = cn; c->u_off = bo; c->u_len = bl; c->u_crc = rd32(r + 36);
                     continue;
                 }
+                if (r[4] == 11) {                               /* histogram */
+                    uint32_t w = rd32(r + 8), cn = rd32(r + 16);
+                    if (c->h_has || vi != V9_NO_COL || (w != 4 && w != 8) || cn < 2 || cn > 4096 || bl != 16ull + (uint64_t)cn * w || rd32(r + 40) != bl) FAIL("bad histogram record");
+                    c->h_has = 1; c->h_w = w; c->h_n = cn; c->h_off = bo; c->h_len = bl; c->h_crc = rd32(r + 36);
+                    continue;
+                }
                 if (r[4] == 9) {                                /* name of the clustering key */
                     if (c->k_has || vi != V9_NO_COL || bl == 0 || bl > 65535 || rd32(r + 40) != bl || rd32(r + 8) || rd32(r + 16)) FAIL("bad clustering-key record");
                     c->k_has = 1; c->k_off = bo; c->k_len = bl; c->k_crc = rd32(r + 36);
@@ -1015,6 +1029,16 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
             for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].name_len == c->k_len && memcmp(f->cols[j].name, nm, c->k_len) == 0 && f->cols[j].name[0] != 0) found = 1;
             if (!found) FAIL("clustering key is not a column");
         }
+        if (c->h_has) {
+            if (c->isdict || c->isconst || c->name[0] == 0 || c->valid != V9_NO_COL || (c->has_ext && c->kind != V9_DATETIME && c->kind != V9_SCALED)) FAIL("histogram on a column that cannot have one");
+            c->hblob = f->buf + hlen + c->h_off;
+            if (!SUMS_OFF && !(f->flags & V9_SKIP_CRC) && crc32_of(c->hblob, c->h_len) != c->h_crc) FAIL("histogram CRC mismatch");
+            uint64_t k0 = rd64(c->hblob), k1 = rd64(c->hblob + 8), tot = 0;
+            if (c->isf) { double a0, a1; memcpy(&a0, &k0, 8); memcpy(&a1, &k1, 8); if (!(a0 < a1) || !((a1 - a0) - (a1 - a0) == 0)) FAIL("histogram bounds are out of order"); }
+            else if ((int64_t)k0 > (int64_t)k1) FAIL("histogram bounds are out of order");
+            for (uint32_t j = 0; j < c->h_n; j++) tot += c->h_w == 4 ? rd32(c->hblob + 16 + 4ull * j) : rd64(c->hblob + 16 + 8ull * j);
+            if (tot != f->nrows) FAIL("histogram counts do not add up to the row count");
+        }
         if (c->c_has) {
             if (!c->isdict || c->isconst || c->cnt_n != c->dn) FAIL("value counts on a column without a matching dictionary");
             c->cnts = f->buf + hlen + c->c_off;
@@ -1044,7 +1068,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
             for (uint32_t k = 0; k < nlw; k++) sl |= (uint64_t)xtab[o + nlw + 1 + k] << (8 * k);
             int64_t pm; memcpy(&pm, xtab + o + 2 * nlw + 1, 8);
             o += 2ull * nlw + 9;
-            if (ln == 0 || ln > MAX_NAME || sl == 0 || sl > MAX_NAME || o + ln + sl > xsz || op < 1 || op > 6 || (op == 6 ? pm < 1 : pm != 0)) FAIL("bad virtual column entry");
+            if (ln == 0 || ln > MAX_NAME || sl == 0 || sl > MAX_NAME || o + ln + sl > xsz || op < 1 || op > 8 || (op == 6 ? pm < 1 : pm != 0)) FAIL("bad virtual column entry");
             struct XForm *X = &f->xf[f->nxf];
             X->name = xtab + o; X->name_len = (uint32_t)ln; X->src = xtab + o + ln; X->src_len = (uint32_t)sl; X->op = op; X->param = pm;
             o += ln + sl;
@@ -1055,7 +1079,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
             for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].name_len == sl && memcmp(f->cols[j].name, X->src, sl) == 0 && f->cols[j].name[0] != 0) sc = j;
             if (sc < 0) FAIL("a virtual column reads a column that does not exist");
             const Col *S = &f->cols[sc];
-            int ok = op == 6 ? (S->kind == V9_PLAIN && S->dtype >= 1 && S->dtype <= 7 && !S->is_dec) : S->kind == V9_DATETIME;
+            int ok = op >= 7 ? S->kind == V9_TEXT : op == 6 ? (S->kind == V9_PLAIN && S->dtype >= 1 && S->dtype <= 7 && !S->is_dec) : S->kind == V9_DATETIME;
             if (!ok) FAIL("a virtual column reads a column of the wrong kind");
             X->src_col = (uint32_t)sc;
             f->nxf++;
@@ -2030,7 +2054,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
     int saved = f->flags;
     f->flags &= ~V9_SKIP_CRC;
     uint8_t *buf = NULL, *seen = NULL;
-    Span *sp = (Span *)malloc(sizeof(Span) * (7 * (size_t)f->nc + (size_t)f->nospan + 1));
+    Span *sp = (Span *)malloc(sizeof(Span) * (9 * (size_t)f->nc + (size_t)f->nospan + 1));
     if (!sp) FAIL("out of memory");
     size_t ns = 0;
     for (uint32_t i = 0; i < f->nc; i++) {
@@ -2039,6 +2063,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         if (c->has_d) { sp[ns].lo = c->d.off; sp[ns++].hi = c->d.off + c->d.starts[c->d.nb]; }
         if (c->has_ext && c->b_len) { sp[ns].lo = f->hlen + c->b_off; sp[ns++].hi = f->hlen + c->b_off + c->b_len; }
         if (c->f_has) { sp[ns].lo = f->hlen + c->f_off; sp[ns++].hi = f->hlen + c->f_off + c->f_len; }
+        if (c->h_has) { sp[ns].lo = f->hlen + c->h_off; sp[ns++].hi = f->hlen + c->h_off + c->h_len; }
         if (c->c_has) { sp[ns].lo = f->hlen + c->c_off; sp[ns++].hi = f->hlen + c->c_off + c->c_len; }
         if (c->k_has) { sp[ns].lo = f->hlen + c->k_off; sp[ns++].hi = f->hlen + c->k_off + c->k_len; }
         if (c->u_has) { sp[ns].lo = f->hlen + c->u_off; sp[ns++].hi = f->hlen + c->u_off + c->u_len; }

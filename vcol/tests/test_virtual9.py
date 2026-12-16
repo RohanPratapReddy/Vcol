@@ -233,5 +233,51 @@ class Virtual(unittest.TestCase):
                     vt.Table(out, backend=be)
 
 
+@unittest.skipUnless(HAVE, "C extension not available")
+class TextTransforms(unittest.TestCase):
+    """Ops 7 (characters) and 8 (UTF-8 bytes) of a text column; a null stays null."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(dir=TMP)
+        r = np.random.default_rng(5)
+        words = np.array(["", "a", "é", "日本語", "hello", "\U0001F600x", None], dtype=object)
+        self.w = words[r.integers(0, 7, 20_000)]
+        self.cols = {"w": self.w, "id": np.arange(len(self.w))}
+        self.path = self.dir.name + "/t.vcol"
+        vt.write_table(self.cols, self.path, virtual={"n": ("length", "w"), "b": ("bytes", "w")})
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_values_conditions_take_and_both_readers(self):
+        wn = np.array([-1 if x is None else len(x) for x in self.w])
+        wb = np.array([-1 if x is None else len(x.encode()) for x in self.w])
+        for be in ("c", "python"):
+            with vt.Table(self.path, backend=be) as t:
+                t.verify()
+                got = t.read_all(["n", "b"])
+                for k, ref in (("n", wn), ("b", wb)):
+                    self.assertEqual(got[k].dtype, np.int32)
+                    self.assertTrue(np.array_equal(np.ma.getmaskarray(got[k]), ref < 0), be)
+                    self.assertTrue(np.array_equal(np.ma.filled(got[k], -1), ref), (be, k))
+                self.assertTrue(np.array_equal(np.sort(t.fetch({"n": 3})), np.flatnonzero(wn == 3)))
+                self.assertEqual(t.count({"b": 9}), int((wb == 9).sum()))
+                self.assertEqual(t.count({"n": R(lo=2, hi=4), "b": R(lo=5)}), int(((wn >= 2) & (wn <= 4) & (wb >= 5)).sum()))
+                self.assertEqual(np.ma.filled(t.take("b", [0, 1, 2, 3]), -1).tolist(), wb[:4].tolist())
+
+    def test_the_source_must_be_text_and_the_table_survives_rewrites(self):
+        with self.assertRaises(core.LayoutError):
+            vt.write_table({"x": np.arange(5)}, self.dir.name + "/x.vcol", virtual={"n": ("length", "x")})
+        with self.assertRaises(ValueError):
+            vt.write_table(self.cols, self.dir.name + "/x.vcol", virtual={"n": ("length", "w", 3)})
+        vt.append_table(self.path, {"w": self.w[:50], "id": np.arange(50)})
+        vt.compact(self.path)
+        with vt.Table(self.path) as t:
+            t.verify()
+            self.assertEqual([x[:2] for x in t.transforms], [("n", 7), ("b", 8)])
+            self.assertEqual(t.nrows, len(self.w) + 50)
+            self.assertEqual(int(np.ma.filled(t.read_all(["n"])["n"], -1)[-50:].sum()), sum(-1 if x is None else len(x) for x in self.w[:50]))
+
+
 if __name__ == "__main__":
     unittest.main()

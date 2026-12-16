@@ -35,10 +35,10 @@ typedef struct {
 enum { V9W_BSS = 1, V9W_DELTA = 2, V9W_BITS = 4 };
 
 /* A virtual column (format revision 2, SPEC section 14): computed at read time from one stored column, not stored itself. */
-enum { V9X_YEAR = 1, V9X_MONTH = 2, V9X_DAY = 3, V9X_HOUR = 4, V9X_WEEKDAY = 5, V9X_BUCKET = 6 };
+enum { V9X_YEAR = 1, V9X_MONTH = 2, V9X_DAY = 3, V9X_HOUR = 4, V9X_WEEKDAY = 5, V9X_BUCKET = 6, V9X_LENGTH = 7, V9X_BYTES = 8 };
 typedef struct {
     const char *name; uint32_t name_len;
-    int op;                  /* V9X_*: 1..5 read a datetime column, 6 (floor(value / param)) an integer column */
+    int op;                  /* V9X_*: 1..5 read a datetime column, 6 (floor(value / param)) an integer column, 7 and 8 (characters, UTF-8 bytes) a text column */
     const char *src; uint32_t src_len;       /* the stored column it is computed from, by name */
     int64_t param;           /* V9X_BUCKET: the step (>= 1); 0 otherwise */
 } V9WXform;

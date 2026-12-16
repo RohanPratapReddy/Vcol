@@ -477,6 +477,8 @@ typedef struct {
     int fmode, fbits;                    /* block filter: 0 none, 1 bitmap of ids, 2 Bloom filter of keys; bits per block */
     uint8_t *fbuf;                       /* nb filters of fbits/8 bytes */
     int bad;                             /* unsupported values */
+    int hist_ok;                         /* an equi-width histogram is wanted (optional record kind 11) */
+    uint64_t hk0, hk1, *hc;              /* its first and last key and the HB counts */
 } PC;
 
 typedef struct { PC *pc; uint32_t ncols; int level, store, allow, zero; int failed; char msg[200]; } Ctx;
@@ -780,6 +782,67 @@ static void mark_sorted(PC *p) {
     p->sorted = 1;
 }
 
+#define HB 64                                            /* buckets of a histogram (optional record kind 11) */
+#define HIST_MIN_ROWS 1024                               /* smaller columns get none: a scan answers faster than the record is read */
+/* bucket of an integer column that runs from lo to hi: floor((v - lo) * HB / (hi - lo + 1)); of a float column: min(HB - 1, floor(((v - lo) / (hi - lo)) * HB)) in double
+ * arithmetic (every operation correctly rounded, no fused multiply-add) */
+static inline uint32_t hist_bucket_i(int64_t v, int64_t lo, int64_t hi) {
+    unsigned __int128 w = (unsigned __int128)((uint64_t)hi - (uint64_t)lo) + 1;
+    return (uint32_t)(((unsigned __int128)((uint64_t)v - (uint64_t)lo) * HB) / w);
+}
+static inline uint32_t hist_bucket_f(double v, double lo, double hi) {
+    volatile double t = (v - lo) / (hi - lo);
+    volatile double u = t * (double)HB;
+    uint32_t b = (uint32_t)u;
+    return b >= HB ? HB - 1 : b;
+}
+static inline int64_t hist_int(int dt, const uint8_t *p) {
+    switch (dt) {
+    case 1: return *(const int8_t *)p;
+    case 2: { int16_t v; memcpy(&v, p, 2); return v; }
+    case 3: { int32_t v; memcpy(&v, p, 4); return v; }
+    case 4: { int64_t v; memcpy(&v, p, 8); return v; }
+    case 5: return *p;
+    case 6: { uint16_t v; memcpy(&v, p, 2); return v; }
+    default: { uint32_t v; memcpy(&v, p, 4); return v; }
+    }
+}
+static inline double hist_flt(int dt, const uint8_t *p) {
+    if (dt == 9) { float v; memcpy(&v, p, 4); return v; }
+    if (dt == 11) { uint16_t b; memcpy(&b, p, 2); int e = (b >> 10) & 31, m = b & 1023; if (e == 31) return m ? NAN : (b & 0x8000u) ? -INFINITY : INFINITY; double v = e == 0 ? ldexp(m, -24) : ldexp(1024 + m, e - 25); return (b & 0x8000u) ? -v : v; }
+    double v; memcpy(&v, p, 8); return v;
+}
+static void hist_task(void *vctx, size_t i, Worker *w) {
+    (void)w;
+    Ctx *x = vctx;
+    PC *p = &x->pc[i];
+    if (!p->hist_ok) return;
+    const uint8_t *d = p->c->data;
+    size_t n = (size_t)p->n, isz = (size_t)p->isz;
+    int fl = p->kind == 'f';
+    int64_t i0 = INT64_MAX, i1 = INT64_MIN;
+    double f0 = INFINITY, f1 = -INFINITY;
+    for (size_t r = 0; r < n; r++) {
+        if (fl) {
+            double v = hist_flt(p->dt, d + r * isz);
+            if (!(v - v == 0)) { p->hist_ok = 0; return; }                  /* NaN or infinity have no place on the line */
+            if (v < f0) f0 = v;
+            if (v > f1) f1 = v;
+        } else {
+            int64_t v = hist_int(p->dt, d + r * isz);
+            if (v < i0) i0 = v;
+            if (v > i1) i1 = v;
+        }
+    }
+    if (fl && (!((f1 - f0) - (f1 - f0) == 0) || f0 == f1)) { p->hist_ok = 0; return; }
+    uint64_t *h = calloc(HB, 8);
+    if (!h) { p->hist_ok = 0; return; }
+    if (fl) for (size_t r = 0; r < n; r++) h[hist_bucket_f(hist_flt(p->dt, d + r * isz), f0, f1)]++;
+    else for (size_t r = 0; r < n; r++) h[hist_bucket_i(hist_int(p->dt, d + r * isz), i0, i1)]++;
+    if (fl) { memcpy(&p->hk0, &f0, 8); memcpy(&p->hk1, &f1, 8); } else { p->hk0 = (uint64_t)i0; p->hk1 = (uint64_t)i1; }
+    p->hc = h;
+}
+
 #define UG_G 64                                          /* blocks per group of an upper-level zone map (optional record kind 10) */
 #define UG_MIN 256                                       /* columns with fewer blocks get none: a scan of their zone map is already short */
 typedef struct { Ctx *x; Task *t; } EncCtx;
@@ -991,6 +1054,14 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     for (uint32_t i = 0; i < ncols; i++) mark_sorted(&x.pc[i]);
     for (uint32_t i = 0; i < ncols; i++) if (build_filter(&x.pc[i])) { werr(err, errlen, "out of memory"); goto done; }
     LAP("filters");
+    for (uint32_t i = 0; i < ncols; i++) {               /* histograms: raw numeric columns of a size worth it, without hidden names, nulls or an ext kind but datetime and scaled */
+        PC *p = &x.pc[i];
+        p->hist_ok = p->mode == 0 && nrows >= HIST_MIN_ROWS && p->dt != 8 && cols[i].name_len && cols[i].name[0] != 0;
+        for (uint32_t e = 0; e < next && p->hist_ok; e++) if (ext[e].col == i && ext[e].kind != 2 && ext[e].kind != 3) p->hist_ok = 0;
+        for (uint32_t e = 0; e < next && p->hist_ok; e++) if (ext[e].valid_col == i || (ext[e].col == i && ext[e].valid_col != 0xFFFFFFFFu)) p->hist_ok = 0;
+    }
+    par_for(ncols, threads, -1, hist_task, &x, &failed);
+    LAP("histograms");
 
     /* header body */
     int nlw = 0;
@@ -1008,7 +1079,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     Buf xtab = {0};                                     /* transform table: virtual columns (revision 2) */
     for (uint32_t k = 0; k < opt->nxf; k++) {
         const V9WXform *X = &opt->xf[k];
-        int ok = X->name && X->name_len && !memchr(X->name, 0, X->name_len) && X->src && X->src_len && X->op >= V9X_YEAR && X->op <= V9X_BUCKET && (X->op == V9X_BUCKET ? X->param >= 1 : X->param == 0);
+        int ok = X->name && X->name_len && !memchr(X->name, 0, X->name_len) && X->src && X->src_len && X->op >= V9X_YEAR && X->op <= V9X_BYTES && (X->op == V9X_BUCKET ? X->param >= 1 : X->param == 0);
         int src_found = 0;
         for (uint32_t i = 0; ok && i < ncols; i++) {
             if (cols[i].name_len == X->name_len && memcmp(cols[i].name, X->name, X->name_len) == 0) ok = 0;
@@ -1208,6 +1279,30 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu32(&extrecs, 0);
         nfilt++;
     }
+    for (uint32_t i = 0; i < ncols; i++) {              /* histograms: optional records of kind 11 (first key, last key, HB counts) */
+        PC *p = &x.pc[i];
+        if (!p->hist_ok || !p->hc) continue;
+        int w8 = nrows > 0xFFFFFFFFull;
+        bpad(&out);
+        uint64_t boff = out.len - hdr_len, start = out.len;
+        bu64(&out, p->hk0);
+        bu64(&out, p->hk1);
+        for (int j = 0; j < HB; j++) { if (w8) bu64(&out, p->hc[j]); else bu32(&out, (uint32_t)p->hc[j]); }
+        uint64_t blen = out.len - start;
+        bu32(&extrecs, i);
+        bu8(&extrecs, 11);
+        bu8(&extrecs, 1);
+        bu16(&extrecs, 0);
+        bu32(&extrecs, w8 ? 8u : 4u);                    /* param: bytes per count */
+        bu32(&extrecs, 0xFFFFFFFFu);
+        bu32(&extrecs, HB);                              /* count: buckets */
+        bu64(&extrecs, boff);
+        bu64(&extrecs, blen);
+        bu32(&extrecs, (uint32_t)crc32(0, out.b + start, (uInt)blen));
+        bu32(&extrecs, (uint32_t)blen);
+        bu32(&extrecs, 0);
+        nfilt++;
+    }
     for (uint32_t i = 0; i < ncols; i++) {              /* sorted columns: optional records of kind 7 without a blob */
         if (!x.pc[i].sorted) continue;
         bu32(&extrecs, i);
@@ -1384,7 +1479,7 @@ done:
         free(p->fbuf);
         for (uint64_t b = 0; b < p->nb && p->blk; b++) free(p->blk[b].buf);
         for (uint64_t b = 0; b < p->ndb && p->dblk; b++) free(p->dblk[b].buf);
-        free(p->blk); free(p->dblk); free(p->u); free(p->sample); free(p->cnt);
+        free(p->blk); free(p->dblk); free(p->u); free(p->sample); free(p->cnt); free(p->hc);
     }
     free(tasks);
     free(x.pc);
@@ -1932,8 +2027,9 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
         const V9WXform *X = &opt->w.xf[k];
         const V9TCol *s = NULL;
         for (uint32_t i = 0; i < ncols; i++) if (cols[i].name_len == X->src_len && memcmp(cols[i].name, X->src, X->src_len) == 0) s = &cols[i];
-        int ok = s && (X->op == V9X_BUCKET ? (s->kind == V9T_NUM && s->dtype >= 1 && s->dtype <= 7 && !s->scale1) : s->kind == V9T_DATETIME);
-        if (!ok) return werr(err, errlen, "virtual column %.*s: its source must be %s", (int)X->name_len, X->name, X->op == V9X_BUCKET ? "an integer column" : "a datetime column");
+        int text = X->op == V9X_LENGTH || X->op == V9X_BYTES;
+        int ok = s && (text ? (s->kind == V9T_TEXT_ARROW || s->kind == V9T_TEXT_UCS4) : X->op == V9X_BUCKET ? (s->kind == V9T_NUM && s->dtype >= 1 && s->dtype <= 7 && !s->scale1) : s->kind == V9T_DATETIME);
+        if (!ok) return werr(err, errlen, "virtual column %.*s: its source must be %s", (int)X->name_len, X->name, text ? "a text column" : X->op == V9X_BUCKET ? "an integer column" : "a datetime column");
     }
     for (uint32_t i = 0; i < ncols; i++) {
         const V9TCol *c = &cols[i];

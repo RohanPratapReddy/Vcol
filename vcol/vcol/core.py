@@ -732,7 +732,7 @@ class Reader:
             raise LayoutError("master has unexplained bytes")
 
     def _parse_transforms(self):
-        """[(name, op, source column, param)]: virtual columns. op 1 year, 2 month, 3 day, 4 hour, 5 weekday of a datetime column; 6 bucket of an integer column."""
+        """[(name, op, source column, param)]: virtual columns. op 1 year, 2 month, 3 day, 4 hour, 5 weekday of a datetime column; 6 bucket of an integer column; 7 length (characters) and 8 bytes (UTF-8) of a text column."""
         x, nlw, o, out, names = self._xtab, self._nlw, 0, [], set(self.names)
         while o < len(x):
             if o + 2 * nlw + 9 > len(x):
@@ -742,7 +742,7 @@ class Reader:
             sl = int.from_bytes(x[o + nlw + 1:o + 2 * nlw + 1], "little")
             pm = struct.unpack_from("<q", x, o + 2 * nlw + 1)[0]
             o += 2 * nlw + 9
-            if ln == 0 or sl == 0 or o + ln + sl > len(x) or not 1 <= op <= 6 or (pm < 1 if op == 6 else pm != 0):
+            if ln == 0 or sl == 0 or o + ln + sl > len(x) or not 1 <= op <= 8 or (pm < 1 if op == 6 else pm != 0):
                 raise LayoutError("bad virtual column entry")
             name, src = x[o:o + ln].decode(), x[o + ln:o + ln + sl].decode()
             o += ln + sl
