@@ -24,4 +24,4 @@ vcolio.load("prices.vcol", verify=True)       # check every block and checksum f
 - Writer options pass through: `level`, `profile="zero"`, `raw_text=True`, `cluster_by="col"`.
 - `vcolio.open(path)` gives the underlying `vcol.Table` (`fetch`, `take`, `verify`, `to_arrow`, `to_pandas`, `to_polars`). A `Table` also speaks the Arrow PyCapsule protocol, so `pyarrow.table(t)`, `polars.DataFrame(t)` and DuckDB can read it directly.
 
-The format, the readers (C and Python) and the converters are in the `vcol` package; `vcolio` is the small front door. Needs `vcol>=0.9`.
+The format, the readers (C and Python) and the converters are in the `vcol` package; `vcolio` is the small front door. Needs `vcol>=0.10`.
