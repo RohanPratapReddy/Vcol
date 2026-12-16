@@ -75,6 +75,13 @@ def _sparse(r, n=30_000):
             "ninf": mk(-np.inf, "f8", lambda k: np.round(r.normal(size=k), 3)), "zero_u1": mk(0, "u1", lambda k: r.integers(1, 255, k))}
 
 
+def _merge(r, n=4000):
+    """Hidden merged-key columns (SPEC section 17): (country, city) and (city, year, flag). The expected values are the visible columns only."""
+    country = np.array(["US", "DE", "FR", "é", "日本"], dtype=object)[r.integers(0, 5, n)]
+    city = np.array(["a", "b", "c", "d", "e", "f", "g"], dtype=object)[r.integers(0, 7, n)]
+    return {"country": country, "city": city, "year": r.integers(1990, 2025, n).astype("i4"), "flag": r.random(n) < 0.3, "amt": np.round(r.random(n) * 100, 2)}
+
+
 def _virtual(r, n=3000):
     """A transform table (SPEC section 14): date parts of a datetime column (with a NaT) and a bucket of an integer column. The expected values of the virtual columns are
     computed here with numpy, independently of the library, and written under \"$virtual\" in the JSON."""
@@ -144,6 +151,7 @@ def vectors():
         "virtual": (_virtual(r), {"virtual": VIRTUAL}),
         "container": _container(r),
         "sparse": (_sparse(r), {}),
+        "merge": (_merge(r), {"merge": [["country", "city"], ["city", "year", "flag"]]}),
     }
 
 

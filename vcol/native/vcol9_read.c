@@ -707,6 +707,10 @@ static int check_col_ext(V9File *f, char *err, size_t errlen) {
     for (uint32_t i = 0; i < f->nc; i++) {
         Col *c = &f->cols[i];
         if (c->name[0] != 0 || (c->has_ext && c->kind == V9_PERM)) continue;
+        if (c->name_len > 7 && memcmp(c->name, "\0merge:", 7) == 0) {          /* merged-key column (SPEC section 17): a plain u8 column, referenced by nothing */
+            if (c->dtype != 8 || c->has_ext) FAIL("bad merged-key column");
+            continue;
+        }
         uint32_t refs = 0;
         for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].has_ext && f->cols[j].valid == i) refs++;
         if (refs != 1) FAIL("reserved column %u is not referenced exactly once", i);

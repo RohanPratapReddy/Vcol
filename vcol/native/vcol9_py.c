@@ -315,11 +315,14 @@ static int col_from_arrow(PyObject *v, ColIn *x, const char *name, uint64_t *n_o
 }
 
 /* One user column -> V9TCol (x owns what has to stay alive until the C call returns). *n_out = rows. 0 ok, -1 error with a Python exception set. */
+/* a name that starts with NUL is hidden from callers, except a merged-key column (SPEC section 17) */
+static int hidden_name(const char *n, Py_ssize_t l) { return l && n[0] == 0 && !(l > 7 && memcmp(n, "\0merge:", 7) == 0); }
+
 static int col_from_py(PyObject *name_obj, PyObject *v, ColIn *x, uint64_t *n_out) {
     memset(x, 0, sizeof *x);
     Py_ssize_t nl;
     const char *name = PyUnicode_Check(name_obj) ? PyUnicode_AsUTF8AndSize(name_obj, &nl) : NULL;
-    if (!name || !nl || name[0] == 0) { PyErr_Clear(); return (fail("bad column name %R", name_obj), -1); }
+    if (!name || !nl || (name[0] == 0 && !(nl > 7 && memcmp(name, "\0merge:", 7) == 0))) { PyErr_Clear(); return (fail("bad column name %R", name_obj), -1); }
     x->c.name = name; x->c.name_len = (uint32_t)nl;
     x->scale_attr = -1;
     if (PyObject_HasAttrString(v, "_vcol_scale")) {                                   /* vcol.DecimalColumn: set on the array or on the masked array holding it */
@@ -1002,7 +1005,7 @@ static int conds_parse(ReaderObj *r, PyObject *wheres, Conds *c) {
             const char *name = PyUnicode_Check(k) ? PyUnicode_AsUTF8AndSize(k, &kl) : NULL;
             if (!name) { Py_DECREF(seq); conds_free(c); PyErr_Clear(); return (fail("column names must be str"), -1); }
             V9ColInfo ci;
-            if (v9e_col_find(r->e, name, (uint32_t)kl, &ci) || (kl && name[0] == 0)) { Py_DECREF(seq); conds_free(c); PyErr_SetObject(PyExc_KeyError, k); return -1; }
+            if (v9e_col_find(r->e, name, (uint32_t)kl, &ci) || hidden_name(name, kl)) { Py_DECREF(seq); conds_free(c); PyErr_SetObject(PyExc_KeyError, k); return -1; }
             c->w[wi].col = name; c->w[wi].col_len = (uint32_t)kl;
             if (PyList_Append(c->keep, k) || where_value(&c->w[wi], v, ci.kind == V9_DATETIME, c->keep)) { Py_DECREF(seq); conds_free(c); return -1; }
             wi++;
@@ -1086,7 +1089,7 @@ static PyObject *column_at(ReaderObj *r, PyObject *name_obj, const uint64_t *row
     Py_ssize_t kl;
     const char *name = PyUnicode_Check(name_obj) ? PyUnicode_AsUTF8AndSize(name_obj, &kl) : NULL;
     V9ColInfo ci;
-    if (!name || v9e_col_find(r->e, name, (uint32_t)kl, &ci) || (kl && name[0] == 0)) { PyErr_Clear(); PyErr_SetObject(PyExc_KeyError, name_obj); return NULL; }
+    if (!name || v9e_col_find(r->e, name, (uint32_t)kl, &ci) || hidden_name(name, kl)) { PyErr_Clear(); PyErr_SetObject(PyExc_KeyError, name_obj); return NULL; }
     if (!rows) n = r->nrows;
     char err[400] = {0};
     int rc = 0;
@@ -1785,7 +1788,7 @@ static int file_col(FileObj *self, PyObject *name, uint32_t *col) {
     Py_ssize_t kl;
     const char *nm = PyUnicode_Check(name) ? PyUnicode_AsUTF8AndSize(name, &kl) : NULL;
     int64_t i = nm ? v9_find_col(self->f, nm, (uint32_t)kl) : -1;
-    if (i < 0 || (kl && nm[0] == 0)) { PyErr_Clear(); PyErr_SetObject(PyExc_KeyError, name); return -1; }
+    if (i < 0 || hidden_name(nm, kl)) { PyErr_Clear(); PyErr_SetObject(PyExc_KeyError, name); return -1; }
     *col = (uint32_t)i;
     return 0;
 }

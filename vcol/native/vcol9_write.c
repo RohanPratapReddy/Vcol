@@ -1926,7 +1926,8 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     }
     for (uint32_t i = 0; i < ncols; i++) {
         const V9TCol *c = &cols[i];
-        if (!c->name_len || c->name_len > 65000 || c->name[0] == 0) return werr(err, errlen, "bad column name");
+        if (!c->name_len || c->name_len > 65000) return werr(err, errlen, "bad column name");
+        if (c->name[0] == 0 && !(c->name_len > 7 && memcmp(c->name, "\0merge:", 7) == 0 && c->kind == V9T_NUM && c->dtype == 8)) return werr(err, errlen, "bad column name");   /* only a merged-key column (SPEC section 17) may start with NUL */
         if (c->kind == V9T_NUM && (c->dtype < 1 || c->dtype > 11 || (c->scale1 && c->dtype != 4))) return werr(err, errlen, "%.*s: unsupported dtype", (int)c->name_len, c->name);
         if (c->kind == V9T_DATETIME && (c->unit < 0 || c->unit > 9)) return werr(err, errlen, "%.*s: unsupported datetime unit", (int)c->name_len, c->name);
         if ((c->kind == V9T_TEXT_ARROW && (!c->offsets || !c->text)) || (c->kind == V9T_TEXT_UCS4 && !c->width) || (!c->data && c->kind != V9T_TEXT_ARROW))

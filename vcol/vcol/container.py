@@ -208,10 +208,15 @@ class _Lock:
 
 
 def _group_tables(t):
-    """[(group, [names], transforms)] of an open container Table."""
+    """[(group, [names], transforms, merge groups)] of an open container Table."""
     if not hasattr(t, "group_names"):                         # a plain file is one group
-        return [(0, list(t.names), list(t.transforms))]
-    return [(g, list(t.group_names[g]), list(t.group_transforms[g])) for g in range(len(t.group_names))]
+        return [(0, list(t.names), list(t.transforms), _merge_groups(t))]
+    return [(g, list(t.group_names[g]), list(t.group_transforms[g]), _merge_groups(t._tabs[g][0])) for g in range(len(t.group_names))]
+
+
+def _merge_groups(t):
+    """The merged-key groups (SPEC section 17) of a plain Table as lists of column names: a chunk is written with the same groups."""
+    return [[c[0] for c in comps] for comps in t.merges.values()]
 
 
 def append_chunk(path, columns, **write_kw):
@@ -224,7 +229,7 @@ def append_chunk(path, columns, **write_kw):
         with vt.Table(path) as t:
             groups = _group_tables(t)
             types = vt._first_row_types(t)
-            all_names = [n for _, ns, _ in groups for n in ns]
+            all_names = [n for _, ns, _, _ in groups for n in ns]
             chunk = vt._conform(cols, types, all_names)
             for n in all_names:                                   # a text chunk without a single string would be written as an empty numeric column
                 if types[n][0] == "text" and all(x is None for x in chunk[n]):
@@ -235,10 +240,10 @@ def append_chunk(path, columns, **write_kw):
         nrows = n.pop()
         tmps, new = [], []
         try:
-            for g, ns, tr in groups:
+            for g, ns, tr, mg in groups:
                 tmp = f"{path}.chunk{os.getpid()}.{g}"
                 tmps.append(tmp)
-                vt.write_table({k: chunk[k] for k in ns}, tmp, virtual=tr or None, **write_kw)
+                vt.write_table({k: chunk[k] for k in ns}, tmp, virtual=tr or None, merge=mg or None, **write_kw)
                 new.append((tmp, st["rows"], nrows, g))
             gen = _append_segments(path, new, st["rows"] + nrows, st["ngroups"], st["size"])
         finally:

@@ -19,7 +19,7 @@ from .core import LayoutError
 
 K_PLAIN, K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM = 0, 1, 2, 3, 4, 5
 UNITS = ["Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"]
-VALID, PERM = "\x00valid:", "\x00perm"
+VALID, PERM, MERGE = "\x00valid:", "\x00perm", "\x00merge:"
 MAX_SCALE = 6
 
 
@@ -122,18 +122,84 @@ def _xforms(virtual):
     return out
 
 
+def _merge_keys(cols, groups):
+    """Hidden merged-key columns (SPEC section 17): for each group of columns, one u8 column holding the mixed-radix key of the group's components (a text
+    column contributes its string id, a bool its value, an integer column value - minimum), so a condition on every column of the group is one equality on one
+    column. The column's name records the components: MERGE + JSON [[name, kind, minimum, radix], ...]. Returns {hidden name: keys}."""
+    import json
+    out = {}
+    for group in groups:
+        group = list(group)
+        if len(group) < 2 or len(set(group)) != len(group) or any(n not in cols for n in group):
+            raise ValueError(f"a merge group needs two or more different columns of the table: {group!r}")
+        spec, key, total = [], None, 1
+        for n in group:
+            v = cols[n]
+            if isinstance(v, np.ma.MaskedArray):
+                if np.ma.getmaskarray(v).any():
+                    raise ValueError(f"column {n!r} has nulls: only columns without nulls can be merged")
+                v = np.ma.getdata(v)
+            a = np.asarray(v)
+            if a.dtype == object:
+                items = a.tolist()
+                if all(isinstance(x, str) for x in items):
+                    pass
+                elif all(isinstance(x, (bool, np.bool_)) for x in items):
+                    a = np.array(items, bool)
+                elif all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in items):
+                    a = np.array(items, np.int64)
+                else:
+                    raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+            if a.dtype == object or a.dtype.kind in "US":
+                kind, mn = "t", 0
+                try:                                         # pyarrow hashes the strings (fast); the rank is then taken over the distinct ones only
+                    import pyarrow as pa
+                    d = pa.array(a.tolist(), type=pa.large_string()).dictionary_encode()
+                    vals = d.dictionary.to_pylist()
+                    order = np.argsort(np.array(vals, dtype=object), kind="stable") if len(vals) < 1 << 24 else None
+                    if order is None:
+                        raise ImportError
+                    rank = np.empty(len(vals), np.int64)
+                    rank[order] = np.arange(len(vals))
+                    code, radix = rank[d.indices.to_numpy(zero_copy_only=False).astype(np.int64)], len(vals)
+                except ImportError:
+                    u, code = np.unique(a.astype(object) if a.dtype.kind != "O" else a, return_inverse=True)
+                    radix, code = len(u), code.astype(np.int64)
+            elif a.dtype.kind == "b":
+                kind, mn, radix, code = "b", 0, 2, a.astype(np.int64)
+            elif a.dtype.kind in "iu":
+                mn = int(a.min())
+                radix = int(a.max()) - mn + 1
+                if radix >= 1 << 62:
+                    raise ValueError(f"column {n!r}: the range of the values is too wide to merge")
+                kind, code = "i", (a.astype(np.int64) - mn if a.dtype != np.dtype("u8") else (a - np.uint64(mn)).astype(np.int64))
+            else:
+                raise ValueError(f"column {n!r} cannot be merged (text, bool and integer columns without nulls)")
+            total *= radix
+            if total >= 1 << 63:
+                raise ValueError(f"the columns {group!r} have too many value combinations to merge")
+            spec.append([n, kind, mn, radix])
+            key = code if key is None else key * radix + code
+        out[MERGE + json.dumps(spec, separators=(",", ":"))] = key.astype(np.uint64)
+    return out
+
+
 def write_table(columns, path, level=None, profile="default", allow=("bss", "delta", "bits"), final_level=None, cluster_by=None,
-                threads=None, raw_text=False, virtual=None):
+                threads=None, raw_text=False, virtual=None, merge=None):
     """columns: dict name -> list / ndarray / masked array. Returns a summary dict. Everything happens in C (see stream.py).
     cluster_by: sort rows by this column and store the permutation (results stay in original row numbers).
     raw_text: store the string tables of text columns uncompressed (the profile "zero" does this too): bigger file, no decompression when reading.
     virtual: computed columns recorded in the file (format revision 2), evaluated when read and never stored: {"year": ("year", "ts"), "day": ("bucket", "id", 1000)}.
     A datetime column gives "year", "month", "day", "hour", "weekday" (Monday = 0); an integer column gives "bucket" (floor(value / step)). Conditions on "year" and
-    "bucket" become ranges on the source column, so blocks are skipped by the zone maps as for any stored column."""
+    "bucket" become ranges on the source column, so blocks are skipped by the zone maps as for any stored column.
+    merge: groups of columns that are queried together, [["country", "city"]]: each group adds a hidden key column (SPEC section 17) so that a condition on all
+    its columns is one equality, answered from the value counts without reading a block when the keys are a dictionary. Text, bool and integer columns without nulls."""
     from . import fast, stream as vs
     if not fast.writer_available():
         raise LayoutError("writing needs the C extension (vcol._vcolc) and libzstd")
     cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in columns.items()}
+    if merge:
+        cols.update(_merge_keys(cols, merge))
     zero = profile == "zero"
     lvl = None if zero else (core.LEVEL if level is None else level)
     store = lvl if final_level is None or lvl is None else final_level
@@ -189,7 +255,7 @@ def _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads,
     with Table(path) as t:
         names, before = list(t.names), t.nrows
         types = _first_row_types(t)
-        if t.perm_col is not None:
+        if t.perm_col is not None or t.merges:                  # held in memory: clustering needs a global sort, merged keys need every value
             return _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
 
         def source():
@@ -214,7 +280,7 @@ def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile,
     """A clustered file is rewritten with the same clustering key (the file records it): clustering needs a global sort, so the whole table is held in
     memory here, the old rows first and the new rows after them, then sorted again by the key."""
     key = t.cluster_key
-    if key is None:
+    if key is None and t.perm_col is not None:
         raise LayoutError("this clustered file does not record its key (written by an older version); rewrite it with write_table and cluster_by")
     parts = {n: [t.column(n)] for n in names}
     added = 0
@@ -230,7 +296,8 @@ def _rewrite_clustered(t, names, before, types, new_source, tmp, level, profile,
             cols[n] = np.ma.concatenate([np.ma.asarray(x) for x in ps])
         else:
             cols[n] = np.concatenate([np.asarray(x) for x in ps]) if len(ps) > 1 else ps[0]
-    write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text, virtual=t.transforms)
+    write_table(cols, tmp, level=level, profile=profile, allow=allow, final_level=final_level, cluster_by=key, threads=threads, raw_text=raw_text, virtual=t.transforms,
+                merge=[[c[0] for c in comps] for comps in t.merges.values()] or None)
     return before, added
 
 
@@ -337,6 +404,7 @@ class Table:
         self.nrows = r.nrows
         self.names = [x for x in r.names if x[0] != "\x00"]
         self.perm_col = None
+        self.merges = self._parse_merges(r)
         self._strs, self._text, self._perm, self._inv = {}, {}, None, None
         self.transforms = [tuple(x) for x in getattr(r, "transforms", ())]          # virtual columns (format revision 2): (name, op, source column, step)
         self.virtual = {}
@@ -365,6 +433,76 @@ class Table:
             v = e["valid"]
             if v != core.NO_COL and (r.names[v] != VALID + r.names[ci] or r.parts[v].dtype != np.dtype("u1")):
                 raise LayoutError("bad validity column")
+
+    @staticmethod
+    def _parse_merges(r):
+        """{hidden name: [(column, kind, minimum, radix), ...]} of the merged-key columns (SPEC section 17); every check a reader needs before it trusts the name."""
+        import json
+        out = {}
+        for ci, name in enumerate(r.names):
+            if not name.startswith(MERGE):
+                continue
+            try:
+                spec = json.loads(name[len(MERGE):])
+                comps = [(str(c[0]), str(c[1]), int(c[2]), int(c[3])) for c in spec]
+            except (ValueError, TypeError, IndexError):
+                raise LayoutError("bad merged-key column name")
+            total = 1
+            if len(comps) < 2 or len({c[0] for c in comps}) != len(comps) or r.parts[ci].dtype != np.dtype("u8") or ci in r.ext:
+                raise LayoutError("bad merged-key column")
+            for n, kind, mn, radix in comps:
+                j = r.idx.get(n)
+                e = r.ext.get(j, dict(kind=K_PLAIN, valid=core.NO_COL)) if j is not None else None
+                want = {"t": K_TEXT, "b": K_BOOL, "i": K_PLAIN}.get(kind)
+                if e is None or n[0] == "\x00" or e["kind"] != want or e["valid"] != core.NO_COL or radix < 1 or total * radix >= 1 << 63:
+                    raise LayoutError("bad merged-key column")
+                if kind == "i" and (r.parts[j].dtype.kind not in "iu" or r.parts[j].dtype == np.dtype("u8")) or kind == "b" and radix != 2:
+                    raise LayoutError("bad merged-key column")
+                total *= radix
+            out[name] = comps
+        return out
+
+    def _merge_rewrite(self, preds):
+        """Conditions on every column of a merged group become one equality on its key column. -> (conditions, True when no row can match)."""
+        if not self.merges:
+            return preds, False
+        preds = dict(preds)
+        for mname, comps in self.merges.items():
+            if not all(c[0] in preds for c in comps):
+                continue
+            vals = [preds[c[0]] for c in comps]
+            if any(v is None or isinstance(v, core.Range) for v in vals):
+                continue
+            key, ok = 0, True
+            for (n, kind, mn, radix), v in zip(comps, vals):
+                t = self._translate(n, v)
+                if t is None or n not in t:
+                    return preds, True
+                code = t[n]
+                if kind == "i":
+                    if isinstance(code, (bool, np.bool_)) or not isinstance(code, (int, np.integer)):
+                        ok = False
+                        break
+                    code = int(code) - mn
+                    if not 0 <= code < radix:
+                        return preds, True
+                key = key * radix + int(code)
+            if ok:
+                for c in comps:
+                    del preds[c[0]]
+                preds[mname] = key
+        return preds, False
+
+    def _verify_merges(self):
+        for mname, comps in self.merges.items():
+            key = None
+            for n, kind, mn, radix in comps:
+                a = np.asarray(self.r.column(n)).astype(np.int64) - mn
+                if len(a) and (int(a.min()) < 0 or int(a.max()) >= radix):
+                    raise LayoutError("a merged-key component is outside its range")
+                key = a if key is None else key * radix + a
+            if not np.array_equal(np.asarray(self.r.column(mname)).astype(np.uint64), key.astype(np.uint64)):
+                raise LayoutError("a merged-key column does not match its components")
 
     def _warm_run(self):
         try:
@@ -820,6 +958,8 @@ class Table:
         import decimal
         out = dict(preds)
         for name, v in preds.items():
+            if name in self.merges:
+                continue
             e = self._rec(name)[1]
             if e["kind"] != core.K_DECIMAL:
                 continue
@@ -889,9 +1029,13 @@ class Table:
         self._wait()
         if any(k in self.virtual for k in preds):
             return self._fetch_virtual(preds)
+        preds, empty = self._merge_rewrite(preds)
+        if empty:
+            return np.empty(0, np.int64)
         if getattr(self.r, "native", False):
             for name in preds:
-                self._rec(name)
+                if name not in self.merges:
+                    self._rec(name)
             return self.r.f.fetch(dict(preds))              # decimal conditions are parsed exactly in C
         ranges = {k: v for k, v in preds.items() if isinstance(v, core.Range)}
         if ranges:                                       # the reference reader: compare the decoded columns
@@ -908,7 +1052,7 @@ class Table:
         if preds is None:
             return np.empty(0, np.int64)
         for name, v in preds.items():
-            t = self._translate(name, v)
+            t = {name: v} if name in self.merges else self._translate(name, v)
             if t is None:
                 return np.empty(0, np.int64)
             for k, x in t.items():
@@ -926,9 +1070,13 @@ class Table:
         self._wait()
         if any(k in self.virtual for k in preds):
             return int(len(self._fetch_virtual(preds)))
+        preds, empty = self._merge_rewrite(preds)
+        if empty:
+            return 0
         if getattr(self.r, "native", False):
             for name in preds:
-                self._rec(name)
+                if name not in self.merges:
+                    self._rec(name)
             return int(self.r.f.count(dict(preds))[0])
         return int(len(self.fetch(preds)))
 
@@ -977,6 +1125,7 @@ class Table:
         """Checks the whole file. Memory is one block per column, the dictionaries and one bit per row for a permutation."""
         self._wait()
         self.r.verify()
+        self._verify_merges()
         if not hasattr(self.r, "iter_column"):
             return True                    # the C reader's verify already checked text ids, bool, validity and the permutation
         valid_cols = {e["valid"] for e in self.r.ext.values() if e["valid"] != core.NO_COL}
@@ -1054,7 +1203,7 @@ class ContainerTable(Table):
                                 raise LayoutError(f"{n}: the segments of a column group disagree on the type")
                 self.group_names.append(list(tabs[0].names))
                 self.group_transforms.append(list(tabs[0].transforms))
-            self._gof, self.names, self.transforms, self.virtual = {}, [], [], {}
+            self._gof, self.names, self.transforms, self.virtual, self.merges = {}, [], [], {}, {}
             for g, ns in enumerate(self.group_names):
                 for n in ns + [x[0] for x in self.group_transforms[g]]:
                     if n in self._gof:
@@ -1063,6 +1212,7 @@ class ContainerTable(Table):
                 self.names += ns
                 self.transforms += self.group_transforms[g]
                 self.virtual.update(self._tabs[g][0].virtual)
+                self.merges.update(self._tabs[g][0].merges)
         except Exception:
             self.close()
             raise
