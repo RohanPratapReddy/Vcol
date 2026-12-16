@@ -59,8 +59,7 @@ def _revision2(r, n=4000):
 
 
 def _sparse(r, n=30_000):
-    """Footer version 3 (SPEC section 16): sparse columns with default rows Zero, One, -One, +Inf, -Inf; the first column starts with dense blocks (the
-    0xFFFFFFFF form) and ends all default. NaN and NaT defaults are left out so the JSON compares; tests/test_sparse9.py covers them."""
+    """Footer version 3 (SPEC section 16): sparse columns with default rows Zero, One, -One, +Inf, -Inf (the dense 0xFFFFFFFF form is covered by tests/test_sparse9.py). NaN and NaT defaults are left out so the JSON compares; tests/test_sparse9.py covers them."""
     m = r.random(n) < 0.01
 
     def mk(d, dt, ex):
@@ -68,11 +67,10 @@ def _sparse(r, n=30_000):
         a[m] = ex(int(m.sum()))
         return a
     mix = np.zeros(n, "i8")
-    mix[:9000] = np.arange(1, 9001)
-    mix[9000:12000][r.random(3000) < 0.5] = 7
-    return {"mix": mix, "zero": mk(0.0, "f8", lambda k: np.round(r.normal(size=k), 3) + 5), "one": mk(1.0, "f8", lambda k: np.round(r.normal(size=k), 3)),
+    mix[m] = r.integers(1, 2 ** 40, int(m.sum()))                 # large exceptions: byte-split values win
+    return {"mix": mix, "zero": mk(0.0, "f8", lambda k: r.normal(size=k) + 5), "one": mk(1.0, "f8", lambda k: np.round(r.normal(size=k), 3)),
             "minus_one": mk(-1, "i2", lambda k: r.integers(0, 50, k)), "pinf": mk(np.inf, "f4", lambda k: np.round(r.normal(size=k), 2).astype("f4")),
-            "ninf": mk(-np.inf, "f8", lambda k: np.round(r.normal(size=k), 3)), "zero_u1": mk(0, "u1", lambda k: r.integers(1, 255, k))}
+            "ninf": mk(-np.inf, "f8", lambda k: r.normal(size=k)), "zero_u1": mk(0, "u1", lambda k: r.integers(1, 255, k))}
 
 
 def _merge(r, n=4000):

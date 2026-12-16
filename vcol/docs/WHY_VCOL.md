@@ -29,7 +29,7 @@ skipped, not decoded. Optional per-block filters and a sorted-column marker let 
 - **The ecosystem**: Parquet is read by everything. vcol has a Python/C reader, converters (Parquet, Arrow, CSV, JSONL, Excel), pandas/polars/pyarrow/DuckDB bridges
   through Arrow, and nothing else. There is no native DuckDB or Spark integration.
 - **Appending** rewrites the file (datasets of segment files give cheap appends; one file does not).
-- **Nested types, time zones and decimals** are not supported; they are refused by name when converting.
+- **Nested types and time zones** are not supported; they are refused by name when converting. Decimals (decimal64, up to 18 places) and 16-bit floats are supported since format revision 2.
 - Linux x86_64 and aarch64 are tested in CI; macOS and Windows are not yet working in CI.
 
 ## When to pick which

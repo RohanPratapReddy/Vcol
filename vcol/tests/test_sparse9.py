@@ -109,15 +109,33 @@ class Sparse(unittest.TestCase):
             self.assertEqual(sorted(int(x) for x in t.fetch({"zero_i8": 0, "zero_u1": 0})), np.flatnonzero((self.cols["zero_i8"] == 0) & (self.cols["zero_u1"] == 0)).tolist())
 
     def test_dense_blocks_fall_back_and_all_default_works(self):
-        n = 100_000
+        n = 400_000                                              # the writer samples units of 65536 rows: the first four, every 8th and the last, so unit 4 (rows 262144 to 327679) is not seen
         a = np.zeros(n, "i8")
-        a[:20_000] = np.arange(1, 20_001)                       # the first blocks are dense, the rest are all default
+        a[33 * 8192:35 * 8192] = np.random.default_rng(1).integers(1, 2 ** 40, 2 * 8192)
+        a[40 * 8192 + 17] = 99
         p = self.dir.name + "/mix.vcol"
         vt.write_table({"x": a, "y": np.zeros(n, "f8")}, p)
         for be in ("c", "python"):
             with vt.Table(p, backend=be) as t:
                 t.verify()
                 self.assertTrue(np.array_equal(np.asarray(t.column("x")), a))
+                self.assertEqual(sorted(int(i) for i in t.fetch({"x": 99})), [40 * 8192 + 17])
+                self.assertEqual(len(t.fetch({"x": 0})), int((a == 0).sum()))
+                self.assertEqual(t.take("x", [33 * 8192 + 3, 40 * 8192 + 17, 0]).tolist(), [int(a[33 * 8192 + 3]), 99, 0])
+        r = core.Reader(p)
+        try:
+            S = r.parts[0].l0
+            self.assertEqual(r.parts[0].pack, 7)
+            dense = 0
+            for b in range(S.nb):
+                comp = bytes(r.mv[S.off + int(S.starts[b]):S.off + int(S.starts[b + 1])])
+                plen = struct.unpack_from("<I", comp)[0]
+                body = comp[4:]
+                pl = body if len(body) == plen else core._D.decompress(body, max_output_size=plen)
+                dense += struct.unpack_from("<I", pl)[0] == 0xFFFFFFFF
+            self.assertEqual(dense, 2)
+        finally:
+            r.close()
 
     def test_validity_columns_set_row_0(self):
         p = self.dir.name + "/nulls.vcol"
