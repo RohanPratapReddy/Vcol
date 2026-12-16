@@ -280,7 +280,7 @@ Every file the current writer produces has footer version 3 and header flags `00
 | 1 | NaN | quiet NaN of the column's float type (f2 `7E00`, f4 `7FC00000`, f8 `7FF8000000000000`) |
 | 2, 3 | +Inf, -Inf | infinities of a float column |
 | 4 | Zero | all bytes 0, any column |
-| 5 to 8 | None, NIL, Undefined, NA | defined, never active in this revision (a null is stored as row 0) |
+| 5 to 8 | None, NIL, Undefined, NA | defined, never active: a null is stored as row 0 and a reader rejects a file that sets these bits. Decided to keep them so (measured on 5 million rows): a column that is 99% null already costs 0.84 MB with its validity column stored sparse (0.06 MB) and a null count of about 1 ms, so a null-default sparse column would save at most about 8% (only above 95% nulls), and null flavours need a caller API and an output in every reader that no reader uses. Reopen with a consumer that needs them |
 | 9 | NaT | the i64 minimum, in an i8 column that is not decimal |
 | 10, 11 | One, -One | 1 and -1 in an integer or float column (-1 not in an unsigned column; neither in a decimal column) |
 | 12 to 15 | reserved | never active |
