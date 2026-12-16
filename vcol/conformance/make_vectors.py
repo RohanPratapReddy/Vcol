@@ -58,6 +58,23 @@ def _revision2(r, n=4000):
     return {"half": h, "money": np.array(money, dtype=object), "fine": np.array(fine, dtype=object), "n": np.arange(n, dtype="i4")}
 
 
+def _sparse(r, n=30_000):
+    """Footer version 3 (SPEC section 16): sparse columns with default rows Zero, One, -One, +Inf, -Inf; the first column starts with dense blocks (the
+    0xFFFFFFFF form) and ends all default. NaN and NaT defaults are left out so the JSON compares; tests/test_sparse9.py covers them."""
+    m = r.random(n) < 0.01
+
+    def mk(d, dt, ex):
+        a = np.full(n, d, dt)
+        a[m] = ex(int(m.sum()))
+        return a
+    mix = np.zeros(n, "i8")
+    mix[:9000] = np.arange(1, 9001)
+    mix[9000:12000][r.random(3000) < 0.5] = 7
+    return {"mix": mix, "zero": mk(0.0, "f8", lambda k: np.round(r.normal(size=k), 3) + 5), "one": mk(1.0, "f8", lambda k: np.round(r.normal(size=k), 3)),
+            "minus_one": mk(-1, "i2", lambda k: r.integers(0, 50, k)), "pinf": mk(np.inf, "f4", lambda k: np.round(r.normal(size=k), 2).astype("f4")),
+            "ninf": mk(-np.inf, "f8", lambda k: np.round(r.normal(size=k), 3)), "zero_u1": mk(0, "u1", lambda k: r.integers(1, 255, k))}
+
+
 def _virtual(r, n=3000):
     """A transform table (SPEC section 14): date parts of a datetime column (with a NaT) and a bucket of an integer column. The expected values of the virtual columns are
     computed here with numpy, independently of the library, and written under \"$virtual\" in the JSON."""
@@ -126,6 +143,7 @@ def vectors():
         "revision2": (_revision2(r), {}),
         "virtual": (_virtual(r), {"virtual": VIRTUAL}),
         "container": _container(r),
+        "sparse": (_sparse(r), {}),
     }
 
 

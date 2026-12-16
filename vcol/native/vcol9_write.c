@@ -27,7 +27,7 @@
 #define SAMPLE_STEP 8
 #define SAMPLE_MAX 24
 #define NO_COL 0xFFFFFFFFu
-enum { P_PLAIN = 0, P_CONST = 3, P_DELTA = 4, P_BITS = 5, P_DBITS = 6 };
+enum { P_PLAIN = 0, P_CONST = 3, P_DELTA = 4, P_BITS = 5, P_DBITS = 6, P_SPARSE = 7 };
 #define F_DICT 0x20
 #define F_BSS 0x10
 
@@ -54,6 +54,26 @@ static double ldf_(int dt, const uint8_t *p) {
     double v; memcpy(&v, p, 8); return v;
 }
 static char kind_of(int dt) { return dt <= 4 ? 'i' : dt <= 8 ? 'u' : 'f'; }
+
+/* Special-values table (SPEC section 16), rows 0 NULL, 1 NaN, 2 +Inf, 3 -Inf, 4 Zero, 9 NaT, 10 One, 11 -One: the stored bytes of a row for a column of
+ * this dtype (dec: decimal64). Returns 0, or -1 when the row has no value there. Must agree with sv_bytes in vcol9_read.c. */
+static int sv_bytes(int code, int dt, int dec, uint8_t *out) {
+    memset(out, 0, 8);
+    int fl = dt >= 9;
+    if (code == 4) return 0;
+    if (code == 9) { if (dt != 4 || dec) return -1; out[7] = 0x80; return 0; }
+    if (dec) return -1;
+    if (code == 10 || code == 11) {
+        if (code == 11 && !fl && dt > 4) return -1;
+        if (!fl) { int64_t v = code == 10 ? 1 : -1; memcpy(out, &v, 8); return 0; }
+    } else if (code < 1 || code > 3 || !fl) return -1;
+    uint64_t b;
+    if (dt == 9) b = code == 1 ? 0x7FC00000u : code == 2 ? 0x7F800000u : code == 3 ? 0xFF800000u : code == 10 ? 0x3F800000u : 0xBF800000u;
+    else if (dt == 11) b = code == 1 ? 0x7E00u : code == 2 ? 0x7C00u : code == 3 ? 0xFC00u : code == 10 ? 0x3C00u : 0xBC00u;
+    else b = code == 1 ? 0x7FF8000000000000ull : code == 2 ? 0x7FF0000000000000ull : code == 3 ? 0xFFF0000000000000ull : code == 10 ? 0x3FF0000000000000ull : 0xBFF0000000000000ull;
+    memcpy(out, &b, (size_t)ISZ[dt]);
+    return 0;
+}
 static int bitlen(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
 
 typedef struct { int pack, bss, bits; } Cfg;
@@ -222,6 +242,32 @@ static size_t make_payload(Worker *w, int dt, const uint8_t *src, size_t cnt, Cf
         if (cfg.bss) bss_put(w->pl, src, cnt, isz); else memcpy(w->pl, src, cnt * (size_t)isz);
         return cnt * (size_t)isz;
     }
+    if (cfg.pack == P_SPARSE) {                          /* u32 k, k u16 gaps, k values; or 0xFFFFFFFF and every value when that is not larger */
+        uint8_t def[8];
+        sv_bytes(cfg.bits, dt, 0, def);                  /* cfg.bits = the default's row; decimal columns only use Zero, which is all zero bytes */
+        size_t k = 0;
+        uint8_t *gp = w->pl + 4;
+        for (size_t i = 0; i < cnt; i++) if (memcmp(src + i * (size_t)isz, def, (size_t)isz) != 0) k++;
+        size_t sparse_len = 4 + k * (2 + (size_t)isz), dense_len = 4 + cnt * (size_t)isz;
+        if (sparse_len > dense_len) {
+            uint32_t m = 0xFFFFFFFFu;
+            memcpy(w->pl, &m, 4);
+            memcpy(w->pl + 4, src, cnt * (size_t)isz);
+            return dense_len;
+        }
+        uint32_t kk = (uint32_t)k;
+        memcpy(w->pl, &kk, 4);
+        uint8_t *vp = w->pl + 4 + 2 * k;
+        size_t prev = (size_t)-1, o = 0;
+        for (size_t i = 0; i < cnt; i++) {
+            if (memcmp(src + i * (size_t)isz, def, (size_t)isz) == 0) continue;
+            uint16_t g = (uint16_t)(i - prev - 1);
+            memcpy(gp + 2 * o, &g, 2);
+            memcpy(vp + o * (size_t)isz, src + i * (size_t)isz, (size_t)isz);
+            prev = i; o++;
+        }
+        return sparse_len;
+    }
     const int64_t *t = w->tmp;
     if (cfg.pack == P_BITS) {
         int64_t mn = t[0];
@@ -330,12 +376,14 @@ static int enc_block(Worker *w, int dt, const uint8_t *src, size_t cnt, Cfg cfg,
         int64_t c = v9z_compress(w->cctx, w->cb, w->cbcap, w->pl, plen, level);
         if (c >= 0 && (size_t)c < plen) { use = w->cb; ulen = (size_t)c; }
     }
-    out->len = (uint32_t)ulen;
+    size_t pre = cfg.pack == P_SPARSE ? 4 : 0;           /* sparse blocks start with the payload length */
+    out->len = (uint32_t)(ulen + pre);
     if (!keep) return 0;
-    out->buf = malloc(ulen);
+    out->buf = malloc(ulen + pre);
     if (!out->buf) return -1;
-    memcpy(out->buf, use, ulen);
-    out->crc = (uint32_t)crc32(0, use, (uInt)ulen);
+    if (pre) { uint32_t pl32 = (uint32_t)plen; memcpy(out->buf, &pl32, 4); }
+    memcpy(out->buf + pre, use, ulen);
+    out->crc = (uint32_t)crc32(0, out->buf, (uInt)(ulen + pre));
     if (w->fmode && block_filter(w, dt, src, cnt, out)) return -1;
     out->asc = 1;
     if (kind_of(dt) == 'f') {
@@ -617,6 +665,7 @@ static void decide(void *vctx, size_t ci, Worker *w) {
     if (pick(w, p->dt, p->sample, p->ns, ks, nk, x->level, &raw_cfg, &raw_sz)) { x->failed = 1; return; }
     p->mode = 0;
     p->cfg = raw_cfg;
+    double best_sz = (double)raw_sz;                     /* size of the encoding chosen so far on the sample (the dictionary's table counted per sampled row) */
     if (p->dict_ok && p->nu <= p->n / 2) {
         uint8_t *ids = malloc(p->ns * (size_t)p->idw + 8);
         if (!ids) { x->failed = 1; return; }
@@ -636,6 +685,26 @@ static void decide(void *vctx, size_t ci, Worker *w) {
             p->mode = 1;
             p->cfg = icfg;
             p->dcfg = dcfg;
+            best_sz = (double)id_sz + (double)dsz / scale;
+        }
+    }
+    /* sparse: one default row of the special-values table that at least 95% of the sampled values equal; kept when its trial size is smaller */
+    if (p->ns >= 64) {
+        static const int codes[] = {4, 10, 11, 1, 2, 3, 9};
+        int best_code = 0;
+        uint64_t best_n = 0;
+        for (size_t ci2 = 0; ci2 < sizeof codes / sizeof *codes; ci2++) {
+            uint8_t def[8];
+            if (sv_bytes(codes[ci2], p->dt, p->c->scale1, def) != 0) continue;
+            uint64_t m = 0;
+            for (uint64_t i = 0; i < p->ns; i++) m += memcmp(p->sample + i * (uint64_t)p->isz, def, (size_t)p->isz) == 0;
+            if (m > best_n) { best_n = m; best_code = codes[ci2]; }
+        }
+        if (best_code && best_n * 100 >= p->ns * 95) {
+            Cfg sc = {P_SPARSE, 0, best_code};
+            int64_t ssz = trial_size(w, p->dt, p->sample, p->ns, sc, x->level);
+            if (ssz < 0) { x->failed = 1; return; }
+            if ((double)ssz < best_sz) { p->mode = 0; p->cfg = sc; }
         }
     }
 }
@@ -849,7 +918,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     x.pc = calloc(ncols, sizeof *x.pc);
     if (!x.pc) return werr(err, errlen, "out of memory");
     int rc = -1;
-    int rev2 = 0;                                       /* the file uses a feature of format revision 2 (SPEC section 14): footer version 2 */
+    uint32_t used = 0;                                  /* rows of the special-values table in use (SPEC section 16) */
     Task *tasks = NULL;
     Buf out = {0}, master = {0}, arrays = {0}, recs = {0};
     FILE *f = NULL;
@@ -922,8 +991,8 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bw(&coltab, cols[i].name_len, 1 << nlw);
         bu8(&coltab, cols[i].scale1 ? 12u : (unsigned)cols[i].dtype);          /* 12: decimal64, the flags byte is the scale */
         bu8(&coltab, cols[i].scale1 ? (unsigned)(cols[i].scale1 - 1) : 0u);
-        if (cols[i].scale1 || cols[i].dtype == 11) rev2 = 1;
         bput(&coltab, cols[i].name, cols[i].name_len);
+        if (cols[i].name_len >= 7 && memcmp(cols[i].name, "\0valid:", 7) == 0) used |= 1u;
     }
     Buf xtab = {0};                                     /* transform table: virtual columns (revision 2) */
     for (uint32_t k = 0; k < opt->nxf; k++) {
@@ -942,7 +1011,6 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu64(&xtab, (uint64_t)X->param);
         bput(&xtab, X->name, X->name_len);
         bput(&xtab, X->src, X->src_len);
-        rev2 = 1;
     }
     int *encb = calloc(ncols, sizeof(int)), *itemws = calloc(ncols, sizeof(int));
     if (!encb || !itemws) { free(encb); free(itemws); free(coltab.b); free(xtab.b); werr(err, errlen, "out of memory"); goto done; }
@@ -957,6 +1025,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         } else {
             encb[i] = (p->cfg.bss ? F_BSS : 0) | p->cfg.pack;
             itemws[i] = (p->cfg.pack == P_BITS || p->cfg.pack == P_DBITS) ? p->cfg.bits : p->isz;
+            if (p->cfg.pack == P_SPARSE) used |= 1u << p->cfg.bits;
             idwv = p->isz;
         }
         bw(&parttab, 1, 1 << cw);
@@ -967,7 +1036,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         bu8(&parttab, (p->mode != 2 && p->nb > 1) ? 16 : 0);
         bu8(&parttab, (unsigned)itemws[i]);
         bu8(&parttab, 1);
-        bu8(&parttab, 0);
+        bu8(&parttab, (x.pc[i].mode == 0 && x.pc[i].cfg.pack == P_SPARSE) ? (unsigned)x.pc[i].cfg.bits : 0u);      /* level_width: the default's row of a sparse column */
         bu32(&parttab, BLOCK / (uint32_t)idwv);
     }
     bu64(&body, ncols);
@@ -978,6 +1047,12 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     bu32(&body, (uint32_t)coltab.len);
     bu32(&body, (uint32_t)parttab.len);
     bu32(&body, (uint32_t)xtab.len);
+    {                                                   /* special-values table: magic (0 extra rows, 0x5C), then the 34-byte bitmap of the rows in use */
+        uint8_t sp[36] = {0};
+        sp[1] = 0x5C;
+        sp[2] = (uint8_t)used; sp[3] = (uint8_t)(used >> 8);
+        bput(&body, sp, sizeof sp);
+    }
     bput(&body, "CTAB", 4);
     bput(&body, coltab.b, coltab.len);
     bput(&body, "ctab", 4);
@@ -1242,7 +1317,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         uint64_t file_sz = out.len + 72, master_off = data_end;
         Buf foot = {0};
         bput(&foot, "VCLF", 4);
-        bu16(&foot, rev2 ? 2 : 1);
+        bu16(&foot, 3);
         bu16(&foot, 0);
         bu64(&foot, file_sz);
         bu64(&foot, hdr_len);
@@ -1264,7 +1339,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
         uint8_t dg[32];
         v9_sha256(sb, body_room, dg);
         memcpy(out.b, "VCL9", 4);
-        out.b[4] = 0; out.b[5] = rev2 ? 0x20 : 0x10; out.b[6] = 0; out.b[7] = 0;
+        out.b[4] = 0; out.b[5] = 0x30; out.b[6] = 0; out.b[7] = 0;
         memcpy(out.b + 8, &file_sz, 8);
         uint64_t hl = hdr_len;
         memcpy(out.b + 16, &hl, 8);

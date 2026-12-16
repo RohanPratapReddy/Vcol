@@ -27,11 +27,13 @@
 #define BLOCK 65536u
 #define FOOT 72u
 #define HDR_FIXED 87u
+#define SPEC_ROWS 16u            /* special-values table (footer version 3): 2-byte magic + 34-byte bitmap, SPEC section 16 */
+#define SPEC_LEN 36u
 #define REC 40u
 #define EXTREC 48u
 #define MAX_NAME 65535u
 
-enum { P_PLAIN = 0, P_CONST = 3, P_DELTA = 4, P_BITS = 5, P_DBITS = 6 };
+enum { P_PLAIN = 0, P_CONST = 3, P_DELTA = 4, P_BITS = 5, P_DBITS = 6, P_SPARSE = 7 };
 enum { ENC_DICT = 0x20, ENC_BSS = 0x10 };
 enum { MAX_UNITS = 10, MAX_SCALE = 6 };
 
@@ -159,6 +161,8 @@ typedef struct {
     uint64_t n;             /* values in the stream */
     uint32_t nb, bv;
     uint8_t isz, pack, bss, bits;
+    uint8_t defv[8];        /* sparse streams: the default value (special-values row `sp_code`) */
+    uint8_t sp_code;
     uint8_t crc1[4];        /* inline CRC of a single-block stream */
     uint8_t *ok;            /* nb flags (reference counted, see flags_new): block CRC already verified (the file is mapped read-only and segments are immutable) */
 } Stream;
@@ -230,6 +234,26 @@ static int flt_exact(int dtype, double td) {         /* can this value be stored
     return 1;
 }
 static int dt_signed(int d) { return d >= 1 && d <= 4; }
+
+/* Special-values table (SPEC section 16): rows 0 NULL, 1 NaN, 2 +Inf, 3 -Inf, 4 Zero, 5 None, 6 NIL, 7 Undefined, 8 NA, 9 NaT, 10 One, 11 -One, 12 to 15 reserved.
+ * Writes the stored bytes of a row for a column of this dtype (decimal: scaled integers) and returns 0, or -1 when the row has no value there. */
+static int sv_bytes(int code, int dtype, int is_dec, uint8_t *out) {
+    memset(out, 0, 8);
+    int fl = dt_float(dtype), isz = DT_ISZ[dtype];
+    if (code == 4) return 0;
+    if (code == 9) { if (dtype != 4 || is_dec) return -1; out[7] = 0x80; return 0; }
+    if (is_dec) return -1;
+    if (code == 10 || code == 11) {
+        if (code == 11 && !fl && !dt_signed(dtype)) return -1;
+        if (!fl) { int64_t v = code == 10 ? 1 : -1; memcpy(out, &v, 8); return 0; }
+    } else if (code < 1 || code > 3 || !fl) return -1;
+    uint64_t b;
+    if (dtype == 9) b = code == 1 ? 0x7FC00000u : code == 2 ? 0x7F800000u : code == 3 ? 0xFF800000u : code == 10 ? 0x3F800000u : 0xBF800000u;
+    else if (dtype == 11) b = code == 1 ? 0x7E00u : code == 2 ? 0x7C00u : code == 3 ? 0xFC00u : code == 10 ? 0x3C00u : 0xBC00u;
+    else b = code == 1 ? 0x7FF8000000000000ull : code == 2 ? 0x7FF0000000000000ull : code == 3 ? 0xFFF0000000000000ull : code == 10 ? 0x3FF0000000000000ull : 0xBFF0000000000000ull;
+    memcpy(out, &b, (size_t)isz);
+    return 0;
+}
 
 static int in_range(uint64_t off, uint64_t n, uint64_t total) { return off <= total && n <= total - off; }
 static uint64_t ceil_div(uint64_t a, uint64_t b) { return a / b + (a % b != 0); }
@@ -478,12 +502,44 @@ static int blk_check(V9File *f, const Stream *S, uint32_t b, char *err, size_t e
     return 0;
 }
 
+/* Sparse block (pack 7): a u32 payload length, then the payload, stored raw when its length is the payload length, else as one zstd frame.
+ * Payload: u32 k = number of exceptions, k u16 gaps (position = previous position + 1 + gap, the first previous being -1), k exception values; or k = 0xFFFFFFFF
+ * followed by all the values (written when that is not larger). An exception never equals the default value (bit for bit). */
+static int sparse_payload(Ctx *x, const Stream *S, const uint8_t *src, uint64_t slen, uint64_t cnt, const uint8_t **pl, uint64_t *cntp, uint64_t *plenp, char *err, size_t errlen) {
+    if (slen < 5) { errf(err, errlen, "bad sparse block"); return -1; }
+    uint64_t plen = rd32(src), isz = S->isz;
+    if (plen < 4 || plen > 4 + cnt * isz) { errf(err, errlen, "bad sparse block length"); return -1; }
+    const uint8_t *body = src + 4, *p;
+    uint64_t blen = slen - 4;
+    if (blen == plen) p = body;
+    else {
+        if (blen > plen || zstd_load(err, errlen) != 0) { if (blen > plen) errf(err, errlen, "bad sparse block length"); return -1; }
+        size_t got = Z.dec(x->scratch, (size_t)plen, body, (size_t)blen);
+        if (Z.is_err(got) || got != plen) { errf(err, errlen, "corrupt zstd block"); return -1; }
+        p = x->scratch;
+    }
+    uint32_t k = rd32(p);
+    if (k == 0xFFFFFFFFu) { if (plen != 4 + cnt * isz) { errf(err, errlen, "bad sparse block"); return -1; } }
+    else {
+        if (k > cnt || plen != 4 + (uint64_t)k * (2 + isz)) { errf(err, errlen, "bad sparse block"); return -1; }
+        uint64_t pos = 0;
+        const uint8_t *gp = p + 4, *vp = p + 4 + 2 * (uint64_t)k;
+        for (uint32_t i = 0; i < k; i++) {
+            pos += (uint64_t)rd16(gp + 2 * (uint64_t)i) + 1;
+            if (pos > cnt || memcmp(vp + (uint64_t)i * isz, S->defv, (size_t)isz) == 0) { errf(err, errlen, "bad sparse block"); return -1; }
+        }
+    }
+    *pl = p; *cntp = cnt; *plenp = plen;
+    return 0;
+}
+
 /* Returns the verified, decompressed payload of block b (points into the file for stored-raw blocks, else into x->scratch). */
 static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uint8_t **pl, uint64_t *cntp, uint64_t *plenp, char *err, size_t errlen) {
     const uint8_t *src = f->buf + S->off + S->starts[b];
     uint64_t slen = S->starts[b + 1] - S->starts[b];
     uint64_t cnt = S->n - (uint64_t)b * S->bv; if (cnt > S->bv) cnt = S->bv;
     if (blk_check(f, S, b, err, errlen) != 0) return -1;
+    if (S->pack == P_SPARSE) return sparse_payload(x, S, src, slen, cnt, pl, cntp, plenp, err, errlen);
     uint64_t plen = payload_len(S, cnt);
     if (plen > BLOCK + 8) { errf(err, errlen, "block too large"); return -1; }
     if (slen == plen) *pl = src;
@@ -499,8 +555,17 @@ static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uin
 
 /* Expands a payload into native little-endian values (cnt * isz bytes). */
 static void blk_unpack(const Stream *S, const uint8_t *pl, uint64_t cnt, uint8_t *out) {
-    uint64_t plen = payload_len(S, cnt);
     int isz = S->isz;
+    if (S->pack == P_SPARSE) {
+        uint32_t k = rd32(pl);
+        if (k == 0xFFFFFFFFu) { memcpy(out, pl + 4, (size_t)(cnt * (uint64_t)isz)); return; }
+        for (uint64_t j = 0; j < cnt; j++) memcpy(out + j * (uint64_t)isz, S->defv, (size_t)isz);
+        const uint8_t *gp = pl + 4, *vp = pl + 4 + 2 * (uint64_t)k;
+        uint64_t pos = 0;
+        for (uint32_t i = 0; i < k; i++) { pos += (uint64_t)rd16(gp + 2 * (uint64_t)i) + 1; memcpy(out + (pos - 1) * (uint64_t)isz, vp + (uint64_t)i * (uint64_t)isz, (size_t)isz); }
+        return;
+    }
+    uint64_t plen = payload_len(S, cnt);
     if (S->pack == P_PLAIN) {
         if (!S->bss || isz == 1) memcpy(out, pl, (size_t)plen);
         else if (isz == 4) {
@@ -665,16 +730,16 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     const uint8_t *ft = buf + len - FOOT;
     if (memcmp(ft + 64, "FLCVFCLV", 8) != 0 || memcmp(ft, "VCLF", 4) != 0) FAIL("bad footer");
     if (!SUMS_OFF && crc32_of(ft, 60) != rd32(ft + 60)) FAIL("footer CRC mismatch");
-    unsigned fver = rd16(ft + 4);                                /* 1, or 2 when the file uses a revision-2 feature (SPEC section 14) */
-    if ((fver != 1 && fver != 2) || rd16(ft + 6) != 0) FAIL("unsupported footer version");
+    unsigned fver = rd16(ft + 4);                                /* 1; 2 when the file uses a revision-2 feature (SPEC section 14); 3 = revision 4 (special-values table, SPEC section 16) */
+    if (fver < 1 || fver > 3 || rd16(ft + 6) != 0) FAIL("unsupported footer version");
     uint64_t fsize = rd64(ft + 8), hlen = rd64(ft + 16), dstart = rd64(ft + 24), dend = rd64(ft + 32), moff = rd64(ft + 40), mlen = rd64(ft + 48);
     if (fsize != len) FAIL("file size mismatch (truncated or extended)");
     if (hlen % 8 || dstart != hlen || dend != moff || moff % 8 || mlen > len || moff > len || moff + mlen + FOOT != len || hlen > dend || hlen < 56 + 32) FAIL("bad extents");
     const uint8_t *master = buf + moff;
     if (!SUMS_OFF && crc32_of(master, mlen) != rd32(ft + 56)) FAIL("master lookup CRC mismatch");
     if (memcmp(buf, "VCL9", 4) != 0) FAIL("bad magic");
-    static const uint8_t hf1[4] = {0, 0x10, 0, 0}, hf2[4] = {0, 0x20, 0, 0};
-    if (memcmp(buf + 4, fver == 1 ? hf1 : hf2, 4) != 0) FAIL("unsupported header flags");
+    static const uint8_t hfl[3][4] = {{0, 0x10, 0, 0}, {0, 0x20, 0, 0}, {0, 0x30, 0, 0}};
+    if (memcmp(buf + 4, hfl[fver - 1], 4) != 0) FAIL("unsupported header flags");
     if (rd64(buf + 8) != len || rd64(buf + 16) != hlen) FAIL("header disagrees with footer");
     uint8_t dg[32];
     sha256(buf + 56, hlen - 56, dg);
@@ -685,8 +750,17 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if ((col_flag & 3) != 1 || (col_flag >> 4) || (part_flag > 3) || buf[74] != 0) FAIL("bad header flags");
     uint32_t nlw = 1u << ((col_flag >> 2) & 3), cw = 1u << part_flag;
     uint32_t csz = rd32(buf + 75), psz = rd32(buf + 79), xsz = rd32(buf + 83);
-    if (xsz != 0 && fver != 2) FAIL("transform table in a version 1 file");
+    if (xsz != 0 && fver < 2) FAIL("transform table in a version 1 file");
     uint64_t q = HDR_FIXED;
+    const uint8_t *spec = NULL;                                 /* special-values table: magic (extra rows, 0x5C) and a 34-byte bitmap, 1 = row in use */
+    if (fver >= 3) {
+        if (!in_range(q, SPEC_LEN, hlen)) FAIL("header too short");
+        spec = buf + q;
+        if (spec[1] != 0x5C) FAIL("bad special-values magic");
+        unsigned rows = SPEC_ROWS + spec[0];
+        for (unsigned r = 0; r < 272; r++) if (((spec[2 + r / 8] >> (r % 8)) & 1) && (r >= rows || r >= 12)) FAIL("special-values row %u is not defined", r);
+        q += SPEC_LEN;
+    }
     if (!in_range(q, 8ull + csz, hlen) || memcmp(buf + q, "CTAB", 4) || memcmp(buf + q + 4 + csz, "ctab", 4)) FAIL("bad column table markers");
     const uint8_t *coltab = buf + q + 4;
     uint64_t q2 = q + 8 + csz;
@@ -713,16 +787,18 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
 
     /* column table */
     uint64_t off = 0;
+    uint32_t used = 0;                                          /* special-values rows in use: NULL when a validity column exists, the default of every sparse column */
     for (uint32_t i = 0; i < f->nc; i++) {
         Col *c = &f->cols[i];
         if (off + nlw + 2 > csz) FAIL("column table overruns its size");
         uint64_t ln = 0; for (uint32_t k = 0; k < nlw; k++) ln |= (uint64_t)coltab[off + k] << (8 * k);
         uint8_t dt = coltab[off + nlw], fl = coltab[off + nlw + 1];
-        if (dt < 1 || dt > (fver == 2 ? 12 : 10) || (dt == 12 ? fl > 18 : fl != 0)) FAIL("bad column entry %u", i);
+        if (dt < 1 || dt > (fver >= 2 ? 12 : 10) || (dt == 12 ? fl > 18 : fl != 0)) FAIL("bad column entry %u", i);
         if (ln == 0 || ln > MAX_NAME || off + nlw + 2 + ln > csz) FAIL("bad column name length");
         c->name = coltab + off + nlw + 2; c->name_len = (uint32_t)ln;
         if (!valid_utf8(c->name, ln)) FAIL("column name is not UTF-8");
         for (uint32_t j = 0; j < i; j++) if (f->cols[j].name_len == ln && memcmp(f->cols[j].name, c->name, ln) == 0) FAIL("duplicate column name");
+        if (ln >= 7 && memcmp(c->name, "\0valid:", 7) == 0) used |= 1u;
         if (dt == 12) { c->is_dec = 1; c->dec_scale = fl; dt = 4; }      /* decimal64: eight bytes, signed, with a scale */
         c->dtype = dt; c->isz = DT_ISZ[dt]; c->isf = (uint8_t)dt_float(dt); c->issigned = (uint8_t)dt_signed(dt);
         c->valid = V9_NO_COL;
@@ -803,13 +879,17 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
         uint32_t vpb = rd32(pe + 7);
         poff += 2ull * cw + 11;
         int pack = enc & 15;
-        if (nc_ != 1 || ci_ != i || kind != 0 || levels != 1 || codec != 255 || lw != 0 || (enc & 0xC0) || (pack != 0 && pack != 3 && pack != 4 && pack != 5 && pack != 6)) FAIL("unsupported partition entry %u", i);
+        if (nc_ != 1 || ci_ != i || kind != 0 || levels != 1 || codec != 255 || (enc & 0xC0) || (pack != 0 && pack != 3 && pack != 4 && pack != 5 && pack != 6 && pack != 7)) FAIL("unsupported partition entry %u", i);
+        if (pack == 7) {                                        /* sparse: no dictionary, no byte-split; level_width = the default's row of the special-values table */
+            if (fver < 3 || (enc & 0x30) || lw < 1 || lw > 11 || sv_bytes(lw, c->dtype, c->is_dec, c->l0.defv) != 0) FAIL("bad sparse column %u", i);
+            c->l0.sp_code = lw; used |= 1u << lw;
+        } else if (lw != 0) FAIL("unsupported partition entry %u", i);
         if (!(blkflag == 0 || blkflag == 16)) FAIL("bad block flag");
         c->enc = enc; c->isdict = (enc & ENC_DICT) != 0; c->isconst = pack == P_CONST;
         int bss = (enc & ENC_BSS) != 0;
         if (c->isconst && (!c->isdict || bss)) FAIL("constant columns must be dictionary-only");
         if (bss && pack != P_PLAIN && pack != P_DELTA) FAIL("byte-split is only valid with plain or delta packing");
-        if (!c->isdict && pack != P_PLAIN && (c->isf || pack == P_CONST)) FAIL("integer packing on a non-integer column");
+        if (!c->isdict && pack != P_PLAIN && pack != P_SPARSE && (c->isf || pack == P_CONST)) FAIL("integer packing on a non-integer column");
         if (mo + REC > tab_end) FAIL("master records overrun the table");
         const uint8_t *r = master + mo;
         uint8_t rflags = r[0], dt = r[1], itemw = r[2], sw = r[3];
@@ -881,6 +961,10 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
         }
     }
     if (poff != psz) FAIL("partition table size mismatch");
+    if (spec) {                                                 /* the bitmap says exactly which rows the file uses */
+        uint32_t have = (uint32_t)spec[2] | ((uint32_t)spec[3] << 8);
+        if (have != used) FAIL("special-values table does not match the columns");
+    }
     if (mo > tab_end) FAIL("master overrun");
     if (any_long ? (first_aoff != mo || min_arrays != tab_end) : mo != tab_end) FAIL("master has unexplained bytes");
     for (uint32_t i = 0; i < f->nc; i++) {                  /* block filters: shape, then CRC (they are small and read on every equality scan) */

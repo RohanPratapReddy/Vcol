@@ -18,7 +18,7 @@ Status: current. VCL9 is the only format; the earlier VCL7/VCL8 formats were rem
 | Off | Size | Field |
 |---|---|---|
 | 0 | 4 | `VCLF` |
-| 4 | 2 | footer version (1, or 2 when the file uses a revision-2 feature, section 14) |
+| 4 | 2 | footer version (1 or 2 in older files, section 14; 3 in every file the current writer produces, section 16) |
 | 6 | 2 | reserved (0) |
 | 8 | 8 | file size |
 | 16 | 8 | `hdr_len` |
@@ -37,7 +37,7 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 | Off | Size | Field |
 |---|---|---|
 | 0 | 4 | `VCL9` (56 43 4C 39) |
-| 4 | 4 | flags: bytes `00 10 00 00` exactly for footer version 1, `00 20 00 00` exactly for footer version 2; any other value is rejected |
+| 4 | 4 | flags: bytes `00 10 00 00` exactly for footer version 1, `00 20 00 00` for version 2, `00 30 00 00` for version 3; any other value is rejected |
 | 8 | 8 | file size (must equal footer) |
 | 16 | 8 | `hdr_len` (must equal footer) |
 | 24 | 32 | SHA-256 of header bytes `56..hdr_len` |
@@ -48,7 +48,8 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 | 74 | 1 | reserved (0) |
 | 75 | 4 | column table size `csz` |
 | 79 | 4 | partition table size `psz` |
-| 83 | 4 | transform table size `xsz` (0 unless the file has virtual columns, section 14; footer version 2 only) |
+| 83 | 4 | transform table size `xsz` (0 unless the file has virtual columns, section 14; footer version 2 and up) |
+| 87 | 36 | special-values table (footer version 3 only, section 16); in versions 1 and 2 `CTAB` starts here |
 | 87 | 4+csz+4 | `CTAB`, column table, `ctab` |
 | .. | 4+psz+4 | `PTAB`, partition table, `ptab` |
 | .. | 4+xsz+4 | `XTAB`, transform table, `xtab` (only when `xsz` > 0) |
@@ -57,7 +58,7 @@ Reader checks, in this order: size at least 56+32+72; end magic and `VCLF`; foot
 
 Column entry: `name_len` (`1<<nlw` bytes), `dtype` (1), `flags` (1: must be 0, except for dtype 12 where it is the number of decimal places, section 14), name (UTF-8, not empty, unique). The entries must fill `csz` exactly.
 
-dtype codes: 1 i1, 2 i2, 3 i4, 4 i8, 5 u1, 6 u2, 7 u4, 8 u8 (values below 2^63), 9 f4, 10 f8; with footer version 2 also 11 f2 (IEEE 754 binary16) and 12 decimal64 (section 14).
+dtype codes: 1 i1, 2 i2, 3 i4, 4 i8, 5 u1, 6 u2, 7 u4, 8 u8 (values below 2^63), 9 f4, 10 f8; with footer version 2 or 3 also 11 f2 (IEEE 754 binary16) and 12 decimal64 (section 14).
 
 Partition entry (one per column, in column order): `n_cols` (`1<<cw` bytes, must be 1), `col_index` (`1<<cw`, must equal the entry's position), `kind` (1, must be 0), `enc` (1), `codec` (1, 255), `block_flag` (1; 16 when the column has more than one block, else 0), `item_width` (1), `levels` (1, must be 1), `level_width` (1, 0), `values_per_block` (u32).
 
@@ -72,6 +73,7 @@ Partition entry (one per column, in column order): `n_cols` (`1<<cw` bytes, must
 | 4 delta | wrapped differences | i64 first value, then `count` differences as unsigned integers of the item size (byte-split optional) |
 | 5 bit-packed | `min` + packed offsets | i64 min, then `(count*bits+7)/8` bytes, little-endian bit order |
 | 6 delta + bit-packed | zigzag differences | i64 first value, then zigzag(difference) in `bits` bits |
+| 7 sparse (footer version 3, section 16) | every value but a default | u32 payload length in front of the block, then the exceptions only |
 
 With the dictionary bit set, the stream holds ids (u1 if the dictionary has up to 256 values, u2 up to 65536, else u4) and the dictionary stream holds the sorted, strictly increasing values with its own encoding byte and bit width in the master record. `item_width` is the bit width when packing is 5 or 6, otherwise the id or value width. Blocks hold `65536 / itemsize` values (the last block fewer). A block is **stored raw** when its stored length equals its payload length; otherwise it is a zstd frame whose decompressed length must equal the payload length.
 
@@ -223,7 +225,7 @@ Conformance vectors: `conformance/revision2.vcol`, `conformance/virtual.vcol` (t
 
 ## 15. Container files (format revision 3)
 
-A container is a file that holds a sequence of complete VCL9 images, **segments**, followed by a list of them and a trailer. Appending rows or adding columns writes new segments, a new list and a new trailer after the last byte of the file; no byte that is already there is changed, moved or reinterpreted. A segment is an ordinary VCL9 file of this specification (header, data, master, footer; footer version 1 or 2) that happens to lie inside a larger file, so it carries its own dictionaries, zone maps, filters, counts and checksums: a chunk of appended rows is self-contained, and everything in sections 1 to 14 applies to it unchanged. A reader opens a segment as the byte range `[off, off + len)` of the file (`off` a multiple of 8).
+A container is a file that holds a sequence of complete VCL9 images, **segments**, followed by a list of them and a trailer. Appending rows or adding columns writes new segments, a new list and a new trailer after the last byte of the file; no byte that is already there is changed, moved or reinterpreted. A segment is an ordinary VCL9 file of this specification (header, data, master, footer; footer version 1, 2 or 3) that happens to lie inside a larger file, so it carries its own dictionaries, zone maps, filters, counts and checksums: a chunk of appended rows is self-contained, and everything in sections 1 to 14 applies to it unchanged. A reader opens a segment as the byte range `[off, off + len)` of the file (`off` a multiple of 8).
 
 ```
 [ segment 0 | (pad) segment 1 | ... | list | trailer(72) | (pad) segment k | ... | list | trailer(72) ]
@@ -265,3 +267,24 @@ A file that was written as a plain VCL9 file becomes a container by its first ap
 **Not in this revision.** One global dictionary over all chunks (each chunk has its own; a lookup checks every chunk of the group), the special-values table and sparse columns, and the engine and datasets (section 12) reading containers: the engine opens plain files only.
 
 Conformance vector: `conformance/container.vcol`.
+
+## 16. Special values and sparse columns (format revision 4, footer version 3)
+
+Every file the current writer produces has footer version 3 and header flags `00 30 00 00`. Versions 1 and 2 stay valid for readers of this revision; a reader of an older revision rejects a version 3 file at the footer ("unsupported footer version") and never misreads it. Version 3 includes everything of revision 2.
+
+**Special-values table** (36 bytes at header offset 87, before `CTAB`, so a version 3 header's column table starts at offset 123). Bytes 0 and 1 are the magic flag: byte 0 is the number of rows beyond the first 16 that the writer defines (0 to 255, so the table has 16 to 271 rows), byte 1 is `0x5C`. Bytes 2 to 35 are a bitmap of 272 bits: bit *n* (byte `2 + n/8`, bit `n % 8`) is 1 (active) when row *n* is in use in this file and 0 (passive) when it is not. A reader rejects a file in which a bit at or beyond the defined row count is 1, or in which an active bit names a row this revision does not define (only rows 0 to 4 and 9 to 11 can be active). Rows:
+
+| Row | Name | Stored as |
+|---|---|---|
+| 0 | NULL | a validity column (section 6) exists; no stored value |
+| 1 | NaN | quiet NaN of the column's float type (f2 `7E00`, f4 `7FC00000`, f8 `7FF8000000000000`) |
+| 2, 3 | +Inf, -Inf | infinities of a float column |
+| 4 | Zero | all bytes 0, any column |
+| 5 to 8 | None, NIL, Undefined, NA | defined, never active in this revision (a null is stored as row 0) |
+| 9 | NaT | the i64 minimum, in an i8 column that is not decimal |
+| 10, 11 | One, -One | 1 and -1 in an integer or float column (-1 not in an unsigned column; neither in a decimal column) |
+| 12 to 15 | reserved | never active |
+
+The bitmap is exact: bit 0 is 1 if and only if a column named `\0valid:...` exists, and bit *n* (1 to 11) is 1 if and only if some column is sparse with default row *n*. A reader computes this from the column and partition tables and rejects the file when the bitmap differs, so a forged file cannot use a row that its table does not declare, and a reader can skip every check for a passive row.
+
+**Sparse column** (packing 7, no dictionary, no byte-split). The partition entry's `level_width` byte, which is 0 for every other packing, holds the column's default row (1 to 11, with a value for the column's dtype by the table above); `item_width` is the value size. The writer uses it when at least 95% of a sample equals the default and the sampled stored size is smaller than the best other encoding. A block holds `65536 / itemsize` values as usual. Its stored bytes are a u32 payload length, then the payload, stored raw when it is that long, else as one zstd frame. The payload is either `k` (u32, at most the block's value count), `k` u16 gaps and `k` values (position of exception *i* = position of exception *i-1* + 1 + gap, the first previous position being -1; a position must be below the block's value count, and an exception never equals the default bit for bit), of length `4 + k * (2 + itemsize)`; or `0xFFFFFFFF` followed by every value, when that is not larger than the first form. Zone maps, filters, counts and checksums are those of the decoded values; the block CRC covers the stored bytes including the length.

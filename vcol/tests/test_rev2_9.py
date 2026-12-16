@@ -49,13 +49,13 @@ class Revision2(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
-    def test_only_files_that_need_it_are_version_2(self):
-        self.assertEqual(footer_version(self.path), 2)
+    def test_current_files_are_version_3_and_older_versions_still_open(self):
+        self.assertEqual(footer_version(self.path), 3)            # the special-values table (section 16) is in every file the writer produces
         plain = self.dir.name + "/p.vcol"
         vt.write_table({"a": np.arange(100, dtype="i4"), "b": np.linspace(0, 1, 100)}, plain)
-        self.assertEqual(footer_version(plain), 1)
+        self.assertEqual(footer_version(plain), 3)
         for name in ("numeric", "text_nulls", "logical", "clustered", "raw_blocks", "filters", "sorted"):
-            self.assertEqual(footer_version(os.path.join(os.path.dirname(__file__), "..", "conformance", name + ".vcol")), 1)
+            self.assertIn(footer_version(os.path.join(os.path.dirname(__file__), "..", "conformance", name + ".vcol")), (1, 2, 3))
 
     def test_both_readers_return_the_same_values(self):
         for be in ("c", "python"):
@@ -194,8 +194,8 @@ class Revision2(unittest.TestCase):
             open(bad, "wb").write(b)
             with self.assertRaises(Exception, msg=be):
                 vt.Table(bad, backend=be).verify()
-        b = bytearray(good)                                         # version 3
-        struct.pack_into("<H", b, len(b) - 72 + 4, 3)
+        b = bytearray(good)                                         # version 4 does not exist
+        struct.pack_into("<H", b, len(b) - 72 + 4, 4)
         reseal(b)
         open(self.dir.name + "/v3.vcol", "wb").write(b)
         with self.assertRaises(Exception):

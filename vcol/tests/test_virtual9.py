@@ -69,10 +69,10 @@ class Virtual(unittest.TestCase):
         return [vt.Table(path or self.path, backend=b) for b in ("c", "python")]
 
     def test_the_file_is_revision_2_and_the_columns_are_not_stored(self):
-        self.assertEqual(footer_version(self.path), 2)
+        self.assertEqual(footer_version(self.path), 3)
         plain = self.dir.name + "/plain.vcol"
         vt.write_table({"ts": self.ts, "id": self.ids}, plain)
-        self.assertEqual(footer_version(plain), 1)
+        self.assertEqual(footer_version(plain), 3)
         self.assertLess(os.path.getsize(self.path) - os.path.getsize(plain), 200)
         for t in self.tables():
             with t:

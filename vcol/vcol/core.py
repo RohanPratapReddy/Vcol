@@ -33,7 +33,26 @@ EXT_SZ = 48
 NO_COL = 0xFFFFFFFF
 LONG = struct.Struct("<IIIIIBBHIIII")           # n_blocks arrays_off n_chunks upper_off upper_len ftype fparam res fbytes foff res n_dict_blocks (40 B)
 DICT, BSS = 0x20, 0x10
-P_PLAIN, P_CONST, P_DELTA, P_BITS, P_DBITS = 0, 3, 4, 5, 6
+P_PLAIN, P_CONST, P_DELTA, P_BITS, P_DBITS, P_SPARSE = 0, 3, 4, 5, 6, 7
+
+
+def special_bytes(code, dt, is_dec=False):
+    """Stored bytes of a row of the special-values table (SPEC section 16) for a column of numpy dtype `dt`, or None when the row has no value there.
+    Rows: 1 NaN, 2 +Inf, 3 -Inf, 4 Zero, 9 NaT, 10 One, 11 -One (0 NULL, 5 None, 6 NIL, 7 Undefined, 8 NA and 12 to 15 have no stored value)."""
+    fl = dt.kind == "f"
+    if code == 4:
+        return bytes(dt.itemsize)
+    if code == 9:
+        return struct.pack("<q", -2 ** 63) if dt == np.dtype("i8") and not is_dec else None
+    if is_dec:
+        return None
+    if code in (10, 11):
+        if code == 11 and not fl and dt.kind != "i":
+            return None
+        return np.array([1 if code == 10 else -1], dt).tobytes()
+    if code in (1, 2, 3) and fl:
+        return np.array([np.nan if code == 1 else np.inf if code == 2 else -np.inf], dt).tobytes()
+    return None
 LEVEL = 6
 _TLS = threading.local()
 
@@ -486,9 +505,9 @@ class Reader:
             raise LayoutError("master lookup CRC mismatch")
         if mm[:4] != MAGIC:
             raise LayoutError("bad magic")
-        if fver not in (1, 2) or _r:
+        if fver not in (1, 2, 3) or _r:
             raise LayoutError("unsupported footer version")
-        if bytes(mm[4:8]) != bytes([0, 0x10 if fver == 1 else 0x20, 0, 0]):
+        if bytes(mm[4:8]) != bytes([0, 0x10 * fver, 0, 0]):
             raise LayoutError("unsupported header flags")
         f2, hl2 = struct.unpack_from("<QQ", mm, 8)
         if f2 != size or hl2 != hlen:
@@ -500,9 +519,21 @@ class Reader:
             raise LayoutError("empty table")
         col_flag, part_flag = mm[72], mm[73]
         csz, psz, xsz = struct.unpack_from("<III", mm, 75)
-        if (col_flag & 3) != 1 or col_flag >> 4 or part_flag > 3 or mm[74] != 0 or (xsz != 0 and fver != 2):
+        if (col_flag & 3) != 1 or col_flag >> 4 or part_flag > 3 or mm[74] != 0 or (xsz != 0 and fver < 2):
             raise LayoutError("bad header flags")
         q = 87
+        self._used = 0                                   # special-values rows in use: NULL when a validity column exists, the default of every sparse column
+        spec = None
+        if fver >= 3:                                    # special-values table: magic (extra rows, 0x5C), then a 34-byte bitmap
+            if q + 36 > hlen:
+                raise LayoutError("header too short")
+            spec = bytes(mm[q:q + 36])
+            if spec[1] != 0x5C:
+                raise LayoutError("bad special-values magic")
+            bm = int.from_bytes(spec[2:], "little")
+            if bm >> min(12, 16 + spec[0]):
+                raise LayoutError("special-values row is not defined")
+            q += 36
         if bytes(mm[q:q + 4]) != b"CTAB" or bytes(mm[q + 4 + csz:q + 8 + csz]) != b"ctab":
             raise LayoutError("bad column table markers")
         coltab = bytes(mm[q + 4:q + 4 + csz])
@@ -527,9 +558,9 @@ class Reader:
         for i in range(ncols):
             ln = int.from_bytes(coltab[off:off + nlw], "little")
             dt_, fl_c = coltab[off + nlw], coltab[off + nlw + 1]
-            if dt_ == 12 and fver == 2 and fl_c <= MAX_DECIMAL_SCALE:
+            if dt_ == 12 and fver >= 2 and fl_c <= MAX_DECIMAL_SCALE:
                 dec[i] = fl_c
-            elif ln == 0 or fl_c != 0 or dt_ == 0 or dt_ > (11 if fver == 2 else 10):
+            elif ln == 0 or fl_c != 0 or dt_ == 0 or dt_ > (11 if fver >= 2 else 10):
                 raise LayoutError("bad column entry")
             if ln == 0:
                 raise LayoutError("bad column entry")
@@ -539,6 +570,8 @@ class Reader:
                 raise LayoutError("duplicate column name")
             self.names.append(name)
             self.idx[name] = i
+            if name.startswith("\0valid:"):
+                self._used |= 1
             off += nlw + 2 + ln
         if off != csz:
             raise LayoutError("column table size mismatch")
@@ -586,7 +619,7 @@ class Reader:
             kind, P.enc, _codec, _bl, itemw_t, levels, _lw = parttab[poff + 2 * cw:poff + 2 * cw + 7]
             vpb = struct.unpack_from("<I", parttab, poff + 2 * cw + 7)[0]
             poff += 2 * cw + 7 + 4
-            if nc != 1 or ci != i or kind != 0 or levels != 1 or P.enc & 0xC0 or (P.enc & 15) not in (0, 3, 4, 5, 6):
+            if nc != 1 or ci != i or kind != 0 or levels != 1 or P.enc & 0xC0 or (P.enc & 15) not in (0, 3, 4, 5, 6, 7):
                 raise LayoutError("unsupported partition entry")
             flags, dt, itemw, sw, s_off, s_len, d_off, d_len, dn, s_crc, d_crc, _h, denc, dbits = SHORT.unpack_from(master, off)
             off += SHORT_SZ
@@ -596,9 +629,17 @@ class Reader:
             isz_ = P.dtype.itemsize
             fl_f = P.dtype.kind == "f"
             pk, bs_, isd_ = P.enc & 15, bool(P.enc & BSS), bool(P.enc & DICT)
-            if _codec != 255 or _lw != 0 or _bl not in (0, 16) or sw not in (2, 4) or _h != 0 or (flags & ~23) or not flags & 16 or any(master[off - 2:off]):
+            if pk == P_SPARSE:                           # sparse column: level_width = the default's row of the special-values table
+                dv = special_bytes(_lw, P.dtype, i in dec) if 1 <= _lw <= 11 else None
+                if fver < 3 or isd_ or bs_ or dv is None:
+                    raise LayoutError("bad sparse column")
+                P.defv = dv
+                self._used |= 1 << _lw
+            elif _lw != 0:
                 raise LayoutError("bad partition or master fields")
-            if (pk == P_CONST and (not isd_ or bs_)) or (bs_ and pk not in (P_PLAIN, P_DELTA)) or (not isd_ and pk != P_PLAIN and fl_f):
+            if _codec != 255 or _bl not in (0, 16) or sw not in (2, 4) or _h != 0 or (flags & ~23) or not flags & 16 or any(master[off - 2:off]):
+                raise LayoutError("bad partition or master fields")
+            if (pk == P_CONST and (not isd_ or bs_)) or (bs_ and pk not in (P_PLAIN, P_DELTA)) or (not isd_ and pk not in (P_PLAIN, P_SPARSE) and fl_f):
                 raise LayoutError("invalid encoding combination")
             selem = isz_ if (not isd_ or pk == P_CONST) else self._idw(dn)
             if vpb != BLOCK // selem:
@@ -670,6 +711,7 @@ class Reader:
                 S = Stream()
                 S.off, S.starts, S.crcs, S.n = hlen + s_off * 8, np.concatenate(([0], np.cumsum(sizes, dtype=np.uint64))), crcs, nrows
                 S.dt = np.dtype(f"u{self._idw(dn)}") if P.isdict else P.dtype
+                S.defv = getattr(P, "defv", None)
                 S.pack, S.bss, S.bits, S.bv, S.nb = P.pack, P.bss, (itemw if P.pack in (P_BITS, P_DBITS) else 0), BLOCK // S.dt.itemsize, nb
                 if int(S.starts[-1]) != s_len or nb != -(-nrows // S.bv) or S.off + s_len > dend:
                     raise LayoutError("stream geometry")
@@ -684,6 +726,8 @@ class Reader:
             self.parts.append(P)
         if poff != psz:
             raise LayoutError("partition table size mismatch")
+        if spec is not None and int.from_bytes(spec[2:4], "little") != self._used:
+            raise LayoutError("special-values table does not match the columns")
         if (first_aoff != off or amax != tab_end) if any_long else off != tab_end:
             raise LayoutError("master has unexplained bytes")
 
@@ -756,6 +800,8 @@ class Reader:
         if self.crc and zlib.crc32(comp_) != int(S.crcs[b]):
             raise LayoutError(f"block {b} CRC mismatch")
         cnt = min(S.bv, S.n - b * S.bv)
+        if S.pack == P_SPARSE:
+            return self._sparse_blk(S, comp_, cnt)
         plen = payload_len(S.pack, cnt, S.dt.itemsize, S.bits)
         if len(comp_) == plen:
             payload = comp_                                         # stored raw: plain blocks are read in place
@@ -764,6 +810,38 @@ class Reader:
             if len(payload) != plen:
                 raise LayoutError("block size mismatch")
         return decode_payload(payload, S.dt, S.pack, S.bss, S.bits, cnt)
+
+    def _sparse_blk(self, S, comp_, cnt):
+        """Sparse block: u32 payload length, then the payload (raw or one zstd frame): u32 k, k u16 gaps, k values; or k = 0xFFFFFFFF and all values."""
+        isz = S.dt.itemsize
+        if len(comp_) < 5:
+            raise LayoutError("bad sparse block")
+        plen = struct.unpack_from("<I", comp_)[0]
+        body = comp_[4:]
+        if plen < 4 or plen > 4 + cnt * isz or len(body) > plen:
+            raise LayoutError("bad sparse block length")
+        if len(body) == plen:
+            pl = bytes(body)
+        else:
+            pl = _D.decompress(body, max_output_size=plen)
+            if len(pl) != plen:
+                raise LayoutError("block size mismatch")
+        k = struct.unpack_from("<I", pl)[0]
+        if k == 0xFFFFFFFF:
+            if plen != 4 + cnt * isz:
+                raise LayoutError("bad sparse block")
+            return np.frombuffer(pl, S.dt, cnt, 4)
+        if k > cnt or plen != 4 + k * (2 + isz):
+            raise LayoutError("bad sparse block")
+        out = np.empty(cnt, S.dt)
+        out[:] = np.frombuffer(S.defv, S.dt)[0]
+        if k:
+            pos = np.cumsum(np.frombuffer(pl, "<u2", k, 4).astype(np.int64) + 1) - 1
+            vals = np.frombuffer(pl, S.dt, k, 4 + 2 * k)
+            if pos[-1] >= cnt or (vals.view(f"u{isz}") == np.frombuffer(S.defv, f"u{isz}")[0]).any():
+                raise LayoutError("bad sparse block")
+            out[pos] = vals
+        return out
 
     def _all(self, S):
         return np.concatenate([self._blk(S, b) for b in range(S.nb)])
