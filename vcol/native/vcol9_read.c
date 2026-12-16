@@ -2177,7 +2177,7 @@ fail:
 
 /* ------------------------------------------------------------------ open from a path */
 V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+    int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     V9Stat st;
     if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
@@ -2192,7 +2192,7 @@ V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
 
 /* A VCL9 image that sits inside a larger file (the container of SPEC section 15): bytes [off, off + len) of `path`; off is a multiple of 8. */
 V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+    int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     V9Stat st;
     if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {

@@ -32,7 +32,7 @@ def check(r, tag):
 seen = set()
 for allow in (("bss", "delta", "bits"), ("bss", "delta"), ("bits",), ("delta",), ("bss",), ()):
     for level in (6, 19):
-        p = f"{T}/a.vcol"; info = proto.build(data, p, level=level, allow=allow)
+        p = f"{T}/a_{'_'.join(allow) or 'none'}_{level}.vcol"; info = proto.build(data, p, level=level, allow=allow)      # one file per case: Windows cannot rewrite a mapped file
         seen |= set(info["encodings"])
         for crc in (True, False):
             with proto.Reader(p, crc=crc) as r: check(r, (allow, level, crc))
@@ -43,7 +43,7 @@ print("zero profile file", info["file"], info["encodings"])
 print("encoding paths exercised:", sorted(seen))
 for must in ("plain", "plain+bss", "delta", "delta+bss", "delta+bitpack", "bitpack", "dict+const", "dict+plain", "dict+plain+bss", "dict+bitpack"):
     assert must in seen, ("never exercised", must)
-good = open(f"{T}/a.vcol", "rb").read(); info = proto.build(data, f"{T}/a.vcol"); good = open(f"{T}/a.vcol", "rb").read()
+info = proto.build(data, f"{T}/a.vcol"); good = open(f"{T}/a.vcol", "rb").read()
 def bad(name, b):
     open(f"{T}/m.vcol", "wb").write(b)
     try:

@@ -325,7 +325,7 @@ static uint64_t latest_version(const char *dir) {
 }
 
 static char *slurp(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY | O_BINARY);
+    int fd = v9_open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return NULL;
     V9Stat st;
     if (v9_fstat(fd, &st) || st.st_size > (int64_t)(64 << 20)) { close(fd); return NULL; }
@@ -671,7 +671,7 @@ static int find_victim(int start) {
 
 static int lockfile_stale(const char *path) {
     char buf[160] = {0};
-    int fd = open(path, O_RDONLY | O_BINARY);
+    int fd = v9_open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return 0;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     V9Stat st;
@@ -689,13 +689,13 @@ static int file_lock(const char *key, const char *token, uint64_t deadline, char
     snprintf(path, sizeof path, "%s/.lock", key);
     double delay = 0.2;
     for (;;) {
-        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_BINARY, 0666);
+        int fd = v9_open(path, O_CREAT | O_EXCL | O_WRONLY | O_BINARY, 0666);
         if (fd >= 0) {
             ssize_t w = write(fd, token, strlen(token));
             close(fd);
             return w < 0 ? seterr(V9E_ERR, err, errlen, "cannot write %s", path) : 0;
         }
-        if (errno != EEXIST) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", path, strerror(errno));
+        if (!V9_EXCL_BUSY(errno)) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", path, strerror(errno));
         if (lockfile_stale(path)) { unlink(path); continue; }
         if (now_ms() > deadline) return seterr(V9E_TIMEOUT, err, errlen, "timeout waiting for the lock file %s", path);
         sleep_ms_f(delay);
@@ -706,7 +706,7 @@ static int file_lock(const char *key, const char *token, uint64_t deadline, char
 static void file_unlock(const char *key, const char *token) {
     char path[1100], buf[160] = {0};
     snprintf(path, sizeof path, "%s/.lock", key);
-    int fd = open(path, O_RDONLY | O_BINARY);
+    int fd = v9_open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);

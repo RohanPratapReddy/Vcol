@@ -403,8 +403,8 @@ def from_vcol(src, dst, fmt=None, columns=None, force=False, compression="zstd")
                         w.write_batch(b)
             elif fmt == "arrow":
                 import pyarrow.ipc as ipc
-                with ipc.new_file(tmp, schema, options=ipc.IpcWriteOptions(compression=compression if compression != "none" else None)) as w:
-                    w.write_batch(first)
+                with pa.OSFile(tmp, "wb") as sink, ipc.new_file(sink, schema, options=ipc.IpcWriteOptions(compression=compression if compression != "none" else None)) as w:
+                    w.write_batch(first)                    # the sink is closed here, not when the writer is collected: Windows cannot rename an open file
                     for b in it:
                         w.write_batch(b)
             elif fmt == "csv":

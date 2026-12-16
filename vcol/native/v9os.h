@@ -158,6 +158,23 @@ typedef struct _stat64 V9Stat;
 #ifndef O_BINARY
 #define O_BINARY _O_BINARY
 #endif
+/* open() that shares delete access like POSIX does: a lock file or a segment that another process still has open can be removed (Windows keeps the name
+ * until the last handle is closed, a create of the same name fails with EACCES for that moment: V9_EXCL_BUSY) */
+static inline int v9_open(const char *path, int flags, ...) {
+    DWORD acc = (flags & _O_WRONLY) ? GENERIC_WRITE : (flags & _O_RDWR) ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+    DWORD disp = (flags & _O_CREAT) ? ((flags & _O_EXCL) ? CREATE_NEW : (flags & _O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS) : (flags & _O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, (flags & _O_NOINHERIT) ? FALSE : TRUE};
+    HANDLE h = CreateFileA(path, acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        errno = (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) ? EEXIST : (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? ENOENT : EACCES;
+        return -1;
+    }
+    int fd = _open_osfhandle((intptr_t)h, (flags & (_O_RDONLY | _O_WRONLY | _O_RDWR | _O_APPEND | _O_NOINHERIT)) | _O_BINARY);
+    if (fd < 0) CloseHandle(h);
+    return fd;
+}
+#define V9_EXCL_BUSY(e) ((e) == EEXIST || (e) == EACCES)
 static inline int v9_getpid(void) { return (int)_getpid(); }
 static inline int v9_fsync(int fd) { return _commit(fd); }
 static inline void v9_fsync_dir(const char *dir) { (void)dir; }              /* NTFS journals the directory entry */
@@ -254,6 +271,8 @@ typedef struct stat V9Stat;
 #define v9_stat(path, st) stat((path), (st))
 #define V9_ISREG(m) S_ISREG(m)
 #define V9_ISDIR(m) S_ISDIR(m)
+#define v9_open open
+#define V9_EXCL_BUSY(e) ((e) == EEXIST)
 static inline int v9_getpid(void) { return (int)getpid(); }
 static inline int v9_fsync(int fd) { return fsync(fd); }
 static inline void v9_fsync_dir(const char *dir) {
