@@ -145,6 +145,39 @@ class Dataset:
         _check(rc, err)
         return dict(version=ver.value, retries=retries.value)
 
+    def append_container(self, path, mode="optimistic", txn=None, timeout=60.0, max_retries=100000):
+        """Adds the segments of a container file (SPEC section 15) to the dataset in one commit: the file is copied into the dataset and each of its segments
+        becomes a dataset segment (a byte range of the copy), so a table grown by append_chunk can be queried by the worker pool and the cache. The container
+        must have one column group (every segment holds every column) and the dataset's columns. The original file is not touched. Returns {version, retries}."""
+        import shutil
+        from . import container
+        if mode not in ("optimistic", "pessimistic"):
+            raise ValueError('mode must be "optimistic" or "pessimistic"')
+        with container.read_lock(path):
+            if not container.is_container(path):
+                raise LayoutError("not a container: use append for column data")
+            tr = container.read_trailer(path)
+            if tr["ngroups"] != 1:
+                raise LayoutError("a container with several column groups cannot be a dataset segment")
+            segs = sorted(tr["segments"], key=lambda s: s["row_start"])
+            tmp = os.path.join(self.path, f".seg-{uuid.uuid4().hex}.part")
+            try:
+                with open(path, "rb") as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+        n = len(segs)
+        offs, lens = (ctypes.c_uint64 * n)(*[s["off"] for s in segs]), (ctypes.c_uint64 * n)(*[s["len"] for s in segs])
+        ver, retries, err = ctypes.c_uint64(), ctypes.c_uint32(), _errbuf()
+        rc = _L().v9e_publish_ranges(_b(self.path), _b(tmp), n, offs, lens, int(mode == "pessimistic"), txn.id if txn else -1, int(timeout * 1000), max_retries,
+                                     ctypes.byref(ver), ctypes.byref(retries), err, len(err))
+        _check(rc, err)
+        return dict(version=ver.value, retries=retries.value)
+
     def _decimal_scales(self, columns):
         """Decimal columns (decimal.Decimal values) of a new segment get the number of decimal places the dataset already has for that column (segments must
         agree); a column the dataset does not have yet gets the places its values need."""

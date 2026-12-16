@@ -32,6 +32,11 @@ int v9e_dataset_init(const char *dir, char *err, size_t errlen);              /*
 int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, int timeout_ms, uint32_t max_retries,
                 uint64_t *version, uint32_t *retries, char *err, size_t errlen);
 
+/* Same for a container file (SPEC section 15): the file is moved into the dataset and its `nr` segments, bytes [offs[i], offs[i] + lens[i]) of it, are listed
+ * as the dataset's segments (all must have the same columns). The file must not change afterwards. */
+int v9e_publish_ranges(const char *dir, const char *filepath, uint32_t nr, const uint64_t *offs, const uint64_t *lens, int pessimistic, int txn, int timeout_ms,
+                       uint32_t max_retries, uint64_t *version, uint32_t *retries, char *err, size_t errlen);
+
 /* Merges nothing: removes manifests older than the newest keep_versions and segments no kept manifest lists. *removed = segments deleted. */
 int v9e_vacuum(const char *dir, uint32_t keep_versions, uint32_t *removed, char *err, size_t errlen);
 

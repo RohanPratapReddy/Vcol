@@ -96,6 +96,18 @@ class Sparse(unittest.TestCase):
             self.assertEqual(sorted(int(x) for x in t.fetch({"zero_i8": 0})), np.flatnonzero(a == 0).tolist())
             self.assertEqual(t.take("zero_i8", [3, 9, 100]).tolist(), a[[3, 9, 100]].tolist())
 
+    def test_equality_on_every_sparse_column_default_and_exception(self):
+        defaults = dict(zero_f8=0.0, zero_i8=0, one_f8=1.0, m1_f4=-1.0, m1_i2=-1, nan_f8=None, inf_f4=np.inf, ninf_f8=-np.inf, zero_u1=0)
+        with vt.Table(self.path) as t:
+            for c, d in defaults.items():
+                a = self.cols[c]
+                ex = a[(a != d) & ~np.isnan(a)] if d is not None else a[~np.isnan(a)]
+                for v in ([d] if d is not None else []) + [ex[3].item(), ex[100].item()]:
+                    got = sorted(int(x) for x in t.fetch({c: v}))
+                    self.assertEqual(got, np.flatnonzero(a == v).tolist(), (c, v))
+                    self.assertEqual(t.count({c: v}), len(got))
+            self.assertEqual(sorted(int(x) for x in t.fetch({"zero_i8": 0, "zero_u1": 0})), np.flatnonzero((self.cols["zero_i8"] == 0) & (self.cols["zero_u1"] == 0)).tolist())
+
     def test_dense_blocks_fall_back_and_all_default_works(self):
         n = 100_000
         a = np.zeros(n, "i8")

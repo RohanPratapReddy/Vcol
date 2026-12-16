@@ -298,7 +298,7 @@ static int pool_run(Pool *p, void (*fn)(void *, uint32_t), void *args, size_t st
 }
 
 /* ================================================================= manifests */
-typedef struct { char file[64]; uint64_t rows, bytes; } SegInfo;
+typedef struct { char file[64]; uint64_t rows, bytes, off, len; } SegInfo;       /* len > 0: the segment is bytes [off, off + len) of the file (a segment of a container, SPEC section 15) */
 typedef struct { uint64_t version; char *schema; SegInfo *segs; uint32_t nseg; } Manifest;
 
 static void manifest_free(Manifest *m) {
@@ -306,6 +306,21 @@ static void manifest_free(Manifest *m) {
     free(m->segs);
     memset(m, 0, sizeof *m);
 }
+
+/* Opens a segment of the manifest: a whole file, or the byte range of a container. */
+static V9File *open_seg(const char *dir, const SegInfo *s, char *err, size_t errlen) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, s->file);
+    return s->len ? v9_open_range(p, s->off, s->len, 0, err, errlen) : v9_open_path(p, 0, err, errlen);
+}
+
+/* The cache identity of a segment: its file, and its offset when it is a byte range of a container (several segments share one file). */
+static const char *seg_id(const SegInfo *s, char *buf) {
+    if (!s->len) return s->file;
+    snprintf(buf, 96, "%s@%llu", s->file, (unsigned long long)s->off);
+    return buf;
+}
+#define SEGID(sg) seg_id(&(sg), (char[96]){0})
 
 static void manifest_path(const char *dir, uint64_t v, char *out, size_t n) {
     snprintf(out, n, "%s/MANIFEST-%08llu.txt", dir, (unsigned long long)v);
@@ -362,8 +377,9 @@ static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, si
             m->schema = strdup(line[6] == ' ' ? line + 7 : "");
         } else if (strncmp(line, "seg ", 4) == 0) {
             char f[64];
-            unsigned long long r, b;
-            if (sscanf(line + 4, "%63s %llu %llu", f, &r, &b) != 3 || strncmp(f, "seg-", 4) != 0 || strchr(f, '/')) { ok = 0; break; }
+            unsigned long long r, b, o = 0, l = 0;
+            int nf = sscanf(line + 4, "%63s %llu %llu %llu %llu", f, &r, &b, &o, &l);
+            if ((nf != 3 && nf != 5) || strncmp(f, "seg-", 4) != 0 || strchr(f, '/') || (nf == 5 && (l == 0 || o % 8))) { ok = 0; break; }
             if (m->nseg == cap) {
                 cap = cap ? cap * 2 : 16;
                 SegInfo *n = realloc(m->segs, cap * sizeof *n);
@@ -371,7 +387,7 @@ static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, si
                 m->segs = n;
             }
             memcpy(m->segs[m->nseg].file, f, sizeof f);
-            m->segs[m->nseg].rows = r; m->segs[m->nseg].bytes = b;
+            m->segs[m->nseg].rows = r; m->segs[m->nseg].bytes = b; m->segs[m->nseg].off = o; m->segs[m->nseg].len = l;
             m->nseg++;
         }
     }
@@ -396,8 +412,11 @@ static int manifest_cas(const char *dir, const Manifest *m, char *err, size_t er
     FILE *f = fopen(tmp, "w");
     if (!f) return seterr(-1, err, errlen, "cannot write %s: %s", tmp, strerror(errno));
     fprintf(f, "VCOLDS 1\nversion %llu\nschema %s\n", (unsigned long long)m->version, m->schema);
-    for (uint32_t i = 0; i < m->nseg; i++)
-        fprintf(f, "seg %s %llu %llu\n", m->segs[i].file, (unsigned long long)m->segs[i].rows, (unsigned long long)m->segs[i].bytes);
+    for (uint32_t i = 0; i < m->nseg; i++) {
+        fprintf(f, "seg %s %llu %llu", m->segs[i].file, (unsigned long long)m->segs[i].rows, (unsigned long long)m->segs[i].bytes);
+        if (m->segs[i].len) fprintf(f, " %llu %llu", (unsigned long long)m->segs[i].off, (unsigned long long)m->segs[i].len);
+        fprintf(f, "\n");
+    }
     fflush(f);
     fsync(fileno(f));
     if (fclose(f)) { unlink(tmp); return seterr(-1, err, errlen, "cannot write %s", tmp); }
@@ -623,8 +642,8 @@ void v9e_lock_stats(uint64_t out[2]) {
 }
 
 /* ================================================================= commit protocols */
-int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, int timeout_ms, uint32_t max_retries,
-                uint64_t *version, uint32_t *retries, char *err, size_t errlen) {
+static int publish_impl(const char *dir, const char *segpath, uint32_t nr, const uint64_t *offs, const uint64_t *lens, int pessimistic, int txn, int timeout_ms,
+                        uint32_t max_retries, uint64_t *version, uint32_t *retries, char *err, size_t errlen) {
     int rc = 0, own = -1;
     char final_path[1200] = {0}, lockpath[1200];
     const char *cleanup = segpath;
@@ -634,20 +653,28 @@ int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, 
     uint32_t tries = 0;
     if (retries) *retries = 0;
 
-    V9File *f = v9_open_path(segpath, 0, err, errlen);
-    if (!f) { unlink(segpath); return V9E_ERR; }
-    uint64_t rows = v9_nrows(f);
-    sig = schema_sig(f);
-    v9_close(f);
+    uint32_t nnew = nr ? nr : 1;
+    SegInfo *news = calloc(nnew, sizeof *news);
+    if (!news) { unlink(segpath); return seterr(V9E_ERR, err, errlen, "out of memory"); }
+    for (uint32_t i = 0; i < nnew; i++) {                          /* a plain file is one segment; a container's segments are listed as byte ranges of the one file */
+        V9File *f = nr ? v9_open_range(segpath, offs[i], lens[i], 0, err, errlen) : v9_open_path(segpath, 0, err, errlen);
+        char *sg = f ? schema_sig(f) : NULL;
+        if (!f || !sg) { if (f) v9_close(f); free(sg); free(sig); free(news); unlink(segpath); return f ? seterr(V9E_ERR, err, errlen, "out of memory") : V9E_ERR; }
+        news[i].rows = v9_nrows(f);
+        v9_close(f);
+        if (i == 0) sig = sg;
+        else { int same = strcmp(sig, sg) == 0; free(sg); if (!same) { free(sig); free(news); unlink(segpath); return seterr(V9E_SCHEMA, err, errlen, "the segments of the container have different columns"); } }
+        if (nr) { news[i].off = offs[i]; news[i].len = lens[i]; }
+    }
     struct stat st;
-    if (!sig || stat(segpath, &st)) { free(sig); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot stat %s", segpath); }
+    if (stat(segpath, &st)) { free(sig); free(news); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot stat %s", segpath); }
     snprintf(final_path, sizeof final_path, "%s/seg-%016llx.vcol", dir, (unsigned long long)rand64());
     const char *base = strrchr(final_path, '/') + 1;
-    SegInfo seg;
-    memset(&seg, 0, sizeof seg);
-    snprintf(seg.file, sizeof seg.file, "%s", base);
-    seg.rows = rows; seg.bytes = (uint64_t)st.st_size;
-    if (rename(segpath, final_path) != 0) { free(sig); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot move %s into the dataset: %s", segpath, strerror(errno)); }
+    for (uint32_t i = 0; i < nnew; i++) {
+        snprintf(news[i].file, sizeof news[i].file, "%s", base);
+        news[i].bytes = nr ? lens[i] : (uint64_t)st.st_size;
+    }
+    if (rename(segpath, final_path) != 0) { free(sig); free(news); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot move %s into the dataset: %s", segpath, strerror(errno)); }
     cleanup = final_path;
 
     if (pessimistic) {
@@ -668,12 +695,12 @@ int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, 
                 if (d < 5) d *= 1.5;
             }
         }
-        SegInfo *ns = malloc((cur.nseg + 1) * sizeof *ns);
+        SegInfo *ns = malloc((cur.nseg + nnew) * sizeof *ns);
         char *sc = strdup(cur.schema[0] ? cur.schema : sig);
         if (!ns || !sc) { free(ns); free(sc); rc = seterr(V9E_ERR, err, errlen, "out of memory"); goto done; }
         if (cur.nseg) memcpy(ns, cur.segs, cur.nseg * sizeof *ns);
-        ns[cur.nseg] = seg;
-        Manifest nm = {v + 1, sc, ns, cur.nseg + 1};
+        memcpy(ns + cur.nseg, news, nnew * sizeof *ns);
+        Manifest nm = {v + 1, sc, ns, cur.nseg + nnew};
         int c = manifest_cas(dir, &nm, err, errlen);
         free(ns);
         free(sc);
@@ -694,9 +721,21 @@ int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, 
 done:
     manifest_free(&cur);
     free(sig);
+    free(news);
     if (cleanup) unlink(cleanup);
     if (own >= 0) v9e_unlock_all(own);
     return rc;
+}
+
+int v9e_publish(const char *dir, const char *segpath, int pessimistic, int txn, int timeout_ms, uint32_t max_retries,
+                uint64_t *version, uint32_t *retries, char *err, size_t errlen) {
+    return publish_impl(dir, segpath, 0, NULL, NULL, pessimistic, txn, timeout_ms, max_retries, version, retries, err, errlen);
+}
+
+int v9e_publish_ranges(const char *dir, const char *filepath, uint32_t nr, const uint64_t *offs, const uint64_t *lens, int pessimistic, int txn, int timeout_ms,
+                       uint32_t max_retries, uint64_t *version, uint32_t *retries, char *err, size_t errlen) {
+    if (!nr) { unlink(filepath); return seterr(V9E_ERR, err, errlen, "a container needs at least one segment"); }
+    return publish_impl(dir, filepath, nr, offs, lens, pessimistic, txn, timeout_ms, max_retries, version, retries, err, errlen);
 }
 
 int v9e_vacuum(const char *dir, uint32_t keep, uint32_t *removed, char *err, size_t errlen) {
@@ -765,11 +804,7 @@ struct V9Engine {
 
 static V9File *handle(V9Engine *e, uint32_t seg, uint32_t wid, char *err, size_t errlen) {
     V9File **slot = &e->handles[(size_t)seg * e->workers + wid];
-    if (!*slot) {
-        char p[1200];
-        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[seg].file);
-        *slot = v9_open_path(p, 0, err, errlen);
-    }
+    if (!*slot) *slot = open_seg(e->dir, &e->man.segs[seg], err, errlen);
     return *slot;
 }
 
@@ -789,9 +824,7 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
     if (!e->base || !e->handles) goto fail;
     for (uint32_t i = 0; i < e->man.nseg; i++) e->base[i + 1] = e->base[i] + e->man.segs[i].rows;
     if (e->man.nseg) {
-        char p[1200];
-        snprintf(p, sizeof p, "%s/%s", dir, e->man.segs[0].file);
-        e->meta = v9_open_path(p, 0, err, errlen);
+        e->meta = open_seg(dir, &e->man.segs[0], err, errlen);
         if (!e->meta) goto fail;
         e->ncols = v9_ncols(e->meta);
         e->ci = calloc((size_t)e->ncols + 1, sizeof *e->ci);
@@ -922,7 +955,7 @@ static int fetch_load(void *ctx, uint8_t **val, size_t *len, int *borrowed, char
         uint32_t got = 0;
         for (; got < c->n; got++) {
             uint8_t key[96];
-            size_t kl = (size_t)snprintf((char *)key, 80, "%s", c->e->man.segs[c->seg].file);
+            size_t kl = (size_t)snprintf((char *)key, 80, "%s", SEGID(c->e->man.segs[c->seg]));
             key[kl++] = 1; key[kl++] = 'C';
             memcpy(key + kl, &c->p[got].col, 4); kl += 4;
             held[got] = heap_peek(c->e->heap, key, kl);
@@ -947,7 +980,7 @@ static int seg_fetch(V9Engine *e, uint32_t seg, uint32_t wid, const V9Pred *p, u
     if (!f) return V9E_ERR;
     uint8_t key[96 + 44 * 16];
     if (n > 16) return seterr(V9E_ERR, err, errlen, "at most 16 predicates");
-    size_t kl = pred_key(e->man.segs[seg].file, p, n, key);
+    size_t kl = pred_key(SEGID(e->man.segs[seg]), p, n, key);
     FetchCtx c = {f, p, n, e, seg};
     return heap_get(e->heap, key, kl, fetch_load, &c, ent, err, errlen);
 }
@@ -1063,7 +1096,7 @@ static void take_task(void *a, uint32_t wid) {
         for (uint64_t i = 0; i < j->n; i++) { uint64_t bk = loc[i] / bv; if (bk != last) { touched++; last = bk; } }
         if (touched * 2 >= nblk && nrows * isz <= j->e->heap->budget / 4) {
             uint8_t key[96];
-            size_t kl = (size_t)snprintf((char *)key, 80, "%s", j->e->man.segs[j->seg].file);
+            size_t kl = (size_t)snprintf((char *)key, 80, "%s", SEGID(j->e->man.segs[j->seg]));
             key[kl++] = 1; key[kl++] = 'C';
             memcpy(key + kl, &j->col, 4); kl += 4;
             ColCtx cc = {f, j->col, nrows * isz};
@@ -1117,7 +1150,7 @@ static void col_task(void *a, uint32_t wid) {
         return;
     }
     uint8_t key[96];
-    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[j->seg].file);
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", SEGID(e->man.segs[j->seg]));
     key[kl++] = 1; key[kl++] = 'C';
     memcpy(key + kl, &j->col, 4); kl += 4;
     ColCtx c = {f, j->col, bytes};
@@ -1161,7 +1194,7 @@ static int seg_text(V9Engine *e, uint32_t seg, uint32_t col, uint32_t wid, HEntr
     V9File *f = handle(e, seg, wid, err, errlen);
     if (!f) return V9E_ERR;
     uint8_t key[96];
-    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[seg].file);
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", SEGID(e->man.segs[seg]));
     key[kl++] = 1; key[kl++] = 'T';
     memcpy(key + kl, &col, 4); kl += 4;
     TextCtx c = {f, col};
@@ -1805,9 +1838,7 @@ static void warm_open_task(void *a, uint32_t wid) {
     V9Engine *e = j->e;
     V9File **slot = &e->handles[(size_t)j->seg * e->workers + j->w];
     if (!*slot) {
-        char p[1200];
-        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[j->seg].file);
-        *slot = v9_open_path(p, 0, j->err, sizeof j->err);
+        *slot = open_seg(e->dir, &e->man.segs[j->seg], j->err, sizeof j->err);
         if (!*slot) { j->rc = V9E_ERR; return; }
     }
     V9File *f = *slot;
@@ -1835,7 +1866,7 @@ static void warm_col_task(void *a, uint32_t wid) {
     V9File *f = handle(e, j->seg, wid, j->err, sizeof j->err);
     if (!f) { j->rc = V9E_ERR; return; }
     uint8_t key[96];
-    size_t kl = (size_t)snprintf((char *)key, 80, "%s", e->man.segs[j->seg].file);
+    size_t kl = (size_t)snprintf((char *)key, 80, "%s", SEGID(e->man.segs[j->seg]));
     key[kl++] = 1; key[kl++] = 'C';
     memcpy(key + kl, &j->col, 4); kl += 4;
     ColCtx c = {f, j->col, j->bytes};
@@ -1907,9 +1938,7 @@ static void *verify_main(void *a) {
     V9Engine *e = a;
     char err[200] = {0};
     for (uint32_t s = 0; s < e->man.nseg; s++) {
-        char p[1200];
-        snprintf(p, sizeof p, "%s/%s", e->dir, e->man.segs[s].file);
-        V9File *f = v9_open_path(p, 0, err, sizeof err);
+        V9File *f = open_seg(e->dir, &e->man.segs[s], err, sizeof err);
         int bad = f == NULL;
         if (f) { bad = v9_warm(f, 1, NULL, err, sizeof err) != 0; v9_close(f); }
         if (bad) {

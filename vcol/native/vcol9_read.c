@@ -503,8 +503,15 @@ static int blk_check(V9File *f, const Stream *S, uint32_t b, char *err, size_t e
 }
 
 /* Sparse block (pack 7): a u32 payload length, then the payload, stored raw when its length is the payload length, else as one zstd frame.
- * Payload: u32 k = number of exceptions, k u16 gaps (position = previous position + 1 + gap, the first previous being -1), k exception values; or k = 0xFFFFFFFF
- * followed by all the values (written when that is not larger). An exception never equals the default value (bit for bit). */
+ * Payload: u32 w = k | (byte-split << 30) with k the number of exceptions; k low bytes of the gaps, then k high bytes (position = previous position + 1 + gap, the
+ * first previous being -1); then the k exception values, in plain order or, with the flag (item size above 1), as byte planes. Or w = 0xFFFFFFFF followed by all
+ * the values (written when that is not larger). An exception never equals the default value (bit for bit). */
+static inline uint32_t sp_gap(const uint8_t *p, uint32_t k, uint32_t i) { return (uint32_t)p[4 + i] | ((uint32_t)p[4 + k + i] << 8); }
+static inline void sp_val(const uint8_t *p, uint32_t k, uint32_t i, int isz, int split, uint8_t *out) {
+    const uint8_t *vp = p + 4 + 2 * (uint64_t)k;
+    if (!split) memcpy(out, vp + (uint64_t)i * (uint64_t)isz, (size_t)isz);
+    else for (int b = 0; b < isz; b++) out[b] = vp[(uint64_t)b * k + i];
+}
 static int sparse_payload(Ctx *x, const Stream *S, const uint8_t *src, uint64_t slen, uint64_t cnt, const uint8_t **pl, uint64_t *cntp, uint64_t *plenp, char *err, size_t errlen) {
     if (slen < 5) { errf(err, errlen, "bad sparse block"); return -1; }
     uint64_t plen = rd32(src), isz = S->isz;
@@ -518,15 +525,17 @@ static int sparse_payload(Ctx *x, const Stream *S, const uint8_t *src, uint64_t 
         if (Z.is_err(got) || got != plen) { errf(err, errlen, "corrupt zstd block"); return -1; }
         p = x->scratch;
     }
-    uint32_t k = rd32(p);
-    if (k == 0xFFFFFFFFu) { if (plen != 4 + cnt * isz) { errf(err, errlen, "bad sparse block"); return -1; } }
+    uint32_t w = rd32(p), k = w & 0x3FFFFFFFu;
+    int split = (w >> 30) & 1;
+    if (w == 0xFFFFFFFFu) { if (plen != 4 + cnt * isz) { errf(err, errlen, "bad sparse block"); return -1; } }
     else {
-        if (k > cnt || plen != 4 + (uint64_t)k * (2 + isz)) { errf(err, errlen, "bad sparse block"); return -1; }
+        if ((w >> 31) || k > cnt || (split && isz == 1) || plen != 4 + (uint64_t)k * (2 + isz)) { errf(err, errlen, "bad sparse block"); return -1; }
         uint64_t pos = 0;
-        const uint8_t *gp = p + 4, *vp = p + 4 + 2 * (uint64_t)k;
         for (uint32_t i = 0; i < k; i++) {
-            pos += (uint64_t)rd16(gp + 2 * (uint64_t)i) + 1;
-            if (pos > cnt || memcmp(vp + (uint64_t)i * isz, S->defv, (size_t)isz) == 0) { errf(err, errlen, "bad sparse block"); return -1; }
+            uint8_t v[8];
+            pos += (uint64_t)sp_gap(p, k, i) + 1;
+            sp_val(p, k, i, (int)isz, split, v);
+            if (pos > cnt || memcmp(v, S->defv, (size_t)isz) == 0) { errf(err, errlen, "bad sparse block"); return -1; }
         }
     }
     *pl = p; *cntp = cnt; *plenp = plen;
@@ -557,12 +566,11 @@ static int blk_payload(V9File *f, Ctx *x, const Stream *S, uint32_t b, const uin
 static void blk_unpack(const Stream *S, const uint8_t *pl, uint64_t cnt, uint8_t *out) {
     int isz = S->isz;
     if (S->pack == P_SPARSE) {
-        uint32_t k = rd32(pl);
-        if (k == 0xFFFFFFFFu) { memcpy(out, pl + 4, (size_t)(cnt * (uint64_t)isz)); return; }
+        uint32_t w = rd32(pl), k = w & 0x3FFFFFFFu;
+        if (w == 0xFFFFFFFFu) { memcpy(out, pl + 4, (size_t)(cnt * (uint64_t)isz)); return; }
         for (uint64_t j = 0; j < cnt; j++) memcpy(out + j * (uint64_t)isz, S->defv, (size_t)isz);
-        const uint8_t *gp = pl + 4, *vp = pl + 4 + 2 * (uint64_t)k;
         uint64_t pos = 0;
-        for (uint32_t i = 0; i < k; i++) { pos += (uint64_t)rd16(gp + 2 * (uint64_t)i) + 1; memcpy(out + (pos - 1) * (uint64_t)isz, vp + (uint64_t)i * (uint64_t)isz, (size_t)isz); }
+        for (uint32_t i = 0; i < k; i++) { pos += (uint64_t)sp_gap(pl, k, i) + 1; sp_val(pl, k, i, isz, (w >> 30) & 1, out + (pos - 1) * (uint64_t)isz); }
         return;
     }
     uint64_t plen = payload_len(S, cnt);
@@ -816,7 +824,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     if (ext_off) {
         if (ext_off % 8 || !in_range(ext_off, 8, mlen) || memcmp(master + ext_off, "XTBL", 4) != 0) FAIL("bad extension section");
         uint32_t nrec = rd32(master + ext_off + 4);
-        if (nrec > 2ull * f->nc || ext_off + 8ull + (uint64_t)nrec * EXTREC != mlen) FAIL("extension size mismatch");
+        if (nrec > 6ull * f->nc || ext_off + 8ull + (uint64_t)nrec * EXTREC != mlen) FAIL("extension size mismatch");
         for (uint32_t k = 0; k < nrec; k++) {
             const uint8_t *r = master + ext_off + 8 + (uint64_t)k * EXTREC;
             uint32_t ci = rd32(r), vi = rd32(r + 12);
@@ -1510,6 +1518,24 @@ static void scan_block(V9File *f, Ctx *x, const Plan *p, uint32_t b, RowBuf *rb,
             if (ok) rb_push(rb, (uint64_t)b * S->bv + j);
             q++;
         }
+        return;
+    }
+    if (S->pack == P_SPARSE && p->raw_ok && p->esz == S->isz) {
+        /* sparse block: only the exceptions can equal a target other than the default (no block is expanded); the default matches every other position */
+        if (blk_payload(f, x, S, b, &pay, &cnt, &plen, err, errlen) != 0) { *bad = 1; return; }
+        uint64_t base = (uint64_t)b * S->bv, isz = S->isz;
+        uint32_t w = rd32(pay), k = w & 0x3FFFFFFFu;
+        if (w == 0xFFFFFFFFu) { scan_values(p, pay + 4, cnt, base, rb); return; }
+        uint8_t t[8], v[8];
+        put_le(t, p->want, (int)isz);
+        int is_def = memcmp(t, S->defv, (size_t)isz) == 0, split = (int)((w >> 30) & 1);
+        uint64_t pos = 0, next = 0;                                /* next = first position not yet reported (default target) */
+        for (uint32_t i = 0; i < k; i++) {
+            pos += (uint64_t)sp_gap(pay, k, i) + 1;                /* 1-based position of exception i */
+            if (is_def) { for (uint64_t j = next; j < pos - 1; j++) rb_push(rb, base + j); next = pos; }
+            else { sp_val(pay, k, i, (int)isz, split, v); if (memcmp(v, t, (size_t)isz) == 0) rb_push(rb, base + pos - 1); }
+        }
+        if (is_def) for (uint64_t j = next; j < cnt; j++) rb_push(rb, base + j);
         return;
     }
     if (S->pack == P_BITS) {

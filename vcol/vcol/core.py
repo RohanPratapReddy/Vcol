@@ -585,7 +585,7 @@ class Reader:
             if ext_off % 8 or ext_off + 8 > len(master) or bytes(master[ext_off:ext_off + 4]) != b"XTBL":
                 raise LayoutError("bad extension section")
             nrec = struct.unpack_from("<I", master, ext_off + 4)[0]
-            if nrec > 2 * ncols or ext_off + 8 + nrec * EXT_SZ != len(master):
+            if nrec > 6 * ncols or ext_off + 8 + nrec * EXT_SZ != len(master):
                 raise LayoutError("extension size mismatch")
             for k in range(nrec):
                 ci, kind, fl_, _r, param, vidx, cnt_, boff, blen, bcrc, raw_len = EXT.unpack_from(master, ext_off + 8 + k * EXT_SZ)
@@ -812,7 +812,8 @@ class Reader:
         return decode_payload(payload, S.dt, S.pack, S.bss, S.bits, cnt)
 
     def _sparse_blk(self, S, comp_, cnt):
-        """Sparse block: u32 payload length, then the payload (raw or one zstd frame): u32 k, k u16 gaps, k values; or k = 0xFFFFFFFF and all values."""
+        """Sparse block: u32 payload length, then the payload (raw or one zstd frame): u32 k | byte-split << 30, k low gap bytes, k high gap bytes, k values (plain or
+        byte planes); or 0xFFFFFFFF and all values."""
         isz = S.dt.itemsize
         if len(comp_) < 5:
             raise LayoutError("bad sparse block")
@@ -826,18 +827,21 @@ class Reader:
             pl = _D.decompress(body, max_output_size=plen)
             if len(pl) != plen:
                 raise LayoutError("block size mismatch")
-        k = struct.unpack_from("<I", pl)[0]
-        if k == 0xFFFFFFFF:
+        w = struct.unpack_from("<I", pl)[0]
+        if w == 0xFFFFFFFF:
             if plen != 4 + cnt * isz:
                 raise LayoutError("bad sparse block")
             return np.frombuffer(pl, S.dt, cnt, 4)
-        if k > cnt or plen != 4 + k * (2 + isz):
+        k, split = w & 0x3FFFFFFF, (w >> 30) & 1
+        if w >> 31 or k > cnt or (split and isz == 1) or plen != 4 + k * (2 + isz):
             raise LayoutError("bad sparse block")
         out = np.empty(cnt, S.dt)
         out[:] = np.frombuffer(S.defv, S.dt)[0]
         if k:
-            pos = np.cumsum(np.frombuffer(pl, "<u2", k, 4).astype(np.int64) + 1) - 1
-            vals = np.frombuffer(pl, S.dt, k, 4 + 2 * k)
+            gaps = np.frombuffer(pl, np.uint8, k, 4).astype(np.int64) | (np.frombuffer(pl, np.uint8, k, 4 + k).astype(np.int64) << 8)
+            pos = np.cumsum(gaps + 1) - 1
+            raw = np.frombuffer(pl, np.uint8, k * isz, 4 + 2 * k)
+            vals = (raw.reshape(isz, k).T.copy() if split else raw).view(S.dt).reshape(k)
             if pos[-1] >= cnt or (vals.view(f"u{isz}") == np.frombuffer(S.defv, f"u{isz}")[0]).any():
                 raise LayoutError("bad sparse block")
             out[pos] = vals

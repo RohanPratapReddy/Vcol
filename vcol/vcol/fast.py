@@ -97,6 +97,7 @@ def lib():
         "v9w_write": (ctypes.c_int, [cp, ctypes.POINTER(_WCol), u32, u64, ctypes.POINTER(_WExt), u32, ctypes.POINTER(_WOpts), ctypes.POINTER(u64), cp, sz]),
         "v9e_dataset_init": (ctypes.c_int, [cp, cp, sz]),
         "v9e_publish": (ctypes.c_int, [cp, cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, u32, ctypes.POINTER(u64), ctypes.POINTER(u32), cp, sz]),
+        "v9e_publish_ranges": (ctypes.c_int, [cp, cp, u32, ctypes.POINTER(u64), ctypes.POINTER(u64), ctypes.c_int, ctypes.c_int, ctypes.c_int, u32, ctypes.POINTER(u64), ctypes.POINTER(u32), cp, sz]),
         "v9e_vacuum": (ctypes.c_int, [cp, u32, ctypes.POINTER(u32), cp, sz]),
         "v9e_txn_begin": (ctypes.c_int, []), "v9e_lock": (ctypes.c_int, [ctypes.c_int, cp, ctypes.c_int, cp, sz]),
         "v9e_unlock_all": (None, [ctypes.c_int]), "v9e_lock_stats": (None, [ctypes.POINTER(u64)]),

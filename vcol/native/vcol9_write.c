@@ -255,15 +255,17 @@ static size_t make_payload(Worker *w, int dt, const uint8_t *src, size_t cnt, Cf
             memcpy(w->pl + 4, src, cnt * (size_t)isz);
             return dense_len;
         }
-        uint32_t kk = (uint32_t)k;
+        int split = cfg.bss && isz > 1;                  /* the exception values as byte planes (cfg.bss; meaningless for one-byte values) */
+        uint32_t kk = (uint32_t)k | (split ? 1u << 30 : 0);
         memcpy(w->pl, &kk, 4);
         uint8_t *vp = w->pl + 4 + 2 * k;
         size_t prev = (size_t)-1, o = 0;
         for (size_t i = 0; i < cnt; i++) {
             if (memcmp(src + i * (size_t)isz, def, (size_t)isz) == 0) continue;
-            uint16_t g = (uint16_t)(i - prev - 1);
-            memcpy(gp + 2 * o, &g, 2);
-            memcpy(vp + o * (size_t)isz, src + i * (size_t)isz, (size_t)isz);
+            size_t g = i - prev - 1;
+            gp[o] = (uint8_t)g; gp[k + o] = (uint8_t)(g >> 8);       /* low bytes of the gaps, then high bytes */
+            if (split) for (int b = 0; b < isz; b++) vp[(size_t)b * k + o] = src[i * (size_t)isz + (size_t)b];
+            else memcpy(vp + o * (size_t)isz, src + i * (size_t)isz, (size_t)isz);
             prev = i; o++;
         }
         return sparse_len;
@@ -704,6 +706,12 @@ static void decide(void *vctx, size_t ci, Worker *w) {
             Cfg sc = {P_SPARSE, 0, best_code};
             int64_t ssz = trial_size(w, p->dt, p->sample, p->ns, sc, x->level);
             if (ssz < 0) { x->failed = 1; return; }
+            if (p->isz > 1) {                                                  /* values as byte planes: smaller for integers and most floats, larger for rounded floats */
+                Cfg sb = {P_SPARSE, 1, best_code};
+                int64_t bsz = trial_size(w, p->dt, p->sample, p->ns, sb, x->level);
+                if (bsz < 0) { x->failed = 1; return; }
+                if (bsz < ssz) { ssz = bsz; sc = sb; }
+            }
             if ((double)ssz < best_sz) { p->mode = 0; p->cfg = sc; }
         }
     }
@@ -1023,7 +1031,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
             itemws[i] = (p->cfg.pack == P_BITS || p->cfg.pack == P_DBITS) ? p->cfg.bits : p->idw;
             idwv = p->idw;
         } else {
-            encb[i] = (p->cfg.bss ? F_BSS : 0) | p->cfg.pack;
+            encb[i] = (p->cfg.bss && p->cfg.pack != P_SPARSE ? F_BSS : 0) | p->cfg.pack;       /* a sparse block says by itself whether its values are byte planes */
             itemws[i] = (p->cfg.pack == P_BITS || p->cfg.pack == P_DBITS) ? p->cfg.bits : p->isz;
             if (p->cfg.pack == P_SPARSE) used |= 1u << p->cfg.bits;
             idwv = p->isz;
