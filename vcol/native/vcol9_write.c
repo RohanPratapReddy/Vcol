@@ -1,15 +1,8 @@
 /* VCL9 segment writer. See vcol9_write.h and SPEC.md section 10. Encoding decisions follow vcol/stream.py (sampling units, dictionary against raw). */
-#define _GNU_SOURCE
+#include "v9os.h"
 #include "vcol9_write.h"
 
-#include <pthread.h>
 #include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <time.h>
 #include <zlib.h>
 #include <math.h>
 
@@ -980,7 +973,7 @@ int v9w_write(const char *path, const V9WCol *cols, uint32_t ncols, uint64_t nro
     int zero = opt->level < 0;
     if (!zero && !v9z_have_compress()) return werr(err, errlen, "libzstd could not be loaded");
     uint32_t threads = opt->threads;
-    if (!threads) { long c = sysconf(_SC_NPROCESSORS_ONLN); threads = c < 1 ? 1 : (uint32_t)c; }
+    if (!threads) threads = (uint32_t)v9_ncpus();
     if (threads > 64) threads = 64;
     Ctx x;
     memset(&x, 0, sizeof x);
@@ -2003,14 +1996,14 @@ static void phys_task(void *vctx, size_t ci, Worker *w) {
     uint64_t bytes = x->n * (uint64_t)ISZ[l->pdt];
     if (bytes < lim) return;
     char path[1300];
-    snprintf(path, sizeof path, "%s.phys%d.%zu", x->path, (int)getpid(), ci);
+    snprintf(path, sizeof path, "%s.phys%d.%zu", x->path, v9_getpid(), ci);
     FILE *f = fopen(path, "w+b");
     if (!f) { lc_fail(l, "cannot create a spill file next to the output"); return; }
     l->mpath = strdup(path);
     if (fwrite(l->data, 1, bytes, f) != bytes || fflush(f)) { fclose(f); lc_fail(l, "spill write failed (disk full?)"); return; }
-    void *m = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fileno(f), 0);
+    void *m = v9_mmap_ro(fileno(f), 0, bytes);
     fclose(f);
-    if (m == MAP_FAILED) { lc_fail(l, "cannot map a spill file"); return; }
+    if (!m) { lc_fail(l, "cannot map a spill file"); return; }
     free(l->data);
     l->data = m; l->maplen = bytes; l->shared = 1;
 }
@@ -2021,7 +2014,7 @@ int v9t_write(const char *path, const V9TCol *cols, uint32_t ncols, uint64_t nro
     int zero = opt->w.level < 0;
     if (!v9z_have_compress()) return werr(err, errlen, "libzstd could not be loaded");
     uint32_t threads = opt->w.threads;
-    if (!threads) { long c = sysconf(_SC_NPROCESSORS_ONLN); threads = c < 1 ? 1 : (uint32_t)c; }
+    if (!threads) threads = (uint32_t)v9_ncpus();
     if (threads > 64) threads = 64;
     for (uint32_t k = 0; k < opt->w.nxf; k++) {                           /* virtual columns need a source of the right kind */
         const V9WXform *X = &opt->w.xf[k];
@@ -2112,7 +2105,7 @@ done:
     for (uint32_t i = 0; i < ncols; i++) {
         LC *l = &x.lc[i];
         free(l->vmask); free(l->u8); free(l->uoff); free(l->tid); free(l->blob); free(l->vcol);
-        if (l->maplen) { munmap(l->data, l->maplen); unlink(l->mpath); } else if (!l->shared) free(l->data);
+        if (l->maplen) { v9_munmap(l->data, l->maplen); unlink(l->mpath); } else if (!l->shared) free(l->data);
         free(l->mpath);
         if (names) free(names[i]);
     }
@@ -2167,10 +2160,10 @@ static int spill_open(V9Spill *s, SCol *c, uint32_t idx, const V9TCol *in, char 
     c->kind = (in->kind == V9T_TEXT_UCS4) ? V9T_TEXT_ARROW : in->kind;
     c->dtype = in->dtype; c->unit = in->unit; c->scale1 = in->scale1;
     int text = c->kind == V9T_TEXT_ARROW;
-    snprintf(c->pd, sizeof c->pd, "%s.spill%d.%u.d", s->path, (int)getpid(), idx);
-    snprintf(c->pv, sizeof c->pv, "%s.spill%d.%u.v", s->path, (int)getpid(), idx);
-    snprintf(c->po, sizeof c->po, "%s.spill%d.%u.o", s->path, (int)getpid(), idx);
-    snprintf(c->pt, sizeof c->pt, "%s.spill%d.%u.t", s->path, (int)getpid(), idx);
+    snprintf(c->pd, sizeof c->pd, "%s.spill%d.%u.d", s->path, v9_getpid(), idx);
+    snprintf(c->pv, sizeof c->pv, "%s.spill%d.%u.v", s->path, v9_getpid(), idx);
+    snprintf(c->po, sizeof c->po, "%s.spill%d.%u.o", s->path, v9_getpid(), idx);
+    snprintf(c->pt, sizeof c->pt, "%s.spill%d.%u.t", s->path, v9_getpid(), idx);
     if (!text) c->fd = fopen(c->pd, "w+b"); else { c->fo = fopen(c->po, "w+b"); c->ft = fopen(c->pt, "w+b"); }
     if ((!text && !c->fd) || (text && (!c->fo || !c->ft))) return werr(err, errlen, "cannot create a spill file next to %s", s->path);
     return 0;
@@ -2256,8 +2249,8 @@ static const void *spill_map(FILE *f, uint64_t bytes, uint64_t *mlen, char *err,
     *mlen = 0;
     if (!f || !bytes) return zero;
     if (fflush(f)) { werr(err, errlen, "spill write failed"); return NULL; }
-    void *p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fileno(f), 0);
-    if (p == MAP_FAILED) { werr(err, errlen, "cannot map a spill file"); return NULL; }
+    void *p = v9_mmap_ro(fileno(f), 0, bytes);
+    if (!p) { werr(err, errlen, "cannot map a spill file"); return NULL; }
     *mlen = bytes;
     return p;
 }
@@ -2295,7 +2288,7 @@ int v9s_finish(V9Spill *s, uint64_t *file_size, char *err, size_t errlen) {
     if (!s->opt.spill_above) { const char *e = getenv("VCOL_SPILL_MB"); long mb = e ? atol(e) : 0; s->opt.spill_above = (uint64_t)(mb > 0 ? mb : 256) << 20; }
     rc = v9t_write(s->path, tc, nc, s->nrows, &s->opt, file_size, err, errlen);
 done:
-    for (uint32_t i = 0; map && i < 4 * nc; i++) if (map[i]) munmap(map[i], mlen[i]);
+    for (uint32_t i = 0; map && i < 4 * nc; i++) if (map[i]) v9_munmap(map[i], mlen[i]);
     free(tc); free(map); free(mlen);
     v9s_abort(s);
     return rc;

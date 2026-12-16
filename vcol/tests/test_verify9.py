@@ -41,6 +41,7 @@ class VerifyTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
+    @unittest.skipIf(sys.platform == "win32", "uses the POSIX resource module")
     def test_verify_memory_is_independent_of_column_size(self):
         for be in BACKENDS:
             out = subprocess.run([sys.executable, "-I", "-c", PROBE, ROOT, self.big, be], capture_output=True, text=True, check=True).stdout.split()

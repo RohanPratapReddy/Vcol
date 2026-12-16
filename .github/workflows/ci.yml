@@ -11,12 +11,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        exclude:                                  # macOS runners queue for minutes each: test the oldest and newest Python there, all five on Linux
+        exclude:                                  # macOS and Windows runners are slow to start: test the oldest and newest Python there, all five on Linux
           - {os: macos-latest, python: "3.11"}
           - {os: macos-latest, python: "3.12"}
           - {os: macos-latest, python: "3.13"}
+          - {os: windows-latest, python: "3.11"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: windows-latest, python: "3.13"}
     defaults:
       run:
         working-directory: vcol
@@ -38,7 +41,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
+      - name: MinGW-w64 with zlib and zstd (Windows builds the C extension with the MSYS2 on the runner; both libraries are linked statically)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/bash.exe -lc "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd"
+          echo "C:\\msys64\\ucrt64\\bin" >> "$GITHUB_PATH"
       - name: libzstd (needed by the C reader; the Python reader works without it)
+        if: runner.os != 'Windows'
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y libzstd1 zlib1g-dev; fi
           if [ "$RUNNER_OS" = "macOS" ]; then brew install zstd; fi
@@ -46,7 +56,13 @@ jobs:
       - name: optional libraries for the pandas / polars / DuckDB tests (skipped when a wheel is not available)
         run: python -m pip install pandas polars duckdb || true
       - name: build the C extension
+        if: runner.os != 'Windows'
         run: make
+      - name: build the C extension (Windows)
+        if: runner.os == 'Windows'
+        env:
+          VCOL_REQUIRE_C: "1"
+        run: python setup.py build_ext --inplace
       - name: tests
         run: python -m unittest discover -s tests -p "test_*.py"
       - name: vcolio (json-style front end)
@@ -111,7 +127,7 @@ jobs:
           output-dir: wheelhouse
         env:
           # one wheel per Python version: the extension is built against the Python and NumPy C APIs (not the stable ABI)
-          VCOL_REQUIRE_C: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
+          VCOL_REQUIRE_C: "1"
           CIBW_ENVIRONMENT_PASS_LINUX: VCOL_REQUIRE_C
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28           # the default image has GCC 10.2, too old to build NumPy for the test step
@@ -119,6 +135,9 @@ jobs:
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
           CIBW_BEFORE_ALL_LINUX: "yum install -y zlib-devel || apk add zlib-dev || true"
+          # Windows: MinGW-w64 (UCRT, the same C runtime as Python) from the MSYS2 on the runner, with zlib and zstd linked statically (see vcol/setup.py)
+          CIBW_BEFORE_ALL_WINDOWS: "C:\\msys64\\usr\\bin\\bash.exe -lc \"pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd\""
+          CIBW_ENVIRONMENT_WINDOWS: 'PATH="C:\\msys64\\ucrt64\\bin;$PATH" VCOL_REQUIRE_C=1'
           CIBW_TEST_REQUIRES: "pyarrow openpyxl"
           CIBW_TEST_COMMAND: "python -c \"import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
       - uses: actions/upload-artifact@v4

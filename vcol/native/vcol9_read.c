@@ -1,24 +1,16 @@
 /* VCL9 reader. See SPEC.md. Every size and offset read from the file is validated before it is used. */
-#define _GNU_SOURCE
+#include "v9os.h"
 #include "vcol9_read.h"
 
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <zlib.h>
+#ifdef VCOL_STATIC_ZSTD                          /* Windows wheels: libzstd is linked in (there is no system copy to load) */
+#include <zstd.h>
+#endif
 
 #ifdef VCOL_FUZZ_SKIP_CRC
 #define SUMS_OFF 1       /* fuzz builds only: let mutated bytes reach the decoders */
@@ -122,29 +114,46 @@ static struct {
 } Z;
 static pthread_once_t zstd_once = PTHREAD_ONCE_INIT;
 static void zstd_init(void) {
+#ifdef VCOL_STATIC_ZSTD
+    Z.h = (void *)&Z;
+    *(void **)&Z.dec = (void *)ZSTD_decompress;
+    *(void **)&Z.is_err = (void *)ZSTD_isError;
+    *(void **)&Z.bound = (void *)ZSTD_compressBound;
+    *(void **)&Z.cnew = (void *)ZSTD_createCCtx;
+    *(void **)&Z.cfree = (void *)ZSTD_freeCCtx;
+    *(void **)&Z.ccomp = (void *)ZSTD_compressCCtx;
+    *(void **)&Z.setp = (void *)ZSTD_CCtx_setParameter;
+    *(void **)&Z.comp2 = (void *)ZSTD_compress2;
+    *(void **)&Z.frame_size = (void *)ZSTD_findFrameCompressedSize;
+    *(void **)&Z.content_size = (void *)ZSTD_getFrameContentSize;
+#else
     {
-        Z.h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!Z.h) Z.h = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
-        if (!Z.h) Z.h = dlopen("libzstd.1.dylib", RTLD_NOW | RTLD_LOCAL);       /* macOS */
-        if (!Z.h) Z.h = dlopen("libzstd.dylib", RTLD_NOW | RTLD_LOCAL);
+        /* libzstd.so (Linux), libzstd.dylib (macOS), libzstd.dll or zstd.dll (Windows) */
+        static const char *const names[] = {V9_ZSTD_NAMES};
+        for (size_t k = 0; !Z.h && k < sizeof names / sizeof names[0]; k++) Z.h = v9_dlopen(names[k]);
         /* macOS: Homebrew (Apple silicon, Intel) and MacPorts install outside the default dlopen search path */
         static const char *const extra[] = {"/opt/homebrew/lib/libzstd.1.dylib", "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.1.dylib",
                                             "/usr/local/lib/libzstd.dylib", "/opt/local/lib/libzstd.1.dylib", "/opt/local/lib/libzstd.dylib"};
-        for (size_t k = 0; !Z.h && k < sizeof extra / sizeof extra[0]; k++) Z.h = dlopen(extra[k], RTLD_NOW | RTLD_LOCAL);
+#ifndef _WIN32
+        for (size_t k = 0; !Z.h && k < sizeof extra / sizeof extra[0]; k++) Z.h = v9_dlopen(extra[k]);
+#else
+        (void)extra;
+#endif
         if (Z.h) {
-            *(void **)&Z.dec = dlsym(Z.h, "ZSTD_decompress");
-            *(void **)&Z.is_err = dlsym(Z.h, "ZSTD_isError");
+            *(void **)&Z.dec = v9_dlsym(Z.h, "ZSTD_decompress");
+            *(void **)&Z.is_err = v9_dlsym(Z.h, "ZSTD_isError");
             if (!Z.dec || !Z.is_err) Z.h = NULL;
-            *(void **)&Z.bound = dlsym(Z.h ? Z.h : NULL, "ZSTD_compressBound");      /* optional: only the writer needs these */
-            *(void **)&Z.cnew = dlsym(Z.h ? Z.h : NULL, "ZSTD_createCCtx");
-            *(void **)&Z.cfree = dlsym(Z.h ? Z.h : NULL, "ZSTD_freeCCtx");
-            *(void **)&Z.ccomp = dlsym(Z.h ? Z.h : NULL, "ZSTD_compressCCtx");
-            *(void **)&Z.setp = dlsym(Z.h ? Z.h : NULL, "ZSTD_CCtx_setParameter");      /* optional: multithreaded compression of big blobs */
-            *(void **)&Z.comp2 = dlsym(Z.h ? Z.h : NULL, "ZSTD_compress2");
-            *(void **)&Z.frame_size = dlsym(Z.h ? Z.h : NULL, "ZSTD_findFrameCompressedSize");      /* optional: parallel decoding of a table written as several frames */
-            *(void **)&Z.content_size = dlsym(Z.h ? Z.h : NULL, "ZSTD_getFrameContentSize");
+            *(void **)&Z.bound = v9_dlsym(Z.h, "ZSTD_compressBound");      /* optional: only the writer needs these */
+            *(void **)&Z.cnew = v9_dlsym(Z.h, "ZSTD_createCCtx");
+            *(void **)&Z.cfree = v9_dlsym(Z.h, "ZSTD_freeCCtx");
+            *(void **)&Z.ccomp = v9_dlsym(Z.h, "ZSTD_compressCCtx");
+            *(void **)&Z.setp = v9_dlsym(Z.h, "ZSTD_CCtx_setParameter");      /* optional: multithreaded compression of big blobs */
+            *(void **)&Z.comp2 = v9_dlsym(Z.h, "ZSTD_compress2");
+            *(void **)&Z.frame_size = v9_dlsym(Z.h, "ZSTD_findFrameCompressedSize");      /* optional: parallel decoding of a table written as several frames */
+            *(void **)&Z.content_size = v9_dlsym(Z.h, "ZSTD_getFrameContentSize");
         }
     }
+#endif
 }
 static int zstd_load(char *err, size_t errlen) {
     pthread_once(&zstd_once, zstd_init);                        /* threads may open files at the same time */
@@ -302,7 +311,7 @@ void v9_close(V9File *f) {
     for (uint32_t i = 0; i < f->nc; i++) { free_streams(&f->cols[i]); free(f->cols[i].tcache); free(f->cols[i].dcache); }
     pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp); free(f->ospan); free(f->xf);
-    if (f->map) munmap(f->map, f->map_len);
+    if (f->map) v9_munmap(f->map, f->map_len);
     free(f);
 }
 
@@ -1471,8 +1480,8 @@ static uint32_t cpu_threads(void) {
         long n = strtol(e, NULL, 10);
         if (n >= 1) return n > 8 ? 8 : (uint32_t)n;
     }
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    return cpus < 1 ? 1 : cpus > 8 ? 8 : (uint32_t)cpus;
+    long cpus = v9_ncpus();
+    return cpus > 8 ? 8 : (uint32_t)cpus;
 }
 
 typedef struct { uint64_t *p, n, cap; int oom; } RowBuf;
@@ -1814,7 +1823,7 @@ static void *par_worker(void *arg) {
         if (blk_decode(f, &x, &c->l0, b, x.tmp, err, sizeof err) != 0) { bad = 1; par_fail(P, err); continue; }
         while (__atomic_load_n(&P->pend[slot], __ATOMIC_ACQUIRE) != 0) {     /* the dictionary blocks are all claimed before any id block: this wait is short */
             if (__atomic_load_n(&P->failed, __ATOMIC_RELAXED)) { bad = 1; break; }
-            sched_yield();
+            v9_yield();
         }
         if (bad) { snprintf(err, sizeof err, "dictionary could not be decoded"); continue; }
         uint64_t cnt = f->nrows - (uint64_t)b * c->l0.bv; if (cnt > c->l0.bv) cnt = c->l0.bv;
@@ -2168,41 +2177,41 @@ fail:
 
 /* ------------------------------------------------------------------ open from a path */
 V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
-    void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    V9Stat st;
+    if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
+    void *m = v9_mmap_ro(fd, 0, (size_t)st.st_size);
     close(fd);
-    if (m == MAP_FAILED) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
+    if (!m) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
     V9File *f = v9_open_buf((const uint8_t *)m, (uint64_t)st.st_size, flags, err, errlen);
-    if (!f) { munmap(m, (size_t)st.st_size); return NULL; }
+    if (!f) { v9_munmap(m, (size_t)st.st_size); return NULL; }
     f->map = m; f->map_len = (uint64_t)st.st_size;
     return f;
 }
 
 /* A VCL9 image that sits inside a larger file (the container of SPEC section 15): bytes [off, off + len) of `path`; off is a multiple of 8. */
 V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {
+    V9Stat st;
+    if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {
         close(fd); errf(err, errlen, "bad file range"); return NULL;
     }
-    long pg = sysconf(_SC_PAGESIZE);
+    long pg = v9_pagesize();
     uint64_t base = off - off % (uint64_t)(pg > 0 ? pg : 4096), delta = off - base;
-    void *m = mmap(NULL, (size_t)(len + delta), PROT_READ, MAP_PRIVATE, fd, (off_t)base);
+    void *m = v9_mmap_ro(fd, base, (size_t)(len + delta));
     close(fd);
-    if (m == MAP_FAILED) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
+    if (!m) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
     V9File *f = v9_open_buf((const uint8_t *)m + delta, len, flags, err, errlen);
-    if (!f) { munmap(m, (size_t)(len + delta)); return NULL; }
+    if (!f) { v9_munmap(m, (size_t)(len + delta)); return NULL; }
     f->map = m; f->map_len = len + delta;
     return f;
 }
 
 /* ------------------------------------------------------------------ warm-up */
 int v9_warm(V9File *f, int verify, V9WarmStats *st, char *err, size_t errlen) {
-    if (verify && f->map) madvise(f->map, f->map_len, MADV_WILLNEED);
+    if (verify && f->map) v9_willneed(f->map, f->map_len);
     for (uint32_t i = 0; i < f->nc; i++) {
         Col *c = &f->cols[i];
         if (verify) {

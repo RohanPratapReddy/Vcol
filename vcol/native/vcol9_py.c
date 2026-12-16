@@ -16,11 +16,8 @@
 #include <numpy/arrayobject.h>
 #include <numpy/arrayscalars.h>
 
+#include "v9os.h"
 #include <stdarg.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "vcol9_engine.h"
 #include "vcol9_read.h"
@@ -1419,8 +1416,8 @@ static int file_init(FileObj *self, PyObject *args, PyObject *kw) {
     PyObject *pb = PyOS_FSPath(pathobj);
     PyObject *enc = pb ? PyUnicode_EncodeFSDefault(pb) : NULL;
     if (!enc) { Py_XDECREF(pb); return -1; }
-    struct stat st;
-    if (stat(PyBytes_AS_STRING(enc), &st)) { PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, pb); Py_DECREF(pb); Py_DECREF(enc); return -1; }
+    V9Stat st;
+    if (v9_stat(PyBytes_AS_STRING(enc), &st)) { PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, pb); Py_DECREF(pb); Py_DECREF(enc); return -1; }
     Py_DECREF(pb);
     char err[400] = {0};
     V9File *f;

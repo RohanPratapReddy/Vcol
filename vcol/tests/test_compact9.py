@@ -59,6 +59,7 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(open(self.path, "rb").read(), before)
         self.assertEqual(os.listdir(self.dir.name), ["c.vcol"])
 
+    @unittest.skipIf(sys.platform == "win32", "Windows cannot replace a file that readers have mapped")
     def test_background_compaction_and_open_readers(self):
         vt.write_table(self.d, self.path, level=1)
         with vt.Table(self.path) as t:                       # opened before the replacement: keeps reading the old file

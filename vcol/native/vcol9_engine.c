@@ -1,21 +1,10 @@
 /* VCL9 engine: worker pool, LRU heap, segment datasets, locks with deadlock detection, optimistic and pessimistic commits. See vcol9_engine.h. */
-#define _GNU_SOURCE
+#include "v9os.h"
 #include "vcol9_engine.h"
 
 #include <dirent.h>
-#include <errno.h>
-#include <limits.h>
 #include <math.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
 static int seterr(int code, char *err, size_t n, const char *fmt, ...) {
     if (err && n) {
@@ -36,15 +25,10 @@ static uint64_t now_ms(void) {
 static uint64_t rand64(void) {
     static __thread uint64_t st;
     if (!st) {
-        uint64_t seed = 0;
-        int fd = open("/dev/urandom", O_RDONLY);
-        if (fd >= 0) {
-            if (read(fd, &seed, sizeof seed) != (ssize_t)sizeof seed) seed = 0;
-            close(fd);
-        }
+        uint64_t seed = v9_random_seed();
         struct timespec t;
         clock_gettime(CLOCK_REALTIME, &t);
-        st = seed ^ ((uint64_t)t.tv_nsec << 20) ^ ((uint64_t)getpid() << 40) ^ (uint64_t)(uintptr_t)&st ^ 0x9E3779B97F4A7C15ull;
+        st = seed ^ ((uint64_t)t.tv_nsec << 20) ^ ((uint64_t)v9_getpid() << 40) ^ (uint64_t)(uintptr_t)&st ^ 0x9E3779B97F4A7C15ull;
         if (!st) st = 1;
     }
     st ^= st << 13;
@@ -54,8 +38,7 @@ static uint64_t rand64(void) {
 }
 
 static void sleep_ms_f(double ms) {
-    struct timespec t = {(time_t)(ms / 1000), (long)((ms - (double)((time_t)(ms / 1000)) * 1000) * 1e6)};
-    nanosleep(&t, NULL);
+    v9_sleep_ms(ms);
 }
 
 /* ================================================================= heap */
@@ -342,10 +325,10 @@ static uint64_t latest_version(const char *dir) {
 }
 
 static char *slurp(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size > (off_t)(64 << 20)) { close(fd); return NULL; }
+    V9Stat st;
+    if (v9_fstat(fd, &st) || st.st_size > (int64_t)(64 << 20)) { close(fd); return NULL; }
     char *b = malloc((size_t)st.st_size + 1);
     if (!b) { close(fd); return NULL; }
     size_t got = 0;
@@ -399,17 +382,14 @@ static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, si
     return 0;
 }
 
-static void fsync_dir(const char *dir) {
-    int fd = open(dir, O_RDONLY);
-    if (fd >= 0) { fsync(fd); close(fd); }
-}
+static void fsync_dir(const char *dir) { v9_fsync_dir(dir); }
 
 /* Creates MANIFEST-<version> if it does not exist: 0 created, 1 exists already, -1 error. */
 static int manifest_cas(const char *dir, const Manifest *m, char *err, size_t errlen) {
     char tmp[1200], fin[1200];
     snprintf(tmp, sizeof tmp, "%s/.manifest-%016llx.tmp", dir, (unsigned long long)rand64());
     manifest_path(dir, m->version, fin, sizeof fin);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = fopen(tmp, "wb");
     if (!f) return seterr(-1, err, errlen, "cannot write %s: %s", tmp, strerror(errno));
     fprintf(f, "VCOLDS 1\nversion %llu\nschema %s\n", (unsigned long long)m->version, m->schema);
     for (uint32_t i = 0; i < m->nseg; i++) {
@@ -418,17 +398,17 @@ static int manifest_cas(const char *dir, const Manifest *m, char *err, size_t er
         fprintf(f, "\n");
     }
     fflush(f);
-    fsync(fileno(f));
+    v9_fsync(fileno(f));
     if (fclose(f)) { unlink(tmp); return seterr(-1, err, errlen, "cannot write %s", tmp); }
     int rc = 0;
-    if (link(tmp, fin) != 0) rc = errno == EEXIST ? 1 : seterr(-1, err, errlen, "cannot commit %s: %s", fin, strerror(errno));
+    if (v9_link(tmp, fin) != 0) rc = errno == EEXIST ? 1 : seterr(-1, err, errlen, "cannot commit %s: %s", fin, strerror(errno));
     unlink(tmp);
     if (rc == 0) fsync_dir(dir);
     return rc;
 }
 
 int v9e_dataset_init(const char *dir, char *err, size_t errlen) {
-    if (mkdir(dir, 0777) != 0 && errno != EEXIST) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", dir, strerror(errno));
+    if (v9_mkdir(dir) != 0 && errno != EEXIST) return seterr(V9E_ERR, err, errlen, "cannot create %s: %s", dir, strerror(errno));
     if (latest_version(dir)) return 0;
     Manifest m = {1, (char *)"", NULL, 0};
     int rc = manifest_cas(dir, &m, err, errlen);
@@ -691,15 +671,15 @@ static int find_victim(int start) {
 
 static int lockfile_stale(const char *path) {
     char buf[160] = {0};
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return 0;
     ssize_t n = read(fd, buf, sizeof buf - 1);
-    struct stat st;
-    int have = fstat(fd, &st) == 0;
+    V9Stat st;
+    int have = v9_fstat(fd, &st) == 0;
     close(fd);
     if (n > 0) {
         long pid = strtol(buf, NULL, 10);
-        if (pid > 0 && pid != (long)getpid() && kill((pid_t)pid, 0) != 0 && errno == ESRCH) return 1;
+        if (pid > 0 && pid != (long)v9_getpid() && v9_pid_gone(pid)) return 1;
     }
     return have && time(NULL) - st.st_mtime > 600;
 }
@@ -709,7 +689,7 @@ static int file_lock(const char *key, const char *token, uint64_t deadline, char
     snprintf(path, sizeof path, "%s/.lock", key);
     double delay = 0.2;
     for (;;) {
-        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_BINARY, 0666);
         if (fd >= 0) {
             ssize_t w = write(fd, token, strlen(token));
             close(fd);
@@ -726,7 +706,7 @@ static int file_lock(const char *key, const char *token, uint64_t deadline, char
 static void file_unlock(const char *key, const char *token) {
     char path[1100], buf[160] = {0};
     snprintf(path, sizeof path, "%s/.lock", key);
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_BINARY);
     if (fd < 0) return;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
@@ -736,7 +716,7 @@ static void file_unlock(const char *key, const char *token) {
 int v9e_lock(int txn, const char *dir, int timeout_ms, char *err, size_t errlen) {
     char key[1024], rp[PATH_MAX];
     if (txn < 0 || txn >= MAXTX) return seterr(V9E_ERR, err, errlen, "bad transaction");
-    if (!realpath(dir, rp)) return seterr(V9E_ERR, err, errlen, "cannot resolve %s: %s", dir, strerror(errno));
+    if (!v9_realpath(dir, rp)) return seterr(V9E_ERR, err, errlen, "cannot resolve %s: %s", dir, strerror(errno));
     if (strlen(rp) >= sizeof key) return seterr(V9E_ERR, err, errlen, "path too long");
     memcpy(key, rp, strlen(rp) + 1);
     uint64_t deadline = now_ms() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms);
@@ -764,7 +744,7 @@ int v9e_lock(int txn, const char *dir, int timeout_ms, char *err, size_t errlen)
             slot = freeslot;
             ress[slot].used = 1; ress[slot].owner = txn; ress[slot].count = 0;
             snprintf(ress[slot].path, sizeof ress[slot].path, "%s", key);
-            snprintf(ress[slot].token, sizeof ress[slot].token, "%d:%d:%016llx", (int)getpid(), txn, (unsigned long long)rand64());
+            snprintf(ress[slot].token, sizeof ress[slot].token, "%d:%d:%016llx", (int)v9_getpid(), txn, (unsigned long long)rand64());
             txs[txn].waiting = -1;
             break;
         }
@@ -860,8 +840,8 @@ static int publish_impl(const char *dir, const char *segpath, uint32_t nr, const
         else { int same = strcmp(sig, sg) == 0; free(sg); if (!same) { free(sig); free(news); unlink(segpath); return seterr(V9E_SCHEMA, err, errlen, "the segments of the container have different columns"); } }
         if (nr) { news[i].off = offs[i]; news[i].len = lens[i]; }
     }
-    struct stat st;
-    if (stat(segpath, &st)) { free(sig); free(news); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot stat %s", segpath); }
+    V9Stat st;
+    if (v9_stat(segpath, &st)) { free(sig); free(news); unlink(segpath); return seterr(V9E_ERR, err, errlen, "cannot stat %s", segpath); }
     snprintf(final_path, sizeof final_path, "%s/seg-%016llx.vcol", dir, (unsigned long long)rand64());
     const char *base = strrchr(final_path, '/') + 1;
     for (uint32_t i = 0; i < nnew; i++) {
@@ -1008,7 +988,7 @@ V9Engine *v9e_open(const char *dir, uint32_t workers, uint64_t cache_bytes, uint
     if (!e) { seterr(0, err, errlen, "out of memory"); return NULL; }
     pthread_rwlock_init(&e->warm_lock, NULL);
     snprintf(e->dir, sizeof e->dir, "%s", dir);
-    if (!workers) { long c = sysconf(_SC_NPROCESSORS_ONLN); workers = c < 1 ? 1 : (uint32_t)c; }
+    if (!workers) workers = (uint32_t)v9_ncpus();
     if (workers > 256) workers = 256;
     e->workers = workers;
     uint64_t v = version ? version : latest_version(dir);

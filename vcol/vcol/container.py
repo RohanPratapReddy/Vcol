@@ -5,9 +5,9 @@ Every segment is a normal VCL9 file with its own dictionaries, zone maps, filter
 group, and the segments of one group tile the rows 0..total in order. Several groups hold different columns of the same rows (adding columns appends a group).
 
 A reader never repairs: a file that does not end in a valid trailer or footer is refused, and `repair` (below) is the function that fixes it when asked."""
-import fcntl
 import os
 import struct
+import sys
 import threading
 import zlib
 
@@ -159,6 +159,35 @@ def _append_segments(path, new, rows, ngroups, expect_size):
 _held = threading.local()      # paths this thread is appending to: its own reads do not wait for its own lock
 
 
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p), ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    _k32.LockFileEx.restype = wintypes.BOOL
+
+    def _flock(f, exclusive, wait=True):
+        """The advisory file lock of POSIX (flock) on Windows: one byte far beyond the end of the file is locked through the handle, so data reads are never
+        blocked; closing the file releases the lock. Raises OSError when `wait` is false and the lock is taken."""
+        ov = _Overlapped()
+        ov.OffsetHigh = 0x7FFF0000
+        flags = (2 if exclusive else 0) | (0 if wait else 1)       # LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY
+        if not _k32.LockFileEx(msvcrt.get_osfhandle(f.fileno()), flags, 0, 1, 0, ctypes.byref(ov)):
+            raise OSError(ctypes.get_last_error(), "the file is locked")
+else:
+    import fcntl
+
+    def _flock(f, exclusive, wait=True):
+        """flock(2): shared or exclusive, blocking or (wait false) failing at once with OSError; closing the file releases the lock."""
+        fcntl.flock(f, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if wait else fcntl.LOCK_NB))
+
+
 class read_lock:
     """A shared lock held while a file is opened: an appender holds the exclusive lock from its first byte until its trailer is written, so a reader that opens
     the file never sees an append half done. Readers that already have the file open are not affected (the file only grows). No-op for path None."""
@@ -170,7 +199,7 @@ class read_lock:
         if self.path is not None and os.path.realpath(self.path) not in getattr(_held, "paths", ()):
             try:
                 self.f = open(self.path, "rb")
-                fcntl.flock(self.f, fcntl.LOCK_SH)
+                _flock(self.f, False)
             except OSError:
                 if self.f is not None:
                     self.f.close()
@@ -191,12 +220,12 @@ class _Lock:
     def __enter__(self):
         self.mutex = open(self.path + ".lock", "ab")
         try:
-            fcntl.flock(self.mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _flock(self.mutex, True, wait=False)
         except OSError:
             self.mutex.close()
             raise LayoutError("another writer is appending to this file")
         self.f = open(self.path, "r+b")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        _flock(self.f, True)
         self.real = os.path.realpath(self.path)
         _held.__dict__.setdefault("paths", set()).add(self.real)
         return self

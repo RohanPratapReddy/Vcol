@@ -44,7 +44,11 @@ Support and testing
   reader only, C-specific tests skipped); the manylinux wheel installed in a clean `python:3.12-slim` container with no compiler and no source tree,
   running the full suite against the installed package; TSan, ASan/UBSan and a 60 s fuzz run (the commands in the CI workflow); the C reader builds
   warning-free with gcc and with clang (`-Wall -Wextra -Wshadow -Werror`).
-- Defined in `.github/workflows/ci.yml` but never run by the author: Linux aarch64 and macOS (tests and wheels), Windows (pure-Python wheel).
+- Defined in `.github/workflows/ci.yml` and first run by CI, not by the author: Linux aarch64, macOS and Windows (tests and wheels).
+  Windows: the C sources go through `native/v9os.h` (threads, locks, mapping, files built on Win32; no pthreads DLL), the extension is built with MinGW-w64 (UCRT) with zlib and
+  zstd linked statically. Before CI it was cross-compiled and the unit tests were run on Windows Python 3.12 under Wine (numpy 1.26); the real Windows runners were not tried.
+  Limits on Windows: a file that is mapped by an open reader cannot be replaced or deleted (append, compact and convert replace the file: close readers first); paths must be
+  representable in the ANSI code page of the process (C opens paths as bytes).
   No ARM or macOS machine or emulator was available; the clang build is only a stand-in for Apple's compiler.
 - The C reader needs `libzstd` at run time (loaded with dlopen); without it, or without the C library, `Table` falls back to the Python reader.
 - **Clustering streams**: `write_stream(source, path, cluster_by="col")` and `vcol convert SRC DST --cluster-by col` sort the rows of a stream by a column (lookups on it skip blocks; reading restores the original row order). Appending to or compacting a clustered file above 256 MB streams the old rows in batches instead of loading the table; on 4M rows x 21 columns an append took 29 s and 2.2 GB instead of 101 s and 3.9 GB. The sort still holds about 27 bytes per row in memory.

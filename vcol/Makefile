@@ -3,7 +3,7 @@ CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Werror -std=gnu11
 SAN     ?=
 SRC     = native/vcol9_read.c native/vcol9_engine.c native/vcol9_write.c
-HDR     = native/vcol9_read.h native/vcol9_engine.h native/vcol9_write.h
+HDR     = native/v9os.h native/vcol9_read.h native/vcol9_engine.h native/vcol9_write.h
 
 # The Python extension vcol/_vcolc<suffix>: the C sources plus native/vcol9_py.c (needs the Python and NumPy headers of $(PY)).
 # The same shared object is also loaded with ctypes for the plain C entry points, so locks and caches are one set per process.

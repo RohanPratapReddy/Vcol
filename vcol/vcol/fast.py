@@ -44,7 +44,7 @@ class _WOpts(ctypes.Structure):
 
 _lib = None
 _ext = None
-SOURCES = ("vcol9_read.c", "vcol9_engine.c", "vcol9_write.c", "vcol.c", "vcol9_py.c", "vcol9_read.h", "vcol9_engine.h", "vcol9_write.h", "vcol.h")
+SOURCES = ("vcol9_read.c", "vcol9_engine.c", "vcol9_write.c", "vcol.c", "vcol9_py.c", "vcol9_read.h", "vcol9_engine.h", "vcol9_write.h", "vcol.h", "v9os.h")
 
 
 def _ext_file():
@@ -107,7 +107,7 @@ def lib():
         f = getattr(L, name)
         f.restype, f.argtypes = res, args
     if not L.v9_have_zstd():
-        raise Unavailable("libzstd.so.1 was not found (the Python reader is used instead)")
+        raise Unavailable("libzstd was not found (the Python reader is used instead)")
     _lib = L
     return L
 

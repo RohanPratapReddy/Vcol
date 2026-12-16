@@ -62,7 +62,7 @@ def brute(cols, preds):
 class TableTests(unittest.TestCase):
     def roundtrip(self, backend="python", **kw):
         cols = make()
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:       # Windows: arrays that still view the mapped file keep it locked
             p = d + "/t.vcol"
             vt.write_table(cols, p, **kw)
             with vt.Table(p, backend=backend) as t:

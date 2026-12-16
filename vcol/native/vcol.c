@@ -1,16 +1,8 @@
 /* libvcol: the public C API (native/vcol.h) over the VCL9 reader and writer. No Python, no NumPy: logical columns in, logical columns out. */
-#define _GNU_SOURCE
+#include "v9os.h"
 #include "vcol.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "vcol9_read.h"
 #include "vcol9_write.h"
@@ -492,19 +484,37 @@ int vcol_write_path(vcol_table *t, const char *path, const vcol_options *opts, u
     return rc ? -1 : 0;
 }
 
-/* The writer takes a path. In memory means an anonymous file: memfd on Linux, otherwise a private temporary file (in $TMPDIR) that is removed at once. */
+/* The writer takes a path. In memory means an anonymous file: memfd on Linux, otherwise a private temporary file (in $TMPDIR) that is removed at once;
+ * on Windows a temporary file that is removed after it was read back. */
+#ifdef _WIN32
+#define DROP() unlink(path)
+#else
+#define DROP() ((void)0)
+#endif
 int vcol_write_mem(vcol_table *t, const vcol_options *opts, void **buf, uint64_t *len, char *err, size_t errlen) {
     V9TOpts o;
     *buf = NULL; *len = 0;
     if (write_opts(t, opts, &o, err, errlen)) return -1;
     int fd = -1;
-    char path[600], tmpl[512];
+    char path[600];
     path[0] = 0;
+#ifdef _WIN32
+    char tdir[MAX_PATH];
+    DWORD tn = GetTempPathA((DWORD)sizeof tdir, tdir);
+    if (!tn || tn >= sizeof tdir) return errf(err, errlen, "cannot find the temporary directory");
+    snprintf(path, sizeof path, "%svcol-%08x%08x.tmp", tdir, (unsigned)v9_getpid(), (unsigned)(v9_random_seed() >> 16));
+    uint64_t sz = 0;
+    int rc = v9t_write(path, t->c, t->n, t->nrows, &o, &sz, err, errlen);
+    if (rc) { unlink(path); return -1; }
+    fd = open(path, O_RDONLY | O_BINARY);
+    if (fd < 0) { unlink(path); return errf(err, errlen, "cannot read back the written image"); }
+#else
 #if defined(__linux__)
     fd = memfd_create("vcol", MFD_CLOEXEC);
     if (fd >= 0) snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
 #endif
     if (fd < 0) {
+        char tmpl[512];
         const char *d = getenv("TMPDIR");
         snprintf(tmpl, sizeof tmpl, "%s/vcolXXXXXX", d && *d ? d : "/var/tmp");
         fd = mkstemp(tmpl);
@@ -515,17 +525,19 @@ int vcol_write_mem(vcol_table *t, const vcol_options *opts, void **buf, uint64_t
     uint64_t sz = 0;
     int rc = v9t_write(path, t->c, t->n, t->nrows, &o, &sz, err, errlen);
     if (rc) { close(fd); return -1; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != sz) { close(fd); return errf(err, errlen, "cannot read back the written image"); }
+#endif
+    V9Stat st;
+    if (v9_fstat(fd, &st) != 0 || (uint64_t)st.st_size != sz) { close(fd); DROP(); return errf(err, errlen, "cannot read back the written image"); }
     uint8_t *m = malloc(sz ? sz : 1);
-    if (!m) { close(fd); return errf(err, errlen, "out of memory"); }
+    if (!m) { close(fd); DROP(); return errf(err, errlen, "out of memory"); }
     uint64_t got = 0;
     while (got < sz) {
-        ssize_t r = pread(fd, m + got, sz - got, (off_t)got);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; free(m); close(fd); return errf(err, errlen, "cannot read back the written image"); }
+        int64_t r = v9_pread(fd, m + got, sz - got, got);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; free(m); close(fd); DROP(); return errf(err, errlen, "cannot read back the written image"); }
         got += (uint64_t)r;
     }
     close(fd);
+    DROP();
     *buf = m; *len = sz;
     return 0;
 }

@@ -133,7 +133,7 @@ class Dataset:
             with vt.Table(tmp) as t:
                 if t.perm_col is not None:
                     raise ValueError("clustered files cannot be dataset segments")
-            with open(tmp, "rb") as f:
+            with open(tmp, "r+b") as f:                  # Windows commits only a file that is open for writing
                 os.fsync(f.fileno())
         except BaseException:
             if os.path.exists(tmp):
@@ -166,7 +166,7 @@ class Dataset:
                 tmp = os.path.join(self.path, f".seg-{uuid.uuid4().hex}.part")
                 try:
                     vt._rewrite(path, lambda: iter(()), tmp, None, "default", ("bss", "delta", "bits"), None, None)
-                    with open(tmp, "rb") as f:
+                    with open(tmp, "r+b") as f:
                         os.fsync(f.fileno())
                 except BaseException:
                     if os.path.exists(tmp):
