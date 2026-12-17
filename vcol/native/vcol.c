@@ -13,7 +13,7 @@
 static const char *UNITS[10] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
 static const double POW10[7] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6};
 
-const char *vcol_version(void) { return "0.10.0"; }
+const char *vcol_version(void) { return "0.0.0"; }
 const char *vcol_unit_name(int unit) { return unit >= 0 && unit < 10 ? UNITS[unit] : NULL; }
 
 static int errf(char *err, size_t errlen, const char *fmt, ...) {

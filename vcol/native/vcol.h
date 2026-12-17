@@ -34,7 +34,7 @@ extern "C" {
 #endif
 
 #define VCOL_ABI 1                 /* changes only when an existing struct or function changes incompatibly */
-const char *vcol_version(void);    /* "0.10.0" */
+const char *vcol_version(void);    /* "0.0.0" */
 
 enum {
     VCOL_INT = 1,                  /* signed integer, bits 8 16 32 64 */

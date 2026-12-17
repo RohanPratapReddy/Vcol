@@ -12,7 +12,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 keywords = ["columnar", "vcol", "json-like", "pandas", "polars", "arrow"]
 dependencies = [
-    "vcol>=0.10.0",
+    "vcol>=0.0.0",
     "numpy>=1.26",
 ]
 classifiers = [

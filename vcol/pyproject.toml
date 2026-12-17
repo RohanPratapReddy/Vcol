@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vcol"
-version = "0.10.0"
+version = "0.0.0"
 description = "VCL9: a columnar file format that is small, fast to query and safe to open (every byte is checksummed, corrupt files are rejected)"
 readme = "README.md"
 license = "Apache-2.0"
