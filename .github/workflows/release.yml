@@ -98,9 +98,46 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
 
+  testpypi:
+    name: publish to TestPyPI
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    environment: testpypi        # protected in the repository settings; must match the pending publisher on test.pypi.org
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  testpypi-install:
+    name: install from TestPyPI
+    needs: testpypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install the uploaded version and use it
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#v}
+          python -m venv /tmp/tp
+          for i in 1 2 3 4 5 6; do
+            /tmp/tp/bin/pip install --only-binary=:all: -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple "vcol==$v" && break
+            echo "not visible yet, waiting"; sleep 20
+          done
+          cd /tmp && /tmp/tp/bin/python -c "import vcol, numpy as np; assert vcol.__version__ == '$v'; vcol.write_table({'a': np.arange(1000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(vcol.__version__, type(t.r).__name__)"
+
   publish:
     name: publish to PyPI
-    needs: [sdist, wheels]
+    needs: testpypi-install      # only after the TestPyPI upload installs and works
     runs-on: ubuntu-latest
     environment: pypi            # protected in the repository settings; must match the pending publisher on PyPI
     permissions:
