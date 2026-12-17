@@ -60,3 +60,15 @@ cols = vcol.loads(blob)                                      # reads exactly the
 | `fuzz/fuzz_engine.c` | dataset manifests, the segments they name, lock files | no crash or sanitizer report |
 
 `make fuzz9 fuzzw9 fuzze9` build them (clang). The CI job runs each for 60 seconds. Longer runs find more: run them for hours before relying on the result.
+
+## Converting to CSV or Excel
+
+Text that starts with `=`, `+`, `-` or `@` is evaluated as a formula by Excel and Sheets. If the output of `vcol convert` goes to a spreadsheet and the `.vcol` file is not yours, add `--escape-formulas` (Python: `escape_formulas=True`): CSV cells get a leading apostrophe and Excel cells are stored as text. It is off by default because it changes the data.
+
+## Building from a source checkout
+
+`import vcol` in a source checkout rebuilds the C extension with `make` when the sources are newer. It does so only if the project directory, `native/` and the package directory are owned by you or root and not writable by group or others. `VCOL_NO_AUTOBUILD=1` turns the automatic build off; build with `make ext` yourself.
+
+## Locks and temporary files
+
+A lock held by a running process is never taken over for being old (a stale lock is one whose process is gone, or, when the file names no process, one older than 10 minutes). Scratch files next to an output carry 64 random bits in their name and are created exclusively. See [VULNERABILITIES.md](VULNERABILITIES.md) for what was found and fixed in the review of 2026-12-17.

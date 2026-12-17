@@ -618,9 +618,10 @@ class Reader:
                 if (fl_ & ~1) or _r or any(master[ext_off + 8 + k * EXT_SZ + 44:ext_off + 8 + (k + 1) * EXT_SZ]):
                     raise LayoutError("reserved extension bytes are not zero")
                 if optional:
-                    self.optional.append(dict(col=ci, kind=kind, off=boff, len=blen, crc=bcrc))
+                    self.optional.append(dict(col=ci, kind=kind, off=boff, len=blen, crc=bcrc, param=param, valid=vidx, count=cnt_, raw=raw_len))
                     continue
                 self.ext[ci] = dict(kind=kind, flags=fl_, param=param, valid=vidx, count=cnt_, off=boff, len=blen, crc=bcrc, raw=raw_len)
+        self._check_col_ext(dts)
         for ci, sc in dec.items():                     # decimal columns (revision 2): the scale is in the column table
             e = self.ext.get(ci)
             if e is None:
@@ -688,6 +689,7 @@ class Reader:
             isconst = P.pack == P_CONST
             nb = 0 if isconst else -(-nrows // (BLOCK // (P.dtype.itemsize if not P.isdict else self._idw(dn))))
             nd = 1 if P.isdict else 0
+            P.is_long = bool(flags & 1)
             if flags & 1:
                 nb_r, aoff, _a, _b, _c, _ft, _fp, _r2, _fb, _fo, _r3, nd_r = LONG.unpack_from(master, off)
                 off += 40
@@ -753,6 +755,149 @@ class Reader:
             raise LayoutError("special-values table does not match the columns")
         if (first_aoff != off or amax != tab_end) if any_long else off != tab_end:
             raise LayoutError("master has unexplained bytes")
+        self._check_optional(dts)
+
+    def _check_col_ext(self, dts):
+        """The rules of the C reader (check_col_ext) for the per-column extension records and the hidden columns, so that both readers accept the same files."""
+        self._raw_ext = set(self.ext)                      # columns that have a record in the file (decimal columns get an in-memory one below)
+        for ci, e in self.ext.items():
+            k, dt = e["kind"], dts[ci]
+            if k == 0:
+                if e["len"] or e["count"] or e["raw"] or e["param"]:
+                    raise LayoutError("bad plain extension record")
+            elif k == 1:
+                if dt not in (5, 6, 7):
+                    raise LayoutError("text column must hold unsigned ids")
+                if e["count"] == 0 or e["len"] == 0 or e["raw"] < 4 * (e["count"] + 1) or e["param"]:
+                    raise LayoutError("bad text extension record")
+            elif k == 2:
+                if dt != 4 or not 0 <= e["param"] < 10 or e["len"] or e["count"] or e["valid"] != NO_COL:
+                    raise LayoutError("bad datetime column")
+            elif k == 3:
+                if dt != 4 or not 0 <= e["param"] <= 6 or e["len"] or e["count"]:
+                    raise LayoutError("bad scaled column")
+            elif k == 4:
+                if dt != 5 or e["len"] or e["count"] or e["param"]:
+                    raise LayoutError("bad bool column")
+            elif k == 5:
+                if dt != 7 or self.names[ci] != "\0perm" or e["valid"] != NO_COL or e["len"] or e["count"] or e["param"]:
+                    raise LayoutError("bad row permutation column")
+            else:
+                raise LayoutError("unknown column kind")
+            if k != 1 and (e["len"] or e["raw"]):
+                raise LayoutError("unexpected blob")
+            v = e["valid"]
+            if v != NO_COL:
+                if dts[v] != 5 or self.names[v] != "\0valid:" + self.names[ci]:
+                    raise LayoutError("bad validity column")
+                if v in self.ext:
+                    raise LayoutError("validity column cannot carry an extension record")
+        for i, name in enumerate(self.names):
+            if name[:1] != "\0" or (i in self.ext and self.ext[i]["kind"] == 5):
+                continue
+            if len(name) > 7 and name.startswith("\0merge:"):
+                if dts[i] != 8 or i in self.ext:
+                    raise LayoutError("bad merged-key column")
+                continue
+            if sum(1 for j, e in self.ext.items() if e["valid"] == i) != 1:
+                raise LayoutError("reserved column %d is not referenced exactly once" % i)
+        if sum(1 for e in self.ext.values() if e["kind"] == 5) > 1:
+            raise LayoutError("more than one row permutation")
+
+    def _check_optional(self, dts):
+        """The rules of the C reader for the optional records (kinds 6 to 11: block filters, sorted marker, value counts, clustering key, upper zone maps, histograms)."""
+        seen = set()
+        for e in self.optional:
+            ci, kind = e["col"], e["kind"]
+            if kind < 6 or kind > 11:
+                continue                                    # an unknown kind is skipped (its blob is not padding: _check_padding)
+            if (ci, kind) in seen:
+                raise LayoutError("bad optional record")     # at most one record of each optional kind per column
+            seen.add((ci, kind))
+            P, own = self.parts[ci], self.ext.get(ci)
+            bad = lambda what: LayoutError("bad %s record" % what)
+            if e["valid"] != NO_COL:
+                raise bad("optional")
+            if kind == 7:
+                if e["len"] or e["off"] or e["param"] or e["count"] or e["crc"] or e["raw"]:
+                    raise bad("sorted-column")
+                if P.l0 is None or P.l0.nb < 2 or not P.is_long:
+                    raise LayoutError("sorted column with fewer than two blocks")
+                continue
+            if kind == 10:
+                g, cn = e["param"] & 0xFFFFFFFF, e["count"]
+                if g < 2 or g > 65536 or cn == 0 or e["len"] != 16 * cn or e["raw"] != e["len"]:
+                    raise bad("upper zone")
+                if not P.is_long or P.l0 is None or cn != -(-P.l0.nb // g):
+                    raise LayoutError("upper zone map does not match the blocks")
+                self._optional_crc(e)
+                u = np.frombuffer(self.mv, "<f8" if (P.dtype.kind == "f" and not P.isdict) else "<i8", 2 * cn, self.base + e["off"])
+                umin, umax = u[:cn], u[cn:]
+                for gi in range(cn):
+                    lo, hi = gi * g, min((gi + 1) * g, P.l0.nb)
+                    for z, got, fn in ((P.zmin[lo:hi], umin[gi], np.min), (P.zmax[lo:hi], umax[gi], np.max)):
+                        if z.dtype.kind == "f" and (np.isnan(z).any() or np.isnan(got)):
+                            raise LayoutError("NaN in a zone map")
+                        if fn(z) != got:
+                            raise LayoutError("upper zone map is not the extreme of its blocks")
+                continue
+            if kind == 11:
+                w, cn = e["param"], e["count"]
+                if w not in (4, 8) or cn < 2 or cn > 4096 or e["len"] != 16 + cn * w or e["raw"] != e["len"]:
+                    raise bad("histogram")
+                if P.isdict or P.pack == P_CONST or self.names[ci][:1] == "\0" or (ci in self._raw_ext and (own["valid"] != NO_COL or own["kind"] not in (2, 3))):
+                    raise LayoutError("histogram on a column that cannot have one")
+                self._optional_crc(e)
+                blob = bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]])
+                if P.dtype.kind == "f":
+                    a0, a1 = struct.unpack_from("<dd", blob, 0)
+                    if not (a0 < a1) or not np.isfinite(a1 - a0):
+                        raise LayoutError("histogram bounds are out of order")
+                else:
+                    k0, k1 = struct.unpack_from("<qq", blob, 0)
+                    if k0 > k1:
+                        raise LayoutError("histogram bounds are out of order")
+                if int(np.frombuffer(blob, "<u4" if w == 4 else "<u8", cn, 16).sum(dtype=np.uint64)) != self.nrows:
+                    raise LayoutError("histogram counts do not add up to the row count")
+                continue
+            if kind == 9:
+                if e["len"] == 0 or e["len"] > 65535 or e["raw"] != e["len"] or e["param"] or e["count"]:
+                    raise bad("clustering-key")
+                if own is None or own["kind"] != 5:
+                    raise LayoutError("clustering key on a column that is not the row permutation")
+                self._optional_crc(e)
+                key = bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]])
+                if not any(nm.encode("utf-8") == key and nm[:1] != "\0" for nm in self.names):
+                    raise LayoutError("clustering key is not a column")
+                continue
+            if kind == 8:
+                w, cn = e["param"], e["count"]
+                if w not in (4, 8) or e["len"] != cn * w or e["raw"] != e["len"]:
+                    raise bad("value-count")
+                if not P.isdict or P.pack == P_CONST or cn != P.dn:
+                    raise LayoutError("value counts on a column without a matching dictionary")
+                self._optional_crc(e)
+                blob = bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]])
+                if int(np.frombuffer(blob, "<u4" if w == 4 else "<u8", cn).sum(dtype=np.uint64)) != self.nrows:
+                    raise LayoutError("value counts do not add up to the row count")
+                continue
+            pm, bits = e["param"] & 0xFFFFFFFF, e["count"]                         # kind 6: block filter
+            if e["raw"] != e["len"] or (pm >> 16) or (pm & 255) < 1 or (pm & 255) > 2 or ((pm >> 8) != 0 if (pm & 255) == 1 else (pm >> 8) != 3):
+                raise bad("block filter")
+            if P.l0 is None or P.l0.nb < 2:
+                raise LayoutError("block filter on a column with fewer than two blocks")
+            if (pm & 255) == 1:
+                if not P.isdict or P.dn > 4096 or bits != ((P.dn + 63) & ~63):
+                    raise LayoutError("bad block filter size")
+            elif bits < 64 or bits > 8192 or (bits & (bits - 1)):
+                raise LayoutError("bad block filter size")
+            if e["len"] != P.l0.nb * (bits // 8):
+                raise LayoutError("block filter length does not match the block count")
+            self._optional_crc(e)
+
+    def _optional_crc(self, e):
+        if self.crc and zlib.crc32(bytes(self.mv[self.base + e["off"]:self.base + e["off"] + e["len"]])) != e["crc"]:
+            raise LayoutError("optional record CRC mismatch")
 
     def _parse_transforms(self):
         """[(name, op, source column, param)]: virtual columns. op 1 year, 2 month, 3 day, 4 hour, 5 weekday of a datetime column; 6 bucket of an integer column; 7 length (characters) and 8 bytes (UTF-8) of a text column."""

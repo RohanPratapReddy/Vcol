@@ -757,6 +757,7 @@ static int check_col_ext(V9File *f, char *err, size_t errlen) {
         default: FAIL("unknown column kind %d", c->kind);
         }
         if (c->kind != V9_TEXT && (c->b_len || c->raw_len)) FAIL("unexpected blob");
+        if (c->is_dec && c->kind != V9_PLAIN) FAIL("bad decimal column");                /* a decimal column has no datetime, scaled, text, bool or permutation meaning on top */
         if (c->valid != V9_NO_COL) {
             Col *v = &f->cols[c->valid];
             if (v->dtype != 5 || v->name_len != c->name_len + 7 || memcmp(v->name, "\0valid:", 7) != 0 || memcmp(v->name + 7, c->name, c->name_len) != 0) FAIL("bad validity column");
@@ -1137,6 +1138,7 @@ fail:
 
 /* ------------------------------------------------------------------ column decode */
 static int dict_load(V9File *f, Ctx *x, Col *c, uint8_t **out, int strict, char *err, size_t errlen) {
+    if (c->dn > f->max_bytes / c->isz) { errf(err, errlen, "dictionary exceeds the size limit"); return -1; }       /* each block listed in the master costs the file about 40 bytes and decodes to 64 KiB */
     uint8_t *buf = (uint8_t *)malloc((size_t)c->dn * c->isz + 8);
     if (!buf) { errf(err, errlen, "out of memory"); return -1; }
     for (uint32_t b = 0; b < c->d.nb; b++) if (blk_decode(f, x, &c->d, b, buf + (uint64_t)b * c->d.bv * c->isz, err, errlen) != 0) { free(buf); return -1; }
@@ -1896,6 +1898,7 @@ int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *ou
             for (uint64_t j = 0; j < f->nrows; j++) memcpy(P.outs[i] + j * c->isz, P.dicts[i], c->isz);
             continue;
         }
+        if (c->dn > f->max_bytes / c->isz) { errf(err, errlen, "dictionary exceeds the size limit"); goto done; }
         P.dicts[i] = (uint8_t *)malloc((size_t)c->dn * c->isz + 8);
         if (!P.dicts[i]) { errf(err, errlen, "out of memory"); goto done; }
         P.pend[i] = c->d.nb;
@@ -2131,6 +2134,7 @@ int v9_verify(V9File *f, char *err, size_t errlen) {
         Col *c = &f->cols[i];
         if (c->has_ext && c->kind == V9_TEXT && verify_text(f, i, err, errlen) != 0) { free(is_valid); goto fail; }
         if (c->has_ext && c->kind == V9_PERM) {
+            if (f->nrows / 8 > f->max_bytes) { free(is_valid); FAIL("row permutation exceeds the size limit"); }
             seen = (uint8_t *)calloc((size_t)(f->nrows / 8 + 1), 1);
             if (!seen) { free(is_valid); FAIL("out of memory"); }
         }

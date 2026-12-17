@@ -61,6 +61,28 @@ class Safety(unittest.TestCase):
         with core.Reader(self.path) as r:
             self.assertEqual(len(r.column(r.names[0])), N)
 
+    def test_cap_covers_dictionaries(self):
+        """V01: a dictionary is as large as `entries * itemsize`, which a hostile file makes far bigger than the file; it must obey the cap like a column."""
+        merge = os.path.join(ROOT, "conformance", "merge.vcol")
+        vcol.configure(limit=16)
+        refused = 0
+        try:
+            with vcol.Table(merge, backend="c") as t:
+                for name in t.names:
+                    try:
+                        t.take(name, np.array([0]))
+                    except Exception as e:
+                        self.assertIn("size limit", str(e))
+                        refused += 1
+        except Exception as e:                                   # a dictionary decoded while opening is refused as well
+            self.assertIn("size limit", str(e))
+            refused += 1
+        self.assertGreater(refused, 0)
+        vcol.configure(limit=1 << 32)
+        with vcol.Table(merge, backend="c") as t:
+            for name in t.names:
+                t.take(name, np.array([0]))
+
     def test_untrusted_profile(self):
         self.assertEqual(vcol.untrusted(), {"limit": 256 << 20, "mmap": False})
 
