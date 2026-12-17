@@ -1,6 +1,6 @@
 # vcol (VCL9)
 
-A columnar file format for tables: small files, fast column reads and equality lookups, and files that are safe to open. Every block,
+A columnar file format for tables: small files, fast column reads and equality lookups, and files that are rejected, not trusted, when they are malformed (see [docs/SECURITY.md](docs/SECURITY.md) for what that does and does not mean). Every block,
 the header, the footer and the table of contents carry a checksum; a reader rejects a damaged or malicious file instead of guessing.
 The byte layout is in [SPEC.md](SPEC.md).
 

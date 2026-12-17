@@ -6,6 +6,9 @@ on:
   push:
     tags: ["v*"]
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"     # run the JavaScript actions on Node.js 24 (they default to 20)
+
 jobs:
   sdist:
     name: source distribution
@@ -87,12 +90,16 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
-          CIBW_BEFORE_ALL_LINUX: "yum install -y zlib-devel || apk add zlib-dev || true"
+          # release wheels link libzstd statically (a pinned, checksum-verified source release built by packaging/build_static_zstd.sh): they do not load libzstd.so by name
+          CIBW_BEFORE_ALL_LINUX: "(yum install -y zlib-devel || apk add zlib-dev || true) && sh packaging/build_static_zstd.sh /opt/zstd-static"
+          CIBW_ENVIRONMENT_LINUX: "VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static"
+          CIBW_BEFORE_ALL_MACOS: 'sh "$GITHUB_WORKSPACE/vcol/packaging/build_static_zstd.sh" "$HOME/zstd-static"'
+          CIBW_ENVIRONMENT_MACOS: 'VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static"'
           # Windows: MinGW-w64 (UCRT, the same C runtime as Python) from the MSYS2 on the runner, with zlib and zstd linked statically (see vcol/setup.py)
           CIBW_BEFORE_ALL_WINDOWS: "C:\\msys64\\usr\\bin\\bash.exe -lc \"pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd\""
           CIBW_ENVIRONMENT_WINDOWS: 'PATH="C:\\msys64\\ucrt64\\bin;$PATH" VCOL_REQUIRE_C=1'
           CIBW_TEST_REQUIRES: "pyarrow openpyxl"
-          CIBW_TEST_COMMAND: "python -c \"import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
+          CIBW_TEST_COMMAND: "python -c \"import os; os.environ['VCOL_ZSTD_LIBRARY'] = '/nonexistent'; import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}

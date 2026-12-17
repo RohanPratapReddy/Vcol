@@ -62,7 +62,7 @@ install: lib
 	install -m 644 native/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
 
 clean:
-	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/replay9 tests/threads_check tests/threads_check_asan tests/lib_check tests/lib_check_asan
+	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/fuzz_writer fuzz/fuzz_engine fuzz/replay9 tests/threads_check tests/threads_check_asan tests/lib_check tests/lib_check_asan
 
 .PHONY: all clean ext lib install libcheck
 
@@ -70,6 +70,15 @@ clean:
 fuzz9: fuzz/fuzz_vcol9.c $(SRC) $(HDR)
 	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
 	    fuzz/fuzz_vcol9.c $(SRC) -o fuzz/fuzz_vcol9 -ldl -lz -lm -lpthread
+
+# libFuzzer harness for the writer and the spill writer (round trip, spill == memory, verify) and one for the engine's dataset manifests and lock files
+fuzzw9: fuzz/fuzz_writer.c $(SRC) native/vcol.c $(HDR) native/vcol.h
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -std=gnu11 -Wno-missing-field-initializers \
+	    fuzz/fuzz_writer.c $(SRC) native/vcol.c -o fuzz/fuzz_writer -ldl -lz -lm -lpthread
+
+fuzze9: fuzz/fuzz_engine.c $(SRC) $(HDR)
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DVCOL_FUZZ_SKIP_CRC -std=gnu11 \
+	    fuzz/fuzz_engine.c $(SRC) -o fuzz/fuzz_engine -ldl -lz -lm -lpthread
 
 # replay saved inputs without libFuzzer (any compiler with sanitizers): ./fuzz/replay9 FILE...
 replay9: fuzz/replay_main.c fuzz/fuzz_vcol9.c $(SRC)
@@ -92,7 +101,7 @@ asan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/filter_check.c $(SRC) -o tests/filter_check_asan -ldl -lz -lm -lpthread
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=gnu11 tests/dec_check.c $(SRC) -o tests/dec_check_asan -ldl -lz -lm -lpthread
 
-.PHONY: fuzz9 replay9 tsan9 asan9
+.PHONY: fuzz9 fuzzw9 fuzze9 replay9 tsan9 asan9
 
 # distributable wheel (needs: pip install build setuptools wheel). The C library is optional at install time.
 wheel:

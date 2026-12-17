@@ -3,3 +3,5 @@ tests/*_check
 tests/*_check_asan
 fuzz/fuzz_vcol9
 fuzz/replay9
+fuzz/fuzz_writer
+fuzz/fuzz_engine

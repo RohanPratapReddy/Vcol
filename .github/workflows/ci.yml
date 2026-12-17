@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"     # run the JavaScript actions on Node.js 24 (they default to 20)
+
 jobs:
   test:
     name: tests (${{ matrix.os }}, python ${{ matrix.python }})
@@ -100,6 +103,10 @@ jobs:
         run: make asan9 && ./tests/threads_check_asan $(ls conformance/*.vcol | grep -v container.vcol) threads_input.vcol && ./tests/engine_check_asan threads_input.vcol engine_work_asan && ./tests/writer_check_asan writer_work_asan && ./tests/table_check_asan table_work_asan && ./tests/filter_check_asan filter_work_asan && make replay9 && ./fuzz/replay9 fuzz/regress/*.vcol
       - name: fuzz (60 s)
         run: make fuzz9 && mkdir -p corpus && cp conformance/*.vcol fuzz/regress/*.vcol corpus/ && ./fuzz/fuzz_vcol9 -max_total_time=60 -rss_limit_mb=2048 corpus
+      - name: fuzz the writer (60 s; round trip, spill writer equals memory writer, verify)
+        run: make fuzzw9 && mkdir -p corpus_w && ./fuzz/fuzz_writer -max_total_time=60 -rss_limit_mb=3000 -timeout=60 corpus_w
+      - name: fuzz the engine's manifests, segments and lock files (60 s)
+        run: make fuzze9 && mkdir -p corpus_e && python tests/make_engine_fuzz_seeds.py corpus_e && ./fuzz/fuzz_engine -max_total_time=60 -rss_limit_mb=3000 -timeout=30 corpus_e
 
   wheels:
     name: wheels (${{ matrix.os }})
@@ -136,12 +143,16 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
-          CIBW_BEFORE_ALL_LINUX: "yum install -y zlib-devel || apk add zlib-dev || true"
+          # release wheels link libzstd statically (a pinned, checksum-verified source release built by packaging/build_static_zstd.sh): they do not load libzstd.so by name
+          CIBW_BEFORE_ALL_LINUX: "(yum install -y zlib-devel || apk add zlib-dev || true) && sh packaging/build_static_zstd.sh /opt/zstd-static"
+          CIBW_ENVIRONMENT_LINUX: "VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static"
+          CIBW_BEFORE_ALL_MACOS: 'sh "$GITHUB_WORKSPACE/vcol/packaging/build_static_zstd.sh" "$HOME/zstd-static"'
+          CIBW_ENVIRONMENT_MACOS: 'VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static"'
           # Windows: MinGW-w64 (UCRT, the same C runtime as Python) from the MSYS2 on the runner, with zlib and zstd linked statically (see vcol/setup.py)
           CIBW_BEFORE_ALL_WINDOWS: "C:\\msys64\\usr\\bin\\bash.exe -lc \"pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd\""
           CIBW_ENVIRONMENT_WINDOWS: 'PATH="C:\\msys64\\ucrt64\\bin;$PATH" VCOL_REQUIRE_C=1'
           CIBW_TEST_REQUIRES: "pyarrow openpyxl"
-          CIBW_TEST_COMMAND: "python -c \"import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
+          CIBW_TEST_COMMAND: "python -c \"import os; os.environ['VCOL_ZSTD_LIBRARY'] = '/nonexistent'; import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}

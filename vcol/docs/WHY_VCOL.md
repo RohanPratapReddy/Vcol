@@ -30,7 +30,8 @@ skipped, not decoded. Optional per-block filters and a sorted-column marker let 
   through Arrow, and nothing else. There is no native DuckDB or Spark integration.
 - **Appending** rewrites the file (datasets of segment files give cheap appends; one file does not).
 - **Nested types and time zones** are not supported; they are refused by name when converting. Decimals (decimal64, up to 18 places) and 16-bit floats are supported since format revision 2.
-- Linux x86_64 and aarch64 are tested in CI; macOS and Windows are not yet working in CI.
+- Linux (x86_64, aarch64), macOS and Windows are tested in CI. On Windows a file that an open reader has mapped cannot be replaced or deleted (close readers before append, compact or convert).
+- **Not independently audited.** The checksums detect accidental damage, not tampering; see [SECURITY.md](SECURITY.md) for the trust model, `vcol.untrusted()` and signatures.
 
 ## When to pick which
 
@@ -38,6 +39,6 @@ skipped, not decoded. Optional per-block filters and a sorted-column marker let 
 |---|---|
 | Interchange with other tools and languages | Parquet |
 | Zero-copy in-memory sharing, no compression | Arrow IPC |
-| Files from untrusted sources, or that must prove they are intact | vcol |
+| Files that must prove they are intact (checksums; signatures for who made them) | vcol |
 | Smallest files with fast column reads and lookups | vcol |
 | Huge tables written once by a distributed job | Parquet |

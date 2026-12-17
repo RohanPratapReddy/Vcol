@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vcol"
 version = "0.0.0"
-description = "VCL9: a columnar file format that is small, fast to query and safe to open (every byte is checksummed, corrupt files are rejected)"
+description = "VCL9: a columnar file format that is small, fast to query and strict about what it opens (every byte is checksummed, malformed files are rejected)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -48,7 +48,9 @@ pandas = ["pandas>=2.1", "pyarrow>=15"]
 polars = ["polars", "pyarrow>=15"]
 # SQL over a Table (the Arrow PyCapsule interface)
 duckdb = ["duckdb", "pyarrow>=15"]
-all = ["pyarrow>=15", "openpyxl>=3.1", "pandas>=2.1", "polars", "duckdb"]
+# detached Ed25519 signatures: vcol keygen / sign / check-sig, vcol.sign
+sign = ["cryptography>=42"]
+all = ["pyarrow>=15", "openpyxl>=3.1", "pandas>=2.1", "polars", "duckdb", "cryptography>=42"]
 # what the test suite and the release build need
 dev = ["vcol[all]", "pyflakes", "pyyaml", "build", "wheel"]
 

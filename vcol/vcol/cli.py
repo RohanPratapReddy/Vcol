@@ -1,5 +1,7 @@
 """vcol: inspect, verify and dump VCL9 files.
 
+    vcol [--untrusted] [--limit-mb N] COMMAND ...     (for a file from an unknown source: 256 MiB cap per decoded column and no memory mapping; see vcol.safety)
+
     vcol inspect FILE [--json]
     vcol verify  FILE [--python]
     vcol dump    FILE [--columns a,b] [--where col=value ...] [--format csv|jsonl] [--limit N] [--row-id]
@@ -7,6 +9,9 @@
     vcol append  FILE SRC [--skip-unsupported] [--level N]    (adds the rows of SRC to FILE; FILE is rewritten atomically)
     vcol repair FILE [--fix] [--backup P]   (after an interrupted append: reports, and with --fix cuts the file back to its last good end; readers never repair)
     vcol advise FILE                (segments, column groups, and whether a compact is due; changes nothing)
+    vcol keygen PRIVATE PUBLIC [--password-env VAR]     (a new Ed25519 key pair; prints the public key's fingerprint)
+    vcol sign FILE --key PRIVATE [-o SIG] [--password-env VAR]     (writes FILE.sig: a signature over the whole file; see vcol.sign)
+    vcol check-sig FILE --pubkey PUBLIC [--sig SIG]      (exit status 0 only if the file is exactly what was signed with that key)
     vcol compact FILE [--level N]   (re-encodes FILE at a higher zstd level, default 19; verified, replaces FILE only if smaller)
                  (formats from the extensions: .vcol .parquet .arrow .csv .jsonl .xlsx; one side must be .vcol; needs pyarrow)
 
@@ -148,6 +153,8 @@ def dump(path, columns, where, fmt, limit, row_id, out):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vcol", description="Inspect, verify and dump VCL9 files.")
+    ap.add_argument("--untrusted", action="store_true", help="the file comes from an unknown source: 256 MiB cap per decoded column and no memory mapping")
+    ap.add_argument("--limit-mb", type=int, metavar="N", help="cap on any single decoded column, in MiB (default 4096)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("inspect")
     a.add_argument("file")
@@ -176,6 +183,19 @@ def main(argv=None):
     k = sub.add_parser("compact")
     k.add_argument("file")
     k.add_argument("--level", type=int, default=19)
+    kg = sub.add_parser("keygen")
+    kg.add_argument("private")
+    kg.add_argument("public")
+    kg.add_argument("--password-env", metavar="VAR", help="encrypt the private key with the password in this environment variable")
+    sg = sub.add_parser("sign")
+    sg.add_argument("file")
+    sg.add_argument("--key", required=True)
+    sg.add_argument("-o", "--output")
+    sg.add_argument("--password-env", metavar="VAR")
+    cs = sub.add_parser("check-sig")
+    cs.add_argument("file")
+    cs.add_argument("--pubkey", required=True)
+    cs.add_argument("--sig")
     c = sub.add_parser("convert")
     c.add_argument("src")
     c.add_argument("dst")
@@ -189,6 +209,12 @@ def main(argv=None):
     c.add_argument("--columns", help="export only these columns (from .vcol)")
     c.add_argument("--force", action="store_true", help="overwrite the destination")
     args = ap.parse_args(argv)
+    if args.untrusted or args.limit_mb:
+        from . import safety
+        if args.untrusted:
+            safety.untrusted()
+        if args.limit_mb:
+            safety.configure(limit=args.limit_mb << 20)
     try:
         if args.cmd == "inspect":
             inspect(args.file, args.json)
@@ -218,6 +244,15 @@ def main(argv=None):
         elif args.cmd == "compact":
             r = vt.compact(args.file, level=args.level)
             print(f"{args.file}: {r['bytes_before']:,} -> {r['bytes_after']:,} bytes" + ("" if r["replaced"] else " (not smaller, kept as is)"))
+        elif args.cmd in ("keygen", "sign", "check-sig"):
+            from . import sign as vsign
+            pw = (os.environ.get(args.password_env, "").encode() or None) if getattr(args, "password_env", None) else None
+            if args.cmd == "keygen":
+                print("fingerprint " + vsign.generate_keypair(args.private, args.public, pw))
+            elif args.cmd == "sign":
+                print(vsign.sign_file(args.file, args.key, args.output, pw))
+            else:
+                print("good signature, key " + vsign.verify_file(args.file, args.pubkey, args.sig))
         elif args.cmd == "convert":
             from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
