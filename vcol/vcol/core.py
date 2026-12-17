@@ -18,6 +18,19 @@ import zlib
 import numpy as np
 import zstandard as zs
 
+# Limits for files from sources you do not trust (see vcol.configure): the cap on any single decoded column, and reading a file into private memory instead of
+# mapping it. The C reader reads the same two environment variables itself.
+def _env_limit():
+    try:
+        mb = int(os.environ.get("VCOL_LIMIT_MB", ""))
+    except ValueError:
+        return 1 << 32
+    return mb << 20 if 0 < mb < (1 << 40) else 1 << 32
+
+
+LIMIT_BYTES = _env_limit()
+NO_MMAP = os.environ.get("VCOL_NO_MMAP", "") not in ("", "0")
+
 MAGIC = bytes.fromhex("56434C39")
 END_MAGIC = b"FLCVFCLV"
 FOOT = 72
@@ -483,10 +496,20 @@ class Reader:
             size = ln
         if size < 56 + 32 + FOOT:
             raise LayoutError("truncated file")
-        self._map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
-        self._base = self.mv = memoryview(self._map)
-        if self._range:
-            self.mv = self._base[off:off + ln]
+        if NO_MMAP:                      # a private copy: a file that another process truncates or rewrites cannot crash or change this reader
+            self._map = None
+            if self._range:
+                data = os.pread(self.f.fileno(), ln, off)
+            else:
+                data = self.f.read(size)
+            if len(data) != size:
+                raise LayoutError("file is shorter than it was a moment ago")
+            self._base = self.mv = memoryview(data)
+        else:
+            self._map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+            self._base = self.mv = memoryview(self._map)
+            if self._range:
+                self.mv = self._base[off:off + ln]
         self.mm = self.mv
         mm = self.mm
         foot = bytes(mm[size - FOOT:size])
@@ -761,8 +784,16 @@ class Reader:
             raise LayoutError("extension blob CRC mismatch")
         if rec["len"] == rec["raw"]:
             return b
+        if rec["raw"] > LIMIT_BYTES:
+            raise LayoutError("extension blob exceeds the size limit")
         parts, rest, left = [], b, rec["raw"]          # a table may be several zstd frames back to back (SPEC section 6)
         while rest:
+            try:
+                fsz = zs.frame_content_size(rest)      # a frame that announces more than the record holds (or nothing) is refused before it is expanded
+            except zs.ZstdError:
+                raise LayoutError("extension blob is not a zstd frame")
+            if fsz < 0 or fsz > left:
+                raise LayoutError("extension blob size mismatch")
             o = _D.decompressobj()
             part = o.decompress(rest)
             parts.append(part)
@@ -865,6 +896,8 @@ class Reader:
 
     def column(self, name):
         P = self.parts[self.idx[name]]
+        if self.nrows * P.dtype.itemsize > LIMIT_BYTES:
+            raise LayoutError("column exceeds the size limit")
         if P.pack == P_CONST:
             return np.full(self.nrows, self._all(P.d)[0], P.dtype)
         a = self._all(P.l0)

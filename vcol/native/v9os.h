@@ -309,6 +309,10 @@ static inline int64_t v9_pread(int fd, void *buf, size_t n, uint64_t off) { retu
 static inline void *v9_dlopen(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
 static inline void *v9_dlsym(void *h, const char *sym) { return dlsym(h ? h : RTLD_DEFAULT, sym); }
 #define V9_ZSTD_NAMES "libzstd.so.1", "libzstd.so", "libzstd.1.dylib", "libzstd.dylib"
+#if defined(__linux__)
+#define V9_ZSTD_SYSTEM_PATHS "/usr/lib/x86_64-linux-gnu/libzstd.so.1", "/usr/lib/aarch64-linux-gnu/libzstd.so.1", "/lib/x86_64-linux-gnu/libzstd.so.1", \
+    "/lib/aarch64-linux-gnu/libzstd.so.1", "/usr/lib64/libzstd.so.1", "/lib64/libzstd.so.1", "/usr/lib/libzstd.so.1", "/usr/local/lib/libzstd.so.1"
+#endif
 #endif
 
 #endif

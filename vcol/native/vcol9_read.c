@@ -130,12 +130,22 @@ static void zstd_init(void) {
     {
         /* libzstd.so (Linux), libzstd.dylib (macOS), libzstd.dll or zstd.dll (Windows) */
         static const char *const names[] = {V9_ZSTD_NAMES};
-        for (size_t k = 0; !Z.h && k < sizeof names / sizeof names[0]; k++) Z.h = v9_dlopen(names[k]);
+        /* VCOL_ZSTD_LIBRARY pins one library (an absolute path): nothing else is tried. Otherwise the fixed system directories come first (root-owned, so the
+         * choice does not depend on the search path), and only then the bare names, which the dynamic loader resolves through its own search path. */
+        const char *pin = getenv("VCOL_ZSTD_LIBRARY");
+        if (pin && *pin) Z.h = v9_dlopen(pin);
+        else {
+#ifdef V9_ZSTD_SYSTEM_PATHS
+            static const char *const fixed[] = {V9_ZSTD_SYSTEM_PATHS};
+            for (size_t k = 0; !Z.h && k < sizeof fixed / sizeof fixed[0]; k++) Z.h = v9_dlopen(fixed[k]);
+#endif
+            for (size_t k = 0; !Z.h && k < sizeof names / sizeof names[0]; k++) Z.h = v9_dlopen(names[k]);
+        }
         /* macOS: Homebrew (Apple silicon, Intel) and MacPorts install outside the default dlopen search path */
         static const char *const extra[] = {"/opt/homebrew/lib/libzstd.1.dylib", "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.1.dylib",
                                             "/usr/local/lib/libzstd.dylib", "/opt/local/lib/libzstd.1.dylib", "/opt/local/lib/libzstd.dylib"};
 #ifndef _WIN32
-        for (size_t k = 0; !Z.h && k < sizeof extra / sizeof extra[0]; k++) Z.h = v9_dlopen(extra[k]);
+        for (size_t k = 0; !Z.h && !(pin && *pin) && k < sizeof extra / sizeof extra[0]; k++) Z.h = v9_dlopen(extra[k]);
 #else
         (void)extra;
 #endif
@@ -160,6 +170,27 @@ static int zstd_load(char *err, size_t errlen) {
     if (!Z.h) { errf(err, errlen, "this file needs zstd but libzstd could not be loaded"); return -1; }
     return 0;
 }
+
+/* ------------------------------------------------------------------ process-wide defaults for files from untrusted sources
+ * limit: the cap on any single decoded column or result of every file opened afterwards (default 4 GiB; environment VCOL_LIMIT_MB at first use).
+ * no_mmap: open files by reading them into private memory instead of mapping them (environment VCOL_NO_MMAP=1). A mapped file that another process
+ * truncates raises SIGBUS in the reader, and one that is modified after its checksums were verified is read in its new state; a private copy has neither
+ * problem, at the price of memory equal to the file. */
+static uint64_t g_limit = 1ull << 32;
+static int g_no_mmap;
+static pthread_once_t env_once = PTHREAD_ONCE_INIT;
+static void env_init(void) {
+    const char *e = getenv("VCOL_LIMIT_MB");
+    if (e && *e) { char *end; unsigned long long mb = strtoull(e, &end, 10); if (*end == 0 && mb > 0 && mb < (1ull << 40)) __atomic_store_n(&g_limit, mb << 20, __ATOMIC_RELAXED); }
+    e = getenv("VCOL_NO_MMAP");
+    if (e && *e && *e != '0') __atomic_store_n(&g_no_mmap, 1, __ATOMIC_RELAXED);
+}
+static uint64_t default_limit(void) { pthread_once(&env_once, env_init); return __atomic_load_n(&g_limit, __ATOMIC_RELAXED); }
+static int default_no_mmap(void) { pthread_once(&env_once, env_init); return __atomic_load_n(&g_no_mmap, __ATOMIC_RELAXED); }
+void v9_set_default_limit(uint64_t max_column_bytes) { pthread_once(&env_once, env_init); __atomic_store_n(&g_limit, max_column_bytes ? max_column_bytes : 1ull << 32, __ATOMIC_RELAXED); }
+uint64_t v9_get_default_limit(void) { return default_limit(); }
+void v9_set_no_mmap(int on) { pthread_once(&env_once, env_init); __atomic_store_n(&g_no_mmap, on != 0, __ATOMIC_RELAXED); }
+int v9_get_no_mmap(void) { return default_no_mmap(); }
 
 /* ------------------------------------------------------------------ model */
 typedef struct { uint8_t *scratch; uint8_t *tmp; } Ctx;      /* per-thread buffers: BLOCK + 64 bytes each */
@@ -205,7 +236,8 @@ typedef struct {
 struct XForm { const uint8_t *name, *src; uint32_t name_len, src_len, src_col; uint8_t op; int64_t param; };
 struct V9File {
     const uint8_t *buf; uint64_t len; int flags;
-    void *map; uint64_t map_len;
+    void *map; uint64_t map_len;      /* mapped file (v9_open_path / v9_open_range) ... */
+    void *heap;                        /* ... or a private copy of it (no-mmap mode) */
     uint64_t ncols, nrows, hlen, dend, moff, mlen;
     Col *cols; uint32_t nc;
     struct XForm *xf; uint32_t nxf;     /* virtual columns (transform table, revision 2) */
@@ -312,6 +344,7 @@ void v9_close(V9File *f) {
     pthread_mutex_destroy(&f->tmu);
     free(f->cols); free(f->ctx.scratch); free(f->ctx.tmp); free(f->ospan); free(f->xf);
     if (f->map) v9_munmap(f->map, f->map_len);
+    free(f->heap);
     free(f);
 }
 
@@ -440,6 +473,7 @@ int64_t v9z_compress_mt(void *dst, size_t cap, const void *src, size_t n, int le
 void v9_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { sha256(p, n, out); }
 int v9_have_zstd(void) { return zstd_load(NULL, 0) == 0; }
 void v9_set_limit(V9File *f, uint64_t max_column_bytes) { f->max_bytes = max_column_bytes; }
+
 
 static int valid_utf8(const uint8_t *s, uint64_t n) {
     uint64_t i = 0;
@@ -755,7 +789,7 @@ V9File *v9_open_buf(const uint8_t *buf, uint64_t len, int flags, char *err, size
     V9File *f = (V9File *)calloc(1, sizeof *f);
     if (f) pthread_mutex_init(&f->tmu, NULL);
     if (!f) { errf(err, errlen, "out of memory"); return NULL; }
-    f->buf = buf; f->len = len; f->flags = flags; f->max_bytes = 1ull << 32;
+    f->buf = buf; f->len = len; f->flags = flags; f->max_bytes = default_limit();
     if (len < 56 + 32 + FOOT) FAIL("truncated file");
     const uint8_t *ft = buf + len - FOOT;
     if (memcmp(ft + 64, "FLCVFCLV", 8) != 0 || memcmp(ft, "VCLF", 4) != 0) FAIL("bad footer");
@@ -2176,11 +2210,35 @@ fail:
 }
 
 /* ------------------------------------------------------------------ open from a path */
+/* bytes [off, off + len) of an open file into a new heap block (no-mmap mode) */
+static uint8_t *read_copy(int fd, uint64_t off, uint64_t len, char *err, size_t errlen) {
+    if (len > (uint64_t)SIZE_MAX - 64) { errf(err, errlen, "file too large for this platform"); return NULL; }
+    uint8_t *b = (uint8_t *)malloc((size_t)len + 1);
+    if (!b) { errf(err, errlen, "out of memory reading %llu bytes", (unsigned long long)len); return NULL; }
+    uint64_t got = 0;
+    while (got < len) {
+        size_t want = (size_t)(len - got > (1u << 30) ? (1u << 30) : len - got);
+        int64_t r = v9_pread(fd, b + got, want, off + got);
+        if (r <= 0) { errf(err, errlen, r < 0 ? "read failed: %s" : "file is shorter than it was a moment ago%s", r < 0 ? strerror(errno) : ""); free(b); return NULL; }
+        got += (uint64_t)r;
+    }
+    return b;
+}
+
 V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
     int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     V9Stat st;
     if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
+    if (default_no_mmap()) {
+        uint8_t *b = read_copy(fd, 0, (uint64_t)st.st_size, err, errlen);
+        close(fd);
+        if (!b) return NULL;
+        V9File *f = v9_open_buf(b, (uint64_t)st.st_size, flags, err, errlen);
+        if (!f) { free(b); return NULL; }
+        f->heap = b;
+        return f;
+    }
     void *m = v9_mmap_ro(fd, 0, (size_t)st.st_size);
     close(fd);
     if (!m) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
@@ -2197,6 +2255,15 @@ V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, c
     V9Stat st;
     if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {
         close(fd); errf(err, errlen, "bad file range"); return NULL;
+    }
+    if (default_no_mmap()) {
+        uint8_t *b = read_copy(fd, off, len, err, errlen);
+        close(fd);
+        if (!b) return NULL;
+        V9File *f = v9_open_buf(b, len, flags, err, errlen);
+        if (!f) { free(b); return NULL; }
+        f->heap = b;
+        return f;
     }
     long pg = v9_pagesize();
     uint64_t base = off - off % (uint64_t)(pg > 0 ? pg : 4096), delta = off - base;

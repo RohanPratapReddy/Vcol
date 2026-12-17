@@ -96,6 +96,13 @@ void v9_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]);
 int v9_have_zstd(void);
 /* Caps the size of any single decoded column and of a full-table result (default 4 GiB). */
 void v9_set_limit(V9File *f, uint64_t max_column_bytes);
+/* Process-wide defaults for files opened afterwards (also VCOL_LIMIT_MB and VCOL_NO_MMAP=1 in the environment, read at first use).
+ * Limit: the cap on any single decoded column or full-table result; 0 restores 4 GiB. No-mmap: read each file into private memory instead of mapping it, so that
+ * a file truncated or rewritten by another process cannot crash or change a reader (needs memory equal to the file). Use both for files you do not trust. */
+void v9_set_default_limit(uint64_t max_column_bytes);
+uint64_t v9_get_default_limit(void);
+void v9_set_no_mmap(int on);
+int v9_get_no_mmap(void);
 
 /* Warm-up of one open file: with verify, every block's CRC is checked once (and remembered, so later reads skip it) and the mapping is prefaulted; the
  * dictionaries of dictionary columns and the string tables of text columns are decoded and cached. 0 or -1 + err. */
