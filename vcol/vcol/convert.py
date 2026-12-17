@@ -21,6 +21,7 @@ import numpy as np
 
 from . import stream as vs
 from . import table as vt
+from ._files import temp_path
 
 BATCH = 1 << 18
 FORMATS = {".vcol": "vcol", ".parquet": "parquet", ".pq": "parquet", ".arrow": "arrow", ".feather": "arrow", ".ipc": "arrow",
@@ -247,8 +248,34 @@ class _exact_floats:
         self.w.safe_string = self.old
 
 
-def _to_xlsx(t, names, tmp):
-    """Writes a vcol table to an .xlsx file, refusing whatever Excel cannot hold exactly."""
+FORMULA_START = ("=", "+", "-", "@", "\t", "\r")      # a spreadsheet program evaluates a cell that begins with one of these (OWASP: CSV injection)
+
+
+def _escape_cell(s):
+    return "'" + s if s[:1] in FORMULA_START and s else s
+
+
+def _escape_arrow(arr, pa):
+    """String array with a leading apostrophe on every value that a spreadsheet would read as a formula."""
+    import pyarrow.compute as pc
+    if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+        return arr
+    risky = pc.fill_null(pc.match_substring_regex(arr, r"^[=+\-@\t\r]"), False)
+    return pc.if_else(risky, pc.binary_join_element_wise(pa.scalar("'", arr.type), arr, pa.scalar("", arr.type)), arr)
+
+
+def _xlsx_cell(ws, x, escape):
+    """A string that would be read as a formula is stored as a text cell, whatever it begins with."""
+    if escape and isinstance(x, str) and x[:1] in FORMULA_START and x:
+        from openpyxl.cell import WriteOnlyCell
+        c = WriteOnlyCell(ws, value=x)
+        c.data_type = "s"
+        return c
+    return x
+
+
+def _to_xlsx(t, names, tmp, escape=False):
+    """Writes a vcol table to an .xlsx file, refusing whatever Excel cannot hold exactly. With escape, text that Excel would evaluate as a formula is stored as text."""
     ox = _openpyxl()
     if len(names) > XLSX_MAX_COLS:
         raise ConvertError(f"Excel holds at most {XLSX_MAX_COLS} columns")
@@ -257,7 +284,7 @@ def _to_xlsx(t, names, tmp):
     with _exact_floats():                                        # rows are serialised as they are appended
         wb = ox.Workbook(write_only=True)
         ws = wb.create_sheet("data")
-        ws.append(list(names))
+        ws.append([_xlsx_cell(ws, n, escape) for n in names])
         for lo in range(0, t.nrows, BATCH // 4):
             ids = np.arange(lo, min(t.nrows, lo + BATCH // 4), dtype=np.int64)
             cols = []
@@ -282,7 +309,7 @@ def _to_xlsx(t, names, tmp):
                 else:
                     cols.append([None if mm else x for x, mm in zip(d.tolist(), m.tolist())])
             for row in zip(*cols):
-                ws.append(list(row))
+                ws.append([_xlsx_cell(ws, x, escape) for x in row] if escape else list(row))
         wb.save(tmp)
 
 
@@ -320,7 +347,7 @@ def to_vcol(src, dst, fmt=None, skip_unsupported=False, level=None, profile="def
                     continue
                 seen["rows"] += b.num_rows
                 yield {n: _column(b.column(n), pa) for n in keep}
-    tmp = f"{dst}.tmp{os.getpid()}"
+    tmp = temp_path(dst, "tmp")
     small = profile == "small"
     kw = {} if level is None or small else {"final_level": level}
     try:
@@ -362,22 +389,28 @@ def _json_value(v):
     return v
 
 
-def _vcol_batches(t, pa, names):
+def _vcol_batches(t, pa, names, escape=False):
     n = t.nrows
+    out_names = [_escape_cell(c) for c in names] if escape else names
     for lo in range(0, n, BATCH):
         ids = np.arange(lo, min(n, lo + BATCH), dtype=np.int64)
-        yield pa.record_batch([_arrow_array(t.take(c, ids), pa) for c in names], names=names)
+        arrays = [_arrow_array(t.take(c, ids), pa) for c in names]
+        yield pa.record_batch([_escape_arrow(a, pa) for a in arrays] if escape else arrays, names=out_names)
 
 
-def from_vcol(src, dst, fmt=None, columns=None, force=False, compression="zstd"):
-    """Converts a .vcol file into Parquet / Arrow IPC / CSV / JSONL / Excel. Returns {rows, columns}."""
+def from_vcol(src, dst, fmt=None, columns=None, force=False, compression="zstd", escape_formulas=False):
+    """Converts a .vcol file into Parquet / Arrow IPC / CSV / JSONL / Excel. Returns {rows, columns}.
+
+    escape_formulas: for CSV and Excel output that will be opened in a spreadsheet program. Text (and column names) beginning with = + - @ tab or carriage return
+    would be evaluated there as a formula (data theft, links): with this flag CSV cells get a leading apostrophe and Excel cells are stored as text. It is off by
+    default because it changes the data: a CSV written with it no longer reads back to the same strings."""
     fmt = format_of(dst, fmt)
     pa = _arrow() if fmt != "xlsx" else None
     if fmt == "vcol":
         raise ConvertError("the output is already a .vcol file")
     if os.path.exists(dst) and not force:
         raise ConvertError(f"{dst} exists (use force to overwrite)")
-    tmp = f"{dst}.tmp{os.getpid()}"
+    tmp = temp_path(dst, "tmp")
     try:
         with vt.Table(src) as t:
             names = columns or t.names
@@ -387,10 +420,10 @@ def from_vcol(src, dst, fmt=None, columns=None, force=False, compression="zstd")
             if fmt == "xlsx":
                 if t.nrows == 0:
                     raise ConvertError("the file has no rows")
-                _to_xlsx(t, names, tmp)
+                _to_xlsx(t, names, tmp, escape_formulas)
                 os.replace(tmp, dst)
                 return {"rows": t.nrows, "columns": len(names)}
-            it = _vcol_batches(t, pa, names)
+            it = _vcol_batches(t, pa, names, escape_formulas and fmt == "csv")
             first = next(it, None)
             if first is None:
                 raise ConvertError("the file has no rows")
@@ -455,5 +488,5 @@ def convert(src, dst, **kw):
     if df == "vcol":
         return to_vcol(src, dst, fmt=sf, **{k: v for k, v in kw.items() if k in ("skip_unsupported", "level", "profile", "threads", "force", "raw_text", "cluster_by")})
     if sf == "vcol":
-        return from_vcol(src, dst, fmt=df, **{k: v for k, v in kw.items() if k in ("columns", "force", "compression")})
+        return from_vcol(src, dst, fmt=df, **{k: v for k, v in kw.items() if k in ("columns", "force", "compression", "escape_formulas")})
     raise ConvertError("one side must be a .vcol file")

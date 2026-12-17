@@ -208,6 +208,7 @@ def main(argv=None):
     c.add_argument("--raw-text", action="store_true", help="store string tables uncompressed (bigger file, faster text reads)")
     c.add_argument("--columns", help="export only these columns (from .vcol)")
     c.add_argument("--force", action="store_true", help="overwrite the destination")
+    c.add_argument("--escape-formulas", action="store_true", help="CSV / Excel output: neutralise text that a spreadsheet would evaluate as a formula (starts with = + - @); changes the data")
     args = ap.parse_args(argv)
     if args.untrusted or args.limit_mb:
         from . import safety
@@ -256,7 +257,7 @@ def main(argv=None):
         elif args.cmd == "convert":
             from . import convert as vcol_convert
             kw = dict(from_format=args.from_format, to_format=args.to_format, skip_unsupported=args.skip_unsupported, level=args.level,
-                      profile=args.profile, force=args.force, raw_text=args.raw_text, cluster_by=args.cluster_by, columns=args.columns.split(",") if args.columns else None)
+                      profile=args.profile, force=args.force, raw_text=args.raw_text, cluster_by=args.cluster_by, columns=args.columns.split(",") if args.columns else None, escape_formulas=args.escape_formulas)
             r = vcol_convert.convert(args.src, args.dst, **kw)
             print(f"{args.src} -> {args.dst}: {r['rows']:,} rows, {r['columns']} columns" + (f", skipped {', '.join(r['skipped'])}" if r.get("skipped") else ""))
             if r.get("compaction"):

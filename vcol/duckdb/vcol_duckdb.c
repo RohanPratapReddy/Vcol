@@ -355,9 +355,11 @@ static void bind_fn(duckdb_bind_info info) {
 static void init_fn(duckdb_init_info info) {
     Bind *b = duckdb_init_get_bind_data(info);
     Global *g = calloc(1, sizeof *g);
+    if (!g) { duckdb_init_set_error(info, "read_vcol: out of memory"); return; }
     idx_t np = duckdb_init_get_column_count(info);
     g->nproj = (uint32_t)np;
     g->proj = malloc((np ? np : 1) * sizeof *g->proj);
+    if (!g->proj) { free(g); duckdb_init_set_error(info, "read_vcol: out of memory"); return; }
     for (idx_t i = 0; i < np; i++) g->proj[i] = duckdb_init_get_column_index(info, i);
     g->total = b->filtered ? b->nsel : b->nrows;
     atomic_init(&g->next, 0);
@@ -391,17 +393,22 @@ static void local_init_fn(duckdb_init_info info) {
     Bind *b = duckdb_init_get_bind_data(info);
     char err[300] = {0};
     LocalX *x = calloc(1, sizeof *x);
+    if (!x) { duckdb_init_set_error(info, "read_vcol: out of memory"); return; }
     idx_t np = duckdb_init_get_column_count(info);
     x->n = (uint32_t)np;
     x->l.f = v9_open_path(b->path, 0, err, sizeof err);
     if (!x->l.f) { duckdb_init_set_error(info, err); local_destroy(x); return; }
     x->vals = calloc(np ? np : 1, sizeof *x->vals);
-    for (idx_t i = 0; i < np; i++) {
+    int oom = x->vals == NULL;
+    for (idx_t i = 0; i < np && !oom; i++) {
         const Col *c = &b->c[duckdb_init_get_column_index(info, i)];
         x->vals[i] = malloc((size_t)TASK * (size_t)(c->isz > 0 ? c->isz : 8));
+        oom |= x->vals[i] == NULL;
     }
     x->l.rowbuf = b->filtered ? NULL : malloc((size_t)TASK * 8);
     x->l.valid = malloc(TASK);
+    oom |= (!b->filtered && x->l.rowbuf == NULL) || x->l.valid == NULL;
+    if (oom) { duckdb_init_set_error(info, "read_vcol: out of memory"); local_destroy(x); return; }
     duckdb_init_set_init_data(info, x, local_destroy);
 }
 

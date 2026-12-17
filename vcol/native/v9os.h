@@ -210,6 +210,12 @@ static inline long v9_pagesize(void) {                                       /* 
     return (long)si.dwAllocationGranularity;
 }
 BOOLEAN NTAPI SystemFunction036(PVOID, ULONG);                                /* RtlGenRandom (advapi32) */
+static inline int v9_random64(uint64_t *out) {            /* 0 on success: bytes from the system's secure random source */
+    uint64_t r = 0;
+    if (!SystemFunction036(&r, (ULONG)sizeof r)) return -1;
+    *out = r;
+    return 0;
+}
 static inline uint64_t v9_random_seed(void) {
     uint64_t r = 0;
     if (!SystemFunction036(&r, (ULONG)sizeof r)) {
@@ -262,6 +268,11 @@ static inline void *v9_dlsym(void *h, const char *sym) { return h ? (void *)GetP
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -290,13 +301,24 @@ static inline void v9_sleep_ms(double ms) {
     nanosleep(&t, NULL);
 }
 static inline void v9_yield(void) { sched_yield(); }
+static inline int v9_random64(uint64_t *out) {            /* 0 on success: bytes from the system's secure random source (getrandom, getentropy, then /dev/urandom) */
+    uint64_t r = 0;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &r, sizeof r, 0) == (long)sizeof r) { *out = r; return 0; }
+#elif defined(__APPLE__)
+    if (getentropy(&r, sizeof r) == 0) { *out = r; return 0; }
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, &r, sizeof r);
+    close(fd);
+    if (n != (ssize_t)sizeof r) return -1;
+    *out = r;
+    return 0;
+}
 static inline uint64_t v9_random_seed(void) {
     uint64_t seed = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        if (read(fd, &seed, sizeof seed) != (ssize_t)sizeof seed) seed = 0;
-        close(fd);
-    }
+    if (v9_random64(&seed) != 0) seed = 0;
     return seed;
 }
 static inline void *v9_mmap_ro(int fd, uint64_t off, size_t len) {
@@ -314,5 +336,23 @@ static inline void *v9_dlsym(void *h, const char *sym) { return dlsym(h ? h : RT
     "/lib/aarch64-linux-gnu/libzstd.so.1", "/usr/lib64/libzstd.so.1", "/lib64/libzstd.so.1", "/usr/lib/libzstd.so.1", "/usr/local/lib/libzstd.so.1"
 #endif
 #endif
+
+
+/* ---- scratch files next to an output: unpredictable names, created exclusively ---------------------------------------------------------------- */
+/* 16 hex digits from the secure random source. If that source is unavailable the digits come from the clock and the process id: such a name can be guessed,
+ * so the files made with it are still created with v9_fopen_excl, which fails (rather than follows a planted link or reuses a planted file). */
+static inline void v9_token(char out[17]) {
+    uint64_t r = 0;
+    if (v9_random64(&r) != 0) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); r = ((uint64_t)t.tv_nsec << 20) ^ ((uint64_t)t.tv_sec * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)v9_getpid() << 40); }
+    snprintf(out, 17, "%016llx", (unsigned long long)r);
+}
+/* A new empty file opened "w+b": created with O_EXCL (a file or a symbolic link already at the name makes it fail, nothing is followed), mode 0600. */
+static inline FILE *v9_fopen_excl(const char *path) {
+    int fd = v9_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "w+b");
+    if (!f) { close(fd); unlink(path); }
+    return f;
+}
 
 #endif

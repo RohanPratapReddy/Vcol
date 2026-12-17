@@ -56,6 +56,25 @@ def _ext_file():
     return None
 
 
+def _safe_to_build():
+    """The automatic rebuild runs `make` and the C compiler on the sources next to the package. Whoever can write those files or that directory decides what is
+    compiled and run, so it only happens when the source tree belongs to the current user (or to root) and neither group nor others can write to it.
+    VCOL_NO_AUTOBUILD=1 turns it off. Returns None when it is safe, else the reason."""
+    if os.environ.get("VCOL_NO_AUTOBUILD", "") not in ("", "0"):
+        return "VCOL_NO_AUTOBUILD is set"
+    if os.name != "posix":
+        return None
+    me = os.getuid()
+    for d in (ROOT, os.path.join(ROOT, "native"), HERE):
+        try:
+            st = os.stat(d)
+        except OSError as e:
+            return "cannot inspect %s: %s" % (d, e)
+        if st.st_uid not in (me, 0) or st.st_mode & 0o022:
+            return "%s is not owned by you or root, or is writable by group or others" % d
+    return None
+
+
 def ext():
     """The C extension module (vcol._vcolc): the writer, the engine reader and the whole Python-object boundary. In a source checkout it is (re)built with make."""
     global _ext
@@ -66,6 +85,9 @@ def ext():
     if all(os.path.exists(x) for x in srcs) and (path is None or os.path.getmtime(path) < max(os.path.getmtime(x) for x in srcs)):       # source checkout: (re)build
         if shutil.which("make") is None or shutil.which("gcc") is None:
             raise Unavailable("the C extension is missing and no C compiler is available")
+        why = _safe_to_build()
+        if why:
+            raise Unavailable("not building the C extension automatically: " + why + " (build it yourself with `make ext`)")
         r = subprocess.run(["make", "-C", ROOT, "ext", "PY=" + sys.executable], capture_output=True)
         if r.returncode != 0:
             raise Unavailable("could not build the C extension: " + r.stderr.decode()[-300:])

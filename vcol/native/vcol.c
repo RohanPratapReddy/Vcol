@@ -502,7 +502,14 @@ int vcol_write_mem(vcol_table *t, const vcol_options *opts, void **buf, uint64_t
     char tdir[MAX_PATH];
     DWORD tn = GetTempPathA((DWORD)sizeof tdir, tdir);
     if (!tn || tn >= sizeof tdir) return errf(err, errlen, "cannot find the temporary directory");
-    snprintf(path, sizeof path, "%svcol-%08x%08x.tmp", tdir, (unsigned)v9_getpid(), (unsigned)(v9_random_seed() >> 16));
+    char tok[17];
+    v9_token(tok);
+    snprintf(path, sizeof path, "%svcol-%s.tmp", tdir, tok);
+    {   /* created exclusively first, under a name with 64 random bits (the writer then rewrites it) */
+        FILE *pre = v9_fopen_excl(path);
+        if (!pre) return errf(err, errlen, "cannot create a temporary file: %s", strerror(errno));
+        fclose(pre);
+    }
     uint64_t sz = 0;
     int rc = v9t_write(path, t->c, t->n, t->nrows, &o, &sz, err, errlen);
     if (rc) { unlink(path); return -1; }

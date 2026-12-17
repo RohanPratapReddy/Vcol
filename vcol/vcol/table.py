@@ -18,6 +18,7 @@ import numpy as np
 
 from . import core, hist
 from .core import LayoutError
+from ._files import temp_path
 
 K_PLAIN, K_TEXT, K_DATETIME, K_SCALED, K_BOOL, K_PERM = 0, 1, 2, 3, 4, 5
 UNITS = ["Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"]
@@ -397,7 +398,7 @@ def append_stream(path, new_source, level=None, profile="default", allow=("bss",
     The file is rewritten (the header holds every column's block table, so rows cannot be added in place): the old rows are decoded in batches
     and written together with the new ones to a temporary file that replaces `path` only when complete. A clustered file (cluster_by) is
     rewritten with the same key, with the whole table held in memory (older files that do not record their key are refused). Returns {rows_before, rows_added, rows}."""
-    tmp = f"{path}.append{os.getpid()}"
+    tmp = temp_path(path, "append")
     before, added = _rewrite(path, new_source, tmp, level, profile, allow, final_level, threads, raw_text)
     os.replace(tmp, path)
     return {"rows_before": before, "rows_added": added, "rows": before + added}
@@ -408,7 +409,7 @@ def compact(path, level=19, profile="default", allow=("bss", "delta", "bits"), t
     write fast now, compact later. The new file is written next to the old one, fully verified, and replaces it only if it is smaller;
     otherwise the old file is kept. Same rows, same values; a clustered file keeps its key (the whole table is held in memory while it is rewritten). Returns {bytes_before, bytes_after, replaced}.
     On Windows the replace fails while another process has the file open."""
-    tmp = f"{path}.compact{os.getpid()}"
+    tmp = temp_path(path, "compact")
     before = os.path.getsize(path)
     from . import container
     was_container = container.is_container(path)

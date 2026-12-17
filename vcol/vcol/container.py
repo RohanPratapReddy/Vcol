@@ -15,6 +15,7 @@ import numpy as np
 
 from . import core
 from .core import LayoutError
+from ._files import temp_path
 
 TRAILER = 72
 T_MAGIC, T_END = b"VCLT", b"TRLCVCLV"
@@ -270,7 +271,7 @@ def append_chunk(path, columns, **write_kw):
         tmps, new = [], []
         try:
             for g, ns, tr, mg in groups:
-                tmp = f"{path}.chunk{os.getpid()}.{g}"
+                tmp = temp_path(path, f"chunk{g}-")
                 tmps.append(tmp)
                 vt.write_table({k: chunk[k] for k in ns}, tmp, virtual=tr or None, merge=mg or None, **write_kw)
                 new.append((tmp, st["rows"], nrows, g))
@@ -297,7 +298,7 @@ def add_columns(path, columns, virtual=None, **write_kw):
         clash = sorted(set(cols) & have) or sorted(set(virtual or ()) & have)
         if clash:
             raise LayoutError(f"column names already in the file: {clash}")
-        tmp = f"{path}.group{os.getpid()}"
+        tmp = temp_path(path, "group")
         try:
             vt.write_table(cols, tmp, virtual=virtual, **write_kw)
             g = st["ngroups"]
@@ -510,7 +511,7 @@ def advise(path, add=None, max_segments=16, max_groups=8, small=0.02):
         cols = {k: (np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v) for k, v in add.items()}
         if {len(v) for v in cols.values()} != {st["rows"]}:
             raise LayoutError(f"the new columns must have {st['rows']} rows")
-        tmp = f"{path}.advise{os.getpid()}"
+        tmp = temp_path(path, "advise")
         try:
             vt.write_table(cols, tmp)
             new_bytes = os.path.getsize(tmp)

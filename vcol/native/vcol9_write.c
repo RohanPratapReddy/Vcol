@@ -1996,8 +1996,10 @@ static void phys_task(void *vctx, size_t ci, Worker *w) {
     uint64_t bytes = x->n * (uint64_t)ISZ[l->pdt];
     if (bytes < lim) return;
     char path[1300];
-    snprintf(path, sizeof path, "%s.phys%d.%zu", x->path, v9_getpid(), ci);
-    FILE *f = fopen(path, "w+b");
+    char tok[17];
+    v9_token(tok);
+    snprintf(path, sizeof path, "%s.phys%s.%zu", x->path, tok, ci);
+    FILE *f = v9_fopen_excl(path);
     if (!f) { lc_fail(l, "cannot create a spill file next to the output"); return; }
     l->mpath = strdup(path);
     if (fwrite(l->data, 1, bytes, f) != bytes || fflush(f)) { fclose(f); lc_fail(l, "spill write failed (disk full?)"); return; }
@@ -2126,6 +2128,7 @@ typedef struct {
 
 struct V9Spill {
     char *path; V9TOpts opt; uint32_t ncols, cap; SCol *c; uint64_t nrows;
+    char tok[17];            /* random part of the spill file names (they are also created exclusively) */
 };
 
 static void scol_close(SCol *s, int remove_files) {
@@ -2143,6 +2146,7 @@ V9Spill *v9s_open(const char *path, const V9TOpts *opt) {
     if (!s) return NULL;
     s->path = strdup(path);
     s->opt = *opt;
+    v9_token(s->tok);
     if (!s->path) { free(s); return NULL; }
     return s;
 }
@@ -2160,11 +2164,11 @@ static int spill_open(V9Spill *s, SCol *c, uint32_t idx, const V9TCol *in, char 
     c->kind = (in->kind == V9T_TEXT_UCS4) ? V9T_TEXT_ARROW : in->kind;
     c->dtype = in->dtype; c->unit = in->unit; c->scale1 = in->scale1;
     int text = c->kind == V9T_TEXT_ARROW;
-    snprintf(c->pd, sizeof c->pd, "%s.spill%d.%u.d", s->path, v9_getpid(), idx);
-    snprintf(c->pv, sizeof c->pv, "%s.spill%d.%u.v", s->path, v9_getpid(), idx);
-    snprintf(c->po, sizeof c->po, "%s.spill%d.%u.o", s->path, v9_getpid(), idx);
-    snprintf(c->pt, sizeof c->pt, "%s.spill%d.%u.t", s->path, v9_getpid(), idx);
-    if (!text) c->fd = fopen(c->pd, "w+b"); else { c->fo = fopen(c->po, "w+b"); c->ft = fopen(c->pt, "w+b"); }
+    snprintf(c->pd, sizeof c->pd, "%s.spill%s.%u.d", s->path, s->tok, idx);
+    snprintf(c->pv, sizeof c->pv, "%s.spill%s.%u.v", s->path, s->tok, idx);
+    snprintf(c->po, sizeof c->po, "%s.spill%s.%u.o", s->path, s->tok, idx);
+    snprintf(c->pt, sizeof c->pt, "%s.spill%s.%u.t", s->path, s->tok, idx);
+    if (!text) c->fd = v9_fopen_excl(c->pd); else { c->fo = v9_fopen_excl(c->po); c->ft = v9_fopen_excl(c->pt); }
     if ((!text && !c->fd) || (text && (!c->fo || !c->ft))) return werr(err, errlen, "cannot create a spill file next to %s", s->path);
     return 0;
 }
@@ -2173,7 +2177,7 @@ static int put_valid(SCol *c, const V9TCol *in, uint64_t n, uint64_t before, cha
     if (in->kind == V9T_DATETIME) return 0;                     /* NaT is the null */
     if (!in->valid && !in->valid_bits && !c->has_valid) return 0;
     if (!c->fv) {
-        c->fv = fopen(c->pv, "w+b");
+        c->fv = v9_fopen_excl(c->pv);
         if (!c->fv) return werr(err, errlen, "cannot create a spill file");
     }
     uint8_t buf[1 << 16];

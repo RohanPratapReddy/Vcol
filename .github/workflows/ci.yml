@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read          # least privilege: jobs that need more (the publish jobs: id-token) say so themselves
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"     # run the JavaScript actions on Node.js 24 (they default to 20)
 
@@ -40,7 +43,7 @@ jobs:
           git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
           git checkout -q FETCH_HEAD
           git log --oneline -1
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
@@ -130,7 +133,7 @@ jobs:
           git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
           git checkout -q FETCH_HEAD
           git log --oneline -1
-      - uses: pypa/cibuildwheel@v2.23
+      - uses: pypa/cibuildwheel@e5486e0b831d3a4954f271c2a053fbbc0e227d6a  # v2.23
         with:
           package-dir: vcol
           output-dir: wheelhouse
@@ -153,7 +156,7 @@ jobs:
           CIBW_ENVIRONMENT_WINDOWS: 'PATH="C:\\msys64\\ucrt64\\bin;$PATH" VCOL_REQUIRE_C=1'
           CIBW_TEST_REQUIRES: "pyarrow openpyxl"
           CIBW_TEST_COMMAND: "python -c \"import os; os.environ['VCOL_ZSTD_LIBRARY'] = '/nonexistent'; import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl

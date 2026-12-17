@@ -343,6 +343,17 @@ static char *slurp(const char *path, size_t *len) {
     return b;
 }
 
+/* A segment name is "seg-" and letters, digits, '.', '_' and '-' only: no separator of either kind ('/' and '\\'), no drive or stream marker (':'), no ".." part. */
+static int seg_name_ok(const char *f) {
+    size_t n = strlen(f);
+    if (n < 5 || n > 63 || strncmp(f, "seg-", 4) != 0 || strstr(f, "..")) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = f[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
 static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, size_t errlen) {
     char path[1200];
     manifest_path(dir, v, path, sizeof path);
@@ -362,7 +373,7 @@ static int manifest_read(const char *dir, uint64_t v, Manifest *m, char *err, si
             char f[64];
             unsigned long long r, b, o = 0, l = 0;
             int nf = sscanf(line + 4, "%63s %llu %llu %llu %llu", f, &r, &b, &o, &l);
-            if ((nf != 3 && nf != 5) || strncmp(f, "seg-", 4) != 0 || strchr(f, '/') || (nf == 5 && (l == 0 || o % 8))) { ok = 0; break; }
+            if ((nf != 3 && nf != 5) || !seg_name_ok(f) || (nf == 5 && (l == 0 || o % 8))) { ok = 0; break; }
             if (m->nseg == cap) {
                 cap = cap ? cap * 2 : 16;
                 SegInfo *n = realloc(m->segs, cap * sizeof *n);
@@ -389,7 +400,7 @@ static int manifest_cas(const char *dir, const Manifest *m, char *err, size_t er
     char tmp[1200], fin[1200];
     snprintf(tmp, sizeof tmp, "%s/.manifest-%016llx.tmp", dir, (unsigned long long)rand64());
     manifest_path(dir, m->version, fin, sizeof fin);
-    FILE *f = fopen(tmp, "wb");
+    FILE *f = v9_fopen_excl(tmp);
     if (!f) return seterr(-1, err, errlen, "cannot write %s: %s", tmp, strerror(errno));
     fprintf(f, "VCOLDS 1\nversion %llu\nschema %s\n", (unsigned long long)m->version, m->schema);
     for (uint32_t i = 0; i < m->nseg; i++) {
@@ -669,6 +680,9 @@ static int find_victim(int start) {
     }
 }
 
+/* A lock file holds "<pid>:<txn>:<token>". It is stale when its process is gone. A holder that is alive is never evicted for being slow (a long compaction
+ * may hold a lock for hours); only when the pid cannot be used, because the file names none or another host's process table is not ours, does age decide:
+ * 10 minutes without a readable pid, a day with one. */
 static int lockfile_stale(const char *path) {
     char buf[160] = {0};
     int fd = v9_open(path, O_RDONLY | O_BINARY);
@@ -677,9 +691,10 @@ static int lockfile_stale(const char *path) {
     V9Stat st;
     int have = v9_fstat(fd, &st) == 0;
     close(fd);
-    if (n > 0) {
-        long pid = strtol(buf, NULL, 10);
-        if (pid > 0 && pid != (long)v9_getpid() && v9_pid_gone(pid)) return 1;
+    long pid = n > 0 ? strtol(buf, NULL, 10) : 0;
+    if (pid > 0) {
+        if (pid != (long)v9_getpid() && v9_pid_gone(pid)) return 1;
+        return have && time(NULL) - st.st_mtime > 24 * 3600;
     }
     return have && time(NULL) - st.st_mtime > 600;
 }

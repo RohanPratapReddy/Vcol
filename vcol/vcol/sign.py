@@ -21,6 +21,8 @@ import hashlib
 import os
 import struct
 
+from ._files import temp_path
+
 ALGORITHM = "ed25519"
 PREFIX = b"vcol-sig-v1\0"
 MAX_SIG_FILE = 4096
@@ -146,8 +148,8 @@ def sign_file(path, private_key, sig_path=None, password=None):
     digest, size = _hash_file(path)
     out = _render(size, digest, fingerprint(private_key.public_key()), private_key.sign(_message(digest, size)))
     sig_path = os.fspath(sig_path) if sig_path else os.fspath(path) + ".sig"
-    tmp = sig_path + ".tmp"
-    with open(tmp, "wb") as f:
+    tmp = temp_path(sig_path, "tmp")
+    with open(tmp, "xb") as f:                                   # "x": created exclusively, an existing file or link at the name is an error
         f.write(out)
     os.replace(tmp, sig_path)
     return sig_path
