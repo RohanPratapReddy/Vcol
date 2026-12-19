@@ -5,3 +5,4 @@ fuzz/fuzz_vcol9
 fuzz/replay9
 fuzz/fuzz_writer
 fuzz/fuzz_engine
+fuzz/fuzz_vcol9v4

@@ -418,6 +418,9 @@ static int zdec_table(uint8_t *dst, size_t rawlen, const uint8_t *src, size_t bl
     return (Z.is_err(got) || got != rawlen) ? -1 : 0;
 }
 
+/* used by vcol9v4.c: decompress exactly rawlen bytes (the size is known from the file's tables, never taken from the frame) */
+int v9z_decompress(uint8_t *dst, size_t rawlen, const uint8_t *src, size_t blen) { return zstd_load(NULL, 0) ? -1 : zdec_table(dst, rawlen, src, blen); }
+
 int v9_ext_blob(V9File *f, uint32_t col, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
     *out = NULL; *len = 0;
     if (col >= f->nc || !f->cols[col].has_ext || f->cols[col].kind != V9_TEXT) { errf(err, errlen, "column has no extension blob"); return -1; }
@@ -444,7 +447,7 @@ void v9_free(void *p) { free(p); }
 int v9z_have_compress(void) { return zstd_load(NULL, 0) == 0 && Z.bound && Z.cnew && Z.cfree && Z.ccomp; }
 void *v9z_cctx_new(void) { return v9z_have_compress() ? Z.cnew() : NULL; }
 void v9z_cctx_free(void *c) { if (c && Z.cfree) Z.cfree(c); }
-size_t v9z_bound(size_t n) { return Z.bound(n); }
+size_t v9z_bound(size_t n) { return v9z_have_compress() ? Z.bound(n) : n + n / 128 + 1024; }   /* may be the first call into libzstd */
 /* compressed size of src at `level`, or -1 */
 int64_t v9z_compress(void *cctx, void *dst, size_t cap, const void *src, size_t n, int level) {
     size_t r = Z.ccomp(cctx, dst, cap, src, n, level);
@@ -524,6 +527,23 @@ static uint64_t payload_len(const Stream *S, uint64_t cnt) {
     return 8 + (cnt * S->bits + 7) / 8;
 }
 
+/* used by vcol9v4.c (profile 0): 1 when no stream, dictionary or text table of the file is compressed */
+int v9_all_raw(const V9File *f) {
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const Col *c = &f->cols[i];
+        for (int d = 0; d < 2; d++) {
+            const Stream *S = d ? &c->d : &c->l0;
+            if (!(d ? c->has_d : c->has_l0)) continue;
+            for (uint32_t b = 0; b < S->nb; b++) {
+                uint64_t cnt = S->n - (uint64_t)b * S->bv;
+                if (cnt > S->bv) cnt = S->bv;
+                if (S->pack == P_SPARSE || S->starts[b + 1] - S->starts[b] != payload_len(S, cnt)) return 0;
+            }
+        }
+        if (c->has_ext && c->kind == V9_TEXT && c->b_len != c->raw_len) return 0;
+    }
+    return 1;
+}
 static inline void put_le(uint8_t *dst, uint64_t v, int isz) {
     switch (isz) {
     case 1: dst[0] = (uint8_t)v; break;

@@ -25,6 +25,25 @@ vcol/_vcolc$(EXT): $(SRC) native/vcol.c native/vcol.h native/vcol9_py.c $(HDR)
 vcol/libvcol9.so: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SAN) -shared -fPIC $(SRC) -o $@ -ldl -lz -lm -lpthread
 
+# Optional GS-RVQ codecs (vcol/gsrvq.py, loaded with ctypes). Needs the zstd headers and library with ZDICT: ZSTD_CFLAGS/ZSTD_LIBS override the system ones.
+ZSTD_CFLAGS ?=
+ZSTD_LIBS   ?= -lzstd
+GSSRC   = native/codecs/gs_rvq.c native/codecs/gs_rvq_t.c native/codecs/vcol_gs.c native/codecs/mrtd.c native/codecs/entropy.c native/codecs/vdoc.c
+
+v4: vcol/_v4.so
+V4SRC   = native/vcol9_read.c native/vcol9_write.c native/vcol9v4.c native/codecs/gs_rvq.c native/codecs/gs_rvq_t.c native/codecs/vcol_gs.c native/codecs/entropy.c native/codecs/vdoc.c native/codecs/mrtd.c
+vcol/_v4.so: $(V4SRC) native/vcol9v4.h $(HDR)
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off $(ZSTD_CFLAGS) $(SAN) -shared -fPIC $(V4SRC) -o $@ $(ZSTD_LIBS) -ldl -lz -lm -lpthread
+
+fuzzv4: fuzz/fuzz_vcol9v4.c $(V4SRC) native/vcol9v4.h $(HDR)
+	clang -g -O1 -std=gnu11 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -ffp-contract=off $(ZSTD_CFLAGS) \
+	    fuzz/fuzz_vcol9v4.c $(V4SRC) -o fuzz/fuzz_vcol9v4 $(ZSTD_LIBS) -ldl -lz -lm -lpthread
+
+gs: vcol/_gsrvq.so
+
+vcol/_gsrvq.so: $(GSSRC) native/codecs/gs_rvq.h native/codecs/gs_rvq_t.h native/codecs/entropy.h
+	$(CC) -O3 -Wall -Wextra -std=gnu11 $(SAN) -shared -fPIC -fvisibility=hidden -ffp-contract=off $(ZSTD_CFLAGS) $(GSSRC) -o $@ $(ZSTD_LIBS) -lm
+
 # libvcol: the C library (native/vcol.h). build/lib/libvcol.so, libvcol.a and vcol.pc; `make install PREFIX=/usr/local`. Needs only libc, zlib and (at run time, found with dlopen) libzstd.so.1.
 PREFIX  ?= /usr/local
 LIBDIR  = build/lib
@@ -62,9 +81,9 @@ install: lib
 	install -m 644 native/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
 
 clean:
-	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so fuzz/fuzz_vcol9 fuzz/fuzz_writer fuzz/fuzz_engine fuzz/replay9 tests/threads_check tests/threads_check_asan tests/lib_check tests/lib_check_asan
+	rm -f tests/table_check tests/table_check_asan tests/filter_check tests/filter_check_asan tests/writer_check tests/writer_check_asan tests/engine_check tests/engine_check_asan vcol/libvcol9.so vcol/_vcolc*.so vcol/_gsrvq.so vcol/_v4.so fuzz/fuzz_vcol9v4 fuzz/fuzz_vcol9 fuzz/fuzz_writer fuzz/fuzz_engine fuzz/replay9 fuzz/fuzz_gsrvq fuzz/fuzz_mrtd fuzz/fuzz_entropy fuzz/fuzz_vdoc tests/threads_check tests/threads_check_asan tests/lib_check tests/lib_check_asan
 
-.PHONY: all clean ext lib install libcheck
+.PHONY: all clean ext v4 fuzzv4 gs lib install libcheck
 
 # libFuzzer harness (needs clang). Checksums are skipped in this build only, so mutations reach the decoders.
 fuzz9: fuzz/fuzz_vcol9.c $(SRC) $(HDR)
@@ -107,3 +126,20 @@ asan9: tests/threads_check.c tests/engine_check.c $(SRC) $(HDR)
 wheel:
 	python -m pip wheel . --no-deps -w dist
 .PHONY: wheel
+
+# libFuzzer harness for the GS-RVQ decoders (needs clang)
+fuzzgs: fuzz/fuzz_gsrvq.c $(GSSRC)
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -std=gnu11 $(ZSTD_CFLAGS) \
+	    fuzz/fuzz_gsrvq.c native/codecs/gs_rvq.c native/codecs/gs_rvq_t.c -o fuzz/fuzz_gsrvq $(ZSTD_LIBS) -lm
+
+fuzzmrtd: fuzz/fuzz_mrtd.c native/codecs/mrtd.c native/codecs/entropy.c
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -std=gnu11 -ffp-contract=off $(ZSTD_CFLAGS) \
+	    fuzz/fuzz_mrtd.c native/codecs/entropy.c -o fuzz/fuzz_mrtd $(ZSTD_LIBS) -lm
+
+fuzzent: fuzz/fuzz_entropy.c native/codecs/entropy.c native/codecs/entropy.h
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -std=gnu11 -Inative/codecs $(ZSTD_CFLAGS) \
+	    fuzz/fuzz_entropy.c -o fuzz/fuzz_entropy $(ZSTD_LIBS)
+
+fuzzdoc: fuzz/fuzz_vdoc.c native/codecs/vdoc.c native/codecs/entropy.c
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -std=gnu11 -DVDOC_FUZZ -Inative/codecs $(ZSTD_CFLAGS) \
+	    fuzz/fuzz_vdoc.c native/codecs/entropy.c -o fuzz/fuzz_vdoc $(ZSTD_LIBS)

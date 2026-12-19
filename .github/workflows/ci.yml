@@ -64,6 +64,9 @@ jobs:
       - name: build the C extension
         if: runner.os != 'Windows'
         run: make
+      - name: build version 4 (Linux; not yet built or tested on macOS and Windows)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y libzstd-dev && make v4 gs
       - name: build the C extension (Windows)
         if: runner.os == 'Windows'
         env:
@@ -104,6 +107,8 @@ jobs:
         run: make tsan9 && ./tests/threads_check $(ls conformance/*.vcol | grep -v container.vcol) threads_input.vcol && ./tests/engine_check threads_input.vcol engine_work_tsan && ./tests/writer_check writer_work_tsan && ./tests/table_check table_work_tsan && ./tests/filter_check filter_work_tsan
       - name: address/undefined sanitizer
         run: make asan9 && ./tests/threads_check_asan $(ls conformance/*.vcol | grep -v container.vcol) threads_input.vcol && ./tests/engine_check_asan threads_input.vcol engine_work_asan && ./tests/writer_check_asan writer_work_asan && ./tests/table_check_asan table_work_asan && ./tests/filter_check_asan filter_work_asan && make replay9 && ./fuzz/replay9 fuzz/regress/*.vcol
+      - name: fuzz the version 4 reader (60 s)
+        run: sudo apt-get install -y libzstd-dev && make fuzzv4 && mkdir -p corpus_v4 && ./fuzz/fuzz_vcol9v4 -max_total_time=60 -rss_limit_mb=2048 -timeout=30 corpus_v4
       - name: fuzz (60 s)
         run: make fuzz9 && mkdir -p corpus && cp conformance/*.vcol fuzz/regress/*.vcol corpus/ && ./fuzz/fuzz_vcol9 -max_total_time=60 -rss_limit_mb=2048 corpus
       - name: fuzz the writer (60 s; round trip, spill writer equals memory writer, verify)

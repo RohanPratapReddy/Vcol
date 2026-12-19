@@ -94,9 +94,18 @@ def read_trailer(path):
 
 def _plain_info(path):
     """A plain VCL9 file seen as a one-segment container: (segment dict, nrows)."""
-    from . import table as vt
-    with vt.Table(path, backend="python") as t:
-        size, nrows = os.path.getsize(path), t.nrows
+    with open(path, "rb") as f:
+        f.seek(-core.FOOT + 4, 2)
+        version = f.read(2)
+    size = os.path.getsize(path)
+    if version == b"\x04\x00":                                    # compound layout (vcol/v4.py)
+        from . import v4
+        with v4.File(path) as t:
+            nrows = t.nrows
+    else:
+        from . import table as vt
+        with vt.Table(path, backend="python") as t:
+            nrows = t.nrows
     with open(path, "rb") as f:
         f.seek(size - core.FOOT)
         foot = f.read(core.FOOT)

@@ -44,7 +44,22 @@ def extensions():
                       extra_objects=zobj,
                       extra_link_args=(["-static-libgcc", "-Wl,--export-all-symbols"] + zargs + ["-l:libz.a"]) if WIN else [],
                       define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")] + ([("VCOL_STATIC_ZSTD", "1")] if (WIN or zobj) else []),
-                      optional=os.environ.get("VCOL_REQUIRE_C") != "1")]            # release builds set VCOL_REQUIRE_C=1: a missing extension is an error there
+                      optional=os.environ.get("VCOL_REQUIRE_C") != "1"),            # release builds set VCOL_REQUIRE_C=1: a missing extension is an error there
+            version4(zobj, zargs, zinc)]
+
+
+def version4(zobj, zargs, zinc):
+    """vcol._v4: the version 4 reader and writer with the codecs (vcol/v4.py). It needs the zstd headers and links libzstd; it is left out when that fails,
+    unless VCOL_REQUIRE_V4=1."""
+    codecs = ["gs_rvq", "gs_rvq_t", "vcol_gs", "mrtd", "entropy", "vdoc"]
+    sources = ["native/vcol9_read.c", "native/vcol9_write.c", "native/vcol9v4.c", "native/vcol9v4_py.c"] + ["native/codecs/%s.c" % n for n in codecs]
+    headers = ["native/v9os.h", "native/vcol9_read.h", "native/vcol9_write.h", "native/vcol9v4.h"]
+    headers += ["native/codecs/%s.h" % n for n in ("gs_rvq", "gs_rvq_t", "entropy")]
+    return Extension("vcol._v4", sources=sources, depends=headers, include_dirs=zinc, extra_objects=zobj,
+                     libraries=LIBS + ([] if (zobj or WIN) else ["zstd"]),
+                     extra_compile_args=["-O2", "-std=gnu11", "-ffp-contract=off"],      # the codecs need the same float results in encoder and decoder
+                     extra_link_args=(["-static-libgcc", "-Wl,--export-all-symbols"] + zargs + ["-l:libz.a"]) if WIN else [],
+                     optional=os.environ.get("VCOL_REQUIRE_V4") != "1")
 
 
 setup(ext_modules=extensions(), **({"options": {"build_ext": {"compiler": "mingw32"}}} if WIN else {}))

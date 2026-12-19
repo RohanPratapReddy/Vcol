@@ -318,3 +318,90 @@ A condition `c1 = x1 and c2 = x2 ...` on every component of a merged-key column 
 
 **Datasets.** The engine rewrites conditions on groups of kinds `t`, `b`, `i`, `d` and `m`; a group with a float component is answered by the Python layer of a single file or container only (the engine treats its conditions as plain ones, which is always correct). The segments of a dataset (section 12) may carry merged-key columns whose radices and minimums differ from segment to segment (each comes from the segment's own dictionaries), so their names differ too. A segment is accepted when its merged-key columns name the same component columns and kinds in the same places as the dataset's (the radix and the minimum are left out of the comparison). The engine reads each segment's own key columns when it opens the dataset and, for each segment, replaces equality conditions on all the components of a group by one equality on that segment's key (the codes are the segment's own ids). A group with only some of its columns in the conditions, a range, or a null test is left as it is. A container added to a dataset is copied and its segments are listed as byte ranges when it has one column group (every segment holds every column); a container with several column groups (columns added later) is rewritten, streaming, as one plain segment, because a dataset segment is one file with every column.
 
+
+## 18. Compound layout (footer version 4)
+
+A version 4 file keeps the column streams, master records and footer of version 3 and adds a typed column table, a metadata section, array columns, file and document values, codec columns and blob columns. Writer and reader: `native/vcol9v4.c` (Python `vcol/v4.py`). Second reader, pure Python, profiles 0 and 1: `vcol/v4py.py`. Sections 1-9 apply where this section does not say otherwise.
+
+### 18.1 File order
+
+```
+[ header | metadata section | data region | master table | footer(72) ]
+  0        hdr_len            data_start    data_end
+```
+
+The footer is that of section 2 with version 4 and a non-zero `data_start` = `hdr_len` + metadata length (`data_start` is a multiple of 64). Offsets in extension records, stream records and recipes are relative to `data_start`; chunk directory entries hold absolute offsets.
+
+### 18.2 Header
+
+| offset | size | field |
+|---|---|---|
+| 0 | 4 | `VCL9` |
+| 4 | 4 | flags, the bytes `00 40 00 00` |
+| 8 | 8 | file length |
+| 16 | 8 | `hdr_len` (multiple of 8) |
+| 24 | 32 | SHA-256 of bytes 56 .. `hdr_len` |
+| 56 | 8 | number of columns |
+| 64 | 8 | number of rows (1 .. 2^32-1) |
+| 72 | 1 | column magic: `(dw << 6) \| (nlw << 4) \| (iw << 2) \| 2`; the widths are `1 << w` bytes for column id, name length and dtype |
+| 73 | 1 | `cw`: partition table counts are `1 << cw` bytes |
+| 74 | 1 | content: 0 columns only, 1 with a `json` or `yaml` column, 2 collection (the columns `_id` and `doc` only), 3 collection with more (nested tables, more columns) |
+| 75 | 4 | column table length |
+| 79 | 4 | partition table length |
+| 83 | 4 | 0 (transform tables) |
+| 87 | 36 | special-values table (section 16); rows 5-8 are reserved and inactive; bit 0 of its third byte says validity columns exist |
+| 123 | 40 | coded region: offset u64, length u64, codebook directory offset u64 (= offset), codebooks u32 = 0, their CRC u32 = 0, number of columns with a dtype `0xE?` u32, flags u32 = 0 |
+| 163 | 8+8+32 | metadata offset (= `hdr_len`), length, SHA-256 |
+| 211 | | `CTB4`, one entry (id, name length, dtype) per column, `ctb4`; `PTAB`, one entry per column, `ptab`; SHA-256 of the master table; zero padding |
+
+A partition entry is: entry count (1), column id (`cw` bytes each), kind u8 (0 stream, 1 chunks), encoding u8, codec u8 (255 none; for chunks 0 files, 1 image codec, 2 tensor codec), block flag u8, item width u8, levels u8, label width u8, values per block u32.
+
+**Dtype codes.** `0x30` bool; `0x40`-`0x43` i1 i2 i4 i8; `0x50`-`0x53` u1 u2 u4 u8; `0x61`-`0x63` f2 f4 f8; `0x70`-`0x72` char of 1, 2, 4 bytes; `0x90` text; `0xC0004000 + p` decimal with `p` places (0..18); `0xE1` image, `0xE2` video, `0xE3` audio, `0xE4` vector, `0xE5` matrix, `0xE6` tensor, `0xE7` video with audio, `0xE8` nominal, `0xE9` ordinal, `0xEA` json, `0xEB` yaml, `0xEC` table. A code stored in 2 or 4 bytes is widened: `0xTV` becomes `0xT00V` or `0xT000000V`.
+
+### 18.3 Metadata section
+
+`META`, version u16 = 1, parts u16 = 5, CRC-32 of the whole section with this field as zero, u32 = 0; five directory entries of 32 bytes (kind u32 = 1..5, u32 = 0, offset from the section start u64, length u64, u64 = 0); the parts, each padded with zeros to 8.
+
+1. **Names:** `CNM4`, per column (id, name bytes), `cnm4`. Names are unique UTF-8 of 1..65535 bytes. A name that starts with a zero byte is hidden: `\0valid:<column>` (u1, 1 = present) and `\0perm` (u4).
+2. **Column metadata,** 64 bytes per column: id u32; flags u32 (1 has a validity column, 8 dtype `0xE?`, 16 stored as chunks); rows u64; nulls u64; blocks u64; raw bytes u64 (arrays and chunk columns, else 0); first extension record u32; number of records u32; validity column u32 (`0xFFFFFFFF` none); u32 = `0xFFFFFFFF`; **stored type** u64.
+   *Stored type:* for a column whose values are a version 3 stream (scalar, text and label columns) the low byte is the version 3 dtype code of that stream (section 3; 12 = decimal64), the next byte is the version 3 column flags byte (the decimal places), and the other bytes are 0. For every other column it is 0. A reader MUST check that the stored type and the column kind are allowed for the column's dtype.
+3. **Row metadata:** rows u64, rows per group u32 = 65536, groups u32, permutation column u32 (`0xFFFFFFFF` none), number of clustering columns u32 (0 or 1); if 1: the column the rows are sorted by u32, u32 = 0; per group: first row u64, rows u32, u32 = 0. With clustering, column `\0perm` holds at row `i` the number that row had before sorting; a reader returns rows in stored (sorted) order.
+4. **Extension records:** `XTBL`, count u32, the records of section 6 (48 bytes), ordered by column. Kind 12 (recipe) and kind 19 (label table) belong to this section; other kinds belong to the version 3 streams.
+5. **Digests,** 48 bytes per data region: offset u64 (absolute), length u64, SHA-256. Regions are ordered, do not overlap and lie in the data region. Every stream, blob, directory, chunk, recipe and payload is one region; all other bytes of the data region are zero.
+
+### 18.4 Column kinds
+
+A column is one of the following. Every column that is not a stream of version 3 has a validity column when, and only when, some row is null.
+
+**Scalar, text, label.** The streams and master records of version 3. A reader may rebuild a version 3 image from them (header with `CTAB`/`PTAB`, the regions at the same relative offsets, the records). A nominal or ordinal column stores labels (u1 or u2) and has a kind 19 record: `CLB4`, label width u8 (1, 2), name length width u8 (1, 2, 4), u16 = 0, per label (label, name length, name) with strictly increasing labels and unique names, `clb4`.
+
+**Array** (vector, matrix, tensor, image, video, audio). A kind 12 record points to a recipe of 144 bytes: version u16 = 1, dtype low nibble u8, rank u8, fixed shape u8 (0, 1), 3 zero bytes, element dtype u64, shape 8 x u64 (row shape; all zero when not fixed), tile 32 bytes = 0, u32 = 0, chunk bytes u32, chunk rows u32, quality kind u8 (0 lossless, 2 RMSE limit), zstd level u8, 3 zero bytes, **mode** u8 at offset 129, 2 zero bytes, error limit f32, 8 zero bytes. Ranks: vector 1, matrix 2, tensor 1..8, image 2 or 3 (h, w, c), video 4, audio 1 or 2. When the shape is not fixed, `rank x rows` u32 dimensions follow the 144 bytes (zeros for a null row).
+
+* Mode 4, *element stream:* one plain stream (section 3) of blocks of `max(1, 65536 / row bytes)` whole rows, each stored raw or as one zstd frame (byte-split when encoding bit `0x10` is set), a CRC-32 per block. With varying shapes the stream rows are single elements.
+* Mode 0, *codec chunks:* a chunk directory; each chunk holds one archive of the image codec (the present rows of the chunk) or the tensor codec (all rows of the chunk, nulls as zeros). A lossy chunk is kept only when its measured RMSE is within the limit, otherwise the chunk is stored lossless.
+
+**Files** (image, video, audio as encoded files; json, yaml as text). Recipe mode 5 (144 bytes), or for documents a 32-byte record: mode u8 = 0, yaml u8, 6 zero bytes, 24 zero bytes. Values are in chunks; an item is at most 1 GiB; its format id is that of `vcol.media` (json 48, yaml 49).
+
+**Blob.** A 32-byte record: mode u8 (1, or 2 for hashed documents), yaml u8, 6 zero bytes, payload offset u64 (relative), payload length u64, u64 = 0. The payload is one region. Its master record is 40 bytes: flags 0, the dtype byte, zeros. A payload is `magic | u32 length | JSON | pad to 8 | (u64 length | bytes | pad to 8)*`:
+
+* `VTB1` (table): JSON `{"columns": {name: type}}`; part 1: `rows + 1` u64 offsets; part 2: a version 4 image of all child rows (empty when there are none). Row `r` is child rows `offset[r] .. offset[r+1]`.
+* `VAV1` (video with audio): JSON `{"fps", "sample_rate"}`; part 1: a version 4 image with the columns `video` and `audio`.
+* `VDX1` (documents by field): JSON `{"key", "types": {path: type}, "missing": {path: rows}}`; part 1: a version 4 image with one column per typed path (empty when none); part 2: a document store (`vcol.docs`), in input order, or hashed by the key column's value. A document that has typed paths or a key is stored as an object with the extra members `\x01r` (row) and `\x01k` (key).
+
+### 18.5 Chunks
+
+A chunk directory is one region of 80-byte entries: first row u64, rows u32, u32 = 0, absolute offset u64, length u64, raw bytes u64, CRC-32 of the chunk u32, units u32 (files: rows; codec: 1), codec u8 (5 files, 1 image, 2 tensor), quality kind u8 (0, 2), flags u16 (bit 0 lossless, bit 2 all null), error limit, MSE, largest error (f32 each), 16 zero bytes. Entries cover all rows in order. The master record is 40 bytes: flags 18, dtype, item width, 2, directory offset / 8 u32, directory length u32, 12 zero bytes, CRC-32 of the directory u32, 12 zero bytes.
+
+A chunk starts at a multiple of 64: `VCCK`, version u16 = 1, codec u8, flags u8 (1 for files), archive length u64, offset of the CRC array u32 (= `32 + archive length` rounded up to 8), units u32, u32 = 0, CRC-32 of the first 28 bytes; the archive; zero padding; one CRC-32 per unit.
+
+A files archive is one 24-byte item per row (offset u64 in the payload, stored length u32, format u16, compressed u8, duplicate u8, XXH64 of the value u64), then, if any item is compressed, one raw length u32 per row, then the payload. Identical values of a chunk are stored once.
+
+### 18.6 Reader obligations and profiles
+
+A reader reads the header, metadata and master table when it opens a file, checks them, and checks every data region against its digest when it first reads it, on the same bytes it then decodes. `verify` reads every region, decodes every value and checks that all other bytes are zero.
+
+Profile 0 runs no decoder: every stream and text table is stored uncompressed, and there is no file, document, blob or codec column. Profile 1 adds zstd and still refuses those columns. Profile 2 reads everything. A reader refuses a file above its profile when it opens it.
+
+### 18.7 Appending
+
+`append` adds a complete version 4 image as a new segment of a container (section 15), with the same column names and dtypes and one column group; nothing already written is changed. `compact` rewrites the segments as one file and replaces the old one atomically; lossy codec values are stored lossless then, so they do not degrade twice. A lookup by key returns the newest segment that has the key.

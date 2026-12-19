@@ -50,6 +50,8 @@ polars = ["polars", "pyarrow>=15"]
 duckdb = ["duckdb", "pyarrow>=15"]
 # detached Ed25519 signatures: vcol keygen / sign / check-sig, vcol.sign
 sign = ["cryptography>=42"]
+# vcol.media: decoding and encoding media files
+media = ["pillow>=10", "soundfile>=0.12", "av>=12", "resvg-py"]
 all = ["pyarrow>=15", "openpyxl>=3.1", "pandas>=2.1", "polars", "duckdb", "cryptography>=42"]
 # what the test suite and the release build need
 dev = ["vcol[all]", "pyflakes", "pyyaml", "build", "wheel"]
