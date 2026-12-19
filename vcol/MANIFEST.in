@@ -1,0 +1,9 @@
+include README.md SPEC.md Makefile
+recursive-include native *.c *.h
+recursive-include conformance *.vcol *.json *.py
+recursive-include tests *.py *.c
+recursive-include fuzz *.c
+include requirements.txt requirements-extras.txt
+recursive-include examples *.c
+recursive-include docs *.md
+include packaging/*

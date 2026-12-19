@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=77", "wheel", "numpy>=2.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vcol"
+version = "0.0.0"
+description = "VCL9: a columnar file format that is small, fast to query and strict about what it opens (every byte is checksummed, malformed files are rejected)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["columnar", "file-format", "parquet", "arrow", "pandas", "polars", "compression"]
+dependencies = [
+    "numpy>=1.26",
+    "zstandard>=0.22",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Repository = "https://github.com/RohanPratapReddy/Vcol"
+Specification = "https://github.com/RohanPratapReddy/Vcol/blob/main/vcol/SPEC.md"
+
+[project.optional-dependencies]
+# convert Parquet / Arrow IPC / CSV / JSONL, and use Table.to_arrow()
+convert = ["pyarrow>=15"]
+# .xlsx in and out
+excel = ["pyarrow>=15", "openpyxl>=3.1"]
+# vcol.read(..., engine="pandas") and Table.to_pandas()
+pandas = ["pandas>=2.1", "pyarrow>=15"]
+# vcol.read(..., engine="polars") and Table.to_polars()
+polars = ["polars", "pyarrow>=15"]
+# SQL over a Table (the Arrow PyCapsule interface)
+duckdb = ["duckdb", "pyarrow>=15"]
+# detached Ed25519 signatures: vcol keygen / sign / check-sig, vcol.sign
+sign = ["cryptography>=42"]
+# vcol.media: decoding and encoding media files
+media = ["pillow>=10", "soundfile>=0.12", "av>=12", "resvg-py"]
+all = ["pyarrow>=15", "openpyxl>=3.1", "pandas>=2.1", "polars", "duckdb", "cryptography>=42"]
+# what the test suite and the release build need
+dev = ["vcol[all]", "pyflakes", "pyyaml", "build", "wheel"]
+
+[project.scripts]
+vcol = "vcol.cli:main"
+
+[tool.setuptools]
+packages = ["vcol"]
