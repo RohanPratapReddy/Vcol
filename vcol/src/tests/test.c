@@ -498,6 +498,68 @@ static void test_signatures_and_csv(void) {
     }
 }
 
+static void test_parallel_and_fast_path(void) {
+    enum { N = 16384 };
+    int64_t *a = (int64_t *)malloc(N * sizeof *a);
+    int64_t *b = (int64_t *)malloc(N * sizeof *b);
+    int64_t *low = (int64_t *)malloc(N * sizeof *low);
+    for (int i = 0; i < N; i++) { a[i] = i; b[i] = (int64_t)i * 7 - 500; low[i] = i % 4; }
+    W5In cols[3] = {
+        mk_num("a", 'i', 8, a, N, NULL),
+        mk_num("b", 'i', 8, b, N, NULL),
+        mk_num("low", 'i', 8, low, N, NULL),
+    };
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "fast.vcol");
+    W5Write w; w5_write_defaults(&w);
+    w.level = 1;
+    w.chunk_bytes = 2048;
+    static const char *const hd[] = {"a", "low"};
+    w.hash_dir = hd; w.nhash_dir = 2;
+    CHECKF(w5_write(p, cols, 3, &w, e, sizeof e) == 0, "lvl1 write: %s", e);
+
+    /* verify low-cardinality column skipped HDI5 while high-cardinality column kept it */
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECKF(s != NULL, "open: %s", e);
+    W5R *r = w5set_file(s, 0, NULL);
+    int has_a = 0, has_low = 0;
+    for (uint32_t q = 0; q < w5r_next(r); q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t col; int cr, fl; uint64_t dl;
+        w5r_ext(r, q, &nm, &nl, &col, &cr, &fl, &dt, &dl);
+        if (nl == 12 && !memcmp(nm, "vcol.hashdir", 12)) {
+            if (col == 0) has_a = 1;
+            if (col == 2) has_low = 1;
+        }
+    }
+    CHECK(has_a == 1, "high-card column keeps hashdir");
+    CHECK(has_low == 0, "low-card column skips hashdir");
+
+    /* parallel multi-column read matches values */
+    uint32_t cids[3] = {0, 1, 2};
+    W5Val outs[3] = {0};
+    CHECKF(w5set_read_columns(s, cids, 3, 0, N, 4, outs, e, sizeof e) == 0, "read_columns: %s", e);
+    for (int i = 0; i < N; i++) {
+        CHECK(((int64_t *)outs[0].data)[i] == a[i], "par col a");
+        CHECK(((int64_t *)outs[1].data)[i] == b[i], "par col b");
+        CHECK(((int64_t *)outs[2].data)[i] == low[i], "par col low");
+    }
+    for (int k = 0; k < 3; k++) w5v_free(&outs[k]);
+    w5set_close(s);
+
+    /* append second segment and test parallel multi-segment find */
+    uint64_t gen = 0;
+    CHECKF(w5_append(p, cols, 3, &w, &gen, e, sizeof e) == 0, "append: %s", e);
+    s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL, "reopen container");
+    uint64_t *found = NULL, nf = 0;
+    CHECKF(w5set_find(s, 0, (const uint8_t *)"123", 3, (const uint8_t *)"123", 3, &found, &nf, e, sizeof e) == 0, "par find: %s", e);
+    CHECK(nf == 2 && found[0] == 123 && found[1] == N + 123, "par find rows");
+    free(found);
+    w5set_close(s);
+
+    free(a); free(b); free(low);
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
@@ -522,6 +584,7 @@ int main(void) {
     run_test("readahead_window", test_readahead_window);
     run_test("container_edits_and_repair", test_container_edits_and_repair);
     run_test("signatures_and_csv", test_signatures_and_csv);
+    run_test("parallel_and_fast_path", test_parallel_and_fast_path);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
