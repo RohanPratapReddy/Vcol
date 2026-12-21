@@ -1,0 +1,317 @@
+/* Generates deterministic version 5 conformance vectors in conformance/ (pure C).
+ *   build/make_vectors [OUT_DIR]    (default: conformance) */
+#define _GNU_SOURCE
+#include "../vcol/src/vcol/vcol.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t rng_s = 0x123456789ABCDEF0ull;
+static uint64_t rng(void) {
+    uint64_t x = rng_s;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    rng_s = x;
+    return x;
+}
+static void path_of(char *dst, size_t cap, const char *dir, const char *name) {
+    snprintf(dst, cap, "%s/%s", dir, name);
+}
+static void must(int rc, const char *what, const char *err) {
+    if (rc) { fprintf(stderr, "make_vectors: %s failed: %s\n", what, err ? err : ""); exit(1); }
+}
+static W5In mk_num(const char *name, char nk, int nw, const void *vals, uint64_t rows, const uint8_t *valid) {
+    W5In c = {0};
+    c.kind = W5I_NUMBERS; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name);
+    c.rows = rows; c.valid = valid; c.nk = nk; c.nw = nw; c.values = vals;
+    return c;
+}
+static W5In mk_text(const char *name, const uint8_t *bytes, const uint64_t *ends, uint64_t rows, const uint8_t *valid) {
+    W5In c = {0};
+    c.kind = W5I_TEXT; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name);
+    c.rows = rows; c.valid = valid; c.bytes = bytes; c.ends = ends;
+    return c;
+}
+static void build_text(const char *const *strs, uint64_t n, const uint8_t *valid, uint8_t **out_b, uint64_t **out_e) {
+    uint64_t total = 0;
+    uint64_t *ends = (uint64_t *)malloc(n * 8 + 8);
+    for (uint64_t i = 0; i < n; i++) {
+        size_t l = (valid && !valid[i]) || !strs[i] ? 0 : strlen(strs[i]);
+        total += l;
+        ends[i] = total;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total + 1);
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        size_t l = (valid && !valid[i]) || !strs[i] ? 0 : strlen(strs[i]);
+        if (l) { memcpy(buf + at, strs[i], l); at += l; }
+    }
+    *out_b = buf; *out_e = ends;
+}
+
+static void gen_numeric(const char *dir) {
+    enum { N = 1024 };
+    int8_t ci8[N]; int16_t ci16[N]; int32_t ci32[N]; int64_t ci64[N];
+    uint8_t cu8[N], cb[N], cv[N]; uint16_t cu16[N]; uint32_t cu32[N]; uint64_t cu64[N];
+    float cf4[N]; double cf8[N];
+    for (int i = 0; i < N; i++) {
+        ci8[i] = (int8_t)((i % 251) - 125);
+        ci16[i] = (int16_t)((i * 37) - 18000);
+        ci32[i] = (int32_t)(i * 100003 - 50000000);
+        ci64[i] = (int64_t)i * 1000000007LL - 500000000000LL;
+        cu8[i] = (uint8_t)(i & 255);
+        cu16[i] = (uint16_t)(i * 53);
+        cu32[i] = (uint32_t)(i * 2654435761u);
+        cu64[i] = (uint64_t)i * 0x9E3779B97F4A7C15ull;
+        cf4[i] = (float)(i - 512) * 0.25f;
+        cf8[i] = (double)(i - 512) * 0.125;
+        cb[i] = (uint8_t)(i & 1);
+        cv[i] = (uint8_t)(i % 13 != 0);
+    }
+    cf8[0] = -0.0; cf8[1] = 0.0; cf8[2] = INFINITY; cf8[3] = -INFINITY; cf8[4] = NAN;
+    cf4[0] = -0.0f; cf4[1] = INFINITY; cf4[2] = -INFINITY; cf4[3] = NAN;
+    ci64[5] = INT64_MIN; ci64[6] = INT64_MAX;
+    cu64[5] = 0; cu64[6] = UINT64_MAX;
+    W5In cols[] = {
+        mk_num("i8", 'i', 1, ci8, N, NULL), mk_num("i16", 'i', 2, ci16, N, NULL),
+        mk_num("i32", 'i', 4, ci32, N, cv), mk_num("i64", 'i', 8, ci64, N, NULL),
+        mk_num("u8", 'u', 1, cu8, N, NULL), mk_num("u16", 'u', 2, cu16, N, NULL),
+        mk_num("u32", 'u', 4, cu32, N, NULL), mk_num("u64", 'u', 8, cu64, N, NULL),
+        mk_num("f4", 'f', 4, cf4, N, NULL), mk_num("f8", 'f', 8, cf8, N, cv),
+        mk_num("flag", 'b', 1, cb, N, cv)
+    };
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "numeric.vcol");
+    must(w5_write(p, cols, 11, &w, e, sizeof e), "numeric.vcol", e);
+}
+
+static void gen_text_nulls(const char *dir) {
+    enum { N = 600 };
+    static const char *dict[] = {"alpha", "beta", "gamma", "delta", "", "caf\xc3\xa9", "na\xc3\xafve", "\xf0\x9f\x9a\x80"};
+    const char *ds[N], *fs[N];
+    uint8_t dv[N], fv[N];
+    char *own[N];
+    for (int i = 0; i < N; i++) {
+        dv[i] = (uint8_t)(i % 9 != 0);
+        ds[i] = dict[i % 8];
+        fv[i] = (uint8_t)(i % 11 != 0);
+        own[i] = (char *)malloc(64);
+        snprintf(own[i], 64, "record-%04d: %s value #%d", i, dict[i % 8], (i * 17) % 997);
+        fs[i] = own[i];
+    }
+    uint8_t *db, *fb; uint64_t *de, *fe;
+    build_text(ds, N, dv, &db, &de);
+    build_text(fs, N, fv, &fb, &fe);
+    W5In cols[] = {
+        mk_text("cat", db, de, N, dv),
+        mk_text("msg", fb, fe, N, fv)
+    };
+    W5Write w; w5_write_defaults(&w);
+    w.vocabulary = 1;
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "text_nulls.vcol");
+    must(w5_write(p, cols, 2, &w, e, sizeof e), "text_nulls.vcol", e);
+    free(db); free(de); free(fb); free(fe);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+static void gen_clustered(const char *dir) {
+    enum { N = 1500 };
+    int64_t k[N], v[N];
+    rng_s = 0xCAFEBABE1234ull;
+    for (int i = 0; i < N; i++) { k[i] = (int64_t)(rng() % 200); v[i] = i; }
+    W5In cols[] = { mk_num("key", 'i', 8, k, N, NULL), mk_num("val", 'i', 8, v, N, NULL) };
+    W5Write w; w5_write_defaults(&w);
+    w.cluster_by = (const uint8_t *)"key"; w.cluster_len = 3;
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "clustered.vcol");
+    must(w5_write(p, cols, 2, &w, e, sizeof e), "clustered.vcol", e);
+}
+
+static void gen_dates_decimals_labels(const char *dir) {
+    enum { N = 500 };
+    int64_t ts[N], dec[N];
+    uint32_t ch[N], nom[N], ord[N];
+    uint8_t valid[N];
+    static const char *l1[] = {"red", "green", "blue", "yellow"};
+    static const char *l2[] = {"low", "medium", "high"};
+    uint8_t *lb1, *lb2; uint64_t *le1, *le2;
+    build_text(l1, 4, NULL, &lb1, &le1);
+    build_text(l2, 3, NULL, &lb2, &le2);
+    for (int i = 0; i < N; i++) {
+        valid[i] = (uint8_t)(i % 17 != 0);
+        ts[i] = 1700000000000000LL + (int64_t)i * 60000000LL;
+        dec[i] = (int64_t)(i - 250) * 125;
+        ch[i] = valid[i] ? (uint32_t)('A' + (i % 26)) : 0;
+        nom[i] = valid[i] ? (uint32_t)(i % 4) : 0;
+        ord[i] = valid[i] ? (uint32_t)(i % 3) : 0;
+    }
+    W5In cols[5] = {0};
+    cols[0].kind = W5I_DATETIME; cols[0].name = (const uint8_t *)"ts"; cols[0].name_len = 2; cols[0].rows = N; cols[0].values = ts; cols[0].unit = 8; cols[0].valid = valid;
+    cols[1].kind = W5I_DECIMAL;  cols[1].name = (const uint8_t *)"price"; cols[1].name_len = 5; cols[1].rows = N; cols[1].values = dec; cols[1].places = 2; cols[1].valid = valid;
+    cols[2].kind = W5I_CHAR;     cols[2].name = (const uint8_t *)"grade"; cols[2].name_len = 5; cols[2].rows = N; cols[2].codes = ch; cols[2].valid = valid;
+    cols[3].kind = W5I_LABELS;   cols[3].name = (const uint8_t *)"color"; cols[3].name_len = 5; cols[3].rows = N; cols[3].codes = nom; cols[3].lbytes = lb1; cols[3].lends = le1; cols[3].nlevels = 4; cols[3].valid = valid;
+    cols[4].kind = W5I_LABELS;   cols[4].name = (const uint8_t *)"prio"; cols[4].name_len = 4; cols[4].rows = N; cols[4].codes = ord; cols[4].lbytes = lb2; cols[4].lends = le2; cols[4].nlevels = 3; cols[4].ordered = 1; cols[4].valid = valid;
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "dates_decimals_labels.vcol");
+    must(w5_write(p, cols, 5, &w, e, sizeof e), "dates_decimals_labels.vcol", e);
+    free(lb1); free(le1); free(lb2); free(le2);
+}
+
+static void gen_documents(const char *dir) {
+    enum { N = 128 };
+    int64_t ids[N];
+    const char *docs[N];
+    char *own[N];
+    for (int i = 0; i < N; i++) {
+        ids[i] = i;
+        own[i] = (char *)malloc(128);
+        snprintf(own[i], 128, "{\"id\":%d,\"name\":\"user_%d\",\"score\":%.2f,\"tags\":[\"a\",\"b%d\"]}", i, i % 16, (double)(i % 50) * 1.5, i % 5);
+        docs[i] = own[i];
+    }
+    uint8_t *db; uint64_t *de;
+    build_text(docs, N, NULL, &db, &de);
+    W5In cols[2] = {0};
+    cols[0] = mk_num("id", 'i', 8, ids, N, NULL);
+    cols[1].kind = W5I_DOCS; cols[1].name = (const uint8_t *)"doc"; cols[1].name_len = 3;
+    cols[1].rows = N; cols[1].bytes = db; cols[1].ends = de; cols[1].mode = 2;
+    cols[1].key = (const uint8_t *)"id"; cols[1].key_len = 2;
+    static const uint8_t seed[16] = {'V','C','O','L','D','O','C','S','E','E','D','0','0','0','0','1'};
+    W5Write w; w5_write_defaults(&w);
+    w.seed = seed;
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "documents.vcol");
+    must(w5_write(p, cols, 2, &w, e, sizeof e), "documents.vcol", e);
+    free(db); free(de);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+static void gen_arrays_media(const char *dir) {
+    enum { N = 64, H = 16, W = 16 };
+    uint8_t imgs[N * H * W];
+    float vecs[N * 16];
+    for (int i = 0; i < N; i++) {
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                imgs[i * H * W + y * W + x] = (uint8_t)((x * 12 + y * 8 + i * 3) & 255);
+        for (int j = 0; j < 16; j++)
+            vecs[i * 16 + j] = (float)sin((double)(i + j) * 0.3);
+    }
+    static const uint8_t png[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13};
+    static const uint8_t jpg[] = {0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1};
+    uint8_t *fb = (uint8_t *)malloc(N * 12);
+    uint64_t fe[N];
+    for (int i = 0; i < N; i++) {
+        memcpy(fb + i * 12, (i & 1) ? jpg : png, 12);
+        fe[i] = (uint64_t)(i + 1) * 12;
+    }
+    W5In cols[3] = {0};
+    uint32_t img_shape[2] = {H, W}, vec_shape[1] = {16};
+    cols[0].kind = W5I_ARRAY; cols[0].name = (const uint8_t *)"img"; cols[0].name_len = 3; cols[0].rows = N;
+    cols[0].arr = (W5Arr){0xE1, 'u', 1, imgs, 2, img_shape, NULL, 1, 4.0, 0, 0};
+    cols[1].kind = W5I_ARRAY; cols[1].name = (const uint8_t *)"vec"; cols[1].name_len = 3; cols[1].rows = N;
+    cols[1].arr = (W5Arr){0xE4, 'f', 4, vecs, 1, vec_shape, NULL, 0, 0.0, 0, 0};
+    cols[2].kind = W5I_FILES; cols[2].name = (const uint8_t *)"blob"; cols[2].name_len = 4; cols[2].rows = N;
+    cols[2].bytes = fb; cols[2].ends = fe; cols[2].arr.code = 0xE1;
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "arrays_media.vcol");
+    must(w5_write(p, cols, 3, &w, e, sizeof e), "arrays_media.vcol", e);
+    free(fb);
+}
+
+static void gen_related(const char *dir) {
+    enum { N = 2000 };
+    int64_t cust[N], city[N], state[N], a[N], b[N], sum[N];
+    rng_s = 0xDEADBEEF42ull;
+    for (int i = 0; i < N; i++) {
+        cust[i] = (int64_t)(rng() % 20);
+        city[i] = cust[i] % 5;
+        state[i] = city[i] % 2;
+        a[i] = (int64_t)(rng() % 1000);
+        b[i] = (int64_t)(rng() % 1000);
+        sum[i] = a[i] + b[i];
+    }
+    W5In cols[] = {
+        mk_num("cust", 'i', 8, cust, N, NULL), mk_num("city", 'i', 8, city, N, NULL),
+        mk_num("state", 'i', 8, state, N, NULL), mk_num("a", 'i', 8, a, N, NULL),
+        mk_num("b", 'i', 8, b, N, NULL), mk_num("sum", 'i', 8, sum, N, NULL)
+    };
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "related.vcol");
+    must(w5_write(p, cols, 6, &w, e, sizeof e), "related.vcol", e);
+}
+
+static void gen_hashdir(const char *dir) {
+    enum { N = 4096 };
+    int64_t id[N];
+    const char *keys[N];
+    char *own[N];
+    rng_s = 0x9988776655443322ull;
+    for (int i = 0; i < N; i++) {
+        id[i] = (int64_t)rng();
+        own[i] = (char *)malloc(32);
+        snprintf(own[i], 32, "k-%08x", (uint32_t)(id[i] & 0xFFFFFFFFu));
+        keys[i] = own[i];
+    }
+    uint8_t *kb; uint64_t *ke;
+    build_text(keys, N, NULL, &kb, &ke);
+    W5In cols[] = {
+        mk_num("id", 'i', 8, id, N, NULL),
+        mk_text("k", kb, ke, N, NULL)
+    };
+    static const char *const hd[] = {"id", "k"};
+    static const uint8_t seed[16] = {'V','C','O','L','H','D','I','S','E','E','D','0','0','0','0','1'};
+    W5Write w; w5_write_defaults(&w);
+    w.chunk_bytes = 2048;
+    w.hash_dir = hd; w.nhash_dir = 2;
+    w.seed = seed;
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "hashdir.vcol");
+    must(w5_write(p, cols, 2, &w, e, sizeof e), "hashdir.vcol", e);
+    free(kb); free(ke);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+static void gen_lzma_optimize(const char *dir) {
+    static const char *para =
+        "The quick brown fox jumps over the lazy dog while the columnar storage format encodes structured tables, "
+        "documents, media assets, and dense tensors into a single memory-mappable binary archive with checksums. ";
+    enum { N = 40 };
+    const char *ps[N];
+    char *own[N];
+    for (int i = 0; i < N; i++) {
+        own[i] = (char *)malloc(1024);
+        snprintf(own[i], 1024, "%s%s%s(entry %d) ", para, para, para, i);
+        ps[i] = own[i];
+    }
+    uint8_t *pb; uint64_t *pe;
+    build_text(ps, N, NULL, &pb, &pe);
+    W5In col = mk_text("prose", pb, pe, N, NULL);
+    W5Write w; w5_write_defaults(&w);
+    w.optimize = 1;
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "lzma_optimize.vcol");
+    must(w5_write(p, &col, 1, &w, e, sizeof e), "lzma_optimize.vcol", e);
+    free(pb); free(pe);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : "conformance";
+    gen_numeric(dir);
+    gen_text_nulls(dir);
+    gen_clustered(dir);
+    gen_dates_decimals_labels(dir);
+    gen_documents(dir);
+    gen_arrays_media(dir);
+    gen_related(dir);
+    gen_hashdir(dir);
+    gen_lzma_optimize(dir);
+    printf("generated 9 v5 conformance vectors in %s\n", dir);
+    return 0;
+}

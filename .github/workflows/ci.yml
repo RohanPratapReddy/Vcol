@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read          # least privilege
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build-and-test:
+    name: build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - name: install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev zlib1g-dev libssl-dev
+      - name: install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install zstd openssl@3
+      - name: build and test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          make -f vcol/mkfile/Makefile all
+          make -f vcol/mkfile/Makefile check
+          make -f vcol/mkfile/Makefile install PREFIX="${{ runner.temp }}/vcol-inst"
+      - name: build and test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ZSTD_PREFIX="$(brew --prefix zstd)"
+          OSSL_PREFIX="$(brew --prefix openssl@3)"
+          make -f vcol/mkfile/Makefile all ZSTD_CFLAGS="-I$ZSTD_PREFIX/include -I$OSSL_PREFIX/include" ZSTD_LIBS="-L$ZSTD_PREFIX/lib -L$OSSL_PREFIX/lib -lzstd"
+          make -f vcol/mkfile/Makefile check ZSTD_CFLAGS="-I$ZSTD_PREFIX/include -I$OSSL_PREFIX/include" ZSTD_LIBS="-L$ZSTD_PREFIX/lib -L$OSSL_PREFIX/lib -lzstd"
+          make -f vcol/mkfile/Makefile install PREFIX="${{ runner.temp }}/vcol-inst"
+
+  sanitizers-and-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - run: sudo apt-get update && sudo apt-get install -y clang libzstd-dev zlib1g-dev libssl-dev
+      - name: ASan + UBSan (tests and cross-check)
+        run: make -f vcol/mkfile/Makefile asan
+      - name: libFuzzer smoke runs (30 s each)
+        run: |
+          make -f vcol/mkfile/Makefile fuzz
+          mkdir -p build/corpus_read build/corpus_cross build/corpus_patch
+          cp conformance/*.vcol build/corpus_read/
+          cp conformance/*.vcol build/corpus_cross/
+          ./build/fuzz_read -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_read
+          ./build/fuzz_cross -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_cross
+          ./build/fuzz_patch -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_patch

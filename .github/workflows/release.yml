@@ -1,0 +1,161 @@
+name: release
+
+# Runs only when a tag v* is pushed (for example v0.0.0). The tag must equal the version in vcol/pyproject.toml.
+# Publishing uses PyPI Trusted Publishing (OpenID Connect): there is no API token anywhere.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read          # least privilege: jobs that need more (the publish jobs: id-token) say so themselves
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"     # run the JavaScript actions on Node.js 24 (they default to 20)
+
+jobs:
+  sdist:
+    name: source distribution
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: tag must equal the package version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=$(python - <<'PY'
+          import tomllib
+          print(tomllib.load(open("vcol/pyproject.toml", "rb"))["project"]["version"])
+          PY
+          )
+          i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/vcol/__init__.py)
+          c=$(sed -n 's/.*vcol_version(void) { return "\(.*\)"; }/\1/p' vcol/src/vcol/vcol.c)
+          echo "tag=$TAG pyproject=$v __init__=$i libvcol=$c"
+          [ "$TAG" = "v$v" ] && [ "$v" = "$i" ] && [ "$v" = "$c" ]
+      - name: build the sdist
+        run: python -m pip install -U build twine && python -m build --sdist vcol --outdir dist && python -m twine check dist/*
+      - name: the sdist builds and works on its own
+        run: |
+          python -m venv /tmp/sdist-venv
+          VCOL_REQUIRE_C=1 /tmp/sdist-venv/bin/pip install dist/*.tar.gz
+          cd /tmp && /tmp/sdist-venv/bin/python -c "import vcol, numpy as np; vcol.write_table({'a': np.arange(1000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(vcol.__version__, type(t.r).__name__)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  wheels:
+    name: wheels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: pypa/cibuildwheel@e5486e0b831d3a4954f271c2a053fbbc0e227d6a  # v2.23
+        with:
+          package-dir: vcol
+          output-dir: wheelhouse
+        env:
+          # one wheel per Python version: the extension is built against the Python and NumPy C APIs (not the stable ABI)
+          VCOL_REQUIRE_C: "1"
+          CIBW_ENVIRONMENT_PASS_LINUX: VCOL_REQUIRE_C
+          CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28           # the default image has GCC 10.2, too old to build NumPy for the test step
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
+          CIBW_ARCHS_MACOS: "arm64"
+          # release wheels link libzstd statically (a pinned, checksum-verified source release built by packaging/build_static_zstd.sh): they do not load libzstd.so by name
+          CIBW_BEFORE_ALL_LINUX: "(yum install -y zlib-devel || apk add zlib-dev || true) && sh packaging/build_static_zstd.sh /opt/zstd-static"
+          CIBW_ENVIRONMENT_LINUX: "VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static"
+          CIBW_BEFORE_ALL_MACOS: 'sh "$GITHUB_WORKSPACE/vcol/packaging/build_static_zstd.sh" "$HOME/zstd-static"'
+          CIBW_ENVIRONMENT_MACOS: 'VCOL_REQUIRE_C=1 VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static"'
+          # Windows: MinGW-w64 (UCRT, the same C runtime as Python) from the MSYS2 on the runner, with zlib and zstd linked statically (see vcol/setup.py)
+          CIBW_BEFORE_ALL_WINDOWS: "C:\\msys64\\usr\\bin\\bash.exe -lc \"pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd\""
+          CIBW_ENVIRONMENT_WINDOWS: 'PATH="C:\\msys64\\ucrt64\\bin;$PATH" VCOL_REQUIRE_C=1'
+          CIBW_TEST_REQUIRES: "pyarrow openpyxl"
+          CIBW_TEST_COMMAND: "python -c \"import os; os.environ['VCOL_ZSTD_LIBRARY'] = '/nonexistent'; import vcol, numpy as np; vcol.write_table({'a': np.arange(100000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(type(t.r).__name__)\""
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  testpypi:
+    name: publish to TestPyPI
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    environment: testpypi        # protected in the repository settings; must match the pending publisher on test.pypi.org
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  testpypi-install:
+    name: install from TestPyPI
+    needs: testpypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: install the uploaded version and use it
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#v}
+          python -m venv /tmp/tp
+          for i in 1 2 3 4 5 6; do
+            /tmp/tp/bin/pip install --only-binary=:all: -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple "vcol==$v" && break
+            echo "not visible yet, waiting"; sleep 20
+          done
+          cd /tmp && /tmp/tp/bin/python -c "import vcol, numpy as np; assert vcol.__version__ == '$v'; vcol.write_table({'a': np.arange(1000)}, 'x.vcol'); t = vcol.Table('x.vcol'); assert t.fetch({'a': 5}).tolist() == [5]; t.verify(); print(vcol.__version__, type(t.r).__name__)"
+
+  publish:
+    name: publish to PyPI
+    needs: testpypi-install      # only after the TestPyPI upload installs and works
+    runs-on: ubuntu-latest
+    environment: pypi            # protected in the repository settings; must match the pending publisher on PyPI
+    permissions:
+      id-token: write            # lets PyPI verify this run through OpenID Connect
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1

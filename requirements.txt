@@ -1,0 +1,12 @@
+# System C libraries required to build _vcol (vcol/src/vcol/pyport.c + vcol.c):
+#   libzstd (with ZDICT), zlib, OpenSSL libcrypto
+
+# Build tools
+setuptools>=68.0
+wheel
+
+# Optional integrations (lazy-imported by vcol/src/py/vcol.py and pyport.c)
+numpy>=1.24
+pandas>=2.0
+pyarrow>=14.0
+torch>=2.0
