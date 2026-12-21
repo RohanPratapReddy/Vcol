@@ -242,3 +242,6 @@ vcol/tests/table_check
 vcol/tests/table_check_asan
 vcol/tests/filter_check
 vcol/tests/filter_check_asan
+
+# Root C build directory
+/build/

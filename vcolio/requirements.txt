@@ -1,5 +1,0 @@
-# Runtime dependencies of vcolio (the same list as [project].dependencies in pyproject.toml).
-# vcol is not on PyPI yet: install it from this repository first (pip install ./vcol) or use ../requirements.txt.
-# pandas, polars and pyarrow are optional: see vcol/requirements-extras.txt
-vcol>=0.9.0
-numpy>=1.26

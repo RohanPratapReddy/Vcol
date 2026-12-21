@@ -1,4 +1,0 @@
-# Runtime dependencies of the vcol package (the same list as [project].dependencies in pyproject.toml).
-# Lowest versions the test suite was run against: numpy 1.26.4, zstandard 0.22.0 (Python 3.10).
-numpy>=1.26
-zstandard>=0.22

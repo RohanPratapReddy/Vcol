@@ -1,0 +1,529 @@
+/* Pure-C test suite for vcol version 5 (v0.0.0).
+ * Uses $TMPDIR (or build/test_tmp) — never /tmp. Cleans up its own temporary directory. */
+#define _GNU_SOURCE
+#include "../vcol/vcol.h"
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0, g_fail = 0;
+static char g_dir[256];
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); g_fail++; return; } \
+} while (0)
+
+#define CHECKF(cond, fmt, ...) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL %s:%d: " fmt "\n", __FILE__, __LINE__, __VA_ARGS__); g_fail++; return; } \
+} while (0)
+
+static void run_test(const char *name, void (*fn)(void)) {
+    int before = g_fail;
+    fn();
+    if (g_fail == before) { g_pass++; printf("  PASS  %s\n", name); }
+    else printf("  FAIL  %s\n", name);
+}
+static void tpath(char *out, size_t cap, const char *name) {
+    snprintf(out, cap, "%s/%s", g_dir, name);
+}
+static W5In mk_num(const char *name, char nk, int nw, const void *vals, uint64_t rows, const uint8_t *valid) {
+    W5In c = {0};
+    c.kind = W5I_NUMBERS; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name);
+    c.rows = rows; c.valid = valid; c.nk = nk; c.nw = nw; c.values = vals;
+    return c;
+}
+static W5In mk_text(const char *name, const uint8_t *bytes, const uint64_t *ends, uint64_t rows, const uint8_t *valid) {
+    W5In c = {0};
+    c.kind = W5I_TEXT; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name);
+    c.rows = rows; c.valid = valid; c.bytes = bytes; c.ends = ends;
+    return c;
+}
+static void build_text(const char *const *strs, uint64_t n, const uint8_t *valid, uint8_t **out_b, uint64_t **out_e) {
+    uint64_t total = 0;
+    uint64_t *ends = (uint64_t *)malloc(n * 8 + 8);
+    for (uint64_t i = 0; i < n; i++) {
+        size_t l = (valid && !valid[i]) || !strs[i] ? 0 : strlen(strs[i]);
+        total += l;
+        ends[i] = total;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total + 1);
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        size_t l = (valid && !valid[i]) || !strs[i] ? 0 : strlen(strs[i]);
+        if (l) { memcpy(buf + at, strs[i], l); at += l; }
+    }
+    *out_b = buf; *out_e = ends;
+}
+static uint64_t rng_s = 0x5A17C0FFEE123456ull;
+static uint64_t rng(void) {
+    uint64_t x = rng_s;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    rng_s = x;
+    return x;
+}
+
+static void test_types_roundtrip(void) {
+    enum { N = 512 };
+    int8_t ci8[N]; int32_t ci32[N]; int64_t ci64[N], ts[N], dec[N];
+    uint64_t cu64[N]; double cf8[N]; uint8_t cb[N], cv[N];
+    uint32_t ch[N], nom[N];
+    static const char *lvl[] = {"cat", "dog", "bird"};
+    uint8_t *lb; uint64_t *le;
+    build_text(lvl, 3, NULL, &lb, &le);
+    for (int i = 0; i < N; i++) {
+        cv[i] = (uint8_t)(i % 11 != 0);
+        ci8[i] = (int8_t)((i % 200) - 100);
+        ci32[i] = i * 7919 - 100000;
+        ci64[i] = (int64_t)i * 1000003LL - 50000000LL;
+        cu64[i] = (uint64_t)i * 0x9E3779B9ull;
+        cf8[i] = (double)(i - 256) * 0.5;
+        cb[i] = (uint8_t)(i & 1);
+        ts[i] = 1700000000000LL + (int64_t)i * 1000LL;
+        dec[i] = (int64_t)(i - 100) * 25;
+        ch[i] = cv[i] ? (uint32_t)('a' + (i % 26)) : 0;
+        nom[i] = cv[i] ? (uint32_t)(i % 3) : 0;
+    }
+    cf8[1] = -0.0; cf8[2] = INFINITY; cf8[3] = -INFINITY; cf8[4] = NAN;
+    W5In cols[10] = {
+        mk_num("i8", 'i', 1, ci8, N, NULL), mk_num("i32", 'i', 4, ci32, N, cv),
+        mk_num("i64", 'i', 8, ci64, N, NULL), mk_num("u64", 'u', 8, cu64, N, NULL),
+        mk_num("f8", 'f', 8, cf8, N, cv), mk_num("b", 'b', 1, cb, N, NULL),
+    };
+    cols[6].kind = W5I_DATETIME; cols[6].name = (const uint8_t *)"ts"; cols[6].name_len = 2; cols[6].rows = N; cols[6].values = ts; cols[6].unit = 7; cols[6].valid = cv;
+    cols[7].kind = W5I_DECIMAL;  cols[7].name = (const uint8_t *)"dec"; cols[7].name_len = 3; cols[7].rows = N; cols[7].values = dec; cols[7].places = 2;
+    cols[8].kind = W5I_CHAR;     cols[8].name = (const uint8_t *)"ch"; cols[8].name_len = 2; cols[8].rows = N; cols[8].codes = ch; cols[8].valid = cv;
+    cols[9].kind = W5I_LABELS;   cols[9].name = (const uint8_t *)"nom"; cols[9].name_len = 3; cols[9].rows = N; cols[9].codes = nom; cols[9].lbytes = lb; cols[9].lends = le; cols[9].nlevels = 3; cols[9].valid = cv;
+
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "types.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, cols, 10, &w, e, sizeof e) == 0, "write: %s", e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "open: %s", e);
+    CHECKF(w5r_verify(r, e, sizeof e) == 0, "verify: %s", e);
+    CHECK(w5r_rows(r) == N && w5r_ncols(r) == 10, "dims");
+
+    W5Val v = {0};
+    CHECKF(w5r_values(r, 1, 0, N, &v, e, sizeof e) == 0, "read i32: %s", e);
+    CHECK(v.valid != NULL, "i32 valid");
+    for (int i = 0; i < N; i++) {
+        CHECK(v.valid[i] == cv[i], "i32 valid[i]");
+        if (cv[i]) CHECK(((int32_t *)v.data)[i] == ci32[i], "i32 val");
+    }
+    w5v_free(&v);
+
+    CHECKF(w5r_values(r, 4, 0, N, &v, e, sizeof e) == 0, "read f8: %s", e);
+    CHECK(isinf(((double *)v.data)[2]) && ((double *)v.data)[2] > 0, "+inf");
+    CHECK(isinf(((double *)v.data)[3]) && ((double *)v.data)[3] < 0, "-inf");
+    CHECK(isnan(((double *)v.data)[4]), "nan");
+    CHECK(signbit(((double *)v.data)[1]), "-0.0");
+    w5v_free(&v);
+
+    CHECKF(w5r_values(r, 7, 0, N, &v, e, sizeof e) == 0, "read dec: %s", e);
+    CHECK(v.kind == W5V_DECIMAL && v.places == 2, "dec meta");
+    for (int i = 0; i < N; i++) CHECK(((int64_t *)v.data)[i] == dec[i], "dec val");
+    w5v_free(&v);
+
+    CHECKF(w5r_values(r, 9, 0, N, &v, e, sizeof e) == 0, "read nom: %s", e);
+    CHECK(v.kind == W5V_LABELS && v.nlevels == 3, "nom meta");
+    for (int i = 0; i < N; i++) if (cv[i]) CHECK(((uint32_t *)v.data)[i] == nom[i], "nom val");
+    w5v_free(&v);
+
+    w5r_close(r);
+    free(lb); free(le);
+}
+
+static void test_text_vocab_and_cluster(void) {
+    enum { N = 400 };
+    const char *ss[N]; char *own[N]; uint8_t valid[N];
+    for (int i = 0; i < N; i++) {
+        valid[i] = (uint8_t)(i % 13 != 0);
+        own[i] = (char *)malloc(64);
+        snprintf(own[i], 64, "item-%03d-%s", i % 20, (i & 1) ? "alpha" : "beta-\xc3\xa9");
+        ss[i] = own[i];
+    }
+    uint8_t *tb; uint64_t *te;
+    build_text(ss, N, valid, &tb, &te);
+    int64_t k[N];
+    for (int i = 0; i < N; i++) k[i] = (N - i) % 50;
+    W5In cols[] = { mk_num("k", 'i', 8, k, N, NULL), mk_text("s", tb, te, N, valid) };
+    W5Write w; w5_write_defaults(&w);
+    w.vocabulary = 1;
+    w.cluster_by = (const uint8_t *)"k"; w.cluster_len = 1;
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "cluster.vcol");
+    CHECKF(w5_write(p, cols, 2, &w, e, sizeof e) == 0, "write: %s", e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "open: %s", e);
+    CHECK(w5r_cluster(r) == 0, "cluster col");
+    uint64_t *orig = w5r_original_rows(r, e, sizeof e);
+    CHECK(orig != NULL, "orig rows");
+    free(orig);
+    W5Val v = {0};
+    CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "read k: %s", e);
+    for (int i = 1; i < N; i++) CHECK(((int64_t *)v.data)[i - 1] <= ((int64_t *)v.data)[i], "sorted");
+    w5v_free(&v);
+    uint64_t *rows = NULL, nr = 0;
+    CHECKF(w5r_find(r, 0, (const uint8_t *)"7", 1, (const uint8_t *)"7", 1, &rows, &nr, e, sizeof e) == 0, "find k=7: %s", e);
+    CHECK(nr == N / 50, "find count");
+    free(rows);
+    w5r_close(r);
+    free(tb); free(te);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+static void test_documents_and_hash_key(void) {
+    enum { N = 64 };
+    const char *docs[N], *keys[N]; char *own[N], *kown[N];
+    for (int i = 0; i < N; i++) {
+        kown[i] = (char *)malloc(16);
+        snprintf(kown[i], 16, "u%d", i);
+        keys[i] = kown[i];
+        own[i] = (char *)malloc(96);
+        snprintf(own[i], 96, "{\"id\":\"u%d\",\"val\":%d,\"nested\":{\"ok\":true}}", i, i * 3);
+        docs[i] = own[i];
+    }
+    uint8_t *db, *kb; uint64_t *de, *ke;
+    build_text(docs, N, NULL, &db, &de);
+    build_text(keys, N, NULL, &kb, &ke);
+    W5In cols[2] = {0};
+    cols[0] = mk_text("id", kb, ke, N, NULL);
+    cols[1].kind = W5I_DOCS; cols[1].name = (const uint8_t *)"d"; cols[1].name_len = 1;
+    cols[1].rows = N; cols[1].bytes = db; cols[1].ends = de; cols[1].mode = 2;
+    cols[1].key = (const uint8_t *)"id"; cols[1].key_len = 2;
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "docs.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, cols, 2, &w, e, sizeof e) == 0, "write: %s", e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "open: %s", e);
+    int64_t got = w5r_row_of(r, 1, 0, (const uint8_t *)"u19", 3, 0, e, sizeof e);
+    CHECK(got == 19, "row_of u19");
+    int64_t miss = w5r_row_of(r, 1, 0, (const uint8_t *)"nope", 4, 0, e, sizeof e);
+    CHECK(miss == -1, "row_of miss");
+    WJBuf jb = {0};
+    CHECKF(w5r_field(r, 1, 19, (const uint8_t *)"val", 3, &jb, e, sizeof e) == 0, "field val: %s", e);
+    CHECK(jb.n == 2 && !memcmp(jb.p, "57", 2), "field val == 57");
+    jb.n = 0;
+    CHECKF(w5r_fields(r, 1, &jb, e, sizeof e) == 0, "fields: %s", e);
+    CHECK(jb.n > 10, "fields non-empty");
+    free(jb.p);
+    w5r_close(r);
+    free(db); free(de); free(kb); free(ke);
+    for (int i = 0; i < N; i++) { free(own[i]); free(kown[i]); }
+}
+
+static void test_lossy_codecs_and_related(void) {
+    enum { N = 64, H = 16, W = 16 };
+    uint8_t imgs[N * H * W];
+    for (int i = 0; i < N; i++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                imgs[i * H * W + y * W + x] = (uint8_t)((x * 10 + y * 6 + i * 2) & 255);
+    uint32_t shape[2] = {H, W};
+    W5In col = {0};
+    col.kind = W5I_ARRAY; col.name = (const uint8_t *)"img"; col.name_len = 3; col.rows = N;
+    col.arr = (W5Arr){0xE1, 'u', 1, imgs, 2, shape, NULL, 1, 5.0, 0, 0};
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "lossy.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "open: %s", e);
+    W5Val v = {0};
+    CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "read: %s", e);
+    double sse = 0;
+    for (int i = 0; i < N * H * W; i++) {
+        double d = (double)v.data[i] - (double)imgs[i];
+        sse += d * d;
+    }
+    double rmse = sqrt(sse / (double)(N * H * W));
+    CHECKF(rmse <= 5.01, "rmse %f > 5.0", rmse);
+    w5v_free(&v);
+    w5r_close(r);
+}
+
+static void test_lzma_and_budget(void) {
+    static const char *para =
+        "Columnar storage with bounded programs, checksums, independent checking, and built-in LZMA coding "
+        "without external liblzma dependencies. ";
+    enum { N = 32 };
+    const char *ss[N]; char *own[N];
+    for (int i = 0; i < N; i++) {
+        own[i] = (char *)malloc(512);
+        snprintf(own[i], 512, "%s%srow=%d", para, para, i);
+        ss[i] = own[i];
+    }
+    uint8_t *tb; uint64_t *te;
+    build_text(ss, N, NULL, &tb, &te);
+    W5In col = mk_text("txt", tb, te, N, NULL);
+    char p1[512], p2[512], e[512] = "";
+    tpath(p1, sizeof p1, "lzma_opt.vcol");
+    tpath(p2, sizeof p2, "lzma_bud.vcol");
+    W5Write w; w5_write_defaults(&w); w.optimize = 1;
+    CHECKF(w5_write(p1, &col, 1, &w, e, sizeof e) == 0, "opt write: %s", e);
+    W5R *r = w5r_open(p1, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "opt verify: %s", e);
+    w5r_close(r);
+    w5_write_defaults(&w); w.budget = 0.5;
+    CHECKF(w5_write(p2, &col, 1, &w, e, sizeof e) == 0, "budget write: %s", e);
+    r = w5r_open(p2, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "budget verify: %s", e);
+    w5r_close(r);
+    free(tb); free(te);
+    for (int i = 0; i < N; i++) free(own[i]);
+}
+
+static void test_hashdir(void) {
+    enum { N = 40000 };
+    int64_t *ids = (int64_t *)malloc(N * sizeof *ids);
+    double *flts = (double *)malloc(N * sizeof *flts);
+    char **own = (char **)malloc(N * sizeof *own);
+    const char **strs = (const char **)malloc(N * sizeof *strs);
+    rng_s = 0x1122334455667788ull;
+    for (int i = 0; i < N; i++) {
+        ids[i] = (int64_t)rng();
+        flts[i] = (double)(i == 100 ? -0.0 : (double)(i % 10000) * 0.25);
+        own[i] = (char *)malloc(32);
+        snprintf(own[i], 32, "key-%08x", (uint32_t)(i * 2654435761u));
+        strs[i] = own[i];
+    }
+    ids[12345] = 424242424242LL;
+    int64_t target_id = 424242424242LL;
+    char target_s[32];
+    snprintf(target_s, sizeof target_s, "%s", strs[25000]);
+    uint8_t *sb; uint64_t *se;
+    build_text(strs, N, NULL, &sb, &se);
+    W5In cols[] = {
+        mk_num("id", 'i', 8, ids, N, NULL),
+        mk_num("flt", 'f', 8, flts, N, NULL),
+        mk_text("s", sb, se, N, NULL)
+    };
+    char p_no[512], p_hd[512], e[512] = "";
+    tpath(p_no, sizeof p_no, "hd_no.vcol");
+    tpath(p_hd, sizeof p_hd, "hd_yes.vcol");
+
+    W5Write w; w5_write_defaults(&w);
+    w.chunk_bytes = 2048;
+    CHECKF(w5_write(p_no, cols, 3, &w, e, sizeof e) == 0, "write no-hd: %s", e);
+    static const char *const hd[] = {"id", "flt", "s"};
+    w.hash_dir = hd; w.nhash_dir = 3;
+    CHECKF(w5_write(p_hd, cols, 3, &w, e, sizeof e) == 0, "write hd: %s", e);
+
+    char qid[64];
+    snprintf(qid, sizeof qid, "%lld", (long long)target_id);
+    W5R *r_no = w5r_open(p_no, 0, 0, 2, e, sizeof e);
+    W5R *r_hd = w5r_open(p_hd, 0, 0, 2, e, sizeof e);
+    CHECK(r_no && r_hd, "open both");
+
+    uint64_t st_no[2], st_hd[2], *got_no = NULL, n_no = 0, *got_hd = NULL, n_hd = 0;
+    v5_stats(w5r_core(r_no), st_no, 1);
+    CHECKF(w5r_find(r_no, 0, (const uint8_t *)qid, strlen(qid), (const uint8_t *)qid, strlen(qid), &got_no, &n_no, e, sizeof e) == 0, "find no-hd: %s", e);
+    v5_stats(w5r_core(r_no), st_no, 1);
+
+    v5_stats(w5r_core(r_hd), st_hd, 1);
+    CHECKF(w5r_find(r_hd, 0, (const uint8_t *)qid, strlen(qid), (const uint8_t *)qid, strlen(qid), &got_hd, &n_hd, e, sizeof e) == 0, "find hd: %s", e);
+    v5_stats(w5r_core(r_hd), st_hd, 1);
+
+    CHECK(n_no == 1 && n_hd == 1 && got_no[0] == 12345 && got_hd[0] == 12345, "id match");
+    CHECKF(st_hd[1] * 4 < st_no[1], "hashdir should read far fewer bytes: hd=%llu no=%llu", (unsigned long long)st_hd[1], (unsigned long long)st_no[1]);
+    free(got_no); free(got_hd);
+
+    /* float -0.0 == 0.0 */
+    CHECKF(w5r_find(r_hd, 1, (const uint8_t *)"0", 1, (const uint8_t *)"0", 1, &got_hd, &n_hd, e, sizeof e) == 0, "find 0.0: %s", e);
+    CHECK(n_hd >= 1 && got_hd[0] == 0 && got_hd[1] == 100, "float -0.0 normalized");
+    free(got_hd);
+
+    /* text exact lookup */
+    CHECKF(w5r_find(r_hd, 2, (const uint8_t *)target_s, strlen(target_s), (const uint8_t *)target_s, strlen(target_s), &got_hd, &n_hd, e, sizeof e) == 0, "find s: %s", e);
+    CHECK(n_hd == 1 && got_hd[0] == 25000, "text match");
+    free(got_hd);
+
+    /* absent value */
+    CHECKF(w5r_find(r_hd, 0, (const uint8_t *)"999999999999", 12, (const uint8_t *)"999999999999", 12, &got_hd, &n_hd, e, sizeof e) == 0, "find miss: %s", e);
+    CHECK(n_hd == 0, "miss == 0");
+    free(got_hd);
+
+    w5r_close(r_no);
+    w5r_close(r_hd);
+
+    /* update renews vcol.hashdir */
+    int64_t new_id = 777777777777LL;
+    W5In upd = mk_num("id", 'i', 8, &new_id, 1, NULL);
+    W5Write uw; w5_write_defaults(&uw);
+    uw.chunk_bytes = 2048;
+    CHECKF(w5_update(p_hd, 12345, &upd, 1, &uw, e, sizeof e) == 0, "update: %s", e);
+    r_hd = w5r_open(p_hd, 0, 0, 2, e, sizeof e);
+    CHECK(r_hd != NULL, "reopen after update");
+    CHECK(w5r_find(r_hd, 0, (const uint8_t *)qid, strlen(qid), (const uint8_t *)qid, strlen(qid), &got_hd, &n_hd, e, sizeof e) == 0 && n_hd == 0, "old id gone");
+    free(got_hd);
+    CHECK(w5r_find(r_hd, 0, (const uint8_t *)"777777777777", 12, (const uint8_t *)"777777777777", 12, &got_hd, &n_hd, e, sizeof e) == 0 && n_hd == 1 && got_hd[0] == 12345, "new id found");
+    free(got_hd);
+    w5r_close(r_hd);
+
+    free(ids); free(flts); free(sb); free(se);
+    for (int i = 0; i < N; i++) free(own[i]);
+    free(own); free(strs);
+}
+
+static void test_readahead_window(void) {
+    enum { N = 131072 };
+    uint64_t *vals = (uint64_t *)malloc(N * sizeof *vals);
+    rng_s = 0xABCDEF0123456789ull;
+    for (int i = 0; i < N; i++) vals[i] = rng();
+    W5In col = mk_num("x", 'u', 8, vals, N, NULL);
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "stream.vcol");
+    W5Write w; w5_write_defaults(&w);
+    w.chunk_bytes = 8192;
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "write: %s", e);
+
+    int prev = v9_get_no_mmap();
+    v9_set_no_mmap(1);
+    V5File *f = v5_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(f != NULL, "open no_mmap: %s", e);
+    uint64_t w0 = v5_readahead_window(f);
+    CHECK(w0 == (256ull << 10), "initial window 256 KiB");
+    uint64_t *buf = (uint64_t *)malloc(1024 * sizeof *buf);
+    uint64_t st[2];
+    v5_stats(f, st, 1);
+    uint64_t max_w = w0;
+    for (uint64_t off = 0; off < N; off += 1024) {
+        uint64_t cnt = 1024;
+        CHECKF(v5_read(f, 0, &off, &cnt, 1, (uint8_t *)buf, cnt * 8, e, sizeof e) == 0, "seq read: %s", e);
+        CHECK(!memcmp(buf, vals + off, cnt * 8), "seq data match");
+        uint64_t cur = v5_readahead_window(f);
+        if (cur > max_w) max_w = cur;
+    }
+    v5_stats(f, st, 1);
+    CHECKF(max_w > w0, "window should grow on sequential scan: w0=%llu max=%llu", (unsigned long long)w0, (unsigned long long)max_w);
+    CHECKF(st[0] < 64, "buffered sequential reads should do fewer syscalls than chunks: reads=%llu", (unsigned long long)st[0]);
+
+    /* random jumps shrink window */
+    uint64_t jumps[] = {N - 1024, 0, N / 2, 1024 * 3, N - 4096, 1024 * 7, N / 3, 1024 * 2, N - 8192, 0};
+    for (size_t j = 0; j < sizeof jumps / sizeof *jumps; j++) {
+        uint64_t cnt = 1024;
+        CHECKF(v5_read(f, 0, &jumps[j], &cnt, 1, (uint8_t *)buf, cnt * 8, e, sizeof e) == 0, "rand read: %s", e);
+        CHECK(!memcmp(buf, vals + jumps[j], cnt * 8), "rand data match");
+    }
+    CHECKF(v5_readahead_window(f) < max_w, "window should shrink on random access: cur=%llu max=%llu", (unsigned long long)v5_readahead_window(f), (unsigned long long)max_w);
+
+    v5_close(f);
+    v9_set_no_mmap(prev);
+    free(buf);
+    free(vals);
+}
+
+static void test_container_edits_and_repair(void) {
+    enum { N = 100 };
+    int64_t a[N], b[N];
+    for (int i = 0; i < N; i++) { a[i] = i; b[i] = i * 10; }
+    W5In cols[] = { mk_num("a", 'i', 8, a, N, NULL), mk_num("b", 'i', 8, b, N, NULL) };
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "box.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, cols, 2, &w, e, sizeof e) == 0, "write: %s", e);
+
+    uint64_t gen = 0;
+    CHECKF(w5_append(p, cols, 2, &w, &gen, e, sizeof e) == 0, "append: %s", e);
+    uint64_t gens, rows; uint32_t segs;
+    CHECKF(w5box_verify_chain(p, &gens, &segs, &rows, e, sizeof e) == 0, "verify_chain: %s", e);
+    CHECK(segs == 2 && rows == 2 * N, "chain stats");
+
+    /* simulate truncated append and repair */
+    FILE *fp = fopen(p, "ab");
+    CHECK(fp != NULL, "fopen ab");
+    uint8_t junk[32] = {1, 2, 3, 4};
+    fwrite(junk, 1, sizeof junk, fp);
+    fclose(fp);
+    char status[128]; uint64_t cut = 0;
+    CHECKF(w5box_repair(p, 1, NULL, status, sizeof status, &cut, e, sizeof e) == 0, "repair: %s", e);
+    CHECK(!strcmp(status, "repaired"), "status repaired");
+    CHECKF(w5box_verify_chain(p, &gens, &segs, &rows, e, sizeof e) == 0, "verify after repair: %s", e);
+
+    CHECKF(w5_delete(p, 10, 5, &w, e, sizeof e) == 0, "delete: %s", e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL && w5set_rows(s) == 2 * N - 5, "rows after delete");
+    w5set_close(s);
+
+    CHECKF(w5_compact(p, &w, e, sizeof e) == 0, "compact: %s", e);
+    CHECK(w5box_is(p) == 0, "compacted is single file");
+}
+
+static void test_signatures_and_csv(void) {
+    enum { N = 10 };
+    int64_t a[N];
+    for (int i = 0; i < N; i++) a[i] = i;
+    W5In col = mk_num("a", 'i', 8, a, N, NULL);
+    char p[512], priv[512], pub[512], sig[512], csv[512], e[512] = "", fp[65], out[4200];
+    tpath(p, sizeof p, "sig.vcol");
+    tpath(priv, sizeof priv, "ed.key");
+    tpath(pub, sizeof pub, "ed.pub");
+    tpath(sig, sizeof sig, "sig.vcol.sig");
+    tpath(csv, sizeof csv, "dump.csv");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    CHECKF(w5_keygen(priv, pub, NULL, fp, e, sizeof e) == 0, "keygen: %s", e);
+    CHECKF(w5_sign(p, priv, sig, NULL, out, sizeof out, e, sizeof e) == 0, "sign: %s", e);
+    CHECKF(w5_check_sig(p, pub, sig, fp, e, sizeof e) == 0, "check_sig: %s", e);
+
+    /* CSV export and re-import */
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL, "open for dump");
+    FILE *f = fopen(csv, "wb");
+    CHECK(f != NULL, "fopen csv");
+    CHECKF(w5_dump(s, NULL, 0, NULL, 0, -1, 0, 0, 1, f, e, sizeof e) == 0, "dump csv: %s", e);
+    fclose(f);
+    w5set_close(s);
+
+    W5Keep keep = {0}; W5In *in = NULL; uint32_t nc = 0;
+    CHECKF(w5_read_csv(csv, &in, &nc, &keep, e, sizeof e) >= 0 && nc == 1 && in[0].rows == N, "read_csv: %s", e);
+    w5b_keep_free(&keep);
+
+    /* CLI smoke test: inspect + verify */
+    if (access("build/vcol", X_OK) == 0) {
+        char cmd[1024];
+        snprintf(cmd, sizeof cmd, "build/vcol verify %s >/dev/null", p);
+        CHECK(system(cmd) == 0, "cli verify");
+        snprintf(cmd, sizeof cmd, "build/vcol convert %s %s/cli.vcol --hash-dir a >/dev/null", csv, g_dir);
+        CHECK(system(cmd) == 0, "cli convert --hash-dir");
+        snprintf(cmd, sizeof cmd, "build/vcol find %s/cli.vcol a 5 >/dev/null", g_dir);
+        CHECK(system(cmd) == 0, "cli find");
+    }
+}
+
+static void rm_rf_dir(const char *d) {
+    char cmd[512];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+int main(void) {
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base || !strcmp(base, "/tmp")) base = "build/test_tmp";
+    mkdir("build", 0755);
+    mkdir(base, 0755);
+    snprintf(g_dir, sizeof g_dir, "%s/vcol_test_%d", base, (int)getpid());
+    if (mkdir(g_dir, 0700) != 0) { perror(g_dir); return 1; }
+
+    run_test("types_roundtrip", test_types_roundtrip);
+    run_test("text_vocab_and_cluster", test_text_vocab_and_cluster);
+    run_test("documents_and_hash_key", test_documents_and_hash_key);
+    run_test("lossy_codecs_and_related", test_lossy_codecs_and_related);
+    run_test("lzma_and_budget", test_lzma_and_budget);
+    run_test("hashdir", test_hashdir);
+    run_test("readahead_window", test_readahead_window);
+    run_test("container_edits_and_repair", test_container_edits_and_repair);
+    run_test("signatures_and_csv", test_signatures_and_csv);
+
+    rm_rf_dir(g_dir);
+    printf("\n%d passed, %d failed\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

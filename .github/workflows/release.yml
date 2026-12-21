@@ -44,7 +44,7 @@ jobs:
           PY
           )
           i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/vcol/__init__.py)
-          c=$(sed -n 's/.*vcol_version(void) { return "\(.*\)"; }/\1/p' vcol/native/vcol.c)
+          c=$(sed -n 's/.*vcol_version(void) { return "\(.*\)"; }/\1/p' vcol/src/vcol/vcol.c)
           echo "tag=$TAG pyproject=$v __init__=$i libvcol=$c"
           [ "$TAG" = "v$v" ] && [ "$v" = "$i" ] && [ "$v" = "$c" ]
       - name: build the sdist

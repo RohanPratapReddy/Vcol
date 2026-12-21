@@ -1,7 +1,0 @@
-# Optional libraries (each is a pyproject extra: convert, excel, pandas, polars, duckdb, all).
-# Lowest versions the test suite was run against: pyarrow 15.0.2, openpyxl 3.1.0, pandas 2.1.4 (Python 3.10).
-pyarrow>=15          # convert, to_arrow, every pandas / polars / DuckDB bridge
-openpyxl>=3.1        # .xlsx in and out
-pandas>=2.1          # vcol.read(engine="pandas"), Table.to_pandas()
-polars               # vcol.read(engine="polars"), Table.to_polars()
-duckdb               # SQL over a Table
