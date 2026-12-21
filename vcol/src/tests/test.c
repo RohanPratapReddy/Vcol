@@ -647,6 +647,223 @@ static void test_timetree(void) {
     free(ts);
 }
 
+static void test_semantic_strings(void) {
+    char e[512] = "";
+    enum { N = 400 };
+    static const char *const urls[] = {
+        "https://hr.eu.bbc.co.uk:8443/news/world?page=1#top",
+        "http://www.example.com/index.html",
+        "https://api.example.com/v1/items?id=42",
+        "https://sub.a.b.bbc.co.uk/article",
+        "http://192.168.1.10:8080/status",
+        "http://localhost:3000/health",
+        "https://user:pass@shop.example.co.in/cart",
+        "not-a-url-fallback"
+    };
+    static const char *const emails[] = {
+        "jane+work@hr.eu.bbc.co.uk",
+        "alice@example.com",
+        "bob@api.example.com",
+        "admin@[192.168.1.10]",
+        "support@bbc.co.uk",
+        "fallback-not-email"
+    };
+    static const char *const phones[] = {
+        "+1 6175550199",
+        "+1 (617) 555-0199 ext. 402",
+        "+39 0612345678",
+        "+91 9876543210",
+        "+44 8001111",
+        "+1-416-555-0144"
+    };
+    uint8_t *ub = NULL, *eb = NULL, *pb = NULL;
+    uint64_t *ue = (uint64_t *)malloc(N * 8), *ee = (uint64_t *)malloc(N * 8), *pe = (uint64_t *)malloc(N * 8);
+    uint8_t *uv = (uint8_t *)malloc(N);
+    uint64_t ul = 0, el = 0, pl = 0;
+    for (int i = 0; i < N; i++) {
+        uv[i] = (i % 50 == 0) ? 0 : 1;
+        const char *us = uv[i] ? urls[i % 8] : "";
+        const char *es = emails[i % 6];
+        const char *ps = phones[i % 6];
+        size_t un = strlen(us), en = strlen(es), pn = strlen(ps);
+        ub = (uint8_t *)realloc(ub, ul + un + 1); if (un) memcpy(ub + ul, us, un); ul += un; ue[i] = ul;
+        eb = (uint8_t *)realloc(eb, el + en + 1); memcpy(eb + el, es, en); el += en; ee[i] = el;
+        pb = (uint8_t *)realloc(pb, pl + pn + 1); memcpy(pb + pl, ps, pn); pl += pn; pe[i] = pl;
+    }
+    W5In cols[3] = {0};
+    cols[0].kind = W5I_URL;   cols[0].name = (const uint8_t *)"url";   cols[0].name_len = 3; cols[0].rows = N; cols[0].bytes = ub; cols[0].ends = ue; cols[0].valid = uv;
+    cols[1].kind = W5I_EMAIL; cols[1].name = (const uint8_t *)"email"; cols[1].name_len = 5; cols[1].rows = N; cols[1].bytes = eb; cols[1].ends = ee;
+    cols[2].kind = W5I_PHONE; cols[2].name = (const uint8_t *)"phone"; cols[2].name_len = 5; cols[2].rows = N; cols[2].bytes = pb; cols[2].ends = pe;
+
+    char p[512]; tpath(p, sizeof p, "semantic.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, cols, 3, &w, e, sizeof e) == 0, "sem write: %s", e);
+
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "sem verify: %s", e);
+
+    for (int c = 0; c < 3; c++) {
+        W5Val v = {0};
+        CHECKF(w5r_values(r, (uint32_t)c, 0, N, &v, e, sizeof e) == 0, "sem read col %d: %s", c, e);
+        CHECK(v.kind == W5V_BYTES, "sem bytes kind");
+        for (int i = 0; i < N; i++) {
+            if (c == 0 && !uv[i]) { CHECK(v.valid && !v.valid[i], "url null"); continue; }
+            const char *exp = c == 0 ? urls[i % 8] : c == 1 ? emails[i % 6] : phones[i % 6];
+            uint64_t a = i ? v.ends[i - 1] : 0, l = v.ends[i] - a;
+            CHECKF(l == strlen(exp) && !memcmp(v.bytes + a, exp, l), "col %d row %d mismatch: got '%.*s' exp '%s'", c, i, (int)l, (const char *)v.bytes + a, exp);
+        }
+        w5v_free(&v);
+    }
+
+    /* Domain lookup on URL5 (bbc.co.uk hits indices 0 and 3 mod 8, skipping nulls) */
+    uint64_t *found = NULL, nf = 0, exp_bbc = 0;
+    for (int i = 0; i < N; i++) if (uv[i] && (i % 8 == 0 || i % 8 == 3)) exp_bbc++;
+    CHECKF(w5r_url_find_domain(r, 0, "bbc", "co.uk", &found, &nf, e, sizeof e) == 0, "url domain find: %s", e);
+    CHECKF(nf == exp_bbc, "url domain bbc.co.uk count %llu != %llu", (unsigned long long)nf, (unsigned long long)exp_bbc);
+    free(found);
+
+    /* Domain lookup on EML5 (example.com hits indices 1 and 2 mod 6) */
+    uint64_t exp_ex = 0;
+    for (int i = 0; i < N; i++) if (i % 6 == 1 || i % 6 == 2) exp_ex++;
+    CHECKF(w5r_url_find_domain(r, 1, "example", "com", &found, &nf, e, sizeof e) == 0, "eml domain find: %s", e);
+    CHECKF(nf == exp_ex, "eml domain example.com count %llu != %llu", (unsigned long long)nf, (unsigned long long)exp_ex);
+    free(found);
+
+    /* Calling code lookup on PHN5 (+39 hits index 2 mod 6, preserving leading zero) */
+    uint64_t exp_it = 0;
+    for (int i = 0; i < N; i++) if (i % 6 == 2) exp_it++;
+    CHECKF(w5r_phone_find_cc(r, 2, "39", &found, &nf, e, sizeof e) == 0, "phone cc find: %s", e);
+    CHECKF(nf == exp_it, "phone cc 39 count %llu != %llu", (unsigned long long)nf, (unsigned long long)exp_it);
+    free(found);
+
+    /* Exact w5r_find on PHN5 */
+    const char *qph = "+39 0612345678";
+    CHECKF(w5r_find(r, 2, (const uint8_t *)qph, strlen(qph), (const uint8_t *)qph, strlen(qph), &found, &nf, e, sizeof e) == 0, "phone exact find: %s", e);
+    CHECKF(nf == exp_it, "phone exact count %llu != %llu", (unsigned long long)nf, (unsigned long long)exp_it);
+    free(found);
+
+    w5r_close(r);
+    free(ub); free(eb); free(pb); free(ue); free(ee); free(pe); free(uv);
+}
+
+static void test_fec_repair(void) {
+    char e[512] = "", status[256] = "";
+    enum { N = 4096 };
+    int64_t *vals = (int64_t *)malloc(N * 8);
+    for (int i = 0; i < N; i++) vals[i] = (int64_t)i * 1009LL - 123456LL;
+    W5In col = mk_num("v", 'i', 8, vals, N, NULL);
+    char p[512]; tpath(p, sizeof p, "fec.vcol");
+    W5Write w; w5_write_defaults(&w);
+    w.fec_pct = 20;
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "fec write: %s", e);
+
+    uint32_t bad = 0;
+    CHECKF(w5_fec_verify(p, &bad, e, sizeof e) == 0 && bad == 0, "fec verify healthy: bad=%u %s", bad, e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "fec read healthy: %s", e);
+    w5r_close(r);
+
+    /* Corrupt header byte 0..7 and a payload byte in the middle */
+    struct stat sb; stat(p, &sb);
+    int fd = open(p, O_RDWR);
+    CHECK(fd >= 0, "open rw");
+    uint8_t junk[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+    CHECK(pwrite(fd, junk, 8, 0) == 8, "corrupt header");
+    uint64_t mid = (uint64_t)sb.st_size / 3;
+    CHECK(pwrite(fd, junk, 4, (off_t)mid) == 4, "corrupt mid");
+    close(fd);
+
+    r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECK(r == NULL, "corrupted file should be refused");
+
+    uint64_t cut = 0;
+    CHECKF(w5box_repair(p, 0, NULL, status, sizeof status, &cut, e, sizeof e) == 0, "fec check: %s", e);
+    CHECKF(!strcmp(status, "repairable (fec)"), "expected repairable (fec), got '%s'", status);
+
+    CHECKF(w5box_repair(p, 1, NULL, status, sizeof status, &cut, e, sizeof e) == 0, "fec repair: %s", e);
+    CHECKF(!strcmp(status, "repaired (fec)"), "expected repaired (fec), got '%s'", status);
+
+    r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "verify after fec repair: %s", e);
+    W5Val v = {0};
+    CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "read after fec repair: %s", e);
+    for (int i = 0; i < N; i++) CHECKF(((int64_t *)v.data)[i] == vals[i], "fec val mismatch %d", i);
+    w5v_free(&v);
+    w5r_close(r);
+    free(vals);
+}
+
+static void test_append_columns(void) {
+    char e[512] = "";
+    enum { N = 300, M = 100 };
+    int64_t *a = (int64_t *)malloc((N + M) * 8);
+    double *b = (double *)malloc((N + M) * 8);
+    int64_t *c = (int64_t *)malloc((N + M) * 8);
+    for (int i = 0; i < N + M; i++) { a[i] = i; b[i] = (double)i * 0.5; c[i] = (int64_t)i * 10 - 50; }
+    W5In base_cols[2] = { mk_num("a", 'i', 8, a, N, NULL), mk_num("b", 'f', 8, b, N, NULL) };
+    char p[512]; tpath(p, sizeof p, "colgrp.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, base_cols, 2, &w, e, sizeof e) == 0, "cg write: %s", e);
+
+    struct stat st0; stat(p, &st0);
+    uint64_t orig_size = (uint64_t)st0.st_size;
+    uint8_t *orig = (uint8_t *)malloc(orig_size);
+    FILE *fp = fopen(p, "rb"); CHECK(fp && fread(orig, 1, orig_size, fp) == orig_size, "snap orig"); if (fp) fclose(fp);
+
+    /* Append column c without rewriting [0..orig_size) */
+    W5In new_col[1] = { mk_num("c", 'i', 8, c, N, NULL) };
+    uint64_t gen = 0;
+    CHECKF(w5_append_columns(p, new_col, 1, &w, &gen, e, sizeof e) == 0, "append_columns: %s", e);
+
+    uint8_t *after = (uint8_t *)malloc(orig_size);
+    fp = fopen(p, "rb"); CHECK(fp && fread(after, 1, orig_size, fp) == orig_size, "snap after"); if (fp) fclose(fp);
+    CHECK(!memcmp(orig, after, orig_size), "existing bytes [0..orig_size) must be untouched");
+    free(orig); free(after);
+
+    uint64_t gens = 0, rows = 0; uint32_t segs = 0;
+    CHECKF(w5box_verify_chain(p, &gens, &segs, &rows, e, sizeof e) == 0, "verify chain: %s", e);
+    CHECK(rows == N && segs == 2, "chain rows/segs");
+
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL && w5set_ncols(s) == 3 && w5set_rows(s) == N, "open colgrp");
+    W5Val vc = {0};
+    CHECK(w5set_values(s, 2, 0, N, &vc, e, sizeof e) == 0, "read appended col");
+    for (int i = 0; i < N; i++) CHECKF(((int64_t *)vc.data)[i] == c[i], "c mismatch %d", i);
+    w5v_free(&vc);
+    w5set_close(s);
+
+    /* Append M more rows across all 3 columns (spans both column groups) */
+    W5In more[3] = {
+        mk_num("a", 'i', 8, a + N, M, NULL),
+        mk_num("b", 'f', 8, b + N, M, NULL),
+        mk_num("c", 'i', 8, c + N, M, NULL)
+    };
+    CHECKF(w5_append(p, more, 3, &w, &gen, e, sizeof e) == 0, "append rows on colgrp: %s", e);
+    CHECKF(w5box_verify_chain(p, &gens, &segs, &rows, e, sizeof e) == 0, "verify chain after rows: %s", e);
+    CHECK(rows == N + M && segs == 4, "chain rows/segs after append");
+
+    s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL && w5set_ncols(s) == 3 && w5set_rows(s) == N + M, "reopen after rows");
+    uint32_t cids[3] = {0, 1, 2};
+    W5Val outs[3] = {0};
+    CHECKF(w5set_read_columns(s, cids, 3, 0, N + M, 2, outs, e, sizeof e) == 0, "read_columns colgrp: %s", e);
+    for (int i = 0; i < N + M; i++) {
+        CHECK(((int64_t *)outs[0].data)[i] == a[i], "a mismatch");
+        CHECK(((double *)outs[1].data)[i] == b[i], "b mismatch");
+        CHECK(((int64_t *)outs[2].data)[i] == c[i], "c mismatch");
+    }
+    for (int k = 0; k < 3; k++) w5v_free(&outs[k]);
+    w5set_close(s);
+
+    /* Compact collapses multi-group container back into single image */
+    CHECKF(w5_compact(p, &w, e, sizeof e) == 0, "compact colgrp: %s", e);
+    s = w5set_open(p, 2, e, sizeof e);
+    CHECKF(s != NULL && w5set_ncols(s) == 3 && w5set_rows(s) == N + M && w5set_verify(s, e, sizeof e) == 0, "verify after compact: %s", e);
+    w5set_close(s);
+
+    free(a); free(b); free(c);
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
@@ -673,6 +890,9 @@ int main(void) {
     run_test("signatures_and_csv", test_signatures_and_csv);
     run_test("parallel_and_fast_path", test_parallel_and_fast_path);
     run_test("timetree", test_timetree);
+    run_test("semantic_strings", test_semantic_strings);
+    run_test("fec_repair", test_fec_repair);
+    run_test("append_columns", test_append_columns);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

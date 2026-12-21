@@ -183,10 +183,10 @@ static char *temp_name(const char *path) {
     return t;
 }
 static int convert(int argc, char **argv) {
-    Opt o[] = {{"--from", 1}, {"--to", 1}, {"--level", 1}, {"--optimize", 0}, {"--cluster-by", 1}, {"--vocabulary", 0}, {"--force", 0}, {"--columns", 1}, {"--escape-formulas", 0}, {"--budget", 1}, {"--hash-dir", 1}};
+    Opt o[] = {{"--from", 1}, {"--to", 1}, {"--level", 1}, {"--optimize", 0}, {"--cluster-by", 1}, {"--vocabulary", 0}, {"--force", 0}, {"--columns", 1}, {"--escape-formulas", 0}, {"--budget", 1}, {"--hash-dir", 1}, {"--fec", 1}};
     const char *pos[2];
     int np;
-    if (parse(argc, argv, o, 11, pos, &np, 2)) return die();
+    if (parse(argc, argv, o, 12, pos, &np, 2)) return die();
     if (np != 2) return usage();
     const char *from = format_of(pos[0], o[0].value), *to = format_of(pos[1], o[1].value);
     if (!from || !to) { snprintf(err, sizeof err, "cannot tell the format of %s: use .vcol, .csv or .jsonl, or --from / --to", from ? pos[1] : pos[0]); return die(); }
@@ -220,6 +220,7 @@ static int convert(int argc, char **argv) {
             uint32_t nhd = 0;
             char **hd = o[10].set ? split(o[10].value, &nhd) : NULL;
             w.hash_dir = (const char *const *)hd; w.nhash_dir = nhd;
+            if (o[11].set) w.fec_pct = (uint8_t)atoi(o[11].value);
             rc = w5_write(tmp, cols, n, &w, err, sizeof err);
             if (hd) { free(hd[0]); free(hd); }
             if (!rc) printf("%s -> %s: %llu rows, %u columns\n", pos[0], pos[1], (unsigned long long)(n ? cols[0].rows : 0), n);
@@ -315,7 +316,48 @@ static int repair(int argc, char **argv) {
     printf("%s: %s", pos[0], status);
     if (cut) printf(", %llu bytes after byte %llu are an incomplete append", (unsigned long long)st.st_size - cut, (unsigned long long)cut);
     putchar('\n');
-    return strcmp(status, "ok") && strcmp(status, "repaired") ? 2 : 0;
+    return strcmp(status, "ok") && strcmp(status, "repaired") && strcmp(status, "repaired (fec)") ? 2 : 0;
+}
+static int append_cols(int argc, char **argv) {
+    Opt o[] = {{"--level", 1}, {"--from", 1}, {"--fec", 1}};
+    const char *pos[2];
+    int np;
+    if (parse(argc, argv, o, 3, pos, &np, 2)) return die();
+    if (np != 2) return usage();
+    W5Keep keep = {0};
+    W5In *cols;
+    uint32_t n;
+    if (read_src(pos[1], o[1].value, &cols, &n, &keep) < 0) { w5b_keep_free(&keep); return die(); }
+    W5Write w;
+    write_opts(&w, &o[0], NULL, NULL);
+    uint64_t gen = 0;
+    int rc = w5_append_columns(pos[0], cols, n, &w, &gen, err, sizeof err);
+    if (!rc && o[2].set) rc = w5_fec_add(pos[0], (uint8_t)atoi(o[2].value), err, sizeof err);
+    if (!rc) printf("%s: appended %u columns (gen %llu)\n", pos[0], n, (unsigned long long)gen);
+    w5b_keep_free(&keep);
+    return rc ? die() : 0;
+}
+static int fec_cmd(int argc, char **argv) {
+    if (argc < 2) return usage();
+    const char *sub = argv[0];
+    Opt o[] = {{"--fec", 1}};
+    const char *pos[1];
+    int np;
+    if (parse(argc - 1, argv + 1, o, 1, pos, &np, 1)) return die();
+    if (np != 1) return usage();
+    if (!strcmp(sub, "add")) {
+        uint8_t pct = o[0].set ? (uint8_t)atoi(o[0].value) : 10;
+        if (w5_fec_add(pos[0], pct, err, sizeof err)) return die();
+        printf("%s: FEC5 added (%u%%)\n", pos[0], (unsigned)pct);
+        return 0;
+    }
+    if (!strcmp(sub, "check")) {
+        uint32_t bad = 0;
+        if (w5_fec_verify(pos[0], &bad, err, sizeof err)) return die();
+        printf("%s: %u bad shard(s)\n", pos[0], bad);
+        return bad ? 2 : 0;
+    }
+    return usage();
 }
 static int advise(const char *path) {
     W5State st;
@@ -419,6 +461,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "append")) return append(n, a);
     if (!strcmp(cmd, "update") || !strcmp(cmd, "delete") || !strcmp(cmd, "compact")) return edit(cmd, n, a);
     if (!strcmp(cmd, "repair")) return repair(n, a);
+    if (!strcmp(cmd, "append-cols")) return append_cols(n, a);
+    if (!strcmp(cmd, "fec")) return fec_cmd(n, a);
     if (!strcmp(cmd, "advise")) return n == 1 ? advise(a[0]) : usage();
     if (!strcmp(cmd, "find") || !strcmp(cmd, "get") || !strcmp(cmd, "field") || !strcmp(cmd, "fields") || !strcmp(cmd, "history")) return lookups(cmd, n, a);
     if (!strcmp(cmd, "keygen") || !strcmp(cmd, "sign") || !strcmp(cmd, "check-sig")) return signing(cmd, n, a);

@@ -1348,7 +1348,7 @@ uint32_t w5_steps(const uint8_t *p, uint32_t n, uint32_t *at, uint32_t *len);
 /* The columns a user gives -> the stored columns and row spaces of a version 5 file (SPEC.md 19.3 to 19.5, 19.11).
  * The input refers to the caller's memory; nothing is copied until the stored columns are made. */
 
-enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS };
+enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE };
 enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT };
 #define W5T_TEXT 0x90
 #define W5T_JSON 0xEA
@@ -1422,6 +1422,7 @@ typedef struct {
                                      A pass that runs out of time finishes with leaf coders. Files then depend on the speed of the machine */
     const char *const *hash_dir;  /* column names to build an optional "vcol.hashdir" extension record for (NULL = off) */
     uint32_t nhash_dir;
+    uint8_t fec_pct;              /* optional systematic Cauchy RS FEC redundancy percentage (0 = off, 1..50) */
 } W5Write;
 void w5_write_defaults(W5Write *w);
 int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
@@ -1477,6 +1478,10 @@ int w5v_json(const W5Val *v, uint64_t r, int ascii, WJBuf *out);
 
 /* rows whose value lies in [low, high], as text (numbers, dates as ISO 8601 or numbers, decimals, texts, label names, single characters) -> malloc'ed rows */
 int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t low_len, const uint8_t *high, uint64_t high_len, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+/* structured URL/Email lookup by domain (and optional public suffix) using the shared host registry (HST5) */
+int w5r_url_find_domain(W5R *r, uint32_t col, const char *domain, const char *suffix, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+/* structured Phone lookup by calling code digits without '+' (e.g. "1", "39", "91") using PHN5 */
+int w5r_phone_find_cc(W5R *r, uint32_t col, const char *calling_code, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 /* the row of a hashed document column with this key (text, or a whole number when is_int) -> row, -1 none, -2 error */
 int64_t w5r_row_of(W5R *r, uint32_t k, int is_int, const uint8_t *key, uint64_t key_len, int64_t ikey, char *err, size_t errlen);
 /* one field of one document (path: names joined by dots) as JSON text; 1: not there */
@@ -1519,6 +1524,8 @@ typedef struct { uint64_t gen, size, rows; uint32_t ngroups, nseg; W5Seg *seg; }
 int w5box_state(const char *path, W5State *s, char *err, size_t errlen);
 /* appends the files new[k] (row_start, nrows) as segments, then the list and the trailer. The caller holds the lock; the file must still end at expect */
 int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
+/* extended append supporting explicit column group assignment and increasing ngroups (zero-rewrite column append) */
+int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 /* every generation's trailer and list, zero padding between, every segment verified -> 0 */
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen);
 /* finds what an interrupted append left; fix: cut the file back there (backup: a copy first). status: "ok", "repairable", "repaired", or why not */
@@ -1531,6 +1538,10 @@ void w5set_close(W5Many *s);
 uint32_t w5set_nfiles(const W5Many *s);
 W5R *w5set_file(W5Many *s, uint32_t k, uint64_t *first_row);
 uint64_t w5set_rows(const W5Many *s);
+uint32_t w5set_ncols(const W5Many *s);
+const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len);
+uint32_t w5set_col_dtype(const W5Many *s, uint32_t col);
+int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len);
 int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen);
 int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int threads, W5Val *outs, char *err, size_t errlen);
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
@@ -1546,6 +1557,12 @@ int w5_column_in(W5Many *s, uint32_t k, W5In *out, W5Keep *keep, char *err, size
 
 /* rows of the table as a new segment: the columns must have the names and types the file has */
 int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen);
+/* append new columns as a new column group (ngroups + 1) without rewriting existing bytes */
+int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen);
+/* Forward Error Correction ("FEC5"): systematic Cauchy Reed-Solomon over GF(2^8) appended at EOF */
+int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen);
+int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen);
+int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen);
 /* rows [start, start + rows of in) of the columns named in `in` get these values; other columns stay */
 int w5_update(const char *path, uint64_t start, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
 /* takes rows [start, start + count) out */

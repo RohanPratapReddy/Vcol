@@ -12553,6 +12553,438 @@ bad:
     return NULL;
 }
 
+/* ---------------------------------------------------------------- Forward Error Correction ("FEC5")
+ * Systematic Cauchy Reed-Solomon over GF(2^8) (primitive poly 0x11d) appended at EOF.
+ * Zero overhead on healthy reads: readers see [0 .. data_end) directly via w5_fec_logical_end*.
+ * Footer (72 bytes at EOF):
+ *   0..3   "FEC5"
+ *   4..5   version = 1 (u16)
+ *   6..7   flags = 0 (u16)
+ *   8..15  fec_start (u64, 8-byte aligned)
+ *  16..23  data_end (u64, logical end of v5 file or container)
+ *  24..31  fec_len (u64, EOF - fec_start)
+ *  32..63  fec_sha256[32] (SHA-256 of [fec_start .. EOF - 72))
+ *  64..71  "CEFVCEFV"
+ */
+
+#define FEC5_FOOTER 72
+#define FEC5_HDR_COPY 64
+#define FEC5_FTR_COPY 72
+
+static uint8_t fec_gf_exp[512];
+static uint8_t fec_gf_log[256];
+static int fec_gf_ready = 0;
+
+static inline void fec_gf_init(void) {
+    if (fec_gf_ready) return;
+    uint32_t x = 1;
+    for (int i = 0; i < 255; i++) {
+        fec_gf_exp[i] = (uint8_t)x;
+        fec_gf_log[x] = (uint8_t)i;
+        x <<= 1;
+        if (x & 0x100u) x ^= 0x11du;
+    }
+    for (int i = 255; i < 512; i++) fec_gf_exp[i] = fec_gf_exp[i - 255];
+    fec_gf_log[0] = 0;
+    fec_gf_ready = 1;
+}
+static inline uint8_t fec_gf_mul(uint8_t a, uint8_t b) {
+    if (!a || !b) return 0;
+    return fec_gf_exp[(int)fec_gf_log[a] + (int)fec_gf_log[b]];
+}
+static inline uint8_t fec_gf_inv(uint8_t a) {
+    return a ? fec_gf_exp[255 - fec_gf_log[a]] : 0;
+}
+static inline void fec_xor_mul_row(uint8_t *dst, const uint8_t *src, uint8_t coeff, uint64_t len) {
+    if (!coeff) return;
+    if (coeff == 1) { for (uint64_t i = 0; i < len; i++) dst[i] ^= src[i]; return; }
+    uint8_t tbl[256];
+    int lg = fec_gf_log[coeff];
+    tbl[0] = 0;
+    for (int b = 1; b < 256; b++) tbl[b] = fec_gf_exp[lg + fec_gf_log[b]];
+    for (uint64_t i = 0; i < len; i++) dst[i] ^= tbl[src[i]];
+}
+/* Invert K x K matrix over GF(2^8) in-place using Gauss-Jordan; returns 0 on success, -1 if singular */
+static inline int fec_mat_inv(uint8_t *a, uint8_t *inv, uint32_t k) {
+    for (uint32_t i = 0; i < k; i++) {
+        for (uint32_t j = 0; j < k; j++) inv[i * k + j] = (i == j) ? 1 : 0;
+    }
+    for (uint32_t col = 0; col < k; col++) {
+        uint32_t piv = col;
+        while (piv < k && !a[piv * k + col]) piv++;
+        if (piv == k) return -1;
+        if (piv != col) {
+            for (uint32_t j = 0; j < k; j++) {
+                uint8_t t = a[col * k + j]; a[col * k + j] = a[piv * k + j]; a[piv * k + j] = t;
+                t = inv[col * k + j]; inv[col * k + j] = inv[piv * k + j]; inv[piv * k + j] = t;
+            }
+        }
+        uint8_t iv = fec_gf_inv(a[col * k + col]);
+        for (uint32_t j = 0; j < k; j++) {
+            a[col * k + j] = fec_gf_mul(a[col * k + j], iv);
+            inv[col * k + j] = fec_gf_mul(inv[col * k + j], iv);
+        }
+        for (uint32_t r = 0; r < k; r++) {
+            if (r == col) continue;
+            uint8_t f = a[r * k + col];
+            if (!f) continue;
+            for (uint32_t j = 0; j < k; j++) {
+                a[r * k + j] ^= fec_gf_mul(f, a[col * k + j]);
+                inv[r * k + j] ^= fec_gf_mul(f, inv[col * k + j]);
+            }
+        }
+    }
+    return 0;
+}
+
+static inline uint64_t fec_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline uint32_t fec_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint16_t fec_r16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline void fec_w64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static inline void fec_w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void fec_w16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+
+static inline int fec_parse_footer(const uint8_t ftr[FEC5_FOOTER], uint64_t file_size, uint64_t *fec_start, uint64_t *data_end, uint64_t *fec_len) {
+    if (file_size < FEC5_FOOTER) return 0;
+    if (memcmp(ftr, "FEC5", 4) || memcmp(ftr + 64, "CEFVCEFV", 8)) return 0;
+    if (fec_r16(ftr + 4) != 1 || fec_r16(ftr + 6) != 0) return 0;
+    uint64_t fs = fec_r64(ftr + 8), de = fec_r64(ftr + 16), fl = fec_r64(ftr + 24);
+    if (fs % 8 || de > fs || fs > file_size || fl != file_size - fs || fl < 32 + FEC5_FOOTER) return 0;
+    if (fec_start) *fec_start = fs;
+    if (data_end) *data_end = de;
+    if (fec_len) *fec_len = fl;
+    return 1;
+}
+static inline uint64_t w5_fec_logical_end_buf(const uint8_t *buf, uint64_t size) {
+    uint64_t fs, de, fl;
+    if (buf && size >= FEC5_FOOTER && fec_parse_footer(buf + size - FEC5_FOOTER, size, &fs, &de, &fl)) return de;
+    return size;
+}
+static inline uint64_t w5_fec_logical_end_fd(int fd, uint64_t size) {
+    if (size < FEC5_FOOTER) return size;
+    uint8_t ftr[FEC5_FOOTER];
+    if (pread(fd, ftr, FEC5_FOOTER, (off_t)(size - FEC5_FOOTER)) != FEC5_FOOTER) return size;
+    uint64_t fs, de, fl;
+    if (fec_parse_footer(ftr, size, &fs, &de, &fl)) return de;
+    return size;
+}
+static inline int fec_write_all(int fd, const void *buf, uint64_t len, uint64_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len) {
+        size_t chunk = len > (1u << 28) ? (1u << 28) : (size_t)len;
+        ssize_t w = pwrite(fd, p, chunk, (off_t)off);
+        if (w <= 0) { if (w < 0 && errno == EINTR) continue; return -1; }
+        p += w; off += (uint64_t)w; len -= (uint64_t)w;
+    }
+    return 0;
+}
+static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len) {
+        size_t chunk = len > (1u << 28) ? (1u << 28) : (size_t)len;
+        ssize_t r = pread(fd, p, chunk, (off_t)off);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; }
+        p += r; off += (uint64_t)r; len -= (uint64_t)r;
+    }
+    return 0;
+}
+
+/* FEC5 Header layout (32 + 64 + 72 + 8 = 176 bytes):
+ *   0..3   "FEC5"
+ *   4      ver = 1
+ *   5      flags = 0
+ *   6..7   k_max (u16)
+ *   8..9   m_per_stripe (u16)
+ *  10..11  reserved (u16)
+ *  12..15  shard_size (u32)
+ *  16..23  data_end (u64)
+ *  24..27  n_stripes (u32)
+ *  28..31  reserved2 (u32)
+ *  32..95  hdr_copy[64]
+ *  96..167 ftr_copy[72]
+ * 168..171 hdr_len (u32)
+ * 172..175 ftr_len (u32)
+ */
+#define FEC5_HDR 176
+
+int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
+    if (!path || fec_pct == 0 || fec_pct > 50) { if (err && errlen) snprintf(err, errlen, "fec_pct must be 1..50"); return -1; }
+    fec_gf_init();
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) { if (err && errlen) snprintf(err, errlen, "%s: %s", path, strerror(errno)); return -1; }
+    struct stat sb;
+    if (fstat(fd, &sb) || !S_ISREG(sb.st_mode)) { close(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
+    uint64_t file_size = (uint64_t)sb.st_size;
+    uint64_t data_end = w5_fec_logical_end_fd(fd, file_size);
+    if (data_end == 0) { close(fd); if (err && errlen) snprintf(err, errlen, "empty file"); return -1; }
+    if (data_end != file_size) {
+        if (ftruncate(fd, (off_t)data_end)) { close(fd); if (err && errlen) snprintf(err, errlen, "truncate failed"); return -1; }
+    }
+
+    uint32_t k_max, shard_size;
+    if (data_end >= 1048576ull) { k_max = 64; shard_size = 65536; }
+    else {
+        k_max = data_end < 4096 ? 8 : 16;
+        shard_size = (uint32_t)(((data_end + k_max - 1) / k_max + 7) & ~7ull);
+        if (shard_size < 64) shard_size = 64;
+    }
+    uint32_t m_per = (uint32_t)((k_max * (uint32_t)fec_pct + 99u) / 100u);
+    if (m_per < 1) m_per = 1;
+    if (k_max + m_per > 255) m_per = 255 - k_max;
+
+    uint64_t stripe_cap = (uint64_t)k_max * (uint64_t)shard_size;
+    uint32_t n_stripes = (uint32_t)((data_end + stripe_cap - 1) / stripe_cap);
+
+    uint64_t fec_start = (data_end + 7ull) & ~7ull;
+    uint64_t pad = fec_start - data_end;
+    uint8_t zero[8] = {0};
+    if (pad && fec_write_all(fd, zero, pad, data_end)) { close(fd); return -1; }
+
+    uint8_t hdr[FEC5_HDR] = {0};
+    memcpy(hdr, "FEC5", 4);
+    hdr[4] = 1; hdr[5] = 0;
+    fec_w16(hdr + 6, (uint16_t)k_max);
+    fec_w16(hdr + 8, (uint16_t)m_per);
+    fec_w32(hdr + 12, shard_size);
+    fec_w64(hdr + 16, data_end);
+    fec_w32(hdr + 24, n_stripes);
+    uint32_t hlen = data_end < FEC5_HDR_COPY ? (uint32_t)data_end : FEC5_HDR_COPY;
+    uint32_t flen = data_end < FEC5_FTR_COPY ? (uint32_t)data_end : FEC5_FTR_COPY;
+    fec_w32(hdr + 168, hlen);
+    fec_w32(hdr + 172, flen);
+    if (fec_read_all(fd, hdr + 32, hlen, 0) || fec_read_all(fd, hdr + 96, flen, data_end - flen)) {
+        close(fd); if (err && errlen) snprintf(err, errlen, "read error"); return -1;
+    }
+
+    W5Buf fec_buf = {0};
+    w5buf_put(&fec_buf, hdr, FEC5_HDR);
+
+    /* Allocate reusable stripe buffers */
+    uint8_t *d_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
+    uint8_t *p_buf = (uint8_t *)w5_alloc((uint64_t)m_per * shard_size);
+
+    /* Reserve space for stripe directory + hashes */
+    uint64_t dir_off = fec_buf.n;
+    uint64_t total_dir = 0;
+    uint64_t total_parity = 0;
+    for (uint32_t s = 0; s < n_stripes; s++) {
+        uint64_t off = (uint64_t)s * stripe_cap;
+        uint64_t sbytes = data_end - off; if (sbytes > stripe_cap) sbytes = stripe_cap;
+        uint32_t k = (uint32_t)((sbytes + shard_size - 1) / shard_size);
+        if (k < 1) k = 1;
+        uint32_t m = m_per;
+        if (k + m > 255) m = 255 - k;
+        total_dir += 8 + (uint64_t)(k + m) * 32;
+        total_parity += (uint64_t)m * shard_size;
+    }
+    uint8_t *dir = (uint8_t *)w5_zalloc(total_dir);
+    uint8_t *par_all = (uint8_t *)w5_alloc(total_parity);
+    uint64_t dpos = 0, ppos = 0;
+
+    for (uint32_t s = 0; s < n_stripes; s++) {
+        uint64_t off = (uint64_t)s * stripe_cap;
+        uint64_t sbytes = data_end - off; if (sbytes > stripe_cap) sbytes = stripe_cap;
+        uint32_t k = (uint32_t)((sbytes + shard_size - 1) / shard_size);
+        if (k < 1) k = 1;
+        uint32_t m = m_per;
+        if (k + m > 255) m = 255 - k;
+        memset(d_buf, 0, (uint64_t)k * shard_size);
+        if (fec_read_all(fd, d_buf, sbytes, off)) {
+            free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); close(fd);
+            if (err && errlen) snprintf(err, errlen, "read error");
+            return -1;
+        }
+        fec_w16(dir + dpos, (uint16_t)k);
+        fec_w16(dir + dpos + 2, (uint16_t)m);
+        fec_w32(dir + dpos + 4, (uint32_t)sbytes);
+        dpos += 8;
+        for (uint32_t j = 0; j < k; j++) {
+            v9_sha256(d_buf + (uint64_t)j * shard_size, shard_size, dir + dpos);
+            dpos += 32;
+        }
+        memset(p_buf, 0, (uint64_t)m * shard_size);
+        for (uint32_t i = 0; i < m; i++) {
+            uint8_t *dst = p_buf + (uint64_t)i * shard_size;
+            uint8_t xi = (uint8_t)(k + i);
+            for (uint32_t j = 0; j < k; j++) {
+                uint8_t coeff = fec_gf_inv((uint8_t)(xi ^ (uint8_t)j));
+                fec_xor_mul_row(dst, d_buf + (uint64_t)j * shard_size, coeff, shard_size);
+            }
+            v9_sha256(dst, shard_size, dir + dpos);
+            dpos += 32;
+        }
+        memcpy(par_all + ppos, p_buf, (uint64_t)m * shard_size);
+        ppos += (uint64_t)m * shard_size;
+    }
+    (void)dir_off;
+    free(d_buf); free(p_buf);
+    w5buf_put(&fec_buf, dir, total_dir);
+    w5buf_put(&fec_buf, par_all, total_parity);
+    free(dir); free(par_all);
+
+    uint8_t ftr[FEC5_FOOTER] = {0};
+    memcpy(ftr, "FEC5", 4);
+    fec_w16(ftr + 4, 1);
+    fec_w64(ftr + 8, fec_start);
+    fec_w64(ftr + 16, data_end);
+    fec_w64(ftr + 24, fec_buf.n + FEC5_FOOTER);
+    v9_sha256(fec_buf.p, fec_buf.n, ftr + 32);
+    memcpy(ftr + 64, "CEFVCEFV", 8);
+    w5buf_put(&fec_buf, ftr, FEC5_FOOTER);
+
+    int rc = fec_write_all(fd, fec_buf.p, fec_buf.n, fec_start) || fsync(fd);
+    free(fec_buf.p);
+    close(fd);
+    if (rc && err && errlen) snprintf(err, errlen, "write error");
+    return rc ? -1 : 0;
+}
+
+static inline int fec_process(const char *path, int fix, uint32_t *out_count, char *err, size_t errlen) {
+    if (out_count) *out_count = 0;
+    fec_gf_init();
+    int fd = open(path, fix ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { if (err && errlen) snprintf(err, errlen, "%s: %s", path, strerror(errno)); return -1; }
+    struct stat sb;
+    if (fstat(fd, &sb) || !S_ISREG(sb.st_mode)) { close(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
+    uint64_t file_size = (uint64_t)sb.st_size;
+    if (file_size < FEC5_FOOTER + FEC5_HDR) { close(fd); if (err && errlen) snprintf(err, errlen, "no FEC5 block"); return -1; }
+    uint8_t ftr[FEC5_FOOTER];
+    if (fec_read_all(fd, ftr, FEC5_FOOTER, file_size - FEC5_FOOTER)) { close(fd); return -1; }
+    uint64_t fec_start, data_end, fec_len;
+    if (!fec_parse_footer(ftr, file_size, &fec_start, &data_end, &fec_len)) {
+        close(fd); if (err && errlen) snprintf(err, errlen, "no valid FEC5 footer"); return -1;
+    }
+    uint64_t body_len = fec_len - FEC5_FOOTER;
+    uint8_t *fec = (uint8_t *)w5_alloc(body_len);
+    if (fec_read_all(fd, fec, body_len, fec_start)) { free(fec); close(fd); return -1; }
+    uint8_t dg[32];
+    v9_sha256(fec, body_len, dg);
+    if (memcmp(dg, ftr + 32, 32)) {
+        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "FEC5 metadata hash mismatch"); return -1;
+    }
+    if (body_len < FEC5_HDR || memcmp(fec, "FEC5", 4) || fec[4] != 1) {
+        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 header"); return -1;
+    }
+    uint32_t k_max = fec_r16(fec + 6), m_per = fec_r16(fec + 8), shard_size = fec_r32(fec + 12);
+    uint64_t h_data_end = fec_r64(fec + 16);
+    uint32_t n_stripes = fec_r32(fec + 24);
+    if (h_data_end != data_end || !k_max || !m_per || !shard_size || !n_stripes) {
+        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 parameters"); return -1;
+    }
+
+    uint64_t stripe_cap = (uint64_t)k_max * (uint64_t)shard_size;
+    uint64_t dpos = FEC5_HDR, total_parity = 0;
+    for (uint32_t s = 0; s < n_stripes; s++) {
+        if (dpos + 8 > body_len) { free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "truncated FEC5 dir"); return -1; }
+        uint32_t k = fec_r16(fec + dpos), m = fec_r16(fec + dpos + 2);
+        if (!k || k + m > 255 || dpos + 8 + (uint64_t)(k + m) * 32 > body_len) {
+            free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 stripe entry"); return -1;
+        }
+        dpos += 8 + (uint64_t)(k + m) * 32;
+        total_parity += (uint64_t)m * shard_size;
+    }
+    if (dpos + total_parity != body_len) {
+        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "FEC5 size mismatch"); return -1;
+    }
+    const uint8_t *par_all = fec + dpos;
+    dpos = FEC5_HDR;
+    uint64_t ppos = 0;
+    uint32_t bad_total = 0, fixed_total = 0;
+
+    uint8_t *d_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
+    uint8_t *rec_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
+    uint8_t *mat = (uint8_t *)w5_alloc((uint64_t)k_max * k_max);
+    uint8_t *inv = (uint8_t *)w5_alloc((uint64_t)k_max * k_max);
+
+    for (uint32_t s = 0; s < n_stripes; s++) {
+        uint32_t k = fec_r16(fec + dpos), m = fec_r16(fec + dpos + 2), sbytes = fec_r32(fec + dpos + 4);
+        const uint8_t *hashes = fec + dpos + 8;
+        dpos += 8 + (uint64_t)(k + m) * 32;
+        uint64_t off = (uint64_t)s * stripe_cap;
+        if (off > data_end || sbytes > data_end - off) {
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            if (err && errlen) snprintf(err, errlen, "FEC5 stripe out of range");
+            return -1;
+        }
+        memset(d_buf, 0, (uint64_t)k * shard_size);
+        if (fec_read_all(fd, d_buf, sbytes, off)) {
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd); return -1;
+        }
+        uint8_t bad_d[256] = {0}, bad_p[256] = {0};
+        uint32_t nbad_d = 0, ngood = 0;
+        uint32_t pick_idx[256];
+        for (uint32_t j = 0; j < k; j++) {
+            uint8_t h[32];
+            v9_sha256(d_buf + (uint64_t)j * shard_size, shard_size, h);
+            if (memcmp(h, hashes + (uint64_t)j * 32, 32)) { bad_d[j] = 1; nbad_d++; bad_total++; }
+            else if (ngood < k) pick_idx[ngood++] = j;
+        }
+        const uint8_t *sp = par_all + ppos;
+        ppos += (uint64_t)m * shard_size;
+        for (uint32_t i = 0; i < m; i++) {
+            uint8_t h[32];
+            v9_sha256(sp + (uint64_t)i * shard_size, shard_size, h);
+            if (memcmp(h, hashes + (uint64_t)(k + i) * 32, 32)) { bad_p[i] = 1; bad_total++; }
+            else if (ngood < k) pick_idx[ngood++] = k + i;
+        }
+        if (!nbad_d) continue;
+        if (!fix) continue;
+        if (ngood < k) {
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            if (err && errlen) snprintf(err, errlen, "unrecoverable: too many corrupted shards in stripe %u", s);
+            return -1;
+        }
+        /* Build K x K decoding matrix from surviving shards */
+        for (uint32_t r = 0; r < k; r++) {
+            uint32_t idx = pick_idx[r];
+            if (idx < k) {
+                memset(mat + (uint64_t)r * k, 0, k);
+                mat[(uint64_t)r * k + idx] = 1;
+            } else {
+                uint8_t xi = (uint8_t)idx;
+                for (uint32_t j = 0; j < k; j++) mat[(uint64_t)r * k + j] = fec_gf_inv((uint8_t)(xi ^ (uint8_t)j));
+            }
+        }
+        if (fec_mat_inv(mat, inv, k)) {
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            if (err && errlen) snprintf(err, errlen, "FEC5 matrix inversion failed");
+            return -1;
+        }
+        /* Reconstruct only corrupted data shards */
+        for (uint32_t j = 0; j < k; j++) {
+            if (!bad_d[j]) continue;
+            uint8_t *dst = rec_buf + (uint64_t)j * shard_size;
+            memset(dst, 0, shard_size);
+            for (uint32_t r = 0; r < k; r++) {
+                uint8_t coeff = inv[(uint64_t)j * k + r];
+                uint32_t idx = pick_idx[r];
+                const uint8_t *src = (idx < k) ? (d_buf + (uint64_t)idx * shard_size) : (sp + (uint64_t)(idx - k) * shard_size);
+                fec_xor_mul_row(dst, src, coeff, shard_size);
+            }
+            uint64_t woff = off + (uint64_t)j * shard_size;
+            uint64_t wlen = (woff + shard_size <= off + sbytes) ? shard_size : (off + sbytes - woff);
+            if (fec_write_all(fd, dst, wlen, woff)) {
+                free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+                if (err && errlen) snprintf(err, errlen, "write error");
+                return -1;
+            }
+            fixed_total++;
+        }
+        (void)bad_p;
+    }
+    if (fix && fixed_total) fsync(fd);
+    free(d_buf); free(rec_buf); free(mat); free(inv); free(fec);
+    close(fd);
+    if (out_count) *out_count = fix ? fixed_total : bad_total;
+    return 0;
+}
+int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen) {
+    return fec_process(path, 0, bad_shards, err, errlen);
+}
+int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen) {
+    return fec_process(path, fix, repaired_shards, err, errlen);
+}
+
 V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     V5File *f = (V5File *)calloc(1, sizeof *f);
     V9Stat st;
@@ -12560,6 +12992,7 @@ V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char 
     f->fd = v9_open(path, O_RDONLY | O_CLOEXEC);
     if (f->fd < 0 || v9_fstat(f->fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size < 0) { fail(err, errlen, "cannot read %s", path); v5_close(f); return NULL; }
     uint64_t size = (uint64_t)st.st_size;
+    if (off == 0 && len == 0) size = w5_fec_logical_end_fd(f->fd, size);
     if (off > size || len > size - off) { fail(err, errlen, "segment outside the file"); v5_close(f); return NULL; }
     f->base = off; f->len = len ? len : size - off;
 #ifndef __SANITIZE_ADDRESS__                                    /* a checked build copies every chunk, so that a step that reads past its end is seen */
@@ -22133,6 +22566,1045 @@ static inline int nested(W5B *b, const W5In *in, const At *at, int (*f)(W5B *, c
 static inline int documents(W5B *b, const W5In *in, const At *at) { return nested(b, in, at, documents_in); }
 static inline int table_col(W5B *b, const W5In *in, const At *at) { return nested(b, in, at, table_in); }
 
+/* ---------------------------------------------------------------- structured strings: HST5, URL5, EML5, PHN5 */
+
+static inline void sem_put_uleb(W5Buf *b, uint32_t v) {
+    do {
+        uint8_t byte = (uint8_t)(v & 0x7Fu);
+        v >>= 7;
+        if (v) byte |= 0x80u;
+        w5buf_u8(b, byte);
+    } while (v);
+}
+static inline int sem_get_uleb(const uint8_t *p, uint64_t len, uint64_t *at, uint32_t *out) {
+    uint32_t v = 0, shift = 0;
+    for (;;) {
+        if (*at >= len || shift > 28) return -1;
+        uint8_t byte = p[(*at)++];
+        v |= (uint32_t)(byte & 0x7Fu) << shift;
+        if (!(byte & 0x80u)) { *out = v; return 0; }
+        shift += 7;
+    }
+}
+static inline void sem_put_str(W5Buf *b, const char *s, uint32_t n) {
+    sem_put_uleb(b, n);
+    if (n) w5buf_put(b, s, n);
+}
+static inline int sem_get_str(const uint8_t *p, uint64_t len, uint64_t *at, const char **s, uint32_t *n) {
+    uint32_t sl = 0;
+    if (sem_get_uleb(p, len, at, &sl) || *at + sl > len) return -1;
+    *s = (const char *)(p + *at);
+    *n = sl;
+    *at += sl;
+    return 0;
+}
+
+typedef struct { char *s; uint32_t n; } SemStr;
+typedef struct { uint32_t suffix_id; char *name; uint32_t n; } HstDom;
+typedef struct { uint32_t parent_id; char *name; uint32_t n; } HstSub;
+typedef struct { uint8_t type; uint32_t domain_id, leaf_sub_id; char *raw; uint32_t raw_n; } HstHost;
+
+enum { HST_DOMAIN = 0, HST_IPV4 = 1, HST_IPV6 = 2, HST_LOCALHOST = 3, HST_NONE = 4 };
+
+typedef struct {
+    SemStr *suffixes; uint32_t nsuf, capsuf;
+    HstDom *domains;  uint32_t ndom, capdom;
+    HstSub *subs;     uint32_t nsub, capsub;
+    HstHost *hosts;   uint32_t nhost, caphost;
+    /* write-time hash maps for O(1) dedup (only allocated during build) */
+    int32_t *suf_ht;  uint32_t suf_hm;
+    int32_t *dom_ht;  uint32_t dom_hm;
+    int32_t *sub_ht;  uint32_t sub_hm;
+    int32_t *host_ht; uint32_t host_hm;
+} Hst5;
+
+static inline uint32_t sem_fnv(const void *p, uint32_t n, uint32_t seed) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint32_t h = 2166136261u ^ seed;
+    for (uint32_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+static inline void hst5_free(Hst5 *r) {
+    if (!r) return;
+    for (uint32_t i = 0; i < r->nsuf; i++) free(r->suffixes[i].s);
+    for (uint32_t i = 0; i < r->ndom; i++) free(r->domains[i].name);
+    for (uint32_t i = 0; i < r->nsub; i++) free(r->subs[i].name);
+    for (uint32_t i = 0; i < r->nhost; i++) free(r->hosts[i].raw);
+    free(r->suffixes); free(r->domains); free(r->subs); free(r->hosts);
+    free(r->suf_ht); free(r->dom_ht); free(r->sub_ht); free(r->host_ht);
+    memset(r, 0, sizeof *r);
+}
+static inline char *sem_dup(const char *s, uint32_t n) {
+    char *o = (char *)w5_alloc(n + 1);
+    if (n) memcpy(o, s, n);
+    o[n] = 0;
+    return o;
+}
+static inline int sem_str_eq_ci(const char *a, uint32_t an, const char *b, uint32_t bn) {
+    if (an != bn) return 0;
+    for (uint32_t i = 0; i < an; i++) {
+        uint8_t ca = (uint8_t)a[i], cb = (uint8_t)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t hst5_add_suffix(Hst5 *r, const char *s, uint32_t n) {
+    if (!r->suf_ht || (r->nsuf + 1) * 2 > r->suf_hm) {
+        uint32_t nm = r->suf_hm ? r->suf_hm * 2 : 64;
+        free(r->suf_ht); r->suf_ht = (int32_t *)w5_alloc(nm * 4);
+        memset(r->suf_ht, -1, nm * 4); r->suf_hm = nm;
+        for (uint32_t i = 0; i < r->nsuf; i++) {
+            uint32_t p = sem_fnv(r->suffixes[i].s, r->suffixes[i].n, 1) & (nm - 1);
+            while (r->suf_ht[p] >= 0) p = (p + 1) & (nm - 1);
+            r->suf_ht[p] = (int32_t)i;
+        }
+    }
+    uint32_t p = sem_fnv(s, n, 1) & (r->suf_hm - 1);
+    while (r->suf_ht[p] >= 0) {
+        uint32_t id = (uint32_t)r->suf_ht[p];
+        if (r->suffixes[id].n == n && (!n || !memcmp(r->suffixes[id].s, s, n))) return id;
+        p = (p + 1) & (r->suf_hm - 1);
+    }
+    if (r->nsuf == r->capsuf) { r->capsuf = r->capsuf ? r->capsuf * 2 : 32; r->suffixes = (SemStr *)w5_realloc(r->suffixes, r->capsuf * sizeof *r->suffixes); }
+    uint32_t id = r->nsuf++;
+    r->suffixes[id].s = sem_dup(s, n); r->suffixes[id].n = n;
+    r->suf_ht[p] = (int32_t)id;
+    return id;
+}
+
+static inline uint32_t hst5_add_domain(Hst5 *r, uint32_t suffix_id, const char *s, uint32_t n) {
+    if (!r->dom_ht || (r->ndom + 1) * 2 > r->dom_hm) {
+        uint32_t nm = r->dom_hm ? r->dom_hm * 2 : 64;
+        free(r->dom_ht); r->dom_ht = (int32_t *)w5_alloc(nm * 4);
+        memset(r->dom_ht, -1, nm * 4); r->dom_hm = nm;
+        for (uint32_t i = 0; i < r->ndom; i++) {
+            uint32_t p = sem_fnv(r->domains[i].name, r->domains[i].n, r->domains[i].suffix_id ^ 0x9e3779b9u) & (nm - 1);
+            while (r->dom_ht[p] >= 0) p = (p + 1) & (nm - 1);
+            r->dom_ht[p] = (int32_t)i;
+        }
+    }
+    uint32_t p = sem_fnv(s, n, suffix_id ^ 0x9e3779b9u) & (r->dom_hm - 1);
+    while (r->dom_ht[p] >= 0) {
+        uint32_t id = (uint32_t)r->dom_ht[p];
+        if (r->domains[id].suffix_id == suffix_id && r->domains[id].n == n && (!n || !memcmp(r->domains[id].name, s, n))) return id;
+        p = (p + 1) & (r->dom_hm - 1);
+    }
+    if (r->ndom == r->capdom) { r->capdom = r->capdom ? r->capdom * 2 : 32; r->domains = (HstDom *)w5_realloc(r->domains, r->capdom * sizeof *r->domains); }
+    uint32_t id = r->ndom++;
+    r->domains[id].suffix_id = suffix_id; r->domains[id].name = sem_dup(s, n); r->domains[id].n = n;
+    r->dom_ht[p] = (int32_t)id;
+    return id;
+}
+
+static inline uint32_t hst5_add_sub(Hst5 *r, uint32_t parent_id, const char *s, uint32_t n) {
+    if (!r->sub_ht || (r->nsub + 1) * 2 > r->sub_hm) {
+        uint32_t nm = r->sub_hm ? r->sub_hm * 2 : 64;
+        free(r->sub_ht); r->sub_ht = (int32_t *)w5_alloc(nm * 4);
+        memset(r->sub_ht, -1, nm * 4); r->sub_hm = nm;
+        for (uint32_t i = 0; i < r->nsub; i++) {
+            uint32_t p = sem_fnv(r->subs[i].name, r->subs[i].n, r->subs[i].parent_id ^ 0x517cc1b7u) & (nm - 1);
+            while (r->sub_ht[p] >= 0) p = (p + 1) & (nm - 1);
+            r->sub_ht[p] = (int32_t)i;
+        }
+    }
+    uint32_t p = sem_fnv(s, n, parent_id ^ 0x517cc1b7u) & (r->sub_hm - 1);
+    while (r->sub_ht[p] >= 0) {
+        uint32_t id = (uint32_t)r->sub_ht[p];
+        if (r->subs[id].parent_id == parent_id && r->subs[id].n == n && (!n || !memcmp(r->subs[id].name, s, n))) return id;
+        p = (p + 1) & (r->sub_hm - 1);
+    }
+    if (r->nsub == r->capsub) { r->capsub = r->capsub ? r->capsub * 2 : 32; r->subs = (HstSub *)w5_realloc(r->subs, r->capsub * sizeof *r->subs); }
+    uint32_t id = r->nsub++;
+    r->subs[id].parent_id = parent_id; r->subs[id].name = sem_dup(s, n); r->subs[id].n = n;
+    r->sub_ht[p] = (int32_t)id;
+    return id;
+}
+
+static inline uint32_t hst5_hash_host(uint8_t type, uint32_t dom, uint32_t leaf, const char *raw, uint32_t raw_n) {
+    uint32_t h = (uint32_t)type * 2654435761u ^ dom * 2246822519u ^ leaf * 3266489917u;
+    if (raw_n) h ^= sem_fnv(raw, raw_n, 7);
+    return h;
+}
+static inline uint32_t hst5_add_host_raw(Hst5 *r, uint8_t type, uint32_t dom, uint32_t leaf, const char *raw, uint32_t raw_n) {
+    if (!r->host_ht || (r->nhost + 1) * 2 > r->host_hm) {
+        uint32_t nm = r->host_hm ? r->host_hm * 2 : 64;
+        free(r->host_ht); r->host_ht = (int32_t *)w5_alloc(nm * 4);
+        memset(r->host_ht, -1, nm * 4); r->host_hm = nm;
+        for (uint32_t i = 0; i < r->nhost; i++) {
+            HstHost *hh = &r->hosts[i];
+            uint32_t p = hst5_hash_host(hh->type, hh->domain_id, hh->leaf_sub_id, hh->raw, hh->raw_n) & (nm - 1);
+            while (r->host_ht[p] >= 0) p = (p + 1) & (nm - 1);
+            r->host_ht[p] = (int32_t)i;
+        }
+    }
+    uint32_t p = hst5_hash_host(type, dom, leaf, raw, raw_n) & (r->host_hm - 1);
+    while (r->host_ht[p] >= 0) {
+        uint32_t id = (uint32_t)r->host_ht[p];
+        HstHost *hh = &r->hosts[id];
+        if (hh->type == type && hh->domain_id == dom && hh->leaf_sub_id == leaf && hh->raw_n == raw_n && (!raw_n || !memcmp(hh->raw, raw, raw_n))) return id;
+        p = (p + 1) & (r->host_hm - 1);
+    }
+    if (r->nhost == r->caphost) { r->caphost = r->caphost ? r->caphost * 2 : 32; r->hosts = (HstHost *)w5_realloc(r->hosts, r->caphost * sizeof *r->hosts); }
+    uint32_t id = r->nhost++;
+    r->hosts[id].type = type; r->hosts[id].domain_id = dom; r->hosts[id].leaf_sub_id = leaf;
+    r->hosts[id].raw = raw_n ? sem_dup(raw, raw_n) : NULL; r->hosts[id].raw_n = raw_n;
+    r->host_ht[p] = (int32_t)id;
+    return id;
+}
+
+static inline int sem_is_ipv4(const char *s, uint32_t n) {
+    if (!n) return 0;
+    int dots = 0, dcount = 0, val = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '.') { if (!dcount || val > 255) return 0; dots++; dcount = 0; val = 0; }
+        else if (c >= '0' && c <= '9') { val = val * 10 + (c - '0'); dcount++; if (dcount > 3 || val > 255) return 0; }
+        else return 0;
+    }
+    return dots == 3 && dcount > 0 && val <= 255;
+}
+static inline int sem_is_ipv6(const char *s, uint32_t n) {
+    if (n < 2) return 0;
+    int has_colon = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == ':') has_colon = 1;
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.')) return 0;
+    }
+    return has_colon;
+}
+/* Common multi-label public suffixes (PSL subset) */
+static inline int sem_psl_match(const char *host, uint32_t n, uint32_t *suf_start) {
+    static const char *const psl[] = {
+        "pvt.k12.ma.us", "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "edu.au", "net.au", "org.au",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "co.in", "gov.in", "nic.in", "ac.in", "net.in", "org.in",
+        "com.br", "org.br", "co.nz", "com.cn", "edu.cn", "gov.cn", "co.kr", "com.mx", "co.za", "com.sg",
+        "com.hk", "com.id", "com.tr", "com.ar", "com.tw", "co.il", "com.pl", "com.ua", "com.vn", "co.th"
+    };
+    for (size_t i = 0; i < sizeof(psl) / sizeof(psl[0]); i++) {
+        uint32_t pl = (uint32_t)strlen(psl[i]);
+        if (n > pl + 1 && host[n - pl - 1] == '.' && sem_str_eq_ci(host + n - pl, pl, psl[i], pl)) {
+            *suf_start = n - pl;
+            return 1;
+        }
+    }
+    /* fallback: last dot-separated label */
+    for (uint32_t i = n; i-- > 0;) {
+        if (host[i] == '.' && i + 1 < n) { *suf_start = i + 1; return 1; }
+    }
+    return 0;
+}
+
+static inline uint32_t hst5_add_host(Hst5 *r, const char *host, uint32_t n) {
+    if (!n) return hst5_add_host_raw(r, HST_NONE, UINT32_MAX, UINT32_MAX, NULL, 0);
+    if (sem_str_eq_ci(host, n, "localhost", 9)) return hst5_add_host_raw(r, HST_LOCALHOST, UINT32_MAX, UINT32_MAX, host, n);
+    if (sem_is_ipv4(host, n)) return hst5_add_host_raw(r, HST_IPV4, UINT32_MAX, UINT32_MAX, host, n);
+    if (sem_is_ipv6(host, n)) return hst5_add_host_raw(r, HST_IPV6, UINT32_MAX, UINT32_MAX, host, n);
+    uint32_t suf_start = 0;
+    if (!sem_psl_match(host, n, &suf_start) || suf_start < 2) {
+        return hst5_add_host_raw(r, HST_NONE, UINT32_MAX, UINT32_MAX, host, n);
+    }
+    /* host[suf_start .. n) is the public suffix; preceding dot is at suf_start - 1 */
+    uint32_t dom_end = suf_start - 1;
+    uint32_t dom_start = dom_end;
+    while (dom_start > 0 && host[dom_start - 1] != '.') dom_start--;
+    if (dom_start == dom_end) return hst5_add_host_raw(r, HST_NONE, UINT32_MAX, UINT32_MAX, host, n);
+    uint32_t sid = hst5_add_suffix(r, host + suf_start, n - suf_start);
+    uint32_t did = hst5_add_domain(r, sid, host + dom_start, dom_end - dom_start);
+    uint32_t leaf = UINT32_MAX;
+    if (dom_start > 1) {
+        /* split host[0 .. dom_start - 1) right-to-left into subdomain trie */
+        uint32_t end = dom_start - 1;
+        while (end > 0) {
+            uint32_t st = end;
+            while (st > 0 && host[st - 1] != '.') st--;
+            leaf = hst5_add_sub(r, leaf, host + st, end - st);
+            if (st == 0) break;
+            end = st - 1;
+        }
+    }
+    return hst5_add_host_raw(r, HST_DOMAIN, did, leaf, NULL, 0);
+}
+
+static inline void hst5_write(const Hst5 *r, W5Buf *b) {
+    w5buf_put(b, "HST5", 4);
+    sem_put_uleb(b, r->nsuf);
+    for (uint32_t i = 0; i < r->nsuf; i++) sem_put_str(b, r->suffixes[i].s, r->suffixes[i].n);
+    sem_put_uleb(b, r->ndom);
+    for (uint32_t i = 0; i < r->ndom; i++) { sem_put_uleb(b, r->domains[i].suffix_id); sem_put_str(b, r->domains[i].name, r->domains[i].n); }
+    sem_put_uleb(b, r->nsub);
+    for (uint32_t i = 0; i < r->nsub; i++) { sem_put_uleb(b, r->subs[i].parent_id); sem_put_str(b, r->subs[i].name, r->subs[i].n); }
+    sem_put_uleb(b, r->nhost);
+    for (uint32_t i = 0; i < r->nhost; i++) {
+        const HstHost *h = &r->hosts[i];
+        w5buf_u8(b, h->type);
+        if (h->type == HST_DOMAIN) {
+            sem_put_uleb(b, h->domain_id);
+            sem_put_uleb(b, h->leaf_sub_id);
+        } else if (h->type != HST_NONE) {
+            sem_put_str(b, h->raw, h->raw_n);
+        }
+    }
+}
+static inline int hst5_read(const uint8_t *p, uint64_t len, uint64_t *at, Hst5 *r) {
+    memset(r, 0, sizeof *r);
+    if (*at + 4 > len || memcmp(p + *at, "HST5", 4)) return -1;
+    *at += 4;
+    if (sem_get_uleb(p, len, at, &r->nsuf)) return -1;
+    if (r->nsuf) {
+        r->suffixes = (SemStr *)w5_zalloc(r->nsuf * sizeof *r->suffixes);
+        for (uint32_t i = 0; i < r->nsuf; i++) {
+            const char *s; uint32_t sn;
+            if (sem_get_str(p, len, at, &s, &sn)) { hst5_free(r); return -1; }
+            r->suffixes[i].s = sem_dup(s, sn); r->suffixes[i].n = sn;
+        }
+    }
+    if (sem_get_uleb(p, len, at, &r->ndom)) { hst5_free(r); return -1; }
+    if (r->ndom) {
+        r->domains = (HstDom *)w5_zalloc(r->ndom * sizeof *r->domains);
+        for (uint32_t i = 0; i < r->ndom; i++) {
+            uint32_t sid, sn; const char *s;
+            if (sem_get_uleb(p, len, at, &sid) || sid >= r->nsuf || sem_get_str(p, len, at, &s, &sn)) { hst5_free(r); return -1; }
+            r->domains[i].suffix_id = sid; r->domains[i].name = sem_dup(s, sn); r->domains[i].n = sn;
+        }
+    }
+    if (sem_get_uleb(p, len, at, &r->nsub)) { hst5_free(r); return -1; }
+    if (r->nsub) {
+        r->subs = (HstSub *)w5_zalloc(r->nsub * sizeof *r->subs);
+        for (uint32_t i = 0; i < r->nsub; i++) {
+            uint32_t pid, sn; const char *s;
+            if (sem_get_uleb(p, len, at, &pid) || (pid != UINT32_MAX && pid >= r->nsub) || sem_get_str(p, len, at, &s, &sn)) { hst5_free(r); return -1; }
+            r->subs[i].parent_id = pid; r->subs[i].name = sem_dup(s, sn); r->subs[i].n = sn;
+        }
+    }
+    if (sem_get_uleb(p, len, at, &r->nhost)) { hst5_free(r); return -1; }
+    if (r->nhost) {
+        r->hosts = (HstHost *)w5_zalloc(r->nhost * sizeof *r->hosts);
+        for (uint32_t i = 0; i < r->nhost; i++) {
+            if (*at >= len) { hst5_free(r); return -1; }
+            uint8_t t = p[(*at)++];
+            r->hosts[i].type = t;
+            r->hosts[i].domain_id = UINT32_MAX;
+            r->hosts[i].leaf_sub_id = UINT32_MAX;
+            if (t == HST_DOMAIN) {
+                uint32_t did, lid;
+                if (sem_get_uleb(p, len, at, &did) || did >= r->ndom || sem_get_uleb(p, len, at, &lid) || (lid != UINT32_MAX && lid >= r->nsub)) { hst5_free(r); return -1; }
+                r->hosts[i].domain_id = did; r->hosts[i].leaf_sub_id = lid;
+            } else if (t == HST_IPV4 || t == HST_IPV6 || t == HST_LOCALHOST) {
+                const char *s; uint32_t sn;
+                if (sem_get_str(p, len, at, &s, &sn)) { hst5_free(r); return -1; }
+                r->hosts[i].raw = sem_dup(s, sn); r->hosts[i].raw_n = sn;
+            } else if (t == HST_NONE) {
+                /* no raw payload stored for empty HST_NONE host */
+                r->hosts[i].raw = NULL; r->hosts[i].raw_n = 0;
+            } else { hst5_free(r); return -1; }
+        }
+    }
+    return 0;
+}
+static inline int hst5_reconstruct(const Hst5 *r, uint32_t host_id, W5Buf *out) {
+    if (host_id >= r->nhost) return -1;
+    const HstHost *h = &r->hosts[host_id];
+    if (h->type != HST_DOMAIN) {
+        if (h->raw_n) w5buf_put(out, h->raw, h->raw_n);
+        return 0;
+    }
+    uint32_t cur = h->leaf_sub_id, steps = 0;
+    while (cur != UINT32_MAX) {
+        if (cur >= r->nsub || steps++ > r->nsub) return -1;
+        w5buf_put(out, r->subs[cur].name, r->subs[cur].n);
+        w5buf_u8(out, '.');
+        cur = r->subs[cur].parent_id;
+    }
+    if (h->domain_id >= r->ndom) return -1;
+    const HstDom *d = &r->domains[h->domain_id];
+    w5buf_put(out, d->name, d->n);
+    w5buf_u8(out, '.');
+    if (d->suffix_id >= r->nsuf) return -1;
+    w5buf_put(out, r->suffixes[d->suffix_id].s, r->suffixes[d->suffix_id].n);
+    return 0;
+}
+
+/* ---- URL5 */
+typedef struct {
+    uint8_t flags; /* 0x80=raw, 0x01=auth, 0x02=userinfo, 0x04=port, 0x08=path, 0x10=query, 0x20=frag */
+    uint32_t scheme_id, host_id;
+    char *userinfo, *port, *path, *query, *frag, *raw;
+    uint32_t userinfo_n, port_n, path_n, query_n, frag_n, raw_n;
+} Url5Ent;
+
+static inline int sem_parse_url(const char *s, uint32_t n,
+                                const char **scheme, uint32_t *scheme_n, int *has_auth,
+                                const char **userinfo, uint32_t *userinfo_n,
+                                const char **host, uint32_t *host_n, int *bracket_host,
+                                const char **port, uint32_t *port_n,
+                                const char **path, uint32_t *path_n,
+                                const char **query, uint32_t *query_n,
+                                const char **frag, uint32_t *frag_n) {
+    *scheme = *userinfo = *host = *port = *path = *query = *frag = NULL;
+    *scheme_n = *userinfo_n = *host_n = *port_n = *path_n = *query_n = *frag_n = 0;
+    *has_auth = 0; *bracket_host = 0;
+    uint32_t col = UINT32_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == ':') { col = i; break; }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')))) return 0;
+    }
+    if (col == 0 || col == UINT32_MAX) return 0;
+    *scheme = s; *scheme_n = col;
+    uint32_t p = col + 1;
+    if (p + 2 <= n && s[p] == '/' && s[p + 1] == '/') {
+        *has_auth = 1;
+        p += 2;
+        uint32_t auth_end = p;
+        while (auth_end < n && s[auth_end] != '/' && s[auth_end] != '?' && s[auth_end] != '#') auth_end++;
+        /* userinfo@host:port */
+        uint32_t at = UINT32_MAX;
+        for (uint32_t i = auth_end; i-- > p;) if (s[i] == '@') { at = i; break; }
+        uint32_t hp = p;
+        if (at != UINT32_MAX) { *userinfo = s + p; *userinfo_n = at - p; hp = at + 1; }
+        if (hp < auth_end && s[hp] == '[') {
+            uint32_t rb = hp + 1;
+            while (rb < auth_end && s[rb] != ']') rb++;
+            if (rb >= auth_end) return 0;
+            *bracket_host = 1; *host = s + hp + 1; *host_n = rb - (hp + 1);
+            if (rb + 1 < auth_end) {
+                if (s[rb + 1] != ':') return 0;
+                *port = s + rb + 2; *port_n = auth_end - (rb + 2);
+            }
+        } else {
+            uint32_t pc = UINT32_MAX;
+            for (uint32_t i = auth_end; i-- > hp;) if (s[i] == ':') { pc = i; break; }
+            if (pc != UINT32_MAX) {
+                *host = s + hp; *host_n = pc - hp;
+                *port = s + pc + 1; *port_n = auth_end - (pc + 1);
+            } else {
+                *host = s + hp; *host_n = auth_end - hp;
+            }
+        }
+        p = auth_end;
+    } else return 0; /* require authority (scheme://...) for URL5 decomposition */
+    uint32_t qpos = UINT32_MAX, fpos = UINT32_MAX;
+    for (uint32_t i = p; i < n; i++) {
+        if (s[i] == '?' && qpos == UINT32_MAX && fpos == UINT32_MAX) qpos = i;
+        else if (s[i] == '#' && fpos == UINT32_MAX) { fpos = i; break; }
+    }
+    uint32_t path_end = qpos != UINT32_MAX ? qpos : (fpos != UINT32_MAX ? fpos : n);
+    if (path_end > p) { *path = s + p; *path_n = path_end - p; }
+    if (qpos != UINT32_MAX) {
+        uint32_t q_end = fpos != UINT32_MAX ? fpos : n;
+        *query = s + qpos + 1; *query_n = q_end - (qpos + 1);
+    }
+    if (fpos != UINT32_MAX) { *frag = s + fpos + 1; *frag_n = n - (fpos + 1); }
+    return 1;
+}
+
+static inline int sem_url_build(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid,
+                                uint8_t **blob_out, uint64_t *blob_len, uint32_t *ids_out, uint32_t *n_unique_out, int *has_nat_out) {
+    Hst5 reg = {0};
+    SemStr *schemes = NULL; uint32_t nsch = 0, capsch = 0;
+    Url5Ent *ents = NULL; uint32_t U = 0, capU = 0;
+    int32_t *ht = NULL; uint32_t hm = 0;
+    int has_nat = 0;
+
+    for (uint64_t r = 0; r < n; r++) {
+        if (valid && !valid[r]) { has_nat = 1; ids_out[r] = UINT32_MAX; continue; }
+        uint64_t a = r ? ends[r - 1] : 0;
+        uint32_t sl = (uint32_t)(ends[r] - a);
+        const char *s = (const char *)(bytes + a);
+        /* dedup raw string */
+        if (!ht || (U + 1) * 2 > hm) {
+            uint32_t nm = hm ? hm * 2 : 128;
+            free(ht); ht = (int32_t *)w5_alloc(nm * 4);
+            memset(ht, -1, nm * 4); hm = nm;
+            for (uint32_t i = 0; i < U; i++) {
+                uint32_t hp = sem_fnv(ents[i].raw, ents[i].raw_n, 42) & (nm - 1);
+                while (ht[hp] >= 0) hp = (hp + 1) & (nm - 1);
+                ht[hp] = (int32_t)i;
+            }
+        }
+        uint32_t hp = sem_fnv(s, sl, 42) & (hm - 1);
+        int32_t found = -1;
+        while (ht[hp] >= 0) {
+            uint32_t id = (uint32_t)ht[hp];
+            if (ents[id].raw_n == sl && (!sl || !memcmp(ents[id].raw, s, sl))) { found = (int32_t)id; break; }
+            hp = (hp + 1) & (hm - 1);
+        }
+        if (found >= 0) { ids_out[r] = (uint32_t)found; continue; }
+        if (U == capU) { capU = capU ? capU * 2 : 64; ents = (Url5Ent *)w5_realloc(ents, capU * sizeof *ents); }
+        uint32_t id = U++;
+        Url5Ent *e = &ents[id];
+        memset(e, 0, sizeof *e);
+        e->raw = sem_dup(s, sl); e->raw_n = sl;
+        const char *sc, *ui, *ho, *po, *pa, *qu, *fr;
+        uint32_t scn, uin, hon, pon, pan, qun, frn;
+        int ha = 0, bh = 0;
+        if (sem_parse_url(s, sl, &sc, &scn, &ha, &ui, &uin, &ho, &hon, &bh, &po, &pon, &pa, &pan, &qu, &qun, &fr, &frn) && !bh) {
+            /* find/add scheme */
+            uint32_t sid = 0;
+            for (; sid < nsch; sid++) if (schemes[sid].n == scn && !memcmp(schemes[sid].s, sc, scn)) break;
+            if (sid == nsch) {
+                if (nsch == capsch) { capsch = capsch ? capsch * 2 : 8; schemes = (SemStr *)w5_realloc(schemes, capsch * sizeof *schemes); }
+                schemes[nsch].s = sem_dup(sc, scn); schemes[nsch].n = scn; nsch++;
+            }
+            uint32_t hid = hst5_add_host(&reg, ho, hon);
+            /* verify exact round-trip */
+            W5Buf chk = {0};
+            w5buf_put(&chk, sc, scn);
+            if (ha) w5buf_put(&chk, "://", 3);
+            if (uin || (ha && memchr(s + (scn + 3), '@', (size_t)(ho - (s + scn + 3))))) { if (uin) w5buf_put(&chk, ui, uin); w5buf_u8(&chk, '@'); }
+            if (reg.hosts[hid].type != HST_NONE || reg.hosts[hid].raw_n == 0) hst5_reconstruct(&reg, hid, &chk);
+            if (pon) { w5buf_u8(&chk, ':'); w5buf_put(&chk, po, pon); }
+            if (pan) w5buf_put(&chk, pa, pan);
+            if (qu) { w5buf_u8(&chk, '?'); if (qun) w5buf_put(&chk, qu, qun); }
+            if (fr) { w5buf_u8(&chk, '#'); if (frn) w5buf_put(&chk, fr, frn); }
+            if (chk.n == sl && (!sl || !memcmp(chk.p, s, sl)) && reg.hosts[hid].type != HST_NONE) {
+                e->flags = (uint8_t)(ha ? 0x01 : 0);
+                if (uin) { e->flags |= 0x02; e->userinfo = sem_dup(ui, uin); e->userinfo_n = uin; }
+                if (pon) { e->flags |= 0x04; e->port = sem_dup(po, pon); e->port_n = pon; }
+                if (pan) { e->flags |= 0x08; e->path = sem_dup(pa, pan); e->path_n = pan; }
+                if (qu)  { e->flags |= 0x10; e->query = sem_dup(qu, qun); e->query_n = qun; }
+                if (fr)  { e->flags |= 0x20; e->frag = sem_dup(fr, frn); e->frag_n = frn; }
+                e->scheme_id = sid; e->host_id = hid;
+            } else {
+                e->flags = 0x80;
+            }
+            free(chk.p);
+        } else {
+            e->flags = 0x80;
+        }
+        ht[hp] = (int32_t)id;
+        ids_out[r] = id;
+    }
+    if (has_nat) for (uint64_t r = 0; r < n; r++) if (ids_out[r] == UINT32_MAX) ids_out[r] = U;
+
+    W5Buf out = {0};
+    w5buf_put(&out, "URL5", 4);
+    w5buf_u8(&out, 1);
+    w5buf_u8(&out, has_nat ? 1 : 0);
+    w5buf_u16(&out, 0);
+    hst5_write(&reg, &out);
+    sem_put_uleb(&out, nsch);
+    for (uint32_t i = 0; i < nsch; i++) sem_put_str(&out, schemes[i].s, schemes[i].n);
+    sem_put_uleb(&out, U);
+    for (uint32_t i = 0; i < U; i++) {
+        const Url5Ent *e = &ents[i];
+        w5buf_u8(&out, e->flags);
+        if (e->flags & 0x80) sem_put_str(&out, e->raw, e->raw_n);
+        else {
+            sem_put_uleb(&out, e->scheme_id);
+            sem_put_uleb(&out, e->host_id);
+            if (e->flags & 0x02) sem_put_str(&out, e->userinfo, e->userinfo_n);
+            if (e->flags & 0x04) sem_put_str(&out, e->port, e->port_n);
+            if (e->flags & 0x08) sem_put_str(&out, e->path, e->path_n);
+            if (e->flags & 0x10) sem_put_str(&out, e->query, e->query_n);
+            if (e->flags & 0x20) sem_put_str(&out, e->frag, e->frag_n);
+        }
+    }
+    hst5_free(&reg);
+    for (uint32_t i = 0; i < nsch; i++) free(schemes[i].s);
+    free(schemes);
+    for (uint32_t i = 0; i < U; i++) {
+        free(ents[i].userinfo); free(ents[i].port); free(ents[i].path);
+        free(ents[i].query); free(ents[i].frag); free(ents[i].raw);
+    }
+    free(ents); free(ht);
+    *blob_out = out.p; *blob_len = out.n; *n_unique_out = U; *has_nat_out = has_nat;
+    return 0;
+}
+
+/* ---- EML5 */
+typedef struct {
+    uint8_t flags; /* 0x80=raw, 0x01=bracketed IP literal */
+    uint32_t host_id;
+    char *local, *raw;
+    uint32_t local_n, raw_n;
+} Eml5Ent;
+
+static inline int sem_parse_email(const char *s, uint32_t n,
+                                  const char **local, uint32_t *local_n,
+                                  const char **host, uint32_t *host_n, int *bracketed) {
+    *bracketed = 0;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = n; i-- > 0;) if (s[i] == '@') { at = i; break; }
+    if (at == 0 || at == UINT32_MAX || at + 1 >= n) return 0;
+    *local = s; *local_n = at;
+    const char *h = s + at + 1; uint32_t hn = n - (at + 1);
+    if (hn >= 2 && h[0] == '[' && h[hn - 1] == ']') {
+        *bracketed = 1; *host = h + 1; *host_n = hn - 2;
+        return *host_n > 0;
+    }
+    *host = h; *host_n = hn;
+    /* must contain a dot or be localhost */
+    if (sem_str_eq_ci(h, hn, "localhost", 9)) return 1;
+    for (uint32_t i = 0; i < hn; i++) if (h[i] == '.') return 1;
+    return 0;
+}
+
+static inline int sem_eml_build(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid,
+                                uint8_t **blob_out, uint64_t *blob_len, uint32_t *ids_out, uint32_t *n_unique_out, int *has_nat_out) {
+    Hst5 reg = {0};
+    Eml5Ent *ents = NULL; uint32_t U = 0, capU = 0;
+    int32_t *ht = NULL; uint32_t hm = 0;
+    int has_nat = 0;
+
+    for (uint64_t r = 0; r < n; r++) {
+        if (valid && !valid[r]) { has_nat = 1; ids_out[r] = UINT32_MAX; continue; }
+        uint64_t a = r ? ends[r - 1] : 0;
+        uint32_t sl = (uint32_t)(ends[r] - a);
+        const char *s = (const char *)(bytes + a);
+        if (!ht || (U + 1) * 2 > hm) {
+            uint32_t nm = hm ? hm * 2 : 128;
+            free(ht); ht = (int32_t *)w5_alloc(nm * 4);
+            memset(ht, -1, nm * 4); hm = nm;
+            for (uint32_t i = 0; i < U; i++) {
+                uint32_t hp = sem_fnv(ents[i].raw, ents[i].raw_n, 43) & (nm - 1);
+                while (ht[hp] >= 0) hp = (hp + 1) & (nm - 1);
+                ht[hp] = (int32_t)i;
+            }
+        }
+        uint32_t hp = sem_fnv(s, sl, 43) & (hm - 1);
+        int32_t found = -1;
+        while (ht[hp] >= 0) {
+            uint32_t id = (uint32_t)ht[hp];
+            if (ents[id].raw_n == sl && (!sl || !memcmp(ents[id].raw, s, sl))) { found = (int32_t)id; break; }
+            hp = (hp + 1) & (hm - 1);
+        }
+        if (found >= 0) { ids_out[r] = (uint32_t)found; continue; }
+        if (U == capU) { capU = capU ? capU * 2 : 64; ents = (Eml5Ent *)w5_realloc(ents, capU * sizeof *ents); }
+        uint32_t id = U++;
+        Eml5Ent *e = &ents[id];
+        memset(e, 0, sizeof *e);
+        e->raw = sem_dup(s, sl); e->raw_n = sl;
+        const char *lo, *ho; uint32_t lon, hon; int br = 0;
+        if (sem_parse_email(s, sl, &lo, &lon, &ho, &hon, &br)) {
+            uint32_t hid = hst5_add_host(&reg, ho, hon);
+            if (reg.hosts[hid].type != HST_NONE) {
+                e->flags = (uint8_t)(br ? 0x01 : 0);
+                e->local = sem_dup(lo, lon); e->local_n = lon;
+                e->host_id = hid;
+            } else e->flags = 0x80;
+        } else e->flags = 0x80;
+        ht[hp] = (int32_t)id;
+        ids_out[r] = id;
+    }
+    if (has_nat) for (uint64_t r = 0; r < n; r++) if (ids_out[r] == UINT32_MAX) ids_out[r] = U;
+
+    W5Buf out = {0};
+    w5buf_put(&out, "EML5", 4);
+    w5buf_u8(&out, 1);
+    w5buf_u8(&out, has_nat ? 1 : 0);
+    w5buf_u16(&out, 0);
+    hst5_write(&reg, &out);
+    sem_put_uleb(&out, U);
+    for (uint32_t i = 0; i < U; i++) {
+        const Eml5Ent *e = &ents[i];
+        w5buf_u8(&out, e->flags);
+        if (e->flags & 0x80) sem_put_str(&out, e->raw, e->raw_n);
+        else {
+            sem_put_str(&out, e->local, e->local_n);
+            sem_put_uleb(&out, e->host_id);
+        }
+    }
+    hst5_free(&reg);
+    for (uint32_t i = 0; i < U; i++) { free(ents[i].local); free(ents[i].raw); }
+    free(ents); free(ht);
+    *blob_out = out.p; *blob_len = out.n; *n_unique_out = U; *has_nat_out = has_nat;
+    return 0;
+}
+
+/* ---- PHN5 */
+typedef struct {
+    const char *cc;
+    const char *iso2; /* NULL if shared calling code */
+    const char *name;
+} CcInfo;
+static const CcInfo SEM_CC_TBL[] = {
+    {"1", NULL, NULL}, {"7", NULL, NULL},
+    {"20", "EG", "Egypt"}, {"27", "ZA", "South Africa"}, {"30", "GR", "Greece"},
+    {"31", "NL", "Netherlands"}, {"32", "BE", "Belgium"}, {"33", "FR", "France"},
+    {"34", "ES", "Spain"}, {"36", "HU", "Hungary"}, {"39", "IT", "Italy"},
+    {"40", "RO", "Romania"}, {"41", "CH", "Switzerland"}, {"43", "AT", "Austria"},
+    {"44", NULL, NULL}, {"45", "DK", "Denmark"}, {"46", "SE", "Sweden"},
+    {"47", "NO", "Norway"}, {"48", "PL", "Poland"}, {"49", "DE", "Germany"},
+    {"51", "PE", "Peru"}, {"52", "MX", "Mexico"}, {"53", "CU", "Cuba"},
+    {"54", "AR", "Argentina"}, {"55", "BR", "Brazil"}, {"56", "CL", "Chile"},
+    {"57", "CO", "Colombia"}, {"58", "VE", "Venezuela"}, {"60", "MY", "Malaysia"},
+    {"61", "AU", "Australia"}, {"62", "ID", "Indonesia"}, {"63", "PH", "Philippines"},
+    {"64", "NZ", "New Zealand"}, {"65", "SG", "Singapore"}, {"66", "TH", "Thailand"},
+    {"81", "JP", "Japan"}, {"82", "KR", "South Korea"}, {"84", "VN", "Vietnam"},
+    {"86", "CN", "China"}, {"90", "TR", "Turkey"}, {"91", "IN", "India"},
+    {"92", "PK", "Pakistan"}, {"93", "AF", "Afghanistan"}, {"94", "LK", "Sri Lanka"},
+    {"95", "MM", "Myanmar"}, {"98", "IR", "Iran"}
+};
+static inline const CcInfo *sem_lookup_cc(const char *digits, uint32_t dn, uint32_t *cc_len) {
+    if (dn < 2) return NULL;
+    if (digits[0] == '1' || digits[0] == '7') {
+        *cc_len = 1;
+        return &SEM_CC_TBL[digits[0] == '1' ? 0 : 1];
+    }
+    for (size_t i = 2; i < sizeof(SEM_CC_TBL) / sizeof(SEM_CC_TBL[0]); i++) {
+        if (digits[0] == SEM_CC_TBL[i].cc[0] && digits[1] == SEM_CC_TBL[i].cc[1]) {
+            *cc_len = 2;
+            return &SEM_CC_TBL[i];
+        }
+    }
+    if (dn >= 3) { *cc_len = 3; return NULL; }
+    return NULL;
+}
+typedef struct { uint32_t cc_id; char iso2[2]; char *name; uint32_t name_n; } PhnCountry;
+typedef struct {
+    uint8_t flags; /* 0x80=raw, bits 0..1: 0=+cc<nat>, 1=+cc <nat>, 2=raw_fmt, 0x04=has_ext, 0x08=has_country */
+    uint8_t num_type;
+    uint32_t cc_id, country_id;
+    char *nat, *ext, *raw;
+    uint32_t nat_n, ext_n, raw_n;
+} Phn5Ent;
+
+static inline int sem_parse_phone(const char *s, uint32_t n,
+                                  char cc[4], uint32_t *cc_n,
+                                  char nat[20], uint32_t *nat_n,
+                                  char ext[16], uint32_t *ext_n,
+                                  const char **iso2, const char **cname, int *fmt) {
+    *cc_n = *nat_n = *ext_n = 0; *iso2 = *cname = NULL; *fmt = 2;
+    if (n < 7 || s[0] != '+') return 0;
+    /* optional extension: " ext. 402", " ext 402", " x402" */
+    uint32_t main_end = n;
+    for (uint32_t i = 1; i + 1 < n; i++) {
+        if ((s[i] == 'x' || s[i] == 'X') && s[i + 1] >= '0' && s[i + 1] <= '9') {
+            uint32_t ep = i + 1, en = 0;
+            while (ep < n && s[ep] >= '0' && s[ep] <= '9' && en < 15) ext[en++] = s[ep++];
+            if (ep == n && en > 0) { *ext_n = en; ext[en] = 0; main_end = i; while (main_end > 1 && s[main_end - 1] == ' ') main_end--; break; }
+        }
+        if (i + 4 < n && sem_str_eq_ci(s + i, 3, "ext", 3)) {
+            uint32_t ep = i + 3;
+            if (ep < n && s[ep] == '.') ep++;
+            while (ep < n && s[ep] == ' ') ep++;
+            uint32_t en = 0;
+            while (ep < n && s[ep] >= '0' && s[ep] <= '9' && en < 15) ext[en++] = s[ep++];
+            if (ep == n && en > 0) { *ext_n = en; ext[en] = 0; main_end = i; while (main_end > 1 && s[main_end - 1] == ' ') main_end--; break; }
+        }
+    }
+    char digits[20]; uint32_t dn = 0;
+    for (uint32_t i = 1; i < main_end; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') { if (dn >= 15) return 0; digits[dn++] = c; }
+        else if (c != ' ' && c != '-' && c != '(' && c != ')' && c != '.') return 0;
+    }
+    if (dn < 6 || dn > 15) return 0;
+    uint32_t ccl = 0;
+    const CcInfo *info = sem_lookup_cc(digits, dn, &ccl);
+    if (!ccl || ccl >= dn) return 0;
+    memcpy(cc, digits, ccl); cc[ccl] = 0; *cc_n = ccl;
+    memcpy(nat, digits + ccl, dn - ccl); nat[dn - ccl] = 0; *nat_n = dn - ccl;
+    if (info && info->iso2) { *iso2 = info->iso2; *cname = info->name; }
+    if (*ext_n == 0) {
+        if (main_end == 1 + dn) *fmt = 0;
+        else if (main_end == 2 + dn && s[1 + ccl] == ' ') *fmt = 1;
+    }
+    return 1;
+}
+
+static inline int sem_phn_build(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid,
+                                uint8_t **blob_out, uint64_t *blob_len, uint32_t *ids_out, uint32_t *n_unique_out, int *has_nat_out) {
+    SemStr *ccs = NULL; uint32_t ncc = 0, capcc = 0;
+    PhnCountry *ctry = NULL; uint32_t nct = 0, capct = 0;
+    Phn5Ent *ents = NULL; uint32_t U = 0, capU = 0;
+    int32_t *ht = NULL; uint32_t hm = 0;
+    int has_nat = 0;
+
+    for (uint64_t r = 0; r < n; r++) {
+        if (valid && !valid[r]) { has_nat = 1; ids_out[r] = UINT32_MAX; continue; }
+        uint64_t a = r ? ends[r - 1] : 0;
+        uint32_t sl = (uint32_t)(ends[r] - a);
+        const char *s = (const char *)(bytes + a);
+        if (!ht || (U + 1) * 2 > hm) {
+            uint32_t nm = hm ? hm * 2 : 128;
+            free(ht); ht = (int32_t *)w5_alloc(nm * 4);
+            memset(ht, -1, nm * 4); hm = nm;
+            for (uint32_t i = 0; i < U; i++) {
+                uint32_t hp = sem_fnv(ents[i].raw, ents[i].raw_n, 44) & (nm - 1);
+                while (ht[hp] >= 0) hp = (hp + 1) & (nm - 1);
+                ht[hp] = (int32_t)i;
+            }
+        }
+        uint32_t hp = sem_fnv(s, sl, 44) & (hm - 1);
+        int32_t found = -1;
+        while (ht[hp] >= 0) {
+            uint32_t id = (uint32_t)ht[hp];
+            if (ents[id].raw_n == sl && (!sl || !memcmp(ents[id].raw, s, sl))) { found = (int32_t)id; break; }
+            hp = (hp + 1) & (hm - 1);
+        }
+        if (found >= 0) { ids_out[r] = (uint32_t)found; continue; }
+        if (U == capU) { capU = capU ? capU * 2 : 64; ents = (Phn5Ent *)w5_realloc(ents, capU * sizeof *ents); }
+        uint32_t id = U++;
+        Phn5Ent *e = &ents[id];
+        memset(e, 0, sizeof *e);
+        e->raw = sem_dup(s, sl); e->raw_n = sl;
+        char cc[4], nat[20], ext[16]; uint32_t ccn = 0, natn = 0, extn = 0;
+        const char *iso2 = NULL, *cname = NULL; int fmt = 2;
+        if (sem_parse_phone(s, sl, cc, &ccn, nat, &natn, ext, &extn, &iso2, &cname, &fmt)) {
+            uint32_t cid = 0;
+            for (; cid < ncc; cid++) if (ccs[cid].n == ccn && !memcmp(ccs[cid].s, cc, ccn)) break;
+            if (cid == ncc) {
+                if (ncc == capcc) { capcc = capcc ? capcc * 2 : 8; ccs = (SemStr *)w5_realloc(ccs, capcc * sizeof *ccs); }
+                ccs[ncc].s = sem_dup(cc, ccn); ccs[ncc].n = ccn; ncc++;
+            }
+            uint32_t ctid = UINT32_MAX;
+            if (iso2) {
+                for (uint32_t j = 0; j < nct; j++) if (ctry[j].iso2[0] == iso2[0] && ctry[j].iso2[1] == iso2[1]) { ctid = j; break; }
+                if (ctid == UINT32_MAX) {
+                    if (nct == capct) { capct = capct ? capct * 2 : 8; ctry = (PhnCountry *)w5_realloc(ctry, capct * sizeof *ctry); }
+                    ctid = nct++;
+                    ctry[ctid].cc_id = cid;
+                    ctry[ctid].iso2[0] = iso2[0]; ctry[ctid].iso2[1] = iso2[1];
+                    ctry[ctid].name_n = (uint32_t)strlen(cname);
+                    ctry[ctid].name = sem_dup(cname, ctry[ctid].name_n);
+                }
+            }
+            e->flags = (uint8_t)(fmt & 3);
+            if (extn) { e->flags |= 0x04; e->ext = sem_dup(ext, extn); e->ext_n = extn; }
+            if (ctid != UINT32_MAX) { e->flags |= 0x08; e->country_id = ctid; }
+            e->cc_id = cid;
+            e->nat = sem_dup(nat, natn); e->nat_n = natn;
+        } else {
+            e->flags = 0x80;
+        }
+        ht[hp] = (int32_t)id;
+        ids_out[r] = id;
+    }
+    if (has_nat) for (uint64_t r = 0; r < n; r++) if (ids_out[r] == UINT32_MAX) ids_out[r] = U;
+
+    W5Buf out = {0};
+    w5buf_put(&out, "PHN5", 4);
+    w5buf_u8(&out, 1);
+    w5buf_u8(&out, has_nat ? 1 : 0);
+    w5buf_u16(&out, 0);
+    sem_put_uleb(&out, ncc);
+    for (uint32_t i = 0; i < ncc; i++) sem_put_str(&out, ccs[i].s, ccs[i].n);
+    sem_put_uleb(&out, nct);
+    for (uint32_t i = 0; i < nct; i++) {
+        sem_put_uleb(&out, ctry[i].cc_id);
+        w5buf_put(&out, ctry[i].iso2, 2);
+        sem_put_str(&out, ctry[i].name, ctry[i].name_n);
+    }
+    sem_put_uleb(&out, U);
+    for (uint32_t i = 0; i < U; i++) {
+        const Phn5Ent *e = &ents[i];
+        w5buf_u8(&out, e->flags);
+        if (e->flags & 0x80) sem_put_str(&out, e->raw, e->raw_n);
+        else {
+            sem_put_uleb(&out, e->cc_id);
+            if (e->flags & 0x08) sem_put_uleb(&out, e->country_id);
+            w5buf_u8(&out, e->num_type);
+            sem_put_str(&out, e->nat, e->nat_n);
+            if (e->flags & 0x04) sem_put_str(&out, e->ext, e->ext_n);
+            if ((e->flags & 3) == 2) sem_put_str(&out, e->raw, e->raw_n);
+        }
+    }
+    for (uint32_t i = 0; i < ncc; i++) free(ccs[i].s);
+    free(ccs);
+    for (uint32_t i = 0; i < nct; i++) free(ctry[i].name);
+    free(ctry);
+    for (uint32_t i = 0; i < U; i++) { free(ents[i].nat); free(ents[i].ext); free(ents[i].raw); }
+    free(ents); free(ht);
+    *blob_out = out.p; *blob_len = out.n; *n_unique_out = U; *has_nat_out = has_nat;
+    return 0;
+}
+
+/* Auto-detect semantic string kind for W5I_TEXT columns */
+static inline int sem_detect_kind(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid) {
+    if (n < 4) return 0;
+    uint64_t step = n > 64 ? n / 64 : 1;
+    uint64_t tested = 0, urls = 0, emls = 0, phns = 0;
+    for (uint64_t r = 0; r < n && tested < 64; r += step) {
+        if (valid && !valid[r]) continue;
+        uint64_t a = r ? ends[r - 1] : 0;
+        uint32_t sl = (uint32_t)(ends[r] - a);
+        const char *s = (const char *)(bytes + a);
+        tested++;
+        const char *sc, *ui, *ho, *po, *pa, *qu, *fr;
+        uint32_t scn, uin, hon, pon, pan, qun, frn; int ha, bh;
+        if (sem_parse_url(s, sl, &sc, &scn, &ha, &ui, &uin, &ho, &hon, &bh, &po, &pon, &pa, &pan, &qu, &qun, &fr, &frn)) urls++;
+        else if (sem_parse_email(s, sl, &ui, &uin, &ho, &hon, &bh)) emls++;
+        else {
+            char cc[4], nat[20], ext[16]; uint32_t ccn, natn, extn; const char *i2, *cn; int fmt;
+            if (sem_parse_phone(s, sl, cc, &ccn, nat, &natn, ext, &extn, &i2, &cn, &fmt)) phns++;
+        }
+    }
+    if (tested < 4) return 0;
+    if (urls * 5 >= tested * 4) return W5I_URL;
+    if (emls * 5 >= tested * 4) return W5I_EMAIL;
+    if (phns * 5 >= tested * 4) return W5I_PHONE;
+    return 0;
+}
+
+/* Reader struct for URL5/EML5/PHN5 decoded blob */
+typedef struct {
+    int kind; /* W5I_URL, W5I_EMAIL, W5I_PHONE */
+    int has_nat;
+    Hst5 reg;
+    SemStr *schemes; uint32_t nsch;
+    SemStr *ccs;     uint32_t ncc;
+    PhnCountry *ctry; uint32_t nct;
+    uint32_t U;
+    /* Per unique entry: reconstructed string stored directly for O(1) fetch & find,
+     * plus compact foreign keys for w5r_url_find_domain / w5r_phone_find_cc. */
+    SemStr *strs;
+    uint32_t *host_ids; /* URL5/EML5: host_id or UINT32_MAX */
+    uint32_t *cc_ids;   /* PHN5: cc_id or UINT32_MAX */
+} SemTable;
+
+static inline void sem_table_free(SemTable *t) {
+    if (!t) return;
+    hst5_free(&t->reg);
+    for (uint32_t i = 0; i < t->nsch; i++) free(t->schemes[i].s);
+    free(t->schemes);
+    for (uint32_t i = 0; i < t->ncc; i++) free(t->ccs[i].s);
+    free(t->ccs);
+    for (uint32_t i = 0; i < t->nct; i++) free(t->ctry[i].name);
+    free(t->ctry);
+    for (uint32_t i = 0; i < t->U; i++) free(t->strs[i].s);
+    free(t->strs);
+    free(t->host_ids);
+    free(t->cc_ids);
+    memset(t, 0, sizeof *t);
+}
+
+static inline int sem_is_magic(const uint8_t *buf, uint64_t len) {
+    if (!buf || len < 8) return 0;
+    if (!memcmp(buf, "URL5", 4)) return W5I_URL;
+    if (!memcmp(buf, "EML5", 4)) return W5I_EMAIL;
+    if (!memcmp(buf, "PHN5", 4)) return W5I_PHONE;
+    return 0;
+}
+
+static inline int sem_table_open(const uint8_t *buf, uint64_t len, SemTable *t) {
+    memset(t, 0, sizeof *t);
+    int kind = sem_is_magic(buf, len);
+    if (!kind || buf[4] != 1) return -1;
+    t->kind = kind;
+    t->has_nat = buf[5] & 1;
+    uint64_t at = 8;
+    if (kind == W5I_URL || kind == W5I_EMAIL) {
+        if (hst5_read(buf, len, &at, &t->reg)) { sem_table_free(t); return -1; }
+        if (kind == W5I_URL) {
+            if (sem_get_uleb(buf, len, &at, &t->nsch)) { sem_table_free(t); return -1; }
+            if (t->nsch) {
+                t->schemes = (SemStr *)w5_zalloc(t->nsch * sizeof *t->schemes);
+                for (uint32_t i = 0; i < t->nsch; i++) {
+                    const char *s; uint32_t sn;
+                    if (sem_get_str(buf, len, &at, &s, &sn)) { sem_table_free(t); return -1; }
+                    t->schemes[i].s = sem_dup(s, sn); t->schemes[i].n = sn;
+                }
+            }
+        }
+        if (sem_get_uleb(buf, len, &at, &t->U)) { sem_table_free(t); return -1; }
+        if (t->U) {
+            t->strs = (SemStr *)w5_zalloc(t->U * sizeof *t->strs);
+            t->host_ids = (uint32_t *)w5_alloc(t->U * 4);
+            for (uint32_t i = 0; i < t->U; i++) {
+                if (at >= len) { sem_table_free(t); return -1; }
+                uint8_t fl = buf[at++];
+                W5Buf out = {0};
+                if (fl & 0x80) {
+                    const char *s; uint32_t sn;
+                    if (sem_get_str(buf, len, &at, &s, &sn)) { sem_table_free(t); return -1; }
+                    w5buf_put(&out, s, sn);
+                    t->host_ids[i] = UINT32_MAX;
+                } else if (kind == W5I_URL) {
+                    uint32_t sid, hid;
+                    if (sem_get_uleb(buf, len, &at, &sid) || sid >= t->nsch || sem_get_uleb(buf, len, &at, &hid) || hid >= t->reg.nhost) { sem_table_free(t); return -1; }
+                    t->host_ids[i] = hid;
+                    w5buf_put(&out, t->schemes[sid].s, t->schemes[sid].n);
+                    if (fl & 0x01) w5buf_put(&out, "://", 3);
+                    const char *s; uint32_t sn;
+                    if (fl & 0x02) { if (sem_get_str(buf, len, &at, &s, &sn)) { free(out.p); sem_table_free(t); return -1; } w5buf_put(&out, s, sn); w5buf_u8(&out, '@'); }
+                    if (hst5_reconstruct(&t->reg, hid, &out)) { free(out.p); sem_table_free(t); return -1; }
+                    if (fl & 0x04) { if (sem_get_str(buf, len, &at, &s, &sn)) { free(out.p); sem_table_free(t); return -1; } w5buf_u8(&out, ':'); w5buf_put(&out, s, sn); }
+                    if (fl & 0x08) { if (sem_get_str(buf, len, &at, &s, &sn)) { free(out.p); sem_table_free(t); return -1; } w5buf_put(&out, s, sn); }
+                    if (fl & 0x10) { if (sem_get_str(buf, len, &at, &s, &sn)) { free(out.p); sem_table_free(t); return -1; } w5buf_u8(&out, '?'); w5buf_put(&out, s, sn); }
+                    if (fl & 0x20) { if (sem_get_str(buf, len, &at, &s, &sn)) { free(out.p); sem_table_free(t); return -1; } w5buf_u8(&out, '#'); w5buf_put(&out, s, sn); }
+                } else {
+                    const char *lo; uint32_t lon, hid;
+                    if (sem_get_str(buf, len, &at, &lo, &lon) || sem_get_uleb(buf, len, &at, &hid) || hid >= t->reg.nhost) { sem_table_free(t); return -1; }
+                    t->host_ids[i] = hid;
+                    w5buf_put(&out, lo, lon);
+                    w5buf_u8(&out, '@');
+                    if (fl & 0x01) w5buf_u8(&out, '[');
+                    if (hst5_reconstruct(&t->reg, hid, &out)) { free(out.p); sem_table_free(t); return -1; }
+                    if (fl & 0x01) w5buf_u8(&out, ']');
+                }
+                t->strs[i].s = out.p ? (char *)out.p : sem_dup("", 0);
+                t->strs[i].n = (uint32_t)out.n;
+            }
+        }
+    } else if (kind == W5I_PHONE) {
+        if (sem_get_uleb(buf, len, &at, &t->ncc)) { sem_table_free(t); return -1; }
+        if (t->ncc) {
+            t->ccs = (SemStr *)w5_zalloc(t->ncc * sizeof *t->ccs);
+            for (uint32_t i = 0; i < t->ncc; i++) {
+                const char *s; uint32_t sn;
+                if (sem_get_str(buf, len, &at, &s, &sn)) { sem_table_free(t); return -1; }
+                t->ccs[i].s = sem_dup(s, sn); t->ccs[i].n = sn;
+            }
+        }
+        if (sem_get_uleb(buf, len, &at, &t->nct)) { sem_table_free(t); return -1; }
+        if (t->nct) {
+            t->ctry = (PhnCountry *)w5_zalloc(t->nct * sizeof *t->ctry);
+            for (uint32_t i = 0; i < t->nct; i++) {
+                uint32_t cid, sn; const char *s;
+                if (sem_get_uleb(buf, len, &at, &cid) || cid >= t->ncc || at + 2 > len) { sem_table_free(t); return -1; }
+                t->ctry[i].cc_id = cid;
+                t->ctry[i].iso2[0] = (char)buf[at++]; t->ctry[i].iso2[1] = (char)buf[at++];
+                if (sem_get_str(buf, len, &at, &s, &sn)) { sem_table_free(t); return -1; }
+                t->ctry[i].name = sem_dup(s, sn); t->ctry[i].name_n = sn;
+            }
+        }
+        if (sem_get_uleb(buf, len, &at, &t->U)) { sem_table_free(t); return -1; }
+        if (t->U) {
+            t->strs = (SemStr *)w5_zalloc(t->U * sizeof *t->strs);
+            t->cc_ids = (uint32_t *)w5_alloc(t->U * 4);
+            for (uint32_t i = 0; i < t->U; i++) {
+                if (at >= len) { sem_table_free(t); return -1; }
+                uint8_t fl = buf[at++];
+                W5Buf out = {0};
+                if (fl & 0x80) {
+                    const char *s; uint32_t sn;
+                    if (sem_get_str(buf, len, &at, &s, &sn)) { sem_table_free(t); return -1; }
+                    w5buf_put(&out, s, sn);
+                    t->cc_ids[i] = UINT32_MAX;
+                } else {
+                    uint32_t cid, ctid = UINT32_MAX;
+                    if (sem_get_uleb(buf, len, &at, &cid) || cid >= t->ncc) { sem_table_free(t); return -1; }
+                    if (fl & 0x08) { if (sem_get_uleb(buf, len, &at, &ctid) || ctid >= t->nct) { sem_table_free(t); return -1; } }
+                    if (at >= len) { sem_table_free(t); return -1; }
+                    at++; /* num_type */
+                    const char *nat, *ext = NULL, *raw = NULL; uint32_t natn, extn = 0, rawn = 0;
+                    if (sem_get_str(buf, len, &at, &nat, &natn)) { sem_table_free(t); return -1; }
+                    if (fl & 0x04) { if (sem_get_str(buf, len, &at, &ext, &extn)) { sem_table_free(t); return -1; } }
+                    if ((fl & 3) == 2) { if (sem_get_str(buf, len, &at, &raw, &rawn)) { sem_table_free(t); return -1; } }
+                    t->cc_ids[i] = cid;
+                    if ((fl & 3) == 2) w5buf_put(&out, raw, rawn);
+                    else {
+                        w5buf_u8(&out, '+');
+                        w5buf_put(&out, t->ccs[cid].s, t->ccs[cid].n);
+                        if ((fl & 3) == 1) w5buf_u8(&out, ' ');
+                        w5buf_put(&out, nat, natn);
+                    }
+                }
+                t->strs[i].s = out.p ? (char *)out.p : sem_dup("", 0);
+                t->strs[i].n = (uint32_t)out.n;
+            }
+        }
+    }
+    if (at != len) { sem_table_free(t); return -1; }
+    return 0;
+}
+
 /* ---------------------------------------------------------------- one column of any type */
 
 static inline int column_in(W5B *b, const W5In *in, const At *at) {
@@ -22205,12 +23677,44 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         b->cols[i].nulls = nat;
         return (int)i;
     }
-    case W5I_TEXT: {
+    case W5I_TEXT:
+    case W5I_URL:
+    case W5I_EMAIL:
+    case W5I_PHONE: {
         if (count(b, at->space, n, nm, nl)) return -1;
         for (uint64_t r = 0; r < n; r++) {
             uint64_t a = r ? in->ends[r - 1] : 0;
             if (in->ends[r] < a) return bld_fail(b, "column '%.*s': ends go back", (int)nl, nm);
             if ((!in->valid || in->valid[r]) && !wj_utf8(in->bytes + a, in->ends[r] - a)) return bld_fail(b, "column '%.*s': text is not UTF-8", (int)nl, nm);
+        }
+        int sk = (in->kind == W5I_TEXT) ? sem_detect_kind(in->bytes, in->ends, n, in->valid) : in->kind;
+        if (sk && n > 0) {
+            uint8_t *blob = NULL; uint64_t blen = 0;
+            uint32_t *ids = (uint32_t *)w5_alloc(n * 4);
+            uint32_t U = 0; int has_nat = 0;
+            int rc = -1;
+            if (sk == W5I_URL) rc = sem_url_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
+            else if (sk == W5I_EMAIL) rc = sem_eml_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
+            else if (sk == W5I_PHONE) rc = sem_phn_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
+            if (!rc && U < UINT32_MAX - 1) {
+                uint32_t i = add_at(b, at, W5T_TEXT, NULL, NULL, 0, NULL);
+                valid_col(b, i, at->space, in->valid, n);
+                uint64_t card = (uint64_t)U + (uint64_t)(has_nat ? 1 : 0);
+                int iw = card <= 256 ? 1 : card <= 65536 ? 2 : 4;
+                W5A ix = owned(b, n, iw, 'u');
+                for (uint64_t r = 0; r < n; r++) w5a_set(ix, r, ids[r]);
+                uint32_t inl, unl;
+                const uint8_t *inm = KID(b, i, "index", &inl);
+                add_data(b, inm, inl, (uint32_t)width_code(iw), i, at->space, W5R_INDEX, ix);
+                uint32_t usp = space_of(b, at->space, blen);
+                uint8_t *bkeep = (uint8_t *)bld_keep(b, blob);
+                W5A ux = w5a(bkeep, blen, 1, 'u');
+                const uint8_t *unm = KID(b, i, "unique", &unl);
+                add_data(b, unm, unl, 0x50, i, usp, W5R_UNIQUE, ux);
+                free(ids);
+                return (int)i;
+            }
+            free(blob); free(ids);
         }
         uint32_t i = add_at(b, at, W5T_TEXT, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
@@ -22456,7 +23960,7 @@ static inline int ord_cmp(const void *x, const void *y, void *p) {
     return r ? r : (a > b) - (a < b);                                 /* stable */
 }
 uint64_t *w5b_order(const W5In *c, char *err, size_t errlen) {
-    if (c->kind != W5I_NUMBERS && c->kind != W5I_DATETIME && c->kind != W5I_TEXT && c->kind != W5I_CHAR && c->kind != W5I_DECIMAL && c->kind != W5I_LABELS) {
+    if (c->kind != W5I_NUMBERS && c->kind != W5I_DATETIME && c->kind != W5I_TEXT && c->kind != W5I_URL && c->kind != W5I_EMAIL && c->kind != W5I_PHONE && c->kind != W5I_CHAR && c->kind != W5I_DECIMAL && c->kind != W5I_LABELS) {
         snprintf(err, errlen, "cluster_by needs a column of single values");
         return NULL;
     }
@@ -22511,7 +24015,7 @@ int w5b_permute(const W5In *c, const uint64_t *o, W5In *out, W5Keep *k, char *er
     case W5I_NUMBERS: out->values = perm_fixed(k, c->values, n, (uint64_t)c->nw, o); break;
     case W5I_DATETIME: case W5I_DECIMAL: out->values = perm_fixed(k, c->values, n, 8, o); break;
     case W5I_CHAR: case W5I_LABELS: out->codes = (const uint32_t *)perm_fixed(k, c->codes, n, 4, o); break;
-    case W5I_TEXT: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: perm_var(k, c->bytes, c->ends, n, 1, o, &out->bytes, &out->ends); break;
+    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: perm_var(k, c->bytes, c->ends, n, 1, o, &out->bytes, &out->ends); break;
     case W5I_ARRAY: perm_arr(k, &out->arr, n, c->valid, o); break;
     case W5I_CLIPS: perm_arr(k, &out->arr, n, c->valid, o); perm_arr(k, &out->audio, n, c->valid, o); break;
     default: snprintf(err, errlen, "cannot reorder this column"); return -1;
@@ -23398,7 +24902,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
                 for (uint32_t z = 0; z < next_all; z++) if (ext[z].column == (int32_t)scol && ext[z].name_len == 12 && !memcmp(ext[z].name, "vcol.hashdir", 12)) { dup = 1; break; }
                 if (dup) continue;
                 uint32_t tcol = scol;
-                if (in[idx].kind == W5I_TEXT || in[idx].kind == W5I_DATETIME) {
+                if (in[idx].kind == W5I_TEXT || in[idx].kind == W5I_URL || in[idx].kind == W5I_EMAIL || in[idx].kind == W5I_PHONE || in[idx].kind == W5I_DATETIME) {
                     uint32_t ends_c = W5_NONE, idx_c = W5_NONE;
                     for (uint32_t j = 0; j < ncols; j++) {
                         if (c[j].parent == scol && c[j].role == W5R_INDEX) idx_c = j;
@@ -23427,6 +24931,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     if (tree) { mk[nm] = 5; mp[nm] = tree; ml[nm++] = tl; }
     if (recs) { mk[nm] = 6; mp[nm] = recs; ml[nm++] = xl; }
     if (w5_assemble(e, w5b_rows(b), w5b_content(b), order ? cl : NULL, mk, mp, ml, nm, path, err, errlen)) goto out;
+    if (w->fec_pct > 0 && w5_fec_add(path, w->fec_pct, err, errlen)) goto out;
     rc = 0;
 out:
     if (e) w5_enc_free(e);
@@ -24063,6 +25568,47 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
         o->valid = valid_of(r, i, start, count, err, errlen, &bad);
         if (bad) return -1;
         return w5_documents(r, i, start, count, o->valid, o, err, errlen);
+    }
+    if (d == T_TEXT) {
+        int xc = rd_kid(r, i, INDEX), uc = rd_kid(r, i, UNIQUE);
+        if (xc >= 0 && uc >= 0 && r->c[uc].dtype == 0x50 && r->c[uc].rows >= 8) {
+            uint8_t *ubuf = raw1(r, (uint32_t)uc, 0, r->c[uc].rows, err, errlen);
+            if (!ubuf) return -1;
+            if (sem_is_magic(ubuf, r->c[uc].rows)) {
+                SemTable st;
+                if (sem_table_open(ubuf, r->c[uc].rows, &st)) { free(ubuf); return rd_fail(err, errlen, "bad semantic string table"); }
+                free(ubuf);
+                o->valid = valid_of(r, i, start, count, err, errlen, &bad);
+                if (bad) { sem_table_free(&st); return -1; }
+                uint8_t *ib = raw1(r, (uint32_t)xc, start, count, err, errlen);
+                if (!ib) { sem_table_free(&st); return -1; }
+                int iw = (int)r->c[xc].width;
+                uint64_t total = 0;
+                uint64_t *ends = (uint64_t *)xmalloc(count * 8 + 8);
+                for (uint64_t q = 0; q < count; q++) {
+                    if (o->valid && !o->valid[q]) { ends[q] = total; continue; }
+                    uint64_t id = get_u(ib + q * (uint64_t)iw, iw);
+                    if (id == st.U && st.has_nat) { ends[q] = total; continue; }
+                    if (id >= st.U) { free(ends); free(ib); sem_table_free(&st); return rd_fail(err, errlen, "semantic string index out of range"); }
+                    total += st.strs[id].n;
+                    ends[q] = total;
+                }
+                uint8_t *bytes = (uint8_t *)xmalloc(total + 1);
+                uint64_t pos = 0;
+                for (uint64_t q = 0; q < count; q++) {
+                    if (o->valid && !o->valid[q]) continue;
+                    uint64_t id = get_u(ib + q * (uint64_t)iw, iw);
+                    if (id == st.U && st.has_nat) continue;
+                    uint32_t sn = st.strs[id].n;
+                    if (sn) memcpy(bytes + pos, st.strs[id].s, sn);
+                    pos += sn;
+                }
+                free(ib); sem_table_free(&st);
+                o->kind = W5V_BYTES; o->json = 0; o->bytes = bytes; o->ends = ends; o->rows = count; o->dtype = d;
+                return 0;
+            }
+            free(ubuf);
+        }
     }
     if (d == T_TEXT || d == T_JSON || d == T_YAML) { o->json = d == T_JSON; return rd_strings(r, i, start, count, 1, o, err, errlen); }
     if (is_media(d) && !c->elem) {
@@ -24947,6 +26493,48 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
                 return 0;
             }
         }
+        if (x >= 0 && u >= 0 && cs[u].dtype == 0x50 && cs[u].rows >= 8) {
+            uint8_t *ubuf = w5r_raw(r, (uint32_t)u, &(uint64_t){0}, &cs[u].rows, 1, err, errlen);
+            if (!ubuf) { free(hmask); return -1; }
+            if (sem_is_magic(ubuf, cs[u].rows)) {
+                SemTable st;
+                if (sem_table_open(ubuf, cs[u].rows, &st)) { free(ubuf); free(hmask); return rd2_fail(err, errlen, "bad semantic string table"); }
+                free(ubuf);
+                uint8_t *match = (uint8_t *)rd2_xcalloc(st.U + 1);
+                uint64_t first = UINT64_MAX, last = 0, nm = 0;
+                for (uint32_t q = 0; q < st.U; q++) {
+                    if (bytes_cmp(low, ll, (const uint8_t *)st.strs[q].s, st.strs[q].n) <= 0 &&
+                        bytes_cmp((const uint8_t *)st.strs[q].s, st.strs[q].n, high, hl) <= 0) {
+                        match[q] = 1; nm++;
+                        if (first == UINT64_MAX) first = q;
+                        last = q;
+                    }
+                }
+                uint32_t stU = st.U;
+                sem_table_free(&st);
+                if (!nm) { free(match); free(hmask); return 0; }
+                Bound lo = {'u', 0, first, 0}, hi = {'u', 0, last, 0};
+                int w = (int)cs[x].width;
+                int rc = scan(r, (uint32_t)x, 'u', w, lo, hi, nm == last - first + 1 ? NULL : match, stU, hmask, &got, &ng, err, errlen);
+                free(match); free(hmask);
+                if (rc) return -1;
+                int v = w5r_kid(r, i, rd2_VALID);
+                if (v >= 0 && ng) {
+                    uint64_t *one = (uint64_t *)rd2_xmalloc(ng * 8 + 8);
+                    for (uint64_t q = 0; q < ng; q++) one[q] = 1;
+                    uint8_t *vx = w5r_raw(r, (uint32_t)v, got, one, ng, err, errlen);
+                    free(one);
+                    if (!vx) { free(got); return -1; }
+                    uint64_t m = 0;
+                    for (uint64_t q = 0; q < ng; q++) if (vx[q] == 1) got[m++] = got[q];
+                    ng = m;
+                    free(vx);
+                }
+                *rows = got; *n = ng;
+                return 0;
+            }
+            free(ubuf);
+        }
         W5Val t;
         if (w5r_col_values(r, x >= 0 ? (uint32_t)u : i, 0, cs[x >= 0 ? (uint32_t)u : i].rows, &t, err, errlen)) { free(hmask); return -1; }
         uint8_t *match = (uint8_t *)rd2_xcalloc(t.rows + 1);
@@ -25089,6 +26677,120 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
         for (uint64_t q = 0; q < ng; q++) if (x[q] == 1) got[m++] = got[q];
         ng = m;
         free(x);
+    }
+    *rows = got; *n = ng;
+    return 0;
+}
+
+int w5r_url_find_domain(W5R *r, uint32_t k, const char *domain, const char *suffix, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    if (!domain || k >= w5r_ncols(r)) return rd2_fail(err, errlen, "bad arguments");
+    uint32_t i = w5r_named(r, k), nc;
+    const V5Col *cs = w5r_cols(r, &nc);
+    if (cs[i].dtype != T_TEXT) return rd2_fail(err, errlen, "not a URL/email column");
+    int x = w5r_kid(r, i, rd2_INDEX), u = w5r_kid(r, i, rd2_UNIQUE);
+    if (x < 0 || u < 0 || cs[u].dtype != 0x50 || cs[u].rows < 8) return rd2_fail(err, errlen, "column has no HST5 host registry");
+    uint8_t *ubuf = w5r_raw(r, (uint32_t)u, &(uint64_t){0}, &cs[u].rows, 1, err, errlen);
+    if (!ubuf) return -1;
+    int kind = sem_is_magic(ubuf, cs[u].rows);
+    if (kind != W5I_URL && kind != W5I_EMAIL) { free(ubuf); return rd2_fail(err, errlen, "column is not URL5 or EML5"); }
+    SemTable st;
+    if (sem_table_open(ubuf, cs[u].rows, &st)) { free(ubuf); return rd2_fail(err, errlen, "bad semantic string table"); }
+    free(ubuf);
+    uint32_t dl = (uint32_t)strlen(domain), sl = suffix ? (uint32_t)strlen(suffix) : 0;
+    uint8_t *dom_ok = (uint8_t *)rd2_xcalloc(st.reg.ndom + 1);
+    int any_dom = 0;
+    for (uint32_t d = 0; d < st.reg.ndom; d++) {
+        if (!sem_str_eq_ci(st.reg.domains[d].name, st.reg.domains[d].n, domain, dl)) continue;
+        if (suffix) {
+            uint32_t sid = st.reg.domains[d].suffix_id;
+            if (!sem_str_eq_ci(st.reg.suffixes[sid].s, st.reg.suffixes[sid].n, suffix, sl)) continue;
+        }
+        dom_ok[d] = 1; any_dom = 1;
+    }
+    if (!any_dom) { free(dom_ok); sem_table_free(&st); return 0; }
+    uint8_t *match = (uint8_t *)rd2_xcalloc(st.U + 1);
+    uint64_t first = UINT64_MAX, last = 0, nm = 0;
+    for (uint32_t q = 0; q < st.U; q++) {
+        uint32_t hid = st.host_ids[q];
+        if (hid == UINT32_MAX || hid >= st.reg.nhost) continue;
+        const HstHost *h = &st.reg.hosts[hid];
+        if (h->type == HST_DOMAIN && h->domain_id < st.reg.ndom && dom_ok[h->domain_id]) {
+            match[q] = 1; nm++;
+            if (first == UINT64_MAX) first = q;
+            last = q;
+        }
+    }
+    uint32_t stU = st.U;
+    free(dom_ok); sem_table_free(&st);
+    if (!nm) { free(match); return 0; }
+    uint64_t *got = NULL, ng = 0;
+    Bound lo = {'u', 0, first, 0}, hi = {'u', 0, last, 0};
+    int rc = scan(r, (uint32_t)x, 'u', (int)cs[x].width, lo, hi, nm == last - first + 1 ? NULL : match, stU, NULL, &got, &ng, err, errlen);
+    free(match);
+    if (rc) return -1;
+    int v = w5r_kid(r, i, rd2_VALID);
+    if (v >= 0 && ng) {
+        uint64_t *one = (uint64_t *)rd2_xmalloc(ng * 8 + 8);
+        for (uint64_t q = 0; q < ng; q++) one[q] = 1;
+        uint8_t *vx = w5r_raw(r, (uint32_t)v, got, one, ng, err, errlen);
+        free(one);
+        if (!vx) { free(got); return -1; }
+        uint64_t m = 0;
+        for (uint64_t q = 0; q < ng; q++) if (vx[q] == 1) got[m++] = got[q];
+        ng = m;
+        free(vx);
+    }
+    *rows = got; *n = ng;
+    return 0;
+}
+
+int w5r_phone_find_cc(W5R *r, uint32_t k, const char *calling_code, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    if (!calling_code || k >= w5r_ncols(r)) return rd2_fail(err, errlen, "bad arguments");
+    if (calling_code[0] == '+') calling_code++;
+    uint32_t i = w5r_named(r, k), nc;
+    const V5Col *cs = w5r_cols(r, &nc);
+    if (cs[i].dtype != T_TEXT) return rd2_fail(err, errlen, "not a phone column");
+    int x = w5r_kid(r, i, rd2_INDEX), u = w5r_kid(r, i, rd2_UNIQUE);
+    if (x < 0 || u < 0 || cs[u].dtype != 0x50 || cs[u].rows < 8) return rd2_fail(err, errlen, "column has no PHN5 table");
+    uint8_t *ubuf = w5r_raw(r, (uint32_t)u, &(uint64_t){0}, &cs[u].rows, 1, err, errlen);
+    if (!ubuf) return -1;
+    if (sem_is_magic(ubuf, cs[u].rows) != W5I_PHONE) { free(ubuf); return rd2_fail(err, errlen, "column is not PHN5"); }
+    SemTable st;
+    if (sem_table_open(ubuf, cs[u].rows, &st)) { free(ubuf); return rd2_fail(err, errlen, "bad phone table"); }
+    free(ubuf);
+    uint32_t cl = (uint32_t)strlen(calling_code), target_cid = UINT32_MAX;
+    for (uint32_t c = 0; c < st.ncc; c++) if (st.ccs[c].n == cl && !memcmp(st.ccs[c].s, calling_code, cl)) { target_cid = c; break; }
+    if (target_cid == UINT32_MAX) { sem_table_free(&st); return 0; }
+    uint8_t *match = (uint8_t *)rd2_xcalloc(st.U + 1);
+    uint64_t first = UINT64_MAX, last = 0, nm = 0;
+    for (uint32_t q = 0; q < st.U; q++) {
+        if (st.cc_ids[q] == target_cid) {
+            match[q] = 1; nm++;
+            if (first == UINT64_MAX) first = q;
+            last = q;
+        }
+    }
+    uint32_t stU = st.U;
+    sem_table_free(&st);
+    if (!nm) { free(match); return 0; }
+    uint64_t *got = NULL, ng = 0;
+    Bound lo = {'u', 0, first, 0}, hi = {'u', 0, last, 0};
+    int rc = scan(r, (uint32_t)x, 'u', (int)cs[x].width, lo, hi, nm == last - first + 1 ? NULL : match, stU, NULL, &got, &ng, err, errlen);
+    free(match);
+    if (rc) return -1;
+    int v = w5r_kid(r, i, rd2_VALID);
+    if (v >= 0 && ng) {
+        uint64_t *one = (uint64_t *)rd2_xmalloc(ng * 8 + 8);
+        for (uint64_t q = 0; q < ng; q++) one[q] = 1;
+        uint8_t *vx = w5r_raw(r, (uint32_t)v, got, one, ng, err, errlen);
+        free(one);
+        if (!vx) { free(got); return -1; }
+        uint64_t m = 0;
+        for (uint64_t q = 0; q < ng; q++) if (vx[q] == 1) got[m++] = got[q];
+        ng = m;
+        free(vx);
     }
     *rows = got; *n = ng;
     return 0;
@@ -25519,17 +27221,21 @@ int w5box_is(const char *path) {
     struct stat st;
     uint8_t b[8];
     int r = 0;
-    if (!fstat(fd, &st) && st.st_size >= W5BOX_TRAILER && pread(fd, b, 8, st.st_size - 8) == 8) r = !memcmp(b, "TRLCVCLV", 8);
+    if (!fstat(fd, &st)) {
+        uint64_t end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size);
+        if (end >= W5BOX_TRAILER && pread(fd, b, 8, (off_t)(end - 8)) == 8) r = !memcmp(b, "TRLCVCLV", 8);
+    }
     close(fd);
     return r;
 }
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
+    uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
     int rc;
-    if (m.n < W5BOX_TRAILER) rc = box_fail(err, errlen, "truncated file");
-    else if (memcmp(m.p + m.n - 8, "TRLCVCLV", 8)) rc = box_fail(err, errlen, "not a container (no trailer): if an append was interrupted, run repair");
-    else rc = trailer_at(m.p, m.n, m.n, NULL, t, err, errlen);
+    if (end < W5BOX_TRAILER) rc = box_fail(err, errlen, "truncated file");
+    else if (memcmp(m.p + end - 8, "TRLCVCLV", 8)) rc = box_fail(err, errlen, "not a container (no trailer): if an append was interrupted, run repair");
+    else rc = trailer_at(m.p, end, end, NULL, t, err, errlen);
     unmap(&m);
     return rc;
 }
@@ -25577,15 +27283,19 @@ static inline int wall(int fd, const void *p, uint64_t n, uint64_t at) {
     while (n) { ssize_t k = pwrite(fd, q, n > (1u << 30) ? 1u << 30 : n, (off_t)at); if (k <= 0) { if (k < 0 && errno == EINTR) continue; return -1; } q += k; n -= (uint64_t)k; at += (uint64_t)k; }
     return 0;
 }
-int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     W5State st;
     if (w5box_state(path, &st, err, errlen)) return -1;
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) { free(st.seg); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     struct stat sb;
     fstat(fd, &sb);
-    uint64_t size = (uint64_t)sb.st_size;
-    if (size != expect || size != st.size) { close(fd); free(st.seg); return box_fail(err, errlen, "the file changed while it was being appended to"); }
+    uint64_t raw_size = (uint64_t)sb.st_size;
+    uint64_t size = w5_fec_logical_end_fd(fd, raw_size);
+    if ((size != expect && raw_size != expect) || size != st.size) { close(fd); free(st.seg); return box_fail(err, errlen, "the file changed while it was being appended to"); }
+    if (size != raw_size && ftruncate(fd, (off_t)size)) { close(fd); free(st.seg); return box_fail(err, errlen, "truncate failed"); }
+    uint32_t ng = new_ngroups ? new_ngroups : st.ngroups;
+    if (ng < st.ngroups) { close(fd); free(st.seg); return box_fail(err, errlen, "cannot reduce column groups on append"); }
     W5Seg *segs = (W5Seg *)box_xcalloc((st.nseg + n) * sizeof *segs);
     memcpy(segs, st.seg, st.nseg * sizeof *segs);
     uint32_t ns = st.nseg;
@@ -25597,11 +27307,13 @@ int w5box_append(const char *path, const char *const *files, const uint64_t *row
         pos += pad;
         box_Map m;
         if (map_file(files[k], &m, err, errlen)) { close(fd); free(segs); free(st.seg); return -1; }
-        if (m.n < FOOT || wall(fd, m.p, m.n, pos)) { unmap(&m); goto io; }
-        segs[ns].off = pos; segs[ns].len = m.n; segs[ns].row_start = row_start[k]; segs[ns].nrows = nrows[k]; segs[ns].group = 0;
-        segs[ns].footer_crc = box_crc(m.p + m.n - FOOT, FOOT);
+        uint64_t flen = w5_fec_logical_end_buf(m.p, m.n);
+        if (flen < FOOT || wall(fd, m.p, flen, pos)) { unmap(&m); goto io; }
+        segs[ns].off = pos; segs[ns].len = flen; segs[ns].row_start = row_start[k]; segs[ns].nrows = nrows[k]; segs[ns].group = groups ? groups[k] : 0;
+        if (segs[ns].group >= ng) { unmap(&m); close(fd); free(segs); free(st.seg); return box_fail(err, errlen, "bad column group"); }
+        segs[ns].footer_crc = box_crc(m.p + flen - FOOT, FOOT);
         ns++;
-        pos += m.n;
+        pos += flen;
         unmap(&m);
     }
     uint64_t pad = (8 - pos % 8) % 8;
@@ -25619,7 +27331,7 @@ int w5box_append(const char *path, const char *const *files, const uint64_t *row
     uint8_t t[W5BOX_TRAILER] = {0};
     uint64_t end = pos + W5BOX_TRAILER, g = st.gen + 1;
     uint16_t ver = VERSION;
-    uint32_t ecrc = box_crc(ent, (uint64_t)ns * ENTRY), ng = st.ngroups;
+    uint32_t ecrc = box_crc(ent, (uint64_t)ns * ENTRY);
     free(ent);
     memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &g, 8); memcpy(t + 24, &size, 8); memcpy(t + 32, &eoff, 8);
     memcpy(t + 40, &ns, 4); memcpy(t + 44, &ng, 4); memcpy(t + 48, &rows, 8); memcpy(t + 56, &ecrc, 4);
@@ -25634,6 +27346,9 @@ io:
     box_fail(err, errlen, "%s: %s", path, strerror(errno));
     close(fd); free(segs); free(st.seg);
     return -1;
+}
+int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+    return w5box_append_ex(path, files, row_start, nrows, NULL, n, 0, rows, expect, gen, err, errlen);
 }
 
 static inline int verify_ranges(const char *path, const W5Seg *s, uint32_t n, char *err, size_t errlen) {
@@ -25691,7 +27406,8 @@ static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uin
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
-    int rc = chain(m.p, m.n, path, gens, segs, rows, err, errlen);
+    uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
+    int rc = chain(m.p, end, path, gens, segs, rows, err, errlen);
     unmap(&m);
     return rc;
 }
@@ -25725,7 +27441,32 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
     if (box < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
     struct stat sb;
     if (stat(path, &sb)) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
-    if (box ? !w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : !plain_ok(path, (uint64_t)sb.st_size, e, sizeof e)) { snprintf(status, slen, "ok"); return 0; }
+    if (box ? !w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : !plain_ok(path, 0, e, sizeof e)) { snprintf(status, slen, "ok"); return 0; }
+    /* Before truncating, check if a valid FEC5 block can repair the damaged shards in-place */
+    {
+        uint32_t bad_sh = 0;
+        char fe[256] = "";
+        if (!w5_fec_verify(path, &bad_sh, fe, sizeof fe) && bad_sh > 0) {
+            if (!fix) { snprintf(status, slen, "repairable (fec)"); return 0; }
+            if (backup) {
+                box_Map s;
+                if (map_file(path, &s, err, errlen)) return -1;
+                int bfd = open(backup, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+                int bbad = bfd < 0 || wall(bfd, s.p, s.n, 0) || fsync(bfd);
+                if (bfd >= 0) close(bfd);
+                unmap(&s);
+                if (bbad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
+            }
+            uint32_t fixed_sh = 0;
+            if (!w5_fec_repair(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
+                int bx2 = w5box_is(path);
+                if (bx2 >= 0 && !(bx2 ? w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : plain_ok(path, 0, e, sizeof e))) {
+                    snprintf(status, slen, "repaired (fec)");
+                    return 0;
+                }
+            }
+        }
+    }
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
     int64_t found = -1;
@@ -25773,7 +27514,31 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
 
 /* ---------------------------------------------------------------- several segments as one table */
 
-struct W5Many { W5R **f; uint64_t *first; uint32_t n; uint64_t rows; char *path; int profile; };
+struct W5Many {
+    W5R **f; uint64_t *first; uint32_t n;       /* group 0 aliases for backwards compat */
+    uint32_t ngroups;
+    W5R ***gf; uint64_t **gfirst; uint32_t *gn; /* per-group segments */
+    uint32_t ncols;
+    uint32_t *col_group; uint32_t *col_local;   /* logical col -> (group, local_col) */
+    uint64_t rows; char *path; int profile;
+};
+
+static inline void w5set_build_colmap(W5Many *s) {
+    uint32_t total = 0;
+    for (uint32_t g = 0; g < s->ngroups; g++) total += w5r_ncols(s->gf[g][0]);
+    s->ncols = total;
+    s->col_group = (uint32_t *)box_xmalloc((total + 1) * 4);
+    s->col_local = (uint32_t *)box_xmalloc((total + 1) * 4);
+    uint32_t at = 0;
+    for (uint32_t g = 0; g < s->ngroups; g++) {
+        uint32_t nc = w5r_ncols(s->gf[g][0]);
+        for (uint32_t c = 0; c < nc; c++) {
+            s->col_group[at] = g;
+            s->col_local[at] = c;
+            at++;
+        }
+    }
+}
 
 static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock, char *err, size_t errlen) {
     int box = w5box_is(path);
@@ -25782,34 +27547,58 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
     s->path = strdup(path);
     s->profile = profile;
     if (!box) {
-        s->f = (W5R **)box_xcalloc(sizeof *s->f); s->first = (uint64_t *)box_xcalloc(16);
-        s->f[0] = w5r_open(path, 0, 0, profile, err, errlen);
-        if (!s->f[0]) { free(s->f); free(s->first); free(s->path); free(s); return NULL; }
-        s->n = 1; s->rows = w5r_rows(s->f[0]);
+        s->ngroups = 1;
+        s->gf = (W5R ***)box_xcalloc(sizeof *s->gf);
+        s->gfirst = (uint64_t **)box_xcalloc(sizeof *s->gfirst);
+        s->gn = (uint32_t *)box_xcalloc(sizeof *s->gn);
+        s->gf[0] = (W5R **)box_xcalloc(sizeof *s->gf[0]);
+        s->gfirst[0] = (uint64_t *)box_xcalloc(16);
+        s->gf[0][0] = w5r_open(path, 0, 0, profile, err, errlen);
+        if (!s->gf[0][0]) { free(s->gf[0]); free(s->gfirst[0]); free(s->gf); free(s->gfirst); free(s->gn); free(s->path); free(s); return NULL; }
+        s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
+        s->rows = w5r_rows(s->gf[0][0]);
+        w5set_build_colmap(s);
         return s;
     }
     /* readers take the shared lock while they open: an append is never seen half done (skip when caller already holds w5box_lock) */
     int lk = take_lock ? open(path, O_RDONLY | O_CLOEXEC) : -1;
     if (lk >= 0) flock(lk, LOCK_SH);
     W5Trailer t;
-    if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) close(lk); free(s); return NULL; }
-    if (t.ngroups != 1) { if (lk >= 0) close(lk); w5box_trailer_free(&t); free(s); box_fail(err, errlen, "column groups are not supported"); return NULL; }
-    qsort(t.seg, t.nseg, sizeof *t.seg, cmp_row);
-    s->f = (W5R **)box_xcalloc(t.nseg * sizeof *s->f); s->first = (uint64_t *)box_xcalloc((t.nseg + 1) * 8);
-    for (uint32_t k = 0; k < t.nseg; k++) {
-        s->f[k] = w5r_open(path, t.seg[k].off, t.seg[k].len, profile, err, errlen);
-        if (!s->f[k]) goto bad;
-        s->n = k + 1;
-        s->first[k] = s->rows;
-        s->rows += w5r_rows(s->f[k]);
-        int same = w5r_rows(s->f[k]) == t.seg[k].nrows && w5r_ncols(s->f[k]) == w5r_ncols(s->f[0]);
-        for (uint32_t c = 0; c < w5r_ncols(s->f[0]) && same; c++) {
-            uint32_t a, b;
-            const uint8_t *x = w5r_name(s->f[k], c, &a), *y = w5r_name(s->f[0], c, &b);
-            same = a == b && !memcmp(x, y, a) && w5r_dtype(s->f[k], c) == w5r_dtype(s->f[0], c);
+    if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) close(lk); free(s->path); free(s); return NULL; }
+    s->ngroups = t.ngroups;
+    s->gf = (W5R ***)box_xcalloc(t.ngroups * sizeof *s->gf);
+    s->gfirst = (uint64_t **)box_xcalloc(t.ngroups * sizeof *s->gfirst);
+    s->gn = (uint32_t *)box_xcalloc(t.ngroups * sizeof *s->gn);
+    s->rows = t.rows;
+    for (uint32_t g = 0; g < t.ngroups; g++) {
+        uint32_t cnt = 0;
+        for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].group == g) cnt++;
+        W5Seg *gs = (W5Seg *)box_xmalloc((cnt + 1) * sizeof *gs);
+        uint32_t at = 0;
+        for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].group == g) gs[at++] = t.seg[k];
+        qsort(gs, cnt, sizeof *gs, cmp_row);
+        s->gf[g] = (W5R **)box_xcalloc((cnt + 1) * sizeof *s->gf[g]);
+        s->gfirst[g] = (uint64_t *)box_xcalloc((cnt + 1) * 8);
+        uint64_t pos = 0;
+        for (uint32_t k = 0; k < cnt; k++) {
+            s->gf[g][k] = w5r_open(path, gs[k].off, gs[k].len, profile, err, errlen);
+            if (!s->gf[g][k]) { free(gs); goto bad; }
+            s->gn[g] = k + 1;
+            s->gfirst[g][k] = pos;
+            pos += w5r_rows(s->gf[g][k]);
+            int same = w5r_rows(s->gf[g][k]) == gs[k].nrows && w5r_ncols(s->gf[g][k]) == w5r_ncols(s->gf[g][0]);
+            for (uint32_t c = 0; c < w5r_ncols(s->gf[g][0]) && same; c++) {
+                uint32_t a, b;
+                const uint8_t *x = w5r_name(s->gf[g][k], c, &a), *y = w5r_name(s->gf[g][0], c, &b);
+                same = a == b && !memcmp(x, y, a) && w5r_dtype(s->gf[g][k], c) == w5r_dtype(s->gf[g][0], c);
+            }
+            if (!same) { free(gs); box_fail(err, errlen, "the segments do not agree"); goto bad; }
         }
-        if (!same) { box_fail(err, errlen, "the segments do not agree"); goto bad; }
+        free(gs);
+        if (pos != t.rows) { box_fail(err, errlen, "a group does not cover every row"); goto bad; }
     }
+    s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = s->gn[0];
+    w5set_build_colmap(s);
     if (lk >= 0) close(lk);
     w5box_trailer_free(&t);
     return s;
@@ -25824,12 +27613,37 @@ W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
 }
 void w5set_close(W5Many *s) {
     if (!s) return;
-    for (uint32_t k = 0; k < s->n; k++) w5r_close(s->f[k]);
-    free(s->f); free(s->first); free(s->path); free(s);
+    for (uint32_t g = 0; g < s->ngroups; g++) {
+        if (s->gf && s->gf[g]) {
+            for (uint32_t k = 0; k < s->gn[g]; k++) w5r_close(s->gf[g][k]);
+            free(s->gf[g]);
+        }
+        if (s->gfirst) free(s->gfirst[g]);
+    }
+    free(s->gf); free(s->gfirst); free(s->gn);
+    free(s->col_group); free(s->col_local);
+    free(s->path); free(s);
 }
 uint32_t w5set_nfiles(const W5Many *s) { return s->n; }
 W5R *w5set_file(W5Many *s, uint32_t k, uint64_t *first) { if (first) *first = s->first[k]; return s->f[k]; }
 uint64_t w5set_rows(const W5Many *s) { return s->rows; }
+uint32_t w5set_ncols(const W5Many *s) { return s->ncols; }
+const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len) {
+    if (col >= s->ncols) { if (len) *len = 0; return NULL; }
+    return w5r_name(s->gf[s->col_group[col]][0], s->col_local[col], len);
+}
+uint32_t w5set_col_dtype(const W5Many *s, uint32_t col) {
+    if (col >= s->ncols) return 0;
+    return w5r_dtype(s->gf[s->col_group[col]][0], s->col_local[col]);
+}
+int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len) {
+    for (uint32_t c = 0; c < s->ncols; c++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(s, c, &nl);
+        if (nl == len && (!len || !memcmp(nm, name, len))) return (int64_t)c;
+    }
+    return -1;
+}
 
 typedef struct { uint8_t *p; uint64_t n, cap; } box_Buf;
 static inline void box_put(box_Buf *b, const void *p, uint64_t n) {
@@ -25922,31 +27736,36 @@ static void seg_val_job(uint64_t idx, void *p) {
 }
 int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
     if (start > s->rows || count > s->rows - start) return box_fail(err, errlen, "rows out of range");
-    if (s->n == 1) return w5r_values(s->f[0], col, start, count, out, err, errlen);
-    uint32_t *hit = (uint32_t *)box_xmalloc((s->n + 1) * 4), m = 0;
-    uint64_t *starts = (uint64_t *)box_xcalloc((s->n + 1) * 8);
-    uint64_t *counts = (uint64_t *)box_xcalloc((s->n + 1) * 8);
-    for (uint32_t k = 0; k < s->n; k++) {
-        uint64_t n = w5r_rows(s->f[k]), a = start > s->first[k] ? start - s->first[k] : 0, b = start + count - s->first[k];
-        if (start + count <= s->first[k] || a >= n) continue;
+    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    W5R **gf = s->gf[grp]; uint64_t *gfirst = s->gfirst[grp]; uint32_t gn = s->gn[grp];
+    if (gn == 1) return w5r_values(gf[0], lcol, start, count, out, err, errlen);
+    uint32_t *hit = (uint32_t *)box_xmalloc((gn + 1) * 4), m = 0;
+    uint64_t *starts = (uint64_t *)box_xcalloc((gn + 1) * 8);
+    uint64_t *counts = (uint64_t *)box_xcalloc((gn + 1) * 8);
+    for (uint32_t k = 0; k < gn; k++) {
+        uint64_t n = w5r_rows(gf[k]), a = start > gfirst[k] ? start - gfirst[k] : 0, b = start + count - gfirst[k];
+        if (start + count <= gfirst[k] || a >= n) continue;
         if (b > n) b = n;
         hit[m] = k; starts[k] = a; counts[k] = b - a; m++;
     }
-    if (!m) { free(hit); free(starts); free(counts); return w5r_values(s->f[0], col, 0, 0, out, err, errlen); }
+    if (!m) { free(hit); free(starts); free(counts); return w5r_values(gf[0], lcol, 0, 0, out, err, errlen); }
     if (m == 1) {
         uint32_t k = hit[0];
         uint64_t a = starts[k], c = counts[k];
         free(hit); free(starts); free(counts);
-        return w5r_values(s->f[k], col, a, c, out, err, errlen);
+        return w5r_values(gf[k], lcol, a, c, out, err, errlen);
     }
-    W5Val *all_parts = (W5Val *)box_xcalloc((s->n + 1) * sizeof *all_parts);
+    W5Val *all_parts = (W5Val *)box_xcalloc((gn + 1) * sizeof *all_parts);
     W5Val *parts = (W5Val *)box_xcalloc((m + 1) * sizeof *parts);
-    int *rcs = (int *)box_xcalloc((s->n + 1) * sizeof *rcs);
-    char **errs = (char **)box_xcalloc((s->n + 1) * sizeof *errs);
+    int *rcs = (int *)box_xcalloc((gn + 1) * sizeof *rcs);
+    char **errs = (char **)box_xcalloc((gn + 1) * sizeof *errs);
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
     if (nthr > (int)m) nthr = (int)m;
-    SegValJob sj = {s, col, starts, counts, all_parts, rcs, errs};
+    W5Many grp_view = *s;
+    grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
+    SegValJob sj = {&grp_view, lcol, starts, counts, all_parts, rcs, errs};
     /* Dispatch only overlapping segments sequentially or via w5_map over m items */
     if (m <= 1 || nthr <= 1) {
         for (uint32_t i = 0; i < m; i++) seg_val_job(hit[i], &sj);
@@ -25955,9 +27774,10 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
         int *m_rcs = (int *)box_xcalloc(m * sizeof *m_rcs);
         char **m_errs = (char **)box_xcalloc(m * sizeof *m_errs);
         W5R **m_f = (W5R **)box_xmalloc(m * sizeof *m_f);
-        for (uint32_t i = 0; i < m; i++) { m_f[i] = s->f[hit[i]]; m_starts[i] = starts[hit[i]]; m_counts[i] = counts[hit[i]]; }
-        W5Many tmp = {m_f, NULL, m, 0, NULL, s->profile};
-        SegValJob tj = {&tmp, col, m_starts, m_counts, parts, m_rcs, m_errs};
+        for (uint32_t i = 0; i < m; i++) { m_f[i] = gf[hit[i]]; m_starts[i] = starts[hit[i]]; m_counts[i] = counts[hit[i]]; }
+        W5Many tmp = {0};
+        tmp.f = m_f; tmp.n = m; tmp.profile = s->profile;
+        SegValJob tj = {&tmp, lcol, m_starts, m_counts, parts, m_rcs, m_errs};
         w5_map(nthr, m, seg_val_job, &tj);
         for (uint32_t i = 0; i < m; i++) { rcs[hit[i]] = m_rcs[i]; errs[hit[i]] = m_errs[i]; }
         free(m_f); free(m_starts); free(m_counts); free(m_rcs); free(m_errs);
@@ -26025,20 +27845,25 @@ static void seg_find_job(uint64_t k, void *p) {
     if (j->rcs[k]) j->errs[k] = strdup(e);
 }
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
-    if (s->n == 1) return w5r_find(s->f[0], col, low, ll, high, hl, rows, n, err, errlen);
-    uint64_t **rs = (uint64_t **)box_xcalloc(s->n * sizeof *rs);
-    uint64_t *ns = (uint64_t *)box_xcalloc(s->n * 8);
-    int *rcs = (int *)box_xcalloc(s->n * sizeof *rcs);
-    char **errs = (char **)box_xcalloc(s->n * sizeof *errs);
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    W5R **gf = s->gf[grp]; uint64_t *gfirst = s->gfirst[grp]; uint32_t gn = s->gn[grp];
+    if (gn == 1) return w5r_find(gf[0], lcol, low, ll, high, hl, rows, n, err, errlen);
+    uint64_t **rs = (uint64_t **)box_xcalloc(gn * sizeof *rs);
+    uint64_t *ns = (uint64_t *)box_xcalloc(gn * 8);
+    int *rcs = (int *)box_xcalloc(gn * sizeof *rcs);
+    char **errs = (char **)box_xcalloc(gn * sizeof *errs);
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
-    if (nthr > (int)s->n) nthr = (int)s->n;
-    SegFindJob fj = {s, col, low, high, ll, hl, rs, ns, rcs, errs};
-    w5_map(nthr, s->n, seg_find_job, &fj);
+    if (nthr > (int)gn) nthr = (int)gn;
+    W5Many grp_view = *s;
+    grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
+    SegFindJob fj = {&grp_view, lcol, low, high, ll, hl, rs, ns, rcs, errs};
+    w5_map(nthr, gn, seg_find_job, &fj);
     box_Buf o = {0};
     int rc = 0;
-    for (uint32_t k = 0; k < s->n; k++) {
+    for (uint32_t k = 0; k < gn; k++) {
         if (rcs[k] && !rc) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", errs[k] ? errs[k] : "find error"); }
-        if (!rc) for (uint64_t q = 0; q < ns[k]; q++) { uint64_t x = rs[k][q] + s->first[k]; box_put(&o, &x, 8); }
+        if (!rc) for (uint64_t q = 0; q < ns[k]; q++) { uint64_t x = rs[k][q] + gfirst[k]; box_put(&o, &x, 8); }
         free(rs[k]); free(errs[k]);
     }
     free(rs); free(ns); free(rcs); free(errs);
@@ -26047,20 +27872,26 @@ int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const u
     return 0;
 }
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen) {
-    for (uint32_t k = s->n; k-- > 0;) {                              /* the newest segment first */
-        int64_t r = w5r_row_of(s->f[k], col, is_int, key, kl, ikey, err, errlen);
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column"), -2;
+    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    for (uint32_t k = s->gn[grp]; k-- > 0;) {                         /* the newest segment first */
+        int64_t r = w5r_row_of(s->gf[grp][k], lcol, is_int, key, kl, ikey, err, errlen);
         if (r == -2) return -2;
-        if (r >= 0) return r + (int64_t)s->first[k];
+        if (r >= 0) return r + (int64_t)s->gfirst[grp][k];
     }
     return -1;
 }
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen) {
-    for (uint32_t k = 0; k < s->n; k++)
-        if (row < s->first[k] + w5r_rows(s->f[k])) return w5r_field(s->f[k], col, row - s->first[k], path, pl, out, err, errlen);
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    for (uint32_t k = 0; k < s->gn[grp]; k++)
+        if (row < s->gfirst[grp][k] + w5r_rows(s->gf[grp][k])) return w5r_field(s->gf[grp][k], lcol, row - s->gfirst[grp][k], path, pl, out, err, errlen);
     return box_fail(err, errlen, "row out of range");
 }
 int w5set_verify(W5Many *s, char *err, size_t errlen) {
-    for (uint32_t k = 0; k < s->n; k++) if (w5r_verify(s->f[k], err, errlen)) return -1;
+    for (uint32_t g = 0; g < s->ngroups; g++)
+        for (uint32_t k = 0; k < s->gn[g]; k++)
+            if (w5r_verify(s->gf[g][k], err, errlen)) return -1;
     return 0;
 }
 #undef ENTRY
@@ -26124,15 +27955,17 @@ static inline int arr_of(const W5Val *v, W5Arr *a, W5Keep *k) {
 }
 int w5_column_in(W5Many *s, uint32_t k, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
-    W5R *r0 = w5set_file(s, 0, NULL);
+    if (k >= s->ncols) return edit_fail(err, errlen, "no such column");
+    W5R *r0 = s->gf[s->col_group[k]][0];
+    uint32_t lc = s->col_local[k];
     uint32_t nl;
-    const uint8_t *nm = w5r_name(r0, k, &nl);
+    const uint8_t *nm = w5r_name(r0, lc, &nl);
     o->name = (const uint8_t *)kdup(keep, nm, nl); o->name_len = nl;
     uint64_t rows = w5set_rows(s);
     o->rows = rows;
     W5Val v;
     if (w5set_values(s, k, 0, rows, &v, err, errlen)) return -1;
-    uint32_t d = w5r_dtype(r0, k), i = w5r_named(r0, k), tl;
+    uint32_t d = w5r_dtype(r0, lc), i = w5r_named(r0, lc), tl;
     const uint8_t *tail = w5r_tail(r0, i, &tl);
     WJDoc dd; wj_init(&dd);
     int64_t m = tl ? wj_parse(&dd, tail, tl) : -1;
@@ -26462,8 +28295,7 @@ static inline void with_kept(W5Write *w, const W5Write *given, const Kept *k, ui
 /* ---------------------------------------------------------------- the four changes */
 
 static inline int all_specs(W5Many *s, W5In **out, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
-    W5R *r0 = w5set_file(s, 0, NULL);
-    *n = w5r_ncols(r0);
+    *n = w5set_ncols(s);
     *out = (W5In *)edit_xcalloc((*n + 1) * sizeof **out);
     for (uint32_t c = 0; c < *n; c++) if (w5_column_in(s, c, &(*out)[c], keep, err, errlen)) { free(*out); return -1; }
     return 0;
@@ -26490,31 +28322,110 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
     if (w5box_state(path, &st, err, errlen)) goto out;
     s = w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) goto out;
-    W5R *r0 = w5set_file(s, 0, NULL);
-    if (n != w5r_ncols(r0)) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
+    if (n != w5set_ncols(s)) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
+    if (s->ngroups == 1) {
+        W5R *r0 = w5set_file(s, 0, NULL);
+        uint8_t rnd[8];
+        if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); goto out; }
+        tmp = (char *)edit_xmalloc(strlen(path) + 40);
+        sprintf(tmp, "%s.segment-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+        W5Write ww = *w;
+        ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
+        if (w5_write(tmp, in, n, &ww, err, errlen)) goto out;
+        W5R *nw = w5r_open(tmp, 0, 0, 2, err, errlen);
+        if (!nw) goto out;
+        int same = w5r_ncols(nw) == n;
+        for (uint32_t c = 0; c < n && same; c++) {
+            uint32_t nl;
+            const uint8_t *nm = w5r_name(nw, c, &nl);
+            int64_t o = w5r_find_name(r0, nm, nl);
+            same = o >= 0 && w5r_dtype(r0, (uint32_t)o) == w5r_dtype(nw, c) && (uint32_t)o == c;
+        }
+        uint64_t rows = w5r_rows(nw);
+        w5r_close(nw);
+        if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
+        w5set_close(s); s = NULL;
+        const char *files[1] = {tmp};
+        uint64_t rs[1] = {st.rows}, nr[1] = {rows};
+        rc = w5box_append(path, files, rs, nr, 1, st.rows + rows, st.size, gen, err, errlen);
+        goto out;
+    }
+    /* Multi-group container: split `in` by column group and append one segment per group atomically */
+    {
+        uint32_t ng = s->ngroups;
+        char **tmps = (char **)edit_xcalloc(ng * sizeof *tmps);
+        uint64_t *rs = (uint64_t *)edit_xcalloc(ng * 8);
+        uint64_t *nr = (uint64_t *)edit_xcalloc(ng * 8);
+        uint32_t *grps = (uint32_t *)edit_xcalloc(ng * 4);
+        uint64_t new_rows = in[0].rows;
+        int ok = 1;
+        for (uint32_t g = 0; g < ng && ok; g++) {
+            uint32_t gnc = w5r_ncols(s->gf[g][0]);
+            W5In *sub = (W5In *)edit_xcalloc((gnc + 1) * sizeof *sub);
+            for (uint32_t lc = 0; lc < gnc; lc++) {
+                uint32_t nl = 0;
+                const uint8_t *nm = w5r_name(s->gf[g][0], lc, &nl);
+                int idx = is_named(in, n, nm, nl);
+                if (idx < 0 || in[idx].rows != new_rows) { edit_fail(err, errlen, "appended columns must match existing groups and row count"); ok = 0; break; }
+                sub[lc] = in[idx];
+            }
+            if (ok) {
+                uint8_t rnd[8];
+                if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); ok = 0; }
+                else {
+                    tmps[g] = (char *)edit_xmalloc(strlen(path) + 48);
+                    sprintf(tmps[g], "%s.g%u-%02x%02x%02x%02x%02x%02x%02x%02x", path, g, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+                    W5Write ww = *w;
+                    ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
+                    if (w5_write(tmps[g], sub, gnc, &ww, err, errlen)) ok = 0;
+                }
+            }
+            free(sub);
+            rs[g] = st.rows; nr[g] = new_rows; grps[g] = g;
+        }
+        w5set_close(s); s = NULL;
+        if (ok) {
+            rc = w5box_append_ex(path, (const char *const *)tmps, rs, nr, grps, ng, ng, st.rows + new_rows, st.size, gen, err, errlen);
+        }
+        for (uint32_t g = 0; g < ng; g++) if (tmps[g]) { unlink(tmps[g]); free(tmps[g]); }
+        free(tmps); free(rs); free(nr); free(grps);
+    }
+out:
+    if (tmp) { unlink(tmp); free(tmp); }
+    w5set_close(s);
+    free(st.seg);
+    w5box_unlock(&l);
+    return rc;
+}
+
+int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
+    if (!in || n == 0) return edit_fail(err, errlen, "no columns to append");
+    W5Lock l;
+    if (w5box_lock(path, &l, err, errlen)) return -1;
+    int rc = -1;
+    char *tmp = NULL;
+    W5Many *s = NULL;
+    W5State st = {0};
+    if (w5box_state(path, &st, err, errlen)) goto out;
+    s = w5set_open_ex(path, 2, 0, err, errlen);
+    if (!s) goto out;
+    for (uint32_t k = 0; k < n; k++) {
+        if (in[k].rows != st.rows) { edit_fail(err, errlen, "new column '%.*s' has %llu rows, expected %llu", (int)in[k].name_len, in[k].name, (unsigned long long)in[k].rows, (unsigned long long)st.rows); goto out; }
+        if (w5set_find_name(s, in[k].name, in[k].name_len) >= 0) { edit_fail(err, errlen, "column '%.*s' already exists", (int)in[k].name_len, in[k].name); goto out; }
+    }
     uint8_t rnd[8];
     if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); goto out; }
-    tmp = (char *)edit_xmalloc(strlen(path) + 40);
-    sprintf(tmp, "%s.segment-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+    tmp = (char *)edit_xmalloc(strlen(path) + 48);
+    sprintf(tmp, "%s.colgrp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
     W5Write ww = *w;
-    ww.cluster_by = NULL; ww.order = NULL;
+    ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
     if (w5_write(tmp, in, n, &ww, err, errlen)) goto out;
-    W5R *nw = w5r_open(tmp, 0, 0, 2, err, errlen);
-    if (!nw) goto out;
-    int same = w5r_ncols(nw) == n;
-    for (uint32_t c = 0; c < n && same; c++) {
-        uint32_t nl;
-        const uint8_t *nm = w5r_name(nw, c, &nl);
-        int64_t o = w5r_find_name(r0, nm, nl);
-        same = o >= 0 && w5r_dtype(r0, (uint32_t)o) == w5r_dtype(nw, c) && (uint32_t)o == c;
-    }
-    uint64_t rows = w5r_rows(nw);
-    w5r_close(nw);
-    if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
+    uint32_t new_grp = st.ngroups;
     w5set_close(s); s = NULL;
     const char *files[1] = {tmp};
-    uint64_t rs[1] = {st.rows}, nr[1] = {rows};
-    rc = w5box_append(path, files, rs, nr, 1, st.rows + rows, st.size, gen, err, errlen);
+    uint64_t rs[1] = {0}, nr[1] = {st.rows};
+    uint32_t grps[1] = {new_grp};
+    rc = w5box_append_ex(path, files, rs, nr, grps, 1, new_grp + 1, st.rows, st.size, gen, err, errlen);
 out:
     if (tmp) { unlink(tmp); free(tmp); }
     w5set_close(s);

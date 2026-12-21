@@ -707,6 +707,17 @@ static V5cFile *finish_open(V5cFile *f, int profile, char *err, size_t errlen) {
     return f;
 }
 
+static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
+    if (size < 72) return size;
+    uint8_t ftr[72];
+    if (pread(fd, ftr, 72, (off_t)(size - 72)) != 72) return size;
+    if (memcmp(ftr, "FEC5", 4) || memcmp(ftr + 64, "CEFVCEFV", 8)) return size;
+    uint16_t ver, flags; uint64_t fs, de, fl;
+    memcpy(&ver, ftr + 4, 2); memcpy(&flags, ftr + 6, 2);
+    memcpy(&fs, ftr + 8, 8); memcpy(&de, ftr + 16, 8); memcpy(&fl, ftr + 24, 8);
+    if (ver != 1 || flags != 0 || fs % 8 || de > fs || fs > size || fl != size - fs || fl < 104) return size;
+    return de;
+}
 V5cFile *v5c_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     V5cFile *f = (V5cFile *)calloc(1, sizeof *f);
     struct stat st;
@@ -714,6 +725,7 @@ V5cFile *v5c_open(const char *path, uint64_t off, uint64_t len, int profile, cha
     f->fd = open(path, O_RDONLY | O_CLOEXEC);
     if (f->fd < 0 || fstat(f->fd, &st) || !S_ISREG(st.st_mode)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); v5c_close(f); return NULL; }
     uint64_t end = (uint64_t)st.st_size;
+    if (off == 0 && len == 0) end = v5c_fec_end_fd(f->fd, end);
     if (off > end || len > end - off) { if (err && errlen) snprintf(err, errlen, "segment outside the file"); v5c_close(f); return NULL; }
     f->base = off; f->size = len ? len : end - off;
     return finish_open(f, profile, err, errlen);
