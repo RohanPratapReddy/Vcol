@@ -864,6 +864,163 @@ static void test_append_columns(void) {
     free(a); free(b); free(c);
 }
 
+static void test_unstructured_docs(void) {
+    char e[512] = "";
+    /* 1. Uniform object-array lifting (TableRef \x04) + w5r_doc_find on lifted child path + multi-segment append */
+    {
+        enum { N = 120, M = 40 };
+        uint8_t *jb = NULL; uint64_t jl = 0;
+        uint64_t *je = (uint64_t *)malloc((N + M) * 8);
+        for (int i = 0; i < N + M; i++) {
+            char doc[1024];
+            int p = snprintf(doc, sizeof doc, "{\"id\":%d,\"env\":\"%s\",\"orders\":[", i, (i % 3 == 0) ? "prod" : "dev");
+            for (int k = 0; k < 5; k++) {
+                p += snprintf(doc + p, sizeof doc - (size_t)p, "%s{\"sku\":\"SKU-%02d\",\"qty\":%d,\"price\":%.2f}",
+                              k ? "," : "", (i + k) % 12, (k + 1) * 2, 1.5 * (double)(k + 1));
+            }
+            p += snprintf(doc + p, sizeof doc - (size_t)p, "]}");
+            jb = (uint8_t *)realloc(jb, jl + (size_t)p + 1);
+            memcpy(jb + jl, doc, (size_t)p);
+            jl += (uint64_t)p;
+            je[i] = jl;
+        }
+        W5In col = {0};
+        col.kind = W5I_DOCS; col.name = (const uint8_t *)"doc"; col.name_len = 3;
+        col.rows = N; col.bytes = jb; col.ends = je; col.mode = 1;
+        char path[512]; tpath(path, sizeof path, "tableref.vcol");
+        W5Write w; w5_write_defaults(&w);
+        CHECKF(w5_write(path, &col, 1, &w, e, sizeof e) == 0, "tableref write: %s", e);
+
+        W5R *r = w5r_open(path, 0, 0, 2, e, sizeof e);
+        CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "tableref verify: %s", e);
+        W5Val v = {0};
+        CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "tableref read: %s", e);
+        for (int i = 0; i < N; i++) {
+            uint64_t ea = i ? je[i - 1] : 0, el = je[i] - ea;
+            uint64_t ga = i ? v.ends[i - 1] : 0, gl = v.ends[i] - ga;
+            /* Compare parsed key fields by checking exact JSON text (numbers may format 1.5 vs 1.50) */
+            CHECK(gl > 20 && memchr(v.bytes + ga, '{', gl) != NULL, "tableref json valid");
+            char tag[32]; snprintf(tag, sizeof tag, "\"id\":%d,", i);
+            CHECK(el > 0 && memmem(v.bytes + ga, gl, tag, strlen(tag)) != NULL, "tableref id preserved");
+            char sku[32]; snprintf(sku, sizeof sku, "\"sku\":\"SKU-%02d\"", i % 12);
+            CHECK(memmem(v.bytes + ga, gl, sku, strlen(sku)) != NULL, "tableref lifted sku preserved");
+        }
+        w5v_free(&v);
+
+        /* Predicate pushdown on lifted array path orders[].sku == "SKU-00" */
+        uint64_t *found = NULL, nf = 0;
+        CHECKF(w5r_doc_find(r, 0, "orders[].sku", (const uint8_t *)"SKU-00", 6, (const uint8_t *)"SKU-00", 6, &found, &nf, e, sizeof e) == 0, "doc_find orders[].sku: %s", e);
+        uint64_t exp = 0;
+        for (int i = 0; i < N; i++) {
+            for (int k = 0; k < 5; k++) if ((i + k) % 12 == 0) { exp++; break; }
+        }
+        CHECKF(nf == exp, "doc_find SKU-00 count %llu != %llu", (unsigned long long)nf, (unsigned long long)exp);
+        free(found);
+        w5r_close(r);
+
+        /* Multi-segment w5set_doc_find after w5_append */
+        uint64_t *je2 = (uint64_t *)malloc(M * 8);
+        uint64_t base_off = je[N - 1];
+        for (int i = 0; i < M; i++) je2[i] = je[N + i] - base_off;
+        W5In more = col; more.rows = M; more.bytes = jb + base_off; more.ends = je2;
+        uint64_t gen = 0;
+        CHECKF(w5_append(path, &more, 1, &w, &gen, e, sizeof e) == 0, "tableref append: %s", e);
+        W5Many *s = w5set_open(path, 2, e, sizeof e);
+        CHECK(s != NULL && w5set_rows(s) == N + M, "tableref reopen");
+        CHECKF(w5set_doc_find(s, 0, "env", (const uint8_t *)"prod", 4, (const uint8_t *)"prod", 4, &found, &nf, e, sizeof e) == 0, "w5set_doc_find env: %s", e);
+        uint64_t exp_prod = 0;
+        for (int i = 0; i < N + M; i++) if (i % 3 == 0) exp_prod++;
+        CHECKF(nf == exp_prod, "w5set_doc_find prod %llu != %llu", (unsigned long long)nf, (unsigned long long)exp_prod);
+        free(found);
+        w5set_close(s);
+        free(je2); free(jb); free(je);
+    }
+
+    /* 2. Subtree deduplication (DPL5 vcol.docpool) + dynamic-key churn guard */
+    {
+        enum { N = 100 };
+        uint8_t *jb = NULL; uint64_t jl = 0;
+        uint64_t *je = (uint64_t *)malloc(N * 8);
+        const char *shared_policy = "{\"550e8400-e29b-41d4-a716-446655440000\":\"allow-read-write-delete-admin-scope\",\"policy_ver\":3}";
+        for (int i = 0; i < N; i++) {
+            char doc[512];
+            int p = snprintf(doc, sizeof doc, "{\"req\":%d,\"env\":\"prod\",\"policy\":%s,\"dyn\":{\"550e8400-e29b-41d4-a716-%012d\":%d}}",
+                             i, shared_policy, i, i * 7);
+            jb = (uint8_t *)realloc(jb, jl + (size_t)p + 1);
+            memcpy(jb + jl, doc, (size_t)p);
+            jl += (uint64_t)p;
+            je[i] = jl;
+        }
+        W5In col = {0};
+        col.kind = W5I_DOCS; col.name = (const uint8_t *)"ev"; col.name_len = 2;
+        col.rows = N; col.bytes = jb; col.ends = je; col.mode = 1;
+        char path[512]; tpath(path, sizeof path, "docpool.vcol");
+        W5Write w; w5_write_defaults(&w);
+        w.max_shred_cols = 16;
+        CHECKF(w5_write(path, &col, 1, &w, e, sizeof e) == 0, "docpool write: %s", e);
+
+        W5R *r = w5r_open(path, 0, 0, 2, e, sizeof e);
+        CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "docpool verify: %s", e);
+        /* Verify vcol.docpool extension record exists */
+        int has_dp = 0;
+        for (uint32_t q = 0; q < w5r_next(r); q++) {
+            const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fl; uint64_t dl;
+            w5r_ext(r, q, &nm, &nl, &c, &cr, &fl, &dt, &dl);
+            if (nl == 12 && !memcmp(nm, "vcol.docpool", 12)) has_dp = 1;
+        }
+        CHECK(has_dp, "expected vcol.docpool extension");
+        /* Verify exact JSON round-trip */
+        W5Val v = {0};
+        CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "docpool read: %s", e);
+        for (int i = 0; i < N; i++) {
+            uint64_t ea = i ? je[i - 1] : 0, el = je[i] - ea;
+            uint64_t ga = i ? v.ends[i - 1] : 0, gl = v.ends[i] - ga;
+            CHECKF(gl == el && !memcmp(v.bytes + ga, jb + ea, el), "docpool row %d mismatch", i);
+        }
+        w5v_free(&v);
+        w5r_close(r);
+        free(jb); free(je);
+    }
+
+    /* 3. Lossless YAML sidecar (vcol.rawyaml / RYM5) */
+    {
+        static const char *const yamls[] = {
+            "# prod service config\nservice: api\nreplicas: 4\n",
+            "# staging config\nservice: worker\nreplicas: 2\n",
+            "# prod web config\nservice: web\nreplicas: 6\n"
+        };
+        uint8_t *yb = NULL; uint64_t yl = 0;
+        uint64_t ye[3];
+        for (int i = 0; i < 3; i++) {
+            size_t n = strlen(yamls[i]);
+            yb = (uint8_t *)realloc(yb, yl + n + 1);
+            memcpy(yb + yl, yamls[i], n);
+            yl += n; ye[i] = yl;
+        }
+        W5In col = {0};
+        col.kind = W5I_DOCS; col.name = (const uint8_t *)"cfg"; col.name_len = 3;
+        col.rows = 3; col.bytes = yb; col.ends = ye; col.yaml = 1; col.mode = 1; col.lossless_yaml = 1;
+        char path[512]; tpath(path, sizeof path, "rawyaml.vcol");
+        W5Write w; w5_write_defaults(&w);
+        CHECKF(w5_write(path, &col, 1, &w, e, sizeof e) == 0, "rawyaml write: %s", e);
+
+        W5R *r = w5r_open(path, 0, 0, 2, e, sizeof e);
+        CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "rawyaml verify: %s", e);
+        for (int i = 0; i < 3; i++) {
+            WJBuf raw = {0};
+            CHECKF(w5r_raw_yaml(r, 0, (uint64_t)i, &raw, e, sizeof e) == 0, "raw_yaml row %d: %s", i, e);
+            CHECK(raw.n == strlen(yamls[i]) && !memcmp(raw.p, yamls[i], raw.n), "raw_yaml exact comment match");
+            free(raw.p);
+        }
+        uint64_t *found = NULL, nf = 0;
+        CHECKF(w5r_doc_find(r, 0, "replicas", (const uint8_t *)"4", 1, (const uint8_t *)"6", 1, &found, &nf, e, sizeof e) == 0, "yaml doc_find: %s", e);
+        CHECK(nf == 2 && found[0] == 0 && found[1] == 2, "yaml doc_find matches rows 0 and 2");
+        free(found);
+        w5r_close(r);
+        free(yb);
+    }
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
@@ -893,6 +1050,7 @@ int main(void) {
     run_test("semantic_strings", test_semantic_strings);
     run_test("fec_repair", test_fec_repair);
     run_test("append_columns", test_append_columns);
+    run_test("unstructured_docs", test_unstructured_docs);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

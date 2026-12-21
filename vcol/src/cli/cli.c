@@ -359,6 +359,20 @@ static int fec_cmd(int argc, char **argv) {
     }
     return usage();
 }
+static int doc_find_cmd(int argc, char **argv) {
+    if (argc < 4 || argc > 5) return usage();
+    W5Many *s = w5set_open(argv[0], 2, err, sizeof err);
+    if (!s) return die();
+    int64_t col = w5set_find_name(s, (const uint8_t *)argv[1], (uint32_t)strlen(argv[1]));
+    if (col < 0) { snprintf(err, sizeof err, "no column '%s'", argv[1]); w5set_close(s); return die(); }
+    const char *lo = argv[3], *hi = argc == 5 ? argv[4] : argv[3];
+    uint64_t *rows = NULL, n = 0;
+    int rc = w5set_doc_find(s, (uint32_t)col, argv[2], (const uint8_t *)lo, strlen(lo), (const uint8_t *)hi, strlen(hi), &rows, &n, err, sizeof err);
+    if (!rc) { for (uint64_t i = 0; i < n; i++) printf("%llu\n", (unsigned long long)rows[i]); }
+    free(rows);
+    w5set_close(s);
+    return rc ? die() : 0;
+}
 static int advise(const char *path) {
     W5State st;
     if (w5box_state(path, &st, err, sizeof err)) return die();
@@ -463,6 +477,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "repair")) return repair(n, a);
     if (!strcmp(cmd, "append-cols")) return append_cols(n, a);
     if (!strcmp(cmd, "fec")) return fec_cmd(n, a);
+    if (!strcmp(cmd, "doc-find")) return doc_find_cmd(n, a);
     if (!strcmp(cmd, "advise")) return n == 1 ? advise(a[0]) : usage();
     if (!strcmp(cmd, "find") || !strcmp(cmd, "get") || !strcmp(cmd, "field") || !strcmp(cmd, "fields") || !strcmp(cmd, "history")) return lookups(cmd, n, a);
     if (!strcmp(cmd, "keygen") || !strcmp(cmd, "sign") || !strcmp(cmd, "check-sig")) return signing(cmd, n, a);

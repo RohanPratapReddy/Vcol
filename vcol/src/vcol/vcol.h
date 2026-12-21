@@ -1377,6 +1377,7 @@ typedef struct {
     int places;                                 /* decimals (values: int64) */
     const uint8_t *lbytes; const uint64_t *lends; uint32_t nlevels; int ordered;
     int yaml, mode;                             /* documents: mode 0 text, 1 shredded, 2 hashed */
+    int lossless_yaml;                          /* 1: keep verbatim YAML comments/formatting in "vcol.rawyaml" */
     const uint8_t *key; uint32_t key_len;       /* hashed: the key column */
     const uint8_t *types; uint64_t types_len;   /* documents: typed paths; tables: column types (JSON) */
     W5Arr arr, audio;                           /* arrays, files (arr.code), clips (video, audio) */
@@ -1423,6 +1424,7 @@ typedef struct {
     const char *const *hash_dir;  /* column names to build an optional "vcol.hashdir" extension record for (NULL = off) */
     uint32_t nhash_dir;
     uint8_t fec_pct;              /* optional systematic Cauchy RS FEC redundancy percentage (0 = off, 1..50) */
+    uint32_t max_shred_cols;      /* max promoted W5R_PATH columns per document column (0 = default 256) */
 } W5Write;
 void w5_write_defaults(W5Write *w);
 int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
@@ -1486,6 +1488,10 @@ int w5r_phone_find_cc(W5R *r, uint32_t col, const char *calling_code, uint64_t *
 int64_t w5r_row_of(W5R *r, uint32_t k, int is_int, const uint8_t *key, uint64_t key_len, int64_t ikey, char *err, size_t errlen);
 /* one field of one document (path: names joined by dots) as JSON text; 1: not there */
 int w5r_field(W5R *r, uint32_t k, uint64_t row, const uint8_t *path, uint64_t path_len, WJBuf *out, char *err, size_t errlen);
+/* columnar predicate pushdown on a JSON/YAML document path (supports promoted, lifted TableRef orders[].sku, and fallback) */
+int w5r_doc_find(W5R *r, uint32_t col, const char *path, const uint8_t *low, uint64_t low_len, const uint8_t *high, uint64_t high_len, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+/* retrieve verbatim YAML bytes from optional "vcol.rawyaml" sidecar -> 0 ok, 1 absent, -1 error */
+int w5r_raw_yaml(W5R *r, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen);
 /* the paths of a document column with the types of their values, as a JSON object {path: [type names]} */
 int w5r_fields(W5R *r, uint32_t k, WJBuf *out, char *err, size_t errlen);
 /* schema changes as a JSON list [{change, what, column, path, old, new, rows}] */
@@ -1547,6 +1553,7 @@ int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen);
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen);
+int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t low_len, const uint8_t *high, uint64_t high_len, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int w5set_verify(W5Many *s, char *err, size_t errlen);
 
 /* Changing a version 5 file or container: append rows, update rows, delete rows, compact (vcol.v5.append / update / delete / compact).

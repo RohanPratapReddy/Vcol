@@ -21062,6 +21062,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
 #define FEW 64
 #define SMALL 16384
 
+typedef struct { uint32_t col; char name[32]; uint32_t name_len; uint8_t *data; uint64_t len; } DocExt;
 struct W5B {
     W5Col *cols; uint32_t ncols, capcols;
     W5Space *spaces; uint32_t nspaces, capspaces;
@@ -21071,10 +21072,26 @@ struct W5B {
     const W5In *in; uint32_t nin; uint32_t *number;
     uint8_t seed[16]; int has_seed;
     int content;
+    uint32_t max_shred_cols;
+    DocExt *doc_exts; uint32_t ndoc_exts, capdoc_exts;
     char *err; size_t errlen;
     WJDoc doc;
     WJDoc pool[64]; uint32_t depth;                  /* one parse buffer per level of nesting */
 };
+static inline void w5b_add_ext(W5B *b, uint32_t col, const char *name, uint8_t *data, uint64_t len) {
+    if (b->ndoc_exts == b->capdoc_exts) {
+        b->capdoc_exts = b->capdoc_exts ? b->capdoc_exts * 2 : 8;
+        b->doc_exts = (DocExt *)w5_realloc(b->doc_exts, b->capdoc_exts * sizeof *b->doc_exts);
+    }
+    DocExt *e = &b->doc_exts[b->ndoc_exts++];
+    e->col = col;
+    e->name_len = (uint32_t)strlen(name);
+    if (e->name_len >= sizeof e->name) e->name_len = sizeof e->name - 1;
+    memcpy(e->name, name, e->name_len);
+    e->name[e->name_len] = 0;
+    e->data = data;
+    e->len = len;
+}
 
 static inline void *bld_keep(W5B *b, void *p) {
     W5Keep *k = &b->bld_keep;
@@ -21683,13 +21700,90 @@ static inline int decl_is(const WJDoc *d, int64_t node, const char *s) { size_t 
 
 enum { SK_I, SK_F, SK_S, SK_B, SK_N, SK_T };
 static const char SK_LETTER[] = "ifsbnT";
-typedef struct { uint8_t *path; uint32_t plen; int kind; uint64_t *rows; uint64_t nrows, caprows; uint8_t *vals; uint64_t nv, capv; uint64_t *ends; uint64_t ne, cape; int64_t *nodes; } SPath;
+typedef struct { uint8_t *path; uint32_t plen; int kind; int lifted; uint64_t *rows; uint64_t nrows, caprows; uint8_t *vals; uint64_t nv, capv; uint64_t *ends; uint64_t ne, cape; int64_t *nodes; } SPath;
+typedef struct { uint8_t *raw; uint32_t len; uint32_t count; } DocPoolEnt;
+typedef struct { DocPoolEnt *e; uint32_t n, cap; int32_t *ht; uint32_t hm; } DocPool;
 typedef struct {
     W5B *b; const WJDoc *d; int64_t types;                         /* types: object node of the typed paths, or -1 */
     SPath *p; uint32_t np, capp;
+    uint32_t max_cols;
+    DocPool dpool;
     WJBuf out; uint64_t row;
     uint8_t **names; uint32_t *nlens; uint32_t nnames, capnames;  /* not used: keys are made on the way */
 } Shred;
+
+static inline uint32_t dp_fnv(const uint8_t *p, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+static inline uint32_t dp_intern(DocPool *dp, const uint8_t *raw, uint32_t len) {
+    if (!dp->ht || (dp->n + 1) * 2 > dp->hm) {
+        uint32_t nm = dp->hm ? dp->hm * 2 : 64;
+        free(dp->ht); dp->ht = (int32_t *)w5_alloc(nm * 4);
+        memset(dp->ht, -1, nm * 4); dp->hm = nm;
+        for (uint32_t i = 0; i < dp->n; i++) {
+            uint32_t p = dp_fnv(dp->e[i].raw, dp->e[i].len) & (nm - 1);
+            while (dp->ht[p] >= 0) p = (p + 1) & (nm - 1);
+            dp->ht[p] = (int32_t)i;
+        }
+    }
+    uint32_t p = dp_fnv(raw, len) & (dp->hm - 1);
+    while (dp->ht[p] >= 0) {
+        uint32_t id = (uint32_t)dp->ht[p];
+        if (dp->e[id].len == len && !memcmp(dp->e[id].raw, raw, len)) { dp->e[id].count++; return id; }
+        p = (p + 1) & (dp->hm - 1);
+    }
+    if (dp->n == dp->cap) { dp->cap = dp->cap ? dp->cap * 2 : 32; dp->e = (DocPoolEnt *)w5_realloc(dp->e, dp->cap * sizeof *dp->e); }
+    uint32_t id = dp->n++;
+    dp->e[id].raw = (uint8_t *)w5_alloc(len + 1);
+    memcpy(dp->e[id].raw, raw, len);
+    dp->e[id].len = len;
+    dp->e[id].count = 1;
+    dp->ht[p] = (int32_t)id;
+    return id;
+}
+static inline void dp_free(DocPool *dp) {
+    for (uint32_t i = 0; i < dp->n; i++) free(dp->e[i].raw);
+    free(dp->e); free(dp->ht);
+    memset(dp, 0, sizeof *dp);
+}
+static inline void dp_put_uleb(WJBuf *b, uint32_t v) {
+    do { uint8_t by = (uint8_t)(v & 0x7Fu); v >>= 7; if (v) by |= 0x80u; wjb_put(b, &by, 1); } while (v);
+}
+static inline int dp_get_uleb(const uint8_t *p, uint64_t len, uint64_t *at, uint32_t *out) {
+    uint32_t v = 0, sh = 0;
+    for (;;) {
+        if (*at >= len || sh > 28) return -1;
+        uint8_t by = p[(*at)++];
+        v |= (uint32_t)(by & 0x7Fu) << sh;
+        if (!(by & 0x80u)) { *out = v; return 0; }
+        sh += 7;
+    }
+}
+static inline int shred_is_hex(uint8_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static inline int shred_is_dynamic_key(const uint8_t *k, uint64_t n) {
+    if (n == 36 && k[8] == '-' && k[13] == '-' && k[18] == '-' && k[23] == '-') {
+        int ok = 1;
+        for (uint64_t i = 0; i < 36 && ok; i++) if (i != 8 && i != 13 && i != 18 && i != 23) ok = shred_is_hex(k[i]);
+        if (ok) return 1;
+    }
+    if (n >= 16) {
+        int all_hex = 1, has_alpha = 0, has_digit = 0;
+        for (uint64_t i = 0; i < n && all_hex; i++) {
+            if (!shred_is_hex(k[i])) all_hex = 0;
+            else if (k[i] >= '0' && k[i] <= '9') has_digit = 1;
+            else has_alpha = 1;
+        }
+        if (all_hex && ((has_alpha && has_digit) || n >= 24)) return 1;
+    }
+    if (n >= 6) {
+        int all_d = 1;
+        for (uint64_t i = 0; i < n && all_d; i++) all_d = (k[i] >= '0' && k[i] <= '9');
+        if (all_d) return 1;
+    }
+    return 0;
+}
 static inline int typed(Shred *s, const uint8_t *path, uint32_t pl) {
     if (s->types < 0 || !path) return 0;
     const WJDoc *d = s->d;
@@ -21755,11 +21849,28 @@ static inline void hole(Shred *s, char kind, uint32_t a, int has_b, uint32_t bb)
     int k = has_b ? snprintf(t, sizeof t, "\x02%u,%u;", a, bb) : snprintf(t, sizeof t, "%c%u;", kind, a);
     wjb_put(&s->out, t, (uint64_t)k);
 }
+static inline int shred_emit_residual(Shred *s, uint64_t x) {
+    WJBuf tmp = {0};
+    if (wj_dump(s->d, x, 1, &tmp)) { free(tmp.p); return bld_fail(s->b, "a document holds a number that is not finite"); }
+    if (tmp.n >= 32 && s->dpool.n < 65536) {
+        uint32_t pid = dp_intern(&s->dpool, tmp.p, (uint32_t)tmp.n);
+        char h[24];
+        int hn = snprintf(h, sizeof h, "\x03%u;", pid);
+        wjb_put(&s->out, h, (uint64_t)hn);
+    } else {
+        wjb_put(&s->out, tmp.p, tmp.n);
+    }
+    free(tmp.p);
+    return 0;
+}
+static inline int bld_find_path(const Shred *s, const uint8_t *path, uint32_t pl, int kind) {
+    for (uint32_t k = 0; k < s->np; k++) if (s->p[k].kind == kind && s->p[k].plen == pl && !memcmp(s->p[k].path, path, pl)) return (int)k;
+    return -1;
+}
 static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t pl, int has_path) {
     const WJDoc *d = s->d;
     if (!has_path) {                                                  /* below a name that is not UTF-8: kept in the skeleton */
-        if (wj_dump(d, x, 1, &s->out)) return bld_fail(s->b, "a document holds a number that is not finite");
-        return 0;
+        return shred_emit_residual(s, x);
     }
     if (typed(s, path, pl)) {
         if (d->node[x].t == WJ_NULL) { wjb_put(&s->out, "null", 4); return 0; }
@@ -21772,9 +21883,20 @@ static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t p
     }
     const WJNode *n = &d->node[x];
     if (n->t == WJ_OBJ) {
-        wjb_put(&s->out, "{", 1);
         uint64_t *keys, *vals;
         uint32_t m = wj_items(d, x, &keys, &vals);
+        /* Schema-churn guard: if object has any dynamic/high-entropy key, keep whole subtree in residual/docpool */
+        int has_dyn = 0;
+        for (uint32_t k = 0; k < m && !has_dyn; k++) {
+            const uint8_t *kp = d->text + d->node[keys[k]].v.s.a;
+            uint64_t kn = d->node[keys[k]].v.s.b;
+            if (shred_is_dynamic_key(kp, kn)) has_dyn = 1;
+        }
+        if (has_dyn) {
+            free(keys); free(vals);
+            return shred_emit_residual(s, x);
+        }
+        wjb_put(&s->out, "{", 1);
         for (uint32_t k = 0; k < m; k++) {
             const uint8_t *kp = d->text + d->node[keys[k]].v.s.a;
             uint64_t kn = d->node[keys[k]].v.s.b;
@@ -21806,7 +21928,7 @@ static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t p
         int kind = -2;
         uint64_t c = x + 1;
         for (uint32_t k = 0; k < n->n; k++) { int q = kind_of(d, c); if (kind == -2) kind = q; else if (kind != q) kind = -1; c = d->node[c].end; }
-        if (n->n && kind >= 0 && !typed(s, t.p, (uint32_t)t.n)) {
+        if (n->n && kind >= 0 && !typed(s, t.p, (uint32_t)t.n) && (bld_find_path(s, t.p, (uint32_t)t.n, SK_N) >= 0 || s->np + 2 <= s->max_cols)) {
             uint32_t a, v;
             SPath *qa = bld_path_of(s, t.p, (uint32_t)t.n, SK_N, &a);
             sp_row(qa, s->row);
@@ -21819,6 +21941,89 @@ static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t p
             hole(s, 0, a, 1, v);
             free(t.p);
             return 0;
+        }
+        /* Uniform object-array lifting ("TableRef" hole \x04<len>,<f0>,<f1>,...;) */
+        if (n->n >= 2 && !typed(s, t.p, (uint32_t)t.n)) {
+            int lift = 1;
+            uint32_t nf = 0;
+            uint64_t *k0 = NULL, *v0 = NULL;
+            int fkinds[32];
+            c = x + 1;
+            if (d->node[c].t != WJ_OBJ) lift = 0;
+            else {
+                nf = wj_items(d, c, &k0, &v0);
+                if (nf < 1 || nf > 32) lift = 0;
+                for (uint32_t j = 0; j < nf && lift; j++) {
+                    const uint8_t *kp = d->text + d->node[k0[j]].v.s.a;
+                    uint64_t kn = d->node[k0[j]].v.s.b;
+                    int odd = !kn;
+                    for (uint64_t z = 0; z < kn; z++) odd |= kp[z] == '.' || kp[z] == '"' || kp[z] == '[' || !kp[z];
+                    if (odd || wj_lone(kp, kn) || shred_is_dynamic_key(kp, kn)) lift = 0;
+                    fkinds[j] = kind_of(d, v0[j]);
+                    if (fkinds[j] < 0) lift = 0;
+                }
+            }
+            for (uint32_t e = 1; e < n->n && lift; e++) {
+                c = d->node[c].end;
+                if (d->node[c].t != WJ_OBJ) { lift = 0; break; }
+                uint64_t *ke = NULL, *ve = NULL;
+                uint32_t m = wj_items(d, c, &ke, &ve);
+                if (m != nf) lift = 0;
+                for (uint32_t j = 0; j < nf && lift; j++) {
+                    uint64_t ka = d->node[k0[j]].v.s.a, kb = d->node[k0[j]].v.s.b;
+                    uint64_t ea = d->node[ke[j]].v.s.a, eb = d->node[ke[j]].v.s.b;
+                    if (kb != eb || memcmp(d->text + ka, d->text + ea, kb) || kind_of(d, ve[j]) != fkinds[j]) lift = 0;
+                }
+                free(ke); free(ve);
+            }
+            uint32_t need_new = 0;
+            if (lift) {
+                if (bld_find_path(s, t.p, (uint32_t)t.n, SK_N) < 0) need_new++;
+                for (uint32_t j = 0; j < nf; j++) {
+                    WJBuf fp = {0};
+                    wjb_put(&fp, t.p, t.n); wjb_put(&fp, ".", 1);
+                    wjb_put(&fp, d->text + d->node[k0[j]].v.s.a, d->node[k0[j]].v.s.b);
+                    if (typed(s, fp.p, (uint32_t)fp.n)) lift = 0;
+                    if (bld_find_path(s, fp.p, (uint32_t)fp.n, fkinds[j]) < 0) need_new++;
+                    free(fp.p);
+                }
+                if (s->np + need_new > s->max_cols) lift = 0;
+            }
+            if (lift) {
+                uint32_t len_id, fids[32];
+                SPath *ql = bld_path_of(s, t.p, (uint32_t)t.n, SK_N, &len_id);
+                ql->lifted = 1;
+                sp_row(ql, s->row);
+                uint32_t len = n->n;
+                bld_sp_val(ql, &len, 4);
+                for (uint32_t j = 0; j < nf; j++) {
+                    WJBuf fp = {0};
+                    wjb_put(&fp, t.p, t.n); wjb_put(&fp, ".", 1);
+                    wjb_put(&fp, d->text + d->node[k0[j]].v.s.a, d->node[k0[j]].v.s.b);
+                    SPath *qf = bld_path_of(s, fp.p, (uint32_t)fp.n, fkinds[j], &fids[j]);
+                    qf->lifted = 1;
+                    free(fp.p);
+                }
+                c = x + 1;
+                for (uint32_t e = 0; e < n->n; e++) {
+                    uint64_t *ke = NULL, *ve = NULL;
+                    wj_items(d, c, &ke, &ve);
+                    for (uint32_t j = 0; j < nf; j++) put_value(s, &s->p[fids[j]], ve[j]);
+                    free(ke); free(ve);
+                    c = d->node[c].end;
+                }
+                char tmp[40];
+                int hn = snprintf(tmp, sizeof tmp, "\x04%u", len_id);
+                wjb_put(&s->out, tmp, (uint64_t)hn);
+                for (uint32_t j = 0; j < nf; j++) {
+                    hn = snprintf(tmp, sizeof tmp, ",%u", fids[j]);
+                    wjb_put(&s->out, tmp, (uint64_t)hn);
+                }
+                wjb_put(&s->out, ";", 1);
+                free(k0); free(v0); free(t.p);
+                return 0;
+            }
+            free(k0); free(v0);
         }
         wjb_put(&s->out, "[", 1);
         c = x + 1;
@@ -21833,6 +22038,10 @@ static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t p
     }
     int k = kind_of(d, x);
     if (k < 0) { if (wj_dump(d, x, 1, &s->out)) return bld_fail(s->b, "a document holds a number that is not finite"); return 0; }
+    if (bld_find_path(s, path, pl, k) < 0 && s->np >= s->max_cols) {
+        if (wj_dump(d, x, 1, &s->out)) return bld_fail(s->b, "a document holds a number that is not finite");
+        return 0;
+    }
     uint32_t no;
     SPath *q = bld_path_of(s, path, pl, k, &no);
     put_value(s, q, x);
@@ -21841,6 +22050,7 @@ static inline int bld_walk(Shred *s, uint64_t x, const uint8_t *path, uint32_t p
 }
 static inline void shred_free(Shred *s) {
     for (uint32_t k = 0; k < s->np; k++) { free(s->p[k].path); free(s->p[k].rows); free(s->p[k].vals); free(s->p[k].ends); free(s->p[k].nodes); }
+    dp_free(&s->dpool);
     free(s->p); free(s->out.p);
 }
 
@@ -21856,7 +22066,7 @@ static inline void rare(Shred *s, uint64_t rows, uint8_t *out) {
         for (uint32_t k = g; k < s->np; k++) if (!done[k] && s->p[k].plen == s->p[g].plen && !memcmp(s->p[k].path, s->p[g].path, s->p[g].plen)) { done[k] = 1; if (nm < 8) members[nm++] = k; }
         int ok = 1;
         uint64_t total = 0, distinct = 0;
-        for (uint32_t j = 0; j < nm; j++) { if (s->p[members[j]].kind == SK_T || s->p[members[j]].nrows > SMALL) ok = 0; total += vbytes(&s->p[members[j]]); }
+        for (uint32_t j = 0; j < nm; j++) { if (s->p[members[j]].lifted || s->p[members[j]].kind == SK_T || s->p[members[j]].nrows > SMALL) ok = 0; total += vbytes(&s->p[members[j]]); }
         if (!ok) continue;
         uint64_t all = 0;
         for (uint32_t j = 0; j < nm; j++) all += s->p[members[j]].nrows;
@@ -21892,7 +22102,32 @@ static inline void inline_rare(Shred *s, uint8_t **texts, uint64_t *lens, uint64
         WJBuf o = {0};
         while (at < n) {
             uint8_t c = t[at];
-            if (c != 1 && c != 2) { uint64_t e = at; while (e < n && t[e] != 1 && t[e] != 2) e++; wjb_put(&o, t + at, e - at); at = e; continue; }
+            if (c != 1 && c != 2 && c != 3 && c != 4) { uint64_t e = at; while (e < n && t[e] != 1 && t[e] != 2 && t[e] != 3 && t[e] != 4) e++; wjb_put(&o, t + at, e - at); at = e; continue; }
+            if (c == 3) {
+                uint64_t q = at + 1;
+                while (q < n && t[q] != ';') q++;
+                if (q < n) q++;
+                wjb_put(&o, t + at, q - at);
+                at = q;
+                continue;
+            }
+            if (c == 4) {
+                uint64_t q = at + 1;
+                wjb_put(&o, "\x04", 1);
+                int first = 1;
+                while (q < n && t[q] != ';') {
+                    if (!first) { wjb_put(&o, ",", 1); if (t[q] == ',') q++; }
+                    uint32_t idx = (uint32_t)read_num(t, &q, n);
+                    char tmp[24];
+                    int k = snprintf(tmp, sizeof tmp, "%u", now[idx]);
+                    wjb_put(&o, tmp, (uint64_t)k);
+                    first = 0;
+                }
+                if (q < n && t[q] == ';') q++;
+                wjb_put(&o, ";", 1);
+                at = q;
+                continue;
+            }
             uint64_t q = at + 1;
             uint32_t a = (uint32_t)read_num(t, &q, n), bb = 0;
             if (c == 2) { q++; bb = (uint32_t)read_num(t, &q, n); }
@@ -22084,6 +22319,7 @@ static inline int documents_in(W5B *b, const W5In *in, const At *at, WJDoc *d) {
     Shred s;
     memset(&s, 0, sizeof s);
     s.b = b; s.d = d; s.types = has_types ? types : -1;
+    s.max_cols = b->max_shred_cols ? b->max_shred_cols : 256;
     uint8_t **texts = (uint8_t **)w5_alloc(rows * sizeof *texts + 8);
     uint64_t *lens = (uint64_t *)w5_alloc(rows * 8 + 8);
     for (uint64_t r = 0; r < rows; r++) {
@@ -22110,6 +22346,82 @@ static inline int documents_in(W5B *b, const W5In *in, const At *at, WJDoc *d) {
         for (uint32_t j = 0; j < s.np; j++) any |= israre[j];
         if (any) inline_rare(&s, texts, lens, rows, israre);
         free(israre);
+    }
+    /* Finalize DPL5 subtree deduplication pool: keep entries used >= 2 times, inline singletons */
+    if (s.dpool.n > 0) {
+        int32_t *remap = (int32_t *)w5_alloc(s.dpool.n * 4);
+        uint32_t nkept = 0;
+        for (uint32_t p = 0; p < s.dpool.n; p++) remap[p] = s.dpool.e[p].count >= 2 ? (int32_t)nkept++ : -1;
+        for (uint64_t r = 0; r < rows; r++) {
+            const uint8_t *t = texts[r];
+            uint64_t n = lens[r], at = 0;
+            if (!memchr(t, 3, n)) continue;
+            WJBuf o = {0};
+            while (at < n) {
+                if (t[at] != 3) { uint64_t e = at; while (e < n && t[e] != 3) e++; wjb_put(&o, t + at, e - at); at = e; continue; }
+                uint64_t q = at + 1;
+                uint32_t pid = (uint32_t)read_num(t, &q, n);
+                if (q < n && t[q] == ';') q++;
+                if (pid < s.dpool.n && remap[pid] >= 0) {
+                    char tmp[24];
+                    int kn = snprintf(tmp, sizeof tmp, "\x03%d;", remap[pid]);
+                    wjb_put(&o, tmp, (uint64_t)kn);
+                } else if (pid < s.dpool.n) {
+                    wjb_put(&o, s.dpool.e[pid].raw, s.dpool.e[pid].len);
+                }
+                at = q;
+            }
+            texts[r] = (uint8_t *)bld_keep(b, o.p ? o.p : w5_alloc(1));
+            lens[r] = o.n;
+        }
+        if (nkept > 0) {
+            WJBuf raw = {0};
+            for (uint32_t p = 0; p < s.dpool.n; p++) {
+                if (remap[p] < 0) continue;
+                dp_put_uleb(&raw, s.dpool.e[p].len);
+                wjb_put(&raw, s.dpool.e[p].raw, s.dpool.e[p].len);
+            }
+            size_t zcap = ZSTD_compressBound(raw.n);
+            uint8_t *zbuf = (uint8_t *)w5_alloc(zcap);
+            size_t zn = ZSTD_compress(zbuf, zcap, raw.p, raw.n, 3);
+            int use_z = !ZSTD_isError(zn) && zn < raw.n;
+            WJBuf hdr = {0};
+            wjb_put(&hdr, "DPL5", 4);
+            uint8_t ver = 1, fl = use_z ? 1 : 0;
+            uint16_t res = 0;
+            uint32_t rlen = (uint32_t)raw.n;
+            wjb_put(&hdr, &ver, 1); wjb_put(&hdr, &fl, 1); wjb_put(&hdr, &res, 2);
+            wjb_put(&hdr, &rlen, 4); wjb_put(&hdr, &nkept, 4);
+            if (use_z) wjb_put(&hdr, zbuf, zn);
+            else wjb_put(&hdr, raw.p, raw.n);
+            free(zbuf); free(raw.p);
+            w5b_add_ext(b, i, "vcol.docpool", hdr.p, hdr.n);
+        }
+        free(remap);
+    }
+    /* Optional lossless YAML sidecar ("vcol.rawyaml" / RYM5) */
+    if (in->yaml && in->lossless_yaml) {
+        WJBuf raw = {0};
+        uint64_t r64 = rows;
+        wjb_put(&raw, &r64, 8);
+        wjb_put(&raw, in->ends, rows * 8);
+        uint64_t total_y = rows ? in->ends[rows - 1] : 0;
+        if (total_y) wjb_put(&raw, in->bytes, total_y);
+        size_t zcap = ZSTD_compressBound(raw.n);
+        uint8_t *zbuf = (uint8_t *)w5_alloc(zcap);
+        size_t zn = ZSTD_compress(zbuf, zcap, raw.p, raw.n, 3);
+        int use_z = !ZSTD_isError(zn) && zn < raw.n;
+        WJBuf hdr = {0};
+        wjb_put(&hdr, "RYM5", 4);
+        uint8_t ver = 1, fl = use_z ? 1 : 0;
+        uint16_t res = 0;
+        uint32_t rlen = (uint32_t)raw.n;
+        wjb_put(&hdr, &ver, 1); wjb_put(&hdr, &fl, 1); wjb_put(&hdr, &res, 2);
+        wjb_put(&hdr, &rlen, 4);
+        if (use_z) wjb_put(&hdr, zbuf, zn);
+        else wjb_put(&hdr, raw.p, raw.n);
+        free(zbuf); free(raw.p);
+        w5b_add_ext(b, i, "vcol.rawyaml", hdr.p, hdr.n);
     }
     uint64_t total = 0;
     for (uint64_t r = 0; r < rows; r++) total += lens[r];
@@ -23821,9 +24133,10 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
 
 /* ---------------------------------------------------------------- the table */
 
-W5B *w5b_build(const W5In *in, uint32_t n, const W5Opt *o, const uint8_t *seed, int collection, char *err, size_t errlen) {
+static inline W5B *w5b_build_ex(const W5In *in, uint32_t n, const W5Opt *o, const uint8_t *seed, int collection, uint32_t max_shred_cols, char *err, size_t errlen) {
     W5B *b = (W5B *)w5_zalloc(sizeof *b);
     b->opt = o; b->in = in; b->nin = n; b->err = err; b->errlen = errlen;
+    b->max_shred_cols = max_shred_cols;
     if (err && errlen) err[0] = 0;
     if (seed) { memcpy(b->seed, seed, 16); b->has_seed = 1; }
     wj_init(&b->doc);
@@ -23845,6 +24158,9 @@ W5B *w5b_build(const W5In *in, uint32_t n, const W5Opt *o, const uint8_t *seed, 
     b->content = docs ? (!collection ? 1 : n == 2 ? 2 : 3) : 0;
     return b;
 }
+W5B *w5b_build(const W5In *in, uint32_t n, const W5Opt *o, const uint8_t *seed, int collection, char *err, size_t errlen) {
+    return w5b_build_ex(in, n, o, seed, collection, 0, err, errlen);
+}
 W5Col *w5b_cols(W5B *b, uint32_t *n) { *n = b->ncols; return b->cols; }
 W5Space *w5b_spaces(W5B *b, uint32_t *n) { *n = b->nspaces; return b->spaces; }
 uint64_t w5b_rows(W5B *b) { return b->spaces[0].rows; }
@@ -23858,6 +24174,8 @@ uint32_t w5b_add_u8(W5B *b, const char *name, uint32_t nl, uint32_t dtype, uint8
 void w5b_free(W5B *b) {
     if (!b) return;
     w5b_keep_free(&b->bld_keep);
+    for (uint32_t k = 0; k < b->ndoc_exts; k++) free(b->doc_exts[k].data);
+    free(b->doc_exts);
     free(b->cols); free(b->spaces); free(b->number);
     wj_free(&b->doc);
     for (int k = 0; k < 64; k++) wj_free(&b->pool[k]);
@@ -24849,7 +25167,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
     int rc = -1;
-    W5B *b = w5b_build(in, n, &o, w->seed, w->collection, err, errlen);
+    W5B *b = w5b_build_ex(in, n, &o, w->seed, w->collection, w->max_shred_cols, err, errlen);
     uint8_t *tree = NULL, *recs = NULL;
     W5Enc *e = NULL;
     if (!b) goto out;
@@ -24870,8 +25188,8 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     uint32_t nhdi_bufs = 0;
     W5Ext *ext = NULL;
     uint32_t next_all = 0;
-    if (w->next || w->nhash_dir) {
-        ext = (W5Ext *)w5_zalloc((w->next + w->nhash_dir) * sizeof *ext);
+    if (w->next || w->nhash_dir || b->ndoc_exts) {
+        ext = (W5Ext *)w5_zalloc((w->next + w->nhash_dir + b->ndoc_exts) * sizeof *ext);
         for (uint32_t k = 0; k < w->next; k++) {
             if (w->ext[k].name_len == 12 && !memcmp(w->ext[k].name, "vcol.hashdir", 12) && w->nhash_dir) continue;
             W5Ext item = w->ext[k];
@@ -24880,6 +25198,10 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
                 item.column = (int32_t)w5b_number(b, (uint32_t)item.column);
             }
             ext[next_all++] = item;
+        }
+        for (uint32_t k = 0; k < b->ndoc_exts; k++) {
+            DocExt *de = &b->doc_exts[k];
+            ext[next_all++] = (W5Ext){(const uint8_t *)de->name, de->name_len, (int32_t)de->col, 0, 1, de->data, de->len};
         }
         if (w->nhash_dir) {
             uint8_t hseed[8];
@@ -26010,30 +26332,52 @@ static inline uint32_t paths_of(const W5R *r, uint32_t i, rd2_Path **out) {
     *out = p;
     return m;
 }
-typedef struct { uint32_t h[2]; int star; const uint8_t *rest; uint64_t rlen; } Hole;
+typedef struct { uint32_t h[2]; int kind; uint32_t *fields; uint32_t nfields; const uint8_t *rest; uint64_t rlen; } Hole;
 typedef struct { const uint8_t *head; uint64_t hlen; Hole *holes; uint32_t n; } rd2_Pieces;
-/* a skeleton taken apart: text before the first hole, and per hole (path numbers, is it a list, the text behind it) */
-static inline int pieces(const uint8_t *t, uint64_t n, uint32_t npaths, rd2_Pieces *o) {
+/* a skeleton taken apart: text before the first hole, and per hole (1=scalar, 2=scalar array, 3=DPL5 pool ref, 4=TableRef object array) */
+static inline int pieces(const uint8_t *t, uint64_t n, uint32_t npaths, uint32_t npool, rd2_Pieces *o) {
     memset(o, 0, sizeof *o);
     uint64_t k = 0;
-    while (k < n && t[k] != 1 && t[k] != 2) k++;
+    while (k < n && t[k] != 1 && t[k] != 2 && t[k] != 3 && t[k] != 4) k++;
     o->head = t; o->hlen = k;
     uint32_t cap = 0;
     while (k < n) {
-        int star = t[k] == 2;
-        k++;
-        Hole h = {{0, 0}, star, NULL, 0};
-        for (int j = 0; j < 1 + star; j++) {
+        int kind = t[k++];
+        Hole h = {{0, 0}, kind, NULL, 0, NULL, 0};
+        if (kind == 1 || kind == 2) {
+            int star = kind == 2;
+            for (int j = 0; j < 1 + star; j++) {
+                uint64_t v = 0, st = k;
+                while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
+                if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+                h.h[j] = (uint32_t)v;
+                if (j < star) { if (k >= n || t[k] != ',') { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; } k++; }
+            }
+        } else if (kind == 3) {
             uint64_t v = 0, st = k;
             while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
-            if (k == st || v >= npaths) { free(o->holes); return -1; }
-            h.h[j] = (uint32_t)v;
-            if (j < star) { if (k >= n || t[k] != ',') { free(o->holes); return -1; } k++; }
+            if (k == st || v >= npool) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+            h.h[0] = (uint32_t)v;
+        } else if (kind == 4) {
+            uint64_t v = 0, st = k;
+            while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
+            if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+            h.h[0] = (uint32_t)v;
+            uint32_t fcap = 0;
+            while (k < n && t[k] == ',') {
+                k++;
+                uint64_t fv = 0, fst = k;
+                while (k < n && t[k] >= '0' && t[k] <= '9' && k - fst < 10) fv = fv * 10 + (uint64_t)(t[k++] - '0');
+                if (k == fst || fv >= npaths) { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+                if (h.nfields == fcap) { fcap = fcap ? fcap * 2 : 8; h.fields = (uint32_t *)rd2_xrealloc(h.fields, fcap * 4); }
+                h.fields[h.nfields++] = (uint32_t)fv;
+            }
+            if (!h.nfields) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
         }
-        if (k >= n || t[k] != ';') { free(o->holes); return -1; }
+        if (k >= n || t[k] != ';') { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
         k++;
         uint64_t st = k;
-        while (k < n && t[k] != 1 && t[k] != 2) k++;
+        while (k < n && t[k] != 1 && t[k] != 2 && t[k] != 3 && t[k] != 4) k++;
         h.rest = t + st; h.rlen = k - st;
         if (o->n == cap) { cap = cap * 2 + 8; o->holes = (Hole *)rd2_xrealloc(o->holes, cap * sizeof *o->holes); }
         o->holes[o->n++] = h;
@@ -26073,12 +26417,55 @@ static inline int64_t feed_int(Feed *f) {
     return x;
 }
 
+static inline int dpl5_load(W5R *r, uint32_t col, char ***strs_out, uint32_t **lens_out, uint32_t *n_out, uint8_t **raw_keep) {
+    *strs_out = NULL; *lens_out = NULL; *n_out = 0; *raw_keep = NULL;
+    uint32_t ne = w5r_next(r);
+    for (uint32_t q = 0; q < ne; q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fl; uint64_t dl;
+        w5r_ext(r, q, &nm, &nl, &c, &cr, &fl, &dt, &dl);
+        if (c != (int64_t)col || nl != 12 || memcmp(nm, "vcol.docpool", 12)) continue;
+        if (dl < 16 || memcmp(dt, "DPL5", 4) || dt[4] != 1) return -1;
+        uint8_t flags = dt[5];
+        uint32_t rlen, cnt;
+        memcpy(&rlen, dt + 8, 4); memcpy(&cnt, dt + 12, 4);
+        uint8_t *raw = NULL;
+        if (flags & 1) {
+            raw = (uint8_t *)rd2_xmalloc(rlen + 1);
+            size_t got = ZSTD_decompress(raw, rlen, dt + 16, dl - 16);
+            if (ZSTD_isError(got) || got != rlen) { free(raw); return -1; }
+            *raw_keep = raw;
+        } else {
+            if (dl - 16 != rlen) return -1;
+            raw = (uint8_t *)(dt + 16);
+        }
+        char **strs = (char **)rd2_xcalloc((cnt + 1) * sizeof *strs);
+        uint32_t *lens = (uint32_t *)rd2_xcalloc((cnt + 1) * 4);
+        uint64_t at = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t sl = 0;
+            if (dp_get_uleb(raw, rlen, &at, &sl) || at + sl > rlen) { free(strs); free(lens); free(*raw_keep); *raw_keep = NULL; return -1; }
+            strs[i] = (char *)(raw + at);
+            lens[i] = sl;
+            at += sl;
+        }
+        if (at != rlen) { free(strs); free(lens); free(*raw_keep); *raw_keep = NULL; return -1; }
+        *strs_out = strs; *lens_out = lens; *n_out = cnt;
+        return 0;
+    }
+    return 0;
+}
+
 int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8_t *valid, W5Val *o, char *err, size_t errlen) {
     int s = w5r_kid(r, i, rd2_SKELETON);
     W5Val sk;
     if (w5r_col_values(r, (uint32_t)s, start, count, &sk, err, errlen)) return -1;
     rd2_Path *paths;
     uint32_t np = paths_of(r, i, &paths);
+    char **dpool_s = NULL; uint32_t *dpool_l = NULL, npool = 0; uint8_t *dpool_keep = NULL;
+    if (dpl5_load(r, i, &dpool_s, &dpool_l, &npool, &dpool_keep)) {
+        free(paths); w5v_free(&sk);
+        return rd2_fail(err, errlen, "bad document pool");
+    }
     Feed *feed = (Feed *)rd2_xcalloc((np + 1) * sizeof *feed);
     uint8_t *used = (uint8_t *)rd2_xcalloc(np + 1);
     uint64_t *took = (uint64_t *)rd2_xcalloc((np + 1) * 8);
@@ -26090,8 +26477,13 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
     for (uint64_t q = 0; q < count; q++) {
         if (valid && !valid[q]) continue;
         uint64_t a = q ? sk.ends[q - 1] : 0;
-        if (pieces(sk.bytes + a, sk.ends[q] - a, np, &pc[q])) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
-        for (uint32_t h = 0; h < pc[q].n; h++) { used[pc[q].holes[h].h[0]] = 1; if (pc[q].holes[h].star) used[pc[q].holes[h].h[1]] = 1; }
+        if (pieces(sk.bytes + a, sk.ends[q] - a, np, npool, &pc[q])) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+        for (uint32_t h = 0; h < pc[q].n; h++) {
+            const Hole *x = &pc[q].holes[h];
+            if (x->kind == 1) used[x->h[0]] = 1;
+            else if (x->kind == 2) { used[x->h[0]] = 1; used[x->h[1]] = 1; }
+            else if (x->kind == 4) { used[x->h[0]] = 1; for (uint32_t j = 0; j < x->nfields; j++) used[x->fields[j]] = 1; }
+        }
     }
     for (uint32_t k = 0; k < np; k++) if (used[k] && rd2_path_values(r, paths[k].col, start, count, &feed[k], err, errlen)) goto done;
     for (uint64_t q = 0; q < count; q++) {
@@ -26101,8 +26493,11 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
         wjb_put(&text, pc[q].head, pc[q].hlen);
         for (uint32_t h = 0; h < pc[q].n; h++) {
             const Hole *x = &pc[q].holes[h];
-            Feed *a = &feed[x->h[0]];
-            if (x->star) {
+            if (x->kind == 1) {
+                if (feed_text(&feed[x->h[0]], &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                took[x->h[0]]++;
+            } else if (x->kind == 2) {
+                Feed *a = &feed[x->h[0]];
                 int64_t n = feed_int(a);
                 Feed *b = &feed[x->h[1]];
                 if (n < 0 || (uint64_t)n > b->n[q]) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
@@ -26110,9 +26505,34 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
                 wjb_put(&text, "[", 1);
                 for (int64_t j = 0; j < n; j++) { if (j) wjb_put(&text, ",", 1); if (feed_text(b, &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; } }
                 wjb_put(&text, "]", 1);
-            } else {
-                if (feed_text(a, &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+            } else if (x->kind == 3) {
+                wjb_put(&text, dpool_s[x->h[0]], dpool_l[x->h[0]]);
+            } else if (x->kind == 4) {
+                Feed *a = &feed[x->h[0]];
+                int64_t n = feed_int(a);
+                if (n < 0) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
                 took[x->h[0]]++;
+                for (uint32_t f = 0; f < x->nfields; f++) {
+                    if ((uint64_t)n > feed[x->fields[f]].n[q]) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                    took[x->fields[f]] += (uint64_t)n;
+                }
+                wjb_put(&text, "[", 1);
+                for (int64_t r0 = 0; r0 < n; r0++) {
+                    if (r0) wjb_put(&text, ",", 1);
+                    wjb_put(&text, "{", 1);
+                    for (uint32_t f = 0; f < x->nfields; f++) {
+                        if (f) wjb_put(&text, ",", 1);
+                        const uint8_t *pp = paths[x->fields[f]].path;
+                        uint32_t pl = paths[x->fields[f]].plen;
+                        uint32_t ks = pl;
+                        while (ks > 0 && pp[ks - 1] != '.') ks--;
+                        wj_quote(pp + ks, pl - ks, 1, &text);
+                        wjb_put(&text, ":", 1);
+                        if (feed_text(&feed[x->fields[f]], &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                    }
+                    wjb_put(&text, "}", 1);
+                }
+                wjb_put(&text, "]", 1);
             }
             wjb_put(&text, x->rest, x->rlen);
         }
@@ -26128,8 +26548,9 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
     rc = 0;
 done:
     for (uint32_t k = 0; k < np; k++) { w5v_free(&feed[k].v); free(feed[k].n); }
-    for (uint64_t q = 0; q < count; q++) free(pc[q].holes);
+    for (uint64_t q = 0; q < count; q++) { for (uint32_t h = 0; h < pc[q].n; h++) free(pc[q].holes[h].fields); free(pc[q].holes); }
     free(feed); free(used); free(took); free(pc); free(paths); free(out.p); free(text.p); free(ends);
+    free(dpool_s); free(dpool_l); free(dpool_keep);
     wj_free(&d);
     w5v_free(&sk);
     return rc;
@@ -26906,6 +27327,148 @@ int w5r_field(W5R *r, uint32_t k, uint64_t row, const uint8_t *path, uint64_t pl
     int rc = wj_dump(&d, (uint64_t)x, 0, out);
     wj_free(&d);
     return rc ? rd2_fail(err, errlen, "a value JSON cannot hold") : 0;
+}
+
+int w5r_raw_yaml(W5R *r, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen) {
+    if (col >= w5r_ncols(r)) return rd2_fail(err, errlen, "no such column");
+    if (row >= w5r_rows(r)) return rd2_fail(err, errlen, "row out of range");
+    uint32_t scol = w5r_named(r, col);
+    uint32_t ne = w5r_next(r);
+    for (uint32_t q = 0; q < ne; q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fl; uint64_t dl;
+        w5r_ext(r, q, &nm, &nl, &c, &cr, &fl, &dt, &dl);
+        if (c != (int64_t)scol || nl != 12 || memcmp(nm, "vcol.rawyaml", 12)) continue;
+        if (dl < 12 || memcmp(dt, "RYM5", 4) || dt[4] != 1) return rd2_fail(err, errlen, "bad rawyaml sidecar");
+        uint8_t flags = dt[5];
+        uint32_t rlen;
+        memcpy(&rlen, dt + 8, 4);
+        uint8_t *raw = NULL, *keep = NULL;
+        if (flags & 1) {
+            keep = (uint8_t *)rd2_xmalloc(rlen + 1);
+            size_t got = ZSTD_decompress(keep, rlen, dt + 12, dl - 12);
+            if (ZSTD_isError(got) || got != rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
+            raw = keep;
+        } else {
+            if (dl - 12 != rlen) return rd2_fail(err, errlen, "corrupt rawyaml sidecar");
+            raw = (uint8_t *)(dt + 12);
+        }
+        uint64_t nr = 0;
+        if (rlen < 8) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
+        memcpy(&nr, raw, 8);
+        if (row >= nr || 8 + nr * 8 > rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
+        const uint64_t *ends = (const uint64_t *)(raw + 8);
+        uint64_t base = 8 + nr * 8;
+        uint64_t a = row ? ends[row - 1] : 0, b = ends[row];
+        if (b < a || base + b > rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
+        wjb_put(out, raw + base + a, b - a);
+        free(keep);
+        return 0;
+    }
+    return 1;
+}
+
+static inline int doc_match_val(const W5Val *v, uint64_t idx, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl) {
+    if (v->valid && !v->valid[idx]) return 0;
+    if (v->kind == W5V_BYTES) {
+        uint64_t a = idx ? v->ends[idx - 1] : 0, len = v->ends[idx] - a;
+        return bytes_cmp(low, ll, v->bytes + a, len) <= 0 && bytes_cmp(v->bytes + a, len, high, hl) <= 0;
+    }
+    if (v->kind == W5V_NUMBERS) {
+        if (v->k == 'f') {
+            double lo, hi;
+            if (!parse_double(low, ll, &lo) || !parse_double(high, hl, &hi)) return 0;
+            double x = v->w == 4 ? (double)*(const float *)(v->data + idx * 4) : *(const double *)(v->data + idx * 8);
+            return x >= lo && x <= hi;
+        }
+        __int128 lo, hi;
+        if (v->w == 1 && v->k == 'u' && v->dtype == 0x30) {
+            int xl = ll == 4 && !memcmp(low, "true", 4) ? 1 : ll == 5 && !memcmp(low, "false", 5) ? 0 : -1;
+            int xh = hl == 4 && !memcmp(high, "true", 4) ? 1 : hl == 5 && !memcmp(high, "false", 5) ? 0 : -1;
+            if (xl < 0 && !int_bound(low, ll, 1, &lo)) return 0; else if (xl >= 0) lo = xl;
+            if (xh < 0 && !int_bound(high, hl, 0, &hi)) return 0; else if (xh >= 0) hi = xh;
+        } else if (!int_bound(low, ll, 1, &lo) || !int_bound(high, hl, 0, &hi)) return 0;
+        __int128 x = v->k == 'i' ? (__int128)get_i(v->data + idx * v->w, v->w) : (__int128)rd2_get_u(v->data + idx * v->w, v->w);
+        return x >= lo && x <= hi;
+    }
+    return 0;
+}
+
+int w5r_doc_find(W5R *r, uint32_t col, const char *path, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    if (!path || col >= w5r_ncols(r)) return rd2_fail(err, errlen, "bad arguments");
+    uint32_t i = w5r_named(r, col), nc;
+    const V5Col *cs = w5r_cols(r, &nc);
+    uint32_t d = cs[i].dtype;
+    if (d != T_JSON && d != T_YAML) return rd2_fail(err, errlen, "not a document column");
+    uint64_t pl = strlen(path), nrows = w5r_rows(r);
+    uint64_t *got = NULL, ng = 0, cap = 0;
+    int matched_path = 0;
+    if (w5r_kid(r, i, rd2_SKELETON) >= 0) {
+        rd2_Path *ps = NULL;
+        uint32_t np = paths_of(r, i, &ps);
+        for (uint32_t k = 0; k < np; k++) {
+            if (ps[k].plen != pl || memcmp(ps[k].path, path, pl) || ps[k].letter == 'n') continue;
+            matched_path = 1;
+            int units = w5r_kid(r, ps[k].col, rd2_UNITS);
+            int ends = w5r_kid(r, ps[k].col, rd2_ENDS);
+            if (units >= 0 && ends >= 0) {
+                uint64_t nu = cs[units].rows;
+                W5Val uv = {0};
+                if (w5r_col_values(r, (uint32_t)units, 0, nu, &uv, err, errlen)) { free(ps); free(got); return -1; }
+                uint64_t *eb = (uint64_t *)rd2_xmalloc(nrows * 8 + 8);
+                uint8_t *raw_e = w5r_raw(r, (uint32_t)ends, &(uint64_t){0}, &nrows, 1, err, errlen);
+                if (!raw_e) { w5v_free(&uv); free(eb); free(ps); free(got); return -1; }
+                memcpy(eb, raw_e, nrows * 8);
+                free(raw_e);
+                for (uint64_t u = 0; u < nu; u++) {
+                    if (!doc_match_val(&uv, u, low, ll, high, hl)) continue;
+                    uint64_t lo = 0, hi = nrows;
+                    while (lo < hi) { uint64_t mid = (lo + hi) / 2; if (eb[mid] <= u) lo = mid + 1; else hi = mid; }
+                    if (lo < nrows) {
+                        if (ng == cap) { cap = cap * 2 + 64; got = (uint64_t *)rd2_xrealloc(got, cap * 8); }
+                        got[ng++] = lo;
+                    }
+                }
+                free(eb);
+                w5v_free(&uv);
+            } else {
+                W5Val cv = {0};
+                if (w5r_col_values(r, ps[k].col, 0, nrows, &cv, err, errlen)) { free(ps); free(got); return -1; }
+                for (uint64_t row = 0; row < nrows; row++) {
+                    if (!doc_match_val(&cv, row, low, ll, high, hl)) continue;
+                    if (ng == cap) { cap = cap * 2 + 64; got = (uint64_t *)rd2_xrealloc(got, cap * 8); }
+                    got[ng++] = row;
+                }
+                w5v_free(&cv);
+            }
+        }
+        free(ps);
+    }
+    if (!matched_path) {
+        /* Fallback scan for non-promoted / residual / mode-0 text documents */
+        for (uint64_t row = 0; row < nrows; row++) {
+            WJBuf fv = {0};
+            int fr = w5r_field(r, col, row, (const uint8_t *)path, pl, &fv, err, errlen);
+            if (fr < 0) { free(fv.p); free(got); return -1; }
+            if (fr == 0) {
+                const uint8_t *p = fv.p; uint64_t ln = fv.n;
+                if (ln >= 2 && p[0] == '"' && p[ln - 1] == '"') { p++; ln -= 2; }
+                if (bytes_cmp(low, ll, p, ln) <= 0 && bytes_cmp(p, ln, high, hl) <= 0) {
+                    if (ng == cap) { cap = cap * 2 + 64; got = (uint64_t *)rd2_xrealloc(got, cap * 8); }
+                    got[ng++] = row;
+                }
+            }
+            free(fv.p);
+        }
+    }
+    if (ng > 1) {
+        qsort(got, ng, 8, cmp64);
+        uint64_t m = 0;
+        for (uint64_t q = 0; q < ng; q++) if (!q || got[q] != got[m - 1]) got[m++] = got[q];
+        ng = m;
+    }
+    *rows = got; *n = ng;
+    return 0;
 }
 
 /* part 5 -> path columns of every document column (col, path) and the events */
@@ -27887,6 +28450,20 @@ int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint
     for (uint32_t k = 0; k < s->gn[grp]; k++)
         if (row < s->gfirst[grp][k] + w5r_rows(s->gf[grp][k])) return w5r_field(s->gf[grp][k], lcol, row - s->gfirst[grp][k], path, pl, out, err, errlen);
     return box_fail(err, errlen, "row out of range");
+}
+int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    box_Buf o = {0};
+    for (uint32_t k = 0; k < s->gn[grp]; k++) {
+        uint64_t *part = NULL, np = 0;
+        if (w5r_doc_find(s->gf[grp][k], lcol, path, low, ll, high, hl, &part, &np, err, errlen)) { free(o.p); return -1; }
+        for (uint64_t q = 0; q < np; q++) { uint64_t x = part[q] + s->gfirst[grp][k]; box_put(&o, &x, 8); }
+        free(part);
+    }
+    *rows = (uint64_t *)o.p; *n = o.n / 8;
+    return 0;
 }
 int w5set_verify(W5Many *s, char *err, size_t errlen) {
     for (uint32_t g = 0; g < s->ngroups; g++)
