@@ -6,7 +6,7 @@
  *   cross --fuzz FILE...     the same through v5_open_buf / v5c_open_buf, as the fuzz harness does
  * Exit status: 0 when both agree on every file, 1 otherwise; every disagreement is printed. Refusals that come from a size limit of the main reader only
  * (MAIN_LIMITS below) are counted apart and are not disagreements. Build: see the Makefile.
- * src/fuzz/fuzz.c includes this file (FUZZ_CROSS) with V5_CROSS_NO_MAIN. */
+ * src/tests/fuzz/fuzz.c includes this file (FUZZ_CROSS) with V5_CROSS_NO_MAIN. */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>

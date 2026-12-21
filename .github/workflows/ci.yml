@@ -3,23 +3,31 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read          # least privilege
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  build-and-test:
-    name: build & test (${{ matrix.os }})
+  c-library:
+    name: C library (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
-      # actions/checkout cannot fetch from this repository (it uses the SHA-256 git object format), so fetch by hand
+      # actions/checkout cannot fetch from this repository (SHA-256 git object format).
+      # .github/actions/checkout-sha256 documents the same steps; a local action is not
+      # on disk until this checkout finishes, so the first step stays inline.
       - name: checkout (SHA-256 repository)
         shell: bash
         working-directory: ${{ github.workspace }}
@@ -34,27 +42,50 @@ jobs:
           git log --oneline -1
       - name: install dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libzstd-dev zlib1g-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev pkg-config
       - name: install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install zstd openssl@3
-      - name: build and test (Linux)
+        run: brew install openssl@3
+      - name: build static zstd
+        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+      - name: build, check, install
+        run: |
+          export ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include"
+          export ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            OSSL_PREFIX="$(brew --prefix openssl@3)"
+            export ZSTD_CFLAGS="$ZSTD_CFLAGS -I$OSSL_PREFIX/include"
+            export ZSTD_LIBS="$ZSTD_LIBS -L$OSSL_PREFIX/lib"
+          fi
+          make -f vcol/Makefile all ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          make -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+      - name: installed library works (Linux)
         if: runner.os == 'Linux'
         run: |
-          make -f vcol/mkfile/Makefile all
-          make -f vcol/mkfile/Makefile check
-          make -f vcol/mkfile/Makefile install PREFIX="${{ runner.temp }}/vcol-inst"
-      - name: build and test (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          ZSTD_PREFIX="$(brew --prefix zstd)"
-          OSSL_PREFIX="$(brew --prefix openssl@3)"
-          make -f vcol/mkfile/Makefile all ZSTD_CFLAGS="-I$ZSTD_PREFIX/include -I$OSSL_PREFIX/include" ZSTD_LIBS="-L$ZSTD_PREFIX/lib -L$OSSL_PREFIX/lib -lzstd"
-          make -f vcol/mkfile/Makefile check ZSTD_CFLAGS="-I$ZSTD_PREFIX/include -I$OSSL_PREFIX/include" ZSTD_LIBS="-L$ZSTD_PREFIX/lib -L$OSSL_PREFIX/lib -lzstd"
-          make -f vcol/mkfile/Makefile install PREFIX="${{ runner.temp }}/vcol-inst"
+          PREFIX="${{ runner.temp }}/vcol-inst"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          pkg-config --cflags --libs vcol
+          # examples/head.c still uses the pre-v5 vcol_open_path API; compile a current snippet instead
+          cat > /tmp/vcol-install-check.c <<'EOF'
+          #include <stdio.h>
+          #include <vcol.h>
+          int main(void) {
+              char err[256] = "";
+              W5Many *s = w5set_open(".dmp/conformance/numeric.vcol", 2, err, sizeof err);
+              if (!s) { fprintf(stderr, "%s\n", err); return 1; }
+              printf("%llu rows, %u cols\n", (unsigned long long)w5set_rows(s), w5set_ncols(s));
+              w5set_close(s);
+              return 0;
+          }
+          EOF
+          cc -std=gnu11 /tmp/vcol-install-check.c $(pkg-config --cflags --libs vcol) -Wl,-rpath,"$PREFIX/lib" -o /tmp/vcol-install-check
+          LD_LIBRARY_PATH="$PREFIX/lib" /tmp/vcol-install-check
 
   sanitizers-and-fuzz:
+    name: sanitizers and fuzz
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: checkout (SHA-256 repository)
         shell: bash
@@ -68,15 +99,169 @@ jobs:
           git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
           git checkout -q FETCH_HEAD
           git log --oneline -1
-      - run: sudo apt-get update && sudo apt-get install -y clang libzstd-dev zlib1g-dev libssl-dev
+      - run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev libssl-dev
+      - name: build static zstd
+        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
       - name: ASan + UBSan (tests and cross-check)
-        run: make -f vcol/mkfile/Makefile asan
+        run: |
+          make -f vcol/Makefile asan \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+      - name: replay harnesses
+        run: |
+          make -f vcol/Makefile replay \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          ./.dmp/build/replay_read .dmp/conformance/*.vcol
+          ./.dmp/build/replay_cross .dmp/conformance/*.vcol
       - name: libFuzzer smoke runs (30 s each)
         run: |
-          make -f vcol/mkfile/Makefile fuzz
-          mkdir -p build/corpus_read build/corpus_cross build/corpus_patch
-          cp conformance/*.vcol build/corpus_read/
-          cp conformance/*.vcol build/corpus_cross/
-          ./build/fuzz_read -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_read
-          ./build/fuzz_cross -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_cross
-          ./build/fuzz_patch -max_total_time=30 -rss_limit_mb=2048 -timeout=30 build/corpus_patch
+          make -f vcol/Makefile fuzz \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          mkdir -p .dmp/build/corpus_read .dmp/build/corpus_cross .dmp/build/corpus_patch
+          cp .dmp/conformance/*.vcol .dmp/build/corpus_read/
+          cp .dmp/conformance/*.vcol .dmp/build/corpus_cross/
+          ./.dmp/build/fuzz_read -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_read
+          ./.dmp/build/fuzz_cross -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_cross
+          ./.dmp/build/fuzz_patch -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_patch
+
+  python:
+    name: python (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python: "3.12"
+          - os: ubuntu-24.04-arm
+            python: "3.12"
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: install C libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev
+      - name: install C libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install openssl@3
+      - name: build static zstd
+        run: |
+          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          echo "VCOL_STATIC_ZSTD=1" >> "$GITHUB_ENV"
+          echo "VCOL_ZSTD_PREFIX=$RUNNER_TEMP/zstd-static" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "VCOL_OPENSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          fi
+      - name: install the package and run smoke
+        shell: bash
+        run: |
+          python -m pip install -U pip
+          test -f vcol/src/py/setup.py
+          python -m pip install .
+          python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
+          python vcol/src/tests/smoke.py
+      - name: optional numpy / pandas / pyarrow adapters
+        shell: bash
+        run: |
+          python -m pip install ".[numpy,pandas,arrow]"
+          python vcol/src/tests/smoke.py
+      - name: optional duckdb adapter
+        shell: bash
+        run: |
+          python -m pip install ".[duckdb]"
+          python vcol/src/tests/smoke.py
+
+  python-wheel:
+    name: wheel install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev
+      - name: build a wheel with static zstd and install it in a clean venv
+        run: |
+          python -m pip install -U pip build
+          test -f vcol/src/py/setup.py
+          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" python -m build --wheel --outdir dist
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          /tmp/wheel-venv/bin/python -c "import vcol, vcol._vcol; print(vcol.__version__)"
+          SO=$(/tmp/wheel-venv/bin/python -c "import vcol._vcol as m; print(m.__file__)")
+          if readelf -d "$SO" | grep -q 'libzstd'; then echo "wheel still NEEDED libzstd"; readelf -d "$SO"; exit 1; fi
+          cd /tmp && VCOL_ZSTD_LIBRARY=/nonexistent /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/vcol/src/tests/smoke.py"
+
+  conformance:
+    name: conformance vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev python3 python3-pip python3-venv
+      - name: build static zstd
+        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+      - name: regenerated vectors match the committed ones semantically
+        run: |
+          # make vectors rewrites .dmp/conformance/; generate into a temp dir instead.
+          # Compare dumps, not bytes: zstd frame output depends on the runner's libzstd.
+          make -f vcol/Makefile all \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          make -f vcol/Makefile "$GITHUB_WORKSPACE/.dmp/build/make_vectors" \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          mkdir -p .dmp/build/vectors
+          ./.dmp/build/make_vectors .dmp/build/vectors
+          python3 -m venv /tmp/conf-venv
+          /tmp/conf-venv/bin/pip install -U pip
+          VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" /tmp/conf-venv/bin/pip install .
+          for f in .dmp/conformance/*.vcol; do
+            b=$(basename "$f")
+            /tmp/conf-venv/bin/python -c 'import sys; from vcol import VColio; VColio(sys.argv[1]).dump(sys.argv[2], format="jsonl")' "$f" /tmp/committed.jsonl
+            /tmp/conf-venv/bin/python -c 'import sys; from vcol import VColio; VColio(sys.argv[1]).dump(sys.argv[2], format="jsonl")' ".dmp/build/vectors/$b" /tmp/regen.jsonl
+            diff -u /tmp/committed.jsonl /tmp/regen.jsonl
+          done

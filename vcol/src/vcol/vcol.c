@@ -11240,7 +11240,7 @@ int64_t v5_text_sort(const uint8_t *s, const uint64_t *ends, uint32_t *number, u
 #define SUMS_OFF 0
 #endif
 
-enum { FOOT = 72, FIXED = 208, MAX_STEPS = 255 };
+enum { FOOT = 72, FIXED = 216, MAX_STEPS = 255 };
 enum { KEEP = 63, KEEP_BYTES = 1 << 17, KEEP_ALL = 7 << 17, STRAIGHT = 1 << 15 };
 #define MAX_HEAD (64u << 20)
 #define MAX_META (1u << 30)
@@ -12383,18 +12383,18 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     if (!f->head || !f->master || !f->dctx) FAIL("out of memory");
     if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("cannot read the file");
     const uint8_t *h = f->head, *m = f->master;
-    if (memcmp(h, "VCL9\0\x50\0\0", 8) || r64(h + 8) != len || r64(h + 16) != hlen) FAIL("bad header");
+    if (!vcol_hdr_version_ok(h) || r64(h + 16) != len || r64(h + 24) != hlen) FAIL("bad header");
     if (!SUMS_OFF) {
-        v9_sha256(h + 56, hlen - 56, dg); if (memcmp(dg, h + 24, 32)) FAIL("header digest mismatch");
-        v9_sha256(m, mlen, dg); if (memcmp(dg, h + 176, 32) || crc_of(0, m, mlen) != v5f_r32(ft + 56)) FAIL("master digest mismatch");
-        v9_sha256(h + hlen, dstart - hlen, dg); if (memcmp(dg, h + 144, 32)) FAIL("metadata digest mismatch");
+        v9_sha256(h + 64, hlen - 64, dg); if (memcmp(dg, h + 32, 32)) FAIL("header digest mismatch");
+        v9_sha256(m, mlen, dg); if (memcmp(dg, h + 184, 32) || crc_of(0, m, mlen) != v5f_r32(ft + 56)) FAIL("master digest mismatch");
+        v9_sha256(h + hlen, dstart - hlen, dg); if (memcmp(dg, h + 152, 32)) FAIL("metadata digest mismatch");
     }
-    uint64_t nc = r64(h + 56);
-    f->rows = r64(h + 64); f->content = h[74];
-    unsigned magic = h[72], iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6), pw = 1u << (h[73] & 3), e = iw + nw + dw;
-    uint64_t cb = v5f_r32(h + 76), pb = v5f_r32(h + 80), np = v5f_r32(h + 84);
-    if (!nc || nc > (1u << 20) || (magic & 3) != 2 || h[73] >> 2 || h[74] > 3 || h[75] < 1 || h[75] > 9 || h[89] != 0x5C || h[88] || !zero(h + 125, 3) ||
-        r64(h + 128) != hlen || r64(h + 136) != dstart - hlen || cb != nc * e + 8 || np > nc * 65536 || cb > hlen - FIXED || nc > hlen - FIXED - cb || pb < 8 || pb > hlen - FIXED - cb - nc) FAIL("bad header");
+    uint64_t nc = r64(h + 64);
+    f->rows = r64(h + 72); f->content = h[82];
+    unsigned magic = h[80], iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6), pw = 1u << (h[81] & 3), e = iw + nw + dw;
+    uint64_t cb = v5f_r32(h + 84), pb = v5f_r32(h + 88), np = v5f_r32(h + 92);
+    if (!nc || nc > (1u << 20) || (magic & 3) != 2 || h[81] >> 2 || h[82] > 3 || h[83] < 1 || h[83] > 9 || h[97] != 0x5C || h[96] || !zero(h + 133, 3) ||
+        r64(h + 136) != hlen || r64(h + 144) != dstart - hlen || cb != nc * e + 8 || np > nc * 65536 || cb > hlen - FIXED || nc > hlen - FIXED - cb || pb < 8 || pb > hlen - FIXED - cb - nc) FAIL("bad header");
     const uint8_t *ct = h + FIXED, *stg = ct + cb, *pt = stg + nc, *pend = pt + pb;
     if (memcmp(ct, "CTB5", 4) || memcmp(ct + cb - 4, "ctb5", 4) || memcmp(pt, "PTB5", 4) || memcmp(pend - 4, "ptb5", 4)) FAIL("bad table markers");
     if (hlen != up((uint64_t)(pend - h), 8) || !zero(pend, (uint64_t)(h + hlen - pend))) FAIL("bad header length");
@@ -12446,7 +12446,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         for (unsigned k = 0; k < c->rank; k++) { uint64_t d = v5f_r32(c->extra + 4 * k); if (w && d && d > (1ull << 40) / w) FAIL("a row is too large"); w *= d; }
         c->width = w;
     }
-    if (nm != ne || any != h[124]) FAIL("bad names or stage flags");
+    if (nm != ne || any != h[132]) FAIL("bad names or stage flags");
     if (part[4]) {
         if (plen[4] != 8) FAIL("bad row metadata");
         f->cluster = v5f_r32(part[4]); f->order = v5f_r32(part[4] + 4);
@@ -12505,7 +12505,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         at += q->len; nprogs += q->nprog;
         if (refs > (1u << 26) || nprogs > (1u << 22)) FAIL("too many partitions");
     }
-    if (p != stop || (np ? most : 1) != h[75]) FAIL("bad partition table");
+    if (p != stop || (np ? most : 1) != h[83]) FAIL("bad partition table");
     for (uint32_t i = 0; i < nmod; i++) {
         const uint8_t *x = m + 32 + 80 * np + 64ull * i; v5f_Model *q = &f->models[i];
         q->off = r64(x); q->stored = r64(x + 8); q->raw = r64(x + 16); q->kind = x[24]; q->packing = x[25]; q->sha = x + 32;
@@ -20856,7 +20856,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         else { num(&ptab, p->ncols, IW); for (uint32_t k = 0; k < p->ncols; k++) num(&ptab, p->cols[k], IW); }
     }
     w5buf_put(&ptab, "ptb5", 4);
-    uint64_t hlen = up8(208 + ctab.n + nc + ptab.n);
+    uint64_t hlen = up8(216 + ctab.n + nc + ptab.n);
 
     /* ---- metadata */
     W5Buf names = {0}, rowsof = {0}, extra = {0}, sp = {0};
@@ -21038,9 +21038,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     w5buf_put(&body, ctab.p, ctab.n);
     w5buf_put(&body, stages.p, stages.n);
     w5buf_put(&body, ptab.p, ptab.n);
-    { static const uint8_t z[64]; while (body.n < hlen - 56) w5buf_put(&body, z, hlen - 56 - body.n > 64 ? 64 : hlen - 56 - body.n); }
+    { static const uint8_t z[64]; while (body.n < hlen - 64) w5buf_put(&body, z, hlen - 64 - body.n > 64 ? 64 : hlen - 64 - body.n); }
     W5Buf hd = {0};
-    w5buf_put(&hd, "VCL9\x00\x50\x00\x00", 8);
+    w5buf_put(&hd, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
     num(&hd, total, 8); num(&hd, hlen, 8);
     v9_sha256(body.p, body.n, h); w5buf_put(&hd, h, 32);
     w5buf_put(&hd, body.p, body.n);

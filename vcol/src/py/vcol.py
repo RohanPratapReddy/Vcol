@@ -139,14 +139,29 @@ class VColio:
     def raw_yaml(self, col, row):
         return self._ensure_open().raw_yaml(col, row)
 
-    def row_of(self, col, key):
-        return self._ensure_open().row_of(col, key)
+    def row_of(self, col, key, as_int=False):
+        return self._ensure_open().row_of(col, key, as_int)
 
     def history(self):
         return self._ensure_open().history()
 
+    def inspect(self, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.inspect(self._require_path(), prof)
+
+    def dump(self, out_path, columns=None, where=None, format="csv", limit=-1, row_id=False, escape=False):
+        return _vcol.dump(self._require_path(), out_path, columns, where, format, limit, row_id, escape)
+
+    def advise(self):
+        return _vcol.advise(self._require_path())
+
+    def verify_file(self):
+        return _vcol.verify_file(self._require_path())
+
     def verify(self):
-        return self._ensure_open().verify()
+        self.close()
+        _vcol.verify_file(self._require_path())
+        return True
 
     # ---- creator / writer / save / load
     @classmethod
@@ -175,6 +190,24 @@ class VColio:
         prof = self._profile if profile is None else profile
         return _vcol.load(self._require_path(), cols, start, count, threads, prof)
 
+    def read_vcol(self, columns=None, lookup=None, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.read_vcol(self._require_path(), columns, lookup, prof)
+
+    def to_duckdb(self, connection=None, lookup=None, columns=None):
+        duckdb = _imp_duckdb()
+        con = connection if connection is not None else duckdb.connect()
+        data = self.read_vcol(columns=columns, lookup=lookup)
+        _register_vcol_data(con, "vcol", data)
+        return con.sql("SELECT * FROM vcol")
+
+    def query(self, sql, lookup=None, connection=None, columns=None):
+        duckdb = _imp_duckdb()
+        con = connection if connection is not None else duckdb.connect()
+        data = self.read_vcol(columns=columns, lookup=lookup)
+        _register_vcol_data(con, "vcol", data)
+        return con.sql(sql)
+
     @staticmethod
     def load_file(path, cols=None, start=0, count=None, threads=0, profile=2):
         return _vcol.load(path, cols, start, count, threads, profile)
@@ -184,13 +217,25 @@ class VColio:
         self.close()
         return _vcol.append(self._require_path(), columns, options or None)
 
+    def append_file(self, src, from_fmt=None, **options):
+        self.close()
+        return _vcol.append_file(self._require_path(), src, from_fmt, options or None)
+
     def append_columns(self, columns, **options):
         self.close()
         return _vcol.append_columns(self._require_path(), columns, options or None)
 
+    def append_columns_file(self, src, from_fmt=None, **options):
+        self.close()
+        return _vcol.append_columns_file(self._require_path(), src, from_fmt, options or None)
+
     def update(self, start, columns, **options):
         self.close()
         _vcol.update(self._require_path(), start, columns, options or None)
+
+    def update_file(self, start, src, from_fmt=None, **options):
+        self.close()
+        _vcol.update_file(self._require_path(), start, src, from_fmt, options or None)
 
     def delete(self, start, count, **options):
         self.close()
@@ -323,6 +368,10 @@ class VColio:
         return _vcol.dt_to_epoch(dt, unit)
 
     @staticmethod
+    def configure(limit_mb=None, untrusted=False, no_mmap=None):
+        _vcol.configure(limit_mb, untrusted, no_mmap)
+
+    @staticmethod
     def set_no_mmap(flag):
         _vcol.set_no_mmap(flag)
 
@@ -410,6 +459,91 @@ def _imp_numpy():
 def _imp_torch():
     import torch
     return torch
+
+
+def _imp_duckdb():
+    import duckdb
+    return duckdb
+
+
+def _sql_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _duckdb_sql_type(values):
+    kind = None
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            this = "BOOLEAN"
+        elif isinstance(value, int):
+            this = "BIGINT"
+        elif isinstance(value, float):
+            this = "DOUBLE"
+        elif isinstance(value, (bytes, bytearray)):
+            this = "BLOB"
+        else:
+            this = "VARCHAR"
+        if kind is None:
+            kind = this
+        elif kind != this:
+            return "VARCHAR"
+    return kind or "VARCHAR"
+
+
+def _duckdb_source(data):
+    try:
+        import pyarrow as pa
+        return pa.table(data)
+    except Exception:
+        pass
+    try:
+        import pandas as pd
+        return pd.DataFrame(data)
+    except Exception:
+        pass
+    try:
+        import numpy as np
+        arrays = {}
+        for key, values in data.items():
+            arrays[key] = np.array(values, dtype=object)
+        return arrays
+    except Exception:
+        return data
+
+
+def _register_vcol_data(con, name, data):
+    source = _duckdb_source(data)
+    try:
+        con.register(name, source)
+        return
+    except Exception:
+        pass
+    cols = list(data)
+    table = _sql_ident(name)
+    if not cols:
+        con.execute("CREATE OR REPLACE TABLE %s (dummy INTEGER)" % table)
+        return
+    defs = ", ".join("%s %s" % (_sql_ident(c), _duckdb_sql_type(data[c])) for c in cols)
+    con.execute("CREATE OR REPLACE TABLE %s (%s)" % (table, defs))
+    n = len(data[cols[0]])
+    if not n:
+        return
+    batch = []
+    placeholders = "(" + ",".join(["?"] * len(cols)) + ")"
+    insert = "INSERT INTO %s VALUES %s" % (table, placeholders)
+    for i in range(n):
+        batch.append([data[c][i] for c in cols])
+        if len(batch) >= 1000:
+            con.executemany(insert, batch)
+            batch = []
+    if batch:
+        con.executemany(insert, batch)
+
+
+def read_vcol(path, columns=None, lookup=None, profile=2):
+    return _vcol.read_vcol(path, columns, lookup, profile)
 
 
 def patch_pandas():
@@ -518,22 +652,149 @@ def patch_torch():
     return True
 
 
+def _vcol_view_name(path):
+    import hashlib
+    digest = hashlib.sha1(os_path_abspath(path).encode("utf-8")).hexdigest()[:16]
+    return "_vcol_" + digest
+
+
+def os_path_abspath(path):
+    import os
+    return os.path.abspath(path)
+
+
+def _register_vcol_query(con, query):
+    import re
+    if not isinstance(query, str):
+        return query
+    pattern = re.compile(
+        r"""read_vcol\s*\(\s*(['"])(.+?)\1\s*\)|(['"])([^'"]+\.vcol)\3""",
+        re.IGNORECASE,
+    )
+
+    def repl(match):
+        path = match.group(2) or match.group(4)
+        name = _vcol_view_name(path)
+        _register_vcol_data(con, name, read_vcol(path))
+        return name
+
+    return pattern.sub(repl, query)
+
+
+class _VcolDuckConnection:
+    """Proxy around a DuckDB connection: sql/execute accept .vcol paths."""
+
+    def __init__(self, con):
+        object.__setattr__(self, "_con", con)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+    def execute(self, query, *args, **kwargs):
+        return self._con.execute(_register_vcol_query(self._con, query), *args, **kwargs)
+
+    def sql(self, query, *args, **kwargs):
+        return self._con.sql(_register_vcol_query(self._con, query), *args, **kwargs)
+
+    def read_vcol(self, path, lookup=None, columns=None):
+        name = _vcol_view_name(path)
+        _register_vcol_data(self._con, name, read_vcol(path, columns=columns, lookup=lookup))
+        return self._con.sql("SELECT * FROM " + name)
+
+
+def _wrap_duckdb_connection(con):
+    if isinstance(con, _VcolDuckConnection):
+        return con
+    return _VcolDuckConnection(con)
+
+
+def patch_duckdb():
+    """Let the duckdb package read .vcol files via read_vcol and SQL paths."""
+    try:
+        duckdb = _imp_duckdb()
+    except ImportError:
+        return False
+    if getattr(duckdb, "_vcol_patched", False):
+        return True
+
+    orig_connect = duckdb.connect
+    orig_sql = getattr(duckdb, "sql", None)
+    orig_execute = getattr(duckdb, "execute", None)
+
+    def connect(*args, **kwargs):
+        return _wrap_duckdb_connection(orig_connect(*args, **kwargs))
+
+    def read_vcol_mod(path, lookup=None, columns=None):
+        con = connect()
+        return con.read_vcol(path, lookup=lookup, columns=columns)
+
+    def sql(query, *args, **kwargs):
+        con = connect()
+        return con.sql(query, *args, **kwargs)
+
+    def execute(query, *args, **kwargs):
+        con = connect()
+        return con.execute(query, *args, **kwargs)
+
+    duckdb.connect = connect
+    duckdb.read_vcol = read_vcol_mod
+    if orig_sql is not None:
+        duckdb.sql = sql
+    if orig_execute is not None:
+        duckdb.execute = execute
+    duckdb._vcol_patched = True
+    return True
+
+
 def patch_all():
-    """Apply pandas, numpy, and pytorch overrides where installed."""
+    """Apply pandas, numpy, pytorch, and duckdb overrides where installed."""
     return {
         "pandas": patch_pandas(),
         "numpy": patch_numpy(),
         "torch": patch_torch(),
+        "duckdb": patch_duckdb(),
     }
+
+
+def inspect(path, profile=2):
+    return _vcol.inspect(path, profile)
+
+
+def dump(path, out_path, columns=None, where=None, format="csv", limit=-1, row_id=False, escape=False):
+    return _vcol.dump(path, out_path, columns, where, format, limit, row_id, escape)
+
+
+def advise(path):
+    return _vcol.advise(path)
+
+
+def verify_file(path):
+    return _vcol.verify_file(path)
+
+
+def configure(limit_mb=None, untrusted=False, no_mmap=None):
+    _vcol.configure(limit_mb, untrusted, no_mmap)
+
+
+def untrusted():
+    configure(untrusted=True)
 
 
 __all__ = [
     "VColio",
     "VcolError",
     "Table",
+    "inspect",
+    "dump",
+    "advise",
+    "verify_file",
+    "configure",
+    "untrusted",
+    "read_vcol",
     "patch_pandas",
     "patch_numpy",
     "patch_torch",
+    "patch_duckdb",
     "patch_all",
     "W5I_NUMBERS", "W5I_DATETIME", "W5I_TEXT", "W5I_CHAR", "W5I_DECIMAL",
     "W5I_LABELS", "W5I_DOCS", "W5I_TABLE", "W5I_ARRAY", "W5I_FILES",

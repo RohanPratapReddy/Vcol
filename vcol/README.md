@@ -1,6 +1,6 @@
 # vcol (VCL9)
 
-A columnar file format for tables: small files, fast column reads and equality lookups, and files that are rejected, not trusted, when they are malformed (see [docs/SECURITY.md](docs/SECURITY.md) for what that does and does not mean). Every block,
+A columnar file format for tables: small files, fast column reads and equality lookups, and files that are rejected, not trusted, when they are malformed (see [.dmp/docs/SECURITY.md](../.dmp/docs/SECURITY.md) for what that does and does not mean). Every block,
 the header, the footer and the table of contents carry a checksum; a reader rejects a damaged or malicious file instead of guessing.
 The byte layout is in [SPEC.md](SPEC.md).
 
@@ -32,7 +32,7 @@ Containers, new columns and repair: `vcol.append_chunk(path, rows)` adds rows af
 
 Columns that are almost all one value (0, 1, -1, NaN, NaT, +/-Inf) are stored sparse (SPEC section 16): only the exceptions are kept, and an equality lookup scans only those. The writer picks this by itself. `write_table(..., merge=[["country", "city"]])` adds a hidden key column so that an AND of equalities on those columns is one equality (SPEC section 17). Components can be text, bool, integer, datetime, decimal or float columns (floats only when every value is an exact decimal of at most 9 places), with or without nulls (`None` in the condition matches the null). Datasets rewrite all of these but float groups; a single file answers float groups too. `vcol inspect` shows both, and the special values in use.
 
-Why vcol and when not to use it: [docs/WHY_VCOL.md](docs/WHY_VCOL.md) (including where it loses to Parquet and Arrow).
+Why vcol and when not to use it: [.dmp/docs/WHY_VCOL.md](../.dmp/docs/WHY_VCOL.md) (including where it loses to Parquet and Arrow).
 
 Range conditions: `t.fetch({"age": vcol.Range(lo=30, hi=39), "city": "lima"})`, also in `vcol.read(..., where=...)` and `Reader.rows`; `lo_open` / `hi_open` exclude a bound; numbers, dates, scaled decimals, bools and text (bytewise order) are supported.
 

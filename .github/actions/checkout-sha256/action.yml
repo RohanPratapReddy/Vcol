@@ -1,0 +1,21 @@
+name: checkout SHA-256 repository
+description: >
+  Fetch this repository by hand. actions/checkout cannot clone it because the
+  git object format is SHA-256. Workflows still inline the same steps for the
+  first checkout: a local composite action is not on disk until the tree exists.
+
+runs:
+  using: composite
+  steps:
+    - name: checkout (SHA-256 repository)
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        COMMIT: ${{ github.sha }}
+      run: |
+        git init --object-format=sha256 -q .
+        git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+        git checkout -q FETCH_HEAD
+        git log --oneline -1

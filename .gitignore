@@ -244,4 +244,4 @@ vcol/tests/filter_check
 vcol/tests/filter_check_asan
 
 # Root C build directory
-/build/
+/.dmp/build/

@@ -1,0 +1,4 @@
+include README.md LICENSE requirements.txt pyproject.toml setup.py
+include vcol/src/py/setup.py
+recursive-include vcol/src *.c *.h *.py
+recursive-include vcol/src/tests *.py

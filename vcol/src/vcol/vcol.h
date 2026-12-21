@@ -6,6 +6,19 @@
 #include <pthread.h>
 #include <stdio.h>
 
+/* File header version: 16 ASCII bytes vDDDD.DDDD.DDDDD. This release writes v0000.0000.00000.
+ * Readers accept any digit in the D slots; 'v' and the two dots stay fixed. */
+#define VCOL_HDR_VERSION "v0000.0000.00000"
+#define VCOL_HDR_VERSION_LEN 16
+static inline int vcol_hdr_version_ok(const uint8_t *p) {
+    if (p[0] != (uint8_t)'v' || p[5] != (uint8_t)'.' || p[10] != (uint8_t)'.') return 0;
+    for (int i = 1; i < VCOL_HDR_VERSION_LEN; i++) {
+        if (i == 5 || i == 10) continue;
+        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
+    }
+    return 1;
+}
+
 /* v9os.h: the operating-system layer of the C sources (readers, engine, writer, libvcol, the Python module).
  * On POSIX systems the system headers are used as they are and the v9_* helpers are thin inlines. On Windows (MinGW-w64, 64-bit) the helpers are built from the
  * Win32 API and no pthreads DLL is needed: threads, mutexes, condition variables, read/write locks and once-init come from here (pthread_* names, the subset

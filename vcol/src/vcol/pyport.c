@@ -5,6 +5,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <zlib.h>
 #include "vcol.h"
 
@@ -972,19 +974,32 @@ static PyObject *table_raw_yaml(PyVcolTable *self, PyObject *args) {
     return res;
 }
 
-static PyObject *table_row_of(PyVcolTable *self, PyObject *args) {
+static PyObject *table_row_of(PyVcolTable *self, PyObject *args, PyObject *kw) {
     if (ensure_open(self)) return NULL;
+    static char *kwlist[] = {"col", "key", "as_int", NULL};
     PyObject *col_obj = NULL, *key_obj = NULL;
-    if (!PyArg_ParseTuple(args, "OO", &col_obj, &key_obj)) return NULL;
+    int as_int = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|p", kwlist, &col_obj, &key_obj, &as_int)) return NULL;
     uint32_t col = 0;
     if (resolve_col(self->set, col_obj, &col)) return NULL;
-    int is_int = PyLong_Check(key_obj) && !PyBool_Check(key_obj);
+    int is_int = as_int || (PyLong_Check(key_obj) && !PyBool_Check(key_obj));
     int64_t ikey = 0;
     const char *ks = NULL;
     Py_ssize_t kl = 0;
     if (is_int) {
-        ikey = (int64_t)PyLong_AsLongLong(key_obj);
-        if (PyErr_Occurred()) return NULL;
+        if (PyLong_Check(key_obj) && !PyBool_Check(key_obj)) {
+            ikey = (int64_t)PyLong_AsLongLong(key_obj);
+            if (PyErr_Occurred()) return NULL;
+        } else {
+            ks = PyUnicode_AsUTF8AndSize(key_obj, &kl);
+            if (!ks) return NULL;
+            char *end = NULL;
+            ikey = (int64_t)strtoll(ks, &end, 10);
+            if (!end || end == ks || *end) {
+                PyErr_SetString(PyExc_ValueError, "as_int key must be an integer");
+                return NULL;
+            }
+        }
     } else {
         ks = PyUnicode_AsUTF8AndSize(key_obj, &kl);
         if (!ks) return NULL;
@@ -1097,7 +1112,7 @@ static PyMethodDef PyVcolTable_methods[] = {
     {"field", (PyCFunction)table_field, METH_VARARGS | METH_KEYWORDS, "Extract one JSON field by dotted path for a row."},
     {"fields", (PyCFunction)table_fields, METH_VARARGS, "Return JSON object describing paths and types of a document column."},
     {"raw_yaml", (PyCFunction)table_raw_yaml, METH_VARARGS, "Retrieve verbatim YAML bytes from vcol.rawyaml sidecar."},
-    {"row_of", (PyCFunction)table_row_of, METH_VARARGS, "Lookup row index of a key in a hashed document column."},
+    {"row_of", (PyCFunction)table_row_of, METH_VARARGS | METH_KEYWORDS, "Lookup row index of a key in a hashed document column."},
     {"history", (PyCFunction)table_history, METH_NOARGS, "Return JSON schema history."},
     {"verify", (PyCFunction)table_verify, METH_NOARGS, "Verify every hash, chunk, and column."},
     {"to_csv", (PyCFunction)table_to_csv, METH_VARARGS | METH_KEYWORDS, "Export table to CSV."},
@@ -2420,6 +2435,9 @@ static const char *detect_fmt_ext(const char *path) {
     return NULL;
 }
 
+static PyObject *py_from_csv(PyObject *self, PyObject *args, PyObject *kw);
+static PyObject *py_from_jsonl(PyObject *self, PyObject *args, PyObject *kw);
+
 static PyObject *call_from_fmt(const char *fmt, const char *src, const char *dst, PyObject *opts) {
     PyObject *a = Py_BuildValue("(ss)", src, dst);
     PyObject *kw = Py_BuildValue("{s:O}", "options", opts ? opts : Py_None);
@@ -2869,6 +2887,715 @@ static PyObject *py_format_of(PyObject *Py_UNUSED(self), PyObject *args) {
     return PyLong_FromUnsignedLong(w5_format_of((const uint8_t *)data, (uint64_t)len));
 }
 
+/* ---------------------------------------------------------------- CLI-equivalent inspect / dump / advise / file I/O */
+
+typedef struct { char *col, *low, *high; } DumpWhere;
+
+static void free_dump_where(DumpWhere *w, int n) {
+    if (!w) return;
+    for (int i = 0; i < n; i++) { free(w[i].col); free(w[i].low); free(w[i].high); }
+    free(w);
+}
+
+static int py_text_dup(PyObject *obj, char **out) {
+    PyObject *s = obj;
+    int owned = 0;
+    if (!PyUnicode_Check(obj)) {
+        s = PyObject_Str(obj);
+        if (!s) return -1;
+        owned = 1;
+    }
+    const char *p = PyUnicode_AsUTF8(s);
+    if (!p) { if (owned) Py_DECREF(s); return -1; }
+    *out = strdup(p);
+    if (owned) Py_DECREF(s);
+    if (!*out) { PyErr_NoMemory(); return -1; }
+    return 0;
+}
+
+static int parse_one_where(PyObject *item, DumpWhere *w) {
+    memset(w, 0, sizeof *w);
+    if (PyUnicode_Check(item)) {
+        const char *s = PyUnicode_AsUTF8(item);
+        if (!s) return -1;
+        const char *eq = strchr(s, '=');
+        if (!eq || eq == s) {
+            PyErr_SetString(PyExc_ValueError, "where takes COLUMN=LOW[:HIGH]");
+            return -1;
+        }
+        size_t cl = (size_t)(eq - s);
+        w->col = (char *)malloc(cl + 1);
+        if (!w->col) { PyErr_NoMemory(); return -1; }
+        memcpy(w->col, s, cl);
+        w->col[cl] = 0;
+        const char *lo = eq + 1;
+        const char *colon = strchr(lo, ':');
+        if (colon) {
+            size_t ll = (size_t)(colon - lo);
+            w->low = (char *)malloc(ll + 1);
+            if (!w->low) { PyErr_NoMemory(); return -1; }
+            memcpy(w->low, lo, ll);
+            w->low[ll] = 0;
+            w->high = strdup(colon + 1);
+        } else {
+            w->low = strdup(lo);
+            w->high = strdup(lo);
+        }
+        if (!w->low || !w->high) { PyErr_NoMemory(); return -1; }
+        return 0;
+    }
+    PyObject *seq = PySequence_Fast(item, "where item must be COLUMN=LOW[:HIGH] or (col, low[, high])");
+    if (!seq) return -1;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    if (n < 2 || n > 3) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "where item must be (col, low) or (col, low, high)");
+        return -1;
+    }
+    int rc = py_text_dup(PySequence_Fast_GET_ITEM(seq, 0), &w->col);
+    if (!rc) rc = py_text_dup(PySequence_Fast_GET_ITEM(seq, 1), &w->low);
+    if (!rc) {
+        if (n == 3) rc = py_text_dup(PySequence_Fast_GET_ITEM(seq, 2), &w->high);
+        else {
+            w->high = strdup(w->low);
+            if (!w->high) { PyErr_NoMemory(); rc = -1; }
+        }
+    }
+    Py_DECREF(seq);
+    return rc;
+}
+
+static int parse_where(PyObject *where_obj, DumpWhere **out, int *n) {
+    *out = NULL; *n = 0;
+    if (!where_obj || where_obj == Py_None) return 0;
+    PyObject *seq = PySequence_Fast(where_obj, "where must be a sequence of conditions");
+    if (!seq) return -1;
+    Py_ssize_t nc = PySequence_Fast_GET_SIZE(seq);
+    if (nc == 0) { Py_DECREF(seq); return 0; }
+    DumpWhere *w = (DumpWhere *)calloc((size_t)nc, sizeof *w);
+    if (!w) { Py_DECREF(seq); PyErr_NoMemory(); return -1; }
+    for (Py_ssize_t i = 0; i < nc; i++) {
+        if (parse_one_where(PySequence_Fast_GET_ITEM(seq, i), &w[i])) {
+            free_dump_where(w, (int)i + 1);
+            Py_DECREF(seq);
+            return -1;
+        }
+    }
+    Py_DECREF(seq);
+    *out = w;
+    *n = (int)nc;
+    return 0;
+}
+
+static int apply_where(W5Many *s, DumpWhere *conds, int nc, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    for (int k = 0; k < nc; k++) {
+        int64_t col = w5set_find_name(s, (const uint8_t *)conds[k].col, (uint32_t)strlen(conds[k].col));
+        if (col < 0) { snprintf(err, errlen, "no column '%s'", conds[k].col); return -1; }
+        uint64_t *got = NULL, m = 0;
+        if (w5set_find(s, (uint32_t)col, (const uint8_t *)conds[k].low, (uint64_t)strlen(conds[k].low),
+                       (const uint8_t *)conds[k].high, (uint64_t)strlen(conds[k].high), &got, &m, err, errlen))
+            return -1;
+        if (!k) { *rows = got; *n = m; continue; }
+        uint64_t a = 0, b = 0, o = 0;
+        while (a < *n && b < m) {
+            if ((*rows)[a] < got[b]) a++;
+            else if ((*rows)[a] > got[b]) b++;
+            else { (*rows)[o++] = (*rows)[a]; a++; b++; }
+        }
+        *n = o;
+        free(got);
+    }
+    if (nc && !*rows) {
+        *rows = (uint64_t *)malloc(sizeof(uint64_t));
+        if (!*rows) { snprintf(err, errlen, "out of memory"); return -1; }
+    }
+    return 0;
+}
+
+static const char *text_fmt_of(const char *src, const char *forced) {
+    if (forced && forced[0]) {
+        if (!strcasecmp(forced, "csv")) return "csv";
+        if (!strcasecmp(forced, "jsonl") || !strcasecmp(forced, "ndjson") || !strcasecmp(forced, "json")) return "jsonl";
+        return NULL;
+    }
+    const char *fmt = detect_fmt_ext(src);
+    if (fmt && !strcmp(fmt, "csv")) return "csv";
+    if (fmt && (!strcmp(fmt, "jsonl") || !strcmp(fmt, "json"))) return "jsonl";
+    return NULL;
+}
+
+static int read_text_src(const char *src, const char *forced, W5In **cols, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
+    const char *fmt = text_fmt_of(src, forced);
+    if (!fmt) {
+        snprintf(err, errlen, "cannot read %s: use a .csv or .jsonl file (or from_fmt csv|jsonl)", src);
+        return -1;
+    }
+    return !strcmp(fmt, "csv") ? w5_read_csv(src, cols, n, keep, err, errlen)
+                               : w5_read_jsonl(src, cols, n, keep, err, errlen);
+}
+
+static int reorder_in_to_table(W5Many *s, W5In *cols, uint32_t n, W5In **out, char *err, size_t errlen) {
+    uint32_t nc = w5set_ncols(s);
+    if (n != nc) {
+        snprintf(err, errlen, "source has %u columns, the file %u", n, nc);
+        return -1;
+    }
+    W5In *in = (W5In *)calloc(nc ? nc : 1, sizeof *in);
+    if (!in) { snprintf(err, errlen, "out of memory"); return -1; }
+    for (uint32_t c = 0; c < n; c++) {
+        int64_t i = w5set_find_name(s, cols[c].name, cols[c].name_len);
+        if (i < 0) {
+            snprintf(err, errlen, "the file has no column '%.*s'", (int)cols[c].name_len, cols[c].name);
+            free(in);
+            return -1;
+        }
+        in[i] = cols[c];
+    }
+    for (uint32_t c = 0; c < nc; c++) {
+        if (!in[c].name) {
+            snprintf(err, errlen, "source is missing a column of the file");
+            free(in);
+            return -1;
+        }
+    }
+    *out = in;
+    return 0;
+}
+
+static PyObject *py_inspect(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "profile", NULL};
+    const char *path = NULL;
+    int profile = 2;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|i", kwlist, &path, &profile)) return NULL;
+    char err[512] = "";
+    W5Many *s = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open(path, profile, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!s) { set_vcol_err(err); return NULL; }
+    W5R *r = w5set_file(s, 0, NULL);
+    int box = w5box_is(path);
+    struct stat st;
+    if (stat(path, &st)) {
+        w5set_close(s);
+        PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
+        return NULL;
+    }
+    int64_t cl = w5r_cluster(r);
+    PyObject *cols = PyList_New((Py_ssize_t)w5set_ncols(s));
+    if (!cols) { w5set_close(s); return NULL; }
+    uint32_t nc = w5set_ncols(s);
+    for (uint32_t c = 0; c < nc; c++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(s, c, &nl);
+        PyObject *d = Py_BuildValue("{s:s#,s:s,s:O}",
+                                    "name", (const char *)nm, (Py_ssize_t)nl,
+                                    "type", w5r_type_name(w5set_col_dtype(s, c)),
+                                    "clustered", (cl >= 0 && (int64_t)c == cl) ? Py_True : Py_False);
+        if (!d) { Py_DECREF(cols); w5set_close(s); return NULL; }
+        PyList_SET_ITEM(cols, (Py_ssize_t)c, d);
+    }
+    PyObject *cluster = Py_None;
+    if (cl >= 0) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5r_name(r, (uint32_t)cl, &nl);
+        cluster = PyUnicode_FromStringAndSize((const char *)nm, (Py_ssize_t)nl);
+        if (!cluster) { Py_DECREF(cols); w5set_close(s); return NULL; }
+    } else {
+        Py_INCREF(Py_None);
+    }
+    PyObject *out = Py_BuildValue("{s:K,s:K,s:I,s:i,s:O,s:O,s:O}",
+                                  "rows", (unsigned long long)w5set_rows(s),
+                                  "bytes", (unsigned long long)st.st_size,
+                                  "segments", w5set_nfiles(s),
+                                  "mode", w5r_mode(r),
+                                  "container", box > 0 ? Py_True : Py_False,
+                                  "cluster_by", cluster,
+                                  "columns", cols);
+    Py_DECREF(cluster);
+    Py_DECREF(cols);
+    w5set_close(s);
+    return out;
+}
+
+static PyObject *py_dump(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "out_path", "columns", "where", "format", "limit", "row_id", "escape", NULL};
+    const char *path = NULL, *out_path = NULL, *fmt = "csv";
+    PyObject *cols_obj = Py_None, *where_obj = Py_None;
+    long long limit = -1;
+    int row_id = 0, escape = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|OOsLpp", kwlist,
+                                     &path, &out_path, &cols_obj, &where_obj, &fmt, &limit, &row_id, &escape))
+        return NULL;
+    int jsonl = 0;
+    if (!strcmp(fmt, "jsonl")) jsonl = 1;
+    else if (strcmp(fmt, "csv")) {
+        PyErr_SetString(PyExc_ValueError, "format is csv or jsonl");
+        return NULL;
+    }
+    uint32_t nc = 0;
+    char **cnames = NULL;
+    if (parse_col_names(cols_obj, &cnames, &nc)) return NULL;
+    DumpWhere *where = NULL;
+    int nwhere = 0;
+    if (parse_where(where_obj, &where, &nwhere)) { free_col_names(cnames, nc); return NULL; }
+
+    char err[512] = "";
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    W5Many *s = w5set_open(path, 2, err, sizeof err);
+    if (s) {
+        uint64_t *rows = NULL, m = 0;
+        rc = nwhere ? apply_where(s, where, nwhere, &rows, &m, err, sizeof err) : 0;
+        if (!rc) {
+            FILE *fp = fopen(out_path, "wb");
+            if (!fp) { snprintf(err, sizeof err, "cannot open '%s' for writing", out_path); rc = -1; }
+            else {
+                rc = w5_dump(s, (const char *const *)cnames, nc, nwhere ? rows : NULL, m,
+                             (int64_t)limit, jsonl, row_id, escape, fp, err, sizeof err);
+                if (fclose(fp) != 0 && !rc) { snprintf(err, sizeof err, "error closing '%s'", out_path); rc = -1; }
+            }
+        }
+        free(rows);
+        w5set_close(s);
+    }
+    Py_END_ALLOW_THREADS
+    free_col_names(cnames, nc);
+    free_dump_where(where, nwhere);
+    if (rc) { set_vcol_err(err); return NULL; }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_advise(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path = NULL;
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    W5State st;
+    char err[512] = "";
+    if (w5box_state(path, &st, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    uint32_t small = 0;
+    for (uint32_t k = 0; k < st.nseg; k++) small += st.seg[k].nrows * 50 < st.rows;
+    PyObject *notes = PyList_New(0);
+    if (!notes) { free(st.seg); return NULL; }
+    int any = 0;
+    if (st.nseg > 16) {
+        PyObject *n = PyUnicode_FromFormat("%u segments (more than 16): every condition visits each one", st.nseg);
+        if (!n || PyList_Append(notes, n) < 0) { Py_XDECREF(n); Py_DECREF(notes); free(st.seg); return NULL; }
+        Py_DECREF(n);
+        any = 1;
+    }
+    if (st.nseg >= 4 && small * 2 > st.nseg) {
+        PyObject *n = PyUnicode_FromFormat("%u of %u segments hold under 2%% of the rows", small, st.nseg);
+        if (!n || PyList_Append(notes, n) < 0) { Py_XDECREF(n); Py_DECREF(notes); free(st.seg); return NULL; }
+        Py_DECREF(n);
+        any = 1;
+    }
+    PyObject *advice = any ? PyUnicode_FromString("compact") : Py_None;
+    if (any && !advice) { Py_DECREF(notes); free(st.seg); return NULL; }
+    if (!any) Py_INCREF(Py_None);
+    PyObject *out = Py_BuildValue("{s:K,s:K,s:I,s:O,s:O}",
+                                  "rows", (unsigned long long)st.rows,
+                                  "bytes", (unsigned long long)st.size,
+                                  "segments", st.nseg,
+                                  "notes", notes,
+                                  "advice", advice);
+    Py_DECREF(advice);
+    Py_DECREF(notes);
+    free(st.seg);
+    return out;
+}
+
+static PyObject *py_verify_file(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path = NULL;
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    int box = w5box_is(path);
+    if (box < 0) { PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); return NULL; }
+    char err[512] = "";
+    if (box > 0) {
+        uint64_t gens = 0, rows = 0;
+        uint32_t segs = 0;
+        int rc;
+        Py_BEGIN_ALLOW_THREADS
+        rc = w5box_verify_chain(path, &gens, &segs, &rows, err, sizeof err);
+        Py_END_ALLOW_THREADS
+        if (rc) { set_vcol_err(err); return NULL; }
+        return Py_BuildValue("{s:O,s:O,s:K,s:I,s:K}",
+                             "ok", Py_True, "container", Py_True,
+                             "gens", (unsigned long long)gens, "segs", segs, "rows", (unsigned long long)rows);
+    }
+    W5Many *s = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open(path, 2, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!s) { set_vcol_err(err); return NULL; }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5set_verify(s, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    w5set_close(s);
+    if (rc) { set_vcol_err(err); return NULL; }
+    return Py_BuildValue("{s:O,s:O}", "ok", Py_True, "container", Py_False);
+}
+
+static PyObject *py_append_file(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "src", "from_fmt", "options", NULL};
+    const char *path = NULL, *src = NULL, *from_fmt = NULL;
+    PyObject *opts_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zO", kwlist, &path, &src, &from_fmt, &opts_obj)) return NULL;
+    PyWriteOpts wo;
+    if (parse_write_opts(opts_obj, &wo)) return NULL;
+    W5Keep keep = {0};
+    W5In *cols = NULL, *in = NULL;
+    uint32_t n = 0;
+    char err[512] = "";
+    int rc = -1;
+    uint64_t gen = 0;
+    Py_BEGIN_ALLOW_THREADS
+    rc = read_text_src(src, from_fmt, &cols, &n, &keep, err, sizeof err);
+    if (rc >= 0) {
+        W5Many *s = w5set_open(path, 2, err, sizeof err);
+        if (!s) rc = -1;
+        else {
+            rc = reorder_in_to_table(s, cols, n, &in, err, sizeof err);
+            w5set_close(s);
+            if (!rc) rc = w5_append(path, in, n, &wo.w, &gen, err, sizeof err);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    free(in);
+    w5b_keep_free(&keep);
+    free_write_opts(&wo);
+    if (rc) { set_vcol_err(err); return NULL; }
+    return PyLong_FromUnsignedLongLong(gen);
+}
+
+static PyObject *py_update_file(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "start", "src", "from_fmt", "options", NULL};
+    const char *path = NULL, *src = NULL, *from_fmt = NULL;
+    unsigned long long start = 0;
+    PyObject *opts_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sKs|zO", kwlist, &path, &start, &src, &from_fmt, &opts_obj)) return NULL;
+    PyWriteOpts wo;
+    if (parse_write_opts(opts_obj, &wo)) return NULL;
+    W5Keep keep = {0};
+    W5In *cols = NULL, *in = NULL;
+    uint32_t n = 0;
+    char err[512] = "";
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = read_text_src(src, from_fmt, &cols, &n, &keep, err, sizeof err);
+    if (rc >= 0) {
+        W5Many *s = w5set_open(path, 2, err, sizeof err);
+        if (!s) rc = -1;
+        else {
+            rc = reorder_in_to_table(s, cols, n, &in, err, sizeof err);
+            w5set_close(s);
+            if (!rc) rc = w5_update(path, start, in, n, &wo.w, err, sizeof err);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    free(in);
+    w5b_keep_free(&keep);
+    free_write_opts(&wo);
+    if (rc) { set_vcol_err(err); return NULL; }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_append_columns_file(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "src", "from_fmt", "options", NULL};
+    const char *path = NULL, *src = NULL, *from_fmt = NULL;
+    PyObject *opts_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zO", kwlist, &path, &src, &from_fmt, &opts_obj)) return NULL;
+    PyWriteOpts wo;
+    if (parse_write_opts(opts_obj, &wo)) return NULL;
+    W5Keep keep = {0};
+    W5In *cols = NULL;
+    uint32_t n = 0;
+    char err[512] = "";
+    int rc = -1;
+    uint64_t gen = 0;
+    Py_BEGIN_ALLOW_THREADS
+    rc = read_text_src(src, from_fmt, &cols, &n, &keep, err, sizeof err);
+    if (rc >= 0) rc = w5_append_columns(path, cols, n, &wo.w, &gen, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    w5b_keep_free(&keep);
+    free_write_opts(&wo);
+    if (rc) { set_vcol_err(err); return NULL; }
+    return PyLong_FromUnsignedLongLong(gen);
+}
+
+static PyObject *py_configure(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"limit_mb", "untrusted", "no_mmap", NULL};
+    PyObject *limit_obj = Py_None, *nommap_obj = Py_None;
+    int untrusted = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|OpO", kwlist, &limit_obj, &untrusted, &nommap_obj)) return NULL;
+    if (untrusted) {
+        v9_set_default_limit(256ull << 20);
+        v9_set_no_mmap(1);
+    }
+    if (limit_obj != Py_None) {
+        unsigned long long mb = PyLong_AsUnsignedLongLong(limit_obj);
+        if (PyErr_Occurred()) return NULL;
+        v9_set_default_limit(mb << 20);
+    }
+    if (nommap_obj != Py_None) {
+        int on = PyObject_IsTrue(nommap_obj);
+        if (on < 0) return NULL;
+        v9_set_no_mmap(on);
+    }
+    Py_RETURN_NONE;
+}
+
+/* ---------------------------------------------------------------- v5 read_vcol (DuckDB / SDK table load) */
+
+typedef struct {
+    char *col;
+    int is_null;
+    int has_low, has_high;
+    char *low, *high;
+} LookupCond;
+
+static void free_lookup(LookupCond *c, int n) {
+    if (!c) return;
+    for (int i = 0; i < n; i++) { free(c[i].col); free(c[i].low); free(c[i].high); }
+    free(c);
+}
+
+static int lookup_bound_text(PyObject *obj, char **out) {
+    if (obj == Py_None) { *out = NULL; return 0; }
+    if (PyBool_Check(obj)) {
+        *out = strdup(obj == Py_True ? "1" : "0");
+        if (!*out) { PyErr_NoMemory(); return -1; }
+        return 0;
+    }
+    return py_text_dup(obj, out);
+}
+
+static int parse_lookup(PyObject *lookup_obj, LookupCond **out, int *n) {
+    *out = NULL; *n = 0;
+    if (!lookup_obj || lookup_obj == Py_None) return 0;
+    if (!PyDict_Check(lookup_obj)) {
+        PyErr_SetString(PyExc_TypeError, "lookup must be a dict such as {'city': 'lima'}");
+        return -1;
+    }
+    Py_ssize_t nc = PyDict_Size(lookup_obj);
+    if (nc <= 0) return 0;
+    LookupCond *c = (LookupCond *)calloc((size_t)nc, sizeof *c);
+    if (!c) { PyErr_NoMemory(); return -1; }
+    PyObject *key, *val;
+    Py_ssize_t pos = 0;
+    int i = 0;
+    while (PyDict_Next(lookup_obj, &pos, &key, &val)) {
+        if (py_text_dup(key, &c[i].col)) { free_lookup(c, i + 1); return -1; }
+        if (val == Py_None) {
+            c[i].is_null = 1;
+        } else if (PySequence_Check(val) && !PyUnicode_Check(val) && !PyBytes_Check(val)) {
+            PyObject *seq = PySequence_Fast(val, "lookup range must be [low, high]");
+            if (!seq) { free_lookup(c, i + 1); return -1; }
+            if (PySequence_Fast_GET_SIZE(seq) != 2) {
+                Py_DECREF(seq);
+                free_lookup(c, i + 1);
+                PyErr_SetString(PyExc_ValueError, "a lookup range is a list [low, high]");
+                return -1;
+            }
+            if (lookup_bound_text(PySequence_Fast_GET_ITEM(seq, 0), &c[i].low) ||
+                lookup_bound_text(PySequence_Fast_GET_ITEM(seq, 1), &c[i].high)) {
+                Py_DECREF(seq); free_lookup(c, i + 1); return -1;
+            }
+            Py_DECREF(seq);
+            c[i].has_low = c[i].low != NULL;
+            c[i].has_high = c[i].high != NULL;
+        } else {
+            if (lookup_bound_text(val, &c[i].low)) { free_lookup(c, i + 1); return -1; }
+            c[i].high = strdup(c[i].low);
+            if (!c[i].high) { free_lookup(c, i + 1); PyErr_NoMemory(); return -1; }
+            c[i].has_low = c[i].has_high = 1;
+        }
+        i++;
+    }
+    *out = c;
+    *n = i;
+    return 0;
+}
+
+static int rows_are_null(W5Many *s, uint32_t col, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    uint64_t total = w5set_rows(s);
+    W5Val v;
+    memset(&v, 0, sizeof v);
+    if (w5set_values(s, col, 0, total, &v, err, errlen)) return -1;
+    uint64_t *got = (uint64_t *)malloc((total ? total : 1) * sizeof(uint64_t));
+    if (!got) { w5v_free(&v); snprintf(err, errlen, "out of memory"); return -1; }
+    uint64_t m = 0;
+    for (uint64_t r = 0; r < total; r++) {
+        int is_null = (v.valid && !v.valid[r]);
+        if (!is_null && v.kind == W5V_DATETIME) {
+            int64_t x;
+            memcpy(&x, v.data + r * 8, 8);
+            if (x == INT64_MIN) is_null = 1;
+        }
+        if (is_null) got[m++] = r;
+    }
+    w5v_free(&v);
+    *rows = got;
+    *n = m;
+    return 0;
+}
+
+static int rows_open_range(W5Many *s, uint32_t col, const char *low, const char *high, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    /* one open end: find against the closed side is not enough for every type, so scan decoded values as text via find on a wide range is unavailable.
+     * Decode the column and keep rows whose printed value sits on the closed side. */
+    uint64_t total = w5set_rows(s);
+    W5Val v;
+    memset(&v, 0, sizeof v);
+    if (w5set_values(s, col, 0, total, &v, err, errlen)) return -1;
+    uint64_t *got = (uint64_t *)malloc((total ? total : 1) * sizeof(uint64_t));
+    if (!got) { w5v_free(&v); snprintf(err, errlen, "out of memory"); return -1; }
+    uint64_t m = 0;
+    for (uint64_t r = 0; r < total; r++) {
+        if (v.valid && !v.valid[r]) continue;
+        PyObject *pv = w5val_scalar_at(&v, r);
+        if (!pv) { free(got); w5v_free(&v); return -1; }
+        if (pv == Py_None) { Py_DECREF(pv); continue; }
+        char *txt = NULL;
+        if (lookup_bound_text(pv, &txt)) { Py_DECREF(pv); free(got); w5v_free(&v); return -1; }
+        Py_DECREF(pv);
+        int keep = 1;
+        if (low && strcmp(txt, low) < 0) keep = 0;
+        if (high && strcmp(txt, high) > 0) keep = 0;
+        /* numeric compare when both sides look numeric */
+        if (keep && (low || high)) {
+            char *e1 = NULL, *e2 = NULL, *e3 = NULL;
+            double xv = strtod(txt, &e1);
+            int numeric = e1 && *e1 == 0 && e1 != txt;
+            if (numeric && low) { double lv = strtod(low, &e2); if (e2 && *e2 == 0) keep = xv >= lv; }
+            if (keep && numeric && high) { double hv = strtod(high, &e3); if (e3 && *e3 == 0) keep = xv <= hv; }
+        }
+        free(txt);
+        if (keep) got[m++] = r;
+    }
+    w5v_free(&v);
+    *rows = got;
+    *n = m;
+    return 0;
+}
+
+static int apply_lookup(W5Many *s, LookupCond *conds, int nc, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
+    for (int k = 0; k < nc; k++) {
+        int64_t col = w5set_find_name(s, (const uint8_t *)conds[k].col, (uint32_t)strlen(conds[k].col));
+        if (col < 0) { snprintf(err, errlen, "no column '%s'", conds[k].col); return -1; }
+        uint64_t *got = NULL, m = 0;
+        int rc;
+        if (conds[k].is_null) rc = rows_are_null(s, (uint32_t)col, &got, &m, err, errlen);
+        else if (conds[k].has_low && conds[k].has_high)
+            rc = w5set_find(s, (uint32_t)col, (const uint8_t *)conds[k].low, (uint64_t)strlen(conds[k].low),
+                            (const uint8_t *)conds[k].high, (uint64_t)strlen(conds[k].high), &got, &m, err, errlen);
+        else rc = rows_open_range(s, (uint32_t)col, conds[k].has_low ? conds[k].low : NULL,
+                                  conds[k].has_high ? conds[k].high : NULL, &got, &m, err, errlen);
+        if (rc) { free(got); return -1; }
+        if (!k) { *rows = got; *n = m; continue; }
+        uint64_t a = 0, b = 0, o = 0;
+        while (a < *n && b < m) {
+            if ((*rows)[a] < got[b]) a++;
+            else if ((*rows)[a] > got[b]) b++;
+            else { (*rows)[o++] = (*rows)[a]; a++; b++; }
+        }
+        *n = o;
+        free(got);
+    }
+    if (nc && !*rows) {
+        *rows = (uint64_t *)malloc(sizeof(uint64_t));
+        if (!*rows) { snprintf(err, errlen, "out of memory"); return -1; }
+    }
+    return 0;
+}
+
+static PyObject *gather_rows(PyObject *full, const uint64_t *rows, uint64_t n) {
+    PyObject *out = PyList_New((Py_ssize_t)n);
+    if (!out) return NULL;
+    Py_ssize_t len = PyList_Size(full);
+    for (uint64_t i = 0; i < n; i++) {
+        if (rows[i] >= (uint64_t)len) {
+            Py_DECREF(out);
+            PyErr_SetString(PyExc_RuntimeError, "lookup row is out of range");
+            return NULL;
+        }
+        PyObject *it = PyList_GET_ITEM(full, (Py_ssize_t)rows[i]);
+        Py_INCREF(it);
+        PyList_SET_ITEM(out, (Py_ssize_t)i, it);
+    }
+    return out;
+}
+
+static PyObject *py_read_vcol(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "columns", "lookup", "profile", NULL};
+    const char *path = NULL;
+    PyObject *cols_obj = Py_None, *lookup_obj = Py_None;
+    int profile = 2;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|OOi", kwlist, &path, &cols_obj, &lookup_obj, &profile)) return NULL;
+
+    LookupCond *lookup = NULL;
+    int nlookup = 0;
+    if (parse_lookup(lookup_obj, &lookup, &nlookup)) return NULL;
+
+    char err[512] = "";
+    W5Many *s = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open(path, profile, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!s) { free_lookup(lookup, nlookup); set_vcol_err(err); return NULL; }
+
+    uint32_t nc = 0, *cids = NULL;
+    if (resolve_col_ids(s, cols_obj, &cids, &nc)) { free_lookup(lookup, nlookup); w5set_close(s); return NULL; }
+
+    uint64_t *rows = NULL, nrows = 0;
+    int filtered = nlookup > 0;
+    if (filtered) {
+        if (apply_lookup(s, lookup, nlookup, &rows, &nrows, err, sizeof err)) {
+            free(rows); free(cids); free_lookup(lookup, nlookup); w5set_close(s);
+            if (!PyErr_Occurred()) set_vcol_err(err);
+            return NULL;
+        }
+    }
+    free_lookup(lookup, nlookup);
+
+    uint64_t total = w5set_rows(s);
+    W5Val *outs = (W5Val *)calloc(nc ? nc : 1, sizeof *outs);
+    if (!outs) { free(rows); free(cids); w5set_close(s); return PyErr_NoMemory(); }
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5set_read_columns(s, cids, nc, 0, total, 0, outs, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) { free(outs); free(rows); free(cids); w5set_close(s); set_vcol_err(err); return NULL; }
+
+    PyObject *res = PyDict_New();
+    if (!res) {
+        for (uint32_t i = 0; i < nc; i++) w5v_free(&outs[i]);
+        free(outs); free(rows); free(cids); w5set_close(s); return NULL;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        PyObject *pv = w5val_to_py(&outs[i]);
+        w5v_free(&outs[i]);
+        if (!pv) { Py_DECREF(res); free(outs); free(rows); free(cids); w5set_close(s); return NULL; }
+        if (filtered) {
+            PyObject *sel = gather_rows(pv, rows, nrows);
+            Py_DECREF(pv);
+            pv = sel;
+            if (!pv) { Py_DECREF(res); free(outs); free(rows); free(cids); w5set_close(s); return NULL; }
+        }
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(s, cids[i], &nl);
+        PyObject *k = PyUnicode_FromStringAndSize((const char *)nm, (Py_ssize_t)nl);
+        if (!k) { Py_DECREF(pv); Py_DECREF(res); free(outs); free(rows); free(cids); w5set_close(s); return NULL; }
+        PyDict_SetItem(res, k, pv);
+        Py_DECREF(k);
+        Py_DECREF(pv);
+    }
+    free(outs); free(rows); free(cids);
+    w5set_close(s);
+    return res;
+}
+
 /* ---------------------------------------------------------------- module definition */
 
 static PyMethodDef module_methods[] = {
@@ -2915,6 +3642,15 @@ static PyMethodDef module_methods[] = {
     {"dt_to_epoch", (PyCFunction)py_dt_to_epoch, METH_VARARGS | METH_KEYWORDS, "Convert DTR5 datetime dict to epoch value."},
     {"set_no_mmap", (PyCFunction)py_set_no_mmap, METH_VARARGS, "Enable or disable mmap reads globally."},
     {"get_no_mmap", (PyCFunction)py_get_no_mmap, METH_NOARGS, "Return whether mmap reads are disabled."},
+    {"inspect", (PyCFunction)py_inspect, METH_VARARGS | METH_KEYWORDS, "Inspect rows, bytes, segments, mode, and columns."},
+    {"dump", (PyCFunction)py_dump, METH_VARARGS | METH_KEYWORDS, "Dump a table to CSV or JSON Lines, optionally filtered."},
+    {"advise", (PyCFunction)py_advise, METH_VARARGS, "Advise whether a container should be compacted."},
+    {"verify_file", (PyCFunction)py_verify_file, METH_VARARGS, "Verify a file, or a container generation chain."},
+    {"append_file", (PyCFunction)py_append_file, METH_VARARGS | METH_KEYWORDS, "Append rows from a CSV or JSON Lines file."},
+    {"update_file", (PyCFunction)py_update_file, METH_VARARGS | METH_KEYWORDS, "Update rows from a CSV or JSON Lines file."},
+    {"append_columns_file", (PyCFunction)py_append_columns_file, METH_VARARGS | METH_KEYWORDS, "Append columns from a CSV or JSON Lines file."},
+    {"configure", (PyCFunction)py_configure, METH_VARARGS | METH_KEYWORDS, "Set the decode limit, untrusted mode, and mmap flag."},
+    {"read_vcol", (PyCFunction)py_read_vcol, METH_VARARGS | METH_KEYWORDS, "Read a .vcol file into a dict of column lists, optionally filtered by lookup."},
     {"type_name", (PyCFunction)py_type_name, METH_VARARGS, "Return string name for dtype code."},
     {"format_name", (PyCFunction)py_format_name, METH_VARARGS, "Return format name for media format id."},
     {"format_of", (PyCFunction)py_format_of, METH_VARARGS, "Detect media format id from raw bytes."},

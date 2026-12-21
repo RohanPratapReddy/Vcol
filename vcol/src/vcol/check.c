@@ -21,6 +21,16 @@
 #define V5C_KNOWS 0x100        /* added to the profile: the caller looks at the critical extension records itself */
 #define V5C_NO 0xFFFFFFFFu
 
+/* Independent of vcol.c: header version is 16 bytes vDDDD.DDDD.DDDDD. */
+static int v5c_hdr_version_ok(const uint8_t *p) {
+    if (p[0] != (uint8_t)'v' || p[5] != (uint8_t)'.' || p[10] != (uint8_t)'.') return 0;
+    for (int i = 1; i < 16; i++) {
+        if (i == 5 || i == 10) continue;
+        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
+    }
+    return 1;
+}
+
 typedef struct V5cFile V5cFile;
 typedef struct {
     const uint8_t *name, *extra;
@@ -506,26 +516,26 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     uint64_t ver = v5c_le(ft.p + 4, 2), z = v5c_le(ft.p + 6, 2), total = v5c_le(ft.p + 8, 8), hlen = v5c_le(ft.p + 16, 8), dstart = v5c_le(ft.p + 24, 8), dend = v5c_le(ft.p + 32, 8);
     uint64_t moff = v5c_le(ft.p + 40, 8), mlen = v5c_le(ft.p + 48, 8), mcrc = v5c_le(ft.p + 56, 4);
     NEED(c, ver == 5 && !z, "not a version 5 file");
-    NEED(c, total == size && !(hlen % 8) && hlen >= 232 && hlen <= 64 * MB && hlen <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
+    NEED(c, total == size && !(hlen % 8) && hlen >= 240 && hlen <= 64 * MB && hlen <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
          mlen == size - 72 - moff && mlen >= 40 && !(mlen % 8), "bad extents");
     V5cBuf h = at(c, f, 0, hlen), m = at(c, f, moff, mlen);
-    NEED(c, !memcmp(h.p, "VCL9\0\x50\0\0", 8) && v5c_le(h.p + 8, 8) == size && v5c_le(h.p + 16, 8) == hlen, "bad header");
-    NEED(c, digest_is(h.p + 56, hlen - 56, h.p + 24), "header digest mismatch");
-    NEED(c, digest_is(m.p, mlen, h.p + 176) && (V5C_NOSUMS || v5c_crc32(0, m.p, mlen) == mcrc), "master digest mismatch");
-    uint64_t nc = v5c_le(h.p + 56, 8); unsigned magic = h.p[72], pm = h.p[73], most = h.p[75];
-    f->rows = v5c_le(h.p + 64, 8); f->content = h.p[74];
-    uint64_t cb = v5c_le(h.p + 76, 4), pb = v5c_le(h.p + 80, 4), np_ = v5c_le(h.p + 84, 4);
+    NEED(c, v5c_hdr_version_ok(h.p) && v5c_le(h.p + 16, 8) == size && v5c_le(h.p + 24, 8) == hlen, "bad header");
+    NEED(c, digest_is(h.p + 64, hlen - 64, h.p + 32), "header digest mismatch");
+    NEED(c, digest_is(m.p, mlen, h.p + 184) && (V5C_NOSUMS || v5c_crc32(0, m.p, mlen) == mcrc), "master digest mismatch");
+    uint64_t nc = v5c_le(h.p + 64, 8); unsigned magic = h.p[80], pm = h.p[81], most = h.p[83];
+    f->rows = v5c_le(h.p + 72, 8); f->content = h.p[82];
+    uint64_t cb = v5c_le(h.p + 84, 4), pb = v5c_le(h.p + 88, 4), np_ = v5c_le(h.p + 92, 4);
     unsigned iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6 & 3), pw = 1u << (pm & 3);
-    NEED(c, nc && nc <= MB && (magic & 3) == 2 && pm < 4 && f->content < 4 && most >= 1 && most <= 9 && h.p[88] == 0 && h.p[89] == 0x5C && v5c_zero(h.p + 125, 3), "bad header");
-    NEED(c, v5c_le(h.p + 128, 8) == hlen && v5c_le(h.p + 136, 8) == dstart - hlen, "bad header");
+    NEED(c, nc && nc <= MB && (magic & 3) == 2 && pm < 4 && f->content < 4 && most >= 1 && most <= 9 && h.p[96] == 0 && h.p[97] == 0x5C && v5c_zero(h.p + 133, 3), "bad header");
+    NEED(c, v5c_le(h.p + 136, 8) == hlen && v5c_le(h.p + 144, 8) == dstart - hlen, "bad header");
     uint64_t e = iw + nw + dw;
-    V5cBuf ct = sub(h, 208, 208 + cb), stages = sub(h, 208 + cb, 208 + cb + nc), pt = sub(h, 208 + cb + nc, 208 + cb + nc + pb);
+    V5cBuf ct = sub(h, 216, 216 + cb), stages = sub(h, 216 + cb, 216 + cb + nc), pt = sub(h, 216 + cb + nc, 216 + cb + nc + pb);
     NEED(c, cb == nc * e + 8 && pt.n == pb && pb >= 8 && ct.n >= 8 && !memcmp(ct.p, "CTB5", 4) && !memcmp(ct.p + ct.n - 4, "ctb5", 4) && !memcmp(pt.p, "PTB5", 4) &&
          !memcmp(pt.p + pb - 4, "ptb5", 4), "bad table markers");
-    NEED(c, hlen == v5c_up(208 + cb + nc + pb, 8) && v5c_zero(h.p + 208 + cb + nc + pb, hlen - (208 + cb + nc + pb)), "bad header length");
+    NEED(c, hlen == v5c_up(216 + cb + nc + pb, 8) && v5c_zero(h.p + 216 + cb + nc + pb, hlen - (216 + cb + nc + pb)), "bad header length");
 
     V5cBuf md = at(c, f, hlen, dstart - hlen);
-    NEED(c, digest_is(md.p, md.n, h.p + 144), "metadata digest mismatch");
+    NEED(c, digest_is(md.p, md.n, h.p + 152), "metadata digest mismatch");
     NEED(c, md.n >= 16 && !memcmp(md.p, "META", 4) && v5c_le(md.p + 4, 2) == 2 && !v5c_le(md.p + 12, 4), "bad metadata");
     uint64_t k = v5c_le(md.p + 6, 2), pos = 16 + 32 * k, last = 0;
     NEED(c, k >= 3 && k <= 6 && (V5C_NOSUMS || (pos <= md.n && v5c_crc32(v5c_crc32(0, md.p, 8), md.p + 16, pos - 16) == v5c_le(md.p + 8, 4))), "metadata CRC mismatch");
@@ -576,7 +586,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         any |= stages.p[i];
     }
     NEED(c, pos2 == names.n - 4, "bad names");
-    NEED(c, any == h.p[124], "bad stage flags");
+    NEED(c, any == h.p[132], "bad stage flags");
     f->cluster = f->order = NONE;
     if (f->have[4]) {
         NEED(c, f->part[4].n == 8, "bad row metadata");

@@ -10,9 +10,9 @@
 #include <string.h>
 #if defined(FUZZ_CROSS)
 #define V5_CROSS_NO_MAIN
-#include "../tests/cross.c"
+#include "../cross.c"
 #else
-#include "../vcol/vcol.h"
+#include "../../vcol/vcol.h"
 #endif
 
 #if defined(FUZZ_PATCH)

@@ -1,5 +1,5 @@
 /* Pure-C test suite for vcol version 5 (v0.0.0).
- * Uses $TMPDIR (or build/test_tmp) — never /tmp. Cleans up its own temporary directory. */
+ * Uses $TMPDIR (or .dmp/build/test_tmp) — never /tmp. Cleans up its own temporary directory. */
 #define _GNU_SOURCE
 #include "../vcol/vcol.h"
 #include <errno.h>
@@ -485,17 +485,6 @@ static void test_signatures_and_csv(void) {
     W5Keep keep = {0}; W5In *in = NULL; uint32_t nc = 0;
     CHECKF(w5_read_csv(csv, &in, &nc, &keep, e, sizeof e) >= 0 && nc == 1 && in[0].rows == N, "read_csv: %s", e);
     w5b_keep_free(&keep);
-
-    /* CLI smoke test: inspect + verify */
-    if (access("build/vcol", X_OK) == 0) {
-        char cmd[1024];
-        snprintf(cmd, sizeof cmd, "build/vcol verify %s >/dev/null", p);
-        CHECK(system(cmd) == 0, "cli verify");
-        snprintf(cmd, sizeof cmd, "build/vcol convert %s %s/cli.vcol --hash-dir a >/dev/null", csv, g_dir);
-        CHECK(system(cmd) == 0, "cli convert --hash-dir");
-        snprintf(cmd, sizeof cmd, "build/vcol find %s/cli.vcol a 5 >/dev/null", g_dir);
-        CHECK(system(cmd) == 0, "cli find");
-    }
 }
 
 static void test_parallel_and_fast_path(void) {
@@ -1030,8 +1019,9 @@ static void rm_rf_dir(const char *d) {
 
 int main(void) {
     const char *base = getenv("TMPDIR");
-    if (!base || !*base || !strcmp(base, "/tmp")) base = "build/test_tmp";
-    mkdir("build", 0755);
+    if (!base || !*base || !strcmp(base, "/tmp")) base = ".dmp/build/test_tmp";
+    mkdir(".dmp", 0755);
+    mkdir(".dmp/build", 0755);
     mkdir(base, 0755);
     snprintf(g_dir, sizeof g_dir, "%s/vcol_test_%d", base, (int)getpid());
     if (mkdir(g_dir, 0700) != 0) { perror(g_dir); return 1; }
