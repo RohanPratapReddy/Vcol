@@ -22158,13 +22158,50 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         if (count(b, at->space, n, nm, nl)) return -1;
         static const char *u[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
         if (in->unit < 0 || in->unit > 9) return bld_fail(b, "column '%.*s': unsupported datetime unit", (int)nl, nm);
+        int use_tree = n > 0;
+        W5DateTime *dts = use_tree ? (W5DateTime *)w5_alloc(n * sizeof *dts) : NULL;
+        uint8_t *vld = use_tree ? (uint8_t *)w5_alloc(n) : NULL;
+        uint64_t nat = 0;
+        for (uint64_t r = 0; r < n; r++) {
+            int64_t val = ((const int64_t *)in->values)[r];
+            if (val == INT64_MIN) { nat++; if (vld) vld[r] = 0; continue; }
+            if (vld) vld[r] = 1;
+            if (use_tree && w5_epoch_to_dt(val, in->unit, &dts[r])) use_tree = 0;
+        }
+        if (use_tree) {
+            uint8_t *tbuf = NULL; uint64_t tlen = 0;
+            uint32_t *ids = (uint32_t *)w5_alloc(n * 4);
+            uint32_t U = 0; int has_nat = 0;
+            char te[128] = "";
+            if (!w5tt_build(dts, n, nat ? vld : NULL, in->unit, &tbuf, &tlen, ids, &U, &has_nat, te, sizeof te) && U < UINT32_MAX - 1) {
+                char t[64];
+                snprintf(t, sizeof t, "{\"datetime\": \"%s\", \"timetree\": 1}", u[in->unit]);
+                Kw kw = {0}; kw.tail = text_of(b, t, &kw.tail_len);
+                uint32_t i = add_at(b, at, 0x43, NULL, NULL, 0, &kw);
+                b->cols[i].nulls = nat;
+                uint64_t card = (uint64_t)U + (uint64_t)(has_nat ? 1 : 0);
+                int iw = card <= 256 ? 1 : card <= 65536 ? 2 : 4;
+                W5A ix = owned(b, n, iw, 'u');
+                for (uint64_t r = 0; r < n; r++) w5a_set(ix, r, ids[r]);
+                uint32_t inl, unl;
+                const uint8_t *inm = KID(b, i, "index", &inl);
+                add_data(b, inm, inl, (uint32_t)width_code(iw), i, at->space, W5R_INDEX, ix);
+                uint32_t usp = space_of(b, at->space, tlen);
+                uint8_t *tkeep = (uint8_t *)bld_keep(b, tbuf);
+                W5A ux = w5a(tkeep, tlen, 1, 'u');
+                const uint8_t *unm = KID(b, i, "unique", &unl);
+                add_data(b, unm, unl, 0x50, i, usp, W5R_UNIQUE, ux);
+                free(ids); free(dts); free(vld);
+                return (int)i;
+            }
+            free(tbuf); free(ids);
+        }
+        free(dts); free(vld);
         char t[40];
         snprintf(t, sizeof t, "{\"datetime\": \"%s\"}", u[in->unit]);
         Kw kw = {0}; kw.tail = text_of(b, t, &kw.tail_len);
         W5A x = w5a(in->values, n, 8, 'i');
         uint32_t i = add_at(b, at, 0x43, &x, NULL, 0, &kw);
-        uint64_t nat = 0;
-        for (uint64_t r = 0; r < n; r++) nat += ((const int64_t *)in->values)[r] == INT64_MIN;
         b->cols[i].nulls = nat;
         return (int)i;
     }
@@ -22774,6 +22811,476 @@ static inline int hdi5_build_col(const W5Enc *e, const W5In *in, uint32_t target
     return 1;
 }
 
+/* ================================================================================================================================ */
+
+/* Dynamic unique-value time-tree ("DTR5") for datetime columns.
+ *   year (16b: bit15=leap, bit14=bce, bits13..10=millennium 0..15, bits9..8=256-yr timeframe 0..3, bits7..0=offset 0..255)
+ *   month (4b), day (5b), hour (5b), minute (6b), second (6b), ms/us/ns/ps/fs/as (10b each). */
+static const uint8_t W5TT_BITS[12] = {16, 4, 5, 5, 6, 6, 10, 10, 10, 10, 10, 10};
+
+static inline int w5tt_is_leap(int32_t y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+uint16_t w5_year_encode(int32_t year) {
+    uint16_t flags = 0;
+    if (w5tt_is_leap(year)) flags |= 0x8000u;
+    int32_t ay = year;
+    if (year < 0) { flags |= 0x4000u; ay = -year; }
+    if (ay > 15999) ay = 15999;
+    uint16_t mill = (uint16_t)(ay / 1000);
+    uint16_t rem = (uint16_t)(ay % 1000);
+    uint16_t tf = (uint16_t)(rem >> 8);
+    uint16_t off = (uint16_t)(rem & 0xFFu);
+    return (uint16_t)(flags | (mill << 10) | (tf << 8) | off);
+}
+int32_t w5_year_decode(uint16_t code, int *is_leap, int *is_bce) {
+    int leap = (code >> 15) & 1;
+    int bce = (code >> 14) & 1;
+    int32_t mill = (int32_t)((code >> 10) & 0xFu);
+    int32_t tf = (int32_t)((code >> 8) & 0x3u);
+    int32_t off = (int32_t)(code & 0xFFu);
+    int32_t ay = mill * 1000 + (tf << 8) + off;
+    if (is_leap) *is_leap = leap;
+    if (is_bce) *is_bce = bce;
+    return bce ? -ay : ay;
+}
+
+/* Howard Hinnant civil <-> days since 1970-01-01 */
+static inline int64_t w5tt_days_from_civil(int32_t y, unsigned m, unsigned d) {
+    int64_t yr = (int64_t)y - (m <= 2 ? 1 : 0);
+    int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+    uint64_t yoe = (uint64_t)(yr - era * 400);
+    uint64_t doy = (153u * (m + (m > 2 ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097LL + (int64_t)doe - 719468LL;
+}
+static inline void w5tt_civil_from_days(int64_t z, int32_t *y, uint8_t *m, uint8_t *d) {
+    z += 719468LL;
+    int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    uint64_t doe = (uint64_t)(z - era * 146097LL);
+    uint64_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t yr = (int64_t)yoe + era * 400LL;
+    uint64_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    uint64_t mp = (5u * doy + 2u) / 153u;
+    unsigned day = (unsigned)(doy - (153u * mp + 2u) / 5u + 1u);
+    unsigned mon = (unsigned)(mp + (mp < 10 ? 3 : (unsigned)-9));
+    yr += (mon <= 2 ? 1 : 0);
+    *y = (int32_t)yr;
+    *m = (uint8_t)mon;
+    *d = (uint8_t)day;
+}
+static inline int64_t w5tt_div_floor(int64_t a, int64_t b, int64_t *rem) {
+    int64_t q = a / b, r = a % b;
+    if (r < 0) { r += b; q -= 1; }
+    *rem = r;
+    return q;
+}
+int w5_epoch_to_dt(int64_t val, int unit, W5DateTime *out) {
+    memset(out, 0, sizeof *out);
+    if (val == INT64_MIN || unit < 0 || unit > 12) return -1;
+    int64_t days = 0, sec = 0, sub_ns = 0, rem = 0;
+    switch (unit) {
+    case 0: out->year = (int32_t)(1970LL + val); out->month = 1; out->day = 1; break;
+    case 1: {
+        int64_t m = w5tt_div_floor(val, 12, &rem);
+        out->year = (int32_t)(1970LL + m); out->month = (uint8_t)(rem + 1); out->day = 1;
+        break;
+    }
+    case 2: days = val * 7LL; w5tt_civil_from_days(days, &out->year, &out->month, &out->day); break;
+    case 3: days = val; w5tt_civil_from_days(days, &out->year, &out->month, &out->day); break;
+    case 4: days = w5tt_div_floor(val, 24, &rem); out->hour = (uint8_t)rem; w5tt_civil_from_days(days, &out->year, &out->month, &out->day); break;
+    case 5: {
+        int64_t h = w5tt_div_floor(val, 60, &rem); out->minute = (uint8_t)rem;
+        days = w5tt_div_floor(h, 24, &rem); out->hour = (uint8_t)rem;
+        w5tt_civil_from_days(days, &out->year, &out->month, &out->day);
+        break;
+    }
+    case 6: sec = val; break;
+    case 7: sec = w5tt_div_floor(val, 1000, &rem); out->ms = (uint16_t)rem; break;
+    case 8: {
+        int64_t ms = w5tt_div_floor(val, 1000, &rem); out->us = (uint16_t)rem;
+        sec = w5tt_div_floor(ms, 1000, &rem); out->ms = (uint16_t)rem;
+        break;
+    }
+    case 9: {
+        int64_t us = w5tt_div_floor(val, 1000, &rem); out->ns = (uint16_t)rem;
+        int64_t ms = w5tt_div_floor(us, 1000, &rem); out->us = (uint16_t)rem;
+        sec = w5tt_div_floor(ms, 1000, &rem); out->ms = (uint16_t)rem;
+        break;
+    }
+    case 10: {
+        int64_t ns = w5tt_div_floor(val, 1000, &rem); out->ps = (uint16_t)rem;
+        int64_t us = w5tt_div_floor(ns, 1000, &rem); out->ns = (uint16_t)rem;
+        int64_t ms = w5tt_div_floor(us, 1000, &rem); out->us = (uint16_t)rem;
+        sec = w5tt_div_floor(ms, 1000, &rem); out->ms = (uint16_t)rem;
+        break;
+    }
+    case 11: {
+        int64_t ps = w5tt_div_floor(val, 1000, &rem); out->fs = (uint16_t)rem;
+        int64_t ns = w5tt_div_floor(ps, 1000, &rem); out->ps = (uint16_t)rem;
+        int64_t us = w5tt_div_floor(ns, 1000, &rem); out->ns = (uint16_t)rem;
+        int64_t ms = w5tt_div_floor(us, 1000, &rem); out->us = (uint16_t)rem;
+        sec = w5tt_div_floor(ms, 1000, &rem); out->ms = (uint16_t)rem;
+        break;
+    }
+    case 12: {
+        int64_t fs = w5tt_div_floor(val, 1000, &rem); out->as_ = (uint16_t)rem;
+        int64_t ps = w5tt_div_floor(fs, 1000, &rem); out->fs = (uint16_t)rem;
+        int64_t ns = w5tt_div_floor(ps, 1000, &rem); out->ps = (uint16_t)rem;
+        int64_t us = w5tt_div_floor(ns, 1000, &rem); out->ns = (uint16_t)rem;
+        int64_t ms = w5tt_div_floor(us, 1000, &rem); out->us = (uint16_t)rem;
+        sec = w5tt_div_floor(ms, 1000, &rem); out->ms = (uint16_t)rem;
+        break;
+    }
+    }
+    (void)sub_ns;
+    if (unit >= 6) {
+        days = w5tt_div_floor(sec, 86400, &rem);
+        out->hour = (uint8_t)(rem / 3600);
+        rem %= 3600;
+        out->minute = (uint8_t)(rem / 60);
+        out->second = (uint8_t)(rem % 60);
+        w5tt_civil_from_days(days, &out->year, &out->month, &out->day);
+    }
+    if (out->year < -15999 || out->year > 15999) return -1;
+    out->is_leap = (uint8_t)w5tt_is_leap(out->year);
+    out->is_bce = (uint8_t)(out->year < 0);
+    return 0;
+}
+int w5_dt_to_epoch(const W5DateTime *dt, int unit, int64_t *out) {
+    if (!dt || !out || unit < 0 || unit > 12) return -1;
+    if (dt->year < -15999 || dt->year > 15999) return -1;
+    if (unit == 0) { *out = (int64_t)dt->year - 1970LL; return 0; }
+    if (unit == 1) { *out = ((int64_t)dt->year - 1970LL) * 12LL + (int64_t)(dt->month - 1); return 0; }
+    int64_t days = w5tt_days_from_civil(dt->year, dt->month ? dt->month : 1, dt->day ? dt->day : 1);
+    if (unit == 2) { *out = days / 7LL; return 0; }
+    if (unit == 3) { *out = days; return 0; }
+    if (unit == 4) { *out = days * 24LL + dt->hour; return 0; }
+    if (unit == 5) { *out = (days * 24LL + dt->hour) * 60LL + dt->minute; return 0; }
+    __int128 v = (__int128)days * 86400 + dt->hour * 3600 + dt->minute * 60 + dt->second;
+    if (unit >= 7) v = v * 1000 + dt->ms;
+    if (unit >= 8) v = v * 1000 + dt->us;
+    if (unit >= 9) v = v * 1000 + dt->ns;
+    if (unit >= 10) v = v * 1000 + dt->ps;
+    if (unit >= 11) v = v * 1000 + dt->fs;
+    if (unit >= 12) v = v * 1000 + dt->as_;
+    if (v <= INT64_MIN || v > INT64_MAX) return -1;
+    *out = (int64_t)v;
+    return 0;
+}
+
+static inline uint16_t w5tt_field(const W5DateTime *d, int lv) {
+    switch (lv) {
+    case 0: return w5_year_encode(d->year);
+    case 1: return d->month;
+    case 2: return d->day;
+    case 3: return d->hour;
+    case 4: return d->minute;
+    case 5: return d->second;
+    case 6: return d->ms;
+    case 7: return d->us;
+    case 8: return d->ns;
+    case 9: return d->ps;
+    case 10: return d->fs;
+    default: return d->as_;
+    }
+}
+static inline void w5tt_set_field(W5DateTime *d, int lv, uint16_t v) {
+    switch (lv) {
+    case 0: { int l = 0, b = 0; d->year = w5_year_decode(v, &l, &b); d->is_leap = (uint8_t)l; d->is_bce = (uint8_t)b; break; }
+    case 1: d->month = (uint8_t)v; break;
+    case 2: d->day = (uint8_t)v; break;
+    case 3: d->hour = (uint8_t)v; break;
+    case 4: d->minute = (uint8_t)v; break;
+    case 5: d->second = (uint8_t)v; break;
+    case 6: d->ms = v; break;
+    case 7: d->us = v; break;
+    case 8: d->ns = v; break;
+    case 9: d->ps = v; break;
+    case 10: d->fs = v; break;
+    default: d->as_ = v; break;
+    }
+}
+static inline int w5tt_cmp_dt(const W5DateTime *a, const W5DateTime *b) {
+    if (a->year != b->year) return a->year < b->year ? -1 : 1;
+    if (a->month != b->month) return a->month < b->month ? -1 : 1;
+    if (a->day != b->day) return a->day < b->day ? -1 : 1;
+    if (a->hour != b->hour) return a->hour < b->hour ? -1 : 1;
+    if (a->minute != b->minute) return a->minute < b->minute ? -1 : 1;
+    if (a->second != b->second) return a->second < b->second ? -1 : 1;
+    if (a->ms != b->ms) return a->ms < b->ms ? -1 : 1;
+    if (a->us != b->us) return a->us < b->us ? -1 : 1;
+    if (a->ns != b->ns) return a->ns < b->ns ? -1 : 1;
+    if (a->ps != b->ps) return a->ps < b->ps ? -1 : 1;
+    if (a->fs != b->fs) return a->fs < b->fs ? -1 : 1;
+    return (a->as_ > b->as_) - (a->as_ < b->as_);
+}
+static inline int w5tt_cmp_key(int lv, uint16_t a, uint16_t b) {
+    if (lv == 0) {
+        int32_t ya = w5_year_decode(a, NULL, NULL), yb = w5_year_decode(b, NULL, NULL);
+        return (ya > yb) - (ya < yb);
+    }
+    return (a > b) - (a < b);
+}
+typedef struct { const W5DateTime *dts; uint64_t idx; } TTItem;
+static int w5tt_cmp_item(const void *p, const void *q) {
+    const TTItem *a = (const TTItem *)p, *b = (const TTItem *)q;
+    int c = w5tt_cmp_dt(&a->dts[a->idx], &b->dts[b->idx]);
+    return c ? c : (a->idx > b->idx) - (a->idx < b->idx);
+}
+static inline void w5tt_put_bits(W5Buf *b, uint64_t *acc, int *nbits, uint16_t v, int w) {
+    *acc |= (uint64_t)v << *nbits;
+    *nbits += w;
+    while (*nbits >= 8) { w5buf_u8(b, (uint8_t)(*acc & 0xFFu)); *acc >>= 8; *nbits -= 8; }
+}
+static inline void w5tt_put_uleb(W5Buf *b, uint32_t v) {
+    do { uint8_t c = (uint8_t)(v & 0x7Fu); v >>= 7; if (v) c |= 0x80u; w5buf_u8(b, c); } while (v);
+}
+
+int w5tt_build(const W5DateTime *dts, uint64_t n, const uint8_t *valid, int unit,
+               uint8_t **tree_out, uint64_t *tree_len, uint32_t *ids_out,
+               uint32_t *n_unique_out, int *has_nat_out, char *err, size_t errlen) {
+    *tree_out = NULL; *tree_len = 0; *n_unique_out = 0; *has_nat_out = 0;
+    if (unit < 0 || unit > 12) { if (err && errlen) snprintf(err, errlen, "bad datetime unit"); return -1; }
+    uint16_t mask = 1u; /* year always active */
+    int has_nat = 0;
+    TTItem *items = (TTItem *)w5_alloc((n ? n : 1) * sizeof *items);
+    uint64_t m = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (valid && !valid[i]) { has_nat = 1; continue; }
+        const W5DateTime *d = &dts[i];
+        if (d->month > 1) mask |= 1u << 1;
+        if (d->day > 1) mask |= 1u << 2;
+        if (d->hour) mask |= 1u << 3;
+        if (d->minute) mask |= 1u << 4;
+        if (d->second) mask |= 1u << 5;
+        if (d->ms) mask |= 1u << 6;
+        if (d->us) mask |= 1u << 7;
+        if (d->ns) mask |= 1u << 8;
+        if (d->ps) mask |= 1u << 9;
+        if (d->fs) mask |= 1u << 10;
+        if (d->as_) mask |= 1u << 11;
+        items[m++] = (TTItem){dts, i};
+    }
+    if (m > 1) qsort(items, m, sizeof *items, w5tt_cmp_item);
+    /* collect unique indices in sorted order and assign ids */
+    uint64_t *u_idx = (uint64_t *)w5_alloc((m ? m : 1) * sizeof *u_idx);
+    uint32_t U = 0;
+    for (uint64_t i = 0; i < m; i++) {
+        if (!U || w5tt_cmp_dt(&dts[items[i].idx], &dts[u_idx[U - 1]]) != 0) {
+            u_idx[U++] = items[i].idx;
+        }
+        if (ids_out) ids_out[items[i].idx] = U - 1;
+    }
+    if (ids_out && has_nat) {
+        for (uint64_t i = 0; i < n; i++) if (valid && !valid[i]) ids_out[i] = U;
+    }
+    free(items);
+
+    int levels[12], D = 0;
+    for (int lv = 0; lv < 12; lv++) if (mask & (1u << lv)) levels[D++] = lv;
+
+    /* build per-level node arrays & child counts from sorted unique entries */
+    uint16_t *vals[12] = {0};
+    uint32_t *ccnt[12] = {0};
+    uint32_t cnt[12] = {0};
+    uint32_t *prev_node = NULL;
+    if (U > 0) {
+        prev_node = (uint32_t *)w5_zalloc(U * 4);
+        for (int j = 0; j < D; j++) {
+            int lv = levels[j];
+            vals[j] = (uint16_t *)w5_alloc(U * 2);
+            ccnt[j] = (uint32_t *)w5_zalloc(U * 4);
+            uint32_t *cur_node = (uint32_t *)w5_alloc(U * 4);
+            uint32_t nc = 0;
+            for (uint32_t u = 0; u < U; u++) {
+                uint16_t v = w5tt_field(&dts[u_idx[u]], lv);
+                if (!u || prev_node[u] != prev_node[u - 1] || v != vals[j][nc - 1]) {
+                    vals[j][nc] = v;
+                    if (j > 0) ccnt[j - 1][prev_node[u]]++;
+                    nc++;
+                }
+                cur_node[u] = nc - 1;
+            }
+            cnt[j] = nc;
+            free(prev_node);
+            prev_node = cur_node;
+        }
+        free(prev_node);
+    }
+    free(u_idx);
+
+    W5Buf out = {0};
+    w5buf_put(&out, "DTR5", 4);
+    w5buf_u8(&out, 1);
+    w5buf_u8(&out, (uint8_t)unit);
+    w5buf_u16(&out, mask);
+    w5buf_u32(&out, U);
+    w5buf_u32(&out, has_nat ? 1u : 0u);
+    for (int j = 0; j < D; j++) w5buf_u32(&out, cnt[j]);
+    for (int j = 0; j < D; j++) {
+        int bw = W5TT_BITS[levels[j]];
+        uint64_t acc = 0; int nbits = 0;
+        for (uint32_t k = 0; k < cnt[j]; k++) w5tt_put_bits(&out, &acc, &nbits, vals[j][k], bw);
+        if (nbits) w5buf_u8(&out, (uint8_t)(acc & 0xFFu));
+        if (j + 1 < D) for (uint32_t k = 0; k < cnt[j]; k++) w5tt_put_uleb(&out, ccnt[j][k]);
+    }
+    for (int j = 0; j < D; j++) { free(vals[j]); free(ccnt[j]); }
+    *tree_out = out.p;
+    *tree_len = out.n;
+    *n_unique_out = U;
+    *has_nat_out = has_nat;
+    return 0;
+}
+
+struct W5TimeTree {
+    uint8_t unit, depth, has_nat;
+    uint16_t mask;
+    uint32_t n_unique;
+    int levels[12];
+    uint32_t cnt[12];
+    uint16_t *vals[12];
+    uint32_t *child_off[12]; /* length cnt[j] + 1 for j < depth - 1 */
+    uint32_t *parent[12];    /* length cnt[j] for j > 0 */
+};
+
+static inline uint32_t w5tt_get_bits(const uint8_t *p, uint64_t *bit_pos, int w) {
+    uint64_t bp = *bit_pos;
+    uint32_t v = 0;
+    for (int b = 0; b < w; b++, bp++) {
+        v |= (uint32_t)((p[bp >> 3] >> (bp & 7)) & 1u) << b;
+    }
+    *bit_pos = bp;
+    return v;
+}
+W5TimeTree *w5tt_open(const uint8_t *buf, uint64_t len, char *err, size_t errlen) {
+    if (!buf || len < 16 || memcmp(buf, "DTR5", 4)) { if (err && errlen) snprintf(err, errlen, "bad time tree"); return NULL; }
+    uint8_t ver = buf[4], unit = buf[5];
+    uint16_t mask; uint32_t U, flags;
+    memcpy(&mask, buf + 6, 2); memcpy(&U, buf + 8, 4); memcpy(&flags, buf + 12, 4);
+    if (ver != 1 || unit > 12 || !(mask & 1u) || (mask & ~0x0FFFu) || (flags & ~1u)) {
+        if (err && errlen) snprintf(err, errlen, "bad time tree header");
+        return NULL;
+    }
+    W5TimeTree *t = (W5TimeTree *)w5_zalloc(sizeof *t);
+    t->unit = unit; t->mask = mask; t->n_unique = U; t->has_nat = (uint8_t)(flags & 1u);
+    int D = 0;
+    for (int lv = 0; lv < 12; lv++) if (mask & (1u << lv)) t->levels[D++] = lv;
+    t->depth = (uint8_t)D;
+    uint64_t at = 16;
+    if (at + 4ull * (uint64_t)D > len) goto bad;
+    for (int j = 0; j < D; j++) { memcpy(&t->cnt[j], buf + at, 4); at += 4; }
+    if (t->cnt[D - 1] != U) goto bad;
+    for (int j = 0; j < D; j++) {
+        uint32_t c = t->cnt[j];
+        int bw = W5TT_BITS[t->levels[j]];
+        uint64_t vbytes = ((uint64_t)c * (uint64_t)bw + 7ull) >> 3;
+        if (at + vbytes > len) goto bad;
+        t->vals[j] = (uint16_t *)w5_alloc((c ? c : 1) * 2);
+        uint64_t bp = 0;
+        for (uint32_t k = 0; k < c; k++) t->vals[j][k] = (uint16_t)w5tt_get_bits(buf + at, &bp, bw);
+        at += vbytes;
+        if (j + 1 < D) {
+            t->child_off[j] = (uint32_t *)w5_alloc((uint64_t)(c + 1) * 4);
+            t->parent[j + 1] = (uint32_t *)w5_alloc((t->cnt[j + 1] ? t->cnt[j + 1] : 1) * 4);
+            uint64_t off = 0;
+            for (uint32_t k = 0; k < c; k++) {
+                t->child_off[j][k] = (uint32_t)off;
+                uint32_t v = 0, shift = 0;
+                for (;;) {
+                    if (at >= len || shift > 28) goto bad;
+                    uint8_t byte = buf[at++];
+                    v |= (uint32_t)(byte & 0x7Fu) << shift;
+                    if (!(byte & 0x80u)) break;
+                    shift += 7;
+                }
+                if (!v || off + v > t->cnt[j + 1]) goto bad;
+                for (uint32_t z = 0; z < v; z++) t->parent[j + 1][off + z] = k;
+                off += v;
+            }
+            if (off != t->cnt[j + 1]) goto bad;
+            t->child_off[j][c] = (uint32_t)off;
+        }
+    }
+    if (at != len) goto bad;
+    return t;
+bad:
+    w5tt_close(t);
+    if (err && errlen) snprintf(err, errlen, "corrupt time tree");
+    return NULL;
+}
+void w5tt_close(W5TimeTree *t) {
+    if (!t) return;
+    for (int j = 0; j < 12; j++) { free(t->vals[j]); free(t->child_off[j]); free(t->parent[j]); }
+    free(t);
+}
+uint32_t w5tt_count(const W5TimeTree *t) { return t ? t->n_unique : 0; }
+uint16_t w5tt_level_mask(const W5TimeTree *t) { return t ? t->mask : 0; }
+int w5tt_has_nat(const W5TimeTree *t) { return t ? t->has_nat : 0; }
+
+int w5tt_reverse(const W5TimeTree *t, uint32_t leaf_id, W5DateTime *out) {
+    if (!t || !out || leaf_id >= t->n_unique) return -1;
+    memset(out, 0, sizeof *out);
+    out->month = 1; out->day = 1;
+    uint32_t idx = leaf_id;
+    for (int j = (int)t->depth - 1; j >= 0; j--) {
+        w5tt_set_field(out, t->levels[j], t->vals[j][idx]);
+        if (j > 0) idx = t->parent[j][idx];
+    }
+    return 0;
+}
+int64_t w5tt_lookup(const W5TimeTree *t, const W5DateTime *dt) {
+    if (!t || !dt || !t->n_unique) return -1;
+    for (int lv = 0; lv < 12; lv++) {
+        if (!(t->mask & (1u << lv))) {
+            uint16_t def = (lv == 1 || lv == 2) ? 1 : 0;
+            if (w5tt_field(dt, lv) != def) return -1;
+        }
+    }
+    uint32_t lo = 0, hi = t->cnt[0];
+    for (int j = 0; j < (int)t->depth; j++) {
+        int lv = t->levels[j];
+        uint16_t key = w5tt_field(dt, lv);
+        uint32_t a = lo, b = hi, found = UINT32_MAX;
+        while (a < b) {
+            uint32_t mid = a + (b - a) / 2;
+            int cmp = w5tt_cmp_key(lv, t->vals[j][mid], key);
+            if (cmp == 0) { found = mid; break; }
+            if (cmp < 0) a = mid + 1; else b = mid;
+        }
+        if (found == UINT32_MAX) return -1;
+        if (j + 1 == (int)t->depth) return (int64_t)found;
+        lo = t->child_off[j][found];
+        hi = t->child_off[j][found + 1];
+    }
+    return -1;
+}
+int w5tt_range(const W5TimeTree *t, const W5DateTime *lo_dt, const W5DateTime *hi_dt, uint32_t *first_id, uint32_t *last_id) {
+    if (!t || !lo_dt || !hi_dt || !t->n_unique || w5tt_cmp_dt(lo_dt, hi_dt) > 0) return 0;
+    uint32_t a = 0, b = t->n_unique;
+    while (a < b) {
+        uint32_t mid = a + (b - a) / 2;
+        W5DateTime d;
+        w5tt_reverse(t, mid, &d);
+        if (w5tt_cmp_dt(&d, lo_dt) < 0) a = mid + 1; else b = mid;
+    }
+    uint32_t f = a;
+    if (f >= t->n_unique) return 0;
+    a = f; b = t->n_unique;
+    while (a < b) {
+        uint32_t mid = a + (b - a) / 2;
+        W5DateTime d;
+        w5tt_reverse(t, mid, &d);
+        if (w5tt_cmp_dt(&d, hi_dt) <= 0) a = mid + 1; else b = mid;
+    }
+    if (a <= f) return 0;
+    *first_id = f;
+    *last_id = a - 1;
+    return 1;
+}
+
+/* ================================================================================================================================ */
+
 /* One whole write: sort by a column, build the stored columns, encode, assemble (vcol.v5.write). */
 
 void w5_write_defaults(W5Write *w) {
@@ -22891,7 +23398,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
                 for (uint32_t z = 0; z < next_all; z++) if (ext[z].column == (int32_t)scol && ext[z].name_len == 12 && !memcmp(ext[z].name, "vcol.hashdir", 12)) { dup = 1; break; }
                 if (dup) continue;
                 uint32_t tcol = scol;
-                if (in[idx].kind == W5I_TEXT) {
+                if (in[idx].kind == W5I_TEXT || in[idx].kind == W5I_DATETIME) {
                     uint32_t ends_c = W5_NONE, idx_c = W5_NONE;
                     for (uint32_t j = 0; j < ncols; j++) {
                         if (c[j].parent == scol && c[j].role == W5R_INDEX) idx_c = j;
@@ -23060,7 +23567,7 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     NEED(by[INDEX] == by[UNIQUE], "an index needs unique values");
     int stored = c->width && (c->parts || !c->rows);
     int simple = (d < 0xE0 && d != T_TEXT) || d >= T_DEC || d == 0xE8 || d == 0xE9;
-    if (simple && c->role != KEYS) {
+    if (simple && c->role != KEYS && !(d == 0x43 && by[INDEX] && by[UNIQUE])) {
         NEED(stored, "a column has no data");
         NEED(d == 0xE8 || d == 0xE9 ? c->elem == 0x50 || c->elem == 0x51 : c->elem == (d >= T_DEC ? 0x43 : d), "a column does not hold the type its column table says");
     }
@@ -23588,6 +24095,49 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
         return rd_values(r, (uint32_t)a, start, count, o->video, err, errlen) || rd_values(r, (uint32_t)b, start, count, o->audio, err, errlen) ? -1 : 0;
     }
     if (is_media(d)) return arrays(r, i, start, count, o, err, errlen);
+    if (d == 0x43 && rd_kid(r, i, INDEX) >= 0 && rd_kid(r, i, UNIQUE) >= 0) {
+        int xc = rd_kid(r, i, INDEX), uc = rd_kid(r, i, UNIQUE);
+        WJDoc dd; wj_init(&dd);
+        int64_t m = meta(r, i, &dd);
+        if (m == -2) { wj_free(&dd); return rd_fail(err, errlen, "bad column settings"); }
+        int64_t u = meta_get(&dd, m, "datetime");
+        static const char *units[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+        int unit = -1;
+        if (u >= 0) for (int q = 0; q < 10; q++) if (dd.node[u].t == WJ_STR && dd.node[u].v.s.b == strlen(units[q]) && !memcmp(dd.text + dd.node[u].v.s.a, units[q], dd.node[u].v.s.b)) unit = q;
+        wj_free(&dd);
+        NEED(unit >= 0, "bad datetime unit");
+        uint8_t *tbuf = raw1(r, (uint32_t)uc, 0, r->c[uc].rows, err, errlen);
+        if (!tbuf) return -1;
+        W5TimeTree *tt = w5tt_open(tbuf, r->c[uc].rows, err, errlen);
+        free(tbuf);
+        if (!tt) return -1;
+        uint32_t U = w5tt_count(tt);
+        uint8_t *ib = raw1(r, (uint32_t)xc, start, count, err, errlen);
+        if (!ib) { w5tt_close(tt); return -1; }
+        int64_t *vals = (int64_t *)xmalloc(count * 8 + 8);
+        int iw = (int)r->c[xc].width;
+        int64_t *cache = NULL;
+        if (U && count > U / 4) {
+            cache = (int64_t *)xmalloc((uint64_t)U * 8);
+            for (uint32_t q = 0; q < U; q++) {
+                W5DateTime dt;
+                if (w5tt_reverse(tt, q, &dt) || w5_dt_to_epoch(&dt, unit, &cache[q])) { free(cache); free(vals); free(ib); w5tt_close(tt); return rd_fail(err, errlen, "bad time tree entry"); }
+            }
+        }
+        for (uint64_t q = 0; q < count; q++) {
+            uint64_t id = get_u(ib + q * (uint64_t)iw, iw);
+            if (id == U && w5tt_has_nat(tt)) { vals[q] = INT64_MIN; continue; }
+            if (id >= U) { free(cache); free(vals); free(ib); w5tt_close(tt); return rd_fail(err, errlen, "datetime index out of range"); }
+            if (cache) vals[q] = cache[id];
+            else {
+                W5DateTime dt;
+                if (w5tt_reverse(tt, (uint32_t)id, &dt) || w5_dt_to_epoch(&dt, unit, &vals[q])) { free(cache); free(vals); free(ib); w5tt_close(tt); return rd_fail(err, errlen, "bad time tree entry"); }
+            }
+        }
+        free(cache); free(ib); w5tt_close(tt);
+        o->kind = W5V_DATETIME; o->unit = unit; o->data = (uint8_t *)vals; o->w = 8; o->k = 'i'; o->rows = count; o->dtype = d;
+        return 0;
+    }
     uint64_t width;
     o->data = rd_rows_of(r, i, start, count, &width, err, errlen);
     if (!o->data) return -1;
@@ -24441,8 +24991,9 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
         free(hmask);
         if (rc) return -1;
     } else {
-        if (!c->width || c->rank || ((d >= 0xE0 && d < T_DEC) || d == T_TEXT)) return rd2_fail(err, errlen, "find does not take a column of type %s", w5r_type_name(d));
-        int w = (int)c->width;
+        int is_tt = (d == 0x43 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0);
+        if ((!c->width && !is_tt) || c->rank || ((d >= 0xE0 && d < T_DEC) || d == T_TEXT)) return rd2_fail(err, errlen, "find does not take a column of type %s", w5r_type_name(d));
+        int w = is_tt ? 8 : (int)c->width;
         char kind = d == 0x61 || d == 0x62 || d == 0x63 ? 'f' : (d >= 0x40 && d <= 0x43) || d >= T_DEC ? 'i' : 'u';
         Bound lo = {kind, 0, 0, 0}, hi = {kind, 0, 0, 0};
         __int128 a, b;
@@ -24496,16 +25047,36 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             lo.u = (uint64_t)a; hi.u = (uint64_t)b;
         } else if (!(lo.f <= hi.f)) return 0;
         uint8_t *hmask = NULL; uint32_t hnchunks = 0;
-        if (kind == 'i' && exact && lo.i == hi.i) hdi5_lookup_num(r, k, i, 'i', (uint64_t)lo.i, &hmask, &hnchunks);
-        else if (kind == 'u' && exact && lo.u == hi.u) hdi5_lookup_num(r, k, i, 'u', lo.u, &hmask, &hnchunks);
-        else if (kind == 'f' && exact && lo.f == hi.f && !isnan(lo.f)) {
-            double dv = lo.f == 0.0 ? 0.0 : lo.f;
-            uint64_t bits; memcpy(&bits, &dv, 8);
-            hdi5_lookup_num(r, k, i, 'f', bits, &hmask, &hnchunks);
+        if (d == 0x43 && unit >= 0 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0) {
+            int xc = w5r_kid(r, i, rd2_INDEX), uc = w5r_kid(r, i, rd2_UNIQUE);
+            uint8_t *tbuf = w5r_raw(r, (uint32_t)uc, &(uint64_t){0}, &cs[uc].rows, 1, err, errlen);
+            if (!tbuf) return -1;
+            W5TimeTree *tt = w5tt_open(tbuf, cs[uc].rows, err, errlen);
+            free(tbuf);
+            if (!tt) return -1;
+            W5DateTime lo_dt, hi_dt;
+            if (w5_epoch_to_dt(lo.i, unit, &lo_dt) || w5_epoch_to_dt(hi.i, unit, &hi_dt)) { w5tt_close(tt); return 0; }
+            uint32_t f_id = 0, l_id = 0;
+            int has_r = w5tt_range(tt, &lo_dt, &hi_dt, &f_id, &l_id);
+            w5tt_close(tt);
+            if (!has_r) return 0;
+            if (exact && lo.i == hi.i) hdi5_lookup_num(r, k, (uint32_t)xc, 'i', (uint64_t)lo.i, &hmask, &hnchunks);
+            Bound ilo = {'u', 0, f_id, 0}, ihi = {'u', 0, l_id, 0};
+            int rc = scan(r, (uint32_t)xc, 'u', (int)cs[xc].width, ilo, ihi, NULL, 0, hmask, &got, &ng, err, errlen);
+            free(hmask);
+            if (rc) return -1;
+        } else {
+            if (kind == 'i' && exact && lo.i == hi.i) hdi5_lookup_num(r, k, i, 'i', (uint64_t)lo.i, &hmask, &hnchunks);
+            else if (kind == 'u' && exact && lo.u == hi.u) hdi5_lookup_num(r, k, i, 'u', lo.u, &hmask, &hnchunks);
+            else if (kind == 'f' && exact && lo.f == hi.f && !isnan(lo.f)) {
+                double dv = lo.f == 0.0 ? 0.0 : lo.f;
+                uint64_t bits; memcpy(&bits, &dv, 8);
+                hdi5_lookup_num(r, k, i, 'f', bits, &hmask, &hnchunks);
+            }
+            int rc = scan(r, i, kind, w, lo, hi, NULL, 0, hmask, &got, &ng, err, errlen);
+            free(hmask);
+            if (rc) return -1;
         }
-        int rc = scan(r, i, kind, w, lo, hi, NULL, 0, hmask, &got, &ng, err, errlen);
-        free(hmask);
-        if (rc) return -1;
     }
     int v = w5r_kid(r, i, rd2_VALID);
     if (v >= 0 && ng) {

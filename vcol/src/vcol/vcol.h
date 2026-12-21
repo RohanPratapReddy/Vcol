@@ -1572,6 +1572,32 @@ int w5_read_jsonl(const char *path, W5In **cols, uint32_t *n, W5Keep *keep, char
  * escape: CSV text that a spreadsheet would run as a formula (= + - @) gets a leading ' */
 int w5_dump(W5Many *s, const char *const *columns, uint32_t k, const uint64_t *rows, uint64_t m, int64_t limit, int jsonl, int row_id, int escape, FILE *out, char *err, size_t errlen);
 
+/* Dynamic unique-value time-tree ("DTR5") for datetime columns:
+ *   year (16b: 2b flags [bit15=leap, bit14=bce] | 4b millennium | 2b 256-yr timeframe | 8b offset)
+ *   month (4b), day (5b), hour (5b), minute (6b), second (6b), ms/us/ns/ps/fs/as (10b each).
+ * Only levels present/non-zero in the data are stored (dynamic level_mask). */
+typedef struct {
+    int32_t year;
+    uint8_t is_leap, is_bce, month, day, hour, minute, second;
+    uint16_t ms, us, ns, ps, fs, as_;
+} W5DateTime;
+typedef struct W5TimeTree W5TimeTree;
+uint16_t w5_year_encode(int32_t year);
+int32_t w5_year_decode(uint16_t code, int *is_leap, int *is_bce);
+int w5_epoch_to_dt(int64_t val, int unit, W5DateTime *out);
+int w5_dt_to_epoch(const W5DateTime *dt, int unit, int64_t *out);
+int w5tt_build(const W5DateTime *dts, uint64_t n, const uint8_t *valid, int unit,
+               uint8_t **tree_out, uint64_t *tree_len, uint32_t *ids_out,
+               uint32_t *n_unique_out, int *has_nat_out, char *err, size_t errlen);
+W5TimeTree *w5tt_open(const uint8_t *buf, uint64_t len, char *err, size_t errlen);
+void w5tt_close(W5TimeTree *t);
+uint32_t w5tt_count(const W5TimeTree *t);
+uint16_t w5tt_level_mask(const W5TimeTree *t);
+int w5tt_has_nat(const W5TimeTree *t);
+int64_t w5tt_lookup(const W5TimeTree *t, const W5DateTime *dt);
+int w5tt_range(const W5TimeTree *t, const W5DateTime *lo, const W5DateTime *hi, uint32_t *first_id, uint32_t *last_id);
+int w5tt_reverse(const W5TimeTree *t, uint32_t leaf_id, W5DateTime *out);
+
 /* A second, independent reader of version 5 files (SPEC.md section 19), ported from the Python reader vcol/v5py.py and vcol/gsrvqpy.py.
  * It shares no code with the main reader (src/vcol/vcol.c). Its purpose is checking: src/tests/cross.c
  * reads every file with both and requires the same verdict and the same bytes. It is slow and keeps little in memory.

@@ -560,6 +560,93 @@ static void test_parallel_and_fast_path(void) {
     free(a); free(b); free(low);
 }
 
+static void test_timetree(void) {
+    /* 1. Year encoding/decoding: leap, non-leap century, BCE, millennium & 256-yr timeframe boundaries */
+    int32_t ys[] = {0, 1, 255, 256, 511, 512, 767, 768, 999, 1000, 1900, 1970, 2000, 2024, 2100, 15999, -44, -2000, -15999};
+    for (size_t i = 0; i < sizeof ys / sizeof *ys; i++) {
+        uint16_t code = w5_year_encode(ys[i]);
+        int leap = 0, bce = 0;
+        int32_t dec = w5_year_decode(code, &leap, &bce);
+        CHECKF(dec == ys[i], "year roundtrip %d -> %d (code=0x%04x)", ys[i], dec, code);
+        CHECKF(bce == (ys[i] < 0), "bce flag %d", ys[i]);
+        int exp_leap = (ys[i] % 4 == 0 && ys[i] % 100 != 0) || (ys[i] % 400 == 0);
+        CHECKF(leap == exp_leap, "leap flag %d", ys[i]);
+    }
+
+    /* 2. Dynamic level pruning: date-only (year/month/day -> 0x0007) */
+    W5DateTime d_date[4] = {
+        {.year = 2024, .month = 2, .day = 29},
+        {.year = 2024, .month = 1, .day = 1},
+        {.year = 2024, .month = 2, .day = 29},
+        {.year = 2025, .month = 12, .day = 31},
+    };
+    uint8_t *tbuf = NULL; uint64_t tlen = 0; uint32_t ids[4] = {0}, U = 0; int hn = 0;
+    char e[256] = "";
+    CHECKF(w5tt_build(d_date, 4, NULL, 3, &tbuf, &tlen, ids, &U, &hn, e, sizeof e) == 0, "tt date build: %s", e);
+    CHECK(U == 3 && !hn, "date unique count");
+    CHECK(ids[0] == ids[2] && ids[1] < ids[0] && ids[0] < ids[3], "date sorted ids");
+    W5TimeTree *tt = w5tt_open(tbuf, tlen, e, sizeof e);
+    CHECKF(tt != NULL, "tt date open: %s", e);
+    CHECKF(w5tt_level_mask(tt) == 0x0007u, "date mask=0x%04x", w5tt_level_mask(tt));
+    for (int i = 0; i < 4; i++) {
+        CHECK(w5tt_lookup(tt, &d_date[i]) == (int64_t)ids[i], "tt date fwd");
+        W5DateTime rev;
+        CHECK(w5tt_reverse(tt, ids[i], &rev) == 0, "tt date rev");
+        CHECK(rev.year == d_date[i].year && rev.month == d_date[i].month && rev.day == d_date[i].day, "tt date rev match");
+    }
+    uint32_t f_id = 0, l_id = 0;
+    CHECK(w5tt_range(tt, &d_date[1], &d_date[0], &f_id, &l_id) && f_id == 0 && l_id == 1, "tt date range");
+    w5tt_close(tt); free(tbuf);
+
+    /* 3. Full 12-level sub-nanosecond (ps, fs, as -> mask 0x0FFF) */
+    W5DateTime d_full[2] = {
+        {.year = 2026, .month = 6, .day = 15, .hour = 12, .minute = 34, .second = 56, .ms = 789, .us = 123, .ns = 456, .ps = 321, .fs = 654, .as_ = 987},
+        {.year = 2026, .month = 6, .day = 15, .hour = 12, .minute = 34, .second = 56, .ms = 789, .us = 123, .ns = 456, .ps = 321, .fs = 654, .as_ = 988},
+    };
+    uint32_t id2[2] = {0};
+    CHECKF(w5tt_build(d_full, 2, NULL, 12, &tbuf, &tlen, id2, &U, &hn, e, sizeof e) == 0, "tt full build: %s", e);
+    tt = w5tt_open(tbuf, tlen, e, sizeof e);
+    CHECKF(tt != NULL && w5tt_level_mask(tt) == 0x0FFFu, "full 12-level mask=0x%04x", tt ? w5tt_level_mask(tt) : 0);
+    W5DateTime rev;
+    CHECK(w5tt_reverse(tt, 0, &rev) == 0 && rev.ps == 321 && rev.fs == 654 && rev.as_ == 987, "full rev sub-ns");
+    CHECK(w5tt_lookup(tt, &d_full[1]) == 1, "full fwd lookup");
+    w5tt_close(tt); free(tbuf);
+
+    /* 4. End-to-end v5 file round-trip + NaT + w5r_find + space savings on 100k repeated timestamps */
+    enum { N = 100000 };
+    int64_t *ts = (int64_t *)malloc(N * 8);
+    int64_t base = 1704067200000000LL; /* 2024-01-01T00:00:00Z in us */
+    for (int i = 0; i < N; i++) ts[i] = (i % 1000 == 0) ? INT64_MIN : base + (int64_t)(i % 64) * 3600000000LL;
+    W5In col = {0};
+    col.kind = W5I_DATETIME; col.name = (const uint8_t *)"ts"; col.name_len = 2; col.rows = N; col.values = ts; col.unit = 8;
+    char p[512]; tpath(p, sizeof p, "timetree.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "tt write: %s", e);
+    struct stat st; stat(p, &st);
+    CHECKF(st.st_size < 120000, "timetree should compress 800KB repeated timestamps far down: %lld bytes", (long long)st.st_size);
+
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "tt verify: %s", e);
+    W5Val v = {0};
+    CHECKF(w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "tt read: %s", e);
+    CHECK(v.kind == W5V_DATETIME && v.unit == 8, "tt meta");
+    for (int i = 0; i < N; i++) CHECKF(((int64_t *)v.data)[i] == ts[i], "tt val mismatch at %d", i);
+    w5v_free(&v);
+
+    /* range find on timetree */
+    char lo_s[64], hi_s[64];
+    snprintf(lo_s, sizeof lo_s, "%lld", (long long)(base + 5LL * 3600000000LL));
+    snprintf(hi_s, sizeof hi_s, "%lld", (long long)(base + 5LL * 3600000000LL));
+    uint64_t *found = NULL, nf = 0;
+    CHECKF(w5r_find(r, 0, (const uint8_t *)lo_s, strlen(lo_s), (const uint8_t *)hi_s, strlen(hi_s), &found, &nf, e, sizeof e) == 0, "tt find: %s", e);
+    uint64_t expect = 0;
+    for (int i = 0; i < N; i++) if (ts[i] == base + 5LL * 3600000000LL) expect++;
+    CHECKF(nf == expect, "tt find count %llu != %llu", (unsigned long long)nf, (unsigned long long)expect);
+    free(found);
+    w5r_close(r);
+    free(ts);
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
@@ -585,6 +672,7 @@ int main(void) {
     run_test("container_edits_and_repair", test_container_edits_and_repair);
     run_test("signatures_and_csv", test_signatures_and_csv);
     run_test("parallel_and_fast_path", test_parallel_and_fast_path);
+    run_test("timetree", test_timetree);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
