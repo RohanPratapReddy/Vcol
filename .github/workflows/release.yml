@@ -346,10 +346,7 @@ jobs:
   crates-publish:
     name: publish Rust crates to crates.io
     needs: version-check
-    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.test_only != true) && env.HAS_CARGO_TOKEN == 'true' }}
-    env:
-      HAS_CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -365,9 +362,15 @@ jobs:
           git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
           git checkout -q FETCH_HEAD
           git log --oneline -1
-      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
       - name: vendor C sources and publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
           mkdir -p crates/vcol-sys/csrc
           cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
           cargo publish -p vcol-sys --allow-dirty
