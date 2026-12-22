@@ -7,6 +7,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      test_only:
+        description: "Run sdist, wheels, c-archives, and TestPyPI only (skip PyPI, GitHub Release, crates.io)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read          # least privilege: jobs that need more (the publish jobs: id-token) say so themselves
@@ -45,6 +51,7 @@ jobs:
       - name: tag must equal the package version
         shell: bash
         env:
+          EVENT: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
         run: |
           v=$(python - <<'PY'
@@ -53,8 +60,12 @@ jobs:
           PY
           )
           i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/src/py/__init__.py)
-          echo "tag=$TAG pyproject=$v __version__=$i"
-          [ "$TAG" = "v$v" ] && [ "$v" = "$i" ]
+          echo "event=$EVENT tag=$TAG pyproject=$v __version__=$i"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            [ "$v" = "$i" ]
+          else
+            [ "$TAG" = "v$v" ] && [ "$v" = "$i" ]
+          fi
 
   sdist:
     name: source distribution
@@ -190,9 +201,14 @@ jobs:
           python-version: "3.12"
       - name: install the uploaded version and use it
         env:
+          EVENT: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
         run: |
-          v=${TAG#v}
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            v=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          else
+            v=${TAG#v}
+          fi
           python -m venv /tmp/tp
           ok=0
           for i in 1 2 3 4 5 6; do
@@ -210,6 +226,7 @@ jobs:
   publish:
     name: publish to PyPI
     needs: testpypi-install      # only after the TestPyPI upload installs and works
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: pypi            # protected in the repository settings; must match the pending publisher on PyPI
@@ -222,3 +239,136 @@ jobs:
           merge-multiple: true
       - run: ls -l dist
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+
+  c-archives:
+    name: C/C++ release archives (${{ matrix.target }})
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-latest
+            target: macos-arm64
+          - os: windows-latest
+            target: windows-x64
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - name: install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake zlib1g-dev libssl-dev pkg-config
+      - name: install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake openssl@3
+      - name: install dependencies (Windows MSYS2)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-openssl
+      - name: build static zstd
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export PATH="C:/msys64/ucrt64/bin:C:/msys64/usr/bin:$PATH"
+            CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          else
+            python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          fi
+      - name: configure, build, and package
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export PATH="C:/msys64/ucrt64/bin:C:/msys64/usr/bin:$PATH"
+            export CC=gcc
+          fi
+          CMAKE_ARGS=(-DVCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/pkg/libvcol-${TAG}-${TARGET}" -DCMAKE_BUILD_TYPE=Release)
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            CMAKE_ARGS+=(-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)")
+          fi
+          cmake -S . -B "$RUNNER_TEMP/cmake-build" "${CMAKE_ARGS[@]}"
+          cmake --build "$RUNNER_TEMP/cmake-build" --parallel
+          cmake --install "$RUNNER_TEMP/cmake-build"
+          mkdir -p archives
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd "$RUNNER_TEMP/pkg" && 7z a -tzip "$GITHUB_WORKSPACE/archives/libvcol-${TAG}-${TARGET}.zip" "libvcol-${TAG}-${TARGET}")
+          else
+            tar -C "$RUNNER_TEMP/pkg" -czf "archives/libvcol-${TAG}-${TARGET}.tar.gz" "libvcol-${TAG}-${TARGET}"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: c-archive-${{ matrix.target }}
+          path: archives/*
+
+  github-release:
+    name: create GitHub Release
+    needs: [c-archives]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          path: archives
+          merge-multiple: true
+      - name: publish GitHub Release with C/C++ archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "vcol $TAG" --generate-notes
+          gh release upload "$TAG" -R "$REPO" --clobber archives/*
+
+  crates-publish:
+    name: publish Rust crates to crates.io
+    needs: version-check
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.test_only != true) && env.HAS_CARGO_TOKEN == 'true' }}
+    env:
+      HAS_CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
+      - name: vendor C sources and publish crates
+        run: |
+          mkdir -p crates/vcol-sys/csrc
+          cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
+          cargo publish -p vcol-sys --allow-dirty
+          cargo publish -p vcol --allow-dirty

@@ -57,22 +57,25 @@ $(B)/check.o: $(TOP)/src/vcol/check.c
 $(B)/cross: $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
-$(B)/make_vectors: $(REPO)/.dmp/conformance/make_vectors.c $(B)/vcol.o
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(REPO)/.dmp/conformance/make_vectors.c $(B)/vcol.o -o $@ $(LIBS)
+$(B)/make_vectors: $(TOP)/src/tests/make_vectors.c $(B)/vcol.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/make_vectors.c $(B)/vcol.o -o $@ $(LIBS)
 
 $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
+	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross
+check: $(B)/test $(B)/cross $(B)/make_vectors
+	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
 
 SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
-asan:
+asan: $(B)/make_vectors
+	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	mkdir -p $(B)/asan
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/asan/vcol.o
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/asan/vcol.o -o $(B)/asan/test $(LIBS)

@@ -1,0 +1,19 @@
+{
+  "name": "vcol",
+  "version": "0.0.0",
+  "description": "Volumetric columnar storage format (.vcol v5) C11 library",
+  "homepage": "https://github.com/RohanPratapReddy/Vcol",
+  "dependencies": [
+    "openssl",
+    "zlib",
+    "zstd",
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

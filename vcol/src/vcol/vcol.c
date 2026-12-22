@@ -15,10 +15,10 @@
 #include <string.h>
 #include <time.h>
 #include <setjmp.h>
-#include "vcol.h"
 #include <zlib.h>
 #include <zdict.h>
 #include <zstd.h>
+#include "vcol.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 

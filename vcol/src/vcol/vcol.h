@@ -1423,6 +1423,10 @@ void gsrvt_free_buf(void *ptr);
 }
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* patch store "VPS2": the rows of one array column cut into patches that are shared column wide, hierarchically.
  *   - a patch equal to a stored one is only its index; an all zero patch or delta is index 0 and stores nothing
  *   - a patch that resembles a stored one is that base plus a delta, and the delta is searched for the same way again (up to 8 deep)
@@ -2004,4 +2008,7 @@ int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *co
 /* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
 int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
+#ifdef __cplusplus
+}
+#endif
 #endif

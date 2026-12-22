@@ -1,0 +1,10 @@
+[package]
+name = "vcol-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-level FFI bindings to the vcol v5 C11 columnar storage library"
+links = "vcol"
+build = "build.rs"
+include = ["build.rs", "src/**", "csrc/**"]
