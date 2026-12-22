@@ -291,7 +291,7 @@ jobs:
           MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            MSYS2_ROOT="${MSYS2_LOC//\\//}"
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
           else
@@ -305,7 +305,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            MSYS2_ROOT="${MSYS2_LOC//\\//}"
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             export CC=gcc
           fi
