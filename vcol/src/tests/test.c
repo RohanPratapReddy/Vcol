@@ -1010,6 +1010,77 @@ static void test_unstructured_docs(void) {
     }
 }
 
+static void test_header_magic(void) {
+    char e[512] = "";
+    int64_t x[4] = {1, 2, 3, 4};
+    W5In col = mk_num("x", 'i', 8, x, 4, NULL);
+    char p[512]; tpath(p, sizeof p, "magic.vcol");
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "magic write: %s", e);
+
+    uint8_t hdr[VCOL_HDR_PREFIX_LEN];
+    FILE *fp = fopen(p, "rb");
+    CHECK(fp && fread(hdr, 1, sizeof hdr, fp) == sizeof hdr, "read header prefix");
+    if (fp) fclose(fp);
+
+    static const uint8_t want[34] = {
+        0x76, 0x6F, 0x6C, 0x75, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x20,
+        0x63, 0x6F, 0x6C, 0x75, 0x6D, 0x6E, 0x61, 0x72, 0x20,
+        0x73, 0x74, 0x6F, 0x72, 0x61, 0x67, 0x65, 0x20,
+        0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74
+    };
+    CHECK(!memcmp(hdr, want, 34), "magic bytecode matches");
+    CHECK(!memcmp(hdr + 34, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN), "version matches");
+    for (int i = 50; i < 56; i++) CHECK(hdr[i] == 0, "prefix pad zero");
+    CHECK(vcol_hdr_magic_ok(hdr) && vcol_hdr_prefix_ok(hdr), "prefix helpers accept valid header");
+
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "magic verify: %s", e);
+    W5Integrity ig = {0};
+    CHECK(w5r_integrity(r, &ig) == 0, "w5r_integrity");
+    int nz_h = 0, nz_m = 0, nz_d = 0;
+    for (int i = 0; i < 32; i++) { nz_h |= ig.hdr_sha256[i]; nz_m |= ig.meta_sha256[i]; nz_d |= ig.data_sha256[i]; }
+    CHECK(nz_h && nz_m && nz_d, "three SHA-256 digests populated");
+    CHECK(ig.hdr_ecc_bit == 0 && ig.meta_ecc_bit == 0 && ig.data_ecc_bit == 0, "ECC bit offsets 0 without FEC5");
+    w5r_close(r);
+
+    /* Leading footer at hlen must match trailing footer at total - 72 */
+    struct stat sb; stat(p, &sb);
+    uint64_t v_hlen = 0;
+    fp = fopen(p, "rb");
+    CHECK(fp && fseek(fp, VCOL_OFF_HLEN, SEEK_SET) == 0 && fread(&v_hlen, 8, 1, fp) == 1, "read hlen");
+    uint8_t lft[72] = {0}, tft[72] = {0};
+    CHECK(fp && fseek(fp, (long)v_hlen, SEEK_SET) == 0 && fread(lft, 1, 72, fp) == 72, "read leading footer");
+    CHECK(fp && fseek(fp, (long)(sb.st_size - 72), SEEK_SET) == 0 && fread(tft, 1, 72, fp) == 72, "read trailing footer");
+    if (fp) fclose(fp);
+    CHECK(!memcmp(lft, tft, 72) && !memcmp(lft, "VCLF", 4) && !memcmp(lft + 64, "FLCVFCLV", 8), "leading footer mirrors trailing footer");
+
+    /* Adding FEC5 populates all three ECC bit offsets from EOF */
+    CHECKF(w5_fec_add(p, 20, e, sizeof e) == 0, "magic fec_add: %s", e);
+    r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL && w5r_verify(r, e, sizeof e) == 0, "magic verify with fec: %s", e);
+    CHECK(w5r_integrity(r, &ig) == 0, "w5r_integrity with fec");
+    CHECK(ig.hdr_ecc_bit > 0 && ig.meta_ecc_bit > 0 && ig.data_ecc_bit > 0, "ECC bit offsets populated after fec_add");
+    CHECK((ig.hdr_ecc_bit % 8) == 0 && (ig.meta_ecc_bit % 8) == 0 && (ig.data_ecc_bit % 8) == 0, "ECC bit offsets byte-aligned");
+    w5r_close(r);
+
+    /* Corrupting any byte of the 34-byte magic must be rejected */
+    int fd = open(p, O_RDWR);
+    CHECK(fd >= 0, "open rw");
+    uint8_t bad = 'X';
+    CHECK(pwrite(fd, &bad, 1, 0) == 1, "corrupt byte 0");
+    close(fd);
+    CHECK(w5r_open(p, 0, 0, 2, e, sizeof e) == NULL, "corrupted magic must be refused");
+
+    /* Corrupting leading footer on a fresh file must be rejected */
+    char p2[512]; tpath(p2, sizeof p2, "magic_lft.vcol");
+    CHECKF(w5_write(p2, &col, 1, &w, e, sizeof e) == 0, "magic_lft write: %s", e);
+    fd = open(p2, O_RDWR);
+    CHECK(fd >= 0 && pwrite(fd, &bad, 1, (off_t)v_hlen) == 1, "corrupt leading footer");
+    if (fd >= 0) close(fd);
+    CHECK(w5r_open(p2, 0, 0, 2, e, sizeof e) == NULL, "corrupted leading footer must be refused");
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
@@ -1041,6 +1112,7 @@ int main(void) {
     run_test("fec_repair", test_fec_repair);
     run_test("append_columns", test_append_columns);
     run_test("unstructured_docs", test_unstructured_docs);
+    run_test("header_magic", test_header_magic);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

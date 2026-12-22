@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       # actions/checkout cannot fetch from this repository (SHA-256 git object format).
       # .github/actions/checkout-sha256 documents the same steps; a local action is not
@@ -46,9 +46,23 @@ jobs:
       - name: install dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install openssl@3
+      - name: install dependencies (Windows MSYS2)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib mingw-w64-x86_64-openssl make
       - name: build static zstd
-        run: python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          else
+            python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          fi
       - name: build, check, install
+        shell: bash
         run: |
           export ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include"
           export ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
@@ -59,7 +73,9 @@ jobs:
           fi
           make -f vcol/Makefile all ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           make -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
-          make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          fi
       - name: installed library works (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -140,6 +156,8 @@ jobs:
             python: "3.12"
           - os: ubuntu-24.04-arm
             python: "3.12"
+          - os: windows-latest
+            python: "3.12"
     steps:
       - name: checkout (SHA-256 repository)
         shell: bash
@@ -163,7 +181,19 @@ jobs:
       - name: install C libraries (macOS)
         if: runner.os == 'macOS'
         run: brew install openssl@3
+      - name: setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: install C libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vcpkg install zlib:x64-windows openssl:x64-windows --x-install-root="$RUNNER_TEMP/vcpkg"
+          echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
+          echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/vcpkg/x64-windows/bin" >> "$GITHUB_PATH"
       - name: build static zstd
+        shell: bash
         run: |
           python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
           echo "VCOL_STATIC_ZSTD=1" >> "$GITHUB_ENV"

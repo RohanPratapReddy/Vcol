@@ -3,18 +3,69 @@
 #define VCOL_H
 #include <stddef.h>
 #include <stdint.h>
-#include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
-/* File header version: 16 ASCII bytes vDDDD.DDDD.DDDDD. This release writes v0000.0000.00000.
- * Readers accept any digit in the D slots; 'v' and the two dots stay fixed. */
+/* File header prefix (56 bytes, 8-byte aligned):
+ *   0..33   34-byte magic: "volumetric columnar storage format"
+ *   34..49  16-byte ASCII version: vDDDD.DDDD.DDDDD (this release writes v0000.0000.00000)
+ *   50..55   6 reserved zero bytes */
+#define VCOL_HDR_MAGIC "volumetric columnar storage format"
+#define VCOL_HDR_MAGIC_LEN 34
 #define VCOL_HDR_VERSION "v0000.0000.00000"
 #define VCOL_HDR_VERSION_LEN 16
+#define VCOL_HDR_PAD_LEN 6
+#define VCOL_HDR_PREFIX_LEN (VCOL_HDR_MAGIC_LEN + VCOL_HDR_VERSION_LEN + VCOL_HDR_PAD_LEN)
+/* Integrity preamble immediately following the 56-byte prefix:
+ *   56..87    hdr_sha256       SHA-256 of [192 .. hlen)
+ *   88..95    hdr_ecc_bit_eof  u64 LE bit distance from EOF to header ECC parity (0 if none)
+ *   96..127   meta_sha256      SHA-256 of [hlen + 72 .. dstart)
+ *  128..135   meta_ecc_bit_eof u64 LE bit distance from EOF to metadata ECC parity (0 if none)
+ *  136..167   data_sha256      SHA-256 of [dstart .. total - 72) (data, blobs, models, master)
+ *  168..175   data_ecc_bit_eof u64 LE bit distance from EOF to data/blobs ECC parity (0 if none)
+ *  176..183   total            u64 LE total file length
+ *  184..191   hlen             u64 LE header length (multiple of 8, >= 368)
+ *  192..343   fixed body (152 bytes); 344..hlen tables (FIXED = 344)
+ *  hlen..hlen+72  leading footer copy (matches trailing footer at total - 72) */
+#define VCOL_OFF_HDR_SHA   56
+#define VCOL_OFF_HDR_ECC   88
+#define VCOL_OFF_META_SHA  96
+#define VCOL_OFF_META_ECC  128
+#define VCOL_OFF_DATA_SHA  136
+#define VCOL_OFF_DATA_ECC  168
+#define VCOL_OFF_TOTAL     176
+#define VCOL_OFF_HLEN      184
+#define VCOL_OFF_BODY      192
+
+typedef struct {
+    uint8_t hdr_sha256[32];
+    uint8_t meta_sha256[32];
+    uint8_t data_sha256[32];
+    uint64_t hdr_ecc_bit;
+    uint64_t meta_ecc_bit;
+    uint64_t data_ecc_bit;
+} W5Integrity;
+static inline int vcol_hdr_magic_ok(const uint8_t *p) {
+    static const uint8_t magic[VCOL_HDR_MAGIC_LEN] = {
+        0x76, 0x6F, 0x6C, 0x75, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x20,
+        0x63, 0x6F, 0x6C, 0x75, 0x6D, 0x6E, 0x61, 0x72, 0x20,
+        0x73, 0x74, 0x6F, 0x72, 0x61, 0x67, 0x65, 0x20,
+        0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74
+    };
+    return memcmp(p, magic, VCOL_HDR_MAGIC_LEN) == 0;
+}
 static inline int vcol_hdr_version_ok(const uint8_t *p) {
     if (p[0] != (uint8_t)'v' || p[5] != (uint8_t)'.' || p[10] != (uint8_t)'.') return 0;
     for (int i = 1; i < VCOL_HDR_VERSION_LEN; i++) {
         if (i == 5 || i == 10) continue;
         if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
+    }
+    return 1;
+}
+static inline int vcol_hdr_prefix_ok(const uint8_t *p) {
+    if (!vcol_hdr_magic_ok(p) || !vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN)) return 0;
+    for (int i = VCOL_HDR_MAGIC_LEN + VCOL_HDR_VERSION_LEN; i < VCOL_HDR_PREFIX_LEN; i++) {
+        if (p[i] != 0) return 0;
     }
     return 1;
 }
@@ -33,6 +84,13 @@ static inline int vcol_hdr_version_ok(const uint8_t *p) {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#include <malloc.h>
 #include <direct.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -46,6 +104,9 @@ static inline int vcol_hdr_version_ok(const uint8_t *p) {
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -82,6 +143,7 @@ static inline void v9_yield(void) { SwitchToThread(); }
 
 /* ------------------------------------------------------------------ threads (the subset of pthreads the sources use) */
 typedef struct { HANDLE h; } pthread_t;
+typedef struct { size_t stacksize; } pthread_attr_t;
 typedef SRWLOCK pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
 typedef INIT_ONCE pthread_once_t;
@@ -90,6 +152,10 @@ typedef struct { SRWLOCK m; CONDITION_VARIABLE c; int readers, writer; } pthread
 #define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
 #define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
 
+static inline int pthread_attr_init(pthread_attr_t *a) { if (a) a->stacksize = 0; return 0; }
+static inline int pthread_attr_setstacksize(pthread_attr_t *a, size_t sz) { if (a) a->stacksize = sz; return 0; }
+static inline int pthread_attr_destroy(pthread_attr_t *a) { (void)a; return 0; }
+
 typedef struct { void *(*fn)(void *); void *arg; } V9ThreadStart;
 static DWORD WINAPI v9_thread_main(LPVOID p) {
     V9ThreadStart s = *(V9ThreadStart *)p;
@@ -97,13 +163,13 @@ static DWORD WINAPI v9_thread_main(LPVOID p) {
     s.fn(s.arg);
     return 0;
 }
-static inline int pthread_create(pthread_t *t, const void *attr, void *(*fn)(void *), void *arg) {
-    (void)attr;
+static inline int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    SIZE_T stksz = (attr && attr->stacksize) ? (SIZE_T)attr->stacksize : ((SIZE_T)8 << 20);
     V9ThreadStart *s = (V9ThreadStart *)malloc(sizeof *s);
     if (!s) return ENOMEM;
     s->fn = fn;
     s->arg = arg;
-    t->h = CreateThread(NULL, (SIZE_T)8 << 20, v9_thread_main, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);      /* 8 MiB of address space, like Linux */
+    t->h = CreateThread(NULL, stksz, v9_thread_main, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);      /* 8 MiB of address space, like Linux */
     if (!t->h) { free(s); return EAGAIN; }
     return 0;
 }
@@ -195,6 +261,47 @@ static inline int v9_open(const char *path, int flags, ...) {
 }
 #define V9_EXCL_BUSY(e) ((e) == EEXIST || (e) == EACCES)
 static inline int v9_getpid(void) { return (int)_getpid(); }
+static inline int v9_close_fd(int fd) { return _close(fd); }
+static inline int64_t v9_read(int fd, void *buf, size_t n) {
+    return (int64_t)_read(fd, buf, (unsigned)(n > 0x40000000u ? 0x40000000u : n));
+}
+static inline int64_t v9_write(int fd, const void *buf, size_t n) {
+    return (int64_t)_write(fd, buf, (unsigned)(n > 0x40000000u ? 0x40000000u : n));
+}
+static inline int v9_ftruncate(int fd, uint64_t sz) { return _chsize_s(fd, (__int64)sz) == 0 ? 0 : -1; }
+static inline int v9_unlink(const char *path) { return _unlink(path); }
+static inline FILE *v9_fdopen(int fd, const char *mode) { return _fdopen(fd, mode); }
+static inline char *v9_strdup(const char *s) { return _strdup(s); }
+static inline int v9_strcasecmp(const char *a, const char *b) { return _stricmp(a, b); }
+static inline int v9_rename_replace(const char *from, const char *to) {
+    if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+    errno = EACCES;
+    return -1;
+}
+static inline int v9_flock_ex(int fd, int nonblock) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EWOULDBLOCK; return -1; }
+    return 0;
+}
+static inline int v9_flock_sh(int fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    if (!LockFileEx(h, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EACCES; return -1; }
+    return 0;
+}
+static inline int v9_funlock(int fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    return UnlockFileEx(h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov) ? 0 : -1;
+}
 static inline int v9_fsync(int fd) { return _commit(fd); }
 static inline void v9_fsync_dir(const char *dir) { (void)dir; }              /* NTFS journals the directory entry */
 static inline int v9_mkdir(const char *dir) { return _mkdir(dir); }
@@ -228,16 +335,38 @@ static inline long v9_pagesize(void) {                                       /* 
     GetSystemInfo(&si);
     return (long)si.dwAllocationGranularity;
 }
-BOOLEAN NTAPI SystemFunction036(PVOID, ULONG);                                /* RtlGenRandom (advapi32) */
+typedef BOOLEAN (NTAPI *V9RtlGenRandomFn)(PVOID, ULONG);
+static inline int v9_random_bytes(void *buf, size_t n) {
+    static V9RtlGenRandomFn fn;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!fn) {
+        HMODULE mod = GetModuleHandleA("advapi32.dll");
+        if (!mod) mod = LoadLibraryA("advapi32.dll");
+        if (mod) {
+            V9RtlGenRandomFn p = (V9RtlGenRandomFn)(void *)GetProcAddress(mod, "SystemFunction036");
+            InterlockedExchangePointer((PVOID volatile *)&fn, (PVOID)p);
+        }
+        (void)once;
+    }
+    if (!fn) return -1;
+    uint8_t *q = (uint8_t *)buf;
+    while (n) {
+        ULONG chunk = n > 0x40000000u ? 0x40000000u : (ULONG)n;
+        if (!fn(q, chunk)) return -1;
+        q += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
 static inline int v9_random64(uint64_t *out) {            /* 0 on success: bytes from the system's secure random source */
     uint64_t r = 0;
-    if (!SystemFunction036(&r, (ULONG)sizeof r)) return -1;
+    if (v9_random_bytes(&r, sizeof r) != 0) return -1;
     *out = r;
     return 0;
 }
 static inline uint64_t v9_random_seed(void) {
     uint64_t r = 0;
-    if (!SystemFunction036(&r, (ULONG)sizeof r)) {
+    if (v9_random_bytes(&r, sizeof r) != 0) {
         LARGE_INTEGER c;
         QueryPerformanceCounter(&c);
         r = (uint64_t)c.QuadPart ^ ((uint64_t)GetTickCount64() << 20);
@@ -264,9 +393,44 @@ static inline uint64_t v9_avail_mem(void) {
     return 256ull << 20;
 }
 static inline int64_t v9_pread(int fd, void *buf, size_t n, uint64_t off) {
-    if (_lseeki64(fd, (__int64)off, SEEK_SET) < 0) return -1;
-    return _read(fd, buf, (unsigned)(n > 0x40000000u ? 0x40000000u : n));
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    DWORD got = 0;
+    DWORD want = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+    if (!ReadFile(h, buf, want, &got, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF) return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (int64_t)got;
 }
+static inline int64_t v9_pwrite(int fd, const void *buf, size_t n, uint64_t off) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    DWORD put = 0;
+    DWORD want = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+    if (!WriteFile(h, buf, want, &put, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (int64_t)put;
+}
+static inline void *v9_aligned_calloc(size_t align, size_t nbytes) {
+    if (nbytes == 0) nbytes = align;
+    size_t rounded = ((nbytes + align - 1) / align) * align;
+    void *p = _aligned_malloc(rounded, align);
+    if (p) memset(p, 0, rounded);
+    return p;
+}
+static inline void v9_aligned_free(void *p) { _aligned_free(p); }
 /* libzstd, loaded at run time */
 static inline void *v9_dlopen(const char *name) { return (void *)LoadLibraryA(name); }
 static inline void *v9_dlsym(void *h, const char *sym) { return h ? (void *)GetProcAddress((HMODULE)h, sym) : NULL; }
@@ -287,6 +451,8 @@ static inline void *v9_dlsym(void *h, const char *sym) { return h ? (void *)GetP
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -296,6 +462,8 @@ static inline void *v9_dlsym(void *h, const char *sym) { return h ? (void *)GetP
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <sys/random.h>
+#include <sys/sysctl.h>
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
 #include <sys/sysctl.h>
 #endif
 
@@ -310,6 +478,18 @@ typedef struct stat V9Stat;
 #define v9_open open
 #define V9_EXCL_BUSY(e) ((e) == EEXIST)
 static inline int v9_getpid(void) { return (int)getpid(); }
+static inline int v9_close_fd(int fd) { return close(fd); }
+static inline int64_t v9_read(int fd, void *buf, size_t n) { return (int64_t)read(fd, buf, n); }
+static inline int64_t v9_write(int fd, const void *buf, size_t n) { return (int64_t)write(fd, buf, n); }
+static inline int v9_ftruncate(int fd, uint64_t sz) { return ftruncate(fd, (off_t)sz); }
+static inline int v9_unlink(const char *path) { return unlink(path); }
+static inline FILE *v9_fdopen(int fd, const char *mode) { return fdopen(fd, mode); }
+static inline char *v9_strdup(const char *s) { return strdup(s); }
+static inline int v9_strcasecmp(const char *a, const char *b) { return strcasecmp(a, b); }
+static inline int v9_rename_replace(const char *from, const char *to) { return rename(from, to); }
+static inline int v9_flock_ex(int fd, int nonblock) { return flock(fd, LOCK_EX | (nonblock ? LOCK_NB : 0)); }
+static inline int v9_flock_sh(int fd) { return flock(fd, LOCK_SH); }
+static inline int v9_funlock(int fd) { return flock(fd, LOCK_UN); }
 static inline int v9_fsync(int fd) { return fsync(fd); }
 static inline void v9_fsync_dir(const char *dir) {
     int fd = open(dir, O_RDONLY);
@@ -326,18 +506,40 @@ static inline void v9_sleep_ms(double ms) {
     nanosleep(&t, NULL);
 }
 static inline void v9_yield(void) { sched_yield(); }
-static inline int v9_random64(uint64_t *out) {            /* 0 on success: bytes from the system's secure random source (getrandom, getentropy, then /dev/urandom) */
-    uint64_t r = 0;
+static inline int v9_random_bytes(void *buf, size_t n) {
+    uint8_t *q = (uint8_t *)buf;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    arc4random_buf(q, n);
+    return 0;
+#else
 #if defined(__linux__) && defined(SYS_getrandom)
-    if (syscall(SYS_getrandom, &r, sizeof r, 0) == (long)sizeof r) { *out = r; return 0; }
-#elif defined(__APPLE__)
-    if (getentropy(&r, sizeof r) == 0) { *out = r; return 0; }
+    size_t got = 0;
+    while (got < n) {
+        long r = syscall(SYS_getrandom, q + got, n - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return -1;
+    }
+    if (got == n) return 0;
 #endif
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, &r, sizeof r);
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, q + off, n - off);
+        if (r > 0) { off += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
     close(fd);
-    if (n != (ssize_t)sizeof r) return -1;
+    return 0;
+#endif
+}
+static inline int v9_random64(uint64_t *out) {            /* 0 on success: bytes from the system's secure random source */
+    uint64_t r = 0;
+    if (v9_random_bytes(&r, sizeof r) != 0) return -1;
     *out = r;
     return 0;
 }
@@ -369,17 +571,150 @@ static inline uint64_t v9_avail_mem(void) {
     uint64_t total = 0;
     size_t sz = sizeof total;
     if (sysctlbyname("hw.memsize", &total, &sz, NULL, 0) == 0 && total) return total / 4;
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    int mib[2] = { CTL_HW, HW_PHYSMEM };
+    uint64_t total = 0;
+    size_t sz = sizeof total;
+    if (sysctl(mib, 2, &total, &sz, NULL, 0) == 0 && total) return total / 4;
 #endif
     return 256ull << 20;
 }
 static inline int64_t v9_pread(int fd, void *buf, size_t n, uint64_t off) { return (int64_t)pread(fd, buf, n, (off_t)off); }
+static inline int64_t v9_pwrite(int fd, const void *buf, size_t n, uint64_t off) { return (int64_t)pwrite(fd, buf, n, (off_t)off); }
+static inline void *v9_aligned_calloc(size_t align, size_t nbytes) {
+    if (nbytes == 0) nbytes = align;
+    size_t rounded = ((nbytes + align - 1) / align) * align;
+    void *p = NULL;
+    if (posix_memalign(&p, align, rounded) != 0) return NULL;
+    memset(p, 0, rounded);
+    return p;
+}
+static inline void v9_aligned_free(void *p) { free(p); }
 static inline void *v9_dlopen(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
 static inline void *v9_dlsym(void *h, const char *sym) { return dlsym(h ? h : RTLD_DEFAULT, sym); }
 #define V9_ZSTD_NAMES "libzstd.so.1", "libzstd.so", "libzstd.1.dylib", "libzstd.dylib"
 #if defined(__linux__)
 #define V9_ZSTD_SYSTEM_PATHS "/usr/lib/x86_64-linux-gnu/libzstd.so.1", "/usr/lib/aarch64-linux-gnu/libzstd.so.1", "/lib/x86_64-linux-gnu/libzstd.so.1", \
     "/lib/aarch64-linux-gnu/libzstd.so.1", "/usr/lib64/libzstd.so.1", "/lib64/libzstd.so.1", "/usr/lib/libzstd.so.1", "/usr/local/lib/libzstd.so.1"
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+#define V9_ZSTD_SYSTEM_PATHS "/usr/local/lib/libzstd.so.1", "/usr/local/lib/libzstd.so"
 #endif
+#endif
+
+/* ---- compiler-neutral TLS, inline, prefetch, bit ops, and atomics ----------------------------------------------------------------------------- */
+static inline const void *v9_memmem(const void *hay, size_t haylen, const void *needle, size_t needlelen) {
+    if (needlelen == 0) return hay;
+    if (haylen < needlelen) return NULL;
+    const uint8_t *h = (const uint8_t *)hay, *nd = (const uint8_t *)needle;
+    for (size_t i = 0; i <= haylen - needlelen; i++) {
+        if (h[i] == nd[0] && memcmp(h + i, nd, needlelen) == 0) return h + i;
+    }
+    return NULL;
+}
+/* Cross-OS context-passing qsort_r (GNU/Linux, Apple/BSD, Windows NT, and any POSIX): cmp takes (a, b, ctx). */
+typedef struct { int (*cmp)(const void *, const void *, void *); void *ctx; } V9SortCtx;
+#if defined(_WIN32)
+static inline int v9_qsort_win_thunk(void *ctx, const void *a, const void *b) {
+    V9SortCtx *s = (V9SortCtx *)ctx;
+    return s->cmp(a, b, s->ctx);
+}
+static inline void v9_qsort_r(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *, void *), void *ctx) {
+    V9SortCtx s = {cmp, ctx};
+    qsort_s(base, n, sz, v9_qsort_win_thunk, &s);
+}
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+static inline int v9_qsort_bsd_thunk(void *ctx, const void *a, const void *b) {
+    V9SortCtx *s = (V9SortCtx *)ctx;
+    return s->cmp(a, b, s->ctx);
+}
+static inline void v9_qsort_r(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *, void *), void *ctx) {
+    V9SortCtx s = {cmp, ctx};
+    qsort_r(base, n, sz, &s, v9_qsort_bsd_thunk);
+}
+#elif defined(__linux__) && defined(__GLIBC__) && defined(_GNU_SOURCE)
+static inline void v9_qsort_r(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *, void *), void *ctx) {
+    qsort_r(base, n, sz, cmp, ctx);
+}
+#else
+static inline void v9_qsort_r(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *, void *), void *ctx) {
+    /* Portable thread-safe fallback (e.g. OpenBSD / musl / unknown POSIX): in-place heapsort */
+    if (n < 2 || !sz) return;
+    uint8_t *b = (uint8_t *)base, stack[256];
+    uint8_t *tmp = sz <= sizeof stack ? stack : (uint8_t *)malloc(sz);
+    if (!tmp) return;
+    for (size_t i = n / 2; i > 0; i--) {
+        size_t p = i - 1;
+        while (1) {
+            size_t l = 2 * p + 1, r = l + 1, m = p;
+            if (l < n && cmp(b + l * sz, b + m * sz, ctx) > 0) m = l;
+            if (r < n && cmp(b + r * sz, b + m * sz, ctx) > 0) m = r;
+            if (m == p) break;
+            memcpy(tmp, b + p * sz, sz); memcpy(b + p * sz, b + m * sz, sz); memcpy(b + m * sz, tmp, sz);
+            p = m;
+        }
+    }
+    for (size_t end = n; end > 1; end--) {
+        size_t last = end - 1;
+        memcpy(tmp, b, sz); memcpy(b, b + last * sz, sz); memcpy(b + last * sz, tmp, sz);
+        size_t p = 0;
+        while (1) {
+            size_t l = 2 * p + 1, r = l + 1, m = p;
+            if (l < last && cmp(b + l * sz, b + m * sz, ctx) > 0) m = l;
+            if (r < last && cmp(b + r * sz, b + m * sz, ctx) > 0) m = r;
+            if (m == p) break;
+            memcpy(tmp, b + p * sz, sz); memcpy(b + p * sz, b + m * sz, sz); memcpy(b + m * sz, tmp, sz);
+            p = m;
+        }
+    }
+    if (tmp != stack) free(tmp);
+}
+#endif
+#if defined(_MSC_VER)
+#define V9_THREAD_LOCAL __declspec(thread)
+#define V9_ALWAYS_INLINE __forceinline
+#if defined(_M_X64) || defined(_M_IX86)
+#define V9_PREFETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
+#else
+#define V9_PREFETCH(p) ((void)(p))
+#endif
+static inline int v9_clz32(uint32_t x) { unsigned long i = 0; return _BitScanReverse(&i, x) ? (int)(31u - i) : 32; }
+static inline int v9_ctz32(uint32_t x) { unsigned long i = 0; return _BitScanForward(&i, x) ? (int)i : 32; }
+static inline int v9_popcount32(uint32_t x) { return (int)__popcnt(x); }
+static inline uint64_t v9_bswap64(uint64_t x) { return _byteswap_uint64(x); }
+static inline uint64_t v9_atomic_load_u64(const uint64_t *p) { return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0); }
+static inline void v9_atomic_store_u64(uint64_t *p, uint64_t v) { InterlockedExchange64((volatile LONG64 *)p, (LONG64)v); }
+static inline uint64_t v9_atomic_fetch_add_u64(uint64_t *p, uint64_t v) { return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, (LONG64)v); }
+static inline int v9_atomic_load_i32(const int *p) { return (int)InterlockedCompareExchange((volatile LONG *)p, 0, 0); }
+static inline void v9_atomic_store_i32(int *p, int v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline int v9_atomic_add_fetch_i32(int *p, int v) { return (int)(InterlockedExchangeAdd((volatile LONG *)p, (LONG)v) + v); }
+static inline int v9_atomic_sub_fetch_i32(int *p, int v) { return (int)(InterlockedExchangeAdd((volatile LONG *)p, -(LONG)v) - v); }
+static inline int v9_atomic_fetch_sub_i32(int *p, int v) { return (int)InterlockedExchangeAdd((volatile LONG *)p, -(LONG)v); }
+static inline uint32_t v9_atomic_fetch_add_u32(uint32_t *p, uint32_t v) { return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)v); }
+static inline uint32_t v9_atomic_fetch_sub_u32(uint32_t *p, uint32_t v) { return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, -(LONG)v); }
+static inline uint32_t v9_atomic_load_u32(const uint32_t *p) { return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0); }
+static inline uint8_t v9_atomic_load_u8(const uint8_t *p) { return *(const volatile uint8_t *)p; }
+static inline void v9_atomic_store_u8(uint8_t *p, uint8_t v) { *(volatile uint8_t *)p = v; }
+#else
+#define V9_THREAD_LOCAL _Thread_local
+#define V9_ALWAYS_INLINE inline __attribute__((always_inline))
+#define V9_PREFETCH(p) __builtin_prefetch(p)
+static inline int v9_clz32(uint32_t x) { return __builtin_clz(x); }
+static inline int v9_ctz32(uint32_t x) { return __builtin_ctz(x); }
+static inline int v9_popcount32(uint32_t x) { return __builtin_popcount(x); }
+static inline uint64_t v9_bswap64(uint64_t x) { return __builtin_bswap64(x); }
+static inline uint64_t v9_atomic_load_u64(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void v9_atomic_store_u64(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline uint64_t v9_atomic_fetch_add_u64(uint64_t *p, uint64_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+static inline int v9_atomic_load_i32(const int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void v9_atomic_store_i32(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int v9_atomic_add_fetch_i32(int *p, int v) { return __atomic_add_fetch(p, v, __ATOMIC_RELAXED); }
+static inline int v9_atomic_sub_fetch_i32(int *p, int v) { return __atomic_sub_fetch(p, v, __ATOMIC_ACQ_REL); }
+static inline int v9_atomic_fetch_sub_i32(int *p, int v) { return __atomic_fetch_sub(p, v, __ATOMIC_RELEASE); }
+static inline uint32_t v9_atomic_fetch_add_u32(uint32_t *p, uint32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+static inline uint32_t v9_atomic_fetch_sub_u32(uint32_t *p, uint32_t v) { return __atomic_fetch_sub(p, v, __ATOMIC_RELEASE); }
+static inline uint32_t v9_atomic_load_u32(const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline uint8_t v9_atomic_load_u8(const uint8_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void v9_atomic_store_u8(uint8_t *p, uint8_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
 #endif
 
 /* ---- scratch files next to an output: unpredictable names, created exclusively ---------------------------------------------------------------- */
@@ -394,8 +729,8 @@ static inline void v9_token(char out[17]) {
 static inline FILE *v9_fopen_excl(const char *path) {
     int fd = v9_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600);
     if (fd < 0) return NULL;
-    FILE *f = fdopen(fd, "w+b");
-    if (!f) { close(fd); unlink(path); }
+    FILE *f = v9_fdopen(fd, "w+b");
+    if (!f) { v9_close_fd(fd); v9_unlink(path); }
     return f;
 }
 
@@ -543,6 +878,7 @@ V5File *v5_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, si
 void v5_close(V5File *f);
 /* out: rows, columns, partitions, spaces, models, content byte, cluster column, order column (V5_NONE: none) */
 void v5_info(const V5File *f, uint64_t out[8]);
+int v5_integrity(const V5File *f, W5Integrity *out);
 uint32_t v5_model_kind(const V5File *f, uint32_t i);                         /* V5M_.., 0: no such model */
 int v5_col(const V5File *f, uint32_t i, V5Col *out);
 int v5_space(const V5File *f, uint32_t i, uint64_t out[3]);                  /* parent space, rows, ends column */
@@ -1516,6 +1852,7 @@ uint32_t w5r_next(const W5R *r);
 void w5r_ext(const W5R *r, uint32_t k, const uint8_t **name, uint32_t *nl, int64_t *column, int *critical, int *follows, const uint8_t **data, uint64_t *len);
 /* checks every hash, decodes every chunk, reads every column whole */
 int w5r_verify(W5R *r, char *err, size_t errlen);
+int w5r_integrity(const W5R *r, W5Integrity *out);
 
 const char *w5_format_name(uint8_t id);                          /* "png", ... "raw" */
 uint8_t w5_format_of(const uint8_t *d, uint64_t n);

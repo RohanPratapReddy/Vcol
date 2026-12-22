@@ -15,9 +15,6 @@ import sys
 from setuptools import Extension, setup
 from setuptools.command.build_py import build_py
 
-if sys.platform == "win32":
-    raise SystemExit("vcol's C sources are POSIX-only")
-
 HERE = os.path.abspath(os.path.dirname(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 SRC = os.path.join("vcol", "src", "vcol")
@@ -46,15 +43,16 @@ def _darwin_prefix(formula, env_name):
 
 
 def static_zstd():
-    """Return (extra_objects, include_dirs) when linking libzstd.a, else empty."""
+    """Return (extra_objects, include_dirs) when linking libzstd.a / zstd.lib, else empty."""
     if os.environ.get("VCOL_STATIC_ZSTD") != "1":
         return [], []
     prefix = os.environ.get("VCOL_ZSTD_PREFIX", "").strip()
     if prefix:
-        lib = os.path.join(prefix, "lib", "libzstd.a")
-        if not os.path.isfile(lib):
-            raise SystemExit("VCOL_ZSTD_PREFIX=%s has no lib/libzstd.a" % prefix)
-        return [lib], [os.path.join(prefix, "include")]
+        for name in ("libzstd.a", "zstd.lib", "zstd_static.lib"):
+            lib = os.path.join(prefix, "lib", name)
+            if os.path.isfile(lib):
+                return [lib], [os.path.join(prefix, "include")]
+        raise SystemExit("VCOL_ZSTD_PREFIX=%s has no lib/libzstd.a or lib/zstd.lib" % prefix)
     for d in (
         "/usr/lib64",
         "/usr/lib",
@@ -86,13 +84,39 @@ class BuildPy(build_py):
 zobj, zinc = static_zstd()
 zstd_prefix = _darwin_prefix("zstd", "VCOL_ZSTD_PREFIX")
 ossl_prefix = _darwin_prefix("openssl@3", "VCOL_OPENSSL_PREFIX")
+zlib_prefix = _prefix("VCOL_ZLIB_PREFIX")
 
 include_dirs = [SRC]
 library_dirs = []
 define_macros = []
-libraries = ["z", "crypto", "m"]
-if sys.platform.startswith("linux"):
-    libraries += ["dl", "pthread"]
+is_win = sys.platform == "win32"
+is_bsd = sys.platform.startswith(("freebsd", "openbsd", "netbsd", "dragonfly"))
+is_mingw = is_win and (os.environ.get("CC", "").endswith("gcc") or os.environ.get("VCOL_MINGW") == "1")
+
+if is_win and not is_mingw:
+    zlib_lib = "zlib"
+    if zlib_prefix and os.path.isfile(os.path.join(zlib_prefix, "lib", "zlibstatic.lib")):
+        zlib_lib = "zlibstatic"
+    libraries = [zlib_lib, "libcrypto", "advapi32", "crypt32", "ws2_32", "bcrypt", "user32"]
+    compile_args = ["/std:c11", "/fp:precise"]
+elif is_win:
+    libraries = ["z", "crypto", "m", "advapi32"]
+    compile_args = ["-std=gnu11", "-ffp-contract=off"]
+elif sys.platform.startswith("linux"):
+    libraries = ["z", "crypto", "m", "dl", "pthread"]
+    compile_args = ["-std=gnu11", "-ffp-contract=off"]
+elif is_bsd:
+    libraries = ["z", "crypto", "m", "pthread"]
+    compile_args = ["-std=gnu11", "-ffp-contract=off"]
+    for p in ("/usr/local/include",):
+        if os.path.isdir(p):
+            include_dirs.append(p)
+    for p in ("/usr/local/lib",):
+        if os.path.isdir(p):
+            library_dirs.append(p)
+else:
+    libraries = ["z", "crypto", "m"]
+    compile_args = ["-std=gnu11", "-ffp-contract=off"]
 
 if zstd_prefix:
     include_dirs.append(os.path.join(zstd_prefix, "include"))
@@ -100,6 +124,9 @@ if zstd_prefix:
 if ossl_prefix:
     include_dirs.append(os.path.join(ossl_prefix, "include"))
     library_dirs.append(os.path.join(ossl_prefix, "lib"))
+if zlib_prefix:
+    include_dirs.append(os.path.join(zlib_prefix, "include"))
+    library_dirs.append(os.path.join(zlib_prefix, "lib"))
 include_dirs += zinc
 
 if zobj:
@@ -117,7 +144,7 @@ ext = Extension(
     library_dirs=library_dirs,
     libraries=libraries,
     extra_objects=zobj,
-    extra_compile_args=["-std=gnu11", "-ffp-contract=off"],
+    extra_compile_args=compile_args,
     define_macros=define_macros,
 )
 

@@ -1,17 +1,67 @@
 /* vcol_check: an independent checking reader of version 5 files. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
 #define ZSTD_STATIC_LINKING_ONLY
 #include <stddef.h>
 #include <stdint.h>
 #include <setjmp.h>
 #include <string.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <zstd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+static int v5c_open_ro(const char *path) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) CloseHandle(h);
+    return fd;
+}
+static int v5c_fsize_reg(int fd, uint64_t *size) {
+    struct _stat64 st;
+    if (_fstat64(fd, &st) || ((st.st_mode & _S_IFMT) != _S_IFREG)) return -1;
+    *size = (uint64_t)st.st_size;
+    return 0;
+}
+static int64_t v5c_pread(int fd, void *buf, size_t n, uint64_t off) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(off >> 32);
+    DWORD got = 0, want = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+    if (!ReadFile(h, buf, want, &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return (int64_t)got;
+}
+static void v5c_close_fd(int fd) { _close(fd); }
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <zstd.h>
+static int v5c_open_ro(const char *path) { return open(path, O_RDONLY | O_CLOEXEC); }
+static int v5c_fsize_reg(int fd, uint64_t *size) {
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return -1;
+    *size = (uint64_t)st.st_size;
+    return 0;
+}
+static int64_t v5c_pread(int fd, void *buf, size_t n, uint64_t off) { return (int64_t)pread(fd, buf, n, (off_t)off); }
+static void v5c_close_fd(int fd) { close(fd); }
+#endif
 
 /* A second, independent reader of version 5 files (SPEC.md section 19), ported from the Python reader vcol/v5py.py and vcol/gsrvqpy.py.
  * It shares no code with the main reader (src/vcol/vcol.c). Its purpose is checking: src/tests/cross.c
@@ -21,12 +71,25 @@
 #define V5C_KNOWS 0x100        /* added to the profile: the caller looks at the critical extension records itself */
 #define V5C_NO 0xFFFFFFFFu
 
-/* Independent of vcol.c: header version is 16 bytes vDDDD.DDDD.DDDDD. */
-static int v5c_hdr_version_ok(const uint8_t *p) {
-    if (p[0] != (uint8_t)'v' || p[5] != (uint8_t)'.' || p[10] != (uint8_t)'.') return 0;
-    for (int i = 1; i < 16; i++) {
-        if (i == 5 || i == 10) continue;
+/* Independent of vcol.c: header prefix is 56 bytes:
+ *   0..33   "volumetric columnar storage format" (34 bytes)
+ *   34..49  vDDDD.DDDD.DDDDD (16 bytes)
+ *   50..55  6 zero bytes */
+static int v5c_hdr_prefix_ok(const uint8_t *p) {
+    static const uint8_t magic[34] = {
+        0x76, 0x6F, 0x6C, 0x75, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x20,
+        0x63, 0x6F, 0x6C, 0x75, 0x6D, 0x6E, 0x61, 0x72, 0x20,
+        0x73, 0x74, 0x6F, 0x72, 0x61, 0x67, 0x65, 0x20,
+        0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74
+    };
+    if (memcmp(p, magic, 34) != 0) return 0;
+    if (p[34] != (uint8_t)'v' || p[39] != (uint8_t)'.' || p[44] != (uint8_t)'.') return 0;
+    for (int i = 35; i < 50; i++) {
+        if (i == 39 || i == 44) continue;
         if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
+    }
+    for (int i = 50; i < 56; i++) {
+        if (p[i] != 0) return 0;
     }
     return 1;
 }
@@ -75,7 +138,9 @@ typedef struct { V5cEnt *e; size_t n, cap; } V5cArena;
 typedef struct { jmp_buf jb; char msg[256]; V5cArena *tmp; uint64_t work; } V5cCtx;
 typedef struct { const uint8_t *p; uint64_t n; } V5cBuf;
 
-#if defined(__GNUC__)
+#if defined(_MSC_VER)
+#define V5C_NORET __declspec(noreturn)
+#elif defined(__GNUC__) || defined(__clang__)
 #define V5C_NORET __attribute__((noreturn))
 #else
 #define V5C_NORET
@@ -335,7 +400,8 @@ struct V5cFile {
     int fd; const uint8_t *mem; uint8_t *owned; uint64_t base, size;
     V5cArena keep, tmp;
     int profile, knows;
-    uint64_t rows; uint32_t content, nc, ns, np, nm, cluster, order;
+    uint64_t rows, dstart; uint32_t content, nc, ns, np, nm, cluster, order;
+    uint8_t data_sha[32];
     Col *cols; uint64_t (*spaces)[3];
     V5cBuf part[7]; int have[7];
     Part *parts; Model *models;
@@ -349,7 +415,7 @@ static V5cBuf at(V5cCtx *c, V5cFile *f, uint64_t off, uint64_t n) {
     if (f->mem) return (V5cBuf){f->mem + off, n};
     uint8_t *p = (uint8_t *)v5c_alloc(c, n);
     for (uint64_t got = 0; got < n;) {
-        ssize_t r = pread(f->fd, p + got, n - got > (1u << 30) ? (1u << 30) : (size_t)(n - got), (off_t)(f->base + off + got));
+        int64_t r = v5c_pread(f->fd, p + got, n - got > (1u << 30) ? (1u << 30) : (size_t)(n - got), f->base + off + got);
         NEED(c, r > 0, "truncated file");
         got += (uint64_t)r;
     }
@@ -516,26 +582,29 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     uint64_t ver = v5c_le(ft.p + 4, 2), z = v5c_le(ft.p + 6, 2), total = v5c_le(ft.p + 8, 8), hlen = v5c_le(ft.p + 16, 8), dstart = v5c_le(ft.p + 24, 8), dend = v5c_le(ft.p + 32, 8);
     uint64_t moff = v5c_le(ft.p + 40, 8), mlen = v5c_le(ft.p + 48, 8), mcrc = v5c_le(ft.p + 56, 4);
     NEED(c, ver == 5 && !z, "not a version 5 file");
-    NEED(c, total == size && !(hlen % 8) && hlen >= 240 && hlen <= 64 * MB && hlen <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
+    NEED(c, total == size && !(hlen % 8) && hlen >= 368 && hlen <= 64 * MB && hlen + 72 <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
          mlen == size - 72 - moff && mlen >= 40 && !(mlen % 8), "bad extents");
-    V5cBuf h = at(c, f, 0, hlen), m = at(c, f, moff, mlen);
-    NEED(c, v5c_hdr_version_ok(h.p) && v5c_le(h.p + 16, 8) == size && v5c_le(h.p + 24, 8) == hlen, "bad header");
-    NEED(c, digest_is(h.p + 64, hlen - 64, h.p + 32), "header digest mismatch");
-    NEED(c, digest_is(m.p, mlen, h.p + 184) && (V5C_NOSUMS || v5c_crc32(0, m.p, mlen) == mcrc), "master digest mismatch");
-    uint64_t nc = v5c_le(h.p + 64, 8); unsigned magic = h.p[80], pm = h.p[81], most = h.p[83];
-    f->rows = v5c_le(h.p + 72, 8); f->content = h.p[82];
-    uint64_t cb = v5c_le(h.p + 84, 4), pb = v5c_le(h.p + 88, 4), np_ = v5c_le(h.p + 92, 4);
+    V5cBuf h = at(c, f, 0, hlen), lft = at(c, f, hlen, 72), m = at(c, f, moff, mlen);
+    NEED(c, !memcmp(lft.p, ft.p, 72), "leading footer mismatch");
+    NEED(c, v5c_hdr_prefix_ok(h.p) && v5c_le(h.p + 176, 8) == size && v5c_le(h.p + 184, 8) == hlen, "bad header");
+    NEED(c, digest_is(h.p + 192, hlen - 192, h.p + 56), "header digest mismatch");
+    NEED(c, digest_is(m.p, mlen, h.p + 312) && (V5C_NOSUMS || v5c_crc32(0, m.p, mlen) == mcrc), "master digest mismatch");
+    f->dstart = dstart;
+    memcpy(f->data_sha, h.p + 136, 32);
+    uint64_t nc = v5c_le(h.p + 192, 8); unsigned magic = h.p[208], pm = h.p[209], most = h.p[211];
+    f->rows = v5c_le(h.p + 200, 8); f->content = h.p[210];
+    uint64_t cb = v5c_le(h.p + 212, 4), pb = v5c_le(h.p + 216, 4), np_ = v5c_le(h.p + 220, 4);
     unsigned iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6 & 3), pw = 1u << (pm & 3);
-    NEED(c, nc && nc <= MB && (magic & 3) == 2 && pm < 4 && f->content < 4 && most >= 1 && most <= 9 && h.p[96] == 0 && h.p[97] == 0x5C && v5c_zero(h.p + 133, 3), "bad header");
-    NEED(c, v5c_le(h.p + 136, 8) == hlen && v5c_le(h.p + 144, 8) == dstart - hlen, "bad header");
+    NEED(c, nc && nc <= MB && (magic & 3) == 2 && pm < 4 && f->content < 4 && most >= 1 && most <= 9 && h.p[224] == 0 && h.p[225] == 0x5C && v5c_zero(h.p + 261, 3), "bad header");
+    NEED(c, v5c_le(h.p + 264, 8) == hlen && v5c_le(h.p + 272, 8) == dstart - hlen - 72, "bad header");
     uint64_t e = iw + nw + dw;
-    V5cBuf ct = sub(h, 216, 216 + cb), stages = sub(h, 216 + cb, 216 + cb + nc), pt = sub(h, 216 + cb + nc, 216 + cb + nc + pb);
+    V5cBuf ct = sub(h, 344, 344 + cb), stages = sub(h, 344 + cb, 344 + cb + nc), pt = sub(h, 344 + cb + nc, 344 + cb + nc + pb);
     NEED(c, cb == nc * e + 8 && pt.n == pb && pb >= 8 && ct.n >= 8 && !memcmp(ct.p, "CTB5", 4) && !memcmp(ct.p + ct.n - 4, "ctb5", 4) && !memcmp(pt.p, "PTB5", 4) &&
          !memcmp(pt.p + pb - 4, "ptb5", 4), "bad table markers");
-    NEED(c, hlen == v5c_up(216 + cb + nc + pb, 8) && v5c_zero(h.p + 216 + cb + nc + pb, hlen - (216 + cb + nc + pb)), "bad header length");
+    NEED(c, hlen == v5c_up(344 + cb + nc + pb, 8) && v5c_zero(h.p + 344 + cb + nc + pb, hlen - (344 + cb + nc + pb)), "bad header length");
 
-    V5cBuf md = at(c, f, hlen, dstart - hlen);
-    NEED(c, digest_is(md.p, md.n, h.p + 152), "metadata digest mismatch");
+    V5cBuf md = at(c, f, hlen + 72, dstart - hlen - 72);
+    NEED(c, digest_is(md.p, md.n, h.p + 280) && digest_is(md.p, md.n, h.p + 96), "metadata digest mismatch");
     NEED(c, md.n >= 16 && !memcmp(md.p, "META", 4) && v5c_le(md.p + 4, 2) == 2 && !v5c_le(md.p + 12, 4), "bad metadata");
     uint64_t k = v5c_le(md.p + 6, 2), pos = 16 + 32 * k, last = 0;
     NEED(c, k >= 3 && k <= 6 && (V5C_NOSUMS || (pos <= md.n && v5c_crc32(v5c_crc32(0, md.p, 8), md.p + 16, pos - 16) == v5c_le(md.p + 8, 4))), "metadata CRC mismatch");
@@ -586,7 +655,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         any |= stages.p[i];
     }
     NEED(c, pos2 == names.n - 4, "bad names");
-    NEED(c, any == h.p[132], "bad stage flags");
+    NEED(c, any == h.p[260], "bad stage flags");
     f->cluster = f->order = NONE;
     if (f->have[4]) {
         NEED(c, f->part[4].n == 8, "bad row metadata");
@@ -720,7 +789,7 @@ static V5cFile *finish_open(V5cFile *f, int profile, char *err, size_t errlen) {
 static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
     if (size < 72) return size;
     uint8_t ftr[72];
-    if (pread(fd, ftr, 72, (off_t)(size - 72)) != 72) return size;
+    if (v5c_pread(fd, ftr, 72, size - 72) != 72) return size;
     if (memcmp(ftr, "FEC5", 4) || memcmp(ftr + 64, "CEFVCEFV", 8)) return size;
     uint16_t ver, flags; uint64_t fs, de, fl;
     memcpy(&ver, ftr + 4, 2); memcpy(&flags, ftr + 6, 2);
@@ -730,11 +799,10 @@ static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
 }
 V5cFile *v5c_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     V5cFile *f = (V5cFile *)calloc(1, sizeof *f);
-    struct stat st;
+    uint64_t end = 0;
     if (!f) { if (err && errlen) snprintf(err, errlen, "out of memory"); return NULL; }
-    f->fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (f->fd < 0 || fstat(f->fd, &st) || !S_ISREG(st.st_mode)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); v5c_close(f); return NULL; }
-    uint64_t end = (uint64_t)st.st_size;
+    f->fd = v5c_open_ro(path);
+    if (f->fd < 0 || v5c_fsize_reg(f->fd, &end)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); v5c_close(f); return NULL; }
     if (off == 0 && len == 0) end = v5c_fec_end_fd(f->fd, end);
     if (off > end || len > end - off) { if (err && errlen) snprintf(err, errlen, "segment outside the file"); v5c_close(f); return NULL; }
     f->base = off; f->size = len ? len : end - off;
@@ -753,7 +821,7 @@ void v5c_close(V5cFile *f) {
     v5c_release(&f->tmp, 0); v5c_release(&f->keep, 0);
     free(f->tmp.e); free(f->keep.e);
     if (f->dctx) ZSTD_freeDCtx(f->dctx);
-    if (f->fd >= 0) close(f->fd);
+    if (f->fd >= 0) v5c_close_fd(f->fd);
     free(f->owned); free(f);
 }
 
@@ -1395,6 +1463,10 @@ static void verify(V5cCtx *c, V5cFile *f) {
 
 int v5c_verify(V5cFile *f, char *err, size_t errlen) {
     CALL(f, err, errlen);
+    if (!V5C_NOSUMS) {
+        V5cBuf db = at(&c, f, f->dstart, f->size - 72 - f->dstart);
+        NEED(&c, digest_is(db.p, db.n, f->data_sha), "data digest mismatch");
+    }
     verify(&c, f);
     v5c_release(&f->tmp, 0);
     return 0;
@@ -2105,7 +2177,7 @@ V5cBuf v5c_wave_run(V5cCtx *c, const V5cWave *t, V5cBuf b) {
  * Sums are done in the order and the precision of the Python port (which follows the C decoder); exp, cos and sqrt are libm's. Build with -ffp-contract=off. */
 
 enum { F16, BF16, F32, F64, I8, I16, I32, I64, U8, U16, U32, U64 };
-static const unsigned SIZE[12] = {2, 2, 4, 8, 1, 2, 4, 8, 1, 2, 4, 8};
+static const unsigned V5C_ESIZE[12] = {2, 2, 4, 8, 1, 2, 4, 8, 1, 2, 4, 8};
 #define MAX_OUT (32ull << 20)
 #define MAX_FRAME (256ull << 20)
 
@@ -2241,7 +2313,7 @@ static uint64_t tag_bits(unsigned tag, uint64_t ext, unsigned dt) {      /* the 
 /* values in rising order of tag and bits, each with the gaps between its places; all other places are 0. out: n numbers of SIZE[dt] bytes, or NULL */
 static uint8_t *sparse(V5cCtx *c, Cur *k, uint64_t len, uint64_t n, unsigned dt, int keep) {
     Cur s = {take(c, k, len), len, 0};
-    unsigned w = SIZE[dt];
+    unsigned w = V5C_ESIZE[dt];
     NEED(c, cnum(c, &s, 1) == 0x53 && uleb(c, &s) == n, "bad sparse data");
     uint64_t values = uleb(c, &s), left = n;
     NEED(c, values <= n, "bad sparse data");
@@ -2275,7 +2347,7 @@ static const uint8_t *matrix(V5cCtx *c, Cur *k, uint64_t n, unsigned dt, int kee
     uint64_t kind = cnum(c, k, 1);
     NEED(c, kind < 2, "bad matrix");
     if (kind) { uint64_t len = cnum(c, k, 4); return sparse(c, k, len, n, dt, keep); }
-    return carray(c, k, n, SIZE[dt]);
+    return carray(c, k, n, V5C_ESIZE[dt]);
 }
 
 /* ------------------------------------------------------------------ tables */
@@ -2588,7 +2660,7 @@ static uint8_t *planes(V5cCtx *c, Cur *k, uint64_t n, unsigned w) {
 
 /* the exact tail: stored differences to a guess (NULL: 0), in an order of the bits that follows the order of the values */
 static uint8_t *lossless(V5cCtx *c, Cur *k, const double *guess, uint64_t n, unsigned dt, uint64_t rows, uint64_t cols) {
-    unsigned w = SIZE[dt];
+    unsigned w = V5C_ESIZE[dt];
     uint64_t kind = cnum(c, k, 1), mask = cg_wmask(w), top = 1ull << (8 * w - 1);
     uint8_t *d;
     if (kind == 2) {
@@ -2665,7 +2737,7 @@ static int by_key(const void *x, const void *y) {
 /* patches as sums of table rows: patch mean + row of stage 1 x gain + rows of later stages x gain + spectrum, then exact values and the exact tail */
 static uint8_t *stages(V5cCtx *c, V5cArchive *a, Cur *k, uint64_t first, uint64_t tiles, uint64_t n, uint64_t rows, uint64_t cols) {
     Tables *m = a->tables;
-    unsigned dt = a->dt, w = SIZE[dt]; uint32_t P = a->P;
+    unsigned dt = a->dt, w = V5C_ESIZE[dt]; uint32_t P = a->P;
     uint64_t head = cnum(c, k, 1), ns = head & 15;
     NEED(c, ns >= 1 && ns <= 4, "bad block");
     double floor_ = dt == F32 ? ldexp(1.0, -126) : ldexp(1.0, -1022);
@@ -2772,7 +2844,7 @@ static uint8_t *stages(V5cCtx *c, V5cArchive *a, Cur *k, uint64_t first, uint64_
 }
 
 static uint8_t *block(V5cCtx *c, V5cArchive *a, const uint8_t *b, uint64_t len, uint64_t first, uint64_t tiles) {
-    unsigned dt = a->dt, w = SIZE[dt];
+    unsigned dt = a->dt, w = V5C_ESIZE[dt];
     uint64_t n = inside(a, first, tiles);
     V5cBuf raw = unzstd(c, a->z, a->dd, b, len, 65536 + tiles * ((uint64_t)a->P * (w + 12) * 4 + 256));
     Cur k = {raw.p, raw.n, 0};
@@ -2811,7 +2883,7 @@ static uint8_t *block(V5cCtx *c, V5cArchive *a, const uint8_t *b, uint64_t len, 
 }
 
 static V5cBuf cg_decode(V5cCtx *c, V5cArchive *a, const uint8_t *const *bp, const uint64_t *bl) {
-    unsigned w = SIZE[a->dt];
+    unsigned w = V5C_ESIZE[a->dt];
     uint64_t n = a->prod;
     NEED(c, n <= MAX_OUT / w, "a tensor is too large");
     uint8_t *out = (uint8_t *)v5c_zalloc(c, n * w);

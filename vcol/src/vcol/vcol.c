@@ -1,36 +1,30 @@
 /* vcol: the library (see vcol.h). */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
 #define ZDICT_STATIC_LINKING_ONLY
 #include <stddef.h>
 #include <stdint.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdarg.h>
-#include <zlib.h>
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <setjmp.h>
+#include "vcol.h"
+#include <zlib.h>
 #include <zdict.h>
 #include <zstd.h>
-#include <fcntl.h>
-#include <stdatomic.h>
-#include <unistd.h>
-#include <setjmp.h>
-#include <sys/random.h>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
-#include "vcol.h"
 
 /* VCL9 reader. See SPEC.md. Every size and offset read from the file is validated before it is used. */
 
-#ifdef __SSE2__
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || _M_IX86_FP >= 2))
 #include <emmintrin.h>
 #endif
 #ifdef VCOL_STATIC_ZSTD                          /* Windows wheels: libzstd is linked in (there is no system copy to load) */
@@ -206,15 +200,15 @@ static int g_no_mmap;
 static pthread_once_t env_once = PTHREAD_ONCE_INIT;
 static inline void env_init(void) {
     const char *e = getenv("VCOL_LIMIT_MB");
-    if (e && *e) { char *end; unsigned long long mb = strtoull(e, &end, 10); if (*end == 0 && mb > 0 && mb < (1ull << 40)) __atomic_store_n(&g_limit, mb << 20, __ATOMIC_RELAXED); }
+    if (e && *e) { char *end; unsigned long long mb = strtoull(e, &end, 10); if (*end == 0 && mb > 0 && mb < (1ull << 40)) v9_atomic_store_u64(&g_limit, (uint64_t)(mb << 20)); }
     e = getenv("VCOL_NO_MMAP");
-    if (e && *e && *e != '0') __atomic_store_n(&g_no_mmap, 1, __ATOMIC_RELAXED);
+    if (e && *e && *e != '0') v9_atomic_store_i32(&g_no_mmap, 1);
 }
-static inline uint64_t default_limit(void) { pthread_once(&env_once, env_init); return __atomic_load_n(&g_limit, __ATOMIC_RELAXED); }
-static inline int default_no_mmap(void) { pthread_once(&env_once, env_init); return __atomic_load_n(&g_no_mmap, __ATOMIC_RELAXED); }
-void v9_set_default_limit(uint64_t max_column_bytes) { pthread_once(&env_once, env_init); __atomic_store_n(&g_limit, max_column_bytes ? max_column_bytes : 1ull << 32, __ATOMIC_RELAXED); }
+static inline uint64_t default_limit(void) { pthread_once(&env_once, env_init); return v9_atomic_load_u64(&g_limit); }
+static inline int default_no_mmap(void) { pthread_once(&env_once, env_init); return v9_atomic_load_i32(&g_no_mmap); }
+void v9_set_default_limit(uint64_t max_column_bytes) { pthread_once(&env_once, env_init); v9_atomic_store_u64(&g_limit, max_column_bytes ? max_column_bytes : (1ull << 32)); }
 uint64_t v9_get_default_limit(void) { return default_limit(); }
-void v9_set_no_mmap(int on) { pthread_once(&env_once, env_init); __atomic_store_n(&g_no_mmap, on != 0, __ATOMIC_RELAXED); }
+void v9_set_no_mmap(int on) { pthread_once(&env_once, env_init); v9_atomic_store_i32(&g_no_mmap, on != 0); }
 int v9_get_no_mmap(void) { return default_no_mmap(); }
 
 /* ------------------------------------------------------------------ model */
@@ -335,9 +329,9 @@ static inline uint8_t *flags_new(size_t n) {
     *(int *)m = 1;
     return m + 16;
 }
-static inline void flags_ref(uint8_t *f) { if (f) __atomic_add_fetch((int *)(f - 16), 1, __ATOMIC_RELAXED); }
+static inline void flags_ref(uint8_t *f) { if (f) v9_atomic_add_fetch_i32((int *)(f - 16), 1); }
 static inline void flags_unref(uint8_t *f) {
-    if (f && __atomic_sub_fetch((int *)(f - 16), 1, __ATOMIC_ACQ_REL) == 0) free(f - 16);
+    if (f && v9_atomic_sub_fetch_i32((int *)(f - 16), 1) == 0) free(f - 16);
 }
 
 static inline uint64_t fmix(uint64_t z) {
@@ -591,10 +585,10 @@ static inline int gather(uint8_t *out, const uint8_t *dict, uint64_t dn, const u
 
 /* Verifies the CRC of block b once per open file (see Stream.ok). */
 static inline int blk_check(V9File *f, const Stream *S, uint32_t b, char *err, size_t errlen) {
-    if (SUMS_OFF || (f->flags & V9_SKIP_CRC) || __atomic_load_n(&S->ok[b], __ATOMIC_RELAXED)) return 0;
+    if (SUMS_OFF || (f->flags & V9_SKIP_CRC) || v9_atomic_load_u8(&S->ok[b])) return 0;
     const uint8_t *src = f->buf + S->off + S->starts[b];
     if (crc32_of(src, S->starts[b + 1] - S->starts[b]) != rd32(S->crcs + 4 * (uint64_t)b)) { errf(err, errlen, "block %u CRC mismatch", b); return -1; }
-    __atomic_store_n(&S->ok[b], 1, __ATOMIC_RELAXED);
+    v9_atomic_store_u8(&S->ok[b], 1);
     return 0;
 }
 
@@ -1551,7 +1545,7 @@ static inline int hit(const Plan *pl, const uint8_t *p) {
 
 /* Threads the reader may use inside one call: up to 8 CPUs, or a per-thread limit set with v9_set_thread_limit (the engine does this so the
  * workers share the machine), or the number in the environment variable VCOL_THREADS (1..8). */
-static __thread uint32_t tl_limit;
+static V9_THREAD_LOCAL uint32_t tl_limit;
 void v9_set_thread_limit(uint32_t n) { tl_limit = n; }
 static inline uint32_t cpu_threads(void) {
     if (tl_limit) return tl_limit > 8 ? 8 : tl_limit;
@@ -1888,21 +1882,21 @@ static inline void *par_worker(void *arg) {
     int bad = !x.scratch || !x.tmp;
     if (bad) snprintf(err, sizeof err, "out of memory");
     for (;;) {
-        uint64_t k = __atomic_fetch_add(&P->next, 1, __ATOMIC_RELAXED);
-        if (k >= P->ntasks || bad || __atomic_load_n(&P->failed, __ATOMIC_RELAXED)) break;
+        uint64_t k = v9_atomic_fetch_add_u64(&P->next, 1);
+        if (k >= P->ntasks || bad || v9_atomic_load_i32(&P->failed)) break;
         uint32_t slot = P->tasks[k].col, b = P->tasks[k].blk;
         Col *c = P->cols[slot];
         uint64_t isz = c->isz;
         if (P->tasks[k].kind == 1) {                                /* a block of the dictionary: decoded into the column's dictionary buffer */
             if (blk_decode(f, &x, &c->d, b, P->dicts[slot] + (uint64_t)b * c->d.bv * isz, err, sizeof err) != 0) { bad = 1; par_fail(P, err); continue; }
-            __atomic_fetch_sub(&P->pend[slot], 1, __ATOMIC_RELEASE);
+            v9_atomic_fetch_sub_u32(&P->pend[slot], 1);
             continue;
         }
         uint8_t *o = P->outs[slot] + (uint64_t)b * c->l0.bv * isz;
         if (!c->isdict) { if (blk_decode(f, &x, &c->l0, b, o, err, sizeof err) != 0) { bad = 1; par_fail(P, err); } continue; }
         if (blk_decode(f, &x, &c->l0, b, x.tmp, err, sizeof err) != 0) { bad = 1; par_fail(P, err); continue; }
-        while (__atomic_load_n(&P->pend[slot], __ATOMIC_ACQUIRE) != 0) {     /* the dictionary blocks are all claimed before any id block: this wait is short */
-            if (__atomic_load_n(&P->failed, __ATOMIC_RELAXED)) { bad = 1; break; }
+        while (v9_atomic_load_u32(&P->pend[slot]) != 0) {     /* the dictionary blocks are all claimed before any id block: this wait is short */
+            if (v9_atomic_load_i32(&P->failed)) { bad = 1; break; }
             v9_yield();
         }
         if (bad) { snprintf(err, sizeof err, "dictionary could not be decoded"); continue; }
@@ -2044,8 +2038,8 @@ typedef struct { V9File *f; const uint32_t *cols; uint32_t n, next; int failed; 
 static inline void *tab_worker(void *arg) {
     TabJob *J = (TabJob *)arg;
     for (;;) {
-        uint32_t k = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
-        if (k >= J->n || __atomic_load_n(&J->failed, __ATOMIC_RELAXED)) break;
+        uint32_t k = v9_atomic_fetch_add_u32(&J->next, 1);
+        if (k >= J->n || v9_atomic_load_i32(&J->failed)) break;
         char err[256]; err[0] = 0;
         if (text_prepare(J->f, J->cols[k], err, sizeof err) != 0) {
             pthread_mutex_lock(&J->mu);
@@ -2277,10 +2271,10 @@ V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
     int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     V9Stat st;
-    if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
+    if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size <= 0) { v9_close_fd(fd); errf(err, errlen, "not a regular, non-empty file"); return NULL; }
     if (default_no_mmap()) {
         uint8_t *b = read_copy(fd, 0, (uint64_t)st.st_size, err, errlen);
-        close(fd);
+        v9_close_fd(fd);
         if (!b) return NULL;
         V9File *f = v9_open_buf(b, (uint64_t)st.st_size, flags, err, errlen);
         if (!f) { free(b); return NULL; }
@@ -2288,7 +2282,7 @@ V9File *v9_open_path(const char *path, int flags, char *err, size_t errlen) {
         return f;
     }
     void *m = v9_mmap_ro(fd, 0, (size_t)st.st_size);
-    close(fd);
+    v9_close_fd(fd);
     if (!m) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
     V9File *f = v9_open_buf((const uint8_t *)m, (uint64_t)st.st_size, flags, err, errlen);
     if (!f) { v9_munmap(m, (size_t)st.st_size); return NULL; }
@@ -2302,11 +2296,11 @@ V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, c
     if (fd < 0) { errf(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     V9Stat st;
     if (v9_fstat(fd, &st) != 0 || !V9_ISREG(st.st_mode) || off % 8 || len == 0 || off > (uint64_t)st.st_size || len > (uint64_t)st.st_size - off) {
-        close(fd); errf(err, errlen, "bad file range"); return NULL;
+        v9_close_fd(fd); errf(err, errlen, "bad file range"); return NULL;
     }
     if (default_no_mmap()) {
         uint8_t *b = read_copy(fd, off, len, err, errlen);
-        close(fd);
+        v9_close_fd(fd);
         if (!b) return NULL;
         V9File *f = v9_open_buf(b, len, flags, err, errlen);
         if (!f) { free(b); return NULL; }
@@ -2316,7 +2310,7 @@ V9File *v9_open_range(const char *path, uint64_t off, uint64_t len, int flags, c
     long pg = v9_pagesize();
     uint64_t base = off - off % (uint64_t)(pg > 0 ? pg : 4096), delta = off - base;
     void *m = v9_mmap_ro(fd, base, (size_t)(len + delta));
-    close(fd);
+    v9_close_fd(fd);
     if (!m) { errf(err, errlen, "mmap failed: %s", strerror(errno)); return NULL; }
     V9File *f = v9_open_buf((const uint8_t *)m + delta, len, flags, err, errlen);
     if (!f) { v9_munmap(m, (size_t)(len + delta)); return NULL; }
@@ -2516,12 +2510,7 @@ static inline double now_ms(void) {
 }
 
 static inline void *xaligned_calloc(size_t align, size_t nbytes) {
-    if (nbytes == 0) nbytes = align;
-    size_t rounded = ((nbytes + align - 1) / align) * align;
-    void *p = NULL;
-    if (posix_memalign(&p, align, rounded) != 0) return NULL;
-    memset(p, 0, rounded);
-    return p;
+    return v9_aligned_calloc(align, nbytes);
 }
 
 static inline uint16_t rd_u16_le(const uint8_t *p) {
@@ -4295,12 +4284,12 @@ static inline void model_free(Model *m) {
     if (!m) return;
     free(m->atom_pos_mask);
     free(m->atom_neg_mask);
-    free(m->atomic_slab);
-    free(m->motif_slab);
+    v9_aligned_free(m->atomic_slab);
+    v9_aligned_free(m->motif_slab);
     free(m->all_recipes);
-    free(m->hot_slab);
-    for (int t = 0; t < GSRVT_MAX_STAGES; ++t) free(m->cb_slabs[t]);
-    free(m->spec_exact_slab);
+    v9_aligned_free(m->hot_slab);
+    for (int t = 0; t < GSRVT_MAX_STAGES; ++t) v9_aligned_free(m->cb_slabs[t]);
+    v9_aligned_free(m->spec_exact_slab);
     memset(m, 0, sizeof(*m));
 }
 
@@ -4329,7 +4318,7 @@ static void reconstruct_recipe_to_tile(const Model *m, const InterRecipe *r,
 }
 
 static inline int model_materialize_hot_slab(Model *m) {
-    free(m->hot_slab);
+    v9_aligned_free(m->hot_slab);
     m->hot_slab = NULL;
     if (m->hot_k > m->inter_k) m->hot_k = m->inter_k;
     m->cold_k = m->inter_k - m->hot_k;
@@ -5581,7 +5570,7 @@ static int train_model(const Geom *g, const uint8_t *raw_data, uint8_t dt,
                                 }
                                 m->atomic_k = kept;
                             }
-                            free(raw_a);
+                            v9_aligned_free(raw_a);
                         } else {
                             float mx = 0.0f;
                             for (size_t i = 0; i < (size_t)ak * da; ++i) {
@@ -5592,7 +5581,7 @@ static int train_model(const Geom *g, const uint8_t *raw_data, uint8_t dt,
                             m->atomic_slab = raw_a;
                         }
                     } else {
-                        free(raw_a);
+                        v9_aligned_free(raw_a);
                     }
                 }
             }
@@ -8683,7 +8672,7 @@ void v5w_text(const V5Words *w, const uint8_t *ids, uint64_t n, unsigned width, 
 
 typedef struct { void (*fn)(void *, uint32_t, int); void *arg; uint32_t next, parts; } Work;
 typedef struct { Work *w; int me; } Hand;
-static inline void *hand(void *p) { Hand *h = (Hand *)p; uint32_t k; while ((k = __atomic_fetch_add(&h->w->next, 1, __ATOMIC_RELAXED)) < h->w->parts) h->w->fn(h->w->arg, k, h->me); return NULL; }
+static inline void *hand(void *p) { Hand *h = (Hand *)p; uint32_t k; while ((k = v9_atomic_fetch_add_u32(&h->w->next, 1)) < h->w->parts) h->w->fn(h->w->arg, k, h->me); return NULL; }
 #define MOST 64
 /* fn(arg, part, thread) for every part; threads that cannot start leave their work to the others */
 static inline void spread_work(int threads, uint32_t parts, void (*fn)(void *, uint32_t, int), void *arg) {
@@ -8757,7 +8746,7 @@ typedef struct { uint32_t node, hits, entry[STEPS]; uint8_t len[STEPS]; } Walk;
 static inline void walks(const Trie *t, const uint8_t *s, uint64_t n, Walk *w) {
     uint32_t key[LANES], at[LANES], live = 0; uint8_t who[LANES];
 #define MEET(w, end) { uint32_t q_ = t->entry[(w)->node]; (w)->entry[(w)->hits] = q_ - 1; (w)->len[(w)->hits] = (uint8_t)(end); (w)->hits += q_ != 0; }
-#define ASK(i, end) { key[i] = w[i].node << 8 | s[(i) + (end)]; at[i] = spread(key[i]) & t->mask; __builtin_prefetch(&t->edge[at[i]]); }
+#define ASK(i, end) { key[i] = w[i].node << 8 | s[(i) + (end)]; at[i] = spread(key[i]) & t->mask; V9_PREFETCH(&t->edge[at[i]]); }
     for (uint32_t i = 0; i < LANES && i < n; i++) {
         w[i].hits = 0; w[i].node = t->first[s[i]];
         if (!w[i].node) continue;
@@ -9007,6 +8996,7 @@ static inline double joins(const Classes *q, const double *N, const double *R, c
 #define STRIDE 32
 #define WIDE 128                                                              /* room of a row: the most classes */
 #define TRIES 6
+#if defined(__GNUC__) || defined(__clang__)
 typedef float F4 __attribute__((vector_size(16)));                            /* four at once, on any processor */
 typedef int32_t I4 __attribute__((vector_size(16)));
 static inline void add_row(float *g, const float *m, float v, uint32_t K) {
@@ -9019,6 +9009,16 @@ static inline float highest(const float *g, uint32_t K) {                     /*
     float a = top[0] > top[1] ? top[0] : top[1], b = top[2] > top[3] ? top[2] : top[3];
     return a > b ? a : b;
 }
+#else
+static inline void add_row(float *g, const float *m, float v, uint32_t K) {
+    for (uint32_t c = 0; c < K; c++) g[c] += m[c] * v;
+}
+static inline float highest(const float *g, uint32_t K) {
+    float top = g[0];
+    for (uint32_t c = 1; c < K; c++) if (g[c] > top) top = g[c];
+    return top;
+}
+#endif
 static inline uint32_t place_of(const float *g, float v) { uint32_t c = 0; while (g[c] != v) c++; return c; }
 static inline void class_part(void *arg, uint32_t part, int me) {
     Classes *q = (Classes *)arg; uint32_t K = q->K, a = q->from + STRIDE * part, z = a + STRIDE < q->to ? a + STRIDE : q->to, nz[128]; float o[128], in[128], g[128]; double self;
@@ -9268,7 +9268,7 @@ static inline void count_part(void *arg, uint32_t k, int me) {
         if (g > s->top) s->top = g;
     }
 }
-static inline void tell(Learn *l, Side *s, uint32_t a, uint32_t b, uint64_t gone) {
+static inline void lrn_tell(Learn *l, Side *s, uint32_t a, uint32_t b, uint64_t gone) {
     if (a == NONE || a & END) return;
     uint64_t key = ((uint64_t)a << 32 | (b & ~END)) + 1; News *q = &s->news[part_of(spread64(key), (uint32_t)l->threads)];
     if (q->n == q->room) { uint64_t m = q->room ? 2 * q->room : 1024, *at = (uint64_t *)realloc(q->at, 8 * m); if (!at) { s->failed = 1; return; } q->at = at; q->room = m; }
@@ -9282,15 +9282,15 @@ static inline void merge_part(void *arg, uint32_t d, int me) {                  
         if (!(a & END) && i + 1 < n && l->left[a]) {
             uint32_t b = y[i + 1], k = *place(l, ((uint64_t)a << 32 | (b & ~END)) + 1);
             if (k != NONE) {
-                tell(l, s, last, a, GONE); tell(l, s, a, b, GONE);
-                if (i + 2 < n) tell(l, s, b, y[i + 2], GONE);
+                lrn_tell(l, s, last, a, GONE); lrn_tell(l, s, a, b, GONE);
+                if (i + 2 < n) lrn_tell(l, s, b, y[i + 2], GONE);
                 y[w] = (l->base + k) | (b & END); i += 2; s->hits[k]++; last = NONE; fresh = 1;
-                if (w) tell(l, s, y[w - 1], y[w], 0);
+                if (w) lrn_tell(l, s, y[w - 1], y[w], 0);
                 continue;
             }
         }
         last = y[w] = a; i++;
-        if (w && fresh) tell(l, s, y[w - 1], a, 0);
+        if (w && fresh) lrn_tell(l, s, y[w - 1], a, 0);
         fresh = 0;
     }
     l->n[d] = w;
@@ -9305,7 +9305,7 @@ static inline void again_part(void *arg, uint32_t d, int me) {                  
     Again *q = (Again *)arg; float *cost = q->cost[me]; uint32_t *from = q->from[me], *uses = q->uses[me];
     for (uint64_t r = q->cut[d]; r < q->cut[d + 1]; r++) for (uint64_t at = r ? q->ends[r - 1] : 0; at < q->ends[r];) {
         uint64_t m = q->ends[r] - at < PIECE ? q->ends[r] - at : PIECE, k = m;
-        if (cheapest(q->p, q->text + at, m, cost, from, NONE, 0) < 0) { __atomic_store_n(&q->failed, 1, __ATOMIC_RELAXED); return; }
+        if (cheapest(q->p, q->text + at, m, cost, from, NONE, 0) < 0) { v9_atomic_store_i32(&q->failed, 1); return; }
         while (k) { uses[from[k]]++; k -= q->len[from[k]]; }
         at += m;
     }
@@ -9497,7 +9497,7 @@ done:
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
-#if defined(__x86_64__) && defined(__GNUC__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define X86 1
 #endif
@@ -9540,7 +9540,7 @@ static inline float rf(const uint8_t *p) { uint32_t u = r32(p); float f; memcpy(
 /* ------------------------------------------------------------------ Huffman: canonical codes of at most 11 bits, four parts */
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-#define LE64(v) __builtin_bswap64(v)
+#define LE64(v) v9_bswap64(v)
 #else
 #define LE64(v) (v)
 #endif
@@ -9561,7 +9561,7 @@ typedef struct { const uint8_t *from[4], *stop[4]; uint8_t *to[4]; uint64_t left
 #define STEP(k) { uint32_t t = two[v & ((1 << HB) - 1)]; uint16_t y = (uint16_t)t; memcpy(o##k, &y, 2); o##k += t >> 24; t = t >> 16 & 255; v >>= t; b##k += t; }
 #define ROUND(k) { TAKE(k); STEP(k) STEP(k) STEP(k) STEP(k) STEP(k) q##k += b##k >> 3; b##k &= 7; }
 #define FINISH(k) s->left[k] -= (uint64_t)(o##k - s->to[k]); s->from[k] = q##k; s->to[k] = o##k; s->off[k] = (unsigned)b##k
-static inline __attribute__((always_inline)) void huff_body(const uint32_t *restrict two, Parts *restrict s) {
+static V9_ALWAYS_INLINE void huff_body(const uint32_t *restrict two, Parts *restrict s) {
     int all = 1;
     for (int k = 0; k < 4; k++) all &= s->left[k] >= 10 && s->stop[k] - s->from[k] >= 8;
     if (all) {
@@ -9698,7 +9698,7 @@ static inline unsigned lz_after_lit(unsigned s) { return s < 4 ? 0 : s < 10 ? s 
 static inline unsigned lz_after_match(unsigned s) { return s < 7 ? 7 : 10; }
 static inline unsigned lz_after_rep(unsigned s) { return s < 7 ? 8 : 11; }
 static inline unsigned lz_after_short(unsigned s) { return s < 7 ? 9 : 11; }
-static inline unsigned lz_slot(uint32_t d) { if (d < 4) return d; unsigned b = 31 - (unsigned)__builtin_clz(d); return b << 1 | (d >> (b - 1) & 1); }
+static inline unsigned lz_slot(uint32_t d) { if (d < 4) return d; unsigned b = 31 - (unsigned)v9_clz32(d); return b << 1 | (d >> (b - 1) & 1); }
 
 /* ---------------------------------------------------------------- decoder */
 typedef struct { const uint8_t *p; uint64_t n, at; uint32_t range, code; int bad; } LzDec;
@@ -10632,7 +10632,7 @@ int64_t v5_motion(const uint8_t *src, uint64_t n, uint32_t arg, uint8_t *vec, ui
 /* ------------------------------------------------------------------ differences and the sizes around them */
 
 #define MAPS 1024
-static inline uint32_t top_bit(uint32_t v) { return 31u - (uint32_t)__builtin_clz(v); }                          /* v > 0 */
+static inline uint32_t top_bit(uint32_t v) { return 31u - (uint32_t)v9_clz32(v); }                          /* v > 0 */
 static inline uint32_t bits_in(uint32_t v) { return top_bit(2 * v + 1); }
 static inline uint32_t halves(uint32_t v) { if (v < 2) return v; uint32_t n = top_bit(v); v = 2 * n + (v >> (n - 1) & 1); return v < 31 ? v : 31; }         /* two steps per doubling */
 static inline uint32_t quarters(uint32_t v) { if (v < 4) return v; uint32_t n = top_bit(v); return 4 * (n - 1) + (v >> (n - 2) & 3); }                     /* four */
@@ -10723,7 +10723,7 @@ bad:
         x##K = s; u##K[i + C] = (uint8_t)v; o##K[i + C] = (uint8_t)(v >> 1 ^ (0u - (v & 1))); \
     }
 #define PIXEL(C) BYTE(0, C) BYTE(1, C) BYTE(2, C) BYTE(3, C)
-static inline __attribute__((always_inline)) void quick_bytes(const uint32_t *slot, const uint32_t *base, const uint8_t *level, const uint8_t *small, Quick *z, const uint8_t *end, uint8_t *const us[4], uint8_t *out, uint64_t q, int64_t near, int64_t far) {
+static V9_ALWAYS_INLINE void quick_bytes(const uint32_t *slot, const uint32_t *base, const uint8_t *level, const uint8_t *small, Quick *z, const uint8_t *end, uint8_t *const us[4], uint8_t *out, uint64_t q, int64_t near, int64_t far) {
     uint32_t x0 = z->x[0], x1 = z->x[1], x2 = z->x[2], x3 = z->x[3]; const uint8_t *w = z->w; uint64_t i = 0;
     uint8_t *u0 = us[0], *u1 = us[1], *u2 = us[2], *u3 = us[3], *o0 = out, *o1 = out + q, *o2 = out + 2 * q, *o3 = out + 3 * q;
     for (; i < q && end - w >= 64; i += (uint64_t)near) {                           /* a pixel takes at most 4 x 4 words */
@@ -11240,7 +11240,7 @@ int64_t v5_text_sort(const uint8_t *s, const uint64_t *ends, uint32_t *number, u
 #define SUMS_OFF 0
 #endif
 
-enum { FOOT = 72, FIXED = 216, MAX_STEPS = 255 };
+enum { FOOT = 72, FIXED_HDR = 344, MAX_STEPS = 255 };
 enum { KEEP = 63, KEEP_BYTES = 1 << 17, KEEP_ALL = 7 << 17, STRAIGHT = 1 << 15 };
 #define MAX_HEAD (64u << 20)
 #define MAX_META (1u << 30)
@@ -11298,7 +11298,7 @@ typedef struct { uint64_t off, stored, raw; const uint8_t *sha; uint8_t kind, pa
 
 struct V5File {
     int fd, profile; const uint8_t *mem; uint8_t *owned; void *map; uint64_t map_len;      /* mem: the bytes of the file. map: they are the file itself, mapped */
-    uint64_t base, len, hlen, mlen, moff, rows;
+    uint64_t base, len, hlen, dstart, mlen, moff, rows;
     uint8_t *head, *master;
     uint32_t nc, np, ns, nm; uint8_t content;
     v5f_Col *cols; v5f_Part *parts; v5f_Model *models; const uint8_t *spaces;
@@ -11326,7 +11326,7 @@ static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
 
 void v5_close(V5File *f) {
     if (!f) return;
-    if (f->fd >= 0) close(f->fd);
+    if (f->fd >= 0) v9_close_fd(f->fd);
     if (f->map) v9_munmap(f->map, (size_t)f->map_len);
     if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
     if (f->parts) for (uint32_t i = 0; i < f->np; i++) { free(f->parts[i].tables); free(f->parts[i].cut); }
@@ -12371,38 +12371,39 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     f->profile = profile; f->cluster = f->order = V5_NONE; f->ra_win = 256ull << 10;
     uint64_t len = f->len;
     if (profile < 0 || profile > 2) FAIL("profile must be 0, 1 or 2");
-    if (len < FIXED + 24 + FOOT || src_read(f, len - FOOT, FOOT, ft)) FAIL("truncated file");
+    if (len < FIXED_HDR + 24 + FOOT || src_read(f, len - FOOT, FOOT, ft)) FAIL("truncated file");
     if (memcmp(ft + 64, "FLCVFCLV", 8) || memcmp(ft, "VCLF", 4)) FAIL("bad footer");
     if (!SUMS_OFF && crc_of(0, ft, 60) != v5f_r32(ft + 60)) FAIL("footer CRC mismatch");
     if (v5f_r16(ft + 4) != 5 || v5f_r16(ft + 6)) FAIL("not a version 5 file");
     uint64_t hlen = r64(ft + 16), dstart = r64(ft + 24), dend = r64(ft + 32), moff = r64(ft + 40), mlen = r64(ft + 48);
-    if (r64(ft + 8) != len || hlen % 8 || hlen < FIXED + 24 || hlen > MAX_HEAD || dstart < hlen || dstart % 64 || dstart - hlen > MAX_META || dend != moff || dend < dstart || moff % 8 ||
+    if (r64(ft + 8) != len || hlen % 8 || hlen < FIXED_HDR + 24 || hlen > MAX_HEAD || dstart < hlen + FOOT || dstart % 64 || dstart - hlen - FOOT > MAX_META || dend != moff || dend < dstart || moff % 8 ||
         moff > len - FOOT || mlen != len - FOOT - moff || mlen < 40 || mlen % 8 || mlen > MAX_META) FAIL("bad extents");
-    f->hlen = hlen; f->moff = moff; f->mlen = mlen;
+    f->hlen = hlen; f->dstart = dstart; f->moff = moff; f->mlen = mlen;
     f->head = (uint8_t *)malloc(dstart); f->master = (uint8_t *)malloc(mlen); f->dctx = ZSTD_createDCtx();
     if (!f->head || !f->master || !f->dctx) FAIL("out of memory");
     if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("cannot read the file");
     const uint8_t *h = f->head, *m = f->master;
-    if (!vcol_hdr_version_ok(h) || r64(h + 16) != len || r64(h + 24) != hlen) FAIL("bad header");
+    if (!vcol_hdr_prefix_ok(h) || r64(h + VCOL_OFF_TOTAL) != len || r64(h + VCOL_OFF_HLEN) != hlen) FAIL("bad header");
+    if (memcmp(h + hlen, ft, FOOT) != 0) FAIL("leading footer mismatch");
     if (!SUMS_OFF) {
-        v9_sha256(h + 64, hlen - 64, dg); if (memcmp(dg, h + 32, 32)) FAIL("header digest mismatch");
-        v9_sha256(m, mlen, dg); if (memcmp(dg, h + 184, 32) || crc_of(0, m, mlen) != v5f_r32(ft + 56)) FAIL("master digest mismatch");
-        v9_sha256(h + hlen, dstart - hlen, dg); if (memcmp(dg, h + 152, 32)) FAIL("metadata digest mismatch");
+        v9_sha256(h + VCOL_OFF_BODY, hlen - VCOL_OFF_BODY, dg); if (memcmp(dg, h + VCOL_OFF_HDR_SHA, 32)) FAIL("header digest mismatch");
+        v9_sha256(m, mlen, dg); if (memcmp(dg, h + 312, 32) || crc_of(0, m, mlen) != v5f_r32(ft + 56)) FAIL("master digest mismatch");
+        v9_sha256(h + hlen + FOOT, dstart - hlen - FOOT, dg); if (memcmp(dg, h + 280, 32) || memcmp(dg, h + VCOL_OFF_META_SHA, 32)) FAIL("metadata digest mismatch");
     }
-    uint64_t nc = r64(h + 64);
-    f->rows = r64(h + 72); f->content = h[82];
-    unsigned magic = h[80], iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6), pw = 1u << (h[81] & 3), e = iw + nw + dw;
-    uint64_t cb = v5f_r32(h + 84), pb = v5f_r32(h + 88), np = v5f_r32(h + 92);
-    if (!nc || nc > (1u << 20) || (magic & 3) != 2 || h[81] >> 2 || h[82] > 3 || h[83] < 1 || h[83] > 9 || h[97] != 0x5C || h[96] || !zero(h + 133, 3) ||
-        r64(h + 136) != hlen || r64(h + 144) != dstart - hlen || cb != nc * e + 8 || np > nc * 65536 || cb > hlen - FIXED || nc > hlen - FIXED - cb || pb < 8 || pb > hlen - FIXED - cb - nc) FAIL("bad header");
-    const uint8_t *ct = h + FIXED, *stg = ct + cb, *pt = stg + nc, *pend = pt + pb;
+    uint64_t nc = r64(h + 192);
+    f->rows = r64(h + 200); f->content = h[210];
+    unsigned magic = h[208], iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6), pw = 1u << (h[209] & 3), e = iw + nw + dw;
+    uint64_t cb = v5f_r32(h + 212), pb = v5f_r32(h + 216), np = v5f_r32(h + 220);
+    if (!nc || nc > (1u << 20) || (magic & 3) != 2 || h[209] >> 2 || h[210] > 3 || h[211] < 1 || h[211] > 9 || h[225] != 0x5C || h[224] || !zero(h + 261, 3) ||
+        r64(h + 264) != hlen || r64(h + 272) != dstart - hlen - FOOT || cb != nc * e + 8 || np > nc * 65536 || cb > hlen - FIXED_HDR || nc > hlen - FIXED_HDR - cb || pb < 8 || pb > hlen - FIXED_HDR - cb - nc) FAIL("bad header");
+    const uint8_t *ct = h + FIXED_HDR, *stg = ct + cb, *pt = stg + nc, *pend = pt + pb;
     if (memcmp(ct, "CTB5", 4) || memcmp(ct + cb - 4, "ctb5", 4) || memcmp(pt, "PTB5", 4) || memcmp(pend - 4, "ptb5", 4)) FAIL("bad table markers");
     if (hlen != up((uint64_t)(pend - h), 8) || !zero(pend, (uint64_t)(h + hlen - pend))) FAIL("bad header length");
     f->nc = (uint32_t)nc;
     if (!(f->cols = (v5f_Col *)calloc(nc, sizeof *f->cols))) FAIL("out of memory");
 
-    /* metadata */
-    const uint8_t *md = h + hlen; uint64_t ml = dstart - hlen, pos;
+    /* metadata (immediately after the leading footer at hlen) */
+    const uint8_t *md = h + hlen + FOOT; uint64_t ml = dstart - hlen - FOOT, pos;
     if (ml < 16 || memcmp(md, "META", 4) || v5f_r16(md + 4) != 2 || v5f_r32(md + 12)) FAIL("bad metadata");
     uint32_t nparts = v5f_r16(md + 6), last = 0; const uint8_t *part[7] = {0}; uint64_t plen[7] = {0};
     if (nparts < 3 || nparts > 6 || (pos = 16 + 32ull * nparts) > ml) FAIL("bad metadata");
@@ -12446,7 +12447,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         for (unsigned k = 0; k < c->rank; k++) { uint64_t d = v5f_r32(c->extra + 4 * k); if (w && d && d > (1ull << 40) / w) FAIL("a row is too large"); w *= d; }
         c->width = w;
     }
-    if (nm != ne || any != h[132]) FAIL("bad names or stage flags");
+    if (nm != ne || any != h[260]) FAIL("bad names or stage flags");
     if (part[4]) {
         if (plen[4] != 8) FAIL("bad row metadata");
         f->cluster = v5f_r32(part[4]); f->order = v5f_r32(part[4] + 4);
@@ -12505,7 +12506,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         at += q->len; nprogs += q->nprog;
         if (refs > (1u << 26) || nprogs > (1u << 22)) FAIL("too many partitions");
     }
-    if (p != stop || (np ? most : 1) != h[83]) FAIL("bad partition table");
+    if (p != stop || (np ? most : 1) != h[211]) FAIL("bad partition table");
     for (uint32_t i = 0; i < nmod; i++) {
         const uint8_t *x = m + 32 + 80 * np + 64ull * i; v5f_Model *q = &f->models[i];
         q->off = r64(x); q->stored = r64(x + 8); q->raw = r64(x + 16); q->kind = x[24]; q->packing = x[25]; q->sha = x + 32;
@@ -12663,7 +12664,7 @@ static inline uint64_t w5_fec_logical_end_buf(const uint8_t *buf, uint64_t size)
 static inline uint64_t w5_fec_logical_end_fd(int fd, uint64_t size) {
     if (size < FEC5_FOOTER) return size;
     uint8_t ftr[FEC5_FOOTER];
-    if (pread(fd, ftr, FEC5_FOOTER, (off_t)(size - FEC5_FOOTER)) != FEC5_FOOTER) return size;
+    if (v9_pread(fd, ftr, FEC5_FOOTER, size - FEC5_FOOTER) != FEC5_FOOTER) return size;
     uint64_t fs, de, fl;
     if (fec_parse_footer(ftr, size, &fs, &de, &fl)) return de;
     return size;
@@ -12672,7 +12673,7 @@ static inline int fec_write_all(int fd, const void *buf, uint64_t len, uint64_t 
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
         size_t chunk = len > (1u << 28) ? (1u << 28) : (size_t)len;
-        ssize_t w = pwrite(fd, p, chunk, (off_t)off);
+        int64_t w = v9_pwrite(fd, p, chunk, off);
         if (w <= 0) { if (w < 0 && errno == EINTR) continue; return -1; }
         p += w; off += (uint64_t)w; len -= (uint64_t)w;
     }
@@ -12682,7 +12683,7 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
     uint8_t *p = (uint8_t *)buf;
     while (len) {
         size_t chunk = len > (1u << 28) ? (1u << 28) : (size_t)len;
-        ssize_t r = pread(fd, p, chunk, (off_t)off);
+        int64_t r = v9_pread(fd, p, chunk, off);
         if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; }
         p += r; off += (uint64_t)r; len -= (uint64_t)r;
     }
@@ -12710,15 +12711,15 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
 int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     if (!path || fec_pct == 0 || fec_pct > 50) { if (err && errlen) snprintf(err, errlen, "fec_pct must be 1..50"); return -1; }
     fec_gf_init();
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) { if (err && errlen) snprintf(err, errlen, "%s: %s", path, strerror(errno)); return -1; }
-    struct stat sb;
-    if (fstat(fd, &sb) || !S_ISREG(sb.st_mode)) { close(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
+    V9Stat sb;
+    if (v9_fstat(fd, &sb) || !V9_ISREG(sb.st_mode)) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
     uint64_t file_size = (uint64_t)sb.st_size;
     uint64_t data_end = w5_fec_logical_end_fd(fd, file_size);
-    if (data_end == 0) { close(fd); if (err && errlen) snprintf(err, errlen, "empty file"); return -1; }
+    if (data_end == 0) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "empty file"); return -1; }
     if (data_end != file_size) {
-        if (ftruncate(fd, (off_t)data_end)) { close(fd); if (err && errlen) snprintf(err, errlen, "truncate failed"); return -1; }
+        if (v9_ftruncate(fd, data_end)) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "truncate failed"); return -1; }
     }
 
     uint32_t k_max, shard_size;
@@ -12738,7 +12739,7 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     uint64_t fec_start = (data_end + 7ull) & ~7ull;
     uint64_t pad = fec_start - data_end;
     uint8_t zero[8] = {0};
-    if (pad && fec_write_all(fd, zero, pad, data_end)) { close(fd); return -1; }
+    if (pad && fec_write_all(fd, zero, pad, data_end)) { v9_close_fd(fd); return -1; }
 
     uint8_t hdr[FEC5_HDR] = {0};
     memcpy(hdr, "FEC5", 4);
@@ -12753,7 +12754,7 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     fec_w32(hdr + 168, hlen);
     fec_w32(hdr + 172, flen);
     if (fec_read_all(fd, hdr + 32, hlen, 0) || fec_read_all(fd, hdr + 96, flen, data_end - flen)) {
-        close(fd); if (err && errlen) snprintf(err, errlen, "read error"); return -1;
+        v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "read error"); return -1;
     }
 
     W5Buf fec_buf = {0};
@@ -12781,6 +12782,36 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     uint8_t *par_all = (uint8_t *)w5_alloc(total_parity);
     uint64_t dpos = 0, ppos = 0;
 
+    /* Populate header, metadata, and data/blobs ECC bit offsets (from EOF) BEFORE hashing & encoding stripes */
+    if (data_end >= FIXED_HDR) {
+        uint8_t pfx[VCOL_OFF_BODY];
+        uint8_t fcopy[FOOT];
+        if (!fec_read_all(fd, pfx, sizeof pfx, 0) && !fec_read_all(fd, fcopy, FOOT, data_end - FOOT) && vcol_hdr_prefix_ok(pfx)) {
+            uint64_t v_hlen = fec_r64(pfx + VCOL_OFF_HLEN);
+            uint64_t v_dstart = fec_r64(fcopy + 24);
+            uint64_t fec_eof = fec_start + FEC5_HDR + total_dir + total_parity + FEC5_FOOTER;
+            uint64_t par_base = fec_start + FEC5_HDR + total_dir;
+            uint32_t s_hdr = 0;
+            uint32_t s_meta = (v_hlen + FOOT < data_end) ? (uint32_t)((v_hlen + FOOT) / stripe_cap) : 0;
+            uint32_t s_data = (v_dstart < data_end) ? (uint32_t)(v_dstart / stripe_cap) : 0;
+            if (s_meta >= n_stripes) s_meta = n_stripes - 1;
+            if (s_data >= n_stripes) s_data = n_stripes - 1;
+            uint64_t ecc_hdr_bit  = (fec_eof - (par_base + (uint64_t)s_hdr  * m_per * shard_size)) * 8ull;
+            uint64_t ecc_meta_bit = (fec_eof - (par_base + (uint64_t)s_meta * m_per * shard_size)) * 8ull;
+            uint64_t ecc_data_bit = (fec_eof - (par_base + (uint64_t)s_data * m_per * shard_size)) * 8ull;
+            uint8_t eb[8];
+            int wrc = 0;
+            fec_w64(eb, ecc_hdr_bit);  wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_HDR_ECC);
+            fec_w64(eb, ecc_meta_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_META_ECC);
+            fec_w64(eb, ecc_data_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_DATA_ECC);
+            if (wrc) {
+                free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
+                if (err && errlen) snprintf(err, errlen, "write error");
+                return -1;
+            }
+        }
+    }
+
     for (uint32_t s = 0; s < n_stripes; s++) {
         uint64_t off = (uint64_t)s * stripe_cap;
         uint64_t sbytes = data_end - off; if (sbytes > stripe_cap) sbytes = stripe_cap;
@@ -12790,7 +12821,7 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
         if (k + m > 255) m = 255 - k;
         memset(d_buf, 0, (uint64_t)k * shard_size);
         if (fec_read_all(fd, d_buf, sbytes, off)) {
-            free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); close(fd);
+            free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "read error");
             return -1;
         }
@@ -12832,9 +12863,10 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     memcpy(ftr + 64, "CEFVCEFV", 8);
     w5buf_put(&fec_buf, ftr, FEC5_FOOTER);
 
-    int rc = fec_write_all(fd, fec_buf.p, fec_buf.n, fec_start) || fsync(fd);
+    int rc = fec_write_all(fd, fec_buf.p, fec_buf.n, fec_start);
+    if (!rc) rc = v9_fsync(fd);
     free(fec_buf.p);
-    close(fd);
+    v9_close_fd(fd);
     if (rc && err && errlen) snprintf(err, errlen, "write error");
     return rc ? -1 : 0;
 }
@@ -12844,47 +12876,47 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
     fec_gf_init();
     int fd = open(path, fix ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd < 0) { if (err && errlen) snprintf(err, errlen, "%s: %s", path, strerror(errno)); return -1; }
-    struct stat sb;
-    if (fstat(fd, &sb) || !S_ISREG(sb.st_mode)) { close(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
+    V9Stat sb;
+    if (v9_fstat(fd, &sb) || !V9_ISREG(sb.st_mode)) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
     uint64_t file_size = (uint64_t)sb.st_size;
-    if (file_size < FEC5_FOOTER + FEC5_HDR) { close(fd); if (err && errlen) snprintf(err, errlen, "no FEC5 block"); return -1; }
+    if (file_size < FEC5_FOOTER + FEC5_HDR) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "no FEC5 block"); return -1; }
     uint8_t ftr[FEC5_FOOTER];
-    if (fec_read_all(fd, ftr, FEC5_FOOTER, file_size - FEC5_FOOTER)) { close(fd); return -1; }
+    if (fec_read_all(fd, ftr, FEC5_FOOTER, file_size - FEC5_FOOTER)) { v9_close_fd(fd); return -1; }
     uint64_t fec_start, data_end, fec_len;
     if (!fec_parse_footer(ftr, file_size, &fec_start, &data_end, &fec_len)) {
-        close(fd); if (err && errlen) snprintf(err, errlen, "no valid FEC5 footer"); return -1;
+        v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "no valid FEC5 footer"); return -1;
     }
     uint64_t body_len = fec_len - FEC5_FOOTER;
     uint8_t *fec = (uint8_t *)w5_alloc(body_len);
-    if (fec_read_all(fd, fec, body_len, fec_start)) { free(fec); close(fd); return -1; }
+    if (fec_read_all(fd, fec, body_len, fec_start)) { free(fec); v9_close_fd(fd); return -1; }
     uint8_t dg[32];
     v9_sha256(fec, body_len, dg);
     if (memcmp(dg, ftr + 32, 32)) {
-        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "FEC5 metadata hash mismatch"); return -1;
+        free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "FEC5 metadata hash mismatch"); return -1;
     }
     if (body_len < FEC5_HDR || memcmp(fec, "FEC5", 4) || fec[4] != 1) {
-        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 header"); return -1;
+        free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 header"); return -1;
     }
     uint32_t k_max = fec_r16(fec + 6), m_per = fec_r16(fec + 8), shard_size = fec_r32(fec + 12);
     uint64_t h_data_end = fec_r64(fec + 16);
     uint32_t n_stripes = fec_r32(fec + 24);
     if (h_data_end != data_end || !k_max || !m_per || !shard_size || !n_stripes) {
-        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 parameters"); return -1;
+        free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 parameters"); return -1;
     }
 
     uint64_t stripe_cap = (uint64_t)k_max * (uint64_t)shard_size;
     uint64_t dpos = FEC5_HDR, total_parity = 0;
     for (uint32_t s = 0; s < n_stripes; s++) {
-        if (dpos + 8 > body_len) { free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "truncated FEC5 dir"); return -1; }
+        if (dpos + 8 > body_len) { free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "truncated FEC5 dir"); return -1; }
         uint32_t k = fec_r16(fec + dpos), m = fec_r16(fec + dpos + 2);
         if (!k || k + m > 255 || dpos + 8 + (uint64_t)(k + m) * 32 > body_len) {
-            free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 stripe entry"); return -1;
+            free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 stripe entry"); return -1;
         }
         dpos += 8 + (uint64_t)(k + m) * 32;
         total_parity += (uint64_t)m * shard_size;
     }
     if (dpos + total_parity != body_len) {
-        free(fec); close(fd); if (err && errlen) snprintf(err, errlen, "FEC5 size mismatch"); return -1;
+        free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "FEC5 size mismatch"); return -1;
     }
     const uint8_t *par_all = fec + dpos;
     dpos = FEC5_HDR;
@@ -12902,13 +12934,13 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
         dpos += 8 + (uint64_t)(k + m) * 32;
         uint64_t off = (uint64_t)s * stripe_cap;
         if (off > data_end || sbytes > data_end - off) {
-            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "FEC5 stripe out of range");
             return -1;
         }
         memset(d_buf, 0, (uint64_t)k * shard_size);
         if (fec_read_all(fd, d_buf, sbytes, off)) {
-            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd); return -1;
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd); return -1;
         }
         uint8_t bad_d[256] = {0}, bad_p[256] = {0};
         uint32_t nbad_d = 0, ngood = 0;
@@ -12930,7 +12962,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
         if (!nbad_d) continue;
         if (!fix) continue;
         if (ngood < k) {
-            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "unrecoverable: too many corrupted shards in stripe %u", s);
             return -1;
         }
@@ -12946,7 +12978,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
             }
         }
         if (fec_mat_inv(mat, inv, k)) {
-            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+            free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "FEC5 matrix inversion failed");
             return -1;
         }
@@ -12964,7 +12996,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
             uint64_t woff = off + (uint64_t)j * shard_size;
             uint64_t wlen = (woff + shard_size <= off + sbytes) ? shard_size : (off + sbytes - woff);
             if (fec_write_all(fd, dst, wlen, woff)) {
-                free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); close(fd);
+                free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
                 if (err && errlen) snprintf(err, errlen, "write error");
                 return -1;
             }
@@ -12972,9 +13004,9 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
         }
         (void)bad_p;
     }
-    if (fix && fixed_total) fsync(fd);
+    if (fix && fixed_total) v9_fsync(fd);
     free(d_buf); free(rec_buf); free(mat); free(inv); free(fec);
-    close(fd);
+    v9_close_fd(fd);
     if (out_count) *out_count = fix ? fixed_total : bad_total;
     return 0;
 }
@@ -13074,8 +13106,32 @@ static inline int check_levels(V5File *f, v5f_Part *p, char *err, size_t errlen)
     }
     return 0;
 }
+int v5_integrity(const V5File *f, W5Integrity *out) {
+    if (!f || !out || !f->head || f->hlen < VCOL_OFF_BODY) return -1;
+    memcpy(out->hdr_sha256,  f->head + VCOL_OFF_HDR_SHA,  32);
+    memcpy(out->meta_sha256, f->head + VCOL_OFF_META_SHA, 32);
+    memcpy(out->data_sha256, f->head + VCOL_OFF_DATA_SHA, 32);
+    out->hdr_ecc_bit  = r64(f->head + VCOL_OFF_HDR_ECC);
+    out->meta_ecc_bit = r64(f->head + VCOL_OFF_META_ECC);
+    out->data_ecc_bit = r64(f->head + VCOL_OFF_DATA_ECC);
+    return 0;
+}
+
 int v5_verify(V5File *f, char *err, size_t errlen) {
     uint8_t dg[32], *b = NULL;
+    if (!SUMS_OFF) {
+        Sha ds; sha_init(&ds);
+        uint64_t pos = f->dstart, end = f->len - FOOT;
+        uint8_t buf[65536];
+        while (pos < end) {
+            uint64_t step = end - pos > sizeof buf ? sizeof buf : end - pos;
+            if (src_read(f, pos, step, buf)) FAIL("cannot read the file");
+            sha_update(&ds, buf, step);
+            pos += step;
+        }
+        sha_final(&ds, dg);
+        if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) FAIL("data digest mismatch");
+    }
     for (uint32_t i = 0; i < f->np; i++) {
         v5f_Part *p = &f->parts[i];
         if (!(b = (uint8_t *)malloc(p->len))) FAIL("out of memory");
@@ -13655,10 +13711,10 @@ void w5buf_pad(W5Buf *b, uint64_t a) { static const uint8_t z[64] = {0}; while (
 void w5buf_free(W5Buf *b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
 
 /* ---- threads */
-typedef struct { void (*f)(uint64_t, void *); void *ctx; uint64_t n; _Atomic uint64_t next; } Job;
+typedef struct { void (*f)(uint64_t, void *); void *ctx; uint64_t n; uint64_t next; } Job;
 static inline void *worker(void *p) {
     Job *j = (Job *)p;
-    for (uint64_t i; (i = atomic_fetch_add(&j->next, 1)) < j->n;) j->f(i, j->ctx);
+    for (uint64_t i; (i = v9_atomic_fetch_add_u64(&j->next, 1)) < j->n;) j->f(i, j->ctx);
     return NULL;
 }
 void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
@@ -13764,7 +13820,7 @@ void w5_options(W5Opt *o, int level, double read_speed, int optimize, uint64_t c
     o->ns_byte = o->optimize ? 1e6 : 1000.0 / read_speed;
     o->cut = chunk_bytes != 0;
     o->chunk_bytes = chunk_bytes ? chunk_bytes : (o->optimize ? 1u << 20 : 1u << 18);
-    if (threads <= 0) { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 1) n = 1; threads = n < 8 ? (int)n : 8; }
+    if (threads <= 0) { long n = v9_ncpus(); if (n < 1) n = 1; threads = n < 8 ? (int)n : 8; }
     o->threads = threads;
     o->lw = 2;
     o->depth = o->optimize ? 3 : 1;
@@ -18555,7 +18611,7 @@ static inline int32_t fam_op(W5Fam *f, int code, int32_t a, int32_t b, uint32_t 
     return (int32_t)(W5_OP | f->nops++);
 }
 static inline void fam_give(W5Fam *f, int32_t reg, uint32_t col) {
-    f->gives = (__typeof__(f->gives))w5_realloc(f->gives, (f->ngives + 1) * sizeof *f->gives);
+    f->gives = w5_realloc(f->gives, (f->ngives + 1) * sizeof *f->gives);
     f->gives[f->ngives].reg = reg; f->gives[f->ngives].col = col;
     f->ngives++;
 }
@@ -18832,7 +18888,7 @@ static inline void link_job(uint64_t q, void *p) {
             uint64_t m = 0;
             for (uint64_t k = 0; k < r->rows; k++) { if (!k || key[k] != key[k - 1]) { kc[m].key = key[k]; kc[m].many = 0; m++; } kc[m - 1].many++; }
             free(key);
-            qsort_r(kc, m, sizeof *kc, cmp_kc, &nb);
+            v9_qsort_r(kc, m, sizeof *kc, cmp_kc, &nb);
             for (uint64_t k = 0; k < m; k++) t[kc[k].key / nb] = (uint32_t)(kc[k].key % nb);
             free(kc);
             int64_t *rest = (int64_t *)w5_alloc(r->rows * 8);
@@ -18872,7 +18928,7 @@ static inline void links(Rel *r) {
     int32_t *order = (int32_t *)w5_alloc(r->nids * 4);
     uint32_t no = 0;
     for (uint32_t k = 0; k < r->nids; k++) if (r->has[r->ids[k]]) order[no++] = r->ids[k];
-    qsort_r(order, no, 4, cmp_order, r);
+    v9_qsort_r(order, no, 4, cmp_order, r);
     uint64_t nfirst, nsome;
     uint64_t *first = blocks(r->rows, 4096, &nfirst), *some = blocks(r->rows, 1u << 16, &nsome);
     LinkJob j = {r, order, no, (uint32_t **)w5_alloc((no + 1) * sizeof(uint32_t *)), nfirst, first, some, nsome};
@@ -19079,7 +19135,7 @@ static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint
         uint8_t *linked = (uint8_t *)w5_zalloc(full + 1);
         for (uint32_t m = 1; m <= full; m++) {
             if (!(m & (m - 1))) continue;
-            uint32_t got = 0, todo[LEAVES + 1], nt = 0, first = (uint32_t)__builtin_ctz(m);
+            uint32_t got = 0, todo[LEAVES + 1], nt = 0, first = (uint32_t)v9_ctz32(m);
             got = 1u << first; todo[nt++] = first;
             while (nt) {
                 uint32_t a = todo[--nt];
@@ -19099,7 +19155,7 @@ static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint
         for (uint32_t size = 2; size <= pn; size++) {
             uint32_t *now = (uint32_t *)w5_alloc((full + 1) * 4), nn = 0;
             for (uint32_t m = 1; m <= full; m++) {
-                if (!(m & (m - 1)) || !linked[m] || (uint32_t)__builtin_popcount(m) != size) continue;
+                if (!(m & (m - 1)) || !linked[m] || (uint32_t)v9_popcount32(m) != size) continue;
                 int ok = size == 2;
                 for (uint32_t t = 0; t < pn && !ok; t++) if (m >> t & 1) ok = has[m & ~(1u << t)];
                 if (ok) now[nn++] = m;
@@ -20814,7 +20870,7 @@ static inline void pair_job(uint64_t k, void *p) {
 
 static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
     while (n) {
-        ssize_t k = pwrite(fd, p, n > (1u << 30) ? (1u << 30) : n, (off_t)at);
+        int64_t k = v9_pwrite(fd, p, n > (1u << 30) ? (1u << 30) : n, at);
         if (k < 0) { if (errno == EINTR) continue; return -1; }
         p += k; n -= (uint64_t)k; at += (uint64_t)k;
     }
@@ -20856,7 +20912,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         else { num(&ptab, p->ncols, IW); for (uint32_t k = 0; k < p->ncols; k++) num(&ptab, p->cols[k], IW); }
     }
     w5buf_put(&ptab, "ptb5", 4);
-    uint64_t hlen = up8(216 + ctab.n + nc + ptab.n);
+    uint64_t hlen = up8(344 + ctab.n + nc + ptab.n);
 
     /* ---- metadata */
     W5Buf names = {0}, rowsof = {0}, extra = {0}, sp = {0};
@@ -20902,19 +20958,20 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     num(&meta, v5_crc(crc(front8, 8), dirs.p, dirs.n), 4); num(&meta, 0, 4);
     w5buf_put(&meta, dirs.p, dirs.n);
     w5buf_put(&meta, mbody.p, mbody.n);
-    { static const uint8_t z[64]; uint64_t r = (64 - (hlen + meta.n) % 64) % 64; if (r) w5buf_put(&meta, z, r); }
+    { static const uint8_t z[64]; uint64_t r = (64 - (hlen + FOOT + meta.n) % 64) % 64; if (r) w5buf_put(&meta, z, r); }
     free(mp); free(ml); free(mk);
 
     /* ---- the file */
     char tmp[4096];
     uint8_t rnd[8];
-    if (getrandom(rnd, 8, 0) != 8) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
+    if (v9_random_bytes(rnd, 8) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
     snprintf(tmp, sizeof tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); return -1; }
     int bad = 0;
-    uint64_t start = hlen + meta.n, at = start;
-    bad |= put_all(fd, hlen, meta.p, meta.n);
+    uint64_t start = hlen + FOOT + meta.n, at = start;
+    bad |= put_all(fd, hlen + FOOT, meta.p, meta.n);
+    Sha data_sha; sha_init(&data_sha);
     W5Buf recs = {0}, area = {0};
     uint64_t *listat = (uint64_t *)w5_alloc((np + 1) * 8);
     W5Buf *keys = (W5Buf *)w5_zalloc((np + 1) * sizeof *keys);
@@ -20933,6 +20990,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         w5buf_put(&recs, b2, 2);
         num(&recs, p->nprogs, 2); num(&recs, listat[i], 4); num(&recs, 0, 4); num(&recs, p->rowmap, 4); num(&recs, p->table, 4); num(&recs, p->blobs, 8);
         w5buf_put(&recs, p->hash, 32);
+        sha_update(&data_sha, p->body.p, p->body.n);
         bad |= put_all(fd, at, p->body.p, p->body.n);
         at += p->body.n;
     }
@@ -20991,13 +21049,15 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         w5buf_put(&recs, b2, 2);
         num(&recs, 0, 2); num(&recs, before, 4);
         w5buf_put(&recs, h, 32);
+        sha_update(&data_sha, z, zn);
         bad |= put_all(fd, at, z, zn);
-        if (zn % 8) { static const uint8_t zz[8]; bad |= put_all(fd, at + zn, zz, 8 - zn % 8); }
+        if (zn % 8) { static const uint8_t zz[8]; sha_update(&data_sha, zz, 8 - zn % 8); bad |= put_all(fd, at + zn, zz, 8 - zn % 8); }
         at += up8(zn);
         if (before) free((void *)z);
     }
     for (uint64_t k = 0; k < npair; k++) free(pr.z[k]);
     free(pr.m); free(pr.b); free(pr.z); free(pr.n); free(depth);
+    sha_update(&data_sha, area.p, area.n);
     bad |= put_all(fd, at, area.p, area.n);
     uint64_t mo_at = at + area.n, mlen = up8(36 + 80ull * np + 64ull * nm), total = mo_at + mlen + 72;
 
@@ -21007,7 +21067,10 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     w5buf_put(&master, recs.p, recs.n);
     w5buf_put(&master, "mst5", 4);
     file_pad8(&master);
+    sha_update(&data_sha, master.p, master.n);
     bad |= put_all(fd, mo_at, master.p, master.n);
+    uint8_t data_dg[32];
+    sha_final(&data_sha, data_dg);
 
     W5Buf foot = {0};
     w5buf_put(&foot, "VCLF", 4);
@@ -21016,7 +21079,8 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     num(&foot, crc(master.p, master.n), 4);
     num(&foot, crc(foot.p, foot.n), 4);
     w5buf_put(&foot, "FLCVFCLV", 8);
-    bad |= put_all(fd, mo_at + mlen, foot.p, foot.n);
+    bad |= put_all(fd, hlen, foot.p, foot.n);          /* leading footer mirror */
+    bad |= put_all(fd, mo_at + mlen, foot.p, foot.n);  /* trailing footer */
 
     uint8_t used = 0;
     int keyed = 0;
@@ -21032,24 +21096,29 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     uint8_t u4[4] = {used, 0, 0, 0};
     w5buf_put(&body, u4, 4);
     num(&body, hlen, 8); num(&body, meta.n, 8);
-    uint8_t h[32];
-    v9_sha256(meta.p, meta.n, h); w5buf_put(&body, h, 32);
-    v9_sha256(master.p, master.n, h); w5buf_put(&body, h, 32);
+    uint8_t hdr_dg[32], meta_dg[32], mst_dg[32];
+    v9_sha256(meta.p, meta.n, meta_dg); w5buf_put(&body, meta_dg, 32);
+    v9_sha256(master.p, master.n, mst_dg); w5buf_put(&body, mst_dg, 32);
     w5buf_put(&body, ctab.p, ctab.n);
     w5buf_put(&body, stages.p, stages.n);
     w5buf_put(&body, ptab.p, ptab.n);
-    { static const uint8_t z[64]; while (body.n < hlen - 64) w5buf_put(&body, z, hlen - 64 - body.n > 64 ? 64 : hlen - 64 - body.n); }
+    { static const uint8_t z[64]; while (body.n < hlen - VCOL_OFF_BODY) w5buf_put(&body, z, hlen - VCOL_OFF_BODY - body.n > 64 ? 64 : hlen - VCOL_OFF_BODY - body.n); }
+    v9_sha256(body.p, body.n, hdr_dg);
     W5Buf hd = {0};
+    w5buf_put(&hd, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN);
     w5buf_put(&hd, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
+    { static const uint8_t zp[VCOL_HDR_PAD_LEN] = {0}; w5buf_put(&hd, zp, VCOL_HDR_PAD_LEN); }
+    w5buf_put(&hd, hdr_dg, 32);  num(&hd, 0, 8);  /* header SHA-256 + ECC bit offset from EOF */
+    w5buf_put(&hd, meta_dg, 32); num(&hd, 0, 8);  /* metadata SHA-256 + ECC bit offset from EOF */
+    w5buf_put(&hd, data_dg, 32); num(&hd, 0, 8);  /* data/blobs/master SHA-256 + ECC bit offset from EOF */
     num(&hd, total, 8); num(&hd, hlen, 8);
-    v9_sha256(body.p, body.n, h); w5buf_put(&hd, h, 32);
     w5buf_put(&hd, body.p, body.n);
     bad |= put_all(fd, 0, hd.p, hd.n);
-    if (!bad && fsync(fd)) bad = 1;
+    if (!bad && v9_fsync(fd)) bad = 1;
     int saved = errno;
-    if (close(fd)) bad = 1;
-    if (!bad && rename(tmp, path)) { saved = errno; bad = 1; }
-    if (bad) { unlink(tmp); snprintf(err, errlen, "%s: %s", path, strerror(saved ? saved : EIO)); }
+    if (v9_close_fd(fd)) bad = 1;
+    if (!bad && v9_rename_replace(tmp, path)) { saved = errno; bad = 1; }
+    if (bad) { v9_unlink(tmp); snprintf(err, errlen, "%s: %s", path, strerror(saved ? saved : EIO)); }
     W5Buf *all[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &dirs, &mbody, &meta, &recs, &area, &master, &foot, &body, &hd};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) w5buf_free(all[k]);
     return bad ? -1 : 0;
@@ -21477,7 +21546,7 @@ static inline void tile_text(char *t, size_t n, const uint32_t *tile, uint32_t n
     for (uint32_t j = 0; j < nt; j++) k += (size_t)snprintf(t + k, n - k, "%s%u", j ? ", " : "", tile[j]);
     snprintf(t + k, n - k, "]}");
 }
-static inline const uint8_t *text_of(W5B *b, const char *t, uint32_t *n) { *n = (uint32_t)strlen(t); return (const uint8_t *)bld_keep(b, strdup(t)); }
+static inline const uint8_t *text_of(W5B *b, const char *t, uint32_t *n) { *n = (uint32_t)strlen(t); return (const uint8_t *)bld_keep(b, v9_strdup(t)); }
 
 /* arrays: one row per array when all have one shape and are small; else units: elements along the first axis (vectors, sound) or tiles */
 static inline int array_col(W5B *b, const At *at, const W5In *in, const W5Arr *a, uint64_t n, const uint8_t *valid) {
@@ -21663,9 +21732,9 @@ uint8_t w5_format_of(const uint8_t *d, uint64_t n) {
         if (bl == 4 && (!memcmp(br, "heic", 4) || !memcmp(br, "heix", 4) || !memcmp(br, "mif1", 4) || !memcmp(br, "msf1", 4))) return 9;
         return bl == 4 && !memcmp(br, "qt  ", 4) ? 19 : 16;
     }
-    if (STARTS("\x1a\x45\xdf\xa3")) return memmem(d, m < 64 ? m : 64, "webm", 4) ? 18 : 17;
+    if (STARTS("\x1a\x45\xdf\xa3")) return v9_memmem(d, m < 64 ? m : 64, "webm", 4) ? 18 : 17;
     if (STARTS("fLaC")) return 33;
-    if (STARTS("OggS")) return memmem(d, m < 64 ? m : 64, "OpusHead", 8) ? 34 : 37;
+    if (STARTS("OggS")) return v9_memmem(d, m < 64 ? m : 64, "OpusHead", 8) ? 34 : 37;
     if (STARTS("\xff\xf1") || STARTS("\xff\xf9")) return 36;
     if (STARTS("ID3") || (m > 1 && d[0] == 0xFF && (d[1] == 0xFB || d[1] == 0xFA || d[1] == 0xF3 || d[1] == 0xF2))) return 35;
 #undef STARTS
@@ -21673,7 +21742,7 @@ uint8_t w5_format_of(const uint8_t *d, uint64_t n) {
     if (m >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) k = 3;
     while (k < m && (d[k] == ' ' || d[k] == '\t' || d[k] == '\r' || d[k] == '\n' || d[k] == 0xEF || d[k] == 0xBB || d[k] == 0xBF)) k++;
     if (m - k >= 4 && !memcmp(d + k, "<svg", 4)) return 8;
-    if ((m - k >= 5 && !memcmp(d + k, "<?xml", 5)) || (m - k >= 4 && !memcmp(d + k, "<!--", 4))) if (memmem(d, n < 65536 ? n : 65536, "<svg", 4)) return 8;
+    if ((m - k >= 5 && !memcmp(d + k, "<?xml", 5)) || (m - k >= 4 && !memcmp(d + k, "<!--", 4))) if (v9_memmem(d, n < 65536 ? n : 65536, "<svg", 4)) return 8;
     return 255;
 }
 
@@ -22178,7 +22247,7 @@ static inline int keys_col(W5B *b, uint32_t parent, uint32_t space, const W5In *
     uint64_t n = kc->rows;
     uint8_t *seed = (uint8_t *)bld_keep(b, w5_alloc(17));
     if (b->has_seed) memcpy(seed, b->seed, 16);
-    else if (getrandom(seed, 16, 0) != 16) return bld_fail(b, "no random bytes for the key index");
+    else if (v9_random_bytes(seed, 16) != 0) return bld_fail(b, "no random bytes for the key index");
     int bits = 0;
     { int bl = 0; uint64_t x = n; while (x) { bl++; x >>= 1; } bits = bl - 2 > 0 ? bl - 2 : 0; }
     seed[16] = (uint8_t)bits;
@@ -24285,7 +24354,7 @@ uint64_t *w5b_order(const W5In *c, char *err, size_t errlen) {
     uint64_t *o = (uint64_t *)w5_alloc(c->rows * 8 + 8);
     for (uint64_t k = 0; k < c->rows; k++) o[k] = k;
     Ord p = {c};
-    qsort_r(o, c->rows, 8, ord_cmp, &p);
+    v9_qsort_r(o, c->rows, 8, ord_cmp, &p);
     return o;
 }
 static inline void *kept(W5Keep *k, void *p) { if (k->n == k->cap) { k->cap = k->cap * 2 + 16; k->p = (void **)w5_realloc(k->p, k->cap * sizeof *k->p); } k->p[k->n++] = p; return p; }
@@ -25117,7 +25186,7 @@ int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, cha
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     double t0 = mono_now(), end = t0 + w->budget, first = 0;
     uint8_t r[6];
-    if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
+    if (v9_random_bytes(r, sizeof r) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
     size_t pl = strlen(path) + 40;
     char *names[3] = {NULL, NULL, NULL};
     int best = -1, rc = 0;
@@ -25131,12 +25200,12 @@ int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, cha
         snprintf(names[k], pl, "%s.pass%d-%02x%02x%02x%02x%02x%02x", path, k, r[0], r[1], r[2], r[3], r[4], r[5]);
         if (write_once(names[k], in, n, &p, end, err, errlen)) { rc = -1; break; }
         if (!k) first = mono_now() - t0;
-        struct stat st;
-        if (stat(names[k], &st)) { snprintf(err, errlen, "%s: %s", names[k], strerror(errno)); rc = -1; break; }
+        V9Stat st;
+        if (v9_stat(names[k], &st)) { snprintf(err, errlen, "%s: %s", names[k], strerror(errno)); rc = -1; break; }
         if (best < 0 || (uint64_t)st.st_size < least) { best = k; least = (uint64_t)st.st_size; }
     }
-    if (!rc && best >= 0 && rename(names[best], path)) { snprintf(err, errlen, "%s: %s", path, strerror(errno)); rc = -1; }
-    for (int k = 0; k < 3; k++) if (names[k]) { if (rc || k != best) unlink(names[k]); free(names[k]); }
+    if (!rc && best >= 0 && v9_rename_replace(names[best], path)) { snprintf(err, errlen, "%s: %s", path, strerror(errno)); rc = -1; }
+    for (int k = 0; k < 3; k++) if (names[k]) { if (rc || k != best) v9_unlink(names[k]); free(names[k]); }
     return rc;
 }
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen) {
@@ -27613,6 +27682,9 @@ void w5r_ext(const W5R *r, uint32_t k, const uint8_t **name, uint32_t *nl, int64
 }
 
 static inline int cmpu(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+int w5r_integrity(const W5R *r, W5Integrity *out) {
+    return (r && w5r_core((W5R *)r)) ? v5_integrity(w5r_core((W5R *)r), out) : -1;
+}
 int w5r_verify(W5R *r, char *err, size_t errlen) {
     if (v5_verify(w5r_core(r), err, errlen)) return -1;
     TreePath *tp; uint32_t ntp; int has;
@@ -27718,16 +27790,16 @@ static inline uint16_t box_g16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2);
 
 typedef struct { const uint8_t *p; uint64_t n; int fd; } box_Map;
 static inline int map_file(const char *path, box_Map *m, char *err, size_t errlen) {
-    m->fd = open(path, O_RDONLY | O_CLOEXEC);
+    m->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (m->fd < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
-    struct stat st;
-    if (fstat(m->fd, &st)) { close(m->fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    V9Stat st;
+    if (v9_fstat(m->fd, &st)) { v9_close_fd(m->fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     m->n = (uint64_t)st.st_size;
-    m->p = m->n ? (const uint8_t *)mmap(NULL, m->n, PROT_READ, MAP_PRIVATE, m->fd, 0) : NULL;
-    if (m->n && m->p == MAP_FAILED) { close(m->fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    m->p = m->n ? (const uint8_t *)v9_mmap_ro(m->fd, 0, m->n) : NULL;
+    if (m->n && !m->p) { v9_close_fd(m->fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     return 0;
 }
-static inline void unmap(box_Map *m) { if (m->n) munmap((void *)m->p, m->n); close(m->fd); }
+static inline void unmap(box_Map *m) { if (m->n) v9_munmap((void *)m->p, m->n); v9_close_fd(m->fd); }
 
 static inline int cmp_off(const void *a, const void *b) { const W5Seg *x = a, *y = b; return x->off < y->off ? -1 : x->off > y->off; }
 static inline int cmp_row(const void *a, const void *b) { const W5Seg *x = a, *y = b; return x->row_start < y->row_start ? -1 : x->row_start > y->row_start; }
@@ -27779,16 +27851,16 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
 void w5box_trailer_free(W5Trailer *t) { free(t->seg); t->seg = NULL; }
 
 int w5box_is(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return -1;
-    struct stat st;
+    V9Stat st;
     uint8_t b[8];
     int r = 0;
-    if (!fstat(fd, &st)) {
+    if (!v9_fstat(fd, &st)) {
         uint64_t end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size);
-        if (end >= W5BOX_TRAILER && pread(fd, b, 8, (off_t)(end - 8)) == 8) r = !memcmp(b, "TRLCVCLV", 8);
+        if (end >= W5BOX_TRAILER && v9_pread(fd, b, 8, end - 8) == 8) r = !memcmp(b, "TRLCVCLV", 8);
     }
-    close(fd);
+    v9_close_fd(fd);
     return r;
 }
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
@@ -27806,16 +27878,16 @@ int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
 int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
     char *lp = (char *)box_xmalloc(strlen(path) + 6);
     sprintf(lp, "%s.lock", path);
-    l->mutex = open(lp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
     free(lp);
     if (l->mutex < 0) return box_fail(err, errlen, "%s.lock: %s", path, strerror(errno));
-    if (flock(l->mutex, LOCK_EX | LOCK_NB)) { close(l->mutex); return box_fail(err, errlen, "another writer is changing this file"); }
-    l->fd = open(path, O_RDWR | O_CLOEXEC);
-    if (l->fd < 0) { close(l->mutex); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
-    flock(l->fd, LOCK_EX);
+    if (v9_flock_ex(l->mutex, 1)) { v9_close_fd(l->mutex); return box_fail(err, errlen, "another writer is changing this file"); }
+    l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
+    if (l->fd < 0) { v9_close_fd(l->mutex); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    v9_flock_ex(l->fd, 0);
     return 0;
 }
-void w5box_unlock(W5Lock *l) { close(l->fd); close(l->mutex); }
+void w5box_unlock(W5Lock *l) { v9_close_fd(l->fd); v9_close_fd(l->mutex); }
 
 int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
     memset(s, 0, sizeof *s);
@@ -27843,22 +27915,22 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
 
 static inline int wall(int fd, const void *p, uint64_t n, uint64_t at) {
     const uint8_t *q = p;
-    while (n) { ssize_t k = pwrite(fd, q, n > (1u << 30) ? 1u << 30 : n, (off_t)at); if (k <= 0) { if (k < 0 && errno == EINTR) continue; return -1; } q += k; n -= (uint64_t)k; at += (uint64_t)k; }
+    while (n) { int64_t k = v9_pwrite(fd, q, n > (1u << 30) ? 1u << 30 : n, at); if (k <= 0) { if (k < 0 && errno == EINTR) continue; return -1; } q += k; n -= (uint64_t)k; at += (uint64_t)k; }
     return 0;
 }
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     W5State st;
     if (w5box_state(path, &st, err, errlen)) return -1;
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) { free(st.seg); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
-    struct stat sb;
-    fstat(fd, &sb);
+    V9Stat sb;
+    v9_fstat(fd, &sb);
     uint64_t raw_size = (uint64_t)sb.st_size;
     uint64_t size = w5_fec_logical_end_fd(fd, raw_size);
-    if ((size != expect && raw_size != expect) || size != st.size) { close(fd); free(st.seg); return box_fail(err, errlen, "the file changed while it was being appended to"); }
-    if (size != raw_size && ftruncate(fd, (off_t)size)) { close(fd); free(st.seg); return box_fail(err, errlen, "truncate failed"); }
+    if ((size != expect && raw_size != expect) || size != st.size) { v9_close_fd(fd); free(st.seg); return box_fail(err, errlen, "the file changed while it was being appended to"); }
+    if (size != raw_size && v9_ftruncate(fd, size)) { v9_close_fd(fd); free(st.seg); return box_fail(err, errlen, "truncate failed"); }
     uint32_t ng = new_ngroups ? new_ngroups : st.ngroups;
-    if (ng < st.ngroups) { close(fd); free(st.seg); return box_fail(err, errlen, "cannot reduce column groups on append"); }
+    if (ng < st.ngroups) { v9_close_fd(fd); free(st.seg); return box_fail(err, errlen, "cannot reduce column groups on append"); }
     W5Seg *segs = (W5Seg *)box_xcalloc((st.nseg + n) * sizeof *segs);
     memcpy(segs, st.seg, st.nseg * sizeof *segs);
     uint32_t ns = st.nseg;
@@ -27869,11 +27941,11 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
         if (wall(fd, zero, pad, pos)) goto io;
         pos += pad;
         box_Map m;
-        if (map_file(files[k], &m, err, errlen)) { close(fd); free(segs); free(st.seg); return -1; }
+        if (map_file(files[k], &m, err, errlen)) { v9_close_fd(fd); free(segs); free(st.seg); return -1; }
         uint64_t flen = w5_fec_logical_end_buf(m.p, m.n);
         if (flen < FOOT || wall(fd, m.p, flen, pos)) { unmap(&m); goto io; }
         segs[ns].off = pos; segs[ns].len = flen; segs[ns].row_start = row_start[k]; segs[ns].nrows = nrows[k]; segs[ns].group = groups ? groups[k] : 0;
-        if (segs[ns].group >= ng) { unmap(&m); close(fd); free(segs); free(st.seg); return box_fail(err, errlen, "bad column group"); }
+        if (segs[ns].group >= ng) { unmap(&m); v9_close_fd(fd); free(segs); free(st.seg); return box_fail(err, errlen, "bad column group"); }
         segs[ns].footer_crc = box_crc(m.p + flen - FOOT, FOOT);
         ns++;
         pos += flen;
@@ -27900,14 +27972,14 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
     memcpy(t + 40, &ns, 4); memcpy(t + 44, &ng, 4); memcpy(t + 48, &rows, 8); memcpy(t + 56, &ecrc, 4);
     uint32_t tc = box_crc(t, 60);
     memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
-    if (fsync(fd)) goto io;                                           /* the data and the list are on disk before the trailer that makes them visible */
-    if (wall(fd, t, W5BOX_TRAILER, pos) || fsync(fd)) goto io;
-    close(fd); free(segs); free(st.seg);
+    if (v9_fsync(fd)) goto io;                                           /* the data and the list are on disk before the trailer that makes them visible */
+    if (wall(fd, t, W5BOX_TRAILER, pos) || v9_fsync(fd)) goto io;
+    v9_close_fd(fd); free(segs); free(st.seg);
     if (gen) *gen = g;
     return 0;
 io:
     box_fail(err, errlen, "%s: %s", path, strerror(errno));
-    close(fd); free(segs); free(st.seg);
+    v9_close_fd(fd); free(segs); free(st.seg);
     return -1;
 }
 int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
@@ -28002,8 +28074,8 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
     char e[300];
     int box = w5box_is(path);
     if (box < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
-    struct stat sb;
-    if (stat(path, &sb)) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    V9Stat sb;
+    if (v9_stat(path, &sb)) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
     if (box ? !w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : !plain_ok(path, 0, e, sizeof e)) { snprintf(status, slen, "ok"); return 0; }
     /* Before truncating, check if a valid FEC5 block can repair the damaged shards in-place */
     {
@@ -28014,9 +28086,9 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
             if (backup) {
                 box_Map s;
                 if (map_file(path, &s, err, errlen)) return -1;
-                int bfd = open(backup, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-                int bbad = bfd < 0 || wall(bfd, s.p, s.n, 0) || fsync(bfd);
-                if (bfd >= 0) close(bfd);
+                int bfd = v9_open(backup, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+                int bbad = bfd < 0 || wall(bfd, s.p, s.n, 0) || v9_fsync(bfd);
+                if (bfd >= 0) v9_close_fd(bfd);
                 unmap(&s);
                 if (bbad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
             }
@@ -28059,16 +28131,16 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
     if (backup) {
         box_Map s;
         if (map_file(path, &s, err, errlen)) return -1;
-        int fd = open(backup, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        int bad = fd < 0 || wall(fd, s.p, s.n, 0) || fsync(fd);
-        if (fd >= 0) close(fd);
+        int fd = v9_open(backup, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+        int bad = fd < 0 || wall(fd, s.p, s.n, 0) || v9_fsync(fd);
+        if (fd >= 0) v9_close_fd(fd);
         unmap(&s);
         if (bad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
     }
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
-    if ((has_fix && wall(fd, fixed, W5BOX_TRAILER, (uint64_t)found - W5BOX_TRAILER)) || ftruncate(fd, (off_t)found) || fsync(fd)) { close(fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
-    close(fd);
+    if ((has_fix && wall(fd, fixed, W5BOX_TRAILER, (uint64_t)found - W5BOX_TRAILER)) || v9_ftruncate(fd, (uint64_t)found) || v9_fsync(fd)) { v9_close_fd(fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    v9_close_fd(fd);
     box = w5box_is(path);
     if (box ? w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : plain_ok(path, (uint64_t)found, e, sizeof e)) { snprintf(status, slen, "cut back, but the file does not verify: %s", e); return 0; }
     snprintf(status, slen, "repaired");
@@ -28107,7 +28179,7 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
     int box = w5box_is(path);
     if (box < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
     W5Many *s = (W5Many *)box_xcalloc(sizeof *s);
-    s->path = strdup(path);
+    s->path = v9_strdup(path);
     s->profile = profile;
     if (!box) {
         s->ngroups = 1;
@@ -28124,10 +28196,10 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
         return s;
     }
     /* readers take the shared lock while they open: an append is never seen half done (skip when caller already holds w5box_lock) */
-    int lk = take_lock ? open(path, O_RDONLY | O_CLOEXEC) : -1;
-    if (lk >= 0) flock(lk, LOCK_SH);
+    int lk = take_lock ? v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1;
+    if (lk >= 0) v9_flock_sh(lk);
     W5Trailer t;
-    if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) close(lk); free(s->path); free(s); return NULL; }
+    if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) v9_close_fd(lk); free(s->path); free(s); return NULL; }
     s->ngroups = t.ngroups;
     s->gf = (W5R ***)box_xcalloc(t.ngroups * sizeof *s->gf);
     s->gfirst = (uint64_t **)box_xcalloc(t.ngroups * sizeof *s->gfirst);
@@ -28162,11 +28234,11 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
     }
     s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = s->gn[0];
     w5set_build_colmap(s);
-    if (lk >= 0) close(lk);
+    if (lk >= 0) v9_close_fd(lk);
     w5box_trailer_free(&t);
     return s;
 bad:
-    if (lk >= 0) close(lk);
+    if (lk >= 0) v9_close_fd(lk);
     w5box_trailer_free(&t);
     w5set_close(s);
     return NULL;
@@ -28295,7 +28367,7 @@ static void seg_val_job(uint64_t idx, void *p) {
     SegValJob *j = (SegValJob *)p;
     char e[256] = "";
     j->rcs[idx] = w5r_values(j->s->f[idx], j->col, j->starts[idx], j->counts[idx], &j->parts[idx], e, sizeof e);
-    if (j->rcs[idx]) j->errs[idx] = strdup(e);
+    if (j->rcs[idx]) j->errs[idx] = v9_strdup(e);
 }
 int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
@@ -28324,7 +28396,7 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
     W5Val *parts = (W5Val *)box_xcalloc((m + 1) * sizeof *parts);
     int *rcs = (int *)box_xcalloc((gn + 1) * sizeof *rcs);
     char **errs = (char **)box_xcalloc((gn + 1) * sizeof *errs);
-    int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
+    int nthr = (int)v9_ncpus(); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
     if (nthr > (int)m) nthr = (int)m;
     W5Many grp_view = *s;
     grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
@@ -28379,7 +28451,7 @@ int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
     if (start > s->rows || count > s->rows - start) return box_fail(err, errlen, "rows out of range");
     for (uint32_t k = 0; k < nc; k++) memset(&outs[k], 0, sizeof outs[k]);
     if (nc == 0) return 0;
-    if (threads <= 0) { long n = sysconf(_SC_NPROCESSORS_ONLN); threads = n < 1 ? 1 : (n > 8 ? 8 : (int)n); }
+    if (threads <= 0) { long n = v9_ncpus(); threads = n < 1 ? 1 : (n > 8 ? 8 : (int)n); }
     if (nc == 1 || threads <= 1 || count < 8192 || !s->path) {
         for (uint32_t k = 0; k < nc; k++) {
             if (w5set_values(s, cols[k], start, count, &outs[k], err, errlen)) {
@@ -28405,7 +28477,7 @@ static void seg_find_job(uint64_t k, void *p) {
     SegFindJob *j = (SegFindJob *)p;
     char e[256] = "";
     j->rcs[k] = w5r_find(j->s->f[k], j->col, j->low, j->ll, j->high, j->hl, &j->rs[k], &j->ns[k], e, sizeof e);
-    if (j->rcs[k]) j->errs[k] = strdup(e);
+    if (j->rcs[k]) j->errs[k] = v9_strdup(e);
 }
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     if (col >= s->ncols) return box_fail(err, errlen, "no such column");
@@ -28416,7 +28488,7 @@ int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const u
     uint64_t *ns = (uint64_t *)box_xcalloc(gn * 8);
     int *rcs = (int *)box_xcalloc(gn * sizeof *rcs);
     char **errs = (char **)box_xcalloc(gn * sizeof *errs);
-    int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
+    int nthr = (int)v9_ncpus(); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
     if (nthr > (int)gn) nthr = (int)gn;
     W5Many grp_view = *s;
     grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
@@ -28903,7 +28975,7 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
     if (s->ngroups == 1) {
         W5R *r0 = w5set_file(s, 0, NULL);
         uint8_t rnd[8];
-        if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); goto out; }
+        if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); goto out; }
         tmp = (char *)edit_xmalloc(strlen(path) + 40);
         sprintf(tmp, "%s.segment-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
         W5Write ww = *w;
@@ -28948,7 +29020,7 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
             }
             if (ok) {
                 uint8_t rnd[8];
-                if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); ok = 0; }
+                if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); ok = 0; }
                 else {
                     tmps[g] = (char *)edit_xmalloc(strlen(path) + 48);
                     sprintf(tmps[g], "%s.g%u-%02x%02x%02x%02x%02x%02x%02x%02x", path, g, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
@@ -28964,11 +29036,11 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
         if (ok) {
             rc = w5box_append_ex(path, (const char *const *)tmps, rs, nr, grps, ng, ng, st.rows + new_rows, st.size, gen, err, errlen);
         }
-        for (uint32_t g = 0; g < ng; g++) if (tmps[g]) { unlink(tmps[g]); free(tmps[g]); }
+        for (uint32_t g = 0; g < ng; g++) if (tmps[g]) { v9_unlink(tmps[g]); free(tmps[g]); }
         free(tmps); free(rs); free(nr); free(grps);
     }
 out:
-    if (tmp) { unlink(tmp); free(tmp); }
+    if (tmp) { v9_unlink(tmp); free(tmp); }
     w5set_close(s);
     free(st.seg);
     w5box_unlock(&l);
@@ -28991,7 +29063,7 @@ int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Writ
         if (w5set_find_name(s, in[k].name, in[k].name_len) >= 0) { edit_fail(err, errlen, "column '%.*s' already exists", (int)in[k].name_len, in[k].name); goto out; }
     }
     uint8_t rnd[8];
-    if (getrandom(rnd, 8, 0) != 8) { edit_fail(err, errlen, "no random bytes"); goto out; }
+    if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); goto out; }
     tmp = (char *)edit_xmalloc(strlen(path) + 48);
     sprintf(tmp, "%s.colgrp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
     W5Write ww = *w;
@@ -29004,7 +29076,7 @@ int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Writ
     uint32_t grps[1] = {new_grp};
     rc = w5box_append_ex(path, files, rs, nr, grps, 1, new_grp + 1, st.rows, st.size, gen, err, errlen);
 out:
-    if (tmp) { unlink(tmp); free(tmp); }
+    if (tmp) { v9_unlink(tmp); free(tmp); }
     w5set_close(s);
     free(st.seg);
     w5box_unlock(&l);
@@ -29134,12 +29206,12 @@ int w5_keygen(const char *priv, const char *pub, const char *password, char fp[6
     if (!c || EVP_PKEY_keygen_init(c) != 1 || EVP_PKEY_keygen(c, &k) != 1) { EVP_PKEY_CTX_free(c); return sign_fail(err, errlen, "cannot make a key"); }
     EVP_PKEY_CTX_free(c);
     int rc = -1;
-    int fd = open(priv, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = v9_open(priv, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600);
     if (fd < 0) { sign_fail(err, errlen, "%s: %s", priv, strerror(errno)); goto out; }
     FILE *f = fdopen(fd, "wb");
     int ok = password && *password ? PEM_write_PKCS8PrivateKey(f, k, EVP_aes_256_cbc(), NULL, 0, NULL, (void *)password) : PEM_write_PKCS8PrivateKey(f, k, NULL, NULL, 0, NULL, NULL);
     if (fclose(f) || !ok) { sign_fail(err, errlen, "%s: cannot write the key", priv); goto out; }
-    fd = open(pub, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    fd = v9_open(pub, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) { sign_fail(err, errlen, "%s: %s", pub, strerror(errno)); goto out; }
     f = fdopen(fd, "wb");
     ok = PEM_write_PUBKEY(f, k);
@@ -29161,16 +29233,16 @@ static inline int sign_hash(const uint8_t *p, uint64_t n, uint8_t d[32]) {
     return ok ? 0 : -1;
 }
 static inline int hash_file(const char *path, uint8_t d[32], uint64_t *size, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return sign_fail(err, errlen, "%s: %s", path, strerror(errno));
-    struct stat st;
-    fstat(fd, &st);
+    V9Stat st;
+    v9_fstat(fd, &st);
     *size = (uint64_t)st.st_size;
-    const uint8_t *p = *size ? mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0) : (const uint8_t *)"";
-    if (p == MAP_FAILED) { close(fd); return sign_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    const uint8_t *p = *size ? (const uint8_t *)v9_mmap_ro(fd, 0, *size) : (const uint8_t *)"";
+    if (!p) { v9_close_fd(fd); return sign_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     int rc = sign_hash(p, *size, d);
-    if (*size) munmap((void *)p, *size);
-    close(fd);
+    if (*size) v9_munmap((void *)p, *size);
+    v9_close_fd(fd);
     return rc ? sign_fail(err, errlen, "cannot hash %s", path) : 0;
 }
 static inline void message(const uint8_t d[32], uint64_t size, uint8_t m[52]) { memcpy(m, PREFIX, 12); memcpy(m + 12, d, 32); memcpy(m + 44, &size, 8); }
@@ -29197,13 +29269,13 @@ int w5_sign(const char *path, const char *key, const char *sig_path, const char 
     snprintf(out_path, outlen, "%s%s", sig_path ? sig_path : path, sig_path ? "" : ".sig");
     char tmp[4200];
     uint8_t rnd[6];
-    if (getrandom(rnd, 6, 0) != 6) { sign_fail(err, errlen, "no random bytes"); goto out; }
+    if (v9_random_bytes(rnd, 6) != 0) { sign_fail(err, errlen, "no random bytes"); goto out; }
     snprintf(tmp, sizeof tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x", out_path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) { sign_fail(err, errlen, "%s: %s", tmp, strerror(errno)); goto out; }
-    if (write(fd, text, (size_t)tl) != tl || fsync(fd)) { close(fd); unlink(tmp); sign_fail(err, errlen, "%s: %s", tmp, strerror(errno)); goto out; }
-    close(fd);
-    if (rename(tmp, out_path)) { unlink(tmp); sign_fail(err, errlen, "%s: %s", out_path, strerror(errno)); goto out; }
+    if (v9_write(fd, text, (size_t)tl) != tl || v9_fsync(fd)) { v9_close_fd(fd); v9_unlink(tmp); sign_fail(err, errlen, "%s: %s", tmp, strerror(errno)); goto out; }
+    v9_close_fd(fd);
+    if (v9_rename_replace(tmp, out_path)) { v9_unlink(tmp); sign_fail(err, errlen, "%s: %s", out_path, strerror(errno)); goto out; }
     rc = 0;
 out:
     EVP_PKEY_free(k);
@@ -29232,7 +29304,7 @@ static inline int parse(const char *t, size_t n, uint64_t *size, uint8_t d[32], 
     const char *val[5] = {0};
     size_t vl[5] = {0};
     for (size_t at = 17; at < n;) {
-        const char *e = memchr(t + at, '\n', n - at), *s = memmem(t + at, (size_t)(e - (t + at)), ": ", 2);
+        const char *e = memchr(t + at, '\n', n - at), *s = v9_memmem(t + at, (size_t)(e - (t + at)), ": ", 2);
         if (!s) return sign_fail(err, errlen, "malformed signature file");
         int f = -1;
         for (int k = 0; k < 5; k++) if ((size_t)(s - (t + at)) == strlen(names[k]) && !memcmp(t + at, names[k], strlen(names[k]))) f = k;
@@ -29290,15 +29362,15 @@ int w5_check_sig(const char *path, const char *pub, const char *sig_path, char f
 uint8_t *w5_read_verified(const char *path, const char *pub, const char *sig_path, uint64_t *n, char *err, size_t errlen) {
     char sp[4200], fp[65];
     sig_of(path, sig_path, sp, sizeof sp);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) { sign_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
-    struct stat st;
-    fstat(fd, &st);
+    V9Stat st;
+    v9_fstat(fd, &st);
     uint64_t size = (uint64_t)st.st_size, got = 0;
     uint8_t *b = (uint8_t *)malloc(size + 1);
-    if (!b) { close(fd); sign_fail(err, errlen, "out of memory"); return NULL; }
-    while (got < size) { ssize_t k = read(fd, b + got, size - got); if (k <= 0) { if (k < 0 && errno == EINTR) continue; break; } got += (uint64_t)k; }
-    close(fd);
+    if (!b) { v9_close_fd(fd); sign_fail(err, errlen, "out of memory"); return NULL; }
+    while (got < size) { int64_t k = v9_read(fd, b + got, (size_t)(size - got)); if (k <= 0) { if (k < 0 && errno == EINTR) continue; break; } got += (uint64_t)k; }
+    v9_close_fd(fd);
     uint8_t d[32];
     if (got != size || sign_hash(b, size, d) || check(d, size, sp, pub, fp, err, errlen)) { if (got != size) sign_fail(err, errlen, "%s: short read", path); free(b); return NULL; }
     *n = size;
@@ -29337,16 +29409,16 @@ static inline void putc_(conv_Buf *b, uint8_t c) { conv_put(b, &c, 1); }
 
 typedef struct { const uint8_t *p; uint64_t n; int fd; } conv_Map;
 static inline int map(const char *path, conv_Map *m, char *err, size_t errlen) {
-    m->fd = open(path, O_RDONLY | O_CLOEXEC);
+    m->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (m->fd < 0) return conv_fail(err, errlen, "%s: %s", path, strerror(errno));
-    struct stat st;
-    fstat(m->fd, &st);
+    V9Stat st;
+    v9_fstat(m->fd, &st);
     m->n = (uint64_t)st.st_size;
-    m->p = m->n ? mmap(NULL, m->n, PROT_READ, MAP_PRIVATE, m->fd, 0) : (const uint8_t *)"";
-    if (m->p == MAP_FAILED) { close(m->fd); return conv_fail(err, errlen, "%s: %s", path, strerror(errno)); }
+    m->p = m->n ? (const uint8_t *)v9_mmap_ro(m->fd, 0, m->n) : (const uint8_t *)"";
+    if (!m->p) { v9_close_fd(m->fd); return conv_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     return 0;
 }
-static inline void conv_unmap(conv_Map *m) { if (m->n) munmap((void *)m->p, m->n); close(m->fd); }
+static inline void conv_unmap(conv_Map *m) { if (m->n) v9_munmap((void *)m->p, m->n); v9_close_fd(m->fd); }
 
 /* ---------------------------------------------------------------- one column of cells, its type found from all of them */
 

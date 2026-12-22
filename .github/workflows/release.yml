@@ -107,8 +107,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # Windows is omitted: vcol.c includes POSIX headers (unistd.h, sys/mman.h, ...) unconditionally.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - name: checkout (SHA-256 repository)
         shell: bash
@@ -135,11 +134,14 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
           CIBW_ARCHS_MACOS: "arm64"
+          CIBW_ARCHS_WINDOWS: "AMD64"
           # release wheels link libzstd statically (pinned, checksum-verified source built by vcol/src/py/libzstd.py)
           CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 vcol/src/py/libzstd.py /opt/zstd-static"
           CIBW_ENVIRONMENT_LINUX: "VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static"
           CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/vcol/src/py/libzstd.py" "$HOME/zstd-static"'
           CIBW_ENVIRONMENT_MACOS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static" VCOL_OPENSSL_PREFIX="/opt/homebrew/opt/openssl@3"'
+          CIBW_BEFORE_ALL_WINDOWS: 'vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root=C:\vcpkg_deps && python vcol\src\py\libzstd.py C:\zstd-static'
+          CIBW_ENVIRONMENT_WINDOWS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=C:/zstd-static VCOL_ZLIB_PREFIX=C:/vcpkg_deps/x64-windows-static-md VCOL_OPENSSL_PREFIX=C:/vcpkg_deps/x64-windows-static-md'
           CIBW_TEST_COMMAND: "python {project}/vcol/src/tests/smoke.py"
           CIBW_TEST_ENVIRONMENT: "VCOL_ZSTD_LIBRARY=/nonexistent"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

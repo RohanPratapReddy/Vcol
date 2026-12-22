@@ -14,7 +14,17 @@ CFLAGS      ?= -O2
 WARN         = -Wall -Wextra -Werror -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off
 ZSTD_CFLAGS ?=
 ZSTD_LIBS   ?= -lzstd
-LIBS         = $(ZSTD_LIBS) -lcrypto -ldl -lz -lm -lpthread
+UNAME_S     := $(shell uname -s 2>/dev/null || echo Unknown)
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32
+    PICFLAG  =
+else ifneq (,$(filter Darwin FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S)))
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -lpthread
+    PICFLAG  = -fPIC
+else
+    LIBS     = $(ZSTD_LIBS) -lcrypto -ldl -lz -lm -lpthread
+    PICFLAG  = -fPIC
+endif
 PREFIX      ?= /usr/local
 B            = $(REPO)/.dmp/build
 CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
@@ -23,7 +33,7 @@ all: lib
 
 $(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h
 	mkdir -p $(B)
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -fPIC -c $(TOP)/src/vcol/vcol.c -o $@
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
 
 lib: $(B)/lib/libvcol.a $(B)/lib/libvcol.so $(B)/lib/vcol.pc
 

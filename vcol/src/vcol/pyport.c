@@ -5,8 +5,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
-#include <strings.h>
-#include <sys/stat.h>
 #include <zlib.h>
 #include "vcol.h"
 
@@ -1060,7 +1058,7 @@ static PyObject *table_dump_impl(PyVcolTable *self, PyObject *args, PyObject *kw
         for (uint32_t i = 0; i < nc; i++) {
             const char *s = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(seq, (Py_ssize_t)i));
             if (!s) { for (uint32_t z = 0; z < i; z++) free(cnames[z]); free(cnames); Py_DECREF(seq); return NULL; }
-            cnames[i] = strdup(s);
+            cnames[i] = v9_strdup(s);
         }
         Py_DECREF(seq);
     }
@@ -1154,7 +1152,7 @@ static int parse_col_names(PyObject *cols_obj, char ***out_names, uint32_t *out_
             for (uint32_t z = 0; z < i; z++) free(arr[z]);
             free(arr); Py_DECREF(seq); return -1;
         }
-        arr[i] = strdup(s);
+        arr[i] = v9_strdup(s);
     }
     Py_DECREF(seq);
     *out_names = arr;
@@ -1517,7 +1515,7 @@ static PyObject *py_from_tsv(PyObject *Py_UNUSED(self), PyObject *args, PyObject
                 c++; st = i + 1;
             }
         }
-        while (c < ncols) cells[c++][nrows] = strdup("");
+        while (c < ncols) cells[c++][nrows] = v9_strdup("");
         free(line);
         nrows++;
     }
@@ -2266,13 +2264,13 @@ static PyObject *py_from_xlsx(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
                         char *raw = xml_unesc_dup(tg + 1, (size_t)(te - (tg + 1)));
                         if (is_str) {
                             unsigned long idx = strtoul(raw, NULL, 10);
-                            val = (idx < nsst) ? strdup(sst[idx]) : strdup("");
+                            val = (idx < nsst) ? v9_strdup(sst[idx]) : v9_strdup("");
                             free(raw);
                         } else val = raw;
                     }
                 }
             }
-            if (!val) val = strdup("");
+            if (!val) val = v9_strdup("");
             if (rn == rccap) { rccap *= 2; rvals = (char **)realloc(rvals, rccap * sizeof(char *)); }
             rvals[rn++] = val;
             cp = (ce && ce < re) ? ce + 4 : gt + 1;
@@ -2286,7 +2284,7 @@ static PyObject *py_from_xlsx(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
                 rcap *= 2;
                 for (uint32_t c = 0; c < ncols; c++) cells[c] = (char **)realloc(cells[c], rcap * sizeof(char *));
             }
-            for (uint32_t c = 0; c < ncols; c++) cells[c][nrows] = (c < rn) ? rvals[c] : strdup("");
+            for (uint32_t c = 0; c < ncols; c++) cells[c][nrows] = (c < rn) ? rvals[c] : v9_strdup("");
             for (uint32_t c = ncols; c < rn; c++) free(rvals[c]);
             free(rvals);
             nrows++;
@@ -2423,15 +2421,15 @@ static const char *detect_fmt_ext(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot || !dot[1]) return NULL;
     dot++;
-    if (!strcasecmp(dot, "vcol")) return "vcol";
-    if (!strcasecmp(dot, "csv")) return "csv";
-    if (!strcasecmp(dot, "tsv")) return "tsv";
-    if (!strcasecmp(dot, "json")) return "json";
-    if (!strcasecmp(dot, "jsonl") || !strcasecmp(dot, "ndjson")) return "jsonl";
-    if (!strcasecmp(dot, "xlsx")) return "xlsx";
-    if (!strcasecmp(dot, "parquet") || !strcasecmp(dot, "pq")) return "parquet";
-    if (!strcasecmp(dot, "arrow") || !strcasecmp(dot, "ipc") || !strcasecmp(dot, "feather")) return "arrow";
-    if (!strcasecmp(dot, "fb") || !strcasecmp(dot, "fbs") || !strcasecmp(dot, "flatbuf")) return "flatbuffer";
+    if (!v9_strcasecmp(dot, "vcol")) return "vcol";
+    if (!v9_strcasecmp(dot, "csv")) return "csv";
+    if (!v9_strcasecmp(dot, "tsv")) return "tsv";
+    if (!v9_strcasecmp(dot, "json")) return "json";
+    if (!v9_strcasecmp(dot, "jsonl") || !v9_strcasecmp(dot, "ndjson")) return "jsonl";
+    if (!v9_strcasecmp(dot, "xlsx")) return "xlsx";
+    if (!v9_strcasecmp(dot, "parquet") || !v9_strcasecmp(dot, "pq")) return "parquet";
+    if (!v9_strcasecmp(dot, "arrow") || !v9_strcasecmp(dot, "ipc") || !v9_strcasecmp(dot, "feather")) return "arrow";
+    if (!v9_strcasecmp(dot, "fb") || !v9_strcasecmp(dot, "fbs") || !v9_strcasecmp(dot, "flatbuf")) return "flatbuffer";
     return NULL;
 }
 
@@ -2471,12 +2469,35 @@ static PyObject *call_to_fmt(const char *fmt, const char *src, const char *dst) 
     return r;
 }
 
+static int sniff_vcol_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    uint8_t buf[VCOL_HDR_PREFIX_LEN];
+    size_t got = fread(buf, 1, sizeof buf, fp);
+    fclose(fp);
+    return got == sizeof buf && vcol_hdr_prefix_ok(buf);
+}
+
+static PyObject *py_is_vcol_file(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path = NULL;
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    return PyBool_FromLong(sniff_vcol_file(path));
+}
+
+static PyObject *py_has_vcol_header(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *data = NULL;
+    Py_ssize_t len = 0;
+    if (!PyArg_ParseTuple(args, "y#", &data, &len)) return NULL;
+    return PyBool_FromLong(len >= VCOL_HDR_PREFIX_LEN && vcol_hdr_prefix_ok((const uint8_t *)data));
+}
+
 static PyObject *py_convert(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
     static char *kwlist[] = {"src", "dst", "from_fmt", "to_fmt", "options", NULL};
     const char *src = NULL, *dst = NULL, *ff = NULL, *tf = NULL;
     PyObject *opts = Py_None;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zzO", kwlist, &src, &dst, &ff, &tf, &opts)) return NULL;
     if (!ff) ff = detect_fmt_ext(src);
+    if (!ff && sniff_vcol_file(src)) ff = "vcol";
     if (!tf) tf = detect_fmt_ext(dst);
     if (!ff || !tf) { set_vcol_err("cannot determine format from path; pass from_fmt/to_fmt"); return NULL; }
     if (!strcmp(ff, "vcol") && !strcmp(tf, "vcol")) {
@@ -2491,7 +2512,7 @@ static PyObject *py_convert(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
     /* non-vcol -> non-vcol via sibling temp .vcol */
     char *tmp = (char *)malloc(strlen(dst) + 32);
     if (!tmp) return PyErr_NoMemory();
-    sprintf(tmp, "%s.vcoltmp.%d", dst, (int)getpid());
+    sprintf(tmp, "%s.vcoltmp.%d", dst, (int)v9_getpid());
     PyObject *r1 = call_from_fmt(ff, src, tmp, opts);
     if (!r1) { remove(tmp); free(tmp); return NULL; }
     Py_DECREF(r1);
@@ -2907,7 +2928,7 @@ static int py_text_dup(PyObject *obj, char **out) {
     }
     const char *p = PyUnicode_AsUTF8(s);
     if (!p) { if (owned) Py_DECREF(s); return -1; }
-    *out = strdup(p);
+    *out = v9_strdup(p);
     if (owned) Py_DECREF(s);
     if (!*out) { PyErr_NoMemory(); return -1; }
     return 0;
@@ -2936,10 +2957,10 @@ static int parse_one_where(PyObject *item, DumpWhere *w) {
             if (!w->low) { PyErr_NoMemory(); return -1; }
             memcpy(w->low, lo, ll);
             w->low[ll] = 0;
-            w->high = strdup(colon + 1);
+            w->high = v9_strdup(colon + 1);
         } else {
-            w->low = strdup(lo);
-            w->high = strdup(lo);
+            w->low = v9_strdup(lo);
+            w->high = v9_strdup(lo);
         }
         if (!w->low || !w->high) { PyErr_NoMemory(); return -1; }
         return 0;
@@ -2957,7 +2978,7 @@ static int parse_one_where(PyObject *item, DumpWhere *w) {
     if (!rc) {
         if (n == 3) rc = py_text_dup(PySequence_Fast_GET_ITEM(seq, 2), &w->high);
         else {
-            w->high = strdup(w->low);
+            w->high = v9_strdup(w->low);
             if (!w->high) { PyErr_NoMemory(); rc = -1; }
         }
     }
@@ -3015,8 +3036,8 @@ static int apply_where(W5Many *s, DumpWhere *conds, int nc, uint64_t **rows, uin
 
 static const char *text_fmt_of(const char *src, const char *forced) {
     if (forced && forced[0]) {
-        if (!strcasecmp(forced, "csv")) return "csv";
-        if (!strcasecmp(forced, "jsonl") || !strcasecmp(forced, "ndjson") || !strcasecmp(forced, "json")) return "jsonl";
+        if (!v9_strcasecmp(forced, "csv")) return "csv";
+        if (!v9_strcasecmp(forced, "jsonl") || !v9_strcasecmp(forced, "ndjson") || !v9_strcasecmp(forced, "json")) return "jsonl";
         return NULL;
     }
     const char *fmt = detect_fmt_ext(src);
@@ -3076,8 +3097,8 @@ static PyObject *py_inspect(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
     if (!s) { set_vcol_err(err); return NULL; }
     W5R *r = w5set_file(s, 0, NULL);
     int box = w5box_is(path);
-    struct stat st;
-    if (stat(path, &st)) {
+    V9Stat st;
+    if (v9_stat(path, &st)) {
         w5set_close(s);
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
         return NULL;
@@ -3364,7 +3385,7 @@ static void free_lookup(LookupCond *c, int n) {
 static int lookup_bound_text(PyObject *obj, char **out) {
     if (obj == Py_None) { *out = NULL; return 0; }
     if (PyBool_Check(obj)) {
-        *out = strdup(obj == Py_True ? "1" : "0");
+        *out = v9_strdup(obj == Py_True ? "1" : "0");
         if (!*out) { PyErr_NoMemory(); return -1; }
         return 0;
     }
@@ -3407,7 +3428,7 @@ static int parse_lookup(PyObject *lookup_obj, LookupCond **out, int *n) {
             c[i].has_high = c[i].high != NULL;
         } else {
             if (lookup_bound_text(val, &c[i].low)) { free_lookup(c, i + 1); return -1; }
-            c[i].high = strdup(c[i].low);
+            c[i].high = v9_strdup(c[i].low);
             if (!c[i].high) { free_lookup(c, i + 1); PyErr_NoMemory(); return -1; }
             c[i].has_low = c[i].has_high = 1;
         }
@@ -3626,6 +3647,8 @@ static PyMethodDef module_methods[] = {
     {"from_flatbuffer", (PyCFunction)py_from_flatbuffer, METH_VARARGS | METH_KEYWORDS, "Convert VCFB FlatBuffer file to .vcol."},
     {"to_flatbuffer", (PyCFunction)py_to_flatbuffer, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to VCFB FlatBuffer."},
     {"convert", (PyCFunction)py_convert, METH_VARARGS | METH_KEYWORDS, "Convert between vcol, csv, tsv, json, jsonl, xlsx, parquet, arrow, and flatbuffer."},
+    {"is_vcol_file", (PyCFunction)py_is_vcol_file, METH_VARARGS, "Return True if file starts with the vcol header magic bytecode and valid prefix."},
+    {"has_vcol_header", (PyCFunction)py_has_vcol_header, METH_VARARGS, "Return True if bytes start with the vcol header magic bytecode and valid prefix."},
     {"is_container", (PyCFunction)py_is_container, METH_VARARGS, "Return True if file is a .vcol container."},
     {"state", (PyCFunction)py_state, METH_VARARGS, "Return container/file state dict."},
     {"verify_chain", (PyCFunction)py_verify_chain, METH_VARARGS, "Verify container generation chain."},
@@ -3684,6 +3707,10 @@ PyMODINIT_FUNC PyInit__vcol(void) {
         Py_DECREF(m);
         return NULL;
     }
+
+    /* Header magic / version constants */
+    PyModule_AddObject(m, "VCOL_HDR_MAGIC", PyBytes_FromStringAndSize(VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN));
+    PyModule_AddStringConstant(m, "VCOL_HDR_VERSION", VCOL_HDR_VERSION);
 
     /* Input kind constants */
     PyModule_AddIntConstant(m, "W5I_NUMBERS", W5I_NUMBERS);

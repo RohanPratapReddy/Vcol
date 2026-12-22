@@ -7,6 +7,8 @@ except ImportError:
 
 VcolError = _vcol.VcolError
 Table = _vcol.Table
+VCOL_HDR_MAGIC = _vcol.VCOL_HDR_MAGIC
+VCOL_HDR_VERSION = _vcol.VCOL_HDR_VERSION
 
 # Input kind constants
 W5I_NUMBERS = _vcol.W5I_NUMBERS
@@ -390,6 +392,14 @@ class VColio:
     @staticmethod
     def format_of(data):
         return _vcol.format_of(data)
+
+    @staticmethod
+    def is_vcol_file(path):
+        return _vcol.is_vcol_file(path)
+
+    @staticmethod
+    def has_vcol_header(data):
+        return _vcol.has_vcol_header(data)
 
     # ---- pandas / numpy / pytorch adapters (lazy imports, zero overhead when unused)
     def to_dataframe(self, cols=None, start=0, count=None, threads=0):
@@ -784,6 +794,8 @@ __all__ = [
     "VColio",
     "VcolError",
     "Table",
+    "VCOL_HDR_MAGIC",
+    "VCOL_HDR_VERSION",
     "inspect",
     "dump",
     "advise",
