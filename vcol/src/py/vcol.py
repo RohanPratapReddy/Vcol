@@ -198,14 +198,14 @@ class VColio:
 
     def to_duckdb(self, connection=None, lookup=None, columns=None):
         duckdb = _imp_duckdb()
-        con = connection if connection is not None else duckdb.connect()
+        con = connection if connection is not None else duckdb.default_connection
         data = self.read_vcol(columns=columns, lookup=lookup)
         _register_vcol_data(con, "vcol", data)
         return con.sql("SELECT * FROM vcol")
 
     def query(self, sql, lookup=None, connection=None, columns=None):
         duckdb = _imp_duckdb()
-        con = connection if connection is not None else duckdb.connect()
+        con = connection if connection is not None else duckdb.default_connection
         data = self.read_vcol(columns=columns, lookup=lookup)
         _register_vcol_data(con, "vcol", data)
         return con.sql(sql)

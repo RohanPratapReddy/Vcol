@@ -277,6 +277,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install cmake openssl@3
       - name: install dependencies (Windows MSYS2)
+        id: msys2
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
@@ -286,9 +287,12 @@ jobs:
           install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-openssl
       - name: build static zstd
         shell: bash
+        env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            export PATH="C:/msys64/ucrt64/bin:C:/msys64/usr/bin:$PATH"
+            MSYS2_ROOT="${MSYS2_LOC//\\//}"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
           else
             python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
@@ -296,11 +300,13 @@ jobs:
       - name: configure, build, and package
         shell: bash
         env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            export PATH="C:/msys64/ucrt64/bin:C:/msys64/usr/bin:$PATH"
+            MSYS2_ROOT="${MSYS2_LOC//\\//}"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             export CC=gcc
           fi
           CMAKE_ARGS=(-DVCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/pkg/libvcol-${TAG}-${TARGET}" -DCMAKE_BUILD_TYPE=Release)

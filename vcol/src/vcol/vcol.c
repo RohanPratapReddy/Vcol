@@ -15429,7 +15429,7 @@ bad:
     return cfail(y, "not a timestamp");
 }
 static inline int c_scalar(Y *y, uint32_t id, KV *o) {
-    uint64_t a, n;
+    uint64_t a = 0, n = 0;
     int tag = y->nd[id].tag;
     memset(o, 0, sizeof *o);
     o->node = id;
@@ -29330,7 +29330,7 @@ static inline int check(const uint8_t d[32], uint64_t size, const char *sig_path
     if (!f) return sign_fail(err, errlen, "%s: %s", sig_path, strerror(errno));
     size_t n = fread(text, 1, MAX_SIG + 1, f);
     fclose(f);
-    uint64_t s_size;
+    uint64_t s_size = 0;
     uint8_t s_d[32], sig[64], m[52];
     char s_key[65];
     if (parse(text, n, &s_size, s_d, s_key, sig, err, errlen)) return -1;
@@ -29553,7 +29553,7 @@ static inline int field(const uint8_t *p, uint64_t n, uint64_t *at, conv_Buf *f,
     return 1;
 }
 int w5_read_csv(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
-    conv_Map m;
+    conv_Map m = {0};
     if (map(path, &m, err, errlen)) return -1;
     uint64_t at = 0;
     if (m.n >= 3 && !memcmp(m.p, "\xEF\xBB\xBF", 3)) at = 3;
@@ -29611,7 +29611,7 @@ static inline int64_t col_of(JCol **cs, uint32_t *n, const uint8_t *name, uint64
     return (*n)++;
 }
 int w5_read_jsonl(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
-    conv_Map m;
+    conv_Map m = {0};
     if (map(path, &m, err, errlen)) return -1;
     WJDoc d;
     wj_init(&d);
