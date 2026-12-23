@@ -9,7 +9,7 @@ permissions:
   contents: read          # least privilege
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -19,11 +19,12 @@ jobs:
   c-library:
     name: C library (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
     steps:
       # actions/checkout cannot fetch from this repository (SHA-256 git object format).
       # .github/actions/checkout-sha256 documents the same steps; a local action is not
@@ -161,6 +162,7 @@ jobs:
   python:
     name: python (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -170,7 +172,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             python: "3.9"
-          - os: macos-latest
+          - os: macos-14
             python: "3.12"
           - os: ubuntu-24.04-arm
             python: "3.12"

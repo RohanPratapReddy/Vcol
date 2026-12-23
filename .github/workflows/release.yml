@@ -118,7 +118,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
     steps:
       - name: checkout (SHA-256 repository)
         shell: bash
@@ -253,7 +253,7 @@ jobs:
             target: linux-x86_64
           - os: ubuntu-24.04-arm
             target: linux-arm64
-          - os: macos-latest
+          - os: macos-14
             target: macos-arm64
           - os: windows-latest
             target: windows-x64
