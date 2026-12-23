@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
     steps:
       # actions/checkout cannot fetch from this repository (SHA-256 git object format).
       # .github/actions/checkout-sha256 documents the same steps; a local action is not
@@ -172,7 +172,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             python: "3.9"
-          - os: macos-14
+          - os: macos-15
             python: "3.12"
           - os: ubuntu-24.04-arm
             python: "3.12"
@@ -222,6 +222,7 @@ jobs:
         shell: bash
         run: |
           vcpkg install zlib:x64-windows openssl:x64-windows --x-install-root="$RUNNER_TEMP/vcpkg"
+          ls -la "$RUNNER_TEMP/vcpkg/x64-windows/lib"
           echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
           echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/vcpkg/x64-windows/bin" >> "$GITHUB_PATH"

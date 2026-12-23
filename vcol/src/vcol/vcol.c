@@ -27882,12 +27882,18 @@ int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
     free(lp);
     if (l->mutex < 0) return box_fail(err, errlen, "%s.lock: %s", path, strerror(errno));
     if (v9_flock_ex(l->mutex, 1)) { v9_close_fd(l->mutex); return box_fail(err, errlen, "another writer is changing this file"); }
+#ifdef _WIN32
+    /* On Windows, LockFileEx is mandatory and blocks other handles in the same process (append pwrite / rename).
+     * The exclusive lock on <path>.lock already serializes writers. */
+    l->fd = -1;
+#else
     l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (l->fd < 0) { v9_close_fd(l->mutex); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     v9_flock_ex(l->fd, 0);
+#endif
     return 0;
 }
-void w5box_unlock(W5Lock *l) { v9_close_fd(l->fd); v9_close_fd(l->mutex); }
+void w5box_unlock(W5Lock *l) { if (l->fd >= 0) v9_close_fd(l->fd); v9_close_fd(l->mutex); }
 
 int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
     memset(s, 0, sizeof *s);
@@ -28196,8 +28202,13 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
         return s;
     }
     /* readers take the shared lock while they open: an append is never seen half done (skip when caller already holds w5box_lock) */
+#ifdef _WIN32
+    int lk = -1;
+    (void)take_lock;
+#else
     int lk = take_lock ? v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1;
     if (lk >= 0) v9_flock_sh(lk);
+#endif
     W5Trailer t;
     if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) v9_close_fd(lk); free(s->path); free(s); return NULL; }
     s->ngroups = t.ngroups;

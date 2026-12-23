@@ -119,11 +119,31 @@ is_win = sys.platform == "win32"
 is_bsd = sys.platform.startswith(("freebsd", "openbsd", "netbsd", "dragonfly"))
 is_mingw = is_win and (os.environ.get("CC", "").endswith("gcc") or os.environ.get("VCOL_MINGW") == "1")
 
+def _find_win_lib(prefixes, candidates, default):
+    for prefix in prefixes:
+        if not prefix:
+            continue
+        libdir = os.path.join(prefix, "lib")
+        for name in candidates:
+            if os.path.isfile(os.path.join(libdir, name + ".lib")):
+                return name
+    return default
+
+
 if is_win and not is_mingw:
-    zlib_lib = "zlib"
-    if zlib_prefix and os.path.isfile(os.path.join(zlib_prefix, "lib", "zlibstatic.lib")):
-        zlib_lib = "zlibstatic"
-    libraries = [zlib_lib, "libcrypto", "advapi32", "crypt32", "ws2_32", "bcrypt", "user32"]
+    define_macros.extend([
+        ("_CRT_SECURE_NO_WARNINGS", "1"),
+        ("_CRT_NONSTDC_NO_DEPRECATE", "1"),
+    ])
+    fallback_vcpkg = r"C:\vcpkg\installed\x64-windows"
+    zlib_prefixes = [zlib_prefix, fallback_vcpkg]
+    ossl_prefixes = [ossl_prefix, fallback_vcpkg]
+    zlib_lib = _find_win_lib(zlib_prefixes, ("zlibstatic", "zlib", "z", "zlib1", "zs"), "zlib")
+    crypto_lib = _find_win_lib(ossl_prefixes, ("libcrypto_static", "libcrypto", "crypto"), "libcrypto")
+    if os.path.isdir(fallback_vcpkg) and not zlib_prefix:
+        include_dirs.append(os.path.join(fallback_vcpkg, "include"))
+        library_dirs.append(os.path.join(fallback_vcpkg, "lib"))
+    libraries = [zlib_lib, crypto_lib, "advapi32", "crypt32", "ws2_32", "bcrypt", "user32"]
     compile_args = ["/std:c11", "/fp:precise"]
 elif is_win:
     libraries = ["z", "crypto", "m", "advapi32"]
