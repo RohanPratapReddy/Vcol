@@ -223,6 +223,9 @@ jobs:
           echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
           echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/vcpkg/x64-windows/bin" >> "$GITHUB_PATH"
+          if [ -d "/c/Program Files/LLVM/bin" ]; then
+            echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          fi
       - name: build static zstd
         shell: bash
         run: |

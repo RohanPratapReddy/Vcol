@@ -18482,7 +18482,7 @@ int w5_enc_run(W5Enc *e) {
 #define LEAVES 10
 typedef __int128 i128;
 
-/* ================================================================================================ numbers like numpy's */
+static inline int32_t uf_find(const int32_t *home, int32_t v) { while (home[v] != v) v = home[v]; return v; }
 
 static inline double pairwise(const double *a, uint64_t n) {
     if (n < 8) { double r = 0.; for (uint64_t i = 0; i < n; i++) r += a[i]; return r; }
@@ -19801,7 +19801,7 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     /* what hangs together is one family */
     int32_t *home = (int32_t *)w5_alloc((r->ncols + 1) * 4);
     for (uint32_t k = 0; k < r->ncols; k++) home[k] = (int32_t)k;
-#define FIND(x) ({ int32_t _v = (x); while (home[_v] != _v) _v = home[_v]; _v; })
+#define FIND(x) uf_find(home, (x))
     for (uint32_t u = 0; u < nu; u++) for (uint32_t t = 1; t < units[u].n; t++) home[FIND(units[u].ids[t])] = FIND(units[u].ids[0]);
     for (uint32_t q = 0; q < r->nchild; q++) { int32_t b = r->child_order[q]; if (parent[b] >= 0) home[FIND(b)] = FIND(parent[b]); }
     for (uint32_t t = 0; t < fs.n; t++) for (uint32_t k = 0; k < fs.f[t].n; k++) home[FIND(fs.f[t].terms[k])] = FIND(fs.f[t].y);
@@ -29501,7 +29501,7 @@ static inline int conv_typed(Cells *c, const uint8_t *name, uint32_t nl, W5In *o
             const uint8_t *p = b + (r ? e[r - 1] : 0);
             uint64_t n = e[r] - (r ? e[r - 1] : 0);
             if (isb) d[r] = ieq(p, n, "true");
-            else if (isi) { int64_t x; as_int(p, n, &x); memcpy(d + 8 * r, &x, 8); }
+            else if (isi) { int64_t x = 0; as_int(p, n, &x); memcpy(d + 8 * r, &x, 8); }
             else { int64_t i = 0; double x = 0; if (as_int(p, n, &i)) x = (double)i; else as_float(p, n, &x); memcpy(d + 8 * r, &x, 8); }
         }
         o->values = d;

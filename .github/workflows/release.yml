@@ -152,7 +152,7 @@ jobs:
           CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/vcol/src/py/libzstd.py" "$HOME/zstd-static"'
           CIBW_ENVIRONMENT_MACOS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static" VCOL_OPENSSL_PREFIX="/opt/homebrew/opt/openssl@3"'
           CIBW_BEFORE_ALL_WINDOWS: 'vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root=C:\vcpkg_deps && python vcol\src\py\libzstd.py C:\zstd-static'
-          CIBW_ENVIRONMENT_WINDOWS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=C:/zstd-static VCOL_ZLIB_PREFIX=C:/vcpkg_deps/x64-windows-static-md VCOL_OPENSSL_PREFIX=C:/vcpkg_deps/x64-windows-static-md'
+          CIBW_ENVIRONMENT_WINDOWS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=C:/zstd-static VCOL_ZLIB_PREFIX=C:/vcpkg_deps/x64-windows-static-md VCOL_OPENSSL_PREFIX=C:/vcpkg_deps/x64-windows-static-md PATH=C:\Program Files\LLVM\bin;%PATH%'
           CIBW_TEST_COMMAND: "python {project}/vcol/src/tests/smoke.py"
           CIBW_TEST_ENVIRONMENT: "VCOL_ZSTD_LIBRARY=/nonexistent"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 (node24)

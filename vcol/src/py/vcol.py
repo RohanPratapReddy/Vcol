@@ -735,15 +735,15 @@ def patch_duckdb():
         return _wrap_duckdb_connection(orig_connect(*args, **kwargs))
 
     def read_vcol_mod(path, lookup=None, columns=None):
-        con = connect()
+        con = _wrap_duckdb_connection(duckdb.default_connection())
         return con.read_vcol(path, lookup=lookup, columns=columns)
 
     def sql(query, *args, **kwargs):
-        con = connect()
+        con = _wrap_duckdb_connection(duckdb.default_connection())
         return con.sql(query, *args, **kwargs)
 
     def execute(query, *args, **kwargs):
-        con = connect()
+        con = _wrap_duckdb_connection(duckdb.default_connection())
         return con.execute(query, *args, **kwargs)
 
     duckdb.connect = connect

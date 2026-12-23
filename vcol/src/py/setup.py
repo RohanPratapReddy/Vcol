@@ -10,9 +10,11 @@ produced by ``vcol/src/py/libzstd.py``. ``VCOL_OPENSSL_PREFIX``
 points at a keg-only OpenSSL (Homebrew ``openssl@3``).
 """
 import os
+import shutil
 import sys
 
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 
 HERE = os.path.abspath(os.path.dirname(__file__))
@@ -79,6 +81,30 @@ class BuildPy(build_py):
     def find_package_modules(self, package, package_dir):
         modules = build_py.find_package_modules(self, package, package_dir)
         return [m for m in modules if m[1] not in ("setup", "libzstd")]
+
+
+class BuildExt(build_ext):
+    """On Windows MSVC, use clang-cl when available (supports __int128 and _Float16)."""
+
+    def build_extensions(self):
+        if sys.platform == "win32" and not is_mingw:
+            clang_cl = shutil.which("clang-cl")
+            if not clang_cl:
+                cand = r"C:\Program Files\LLVM\bin\clang-cl.exe"
+                if os.path.isfile(cand):
+                    clang_cl = cand
+            if clang_cl:
+                self.compiler.initialize()
+                self.compiler.cc = clang_cl
+                if hasattr(self.compiler, "compile_options"):
+                    self.compiler.compile_options = [
+                        f for f in self.compiler.compile_options if f != "/GL"
+                    ]
+                if hasattr(self.compiler, "compile_options_debug"):
+                    self.compiler.compile_options_debug = [
+                        f for f in self.compiler.compile_options_debug if f != "/GL"
+                    ]
+        build_ext.build_extensions(self)
 
 
 zobj, zinc = static_zstd()
@@ -152,5 +178,5 @@ setup(
     ext_modules=[ext],
     packages=["vcol"],
     package_dir={"vcol": "vcol/src/py"},
-    cmdclass={"build_py": BuildPy},
+    cmdclass={"build_py": BuildPy, "build_ext": BuildExt},
 )
