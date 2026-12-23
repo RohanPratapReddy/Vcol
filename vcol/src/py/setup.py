@@ -127,6 +127,12 @@ def _find_win_lib(prefixes, candidates, default):
         for name in candidates:
             if os.path.isfile(os.path.join(libdir, name + ".lib")):
                 return name
+        # the name changed between zlib releases (zlib, z, zs, zlibstatic): take what is there
+        if os.path.isdir(libdir):
+            for f in sorted(os.listdir(libdir)):
+                stem, ext = os.path.splitext(f)
+                if ext.lower() == ".lib" and stem.lower().startswith(default[:1]) and "zstd" not in stem.lower() and default == "zlib":
+                    return stem
     return default
 
 
@@ -185,6 +191,12 @@ ext = Extension(
     sources=[
         "vcol/src/vcol/pyport.c",
         "vcol/src/vcol/vcol.c",
+    ],
+    # vcol.c includes utils/utils.c
+    depends=[
+        "vcol/src/vcol/vcol.h",
+        "vcol/src/vcol/utils/utils.c",
+        "vcol/src/vcol/utils/utils.h",
     ],
     include_dirs=include_dirs,
     library_dirs=library_dirs,

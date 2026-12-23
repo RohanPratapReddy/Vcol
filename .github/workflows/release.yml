@@ -377,7 +377,8 @@ jobs:
             exit 0
           fi
           sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
-          mkdir -p crates/vcol-sys/csrc
+          mkdir -p crates/vcol-sys/csrc/utils
           cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
+          cp vcol/src/vcol/utils/utils.c vcol/src/vcol/utils/utils.h crates/vcol-sys/csrc/utils/
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty

@@ -18,6 +18,7 @@ static uint64_t rng(void) {
 static void path_of(char *dst, size_t cap, const char *dir, const char *name) {
     snprintf(dst, cap, "%s/%s", dir, name);
 }
+#include "jpeg_samples.h"
 static void must(int rc, const char *what, const char *err) {
     if (rc) { fprintf(stderr, "make_vectors: %s failed: %s\n", what, err ? err : ""); exit(1); }
 }
@@ -301,6 +302,61 @@ static void gen_lzma_optimize(const char *dir) {
     for (int i = 0; i < N; i++) free(own[i]);
 }
 
+/* a table with versions, a waiting change and rows appended after them */
+static void gen_versions(const char *dir) {
+    enum { N = 60 };
+    int64_t id[N]; double x[N];
+    for (int i = 0; i < N; i++) { id[i] = i; x[i] = i * 0.25; }
+    W5In c[2]; memset(c, 0, sizeof c);
+    c[0].kind = c[1].kind = W5I_NUMBERS; c[0].name = (const uint8_t *)"id"; c[1].name = (const uint8_t *)"x"; c[0].name_len = 2; c[1].name_len = 1;
+    c[0].rows = c[1].rows = N; c[0].nk = 'i'; c[1].nk = 'f'; c[0].nw = c[1].nw = 8; c[0].values = id; c[1].values = x;
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[512] = "";
+    path_of(p, sizeof p, dir, "versions.vcol");
+    must(w5_write(p, c, 2, &w, e, sizeof e), "versions.vcol", e);
+    uint64_t rows[3] = {3, 7, 50}, gone[2] = {0, 9}, gen;
+    double y[3] = {-1, -2, -3};
+    W5In u = c[1]; u.rows = 3; u.values = y;
+    w.versioned = 1; w.version_label = "first";
+    must(w5_update_rows(p, rows, 3, &u, 1, &w, e, sizeof e), "versions.vcol", e);
+    must(w5_compact(p, &w, e, sizeof e), "versions.vcol", e);              /* the change becomes history */
+    w.version_label = NULL;
+    must(w5_delete_rows(p, gone, 2, &w, e, sizeof e), "versions.vcol", e);  /* this one waits */
+    c[0].rows = c[1].rows = 5; w.versioned = 0;
+    must(w5_append(p, c, 2, &w, &gen, e, sizeof e), "versions.vcol", e);
+}
+/* old values as differences, in loose images and in a pack; and a text coded by the slow text model */
+static void gen_history(const char *dir) {
+    enum { N = 40, LEN = 300 };
+    static uint8_t t[N * LEN]; uint64_t ends[N]; int64_t id[N];
+    for (int i = 0; i < N; i++) { id[i] = i * 1000003ll; ends[i] = (uint64_t)(i + 1) * LEN; for (int k = 0; k < LEN; k++) t[i * LEN + k] = (uint8_t)('a' + ((unsigned)(i * 7919 + k * k * 31 + k / 7) >> 2) % 26); }
+    char p[512], e[512] = "";
+    W5Write w; w5_write_defaults(&w);
+    W5In c[2]; c[0] = mk_num("id", 'i', 8, id, N, NULL); c[1] = mk_text("t", t, ends, N, NULL);
+    path_of(p, sizeof p, dir, "history.vcol");
+    must(w5_write(p, c, 2, &w, e, sizeof e), "history.vcol", e);
+    w.versioned = 1; w.purge = W5_PURGE_NOW;
+    uint64_t rows[N / 2];
+    for (int v = 0; v < 12; v++) {
+        for (int i = 0; i < N / 2; i++) { rows[i] = (uint64_t)i; id[i] += v - 5; t[i * LEN + (v * 37 + i) % LEN] = 'Z'; }
+        c[0].rows = c[1].rows = N / 2;
+        must(w5_update_rows(p, rows, N / 2, c, 2, &w, e, sizeof e), "history.vcol", e);
+        if (v == 7) { w.versioned = 0; must(w5_versions_pack(p, 0, &w, e, sizeof e), "history.vcol", e); w.versioned = 1; }
+    }
+    w5_write_defaults(&w); w.optimize = 1; w.vocabulary = 0; w.read_speed = 0.0001;
+    path_of(p, sizeof p, dir, "text_model.vcol");
+    c[1] = mk_text("t", t, ends, N, NULL);
+    must(w5_write(p, &c[1], 1, &w, e, sizeof e), "text_model.vcol", e);
+}
+static void gen_jpeg(const char *dir) {
+    uint64_t ends[5], at = 0; uint8_t b[16384];
+    for (int k = 0; k < 5; k++) { memcpy(b + at, jpg_samples[k].p, jpg_samples[k].n); ends[k] = at += jpg_samples[k].n; }
+    W5In c; memset(&c, 0, sizeof c); c.kind = W5I_FILES; c.name = (const uint8_t *)"img"; c.name_len = 3; c.rows = 5; c.bytes = b; c.ends = ends; c.arr.code = 0xE1;
+    W5Write w; w5_write_defaults(&w); w.optimize = 1;
+    char p[512], e[512] = ""; path_of(p, sizeof p, dir, "jpeg.vcol");
+    must(w5_write(p, &c, 1, &w, e, sizeof e), "jpeg.vcol", e);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".dmp/conformance";
     gen_numeric(dir);
@@ -312,6 +368,9 @@ int main(int argc, char **argv) {
     gen_related(dir);
     gen_hashdir(dir);
     gen_lzma_optimize(dir);
-    printf("generated 9 v5 conformance vectors in %s\n", dir);
+    gen_versions(dir);
+    gen_history(dir);
+    gen_jpeg(dir);
+    printf("generated 10 v5 conformance vectors in %s\n", dir);
     return 0;
 }

@@ -31,7 +31,7 @@ CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
 
 all: lib
 
-$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h
+$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h $(TOP)/src/vcol/utils/utils.c $(TOP)/src/vcol/utils/utils.h
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
 
@@ -103,11 +103,12 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
+	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
 	install -m 644 $(B)/lib/vcol.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/vcol.pc
 	install -m 644 $(TOP)/src/vcol/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
+	install -m 644 $(TOP)/src/vcol/utils/utils.h $(DESTDIR)$(PREFIX)/include/utils/utils.h
 
 clean:
 	rm -rf $(B)

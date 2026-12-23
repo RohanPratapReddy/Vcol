@@ -46,11 +46,22 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
 - **Zero-rewrite appends & atomic mutations**
   - Append rows (`w5_append`) as new container segments and new columns (`w5_append_columns`) as new column groups without rewriting existing bytes.
   - Atomic mutations: `w5_update`, `w5_delete`, `w5_delete_rows` (sparse IDs), `w5_upsert` (key-based merge/dedup), `w5_compact`, and crash recovery (`w5box_repair`).
+- **Changes & versions**
+  - Every change is appended as a small segment under one trailer: it happens at once or not at all. A fold (`w5_compact`, or by itself) writes the table again without them.
+  - Changes are permanent by default: overwritten and deleted values are gone from the file when the call returns (`purge = W5_PURGE_LATER` leaves that to the next fold).
+  - `versioned = 1` keeps the table as it was before the change, whole or only a scope of it (rows x columns, by row id or by tests): `w5_versions`, `w5set_open_at`, `w5_diff`, `w5_restore`, `w5_versions_drop`, `w5_scope_save`. A scope may name a place inside documents (`doc.orders[].sku`).
+  - Old values are stored as differences where that is smaller; `w5_versions_pack` rewrites all history as small as possible.
+  - More changes: `w5_update_rows` (rows in any order) and `w5_drop_columns`. Several writers can append at once: each encodes by itself and only the last step waits.
 - **Streaming, query pushdown & interop (C11 backend)**
   - **Introspection & stats:** `w5_version`, `w5_capabilities`, `w5set_stats`, `w5set_col_info`, `w5_schema_diff`, `w5_schema_compatible`.
-  - **Streaming I/O:** `W5Scan` (`w5scan_open` / `w5scan_next` / `w5scan_close`) and `W5StreamWriter` (`w5sw_open` / `w5sw_push` / `w5sw_finish`).
+  - **Streams in batches:** `W5Scan` reads chosen columns in batches limited by rows and bytes, with a filter and `w5scan_seek`; `W5StreamWriter` takes batches of any size and gathers them into large segments (modes: new, append, upsert, update, delete). A new table appears under its name only at `w5sw_finish`; `w5sw_abort` leaves the old one. `w5sw_push_scan` copies one table into another.
+  - **Streams in pieces:** one long text or file is read with `w5blob_open` / `w5blob_read` / `w5blob_seek` (only the needed chunks are decoded) and written with `w5sw_begin` / `w5sw_more` / `w5sw_end`. Python: `scan`, `writer`, `open_value`, `copy`; Go: `Scan`, `NewWriter`, `OpenValue`; Rust: `scan`, `Writer`, `open_value`.
+  - **Many operations in one call:** `w5set_read_ranges` (many ranges of rows and columns), `w5set_find_many` (many keys in one pass) and `w5_apply` (many appends, updates, deletes and upserts as one change: all or none, at most one version). Python: `read_ranges`, `find_many`, `apply`; Go: `ReadRanges`, `FindMany`, `Apply`; Rust: `read_ranges`, `find_many`, `apply`.
   - **Sparse gather & compound filter:** `w5set_take` and `w5set_filter` (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `BETWEEN`, `IS_NULL`, `IS_NOT_NULL`, `PREFIX` with `AND`/`OR`).
   - **Arrow C Data Interface:** zero-copy `w5set_export_arrow` and `w5_write_arrow` (ABI-stable structs, zero external dependency).
+  - **Arrow streams:** `w5_arrow_stream` and `w5sw_push_arrow_stream`; in Python a table can be handed to any library that reads `__arrow_c_stream__` (pyarrow, polars), and `writer().write_arrow(...)` takes theirs.
+  - **JPEG files:** with `optimize = 1` image files are stored about a fifth smaller and come back byte for byte; reading them is slower (about 1 MB/s per core).
+  - **Documents as typed Arrow columns:** `w5set_export_arrow_docs(..., paths = 1, ...)` (Python: `table.arrow(paths=True)`) gives a struct with one column per path, straight from the shredded columns.
   - **Virtual I/O (`W5IO`):** callback vtable (`pread`, `pwrite`, `size`, `close`) via `w5r_open_io` for S3, GCS, HTTP range requests, or encrypted/in-memory streams.
 - **Verification & security**
   - Optional `FEC5` Reed-Solomon error correction (`w5_fec_add`, `w5_fec_verify`, `w5_fec_repair`) and detached Ed25519 signatures (`w5_keygen`, `w5_sign`, `w5_check_sig`).
@@ -188,6 +199,7 @@ cargo test
 
 ```text
 vcol/src/vcol/       vcol.h, vcol.c (core C11 library), check.c (independent reader), pyport.c (Python bridge)
+vcol/src/vcol/utils/ utils.h, utils.c (schemas, batches, atomic files, datasets, masking; part of vcol.c)
 vcol/src/py/         Python package (vcol.py, setup.py, libzstd.py)
 vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), smoke.py, fuzz/
 vcol/Makefile        C library build & test targets

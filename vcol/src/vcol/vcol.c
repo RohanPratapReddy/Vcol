@@ -64,7 +64,7 @@ static inline uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); re
 /* little-endian hosts only: the format is little-endian and values are copied as they are */
 
 /* ------------------------------------------------------------------ SHA-256 */
-typedef struct { uint32_t h[8]; uint8_t buf[64]; uint64_t len; size_t fill; } Sha;
+typedef struct { uint32_t h[8]; uint8_t buf[64]; uint64_t len; size_t fill; EVP_MD_CTX *big; } Sha;      /* big: libcrypto's, which uses what the processor has */
 static const uint32_t K256[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
     0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
@@ -90,9 +90,16 @@ static inline void sha_block(Sha *s, const uint8_t *p) {
 }
 static inline void sha_init(Sha *s) {
     static const uint32_t i0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    memcpy(s->h, i0, sizeof i0); s->len = 0; s->fill = 0;
+    memcpy(s->h, i0, sizeof i0); s->len = 0; s->fill = 0; s->big = NULL;
+}
+/* for a lot of data; ends with sha_final, also after an error */
+static inline void sha_init_big(Sha *s) {
+    sha_init(s);
+    s->big = EVP_MD_CTX_new();
+    if (s->big && EVP_DigestInit_ex(s->big, EVP_sha256(), NULL) != 1) { EVP_MD_CTX_free(s->big); s->big = NULL; }
 }
 static inline void sha_update(Sha *s, const uint8_t *p, uint64_t n) {
+    if (s->big) { if (n) EVP_DigestUpdate(s->big, p, (size_t)n); return; }
     s->len += n;
     while (n) {
         size_t take = 64 - s->fill; if (take > n) take = (size_t)n;
@@ -101,6 +108,7 @@ static inline void sha_update(Sha *s, const uint8_t *p, uint64_t n) {
     }
 }
 static inline void sha_final(Sha *s, uint8_t out[32]) {
+    if (s->big) { if (EVP_DigestFinal_ex(s->big, out, NULL) != 1) memset(out, 0, 32); EVP_MD_CTX_free(s->big); s->big = NULL; return; }
     uint64_t bits = s->len * 8; uint8_t pad = 0x80;
     sha_update(s, &pad, 1);
     pad = 0;
@@ -109,7 +117,7 @@ static inline void sha_final(Sha *s, uint8_t out[32]) {
     sha_update(s, lb, 8);
     for (int i = 0; i < 8; i++) { out[4 * i] = (uint8_t)(s->h[i] >> 24); out[4 * i + 1] = (uint8_t)(s->h[i] >> 16); out[4 * i + 2] = (uint8_t)(s->h[i] >> 8); out[4 * i + 3] = (uint8_t)s->h[i]; }
 }
-static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; sha_init(&s); sha_update(&s, p, n); sha_final(&s, out); }
+static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; if (n < 16384) sha_init(&s); else sha_init_big(&s); sha_update(&s, p, n); sha_final(&s, out); }
 
 static inline uint32_t crc32_of(const uint8_t *p, uint64_t n) {
     uint32_t c = (uint32_t)crc32(0L, Z_NULL, 0);
@@ -10140,6 +10148,769 @@ int64_t v5_lzma(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, uint32_t
     dst[0] = (uint8_t)n; dst[1] = (uint8_t)(n >> 8); dst[2] = (uint8_t)(n >> 16); dst[3] = (uint8_t)(n >> 24);
     return k + 4;
 }
+/* TEXT: every bit is guessed from what followed the last 0, 1, 2, 3, 4 and 6 bytes and the word so far, and from the longest earlier match; two small networks weigh the
+ * guesses, a last table corrects the result, and a range coder stores what is left (SPEC.md 19.5, TEXT). Whole numbers only, so all machines agree. About a sixth
+ * smaller than LZMA on text, and slow both ways: about 2 microseconds for a byte. Argument: log2 of the slots of a table, 12 to 21. */
+#define TX_CTX 7
+#define TX_IN (2 * TX_CTX + 3)
+#define TX_LIMIT 60
+#define TX_RATE 12
+typedef struct {
+    const uint8_t *b; uint32_t at, mask; unsigned c0;                /* the bytes so far; the bits of this one after a 1 */
+    uint32_t *slot[TX_CTX], idx[TX_CTX], h[TX_CTX], word;
+    int32_t in[TX_IN], w1[768][TX_IN], w2[256][TX_IN], *a, *c; int p1, p2;
+    uint32_t *last, from, len, seen[128]; int mi;                   /* the match: where, how long, and how often such a match was right */
+    uint16_t fix[65536][33], *f;
+    int16_t stretch[4096]; uint16_t squash[4096]; int32_t rate[256];
+} TxModel;
+static inline int tx_squash(const TxModel *m, int x) { return x > 2047 ? 4095 : x < -2047 ? 0 : m->squash[x + 2048]; }
+static void tx_contexts(TxModel *m) {
+    uint32_t a = 0, b = 0;
+    for (uint32_t i = 1; i <= 4; i++) if (m->at >= i) a |= (uint32_t)m->b[m->at - i] << (8 * (i - 1));
+    for (uint32_t i = 5; i <= 6; i++) if (m->at >= i) b |= (uint32_t)m->b[m->at - i] << (8 * (i - 5));
+    m->h[0] = 0;
+    m->h[1] = (a & 0xFF) * 0x9E3779B1u + 1; m->h[2] = (a & 0xFFFF) * 0x9E3779B1u + 2; m->h[3] = (a & 0xFFFFFF) * 0x9E3779B1u + 3; m->h[4] = a * 0x9E3779B1u + 4;
+    m->h[5] = (a * 0x9E3779B1u ^ b * 0x85EBCA77u) * 0xC2B2AE3Du + 5;
+    m->h[6] = (m->word + (a & 0xFF)) * 0x9E3779B1u + 6;
+}
+static void tx_free(TxModel *m) { if (!m) return; free(m->slot[0]); free(m->last); free(m); }
+/* squash: from -2047 .. 2047 (+ 2048) to a chance in 1/4096; stretch: back; rate: how far the n-th use of a counter moves it, in 1/65536 */
+static void tx_curves(uint16_t *squash, int16_t *stretch, int32_t *rate) {
+    static const uint16_t knots[34] = {1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094, 4094};
+    for (int i = 0; i < 4096; i++) { int w = i & 127, d = i >> 7; squash[i] = (uint16_t)((knots[d] * (128 - w) + knots[d + 1] * w + 64) >> 7); }
+    int next = 0;
+    for (int x = -2047; x <= 2047; x++) { int v = squash[x + 2048]; for (; next <= v; next++) stretch[next] = (int16_t)x; }
+    for (; next < 4096; next++) stretch[next] = 2047;
+    for (int i = 0; i < 256; i++) rate[i] = 655360 / (10 * i + 16);
+}
+static TxModel *tx_new(const uint8_t *b, unsigned bits) {
+    TxModel *m = (TxModel *)calloc(1, sizeof *m);
+    if (!m) return NULL;
+    size_t n = (size_t)1 << bits;
+    m->slot[0] = (uint32_t *)malloc(TX_CTX * n * 4); m->last = (uint32_t *)calloc(1u << 18, 4);
+    if (!m->slot[0] || !m->last) { tx_free(m); return NULL; }
+    for (size_t k = 0; k < TX_CTX * n; k++) m->slot[0][k] = 1u << 31;
+    for (int k = 1; k < TX_CTX; k++) m->slot[k] = m->slot[0] + (size_t)k * n;
+    m->b = b; m->mask = (uint32_t)n - 1; m->c0 = 1;
+    tx_curves(m->squash, m->stretch, m->rate);
+    for (int k = 0; k < TX_IN; k++) { int v = k < 2 * TX_CTX && !(k & 1) ? 14000 : 4000; for (int i = 0; i < 768; i++) m->w1[i][k] = v; for (int i = 0; i < 256; i++) m->w2[i][k] = v; }
+    for (uint32_t i = 0; i < 64; i++) { uint32_t p = 4096 / (i / 2 + 3); m->seen[2 * i] = p << 20; m->seen[2 * i + 1] = (4095 - p) << 20; }
+    for (int i = 0; i < 65536; i++) for (int k = 0; k < 33; k++) m->fix[i][k] = (uint16_t)(tx_squash(m, (k - 16) * 128) * 16);
+    tx_contexts(m);
+    return m;
+}
+/* the chance of a 1, in 1/4096 */
+static inline int tx_guess(TxModel *m) {
+    int n = 0;
+    for (int i = 0; i < TX_CTX; i++) {
+        uint32_t x = m->h[i] + m->c0 * 0x2C1B3C6Du;
+        x ^= x >> 15; x *= 0x297A2D39u; x ^= x >> 15;
+        m->idx[i] = x & m->mask;
+        uint32_t v = m->slot[i][m->idx[i]];
+        int p = (int)(v >> 20), c = (int)(v & 1023);
+        m->in[n++] = c ? m->stretch[p] : 0;
+        m->in[n++] = c ? (p - 2048) * (c > 30 ? 30 : c) / 32 : 0;
+    }
+    m->mi = -1; m->in[n] = m->in[n + 1] = 0;
+    if (m->len) {
+        unsigned want = m->b[m->from] | 256u, bits = 0;
+        while (m->c0 >> (bits + 1)) bits++;
+        if (want >> (8 - bits) == m->c0) {
+            m->mi = (int)((m->len > 63 ? 63 : m->len) * 2 + (want >> (7 - bits) & 1));
+            int p = (int)(m->seen[m->mi] >> 20);
+            m->in[n] = m->stretch[p]; m->in[n + 1] = (p - 2048) / 2;
+        } else m->len = 0;
+    }
+    n += 2;
+    m->in[n++] = 256;
+    unsigned before = m->at ? m->b[m->at - 1] : 0;
+    m->a = m->w1[m->c0 + (!m->len ? 0 : m->len < 16 ? 256 : 512)]; m->c = m->w2[before];
+    int64_t s = 0, t = 0;
+    for (int i = 0; i < n; i++) { s += (int64_t)m->in[i] * m->a[i]; t += (int64_t)m->in[i] * m->c[i]; }
+    s = s >= 0 ? s >> 16 : -(-s >> 16); t = t >= 0 ? t >> 16 : -(-t >> 16);
+    int x = s > 2047 ? 2047 : s < -2047 ? -2047 : (int)s, y = t > 2047 ? 2047 : t < -2047 ? -2047 : (int)t;
+    m->p1 = tx_squash(m, x); m->p2 = tx_squash(m, y);
+    int z = (x + y + 4096) >> 1;                                     /* 1 .. 4095: the mean, moved up by 2048 */
+    int lo = z >> 7, w = z & 127;
+    uint16_t *f = m->fix[before << 8 | m->c0];
+    m->f = f + lo + (w >> 6);
+    int p = (m->squash[z] + 3 * ((f[lo] * (128 - w) + f[lo + 1] * w) >> 11) + 2) >> 2;
+    return p < 1 ? 1 : p > 4094 ? 4094 : p;
+}
+static inline void tx_learn(uint32_t *v, int bit, const int32_t *rate, uint32_t limit) {
+    uint32_t c = *v & 1023; int64_t p = *v >> 10;
+    int64_t d = (((int64_t)bit << 22) - p) * rate[c > 255 ? 255 : c];
+    p += d >= 0 ? d >> 16 : -(-d >> 16);
+    if (p > (1 << 22) - 1) p = (1 << 22) - 1;
+    *v = (uint32_t)p << 10 | (c < limit ? c + 1 : c);
+}
+static inline int32_t tx_step(int32_t v) { return v >= 0 ? (v + 0x2000) >> 14 : -((0x2000 - v) >> 14); }
+static inline void tx_bit(TxModel *m, int bit) {
+    int e = ((bit << 12) - m->p1) * TX_RATE, g = ((bit << 12) - m->p2) * TX_RATE;
+    for (int i = 0; i < TX_IN; i++) { m->a[i] += tx_step(m->in[i] * e); m->c[i] += tx_step(m->in[i] * g); }
+    for (int i = 0; i < TX_CTX; i++) tx_learn(&m->slot[i][m->idx[i]], bit, m->rate, TX_LIMIT);
+    if (m->mi >= 0) tx_learn(&m->seen[m->mi], bit, m->rate, 1023);
+    *m->f = (uint16_t)(bit ? *m->f + ((65535 - *m->f) >> 6) : *m->f - (*m->f >> 6));
+    m->c0 = m->c0 << 1 | (unsigned)bit;
+}
+/* b[at] is known now */
+static void tx_byte(TxModel *m) {
+    uint8_t c = m->b[m->at++], l = c | 32;
+    m->c0 = 1;
+    m->word = (l >= 'a' && l <= 'z') || c >= 128 || (c >= '0' && c <= '9') ? (m->word + l + 1) * 0x2F0B4C47u : 0;
+    if (m->len) { m->from++; m->len++; }
+    if (m->at >= 6) {
+        uint32_t h = 0;
+        for (uint32_t i = 1; i <= 6; i++) h = h * 0x2F0B4C47u + m->b[m->at - i] + 1;
+        h = (h ^ h >> 15) & 0x3FFFF;
+        if (!m->len && (m->from = m->last[h])) {
+            uint32_t k = 0;
+            while (k < 400 && k < m->from && m->b[m->from - 1 - k] == m->b[m->at - 1 - k]) k++;
+            m->len = k >= 6 ? k : 0;
+        }
+        m->last[h] = m->at;
+    }
+    tx_contexts(m);
+}
+uint32_t v5_text_arg(size_t n) { uint32_t b = 12; while (b < 20 && (1ull << b) < n) b++; return b; }
+int v5o_text(const uint8_t *p, uint64_t len, uint32_t arg, uint8_t *out, uint64_t n) {
+    if (arg < 12 || arg > 21 || len < 4 || n > 1u << 30) return -1;
+    TxModel *m = tx_new(out, arg);
+    if (!m) return -1;
+    uint32_t lo = 0, hi = 0xFFFFFFFFu, x = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    uint64_t at = 4;
+    for (uint64_t i = 0; i < n && at <= len + 4; i++) {
+        for (int k = 0; k < 8; k++) {
+            uint32_t mid = lo + ((hi - lo) >> 12) * (uint32_t)tx_guess(m); int bit = x <= mid;
+            if (bit) hi = mid; else lo = mid + 1;
+            for (; !((lo ^ hi) >> 24); at++) { lo <<= 8; hi = hi << 8 | 255; x = x << 8 | (at < len ? p[at] : 0); }
+            tx_bit(m, bit);
+        }
+        out[i] = (uint8_t)m->c0;
+        tx_byte(m);
+    }
+    tx_free(m);
+    return at == len ? 0 : -1;                                       /* every byte is used, none is missing */
+}
+/* n bytes -> 4 byte size + the coded bits; -1: no room */
+int64_t v5_text_pack(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, uint32_t *arg) {
+    if (cap < 16 || !n || n > 1u << 30) return -1;
+    *arg = v5_text_arg(n);
+    TxModel *m = tx_new(src, *arg);
+    if (!m) return -1;
+    uint32_t lo = 0, hi = 0xFFFFFFFFu;
+    size_t o = 4;
+    for (size_t i = 0; i < n; i++) {
+        for (int k = 7; k >= 0; k--) {
+            int bit = src[i] >> k & 1;
+            uint32_t mid = lo + ((hi - lo) >> 12) * (uint32_t)tx_guess(m);
+            if (bit) hi = mid; else lo = mid + 1;
+            for (; !((lo ^ hi) >> 24); lo <<= 8, hi = hi << 8 | 255) { if (o + 8 > cap) { tx_free(m); return -1; } dst[o++] = (uint8_t)(hi >> 24); }
+            tx_bit(m, bit);
+        }
+        tx_byte(m);
+    }
+    tx_free(m);
+    for (int k = 0; k < 4; k++) { dst[o++] = (uint8_t)(hi >> 24); hi <<= 8; }
+    for (int k = 0; k < 4; k++) dst[k] = (uint8_t)(n >> (8 * k));
+    return (int64_t)o;
+}
+/* ================================================================================================ JPEG files, smaller and back byte for byte (SPEC.md 19.14)
+ * The Huffman codes of a JPEG file are undone, its coefficients are guessed from the blocks around them and range coded; the headers go through zstd. Reading makes
+ * the coefficients again and writes the same Huffman codes. The writer keeps this form only after it got the very same file back. Whole numbers only. */
+enum { JP_COMPS = 4, JP_BLOCKS = 1 << 21 };                          /* at most 2^21 blocks: 134 million coefficients, 256 MiB */
+typedef struct { uint8_t len[256], val[256]; uint16_t code[256], look[256]; int32_t top[18], shift[17]; int n; } JpHuff;
+typedef struct { int id, h, v, tq; uint32_t w, rows, sw, srows; int16_t *co; } JpComp;      /* w x rows blocks are kept; sw x srows of them are in a scan of this component alone */
+typedef struct { int nc, comp[4], td[4], ta[4], ss, se, ah, al; } JpScan;
+typedef struct {
+    int nc, prog, hm, vm, precise; uint32_t mx, my, every;           /* every: blocks between restart marks */
+    uint32_t blocks;
+    JpComp c[JP_COMPS]; JpHuff dc[4], ac[4]; uint16_t q[4][64];
+} Jpeg;
+static const uint8_t jp_zig[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+                                   35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+static void jp_free(Jpeg *j) { if (j) for (int k = 0; k < JP_COMPS; k++) free(j->c[k].co); free(j); }
+
+/* ---- markers. -> the marker at *at (fill bytes skipped), its data d[*from .. *to), *at behind it; 0: nothing more; -1: not a JPEG */
+static int jp_marker(const uint8_t *d, uint64_t n, uint64_t *at, uint64_t *from, uint64_t *to) {
+    uint64_t p = *at;
+    if (p == n) return 0;
+    if (d[p] != 0xFF) return -1;
+    while (p < n && d[p] == 0xFF) p++;
+    if (p == n) return -1;
+    int m = d[p++];
+    *from = *to = p;
+    if (m == 0 || m == 1 || (m >= 0xD0 && m <= 0xD7)) return -1;
+    if (m != 0xD8 && m != 0xD9) {
+        if (n - p < 2) return -1;
+        uint32_t len = (uint32_t)d[p] << 8 | d[p + 1];
+        if (len < 2 || len > n - p) return -1;
+        *from = p + 2; *to = p + len;
+        p += len;
+    }
+    *at = p;
+    return m;
+}
+static int jp_huff(JpHuff *h, const uint8_t *bits, const uint8_t *val, int n) {
+    memset(h, 0, sizeof *h);
+    uint32_t code = 0; int k = 0;
+    for (int l = 1; l <= 16; l++, code <<= 1) {
+        h->shift[l] = k - (int32_t)code;
+        for (int z = 0; z < bits[l - 1]; z++, k++, code++) {
+            if (code >= 1u << l || h->len[val[k]]) return -1;
+            h->val[k] = val[k]; h->code[val[k]] = (uint16_t)code; h->len[val[k]] = (uint8_t)l;
+            if (l <= 8) for (uint32_t x = 0; x < 1u << (8 - l); x++) h->look[(code << (8 - l)) + x] = (uint16_t)(l << 8 | val[k]);
+        }
+        h->top[l] = (int32_t)code;                                   /* codes of l bits are below this */
+    }
+    h->n = n;
+    return 0;
+}
+/* tables and sizes; first: also the frame, else frames are skipped. 0, or -1: not of a kind that is done here */
+static int jp_tables(Jpeg *j, int m, const uint8_t *d, uint64_t n, int first) {
+    if (m == 0xC4) {
+        while (n) {
+            if (n < 17 || (d[0] >> 4) > 1 || (d[0] & 15) > 3) return -1;
+            int s = 0;
+            for (int k = 1; k <= 16; k++) s += d[k];
+            if (s > 256 || (uint64_t)s + 17 > n || jp_huff((d[0] >> 4 ? j->ac : j->dc) + (d[0] & 15), d + 1, d + 17, s)) return -1;
+            d += 17 + s; n -= 17 + (uint64_t)s;
+        }
+    } else if (m == 0xDB) {
+        while (n) {
+            int w = d[0] >> 4, t = d[0] & 15;
+            if (w > 1 || t > 3 || n < 1 + 64u * (unsigned)(w + 1)) return -1;
+            for (int k = 0; k < 64; k++) j->q[t][jp_zig[k]] = (uint16_t)(w ? d[1 + 2 * k] << 8 | d[2 + 2 * k] : d[1 + k]);
+            d += 1 + 64 * (w + 1); n -= 1 + 64u * (unsigned)(w + 1);
+        }
+    } else if (m == 0xDD) {
+        if (n != 2) return -1;
+        j->every = (uint32_t)d[0] << 8 | d[1];
+    } else if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
+        if (!first) return 0;
+        if (j->nc || n < 6 || d[0] != 8 || !d[5] || d[5] > 4 || n != 6 + 3u * d[5]) return -1;
+        uint32_t y = (uint32_t)d[1] << 8 | d[2], x = (uint32_t)d[3] << 8 | d[4];
+        if (!x || !y) return -1;
+        j->prog = m == 0xC2;
+        j->nc = d[5];
+        for (int k = 0; k < j->nc; k++) {
+            JpComp *c = &j->c[k];
+            c->id = d[6 + 3 * k]; c->h = d[7 + 3 * k] >> 4; c->v = d[7 + 3 * k] & 15; c->tq = d[8 + 3 * k];
+            if (!c->h || c->h > 4 || !c->v || c->v > 4 || c->tq > 3) return -1;
+            for (int z = 0; z < k; z++) if (j->c[z].id == c->id) return -1;
+            if (c->h > j->hm) j->hm = c->h;
+            if (c->v > j->vm) j->vm = c->v;
+        }
+        j->mx = (x + 8u * (unsigned)j->hm - 1) / (8u * (unsigned)j->hm); j->my = (y + 8u * (unsigned)j->vm - 1) / (8u * (unsigned)j->vm);
+        uint64_t all = 0;
+        for (int k = 0; k < j->nc; k++) {
+            JpComp *c = &j->c[k];
+            c->w = j->mx * (unsigned)c->h; c->rows = j->my * (unsigned)c->v;
+            c->sw = ((x * (unsigned)c->h + (unsigned)j->hm - 1) / (unsigned)j->hm + 7) / 8; c->srows = ((y * (unsigned)c->v + (unsigned)j->vm - 1) / (unsigned)j->vm + 7) / 8;
+            all += (uint64_t)c->w * c->rows;
+        }
+        if (all > JP_BLOCKS) return -1;
+        j->blocks = (uint32_t)all;
+    } else if (m >= 0xC3 && m <= 0xCF && m != 0xC8) return -1;       /* arithmetic codes, lossless, 12 bits: left as they are */
+    return 0;
+}
+static int jp_scan_head(const Jpeg *j, const uint8_t *d, uint64_t n, JpScan *s) {
+    if (!j->nc || n < 1 || !d[0] || d[0] > j->nc || n != 4 + 2u * d[0]) return -1;
+    s->nc = d[0];
+    for (int k = 0; k < s->nc; k++) {
+        s->comp[k] = -1;
+        for (int z = 0; z < j->nc; z++) if (j->c[z].id == d[1 + 2 * k]) s->comp[k] = z;
+        for (int z = 0; z < k; z++) if (s->comp[z] == s->comp[k]) return -1;
+        s->td[k] = d[2 + 2 * k] >> 4; s->ta[k] = d[2 + 2 * k] & 15;
+        if (s->comp[k] < 0 || s->td[k] > 3 || s->ta[k] > 3) return -1;
+    }
+    d += 1 + 2 * s->nc;
+    s->ss = d[0]; s->se = d[1]; s->ah = d[2] >> 4; s->al = d[2] & 15;
+    if (!j->prog) return s->ss == 0 && s->se == 63 && !d[2] ? 0 : -1;
+    return s->se > 63 || s->ss > s->se || s->al > 13 || (s->ah && s->ah != s->al + 1) || (!s->ss && s->se) || (s->ss && s->nc != 1) ? -1 : 0;
+}
+
+/* ---- the bits of a scan, both ways */
+typedef struct { const uint8_t *p, *end; uint64_t acc; int n, over; } JpIn;
+typedef struct { uint8_t *p, *end; uint64_t acc; int n, bad; } JpOut;
+static inline void jp_fill(JpIn *b) {
+    while (b->n <= 56) {
+        unsigned x = 0;
+        if (b->p < b->end && (b->p[0] != 0xFF || (b->p + 1 < b->end && !b->p[1]))) { x = b->p[0]; b->p += x == 0xFF ? 2 : 1; }
+        else b->over += 8;                                           /* a mark or the end: zeros */
+        b->acc |= (uint64_t)x << (56 - b->n); b->n += 8;
+    }
+}
+static inline uint32_t jp_get(JpIn *b, int n) { if (!n) return 0; if (b->n < n) jp_fill(b); uint32_t v = (uint32_t)(b->acc >> (64 - n)); b->acc <<= n; b->n -= n; return v; }
+static inline int jp_sym(JpIn *b, const JpHuff *h) {
+    if (b->n < 16) jp_fill(b);
+    unsigned x = h->look[b->acc >> 56];
+    if (x) { b->acc <<= x >> 8; b->n -= (int)(x >> 8); return (int)(x & 255); }
+    for (int l = 9; l <= 16; l++) { int32_t c = (int32_t)(b->acc >> (64 - l)); if (c < h->top[l]) { b->acc <<= l; b->n -= l; return h->val[(c + h->shift[l]) & 255]; } }
+    return -1;
+}
+static inline void jp_put(JpOut *o, uint32_t v, int n) {
+    o->acc = o->acc << n | v; o->n += n;
+    while (o->n >= 8) {
+        uint8_t x = (uint8_t)(o->acc >> (o->n - 8));
+        if (o->end - o->p < 2) { o->bad = 1; o->n = 0; return; }
+        *o->p++ = x; if (x == 0xFF) *o->p++ = 0;
+        o->n -= 8;
+    }
+}
+static inline void jp_code(JpOut *o, const JpHuff *h, int s) { if (!h->len[s]) { o->bad = 1; return; } jp_put(o, h->code[s], h->len[s]); }
+static inline int jp_bits(uint32_t v) { return v ? 32 - __builtin_clz(v) : 0; }
+static inline int32_t jp_signed(uint32_t v, int n) { return n && v < 1u << (n - 1) ? (int32_t)v - (1 << n) + 1 : (int32_t)v; }
+typedef struct { uint32_t run, nb; uint8_t bit[1100]; const JpHuff *h; } JpEob;      /* progressive: blocks that end here, and their waiting correction bits */
+static void jp_eob(JpOut *o, JpEob *e) {
+    if (e->run) { int n = jp_bits(e->run) - 1; jp_code(o, e->h, n << 4); if (n) jp_put(o, e->run & ((1u << n) - 1), n); e->run = 0; }
+    for (uint32_t k = 0; k < e->nb; k++) jp_put(o, e->bit[k], 1);
+    e->nb = 0;
+}
+static int jp_block_in(JpIn *b, const Jpeg *j, const JpScan *s, int k, int16_t *co, int32_t *pred, uint32_t *run) {
+    const JpHuff *dc = &j->dc[s->td[k]], *ac = &j->ac[s->ta[k]];
+    int at = s->ss;
+    if (!at) {
+        if (s->ah) { if (jp_get(b, 1)) co[0] = (int16_t)(co[0] | 1 << s->al); return 0; }
+        int n = jp_sym(b, dc);
+        if (n < 0 || n > 15) return -1;
+        *pred += jp_signed(jp_get(b, n), n);
+        if (*pred < -32768 || *pred > 32767) return -1;
+        int32_t v = *pred * (1 << s->al);
+        if (v < -8191 || v > 8191) return -1;
+        co[0] = (int16_t)v;
+        if (j->prog) return 0;
+        at = 1;
+    }
+    if (!s->ah) {
+        if (*run) { --*run; return 0; }
+        for (; at <= s->se; at++) {
+            int x = jp_sym(b, ac);
+            if (x < 0) return -1;
+            int r = x >> 4, n = x & 15;
+            if (!n) {
+                if (r == 15) { at += 15; continue; }
+                if (!j->prog && r) return -1;
+                *run = (1u << r) - 1 + (r ? jp_get(b, r) : 0);
+                return 0;
+            }
+            at += r;
+            if (at > s->se) return -1;
+            int32_t v = jp_signed(jp_get(b, n), n) * (1 << s->al);
+            if (v < -2047 || v > 2047) return -1;
+            co[jp_zig[at]] = (int16_t)v;
+        }
+        return at == s->se + 1 ? 0 : -1;
+    }
+    int up = 1 << s->al;                                             /* a second look at coefficients: one more bit of each */
+#define JP_FIX(p) do { if (jp_get(b, 1)) *(p) = (int16_t)(*(p) > 0 ? *(p) + up : *(p) - up); if (*(p) > 2047 || *(p) < -2047) return -1; } while (0)
+    if (!*run) for (; at <= s->se; at++) {
+        int x = jp_sym(b, ac), v = 0;
+        if (x < 0 || (x & 15) > 1) return -1;
+        int r = x >> 4;
+        if (x & 15) v = jp_get(b, 1) ? up : -up;
+        else if (r < 15) { *run = (1u << r) + (r ? jp_get(b, r) : 0); break; }
+        for (; at <= s->se; at++) {
+            int16_t *p = &co[jp_zig[at]];
+            if (*p) JP_FIX(p); else if (!r--) break;
+        }
+        if (v) { if (at > s->se || v > 2047 || v < -2047) return -1; co[jp_zig[at]] = (int16_t)v; }
+    }
+    if (*run) { for (; at <= s->se; at++) { int16_t *p = &co[jp_zig[at]]; if (*p) JP_FIX(p); } --*run; }
+    return 0;
+}
+static void jp_block_out(JpOut *o, const Jpeg *j, const JpScan *s, int k, const int16_t *co, int32_t *pred, JpEob *e) {
+    const JpHuff *dc = &j->dc[s->td[k]], *ac = &j->ac[s->ta[k]];
+    int at = s->ss, zeros = 0;
+    if (!at) {
+        int32_t v = co[0] >> s->al;
+        if (s->ah) { jp_put(o, (uint32_t)v & 1, 1); return; }
+        int32_t d = v - *pred; int n = jp_bits((uint32_t)(d < 0 ? -d : d));
+        *pred = v;
+        jp_code(o, dc, n);
+        if (n) jp_put(o, (uint32_t)(d < 0 ? d + (1 << n) - 1 : d), n);
+        if (j->prog) return;
+        at = 1;
+    }
+    e->h = ac;
+    if (!s->ah) {
+        for (; at <= s->se; at++) {
+            int v = co[jp_zig[at]], a = (v < 0 ? -v : v) >> s->al;
+            if (!a) { zeros++; continue; }
+            jp_eob(o, e);
+            for (; zeros > 15; zeros -= 16) jp_code(o, ac, 0xF0);
+            int n = jp_bits((uint32_t)a);
+            jp_code(o, ac, zeros << 4 | n);
+            jp_put(o, (uint32_t)(v < 0 ? (1 << n) - 1 - a : a), n);
+            zeros = 0;
+        }
+        if (zeros) { if (!j->prog) jp_code(o, ac, 0); else if (++e->run == 0x7FFF) jp_eob(o, e); }
+        return;
+    }
+    int last = 0; uint32_t from = e->nb, nb = 0;                     /* last: the last coefficient that is new in this scan */
+    for (int z = at; z <= s->se; z++) { int v = co[jp_zig[z]]; if ((v < 0 ? -v : v) >> s->al == 1) last = z; }
+    for (; at <= s->se; at++) {
+        int v = co[jp_zig[at]], a = (v < 0 ? -v : v) >> s->al;
+        if (!a) { zeros++; continue; }
+        while (zeros > 15 && at <= last) {
+            e->nb = from; jp_eob(o, e); jp_code(o, ac, 0xF0); zeros -= 16;
+            for (uint32_t z = 0; z < nb; z++) jp_put(o, e->bit[from + z], 1);
+            from = nb = 0;
+        }
+        if (a > 1) { e->bit[from + nb++] = a & 1; continue; }
+        e->nb = from; jp_eob(o, e); jp_code(o, ac, zeros << 4 | 1); jp_put(o, v > 0, 1);
+        for (uint32_t z = 0; z < nb; z++) jp_put(o, e->bit[from + z], 1);
+        from = nb = 0; zeros = 0;
+    }
+    e->nb = from + nb;
+    if (zeros || nb) { if (++e->run == 0x7FFF || e->nb > 937) jp_eob(o, e); }
+}
+/* one scan: from its bits into the coefficients (b), or back (o). pad: the bit that fills the last byte; -1: not known yet */
+static int jp_scan(Jpeg *j, const JpScan *s, JpIn *b, JpOut *o, int *pad) {
+    int32_t pred[4] = {0}; uint32_t run = 0;
+    JpEob *e = o ? (JpEob *)calloc(1, sizeof *e) : NULL;
+    if (o && !e) return -1;
+    const JpComp *one = &j->c[s->comp[0]];
+    uint32_t units = s->nc == 1 ? one->sw * one->srows : j->mx * j->my, mark = 0;
+    int bad = 0;
+    for (uint32_t u = 0; u <= units && !bad; u++) {
+        if (u == units || (j->every && u && u % j->every == 0)) {    /* fill the byte; a restart mark */
+            if (b) {
+                int have = b->n & 7, x = have ? (int)(b->acc >> (64 - have)) : 0;
+                if (have && *pad < 0) *pad = x & 1;
+                jp_fill(b);
+                if (run || b->n < b->over || b->n - b->over > 7) bad = 1;      /* nothing but the filled byte may be left */
+                if (u < units && !bad) { if (b->end - b->p < 2 || b->p[0] != 0xFF || b->p[1] != 0xD0 + (mark & 7)) bad = 1; else b->p += 2; }
+                b->acc = 0; b->n = b->over = 0;
+            } else {
+                jp_eob(o, e);
+                if (o->n) jp_put(o, *pad ? (1u << (8 - o->n)) - 1 : 0, 8 - o->n);
+                o->acc = 0;
+                if (u < units) { if (o->end - o->p < 2) o->bad = 1; else { *o->p++ = 0xFF; *o->p++ = (uint8_t)(0xD0 + (mark & 7)); } }
+            }
+            mark++;
+            memset(pred, 0, sizeof pred);
+            if (u == units) break;
+        }
+        for (int k = 0; k < s->nc && !bad; k++) {
+            const JpComp *c = &j->c[s->comp[k]];
+            int h = s->nc == 1 ? 1 : c->h, v = s->nc == 1 ? 1 : c->v; uint32_t line = s->nc == 1 ? c->sw : j->mx, x = u % line * (unsigned)h, y = u / line * (unsigned)v;
+            for (int z = 0; z < h * v && !bad; z++) {
+                int16_t *co = c->co + 64 * ((uint64_t)(y + (unsigned)(z / h)) * c->w + x + (unsigned)(z % h));
+                if (b) bad = jp_block_in(b, j, s, k, co, &pred[k], &run) != 0 || b->over > b->n; else jp_block_out(o, j, s, k, co, &pred[k], e);
+            }
+        }
+        if (o && o->bad) bad = 1;
+    }
+    free(e);
+    return bad ? -1 : 0;
+}
+
+/* ---- the model: every yes/no question about a coefficient is guessed by several counters, mixed by two small networks, then range coded */
+enum { JP_CTX = 6, JP_IN = JP_CTX + 1, JP_SLOTS = 1 << 18, JP_SIGN = 15 };
+typedef struct {
+    int enc, bad; uint8_t *p, *end; const uint8_t *r, *rend; uint32_t lo, hi, x;
+    int16_t stretch[4096]; uint16_t squash[4096]; int32_t rate[256];
+    void *own; uint32_t *t, *at[JP_CTX];                                        /* the counters (stored xor 2^31: fresh memory is an even chance), and those of the question being asked */
+    int32_t w1[2][66][64][JP_IN];      /* by coefficient (64, 65: the two kinds of counts) and question */
+    uint32_t low[2][64][16][8], flat[2][64][16];
+} JpModel;
+static JpModel *jp_model(void) {
+    JpModel *m = (JpModel *)calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->own = calloc(JP_CTX * (size_t)JP_SLOTS + 16, 4);
+    if (!m->own) { free(m); return NULL; }
+    m->t = (uint32_t *)(((uintptr_t)m->own + 63) & ~(uintptr_t)63);       /* 16 counters fill one cache line */
+    tx_curves(m->squash, m->stretch, m->rate);
+    for (int32_t *p = &m->w1[0][0][0][0]; p < &m->w1[0][0][0][0] + sizeof m->w1 / 4; p++) *p = 10000;
+    m->hi = 0xFFFFFFFFu;
+    return m;
+}
+static void jp_model_free(JpModel *m) { if (m) { free(m->own); free(m); } }
+static inline int jp_sq(const JpModel *m, int x) { return m->squash[x + 2048]; }      /* x: -2047 .. 2047 */
+static inline int jp_code1(JpModel *m, uint32_t p, int bit) {         /* p: the chance of a 1 in 1/65536 */
+    uint32_t mid = m->lo + (uint32_t)(((uint64_t)(m->hi - m->lo) * p) >> 16);
+    if (!m->enc) bit = m->x <= mid;
+    if (bit) m->hi = mid; else m->lo = mid + 1;
+    while (!((m->lo ^ m->hi) >> 24)) {
+        if (m->enc) { if (m->p < m->end) *m->p++ = (uint8_t)(m->hi >> 24); else m->bad = 1; }
+        else { m->x = m->x << 8 | (m->r < m->rend ? *m->r : 0); if (m->r - m->rend < 8) m->r++; }
+        m->lo <<= 8; m->hi = m->hi << 8 | 255;
+    }
+    return bit;
+}
+static inline void jp_learn(uint32_t *c, int bit, const int32_t *rate, uint32_t limit) {      /* shifts round down */
+    uint32_t v = *c ^ 1u << 31, n = v & 1023; int32_t p = (int32_t)(v >> 10);
+    p += (int32_t)(((int64_t)((bit << 22) - bit - p) * rate[n]) >> 16);
+    *c = ((uint32_t)p << 10 | (n + (n < limit))) ^ 1u << 31;
+}
+static inline int jp_one(JpModel *m, uint32_t *c, int bit) {
+    uint32_t p = (*c ^ 1u << 31) >> 16;
+    bit = jp_code1(m, p < 64 ? 64 : p > 65472 ? 65472 : p, bit);
+    jp_learn(c, bit, m->rate, 250);
+    return bit;
+}
+static inline int jp_mix(JpModel *m, int node, int32_t *w, int bit) {
+    int32_t in[JP_IN];
+    int64_t s = 0;
+    for (int k = 0; k < JP_CTX; k++) in[k] = m->stretch[(m->at[k][node] ^ 1u << 31) >> 20];
+    in[JP_CTX] = 256;
+    for (int k = 0; k < JP_IN; k++) s += (int64_t)in[k] * w[k];
+    s >>= 16;
+    int p = jp_sq(m, s > 2047 ? 2047 : s < -2047 ? -2047 : (int)s);
+    bit = jp_code1(m, (uint32_t)(p < 1 ? 1 : p) * 16, bit);
+    int e = ((bit << 12) - p) * 12;
+    for (int k = 0; k < JP_IN; k++) w[k] += (in[k] * e + 8192) >> 14;
+    for (int k = 0; k < JP_CTX; k++) jp_learn(&m->at[k][node], bit, m->rate, 250);
+    return bit;
+}
+/* counter group k for what is known (a: below 2^28); room: 16 or 64 questions */
+static inline void jp_ctx(JpModel *m, int k, uint32_t a, uint32_t room) {
+    a = (a + 1) * 0x9E3779B1u; a ^= a >> 15; a *= 0x85EBCA77u; a ^= a >> 13;
+    m->at[k] = m->t + (size_t)k * JP_SLOTS + (a & (JP_SLOTS - room));
+    V9_PREFETCH(m->at[k]);
+}
+static inline uint32_t jp_level(int64_t v) {                          /* 0 .. 15: 0 to 4 as they are, then two steps for every power of two */
+    if (v < 0) v = -v;
+    if (v < 5) return (uint32_t)v;
+    if (v > 127) return 15;
+    int n = jp_bits((uint32_t)v);
+    return (uint32_t)(2 * n - 1) + ((uint32_t)v >> (n - 2) & 1);
+}
+static inline uint32_t jp_sgn(int64_t v) { return v < 0 ? 1 : v > 0 ? 2 : 0; }
+/* a number: how many bits it has (asked one by one), its sign, the bits below the first */
+static inline int jp_number(JpModel *m, int cls, int pos, int most, int val) {
+    int a = val < 0 ? -val : val, n = m->enc ? jp_bits((uint32_t)a) : 0, k = 0;
+    while (k < most && jp_mix(m, k, m->w1[cls][pos][k], k < n)) k++;
+    if (!k) return 0;
+    int neg = jp_mix(m, JP_SIGN, m->w1[cls][pos][JP_SIGN], val < 0), got = 1;
+    for (int b = k - 2; b >= 0; b--) got = got << 1 | jp_one(m, k - 2 - b < 3 ? &m->low[cls][pos][k][got & 7] : &m->flat[cls][pos][b], a >> b & 1);
+    return neg ? -got : got;
+}
+/* a count of `bits` bits, high bit first */
+static inline int jp_count(JpModel *m, int cls, int pos, int bits, int val) {
+    int x = 1;
+    for (int b = bits - 1; b >= 0; b--) x = x << 1 | jp_mix(m, x, m->w1[cls][pos][x], val >> b & 1);
+    return x - (1 << bits);
+}
+static inline int jp_abs(int v) { return v < 0 ? -v : v; }
+static const int32_t jp_cos[8] = {5793, 8035, 7568, 6811, 5793, 4551, 3135, 1598};      /* 8192 cos(k pi / 16), the first / sqrt 2 */
+/* coefficient b[0] of a line of 8 (step apart), so that the edge to the block with the line n is smooth: both sides of the edge have the same value */
+static inline int jp_smooth(const int16_t *b, const int16_t *n, const uint16_t *q, int step) {
+    int64_t s = (int64_t)jp_cos[0] * n[0] * q[0];
+    for (int u = 1; u < 8; u++) { int64_t c = (int64_t)jp_cos[u] * q[u * step]; s += (u & 1 ? -c : c) * n[u * step] - c * b[u * step]; }
+    int64_t d = (int64_t)jp_cos[0] * (q[0] ? q[0] : 1);
+    s = (s + (s < 0 ? -d / 2 : d / 2)) / d;
+    return s > 8191 ? 8191 : s < -8191 ? -8191 : (int)s;
+}
+static void jp_blocks(JpModel *m, Jpeg *j) {
+    uint8_t *cnt[JP_COMPS] = {0}; int16_t *off[JP_COMPS] = {0};       /* of every block: coefficients that are not 0 away from the edges; how wrong the guess of the mean was */
+    static const int16_t none[64];
+    for (int ci = 0; ci < j->nc && !m->bad; ci++) {
+        const JpComp *c = &j->c[ci], *o = ci == 2 ? &j->c[1] : NULL;  /* the second colour looks at the first */
+        int cls = ci == 1 || ci == 2;
+        if (o && (o->w != c->w || o->rows != c->rows)) o = NULL;
+        const uint16_t *q = j->q[c->tq];
+        uint64_t all = (uint64_t)c->w * c->rows;
+        cnt[ci] = (uint8_t *)calloc(all, 1); off[ci] = (int16_t *)calloc(all, 2);
+        if (!cnt[ci] || !off[ci]) { m->bad = 1; break; }
+        for (uint64_t at = 0; at < all && !m->bad; at++) {
+            uint64_t w = c->w; int x = at % w != 0, y = at >= w, r = y && at % w + 1 < w;
+            int16_t *b = c->co + 64 * at, *e = off[ci] + at; uint8_t *z = cnt[ci] + at;
+            const int16_t *A = y ? b - 64 * w : none, *L = x ? b - 64 : none, *D = x && y ? A - 64 : none, *R = r ? A + 64 : none, *O = o ? o->co + 64 * at : none;
+            int na = y ? *(z - w) : x ? z[-1] : 0, nl = x ? z[-1] : na, around = (na + nl + 1) / 2, no = o ? cnt[1][at] + 1 : 0, n = 0;
+            int16_t t[64] = {0};                                     /* writing: the block; b fills up as it does when reading, so both know the same */
+            if (m->enc) { memcpy(t, b, sizeof t); memset(b, 0, sizeof t); for (int p = 9; p < 64; p++) n += (p & 7) && t[p]; }
+            uint32_t id = (uint32_t)(cls << 7 | 1 << 6);
+            int nd = x && y ? *(z - w - 1) : around, nr = r ? *(z - w + 1) : around;
+            jp_ctx(m, 0, id | (uint32_t)around << 8, 64);
+            jp_ctx(m, 1, id | jp_level(na) << 8 | jp_level(nl) << 12 | 1u << 24, 64);
+            jp_ctx(m, 2, id | (uint32_t)((na + nl + nd + nr + 2) / 4) << 8 | (uint32_t)(o ? jp_level(no) : 0) << 16 | 2u << 24, 64);
+            jp_ctx(m, 3, id | (uint32_t)no << 8 | jp_level(around) << 16 | 3u << 24, 64);
+            jp_ctx(m, 4, id | (uint32_t)nl << 8 | 4u << 24, 64);
+            jp_ctx(m, 5, id | (uint32_t)na << 8 | 5u << 24, 64);
+            n = jp_count(m, cls, 64, 6, n);
+            if (n > 49) { m->bad = 1; break; }
+            *z = (uint8_t)n;
+            int left = n; uint32_t full = jp_level(n);
+            for (int k = 1; k < 64 && left; k++) {
+                int p = jp_zig[k];
+                if (p < 8 || !(p & 7)) continue;
+                int a = jp_abs(A[p]), l = jp_abs(L[p]), near = (13 * (a + l) + 6 * (jp_abs(D[p]) + jp_abs(R[p])) + 8) / 16;
+                int up = p > 15 ? jp_abs(b[p - 8]) : 0, side = (p & 7) > 1 ? jp_abs(b[p - 1]) : 0, corner = p > 15 && (p & 7) > 1 ? jp_abs(b[p - 9]) : 0;
+                int in = 2 * (up + side) + corner, more = (p > 23 ? jp_abs(b[p - 16]) : 0) + ((p & 7) > 2 ? jp_abs(b[p - 2]) : 0) + (p > 15 && (p & 7) < 7 ? jp_abs(b[p - 7]) : 0) + (p < 56 && (p & 7) > 1 ? jp_abs(b[p + 7]) : 0);
+                int beyond = (p < 56 ? jp_abs(A[p + 8]) + jp_abs(L[p + 8]) : 0) + ((p & 7) < 7 ? jp_abs(A[p + 1]) + jp_abs(L[p + 1]) : 0) + jp_abs(A[p - 8]) + jp_abs(L[p - 8]) + jp_abs(A[p - 1]) + jp_abs(L[p - 1]);
+                uint32_t i = (uint32_t)(cls << 6 | p), ln = jp_level(left);
+                jp_ctx(m, 0, i | jp_level(near) << 8 | ln << 12, 16);
+                jp_ctx(m, 1, i | jp_level(in) << 8 | ln << 12 | jp_level(more) << 16 | 1u << 24, 16);
+                jp_ctx(m, 2, i | jp_level(a) << 8 | jp_level(l) << 12 | jp_level(jp_abs(D[p]) + jp_abs(R[p])) << 16 | 2u << 24, 16);
+                jp_ctx(m, 3, i | (uint32_t)left << 8 | full << 16 | 3u << 24, 16);
+                jp_ctx(m, 4, i | (o ? jp_level(O[p]) : jp_level(beyond)) << 8 | jp_level(near + in) << 12 | jp_sgn(O[p]) << 16 | 4u << 24, 16);
+                jp_ctx(m, 5, i | jp_level(beyond + in + more + near) << 8 | jp_level(around) << 12 | ln << 16 | 5u << 24, 16);
+                b[p] = (int16_t)jp_number(m, cls, p, 11, t[p]);
+                left -= b[p] != 0;
+            }
+            if (left) { m->bad = 1; break; }
+            for (int way = 0; way < 2; way++) {                       /* the first row, then the first column */
+                int step = way ? 8 : 1, other = way ? 1 : 8, ne = 0, ea = 0, el = 0, eo = 0;
+                const int16_t *N = way ? L : A; int have = way ? x : y;
+                for (int k = step; k < 8 * step; k += step) { ne += t[k] != 0; ea += A[k] != 0; el += L[k] != 0; eo += O[k] != 0; }
+                id = (uint32_t)(cls << 7 | 1 << 6 | 1 << 5 | way);
+                jp_ctx(m, 0, id | (uint32_t)(ea << 3 | el) << 8, 16);
+                jp_ctx(m, 1, id | (uint32_t)n << 8 | 1u << 24, 16);
+                jp_ctx(m, 2, id | (uint32_t)(ea + el) << 8 | full << 12 | 2u << 24, 16);
+                jp_ctx(m, 3, id | (uint32_t)eo << 8 | full << 12 | 3u << 24, 16);
+                int got = 0; if (way) for (int k = 1; k < 8; k++) got += b[k] != 0;
+                jp_ctx(m, 4, id | (uint32_t)got << 8 | full << 12 | 4u << 24, 16);
+                jp_ctx(m, 5, id | (uint32_t)got << 8 | (uint32_t)(way ? el : ea) << 12 | jp_level(n) << 16 | 5u << 24, 16);
+                ne = jp_count(m, cls, 65, 3, ne);
+                left = ne;
+                for (int k = 1; k < 8 && left; k++) {
+                    int p = k * step, g = have ? jp_smooth(b + p, N + p, q + p, other) : 0;
+                    int near = (13 * (jp_abs(A[p]) + jp_abs(L[p])) + 6 * (jp_abs(D[p]) + jp_abs(R[p])) + 8) / 16, before = k > 1 ? jp_abs(b[p - step]) : 0, in = jp_abs(b[p + other]) + before, fine = jp_abs(g) > 40 ? 40 + (int)jp_level(g) : jp_abs(g);
+                    uint32_t i = (uint32_t)(cls << 6 | p), s = jp_sgn(g), l = (uint32_t)left;
+                    jp_ctx(m, 0, i | jp_level(g) << 8 | l << 12 | s << 16, 16);
+                    jp_ctx(m, 1, i | jp_level(near) << 8 | l << 12 | 1u << 24, 16);
+                    jp_ctx(m, 2, i | jp_level(g) << 8 | jp_level(in) << 12 | s << 16 | 2u << 24, 16);
+                    jp_ctx(m, 3, i | l << 8 | full << 12 | jp_level(jp_abs(A[p]) + jp_abs(L[p])) << 16 | 3u << 24, 16);
+                    jp_ctx(m, 4, i | jp_level(o ? O[p] : near + in) << 8 | jp_level(g) << 12 | jp_sgn(O[p]) << 16 | s << 18 | 4u << 24, 16);
+                    jp_ctx(m, 5, i | (uint32_t)fine << 8 | s << 14 | jp_level(near) << 16 | 5u << 24, 16);
+                    b[p] = (int16_t)jp_number(m, cls, p, 11, t[p]);
+                    left -= b[p] != 0;
+                }
+                if (left) { m->bad = 1; break; }
+            }
+            if (m->bad) break;
+            /* the mean, last */
+            int ga = y ? jp_smooth(b, A, q, 8) : 0, gl = x ? jp_smooth(b, L, q, 1) : ga, wide, g, wa = y ? *(e - w) : 0, wl = x ? e[-1] : 0, wo = o ? off[1][at] : 0;
+            if (!y) ga = gl;
+            g = (ga + gl) / 2; wide = jp_abs(ga - gl);
+            uint32_t i = (uint32_t)(cls << 6);
+            jp_ctx(m, 0, i | jp_level(wide) << 8 | full << 12, 16);
+            jp_ctx(m, 1, i | jp_level(wa) << 8 | jp_level(wl) << 12 | jp_sgn(wa) << 16 | jp_sgn(wl) << 18 | 1u << 24, 16);
+            jp_ctx(m, 2, i | jp_level(wide) << 8 | jp_level(jp_abs(wa) + jp_abs(wl)) << 12 | 2u << 24, 16);
+            jp_ctx(m, 3, i | jp_level(wo) << 8 | jp_sgn(wo) << 12 | jp_level(wide) << 16 | 3u << 24, 16);
+            jp_ctx(m, 4, i | (uint32_t)n << 8 | 4u << 24, 16);
+            jp_ctx(m, 5, i | jp_level(jp_abs(b[1]) + jp_abs(b[8])) << 8 | jp_level(wide) << 12 | jp_sgn(ga - gl) << 16 | 5u << 24, 16);
+            int d = jp_number(m, cls, 0, 15, t[0] - g);
+            if (d > 16382 || d < -16382) { m->bad = 1; break; }
+            b[0] = (int16_t)(g + d); *e = (int16_t)d;
+        }
+    }
+    for (int k = 0; k < JP_COMPS; k++) { free(cnt[k]); free(off[k]); }
+}
+
+/* ---- the stored form: 'J', bit 0: what fills the last byte of a scan; then sizes as varints: of the file, of the headers, of the packed headers; the packed headers
+ * (all of the file but the bits of its scans, zstd after jp_dict), the coded coefficients */
+enum { JP_DICT = 51 * 128 + 416 };
+static void jp_dict(uint8_t *d) {                                     /* the tables most files have */
+    static const uint8_t y[64] = {16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99};
+    static const uint8_t c[64] = {17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+    static const uint8_t codes[416] = {
+        0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 17, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250};
+    for (int k = 0; k < 51; k++) for (int z = 0; z < 128; z++) {      /* the tables of quality 50 .. 100 */
+        int v = ((z < 64 ? y[z] : c[z - 64]) * (200 - 2 * (50 + k)) + 50) / 100;
+        *d++ = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
+    }
+    memcpy(d, codes, sizeof codes);
+}
+static inline int jp_varint(const uint8_t **p, const uint8_t *end, uint64_t *v) {
+    *v = 0;
+    for (int s = 0; s < 35; s += 7) { if (*p == end) return -1; uint8_t x = *(*p)++; *v |= (uint64_t)(x & 127) << s; if (x < 128) return 0; }
+    return -1;
+}
+static int jp_planes(Jpeg *j) { for (int k = 0; k < j->nc; k++) if (!(j->c[k].co = (int16_t *)calloc((size_t)j->c[k].w * j->c[k].rows, 128))) return -1; return j->nc ? 0 : -1; }
+/* the frame and all tables of the headers: what the model needs. The tables are read again, in turn, for the scans */
+static Jpeg *jp_head(const uint8_t *h, uint64_t n) {
+    Jpeg *j = (Jpeg *)calloc(1, sizeof *j);
+    uint64_t at = 0, from, to; int m;
+    if (!j) return NULL;
+    while ((m = jp_marker(h, n, &at, &from, &to)) > 0 && m != 0xD9) if (jp_tables(j, m, h + from, to - from, 1)) { m = -1; break; }
+    if (m < 0 || jp_planes(j)) { jp_free(j); return NULL; }
+    return j;
+}
+/* the headers and the coefficients -> the file. 0: exactly n bytes */
+static int jp_write(Jpeg *j, const uint8_t *h, uint64_t hn, int pad, uint8_t *out, uint64_t n) {
+    uint64_t at = 0, from, to, done = 0; int m;
+    JpOut o = {out, out + n, 0, 0, 0};
+    j->every = 0; memset(j->dc, 0, sizeof j->dc); memset(j->ac, 0, sizeof j->ac);
+    while ((m = jp_marker(h, hn, &at, &from, &to)) > 0) {
+        if (m == 0xD9) at = hn;
+        if (at - done > (uint64_t)(o.end - o.p)) return -1;
+        memcpy(o.p, h + done, at - done); o.p += at - done; done = at;
+        if (m == 0xD9) break;
+        if (jp_tables(j, m, h + from, to - from, 0)) return -1;
+        JpScan s;
+        if (m == 0xDA && (jp_scan_head(j, h + from, to - from, &s) || jp_scan(j, &s, NULL, &o, &pad))) return -1;
+    }
+    return m >= 0 && o.p == o.end ? 0 : -1;
+}
+int w5_jpeg_size(const uint8_t *p, uint64_t n, uint64_t *size) { const uint8_t *at = p + 2; return n < 5 || p[0] != 'J' || p[1] > 1 || jp_varint(&at, p + n, size) || *size > 1u << 30 ? -1 : 0; }
+int w5_jpeg_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size) {
+    const uint8_t *at = p + 2, *end = p + n;
+    uint64_t want, hn, hz;
+    if (w5_jpeg_size(p, n, &want) || want != size || jp_varint(&at, end, &want) || jp_varint(&at, end, &hn) || jp_varint(&at, end, &hz) || hn > size || hz > (uint64_t)(end - at)) return -1;
+    uint8_t *h = (uint8_t *)malloc(hn + 1), *dict = (uint8_t *)malloc(JP_DICT);
+    ZSTD_DCtx *dc = ZSTD_createDCtx();
+    Jpeg *j = NULL; JpModel *m = NULL; int rc = -1;
+    if (!h || !dict || !dc) goto out;
+    jp_dict(dict);
+    if (ZSTD_decompress_usingDict(dc, h, hn, at, hz, dict, JP_DICT) != hn) goto out;
+    at += hz;
+    if (!(j = jp_head(h, hn)) || j->blocks > 4096 + 64 * size || !(m = jp_model())) goto out;
+    m->r = at; m->rend = end;
+    for (int k = 0; k < 4; k++) { m->x = m->x << 8 | (m->r < end ? *m->r : 0); m->r++; }
+    jp_blocks(m, j);
+    if (!m->bad && m->r == end) rc = jp_write(j, h, hn, p[1], out, size);
+out:
+    free(h); free(dict); ZSTD_freeDCtx(dc); jp_free(j); jp_model_free(m);
+    return rc;
+}
+/* a JPEG file -> its smaller form in *out (malloc); -1: not a JPEG of the kinds done here, damaged, or not smaller */
+int64_t w5_jpeg_pack(const uint8_t *src, uint64_t n, uint8_t **out) {
+    *out = NULL;
+    if (n < 128 || n > 1u << 30 || src[0] != 0xFF || src[1] != 0xD8) return -1;
+    uint8_t *h = (uint8_t *)malloc(n), *dict = (uint8_t *)malloc(JP_DICT), *z = (uint8_t *)malloc(n), *back = NULL;
+    Jpeg *j = (Jpeg *)calloc(1, sizeof *j); JpModel *m = NULL;
+    uint64_t at = 0, from, to, hn = 0, done = 0; int k, pad = -1; int64_t rc = -1;
+    if (!h || !dict || !z || !j) goto out;
+    while ((k = jp_marker(src, n, &at, &from, &to)) > 0) {
+        if (k == 0xD9) at = n;
+        memcpy(h + hn, src + done, at - done); hn += at - done; done = at;
+        if (k == 0xD9) break;
+        int had = j->nc;
+        if ((had && k >= 0xC0 && k <= 0xC2) || jp_tables(j, k, src + from, to - from, 1)) goto out;
+        if (!had && j->nc && (j->blocks > 4096 + 64 * n || jp_planes(j))) goto out;
+        if (k != 0xDA) continue;
+        JpScan s; JpIn b = {src + at, src + n, 0, 0, 0};
+        if (jp_scan_head(j, src + from, to - from, &s) || jp_scan(j, &s, &b, NULL, &pad)) goto out;
+        done = at = (uint64_t)(b.p - src);
+    }
+    if (k < 0 || !j->nc || !(m = jp_model())) goto out;
+    z[0] = 'J'; z[1] = (uint8_t)(pad != 0);
+    uint64_t o = 2, v[3] = {n, hn, 0};
+    jp_dict(dict);
+    uint64_t zc = ZSTD_compressBound(hn);
+    uint8_t *hz = (uint8_t *)malloc(zc);
+    if (!hz) goto out;
+    int64_t hs = v5_zstd(hz, zc, h, hn, 19, dict, JP_DICT);
+    if (hs < 0 || (uint64_t)hs + 32 > n) { free(hz); goto out; }
+    v[2] = (uint64_t)hs;
+    for (int q = 0; q < 3; q++) { uint64_t x = v[q]; for (; x > 127; x >>= 7) z[o++] = (uint8_t)(x | 128); z[o++] = (uint8_t)x; }
+    memcpy(z + o, hz, (size_t)hs); o += (uint64_t)hs; free(hz);
+    m->enc = 1; m->p = z + o; m->end = z + n - 4;
+    jp_blocks(m, j);
+    if (m->bad) goto out;
+    for (int q = 0; q < 4; q++) { *m->p++ = (uint8_t)(m->hi >> 24); m->hi <<= 8; }
+    o = (uint64_t)(m->p - z);
+    jp_model_free(m); m = NULL; jp_free(j); j = NULL;
+    if (!(back = (uint8_t *)malloc(n)) || w5_jpeg_unpack(z, o, back, n) || memcmp(back, src, n)) goto out;      /* the proof */
+    *out = z; z = NULL; rc = (int64_t)o;
+out:
+    free(h); free(dict); free(z); free(back); jp_free(j); jp_model_free(m);
+    return rc;
+}
+
 int v5o_range(const uint8_t *p, uint64_t len, unsigned back, uint8_t *out, uint64_t n) {
     if (len < 5 || p[0]) return -1;
     uint32_t tables = back ? 256 : 1, range = 0xFFFFFFFFu, code = (uint32_t)p[1] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 8 | p[4];
@@ -11311,7 +12082,9 @@ struct V5File {
     uint8_t *ra_buf; uint64_t ra_off, ra_len, ra_cap, ra_win, ra_last_end, ra_advised_end; uint32_t ra_seq, ra_ops;  /* auto-scaling streaming read-ahead */
     ZSTD_DCtx *dctx;
     W5IO io; int has_io;
+    struct V5File **kin; uint32_t nkin;                    /* more handles on the same bytes, one per thread, for large reads */
 };
+static _Thread_local int v5_alone;                          /* this thread is one of many already: it starts no others */
 
 static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
     if (off > f->len || n > f->len - off) return -1;
@@ -11336,6 +12109,8 @@ static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
 
 void v5_close(V5File *f) {
     if (!f) return;
+    for (uint32_t k = 0; k < f->nkin; k++) v5_close(f->kin[k]);
+    free(f->kin);
     if (f->fd >= 0) v9_close_fd(f->fd);
     if (f->has_io && f->io.close) f->io.close(f->io.ctx);
     if (f->map) v9_munmap(f->map, (size_t)f->map_len);
@@ -11392,6 +12167,7 @@ static inline int check_program(V5File *f, const v5f_Part *p, const uint8_t *g, 
         case V5_HUFFMAN: if (x.b || x.arg) goto args; one = 1; seen_stage |= 0x08; level |= 2; break;
         case V5_RANGE: if (x.b || x.arg > 255) goto args; one = 1; seen_stage |= 0x10; level |= 2; break;
         case V5_LZMA: if (x.b || !v5_lzma_arg_ok(x.arg)) goto args; one = 1; seen_stage |= 0x30; level |= 2; break;
+        case V5_TEXT: if (x.b || x.arg < 12 || x.arg > 21) goto args; one = 1; seen_stage |= 0x10; level |= 2; break;
         case V5_ATOMS: if (!set[x.b]) goto args; one = 1; mdl = V5M_ATOMS; seen_stage |= 0x04; level |= 2; break;
         case V5_PATCH: if (!width_ok(x.arg & 255) || !width_ok(x.arg >> 8 & 255) || (x.arg >> 8 & 255) > (x.arg & 255) || !(x.arg >> 16) || !set[x.b]) goto args; one = 1; seen_stage |= 0x40; level |= 1; break;
         case V5_WAVE: if (x.b) goto args; one = 1; mdl = V5M_WAVE; level |= 2; break;
@@ -11927,6 +12703,12 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             ROOM(v5f_r32(a->p));
             if (v5o_lzma(a->p + 4, a->n - 4, x.arg, o->own, size)) FAIL("bad LZMA stream");
             break;
+        case V5_TEXT:
+            PLAIN(a);
+            if (a->n < 8) FAIL("bad text stream");
+            ROOM(v5f_r32(a->p));
+            if (v5o_text(a->p + 4, a->n - 4, x.arg, o->own, size)) FAIL("bad text stream");
+            break;
         case V5_ATOMS: {
             v5f_Model *m = model(f, x.arg, err, errlen);
             if (!m) goto bad;
@@ -12250,6 +13032,39 @@ static inline int load_chunk(V5File *f, uint32_t col, uint64_t row, uint8_t *to,
     return 0;
 }
 
+static V5File *v5_borrow(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen);
+#define PAR_PIECE (1ull << 20)                              /* bytes a thread should have to do */
+typedef struct { V5File *f; uint32_t col; uint64_t start, count; uint8_t *out; uint64_t len; int rc; char err[200]; } ParRead;
+static void par_read_job(uint64_t k, void *p) {
+    ParRead *j = (ParRead *)p + k;
+    int was = v5_alone;
+    v5_alone = 1;
+    j->rc = v5_read(j->f, j->col, &j->start, &j->count, 1, j->out, j->len, j->err, sizeof j->err);
+    v5_alone = was;
+}
+/* one long range of a column, in pieces on all threads. 1: not worth it or not possible here */
+static int par_read(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t w, uint8_t *out, char *err, size_t errlen) {
+    if (v5_alone || !f->mem || f->has_io || count < 2 * PAR_PIECE / w) return 1;
+    long cpus = v9_ncpus();
+    uint64_t t = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, most = count / (PAR_PIECE / w);
+    if (t > most) t = most;
+    if (t < 2) return 1;
+    if (f->nkin < t - 1) {
+        V5File **q = (V5File **)realloc(f->kin, (size_t)(t - 1) * sizeof *q);
+        if (!q) return 1;
+        f->kin = q;
+        while (f->nkin < t - 1) { char e[8]; V5File *g = v5_borrow(f->mem, f->len, f->profile | V5_KNOWS, e, sizeof e); if (!g) return 1; f->kin[f->nkin++] = g; }
+    }
+    ParRead j[8]; memset(j, 0, sizeof j);
+    for (uint64_t k = 0; k < t; k++) {
+        uint64_t a = count / t * k, b = k + 1 == t ? count : count / t * (k + 1);
+        j[k].f = k ? f->kin[k - 1] : f; j[k].col = col; j[k].start = start + a; j[k].count = b - a; j[k].out = out + a * w; j[k].len = (b - a) * w;
+    }
+    w5_map((int)t, t, par_read_job, j);
+    for (uint64_t k = 0; k < t; k++) { if (k) { f->reads += j[k].f->reads; f->read_bytes += j[k].f->read_bytes; j[k].f->reads = j[k].f->read_bytes = 0; } }
+    for (uint64_t k = 0; k < t; k++) if (j[k].rc) return fail(err, errlen, "%s", j[k].err);
+    return 0;
+}
 int v5_read(V5File *f, uint32_t col, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len, char *err, size_t errlen) {
     if (col >= f->nc) RFAIL("no such column");
     v5f_Col *c = &f->cols[col];
@@ -12260,6 +13075,9 @@ int v5_read(V5File *f, uint32_t col, const uint64_t *start, const uint64_t *coun
         if (r > rows || m > rows - r) RFAIL("rows out of range");
         if (m > out_len / w) RFAIL("the output is too small");
         out_len -= m * w;
+        int par = par_read(f, col, r, m, w, out, err, errlen);
+        if (par < 0) return -1;
+        if (!par) { out += m * w; continue; }
         while (m) {
             uint64_t direct = 0;
             if (load_chunk(f, col, r, out, m, &direct, err, errlen)) return -1;
@@ -12707,7 +13525,7 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
  *   5      flags = 0
  *   6..7   k_max (u16)
  *   8..9   m_per_stripe (u16)
- *  10..11  reserved (u16)
+ *  10..11  the percentage asked for (u16; 0 in older files)
  *  12..15  shard_size (u32)
  *  16..23  data_end (u64)
  *  24..27  n_stripes (u32)
@@ -12719,6 +13537,24 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
  */
 #define FEC5_HDR 176
 
+/* the redundancy a file was given, 0: none */
+uint8_t w5_fec_pct(const char *path) {
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return 0;
+    V9Stat sb;
+    uint8_t f[FEC5_FOOTER], hd[16];
+    uint64_t fs, de, fl;
+    uint32_t pct = 0;
+    if (!v9_fstat(fd, &sb) && (uint64_t)sb.st_size >= FEC5_FOOTER && !fec_read_all(fd, f, FEC5_FOOTER, (uint64_t)sb.st_size - FEC5_FOOTER) && fec_parse_footer(f, (uint64_t)sb.st_size, &fs, &de, &fl) && !fec_read_all(fd, hd, 16, fs) && !memcmp(hd, "FEC5", 4)) {
+        uint32_t k = fec_r16(hd + 6), m = fec_r16(hd + 8);
+        pct = fec_r16(hd + 10);                                      /* files from before it was written down: worked out from the shards */
+        if (!pct && k) pct = m * 100 / k;
+        if (pct < 1) pct = 1;
+        if (pct > 50) pct = 50;
+    }
+    v9_close_fd(fd);
+    return (uint8_t)pct;
+}
 int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     if (!path || fec_pct == 0 || fec_pct > 50) { if (err && errlen) snprintf(err, errlen, "fec_pct must be 1..50"); return -1; }
     fec_gf_init();
@@ -12736,7 +13572,7 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     uint32_t k_max, shard_size;
     if (data_end >= 1048576ull) { k_max = 64; shard_size = 65536; }
     else {
-        k_max = data_end < 4096 ? 8 : 16;
+        k_max = data_end < 2048 ? 8 : data_end >= 16384 ? 64 : (uint32_t)(data_end / 256);      /* many small shards: scattered damage hits few of them */
         shard_size = (uint32_t)(((data_end + k_max - 1) / k_max + 7) & ~7ull);
         if (shard_size < 64) shard_size = 64;
     }
@@ -12757,6 +13593,7 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     hdr[4] = 1; hdr[5] = 0;
     fec_w16(hdr + 6, (uint16_t)k_max);
     fec_w16(hdr + 8, (uint16_t)m_per);
+    fec_w16(hdr + 10, fec_pct);
     fec_w32(hdr + 12, shard_size);
     fec_w64(hdr + 16, data_end);
     fec_w32(hdr + 24, n_stripes);
@@ -12882,10 +13719,11 @@ int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     return rc ? -1 : 0;
 }
 
+/* fix 0: counts bad shards; 1: repairs; 2: says whether a repair would work, without writing */
 static inline int fec_process(const char *path, int fix, uint32_t *out_count, char *err, size_t errlen) {
     if (out_count) *out_count = 0;
     fec_gf_init();
-    int fd = open(path, fix ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
+    int fd = v9_open(path, (fix == 1 ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) { if (err && errlen) snprintf(err, errlen, "%s: %s", path, strerror(errno)); return -1; }
     V9Stat sb;
     if (v9_fstat(fd, &sb) || !V9_ISREG(sb.st_mode)) { v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "not a regular file"); return -1; }
@@ -12973,10 +13811,12 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
         if (!nbad_d) continue;
         if (!fix) continue;
         if (ngood < k) {
+            if (out_count) *out_count = bad_total;
             free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "unrecoverable: too many corrupted shards in stripe %u", s);
             return -1;
         }
+        if (fix == 2) continue;                                      /* enough good shards: this stripe can be repaired */
         /* Build K x K decoding matrix from surviving shards */
         for (uint32_t r = 0; r < k; r++) {
             uint32_t idx = pick_idx[r];
@@ -13018,14 +13858,14 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
     if (fix && fixed_total) v9_fsync(fd);
     free(d_buf); free(rec_buf); free(mat); free(inv); free(fec);
     v9_close_fd(fd);
-    if (out_count) *out_count = fix ? fixed_total : bad_total;
+    if (out_count) *out_count = fix == 1 ? fixed_total : bad_total;
     return 0;
 }
 int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen) {
     return fec_process(path, 0, bad_shards, err, errlen);
 }
 int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen) {
-    return fec_process(path, fix, repaired_shards, err, errlen);
+    return fec_process(path, fix ? 1 : 2, repaired_shards, err, errlen);
 }
 
 V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
@@ -13044,6 +13884,12 @@ V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char 
         if (f->len <= SIZE_MAX - skip && (f->map = v9_mmap_ro(f->fd, off - skip, (size_t)(f->len + skip)))) { f->map_len = f->len + skip; f->mem = (const uint8_t *)f->map + skip; }
     }
 #endif
+    return open_common(f, profile, err, errlen);
+}
+static V5File *v5_borrow(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen) {      /* the bytes stay the caller's */
+    V5File *f = (V5File *)calloc(1, sizeof *f);
+    if (!f) { fail(err, errlen, "out of memory"); return NULL; }
+    f->mem = buf; f->len = len; f->fd = -1;
     return open_common(f, profile, err, errlen);
 }
 V5File *v5_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen) {
@@ -13144,12 +13990,12 @@ int v5_integrity(const V5File *f, W5Integrity *out) {
 int v5_verify(V5File *f, char *err, size_t errlen) {
     uint8_t dg[32], *b = NULL;
     if (!SUMS_OFF) {
-        Sha ds; sha_init(&ds);
+        Sha ds; sha_init_big(&ds);
         uint64_t pos = f->dstart, end = f->len - FOOT;
         uint8_t buf[65536];
         while (pos < end) {
             uint64_t step = end - pos > sizeof buf ? sizeof buf : end - pos;
-            if (src_read(f, pos, step, buf)) FAIL("cannot read the file");
+            if (src_read(f, pos, step, buf)) { sha_final(&ds, dg); FAIL("cannot read the file"); }
             sha_update(&ds, buf, step);
             pos += step;
         }
@@ -13738,7 +14584,10 @@ void w5buf_free(W5Buf *b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
 typedef struct { void (*f)(uint64_t, void *); void *ctx; uint64_t n; uint64_t next; } Job;
 static inline void *worker(void *p) {
     Job *j = (Job *)p;
+    int was = v5_alone;
+    v5_alone = 1;
     for (uint64_t i; (i = v9_atomic_fetch_add_u64(&j->next, 1)) < j->n;) j->f(i, j->ctx);
+    v5_alone = was;
     return NULL;
 }
 void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
@@ -13831,7 +14680,7 @@ void w5_blake2b(uint8_t *out, size_t outlen, const uint8_t *key, size_t keylen, 
 const double W5_NS[256] = {[V5_ZSTD] = 1.0, [V5_ANS] = 5.5, [V5_MARKOV] = 6.5, [V5_PLANES] = .4, [V5_DELTA] = .5, [V5_ADD] = .1, [V5_DICT] = .3, [V5_BITS] = .25,
                            [V5_RUNS] = .4, [V5_PREDICT] = 1.0, [V5_SCALE] = .3, [V5_GSRVQ] = 10.0, [V5_HUFFMAN] = 1.3, [V5_RANGE] = 31.0, [V5_COPY] = .5,
                            [V5_SPARSE] = .3, [V5_PATCH] = .15, [V5_PATCHIN] = .2, [V5_JOIN] = .1, [V5_MOTION] = .5, [V5_TOKENS] = 1.0, [V5_ATOMS] = 2.0,
-                           [V5_WAVE] = 8.0, [V5_SIZES] = 14.0, [V5_FILTER] = 5.5, [V5_GREEN] = .4, [V5_TIMES] = .2, [V5_LZMA] = 8.0};
+                           [V5_WAVE] = 8.0, [V5_SIZES] = 14.0, [V5_FILTER] = 5.5, [V5_GREEN] = .4, [V5_TIMES] = .2, [V5_LZMA] = 8.0, [V5_TEXT] = 2000.0};
 
 static inline double mono_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 int w5_late(const W5Opt *o) { return o->deadline > 0 && mono_now() >= o->deadline; }
@@ -13841,7 +14690,8 @@ void w5_options(W5Opt *o, int level, double read_speed, int optimize, uint64_t c
     o->exact = optimize == 2;
     o->optimize = optimize ? 1 : 0;
     o->level = level;
-    o->ns_byte = o->optimize ? 1e6 : 1000.0 / read_speed;
+    o->read_ns = 1000.0 / read_speed;
+    o->ns_byte = o->optimize ? 1e6 : o->read_ns;
     o->cut = chunk_bytes != 0;
     o->chunk_bytes = chunk_bytes ? chunk_bytes : (o->optimize ? 1u << 20 : 1u << 18);
     if (threads <= 0) { long n = v9_ncpus(); if (n < 1) n = 1; threads = n < 8 ? (int)n : 8; }
@@ -15780,7 +16630,7 @@ static inline void put_ins(W5Asm *s, W5Ins i) {
 static inline uint32_t stage_of(int code) {
     switch (code) {
     case V5_SIZES: return 0x10; case V5_SYMBOLS: return 0x80; case V5_ZSTD: return 0x20; case V5_COPY: return 0x20; case V5_HUFFMAN: return 0x08;
-    case V5_ANS: return 0x80; case V5_MARKOV: return 0x10; case V5_RANGE: return 0x10; case V5_LZMA: return 0x30; case V5_GSRVQ: return 0x02; case V5_ATOMS: return 0x04; case V5_PATCH: return 0x40;
+    case V5_ANS: return 0x80; case V5_MARKOV: return 0x10; case V5_RANGE: return 0x10; case V5_LZMA: return 0x30; case V5_TEXT: return 0x10; case V5_GSRVQ: return 0x02; case V5_ATOMS: return 0x04; case V5_PATCH: return 0x40;
     default: return 0;
     }
 }
@@ -15826,10 +16676,18 @@ uint32_t w5leaf(W5Asm *s, W5A x, int full, int step, int at) {
     int64_t k = v5_pack(z, cap, x.p + at, n, step, o->level, o->ns_byte, W5_NS, (full ? 0 : 1) | (o->level >= 2 ? 2 : 0) | (o->optimize && o->level > 6 && !w5_late(o) ? 4 : 0), &code);      /* LZMA: where chunks are written at the real level */
     if (k < 0) { free(z); k = 0; code = V5_LOAD; }                 /* no memory for a coder: as it is */
     if (code == V5_CONST) { uint8_t c = z[0]; free(z); return w5op(s, V5_CONST, 0, 0, c, 0); }
+    /* the slow text model, only where the asked read speed pays for it: bytes to fetch + time to decode, by read_speed also when size is optimized */
+    if ((code == V5_ZSTD || code == V5_LZMA) && step == 1 && n >= 4096 && n <= 1u << 23 && .3 * (double)k * o->read_ns > (W5_NS[V5_TEXT] - W5_NS[code]) * (double)n && !w5_late(o)) {
+        uint8_t *t = (uint8_t *)w5_alloc((size_t)k + 16);
+        uint32_t arg;
+        int64_t m = v5_text_pack(t, (size_t)k + 8, x.p + at, n, &arg);
+        if (m > 0 && (double)m * o->read_ns + W5_NS[V5_TEXT] * (double)n < (double)k * o->read_ns + W5_NS[code] * (double)n) { free(z); z = t; k = m; code = V5_TEXT; }
+        else free(t);
+    }
     z = (uint8_t *)w5_realloc(z, (size_t)k);
     if (code == V5_LOAD) return w5load_own(s, z, (uint64_t)k);
     uint32_t r = w5load_own(s, z, (uint64_t)k);
-    return w5op(s, code, r, 0, code == V5_LZMA ? v5_lzma_arg((size_t)n) : 0, (double)n);
+    return w5op(s, code, r, 0, code == V5_LZMA ? v5_lzma_arg((size_t)n) : code == V5_TEXT ? v5_text_arg((size_t)n) : 0, (double)n);
 }
 
 uint32_t w5beside(W5Asm *s, const uint32_t *regs, uint32_t n) {
@@ -15914,7 +16772,17 @@ void w5_plans_free(W5PlanTab *t) {
 
 typedef __int128 i128;
 static inline i128 val(W5A x, uint64_t k) { return x.k == 'u' ? (i128)w5a_u(x, k) : (i128)w5a_i(x, k); }
+/* a loop over all values with their width known to the compiler: T is the unsigned type, S the signed one */
+#define W5_BY_WIDTH(w, LOOP) switch (w) { case 1: LOOP(uint8_t, int8_t) break; case 2: LOOP(uint16_t, int16_t) break; case 4: LOOP(uint32_t, int32_t) break; default: LOOP(uint64_t, int64_t) }
 static inline void range_of(W5A x, i128 *lo, i128 *hi) {
+    if (x.n && (x.k == 'i' || x.k == 'u')) {
+#define LOOP(T, S) { T v; memcpy(&v, x.p, sizeof v); \
+        if (x.k == 'i') { S a = (S)v, b = a; for (uint64_t k = 0; k < x.n; k++) { S s; memcpy(&s, x.p + k * sizeof s, sizeof s); if (s < a) a = s; if (s > b) b = s; } *lo = a; *hi = b; } \
+        else { T a = v, b = v; for (uint64_t k = 0; k < x.n; k++) { T s; memcpy(&s, x.p + k * sizeof s, sizeof s); if (s < a) a = s; if (s > b) b = s; } *lo = a; *hi = b; } }
+        W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+        return;
+    }
     *lo = *hi = 0;
     for (uint64_t k = 0; k < x.n; k++) { i128 v = val(x, k); if (!k || v < *lo) *lo = v; if (!k || v > *hi) *hi = v; }
 }
@@ -15926,12 +16794,28 @@ static inline int64_t prod(const uint32_t *s, uint32_t a, uint32_t b) { int64_t 
 static inline W5A minus(W5A x, i128 lo) {
     W5A y = w5a_new(x.n, x.w, 'u');
     uint64_t m = plan_mask_of(lo, x.w);
-    for (uint64_t k = 0; k < x.n; k++) w5a_set(y, k, w5a_u(x, k) - m);
+#define LOOP(T, S) for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); v = (T)(v - (T)m); memcpy(y.p + k * sizeof v, &v, sizeof v); }
+    W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
     return y;
 }
 static inline W5A as_u(W5A x) { W5A y = x; y.own = NULL; y.k = 'u'; return y; }
-static inline W5A narrowed(W5A x, int w) { W5A y = w5a_new(x.n, w, 'u'); for (uint64_t k = 0; k < x.n; k++) w5a_set(y, k, w5a_u(x, k)); return y; }
-static inline uint64_t umax(W5A x) { uint64_t m = 0; for (uint64_t k = 0; k < x.n; k++) { uint64_t v = w5a_u(x, k); if (v > m) m = v; } return m; }
+static inline W5A narrowed(W5A x, int w) {
+    W5A y = w5a_new(x.n, w, 'u');
+#define TO(T, U) for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); U u = (U)v; memcpy(y.p + k * sizeof u, &u, sizeof u); }
+#define LOOP(T, S) switch (w) { case 1: TO(T, uint8_t) break; case 2: TO(T, uint16_t) break; case 4: TO(T, uint32_t) break; default: TO(T, uint64_t) }
+    W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+#undef TO
+    return y;
+}
+static inline uint64_t umax(W5A x) {
+    uint64_t m = 0;
+#define LOOP(T, S) { T a = 0; for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); if (v > a) a = v; } m = a; }
+    W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+    return m;
+}
 static inline W5A take(W5A x, const uint64_t *at, uint64_t n) {
     W5A y = w5a_new(n, x.w, x.k);
     for (uint64_t k = 0; k < n; k++) memcpy(y.p + k * x.w, x.p + at[k] * x.w, x.w);
@@ -16007,21 +16891,21 @@ static inline int s_delta(W5Env *e, W5A x, int full, W5Step *o, int zig) {
     int w = x.w;
     uint64_t n = x.n;
     if (n < 3) return 0;
-    if (!zig)
-        for (uint64_t k = 1; k < n; k++) if (val(x, k) < val(x, k - 1)) return 0;
+    if (!zig) {
+        if (x.k == 'i' || x.k == 'u') {
+#define UP(T) for (uint64_t k = 1; k < n; k++) { T a, b; memcpy(&a, x.p + (k - 1) * sizeof a, sizeof a); memcpy(&b, x.p + k * sizeof b, sizeof b); if (b < a) return 0; }
+#define LOOP(T, S) { if (x.k == 'i') { UP(S) } else { UP(T) } }
+            W5_BY_WIDTH(w, LOOP)
+#undef LOOP
+#undef UP
+        } else for (uint64_t k = 1; k < n; k++) if (val(x, k) < val(x, k - 1)) return 0;
+    }
     W5A d = w5a_new(n - 1, w, 'u');
     uint64_t top = 0;
-    for (uint64_t k = 1; k < n; k++) {
-        uint64_t v = w5a_u(x, k) - w5a_u(x, k - 1);
-        if (w < 8) v &= (1ull << 8 * w) - 1;
-        if (zig) {
-            int64_t s = w == 1 ? (int8_t)v : w == 2 ? (int16_t)v : w == 4 ? (int32_t)v : (int64_t)v;
-            v = ((uint64_t)s << 1) ^ (uint64_t)(s >> (8 * w - 1));
-            if (w < 8) v &= (1ull << 8 * w) - 1;
-        }
-        w5a_set(d, k - 1, v);
-        if (v > top) top = v;
-    }
+#define LOOP(T, S) { T most = 0, a, b; memcpy(&a, x.p, sizeof a); \
+        for (uint64_t k = 1; k < n; k++) { memcpy(&b, x.p + k * sizeof b, sizeof b); T v = (T)(b - a); a = b; if (zig) v = (T)((T)(v << 1) ^ (T)((S)v >> (8 * sizeof v - 1))); memcpy(d.p + (k - 1) * sizeof v, &v, sizeof v); if (v > most) most = v; } top = most; }
+    W5_BY_WIDTH(w, LOOP)
+#undef LOOP
     int dw = w5_digits(top, 8);
     if (dw >= w && w > 1) { w5a_free(&d); return 0; }
     sub_add(o, dw == w ? d : narrowed(d, dw), 1);
@@ -16418,11 +17302,13 @@ static inline uint32_t emit_bits(W5Asm *s, const W5Step *t, W5A x) {
     uint64_t nbits = (uint64_t)bits * x.n, len = 1 + (nbits + 7) / 8;
     uint8_t *b = (uint8_t *)w5_zalloc(len);
     b[0] = (uint8_t)((8 - nbits % 8) % 8);
-    uint64_t at = 0;
+    uint64_t have = 0, at = 1, low = bits < 64 ? (1ull << bits) - 1 : UINT64_MAX;
+    unsigned __int128 acc = 0;                                       /* the bits not written yet, the first one lowest */
     for (uint64_t k = 0; k < x.n; k++) {
-        uint64_t v = w5a_u(off, k);
-        for (int j = 0; j < bits; j++, at++) if (v >> j & 1) b[1 + at / 8] |= (uint8_t)(1u << (at % 8));
+        acc |= (unsigned __int128)(w5a_u(off, k) & low) << have; have += (uint64_t)bits;
+        if (have >= 64) { uint64_t u = (uint64_t)acc; memcpy(b + at, &u, 8); at += 8; acc >>= 64; have -= 64; }
     }
+    for (; at < len; at++, acc >>= 8) b[at] = (uint8_t)acc;
     uint32_t q = w5op(s, V5_BITS, w5load_own(s, b, len), bits, w, (double)w5a_bytes(x) * slow);
     if (t->v[1]) { uint64_t lo = (uint64_t)t->v[0]; uint32_t c = w5load(s, (const uint8_t *)&lo, w); return w5op(s, V5_ADD, q, c, w, (double)w5a_bytes(x)); }
     return q;
@@ -18542,6 +19428,28 @@ static inline Distinct distinct(const uint64_t *x, uint64_t n) {
         for (uint64_t v = 0; v <= top; v++) if (seen[v]) { num[v] = (uint32_t)d.nu; d.u[d.nu++] = v; }
         for (uint64_t k = 0; k < n; k++) d.inv[k] = num[x[k]];
         free(num); free(seen);
+        return d;
+    }
+    if (n >= 4096 && n < UINT32_MAX) {                               /* sorted by 11 bits at a time, row numbers along: no comparisons */
+        typedef struct { uint64_t v; uint32_t row; } Item;
+        uint64_t any = 0;
+        for (uint64_t k = 1; k < n; k++) any |= x[k] ^ x[0];
+        Item *a = (Item *)w5_alloc(n * sizeof *a), *b = (Item *)w5_alloc(n * sizeof *b);
+        for (uint64_t k = 0; k < n; k++) { a[k].v = x[k]; a[k].row = (uint32_t)k; }
+        for (int sh = 0; sh < 64; sh += 11) {
+            if (!(any >> sh & 2047)) continue;                       /* these bits are the same in all rows */
+            uint32_t at[2048] = {0}, sum = 0;
+            for (uint64_t k = 0; k < n; k++) at[a[k].v >> sh & 2047]++;
+            for (int q = 0; q < 2048; q++) { uint32_t c = at[q]; at[q] = sum; sum += c; }
+            for (uint64_t k = 0; k < n; k++) b[at[a[k].v >> sh & 2047]++] = a[k];
+            Item *t = a; a = b; b = t;
+        }
+        free(b);
+        uint64_t nu = 0;
+        for (uint64_t k = 0; k < n; k++) nu += !k || a[k].v != a[k - 1].v;
+        d.u = (uint64_t *)w5_alloc(nu * 8 + 8);
+        for (uint64_t k = 0; k < n; k++) { if (!k || a[k].v != a[k - 1].v) d.u[d.nu++] = a[k].v; d.inv[a[k].row] = (uint32_t)(d.nu - 1); }
+        free(a);
         return d;
     }
     uint64_t *s = (uint64_t *)w5_alloc(n * 8 + 8);
@@ -20892,7 +21800,18 @@ static inline void pair_job(uint64_t k, void *p) {
     q->n[k] = v5_zstd_prefix(q->z[k], cap, m->raw, m->len, 19, b->raw, b->len);
 }
 
+/* set: w5_write puts the file here instead of on disk (this thread only) */
+typedef struct { uint8_t *p; uint64_t n, cap; } W5Sink;
+static __thread W5Sink *w5_sink;
 static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
+    if (w5_sink) {
+        W5Sink *k = w5_sink;
+        if (at + n > k->cap) { k->cap = (at + n) * 2 + 4096; k->p = (uint8_t *)realloc(k->p, k->cap); if (!k->p) abort(); }
+        if (at > k->n) memset(k->p + k->n, 0, at - k->n);
+        if (n) memcpy(k->p + at, p, n);
+        if (at + n > k->n) k->n = at + n;
+        return 0;
+    }
     while (n) {
         int64_t k = v9_pwrite(fd, p, n > (1u << 30) ? (1u << 30) : n, at);
         if (k < 0) { if (errno == EINTR) continue; return -1; }
@@ -20990,12 +21909,12 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     uint8_t rnd[8];
     if (v9_random_bytes(rnd, 8) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
     snprintf(tmp, sizeof tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-    int fd = v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
-    if (fd < 0) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); return -1; }
+    int fd = w5_sink ? -1 : v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+    if (fd < 0 && !w5_sink) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); return -1; }
     int bad = 0;
     uint64_t start = hlen + FOOT + meta.n, at = start;
     bad |= put_all(fd, hlen + FOOT, meta.p, meta.n);
-    Sha data_sha; sha_init(&data_sha);
+    Sha data_sha; sha_init_big(&data_sha);
     W5Buf recs = {0}, area = {0};
     uint64_t *listat = (uint64_t *)w5_alloc((np + 1) * 8);
     W5Buf *keys = (W5Buf *)w5_zalloc((np + 1) * sizeof *keys);
@@ -21138,11 +22057,14 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     num(&hd, total, 8); num(&hd, hlen, 8);
     w5buf_put(&hd, body.p, body.n);
     bad |= put_all(fd, 0, hd.p, hd.n);
-    if (!bad && v9_fsync(fd)) bad = 1;
-    int saved = errno;
-    if (v9_close_fd(fd)) bad = 1;
-    if (!bad && v9_rename_replace(tmp, path)) { saved = errno; bad = 1; }
-    if (bad) { v9_unlink(tmp); snprintf(err, errlen, "%s: %s", path, strerror(saved ? saved : EIO)); }
+    int saved = 0;
+    if (!w5_sink) {
+        if (!bad && v9_fsync(fd)) bad = 1;
+        saved = errno;
+        if (v9_close_fd(fd)) bad = 1;
+        if (!bad && v9_rename_replace(tmp, path)) { saved = errno; bad = 1; }
+    }
+    if (bad) { if (!w5_sink) v9_unlink(tmp); snprintf(err, errlen, "%s: %s", path, strerror(saved ? saved : EIO)); }
     W5Buf *all[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &dirs, &mbody, &meta, &recs, &area, &master, &foot, &body, &hd};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) w5buf_free(all[k]);
     return bad ? -1 : 0;
@@ -21155,7 +22077,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
 #define FEW 64
 #define SMALL 16384
 
-typedef struct { uint32_t col; char name[32]; uint32_t name_len; uint8_t *data; uint64_t len; } DocExt;
+typedef struct { uint32_t col; char name[32]; uint32_t name_len; uint8_t *data; uint64_t len; int critical; } DocExt;
 struct W5B {
     W5Col *cols; uint32_t ncols, capcols;
     W5Space *spaces; uint32_t nspaces, capspaces;
@@ -21184,6 +22106,7 @@ static inline void w5b_add_ext(W5B *b, uint32_t col, const char *name, uint8_t *
     e->name[e->name_len] = 0;
     e->data = data;
     e->len = len;
+    e->critical = 0;
 }
 
 static inline void *bld_keep(W5B *b, void *p) {
@@ -21331,6 +22254,40 @@ static inline void strings(W5B *b, uint32_t i, uint32_t space, const uint8_t *da
 }
 
 /* ---------------------------------------------------------------- rows */
+
+/* JPEG files of a column in their smaller form (w5_jpeg_pack), each only where the bytes saved are worth the time to read it: NULL when none is */
+#define JP_NS 800.0                                                  /* to read one byte of a JPEG file back */
+typedef struct { const W5In *in; const W5Opt *o; uint8_t **z; int64_t *n; } JpegJob;
+static void jpeg_job(uint64_t r, void *ctx) {
+    JpegJob *j = (JpegJob *)ctx;
+    uint64_t a = r ? j->in->ends[r - 1] : 0, len = j->in->ends[r] - a;
+    if ((j->in->valid && !j->in->valid[r]) || w5_format_of(j->in->bytes + a, len) != 2 || w5_late(j->o)) return;
+    j->n[r] = w5_jpeg_pack(j->in->bytes + a, len, &j->z[r]);
+    if (j->n[r] > 0 && (double)(len - (uint64_t)j->n[r]) * j->o->ns_byte <= JP_NS * (double)len) { free(j->z[r]); j->z[r] = NULL; }
+}
+static int jpeg_files(W5B *b, uint32_t i, uint32_t space, const W5In *in, uint64_t n) {
+    const W5Opt *o = b->opt;
+    if (!n || in->arr.code != 0xE1 || o->level < 2 || .4 * o->ns_byte < JP_NS) return 0;
+    JpegJob j = {in, o, (uint8_t **)w5_zalloc(n * sizeof *j.z), (int64_t *)w5_zalloc(n * 8)};
+    w5_map(o->threads, n, jpeg_job, &j);
+    uint64_t total = 0, some = 0, at = 0;
+    for (uint64_t r = 0; r < n; r++) { some += j.z[r] != NULL; total += j.z[r] ? (uint64_t)j.n[r] : in->valid && !in->valid[r] ? 0 : in->ends[r] - (r ? in->ends[r - 1] : 0); }
+    if (some) {
+        uint8_t *d = (uint8_t *)bld_keep(b, w5_alloc(total + 1)); uint64_t *e = (uint64_t *)bld_keep(b, w5_alloc(n * 8 + 8));
+        for (uint64_t r = 0; r < n; r++) {
+            uint64_t a = r ? in->ends[r - 1] : 0, len = j.z[r] ? (uint64_t)j.n[r] : in->valid && !in->valid[r] ? 0 : in->ends[r] - a;
+            if (len) memcpy(d + at, j.z[r] ? j.z[r] : in->bytes + a, len);
+            e[r] = at += len;
+        }
+        strings(b, i, space, d, e, n, NULL);
+        uint8_t *one = (uint8_t *)w5_alloc(1); one[0] = 1;
+        w5b_add_ext(b, i, "vcol.jpeg", one, 1);
+        b->doc_exts[b->ndoc_exts - 1].critical = 1;
+    }
+    for (uint64_t r = 0; r < n; r++) free(j.z[r]);
+    free(j.z); free(j.n);
+    return some != 0;
+}
 
 static inline int count(W5B *b, uint32_t space, uint64_t n, const uint8_t *name, uint32_t nl) {
     if (!space && !b->has_rows) { b->spaces[0].rows = n; b->has_rows = 1; }
@@ -23820,6 +24777,52 @@ static inline int sem_phn_build(const uint8_t *bytes, const uint64_t *ends, uint
     return 0;
 }
 
+/* about how many bytes these take once compressed */
+static uint64_t about_size(const void *p, uint64_t n) {
+    if (!n) return 0;
+    size_t cap = ZSTD_compressBound(n);
+    void *b = w5_alloc(cap);
+    size_t z = ZSTD_compress(b, cap, p, n, 3);
+    free(b);
+    return ZSTD_isError(z) ? n : z;
+}
+/* numbers the way a delta filter and a byte split leave them */
+static uint64_t about_size_delta(const void *p, uint64_t n) {
+    uint8_t *t = (uint8_t *)w5_alloc(n * 8 + 1);
+    const uint8_t *s = (const uint8_t *)p;
+    uint64_t was = 0;
+    for (uint64_t r = 0; r < n; r++) { uint64_t v, d; memcpy(&v, s + 8 * r, 8); d = v - was; was = v; d = d << 1 ^ (uint64_t)-(int64_t)(d >> 63); for (int k = 0; k < 8; k++) t[(uint64_t)k * n + r] = (uint8_t)(d >> (8 * k)); }
+    uint64_t z = about_size(t, n * 8);
+    free(t);
+    return z;
+}
+/* the plain ways to store these texts: as they are, or each different one once and its number per row */
+static uint64_t about_size_text(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid) {
+    uint64_t *len = (uint64_t *)w5_alloc(n * 8 + 8), a = 0, un = 0, nu = 0;
+    uint32_t *id = (uint32_t *)w5_alloc(n * 4 + 4);
+    uint8_t *u = (uint8_t *)w5_alloc(ends[n - 1] + 1);
+    uint64_t cap = 16;
+    while (cap < 2 * n) cap *= 2;
+    uint32_t *slot = (uint32_t *)calloc(cap, 4);                     /* 1 + the row where a text came first */
+    if (!slot) abort();
+    for (uint64_t r = 0; r < n; r++) {
+        uint64_t l = ends[r] - a, h = 1469598103934665603ull;
+        len[r] = l; id[r] = 0;
+        if (!valid || valid[r]) {
+            for (uint64_t k = 0; k < l; k++) h = (h ^ bytes[a + k]) * 1099511628211ull;
+            for (h = (h ^ h >> 29) & (cap - 1);; h = (h + 1) & (cap - 1)) {
+                if (!slot[h]) { slot[h] = (uint32_t)r + 1; id[r] = (uint32_t)nu++; memcpy(u + un, bytes + a, l); un += l; break; }
+                uint64_t q = slot[h] - 1, qa = q ? ends[q - 1] : 0;
+                if (len[q] == l && !memcmp(bytes + qa, bytes + a, l)) { id[r] = id[q]; break; }
+            }
+        }
+        a = ends[r];
+    }
+    uint64_t plain = about_size(bytes, ends[n - 1]) + about_size_delta(len, n), once = nu * 2 < n ? about_size(u, un) + about_size(id, n * 4) + nu : UINT64_MAX;
+    free(slot); free(len); free(id); free(u);
+    return plain < once ? plain : once;
+}
+
 /* Auto-detect semantic string kind for W5I_TEXT columns */
 static inline int sem_detect_kind(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid) {
     if (n < 4) return 0;
@@ -24050,7 +25053,12 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
             uint32_t *ids = (uint32_t *)w5_alloc(n * 4);
             uint32_t U = 0; int has_nat = 0;
             char te[128] = "";
-            if (!w5tt_build(dts, n, nat ? vld : NULL, in->unit, &tbuf, &tlen, ids, &U, &has_nat, te, sizeof te) && U < UINT32_MAX - 1) {
+            int tree = !w5tt_build(dts, n, nat ? vld : NULL, in->unit, &tbuf, &tlen, ids, &U, &has_nat, te, sizeof te) && U < UINT32_MAX - 1;
+            if (tree && n >= 1024) {                                 /* like any other codec: only where it is not larger */
+                uint64_t flat = about_size(in->values, n * 8), delta = about_size_delta(in->values, n);
+                tree = about_size(tbuf, tlen) + about_size(ids, n * 4) <= (flat < delta ? flat : delta);
+            }
+            if (tree) {
                 char t[64];
                 snprintf(t, sizeof t, "{\"datetime\": \"%s\", \"timetree\": 1}", u[in->unit]);
                 Kw kw = {0}; kw.tail = text_of(b, t, &kw.tail_len);
@@ -24101,7 +25109,9 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
             if (sk == W5I_URL) rc = sem_url_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
             else if (sk == W5I_EMAIL) rc = sem_eml_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
             else if (sk == W5I_PHONE) rc = sem_phn_build(in->bytes, in->ends, n, in->valid, &blob, &blen, ids, &U, &has_nat);
-            if (!rc && U < UINT32_MAX - 1) {
+            int split = !rc && U < UINT32_MAX - 1;
+            if (split && in->kind == W5I_TEXT && n >= 1024) split = about_size(blob, blen) + about_size(ids, n * 4) <= about_size_text(in->bytes, in->ends, n, in->valid);      /* found by itself, not asked for: only where it is not larger */
+            if (split) {
                 uint32_t i = add_at(b, at, W5T_TEXT, NULL, NULL, 0, NULL);
                 valid_col(b, i, at->space, in->valid, n);
                 uint64_t card = (uint64_t)U + (uint64_t)(has_nat ? 1 : 0);
@@ -24189,7 +25199,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         if (count(b, at->space, n, nm, nl)) return -1;
         uint32_t i = add_at(b, at, (uint32_t)in->arr.code, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
-        strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
+        if (!jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
         W5A f = owned(b, n, 1, 'u');
         for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : w5_format_of(in->bytes + a, in->ends[r] - a); }
         uint32_t fl;
@@ -24388,14 +25398,14 @@ static inline const void *perm_fixed(W5Keep *k, const void *v, uint64_t n, uint6
     for (uint64_t r = 0; r < n; r++) memcpy(q + r * w, (const uint8_t *)v + o[r] * w, w);
     return q;
 }
-static inline void perm_var(W5Keep *k, const uint8_t *bytes, const uint64_t *ends, uint64_t n, uint64_t unit, const uint64_t *o, const uint8_t **ob, const uint64_t **oe) {
-    uint64_t total = n ? ends[n - 1] : 0;
+static inline void perm_var(W5Keep *k, const uint8_t *bytes, const uint64_t *ends, uint64_t all, uint64_t n, uint64_t unit, const uint64_t *o, const uint8_t **ob, const uint64_t **oe) {
+    uint64_t total = all ? ends[all - 1] : 0;
     uint8_t *q = (uint8_t *)kept(k, w5_alloc(total * unit + 1));
     uint64_t *e = (uint64_t *)kept(k, w5_alloc(n * 8 + 8)), at = 0;
     for (uint64_t r = 0; r < n; r++) { uint64_t a = o[r] ? ends[o[r] - 1] : 0, len = ends[o[r]] - a; memcpy(q + at * unit, bytes + a * unit, len * unit); at += len; e[r] = at; }
     *ob = q; *oe = e;
 }
-static inline void perm_arr(W5Keep *k, W5Arr *a, uint64_t n, const uint8_t *valid, const uint64_t *o) {
+static inline void perm_arr(W5Keep *k, W5Arr *a, uint64_t n, uint64_t picked, const uint8_t *valid, const uint64_t *o) {
     uint64_t *start = (uint64_t *)w5_alloc((n + 1) * 8), s = 0, item = 1;
     if (!a->shapes) for (uint32_t j = 0; j < a->ndim; j++) item *= a->shape[j];
     for (uint64_t r = 0; r < n; r++) {
@@ -24406,33 +25416,33 @@ static inline void perm_arr(W5Keep *k, W5Arr *a, uint64_t n, const uint8_t *vali
     start[n] = s;
     uint8_t *q = (uint8_t *)kept(k, w5_alloc(s + 1));
     uint64_t at = 0;
-    for (uint64_t r = 0; r < n; r++) {
-        uint64_t len = a->shapes && valid && !valid[o[r]] ? 0 : (o[r] + 1 <= n ? 0 : 0);
+    for (uint64_t r = 0; r < picked; r++) {
         uint64_t m = item * (uint64_t)a->ew;
         if (a->shapes) { m = 1; for (uint32_t j = 0; j < a->ndim; j++) m *= a->shapes[o[r] * a->ndim + j]; m *= (uint64_t)a->ew; if (valid && !valid[o[r]]) m = 0; }
-        (void)len;
         memcpy(q + at, (const uint8_t *)a->data + start[o[r]], m);
         at += m;
     }
     free(start);
     a->data = q;
-    if (a->shapes) a->shapes = (const uint32_t *)perm_fixed(k, a->shapes, n, a->ndim * 4ull, o);
+    if (a->shapes) a->shapes = (const uint32_t *)perm_fixed(k, a->shapes, picked, a->ndim * 4ull, o);
 }
-int w5b_permute(const W5In *c, const uint64_t *o, W5In *out, W5Keep *k, char *err, size_t errlen) {
+/* rows o[0 .. n) of a column, none of them twice */
+static int in_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen) {
     *out = *c;
-    uint64_t n = c->rows;
+    out->rows = n;
     out->valid = (const uint8_t *)perm_fixed(k, c->valid, n, 1, o);
     switch (c->kind) {
     case W5I_NUMBERS: out->values = perm_fixed(k, c->values, n, (uint64_t)c->nw, o); break;
     case W5I_DATETIME: case W5I_DECIMAL: out->values = perm_fixed(k, c->values, n, 8, o); break;
     case W5I_CHAR: case W5I_LABELS: out->codes = (const uint32_t *)perm_fixed(k, c->codes, n, 4, o); break;
-    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: perm_var(k, c->bytes, c->ends, n, 1, o, &out->bytes, &out->ends); break;
-    case W5I_ARRAY: perm_arr(k, &out->arr, n, c->valid, o); break;
-    case W5I_CLIPS: perm_arr(k, &out->arr, n, c->valid, o); perm_arr(k, &out->audio, n, c->valid, o); break;
+    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: perm_var(k, c->bytes, c->ends, c->rows, n, 1, o, &out->bytes, &out->ends); break;
+    case W5I_ARRAY: perm_arr(k, &out->arr, c->rows, n, c->valid, o); break;
+    case W5I_CLIPS: perm_arr(k, &out->arr, c->rows, n, c->valid, o); perm_arr(k, &out->audio, c->rows, n, c->valid, o); break;
     default: snprintf(err, errlen, "cannot reorder this column"); return -1;
     }
     return 0;
 }
+int w5b_permute(const W5In *c, const uint64_t *o, W5In *out, W5Keep *k, char *err, size_t errlen) { return in_pick(c, o, c->rows, out, k, err, errlen); }
 #undef FEW
 #undef SMALL
 #undef KID
@@ -25294,7 +26304,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
         }
         for (uint32_t k = 0; k < b->ndoc_exts; k++) {
             DocExt *de = &b->doc_exts[k];
-            ext[next_all++] = (W5Ext){(const uint8_t *)de->name, de->name_len, (int32_t)de->col, 0, 1, de->data, de->len};
+            ext[next_all++] = (W5Ext){(const uint8_t *)de->name, de->name_len, (int32_t)de->col, de->critical, 1, de->data, de->len};
         }
         if (w->nhash_dir) {
             uint8_t hseed[8];
@@ -25382,6 +26392,7 @@ struct W5R {
     Levels *lv;
     uint32_t next;
     const uint8_t *xtn; uint64_t xlen;
+    uint8_t *jpeg;                 /* columns whose JPEG files may be in the smaller form (extension vcol.jpeg), or NULL */
 };
 
 static inline int rd_fail(char *err, size_t errlen, const char *f, ...) {
@@ -25545,9 +26556,16 @@ static inline W5R *opened(V5File *f, char *err, size_t errlen) {
         for (uint32_t k = 0; k < n; k++) {
             uint32_t flags;
             memcpy(&flags, r->xtn + 16 + 24 * k + 4, 4);
-            if (flags & 1) {                                        /* this program knows no critical extension */
-                uint32_t no, nl;
-                memcpy(&no, r->xtn + 16 + 24 * k + 8, 4); memcpy(&nl, r->xtn + 16 + 24 * k + 12, 4);
+            uint32_t no, nl, col, at, len;
+            const uint8_t *rec = r->xtn + 16 + 24 * k, *base = r->xtn + 16 + 24 * n;
+            memcpy(&col, rec, 4); memcpy(&no, rec + 8, 4); memcpy(&nl, rec + 12, 4); memcpy(&at, rec + 16, 4); memcpy(&len, rec + 20, 4);
+            if (nl == 9 && !memcmp(base + no, "vcol.jpeg", 9)) {
+                if (col >= r->ncol || r->c[col].dtype != 0xE1 || r->c[col].elem || rd_kid(r, col, FORMAT) < 0 || len != 1 || base[at] != 1) { rd_fail(err, errlen, "bad or newer vcol.jpeg extension"); goto bad; }
+                if (!r->jpeg) r->jpeg = (uint8_t *)xcalloc(r->ncol);
+                r->jpeg[col] = 1;
+                continue;
+            }
+            if (flags & 1) {                                        /* this program knows no other critical extension */
                 rd_fail(err, errlen, "the file needs the extension '%.*s', which this program does not know", (int)nl, r->xtn + 16 + 24 * n + no);
                 goto bad;
             }
@@ -25576,7 +26594,7 @@ void w5r_close(W5R *r) {
     if (!r) return;
     v5_close(r->f);
     for (uint32_t i = 0; i < r->ncol; i++) { free(r->lv[i].lb); free(r->lv[i].le); free(r->lv[i].ok); }
-    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named);
+    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); free(r->jpeg);
     free(r);
 }
 V5File *w5r_core(W5R *r) { return r->f; }
@@ -25975,6 +26993,36 @@ static inline int levels(W5R *r, uint32_t i, char *err, size_t errlen) {
 int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8_t *valid, W5Val *o, char *err, size_t errlen);
 int w5_tables(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 
+/* the JPEG files of o in their first form again */
+typedef struct { const W5Val *o; const uint64_t *ends; uint8_t *out; int bad; } JpegBack;
+static inline int jpeg_small(const W5Val *o, uint64_t r) { uint64_t a = r ? o->ends[r - 1] : 0; return o->formats[r] == 2 && (!o->valid || o->valid[r]) && o->ends[r] > a && o->bytes[a] == 'J'; }
+static void jpeg_back_job(uint64_t r, void *ctx) {
+    JpegBack *j = (JpegBack *)ctx;
+    uint64_t a = r ? j->o->ends[r - 1] : 0, len = j->o->ends[r] - a, b = r ? j->ends[r - 1] : 0;
+    if (!jpeg_small(j->o, r)) { if (len) memcpy(j->out + b, j->o->bytes + a, len); }
+    else if (w5_jpeg_unpack(j->o->bytes + a, len, j->out + b, j->ends[r] - b)) v9_atomic_store_i32(&j->bad, 1);
+}
+static int jpeg_back(W5R *r, W5Val *o, char *err, size_t errlen) {
+    uint64_t n = o->rows, at = 0, some = 0, limit = default_limit();
+    uint64_t *e = (uint64_t *)xmalloc(n * 8 + 8);
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t a = k ? o->ends[k - 1] : 0, len = o->ends[k] - a;
+        if (jpeg_small(o, k)) { some++; if (w5_jpeg_size(o->bytes + a, len, &len)) { free(e); return rd_fail(err, errlen, "a damaged JPEG file"); } }
+        if (len > limit - at) { free(e); return rd_fail(err, errlen, "the files are larger than the limit"); }
+        e[k] = at += len;
+    }
+    if (!some) { free(e); return 0; }
+    if (r->f->profile < 2) { free(e); return rd_fail(err, errlen, "the file uses decoders above this profile"); }
+    uint8_t *out = (uint8_t *)malloc(at + 1);
+    if (!out) { free(e); return rd_fail(err, errlen, "out of memory"); }
+    JpegBack j = {o, e, out, 0};
+    long cpus = v9_ncpus();
+    w5_map(v5_alone || some < 2 ? 1 : cpus > 8 ? 8 : (int)cpus, n, jpeg_back_job, &j);
+    if (j.bad) { free(e); free(out); return rd_fail(err, errlen, "a damaged JPEG file"); }
+    free(o->bytes); free(o->ends);
+    o->bytes = out; o->ends = e;
+    return 0;
+}
 static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
     const V5Col *c = &r->c[i];
@@ -26037,6 +27085,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
             uint8_t *x = raw1(r, (uint32_t)f, start, count, err, errlen);
             if (!x) return -1;
             memcpy(o->formats, x, count); free(x);
+            if (r->jpeg && r->jpeg[i]) return jpeg_back(r, o, err, errlen);
         } else
             for (uint64_t k = 0; k < count; k++) o->formats[k] = o->valid && !o->valid[k] ? 0 : w5_format_of(o->bytes + (k ? o->ends[k - 1] : 0), o->ends[k] - (k ? o->ends[k - 1] : 0));
         return 0;
@@ -26445,32 +27494,32 @@ static inline int pieces(const uint8_t *t, uint64_t n, uint32_t npaths, uint32_t
             for (int j = 0; j < 1 + star; j++) {
                 uint64_t v = 0, st = k;
                 while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
-                if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+                if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
                 h.h[j] = (uint32_t)v;
-                if (j < star) { if (k >= n || t[k] != ',') { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; } k++; }
+                if (j < star) { if (k >= n || t[k] != ',') { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; } k++; }
             }
         } else if (kind == 3) {
             uint64_t v = 0, st = k;
             while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
-            if (k == st || v >= npool) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+            if (k == st || v >= npool) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
             h.h[0] = (uint32_t)v;
         } else if (kind == 4) {
             uint64_t v = 0, st = k;
             while (k < n && t[k] >= '0' && t[k] <= '9' && k - st < 10) v = v * 10 + (uint64_t)(t[k++] - '0');
-            if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+            if (k == st || v >= npaths) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
             h.h[0] = (uint32_t)v;
             uint32_t fcap = 0;
             while (k < n && t[k] == ',') {
                 k++;
                 uint64_t fv = 0, fst = k;
                 while (k < n && t[k] >= '0' && t[k] <= '9' && k - fst < 10) fv = fv * 10 + (uint64_t)(t[k++] - '0');
-                if (k == fst || fv >= npaths) { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+                if (k == fst || fv >= npaths) { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
                 if (h.nfields == fcap) { fcap = fcap ? fcap * 2 : 8; h.fields = (uint32_t *)rd2_xrealloc(h.fields, fcap * 4); }
                 h.fields[h.nfields++] = (uint32_t)fv;
             }
-            if (!h.nfields) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+            if (!h.nfields) { for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
         }
-        if (k >= n || t[k] != ';') { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); return -1; }
+        if (k >= n || t[k] != ';') { free(h.fields); for (uint32_t z = 0; z < o->n; z++) free(o->holes[z].fields); free(o->holes); o->holes = NULL; o->n = 0; return -1; }
         k++;
         uint64_t st = k;
         while (k < n && t[k] != 1 && t[k] != 2 && t[k] != 3 && t[k] != 4) k++;
@@ -26551,38 +27600,23 @@ static inline int dpl5_load(W5R *r, uint32_t col, char ***strs_out, uint32_t **l
     return 0;
 }
 
-int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8_t *valid, W5Val *o, char *err, size_t errlen) {
-    int s = w5r_kid(r, i, rd2_SKELETON);
-    W5Val sk;
-    if (w5r_col_values(r, (uint32_t)s, start, count, &sk, err, errlen)) return -1;
-    rd2_Path *paths;
-    uint32_t np = paths_of(r, i, &paths);
-    char **dpool_s = NULL; uint32_t *dpool_l = NULL, npool = 0; uint8_t *dpool_keep = NULL;
-    if (dpl5_load(r, i, &dpool_s, &dpool_l, &npool, &dpool_keep)) {
-        free(paths); w5v_free(&sk);
-        return rd2_fail(err, errlen, "bad document pool");
-    }
-    Feed *feed = (Feed *)rd2_xcalloc((np + 1) * sizeof *feed);
-    uint8_t *used = (uint8_t *)rd2_xcalloc(np + 1);
+/* rows from..to of the documents: every thread has its own place in the values of the paths */
+typedef struct {
+    uint64_t from, to; const uint8_t *valid; uint32_t np; const rd2_Path *paths; const uint8_t *used; const Feed *all; const rd2_Pieces *pc;
+    char **dpool_s; const uint32_t *dpool_l; uint64_t *ends; WJBuf out; int rc;
+} DocJob;
+static void doc_job(uint64_t z, void *ctx) {
+    DocJob *j = (DocJob *)ctx + z;
+    const uint8_t *valid = j->valid, *used = j->used; const uint32_t np = j->np; const rd2_Path *paths = j->paths; const rd2_Pieces *pc = j->pc;
+    char **dpool_s = j->dpool_s; const uint32_t *dpool_l = j->dpool_l; uint64_t *ends = j->ends;
+    Feed *feed = (Feed *)rd2_xmalloc((np + 1) * sizeof *feed);
     uint64_t *took = (uint64_t *)rd2_xcalloc((np + 1) * 8);
-    rd2_Pieces *pc = (rd2_Pieces *)rd2_xcalloc((count + 1) * sizeof *pc);
-    int rc = -1;
+    memcpy(feed, j->all, (np + 1) * sizeof *feed);
+    for (uint32_t k = 0; k < np; k++) if (used[k]) for (uint64_t q = 0; q < j->from; q++) if (!valid || valid[q]) feed[k].next += feed[k].n[q];
     WJBuf out = {0}, text = {0};
     WJDoc d; wj_init(&d);
-    uint64_t *ends = (uint64_t *)rd2_xmalloc(count * 8 + 8);
-    for (uint64_t q = 0; q < count; q++) {
-        if (valid && !valid[q]) continue;
-        uint64_t a = q ? sk.ends[q - 1] : 0;
-        if (pieces(sk.bytes + a, sk.ends[q] - a, np, npool, &pc[q])) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
-        for (uint32_t h = 0; h < pc[q].n; h++) {
-            const Hole *x = &pc[q].holes[h];
-            if (x->kind == 1) used[x->h[0]] = 1;
-            else if (x->kind == 2) { used[x->h[0]] = 1; used[x->h[1]] = 1; }
-            else if (x->kind == 4) { used[x->h[0]] = 1; for (uint32_t j = 0; j < x->nfields; j++) used[x->fields[j]] = 1; }
-        }
-    }
-    for (uint32_t k = 0; k < np; k++) if (used[k] && rd2_path_values(r, paths[k].col, start, count, &feed[k], err, errlen)) goto done;
-    for (uint64_t q = 0; q < count; q++) {
+    j->rc = -1;
+    for (uint64_t q = j->from; q < j->to; q++) {
         if (valid && !valid[q]) { ends[q] = out.n; continue; }
         text.n = 0;
         memset(took, 0, (np + 1) * 8);
@@ -26590,26 +27624,26 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
         for (uint32_t h = 0; h < pc[q].n; h++) {
             const Hole *x = &pc[q].holes[h];
             if (x->kind == 1) {
-                if (feed_text(&feed[x->h[0]], &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                if (feed_text(&feed[x->h[0]], &text)) goto done;
                 took[x->h[0]]++;
             } else if (x->kind == 2) {
                 Feed *a = &feed[x->h[0]];
                 int64_t n = feed_int(a);
                 Feed *b = &feed[x->h[1]];
-                if (n < 0 || (uint64_t)n > b->n[q]) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                if (n < 0 || (uint64_t)n > b->n[q]) goto done;
                 took[x->h[0]]++; took[x->h[1]] += (uint64_t)n;
                 wjb_put(&text, "[", 1);
-                for (int64_t j = 0; j < n; j++) { if (j) wjb_put(&text, ",", 1); if (feed_text(b, &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; } }
+                for (int64_t j = 0; j < n; j++) { if (j) wjb_put(&text, ",", 1); if (feed_text(b, &text)) goto done; }
                 wjb_put(&text, "]", 1);
             } else if (x->kind == 3) {
                 wjb_put(&text, dpool_s[x->h[0]], dpool_l[x->h[0]]);
             } else if (x->kind == 4) {
                 Feed *a = &feed[x->h[0]];
                 int64_t n = feed_int(a);
-                if (n < 0) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                if (n < 0) goto done;
                 took[x->h[0]]++;
                 for (uint32_t f = 0; f < x->nfields; f++) {
-                    if ((uint64_t)n > feed[x->fields[f]].n[q]) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                    if ((uint64_t)n > feed[x->fields[f]].n[q]) goto done;
                     took[x->fields[f]] += (uint64_t)n;
                 }
                 wjb_put(&text, "[", 1);
@@ -26624,7 +27658,7 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
                         while (ks > 0 && pp[ks - 1] != '.') ks--;
                         wj_quote(pp + ks, pl - ks, 1, &text);
                         wjb_put(&text, ":", 1);
-                        if (feed_text(&feed[x->fields[f]], &text)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+                        if (feed_text(&feed[x->fields[f]], &text)) goto done;
                     }
                     wjb_put(&text, "}", 1);
                 }
@@ -26632,11 +27666,68 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
             }
             wjb_put(&text, x->rest, x->rlen);
         }
-        for (uint32_t k = 0; k < np; k++) if (used[k] && feed[k].n[q] != took[k]) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+        for (uint32_t k = 0; k < np; k++) if (used[k] && feed[k].n[q] != took[k]) goto done;
         wj_clear(&d);
         int64_t root = wj_parse(&d, text.p ? text.p : (const uint8_t *)"", text.n);
-        if (root < 0 || wj_dump(&d, (uint64_t)root, 0, &out)) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+        if (root < 0 || wj_dump(&d, (uint64_t)root, 0, &out)) goto done;
         ends[q] = out.n;
+    }
+    j->out = out; out.p = NULL;
+    j->rc = 0;
+done:
+    free(feed); free(took); free(out.p); free(text.p); wj_free(&d);
+}
+int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8_t *valid, W5Val *o, char *err, size_t errlen) {
+    int s = w5r_kid(r, i, rd2_SKELETON);
+    W5Val sk;
+    if (w5r_col_values(r, (uint32_t)s, start, count, &sk, err, errlen)) return -1;
+    rd2_Path *paths;
+    uint32_t np = paths_of(r, i, &paths);
+    char **dpool_s = NULL; uint32_t *dpool_l = NULL, npool = 0; uint8_t *dpool_keep = NULL;
+    if (dpl5_load(r, i, &dpool_s, &dpool_l, &npool, &dpool_keep)) {
+        free(paths); w5v_free(&sk);
+        return rd2_fail(err, errlen, "bad document pool");
+    }
+    Feed *feed = (Feed *)rd2_xcalloc((np + 1) * sizeof *feed);
+    uint8_t *used = (uint8_t *)rd2_xcalloc(np + 1);
+    rd2_Pieces *pc = (rd2_Pieces *)rd2_xcalloc((count + 1) * sizeof *pc);
+    int rc = -1;
+    WJBuf out = {0};
+    uint64_t *ends = (uint64_t *)rd2_xmalloc(count * 8 + 8);
+    for (uint64_t q = 0; q < count; q++) {
+        if (valid && !valid[q]) continue;
+        uint64_t a = q ? sk.ends[q - 1] : 0;
+        if (pieces(sk.bytes + a, sk.ends[q] - a, np, npool, &pc[q])) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
+        for (uint32_t h = 0; h < pc[q].n; h++) {
+            const Hole *x = &pc[q].holes[h];
+            if (x->kind == 1) used[x->h[0]] = 1;
+            else if (x->kind == 2) { used[x->h[0]] = 1; used[x->h[1]] = 1; }
+            else if (x->kind == 4) { used[x->h[0]] = 1; for (uint32_t j = 0; j < x->nfields; j++) used[x->fields[j]] = 1; }
+        }
+    }
+    for (uint32_t k = 0; k < np; k++) if (used[k] && rd2_path_values(r, paths[k].col, start, count, &feed[k], err, errlen)) goto done;
+    {
+        long cpus = v9_ncpus();
+        uint64_t t = v5_alone || cpus < 2 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, at = 0;
+        if (t > count / 512) t = count / 512 ? count / 512 : 1;
+        DocJob j[8]; memset(j, 0, sizeof j);
+        for (uint64_t z = 0; z < t; z++) j[z] = (DocJob){.from = count / t * z, .to = z + 1 == t ? count : count / t * (z + 1), .valid = valid, .np = np, .paths = paths, .used = used, .all = feed, .pc = pc, .dpool_s = dpool_s, .dpool_l = dpool_l, .ends = ends};
+        w5_map((int)t, t, doc_job, j);
+        int bad = 0;
+        for (uint64_t z = 0; z < t; z++) { bad |= j[z].rc; at += j[z].out.n; }
+        if (!bad) {
+            if (t == 1) { out = j[0].out; j[0].out.p = NULL; }
+            else {
+                out.p = (uint8_t *)rd2_xmalloc(at + 1); out.n = 0;
+                for (uint64_t z = 0; z < t; z++) {
+                    if (j[z].out.n) memcpy(out.p + out.n, j[z].out.p, j[z].out.n);
+                    for (uint64_t q = j[z].from; q < j[z].to; q++) ends[q] += out.n;
+                    out.n += j[z].out.n;
+                }
+            }
+        }
+        for (uint64_t z = 0; z < t; z++) free(j[z].out.p);
+        if (bad) { rd2_fail(err, errlen, "bad document skeleton"); goto done; }
     }
     o->kind = W5V_BYTES; o->json = 1; o->rows = count;
     o->bytes = out.p ? out.p : (uint8_t *)rd2_xmalloc(1); out.p = NULL;
@@ -26645,9 +27736,8 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
 done:
     for (uint32_t k = 0; k < np; k++) { w5v_free(&feed[k].v); free(feed[k].n); }
     for (uint64_t q = 0; q < count; q++) { for (uint32_t h = 0; h < pc[q].n; h++) free(pc[q].holes[h].fields); free(pc[q].holes); }
-    free(feed); free(used); free(took); free(pc); free(paths); free(out.p); free(text.p); free(ends);
+    free(feed); free(used); free(pc); free(paths); free(out.p); free(ends);
     free(dpool_s); free(dpool_l); free(dpool_keep);
-    wj_free(&d);
     w5v_free(&sk);
     return rc;
 }
@@ -27144,6 +28234,7 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             if (b > top) b = top;
             if (a > b) return 0;
             lo.i = (int64_t)a; hi.i = (int64_t)b;
+            if (unit >= 0 && lo.i == INT64_MIN) { if (hi.i == INT64_MIN) return 0; lo.i++; }      /* that value stands for "no time": it is in no range */
         } else if (kind == 'u') {
             __int128 top = w == 8 ? (__int128)UINT64_MAX : ((__int128)1 << (8 * w)) - 1;
             if (a < 0) a = 0;
@@ -27434,44 +28525,109 @@ int w5r_field(W5R *r, uint32_t k, uint64_t row, const uint8_t *path, uint64_t pl
     return rc ? rd2_fail(err, errlen, "a value JSON cannot hold") : 0;
 }
 
-int w5r_raw_yaml(W5R *r, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen) {
-    if (col >= w5r_ncols(r)) return rd2_fail(err, errlen, "no such column");
-    if (row >= w5r_rows(r)) return rd2_fail(err, errlen, "row out of range");
-    uint32_t scol = w5r_named(r, col);
-    uint32_t ne = w5r_next(r);
+/* the sidecar of a YAML column, unpacked: 0 ok, 1 there is none */
+typedef struct { const W5R *r; uint32_t col; const uint8_t *raw; uint8_t *keep; uint64_t rows, len; } RawYaml;
+static int raw_yaml_open(W5R *r, uint32_t col, RawYaml *o, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
+    o->r = r; o->col = col;
+    uint32_t scol = w5r_named(r, col), ne = w5r_next(r);
     for (uint32_t q = 0; q < ne; q++) {
         const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fl; uint64_t dl;
         w5r_ext(r, q, &nm, &nl, &c, &cr, &fl, &dt, &dl);
         if (c != (int64_t)scol || nl != 12 || memcmp(nm, "vcol.rawyaml", 12)) continue;
         if (dl < 12 || memcmp(dt, "RYM5", 4) || dt[4] != 1) return rd2_fail(err, errlen, "bad rawyaml sidecar");
-        uint8_t flags = dt[5];
         uint32_t rlen;
         memcpy(&rlen, dt + 8, 4);
-        uint8_t *raw = NULL, *keep = NULL;
-        if (flags & 1) {
-            keep = (uint8_t *)rd2_xmalloc(rlen + 1);
-            size_t got = ZSTD_decompress(keep, rlen, dt + 12, dl - 12);
-            if (ZSTD_isError(got) || got != rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
-            raw = keep;
+        if (dt[5] & 1) {
+            o->keep = (uint8_t *)rd2_xmalloc(rlen + 1);
+            size_t got = ZSTD_decompress(o->keep, rlen, dt + 12, dl - 12);
+            if (ZSTD_isError(got) || got != rlen) { free(o->keep); o->keep = NULL; return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
+            o->raw = o->keep;
         } else {
             if (dl - 12 != rlen) return rd2_fail(err, errlen, "corrupt rawyaml sidecar");
-            raw = (uint8_t *)(dt + 12);
+            o->raw = dt + 12;
         }
-        uint64_t nr = 0;
-        if (rlen < 8) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
-        memcpy(&nr, raw, 8);
-        if (row >= nr || 8 + nr * 8 > rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
-        const uint64_t *ends = (const uint64_t *)(raw + 8);
-        uint64_t base = 8 + nr * 8;
-        uint64_t a = row ? ends[row - 1] : 0, b = ends[row];
-        if (b < a || base + b > rlen) { free(keep); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
-        wjb_put(out, raw + base + a, b - a);
-        free(keep);
+        if (rlen >= 8) memcpy(&o->rows, o->raw, 8);
+        o->len = rlen;
+        if (rlen < 8 || o->rows > (rlen - 8) / 8) { free(o->keep); memset(o, 0, sizeof *o); return rd2_fail(err, errlen, "corrupt rawyaml sidecar"); }
         return 0;
     }
     return 1;
 }
+static int raw_yaml_row(const RawYaml *o, uint64_t row, const uint8_t **p, uint64_t *n) {
+    if (row >= o->rows) return 0;
+    uint64_t a = 0, b, base = 8 + o->rows * 8;
+    if (row) memcpy(&a, o->raw + 8 * row, 8);
+    memcpy(&b, o->raw + 8 + 8 * row, 8);
+    if (b < a || b > o->len - base) return 0;
+    *p = o->raw + base + a; *n = b - a;
+    return 1;
+}
+int w5r_raw_yaml(W5R *r, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen) {
+    if (col >= w5r_ncols(r)) return rd2_fail(err, errlen, "no such column");
+    if (row >= w5r_rows(r)) return rd2_fail(err, errlen, "row out of range");
+    RawYaml y;
+    int rc = raw_yaml_open(r, col, &y, err, errlen);
+    if (rc) return rc;
+    const uint8_t *p; uint64_t n;
+    rc = raw_yaml_row(&y, row, &p, &n) ? 0 : rd2_fail(err, errlen, "corrupt rawyaml sidecar");
+    if (!rc) wjb_put(out, p, n);
+    free(y.keep);
+    return rc;
+}
 
+/* one value of a document against [low, high]: texts by bytes, numbers by value, true and false as 1 and 0 */
+static int doc_match_node(const WJDoc *d, uint64_t x, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl) {
+    const WJNode *n = &d->node[x];
+    if (n->t == WJ_STR) return bytes_cmp(low, ll, d->text + n->v.s.a, n->v.s.b) <= 0 && bytes_cmp(d->text + n->v.s.a, n->v.s.b, high, hl) <= 0;
+    if (n->t == WJ_NULL || n->t == WJ_ARR || n->t == WJ_OBJ) return 0;
+    WJBuf t = {0};
+    int ok = 0;
+    if (!wj_dump(d, x, 0, &t)) {
+        const uint8_t *p = t.p; uint64_t m = t.n;
+        int b = m == 4 && !memcmp(p, "true", 4) ? 1 : m == 5 && !memcmp(p, "false", 5) ? 0 : -1;
+        __int128 v, lo, hi; double f, fl, fh;
+        if (b >= 0 || parse_int(p, m, &v)) {
+            if (b >= 0) v = b;
+            int l = b >= 0 && ll == 4 && !memcmp(low, "true", 4) ? 1 : b >= 0 && ll == 5 && !memcmp(low, "false", 5) ? 0 : -1;
+            int h = b >= 0 && hl == 4 && !memcmp(high, "true", 4) ? 1 : b >= 0 && hl == 5 && !memcmp(high, "false", 5) ? 0 : -1;
+            if (l >= 0) lo = l;
+            if (h >= 0) hi = h;
+            ok = (l >= 0 || int_bound(low, ll, 1, &lo)) && (h >= 0 || int_bound(high, hl, 0, &hi)) && v >= lo && v <= hi;
+        } else ok = parse_double(p, m, &f) && parse_double(low, ll, &fl) && parse_double(high, hl, &fh) && f >= fl && f <= fh;
+    }
+    free(t.p);
+    return ok;
+}
+/* any value a path leads to: keys with dots between them, "quoted" when they hold . [ or ", and [] for every item of an array */
+static int doc_match_path(const WJDoc *d, uint64_t x, const uint8_t *path, uint64_t pl, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl) {
+    if (!pl) return doc_match_node(d, x, low, ll, high, hl);
+    if (pl >= 2 && path[0] == '[' && path[1] == ']') {
+        if (d->node[x].t != WJ_ARR) return 0;
+        uint64_t skip = pl > 2 && path[2] == '.' ? 3 : 2, c = x + 1;
+        for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) if (doc_match_path(d, c, path + skip, pl - skip, low, ll, high, hl)) return 1;
+        return 0;
+    }
+    if (d->node[x].t != WJ_OBJ) return 0;
+    uint64_t e = 0;
+    WJDoc kd; const uint8_t *key = path; uint64_t kl; int own = 0;
+    if (path[0] == '"') {
+        for (e = 1; e < pl && path[e] != '"'; e++) if (path[e] == '\\') e++;
+        if (e >= pl) return 0;
+        e++;
+        wj_init(&kd); own = 1;
+        int64_t q = wj_parse(&kd, path, e);
+        if (q < 0 || kd.node[q].t != WJ_STR) { wj_free(&kd); return 0; }
+        key = kd.text + kd.node[q].v.s.a; kl = kd.node[q].v.s.b;
+    } else { while (e < pl && path[e] != '.' && path[e] != '[') e++; kl = e; }
+    uint64_t *ks, *vs, skip = e < pl && path[e] == '.' ? e + 1 : e;
+    uint32_t m = wj_items(d, x, &ks, &vs);
+    int hit = 0;
+    for (uint32_t q = 0; q < m && !hit; q++) if (d->node[ks[q]].v.s.b == kl && !memcmp(d->text + d->node[ks[q]].v.s.a, key, kl)) hit = doc_match_path(d, vs[q], path + skip, pl - skip, low, ll, high, hl);
+    free(ks); free(vs);
+    if (own) wj_free(&kd);
+    return hit;
+}
 static inline int doc_match_val(const W5Val *v, uint64_t idx, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl) {
     if (v->valid && !v->valid[idx]) return 0;
     if (v->kind == W5V_BYTES) {
@@ -27495,6 +28651,46 @@ static inline int doc_match_val(const W5Val *v, uint64_t idx, const uint8_t *low
         __int128 x = v->k == 'i' ? (__int128)get_i(v->data + idx * v->w, v->w) : (__int128)rd2_get_u(v->data + idx * v->w, v->w);
         return x >= lo && x <= hi;
     }
+    if (v->kind == W5V_LABELS) {
+        uint32_t c; memcpy(&c, v->data + 4 * idx, 4);
+        uint64_t a = c ? v->lends[c - 1] : 0, len = v->lends[c] - a;
+        return bytes_cmp(low, ll, v->lbytes + a, len) <= 0 && bytes_cmp(v->lbytes + a, len, high, hl) <= 0;
+    }
+    WJBuf t = {0};                                                   /* ids, dates and the like: as the document writes them */
+    WJDoc d; wj_init(&d);
+    int64_t x = w5v_json(v, idx, 0, &t) ? -1 : wj_parse(&d, t.p, t.n);
+    int ok = x >= 0 && doc_match_node(&d, (uint64_t)x, low, ll, high, hl);
+    wj_free(&d); free(t.p);
+    return ok;
+}
+/* rows whose document may hold the path in its text and not in a column: the key stands in the skeleton without a hole after it, or a part comes from the pool of
+   repeated objects. NULL seen: every row that has a document */
+static int doc_text_rows(W5R *r, uint32_t i, const char *path, uint64_t pl, uint64_t nrows, uint8_t *may, char *err, size_t errlen) {
+    int sk = w5r_kid(r, i, rd2_SKELETON);
+    if (sk < 0 || memchr(path, '"', pl)) { memset(may, 1, nrows); return 0; }
+    uint64_t e = pl, a;
+    while (e >= 2 && path[e - 1] == ']' && path[e - 2] == '[') e -= 2;
+    for (a = e; a && path[a - 1] != '.'; ) a--;
+    WJBuf k = {0};
+    wj_quote((const uint8_t *)path + a, e - a, 1, &k); wjb_put(&k, ":", 1);
+    W5Val v;
+    if (w5r_col_values(r, (uint32_t)sk, 0, nrows, &v, err, errlen)) { free(k.p); return -1; }
+    int8_t *known = v.kind == W5V_LABELS ? (int8_t *)rd2_xcalloc(v.nlevels + 1) : NULL;
+    if (v.kind != W5V_LABELS && v.kind != W5V_BYTES) memset(may, 1, nrows);
+    else for (uint64_t q = 0; q < nrows; q++) {
+        if (v.valid && !v.valid[q]) continue;
+        const uint8_t *t; uint64_t n; uint32_t c = 0;
+        if (known) {
+            memcpy(&c, v.data + 4 * q, 4);
+            if (known[c]) { may[q] = known[c] > 0; continue; }
+            uint64_t s = c ? v.lends[c - 1] : 0; t = v.lbytes + s; n = v.lends[c] - s;
+        } else { uint64_t s = q ? v.ends[q - 1] : 0; t = v.bytes + s; n = v.ends[q] - s; }
+        int m = n && memchr(t, 3, n) != NULL;
+        for (uint64_t z = 0; !m && z + k.n < n; z++) if (t[z] == '"' && !memcmp(t + z, k.p, k.n)) { uint8_t h = t[z + k.n]; m = h != 1 && h != 2 && h != 4; }
+        may[q] = (uint8_t)m;
+        if (known) known[c] = m ? 1 : -1;
+    }
+    free(known); free(k.p); w5v_free(&v);
     return 0;
 }
 
@@ -27507,16 +28703,16 @@ int w5r_doc_find(W5R *r, uint32_t col, const char *path, const uint8_t *low, uin
     if (d != T_JSON && d != T_YAML) return rd2_fail(err, errlen, "not a document column");
     uint64_t pl = strlen(path), nrows = w5r_rows(r);
     uint64_t *got = NULL, ng = 0, cap = 0;
-    int matched_path = 0;
     if (w5r_kid(r, i, rd2_SKELETON) >= 0) {
         rd2_Path *ps = NULL;
         uint32_t np = paths_of(r, i, &ps);
         for (uint32_t k = 0; k < np; k++) {
             if (ps[k].plen != pl || memcmp(ps[k].path, path, pl) || ps[k].letter == 'n') continue;
-            matched_path = 1;
             int units = w5r_kid(r, ps[k].col, rd2_UNITS);
             int ends = w5r_kid(r, ps[k].col, rd2_ENDS);
-            if (units >= 0 && ends >= 0) {
+            uint32_t tl;
+            w5r_tail(r, ps[k].col, &tl);
+            if (units >= 0 && ends >= 0 && cs[ps[k].col].dtype == T_JSON && !tl) {      /* items of arrays; a text has units and ends too: its bytes */
                 uint64_t nu = cs[units].rows;
                 W5Val uv = {0};
                 if (w5r_col_values(r, (uint32_t)units, 0, nu, &uv, err, errlen)) { free(ps); free(got); return -1; }
@@ -27549,23 +28745,29 @@ int w5r_doc_find(W5R *r, uint32_t col, const char *path, const uint8_t *low, uin
         }
         free(ps);
     }
-    if (!matched_path) {
-        /* Fallback scan for non-promoted / residual / mode-0 text documents */
-        for (uint64_t row = 0; row < nrows; row++) {
-            WJBuf fv = {0};
-            int fr = w5r_field(r, col, row, (const uint8_t *)path, pl, &fv, err, errlen);
-            if (fr < 0) { free(fv.p); free(got); return -1; }
-            if (fr == 0) {
-                const uint8_t *p = fv.p; uint64_t ln = fv.n;
-                if (ln >= 2 && p[0] == '"' && p[ln - 1] == '"') { p++; ln -= 2; }
-                if (bytes_cmp(low, ll, p, ln) <= 0 && bytes_cmp(p, ln, high, hl) <= 0) {
-                    if (ng == cap) { cap = cap * 2 + 64; got = (uint64_t *)rd2_xrealloc(got, cap * 8); }
-                    got[ng++] = row;
-                }
+    uint8_t *may = (uint8_t *)rd2_xcalloc(nrows + 1);
+    if (doc_text_rows(r, i, path, pl, nrows, may, err, errlen)) { free(may); free(got); return -1; }
+    for (uint64_t q = 0; q < ng; q++) may[got[q]] = 0;               /* found already */
+    for (uint64_t at = 0; at < nrows;) {                             /* the others are read as documents, near ones together */
+        if (!may[at]) { at++; continue; }
+        uint64_t end = at + 1;
+        for (uint64_t q = at + 1; q < nrows && q < at + 4096 && q < end + 64; q++) if (may[q]) end = q + 1;
+        W5Val dv;
+        if (w5r_values(r, col, at, end - at, &dv, err, errlen)) { free(may); free(got); return -1; }
+        for (uint64_t q = at; q < end; q++) {
+            if (!may[q] || (dv.valid && !dv.valid[q - at])) continue;
+            WJBuf t = {0}; WJDoc dd; wj_init(&dd);
+            int64_t x = w5v_json(&dv, q - at, 0, &t) ? -1 : wj_parse(&dd, t.p, t.n);
+            if (x >= 0 && doc_match_path(&dd, (uint64_t)x, (const uint8_t *)path, pl, low, ll, high, hl)) {
+                if (ng == cap) { cap = cap * 2 + 64; got = (uint64_t *)rd2_xrealloc(got, cap * 8); }
+                got[ng++] = q;
             }
-            free(fv.p);
+            wj_free(&dd); free(t.p);
         }
+        w5v_free(&dv);
+        at = end;
     }
+    free(may);
     if (ng > 1) {
         qsort(got, ng, 8, cmp64);
         uint64_t m = 0;
@@ -27805,6 +29007,7 @@ const char *w5_format_name(uint8_t id) {
 #define ENTRY 48
 #define FOOT 72
 #define VERSION 3
+#define VERSION_CHANGES 4                                            /* the list holds change or history segments */
 
 static inline int box_fail(char *err, size_t errlen, const char *f, ...) {
     va_list a;
@@ -27850,21 +29053,24 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
     uint16_t ver = box_g16(t + 4), res = box_g16(t + 6);
     uint64_t sz = box_g64(t + 8), gen = box_g64(t + 16), prev = box_g64(t + 24), eoff = box_g64(t + 32), rows = box_g64(t + 48);
     uint32_t n = box_g32(t + 40), ng = box_g32(t + 44), ecrc = box_g32(t + 56);
-    if (ver != VERSION || res) return box_fail(err, errlen, "unsupported trailer version");
+    if ((ver != VERSION && ver != VERSION_CHANGES) || res) return box_fail(err, errlen, "unsupported trailer version");
     if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || prev > eoff || prev < 1)
         return box_fail(err, errlen, "bad trailer fields");
     const uint8_t *ent = buf + eoff;
     if (box_crc(ent, (uint64_t)n * ENTRY) != ecrc) return box_fail(err, errlen, "segment list CRC mismatch");
     W5Seg *s = (W5Seg *)box_xcalloc(n * sizeof *s);
+    uint32_t flagged = 0;
     for (uint32_t k = 0; k < n; k++) {
         const uint8_t *e = ent + (uint64_t)k * ENTRY;
         s[k].off = box_g64(e); s[k].len = box_g64(e + 8); s[k].row_start = box_g64(e + 16); s[k].nrows = box_g64(e + 24); s[k].group = box_g32(e + 32);
         uint32_t fl = box_g32(e + 36), rv = box_g32(e + 44);
-        s[k].footer_crc = box_g32(e + 40);
-        if (fl || rv || s[k].off % 8 || s[k].len < 56 + 32 + FOOT || s[k].off > eoff || s[k].len > eoff - s[k].off || s[k].nrows < 1 || s[k].group >= ng || s[k].row_start > rows || s[k].nrows > rows - s[k].row_start)
+        s[k].footer_crc = box_g32(e + 40); s[k].flags = fl;
+        flagged += fl != 0;
+        if (fl > 2 || (fl && (ver != VERSION_CHANGES || s[k].group || s[k].row_start)) || rv || s[k].off % 8 || s[k].len < 56 + 32 + FOOT || s[k].off > eoff || s[k].len > eoff - s[k].off || s[k].nrows < 1 || s[k].group >= ng || s[k].row_start > rows || (!fl && s[k].nrows > rows - s[k].row_start))
             { free(s); return box_fail(err, errlen, "bad segment entry"); }
         if (box_crc(buf + s[k].off + s[k].len - FOOT, FOOT) != s[k].footer_crc) { free(s); return box_fail(err, errlen, "segment footer does not match the list"); }
     }
+    if ((ver == VERSION_CHANGES) != (flagged != 0)) { free(s); return box_fail(err, errlen, "bad trailer version for its segments"); }
     W5Seg *by = (W5Seg *)box_xmalloc(n * sizeof *by);
     memcpy(by, s, n * sizeof *s);
     qsort(by, n, sizeof *by, cmp_off);
@@ -27874,7 +29080,7 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
     for (uint32_t g = 0; g < ng; g++) {
         uint64_t pos = 0;
         for (uint32_t k = 0; k < n; k++) {
-            if (by[k].group != g) continue;
+            if (by[k].flags || by[k].group != g) continue;
             if (by[k].row_start != pos) { free(by); free(s); return box_fail(err, errlen, "a group's segments do not tile the rows"); }
             pos += by[k].nrows;
         }
@@ -27947,10 +29153,10 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
     w5r_close(r);
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
-    s->size = m.n; s->ngroups = 1; s->nseg = 1;
+    s->size = w5_fec_logical_end_buf(m.p, m.n); s->ngroups = 1; s->nseg = 1;
     s->seg = (W5Seg *)box_xcalloc(sizeof *s->seg);
-    s->seg[0].len = m.n; s->seg[0].nrows = s->rows;
-    s->seg[0].footer_crc = box_crc(m.p + m.n - FOOT, FOOT);
+    s->seg[0].len = s->size; s->seg[0].nrows = s->rows;
+    s->seg[0].footer_crc = box_crc(m.p + s->size - FOOT, FOOT);
     unmap(&m);
     return 0;
 }
@@ -27961,6 +29167,9 @@ static inline int wall(int fd, const void *p, uint64_t n, uint64_t at) {
     return 0;
 }
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+    return w5box_append_fl(path, files, row_start, nrows, groups, NULL, n, new_ngroups, rows, expect, gen, err, errlen);
+}
+int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     W5State st;
     if (w5box_state(path, &st, err, errlen)) return -1;
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
@@ -27986,7 +29195,7 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
         if (map_file(files[k], &m, err, errlen)) { v9_close_fd(fd); free(segs); free(st.seg); return -1; }
         uint64_t flen = w5_fec_logical_end_buf(m.p, m.n);
         if (flen < FOOT || wall(fd, m.p, flen, pos)) { unmap(&m); goto io; }
-        segs[ns].off = pos; segs[ns].len = flen; segs[ns].row_start = row_start[k]; segs[ns].nrows = nrows[k]; segs[ns].group = groups ? groups[k] : 0;
+        segs[ns].off = pos; segs[ns].len = flen; segs[ns].row_start = row_start[k]; segs[ns].nrows = nrows[k]; segs[ns].group = groups ? groups[k] : 0; segs[ns].flags = flags ? flags[k] : 0;
         if (segs[ns].group >= ng) { unmap(&m); v9_close_fd(fd); free(segs); free(st.seg); return box_fail(err, errlen, "bad column group"); }
         segs[ns].footer_crc = box_crc(m.p + flen - FOOT, FOOT);
         ns++;
@@ -27997,17 +29206,18 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
     if (wall(fd, zero, pad, pos)) goto io;
     pos += pad;
     uint64_t eoff = pos;
+    uint16_t ver = VERSION;
     uint8_t *ent = (uint8_t *)box_xcalloc((uint64_t)ns * ENTRY);
     for (uint32_t k = 0; k < ns; k++) {
         uint8_t *e = ent + (uint64_t)k * ENTRY;
         memcpy(e, &segs[k].off, 8); memcpy(e + 8, &segs[k].len, 8); memcpy(e + 16, &segs[k].row_start, 8); memcpy(e + 24, &segs[k].nrows, 8);
-        memcpy(e + 32, &segs[k].group, 4); memcpy(e + 40, &segs[k].footer_crc, 4);
+        memcpy(e + 32, &segs[k].group, 4); memcpy(e + 36, &segs[k].flags, 4); memcpy(e + 40, &segs[k].footer_crc, 4);
+        if (segs[k].flags) ver = VERSION_CHANGES;
     }
     if (wall(fd, ent, (uint64_t)ns * ENTRY, pos)) { free(ent); goto io; }
     pos += (uint64_t)ns * ENTRY;
     uint8_t t[W5BOX_TRAILER] = {0};
     uint64_t end = pos + W5BOX_TRAILER, g = st.gen + 1;
-    uint16_t ver = VERSION;
     uint32_t ecrc = box_crc(ent, (uint64_t)ns * ENTRY);
     free(ent);
     memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &g, 8); memcpy(t + 24, &size, 8); memcpy(t + 32, &eoff, 8);
@@ -28040,6 +29250,7 @@ static inline int verify_ranges(const char *path, const W5Seg *s, uint32_t n, ch
 }
 typedef struct { uint64_t a, b; } box_Span;
 static inline int cmp_span(const void *x, const void *y) { const box_Span *a = x, *b = y; return a->a < b->a ? -1 : a->a > b->a; }
+static int ov_check(const char *path, char *err, size_t errlen);
 static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
     W5Trailer cur, newer, older;
     if (trailer_at(buf, size, size, NULL, &cur, err, errlen)) return -1;
@@ -28073,7 +29284,9 @@ static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uin
     }
     free(cover);
     if (pos != size) { w5box_trailer_free(&cur); return box_fail(err, errlen, "bytes after the last trailer"); }
-    int rc = verify_ranges(path, cur.seg, cur.nseg, err, errlen);
+    int rc = verify_ranges(path, cur.seg, cur.nseg, err, errlen), flagged = 0;
+    for (uint32_t k = 0; k < cur.nseg; k++) flagged |= cur.seg[k].flags != 0;
+    if (!rc && flagged) rc = ov_check(path, err, errlen);             /* the log can be played, forwards and backwards */
     if (gens) *gens = cur.gen;
     if (segs) *segs = cur.nseg;
     if (rows) *rows = cur.rows;
@@ -28089,7 +29302,7 @@ int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_
     return rc;
 }
 static inline int plain_ok(const char *path, uint64_t end, char *err, size_t errlen) {
-    W5Seg s = {0, end, 0, 0, 0, 0};
+    W5Seg s = {0, end, 0, 0, 0, 0, 0, 0};
     return verify_ranges(path, &s, 1, err, errlen);
 }
 
@@ -28099,7 +29312,7 @@ static inline int box_stale(const uint8_t *buf, uint64_t size, uint64_t end, uin
     if (memcmp(t, "VCLT", 4) || memcmp(t + 64, "TRLCVCLV", 8)) return 0;
     uint64_t sz = box_g64(t + 8), prev = box_g64(t + 24), eoff = box_g64(t + 32);
     uint32_t n = box_g32(t + 40);
-    if (box_g16(t + 4) != VERSION || box_g16(t + 6) || sz != end || eoff % 8 || n < 1 || n > end / ENTRY || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || !(prev > 0 && prev <= eoff)) return 0;
+    if ((box_g16(t + 4) != VERSION && box_g16(t + 4) != VERSION_CHANGES) || box_g16(t + 6) || sz != end || eoff % 8 || n < 1 || n > end / ENTRY || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || !(prev > 0 && prev <= eoff)) return 0;
     memcpy(fixed, t, W5BOX_TRAILER);
     uint32_t c = box_crc(buf + eoff, (uint64_t)n * ENTRY);
     memcpy(fixed + 56, &c, 4);
@@ -28124,8 +29337,10 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
         uint32_t bad_sh = 0;
         char fe[256] = "";
         if (!w5_fec_verify(path, &bad_sh, fe, sizeof fe) && bad_sh > 0) {
-            if (!fix) { snprintf(status, slen, "repairable (fec)"); return 0; }
-            if (backup) {
+            uint32_t can = 0;
+            int sure = !w5_fec_repair(path, 0, &can, fe, sizeof fe);
+            if (!fix && sure) { snprintf(status, slen, "repairable (fec)"); return 0; }
+            if (fix && sure && backup) {
                 box_Map s;
                 if (map_file(path, &s, err, errlen)) return -1;
                 int bfd = v9_open(backup, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
@@ -28135,7 +29350,7 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
                 if (bbad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
             }
             uint32_t fixed_sh = 0;
-            if (!w5_fec_repair(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
+            if (fix && sure && !w5_fec_repair(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
                 int bx2 = w5box_is(path);
                 if (bx2 >= 0 && !(bx2 ? w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : plain_ok(path, 0, e, sizeof e))) {
                     snprintf(status, slen, "repaired (fec)");
@@ -28214,7 +29429,6 @@ static inline void w5map_init(W5Map *m) {
     else m->seed = mix64((uint64_t)(uintptr_t)m ^ (uint64_t)time(NULL));   /* no random bytes: still not known in advance */
 }
 static inline void w5map_free(W5Map *m) { free(m->sh); free(m->si); free(m->kb); free(m->ko); memset(m, 0, sizeof *m); }
-static inline const uint8_t *w5map_key(const W5Map *m, uint64_t e, uint64_t *len) { *len = m->ko[e + 1] - m->ko[e]; return m->kb + m->ko[e]; }
 static inline int64_t w5map_find_h(const W5Map *m, const uint8_t *k, uint64_t n, uint64_t h) {
     if (!m->cap) return -1;
     for (uint64_t at = h & (m->cap - 1); m->sh[at]; at = (at + 1) & (m->cap - 1))
@@ -28256,16 +29470,1029 @@ struct W5Many {
     uint32_t *col_group; uint32_t *col_local;   /* logical col -> (group, local_col) */
     uint64_t rows; char *path; int profile;
     W5Map names; uint32_t *name_col;            /* column name -> map entry -> the first logical column of that name */
+    uint64_t prows;                             /* rows in the data segments (rows: what a reader sees) */
+    struct W5Over *ov; uint32_t *ov_col;        /* changes and versions laid over them, NULL: none; logical column -> column there */
+    uint64_t ino, gen;                          /* which file, and which state of it */
+    struct W5Many **twin; uint32_t ntwin;       /* more handles on that state, one per thread; kept from call to call while a scan is open */
+    int scans;
 };
+static inline W5R *w5set_home(const W5Many *s, uint32_t col, uint32_t *lc);
+static inline uint32_t w5set_seg(const uint64_t *first, uint32_t n, uint64_t row);
 
+typedef struct { uint8_t *p; uint64_t n, cap; } box_Buf;
+static inline void box_put(box_Buf *b, const void *p, uint64_t n) {
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t *)realloc(b->p, b->cap); if (!b->p) abort(); }
+    if (n) memcpy(b->p + b->n, p, n);
+    b->n += n;
+}
+static inline void *box_room(box_Buf *b, uint64_t n) {               /* n more bytes, filled by the caller */
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t *)realloc(b->p, b->cap); if (!b->p) abort(); }
+    b->n += n;
+    return b->p + (b->n - n);
+}
+static inline void box_rows(box_Buf *b, const uint64_t *rows, uint64_t n, uint64_t add) { uint64_t *x = (uint64_t *)box_room(b, n * 8); for (uint64_t q = 0; q < n; q++) x[q] = rows[q] + add; }
+/* ---------------------------------------------------------------- rows picked from several values */
+
+typedef struct { uint32_t src; uint64_t row, n; } VPick;            /* n rows of source src from row on */
+static inline uint64_t *varr_starts(const W5Val *v) {                /* where every row of an array starts, in elements */
+    uint64_t *s = (uint64_t *)box_xmalloc((v->rows + 1) * 8), at = 0, one = 1;
+    if (v->fixed) for (uint32_t j = 0; j < v->ndim; j++) one *= v->shape[j];
+    for (uint64_t r = 0; r < v->rows; r++) {
+        s[r] = at;
+        if (v->fixed) at += one;
+        else if (!v->valid || v->valid[r]) { uint64_t m = 1; for (uint32_t j = 0; j < v->ndim; j++) m *= v->shapes[r * v->ndim + j]; at += m; }
+    }
+    s[v->rows] = at;
+    return s;
+}
+/* the picked rows one after the other. Label names over several tables of names become one table, which o owns (in bytes and ends);
+   names of one table are borrowed from its source when that borrows them too */
+static int vgather(const W5Val *src, uint32_t ns, const VPick *p, uint64_t np, W5Val *o, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
+    if (!ns) return box_fail(err, errlen, "nothing to read");
+    const W5Val *f = &src[0];
+    *o = *f;
+    o->valid = NULL; o->data = NULL; o->bytes = NULL; o->ends = NULL; o->shapes = NULL; o->formats = NULL; o->video = o->audio = NULL;
+    o->rows = 0;
+    int any_valid = 0, formats = 0, fixed = 1;
+    for (uint32_t k = 0; k < ns; k++) {
+        const W5Val *s = &src[k];
+        any_valid |= s->valid != NULL; formats |= s->formats != NULL;
+        if (s->kind != f->kind || s->w != f->w || s->k != f->k || s->ndim != f->ndim || s->unit != f->unit || s->places != f->places)
+            { memset(o, 0, sizeof *o); return box_fail(err, errlen, "the segments do not agree"); }
+        if (s->kind == W5V_ARRAY && (!s->fixed || memcmp(s->shape, f->shape, f->ndim * 4))) fixed = 0;
+    }
+    uint64_t rows = 0;
+    for (uint64_t q = 0; q < np; q++) rows += p[q].n;
+    o->rows = rows;
+    if (any_valid) {
+        o->valid = (uint8_t *)box_xmalloc(rows + 1);
+        uint64_t at = 0;
+        for (uint64_t q = 0; q < np; q++) { const uint8_t *v = src[p[q].src].valid; if (v) memcpy(o->valid + at, v + p[q].row, p[q].n); else memset(o->valid + at, 1, p[q].n); at += p[q].n; }
+    }
+    switch (o->kind) {
+    case W5V_CLIPS: {
+        W5Val *v = (W5Val *)box_xcalloc(ns * sizeof *v), *a = (W5Val *)box_xcalloc(ns * sizeof *a);
+        for (uint32_t k = 0; k < ns; k++) { v[k] = *src[k].video; a[k] = *src[k].audio; }
+        o->video = (W5Val *)box_xcalloc(sizeof *o->video); o->audio = (W5Val *)box_xcalloc(sizeof *o->audio);
+        int rc = vgather(v, ns, p, np, o->video, err, errlen) || vgather(a, ns, p, np, o->audio, err, errlen);
+        free(v); free(a);
+        if (rc) w5v_free(o);
+        return rc ? -1 : 0;
+    }
+    case W5V_LABELS: {
+        int one = 1;
+        for (uint32_t k = 0; k < ns; k++) one &= src[k].lends == f->lends && !src[k].ends;
+        uint32_t *d = (uint32_t *)box_xmalloc(rows * 4 + 4);
+        uint64_t at = 0;
+        o->data = (uint8_t *)d;
+        if (one) { for (uint64_t q = 0; q < np; q++) { memcpy(d + at, src[p[q].src].data + 4 * p[q].row, p[q].n * 4); at += p[q].n; } return 0; }
+        box_Buf lb = {0}, le = {0};
+        W5Map names; w5map_init(&names);
+        uint32_t **map = (uint32_t **)box_xcalloc(ns * sizeof *map);
+        for (uint32_t k = 0; k < ns; k++) {                          /* entries are numbered in order of first appearance */
+            const W5Val *s = &src[k];
+            if (k && s->lends == src[k - 1].lends && s->nlevels == src[k - 1].nlevels) { map[k] = map[k - 1]; continue; }
+            map[k] = (uint32_t *)box_xmalloc(s->nlevels * 4 + 4);
+            for (uint32_t c = 0; c < s->nlevels; c++) {
+                uint64_t a = c ? s->lends[c - 1] : 0, len = s->lends[c] - a;
+                int added = 0;
+                uint64_t j = w5map_put(&names, s->lbytes + a, len, &added);
+                if (added) { box_put(&lb, s->lbytes + a, len); uint64_t x = lb.n; box_put(&le, &x, 8); }
+                map[k][c] = (uint32_t)j;
+            }
+        }
+        for (uint64_t q = 0; q < np; q++) {
+            const W5Val *s = &src[p[q].src];
+            const uint32_t *m = map[p[q].src];
+            for (uint64_t r = p[q].row; r < p[q].row + p[q].n; r++) { uint32_t c; memcpy(&c, s->data + 4 * r, 4); d[at++] = c < s->nlevels ? m[c] : 0; }
+        }
+        for (uint32_t k = ns; k-- > 0;) if (!k || map[k] != map[k - 1]) free(map[k]);
+        free(map);
+        o->nlevels = (uint32_t)names.n;
+        w5map_free(&names);
+        o->bytes = lb.p ? lb.p : (uint8_t *)box_xmalloc(1); o->ends = (uint64_t *)(le.p ? le.p : box_xmalloc(8));      /* where w5v_free frees them */
+        o->lbytes = o->bytes; o->lends = o->ends;
+        return 0;
+    }
+    case W5V_BYTES: {
+        uint64_t total = 0, at = 0, r0 = 0;
+        for (uint64_t q = 0; q < np; q++) if (p[q].n) { const uint64_t *e = src[p[q].src].ends; total += e[p[q].row + p[q].n - 1] - (p[q].row ? e[p[q].row - 1] : 0); }
+        o->bytes = (uint8_t *)box_xmalloc(total + 1);
+        o->ends = (uint64_t *)box_xmalloc(rows * 8 + 8);
+        if (formats) o->formats = (uint8_t *)box_xcalloc(rows + 1);
+        for (uint64_t q = 0; q < np; q++) {
+            if (!p[q].n) continue;
+            const W5Val *s = &src[p[q].src];
+            uint64_t a = p[q].row ? s->ends[p[q].row - 1] : 0, b = s->ends[p[q].row + p[q].n - 1];
+            if (b > a) memcpy(o->bytes + at, s->bytes + a, b - a);
+            for (uint64_t r = 0; r < p[q].n; r++) o->ends[r0 + r] = s->ends[p[q].row + r] - a + at;
+            if (s->formats) memcpy(o->formats + r0, s->formats + p[q].row, p[q].n);
+            at += b - a; r0 += p[q].n;
+        }
+        return 0;
+    }
+    case W5V_ARRAY: {
+        uint64_t **st = (uint64_t **)box_xcalloc(ns * sizeof *st);
+        for (uint32_t k = 0; k < ns; k++) st[k] = varr_starts(&src[k]);
+        uint64_t total = 0, at = 0, r0 = 0;
+        for (uint64_t q = 0; q < np; q++) total += st[p[q].src][p[q].row + p[q].n] - st[p[q].src][p[q].row];
+        uint64_t ew = (uint64_t)o->w;
+        o->data = (uint8_t *)box_xmalloc(total * ew + 1);
+        o->fixed = fixed;
+        if (!fixed) o->shapes = (uint32_t *)box_xcalloc(rows * o->ndim * 4 + 4);
+        for (uint64_t q = 0; q < np; q++) {
+            const W5Val *s = &src[p[q].src];
+            const uint64_t *t = st[p[q].src];
+            if (fixed || !s->fixed || !s->valid) {
+                uint64_t a = t[p[q].row], b = t[p[q].row + p[q].n];
+                memcpy(o->data + at * ew, s->data + a * ew, (b - a) * ew); at += b - a;
+            } else for (uint64_t r = p[q].row; r < p[q].row + p[q].n; r++) if (s->valid[r]) { memcpy(o->data + at * ew, s->data + t[r] * ew, (t[r + 1] - t[r]) * ew); at += t[r + 1] - t[r]; }
+            if (!fixed) for (uint64_t r = 0; r < p[q].n; r++) if (!s->valid || s->valid[p[q].row + r]) memcpy(o->shapes + (r0 + r) * o->ndim, s->fixed ? s->shape : s->shapes + (p[q].row + r) * s->ndim, o->ndim * 4);
+            r0 += p[q].n;
+        }
+        for (uint32_t k = 0; k < ns; k++) free(st[k]);
+        free(st);
+        return 0;
+    }
+    default: {
+        uint64_t w = o->kind == W5V_CHAR ? 4 : (uint64_t)o->w, at = 0;
+        o->data = (uint8_t *)box_xmalloc(rows * w + 1);
+        for (uint64_t q = 0; q < np; q++) { memcpy(o->data + at * w, src[p[q].src].data + p[q].row * w, p[q].n * w); at += p[q].n; }
+        return 0;
+    }
+    }
+}
+
+/* ---------------------------------------------------------------- changes and versions (SPEC section 15.4)
+ * A file with trailer version 4 holds, besides its data segments, small images that say what was changed (flag 1: a change not yet folded in, flag 2: history).
+ * Together with the data segments added later they are a log. Rows are named by their number in the table as it was when the change was made, so the log can
+ * be played forwards over the data (changes) or backwards (history). What a reader sees is then: runs of stored rows, and for every column the cells that
+ * come from somewhere else than its stored rows. Stored rows are numbered as in the data segments; rows that are only in an image get numbers after them. */
+
+#define OV_BASE 0xFFFFFFFFu                                          /* seg of a cell: the data segments */
+#define OV_LOST 0xFFFFFFFEu                                          /* the old value was not kept */
+#define OV_NOGROUP 0xFFFFFFFFu
+#define OV_DIFF 0xFFFFFFFDu                                          /* seg of a piece: `at` counts the cells of OvCol.all */
+#define OV_OLD 0x80000000u                                           /* in lc: the stored column says how the old value differs from the next newer one */
+#define OV_DEEP 4096                                                 /* no reader follows more differences than this one after the other (writers stop at 16) */
+enum { OV_UPDATE = 1, OV_DELETE, OV_INSERT, OV_APPEND, OV_ADD, OV_DROP, OV_SCOPES };
+static const char *const ov_names[] = {"", "update", "delete", "insert", "append", "add", "drop", "scopes"};
+typedef struct { uint64_t phys, n, view; } OvRun;                    /* view: the first row a reader sees it as */
+typedef struct { uint64_t phys, at; uint32_t seg, lc; } OvCell;      /* row `at` of column lc of image seg */
+typedef struct {
+    uint32_t grp, lc;                                                /* the stored column; OV_NOGROUP: only in an image */
+    uint32_t hseg, hlc;                                              /* then: an image that has it, for its name and type */
+    int hidden;
+    OvCell *c; uint64_t n, cap;                                      /* sorted by phys once the log is played */
+    OvCell *all; uint64_t nall;                                      /* with cells of OV_OLD: every cell there was, by phys, the newest value first */
+} OvCol;
+typedef struct {
+    uint8_t kind, hist; uint64_t ver, n, phys; int64_t time; uint32_t xr, grp;         /* xr OV_BASE: a data segment */
+    uint64_t at, rows, bytes;                                        /* its rows in the image (a packed image holds several changes); its share of the file */
+    uint8_t *rec; uint64_t reclen;                                   /* packed: its own record */
+} OvLog;
+typedef struct W5Over {
+    W5R **xr; uint32_t nx; uint64_t *xoff, *xlen; uint8_t *xhist;
+    OvLog *log; uint32_t nlog, nhist, at;                            /* nhist: entries of history come first; at: the entry the table is shown before */
+    OvRun *run; uint64_t nrun, rows;
+    uint32_t *inv;                                                   /* runs sorted by phys */
+    OvCol *col; uint32_t ncol;
+    uint64_t prows, nphys;                                           /* stored rows; numbers given out so far */
+    uint64_t version;
+    struct { uint64_t phys, n, at; uint32_t seg; } *ghost; uint32_t nghost;
+    int keep_all;                                                    /* fill OvCol.all in any case */
+} W5Over;
+
+static inline W5R *w5set_home(const W5Many *s, uint32_t col, uint32_t *lc) {   /* a segment that has the column: its name, type and settings */
+    if (s->col_group[col] != OV_NOGROUP) { *lc = s->col_local[col]; return s->gf[s->col_group[col]][0]; }
+    const OvCol *c = &s->ov->col[s->ov_col[col]];
+    *lc = c->hlc;
+    return s->ov->xr[c->hseg];
+}
+
+static inline int64_t ov_get(const WJDoc *d, int64_t o, const char *key) {
+    if (o < 0 || d->node[o].t != WJ_OBJ) return -1;
+    uint64_t *k, *v, l = strlen(key);
+    uint32_t m = wj_items(d, (uint64_t)o, &k, &v);
+    int64_t got = -1;
+    for (uint32_t j = 0; j < m; j++) if (d->node[k[j]].v.s.b == l && !memcmp(d->text + d->node[k[j]].v.s.a, key, l)) got = (int64_t)v[j];
+    free(k); free(v);
+    return got;
+}
+static inline uint64_t ov_int(const WJDoc *d, int64_t o, const char *key) { int64_t x = ov_get(d, o, key); return x >= 0 && d->node[x].t == WJ_INT && d->node[x].v.i > 0 ? (uint64_t)d->node[x].v.i : 0; }
+static inline int ov_is(const WJDoc *d, int64_t x, const char *t) { return x >= 0 && d->node[x].t == WJ_STR && d->node[x].v.s.b == strlen(t) && !memcmp(d->text + d->node[x].v.s.a, t, strlen(t)); }
+/* the record of an image, parsed -> its root, or -1 */
+static inline int64_t ov_meta(const W5R *r, WJDoc *d) {
+    for (uint32_t q = 0; q < w5r_next(r); q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fo; uint64_t dl;
+        w5r_ext(r, q, &nm, &nl, &c, &cr, &fo, &dt, &dl);
+        if (nl == 11 && !memcmp(nm, "vcol.change", 11)) { int64_t x = wj_parse(d, dt, dl); return x >= 0 && d->node[x].t == WJ_OBJ ? x : -1; }
+    }
+    return -1;
+}
+static inline int64_t ov_rec(const W5Over *o, const OvLog *e, WJDoc *d) {
+    if (!e->rec) return ov_meta(o->xr[e->xr], d);
+    int64_t x = wj_parse(d, e->rec, e->reclen);
+    return x >= 0 && d->node[x].t == WJ_OBJ ? x : -1;
+}
+static int ov_u64s(W5R *r, uint32_t col, uint64_t start, uint64_t count, uint64_t **out, uint64_t *n, char *err, size_t errlen) {
+    W5Val v;
+    if (w5r_values(r, col, start, count, &v, err, errlen)) return -1;
+    if (v.kind != W5V_NUMBERS || v.k != 'u' || v.w != 8 || v.valid) { w5v_free(&v); return box_fail(err, errlen, "bad change image"); }
+    *out = (uint64_t *)v.data; *n = v.rows; v.data = NULL;
+    w5v_free(&v);
+    return 0;
+}
+/* the rows a change names: numbers in rising order, below `rows` */
+static int ov_positions(const W5Over *o, const OvLog *e, const WJDoc *d, int64_t m, uint64_t rows, uint64_t **out, uint64_t *n, char *err, size_t errlen) {
+    if (ov_get(d, m, "dummy") >= 0) { *out = (uint64_t *)box_xmalloc(8); *n = 0; return 0; }
+    uint32_t nl;
+    W5R *r = o->xr[e->xr];
+    const uint8_t *nm = w5r_name(r, 0, &nl);
+    if (nl != 10 || memcmp(nm, "vcol.c.row", 10)) return box_fail(err, errlen, "bad change image");
+    if (ov_u64s(r, 0, e->at, e->rows, out, n, err, errlen)) return -1;
+    for (uint64_t q = 0; q < *n; q++) if ((*out)[q] >= rows || (q && (*out)[q] <= (*out)[q - 1])) { free(*out); *out = NULL; *n = 0; return box_fail(err, errlen, "a change names rows that are not there"); }
+    return 0;
+}
+
+static inline void ov_run_put(OvRun **r, uint64_t *n, uint64_t *cap, uint64_t phys, uint64_t len) {
+    if (!len) return;
+    if (*n && (*r)[*n - 1].phys + (*r)[*n - 1].n == phys) { (*r)[*n - 1].n += len; return; }
+    if (*n == *cap) { *cap = *cap * 2 + 16; *r = (OvRun *)realloc(*r, *cap * sizeof **r); if (!*r) abort(); }
+    (*r)[*n].phys = phys; (*r)[*n].n = len; (*r)[*n].view = *n ? (*r)[*n - 1].view + (*r)[*n - 1].n : 0; (*n)++;
+}
+static inline void ov_locate(const W5Over *o, const uint64_t *pos, uint64_t n, uint64_t *phys) {
+    uint64_t k = 0;
+    for (uint64_t q = 0; q < n; q++) { while (o->run[k].view + o->run[k].n <= pos[q]) k++; phys[q] = o->run[k].phys + (pos[q] - o->run[k].view); }
+}
+static void ov_take_out(W5Over *o, const uint64_t *pos, uint64_t n) {
+    OvRun *r = NULL; uint64_t nr = 0, cap = 0, q = 0;
+    for (uint64_t k = 0; k < o->nrun; k++) {
+        uint64_t at = o->run[k].view, end = at + o->run[k].n, ph = o->run[k].phys - at;
+        while (q < n && pos[q] < end) { ov_run_put(&r, &nr, &cap, ph + at, pos[q] - at); at = pos[q] + 1; q++; }
+        ov_run_put(&r, &nr, &cap, ph + at, end - at);
+    }
+    free(o->run); o->run = r; o->nrun = nr; o->rows -= n;
+}
+/* new rows, numbered from phys on, at these positions of the longer table */
+static void ov_put_in(W5Over *o, const uint64_t *pos, uint64_t n, uint64_t phys) {
+    OvRun *r = NULL; uint64_t nr = 0, cap = 0, k = 0, used = 0, at = 0, rows = o->rows + n, q = 0;
+    while (at < rows) {
+        if (q < n && pos[q] == at) { ov_run_put(&r, &nr, &cap, phys + q, 1); q++; at++; continue; }
+        uint64_t len = o->run[k].n - used, room = (q < n ? pos[q] : rows) - at;
+        if (len > room) len = room;
+        ov_run_put(&r, &nr, &cap, o->run[k].phys + used, len);
+        used += len; at += len;
+        if (used == o->run[k].n) { k++; used = 0; }
+    }
+    free(o->run); o->run = r; o->nrun = nr; o->rows = rows;
+}
+static void ov_cut(W5Over *o, uint64_t n) {                          /* the last n rows go */
+    o->rows -= n;
+    while (n) { OvRun *l = &o->run[o->nrun - 1]; if (l->n > n) { l->n -= n; n = 0; } else { n -= l->n; o->nrun--; } }
+}
+static inline void ov_cell(OvCol *c, uint64_t phys, uint32_t seg, uint32_t lc, uint64_t at) {
+    if (c->n == c->cap) { c->cap = c->cap * 2 + 64; c->c = (OvCell *)realloc(c->c, c->cap * sizeof *c->c); if (!c->c) abort(); }
+    c->c[c->n++] = (OvCell){phys, at, seg, lc};
+}
+static inline OvCol *ov_new_col(W5Over *o) { o->col = (OvCol *)realloc(o->col, (o->ncol + 1) * sizeof *o->col); if (!o->col) abort(); memset(&o->col[o->ncol], 0, sizeof *o->col); return &o->col[o->ncol++]; }
+static inline const uint8_t *ov_col_name(const W5Many *s, const OvCol *c, uint32_t *nl) { return c->grp != OV_NOGROUP ? w5r_name(s->gf[c->grp][0], c->lc, nl) : w5r_name(s->ov->xr[c->hseg], c->hlc, nl); }
+static inline int ov_in_list(const WJDoc *d, int64_t a, const uint8_t *nm, uint32_t nl) {
+    if (a < 0 || d->node[a].t != WJ_ARR) return 0;
+    uint64_t c = (uint64_t)a + 1;
+    for (uint32_t k = 0; k < d->node[a].n; k++, c = wj_next(d, c)) if (d->node[c].t == WJ_STR && d->node[c].v.s.b == nl && !memcmp(d->text + d->node[c].v.s.a, nm, nl)) return 1;
+    return 0;
+}
+/* a column of an image, if the change e has it: a packed image has the columns of all its changes */
+static inline int64_t ov_has_col(const W5Over *o, const OvLog *e, const WJDoc *d, int64_t m, const uint8_t *nm, uint32_t nl) {
+    int64_t c = w5r_find_name(o->xr[e->xr], nm, nl);
+    return c >= 0 && e->rec && !ov_in_list(d, ov_get(d, m, "cols"), nm, nl) ? -1 : c;
+}
+/* the column of a change with the old or new values of column nm (-1: none; with OV_OLD: as differences), and its set mask (NULL: every row) */
+static int ov_image_col(const W5Over *o, const OvLog *e, const WJDoc *d, int64_t rec, const uint8_t *nm, uint32_t nl, int64_t *lc, uint8_t **mask, char *err, size_t errlen) {
+    char *t = (char *)box_xmalloc(nl + 10);
+    memcpy(t, "vcol.set.", 9); memcpy(t + 9, nm, nl);
+    *mask = NULL;
+    *lc = ov_has_col(o, e, d, rec, nm, nl);
+    int64_t m = ov_has_col(o, e, d, rec, (const uint8_t *)t, nl + 9);
+    if (*lc < 0 && e->hist && e->kind == OV_UPDATE) { memcpy(t, "vcol.old.", 9); *lc = ov_has_col(o, e, d, rec, (const uint8_t *)t, nl + 9); if (*lc >= 0) *lc |= OV_OLD; }
+    free(t);
+    if (m < 0) return 0;
+    W5Val v;
+    if (w5r_values(o->xr[e->xr], (uint32_t)m, e->at, e->rows, &v, err, errlen)) return -1;
+    if (v.kind != W5V_NUMBERS || v.w != 1 || v.valid) { w5v_free(&v); return box_fail(err, errlen, "bad change image"); }
+    *mask = v.data; v.data = NULL; w5v_free(&v);
+    return 0;
+}
+/* every column a list of names in the record names: hidden or shown again */
+static inline void ov_hide(W5Many *s, const WJDoc *d, int64_t list) {
+    for (uint32_t k = 0; k < s->ov->ncol; k++) { uint32_t nl; const uint8_t *nm; if (s->ov->col[k].hidden) continue; nm = ov_col_name(s, &s->ov->col[k], &nl); if (ov_in_list(d, list, nm, nl)) s->ov->col[k].hidden = 1; }
+}
+/* cells of an image for these stored rows: of every shown column that the image has (or, whole: of every shown column; those without a value are lost) */
+static int ov_cells(W5Many *s, const OvLog *e, const WJDoc *d, int64_t m, const uint64_t *phys, uint64_t n, int whole, char *err, size_t errlen) {
+    W5Over *o = s->ov;
+    int64_t lost = ov_get(d, m, "lost");
+    for (uint32_t k = 0; k < o->ncol; k++) {
+        if (o->col[k].hidden) continue;
+        uint32_t nl; int64_t lc; uint8_t *mask;
+        const uint8_t *nm = ov_col_name(s, &o->col[k], &nl);
+        if (ov_image_col(o, e, d, m, nm, nl, &lc, &mask, err, errlen)) return -1;
+        if (lc >= 0) for (uint64_t q = 0; q < n; q++) { if (mask && !mask[q]) ov_cell(&o->col[k], phys[q], OV_LOST, 0, 0); else ov_cell(&o->col[k], phys[q], e->xr, (uint32_t)lc, e->at + q); }
+        else if (whole || ov_in_list(d, lost, nm, nl)) for (uint64_t q = 0; q < n; q++) ov_cell(&o->col[k], phys[q], OV_LOST, 0, 0);
+        free(mask);
+    }
+    return 0;
+}
+static inline uint64_t ov_ghosts(W5Over *o, const OvLog *e, uint64_t n) {
+    o->ghost = realloc(o->ghost, (o->nghost + 1) * sizeof *o->ghost);
+    if (!o->ghost) abort();
+    uint64_t p = o->nphys;
+    o->ghost[o->nghost].phys = p; o->ghost[o->nghost].n = n; o->ghost[o->nghost].seg = e->xr; o->ghost[o->nghost].at = e->at; o->nghost++;
+    o->nphys += n;
+    return p;
+}
+static inline void ov_add_group(W5Over *o, const W5Many *s, uint32_t g) { for (uint32_t c = 0; c < w5r_ncols(s->gf[g][0]); c++) { OvCol *n = ov_new_col(o); n->grp = g; n->lc = c; } }
+
+/* one entry of the log, forwards */
+static int ov_forward(W5Many *s, const OvLog *e, char *err, size_t errlen) {
+    W5Over *o = s->ov;
+    if (e->xr == OV_BASE) {
+        if (e->kind == OV_ADD) ov_add_group(o, s, e->grp);
+        else { uint64_t cap = o->nrun; ov_run_put(&o->run, &o->nrun, &cap, e->phys, e->n); o->rows += e->n; }
+        return 0;
+    }
+    if (e->kind == OV_APPEND || e->kind == OV_ADD || e->kind == OV_SCOPES) return 0;       /* a note only: the data segment after it does it */
+    W5R *x = o->xr[e->xr];
+    WJDoc d; wj_init(&d);
+    int64_t m = ov_rec(o, e, &d);
+    uint64_t *pos = NULL, n = 0;
+    int rc = -1;
+    if (m < 0) { box_fail(err, errlen, "bad change image"); goto out; }
+    if (e->kind == OV_DROP) { ov_hide(s, &d, ov_get(&d, m, "names")); rc = 0; goto out; }
+    if (e->kind == OV_INSERT) {
+        if (ov_positions(o, e, &d, m, o->rows + e->rows, &pos, &n, err, errlen)) goto out;
+        uint64_t p = ov_ghosts(o, e, n), *ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+        for (uint64_t q = 0; q < n; q++) ph[q] = p + q;
+        ov_put_in(o, pos, n, p);
+        rc = ov_cells(s, e, &d, m, ph, n, 1, err, errlen);
+        free(ph);
+        goto out;
+    }
+    if (ov_positions(o, e, &d, m, o->rows, &pos, &n, err, errlen)) goto out;
+    if (e->kind == OV_DELETE) { ov_take_out(o, pos, n); rc = 0; goto out; }
+    uint64_t *ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+    ov_locate(o, pos, n, ph);
+    /* the new values stand under the names of their columns; "vcol.set" masks and "lost" say what a version keeps and are not for this direction */
+    rc = 0;
+    for (uint32_t k = 0; k < o->ncol; k++) {
+        if (o->col[k].hidden) continue;
+        uint32_t nl;
+        const uint8_t *nm = ov_col_name(s, &o->col[k], &nl);
+        int64_t lc = w5r_find_name(x, nm, nl);
+        if (lc >= 0) for (uint64_t q = 0; q < n; q++) ov_cell(&o->col[k], ph[q], e->xr, (uint32_t)lc, q);
+    }
+    free(ph);
+out:
+    free(pos); wj_free(&d);
+    return rc;
+}
+/* one entry of history, backwards */
+static int ov_backward(W5Many *s, const OvLog *e, char *err, size_t errlen) {
+    W5Over *o = s->ov;
+    if (e->kind == OV_SCOPES) return 0;
+    W5R *x = o->xr[e->xr];
+    WJDoc d; wj_init(&d);
+    int64_t m = ov_rec(o, e, &d);
+    uint64_t *pos = NULL, n = 0, *ph = NULL;
+    int rc = -1;
+    if (m < 0) { box_fail(err, errlen, "bad history image"); goto out; }
+    switch (e->kind) {
+    case OV_APPEND: if (e->n > o->rows) { box_fail(err, errlen, "bad history image"); goto out; } ov_cut(o, e->n); rc = 0; goto out;
+    case OV_ADD: ov_hide(s, &d, ov_get(&d, m, "names")); rc = 0; goto out;
+    case OV_INSERT: if (ov_positions(o, e, &d, m, o->rows, &pos, &n, err, errlen)) goto out; ov_take_out(o, pos, n); rc = 0; goto out;
+    case OV_DELETE: {
+        if (ov_positions(o, e, &d, m, o->rows + e->rows, &pos, &n, err, errlen)) goto out;
+        uint64_t p = ov_ghosts(o, e, n);
+        ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+        for (uint64_t q = 0; q < n; q++) ph[q] = p + q;
+        ov_put_in(o, pos, n, p);
+        rc = ov_cells(s, e, &d, m, ph, n, 1, err, errlen);
+        goto out;
+    }
+    case OV_UPDATE:
+        if (ov_positions(o, e, &d, m, o->rows, &pos, &n, err, errlen)) goto out;
+        ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+        ov_locate(o, pos, n, ph);
+        rc = ov_cells(s, e, &d, m, ph, n, 0, err, errlen);
+        goto out;
+    case OV_DROP: {                                                  /* the image holds the whole column; none of it kept: the column does not come back */
+        if (ov_positions(o, e, &d, m, o->rows, &pos, &n, err, errlen)) goto out;
+        ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+        ov_locate(o, pos, n, ph);
+        for (uint32_t c = 0; c < w5r_ncols(x); c++) {
+            uint32_t nl; int64_t lc; uint8_t *mask;
+            const uint8_t *nm = w5r_name(x, c, &nl);
+            if (nl >= 5 && !memcmp(nm, "vcol.", 5) && !ov_in_list(&d, ov_get(&d, m, "names"), nm, nl)) continue;
+            if (e->rec && !ov_in_list(&d, ov_get(&d, m, "cols"), nm, nl)) continue;
+            if (n != o->rows) { box_fail(err, errlen, "bad history image"); goto out; }
+            if (ov_image_col(o, e, &d, m, nm, nl, &lc, &mask, err, errlen)) goto out;
+            OvCol *k = ov_new_col(o);
+            k->grp = OV_NOGROUP; k->hseg = e->xr; k->hlc = c;
+            for (uint64_t q = 0; q < n; q++) { if (mask && !mask[q]) ov_cell(k, ph[q], OV_LOST, 0, 0); else ov_cell(k, ph[q], e->xr, c, e->at + q); }
+            free(mask);
+        }
+        rc = 0;
+        goto out;
+    }
+    }
+    box_fail(err, errlen, "bad history image");
+out:
+    free(pos); free(ph); wj_free(&d);
+    return rc;
+}
+/* cells that changes from entry `from` on overwrite or remove, and that the first of these changes did not keep, are lost to the table as it was before */
+typedef struct { uint64_t phys; uint32_t kept, no; } OvTouch;
+static int cmp_touch(const void *a, const void *b) { const OvTouch *x = a, *y = b; return x->phys < y->phys ? -1 : x->phys > y->phys ? 1 : x->no < y->no ? -1 : x->no > y->no; }
+static int ov_mark_lost(W5Many *s, uint32_t from, char *err, size_t errlen) {
+    W5Over *o = s->ov, sim = *o;
+    uint32_t nc = o->ncol;
+    OvTouch **t = (OvTouch **)box_xcalloc((nc + 1) * sizeof *t);
+    uint64_t *tn = (uint64_t *)box_xcalloc((nc + 1) * 8), *tc = (uint64_t *)box_xcalloc((nc + 1) * 8);
+    uint8_t *gone = (uint8_t *)box_xcalloc(nc + 1);
+    sim.run = (OvRun *)box_xmalloc((o->nrun + 1) * sizeof *sim.run);
+    memcpy(sim.run, o->run, o->nrun * sizeof *sim.run);
+    int rc = -1;
+    uint32_t no = 0;
+    for (uint32_t i = from; i < o->nlog; i++) {
+        const OvLog *e = &o->log[i];
+        no++;
+        if (e->xr == OV_BASE) { if (e->kind == OV_APPEND) { uint64_t cap = sim.nrun; ov_run_put(&sim.run, &sim.nrun, &cap, e->phys, e->n); sim.rows += e->n; } continue; }
+        if (e->kind == OV_APPEND || e->kind == OV_ADD || e->kind == OV_SCOPES) continue;
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_rec(o, e, &d);
+        uint64_t *pos = NULL, n = 0, *ph = NULL;
+        if (m < 0) { wj_free(&d); box_fail(err, errlen, "bad change image"); goto out; }
+        if (e->kind == OV_INSERT) {
+            if (ov_positions(o, e, &d, m, sim.rows + e->rows, &pos, &n, err, errlen)) { wj_free(&d); goto out; }
+            ov_put_in(&sim, pos, n, sim.nphys); sim.nphys += n;
+            free(pos); wj_free(&d);
+            continue;
+        }
+        if (e->kind != OV_DROP || ov_get(&d, m, "dummy") < 0) {
+            if (ov_positions(o, e, &d, m, sim.rows, &pos, &n, err, errlen)) { wj_free(&d); goto out; }
+            ph = (uint64_t *)box_xmalloc(n * 8 + 8);
+            ov_locate(&sim, pos, n, ph);
+        }
+        int64_t lost = ov_get(&d, m, "lost"), names = ov_get(&d, m, "names");
+        for (uint32_t k = 0; k < nc; k++) {
+            if (o->col[k].hidden || gone[k]) continue;
+            uint32_t nl; int64_t lc; uint8_t *mask = NULL;
+            const uint8_t *nm = ov_col_name(s, &o->col[k], &nl);
+            if (e->kind == OV_DROP && !ov_in_list(&d, names, nm, nl)) continue;
+            if (ov_image_col(o, e, &d, m, nm, nl, &lc, &mask, err, errlen)) { free(pos); free(ph); wj_free(&d); goto out; }
+            if (e->kind == OV_UPDATE && lc < 0) { free(mask); continue; }
+            int keep = e->ver && !ov_in_list(&d, lost, nm, nl);
+            if (e->kind == OV_DROP) { gone[k] = 1; if (!keep) { o->col[k].hidden = 1; free(mask); continue; } if (!mask) continue; }
+            if (tn[k] + n > tc[k]) { tc[k] = (tn[k] + n) * 2; t[k] = (OvTouch *)realloc(t[k], tc[k] * sizeof **t); if (!t[k]) abort(); }
+            for (uint64_t q = 0; q < n; q++) t[k][tn[k]++] = (OvTouch){ph[q], keep && (!mask || mask[q]), no};
+            free(mask);
+        }
+        if (e->kind == OV_DELETE) ov_take_out(&sim, pos, n);
+        free(pos); free(ph); wj_free(&d);
+    }
+    for (uint32_t k = 0; k < nc; k++) {
+        if (tn[k]) qsort(t[k], tn[k], sizeof **t, cmp_touch);
+        for (uint64_t q = 0; q < tn[k]; q++) if ((!q || t[k][q].phys != t[k][q - 1].phys) && !t[k][q].kept) ov_cell(&o->col[k], t[k][q].phys, OV_LOST, 1, 0);      /* 1: lost only once the waiting changes are folded in */
+    }
+    rc = 0;
+out:
+    for (uint32_t k = 0; k < nc; k++) free(t[k]);
+    free(t); free(tn); free(tc); free(gone); free(sim.run);
+    return rc;
+}
+/* cells sorted by row; of several for one row the one added last */
+static void ov_settle(OvCol *c, int keep_all) {
+    int up = 1;
+    for (uint64_t q = 0; q < c->n; q++) { keep_all |= c->c[q].seg != OV_LOST && (c->c[q].lc & OV_OLD); if (q) up &= c->c[q - 1].phys < c->c[q].phys; }
+    if (!up) {
+        OvCell *a = c->c, *b = (OvCell *)box_xmalloc(c->n * sizeof *b);   /* a stable merge sort */
+        for (uint64_t w = 1; w < c->n; w *= 2) {
+            for (uint64_t lo = 0; lo < c->n; lo += 2 * w) {
+                uint64_t m = lo + w < c->n ? lo + w : c->n, hi = lo + 2 * w < c->n ? lo + 2 * w : c->n, i = lo, j = m, at = lo;
+                while (i < m || j < hi) b[at++] = j >= hi || (i < m && a[i].phys <= a[j].phys) ? a[i++] : a[j++];
+            }
+            OvCell *x = a; a = b; b = x;
+        }
+        free(b);
+        c->c = a; c->cap = c->n;
+    }
+    if (keep_all && c->n) { c->all = (OvCell *)box_xmalloc(c->n * sizeof *c->all); memcpy(c->all, c->c, c->n * sizeof *c->all); c->nall = c->n; }
+    uint64_t m = 0;
+    if (!up) { for (uint64_t q = 0; q < c->n; q++) if (q + 1 == c->n || c->c[q + 1].phys != c->c[q].phys) c->c[m++] = c->c[q]; c->n = m; }
+}
+static const OvRun *g_ov_sort;                                       /* qsort has no context; the opener holds ov_sort_lock */
+static pthread_mutex_t ov_sort_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cmp_inv(const void *a, const void *b) { uint64_t x = g_ov_sort[*(const uint32_t *)a].phys, y = g_ov_sort[*(const uint32_t *)b].phys; return x < y ? -1 : x > y; }
+
+static void ov_free(W5Over *o) {
+    if (!o) return;
+    for (uint32_t k = 0; k < o->nx; k++) w5r_close(o->xr[k]);
+    for (uint32_t k = 0; k < o->ncol; k++) { free(o->col[k].c); free(o->col[k].all); }
+    for (uint32_t k = 0; k < o->nlog; k++) free(o->log[k].rec);
+    free(o->xr); free(o->xoff); free(o->xlen); free(o->xhist); free(o->log); free(o->run); free(o->inv); free(o->col); free(o->ghost); free(o);
+}
+/* reads the log of a version 4 trailer and shows the table as it is now (version 0, entry -1), as it was before change `version`, or before entry `entry`;
+   entry -2 - i: before entry i, but as it can be read once all waiting changes are folded in */
+static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entry, char *err, size_t errlen) {
+    W5Over *o = s->ov = (W5Over *)box_xcalloc(sizeof *o);
+    uint32_t nf = 0;
+    for (uint32_t k = 0; k < t->nseg; k++) nf += t->seg[k].flags != 0;
+    o->xr = (W5R **)box_xcalloc((nf + 1) * sizeof *o->xr);
+    o->xoff = (uint64_t *)box_xcalloc((nf + 1) * 8); o->xlen = (uint64_t *)box_xcalloc((nf + 1) * 8); o->xhist = (uint8_t *)box_xcalloc(nf + 1);
+    uint64_t room = (uint64_t)t->nseg + 1;
+    o->log = (OvLog *)box_xcalloc(room * sizeof *o->log);
+    o->prows = o->nphys = s->prows;
+    uint8_t *seen = (uint8_t *)box_xcalloc(t->ngroups + 1);
+    uint64_t noted = 0, first_rows = 0, last_ver = 0;
+    for (uint32_t k = 0; k < t->nseg; k++) {
+        const W5Seg *g = &t->seg[k];
+        OvLog *e = &o->log[o->nlog];
+        if (!g->flags) {
+            int fresh = !seen[g->group];
+            seen[g->group] = 1;
+            if (!k) { if (g->group || g->row_start) { free(seen); return box_fail(err, errlen, "bad order of segments"); } first_rows = g->nrows; continue; }
+            if (g->group && !fresh) continue;                        /* rows of another group: the segment of group 0 stands for them */
+            if (g->group && g->row_start) { free(seen); return box_fail(err, errlen, "bad order of segments"); }
+            e->kind = g->group ? OV_ADD : OV_APPEND; e->xr = OV_BASE; e->grp = g->group; e->n = g->nrows; e->phys = g->row_start; e->ver = noted;
+            noted = 0; o->nlog++;
+            continue;
+        }
+        W5R *x = w5r_open(s->path, g->off, g->len, s->profile, err, errlen);
+        if (!x) { free(seen); return -1; }
+        uint32_t xi = o->nx++;
+        o->xr[xi] = x; o->xoff[xi] = g->off; o->xlen[xi] = g->len; o->xhist[xi] = g->flags == 2;
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_meta(x, &d), ps = -1;
+        int pack = m >= 0 && g->flags == 2 && ov_is(&d, ov_get(&d, m, "kind"), "pack"), bad = m < 0 || w5r_rows(x) != g->nrows;
+        if (pack) { ps = ov_get(&d, m, "parts"); bad |= ps < 0 || d.node[ps].t != WJ_ARR || !d.node[ps].n; }
+        uint64_t np = pack && !bad ? d.node[ps].n : 1, at = 0, c = (uint64_t)ps + 1;
+        if (o->nlog + np + (t->nseg - k) > room) {
+            room = (o->nlog + np + t->nseg) * 2;
+            o->log = (OvLog *)realloc(o->log, room * sizeof *o->log);
+            if (!o->log) abort();
+            memset(o->log + o->nlog, 0, (room - o->nlog) * sizeof *o->log);
+        }
+        for (uint64_t p = 0; p < np && !bad; p++, c = pack ? wj_next(&d, c) : c) {
+            int64_t r = pack ? (int64_t)c : m, kd = ov_get(&d, r, "kind");
+            e = &o->log[o->nlog];
+            for (uint32_t q = 1; q < sizeof ov_names / sizeof *ov_names; q++) if (ov_is(&d, kd, ov_names[q])) e->kind = (uint8_t)q;
+            e->xr = xi; e->hist = g->flags == 2; e->ver = ov_int(&d, r, "version"); e->time = (int64_t)ov_int(&d, r, "time"); e->n = ov_int(&d, r, "rows");
+            e->at = at; e->rows = pack ? ov_int(&d, r, "n") : w5r_rows(x);
+            e->bytes = pack ? (uint64_t)((double)g->len * (double)(e->rows + 1) / (double)(w5r_rows(x) + np)) : g->len;
+            if (e->rows > w5r_rows(x) - at) { bad = 1; break; }
+            at += e->rows;
+            if (pack) { WJBuf t2 = {0}; bad = wj_dump(&d, c, 0, &t2) != 0; e->rec = t2.p; e->reclen = t2.n; }
+            bad |= !e->kind || (e->hist && o->nlog != o->nhist) || e->ver > INT64_MAX || (e->ver && e->ver < last_ver);
+            if (e->ver) last_ver = e->ver;
+            o->nhist += e->hist; o->nlog++;
+            noted = !e->hist && ov_get(&d, r, "with") >= 0 ? e->ver : 0;
+        }
+        wj_free(&d);
+        if (bad) { free(seen); return box_fail(err, errlen, "bad change image"); }
+    }
+    free(seen);
+    int64_t stop = o->nlog;
+    int lossy = version != 0;                                        /* as a reader of a version sees it: what no version keeps is lost */
+    if (entry <= -2) { lossy = 1; o->keep_all = 1; entry = -2 - entry; }
+    if (entry >= 0) stop = entry < (int64_t)o->nlog ? entry : o->nlog;
+    if (version) {
+        for (stop = 0; stop < (int64_t)o->nlog && o->log[stop].ver != version; stop++) {}
+        if (stop == (int64_t)o->nlog) return box_fail(err, errlen, "no version %llu in this file", (unsigned long long)version);
+    }
+    o->at = (uint32_t)stop; o->version = version;
+    uint64_t cap = 0;
+    ov_run_put(&o->run, &o->nrun, &cap, 0, first_rows); o->rows = first_rows;
+    ov_add_group(o, s, 0);
+    for (uint32_t i = o->nhist; i < o->nlog && (int64_t)i < stop; i++) {
+        if (ov_forward(s, &o->log[i], err, errlen)) return -1;
+    }
+    if (lossy) {
+        if (ov_mark_lost(s, stop > o->nhist ? (uint32_t)stop : o->nhist, err, errlen)) return -1;
+        for (int64_t i = (int64_t)o->nhist - 1; i >= stop; i--) if (ov_backward(s, &o->log[i], err, errlen)) return -1;
+    }
+    for (uint32_t k = 0; k < o->ncol; k++) ov_settle(&o->col[k], o->keep_all);
+    if (o->nrun > 0xFFFFFFFEu) return box_fail(err, errlen, "too many changes");
+    o->inv = (uint32_t *)box_xmalloc((o->nrun + 1) * 4);
+    for (uint64_t k = 0; k < o->nrun; k++) o->inv[k] = (uint32_t)k;
+    pthread_mutex_lock(&ov_sort_lock);
+    g_ov_sort = o->run;
+    qsort(o->inv, o->nrun, 4, cmp_inv);
+    pthread_mutex_unlock(&ov_sort_lock);
+    s->rows = o->rows;
+    return 0;
+}
+static inline uint64_t ov_run_of(const W5Over *o, uint64_t row) { uint64_t lo = 0, hi = o->nrun; while (hi - lo > 1) { uint64_t mid = lo + (hi - lo) / 2; if (o->run[mid].view <= row) lo = mid; else hi = mid; } return lo; }
+static inline uint64_t ov_phys(const W5Over *o, uint64_t row) { const OvRun *r = &o->run[ov_run_of(o, row)]; return r->phys + (row - r->view); }
+/* the row a reader sees a stored row as, -1: it is deleted */
+static inline int64_t ov_view(const W5Over *o, uint64_t phys) {
+    if (!o->nrun) return -1;
+    uint64_t lo = 0, hi = o->nrun;
+    while (hi - lo > 1) { uint64_t mid = lo + (hi - lo) / 2; if (o->run[o->inv[mid]].phys <= phys) lo = mid; else hi = mid; }
+    const OvRun *r = &o->run[o->inv[lo]];
+    return phys >= r->phys && phys < r->phys + r->n ? (int64_t)(r->view + (phys - r->phys)) : -1;
+}
+static inline uint64_t ov_cell_from(const OvCol *c, uint64_t phys) { uint64_t lo = 0, hi = c->n; while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (c->c[mid].phys < phys) lo = mid + 1; else hi = mid; } return lo; }
+static inline const OvCell *ov_cell_at(const OvCol *c, uint64_t phys) { uint64_t k = ov_cell_from(c, phys); return k < c->n && c->c[k].phys == phys ? &c->c[k] : NULL; }
+
+/* the place of a cell among all cells of its column, the next newer cell of the same row, -1: the stored row itself */
+static inline uint64_t ov_all_of(const OvCol *c, const OvCell *x) {
+    uint64_t lo = 0, hi = c->nall;
+    while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (c->all[mid].phys < x->phys) lo = mid + 1; else hi = mid; }
+    while (lo + 1 < c->nall && !(c->all[lo].seg == x->seg && c->all[lo].lc == x->lc && c->all[lo].at == x->at)) lo++;
+    return lo;
+}
+static inline int64_t ov_newer(const OvCol *c, uint64_t i) {
+    uint64_t p = c->all[i].phys;
+    while (i-- > 0 && c->all[i].phys == p) if (c->all[i].seg != OV_LOST || !c->all[i].lc) return (int64_t)i;
+    return -1;
+}
+
+/* where rows of a column are stored: pieces in the order they are read in, each a run of rows of the data segments or of one image */
+typedef struct { uint32_t seg, lc; uint64_t at, n, to; } OvPiece;
+typedef struct { OvPiece *p; uint64_t n, cap; } OvPieces;
+static inline void ov_piece(OvPieces *q, uint32_t seg, uint32_t lc, uint64_t at, uint64_t n, uint64_t to) {
+    if (q->n) { OvPiece *l = &q->p[q->n - 1]; if (l->seg == seg && l->lc == lc && l->at + l->n == at) { l->n += n; return; } }
+    if (q->n == q->cap) { q->cap = q->cap * 2 + 16; q->p = (OvPiece *)realloc(q->p, q->cap * sizeof *q->p); if (!q->p) abort(); }
+    q->p[q->n++] = (OvPiece){seg, lc, at, n, to};
+}
+static int ov_pieces(const W5Many *s, uint32_t col, uint64_t start, uint64_t count, uint64_t to, OvPieces *q, char *err, size_t errlen) {
+    if (!count) return 0;
+    if (!s->ov) { ov_piece(q, OV_BASE, 0, start, count, to); return 0; }
+    const W5Over *o = s->ov;
+    const OvCol *c = &o->col[s->ov_col[col]];
+    for (uint64_t k = ov_run_of(o, start); count; k++) {
+        uint64_t off = start - o->run[k].view, len = o->run[k].n - off, ph = o->run[k].phys + off;
+        if (len > count) len = count;
+        start += len; count -= len;
+        uint64_t end = ph + len, x = c->n ? ov_cell_from(c, ph) : 0;
+        while (ph < end) {
+            uint64_t next = x < c->n && c->c[x].phys < end ? c->c[x].phys : end;
+            if (next > ph) {
+                if (ph >= o->prows || c->grp == OV_NOGROUP) goto lost;
+                ov_piece(q, OV_BASE, 0, ph, next - ph, to); to += next - ph; ph = next;
+            }
+            if (ph < end) {
+                if (c->c[x].seg == OV_LOST) goto lost;
+                if (c->c[x].lc & OV_OLD) ov_piece(q, OV_DIFF, 0, ov_all_of(c, &c->c[x]), 1, to);
+                else ov_piece(q, c->c[x].seg, c->c[x].lc, c->c[x].at, 1, to);
+                to++; ph++; x++;
+            }
+        }
+    }
+    return 0;
+lost: {
+        uint32_t nl; const uint8_t *nm = w5set_col_name(s, col, &nl);
+        return box_fail(err, errlen, "column '%.*s': version %llu asks for old values that were not kept", (int)(nl > 100 ? 100 : nl), nm, (unsigned long long)o->version);
+    }
+}
+static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen);
+static int cmp_piece(const void *a, const void *b) {
+    const OvPiece *x = a, *y = b;
+    if (x->seg != y->seg) return x->seg < y->seg ? 1 : -1;            /* the data segments first */
+    if (x->lc != y->lc) return x->lc < y->lc ? -1 : 1;
+    if (x->at != y->at) return x->at < y->at ? -1 : 1;
+    return x->to < y->to ? -1 : x->to > y->to;
+}
+static int cmp_pick_to(const void *a, const void *b) { const OvPiece *x = a, *y = b; return x->to < y->to ? -1 : x->to > y->to; }
+
+/* ---- old values as differences from the next newer value (SPEC section 19.13): of numbers new - old in wrapping integers, of floats and bools the bits that differ, of
+ * texts, documents and files a list of copied and new bytes, of arrays the elements as of numbers. Where the newer value is null, or an array has another shape, the
+ * old value itself. Labels are always kept whole. */
+static inline uint64_t old_get(const uint8_t *p, int w) { uint64_t x = 0; memcpy(&x, p, (size_t)w); return x; }      /* the low w bytes decide, on any machine we run on */
+/* a = b - a, or a = a ^ b: the same step makes and undoes a difference */
+static void old_mix(uint8_t *a, const uint8_t *b, uint64_t n, int w, int bits) {
+    if (bits) { for (uint64_t k = 0; k < n * (uint64_t)w; k++) a[k] ^= b[k]; return; }
+    for (uint64_t k = 0; k < n; k++) { uint64_t x = old_get(b + k * (uint64_t)w, w) - old_get(a + k * (uint64_t)w, w); memcpy(a + k * (uint64_t)w, &x, (size_t)w); }
+}
+static inline int old_width(const W5Val *v) { return v->kind == W5V_CHAR ? 4 : v->kind == W5V_DATETIME || v->kind == W5V_DECIMAL ? 8 : v->w; }
+/* a (values or differences) and the newer values b, of one row each -> differences or values, in place. 0 when the two do not go together */
+static int old_mix_val(W5Val *a, const W5Val *b) {
+    if (a->rows != b->rows || a->kind != b->kind) return 0;
+    if (a->kind == W5V_CLIPS) return old_mix_val(a->video, b->video) && old_mix_val(a->audio, b->audio);
+    int w = old_width(b), bits = b->k == 'f' || b->k == 'b';
+    if (w != 1 && w != 2 && w != 4 && w != 8) return 0;
+    if (a->kind == W5V_ARRAY) {
+        if (a->w != w || a->ndim != b->ndim) return 0;
+        uint64_t *x = varr_starts(a), *y = varr_starts(b);
+        for (uint64_t r = 0; r < a->rows; r++) {
+            if ((a->valid && !a->valid[r]) || (b->valid && !b->valid[r])) continue;
+            if (memcmp(a->fixed ? a->shape : a->shapes + r * a->ndim, b->fixed ? b->shape : b->shapes + r * b->ndim, a->ndim * 4)) continue;
+            old_mix(a->data + x[r] * (uint64_t)w, b->data + y[r] * (uint64_t)w, x[r + 1] - x[r], w, bits);
+        }
+        free(x); free(y);
+        return 1;
+    }
+    if (a->kind != W5V_NUMBERS && a->kind != W5V_DATETIME && a->kind != W5V_DECIMAL && a->kind != W5V_CHAR) return 0;
+    if (old_width(a) != w) return 0;
+    for (uint64_t r = 0; r < a->rows; r++) if (!(a->valid && !a->valid[r]) && !(b->valid && !b->valid[r])) old_mix(a->data + r * (uint64_t)w, b->data + r * (uint64_t)w, 1, w, bits);
+    return 1;
+}
+static inline void old_num(box_Buf *b, uint64_t v) { uint8_t t[10]; int n = 0; do { t[n] = (uint8_t)(v & 127); v >>= 7; if (v) t[n] |= 128; n++; } while (v); box_put(b, t, (uint64_t)n); }
+static inline int old_take(const uint8_t **p, const uint8_t *e, uint64_t *v) {
+    *v = 0;
+    for (int s = 0; s < 63; s += 7) { if (*p >= e) return -1; uint8_t c = *(*p)++; *v |= (uint64_t)(c & 127) << s; if (!(c & 128)) return 0; }
+    return -1;
+}
+/* old bytes from new ones: nothing (they are the same), 0 and the old bytes, or 1, their number, the bytes at the front and at the end that both have, and for the middle:
+   a number of new bytes, these bytes, a number of bytes to copy, where from (from the end of the last copy on, zigzag), and so on */
+#define OLD_BLOCK 16
+static inline uint32_t old_hash(const uint8_t *p, int bits) { uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, p + 8, 8); return (uint32_t)(((a ^ (b * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull) >> (64 - bits)); }
+static void old_patch(const uint8_t *old, uint64_t on, const uint8_t *new, uint64_t nn, box_Buf *b) {
+    uint64_t pre = 0, suf = 0, least = on < nn ? on : nn, first = b->n;
+    if (on == nn && (!on || !memcmp(old, new, on))) return;
+    while (pre < least && old[pre] == new[pre]) pre++;
+    while (suf < least - pre && old[on - 1 - suf] == new[nn - 1 - suf]) suf++;
+    uint8_t one = 1, zero = 0;
+    box_put(b, &one, 1); old_num(b, on); old_num(b, pre); old_num(b, suf);
+    uint64_t at = pre, end = on - suf, lit = pre, last = pre;
+    if (end - pre >= OLD_BLOCK && nn >= OLD_BLOCK && nn < 1ull << 40) {
+        int bits = 8;
+        while (bits < 22 && (1ull << bits) < nn / OLD_BLOCK * 2) bits++;
+        uint64_t *t = (uint64_t *)box_xcalloc((1ull << bits) * 8);
+        for (uint64_t k = 0; k + OLD_BLOCK <= nn; k += OLD_BLOCK) { uint32_t h = old_hash(new + k, bits); if (!t[h]) t[h] = k + 1; }
+        while (at + OLD_BLOCK <= end) {
+            uint64_t j = t[old_hash(old + at, bits)];
+            if (!j || memcmp(old + at, new + j - 1, OLD_BLOCK)) { at++; continue; }
+            uint64_t from = j - 1, len = OLD_BLOCK;
+            while (at > lit && from && old[at - 1] == new[from - 1]) { at--; from--; len++; }
+            while (at + len < end && from + len < nn && old[at + len] == new[from + len]) len++;
+            old_num(b, at - lit); box_put(b, old + lit, at - lit); old_num(b, len);
+            int64_t d = (int64_t)from - (int64_t)last;
+            old_num(b, (uint64_t)d << 1 ^ (uint64_t)(d >> 63));
+            at += len; lit = at; last = from + len;
+            if (b->n - first > on) break;
+        }
+        free(t);
+    }
+    if (end > lit) { old_num(b, end - lit); box_put(b, old + lit, end - lit); }
+    if (b->n - first > on) { b->n = first; box_put(b, &zero, 1); box_put(b, old, on); }
+}
+static int old_unpatch(const uint8_t *p, uint64_t pn, const uint8_t *new, uint64_t nn, box_Buf *b) {
+    if (!pn) { box_put(b, new, nn); return 0; }
+    const uint8_t *e = p + pn;
+    if (*p == 0) { box_put(b, p + 1, pn - 1); return 0; }
+    if (*p++ != 1) return -1;
+    uint64_t on, pre, suf, left, last;
+    if (old_take(&p, e, &on) || old_take(&p, e, &pre) || old_take(&p, e, &suf) || pre > nn || suf > nn - pre || pre > on || suf > on - pre) return -1;
+    box_put(b, new, pre);
+    left = on - pre - suf; last = pre;
+    while (p < e) {
+        uint64_t n, z;
+        if (old_take(&p, e, &n) || n > (uint64_t)(e - p) || n > left) return -1;
+        box_put(b, p, n); p += n; left -= n;
+        if (p == e) break;
+        if (old_take(&p, e, &n) || old_take(&p, e, &z) || n > left) return -1;
+        uint64_t from = last + ((z >> 1) ^ (0 - (z & 1)));
+        if (from > nn || n > nn - from) return -1;
+        box_put(b, new + from, n); left -= n; last = from + n;
+    }
+    if (left) return -1;
+    box_put(b, new + nn - suf, suf);
+    return 0;
+}
+/* differences p and the newer values v -> the old values, which p becomes. -1: they do not fit */
+static int old_undo(W5Val *p, const W5Val *v) {
+    if (p->rows != v->rows) return -1;
+    if (v->kind != W5V_BYTES) {
+        if (v->kind == W5V_LABELS) return -1;
+        W5Val a = *p;
+        if (v->kind == W5V_DATETIME || v->kind == W5V_DECIMAL || v->kind == W5V_CHAR) {           /* stored as whole numbers */
+            if (p->kind != W5V_NUMBERS || p->k != 'i' || p->w != old_width(v)) return -1;
+            a.kind = v->kind; a.w = v->w; a.k = v->k;
+        }
+        if (!old_mix_val(&a, v)) return -1;
+        *p = a;
+        W5Val *to[3] = {p, p->video, p->audio}; const W5Val *of[3] = {v, v->video, v->audio};
+        for (int z = 0; z < (v->kind == W5V_CLIPS ? 3 : 1); z++) { to[z]->k = of[z]->k; to[z]->w = of[z]->w; to[z]->dtype = of[z]->dtype; to[z]->unit = of[z]->unit; to[z]->places = of[z]->places; }
+        return 0;
+    }
+    if (p->kind != W5V_BYTES) return -1;
+    box_Buf b = {0};
+    uint64_t *ends = (uint64_t *)box_xmalloc(p->rows * 8 + 8);
+    uint8_t *formats = v->formats ? (uint8_t *)box_xcalloc(p->rows + 1) : NULL;
+    for (uint64_t r = 0; r < p->rows; r++) {
+        if (!(p->valid && !p->valid[r])) {
+            uint64_t a = r ? p->ends[r - 1] : 0, c = r ? v->ends[r - 1] : 0, at = b.n;
+            int none = v->valid && !v->valid[r];
+            if (old_unpatch(p->bytes + a, p->ends[r] - a, v->bytes + c, none ? 0 : v->ends[r] - c, &b)) { free(b.p); free(ends); free(formats); return -1; }
+            if (formats) formats[r] = w5_format_of(b.p + at, b.n - at);
+        }
+        ends[r] = b.n;
+    }
+    free(p->bytes); free(p->ends); free(p->formats);
+    p->bytes = b.p ? b.p : (uint8_t *)box_xmalloc(1); p->ends = ends; p->formats = formats; p->json = v->json; p->dtype = v->dtype;
+    return 0;
+}
+
+static int ov_old_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, int depth, W5Val *out, char *err, size_t errlen);
+static int ov_newer_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, int depth, W5Val *out, char *err, size_t errlen);
+/* reads the pieces: near ones together, then every row at its place. c: NULL without changes; grp, lcol: the stored column */
+static int ov_gather(W5Many *s, const OvCol *c, uint32_t grp, uint32_t lcol, int depth, OvPieces *q, W5Val *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof *out);
+#define OV_READ(seg_, lc_, a_, n_, o_) ((seg_) == OV_BASE ? base_rows(s, grp, lcol, a_, n_, o_, err, errlen) : w5r_values(s->ov->xr[seg_], lc_, a_, n_, o_, err, errlen))
+    if (q->n == 1 && q->p[0].seg != OV_DIFF) return OV_READ(q->p[0].seg, q->p[0].lc, q->p[0].at, q->p[0].n, out);
+    qsort(q->p, q->n, sizeof *q->p, cmp_piece);
+    W5Val *src = NULL; uint32_t ns = 0, cap = 0;
+    int rc = 0;
+    for (uint64_t i = 0; i < q->n && !rc;) {
+        uint64_t j = i + 1, a = q->p[i].at, end = a + q->p[i].n;
+        int diff = q->p[i].seg == OV_DIFF;
+        while (j < q->n && q->p[j].seg == q->p[i].seg && q->p[j].lc == q->p[i].lc && (diff || q->p[j].at <= end + 4096)) { uint64_t e2 = q->p[j].at + q->p[j].n; if (e2 > end) end = e2; j++; }
+        if (ns == cap) { cap = cap * 2 + 8; src = (W5Val *)realloc(src, cap * sizeof *src); if (!src) abort(); }
+        if (diff) {
+            uint64_t m = 0, *idx;
+            for (uint64_t k = i; k < j; k++) m += q->p[k].n;
+            idx = (uint64_t *)box_xmalloc(m * 8 + 8); m = 0;
+            for (uint64_t k = i; k < j; k++) { uint64_t from = q->p[k].at; q->p[k].at = m; for (uint64_t z = 0; z < q->p[k].n; z++) idx[m++] = from + z; }
+            rc = ov_old_read(s, c, idx, m, depth + 1, &src[ns], err, errlen);
+            free(idx);
+            a = 0;
+        } else rc = OV_READ(q->p[i].seg, q->p[i].lc, a, end - a, &src[ns]);
+        if (!rc) { for (uint64_t k = i; k < j; k++) { q->p[k].at -= a; q->p[k].seg = ns; } ns++; }
+        i = j;
+    }
+#undef OV_READ
+    if (!rc) {
+        qsort(q->p, q->n, sizeof *q->p, cmp_pick_to);
+        VPick *p = (VPick *)box_xmalloc(q->n * sizeof *p);
+        for (uint64_t k = 0; k < q->n; k++) p[k] = (VPick){q->p[k].seg, q->p[k].at, q->p[k].n};
+        rc = vgather(src, ns, p, q->n, out, err, errlen);
+        free(p);
+    }
+    for (uint32_t k = 0; k < ns; k++) w5v_free(&src[k]);
+    free(src);
+    return rc;
+}
+/* the values of cells idx of c->all that are kept as differences: the newer values first, which may be differences too */
+static int ov_old_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, int depth, W5Val *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof *out);
+    if (depth > OV_DEEP) return box_fail(err, errlen, "too many differences in a row");
+    OvPieces df = {0};
+    W5Val v = {0};
+    int rc = -1;
+    for (uint64_t q = 0; q < n; q++) { const OvCell *x = &c->all[idx[q]]; ov_piece(&df, x->seg, x->lc & ~OV_OLD, x->at, 1, q); }
+    if (ov_newer_read(s, c, idx, n, depth, &v, err, errlen) || ov_gather(s, c, c->grp, c->lc, depth, &df, out, err, errlen)) goto out;
+    if (old_undo(out, &v)) { w5v_free(out); memset(out, 0, sizeof *out); box_fail(err, errlen, "bad difference of an old value"); goto out; }
+    rc = 0;
+out:
+    free(df.p); w5v_free(&v);
+    return rc;
+}
+/* the value every one of these cells got next */
+static int ov_newer_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, int depth, W5Val *out, char *err, size_t errlen) {
+    OvPieces nw = {0};
+    int rc = -1;
+    for (uint64_t q = 0; q < n; q++) {
+        const OvCell *x = &c->all[idx[q]];
+        int64_t j = ov_newer(c, idx[q]);
+        const OvCell *y = j < 0 ? NULL : &c->all[j];
+        if (y ? y->seg == OV_LOST : c->grp == OV_NOGROUP || x->phys >= s->ov->prows) { box_fail(err, errlen, "a difference without the value it belongs to"); goto out; }
+        if (!y) ov_piece(&nw, OV_BASE, 0, x->phys, 1, q);
+        else if (y->lc & OV_OLD) ov_piece(&nw, OV_DIFF, 0, (uint64_t)j, 1, q);
+        else ov_piece(&nw, y->seg, y->lc, y->at, 1, q);
+    }
+    rc = ov_gather(s, c, c->grp, c->lc, depth, &nw, out, err, errlen);
+out:
+    free(nw.p);
+    return rc;
+}
+static int ov_fetch(W5Many *s, uint32_t col, OvPieces *q, W5Val *out, char *err, size_t errlen) {
+    if (!q->n) { uint32_t lc; W5R *r = w5set_home(s, col, &lc); return w5r_values(r, lc, 0, 0, out, err, errlen); }
+    int one = q->n == 1;
+    if (ov_gather(s, s->ov ? &s->ov->col[s->ov_col[col]] : NULL, s->col_group[col], s->col_local[col], 0, q, out, err, errlen)) return -1;
+    if (!one) out->dtype = w5set_col_dtype(s, col);
+    return 0;
+}
+/* an image in memory; free *out */
+static int mem_image(const W5In *c, uint32_t n, int level, uint8_t **out, uint64_t *len, char *err, size_t errlen) {
+    W5Write w; w5_write_defaults(&w);
+    w.level = level; w.vocabulary = 0;
+    W5Sink k = {0}, *was = w5_sink;
+    w5_sink = &k;
+    int rc = w5_write("image", c, n, &w, err, errlen);
+    w5_sink = was;
+    if (rc) { free(k.p); return -1; }
+    *out = k.p; *len = k.n;
+    return 0;
+}
+static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen);
+/* before a search looks into the images: cells of the column that are differences move, as whole values, to an image in memory */
+static int ov_solid(W5Many *s, uint32_t col, char *err, size_t errlen) {
+    if (!s->ov) return 0;
+    W5Over *o = s->ov;
+    OvCol *c = &o->col[s->ov_col[col]];
+    uint64_t n = 0, *idx, len;
+    for (uint64_t q = 0; q < c->n; q++) n += c->c[q].seg != OV_LOST && (c->c[q].lc & OV_OLD);
+    if (!n) return 0;
+    idx = (uint64_t *)box_xmalloc(n * 8); n = 0;
+    for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg != OV_LOST && (c->c[q].lc & OV_OLD)) idx[n++] = ov_all_of(c, &c->c[q]);
+    W5Val v; W5In in; W5Keep keep = {0};
+    uint8_t *b = NULL; uint32_t lc; W5R *h = w5set_home(s, col, &lc), *x = NULL;
+    int rc = ov_old_read(s, c, idx, n, 0, &v, err, errlen);
+    free(idx);
+    if (rc) return -1;
+    v.dtype = w5set_col_dtype(s, col);
+    rc = val_in(h, lc, &v, &in, &keep, err, errlen);
+    w5v_free(&v);
+    if (!rc) { in.mode = 0; in.key = NULL; in.key_len = 0; in.types = in.kind == W5I_DOCS ? NULL : in.types; in.types_len = in.types ? in.types_len : 0; rc = mem_image(&in, 1, -1, &b, &len, err, errlen); }
+    if (!rc && !(x = w5r_open_buf(b, len, s->profile, err, errlen))) rc = -1;
+    free(b); w5b_keep_free(&keep);
+    if (rc) return -1;
+    o->xr = (W5R **)realloc(o->xr, (o->nx + 1) * sizeof *o->xr);
+    if (!o->xr) abort();
+    o->xr[o->nx] = x; n = 0;
+    for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg != OV_LOST && (c->c[q].lc & OV_OLD)) { c->c[q].seg = o->nx; c->c[q].lc = 0; c->c[q].at = n++; }
+    o->nx++;
+    return 0;
+}
+/* one row of a column: the segment that holds it, its column and row there */
+static int ov_one(W5Many *s, uint32_t col, uint64_t row, W5R **r, uint32_t *lc, uint64_t *at, char *err, size_t errlen) {
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    if (row >= s->rows) return box_fail(err, errlen, "row out of range");
+    OvPieces q = {0};
+    if (ov_pieces(s, col, row, 1, 0, &q, err, errlen)) { free(q.p); return -1; }
+    if (q.p[0].seg == OV_DIFF) { q.n = 0; if (ov_solid(s, col, err, errlen) || ov_pieces(s, col, row, 1, 0, &q, err, errlen)) { free(q.p); return -1; } }
+    OvPiece p = q.p[0];
+    free(q.p);
+    if (p.seg != OV_BASE) { *r = s->ov->xr[p.seg]; *lc = p.lc; *at = p.at; return 0; }
+    uint32_t g = s->col_group[col], k = w5set_seg(s->gfirst[g], s->gn[g], p.at);
+    *r = s->gf[g][k]; *lc = s->col_local[col]; *at = p.at - s->gfirst[g][k];
+    return 0;
+}
+static int cmp_u64s(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+/* a search over a column: the data segments and every image it takes cells from are searched as they are, and rows whose cell is no longer
+   (or not yet) what was searched are left out */
+typedef int (*OvSearch)(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+static int ov_search(W5Many *s, uint32_t col, OvSearch f, void *ctx, uint64_t *base, uint64_t nbase, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    if (ov_solid(s, col, err, errlen)) { free(base); return -1; }
+    const W5Over *o = s->ov;
+    const OvCol *c = &o->col[s->ov_col[col]];
+    box_Buf b = {0};
+    for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg == OV_LOST && ov_view(o, c->c[q].phys) >= 0) {
+        uint32_t nl; const uint8_t *nm = w5set_col_name(s, col, &nl);
+        free(base);
+        return box_fail(err, errlen, "column '%.*s': version %llu asks for old values that were not kept", (int)(nl > 100 ? 100 : nl), nm, (unsigned long long)o->version);
+    }
+    for (uint64_t q = 0; q < nbase; q++) { int64_t v = ov_view(o, base[q]); if (v >= 0 && !ov_cell_at(c, base[q])) { uint64_t x = (uint64_t)v; box_put(&b, &x, 8); } }
+    free(base);
+    if (c->n) {
+        uint8_t **hit = (uint8_t **)box_xcalloc((o->nx + 1) * sizeof *hit);
+        int rc = 0;
+        for (uint64_t q = 0; q < c->n && !rc; q++) {
+            const OvCell *e = &c->c[q];
+            if (e->seg == OV_LOST) continue;
+            if (!hit[e->seg]) {                                      /* one column has one place in an image */
+                uint64_t *r = NULL, m = 0;
+                rc = f(o->xr[e->seg], e->lc, ctx, &r, &m, err, errlen);
+                if (rc) break;
+                hit[e->seg] = (uint8_t *)box_xcalloc(w5r_rows(o->xr[e->seg]) + 1);
+                for (uint64_t z = 0; z < m; z++) hit[e->seg][r[z]] = 1;
+                free(r);
+            }
+            if (hit[e->seg][e->at]) { int64_t v = ov_view(o, e->phys); if (v >= 0) { uint64_t x = (uint64_t)v; box_put(&b, &x, 8); } }
+        }
+        for (uint32_t k = 0; k < o->nx; k++) free(hit[k]);
+        free(hit);
+        if (rc) { free(b.p); return -1; }
+    }
+    if (b.n > 8) qsort(b.p, b.n / 8, 8, cmp_u64s);
+    *rows = (uint64_t *)b.p; *n = b.n / 8;
+    return 0;
+}
+uint64_t w5set_version(const W5Many *s) { return s->ov ? s->ov->version : 0; }
+/* 1 for every row whose value of this column can be read, 0 where an old value was not kept */
+int w5set_kept(W5Many *s, uint32_t col, uint64_t start, uint64_t count, uint8_t *out, char *err, size_t errlen) {
+    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    if (start > s->rows || count > s->rows - start) return box_fail(err, errlen, "rows out of range");
+    memset(out, 1, count);
+    if (!s->ov) return 0;
+    const OvCol *c = &s->ov->col[s->ov_col[col]];
+    for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg == OV_LOST) { int64_t v = ov_view(s->ov, c->c[q].phys); if (v >= (int64_t)start && (uint64_t)v < start + count) out[(uint64_t)v - start] = 0; }
+    return 0;
+}
 static inline void w5set_build_colmap(W5Many *s) {
     uint32_t total = 0;
-    for (uint32_t g = 0; g < s->ngroups; g++) total += w5r_ncols(s->gf[g][0]);
+    if (s->ov) { for (uint32_t c = 0; c < s->ov->ncol; c++) total += !s->ov->col[c].hidden; }
+    else for (uint32_t g = 0; g < s->ngroups; g++) total += w5r_ncols(s->gf[g][0]);
     s->ncols = total;
     s->col_group = (uint32_t *)box_xmalloc((total + 1) * 4);
     s->col_local = (uint32_t *)box_xmalloc((total + 1) * 4);
     uint32_t at = 0;
-    for (uint32_t g = 0; g < s->ngroups; g++) {
+    if (s->ov) {
+        s->ov_col = (uint32_t *)box_xmalloc((total + 1) * 4);
+        for (uint32_t c = 0; c < s->ov->ncol; c++) if (!s->ov->col[c].hidden) { s->col_group[at] = s->ov->col[c].grp; s->col_local[at] = s->ov->col[c].lc; s->ov_col[at++] = c; }
+    } else for (uint32_t g = 0; g < s->ngroups; g++) {
         uint32_t nc = w5r_ncols(s->gf[g][0]);
         for (uint32_t c = 0; c < nc; c++) {
             s->col_group[at] = g;
@@ -28277,19 +30504,26 @@ static inline void w5set_build_colmap(W5Many *s) {
     s->name_col = (uint32_t *)box_xmalloc((total + 1) * 4);
     for (uint32_t c = 0; c < total; c++) {
         uint32_t nl = 0; int added = 0;
-        const uint8_t *nm = w5r_name(s->gf[s->col_group[c]][0], s->col_local[c], &nl);
+        const uint8_t *nm = w5set_col_name(s, c, &nl);
         uint64_t e = w5map_put(&s->names, nm, nl, &added);
         if (added) s->name_col[e] = c;                        /* a repeated name keeps its first column */
     }
 }
 
-static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock, char *err, size_t errlen) {
+
+static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen);
+static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock, char *err, size_t errlen) { return w5set_open_when(path, profile, take_lock, 0, -1, err, errlen); }
+/* version: as before that change (0: now); entry: as before that entry of the log (-1: all of it) */
+static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
     int box = w5box_is(path);
     if (box < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
     W5Many *s = (W5Many *)box_xcalloc(sizeof *s);
     s->path = v9_strdup(path);
     s->profile = profile;
+    V9Stat sb;
+    s->ino = v9_stat(path, &sb) ? 0 : (uint64_t)sb.st_ino;
     if (!box) {
+        if (version) { box_fail(err, errlen, "no version %llu in this file", (unsigned long long)version); free(s->path); free(s); return NULL; }
         s->ngroups = 1;
         s->gf = (W5R ***)box_xcalloc(sizeof *s->gf);
         s->gfirst = (uint64_t **)box_xcalloc(sizeof *s->gfirst);
@@ -28299,7 +30533,7 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
         s->gf[0][0] = w5r_open(path, 0, 0, profile, err, errlen);
         if (!s->gf[0][0]) { free(s->gf[0]); free(s->gfirst[0]); free(s->gf); free(s->gfirst); free(s->gn); free(s->path); free(s); return NULL; }
         s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
-        s->rows = w5r_rows(s->gf[0][0]);
+        s->rows = s->prows = w5r_rows(s->gf[0][0]);
         w5set_build_colmap(s);
         return s;
     }
@@ -28317,13 +30551,15 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
     s->gf = (W5R ***)box_xcalloc(t.ngroups * sizeof *s->gf);
     s->gfirst = (uint64_t **)box_xcalloc(t.ngroups * sizeof *s->gfirst);
     s->gn = (uint32_t *)box_xcalloc(t.ngroups * sizeof *s->gn);
-    s->rows = t.rows;
+    s->rows = s->prows = t.rows; s->gen = t.gen + 1;
+    int changed = 0;
+    for (uint32_t k = 0; k < t.nseg; k++) changed |= t.seg[k].flags != 0;
     for (uint32_t g = 0; g < t.ngroups; g++) {
         uint32_t cnt = 0;
-        for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].group == g) cnt++;
+        for (uint32_t k = 0; k < t.nseg; k++) if (!t.seg[k].flags && t.seg[k].group == g) cnt++;
         W5Seg *gs = (W5Seg *)box_xmalloc((cnt + 1) * sizeof *gs);
         uint32_t at = 0;
-        for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].group == g) gs[at++] = t.seg[k];
+        for (uint32_t k = 0; k < t.nseg; k++) if (!t.seg[k].flags && t.seg[k].group == g) gs[at++] = t.seg[k];
         qsort(gs, cnt, sizeof *gs, cmp_row);
         s->gf[g] = (W5R **)box_xcalloc((cnt + 1) * sizeof *s->gf[g]);
         s->gfirst[g] = (uint64_t *)box_xcalloc((cnt + 1) * 8);
@@ -28346,6 +30582,8 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
         if (pos != t.rows) { box_fail(err, errlen, "a group does not cover every row"); goto bad; }
     }
     s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = s->gn[0];
+    if (changed) { if (ov_open(s, &t, version, entry, err, errlen)) goto bad; }
+    else if (version) { box_fail(err, errlen, "no version %llu in this file", (unsigned long long)version); goto bad; }
     w5set_build_colmap(s);
     if (lk >= 0) v9_close_fd(lk);
     w5box_trailer_free(&t);
@@ -28359,8 +30597,13 @@ bad:
 W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
     return w5set_open_ex(path, profile, 1, err, errlen);
 }
+W5Many *w5set_open_at(const char *path, int profile, uint64_t version, char *err, size_t errlen) {
+    return w5set_open_when(path, profile, 1, version, -1, err, errlen);
+}
 void w5set_close(W5Many *s) {
     if (!s) return;
+    while (s->ntwin) w5set_close(s->twin[--s->ntwin]);
+    free(s->twin);
     for (uint32_t g = 0; g < s->ngroups; g++) {
         if (s->gf && s->gf[g]) {
             for (uint32_t k = 0; k < s->gn[g]; k++) w5r_close(s->gf[g][k]);
@@ -28369,6 +30612,7 @@ void w5set_close(W5Many *s) {
         if (s->gfirst) free(s->gfirst[g]);
     }
     free(s->gf); free(s->gfirst); free(s->gn);
+    ov_free(s->ov); free(s->ov_col);
     free(s->col_group); free(s->col_local);
     w5map_free(&s->names); free(s->name_col);
     free(s->path); free(s);
@@ -28385,101 +30629,21 @@ uint64_t w5set_rows(const W5Many *s) { return s->rows; }
 uint32_t w5set_ncols(const W5Many *s) { return s->ncols; }
 const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len) {
     if (col >= s->ncols) { if (len) *len = 0; return NULL; }
-    return w5r_name(s->gf[s->col_group[col]][0], s->col_local[col], len);
+    uint32_t lc;
+    W5R *r = w5set_home(s, col, &lc);
+    return w5r_name(r, lc, len);
 }
 uint32_t w5set_col_dtype(const W5Many *s, uint32_t col) {
     if (col >= s->ncols) return 0;
-    return w5r_dtype(s->gf[s->col_group[col]][0], s->col_local[col]);
+    uint32_t lc;
+    W5R *r = w5set_home(s, col, &lc);
+    return w5r_dtype(r, lc);
 }
 int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len) {
     int64_t e = w5map_get(&s->names, name, len);
     return e < 0 ? -1 : (int64_t)s->name_col[e];
 }
 
-typedef struct { uint8_t *p; uint64_t n, cap; } box_Buf;
-static inline void box_put(box_Buf *b, const void *p, uint64_t n) {
-    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t *)realloc(b->p, b->cap); if (!b->p) abort(); }
-    if (n) memcpy(b->p + b->n, p, n);
-    b->n += n;
-}
-/* values of parts one after the other; label codes of every part mapped to one table of names */
-static inline int concat(W5Val *parts, uint32_t n, W5Val *o, char *err, size_t errlen) {
-    memset(o, 0, sizeof *o);
-    *o = parts[0];
-    o->valid = NULL; o->data = NULL; o->bytes = NULL; o->ends = NULL; o->shapes = NULL; o->formats = NULL; o->video = o->audio = NULL;
-    uint64_t rows = 0;
-    int any_valid = 0, fixed = 1;
-    for (uint32_t k = 0; k < n; k++) {
-        rows += parts[k].rows; any_valid |= parts[k].valid != NULL;
-        if (parts[k].kind != o->kind || parts[k].w != o->w) return box_fail(err, errlen, "the segments do not agree");
-        if (o->kind == W5V_ARRAY && (!parts[k].fixed || parts[k].ndim != o->ndim || memcmp(parts[k].shape, o->shape, o->ndim * 4))) fixed = 0;
-    }
-    o->rows = rows;
-    if (any_valid) {
-        o->valid = (uint8_t *)box_xmalloc(rows + 1);
-        uint64_t at = 0;
-        for (uint32_t k = 0; k < n; k++) { if (parts[k].valid) memcpy(o->valid + at, parts[k].valid, parts[k].rows); else memset(o->valid + at, 1, parts[k].rows); at += parts[k].rows; }
-    }
-    box_Buf d = {0}, e = {0}, f = {0}, sh = {0};
-    if (o->kind == W5V_CLIPS) {
-        W5Val *v = (W5Val *)box_xcalloc(n * sizeof *v), *a = (W5Val *)box_xcalloc(n * sizeof *a);
-        for (uint32_t k = 0; k < n; k++) { v[k] = *parts[k].video; a[k] = *parts[k].audio; }
-        o->video = (W5Val *)box_xcalloc(sizeof *o->video); o->audio = (W5Val *)box_xcalloc(sizeof *o->audio);
-        int rc = concat(v, n, o->video, err, errlen) || concat(a, n, o->audio, err, errlen);
-        free(v); free(a);
-        return rc ? -1 : 0;
-    }
-    if (o->kind == W5V_LABELS) {                                     /* names of all parts, in order of first appearance */
-        box_Buf lb = {0}, le = {0};
-        uint32_t nl = 0;
-        W5Map names; w5map_init(&names);
-        for (uint32_t k = 0; k < n; k++) {
-            const W5Val *p = &parts[k];
-            uint32_t *map = (uint32_t *)box_xmalloc(p->nlevels * 4 + 4);
-            for (uint32_t c = 0; c < p->nlevels; c++) {
-                uint64_t a = c ? p->lends[c - 1] : 0, len = p->lends[c] - a;
-                int added = 0;
-                uint64_t j = w5map_put(&names, p->lbytes + a, len, &added);   /* entries are numbered in order of first appearance */
-                if (added) { box_put(&lb, p->lbytes + a, len); uint64_t x = lb.n; box_put(&le, &x, 8); nl++; }
-                map[c] = (uint32_t)j;
-            }
-            for (uint64_t q = 0; q < p->rows; q++) { uint32_t c; memcpy(&c, p->data + 4 * q, 4); c = c < p->nlevels ? map[c] : 0; box_put(&d, &c, 4); }
-            free(map);
-        }
-        w5map_free(&names);
-        o->data = d.p; o->lbytes = lb.p; o->lends = (uint64_t *)le.p; o->nlevels = nl;
-        return 1;                                                    /* the caller owns the names */
-    }
-    uint64_t base = 0;
-    for (uint32_t k = 0; k < n; k++) {
-        const W5Val *p = &parts[k];
-        if (o->kind == W5V_BYTES) {
-            uint64_t len = p->rows ? p->ends[p->rows - 1] : 0;
-            box_put(&d, p->bytes, len);
-            for (uint64_t q = 0; q < p->rows; q++) { uint64_t x = p->ends[q] + base; box_put(&e, &x, 8); }
-            base += len;
-            if (p->formats) box_put(&f, p->formats, p->rows);
-        } else if (o->kind == W5V_ARRAY) {
-            for (uint64_t q = 0; q < p->rows && !fixed; q++) {
-                if (p->valid && !p->valid[q] && !p->fixed) { uint32_t z[8] = {0}; box_put(&sh, z, o->ndim * 4); continue; }
-                box_put(&sh, p->fixed ? p->shape : p->shapes + q * p->ndim, p->ndim * 4);
-            }
-            uint64_t total = 0;
-            for (uint64_t q = 0; q < p->rows; q++) {
-                if (!p->fixed && p->valid && !p->valid[q]) continue;
-                const uint32_t *s = p->fixed ? p->shape : p->shapes + q * p->ndim;
-                uint64_t m = 1;
-                for (uint32_t j = 0; j < p->ndim; j++) m *= s[j];
-                total += m;
-            }
-            box_put(&d, p->data, total * (uint64_t)p->w);
-        } else box_put(&d, p->data, p->rows * (uint64_t)(o->kind == W5V_CHAR || o->kind == W5V_LABELS ? 4 : o->w));
-    }
-    o->data = d.p ? d.p : (uint8_t *)box_xmalloc(1);
-    if (o->kind == W5V_BYTES) { o->bytes = d.p ? d.p : (uint8_t *)box_xmalloc(1); o->data = NULL; o->ends = (uint64_t *)e.p; if (f.p) o->formats = f.p; }
-    if (o->kind == W5V_ARRAY) { o->fixed = fixed; if (!fixed) o->shapes = (uint32_t *)sh.p; else free(sh.p); }
-    return 0;
-}
 typedef struct { W5Many *s; uint32_t col; uint64_t *starts, *counts; W5Val *parts; int *rcs; char **errs; } SegValJob;
 static void seg_val_job(uint64_t idx, void *p) {
     SegValJob *j = (SegValJob *)p;
@@ -28491,7 +30655,16 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
     memset(out, 0, sizeof *out);
     if (col >= s->ncols) return box_fail(err, errlen, "no such column");
     if (start > s->rows || count > s->rows - start) return box_fail(err, errlen, "rows out of range");
-    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
+    if (!s->ov) return base_rows(s, s->col_group[col], s->col_local[col], start, count, out, err, errlen);
+    OvPieces q = {0};
+    int rc = ov_pieces(s, col, start, count, 0, &q, err, errlen) || ov_fetch(s, col, &q, out, err, errlen) ? -1 : 0;
+    free(q.p);
+    return rc;
+}
+/* rows of the data segments */
+static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof *out);
+    if (start > s->prows || count > s->prows - start) return box_fail(err, errlen, "rows out of range");
     W5R **gf = s->gf[grp]; uint64_t *gfirst = s->gfirst[grp]; uint32_t gn = s->gn[grp];
     if (gn == 1) return w5r_values(gf[0], lcol, start, count, out, err, errlen);
     uint32_t *hit = (uint32_t *)box_xmalloc((gn + 1) * 4), m = 0;
@@ -28544,52 +30717,86 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
         free(errs[k]);
     }
     if (!rc) {
-        int labels = concat(parts, m, out, err, errlen);
-        if (labels < 0) rc = -1;
-        else if (labels == 1) { out->bytes = (uint8_t *)out->lbytes; out->ends = (uint64_t *)out->lends; }
+        VPick *pk = (VPick *)box_xmalloc(m * sizeof *pk);
+        for (uint32_t i = 0; i < m; i++) pk[i] = (VPick){i, 0, parts[i].rows};
+        rc = vgather(parts, m, pk, m, out, err, errlen);
+        free(pk);
     }
     for (uint32_t i = 0; i < m; i++) w5v_free(&parts[i]);
     free(all_parts); free(parts); free(rcs); free(errs); free(hit); free(starts); free(counts);
     return rc;
 }
-typedef struct { const char *path; int profile; const uint32_t *cols; uint64_t start, count; W5Val *outs; pthread_mutex_t lock; int rc; char err[256]; } ParColJob;
+/* one column of these ranges, one after another */
+static int ranges_col(W5Many *s, uint32_t col, const W5Range *g, uint64_t ng, W5Val *v, char *err, size_t errlen) {
+    if (ng == 1) return w5set_values(s, col, g->start, g->count, v, err, errlen);
+    OvPieces q = {0};
+    uint64_t to = 0;
+    int rc = 0;
+    memset(v, 0, sizeof *v);
+    for (uint64_t k = 0; k < ng && !rc; k++) { rc = ov_pieces(s, col, g[k].start, g[k].count, to, &q, err, errlen); to += g[k].count; }
+    if (!rc) rc = ov_fetch(s, col, &q, v, err, errlen);
+    free(q.p);
+    if (!rc && v->valid && !memchr(v->valid, 0, v->rows)) { free(v->valid); v->valid = NULL; }
+    return rc;
+}
+typedef struct { W5Many *s; const uint32_t *cols; const W5Range *g; uint64_t ng; W5Val *outs; uint8_t *done; pthread_mutex_t lock; int rc; char err[256]; } ParColJob;
 static void par_col_job(uint64_t idx, void *p) {
     ParColJob *j = (ParColJob *)p;
+    W5Many *s = j->s;
     char e[256] = "";
-    W5Many *ls = w5set_open(j->path, j->profile, e, sizeof e);
-    int r = ls ? w5set_values(ls, j->cols[idx], j->start, j->count, &j->outs[idx], e, sizeof e) : -1;
-    w5set_close(ls);
-    if (r) {
-        pthread_mutex_lock(&j->lock);
-        if (!j->rc) { j->rc = -1; snprintf(j->err, sizeof j->err, "%s", e); }
-        pthread_mutex_unlock(&j->lock);
+    pthread_mutex_lock(&j->lock);
+    W5Many *ls = s->ntwin ? s->twin[--s->ntwin] : NULL;              /* a reader keeps state while it decodes: every thread has its own */
+    int stop = j->rc;
+    pthread_mutex_unlock(&j->lock);
+    if (stop) { if (ls) w5set_close(ls); return; }
+    if (!ls) {                                                       /* the file may have been changed or replaced since s was opened: only the same state will do */
+        V9Stat sb;
+        ls = w5set_open_at(s->path, s->profile, s->ov ? s->ov->version : 0, e, sizeof e);
+        if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || v9_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
+        if (!ls) return;                                             /* s reads this column itself */
     }
+    int r = ranges_col(ls, j->cols[idx], j->g, j->ng, &j->outs[idx], e, sizeof e);
+    pthread_mutex_lock(&j->lock);
+    j->done[idx] = 1;
+    s->twin[s->ntwin++] = ls;
+    if (r && !j->rc) { j->rc = -1; snprintf(j->err, sizeof j->err, "%s", e); }
+    pthread_mutex_unlock(&j->lock);
 }
-int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int threads, W5Val *outs, char *err, size_t errlen) {
-    if (!s || !outs || !cols) return box_fail(err, errlen, "bad arguments");
-    if (start > s->rows || count > s->rows - start) return box_fail(err, errlen, "rows out of range");
-    for (uint32_t k = 0; k < nc; k++) memset(&outs[k], 0, sizeof outs[k]);
+#define TWINS 64
+int w5set_read_ranges(W5Many *s, const uint32_t *cols, uint32_t nc, const W5Range *g, uint64_t ng, int threads, W5Val *outs, char *err, size_t errlen) {
+    if (!s || !outs || !cols || (ng && !g)) return box_fail(err, errlen, "bad arguments");
+    memset(outs, 0, nc * sizeof *outs);
+    uint64_t count = 0;
+    for (uint64_t k = 0; k < ng; k++) {
+        if (g[k].start > s->rows || g[k].count > s->rows - g[k].start || g[k].count > UINT64_MAX / 64 - count) return box_fail(err, errlen, "rows out of range");
+        count += g[k].count;
+    }
+    for (uint32_t k = 0; k < nc; k++) if (cols[k] >= s->ncols) return box_fail(err, errlen, "column index %u out of range", cols[k]);
     if (nc == 0) return 0;
     if (threads <= 0) { long n = v9_ncpus(); threads = n < 1 ? 1 : (n > 8 ? 8 : (int)n); }
-    if (nc == 1 || threads <= 1 || count < 8192 || !s->path) {
-        for (uint32_t k = 0; k < nc; k++) {
-            if (w5set_values(s, cols[k], start, count, &outs[k], err, errlen)) {
-                for (uint32_t z = 0; z < k; z++) w5v_free(&outs[z]);
-                return -1;
-            }
-        }
-        return 0;
+    if (threads > TWINS) threads = TWINS;
+    uint8_t *done = (uint8_t *)box_xcalloc(nc);
+    int rc = 0;
+    if (nc * 2 > (uint32_t)threads && threads > 1 && count >= 8192 && s->path) {      /* many columns: a thread for each */
+        if (threads > (int)nc) threads = (int)nc;
+        if (!s->twin) s->twin = (W5Many **)box_xcalloc(TWINS * sizeof *s->twin);
+        ParColJob pj = {s, cols, g, ng, outs, done, PTHREAD_MUTEX_INITIALIZER, 0, ""};
+        w5_map(threads, nc, par_col_job, &pj);
+        pthread_mutex_destroy(&pj.lock);
+        while (!s->scans && s->ntwin) w5set_close(s->twin[--s->ntwin]);
+        if (pj.rc) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", pj.err); }
     }
-    if (threads > (int)nc) threads = (int)nc;
-    ParColJob pj = {s->path, s->profile, cols, start, count, outs, PTHREAD_MUTEX_INITIALIZER, 0, ""};
-    w5_map(threads, nc, par_col_job, &pj);
-    pthread_mutex_destroy(&pj.lock);
-    if (pj.rc) {
-        for (uint32_t k = 0; k < nc; k++) w5v_free(&outs[k]);
-        if (err && errlen) snprintf(err, errlen, "%s", pj.err);
-        return -1;
-    }
-    return 0;
+    int was = v5_alone;                                              /* few columns: the threads work inside each */
+    if (threads <= 1) v5_alone = 1;
+    for (uint32_t k = 0; k < nc && !rc; k++) if (!done[k]) rc = ranges_col(s, cols[k], g, ng, &outs[k], err, errlen);
+    v5_alone = was;
+    free(done);
+    if (rc) { for (uint32_t k = 0; k < nc; k++) w5v_free(&outs[k]); memset(outs, 0, nc * sizeof *outs); }
+    return rc;
+}
+int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int threads, W5Val *outs, char *err, size_t errlen) {
+    W5Range g = {start, count};
+    return w5set_read_ranges(s, cols, nc, &g, 1, threads, outs, err, errlen);
 }
 typedef struct { W5Many *s; uint32_t col; const uint8_t *low, *high; uint64_t ll, hl; uint64_t **rs, *ns; int *rcs; char **errs; } SegFindJob;
 static void seg_find_job(uint64_t k, void *p) {
@@ -28598,8 +30805,20 @@ static void seg_find_job(uint64_t k, void *p) {
     j->rcs[k] = w5r_find(j->s->f[k], j->col, j->low, j->ll, j->high, j->hl, &j->rs[k], &j->ns[k], e, sizeof e);
     if (j->rcs[k]) j->errs[k] = v9_strdup(e);
 }
+static int base_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+typedef struct { const uint8_t *low, *high; uint64_t ll, hl; const char *path; } FindCtx;
+static int seg_find_in(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen) { FindCtx *c = (FindCtx *)ctx; return w5r_find(r, lc, c->low, c->ll, c->high, c->hl, rows, n, err, errlen); }
+static int doc_find_in(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen) { FindCtx *c = (FindCtx *)ctx; return w5r_doc_find(r, lc, c->path, c->low, c->ll, c->high, c->hl, rows, n, err, errlen); }
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    *rows = NULL; *n = 0;
     if (col >= s->ncols) return box_fail(err, errlen, "no such column");
+    if (!s->ov) return base_find(s, col, low, ll, high, hl, rows, n, err, errlen);
+    uint64_t *b = NULL, nb = 0;
+    if (s->col_group[col] != OV_NOGROUP && base_find(s, col, low, ll, high, hl, &b, &nb, err, errlen)) return -1;
+    FindCtx c = {low, high, ll, hl, NULL};
+    return ov_search(s, col, seg_find_in, &c, b, nb, rows, n, err, errlen);
+}
+static int base_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     uint32_t grp = s->col_group[col], lcol = s->col_local[col];
     W5R **gf = s->gf[grp]; uint64_t *gfirst = s->gfirst[grp]; uint32_t gn = s->gn[grp];
     if (gn == 1) return w5r_find(gf[0], lcol, low, ll, high, hl, rows, n, err, errlen);
@@ -28617,7 +30836,7 @@ int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const u
     int rc = 0;
     for (uint32_t k = 0; k < gn; k++) {
         if (rcs[k] && !rc) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", errs[k] ? errs[k] : "find error"); }
-        if (!rc) for (uint64_t q = 0; q < ns[k]; q++) { uint64_t x = rs[k][q] + gfirst[k]; box_put(&o, &x, 8); }
+        if (!rc) box_rows(&o, rs[k], ns[k], gfirst[k]);
         free(rs[k]); free(errs[k]);
     }
     free(rs); free(ns); free(rcs); free(errs);
@@ -28625,8 +30844,29 @@ int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const u
     *rows = (uint64_t *)o.p; *n = o.n / 8;
     return 0;
 }
+/* with changes laid over the file: the key field of every document is compared, from the last row on */
+static int64_t ov_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen) {
+    uint32_t lc, tl;
+    W5R *r = w5set_home(s, col, &lc);
+    const uint8_t *tail = w5r_tail(r, w5r_named(r, lc), &tl);
+    WJDoc d; wj_init(&d);
+    int64_t m = tl ? wj_parse(&d, tail, tl) : -1, k = ov_get(&d, m, "key"), kc = -1, got = -1;
+    if (k >= 0 && d.node[k].t == WJ_STR) kc = w5set_find_name(s, d.text + d.node[k].v.s.a, (uint32_t)d.node[k].v.s.b);
+    wj_free(&d);
+    if (kc < 0) return box_fail(err, errlen, "not a hashed document column"), -2;
+    char num[32];
+    if (is_int) { kl = (uint64_t)snprintf(num, sizeof num, "%lld", (long long)ikey); key = (const uint8_t *)num; }
+    uint32_t dt = w5set_col_dtype(s, (uint32_t)kc);
+    if (is_int != (dt != 0x90)) return -1;
+    uint64_t *rows = NULL, n = 0;
+    if (w5set_find(s, (uint32_t)kc, key, kl, key, kl, &rows, &n, err, errlen)) return -2;
+    if (n) got = (int64_t)rows[n - 1];
+    free(rows);
+    return got;
+}
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen) {
     if (col >= s->ncols) return box_fail(err, errlen, "no such column"), -2;
+    if (s->ov) return ov_row_of(s, col, is_int, key, kl, ikey, err, errlen);
     uint32_t grp = s->col_group[col], lcol = s->col_local[col];
     for (uint32_t k = s->gn[grp]; k-- > 0;) {                         /* the newest segment first */
         int64_t r = w5r_row_of(s->gf[grp][k], lcol, is_int, key, kl, ikey, err, errlen);
@@ -28636,36 +30876,68 @@ int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, ui
     return -1;
 }
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen) {
-    if (col >= s->ncols) return box_fail(err, errlen, "no such column");
-    uint32_t grp = s->col_group[col], lcol = s->col_local[col];
-    if (row >= s->rows) return box_fail(err, errlen, "row out of range");
-    uint32_t k = w5set_seg(s->gfirst[grp], s->gn[grp], row);
-    if (row < s->gfirst[grp][k] + w5r_rows(s->gf[grp][k])) return w5r_field(s->gf[grp][k], lcol, row - s->gfirst[grp][k], path, pl, out, err, errlen);
-    return box_fail(err, errlen, "row out of range");
+    W5R *r; uint32_t lc; uint64_t at;
+    if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -1;
+    return w5r_field(r, lc, at, path, pl, out, err, errlen);
 }
-int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+int w5set_raw_yaml(W5Many *s, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen) {
+    W5R *r; uint32_t lc; uint64_t at;
+    if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -1;
+    return w5r_raw_yaml(r, lc, at, out, err, errlen);
+}
+/* a search over the data segments of a column, then over what changes put in */
+static int set_search(W5Many *s, uint32_t col, OvSearch f, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     *rows = NULL; *n = 0;
     if (col >= s->ncols) return box_fail(err, errlen, "no such column");
     uint32_t grp = s->col_group[col], lcol = s->col_local[col];
     box_Buf o = {0};
-    for (uint32_t k = 0; k < s->gn[grp]; k++) {
+    if (grp != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[grp]; k++) {
         uint64_t *part = NULL, np = 0;
-        if (w5r_doc_find(s->gf[grp][k], lcol, path, low, ll, high, hl, &part, &np, err, errlen)) { free(o.p); return -1; }
-        for (uint64_t q = 0; q < np; q++) { uint64_t x = part[q] + s->gfirst[grp][k]; box_put(&o, &x, 8); }
+        if (f(s->gf[grp][k], lcol, ctx, &part, &np, err, errlen)) { free(o.p); return -1; }
+        box_rows(&o, part, np, s->gfirst[grp][k]);
         free(part);
     }
+    if (s->ov) return ov_search(s, col, f, ctx, (uint64_t *)o.p, o.n / 8, rows, n, err, errlen);
     *rows = (uint64_t *)o.p; *n = o.n / 8;
     return 0;
+}
+int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    FindCtx c = {low, high, ll, hl, path};
+    return set_search(s, col, doc_find_in, &c, rows, n, err, errlen);
+}
+typedef struct { const char *a, *b; } TwoStr;
+static int url_find_in(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen) { TwoStr *c = (TwoStr *)ctx; return w5r_url_find_domain(r, lc, c->a, c->b, rows, n, err, errlen); }
+static int phone_find_in(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen) { TwoStr *c = (TwoStr *)ctx; return w5r_phone_find_cc(r, lc, c->a, rows, n, err, errlen); }
+int w5set_url_find_domain(W5Many *s, uint32_t col, const char *domain, const char *suffix, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    TwoStr c = {domain, suffix};
+    return set_search(s, col, url_find_in, &c, rows, n, err, errlen);
+}
+int w5set_phone_find_cc(W5Many *s, uint32_t col, const char *cc, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    TwoStr c = {cc, NULL};
+    return set_search(s, col, phone_find_in, &c, rows, n, err, errlen);
 }
 int w5set_verify(W5Many *s, char *err, size_t errlen) {
     for (uint32_t g = 0; g < s->ngroups; g++)
         for (uint32_t k = 0; k < s->gn[g]; k++)
             if (w5r_verify(s->gf[g][k], err, errlen)) return -1;
+    if (s->ov) for (uint32_t k = 0; k < s->ov->nx; k++) if (w5r_verify(s->ov->xr[k], err, errlen)) return -1;
+    return 0;
+}
+static int ov_check(const char *path, char *err, size_t errlen) {
+    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
+    if (!s) return -1;
+    uint64_t v = 0;
+    if (s->ov) for (uint32_t k = 0; k < s->ov->nlog && !v; k++) v = s->ov->log[k].ver;
+    w5set_close(s);
+    if (!v) return 0;
+    if (!(s = w5set_open_when(path, 2, 0, v, -1, err, errlen))) return -1;
+    w5set_close(s);
     return 0;
 }
 #undef ENTRY
 #undef FOOT
 #undef VERSION
+#undef VERSION_CHANGES
 
 /* ================================================================================================================================ */
 
@@ -28722,18 +30994,52 @@ static inline int arr_of(const W5Val *v, W5Arr *a, W5Keep *k) {
     else a->shapes = (const uint32_t *)kdup(k, v->shapes, v->rows * v->ndim * 4);
     return 0;
 }
+static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen);
+static int yaml_in(W5Many *s, uint32_t k, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen);
 int w5_column_in(W5Many *s, uint32_t k, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
     if (k >= s->ncols) return edit_fail(err, errlen, "no such column");
-    W5R *r0 = s->gf[s->col_group[k]][0];
-    uint32_t lc = s->col_local[k];
+    uint32_t lc;
+    W5R *r0 = w5set_home(s, k, &lc);
+    W5Val v;
+    if (w5set_values(s, k, 0, s->rows, &v, err, errlen)) return -1;
+    int rc = val_in(r0, lc, &v, o, keep, err, errlen);
+    w5v_free(&v);
+    return rc ? rc : yaml_in(s, k, NULL, s->rows, o, keep, err, errlen);
+}
+/* YAML kept word for word (vcol.rawyaml): the documents as they were written, in place of their JSON text. rows: NULL: all */
+static int yaml_in(W5Many *s, uint32_t k, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    if (w5set_col_dtype(s, k) != 0xEB || !n) return 0;
+    RawYaml *c = NULL; uint32_t nc = 0;                              /* the sidecars seen so far */
+    box_Buf b = {0};
+    uint64_t *ends = (uint64_t *)kalloc(keep, n * 8 + 8);
+    int any = 0, rc = 0;
+    for (uint64_t q = 0; q < n && !rc; q++) {
+        W5R *r; uint32_t lc, x; uint64_t at;
+        if ((rc = ov_one(s, k, rows ? rows[q] : q, &r, &lc, &at, err, errlen))) break;
+        for (x = 0; x < nc && (c[x].r != r || c[x].col != lc); x++) {}
+        if (x == nc) { c = (RawYaml *)realloc(c, (nc + 1) * sizeof *c); if (!c) abort(); if ((rc = raw_yaml_open(r, lc, &c[nc], err, errlen)) < 0) { memset(&c[nc], 0, sizeof *c); nc++; break; } rc = 0; nc++; }
+        const uint8_t *p; uint64_t len;
+        if (c[x].raw && raw_yaml_row(&c[x], at, &p, &len)) any = 1;
+        else { uint64_t a = q ? o->ends[q - 1] : 0; p = o->bytes + a; len = o->ends[q] - a; }
+        box_put(&b, p, len);
+        ends[q] = b.n;
+    }
+    for (uint32_t x = 0; x < nc; x++) free(c[x].keep);
+    free(c);
+    if (rc || !any) { free(b.p); return rc ? -1 : 0; }
+    o->bytes = (const uint8_t *)edit_kept(keep, b.p ? b.p : edit_xmalloc(1)); o->ends = ends; o->lossless_yaml = 1;
+    return 0;
+}
+/* values read from column lc of a segment -> the input of write, with the settings the column has there */
+static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
     uint32_t nl;
     const uint8_t *nm = w5r_name(r0, lc, &nl);
     o->name = (const uint8_t *)kdup(keep, nm, nl); o->name_len = nl;
-    uint64_t rows = w5set_rows(s);
+    W5Val v = *vp;
+    uint64_t rows = v.rows;
     o->rows = rows;
-    W5Val v;
-    if (w5set_values(s, k, 0, rows, &v, err, errlen)) return -1;
     uint32_t d = w5r_dtype(r0, lc), i = w5r_named(r0, lc), tl;
     const uint8_t *tail = w5r_tail(r0, i, &tl);
     WJDoc dd; wj_init(&dd);
@@ -28782,7 +31088,6 @@ int w5_column_in(W5Many *s, uint32_t k, W5In *o, W5Keep *keep, char *err, size_t
     default: rc = edit_fail(err, errlen, "a column of this type cannot be written again");
     }
     wj_free(&dd);
-    w5v_free(&v);
     return rc;
 }
 
@@ -28818,10 +31123,11 @@ static inline int join_arr(const edit_Piece *p, uint32_t n, int audio, W5Arr *o,
         if (a->shapes || !f->shape || memcmp(a->shape, f->shape, f->ndim * 4)) same = 0;
     }
     edit_Buf d = {0}, sh = {0};
+    uint64_t *st = NULL;
     for (uint32_t q = 0; q < n; q++) {
         const W5Arr *a = audio ? &p[q].c->audio : &p[q].c->arr;
         const uint8_t *valid = p[q].c->valid;
-        uint64_t *st = arr_starts(a, p[q].c->rows, valid);
+        if (!q || p[q].c != p[q - 1].c) { free(st); st = arr_starts(a, p[q].c->rows, valid); }
         for (uint64_t r = p[q].a; r < p[q].b; r++) {
             int null = valid && !valid[r];
             if (same || !null) edit_put(&d, (const uint8_t *)a->data + st[r] * (uint64_t)a->ew, (st[r + 1] - st[r]) * (uint64_t)a->ew);
@@ -28830,8 +31136,8 @@ static inline int join_arr(const edit_Piece *p, uint32_t n, int audio, W5Arr *o,
                 else edit_put(&sh, a->shapes ? a->shapes + r * a->ndim : a->shape, a->ndim * 4);
             }
         }
-        free(st);
     }
+    free(st);
     o->data = edit_kept(k, d.p ? d.p : edit_xmalloc(1));
     if (same) { o->shapes = NULL; }
     else { o->shape = NULL; o->shapes = (const uint32_t *)edit_kept(k, sh.p ? sh.p : edit_xmalloc(1)); }
@@ -28889,7 +31195,7 @@ static inline int join_in(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, c
         o->lbytes = (const uint8_t *)edit_kept(k, lb.p ? lb.p : edit_xmalloc(1)); o->lends = (const uint64_t *)edit_kept(k, le.p ? le.p : edit_xmalloc(1)); o->nlevels = nl;
         return 0;
     }
-    case W5I_TEXT: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: {
+    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: case W5I_DOCS: case W5I_TABLE: case W5I_FILES: {
         uint64_t base = 0;
         for (uint32_t q = 0; q < n; q++) {
             const W5In *c = p[q].c;
@@ -28964,16 +31270,26 @@ static inline int edit_gather(W5Many *s, Kept *k, char *err, size_t errlen) {
     uint32_t nf = w5set_nfiles(s);
     W5R *r0 = w5set_file(s, 0, NULL);
     /* extensions: of all segments, a later one wins */
-    for (uint32_t f = 0; f < nf; f++) {
-        W5R *r = w5set_file(s, f, NULL);
+    for (uint32_t gr = 0; gr < s->ngroups; gr++) for (uint32_t f = 0; f < s->gn[gr]; f++) {
+        W5R *r = s->gf[gr][f];
         for (uint32_t q = 0; q < w5r_next(r); q++) {
             W5Ext x;
             int64_t col;
             w5r_ext(r, q, &x.name, &x.name_len, &col, &x.critical, &x.follows, &x.data, &x.len);
+            if (x.name_len == 11 && !memcmp(x.name, "vcol.rowids", 11)) continue;       /* the fold makes a new one */
+            if (x.name_len == 12 && !memcmp(x.name, "vcol.rawyaml", 12)) continue;      /* made again from the documents */
+            if (x.name_len == 9 && !memcmp(x.name, "vcol.jpeg", 9)) continue;            /* the writer decides again */
+            if (x.follows && (s->ov || nf > 1) && !(x.name_len == 12 && !memcmp(x.name, "vcol.hashdir", 12))) continue;   /* true only while the values stay */
+            if (col >= 0) {                                          /* the column's number in the table, by its name: columns may have gone */
+                uint32_t loc = W5_NONE;
+                for (uint32_t c = 0; c < w5r_ncols(r); c++) if (w5r_named(r, c) == (uint32_t)col) loc = c;
+                if (loc == W5_NONE) { if (x.follows) continue; }
+                else { uint32_t cnl; const uint8_t *cnm = w5r_name(r, loc, &cnl); col = w5set_find_name(s, cnm, cnl); if (col < 0) continue; }
+            }
             if (x.name_len == 12 && !memcmp(x.name, "vcol.hashdir", 12)) {
                 if (col >= 0) {
                     uint32_t cnl;
-                    const uint8_t *cnm = w5r_name(r, (uint32_t)col, &cnl);
+                    const uint8_t *cnm = w5set_col_name(s, (uint32_t)col, &cnl);
                     int dup = 0;
                     for (uint32_t z = 0; z < k->nhash_dir; z++) if (strlen(k->hash_dir[z]) == cnl && !memcmp(k->hash_dir[z], cnm, cnl)) { dup = 1; break; }
                     if (!dup) {
@@ -29000,7 +31316,7 @@ static inline int edit_gather(W5Many *s, Kept *k, char *err, size_t errlen) {
         k->collection |= w5r_mode(r) >= 2;
     }
     int64_t cl = w5r_cluster(r0);
-    if (cl >= 0) k->cluster = w5r_name(r0, (uint32_t)cl, &k->cluster_len);
+    if (cl >= 0) { const uint8_t *cn = w5r_name(r0, (uint32_t)cl, &k->cluster_len); k->cluster = (const uint8_t *)kdup(&k->keep, cn, k->cluster_len); if (w5set_find_name(s, cn, k->cluster_len) < 0) { cl = -1; k->cluster = NULL; } }   /* a dropped column sorts nothing */
     if (nf == 1) {
         if (cl >= 0 && !(k->order = w5r_original_rows(r0, err, errlen))) return -1;
         own_events(k, r0, 0);
@@ -29066,18 +31382,8 @@ static inline void with_kept(W5Write *w, const W5Write *given, const Kept *k, ui
 static inline int all_specs(W5Many *s, W5In **out, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
     *n = w5set_ncols(s);
     *out = (W5In *)edit_xcalloc((*n + 1) * sizeof **out);
-    for (uint32_t c = 0; c < *n; c++) if (w5_column_in(s, c, &(*out)[c], keep, err, errlen)) { free(*out); return -1; }
+    for (uint32_t c = 0; c < *n; c++) if (w5_column_in(s, c, &(*out)[c], keep, err, errlen)) { free(*out); *out = NULL; return -1; }
     return 0;
-}
-static inline int rewrite(const char *path, W5Many *s, W5In *cols, uint32_t n, const W5Write *given, const uint64_t *order, int drop_order, char *err, size_t errlen) {
-    Kept k;
-    if (edit_gather(s, &k, err, errlen)) { kept_free(&k); return -1; }
-    W5Write w;
-    with_kept(&w, given, &k, n, w5set_file(s, 0, NULL));
-    if (drop_order) w.order = order;
-    int rc = w5_write(path, cols, n, &w, err, errlen);
-    kept_free(&k);
-    return rc;
 }
 static inline int is_named(const W5In *in, uint32_t n, const uint8_t *name, uint32_t nl) { for (uint32_t k = 0; k < n; k++) if (in[k].name_len == nl && !memcmp(in[k].name, name, nl)) return (int)k; return -1; }
 
@@ -29101,205 +31407,1757 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
     }
     return -1;
 }
-int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
-    W5Lock l;
-    if (w5box_lock(path, &l, err, errlen)) return -1;
-    int rc = -1;
-    char *tmp = NULL;
-    W5Many *s = NULL;
-    W5State st = {0};
-    if (w5box_state(path, &st, err, errlen)) goto out;
-    s = w5set_open_ex(path, 2, 0, err, errlen);
-    if (!s) goto out;
-    if (n != w5set_ncols(s)) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
-    { int64_t bad = w5set_dt_mismatch(s, in, n);
-      if (bad >= 0) { edit_fail(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)in[bad].name_len, (const char *)in[bad].name); goto out; } }
-    if (s->ngroups == 1) {
-        W5R *r0 = w5set_file(s, 0, NULL);
-        uint8_t rnd[8];
-        if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); goto out; }
-        tmp = (char *)edit_xmalloc(strlen(path) + 40);
-        sprintf(tmp, "%s.segment-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-        W5Write ww = *w;
-        ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
-        if (w5_write(tmp, in, n, &ww, err, errlen)) goto out;
-        W5R *nw = w5r_open(tmp, 0, 0, 2, err, errlen);
-        if (!nw) goto out;
-        int same = w5r_ncols(nw) == n;
-        for (uint32_t c = 0; c < n && same; c++) {
-            uint32_t nl;
-            const uint8_t *nm = w5r_name(nw, c, &nl);
-            int64_t o = w5r_find_name(r0, nm, nl);
-            same = o >= 0 && w5r_dtype(r0, (uint32_t)o) == w5r_dtype(nw, c) && (uint32_t)o == c;
-        }
-        uint64_t rows = w5r_rows(nw);
-        w5r_close(nw);
-        if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
-        w5set_close(s); s = NULL;
-        const char *files[1] = {tmp};
-        uint64_t rs[1] = {st.rows}, nr[1] = {rows};
-        rc = w5box_append(path, files, rs, nr, 1, st.rows + rows, st.size, gen, err, errlen);
-        goto out;
-    }
-    /* Multi-group container: split `in` by column group and append one segment per group atomically */
-    {
-        uint32_t ng = s->ngroups;
-        char **tmps = (char **)edit_xcalloc(ng * sizeof *tmps);
-        uint64_t *rs = (uint64_t *)edit_xcalloc(ng * 8);
-        uint64_t *nr = (uint64_t *)edit_xcalloc(ng * 8);
-        uint32_t *grps = (uint32_t *)edit_xcalloc(ng * 4);
-        uint64_t new_rows = in[0].rows;
-        int ok = 1;
-        for (uint32_t g = 0; g < ng && ok; g++) {
-            uint32_t gnc = w5r_ncols(s->gf[g][0]);
-            W5In *sub = (W5In *)edit_xcalloc((gnc + 1) * sizeof *sub);
-            for (uint32_t lc = 0; lc < gnc; lc++) {
-                uint32_t nl = 0;
-                const uint8_t *nm = w5r_name(s->gf[g][0], lc, &nl);
-                int idx = is_named(in, n, nm, nl);
-                if (idx < 0 || in[idx].rows != new_rows) { edit_fail(err, errlen, "appended columns must match existing groups and row count"); ok = 0; break; }
-                sub[lc] = in[idx];
-            }
-            if (ok) {
-                uint8_t rnd[8];
-                if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); ok = 0; }
-                else {
-                    tmps[g] = (char *)edit_xmalloc(strlen(path) + 48);
-                    sprintf(tmps[g], "%s.g%u-%02x%02x%02x%02x%02x%02x%02x%02x", path, g, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-                    W5Write ww = *w;
-                    ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
-                    if (w5_write(tmps[g], sub, gnc, &ww, err, errlen)) ok = 0;
-                }
-            }
-            free(sub);
-            rs[g] = st.rows; nr[g] = new_rows; grps[g] = g;
-        }
-        w5set_close(s); s = NULL;
-        if (ok) {
-            rc = w5box_append_ex(path, (const char *const *)tmps, rs, nr, grps, ng, ng, st.rows + new_rows, st.size, gen, err, errlen);
-        }
-        for (uint32_t g = 0; g < ng; g++) if (tmps[g]) { v9_unlink(tmps[g]); free(tmps[g]); }
-        free(tmps); free(rs); free(nr); free(grps);
-    }
-out:
-    if (tmp) { v9_unlink(tmp); free(tmp); }
-    w5set_close(s);
-    free(st.seg);
-    w5box_unlock(&l);
+/* ---------------------------------------------------------------- changes (SPEC section 15.4)
+ * Every change is appended: small images that say what is deleted, updated or dropped, and data segments with new rows or columns, under one trailer, so it
+ * happens at once or not at all. A fold (w5_compact, purge now, or too many changes waiting) writes the table again without them; old values of changes made
+ * with versioned = 1 go into history images, all others are gone from the file. */
+
+#define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
+#define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
+
+typedef struct { const uint64_t *pos; uint64_t n; const W5In *set; uint32_t nset; } SetPart;      /* new values of these columns in these rows */
+typedef struct {
+    const char *what;
+    const SetPart *set; uint32_t nset;                                                 /* new values of cells, each cell once */
+    const uint64_t *del; uint64_t ndel;                                                /* rows that go */
+    const char *const *drop; uint32_t ndrop;                                           /* columns that go */
+    const uint64_t *ins_pos, *ins_ids; uint64_t nins; const W5In *ins; uint32_t nins_cols;   /* rows put in at these places */
+    const W5In *rows; uint32_t nrows_cols;                                             /* rows at the end */
+    const W5In *cols; uint32_t ncols;                                                  /* new columns */
+} Change;
+
+typedef struct { char **p; uint32_t n; uint32_t *flags, *groups; uint64_t *first, *rows; } Files;
+static inline char *tmp_name(const char *path, const char *kind) {
+    uint8_t r[8];
+    if (v9_random_bytes(r, 8)) return NULL;
+    char *t = (char *)edit_xmalloc(strlen(path) + 48);
+    sprintf(t, "%s.%s-%02x%02x%02x%02x%02x%02x%02x%02x", path, kind, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    return t;
+}
+static inline void files_free(Files *f) { for (uint32_t k = 0; k < f->n; k++) { v9_unlink(f->p[k]); free(f->p[k]); } free(f->p); free(f->flags); free(f->groups); free(f->first); free(f->rows); memset(f, 0, sizeof *f); }
+static inline char *files_new(Files *f, const char *path, const char *kind, uint32_t flags, uint32_t group, uint64_t first, uint64_t rows) {
+    char *t = tmp_name(path, kind);
+    if (!t) return NULL;
+    uint32_t n = f->n + 1;
+    f->p = (char **)realloc(f->p, n * sizeof *f->p); f->flags = (uint32_t *)realloc(f->flags, n * 4); f->groups = (uint32_t *)realloc(f->groups, n * 4);
+    f->first = (uint64_t *)realloc(f->first, n * 8); f->rows = (uint64_t *)realloc(f->rows, n * 8);
+    if (!f->p || !f->flags || !f->groups || !f->first || !f->rows) abort();
+    f->p[f->n] = t; f->flags[f->n] = flags; f->groups[f->n] = group; f->first[f->n] = first; f->rows[f->n] = rows; f->n = n;
+    return t;
+}
+static inline void js(WJBuf *b, const char *t) { wjb_put(b, t, strlen(t)); }
+static inline void js_num(WJBuf *b, const char *key, uint64_t v) { char t[64]; snprintf(t, sizeof t, ",\"%s\":%llu", key, (unsigned long long)v); js(b, t); }
+static inline void js_str(WJBuf *b, const char *key, const void *p, uint64_t n) { js(b, ",\""); js(b, key); js(b, "\":"); wj_quote((const uint8_t *)p, n, 0, b); }
+typedef struct { WJBuf b; uint32_t n; } Names;                       /* a list of names as JSON */
+static inline void names_add(Names *l, const uint8_t *p, uint64_t n) { js(&l->b, l->n++ ? "," : "["); wj_quote(p, n, 0, &l->b); }
+static inline void js_names(WJBuf *b, const char *key, Names *l) { if (l->n) { js(b, ",\""); js(b, key); js(b, "\":"); wjb_put(b, l->b.p, l->b.n); js(b, "]"); } free(l->b.p); memset(l, 0, sizeof *l); }
+
+static inline W5In in_u64(const char *name, const uint64_t *v, uint64_t n) { W5In c; memset(&c, 0, sizeof c); c.kind = W5I_NUMBERS; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name); c.rows = n; c.nk = 'u'; c.nw = 8; c.values = v; return c; }
+/* an image: ordinary columns and the record that says what they mean */
+static int put_image(Files *f, const char *path, uint32_t flags, const W5In *cols, uint32_t n, const WJBuf *meta, const W5Write *w, char *err, size_t errlen) {
+    uint64_t zero = 0;
+    W5In one = in_u64("vcol.c.row", &zero, 1);
+    if (!n) { cols = &one; n = 1; }                                  /* a file has at least one column and row */
+    char *t = files_new(f, path, flags == 2 ? "history" : "change", flags, 0, 0, cols[0].rows);
+    if (!t) return edit_fail(err, errlen, "no random bytes");
+    W5Write ww; w5_write_defaults(&ww);
+    ww.level = w->level; ww.optimize = w->optimize; ww.threads = w->threads; ww.vocabulary = 0; ww.read_speed = w->read_speed;
+    W5Ext x = {(const uint8_t *)"vcol.change", 11, -1, 0, 0, meta->p, meta->n};
+    ww.ext = &x; ww.next = 1;
+    W5In *c = (W5In *)edit_xmalloc(n * sizeof *c);
+    memcpy(c, cols, n * sizeof *c);
+    for (uint32_t k = 0; k < n; k++) if (c[k].kind == W5I_DOCS && c[k].mode) { c[k].mode = 0; c[k].key = NULL; c[k].key_len = 0; c[k].types = NULL; c[k].types_len = 0; }
+    int rc = w5_write(t, c, n, &ww, err, errlen);
+    free(c);
     return rc;
 }
 
+/* ---- row ids: given once, never used again. Without a record row k of the first data segment has id k */
+typedef struct { uint64_t *first, *n, runs, next; } IdMap;
+static int ids_open(const W5Many *s, IdMap *m, char *err, size_t errlen) {
+    memset(m, 0, sizeof *m);
+    const W5R *r = s->gf[0][0];
+    m->next = w5r_rows(r);
+    for (uint32_t q = 0; q < w5r_next(r); q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fo; uint64_t dl;
+        w5r_ext(r, q, &nm, &nl, &c, &cr, &fo, &dt, &dl);
+        if (nl != 11 || memcmp(nm, "vcol.rowids", 11)) continue;
+        uint64_t raw = dl >= 16 ? box_g64(dt) : 0, total = 0;
+        if (raw < 24 || raw % 16 != 8 || raw > (1ull << 34) || (dl - 8) < raw / 4096) return edit_fail(err, errlen, "bad row id record");
+        uint64_t *b = (uint64_t *)edit_xmalloc(raw);
+        if (ZSTD_decompress(b, raw, dt + 8, dl - 8) != raw) { free(b); return edit_fail(err, errlen, "bad row id record"); }
+        m->next = b[0]; m->runs = (raw - 8) / 16;
+        m->first = (uint64_t *)edit_xmalloc(m->runs * 8); m->n = (uint64_t *)edit_xmalloc(m->runs * 8);
+        for (uint64_t k = 0; k < m->runs; k++) { m->first[k] = b[1 + 2 * k]; m->n[k] = b[2 + 2 * k]; total += m->n[k]; }
+        free(b);
+        if (total != w5r_rows(r)) { free(m->first); free(m->n); return edit_fail(err, errlen, "bad row id record"); }
+        return 0;
+    }
+    return 0;
+}
+static inline void ids_free(IdMap *m) { free(m->first); free(m->n); }
+/* the ids of all rows a reader sees (malloc'ed); *next: the first id not given out */
+static uint64_t *ids_all(W5Many *s, uint64_t *next, char *err, size_t errlen) {
+    IdMap m;
+    if (ids_open(s, &m, err, errlen)) return NULL;
+    uint64_t n0 = w5r_rows(s->gf[0][0]), *base = NULL, *out = (uint64_t *)edit_xmalloc(s->rows * 8 + 8), at = 0;
+    if (m.runs) { base = (uint64_t *)edit_xmalloc(n0 * 8 + 8); for (uint64_t k = 0; k < m.runs; k++) for (uint64_t q = 0; q < m.n[k]; q++) base[at++] = m.first[k] + q; }
+    if (next) *next = m.next + (s->prows - n0);
+    const W5Over *o = s->ov;
+    OvRun whole = {0, s->rows, 0};
+    const OvRun *run = o ? o->run : &whole;
+    for (uint64_t k = 0; k < (o ? o->nrun : 1); k++) {
+        uint64_t p = run[k].phys, e = p + run[k].n, v = run[k].view;
+        for (; p < e && p < n0; p++) out[v++] = base ? base[p] : p;
+        for (; p < e && p < s->prows; p++) out[v++] = m.next + (p - n0);
+        while (p < e) {                                              /* rows that are only in an image, which holds their ids */
+            uint32_t g = 0;
+            while (g < o->nghost && !(p >= o->ghost[g].phys && p < o->ghost[g].phys + o->ghost[g].n)) g++;
+            uint64_t *id = NULL, ni = 0;
+            int64_t ic = g < o->nghost ? w5r_find_name(o->xr[o->ghost[g].seg], (const uint8_t *)"vcol.c.id", 9) : -1;
+            if (ic < 0 || ov_u64s(o->xr[o->ghost[g].seg], (uint32_t)ic, o->ghost[g].at, o->ghost[g].n, &id, &ni, err, errlen)) { if (ic < 0) edit_fail(err, errlen, "a change image has no row ids"); free(base); free(out); ids_free(&m); return NULL; }
+            for (; p < e && p < o->ghost[g].phys + o->ghost[g].n; p++) out[v++] = id[p - o->ghost[g].phys];
+            free(id);
+        }
+    }
+    free(base); ids_free(&m);
+    return out;
+}
+int w5set_row_ids(W5Many *s, uint64_t start, uint64_t count, uint64_t *out, char *err, size_t errlen) {
+    if (start > s->rows || count > s->rows - start) return edit_fail(err, errlen, "rows out of range");
+    uint64_t *a = ids_all(s, NULL, err, errlen);
+    if (!a) return -1;
+    memcpy(out, a + start, count * 8);
+    free(a);
+    return 0;
+}
+
+/* ---- scopes: which of the touched cells a version keeps */
+/* what a document holds at a path (steps of w5_steps), as text: every value there, with the places in lists */
+static int path_text(const WJDoc *d, int64_t x, const uint8_t *p, const uint32_t *at, const uint32_t *len, uint32_t n, WJBuf *o) {
+    if (x < 0) return 0;
+    if (!n) { js(o, "="); wj_dump(d, (uint64_t)x, 0, o); js(o, ";"); return 1; }
+    int some = 0;
+    if (len[0] == 2 && p[at[0]] == '[') {
+        if (d->node[x].t != WJ_ARR) return 0;
+        uint64_t c = (uint64_t)x + 1;
+        js(o, "[");
+        for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) { js(o, ","); some |= path_text(d, (int64_t)c, p, at + 1, len + 1, n - 1, o); }
+        js(o, "]");
+        return some;
+    }
+    if (d->node[x].t != WJ_OBJ) return 0;
+    const uint8_t *nm = p + at[0]; uint64_t nl = len[0];
+    WJDoc q; wj_init(&q);
+    if (nl >= 2 && nm[0] == '"') { int64_t z = wj_parse(&q, nm, nl); if (z >= 0 && q.node[z].t == WJ_STR) { nm = q.text + q.node[z].v.s.a; nl = q.node[z].v.s.b; } }      /* a quoted name */
+    uint64_t *k, *v;
+    uint32_t m = wj_items(d, (uint64_t)x, &k, &v);
+    int64_t got = -1;
+    for (uint32_t j = 0; j < m; j++) if (d->node[k[j]].v.s.b == nl && !memcmp(d->text + d->node[k[j]].v.s.a, nm, nl)) got = (int64_t)v[j];
+    free(k); free(v); wj_free(&q);
+    return path_text(d, got, p, at + 1, len + 1, n - 1, o);
+}
+static int64_t doc_root(WJDoc *d, const W5In *c, uint64_t r) {        /* -1: null, or no document */
+    if (c->valid && !c->valid[r]) return -1;
+    uint64_t a = r ? c->ends[r - 1] : 0;
+    return c->yaml ? wy_parse(d, c->bytes + a, c->ends[r] - a) : wj_parse(d, c->bytes + a, c->ends[r] - a);
+}
+/* rows whose document has another value at the path in `new` (NULL: whose document has a value there at all) -> 1 in m */
+static int path_mask(W5Many *s, uint32_t k, const char *path, const uint64_t *pos, uint64_t n, const W5In *new, uint8_t *m, char *err, size_t errlen) {
+    uint32_t pl = (uint32_t)strlen(path), *at = (uint32_t *)edit_xmalloc((pl + 1) * 4), *len = (uint32_t *)edit_xmalloc((pl + 1) * 4), ns = w5_steps((const uint8_t *)path, pl, at, len);
+    W5Val v = {0};
+    WJBuf a = {0}, b = {0};
+    WJDoc d; wj_init(&d);
+    int rc = ns ? (pos ? w5set_take(s, &k, 1, pos, n, &v, err, errlen) : w5set_values(s, k, 0, n, &v, err, errlen)) : edit_fail(err, errlen, "scope: '%s' is no path", path);
+    W5In old; memset(&old, 0, sizeof old);
+    old.valid = v.valid; old.bytes = v.bytes; old.ends = v.ends;     /* read as JSON, also from YAML */
+    for (uint64_t q = 0; q < n && !rc; q++) {
+        a.n = b.n = 0;
+        wj_clear(&d);
+        int has = path_text(&d, doc_root(&d, &old, q), (const uint8_t *)path, at, len, ns, &a);
+        if (new) {
+            wj_clear(&d);
+            int will = path_text(&d, doc_root(&d, new, q), (const uint8_t *)path, at, len, ns, &b);
+            has = has != will || (has && (a.n != b.n || memcmp(a.p, b.p, a.n)));
+        }
+        m[q] = (uint8_t)has;
+    }
+    free(at); free(len); free(a.p); free(b.p); wj_free(&d); w5v_free(&v);
+    return rc;
+}
+/* a name in a scope that is no column but a document column and a path in it, "orders.items[].sku" -> the path, or NULL */
+static const char *scope_path(W5Many *s, const char *t, const uint8_t *nm, uint32_t nl, int64_t *col) {
+    size_t l = strlen(t);
+    if (l <= nl || memcmp(t, nm, nl) || (t[nl] != '.' && t[nl] != '[') || w5set_find_name(s, (const uint8_t *)t, (uint32_t)l) >= 0) return NULL;
+    *col = w5set_find_name(s, nm, nl);
+    if (*col < 0) return NULL;
+    uint32_t d = w5set_col_dtype(s, (uint32_t)*col);
+    return d == 0xEA || d == 0xEB ? t + nl + (t[nl] == '.') : NULL;
+}
+/* new: the values these cells get, for scopes on paths in documents (NULL: they go) */
+static int scope_mask(W5Many *s, const W5Scope *sc, const uint8_t *nm, uint32_t nl, const uint64_t *pos, uint64_t n, const W5In *new, uint8_t **mask, int *none, char *err, size_t errlen) {
+    *mask = NULL; *none = 0;
+    if (!sc) return 0;
+    uint8_t *m = (uint8_t *)edit_xcalloc(n + 1), *in = NULL;
+    uint64_t *ids = NULL, kept = 0;
+    int rc = -1, whole = 0;
+    W5Keep keep = {0};
+    for (uint32_t p = 0; p < sc->nparts && !whole; p++) {
+        const W5ScopePart *a = &sc->parts[p];
+        int named = !a->ncols, paths = 0;
+        int64_t dc = -1;
+        for (uint32_t c = 0; c < a->ncols && !named; c++) { named = strlen(a->cols[c]) == nl && !memcmp(a->cols[c], nm, nl); paths |= !named && scope_path(s, a->cols[c], nm, nl, &dc); }
+        if (!named && !paths) continue;
+        if (named) paths = 0;
+        if (!a->rows && !a->ntests && !paths) { whole = 1; break; }
+        uint8_t *hit_path = NULL;
+        if (paths) {                                                 /* documents whose value at one of the paths changes */
+            uint8_t *one = (uint8_t *)edit_xmalloc(n + 1);
+            hit_path = (uint8_t *)kalloc(&keep, n + 1); memset(hit_path, 0, n + 1);
+            for (uint32_t c = 0; c < a->ncols; c++) {
+                const char *path = scope_path(s, a->cols[c], nm, nl, &dc);
+                if (!path) continue;
+                if (path_mask(s, (uint32_t)dc, path, pos, n, new, one, err, errlen)) { free(one); goto out; }
+                for (uint64_t q = 0; q < n; q++) hit_path[q] |= one[q];
+            }
+            free(one);
+        }
+        in = (uint8_t *)edit_xcalloc(s->rows + 1);
+        if (a->rows) {                                               /* rows by their ids */
+            W5Map h; w5map_init(&h);
+            for (uint64_t q = 0; q < a->nrows; q++) w5map_put(&h, &a->rows[q], 8, NULL);
+            if (!ids && !(ids = ids_all(s, NULL, err, errlen))) { w5map_free(&h); goto out; }
+            for (uint64_t q = 0; q < s->rows; q++) in[q] = w5map_get(&h, &ids[q], 8) >= 0;
+            w5map_free(&h);
+        } else memset(in, 1, s->rows);
+        if (a->ntests) {
+            W5Pred *pr = (W5Pred *)edit_xcalloc(a->ntests * sizeof *pr);
+            uint64_t *hit = NULL, nh = 0;
+            for (uint32_t q = 0; q < a->ntests; q++) {
+                int64_t c = w5set_find_name(s, (const uint8_t *)a->tests[q].col, (uint32_t)strlen(a->tests[q].col));
+                if (c < 0) { edit_fail(err, errlen, "scope: no column '%s'", a->tests[q].col); free(pr); goto out; }
+                pr[q] = (W5Pred){(uint32_t)c, a->tests[q].op, a->tests[q].val, a->tests[q].val_len, a->tests[q].val2, a->tests[q].val2_len};
+            }
+            int bad = w5set_filter(s, pr, a->ntests, 1, &hit, &nh, err, errlen);
+            free(pr);
+            if (bad) goto out;
+            uint64_t at = 0;
+            for (uint64_t q = 0; q < s->rows; q++) { while (at < nh && hit[at] < q) at++; if (at >= nh || hit[at] != q) in[q] = 0; }
+            free(hit);
+        }
+        for (uint64_t q = 0; q < n; q++) m[q] |= in[pos ? pos[q] : q] && (!hit_path || hit_path[q]);
+        free(in); in = NULL;
+    }
+    for (uint64_t q = 0; q < n; q++) kept += m[q];
+    if (whole || kept == n) { free(m); m = NULL; }
+    else if (!kept) { *none = 1; free(m); m = NULL; }
+    *mask = m; m = NULL;
+    rc = 0;
+out:
+    w5b_keep_free(&keep);
+    free(m); free(in); free(ids);
+    return rc;
+}
+static void scope_json(const W5Scope *sc, WJBuf *b) {
+    static const char *const ops[] = {"eq", "ne", "lt", "le", "gt", "ge", "between", "is_null", "is_not_null", "prefix"};
+    js(b, "[");
+    for (uint32_t p = 0; p < sc->nparts; p++) {
+        const W5ScopePart *a = &sc->parts[p];
+        js(b, p ? ",{\"part\":1" : "{\"part\":1");
+        if (a->rows) { char t[32]; js(b, ",\"rows\":["); for (uint64_t q = 0; q < a->nrows; q++) { snprintf(t, sizeof t, q ? ",%llu" : "%llu", (unsigned long long)a->rows[q]); js(b, t); } js(b, "]"); }
+        if (a->ncols) { js(b, ",\"cols\":["); for (uint32_t q = 0; q < a->ncols; q++) { if (q) js(b, ","); wj_quote((const uint8_t *)a->cols[q], strlen(a->cols[q]), 0, b); } js(b, "]"); }
+        if (a->ntests) {
+            js(b, ",\"where\":[");
+            for (uint32_t q = 0; q < a->ntests; q++) {
+                const W5ScopeTest *t = &a->tests[q];
+                js(b, q ? ",{\"op\":\"" : "{\"op\":\""); js(b, t->op <= 9 ? ops[t->op] : "eq"); js(b, "\"");
+                js_str(b, "col", t->col, strlen(t->col));
+                if (t->val) js_str(b, "val", t->val, t->val_len);
+                if (t->val2) js_str(b, "val2", t->val2, t->val2_len);
+                js(b, "}");
+            }
+            js(b, "]");
+        }
+        js(b, "}");
+    }
+    js(b, "]");
+}
+/* the scopes saved in a file, as one JSON object {name: parts}: the newest record */
+static int scopes_text(W5Many *s, WJBuf *out) {
+    js(out, "{");
+    if (s->ov) for (uint32_t k = s->ov->nlog; k-- > 0;) if (s->ov->log[k].kind == OV_SCOPES) {
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_rec(s->ov, &s->ov->log[k], &d), x = ov_get(&d, m, "scopes");
+        out->n = 0;
+        if (x >= 0 && d.node[x].t == WJ_OBJ) wj_dump(&d, (uint64_t)x, 0, out); else js(out, "{");
+        wj_free(&d);
+        if (out->n > 1) return 1;
+        break;
+    }
+    js(out, "}");
+    return 0;
+}
+static char *sc_str(W5Keep *k, const WJDoc *d, int64_t x, uint64_t *len) {
+    if (x < 0 || d->node[x].t != WJ_STR) return NULL;
+    char *t = (char *)kdup(k, d->text + d->node[x].v.s.a, d->node[x].v.s.b);
+    t[d->node[x].v.s.b] = 0;
+    if (len) *len = d->node[x].v.s.b;
+    return t;
+}
+static int scope_parse(const WJDoc *d, int64_t x, W5Scope *sc, W5Keep *k) {
+    static const char *const ops[] = {"eq", "ne", "lt", "le", "gt", "ge", "between", "is_null", "is_not_null", "prefix"};
+    if (x < 0 || d->node[x].t != WJ_ARR) return -1;
+    W5ScopePart *ps = (W5ScopePart *)kalloc(k, (d->node[x].n + 1) * sizeof *ps);
+    memset(ps, 0, (d->node[x].n + 1) * sizeof *ps);
+    sc->nparts = d->node[x].n; sc->parts = ps;
+    uint64_t c = (uint64_t)x + 1;
+    for (uint32_t p = 0; p < sc->nparts; p++, c = wj_next(d, c)) {
+        int64_t r = ov_get(d, (int64_t)c, "rows"), cs = ov_get(d, (int64_t)c, "cols"), wh = ov_get(d, (int64_t)c, "where");
+        if (r >= 0 && d->node[r].t == WJ_ARR) {
+            uint64_t *v = (uint64_t *)kalloc(k, d->node[r].n * 8ull + 8), q = (uint64_t)r + 1;
+            for (uint32_t j = 0; j < d->node[r].n; j++, q = wj_next(d, q)) v[j] = d->node[q].t == WJ_INT ? (uint64_t)d->node[q].v.i : UINT64_MAX;
+            ps[p].rows = v; ps[p].nrows = d->node[r].n;
+        }
+        if (cs >= 0 && d->node[cs].t == WJ_ARR) {
+            const char **v = (const char **)kalloc(k, (d->node[cs].n + 1) * sizeof *v);
+            uint64_t q = (uint64_t)cs + 1;
+            for (uint32_t j = 0; j < d->node[cs].n; j++, q = wj_next(d, q)) if (!(v[j] = sc_str(k, d, (int64_t)q, NULL))) return -1;
+            ps[p].cols = v; ps[p].ncols = d->node[cs].n;
+        }
+        if (wh >= 0 && d->node[wh].t == WJ_ARR) {
+            W5ScopeTest *v = (W5ScopeTest *)kalloc(k, (d->node[wh].n + 1) * sizeof *v);
+            memset(v, 0, (d->node[wh].n + 1) * sizeof *v);
+            uint64_t q = (uint64_t)wh + 1;
+            for (uint32_t j = 0; j < d->node[wh].n; j++, q = wj_next(d, q)) {
+                int64_t op = ov_get(d, (int64_t)q, "op");
+                for (uint8_t z = 0; z < 10; z++) if (ov_is(d, op, ops[z])) v[j].op = z;
+                if (!(v[j].col = sc_str(k, d, ov_get(d, (int64_t)q, "col"), NULL))) return -1;
+                v[j].val = (const uint8_t *)sc_str(k, d, ov_get(d, (int64_t)q, "val"), &v[j].val_len);
+                v[j].val2 = (const uint8_t *)sc_str(k, d, ov_get(d, (int64_t)q, "val2"), &v[j].val2_len);
+            }
+            ps[p].tests = v; ps[p].ntests = d->node[wh].n;
+        }
+    }
+    return 0;
+}
+/* the scope a change names: given, saved, or none. *sc is *hold or NULL */
+static int scope_of(W5Many *s, const W5Scope *given, const char *name, W5Scope *hold, const W5Scope **sc, W5Keep *keep, char *err, size_t errlen) {
+    *sc = given;
+    if (!name || given) return 0;
+    WJBuf t = {0};
+    scopes_text(s, &t);
+    WJDoc d; wj_init(&d);
+    int64_t x = wj_parse(&d, t.p, t.n);
+    int bad = scope_parse(&d, ov_get(&d, x, name), hold, keep);
+    wj_free(&d); free(t.p);
+    if (bad) return edit_fail(err, errlen, "no scope '%s' in this file", name);
+    *sc = hold;
+    return 0;
+}
+
+/* ---- one change */
+static inline int64_t wall_ms(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void meta_open(WJBuf *b, const char *kind, const char *what, uint64_t ver, const W5Write *w) {
+    js(b, "{\"kind\":\""); js(b, kind); js(b, "\"");
+    js_str(b, "what", what, strlen(what));
+    js_num(b, "time", (uint64_t)wall_ms());
+    if (!ver) return;
+    js_num(b, "version", ver);
+    if (w->version_label) js_str(b, "label", w->version_label, strlen(w->version_label));
+    if (w->scope_name && !w->scope) js_str(b, "scope", w->scope_name, strlen(w->scope_name));
+}
+typedef struct { W5In *c; uint32_t n; W5Keep keep; } InList;
+static inline W5In *in_add(InList *l) { l->c = (W5In *)realloc(l->c, (l->n + 1) * sizeof *l->c); if (!l->c) abort(); memset(&l->c[l->n], 0, sizeof *l->c); return &l->c[l->n++]; }
+static inline void in_free(InList *l) { free(l->c); w5b_keep_free(&l->keep); memset(l, 0, sizeof *l); }
+static void in_mask(InList *l, const uint8_t *nm, uint32_t nl, const uint8_t *mask, uint64_t n) {
+    char *t = (char *)kalloc(&l->keep, nl + 10);
+    memcpy(t, "vcol.set.", 9); memcpy(t + 9, nm, nl);
+    W5In *c = in_add(l);
+    c->kind = W5I_NUMBERS; c->name = (const uint8_t *)t; c->name_len = nl + 9; c->rows = n; c->nk = 'b'; c->nw = 1; c->values = kdup(&l->keep, mask, n);
+}
+/* what a version keeps of column nm in these rows: adds the mask to the image or the name to the lost ones. ver 0: nothing to say */
+static int say_kept(W5Many *s, uint64_t ver, const W5Scope *sc, const uint8_t *nm, uint32_t nl, const uint64_t *pos, uint64_t n, const W5In *new, InList *l, Names *lost, int *partly, char *err, size_t errlen) {
+    if (!ver) { *partly = 1; return 0; }
+    uint8_t *mask; int none;
+    if (scope_mask(s, sc, nm, nl, pos, n, new, &mask, &none, err, errlen)) return -1;
+    if (none) { names_add(lost, nm, nl); *partly = 1; }
+    if (mask) { in_mask(l, nm, nl, mask, n); *partly = 1; free(mask); }
+    return 0;
+}
+/* the values of column c of an image must read like those of column k of the table */
+static int same_type(W5Many *s, uint32_t k, W5R *x, uint32_t c, char *err, size_t errlen) {
+    uint32_t lc, nl;
+    W5R *h = w5set_home(s, k, &lc);
+    const uint8_t *nm = w5r_name(h, lc, &nl);
+    W5Val a, b;
+    uint32_t da = w5r_dtype(h, lc), db = w5r_dtype(x, c);
+    int same = da == db || (da >= 0x70 && da <= 0x72 && db >= 0x70 && db <= 0x72);
+    if (same) {
+        if (w5r_values(h, lc, 0, 1, &a, err, errlen)) return -1;
+        if (w5r_values(x, c, 0, 1, &b, err, errlen)) { w5v_free(&a); return -1; }
+        same = a.kind == b.kind && a.w == b.w && a.k == b.k && a.ndim == b.ndim && a.unit == b.unit && a.places == b.places;
+        if (same && a.kind == W5V_CLIPS) same = a.video->w == b.video->w && a.video->k == b.video->k && a.video->ndim == b.video->ndim && a.audio->w == b.audio->w && a.audio->k == b.audio->k && a.audio->ndim == b.audio->ndim;
+        w5v_free(&a); w5v_free(&b);
+    }
+    return same ? 0 : edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)nl, nm);
+}
+static int check_image(W5Many *s, const char *file, char *err, size_t errlen) {
+    W5R *x = w5r_open(file, 0, 0, 2, err, errlen);
+    if (!x) return -1;
+    int rc = 0;
+    for (uint32_t c = 0; c < w5r_ncols(x) && !rc; c++) {
+        uint32_t nl; const uint8_t *nm = w5r_name(x, c, &nl);
+        if ((nl > 7 && !memcmp(nm, "vcol.c.", 7)) || (nl > 9 && !memcmp(nm, "vcol.set.", 9))) continue;
+        int64_t k = w5set_find_name(s, nm, nl);
+        rc = k < 0 ? edit_fail(err, errlen, "no column '%.*s'", (int)nl, nm) : same_type(s, (uint32_t)k, x, c, err, errlen);
+    }
+    w5r_close(x);
+    return rc;
+}
+static int own_name(const W5In *c, uint32_t n, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < n; k++) if ((c[k].name_len >= 7 && !memcmp(c[k].name, "vcol.c.", 7)) || (c[k].name_len >= 9 && (!memcmp(c[k].name, "vcol.set.", 9) || !memcmp(c[k].name, "vcol.old.", 9)))) return edit_fail(err, errlen, "a column named '%.*s' cannot be changed", (int)c[k].name_len, c[k].name);
+    return 0;
+}
+/* `n` copies of the first stored row of a column: rows of a dropped column, which nobody sees */
+static int filler(W5Many *s, uint32_t g, uint32_t lc, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    W5R *r = s->gf[g][0];
+    W5Val v, w;
+    if (w5r_values(r, lc, 0, 1, &v, err, errlen)) return -1;
+    VPick *p = (VPick *)edit_xmalloc(n * sizeof *p + 1);
+    for (uint64_t q = 0; q < n; q++) p[q] = (VPick){0, 0, 1};
+    int rc = vgather(&v, 1, p, n, &w, err, errlen);
+    free(p);
+    if (!rc) { rc = val_in(r, lc, &w, o, k, err, errlen); w5v_free(&w); }
+    w5v_free(&v);
+    return rc;
+}
+static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen);
+static uint64_t next_version(const W5Many *s) { uint64_t v = 0; if (s->ov) for (uint32_t k = 0; k < s->ov->nlog; k++) if (s->ov->log[k].ver > v) v = s->ov->log[k].ver; return v + 1; }
+
+/* the writers' lock, waiting up to ten seconds for writers that only have their last step to do */
+static int lock_wait(const char *path, W5Lock *l, char *err, size_t errlen) {
+    char e[300];
+    for (int k = 0; k < 5000; k++) {
+        if (!w5box_lock(path, l, e, sizeof e)) return 0;
+        if (!strstr(e, "another writer")) break;
+        v9_sleep_ms(2);
+    }
+    return edit_fail(err, errlen, "%s", e);
+}
+/* makes a change to the table *sp shows; the caller holds the lock. *sp is closed */
+/* late: the caller has no lock yet; it is taken here once everything is encoded. A file that moved meanwhile is fine for rows at the end as long as its columns are
+   the same; otherwise 2 is returned, nothing is done and the caller starts again with the lock */
+static int same_columns(const W5Many *a, const W5Many *b) {
+    if (a->ngroups != b->ngroups || a->ncols != b->ncols) return 0;
+    for (uint32_t g = 0; g < a->ngroups; g++) {
+        uint32_t n = w5r_ncols(a->gf[g][0]);
+        if (n != w5r_ncols(b->gf[g][0])) return 0;
+        for (uint32_t c = 0; c < n; c++) { uint32_t x, y; const uint8_t *p = w5r_name(a->gf[g][0], c, &x), *q = w5r_name(b->gf[g][0], c, &y); if (x != y || memcmp(p, q, x) || w5r_dtype(a->gf[g][0], c) != w5r_dtype(b->gf[g][0], c)) return 0; }
+    }
+    for (uint32_t c = 0; c < a->ncols; c++) if (a->col_group[c] != b->col_group[c] || a->col_local[c] != b->col_local[c]) return 0;
+    return 1;
+}
+static int commit(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
+    W5Many *s = *sp;
+    int rc = -1, partly = 0, held = 0;
+    Files f = {0};
+    InList l = {0};
+    W5Keep keep = {0};
+    W5State st = {0};
+    Names lost = {0}, names = {0};
+    WJBuf meta = {0};
+    W5Scope hold; const W5Scope *sc = NULL;
+    uint64_t ver = 0;
+    uint8_t pct = w->fec_pct ? w->fec_pct : w5_fec_pct(path);
+    W5Write fw = *w;
+    fw.fec_pct = pct;                                                /* an append cuts the error correction off: the fold is told what there was */
+    if (c->cols && s->ov && s->ov->nghost) {                         /* rows that are only in an image have no place for a new column */
+        if (fold(path, sp, &fw, 0, 0, err, errlen)) goto out;
+        if (!(s = *sp = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
+    }
+    if (w5box_state(path, &st, err, errlen)) goto out;
+    if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }
+    for (uint32_t z = 0; z < c->nset; z++) if (own_name(c->set[z].set, c->set[z].nset, err, errlen)) goto out;
+    for (uint32_t z = 0; z < c->nset; z++) {
+        const SetPart *u = &c->set[z];
+        lost.b.n = 0; lost.n = 0;
+        *in_add(&l) = in_u64("vcol.c.row", u->pos, u->n);
+        for (uint32_t k = 0; k < u->nset; k++) { if (say_kept(s, ver, sc, u->set[k].name, u->set[k].name_len, u->pos, u->n, &u->set[k], &l, &lost, &partly, err, errlen)) goto out; }
+        for (uint32_t k = 0; k < u->nset; k++) *in_add(&l) = u->set[k];
+        meta_open(&meta, "update", c->what, ver, w); js_names(&meta, "lost", &lost); js(&meta, "}");
+        if (put_image(&f, path, 1, l.c, l.n, &meta, w, err, errlen) || check_image(s, f.p[f.n - 1], err, errlen)) goto out;
+        in_free(&l); meta.n = 0;
+    }
+    if (c->ndel) {
+        *in_add(&l) = in_u64("vcol.c.row", c->del, c->ndel);
+        for (uint32_t k = 0; k < w5set_ncols(s); k++) { uint32_t nl; const uint8_t *nm = w5set_col_name(s, k, &nl); if (say_kept(s, ver, sc, nm, nl, c->del, c->ndel, NULL, &l, &lost, &partly, err, errlen)) goto out; }
+        meta_open(&meta, "delete", c->what, ver, w); js_names(&meta, "lost", &lost); js(&meta, "}");
+        if (put_image(&f, path, 1, l.c, l.n, &meta, w, err, errlen)) goto out;
+        in_free(&l); meta.n = 0;
+    }
+    if (c->ndrop) {
+        uint64_t *all = NULL;
+        for (uint32_t k = 0; k < c->ndrop; k++) {
+            if (say_kept(s, ver, sc, (const uint8_t *)c->drop[k], (uint32_t)strlen(c->drop[k]), NULL, s->rows, NULL, &l, &lost, &partly, err, errlen)) goto out;
+            names_add(&names, (const uint8_t *)c->drop[k], strlen(c->drop[k]));
+        }
+        meta_open(&meta, "drop", c->what, ver, w); js_names(&meta, "lost", &lost); js_names(&meta, "names", &names);
+        if (l.n) {                                                   /* masks: the row numbers go first */
+            all = (uint64_t *)kalloc(&l.keep, s->rows * 8 + 8);
+            for (uint64_t q = 0; q < s->rows; q++) all[q] = q;
+            W5In first = in_u64("vcol.c.row", all, s->rows);
+            in_add(&l);
+            memmove(l.c + 1, l.c, (l.n - 1) * sizeof *l.c);
+            l.c[0] = first;
+        } else js(&meta, ",\"dummy\":1");
+        js(&meta, "}");
+        if (put_image(&f, path, 1, l.c, l.n, &meta, w, err, errlen)) goto out;
+        in_free(&l); meta.n = 0;
+    }
+    if (c->nins) {
+        *in_add(&l) = in_u64("vcol.c.row", c->ins_pos, c->nins);
+        *in_add(&l) = in_u64("vcol.c.id", c->ins_ids, c->nins);
+        for (uint32_t k = 0; k < c->nins_cols; k++) *in_add(&l) = c->ins[k];
+        meta_open(&meta, "insert", c->what, ver, w); js(&meta, "}");
+        if (put_image(&f, path, 1, l.c, l.n, &meta, w, err, errlen) || check_image(s, f.p[f.n - 1], err, errlen)) goto out;
+        in_free(&l); meta.n = 0;
+    }
+    uint64_t prows = st.rows, more = 0;
+    uint32_t ng = st.ngroups;
+    if (c->rows) {
+        more = c->rows[0].rows;
+        if (ver) { meta_open(&meta, "append", c->what, ver, w); js(&meta, ",\"with\":1,\"dummy\":1}"); if (put_image(&f, path, 1, NULL, 0, &meta, w, err, errlen)) goto out; meta.n = 0; }
+        for (uint32_t g = 0; g < s->ngroups; g++) {
+            uint32_t gnc = w5r_ncols(s->gf[g][0]);
+            for (uint32_t lc = 0; lc < gnc; lc++) {
+                uint32_t nl; const uint8_t *nm = w5r_name(s->gf[g][0], lc, &nl);
+                int64_t k = w5set_find_name(s, nm, nl);
+                W5In one;
+                if (k >= 0 && s->col_group[k] == g && s->col_local[k] == lc) {
+                    int at = is_named(c->rows, c->nrows_cols, nm, nl);
+                    if (at < 0) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
+                    if (c->rows[at].rows != more) { edit_fail(err, errlen, "appended columns must match existing groups and row count"); goto out; }
+                    one = c->rows[at];
+                } else { if (filler(s, g, lc, more, &one, &l.keep, err, errlen)) goto out; one.name = nm; one.name_len = nl; }
+                *in_add(&l) = one;
+            }
+            char *t = files_new(&f, path, "segment", 0, g, prows, more);
+            if (!t) { edit_fail(err, errlen, "no random bytes"); goto out; }
+            W5Write ww = *w;
+            ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
+            const char **hd = NULL;                                  /* the new segment is searched like the others: the same hash directories */
+            if (!ww.nhash_dir) {
+                hd = (const char **)edit_xcalloc((gnc + 1) * sizeof *hd);
+                for (uint32_t q = 0; q < w5r_next(s->gf[g][0]); q++) {
+                    const uint8_t *en, *ed; uint32_t enl; int64_t ec; int cr, fo; uint64_t edl;
+                    w5r_ext(s->gf[g][0], q, &en, &enl, &ec, &cr, &fo, &ed, &edl);
+                    if (enl != 12 || memcmp(en, "vcol.hashdir", 12) || ec < 0) continue;
+                    for (uint32_t lc = 0; lc < gnc; lc++) if (w5r_named(s->gf[g][0], lc) == (uint32_t)ec) { char *z = (char *)kdup(&l.keep, l.c[lc].name, l.c[lc].name_len); z[l.c[lc].name_len] = 0; hd[ww.nhash_dir++] = z; }
+                }
+                ww.hash_dir = hd;
+            } else {                                                 /* names of other groups are not for this segment */
+                hd = (const char **)edit_xcalloc((ww.nhash_dir + 1) * sizeof *hd);
+                uint32_t m = 0;
+                for (uint32_t q = 0; q < ww.nhash_dir; q++) if (ww.hash_dir[q] && is_named(l.c, l.n, (const uint8_t *)ww.hash_dir[q], (uint32_t)strlen(ww.hash_dir[q])) >= 0) hd[m++] = ww.hash_dir[q];
+                ww.hash_dir = hd; ww.nhash_dir = m;
+            }
+            int bad = w5_write(t, l.c, l.n, &ww, err, errlen);
+            free(hd);
+            if (bad) goto out;
+            W5R *nw = w5r_open(t, 0, 0, 2, err, errlen);
+            if (!nw) goto out;
+            int same = w5r_ncols(nw) == gnc;
+            for (uint32_t lc = 0; lc < gnc && same; lc++) same = w5r_dtype(nw, lc) == w5r_dtype(s->gf[g][0], lc);
+            w5r_close(nw);
+            if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
+            in_free(&l);
+        }
+    }
+    if (c->ncols) {
+        if (ver) { meta_open(&meta, "add", c->what, ver, w); js(&meta, ",\"with\":1,\"dummy\":1}"); if (put_image(&f, path, 1, NULL, 0, &meta, w, err, errlen)) goto out; meta.n = 0; }
+        for (uint32_t k = 0; k < c->ncols; k++) {
+            if (!s->ov) { *in_add(&l) = c->cols[k]; continue; }
+            edit_Piece *p = (edit_Piece *)edit_xmalloc((2 * s->ov->nrun + 2) * sizeof *p);      /* rows in the order they are stored; deleted ones get any value */
+            uint32_t np = 0; uint64_t at = 0;
+            for (uint64_t q = 0; q < s->ov->nrun; q++) {
+                const OvRun *r = &s->ov->run[s->ov->inv[q]];
+                for (; at < r->phys; at++) { p = (edit_Piece *)realloc(p, (np + 2 * s->ov->nrun + 4) * sizeof *p); if (!p) abort(); p[np++] = (edit_Piece){&c->cols[k], 0, 1}; }
+                p[np++] = (edit_Piece){&c->cols[k], r->view, r->view + r->n}; at += r->n;
+            }
+            for (; at < s->prows; at++) { p = (edit_Piece *)realloc(p, (np + 2 * s->ov->nrun + 4) * sizeof *p); if (!p) abort(); p[np++] = (edit_Piece){&c->cols[k], 0, 1}; }
+            W5In one;
+            int bad = join_in(p, np, &one, &l.keep, err, errlen);
+            free(p);
+            if (bad) goto out;
+            *in_add(&l) = one;
+        }
+        char *t = files_new(&f, path, "colgrp", 0, ng, 0, s->prows);
+        if (!t) { edit_fail(err, errlen, "no random bytes"); goto out; }
+        W5Write ww = *w;
+        ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
+        if (w5_write(t, l.c, l.n, &ww, err, errlen)) goto out;
+        in_free(&l); ng++;
+    }
+    if (!f.n) { rc = 0; goto out; }
+    if (late) {
+        if (lock_wait(path, late, err, errlen)) goto out;             /* others hold it only while they write what they have encoded */
+        W5State now = {0};
+        if (w5box_state(path, &now, err, errlen)) { w5box_unlock(late); goto out; }
+        int moved = now.size != st.size || now.gen != st.gen || now.nseg != st.nseg || (st.nseg && memcmp(now.seg, st.seg, st.nseg * sizeof *st.seg));
+        if (moved) {
+            W5Many *n = w5set_open_ex(path, 2, 0, err, errlen);
+            int ok = n && now.nseg && st.nseg && same_columns(s, n);
+            w5set_close(n);
+            if (!ok) { free(now.seg); w5box_unlock(late); rc = 2; goto out; }
+            for (uint32_t k = 0; k < f.n; k++) f.first[k] += now.rows - st.rows;
+            prows = now.rows; ng = now.ngroups;
+        }
+        free(st.seg); st = now; held = 1;
+        if (!w->fec_pct) fw.fec_pct = pct = w5_fec_pct(path);
+    }
+    w5set_close(s); *sp = s = NULL;
+    if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, err, errlen)) goto undo;
+    files_free(&f);
+    {
+        uint32_t waiting = 0; uint64_t bytes = 0;
+        W5Trailer t;
+        if (w5box_trailer(path, &t, err, errlen)) goto undo;
+        for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].flags == 1) { waiting++; bytes += t.seg[k].len; }
+        uint64_t end = t.end;
+        w5box_trailer_free(&t);
+        int destroys = partly && (c->nset || c->ndel || c->ndrop);
+        if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5)) {
+            if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
+        } else if (pct && w5_fec_add(path, pct, err, errlen)) goto undo;
+    }
+    if (ver && w->version_made) *w->version_made = ver;
+    rc = 0;
+    goto out;
+undo:                                                                /* the file as it was: a change is made whole or not at all */
+    {
+        w5set_close(*sp); *sp = NULL;
+        char e[8];
+        int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (fd >= 0) { if (st.size) { if (v9_ftruncate(fd, st.size)) edit_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_fsync(fd); } v9_close_fd(fd); }
+        if (pct) w5_fec_add(path, pct, e, sizeof e);
+    }
+out:
+    if (held) w5box_unlock(late);
+    in_free(&l); files_free(&f); w5b_keep_free(&keep); free(st.seg); free(meta.p); free(lost.b.p); free(names.b.p);
+    return rc;
+}
+
+/* ---- the fold */
+static void meta_copy(WJBuf *b, const char *kind, const WJDoc *d, int64_t m, uint64_t ver) {
+    js(b, "{\"kind\":\""); js(b, kind); js(b, "\"");
+    if (ver) js_num(b, "version", ver);
+    static const char *const keys[] = {"what", "time", "label", "scope"};
+    for (int k = 0; k < 4; k++) { int64_t x = ov_get(d, m, keys[k]); if (x < 0 || (!ver && k > 1)) continue; js(b, ",\""); js(b, keys[k]); js(b, "\":"); wj_dump(d, (uint64_t)x, 0, b); }
+}
+/* old values of column k in these rows, as an input column */
+static int old_values(W5Many *s, uint32_t k, const uint64_t *pos, uint64_t n, InList *l, char *err, size_t errlen) {
+    W5Val v;
+    uint32_t lc;
+    if (w5set_take(s, &k, 1, pos, n, &v, err, errlen)) return -1;
+    W5R *h = w5set_home(s, k, &lc);
+    W5In c;
+    int rc = val_in(h, lc, &v, &c, &l->keep, err, errlen);
+    w5v_free(&v);
+    if (!rc) rc = yaml_in(s, k, pos, n, &c, &l->keep, err, errlen);
+    if (!rc) *in_add(l) = c;
+    return rc;
+}
+/* ---- old values in the smaller of two forms: whole, or as the difference from the next newer value */
+#define OLD_RUN 16                                                   /* at most this many differences one after the other: then a whole value, so old versions stay fast to read */
+#define OLD_SMALL 256                                                /* fewer bytes are kept whole without asking */
+#define HISTORY_LOOSE 64                                             /* more small history images than this are packed into one by the next fold */
+#define HISTORY_SMALL (1ull << 18)
+static uint64_t in_bytes(const W5In *c) {
+    uint64_t n = c->rows;
+    if (!n) return 0;
+    switch (c->kind) {
+    case W5I_NUMBERS: return n * (uint64_t)c->nw;
+    case W5I_DATETIME: case W5I_DECIMAL: return n * 8;
+    case W5I_CHAR: case W5I_LABELS: return n * 4;
+    case W5I_ARRAY: case W5I_CLIPS: {
+        uint64_t *s = arr_starts(&c->arr, n, c->valid), b = s[n] * (uint64_t)c->arr.ew;
+        free(s);
+        if (c->kind == W5I_CLIPS) { s = arr_starts(&c->audio, n, c->valid); b += s[n] * (uint64_t)c->audio.ew; free(s); }
+        return b;
+    }
+    default: return c->ends[n - 1];
+    }
+}
+/* about how many bytes a column takes: its first rows are written, in memory. < 0: it cannot be written */
+static double form_size(const W5In *c) {
+    uint64_t n = c->rows, m = n < 16384 ? n : 16384, b = in_bytes(c);
+    if (b > 8u << 20) { m = (uint64_t)((double)m * (double)(8u << 20) / (double)b); if (!m) m = 1; }
+    W5In one = *c;
+    W5Keep keep = {0};
+    char e[200];
+    uint8_t *p = NULL; uint64_t len = 0;
+    edit_Piece pc = {c, 0, m};
+    int bad = (m < n && join_in(&pc, 1, &one, &keep, e, sizeof e)) || mem_image(&one, 1, 3, &p, &len, e, sizeof e);
+    free(p); w5b_keep_free(&keep);
+    return bad ? -1 : (double)len * (double)n / (double)m;
+}
+/* the difference between old values (which are used up) and the newer ones as a column "vcol.old.NAME". 0: no such form for them */
+static int old_diff(const W5In *whole, W5Val *old, const W5Val *new, W5In *d, W5Keep *keep) {
+    if (old->rows != new->rows || old->kind != new->kind || whole->lossless_yaml || old->kind == W5V_LABELS) return 0;
+    *d = *whole;
+    char *t = (char *)kalloc(keep, whole->name_len + 10);
+    memcpy(t, "vcol.old.", 9); memcpy(t + 9, whole->name, whole->name_len);
+    d->name = (const uint8_t *)t; d->name_len = whole->name_len + 9;
+    if (old->kind == W5V_BYTES) {
+        box_Buf b = {0}, z = {0};
+        uint64_t *ends = (uint64_t *)kalloc(keep, old->rows * 8 + 8);
+        int ok = 1;
+        for (uint64_t r = 0; r < old->rows && ok; r++) {
+            uint64_t a = r ? old->ends[r - 1] : 0, c = r ? new->ends[r - 1] : 0, n = old->ends[r] - a, at = b.n;
+            uint64_t m = new->valid && !new->valid[r] ? 0 : new->ends[r] - c;
+            if (!(old->valid && !old->valid[r])) {
+                old_patch(old->bytes + a, n, new->bytes + c, m, &b);
+                z.n = 0;                                             /* nothing goes into a file that does not come back out */
+                ok = !old_unpatch(b.p + at, b.n - at, new->bytes + c, m, &z) && z.n == n && (!n || !memcmp(z.p, old->bytes + a, n));
+            }
+            ends[r] = b.n;
+        }
+        free(z.p);
+        d->bytes = (const uint8_t *)edit_kept(keep, b.p ? b.p : edit_xmalloc(1)); d->ends = ends;
+        d->kind = W5I_FILES; memset(&d->arr, 0, sizeof d->arr); d->arr.code = 0xE1; d->yaml = 0; d->mode = 0; d->key = NULL; d->key_len = 0; d->types = NULL; d->types_len = 0;
+        return ok;
+    }
+    if (!old_mix_val(old, new)) return 0;
+    if (old->kind == W5V_ARRAY) { arr_of(old, &d->arr, keep); if (d->arr.ek == 'f') d->arr.ek = 'u'; return 1; }
+    if (old->kind == W5V_CLIPS) { arr_of(old->video, &d->arr, keep); arr_of(old->audio, &d->audio, keep); if (d->arr.ek == 'f') d->arr.ek = 'u'; if (d->audio.ek == 'f') d->audio.ek = 'u'; return 1; }
+    int w = old_width(old);
+    d->kind = W5I_NUMBERS; d->nk = old->k == 'f' || old->k == 'b' ? 'u' : 'i'; d->nw = w; d->values = kdup(keep, old->data, old->rows * (uint64_t)w); d->codes = NULL;
+    if (old->kind != W5V_NUMBERS) d->nk = 'i';
+    return 1;
+}
+/* how many differences in a row every column has at the newer end of its history */
+typedef struct { uint8_t *nm; uint32_t nl, n; } Run;
+typedef struct { Run *p; uint32_t n; W5Keep keep; } Runs;
+static Run *run_of(Runs *r, const uint8_t *nm, uint32_t nl) {
+    for (uint32_t k = 0; k < r->n; k++) if (r->p[k].nl == nl && !memcmp(r->p[k].nm, nm, nl)) return &r->p[k];
+    r->p = (Run *)realloc(r->p, (r->n + 1) * sizeof *r->p); if (!r->p) abort();
+    r->p[r->n] = (Run){(uint8_t *)kdup(&r->keep, nm, nl), nl, 0};
+    return &r->p[r->n++];
+}
+/* the last column of l, old values of column k in these rows, as a difference when that is smaller and the newer values stay readable */
+static int history_form(const char *path, uint32_t i, W5Many *s, W5Many **after, uint32_t k, const uint8_t *nm, uint32_t nl, const uint64_t *pos, uint64_t n, Runs *runs, InList *l, char *err, size_t errlen) {
+    W5In *c = &l->c[l->n - 1];
+    c->name = (const uint8_t *)kdup(&l->keep, nm, nl); c->name_len = nl;
+    Run *run = run_of(runs, nm, nl);
+    if (run->n >= OLD_RUN - 1 || in_bytes(c) <= OLD_SMALL || c->kind == W5I_LABELS || c->lossless_yaml) { run->n = 0; return 0; }
+    uint32_t was = run->n;
+    run->n = 0;
+    if (!*after && !(*after = w5set_open_when(path, 2, 0, 0, -2 - ((int64_t)i + 1), err, errlen))) return -1;
+    int64_t a = w5set_find_name(*after, nm, nl);
+    if (a < 0) return 0;
+    uint8_t *kept = (uint8_t *)edit_xmalloc((*after)->rows + 1);
+    int rc = w5set_kept(*after, (uint32_t)a, 0, (*after)->rows, kept, err, errlen), all = 1;
+    for (uint64_t q = 0; q < n && !rc; q++) all &= kept[pos[q]];
+    free(kept);
+    if (rc || !all) return rc;
+    W5Val old = {0}, new = {0};
+    uint32_t ac = (uint32_t)a;
+    if (w5set_take(s, &k, 1, pos, n, &old, err, errlen)) return -1;
+    if (w5set_take(*after, &ac, 1, pos, n, &new, err, errlen)) { w5v_free(&old); return -1; }
+    W5In d;
+    if (old_diff(c, &old, &new, &d, &l->keep)) {
+        double x = form_size(c), y = form_size(&d);
+        if (y >= 0 && y < x) { l->c[l->n - 1] = d; run_of(runs, nm, nl)->n = was + 1; }
+    }
+    w5v_free(&old); w5v_free(&new);
+    return 0;
+}
+/* entry i of the log, a change that is folded in now, as the columns and the record of history. *none: nothing to write */
+static int make_history(const char *path, const W5Over *o, uint32_t i, Runs *runs, InList *lp, WJBuf *mp, int *none, char *err, size_t errlen) {
+    const OvLog *e = &o->log[i];
+    *none = 1;
+    if (e->kind == OV_SCOPES) return 0;
+    if (e->xr != OV_BASE && (e->kind == OV_APPEND || e->kind == OV_ADD)) return 0;       /* the data segment after it tells the same */
+    *none = 0;
+    W5Many *s = w5set_open_when(path, 2, 0, 0, i, err, errlen), *after = NULL;
+    if (!s) return -1;
+    WJDoc d; wj_init(&d);
+    WJBuf meta = {0};
+    InList l = {0};
+    Names lost = {0}, names = {0};
+    uint64_t *pos = NULL, n = 0;
+    int rc = -1;
+    int64_t m = -1;
+    W5R *x = e->xr == OV_BASE ? NULL : s->ov->xr[e->xr];
+    const W5Over *so = s->ov; const OvLog *se = &so->log[i];
+    if (x) m = ov_meta(x, &d);
+    else if (e->ver) m = ov_meta(s->ov->xr[s->ov->log[i - 1].xr], &d);
+    int64_t lst = ov_get(&d, m, "lost"), nms = ov_get(&d, m, "names");
+    meta_copy(&meta, ov_names[e->kind], &d, m, e->ver);
+    switch (e->kind) {
+    case OV_APPEND: js_num(&meta, "rows", e->n); js(&meta, ",\"dummy\":1"); break;
+    case OV_ADD:
+        for (uint32_t c = 0; c < w5r_ncols(s->gf[e->grp][0]); c++) { uint32_t nl; const uint8_t *nm = w5r_name(s->gf[e->grp][0], c, &nl); names_add(&names, nm, nl); }
+        js_names(&meta, "names", &names); js(&meta, ",\"dummy\":1");
+        break;
+    case OV_INSERT:
+        if (ov_positions(so, se, &d, m, s->rows + se->rows, &pos, &n, err, errlen)) goto out;
+        *in_add(&l) = in_u64("vcol.c.row", pos, n);
+        break;
+    case OV_DELETE: case OV_UPDATE: case OV_DROP: {
+        if (e->kind == OV_DROP) { n = s->rows; pos = (uint64_t *)edit_xmalloc(n * 8 + 8); for (uint64_t q = 0; q < n; q++) pos[q] = q; }
+        else if (ov_positions(so, se, &d, m, s->rows, &pos, &n, err, errlen)) goto out;
+        *in_add(&l) = in_u64("vcol.c.row", pos, n);
+        if (e->kind == OV_DELETE) {
+            uint64_t *ids = ids_all(s, NULL, err, errlen);
+            if (!ids) goto out;
+            uint64_t *mine = (uint64_t *)kalloc(&l.keep, n * 8 + 8);
+            for (uint64_t q = 0; q < n; q++) mine[q] = ids[pos[q]];
+            free(ids);
+            *in_add(&l) = in_u64("vcol.c.id", mine, n);
+        }
+        uint32_t kept = 0;
+        for (uint32_t k = 0; k < s->ncols; k++) {
+            uint32_t nl; int64_t lc; uint8_t *mask;
+            const uint8_t *nm = w5set_col_name(s, k, &nl);
+            if (e->kind == OV_DROP && !ov_in_list(&d, nms, nm, nl)) continue;
+            if (ov_image_col(so, se, &d, m, nm, nl, &lc, &mask, err, errlen)) goto out;
+            if (e->kind == OV_UPDATE && lc < 0) { free(mask); continue; }
+            if (!e->ver || ov_in_list(&d, lst, nm, nl)) { names_add(&lost, nm, nl); free(mask); continue; }
+            if (mask) {                                              /* cells outside the scope: their old values must not get into the file */
+                uint64_t a = 0, *p2 = (uint64_t *)edit_xmalloc(n * 8 + 8);
+                while (a < n && !mask[a]) a++;
+                uint64_t with = a < n ? pos[a] : pos[0];
+                for (uint64_t q = 0; q < n; q++) { if (mask[q]) with = pos[q]; p2[q] = with; }
+                in_mask(&l, nm, nl, mask, n);
+                free(mask);
+                int bad = old_values(s, k, p2, n, &l, err, errlen);
+                if (!bad && e->kind == OV_UPDATE) bad = history_form(path, i, s, &after, k, nm, nl, p2, n, runs, &l, err, errlen);
+                free(p2);
+                if (bad) goto out;
+            } else if (old_values(s, k, pos, n, &l, err, errlen) || (e->kind == OV_UPDATE && history_form(path, i, s, &after, k, nm, nl, pos, n, runs, &l, err, errlen))) goto out;
+            kept++;
+        }
+        js_names(&meta, "lost", &lost);
+        if (e->kind == OV_DROP && nms >= 0) { js(&meta, ",\"names\":"); wj_dump(&d, (uint64_t)nms, 0, &meta); }
+        if (e->kind == OV_DROP && !kept) { l.n = 0; js(&meta, ",\"dummy\":1"); }
+        break;
+    }
+    }
+    js(&meta, "}");
+    if (pos) edit_kept(&l.keep, pos);                                /* the columns point to them */
+    pos = NULL;
+    *lp = l; *mp = meta; memset(&l, 0, sizeof l); memset(&meta, 0, sizeof meta);
+    rc = 0;
+out:
+    w5set_close(s); w5set_close(after); in_free(&l); wj_free(&d); free(meta.p); free(pos); free(lost.b.p); free(names.b.p);
+    return rc;
+}
+/* ---- history that is written again: h shows the table before the first entry that stays, with all cells (entry -2 - first) */
+typedef struct { uint32_t xr, lc, col; uint64_t at, idx; } OldRef;   /* row at of column lc of image xr is cell idx of all cells of column col */
+typedef struct { OldRef *p; uint64_t n; } OldRefs;
+static int cmp_ref(const void *a, const void *b) { const OldRef *x = a, *y = b; return x->xr != y->xr ? (x->xr < y->xr ? -1 : 1) : x->lc != y->lc ? (x->lc < y->lc ? -1 : 1) : x->at < y->at ? -1 : x->at > y->at; }
+static void refs_make(const W5Over *o, OldRefs *r) {
+    uint64_t n = 0;
+    for (uint32_t k = 0; k < o->ncol; k++) n += o->col[k].nall;
+    r->p = (OldRef *)edit_xmalloc(n * sizeof *r->p + 1); r->n = 0;
+    for (uint32_t k = 0; k < o->ncol; k++) for (uint64_t q = 0; q < o->col[k].nall; q++) { const OvCell *c = &o->col[k].all[q]; if (c->seg != OV_LOST) r->p[r->n++] = (OldRef){c->seg, c->lc, k, c->at, q}; }
+    qsort(r->p, r->n, sizeof *r->p, cmp_ref);
+}
+static const OldRef *ref_find(const OldRefs *r, uint32_t xr, uint32_t lc, uint64_t at) {
+    OldRef k = {xr, lc, 0, at, 0};
+    return r->n ? (const OldRef *)bsearch(&k, r->p, r->n, sizeof k, cmp_ref) : NULL;
+}
+static inline int newer_goes(const OvCol *c, uint64_t i) { return i && c->all[i - 1].phys == c->all[i].phys && c->all[i - 1].seg == OV_LOST; }      /* the value a difference belongs to will not be there */
+/* rows [at, at + n) of a stored column of an image, as an input column of the same name */
+static int image_in(W5R *x, uint32_t lc, uint64_t at, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    W5Val v;
+    if (w5r_values(x, lc, at, n, &v, err, errlen)) return -1;
+    int rc = val_in(x, lc, &v, o, keep, err, errlen);
+    w5v_free(&v);
+    if (rc || w5r_dtype(x, lc) != 0xEB) return rc;
+    RawYaml y;                                                       /* YAML word for word */
+    if ((rc = raw_yaml_open(x, lc, &y, err, errlen))) return rc < 0 ? -1 : 0;
+    box_Buf b = {0};
+    uint64_t *ends = (uint64_t *)kalloc(keep, n * 8 + 8);
+    int any = 0;
+    for (uint64_t q = 0; q < n; q++) {
+        const uint8_t *p; uint64_t len;
+        if (raw_yaml_row(&y, at + q, &p, &len)) any = 1;
+        else { uint64_t a = q ? o->ends[q - 1] : 0; p = o->bytes + a; len = o->ends[q] - a; }
+        box_put(&b, p, len); ends[q] = b.n;
+    }
+    free(y.keep);
+    if (!any) { free(b.p); return 0; }
+    o->bytes = (const uint8_t *)edit_kept(keep, b.p ? b.p : edit_xmalloc(1)); o->ends = ends; o->lossless_yaml = 1;
+    return 0;
+}
+/* the cells rows of a part's column stand for; rows outside the scope get the cell of another row. NULL: the table no longer has the column */
+static uint64_t *part_cells(const W5Over *o, const OldRefs *rf, const OvLog *e, uint32_t lc, const OvCol **c) {
+    uint64_t *idx = (uint64_t *)edit_xmalloc(e->rows * 8 + 8), with = UINT64_MAX;
+    for (uint64_t q = 0; q < e->rows; q++) { const OldRef *r = ref_find(rf, e->xr, lc, e->at + q); idx[q] = r ? r->idx : UINT64_MAX; if (r) { *c = &o->col[r->col]; if (with == UINT64_MAX) with = r->idx; } }
+    if (with == UINT64_MAX) { free(idx); return NULL; }
+    for (uint64_t q = 0; q < e->rows; q++) { if (idx[q] == UINT64_MAX) idx[q] = with; else with = idx[q]; }
+    return idx;
+}
+enum { AS_IT_IS, WHOLE, DIFFERENCE };
+/* old values of a part's column (stored as column lc | OV_OLD?) in the wanted form. *ws, *ds (or NULL): the sizes of both forms, ds < 0: there is no difference */
+static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, int want, W5In *out, W5Keep *keep, double *ws, double *ds, char *err, size_t errlen) {
+    const W5Over *o = h->ov;
+    W5R *x = o->xr[e->xr];
+    uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl);
+    int is_old = nl > 9 && !memcmp(nm, "vcol.old.", 9), rc = -1, goes = 0;
+    const OvCol *c = NULL;
+    uint64_t *idx = NULL;
+    W5Val v = {0}, nv = {0};
+    if (ws) { *ws = 0; *ds = -1; }
+    if (e->kind == OV_UPDATE && (is_old || want != AS_IT_IS || ws)) idx = part_cells(o, rf, e, is_old ? lc | OV_OLD : lc, &c);
+    if (!idx) return image_in(x, lc, e->at, e->rows, out, keep, err, errlen);
+    for (uint64_t q = 0; q < e->rows; q++) goes |= newer_goes(c, idx[q]);
+    if (is_old && want == AS_IT_IS && !goes) { rc = image_in(x, lc, e->at, e->rows, out, keep, err, errlen); goto out; }
+    if (!is_old) { if (image_in(x, lc, e->at, e->rows, out, keep, err, errlen)) goto out; }
+    else {
+        W5R *home = c->grp != OV_NOGROUP ? h->gf[c->grp][0] : o->xr[c->hseg];
+        uint32_t hl = c->grp != OV_NOGROUP ? c->lc : c->hlc;
+        if (ov_old_read(h, c, idx, e->rows, 0, &v, err, errlen)) goto out;
+        v.dtype = w5r_dtype(home, hl);
+        if (val_in(home, hl, &v, out, keep, err, errlen)) goto out;
+        out->mode = 0; out->key = NULL; out->key_len = 0;
+        out->name = (const uint8_t *)kdup(keep, nm + 9, nl - 9); out->name_len = nl - 9;
+        w5v_free(&v); memset(&v, 0, sizeof v);
+    }
+    if (goes || out->kind == W5I_LABELS || out->lossless_yaml || in_bytes(out) <= OLD_SMALL || (want != DIFFERENCE && !ws)) { if (ws) *ws = form_size(out); rc = 0; goto out; }
+    if ((is_old ? ov_old_read(h, c, idx, e->rows, 0, &v, err, errlen) : w5r_values(x, lc, e->at, e->rows, &v, err, errlen)) || ov_newer_read(h, c, idx, e->rows, 0, &nv, err, errlen)) goto out;
+    {
+        W5In d;
+        int ok = old_diff(out, &v, &nv, &d, keep);
+        if (ws) { *ws = form_size(out); if (ok) *ds = form_size(&d); }
+        else if (ok) *out = d;
+    }
+    rc = 0;
+out:
+    free(idx); w5v_free(&v); w5v_free(&nv);
+    return rc;
+}
+static inline int part_has(const W5Over *o, const OvLog *e, const WJDoc *d, int64_t m, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(o->xr[e->xr], lc, &nl); return !e->rec || ov_in_list(d, ov_get(d, m, "cols"), nm, nl); }
+static inline int plain_col(const W5R *x, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl); return !(nl > 7 && !memcmp(nm, "vcol.c.", 7)) && !(nl > 9 && !memcmp(nm, "vcol.set.", 9)); }
+/* entry i of history as columns and record. want: the form of each column of its image, or NULL */
+static int part_again(W5Many *h, const OldRefs *rf, uint32_t i, const uint8_t *want, InList *l, WJBuf *meta, char *err, size_t errlen) {
+    const W5Over *o = h->ov; const OvLog *e = &o->log[i];
+    WJDoc d; wj_init(&d);
+    int64_t m = ov_rec(o, e, &d);
+    int rc = -1;
+    uint64_t *k = NULL, *v = NULL; uint32_t n = m < 0 ? 0 : wj_items(&d, (uint64_t)m, &k, &v), put = 0;
+    js(meta, "{");
+    for (uint32_t q = 0; q < n; q++) {
+        const uint8_t *p = d.text + d.node[k[q]].v.s.a; uint64_t len = d.node[k[q]].v.s.b;
+        if (e->rec && ((len == 1 && *p == 'n') || (len == 4 && !memcmp(p, "cols", 4)))) continue;
+        if (put++) js(meta, ",");
+        wj_quote(p, len, 0, meta); js(meta, ":"); wj_dump(&d, v[q], 0, meta);
+    }
+    js(meta, "}");
+    free(k); free(v);
+    if (ov_get(&d, m, "dummy") < 0) for (uint32_t c = 0; c < w5r_ncols(o->xr[e->xr]); c++) {
+        W5In one;
+        if (!part_has(o, e, &d, m, c)) continue;
+        if (plain_col(o->xr[e->xr], c) ? part_col(h, rf, e, c, want ? want[c] : AS_IT_IS, &one, &l->keep, NULL, NULL, err, errlen) : image_in(o->xr[e->xr], c, e->at, e->rows, &one, &l->keep, err, errlen)) goto out;
+        *in_add(l) = one;
+    }
+    rc = 0;
+out:
+    wj_free(&d);
+    return rc;
+}
+/* several changes in one image */
+typedef struct { InList l; WJBuf meta; uint64_t rows; } HPart;
+typedef struct { HPart *p; uint32_t n; uint64_t rows; } HPack;
+static int same_input(const W5In *a, const W5In *b) {
+    if (a->kind != b->kind || a->yaml != b->yaml || a->lossless_yaml != b->lossless_yaml || a->ordered != b->ordered) return 0;
+#define ARR_AS(x, y) ((x).code == (y).code && (x).ek == (y).ek && (x).ew == (y).ew && (x).ndim == (y).ndim)
+    switch (a->kind) {
+    case W5I_NUMBERS: return a->nk == b->nk && a->nw == b->nw;
+    case W5I_DATETIME: return a->unit == b->unit;
+    case W5I_DECIMAL: return a->places == b->places;
+    case W5I_FILES: return a->arr.code == b->arr.code;
+    case W5I_CLIPS: return ARR_AS(a->arr, b->arr) && ARR_AS(a->audio, b->audio) && a->has_fps == b->has_fps && a->has_rate == b->has_rate && a->fps == b->fps && a->sample_rate == b->sample_rate;
+    case W5I_ARRAY: return ARR_AS(a->arr, b->arr);
+    case W5I_TABLE: return a->types_len == b->types_len && (!a->types_len || !memcmp(a->types, b->types, a->types_len));
+    }
+    return 1;
+}
+static void pack_free(HPack *k) { for (uint32_t q = 0; q < k->n; q++) { in_free(&k->p[q].l); free(k->p[q].meta.p); } free(k->p); memset(k, 0, sizeof *k); }
+static int pack_flush(HPack *k, Files *f, const char *tmp, const W5Write *w, char *err, size_t errlen) {
+    if (!k->n) return 0;
+    int rc = -1;
+    InList all = {0};
+    WJBuf meta = {0};
+    edit_Piece *pc = NULL;
+    if (k->n == 1) { rc = put_image(f, tmp, 2, k->p[0].l.c, k->p[0].l.n, &k->p[0].meta, w, err, errlen); goto out; }
+    pc = (edit_Piece *)edit_xmalloc((k->rows + k->n + 1) * sizeof *pc);
+    js(&meta, "{\"kind\":\"pack\",\"parts\":[");
+    for (uint32_t q = 0; q < k->n; q++) {
+        HPart *p = &k->p[q];
+        Names cols = {0};
+        if (q) js(&meta, ",");
+        wjb_put(&meta, p->meta.p, p->meta.n - 1);
+        js_num(&meta, "n", p->rows);
+        for (uint32_t c = 0; c < p->l.n; c++) names_add(&cols, p->l.c[c].name, p->l.c[c].name_len);
+        js_names(&meta, "cols", &cols); js(&meta, "}");
+        for (uint32_t c = 0; c < p->l.n; c++) {
+            const W5In *me = &p->l.c[c];
+            if (is_named(all.c, all.n, me->name, me->name_len) >= 0) continue;
+            uint32_t np = 0;
+            for (uint32_t z = 0; z < k->n; z++) {
+                const HPart *y = &k->p[z];
+                int at = is_named(y->l.c, y->l.n, me->name, me->name_len);
+                if (at >= 0) { if (y->rows) pc[np++] = (edit_Piece){&y->l.c[at], 0, y->rows}; }
+                else for (uint64_t r = 0; r < y->rows; r++) pc[np++] = (edit_Piece){me, 0, 1};      /* rows of a change without this column: any value */
+            }
+            W5In one;
+            if (join_in(pc, np, &one, &all.keep, err, errlen)) goto out;
+            *in_add(&all) = one;
+        }
+    }
+    js(&meta, "]}");
+    rc = put_image(f, tmp, 2, all.c, all.n, &meta, w, err, errlen);
+out:
+    in_free(&all); free(meta.p); free(pc); pack_free(k);
+    return rc;
+}
+/* one more change, whose memory k takes over; what does not fit goes into the next image */
+static int pack_add(HPack *k, InList *l, WJBuf *meta, Files *f, const char *tmp, const W5Write *w, char *err, size_t errlen) {
+    int fits = k->rows + (l->n ? l->c[0].rows : 0) <= 1u << 20;
+    for (uint32_t c = 0; c < l->n && fits; c++) for (uint32_t q = 0; q < k->n && fits; q++) { int at = is_named(k->p[q].l.c, k->p[q].l.n, l->c[c].name, l->c[c].name_len); if (at >= 0) fits = same_input(&k->p[q].l.c[at], &l->c[c]); }
+    if (!fits && pack_flush(k, f, tmp, w, err, errlen)) return -1;
+    k->p = (HPart *)realloc(k->p, (k->n + 1) * sizeof *k->p); if (!k->p) abort();
+    k->p[k->n] = (HPart){*l, *meta, l->n ? l->c[0].rows : 0};
+    k->rows += k->p[k->n++].rows;
+    memset(l, 0, sizeof *l); memset(meta, 0, sizeof *meta);
+    return 0;
+}
+/* which old values stay whole: for every column the cheapest choice along its changes with never more than `deep` differences in a row (the plan's arborescence with a
+   depth limit; every version has one newer neighbour, so it is a shortest path). want[i]: NULL or a form for every column of the image of entry i */
+static int choose_forms(W5Many *h, const OldRefs *rf, uint32_t first, uint32_t deep, uint8_t **want, char *err, size_t errlen) {
+    const W5Over *o = h->ov;
+    typedef struct { uint32_t i, lc, col; double ws, ds; } Touch;
+    Touch *t = NULL; uint32_t n = 0;
+    int rc = -1;
+    for (uint32_t i = first; i < o->nhist; i++) {
+        const OvLog *e = &o->log[i];
+        if (e->kind != OV_UPDATE) continue;
+        uint32_t nc = w5r_ncols(o->xr[e->xr]);
+        want[i] = (uint8_t *)edit_xcalloc(nc + 1);
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_rec(o, e, &d);
+        for (uint32_t c = 0; c < nc; c++) {
+            if (!plain_col(o->xr[e->xr], c) || !part_has(o, e, &d, m, c)) continue;
+            uint32_t nl; const uint8_t *nm = w5r_name(o->xr[e->xr], c, &nl);
+            uint32_t lc = nl > 9 && !memcmp(nm, "vcol.old.", 9) ? c | OV_OLD : c;
+            const OvCol *col = NULL;
+            uint64_t *idx = part_cells(o, rf, e, lc, &col);
+            if (!idx) continue;
+            free(idx);
+            t = (Touch *)realloc(t, (n + 1) * sizeof *t); if (!t) abort();
+            t[n] = (Touch){i, c, (uint32_t)(col - o->col), 0, -1};
+            W5In one; W5Keep keep = {0};
+            int bad = part_col(h, rf, e, c, WHOLE, &one, &keep, &t[n].ws, &t[n].ds, err, errlen);
+            w5b_keep_free(&keep);
+            if (bad) { wj_free(&d); goto out; }
+            n++;
+        }
+        wj_free(&d);
+    }
+    for (uint32_t k = 0; k < o->ncol; k++) {
+        uint32_t m = 0, *at = (uint32_t *)edit_xmalloc((n + 1) * 4);
+        for (uint32_t q = 0; q < n; q++) if (t[q].col == k) at[m++] = q;
+        double *cost = (double *)edit_xmalloc((deep + 1) * sizeof *cost);      /* cost[r]: the last r values are differences */
+        uint32_t *back = (uint32_t *)edit_xmalloc((m + 1) * 4);                 /* the best r before a whole value */
+        for (uint32_t r = 0; r <= deep; r++) cost[r] = r ? 1e300 : 0;
+        for (uint32_t q = 0; q <= m; q++) {
+            uint32_t best = 0;
+            for (uint32_t r = 1; r <= deep; r++) if (cost[r] < cost[best]) best = r;
+            back[q] = best;
+            if (q == m) break;
+            const Touch *x = &t[at[q]];
+            double low = cost[best];
+            for (uint32_t r = deep; r > 0; r--) cost[r] = x->ds >= 0 ? cost[r - 1] + x->ds : 1e300;
+            cost[0] = low + x->ws;
+        }
+        for (uint32_t q = m, r = back[m]; q > 0; q--) {
+            const Touch *x = &t[at[q - 1]];
+            want[x->i][x->lc] = r ? DIFFERENCE : WHOLE;
+            r = r ? r - 1 : back[q - 1];
+        }
+        free(at); free(cost); free(back);
+    }
+    rc = 0;
+out:
+    free(t);
+    return rc;
+}
+/* the history of entries first.. of the log for a table that is written again, into f. deep: 0, or pack all of it with this many differences in a row at most */
+static int keep_history(Files *f, const char *tmp, const char *path, const W5Over *o, uint32_t first, uint32_t deep, const W5Write *w, char *err, size_t errlen) {
+    uint8_t *again = (uint8_t *)edit_xcalloc(o->nx + 1), **want = (uint8_t **)edit_xcalloc((o->nlog + 1) * sizeof *want);
+    uint32_t loose = 0, last = UINT32_MAX;
+    int any = 0, olds = 0, rc = -1;
+    W5Many *h = NULL;
+    OldRefs rf = {0};
+    Runs runs = {0};
+    HPack pk = {0};
+    InList l = {0};
+    WJBuf meta = {0};
+    box_Map map = {0};
+    int mapped = 0;
+#define SMALL_ONE(e) (!(e)->rec && o->xlen[(e)->xr] < HISTORY_SMALL)
+    for (uint32_t i = first; i < o->nhist; i++) {
+        const OvLog *e = &o->log[i];
+        if (e->kind == OV_SCOPES) continue;
+        loose += SMALL_ONE(e);
+        if (e->kind != OV_UPDATE) continue;
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_rec(o, e, &d);
+        for (uint32_t c = 0; c < w5r_ncols(o->xr[e->xr]); c++) {
+            uint32_t nl; const uint8_t *nm = w5r_name(o->xr[e->xr], c, &nl);
+            if (!plain_col(o->xr[e->xr], c) || !part_has(o, e, &d, m, c)) continue;
+            if (nl > 9 && !memcmp(nm, "vcol.old.", 9)) { olds = 1; run_of(&runs, nm + 9, nl - 9)->n++; } else run_of(&runs, nm, nl)->n = 0;
+        }
+        wj_free(&d);
+    }
+    int join = deep || loose > HISTORY_LOOSE;
+    for (uint32_t i = 0; i < o->nhist; i++) {
+        const OvLog *e = &o->log[i];
+        if (e->kind == OV_SCOPES) continue;
+        if (i < first ? e->rec != NULL : deep || (join && SMALL_ONE(e))) again[e->xr] = 1;      /* a packed image that loses a part, and what is to be packed */
+    }
+    for (uint32_t i = first; i < o->nhist; i++) any |= again[o->log[i].xr];
+    if (first < o->nhist && (any || (olds && o->nhist < o->nlog))) {
+        if (!(h = w5set_open_when(path, 2, 0, 0, -2 - (int64_t)first, err, errlen))) goto out;
+        refs_make(h->ov, &rf);
+        for (uint32_t k = 0; k < h->ov->ncol; k++) {                 /* differences whose newer value goes with this fold */
+            const OvCol *c = &h->ov->col[k];
+            for (uint64_t q = 0; q < c->nall; q++) if (c->all[q].seg != OV_LOST && (c->all[q].lc & OV_OLD) && newer_goes(c, q)) again[c->all[q].seg] = 1;
+        }
+        if (deep && choose_forms(h, &rf, first, deep, want, err, errlen)) goto out;
+    }
+    for (uint32_t i = first; i < o->nlog; i++) {
+        const OvLog *e = &o->log[i];
+        if (e->kind == OV_SCOPES) continue;
+        int none = 0, hold = deep != 0;
+        if (!e->hist) { if (make_history(path, o, i, &runs, &l, &meta, &none, err, errlen)) goto out; if (none) continue; }
+        else if (again[e->xr]) { if (part_again(h, &rf, i, want[i], &l, &meta, err, errlen)) goto out; hold |= e->rec != NULL || (join && SMALL_ONE(e)); }
+        else {
+            if (pack_flush(&pk, f, tmp, w, err, errlen)) goto out;
+            if (e->xr == last) continue;                             /* the other changes of an image that is copied already */
+            last = e->xr;
+            char *t = files_new(f, tmp, "history", 2, 0, 0, w5r_rows(o->xr[last]));      /* byte for byte */
+            if (!t || (!mapped && map_file(path, &map, err, errlen))) goto out;
+            mapped = 1;
+            int fd = v9_open(t, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+            int bad = fd < 0 || wall(fd, map.p + o->xoff[last], o->xlen[last], 0);
+            if (fd >= 0) v9_close_fd(fd);
+            if (bad) { edit_fail(err, errlen, "%s: %s", t, strerror(errno)); goto out; }
+            continue;
+        }
+        if (!hold && pack_flush(&pk, f, tmp, w, err, errlen)) goto out;
+        if (pack_add(&pk, &l, &meta, f, tmp, w, err, errlen) || (!hold && pack_flush(&pk, f, tmp, w, err, errlen))) goto out;
+    }
+    rc = pack_flush(&pk, f, tmp, w, err, errlen);
+out:
+    for (uint32_t i = 0; i < o->nlog; i++) free(want[i]);
+    if (mapped) unmap(&map);
+    free(want); free(again); free(rf.p); free(runs.p); w5b_keep_free(&runs.keep); in_free(&l); free(meta.p); pack_free(&pk); w5set_close(h);
+    return rc;
+}
+/* writes the table *sp shows again as one segment, with the history that is still wanted after it. forget: versions below it are dropped (0: none).
+   deep: 0, or write all history again, packed, with at most this many differences in a row. The caller holds the lock; *sp is closed */
+static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen) {
+    W5Many *s = *sp;
+    const W5Over *o = s->ov;
+    W5Keep keep = {0};
+    W5In *cols = NULL;
+    uint32_t n = 0, first = o ? o->nlog : 0;
+    Kept k;
+    memset(&k, 0, sizeof k);
+    Files f = {0};
+    uint64_t *order = NULL, *ids = NULL;
+    char *tmp = NULL;
+    uint8_t *idrec = NULL;
+    WJBuf sc = {0};
+    int rc = -1, scopes = 0, tail;
+    uint8_t pct = given->fec_pct ? given->fec_pct : w5_fec_pct(path);
+    for (uint32_t i = 0; o && i < o->nlog; i++) if (o->log[i].ver && o->log[i].ver >= forget) { first = i; break; }
+    if (o) scopes = scopes_text(s, &sc);
+    tail = scopes || (o && first < o->nlog);
+    if (all_specs(s, &cols, &n, &keep, err, errlen) || edit_gather(s, &k, err, errlen)) goto out;
+    if (o && k.order && w5set_nfiles(s) == 1) {                      /* a sorted table without some rows: the order of the others, numbered again */
+        uint64_t m = 0, at = 0, all = s->prows;
+        int whole = !o->nghost;
+        uint64_t *rank = (uint64_t *)edit_xcalloc(all * 8 + 8);
+        for (uint64_t q = 0; q < s->rows && whole; q++) { uint64_t p = ov_phys(o, q); if (k.order[p] < all) rank[k.order[p]] = 1; }
+        for (uint64_t q = 0; q < all; q++) { uint64_t live = rank[q]; rank[q] = at; at += live; }
+        order = (uint64_t *)edit_xmalloc(s->rows * 8 + 8);
+        for (uint64_t q = 0; q < s->rows && whole; q++) { uint64_t p = ov_phys(o, q); order[m++] = k.order[p] < all ? rank[k.order[p]] : 0; }
+        free(rank);
+        free(k.order); k.order = whole ? order : NULL; if (whole) order = NULL;
+    }
+    W5Write w;
+    with_kept(&w, given, &k, n, NULL);
+    w.fec_pct = tail ? 0 : pct;
+    if (tail) {
+        if (!given->cluster_by && !k.order) w.cluster_by = NULL;     /* history counts rows as they stand: the table is not sorted again */
+        uint64_t next, runs = 0;
+        if (!(ids = ids_all(s, &next, err, errlen))) goto out;
+        uint64_t *b = (uint64_t *)edit_xmalloc(s->rows * 16 + 8);
+        b[0] = next;
+        for (uint64_t q = 0; q < s->rows; q++) { if (runs && b[2 * runs - 1] + b[2 * runs] == ids[q]) b[2 * runs]++; else { runs++; b[2 * runs - 1] = ids[q]; b[2 * runs] = 1; } }
+        uint64_t raw = 8 + 16 * runs;
+        size_t cap = ZSTD_compressBound(raw);
+        idrec = (uint8_t *)edit_xmalloc(cap + 8);
+        memcpy(idrec, &raw, 8);
+        size_t z = ZSTD_compress(idrec + 8, cap, b, raw, 3);
+        free(b);
+        if (ZSTD_isError(z)) { edit_fail(err, errlen, "zstd: %s", ZSTD_getErrorName(z)); goto out; }
+        W5Ext *x = (W5Ext *)kalloc(&keep, (w.next + 1) * sizeof *x);
+        if (w.next) memcpy(x, w.ext, w.next * sizeof *x);
+        x[w.next] = (W5Ext){(const uint8_t *)"vcol.rowids", 11, -1, 0, 1, idrec, z + 8};
+        w.ext = x; w.next++;
+    }
+    if (given->cluster_by && tail) { edit_fail(err, errlen, "a file with versions or scopes cannot be sorted again: drop them first"); goto out; }
+    if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
+    if (w5_write(tmp, cols, n, &w, err, errlen)) goto out;
+    if (tail) {
+        if (keep_history(&f, tmp, path, o, first, deep, given, err, errlen)) goto out;
+        if (scopes) {
+            WJBuf meta = {0};
+            js(&meta, "{\"kind\":\"scopes\",\"what\":\"scopes\",\"dummy\":1,\"scopes\":"); wjb_put(&meta, sc.p, sc.n); js(&meta, "}");
+            int bad = put_image(&f, tmp, 2, NULL, 0, &meta, given, err, errlen);
+            free(meta.p);
+            if (bad) goto out;
+        }
+        V9Stat z;
+        if (v9_stat(tmp, &z)) { edit_fail(err, errlen, "%s: %s", tmp, strerror(errno)); goto out; }
+        if (w5box_append_fl(tmp, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, 1, s->rows, (uint64_t)z.st_size, NULL, err, errlen)) goto out;
+        if (pct && w5_fec_add(tmp, pct, err, errlen)) goto out;
+    }
+    w5set_close(s); *sp = s = NULL; o = NULL;                        /* no handle on the file while it is replaced (Windows) */
+    if (v9_rename_replace(tmp, path)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }
+    rc = 0;
+out:
+    if (tmp) { if (rc) v9_unlink(tmp); free(tmp); }
+    w5set_close(*sp); *sp = NULL;
+    files_free(&f); kept_free(&k); free(cols); free(order); free(ids); free(idrec); free(sc.p);
+    w5b_keep_free(&keep);
+    return rc;
+}
+
+/* ---- the changes a caller can make */
+static W5Many *begin(const char *path, W5Lock *l, char *err, size_t errlen) {
+    if (w5box_lock(path, l, err, errlen)) return NULL;
+    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
+    if (!s) w5box_unlock(l);
+    return s;
+}
+static int append_once(const char *path, W5Many **sp, const W5In *in, uint32_t n, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
+    W5Many *s = *sp;
+    int64_t bad;
+    if (!n || n != w5set_ncols(s)) return edit_fail(err, errlen, "appended columns must have the same names and types");
+    if ((bad = w5set_dt_mismatch(s, in, n)) >= 0) return edit_fail(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)in[bad].name_len, (const char *)in[bad].name);
+    for (uint32_t c = 0; c < n && s->ngroups == 1; c++) { uint32_t nl; const uint8_t *nm = w5set_col_name(s, c, &nl); if (nl != in[c].name_len || memcmp(nm, in[c].name, nl)) return edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); }
+    Change c = {.what = "append", .rows = in, .nrows_cols = n};
+    return commit(path, sp, &c, w, late, gen, err, errlen);
+}
+int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
+    W5Lock l;
+    W5Many *s;
+    if (!w->versioned) {                                             /* writers encode at the same time and only the last step waits for the others */
+        if ((s = w5set_open_ex(path, 2, 0, err, errlen))) {           /* else: read in the middle of another append, or no table at all */
+            int rc = append_once(path, &s, in, n, w, &l, gen, err, errlen);
+            w5set_close(s);
+            if (!rc) return 0;                                        /* anything else may come from another append under way: again, with the lock */
+        }
+        if (err && errlen) err[0] = 0;
+        if (lock_wait(path, &l, err, errlen)) return -1;
+        if (!(s = w5set_open_ex(path, 2, 0, err, errlen))) { w5box_unlock(&l); return -1; }
+    } else if (!(s = begin(path, &l, err, errlen))) return -1;
+    int rc = append_once(path, &s, in, n, w, NULL, gen, err, errlen);
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
 int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
     if (!in || n == 0) return edit_fail(err, errlen, "no columns to append");
     W5Lock l;
-    if (w5box_lock(path, &l, err, errlen)) return -1;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
     int rc = -1;
-    char *tmp = NULL;
-    W5Many *s = NULL;
-    W5State st = {0};
-    if (w5box_state(path, &st, err, errlen)) goto out;
-    s = w5set_open_ex(path, 2, 0, err, errlen);
-    if (!s) goto out;
     for (uint32_t k = 0; k < n; k++) {
-        if (in[k].rows != st.rows) { edit_fail(err, errlen, "new column '%.*s' has %llu rows, expected %llu", (int)in[k].name_len, in[k].name, (unsigned long long)in[k].rows, (unsigned long long)st.rows); goto out; }
+        if (in[k].rows != s->rows) { edit_fail(err, errlen, "new column '%.*s' has %llu rows, expected %llu", (int)in[k].name_len, in[k].name, (unsigned long long)in[k].rows, (unsigned long long)s->rows); goto out; }
         if (w5set_find_name(s, in[k].name, in[k].name_len) >= 0) { edit_fail(err, errlen, "column '%.*s' already exists", (int)in[k].name_len, in[k].name); goto out; }
     }
-    uint8_t rnd[8];
-    if (v9_random_bytes(rnd, 8) != 0) { edit_fail(err, errlen, "no random bytes"); goto out; }
-    tmp = (char *)edit_xmalloc(strlen(path) + 48);
-    sprintf(tmp, "%s.colgrp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-    W5Write ww = *w;
-    ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
-    if (w5_write(tmp, in, n, &ww, err, errlen)) goto out;
-    uint32_t new_grp = st.ngroups;
-    w5set_close(s); s = NULL;
-    const char *files[1] = {tmp};
-    uint64_t rs[1] = {0}, nr[1] = {st.rows};
-    uint32_t grps[1] = {new_grp};
-    rc = w5box_append_ex(path, files, rs, nr, grps, 1, new_grp + 1, st.rows, st.size, gen, err, errlen);
+    Change c = {.what = "add columns", .cols = in, .ncols = n};
+    rc = commit(path, &s, &c, w, NULL, gen, err, errlen);
 out:
-    if (tmp) { v9_unlink(tmp); free(tmp); }
     w5set_close(s);
-    free(st.seg);
     w5box_unlock(&l);
     return rc;
 }
-
-static inline int change(const char *path, uint64_t start, uint64_t count, const W5In *in, uint32_t nin, const W5Write *w, char *err, size_t errlen) {
+static int64_t sorted_by(W5Many *s, const W5In *in, uint32_t n) {    /* the column of in that the rows are sorted by, -1: none */
+    int64_t cl = w5r_cluster(s->gf[0][0]);
+    uint32_t nl;
+    if (cl < 0) return -1;
+    const uint8_t *nm = w5r_name(s->gf[0][0], (uint32_t)cl, &nl);
+    return is_named(in, n, nm, nl);
+}
+/* rows in any order, each once: sorted, with the rows of the new values in the same order */
+static int cmp_idx(const void *a, const void *b) { const uint64_t *x = a, *y = b; return x[0] < y[0] ? -1 : x[0] > y[0]; }
+int w5_update_rows(const char *path, const uint64_t *rows, uint64_t m, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    if (!n) return edit_fail(err, errlen, "no columns to change");
+    for (uint32_t k = 0; k < n; k++) if (in[k].rows != m) return edit_fail(err, errlen, "the new values of all columns must have one length");
     W5Lock l;
-    if (w5box_lock(path, &l, err, errlen)) return -1;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
     int rc = -1;
     W5Keep keep = {0};
-    W5In *cols = NULL, *out = NULL;
-    uint32_t n = 0;
-    uint64_t *order = NULL;
-    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
-    if (!s) goto done;
-    uint64_t rows = w5set_rows(s);
-    if (start > rows || count > rows - start) { edit_fail(err, errlen, "rows out of range"); goto done; }
-    W5R *r0 = w5set_file(s, 0, NULL);
-    for (uint32_t q = 0; q < nin; q++) {
-        if (w5r_find_name(r0, in[q].name, in[q].name_len) < 0) { edit_fail(err, errlen, "no column '%.*s'", (int)in[q].name_len, in[q].name); goto done; }
-        if (in[q].rows != count) { edit_fail(err, errlen, "the new values of all columns must have one length"); goto done; }
-        int64_t cl = w5r_cluster(r0);
-        uint32_t cn;
-        if (cl >= 0) { const uint8_t *c = w5r_name(r0, (uint32_t)cl, &cn); if (cn == in[q].name_len && !memcmp(c, in[q].name, cn)) { edit_fail(err, errlen, "the rows are sorted by '%.*s'; write the file again to change that column", (int)cn, c); goto done; } }
+    uint64_t *at = (uint64_t *)edit_xmalloc(m * 16 + 16), *pos = (uint64_t *)edit_xmalloc(m * 8 + 8), *ord = (uint64_t *)edit_xmalloc(m * 8 + 8);
+    W5In *c = (W5In *)edit_xmalloc(n * sizeof *c);
+    int up = 1;
+    for (uint64_t q = 0; q < m; q++) { if (rows[q] >= s->rows) { edit_fail(err, errlen, "rows out of range"); goto out; } at[2 * q] = rows[q]; at[2 * q + 1] = q; up &= !q || rows[q] > rows[q - 1]; }
+    if (!m) { rc = 0; goto out; }
+    if (!up) qsort(at, m, 16, cmp_idx);
+    for (uint64_t q = 0; q < m; q++) { pos[q] = at[2 * q]; ord[q] = at[2 * q + 1]; if (q && pos[q] == pos[q - 1]) { edit_fail(err, errlen, "row %llu is given twice", (unsigned long long)pos[q]); goto out; } }
+    for (uint32_t k = 0; k < n; k++) {
+        if (w5set_find_name(s, in[k].name, in[k].name_len) < 0) { edit_fail(err, errlen, "no column '%.*s'", (int)in[k].name_len, in[k].name); goto out; }
+        c[k] = in[k];
+        if (!up && w5b_permute(&in[k], ord, &c[k], &keep, err, errlen)) goto out;
     }
-    if (!count) { rc = 0; goto done; }
-    if (all_specs(s, &cols, &n, &keep, err, errlen)) goto done;
-    out = (W5In *)edit_xcalloc((n + 1) * sizeof *out);
-    for (uint32_t c = 0; c < n; c++) {
-        int q = in ? is_named(in, nin, cols[c].name, cols[c].name_len) : -1;
-        edit_Piece p[3];
-        uint32_t np = 0;
-        if (start) p[np++] = (edit_Piece){&cols[c], 0, start};
-        if (q >= 0) p[np++] = (edit_Piece){&in[q], 0, count};
-        if (start + count < rows) p[np++] = (edit_Piece){&cols[c], start + count, rows};
-        if (!in && !np) p[np++] = (edit_Piece){&cols[c], 0, 0};
-        if (!in || q >= 0) { if (join_in(p, np, &out[c], &keep, err, errlen)) goto done; out[c].name = cols[c].name; out[c].name_len = cols[c].name_len; }
-        else out[c] = cols[c];
-    }
-    if (!in && w5r_cluster(r0) >= 0 && w5set_nfiles(s) == 1) {                 /* rows taken out: the order of the others, numbered again */
-        uint64_t *o = w5r_original_rows(r0, err, errlen);
-        if (!o) goto done;
-        uint64_t m = rows - count;
-        order = (uint64_t *)edit_xmalloc(m * 8 + 8);
-        uint8_t *gone = (uint8_t *)edit_xcalloc(rows + 1);
-        for (uint64_t q = start; q < start + count; q++) if (o[q] < rows) gone[o[q]] = 1;
-        uint64_t *rank = (uint64_t *)edit_xmalloc(rows * 8 + 8), at = 0;
-        for (uint64_t q = 0; q < rows; q++) { rank[q] = at; at += !gone[q]; }
-        at = 0;
-        for (uint64_t q = 0; q < rows; q++) if (q < start || q >= start + count) order[at++] = o[q] < rows ? rank[o[q]] : 0;
-        free(o); free(gone); free(rank);
-    }
-    if (!in && rows == count) { edit_fail(err, errlen, "a file keeps at least one row: delete the file instead"); goto done; }
-    rc = rewrite(path, s, out, n, w, order, order != NULL, err, errlen);
-done:
+    int64_t bad = sorted_by(s, in, n);
+    if (bad >= 0) { edit_fail(err, errlen, "the rows are sorted by '%.*s'; write the file again to change that column", (int)in[bad].name_len, in[bad].name); goto out; }
+    if ((bad = w5set_dt_mismatch(s, in, n)) >= 0) { edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)in[bad].name_len, in[bad].name); goto out; }
+    SetPart part = {pos, m, c, n};
+    Change ch = {.what = "update", .set = &part, .nset = 1};
+    rc = commit(path, &s, &ch, w, NULL, NULL, err, errlen);
+out:
     w5set_close(s);
-    free(cols); free(out); free(order);
-    w5b_keep_free(&keep);
+    free(at); free(pos); free(ord); free(c); w5b_keep_free(&keep);
     w5box_unlock(&l);
     return rc;
 }
+static uint64_t *row_range(uint64_t start, uint64_t count) { uint64_t *p = (uint64_t *)edit_xmalloc(count * 8 + 8); for (uint64_t q = 0; q < count; q++) p[q] = start + q; return p; }
 int w5_update(const char *path, uint64_t start, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (!n) return edit_fail(err, errlen, "no columns to change");
-    for (uint32_t k = 1; k < n; k++) if (in[k].rows != in[0].rows) return edit_fail(err, errlen, "the new values of all columns must have one length");
-    return change(path, start, in[0].rows, in, n, w, err, errlen);
+    if (start > UINT64_MAX / 2 || in[0].rows > UINT64_MAX / 32) return edit_fail(err, errlen, "rows out of range");
+    uint64_t *p = row_range(start, in[0].rows);
+    int rc = w5_update_rows(path, p, in[0].rows, in, n, w, err, errlen);
+    free(p);
+    return rc;
 }
-int w5_delete(const char *path, uint64_t start, uint64_t count, const W5Write *w, char *err, size_t errlen) { return change(path, start, count, NULL, 0, w, err, errlen); }
-
+int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen) {
+    if (!path || (!row_ids && n)) return edit_fail(err, errlen, "invalid argument");
+    if (!n) return 0;
+    W5Write w;
+    if (opts) w = *opts; else w5_write_defaults(&w);
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    uint64_t *d = (uint64_t *)edit_xmalloc(n * 8), m = 0;
+    memcpy(d, row_ids, n * 8);
+    qsort(d, n, 8, cmp_u64s);
+    for (uint64_t q = 0; q < n; q++) if (d[q] < s->rows && (!m || d[q] != d[m - 1])) d[m++] = d[q];      /* rows that are not there are no error, as before */
+    int rc = 0;
+    if (m == s->rows) rc = edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    else if (m) { Change c = {.what = "delete", .del = d, .ndel = m}; rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen); }
+    free(d);
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
+int w5_delete(const char *path, uint64_t start, uint64_t count, const W5Write *w, char *err, size_t errlen) {
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int rc = 0;
+    if (start > s->rows || count > s->rows - start) rc = edit_fail(err, errlen, "rows out of range");
+    else if (count && count == s->rows) rc = edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    else if (count) {
+        uint64_t *p = row_range(start, count);
+        Change c = {.what = "delete", .del = p, .ndel = count};
+        rc = commit(path, &s, &c, w, NULL, NULL, err, errlen);
+        free(p);
+    }
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
+int w5_drop_columns(const char *path, const char *const *names, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    if (!n) return edit_fail(err, errlen, "no columns to drop");
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int rc = -1;
+    if (n >= s->ncols) { edit_fail(err, errlen, "a file keeps at least one column: delete the file instead"); goto out; }
+    for (uint32_t k = 0; k < n; k++) {
+        if (w5set_find_name(s, (const uint8_t *)names[k], (uint32_t)strlen(names[k])) < 0) { edit_fail(err, errlen, "no column '%s'", names[k]); goto out; }
+        for (uint32_t j = 0; j < k; j++) if (!strcmp(names[j], names[k])) { edit_fail(err, errlen, "column '%s' is given twice", names[k]); goto out; }
+        for (uint32_t c = 0; c < s->ncols; c++) {                    /* hashed documents need their key column */
+            uint32_t lc, tl; W5R *r = w5set_home(s, c, &lc);
+            const uint8_t *tail = w5r_tail(r, w5r_named(r, lc), &tl);
+            uint32_t dt = w5set_col_dtype(s, c), nl; const uint8_t *nm = w5set_col_name(s, c, &nl);
+            if ((dt != 0xEA && dt != 0xEB) || !tl) continue;
+            WJDoc d; wj_init(&d);
+            int64_t m = wj_parse(&d, tail, tl);
+            int uses = ov_is(&d, ov_get(&d, m, "key"), names[k]), going = 0;
+            wj_free(&d);
+            for (uint32_t j = 0; j < n; j++) going |= strlen(names[j]) == nl && !memcmp(names[j], nm, nl);
+            if (uses && !going) { edit_fail(err, errlen, "column '%s' is the key of '%.*s'", names[k], (int)nl, nm); goto out; }
+        }
+    }
+    Change c = {.what = "drop columns", .drop = names, .ndrop = n};
+    rc = commit(path, &s, &c, w, NULL, NULL, err, errlen);
+out:
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
 int w5_compact(const char *path, const W5Write *w, char *err, size_t errlen) {
     W5Lock l;
-    if (w5box_lock(path, &l, err, errlen)) return -1;
-    int rc = -1;
-    W5Keep keep = {0};
-    W5In *cols = NULL;
-    uint32_t n;
-    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
-    if (s && !all_specs(s, &cols, &n, &keep, err, errlen)) rc = rewrite(path, s, cols, n, w, NULL, 0, err, errlen);
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int rc = fold(path, &s, w, 0, 0, err, errlen);
     w5set_close(s);
-    free(cols);
-    w5b_keep_free(&keep);
+    w5box_unlock(&l);
+    return rc;
+}
+
+/* packs the history: all versions in as few images as possible, each old value whole or as its difference from the next newer one, whichever makes the file smallest */
+int w5_versions_pack(const char *path, uint32_t deep, const W5Write *w, char *err, size_t errlen) {
+    if (deep > 1000) return edit_fail(err, errlen, "at most 1000 differences in a row");
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int rc = fold(path, &s, w, 0, deep ? deep : OLD_RUN, err, errlen);
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
+
+/* ---- versions */
+/* options for a change, for callers in other languages; free() it. scope: a scope saved in the file, or NULL */
+W5Write *w5_change_options(int versioned, const char *scope, const char *label, int purge, uint64_t *version_made) {
+    W5Write *w = (W5Write *)edit_xmalloc(sizeof *w);
+    w5_write_defaults(w);
+    w->versioned = versioned; w->scope_name = scope; w->version_label = label; w->purge = purge; w->version_made = version_made;
+    return w;
+}
+int w5set_fields(W5Many *s, uint32_t col, WJBuf *out, char *err, size_t errlen) {
+    if (col >= s->ncols) return edit_fail(err, errlen, "no such column");
+    uint32_t lc; W5R *r = w5set_home(s, col, &lc);
+    return w5r_fields(r, lc, out, err, errlen);
+}
+int w5_changes_pending(const char *path, uint64_t *changes, uint64_t *bytes, char *err, size_t errlen) {
+    W5State st;
+    if (w5box_state(path, &st, err, errlen)) return -1;
+    *changes = *bytes = 0;
+    for (uint32_t k = 0; k < st.nseg; k++) if (st.seg[k].flags == 1) { ++*changes; *bytes += st.seg[k].len; }
+    free(st.seg);
+    return 0;
+}
+void w5_versions_free(W5VersionInfo *v, uint32_t n) { for (uint32_t k = 0; v && k < n; k++) { free(v[k].what); free(v[k].label); free(v[k].scope); } free(v); }
+int w5_versions(const char *path, W5VersionInfo **out, uint32_t *n, char *err, size_t errlen) {
+    *out = NULL; *n = 0;
+    W5Many *s = w5set_open(path, 2, err, errlen);
+    if (!s) return -1;
+    const W5Over *o = s->ov;
+    for (uint32_t i = 0; o && i < o->nlog; i++) {
+        const OvLog *e = &o->log[i];
+        if (!e->ver) continue;
+        if (!*n || (*out)[*n - 1].version != e->ver) {
+            *out = (W5VersionInfo *)realloc(*out, (*n + 1) * sizeof **out);
+            if (!*out) abort();
+            memset(&(*out)[*n], 0, sizeof **out);
+            (*out)[*n].version = e->ver; ++*n;
+        }
+        W5VersionInfo *v = &(*out)[*n - 1];
+        if (e->xr == OV_BASE) { v->rows += e->kind == OV_APPEND ? e->n : 0; continue; }
+        WJDoc d; wj_init(&d);
+        int64_t m = ov_rec(o, e, &d);
+        W5Keep k = {0};
+        const char *t;
+        if (!v->what && (t = sc_str(&k, &d, ov_get(&d, m, "what"), NULL))) v->what = v9_strdup(t);
+        if (!v->label && (t = sc_str(&k, &d, ov_get(&d, m, "label"), NULL))) v->label = v9_strdup(t);
+        if (!v->scope && (t = sc_str(&k, &d, ov_get(&d, m, "scope"), NULL))) v->scope = v9_strdup(t);
+        v->time = e->time; v->bytes += e->bytes; v->pending |= !e->hist;
+        v->rows += e->kind == OV_APPEND ? e->n : ov_get(&d, m, "dummy") >= 0 ? 0 : e->rows;
+        w5b_keep_free(&k); wj_free(&d);
+    }
+    w5set_close(s);
+    return 0;
+}
+int w5_versions_drop(const char *path, uint64_t before, const W5Write *w, char *err, size_t errlen) {
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int old = 0;
+    for (uint32_t i = 0; s->ov && i < s->ov->nlog; i++) old |= s->ov->log[i].ver && s->ov->log[i].ver < before;
+    int rc = old ? fold(path, &s, w, before, 0, err, errlen) : 0;
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
+static int put_scopes(const char *path, const char *name, const W5Scope *sc, char *err, size_t errlen) {
+    if (!name || !*name || (sc && !sc->nparts)) return edit_fail(err, errlen, "a scope needs a name and at least one part");
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    WJBuf t = {0}, m = {0};
+    WJDoc d; wj_init(&d);
+    W5Write w; w5_write_defaults(&w);
+    Files f = {0};
+    W5State st = {0};
+    int rc = -1, had = 0;
+    uint8_t pct = w5_fec_pct(path);
+    scopes_text(s, &t);
+    int64_t x = wj_parse(&d, t.p, t.n);
+    uint64_t *k = NULL, *v = NULL;
+    uint32_t n = x >= 0 ? wj_items(&d, (uint64_t)x, &k, &v) : 0, put = 0;
+    js(&m, "{\"kind\":\"scopes\",\"what\":\"scopes\",\"dummy\":1,\"scopes\":{");
+    for (uint32_t q = 0; q < n; q++) {
+        const uint8_t *p = d.text + d.node[k[q]].v.s.a; uint64_t len = d.node[k[q]].v.s.b;
+        if (len == strlen(name) && !memcmp(p, name, len)) { had = 1; continue; }
+        if (put++) js(&m, ",");
+        wj_quote(p, len, 0, &m); js(&m, ":"); wj_dump(&d, v[q], 0, &m);
+    }
+    free(k); free(v);
+    if (sc) { if (put) js(&m, ","); wj_quote((const uint8_t *)name, strlen(name), 0, &m); js(&m, ":"); scope_json(sc, &m); }
+    else if (!had) { edit_fail(err, errlen, "no scope '%s' in this file", name); goto out; }
+    js(&m, "}}");
+    if (w5box_state(path, &st, err, errlen) || put_image(&f, path, 1, NULL, 0, &m, &w, err, errlen)) goto out;
+    w5set_close(s); s = NULL;
+    if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, st.ngroups, st.rows, st.size, NULL, err, errlen)) goto out;
+    rc = pct ? w5_fec_add(path, pct, err, errlen) : 0;
+out:
+    w5set_close(s); files_free(&f); free(st.seg); free(t.p); free(m.p); wj_free(&d);
+    w5box_unlock(&l);
+    return rc;
+}
+int w5_scope_save(const char *path, const char *name, const W5Scope *s, char *err, size_t errlen) { return s ? put_scopes(path, name, s, err, errlen) : edit_fail(err, errlen, "no scope given"); }
+int w5_scope_drop(const char *path, const char *name, char *err, size_t errlen) { return put_scopes(path, name, NULL, err, errlen); }
+int w5_scopes(const char *path, WJBuf *out, char *err, size_t errlen) {
+    W5Many *s = w5set_open(path, 2, err, errlen);
+    if (!s) return -1;
+    out->n = 0;
+    scopes_text(s, out);
+    w5set_close(s);
+    return 0;
+}
+
+/* two rows hold the same value */
+static int same_cell(const W5Val *a, uint64_t i, const W5Val *b, uint64_t j) {
+    int na = a->valid && !a->valid[i], nb = b->valid && !b->valid[j];
+    if (na || nb) return na == nb;
+    switch (a->kind) {
+    case W5V_BYTES: { uint64_t x = i ? a->ends[i - 1] : 0, y = j ? b->ends[j - 1] : 0, n = a->ends[i] - x; return n == b->ends[j] - y && !memcmp(a->bytes + x, b->bytes + y, n); }
+    case W5V_LABELS: {
+        uint32_t c, e; memcpy(&c, a->data + 4 * i, 4); memcpy(&e, b->data + 4 * j, 4);
+        uint64_t x = c ? a->lends[c - 1] : 0, y = e ? b->lends[e - 1] : 0, n = a->lends[c] - x;
+        return n == b->lends[e] - y && !memcmp(a->lbytes + x, b->lbytes + y, n);
+    }
+    case W5V_CLIPS: return same_cell(a->video, i, b->video, j) && same_cell(a->audio, i, b->audio, j);
+    case W5V_ARRAY: {
+        uint64_t *s = varr_starts(a), *t = varr_starts(b), n = s[i + 1] - s[i];
+        int same = n == t[j + 1] - t[j] && !memcmp(a->fixed ? a->shape : a->shapes + i * a->ndim, b->fixed ? b->shape : b->shapes + j * b->ndim, a->ndim * 4) && !memcmp(a->data + s[i] * (uint64_t)a->w, b->data + t[j] * (uint64_t)b->w, n * (uint64_t)a->w);
+        free(s); free(t);
+        return same;
+    }
+    case W5V_CHAR: return !memcmp(a->data + 4 * i, b->data + 4 * j, 4);
+    default: return !memcmp(a->data + i * (uint64_t)a->w, b->data + j * (uint64_t)b->w, (size_t)a->w);
+    }
+}
+/* what differs between two states of one file: rows of a that b has not (by id), rows of b that a has not, and for a column of both the rows whose value differs.
+   Only cells with another source are read and compared */
+typedef struct { uint64_t *ia, *ib, *pa, *pb, n, *only_a, na, *only_b, nb; } Match;      /* pa[k] of a and pb[k] of b are one row */
+static void match_free(Match *m) { free(m->ia); free(m->ib); free(m->pa); free(m->pb); free(m->only_a); free(m->only_b); }
+static int match_rows(W5Many *a, W5Many *b, Match *m, char *err, size_t errlen) {
+    memset(m, 0, sizeof *m);
+    if (!(m->ia = ids_all(a, NULL, err, errlen)) || !(m->ib = ids_all(b, NULL, err, errlen))) { match_free(m); return -1; }
+    W5Map h; w5map_init(&h);
+    for (uint64_t q = 0; q < b->rows; q++) w5map_put(&h, &m->ib[q], 8, NULL);
+    m->pa = (uint64_t *)edit_xmalloc(a->rows * 8 + 8); m->pb = (uint64_t *)edit_xmalloc(a->rows * 8 + 8);
+    m->only_a = (uint64_t *)edit_xmalloc(a->rows * 8 + 8); m->only_b = (uint64_t *)edit_xmalloc(b->rows * 8 + 8);
+    uint8_t *seen = (uint8_t *)edit_xcalloc(b->rows + 1);
+    for (uint64_t q = 0; q < a->rows; q++) { int64_t e = w5map_get(&h, &m->ia[q], 8); if (e < 0) m->only_a[m->na++] = q; else { m->pa[m->n] = q; m->pb[m->n++] = (uint64_t)e; seen[e] = 1; } }
+    for (uint64_t q = 0; q < b->rows; q++) if (!seen[q]) m->only_b[m->nb++] = q;
+    free(seen); w5map_free(&h);
+    return 0;
+}
+static void cell_source(W5Many *s, uint32_t col, uint64_t row, OvCell *c) {
+    uint64_t p = s->ov ? ov_phys(s->ov, row) : row;
+    const OvCell *x = s->ov ? ov_cell_at(&s->ov->col[s->ov_col[col]], p) : NULL;
+    if (x) *c = *x;
+    else *c = (OvCell){0, p, OV_BASE, s->col_group[col] == OV_NOGROUP ? 0 : s->col_group[col] << 16 | s->col_local[col]};
+}
+/* k with rows pa[k], pb[k] whose cells differ -> indices into the match; *lost: old values that were not kept, left out */
+static int differ_cells(W5Many *a, uint32_t ca, W5Many *b, uint32_t cb, const Match *m, uint64_t **out, uint64_t *n, uint64_t *lost, char *err, size_t errlen) {
+    uint64_t *k = (uint64_t *)edit_xmalloc(m->n * 8 + 8), nk = 0, w = 0;
+    *n = 0; *lost = 0;
+    for (uint64_t q = 0; q < m->n; q++) {
+        OvCell x, y;
+        cell_source(a, ca, m->pa[q], &x); cell_source(b, cb, m->pb[q], &y);
+        if (x.seg == OV_LOST || y.seg == OV_LOST) { ++*lost; continue; }
+        if (x.seg != y.seg || x.at != y.at || x.lc != y.lc) k[nk++] = q;
+    }
+    if (nk) {
+        uint64_t *ra = (uint64_t *)edit_xmalloc(nk * 8), *rb = (uint64_t *)edit_xmalloc(nk * 8);
+        for (uint64_t q = 0; q < nk; q++) { ra[q] = m->pa[k[q]]; rb[q] = m->pb[k[q]]; }
+        W5Val va = {0}, vb = {0};
+        int rc = w5set_take(a, &ca, 1, ra, nk, &va, err, errlen) || w5set_take(b, &cb, 1, rb, nk, &vb, err, errlen);
+        for (uint64_t q = 0; q < nk && !rc; q++) if (va.kind != vb.kind || va.w != vb.w || !same_cell(&va, q, &vb, q)) k[w++] = k[q];
+        w5v_free(&va); w5v_free(&vb); free(ra); free(rb);
+        if (rc) { free(k); return -1; }
+    }
+    *out = k; *n = w;
+    return 0;
+}
+/* for a scope on paths: the documents rows of a column have in the other state (*in NULL: not needed) */
+static int other_docs(W5Many *s, uint32_t col, const W5Scope *sc, const uint64_t *rows, uint64_t n, W5Val *v, W5In *in, W5In **ip, char *err, size_t errlen) {
+    memset(v, 0, sizeof *v); memset(in, 0, sizeof *in); *ip = NULL;
+    uint32_t d = w5set_col_dtype(s, col);
+    if (!sc || (d != 0xEA && d != 0xEB) || !n) return 0;
+    if (w5set_take(s, &col, 1, rows, n, v, err, errlen)) return -1;
+    in->valid = v->valid; in->bytes = v->bytes; in->ends = v->ends; *ip = in;
+    return 0;
+}
+static void js_ids(WJBuf *b, const char *key, const uint64_t *ids, const uint64_t *rows, uint64_t n) { char t[32]; js(b, ",\""); js(b, key); js(b, "\":["); for (uint64_t q = 0; q < n; q++) { snprintf(t, sizeof t, q ? ",%llu" : "%llu", (unsigned long long)ids[rows[q]]); js(b, t); } js(b, "]"); }
+int w5_diff(const char *path, uint64_t from, uint64_t to, const char *scope_name, WJBuf *out, char *err, size_t errlen) {
+    W5Many *a = w5set_open_at(path, 2, from, err, errlen), *b = a ? w5set_open_at(path, 2, to, err, errlen) : NULL;
+    Match m; memset(&m, 0, sizeof m);
+    W5Keep keep = {0};
+    W5Scope hold; const W5Scope *sc = NULL;
+    int rc = -1, some = 0;
+    if (!b || match_rows(a, b, &m, err, errlen) || scope_of(b, NULL, scope_name, &hold, &sc, &keep, err, errlen)) goto out;
+    out->n = 0;
+    js(out, "{\"from\":"); { char t[48]; snprintf(t, sizeof t, "%llu,\"to\":%llu", (unsigned long long)from, (unsigned long long)to); js(out, t); }
+    js_ids(out, "rows_removed", m.ia, m.only_a, m.na);
+    js_ids(out, "rows_added", m.ib, m.only_b, m.nb);
+    Names gone = {0}, new = {0};
+    for (uint32_t c = 0; c < a->ncols; c++) { uint32_t nl; const uint8_t *nm = w5set_col_name(a, c, &nl); if (w5set_find_name(b, nm, nl) < 0) names_add(&gone, nm, nl); }
+    for (uint32_t c = 0; c < b->ncols; c++) { uint32_t nl; const uint8_t *nm = w5set_col_name(b, c, &nl); if (w5set_find_name(a, nm, nl) < 0) names_add(&new, nm, nl); }
+    js_names(out, "columns_removed", &gone); js_names(out, "columns_added", &new);
+    js(out, ",\"cells\":[");
+    for (uint32_t c = 0; c < a->ncols; c++) {
+        uint32_t nl; const uint8_t *nm = w5set_col_name(a, c, &nl);
+        int64_t d = w5set_find_name(b, nm, nl);
+        if (d < 0) continue;
+        uint64_t *k, n, lost, w = 0; uint8_t *mask; int none;
+        if (differ_cells(a, c, b, (uint32_t)d, &m, &k, &n, &lost, err, errlen)) goto out;
+        W5Val ov; W5In od, *op;
+        for (uint64_t q = 0; q < n; q++) m.only_a[q] = m.pa[k[q]];     /* its rows are printed already: room for other row numbers */
+        if (other_docs(a, c, sc, m.only_a, n, &ov, &od, &op, err, errlen)) { free(k); goto out; }
+        for (uint64_t q = 0; q < n; q++) k[q] = m.pb[k[q]];
+        int bad = scope_mask(b, sc, nm, nl, k, n, op, &mask, &none, err, errlen);
+        w5v_free(&ov);
+        if (bad) { free(k); goto out; }
+        for (uint64_t q = 0; q < n && !none; q++) if (!mask || mask[q]) k[w++] = k[q];
+        free(mask);
+        if (w || lost) {
+            js(out, some++ ? ",{\"column\":" : "{\"column\":"); wj_quote(nm, nl, 0, out);
+            js_ids(out, "rows", m.ib, k, w);
+            if (lost) js_num(out, "not_kept", lost);
+            js(out, "}");
+        }
+        free(k);
+    }
+    js(out, "]}");
+    rc = 0;
+out:
+    match_free(&m); w5b_keep_free(&keep); w5set_close(a); w5set_close(b);
+    return rc;
+}
+/* the table, or the cells of a scope, as before change `version`: one change like any other */
+int w5_restore(const char *path, uint64_t version, const char *scope_name, const W5Write *w, char *err, size_t errlen) {
+    W5Lock l;
+    if (!version) return edit_fail(err, errlen, "no version 0");
+    W5Many *s = begin(path, &l, err, errlen), *old = NULL;
+    if (!s) return -1;
+    int rc = -1;
+    Match m; memset(&m, 0, sizeof m);
+    W5Keep keep = {0};
+    InList set = {0}, ins = {0}, add = {0};
+    W5Scope hold; const W5Scope *sc = NULL;
+    uint64_t *ids = NULL;
+    char **drop = NULL; uint32_t nd = 0, np = 0;
+    SetPart *parts = (SetPart *)edit_xcalloc((s->ncols + 1) * sizeof *parts);
+    W5In *sets = (W5In *)edit_xcalloc((s->ncols + 1) * sizeof *sets);
+    if (!(old = w5set_open_when(path, 2, 0, version, -1, err, errlen)) || match_rows(s, old, &m, err, errlen) || scope_of(s, NULL, scope_name, &hold, &sc, &keep, err, errlen)) goto out;
+    drop = (char **)edit_xcalloc((s->ncols + 1) * sizeof *drop);
+    for (uint32_t c = 0; c < s->ncols; c++) {
+        uint32_t nl; const uint8_t *nm = w5set_col_name(s, c, &nl);
+        int64_t d = w5set_find_name(old, nm, nl);
+        if (d < 0) { if (!sc) { drop[nd] = (char *)kdup(&keep, nm, nl); drop[nd++][nl] = 0; } continue; }
+        uint64_t *k, n, lost, *cur; uint8_t *mask; int none;
+        if (differ_cells(s, c, old, (uint32_t)d, &m, &k, &n, &lost, err, errlen)) goto out;
+        if (lost && !sc) { free(k); edit_fail(err, errlen, "column '%.*s': %llu old values were not kept; restore a scope", (int)nl, nm, (unsigned long long)lost); goto out; }
+        cur = (uint64_t *)kalloc(&keep, n * 8 + 8);
+        for (uint64_t q = 0; q < n; q++) cur[q] = m.pa[k[q]];
+        uint64_t *from = (uint64_t *)edit_xmalloc(n * 8 + 8), w2 = 0;
+        W5Val ov; W5In od, *op;
+        for (uint64_t q = 0; q < n; q++) from[q] = m.pb[k[q]];
+        int bad = other_docs(old, (uint32_t)d, sc, from, n, &ov, &od, &op, err, errlen);
+        if (bad) { mask = NULL; none = 1; }
+        else { bad = scope_mask(s, sc, nm, nl, cur, n, op, &mask, &none, err, errlen); w5v_free(&ov); }
+        /* only the cells that differ: the others stay as they are, in the older versions too */
+        for (uint64_t q = 0; q < n && !none && !bad; q++) if (!mask || mask[q]) { from[w2] = m.pb[k[q]]; cur[w2++] = cur[q]; }
+        free(k); free(mask);
+        W5Val v = {0};
+        uint32_t col = (uint32_t)d;
+        if (!bad && w2) {
+            if (!(bad = w5set_take(old, &col, 1, from, w2, &v, err, errlen))) {
+                uint32_t lc; W5R *h = w5set_home(s, c, &lc);
+                bad = val_in(h, lc, &v, &sets[np], &set.keep, err, errlen);
+                w5v_free(&v);
+            }
+            sets[np].name = (const uint8_t *)kdup(&set.keep, nm, nl); sets[np].name_len = nl;
+            parts[np] = (SetPart){cur, w2, &sets[np], 1}; np++;
+        }
+        free(from);
+        if (bad) goto out;
+    }
+    Change ch = {.what = "restore", .set = parts, .nset = np};
+    if (!sc) {
+        ch.del = m.only_a; ch.ndel = m.na; ch.drop = (const char *const *)drop; ch.ndrop = nd;
+        if (m.nb) {                                                  /* rows that came back, with the ids they had */
+            ids = (uint64_t *)edit_xmalloc(m.nb * 8);
+            for (uint64_t q = 0; q < m.nb; q++) ids[q] = m.ib[m.only_b[q]];
+            for (uint32_t c = 0; c < s->ncols; c++) {
+                uint32_t nl; const uint8_t *nm = w5set_col_name(s, c, &nl);
+                int64_t d = w5set_find_name(old, nm, nl);
+                if (d < 0) continue;
+                if (old_values(old, (uint32_t)d, m.only_b, m.nb, &ins, err, errlen)) goto out;
+                ins.c[ins.n - 1].name = (const uint8_t *)kdup(&ins.keep, nm, nl);
+            }
+            ch.ins_pos = m.only_b; ch.ins_ids = ids; ch.nins = m.nb; ch.ins = ins.c; ch.nins_cols = ins.n;
+        }
+        for (uint32_t c = 0; c < old->ncols; c++) {
+            uint32_t nl; const uint8_t *nm = w5set_col_name(old, c, &nl);
+            if (w5set_find_name(s, nm, nl) >= 0) continue;
+            uint64_t *all = row_range(0, old->rows);
+            int bad = old_values(old, c, all, old->rows, &add, err, errlen);
+            free(all);
+            if (bad) goto out;
+            add.c[add.n - 1].name = (const uint8_t *)kdup(&add.keep, nm, nl);
+        }
+    }
+    w5set_close(old); old = NULL;
+    if (ch.nset || ch.ndel || ch.ndrop || ch.nins) rc = commit(path, &s, &ch, w, NULL, NULL, err, errlen); else rc = 0;
+    if (!rc && add.n) {                                              /* columns that came back: a change of their own, on the rows as they are now */
+        W5Write w2 = *w; w2.version_made = NULL;
+        Change c2 = {.what = "restore", .cols = add.c, .ncols = add.n};
+        if (!s && !(s = w5set_open_ex(path, 2, 0, err, errlen))) rc = -1;
+        else rc = commit(path, &s, &c2, &w2, NULL, NULL, err, errlen);
+    }
+out:
+    match_free(&m); in_free(&set); in_free(&ins); in_free(&add); w5b_keep_free(&keep);
+    free(ids); free(drop); free(parts); free(sets);
+    w5set_close(old); w5set_close(s);
     w5box_unlock(&l);
     return rc;
 }
@@ -29851,74 +33709,87 @@ out:
 
 /* ---------------------------------------------------------------- dump */
 
-static inline void csv_cell(FILE *o, const uint8_t *p, uint64_t n, int escape) {
-    int q = 0;
-    for (uint64_t k = 0; k < n && !q; k++) q = p[k] == ',' || p[k] == '"' || p[k] == '\n' || p[k] == '\r';
+struct W5Scan {
+    W5Many *s;
+    uint32_t *cols; uint32_t nc;
+    uint64_t *ids;                              /* the rows a filter found, or NULL: every row */
+    uint64_t pos, end, first, got;              /* rows, or places in ids; the last batch */
+    uint64_t batch_rows, batch_bytes;
+    int threads;
+    uint64_t *sum, wstart, wend;                /* with batch_bytes: bytes of the rows wstart .. of the window, added up */
+    uint64_t *seen, *seen_rows;                 /* of every column: bytes and rows read so far, for types whose size is not known before reading */
+};
+static inline void csv_cell(WJBuf *o, const uint8_t *p, uint64_t n, int escape) {
+    int q = n && (p[0] == ' ' || p[n - 1] == ' ' || memchr(p, ',', n) || memchr(p, '"', n) || memchr(p, '\n', n) || memchr(p, '\r', n));
     int f = escape && n && (p[0] == '=' || p[0] == '+' || p[0] == '-' || p[0] == '@');
-    if (n && !q && (p[0] == ' ' || p[n - 1] == ' ')) q = 1;
-    if (q) fputc('"', o);
-    if (f) fputc('\'', o);
-    for (uint64_t k = 0; k < n; k++) { if (p[k] == '"') fputc('"', o); fputc(p[k], o); }
-    if (q) fputc('"', o);
+    if (q) wjb_put(o, "\"", 1);
+    if (f) wjb_put(o, "'", 1);
+    for (const uint8_t *e = p + n, *x; q && p < e && (x = (const uint8_t *)memchr(p, '"', (size_t)(e - p))); p = x + 1) { wjb_put(o, p, (uint64_t)(x + 1 - p)); wjb_put(o, "\"", 1); n = (uint64_t)(e - x - 1); }
+    wjb_put(o, p, n);
+    if (q) wjb_put(o, "\"", 1);
 }
 int w5_dump(W5Many *s, const char *const *columns, uint32_t k, const uint64_t *rows, uint64_t m, int64_t limit, int jsonl, int row_id, int escape, FILE *out, char *err, size_t errlen) {
-    W5R *r0 = w5set_file(s, 0, NULL);
-    uint32_t nc = columns ? k : w5r_ncols(r0);
+    uint32_t nc = columns ? k : w5set_ncols(s);
     uint32_t *col = (uint32_t *)calloc(nc + 1, 4);
     for (uint32_t c = 0; c < nc; c++) {
         if (!columns) { col[c] = c; continue; }
-        int64_t i = w5r_find_name(r0, (const uint8_t *)columns[c], (uint32_t)strlen(columns[c]));
+        int64_t i = w5set_find_name(s, (const uint8_t *)columns[c], (uint32_t)strlen(columns[c]));
         if (i < 0) { free(col); return conv_fail(err, errlen, "no column '%s'", columns[c]); }
         col[c] = (uint32_t)i;
     }
-    WJBuf nb = {0}, t = {0};
+    uint64_t total = rows ? m : w5set_rows(s);
+    if (limit >= 0 && total > (uint64_t)limit) total = (uint64_t)limit;
+    WJBuf nb = {0}, t = {0}, o = {0};
+    uint64_t *ne = (uint64_t *)box_xmalloc((nc + 1) * 8ull);         /* the names as they are written before every value */
     WJDoc d;
     wj_init(&d);
-    if (!jsonl) {
-        if (row_id) fputs("row_id", out);
-        for (uint32_t c = 0; c < nc; c++) { uint32_t nl; const uint8_t *nm = w5r_name(r0, col[c], &nl); if (c || row_id) fputc(',', out); csv_cell(out, nm, nl, escape); }
-        fputc('\n', out);
+    if (!jsonl && row_id) wjb_put(&o, "row_id", 6);
+    for (uint32_t c = 0; c < nc; c++) {
+        uint32_t nl; const uint8_t *nm = w5set_col_name(s, col[c], &nl);
+        if (!jsonl) { if (c || row_id) wjb_put(&o, ",", 1); csv_cell(&o, nm, nl, escape); }
+        else { if (c || row_id) wjb_put(&nb, ", ", 2); wj_quote(nm, nl, 0, &nb); wjb_put(&nb, ": ", 2); }
+        ne[c] = nb.n;
     }
-    uint64_t total = rows ? m : w5set_rows(s), shown = 0, CH = 1 << 16;
+    if (!jsonl) wjb_put(&o, "\n", 1);
     W5Val *v = (W5Val *)calloc(nc + 1, sizeof *v);
-    int rc = 0;
-    for (uint64_t q = 0; q < total && !rc && (limit < 0 || shown < (uint64_t)limit);) {
-        uint64_t first = rows ? rows[q] : q, last = first;                /* a window of rows read together */
-        uint64_t e = q;
-        while (e < total && (rows ? rows[e] : e) < first + CH && (rows ? rows[e] : e) >= first) { last = rows ? rows[e] : e; e++; }
-        for (uint32_t c = 0; c < nc && !rc; c++) rc = w5set_values(s, col[c], first, last - first + 1, &v[c], err, errlen);
-        for (uint64_t j = q; j < e && !rc && (limit < 0 || shown < (uint64_t)limit); j++, shown++) {
-            uint64_t row = rows ? rows[j] : j, at = row - first;
-            if (jsonl) fputc('{', out);
-            if (row_id) fprintf(out, jsonl ? "\"row_id\": %llu" : "%llu", (unsigned long long)row);
+    W5ScanOpt so = {.cols = col, .nc = nc, .batch_bytes = 64ull << 20};
+    W5Scan *sc = nc && total ? w5scan_open_opt(s, &so, err, errlen) : NULL;
+    int rc = nc && total && !sc ? -1 : 0, more = 0;
+    if (sc) {
+        sc->end = total;
+        if (rows) { sc->ids = (uint64_t *)box_xmalloc(total * 8); memcpy(sc->ids, rows, total * 8); }
+    }
+    uint64_t n;
+    while (sc && (more = w5scan_next(sc, v, &n, err, errlen)) == 1) {
+        for (uint64_t at = 0; at < n; at++) {
+            if (jsonl) wjb_put(&o, "{", 1);
+            if (row_id) {
+                char x[48];
+                int l = snprintf(x, sizeof x, jsonl ? "\"row_id\": %llu" : "%llu", (unsigned long long)(sc->ids ? sc->ids[sc->first + at] : sc->first + at));
+                wjb_put(&o, x, (uint64_t)l);
+            }
             for (uint32_t c = 0; c < nc; c++) {
+                if (jsonl) { uint64_t a = c ? ne[c - 1] : 0; wjb_put(&o, nb.p + a, ne[c] - a); w5v_json(&v[c], at, 0, &o); continue; }
+                if (c || row_id) wjb_put(&o, ",", 1);
                 t.n = 0;
                 w5v_json(&v[c], at, 0, &t);
-                if (c || row_id) fputs(jsonl ? ", " : ",", out);
-                if (jsonl) {
-                    uint32_t nl;
-                    const uint8_t *nm = w5r_name(r0, col[c], &nl);
-                    nb.n = 0;
-                    wj_quote(nm, nl, 0, &nb);
-                    fwrite(nb.p, 1, nb.n, out);
-                    fputs(": ", out);
-                    fwrite(t.p, 1, t.n, out);
-                    continue;
-                }
                 if (t.n == 4 && !memcmp(t.p, "null", 4)) continue;
                 if (t.n && t.p[0] == '"') {                              /* a JSON string: its text */
                     wj_clear(&d);
                     int64_t x = wj_parse(&d, t.p, t.n);
-                    if (x >= 0) csv_cell(out, d.text + d.node[x].v.s.a, d.node[x].v.s.b, escape);
-                } else csv_cell(out, t.p, t.n, escape && t.n && t.p[0] != '-');
+                    if (x >= 0) csv_cell(&o, d.text + d.node[x].v.s.a, d.node[x].v.s.b, escape);
+                } else csv_cell(&o, t.p, t.n, escape && t.n && t.p[0] != '-');
             }
-            fputs(jsonl ? "}\n" : "\n", out);
+            wjb_put(&o, jsonl ? "}\n" : "\n", jsonl ? 2 : 1);
+            if (o.n >= 1 << 20) { fwrite(o.p, 1, o.n, out); o.n = 0; }
         }
         for (uint32_t c = 0; c < nc; c++) w5v_free(&v[c]);
-        memset(v, 0, nc * sizeof *v);
-        q = e;
+        if (ferror(out)) break;
     }
-    free(v); free(col); free(nb.p); free(t.p);
+    if (more < 0) rc = -1;
+    if (o.n) fwrite(o.p, 1, o.n, out);
+    w5scan_close(sc);
+    free(v); free(col); free(nb.p); free(t.p); free(o.p); free(ne);
     wj_free(&d);
     if (!rc && ferror(out)) rc = conv_fail(err, errlen, "cannot write the output");
     return rc;
@@ -29936,7 +33807,7 @@ const char *w5_version(void) {
 }
 
 uint64_t w5_capabilities(void) {
-    uint64_t caps = W5_CAP_ZSTD | W5_CAP_LZMA | W5_CAP_GSRVQ | W5_CAP_DTR5 |
+    uint64_t caps = W5_CAP_ZSTD | W5_CAP_LZMA | W5_CAP_TEXT | W5_CAP_JPEG | W5_CAP_GSRVQ | W5_CAP_DTR5 |
                     W5_CAP_URL5 | W5_CAP_FEC5 | W5_CAP_ED25519 |
                     W5_CAP_APPEND_COLS | W5_CAP_ARROW_C | W5_CAP_VIRTUAL_IO;
 #ifdef X86
@@ -29945,6 +33816,7 @@ uint64_t w5_capabilities(void) {
     return caps;
 }
 
+static inline int w5e_nulls(W5Many *s, uint32_t col, int want_null, uint64_t **out, uint64_t *on, char *err, size_t errlen);
 int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
     if (!s || !out) {
         if (err && errlen) snprintf(err, errlen, "invalid argument");
@@ -29984,17 +33856,16 @@ int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
 int w5set_col_info(const W5Many *s, uint32_t col, W5ColInfo *out) {
     if (!s || !out || col >= s->ncols) return -1;
     memset(out, 0, sizeof *out);
-    uint32_t g = s->col_group[col];
-    uint32_t lc = s->col_local[col];
-    const W5R *r0 = s->gf[g][0];
+    uint32_t g = s->col_group[col], lc;
+    const W5R *r0 = w5set_home(s, col, &lc);
     uint32_t nl = 0;
     out->name = w5r_name(r0, lc, &nl);
     out->name_len = nl;
     out->dtype = w5r_dtype(r0, lc);
-    out->group_id = g;
-    out->nsegments = s->gn[g];
+    out->group_id = g == OV_NOGROUP ? 0 : g;
+    out->nsegments = g == OV_NOGROUP ? 1 : s->gn[g];
     out->width = r0->c[r0->named[lc]].width;
-    for (uint32_t k = 0; k < s->gn[g]; k++) {
+    for (uint32_t k = 0; g != OV_NOGROUP && k < s->gn[g]; k++) {
         const W5R *rk = s->gf[g][k];
         out->nulls += rk->c[rk->named[lc]].nulls;
         uint32_t next = w5r_next(rk);
@@ -30014,6 +33885,11 @@ int w5set_col_info(const W5Many *s, uint32_t col, W5ColInfo *out) {
                 out->has_timetree = 1;
             }
         }
+    }
+    if (s->ov) {                                                     /* the stored counts are those of the data segments */
+        uint64_t *rows = NULL, n = 0; char e[8];
+        if (w5e_nulls((W5Many *)s, col, 1, &rows, &n, e, sizeof e) == 0) out->nulls = n;
+        free(rows);
     }
     return 0;
 }
@@ -30153,265 +34029,31 @@ int w5_schema_compatible(const W5Many *s, const W5In *in, uint32_t ncols, char *
     return 0;
 }
 
-/* ---- Phase 2: Streaming reader (W5Scan), streaming writer (W5StreamWriter), sparse gather (w5set_take) */
-
-struct W5Scan {
-    W5Many *s;
-    uint32_t *cols;
-    uint32_t nc;
-    uint64_t batch_rows;
-    uint64_t pos;
-    int threads;
-};
-
-W5Scan *w5scan_open(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t batch_rows, int threads, char *err, size_t errlen) {
-    if (!s) {
-        if (err && errlen) snprintf(err, errlen, "null table handle");
-        return NULL;
-    }
-    if (nc == 0 || !cols) nc = s->ncols;
-    W5Scan *sc = (W5Scan *)calloc(1, sizeof *sc);
-    if (!sc) {
-        if (err && errlen) snprintf(err, errlen, "out of memory");
-        return NULL;
-    }
-    sc->cols = (uint32_t *)malloc((nc ? nc : 1) * sizeof(uint32_t));
-    if (!sc->cols) {
-        free(sc);
-        if (err && errlen) snprintf(err, errlen, "out of memory");
-        return NULL;
-    }
-    for (uint32_t i = 0; i < nc; i++) {
-        uint32_t c = cols ? cols[i] : i;
-        if (c >= s->ncols) {
-            if (err && errlen) snprintf(err, errlen, "column index %u out of range", c);
-            free(sc->cols);
-            free(sc);
-            return NULL;
-        }
-        sc->cols[i] = c;
-    }
-    sc->s = s;
-    sc->nc = nc;
-    sc->batch_rows = batch_rows ? batch_rows : 65536ull;
-    sc->pos = 0;
-    sc->threads = threads;
-    return sc;
-}
-
-int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen) {
-    if (!sc || !outs || !got_rows) {
-        if (err && errlen) snprintf(err, errlen, "invalid argument");
-        return -1;
-    }
-    *got_rows = 0;
-    if (sc->pos >= sc->s->rows) return 0;
-    uint64_t cnt = sc->s->rows - sc->pos;
-    if (cnt > sc->batch_rows) cnt = sc->batch_rows;
-    memset(outs, 0, sc->nc * sizeof *outs);
-    if (w5set_read_columns(sc->s, sc->cols, sc->nc, sc->pos, cnt, sc->threads, outs, err, errlen) != 0) {
-        return -1;
-    }
-    sc->pos += cnt;
-    *got_rows = cnt;
-    return 1;
-}
-
-void w5scan_close(W5Scan *sc) {
-    if (!sc) return;
-    free(sc->cols);
-    free(sc);
-}
-
-struct W5StreamWriter {
-    char *path;
-    W5Write opts;
-    int started;
-    uint64_t total_rows;
-};
-
-W5StreamWriter *w5sw_open(const char *path, const W5Write *opts, char *err, size_t errlen) {
-    if (!path || !*path) {
-        if (err && errlen) snprintf(err, errlen, "empty path");
-        return NULL;
-    }
-    W5StreamWriter *sw = (W5StreamWriter *)calloc(1, sizeof *sw);
-    if (!sw) {
-        if (err && errlen) snprintf(err, errlen, "out of memory");
-        return NULL;
-    }
-    sw->path = v9_strdup(path);
-    if (!sw->path) {
-        free(sw);
-        if (err && errlen) snprintf(err, errlen, "out of memory");
-        return NULL;
-    }
-    if (opts) sw->opts = *opts;
-    else w5_write_defaults(&sw->opts);
-    return sw;
-}
-
-int w5sw_push(W5StreamWriter *sw, const W5In *batch, uint32_t ncols, char *err, size_t errlen) {
-    if (!sw || !batch || ncols == 0) {
-        if (err && errlen) snprintf(err, errlen, "invalid argument");
-        return -1;
-    }
-    if (batch[0].rows == 0) return 0;
-    if (!sw->started) {
-        if (w5_write(sw->path, batch, ncols, &sw->opts, err, errlen) != 0) return -1;
-        sw->started = 1;
-    } else {
-        uint64_t gen = 0;
-        if (w5_append(sw->path, batch, ncols, &sw->opts, &gen, err, errlen) != 0) return -1;
-    }
-    sw->total_rows += batch[0].rows;
-    return 0;
-}
-
-int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errlen) {
-    (void)err; (void)errlen;
-    if (!sw) return -1;
-    if (total_rows) *total_rows = sw->total_rows;
-    free(sw->path);
-    free(sw);
-    return 0;
-}
-
-typedef struct { uint64_t row; uint64_t pos; } W5IdxPair;
-static inline int w5e_cmp_pair(const void *a, const void *b) {
-    const W5IdxPair *x = (const W5IdxPair *)a, *y = (const W5IdxPair *)b;
-    if (x->row < y->row) return -1;
-    if (x->row > y->row) return 1;
-    return x->pos < y->pos ? -1 : x->pos > y->pos ? 1 : 0;
-}
-
 static inline int w5e_cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
+static W5Range *ranges_of(const uint64_t *rows, uint64_t n, uint64_t *ng) {      /* rows that follow each other are one range */
+    uint64_t m = 0, k = 0;
+    for (uint64_t i = 0; i < n; i++) m += !i || rows[i] != rows[i - 1] + 1;
+    W5Range *g = (W5Range *)box_xmalloc((m + 1) * sizeof *g);
+    for (uint64_t i = 0; i < n; i++) { if (i && rows[i] == rows[i - 1] + 1) g[k - 1].count++; else g[k++] = (W5Range){rows[i], 1}; }
+    if (!m) g[m++] = (W5Range){0, 0};
+    *ng = m;
+    return g;
+}
+static int picked_rows(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *rows, uint64_t n, int threads, W5Val *outs, char *err, size_t errlen) {
+    for (uint64_t i = 0; i < n; i++) if (rows[i] >= s->rows) return box_fail(err, errlen, "row index %llu out of range", (unsigned long long)rows[i]);
+    uint64_t ng;
+    W5Range *g = ranges_of(rows, n, &ng);
+    int rc = w5set_read_ranges(s, cols, nc, g, ng, threads, outs, err, errlen);
+    free(g);
+    return rc;
+}
 int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row_ids, uint64_t n, W5Val *outs, char *err, size_t errlen) {
-    if (!s || !cols || !outs || (!row_ids && n)) {
-        if (err && errlen) snprintf(err, errlen, "invalid argument");
-        return -1;
-    }
-    memset(outs, 0, nc * sizeof *outs);
-    for (uint32_t i = 0; i < nc; i++) {
-        if (cols[i] >= s->ncols) {
-            if (err && errlen) snprintf(err, errlen, "column index %u out of range", cols[i]);
-            return -1;
-        }
-    }
-    for (uint64_t i = 0; i < n; i++) {
-        if (row_ids[i] >= s->rows) {
-            if (err && errlen) snprintf(err, errlen, "row index %llu out of range", (unsigned long long)row_ids[i]);
-            return -1;
-        }
-    }
-    if (n == 0) {
-        for (uint32_t i = 0; i < nc; i++) {
-            outs[i].dtype = w5set_col_dtype(s, cols[i]);
-            outs[i].rows = 0;
-        }
-        return 0;
-    }
-    W5IdxPair *ord = (W5IdxPair *)malloc((size_t)n * sizeof *ord);
-    if (!ord) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-    for (uint64_t i = 0; i < n; i++) { ord[i].row = row_ids[i]; ord[i].pos = i; }
-    qsort(ord, (size_t)n, sizeof *ord, w5e_cmp_pair);
-
-    int sorted = 1;                                                     /* rows asked in order: bytes go straight to the output */
-    for (uint64_t i = 0; i < n && sorted; i++) sorted = ord[i].pos == i;
-    for (uint32_t c = 0; c < nc; c++) {
-        uint32_t col = cols[c], grp = s->col_group[col];
-        W5Val *dst = &outs[c];
-        int has_null = 0;
-        uint8_t *valid = (uint8_t *)malloc((size_t)n);
-        if (!valid) { free(ord); for (uint32_t j = 0; j < c; j++) w5v_free(&outs[j]); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-        memset(valid, 1, (size_t)n);
-        dst->valid = valid;
-        dst->rows = n;
-        dst->dtype = w5set_col_dtype(s, col);
-        box_Buf arena = {0};                                            /* BYTES: the slices in row order */
-        uint64_t *boff = NULL, *blen = NULL;                            /* BYTES: per caller position, unsorted only */
-        W5Map names; int labels = 0, many = s->gn[grp] > 1;             /* LABELS over several segments: one table of names */
-        box_Buf lb = {0}, le = {0};
-        uint64_t i = 0;
-        while (i < n) {
-            uint64_t span_lo = ord[i].row;
-            uint32_t k = w5set_seg(s->gfirst[grp], s->gn[grp], span_lo);
-            uint64_t seg_end = s->gfirst[grp][k] + w5r_rows(s->gf[grp][k]); /* a span stays in one segment: its codes and names are that file's */
-            uint64_t j = i + 1;
-            while (j < n && ord[j].row <= span_lo + 4096ull && ord[j].row < seg_end) j++;
-            uint64_t span_hi = ord[j - 1].row + 1;
-            W5Val tmp;
-            memset(&tmp, 0, sizeof tmp);
-            if (w5set_values(s, col, span_lo, span_hi - span_lo, &tmp, err, errlen) != 0) {
-                free(arena.p); free(boff); free(blen); free(lb.p); free(le.p); if (labels) w5map_free(&names); free(ord);
-                for (uint32_t q = 0; q <= c; q++) w5v_free(&outs[q]);
-                return -1;
-            }
-            if (i == 0) {
-                dst->kind = tmp.kind; dst->w = tmp.w; dst->k = tmp.k; dst->unit = tmp.unit; dst->places = tmp.places; dst->json = tmp.json;
-                if (tmp.kind == W5V_LABELS) {
-                    labels = many; dst->lbytes = tmp.lbytes; dst->lends = tmp.lends; dst->nlevels = tmp.nlevels;   /* one segment: the file's names */
-                    if (labels) w5map_init(&names);
-                }
-                if (tmp.kind == W5V_BYTES) {
-                    dst->ends = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
-                    if (!sorted) { boff = (uint64_t *)malloc((size_t)n * 8); blen = (uint64_t *)malloc((size_t)n * 8); }
-                    if (!dst->ends || (!sorted && (!boff || !blen))) abort();
-                } else {
-                    dst->data = (uint8_t *)calloc((size_t)n, (size_t)(tmp.w ? tmp.w : 1));
-                    if (!dst->data) abort();
-                }
-            }
-            uint32_t *remap = NULL;
-            if (labels) {                                               /* this segment's codes -> the codes of the one table */
-                remap = (uint32_t *)box_xmalloc((tmp.nlevels + 1) * 4);
-                for (uint32_t q = 0; q < tmp.nlevels; q++) {
-                    uint64_t a0 = q ? tmp.lends[q - 1] : 0, l = tmp.lends[q] - a0; int added = 0;
-                    uint64_t e = w5map_put(&names, tmp.lbytes + a0, l, &added);
-                    if (added) { box_put(&lb, tmp.lbytes + a0, l); uint64_t x = lb.n; box_put(&le, &x, 8); }
-                    remap[q] = (uint32_t)e;
-                }
-            }
-            for (uint64_t m = i; m < j; m++) {
-                uint64_t local_r = ord[m].row - span_lo, pos = ord[m].pos;
-                if (tmp.valid && !tmp.valid[local_r]) { valid[pos] = 0; has_null = 1; }
-                if (tmp.kind == W5V_BYTES) {
-                    uint64_t st = local_r ? tmp.ends[local_r - 1] : 0, ln = tmp.ends[local_r] - st;
-                    if (sorted) { box_put(&arena, tmp.bytes + st, ln); dst->ends[pos] = arena.n; }
-                    else { boff[pos] = arena.n; blen[pos] = ln; box_put(&arena, tmp.bytes + st, ln); }
-                } else if (tmp.data && dst->data) {
-                    size_t ew = (size_t)(tmp.w ? tmp.w : 1);
-                    memcpy(dst->data + pos * ew, tmp.data + local_r * ew, ew);
-                    if (remap) { uint32_t code; memcpy(&code, dst->data + pos * 4, 4); code = code < tmp.nlevels ? remap[code] : 0; memcpy(dst->data + pos * 4, &code, 4); }
-                }
-            }
-            free(remap);
-            w5v_free(&tmp);
-            i = j;
-        }
-        if (dst->kind == W5V_BYTES) {
-            if (sorted) dst->bytes = arena.p ? arena.p : (uint8_t *)box_xmalloc(1);
-            else {                                                      /* one copy into the order the rows were asked in */
-                dst->bytes = (uint8_t *)box_xmalloc(arena.n + 1);
-                uint64_t cur = 0;
-                for (uint64_t q = 0; q < n; q++) { if (blen[q]) memcpy(dst->bytes + cur, arena.p + boff[q], (size_t)blen[q]); cur += blen[q]; dst->ends[q] = cur; }
-                free(arena.p);
-            }
-            free(boff); free(blen);
-        } else free(arena.p);
-        if (labels) {                                                   /* owned names, as w5set_values over segments gives them */
-            dst->lbytes = lb.p ? lb.p : (uint8_t *)box_xmalloc(1); dst->lends = (uint64_t *)(le.p ? le.p : box_xmalloc(8)); dst->nlevels = (uint32_t)names.n;
-            dst->bytes = (uint8_t *)dst->lbytes; dst->ends = (uint64_t *)dst->lends;   /* held where w5v_free frees them */
-            w5map_free(&names);
-        }
-        if (!has_null) { free(dst->valid); dst->valid = NULL; }
-    }
-    free(ord);
-    return 0;
+    if (!s || !cols || !outs || (!row_ids && n)) return box_fail(err, errlen, "invalid argument");
+    return picked_rows(s, cols, nc, row_ids, n, 0, outs, err, errlen);
 }
 
 /* ---- Phase 3: Compound predicate pushdown (w5set_filter), sparse delete, key upsert */
@@ -30452,6 +34094,19 @@ static inline int w5e_ends(uint32_t d, char lo[48], uint64_t *ll, char hi[48], u
 static inline int w5e_nulls(W5Many *s, uint32_t col, int want_null, uint64_t **out, uint64_t *on, char *err, size_t errlen) {
     uint32_t g = s->col_group[col], lc = s->col_local[col];
     uint64_t *res = NULL, rn = 0, cap = 0;
+    if (s->ov) {
+        W5Val v;
+        if (w5set_values(s, col, 0, s->rows, &v, err, errlen)) return -1;
+        res = (uint64_t *)box_xmalloc(s->rows * 8 + 8);
+        for (uint64_t r = 0; r < s->rows; r++) {
+            int null = v.valid && !v.valid[r];
+            if (!null && v.kind == W5V_DATETIME) { int64_t t; memcpy(&t, v.data + 8 * r, 8); null = t == INT64_MIN; }
+            if (null == want_null) res[rn++] = r;
+        }
+        w5v_free(&v);
+        *out = res; *on = rn;
+        return 0;
+    }
     for (uint32_t k = 0; k < s->gn[g]; k++) {
         W5R *rk = s->gf[g][k];
         uint64_t first = s->gfirst[g][k], rows = w5r_rows(rk), nulls = rk->c[rk->named[lc]].nulls;
@@ -30589,96 +34244,6 @@ int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all,
     return 0;
 }
 
-static inline void w5e_val_to_in(const W5Val *v, const uint8_t *nm, uint32_t nl, W5In *o) {
-    memset(o, 0, sizeof *o);
-    o->name = nm;
-    o->name_len = nl;
-    o->rows = v->rows;
-    o->valid = v->valid;
-    if (v->kind == W5V_BYTES) {
-        o->kind = v->json ? W5I_DOCS : W5I_TEXT;
-        o->bytes = v->bytes;
-        o->ends = v->ends;
-    } else if (v->kind == W5V_DATETIME) {
-        o->kind = W5I_DATETIME;
-        o->unit = v->unit;
-        o->values = v->data;
-    } else if (v->kind == W5V_DECIMAL) {
-        o->kind = W5I_DECIMAL;
-        o->places = v->places;
-        o->values = v->data;
-    } else if (v->kind == W5V_CHAR) {
-        o->kind = W5I_CHAR;
-        o->codes = (const uint32_t *)v->data;
-    } else if (v->kind == W5V_LABELS) {
-        o->kind = W5I_LABELS;
-        o->codes = (const uint32_t *)v->data;
-        o->lbytes = v->lbytes;
-        o->lends = v->lends;
-        o->nlevels = v->nlevels;
-    } else {
-        o->kind = W5I_NUMBERS;
-        o->nk = v->k;
-        o->nw = v->w;
-        o->values = v->data;
-    }
-}
-
-int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen) {
-    if (!path || (!row_ids && n)) {
-        if (err && errlen) snprintf(err, errlen, "invalid argument");
-        return -1;
-    }
-    if (n == 0) return 0;
-    W5Many *s = w5set_open(path, 2, err, errlen);
-    if (!s) return -1;
-    uint64_t *del = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
-    if (!del) { w5set_close(s); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-    memcpy(del, row_ids, (size_t)n * sizeof(uint64_t));
-    qsort(del, (size_t)n, sizeof(uint64_t), w5e_cmp_u64);
-    uint64_t *keep = (uint64_t *)malloc((size_t)(s->rows + 1) * sizeof(uint64_t));
-    uint64_t kn = 0, di = 0;
-    for (uint64_t r = 0; r < s->rows; r++) {
-        while (di < n && del[di] < r) di++;
-        if (di < n && del[di] == r) continue;
-        keep[kn++] = r;
-    }
-    free(del);
-    uint32_t nc = s->ncols;
-    uint32_t *cols = (uint32_t *)calloc(nc ? nc : 1, sizeof(uint32_t));
-    W5Val *vals = (W5Val *)calloc(nc, sizeof(W5Val));
-    W5In *ins = (W5In *)calloc(nc, sizeof(W5In));
-    if (!cols || !vals || !ins) { free(keep); free(cols); free(vals); free(ins); w5set_close(s); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-    for (uint32_t c = 0; c < nc; c++) cols[c] = c;
-    int rc = w5set_take(s, cols, nc, keep, kn, vals, err, errlen);
-    if (rc == 0) {
-        for (uint32_t c = 0; c < nc; c++) {
-            uint32_t nl = 0;
-            const uint8_t *nm = w5set_col_name(s, c, &nl);
-            w5e_val_to_in(&vals[c], nm, nl, &ins[c]);
-        }
-        W5Write w;
-        if (opts) w = *opts; else w5_write_defaults(&w);
-        /* Close reader before atomic replace (Windows sharing compatibility) */
-        uint8_t **names = (uint8_t **)calloc(nc, sizeof(uint8_t *));
-        for (uint32_t c = 0; c < nc; c++) {
-            names[c] = (uint8_t *)malloc(ins[c].name_len + 1);
-            memcpy(names[c], ins[c].name, ins[c].name_len);
-            names[c][ins[c].name_len] = 0;
-            ins[c].name = names[c];
-        }
-        w5set_close(s);
-        s = NULL;
-        rc = w5_write(path, ins, nc, &w, err, errlen);
-        for (uint32_t c = 0; c < nc; c++) free(names[c]);
-        free(names);
-    }
-    for (uint32_t c = 0; c < nc; c++) w5v_free(&vals[c]);
-    free(vals); free(ins); free(cols); free(keep);
-    if (s) w5set_close(s);
-    return rc;
-}
-
 /* ---- upsert keys: one form for equal values, whatever the width or scale they were given in */
 static inline void ups_int(uint8_t *kb, int neg, uint64_t v) { kb[0] = neg ? 'm' : 'p'; memcpy(kb + 1, &v, 8); }   /* i and u of the same value agree */
 static inline void ups_dec(uint8_t *kb, int64_t v, int places) {
@@ -30754,6 +34319,66 @@ static inline int ups_key_in(const W5In *c, uint64_t r, const W5Val *like, uint8
     }
 }
 
+#define KEY_BATCH (1u << 20)                                         /* rows of a key column looked at together */
+static int keys_like(W5Many *s, uint32_t col, W5Val *v, char *err, size_t errlen) { return w5set_values(s, col, 0, s->rows ? 1 : 0, v, err, errlen); }
+/* puts the keys of these rows into the map; which[r]: the entry of row r, -1 for a null. NULL: not needed */
+static int keys_add(W5Many *s, uint32_t col, const W5In *in, W5Map *keys, int64_t *which, char *err, size_t errlen) {
+    W5Val like;
+    if (keys_like(s, col, &like, err, errlen)) return -1;
+    int rc = 0;
+    for (uint64_t r = 0; r < in->rows && !rc; r++) {
+        uint8_t kb[24]; const uint8_t *p; uint64_t n;
+        int got = ups_key_in(in, r, &like, kb, &p, &n);
+        if (got < 0) rc = edit_fail(err, errlen, "key column '%.*s': this type cannot be a key", (int)in->name_len, in->name);
+        int64_t e = got > 0 ? (int64_t)w5map_put(keys, p, n, NULL) : -1;
+        if (which) which[r] = e;
+    }
+    w5v_free(&like);
+    return rc;
+}
+/* the rows whose key is in the map, in order; which: the entry of each as u32. Reads the column in batches */
+static int keys_hit(W5Many *s, uint32_t col, const W5Map *keys, box_Buf *rows, box_Buf *which, char *err, size_t errlen) {
+    for (uint64_t at = 0; at < s->rows && keys->n; at += KEY_BATCH) {
+        W5Val v;
+        uint64_t n = s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH;
+        if (w5set_values(s, col, at, n, &v, err, errlen)) return -1;
+        for (uint64_t r = 0; r < n; r++) {
+            uint8_t kb[24]; const uint8_t *p; uint64_t len;
+            int64_t e = ups_key_val(&v, r, kb, &p, &len) == 1 ? w5map_get(keys, p, len) : -1;
+            if (e < 0) continue;
+            uint64_t row = at + r; uint32_t x = (uint32_t)e;
+            box_put(rows, &row, 8);
+            if (which) box_put(which, &x, 4);
+        }
+        w5v_free(&v);
+    }
+    return 0;
+}
+int w5set_find_many(W5Many *s, uint32_t col, const W5In *keys, uint64_t **rows, uint64_t *ends, char *err, size_t errlen) {
+    if (!s || !keys || !rows || (!ends && keys->rows)) return edit_fail(err, errlen, "invalid argument");
+    *rows = NULL;
+    if (col >= s->ncols) return edit_fail(err, errlen, "column index %u out of range", col);
+    uint64_t n = keys->rows, all = 0;
+    box_Buf hit = {0}, ent = {0};
+    W5Map m; w5map_init(&m);
+    int64_t *which = (int64_t *)edit_xmalloc(n * 8 + 8);
+    int rc = keys_add(s, col, keys, &m, which, err, errlen) || keys_hit(s, col, &m, &hit, &ent, err, errlen) ? -1 : 0;
+    if (!rc) {
+        uint64_t nh = hit.n / 8, *at = (uint64_t *)edit_xcalloc((m.n + 1) * 8ull), *by = (uint64_t *)edit_xmalloc(nh * 8 + 8);
+        const uint64_t *hr = (const uint64_t *)(const void *)hit.p; const uint32_t *he = (const uint32_t *)(const void *)ent.p;
+        for (uint64_t q = 0; q < nh; q++) at[he[q] + 1]++;            /* rows by entry, then by key as given: a key given twice gets its rows twice */
+        for (uint64_t e = 0; e < m.n; e++) at[e + 1] += at[e];
+        for (uint64_t r = 0; r < n; r++) { if (which[r] >= 0) all += at[which[r] + 1] - at[which[r]]; ends[r] = all; }
+        uint64_t *out = (uint64_t *)edit_xmalloc(all * 8 + 8), *next = (uint64_t *)edit_xmalloc(m.n * 8ull + 8);
+        if (m.n) memcpy(next, at, m.n * 8ull);
+        for (uint64_t q = 0; q < nh; q++) by[next[he[q]]++] = hr[q];
+        for (uint64_t r = 0; r < n; r++) if (which[r] >= 0) { uint64_t k = at[which[r] + 1] - at[which[r]]; memcpy(out + (ends[r] - k), by + at[which[r]], k * 8); }
+        free(at); free(by); free(next);
+        *rows = out;
+    }
+    w5map_free(&m); free(hit.p); free(ent.p); free(which);
+    return rc;
+}
 int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen) {
     if (!path || !key_col || !in || ncols == 0) {
         if (err && errlen) snprintf(err, errlen, "invalid argument");
@@ -30765,303 +34390,1307 @@ int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t nc
         if (opts) w = *opts; else w5_write_defaults(&w);
         return w5_write(path, in, ncols, &w, err, errlen);
     }
-    W5Many *s = w5set_open(path, 2, err, errlen);
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
     if (!s) return -1;
-    if (w5_schema_compatible(s, in, ncols, err, errlen) != 0) { w5set_close(s); return -1; }
+    if (w5_schema_compatible(s, in, ncols, err, errlen) != 0) { w5set_close(s); w5box_unlock(&l); return -1; }
     int64_t kidx = w5set_find_name(s, (const uint8_t *)key_col, (uint32_t)strlen(key_col));
     if (kidx < 0) {
-        w5set_close(s);
+        w5set_close(s); w5box_unlock(&l);
         if (err && errlen) snprintf(err, errlen, "key column '%s' not found", key_col);
         return -1;
     }
     uint64_t in_rows = in[0].rows;
-    uint64_t old_rows = s->rows;
-    uint8_t *drop_old = (uint8_t *)calloc((size_t)(old_rows ? old_rows : 1), 1);
-    W5Val old_keys;
-    memset(&old_keys, 0, sizeof old_keys);
-    if (w5set_values(s, (uint32_t)kidx, 0, old_rows, &old_keys, err, errlen) != 0) {
-        free(drop_old); w5set_close(s); return -1;
-    }
-    const W5In *ink = &in[kidx];
-    /* every old row whose key is one of the new keys goes; a null key matches nothing */
     W5Map keys; w5map_init(&keys);
-    int bad_key = 0;
-    for (uint64_t ir = 0; ir < in_rows && !bad_key; ir++) {
-        uint8_t kb[24]; const uint8_t *kp; uint64_t kl;
-        int got = ups_key_in(ink, ir, &old_keys, kb, &kp, &kl);
-        if (got < 0) bad_key = 1;
-        else if (got) (void)w5map_put(&keys, kp, kl, NULL);
-    }
-    if (bad_key) {
-        w5map_free(&keys); w5v_free(&old_keys); free(drop_old); w5set_close(s);
-        if (err && errlen) snprintf(err, errlen, "key column '%s': this type cannot be a key", key_col);
+    box_Buf gone = {0};                                              /* every old row whose key is one of the new keys goes; a null key matches nothing */
+    if (keys_add(s, (uint32_t)kidx, &in[kidx], &keys, NULL, err, errlen) || keys_hit(s, (uint32_t)kidx, &keys, &gone, NULL, err, errlen)) {
+        w5map_free(&keys); free(gone.p); w5set_close(s); w5box_unlock(&l);
         return -1;
     }
-    for (uint64_t r = 0; r < old_rows && keys.n; r++) {
-        uint8_t kb[24]; const uint8_t *kp; uint64_t kl;
-        if (ups_key_val(&old_keys, r, kb, &kp, &kl) == 1 && w5map_get(&keys, kp, kl) >= 0) drop_old[r] = 1;
-    }
     w5map_free(&keys);
-    w5v_free(&old_keys);
-    uint64_t *keep = (uint64_t *)malloc((size_t)(old_rows + 1) * sizeof(uint64_t));
-    uint64_t kn = 0;
-    for (uint64_t r = 0; r < old_rows; r++) if (!drop_old[r]) keep[kn++] = r;
-    free(drop_old);
-    w5set_close(s);
-    if (kn < old_rows) {
-        uint64_t *del = (uint64_t *)malloc((size_t)(old_rows - kn) * sizeof(uint64_t));
-        uint64_t dn = 0, ki = 0;
-        for (uint64_t r = 0; r < old_rows; r++) {
-            if (ki < kn && keep[ki] == r) ki++;
-            else del[dn++] = r;
-        }
-        int drc = w5_delete_rows(path, del, dn, opts, err, errlen);
-        free(del);
-        if (drc != 0) { free(keep); return -1; }
-    }
-    free(keep);
-    if (in_rows == 0) return 0;
+    uint64_t *del = (uint64_t *)(void *)gone.p, dn = gone.n / 8;
     W5Write w;
     if (opts) w = *opts; else w5_write_defaults(&w);
-    uint64_t gen = 0;
-    return w5_append(path, in, ncols, &w, &gen, err, errlen);
+    /* the rows that go and the rows that come are one change: both, or neither */
+    Change c = {.what = "upsert", .del = del, .ndel = dn, .rows = in, .nrows_cols = ncols};
+    int rc = in_rows ? 0 : 1;
+    int64_t bad = rc ? -1 : w5set_dt_mismatch(s, in, ncols);
+    if (bad >= 0) { if (err && errlen) snprintf(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)in[bad].name_len, (const char *)in[bad].name); rc = -1; }
+    if (!rc) rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen);
+    free(del);
+    w5set_close(s); w5box_unlock(&l);
+    return rc < 0 ? -1 : 0;
+}
+
+static int cmp_pair(const void *a, const void *b);
+/* the ops from .. to that give this column new values, as bits in uses */
+static int op_uses(const W5Op *ops, uint32_t nops, const W5In *c, uint8_t *uses) {
+    int any = 0;
+    for (uint32_t k = 0; k < nops; k++) { uses[k] = ops[k].op == W5OP_UPDATE && is_named(ops[k].in, ops[k].ncols, c->name, c->name_len) >= 0; any |= uses[k]; }
+    return any;
+}
+int w5_apply(const char *path, const W5Op *ops, uint32_t nops, const W5Write *opts, char *err, size_t errlen) {
+    if (!path || (!ops && nops)) return edit_fail(err, errlen, "invalid argument");
+    if (!nops) return 0;
+    W5Write w;
+    if (opts) w = *opts; else w5_write_defaults(&w);
+    W5Lock l;
+    W5Many *s = begin(path, &l, err, errlen);
+    if (!s) return -1;
+    int rc = -1;
+    W5Keep keep = {0};
+    W5Map keys; w5map_init(&keys);
+    box_Buf del = {0};
+    const char *key = NULL; int64_t kc = -1;
+    uint64_t nnew = 0, nset = 0;
+    uint32_t np = 0, nparts = 0, nsets = 0;
+    edit_Piece *p = (edit_Piece *)edit_xmalloc((nops + 1) * sizeof *p);
+    uint32_t *from = (uint32_t *)edit_xmalloc((nops + 1) * 4ull);
+    uint8_t *uses = (uint8_t *)edit_xmalloc(nops + 1ull), *other = (uint8_t *)edit_xmalloc(nops + 1ull);
+    for (uint32_t k = 0; k < nops; k++) {
+        const W5Op *o = &ops[k];
+        if (o->op == W5OP_UPDATE || o->op == W5OP_DELETE) {
+            if (o->nrows && !o->rows) { edit_fail(err, errlen, "operation %u: no row numbers", k); goto out; }
+            for (uint64_t q = 0; q < o->nrows; q++) if (o->rows[q] >= s->rows) { edit_fail(err, errlen, "operation %u: row %llu is out of range", k, (unsigned long long)o->rows[q]); goto out; }
+        }
+        if (o->op == W5OP_DELETE) { box_put(&del, o->rows, o->nrows * 8); continue; }
+        if (!o->in || !o->ncols) { edit_fail(err, errlen, "operation %u: no columns", k); goto out; }
+        uint64_t rows = o->op == W5OP_UPDATE ? o->nrows : o->in[0].rows;
+        for (uint32_t c = 0; c < o->ncols; c++) {
+            if (o->in[c].rows != rows) { edit_fail(err, errlen, "operation %u: all columns must have the same number of rows", k); goto out; }
+            if (o->op == W5OP_UPDATE && w5set_find_name(s, o->in[c].name, o->in[c].name_len) < 0) { edit_fail(err, errlen, "no column '%.*s'", (int)o->in[c].name_len, o->in[c].name); goto out; }
+        }
+        if (own_name(o->in, o->ncols, err, errlen)) goto out;
+        int64_t bad = o->op == W5OP_UPDATE ? sorted_by(s, o->in, o->ncols) : -1;
+        if (bad >= 0) { edit_fail(err, errlen, "the rows are sorted by '%.*s'; write the file again to change that column", (int)o->in[bad].name_len, o->in[bad].name); goto out; }
+        if (o->op == W5OP_UPDATE) { nset += o->ncols; if ((bad = w5set_dt_mismatch(s, o->in, o->ncols)) >= 0) { edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)o->in[bad].name_len, o->in[bad].name); goto out; } continue; }
+        if (o->op != W5OP_APPEND && o->op != W5OP_UPSERT) { edit_fail(err, errlen, "operation %u: unknown kind %d", k, o->op); goto out; }
+        if (w5_schema_compatible(s, o->in, o->ncols, err, errlen)) goto out;
+        if (o->op == W5OP_UPSERT) {
+            if (!o->key || (key && strcmp(key, o->key))) { edit_fail(err, errlen, key ? "all upserts of one call need the same key column" : "an upsert needs a key column"); goto out; }
+            key = o->key;
+            if ((kc = w5set_find_name(s, (const uint8_t *)key, (uint32_t)strlen(key))) < 0) { edit_fail(err, errlen, "key column '%s' not found", key); goto out; }
+        }
+        if (rows) { from[np] = k; p[np++] = (edit_Piece){o->in, 0, rows}; nnew += rows; }
+    }
+    /* new rows, the last operation first: a row gives way to a later upsert with its key */
+    W5In *add = (W5In *)kalloc(&keep, (s->ncols + 1) * sizeof *add);
+    if (np) {
+        uint64_t *pick = (uint64_t *)kalloc(&keep, nnew * 8 + 8), at = nnew, base = nnew;
+        W5Val like;
+        if (kc >= 0 && keys_like(s, (uint32_t)kc, &like, err, errlen)) goto out;
+        int bad = 0;
+        for (uint32_t k = np; k-- > 0 && kc >= 0;) {
+            const W5Op *o = &ops[from[k]];
+            base -= p[k].b;
+            for (uint64_t r = p[k].b; r-- > 0 && !bad;) {
+                uint8_t kb[24]; const uint8_t *kp; uint64_t kl; int added = 1;
+                int got = ups_key_in(&o->in[kc], r, &like, kb, &kp, &kl);
+                if (got < 0) bad = edit_fail(err, errlen, "key column '%s': this type cannot be a key", key);
+                else if (got && o->op == W5OP_UPSERT) (void)w5map_put(&keys, kp, kl, &added);
+                else if (got) added = w5map_get(&keys, kp, kl) < 0;
+                if (added) pick[--at] = base + r;
+            }
+        }
+        if (kc >= 0) w5v_free(&like);
+        if (bad || (kc >= 0 && keys_hit(s, (uint32_t)kc, &keys, &del, NULL, err, errlen))) goto out;
+        for (uint32_t c = 0; c < s->ncols; c++) {
+            for (uint32_t k = 0; k < np; k++) p[k].c = &ops[from[k]].in[c];
+            if (np == 1) add[c] = *p[0].c; else if (join_in(p, np, &add[c], &keep, err, errlen)) goto out;
+            if (kc >= 0 && at) { W5In all = add[c]; if (in_pick(&all, pick + at, nnew - at, &add[c], &keep, err, errlen)) goto out; }
+        }
+        int64_t dt = w5set_dt_mismatch(s, add, s->ncols);
+        if (dt >= 0) { edit_fail(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)add[dt].name_len, add[dt].name); goto out; }
+    }
+    uint64_t *d = (uint64_t *)(void *)del.p, nd = 0;
+    if (del.n > 8) qsort(d, del.n / 8, 8, cmp_u64s);
+    for (uint64_t q = 0; q < del.n / 8; q++) if (!q || d[q] != d[nd - 1]) d[nd++] = d[q];
+    if (nd == s->rows && !np) { edit_fail(err, errlen, "a file keeps at least one row: delete the file instead"); goto out; }
+    /* new values, column by column: of a cell given more than once the last one, and none for rows that go. Columns given by the same operations are one part */
+    SetPart *parts = (SetPart *)kalloc(&keep, (nset + 1) * sizeof *parts);
+    W5In *sets = (W5In *)kalloc(&keep, (nset + 1) * sizeof *sets);
+    for (uint32_t k = 0; k < nops; k++) for (uint32_t c = 0; ops[k].op == W5OP_UPDATE && c < ops[k].ncols; c++) {
+        const W5In *me = &ops[k].in[c];
+        if (is_named(sets, nsets, me->name, me->name_len) >= 0) continue;
+        (void)op_uses(ops, nops, me, uses);
+        uint64_t m = 0, n = 0;
+        for (uint32_t z = k; z < nops; z++) if (uses[z]) m += ops[z].nrows;
+        uint64_t *pair = (uint64_t *)edit_xmalloc(m * 16 + 16), *pos = (uint64_t *)kalloc(&keep, m * 8 + 8), *pick = (uint64_t *)kalloc(&keep, m * 8 + 8), at = 0, x = 0;
+        for (uint32_t z = k; z < nops; z++) if (uses[z]) for (uint64_t q = 0; q < ops[z].nrows; q++, at++) { pair[2 * at] = ops[z].rows[q]; pair[2 * at + 1] = at; }
+        qsort(pair, m, 16, cmp_pair);
+        for (uint64_t q = 0; q < m; q++) {
+            uint64_t row = pair[2 * q];
+            if (q + 1 < m && pair[2 * q + 2] == row) continue;
+            while (x < nd && d[x] < row) x++;
+            if (x < nd && d[x] == row) continue;
+            pos[n] = row; pick[n++] = pair[2 * q + 1];
+        }
+        free(pair);
+        uint32_t first = nsets;
+        for (uint32_t c2 = c; c2 < ops[k].ncols; c2++) {
+            const W5In *you = &ops[k].in[c2];
+            if (is_named(sets, nsets, you->name, you->name_len) >= 0) continue;
+            (void)op_uses(ops, nops, you, other);
+            if (memcmp(uses, other, nops)) continue;
+            uint32_t j = 0;
+            for (uint32_t z = k; z < nops; z++) if (uses[z] && ops[z].nrows) p[j++] = (edit_Piece){&ops[z].in[is_named(ops[z].in, ops[z].ncols, you->name, you->name_len)], 0, ops[z].nrows};
+            W5In all = *you;
+            if (j && join_in(p, j, &all, &keep, err, errlen)) goto out;
+            if (in_pick(&all, pick, n, &sets[nsets], &keep, err, errlen)) goto out;
+            nsets++;
+        }
+        if (n) parts[nparts++] = (SetPart){pos, n, sets + first, nsets - first};
+    }
+    if (!nparts && !nd && !np) { rc = 0; goto out; }
+    Change c = {.what = "apply", .set = parts, .nset = nparts, .del = nd ? d : NULL, .ndel = nd, .rows = np ? add : NULL, .nrows_cols = np ? s->ncols : 0};
+    rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen) ? -1 : 0;
+out:
+    w5map_free(&keys); free(del.p); free(p); free(from); free(uses); free(other);
+    w5b_keep_free(&keep);
+    w5set_close(s);
+    w5box_unlock(&l);
+    return rc;
+}
+
+/* ---- reading in batches (W5Scan), one large value in pieces (W5Blob), writing in batches (W5StreamWriter), rows picked one by one (w5set_take) */
+
+static uint64_t val_bytes(const W5Val *v) {
+    if (v->kind == W5V_CLIPS) return val_bytes(v->video) + val_bytes(v->audio);
+    if (v->kind == W5V_BYTES) return (v->rows ? v->ends[v->rows - 1] : 0) + 8 * v->rows;
+    if (v->kind != W5V_ARRAY) return v->rows * (uint64_t)(v->kind == W5V_LABELS ? 4 : old_width(v));
+    uint64_t *x = varr_starts(v), n = x[v->rows];
+    free(x);
+    return n * (uint64_t)v->w;
+}
+void w5scan_close(W5Scan *sc) {
+    if (!sc) return;
+    if (!--sc->s->scans) while (sc->s->ntwin) w5set_close(sc->s->twin[--sc->s->ntwin]);
+    free(sc->cols); free(sc->ids); free(sc->sum); free(sc->seen); free(sc->seen_rows);
+    free(sc);
+}
+W5Scan *w5scan_open_opt(W5Many *s, const W5ScanOpt *o, char *err, size_t errlen) {
+    if (!s || !o) { edit_fail(err, errlen, "null table handle"); return NULL; }
+    uint32_t nc = o->nc && o->cols ? o->nc : s->ncols;
+    if (o->start > s->rows || o->count > s->rows - o->start) { edit_fail(err, errlen, "rows out of range"); return NULL; }
+    W5Scan *sc = (W5Scan *)edit_xcalloc(sizeof *sc);
+    sc->cols = (uint32_t *)edit_xcalloc((nc + 1) * 4ull);
+    sc->seen = (uint64_t *)edit_xcalloc((nc + 1) * 8ull); sc->seen_rows = (uint64_t *)edit_xcalloc((nc + 1) * 8ull);
+    sc->s = s; sc->nc = nc; sc->threads = o->threads; s->scans++;
+    sc->batch_rows = o->batch_rows ? o->batch_rows : 65536; sc->batch_bytes = o->batch_bytes;
+    for (uint32_t i = 0; i < nc; i++) {
+        sc->cols[i] = o->nc && o->cols ? o->cols[i] : i;
+        if (sc->cols[i] >= s->ncols) { edit_fail(err, errlen, "column index %u out of range", sc->cols[i]); w5scan_close(sc); return NULL; }
+    }
+    sc->pos = o->start; sc->end = o->count ? o->start + o->count : s->rows;
+    if (o->npreds) {
+        uint64_t n = 0, m = 0;
+        if (w5set_filter(s, o->preds, o->npreds, !o->match_any, &sc->ids, &n, err, errlen)) { w5scan_close(sc); return NULL; }
+        if (!sc->ids) sc->ids = (uint64_t *)edit_xcalloc(8);
+        for (uint64_t k = 0; k < n; k++) if (sc->ids[k] >= sc->pos && sc->ids[k] < sc->end) sc->ids[m++] = sc->ids[k];
+        sc->pos = 0; sc->end = m;
+    }
+    sc->first = sc->pos;
+    return sc;
+}
+W5Scan *w5scan_open(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t batch_rows, int threads, char *err, size_t errlen) {
+    W5ScanOpt o = {.cols = cols, .nc = nc, .batch_rows = batch_rows, .threads = threads};
+    return w5scan_open_opt(s, &o, err, errlen);
+}
+/* adds the bytes of column k in rows pos .. pos + n: from the ends of texts and files, else what a row took so far */
+static int scan_sizes(W5Scan *sc, uint32_t k, uint64_t n, uint64_t *add, char *err, size_t errlen) {
+    W5Many *s = sc->s;
+    uint32_t col = sc->cols[k], d = w5set_col_dtype(s, col);
+    if (!sc->seen_rows[k]) {
+        W5Val v;
+        if (w5set_values(s, col, sc->ids ? sc->ids[sc->pos] : sc->pos, 1, &v, err, errlen)) return -1;
+        sc->seen[k] = val_bytes(&v); sc->seen_rows[k] = 1;
+        w5v_free(&v);
+    }
+    uint64_t mean = (sc->seen[k] + sc->seen_rows[k] - 1) / sc->seen_rows[k];
+    if (d != 0x90 && (d < 0xE1 || d > 0xEB || d == 0xE8 || d == 0xE9)) { for (uint64_t r = 0; r < n; r++) add[r] += mean; return 0; }
+    OvPieces q = {0};
+    int rc = 0;
+    uint64_t ng = 1, to = 0;
+    W5Range whole = {sc->pos, n}, *g = sc->ids ? ranges_of(sc->ids + sc->pos, n, &ng) : &whole;
+    for (uint64_t k = 0; k < ng && !rc; k++) { rc = ov_pieces(s, col, g[k].start, g[k].count, to, &q, err, errlen); to += g[k].count; }
+    if (sc->ids) free(g);
+    for (uint64_t p = 0; p < q.n && !rc; p++) {
+        OvPiece x = q.p[p];
+        while (x.n && !rc) {
+            W5R *r = NULL; uint32_t lc = x.lc; uint64_t at = x.at, m = x.n;
+            if (x.seg == OV_BASE) {
+                uint32_t g = s->col_group[col], f = w5set_seg(s->gfirst[g], s->gn[g], at);
+                r = s->gf[g][f]; lc = s->col_local[col]; at -= s->gfirst[g][f];
+                if (m > w5r_rows(r) - at) m = w5r_rows(r) - at;
+            } else if (x.seg != OV_DIFF) r = s->ov->xr[x.seg];
+            uint32_t i = r ? r->named[lc] : 0;
+            uint64_t *b = NULL, *l = NULL;
+            if (r && !r->c[i].elem && rd_kid(r, i, W5R_ENDS) >= 0 && rd_kid(r, i, W5R_UNITS) >= 0) rc = spans(r, i, at, m, &b, &l, err, errlen);
+            if (!rc) for (uint64_t j = 0; j < m; j++) add[x.to + j] += l ? l[j] + 8 : mean;
+            free(b); free(l);
+            x.n -= m; x.at += m; x.to += m;
+        }
+    }
+    free(q.p);
+    return rc;
+}
+/* the rows of the next batch: 1, 0 at the end, -1 */
+static int scan_cut(W5Scan *sc, uint64_t *rows, char *err, size_t errlen) {
+    *rows = 0;
+    if (sc->pos >= sc->end) return 0;
+    uint64_t n = sc->end - sc->pos;
+    if (n > sc->batch_rows) n = sc->batch_rows;
+    while (sc->batch_bytes) {
+        int fresh = !sc->sum || sc->pos < sc->wstart || sc->pos >= sc->wend;
+        if (fresh) {
+            uint64_t *a = (uint64_t *)edit_xcalloc((n + 1) * 8);
+            for (uint32_t k = 0; k < sc->nc; k++) if (scan_sizes(sc, k, n, a, err, errlen)) { free(a); return -1; }
+            uint64_t t = 0;
+            for (uint64_t r = 0; r < n; r++) a[r] = t += a[r];
+            free(sc->sum); sc->sum = a; sc->wstart = sc->pos; sc->wend = sc->pos + n;
+        }
+        uint64_t off = sc->pos - sc->wstart, before = off ? sc->sum[off - 1] : 0, most = sc->wend - sc->pos, m = 0;
+        while (m < most && m < n && sc->sum[off + m] - before <= sc->batch_bytes) m++;
+        if (!fresh && m == most && m < n) { sc->wend = sc->wstart; continue; }      /* the window ended, not the batch: a new window from here */
+        n = m ? m : 1;
+        break;
+    }
+    *rows = n;
+    return 1;
+}
+static void scan_done(W5Scan *sc, uint64_t rows) { sc->first = sc->pos; sc->got = rows; sc->pos += rows; }
+int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen) {
+    if (!sc || !outs || !got_rows) return edit_fail(err, errlen, "invalid argument");
+    uint64_t n;
+    *got_rows = 0;
+    int more = scan_cut(sc, &n, err, errlen);
+    if (more <= 0) return more;
+    memset(outs, 0, sc->nc * sizeof *outs);
+    if (sc->ids ? picked_rows(sc->s, sc->cols, sc->nc, sc->ids + sc->pos, n, sc->threads, outs, err, errlen)
+                : w5set_read_columns(sc->s, sc->cols, sc->nc, sc->pos, n, sc->threads, outs, err, errlen)) return -1;
+    for (uint32_t k = 0; k < sc->nc && sc->batch_bytes; k++) { sc->seen[k] += val_bytes(&outs[k]); sc->seen_rows[k] += n; }
+    scan_done(sc, n);
+    *got_rows = n;
+    return 1;
+}
+uint64_t w5scan_rows(const W5Scan *sc, uint64_t *out) {
+    for (uint64_t k = 0; out && k < sc->got; k++) out[k] = sc->ids ? sc->ids[sc->first + k] : sc->first + k;
+    return sc->got;
+}
+void w5scan_seek(W5Scan *sc, uint64_t row) {
+    if (sc->ids) { uint64_t lo = 0, hi = sc->end; while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (sc->ids[mid] < row) lo = mid + 1; else hi = mid; } row = lo; }
+    sc->pos = row < sc->end ? row : sc->end;
+    sc->first = sc->pos; sc->got = 0;
+}
+
+/* ---- one value in pieces: of a text or file only the chunks that hold the piece are decoded */
+#define BLOB_AHEAD (1ull << 20)
+struct W5Blob {
+    W5R *r; uint32_t units; uint64_t from, size, at;
+    uint8_t *own;                               /* a value that is put together from several columns or is a JPEG in the smaller form: all of it */
+    uint8_t *buf; uint64_t bat, bn;
+};
+void w5blob_close(W5Blob *b) { if (b) { free(b->own); free(b->buf); free(b); } }
+static int blob_get(W5Blob *b, uint64_t at, uint64_t n, uint8_t *out, char *err, size_t errlen) {
+    uint64_t a = b->from + at;
+    return v5_read(b->r->f, b->units, &a, &n, 1, out, n, err, errlen);
+}
+int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *size, char *err, size_t errlen) {
+    W5R *r; uint32_t lc; uint64_t at;
+    if (!s || !out) return edit_fail(err, errlen, "invalid argument");
+    *out = NULL;
+    if (size) *size = 0;
+    if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -1;
+    uint32_t i = r->named[lc], d = r->c[i].dtype;
+    if (r->c[i].elem || !(d == 0x90 || d == 0xEA || d == 0xEB || d == 0xEC || (d >= 0xE1 && d <= 0xE6))) return edit_fail(err, errlen, "only texts, documents and files can be read in pieces");
+    int bad;
+    uint8_t *v = valid_of(r, i, at, 1, err, errlen, &bad);
+    if (bad) return -1;
+    int null = v && !v[0];
+    free(v);
+    if (null) return 1;
+    W5Blob *b = (W5Blob *)edit_xcalloc(sizeof *b);
+    b->r = r;
+    uint32_t c = i; uint64_t p = at;
+    int x = rd_kid(r, i, W5R_INDEX), whole = 0;
+    if (x >= 0) {                                                    /* values stored once: the number of this one */
+        int u = rd_kid(r, i, W5R_UNIQUE);
+        uint64_t *id = u < 0 ? NULL : numbers_of(r, (uint32_t)x, at, 1, err, errlen);
+        if (u < 0) edit_fail(err, errlen, "bad index column");
+        else if (id && *id >= r->c[u].rows) { edit_fail(err, errlen, "an index is out of range"); free(id); id = NULL; }
+        if (!id) { free(b); return -1; }
+        c = (uint32_t)u; p = *id;
+        free(id);
+    }
+    int un = rd_kid(r, c, W5R_UNITS);
+    if (rd_kid(r, i, W5R_SKELETON) >= 0 || rd_kid(r, c, W5R_ENDS) < 0 || un < 0 || rd_kid(r, (uint32_t)un, W5R_INDEX) >= 0) whole = 1;
+    else {
+        uint64_t *from, *len;
+        if (spans(r, c, p, 1, &from, &len, err, errlen)) { free(b); return -1; }
+        b->units = (uint32_t)un; b->from = *from; b->size = *len;
+        free(from); free(len);
+        uint8_t one = 0;
+        if (r->jpeg && r->jpeg[i] && b->size) { if (blob_get(b, 0, 1, &one, err, errlen)) { free(b); return -1; } whole = one == 'J'; }
+    }
+    if (whole) {
+        W5Val w;
+        if (w5r_values(r, lc, at, 1, &w, err, errlen)) { free(b); return -1; }
+        if (w.kind != W5V_BYTES) { w5v_free(&w); free(b); return edit_fail(err, errlen, "only texts, documents and files can be read in pieces"); }
+        b->own = w.bytes; w.bytes = NULL; b->size = w.ends[0];
+        w5v_free(&w);
+    }
+    if (size) *size = b->size;
+    *out = b;
+    return 0;
+}
+uint64_t w5blob_size(const W5Blob *b) { return b->size; }
+void w5blob_seek(W5Blob *b, uint64_t at) { b->at = at < b->size ? at : b->size; }
+int64_t w5blob_read(W5Blob *b, uint8_t *out, uint64_t cap, char *err, size_t errlen) {
+    uint64_t done = 0;
+    if (cap > (uint64_t)INT64_MAX) cap = INT64_MAX;
+    if (cap > b->size - b->at) cap = b->size - b->at;
+    while (done < cap) {
+        uint64_t n = cap - done;
+        if (b->own) memcpy(out + done, b->own + b->at, n);
+        else if (b->at >= b->bat && b->at < b->bat + b->bn) {
+            uint64_t have = b->bat + b->bn - b->at;
+            if (n > have) n = have;
+            memcpy(out + done, b->buf + (b->at - b->bat), n);
+        } else if (n >= BLOB_AHEAD) { if (blob_get(b, b->at, n, out + done, err, errlen)) return -1; }
+        else {
+            uint64_t m = b->size - b->at < BLOB_AHEAD ? b->size - b->at : BLOB_AHEAD;
+            if (!b->buf) b->buf = (uint8_t *)edit_xmalloc(m > BLOB_AHEAD ? m : BLOB_AHEAD);
+            b->bn = 0;
+            if (blob_get(b, b->at, m, b->buf, err, errlen)) return -1;
+            b->bat = b->at; b->bn = m;
+            continue;
+        }
+        done += n; b->at += n;
+    }
+    return (int64_t)done;
+}
+
+/* ---- writing in batches: rows are gathered until they make a segment of a good size */
+typedef struct { W5In h; int vary, vary2, has_valid; box_Buf text, valid, data, ends, shapes, data2, shapes2, names, lends; W5Map labels; } SwCol;   /* h: the settings; text: what h points to */
+struct W5StreamWriter {
+    char *path, *tmp, *key;                     /* tmp: a new table grows here and takes its name at the end */
+    W5Write opts; W5StreamOpt o;
+    SwCol *c; uint32_t nc; uint64_t rows;       /* waiting rows */
+    box_Buf ids;                                /* their numbers (update), all numbers (delete) */
+    uint64_t written; int started, failed, open;
+};
+static void sw_drop(W5StreamWriter *sw) {
+    for (uint32_t k = 0; k < sw->nc; k++) {
+        SwCol *c = &sw->c[k];
+        free(c->text.p); free(c->valid.p); free(c->data.p); free(c->ends.p); free(c->shapes.p); free(c->data2.p); free(c->shapes2.p); free(c->names.p); free(c->lends.p);
+        w5map_free(&c->labels);
+    }
+    free(sw->c); sw->c = NULL; sw->nc = 0; sw->rows = 0;
+}
+static void sw_empty(W5StreamWriter *sw) {
+    for (uint32_t k = 0; k < sw->nc; k++) {
+        SwCol *c = &sw->c[k];
+        c->valid.n = c->data.n = c->ends.n = c->shapes.n = c->data2.n = c->shapes2.n = c->names.n = c->lends.n = 0;
+        c->has_valid = 0; w5map_free(&c->labels); w5map_init(&c->labels);
+    }
+    sw->rows = 0;
+    if (sw->o.mode != W5SW_DELETE) sw->ids.n = 0;
+}
+W5StreamWriter *w5sw_open_opt(const char *path, const W5Write *opts, const W5StreamOpt *o, char *err, size_t errlen) {
+    if (!path || !*path) { edit_fail(err, errlen, "empty path"); return NULL; }
+    W5StreamOpt so = {0};
+    if (o) so = *o;
+    if (so.mode < W5SW_NEW || so.mode > W5SW_DELETE) { edit_fail(err, errlen, "unknown mode"); return NULL; }
+    if (so.mode == W5SW_UPSERT && (!so.key || !*so.key)) { edit_fail(err, errlen, "an upsert needs the name of the key column"); return NULL; }
+    V9Stat st;
+    int there = v9_stat(path, &st) == 0;
+    if (!there && (so.mode == W5SW_UPDATE || so.mode == W5SW_DELETE)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
+    if (!there && so.mode == W5SW_APPEND) so.mode = W5SW_NEW;
+    W5StreamWriter *sw = (W5StreamWriter *)edit_xcalloc(sizeof *sw);
+    if (!so.batch_rows) so.batch_rows = 1ull << 20;
+    if (!so.batch_bytes) so.batch_bytes = 64ull << 20;
+    if (opts) sw->opts = *opts; else w5_write_defaults(&sw->opts);
+    if (so.key) sw->key = v9_strdup(so.key);
+    sw->path = v9_strdup(path);
+    so.key = sw->key; sw->o = so;
+    if (so.mode == W5SW_NEW && !(sw->tmp = tmp_name(path, "stream"))) { edit_fail(err, errlen, "no random bytes"); w5sw_abort(sw); return NULL; }
+    return sw;
+}
+W5StreamWriter *w5sw_open(const char *path, const W5Write *opts, char *err, size_t errlen) { return w5sw_open_opt(path, opts, NULL, err, errlen); }
+static void sw_free(W5StreamWriter *sw) {
+    sw_drop(sw);
+    if (sw->tmp) {
+        char *l = (char *)edit_xmalloc(strlen(sw->tmp) + 8);
+        sprintf(l, "%s.lock", sw->tmp);
+        v9_unlink(l); free(l);
+        v9_unlink(sw->tmp);
+    }
+    free(sw->tmp); free(sw->path); free(sw->key); free(sw->ids.p); free(sw);
+}
+void w5sw_abort(W5StreamWriter *sw) { if (sw) sw_free(sw); }
+
+static int cmp_pair(const void *a, const void *b) {
+    const uint64_t *x = (const uint64_t *)a, *y = (const uint64_t *)b;
+    return x[0] != y[0] ? (x[0] < y[0] ? -1 : 1) : x[1] < y[1] ? -1 : x[1] > y[1];
+}
+/* writes rows out. Of rows with one number or one key only the last counts, as if every push had been a change of its own */
+static int sw_emit(W5StreamWriter *sw, const W5In *in, uint32_t nc, const uint64_t *ids, char *err, size_t errlen) {
+    uint64_t n = in[0].rows, m = 0;
+    int rc = 0;
+    if (sw->o.mode == W5SW_NEW) rc = sw->started ? w5_append(sw->tmp, in, nc, &sw->opts, NULL, err, errlen) : w5_write(sw->tmp, in, nc, &sw->opts, err, errlen);
+    else if (sw->o.mode == W5SW_APPEND) rc = w5_append(sw->path, in, nc, &sw->opts, NULL, err, errlen);
+    else {
+        uint64_t *pick = (uint64_t *)edit_xmalloc(n * 8 + 8), *rows = (uint64_t *)edit_xmalloc(n * 8 + 8);
+        if (sw->o.mode == W5SW_UPDATE) {
+            uint64_t *p = (uint64_t *)edit_xmalloc(n * 16 + 16);
+            for (uint64_t r = 0; r < n; r++) { p[2 * r] = ids[r]; p[2 * r + 1] = r; }
+            qsort(p, n, 16, cmp_pair);
+            for (uint64_t r = 0; r < n; r++) if (r + 1 == n || p[2 * r + 2] != p[2 * r]) { rows[m] = p[2 * r]; pick[m++] = p[2 * r + 1]; }
+            free(p);
+        } else {
+            uint32_t k = 0, kl = (uint32_t)strlen(sw->key);
+            while (k < nc && (in[k].name_len != kl || memcmp(in[k].name, sw->key, kl))) k++;
+            if (k == nc) rc = edit_fail(err, errlen, "key column '%s' not found", sw->key);
+            W5Map keys; w5map_init(&keys);
+            W5Val like; memset(&like, 0, sizeof like);
+            uint64_t at = n;
+            for (uint64_t r = n; r-- > 0 && !rc; ) {
+                uint8_t kb[24]; const uint8_t *kp; uint64_t len; int added = 1;
+                int got = ups_key_in(&in[k], r, &like, kb, &kp, &len);
+                if (got < 0) rc = edit_fail(err, errlen, "key column '%s': this type cannot be a key", sw->key);
+                else if (got) (void)w5map_put(&keys, kp, len, &added);
+                if (added && !rc) pick[--at] = r;
+            }
+            w5map_free(&keys);
+            m = n - at;
+            memmove(pick, pick + at, m * 8);
+        }
+        W5Keep keep = {0};
+        W5In *c = (W5In *)edit_xmalloc(nc * sizeof *c);
+        for (uint32_t k = 0; k < nc; k++) c[k] = in[k];
+        int moved = m != n;
+        for (uint64_t r = 0; r < m && !moved; r++) moved = pick[r] != r;
+        for (uint32_t k = 0; k < nc && moved && !rc; k++) rc = in_pick(&in[k], pick, m, &c[k], &keep, err, errlen);
+        if (!rc) rc = sw->o.mode == W5SW_UPDATE ? w5_update_rows(sw->path, rows, m, c, nc, &sw->opts, err, errlen) : w5_upsert(sw->path, sw->key, c, nc, &sw->opts, err, errlen);
+        w5b_keep_free(&keep);
+        free(c); free(pick); free(rows);
+    }
+    if (rc) { sw->failed = 1; return -1; }
+    sw->started = 1; sw->written += n;
+    return 0;
+}
+static uint64_t sw_bytes(const W5StreamWriter *sw) {
+    uint64_t t = 0;
+    for (uint32_t k = 0; k < sw->nc; k++) t += sw->c[k].data.n + sw->c[k].data2.n + sw->c[k].ends.n + sw->c[k].names.n;
+    return t;
+}
+static int sw_ready(W5StreamWriter *sw, char *err, size_t errlen) {
+    if (!sw) return edit_fail(err, errlen, "invalid argument");
+    if (sw->failed) return edit_fail(err, errlen, "an earlier step of this writer failed");
+    if (sw->open) return edit_fail(err, errlen, "a row is still open: w5sw_end first");
+    return 0;
+}
+static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
+    static const uint8_t none[8];
+    if (!sw->rows) return 0;
+#define OR(x) ((x).p ? (x).p : none)
+    W5In *in = (W5In *)edit_xcalloc(sw->nc * sizeof *in);
+    for (uint32_t k = 0; k < sw->nc; k++) {
+        SwCol *c = &sw->c[k]; W5In *i = &in[k];
+        *i = c->h; i->rows = sw->rows;
+        if (c->has_valid) i->valid = c->valid.p;
+        i->values = i->bytes = OR(c->data); i->codes = (const uint32_t *)(const void *)OR(c->data); i->ends = (const uint64_t *)(const void *)OR(c->ends);
+        i->arr.data = OR(c->data); i->audio.data = OR(c->data2);
+        if (c->vary) i->arr.shapes = (const uint32_t *)(const void *)OR(c->shapes);
+        if (c->vary2) i->audio.shapes = (const uint32_t *)(const void *)OR(c->shapes2);
+        if (i->kind == W5I_LABELS) { i->lbytes = OR(c->names); i->lends = (const uint64_t *)(const void *)OR(c->lends); i->nlevels = (uint32_t)(c->lends.n / 8); }
+    }
+#undef OR
+    int rc = sw_emit(sw, in, sw->nc, (const uint64_t *)(const void *)sw->ids.p, err, errlen);
+    free(in);
+    sw_empty(sw);
+    return rc;
+}
+int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen) { return sw_ready(sw, err, errlen) ? -1 : sw_out(sw, err, errlen); }
+
+static int same_bytes(const void *a, uint64_t an, const void *b, uint64_t bn) { return an == bn && (!an || !memcmp(a, b, an)); }
+static int same_arr(const W5Arr *a, const W5Arr *b, int vary) {
+    return a->code == b->code && a->ek == b->ek && a->ew == b->ew && a->ndim == b->ndim && vary == (b->shapes != NULL) && a->lossy == b->lossy && a->max_rmse == b->max_rmse
+        && a->has_similarity == b->has_similarity && a->similarity == b->similarity && (vary || same_bytes(a->shape, a->shape ? 4ull * a->ndim : 0, b->shape, b->shape ? 4ull * b->ndim : 0));
+}
+/* 0: another type, 1: other settings (a segment of its own), 2: the rows go together */
+static int sw_same(const SwCol *c, const W5In *b) {
+    const W5In *a = &c->h;
+    if (a->kind != b->kind || !same_bytes(a->name, a->name_len, b->name, b->name_len)) return 0;
+    if (a->kind == W5I_NUMBERS && (a->nk != b->nk || a->nw != b->nw)) return 0;
+    if ((a->kind == W5I_DATETIME && a->unit != b->unit) || (a->kind == W5I_DECIMAL && a->places != b->places) || (a->kind == W5I_LABELS && a->ordered != b->ordered)) return 0;
+    if (a->kind == W5I_LABELS && a->ordered && c->lends.n) {          /* their order means something: only the same list can go on */
+        if (c->lends.n != 8ull * b->nlevels || memcmp(c->lends.p, b->lends, c->lends.n) || !same_bytes(c->names.p, c->names.n, b->lbytes, b->nlevels ? b->lends[b->nlevels - 1] : 0)) return 1;
+    }
+    return a->yaml == b->yaml && a->mode == b->mode && a->lossless_yaml == b->lossless_yaml && a->has_fps == b->has_fps && a->has_rate == b->has_rate && a->fps == b->fps && a->sample_rate == b->sample_rate
+        && same_bytes(a->key, a->key_len, b->key, b->key_len) && same_bytes(a->types, a->types_len, b->types, b->types_len) && same_arr(&a->arr, &b->arr, c->vary) && same_arr(&a->audio, &b->audio, c->vary2) ? 2 : 1;
+}
+static void sw_head(SwCol *c, const W5In *b) {
+    memset(c, 0, sizeof *c);
+    c->h = *b;
+    w5map_init(&c->labels);
+    uint64_t s1 = b->arr.shape ? 4ull * b->arr.ndim : 0, s2 = b->audio.shape ? 4ull * b->audio.ndim : 0;
+    uint8_t *t = c->text.p = (uint8_t *)edit_xmalloc(s1 + s2 + b->name_len + b->key_len + b->types_len + 8);
+#define PUT(field, n) do { if (n) memcpy(t, c->h.field, (size_t)(n)); if (c->h.field) c->h.field = (const void *)t; t += (n); } while (0)
+    PUT(arr.shape, s1); PUT(audio.shape, s2); PUT(name, b->name_len); PUT(key, b->key_len); PUT(types, b->types_len);
+#undef PUT
+    c->h.valid = NULL; c->h.values = NULL; c->h.bytes = NULL; c->h.ends = NULL; c->h.codes = NULL; c->h.lbytes = NULL; c->h.lends = NULL; c->h.nlevels = 0;
+    c->vary = b->arr.shapes != NULL; c->vary2 = b->audio.shapes != NULL;
+    c->h.arr.data = c->h.audio.data = NULL; c->h.arr.shapes = c->h.audio.shapes = NULL;
+}
+static void sw_arr(const W5Arr *a, uint64_t n, const uint8_t *valid, box_Buf *data, box_Buf *shapes) {
+    uint64_t one = 1, items = 0;
+    for (uint32_t j = 0; j < a->ndim && !a->shapes; j++) one *= a->shape[j];
+    if (!a->shapes) items = one * n;
+    else {
+        for (uint64_t r = 0; r < n; r++) if (!valid || valid[r]) { uint64_t m = 1; for (uint32_t j = 0; j < a->ndim; j++) m *= a->shapes[r * a->ndim + j]; items += m; }
+        box_put(shapes, a->shapes, n * a->ndim * 4);
+    }
+    box_put(data, a->data, items * (uint64_t)a->ew);
+}
+static void sw_rows(SwCol *c, const W5In *b, uint64_t have) {
+    uint64_t n = b->rows;
+    if (b->valid || c->has_valid) {
+        if (c->valid.n < have) { uint64_t m = have - c->valid.n; memset(box_room(&c->valid, m), 1, m); }
+        if (b->valid) box_put(&c->valid, b->valid, n); else memset(box_room(&c->valid, n), 1, n);
+        c->has_valid = 1;
+    }
+    switch (b->kind) {
+    case W5I_NUMBERS: box_put(&c->data, b->values, n * (uint64_t)b->nw); break;
+    case W5I_DATETIME: case W5I_DECIMAL: box_put(&c->data, b->values, n * 8); break;
+    case W5I_CHAR: box_put(&c->data, b->codes, n * 4); break;
+    case W5I_LABELS: {
+        uint32_t *map = (uint32_t *)edit_xmalloc(b->nlevels * 4ull + 4);
+        for (uint32_t k = 0; k < b->nlevels; k++) {
+            uint64_t a = k ? b->lends[k - 1] : 0, l = b->lends[k] - a; int added = 0;
+            map[k] = (uint32_t)w5map_put(&c->labels, b->lbytes + a, l, &added);
+            if (added) { box_put(&c->names, b->lbytes + a, l); uint64_t e = c->names.n; box_put(&c->lends, &e, 8); }
+        }
+        uint32_t *x = (uint32_t *)box_room(&c->data, n * 4);         /* a code without a name is refused when the rows are written, as in w5_write */
+        for (uint64_t r = 0; r < n; r++) x[r] = b->valid && !b->valid[r] ? 0 : b->codes[r] < b->nlevels ? map[b->codes[r]] : UINT32_MAX;
+        free(map);
+        break;
+    }
+    case W5I_ARRAY: sw_arr(&b->arr, n, b->valid, &c->data, &c->shapes); break;
+    case W5I_CLIPS: sw_arr(&b->arr, n, b->valid, &c->data, &c->shapes); sw_arr(&b->audio, n, b->valid, &c->data2, &c->shapes2); break;
+    default: {
+        box_rows(&c->ends, b->ends, n, c->data.n);
+        box_put(&c->data, b->bytes, n ? b->ends[n - 1] : 0);
+    }
+    }
+}
+static int sw_full(const W5StreamWriter *sw) { return sw->rows >= sw->o.batch_rows || sw_bytes(sw) >= sw->o.batch_bytes; }
+static uint64_t sw_size(const W5In *b) { return b->kind == W5I_NUMBERS ? b->rows * (uint64_t)b->nw : b->ends && b->rows ? b->ends[b->rows - 1] : 0; }
+static int sw_push(W5StreamWriter *sw, const uint64_t *ids, uint64_t nids, const W5In *in, uint32_t nc, int hold, char *err, size_t errlen) {
+    if (sw_ready(sw, err, errlen)) return -1;
+    if (sw->o.mode == W5SW_DELETE) {
+        if (in || nc || (!ids && nids)) return edit_fail(err, errlen, "a delete takes row numbers and no columns");
+        box_put(&sw->ids, ids, nids * 8);
+        return 0;
+    }
+    if (!in || !nc) return edit_fail(err, errlen, "no columns");
+    uint64_t n = in[0].rows;
+    if ((sw->o.mode == W5SW_UPDATE) != (ids != NULL) && n) return edit_fail(err, errlen, ids ? "row numbers are for an update or a delete" : "an update needs the numbers of the rows");
+    if (ids && nids != n) return edit_fail(err, errlen, "as many row numbers as rows are needed");
+    for (uint32_t k = 1; k < nc; k++) if (in[k].rows != n) return edit_fail(err, errlen, "all columns must have the same number of rows");
+    if (!n) return 0;
+    int same = sw->nc == nc ? 2 : 0;
+    for (uint32_t k = 0; k < nc && same; k++) {
+        int x = sw_same(&sw->c[k], &in[k]);
+        if (!x && sw->o.mode != W5SW_UPDATE) return edit_fail(err, errlen, "column '%.*s': the name or type is not that of the rows before", (int)in[k].name_len, (const char *)in[k].name);
+        if (x < same) same = x;
+    }
+    if (!same && sw->nc && sw->o.mode != W5SW_UPDATE) return edit_fail(err, errlen, "%u columns, the rows before had %u", nc, sw->nc);
+    if (same < 2) {
+        if (sw_out(sw, err, errlen)) return -1;
+        sw_drop(sw);
+        sw->c = (SwCol *)edit_xcalloc(nc * sizeof *sw->c); sw->nc = nc;
+        for (uint32_t k = 0; k < nc; k++) sw_head(&sw->c[k], &in[k]);
+    }
+    uint64_t bytes = 0;
+    for (uint32_t k = 0; k < nc; k++) bytes += sw_size(&in[k]);
+    if (!sw->rows && !hold && (n >= sw->o.batch_rows || bytes >= sw->o.batch_bytes)) return sw_emit(sw, in, nc, ids, err, errlen);      /* large enough as it is: no copy */
+    for (uint32_t k = 0; k < nc; k++) sw_rows(&sw->c[k], &in[k], sw->rows);
+    if (ids) box_put(&sw->ids, ids, n * 8);
+    sw->rows += n;
+    return !hold && sw_full(sw) ? sw_out(sw, err, errlen) : 0;
+}
+int w5sw_push(W5StreamWriter *sw, const W5In *batch, uint32_t ncols, char *err, size_t errlen) { return sw_push(sw, NULL, 0, batch, ncols, 0, err, errlen); }
+int w5sw_push_rows(W5StreamWriter *sw, const uint64_t *rows, uint64_t n, const W5In *batch, uint32_t ncols, char *err, size_t errlen) { return sw_push(sw, rows, n, batch, ncols, 0, err, errlen); }
+/* a row whose long values come in pieces */
+int w5sw_begin(W5StreamWriter *sw, const uint64_t *row, const W5In *in, uint32_t ncols, char *err, size_t errlen) {
+    if (sw && sw->o.mode == W5SW_DELETE) return edit_fail(err, errlen, "a delete has no values");
+    if (in && ncols && in[0].rows != 1) return edit_fail(err, errlen, "one row at a time");
+    if (sw_push(sw, row, row != NULL, in, ncols, 1, err, errlen)) return -1;
+    sw->open = 1;
+    return 0;
+}
+int w5sw_more(W5StreamWriter *sw, uint32_t col, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
+    if (!sw || !sw->open) return edit_fail(err, errlen, "no row is open: w5sw_begin first");
+    if (col >= sw->nc) return edit_fail(err, errlen, "no such column");
+    SwCol *c = &sw->c[col];
+    if (c->ends.n != 8 * sw->rows) return edit_fail(err, errlen, "only texts, documents and files can be written in pieces");
+    box_put(&c->data, p, n);
+    memcpy(c->ends.p + c->ends.n - 8, &c->data.n, 8);
+    if (c->has_valid) c->valid.p[c->valid.n - 1] = 1;
+    return 0;
+}
+int w5sw_end(W5StreamWriter *sw, char *err, size_t errlen) {
+    if (!sw || !sw->open) return edit_fail(err, errlen, "no row is open: w5sw_begin first");
+    sw->open = 0;
+    return sw_full(sw) ? sw_out(sw, err, errlen) : 0;
+}
+int w5sw_push_scan(W5StreamWriter *sw, W5Scan *sc, char *err, size_t errlen) {
+    if (sw_ready(sw, err, errlen) || !sc) return -1;
+    W5Val *v = (W5Val *)edit_xcalloc((sc->nc + 1) * sizeof *v);
+    W5In *in = (W5In *)edit_xcalloc((sc->nc + 1) * sizeof *in);
+    int more; uint64_t n;
+    while ((more = w5scan_next(sc, v, &n, err, errlen)) == 1) {
+        W5Keep keep = {0};
+        uint64_t *ids = (uint64_t *)edit_xmalloc(n * 8 + 8);
+        w5scan_rows(sc, ids);
+        int rc = 0;
+        for (uint32_t k = 0; k < sc->nc; k++) {
+            uint32_t lc; W5R *r = w5set_home(sc->s, sc->cols[k], &lc);
+            if (!rc) rc = val_in(r, lc, &v[k], &in[k], &keep, err, errlen) || yaml_in(sc->s, sc->cols[k], ids, n, &in[k], &keep, err, errlen);
+            w5v_free(&v[k]);
+        }
+        if (!rc) rc = sw_push(sw, sw->o.mode == W5SW_UPDATE ? ids : NULL, sw->o.mode == W5SW_UPDATE ? n : 0, in, sc->nc, 0, err, errlen);
+        w5b_keep_free(&keep); free(ids);
+        if (rc) { more = -1; break; }
+    }
+    free(v); free(in);
+    return more;
+}
+uint64_t w5sw_rows(const W5StreamWriter *sw, uint64_t *waiting) { if (waiting) *waiting = sw->rows; return sw->written + sw->rows; }
+int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errlen) {
+    if (total_rows) *total_rows = 0;
+    if (!sw) return edit_fail(err, errlen, "invalid argument");
+    int rc = w5sw_flush(sw, err, errlen);
+    if (!rc && sw->o.mode == W5SW_DELETE && sw->ids.n) {
+        uint64_t *x = (uint64_t *)(void *)sw->ids.p, n = sw->ids.n / 8, m = 0;
+        qsort(x, n, 8, cmp_u64s);
+        for (uint64_t r = 0; r < n; r++) if (!m || x[m - 1] != x[r]) x[m++] = x[r];
+        rc = w5_delete_rows(sw->path, x, m, &sw->opts, err, errlen);
+        sw->written = m;
+    }
+    if (!rc && sw->tmp && sw->started && v9_rename_replace(sw->tmp, sw->path)) rc = edit_fail(err, errlen, "%s: %s", sw->path, strerror(errno));
+    if (!rc && total_rows) *total_rows = sw->written;
+    sw_free(sw);
+    return rc;
 }
 
 /* ---- Phase 4: Zero-copy Arrow C Data Interface */
 
-typedef struct {
-    W5Val *vals;
-    uint32_t nc;
-    uint8_t **bitmaps;
-    uint64_t **offsets;
-    const void ***bufptrs;
-} W5ArrowHold;
+/* every array owns its buffers, so that a consumer may take one column and release the rest */
+typedef struct { void *mem[3]; const void *buf[3]; } AwHold;
+static void aw_schema_release(struct ArrowSchema *c) {
+    for (int64_t i = 0; i < c->n_children; i++) { if (c->children[i]->release) c->children[i]->release(c->children[i]); free(c->children[i]); }
+    if (c->dictionary) { if (c->dictionary->release) c->dictionary->release(c->dictionary); free(c->dictionary); }
+    free(c->children); free((void *)c->name); free((void *)c->format);
+    c->release = NULL;
+}
+static void aw_array_release(struct ArrowArray *c) {
+    for (int64_t i = 0; i < c->n_children; i++) { if (c->children[i]->release) c->children[i]->release(c->children[i]); free(c->children[i]); }
+    if (c->dictionary) { if (c->dictionary->release) c->dictionary->release(c->dictionary); free(c->dictionary); }
+    AwHold *h = (AwHold *)c->private_data;
+    if (h) for (int k = 0; k < 3; k++) free(h->mem[k]);
+    free(h); free(c->children);
+    c->release = NULL;
+}
+/* the buffers b0 (validity), b1, b2 now belong to the array */
+static void aw_node(struct ArrowSchema *sc, struct ArrowArray *ar, const char *fmt, const uint8_t *name, uint64_t nl, uint64_t rows, uint64_t nulls, int nbuf, void *b0, void *b1, void *b2, uint32_t kids) {
+    memset(sc, 0, sizeof *sc); memset(ar, 0, sizeof *ar);
+    char *nm = (char *)edit_xmalloc(nl + 1);
+    if (nl) memcpy(nm, name, nl);
+    nm[nl] = 0;
+    sc->format = v9_strdup(fmt); sc->name = nm; sc->flags = ARROW_FLAG_NULLABLE; sc->n_children = kids; sc->release = aw_schema_release;
+    AwHold *h = (AwHold *)edit_xcalloc(sizeof *h);
+    h->mem[0] = b0; h->mem[1] = b1; h->mem[2] = b2;
+    for (int k = 0; k < 3; k++) h->buf[k] = h->mem[k];
+    ar->length = (int64_t)rows; ar->null_count = (int64_t)nulls; ar->n_buffers = nbuf; ar->buffers = h->buf; ar->private_data = h; ar->n_children = kids; ar->release = aw_array_release;
+    if (!kids) return;
+    sc->children = (struct ArrowSchema **)edit_xcalloc(kids * sizeof *sc->children); ar->children = (struct ArrowArray **)edit_xcalloc(kids * sizeof *ar->children);
+    for (uint32_t k = 0; k < kids; k++) { sc->children[k] = (struct ArrowSchema *)edit_xcalloc(sizeof **sc->children); ar->children[k] = (struct ArrowArray *)edit_xcalloc(sizeof **ar->children); }
+}
+/* one byte a row -> one bit a row; NULL when all are 1 and `all` is 0 */
+static uint8_t *aw_bits(const uint8_t *v, uint64_t n, int all, uint64_t *zeros) {
+    uint64_t z = 0;
+    for (uint64_t r = 0; r < n; r++) z += !v[r];
+    if (zeros) *zeros = z;
+    if (!z && !all) return NULL;
+    uint8_t *b = (uint8_t *)edit_xcalloc(n / 8 + 8);
+    for (uint64_t r = 0; r < n; r++) if (v[r]) b[r >> 3] |= (uint8_t)(1u << (r & 7));
+    return b;
+}
+static uint64_t *aw_offsets(const uint64_t *ends, uint64_t n) { uint64_t *o = (uint64_t *)edit_xmalloc((n + 1) * 8); o[0] = 0; if (n) memcpy(o + 1, ends, n * 8); return o; }
+#define AW_TAKE(p) ({ void *t_ = (p); (p) = NULL; t_; })
+static const char *aw_number(char k, int w) {
+    if (k == 'i') return w == 1 ? "c" : w == 2 ? "s" : w == 4 ? "i" : "l";
+    if (k == 'u') return w == 1 ? "C" : w == 2 ? "S" : w == 4 ? "I" : "L";
+    return w == 2 ? "e" : w == 4 ? "f" : "g";
+}
+/* a column as an Arrow array; takes what it can from v */
+static int aw_column(W5Val *v, const uint8_t *nm, uint64_t nl, struct ArrowSchema *sc, struct ArrowArray *ar, char *err, size_t errlen) {
+    uint64_t n = v->rows, nulls = 0;
+    uint8_t *bm = v->valid ? aw_bits(v->valid, n, 0, &nulls) : NULL;
+    char f[48];
+    switch (v->kind) {
+    case W5V_NUMBERS:
+        if (v->k == 'b') aw_node(sc, ar, "b", nm, nl, n, nulls, 2, bm, aw_bits(v->data, n, 1, NULL), NULL, 0);
+        else aw_node(sc, ar, aw_number(v->k, v->w), nm, nl, n, nulls, 2, bm, AW_TAKE(v->data), NULL, 0);
+        return 0;
+    case W5V_DATETIME: {                                             /* Arrow counts seconds, ms, us or ns: longer units become seconds */
+        static const int64_t sec[] = {0, 0, 604800, 86400, 3600, 60, 1};
+        int64_t *t = (int64_t *)v->data;
+        uint8_t *ok = (uint8_t *)edit_xmalloc(n + 1);
+        for (uint64_t r = 0; r < n; r++) {
+            ok[r] = t[r] != INT64_MIN;
+            if (!ok[r]) { t[r] = 0; continue; }
+            if (v->unit >= 6) continue;
+            int64_t x = t[r], by = sec[v->unit];
+            if (v->unit < 2) { int64_t mo = v->unit ? x : 0, y = v->unit ? (mo >= 0 ? mo / 12 : -((11 - mo) / 12)) : x; if (y > 1000000 || y < -1000000) { free(ok); free(bm); return edit_fail(err, errlen, "a date too far away for Arrow"); } x = days_from_civil(1970 + y, v->unit ? (unsigned)(mo - y * 12) + 1 : 1, 1); by = 86400; }
+            if (x > INT64_MAX / by || x < INT64_MIN / by) { free(ok); free(bm); return edit_fail(err, errlen, "a date too far away for Arrow"); }
+            t[r] = x * by;
+        }
+        free(bm);
+        bm = aw_bits(ok, n, 0, &nulls);
+        free(ok);
+        aw_node(sc, ar, v->unit <= 6 ? "tss:" : v->unit == 7 ? "tsm:" : v->unit == 8 ? "tsu:" : "tsn:", nm, nl, n, nulls, 2, bm, AW_TAKE(v->data), NULL, 0);
+        return 0;
+    }
+    case W5V_DECIMAL: {
+        int64_t *d = (int64_t *)edit_xmalloc(n * 16 + 16);
+        for (uint64_t r = 0; r < n; r++) { memcpy(&d[2 * r], v->data + 8 * r, 8); d[2 * r + 1] = d[2 * r] < 0 ? -1 : 0; }
+        snprintf(f, sizeof f, "d:%d,%d", v->places > 19 ? 38 : 19, v->places);
+        aw_node(sc, ar, f, nm, nl, n, nulls, 2, bm, d, NULL, 0);
+        return 0;
+    }
+    case W5V_CHAR: aw_node(sc, ar, "I", nm, nl, n, nulls, 2, bm, AW_TAKE(v->data), NULL, 0); return 0;
+    case W5V_LABELS: {
+        aw_node(sc, ar, "I", nm, nl, n, nulls, 2, bm, AW_TAKE(v->data), NULL, 0);
+        if (v->dtype == 0xE9) sc->flags |= 1;                        /* the order of the names means something */
+        uint64_t total = v->nlevels ? v->lends[v->nlevels - 1] : 0;
+        uint8_t *names = (uint8_t *)edit_xmalloc(total + 1);
+        if (total) memcpy(names, v->lbytes, total);
+        sc->dictionary = (struct ArrowSchema *)edit_xcalloc(sizeof *sc); ar->dictionary = (struct ArrowArray *)edit_xcalloc(sizeof *ar);
+        aw_node(sc->dictionary, ar->dictionary, "U", NULL, 0, v->nlevels, 0, 3, NULL, aw_offsets(v->lends, v->nlevels), names, 0);
+        return 0;
+    }
+    case W5V_BYTES: aw_node(sc, ar, v->dtype >= 0xE1 && v->dtype <= 0xE3 ? "Z" : "U", nm, nl, n, nulls, 3, bm, aw_offsets(v->ends, n), AW_TAKE(v->bytes), 0); return 0;
+    case W5V_ARRAY: {
+        uint64_t *st = varr_starts(v), items = st[n];
+        if (v->fixed) {
+            uint64_t one = 1;
+            for (uint32_t j = 0; j < v->ndim; j++) one *= v->shape[j];
+            if (one > INT32_MAX) { free(st); free(bm); return edit_fail(err, errlen, "arrays too large for Arrow"); }
+            snprintf(f, sizeof f, "+w:%llu", (unsigned long long)one);
+            free(st);
+            aw_node(sc, ar, f, nm, nl, n, nulls, 1, bm, NULL, NULL, 1);
+        } else aw_node(sc, ar, "+L", nm, nl, n, nulls, 2, bm, st, NULL, 1);
+        aw_node(sc->children[0], ar->children[0], aw_number(v->k, v->w), (const uint8_t *)"item", 4, items, 0, 2, NULL, AW_TAKE(v->data), NULL, 0);
+        return 0;
+    }
+    case W5V_CLIPS:
+        aw_node(sc, ar, "+s", nm, nl, n, nulls, 1, bm, NULL, NULL, 2);
+        return aw_column(v->video, (const uint8_t *)"video", 5, sc->children[0], ar->children[0], err, errlen) || aw_column(v->audio, (const uint8_t *)"audio", 5, sc->children[1], ar->children[1], err, errlen) ? -1 : 0;
+    }
+    free(bm);
+    return edit_fail(err, errlen, "Arrow has no form for this column");
+}
 
-static void w5e_arrow_schema_release(struct ArrowSchema *sc) {
-    if (!sc || !sc->release) return;
-    if (sc->children) {
-        for (int64_t i = 0; i < sc->n_children; i++) {
-            if (sc->children[i] && sc->children[i]->release) {
-                sc->children[i]->release(sc->children[i]);
+/* ---- documents as typed columns: one for every path. A path through a list ("orders[].sku") gives a list with the values of all items, null where an item has none */
+enum { DL_NULL, DL_BOOL, DL_INT, DL_FLOAT, DL_STR, DL_JSON };
+typedef struct { WJBuf path; int list; uint32_t mask; uint8_t *tag, *here; uint64_t *val, *end; uint64_t n, cap; WJBuf text; } DLeaf;      /* val: the number, or where its text ends; here, end: of every row (lists) */
+typedef struct { uint8_t *name; uint64_t nl; uint32_t *kid, nkid; int64_t arr, leaf; int listed; } DNode;
+typedef struct { uint8_t op; uint32_t leaf, col, reg; uint8_t tag; uint64_t val; uint8_t *text; } DOp;       /* DO_ below */
+enum { DO_CONST, DO_HOLE, DO_HERE, DO_COUNT, DO_MANY, DO_NULLS };
+typedef struct { DOp *op; uint32_t n, cap; } DProg;
+typedef struct { DNode *t; uint32_t nt; DLeaf *leaf; uint32_t nleaf; } DTree;
+static uint32_t dt_node(DTree *t) { t->t = (DNode *)realloc(t->t, (t->nt + 1) * sizeof *t->t); if (!t->t) abort(); memset(&t->t[t->nt], 0, sizeof *t->t); t->t[t->nt].arr = t->t[t->nt].leaf = -1; return t->nt++; }
+static uint32_t dt_kid(DTree *t, uint32_t at, const uint8_t *nm, uint64_t nl) {
+    for (uint32_t k = 0; k < t->t[at].nkid; k++) { const DNode *c = &t->t[t->t[at].kid[k]]; if (c->nl == nl && !memcmp(c->name, nm, nl)) return t->t[at].kid[k]; }
+    uint32_t c = dt_node(t);
+    t->t[c].name = (uint8_t *)edit_xmalloc(nl + 1); if (nl) memcpy(t->t[c].name, nm, nl);
+    t->t[c].nl = nl; t->t[c].listed = t->t[at].listed;
+    t->t[at].kid = (uint32_t *)realloc(t->t[at].kid, (t->t[at].nkid + 1) * 4); if (!t->t[at].kid) abort();
+    t->t[at].kid[t->t[at].nkid++] = c;
+    return c;
+}
+static uint32_t dt_arr(DTree *t, uint32_t at) { if (t->t[at].arr < 0) { uint32_t c = dt_node(t); t->t[c].listed = 1; t->t[at].arr = c; } return (uint32_t)t->t[at].arr; }
+static void dt_leaf(DTree *t, uint32_t at) { if (t->t[at].leaf < 0) t->t[at].leaf = 0; }
+/* the values a skeleton leaves open stand in its text as strings: `mark`, a kind and a number */
+typedef struct { const uint8_t *mark; const rd2_Pieces *pc; const rd2_Path *paths; } DHoles;
+static const Hole *dt_hole(const WJDoc *d, uint64_t x, const DHoles *h) {
+    if (!h || d->node[x].t != WJ_STR || d->node[x].v.s.b <= 16 || memcmp(d->text + d->node[x].v.s.a, h->mark, 16)) return NULL;
+    char t[16] = ""; uint64_t n = d->node[x].v.s.b - 16;
+    memcpy(t, d->text + d->node[x].v.s.a + 16, n > 15 ? 15 : n);
+    uint32_t k = (uint32_t)strtoul(t, NULL, 10);
+    return k < h->pc->n ? &h->pc->holes[k] : NULL;
+}
+static const uint8_t *dt_field(const rd2_Path *p, uint32_t *n) { uint32_t k = p->plen; while (k > 0 && p->path[k - 1] != '.') k--; *n = p->plen - k; return p->path + k; }
+/* first pass: which places there are */
+static void dt_see(DTree *t, uint32_t at, const WJDoc *d, uint64_t x, const DHoles *h) {
+    const Hole *o = dt_hole(d, x, h);
+    if (o && o->kind == 2) { dt_leaf(t, dt_arr(t, at)); return; }
+    if (o && o->kind == 4) { uint32_t a = dt_arr(t, at); for (uint32_t f = 0; f < o->nfields; f++) { uint32_t n; const uint8_t *nm = dt_field(&h->paths[o->fields[f]], &n); dt_leaf(t, dt_kid(t, a, nm, n)); } return; }
+    if (d->node[x].t == WJ_ARR) { uint32_t a = dt_arr(t, at); uint64_t c = x + 1; for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) dt_see(t, a, d, c, h); return; }
+    if (d->node[x].t == WJ_OBJ && d->node[x].n) {
+        uint64_t *k, *v; uint32_t n = wj_items(d, x, &k, &v);
+        for (uint32_t j = 0; j < n; j++) dt_see(t, dt_kid(t, at, d->text + d->node[k[j]].v.s.a, d->node[k[j]].v.s.b), d, v[j], h);
+        free(k); free(v);
+        return;
+    }
+    dt_leaf(t, at);
+}
+static int dt_any(const DTree *t, uint32_t at) { const DNode *n = &t->t[at]; if (n->leaf >= 0 || n->nkid) return 1; return n->arr >= 0 && dt_any(t, (uint32_t)n->arr); }
+static void dt_name(DTree *t, uint32_t at, const WJBuf *path) {      /* the leaves, in document order */
+    if (t->t[at].arr >= 0 && !dt_any(t, (uint32_t)t->t[at].arr)) t->t[t->t[at].arr].leaf = 0;      /* only empty lists there */
+    if (t->t[at].leaf >= 0) {
+        t->leaf = (DLeaf *)realloc(t->leaf, (t->nleaf + 1) * sizeof *t->leaf); if (!t->leaf) abort();
+        memset(&t->leaf[t->nleaf], 0, sizeof *t->leaf);
+        wjb_put(&t->leaf[t->nleaf].path, path->p, path->n); t->leaf[t->nleaf].list = t->t[at].listed;
+        t->t[at].leaf = t->nleaf++;
+    }
+    for (uint32_t k = 0; k <= t->t[at].nkid; k++) {
+        WJBuf p = {0};
+        wjb_put(&p, path->p, path->n);
+        if (k == t->t[at].nkid) { if (t->t[at].arr >= 0) { wjb_put(&p, "[]", 2); dt_name(t, (uint32_t)t->t[at].arr, &p); } }
+        else {
+            const DNode *c = &t->t[t->t[at].kid[k]];
+            int odd = !c->nl;
+            for (uint64_t z = 0; z < c->nl; z++) odd |= c->name[z] == '.' || c->name[z] == '"' || c->name[z] == '[' || !c->name[z];
+            if (p.n) wjb_put(&p, ".", 1);
+            if (odd) wj_quote(c->name, c->nl, 0, &p); else wjb_put(&p, c->name, c->nl);
+            dt_name(t, t->t[at].kid[k], &p);
+        }
+        free(p.p);
+    }
+}
+static DOp *dprog_op(DProg *p, uint8_t op, uint32_t leaf) { if (p->n == p->cap) { p->cap = p->cap * 2 + 8; p->op = (DOp *)realloc(p->op, p->cap * sizeof *p->op); if (!p->op) abort(); } DOp *o = &p->op[p->n++]; memset(o, 0, sizeof *o); o->op = op; o->leaf = leaf; return o; }
+static void dprog_value(const WJDoc *d, uint64_t x, uint8_t *tag, uint64_t *val, WJBuf *text) {
+    const WJNode *n = &d->node[x];
+    *val = 0; text->n = 0;
+    switch (n->t) {
+    case WJ_NULL: *tag = DL_NULL; return;
+    case WJ_TRUE: case WJ_FALSE: *tag = DL_BOOL; *val = n->t == WJ_TRUE; return;
+    case WJ_INT: *tag = DL_INT; memcpy(val, &n->v.i, 8); return;
+    case WJ_FLOAT: *tag = DL_FLOAT; memcpy(val, &n->v.f, 8); return;
+    case WJ_STR: *tag = DL_STR; wjb_put(text, d->text + n->v.s.a, n->v.s.b); return;
+    }
+    *tag = DL_JSON; wj_dump(d, x, 0, text);
+}
+/* lists below a node that are there: a row's list may be empty, but it is not null */
+static void dprog_here(DProg *p, const DTree *t, uint32_t at) {
+    if (t->t[at].leaf >= 0) dprog_op(p, DO_HERE, (uint32_t)t->t[at].leaf);
+    for (uint32_t k = 0; k < t->t[at].nkid; k++) dprog_here(p, t, t->t[at].kid[k]);
+    if (t->t[at].arr >= 0) dprog_here(p, t, (uint32_t)t->t[at].arr);
+}
+/* second pass: what a document (x < 0: a missing value) puts where. times: a register with a number of items, or ~0: once */
+static void dprog_make(DProg *p, uint32_t *regs, const DTree *t, uint32_t at, const WJDoc *d, int64_t x, const DHoles *h, uint32_t times) {
+    const DNode *n = &t->t[at];
+    const Hole *o = x < 0 ? NULL : dt_hole(d, (uint64_t)x, h);
+    int ty = x < 0 ? -1 : d->node[x].t, list = o ? o->kind != 1 : ty == WJ_ARR, obj = !o && ty == WJ_OBJ && d->node[x].n;
+    if (n->leaf >= 0) {
+        if (o && o->kind == 1) dprog_op(p, DO_HOLE, (uint32_t)n->leaf)->col = o->h[0];
+        else if (x < 0 || list || obj) { DOp *q = dprog_op(p, times == UINT32_MAX ? DO_CONST : DO_NULLS, (uint32_t)n->leaf); q->reg = times; }
+        else { WJBuf b = {0}; DOp *q = dprog_op(p, DO_CONST, (uint32_t)n->leaf); uint8_t tag; uint64_t v; dprog_value(d, (uint64_t)x, &tag, &v, &b); q->tag = tag; q->val = tag >= DL_STR ? b.n : v; if (tag >= DL_STR) q->text = b.p; else free(b.p); }
+    }
+    if (n->arr >= 0 && list) {
+        uint32_t a = (uint32_t)n->arr;
+        dprog_here(p, t, a);
+        if (o) {
+            uint32_t reg = (*regs)++;
+            dprog_op(p, DO_COUNT, 0)->col = o->h[0]; p->op[p->n - 1].reg = reg;
+            if (o->kind == 2) {
+                if (t->t[a].leaf >= 0) { DOp *q = dprog_op(p, DO_MANY, (uint32_t)t->t[a].leaf); q->col = o->h[1]; q->reg = reg; }
+                for (uint32_t k = 0; k < t->t[a].nkid; k++) dprog_make(p, regs, t, t->t[a].kid[k], NULL, -1, NULL, reg);
+            } else {
+                if (t->t[a].leaf >= 0) dprog_op(p, DO_NULLS, (uint32_t)t->t[a].leaf)->reg = reg;
+                for (uint32_t k = 0; k < t->t[a].nkid; k++) {
+                    uint32_t c = t->t[a].kid[k], f = 0;
+                    for (; f < o->nfields; f++) { uint32_t nl; const uint8_t *nm = dt_field(&h->paths[o->fields[f]], &nl); if (t->t[c].nl == nl && !memcmp(t->t[c].name, nm, nl)) break; }
+                    if (f == o->nfields) { dprog_make(p, regs, t, c, NULL, -1, NULL, reg); continue; }
+                    DOp *q = dprog_op(p, DO_MANY, (uint32_t)t->t[c].leaf); q->col = o->fields[f]; q->reg = reg;
+                    for (uint32_t z = 0; z < t->t[c].nkid; z++) dprog_make(p, regs, t, t->t[c].kid[z], NULL, -1, NULL, reg);
+                }
             }
-            free(sc->children[i]);
-        }
-        free(sc->children);
+        } else { uint64_t c = (uint64_t)x + 1; for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) dprog_make(p, regs, t, a, d, (int64_t)c, h, UINT32_MAX); }
     }
-    free((void *)sc->name);
-    sc->release = NULL;
+    if (!n->nkid) return;
+    uint64_t *k = NULL, *v = NULL; uint32_t m = obj ? wj_items(d, (uint64_t)x, &k, &v) : 0;
+    for (uint32_t c = 0; c < n->nkid; c++) {
+        const DNode *kid = &t->t[n->kid[c]];
+        int64_t got = -1;
+        for (uint32_t j = 0; j < m; j++) if (d->node[k[j]].v.s.b == kid->nl && !memcmp(d->text + d->node[k[j]].v.s.a, kid->name, kid->nl)) got = (int64_t)v[j];
+        dprog_make(p, regs, t, n->kid[c], d, got, h, times);
+    }
+    free(k); free(v);
+}
+static void dprog_free(DProg *p) { for (uint32_t k = 0; k < p->n; k++) free(p->op[k].text); free(p->op); memset(p, 0, sizeof *p); }
+static void dl_add(DLeaf *l, uint8_t tag, uint64_t val, const uint8_t *text) {
+    if (l->n == l->cap) { l->cap = l->cap * 2 + 64; l->tag = (uint8_t *)realloc(l->tag, l->cap); l->val = (uint64_t *)realloc(l->val, l->cap * 8); if (!l->tag || !l->val) abort(); }
+    if (tag >= DL_STR) { wjb_put(&l->text, text, val); val = l->text.n; }
+    l->tag[l->n] = tag; l->val[l->n++] = val; l->mask |= 1u << tag;
+}
+/* the next value of a path column */
+static int dl_feed(DLeaf *l, Feed *f, WJBuf *b, WJDoc *d) {
+    if (f->next >= f->v.rows) return -1;
+    uint64_t r = f->next, x = 0;
+    if (f->v.valid && !f->v.valid[r]) { f->next++; dl_add(l, DL_NULL, 0, NULL); return 0; }
+    if (f->v.kind == W5V_NUMBERS && f->v.k != 'f' && !(f->v.k == 'u' && f->v.w == 8)) {
+        int64_t i = f->v.k == 'i' ? get_i(f->v.data + r * (uint64_t)f->v.w, f->v.w) : (int64_t)rd2_get_u(f->v.data + r * (uint64_t)f->v.w, f->v.w);
+        memcpy(&x, &i, 8); f->next++; dl_add(l, f->v.k == 'b' ? DL_BOOL : DL_INT, x, NULL);
+        return 0;
+    }
+    if (f->v.kind == W5V_NUMBERS && f->v.k == 'f' && f->v.w == 8) { memcpy(&x, f->v.data + 8 * r, 8); f->next++; dl_add(l, DL_FLOAT, x, NULL); return 0; }
+    if (f->v.kind == W5V_BYTES && !f->v.json && !f->v.formats) { uint64_t a = r ? f->v.ends[r - 1] : 0; f->next++; dl_add(l, DL_STR, f->v.ends[r] - a, f->v.bytes + a); return 0; }
+    b->n = 0;                                                        /* any other type: as JSON shows it */
+    if (feed_text(f, b)) return -1;
+    wj_clear(d);
+    int64_t z = wj_parse(d, b->p, b->n);
+    if (z < 0) return -1;
+    uint8_t tag;
+    dprog_value(d, (uint64_t)z, &tag, &x, b);
+    dl_add(l, tag, tag >= DL_STR ? b->n : x, b->p);
+    return 0;
+}
+static int dprog_run(const DProg *p, DTree *t, Feed *feed, uint64_t *took, uint64_t q, uint64_t row, uint64_t *reg, WJBuf *b, WJDoc *d) {
+    for (uint32_t k = 0; k < p->n; k++) {
+        const DOp *o = &p->op[k];
+        DLeaf *l = t->nleaf ? &t->leaf[o->leaf] : NULL;
+        uint64_t n = o->op == DO_MANY || o->op == DO_NULLS ? reg[o->reg] : 1;
+        switch (o->op) {
+        case DO_CONST: dl_add(l, o->tag, o->val, o->text); break;
+        case DO_HERE: l->here[row] = 1; break;
+        case DO_COUNT: { int64_t c = feed_int(&feed[o->col]); if (c < 0) return -1; reg[o->reg] = (uint64_t)c; took[o->col]++; break; }
+        case DO_NULLS: if (n > 1u << 30) return -1; for (uint64_t z = 0; z < n; z++) dl_add(l, DL_NULL, 0, NULL); break;
+        default:
+            if (n > feed[o->col].n[q]) return -1;
+            took[o->col] += n;
+            for (uint64_t z = 0; z < n; z++) if (dl_feed(l, &feed[o->col], b, d)) return -1;
+        }
+    }
+    return 0;
+}
+static inline void dl_row(DTree *t, uint64_t row) { for (uint32_t k = 0; k < t->nleaf; k++) if (t->leaf[k].list) t->leaf[k].end[row] = t->leaf[k].n; }
+static void dl_none(DTree *t, uint64_t row) { for (uint32_t k = 0; k < t->nleaf; k++) if (!t->leaf[k].list) dl_add(&t->leaf[k], DL_NULL, 0, NULL); dl_row(t, row); }      /* a null document */
+/* rows of a shredded column of one segment: every different skeleton is looked at once. row: where they go; ok: 1 for a document. pass 0: only the places */
+static int dt_shredded(DTree *t, int pass, W5R *r, uint32_t i, uint64_t start, uint64_t count, uint64_t row, uint8_t *ok, char *err, size_t errlen) {
+    W5Val sk = {0};
+    int bad = 0, rc = -1;
+    uint8_t *valid = valid_of(r, i, start, count, err, errlen, &bad), mark[16], *keep = NULL;
+    if (bad) return -1;
+    if (w5r_col_values(r, (uint32_t)w5r_kid(r, i, rd2_SKELETON), start, count, &sk, err, errlen)) { free(valid); return -1; }
+    rd2_Path *paths; uint32_t np = paths_of(r, i, &paths), npool = 0, nk = 0, regs = 0, *lens = NULL, *which = (uint32_t *)edit_xmalloc(count * 4 + 4);
+    char **strs = NULL;
+    Feed *feed = (Feed *)rd2_xcalloc((np + 1) * sizeof *feed);
+    uint8_t *used = (uint8_t *)rd2_xcalloc(np + 1);
+    uint64_t *took = (uint64_t *)rd2_xcalloc((np + 1) * 8), *reg = NULL;
+    DProg *prog = NULL; rd2_Pieces *pcs = NULL;
+    W5Map seen; w5map_init(&seen);
+    WJBuf b = {0};
+    WJDoc d; wj_init(&d);
+    if (v9_random_bytes(mark, 16)) { edit_fail(err, errlen, "no random bytes"); goto out; }
+    for (int k = 0; k < 16; k++) mark[k] = (uint8_t)('a' + mark[k] % 16);
+    if (dpl5_load(r, i, &strs, &lens, &npool, &keep)) { edit_fail(err, errlen, "bad document pool"); goto out; }
+    for (uint64_t q = 0; q < count; q++) {
+        if (valid && !valid[q]) continue;
+        uint64_t a = q ? sk.ends[q - 1] : 0; int fresh = 0;
+        which[q] = (uint32_t)w5map_put(&seen, sk.bytes + a, sk.ends[q] - a, &fresh);
+        if (!fresh) continue;
+        prog = (DProg *)realloc(prog, (nk + 1) * sizeof *prog); pcs = (rd2_Pieces *)realloc(pcs, (nk + 1) * sizeof *pcs); if (!prog || !pcs) abort();
+        memset(&prog[nk], 0, sizeof *prog); memset(&pcs[nk], 0, sizeof *pcs);
+        rd2_Pieces *pc = &pcs[nk++];
+        if (pieces(sk.bytes + a, sk.ends[q] - a, np, npool, pc)) { pc->n = 0; pc->holes = NULL; edit_fail(err, errlen, "bad document skeleton"); goto out; }
+        b.n = 0;
+        wjb_put(&b, pc->head, pc->hlen);
+        for (uint32_t h = 0; h < pc->n; h++) {
+            const Hole *x = &pc->holes[h];
+            char num[16]; int nl = snprintf(num, sizeof num, "%u\"", h);
+            if (x->kind == 3) wjb_put(&b, strs[x->h[0]], lens[x->h[0]]);
+            else { wjb_put(&b, "\"", 1); wjb_put(&b, mark, 16); wjb_put(&b, num, (size_t)nl); }
+            if (x->kind == 1 || x->kind == 2) used[x->h[0]] = 1;
+            if (x->kind == 2) used[x->h[1]] = 1;
+            if (x->kind == 4) { used[x->h[0]] = 1; for (uint32_t f = 0; f < x->nfields; f++) used[x->fields[f]] = 1; }
+            wjb_put(&b, x->rest, x->rlen);
+        }
+        wj_clear(&d);
+        int64_t x = wj_parse(&d, b.p ? b.p : (const uint8_t *)"", b.n);
+        if (x < 0) { edit_fail(err, errlen, "bad document skeleton"); goto out; }
+        DHoles h = {mark, pc, paths};
+        if (!pass) dt_see(t, 0, &d, (uint64_t)x, &h);
+        else dprog_make(&prog[nk - 1], &regs, t, 0, &d, x, &h, UINT32_MAX);
+    }
+    if (pass) {
+        reg = (uint64_t *)edit_xcalloc((regs + 1) * 8);
+        for (uint32_t k = 0; k < np; k++) if (used[k] && rd2_path_values(r, paths[k].col, start, count, &feed[k], err, errlen)) goto out;
+        for (uint64_t q = 0; q < count; q++, row++) {
+            if (valid && !valid[q]) { ok[row] = 0; dl_none(t, row); continue; }
+            ok[row] = 1;
+            memset(took, 0, (np + 1) * 8);
+            int no = dprog_run(&prog[which[q]], t, feed, took, q, row, reg, &b, &d);
+            for (uint32_t k = 0; k < np && !no; k++) no = used[k] && feed[k].n[q] != took[k];
+            if (no) { edit_fail(err, errlen, "bad document skeleton"); goto out; }
+            dl_row(t, row);
+        }
+    }
+    rc = 0;
+out:
+    for (uint32_t k = 0; k < nk; k++) { dprog_free(&prog[k]); for (uint32_t h = 0; h < pcs[k].n; h++) free(pcs[k].holes[h].fields); free(pcs[k].holes); }
+    for (uint32_t k = 0; k < np; k++) { w5v_free(&feed[k].v); free(feed[k].n); }
+    free(prog); free(pcs); free(feed); free(used); free(took); free(reg); free(which); free(paths); free(strs); free(lens); free(keep); free(valid); free(b.p); wj_free(&d); w5map_free(&seen); w5v_free(&sk);
+    return rc;
+}
+/* the same for documents that are kept as text or changed */
+static int dt_texts(DTree *t, int pass, const W5Val *v, uint64_t row, uint8_t *ok, char *err, size_t errlen) {
+    WJDoc d; wj_init(&d);
+    WJBuf b = {0};
+    DProg p = {0};
+    int rc = 0;
+    for (uint64_t q = 0; q < v->rows && !rc; q++, row++) {
+        if (v->valid && !v->valid[q]) { if (pass) { ok[row] = 0; dl_none(t, row); } continue; }
+        uint64_t a = q ? v->ends[q - 1] : 0;
+        wj_clear(&d);
+        int64_t x = wj_parse(&d, v->bytes + a, v->ends[q] - a);
+        if (x < 0) { rc = edit_fail(err, errlen, "not a document"); break; }
+        if (!pass) { dt_see(t, 0, &d, (uint64_t)x, NULL); continue; }
+        uint32_t regs = 0;
+        ok[row] = 1;
+        dprog_make(&p, &regs, t, 0, &d, x, NULL, UINT32_MAX);
+        rc = dprog_run(&p, t, NULL, NULL, 0, row, NULL, &b, &d);
+        for (uint32_t k = 0; k < p.n; k++) free(p.op[k].text);
+        p.n = 0;
+        dl_row(t, row);
+    }
+    dprog_free(&p); wj_free(&d); free(b.p);
+    return rc;
+}
+static int dt_pass(DTree *t, int pass, W5Many *s, uint32_t col, uint64_t start, uint64_t count, uint8_t *ok, char *err, size_t errlen) {
+    int whole = !s->ov || (!s->ov->col[s->ov_col[col]].n && s->col_group[col] != OV_NOGROUP);      /* no cell of the column was changed */
+    uint64_t row = 0;
+    OvPieces q = {0};
+    if (whole) { if (ov_pieces(s, col, start, count, 0, &q, err, errlen)) { free(q.p); return -1; } }
+    else ov_piece(&q, OV_BASE, 0, start, count, 0);
+    int rc = 0;
+    for (uint64_t k = 0; k < q.n && !rc; k++) {
+        uint64_t at = q.p[k].at, left = q.p[k].n;
+        while (left && !rc) {
+            uint64_t n = left;
+            if (whole) {
+                uint32_t g = s->col_group[col], z = w5set_seg(s->gfirst[g], s->gn[g], at);
+                W5R *r = s->gf[g][z];
+                uint64_t from = at - s->gfirst[g][z];
+                if (n > w5r_rows(r) - from) n = w5r_rows(r) - from;
+                uint32_t i = w5r_named(r, s->col_local[col]);
+                if (w5r_kid(r, i, rd2_SKELETON) >= 0) rc = dt_shredded(t, pass, r, i, from, n, row, ok, err, errlen);
+                else { W5Val v; rc = w5r_values(r, s->col_local[col], from, n, &v, err, errlen); if (!rc) { rc = dt_texts(t, pass, &v, row, ok, err, errlen); w5v_free(&v); } }
+            } else { W5Val v; rc = w5set_values(s, col, at, n, &v, err, errlen); if (!rc) { rc = dt_texts(t, pass, &v, row, ok, err, errlen); w5v_free(&v); } }
+            at += n; left -= n; row += n;
+        }
+    }
+    free(q.p);
+    return rc;
+}
+/* one path as an array: whole numbers, floats, bools or texts when all values are of that kind; else the JSON text of each */
+static void dl_array(DLeaf *l, uint64_t rows, struct ArrowSchema *sc, struct ArrowArray *ar) {
+    uint32_t m = l->mask & ~(1u << DL_NULL);
+    if (m == (1u << DL_INT | 1u << DL_FLOAT)) {                      /* whole numbers among floats, if a double holds them */
+        int fit = 1;
+        for (uint64_t k = 0; k < l->n && fit; k++) if (l->tag[k] == DL_INT) { int64_t x; memcpy(&x, &l->val[k], 8); fit = x <= 1ll << 53 && x >= -(1ll << 53); }
+        if (fit) { for (uint64_t k = 0; k < l->n; k++) if (l->tag[k] == DL_INT) { int64_t x; memcpy(&x, &l->val[k], 8); double f = (double)x; memcpy(&l->val[k], &f, 8); l->tag[k] = DL_FLOAT; } m = 1u << DL_FLOAT; }
+    }
+    struct ArrowSchema *is = sc; struct ArrowArray *ia = ar;
+    const uint8_t *nm = l->path.p; uint64_t nl = l->path.n;
+    if (l->list) {
+        uint64_t nulls;
+        uint8_t *bm = aw_bits(l->here, rows, 0, &nulls);
+        aw_node(sc, ar, "+L", nm, nl, rows, nulls, 2, bm, aw_offsets(l->end, rows), NULL, 1);
+        is = sc->children[0]; ia = ar->children[0]; nm = (const uint8_t *)"item"; nl = 4;
+    }
+    uint64_t n = l->n, nulls = 0;
+    uint8_t *ok = (uint8_t *)edit_xmalloc(n + 1);
+    for (uint64_t k = 0; k < n; k++) ok[k] = l->tag[k] != DL_NULL;
+    uint8_t *bm = aw_bits(ok, n, 0, &nulls);
+    if (m == 1u << DL_INT || m == 1u << DL_FLOAT) { if (!l->val) l->val = (uint64_t *)edit_xmalloc(8); aw_node(is, ia, m == 1u << DL_INT ? "l" : "g", nm, nl, n, nulls, 2, bm, AW_TAKE(l->val), NULL, 0); }
+    else if (m == 1u << DL_BOOL) { for (uint64_t k = 0; k < n; k++) ok[k] = l->tag[k] == DL_BOOL && l->val[k]; aw_node(is, ia, "b", nm, nl, n, nulls, 2, bm, aw_bits(ok, n, 1, NULL), NULL, 0); }
+    else {
+        uint64_t *off = (uint64_t *)edit_xmalloc((n + 1) * 8), at = 0;
+        WJBuf o = {0};
+        off[0] = 0;
+        for (uint64_t k = 0; k < n; k++) {
+            uint64_t from = at;
+            if (l->tag[k] >= DL_STR) at = l->val[k];
+            if (m == 1u << DL_STR) { off[k + 1] = at; continue; }
+            WJDoc d; wj_init(&d);
+            WJNode x; memset(&x, 0, sizeof x);
+            if (l->tag[k] == DL_STR) wj_quote(l->text.p + from, at - from, 0, &o);
+            else if (l->tag[k] == DL_JSON) wjb_put(&o, l->text.p + from, at - from);
+            else if (l->tag[k] != DL_NULL) { x.t = l->tag[k] == DL_BOOL ? (l->val[k] ? WJ_TRUE : WJ_FALSE) : l->tag[k] == DL_INT ? WJ_INT : WJ_FLOAT; memcpy(&x.v, &l->val[k], 8); d.node = &x; d.nnode = 1; wj_dump(&d, 0, 0, &o); d.node = NULL; d.nnode = 0; }
+            wj_free(&d);
+            off[k + 1] = o.n;
+        }
+        if (m == 1u << DL_STR) { free(o.p); o = l->text; l->text.p = NULL; }
+        aw_node(is, ia, "U", nm, nl, n, nulls, 3, bm, off, o.p ? o.p : edit_xmalloc(1), 0);
+    }
+    free(ok);
+}
+static int aw_documents(W5Many *s, uint32_t col, uint64_t start, uint64_t count, const uint8_t *nm, uint32_t nl, struct ArrowSchema *sc, struct ArrowArray *ar, char *err, size_t errlen) {
+    DTree t = {0};
+    WJBuf none = {0};
+    uint8_t *ok = (uint8_t *)edit_xmalloc(count + 1);
+    dt_node(&t);
+    int rc = dt_pass(&t, 0, s, col, start, count, ok, err, errlen);
+    if (!rc) {
+        dt_name(&t, 0, &none);
+        for (uint32_t k = 0; k < t.nleaf; k++) if (t.leaf[k].list) { t.leaf[k].here = (uint8_t *)edit_xcalloc(count + 1); t.leaf[k].end = (uint64_t *)edit_xcalloc(count * 8 + 8); }
+        rc = dt_pass(&t, 1, s, col, start, count, ok, err, errlen);
+    }
+    if (!rc) {
+        uint64_t nulls;
+        uint8_t *bm = aw_bits(ok, count, 0, &nulls);
+        aw_node(sc, ar, "+s", nm, nl, count, nulls, 1, bm, NULL, NULL, t.nleaf);
+        for (uint32_t k = 0; k < t.nleaf; k++) dl_array(&t.leaf[k], count, sc->children[k], ar->children[k]);
+    }
+    for (uint32_t k = 0; k < t.nleaf; k++) { DLeaf *l = &t.leaf[k]; free(l->path.p); free(l->tag); free(l->here); free(l->val); free(l->end); free(l->text.p); }
+    for (uint32_t k = 0; k < t.nt; k++) { free(t.t[k].name); free(t.t[k].kid); }
+    free(t.leaf); free(t.t); free(ok);
+    return rc;
 }
 
-static void w5e_arrow_child_release(struct ArrowArray *arr) {
-    if (!arr || !arr->release) return;
-    arr->release = NULL;
+int w5set_export_arrow(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
+    return w5set_export_arrow_docs(s, cols, nc, start, count, 0, schema_out, array_out, err, errlen);
 }
-
-static void w5e_arrow_root_release(struct ArrowArray *arr) {
-    if (!arr || !arr->release) return;
-    W5ArrowHold *h = (W5ArrowHold *)arr->private_data;
-    if (arr->children) {
-        for (int64_t i = 0; i < arr->n_children; i++) {
-            if (arr->children[i] && arr->children[i]->release) arr->children[i]->release(arr->children[i]);
-            free(arr->children[i]);
-        }
-        free(arr->children);
-    }
-    free(arr->buffers);
-    if (h) {
-        for (uint32_t i = 0; i < h->nc; i++) {
-            w5v_free(&h->vals[i]);
-            free(h->bitmaps[i]);
-            free(h->offsets[i]);
-            free(h->bufptrs[i]);
-        }
-        free(h->vals);
-        free(h->bitmaps);
-        free(h->offsets);
-        free(h->bufptrs);
-        free(h);
-    }
-    arr->private_data = NULL;
-    arr->release = NULL;
+static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, const uint64_t *ids, int paths, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen);
+int w5set_export_arrow_docs(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int paths, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
+    return export_rows(s, cols, nc, start, count, NULL, paths, schema_out, array_out, err, errlen);
 }
-
-static inline const char *w5e_arrow_fmt(const W5Val *v) {
-    if (v->kind == W5V_BYTES) return v->json ? "U" : "U";
-    if (v->kind == W5V_DATETIME) {
-        switch (v->unit) {
-        case 0: return "tss:";
-        case 1: return "tsm:";
-        case 2: return "tsu:";
-        default: return "tsn:";
-        }
+/* rows start .. start + count, or the count rows ids */
+static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, const uint64_t *ids, int paths, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
+    if (!s || !schema_out || !array_out) return edit_fail(err, errlen, "invalid argument");
+    memset(schema_out, 0, sizeof *schema_out); memset(array_out, 0, sizeof *array_out);
+    if (!ids && start > s->rows) start = s->rows;
+    if (!ids && count > s->rows - start) count = s->rows - start;
+    if (!cols || !nc) { nc = s->ncols; cols = NULL; }
+    uint32_t *plain = (uint32_t *)edit_xmalloc((nc + 1) * 4), np = 0;
+    uint8_t *doc = (uint8_t *)edit_xcalloc(nc + 1);
+    W5Val *v = (W5Val *)edit_xcalloc((nc + 1) * sizeof *v);
+    int rc = 0;
+    for (uint32_t i = 0; i < nc && !rc; i++) {
+        uint32_t c = cols ? cols[i] : i;
+        if (c >= s->ncols) { rc = edit_fail(err, errlen, "no such column"); break; }
+        uint32_t d = w5set_col_dtype(s, c);
+        if (paths && (d == 0xEA || d == 0xEB)) doc[i] = 1; else plain[np++] = c;
     }
-    if (v->kind == W5V_DECIMAL) return "l";
-    if (v->kind == W5V_CHAR) return "I";
-    if (v->kind == W5V_NUMBERS) {
-        if (v->k == 'b') return "b";
-        if (v->k == 'i') return v->w == 1 ? "c" : v->w == 2 ? "s" : v->w == 4 ? "i" : "l";
-        if (v->k == 'u') return v->w == 1 ? "C" : v->w == 2 ? "S" : v->w == 4 ? "I" : "L";
-        if (v->k == 'f') return v->w == 4 ? "f" : "g";
+    if (!rc && np) rc = ids ? w5set_take(s, plain, np, ids, count, v, err, errlen) : w5set_read_columns(s, plain, np, start, count, 0, v, err, errlen);
+    if (rc) { free(plain); free(doc); free(v); return -1; }
+    aw_node(schema_out, array_out, "+s", NULL, 0, count, 0, 1, NULL, NULL, NULL, nc);
+    schema_out->flags = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < nc && !rc; i++) {
+        uint32_t c = cols ? cols[i] : i, nl;
+        const uint8_t *nm = w5set_col_name(s, c, &nl);
+        rc = doc[i] ? aw_documents(s, c, start, count, nm, nl, schema_out->children[i], array_out->children[i], err, errlen) : aw_column(&v[at++], nm, nl, schema_out->children[i], array_out->children[i], err, errlen);
     }
-    return "Z";
-}
-
-int w5set_export_arrow(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count,
-                       struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
-    if (!s || !schema_out || !array_out) {
-        if (err && errlen) snprintf(err, errlen, "invalid argument");
-        return -1;
-    }
-    memset(schema_out, 0, sizeof *schema_out);
-    memset(array_out, 0, sizeof *array_out);
-    if (start > s->rows) start = s->rows;
-    if (count > s->rows - start) count = s->rows - start;
-    if (!cols || nc == 0) nc = s->ncols;
-    uint32_t *cidx = (uint32_t *)malloc((nc ? nc : 1) * sizeof(uint32_t));
-    W5ArrowHold *hold = (W5ArrowHold *)calloc(1, sizeof *hold);
-    if (!cidx || !hold) { free(cidx); free(hold); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-    hold->nc = nc;
-    hold->vals = (W5Val *)calloc((nc ? nc : 1), sizeof(W5Val));
-    hold->bitmaps = (uint8_t **)calloc((nc ? nc : 1), sizeof(uint8_t *));
-    hold->offsets = (uint64_t **)calloc((nc ? nc : 1), sizeof(uint64_t *));
-    hold->bufptrs = (const void ***)calloc((nc ? nc : 1), sizeof(const void **));
-    for (uint32_t i = 0; i < nc; i++) cidx[i] = cols ? cols[i] : i;
-
-    if (w5set_read_columns(s, cidx, nc, start, count, 0, hold->vals, err, errlen) != 0) {
-        free(cidx); free(hold->vals); free(hold->bitmaps); free(hold->offsets); free(hold->bufptrs); free(hold);
-        return -1;
-    }
-
-    schema_out->format = "+s";
-    schema_out->name = v9_strdup("");
-    schema_out->n_children = (int64_t)nc;
-    schema_out->children = (struct ArrowSchema **)calloc((nc ? nc : 1), sizeof(struct ArrowSchema *));
-    schema_out->release = w5e_arrow_schema_release;
-
-    array_out->length = (int64_t)count;
-    array_out->n_buffers = 1;
-    array_out->buffers = (const void **)calloc(1, sizeof(const void *));
-    array_out->n_children = (int64_t)nc;
-    array_out->children = (struct ArrowArray **)calloc((nc ? nc : 1), sizeof(struct ArrowArray *));
-    array_out->private_data = hold;
-    array_out->release = w5e_arrow_root_release;
-
-    for (uint32_t i = 0; i < nc; i++) {
-        W5Val *v = &hold->vals[i];
-        uint32_t nl = 0;
-        const uint8_t *nm = w5set_col_name(s, cidx[i], &nl);
-        char *cname = (char *)malloc(nl + 1);
-        memcpy(cname, nm, nl);
-        cname[nl] = 0;
-
-        struct ArrowSchema *cs = (struct ArrowSchema *)calloc(1, sizeof *cs);
-        cs->format = w5e_arrow_fmt(v);
-        cs->name = cname;
-        cs->flags = ARROW_FLAG_NULLABLE;
-        cs->release = w5e_arrow_schema_release;
-        schema_out->children[i] = cs;
-
-        int64_t null_cnt = 0;
-        uint8_t *bm = NULL;
-        if (v->valid) {
-            size_t bmlen = (size_t)((count + 7) / 8);
-            bm = (uint8_t *)calloc(bmlen ? bmlen : 1, 1);
-            for (uint64_t r = 0; r < count; r++) {
-                if (v->valid[r]) bm[r >> 3] |= (uint8_t)(1u << (r & 7));
-                else null_cnt++;
-            }
-            hold->bitmaps[i] = bm;
-        }
-
-        struct ArrowArray *ca = (struct ArrowArray *)calloc(1, sizeof *ca);
-        ca->length = (int64_t)count;
-        ca->null_count = null_cnt;
-        ca->release = w5e_arrow_child_release;
-        if (v->kind == W5V_BYTES) {
-            /* LargeUtf8/LargeBinary: buffers = [validity, int64 offsets[n+1], data] */
-            uint64_t *off = (uint64_t *)malloc((size_t)(count + 1) * sizeof(uint64_t));
-            off[0] = 0;
-            for (uint64_t r = 0; r < count; r++) off[r + 1] = v->ends[r];
-            hold->offsets[i] = off;
-            ca->n_buffers = 3;
-            const void **bp = (const void **)calloc(3, sizeof(const void *));
-            bp[0] = bm;
-            bp[1] = off;
-            bp[2] = v->bytes;
-            hold->bufptrs[i] = bp;
-            ca->buffers = bp;
-        } else {
-            ca->n_buffers = 2;
-            const void **bp = (const void **)calloc(2, sizeof(const void *));
-            bp[0] = bm;
-            bp[1] = v->data;
-            hold->bufptrs[i] = bp;
-            ca->buffers = bp;
-        }
-        array_out->children[i] = ca;
-    }
-    free(cidx);
+    for (uint32_t k = 0; k < np; k++) w5v_free(&v[k]);
+    free(plain); free(doc); free(v);
+    if (rc) { schema_out->release(schema_out); array_out->release(array_out); return -1; }
     return 0;
 }
 
-int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const struct ArrowArray *array,
-                   const W5Write *opts, char *err, size_t errlen) {
-    if (!path || !schema || !array || !schema->format || strcmp(schema->format, "+s") != 0 ||
-        schema->n_children != array->n_children || schema->n_children <= 0) {
-        if (err && errlen) snprintf(err, errlen, "expected non-empty Arrow struct (+s) schema/array");
-        return -1;
-    }
+/* an Arrow struct array as columns; what is made for them stays in keep, the rest belongs to the array */
+static int arrow_in(const struct ArrowSchema *schema, const struct ArrowArray *array, W5In **out, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
+    if (!schema || !array || !schema->format || strcmp(schema->format, "+s") != 0 || schema->n_children != array->n_children || schema->n_children <= 0)
+        return edit_fail(err, errlen, "expected non-empty Arrow struct (+s) schema/array");
     uint32_t nc = (uint32_t)schema->n_children;
     uint64_t rows = (uint64_t)array->length;
-    W5In *ins = (W5In *)calloc(nc, sizeof(W5In));
-    uint8_t **valids = (uint8_t **)calloc(nc, sizeof(uint8_t *));
-    uint64_t **ends_arr = (uint64_t **)calloc(nc, sizeof(uint64_t *));
-    if (!ins || !valids || !ends_arr) { free(ins); free(valids); free(ends_arr); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    W5In *ins = (W5In *)kalloc(keep, nc * sizeof *ins);
+    memset(ins, 0, nc * sizeof *ins);
 
     for (uint32_t c = 0; c < nc; c++) {
         const struct ArrowSchema *cs = schema->children[c];
         const struct ArrowArray *ca = array->children[c];
+        const int64_t from = ca->offset + array->offset;             /* a slice of the rows moves every column */
         W5In *in = &ins[c];
         const char *nm = cs->name ? cs->name : "";
         in->name = (const uint8_t *)nm;
         in->name_len = (uint32_t)strlen(nm);
         in->rows = rows;
-        if (ca->null_count > 0 && ca->buffers[0]) {
+        if (ca->null_count != 0 && ca->buffers[0]) {
             const uint8_t *bm = (const uint8_t *)ca->buffers[0];
-            uint8_t *v = (uint8_t *)malloc((size_t)(rows ? rows : 1));
+            uint8_t *v = (uint8_t *)kalloc(keep, rows + 1);
             for (uint64_t r = 0; r < rows; r++) {
-                uint64_t idx = r + (uint64_t)ca->offset;
+                uint64_t idx = r + (uint64_t)from;
                 v[r] = (uint8_t)((bm[idx >> 3] >> (idx & 7)) & 1u);
             }
-            valids[c] = v;
             in->valid = v;
         }
         const char *fmt = cs->format ? cs->format : "";
         if (!strcmp(fmt, "U") || !strcmp(fmt, "Z")) {
             in->kind = W5I_TEXT;
-            const int64_t *off = (const int64_t *)ca->buffers[1] + ca->offset;
+            const int64_t *off = (const int64_t *)ca->buffers[1] + from;
             const uint8_t *data = (const uint8_t *)ca->buffers[2];
-            uint64_t *e = (uint64_t *)malloc((size_t)(rows ? rows : 1) * sizeof(uint64_t));
-            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)off[r + 1];
-            ends_arr[c] = e;
-            in->bytes = data;
+            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
+            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
+            in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
             in->ends = e;
         } else if (!strcmp(fmt, "u") || !strcmp(fmt, "z")) {
             in->kind = W5I_TEXT;
-            const int32_t *off = (const int32_t *)ca->buffers[1] + ca->offset;
+            const int32_t *off = (const int32_t *)ca->buffers[1] + from;
             const uint8_t *data = (const uint8_t *)ca->buffers[2];
-            uint64_t *e = (uint64_t *)malloc((size_t)(rows ? rows : 1) * sizeof(uint64_t));
-            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)off[r + 1];
-            ends_arr[c] = e;
-            in->bytes = data;
+            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
+            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
+            in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
             in->ends = e;
+        } else if (!strcmp(fmt, "vu") || !strcmp(fmt, "vz")) {       /* 16 bytes a row: length, then the text or its first 4 bytes, buffer and place */
+            in->kind = W5I_TEXT;
+            const uint8_t *view = (const uint8_t *)ca->buffers[1] + 16 * from;
+            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8), all = 0;
+            for (uint64_t r = 0; r < rows; r++) { int32_t len; memcpy(&len, view + 16 * r, 4); if (!in->valid || in->valid[r]) all += (uint64_t)len; e[r] = all; }
+            uint8_t *q = (uint8_t *)kalloc(keep, all + 1);
+            for (uint64_t r = 0; r < rows; r++) {
+                uint64_t a = r ? e[r - 1] : 0, len = e[r] - a; int32_t w[4];
+                memcpy(w, view + 16 * r, 16);
+                memcpy(q + a, len > 12 ? (const uint8_t *)ca->buffers[2 + w[2]] + w[3] : view + 16 * r + 4, len);
+            }
+            in->bytes = q; in->ends = e;
         } else if (!strncmp(fmt, "ts", 2)) {
             in->kind = W5I_DATETIME;
-            in->unit = fmt[2] == 's' ? 0 : fmt[2] == 'm' ? 1 : fmt[2] == 'u' ? 2 : 3;
-            in->values = (const uint8_t *)ca->buffers[1] + (size_t)ca->offset * 8;
+            in->unit = fmt[2] == 's' ? 6 : fmt[2] == 'm' ? 7 : fmt[2] == 'u' ? 8 : 9;
+            const int64_t *x = (const int64_t *)ca->buffers[1] + from;
+            int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
+            for (uint64_t r = 0; r < rows; r++) d[r] = in->valid && !in->valid[r] ? INT64_MIN : x[r];
+            in->values = d; in->valid = NULL;
+        } else if (!strncmp(fmt, "d:", 2) && !strchr(strchr(fmt, ',') ? strchr(fmt, ',') + 1 : fmt, ',')) {      /* decimal128 whose values fit 64 bits */
+            in->kind = W5I_DECIMAL; in->places = strchr(fmt, ',') ? atoi(strchr(fmt, ',') + 1) : 0;
+            const int64_t *x = (const int64_t *)ca->buffers[1] + 2 * from;
+            int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
+            in->values = d;
+            for (uint64_t r = 0; r < rows; r++) {
+                d[r] = in->valid && !in->valid[r] ? 0 : x[2 * r];
+                if ((!in->valid || in->valid[r]) && x[2 * r + 1] != (x[2 * r] < 0 ? -1 : 0)) {
+                    return edit_fail(err, errlen, "column '%s': a decimal of more than 64 bits", nm);
+                }
+            }
+        } else if (!strcmp(fmt, "b")) {
+            in->kind = W5I_NUMBERS; in->nk = 'b'; in->nw = 1;
+            const uint8_t *x = (const uint8_t *)ca->buffers[1];
+            uint8_t *d = (uint8_t *)kalloc(keep, rows + 8);
+            for (uint64_t r = 0; r < rows; r++) { uint64_t k = r + (uint64_t)from; d[r] = (uint8_t)(x[k >> 3] >> (k & 7) & 1); }
+            in->values = d;
+        } else if (cs->dictionary && ca->dictionary && !strcmp(fmt, "I") && !strcmp(cs->dictionary->format, "U") && ca->dictionary->length > 0 && ca->dictionary->offset == 0) {
+            in->kind = W5I_LABELS; in->ordered = (cs->flags & 1) != 0;
+            in->codes = (const uint32_t *)ca->buffers[1] + from; in->nlevels = (uint32_t)ca->dictionary->length;
+            in->lends = (const uint64_t *)ca->dictionary->buffers[1] + 1; in->lbytes = (const uint8_t *)ca->dictionary->buffers[2];
         } else {
             in->kind = W5I_NUMBERS;
-            if (!strcmp(fmt, "b")) { in->nk = 'b'; in->nw = 1; }
+            if (cs->dictionary) fmt = "dictionary";
+            if (!strcmp(fmt, "e")) { in->nk = 'f'; in->nw = 2; }
             else if (!strcmp(fmt, "c")) { in->nk = 'i'; in->nw = 1; }
             else if (!strcmp(fmt, "s")) { in->nk = 'i'; in->nw = 2; }
             else if (!strcmp(fmt, "i")) { in->nk = 'i'; in->nw = 4; }
@@ -31073,18 +35702,91 @@ int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const str
             else if (!strcmp(fmt, "f")) { in->nk = 'f'; in->nw = 4; }
             else if (!strcmp(fmt, "g")) { in->nk = 'f'; in->nw = 8; }
             else {
-                for (uint32_t j = 0; j < nc; j++) { free(valids[j]); free(ends_arr[j]); }
-                free(valids); free(ends_arr); free(ins);
                 if (err && errlen) snprintf(err, errlen, "unsupported Arrow format '%s'", fmt);
                 return -1;
             }
-            in->values = (const uint8_t *)ca->buffers[1] + (size_t)ca->offset * (size_t)in->nw;
+            in->values = (const uint8_t *)ca->buffers[1] + (size_t)from * (size_t)in->nw;
         }
     }
+    *out = ins; *n = nc;
+    return 0;
+}
+int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const struct ArrowArray *array,
+                   const W5Write *opts, char *err, size_t errlen) {
+    if (!path) return edit_fail(err, errlen, "invalid argument");
+    W5Keep keep = {0}; W5In *in; uint32_t nc;
     W5Write w;
     if (opts) w = *opts; else w5_write_defaults(&w);
-    int rc = w5_write(path, ins, nc, &w, err, errlen);
-    for (uint32_t c = 0; c < nc; c++) { free(valids[c]); free(ends_arr[c]); }
-    free(valids); free(ends_arr); free(ins);
+    int rc = arrow_in(schema, array, &in, &nc, &keep, err, errlen);
+    if (!rc) rc = w5_write(path, in, nc, &w, err, errlen);
+    w5b_keep_free(&keep);
     return rc;
 }
+int w5sw_push_arrow(W5StreamWriter *sw, const struct ArrowSchema *schema, const struct ArrowArray *array, char *err, size_t errlen) {
+    W5Keep keep = {0}; W5In *in; uint32_t nc;
+    if (sw_ready(sw, err, errlen)) return -1;
+    int rc = arrow_in(schema, array, &in, &nc, &keep, err, errlen);
+    if (!rc) rc = w5sw_push(sw, in, nc, err, errlen);
+    w5b_keep_free(&keep);
+    return rc;
+}
+int w5sw_push_arrow_stream(W5StreamWriter *sw, struct ArrowArrayStream *st, char *err, size_t errlen) {
+    struct ArrowSchema sc; struct ArrowArray a;
+    if (sw_ready(sw, err, errlen)) return -1;
+    if (!st || !st->release) return edit_fail(err, errlen, "the Arrow stream is released");
+    memset(&sc, 0, sizeof sc);
+    int rc = 0;
+#define STREAM_FAIL() do { const char *t = st->get_last_error ? st->get_last_error(st) : NULL; rc = edit_fail(err, errlen, "Arrow stream: %s", t ? t : "it failed"); } while (0)
+    if (st->get_schema(st, &sc)) { STREAM_FAIL(); return rc; }
+    while (!rc) {
+        memset(&a, 0, sizeof a);
+        if (st->get_next(st, &a)) { STREAM_FAIL(); break; }
+        if (!a.release) break;                                       /* the end */
+        rc = w5sw_push_arrow(sw, &sc, &a, err, errlen);
+        a.release(&a);
+    }
+#undef STREAM_FAIL
+    if (sc.release) sc.release(&sc);
+    return rc;
+}
+
+typedef struct { W5Many *s; W5Scan *sc; int paths; char err[512]; } AwStream;
+static int aws_next(struct ArrowArrayStream *st, struct ArrowArray *out) {
+    AwStream *x = (AwStream *)st->private_data;
+    struct ArrowSchema sc; uint64_t n;
+    memset(out, 0, sizeof *out);
+    int more = scan_cut(x->sc, &n, x->err, sizeof x->err);
+    if (more <= 0) return more ? EIO : 0;
+    if (export_rows(x->s, x->sc->cols, x->sc->nc, x->sc->pos, n, x->sc->ids ? x->sc->ids + x->sc->pos : NULL, x->paths, &sc, out, x->err, sizeof x->err)) { memset(out, 0, sizeof *out); return EIO; }
+    sc.release(&sc);
+    scan_done(x->sc, n);
+    return 0;
+}
+static int aws_schema(struct ArrowArrayStream *st, struct ArrowSchema *out) {
+    AwStream *x = (AwStream *)st->private_data;
+    struct ArrowArray a;
+    if (export_rows(x->s, x->sc->cols, x->sc->nc, 0, 0, NULL, x->paths, out, &a, x->err, sizeof x->err)) { memset(out, 0, sizeof *out); return EIO; }
+    a.release(&a);
+    return 0;
+}
+static const char *aws_error(struct ArrowArrayStream *st) { AwStream *x = (AwStream *)st->private_data; return x->err[0] ? x->err : NULL; }
+static void aws_release(struct ArrowArrayStream *st) {
+    AwStream *x = (AwStream *)st->private_data;
+    w5scan_close(x->sc); w5set_close(x->s); free(x);
+    st->release = NULL; st->private_data = NULL;
+}
+int w5_arrow_stream(const char *path, int profile, uint64_t version, const W5ScanOpt *o, int paths, struct ArrowArrayStream *out, char *err, size_t errlen) {
+    if (!path || !o || !out) return edit_fail(err, errlen, "invalid argument");
+    memset(out, 0, sizeof *out);
+    if (paths && o->npreds) return edit_fail(err, errlen, "documents as typed columns cannot go with a filter");
+    AwStream *x = (AwStream *)edit_xcalloc(sizeof *x);
+    x->paths = paths;
+    if (!(x->s = w5set_open_at(path, profile, version, err, errlen))) { free(x); return -1; }
+    if (!(x->sc = w5scan_open_opt(x->s, o, err, errlen))) { w5set_close(x->s); free(x); return -1; }
+    *out = (struct ArrowArrayStream){aws_schema, aws_next, aws_error, aws_release, x};
+    return 0;
+}
+
+/* ---- the utils (utils/utils.h): part of this file, so that they can use what is static here */
+#define VCOL_UTILS_INSIDE
+#include "utils/utils.c"

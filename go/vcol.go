@@ -8,6 +8,8 @@ package vcol
 import "C"
 import (
 	"errors"
+	"fmt"
+	"io"
 	"unsafe"
 )
 
@@ -367,17 +369,830 @@ func (t *Table) Filter(preds []Pred, matchAll bool) ([]uint64, error) {
 	return out, nil
 }
 
-// DeleteRows atomically deletes sparse row IDs from path.
-func DeleteRows(path string, rowIDs []uint64) error {
-	if len(rowIDs) == 0 {
+// Change says how a change is made. The zero value is permanent: old values are not kept and are gone from the file when the call returns.
+type Change struct {
+	Versioned  bool   // keep a version of the table as it was before this change
+	Scope      string // a scope saved in the file: which of the touched cells the version keeps
+	Label      string // a text stored with the version
+	PurgeLater bool   // old values that no version keeps may stay in the bytes until the next fold
+}
+
+func optText(s string) *C.char {
+	if s == "" {
 		return nil
 	}
+	return C.CString(s)
+}
+
+// withOptions runs one change and returns the number of the version it made, 0 for none.
+func withOptions(path string, c Change, f func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int) (uint64, error) {
+	cp, scope, label := C.CString(path), optText(c.Scope), optText(c.Label)
+	made := (*C.uint64_t)(C.calloc(1, 8))
+	defer func() {
+		C.free(unsafe.Pointer(cp))
+		C.free(unsafe.Pointer(scope))
+		C.free(unsafe.Pointer(label))
+		C.free(unsafe.Pointer(made))
+	}()
+	var versioned, purge C.int
+	if c.Versioned {
+		versioned = 1
+	}
+	if c.PurgeLater {
+		purge = 1
+	}
+	w := C.w5_change_options(versioned, scope, label, purge, made)
+	defer C.free(unsafe.Pointer(w))
+	var errBuf [256]C.char
+	if f(cp, w, &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return 0, errFromBuf(&errBuf)
+	}
+	return uint64(*made), nil
+}
+
+// DeleteRows atomically deletes sparse row IDs from path.
+func DeleteRows(path string, rowIDs []uint64) error {
+	_, err := DeleteRowsWith(path, rowIDs, Change{})
+	return err
+}
+
+// DeleteRowsWith deletes rows and returns the number of the version it made, 0 for none.
+func DeleteRowsWith(path string, rowIDs []uint64, c Change) (uint64, error) {
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	return withOptions(path, c, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int {
+		return C.w5_delete_rows(cp, (*C.uint64_t)(unsafe.Pointer(&rowIDs[0])), C.uint64_t(len(rowIDs)), w, err, n)
+	})
+}
+
+// DropColumns removes columns by name.
+func DropColumns(path string, names []string, c Change) (uint64, error) {
+	if len(names) == 0 {
+		return 0, nil
+	}
+	arr := (**C.char)(C.calloc(C.size_t(len(names)), C.size_t(unsafe.Sizeof((*C.char)(nil)))))
+	list := unsafe.Slice(arr, len(names))
+	for k, n := range names {
+		list[k] = C.CString(n)
+	}
+	defer func() {
+		for _, p := range list {
+			C.free(unsafe.Pointer(p))
+		}
+		C.free(unsafe.Pointer(arr))
+	}()
+	return withOptions(path, c, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int {
+		return C.w5_drop_columns(cp, arr, C.uint32_t(len(names)), w, err, n)
+	})
+}
+
+// Compact folds waiting changes in and writes the file again.
+func Compact(path string) error {
+	_, err := withOptions(path, Change{}, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int { return C.w5_compact(cp, w, err, n) })
+	return err
+}
+
+// ChangesPending returns the number of change segments waiting for a fold and their bytes.
+func ChangesPending(path string) (changes, bytes uint64, err error) {
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	var a, b C.uint64_t
+	var errBuf [256]C.char
+	if C.w5_changes_pending(cp, &a, &b, &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return 0, 0, errFromBuf(&errBuf)
+	}
+	return uint64(a), uint64(b), nil
+}
+
+// VersionInfo describes a version: the table as it was right before change Version.
+type VersionInfo struct {
+	Version, Rows, Bytes uint64 // Rows: touched by the change
+	Time                 int64  // milliseconds since 1970
+	Pending              bool   // not folded yet
+	What, Label, Scope   string
+}
+
+// Versions lists the versions of a file.
+func Versions(path string) ([]VersionInfo, error) {
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	var p *C.W5VersionInfo
+	var n C.uint32_t
+	var errBuf [256]C.char
+	if C.w5_versions(cp, &p, &n, &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return nil, errFromBuf(&errBuf)
+	}
+	defer C.w5_versions_free(p, n)
+	out := make([]VersionInfo, 0, int(n))
+	for _, v := range unsafe.Slice(p, int(n)) {
+		out = append(out, VersionInfo{uint64(v.version), uint64(v.rows), uint64(v.bytes), int64(v.time), v.pending != 0, C.GoString(v.what), C.GoString(v.label), C.GoString(v.scope)})
+	}
+	return out, nil
+}
+
+// VersionsPack rewrites all history as small as possible; reading an old value undoes at most deep differences (0: 16).
+func VersionsPack(path string, deep uint32) error {
+	_, err := withOptions(path, Change{}, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int {
+		return C.w5_versions_pack(cp, C.uint32_t(deep), w, err, n)
+	})
+	return err
+}
+
+// VersionsDrop removes versions below before, from the bytes too.
+func VersionsDrop(path string, before uint64) error {
+	_, err := withOptions(path, Change{}, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int {
+		return C.w5_versions_drop(cp, C.uint64_t(before), w, err, n)
+	})
+	return err
+}
+
+// Diff says what differs between two versions (0: now), as JSON. scope may be empty.
+func Diff(path string, from, to uint64, scope string) (string, error) {
+	cp, sc := C.CString(path), optText(scope)
+	defer C.free(unsafe.Pointer(cp))
+	defer C.free(unsafe.Pointer(sc))
+	var b C.WJBuf
+	var errBuf [256]C.char
+	rc := C.w5_diff(cp, C.uint64_t(from), C.uint64_t(to), sc, &b, &errBuf[0], C.size_t(len(errBuf)))
+	defer C.free(unsafe.Pointer(b.p))
+	if rc != 0 {
+		return "", errFromBuf(&errBuf)
+	}
+	return string(C.GoBytes(unsafe.Pointer(b.p), C.int(b.n))), nil
+}
+
+// Scopes returns the scopes saved in a file, as JSON.
+func Scopes(path string) (string, error) {
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	var b C.WJBuf
+	var errBuf [256]C.char
+	rc := C.w5_scopes(cp, &b, &errBuf[0], C.size_t(len(errBuf)))
+	defer C.free(unsafe.Pointer(b.p))
+	if rc != 0 {
+		return "", errFromBuf(&errBuf)
+	}
+	return string(C.GoBytes(unsafe.Pointer(b.p), C.int(b.n))), nil
+}
+
+// Restore makes the table, or the cells of a saved scope, what it was right before change version.
+func Restore(path string, version uint64, scope string, c Change) (uint64, error) {
+	sc := optText(scope)
+	defer C.free(unsafe.Pointer(sc))
+	return withOptions(path, c, func(cp *C.char, w *C.W5Write, err *C.char, n C.size_t) C.int {
+		return C.w5_restore(cp, C.uint64_t(version), sc, w, err, n)
+	})
+}
+
+// OpenAt opens the table as it was right before change version (0: as it is now).
+func OpenAt(path string, version uint64) (*Table, error) {
 	cp := C.CString(path)
 	defer C.free(unsafe.Pointer(cp))
 	var errBuf [256]C.char
-	rc := C.w5_delete_rows(cp, (*C.uint64_t)(unsafe.Pointer(&rowIDs[0])), C.uint64_t(len(rowIDs)), nil, &errBuf[0], C.size_t(len(errBuf)))
+	p := C.w5set_open_at(cp, 2, C.uint64_t(version), &errBuf[0], C.size_t(len(errBuf)))
+	if p == nil {
+		return nil, errFromBuf(&errBuf)
+	}
+	return &Table{ptr: p}, nil
+}
+
+// Version returns the version this handle shows, 0 for the current table.
+func (t *Table) Version() uint64 { return uint64(C.w5set_version(t.ptr)) }
+
+// RowIDs returns the ids of rows: given once and kept while the row lives.
+func (t *Table) RowIDs(start, count uint64) ([]uint64, error) {
+	if start > t.Rows() || count > t.Rows()-start {
+		return nil, errors.New("rows out of range")
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	out := make([]uint64, count)
+	var errBuf [256]C.char
+	if C.w5set_row_ids(t.ptr, C.uint64_t(start), C.uint64_t(count), (*C.uint64_t)(unsafe.Pointer(&out[0])), &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return nil, errFromBuf(&errBuf)
+	}
+	return out, nil
+}
+
+// Column is one column of a batch. One of Ints, Floats and Bytes is set: Ints for whole numbers, bools, datetimes (in the unit of the column) and decimals (without the
+// point), Bytes for texts, files and label names, and as JSON text for every other type. Valid is nil when no row is null.
+type Column struct {
+	Name   string
+	Valid  []bool
+	Ints   []int64
+	Floats []float64
+	Bytes  [][]byte
+	Files  bool // writing: Bytes are image files, not texts
+}
+
+// ScanOptions says which rows and columns a scan reads. The zero value reads everything in batches of 65536 rows.
+type ScanOptions struct {
+	Cols                  []uint32
+	Start, Count          uint64 // Count 0: to the last row
+	BatchRows, BatchBytes uint64
+	Filter                []Pred
+	MatchAny              bool
+	Threads               int
+}
+
+// Scan reads a table in batches. The table must stay open.
+type Scan struct {
+	ptr  *C.W5Scan
+	t    *Table
+	cols []uint32
+	rows uint64
+}
+
+type arena struct{ p []unsafe.Pointer }
+
+func (a *arena) alloc(n int) unsafe.Pointer {
+	p := C.calloc(1, C.size_t(n+8))
+	a.p = append(a.p, p)
+	return p
+}
+func (a *arena) bytes(b []byte) *C.uint8_t {
+	p := a.alloc(len(b))
+	copy(unsafe.Slice((*byte)(p), len(b)), b)
+	return (*C.uint8_t)(p)
+}
+func (a *arena) free() {
+	for _, p := range a.p {
+		C.free(p)
+	}
+	a.p = nil
+}
+
+// Scan starts reading in batches.
+func (t *Table) Scan(o ScanOptions) (*Scan, error) {
+	var a arena
+	defer a.free()
+	cols := o.Cols
+	if len(cols) == 0 {
+		for c := uint32(0); c < t.NumCols(); c++ {
+			cols = append(cols, c)
+		}
+	}
+	co := (*C.W5ScanOpt)(a.alloc(int(unsafe.Sizeof(C.W5ScanOpt{}))))
+	cp := a.alloc(4 * len(cols))
+	copy(unsafe.Slice((*uint32)(cp), len(cols)), cols)
+	co.cols, co.nc = (*C.uint32_t)(cp), C.uint32_t(len(cols))
+	co.start, co.count = C.uint64_t(o.Start), C.uint64_t(o.Count)
+	co.batch_rows, co.batch_bytes, co.threads = C.uint64_t(o.BatchRows), C.uint64_t(o.BatchBytes), C.int(o.Threads)
+	if o.MatchAny {
+		co.match_any = 1
+	}
+	if n := len(o.Filter); n > 0 {
+		pp := a.alloc(n * int(unsafe.Sizeof(C.W5Pred{})))
+		ps := unsafe.Slice((*C.W5Pred)(pp), n)
+		for i, f := range o.Filter {
+			ps[i].col, ps[i].op = C.uint32_t(f.Col), C.uint8_t(f.Op)
+			ps[i].val, ps[i].val_len = a.bytes(f.Val), C.uint64_t(len(f.Val))
+			ps[i].val2, ps[i].val2_len = a.bytes(f.Val2), C.uint64_t(len(f.Val2))
+		}
+		co.preds, co.npreds = (*C.W5Pred)(pp), C.uint32_t(n)
+	}
+	var e [256]C.char
+	p := C.w5scan_open_opt(t.ptr, co, &e[0], C.size_t(len(e)))
+	if p == nil {
+		return nil, errFromBuf(&e)
+	}
+	return &Scan{ptr: p, t: t, cols: append([]uint32(nil), cols...)}, nil
+}
+
+// Next reads the next batch; io.EOF after the last one.
+func (s *Scan) Next() ([]Column, error) {
+	if s.ptr == nil {
+		return nil, errors.New("the scan is closed")
+	}
+	var a arena
+	defer a.free()
+	n := len(s.cols)
+	vp := (*C.W5Val)(a.alloc(n * int(unsafe.Sizeof(C.W5Val{}))))
+	var got C.uint64_t
+	var e [256]C.char
+	switch rc := C.w5scan_next(s.ptr, vp, &got, &e[0], C.size_t(len(e))); {
+	case rc < 0:
+		return nil, errFromBuf(&e)
+	case rc == 0:
+		s.rows = 0
+		return nil, io.EOF
+	}
+	s.rows = uint64(got)
+	out := make([]Column, n)
+	vs := unsafe.Slice(vp, n)
+	for i := range vs {
+		out[i] = goColumn(&vs[i], int(got))
+		out[i].Name = s.t.ColName(s.cols[i])
+		C.w5v_free(&vs[i])
+	}
+	return out, nil
+}
+
+func goColumn(v *C.W5Val, n int) (c Column) {
+	if v.valid != nil {
+		c.Valid = make([]bool, n)
+		for r, x := range unsafe.Slice((*uint8)(v.valid), n) {
+			c.Valid[r] = x != 0
+		}
+	}
+	ok := func(r int) bool { return c.Valid == nil || c.Valid[r] }
+	at := func(ends *C.uint64_t, r int) (a, b uint64) {
+		e := unsafe.Slice((*uint64)(ends), r+1)
+		if r > 0 {
+			a = e[r-1]
+		}
+		return a, e[r]
+	}
+	w := int(v.w)
+	switch {
+	case v.kind == C.W5V_BYTES:
+		c.Bytes = make([][]byte, n)
+		for r := range c.Bytes {
+			if a, b := at(v.ends, r); ok(r) {
+				c.Bytes[r] = C.GoBytes(unsafe.Add(unsafe.Pointer(v.bytes), a), C.int(b-a))
+			}
+		}
+	case v.kind == C.W5V_LABELS:
+		c.Bytes = make([][]byte, n)
+		for r, k := range unsafe.Slice((*uint32)(unsafe.Pointer(v.data)), n) {
+			if ok(r) && k < uint32(v.nlevels) {
+				a, b := at(v.lends, int(k))
+				c.Bytes[r] = C.GoBytes(unsafe.Add(unsafe.Pointer(v.lbytes), a), C.int(b-a))
+			}
+		}
+	case v.kind == C.W5V_DATETIME || v.kind == C.W5V_DECIMAL:
+		c.Ints = append([]int64(nil), unsafe.Slice((*int64)(unsafe.Pointer(v.data)), n)...)
+	case v.kind == C.W5V_NUMBERS && v.k == 'f' && w >= 4:
+		c.Floats = make([]float64, n)
+		for r := range c.Floats {
+			if w == 4 {
+				c.Floats[r] = float64(unsafe.Slice((*float32)(unsafe.Pointer(v.data)), n)[r])
+			} else {
+				c.Floats[r] = unsafe.Slice((*float64)(unsafe.Pointer(v.data)), n)[r]
+			}
+		}
+	case v.kind == C.W5V_NUMBERS && v.k != 'f':
+		c.Ints = make([]int64, n)
+		raw := unsafe.Slice((*uint8)(v.data), n*w)
+		for r := range c.Ints {
+			var x uint64
+			for k := w - 1; k >= 0; k-- {
+				x = x<<8 | uint64(raw[r*w+k])
+			}
+			if s := uint(64 - 8*w); v.k == 'i' {
+				c.Ints[r] = int64(x<<s) >> s
+			} else {
+				c.Ints[r] = int64(x)
+			}
+		}
+	default:
+		c.Bytes = make([][]byte, n)
+		var b C.WJBuf
+		for r := range c.Bytes {
+			b.n = 0
+			if ok(r) && C.w5v_json(v, C.uint64_t(r), 0, &b) == 0 {
+				c.Bytes[r] = C.GoBytes(unsafe.Pointer(b.p), C.int(b.n))
+			}
+		}
+		C.free(unsafe.Pointer(b.p))
+	}
+	return c
+}
+
+// Rows gives the row numbers of the last batch.
+func (s *Scan) Rows() []uint64 {
+	out := make([]uint64, s.rows)
+	if s.ptr != nil && s.rows > 0 {
+		C.w5scan_rows(s.ptr, (*C.uint64_t)(&out[0]))
+	}
+	return out
+}
+
+// Seek lets the next batch start at this row, or at the next one that passes the filter.
+func (s *Scan) Seek(row uint64) {
+	if s.ptr != nil {
+		C.w5scan_seek(s.ptr, C.uint64_t(row))
+		s.rows = 0
+	}
+}
+
+// Close ends the scan.
+func (s *Scan) Close() {
+	C.w5scan_close(s.ptr)
+	s.ptr = nil
+}
+
+// Value is one text, document or file read in pieces: an io.ReadSeekCloser. The table must stay open.
+type Value struct {
+	ptr      *C.W5Blob
+	at, size int64
+}
+
+// ErrNull is returned by OpenValue for a null.
+var ErrNull = errors.New("the value is null")
+
+// OpenValue opens one value for reading in pieces.
+func (t *Table) OpenValue(col uint32, row uint64) (*Value, error) {
+	var e [256]C.char
+	var b *C.W5Blob
+	var size C.uint64_t
+	switch C.w5blob_open(t.ptr, C.uint32_t(col), C.uint64_t(row), &b, &size, &e[0], C.size_t(len(e))) {
+	case 0:
+		return &Value{ptr: b, size: int64(size)}, nil
+	case 1:
+		return nil, ErrNull
+	}
+	return nil, errFromBuf(&e)
+}
+
+// Size is the size of the whole value.
+func (v *Value) Size() int64 { return v.size }
+
+func (v *Value) Read(p []byte) (int, error) {
+	if v.ptr == nil {
+		return 0, errors.New("the value is closed")
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var e [256]C.char
+	n := C.w5blob_read(v.ptr, (*C.uint8_t)(&p[0]), C.uint64_t(len(p)), &e[0], C.size_t(len(e)))
+	if n < 0 {
+		return 0, errFromBuf(&e)
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	v.at += int64(n)
+	return int(n), nil
+}
+
+func (v *Value) Seek(offset int64, whence int) (int64, error) {
+	if v.ptr == nil {
+		return 0, errors.New("the value is closed")
+	}
+	switch whence {
+	case io.SeekCurrent:
+		offset += v.at
+	case io.SeekEnd:
+		offset += v.size
+	}
+	if offset < 0 {
+		return 0, errors.New("negative position")
+	}
+	if offset > v.size {
+		offset = v.size
+	}
+	v.at = offset
+	C.w5blob_seek(v.ptr, C.uint64_t(offset))
+	return offset, nil
+}
+
+func (v *Value) Close() error {
+	C.w5blob_close(v.ptr)
+	v.ptr = nil
+	return nil
+}
+
+// WriteMode says what a Writer does with its rows.
+type WriteMode int
+
+const (
+	New    WriteMode = C.W5SW_NEW    // a new table, seen when Finish returns
+	Append WriteMode = C.W5SW_APPEND // rows at the end
+	Upsert WriteMode = C.W5SW_UPSERT // rows whose key is there take the place of the old ones
+	Update WriteMode = C.W5SW_UPDATE // values of rows given by number
+	Delete WriteMode = C.W5SW_DELETE // rows given by number, all at Finish
+)
+
+// WriterOptions of a Writer. Zero sizes mean segments of 2^20 rows or 64 MiB.
+type WriterOptions struct {
+	Mode                  WriteMode
+	Key                   string
+	BatchRows, BatchBytes uint64
+	Change                Change
+}
+
+// Writer writes rows in batches of any size. End it with Finish or Abort.
+type Writer struct {
+	ptr  *C.W5StreamWriter
+	keep arena
+	made *C.uint64_t
+}
+
+// NewWriter opens a writer.
+func NewWriter(path string, o WriterOptions) (*Writer, error) {
+	w := &Writer{}
+	text := func(s string) *C.char {
+		if s == "" {
+			return nil
+		}
+		return (*C.char)(unsafe.Pointer(w.keep.bytes([]byte(s))))
+	}
+	w.made = (*C.uint64_t)(w.keep.alloc(8))
+	var versioned, purge C.int
+	if o.Change.Versioned {
+		versioned = 1
+	}
+	if o.Change.PurgeLater {
+		purge = 1
+	}
+	opts := C.w5_change_options(versioned, text(o.Change.Scope), text(o.Change.Label), purge, w.made)
+	defer C.free(unsafe.Pointer(opts))
+	so := (*C.W5StreamOpt)(w.keep.alloc(int(unsafe.Sizeof(C.W5StreamOpt{}))))
+	so.mode, so.key, so.batch_rows, so.batch_bytes = C.int(o.Mode), text(o.Key), C.uint64_t(o.BatchRows), C.uint64_t(o.BatchBytes)
+	var e [256]C.char
+	if w.ptr = C.w5sw_open_opt(text(path), opts, so, &e[0], C.size_t(len(e))); w.ptr == nil {
+		w.keep.free()
+		return nil, errFromBuf(&e)
+	}
+	return w, nil
+}
+
+func (a *arena) columns(cols []Column) (*C.W5In, error) {
+	p := a.alloc(len(cols) * int(unsafe.Sizeof(C.W5In{})))
+	for i, in := 0, unsafe.Slice((*C.W5In)(p), len(cols)); i < len(cols); i++ {
+		c := &cols[i]
+		n := len(c.Ints) + len(c.Floats) + len(c.Bytes)
+		if (c.Ints != nil && c.Floats != nil) || (c.Bytes != nil && (c.Ints != nil || c.Floats != nil)) || (c.Valid != nil && len(c.Valid) != n) {
+			return nil, fmt.Errorf("column %q: one of Ints, Floats and Bytes, and as many Valid", c.Name)
+		}
+		in[i].name, in[i].name_len, in[i].rows = a.bytes([]byte(c.Name)), C.uint32_t(len(c.Name)), C.uint64_t(n)
+		if c.Valid != nil {
+			v := unsafe.Slice((*uint8)(a.alloc(n)), n)
+			for r, ok := range c.Valid {
+				if ok {
+					v[r] = 1
+				}
+			}
+			in[i].valid = (*C.uint8_t)(unsafe.SliceData(v))
+		}
+		in[i].kind = C.W5I_NUMBERS
+		in[i].nw = 8
+		switch {
+		case c.Bytes != nil:
+			size := 0
+			for _, b := range c.Bytes {
+				size += len(b)
+			}
+			data, ends, at := unsafe.Slice((*byte)(a.alloc(size)), size), unsafe.Slice((*uint64)(a.alloc(8*n)), n), 0
+			for r, b := range c.Bytes {
+				at += copy(data[at:], b)
+				ends[r] = uint64(at)
+			}
+			in[i].kind = C.W5I_TEXT
+			if c.Files {
+				in[i].kind = C.W5I_FILES
+				in[i].arr.code = 0xE1
+			}
+			in[i].bytes, in[i].ends = (*C.uint8_t)(unsafe.SliceData(data)), (*C.uint64_t)(unsafe.SliceData(ends))
+		case c.Floats != nil:
+			in[i].nk = 'f'
+			v := a.alloc(8 * n)
+			copy(unsafe.Slice((*float64)(v), n), c.Floats)
+			in[i].values = v
+		default:
+			in[i].nk = 'i'
+			v := a.alloc(8 * n)
+			copy(unsafe.Slice((*int64)(v), n), c.Ints)
+			in[i].values = v
+		}
+	}
+	return (*C.W5In)(p), nil
+}
+
+func (w *Writer) push(rows []uint64, cols []Column, begin bool) error {
+	if w.ptr == nil {
+		return errors.New("the writer is closed")
+	}
+	var a arena
+	defer a.free()
+	var in *C.W5In
+	if len(cols) > 0 {
+		var err error
+		if in, err = a.columns(cols); err != nil {
+			return err
+		}
+	}
+	var ids *C.uint64_t
+	if rows != nil {
+		p := a.alloc(8 * len(rows))
+		copy(unsafe.Slice((*uint64)(p), len(rows)), rows)
+		ids = (*C.uint64_t)(p)
+	}
+	var e [256]C.char
+	var rc C.int
+	if begin {
+		rc = C.w5sw_begin(w.ptr, ids, in, C.uint32_t(len(cols)), &e[0], C.size_t(len(e)))
+	} else {
+		rc = C.w5sw_push_rows(w.ptr, ids, C.uint64_t(len(rows)), in, C.uint32_t(len(cols)), &e[0], C.size_t(len(e)))
+	}
 	if rc != 0 {
-		return errFromBuf(&errBuf)
+		return errFromBuf(&e)
 	}
 	return nil
+}
+
+// Write adds rows.
+func (w *Writer) Write(cols []Column) error { return w.push(nil, cols, false) }
+
+// WriteRows gives new values for rows by number (Update), or with cols nil the rows to delete (Delete).
+func (w *Writer) WriteRows(rows []uint64, cols []Column) error { return w.push(rows, cols, false) }
+
+// WriteFrom adds one row whose value in column col (an index into cols) comes from r in pieces. rows: nil, or for Update the number of the row.
+func (w *Writer) WriteFrom(rows []uint64, cols []Column, col uint32, r io.Reader) error {
+	if err := w.push(rows, cols, true); err != nil {
+		return err
+	}
+	var e [256]C.char
+	buf := make([]byte, 1<<18)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 && C.w5sw_more(w.ptr, C.uint32_t(col), (*C.uint8_t)(&buf[0]), C.uint64_t(n), &e[0], C.size_t(len(e))) != 0 {
+			return errFromBuf(&e)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err // the row stays open: Abort is all that is left
+		}
+	}
+	if C.w5sw_end(w.ptr, &e[0], C.size_t(len(e))) != 0 {
+		return errFromBuf(&e)
+	}
+	return nil
+}
+
+// WriteScan adds all that is left of a scan, batch by batch.
+func (w *Writer) WriteScan(s *Scan) error {
+	if w.ptr == nil || s.ptr == nil {
+		return errors.New("the writer or the scan is closed")
+	}
+	var e [256]C.char
+	if C.w5sw_push_scan(w.ptr, s.ptr, &e[0], C.size_t(len(e))) != 0 {
+		return errFromBuf(&e)
+	}
+	return nil
+}
+
+// Flush writes the waiting rows now.
+func (w *Writer) Flush() error {
+	if w.ptr == nil {
+		return errors.New("the writer is closed")
+	}
+	var e [256]C.char
+	if C.w5sw_flush(w.ptr, &e[0], C.size_t(len(e))) != 0 {
+		return errFromBuf(&e)
+	}
+	return nil
+}
+
+// Finish writes the rest and returns the number of rows.
+func (w *Writer) Finish() (uint64, error) {
+	if w.ptr == nil {
+		return 0, errors.New("the writer is closed")
+	}
+	var e [256]C.char
+	var n C.uint64_t
+	rc := C.w5sw_finish(w.ptr, &n, &e[0], C.size_t(len(e)))
+	w.ptr = nil
+	w.keep.free()
+	if rc != 0 {
+		return 0, errFromBuf(&e)
+	}
+	return uint64(n), nil
+}
+
+// Abort drops the rows that are not written yet; a new table does not appear. Does nothing after Finish.
+func (w *Writer) Abort() {
+	if w.ptr != nil {
+		C.w5sw_abort(w.ptr)
+		w.ptr = nil
+		w.keep.free()
+	}
+}
+
+// Range is Count rows from Start on.
+type Range struct{ Start, Count uint64 }
+
+// ReadRanges reads many ranges of rows and many columns (nil: all) in one call: the rows of all ranges one after another.
+func (t *Table) ReadRanges(cols []uint32, ranges []Range) ([]Column, error) {
+	if cols == nil {
+		for c := uint32(0); c < t.NumCols(); c++ {
+			cols = append(cols, c)
+		}
+	}
+	var a arena
+	defer a.free()
+	n, total := len(cols), uint64(0)
+	cp := a.alloc(4 * n)
+	copy(unsafe.Slice((*uint32)(cp), n), cols)
+	rp := a.alloc(16 * len(ranges))
+	copy(unsafe.Slice((*Range)(rp), len(ranges)), ranges)
+	for _, r := range ranges {
+		total += r.Count
+	}
+	vp := (*C.W5Val)(a.alloc(n * int(unsafe.Sizeof(C.W5Val{}))))
+	var e [256]C.char
+	if C.w5set_read_ranges(t.ptr, (*C.uint32_t)(cp), C.uint32_t(n), (*C.W5Range)(rp), C.uint64_t(len(ranges)), 0, vp, &e[0], C.size_t(len(e))) != 0 {
+		return nil, errFromBuf(&e)
+	}
+	out, vs := make([]Column, n), unsafe.Slice(vp, n)
+	for i := range vs {
+		if total > 0 {
+			out[i] = goColumn(&vs[i], int(total))
+		}
+		out[i].Name = t.ColName(cols[i])
+		C.w5v_free(&vs[i])
+	}
+	return out, nil
+}
+
+// FindMany looks up many keys in one pass over a column: the row numbers of every key.
+func (t *Table) FindMany(col uint32, keys Column) ([][]uint64, error) {
+	var a arena
+	defer a.free()
+	in, err := a.columns([]Column{keys})
+	if err != nil {
+		return nil, err
+	}
+	n := int(in.rows)
+	ends := (*C.uint64_t)(a.alloc(8 * n))
+	var rows *C.uint64_t
+	var e [256]C.char
+	if C.w5set_find_many(t.ptr, C.uint32_t(col), in, &rows, ends, &e[0], C.size_t(len(e))) != 0 {
+		return nil, errFromBuf(&e)
+	}
+	defer C.free(unsafe.Pointer(rows))
+	out, from := make([][]uint64, n), uint64(0)
+	for i, end := range unsafe.Slice((*uint64)(ends), n) {
+		if end > from {
+			out[i] = append([]uint64(nil), unsafe.Slice((*uint64)(rows), end)[from:]...)
+		}
+		from = end
+	}
+	return out, nil
+}
+
+// Op is one change of Apply: Mode is Append (Cols), Upsert (Key, Cols), Update (Rows, Cols) or Delete (Rows).
+type Op struct {
+	Mode WriteMode
+	Key  string
+	Rows []uint64
+	Cols []Column
+}
+
+// Apply makes many changes as one: all of them or none, and at most one version. Row numbers are those of the table before the call. It returns the version made, or 0.
+func Apply(path string, ops []Op, ch Change) (uint64, error) {
+	var a arena
+	defer a.free()
+	p := a.alloc(len(ops) * int(unsafe.Sizeof(C.W5Op{})))
+	for i, o := range ops {
+		x := &unsafe.Slice((*C.W5Op)(p), len(ops))[i]
+		switch o.Mode {
+		case Append:
+			x.op = C.W5OP_APPEND
+		case Upsert:
+			x.op = C.W5OP_UPSERT
+			x.key = (*C.char)(unsafe.Pointer(a.bytes([]byte(o.Key))))
+		case Update:
+			x.op = C.W5OP_UPDATE
+		case Delete:
+			x.op = C.W5OP_DELETE
+		}
+		rp := a.alloc(8 * len(o.Rows))
+		copy(unsafe.Slice((*uint64)(rp), len(o.Rows)), o.Rows)
+		x.rows, x.nrows = (*C.uint64_t)(rp), C.uint64_t(len(o.Rows))
+		if len(o.Cols) > 0 {
+			in, err := a.columns(o.Cols)
+			if err != nil {
+				return 0, err
+			}
+			x.in, x.ncols = in, C.uint32_t(len(o.Cols))
+		}
+	}
+	var versioned, purge C.int
+	if ch.Versioned {
+		versioned = 1
+	}
+	if ch.PurgeLater {
+		purge = 1
+	}
+	text := func(s string) *C.char {
+		if s == "" {
+			return nil
+		}
+		return (*C.char)(unsafe.Pointer(a.bytes([]byte(s))))
+	}
+	made := (*C.uint64_t)(a.alloc(8))
+	opts := C.w5_change_options(versioned, text(ch.Scope), text(ch.Label), purge, made)
+	defer C.free(unsafe.Pointer(opts))
+	var e [512]C.char
+	if C.w5_apply(text(path), (*C.W5Op)(p), C.uint32_t(len(ops)), opts, &e[0], C.size_t(len(e))) != 0 {
+		return 0, errors.New(C.GoString(&e[0]))
+	}
+	return uint64(*made), nil
 }

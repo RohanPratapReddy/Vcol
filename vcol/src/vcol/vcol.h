@@ -856,7 +856,7 @@ int v9_verify(V9File *f, char *err, size_t errlen);
 
 enum { V5_LOAD = 0, V5_ZSTD = 1, V5_PLANES = 2, V5_ADD = 3, V5_DELTA = 4, V5_DICT = 5, V5_CONST = 6, V5_SPLAT = 7, V5_RUNS = 8, V5_BITS = 9,
        V5_SPARSE = 0x0A, V5_COPY = 0x0B, V5_HUFFMAN = 0x0C, V5_ANS = 0x0D, V5_MARKOV = 0x0E, V5_RANGE = 0x0F,
-       V5_PREDICT = 0x10, V5_GSRVQ = 0x11, V5_ATOMS = 0x12, V5_PATCH = 0x13, V5_WAVE = 0x14, V5_PATCHIN = 0x15, V5_SCALE = 0x16, V5_JOIN = 0x17, V5_MOTION = 0x18, V5_TOKENS = 0x19, V5_SYMBOLS = 0x1A, V5_SIZES = 0x1B, V5_FILTER = 0x1C, V5_GREEN = 0x1D, V5_TIMES = 0x1E, V5_LZMA = 0x20, V5_EMIT = 0xFF };
+       V5_PREDICT = 0x10, V5_GSRVQ = 0x11, V5_ATOMS = 0x12, V5_PATCH = 0x13, V5_WAVE = 0x14, V5_PATCHIN = 0x15, V5_SCALE = 0x16, V5_JOIN = 0x17, V5_MOTION = 0x18, V5_TOKENS = 0x19, V5_SYMBOLS = 0x1A, V5_SIZES = 0x1B, V5_FILTER = 0x1C, V5_GREEN = 0x1D, V5_TIMES = 0x1E, V5_LZMA = 0x20, V5_TEXT = 0x21, V5_EMIT = 0xFF };
 enum { V5M_VALUES = 1, V5M_ZDICT = 3, V5M_MARKOV = 4, V5M_TENSOR = 7, V5M_ATOMS = 8, V5M_WAVE = 9, V5M_WORDS = 10, V5M_SIZES = 11 };
 #define V5_NONE 0xFFFFFFFFu
 
@@ -957,6 +957,13 @@ int v5o_huffman(const uint8_t *p, uint64_t len, uint8_t *out, uint64_t n);      
 int v5o_range(const uint8_t *p, uint64_t len, unsigned back, uint8_t *out, uint64_t n);
 int v5o_lzma(const uint8_t *p, uint64_t len, uint32_t arg, uint8_t *out, uint64_t n);     /* raw LZMA2, p: after the 4 byte size; arg: see SPEC 19.5 */
 int v5_lzma_arg_ok(uint32_t arg);
+int v5o_text(const uint8_t *p, uint64_t len, uint32_t arg, uint8_t *out, uint64_t n);     /* the slow text model, p: after the 4 byte size; see SPEC 19.5 */
+int64_t v5_text_pack(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, uint32_t *arg);
+uint32_t v5_text_arg(size_t n);
+/* JPEG files about a fifth smaller, back byte for byte (SPEC 19.14). pack: -> size of *out (malloc), or -1: not a JPEG of the kinds done, damaged, or not smaller */
+int64_t w5_jpeg_pack(const uint8_t *src, uint64_t n, uint8_t **out);
+int w5_jpeg_size(const uint8_t *p, uint64_t n, uint64_t *size);             /* the size of the file it came from */
+int w5_jpeg_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size);
 uint32_t v5_lzma_arg(size_t n);
 /* n bytes -> 4 byte size + raw LZMA2 at preset 9 extreme; *arg: the argument of the instruction. -1: no room or an error */
 int64_t v5_lzma(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, uint32_t *arg);
@@ -1549,7 +1556,8 @@ typedef struct { uint32_t parent; uint64_t rows; uint32_t ends; } W5Space;
 /* ---- options (vcol.v5.write) */
 typedef struct {
     int level, optimize, exact, words, cut, threads, lw, depth;   /* optimize: 0, 1 size */
-    double ns_byte;
+    double ns_byte;               /* what a byte in the file may cost: 1e6 when size is optimized */
+    double read_ns;               /* what fetching a byte takes at the asked read speed */
     uint64_t chunk_bytes, sample;
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
 } W5Opt;
@@ -1778,7 +1786,21 @@ typedef struct {
     uint32_t nhash_dir;
     uint8_t fec_pct;              /* optional systematic Cauchy RS FEC redundancy percentage (0 = off, 1..50) */
     uint32_t max_shred_cols;      /* max promoted W5R_PATH columns per document column (0 = default 256) */
+    /* changes of a file (w5_update, w5_delete, w5_delete_rows, w5_upsert, w5_append, w5_append_columns, w5_drop_columns, w5_restore) */
+    int versioned;                /* 0: permanent, old values are not kept; 1: this change keeps a version */
+    const struct W5Scope *scope;  /* with versioned = 1: which of the touched cells to keep (NULL: all) */
+    const char *scope_name;       /* or a scope saved in the file */
+    const char *version_label;    /* a text stored with the version */
+    int purge;                    /* W5_PURGE_NOW: old values that no version keeps are gone from the file when the call returns; W5_PURGE_LATER: at the next fold */
+    uint32_t max_changes;         /* change segments that may wait before a change folds them in (0: 64) */
+    uint64_t *version_made;       /* out: the number of the new version */
 } W5Write;
+enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1 };
+/* a scope: cells = rows x columns, several parts together. Rows by id (w5set_row_ids), by tests on columns, or both. A name "doc.orders[].sku" of a document column doc and a path
+ * in it means the documents whose value at that path changes; the version keeps those documents whole */
+typedef struct { const char *col; uint8_t op; const uint8_t *val; uint64_t val_len; const uint8_t *val2; uint64_t val2_len; } W5ScopeTest;   /* op: W5_OP_* */
+typedef struct { const uint64_t *rows; uint64_t nrows; const char *const *cols; uint32_t ncols; const W5ScopeTest *tests; uint32_t ntests; } W5ScopePart;   /* NULL rows, 0 cols: all */
+typedef struct W5Scope { const W5ScopePart *parts; uint32_t nparts; } W5Scope;
 void w5_write_defaults(W5Write *w);
 int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
 
@@ -1867,7 +1889,7 @@ uint8_t w5_format_of(const uint8_t *d, uint64_t n);
  * W5Many reads a plain file or a container as one table. */
 
 #define W5BOX_TRAILER 72
-typedef struct { uint64_t off, len, row_start, nrows; uint32_t group, footer_crc; } W5Seg;
+typedef struct { uint64_t off, len, row_start, nrows; uint32_t group, footer_crc, flags, reserved; } W5Seg;   /* flags: 0 data, 1 a change not yet folded in, 2 history */
 typedef struct { uint64_t gen, prev, entries_off, rows, end; uint32_t ngroups, nseg; W5Seg *seg; } W5Trailer;
 
 int w5box_is(const char *path);                                       /* 1: a container, 0: not, -1: cannot read */
@@ -1886,6 +1908,8 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen);
 int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 /* extended append supporting explicit column group assignment and increasing ngroups (zero-rewrite column append) */
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
+/* the same with flags for every new segment: 1 a change, 2 history (a file with one of them gets trailer version 4) */
+int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 /* every generation's trailer and list, zero padding between, every segment verified -> 0 */
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen);
 /* finds what an interrupted append left; fix: cut the file back there (backup: a copy first). status: "ok", "repairable", "repaired", or why not */
@@ -1903,15 +1927,27 @@ const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len);
 uint32_t w5set_col_dtype(const W5Many *s, uint32_t col);
 int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len);
 int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen);
+/* Many ranges of rows and many columns in one call: outs[c] holds the rows of all ranges one after another. threads 0: as many as useful. */
+typedef struct { uint64_t start, count; } W5Range;
+int w5set_read_ranges(W5Many *s, const uint32_t *cols, uint32_t nc, const W5Range *ranges, uint64_t nranges, int threads, W5Val *outs, char *err, size_t errlen);
 int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int threads, W5Val *outs, char *err, size_t errlen);
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen);
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen);
 int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t low_len, const uint8_t *high, uint64_t high_len, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int w5set_verify(W5Many *s, char *err, size_t errlen);
+/* the lookups of w5r_url_find_domain, w5r_phone_find_cc and w5r_raw_yaml over all segments, with changes laid over them */
+int w5set_url_find_domain(W5Many *s, uint32_t col, const char *domain, const char *suffix, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+int w5set_phone_find_cc(W5Many *s, uint32_t col, const char *cc, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+int w5set_raw_yaml(W5Many *s, uint32_t col, uint64_t row, WJBuf *out, char *err, size_t errlen);
+/* the table as it was before change `version` (w5_versions lists them): every w5set_ function reads it. Old values that were not kept are refused */
+W5Many *w5set_open_at(const char *path, int profile, uint64_t version, char *err, size_t errlen);
+uint64_t w5set_version(const W5Many *s);                              /* 0: the table as it is now */
+/* one byte per row: 1 the value can be read, 0 it is an old value that was not kept */
+int w5set_kept(W5Many *s, uint32_t col, uint64_t start, uint64_t count, uint8_t *out, char *err, size_t errlen);
 
 /* Changing a version 5 file or container: append rows, update rows, delete rows, compact (vcol.v5.append / update / delete / compact).
- * append adds a segment after the last byte; update, delete and compact write the table again, under another name first, and replace the file at once. */
+ * every change is appended; a fold writes the table again, under another name first, and replaces the file at once. */
 
 /* the values of column k of a table as write takes them; the memory stays in *keep (and *hold) until w5b_keep_free */
 int w5_column_in(W5Many *s, uint32_t k, W5In *out, W5Keep *keep, char *err, size_t errlen);
@@ -1922,14 +1958,39 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
 int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen);
 /* Forward Error Correction ("FEC5"): systematic Cauchy Reed-Solomon over GF(2^8) appended at EOF */
 int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen);
+uint8_t w5_fec_pct(const char *path);                                 /* the redundancy of a file, 0: none */
 int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen);
 int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen);
 /* rows [start, start + rows of in) of the columns named in `in` get these values; other columns stay */
 int w5_update(const char *path, uint64_t start, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
 /* takes rows [start, start + count) out */
 int w5_delete(const char *path, uint64_t start, uint64_t count, const W5Write *w, char *err, size_t errlen);
-/* writes a container (or file) again as one file; lossy values are kept as they are now */
+/* the same for single rows, in any order */
+int w5_update_rows(const char *path, const uint64_t *rows, uint64_t nrows, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
+int w5_drop_columns(const char *path, const char *const *names, uint32_t n, const W5Write *w, char *err, size_t errlen);
+/* folds waiting changes in: writes a container (or file) again as one segment, with its history if it has versions; lossy values are kept as they are now */
 int w5_compact(const char *path, const W5Write *w, char *err, size_t errlen);
+
+/* options for a change without the struct above, for callers in other languages; free() it. The texts must live as long as it is used */
+W5Write *w5_change_options(int versioned, const char *scope, const char *label, int purge, uint64_t *version_made);
+int w5set_fields(W5Many *s, uint32_t col, WJBuf *out, char *err, size_t errlen);                          /* the paths of a document column, as JSON */
+/* Versions. Version v is the table as it was before change v; w5set_open_at reads it */
+typedef struct { uint64_t version, rows, bytes; int64_t time; int pending; char *what, *label, *scope; } W5VersionInfo;   /* rows: touched; time: ms since 1970; pending: not folded yet */
+int w5_versions(const char *path, W5VersionInfo **out, uint32_t *n, char *err, size_t errlen);
+void w5_versions_free(W5VersionInfo *v, uint32_t n);
+int w5_versions_drop(const char *path, uint64_t before, const W5Write *w, char *err, size_t errlen);     /* versions below `before` go, from the bytes too */
+/* writes all versions again in as few and as small history images as possible. deep: how many old values in a row may be stored as differences (0: 16); more: smaller, older versions read slower */
+int w5_versions_pack(const char *path, uint32_t deep, const W5Write *w, char *err, size_t errlen);
+int w5_changes_pending(const char *path, uint64_t *changes, uint64_t *bytes, char *err, size_t errlen);  /* for a job that folds when nothing else is going on */
+/* what differs between two versions (0: now), as JSON: row ids added and removed, columns added and removed, and per column the ids of rows whose value differs */
+int w5_diff(const char *path, uint64_t from, uint64_t to, const char *scope_name, WJBuf *out, char *err, size_t errlen);
+/* makes the table (or the cells of a saved scope) what it was before change `version`; w says whether that is a version too */
+int w5_restore(const char *path, uint64_t version, const char *scope_name, const W5Write *w, char *err, size_t errlen);
+int w5_scope_save(const char *path, const char *name, const W5Scope *s, char *err, size_t errlen);
+int w5_scope_drop(const char *path, const char *name, char *err, size_t errlen);
+int w5_scopes(const char *path, WJBuf *out, char *err, size_t errlen);                                   /* JSON {name: parts} */
+/* the ids of rows: given once, kept while the row lives, whatever is deleted around it */
+int w5set_row_ids(W5Many *s, uint64_t start, uint64_t count, uint64_t *out, char *err, size_t errlen);
 
 /* Detached Ed25519 signatures of whole files, see w5sign.c. All return 0 or -1 with a message in err. fp: the key's fingerprint, 64 hex digits. */
 
@@ -2026,6 +2087,8 @@ int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, lev
 #define W5_CAP_ARROW_C     (1ull << 8)
 #define W5_CAP_VIRTUAL_IO  (1ull << 9)
 #define W5_CAP_SIMD_X86    (1ull << 10)
+#define W5_CAP_TEXT        (1ull << 11)
+#define W5_CAP_JPEG        (1ull << 12)
 
 const char *w5_version(void);
 uint64_t w5_capabilities(void);
@@ -2101,6 +2164,69 @@ int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all,
 int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen);
 int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen);
 
+/* Many keys in one pass over a column: the rows with key k are (*rows)[k ? ends[k - 1] : 0 .. ends[k]), in order. ends has room for keys->rows numbers, *rows is freed
+ * with free(). A null key finds nothing. The types of keys are those of w5_upsert. */
+int w5set_find_many(W5Many *s, uint32_t col, const W5In *keys, uint64_t **rows, uint64_t *ends, char *err, size_t errlen);
+
+/* Many changes in one: all of them or none, one change segment and at most one version however many there are. Row numbers are those of the table before the call.
+ * The operations count in their order: of a cell updated twice the last value stays, and a row gives way to a later upsert with its key; a deleted row stays deleted.
+ * All upserts of a call use one key column. */
+enum { W5OP_APPEND = 1, W5OP_UPDATE = 2, W5OP_DELETE = 3, W5OP_UPSERT = 4 };
+typedef struct {
+    int op;
+    const uint64_t *rows; uint64_t nrows;       /* update, delete */
+    const W5In *in; uint32_t ncols;             /* append, update, upsert */
+    const char *key;                            /* upsert */
+} W5Op;
+int w5_apply(const char *path, const W5Op *ops, uint32_t nops, const W5Write *opts, char *err, size_t errlen);
+
+/* ---- Streams: tables larger than memory, in batches (rows) and in pieces (the bytes of one long value). SPEC 19.15 */
+
+/* Reading in batches. A batch ends at batch_rows rows, or before that where its values would take more than batch_bytes (always at least one row). Texts and files are measured
+ * before they are read; other types of varying size (split documents, arrays of varying shape, clips) by the mean of what was read before */
+typedef struct {
+    const uint32_t *cols; uint32_t nc;          /* 0: all columns */
+    uint64_t start, count;                      /* rows of the table; count 0: to the last one */
+    uint64_t batch_rows, batch_bytes;           /* 0: 65536 rows, no limit in bytes */
+    const W5Pred *preds; uint32_t npreds;       /* only rows that pass (w5set_filter) */
+    int match_any;                              /* 1: one test is enough, 0: all */
+    int threads;
+} W5ScanOpt;
+W5Scan *w5scan_open_opt(W5Many *s, const W5ScanOpt *o, char *err, size_t errlen);       /* s must stay open. Read with w5scan_next */
+uint64_t w5scan_rows(const W5Scan *sc, uint64_t *out);                                  /* the row numbers of the last batch (out may be NULL) -> how many */
+void w5scan_seek(W5Scan *sc, uint64_t row);                                             /* the next batch starts at this row of the table, or the next one that passes */
+
+/* One value in pieces: a text, document or file. Only what a piece needs is decoded, so a value may be larger than memory and than the limit (a split document and a JPEG file in
+ * its smaller form are held whole). Bytes as they are stored: texts are not tested for UTF-8 here. s must stay open and is used by the reads */
+typedef struct W5Blob W5Blob;
+int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *size, char *err, size_t errlen);       /* 0, 1: the value is null (*out NULL), -1 */
+int64_t w5blob_read(W5Blob *b, uint8_t *out, uint64_t cap, char *err, size_t errlen);   /* -> bytes, 0 at the end, -1 */
+void w5blob_seek(W5Blob *b, uint64_t at);
+uint64_t w5blob_size(const W5Blob *b);
+void w5blob_close(W5Blob *b);
+
+/* Writing in batches of any size: rows are gathered and written once batch_rows or batch_bytes are waiting. What the options point to must live until the end.
+ * NEW: the table appears under its name at w5sw_finish, all at once; until then, and after w5sw_abort or a failure, a file of that name stays as it was.
+ * APPEND, UPSERT, UPDATE: what has been written out stays, each time as one change (with versioned = 1: one version). Append to a path without a file makes a new table.
+ *   Of rows with one key (upsert) or number (update) the last one pushed counts. DELETE: all numbers mean the table as it is at the start; the rows go at w5sw_finish, together */
+enum { W5SW_NEW, W5SW_APPEND, W5SW_UPSERT, W5SW_UPDATE, W5SW_DELETE };
+typedef struct {
+    int mode;
+    const char *key;                            /* upsert: the key column */
+    uint64_t batch_rows, batch_bytes;           /* 0: 2^20 rows, 64 MiB */
+} W5StreamOpt;
+W5StreamWriter *w5sw_open_opt(const char *path, const W5Write *opts, const W5StreamOpt *o, char *err, size_t errlen);
+int w5sw_push_rows(W5StreamWriter *sw, const uint64_t *rows, uint64_t n, const W5In *batch, uint32_t ncols, char *err, size_t errlen);      /* update; delete: batch NULL, ncols 0 */
+/* a row whose texts, documents or files come in pieces: begin with the first pieces (or empty or null values), more for any of its columns, end. The value is gathered in memory */
+int w5sw_begin(W5StreamWriter *sw, const uint64_t *row /* update: its number, else NULL */, const W5In *in, uint32_t ncols, char *err, size_t errlen);
+int w5sw_more(W5StreamWriter *sw, uint32_t col /* of in */, const uint8_t *p, uint64_t n, char *err, size_t errlen);
+int w5sw_end(W5StreamWriter *sw, char *err, size_t errlen);
+int w5sw_push_scan(W5StreamWriter *sw, W5Scan *sc, char *err, size_t errlen);           /* all that is left of a scan: a copy, filter or change of one table into another */
+int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen);                           /* writes the waiting rows now */
+uint64_t w5sw_rows(const W5StreamWriter *sw, uint64_t *waiting);                        /* rows pushed so far */
+void w5sw_abort(W5StreamWriter *sw);                                                    /* instead of w5sw_finish; both free sw, w5sw_finish also when it fails */
+
+
 /* Phase 4: Zero-copy Arrow C Data Interface (ABI-stable, zero external dependency) */
 #ifndef ARROW_C_DATA_INTERFACE
 #define ARROW_C_DATA_INTERFACE
@@ -2136,8 +2262,27 @@ struct ArrowArray {
 
 int w5set_export_arrow(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count,
                        struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen);
+/* the same; paths = 1: every document column becomes a struct with one typed column per path, straight from the shredded columns. A path through a list ("orders[].sku") is a list
+ * with one entry per item, null where an item lacks it. Values of mixed kinds come as their JSON text. A path that is missing and one that is null look the same */
+int w5set_export_arrow_docs(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int paths,
+                            struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen);
 int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const struct ArrowArray *array,
                    const W5Write *opts, char *err, size_t errlen);
+
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
+    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
+    const char *(*get_last_error)(struct ArrowArrayStream *);
+    void (*release)(struct ArrowArrayStream *);
+    void *private_data;
+};
+#endif
+/* the batches of a scan as an Arrow stream with its own handle on the file; the other way: every batch of an Arrow stream into a writer (the caller releases the stream) */
+int w5_arrow_stream(const char *path, int profile, uint64_t version, const W5ScanOpt *o, int paths, struct ArrowArrayStream *out, char *err, size_t errlen);
+int w5sw_push_arrow(W5StreamWriter *sw, const struct ArrowSchema *schema, const struct ArrowArray *array, char *err, size_t errlen);
+int w5sw_push_arrow_stream(W5StreamWriter *sw, struct ArrowArrayStream *stream, char *err, size_t errlen);
 
 /* Phase 5: Virtual I/O VTable for storage-backend neutrality (S3/GCS/HTTP/memory) */
 typedef struct {
@@ -2154,4 +2299,7 @@ W5R *w5r_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *
 #ifdef __cplusplus
 }
 #endif
+
+/* schemas, batches, atomic files, datasets and the like, on top of the functions above */
+#include "utils/utils.h"
 #endif

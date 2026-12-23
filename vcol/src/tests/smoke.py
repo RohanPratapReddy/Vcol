@@ -5,11 +5,14 @@ only when those packages import.
 """
 from __future__ import annotations
 
+import array
+import io
 import os
 import sys
 import tempfile
 
 import vcol
+from vcol import _vcol
 from vcol import VColio
 
 
@@ -20,6 +23,10 @@ def _fail(msg):
 def _eq(got, exp, what):
     if got != exp:
         _fail("%s: got %r, expected %r" % (what, got, exp))
+
+
+def leftovers(d):
+    return [x for x in os.listdir(d) if ".stream-" in x]
 
 
 def main():
@@ -229,6 +236,134 @@ def main():
         got = duckdb.read_vcol(path, lookup={"id": 2}).fetchall()
         if len(got) != 1:
             _fail("duckdb.read_vcol lookup %r" % (got,))
+
+    # changes and versions
+    vp = os.path.join(tmp, "versions.vcol")
+    VColio.create(vp, {"id": [1, 2, 3, 4], "t": ["a", "b", "c", "d"]})
+    v = VColio(vp)
+    _eq(v.update_rows([2, 0], {"t": ["C", "A"]}, versioned=True, label="caps"), 1, "version of update_rows")
+    _eq(v.delete_rows([1], versioned=True, scope=[{"columns": ["t"]}]), 2, "version of delete_rows")
+    _eq(v.read_dict()["t"], ["A", "C", "d"], "table now")
+    _eq(v.at(1).read_column("t"), ["a", "b", "c", "d"], "table at version 1")
+    _eq(v.at(2).kept("id"), [True, False, True, True], "scope keeps only t")
+    _eq([x["label"] for x in v.versions()], ["caps", None], "versions")
+    _eq(v.diff(2)["rows_removed"], [1], "diff")
+    _eq(v.drop_columns(["id"]), None, "permanent change makes no version")
+    _eq(v.restore(1, versioned=True) is not None, True, "restore")
+    _eq(v.read_dict()["t"], ["a", "b", "c", "d"], "after restore")
+    v.scope_save("s", [{"rows": [0], "where": [("t", "eq", "a")]}])
+    _eq(list(v.scopes()), ["s"], "scopes")
+    v.versions_pack()
+    _eq(v.at(1).read_column("t"), ["a", "b", "c", "d"], "version 1 after packing")
+    dp = os.path.join(tmp, "docs_arrow.vcol")
+    VColio.create(dp, {"d": {"kind": "json", "values": ['{"a": 1, "l": [{"s": "x"}]}', '{"a": 2, "l": []}']}})
+    caps = VColio(dp).arrow(paths=True).__arrow_c_array__()
+    _eq(["arrow_schema" in repr(caps[0]), "arrow_array" in repr(caps[1])], [True, True], "arrow paths")
+    v.versions_drop(2**63)
+    # JPEG files: stored smaller, back byte for byte
+    import base64
+    jpg = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD//gAtSGFuZG1hZGUgU29mdHdhcmUsIEluYy4gSW1hZ2UgQWxjaGVteSB2MS45Cv/bAEMADQkKCwoIDQsKCw4ODQ8TIBUTEhITJxweFyAuKTEwLikt"
+        "LDM6Sj4zNkY3LC1AV0FGTE5SU1IyPlphWlBgSlFST//bAEMBDg4OExETJhUVJk81LTVPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT//AABEI"
+        "AB4AMgMBEQACEQEDEQH/xAAbAAADAAIDAAAAAAAAAAAAAAAEBQYAAgEDB//EAC8QAAIBAwMCAwUJAAAAAAAAAAECAwAEEQUhMRITQUJhFCJRgZIGIzJSU3Gx0eH/xAAZAQADAQEBAAAA"
+        "AAAAAAAAAAACAwQBBQD/xAAhEQACAgICAgMBAAAAAAAAAAAAAQIRAyESMQQTIkJRcf/dAAQABf/aAAwDAQACEQMRAD8AWPp8jjaNvmK5UbOtLJD9Fk+j3c1wFhiZifDwFV486gqkJbi3"
+        "aDR9noIUHtkxaTnoi/CB+9BLy5fVA8LEmoRraXDxcId1J5xVWLJzjYia4sDbsFMBsnx2pouz/9CEtrfALxOpyMFTyK0PlqjC0YOCNxzRUYeiSSDGxJ+VcQqNLkmLESHkZfHOfhQWNgkD"
+        "JCZj05AHJJPFHCDk6Rs5JKz/0ZrXrcuhk7fUY84IOxFS+O/XKpdMqyfKNoB022DxlwB1Mds0WWTcqRJIKe3BOCuT6UtOgQc2cmT9zJ9JpnsZ7ZSGeXq7fXLG/gr/AO0qWKL7Q9ZJLZ//"
+        "0ljavN33WdVDg79OwIrmSx8douxSUkFw3IYdeerPlPjQpuLsOSvRxds0sXTGAmRuoHJPNN97FesE03RUsVb2h+45OQnlT09TRznb6J+CuxkT0L7jIg/Ku38ULTq7CVH/0+rvN+oa5w8B"
+        "ndbWEzyl5WAzk81RbeidsmJr+aS6MwACnyn4VQ/H1TGQyOPRS6Vd2c0Kr25lkxucgjNR5PFlDbKFm5BVxc21qodu6SN9gP7qZY23SDcj/9RXb6xFeh3ELphsHcVDOLh2O/hvLdpGuVjJ"
+        "PqaUptm0LzrEoJ91fpFM4S/TNH//2Q=="
+    )
+    jp = os.path.join(tmp, "jpeg.vcol")
+    VColio.create(jp, {"img": {"kind": "files", "media": "image", "values": [jpg, None, jpg[:300]]}}, optimize=1)
+    _eq(VColio(jp).read_column("img"), [jpg, None, jpg[:300]], "jpeg files")
+    _eq(b"vcol.jpeg" in open(jp, "rb").read(), True, "jpeg files are recoded")
+    _eq(v.versions(), [], "versions dropped")
+
+    # arrays, files, clips
+    import struct
+    kinds = os.path.join(tmp, "kinds.vcol")
+    f3 = lambda *a: struct.pack("<3f", *a)
+    VColio.create(kinds, {
+        "vec": {"kind": "vector", "values": [[1.0, 2.0, 3.0], None, [4.0, 5.0, 6.0]]},
+        "img": {"kind": "image", "element": "u8", "values": [((2, 2, 3), bytes(range(12))), ((1, 1, 3), b"abc"), None]},
+        "file": {"kind": "files", "media": "image", "values": [b"\x89PNG\r\n\x1a\nxx", b"raw", None]},
+        "clip": {"kind": "clips", "fps": 25, "sample_rate": 8000,
+                 "video": {"element": "u8", "values": [((1, 2, 2, 3), bytes(12))] * 3},
+                 "audio": {"element": "i16", "values": [((4, 1), bytes(8))] * 3}},
+    })
+    got = VColio(kinds).read_dict()
+    _eq(got["vec"], [((3,), f3(1, 2, 3)), None, ((3,), f3(4, 5, 6))], "vector")
+    _eq(got["img"], [((2, 2, 3), bytes(range(12))), ((1, 1, 3), b"abc"), None], "image")
+    _eq(got["file"], [b"\x89PNG\r\n\x1a\nxx", b"raw", None], "files")
+    _eq(got["clip"][0], (((1, 2, 2, 3), bytes(12)), ((4, 1), bytes(8))), "clips")
+
+    # streams: batches in and out, one value in pieces, Arrow streams
+    sp = os.path.join(tmp, "stream.vcol")
+    big = bytes(range(256)) * 9000
+    img = lambda *x: {"kind": "files", "media": "image", "values": list(x)}
+    st = VColio(sp)
+    with st.writer(batch_rows=1000) as w:
+        for k in range(0, 2500, 100):
+            w.write({"id": list(range(k, k + 100)), "name": ["n%d" % (i % 7) if i % 5 else None for i in range(k, k + 100)], "f": img(*[b"x%d" % i for i in range(k, k + 100)])})
+        w.write_from({"id": [2500], "name": ["last"], "f": img(b"")}, {"f": io.BytesIO(big)}, chunk=70001)
+        _eq(os.path.exists(sp), False, "a new table is not there before the end")
+        _eq(w.rows_written(), 2501, "rows written")
+    _eq(st.stats()["nsegments"], 3, "gathered into segments")
+    sizes, ids = [], []
+    with st.scan(["id", "f"], batch_size=600, batch_bytes=100000) as sc:
+        for b in sc:
+            _eq(sc.rows(), b["id"], "row numbers")
+            sizes.append(len(b["id"]))
+            ids += b["id"]
+    _eq((ids, max(sizes) <= 600, sizes[-1]), (list(range(2501)), True, 1), "scan")
+    _eq([b["id"] for b in st.scan(["id"], filter=[("id", ">=", 2490), ("name", "is_not_null")], batch_size=5)], [[2491, 2492, 2493, 2494, 2496], [2497, 2498, 2499, 2500]], "filtered scan")
+    with st.open_value("f", 2500) as f:
+        _eq(f.seek(-3, 2), len(big) - 3, "seek")
+        _eq((f.read(), f.seek(300000), f.read(10)), (big[-3:], 300000, big[300000:300010]), "pieces")
+    try:
+        with VColio(sp).writer() as w:
+            w.write({"id": [1]})
+            raise KeyError("stop")
+    except KeyError:
+        pass
+    _eq(len(st), 2501, "an exception leaves the old table")
+    with st.writer("upsert", key="id") as w:
+        w.write({"id": [7, 9000], "name": ["seven", "new"], "f": img(b"a", b"b")})
+        w.write({"id": [7], "name": ["again"], "f": img(b"c")})
+    with st.writer("update") as w:
+        w.write({"name": ["zero"]}, rows=[0])
+    with st.writer("delete") as w:
+        w.write(None, rows=[1, 2, 1])
+    _eq((len(st), st.read_column("name", 0, 2), st.read_column("name")[-2:]), (2500, ["zero", "n3"], ["new", "again"]), "upsert, update, delete")
+    cp = os.path.join(tmp, "copy.vcol")
+    _eq(st.copy(cp, filter=[("id", "<", 100)]), 98, "copy")
+    _eq(VColio(cp).read_column("name"), st.read_column("name", 0, 97) + ["again"], "copied")
+    ap = os.path.join(tmp, "arrow.vcol")
+    with VColio(ap).writer() as w:
+        w.write_arrow(st.arrow_stream(["id", "name"], batch_size=700))
+        w.write_arrow(st.arrow(["id", "name"], 0, 10))
+    _eq(VColio(ap).read_column("id"), st.read_column("id") + st.read_column("id", 0, 10), "arrow stream")
+    # many operations in one call
+    mp = os.path.join(tmp, "many.vcol")
+    VColio.create(mp, {"id": array.array("i", range(1000)), "x": memoryview(array.array("d", [i / 2 for i in range(1000)])), "s": ["s%d" % (i % 10) for i in range(1000)]})
+    mt = VColio(mp)
+    _eq((mt.read_column("id"), mt.read_column("x")), (list(range(1000)), [i / 2 for i in range(1000)]), "columns from memory")
+    made = mt.apply([("update", [5, 6, 5], {"x": [1.0, 2.0, 3.0]}), ("append", {"id": [2000, 7], "x": [0.0, 0.0], "s": ["a", "b"]}), ("delete", array.array("q", [0, 6])),
+                     ("upsert", "id", {"id": [7, 3000], "x": [7.5, 8.5], "s": ["c", None]}), ("update", [9], {"s": ["nine"]})], versioned=True)
+    _eq((made, len(mt), len(mt.versions())), (1, 1000, 1), "one version for five operations")
+    _eq(mt.read_ranges([(0, 5), (6, 2), (997, 3), (3, 1)]), [[1, 2, 3, 4, 5, 9, 10, 2000, 7, 3000, 4], [0.5, 1, 1.5, 2, 3.0, 4.5, 5, 0, 7.5, 8.5, 2], ["s1", "s2", "s3", "s4", "s5", "nine", "s0", "a", "c", None, "s4"]], "ranges after many changes")
+    _eq(mt.find_many("id", [7, 12345, 1, None, 7]), [[998], [], [0], [], [998]], "many keys")
+    _eq([len(x) for x in mt.find_many("s", ["s1", "nine", ""])], [100, 1, 0], "many texts")
+    _eq(mt.at(1).read_column("id"), list(range(1000)), "the version before")
+    for bad in [("remove", [1]), ("delete",), ("delete", [99999]), ("update", [1], {"nope": [1]}), ("append", {"id": [1]})]:
+        try:
+            mt.apply([("delete", [1]), bad])
+        except (ValueError, _vcol.VcolError):
+            pass
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    _eq(len(mt), 1000, "a refused call changes nothing")
+    _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])
     return 0

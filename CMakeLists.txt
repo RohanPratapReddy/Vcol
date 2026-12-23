@@ -124,6 +124,9 @@ install(TARGETS ${VCOL_EXPORT_TARGETS}
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
+# vcol.h includes "utils/utils.h"
+install(FILES vcol/src/vcol/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/utils)
+
 install(EXPORT vcolTargets
     FILE vcolTargets.cmake
     NAMESPACE vcol::

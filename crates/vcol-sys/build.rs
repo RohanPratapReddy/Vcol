@@ -19,6 +19,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", src_c.display());
     println!("cargo:rerun-if-changed={}", inc_dir.join("vcol.h").display());
+    println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.c").display());
+    println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.h").display());
     for var in [
         "CC",
         "VCOL_ZSTD_PREFIX",

@@ -139,11 +139,27 @@ static int cross_one(Cross *x, const char *path, const uint8_t *buf, uint64_t le
 
 #ifndef V5_CROSS_NO_MAIN
 int main(int argc, char **argv) {
-    int fuzz = 0, bad_files = 0, files = 0, refused = 0;
+    int fuzz = 0, bad_files = 0, files = 0, refused = 0, segments = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fuzz")) { fuzz = 1; continue; }
         Cross x = {argv[i], 0, 0};
         files++;
+        if (w5box_is(argv[i]) == 1) {                                 /* a container: every segment, changes and history too, is a file of its own */
+            W5Trailer t; char e[300];
+            if (w5box_trailer(argv[i], &t, e, sizeof e)) { printf("%s: %s\n", argv[i], e); bad_files++; continue; }
+            FILE *fp = fopen(argv[i], "rb");
+            for (uint32_t k = 0; fp && k < t.nseg; k++) {
+                uint8_t *b = (uint8_t *)malloc(t.seg[k].len + 1);
+                if (!b || fseek(fp, (long)t.seg[k].off, SEEK_SET) || fread(b, 1, t.seg[k].len, fp) != t.seg[k].len) { free(b); x.bad++; break; }
+                cross_one(&x, NULL, b, t.seg[k].len);
+                segments++;
+                free(b);
+            }
+            if (fp) fclose(fp); else x.bad++;
+            w5box_trailer_free(&t);
+            bad_files += x.bad > 0;
+            continue;
+        }
         if (fuzz) {
             FILE *fp = fopen(argv[i], "rb");
             if (!fp) { printf("%s: cannot read\n", argv[i]); bad_files++; continue; }
@@ -161,6 +177,7 @@ int main(int argc, char **argv) {
         if (g) v5c_close(g); else refused++;
         bad_files += x.bad > 0;
     }
+    if (segments) printf("%d segments of containers\n", segments);
     printf("%d files, %d refused by the checker, %d with disagreements; reads: %llu the same (%llu bytes), %llu refused by both; %llu refusals by a size limit of the main reader only\n", files, refused,
            bad_files, (unsigned long long)reads_same, (unsigned long long)bytes_same, (unsigned long long)reads_refused, (unsigned long long)main_limits);
     return bad_files ? 1 : 0;

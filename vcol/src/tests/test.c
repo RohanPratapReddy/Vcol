@@ -12,6 +12,7 @@
 static int g_pass = 0, g_fail = 0;
 static char g_dir[256];
 
+#include "jpeg_samples.h"
 #define CHECK(cond, msg) do { \
     if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); g_fail++; return; } \
 } while (0)
@@ -20,11 +21,15 @@ static char g_dir[256];
     if (!(cond)) { fprintf(stderr, "FAIL %s:%d: " fmt "\n", __FILE__, __LINE__, __VA_ARGS__); g_fail++; return; } \
 } while (0)
 
+static char **g_only; static int g_nonly;                        /* names given on the command line: only these tests run */
 static void run_test(const char *name, void (*fn)(void)) {
-    int before = g_fail;
+    int before = g_fail, want = !g_nonly;
+    for (int k = 0; k < g_nonly; k++) want |= !strcmp(g_only[k], name);
+    if (!want) return;
     fn();
     if (g_fail == before) { g_pass++; printf("  PASS  %s\n", name); }
     else printf("  FAIL  %s\n", name);
+    fflush(stdout);
 }
 static void tpath(char *out, size_t cap, const char *name) {
     snprintf(out, cap, "%s/%s", g_dir, name);
@@ -1552,7 +1557,1156 @@ static void rm_rf_dir(const char *d) {
     (void)rc;
 }
 
-int main(void) {
+/* ---- changes and versions against a brute-force model: a cell is a number from which its value is made; the model keeps the numbers */
+enum { MK_INT, MK_FLOAT, MK_TEXT, MK_LABEL, MK_BOOL, MK_DATE, MK_DEC, MK_VEC, MK_VARR, MK_DOC, MK_FILE, MK_KINDS };
+typedef struct { char name[16]; int kind; int life; } MCol;          /* life: a column that comes back under its old name is another one */
+typedef struct { uint64_t id; int v[24]; uint8_t st[24]; } MRow;          /* v < 0: null; st (versions): 0 never touched since, 1 kept, 2 lost */
+typedef struct { MCol col[24]; int nc; MRow *r; int n; uint64_t ver; } MTab;
+static MTab mt_copy(const MTab *t) { MTab c = *t; c.r = (MRow *)malloc((size_t)(t->n + 1) * sizeof *c.r); memcpy(c.r, t->r, (size_t)t->n * sizeof *c.r); return c; }
+typedef struct { W5In in[24]; int n; void *mem[400]; int nm; } MIn;
+static void *mi_mem(MIn *m, size_t n) { void *p = calloc(1, n + 1); if (m->nm == 400) abort(); m->mem[m->nm++] = p; return p; }
+static void mi_free(MIn *m) { for (int k = 0; k < m->nm; k++) free(m->mem[k]); memset(m, 0, sizeof *m); }
+/* column c of the model for rows with these numbers */
+static void mi_col(MIn *m, const MCol *c, const int *v, int n) {
+    W5In *o = &m->in[m->n++];
+    memset(o, 0, sizeof *o);
+    char *nm = (char *)mi_mem(m, 16); strcpy(nm, c->name);
+    o->name = (uint8_t *)nm; o->name_len = (uint32_t)strlen(nm); o->rows = (uint64_t)n;
+    uint8_t *valid = (uint8_t *)mi_mem(m, (size_t)n); int nulls = 0;
+    for (int i = 0; i < n; i++) { valid[i] = v[i] >= 0; nulls |= v[i] < 0; }
+    o->valid = nulls ? valid : NULL;
+    switch (c->kind) {
+    case MK_INT: case MK_DATE: case MK_DEC: {
+        int64_t *x = (int64_t *)mi_mem(m, (size_t)n * 8); for (int i = 0; i < n; i++) x[i] = v[i] < 0 ? (c->kind == MK_DATE ? INT64_MIN : 0) : (int64_t)v[i] * 37 - 1000;
+        o->kind = c->kind == MK_INT ? W5I_NUMBERS : c->kind == MK_DATE ? W5I_DATETIME : W5I_DECIMAL; o->nk = 'i'; o->nw = 8; o->values = x; o->unit = 7; o->places = 2; if (c->kind == MK_DATE) o->valid = NULL; break; }
+    case MK_FLOAT: { double *x = (double *)mi_mem(m, (size_t)n * 8); for (int i = 0; i < n; i++) x[i] = v[i] < 0 ? 0 : v[i] / 7.0; o->kind = W5I_NUMBERS; o->nk = 'f'; o->nw = 8; o->values = x; break; }
+    case MK_BOOL: { uint8_t *x = (uint8_t *)mi_mem(m, (size_t)n); for (int i = 0; i < n; i++) x[i] = v[i] > 0 && v[i] % 2; o->kind = W5I_NUMBERS; o->nk = 'b'; o->nw = 1; o->values = x; break; }
+    case MK_LABEL: {
+        uint32_t *x = (uint32_t *)mi_mem(m, (size_t)n * 4); uint8_t *lb = (uint8_t *)mi_mem(m, 40); uint64_t *le = (uint64_t *)mi_mem(m, 40);
+        int rot = n % 5;                                                  /* another order of names in every segment */
+        for (int k = 0; k < 5; k++) { lb[2 * k] = 'L'; lb[2 * k + 1] = (uint8_t)('a' + (k + rot) % 5); le[k] = 2u * (unsigned)(k + 1); }
+        for (int i = 0; i < n; i++) x[i] = v[i] < 0 ? 0 : (uint32_t)((v[i] % 5 + 5 - rot) % 5);
+        o->kind = W5I_LABELS; o->codes = x; o->lbytes = lb; o->lends = le; o->nlevels = 5; break; }
+    case MK_VEC: {
+        float *x = (float *)mi_mem(m, (size_t)n * 12); uint32_t *s = (uint32_t *)mi_mem(m, 8); s[0] = 3;
+        for (int i = 0; i < n; i++) for (int j = 0; j < 3; j++) x[3 * i + j] = v[i] < 0 ? 0 : (float)(v[i] + j) * .25f;
+        o->kind = W5I_ARRAY; o->arr.code = 0xE4; o->arr.ek = 'f'; o->arr.ew = 4; o->arr.data = x; o->arr.ndim = 1; o->arr.shape = s; break; }
+    case MK_VARR: {
+        int32_t *x = (int32_t *)mi_mem(m, (size_t)n * 4 * 5); uint32_t *s = (uint32_t *)mi_mem(m, (size_t)n * 4); size_t at = 0;
+        for (int i = 0; i < n; i++) if (v[i] >= 0) { s[i] = 1 + (uint32_t)v[i] % 4; for (uint32_t j = 0; j < s[i]; j++) x[at++] = v[i] + (int)j; }
+        o->kind = W5I_ARRAY; o->arr.code = 0xE4; o->arr.ek = 'i'; o->arr.ew = 4; o->arr.data = x; o->arr.ndim = 1; o->arr.shapes = s; break; }
+    default: {                                                            /* texts */
+        uint8_t *b = (uint8_t *)mi_mem(m, (size_t)n * 64); uint64_t *e = (uint64_t *)mi_mem(m, (size_t)n * 8), at = 0;
+        for (int i = 0; i < n; i++) {
+            if (v[i] >= 0) at += (uint64_t)sprintf((char *)b + at, c->kind == MK_DOC ? "{\"a\":%d,\"b\":{\"c\":\"x%d\"}}" : c->kind == MK_FILE ? "\x89PNG\r\n\x1a\n%d raw bytes" : "text %d of the row", v[i], v[i] % 9);
+            e[i] = at;
+        }
+        o->kind = c->kind == MK_DOC ? W5I_DOCS : c->kind == MK_FILE ? W5I_FILES : W5I_TEXT; o->bytes = b; o->ends = e; o->mode = c->kind == MK_DOC; o->arr.code = 0xE1; break; }
+    }
+}
+static int mc_new(int kind) { return rng() % 11 == 0 && kind != MK_BOOL ? -1 : (int)(rng() % (kind == MK_BOOL ? 2 : kind == MK_LABEL ? 5 : 1000)); }      /* two numbers are never one stored value */
+static void mi_rows(MIn *m, const MTab *t, int from, int n) {
+    int *v = (int *)malloc((size_t)(n + 1) * sizeof *v);
+    for (int c = 0; c < t->nc; c++) { for (int i = 0; i < n; i++) v[i] = t->r[from + i].v[c]; mi_col(m, &t->col[c], v, n); }
+    free(v);
+}
+/* one cell as text, from the values of a reader */
+static void cell_text(const W5Val *v, uint64_t r, WJBuf *o) {
+    o->n = 0;
+    if (v->valid && !v->valid[r]) { wjb_put(o, "null", 4); return; }
+    if (v->kind == W5V_BYTES && !v->json) { uint64_t a = r ? v->ends[r - 1] : 0; wjb_put(o, v->bytes + a, v->ends[r] - a); return; }
+    if (v->kind == W5V_ARRAY) {
+        uint64_t at = 0, n = 1;
+        for (uint64_t q = 0; q <= r; q++) { uint64_t m = 1; if (!v->fixed && v->valid && !v->valid[q]) m = 0; else for (uint32_t j = 0; j < v->ndim; j++) m *= v->fixed ? v->shape[j] : v->shapes[q * v->ndim + j]; if (q == r) n = m; else at += m; }
+        wjb_put(o, v->data + at * (uint64_t)v->w, n * (uint64_t)v->w); return;
+    }
+    w5v_json(v, r, 0, o);
+}
+static int g_step; static unsigned long long g_seed;
+#define MFAIL(...) do { fprintf(stderr, "seed %llu step %d: ", g_seed, g_step); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); return -1; } while (0)
+/* what a handle shows is what the model says */
+static int mt_check(W5Many *s, const MTab *t, const char *ref) {
+    char e[512] = "";
+    if (w5set_rows(s) != (uint64_t)t->n) MFAIL("version %llu: %llu rows, expected %d", (unsigned long long)t->ver, (unsigned long long)w5set_rows(s), t->n);
+    MIn m = {0}; W5Write w; w5_write_defaults(&w); w.level = 1;
+    MTab u = *t; mi_rows(&m, &u, 0, t->n);
+    if (w5_write(ref, m.in, (uint32_t)m.n, &w, e, sizeof e)) MFAIL("reference: %s", e);
+    mi_free(&m);
+    W5Many *r = w5set_open(ref, 2, e, sizeof e);
+    if (!r) MFAIL("reference: %s", e);
+    WJBuf a = {0}, b = {0};
+    uint8_t *kept = (uint8_t *)malloc((size_t)t->n + 1);
+    uint64_t *rows = (uint64_t *)malloc((size_t)t->n * 8 + 8), *ids = (uint64_t *)malloc((size_t)t->n * 8 + 8);
+    if (w5set_row_ids(s, 0, (uint64_t)t->n, ids, e, sizeof e)) MFAIL("ids: %s", e);
+    for (int i = 0; i < t->n; i++) if (ids[i] != t->r[i].id) MFAIL("version %llu row %d has id %llu, expected %llu", (unsigned long long)t->ver, i, (unsigned long long)ids[i], (unsigned long long)t->r[i].id);
+    uint32_t shown = 0;
+    for (int c = 0; c < t->nc; c++) {
+        int64_t k = w5set_find_name(s, (const uint8_t *)t->col[c].name, (uint32_t)strlen(t->col[c].name));
+        int all_lost = 1; uint64_t nk = 0;
+        for (int i = 0; i < t->n; i++) if (t->r[i].st[c] != 2) { all_lost = 0; rows[nk++] = (uint64_t)i; }
+        if (k < 0) { if (t->ver && all_lost) continue; MFAIL("version %llu: no column %s", (unsigned long long)t->ver, t->col[c].name); }
+        shown++;
+        if (w5set_kept(s, (uint32_t)k, 0, (uint64_t)t->n, kept, e, sizeof e)) MFAIL("kept: %s", e);
+        for (int i = 0; i < t->n; i++) if (kept[i] != (t->r[i].st[c] != 2)) MFAIL("version %llu %s row %d: kept %d, expected %d", (unsigned long long)t->ver, t->col[c].name, i, kept[i], t->r[i].st[c] != 2);
+        uint32_t kc = (uint32_t)k, rc = (uint32_t)c;
+        W5Val x = {0}, y = {0};
+        int whole = nk == (uint64_t)t->n, got = w5set_values(s, kc, 0, (uint64_t)t->n, &x, e, sizeof e);
+        if (whole != !got) MFAIL("version %llu %s: whole read %s (%s)", (unsigned long long)t->ver, t->col[c].name, got ? "refused" : "given", e);
+        if (!nk) continue;
+        if (w5set_take(r, &rc, 1, rows, nk, &y, e, sizeof e)) MFAIL("take reference: %s", e);
+        for (int pass = whole ? 0 : 1; pass < 2; pass++) {
+            if (pass) { w5v_free(&x); if (w5set_take(s, &kc, 1, rows, nk, &x, e, sizeof e)) MFAIL("take: %s", e); }
+            for (uint64_t q = 0; q < nk; q++) {
+                cell_text(&x, q, &a); cell_text(&y, q, &b);
+                if (a.n != b.n || (a.n && memcmp(a.p, b.p, a.n))) MFAIL("version %llu %s row %llu pass %d: '%.*s', expected '%.*s'", (unsigned long long)t->ver, t->col[c].name, (unsigned long long)rows[q], pass, (int)a.n, a.p, (int)b.n, b.p);
+            }
+        }
+        if (whole && (t->col[c].kind == MK_INT || t->col[c].kind == MK_TEXT || t->col[c].kind == MK_DEC)) {   /* searches agree with the reference */
+            char lo[64], hi[64]; int v = (int)(rng() % 1000);
+            if (t->col[c].kind == MK_TEXT) { sprintf(lo, "text %d", v); sprintf(hi, "text %d", v + 400); } else if (t->col[c].kind == MK_INT) { sprintf(lo, "%d", v * 37 - 5000); sprintf(hi, "%d", v * 37 + 5000); } else { sprintf(lo, "%d", v / 3); sprintf(hi, "%d", v / 3 + 90); }
+            for (int op = 0; op < 4; op++) {
+                W5Pred p = {.col = kc, .op = op == 0 ? W5_OP_BETWEEN : op == 1 ? W5_OP_IS_NULL : op == 2 ? W5_OP_LT : W5_OP_NE, .val = (uint8_t *)lo, .val_len = strlen(lo), .val2 = (uint8_t *)hi, .val2_len = strlen(hi)}, q = p;
+                q.col = rc;
+                uint64_t *r1 = NULL, *r2 = NULL, n1 = 0, n2 = 0;
+                if (w5set_filter(s, &p, 1, 1, &r1, &n1, e, sizeof e) || w5set_filter(r, &q, 1, 1, &r2, &n2, e, sizeof e)) MFAIL("filter: %s", e);
+                if (n1 != n2 || (n1 && memcmp(r1, r2, n1 * 8))) MFAIL("version %llu %s filter %d: %llu rows, expected %llu", (unsigned long long)t->ver, t->col[c].name, op, (unsigned long long)n1, (unsigned long long)n2);
+                free(r1); free(r2);
+            }
+        }
+        if (whole && t->col[c].kind == MK_DOC && t->n) {
+            uint64_t *r1 = NULL, *r2 = NULL, n1 = 0, n2 = 0;
+            if (w5set_doc_find(s, kc, "b.c", (uint8_t *)"x3", 2, (uint8_t *)"x6", 2, &r1, &n1, e, sizeof e) || w5set_doc_find(r, rc, "b.c", (uint8_t *)"x3", 2, (uint8_t *)"x6", 2, &r2, &n2, e, sizeof e)) MFAIL("doc find: %s", e);
+            if (n1 != n2 || (n1 && memcmp(r1, r2, n1 * 8))) MFAIL("doc find: %llu rows, expected %llu", (unsigned long long)n1, (unsigned long long)n2);
+            free(r1); free(r2);
+            uint64_t q = rng() % (uint64_t)t->n;
+            a.n = b.n = 0;
+            int f1 = w5set_field(s, kc, q, (uint8_t *)"a", 1, &a, e, sizeof e), f2 = w5set_field(r, rc, q, (uint8_t *)"a", 1, &b, e, sizeof e);
+            if (f1 != f2 || a.n != b.n || (a.n && memcmp(a.p, b.p, a.n))) MFAIL("field: %d %d %s", f1, f2, e);
+        }
+        w5v_free(&x); w5v_free(&y);
+    }
+    if (shown != w5set_ncols(s)) MFAIL("version %llu: %u columns, expected %u", (unsigned long long)t->ver, w5set_ncols(s), shown);
+    free(a.p); free(b.p); free(kept); free(rows); free(ids);
+    w5set_close(r);
+    return 0;
+}
+typedef struct { MTab t; MTab v[64]; int nv; uint64_t next_id, next_ver; } Model;
+/* a change touched cell (row id, column) and kept its old value or not: says so in every version where it was not touched before */
+static void md_touch(Model *m, uint64_t id, const char *col, int keep) {
+    for (int k = 0; k < m->nv; k++) {
+        MTab *t = &m->v[k];
+        for (int c = 0; c < t->nc; c++) if (!strcmp(t->col[c].name, col)) for (int i = 0; i < t->n; i++) if (t->r[i].id == id && !t->r[i].st[c]) t->r[i].st[c] = keep ? 1 : 2;
+    }
+}
+/* a column dropped for good does not come back in older versions either; what a version saved of an earlier column of that name stays */
+static void md_gone(Model *m, int life) {
+    for (int k = 0; k < m->nv; k++) for (int c = 0; c < m->v[k].nc; c++) if (m->v[k].col[c].life == life) for (int i = 0; i < m->v[k].n; i++) m->v[k].r[i].st[c] = 2;
+}
+static int model_run(unsigned long long seed, int steps) {
+    char p[600], ref[600], e[512] = "";
+    g_seed = seed; g_step = 0; rng_s = seed * 0x9E3779B97F4A7C15ull + 1;
+    char nm[64]; snprintf(nm, sizeof nm, "model%llu.vcol", seed); tpath(p, sizeof p, nm); snprintf(nm, sizeof nm, "ref%llu.vcol", seed); tpath(ref, sizeof ref, nm);
+    Model *m = (Model *)calloc(1, sizeof *m);
+    int serial = 0, lives = 0;
+    m->t.nc = 3 + (int)(rng() % 7);
+    for (int c = 0; c < m->t.nc; c++) { m->t.col[c].kind = c ? (int)(rng() % MK_KINDS) : MK_INT; m->t.col[c].life = ++lives; sprintf(m->t.col[c].name, "c%d", serial++); }
+    m->t.n = 1 + (int)(rng() % 60);
+    m->t.r = (MRow *)calloc((size_t)m->t.n, sizeof *m->t.r);
+    for (int i = 0; i < m->t.n; i++) { m->t.r[i].id = m->next_id++; for (int c = 0; c < m->t.nc; c++) m->t.r[i].v[c] = mc_new(m->t.col[c].kind); }
+    W5Write w; w5_write_defaults(&w); w.level = 1;
+    MIn in = {0};
+    mi_rows(&in, &m->t, 0, m->t.n);
+    if (rng() % 4 == 0) w.fec_pct = 20;
+    int fec = w.fec_pct > 0;
+    if (w5_write(p, in.in, (uint32_t)in.n, &w, e, sizeof e)) MFAIL("write: %s", e);
+    mi_free(&in); w.fec_pct = 0; m->next_ver = 1;
+    for (g_step = 1; g_step <= steps; g_step++) {
+        MTab *t = &m->t;
+        uint64_t made = 0;
+        w.versioned = rng() % 2; w.purge = rng() % 3 == 0 ? W5_PURGE_NOW : W5_PURGE_LATER; w.version_made = &made; w.max_changes = rng() % 5 == 0 ? 3 : 0;
+        /* a scope: some columns and maybe some rows */
+        W5ScopePart part[2]; memset(part, 0, sizeof part); W5Scope sc = {part, 1};
+        const char *scols[24]; char snames[24][16]; uint64_t sids[80]; int use = w.versioned && rng() % 2;
+        w.scope = NULL; w.scope_name = NULL;
+        if (use) {
+            part[0].cols = scols;
+            for (int c = 0; c < t->nc; c++) if (rng() % 2) { strcpy(snames[part[0].ncols], t->col[c].name); scols[part[0].ncols] = snames[part[0].ncols]; part[0].ncols++; }
+            if (!part[0].ncols) part[0].cols = NULL;
+            if (!part[0].cols || rng() % 2) { part[0].rows = sids; for (int i = 0; i < t->n && part[0].nrows < 80; i++) if (rng() % 2) sids[part[0].nrows++] = t->r[i].id; }
+            if (rng() % 3 == 0) { char *sn = "saved"; if (w5_scope_save(p, sn, &sc, e, sizeof e)) MFAIL("scope: %s", e); w.scope_name = sn; } else w.scope = &sc;
+        }
+#define KEEPS(id_, col_) (w.versioned && (!use || ({ int y_ = !part[0].ncols; for (uint32_t z_ = 0; z_ < part[0].ncols; z_++) y_ |= !strcmp(scols[z_], col_); int q_ = !part[0].rows; for (uint64_t z_ = 0; z_ < part[0].nrows; z_++) q_ |= sids[z_] == (id_); y_ && q_; })))
+        MTab before = mt_copy(t); before.ver = 0; for (int i = 0; i < before.n; i++) memset(before.r[i].st, 0, sizeof before.r[i].st);
+        int op = (int)(rng() % 12), did = 0, rc = 0;
+        if (w.versioned && m->nv < 64 && op < 9) { m->v[m->nv] = mt_copy(&before); m->v[m->nv].ver = m->next_ver; m->nv++; } else if (op < 9) w.versioned = 0;
+        if (op <= 2) {                                                    /* cells */
+            uint64_t *rows = (uint64_t *)malloc((size_t)t->n * 8); int nr = 0, *v = (int *)malloc((size_t)t->n * sizeof *v);
+            uint32_t dens = 2 + (uint32_t)(rng() % 6);
+            for (int i = 0; i < t->n; i++) if (rng() % dens == 0 || (i == t->n - 1 && !nr)) rows[nr++] = (uint64_t)i;
+            if (nr > 1 && rng() % 2) { uint64_t x = rows[0]; rows[0] = rows[nr - 1]; rows[nr - 1] = x; }
+            for (int c = 0; c < t->nc; c++) if (rng() % 3 == 0 || (c == t->nc - 1 && !in.n)) {
+                for (int i = 0; i < nr; i++) { v[i] = mc_new(t->col[c].kind); t->r[rows[i]].v[c] = v[i]; md_touch(m, t->r[rows[i]].id, t->col[c].name, KEEPS(t->r[rows[i]].id, t->col[c].name)); }
+                mi_col(&in, &t->col[c], v, nr);
+            }
+            rc = w5_update_rows(p, rows, (uint64_t)nr, in.in, (uint32_t)in.n, &w, e, sizeof e); did = 1;
+            free(rows); free(v);
+        } else if (op <= 4 && t->n > 2) {                                  /* rows go */
+            uint64_t *rows = (uint64_t *)malloc((size_t)t->n * 8); int nr = 0, k = 0;
+            for (int i = 0; i < t->n; i++) if (rng() % 5 == 0 && nr < t->n - 1) rows[nr++] = (uint64_t)i;
+            if (!nr) rows[nr++] = 0;
+            for (int i = 0; i < nr; i++) for (int c = 0; c < t->nc; c++) md_touch(m, t->r[rows[i]].id, t->col[c].name, KEEPS(t->r[rows[i]].id, t->col[c].name));
+            for (int i = 0, q = 0; i < t->n; i++) { if (q < nr && rows[q] == (uint64_t)i) { q++; continue; } t->r[k++] = t->r[i]; }
+            t->n = k;
+            rc = w5_delete_rows(p, rows, (uint64_t)nr, &w, e, sizeof e); did = 1;
+            free(rows);
+        } else if (op <= 6) {                                             /* rows come: at the end, or by key */
+            int add = 1 + (int)(rng() % 12), key = op == 6, from = t->n;
+            MRow *nr = (MRow *)calloc((size_t)add, sizeof *nr);
+            for (int i = 0; i < add; i++) for (int c = 0; c < t->nc; c++) nr[i].v[c] = mc_new(t->col[c].kind);
+            if (key && t->col[0].kind != MK_INT) key = 0;
+            if (key) {
+                int k = 0;
+                for (int i = 0; i < t->n; i++) {
+                    int hit = 0;
+                    for (int j = 0; j < add; j++) hit |= nr[j].v[0] >= 0 && nr[j].v[0] == t->r[i].v[0];
+                    if (hit) { for (int c = 0; c < t->nc; c++) md_touch(m, t->r[i].id, t->col[c].name, KEEPS(t->r[i].id, t->col[c].name)); continue; }
+                    t->r[k++] = t->r[i];
+                }
+                t->n = from = k;
+            }
+            t->r = (MRow *)realloc(t->r, (size_t)(t->n + add) * sizeof *t->r);
+            for (int i = 0; i < add; i++) { nr[i].id = m->next_id++; t->r[t->n++] = nr[i]; }
+            free(nr);
+            mi_rows(&in, t, from, add);
+            uint64_t gen;
+            rc = key ? w5_upsert(p, t->col[0].name, in.in, (uint32_t)in.n, &w, e, sizeof e) : w5_append(p, in.in, (uint32_t)in.n, &w, &gen, e, sizeof e); did = 1;
+        } else if (op == 7 && t->nc < 20) {                               /* a column comes */
+            MCol *c = &t->col[t->nc]; c->life = ++lives; c->kind = (int)(rng() % MK_KINDS); sprintf(c->name, "c%d", rng() % 3 || !serial ? serial++ : serial);
+            int *v = (int *)malloc((size_t)t->n * sizeof *v);
+            for (int i = 0; i < t->n; i++) t->r[i].v[t->nc] = v[i] = mc_new(c->kind);
+            mi_col(&in, c, v, t->n); t->nc++; free(v);
+            serial += 1;
+            uint64_t gen;
+            rc = w5_append_columns(p, in.in, 1, &w, &gen, e, sizeof e); did = 1;
+        } else if (op == 8 && t->nc > 2) {                                /* a column goes */
+            int c = 1 + (int)(rng() % (uint64_t)(t->nc - 1)); const char *names[1]; char keep[16]; strcpy(keep, t->col[c].name); names[0] = keep;
+            int some = 0;
+            for (int i = 0; i < t->n; i++) { int y = KEEPS(t->r[i].id, keep); some |= y; md_touch(m, t->r[i].id, keep, y); }
+            if (!some) md_gone(m, t->col[c].life);
+            for (int i = 0; i < t->n; i++) memmove(&t->r[i].v[c], &t->r[i].v[c + 1], (size_t)(t->nc - 1 - c) * sizeof t->r[i].v[0]);
+            memmove(&t->col[c], &t->col[c + 1], (size_t)(t->nc - 1 - c) * sizeof *t->col); t->nc--;
+            rc = w5_drop_columns(p, names, 1, &w, e, sizeof e); did = 1;
+        } else if (op == 9) rc = rng() % 2 ? w5_compact(p, &w, e, sizeof e) : w5_versions_pack(p, (uint32_t)(rng() % 6), &w, e, sizeof e);
+        else if (op == 10 && m->nv > 1 && rng() % 3 == 0) {          /* old versions go */
+            int cut = 1 + (int)(rng() % (uint64_t)m->nv); uint64_t b = cut < m->nv ? m->v[cut].ver : m->next_ver;
+            rc = w5_versions_drop(p, b, &w, e, sizeof e);
+            for (int k = 0; k < cut; k++) free(m->v[k].r);
+            memmove(m->v, m->v + cut, (size_t)(m->nv - cut) * sizeof *m->v); m->nv -= cut;
+        } else if (op == 11 && m->nv) {                                   /* back to a version, when all of it was kept */
+            int k = (int)(rng() % (uint64_t)m->nv), ok = 1;
+            uint8_t away[64] = {0};                                        /* columns dropped for good: the version does not show them, all else must be whole */
+            { W5Many *z = w5set_open_at(p, 2, m->v[k].ver, e, sizeof e); if (!z) MFAIL("open at: %s", e);
+              for (int c = 0; c < m->v[k].nc; c++) away[c] = w5set_find_name(z, (const uint8_t *)m->v[k].col[c].name, (uint32_t)strlen(m->v[k].col[c].name)) < 0;
+              w5set_close(z); }
+            for (int i = 0; i < m->v[k].n; i++) for (int c = 0; c < m->v[k].nc; c++) { if (away[c] && m->v[k].r[i].st[c] != 2) MFAIL("version without column %s", m->v[k].col[c].name); ok &= away[c] || m->v[k].r[i].st[c] != 2; }
+            w.scope = NULL; w.scope_name = NULL; w.versioned = 0; w.version_made = NULL;
+            rc = w5_restore(p, m->v[k].ver, NULL, &w, e, sizeof e);
+            if (!ok) { if (!rc) { /* a dropped or lost column that is not in the version cannot be refused */ W5Many *z = w5set_open_at(p, 2, m->v[k].ver, e, sizeof e); if (z) w5set_close(z); } if (!rc) MFAIL("restore of a version with lost values was not refused"); rc = 0; }
+            else if (!rc) {
+                MTab now = mt_copy(&m->v[k]); now.ver = 0;
+                for (int c = now.nc - 1; c >= 0; c--) if (away[c]) {
+                    for (int i = 0; i < now.n; i++) { memmove(&now.r[i].v[c], &now.r[i].v[c + 1], (size_t)(now.nc - 1 - c) * sizeof now.r[i].v[0]); memmove(&now.r[i].st[c], &now.r[i].st[c + 1], (size_t)(now.nc - 1 - c) * sizeof now.r[i].st[0]); }
+                    memmove(&now.col[c], &now.col[c + 1], (size_t)(now.nc - 1 - c) * sizeof *now.col); now.nc--;
+                }
+                for (int i = 0; i < t->n; i++) { int in_new = -1; for (int j = 0; j < now.n; j++) if (now.r[j].id == t->r[i].id) in_new = j;
+                    for (int c = 0; c < t->nc; c++) { int c2 = -1; for (int j = 0; j < now.nc; j++) if (!strcmp(now.col[j].name, t->col[c].name)) c2 = j;
+                        if (in_new < 0 || c2 < 0 || now.r[in_new].v[c2] != t->r[i].v[c]) { int same = in_new >= 0 && c2 >= 0; (void)same; md_touch(m, t->r[i].id, t->col[c].name, 0); } } }
+                for (int c = 0; c < t->nc; c++) { int in = 0; for (int j = 0; j < now.nc; j++) in |= !strcmp(now.col[j].name, t->col[c].name); if (!in) md_gone(m, t->col[c].life); }
+                for (int c = 0; c < now.nc; c++) { int l = -1; for (int j = 0; j < t->nc; j++) if (!strcmp(t->col[j].name, now.col[c].name)) l = t->col[j].life; now.col[c].life = l < 0 ? ++lives : l; }
+                free(t->r); *t = now;
+                W5Many *z = w5set_open(p, 2, e, sizeof e); if (!z) MFAIL("open: %s", e);        /* a column that came back is the last one */
+                for (int c = 0; c < t->nc; c++) {
+                    uint32_t nl; const uint8_t *nm = w5set_col_name(z, (uint32_t)c, &nl); int o = c;
+                    while (o < t->nc && (strlen(t->col[o].name) != nl || memcmp(t->col[o].name, nm, nl))) o++;
+                    if (o == t->nc) MFAIL("restored table has another column %.*s", (int)nl, nm);
+                    MCol mc = t->col[o]; t->col[o] = t->col[c]; t->col[c] = mc;
+                    for (int i = 0; i < t->n; i++) { int v = t->r[i].v[o]; t->r[i].v[o] = t->r[i].v[c]; t->r[i].v[c] = v; }
+                }
+                w5set_close(z);
+                for (int i = 0; i < t->n; i++) memset(t->r[i].st, 0, sizeof t->r[i].st);
+            }
+        }
+        if (getenv("VCOL_MODEL_TRACE")) fprintf(stderr, "step %d op %d versioned %d purge %d scope %d/%u cols %llu rows, made %llu, %d rows %d cols\n", g_step, op, w.versioned, w.purge, use, part[0].ncols, (unsigned long long)part[0].nrows, (unsigned long long)made, t->n, t->nc);
+        mi_free(&in);
+        if (rc) MFAIL("op %d: %s", op, e);
+        if (did && w.versioned) { if (made != m->next_ver) MFAIL("version %llu made, expected %llu", (unsigned long long)made, (unsigned long long)m->next_ver); m->next_ver++; } else if (made) MFAIL("a version nobody asked for");
+        else if (op < 9 && !did && m->nv && m->v[m->nv - 1].ver == m->next_ver) { free(m->v[--m->nv].r); }
+        free(before.r);
+        W5Many *s = w5set_open(p, 2, e, sizeof e);
+        if (!s) MFAIL("op %d, open: %s", op, e);
+        uint32_t nv = 0; W5VersionInfo *vi = NULL; uint64_t pend = 0, pb = 0;
+        if (w5_versions(p, &vi, &nv, e, sizeof e) || w5_changes_pending(p, &pend, &pb, e, sizeof e)) MFAIL("versions: %s", e);
+        if (!m->nv) m->next_ver = 1;                                      /* numbers start again when no version is left */
+        if (nv != (uint32_t)m->nv) MFAIL("op %d: %u versions, expected %d", op, nv, m->nv);
+        for (uint32_t k = 0; k < nv; k++) if (vi[k].version != m->v[k].ver) MFAIL("version numbers");
+        w5_versions_free(vi, nv);
+        W5State st; if (w5box_state(p, &st, e, sizeof e)) MFAIL("state: %s", e);
+        int flagged = 0; for (uint32_t k = 0; k < st.nseg; k++) flagged |= st.seg[k].flags != 0;
+        if (!flagged && st.nseg == 1) { m->next_id = 0; for (int i = 0; i < m->t.n; i++) m->t.r[i].id = m->next_id++; m->next_ver = 1; }     /* nothing refers to rows any more: ids start again */
+        free(st.seg);
+        if (w5box_is(p) > 0 && w5box_verify_chain(p, NULL, NULL, NULL, e, sizeof e)) MFAIL("verify: %s", e);
+        if ((w5_fec_pct(p) != 0) != fec) MFAIL("op %d: error correction %d, expected %d", op, w5_fec_pct(p), fec);
+        if (mt_check(s, &m->t, ref)) return -1;
+        w5set_close(s);
+        for (int k = 0; k < m->nv; k++) if (k == m->nv - 1 || rng() % 4 == 0) {
+            if (!(s = w5set_open_at(p, 2, m->v[k].ver, e, sizeof e))) MFAIL("open version %llu: %s", (unsigned long long)m->v[k].ver, e);
+            if (mt_check(s, &m->v[k], ref)) return -1;
+            w5set_close(s);
+        }
+    }
+    for (int k = 0; k < m->nv; k++) free(m->v[k].r);
+    free(m->t.r); free(m);
+    v9_unlink(p); v9_unlink(ref);
+    return 0;
+}
+static void test_changes_model(void) {
+    const char *a = getenv("VCOL_MODEL_SEEDS"), *b = getenv("VCOL_MODEL_FIRST");
+    int n = a ? atoi(a) : 4, first = b ? atoi(b) : 1;
+    for (int k = 0; k < n; k++) CHECKF(model_run((unsigned long long)(first + k), 25) == 0, "model seed %d", first + k);
+}
+
+/* a field may sit in a column of its own, in the text of the skeleton, or in the pool of repeated objects: a search finds it in all of them */
+static void test_doc_find_everywhere(void) {
+    enum { N = 400 };
+    char p[512], e[512] = ""; tpath(p, sizeof p, "docfind.vcol");
+    char *b = (char *)malloc(N * 160); uint64_t *ends = (uint64_t *)malloc(N * 8), at = 0; int want[3] = {0, 0, 0};
+    for (int i = 0; i < N; i++) {
+        int k = i % 7, x = i * 13 % 50;
+        at += (uint64_t)sprintf(b + at, "{\"n\":%d,\"o\":{\"c\":\"%s%d\"},\"l\":[{\"s\":\"q%d\",\"v\":1},{\"s\":\"r%d\",\"v\":2}]%s}", x, k < 3 ? "same" : "one", k < 3 ? k : i, i % 5, i % 11, i % 97 ? "" : ",\"rare\":7.5");
+        ends[i] = at; want[0] += k == 1; want[1] += x >= 9 && x <= 10; want[2] += i % 11 == 3;
+    }
+    for (int mode = 0; mode < 2; mode++) for (int cap = 0; cap < 2; cap++) {
+        W5In c = {0}; c.kind = W5I_DOCS; c.name = (const uint8_t *)"d"; c.name_len = 1; c.rows = N; c.bytes = (uint8_t *)b; c.ends = ends; c.mode = mode;
+        W5Write w; w5_write_defaults(&w); w.max_shred_cols = cap ? 2 : 0;
+        CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+        W5Many *s = w5set_open(p, 2, e, sizeof e);
+        CHECKF(s != NULL, "open: %s", e);
+        if (!s) break;
+        static const char *const q[4][3] = {{"o.c", "same1", "same1"}, {"n", "9", "10"}, {"l[].s", "r3", "r3"}, {"rare", "7.25", "8"}};
+        for (int k = 0; k < 4; k++) {
+            uint64_t *r = NULL, n = 0, exp = k < 3 ? (uint64_t)want[k] : 5;
+            CHECKF(w5set_doc_find(s, 0, q[k][0], (const uint8_t *)q[k][1], strlen(q[k][1]), (const uint8_t *)q[k][2], strlen(q[k][2]), &r, &n, e, sizeof e) == 0 && n == exp, "mode %d cap %d %s: %llu rows, expected %llu %s", mode, cap, q[k][0], (unsigned long long)n, (unsigned long long)exp, e);
+            free(r);
+        }
+        w5set_close(s);
+    }
+    free(b); free(ends);
+}
+static int file_has(const char *p, const char *what) {
+    FILE *f = fopen(p, "rb"); if (!f) return -1;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = (char *)malloc((size_t)n + 1); size_t got = fread(b, 1, (size_t)n, f); fclose(f);
+    size_t l = strlen(what); int hit = 0;
+    for (size_t i = 0; !hit && i + l <= got; i++) hit = !memcmp(b + i, what, l);
+    free(b);
+    return hit;
+}
+/* what a permanent change overwrites is not in the file any more; what a version keeps is, until the version goes */
+static void test_purge(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "purge.vcol");
+    const char *old = "secretOLDvalue-7f3a", *neu = "replacement";
+    for (int how = 0; how < 3; how++) {
+        char b[4000]; uint64_t ends[40], at = 0;
+        for (int i = 0; i < 40; i++) { if (i == 7) at += (uint64_t)sprintf(b + at, "%s", old); else at += (uint64_t)sprintf(b + at, "row %d", i); ends[i] = at; }
+        W5In c; c = mk_text("t", (uint8_t *)b, ends, 40, NULL);
+        W5Write w; w5_write_defaults(&w); w.level = -1;
+        CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+        int plain = file_has(p, old);
+        uint64_t one = strlen(neu); W5In u; u = mk_text("t", (const uint8_t *)neu, &one, 1, NULL);
+        w.versioned = how == 2; w.purge = how == 1 ? W5_PURGE_LATER : W5_PURGE_NOW;
+        CHECKF(w5_update(p, 7, &u, 1, &w, e, sizeof e) == 0, "update: %s", e);
+        uint64_t n, by;
+        CHECKF(w5_changes_pending(p, &n, &by, e, sizeof e) == 0 && n == (how ? 1u : 0u), "how %d: %llu waiting", how, (unsigned long long)n);
+        CHECK(file_has(p, old) == (how ? plain : 0), "file_has(p, old) == (how ? plain : 0)");
+        w.versioned = 0;
+        CHECKF(w5_compact(p, &w, e, sizeof e) == 0, "compact: %s", e);
+        if (how < 2) CHECK(file_has(p, old) == 0, "file_has(p, old) == 0");
+        else {
+            W5Many *s = w5set_open_at(p, 2, 1, e, sizeof e); uint32_t col = 0; uint64_t row = 7; W5Val v = {0};
+            CHECKF(s && !w5set_take(s, &col, 1, &row, 1, &v, e, sizeof e) && v.ends[0] == strlen(old) && !memcmp(v.bytes, old, strlen(old)), "old value: %s", e);
+            w5v_free(&v); w5set_close(s);
+            CHECKF(w5_versions_drop(p, UINT64_MAX, &w, e, sizeof e) == 0, "drop: %s", e);
+            CHECK(file_has(p, old) == 0 && w5box_is(p) == 0, "file_has(p, old) == 0 && w5box_is(p) == 0");
+        }
+    }
+}
+/* ---- old values as differences: every kind of column, many versions, each read back whole */
+enum { OH_ROWS = 300, OH_VERS = 90 };
+typedef struct { int64_t n[OH_ROWS]; double f[OH_ROWS]; uint8_t b[OH_ROWS]; int64_t d[OH_ROWS], when[OH_ROWS]; char t[OH_ROWS][320]; int doc[OH_ROWS][3]; float a[OH_ROWS][16]; uint8_t file[OH_ROWS][90]; uint8_t null[OH_ROWS]; } OhState;
+typedef struct { W5In in[9]; uint8_t *mem[12]; int nm; } OhIn;
+static void *oh_mem(OhIn *o, size_t n) { return o->mem[o->nm++] = (uint8_t *)malloc(n + 1); }
+static void oh_free(OhIn *o) { for (int k = 0; k < o->nm; k++) free(o->mem[k]); }
+static uint32_t oh_cols(OhIn *o, const OhState *s, const uint64_t *rows, uint64_t n) {
+    static const char *names[9] = {"n", "f", "b", "dec", "when", "t", "doc", "arr", "file"};
+    static const uint32_t shape[1] = {16};
+    memset(o, 0, sizeof *o);
+    int64_t *vn = (int64_t *)oh_mem(o, n * 8), *vd = (int64_t *)oh_mem(o, n * 8), *vw = (int64_t *)oh_mem(o, n * 8);
+    double *vf = (double *)oh_mem(o, n * 8);
+    uint8_t *vb = (uint8_t *)oh_mem(o, n), *ok = (uint8_t *)oh_mem(o, n), *vt = (uint8_t *)oh_mem(o, n * 320), *vj = (uint8_t *)oh_mem(o, n * 400), *vx = (uint8_t *)oh_mem(o, n * 90);
+    float *va = (float *)oh_mem(o, n * 64);
+    uint64_t *ends = (uint64_t *)oh_mem(o, n * 24), at = 0, jt = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t r = rows ? rows[i] : i;
+        vn[i] = s->n[r]; vd[i] = s->d[r]; vw[i] = s->when[r]; vf[i] = s->f[r]; vb[i] = s->b[r]; ok[i] = !s->null[r];
+        size_t l = strlen(s->t[r]); memcpy(vt + at, s->t[r], l); at += l; ends[i] = at;
+        jt += (uint64_t)sprintf((char *)vj + jt, "{\"id\":%d,\"note\":\"%.60s\",\"l\":[{\"s\":\"a%d\",\"q\":1},{\"s\":\"b%d\",\"q\":2}]}", s->doc[r][0], s->t[r], s->doc[r][1], s->doc[r][2]); ends[n + i] = jt;
+        memcpy(va + 16 * i, s->a[r], 64); memcpy(vx + 90 * i, s->file[r], 90); ends[2 * n + i] = 90 * (i + 1);
+    }
+    W5In *c = o->in;
+    for (int k = 0; k < 9; k++) { c[k].name = (const uint8_t *)names[k]; c[k].name_len = (uint32_t)strlen(names[k]); c[k].rows = n; }
+    c[0].kind = W5I_NUMBERS; c[0].nk = 'i'; c[0].nw = 8; c[0].values = vn; c[0].valid = ok;
+    c[1].kind = W5I_NUMBERS; c[1].nk = 'f'; c[1].nw = 8; c[1].values = vf;
+    c[2].kind = W5I_NUMBERS; c[2].nk = 'b'; c[2].nw = 1; c[2].values = vb;
+    c[3].kind = W5I_DECIMAL; c[3].places = 2; c[3].values = vd;
+    c[4].kind = W5I_DATETIME; c[4].unit = 8; c[4].values = vw;
+    c[5].kind = W5I_TEXT; c[5].bytes = vt; c[5].ends = ends;
+    c[6].kind = W5I_DOCS; c[6].bytes = vj; c[6].ends = ends + n; c[6].mode = 1;
+    c[7].kind = W5I_ARRAY; c[7].arr.code = 0xE4; c[7].arr.ek = 'f'; c[7].arr.ew = 4; c[7].arr.data = va; c[7].arr.ndim = 1; c[7].arr.shape = shape;
+    c[8].kind = W5I_FILES; c[8].bytes = vx; c[8].ends = ends + 2 * n; c[8].arr.code = 0xE1;
+    return 9;
+}
+static int oh_same(const char *p, uint64_t ver, const OhState *s, char *e, size_t en) {
+    W5Many *m = w5set_open_at(p, 2, ver, e, en);
+    if (!m) return 0;
+    OhIn o; oh_cols(&o, s, NULL, OH_ROWS);
+    int good = w5set_rows(m) == OH_ROWS && w5set_ncols(m) == 9;
+    for (uint32_t c = 0; c < 9 && good; c++) {
+        W5Val v = {0};
+        if (w5set_values(m, c, 0, OH_ROWS, &v, e, en)) { good = 0; break; }
+        const W5In *w = &o.in[c];
+        for (uint64_t r = 0; r < OH_ROWS && good; r++) {
+            int ok = !w->valid || w->valid[r];
+            good = (!v.valid || v.valid[r]) == ok;
+            if (!ok || !good) continue;
+            uint64_t a = r ? v.ends ? v.ends[r - 1] : 0 : 0, b = r && w->ends ? w->ends[r - 1] : 0;
+            if (w->ends) good = v.ends[r] - a == w->ends[r] - b && !memcmp(v.bytes + a, w->bytes + b, w->ends[r] - b);
+            else if (w->kind == W5I_ARRAY) good = !memcmp(v.data + 64 * r, (const uint8_t *)w->arr.data + 64 * r, 64);
+            else { size_t z = w->kind == W5I_NUMBERS ? (size_t)w->nw : 8; good = v.w * 1u == z && !memcmp(v.data + z * r, (const uint8_t *)w->values + z * r, z); }
+        }
+        if (!good) snprintf(e, en, "column %u is not what it was", c);
+        w5v_free(&v);
+    }
+    oh_free(&o); w5set_close(m);
+    return good;
+}
+static int64_t oh_size(const char *p) { FILE *f = fopen(p, "rb"); if (!f) return -1; fseek(f, 0, SEEK_END); int64_t n = ftell(f); fclose(f); return n; }
+static void oh_step(OhState *s, uint64_t r) {
+    s->n[r] += (int64_t)(rng() % 9) - 4; s->f[r] += 0.25; s->b[r] ^= rng() % 2; s->d[r] += 5; s->when[r] += 1000000; s->null[r] = rng() % 12 == 0;
+    size_t l = strlen(s->t[r]);
+    for (int k = 0; k < 3; k++) s->t[r][rng() % l] = (char)('a' + rng() % 26);
+    if (rng() % 4 == 0 && l > 100) { memmove(s->t[r] + 40, s->t[r] + 45, l - 44); }
+    s->doc[r][rng() % 3] += 1; s->a[r][rng() % 16] += 1.0f; s->file[r][rng() % 90] ^= 0x5A;
+}
+static void test_old_values(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "oldvalues.vcol");
+    OhState *s = (OhState *)calloc(OH_VERS + 1, sizeof *s), *now = s;
+    rng_s = 77;
+    for (int r = 0; r < OH_ROWS; r++) {
+        now->n[r] = (int64_t)rng(); now->f[r] = (double)(rng() % 100000) / 7; now->b[r] = rng() % 2; now->d[r] = (int64_t)(rng() % 100000000); now->when[r] = 1700000000000000 + (int64_t)(rng() % 1000000000000);
+        for (int k = 0; k < 300; k++) now->t[r][k] = (char)(rng() % 6 ? 'a' + rng() % 26 : ' ');
+        for (int k = 0; k < 3; k++) now->doc[r][k] = (int)(rng() % 100000);
+        for (int k = 0; k < 16; k++) now->a[r][k] = (float)(rng() % 65536) / 256;
+        for (int k = 0; k < 90; k++) now->file[r][k] = (uint8_t)rng();
+    }
+    OhIn o; W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, o.in, oh_cols(&o, now, NULL, OH_ROWS), &w, e, sizeof e) == 0, "write: %s", e);
+    oh_free(&o);
+    w.versioned = 1; w.purge = W5_PURGE_NOW;
+    uint64_t rows[60], raw = 0, first = (uint64_t)oh_size(p);
+    for (int v = 1; v <= OH_VERS; v++) {
+        s[v] = s[v - 1]; now = &s[v];
+        int n = 0;
+        for (uint64_t r = (uint64_t)v % 5; r < OH_ROWS && n < 60; r += 5) { rows[n++] = r; oh_step(now, r); }
+        uint32_t nc = oh_cols(&o, now, rows, (uint64_t)n);
+        raw += (uint64_t)n * (8 * 4 + 1 + 300 + 90 + 90 + 64);
+        CHECKF(w5_update_rows(p, rows, (uint64_t)n, o.in, nc, &w, e, sizeof e) == 0, "update %d: %s", v, e);
+        oh_free(&o);
+        if (v % 11 == 0 || v == OH_VERS) for (int k = v % 3; k < v; k += 7) CHECKF(oh_same(p, (uint64_t)k + 1, &s[k], e, sizeof e), "after %d, version %d: %s", v, k + 1, e);
+    }
+    int64_t loose = oh_size(p);
+    CHECKF((uint64_t)loose - first < raw * 2 / 3, "history %lld bytes for %llu of plain old values", (long long)loose - (long long)first, (unsigned long long)raw);
+    w.versioned = 0;
+    static const uint32_t deep[3] = {1, 5, 0};
+    for (int d = 0; d < 3; d++) {
+        CHECKF(w5_versions_pack(p, deep[d], &w, e, sizeof e) == 0, "pack %u: %s", deep[d], e);
+        for (int k = 0; k <= OH_VERS; k += d == 1 ? 1 : 9) CHECKF(oh_same(p, k == OH_VERS ? 0 : (uint64_t)k + 1, &s[k], e, sizeof e), "packed %u, version %d: %s", deep[d], k + 1, e);
+    }
+    CHECKF(oh_size(p) < loose, "packed %lld, loose %lld", (long long)oh_size(p), (long long)loose);
+    if (getenv("VCOL_SIZES")) fprintf(stderr, "table %llu, old values %llu, loose %lld, packed %lld\n", (unsigned long long)first, (unsigned long long)raw, (long long)loose, (long long)oh_size(p));
+    /* a permanent change takes the newest values away: what older versions build on them stays readable */
+    OhState *last = (OhState *)malloc(sizeof *last); *last = s[OH_VERS];
+    for (int n = 0; n < 60; n++) { rows[n] = (uint64_t)n * 5; oh_step(last, rows[n]); }
+    uint32_t nc = oh_cols(&o, last, rows, 60);
+    CHECKF(w5_update_rows(p, rows, 60, o.in, nc, &w, e, sizeof e) == 0, "permanent update: %s", e);
+    oh_free(&o);
+    CHECKF(oh_same(p, 0, last, e, sizeof e), "now: %s", e);
+    uint8_t kept[OH_ROWS];
+    W5Many *m = w5set_open_at(p, 2, OH_VERS, e, sizeof e);
+    CHECKF(m && w5set_kept(m, 0, 0, OH_ROWS, kept, e, sizeof e) == 0, "kept: %s", e);
+    w5set_close(m);
+    CHECKF(oh_same(p, 1, &s[0], e, sizeof e), "version 1 after a permanent change: %s", e);      /* every row changed at least once after version 1 */
+    CHECKF(w5_versions_drop(p, 40, &w, e, sizeof e) == 0, "drop: %s", e);
+    CHECKF(oh_same(p, 45, &s[44], e, sizeof e), "version 45 after a drop: %s", e);
+    CHECKF(w5box_verify_chain(p, NULL, NULL, NULL, e, sizeof e) == 0, "verify: %s", e);
+    free(last); free(s);
+}
+/* what only a difference leads to must not outlive the newer value: neither may be found in the bytes */
+static void test_old_values_purge(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "oldpurge.vcol");
+    char a[400], b[400], c2[400];
+    for (int k = 0; k < 399; k++) a[k] = (char)('A' + (k * 7 + k / 13) % 26);
+    a[399] = 0; memcpy(b, a, 400); memcpy(b + 200, "middleSECRET99", 14); memcpy(c2, a, 400); memcpy(c2 + 200, "middlePUBLIC11", 14);
+    uint64_t one = 399, zero = 0; W5In c; c = mk_text("t", (const uint8_t *)a, &one, 1, NULL);
+    W5Write w; w5_write_defaults(&w); w.level = -1; w.versioned = 0;
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    w.versioned = 1; w.purge = W5_PURGE_NOW;
+    c = mk_text("t", (const uint8_t *)b, &one, 1, NULL);
+    CHECKF(w5_update_rows(p, &zero, 1, &c, 1, &w, e, sizeof e) == 0, "to b: %s", e);
+    w.versioned = 0;
+    c = mk_text("t", (const uint8_t *)c2, &one, 1, NULL);
+    CHECKF(w5_update_rows(p, &zero, 1, &c, 1, &w, e, sizeof e) == 0, "to c: %s", e);
+    CHECK(file_has(p, "middleSECRET99") == 0, "the value a permanent change took away is gone");
+    W5Many *s = w5set_open_at(p, 2, 1, e, sizeof e); W5Val v = {0};
+    CHECKF(s && !w5set_values(s, 0, 0, 1, &v, e, sizeof e) && v.ends[0] == 399 && !memcmp(v.bytes, a, 399), "version 1: %s", e);
+    w5v_free(&v); w5set_close(s);
+}
+/* a scope on a place inside documents keeps the whole old document, and only where that place changes */
+static void test_path_scopes(void) {
+    char p[512], e[512] = "";
+    for (int yaml = 0; yaml < 2; yaml++) {
+        tpath(p, sizeof p, "pathscope.vcol");
+        char old[1200], neu[1200]; uint64_t oe[10], ne[10], at = 0, nt = 0;
+        for (int i = 0; i < 10; i++) {       /* rows 0-4: the sku changes; 5-9: only the price */
+            at += (uint64_t)sprintf(old + at, "{\"id\":%d,\"orders\":[{\"sku\":\"s%d\",\"price\":1},{\"sku\":\"z\",\"price\":2}]}", i, i); oe[i] = at;
+            nt += (uint64_t)sprintf(neu + nt, "{\"id\":%d,\"orders\":[{\"sku\":\"%s%d\",\"price\":%d},{\"sku\":\"z\",\"price\":2}]}", i, i < 5 ? "new" : "s", i, i < 5 ? 1 : 9); ne[i] = nt;
+        }
+        W5In c = {0}; c.kind = W5I_DOCS; c.name = (const uint8_t *)"doc"; c.name_len = 3; c.rows = 10; c.bytes = (uint8_t *)old; c.ends = oe; c.mode = 1; c.yaml = yaml;
+        W5Write w; w5_write_defaults(&w);
+        CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+        const char *path = "doc.orders[].sku", *none = "doc.nothing.here", *wrong = "dok.id"; W5ScopePart part = {0}; W5Scope sc = {&part, 1};
+        part.cols = &path; part.ncols = 1; w.versioned = 1; w.scope = &sc;
+        uint64_t rows[10]; for (int i = 0; i < 10; i++) rows[i] = (uint64_t)i;
+        c.bytes = (uint8_t *)neu; c.ends = ne;
+        CHECKF(w5_update_rows(p, rows, 10, &c, 1, &w, e, sizeof e) == 0, "update: %s", e);
+        W5Many *s = w5set_open_at(p, 2, 1, e, sizeof e); uint8_t kept[10]; W5Val v = {0};
+        CHECKF(s && !w5set_kept(s, 0, 0, 10, kept, e, sizeof e), "kept: %s", e);
+        for (int i = 0; i < 10; i++) CHECKF(kept[i] == (i < 5), "yaml %d row %d kept %d", yaml, i, kept[i]);
+        CHECKF(s && !w5set_values(s, 0, 0, 5, &v, e, sizeof e) && v.ends[4] == oe[4] && !memcmp(v.bytes, old, oe[4]), "old documents: %s", e);
+        w5v_free(&v); w5set_close(s);
+        WJBuf j = {0};
+        CHECKF(w5_diff(p, 1, 0, NULL, &j, e, sizeof e) == 0 && j.n, "diff: %s", e);
+        free(j.p);
+        part.cols = &none;                                             /* the place is nowhere: nothing to keep */
+        c.bytes = (uint8_t *)old; c.ends = oe;
+        CHECKF(w5_update_rows(p, rows, 10, &c, 1, &w, e, sizeof e) == 0, "update back: %s", e);
+        s = w5set_open_at(p, 2, 2, e, sizeof e);
+        CHECKF(s && !w5set_kept(s, 0, 0, 10, kept, e, sizeof e), "kept 2: %s", e);
+        for (int i = 0; i < 10; i++) CHECKF(!kept[i], "row %d is kept for a place it does not have", i);
+        w5set_close(s);
+        part.cols = &wrong;
+        CHECKF(w5_update_rows(p, rows, 10, &c, 1, &w, e, sizeof e) == 0, "a name that is no column here keeps nothing, like a plain one: %s", e);
+        s = w5set_open_at(p, 2, 3, e, sizeof e); CHECKF(s && !w5set_kept(s, 0, 0, 10, kept, e, sizeof e) && !kept[0], "kept 3: %s", e); w5set_close(s);
+        part.cols = &path;                                             /* deleted rows: every document with the place is kept */
+        CHECKF(w5_delete_rows(p, rows, 3, &w, e, sizeof e) == 0, "delete: %s", e);
+        s = w5set_open(p, 2, e, sizeof e); CHECKF(s && w5set_rows(s) == 7, "rows: %s", e); w5set_close(s);
+        uint32_t nv = 0; W5VersionInfo *vi = NULL;
+        CHECKF(w5_versions(p, &vi, &nv, e, sizeof e) == 0 && nv, "versions: %s", e);
+        uint64_t lastv = nv ? vi[nv - 1].version : 0; w5_versions_free(vi, nv);
+        s = w5set_open_at(p, 2, lastv, e, sizeof e); memset(&v, 0, sizeof v);
+        CHECKF(s && w5set_rows(s) == 10 && !w5set_values(s, 0, 0, 10, &v, e, sizeof e) && v.ends[9] == oe[9] && !memcmp(v.bytes, old, oe[9]), "before the delete: %s", e);
+        w5v_free(&v); w5set_close(s);
+        w.versioned = 0; w.scope = NULL;
+        CHECKF(w5_restore(p, lastv, NULL, &w, e, sizeof e) == 0, "restore: %s", e);
+    }
+}
+static const struct ArrowArray *ac_kid(const struct ArrowSchema *s, const struct ArrowArray *a, const char *name, const char *format) {
+    for (int64_t k = 0; k < s->n_children; k++) if (!strcmp(s->children[k]->name, name)) return strcmp(s->children[k]->format, format) ? NULL : a->children[k];
+    return NULL;
+}
+static int ac_ok(const struct ArrowArray *a, int64_t i) { const uint8_t *b = (const uint8_t *)a->buffers[0]; return !b || (b[i >> 3] >> (i & 7) & 1); }
+static int ac_text(const struct ArrowArray *a, int64_t i, const char *want) { const int64_t *o = (const int64_t *)a->buffers[1]; size_t l = strlen(want); return ac_ok(a, i) && (size_t)(o[i + 1] - o[i]) == l && !memcmp((const char *)a->buffers[2] + o[i], want, l); }
+/* documents as typed Arrow columns, from shredded columns, from texts, over changes and over segments */
+static void test_arrow_paths(void) {
+    enum { N = 700 };
+    char p[512], e[512] = ""; tpath(p, sizeof p, "arrowpaths.vcol");
+    for (int mode = 0; mode < 4; mode++) {
+        char *b = (char *)malloc(N * 300); uint64_t *ends = (uint64_t *)malloc(N * 8), at = 0; uint8_t valid[N];
+        for (int i = 0; i < N; i++) {
+            valid[i] = i % 50 != 49;
+            if (valid[i]) {
+                at += (uint64_t)sprintf(b + at, "{\"id\":%d,\"x\":%s,\"ok\":%s,\"o\":{\"deep\":\"t%d\"},\"mix\":%s", i * 3, i % 2 ? "1.5" : "2", i % 3 ? "true" : "false", i % 9, i % 4 ? "7" : "\"seven\"");
+                if (i % 5) at += (uint64_t)sprintf(b + at, ",\"name\":%s", i % 7 ? "\"bob\"" : "null");
+                at += (uint64_t)sprintf(b + at, ",\"l\":[");
+                for (int k = 0; k < i % 4; k++) at += (uint64_t)sprintf(b + at, k % 2 ? "%s{\"s\":\"q%d\"}" : "%s{\"s\":\"q%d\",\"n\":%d}", k ? "," : "", i + k, k);
+                at += (uint64_t)sprintf(b + at, "],\"tags\":[%s]", i % 3 == 0 ? "" : i % 3 == 1 ? "4" : "5,6");
+                at += (uint64_t)sprintf(b + at, "}");
+            }
+            ends[i] = at;
+        }
+        W5In c = {0}; c.kind = W5I_DOCS; c.name = (const uint8_t *)"d"; c.name_len = 1; c.rows = N; c.bytes = (uint8_t *)b; c.ends = ends; c.mode = mode > 0; c.valid = valid;
+        W5Write w; w5_write_defaults(&w);
+        CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+        if (mode == 2) {                                             /* some documents written again as they are: now they lie in a change */
+            uint64_t rows[3] = {10, 11, 12}, en[3]; for (int k = 0; k < 3; k++) en[k] = ends[10 + k] - ends[9];
+            W5In u = c; u.rows = 3; u.valid = NULL; u.bytes = (uint8_t *)b + ends[9]; u.ends = en; w.versioned = 1; w.purge = W5_PURGE_LATER;
+            CHECKF(w5_update_rows(p, rows, 3, &u, 1, &w, e, sizeof e) == 0, "update: %s", e);
+        }
+        int total = N;
+        if (mode == 3) { uint64_t g; CHECKF(w5_append(p, &c, 1, &w, &g, e, sizeof e) == 0, "append: %s", e); total = 2 * N; }
+        W5Many *s = w5set_open(p, 2, e, sizeof e);
+        CHECKF(s != NULL, "open: %s", e);
+        for (int from = 0; s && from < 200; from += 133) {
+            struct ArrowSchema sc; struct ArrowArray ar;
+            int rc = w5set_export_arrow_docs(s, NULL, 0, (uint64_t)from, (uint64_t)(total - from), 1, &sc, &ar, e, sizeof e);
+            CHECKF(rc == 0, "mode %d export: %s", mode, e);
+            if (rc) break;
+            const struct ArrowSchema *ds = sc.children[0]; const struct ArrowArray *d = ar.children[0];
+            const struct ArrowArray *id = ac_kid(ds, d, "id", "l"), *x = ac_kid(ds, d, "x", "g"), *ok = ac_kid(ds, d, "ok", "b"), *deep = ac_kid(ds, d, "o.deep", "U"), *mix = ac_kid(ds, d, "mix", "U"), *name = ac_kid(ds, d, "name", "U"), *ls = ac_kid(ds, d, "l[].s", "+L"), *ln = ac_kid(ds, d, "l[].n", "+L"), *tags = ac_kid(ds, d, "tags[]", "+L");
+            CHECKF(!strcmp(ds->format, "+s") && ds->n_children == 9 && id && x && ok && deep && mix && name && ls && ln && tags, "mode %d: %d columns", mode, (int)ds->n_children);
+            if (!(id && x && ok && deep && mix && name && ls && ln && tags)) { sc.release(&sc); ar.release(&ar); break; }
+            int bad = -1; char t[32];
+            for (int64_t r = 0; r < total - from && bad < 0; r++) {
+                int i = (int)(r + from) % N, good = ac_ok(d, r) == valid[i];
+                const int64_t *so = (const int64_t *)ls->buffers[1], *no = (const int64_t *)ln->buffers[1], *to = (const int64_t *)tags->buffers[1];
+                if (valid[i]) {
+                    good &= ac_ok(id, r) && ((const int64_t *)id->buffers[1])[r] == i * 3 && ((const double *)x->buffers[1])[r] == (i % 2 ? 1.5 : 2.0);
+                    good &= (((const uint8_t *)ok->buffers[1])[r >> 3] >> (r & 7) & 1) == (i % 3 != 0);
+                    sprintf(t, "t%d", i % 9); good &= ac_text(deep, r, t);
+                    good &= ac_text(mix, r, i % 4 ? "7" : "\"seven\"");
+                    good &= i % 5 && i % 7 ? ac_text(name, r, "bob") : !ac_ok(name, r);
+                    good &= so[r + 1] - so[r] == i % 4 && no[r + 1] - no[r] == i % 4 && to[r + 1] - to[r] == i % 3 && ac_ok(ls, r) && ac_ok(tags, r);
+                    for (int k = 0; good && k < i % 4; k++) {
+                        sprintf(t, "q%d", i + k); good &= ac_text(ls->children[0], so[r] + k, t);
+                        good &= ac_ok(ln->children[0], no[r] + k) == !(k % 2) && (k % 2 || ((const int64_t *)ln->children[0]->buffers[1])[no[r] + k] == k);
+                    }
+                    for (int k = 0; good && k < i % 3; k++) good &= ((const int64_t *)tags->children[0]->buffers[1])[to[r] + k] == (i % 3 == 1 ? 4 : 5 + k);
+                } else good &= !ac_ok(id, r) && !ac_ok(ls, r) && so[r + 1] == so[r];
+                if (!good) bad = (int)r;
+            }
+            CHECKF(bad < 0, "mode %d from %d: row %d is wrong", mode, from, bad);
+            sc.release(&sc); ar.release(&ar);
+        }
+        w5set_close(s);
+        free(b); free(ends);
+    }
+}
+/* the slow text model gives back what went in, and refuses what is cut or longer */
+static void test_text_model(void) {
+    enum { N = 60000 };
+    static const char *words[16] = {"the ", "column ", "of ", "value", "s\n", "model ", "reads ", "and ", "0x1F ", "table", ", ", "every ", "byte ", "\xC3\xA9t\xC3\xA9 ", "is ", "small "};
+    uint8_t *a = (uint8_t *)malloc(N + 16), *z = (uint8_t *)malloc(2 * N + 100), *o = (uint8_t *)malloc(N + 16);
+    rng_s = 5;
+    for (int kind = 0; kind < 3; kind++) {
+        size_t n = 0;
+        while (n < N) { if (kind == 1) a[n++] = (uint8_t)rng(); else if (kind == 2) a[n++] = 0; else { const char *x = words[rng() % 16]; size_t l = strlen(x); if (n + l > N) l = N - n; memcpy(a + n, x, l); n += l; } }
+        for (size_t m = 1; m <= N; m = m < 20 ? m + 1 : m * 3 + 1 > N && m < N ? N : m * 3 + 1) {
+            uint32_t arg = 0; int64_t l = v5_text_pack(z, 2 * N + 100, a, m, &arg);
+            CHECKF(l > 4 && v5o_text(z + 4, (uint64_t)l - 4, arg, o, m) == 0 && !memcmp(a, o, m), "kind %d, %zu bytes", kind, m);
+            CHECK(v5o_text(z + 4, (uint64_t)l - 5, arg, o, m) != 0, "a cut stream is refused");
+            z[l] = 0; CHECK(v5o_text(z + 4, (uint64_t)l - 3, arg, o, m) != 0, "a longer stream is refused");
+        }
+    }
+    CHECK(v5_text_pack(z, 40, a, N, &(uint32_t){0}) == -1 || a[0] == 0, "no room");
+    /* in a file only when the asked read speed pays for it */
+    size_t n = 0; uint64_t ends[60];
+    for (int r = 0; r < 60; r++) { for (int k = 0; k < 160 && n + 10 < N; k++) { const char *x = words[rng() % 16]; memcpy(a + n, x, strlen(x)); n += strlen(x); } ends[r] = n; }
+    char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "slowtext.vcol"); tpath(q, sizeof q, "fasttext.vcol");
+    W5In c; c = mk_text("t", a, ends, 60, NULL);
+    W5Write w; w5_write_defaults(&w); w.optimize = 1; w.vocabulary = 0;
+    CHECKF(w5_write(q, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    w.read_speed = 0.0001;
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    if (getenv("VCOL_SIZES")) fprintf(stderr, "text %zu: slow %lld, other %lld\n", n, (long long)oh_size(p), (long long)oh_size(q));
+    CHECKF(oh_size(p) < oh_size(q), "slow model %lld, others %lld", (long long)oh_size(p), (long long)oh_size(q));
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e); W5Val v = {0};
+    CHECKF(r && w5r_values(r, 0, 0, 60, &v, e, sizeof e) == 0 && v.ends[59] == n && !memcmp(v.bytes, a, n), "read: %s", e);
+    w5v_free(&v); w5r_close(r);
+    free(a); free(z); free(o);
+}
+/* JPEG files get smaller and come back byte for byte; damaged ones are left as they are, damaged small forms are refused */
+static void test_jpeg_recode(void) {
+    for (int k = 0; k < 5; k++) {
+        const uint8_t *src = jpg_samples[k].p; uint64_t n = jpg_samples[k].n, size = 0; uint8_t *z = NULL, *o = (uint8_t *)malloc(n + 50), *b = (uint8_t *)malloc(n + 50);
+        int64_t l = w5_jpeg_pack(src, n, &z);
+        CHECKF(l > 0 && (uint64_t)l < n * 19 / 20, "sample %d: %d -> %d", k, (int)n, (int)l);
+        if (l <= 0) { free(o); free(b); continue; }
+        CHECK(w5_jpeg_size(z, (uint64_t)l, &size) == 0 && size == n && w5_jpeg_unpack(z, (uint64_t)l, o, n) == 0 && !memcmp(o, src, n), "the same bytes");
+        CHECK(w5_jpeg_unpack(z, (uint64_t)l - 1, o, n) != 0 && w5_jpeg_unpack(z, (uint64_t)l, o, n - 1) != 0, "cut or of another size: refused");
+        for (int t = 0; t < 300; t++) {                                  /* damage: any answer, no crash */
+            uint8_t *y = (uint8_t *)malloc((size_t)l); memcpy(y, z, (size_t)l);
+            for (uint64_t q = 0; q < 1 + rng() % 3; q++) y[rng() % (uint64_t)l] ^= (uint8_t)(1u << rng() % 8);
+            w5_jpeg_unpack(y, (uint64_t)l, o, n); free(y);
+        }
+        free(z);
+        for (int t = 0; t < 300; t++) {                                  /* damaged JPEG files: not taken, or back exactly */
+            memcpy(b, src, n); uint64_t m = t % 3 ? n : 130 + rng() % (n - 130);
+            for (int q = t % 4; q > 0; q--) b[2 + rng() % (m - 2)] = (uint8_t)rng();
+            if (t % 5 == 0) { memset(b + n, 'x', 50); if (m == n) m += 50; }
+            l = w5_jpeg_pack(b, m, &z);
+            CHECK(l == -1 ? z == NULL : (w5_jpeg_unpack(z, (uint64_t)l, o, m) == 0 && !memcmp(o, b, m)), "a damaged file comes back as it was");
+            free(z);
+        }
+        free(o); free(b);
+    }
+    enum { N = 60 };
+    char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "jpegs.vcol"); tpath(q, sizeof q, "jpegs_fast.vcol");
+    uint8_t *b = (uint8_t *)malloc(N * 4000), valid[N]; uint64_t ends[N], at = 0;
+    for (int i = 0; i < N; i++) {
+        valid[i] = i % 11 != 10;
+        if (valid[i]) {
+            const uint8_t *x = jpg_samples[i % 5].p; uint64_t n = jpg_samples[i % 5].n;
+            if (i % 13 == 5) { memcpy(b + at, "J\001 is no picture", 16); at += 16; }
+            else if (i % 13 == 7) { memcpy(b + at, x, n / 2); at += n / 2; }
+            else { memcpy(b + at, x, n); at += n; if (i % 4 == 1) b[at++] = (uint8_t)i; }
+        }
+        ends[i] = at;
+    }
+    W5In c = {0}; c.kind = W5I_FILES; c.name = (const uint8_t *)"img"; c.name_len = 3; c.rows = N; c.valid = valid; c.bytes = b; c.ends = ends; c.arr.code = 0xE1;
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(q, &c, 1, &w, e, sizeof e) == 0 && file_has(q, "vcol.jpeg") == 0, "not at the usual read speed: %s", e);
+    w.optimize = 1;
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0 && file_has(p, "vcol.jpeg") == 1, "write: %s", e);
+    W5R *r = w5r_open(p, 0, 0, 1, e, sizeof e); W5Val v = {0};
+    if (r) CHECK(w5r_values(r, 0, 0, N, &v, e, sizeof e) != 0, "profile 1 runs no such decoder");
+    w5r_close(r);
+    uint64_t g, row = 3; w.versioned = 1;
+    W5In u = c; u.rows = 1; u.valid = NULL; u.bytes = jpg_samples[0].p; uint64_t one = jpg_samples[0].n; u.ends = &one;
+    CHECKF(w5_update_rows(p, &row, 1, &u, 1, &w, e, sizeof e) == 0, "update: %s", e);
+    w.versioned = 0;
+    for (int step = 0; step < 3; step++) {                               /* a waiting change; folded; with rows appended */
+        if (step == 1) CHECKF(w5_compact(p, &w, e, sizeof e) == 0, "fold: %s", e);
+        if (step == 2) CHECKF(w5_append(p, &c, 1, &w, &g, e, sizeof e) == 0, "append: %s", e);
+        for (uint64_t ver = 0; ver < 2; ver++) {
+            W5Many *s = w5set_open_at(p, 2, ver, e, sizeof e);
+            uint64_t all = step == 2 && !ver ? 2 * N : N;
+            CHECKF(s && w5set_rows(s) == all && w5set_values(s, 0, 0, all, &v, e, sizeof e) == 0, "read: %s", e);
+            for (uint64_t k = 0; k < all; k++) {
+                uint64_t i = k % N, a = i ? ends[i - 1] : 0, len = ends[i] - a, va = k ? v.ends[k - 1] : 0; const uint8_t *x = b + a;
+                if (k == 3 && !ver) { x = u.bytes; len = one; }
+                CHECKF((!v.valid || v.valid[k]) == valid[i] && v.ends[k] - va == len && !memcmp(v.bytes + va, x, len) && v.formats[k] == (valid[i] ? w5_format_of(x, len) : 0), "step %d version %d row %d", step, (int)ver, (int)k);
+            }
+            w5v_free(&v);
+            for (uint64_t k = 0; k < N; k += 7) { CHECKF(w5set_values(s, 0, k, 1, &v, e, sizeof e) == 0 && v.ends[0] == (k == 3 ? one : ends[k] - (k ? ends[k - 1] : 0)), "row %d: %s", (int)k, e); w5v_free(&v); }
+            w5set_close(s);
+        }
+    }
+    free(b);
+}
+/* ---- streams: every kind of column pushed in batches of any size, read back against the model */
+static int st_same(const W5Val *a, uint64_t ra, const W5Val *b, uint64_t rb) {
+    WJBuf x = {0}, y = {0}; cell_text(a, ra, &x); cell_text(b, rb, &y);
+    int ok = x.n == y.n && (!x.n || !memcmp(x.p, y.p, x.n)); free(x.p); free(y.p); return ok;
+}
+static int st_check(const char *p, MTab *t, int own_ids) {
+    char e[512] = "", ref[600]; snprintf(ref, sizeof ref, "%s.ref", p);
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    if (!s) { fprintf(stderr, "open: %s\n", e); return -1; }
+    if (own_ids && w5set_rows(s) == (uint64_t)t->n) { uint64_t *id = (uint64_t *)malloc((size_t)t->n * 8 + 8); w5set_row_ids(s, 0, (uint64_t)t->n, id, e, sizeof e); for (int i = 0; i < t->n; i++) t->r[i].id = id[i]; free(id); }
+    int rc = mt_check(s, t, ref);
+    w5set_close(s); remove(ref);
+    return rc;
+}
+static MTab st_table(int n, int nk) {
+    MTab t; memset(&t, 0, sizeof t); t.nc = 1 + nk; t.n = n; t.r = (MRow *)calloc((size_t)n + 1, sizeof *t.r);
+    strcpy(t.col[0].name, "k"); t.col[0].kind = MK_INT;
+    static const int order[MK_KINDS] = {MK_INT, MK_FLOAT, MK_TEXT, MK_LABEL, MK_BOOL, MK_DATE, MK_DEC, MK_VEC, MK_VARR, MK_DOC, MK_FILE};
+    for (int c = 0; c < nk; c++) { sprintf(t.col[c + 1].name, "c%d", c); t.col[c + 1].kind = order[c]; }
+    for (int i = 0; i < n; i++) { t.r[i].id = (uint64_t)i; t.r[i].v[0] = i; for (int c = 1; c < t.nc; c++) t.r[i].v[c] = mc_new(t.col[c].kind); }
+    return t;
+}
+static void st_push(W5StreamWriter *w, const MTab *t, int from, int to, int most, char *e, size_t en) {
+    while (from < to) { int n = (int)(rng() % (unsigned)(most + 1)); if (n > to - from) n = to - from; MIn m = {0}; mi_rows(&m, t, from, n); CHECKF(w5sw_push(w, m.in, (uint32_t)m.n, e, en) == 0, "push: %s", e); mi_free(&m); from += n; }
+}
+static void st_scan(const char *p, uint64_t bytes, int filter) {
+    char e[512] = ""; W5Many *s = w5set_open(p, 2, e, sizeof e), *q = w5set_open(p, 2, e, sizeof e);
+    uint32_t cols[24], nc = 0, all = w5set_ncols(s);
+    for (uint32_t c = 0; c < all; c++) if (rng() % 3 || !nc) cols[nc++] = c;
+    uint64_t total = w5set_rows(s), a = rng() % (total / 2), n = 1 + rng() % (total - a), *want = NULL, nw = 0, *hit = (uint64_t *)malloc(total * 8 + 8), nh = 0;
+    char lo[32]; sprintf(lo, "%d", (int)(rng() % 4000));
+    W5Pred pr[2] = {{.col = 0, .op = W5_OP_GE, .val = (uint8_t *)lo, .val_len = strlen(lo)}, {.col = 3, .op = W5_OP_IS_NOT_NULL}};
+    W5ScanOpt o = {.cols = cols, .nc = nc, .start = a, .count = n, .batch_rows = 1 + rng() % 200, .batch_bytes = bytes, .preds = pr, .npreds = filter ? 2 : 0, .match_any = filter == 2};
+    if (filter) { CHECKF(w5set_filter(q, pr, 2, filter == 1, &want, &nw, e, sizeof e) == 0, "%s", e); for (uint64_t k = 0; k < nw; k++) if (want[k] >= a && want[k] < a + n) hit[nh++] = want[k]; }
+    else for (uint64_t k = 0; k < n; k++) hit[nh++] = a + k;
+    W5Scan *sc = w5scan_open_opt(s, &o, e, sizeof e); CHECKF(sc != NULL, "scan: %s", e);
+    W5Val *full = (W5Val *)calloc(nc, sizeof *full), *v = (W5Val *)calloc(nc, sizeof *v); uint64_t ids[256], at = 0, got; int rc, jumped = 0;
+    CHECKF(w5set_take(q, cols, nc, hit, nh, full, e, sizeof e) == 0, "take: %s", e);
+    while ((rc = w5scan_next(sc, v, &got, e, sizeof e)) == 1) {
+        CHECK(got && got <= o.batch_rows && w5scan_rows(sc, NULL) == got && w5scan_rows(sc, ids) == got, "batch size");
+        uint64_t size = 0;
+        for (uint32_t c = 0; c < nc; c++) {
+            if (v[c].kind == W5V_BYTES) size += v[c].ends[got - 1];
+            for (uint64_t r = 0; r < got; r++) CHECKF(at + r < nh && ids[r] == hit[at + r] && st_same(&v[c], r, &full[c], at + r), "scan column %d row %d", (int)cols[c], (int)(at + r));
+            w5v_free(&v[c]);
+        }
+        CHECKF(!bytes || got == 1 || size <= bytes, "%d bytes of texts in a batch of at most %d", (int)size, (int)bytes);
+        at += got;
+        if (!jumped && rng() % 4 == 0 && nh) { uint64_t to = rng() % nh; jumped = 1; w5scan_seek(sc, hit[to]); at = to; }
+    }
+    CHECKF(rc == 0 && at == nh, "scan ended at %d of %d: %s", (int)at, (int)nh, e);
+    for (uint32_t c = 0; c < nc; c++) w5v_free(&full[c]);
+    free(full); free(v); free(hit); free(want); w5scan_close(sc); w5set_close(s); w5set_close(q);
+}
+static void test_streams_model(void) {
+    enum { N = 700 };
+    char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "st.vcol"); tpath(q, sizeof q, "st2.vcol");
+    for (int round = 0; round < 3; round++) {
+        g_seed = (unsigned long long)round; g_step = 0;
+        MTab t = st_table(N, MK_KINDS);
+        W5Write w; w5_write_defaults(&w); uint64_t total = 0, wait = 0;
+        FILE *f = fopen(p, "wb"); fputs("something else", f); fclose(f);
+        W5StreamOpt o = {.mode = W5SW_NEW, .batch_rows = 40 + rng() % 400, .batch_bytes = round == 1 ? 9000 : 0};
+        W5StreamWriter *sw = w5sw_open_opt(p, &w, &o, e, sizeof e); CHECKF(sw != NULL, "%s", e);
+        t.n = N / 2; st_push(sw, &t, 0, N / 2, 60, e, sizeof e);
+        CHECK(w5sw_rows(sw, &wait) == N / 2 && wait < N / 2 && file_has(p, "something else") == 1 && oh_size(p) == 14, "nothing is seen before the end");
+        CHECKF(w5sw_finish(sw, &total, e, sizeof e) == 0 && total == N / 2, "finish: %s", e);
+        CHECK(st_check(p, &t, 0) == 0, "new"); g_step++;
+        o.mode = W5SW_APPEND; w.versioned = round == 2;
+        sw = w5sw_open_opt(p, &w, &o, e, sizeof e); t.n = N; st_push(sw, &t, N / 2, N, 60, e, sizeof e);
+        CHECKF(w5sw_finish(sw, &total, e, sizeof e) == 0 && total == N - N / 2, "append: %s", e);
+        CHECK(st_check(p, &t, 0) == 0, "append"); g_step++;
+        o.mode = W5SW_UPDATE; sw = w5sw_open_opt(p, &w, &o, e, sizeof e);
+        for (int k = 0; k < 25; k++) {                                   /* some columns of rows in any order, some rows again and again */
+            uint64_t ids[8]; int n = 1 + (int)(rng() % 8), v[8]; MIn m = {0};
+            for (int i = 0; i < n; i++) { again: ids[i] = rng() % (k % 2 ? N : 20); for (int j = 0; j < i; j++) if (ids[j] == ids[i]) goto again; }
+            for (int c = 1; c < t.nc; c++) if (c == 1 + k / 5 || (k / 5 == 2 && c > 5)) { for (int i = 0; i < n; i++) v[i] = t.r[ids[i]].v[c] = mc_new(t.col[c].kind); mi_col(&m, &t.col[c], v, n); }
+            CHECKF(w5sw_push_rows(sw, ids, (uint64_t)n, m.in, (uint32_t)m.n, e, sizeof e) == 0, "update: %s", e); mi_free(&m);
+        }
+        CHECKF(w5sw_finish(sw, NULL, e, sizeof e) == 0, "update: %s", e);
+        CHECK(st_check(p, &t, 0) == 0, "update"); g_step++;
+        o.mode = W5SW_UPSERT; o.key = "k"; sw = w5sw_open_opt(p, &w, &o, e, sizeof e);
+        for (int k = 0; k < 20; k++) {
+            MTab u = t; MRow r[6]; int n = 1 + (int)(rng() % 6); u.r = r; u.n = n;
+            for (int i = 0; i < n; i++) { memset(&r[i], 0, sizeof r[i]); r[i].v[0] = (int)(rng() % 6) * 6 + i + (k % 3 ? N - 20 : 0); for (int c = 1; c < t.nc; c++) r[i].v[c] = mc_new(t.col[c].kind); }
+            MIn m = {0}; mi_rows(&m, &u, 0, n); CHECKF(w5sw_push(sw, m.in, (uint32_t)m.n, e, sizeof e) == 0, "upsert: %s", e); mi_free(&m);
+            t.r = (MRow *)realloc(t.r, (size_t)(t.n + n + 1) * sizeof *t.r); int to = 0;
+            for (int i = 0; i < t.n; i++) { int gone = 0; for (int j = 0; j < n; j++) gone |= r[j].v[0] == t.r[i].v[0]; if (!gone) t.r[to++] = t.r[i]; }
+            for (int j = 0; j < n; j++) t.r[to++] = r[j];
+            t.n = to;
+        }
+        CHECKF(w5sw_finish(sw, NULL, e, sizeof e) == 0, "upsert: %s", e);
+        CHECK(st_check(p, &t, 1) == 0, "upsert"); g_step++;
+        o.mode = W5SW_DELETE; sw = w5sw_open_opt(p, &w, &o, e, sizeof e); uint8_t gone[N + 200] = {0}; uint64_t ng = 0; int to = 0;
+        for (int k = 0; k < 10; k++) { uint64_t ids[9]; for (int i = 0; i < 9; i++) { ids[i] = rng() % (uint64_t)t.n; ng += !gone[ids[i]]; gone[ids[i]] = 1; } CHECKF(w5sw_push_rows(sw, ids, 9, NULL, 0, e, sizeof e) == 0, "delete: %s", e); }
+        CHECKF(w5sw_finish(sw, &total, e, sizeof e) == 0 && total == ng, "delete: %s", e);
+        for (int i = 0; i < t.n; i++) if (!gone[i]) t.r[to++] = t.r[i];
+        t.n = to;
+        CHECK(st_check(p, &t, 1) == 0, "delete"); g_step++;
+        for (int k = 0; k < 12; k++) st_scan(p, k % 3 == 0 ? 0 : k % 3 == 1 ? 700 : 20000, k % 4 == 3 ? 1 + k % 8 / 4 : 0);
+        /* a filtered copy straight from one table into another */
+        W5Many *s = w5set_open(p, 2, e, sizeof e); W5Pred pr = {.col = 0, .op = W5_OP_LT, .val = (const uint8_t *)"9000", .val_len = 4};
+        W5ScanOpt so = {.preds = &pr, .npreds = 1, .batch_rows = 90}; W5Scan *sc = w5scan_open_opt(s, &so, e, sizeof e);
+        o.mode = W5SW_NEW; o.key = NULL; w.versioned = 0; sw = w5sw_open_opt(q, &w, &o, e, sizeof e);
+        CHECKF(w5sw_push_scan(sw, sc, e, sizeof e) == 0 && w5sw_finish(sw, NULL, e, sizeof e) == 0, "copy: %s", e);
+        w5scan_close(sc); w5set_close(s);
+        MTab u = mt_copy(&t); to = 0; for (int i = 0; i < u.n; i++) if (u.r[i].v[0] * 37 - 1000 < 9000) u.r[to++] = u.r[i];
+        u.n = to; CHECK(to > 0 && to < t.n && st_check(q, &u, 1) == 0, "filtered copy"); g_step++;
+        free(u.r); free(t.r);
+    }
+}
+/* many operations in one call against the same operations done one by one on a model */
+static void test_many_changes(void) {
+    enum { N = 400, OPS = 9 };
+    char p[512], e[512] = ""; tpath(p, sizeof p, "ap.vcol");
+    for (int round = 0; round < 3; round++) {
+        g_seed = (unsigned long long)round; g_step = 0;
+        MTab t = st_table(N, MK_KINDS); MIn first = {0}; mi_rows(&first, &t, 0, N);
+        W5Write w; w5_write_defaults(&w); w.versioned = round == 1; remove(p);
+        CHECKF(w5_write(p, first.in, (uint32_t)first.n, &w, e, sizeof e) == 0, "%s", e); mi_free(&first);
+        for (int step = 0; step < 12; step++) {
+            W5Op op[OPS]; memset(op, 0, sizeof op); MIn m[OPS]; memset(m, 0, sizeof m); uint64_t ids[OPS][12]; int n0 = t.n, nops = 1 + (int)(rng() % OPS), ups = (int)(rng() % 3);
+            uint8_t *gone = (uint8_t *)calloc((size_t)n0 + 200, 1), *dead = (uint8_t *)calloc((size_t)n0 + 200, 1);      /* gone: from the old table; dead: a new row an upsert replaced */
+            t.r = (MRow *)realloc(t.r, (size_t)(n0 + 200) * sizeof *t.r);
+            for (int k = 0; k < nops; k++) {
+                int kind = (int)(rng() % 4), n = 1 + (int)(rng() % 9);
+                if (kind == 3 && !ups) kind = 0;
+                if (kind == 1) {                                         /* columns of old rows, some of them more than once */
+                    int v[12]; for (int i = 0; i < n; i++) ids[k][i] = rng() % (uint64_t)(rng() % 2 ? n0 : 12);
+                    int which = (int)(rng() % 4);
+                    for (int c = 1; c < t.nc; c++) if (which == 0 ? c == 3 : which == 1 ? c < 4 : which == 2 ? c % 2 : 1) {
+                        for (int i = 0; i < n; i++) t.r[ids[k][i]].v[c] = v[i] = mc_new(t.col[c].kind);
+                        mi_col(&m[k], &t.col[c], v, n);
+                    }
+                    op[k] = (W5Op){.op = W5OP_UPDATE, .rows = ids[k], .nrows = (uint64_t)n, .in = m[k].in, .ncols = (uint32_t)m[k].n};
+                } else if (kind == 2) {
+                    for (int i = 0; i < n; i++) { ids[k][i] = rng() % (uint64_t)n0; gone[ids[k][i]] = 1; }
+                    op[k] = (W5Op){.op = W5OP_DELETE, .rows = ids[k], .nrows = (uint64_t)n};
+                } else {
+                    MTab u = t; u.r = t.r + t.n; u.n = n;
+                    for (int i = 0; i < n; i++) {
+                        MRow *r = &u.r[i]; memset(r, 0, sizeof *r);
+                        r->v[0] = kind == 3 || rng() % 2 ? (int)(rng() % 40) : 5000 + (int)(rng() % 30); for (int c = 1; c < t.nc; c++) r->v[c] = mc_new(t.col[c].kind);
+                        for (int j = 0; kind == 3 && j < t.n + i; j++) if (t.r[j].v[0] == r->v[0]) { if (j < n0) gone[j] = 1; else dead[j] = 1; }
+                    }
+                    mi_rows(&m[k], &u, 0, n);
+                    op[k] = (W5Op){.op = kind == 3 ? W5OP_UPSERT : W5OP_APPEND, .in = m[k].in, .ncols = (uint32_t)m[k].n, .key = kind == 3 ? "k" : NULL};
+                    t.n += n;
+                }
+            }
+            W5VersionInfo *vi = NULL; uint32_t v0 = 0, v1 = 0; CHECK(w5_versions(p, &vi, &v0, e, sizeof e) == 0, e); w5_versions_free(vi, v0); vi = NULL;
+            CHECKF(w5_apply(p, op, (uint32_t)nops, &w, e, sizeof e) == 0, "apply: %s", e);
+            CHECK(w5_versions(p, &vi, &v1, e, sizeof e) == 0, e); w5_versions_free(vi, v1); CHECKF(v1 - v0 <= (uint32_t)w.versioned, "%d new versions", (int)(v1 - v0));
+            int to = 0; for (int i = 0; i < t.n; i++) if (!gone[i] && !dead[i]) t.r[to++] = t.r[i];
+            t.n = to; for (int k = 0; k < nops; k++) mi_free(&m[k]);
+            free(gone); free(dead);
+            CHECK(st_check(p, &t, 1) == 0, "many changes"); g_step++;
+        }
+        /* a refused call changes nothing */
+        uint64_t far = 1u << 30, r0 = 0; W5Op bad[2] = {{.op = W5OP_DELETE, .rows = &r0, .nrows = 1}, {.op = W5OP_DELETE, .rows = &far, .nrows = 1}}; int64_t size = oh_size(p);
+        CHECK(w5_apply(p, bad, 2, &w, e, sizeof e) != 0 && oh_size(p) == size && st_check(p, &t, 1) == 0, "refused as a whole");
+        CHECK(w5_apply(p, NULL, 0, &w, e, sizeof e) == 0 && oh_size(p) == size, "nothing to do");
+        /* ranges, picked rows and keys against plain reads */
+        W5Many *s = w5set_open(p, 2, e, sizeof e); uint64_t rows = w5set_rows(s); uint32_t cols[MK_KINDS + 1]; for (int c = 0; c < t.nc; c++) cols[c] = (uint32_t)c;
+        for (int k = 0; k < 20; k++) {
+            W5Range g[30]; uint64_t ng = k ? rng() % 30 : 0, all = 0, *id = (uint64_t *)malloc(rows * 30 * 8 + 8); W5Val a[MK_KINDS + 1], b[MK_KINDS + 1];
+            for (uint64_t q = 0; q < ng; q++) { g[q].start = rng() % (rows + 1); g[q].count = rng() % (rows - g[q].start + 1) % (q % 3 ? 4 : 60); for (uint64_t z = 0; z < g[q].count; z++) id[all++] = g[q].start + z; }
+            CHECKF(w5set_read_ranges(s, cols, (uint32_t)t.nc, g, ng, k % 3, a, e, sizeof e) == 0 && w5set_take(s, cols, (uint32_t)t.nc, id, all, b, e, sizeof e) == 0, "ranges: %s", e);
+            WJBuf x = {0}, y = {0};
+            for (int c = 0; c < t.nc; c++) {
+                CHECK(a[c].rows == all && b[c].rows == all, "rows of ranges");
+                for (uint64_t r = 0; r < all; r += 1 + rng() % 5) {
+                    W5Val one; CHECKF(w5set_values(s, cols[c], id[r], 1, &one, e, sizeof e) == 0, "%s", e); x.n = y.n = 0;
+                    w5v_json(&a[c], r, 0, &x); w5v_json(&one, 0, 0, &y); CHECKF(x.n == y.n && !memcmp(x.p, y.p, x.n), "range, column %d row %d", c, (int)id[r]);
+                    x.n = 0; w5v_json(&b[c], r, 0, &x); CHECKF(x.n == y.n && !memcmp(x.p, y.p, x.n), "take, column %d row %d", c, (int)id[r]); w5v_free(&one);
+                }
+                w5v_free(&a[c]); w5v_free(&b[c]);
+            }
+            free(x.p); free(y.p); free(id);
+        }
+        W5Range out[2] = {{0, 1}, {rows, 1}}; W5Val v; CHECK(w5set_read_ranges(s, cols, 1, out, 2, 0, &v, e, sizeof e) == -1, "a range past the end");
+        MTab u = t; MRow kr[60]; memset(kr, 0, sizeof kr); u.r = kr; u.n = 60; for (int i = 0; i < 60; i++) kr[i].v[0] = i % 7 == 6 ? 77777 : t.r[rng() % (uint64_t)t.n].v[0];
+        MIn mk = {0}; mi_rows(&mk, &u, 0, 60); uint8_t some[60]; for (int i = 0; i < 60; i++) some[i] = i % 11 != 3; mk.in[0].valid = some;
+        uint64_t *hit = NULL, ends[60], at = 0; CHECKF(w5set_find_many(s, 0, &mk.in[0], &hit, ends, e, sizeof e) == 0, "%s", e);
+        for (int i = 0; i < 60; i++) { for (int r = 0; r < t.n && some[i]; r++) if (t.r[r].v[0] == kr[i].v[0]) { CHECKF(at < ends[i] && hit[at] == (uint64_t)r, "key %d", i); at++; } CHECKF(at == ends[i], "rows of key %d", i); }
+        free(hit); mi_free(&mk); w5set_close(s); free(t.r);
+    }
+}
+/* a table read by several threads while it is changed and replaced: every batch comes from the state that was opened */
+static void test_reading_beside_writers(void) {
+    enum { N = 60000, C = 12 };
+    char p[512], e[512] = "", names[C][16]; tpath(p, sizeof p, "tw.vcol"); int64_t *x = (int64_t *)malloc(N * 8), *y = (int64_t *)malloc(N * 8); W5In a[C], b[C];
+    for (int i = 0; i < N; i++) { x[i] = i * 3; y[i] = -1 - i; }
+    for (int c = 0; c < C; c++) { snprintf(names[c], 16, "c%d", c); a[c] = mk_num(names[c], 'i', 8, x, N, NULL); b[c] = mk_num(names[c], 'i', 8, y, N, NULL); }
+    W5Write w; w5_write_defaults(&w); CHECKF(w5_write(p, a, C, &w, e, sizeof e) == 0, "%s", e);
+    for (int k = 0; k < 2; k++) {
+        W5Many *s = w5set_open(p, 2, e, sizeof e); uint64_t n, at = 0, rows = w5set_rows(s); W5ScanOpt o = {.batch_rows = 20000, .threads = 6}; W5Scan *sc = w5scan_open_opt(s, &o, e, sizeof e); W5Val v[C]; int more;
+        while ((more = w5scan_next(sc, v, &n, e, sizeof e)) == 1) {
+            for (int c = 0; c < C; c++) { for (uint64_t r = 0; r < n; r++) CHECKF(((int64_t *)(void *)v[c].data)[r] == (at + r < N ? x[at + r] : y[at + r - N]), "round %d column %d row %d", k, c, (int)(at + r)); w5v_free(&v[c]); }
+            if (!at && !k) CHECKF(w5_append(p, b, C, &w, NULL, e, sizeof e) == 0, "%s", e);      /* the same file, a newer state */
+            if (!at && k) CHECKF(w5_write(p, b, C, &w, e, sizeof e) == 0, "%s", e);              /* another file under the name */
+            at += n;
+        }
+        CHECKF(more == 0 && at == rows && rows == (uint64_t)N * (uint64_t)(k + 1), "%s", e); w5scan_close(sc); w5set_close(s);
+    }
+    free(x); free(y);
+}
+static void test_streams_arrow(void) {
+    char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "sa.vcol"); tpath(q, sizeof q, "sa2.vcol");
+    MTab t = st_table(500, 7); W5Write w; w5_write_defaults(&w);
+    W5StreamOpt o = {.batch_rows = 130}; W5StreamWriter *sw = w5sw_open_opt(p, &w, &o, e, sizeof e);
+    st_push(sw, &t, 0, t.n, 50, e, sizeof e); CHECKF(w5sw_finish(sw, NULL, e, sizeof e) == 0, "%s", e);
+    for (int k = 0; k < 2; k++) {
+        W5Pred pr = {.col = 0, .op = W5_OP_GE, .val = (const uint8_t *)"2700", .val_len = 4};     /* rows 100 .. */
+        W5ScanOpt so = {.batch_rows = 37, .preds = &pr, .npreds = (uint32_t)k}; struct ArrowArrayStream st;
+        CHECKF(w5_arrow_stream(p, 2, 0, &so, 0, &st, e, sizeof e) == 0, "stream: %s", e);
+        remove(q); o.mode = W5SW_APPEND; sw = w5sw_open_opt(q, &w, &o, e, sizeof e);
+        CHECKF(w5sw_push_arrow_stream(sw, &st, e, sizeof e) == 0 && w5sw_finish(sw, NULL, e, sizeof e) == 0, "from arrow: %s", e);
+        st.release(&st);
+        MTab u = t; if (k) { u.r += 100; u.n -= 100; }
+        CHECK(st_check(q, &u, 1) == 0, "arrow and back");
+    }
+    /* a slice of rows, and a count of nulls that is not known */
+    struct ArrowSchema sc; struct ArrowArray a; W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECKF(w5set_export_arrow(s, NULL, 0, 0, 500, &sc, &a, e, sizeof e) == 0, "%s", e); w5set_close(s);
+    a.offset = 11; a.length = 200; for (int64_t c = 0; c < a.n_children; c++) a.children[c]->null_count = -1;
+    CHECKF(w5_write_arrow(q, &sc, &a, NULL, e, sizeof e) == 0, "slice: %s", e);
+    sc.release(&sc); a.release(&a);
+    MTab u = t; u.r += 11; u.n = 200; CHECK(st_check(q, &u, 1) == 0, "slice of an arrow table");
+    free(t.r);
+}
+static void st_blob(W5Many *s, uint32_t col, uint64_t row, const char *what) {
+    char e[512] = ""; W5Val v = {0}; W5Blob *b = NULL; uint64_t size = 9; int rc = w5blob_open(s, col, row, &b, &size, e, sizeof e);
+    CHECKF(w5set_values(s, col, row, 1, &v, e, sizeof e) == 0, "%s", e);
+    if (v.valid && !v.valid[0]) { CHECKF(rc == 1 && !b && !size, "%s: null", what); w5v_free(&v); return; }
+    CHECKF(rc == 0 && size == v.ends[0] && w5blob_size(b) == size, "%s: %s", what, e);
+    uint8_t *o = (uint8_t *)malloc(size + 10); uint64_t at = 0; int64_t n;
+    while ((n = w5blob_read(b, o + at, 1 + rng() % (size / 3 + 9), e, sizeof e)) > 0) at += (uint64_t)n;
+    CHECKF(n == 0 && at == size && !memcmp(o, v.bytes, size), "%s: read %d of %d %s", what, (int)at, (int)size, e);
+    for (int k = 0; k < 12; k++) {
+        uint64_t f = rng() % (size + 3), c = rng() % (size / (k % 2 ? 1 : 50) + 5), want = f > size ? 0 : size - f < c ? size - f : c; if (c > size + 9) c = size + 9;
+        w5blob_seek(b, f); n = w5blob_read(b, o, c, e, sizeof e); CHECKF(n == (int64_t)want && !memcmp(o, v.bytes + (want ? f : 0), want), "%s: piece at %d", what, (int)f);
+    }
+    free(o); w5blob_close(b); w5v_free(&v);
+}
+static void test_streams_pieces(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "sp.vcol");
+    enum { BIG = 3500000 }; uint8_t *big = (uint8_t *)malloc(BIG); for (int i = 0; i < BIG; i++) big[i] = i % 7 ? (uint8_t)"abcdefgh"[rng() % 8] : (uint8_t)rng();
+    W5Write w; w5_write_defaults(&w); w.optimize = 0; W5StreamWriter *sw = w5sw_open(p, &w, e, sizeof e);
+    uint64_t sizes[6] = {0, 1, 70000, BIG, 1100000, 5};
+    for (int r = 0; r < 6; r++) {                                        /* a file and a text in pieces, taking turns */
+        int64_t id = r; uint64_t no = 0, nd; uint8_t yes = r != 5, null = 0; char doc[40]; nd = (uint64_t)sprintf(doc, "{\"a\":%d,\"b\":[1,{\"c\":2}]}", r);
+        W5In c[4]; c[0] = mk_num("id", 'i', 8, &id, 1, NULL); c[1] = mk_text("file", (const uint8_t *)"", &no, 1, r == 2 ? &null : &yes); c[1].kind = W5I_FILES; c[1].arr.code = 0xE1;
+        c[2] = mk_text("t", (const uint8_t *)"", &no, 1, NULL); c[3] = mk_text("doc", (const uint8_t *)doc, &nd, 1, NULL); c[3].kind = W5I_DOCS; c[3].mode = 1;
+        CHECKF(w5sw_begin(sw, NULL, c, 4, e, sizeof e) == 0, "begin: %s", e);
+        CHECK(w5sw_push(sw, c, 4, e, sizeof e) != 0 && w5sw_more(sw, 0, big, 1, e, sizeof e) != 0 && w5sw_more(sw, 9, big, 1, e, sizeof e) != 0, "not while a row is open, not into a number");
+        uint64_t at = 0; if (r == 5) sizes[r] = 0;
+        while (at < sizes[r]) { uint64_t n = 1 + rng() % 90000; if (n > sizes[r] - at) n = sizes[r] - at; CHECKF(w5sw_more(sw, 1, big + at, n, e, sizeof e) == 0 && w5sw_more(sw, 2, (const uint8_t *)"some text ", 10, e, sizeof e) == 0, "%s", e); at += n; }
+        CHECKF(w5sw_end(sw, e, sizeof e) == 0 && w5sw_more(sw, 1, big, 1, e, sizeof e) != 0, "end: %s", e);
+        if (r == 3) CHECKF(w5sw_flush(sw, e, sizeof e) == 0, "flush: %s", e);
+    }
+    CHECKF(w5sw_finish(sw, NULL, e, sizeof e) == 0, "%s", e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e); CHECK(s && w5set_rows(s) == 6, "rows");
+    for (uint64_t r = 0; r < 6; r++) {
+        for (uint32_t c = 1; c < 4; c++) st_blob(s, c, r, c == 1 ? "file" : c == 2 ? "text" : "document");
+        W5Blob *b = NULL; uint64_t z; int rc = w5blob_open(s, 1, r, &b, &z, e, sizeof e); CHECKF(rc == (r == 5) && z == sizes[r], "size of row %d", (int)r); w5blob_close(b);
+    }
+    W5Blob *b; CHECK(w5blob_open(s, 0, 0, &b, NULL, e, sizeof e) == -1 && w5blob_open(s, 1, 6, &b, NULL, e, sizeof e) == -1 && w5blob_open(s, 7, 0, &b, NULL, e, sizeof e) == -1, "refused");
+    /* batches cut by bytes before anything large is read */
+    W5ScanOpt o = {.batch_bytes = 1200000}; W5Scan *sc = w5scan_open_opt(s, &o, e, sizeof e); W5Val v[4]; uint64_t n, k = 0, want[4] = {3, 1, 2, 0};
+    while (w5scan_next(sc, v, &n, e, sizeof e) == 1) { CHECKF(k < 3 && n == want[k], "batch %d has %d rows", (int)k, (int)n); k++; for (int c = 0; c < 4; c++) w5v_free(&v[c]); }
+    CHECK(k == 3, "three batches"); w5scan_close(sc); w5set_close(s);
+    /* an old version, repeated texts, and JPEG files in the smaller form */
+    w.versioned = 1; uint64_t row = 3, one = 9; W5In u = mk_text("file", (const uint8_t *)"new value", &one, 1, NULL); u.kind = W5I_FILES; u.arr.code = 0xE1;
+    CHECKF(w5_update_rows(p, &row, 1, &u, 1, &w, e, sizeof e) == 0, "%s", e);
+    for (uint64_t ver = 0; ver < 2; ver++) { s = w5set_open_at(p, 2, ver, e, sizeof e); CHECKF(s != NULL, "%s", e); st_blob(s, 1, 3, "changed"); st_blob(s, 1, 4, "beside it"); w5set_close(s); }
+    uint8_t *tb = (uint8_t *)malloc(300 * 1400); uint64_t te[300], fe[300], a1 = 0, a2 = 0; uint8_t *fb = (uint8_t *)malloc(300 * 1400);
+    for (int r = 0; r < 300; r++) { a1 += (uint64_t)sprintf((char *)tb + a1, "one of a few long texts, number %d", r % 5); te[r] = a1; memcpy(fb + a2, jpg_samples[r % 5].p, jpg_samples[r % 5].n); fe[r] = a2 += jpg_samples[r % 5].n; }
+    W5In c[2]; c[0] = mk_text("t", tb, te, 300, NULL); c[1] = mk_text("f", fb, fe, 300, NULL); c[1].kind = W5I_FILES; c[1].arr.code = 0xE1; w5_write_defaults(&w); w.optimize = 1;
+    CHECKF(w5_write(p, c, 2, &w, e, sizeof e) == 0 && file_has(p, "vcol.jpeg") == 1, "%s", e);
+    s = w5set_open(p, 2, e, sizeof e); for (uint64_t r = 0; r < 300; r += 37) { st_blob(s, 0, r, "repeated text"); st_blob(s, 1, r, "jpeg"); } w5set_close(s);
+    free(tb); free(fb); free(big);
+}
+static void test_streams_edges(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "se.vcol"); W5Write w; w5_write_defaults(&w);
+    int64_t x[4] = {1, 2, 3, 4}; double d[4] = {1, 2, 3, 4}; W5In c = mk_num("a", 'i', 8, x, 4, NULL), f = mk_num("a", 'f', 8, d, 4, NULL);
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "%s", e); int64_t was = oh_size(p); uint64_t n = 7;
+    W5StreamOpt o = {.batch_rows = 4}; W5StreamWriter *sw = w5sw_open_opt(p, &w, &o, e, sizeof e);
+    CHECK(w5sw_push(sw, &c, 1, e, sizeof e) == 0 && w5sw_push(sw, &c, 1, e, sizeof e) == 0, "push"); w5sw_abort(sw);
+    CHECK(oh_size(p) == was, "abort leaves the old table");
+    sw = w5sw_open(p, &w, e, sizeof e); CHECK(w5sw_finish(sw, &n, e, sizeof e) == 0 && n == 0 && oh_size(p) == was, "nothing pushed, nothing changed");
+    sw = w5sw_open(p, &w, e, sizeof e); CHECK(w5sw_push(sw, &c, 1, e, sizeof e) == 0 && w5sw_push(sw, &f, 1, e, sizeof e) != 0 && w5sw_push(sw, &c, 1, e, sizeof e) == 0, "another type is refused, the rest goes on");
+    CHECK(w5sw_finish(sw, &n, e, sizeof e) == 0 && n == 8, "8 rows");
+    o.mode = W5SW_APPEND; sw = w5sw_open_opt(p, &w, &o, e, sizeof e); CHECK(w5sw_push(sw, &f, 1, e, sizeof e) != 0 && w5sw_push(sw, &c, 1, e, sizeof e) != 0 && w5sw_finish(sw, &n, e, sizeof e) != 0 && n == 0, "a failed append stays failed");
+    o.mode = W5SW_UPSERT; CHECK(!w5sw_open_opt(p, &w, &o, e, sizeof e), "no key"); o.key = "zz"; sw = w5sw_open_opt(p, &w, &o, e, sizeof e); CHECK(w5sw_push(sw, &c, 1, e, sizeof e) != 0, "no such key column"); w5sw_abort(sw);
+    o.mode = 9; CHECK(!w5sw_open_opt(p, &w, &o, e, sizeof e), "no such mode");
+    W5Many *s = w5set_open(p, 2, e, sizeof e); CHECK(s && w5set_rows(s) == 8, "still 8 rows"); W5ScanOpt so = {.start = 9}; CHECK(!w5scan_open_opt(s, &so, e, sizeof e), "rows out of range");
+    so = (W5ScanOpt){.start = 8}; W5Scan *sc = w5scan_open_opt(s, &so, e, sizeof e); W5Val v; CHECK(sc && w5scan_next(sc, &v, &n, e, sizeof e) == 0, "empty scan"); w5scan_close(sc); w5set_close(s);
+    /* characters, ordered labels in two orders, clips: as one write gives them */
+    uint32_t ch[3] = {'a', 0x1F600, 'z'}, code[3] = {0, 1, 1}, vs[3] = {2, 2, 2}, as[2] = {4, 2}; uint64_t l1[2] = {1, 2}; uint8_t pix[3 * 8]; int16_t snd[3 * 8]; for (int i = 0; i < 24; i++) { pix[i] = (uint8_t)(i * 9); snd[i] = (int16_t)(i * 300); }
+    W5In k[3]; memset(k, 0, sizeof k); for (int i = 0; i < 3; i++) { k[i].name = (const uint8_t *)"clv" + i; k[i].name_len = 1; k[i].rows = 3; }
+    k[0].kind = W5I_CHAR; k[0].codes = ch; k[1].kind = W5I_LABELS; k[1].ordered = 1; k[1].codes = code; k[1].lbytes = (const uint8_t *)"xy"; k[1].lends = l1; k[1].nlevels = 2;
+    k[2].kind = W5I_CLIPS; k[2].arr = (W5Arr){.code = 0xE7, .ek = 'u', .ew = 1, .data = pix, .ndim = 3, .shape = vs}; k[2].audio = (W5Arr){.code = 0xE7, .ek = 'i', .ew = 2, .data = snd, .ndim = 2, .shape = as};
+    char q[512]; tpath(q, sizeof q, "se2.vcol"); o = (W5StreamOpt){0};
+    int direct = w5_write(q, k, 3, &w, e, sizeof e); CHECKF(direct == 0, "clips: %s", e);
+    sw = w5sw_open_opt(p, &w, &o, e, sizeof e);
+    CHECKF(w5sw_push(sw, k, 3, e, sizeof e) == 0 && w5sw_push(sw, k, 3, e, sizeof e) == 0, "%s", e); k[1].lbytes = (const uint8_t *)"yx"; CHECKF(w5sw_push(sw, k, 3, e, sizeof e) == 0 && w5sw_rows(sw, &n) == 9 && n == 3, "ordered labels in another order: a segment of their own %s", e);
+    CHECKF(w5sw_finish(sw, NULL, e, sizeof e) == 0, "%s", e);
+    W5Many *a = w5set_open(q, 2, e, sizeof e); s = w5set_open(p, 2, e, sizeof e); CHECKF(s && w5set_rows(s) == 9, "%s", e);
+    for (uint32_t col = 0; col < 3; col++) { W5Val y; CHECK(w5set_values(a, col, 0, 3, &y, e, sizeof e) == 0 && w5set_values(s, col, 0, 6, &v, e, sizeof e) == 0, "read"); for (uint64_t r = 0; r < 6; r++) CHECKF(col == 2 ? st_same(v.video, r, y.video, r % 3) && st_same(v.audio, r, y.audio, r % 3) : st_same(&v, r, &y, r % 3), "column %d row %d", (int)col, (int)r); w5v_free(&v); w5v_free(&y); }
+    w5set_close(a); w5set_close(s);
+}
+/* a change that stops half way leaves the table as it was: every shorter file is refused and repair cuts it back */
+static void test_change_crash(void) {
+    char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "crash.vcol"); tpath(q, sizeof q, "crash_cut.vcol");
+    int64_t v[200]; for (int i = 0; i < 200; i++) v[i] = i * 3;
+    W5In c; c = mk_num("v", 'i', 8, v, 200, NULL);
+    W5Write w; w5_write_defaults(&w); w.versioned = 1;
+    uint64_t gone[2] = {4, 9};
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0 && w5_delete_rows(p, gone, 2, &w, e, sizeof e) == 0, "setup: %s", e);
+    W5State a, b; CHECK(w5box_state(p, &a, e, sizeof e) == 0, "w5box_state(p, &a, e, sizeof e) == 0");
+    int64_t x = 77; W5In u; u = mk_num("v", 'i', 8, &x, 1, NULL);
+    CHECKF(w5_update(p, 0, &u, 1, &w, e, sizeof e) == 0 && w5box_state(p, &b, e, sizeof e) == 0, "update: %s", e);
+    FILE *f = fopen(p, "rb"); char *all = (char *)malloc(b.size); size_t got = fread(all, 1, b.size, f); fclose(f);
+    CHECK(got == b.size && a.size < b.size, "got == b.size && a.size < b.size");
+    for (uint64_t cut = a.size; cut < b.size; cut += 1 + (b.size - a.size) / 23) {
+        f = fopen(q, "wb"); fwrite(all, 1, cut, f); fclose(f);
+        W5Many *s = w5set_open(q, 2, e, sizeof e);
+        CHECKF(cut == a.size ? s != NULL : s == NULL, "cut at %llu", (unsigned long long)cut);
+        w5set_close(s);
+        char st[128]; uint64_t cb = 0;
+        CHECKF(w5box_repair(q, 1, NULL, st, sizeof st, &cb, e, sizeof e) == 0, "repair at %llu: %s", (unsigned long long)cut, e);
+        s = w5set_open(q, 2, e, sizeof e); W5Val y = {0};
+        CHECKF(s && w5set_rows(s) == 198 && !w5set_values(s, 0, 0, 1, &y, e, sizeof e) && *(int64_t *)y.data == 0, "after repair at %llu: %s", (unsigned long long)cut, e);
+        w5v_free(&y); w5set_close(s);
+    }
+    free(all); free(a.seg); free(b.seg);
+}
+typedef struct { const char *p; int base; int rc; char e[256]; } Appender;
+static void append_job(uint64_t k, void *ctx) {
+    Appender *a = (Appender *)ctx + k;
+    for (int r = 0; r < 5 && !a->rc; r++) {
+        int64_t v[50]; for (int i = 0; i < 50; i++) v[i] = a->base * 1000 + r * 50 + i;
+        W5In c; c = mk_num("v", 'i', 8, v, 50, NULL);
+        W5Write w; w5_write_defaults(&w); uint64_t g;
+        a->rc = w5_append(a->p, &c, 1, &w, &g, a->e, sizeof a->e);
+    }
+}
+/* several writers at once: no row is lost, doubled or torn */
+static void test_concurrent_writers(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "writers.vcol");
+    int64_t zero = -1; W5In c; c = mk_num("v", 'i', 8, &zero, 1, NULL);
+    W5Write w; w5_write_defaults(&w);
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    Appender a[4]; memset(a, 0, sizeof a);
+    for (int k = 0; k < 4; k++) { a[k].p = p; a[k].base = k; }
+    w5_map(4, 4, append_job, a);
+    for (int k = 0; k < 4; k++) CHECKF(a[k].rc == 0, "writer %d: %s", k, a[k].e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e); W5Val v = {0};
+    CHECKF(s && w5set_rows(s) == 1001 && !w5set_values(s, 0, 0, 1001, &v, e, sizeof e), "%llu rows %s", s ? (unsigned long long)w5set_rows(s) : 0ull, e);
+    if (v.data) {
+        uint8_t seen[4000] = {0}; int bad = 0;
+        for (int i = 1; i < 1001; i++) { int64_t x = ((int64_t *)v.data)[i]; if (x < 0 || x >= 4000 || seen[x]) bad++; else seen[x] = 1; }
+        CHECKF(!bad, "%d rows wrong", bad);
+    }
+    w5v_free(&v); w5set_close(s);
+    CHECKF(w5box_verify_chain(p, NULL, NULL, NULL, e, sizeof e) == 0, "chain: %s", e);
+}
+/* error correction stays through appends and changes, and the dry run says so when it cannot help */
+static void test_fec_changes(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "fecch.vcol");
+    enum { N = 6000 };
+    int64_t *v = (int64_t *)malloc(N * 8); for (int i = 0; i < N; i++) v[i] = (int64_t)(rng() >> 8);
+    W5In c; c = mk_num("v", 'i', 8, v, N, NULL);
+    W5Write w; w5_write_defaults(&w); w.fec_pct = 13;
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    w.fec_pct = 0; uint64_t g; c.rows = 100;
+    CHECKF(w5_append(p, &c, 1, &w, &g, e, sizeof e) == 0 && w5_fec_pct(p) == 13, "append: %d %s", w5_fec_pct(p), e);
+    CHECKF(w5_delete(p, 5, 10, &w, e, sizeof e) == 0 && w5_fec_pct(p) == 13, "delete: %d %s", w5_fec_pct(p), e);
+    uint32_t bad = 0; char st[128]; uint64_t cut;
+    CHECK(w5_fec_verify(p, &bad, e, sizeof e) == 0 && !bad, "w5_fec_verify(p, &bad, e, sizeof e) == 0 && !bad");
+    FILE *f = fopen(p, "r+b"); fseek(f, 3000, SEEK_SET); fputs("scratch", f); fclose(f);
+    CHECKF(w5box_repair(p, 0, NULL, st, sizeof st, &cut, e, sizeof e) == 0 && !strcmp(st, "repairable (fec)"), "one shard: %s %s", st, e);
+    f = fopen(p, "r+b"); for (long at = 1000; at < 40000; at += 700) { fseek(f, at, SEEK_SET); fputs("scratch", f); } fclose(f);
+    st[0] = 0;
+    CHECK(w5_fec_repair(p, 0, &bad, e, sizeof e) != 0, "w5_fec_repair(p, 0, &bad, e, sizeof e) != 0");
+    w5box_repair(p, 0, NULL, st, sizeof st, &cut, e, sizeof e);
+    CHECKF(strcmp(st, "repairable (fec)"), "%s: too much damage must not be called repairable", st);
+    free(v);
+}
+/* a column read on many threads holds the same bytes as one read in small pieces */
+static void test_parallel_column(void) {
+    char p[512], e[512] = ""; tpath(p, sizeof p, "par.vcol");
+    enum { N = 1500000 };
+    int64_t *v = (int64_t *)malloc((size_t)N * 8); for (int i = 0; i < N; i++) v[i] = i % 1000 ? v[i - 1] + (int64_t)(rng() % 9) : (int64_t)(rng() >> 20);
+    W5In c; c = mk_num("v", 'i', 8, v, N, NULL);
+    W5Write w; w5_write_defaults(&w); w.level = 1;
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e); W5Val x = {0};
+    for (int pass = 0; pass < 2; pass++) { CHECKF(s && !w5set_values(s, 0, (uint64_t)(pass * 777), (uint64_t)(N - pass * 1000), &x, e, sizeof e) && !memcmp(x.data, v + pass * 777, (size_t)(N - pass * 1000) * 8), "parallel read %d: %s", pass, e); w5v_free(&x); }
+    w5set_close(s); free(v);
+}
+
+int main(int argc, char **argv) {
+    g_only = argv + 1; g_nonly = argc - 1;
     const char *base = getenv("TMPDIR");
     if (!base || !*base || !strcmp(base, "/tmp")) base = ".dmp/build/test_tmp";
     v9_mkdir(".dmp");
@@ -1587,6 +2741,25 @@ int main(void) {
     run_test("labels_over_segments", test_labels_over_segments);
     run_test("filter_operators", test_filter_operators);
     run_test("jsonl_wide", test_jsonl_wide);
+    run_test("doc_find_everywhere", test_doc_find_everywhere);
+    run_test("purge", test_purge);
+    run_test("change_crash", test_change_crash);
+    run_test("concurrent_writers", test_concurrent_writers);
+    run_test("fec_changes", test_fec_changes);
+    run_test("parallel_column", test_parallel_column);
+    run_test("old_values", test_old_values);
+    run_test("old_values_purge", test_old_values_purge);
+    run_test("path_scopes", test_path_scopes);
+    run_test("arrow_paths", test_arrow_paths);
+    run_test("text_model", test_text_model);
+    run_test("jpeg_recode", test_jpeg_recode);
+    run_test("streams_model", test_streams_model);
+    run_test("many_changes", test_many_changes);
+    run_test("reading_beside_writers", test_reading_beside_writers);
+    run_test("streams_arrow", test_streams_arrow);
+    run_test("streams_pieces", test_streams_pieces);
+    run_test("streams_edges", test_streams_edges);
+    run_test("changes_model", test_changes_model);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

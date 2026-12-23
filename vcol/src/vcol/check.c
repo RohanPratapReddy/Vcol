@@ -232,7 +232,7 @@ static unsigned WIDTH(uint32_t e) {
 }
 static uint32_t STAGE(unsigned op) {
     switch (op) {
-    case 0x1A: return 0x80; case 0x01: return 0x20; case 0x0B: return 0x20; case 0x0C: return 0x08; case 0x0D: return 0x80; case 0x0E: return 0x10; case 0x0F: return 0x10; case 0x20: return 0x30;
+    case 0x1A: return 0x80; case 0x01: return 0x20; case 0x0B: return 0x20; case 0x0C: return 0x08; case 0x0D: return 0x80; case 0x0E: return 0x10; case 0x0F: return 0x10; case 0x20: return 0x30; case 0x21: return 0x10;
     case 0x1B: return 0x10; case 0x11: return 0x02; case 0x12: return 0x04; case 0x13: return 0x40;
     }
     return 0;
@@ -240,7 +240,7 @@ static uint32_t STAGE(unsigned op) {
 static int LEVEL(unsigned op) {
     switch (op) {
     case 0: case 2: case 6: case 7: case 0x17: case 0xFF: return 0;
-    case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x11: case 0x12: case 0x14: case 0x1A: case 0x1B: case 0x20: return 2;
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x11: case 0x12: case 0x14: case 0x1A: case 0x1B: case 0x20: case 0x21: return 2;
     }
     return 1;
 }
@@ -286,6 +286,106 @@ static inline unsigned lzd_len(LzDec *d, uint16_t *pr, unsigned ps) {
     if (!lzd_bit(d, pr + LZ_CHOICE)) return lzd_tree(d, pr + LZ_LOW + ps * 8, 3);
     if (!lzd_bit(d, pr + LZ_CHOICE2)) return 8 + lzd_tree(d, pr + LZ_MID + ps * 8, 3);
     return 16 + lzd_tree(d, pr + LZ_HIGH, 8);
+}
+/* ---- the text model (SPEC.md 19.5), written from the description and not from the encoder */
+typedef struct { uint32_t p22; uint32_t seen; } CmCell;              /* chance of a 1 in 1/2^22, how often it was used */
+typedef struct {
+    CmCell *cell[7], match[64][2];
+    int32_t wa[3][256][17], wb[256][17];
+    uint16_t corr[256][256][33];
+    int sq[4096], st[4096];
+    uint32_t last[1 << 18];
+} Cm;
+static int cm_toward0(int64_t v, int bits) { int64_t d = (int64_t)1 << bits; return (int)(v / d); }
+static void cm_teach(CmCell *k, int bit, uint32_t most) {
+    int64_t rate = 655360 / (10 * (int64_t)(k->seen < 255 ? k->seen : 255) + 16), goal = bit ? 4194304 : 0;
+    int64_t v = (int64_t)k->p22 + (goal - (int64_t)k->p22) * rate / 65536;
+    k->p22 = v > 4194303 ? 4194303u : (uint32_t)v;
+    if (k->seen < most) k->seen++;
+}
+static int cm_decode(const uint8_t *p, uint64_t len, uint32_t log, uint8_t *out, uint64_t n) {
+    static const int curve[33] = {1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094};
+    if (len < 4) return -1;
+    uint64_t cells = 1ull << log, used = 4, from = 0, mlen = 0;
+    Cm *m = (Cm *)calloc(1, sizeof *m);
+    CmCell *all = m ? (CmCell *)malloc((size_t)(7 * cells) * sizeof *all) : NULL;
+    if (!all) { free(m); return -1; }
+    for (uint64_t k = 0; k < 7 * cells; k++) { all[k].p22 = 1u << 21; all[k].seen = 0; }
+    for (int k = 0; k < 7; k++) m->cell[k] = all + (uint64_t)k * cells;
+    for (int x = -2048; x < 2048; x++) { int at = (x + 2048) / 128, w = (x + 2048) % 128; m->sq[x + 2048] = (curve[at] * (128 - w) + curve[at < 32 ? at + 1 : 32] * w + 64) / 128; }
+#define CM_SQ(x) ((x) > 2047 ? 4095 : (x) < -2047 ? 0 : m->sq[(x) + 2048])
+    for (int v = 0, x = -2047; v < 4096; v++) { while (x < 2047 && CM_SQ(x) < v) x++; m->st[v] = x; }      /* the first x that reaches v */
+    for (int k = 0; k < 17; k++) { int w = k < 14 && k % 2 == 0 ? 14000 : 4000; for (int c = 0; c < 256; c++) m->wa[0][c][k] = m->wa[1][c][k] = m->wa[2][c][k] = m->wb[c][k] = w; }
+    for (uint32_t l = 0; l < 64; l++) { uint32_t v = 4096 / (l / 2 + 3); m->match[l][0].p22 = v << 10; m->match[l][1].p22 = (4095 - v) << 10; }
+    for (int a = 0; a < 256; a++) for (int b = 0; b < 256; b++) for (int k = 0; k < 33; k++) m->corr[a][b][k] = (uint16_t)(16 * CM_SQ(128 * (k - 16)));
+    uint32_t low = 0, high = ~0u, code = 0, word = 0;
+    for (int k = 0; k < 4; k++) code = code << 8 | p[k];
+    int bad = 0;
+    for (uint64_t i = 0; i < n && !bad; i++) {
+        uint32_t c4 = 0, c6 = 0, ctx[7];
+        for (unsigned k = 1; k <= 6 && k <= i; k++) { if (k <= 4) c4 += (uint32_t)out[i - k] << (8 * k - 8); else c6 += (uint32_t)out[i - k] << (8 * k - 40); }
+        ctx[0] = 0;
+        ctx[1] = (c4 & 0xFFu) * 2654435761u + 1; ctx[2] = (c4 & 0xFFFFu) * 2654435761u + 2; ctx[3] = (c4 & 0xFFFFFFu) * 2654435761u + 3; ctx[4] = c4 * 2654435761u + 4;
+        ctx[5] = ((c4 * 2654435761u) ^ (c6 * 2246822519u)) * 3266489917u + 5; ctx[6] = (word + (c4 & 0xFFu)) * 2654435761u + 6;
+        unsigned part = 1, prev = i ? out[i - 1] : 0;
+        for (int bitno = 7; bitno >= 0; bitno--) {
+            int32_t in[17] = {0};
+            CmCell *hit[7], *mc = NULL;
+            for (int k = 0; k < 7; k++) {
+                uint32_t h = ctx[k] + part * 739982445u;
+                h ^= h >> 15; h *= 695872825u; h ^= h >> 15;
+                CmCell *z = hit[k] = &m->cell[k][h & (cells - 1)];
+                int q = (int)(z->p22 >> 10), s = z->seen > 30 ? 30 : (int)z->seen;
+                if (s) { in[2 * k] = m->st[q]; in[2 * k + 1] = (q - 2048) * s / 32; }
+            }
+            if (mlen) {
+                unsigned whole = 256u + out[from];
+                if (whole >> (bitno + 1) != part) mlen = 0;
+                else { mc = &m->match[mlen < 63 ? mlen : 63][whole >> bitno & 1]; int q = (int)(mc->p22 >> 10); in[14] = m->st[q]; in[15] = (q - 2048) / 2; }
+            }
+            in[16] = 256;
+            int32_t *wa = m->wa[!mlen ? 0 : mlen < 16 ? 1 : 2][part], *wb = m->wb[prev];
+            int64_t sa = 0, sb = 0;
+            for (int k = 0; k < 17; k++) { sa += (int64_t)in[k] * wa[k]; sb += (int64_t)in[k] * wb[k]; }
+            sa /= 65536; sb /= 65536;
+            int xa = sa > 2047 ? 2047 : sa < -2047 ? -2047 : (int)sa, xb = sb > 2047 ? 2047 : sb < -2047 ? -2047 : (int)sb;
+            int ea = (- CM_SQ(xa)) , eb = (- CM_SQ(xb)), mid = (xa + xb + 4096) / 2, at = mid / 128, w = mid % 128;
+            uint16_t *cr = m->corr[prev][part];
+            int pr = (m->sq[mid] + 3 * ((cr[at] * (128 - w) + cr[at + 1] * w) / 2048) + 2) / 4;
+            pr = pr < 1 ? 1 : pr > 4094 ? 4094 : pr;
+            uint32_t split = low + (high - low) / 4096 * (uint32_t)pr;
+            int bit = code <= split;
+            if (bit) { high = split; ea += 4096; eb += 4096; } else low = split + 1;
+            while (low >> 24 == high >> 24) { low <<= 8; high = high << 8 | 255; code = code << 8 | (used < len ? p[used] : 0u); used++; }
+            for (int k = 0; k < 17; k++) {
+                int64_t da = (int64_t)in[k] * ea * 12, db = (int64_t)in[k] * eb * 12;
+                wa[k] += cm_toward0(da + (da < 0 ? -8192 : 8192), 14); wb[k] += cm_toward0(db + (db < 0 ? -8192 : 8192), 14);
+            }
+            for (int k = 0; k < 7; k++) cm_teach(hit[k], bit, 60);
+            if (mc) cm_teach(mc, bit, 1023);
+            cr += at + (w >= 64);
+            *cr = (uint16_t)(bit ? *cr + (65535 - *cr) / 64 : *cr - *cr / 64);
+            part = 2 * part + (unsigned)bit;
+        }
+        out[i] = (uint8_t)part;
+        uint8_t small = out[i] | 32;
+        word = (small >= 'a' && small <= 'z') || out[i] >= 128 || (out[i] >= '0' && out[i] <= '9') ? (word + small + 1) * 789269575u : 0;
+        if (mlen) { mlen++; from++; }
+        if (i >= 5) {
+            uint32_t h = 0;
+            for (int k = 0; k < 6; k++) h = h * 789269575u + out[i - (unsigned)k] + 1;
+            h = (h ^ (h >> 15)) % (1u << 18);
+            if (!mlen && m->last[h]) {
+                from = m->last[h];
+                while (mlen < 400 && mlen < from && out[from - 1 - mlen] == out[i - mlen]) mlen++;
+                if (mlen < 6) mlen = 0;
+            }
+            m->last[h] = (uint32_t)(i + 1);
+        }
+        bad = used > len + 4;
+    }
+    free(all); free(m);
+    return !bad && used == len ? 0 : -1;
 }
 /* arg: log2 of the dictionary | lc << 8 | lp << 12 | pb << 16. 0: exactly n bytes out and every byte of p used; -1: a bad stream */
 static int lz_decode(const uint8_t *p, uint64_t len, uint32_t arg, uint8_t *out, uint64_t n) {
@@ -535,6 +635,7 @@ static void program(V5cCtx *c, V5cFile *f, Part *p, V5cBuf b, Prog *g) {
         case 0x0A: ok = is_w(arg & 255) && is_124(arg >> 8); reads[1] = xx; nr = 2; break;
         case 0x0B: ok = !xx && arg < (1u << 24) && is_124(arg & 255) && is_124(arg >> 8 & 255) && is_124(arg >> 16 & 255); nr = 0; lo = a; hi = a + 4; break;
         case 0x0F: ok = !xx && arg < 256; break;
+        case 0x21: ok = !xx && arg >= 12 && arg <= 21; break;
         case 0x20: ok = !xx && (arg & 255) >= 12 && (arg & 255) <= 26 && (arg >> 8 & 15) + (arg >> 12 & 15) <= 4 && (arg >> 16) <= 4; break;
         case 0x12: ok = 1; kind = 8; reads[1] = xx; nr = 2; break;
         case 0x13: ok = is_w(arg & 255) && is_w(arg >> 8 & 255) && (arg >> 8 & 255) <= (arg & 255) && (arg >> 16); reads[1] = xx; nr = 2; break;
@@ -1149,6 +1250,14 @@ static V5cBuf decode(V5cCtx *c, V5cFile *f, uint32_t k, uint64_t q, uint32_t col
             V5cBuf in = {v->p + 4, v->n - 4};
             V5cBuf u = x->op == 0x0C ? v5c_huffman(c, in, v5c_le(v->p, 4)) : v5c_ranged(c, in, v5c_le(v->p, 4), arg);
             out.p = u.p; out.n = u.n; break;
+        }
+        case 0x21: {                                  /* the text model */
+            const Reg *v = full(c, &r[a]);
+            NEED(c, v->n >= 8 && v5c_le(v->p, 4) <= 32 * MB, "bad text stream");
+            uint64_t n = v5c_le(v->p, 4);
+            o = reg_alloc(c, n);
+            NEED(c, !cm_decode(v->p + 4, v->n - 4, arg, o, n), "bad text stream");
+            out.p = o; out.n = n; break;
         }
         case 0x20: {                                  /* raw LZMA2 with the options of the argument */
             const Reg *v = full(c, &r[a]);

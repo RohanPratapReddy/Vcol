@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Safe Rust bindings to the vcol v5 C11 columnar storage library"
+description = "Safe Rust bindings to the vcol v5 columnar storage library"
 
 [dependencies]
 vcol-sys = { version = "0.0.0", path = "../vcol-sys" }

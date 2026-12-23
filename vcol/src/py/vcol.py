@@ -1,4 +1,6 @@
 """Thin Python wrapper over the compiled `_vcol` C extension (pyport.c + vcol.c)."""
+import io
+import json
 
 try:
     from . import _vcol
@@ -43,6 +45,66 @@ W5T_YAML = _vcol.W5T_YAML
 W5T_AV = _vcol.W5T_AV
 W5T_TABLE = _vcol.W5T_TABLE
 W5T_DECIMAL = _vcol.W5T_DECIMAL
+
+
+class ArrowColumns:
+    """Holds one export for one consumer (the Arrow PyCapsule interface)."""
+    def __init__(self, capsules):
+        self._capsules = capsules
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self._capsules
+
+
+class ArrowBatches:
+    """Batches of rows for one consumer after another (the Arrow PyCapsule stream interface)."""
+    def __init__(self, args, paths):
+        self._args, self._paths = args, paths
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return _vcol.arrow_stream(*self._args, paths=self._paths)
+
+
+class _ValueReader(io.RawIOBase):
+    def __init__(self, blob):
+        self._b = blob
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def readinto(self, buf):
+        return self._b.readinto(buf)
+
+    def tell(self):
+        return self._b.tell()
+
+    def seek(self, at, whence=0):
+        at += (0, self._b.tell(), self._b.size())[whence]
+        if at < 0:
+            raise ValueError("negative seek position")
+        return self._b.seek(at)
+
+    def close(self):
+        if not self.closed:
+            self._b.close()
+        super().close()
+
+
+class VColWriter(_vcol.Writer):
+    """write(columns, rows=None), write_arrow(table), write_scan(scan), write_from(...), flush(), finish(), abort()."""
+    __slots__ = ()
+
+    def write_from(self, columns, sources, row=None, chunk=1 << 20):
+        """One row whose long values come from open binary files or iterables of bytes: sources = {column: source}.
+        columns holds the row with empty values in these columns."""
+        self.begin(columns, row)
+        for col, src in sources.items():
+            for piece in iter(lambda: src.read(chunk), b"") if hasattr(src, "read") else src:
+                self.more(col, piece)
+        self.end()
 
 
 class VColio:
@@ -116,6 +178,14 @@ class VColio:
 
     def read_columns(self, cols=None, start=0, count=None, threads=0):
         return self._ensure_open().read_columns(cols, start, count, threads)
+
+    def read_ranges(self, ranges, cols=None, threads=0):
+        """Many (start, count) ranges of rows in one call: a list per column, the ranges one after another."""
+        return self._ensure_open().read_ranges(ranges, cols, threads)
+
+    def find_many(self, col, keys):
+        """The rows of many keys in one pass over the column: a list of row numbers per key."""
+        return self._ensure_open().find_many(col, keys)
 
     def read_dict(self, cols=None, start=0, count=None, threads=0):
         return self._ensure_open().read_dict(cols, start, count, threads)
@@ -233,7 +303,7 @@ class VColio:
 
     def update(self, start, columns, **options):
         self.close()
-        _vcol.update(self._require_path(), start, columns, options or None)
+        return _vcol.update(self._require_path(), start, columns, options or None)
 
     def update_file(self, start, src, from_fmt=None, **options):
         self.close()
@@ -241,7 +311,7 @@ class VColio:
 
     def delete(self, start, count, **options):
         self.close()
-        _vcol.delete(self._require_path(), start, count, options or None)
+        return _vcol.delete(self._require_path(), start, count, options or None)
 
     def compact(self, **options):
         self.close()
@@ -275,13 +345,33 @@ class VColio:
         start = max(0, total - n)
         return self.load(cols=cols, start=start, count=total - start)
 
-    def scan(self, cols=None, batch_size=65536):
-        total = self.stats()["rows"]
-        pos = 0
-        while pos < total:
-            cnt = min(batch_size, total - pos)
-            yield self.load(cols=cols, start=pos, count=cnt)
-            pos += cnt
+    def scan(self, cols=None, batch_size=65536, batch_bytes=0, start=0, count=None, filter=None, match_all=True, version=0, threads=0):
+        """Batches of rows as dicts: at most batch_size rows and, when given, about batch_bytes. filter: as in filter().
+        The result is an iterator with rows() (the row numbers of the last batch), seek(row) and close()."""
+        return _vcol.Scan(self._require_path(), cols, start, count, batch_size, batch_bytes, filter, match_all, self._profile, version, threads)
+
+    def open_value(self, col, row, version=0):
+        """One text, document or file as a binary file object that reads only the parts asked for."""
+        return io.BufferedReader(_ValueReader(_vcol.Blob(self._require_path(), col, row, self._profile, version)), 1 << 20)
+
+    def writer(self, mode="new", key=None, batch_rows=0, batch_bytes=0, **options):
+        """Writes a table in batches. mode: new, append, upsert (needs key), update, delete. As a context manager it finishes at the end and
+        aborts on an exception; a new table appears only when it is finished."""
+        self.close()
+        return VColWriter(self._require_path(), mode, key, batch_rows, batch_bytes, options or None)
+
+    def copy(self, path, cols=None, filter=None, match_all=True, start=0, count=None, version=0, batch_size=0, **options):
+        """Copies rows into a new table batch by batch, in memory for one batch only -> number of rows."""
+        with self.scan(cols, batch_size, 64 << 20, start, count, filter, match_all, version) as rows, VColWriter(path, options=options or None) as w:
+            w.write_scan(rows)
+            return w.finish()
+
+    def arrow_stream(self, cols=None, batch_size=65536, batch_bytes=0, start=0, count=None, filter=None, match_all=True, version=0, paths=False):
+        """The batches of scan() for any Arrow library (pyarrow.RecordBatchReader.from_stream, polars, DuckDB)."""
+        return ArrowBatches((self._require_path(), cols, start, count, batch_size, batch_bytes, filter, match_all, self._profile, version), paths)
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self.arrow_stream().__arrow_c_stream__()
 
     def take(self, row_ids, cols=None, profile=None):
         prof = self._profile if profile is None else profile
@@ -293,11 +383,68 @@ class VColio:
 
     def delete_rows(self, row_ids, **options):
         self.close()
-        _vcol.delete_rows(self._require_path(), row_ids, options or None)
+        return _vcol.delete_rows(self._require_path(), row_ids, options or None)
 
     def upsert(self, key_col, columns, **options):
         self.close()
-        _vcol.upsert(self._require_path(), key_col, columns, options or None)
+        return _vcol.upsert(self._require_path(), key_col, columns, options or None)
+
+    # ---- changes and versions. Every change takes versioned=True, label=, scope= (a saved name or parts), purge="now" | "later"
+    def update_rows(self, rows, columns, **options):
+        self.close()
+        return _vcol.update_rows(self._require_path(), rows, columns, options or None)
+
+    def apply(self, ops, **options):
+        """Many changes as one, all or none: ops are ("append", columns), ("update", rows, columns), ("delete", rows) and
+        ("upsert", key, columns). Row numbers are those of the table before the call. Returns the version made or None."""
+        made = _vcol.apply(self._require_path(), ops, options or None)
+        self.close()
+        return made
+
+    def drop_columns(self, names, **options):
+        self.close()
+        return _vcol.drop_columns(self._require_path(), names, options or None)
+
+    def at(self, version):
+        """The table as it was right before change `version`."""
+        return Table(self._require_path(), self._profile, version)
+
+    def versions(self):
+        return _vcol.versions(self._require_path())
+
+    def versions_drop(self, before, **options):
+        self.close()
+        _vcol.versions_drop(self._require_path(), before, options or None)
+
+    def versions_pack(self, deep=0, **options):
+        """Rewrite all history as small as possible; reading an old value undoes at most `deep` differences (0: 16)."""
+        self.close()
+        _vcol.versions_pack(self._require_path(), deep, options or None)
+
+    def changes_pending(self):
+        return _vcol.changes_pending(self._require_path())
+
+    def diff(self, from_version, to_version=0, scope=None):
+        return json.loads(_vcol.diff(self._require_path(), from_version, to_version, scope))
+
+    def restore(self, version, scope=None, **options):
+        self.close()
+        return _vcol.restore(self._require_path(), version, scope, options or None)
+
+    def scope_save(self, name, parts):
+        self.close()
+        _vcol.scope_save(self._require_path(), name, parts)
+
+    def scope_drop(self, name):
+        self.close()
+        _vcol.scope_drop(self._require_path(), name)
+
+    def scopes(self):
+        return json.loads(_vcol.scopes(self._require_path()))
+
+    def arrow(self, columns=None, start=0, count=None, paths=False):
+        """For any Arrow library. paths=True: a document column becomes a struct with one typed column per path."""
+        return ArrowColumns(_vcol.export_arrow_capsule(self._require_path(), columns, start, count, paths=paths))
 
     def __arrow_c_array__(self, requested_schema=None):
         return _vcol.export_arrow_capsule(self._require_path())
@@ -464,16 +611,25 @@ class VColio:
     def to_series(self, col=0, start=0, count=None):
         pd = _imp_pandas()
         name = self.columns()[col] if isinstance(col, int) else col
-        return pd.Series(self.read_column(col, start, count), name=name)
+        return pd.Series(self._array(col, start, count), name=name)
+
+    def _array(self, col, start, count):
+        """A number column as an array of the type a list of its values would get, without a Python object per value; other columns as a list."""
+        got = self._ensure_open().read_array(col, start, count)
+        if got is None or got[0] == "<u8" or got[0] == "<f2":
+            return self.read_column(col, start, count)
+        np = _imp_numpy()
+        kind = got[0][1]
+        return np.frombuffer(got[1], dtype="?" if kind == "b" else got[0]).astype("?" if kind == "b" else "f8" if kind == "f" else "i8", copy=False)
 
     @classmethod
     def from_dataframe(cls, path, df, **options):
-        return cls.create(path, {str(c): df[c].tolist() for c in df.columns}, **options)
+        return cls.create(path, {str(c): _values(df[c]) for c in df.columns}, **options)
 
     def to_numpy(self, col=None, cols=None, start=0, count=None, threads=0, dtype=None):
         np = _imp_numpy()
         if col is not None:
-            return np.asarray(self.read_column(col, start, count), dtype=dtype)
+            return np.asarray(self._array(col, start, count), dtype=dtype)
         data = self.read_columns(cols, start, count, threads)
         if len(data) == 1:
             return np.asarray(data[0], dtype=dtype)
@@ -482,12 +638,12 @@ class VColio:
     @classmethod
     def from_numpy(cls, path, arr, columns=None, **options):
         if isinstance(arr, dict):
-            return cls.create(path, {str(k): v.tolist() for k, v in arr.items()}, **options)
+            return cls.create(path, {str(k): _values(v) for k, v in arr.items()}, **options)
         if arr.ndim == 1:
             name = columns[0] if columns else "c0"
-            return cls.create(path, {name: arr.tolist()}, **options)
+            return cls.create(path, {name: _values(arr)}, **options)
         names = list(columns) if columns else [f"c{i}" for i in range(arr.shape[1])]
-        return cls.create(path, {names[i]: arr[:, i].tolist() for i in range(arr.shape[1])}, **options)
+        return cls.create(path, {names[i]: _values(arr[:, i]) for i in range(arr.shape[1])}, **options)
 
     def __array__(self, dtype=None, copy=None):
         np = _imp_numpy()
@@ -509,6 +665,16 @@ class VColio:
             return cls.create(path, {name: t.tolist()}, **options)
         names = list(columns) if columns else [f"c{i}" for i in range(t.shape[1])]
         return cls.create(path, {names[i]: t[:, i].tolist() for i in range(t.shape[1])}, **options)
+
+
+def _values(v):
+    """Numbers stay one block of memory; everything else becomes a list."""
+    kind = getattr(getattr(v, "dtype", None), "kind", None)
+    if kind in ("b", "i", "u", "f") and v.dtype != "f2" and type(v.dtype).__module__.split(".")[0] == "numpy":
+        return _imp_numpy().ascontiguousarray(v)
+    if hasattr(v, "notna"):  # pandas marks a missing text as NaN
+        v = v.astype(object).where(v.notna(), None)
+    return v.tolist()
 
 
 def _imp_pandas():
@@ -595,16 +761,9 @@ def _register_vcol_data(con, name, data):
     n = len(data[cols[0]])
     if not n:
         return
-    batch = []
-    placeholders = "(" + ",".join(["?"] * len(cols)) + ")"
-    insert = "INSERT INTO %s VALUES %s" % (table, placeholders)
-    for i in range(n):
-        batch.append([data[c][i] for c in cols])
-        if len(batch) >= 1000:
-            con.executemany(insert, batch)
-            batch = []
-    if batch:
-        con.executemany(insert, batch)
+    insert = "INSERT INTO %s SELECT %s" % (table, ", ".join("unnest(?::%s[])" % _duckdb_sql_type(data[c]) for c in cols))
+    for i in range(0, n, 65536):
+        con.execute(insert, [data[c][i:i + 65536] for c in cols])
 
 
 def read_vcol(path, columns=None, lookup=None, profile=2):

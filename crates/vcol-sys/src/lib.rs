@@ -9,14 +9,53 @@ pub struct W5Many {
 
 #[repr(C)]
 pub struct W5Val {
-    pub p: *const u8,
+    pub kind: c_int,
+    pub dtype: u32,
+    pub rows: u64,
+    pub valid: *mut u8,
+    pub data: *mut u8,
+    pub w: c_int,
+    pub k: c_char,
+    pub unit: c_int,
+    pub places: c_int,
+    pub bytes: *mut u8,
+    pub ends: *mut u64,
+    pub json: c_int,
+    pub formats: *mut u8,
+    pub lbytes: *const u8,
+    pub lends: *const u64,
+    pub nlevels: u32,
+    pub ndim: u32,
+    pub shape: [u32; 8],
+    pub shapes: *mut u32,
+    pub fixed: c_int,
+    pub video: *mut W5Val,
+    pub audio: *mut W5Val,
+}
+
+/// Options of a change; made by `w5_change_options`, released with `free`.
+#[repr(C)]
+pub struct W5Write {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct WJBuf {
+    pub p: *mut u8,
     pub n: u64,
-    pub off: *const u64,
-    pub valid: *const u8,
-    pub hold: *mut c_void,
-    pub dt: u32,
-    pub elem: u32,
-    pub flags: u32,
+    pub cap: u64,
+}
+
+#[repr(C)]
+pub struct W5VersionInfo {
+    pub version: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub time: i64,
+    pub pending: c_int,
+    pub what: *mut c_char,
+    pub label: *mut c_char,
+    pub scope: *mut c_char,
 }
 
 #[repr(C)]
@@ -47,6 +86,154 @@ pub struct W5DateTime {
     pub ps: u16,
     pub fs: u16,
     pub as_: u16,
+}
+
+#[repr(C)]
+pub struct W5Blob {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct W5StreamWriter {
+    _private: [u8; 0],
+}
+
+/// `cols` NULL or `nc` 0: all columns; `count` 0: to the last row; `batch_rows` 0: 65536; `batch_bytes` 0: no limit.
+#[repr(C)]
+pub struct W5ScanOpt {
+    pub cols: *const u32,
+    pub nc: u32,
+    pub start: u64,
+    pub count: u64,
+    pub batch_rows: u64,
+    pub batch_bytes: u64,
+    pub preds: *const W5Pred,
+    pub npreds: u32,
+    pub match_any: c_int,
+    pub threads: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W5Range {
+    pub start: u64,
+    pub count: u64,
+}
+
+pub const W5OP_APPEND: c_int = 1;
+pub const W5OP_UPDATE: c_int = 2;
+pub const W5OP_DELETE: c_int = 3;
+pub const W5OP_UPSERT: c_int = 4;
+
+#[repr(C)]
+pub struct W5Op {
+    pub op: c_int,
+    pub rows: *const u64,
+    pub nrows: u64,
+    pub in_: *const W5In,
+    pub ncols: u32,
+    pub key: *const c_char,
+}
+
+#[repr(C)]
+pub struct W5StreamOpt {
+    pub mode: c_int,
+    pub key: *const c_char,
+    pub batch_rows: u64,
+    pub batch_bytes: u64,
+}
+
+pub const W5SW_NEW: c_int = 0;
+pub const W5SW_APPEND: c_int = 1;
+pub const W5SW_UPSERT: c_int = 2;
+pub const W5SW_UPDATE: c_int = 3;
+pub const W5SW_DELETE: c_int = 4;
+
+pub const W5I_NUMBERS: c_int = 0;
+pub const W5I_TEXT: c_int = 2;
+pub const W5I_FILES: c_int = 9;
+
+pub const W5V_NUMBERS: c_int = 1;
+pub const W5V_DATETIME: c_int = 2;
+pub const W5V_DECIMAL: c_int = 3;
+pub const W5V_LABELS: c_int = 5;
+pub const W5V_BYTES: c_int = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct W5Arr {
+    pub code: c_int,
+    pub ek: c_char,
+    pub ew: c_int,
+    pub data: *const c_void,
+    pub ndim: u32,
+    pub shape: *const u32,
+    pub shapes: *const u32,
+    pub lossy: c_int,
+    pub max_rmse: f64,
+    pub has_similarity: c_int,
+    pub similarity: f64,
+}
+
+/// One column given to a writer; all zero but what its kind needs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct W5In {
+    pub kind: c_int,
+    pub name: *const u8,
+    pub name_len: u32,
+    pub rows: u64,
+    pub valid: *const u8,
+    pub nk: c_char,
+    pub nw: c_int,
+    pub values: *const c_void,
+    pub unit: c_int,
+    pub bytes: *const u8,
+    pub ends: *const u64,
+    pub codes: *const u32,
+    pub places: c_int,
+    pub lbytes: *const u8,
+    pub lends: *const u64,
+    pub nlevels: u32,
+    pub ordered: c_int,
+    pub yaml: c_int,
+    pub mode: c_int,
+    pub lossless_yaml: c_int,
+    pub key: *const u8,
+    pub key_len: u32,
+    pub types: *const u8,
+    pub types_len: u64,
+    pub arr: W5Arr,
+    pub audio: W5Arr,
+    pub fps: f64,
+    pub sample_rate: f64,
+    pub has_fps: c_int,
+    pub has_rate: c_int,
+}
+
+extern "C" {
+    pub fn w5scan_open_opt(s: *mut W5Many, o: *const W5ScanOpt, err: *mut c_char, errlen: usize) -> *mut W5Scan;
+    pub fn w5scan_rows(sc: *const W5Scan, out: *mut u64) -> u64;
+    pub fn w5scan_seek(sc: *mut W5Scan, row: u64);
+    pub fn w5v_json(v: *const W5Val, r: u64, ascii: c_int, out: *mut WJBuf) -> c_int;
+
+    pub fn w5set_read_ranges(s: *mut W5Many, cols: *const u32, nc: u32, ranges: *const W5Range, nranges: u64, threads: c_int, outs: *mut W5Val, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_find_many(s: *mut W5Many, col: u32, keys: *const W5In, rows: *mut *mut u64, ends: *mut u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_apply(path: *const c_char, ops: *const W5Op, nops: u32, opts: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+
+    pub fn w5blob_open(s: *mut W5Many, col: u32, row: u64, out: *mut *mut W5Blob, size: *mut u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5blob_read(b: *mut W5Blob, out: *mut u8, cap: u64, err: *mut c_char, errlen: usize) -> i64;
+    pub fn w5blob_seek(b: *mut W5Blob, at: u64);
+    pub fn w5blob_close(b: *mut W5Blob);
+
+    pub fn w5sw_open_opt(path: *const c_char, opts: *const W5Write, o: *const W5StreamOpt, err: *mut c_char, errlen: usize) -> *mut W5StreamWriter;
+    pub fn w5sw_push_rows(sw: *mut W5StreamWriter, rows: *const u64, n: u64, batch: *const W5In, ncols: u32, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_begin(sw: *mut W5StreamWriter, row: *const u64, batch: *const W5In, ncols: u32, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_more(sw: *mut W5StreamWriter, col: u32, p: *const u8, n: u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_end(sw: *mut W5StreamWriter, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_push_scan(sw: *mut W5StreamWriter, sc: *mut W5Scan, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_flush(sw: *mut W5StreamWriter, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_finish(sw: *mut W5StreamWriter, total_rows: *mut u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5sw_abort(sw: *mut W5StreamWriter);
 }
 
 extern "C" {
@@ -203,10 +390,29 @@ extern "C" {
         path: *const c_char,
         row_ids: *const u64,
         n: u64,
-        opts: *const c_void,
+        opts: *const W5Write,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+
+    // Changes and versions
+    pub fn w5_change_options(versioned: c_int, scope: *const c_char, label: *const c_char, purge: c_int, version_made: *mut u64) -> *mut W5Write;
+    pub fn w5_delete(path: *const c_char, start: u64, count: u64, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_drop_columns(path: *const c_char, names: *const *const c_char, n: u32, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_compact(path: *const c_char, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_changes_pending(path: *const c_char, changes: *mut u64, bytes: *mut u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_versions(path: *const c_char, out: *mut *mut W5VersionInfo, n: *mut u32, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_versions_free(v: *mut W5VersionInfo, n: u32);
+    pub fn w5_versions_pack(path: *const c_char, deep: u32, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_versions_drop(path: *const c_char, before: u64, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_diff(path: *const c_char, from: u64, to: u64, scope: *const c_char, out: *mut WJBuf, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_restore(path: *const c_char, version: u64, scope: *const c_char, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_scopes(path: *const c_char, out: *mut WJBuf, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_scope_drop(path: *const c_char, name: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_open_at(path: *const c_char, profile: c_int, version: u64, err: *mut c_char, errlen: usize) -> *mut W5Many;
+    pub fn w5set_version(s: *const W5Many) -> u64;
+    pub fn w5set_row_ids(s: *mut W5Many, start: u64, count: u64, out: *mut u64, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_kept(s: *mut W5Many, col: u32, start: u64, count: u64, out: *mut u8, err: *mut c_char, errlen: usize) -> c_int;
 
     // Phase 4: Arrow C Data Interface
     pub fn w5set_export_arrow(
@@ -215,6 +421,18 @@ extern "C" {
         nc: u32,
         start: u64,
         count: u64,
+        schema_out: *mut ArrowSchema,
+        array_out: *mut ArrowArray,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn w5set_export_arrow_docs(
+        s: *mut W5Many,
+        cols: *const u32,
+        nc: u32,
+        start: u64,
+        count: u64,
+        paths: c_int,
         schema_out: *mut ArrowSchema,
         array_out: *mut ArrowArray,
         err: *mut c_char,
