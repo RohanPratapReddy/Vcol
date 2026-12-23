@@ -6,7 +6,7 @@ from conan.tools.files import copy
 class VcolConan(ConanFile):
     name = "vcol"
     version = "0.0.0"
-    description = "Volumetric columnar storage format (.vcol v5) C11 library"
+    description = "Volumetric columnar storage format (.vcol v5) C11/C99/Go/Rust library for high-performance time-series and log data"
     homepage = "https://github.com/RohanPratapReddy/Vcol"
     url = "https://github.com/RohanPratapReddy/Vcol"
     license = "MIT"

@@ -1,5 +1,5 @@
 class Vcol < Formula
-  desc "Volumetric columnar storage format (.vcol v5) C11 library"
+  desc "Volumetric columnar storage format (.vcol v5) C11/C99/Go/Rust library for high-performance time-series and log data"
   homepage "https://github.com/RohanPratapReddy/Vcol"
   url "https://github.com/RohanPratapReddy/Vcol/archive/refs/tags/v0.0.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
