@@ -247,6 +247,61 @@ class VColio:
         self.close()
         _vcol.compact(self._require_path(), options or None)
 
+    # ---- Phase 1–4 backend extensions (stats, schema_diff, scan, take, filter, upsert, Arrow C Data)
+    @staticmethod
+    def version():
+        return _vcol.version()
+
+    @staticmethod
+    def capabilities():
+        return _vcol.capabilities()
+
+    def stats(self, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.stats(self._require_path(), prof)
+
+    def col_info(self, col, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.col_info(self._require_path(), col, prof)
+
+    def schema_diff(self, other_path):
+        return _vcol.schema_diff(self._require_path(), other_path)
+
+    def head(self, n=10, cols=None):
+        return self.load(cols=cols, start=0, count=n)
+
+    def tail(self, n=10, cols=None):
+        total = self.stats()["rows"]
+        start = max(0, total - n)
+        return self.load(cols=cols, start=start, count=total - start)
+
+    def scan(self, cols=None, batch_size=65536):
+        total = self.stats()["rows"]
+        pos = 0
+        while pos < total:
+            cnt = min(batch_size, total - pos)
+            yield self.load(cols=cols, start=pos, count=cnt)
+            pos += cnt
+
+    def take(self, row_ids, cols=None, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.take(self._require_path(), row_ids, cols, prof)
+
+    def filter(self, preds, match_all=True, profile=None):
+        prof = self._profile if profile is None else profile
+        return _vcol.filter(self._require_path(), preds, match_all, prof)
+
+    def delete_rows(self, row_ids, **options):
+        self.close()
+        _vcol.delete_rows(self._require_path(), row_ids, options or None)
+
+    def upsert(self, key_col, columns, **options):
+        self.close()
+        _vcol.upsert(self._require_path(), key_col, columns, options or None)
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return _vcol.export_arrow_capsule(self._require_path())
+
     # ---- multi-format conversions (all backed by C in pyport.c)
     @classmethod
     def from_csv(cls, src, dst, **options):

@@ -1078,6 +1078,283 @@ static void test_header_magic(void) {
     CHECK(w5r_open(p2, 0, 0, 2, e, sizeof e) == NULL, "corrupted leading footer must be refused");
 }
 
+/* ---- Phase 1–5 Backend Extension Tests ---- */
+
+static void test_stats_and_schema_diff(void) {
+    CHECK(w5_version() && w5_version()[0] != 0, "version non-empty");
+    uint64_t caps = w5_capabilities();
+    CHECK((caps & W5_CAP_ZSTD) && (caps & W5_CAP_FEC5) && (caps & W5_CAP_ARROW_C) && (caps & W5_CAP_VIRTUAL_IO), "caps bits set");
+
+    enum { N = 32 };
+    int64_t id[N];
+    double val[N];
+    uint8_t valid[N];
+    for (int i = 0; i < N; i++) { id[i] = i; val[i] = (double)i * 2.5; valid[i] = (i % 5 == 0) ? 0 : 1; }
+    W5In cols_a[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",  .name_len = 2, .rows = N, .nk = 'i', .nw = 8, .values = id },
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"val", .name_len = 3, .rows = N, .nk = 'f', .nw = 8, .values = val, .valid = valid },
+    };
+    W5In cols_b[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",    .name_len = 2, .rows = N, .nk = 'i', .nw = 8, .values = id },
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"score", .name_len = 5, .rows = N, .nk = 'f', .nw = 8, .values = val },
+    };
+    W5Write w; w5_write_defaults(&w);
+    char pa[512], pb[512], e[256] = "";
+    tpath(pa, sizeof pa, "ext_a.vcol");
+    tpath(pb, sizeof pb, "ext_b.vcol");
+    CHECKF(w5_write(pa, cols_a, 2, &w, e, sizeof e) == 0, "write a: %s", e);
+    CHECKF(w5_write(pb, cols_b, 2, &w, e, sizeof e) == 0, "write b: %s", e);
+
+    W5Many *sa = w5set_open(pa, 2, e, sizeof e);
+    W5Many *sb = w5set_open(pb, 2, e, sizeof e);
+    CHECK(sa && sb, "open a and b");
+
+    W5FileStats st;
+    CHECK(w5set_stats(sa, &st, e, sizeof e) == 0, "w5set_stats");
+    CHECK(st.rows == N && st.ncols == 2 && st.ngroups == 1 && st.nsegments == 1 && st.file_bytes > 0 && !st.has_fec, "stats fields");
+
+    W5ColInfo ci;
+    CHECK(w5set_col_info(sa, 1, &ci) == 0, "w5set_col_info");
+    CHECK(ci.name_len == 3 && !memcmp(ci.name, "val", 3) && ci.nulls == 7, "col info nulls=7");
+
+    WJBuf diff = {0};
+    CHECK(w5_schema_diff(sa, sb, &diff) == 0 && diff.p != NULL, "w5_schema_diff");
+    CHECK(v9_memmem(diff.p, diff.n, "\"score\"", 7) != NULL && v9_memmem(diff.p, diff.n, "\"val\"", 5) != NULL, "diff has added/removed");
+    free(diff.p);
+
+    CHECK(w5_schema_compatible(sa, cols_a, 2, e, sizeof e) == 0, "compat ok");
+    CHECK(w5_schema_compatible(sa, cols_b, 2, e, sizeof e) != 0, "compat mismatch");
+
+    w5set_close(sa);
+    w5set_close(sb);
+}
+
+static void test_scan_and_stream_writer(void) {
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "ext_stream.vcol");
+    W5Write w; w5_write_defaults(&w);
+    W5StreamWriter *sw = w5sw_open(p, &w, e, sizeof e);
+    CHECKF(sw != NULL, "w5sw_open: %s", e);
+    for (int b = 0; b < 3; b++) {
+        int64_t ids[10];
+        for (int i = 0; i < 10; i++) ids[i] = (int64_t)(b * 10 + i);
+        W5In col = { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id", .name_len = 2, .rows = 10, .nk = 'i', .nw = 8, .values = ids };
+        CHECKF(w5sw_push(sw, &col, 1, e, sizeof e) == 0, "w5sw_push %d: %s", b, e);
+    }
+    uint64_t total = 0;
+    CHECK(w5sw_finish(sw, &total, e, sizeof e) == 0 && total == 30, "w5sw_finish total=30");
+
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s && w5set_rows(s) == 30, "open streamed file");
+    W5Scan *sc = w5scan_open(s, NULL, 0, 12, 0, e, sizeof e);
+    CHECK(sc != NULL, "w5scan_open");
+    uint64_t seen = 0, got = 0;
+    int batches = 0;
+    W5Val val;
+    while (1) {
+        int rc = w5scan_next(sc, &val, &got, e, sizeof e);
+        CHECK(rc >= 0, "w5scan_next ok");
+        if (rc == 0) break;
+        const int64_t *d = (const int64_t *)val.data;
+        for (uint64_t i = 0; i < got; i++) CHECK(d[i] == (int64_t)(seen + i), "scan value match");
+        seen += got;
+        batches++;
+        w5v_free(&val);
+    }
+    CHECK(seen == 30 && batches == 3, "scan read 30 rows in 3 batches");
+    w5scan_close(sc);
+    w5set_close(s);
+}
+
+static void test_take_and_filter(void) {
+    enum { N = 40 };
+    int64_t id[N];
+    uint8_t bytes[N * 8];
+    uint64_t ends[N];
+    uint8_t valid[N];
+    uint64_t cur = 0;
+    for (int i = 0; i < N; i++) {
+        id[i] = i;
+        valid[i] = (i == 3) ? 0 : 1;
+        char buf[16];
+        int l = snprintf(buf, sizeof buf, "%s_%02d", (i % 2 == 0) ? "alpha" : "beta", i);
+        memcpy(bytes + cur, buf, (size_t)l);
+        cur += (uint64_t)l;
+        ends[i] = cur;
+    }
+    W5In cols[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",  .name_len = 2, .rows = N, .nk = 'i', .nw = 8, .values = id, .valid = valid },
+        { .kind = W5I_TEXT,    .name = (const uint8_t *)"tag", .name_len = 3, .rows = N, .bytes = bytes, .ends = ends },
+    };
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "ext_filter.vcol");
+    CHECKF(w5_write(p, cols, 2, &w, e, sizeof e) == 0, "write filter: %s", e);
+
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL, "open filter");
+
+    /* AND: id >= 10 AND tag PREFIX "alpha" -> even ids in [10..38] = 15 rows */
+    W5Pred preds[2] = {
+        { .col = 0, .op = W5_OP_GE, .val = (const uint8_t *)"10", .val_len = 2 },
+        { .col = 1, .op = W5_OP_PREFIX, .val = (const uint8_t *)"alpha", .val_len = 5 },
+    };
+    uint64_t *rows = NULL, rn = 0;
+    CHECK(w5set_filter(s, preds, 2, 1, &rows, &rn, e, sizeof e) == 0 && rn == 15, "filter AND count=15");
+    free(rows);
+
+    /* IS_NULL on id -> row 3 */
+    W5Pred pnull = { .col = 0, .op = W5_OP_IS_NULL };
+    CHECK(w5set_filter(s, &pnull, 1, 1, &rows, &rn, e, sizeof e) == 0 && rn == 1 && rows[0] == 3, "filter IS_NULL row=3");
+    free(rows);
+
+    /* Sparse gather in reverse/non-monotonic order */
+    uint64_t want[3] = { 35, 2, 20 };
+    uint32_t cidx[2] = { 0, 1 };
+    W5Val outs[2];
+    CHECK(w5set_take(s, cidx, 2, want, 3, outs, e, sizeof e) == 0, "w5set_take");
+    const int64_t *got_id = (const int64_t *)outs[0].data;
+    CHECK(got_id[0] == 35 && got_id[1] == 2 && got_id[2] == 20, "take id order preserved");
+    uint64_t s1 = outs[1].ends[0], l1 = outs[1].ends[1] - s1;
+    CHECK(l1 == 8 && !memcmp(outs[1].bytes + s1, "alpha_02", 8), "take text row 2");
+    w5v_free(&outs[0]);
+    w5v_free(&outs[1]);
+    w5set_close(s);
+}
+
+static void test_delete_rows_and_upsert(void) {
+    int64_t id[5] = { 1, 2, 3, 4, 5 };
+    int64_t val[5] = { 10, 20, 30, 40, 50 };
+    W5In cols[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",  .name_len = 2, .rows = 5, .nk = 'i', .nw = 8, .values = id },
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"val", .name_len = 3, .rows = 5, .nk = 'i', .nw = 8, .values = val },
+    };
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "ext_upsert.vcol");
+    CHECKF(w5_write(p, cols, 2, &w, e, sizeof e) == 0, "write upsert: %s", e);
+
+    uint64_t del[2] = { 1, 3 }; /* drop rows with id=2,4 -> leaves 1,3,5 */
+    CHECKF(w5_delete_rows(p, del, 2, &w, e, sizeof e) == 0, "w5_delete_rows: %s", e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s && w5set_rows(s) == 3, "after delete rows=3");
+    w5set_close(s);
+
+    /* Upsert: update id=3 -> 300, insert id=6 -> 600 */
+    int64_t uid[2] = { 3, 6 };
+    int64_t uval[2] = { 300, 600 };
+    W5In ucols[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",  .name_len = 2, .rows = 2, .nk = 'i', .nw = 8, .values = uid },
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"val", .name_len = 3, .rows = 2, .nk = 'i', .nw = 8, .values = uval },
+    };
+    CHECKF(w5_upsert(p, "id", ucols, 2, &w, e, sizeof e) == 0, "w5_upsert: %s", e);
+    s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s && w5set_rows(s) == 4, "after upsert rows=4");
+    W5Val vi, vv;
+    CHECK(w5set_values(s, 0, 0, 4, &vi, e, sizeof e) == 0 && w5set_values(s, 1, 0, 4, &vv, e, sizeof e) == 0, "read upserted");
+    const int64_t *ri = (const int64_t *)vi.data, *rv = (const int64_t *)vv.data;
+    int found3 = 0, found6 = 0;
+    for (int i = 0; i < 4; i++) {
+        if (ri[i] == 3) { CHECK(rv[i] == 300, "id=3 updated to 300"); found3 = 1; }
+        if (ri[i] == 6) { CHECK(rv[i] == 600, "id=6 inserted as 600"); found6 = 1; }
+    }
+    CHECK(found3 && found6, "both upserted keys present");
+    w5v_free(&vi); w5v_free(&vv);
+    w5set_close(s);
+}
+
+static void test_arrow_c_data(void) {
+    enum { N = 16 };
+    int64_t id[N];
+    uint8_t txt[N * 8];
+    uint64_t ends[N];
+    uint64_t cur = 0;
+    for (int i = 0; i < N; i++) {
+        id[i] = i * 3;
+        char b[16];
+        int l = snprintf(b, sizeof b, "row%d", i);
+        memcpy(txt + cur, b, (size_t)l);
+        cur += (uint64_t)l;
+        ends[i] = cur;
+    }
+    W5In cols[2] = {
+        { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id",  .name_len = 2, .rows = N, .nk = 'i', .nw = 8, .values = id },
+        { .kind = W5I_TEXT,    .name = (const uint8_t *)"txt", .name_len = 3, .rows = N, .bytes = txt, .ends = ends },
+    };
+    W5Write w; w5_write_defaults(&w);
+    char p1[512], p2[512], e[256] = "";
+    tpath(p1, sizeof p1, "ext_arrow1.vcol");
+    tpath(p2, sizeof p2, "ext_arrow2.vcol");
+    CHECKF(w5_write(p1, cols, 2, &w, e, sizeof e) == 0, "write arrow1: %s", e);
+
+    W5Many *s = w5set_open(p1, 2, e, sizeof e);
+    CHECK(s != NULL, "open arrow1");
+    struct ArrowSchema sc;
+    struct ArrowArray ar;
+    CHECKF(w5set_export_arrow(s, NULL, 0, 0, N, &sc, &ar, e, sizeof e) == 0, "export arrow: %s", e);
+    CHECK(!strcmp(sc.format, "+s") && sc.n_children == 2 && ar.length == N, "arrow struct ok");
+    CHECK(!strcmp(sc.children[0]->format, "l") && !strcmp(sc.children[1]->format, "U"), "arrow child formats");
+
+    CHECKF(w5_write_arrow(p2, &sc, &ar, &w, e, sizeof e) == 0, "write arrow2: %s", e);
+    sc.release(&sc);
+    ar.release(&ar);
+    w5set_close(s);
+
+    W5Many *s2 = w5set_open(p2, 2, e, sizeof e);
+    CHECK(s2 && w5set_rows(s2) == N && w5set_ncols(s2) == 2, "reopen arrow2");
+    W5Val v;
+    CHECK(w5set_values(s2, 0, 0, N, &v, e, sizeof e) == 0, "read arrow2 id");
+    const int64_t *d = (const int64_t *)v.data;
+    for (int i = 0; i < N; i++) CHECK(d[i] == (int64_t)(i * 3), "arrow2 id match");
+    w5v_free(&v);
+    w5set_close(s2);
+}
+
+typedef struct { const uint8_t *buf; uint64_t len; uint64_t calls; int closed; } MemIO;
+static int64_t mem_io_pread(void *ctx, void *out, size_t n, uint64_t off) {
+    MemIO *m = (MemIO *)ctx;
+    m->calls++;
+    if (off >= m->len) return 0;
+    size_t avail = (size_t)(m->len - off);
+    if (n > avail) n = avail;
+    memcpy(out, m->buf + off, n);
+    return (int64_t)n;
+}
+static uint64_t mem_io_size(void *ctx) { return ((MemIO *)ctx)->len; }
+static void mem_io_close(void *ctx) { ((MemIO *)ctx)->closed = 1; }
+
+static void test_virtual_io(void) {
+    int64_t id[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    W5In col = { .kind = W5I_NUMBERS, .name = (const uint8_t *)"id", .name_len = 2, .rows = 8, .nk = 'i', .nw = 8, .values = id };
+    W5Write w; w5_write_defaults(&w);
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "ext_vio.vcol");
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "write vio: %s", e);
+
+    FILE *fp = fopen(p, "rb");
+    CHECK(fp != NULL, "fopen vio");
+    fseek(fp, 0, SEEK_END);
+    uint64_t flen = (uint64_t)ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)flen);
+    CHECK(fread(buf, 1, (size_t)flen, fp) == (size_t)flen, "read vio bytes");
+    fclose(fp);
+
+    MemIO m = { buf, flen, 0, 0 };
+    W5IO io = { .pread = mem_io_pread, .pwrite = NULL, .size = mem_io_size, .close = mem_io_close, .ctx = &m };
+    W5R *r = w5r_open_io(&io, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "w5r_open_io: %s", e);
+    CHECK(w5r_rows(r) == 8 && m.calls > 0, "vio rows & pread called");
+    W5Val v;
+    CHECK(w5r_values(r, 0, 0, 8, &v, e, sizeof e) == 0, "vio read values");
+    const int64_t *d = (const int64_t *)v.data;
+    for (int i = 0; i < 8; i++) CHECK(d[i] == id[i], "vio value match");
+    w5v_free(&v);
+    w5r_close(r);
+    CHECK(m.closed == 1, "vio close callback invoked");
+    free(buf);
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
 #ifdef _WIN32
@@ -1114,6 +1391,12 @@ int main(void) {
     run_test("append_columns", test_append_columns);
     run_test("unstructured_docs", test_unstructured_docs);
     run_test("header_magic", test_header_magic);
+    run_test("stats_and_schema_diff", test_stats_and_schema_diff);
+    run_test("scan_and_stream_writer", test_scan_and_stream_writer);
+    run_test("take_and_filter", test_take_and_filter);
+    run_test("delete_rows_and_upsert", test_delete_rows_and_upsert);
+    run_test("arrow_c_data", test_arrow_c_data);
+    run_test("virtual_io", test_virtual_io);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

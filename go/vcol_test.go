@@ -38,4 +38,25 @@ func TestOpenConformanceVector(t *testing.T) {
 	if err := tbl.Verify(); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
+	if Version() != "0.0.0" {
+		t.Fatalf("Version() = %q", Version())
+	}
+	if Capabilities()&CapZstd == 0 || Capabilities()&CapArrowC == 0 {
+		t.Fatalf("unexpected capabilities: %#x", Capabilities())
+	}
+	st, err := tbl.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.Rows != tbl.Rows() || st.NumCols != tbl.NumCols() {
+		t.Fatalf("Stats mismatch: %+v", st)
+	}
+	ci, err := tbl.ColInfo(0)
+	if err != nil || ci.Name == "" {
+		t.Fatalf("ColInfo(0): %+v %v", ci, err)
+	}
+	rows, err := tbl.Filter(nil, true)
+	if err != nil || uint64(len(rows)) != tbl.Rows() {
+		t.Fatalf("Filter(nil): len=%d err=%v", len(rows), err)
+	}
 }

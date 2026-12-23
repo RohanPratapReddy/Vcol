@@ -11310,12 +11310,22 @@ struct V5File {
     const uint8_t *blob; uint8_t *blob_own; uint64_t blob_at, blob_len;      /* the chunk read last: columns of one set share it. In a mapped file it is used where it lies */
     uint8_t *ra_buf; uint64_t ra_off, ra_len, ra_cap, ra_win, ra_last_end, ra_advised_end; uint32_t ra_seq, ra_ops;  /* auto-scaling streaming read-ahead */
     ZSTD_DCtx *dctx;
+    W5IO io; int has_io;
 };
 
 static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
     if (off > f->len || n > f->len - off) return -1;
     f->reads++; f->read_bytes += n;
     if (f->mem) { if (n) memcpy(out, f->mem + off, n); return 0; }
+    if (f->has_io) {
+        while (n) {
+            size_t chunk = n > (1u << 30) ? (1u << 30) : (size_t)n;
+            int64_t got = f->io.pread(f->io.ctx, out, chunk, f->base + off);
+            if (got <= 0) return -1;
+            out += got; off += (uint64_t)got; n -= (uint64_t)got;
+        }
+        return 0;
+    }
     while (n) {
         int64_t got = v9_pread(f->fd, out, n > (1u << 30) ? 1u << 30 : (size_t)n, f->base + off);
         if (got <= 0) return -1;
@@ -11327,6 +11337,7 @@ static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
 void v5_close(V5File *f) {
     if (!f) return;
     if (f->fd >= 0) v9_close_fd(f->fd);
+    if (f->has_io && f->io.close) f->io.close(f->io.ctx);
     if (f->map) v9_munmap(f->map, (size_t)f->map_len);
     if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
     if (f->parts) for (uint32_t i = 0; i < f->np; i++) { free(f->parts[i].tables); free(f->parts[i].cut); }
@@ -13040,6 +13051,19 @@ V5File *v5_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, si
     if (!f || !(f->owned = (uint8_t *)malloc(len ? len : 1))) { free(f); fail(err, errlen, "out of memory"); return NULL; }
     if (len) memcpy(f->owned, buf, len);
     f->mem = f->owned; f->len = len; f->fd = -1;
+    return open_common(f, profile, err, errlen);
+}
+V5File *v5_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
+    if (!io || !io->pread || !io->size) { fail(err, errlen, "invalid virtual IO vtable"); return NULL; }
+    uint64_t total = io->size(io->ctx);
+    if (off > total || len > total - off) { fail(err, errlen, "segment outside virtual IO stream"); return NULL; }
+    V5File *f = (V5File *)calloc(1, sizeof *f);
+    if (!f) { fail(err, errlen, "out of memory"); return NULL; }
+    f->fd = -1;
+    f->io = *io;
+    f->has_io = 1;
+    f->base = off;
+    f->len = len ? len : (total - off);
     return open_common(f, profile, err, errlen);
 }
 
@@ -25545,6 +25569,9 @@ W5R *w5r_open(const char *path, uint64_t off, uint64_t len, int profile, char *e
 W5R *w5r_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen) {
     return opened(v5_open_buf(buf, len, profile | V5_KNOWS, err, errlen), err, errlen);
 }
+W5R *w5r_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
+    return opened(v5_open_io(io, off, len, profile | V5_KNOWS, err, errlen), err, errlen);
+}
 void w5r_close(W5R *r) {
     if (!r) return;
     v5_close(r->f);
@@ -29785,5 +29812,1069 @@ int w5_dump(W5Many *s, const char *const *columns, uint32_t k, const uint64_t *r
     free(v); free(col); free(nb.p); free(t.p);
     wj_free(&d);
     if (!rc && ferror(out)) rc = conv_fail(err, errlen, "cannot write the output");
+    return rc;
+}
+
+/* ============================================================================
+ * Backend Extensions: Introspection, Stats, Schema Diff, Streaming Scan/Write,
+ * Sparse Gather, Compound Filter, Sparse Delete, Upsert, Arrow C Data
+ * ============================================================================ */
+
+/* ---- Phase 1: Runtime version, capabilities, unified stats, schema diff/compatibility */
+
+const char *w5_version(void) {
+    return "0.0.0";
+}
+
+uint64_t w5_capabilities(void) {
+    uint64_t caps = W5_CAP_ZSTD | W5_CAP_LZMA | W5_CAP_GSRVQ | W5_CAP_DTR5 |
+                    W5_CAP_URL5 | W5_CAP_FEC5 | W5_CAP_ED25519 |
+                    W5_CAP_APPEND_COLS | W5_CAP_ARROW_C | W5_CAP_VIRTUAL_IO;
+#ifdef X86
+    caps |= W5_CAP_SIMD_X86;
+#endif
+    return caps;
+}
+
+int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
+    if (!s || !out) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    out->rows = s->rows;
+    out->ncols = s->ncols;
+    out->ngroups = s->ngroups;
+    for (uint32_t g = 0; g < s->ngroups; g++) out->nsegments += s->gn[g];
+    if (s->path) {
+        V9Stat st;
+        if (v9_stat(s->path, &st) == 0) {
+            out->file_bytes = (uint64_t)st.st_size;
+            int fd = v9_open(s->path, O_RDONLY | O_BINARY);
+            if (fd >= 0) {
+                uint64_t lend = w5_fec_logical_end_fd(fd, out->file_bytes);
+                v9_close_fd(fd);
+                out->logical_bytes = lend;
+                if (lend < out->file_bytes) {
+                    out->has_fec = 1;
+                    out->fec_bytes = out->file_bytes - lend;
+                }
+            } else {
+                out->logical_bytes = out->file_bytes;
+            }
+        }
+        int box = w5box_is(s->path);
+        out->is_container = (box == 1) ? 1 : 0;
+    }
+    if (s->ngroups > 0 && s->gn[0] > 0 && s->gf[0][0]) {
+        w5r_integrity(s->gf[0][0], &out->integrity);
+    }
+    return 0;
+}
+
+int w5set_col_info(const W5Many *s, uint32_t col, W5ColInfo *out) {
+    if (!s || !out || col >= s->ncols) return -1;
+    memset(out, 0, sizeof *out);
+    uint32_t g = s->col_group[col];
+    uint32_t lc = s->col_local[col];
+    const W5R *r0 = s->gf[g][0];
+    uint32_t nl = 0;
+    out->name = w5r_name(r0, lc, &nl);
+    out->name_len = nl;
+    out->dtype = w5r_dtype(r0, lc);
+    out->group_id = g;
+    out->nsegments = s->gn[g];
+    out->width = r0->c[r0->named[lc]].width;
+    for (uint32_t k = 0; k < s->gn[g]; k++) {
+        const W5R *rk = s->gf[g][k];
+        out->nulls += rk->c[rk->named[lc]].nulls;
+        uint32_t next = w5r_next(rk);
+        for (uint32_t e = 0; e < next; e++) {
+            const uint8_t *en = NULL, *ed = NULL;
+            uint32_t enl = 0;
+            int64_t ecol = -1;
+            int crit = 0, fol = 0;
+            uint64_t edl = 0;
+            w5r_ext(rk, e, &en, &enl, &ecol, &crit, &fol, &ed, &edl);
+            if (en && enl == 12 && !memcmp(en, "vcol.hashdir", 12) &&
+                (ecol < 0 || (uint32_t)ecol == rk->named[lc])) {
+                out->has_hashdir = 1;
+            }
+            if (en && enl == 9 && !memcmp(en, "vcol.dtr5", 9) &&
+                (ecol < 0 || (uint32_t)ecol == rk->named[lc])) {
+                out->has_timetree = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void w5e_put(WJBuf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t nc = (b->n + n + 1) * 2 + 64;
+        b->p = (uint8_t *)realloc(b->p, nc);
+        if (!b->p) return;
+        b->cap = nc;
+    }
+    if (n) memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static inline void w5e_puts(WJBuf *b, const char *s) { w5e_put(b, s, strlen(s)); }
+
+int w5_schema_diff(const W5Many *a, const W5Many *b, WJBuf *out) {
+    if (!a || !b || !out) return -1;
+    out->n = 0;
+    w5e_puts(out, "{\"added\":[");
+    int first = 1;
+    for (uint32_t j = 0; j < b->ncols; j++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(b, j, &nl);
+        if (w5set_find_name(a, nm, nl) < 0) {
+            if (!first) w5e_puts(out, ",");
+            first = 0;
+            w5e_puts(out, "{\"name\":");
+            wj_quote(nm, nl, 0, out);
+            w5e_puts(out, ",\"dtype\":\"");
+            w5e_puts(out, w5r_type_name(w5set_col_dtype(b, j)));
+            w5e_puts(out, "\"}");
+        }
+    }
+    w5e_puts(out, "],\"removed\":[");
+    first = 1;
+    for (uint32_t i = 0; i < a->ncols; i++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(a, i, &nl);
+        if (w5set_find_name(b, nm, nl) < 0) {
+            if (!first) w5e_puts(out, ",");
+            first = 0;
+            w5e_puts(out, "{\"name\":");
+            wj_quote(nm, nl, 0, out);
+            w5e_puts(out, ",\"dtype\":\"");
+            w5e_puts(out, w5r_type_name(w5set_col_dtype(a, i)));
+            w5e_puts(out, "\"}");
+        }
+    }
+    w5e_puts(out, "],\"changed\":[");
+    first = 1;
+    for (uint32_t i = 0; i < a->ncols; i++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(a, i, &nl);
+        int64_t j = w5set_find_name(b, nm, nl);
+        if (j >= 0) {
+            uint32_t da = w5set_col_dtype(a, i);
+            uint32_t db = w5set_col_dtype(b, (uint32_t)j);
+            if (da != db) {
+                if (!first) w5e_puts(out, ",");
+                first = 0;
+                w5e_puts(out, "{\"name\":");
+                wj_quote(nm, nl, 0, out);
+                w5e_puts(out, ",\"old\":\"");
+                w5e_puts(out, w5r_type_name(da));
+                w5e_puts(out, "\",\"new\":\"");
+                w5e_puts(out, w5r_type_name(db));
+                w5e_puts(out, "\"}");
+            }
+        }
+    }
+    w5e_puts(out, "]}");
+    return 0;
+}
+
+static inline uint32_t w5e_in_dtype(const W5In *c) {
+    switch (c->kind) {
+    case W5I_NUMBERS:
+        if (c->nk == 'b') return 0x30;
+        if (c->nk == 'i') return c->nw == 1 ? 0x40 : c->nw == 2 ? 0x41 : c->nw == 4 ? 0x42 : 0x43;
+        if (c->nk == 'u') return c->nw == 1 ? 0x50 : c->nw == 2 ? 0x51 : c->nw == 4 ? 0x52 : 0x53;
+        if (c->nk == 'f') return c->nw == 2 ? 0x61 : c->nw == 4 ? 0x62 : 0x63;
+        return 0;
+    case W5I_DATETIME: return 0xE3u + (uint32_t)(c->unit < 0 ? 0 : c->unit > 3 ? 3 : c->unit);
+    case W5I_DECIMAL:  return W5T_DECIMAL;
+    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: return W5T_TEXT;
+    case W5I_CHAR:     return 0x72;
+    case W5I_DOCS:     return 0xEA;
+    case W5I_TABLE:    return 0xEC;
+    case W5I_FILES:    return 0xE2;
+    default:           return 0;
+    }
+}
+
+int w5_schema_compatible(const W5Many *s, const W5In *in, uint32_t ncols, char *err, size_t errlen) {
+    if (!s || (!in && ncols)) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    if (ncols != s->ncols) {
+        if (err && errlen) snprintf(err, errlen, "column count mismatch: expected %u, got %u", s->ncols, ncols);
+        return -1;
+    }
+    for (uint32_t c = 0; c < ncols; c++) {
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(s, c, &nl);
+        if (in[c].name_len != nl || memcmp(in[c].name, nm, nl) != 0) {
+            if (err && errlen) snprintf(err, errlen, "column %u name mismatch: expected %.*s, got %.*s",
+                                        c, (int)nl, (const char *)nm, (int)in[c].name_len, (const char *)in[c].name);
+            return -1;
+        }
+        uint32_t want = w5set_col_dtype(s, c);
+        uint32_t got = w5e_in_dtype(&in[c]);
+        if (got && want != got) {
+            if (!((want >= W5T_DECIMAL && got == W5T_DECIMAL) ||
+                  (want >= 0xE3 && want <= 0xE6 && got >= 0xE3 && got <= 0xE6) ||
+                  (want == 0xEA && got == 0xEB) || (want == 0xEB && got == 0xEA))) {
+                if (err && errlen) snprintf(err, errlen, "column %.*s dtype mismatch: expected %s, got %s",
+                                            (int)nl, (const char *)nm, w5r_type_name(want), w5r_type_name(got));
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- Phase 2: Streaming reader (W5Scan), streaming writer (W5StreamWriter), sparse gather (w5set_take) */
+
+struct W5Scan {
+    W5Many *s;
+    uint32_t *cols;
+    uint32_t nc;
+    uint64_t batch_rows;
+    uint64_t pos;
+    int threads;
+};
+
+W5Scan *w5scan_open(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t batch_rows, int threads, char *err, size_t errlen) {
+    if (!s) {
+        if (err && errlen) snprintf(err, errlen, "null table handle");
+        return NULL;
+    }
+    if (nc == 0 || !cols) nc = s->ncols;
+    W5Scan *sc = (W5Scan *)calloc(1, sizeof *sc);
+    if (!sc) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    sc->cols = (uint32_t *)malloc((nc ? nc : 1) * sizeof(uint32_t));
+    if (!sc->cols) {
+        free(sc);
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        uint32_t c = cols ? cols[i] : i;
+        if (c >= s->ncols) {
+            if (err && errlen) snprintf(err, errlen, "column index %u out of range", c);
+            free(sc->cols);
+            free(sc);
+            return NULL;
+        }
+        sc->cols[i] = c;
+    }
+    sc->s = s;
+    sc->nc = nc;
+    sc->batch_rows = batch_rows ? batch_rows : 65536ull;
+    sc->pos = 0;
+    sc->threads = threads;
+    return sc;
+}
+
+int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen) {
+    if (!sc || !outs || !got_rows) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    *got_rows = 0;
+    if (sc->pos >= sc->s->rows) return 0;
+    uint64_t cnt = sc->s->rows - sc->pos;
+    if (cnt > sc->batch_rows) cnt = sc->batch_rows;
+    memset(outs, 0, sc->nc * sizeof *outs);
+    if (w5set_read_columns(sc->s, sc->cols, sc->nc, sc->pos, cnt, sc->threads, outs, err, errlen) != 0) {
+        return -1;
+    }
+    sc->pos += cnt;
+    *got_rows = cnt;
+    return 1;
+}
+
+void w5scan_close(W5Scan *sc) {
+    if (!sc) return;
+    free(sc->cols);
+    free(sc);
+}
+
+struct W5StreamWriter {
+    char *path;
+    W5Write opts;
+    int started;
+    uint64_t total_rows;
+};
+
+W5StreamWriter *w5sw_open(const char *path, const W5Write *opts, char *err, size_t errlen) {
+    if (!path || !*path) {
+        if (err && errlen) snprintf(err, errlen, "empty path");
+        return NULL;
+    }
+    W5StreamWriter *sw = (W5StreamWriter *)calloc(1, sizeof *sw);
+    if (!sw) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    sw->path = v9_strdup(path);
+    if (!sw->path) {
+        free(sw);
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    if (opts) sw->opts = *opts;
+    else w5_write_defaults(&sw->opts);
+    return sw;
+}
+
+int w5sw_push(W5StreamWriter *sw, const W5In *batch, uint32_t ncols, char *err, size_t errlen) {
+    if (!sw || !batch || ncols == 0) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    if (batch[0].rows == 0) return 0;
+    if (!sw->started) {
+        if (w5_write(sw->path, batch, ncols, &sw->opts, err, errlen) != 0) return -1;
+        sw->started = 1;
+    } else {
+        uint64_t gen = 0;
+        if (w5_append(sw->path, batch, ncols, &sw->opts, &gen, err, errlen) != 0) return -1;
+    }
+    sw->total_rows += batch[0].rows;
+    return 0;
+}
+
+int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errlen) {
+    (void)err; (void)errlen;
+    if (!sw) return -1;
+    if (total_rows) *total_rows = sw->total_rows;
+    free(sw->path);
+    free(sw);
+    return 0;
+}
+
+typedef struct { uint64_t row; uint64_t pos; } W5IdxPair;
+static inline int w5e_cmp_pair(const void *a, const void *b) {
+    const W5IdxPair *x = (const W5IdxPair *)a, *y = (const W5IdxPair *)b;
+    if (x->row < y->row) return -1;
+    if (x->row > y->row) return 1;
+    return x->pos < y->pos ? -1 : x->pos > y->pos ? 1 : 0;
+}
+
+static inline int w5e_cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row_ids, uint64_t n, W5Val *outs, char *err, size_t errlen) {
+    if (!s || !cols || !outs || (!row_ids && n)) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    memset(outs, 0, nc * sizeof *outs);
+    for (uint32_t i = 0; i < nc; i++) {
+        if (cols[i] >= s->ncols) {
+            if (err && errlen) snprintf(err, errlen, "column index %u out of range", cols[i]);
+            return -1;
+        }
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        if (row_ids[i] >= s->rows) {
+            if (err && errlen) snprintf(err, errlen, "row index %llu out of range", (unsigned long long)row_ids[i]);
+            return -1;
+        }
+    }
+    if (n == 0) {
+        for (uint32_t i = 0; i < nc; i++) {
+            outs[i].dtype = w5set_col_dtype(s, cols[i]);
+            outs[i].rows = 0;
+        }
+        return 0;
+    }
+    W5IdxPair *ord = (W5IdxPair *)malloc((size_t)n * sizeof *ord);
+    if (!ord) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    for (uint64_t i = 0; i < n; i++) { ord[i].row = row_ids[i]; ord[i].pos = i; }
+    qsort(ord, (size_t)n, sizeof *ord, w5e_cmp_pair);
+
+    for (uint32_t c = 0; c < nc; c++) {
+        uint32_t col = cols[c];
+        W5Val *dst = &outs[c];
+        int has_null = 0;
+        uint8_t *valid = (uint8_t *)malloc((size_t)n);
+        if (!valid) { free(ord); for (uint32_t j = 0; j < c; j++) w5v_free(&outs[j]); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+        memset(valid, 1, (size_t)n);
+        dst->valid = valid;
+        dst->rows = n;
+        dst->dtype = w5set_col_dtype(s, col);
+
+        /* Collect per-row byte slices for BYTES columns in caller order */
+        uint8_t **bptrs = NULL;
+        uint64_t *blens = NULL;
+        uint64_t total_bytes = 0;
+        uint64_t i = 0;
+        while (i < n) {
+            uint64_t span_lo = ord[i].row;
+            uint64_t j = i + 1;
+            while (j < n && ord[j].row <= span_lo + 4096ull) j++;
+            uint64_t span_hi = ord[j - 1].row + 1;
+            W5Val tmp;
+            memset(&tmp, 0, sizeof tmp);
+            if (w5set_values(s, col, span_lo, span_hi - span_lo, &tmp, err, errlen) != 0) {
+                free(bptrs); free(blens); free(ord);
+                for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
+                return -1;
+            }
+            if (i == 0) {
+                dst->kind = tmp.kind;
+                dst->w = tmp.w;
+                dst->k = tmp.k;
+                dst->unit = tmp.unit;
+                dst->places = tmp.places;
+                dst->json = tmp.json;
+                dst->lbytes = tmp.lbytes;
+                dst->lends = tmp.lends;
+                dst->nlevels = tmp.nlevels;
+                if (tmp.kind == W5V_BYTES) {
+                    bptrs = (uint8_t **)calloc((size_t)n, sizeof(uint8_t *));
+                    blens = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
+                    if (!bptrs || !blens) {
+                        w5v_free(&tmp); free(bptrs); free(blens); free(ord);
+                        for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
+                        if (err && errlen) snprintf(err, errlen, "out of memory");
+                        return -1;
+                    }
+                } else {
+                    size_t ew = (size_t)(tmp.w ? tmp.w : 1);
+                    dst->data = (uint8_t *)calloc((size_t)n, ew);
+                    if (!dst->data) {
+                        w5v_free(&tmp); free(ord);
+                        for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
+                        if (err && errlen) snprintf(err, errlen, "out of memory");
+                        return -1;
+                    }
+                }
+            }
+            for (uint64_t m = i; m < j; m++) {
+                uint64_t local_r = ord[m].row - span_lo;
+                uint64_t pos = ord[m].pos;
+                if (tmp.valid && !tmp.valid[local_r]) { valid[pos] = 0; has_null = 1; }
+                if (tmp.kind == W5V_BYTES) {
+                    uint64_t st = local_r ? tmp.ends[local_r - 1] : 0;
+                    uint64_t en = tmp.ends[local_r];
+                    uint64_t ln = en - st;
+                    blens[pos] = ln;
+                    total_bytes += ln;
+                    if (ln) {
+                        bptrs[pos] = (uint8_t *)malloc((size_t)ln);
+                        if (bptrs[pos]) memcpy(bptrs[pos], tmp.bytes + st, (size_t)ln);
+                    }
+                } else if (tmp.data && dst->data) {
+                    size_t ew = (size_t)(tmp.w ? tmp.w : 1);
+                    memcpy(dst->data + pos * ew, tmp.data + local_r * ew, ew);
+                }
+            }
+            w5v_free(&tmp);
+            i = j;
+        }
+        if (dst->kind == W5V_BYTES) {
+            dst->bytes = (uint8_t *)malloc((size_t)(total_bytes ? total_bytes : 1));
+            dst->ends = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+            uint64_t cur = 0;
+            for (uint64_t p = 0; p < n; p++) {
+                if (blens[p] && bptrs[p]) {
+                    memcpy(dst->bytes + cur, bptrs[p], (size_t)blens[p]);
+                    cur += blens[p];
+                }
+                dst->ends[p] = cur;
+                free(bptrs[p]);
+            }
+            free(bptrs);
+            free(blens);
+        }
+        if (!has_null) { free(dst->valid); dst->valid = NULL; }
+    }
+    free(ord);
+    return 0;
+}
+
+/* ---- Phase 3: Compound predicate pushdown (w5set_filter), sparse delete, key upsert */
+
+static inline int w5e_cmp_num_str(const W5Val *v, uint64_t r, const uint8_t *s, uint64_t sl) {
+    char buf[128];
+    size_t bl = sl < sizeof buf - 1 ? (size_t)sl : sizeof buf - 1;
+    if (bl) memcpy(buf, s, bl);
+    buf[bl] = 0;
+    if (v->k == 'f') {
+        double x = (v->w == 4) ? (double)*(const float *)(v->data + r * 4) : *(const double *)(v->data + r * 8);
+        double y = strtod(buf, NULL);
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (v->k == 'u') {
+        uint64_t x = v->w == 1 ? v->data[r] : v->w == 2 ? *(const uint16_t *)(v->data + r * 2) :
+                     v->w == 4 ? *(const uint32_t *)(v->data + r * 4) : *(const uint64_t *)(v->data + r * 8);
+        uint64_t y = (uint64_t)strtoull(buf, NULL, 10);
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (v->k == 'b') {
+        int x = v->data[r] != 0;
+        int y = (buf[0] == '1' || buf[0] == 't' || buf[0] == 'T') ? 1 : 0;
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    int64_t x = v->w == 1 ? *(const int8_t *)(v->data + r) : v->w == 2 ? *(const int16_t *)(v->data + r * 2) :
+                v->w == 4 ? *(const int32_t *)(v->data + r * 4) : *(const int64_t *)(v->data + r * 8);
+    int64_t y = (int64_t)strtoll(buf, NULL, 10);
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static inline int w5e_cmp_bytes(const uint8_t *a, uint64_t al, const uint8_t *b, uint64_t bl) {
+    uint64_t mn = al < bl ? al : bl;
+    int c = mn ? memcmp(a, b, (size_t)mn) : 0;
+    if (c != 0) return c;
+    return al < bl ? -1 : al > bl ? 1 : 0;
+}
+
+static inline int w5e_eval_pred(W5Many *s, const W5Pred *pr, uint64_t **out_rows, uint64_t *out_n, char *err, size_t errlen) {
+    *out_rows = NULL;
+    *out_n = 0;
+    if (pr->col >= s->ncols) {
+        if (err && errlen) snprintf(err, errlen, "predicate column %u out of range", pr->col);
+        return -1;
+    }
+    if (pr->op == W5_OP_EQ) {
+        return w5set_find(s, pr->col, pr->val, pr->val_len, pr->val, pr->val_len, out_rows, out_n, err, errlen);
+    }
+    if (pr->op == W5_OP_BETWEEN) {
+        return w5set_find(s, pr->col, pr->val, pr->val_len, pr->val2, pr->val2_len, out_rows, out_n, err, errlen);
+    }
+    uint64_t *res = NULL, rn = 0, rcap = 0;
+    uint64_t pos = 0, batch = 65536ull;
+    while (pos < s->rows) {
+        uint64_t cnt = s->rows - pos;
+        if (cnt > batch) cnt = batch;
+        W5Val v;
+        memset(&v, 0, sizeof v);
+        if (w5set_values(s, pr->col, pos, cnt, &v, err, errlen) != 0) { free(res); return -1; }
+        for (uint64_t r = 0; r < cnt; r++) {
+            int is_null = (v.valid && !v.valid[r]) ? 1 : 0;
+            int hit = 0;
+            if (pr->op == W5_OP_IS_NULL) hit = is_null;
+            else if (pr->op == W5_OP_IS_NOT_NULL) hit = !is_null;
+            else if (!is_null) {
+                if (pr->op == W5_OP_PREFIX && v.kind == W5V_BYTES) {
+                    uint64_t st = r ? v.ends[r - 1] : 0;
+                    uint64_t ln = v.ends[r] - st;
+                    hit = (ln >= pr->val_len && (!pr->val_len || !memcmp(v.bytes + st, pr->val, (size_t)pr->val_len)));
+                } else {
+                    int cmp = 0;
+                    if (v.kind == W5V_BYTES) {
+                        uint64_t st = r ? v.ends[r - 1] : 0;
+                        cmp = w5e_cmp_bytes(v.bytes + st, v.ends[r] - st, pr->val, pr->val_len);
+                    } else if (v.kind == W5V_NUMBERS || v.kind == W5V_DATETIME || v.kind == W5V_DECIMAL) {
+                        cmp = w5e_cmp_num_str(&v, r, pr->val, pr->val_len);
+                    }
+                    switch (pr->op) {
+                    case W5_OP_NE: hit = (cmp != 0); break;
+                    case W5_OP_LT: hit = (cmp < 0); break;
+                    case W5_OP_LE: hit = (cmp <= 0); break;
+                    case W5_OP_GT: hit = (cmp > 0); break;
+                    case W5_OP_GE: hit = (cmp >= 0); break;
+                    default: break;
+                    }
+                }
+            }
+            if (hit) {
+                if (rn == rcap) {
+                    rcap = rcap ? rcap * 2 : 64;
+                    uint64_t *np = (uint64_t *)realloc(res, (size_t)rcap * sizeof(uint64_t));
+                    if (!np) { w5v_free(&v); free(res); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+                    res = np;
+                }
+                res[rn++] = pos + r;
+            }
+        }
+        w5v_free(&v);
+        pos += cnt;
+    }
+    *out_rows = res;
+    *out_n = rn;
+    return 0;
+}
+
+int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    if (!s || !rows || !n || (!preds && npreds)) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    *rows = NULL;
+    *n = 0;
+    if (npreds == 0) {
+        uint64_t *all = (uint64_t *)malloc((size_t)(s->rows ? s->rows : 1) * sizeof(uint64_t));
+        if (!all) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+        for (uint64_t i = 0; i < s->rows; i++) all[i] = i;
+        *rows = all;
+        *n = s->rows;
+        return 0;
+    }
+    uint64_t *acc = NULL, an = 0;
+    for (uint32_t p = 0; p < npreds; p++) {
+        uint64_t *cur = NULL, cn = 0;
+        if (w5e_eval_pred(s, &preds[p], &cur, &cn, err, errlen) != 0) { free(acc); return -1; }
+        if (cn > 1) qsort(cur, (size_t)cn, sizeof(uint64_t), w5e_cmp_u64);
+        if (p == 0) {
+            acc = cur;
+            an = cn;
+            continue;
+        }
+        if (match_all) {
+            uint64_t *next = (uint64_t *)malloc((size_t)((an < cn ? an : cn) + 1) * sizeof(uint64_t));
+            uint64_t nn = 0, i = 0, j = 0;
+            while (i < an && j < cn) {
+                if (acc[i] == cur[j]) { next[nn++] = acc[i]; i++; j++; }
+                else if (acc[i] < cur[j]) i++;
+                else j++;
+            }
+            free(acc); free(cur);
+            acc = next; an = nn;
+            if (an == 0) break;
+        } else {
+            uint64_t *next = (uint64_t *)malloc((size_t)(an + cn + 1) * sizeof(uint64_t));
+            uint64_t nn = 0, i = 0, j = 0;
+            while (i < an && j < cn) {
+                if (acc[i] == cur[j]) { next[nn++] = acc[i]; i++; j++; }
+                else if (acc[i] < cur[j]) next[nn++] = acc[i++];
+                else next[nn++] = cur[j++];
+            }
+            while (i < an) next[nn++] = acc[i++];
+            while (j < cn) next[nn++] = cur[j++];
+            free(acc); free(cur);
+            acc = next; an = nn;
+        }
+    }
+    *rows = acc;
+    *n = an;
+    return 0;
+}
+
+static inline void w5e_val_to_in(const W5Val *v, const uint8_t *nm, uint32_t nl, W5In *o) {
+    memset(o, 0, sizeof *o);
+    o->name = nm;
+    o->name_len = nl;
+    o->rows = v->rows;
+    o->valid = v->valid;
+    if (v->kind == W5V_BYTES) {
+        o->kind = v->json ? W5I_DOCS : W5I_TEXT;
+        o->bytes = v->bytes;
+        o->ends = v->ends;
+    } else if (v->kind == W5V_DATETIME) {
+        o->kind = W5I_DATETIME;
+        o->unit = v->unit;
+        o->values = v->data;
+    } else if (v->kind == W5V_DECIMAL) {
+        o->kind = W5I_DECIMAL;
+        o->places = v->places;
+        o->values = v->data;
+    } else if (v->kind == W5V_CHAR) {
+        o->kind = W5I_CHAR;
+        o->codes = (const uint32_t *)v->data;
+    } else if (v->kind == W5V_LABELS) {
+        o->kind = W5I_LABELS;
+        o->codes = (const uint32_t *)v->data;
+        o->lbytes = v->lbytes;
+        o->lends = v->lends;
+        o->nlevels = v->nlevels;
+    } else {
+        o->kind = W5I_NUMBERS;
+        o->nk = v->k;
+        o->nw = v->w;
+        o->values = v->data;
+    }
+}
+
+int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen) {
+    if (!path || (!row_ids && n)) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    if (n == 0) return 0;
+    W5Many *s = w5set_open(path, 2, err, errlen);
+    if (!s) return -1;
+    uint64_t *del = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    if (!del) { w5set_close(s); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    memcpy(del, row_ids, (size_t)n * sizeof(uint64_t));
+    qsort(del, (size_t)n, sizeof(uint64_t), w5e_cmp_u64);
+    uint64_t *keep = (uint64_t *)malloc((size_t)(s->rows + 1) * sizeof(uint64_t));
+    uint64_t kn = 0, di = 0;
+    for (uint64_t r = 0; r < s->rows; r++) {
+        while (di < n && del[di] < r) di++;
+        if (di < n && del[di] == r) continue;
+        keep[kn++] = r;
+    }
+    free(del);
+    uint32_t nc = s->ncols;
+    uint32_t *cols = (uint32_t *)calloc(nc ? nc : 1, sizeof(uint32_t));
+    W5Val *vals = (W5Val *)calloc(nc, sizeof(W5Val));
+    W5In *ins = (W5In *)calloc(nc, sizeof(W5In));
+    if (!cols || !vals || !ins) { free(keep); free(cols); free(vals); free(ins); w5set_close(s); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    for (uint32_t c = 0; c < nc; c++) cols[c] = c;
+    int rc = w5set_take(s, cols, nc, keep, kn, vals, err, errlen);
+    if (rc == 0) {
+        for (uint32_t c = 0; c < nc; c++) {
+            uint32_t nl = 0;
+            const uint8_t *nm = w5set_col_name(s, c, &nl);
+            w5e_val_to_in(&vals[c], nm, nl, &ins[c]);
+        }
+        W5Write w;
+        if (opts) w = *opts; else w5_write_defaults(&w);
+        /* Close reader before atomic replace (Windows sharing compatibility) */
+        uint8_t **names = (uint8_t **)calloc(nc, sizeof(uint8_t *));
+        for (uint32_t c = 0; c < nc; c++) {
+            names[c] = (uint8_t *)malloc(ins[c].name_len + 1);
+            memcpy(names[c], ins[c].name, ins[c].name_len);
+            names[c][ins[c].name_len] = 0;
+            ins[c].name = names[c];
+        }
+        w5set_close(s);
+        s = NULL;
+        rc = w5_write(path, ins, nc, &w, err, errlen);
+        for (uint32_t c = 0; c < nc; c++) free(names[c]);
+        free(names);
+    }
+    for (uint32_t c = 0; c < nc; c++) w5v_free(&vals[c]);
+    free(vals); free(ins); free(cols); free(keep);
+    if (s) w5set_close(s);
+    return rc;
+}
+
+int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen) {
+    if (!path || !key_col || !in || ncols == 0) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    V9Stat st;
+    if (v9_stat(path, &st) != 0) {
+        W5Write w;
+        if (opts) w = *opts; else w5_write_defaults(&w);
+        return w5_write(path, in, ncols, &w, err, errlen);
+    }
+    W5Many *s = w5set_open(path, 2, err, errlen);
+    if (!s) return -1;
+    if (w5_schema_compatible(s, in, ncols, err, errlen) != 0) { w5set_close(s); return -1; }
+    int64_t kidx = w5set_find_name(s, (const uint8_t *)key_col, (uint32_t)strlen(key_col));
+    if (kidx < 0) {
+        w5set_close(s);
+        if (err && errlen) snprintf(err, errlen, "key column '%s' not found", key_col);
+        return -1;
+    }
+    uint64_t in_rows = in[0].rows;
+    uint64_t old_rows = s->rows;
+    uint8_t *drop_old = (uint8_t *)calloc((size_t)(old_rows ? old_rows : 1), 1);
+    W5Val old_keys;
+    memset(&old_keys, 0, sizeof old_keys);
+    if (w5set_values(s, (uint32_t)kidx, 0, old_rows, &old_keys, err, errlen) != 0) {
+        free(drop_old); w5set_close(s); return -1;
+    }
+    const W5In *ink = &in[kidx];
+    for (uint64_t ir = 0; ir < in_rows; ir++) {
+        for (uint64_t r = 0; r < old_rows; r++) {
+            if (drop_old[r]) continue;
+            int eq = 0;
+            if (old_keys.kind == W5V_BYTES && (ink->kind == W5I_TEXT || ink->kind == W5I_URL || ink->kind == W5I_EMAIL || ink->kind == W5I_PHONE)) {
+                uint64_t os = r ? old_keys.ends[r - 1] : 0, ol = old_keys.ends[r] - os;
+                uint64_t is = ir ? ink->ends[ir - 1] : 0, il = ink->ends[ir] - is;
+                eq = (ol == il && (!ol || !memcmp(old_keys.bytes + os, ink->bytes + is, (size_t)ol)));
+            } else if (old_keys.kind == W5V_NUMBERS && ink->kind == W5I_NUMBERS && old_keys.w == ink->nw) {
+                eq = !memcmp(old_keys.data + r * (uint64_t)old_keys.w, (const uint8_t *)ink->values + ir * (uint64_t)ink->nw, (size_t)old_keys.w);
+            }
+            if (eq) { drop_old[r] = 1; break; }
+        }
+    }
+    w5v_free(&old_keys);
+    uint64_t *keep = (uint64_t *)malloc((size_t)(old_rows + 1) * sizeof(uint64_t));
+    uint64_t kn = 0;
+    for (uint64_t r = 0; r < old_rows; r++) if (!drop_old[r]) keep[kn++] = r;
+    free(drop_old);
+    w5set_close(s);
+    if (kn < old_rows) {
+        uint64_t *del = (uint64_t *)malloc((size_t)(old_rows - kn) * sizeof(uint64_t));
+        uint64_t dn = 0, ki = 0;
+        for (uint64_t r = 0; r < old_rows; r++) {
+            if (ki < kn && keep[ki] == r) ki++;
+            else del[dn++] = r;
+        }
+        int drc = w5_delete_rows(path, del, dn, opts, err, errlen);
+        free(del);
+        if (drc != 0) { free(keep); return -1; }
+    }
+    free(keep);
+    if (in_rows == 0) return 0;
+    W5Write w;
+    if (opts) w = *opts; else w5_write_defaults(&w);
+    uint64_t gen = 0;
+    return w5_append(path, in, ncols, &w, &gen, err, errlen);
+}
+
+/* ---- Phase 4: Zero-copy Arrow C Data Interface */
+
+typedef struct {
+    W5Val *vals;
+    uint32_t nc;
+    uint8_t **bitmaps;
+    uint64_t **offsets;
+    const void ***bufptrs;
+} W5ArrowHold;
+
+static void w5e_arrow_schema_release(struct ArrowSchema *sc) {
+    if (!sc || !sc->release) return;
+    if (sc->children) {
+        for (int64_t i = 0; i < sc->n_children; i++) {
+            if (sc->children[i] && sc->children[i]->release) {
+                sc->children[i]->release(sc->children[i]);
+            }
+            free(sc->children[i]);
+        }
+        free(sc->children);
+    }
+    free((void *)sc->name);
+    sc->release = NULL;
+}
+
+static void w5e_arrow_child_release(struct ArrowArray *arr) {
+    if (!arr || !arr->release) return;
+    arr->release = NULL;
+}
+
+static void w5e_arrow_root_release(struct ArrowArray *arr) {
+    if (!arr || !arr->release) return;
+    W5ArrowHold *h = (W5ArrowHold *)arr->private_data;
+    if (arr->children) {
+        for (int64_t i = 0; i < arr->n_children; i++) {
+            if (arr->children[i] && arr->children[i]->release) arr->children[i]->release(arr->children[i]);
+            free(arr->children[i]);
+        }
+        free(arr->children);
+    }
+    free(arr->buffers);
+    if (h) {
+        for (uint32_t i = 0; i < h->nc; i++) {
+            w5v_free(&h->vals[i]);
+            free(h->bitmaps[i]);
+            free(h->offsets[i]);
+            free(h->bufptrs[i]);
+        }
+        free(h->vals);
+        free(h->bitmaps);
+        free(h->offsets);
+        free(h->bufptrs);
+        free(h);
+    }
+    arr->private_data = NULL;
+    arr->release = NULL;
+}
+
+static inline const char *w5e_arrow_fmt(const W5Val *v) {
+    if (v->kind == W5V_BYTES) return v->json ? "U" : "U";
+    if (v->kind == W5V_DATETIME) {
+        switch (v->unit) {
+        case 0: return "tss:";
+        case 1: return "tsm:";
+        case 2: return "tsu:";
+        default: return "tsn:";
+        }
+    }
+    if (v->kind == W5V_DECIMAL) return "l";
+    if (v->kind == W5V_CHAR) return "I";
+    if (v->kind == W5V_NUMBERS) {
+        if (v->k == 'b') return "b";
+        if (v->k == 'i') return v->w == 1 ? "c" : v->w == 2 ? "s" : v->w == 4 ? "i" : "l";
+        if (v->k == 'u') return v->w == 1 ? "C" : v->w == 2 ? "S" : v->w == 4 ? "I" : "L";
+        if (v->k == 'f') return v->w == 4 ? "f" : "g";
+    }
+    return "Z";
+}
+
+int w5set_export_arrow(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count,
+                       struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
+    if (!s || !schema_out || !array_out) {
+        if (err && errlen) snprintf(err, errlen, "invalid argument");
+        return -1;
+    }
+    memset(schema_out, 0, sizeof *schema_out);
+    memset(array_out, 0, sizeof *array_out);
+    if (start > s->rows) start = s->rows;
+    if (count > s->rows - start) count = s->rows - start;
+    if (!cols || nc == 0) nc = s->ncols;
+    uint32_t *cidx = (uint32_t *)malloc((nc ? nc : 1) * sizeof(uint32_t));
+    W5ArrowHold *hold = (W5ArrowHold *)calloc(1, sizeof *hold);
+    if (!cidx || !hold) { free(cidx); free(hold); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    hold->nc = nc;
+    hold->vals = (W5Val *)calloc((nc ? nc : 1), sizeof(W5Val));
+    hold->bitmaps = (uint8_t **)calloc((nc ? nc : 1), sizeof(uint8_t *));
+    hold->offsets = (uint64_t **)calloc((nc ? nc : 1), sizeof(uint64_t *));
+    hold->bufptrs = (const void ***)calloc((nc ? nc : 1), sizeof(const void **));
+    for (uint32_t i = 0; i < nc; i++) cidx[i] = cols ? cols[i] : i;
+
+    if (w5set_read_columns(s, cidx, nc, start, count, 0, hold->vals, err, errlen) != 0) {
+        free(cidx); free(hold->vals); free(hold->bitmaps); free(hold->offsets); free(hold->bufptrs); free(hold);
+        return -1;
+    }
+
+    schema_out->format = "+s";
+    schema_out->name = v9_strdup("");
+    schema_out->n_children = (int64_t)nc;
+    schema_out->children = (struct ArrowSchema **)calloc((nc ? nc : 1), sizeof(struct ArrowSchema *));
+    schema_out->release = w5e_arrow_schema_release;
+
+    array_out->length = (int64_t)count;
+    array_out->n_buffers = 1;
+    array_out->buffers = (const void **)calloc(1, sizeof(const void *));
+    array_out->n_children = (int64_t)nc;
+    array_out->children = (struct ArrowArray **)calloc((nc ? nc : 1), sizeof(struct ArrowArray *));
+    array_out->private_data = hold;
+    array_out->release = w5e_arrow_root_release;
+
+    for (uint32_t i = 0; i < nc; i++) {
+        W5Val *v = &hold->vals[i];
+        uint32_t nl = 0;
+        const uint8_t *nm = w5set_col_name(s, cidx[i], &nl);
+        char *cname = (char *)malloc(nl + 1);
+        memcpy(cname, nm, nl);
+        cname[nl] = 0;
+
+        struct ArrowSchema *cs = (struct ArrowSchema *)calloc(1, sizeof *cs);
+        cs->format = w5e_arrow_fmt(v);
+        cs->name = cname;
+        cs->flags = ARROW_FLAG_NULLABLE;
+        cs->release = w5e_arrow_schema_release;
+        schema_out->children[i] = cs;
+
+        int64_t null_cnt = 0;
+        uint8_t *bm = NULL;
+        if (v->valid) {
+            size_t bmlen = (size_t)((count + 7) / 8);
+            bm = (uint8_t *)calloc(bmlen ? bmlen : 1, 1);
+            for (uint64_t r = 0; r < count; r++) {
+                if (v->valid[r]) bm[r >> 3] |= (uint8_t)(1u << (r & 7));
+                else null_cnt++;
+            }
+            hold->bitmaps[i] = bm;
+        }
+
+        struct ArrowArray *ca = (struct ArrowArray *)calloc(1, sizeof *ca);
+        ca->length = (int64_t)count;
+        ca->null_count = null_cnt;
+        ca->release = w5e_arrow_child_release;
+        if (v->kind == W5V_BYTES) {
+            /* LargeUtf8/LargeBinary: buffers = [validity, int64 offsets[n+1], data] */
+            uint64_t *off = (uint64_t *)malloc((size_t)(count + 1) * sizeof(uint64_t));
+            off[0] = 0;
+            for (uint64_t r = 0; r < count; r++) off[r + 1] = v->ends[r];
+            hold->offsets[i] = off;
+            ca->n_buffers = 3;
+            const void **bp = (const void **)calloc(3, sizeof(const void *));
+            bp[0] = bm;
+            bp[1] = off;
+            bp[2] = v->bytes;
+            hold->bufptrs[i] = bp;
+            ca->buffers = bp;
+        } else {
+            ca->n_buffers = 2;
+            const void **bp = (const void **)calloc(2, sizeof(const void *));
+            bp[0] = bm;
+            bp[1] = v->data;
+            hold->bufptrs[i] = bp;
+            ca->buffers = bp;
+        }
+        array_out->children[i] = ca;
+    }
+    free(cidx);
+    return 0;
+}
+
+int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const struct ArrowArray *array,
+                   const W5Write *opts, char *err, size_t errlen) {
+    if (!path || !schema || !array || !schema->format || strcmp(schema->format, "+s") != 0 ||
+        schema->n_children != array->n_children || schema->n_children <= 0) {
+        if (err && errlen) snprintf(err, errlen, "expected non-empty Arrow struct (+s) schema/array");
+        return -1;
+    }
+    uint32_t nc = (uint32_t)schema->n_children;
+    uint64_t rows = (uint64_t)array->length;
+    W5In *ins = (W5In *)calloc(nc, sizeof(W5In));
+    uint8_t **valids = (uint8_t **)calloc(nc, sizeof(uint8_t *));
+    uint64_t **ends_arr = (uint64_t **)calloc(nc, sizeof(uint64_t *));
+    if (!ins || !valids || !ends_arr) { free(ins); free(valids); free(ends_arr); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+
+    for (uint32_t c = 0; c < nc; c++) {
+        const struct ArrowSchema *cs = schema->children[c];
+        const struct ArrowArray *ca = array->children[c];
+        W5In *in = &ins[c];
+        const char *nm = cs->name ? cs->name : "";
+        in->name = (const uint8_t *)nm;
+        in->name_len = (uint32_t)strlen(nm);
+        in->rows = rows;
+        if (ca->null_count > 0 && ca->buffers[0]) {
+            const uint8_t *bm = (const uint8_t *)ca->buffers[0];
+            uint8_t *v = (uint8_t *)malloc((size_t)(rows ? rows : 1));
+            for (uint64_t r = 0; r < rows; r++) {
+                uint64_t idx = r + (uint64_t)ca->offset;
+                v[r] = (uint8_t)((bm[idx >> 3] >> (idx & 7)) & 1u);
+            }
+            valids[c] = v;
+            in->valid = v;
+        }
+        const char *fmt = cs->format ? cs->format : "";
+        if (!strcmp(fmt, "U") || !strcmp(fmt, "Z")) {
+            in->kind = W5I_TEXT;
+            const int64_t *off = (const int64_t *)ca->buffers[1] + ca->offset;
+            const uint8_t *data = (const uint8_t *)ca->buffers[2];
+            uint64_t *e = (uint64_t *)malloc((size_t)(rows ? rows : 1) * sizeof(uint64_t));
+            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)off[r + 1];
+            ends_arr[c] = e;
+            in->bytes = data;
+            in->ends = e;
+        } else if (!strcmp(fmt, "u") || !strcmp(fmt, "z")) {
+            in->kind = W5I_TEXT;
+            const int32_t *off = (const int32_t *)ca->buffers[1] + ca->offset;
+            const uint8_t *data = (const uint8_t *)ca->buffers[2];
+            uint64_t *e = (uint64_t *)malloc((size_t)(rows ? rows : 1) * sizeof(uint64_t));
+            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)off[r + 1];
+            ends_arr[c] = e;
+            in->bytes = data;
+            in->ends = e;
+        } else if (!strncmp(fmt, "ts", 2)) {
+            in->kind = W5I_DATETIME;
+            in->unit = fmt[2] == 's' ? 0 : fmt[2] == 'm' ? 1 : fmt[2] == 'u' ? 2 : 3;
+            in->values = (const uint8_t *)ca->buffers[1] + (size_t)ca->offset * 8;
+        } else {
+            in->kind = W5I_NUMBERS;
+            if (!strcmp(fmt, "b")) { in->nk = 'b'; in->nw = 1; }
+            else if (!strcmp(fmt, "c")) { in->nk = 'i'; in->nw = 1; }
+            else if (!strcmp(fmt, "s")) { in->nk = 'i'; in->nw = 2; }
+            else if (!strcmp(fmt, "i")) { in->nk = 'i'; in->nw = 4; }
+            else if (!strcmp(fmt, "l")) { in->nk = 'i'; in->nw = 8; }
+            else if (!strcmp(fmt, "C")) { in->nk = 'u'; in->nw = 1; }
+            else if (!strcmp(fmt, "S")) { in->nk = 'u'; in->nw = 2; }
+            else if (!strcmp(fmt, "I")) { in->nk = 'u'; in->nw = 4; }
+            else if (!strcmp(fmt, "L")) { in->nk = 'u'; in->nw = 8; }
+            else if (!strcmp(fmt, "f")) { in->nk = 'f'; in->nw = 4; }
+            else if (!strcmp(fmt, "g")) { in->nk = 'f'; in->nw = 8; }
+            else {
+                for (uint32_t j = 0; j < nc; j++) { free(valids[j]); free(ends_arr[j]); }
+                free(valids); free(ends_arr); free(ins);
+                if (err && errlen) snprintf(err, errlen, "unsupported Arrow format '%s'", fmt);
+                return -1;
+            }
+            in->values = (const uint8_t *)ca->buffers[1] + (size_t)ca->offset * (size_t)in->nw;
+        }
+    }
+    W5Write w;
+    if (opts) w = *opts; else w5_write_defaults(&w);
+    int rc = w5_write(path, ins, nc, &w, err, errlen);
+    for (uint32_t c = 0; c < nc; c++) { free(valids[c]); free(ends_arr[c]); }
+    free(valids); free(ends_arr); free(ins);
     return rc;
 }

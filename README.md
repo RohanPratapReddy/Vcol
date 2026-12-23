@@ -1,113 +1,205 @@
 # vcol
 
-**vcol** is a compact, append-friendly columnar storage format and C library (format version 5, `v0.0.0`) with an independent checking reader and a Python SDK. A `.vcol` file starts with a 16-byte header version of the form `vDDDD.DDDD.DDDDD` (this release writes `v0000.0000.00000`).
+**vcol** is a compact, append-friendly, integrity-verified columnar storage format (`.vcol` v5) implemented as an OS- and compiler-neutral **C11 library (`libvcol`)**, with thin native bindings for **Python, C++, Rust, and Go**.
 
-Design goals: very small files, fast reads, append without rewriting, and recovery from damage.
+It is designed for:
+- **Small files** via adaptive per-column transforms, entropy coders, learned dictionaries, and specialized codecs.
+- **Fast parallel reads** with column projection, chunk pruning, sparse row gather, and auto-scaling read-ahead.
+- **Zero-rewrite appends** for both new rows (segments) and new columns (column groups).
+- **End-to-end integrity & recovery** with 3-section SHA-256 checksums, mirrored footers, optional Cauchy Reed-Solomon FEC (`FEC5`), and detached Ed25519 signatures.
 
-## Features
+---
 
-- **Columnar v5 format** with a per-column router over transforms and coders (zstd, Huffman, ANS, range, LZMA, ...), learned dictionaries and vocabularies, partitioning and chunking. `--level 1` is a fast write path; `--optimize` trades write time for size.
-- **Typed storage**
-  - Numbers, booleans, decimals, chars, labels (nominal/ordinal), text.
-  - **Datetime time-tree (`DTR5`)**: unique timestamps stored as a dynamic tree (year, month, ... attoseconds) with forward and reverse lookup.
-  - **Structured strings**: URLs (`URL5`), emails (`EML5`) and phone numbers (`PHN5`) over a shared host registry (`HST5`); auto-detected on text columns, lossless fallback for anything that does not parse.
-  - **JSON / YAML documents**: shredded into native columns, with array-of-object lifting, a subtree dedup pool, a dynamic-key guard, an optional lossless YAML sidecar, and column-level predicate pushdown.
-  - Arrays, tensors, images, audio, video.
-- **Append without rewriting**: containers add rows as new segments and new columns as new column groups; existing bytes are never touched.
-- **Error correction (`FEC5`)**: optional systematic Reed-Solomon block at the end of the file with per-shard SHA-256. Healthy reads pay nothing; `VColio.repair(fix=True)` rebuilds corrupted shards, header and footer included.
-- **Lookups**: optional hash directory (`--hash-dir`), key index for hashed documents, domain and calling-code lookups.
-- **Parallel I/O**: multi-column and multi-segment reads and finds use worker threads.
-- **Signatures**: detached Ed25519 (`keygen`, `sign`, `check-sig`).
-- **Independent checker** (`vcol/src/vcol/check.c`): a second reader that shares no code with the main one; `cross` requires identical verdicts and bytes on every file.
+## `.vcol` v5 File Layout
 
-## Build
+Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-section cryptographic integrity preamble:
 
-Requires a C11 compiler, **zstd** (with ZDICT), **zlib**, and OpenSSL **libcrypto**.
+| Byte Offset | Size | Field | Description |
+| :--- | :--- | :--- | :--- |
+| `0..33` | 34 B | `magic` | `"volumetric columnar storage format"` (`76 6F ... 61 74`) |
+| `34..49` | 16 B | `version` | ASCII `vDDDD.DDDD.DDDDD` (`v0000.0000.00000`) |
+| `50..55` | 6 B | `reserved` | Zero bytes |
+| `56..87` | 32 B | `hdr_sha256` | SHA-256 of header body `[192 .. hlen)` |
+| `88..95` | 8 B | `hdr_ecc_bit_eof` | Bit offset from EOF to header ECC parity (`0` if no `FEC5`) |
+| `96..127` | 32 B | `meta_sha256` | SHA-256 of metadata `[hlen + 72 .. dstart)` |
+| `128..135` | 8 B | `meta_ecc_bit_eof` | Bit offset from EOF to metadata ECC parity |
+| `136..167` | 32 B | `data_sha256` | SHA-256 of data, blobs, models, and master table `[dstart .. total - 72)` |
+| `168..175` | 8 B | `data_ecc_bit_eof` | Bit offset from EOF to data/blobs ECC parity |
+| `176..191` | 16 B | `total`, `hlen` | Total file size and header length (u64 LE) |
+| `192..hlen` | var | Header body | Fixed fields + column, stage, and partition tables |
+| `hlen..hlen+72` | 72 B | Leading footer | Exact byte-for-byte mirror of the trailing footer |
+| `hlen+72..dstart` | var | Metadata | 64-byte aligned metadata block |
+| `dstart..total-72` | var | Payload | Compressed chunks, blobs, models, and master table |
+| `total-72..total` | 72 B | Trailing footer | `VCLF..FLCVFCLV` footer with CRC32 |
+| `total..EOF` | opt | `FEC5` | Systematic Cauchy Reed-Solomon parity block + per-shard SHA-256 |
 
-```bash
-make -f vcol/Makefile                # .dmp/build/lib/libvcol.{a,so}, vcol.pc
-make -f vcol/Makefile check          # test suite + cross-check of both readers
-make -f vcol/Makefile asan           # same under AddressSanitizer + UBSan
-make -f vcol/Makefile install PREFIX=/usr/local
-```
+---
 
-## SDK
+## Core Capabilities
 
-```python
-from vcol import VColio, configure
+- **Adaptive compression & specialized codecs**
+  - Numeric, boolean, decimal, char, nominal/ordinal label, and UTF-8 text columns.
+  - **Time-tree (`DTR5`):** dynamic unique-value hierarchical tree for datetimes (year down to attoseconds), storing only levels present in the data.
+  - **Structured strings:** `URL5`, `EML5`, and `PHN5` over a shared host registry (`HST5`) with domain and calling-code lookups.
+  - **Unstructured JSON / YAML:** columnar shredding, uniform object-array lifting (`TableRef`), subtree deduplication (`DPL5`), dynamic-key churn guard, lossless YAML sidecar (`RYM5`), and path predicate pushdown (`w5set_doc_find`).
+  - **Tensors & media:** arrays, tensors (GS-RVQ / patch codecs), images, audio, and video.
+- **Zero-rewrite appends & atomic mutations**
+  - Append rows (`w5_append`) as new container segments and new columns (`w5_append_columns`) as new column groups without rewriting existing bytes.
+  - Atomic mutations: `w5_update`, `w5_delete`, `w5_delete_rows` (sparse IDs), `w5_upsert` (key-based merge/dedup), `w5_compact`, and crash recovery (`w5box_repair`).
+- **Streaming, query pushdown & interop (C11 backend)**
+  - **Introspection & stats:** `w5_version`, `w5_capabilities`, `w5set_stats`, `w5set_col_info`, `w5_schema_diff`, `w5_schema_compatible`.
+  - **Streaming I/O:** `W5Scan` (`w5scan_open` / `w5scan_next` / `w5scan_close`) and `W5StreamWriter` (`w5sw_open` / `w5sw_push` / `w5sw_finish`).
+  - **Sparse gather & compound filter:** `w5set_take` and `w5set_filter` (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `BETWEEN`, `IS_NULL`, `IS_NOT_NULL`, `PREFIX` with `AND`/`OR`).
+  - **Arrow C Data Interface:** zero-copy `w5set_export_arrow` and `w5_write_arrow` (ABI-stable structs, zero external dependency).
+  - **Virtual I/O (`W5IO`):** callback vtable (`pread`, `pwrite`, `size`, `close`) via `w5r_open_io` for S3, GCS, HTTP range requests, or encrypted/in-memory streams.
+- **Verification & security**
+  - Optional `FEC5` Reed-Solomon error correction (`w5_fec_add`, `w5_fec_verify`, `w5_fec_repair`) and detached Ed25519 signatures (`w5_keygen`, `w5_sign`, `w5_check_sig`).
+  - Independent zero-shared-code checking reader (`vcol/src/vcol/check.c`) verified against `vcol.c` on all conformance vectors.
+- **Cross-platform OS & compiler support**
+  - **Linux** (`x86_64`, `arm64`), **macOS** (`arm64`), **BSD** (FreeBSD/OpenBSD/NetBSD/DragonFlyBSD), and **Windows NT** (`x64`, MSVC/`clang-cl` & MinGW UCRT64) via a unified `v9_*` OS/threading/atomic layer in `vcol.h`.
 
-configure(untrusted=True)                    # 256 MiB cap per decoded column, no mmap
-VColio.convert("data.csv", "data.vcol", level=3, optimize=True, hash_dir=["col"], fec_pct=15)
-VColio.convert("data.vcol", "data.jsonl")
+---
 
-vc = VColio("data.vcol")
-vc.inspect()
-vc.dump("out.csv", columns=["id"], where=["id=2:5"], limit=10)
-vc.append_file("more.csv")
-vc.append_columns_file("new_columns.csv")
-vc.update_file(0, "patch.csv")
-vc.find("id", 2)
-vc.doc_find("doc", "city", "lima")
-vc.fec_add(10); vc.repair(fix=True)
-vc.advise()
-vc.to_duckdb()
-vc.query("SELECT id, name FROM vcol WHERE id >= 2")
-VColio.keygen("sign.sec", "sign.pub"); vc.sign("sign.sec"); vc.check_sig("sign.pub")
-```
+## Installation & Quickstart
 
-## C library
+### Prerequisites
+- C11 compiler (`gcc`, `clang`, or MSVC/`clang-cl`)
+- **zstd** (with `ZDICT`), **zlib**, and **OpenSSL `libcrypto`**
 
-```c
-#include "vcol.h"
+### C / C++
 
-W5Write w; w5_write_defaults(&w);
-w5_write("out.vcol", cols, ncols, &w, err, sizeof err);
-
-W5Many *t = w5set_open("out.vcol", 2, err, sizeof err);
-W5Val v;  w5set_values(t, 0, 0, w5set_rows(t), &v, err, sizeof err);
-w5v_free(&v);  w5set_close(t);
-```
-
-Main entry points: `w5_write`, `w5set_open` / `w5set_values` / `w5set_read_columns` / `w5set_find`, `w5_append`, `w5_append_columns`, `w5_update`, `w5_delete`, `w5_compact`, `w5_fec_*`, `w5box_repair`, `w5r_doc_find`.
-
-## Python
-
-Thin bindings over the C library (`vcol/src/vcol/pyport.c`, module `_vcol`) with the `VColio` class in `vcol/src/py/vcol.py`.
+Build and install with CMake (exports `vcol::vcol`, `vcolConfig.cmake`, and `vcol.pc`):
 
 ```bash
-pip install .            # builds the extension; add extras: .[numpy,pandas,arrow,torch,duckdb,all]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+sudo cmake --install build
+```
+
+Or with Make:
+
+```bash
+make -f vcol/Makefile all
+sudo make -f vcol/Makefile install PREFIX=/usr/local
+```
+
+```cpp
+// main.cpp (vcol.h includes extern "C" guards for C++)
+#include <iostream>
+#include <vcol.h>
+
+int main() {
+    char err[256] = {};
+    W5Many *s = w5set_open("data.vcol", 2, err, sizeof err);
+    if (!s) { std::cerr << err << "\n"; return 1; }
+    std::cout << w5set_rows(s) << " rows, " << w5set_ncols(s) << " cols\n";
+    w5set_close(s);
+}
+```
+
+```bash
+c++ -std=c++20 main.cpp $(pkg-config --cflags --libs vcol) -o main
+```
+
+Package manager recipes live under [`packaging/`](packaging/) (`vcpkg/`, `conan/`, `homebrew/`).
+
+### Python (`VColio`)
+
+```bash
+pip install .                          # builds vcol._vcol C extension
+pip install ".[numpy,pandas,arrow,torch,duckdb]"   # optional adapters
 ```
 
 ```python
-from vcol import VColio, patch_all
+from vcol import VColio, configure, patch_all
 
-vc = VColio.create("t.vcol", {"id": [1, 2, 3], "name": ["a", "b", None]})
-with VColio("t.vcol") as t:
-    t.read_dict()                    # {"id": [...], "name": [...]}
-    t.find("id", 2)
-    t.to_dataframe(); t.to_numpy(col="id"); t.to_tensor(col="id")
+configure(untrusted=True)              # 256 MiB per-column cap, no mmap
+VColio.create("data.vcol", {"id": [1, 2, 3], "name": ["a", "b", None]})
 
-vc.append({"id": [4], "name": ["d"]})
-vc.append_columns({"score": [0.1, 0.2, 0.3, 0.4]})
-vc.fec_add(10); vc.repair(fix=True)
+with VColio("data.vcol") as t:
+    print(t.inspect())
+    rows = t.read_dict()
+    hits = t.find("id", 2)
+    rel = t.query("SELECT * FROM vcol WHERE id >= 2")
 
-VColio.convert("t.vcol", "t.parquet")        # csv, tsv, json, jsonl, xlsx, parquet, arrow, flatbuffer
-vc.to_duckdb(); vc.query("SELECT id FROM vcol")
-patch_all()                                  # pd.DataFrame(vc), torch.tensor(vc), np.array(vc), duckdb.read_vcol, ...
+VColio.convert("data.vcol", "data.parquet")   # csv, tsv, json, jsonl, xlsx, parquet, arrow, flatbuffer
+patch_all()                                   # enables pd.DataFrame(t), np.array(t), torch.tensor(t), duckdb.read_vcol
 ```
 
-Parquet and Arrow conversion use `pyarrow` when installed; everything else is implemented in C.
+### Rust
 
-## Layout
+Workspace crates live in [`crates/vcol-sys`](crates/vcol-sys/) (raw FFI) and [`crates/vcol`](crates/vcol/) (safe wrapper):
 
+```rust
+use vcol::Table;
+
+fn main() -> vcol::Result<()> {
+    let mut tbl = Table::open("data.vcol")?;
+    println!("{} rows, {:?}", tbl.rows(), tbl.col_names());
+    tbl.verify()?;
+    Ok(())
+}
 ```
-vcol/src/vcol/    vcol.c, vcol.h (library), check.c (independent reader), pyport.c (Python bridge)
-vcol/src/py/      Python package
-vcol/src/tests/   test suite (test.c), reader cross-check (cross.c), and libFuzzer / replay targets (fuzz/)
-vcol/Makefile     C library build
-.dmp/conformance/ v5 conformance vectors and generator
-.dmp/docs/        SECURITY.md, VULNERABILITIES.md, WHY_VCOL.md
+
+### Go
+
+The Go cgo module lives in [`go/`](go/) (requires `libvcol` via `pkg-config`):
+
+```go
+package main
+
+import (
+    "fmt"
+    "log"
+    "github.com/RohanPratapReddy/Vcol/go"
+)
+
+func main() {
+    tbl, err := vcol.Open("data.vcol")
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer tbl.Close()
+    fmt.Printf("%d rows, %v\n", tbl.Rows(), tbl.ColNames())
+}
 ```
+
+---
+
+## Testing & Verification
+
+```bash
+# C library tests (22 tests) + independent checker cross-check
+make -f vcol/Makefile all vectors check
+
+# Same under AddressSanitizer + UndefinedBehaviorSanitizer
+make -f vcol/Makefile asan
+
+# Rust crates
+cargo test
+
+# Go module (requires installed libvcol / PKG_CONFIG_PATH)
+(cd go && go test -v ./...)
+```
+
+---
+
+## Repository Layout
+
+```text
+vcol/src/vcol/       vcol.h, vcol.c (core C11 library), check.c (independent reader), pyport.c (Python bridge)
+vcol/src/py/         Python package (vcol.py, setup.py, libzstd.py)
+vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), smoke.py, fuzz/
+vcol/Makefile        C library build & test targets
+CMakeLists.txt       CMake build/install (shared + static + CMake config + pkg-config)
+cmake/               vcol.pc.in, vcolConfig.cmake.in
+crates/              Rust workspace (vcol-sys, vcol)
+go/                  Go cgo module (go.mod, vcol.go, vcol_test.go)
+packaging/           vcpkg, Conan 2, and Homebrew recipes
+.github/workflows/   ci.yml and release.yml (Linux, macOS, Windows NT)
+```
+
+---
 
 ## License
 

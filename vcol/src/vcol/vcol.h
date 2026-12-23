@@ -2008,6 +2008,149 @@ int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *co
 /* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
 int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
+
+/* ============================================================================
+ * Backend Extensions: Introspection, Stats, Schema Diff, Streaming Scan/Write,
+ * Sparse Gather, Compound Filter, Sparse Delete, Upsert, Arrow C Data, Virtual IO
+ * ============================================================================ */
+
+/* Phase 1: Runtime version, capabilities, unified stats, schema diff/compatibility */
+#define W5_CAP_ZSTD        (1ull << 0)
+#define W5_CAP_LZMA        (1ull << 1)
+#define W5_CAP_GSRVQ       (1ull << 2)
+#define W5_CAP_DTR5        (1ull << 3)
+#define W5_CAP_URL5        (1ull << 4)
+#define W5_CAP_FEC5        (1ull << 5)
+#define W5_CAP_ED25519     (1ull << 6)
+#define W5_CAP_APPEND_COLS (1ull << 7)
+#define W5_CAP_ARROW_C     (1ull << 8)
+#define W5_CAP_VIRTUAL_IO  (1ull << 9)
+#define W5_CAP_SIMD_X86    (1ull << 10)
+
+const char *w5_version(void);
+uint64_t w5_capabilities(void);
+
+typedef struct {
+    uint64_t file_bytes;
+    uint64_t logical_bytes;
+    uint64_t rows;
+    uint64_t fec_bytes;
+    uint32_t ncols;
+    uint32_t nsegments;
+    uint32_t ngroups;
+    int is_container;
+    int has_fec;
+    W5Integrity integrity;
+} W5FileStats;
+
+typedef struct {
+    const uint8_t *name;
+    uint32_t name_len;
+    uint32_t dtype;
+    uint32_t group_id;
+    uint32_t nsegments;
+    uint64_t width;
+    uint64_t nulls;
+    int has_hashdir;
+    int has_timetree;
+} W5ColInfo;
+
+int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen);
+int w5set_col_info(const W5Many *s, uint32_t col, W5ColInfo *out);
+int w5_schema_diff(const W5Many *a, const W5Many *b, WJBuf *out);
+int w5_schema_compatible(const W5Many *s, const W5In *in, uint32_t ncols, char *err, size_t errlen);
+
+/* Phase 2: Streaming reader cursor, streaming writer, and sparse row gather */
+typedef struct W5Scan W5Scan;
+W5Scan *w5scan_open(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t batch_rows, int threads, char *err, size_t errlen);
+/* Returns 1 with a batch in outs[0..nc), 0 at EOF, -1 on error. Caller frees outs with w5v_free. */
+int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen);
+void w5scan_close(W5Scan *sc);
+
+typedef struct W5StreamWriter W5StreamWriter;
+W5StreamWriter *w5sw_open(const char *path, const W5Write *opts, char *err, size_t errlen);
+int w5sw_push(W5StreamWriter *sw, const W5In *batch, uint32_t ncols, char *err, size_t errlen);
+int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errlen);
+
+int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row_ids, uint64_t n, W5Val *outs, char *err, size_t errlen);
+
+/* Phase 3: Compound predicate pushdown, sparse row delete, and key-based upsert */
+enum {
+    W5_OP_EQ = 0,
+    W5_OP_NE = 1,
+    W5_OP_LT = 2,
+    W5_OP_LE = 3,
+    W5_OP_GT = 4,
+    W5_OP_GE = 5,
+    W5_OP_BETWEEN = 6,
+    W5_OP_IS_NULL = 7,
+    W5_OP_IS_NOT_NULL = 8,
+    W5_OP_PREFIX = 9
+};
+
+typedef struct {
+    uint32_t col;
+    uint8_t op;
+    const uint8_t *val;
+    uint64_t val_len;
+    const uint8_t *val2;
+    uint64_t val2_len;
+} W5Pred;
+
+int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
+int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen);
+int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen);
+
+/* Phase 4: Zero-copy Arrow C Data Interface (ABI-stable, zero external dependency) */
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+
+int w5set_export_arrow(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count,
+                       struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen);
+int w5_write_arrow(const char *path, const struct ArrowSchema *schema, const struct ArrowArray *array,
+                   const W5Write *opts, char *err, size_t errlen);
+
+/* Phase 5: Virtual I/O VTable for storage-backend neutrality (S3/GCS/HTTP/memory) */
+typedef struct {
+    int64_t (*pread)(void *ctx, void *buf, size_t n, uint64_t off);
+    int64_t (*pwrite)(void *ctx, const void *buf, size_t n, uint64_t off);
+    uint64_t (*size)(void *ctx);
+    void (*close)(void *ctx);
+    void *ctx;
+} W5IO;
+
+V5File *v5_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *err, size_t errlen);
+W5R *w5r_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif
