@@ -1355,6 +1355,192 @@ static void test_virtual_io(void) {
     free(buf);
 }
 
+/* upsert by a key: every old row whose key is in the input goes and null keys match nothing, for whole-number,
+   decimal and datetime keys; an input whose type, decimal scale or datetime unit differs from the file's is refused and changes nothing */
+static void upsert_rows(const char *p, const char *key, const W5In *in, uint32_t n, uint64_t want, const char *what) {
+    W5Write w; w5_write_defaults(&w); char e[256] = "";
+    CHECKF(w5_upsert(p, key, in, n, &w, e, sizeof e) == 0, "%s: %s", what, e);
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECKF(s && w5set_rows(s) == want, "%s: %llu rows, want %llu", what, s ? (unsigned long long)w5set_rows(s) : 0ull, (unsigned long long)want);
+    w5set_close(s);
+}
+static void test_upsert_keys(void) {
+    enum { N = 3000, M = 500 };
+    static int64_t id[N], dec[N], ts[N], v[N];
+    static uint8_t ok[N];
+    for (int i = 0; i < N; i++) { id[i] = i; dec[i] = i * 100; ts[i] = 1600000000LL + i; v[i] = -i; ok[i] = 1; }
+    W5In c[4] = {mk_num("id", 'i', 8, id, N, ok), mk_num("v", 'i', 8, v, N, NULL), {0}, {0}};
+    c[2].kind = W5I_DECIMAL; c[2].name = (const uint8_t *)"dec"; c[2].name_len = 3; c[2].rows = N; c[2].places = 2; c[2].values = dec;
+    c[3].kind = W5I_DATETIME; c[3].name = (const uint8_t *)"ts"; c[3].name_len = 2; c[3].rows = N; c[3].unit = 6; c[3].values = ts;
+    W5Write w; w5_write_defaults(&w); char p[512], e[256] = "";
+    tpath(p, sizeof p, "upsert_keys.vcol");
+    CHECKF(w5_write(p, c, 4, &w, e, sizeof e) == 0, "write: %s", e);
+    /* 500 new rows, keys 2750..3249, with a null key in place of 2753 */
+    static int64_t nid[M], ndec[M], nts[M], nv[M];
+    static uint8_t nok[M];
+    for (int i = 0; i < M; i++) { nid[i] = 2750 + i; ndec[i] = (2750 + i) * 100; nts[i] = 1600000000LL + 2750 + i; nv[i] = 1; nok[i] = i != 3; }
+    W5In u[4] = {mk_num("id", 'i', 8, nid, M, nok), mk_num("v", 'i', 8, nv, M, NULL), c[2], c[3]};
+    u[2].rows = u[3].rows = M; u[2].values = ndec; u[3].values = nts;
+    upsert_rows(p, "id", u, 4, N - 249 + M, "int key");                /* 249 old rows go (2753 stays: null matches nothing), 500 come */
+    if (g_fail) return;
+    upsert_rows(p, "dec", u, 4, N - 249 + M - 1, "decimal key");      /* the 500 rows of the last input and old row 2753 go, 500 come */
+    if (g_fail) return;
+    upsert_rows(p, "ts", u, 4, N - 249 + M - 1, "datetime key");      /* 500 go, 500 come */
+    if (g_fail) return;
+    static uint64_t uid[M];
+    for (int i = 0; i < M; i++) uid[i] = (uint64_t)nid[i];
+    W5In un[4] = {u[0], u[1], u[2], u[3]}, ms[4] = {u[0], u[1], u[2], u[3]}, sc[4] = {u[0], u[1], u[2], u[3]};
+    un[0].nk = 'u'; un[0].values = uid;
+    CHECK(w5_upsert(p, "id", un, 4, &w, e, sizeof e) != 0, "an unsigned column for a signed one is refused");
+    static int64_t tms[M];
+    for (int i = 0; i < M; i++) tms[i] = nts[i] * 1000;
+    ms[3].unit = 7; ms[3].values = tms; sc[2].places = 3;
+    CHECK(w5_upsert(p, "id", ms, 4, &w, e, sizeof e) != 0, "a datetime in another unit is refused");
+    CHECK(w5_upsert(p, "id", sc, 4, &w, e, sizeof e) != 0, "a decimal at another scale is refused");
+    uint64_t gen;
+    CHECK(w5_append(p, ms, 4, &w, &gen, e, sizeof e) != 0, "append refuses another unit too");
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECKF(s && w5set_rows(s) == N - 249 + M - 1, "refused upserts changed the rows: %llu", s ? (unsigned long long)w5set_rows(s) : 0ull);
+    w5set_close(s);
+}
+
+/* labels over many segments, each with names of its own: one table of names, and take, filter and find_name agree with it */
+static void test_labels_over_segments(void) {
+    enum { SEG = 40, R = 60 };
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "labels_segments.vcol");
+    static uint8_t lb[R * 8]; static uint64_t le[R]; static uint32_t codes[R]; static int64_t at[R];
+    for (int g = 0; g < SEG; g++) {
+        uint64_t n = 0;
+        for (int k = 0; k < R; k++) { n += (uint64_t)sprintf((char *)lb + n, "n%04d", g * 53 + k); le[k] = n; codes[k] = (uint32_t)((k * 7 + g) % R); at[k] = g * R + k; }
+        W5In c[2] = {{0}, mk_num("at", 'i', 8, at, R, NULL)};
+        c[0].kind = W5I_LABELS; c[0].name = (const uint8_t *)"lab"; c[0].name_len = 3; c[0].rows = R; c[0].codes = codes; c[0].lbytes = lb; c[0].lends = le; c[0].nlevels = R;
+        W5Write w; w5_write_defaults(&w); uint64_t gen;
+        CHECKF((g ? w5_append(p, c, 2, &w, &gen, e, sizeof e) : w5_write(p, c, 2, &w, e, sizeof e)) == 0, "segment %d: %s", g, e);
+    }
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s && w5set_rows(s) == SEG * R, "rows");
+    CHECK(w5set_find_name(s, (const uint8_t *)"lab", 3) == 0 && w5set_find_name(s, (const uint8_t *)"at", 2) == 1 && w5set_find_name(s, (const uint8_t *)"x", 1) == -1, "find_name");
+    W5Val v;
+    CHECKF(w5set_values(s, 0, 0, SEG * R, &v, e, sizeof e) == 0, "values: %s", e);
+    CHECKF(v.nlevels == 39 * 53 + R, "%u names", v.nlevels);   /* segments overlap by 7 names */
+    int good = 1;
+    for (int r = 0; r < SEG * R && good; r++) {
+        int g = r / R, k = r % R; uint32_t c; memcpy(&c, v.data + 4 * r, 4);
+        char want[16]; snprintf(want, sizeof want, "n%04d", g * 53 + (k * 7 + g) % R);
+        uint64_t a = c ? v.lends[c - 1] : 0;
+        good = v.lends[c] - a == strlen(want) && !memcmp(v.lbytes + a, want, strlen(want));
+    }
+    CHECK(good, "label names over segments");
+    uint64_t ids[5] = {2399, 0, 1234, 61, 1234};
+    uint32_t col = 0;
+    W5Val t;
+    CHECKF(w5set_take(s, &col, 1, ids, 5, &t, e, sizeof e) == 0, "take: %s", e);
+    for (int i = 0; i < 5 && good; i++) {
+        uint32_t a, b; memcpy(&a, t.data + 4 * i, 4); memcpy(&b, v.data + 4 * ids[i], 4);
+        uint64_t sa = a ? t.lends[a - 1] : 0, sb = b ? v.lends[b - 1] : 0;
+        good = t.lends[a] - sa == v.lends[b] - sb && !memcmp(t.lbytes + sa, v.lbytes + sb, (size_t)(t.lends[a] - sa));
+    }
+    w5v_free(&t);
+    CHECK(good, "take of labels over segments");
+    W5Pred pr = {0, W5_OP_EQ, (const uint8_t *)"n0055", 5, NULL, 0};   /* in segments 0 and 1 */
+    uint64_t *rows = NULL, n = 0;
+    CHECKF(w5set_filter(s, &pr, 1, 1, &rows, &n, e, sizeof e) == 0, "filter: %s", e);
+    CHECKF(n == 2 && rows[0] < R && rows[1] >= R && rows[1] < 2 * R, "filter found %llu", (unsigned long long)n);
+    free(rows);
+    w5v_free(&v);
+    w5set_close(s);
+}
+
+/* filter: each operator against a count by hand, with nulls, NaN, a datetime time tree, decimals and text prefixes */
+static void test_filter_operators(void) {
+    enum { N = 1200 };
+    static int32_t a[N]; static double f[N]; static int64_t dec[N], ts[N]; static uint8_t ok[N]; static uint8_t tb[N * 4]; static uint64_t te[N];
+    uint64_t at = 0;
+    for (int i = 0; i < N; i++) {
+        a[i] = i % 100 - 50; f[i] = i % 37 == 0 ? NAN : i * 0.5; dec[i] = i; ts[i] = i % 97 == 0 ? INT64_MIN : 1700000000000LL + (i % 200) * 1000;
+        ok[i] = i % 10 != 0;
+        at += (uint64_t)sprintf((char *)tb + at, "%c%c", 'a' + i % 3, 'a' + i % 5); te[i] = at;
+    }
+    W5In c[5] = {mk_num("a", 'i', 4, a, N, ok), mk_num("f", 'f', 8, f, N, NULL), mk_text("t", tb, te, N, NULL), {0}, {0}};
+    c[3].kind = W5I_DECIMAL; c[3].name = (const uint8_t *)"d"; c[3].name_len = 1; c[3].rows = N; c[3].places = 2; c[3].values = dec;
+    c[4].kind = W5I_DATETIME; c[4].name = (const uint8_t *)"ts"; c[4].name_len = 2; c[4].rows = N; c[4].unit = 7; c[4].values = ts;
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "filter_ops.vcol");
+    W5Write w; w5_write_defaults(&w); uint64_t gen;
+    CHECKF(w5_write(p, c, 5, &w, e, sizeof e) == 0, "write: %s", e);
+    CHECKF(w5_append(p, c, 5, &w, &gen, e, sizeof e) == 0, "append: %s", e);   /* two segments of the same rows */
+    W5Many *s = w5set_open(p, 2, e, sizeof e);
+    CHECK(s != NULL, "open");
+    struct { uint32_t col; uint8_t op; const char *v; uint64_t want; } q[] = {
+        {0, W5_OP_EQ, "0", 0}, {0, W5_OP_NE, "0", 0}, {0, W5_OP_LT, "0", 0}, {0, W5_OP_LE, "0.5", 0}, {0, W5_OP_GT, "-0.5", 0}, {0, W5_OP_GE, "49", 0},
+        {0, W5_OP_IS_NULL, "", 0}, {0, W5_OP_IS_NOT_NULL, "", 0},
+        {1, W5_OP_GE, "0", 0}, {1, W5_OP_NE, "1", 0}, {3, W5_OP_LT, "1.005", 0}, {3, W5_OP_GE, "11.5", 0},
+        {4, W5_OP_LT, "1700000005000", 0}, {4, W5_OP_GE, "1700000195000", 0}, {4, W5_OP_IS_NULL, "", 0}, {2, W5_OP_PREFIX, "b", 0}, {2, W5_OP_LT, "b", 0},
+    };
+    uint32_t nq = sizeof q / sizeof q[0];
+    for (uint32_t k = 0; k < nq; k++) {               /* by hand, over one copy of the rows */
+        uint64_t m = 0;
+        for (int i = 0; i < N; i++) {
+            int hit = 0, isnull = q[k].col == 0 ? !ok[i] : q[k].col == 4 ? ts[i] == INT64_MIN : 0;
+            double x = q[k].col == 0 ? a[i] : q[k].col == 1 ? f[i] : q[k].col == 3 ? dec[i] / 100.0 : (double)ts[i], y = atof(q[k].v);
+            const char *tx = (const char *)tb + (i ? te[i - 1] : 0);
+            if (q[k].op == W5_OP_IS_NULL) hit = isnull;
+            else if (q[k].op == W5_OP_IS_NOT_NULL) hit = !isnull;
+            else if (isnull) hit = 0;
+            else if (x != x) hit = q[k].op == W5_OP_NE;   /* NaN: unequal to every number, and in no order */
+            else if (q[k].col == 2) hit = q[k].op == W5_OP_PREFIX ? tx[0] == q[k].v[0] : memcmp(tx, q[k].v, 1) < 0;
+            else if (q[k].col == 3) hit = q[k].op == W5_OP_LT ? dec[i] <= 100 : dec[i] >= 1150;   /* below 1.005: up to 1.00; from 11.5: 11.50 on */
+            else switch (q[k].op) {
+                case W5_OP_EQ: hit = x == y; break; case W5_OP_NE: hit = x != y; break; case W5_OP_LT: hit = x < y; break;
+                case W5_OP_LE: hit = x <= y; break; case W5_OP_GT: hit = x > y; break; default: hit = x >= y;
+            }
+            m += hit;
+        }
+        q[k].want = 2 * m;
+        W5Pred pr = {q[k].col, q[k].op, (const uint8_t *)q[k].v, strlen(q[k].v), NULL, 0};
+        uint64_t *rows = NULL, n = 0;
+        CHECKF(w5set_filter(s, &pr, 1, 1, &rows, &n, e, sizeof e) == 0, "predicate %u: %s", k, e);
+        int sorted = 1;
+        for (uint64_t i = 1; i < n; i++) sorted &= rows[i - 1] < rows[i];
+        free(rows);
+        CHECKF(n == q[k].want && sorted, "predicate %u (col %u op %u '%s'): %llu rows, want %llu", k, q[k].col, q[k].op, q[k].v, (unsigned long long)n, (unsigned long long)q[k].want);
+    }
+    W5Pred two[2] = {{0, W5_OP_GE, (const uint8_t *)"0", 1, NULL, 0}, {4, W5_OP_IS_NULL, (const uint8_t *)"", 0, NULL, 0}};
+    uint64_t *rows = NULL, n = 0;
+    CHECKF(w5set_filter(s, two, 2, 1, &rows, &n, e, sizeof e) == 0, "and: %s", e);
+    uint64_t m = 0;
+    for (int i = 0; i < N; i++) m += ok[i] && a[i] >= 0 && ts[i] == INT64_MIN;
+    free(rows);
+    CHECKF(n == 2 * m, "and: %llu rows, want %llu", (unsigned long long)n, (unsigned long long)(2 * m));
+    W5Pred bad = {0, W5_OP_LT, (const uint8_t *)"x", 1, NULL, 0};
+    CHECK(w5set_filter(s, &bad, 1, 1, &rows, &n, e, sizeof e) != 0, "a word is not a number");
+    w5set_close(s);
+}
+
+/* JSON lines with many keys: one column per key, in order of first appearance */
+static void test_jsonl_wide(void) {
+    char p[512], e[256] = "";
+    tpath(p, sizeof p, "wide.jsonl");
+    FILE *fp = fopen(p, "w");
+    CHECK(fp != NULL, "create");
+    for (int r = 0; r < 300; r++) {
+        fputc('{', fp);
+        for (int k = 0; k < 20; k++) fprintf(fp, "%s\"k%d\": %d", k ? ", " : "", (r * 20 + k) % 2500, r);
+        fputs("}\n", fp);
+    }
+    fclose(fp);
+    W5In *cols = NULL; uint32_t nc = 0; W5Keep keep = {0};
+    CHECKF(w5_read_jsonl(p, &cols, &nc, &keep, e, sizeof e) >= 0, "read: %s", e);
+    int good = nc == 2500;
+    for (uint32_t k = 0; k < nc && good; k++) {
+        char want[16]; snprintf(want, sizeof want, "k%u", k);
+        good = cols[k].rows == 300 && cols[k].name_len == strlen(want) && !memcmp(cols[k].name, want, strlen(want));
+    }
+    w5b_keep_free(&keep);
+    CHECKF(good, "%u columns, in order of first appearance", nc);
+}
+
 static void rm_rf_dir(const char *d) {
     char cmd[512];
 #ifdef _WIN32
@@ -1397,6 +1583,10 @@ int main(void) {
     run_test("delete_rows_and_upsert", test_delete_rows_and_upsert);
     run_test("arrow_c_data", test_arrow_c_data);
     run_test("virtual_io", test_virtual_io);
+    run_test("upsert_keys", test_upsert_keys);
+    run_test("labels_over_segments", test_labels_over_segments);
+    run_test("filter_operators", test_filter_operators);
+    run_test("jsonl_wide", test_jsonl_wide);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

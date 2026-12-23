@@ -27159,8 +27159,17 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             W5TimeTree *tt = w5tt_open(tbuf, cs[uc].rows, err, errlen);
             free(tbuf);
             if (!tt) return -1;
+            /* the tree's calendar holds the years -15999 .. 15999: a bound further out (an open end) is cut to that span */
+            W5DateTime first_dt = {0}, last_dt = {0};
+            first_dt.year = -15999; first_dt.month = 1; first_dt.day = 1;
+            last_dt.year = 15999; last_dt.month = 12; last_dt.day = 31; last_dt.hour = 23; last_dt.minute = 59; last_dt.second = 59;
+            last_dt.ms = last_dt.us = last_dt.ns = last_dt.ps = last_dt.fs = last_dt.as_ = 999;
+            int64_t elo = INT64_MIN + 1, ehi = INT64_MAX;
+            if (w5_dt_to_epoch(&first_dt, unit, &elo) || elo == INT64_MIN) elo = INT64_MIN + 1;
+            if (w5_dt_to_epoch(&last_dt, unit, &ehi)) ehi = INT64_MAX;
+            int64_t tlo = lo.i < elo ? elo : lo.i, thi = hi.i > ehi ? ehi : hi.i;
             W5DateTime lo_dt, hi_dt;
-            if (w5_epoch_to_dt(lo.i, unit, &lo_dt) || w5_epoch_to_dt(hi.i, unit, &hi_dt)) { w5tt_close(tt); return 0; }
+            if (tlo > thi || w5_epoch_to_dt(tlo, unit, &lo_dt) || w5_epoch_to_dt(thi, unit, &hi_dt)) { w5tt_close(tt); return 0; }
             uint32_t f_id = 0, l_id = 0;
             int has_r = w5tt_range(tt, &lo_dt, &hi_dt, &f_id, &l_id);
             w5tt_close(tt);
@@ -28182,6 +28191,63 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
 
 /* ---------------------------------------------------------------- several segments as one table */
 
+/* ---------------------------------------------------------------- a seeded hash map of byte keys
+ * Entries are numbered 0, 1, 2 ... in the order they were added; the map keeps its own copy of every key.
+ * The seed is random, so keys from a file or a user cannot be chosen to fall into one chain; a hash only finds
+ * candidates, equality is always decided by comparing the bytes. Open addressing, power-of-two table, load <= 0.65. */
+typedef struct {
+    uint64_t seed, cap, n;           /* cap: slots (0 or a power of two) */
+    uint64_t *sh; uint32_t *si;      /* per slot: hash | 1 (0 = empty), entry number */
+    uint8_t *kb; uint64_t kn, kcap;  /* the bytes of all keys */
+    uint64_t *ko; uint64_t ocap;     /* entry e is kb[ko[e] .. ko[e + 1]) */
+} W5Map;
+static inline uint64_t w5map_hash(uint64_t seed, const uint8_t *p, uint64_t n) {
+    uint64_t h = mix64(seed ^ (n * 0x9E3779B97F4A7C15ull)), i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = mix64(h ^ w); }
+    if (i < n) { uint64_t w = 0; memcpy(&w, p + i, (size_t)(n - i)); h = mix64(h ^ w ^ 0xFF51AFD7ED558CCDull); }
+    return mix64(h ^ seed) | 1;
+}
+static inline void w5map_init(W5Map *m) {
+    memset(m, 0, sizeof *m);
+    uint8_t r[8];
+    if (v9_random_bytes(r, 8) == 0) memcpy(&m->seed, r, 8);
+    else m->seed = mix64((uint64_t)(uintptr_t)m ^ (uint64_t)time(NULL));   /* no random bytes: still not known in advance */
+}
+static inline void w5map_free(W5Map *m) { free(m->sh); free(m->si); free(m->kb); free(m->ko); memset(m, 0, sizeof *m); }
+static inline const uint8_t *w5map_key(const W5Map *m, uint64_t e, uint64_t *len) { *len = m->ko[e + 1] - m->ko[e]; return m->kb + m->ko[e]; }
+static inline int64_t w5map_find_h(const W5Map *m, const uint8_t *k, uint64_t n, uint64_t h) {
+    if (!m->cap) return -1;
+    for (uint64_t at = h & (m->cap - 1); m->sh[at]; at = (at + 1) & (m->cap - 1))
+        if (m->sh[at] == h) { uint32_t e = m->si[at]; uint64_t l = m->ko[e + 1] - m->ko[e]; if (l == n && (!n || !memcmp(m->kb + m->ko[e], k, (size_t)n))) return e; }
+    return -1;
+}
+static inline int64_t w5map_get(const W5Map *m, const void *k, uint64_t n) { return m->n ? w5map_find_h(m, (const uint8_t *)k, n, w5map_hash(m->seed, (const uint8_t *)k, n)) : -1; }
+/* the entry of key k, added when it is not there (*added = 1) */
+static inline uint64_t w5map_put(W5Map *m, const void *key, uint64_t n, int *added) {
+    const uint8_t *k = (const uint8_t *)key;
+    uint64_t h = w5map_hash(m->seed, k, n);
+    int64_t e = w5map_find_h(m, k, n, h);
+    if (added) *added = e < 0;
+    if (e >= 0) return (uint64_t)e;
+    if (m->n >= 0xFFFFFFFEu) abort();                       /* entry numbers are 32 bits */
+    if ((m->n + 1) * 20 > m->cap * 13) {                    /* keep the load at or below 0.65 */
+        uint64_t nc = m->cap ? m->cap * 2 : 64;
+        uint64_t *sh = (uint64_t *)calloc((size_t)nc, 8); uint32_t *si = (uint32_t *)malloc((size_t)nc * 4);
+        if (!sh || !si) abort();
+        for (uint64_t s = 0; s < m->cap; s++) if (m->sh[s]) { uint64_t at = m->sh[s] & (nc - 1); while (sh[at]) at = (at + 1) & (nc - 1); sh[at] = m->sh[s]; si[at] = m->si[s]; }
+        free(m->sh); free(m->si); m->sh = sh; m->si = si; m->cap = nc;
+    }
+    if (m->kn + n > m->kcap) { m->kcap = (m->kn + n) * 2 + 256; m->kb = (uint8_t *)realloc(m->kb, (size_t)m->kcap); if (!m->kb) abort(); }
+    if (m->n + 2 > m->ocap) { m->ocap = (m->n + 2) * 2; m->ko = (uint64_t *)realloc(m->ko, (size_t)m->ocap * 8); if (!m->ko) abort(); }
+    if (!m->n) m->ko[0] = 0;
+    if (n) memcpy(m->kb + m->kn, k, (size_t)n);
+    m->kn += n; m->ko[m->n + 1] = m->kn;
+    uint64_t at = h & (m->cap - 1);
+    while (m->sh[at]) at = (at + 1) & (m->cap - 1);
+    m->sh[at] = h; m->si[at] = (uint32_t)m->n;
+    return m->n++;
+}
+
 struct W5Many {
     W5R **f; uint64_t *first; uint32_t n;       /* group 0 aliases for backwards compat */
     uint32_t ngroups;
@@ -28189,6 +28255,7 @@ struct W5Many {
     uint32_t ncols;
     uint32_t *col_group; uint32_t *col_local;   /* logical col -> (group, local_col) */
     uint64_t rows; char *path; int profile;
+    W5Map names; uint32_t *name_col;            /* column name -> map entry -> the first logical column of that name */
 };
 
 static inline void w5set_build_colmap(W5Many *s) {
@@ -28205,6 +28272,14 @@ static inline void w5set_build_colmap(W5Many *s) {
             s->col_local[at] = c;
             at++;
         }
+    }
+    w5map_init(&s->names);
+    s->name_col = (uint32_t *)box_xmalloc((total + 1) * 4);
+    for (uint32_t c = 0; c < total; c++) {
+        uint32_t nl = 0; int added = 0;
+        const uint8_t *nm = w5r_name(s->gf[s->col_group[c]][0], s->col_local[c], &nl);
+        uint64_t e = w5map_put(&s->names, nm, nl, &added);
+        if (added) s->name_col[e] = c;                        /* a repeated name keeps its first column */
     }
 }
 
@@ -28295,7 +28370,14 @@ void w5set_close(W5Many *s) {
     }
     free(s->gf); free(s->gfirst); free(s->gn);
     free(s->col_group); free(s->col_local);
+    w5map_free(&s->names); free(s->name_col);
     free(s->path); free(s);
+}
+/* the segment of a group that holds row: the last k with first[k] <= row (segments hold at least one row each) */
+static inline uint32_t w5set_seg(const uint64_t *first, uint32_t n, uint64_t row) {
+    uint32_t lo = 0, hi = n;
+    while (hi - lo > 1) { uint32_t mid = lo + (hi - lo) / 2; if (first[mid] <= row) lo = mid; else hi = mid; }
+    return lo;
 }
 uint32_t w5set_nfiles(const W5Many *s) { return s->n; }
 W5R *w5set_file(W5Many *s, uint32_t k, uint64_t *first) { if (first) *first = s->first[k]; return s->f[k]; }
@@ -28310,12 +28392,8 @@ uint32_t w5set_col_dtype(const W5Many *s, uint32_t col) {
     return w5r_dtype(s->gf[s->col_group[col]][0], s->col_local[col]);
 }
 int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len) {
-    for (uint32_t c = 0; c < s->ncols; c++) {
-        uint32_t nl = 0;
-        const uint8_t *nm = w5set_col_name(s, c, &nl);
-        if (nl == len && (!len || !memcmp(nm, name, len))) return (int64_t)c;
-    }
-    return -1;
+    int64_t e = w5map_get(&s->names, name, len);
+    return e < 0 ? -1 : (int64_t)s->name_col[e];
 }
 
 typedef struct { uint8_t *p; uint64_t n, cap; } box_Buf;
@@ -28354,19 +28432,21 @@ static inline int concat(W5Val *parts, uint32_t n, W5Val *o, char *err, size_t e
     if (o->kind == W5V_LABELS) {                                     /* names of all parts, in order of first appearance */
         box_Buf lb = {0}, le = {0};
         uint32_t nl = 0;
+        W5Map names; w5map_init(&names);
         for (uint32_t k = 0; k < n; k++) {
             const W5Val *p = &parts[k];
             uint32_t *map = (uint32_t *)box_xmalloc(p->nlevels * 4 + 4);
             for (uint32_t c = 0; c < p->nlevels; c++) {
                 uint64_t a = c ? p->lends[c - 1] : 0, len = p->lends[c] - a;
-                uint32_t j;
-                for (j = 0; j < nl; j++) { uint64_t b = j ? ((uint64_t *)le.p)[j - 1] : 0; if (((uint64_t *)le.p)[j] - b == len && !memcmp(lb.p + b, p->lbytes + a, len)) break; }
-                if (j == nl) { box_put(&lb, p->lbytes + a, len); uint64_t x = lb.n; box_put(&le, &x, 8); nl++; }
-                map[c] = j;
+                int added = 0;
+                uint64_t j = w5map_put(&names, p->lbytes + a, len, &added);   /* entries are numbered in order of first appearance */
+                if (added) { box_put(&lb, p->lbytes + a, len); uint64_t x = lb.n; box_put(&le, &x, 8); nl++; }
+                map[c] = (uint32_t)j;
             }
             for (uint64_t q = 0; q < p->rows; q++) { uint32_t c; memcpy(&c, p->data + 4 * q, 4); c = c < p->nlevels ? map[c] : 0; box_put(&d, &c, 4); }
             free(map);
         }
+        w5map_free(&names);
         o->data = d.p; o->lbytes = lb.p; o->lends = (uint64_t *)le.p; o->nlevels = nl;
         return 1;                                                    /* the caller owns the names */
     }
@@ -28417,7 +28497,8 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
     uint32_t *hit = (uint32_t *)box_xmalloc((gn + 1) * 4), m = 0;
     uint64_t *starts = (uint64_t *)box_xcalloc((gn + 1) * 8);
     uint64_t *counts = (uint64_t *)box_xcalloc((gn + 1) * 8);
-    for (uint32_t k = 0; k < gn; k++) {
+    uint32_t k0 = count ? w5set_seg(gfirst, gn, start) : 0, k1 = count ? w5set_seg(gfirst, gn, start + count - 1) + 1 : 0;
+    for (uint32_t k = k0; k < k1; k++) {
         uint64_t n = w5r_rows(gf[k]), a = start > gfirst[k] ? start - gfirst[k] : 0, b = start + count - gfirst[k];
         if (start + count <= gfirst[k] || a >= n) continue;
         if (b > n) b = n;
@@ -28557,8 +28638,9 @@ int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, ui
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen) {
     if (col >= s->ncols) return box_fail(err, errlen, "no such column");
     uint32_t grp = s->col_group[col], lcol = s->col_local[col];
-    for (uint32_t k = 0; k < s->gn[grp]; k++)
-        if (row < s->gfirst[grp][k] + w5r_rows(s->gf[grp][k])) return w5r_field(s->gf[grp][k], lcol, row - s->gfirst[grp][k], path, pl, out, err, errlen);
+    if (row >= s->rows) return box_fail(err, errlen, "row out of range");
+    uint32_t k = w5set_seg(s->gfirst[grp], s->gn[grp], row);
+    if (row < s->gfirst[grp][k] + w5r_rows(s->gf[grp][k])) return w5r_field(s->gf[grp][k], lcol, row - s->gfirst[grp][k], path, pl, out, err, errlen);
     return box_fail(err, errlen, "row out of range");
 }
 int w5set_doc_find(W5Many *s, uint32_t col, const char *path, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
@@ -28999,6 +29081,26 @@ static inline int rewrite(const char *path, W5Many *s, W5In *cols, uint32_t n, c
 }
 static inline int is_named(const W5In *in, uint32_t n, const uint8_t *name, uint32_t nl) { for (uint32_t k = 0; k < n; k++) if (in[k].name_len == nl && !memcmp(in[k].name, name, nl)) return (int)k; return -1; }
 
+/* the unit of a stored datetime column, -1 for any other column (a datetime and an int64 share their dtype) */
+static inline int w5set_dt_unit(W5Many *s, uint32_t col) {
+    if (w5set_col_dtype(s, col) != 0x43 || !s->rows) return -1;
+    W5Val v; memset(&v, 0, sizeof v);
+    char e[64];
+    if (w5set_values(s, col, 0, 1, &v, e, sizeof e)) return -1;
+    int u = v.kind == W5V_DATETIME ? v.unit : -1;
+    w5v_free(&v);
+    return u;
+}
+/* the columns of in that do not keep the datetime unit (or the int64-ness) of the stored column of their name: -1 none */
+static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
+    for (uint32_t c = 0; c < n; c++) {
+        int64_t k = w5set_find_name(s, in[c].name, in[c].name_len);
+        if (k < 0 || w5set_col_dtype(s, (uint32_t)k) != 0x43) continue;
+        int su = w5set_dt_unit(s, (uint32_t)k), iu = in[c].kind == W5I_DATETIME ? (int)in[c].unit : -1;
+        if (su != iu) return c;
+    }
+    return -1;
+}
 int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
     W5Lock l;
     if (w5box_lock(path, &l, err, errlen)) return -1;
@@ -29010,6 +29112,8 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
     s = w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) goto out;
     if (n != w5set_ncols(s)) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
+    { int64_t bad = w5set_dt_mismatch(s, in, n);
+      if (bad >= 0) { edit_fail(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)in[bad].name_len, (const char *)in[bad].name); goto out; } }
     if (s->ngroups == 1) {
         W5R *r0 = w5set_file(s, 0, NULL);
         uint8_t rnd[8];
@@ -29639,9 +29743,12 @@ bad:
 
 enum { J_BOOL = 1, J_INT = 2, J_FLOAT = 4, J_STR = 8, J_OTHER = 16 };
 typedef struct { uint8_t *name; uint32_t nl; int kinds; Cells c; } JCol;
-static inline int64_t col_of(JCol **cs, uint32_t *n, const uint8_t *name, uint64_t nl, uint64_t rows_before) {
-    for (uint32_t k = 0; k < *n; k++) if ((*cs)[k].nl == nl && !memcmp((*cs)[k].name, name, nl)) return k;
-    *cs = (JCol *)conv_xrealloc(*cs, (*n + 1) * sizeof **cs);
+/* the column of a key: map entry k is column k, as both are added once per new name */
+static inline int64_t col_of(JCol **cs, uint32_t *n, uint32_t *cap, W5Map *names, const uint8_t *name, uint64_t nl, uint64_t rows_before) {
+    int added = 0;
+    uint64_t k = w5map_put(names, name, nl, &added);
+    if (!added) return (int64_t)k;
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 16; *cs = (JCol *)conv_xrealloc(*cs, (size_t)*cap * sizeof **cs); }
     JCol *c = &(*cs)[*n];
     memset(c, 0, sizeof *c);
     c->name = (uint8_t *)malloc(nl + 1); memcpy(c->name, name, nl); c->nl = (uint32_t)nl;
@@ -29654,7 +29761,8 @@ int w5_read_jsonl(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, 
     WJDoc d;
     wj_init(&d);
     JCol *cs = NULL;
-    uint32_t n = 0;
+    uint32_t n = 0, cap = 0;
+    W5Map names; w5map_init(&names);
     uint64_t rows = 0, line = 0;
     WJBuf t = {0};
     int rc = -1;
@@ -29674,7 +29782,7 @@ int w5_read_jsonl(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, 
         uint64_t *ks, *vs;
         uint32_t ni = wj_items(&d, (uint64_t)root, &ks, &vs);
         for (uint32_t q = 0; q < ni; q++) {
-            int64_t k = col_of(&cs, &n, d.text + d.node[ks[q]].v.s.a, d.node[ks[q]].v.s.b, rows);
+            int64_t k = col_of(&cs, &n, &cap, &names, d.text + d.node[ks[q]].v.s.a, d.node[ks[q]].v.s.b, rows);
             JCol *c = &cs[k];
             if (c->c.rows > rows) { free(ks); free(vs); conv_fail(err, errlen, "%s: line %llu has the key '%.*s' twice", path, (unsigned long long)line, (int)c->nl, c->name); goto out; }
             const WJNode *v = &d.node[vs[q]];
@@ -29735,6 +29843,7 @@ out:
     for (uint32_t k = 0; k < n; k++) free(cs[k].name);
     if (rc < 0) for (uint32_t k = 0; k < n; k++) { free(cs[k].c.bytes.p); free(cs[k].c.ends.p); free(cs[k].c.valid.p); }
     free(cs); free(t.p);
+    w5map_free(&names);
     wj_free(&d);
     conv_unmap(&m);
     return rc;
@@ -29990,13 +30099,13 @@ static inline uint32_t w5e_in_dtype(const W5In *c) {
         if (c->nk == 'u') return c->nw == 1 ? 0x50 : c->nw == 2 ? 0x51 : c->nw == 4 ? 0x52 : 0x53;
         if (c->nk == 'f') return c->nw == 2 ? 0x61 : c->nw == 4 ? 0x62 : 0x63;
         return 0;
-    case W5I_DATETIME: return 0xE3u + (uint32_t)(c->unit < 0 ? 0 : c->unit > 3 ? 3 : c->unit);
+    case W5I_DATETIME: return 0x43;                 /* the writer stores datetimes as int64 (the unit is in the column's extra) */
     case W5I_DECIMAL:  return W5T_DECIMAL;
     case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: return W5T_TEXT;
     case W5I_CHAR:     return 0x72;
     case W5I_DOCS:     return 0xEA;
     case W5I_TABLE:    return 0xEC;
-    case W5I_FILES:    return 0xE2;
+    case W5I_FILES:    return (uint32_t)c->arr.code; /* image, video or sound files: 0xE1 .. 0xE3, as the writer stores them */
     default:           return 0;
     }
 }
@@ -30020,9 +30129,20 @@ int w5_schema_compatible(const W5Many *s, const W5In *in, uint32_t ncols, char *
         }
         uint32_t want = w5set_col_dtype(s, c);
         uint32_t got = w5e_in_dtype(&in[c]);
+        if (got == W5T_DECIMAL) got = W5T_DECIMAL + (uint32_t)in[c].places;  /* the scale is part of the type: an append keeps it */
+        if (want == 0x43 && got == 0x43) {                                 /* datetimes keep their unit */
+            int su = w5set_dt_unit((W5Many *)s, c), iu = in[c].kind == W5I_DATETIME ? (int)in[c].unit : -1;
+            if (su != iu) {
+                static const char *units[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+                if (err && errlen) snprintf(err, errlen, "column %.*s: expected %s, got %s", (int)nl, (const char *)nm,
+                                            su < 0 ? "int64" : su < 10 ? units[su] : "datetime", iu < 0 ? "int64" : iu < 10 ? units[iu] : "datetime");
+                return -1;
+            }
+        }
         if (got && want != got) {
-            if (!((want >= W5T_DECIMAL && got == W5T_DECIMAL) ||
+            if (!(
                   (want >= 0xE3 && want <= 0xE6 && got >= 0xE3 && got <= 0xE6) ||
+                  (want >= 0x70 && want <= 0x72 && got >= 0x70 && got <= 0x72) ||     /* characters: the width follows the largest code point */
                   (want == 0xEA && got == 0xEB) || (want == 0xEB && got == 0xEA))) {
                 if (err && errlen) snprintf(err, errlen, "column %.*s dtype mismatch: expected %s, got %s",
                                             (int)nl, (const char *)nm, w5r_type_name(want), w5r_type_name(got));
@@ -30200,8 +30320,10 @@ int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row
     for (uint64_t i = 0; i < n; i++) { ord[i].row = row_ids[i]; ord[i].pos = i; }
     qsort(ord, (size_t)n, sizeof *ord, w5e_cmp_pair);
 
+    int sorted = 1;                                                     /* rows asked in order: bytes go straight to the output */
+    for (uint64_t i = 0; i < n && sorted; i++) sorted = ord[i].pos == i;
     for (uint32_t c = 0; c < nc; c++) {
-        uint32_t col = cols[c];
+        uint32_t col = cols[c], grp = s->col_group[col];
         W5Val *dst = &outs[c];
         int has_null = 0;
         uint8_t *valid = (uint8_t *)malloc((size_t)n);
@@ -30210,90 +30332,81 @@ int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row
         dst->valid = valid;
         dst->rows = n;
         dst->dtype = w5set_col_dtype(s, col);
-
-        /* Collect per-row byte slices for BYTES columns in caller order */
-        uint8_t **bptrs = NULL;
-        uint64_t *blens = NULL;
-        uint64_t total_bytes = 0;
+        box_Buf arena = {0};                                            /* BYTES: the slices in row order */
+        uint64_t *boff = NULL, *blen = NULL;                            /* BYTES: per caller position, unsorted only */
+        W5Map names; int labels = 0, many = s->gn[grp] > 1;             /* LABELS over several segments: one table of names */
+        box_Buf lb = {0}, le = {0};
         uint64_t i = 0;
         while (i < n) {
             uint64_t span_lo = ord[i].row;
+            uint32_t k = w5set_seg(s->gfirst[grp], s->gn[grp], span_lo);
+            uint64_t seg_end = s->gfirst[grp][k] + w5r_rows(s->gf[grp][k]); /* a span stays in one segment: its codes and names are that file's */
             uint64_t j = i + 1;
-            while (j < n && ord[j].row <= span_lo + 4096ull) j++;
+            while (j < n && ord[j].row <= span_lo + 4096ull && ord[j].row < seg_end) j++;
             uint64_t span_hi = ord[j - 1].row + 1;
             W5Val tmp;
             memset(&tmp, 0, sizeof tmp);
             if (w5set_values(s, col, span_lo, span_hi - span_lo, &tmp, err, errlen) != 0) {
-                free(bptrs); free(blens); free(ord);
-                for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
+                free(arena.p); free(boff); free(blen); free(lb.p); free(le.p); if (labels) w5map_free(&names); free(ord);
+                for (uint32_t q = 0; q <= c; q++) w5v_free(&outs[q]);
                 return -1;
             }
             if (i == 0) {
-                dst->kind = tmp.kind;
-                dst->w = tmp.w;
-                dst->k = tmp.k;
-                dst->unit = tmp.unit;
-                dst->places = tmp.places;
-                dst->json = tmp.json;
-                dst->lbytes = tmp.lbytes;
-                dst->lends = tmp.lends;
-                dst->nlevels = tmp.nlevels;
+                dst->kind = tmp.kind; dst->w = tmp.w; dst->k = tmp.k; dst->unit = tmp.unit; dst->places = tmp.places; dst->json = tmp.json;
+                if (tmp.kind == W5V_LABELS) {
+                    labels = many; dst->lbytes = tmp.lbytes; dst->lends = tmp.lends; dst->nlevels = tmp.nlevels;   /* one segment: the file's names */
+                    if (labels) w5map_init(&names);
+                }
                 if (tmp.kind == W5V_BYTES) {
-                    bptrs = (uint8_t **)calloc((size_t)n, sizeof(uint8_t *));
-                    blens = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
-                    if (!bptrs || !blens) {
-                        w5v_free(&tmp); free(bptrs); free(blens); free(ord);
-                        for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
-                        if (err && errlen) snprintf(err, errlen, "out of memory");
-                        return -1;
-                    }
+                    dst->ends = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+                    if (!sorted) { boff = (uint64_t *)malloc((size_t)n * 8); blen = (uint64_t *)malloc((size_t)n * 8); }
+                    if (!dst->ends || (!sorted && (!boff || !blen))) abort();
                 } else {
-                    size_t ew = (size_t)(tmp.w ? tmp.w : 1);
-                    dst->data = (uint8_t *)calloc((size_t)n, ew);
-                    if (!dst->data) {
-                        w5v_free(&tmp); free(ord);
-                        for (uint32_t k = 0; k <= c; k++) w5v_free(&outs[k]);
-                        if (err && errlen) snprintf(err, errlen, "out of memory");
-                        return -1;
-                    }
+                    dst->data = (uint8_t *)calloc((size_t)n, (size_t)(tmp.w ? tmp.w : 1));
+                    if (!dst->data) abort();
+                }
+            }
+            uint32_t *remap = NULL;
+            if (labels) {                                               /* this segment's codes -> the codes of the one table */
+                remap = (uint32_t *)box_xmalloc((tmp.nlevels + 1) * 4);
+                for (uint32_t q = 0; q < tmp.nlevels; q++) {
+                    uint64_t a0 = q ? tmp.lends[q - 1] : 0, l = tmp.lends[q] - a0; int added = 0;
+                    uint64_t e = w5map_put(&names, tmp.lbytes + a0, l, &added);
+                    if (added) { box_put(&lb, tmp.lbytes + a0, l); uint64_t x = lb.n; box_put(&le, &x, 8); }
+                    remap[q] = (uint32_t)e;
                 }
             }
             for (uint64_t m = i; m < j; m++) {
-                uint64_t local_r = ord[m].row - span_lo;
-                uint64_t pos = ord[m].pos;
+                uint64_t local_r = ord[m].row - span_lo, pos = ord[m].pos;
                 if (tmp.valid && !tmp.valid[local_r]) { valid[pos] = 0; has_null = 1; }
                 if (tmp.kind == W5V_BYTES) {
-                    uint64_t st = local_r ? tmp.ends[local_r - 1] : 0;
-                    uint64_t en = tmp.ends[local_r];
-                    uint64_t ln = en - st;
-                    blens[pos] = ln;
-                    total_bytes += ln;
-                    if (ln) {
-                        bptrs[pos] = (uint8_t *)malloc((size_t)ln);
-                        if (bptrs[pos]) memcpy(bptrs[pos], tmp.bytes + st, (size_t)ln);
-                    }
+                    uint64_t st = local_r ? tmp.ends[local_r - 1] : 0, ln = tmp.ends[local_r] - st;
+                    if (sorted) { box_put(&arena, tmp.bytes + st, ln); dst->ends[pos] = arena.n; }
+                    else { boff[pos] = arena.n; blen[pos] = ln; box_put(&arena, tmp.bytes + st, ln); }
                 } else if (tmp.data && dst->data) {
                     size_t ew = (size_t)(tmp.w ? tmp.w : 1);
                     memcpy(dst->data + pos * ew, tmp.data + local_r * ew, ew);
+                    if (remap) { uint32_t code; memcpy(&code, dst->data + pos * 4, 4); code = code < tmp.nlevels ? remap[code] : 0; memcpy(dst->data + pos * 4, &code, 4); }
                 }
             }
+            free(remap);
             w5v_free(&tmp);
             i = j;
         }
         if (dst->kind == W5V_BYTES) {
-            dst->bytes = (uint8_t *)malloc((size_t)(total_bytes ? total_bytes : 1));
-            dst->ends = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
-            uint64_t cur = 0;
-            for (uint64_t p = 0; p < n; p++) {
-                if (blens[p] && bptrs[p]) {
-                    memcpy(dst->bytes + cur, bptrs[p], (size_t)blens[p]);
-                    cur += blens[p];
-                }
-                dst->ends[p] = cur;
-                free(bptrs[p]);
+            if (sorted) dst->bytes = arena.p ? arena.p : (uint8_t *)box_xmalloc(1);
+            else {                                                      /* one copy into the order the rows were asked in */
+                dst->bytes = (uint8_t *)box_xmalloc(arena.n + 1);
+                uint64_t cur = 0;
+                for (uint64_t q = 0; q < n; q++) { if (blen[q]) memcpy(dst->bytes + cur, arena.p + boff[q], (size_t)blen[q]); cur += blen[q]; dst->ends[q] = cur; }
+                free(arena.p);
             }
-            free(bptrs);
-            free(blens);
+            free(boff); free(blen);
+        } else free(arena.p);
+        if (labels) {                                                   /* owned names, as w5set_values over segments gives them */
+            dst->lbytes = lb.p ? lb.p : (uint8_t *)box_xmalloc(1); dst->lends = (uint64_t *)(le.p ? le.p : box_xmalloc(8)); dst->nlevels = (uint32_t)names.n;
+            dst->bytes = (uint8_t *)dst->lbytes; dst->ends = (uint64_t *)dst->lends;   /* held where w5v_free frees them */
+            w5map_free(&names);
         }
         if (!has_null) { free(dst->valid); dst->valid = NULL; }
     }
@@ -30303,40 +30416,65 @@ int w5set_take(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *row
 
 /* ---- Phase 3: Compound predicate pushdown (w5set_filter), sparse delete, key upsert */
 
-static inline int w5e_cmp_num_str(const W5Val *v, uint64_t r, const uint8_t *s, uint64_t sl) {
-    char buf[128];
-    size_t bl = sl < sizeof buf - 1 ? (size_t)sl : sizeof buf - 1;
-    if (bl) memcpy(buf, s, bl);
-    buf[bl] = 0;
-    if (v->k == 'f') {
-        double x = (v->w == 4) ? (double)*(const float *)(v->data + r * 4) : *(const double *)(v->data + r * 8);
-        double y = strtod(buf, NULL);
-        return x < y ? -1 : x > y ? 1 : 0;
+#define W5E_TEXT 0x90u          /* the dtypes of a text and of a decimal with 0 places, as in the reader */
+#define W5E_DEC 0xC0004000u
+/* rows a \ b, both sorted; *a is replaced */
+static inline void w5e_minus(uint64_t **a, uint64_t *an, const uint64_t *b, uint64_t bn) {
+    uint64_t i = 0, j = 0, m = 0, *x = *a;
+    while (i < *an) {
+        while (j < bn && b[j] < x[i]) j++;
+        if (j < bn && b[j] == x[i]) { i++; continue; }
+        x[m++] = x[i++];
     }
-    if (v->k == 'u') {
-        uint64_t x = v->w == 1 ? v->data[r] : v->w == 2 ? *(const uint16_t *)(v->data + r * 2) :
-                     v->w == 4 ? *(const uint32_t *)(v->data + r * 4) : *(const uint64_t *)(v->data + r * 8);
-        uint64_t y = (uint64_t)strtoull(buf, NULL, 10);
-        return x < y ? -1 : x > y ? 1 : 0;
-    }
-    if (v->k == 'b') {
-        int x = v->data[r] != 0;
-        int y = (buf[0] == '1' || buf[0] == 't' || buf[0] == 'T') ? 1 : 0;
-        return x < y ? -1 : x > y ? 1 : 0;
-    }
-    int64_t x = v->w == 1 ? *(const int8_t *)(v->data + r) : v->w == 2 ? *(const int16_t *)(v->data + r * 2) :
-                v->w == 4 ? *(const int32_t *)(v->data + r * 4) : *(const int64_t *)(v->data + r * 8);
-    int64_t y = (int64_t)strtoll(buf, NULL, 10);
-    return x < y ? -1 : x > y ? 1 : 0;
+    *an = m;
 }
-
-static inline int w5e_cmp_bytes(const uint8_t *a, uint64_t al, const uint8_t *b, uint64_t bl) {
-    uint64_t mn = al < bl ? al : bl;
-    int c = mn ? memcmp(a, b, (size_t)mn) : 0;
-    if (c != 0) return c;
-    return al < bl ? -1 : al > bl ? 1 : 0;
+static inline int w5e_find_sorted(W5Many *s, uint32_t col, const uint8_t *lo, uint64_t ll, const uint8_t *hi, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
+    if (w5set_find(s, col, lo, ll, hi, hl, rows, n, err, errlen)) return -1;
+    if (*n > 1) qsort(*rows, (size_t)*n, 8, w5e_cmp_u64);
+    return 0;
 }
-
+/* the lowest and highest literal of a column's type, for find with one open end; 0: find cannot take this type */
+static inline int w5e_ends(uint32_t d, char lo[48], uint64_t *ll, char hi[48], uint64_t *hl) {
+    if (d >= W5E_DEC) {                                                   /* decimals: a value past the int64 range at this scale, cut by find */
+        int places = (int)(d - W5E_DEC); places = places < 0 ? 0 : places > 18 ? 18 : places;
+        snprintf(lo, 48, "-1e%d", 19 - places); snprintf(hi, 48, "1e%d", 19 - places);
+    } else if (d >= 0x40 && d <= 0x43) { strcpy(lo, "-9223372036854775808"); strcpy(hi, "9223372036854775807"); }   /* also datetimes */
+    else if ((d >= 0x50 && d <= 0x53) || d == 0x30) { strcpy(lo, "0"); strcpy(hi, "18446744073709551615"); }
+    else if (d >= 0x61 && d <= 0x63) { strcpy(lo, "-inf"); strcpy(hi, "inf"); }
+    else if (d >= 0x70 && d <= 0x72) { lo[0] = 0; hi[0] = (char)0xF4; hi[1] = (char)0x8F; hi[2] = (char)0xBF; hi[3] = (char)0xBF; *ll = 1; *hl = 4; return 1; }
+    else if (d == W5E_TEXT) { *ll = 0; hi[0] = (char)0xFF; *hl = 1; return 1; }   /* "" is below every text and 0xFF (never in UTF-8) above */
+    else return 0;
+    *ll = strlen(lo); *hl = strlen(hi);
+    return 1;
+}
+/* rows with (want_null = 1) or without a value; a datetime NaT counts as null. Segments whose header says they have no nulls,
+   or only nulls, are answered without decoding */
+static inline int w5e_nulls(W5Many *s, uint32_t col, int want_null, uint64_t **out, uint64_t *on, char *err, size_t errlen) {
+    uint32_t g = s->col_group[col], lc = s->col_local[col];
+    uint64_t *res = NULL, rn = 0, cap = 0;
+    for (uint32_t k = 0; k < s->gn[g]; k++) {
+        W5R *rk = s->gf[g][k];
+        uint64_t first = s->gfirst[g][k], rows = w5r_rows(rk), nulls = rk->c[rk->named[lc]].nulls;
+        if (rn + rows > cap) { cap = (rn + rows) * 2 + 64; res = (uint64_t *)realloc(res, (size_t)cap * 8); if (!res) abort(); }
+        if (nulls == 0 || nulls == rows) {
+            if ((nulls == 0) != want_null) for (uint64_t r = 0; r < rows; r++) res[rn++] = first + r;
+            continue;
+        }
+        W5Val v; memset(&v, 0, sizeof v);
+        if (w5r_values(rk, lc, 0, rows, &v, err, errlen)) { free(res); return -1; }
+        for (uint64_t r = 0; r < rows; r++) {
+            int null = (v.valid && !v.valid[r]);
+            if (!null && v.kind == W5V_DATETIME) { int64_t t; memcpy(&t, v.data + 8 * r, 8); null = t == INT64_MIN; }
+            if (null == want_null) res[rn++] = first + r;
+        }
+        w5v_free(&v);
+    }
+    *out = res; *on = rn;
+    return 0;
+}
+/* one predicate -> sorted rows. Comparisons go through find, so a literal is read once and in the same way as find reads it
+   (dates as ISO 8601 or numbers, decimals at the column's scale, whole-number bounds rounded inwards), level tables rule out chunks,
+   and nulls and NaN match no comparison. NE is "has a value" minus EQ. Label columns take EQ, NE, BETWEEN, PREFIX and the null tests */
 static inline int w5e_eval_pred(W5Many *s, const W5Pred *pr, uint64_t **out_rows, uint64_t *out_n, char *err, size_t errlen) {
     *out_rows = NULL;
     *out_n = 0;
@@ -30344,64 +30482,56 @@ static inline int w5e_eval_pred(W5Many *s, const W5Pred *pr, uint64_t **out_rows
         if (err && errlen) snprintf(err, errlen, "predicate column %u out of range", pr->col);
         return -1;
     }
-    if (pr->op == W5_OP_EQ) {
-        return w5set_find(s, pr->col, pr->val, pr->val_len, pr->val, pr->val_len, out_rows, out_n, err, errlen);
+    uint32_t d = w5set_col_dtype(s, pr->col);
+    switch (pr->op) {
+    case W5_OP_EQ: return w5e_find_sorted(s, pr->col, pr->val, pr->val_len, pr->val, pr->val_len, out_rows, out_n, err, errlen);
+    case W5_OP_BETWEEN: return w5e_find_sorted(s, pr->col, pr->val, pr->val_len, pr->val2, pr->val2_len, out_rows, out_n, err, errlen);
+    case W5_OP_IS_NULL: case W5_OP_IS_NOT_NULL: return w5e_nulls(s, pr->col, pr->op == W5_OP_IS_NULL, out_rows, out_n, err, errlen);
+    case W5_OP_NE: {
+        uint64_t *eq = NULL, ne = 0;
+        if (w5e_find_sorted(s, pr->col, pr->val, pr->val_len, pr->val, pr->val_len, &eq, &ne, err, errlen)) return -1;
+        if (w5e_nulls(s, pr->col, 0, out_rows, out_n, err, errlen)) { free(eq); return -1; }
+        w5e_minus(out_rows, out_n, eq, ne); free(eq);
+        return 0;
     }
-    if (pr->op == W5_OP_BETWEEN) {
-        return w5set_find(s, pr->col, pr->val, pr->val_len, pr->val2, pr->val2_len, out_rows, out_n, err, errlen);
-    }
-    uint64_t *res = NULL, rn = 0, rcap = 0;
-    uint64_t pos = 0, batch = 65536ull;
-    while (pos < s->rows) {
-        uint64_t cnt = s->rows - pos;
-        if (cnt > batch) cnt = batch;
-        W5Val v;
-        memset(&v, 0, sizeof v);
-        if (w5set_values(s, pr->col, pos, cnt, &v, err, errlen) != 0) { free(res); return -1; }
-        for (uint64_t r = 0; r < cnt; r++) {
-            int is_null = (v.valid && !v.valid[r]) ? 1 : 0;
-            int hit = 0;
-            if (pr->op == W5_OP_IS_NULL) hit = is_null;
-            else if (pr->op == W5_OP_IS_NOT_NULL) hit = !is_null;
-            else if (!is_null) {
-                if (pr->op == W5_OP_PREFIX && v.kind == W5V_BYTES) {
-                    uint64_t st = r ? v.ends[r - 1] : 0;
-                    uint64_t ln = v.ends[r] - st;
-                    hit = (ln >= pr->val_len && (!pr->val_len || !memcmp(v.bytes + st, pr->val, (size_t)pr->val_len)));
-                } else {
-                    int cmp = 0;
-                    if (v.kind == W5V_BYTES) {
-                        uint64_t st = r ? v.ends[r - 1] : 0;
-                        cmp = w5e_cmp_bytes(v.bytes + st, v.ends[r] - st, pr->val, pr->val_len);
-                    } else if (v.kind == W5V_NUMBERS || v.kind == W5V_DATETIME || v.kind == W5V_DECIMAL) {
-                        cmp = w5e_cmp_num_str(&v, r, pr->val, pr->val_len);
-                    }
-                    switch (pr->op) {
-                    case W5_OP_NE: hit = (cmp != 0); break;
-                    case W5_OP_LT: hit = (cmp < 0); break;
-                    case W5_OP_LE: hit = (cmp <= 0); break;
-                    case W5_OP_GT: hit = (cmp > 0); break;
-                    case W5_OP_GE: hit = (cmp >= 0); break;
-                    default: break;
-                    }
-                }
-            }
-            if (hit) {
-                if (rn == rcap) {
-                    rcap = rcap ? rcap * 2 : 64;
-                    uint64_t *np = (uint64_t *)realloc(res, (size_t)rcap * sizeof(uint64_t));
-                    if (!np) { w5v_free(&v); free(res); if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
-                    res = np;
-                }
-                res[rn++] = pos + r;
-            }
+    case W5_OP_PREFIX: {
+        if (d == 0xE8 || d == 0xE9) {                                   /* labels: the names that start so */
+            W5Val v; memset(&v, 0, sizeof v);
+            if (w5set_values(s, pr->col, 0, s->rows, &v, err, errlen)) return -1;
+            uint8_t *ok = (uint8_t *)calloc(v.nlevels + 1, 1); uint64_t *res = (uint64_t *)malloc((size_t)(v.rows + 1) * 8), rn = 0;
+            if (!ok || !res) abort();
+            for (uint32_t c = 0; c < v.nlevels; c++) { uint64_t a = c ? v.lends[c - 1] : 0, l = v.lends[c] - a; ok[c] = l >= pr->val_len && (!pr->val_len || !memcmp(v.lbytes + a, pr->val, (size_t)pr->val_len)); }
+            for (uint64_t r = 0; r < v.rows; r++) { uint32_t c; memcpy(&c, v.data + 4 * r, 4); if ((!v.valid || v.valid[r]) && c < v.nlevels && ok[c]) res[rn++] = r; }
+            free(ok); w5v_free(&v);
+            *out_rows = res; *out_n = rn;
+            return 0;
         }
-        w5v_free(&v);
-        pos += cnt;
+        if (d != W5E_TEXT) { if (err && errlen) snprintf(err, errlen, "PREFIX needs a text or label column"); return -1; }
+        uint8_t *hi = (uint8_t *)malloc((size_t)pr->val_len + 1);
+        if (!hi) abort();
+        if (pr->val_len) memcpy(hi, pr->val, (size_t)pr->val_len);
+        hi[pr->val_len] = 0xFF;                                         /* every text that starts with the prefix sorts below prefix + 0xFF */
+        int rc = w5e_find_sorted(s, pr->col, pr->val, pr->val_len, hi, pr->val_len + 1, out_rows, out_n, err, errlen);
+        free(hi);
+        return rc;
     }
-    *out_rows = res;
-    *out_n = rn;
-    return 0;
+    case W5_OP_LT: case W5_OP_LE: case W5_OP_GT: case W5_OP_GE: {
+        char lo[48], hi[48]; uint64_t ll = 0, hl = 0;
+        if (!w5e_ends(d, lo, &ll, hi, &hl)) { if (err && errlen) snprintf(err, errlen, "an order comparison needs a number, date, decimal, character or text column, not %s", w5r_type_name(d)); return -1; }
+        int below = pr->op == W5_OP_LT || pr->op == W5_OP_LE;
+        if (below ? w5e_find_sorted(s, pr->col, (const uint8_t *)lo, ll, pr->val, pr->val_len, out_rows, out_n, err, errlen)
+                  : w5e_find_sorted(s, pr->col, pr->val, pr->val_len, (const uint8_t *)hi, hl, out_rows, out_n, err, errlen)) return -1;
+        if (pr->op == W5_OP_LT || pr->op == W5_OP_GT) {                 /* strict: without the rows equal to the literal */
+            uint64_t *eq = NULL, ne = 0;
+            if (w5e_find_sorted(s, pr->col, pr->val, pr->val_len, pr->val, pr->val_len, &eq, &ne, err, errlen)) { free(*out_rows); *out_rows = NULL; *out_n = 0; return -1; }
+            w5e_minus(out_rows, out_n, eq, ne); free(eq);
+        }
+        return 0;
+    }
+    default:
+        if (err && errlen) snprintf(err, errlen, "unknown predicate operator %u", pr->op);
+        return -1;
+    }
 }
 
 int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
@@ -30549,6 +30679,81 @@ int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const 
     return rc;
 }
 
+/* ---- upsert keys: one form for equal values, whatever the width or scale they were given in */
+static inline void ups_int(uint8_t *kb, int neg, uint64_t v) { kb[0] = neg ? 'm' : 'p'; memcpy(kb + 1, &v, 8); }   /* i and u of the same value agree */
+static inline void ups_dec(uint8_t *kb, int64_t v, int places) {
+    while (places > 0 && v % 10 == 0) { v /= 10; places--; }                   /* 1.50 and 1.5 agree */
+    kb[0] = 'd'; kb[1] = (uint8_t)(v ? places : 0); memcpy(kb + 2, &v, 8);
+}
+static inline int ups_float(uint8_t *kb, double d) {
+    if (d != d) return 0;                                                       /* NaN equals nothing */
+    if (d == 0) d = 0;                                                          /* -0 is 0 */
+    kb[0] = 'f'; memcpy(kb + 1, &d, 8); return 1;
+}
+/* nanoseconds of the fixed units W .. ns (2 .. 9); years and months are 0 */
+static inline uint64_t ups_unit_ns(int u) { static const uint64_t f[10] = {0, 0, 604800000000000ull, 86400000000000ull, 3600000000000ull, 60000000000ull, 1000000000ull, 1000000ull, 1000ull, 1ull}; return u >= 0 && u <= 9 ? f[u] : 0; }
+/* a datetime of unit `from` in unit `to`: 0 when it has no exact value there */
+static inline int ups_time(int64_t v, int from, int to, int64_t *out) {
+    if (from == to) { *out = v; return 1; }
+    if (from == 0 && to == 1) { if (v > INT64_MAX / 12 || v < INT64_MIN / 12) return 0; *out = v * 12; return 1; }
+    if (from == 1 && to == 0) { if (v % 12) return 0; *out = v / 12; return 1; }
+    uint64_t a = ups_unit_ns(from), b = ups_unit_ns(to);
+    if (!a || !b) return 0;                                                     /* a calendar unit against a fixed one */
+    if (a >= b) { int64_t f = (int64_t)(a / b); if (v > INT64_MAX / f || v < -(INT64_MAX / f)) return 0; *out = v * f; return 1; }
+    int64_t f = (int64_t)(b / a); if (v % f) return 0; *out = v / f; return 1;
+}
+/* the key of stored row r: 1 with the key in *p, *n; 0 for a null */
+static inline int ups_key_val(const W5Val *v, uint64_t r, uint8_t kb[24], const uint8_t **p, uint64_t *n) {
+    if (v->valid && !v->valid[r]) return 0;
+    *p = kb; *n = 9;
+    switch (v->kind) {
+    case W5V_BYTES: { uint64_t a = r ? v->ends[r - 1] : 0; *p = v->bytes + a; *n = v->ends[r] - a; return 1; }
+    case W5V_LABELS: {
+        uint32_t c; memcpy(&c, v->data + 4 * r, 4);
+        if (c >= v->nlevels) return 0;
+        uint64_t a = c ? v->lends[c - 1] : 0; *p = v->lbytes + a; *n = v->lends[c] - a; return 1;
+    }
+    case W5V_CHAR: { uint32_t c; memcpy(&c, v->data + 4 * r, 4); kb[0] = 'c'; memcpy(kb + 1, &c, 4); *n = 5; return 1; }
+    case W5V_DATETIME: { int64_t t; memcpy(&t, v->data + 8 * r, 8); if (t == INT64_MIN) return 0; kb[0] = 't'; memcpy(kb + 1, &t, 8); return 1; }
+    case W5V_DECIMAL: { int64_t d; memcpy(&d, v->data + 8 * r, 8); ups_dec(kb, d, v->places); *n = 10; return 1; }
+    case W5V_NUMBERS: {
+        const uint8_t *q = v->data + (uint64_t)v->w * r;
+        if (v->k == 'f') { double d; if (v->w == 2) { uint16_t h; memcpy(&h, q, 2); d = hdi5_f16(h); } else if (v->w == 4) { float f; memcpy(&f, q, 4); d = f; } else memcpy(&d, q, 8); return ups_float(kb, d); }
+        if (v->k == 'i') { int64_t x = 0; if (v->w == 1) x = (int8_t)q[0]; else if (v->w == 2) { int16_t t; memcpy(&t, q, 2); x = t; } else if (v->w == 4) { int32_t t; memcpy(&t, q, 4); x = t; } else memcpy(&x, q, 8); ups_int(kb, x < 0, (uint64_t)x); return 1; }
+        uint64_t x = 0; memcpy(&x, q, (size_t)(v->w < 8 ? v->w : 8)); ups_int(kb, 0, x); return 1;
+    }
+    default: return 0;
+    }
+}
+/* the key of new row r, in the form of the stored column `like` (its unit and scale): 1 key, 0 null or no such stored value, -1 not a key type */
+static inline int ups_key_in(const W5In *c, uint64_t r, const W5Val *like, uint8_t kb[24], const uint8_t **p, uint64_t *n) {
+    if (c->valid && !c->valid[r]) return 0;
+    *p = kb; *n = 9;
+    switch (c->kind) {
+    case W5I_TEXT: case W5I_URL: case W5I_EMAIL: case W5I_PHONE: { uint64_t a = r ? c->ends[r - 1] : 0; *p = c->bytes + a; *n = c->ends[r] - a; return 1; }
+    case W5I_LABELS: {
+        uint32_t k = c->codes[r];
+        if (k >= c->nlevels) return 0;
+        uint64_t a = k ? c->lends[k - 1] : 0; *p = c->lbytes + a; *n = c->lends[k] - a; return 1;
+    }
+    case W5I_CHAR: kb[0] = 'c'; memcpy(kb + 1, &c->codes[r], 4); *n = 5; return 1;
+    case W5I_DATETIME: {
+        int64_t t = ((const int64_t *)c->values)[r], u;
+        if (t == INT64_MIN) return 0;
+        if (!ups_time(t, c->unit, like->kind == W5V_DATETIME ? like->unit : c->unit, &u)) return 0;
+        kb[0] = 't'; memcpy(kb + 1, &u, 8); return 1;
+    }
+    case W5I_DECIMAL: ups_dec(kb, ((const int64_t *)c->values)[r], c->places); *n = 10; return 1;
+    case W5I_NUMBERS: {
+        const uint8_t *q = (const uint8_t *)c->values + (uint64_t)c->nw * r;
+        if (c->nk == 'f') { double d; if (c->nw == 2) { uint16_t h; memcpy(&h, q, 2); d = hdi5_f16(h); } else if (c->nw == 4) { float f; memcpy(&f, q, 4); d = f; } else memcpy(&d, q, 8); return ups_float(kb, d); }
+        if (c->nk == 'i') { int64_t x = 0; if (c->nw == 1) x = (int8_t)q[0]; else if (c->nw == 2) { int16_t t; memcpy(&t, q, 2); x = t; } else if (c->nw == 4) { int32_t t; memcpy(&t, q, 4); x = t; } else memcpy(&x, q, 8); ups_int(kb, x < 0, (uint64_t)x); return 1; }
+        uint64_t x = 0; memcpy(&x, q, (size_t)(c->nw < 8 ? c->nw : 8)); ups_int(kb, 0, x); return 1;
+    }
+    default: return -1;
+    }
+}
+
 int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen) {
     if (!path || !key_col || !in || ncols == 0) {
         if (err && errlen) snprintf(err, errlen, "invalid argument");
@@ -30578,20 +30783,25 @@ int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t nc
         free(drop_old); w5set_close(s); return -1;
     }
     const W5In *ink = &in[kidx];
-    for (uint64_t ir = 0; ir < in_rows; ir++) {
-        for (uint64_t r = 0; r < old_rows; r++) {
-            if (drop_old[r]) continue;
-            int eq = 0;
-            if (old_keys.kind == W5V_BYTES && (ink->kind == W5I_TEXT || ink->kind == W5I_URL || ink->kind == W5I_EMAIL || ink->kind == W5I_PHONE)) {
-                uint64_t os = r ? old_keys.ends[r - 1] : 0, ol = old_keys.ends[r] - os;
-                uint64_t is = ir ? ink->ends[ir - 1] : 0, il = ink->ends[ir] - is;
-                eq = (ol == il && (!ol || !memcmp(old_keys.bytes + os, ink->bytes + is, (size_t)ol)));
-            } else if (old_keys.kind == W5V_NUMBERS && ink->kind == W5I_NUMBERS && old_keys.w == ink->nw) {
-                eq = !memcmp(old_keys.data + r * (uint64_t)old_keys.w, (const uint8_t *)ink->values + ir * (uint64_t)ink->nw, (size_t)old_keys.w);
-            }
-            if (eq) { drop_old[r] = 1; break; }
-        }
+    /* every old row whose key is one of the new keys goes; a null key matches nothing */
+    W5Map keys; w5map_init(&keys);
+    int bad_key = 0;
+    for (uint64_t ir = 0; ir < in_rows && !bad_key; ir++) {
+        uint8_t kb[24]; const uint8_t *kp; uint64_t kl;
+        int got = ups_key_in(ink, ir, &old_keys, kb, &kp, &kl);
+        if (got < 0) bad_key = 1;
+        else if (got) (void)w5map_put(&keys, kp, kl, NULL);
     }
+    if (bad_key) {
+        w5map_free(&keys); w5v_free(&old_keys); free(drop_old); w5set_close(s);
+        if (err && errlen) snprintf(err, errlen, "key column '%s': this type cannot be a key", key_col);
+        return -1;
+    }
+    for (uint64_t r = 0; r < old_rows && keys.n; r++) {
+        uint8_t kb[24]; const uint8_t *kp; uint64_t kl;
+        if (ups_key_val(&old_keys, r, kb, &kp, &kl) == 1 && w5map_get(&keys, kp, kl) >= 0) drop_old[r] = 1;
+    }
+    w5map_free(&keys);
     w5v_free(&old_keys);
     uint64_t *keep = (uint64_t *)malloc((size_t)(old_rows + 1) * sizeof(uint64_t));
     uint64_t kn = 0;
