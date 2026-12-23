@@ -8,9 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static int g_pass = 0, g_fail = 0;
 static char g_dir[256];
@@ -611,7 +608,7 @@ static void test_timetree(void) {
     char p[512]; tpath(p, sizeof p, "timetree.vcol");
     W5Write w; w5_write_defaults(&w);
     CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "tt write: %s", e);
-    struct stat st; stat(p, &st);
+    V9Stat st; v9_stat(p, &st);
     CHECKF(st.st_size < 120000, "timetree should compress 800KB repeated timestamps far down: %lld bytes", (long long)st.st_size);
 
     W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
@@ -753,14 +750,14 @@ static void test_fec_repair(void) {
     w5r_close(r);
 
     /* Corrupt header byte 0..7 and a payload byte in the middle */
-    struct stat sb; stat(p, &sb);
-    int fd = open(p, O_RDWR);
+    V9Stat sb; v9_stat(p, &sb);
+    int fd = v9_open(p, O_RDWR | O_BINARY);
     CHECK(fd >= 0, "open rw");
     uint8_t junk[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
-    CHECK(pwrite(fd, junk, 8, 0) == 8, "corrupt header");
+    CHECK(v9_pwrite(fd, junk, 8, 0) == 8, "corrupt header");
     uint64_t mid = (uint64_t)sb.st_size / 3;
-    CHECK(pwrite(fd, junk, 4, (off_t)mid) == 4, "corrupt mid");
-    close(fd);
+    CHECK(v9_pwrite(fd, junk, 4, mid) == 4, "corrupt mid");
+    v9_close_fd(fd);
 
     r = w5r_open(p, 0, 0, 2, e, sizeof e);
     CHECK(r == NULL, "corrupted file should be refused");
@@ -794,7 +791,7 @@ static void test_append_columns(void) {
     W5Write w; w5_write_defaults(&w);
     CHECKF(w5_write(p, base_cols, 2, &w, e, sizeof e) == 0, "cg write: %s", e);
 
-    struct stat st0; stat(p, &st0);
+    V9Stat st0; v9_stat(p, &st0);
     uint64_t orig_size = (uint64_t)st0.st_size;
     uint8_t *orig = (uint8_t *)malloc(orig_size);
     FILE *fp = fopen(p, "rb"); CHECK(fp && fread(orig, 1, orig_size, fp) == orig_size, "snap orig"); if (fp) fclose(fp);
@@ -890,9 +887,9 @@ static void test_unstructured_docs(void) {
             /* Compare parsed key fields by checking exact JSON text (numbers may format 1.5 vs 1.50) */
             CHECK(gl > 20 && memchr(v.bytes + ga, '{', gl) != NULL, "tableref json valid");
             char tag[32]; snprintf(tag, sizeof tag, "\"id\":%d,", i);
-            CHECK(el > 0 && memmem(v.bytes + ga, gl, tag, strlen(tag)) != NULL, "tableref id preserved");
+            CHECK(el > 0 && v9_memmem(v.bytes + ga, gl, tag, strlen(tag)) != NULL, "tableref id preserved");
             char sku[32]; snprintf(sku, sizeof sku, "\"sku\":\"SKU-%02d\"", i % 12);
-            CHECK(memmem(v.bytes + ga, gl, sku, strlen(sku)) != NULL, "tableref lifted sku preserved");
+            CHECK(v9_memmem(v.bytes + ga, gl, sku, strlen(sku)) != NULL, "tableref lifted sku preserved");
         }
         w5v_free(&v);
 
@@ -1045,7 +1042,7 @@ static void test_header_magic(void) {
     w5r_close(r);
 
     /* Leading footer at hlen must match trailing footer at total - 72 */
-    struct stat sb; stat(p, &sb);
+    V9Stat sb; v9_stat(p, &sb);
     uint64_t v_hlen = 0;
     fp = fopen(p, "rb");
     CHECK(fp && fseek(fp, VCOL_OFF_HLEN, SEEK_SET) == 0 && fread(&v_hlen, 8, 1, fp) == 1, "read hlen");
@@ -1065,25 +1062,29 @@ static void test_header_magic(void) {
     w5r_close(r);
 
     /* Corrupting any byte of the 34-byte magic must be rejected */
-    int fd = open(p, O_RDWR);
+    int fd = v9_open(p, O_RDWR | O_BINARY);
     CHECK(fd >= 0, "open rw");
     uint8_t bad = 'X';
-    CHECK(pwrite(fd, &bad, 1, 0) == 1, "corrupt byte 0");
-    close(fd);
+    CHECK(v9_pwrite(fd, &bad, 1, 0) == 1, "corrupt byte 0");
+    v9_close_fd(fd);
     CHECK(w5r_open(p, 0, 0, 2, e, sizeof e) == NULL, "corrupted magic must be refused");
 
     /* Corrupting leading footer on a fresh file must be rejected */
     char p2[512]; tpath(p2, sizeof p2, "magic_lft.vcol");
     CHECKF(w5_write(p2, &col, 1, &w, e, sizeof e) == 0, "magic_lft write: %s", e);
-    fd = open(p2, O_RDWR);
-    CHECK(fd >= 0 && pwrite(fd, &bad, 1, (off_t)v_hlen) == 1, "corrupt leading footer");
-    if (fd >= 0) close(fd);
+    fd = v9_open(p2, O_RDWR | O_BINARY);
+    CHECK(fd >= 0 && v9_pwrite(fd, &bad, 1, v_hlen) == 1, "corrupt leading footer");
+    if (fd >= 0) v9_close_fd(fd);
     CHECK(w5r_open(p2, 0, 0, 2, e, sizeof e) == NULL, "corrupted leading footer must be refused");
 }
 
 static void rm_rf_dir(const char *d) {
     char cmd[512];
+#ifdef _WIN32
+    snprintf(cmd, sizeof cmd, "rd /s /q \"%s\"", d);
+#else
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
+#endif
     int rc = system(cmd);
     (void)rc;
 }
@@ -1091,11 +1092,11 @@ static void rm_rf_dir(const char *d) {
 int main(void) {
     const char *base = getenv("TMPDIR");
     if (!base || !*base || !strcmp(base, "/tmp")) base = ".dmp/build/test_tmp";
-    mkdir(".dmp", 0755);
-    mkdir(".dmp/build", 0755);
-    mkdir(base, 0755);
-    snprintf(g_dir, sizeof g_dir, "%s/vcol_test_%d", base, (int)getpid());
-    if (mkdir(g_dir, 0700) != 0) { perror(g_dir); return 1; }
+    v9_mkdir(".dmp");
+    v9_mkdir(".dmp/build");
+    v9_mkdir(base);
+    snprintf(g_dir, sizeof g_dir, "%s/vcol_test_%d", base, v9_getpid());
+    if (v9_mkdir(g_dir) != 0) { perror(g_dir); return 1; }
 
     run_test("types_roundtrip", test_types_roundtrip);
     run_test("text_vocab_and_cluster", test_text_vocab_and_cluster);
