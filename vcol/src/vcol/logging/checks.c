@@ -26,7 +26,7 @@ void vcol_checks_report(WJBuf *o) {
 __attribute__((destructor)) static void vlog_checks_end(void) {
     WJBuf b = {NULL, 0, 0};
     const char *to = vlog_env("VCOL_CHECKS");
-    FILE *f = to ? fopen(to, "wb") : NULL;
+    FILE *f = to ? v9_fopen(to, "wb") : NULL;
     if (f) { vcol_checks_report(&b); fwrite(b.p, 1, (size_t)b.n, f); fclose(f); }
 #ifdef VCOL_LOG_LOCKS
     if (vcol_locks_mistakes()) fprintf(stderr, "vcol: %llu pairs of locks were taken in both orders\n", (unsigned long long)vcol_locks_mistakes());

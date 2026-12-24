@@ -4639,13 +4639,13 @@ typedef struct {
 static int cv_open(CvIn *s, const char *path, char *err, size_t errlen) {
     memset(s, 0, sizeof *s);
     uint8_t h[4] = {0};
-    FILE *f = fopen(path, "rb");
+    FILE *f = v9_fopen(path, "rb");
     if (!f) return VU_SYS(path);
     size_t n = fread(h, 1, 4, f);
     s->own = (uint8_t *)edit_xmalloc(CV_BUF); s->p = s->own; s->max = 64ull << 20;
     if (n == 4 && box_g32(h) == ZSTD_MAGICNUMBER) { rewind(f); s->zf = f; s->zs = ZSTD_createDStream(); s->zin = (uint8_t *)edit_xmalloc(CV_BUF); if (!s->zs) abort(); ZSTD_initDStream(s->zs); return VU_OK; }
     fclose(f);
-    if (!(s->gz = gzopen(path, "rb"))) return VU_SYS(path);          /* reads what is not gzip as it is */
+    if (!(s->gz = gzopen(path, "rbe"))) return VU_SYS(path);          /* reads what is not gzip as it is */
     return VU_OK;
 }
 static void cv_mem(CvIn *s, const void *p, uint64_t n) { memset(s, 0, sizeof *s); s->p = (const uint8_t *)p; s->n = n; s->end = 1; }
@@ -5229,7 +5229,7 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     if (!rc) rc = vdb_begin(d, 0, err, errlen);                      /* one state of all tables, while others go on */
     if (!rc && !o->database && !many && d->was->ndb > 1) rc = vu_fail(err, errlen, VU_E_ARG, "the file has %u databases, and such a dump holds one: name it", d->was->ndb);
     if (!rc && mongo) { if (!(rc = vu_mkdirs(tmp, err, errlen))) vn_add(&made, tmp); }
-    else if (!rc && !(c.f = fopen(tmp, "wb"))) rc = VU_SYS(tmp);
+    else if (!rc && !(c.f = v9_fopen(tmp, "wb"))) rc = VU_SYS(tmp);
     if (!rc) {
         const VSnap *was = vt_snap;
         uint32_t found = 0;

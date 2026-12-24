@@ -212,7 +212,7 @@ static const char *c_n(uint64_t n, const char *what) {
 static int c_slurp(const char *path, uint64_t most, WJBuf *out) {
     char t[65536];
     size_t r;
-    FILE *f = strcmp(path, "-") ? fopen(c_path(path), "rb") : stdin;
+    FILE *f = strcmp(path, "-") ? v9_fopen(c_path(path), "rb") : stdin;
     if (!f) return c_say(vu_classify(errno, NULL), "%s: %s", path, strerror(errno));
     while ((r = fread(t, 1, sizeof t, f)) > 0) { if (out->n + r > most) { if (f != stdin) fclose(f); return c_say(VU_E_LIMIT, "%s: more than %llu bytes", path, (unsigned long long)most); } wjb_put(out, t, r); }
     int bad = ferror(f), e = errno;

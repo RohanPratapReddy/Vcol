@@ -297,7 +297,7 @@ static int sh_command(CShell *h, const char *line) {
         if (c_file && fclose(c_file)) rc = c_say(VU_E_IO, "the output could not be written");
         c_file = NULL;
         if (*arg && vu_is_vcol(c_path(arg)) == 1) rc = c_say(VU_E_ARG, "%s is a .vcol file: choose another name", arg);
-        else if (*arg && !(c_file = fopen(c_path(arg), "wb"))) rc = c_say(vu_classify(errno, NULL), "%s: %s", arg, strerror(errno));
+        else if (*arg && !(c_file = v9_fopen(c_path(arg), "wb"))) rc = c_say(vu_classify(errno, NULL), "%s: %s", arg, strerror(errno));
     }
     else if (!strcmp(w, "l") || !strcmp(w, "d") || !strcmp(w, "use")) {
         WJBuf b = {NULL, 0, 0};

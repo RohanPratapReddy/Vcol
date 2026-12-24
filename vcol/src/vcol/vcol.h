@@ -278,6 +278,7 @@ static inline int v9_open(const char *path, int flags, ...) {
 #define V9_EXCL_BUSY(e) ((e) == EEXIST || (e) == EACCES)
 static inline int v9_getpid(void) { return (int)_getpid(); }
 static inline int v9_dup(int fd) { return _dup(fd); }
+#define v9_fopen fopen
 static inline int v9_close_fd(int fd) { return _close(fd); }
 static inline int64_t v9_read(int fd, void *buf, size_t n) {
     return (int64_t)_read(fd, buf, (unsigned)(n > 0x40000000u ? 0x40000000u : n));
@@ -534,6 +535,7 @@ static inline int64_t v9_write(int fd, const void *buf, size_t n) { return (int6
 static inline int v9_ftruncate(int fd, uint64_t sz) { return ftruncate(fd, (off_t)sz); }
 static inline int v9_unlink(const char *path) { return unlink(path); }
 static inline FILE *v9_fdopen(int fd, const char *mode) { return fdopen(fd, mode); }
+static inline FILE *v9_fopen(const char *path, const char *mode) { char m[8]; snprintf(m, sizeof m, "%.6se", mode); return fopen(path, m); }      /* a program that another thread starts does not get it */
 static inline char *v9_strdup(const char *s) { return strdup(s); }
 static inline int v9_strcasecmp(const char *a, const char *b) { return strcasecmp(a, b); }
 static inline int v9_rename_replace(const char *from, const char *to) { return rename(from, to); }
@@ -543,7 +545,7 @@ static inline int v9_flock_sh_nb(int fd) { return flock(fd, LOCK_SH | LOCK_NB); 
 static inline int v9_funlock(int fd) { return flock(fd, LOCK_UN); }
 static inline int v9_fsync(int fd) { return fsync(fd); }
 static inline void v9_fsync_dir(const char *dir) {
-    int fd = open(dir, O_RDONLY);
+    int fd = open(dir, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) { fsync(fd); close(fd); }
 }
 static inline int v9_mkdir(const char *dir) { return mkdir(dir, 0777); }
@@ -607,7 +609,7 @@ static inline void v9_munmap(void *p, size_t len) { munmap(p, len); }
 static inline void v9_willneed(void *p, size_t len) { madvise(p, len, MADV_WILLNEED); }
 static inline uint64_t v9_avail_mem(void) {
 #if defined(__linux__)
-    FILE *fp = fopen("/proc/meminfo", "r");
+    FILE *fp = fopen("/proc/meminfo", "re");
     if (fp) {
         char line[128];
         while (fgets(line, sizeof line, fp)) {

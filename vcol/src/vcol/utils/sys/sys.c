@@ -533,7 +533,11 @@ static int sys_ready(int fd, short what, uint32_t ms) {               /* 1, 0: n
 int sys_accept(SysChan *l, uint32_t ms, SysChan **out) {
     int r = sys_ready(l->fd, POLLIN, ms);
     if (r <= 0) return r ? SYS_FAILED : SYS_AGAIN;
+#ifdef __linux__
+    int fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+#else
     int fd = accept(l->fd, NULL, NULL);
+#endif
     if (fd < 0) return errno == EINTR || errno == ECONNABORTED || errno == EAGAIN ? SYS_AGAIN : SYS_FAILED;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (!sys_same_user(fd)) { close(fd); return SYS_AGAIN; }

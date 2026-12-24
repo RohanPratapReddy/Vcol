@@ -158,7 +158,7 @@ static const char *c_kind(const char *p) {
     if (vdb_is(p) == 1) return "database";
     if (w5box_is(p) == 1) return "table in several segments";
     if ((v = vu_is_vcol(p)) == 1) return "table";
-    FILE *f = fopen(p, "rb");
+    FILE *f = v9_fopen(p, "rb");
     if (f) { size_t n = fread(m, 1, 8, f); fclose(f); if (n == 8 && !memcmp(m, "VCOLSEAL", 8)) return "encrypted"; }
     return NULL;
 }

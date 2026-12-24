@@ -338,7 +338,12 @@ int vcol_log_to_syslog(int level, char *err, size_t errlen) {
 typedef struct { int fd, tcp, connecting; struct sockaddr_storage to; socklen_t tolen; uint32_t n; char buf[VLOG_BUF], line[VCOL_LINE_MOST]; } VlogSocket;
 static void vlog_socket_shut(VlogSocket *c) { if (c->fd >= 0) close(c->fd); c->fd = -1; c->connecting = 0; c->n = 0; }      /* what waited may be half a line: it goes with the connection */
 static int vlog_socket_connect(VlogSocket *c) {
-    if ((c->fd = socket(c->to.ss_family, c->tcp ? SOCK_STREAM : SOCK_DGRAM, 0)) < 0) return -1;
+#ifdef SOCK_CLOEXEC
+    const int kind = SOCK_CLOEXEC;                                     /* at once: another thread may start a program just now */
+#else
+    const int kind = 0;
+#endif
+    if ((c->fd = socket(c->to.ss_family, (c->tcp ? SOCK_STREAM : SOCK_DGRAM) | kind, 0)) < 0) return -1;
     int fl = fcntl(c->fd, F_GETFL, 0);
     fcntl(c->fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE

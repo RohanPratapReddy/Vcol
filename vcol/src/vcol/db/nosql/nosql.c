@@ -739,7 +739,7 @@ static int ns_export(CvOut *c, const char *database, const char *dir, VNames *ma
             else { vu_s(&meta, "{\"options\":{},\"indexes\":[{\"v\":{\"$numberInt\":\"2\"},\"key\":{\"_id\":{\"$numberInt\":\"1\"}},\"name\":\"_id_\"}],\"collectionName\":"); vu_q(&meta, t->name); vu_s(&meta, ",\"type\":\"collection\"}"); }
             wj_free(&d); free(note.p);
             vn_add(made, m); rc = cv_write_file(m, meta.p, meta.n, err, errlen);
-            if (!rc) { vn_add(made, p); if (!(s.f = fopen(p, "wb"))) rc = VU_SYS(p); }
+            if (!rc) { vn_add(made, p); if (!(s.f = v9_fopen(p, "wb"))) rc = VU_SYS(p); }
             free(meta.p); free(f); free(a); free(p); free(m);
         }
         if (!rc) rc = cv_rows(c, t, mongo ? mg_out_rows : rd_out_rows, &s);

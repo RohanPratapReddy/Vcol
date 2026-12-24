@@ -458,7 +458,7 @@ int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
         V9Stat st;
         if (path_stat(s->path, &st) == 0) {
             out->file_bytes = (uint64_t)st.st_size;
-            int fd = vt_is(s->path) ? -1 : v9_open(s->path, O_RDONLY | O_BINARY);
+            int fd = vt_is(s->path) ? -1 : v9_open(s->path, O_RDONLY | O_CLOEXEC | O_BINARY);
             if (fd >= 0) {
                 uint64_t lend = w5_fec_logical_end_fd(fd, out->file_bytes);
                 v9_close_fd(fd);

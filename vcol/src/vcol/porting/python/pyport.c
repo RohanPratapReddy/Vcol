@@ -1464,7 +1464,7 @@ static PyObject *table_dump_impl(PyVcolTable *self, PyObject *args, PyObject *kw
         Py_DECREF(seq);
     }
 
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = v9_fopen(path, "wb");
     if (!fp) {
         if (cnames) { for (uint32_t i = 0; i < nc; i++) free(cnames[i]); free(cnames); }
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
@@ -1734,7 +1734,7 @@ static int dump_vcol_to_file(const char *src, const char *dst, PyObject *cols_ob
     Py_BEGIN_ALLOW_THREADS
     W5Many *s = w5set_open(src, 2, err, errlen);
     if (s) {
-        FILE *fp = fopen(dst, "wb");
+        FILE *fp = v9_fopen(dst, "wb");
         if (!fp) snprintf(err, errlen, "cannot open '%s' for writing", dst);
         else {
             rc = w5_dump(s, (const char *const *)cnames, nc, NULL, 0, (int64_t)limit, jsonl, row_id, escape, fp, err, errlen);
@@ -1902,7 +1902,7 @@ static PyObject *py_from_tsv(PyObject *Py_UNUSED(self), PyObject *args, PyObject
     PyWriteOpts wo;
     if (parse_write_opts(opts_obj, &wo)) return NULL;
 
-    FILE *fp = fopen(src, "rb");
+    FILE *fp = v9_fopen(src, "rb");
     if (!fp) { free_write_opts(&wo); PyErr_SetFromErrnoWithFilename(PyExc_OSError, src); return NULL; }
 
     size_t hlen = 0;
@@ -2007,7 +2007,7 @@ static PyObject *py_to_tsv(PyObject *Py_UNUSED(self), PyObject *args, PyObject *
     uint64_t total = w5set_rows(s);
     uint64_t nrows = (limit >= 0 && (uint64_t)limit < total) ? (uint64_t)limit : total;
 
-    FILE *fp = fopen(dst, "wb");
+    FILE *fp = v9_fopen(dst, "wb");
     if (!fp) { free(cids); w5set_close(s); PyErr_SetFromErrnoWithFilename(PyExc_OSError, dst); return NULL; }
     int rc = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -2139,7 +2139,7 @@ static PyObject *py_to_json(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
     uint64_t total = w5set_rows(s);
     uint64_t nrows = (limit >= 0 && (uint64_t)limit < total) ? (uint64_t)limit : total;
 
-    FILE *fp = fopen(dst, "wb");
+    FILE *fp = v9_fopen(dst, "wb");
     if (!fp) { free(cids); w5set_close(s); PyErr_SetFromErrnoWithFilename(PyExc_OSError, dst); return NULL; }
     int rc = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -2311,7 +2311,7 @@ static PyObject *py_to_flatbuffer(PyObject *Py_UNUSED(self), PyObject *args, PyO
             memcpy(fb.p + dir_slot, &dir_off, 4);
             memcpy(fb.p + dir_off, col_offs, (size_t)nc * 4);
             free(col_offs);
-            FILE *fp = fopen(dst, "wb");
+            FILE *fp = v9_fopen(dst, "wb");
             if (!fp) { snprintf(err, sizeof err, "cannot open '%s'", dst); rc = -1; }
             else {
                 if (fwrite(fb.p, 1, fb.n, fp) != fb.n) { snprintf(err, sizeof err, "write error"); rc = -1; }
@@ -2335,7 +2335,7 @@ static PyObject *py_from_flatbuffer(PyObject *Py_UNUSED(self), PyObject *args, P
     PyWriteOpts wo;
     if (parse_write_opts(opts_obj, &wo)) return NULL;
 
-    FILE *fp = fopen(src, "rb");
+    FILE *fp = v9_fopen(src, "rb");
     if (!fp) { free_write_opts(&wo); PyErr_SetFromErrnoWithFilename(PyExc_OSError, src); return NULL; }
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
@@ -2558,7 +2558,7 @@ static PyObject *py_to_xlsx(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
             zip_add_entry(&z, &es[4], "xl/worksheets/sheet1.xml", sh.p, sh.n);
             zip_finish(&z, es, 5);
             free(sh.p);
-            FILE *fp = fopen(dst, "wb");
+            FILE *fp = v9_fopen(dst, "wb");
             if (!fp) { snprintf(err, sizeof err, "cannot open '%s'", dst); rc = -1; }
             else {
                 if (fwrite(z.p, 1, z.n, fp) != z.n) { snprintf(err, sizeof err, "write error"); rc = -1; }
@@ -2637,7 +2637,7 @@ static PyObject *py_from_xlsx(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     PyWriteOpts wo;
     if (parse_write_opts(opts_obj, &wo)) return NULL;
 
-    FILE *fp = fopen(src, "rb");
+    FILE *fp = v9_fopen(src, "rb");
     if (!fp) { free_write_opts(&wo); PyErr_SetFromErrnoWithFilename(PyExc_OSError, src); return NULL; }
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
     uint8_t *zbuf = (sz > 0) ? (uint8_t *)malloc((size_t)sz) : NULL;
@@ -2927,7 +2927,7 @@ static PyObject *call_to_fmt(const char *fmt, const char *src, const char *dst) 
 }
 
 static int sniff_vcol_file(const char *path) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = v9_fopen(path, "rb");
     if (!fp) return 0;
     uint8_t buf[VCOL_HDR_PREFIX_LEN];
     size_t got = fread(buf, 1, sizeof buf, fp);
@@ -3748,7 +3748,7 @@ static PyObject *py_dump(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
         uint64_t *rows = NULL, m = 0;
         rc = nwhere ? apply_where(s, where, nwhere, &rows, &m, err, sizeof err) : 0;
         if (!rc) {
-            FILE *fp = fopen(out_path, "wb");
+            FILE *fp = v9_fopen(out_path, "wb");
             if (!fp) { snprintf(err, sizeof err, "cannot open '%s' for writing", out_path); rc = -1; }
             else {
                 rc = w5_dump(s, (const char *const *)cnames, nc, nwhere ? rows : NULL, m,

@@ -1,6 +1,7 @@
-/* sys.c: logging, audit trail, crash reports, the channel between processes, replication. sys [name of a part ...]. Not for Windows: it needs fork */
+/* sys.c: logging, audit trail, crash reports, the channel between processes, replication. sys [name of a part, or handles:log ...]. Not for Windows: it needs fork */
 #include "../vcol/vcol.h"
 #include "../vcol/db/db.h"
+#include "../vcol/db/nosql/nosql.h"
 #include "../vcol/logging/logging.h"
 #include "../vcol/logging/audit/audit.h"
 #include "../vcol/logging/crash/crash.h"
@@ -9,6 +10,9 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/wait.h>
@@ -173,6 +177,8 @@ static void *accepts(void *x) {
 static int run(Vdb *d, const char *t) { VdbResult *r = NULL; int rc = vdb_exec(d, VDB_POSTGRES, t, NULL, 0, NULL, &r, e, sizeof e); vdb_result_free(r); return rc; }
 static int64_t count(const char *p) { Vdb *d = NULL; if (vdb_open(p, &(VdbOpt){.read_only = 1}, &d, e, sizeof e)) return -1; int64_t n = vdb_rows(d, "t", e, sizeof e); char x[200]; vdb_close(d, x, sizeof x); return n; }
 static int same(const char *a, const char *b) { size_t n, m; char *x = slurp(a, &n), *y = slurp(b, &m); int r = x && y && n == m && !memcmp(x, y, n); free(x); free(y); return r; }
+typedef struct { volatile int *flag; int ms; } Late;
+static void *late(void *x) { Late *l = x; usleep((useconds_t)l->ms * 1000); __atomic_store_n(l->flag, 1, __ATOMIC_RELAXED); return NULL; }
 static void part_channel(void) {
     SysChan *l, *a, *b, *no; char x[100000], y[100000]; for (size_t k = 0; k < sizeof x; k++) x[k] = (char)(k * 31);
     CHECK(!sys_listen(at("chan"), &l), "listen: %s", strerror(errno)); CHECK(sys_listen(at("chan"), &no) == -1 && errno == EADDRINUSE, "a second listener"); CHECK(sys_accept(l, 10, &a) == SYS_AGAIN, "accept without anybody");
@@ -215,13 +221,111 @@ static void replicate(int wal) {
 static void part_replication_wal(void) { replicate(1); }
 static void part_replication_file(void) { replicate(0); }
 
+/* ---------------- files and sockets are given back: after the work, and when they run out in the middle of it. Errors are expected then, an open handle is not */
+static int handles(int print) {                                      /* how many are open; every one that the library has open must not go to programs that are started */
+    DIR *x = opendir("/dev/fd"); struct dirent *f; int n = 0; if (!x) return -1;
+    while ((f = readdir(x))) { char *end; long k = strtol(f->d_name, &end, 10); if (*end || end == f->d_name || k == dirfd(x)) continue; n++;
+        if (print) { char p[100], to[500]; snprintf(p, sizeof p, "/proc/self/fd/%ld", k); ssize_t m = readlink(p, to, sizeof to - 1); printf("      %ld %.*s\n", k, (int)(m < 0 ? 0 : m), to); } }
+    closedir(x); return n;
+}
+static int lost_mark(int from) { for (int k = from; k < 200; k++) { int f = fcntl(k, F_GETFD); if (f >= 0 && !(f & FD_CLOEXEC)) return k; } return -1; }
+static int first_own; static void marked(const char *where) { int k = lost_mark(first_own); CHECK(k < 0, "%s: handle %d goes to programs that are started", where, k); }
+static const VdbOpt quick = {.create = 1, .idle_ms = UINT32_MAX, .wait_ms = 50};
+static void h_database(void) {
+    char x[800], to[800]; snprintf(x, sizeof x, "%s", at("h.vcol")); snprintf(to, sizeof to, "%s", at("h2.vcol")); Vdb *d = NULL, *b = NULL; if (vdb_open(x, &quick, &d, e, sizeof e)) return;
+    run(d, "CREATE TABLE IF NOT EXISTS t (id int, x text)"); vdb_wal(d, 1, e, sizeof e); run(d, "INSERT INTO t VALUES (1,'a'),(2,'b')"); run(d, "UPDATE t SET x = 'c' WHERE id = 1"); run(d, "SELECT nothing FROM t");
+    if (!vdb_open(x, &(VdbOpt){.read_only = 1}, &b, e, sizeof e)) { run(b, "BEGIN"); run(b, "SELECT count(*) FROM t"); marked("a database"); }
+    run(d, "BEGIN"); run(d, "DELETE FROM t"); run(d, "ROLLBACK"); vdb_checkpoint(d, e, sizeof e); vdb_vacuum(d, NULL, e, sizeof e); if (b) vdb_close(b, e, sizeof e);
+    unlink(to); vdb_backup(x, to, e, sizeof e); vdb_wal(d, 0, e, sizeof e); vdb_close(d, e, sizeof e);
+}
+static void h_redis(void) {
+    Vdb *d = NULL; VdbRedis *s = NULL; if (vdb_open(at("hr.vcol"), &quick, &d, e, sizeof e)) return;
+    if (!vdb_redis_open(d, NULL, &s, e, sizeof e)) {
+        VdbRedisConn *c = vdb_redis_connect(s); WJBuf r = {0}; const char *a[3] = {"SET", "k", "v"}; uint64_t n[3] = {3, 1, 1}; vdb_redis(c, 3, a, n, &r, e, sizeof e); marked("redis"); free(r.p); vdb_redis_leave(c);
+        if (vdb_redis_close(s, e, sizeof e)) vdb_redis_abandon(s);
+    }
+    vdb_close(d, e, sizeof e);
+}
+static void h_dumps(void) {
+    char f[800], x[800], o[800]; snprintf(f, sizeof f, "%s", at("h.sql")); snprintf(x, sizeof x, "%s", at("hd.vcol")); snprintf(o, sizeof o, "%s", at("ho.sql")); WJBuf r = {0};
+    if (access(f, F_OK)) { FILE *t = fopen(f, "w"); if (t) { fputs("CREATE TABLE z (id int, t text);\nINSERT INTO z VALUES (1,'one'),(2,'two');\n", t); fclose(t); } }
+    unlink(x); vdb_import(f, x, &(VdbConvert){.kind = VDB_SQLITE}, &r, e, sizeof e); r.n = 0; unlink(o); vdb_export(x, o, &(VdbConvert){.kind = VDB_POSTGRES}, &r, e, sizeof e);
+    r.n = 0; vdb_import(at("nothing.sql"), x, &(VdbConvert){.kind = VDB_SQLITE}, &r, e, sizeof e); free(r.p);
+}
+static void h_files(void) {
+    char p[800], q[800]; snprintf(p, sizeof p, "%s", at("h.one")); snprintf(q, sizeof q, "%s", at("h.bad")); write_table(p, 7); int64_t v = 9;
+    W5In c = {.name = (const uint8_t *)"v", .name_len = 1, .rows = 1, .kind = W5I_NUMBERS, .values = &v, .nk = 'i', .nw = 8}; W5Write w; w5_write_defaults(&w); uint64_t g, cut; char s[100];
+    w5_append(p, &c, 1, &w, &g, e, sizeof e); w5_update(p, 0, &c, 1, &w, e, sizeof e); w5_delete(p, 0, 1, &w, e, sizeof e);
+    W5Many *m = w5set_open(p, 1, e, sizeof e); if (m) { marked("a file"); w5set_close(m); }
+    size_t n; char *b = slurp(p, &n); FILE *f = b ? fopen(q, "wb") : NULL; if (f) { b[n / 2] ^= 1; b[n - 9] ^= 1; fwrite(b, 1, n, f); fclose(f); } free(b);
+    if ((m = w5set_open(q, 1, e, sizeof e))) w5set_close(m);
+    w5box_repair(q, 0, NULL, s, sizeof s, &cut, e, sizeof e); if ((m = w5set_open(at("nothing"), 1, e, sizeof e))) w5set_close(m);
+}
+static void h_sockets(void) {
+    SysChan *l = NULL, *no = NULL, *a = NULL, *b = NULL; char t[10]; if (sys_connect(at("nobody"), &no) == 0) sys_chan_close(no);
+    if (sys_listen(at("hs"), &l)) return;
+    if (sys_listen(at("hs"), &no) == 0) sys_chan_close(no);
+    if (!sys_connect(at("hs"), &a)) { if (!sys_accept(l, 50, &b)) { marked("a socket"); sys_chan_write(a, "abc", 3); sys_chan_read(b, t, sizeof t); sys_chan_close(b); sys_chan_write(a, "abc", 3); } sys_chan_close(a); }
+    sys_chan_close(l);
+}
+static int own(int fd) { if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC); return fd; }
+static void h_log(void) {                                            /* to files, a datagram socket, a connection that is taken and cut, and one that nobody takes */
+    vcol_log_config c = {.size = sizeof c, .no_env = 1, .no_output = 1}; if (vcol_log_init(&c, e, sizeof e)) return;
+    mkdir(at("hl"), 0755); vcol_log_to_dir(at("hl"), 0, VCOL_FMT_JSON, e, sizeof e);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t al = sizeof a; int s = own(socket(AF_INET, SOCK_STREAM, 0));
+    if (s >= 0 && !bind(s, (void *)&a, sizeof a) && !getsockname(s, (void *)&a, &al) && !listen(s, 4)) {
+        vcol_log_to_socket("127.0.0.1", ntohs(a.sin_port), 1, 0, VCOL_FMT_JSON, e, sizeof e); vcol_log_to_socket("127.0.0.1", ntohs(a.sin_port), 1, 0, VCOL_FMT_JSON, e, sizeof e);      /* the second is refused: there is one */
+        VCOL_LOG_ERROR(VCOL_SUB_READER, "one"); vcol_log_flush(100); struct pollfd p = {s, POLLIN, 0}; int k = poll(&p, 1, 200) > 0 ? own(accept(s, NULL, NULL)) : -1; marked("the log"); if (k >= 0) close(k);
+        close(s); s = -1; for (int q = 0; q < 3; q++) { VCOL_LOG_ERROR(VCOL_SUB_READER, "nobody hears %d", q); vcol_log_flush(20); }
+    }
+    if (s >= 0) close(s);
+    vcol_log_remove("socket"); vcol_log_to_socket("127.0.0.1", 9, 0, 0, VCOL_FMT_JSON, e, sizeof e); VCOL_LOG_ERROR(VCOL_SUB_READER, "two"); vcol_log_flush(100); vcol_log_shutdown();
+}
+static void h_audit(void) {
+    char k[800], p[800]; snprintf(k, sizeof k, "%s", at("h.key")); snprintf(p, sizeof p, "%s", at("h.pub")); const char *pub = p; char fp[128]; vcol_audit_report r;
+    if (access(p, F_OK)) { unlink(k); w5_keygen(k, p, NULL, fp, e, sizeof e); }
+    if (!vcol_audit_start(at("h.jsonl"), k, NULL, "x", e, sizeof e)) { vcol_audit_event(NULL, "a", "b", 0, NULL, 0, e, sizeof e); marked("the audit trail"); vcol_audit_stop(e, sizeof e); }
+    vcol_audit_verify(at("h.jsonl"), &pub, 1, &r, e, sizeof e); if (!vcol_audit_start(at("h.jsonl"), at("nothing"), NULL, "x", e, sizeof e)) vcol_audit_stop(e, sizeof e);
+}
+static void h_replica(void) {                                        /* a replica whose connection ends at once, and a primary that nobody follows for long */
+    char x[800], y[800]; snprintf(x, sizeof x, "%s", at("hp.vcol")); snprintf(y, sizeof y, "%s", at("hq.vcol")); Vdb *d = NULL; Vrep *r = NULL; SysChan *l = NULL, *a = NULL, *b = NULL; volatile int stop = 0;
+    if (access(x, F_OK)) { if (vdb_open(x, &quick, &d, e, sizeof e)) return; run(d, "CREATE TABLE t (id int)"); vdb_close(d, e, sizeof e); vrep_init(x, "one", e, sizeof e); }
+    if (vrep_open(x, NULL, &r, e, sizeof e)) return;
+    if (!sys_listen(at("hc"), &l) && !sys_connect(at("hc"), &a) && !sys_accept(l, 50, &b)) {
+        Serve s = {.r = r, .c = b}; pthread_t t; Follow f = {.path = y, .node = "two"};
+        if (pthread_create(&t, NULL, serve, &s)) sys_chan_close(b); else { b = NULL; VrepIo io = {sys_chan_read, sys_chan_write, sys_chan_close, a, 1}; a = NULL; pthread_t z; Late w = {&stop, 60}; int on = !pthread_create(&z, NULL, late, &w);
+            if (!on) stop = 1;
+            f.rc = vrep_follow(y, "two", &io, &stop, f.e, sizeof f.e); if (on) pthread_join(z, NULL); vrep_close(r); r = NULL; pthread_join(t, NULL); }
+    }
+    sys_chan_close(a); if (l) sys_chan_close(l); if (r) vrep_close(r);
+}
+static const char *only;
+static void part_handles(void) {
+    static const struct { const char *name; void (*f)(void); } w[] = {{"database", h_database}, {"redis", h_redis}, {"dumps", h_dumps}, {"files", h_files}, {"sockets", h_sockets}, {"log", h_log}, {"audit", h_audit}, {"replica", h_replica}};
+    struct rlimit was; getrlimit(RLIMIT_NOFILE, &was); first_own = 3; while (fcntl(first_own, F_GETFD) >= 0) first_own++;
+    for (size_t k = 0; k < sizeof w / sizeof *w; k++) {
+        if (only && strcmp(only, w[k].name)) continue;
+        double began = now(); w[k].f(); w[k].f(); int start = handles(0), n = start, ran_out = 0;      /* what is opened once for the program is there now */
+        for (int q = 0; q < (w[k].f == h_replica ? 5 : 25); q++) w[k].f();      /* a replica waits a second and more for its end */
+        for (int q = 0; q < 100 && (n = handles(0)) != start; q++) usleep(20000);
+        CHECK(n == start, "%s: %d handles were open, now %d", w[k].name, start, n); if (n != start) { handles(1); start = n; }
+        for (int spare = 0; spare < 25; spare++) {                    /* so many can still be opened */
+            int top = 3, have = 0; for (;; top++) { if (fcntl(top, F_GETFD) < 0 && have++ == spare) break; }
+            struct rlimit few = was; few.rlim_cur = (rlim_t)top; setrlimit(RLIMIT_NOFILE, &few); e[0] = 0; w[k].f(); ran_out += strstr(e, strerror(EMFILE)) != NULL; setrlimit(RLIMIT_NOFILE, &was);
+            for (int q = 0; q < 100 && (n = handles(0)) != start; q++) usleep(20000);
+            CHECK(n == start, "%s with %d handles left: %d were open, now %d", w[k].name, spare, start, n); if (n != start) { handles(1); start = n; }
+        }
+        w[k].f(); printf("    %s: %d open before and after, %d runs ended with too few handles (%.1f s)\n", w[k].name, start, ran_out, now() - began);
+    }
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"log_threads", part_log_threads}, {"log_outputs", part_log_outputs}, {"log_slow_output", part_log_slow_output}, {"log_stop_and_start", part_log_stop_and_start}, {"log_limits", part_log_limits}, {"log_fork", part_log_fork},
-        {"metrics", part_metrics}, {"audit", part_audit}, {"crash", part_crash}, {"channel", part_channel}, {"replication_wal", part_replication_wal}, {"replication_file", part_replication_file}};
+        {"metrics", part_metrics}, {"audit", part_audit}, {"crash", part_crash}, {"channel", part_channel}, {"handles", part_handles}, {"replication_wal", part_replication_wal}, {"replication_file", part_replication_file}};
     const char *t = getenv("TMPDIR"); int all = 0;
     snprintf(dir, sizeof dir, "%s/vcol_sys_%d", t && *t ? t : ".", (int)getpid()); if (mkdir(dir, 0755)) { perror(dir); return 2; }
     for (size_t k = 0; k < sizeof parts / sizeof *parts; k++) {
-        int want = argc < 2; for (int q = 1; q < argc; q++) want |= !strcmp(argv[q], parts[k].name);
+        int want = argc < 2; for (int q = 1; q < argc; q++) want |= !strcmp(argv[q], parts[k].name) || (!strncmp(argv[q], "handles:", 8) && !strcmp(parts[k].name, "handles") && (only = argv[q] + 8));
         if (!want) continue;
         failed = 0; double s = now(); parts[k].f(); printf("  %s  %s (%.1f s)\n", failed ? "FAIL" : "PASS", parts[k].name, now() - s); fflush(stdout); all += failed != 0;
     }

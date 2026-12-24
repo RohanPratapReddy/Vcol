@@ -36,7 +36,7 @@ static int vaud_unhex(const char *s, size_t n, uint8_t *out) {         /* only s
     return 1;
 }
 static EVP_PKEY *vaud_key(const char *path, int private_, const char *password, char fp[65], char *err, size_t errlen) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = v9_fopen(path, "rb");
     if (!f) { int e = errno; vlog_say(err, errlen, 0, "%s: %s", path, strerror(e)); return NULL; }
     EVP_PKEY *k = private_ ? PEM_read_PrivateKey(f, NULL, NULL, (void *)(uintptr_t)(password ? password : "")) : PEM_read_PUBKEY(f, NULL, NULL, NULL);
     fclose(f);

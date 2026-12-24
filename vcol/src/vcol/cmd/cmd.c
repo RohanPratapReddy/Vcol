@@ -255,7 +255,7 @@ static int c_run(CArgs *a) {
         if (there && V9_ISDIR(st.st_mode)) return c_usage("%s is a folder", out);
         if (there && V9_ISREG(st.st_mode) && (vu_is_vcol(p) == 1 || vdb_is(p) == 1)) return c_usage("--output %s: that is a .vcol file, and this would be text", out);
         if (!there || V9_ISREG(st.st_mode)) { if ((r = vu_stage_open(p, &g, err, sizeof err))) return c_say(r, "%s", err); staged = 1; p = g.tmp; }
-        if (!(c_file = fopen(p, "wb"))) { r = errno; if (staged) vu_stage_abort(&g); return c_say(vu_classify(r, NULL), "%s: %s", out, strerror(r)); }
+        if (!(c_file = v9_fopen(p, "wb"))) { r = errno; if (staged) vu_stage_abort(&g); return c_say(vu_classify(r, NULL), "%s: %s", out, strerror(r)); }
     }
     if (c_has(a, "metrics")) {                                         /* the library counts while its log runs; VCOL_LOG may have started it */
         vcol_log_config l;

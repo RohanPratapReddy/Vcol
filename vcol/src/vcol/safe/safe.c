@@ -27,7 +27,7 @@ static inline int fingerprint(EVP_PKEY *k, char out[65]) {
     return 0;
 }
 static inline EVP_PKEY *load(const char *path, int private_, const char *password, char *err, size_t errlen) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = v9_fopen(path, "rb");
     if (!f) { sign_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
     EVP_PKEY *k = private_ ? PEM_read_PrivateKey(f, NULL, NULL, (void *)(password ? password : "")) : PEM_read_PUBKEY(f, NULL, NULL, NULL);
     fclose(f);
@@ -168,7 +168,7 @@ static inline int parse(const char *t, size_t n, uint64_t *size, uint8_t d[32], 
 }
 static inline int check(const uint8_t d[32], uint64_t size, const char *sig_path, const char *pub, char fp[65], char *err, size_t errlen) {
     char text[MAX_SIG + 2];
-    FILE *f = fopen(sig_path, "rb");
+    FILE *f = v9_fopen(sig_path, "rb");
     if (!f) return sign_fail(err, errlen, "%s: %s", sig_path, strerror(errno));
     size_t n = fread(text, 1, MAX_SIG + 1, f);
     fclose(f);

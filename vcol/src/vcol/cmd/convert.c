@@ -122,7 +122,7 @@ static int c_export(CArgs *a) {
         VuStage g;
         if ((r = vu_stage_open(c_path(dst), &g, err, sizeof err))) rc = c_say(r, "%s", err);
         else {
-            FILE *f = fopen(g.tmp, "wb");
+            FILE *f = v9_fopen(g.tmp, "wb");
             if (!f) rc = c_say(vu_classify(errno, NULL), "%s: %s", g.tmp, strerror(errno));
             else { rc = c_export_text(a, &t, kind == CI_JSONL, f); int bad = ferror(f); if ((fclose(f) || bad) && !rc) rc = c_say(VU_E_IO, "%s: it cannot be written", dst); }
             if (rc) vu_stage_abort(&g);
