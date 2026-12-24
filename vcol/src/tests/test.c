@@ -2258,7 +2258,7 @@ static void test_text_model(void) {
         while (n < N) { if (kind == 1) a[n++] = (uint8_t)rng(); else if (kind == 2) a[n++] = 0; else { const char *x = words[rng() % 16]; size_t l = strlen(x); if (n + l > N) l = N - n; memcpy(a + n, x, l); n += l; } }
         for (size_t m = 1; m <= N; m = m < 20 ? m + 1 : m * 3 + 1 > N && m < N ? N : m * 3 + 1) {
             uint32_t arg = 0; int64_t l = v5_text_pack(z, 2 * N + 100, a, m, &arg);
-            CHECKF(l > 4 && v5o_text(z + 4, (uint64_t)l - 4, arg, o, m) == 0 && !memcmp(a, o, m), "kind %d, %zu bytes", kind, m);
+            CHECKF(l > 4 && v5o_text(z + 4, (uint64_t)l - 4, arg, o, m) == 0 && !memcmp(a, o, m), "kind %d, %llu bytes", kind, (unsigned long long)m);
             CHECK(v5o_text(z + 4, (uint64_t)l - 5, arg, o, m) != 0, "a cut stream is refused");
             z[l] = 0; CHECK(v5o_text(z + 4, (uint64_t)l - 3, arg, o, m) != 0, "a longer stream is refused");
         }
@@ -2273,7 +2273,7 @@ static void test_text_model(void) {
     CHECKF(w5_write(q, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
     w.read_speed = 0.0001;
     CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0, "write: %s", e);
-    if (getenv("VCOL_SIZES")) fprintf(stderr, "text %zu: slow %lld, other %lld\n", n, (long long)oh_size(p), (long long)oh_size(q));
+    if (getenv("VCOL_SIZES")) fprintf(stderr, "text %llu: slow %lld, other %lld\n", (unsigned long long)n, (long long)oh_size(p), (long long)oh_size(q));
     CHECKF(oh_size(p) < oh_size(q), "slow model %lld, others %lld", (long long)oh_size(p), (long long)oh_size(q));
     W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e); W5Val v = {0};
     CHECKF(r && w5r_values(r, 0, 0, 60, &v, e, sizeof e) == 0 && v.ends[59] == n && !memcmp(v.bytes, a, n), "read: %s", e);
