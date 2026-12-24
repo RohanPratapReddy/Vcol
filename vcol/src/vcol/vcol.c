@@ -36565,13 +36565,34 @@ W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *
     if (o->schema && sf_schema(s, o->schema, err, errlen)) { w5set_close(s); return NULL; }
     return s;
 }
+/* the detached signature, over the copy in memory that will be read; one key of those that are trusted must have made it */
+static int sf_signed(const uint8_t *b, uint64_t len, const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen) {
+    uint8_t d[32];
+    char sp[4200], e[300], first[300] = "";
+    v9_sha256(b, len, d);
+    sig_of(path, o->sig_path, sp, sizeof sp);
+    for (uint32_t k = 0; k < o->nkeys; k++) {
+        e[0] = 0;
+        if (!check(d, len, sp, o->keys[k], fp, e, sizeof e)) return 0;
+        if (!first[0] || strstr(first, "with another key")) memcpy(first, e, sizeof first);      /* the reason of the key that is named says more */
+    }
+    fp[0] = 0;
+    return box_fail(err, errlen, "%s", first);
+}
 W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen) {
     static const W5SafeOpt none;
     if (!o) o = &none;
     if (fp) fp[0] = 0;
     uint64_t len = 0;
+    if (err && errlen) err[0] = 0;
+    if (!o->nkeys && (o->keys || o->sig_path)) { box_fail(err, errlen, "a signature means nothing without a key that is trusted"); return NULL; }
     uint8_t *b = sf_load(path, o->limits.max_file_bytes ? o->limits.max_file_bytes : SF_FILE, &len, err, errlen);
-    return b ? w5set_open_safe_buf(b, len, o, err, errlen) : NULL;
+    if (!b) return NULL;
+    char by[65] = "";
+    if (o->nkeys && sf_signed(b, len, path, o, by, err, errlen)) { free(b); return NULL; }
+    W5Many *s = w5set_open_safe_buf(b, len, o, err, errlen);
+    if (s && fp) memcpy(fp, by, 65);
+    return s;
 }
 
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */

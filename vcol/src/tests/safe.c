@@ -385,6 +385,25 @@ static void options(void) {
     W5Write w; w5_write_defaults(&w); CHECK(!w5_write(tmp, t.in, t.n, &w, e, sizeof e), "%s", e);
     CHECK(!w5set_open_safe(tmp, NULL, NULL, e, sizeof e), "a compressed file"); o = (W5SafeOpt){.any_profile = 1}; m = w5set_open_safe(tmp, &o, NULL, e, sizeof e); CHECK(m != NULL, "any_profile: %s", e); w5set_close(m);
 }
+static void signatures(void) {
+    char e[300] = "", k1[620], p1[620], k2[620], p2[620], sg[620], out[4200], f1[65], f2[65], fp[65]; uint64_t n;
+    snprintf(k1, sizeof k1, "%s.k1", tmp); snprintf(p1, sizeof p1, "%s.p1", tmp); snprintf(k2, sizeof k2, "%s.k2", tmp); snprintf(p2, sizeof p2, "%s.p2", tmp); snprintf(sg, sizeof sg, "%s.sig", tmp);
+    CHECK(!w5_keygen(k1, p1, NULL, f1, e, sizeof e) && !w5_keygen(k2, p2, NULL, f2, e, sizeof e), "%s", e);
+    Tab t = every_type(40); uint8_t *b = image(t.in, t.n, 0, 0, &n);
+    const char *both_[] = {p2, p1}; W5SafeOpt o = {.keys = both_, .nkeys = 2};
+    CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && !fp[0], "no signature file");
+    CHECK(!w5_sign(tmp, k1, NULL, NULL, out, sizeof out, e, sizeof e), "%s", e);
+    W5Many *m = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(m && !strcmp(fp, f1), "signed: %s", e); w5set_close(m);
+    o.nkeys = 1; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "another key") && !fp[0], "%s", e);
+    o.nkeys = 0; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "trusted"), "%s", e);
+    m = w5set_open_safe(tmp, NULL, fp, e, sizeof e); CHECK(m && !fp[0], "not asked for: %s", e); w5set_close(m);
+    o.nkeys = 2; Tab u = every_type(41); free(image(u.in, u.n, 0, 0, &n));                      /* a good file, but not the one that was signed */
+    CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "not the one"), "%s", e);
+    W5Write w; w5_write_defaults(&w); CHECK(!w5_write(tmp, t.in, t.n, &w, e, sizeof e) && !w5_sign(tmp, k2, NULL, NULL, out, sizeof out, e, sizeof e), "%s", e);
+    CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && !fp[0], "signed, but not a safe file");
+    o.any_profile = 1; m = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(m && !strcmp(fp, f2), "%s", e); w5set_close(m);
+    free(b); remove(k1); remove(p1); remove(k2); remove(p2); remove(sg);
+}
 /* bytes changed at random; half of the time all checksums are made right again, so that the change gets as far as it can */
 static void damaged(int many) {
     int yes = 0; Tab t[3] = {every_type(3), every_type(40), every_type(300)};
@@ -419,7 +438,7 @@ int main(int argc, char **argv) {
     snprintf(tmp, sizeof tmp, "%s/safe_test_%d.vcol", dir, v9_getpid());
     if (argc > 1) { char p[600]; v9_mkdir(dir); snprintf(p, sizeof p, "%s/verdicts.txt", dir); if (!(list = fopen(p, "wb"))) { perror(p); return 1; } }
     if (argc > 3) rs ^= strtoull(argv[3], NULL, 0) * 0xD1342543DE82EF95ull;
-    good(); bad(); options(); damaged(argc > 2 ? atoi(argv[2]) : 3000);
+    good(); bad(); options(); signatures(); damaged(argc > 2 ? atoi(argv[2]) : 3000);
     if (list) fclose(list);
     remove(tmp);
     while (nkept) free(kept[--nkept]);

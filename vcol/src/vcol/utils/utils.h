@@ -266,7 +266,7 @@ int vu_frame_batch(const VuFrame *f, VuBatch *out, char *err, size_t errlen);
 /* ================================================================ 8c. safe files, from anyone (SPEC-SAFE.md) */
 
 typedef struct {
-    const char *const *keys; uint32_t nkeys;    /* public key files or fingerprints of 64 hex digits that are trusted; 0: a signature is not asked for */
+    const char *const *keys; uint32_t nkeys;    /* public key files that are trusted: one of them must have signed the file; 0: a signature is not asked for */
     const char *sig_path;                       /* a detached signature; NULL: path + ".sig" */
     const VuSchema *schema;                     /* the columns and types the file must have, in any order; NULL: any */
     VuLimits limits;                            /* 0 fields: 4 GiB of file, 65,536 columns, rows and values as many as fit */

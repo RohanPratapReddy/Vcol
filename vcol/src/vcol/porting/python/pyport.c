@@ -2968,8 +2968,8 @@ static PyObject *py_open_safe(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     const char **kp = NULL;
     PyVcolTable *t = NULL;
     if (keys != Py_None) {
-        if (PyUnicode_Check(keys)) { PyErr_SetString(PyExc_TypeError, "keys is a list of key files or fingerprints"); return NULL; }
-        if (!(seq = PySequence_Fast(keys, "keys is a list of key files or fingerprints"))) return NULL;
+        if (PyUnicode_Check(keys)) { PyErr_SetString(PyExc_TypeError, "keys is a list of public key files"); return NULL; }
+        if (!(seq = PySequence_Fast(keys, "keys is a list of public key files"))) return NULL;
         o.nkeys = (uint32_t)PySequence_Fast_GET_SIZE(seq);
         if (!o.nkeys) { Py_DECREF(seq); PyErr_SetString(PyExc_ValueError, "keys is empty: no signature could be trusted"); return NULL; }
         kp = (const char **)PyMem_Malloc(o.nkeys * sizeof *kp);

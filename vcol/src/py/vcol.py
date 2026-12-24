@@ -1013,8 +1013,8 @@ def untrusted():
 
 def open_safe(path, keys=None, schema=None, sig_path=None, parts=False, no_nan=False, any_profile=False, limits=None):
     """A file from anyone: read into private memory and checked whole, every byte and value of it, before anything is returned.
-    Only files written with safe=True pass (any_profile=True: others too, whose decoders then run). keys: public key files or
-    fingerprints, one of which must have signed the file; the one that did is in .signed_by. schema: [{"name": .., "type": ..}, ..]
+    Only files written with safe=True pass (any_profile=True: others too, whose decoders then run). keys: public key files, one
+    of which must have signed the file (sig_path, else path + ".sig"); the fingerprint of the one that did is in .signed_by. schema: [{"name": .., "type": ..}, ..]
     that the columns must have. limits: max_file_bytes (4 GiB), max_rows, max_columns, max_decoded.
     What comes back reads from the checked copy and knows no path, so nothing can go around the check."""
     if schema is not None and not isinstance(schema, str):
