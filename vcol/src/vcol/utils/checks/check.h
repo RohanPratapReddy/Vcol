@@ -41,7 +41,7 @@ int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
 /* the rules of SPEC-SAFE.md for a file that v5c_verify accepted: its structure (S1 .. S16) and its values (section 3). no_nan 1: no NaN and no infinity */
 int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen);
-/* SPEC 19.16 for every tree of a file that v5c_verify accepted: its columns and its nodes. -> how many tree columns there are, or -1 */
+/* SPEC 19.16 and 19.17 for every tree and graph of a file that v5c_verify accepted: the columns, nodes and edges. -> how many such columns there are, or -1 */
 int64_t v5c_trees(V5cFile *f, char *err, size_t errlen);
 /* the form of a signature block behind an image (SPEC-SAFE.md 6.1) -> length of the image (len: there is no block), or -1. It does not say that a signature is right */
 int64_t v5c_signed(const uint8_t *b, uint64_t len, char *err, size_t errlen);

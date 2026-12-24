@@ -702,14 +702,14 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         uint64_t o = 4 + i * e, ln = v5c_num(c, ct, o + iw, nw);
         uint32_t dtype = widen(v5c_num(c, ct, o + iw + nw, dw), dw);
         NEED(c, v5c_num(c, ct, o, iw) == i && v5c_num(c, names, pos2, iw) == i && ln > 0 && ln < 65536, "bad column entry");
-        NEED(c, WIDTH(dtype) || dtype == 0x90 || (dtype >= 0xE1 && dtype <= 0xED) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
+        NEED(c, WIDTH(dtype) || dtype == 0x90 || (dtype >= 0xE1 && dtype <= 0xEE) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
         V5cBuf name = sub(names, pos2 + iw, pos2 + iw + ln);
         pos2 += iw + ln;
         NEED(c, 40 * i + 40 <= cm.n, "truncated structure");
         const uint8_t *x = cm.p + 40 * i;
         uint64_t ident = v5c_le(x, 4), parent = v5c_le(x + 4, 4), space = v5c_le(x + 8, 4), elem = v5c_le(x + 12, 4), nulls = v5c_le(x + 24, 8), xo = v5c_le(x + 32, 4), xl = v5c_le(x + 36, 4);
         unsigned role = x[16], rank = x[17], quality = x[18], order = x[19];
-        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 19 || role == 31) && rank <= 8 && quality <= 5 && order <= 2 &&
+        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 27 || role == 31) && rank <= 8 && quality <= 5 && order <= 2 &&
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
         uint64_t width = WIDTH((uint32_t)elem), rows = f->spaces[space][1];
@@ -1647,6 +1647,54 @@ static void tree_keys(V5cCtx *c, const uint8_t *v, const uint8_t *b, const uint6
         slot[h] = i + 1;
     }
 }
+typedef struct { const uint8_t *valid, *bytes; uint64_t *from, *len; } Keys;      /* from NULL: there are none */
+static Keys keys_of(V5cCtx *c, V5cFile *f, uint32_t col, uint64_t total) {
+    Keys o = {NULL, NULL, NULL, NULL};
+    uint32_t part[32];
+    if (col == NONE) return o;
+    memset(part, 0xFF, sizeof part);
+    for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == col) part[f->cols[i].c.role] = i;
+    const V5cCol *k = &f->cols[col].c;
+    o.from = (uint64_t *)v5c_alloc(c, 8 * total + 8); o.len = (uint64_t *)v5c_alloc(c, 8 * total + 8);
+    if (part[1] != NONE) o.valid = safe_all(c, f, part[1]);
+    if (k->elem || part[4] != NONE) {                                  /* numbers; or numbers of texts, which are all different */
+        const uint32_t from = k->elem ? col : part[4];
+        const unsigned w = (unsigned)WIDTH(f->cols[from].c.elem);
+        o.bytes = safe_all(c, f, from);
+        for (uint64_t i = 0; i < total; i++) { o.from[i] = i * w; o.len[i] = w; }
+        return o;
+    }
+    NEED(c, part[2] != NONE && part[3] != NONE, "tree: keys");
+    const uint8_t *e = safe_all(c, f, part[2]);
+    uint64_t was = 0;
+    o.bytes = safe_all(c, f, part[3]);
+    for (uint64_t i = 0; i < total; i++) { uint64_t z = v5c_le(e + 8 * i, 8); NEED(c, z >= was && z <= f->cols[part[3]].c.rows, "tree: keys"); o.from[i] = was; o.len[i] = z - was; was = z; }
+    return o;
+}
+/* one child of a tree or of the nodes or edges of a graph. own: it stands in the space of its parent */
+static void tree_part(V5cCtx *c, V5cFile *f, uint32_t t, uint32_t i, uint64_t space, uint32_t most) {
+    const V5cCol *q = &f->cols[t].c, *k = &f->cols[i].c;
+    int own = k->role == 1 || k->role == 2;
+    uint64_t tail = k->extra_len - 4ull * k->rank;
+    NEED(c, k->space == (own ? q->space : space), "tree: a part in the wrong space");
+    if (!k->role) {
+        uint32_t a = k->name_len, b;
+        while (a && k->name[a - 1]) a--;
+        NEED(c, a && a < k->name_len && safe_utf8(k->name + a, k->name_len - a), "tree: name of a field");
+        for (uint32_t j = 0; j < i; j++) {
+            const V5cCol *o = &f->cols[j].c;
+            if (o->parent != t || o->role) continue;
+            for (b = o->name_len; b && o->name[b - 1];) b--;
+            NEED(c, o->name_len - b != k->name_len - a || memcmp(o->name + b, k->name + a, k->name_len - a), "tree: a field twice");
+        }
+    } else if (k->role == 17) NEED(c, (k->dtype == 0xE8 || k->dtype == 0xE9) && !k->nulls, "tree: kinds");
+    else if (k->role == 19) NEED(c, (k->dtype == 0x90 || ((k->dtype == 0x43 || k->dtype == 0x53) && k->elem == k->dtype)) && !k->rank && !tail, "tree: keys");
+    else {
+        NEED(c, k->dtype == k->elem && k->elem >= 0x50 && k->elem <= most && !k->rank && !tail && !k->nulls, "tree: a part");
+        NEED(c, own ? k->elem == (k->role == 1 ? 0x50u : 0x53u) : 1, "tree: a part");
+        for (uint32_t j = i + 1; j < f->nc; j++) NEED(c, f->cols[j].c.parent != i, "tree: a part with children");
+    }
+}
 static void tree_column(V5cCtx *c, V5cFile *f, uint32_t t) {
     const V5cCol *q = &f->cols[t].c;
     uint32_t kid[32];
@@ -1671,55 +1719,11 @@ static void tree_column(V5cCtx *c, V5cFile *f, uint32_t t) {
     for (uint32_t s = 0; s < f->ns; s++) if (f->spaces[s][2] == kid[2]) { NEED(c, space == NONE, "tree: ends"); space = s; }
     NEED(c, space != NONE && f->spaces[space][0] == q->space, "tree: space");
     NEED(c, (kid[15] == NONE) != (kid[31] == NONE) && (kid[16] == NONE || kid[15] != NONE) && (kid[31] == NONE || !bfs), "tree: link or depth");
-    for (uint32_t i = 0; i < f->nc; i++) {
-        const V5cCol *k = &f->cols[i].c;
-        if (k->parent != t) continue;
-        int own = k->role == 1 || k->role == 2;
-        uint64_t tail = k->extra_len - 4ull * k->rank;
-        NEED(c, k->space == (own ? q->space : space), "tree: a part in the wrong space");
-        if (!k->role) {
-            uint32_t a = k->name_len, b;
-            while (a && k->name[a - 1]) a--;
-            NEED(c, a && a < k->name_len && safe_utf8(k->name + a, k->name_len - a), "tree: name of a field");
-            for (uint32_t j = 0; j < i; j++) {
-                const V5cCol *o = &f->cols[j].c;
-                if (o->parent != t || o->role) continue;
-                for (b = o->name_len; b && o->name[b - 1];) b--;
-                NEED(c, o->name_len - b != k->name_len - a || memcmp(o->name + b, k->name + a, k->name_len - a), "tree: a field twice");
-            }
-        } else if (k->role == 17) NEED(c, (k->dtype == 0xE8 || k->dtype == 0xE9) && !k->nulls, "tree: kinds");
-        else if (k->role == 19) NEED(c, (k->dtype == 0x90 || ((k->dtype == 0x43 || k->dtype == 0x53) && k->elem == k->dtype)) && !k->rank && !tail, "tree: keys");
-        else {
-            NEED(c, k->dtype == k->elem && k->elem >= 0x50 && k->elem <= (k->role == 31 ? 0x52u : 0x53u) && !k->rank && !tail && !k->nulls, "tree: a part");
-            NEED(c, own ? k->elem == (k->role == 1 ? 0x50u : 0x53u) : 1, "tree: a part");
-            for (uint32_t j = i + 1; j < f->nc; j++) NEED(c, f->cols[j].c.parent != i, "tree: a part with children");
-        }
-    }
+    for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == t) tree_part(c, f, t, i, space, f->cols[i].c.role == 31 ? 0x52 : 0x53);
     const uint64_t rows = q->rows, total = f->spaces[space][1];
     const uint8_t *valid = kid[1] == NONE ? NULL : safe_all(c, f, kid[1]), *ends = safe_all(c, f, kid[2]), *all[32] = {0};
     for (int r = 0; r < 32; r++) if (r == 9 || (r >= 15 && r != 17 && r != 19)) if (kid[r] != NONE) all[r] = safe_all(c, f, kid[r]);
-    const uint8_t *kv = NULL, *kb = NULL;                              /* keys: validity, bytes, where each one is */
-    uint64_t *kf = NULL, *kl = NULL;
-    if (kid[19] != NONE) {
-        uint32_t part[32];
-        memset(part, 0xFF, sizeof part);
-        for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == kid[19]) part[f->cols[i].c.role] = i;
-        const V5cCol *k = &f->cols[kid[19]].c;
-        kf = (uint64_t *)v5c_alloc(c, 8 * total + 8); kl = (uint64_t *)v5c_alloc(c, 8 * total + 8);
-        if (part[1] != NONE) kv = safe_all(c, f, part[1]);
-        if (k->elem || part[4] != NONE) {                              /* numbers; or numbers of texts, which are all different */
-            const uint32_t from = k->elem ? kid[19] : part[4];
-            const unsigned w = (unsigned)WIDTH(f->cols[from].c.elem);
-            kb = safe_all(c, f, from);
-            for (uint64_t i = 0; i < total; i++) { kf[i] = i * w; kl[i] = w; }
-        } else {
-            NEED(c, part[2] != NONE && part[3] != NONE, "tree: keys");
-            const uint8_t *e = safe_all(c, f, part[2]);
-            uint64_t was = 0;
-            kb = safe_all(c, f, part[3]);
-            for (uint64_t i = 0; i < total; i++) { uint64_t z = v5c_le(e + 8 * i, 8); NEED(c, z >= was && z <= f->cols[part[3]].c.rows, "tree: keys"); kf[i] = was; kl[i] = z - was; was = z; }
-        }
-    }
+    Keys key = keys_of(c, f, kid[19], total);
     uint64_t from = 0, nulls = 0;
     for (uint64_t r = 0; r < rows; r++) {
         const uint64_t to = v5c_le(ends + 8 * r, 8), n = to - from;
@@ -1767,20 +1771,120 @@ static void tree_column(V5cCtx *c, V5cFile *f, uint32_t t) {
             for (uint64_t i = 0; i < n; i++) { roots += size[i]; NEED(c, tree_at(all[16], &f->cols[kid[16]].c, from + i) == (bfs ? roots : size[i]), "tree: reach"); }
         }
         nulls += valid && !valid[r];
-        if (kf) tree_keys(c, kv ? kv + from : NULL, kb, kf + from, kl + from, n);
+        if (key.from) tree_keys(c, key.valid ? key.valid + from : NULL, key.bytes, key.from + from, key.len + from, n);
         v5c_release(c->tmp, mark);
         from = to;
     }
     NEED(c, from == total, "tree: nodes in no tree");
     NEED(c, nulls == q->nulls, "tree: null count");
 }
+/* ---------------------------------------------------------------- graphs: SPEC 19.17 */
+
+static void graph_column(V5cCtx *c, V5cFile *f, uint32_t t) {
+    static const char *const forms[] = {"list", "out", "in", "both"}, *const ways[] = {"true", "false", "\"mixed\""};
+    const V5cCol *q = &f->cols[t].c;
+    uint32_t top[32], kid[2][32], part[2];
+    uint64_t space[2];
+    int form = -1, way = 0;
+    memset(top, 0xFF, sizeof top); memset(kid, 0xFF, sizeof kid);
+    NEED(c, !q->elem && !q->rank, "graph: the column");
+    for (int k = 0; k < 12; k++) {
+        char s[96];
+        int n = snprintf(s, sizeof s, "{\"graph\": 2, \"form\": \"%s\", \"directed\": %s}", forms[k / 3], ways[k % 3]);
+        if (q->extra_len == (uint32_t)n && !memcmp(q->extra, s, (size_t)n)) { form = k / 3; way = k % 3; }
+    }
+    NEED(c, form >= 0, "graph: settings");
+    const int fo = form == 1 || form == 3, fi = form >= 2;
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5cCol *k = &f->cols[i].c;
+        if (k->parent != t) continue;
+        NEED(c, (k->role == 1 || k->role == 20 || k->role == 21) && top[k->role] == NONE, "graph: a part it does not have");
+        top[k->role] = i;
+        if (k->role == 1) tree_part(c, f, t, i, 0, 0x50);
+        else NEED(c, k->space == q->space && k->dtype == 0xEC && !k->elem && !k->rank && !k->extra_len && !k->nulls, "graph: nodes or edges");
+    }
+    part[0] = top[20]; part[1] = top[21];
+    NEED(c, part[0] != NONE && part[1] != NONE, "graph: nodes and edges");
+    for (int z = 0; z < 2; z++) {
+        space[z] = NONE;
+        for (uint32_t i = 0; i < f->nc; i++) {
+            const V5cCol *k = &f->cols[i].c;
+            if (k->parent != part[z]) continue;
+            const unsigned r = k->role;
+            NEED(c, r == 0 || r == 2 || r == 17 || r == 19 || (z ? (r == 9 || (r == 22 && !fo) || (r == 23 && form != 2) || (r == 26 && form == 3) || (r == 27 && way == 2)) : ((r == 24 && fo) || (r == 25 && fi))), "graph: a part it does not have");
+            NEED(c, !r || kid[z][r] == NONE, "graph: a part twice");
+            if (r) kid[z][r] = i;
+        }
+        NEED(c, kid[z][2] != NONE, "graph: no ends");
+        for (uint32_t s = 0; s < f->ns; s++) if (f->spaces[s][2] == kid[z][2]) { NEED(c, space[z] == NONE, "graph: ends"); space[z] = s; }
+        NEED(c, space[z] != NONE && f->spaces[space[z]][0] == q->space, "graph: space");
+        for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == part[z]) tree_part(c, f, part[z], i, space[z], f->cols[i].c.role == 27 ? 0x50 : 0x53);
+    }
+    NEED(c, (kid[0][24] != NONE) == fo && (kid[0][25] != NONE) == fi && (kid[1][22] != NONE) == !fo && (kid[1][23] != NONE) == (form != 2) && (kid[1][26] != NONE) == (form == 3) && (kid[1][27] != NONE) == (way == 2), "graph: the parts of its form");
+    const uint8_t *valid = top[1] == NONE ? NULL : safe_all(c, f, top[1]), *ends[2], *all[2][32];
+    Keys key[2];
+    memset(all, 0, sizeof all);
+    for (int z = 0; z < 2; z++) {
+        ends[z] = safe_all(c, f, kid[z][2]);
+        for (int r = 0; r < 32; r++) if (r == 9 || (r >= 22 && r <= 27)) if (kid[z][r] != NONE) all[z][r] = safe_all(c, f, kid[z][r]);
+        key[z] = keys_of(c, f, kid[z][19], f->spaces[space[z]][1]);
+    }
+#define AT(z, r, i) tree_at(all[z][r], &f->cols[kid[z][r]].c, i)
+    uint64_t from[2] = {0, 0}, nulls = 0;
+    for (uint64_t g = 0; g < q->rows; g++) {
+        uint64_t to[2], n[2];
+        NEED(c, !valid || valid[g] < 2, "graph: validity");
+        nulls += valid && !valid[g];
+        for (int z = 0; z < 2; z++) {
+            to[z] = v5c_le(ends[z] + 8 * g, 8); n[z] = to[z] - from[z];
+            NEED(c, to[z] >= from[z] && to[z] <= f->spaces[space[z]][1] && n[z] < 1ull << 40 && (!valid || valid[g] || !n[z]), "graph: ends");
+        }
+        size_t mark = v5c_mark(c);
+        const uint64_t N = n[0], M = n[1];
+        uint64_t *s = (uint64_t *)v5c_alloc(c, 8 * M + 8), *d = (uint64_t *)v5c_alloc(c, 8 * M + 8);
+        for (uint64_t e = 0; e < M; e++) {
+            s[e] = fo ? N : AT(1, 22, from[1] + e); d[e] = form == 2 ? N : AT(1, 23, from[1] + e);
+        }
+        /* the sorted end of the edges from the ends per node; every edge must get one */
+        if (fo || form == 2) {
+            uint64_t e = 0, *x = fo ? s : d;
+            for (uint64_t v = 0; v < N; v++) { const uint64_t z = AT(0, fo ? 24 : 25, from[0] + v); NEED(c, z >= e && z <= M, "graph: ends of a node"); while (e < z) x[e++] = v; }
+            NEED(c, e == M, "graph: edges of no node");
+        }
+        for (uint64_t e = 0; e < M; e++) {
+            NEED(c, s[e] < N && d[e] < N, "graph: no such node");
+            const uint64_t dir = way == 2 ? AT(1, 27, from[1] + e) : 0;
+            NEED(c, dir < 2, "graph: direction");
+            if (way == 1 || (way == 2 && !dir)) NEED(c, s[e] <= d[e], "graph: ends of an undirected edge");
+            if (e && fo) NEED(c, s[e] > s[e - 1] || d[e] >= d[e - 1], "graph: order");
+            if (e && form == 2) NEED(c, d[e] > d[e - 1] || s[e] >= s[e - 1], "graph: order");
+        }
+        if (form == 3) {                                               /* what in and back must be, made from the edges */
+            uint64_t *want = (uint64_t *)v5c_zalloc(c, 8 * N + 8);
+            for (uint64_t e = 0; e < M; e++) want[d[e] + 1]++;
+            for (uint64_t v = 0; v < N; v++) { want[v + 1] += want[v]; NEED(c, AT(0, 25, from[0] + v) == want[v + 1], "graph: in"); }
+            for (uint64_t e = 0; e < M; e++) NEED(c, AT(1, 26, from[1] + want[d[e]]++) == e, "graph: back");
+        }
+        if (all[1][9]) {
+            uint8_t *seen = (uint8_t *)v5c_zalloc(c, M + 1);
+            for (uint64_t e = 0; e < M; e++) { const uint64_t o = AT(1, 9, from[1] + e); NEED(c, o < M && !seen[o], "graph: old numbers"); seen[o] = 1; }
+        }
+        for (int z = 0; z < 2; z++) if (key[z].from) tree_keys(c, key[z].valid ? key[z].valid + from[z] : NULL, key[z].bytes, key[z].from + from[z], key[z].len + from[z], n[z]);
+        v5c_release(c->tmp, mark);
+        from[0] = to[0]; from[1] = to[1];
+    }
+#undef AT
+    NEED(c, from[0] == f->spaces[space[0]][1] && from[1] == f->spaces[space[1]][1], "graph: nodes or edges in no graph");
+    NEED(c, nulls == q->nulls, "graph: null count");
+}
 int64_t v5c_trees(V5cFile *f, char *err, size_t errlen) {
     CALL(f, err, errlen);
     int64_t n = 0;
     for (uint32_t i = 0; i < f->nc; i++) {
         const V5cCol *q = &f->cols[i].c;
-        if (q->dtype == 0xED) { size_t mark = v5c_mark(&c); tree_column(&c, f, i); v5c_release(c.tmp, mark); n++; }
-        else if (q->role >= 15) NEED(&c, q->parent != NONE && f->cols[q->parent].c.dtype == 0xED, "tree: a part without a tree");
+        const V5cCol *p = q->parent == NONE ? NULL : &f->cols[q->parent].c;
+        if (q->dtype == 0xED || q->dtype == 0xEE) { size_t mark = v5c_mark(&c); (q->dtype == 0xED ? tree_column : graph_column)(&c, f, i); v5c_release(c.tmp, mark); n++; }
+        if (q->role >= 15) NEED(&c, p && (p->dtype == (q->role == 20 || q->role == 21 ? 0xEEu : 0xEDu) || (p->dtype == 0xEC && (p->role == 20 || p->role == 21))), "tree: a part without a tree or graph");
     }
     v5c_release(&f->tmp, 0);
     return n;

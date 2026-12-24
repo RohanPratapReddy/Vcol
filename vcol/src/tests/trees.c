@@ -86,7 +86,7 @@ static void same(const char *what, const Set *s, uint64_t start, uint64_t count)
     int rc = w5t_read(r, 0, start, count, 1, &t, er, sizeof er);
     CHECK(!rc, "%s: %s", what, er);
     if (rc) { w5r_close(r); return; }
-    CHECK(t.rows == count && t.nfields == 2 && t.has_kind && t.has_key && t.bfs == s->t.bfs && t.many == s->t.many, "%s: form", what);
+    CHECK(t.rows == count && t.d.nfields == 2 && t.d.has_kind && t.d.has_key && t.bfs == s->t.bfs && t.many == s->t.many, "%s: form", what);
     const uint64_t base = start ? s->ends[start - 1] : 0;
     int ok = 1, shape = 1, data = 1, walk = 1;
     for (uint64_t q = 0, a = 0; q < count && ok; a = t.ends[q++]) {
@@ -97,9 +97,9 @@ static void same(const char *what, const Set *s, uint64_t start, uint64_t count)
             uint64_t o = t.order ? t.order[a + i] : i; int64_t p = t.parent[a + i];
             if (o >= m) { shape = 0; break; }
             shape &= s->parent[f + o] == (p < 0 ? -1 : t.order ? (int64_t)t.order[a + (uint64_t)p] : p) && t.depth[a + i] == (p < 0 ? 0 : t.depth[a + (uint64_t)p] + 1) && (!t.slot || t.slot[a + i] == s->slot[f + o]);
-            data &= ((int64_t *)t.key.data)[a + i] == s->key[f + o] && ((int64_t *)t.fields[0].data)[a + i] == s->num[f + o] && (t.fields[1].valid ? t.fields[1].valid[a + i] : 1) == s->nval[f + o];
-            uint64_t x = a + i ? t.fields[1].ends[a + i - 1] : 0, y = f + o ? s->tend[f + o - 1] : 0, l = t.fields[1].ends[a + i] - x;
-            data &= l == s->tend[f + o] - y && !memcmp(t.fields[1].bytes + x, s->text + y, l);
+            data &= ((int64_t *)t.d.key.data)[a + i] == s->key[f + o] && ((int64_t *)t.d.fields[0].data)[a + i] == s->num[f + o] && (t.d.fields[1].valid ? t.d.fields[1].valid[a + i] : 1) == s->nval[f + o];
+            uint64_t x = a + i ? t.d.fields[1].ends[a + i - 1] : 0, y = f + o ? s->tend[f + o - 1] : 0, l = t.d.fields[1].ends[a + i] - x;
+            data &= l == s->tend[f + o] - y && !memcmp(t.d.fields[1].bytes + x, s->text + y, l);
         }
         if (m && m < 300) {                                           /* the steps: children of all nodes are all nodes but the roots, and the subtree holds them */
             uint64_t kids[300], sum = w5t_children(&t, q, UINT64_MAX, kids, 300);
@@ -339,6 +339,7 @@ static void special(void) {
     vu_report_free(&rep);
     set_free(&s);
 }
+#ifndef TREES_NO_MAIN
 static void large(const char *what, uint64_t n, int shape, int bfs, int mixed) {
     Set s;
     set_make(&s, 1, n, shape, mixed, 0, bfs);
@@ -352,7 +353,7 @@ int main(int n, char **a) {
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
     snprintf(path, sizeof path, "%s/trees_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
     const char *of = n > 3 ? a[3] : "rtld";
-    if (strchr(of, 'r')) { rules(); inputs(); special(); }
+    if (strchr(of, 'r')) { rules(); CHECK(!others, "a rule that the checker did not see"); inputs(); special(); }
     for (uint64_t k = 0; strchr(of, 't') && k < many / 5; k++) {
         Set s; char what[80];
         const int bfs = (int)(k % 2), st = bfs ? 0 : (int)(k / 2 % 3);
@@ -375,3 +376,4 @@ int main(int n, char **a) {
     printf("trees: %d checks, %d failed\n", good_ + bad_, bad_);
     return bad_ != 0;
 }
+#endif

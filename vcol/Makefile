@@ -119,18 +119,19 @@ rust-check: $(B)/safe $(B)/safe_rust
 	cd $(REPO) && $(B)/safe $(B)/safe_files && $(B)/safe_rust $(B)/safe_files_rust
 	VCOL_SAFE_FILES=$(B)/safe_files cargo test --release --locked --all-features --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
-# trees: both readers on files made by hand (SPEC 19.16)
-$(B)/trees: $(TOP)/src/tests/trees.c $(B)/vcol.o $(B)/check.o $(RUST)
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/trees.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+# trees and graphs: both readers on files made by hand (SPEC 19.16, 19.17)
+$(B)/trees $(B)/graphs: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	cd $(B) && TMPDIR=$(B) $(B)/trees
+	cd $(B) && TMPDIR=$(B) $(B)/graphs
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)

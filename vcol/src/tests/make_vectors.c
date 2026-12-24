@@ -389,6 +389,31 @@ static void gen_trees(const char *dir) {
     free(nb); free(ne);
 }
 
+/* one graph with 4 nodes, a null, one without nodes and one with a loop and parallel edges, in every form and direction (SPEC 19.17) */
+static void gen_graphs(const char *dir) {
+    static const uint64_t ne[4] = {4, 4, 4, 6}, ee[4] = {6, 6, 6, 9};
+    static const uint8_t valid[4] = {1, 0, 1, 1}, way[9] = {1, 0, 1, 1, 0, 0, 0, 1, 1};
+    static const int64_t s[9] = {2, 0, 1, 2, 0, 2, 1, 0, 0}, d[9] = {3, 2, 2, 0, 1, 3, 1, 1, 1}, id[6] = {10, 11, 12, 13, 10, 11};
+    static const double weight[9] = {0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5};
+    static const uint32_t kind[6] = {0, 1, 0, 1, 1, 0};
+    static const uint8_t lab[] = "useritem"; static const uint64_t lends[2] = {4, 8};
+    static const char *const names[4] = {"list", "out", "in", "both"};
+    W5In key = mk_num("key", 'i', 8, id, 6, NULL), f = mk_num("weight", 'f', 8, weight, 9, NULL), k = {0}, in[4];
+    k.name = (const uint8_t *)"kind"; k.name_len = 4; k.kind = W5I_LABELS; k.rows = 6; k.codes = kind; k.lbytes = lab; k.lends = lends; k.nlevels = 2;
+    W5GraphIn g[4];
+    memset(g, 0, sizeof g); memset(in, 0, sizeof in);
+    for (int j = 0; j < 4; j++) {
+        g[j].node_ends = ne; g[j].edge_ends = ee; g[j].source = s; g[j].target = d; g[j].form = W5G_LIST + j; g[j].directed = j == 1 ? W5G_UNDIRECTED : j == 2 ? W5G_MIXED : W5G_DIRECTED; g[j].mixed = way;
+        g[j].node_key = &key; g[j].node_kind = &k; g[j].edge_fields = &f; g[j].n_edge_fields = 1;
+        in[j].name = (const uint8_t *)names[j]; in[j].name_len = (uint32_t)strlen(names[j]); in[j].kind = W5I_GRAPH; in[j].rows = 4; in[j].valid = valid; in[j].graph = &g[j];
+    }
+    W5Write w = {0};
+    w.level = 3; w.read_speed = 100.0; w.partition_rows = 1u << 20; w.threads = 1;
+    char p[512], err[512] = "";
+    path_of(p, sizeof p, dir, "graphs.vcol");
+    must(w5_write(p, in, 4, &w, err, sizeof err), "graphs.vcol", err);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".dmp/conformance";
     gen_numeric(dir);
@@ -404,6 +429,7 @@ int main(int argc, char **argv) {
     gen_history(dir);
     gen_jpeg(dir);
     gen_trees(dir);
-    printf("generated 13 v5 conformance vectors in %s\n", dir);
+    gen_graphs(dir);
+    printf("generated 14 v5 conformance vectors in %s\n", dir);
     return 0;
 }

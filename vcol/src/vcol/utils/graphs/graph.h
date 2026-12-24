@@ -1,5 +1,5 @@
-/* graph.h: trees as values of a column (SPEC 19.16). Graphs follow. The code is tree.c, a part of vcol.c.
- * Vcol keeps a tree only in its own columns, never as a file or an object of another program. */
+/* graph.h: trees (SPEC 19.16) and graphs (SPEC 19.17) as values of a column. The code is tree.c and graph.c, parts of vcol.c.
+ * Vcol keeps a tree or a graph only in its own columns, never as a file or an object of another program. */
 #ifndef VCOL_GRAPH_H
 #define VCOL_GRAPH_H
 #include "../../vcol.h"
@@ -27,12 +27,16 @@ typedef struct W5TreeIn {
 } W5TreeIn;
 
 /* ---- reading */
+/* what nodes and edges have beside their place, one row each */
+typedef struct {
+    int has_kind, has_key; W5Val kind, key;
+    W5Val *fields; const uint8_t **names; uint32_t *name_len, nfields;                  /* the names belong to the file */
+} W5NodeData;
 typedef struct {
     uint64_t rows; uint8_t *valid; uint64_t *ends;      /* valid NULL: no nulls. Nodes of tree q: ends[q-1] .. ends[q] */
     int64_t *parent; uint32_t *depth;                   /* always both: number of the parent inside the tree (-1: a root), steps from the root */
     uint64_t *slot, *order;                             /* NULL: the column has none */
-    int has_kind, has_key; W5Val kind, key;
-    W5Val *fields; const uint8_t **names; uint32_t *name_len, nfields;                  /* the names belong to the file */
+    W5NodeData d;
     int bfs, many;
 } W5Tree;
 /* whole trees of rows [start, start + count) of column k; every rule of SPEC 19.16 for them is checked. with_fields 0: the structure only (kind, key and fields are left out) */
@@ -47,6 +51,41 @@ int w5t_field(W5R *r, uint32_t k, uint32_t j, uint64_t first, uint64_t n, W5Val 
 /* steps in a tree that was read (q: which of its rows, i: the node). Numbers are those inside the tree */
 uint64_t w5t_subtree(const W5Tree *t, uint64_t q, uint64_t i);                          /* depth first: the subtree is nodes i .. i + this. 0: breadth first, or no such node */
 uint64_t w5t_children(const W5Tree *t, uint64_t q, uint64_t i, uint64_t *out, uint64_t cap);    /* -> how many there are; the first cap of them in out. i = UINT64_MAX: the roots */
+
+/* ==== graphs: a column of kind W5I_GRAPH */
+
+/* ---- writing. rows and valid stand in the W5In; nodes and edges of all graphs one after the other here. Numbers of nodes count from 0 inside each graph. Nodes keep their order.
+ * Edges keep it in the form LIST; the other forms sort them, and the writer keeps the number each one had */
+enum { W5G_PAIRS, W5G_CSR, W5G_CSC, W5G_IDS };
+enum { W5G_AUTO, W5G_LIST, W5G_OUT, W5G_IN, W5G_BOTH };                 /* AUTO: OUT when the edges of directed graphs come sorted, else LIST */
+enum { W5G_DIRECTED, W5G_UNDIRECTED, W5G_MIXED };
+typedef struct W5GraphIn {
+    const uint64_t *node_ends, *edge_ends;  /* nodes of graph r: node_ends[r-1] .. node_ends[r] */
+    int given;                              /* which of these say where the edges are: */
+    const int64_t *source, *target;         /*   PAIRS */
+    const int64_t *start, *other;           /*   CSR (other = target), CSC (other = source): for every graph its nodes + 1 starts, counted from 0, then as many others as edges */
+    const W5In *source_id, *target_id;      /*   IDS: keys of nodes, of the type of node_key */
+    int directed; const uint8_t *mixed;     /* MIXED: 1 or 0 per edge */
+    int form, forget_order;
+    const W5In *node_kind, *node_key, *node_fields; uint32_t n_node_fields;
+    const W5In *edge_kind, *edge_key, *edge_fields; uint32_t n_edge_fields;
+} W5GraphIn;
+
+/* ---- reading */
+typedef struct {
+    uint64_t rows; uint8_t *valid; uint64_t *node_ends, *edge_ends;
+    int64_t *source, *target;                           /* always both, in the order of the file. Undirected edges: source <= target */
+    uint64_t *out, *in, *back;                          /* as stored, or NULL: per node the end of its leaving and arriving edges, and the edges sorted by target */
+    uint64_t *order; uint8_t *mixed;                    /* the number each edge had, or NULL; MIXED only */
+    W5NodeData nodes, edges;
+    int form, directed;
+} W5Graph;
+/* whole graphs of rows [start, start + count) of column k; every rule of SPEC 19.17 for them is checked. with_fields 0: the structure only */
+int w5g_read(W5R *r, uint32_t k, uint64_t start, uint64_t count, int with_fields, W5Graph *o, char *err, size_t errlen);
+void w5g_free(W5Graph *g);
+/* the edges at one node, without reading the graph. incoming 0: those that leave it, 1: those that arrive. edge: their numbers in the graph, other: the node at the other end; free both.
+ * The form must answer it: OUT and BOTH for leaving, IN and BOTH for arriving edges; else -1 with "not indexed" in err. The neighbours in an undirected graph are both answers together */
+int w5g_near(W5R *r, uint32_t k, uint64_t row, uint64_t node, int incoming, uint64_t **edge, uint64_t **other, uint64_t *n, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }
