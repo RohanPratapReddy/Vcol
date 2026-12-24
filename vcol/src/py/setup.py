@@ -91,7 +91,12 @@ def rust_check():
     if target:
         cmd += ["--target", target]
         out = os.path.join(out, target)
-    if subprocess.call(cmd):
+    env = dict(os.environ)
+    cl = shutil.which("cl") if sys.platform == "win32" and not is_mingw else None
+    link = os.path.join(os.path.dirname(cl), "link.exe") if cl else ""
+    if os.path.isfile(link):                     # in the shell of Git, "link.exe" is another program
+        env.setdefault("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", link)
+    if subprocess.call(cmd, env=env):
         raise SystemExit("vcol: the safe reader in Rust could not be built")
     for name in ("libvcol_safe_ffi.a", "vcol_safe_ffi.lib"):
         lib = os.path.join(out, "release", name)
@@ -133,7 +138,7 @@ class BuildExt(build_ext):
         for e in self.extensions:
             e.extra_objects = list(e.extra_objects) + [lib]
             if sys.platform == "win32":          # what Rust's standard library asks for
-                e.libraries = list(e.libraries) + ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"]
+                e.libraries = list(e.libraries) + ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]
             elif sys.platform.startswith("linux"):
                 e.libraries = list(e.libraries) + ["gcc_s"]
         build_ext.build_extensions(self)
