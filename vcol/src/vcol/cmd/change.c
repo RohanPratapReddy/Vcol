@@ -16,8 +16,8 @@ static int c_stdin_file(char **out, int *kind) {
     char *dir;
 #ifdef _WIN32
     char t[MAX_PATH + 1];
-    DWORD n = GetTempPathA(sizeof t, t);
-    dir = n && n < sizeof t ? c_dup(t, n) : c_dup(".\\", 2);
+    DWORD len = GetTempPathA(sizeof t, t);
+    dir = len && len < sizeof t ? c_dup(t, len) : c_dup(".\\", 2);
 #else
     const char *e = getenv("TMPDIR");
     e = e && *e ? e : "/tmp";

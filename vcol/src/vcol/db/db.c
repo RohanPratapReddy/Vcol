@@ -4136,20 +4136,31 @@ int vdb_next_id(Vdb *d, const char *table, const char *column, uint64_t count, i
     if (!rc) rc = vd_tab(d, x->r, table, &b, &t, err, errlen);
     if (!rc && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "numbers belong to the table, not to a partition");
     uint32_t no = rc ? 0 : t->no;
+    int64_t known = 0;
+    if (!rc) { WJDoc j; int64_t o = vt_json(t, &j); known = vj_int(&j, ov_get(&j, o, "next"), column, 0); wj_free(&j); }
     for (uint32_t k = 0; !rc && k < b->nt; k++) {
         if (vt_root(&b->t[k]) != no || !b->t[k].nseg) continue;
         W5Many *s = vt_open_tab(x->file, x->r, b, &b->t[k], err, errlen);
         int64_t c = s ? w5set_find_name(s, (const uint8_t *)column, (uint32_t)strlen(column)) : -1;
         if (!s) rc = vu_classify(0, err);
         else if (c < 0) rc = vu_fail(err, errlen, VU_E_SCHEMA, "no column '%s'", column);
-        for (uint64_t at = 0; !rc && at < s->rows; at += KEY_BATCH) {
+        /* what was given out before is known: only larger numbers, that somebody wrote himself, are looked for */
+        uint64_t *ids = NULL, rows = s->rows;
+        if (!rc && known > 0 && vk_whole(s, (uint32_t)c)) {
+            char lo[24], e[200]; int n = snprintf(lo, sizeof lo, "%lld", (long long)known); uint32_t w = w5set_col_dtype(s, (uint32_t)c);
+            const char *hi = w >= 0x50 ? "18446744073709551615" : "9223372036854775807"; uint64_t some;
+            if (!w5set_find(s, (uint32_t)c, (const uint8_t *)lo, (uint64_t)n, (const uint8_t *)hi, strlen(hi), &ids, &some, e, sizeof e)) { rows = some; if (top < known - 1) top = known - 1; if (!ids) ids = (uint64_t *)edit_xmalloc(8); }
+        }
+        for (uint64_t at = 0; !rc && at < rows; at += KEY_BATCH) {
             W5Val v;
-            uint64_t n = s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH;
-            if (w5set_values(s, (uint32_t)c, at, n, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+            uint64_t n = rows - at < KEY_BATCH ? rows - at : KEY_BATCH;
+            uint32_t col = (uint32_t)c;
+            if (ids ? w5set_take(s, &col, 1, ids + at, n, &v, err, errlen) : w5set_values(s, col, at, n, &v, err, errlen)) { rc = vu_classify(0, err); break; }
             if (v.kind != W5V_NUMBERS || (v.k != 'i' && v.k != 'u')) rc = vu_fail(err, errlen, VU_E_SCHEMA, "column '%s' has no whole numbers", column);
             else { W5A a = w5a(v.data, n, v.w, v.k); for (uint64_t q = 0; q < n && !rc; q++) { if (v.valid && !v.valid[q]) continue; if (v.k == 'u' && w5a_u(a, q) > (uint64_t)INT64_MAX) rc = vu_fail(err, errlen, VU_E_LIMIT, "column '%s' has no larger number left", column); else { int64_t z = v.k == 'u' ? (int64_t)w5a_u(a, q) : w5a_i(a, q); if (z > top) top = z; } } }
             w5v_free(&v);
         }
+        free(ids);
         w5set_close(s);
     }
     if (!rc) {
@@ -4373,6 +4384,7 @@ static int vr_copy(const char *src, const char *dst, char *err, size_t errlen) {
     vr_free(r);
     return rc;
 }
+static int vr_waits(const char *file, char *err, size_t errlen) { VReg *r = vr_look(file, err, errlen); int w = r ? r->salt != 0 : vu_classify(0, err); vr_free(r); return w; }
 static int vdb_backup_go(const char *path, const char *dst, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;

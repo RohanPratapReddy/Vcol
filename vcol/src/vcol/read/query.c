@@ -1328,7 +1328,7 @@ static int doc_match_node(const WJDoc *d, uint64_t x, const uint8_t *low, uint64
     if (!wj_dump(d, x, 0, &t)) {
         const uint8_t *p = t.p; uint64_t m = t.n;
         int b = m == 4 && !memcmp(p, "true", 4) ? 1 : m == 5 && !memcmp(p, "false", 5) ? 0 : -1;
-        __int128 v, lo, hi; double f, fl, fh;
+        __int128 v, lo = 0, hi = 0; double f, fl, fh;
         if (b >= 0 || parse_int(p, m, &v)) {
             if (b >= 0) v = b;
             int l = b >= 0 && ll == 4 && !memcmp(low, "true", 4) ? 1 : b >= 0 && ll == 5 && !memcmp(low, "false", 5) ? 0 : -1;

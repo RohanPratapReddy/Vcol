@@ -395,29 +395,34 @@ def terminal(v):
         assert text in seen, (text, seen[-600:])
         seen = seen[seen.index(text) + len(text):]
 
-    until(b"main sql> ")
+    prompt = b"\x1b[?2004h\rmain sql> "  # a new line; every key draws the words again
+    until(prompt)
     os.write(fd, b"SELECT * FROM parc\t")
     until(b"parcels")
     os.write(fd, b" WHERE sta\t")
     until(b"state")
     os.write(fd, b" = 'new'\x01\x05;\r")
     until(b"new")
-    until(b"main sql> ")
+    until(prompt)
     os.write(fd, "SELECT 'xü'\x7f\x7fy';\r".encode())
     until(b"xy")
-    until(b"main sql> ")
+    until(prompt)
     os.write(fd, b"\x1b[A\x1b[A\r")  # the first command again
     until(b"new")
-    until(b"main sql> ")
+    until(prompt)
     os.write(fd, b"SELECT\r")
     until(b"main sql. ")
     os.write(fd, b"\x03")
     until(b"^C")
-    until(b"main sql> ")
+    until(prompt)
+    os.write(fd, b"SELECT count(*) + 40 AS a FROM parcels;\rSELECT 7 * 11 AS b;\rSELECT 7 * 13 AS c;\r")  # typed ahead: nothing is lost
+    until(b"77")
+    until(b"91")
+    until(prompt)
     os.write(fd, b"WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100000000) SELECT count(*) FROM t;\r")
     time.sleep(3 if WRAP else 0.7)
     os.write(fd, b"\x03")
-    until(b"main sql> ")
+    until(prompt)
     os.write(fd, b"\\q\r")
     end = time.time() + 60
     while time.time() < end:

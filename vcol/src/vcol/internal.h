@@ -32,6 +32,7 @@ struct Change_;
 static inline int vt_is(const char *path) { return strchr(path, VT_SEP) != NULL; }
 static char *vt_file(const char *path);                               /* its file; free() */
 static int vr_copy(const char *src, const char *dst, char *err, size_t errlen);      /* one state of a database file, all of it in one new file */
+static int vr_waits(const char *file, char *err, size_t errlen);        /* 1: commits stand in its WAL, 0: all is in the file; else an error */
 static int vr_mark(const char *file, uint64_t m[4]);                  /* which state the file is in: inode, WAL, size and time. 0: could not be read */
 static void lib_fork_watch(void);                                     /* once: a child that was forked gets fresh locks */
 static int vr_is(const char *path);                                   /* 1: a database file (trailer version 5) */

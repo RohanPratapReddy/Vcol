@@ -311,6 +311,12 @@ static void part_lookups(void) {                                     /* a condit
         {.name = (const uint8_t *)"u", .name_len = 1, .rows = N, .kind = W5I_NUMBERS, .values = u, .nk = 'u', .nw = 8}, {.name = (const uint8_t *)"t", .name_len = 1, .rows = N, .kind = W5I_TEXT, .bytes = (const uint8_t *)text, .ends = ends}};
     W5Op o = {.op = W5OP_APPEND, .in = c, .ncols = 4};
     CHECK(!vdb_create(d, &(VdbTable){.name = "l"}, e, sizeof e) && !vdb_change(d, "l", &o, 1, e, sizeof e), "%s", e);
+    int64_t f = 0;                                                   /* numbers that are given out: also after somebody wrote a larger one himself */
+    CHECK(!vdb_next_id(d, "l", "id", 5, &f, e, sizeof e) && f == N, "%lld %s", (long long)f, e);
+    CHECK(!vdb_next_id(d, "l", "id", 1, &f, e, sizeof e) && f == N + 5, "%lld %s", (long long)f, e);
+    CHECK(!sql(d, "INSERT INTO l VALUES (25000, 1, 1, 'x'), (24000, 1, 1, 'x')", e) && !vdb_next_id(d, "l", "id", 1, &f, e, sizeof e) && f == 25001, "%lld %s", (long long)f, e);
+    CHECK(!vdb_next_id(d, "l", "v", 1, &f, e, sizeof e) && f == 200 && !vdb_next_id(d, "l", "v", 1, &f, e, sizeof e) && f == 201, "%lld %s", (long long)f, e);
+    CHECK(vdb_next_id(d, "l", "u", 1, &f, e, sizeof e) == VU_E_LIMIT, "a number above the largest: %s", e);
     static const char *const op[] = {"=", "<", "<=", ">", ">="};
     for (int state = 0; state < 3; state++) {                         /* as it was written, with changes over it, inside a transaction */
         if (state == 1) CHECK(!sql(d, "UPDATE l SET v = 7, t = 't5' WHERE id % 1000 = 3", e) && !sql(d, "DELETE FROM l WHERE id % 1000 = 5", e), "%s", e);
@@ -334,6 +340,20 @@ static void part_lookups(void) {                                     /* a condit
     }
     vdb_close(d, e, sizeof e);
 }
+static void part_moved(void) {                                       /* a database that is moved keeps the commits that are only in its WAL, and its notes */
+    for (int k = 0; k < 4; k++) {
+        char e[300], to[800]; int stale; WJBuf o = {0};
+        fresh(k & 1, 10); Vdb *d = open_db(0);
+        CHECK(d && !add(d, "a", 5, e) && !add(d, "a", 5, e) && !vdb_note_set(d, "a", "{\"views\":[1]}", e, sizeof e), "%s", e);
+        snprintf(to, sizeof to, "%s.moved", db);
+        if (k & 2) { FILE *f = fopen(to, "w"); fputs("old", f); fclose(f); }
+        CHECK(!vu_move(db, to, k & 2 ? VU_REPLACE : VU_CREATE, e, sizeof e), "move: %s", e);
+        vdb_close(d, e, sizeof e); d = NULL;
+        CHECK(access(db, F_OK) && !vdb_open(to, NULL, &d, e, sizeof e) && vdb_rows(d, "a", e, sizeof e) == 11 && vdb_note_get(d, "a", &o, &stale, e, sizeof e) == 1, "after the move: %s", e);
+        CHECK(d && !add(d, "a", 1, e) && vdb_rows(d, "a", e, sizeof e) == 12, "write after the move: %s", e);
+        free(o.p); vdb_close(d, e, sizeof e);
+    }
+}
 static void part_wiped(void) {                                       /* what was deleted is not in the file any more, also when dead places lie side by side */
     char e[300]; fresh(0, 10); Vdb *d = open_db(0);
     CHECK(!sql(d, "CREATE TABLE s (id int, t text)", e), "%s", e);
@@ -347,7 +367,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

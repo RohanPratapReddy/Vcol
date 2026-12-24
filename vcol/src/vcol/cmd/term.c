@@ -94,12 +94,12 @@ static char *c_hidden(const char *ask) {
     if (fd < 0) return NULL;
     if (tcgetattr(fd, &was)) { close(fd); return NULL; }
     now = was; now.c_lflag &= ~(tcflag_t)(ECHO | ISIG);                /* no signal in between: the echo would stay off */
-    tcsetattr(fd, TCSAFLUSH, &now);
+    tcsetattr(fd, TCSADRAIN, &now);                                   /* not FLUSH: what was typed or pasted while a command ran is kept */
     char *out = (char *)c_get(2048);
     size_t n = 0; char ch; int64_t r; int left = 0;
     if (v9_write(fd, ask, strlen(ask)) < 0) left = 1;
     while (!left && (r = v9_read(fd, &ch, 1)) != 0) { if (r < 0) { if (errno == EINTR) continue; left = 1; } else if (ch == 3) left = 1; else if (ch == '\n' || ch == '\r') break; else if (n < 2047) out[n++] = ch; }
-    tcsetattr(fd, TCSAFLUSH, &was);
+    tcsetattr(fd, TCSADRAIN, &was);
     if (v9_write(fd, "\n", 1) < 0) left = 1;
     close(fd);
     if (left) { memset(out, 0, 2048); free(out); return NULL; }

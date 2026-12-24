@@ -767,12 +767,24 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
     int rc = vu_lock(swap ? dst : src, 10000, &one, err, errlen);
     if (rc) return rc;
     if (!(rc = vu_lock(swap ? src : dst, 10000, &two, err, errlen))) {
-        int gone = 0;
-        if (mode == VU_REPLACE) { if (!v9_rename_replace(src, dst)) gone = 1; else if (errno != EXDEV) rc = VU_SYS(dst); }
+        int gone = 0, wal = 0, base = vr_is(src) > 0;
+        if (base) { wal = vr_waits(src, err, errlen); if (wal < 0) rc = wal; }
+        if (rc) { }
+        else if (wal) {                                              /* the last commits are in its WAL: they go into the new file */
+            VuStage s;
+            if (!(rc = vu_stage_open(dst, &s, err, errlen))) { if ((rc = vr_copy(src, s.tmp, err, errlen))) vu_stage_abort(&s); else rc = vu_commit(&s, mode, NULL, 1, err, errlen); }
+        } else if (mode == VU_REPLACE) { if (!v9_rename_replace(src, dst)) gone = 1; else if (errno != EXDEV) rc = VU_SYS(dst); }
         else if (v9_link(src, dst)) rc = errno == EEXIST ? vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", dst) : 1;      /* 1: no hard links here, copied below */
-        if (!rc && mode == VU_REPLACE && !gone) rc = 1;
+        if (!rc && mode == VU_REPLACE && !gone && !wal) rc = 1;
         if (rc == 1) rc = vu_copy_as(src, dst, mode, 1, err, errlen);
         if (!rc && !gone && v9_unlink(src) && errno != ENOENT) rc = VU_SYS(src);
+        if (!rc && (base || there)) {                                /* its notes go along; a WAL belongs to nobody now */
+            char *x = vu_join(src, ".wal"), *y = vu_join(dst, ".wal"), *p = vu_join(src, ".db"), *q = vu_join(dst, ".db");
+            if (base) v9_unlink(x);
+            v9_unlink(y);
+            if (base && v9_rename_replace(p, q) && errno != ENOENT && (errno != EXDEV || vu_copy_as(p, q, VU_REPLACE, 1, err, errlen) || v9_unlink(p))) rc = VU_SYS(p);
+            free(x); free(y); free(p); free(q);
+        }
         if (!rc) { char *d = vu_dir_of(dst), *e = vu_dir_of(src); v9_fsync_dir(d); v9_fsync_dir(e); free(d); free(e); }
         vu_unlock(&two);
     }

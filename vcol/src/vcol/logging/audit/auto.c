@@ -153,6 +153,7 @@ int vcol_audit_running(uint64_t *events, uint64_t *missed) {
     return __atomic_load_n(&vlog_auditing, __ATOMIC_RELAXED);
 }
 
+#ifndef _WIN32
 /* in the child of a fork: the file belongs to the parent. Its descriptors are closed, or the child would keep the lock after the parent has ended. Only stores and close() here.
  * The changes of the child are missed, and that is told, until it calls vcol_audit_start with a file of its own */
 static void vaud_forked(void) {
@@ -164,6 +165,7 @@ static void vaud_forked(void) {
     vaud_own.told = 0; vaud_own.unsaid = 0;
     vlog_auditing = 2;
 }
+#endif
 /* VCOL_AUDIT=<file>, VCOL_AUDIT_KEY=<private key without a password>, VCOL_AUDIT_ACTOR=<name>. With vlog_inside, once in a process */
 static void vaud_from_env(void) {
     char why[400] = "";
