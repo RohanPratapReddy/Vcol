@@ -231,9 +231,29 @@ static inline int pthread_rwlock_unlock(pthread_rwlock_t *l) {
 }
 
 /* ------------------------------------------------------------------ files */
-typedef struct _stat64 V9Stat;
-#define v9_fstat(fd, st) _fstat64((fd), (st))
-#define v9_stat(path, st) _stat64((path), (st))
+/* The C library says st_ino 0 for every file, and for st_dev the drive or, for an open file, the number of its handle. Who asks whether two names are one file needs what
+ * the file system says: the volume and the index of the file */
+typedef struct { uint64_t st_ino, st_dev; int64_t st_size, st_mtime; unsigned st_mode; } V9Stat;
+static inline void v9_stat_from(HANDLE h, const struct _stat64 *s, V9Stat *st) {
+    BY_HANDLE_FILE_INFORMATION i;
+    memset(st, 0, sizeof *st);
+    st->st_size = s->st_size; st->st_mtime = s->st_mtime; st->st_mode = s->st_mode;
+    if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &i)) { st->st_ino = (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow; st->st_dev = i.dwVolumeSerialNumber; }
+}
+static inline int v9_fstat(int fd, V9Stat *st) {
+    struct _stat64 s;
+    if (_fstat64(fd, &s)) { memset(st, 0, sizeof *st); return -1; }
+    v9_stat_from((HANDLE)_get_osfhandle(fd), &s, st);
+    return 0;
+}
+static inline int v9_stat(const char *path, V9Stat *st) {
+    struct _stat64 s;
+    if (_stat64(path, &s)) { memset(st, 0, sizeof *st); return -1; }
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);      /* the flag: folders too */
+    v9_stat_from(h, &s, st);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return 0;
+}
 #define V9_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #define V9_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #ifndef O_BINARY

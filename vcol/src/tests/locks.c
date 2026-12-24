@@ -370,6 +370,30 @@ static void part_writer(void) {                                      /* the stre
         free(a); vdb_close(d, e, sizeof e);
     }
 }
+static void *makes(void *arg) {                                      /* new databases, one after the other */
+    long me = (long)arg; char p[800], e[300] = ""; int64_t v[20] = {0};
+    W5In c = {.name = (const uint8_t *)"v", .name_len = 1, .rows = 20, .kind = W5I_NUMBERS, .values = v, .nk = 'i', .nw = 8};
+    for (int k = 0; k < 60; k++) {
+        Vdb *d = NULL; snprintf(p, sizeof p, "%s.t%ld-%d", db, me, k);
+        int rc = vdb_open(p, &(VdbOpt){.create = 1}, &d, e, sizeof e);
+        if (!rc) rc = vdb_create(d, &(VdbTable){.name = "a", .cols = &c, .ncols = 1}, e, sizeof e);
+        if (d) { int64_t n = vdb_rows(d, "a", e, sizeof e); if (!rc && n != 20) { rc = -1; snprintf(e, sizeof e, "%lld rows, not 20", (long long)n); } vdb_close(d, e, sizeof e); }
+        if (rc) { bad((int)me, "a new database", e); return NULL; }
+    }
+    return NULL;
+}
+static void part_create(void) {                                      /* threads that make databases do not close the files of each other, nor handle 0 of the program */
+    fresh(0, 10);
+    int was = dup(0), null = open("/dev/null", O_RDONLY); dup2(null, 0); close(null);      /* handle 0 is there, whatever this was started with */
+    char e[300]; Vdb *d = NULL; char p[800]; snprintf(p, sizeof p, "%s.one", db);
+    CHECK(!vdb_open(p, &(VdbOpt){.create = 1}, &d, e, sizeof e), "%s", e); vdb_close(d, e, sizeof e);
+    CHECK(fcntl(0, F_GETFD) != -1, "making a database closed handle 0");
+    close(0);                                                        /* and now files of the library get that number */
+    pthread_t t[6]; for (long k = 0; k < 6; k++) pthread_create(&t[k], NULL, makes, (void *)k);
+    for (int k = 0; k < 6; k++) pthread_join(t[k], NULL);
+    CHECK(!sh->why[0], "%s", sh->why);
+    if (was >= 0) { dup2(was, 0); close(was); }
+}
 static void part_moved(void) {                                       /* a database that is moved keeps the commits that are only in its WAL, and its notes */
     for (int k = 0; k < 4; k++) {
         char e[300], to[800]; int stale; WJBuf o = {0};
@@ -397,7 +421,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

@@ -94,15 +94,16 @@ static int vr_is_fd(int fd) {
 
 /* before the first byte is written behind the end, path.lock says where the end was: a writer that dies in between leaves a file that can be told from one that was cut short */
 #define VR_NOTE 32
+/* -> 1: read, 0: there is none, -1: not whole, somebody may just be writing it */
 static int vr_note_get(const char *file, uint64_t *size, uint64_t *gen) {
     char *lp = vu_join(file, ".lock");
     int fd = v9_open(lp, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     uint8_t b[VR_NOTE];
     free(lp);
     if (fd < 0) return 0;
-    int ok = v9_pread(fd, b, VR_NOTE, 0) == VR_NOTE && !memcmp(b, "VNT5", 4) && box_crc(b, 24) == box_g32(b + 24);
+    int all = v9_pread(fd, b, VR_NOTE, 0) == VR_NOTE, ok = !all ? 0 : !memcmp(b, "VNT5", 4) && box_crc(b, 24) == box_g32(b + 24) ? 1 : -1;
     v9_close_fd(fd);
-    if (ok) { *size = box_g64(b + 8); *gen = box_g64(b + 16); }
+    if (ok > 0) { *size = box_g64(b + 8); *gen = box_g64(b + 16); }
     return ok;
 }
 static int vr_note_put(const char *file, uint64_t size, uint64_t gen) {
@@ -132,8 +133,9 @@ static uint64_t vr_end(int fd, const char *file) {
         if (v9_fstat(fd, &st)) return 0;
         uint64_t n = (uint64_t)st.st_size;
         if (n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n)) return n;
-        if (!vr_note_get(file, &size, &gen)) return 0;
-        if (size >= 72 && size < n && v9_pread(fd, t, 72, size - 72) == 72 && vr_ends(t, size) && box_g64(t + 16) == gen) return size;
+        int note = vr_note_get(file, &size, &gen);
+        if (!note) return 0;
+        if (note > 0 && size >= 72 && size < n && v9_pread(fd, t, 72, size - 72) == 72 && vr_ends(t, size) && box_g64(t + 16) == gen) return size;
         v9_sleep_ms(k < 5 ? 0 : 1);
     }
     return 0;
@@ -165,6 +167,7 @@ int vdb_is(const char *path) { return path && vr_is(path); }
 static void vrules_free(struct VRules *r);
 static void vr_tab_free(VrTab *t) { free(t->seg); free(t->head); free(t->name); vrules_free(t->rules); }
 static void vr_db_free(VrDb *d) { for (uint32_t k = 0; k < d->nt; k++) vr_tab_free(&d->t[k]); free(d->t); free(d->pg); free(d->head); free(d->name); }
+static VReg *vr_none(void) { VReg *r = (VReg *)edit_xcalloc(sizeof *r); r->fd = r->rfd = r->walfd = -1; return r; }      /* 0 is a handle like any other: vr_free would close that of somebody else */
 static void vr_free(VReg *r) {
     if (!r) return;
     for (uint32_t k = 0; k < r->ndb; k++) vr_db_free(&r->db[k]);
@@ -415,8 +418,7 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
 
 static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
     const VSnap *sn = vt_snap && !strcmp(vt_snap->file, file) ? vt_snap : NULL;
-    VReg *r = (VReg *)edit_xcalloc(sizeof *r);
-    r->walfd = r->rfd = -1;
+    VReg *r = vr_none();
     r->fd = v9_open(file, ((rw ? O_RDWR : O_RDONLY) | O_CLOEXEC) | O_BINARY);
     V9Stat st;
     uint8_t t[72], *b = NULL;
@@ -2643,8 +2645,7 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
     int rc = vr_name_ok(dn, err, errlen);
     if (rc) return rc;
     V9Stat st;
-    VReg *r = (VReg *)edit_xcalloc(sizeof *r);
-    r->fd = r->walfd = -1;
+    VReg *r = vr_none();
     if (v9_random_bytes(r->id, 16)) { vr_free(r); return vu_fail(err, errlen, VU_E_IO, "no random bytes"); }
     if (v9_stat(path, &st)) {
         VuStage g;
