@@ -99,7 +99,7 @@ static inline void sha_init(Sha *s) {
     static const uint32_t i0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     memcpy(s->h, i0, sizeof i0); s->len = 0; s->fill = 0; s->big = NULL;
 }
-/* for a lot of data; ends with sha_final, also after an error */
+/* OpenSSL's, twice as fast at any size; ends with sha_final, also after an error */
 static inline void sha_init_big(Sha *s) {
     sha_init(s);
     s->big = EVP_MD_CTX_new();
@@ -124,7 +124,7 @@ static inline void sha_final(Sha *s, uint8_t out[32]) {
     sha_update(s, lb, 8);
     for (int i = 0; i < 8; i++) { out[4 * i] = (uint8_t)(s->h[i] >> 24); out[4 * i + 1] = (uint8_t)(s->h[i] >> 16); out[4 * i + 2] = (uint8_t)(s->h[i] >> 8); out[4 * i + 3] = (uint8_t)s->h[i]; }
 }
-static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; if (n < 16384) sha_init(&s); else sha_init_big(&s); sha_update(&s, p, n); sha_final(&s, out); }
+static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; sha_init_big(&s); sha_update(&s, p, n); sha_final(&s, out); }
 
 static inline uint32_t crc32_of(const uint8_t *p, uint64_t n) {
     uint32_t c = (uint32_t)crc32(0L, Z_NULL, 0);

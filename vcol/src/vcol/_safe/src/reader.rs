@@ -165,29 +165,31 @@ fn fixed_values(v: &Visible, b: &[u8], l: &Limits) -> Result<u64> {
     Ok(nulls)
 }
 
-/// Runs `f(0 .. n)` on several threads when there is much to do; the error with the lowest number is the one that is returned.
-fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, big: bool, f: F) -> Result<()> {
-    let threads = if big { std::thread::available_parallelism().map_or(1, usize::from).min(8).min(n) } else { 1 };
+/// Runs `f(0 .. n)` on up to `most` threads, this one among them; the error with the lowest number is the one that is returned.
+fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, most: usize, f: F) -> Result<()> {
+    let threads = if most > 1 { std::thread::available_parallelism().map_or(1, usize::from).min(most).min(n) } else { 1 };
     if threads < 2 {
         return (0..n).try_for_each(f);
     }
     let (next, first) = (AtomicUsize::new(0), Mutex::new(None::<(usize, Error)>));
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= n {
-                    break;
-                }
-                if let Err(e) = f(k) {
-                    next.store(n, Ordering::Relaxed);
-                    let mut m = first.lock().unwrap_or_else(|p| p.into_inner());
-                    if m.as_ref().map_or(true, |x| k < x.0) {
-                        *m = Some((k, e));
-                    }
-                }
-            });
+    let work = || loop {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        if k >= n {
+            break;
         }
+        if let Err(e) = f(k) {
+            next.store(n, Ordering::Relaxed);
+            let mut m = first.lock().unwrap_or_else(|p| p.into_inner());
+            if m.as_ref().map_or(true, |x| k < x.0) {
+                *m = Some((k, e));
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();                                                        // this thread, too
     });
     first.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), |(_, e)| Err(e))
 }
@@ -281,12 +283,10 @@ fn check_chunk(p: &Part, q: u64, c: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn check_block(l: &Layout, i: usize, b: &[u8], sha: Sha256Fn) -> Result<()> {
-    let p = &l.parts[i];
-    need!(sha(b) == p.sha, Error::DigestMismatch { region: "S5: a partition" });
-    check_tables(l, p, b)?;
+/// The chunks `from .. to` of a partition: lengths, checksums, and values that lie inside of the bounds of the level table.
+fn check_chunks(l: &Layout, p: &Part, b: &[u8], from: u64, to: u64) -> Result<()> {
     let leaves = p.blobs.min(8 + up(4 * p.cols.len() as u64, 8)? + (1..u32::from(p.levels) - 1).map(|k| 16 * p.cols.len() as u64 * header::nodes(p.chunks, k)).sum::<u64>());
-    for q in 0..p.chunks {
+    for q in from..to {
         let c = slice(b, p.chunk_at(q), p.chunk_len(q))?;
         check_chunk(p, q, c)?;
         if !p.level_table {
@@ -342,26 +342,8 @@ pub fn load(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-impl SafeFile {
-    pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Self> {
-        Self::open_buf(load(path.as_ref(), options.limits.max_file_bytes)?, options)
-    }
-    /// Opens a file that must be signed by one of `keys`, with the signature inside of it or the one in `signature`.
-    pub fn open_verified(path: impl AsRef<Path>, keys: &[PublicKey], signature: Option<&Path>) -> Result<Self> {
-        need!(!keys.is_empty(), Error::BadSignature { detail: "no key is trusted".into() });
-        let signature = signature.map(|p| load(p, sign::MAX_DETACHED)).transpose()?;
-        Self::open(path, &OpenOptions { keys: keys.to_vec(), signature, ..Default::default() })
-    }
-    /// The checked bytes themselves, without a signature block.
-    pub fn into_bytes(mut self) -> Vec<u8> {
-        self.bytes.truncate(self.size);
-        self.bytes
-    }
-}
-impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
-    /// Checks everything there is to check; an error means that nothing about the file is known to be true.
-    pub fn open_buf(bytes: B, options: &OpenOptions) -> Result<Self> {
-        let all = bytes.as_ref();
+impl<'a> SafeFile<&'a [u8]> {
+    fn check(all: &'a [u8], options: &OpenOptions) -> Result<Self> {
         let l = options.limits;
         Limits::check("the file", all.len() as u64, l.max_file_bytes)?;
         for (tail, what) in [(CONTAINER_TAIL, "S1: a table with changes or a database"), (FEC_TAIL, "S1: it has an error correction block")] {
@@ -382,31 +364,96 @@ impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
         let size = image.len() as u64;
         let footer = slice(image, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
         let ft = Footer::parse(footer, size, &l)?;
+        let sha = options.sha256.unwrap_or(sha256);
+        let most = match size { 0..=0x7FFF => 1, 0x8000..=0xF_FFFF => 2, _ => 8 };       // a thread costs as much as hashing some 10 KB
+        let data = slice(image, ft.dstart, (size - FOOTER_LEN).saturating_sub(ft.dstart))?;
+        // the digest of all data is the longest job and cannot be divided, so it starts first, beside the look at the header
+        std::thread::scope(|s| {
+            let digest = (most > 1).then(|| s.spawn(move || sha(data)));
+            let out = Self::check_parts(all, image, &ft, options, signed, if most > 2 { most - 1 } else { 1 })?;
+            let digest = match digest {
+                Some(t) => t.join().map_err(|_| bad("data", "its digest could not be computed"))?,
+                None => sha(data),
+            };
+            need!(digest == out.layout.data_sha, Error::DigestMismatch { region: "S5: data" });
+            Ok(out)
+        })
+    }
+    /// All but the signature and the digest of the data.
+    fn check_parts(all: &'a [u8], image: &'a [u8], ft: &Footer, options: &OpenOptions, signed: Option<Signed>, most: usize) -> Result<Self> {
+        let (l, size) = (options.limits, image.len() as u64);
+        let footer = slice(image, size - FOOTER_LEN, FOOTER_LEN)?;
         let head = slice(image, 0, ft.dstart)?;
-        let mut layout = header::parse(head, slice(image, ft.master, ft.master_len)?, footer, &ft, size, &l)?;
+        let sha = options.sha256.unwrap_or(sha256);
+        let mut layout = header::parse(head, slice(image, ft.master, ft.master_len)?, footer, ft, size, &l, sha)?;
         let area = slice(image, layout.area, layout.area_len)?;
         let columns = profile::check(&mut layout, area, &l)?;
         let hashes = integrity::record(&layout)?.map(|r| Hashes::parse(r, &layout.parts)).transpose()?;
         if let Some(h) = &hashes {
             check_sha256(area, &h.programs, "vcol.hashes")?;
         }
-        let out = SafeFile { size: size as usize, bytes, layout, columns, limits: l, signed };
+        let out = SafeFile { size: size as usize, bytes: all, layout, columns, limits: l, signed };
         let image = out.image();
-        let big = size >= 1 << 20;
-        let sha = options.sha256.unwrap_or(sha256);
-        each(out.layout.parts.len() + 1, big, |k| {
-            let Some(i) = k.checked_sub(1) else {
-                let data = slice(image, out.layout.dstart, size - FOOTER_LEN - out.layout.dstart)?;
-                need!(sha(data) == out.layout.data_sha, Error::DigestMismatch { region: "S5: data" });
-                return Ok(());
-            };
-            let p = &out.layout.parts[i];
-            let block = slice(image, p.off, p.len)?;
-            check_block(&out.layout, i, block, sha)?;
-            hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, p, block))
+        // Everything side by side, the long jobs (one digest is one job) first: nothing leaves this function before all of it is right.
+        enum Job {
+            Digest(usize),
+            Record(usize),
+            Tables(usize),
+            Chunks(usize, u64, u64),
+            Values(usize),
+        }
+        const PIECE: u64 = 4 << 20;                                      // bytes of chunks in one job, about
+        let parts = &out.layout.parts;
+        let mut jobs: Vec<Job> = (0..parts.len()).map(Job::Digest).collect();
+        if hashes.is_some() {
+            jobs.extend((0..parts.len()).map(Job::Record));
+        }
+        jobs.extend((0..out.columns.len()).map(Job::Values));
+        for (i, p) in parts.iter().enumerate() {
+            jobs.push(Job::Tables(i));
+            let step = if p.chunks == 0 { 1 } else { (PIECE / p.chunk_len(0).max(1)).max(1) };
+            let mut q = 0;
+            while q < p.chunks {
+                let to = q.saturating_add(step).min(p.chunks);
+                jobs.push(Job::Chunks(i, q, to));
+                q = to;
+            }
+        }
+        let block = |i: usize| slice(image, parts[i].off, parts[i].len);
+        each(jobs.len(), most, |k| match jobs[k] {
+            Job::Digest(i) => {
+                need!(sha(block(i)?) == parts[i].sha, Error::DigestMismatch { region: "S5: a partition" });
+                Ok(())
+            }
+            Job::Record(i) => hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, &parts[i], block(i)?)),
+            Job::Tables(i) => check_tables(&out.layout, &parts[i], block(i)?),
+            Job::Chunks(i, from, to) => check_chunks(&out.layout, &parts[i], block(i)?, from, to),
+            Job::Values(k) => out.check_values(&out.columns[k]),
         })?;
-        each(out.columns.len(), big, |k| out.check_values(&out.columns[k]))?;
         Ok(out)
+    }
+}
+impl SafeFile {
+    pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Self> {
+        Self::open_buf(load(path.as_ref(), options.limits.max_file_bytes)?, options)
+    }
+    /// Opens a file that must be signed by one of `keys`, with the signature inside of it or the one in `signature`.
+    pub fn open_verified(path: impl AsRef<Path>, keys: &[PublicKey], signature: Option<&Path>) -> Result<Self> {
+        need!(!keys.is_empty(), Error::BadSignature { detail: "no key is trusted".into() });
+        let signature = signature.map(|p| load(p, sign::MAX_DETACHED)).transpose()?;
+        Self::open(path, &OpenOptions { keys: keys.to_vec(), signature, ..Default::default() })
+    }
+    /// The checked bytes themselves, without a signature block.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.size);
+        self.bytes
+    }
+}
+impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
+    /// Checks everything there is to check; an error means that nothing about the file is known to be true.
+    pub fn open_buf(bytes: B, options: &OpenOptions) -> Result<Self> {
+        let SafeFile { size, layout, columns, limits, signed, .. } = SafeFile::<&[u8]>::check(bytes.as_ref(), options)?;
+        Ok(SafeFile { bytes, size, layout, columns, limits, signed })
     }
 
     fn image(&self) -> &[u8] {
@@ -594,7 +641,7 @@ impl<R: Read + Seek> PartsFile<R> {
         };
         need!(options.keys.is_empty() || signed.is_some(), Error::BadSignature { detail: "the file is not signed by a key that is trusted".into() });
         let master = pread(&mut r, ft.master, ft.master_len)?;
-        let mut layout = header::parse(&head, &master, &footer, &ft, size, &l)?;
+        let mut layout = header::parse(&head, &master, &footer, &ft, size, &l, options.sha256.unwrap_or(sha256))?;
         let area = pread(&mut r, layout.area, layout.area_len)?;
         let columns = profile::check(&mut layout, &area, &l)?;
         let rec = integrity::record(&layout)?.ok_or_else(|| unsupported("it has no vcol.hashes: open it whole"))?;

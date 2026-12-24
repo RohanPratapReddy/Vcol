@@ -19,12 +19,14 @@ pub const TEXT: u32 = 0x90;
 pub const DECIMAL: u32 = 0xC000_4000;
 
 /// The bytes `off .. off + len`.
+#[inline]
 pub fn slice(b: &[u8], off: u64, len: u64) -> Result<&[u8]> {
     let end = off.checked_add(len).unwrap_or(u64::MAX);
     let out = usize::try_from(off).ok().zip(usize::try_from(end).ok()).and_then(|(a, e)| b.get(a..e));
-    out.ok_or(Error::Truncated { needed: end, available: b.len() as u64 })
+    out.ok_or_else(|| Error::Truncated { needed: end, available: b.len() as u64 })
 }
 /// An unsigned number of `width` bytes (1 .. 8), little endian.
+#[inline]
 pub fn num(b: &[u8], off: u64, width: u64) -> Result<u64> {
     debug_assert!(width <= 8);
     Ok(slice(b, off, width)?.iter().rev().fold(0, |v, &x| v << 8 | u64::from(x)))
@@ -32,9 +34,11 @@ pub fn num(b: &[u8], off: u64, width: u64) -> Result<u64> {
 pub fn u16_at(b: &[u8], off: u64) -> Result<u64> {
     num(b, off, 2)
 }
+#[inline]
 pub fn u32_at(b: &[u8], off: u64) -> Result<u32> {
     Ok(num(b, off, 4)? as u32)
 }
+#[inline]
 pub fn u64_at(b: &[u8], off: u64) -> Result<u64> {
     num(b, off, 8)
 }
@@ -45,7 +49,7 @@ pub fn hash_at(b: &[u8], off: u64) -> Result<[u8; 32]> {
 }
 /// `v` rounded up to a multiple of `a`.
 pub fn up(v: u64, a: u64) -> Result<u64> {
-    v.checked_next_multiple_of(a).ok_or(Error::BadExtent { detail: "a length that is too large".into() })
+    v.checked_next_multiple_of(a).ok_or_else(|| Error::BadExtent { detail: "a length that is too large".into() })
 }
 pub fn is_zero(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)

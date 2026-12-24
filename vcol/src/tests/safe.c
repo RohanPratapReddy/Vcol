@@ -121,20 +121,20 @@ static uint8_t *rows_at(uint8_t *b, uint64_t n, uint32_t i, uint32_t q, uint32_t
     return NULL;
 }
 static void crcs(uint8_t *b, uint64_t n) {                              /* of every chunk; stops where a damaged image points outside of itself */
-#define IN(p, l) ((p) >= b && (uint64_t)((p) - b) <= n && (uint64_t)(l) <= n - (uint64_t)((p) - b))
+#define INSIDE(p, l) ((p) >= b && (uint64_t)((p) - b) <= n && (uint64_t)(l) <= n - (uint64_t)((p) - b))
     uint8_t *m = b + g64(b + n - 32), *pa = b + g64(m + 16);
     for (uint32_t i = 0; i < g32(m + 4); i++) {
         uint8_t *r = m + 32 + 80ull * i, *blk = b + g64(r), *g = pa + g32(r + 24) + 8;
-        if (!IN(g, 4)) return;
+        if (!INSIDE(g, 4)) return;
         uint32_t ow = r[20] & 15, nc = g[1], lw = g[3]; uint64_t from = 0;
         for (uint32_t q = 0; q < g32(r + 16); q++) {
             uint8_t *t = blk + g32(r + 36) + (q >> 8) * (8 + 256ull * ow); uint64_t e = 0;
-            if (!IN(t, 8 + ow * 256ull) || ow > 4 || lw > 4) return;
+            if (!INSIDE(t, 8 + ow * 256ull) || ow > 4 || lw > 4) return;
             memcpy(&e, t + 8 + (q & 255) * ow, ow); e += g64(t);
             uint8_t *c = blk + g64(r + 40) + from, *at = c + (4 + lw) * nc;
-            if (!IN(c, (4 + lw) * nc)) return;
+            if (!INSIDE(c, (4 + lw) * nc)) return;
             uint32_t h = v5_crc(0, c + 4 * nc, lw * nc);
-            for (uint32_t k = 0; k < nc; k++) { uint64_t l = 0; memcpy(&l, c + 4 * nc + lw * k, lw); if (!IN(at, l)) return; p32(c + 4 * k, v5_crc(h, at, l)); at += l; }
+            for (uint32_t k = 0; k < nc; k++) { uint64_t l = 0; memcpy(&l, c + 4 * nc + lw * k, lw); if (!INSIDE(at, l)) return; p32(c + 4 * k, v5_crc(h, at, l)); at += l; }
             from = e;
         }
     }

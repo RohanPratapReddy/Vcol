@@ -2,7 +2,7 @@
 //! lies in the file and none over another one. What else a safe file must fulfil is in `profile`.
 use crate::error::{bad, extent, need, unsupported, Error, Result};
 use crate::format::*;
-use crate::integrity::{check_sha256, crc32};
+use crate::integrity::{Sha256Fn, crc32};
 use crate::limits::Limits;
 
 /// Where the parts of an image lie, from its last 72 bytes.
@@ -148,7 +148,7 @@ pub fn nodes(chunks: u64, k: u32) -> u64 {
 }
 
 /// `head`: bytes 0 .. `dstart`; `master`: the master table.
-pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, l: &Limits) -> Result<Layout> {
+pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, l: &Limits, sha: Sha256Fn) -> Result<Layout> {
     let hlen = ft.hlen;
     let h = slice(head, 0, hlen)?;
     need!(slice(head, hlen, FOOTER_LEN)? == footer, Error::FooterMismatch);
@@ -156,11 +156,11 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     need!(&h[34..50] == HDR_VERSION, Error::BadVersion { found: String::from_utf8_lossy(&h[34..50]).into_owned() });
     zero(&h[50..56], "S16: header")?;
     need!(u64_at(h, 176)? == size && u64_at(h, 184)? == hlen, extent("the header has another length"));
-    check_sha256(&h[192..], &h[56..88], "S5: header")?;
+    need!(sha(&h[192..])[..] == h[56..88], Error::DigestMismatch { region: "S5: header" });
     for at in [88, 128, 168] {
         zero(slice(h, at, 8)?, "S3: pointers to error correction")?;
     }
-    check_sha256(master, &h[312..344], "S5: master table")?;
+    need!(sha(master)[..] == h[312..344], Error::DigestMismatch { region: "S5: master table" });
     need!(crc32(0, master) == ft.master_crc, Error::CrcMismatch { region: "S5: master table" });
 
     // ---- the fixed part of the header
@@ -187,7 +187,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
 
     // ---- metadata
     let md = slice(head, hlen + FOOTER_LEN, ft.dstart - hlen - FOOTER_LEN)?;
-    check_sha256(md, &h[280..312], "S5: metadata")?;
+    need!(sha(md)[..] == h[280..312], Error::DigestMismatch { region: "S5: metadata" });
     need!(h[96..128] == h[280..312], Error::DigestMismatch { region: "S6: metadata" });
     let odd = |d: &str| bad("metadata", d);
     need!(slice(md, 0, 4)? == b"META" && u16_at(md, 4)? == 2 && u32_at(md, 12)? == 0, odd("bad head"));

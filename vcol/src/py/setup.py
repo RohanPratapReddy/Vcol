@@ -176,7 +176,7 @@ if is_win and not is_mingw:
     fallback_vcpkg = r"C:\vcpkg\installed\x64-windows"
     zlib_prefixes = [zlib_prefix, fallback_vcpkg]
     ossl_prefixes = [ossl_prefix, fallback_vcpkg]
-    zlib_lib = _find_win_lib(zlib_prefixes, ("zlibstatic", "zlib", "z", "zlib1", "zs"), "zlib")
+    zlib_lib = _find_win_lib(zlib_prefixes, ("zlibstatic", "zlib", "z", "zlib1", "zs", "libz"), "zlib")
     crypto_lib = _find_win_lib(ossl_prefixes, ("libcrypto_static", "libcrypto", "crypto"), "libcrypto")
     if os.path.isdir(fallback_vcpkg) and not zlib_prefix:
         include_dirs.append(os.path.join(fallback_vcpkg, "include"))
