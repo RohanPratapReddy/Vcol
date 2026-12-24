@@ -642,6 +642,7 @@ typedef struct {
     const char *db, **part; uint32_t npart; uint64_t version;          /* the tables to read: one, or its partitions */
     const char **from;                                                /* the names in the file, when FROM t (a, b) gives others */
     int cached, number; QRows rows;
+    const char *ask; const XVal **want; uint32_t nwant;                /* only rows are needed in which this column has one of these values */
     uint64_t *no; uint32_t *in;                                       /* number: for changes, the row numbers and the partitions they are in */
 } QItem;
 typedef struct { XE *e; uint64_t mask; int late; } QCond;             /* mask: the tables it looks at; late: with a subquery or a value from outside */
@@ -1197,6 +1198,39 @@ static int qx_wide(QRun *r, XVal *o) {                               /* its text
     if (xv_number(o->v.p, o->n, 1, &t)) *o = t;                       /* 1e5, NaN. Anything else came from a program without types: it stays text */
     return VU_OK;
 }
+/* The rows that can pass: whole numbers and texts that are compared with a constant are looked up in the column alone, with what the file knows of its chunks. All conditions
+ * are tested on them afterwards as on any row, so this may name too many, never too few. 0: read every row */
+static int qx_value(const QRun *r, const XE *e, XVal *v) { if (e->op == XO_CONST) *v = e->v; else if (e->op == XO_PARAM && e->at < r->nparam) *v = r->param[e->at]; else return 0; return 1; }
+static int qx_lit(const QRun *r, W5Many *s, uint32_t col, const XVal *v, char num[24], const uint8_t **p, uint64_t *n) {
+    if (v->t == XV_INT && vk_whole(s, col)) { *n = (uint64_t)snprintf(num, 24, "%lld", (long long)v->v.i); *p = (const uint8_t *)num; return 1; }
+    if (v->t == XV_TEXT && !r->st->fold_case && w5set_col_dtype(s, col) == 0x90) { *p = v->v.p; *n = v->n; return 1; }
+    return 0;
+}
+static int qx_near(const QRun *r, const QPlan *p, uint32_t at, const QItem *t, const uint32_t *cols, int safe, W5Many *s, uint64_t **rows, uint64_t *n) {
+    const uint8_t *v[VK_FEW]; uint64_t len[VK_FEW]; char num[VK_FEW][24], e[200];
+    *rows = NULL; *n = 0;
+    if (s->rows <= 4096) return 0;
+    if (t->nwant && t->nwant <= VK_FEW) for (uint32_t k = 0; k < t->w; k++) {
+        if (strcmp(t->col[k], t->ask)) continue;
+        uint32_t m = 0;
+        while (m < t->nwant && qx_lit(r, s, cols[k], t->want[m], num[m], &v[m], &len[m])) m++;
+        return m == t->nwant && vk_rows(s, cols[k], v, len, m, rows, n);
+    }
+    W5Pred q[VK_FEW]; uint32_t m = 0;
+    for (uint32_t z = 0; z < p->nc && safe && m < VK_FEW; z++) {
+        const XE *x = p->c[z].e; XVal w;
+        if (p->c[z].late || p->c[z].mask != 1ull << at || x->n != 2 || x->op < XO_EQ || x->op > XO_GE || x->op == XO_NE) continue;
+        int turned = x->a[0]->op != XO_COL, op = x->op == XO_EQ ? W5_OP_EQ : (x->op == XO_LT || x->op == XO_LE) != turned ? W5_OP_LE : W5_OP_GE;
+        const XE *c = x->a[turned];
+        if (c->op != XO_COL || c->at < t->base || c->at >= t->base + t->w || !qx_value(r, x->a[!turned], &w) || t->dec[c->at - t->base]) continue;
+        uint32_t col = cols[c->at - t->base];
+        if ((w.t == XV_TEXT && op != W5_OP_EQ) || !qx_lit(r, s, col, &w, num[m], &v[m], &len[m])) continue;
+        q[m] = (W5Pred){.col = col, .op = (uint8_t)op, .val = v[m], .val_len = len[m]}; m++;
+    }
+    if (!m) return 0;
+    if (w5set_filter(s, q, m, 1, rows, n, e, sizeof e) || *n > s->rows / 4) { free(*rows); *rows = NULL; return 0; }
+    return 1;
+}
 /* the rows of a table that pass the conditions which need nothing else */
 static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, QItem *t) {
     int rc = VU_OK, safe = p->inner || (!at && p->it);
@@ -1225,10 +1259,12 @@ static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, Q
         uint64_t *off = (uint64_t *)edit_xcalloc((size_t)t->w * 8 + 8), rows = w5set_rows(s);
         const char **file = (const char **)t->from;
         for (uint32_t k = 0; k < t->w && !rc; k++) { const char *n = file ? file[k] : t->col[k]; int64_t x = w5set_find_name(s, (const uint8_t *)n, (uint32_t)strlen(n)); if (x < 0) rc = QR_NO(VU_E_SCHEMA, "no column '%s' in '%s'", n, t->part[q]); else cols[k] = (uint32_t)x; }
+        uint64_t *ids = NULL, some;
+        if (!rc && t->w && qx_near(r, p, at, t, cols, safe, s, &ids, &some)) rows = some;
         for (uint64_t a = 0; a < rows && !rc; a += 4096) {
             uint64_t n = rows - a < 4096 ? rows - a : 4096;
             if ((rc = qr_stop(r))) break;
-            if (t->w && w5set_read_columns(s, cols, t->w, a, n, 1, v, r->err, r->errlen)) { rc = vu_classify(0, r->err); break; }
+            if (t->w && (ids ? w5set_take(s, cols, t->w, ids + a, n, v, r->err, r->errlen) : w5set_read_columns(s, cols, t->w, a, n, 1, v, r->err, r->errlen))) { rc = vu_classify(0, r->err); break; }
             memset(off, 0, (size_t)t->w * 8);
             for (uint64_t k = 0; k < n && !rc; k++) {
                 if ((rc = qr_room(r, m, o))) break;
@@ -1241,13 +1277,13 @@ static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, Q
                 if (rc || !keep) continue;
                 if (t->number) {
                     if (o->n == ncap) { uint64_t cap = ncap ? 2 * ncap : 64, *no = (uint64_t *)xm_get(m, cap * 8); uint32_t *in = (uint32_t *)xm_get(m, cap * 4); if (!no || !in) { rc = QR_BIG(); break; } if (ncap) { memcpy(no, t->no, (size_t)ncap * 8); memcpy(in, t->in, (size_t)ncap * 4); } t->no = no; t->in = in; ncap = cap; }
-                    t->no[o->n] = a + k; t->in[o->n] = q;
+                    t->no[o->n] = ids ? ids[a + k] : a + k; t->in[o->n] = q;
                 }
                 o->n++;
             }
             for (uint32_t z = 0; z < t->w; z++) w5v_free(&v[z]);
         }
-        free(cols); free(v); free(off);
+        free(ids); free(cols); free(v); free(off);
         w5set_close(s);
     }
     xm_free(&tmp);
@@ -2466,6 +2502,10 @@ static int qc_insert(QRun *r, const QCmd *q, VdbResult *s, int alone) {
         }
         if (!rc) {
             po = (QPlan *)z->plan; it = &po->it[0]; it->number = 1;
+            if (nk == 1 && n && n <= VK_FEW && (it->want = (const XVal **)qr_get(r, n * sizeof *it->want))) {      /* of the rows that are there only those with a key of the new ones matter */
+                it->ask = t.c.f[kc[0][0]].name;
+                for (uint64_t k = 0; k < n; k++) if (full[k * w + kc[0][0]].t != XV_NULL) it->want[it->nwant++] = &full[k * w + kc[0][0]];
+            }
             if (!(row = (XVal *)qr_get(r, ((uint64_t)po->ncol + 1) * sizeof *row))) rc = QR_BIG(); else if (po->nagg || po->nwin) rc = QR_NO(VU_E_ARG, "an aggregate cannot stand here"); else rc = qx_table(r, po, 0, NULL, r->mem, it);
         }
         for (uint32_t k = 0; k < nk && !rc; k++) {
@@ -3303,7 +3343,7 @@ static int qx_one(Vdb *d, int kind, const char *sql, const VdbCell *params, uint
             if (begun) {
                 if (!rc && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT; }
                 if (d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
-            } else if (rc) { while (d->nchg > had) vd_chg_free(&d->chg[--d->nchg]); }      /* the command is undone, what was before it stays */
+            } else if (rc) { vd_cut(d, had); }      /* the command is undone, what was before it stays */
         }
     }
     if (rc > 0) rc = VU_E_OTHER;

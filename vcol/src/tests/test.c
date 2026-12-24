@@ -2,6 +2,7 @@
  * Uses $TMPDIR (or .dmp/build/test_tmp) — never /tmp. Cleans up its own temporary directory. */
 #define _GNU_SOURCE
 #include "../vcol/vcol.h"
+#include "../vcol/utils/utils.h"
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -2751,6 +2752,20 @@ static void test_parallel_column(void) {
     w5set_close(s); free(v);
 }
 
+/* the small questions about a file, for one written for size as well */
+static void test_utils_ends(void) {
+    for (int size = 0; size < 3; size++) {
+        char p[512], e[512] = ""; tpath(p, sizeof p, "ends.vcol");
+        int64_t v[3000]; for (int k = 0; k < 3000; k++) v[k] = k * 7 % 1000;
+        W5In c; c = mk_num("v", 'i', 8, v, 3000, NULL);
+        W5Write w; w5_write_defaults(&w); w.optimize = size; uint64_t n = 0;
+        CHECKF(!w5_write(p, &c, 1, &w, e, sizeof e), "write: %s", e);
+        CHECKF(vu_is_vcol(p) == 1 && !vu_check_ends(p, e, sizeof e) && !vu_count(p, &n, e, sizeof e) && n == 3000, "optimize %d: %llu rows %s", size, (unsigned long long)n, e);
+        FILE *f = fopen(p, "r+b"); CHECK(f && !fseek(f, -20, SEEK_END) && fputc('x', f) == 'x' && !fclose(f), "change a byte");
+        CHECKF(vu_check_ends(p, e, sizeof e), "optimize %d: a damaged end was not noticed", size);
+        remove(p);
+    }
+}
 int main(int argc, char **argv) {
     g_only = argv + 1; g_nonly = argc - 1;
     const char *base = getenv("TMPDIR");
@@ -2807,6 +2822,7 @@ int main(int argc, char **argv) {
     run_test("streams_pieces", test_streams_pieces);
     run_test("streams_edges", test_streams_edges);
     run_test("changes_model", test_changes_model);
+    run_test("utils_ends", test_utils_ends);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

@@ -472,6 +472,8 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
  * with versioned = 1 go into history images, all others are gone from the file. */
 
 #define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
+static __thread int segs_join;                                       /* the same for the file in which a transaction reads its own changes */
+#define SEGS_FREE 64                                                 /* a table of a database with more segments than this, and more than one for 4 KiB, is written again as one: every reader opens all of them */
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
 
 typedef struct { const uint64_t *pos; uint64_t n; const W5In *set; uint32_t nset; } SetPart;      /* new values of these columns in these rows */
@@ -795,7 +797,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (w5box_state(path, &now, err, errlen)) { w5box_unlock(late); goto out; }
         int moved = now.size != st.size || now.gen != st.gen || now.nseg != st.nseg || (st.nseg && memcmp(now.seg, st.seg, st.nseg * sizeof *st.seg));
         if (moved) {
-            W5Many *n = w5set_open_ex(path, 2, 0, err, errlen);
+            W5Many *n = w5set_open_few(path, 0, err, errlen);
             int ok = n && now.nseg && st.nseg && same_columns(s, n);
             w5set_close(n);
             if (!ok) { free(now.seg); w5box_unlock(late); rc = 2; goto out; }
@@ -816,9 +818,11 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].flags == 1) { waiting++; bytes += t.seg[k].len; }
         uint64_t end = t.end;
         if (table) { end = 0; for (uint32_t k = 0; k < t.nseg; k++) end += t.seg[k].len; }       /* its share of the file */
+        uint32_t each = t.ngroups ? t.nseg / t.ngroups : 0;
         w5box_trailer_free(&t);
+        int small = (table || segs_join) && more && !ver && each > SEGS_FREE + end / 4096;
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
-        if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5)) {
+        if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
         } else if (pct && fec_add_held(path, pct, err, errlen)) goto undo;
     }
@@ -863,6 +867,12 @@ static W5Many *begin(const char *path, W5Lock *l, char *err, size_t errlen) {
     if (!s) w5box_unlock(l);
     return s;
 }
+static W5Many *begin_few(const char *path, W5Lock *l, char *err, size_t errlen) {      /* to append only */
+    if (w5box_lock(path, l, err, errlen)) return NULL;
+    W5Many *s = w5set_open_few(path, 0, err, errlen);
+    if (!s) w5box_unlock(l);
+    return s;
+}
 static int append_once(const char *path, W5Many **sp, const W5In *in, uint32_t n, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     W5Many *s = *sp;
     int64_t bad;
@@ -877,15 +887,15 @@ static int w5_append_go(const char *path, const W5In *in, uint32_t n, const W5Wr
     W5Many *s;
     if (vt_is(path)) { int first = vt_first(path, in, n, w, err, errlen); if (first <= 0) return first; }
     if (!w->versioned && !(vt_is(path) && vt_strict(path))) {                                             /* writers encode at the same time and only the last step waits for the others */
-        if ((s = w5set_open_ex(path, 2, 1, err, errlen))) {           /* else: read in the middle of another append, or no table at all */
+        if ((s = w5set_open_few(path, 1, err, errlen))) {             /* else: read in the middle of another append, or no table at all */
             int rc = append_once(path, &s, in, n, w, &l, gen, err, errlen);
             w5set_close(s);
             if (!rc) return 0;                                        /* anything else may come from another append under way: again, with the lock */
         }
         if (err && errlen) err[0] = 0;
         if (lock_wait(path, &l, err, errlen)) return -1;
-        if (!(s = w5set_open_ex(path, 2, 0, err, errlen))) { w5box_unlock(&l); return -1; }
-    } else if (!(s = begin(path, &l, err, errlen))) return -1;
+        if (!(s = w5set_open_few(path, 0, err, errlen))) { w5box_unlock(&l); return -1; }
+    } else if (!(s = w->versioned ? begin(path, &l, err, errlen) : begin_few(path, &l, err, errlen))) return -1;
     int rc = append_once(path, &s, in, n, w, NULL, gen, err, errlen);
     w5set_close(s);
     w5box_unlock(&l);

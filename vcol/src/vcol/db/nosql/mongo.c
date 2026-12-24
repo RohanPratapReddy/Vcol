@@ -2305,7 +2305,7 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
                 if (!rc && own && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT || (rc == VU_E_EXISTS && asked < 3); }
             }
             if (own && d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
-            else if (!own && rc) { while (d->nchg > had) vd_chg_free(&d->chg[--d->nchg]); if (d->in) d->broken = 1; }
+            else if (!own && rc) { vd_cut(d, had); if (d->in) d->broken = 1; }
         } else {
             int hit;
             if (d->in && !MC("ping") && !MC("hello") && !MC("buildInfo")) rc = MQ_NO(VU_E_ARG, "'%.*s' cannot be done inside a transaction", (int)c0->kn, c0->k);

@@ -258,6 +258,82 @@ static void part_cancel_join(void) {                                 /* finding 
     CHECK(rc && now() - t < 2, "a join went on for %.1f s after it was cancelled", now() - t);
     int st; waitpid(pid, &st, 0); vdb_close(d, e, sizeof e);
 }
+static void small(int k) {                                           /* own numbers; every fifth is changed at once, every seventh goes again */
+    char e[300], q[200]; Vdb *d = open_db(60000);
+    if (!d) { bad(k, "open", "?"); return; }
+    for (int z = 0; z < 250; z++) {
+        int id = k * 1000 + z;
+        for (int what = 0; what < 3; what++) {
+            if ((what == 1 && z % 5) || (what == 2 && z % 7)) continue;
+            snprintf(q, sizeof q, !what ? "INSERT INTO s VALUES (%d, 'new')" : what == 1 ? "UPDATE s SET x = 'changed' WHERE id = %d" : "DELETE FROM s WHERE id = %d", id);
+            if (sql(d, q, e)) bad(k, q, e);
+        }
+    }
+    vdb_close(d, e, sizeof e);
+}
+static void part_small_inserts(void) {                               /* one row at a time does not get slower, and nothing is lost when the pieces are put together */
+    for (int wal = 0; wal < 2; wal++) {
+        char e[300], q[200]; double first = 0, last = 0;
+        fresh(wal, 10); Vdb *d = open_db(0);
+        CHECK(d && !sql(d, "CREATE TABLE s (id int primary key, x text)", e), "%s", e); if (!d) return;
+        for (int k = 0; k < 600; k++) { snprintf(q, sizeof q, "INSERT INTO s VALUES (%d, 'row')", 900000 + k); double t = now(); CHECK(!sql(d, q, e), "%s", e); t = now() - t; if (k < 100) first += t; if (k >= 500) last += t; if (failed) return; }
+        printf("    %s: %.2f ms for the first ones, %.2f ms after 500\n", wal ? "with a WAL" : "without", first * 10, last * 10);
+        CHECK(last < 8 * first + 0.2, "inserts become slower: %.2f and %.2f ms", first * 10, last * 10);
+        CHECK(sql(d, "INSERT INTO s VALUES (900001, 'again')", e), "a second row with one key");
+        char *a = vdb_address(db, "main", "s"); W5Many *m = w5set_open(a, 2, e, sizeof e); W5ColInfo in;
+        CHECK(m && !w5set_col_info(m, 0, &in) && in.nsegments < 200 && w5set_rows(m) == 600, "%u segments, %s", m ? in.nsegments : 0, e); w5set_close(m);
+        CHECK(!vdb_begin(d, 1, e, sizeof e) && !sql(d, "DELETE FROM s WHERE id < 900300", e), "%s", e);
+        for (int k = 0; k < 150; k++) { snprintf(q, sizeof q, "INSERT INTO s VALUES (%d, 'back')", 800000 + k); CHECK(!sql(d, q, e), "%s", e); }
+        CHECK(!vdb_rollback(d, NULL, e, sizeof e) && vdb_rows(d, "s", e, sizeof e) == 600, "a transaction that was taken back: %s", e);
+        pid_t p[4]; double s = seconds; seconds = 0; for (int k = 0; k < 4; k++) p[k] = child(small, k); run(p, 4); seconds = s;
+        for (int k = 0; k < 4; k++) CHECK(!sh->bad[k], "%s", sh->why);
+        int64_t n = vdb_rows(d, "s", e, sizeof e), want = 600 + 4 * (250 - 36);
+        CHECK(n == want, "%lld rows, not %lld", (long long)n, (long long)want);
+        VdbResult *r = NULL; CHECK(!vdb_query(d, VDB_POSTGRES, "SELECT id FROM s WHERE x = 'changed'", NULL, 0, &r, e, sizeof e) && vdb_result_rows(r) == 4 * (50 - 8), "%lld rows were changed: %s", (long long)(r ? vdb_result_rows(r) : 0), e); vdb_result_free(r);
+        r = NULL; CHECK(!vdb_query(d, VDB_POSTGRES, "SELECT DISTINCT id FROM s", NULL, 0, &r, e, sizeof e) && (int64_t)vdb_result_rows(r) == want, "ids: %s", e); vdb_result_free(r);
+        vdb_close(d, e, sizeof e); free(a);
+        char st[100]; uint64_t cut; CHECK(!w5box_repair(db, 0, NULL, st, sizeof st, &cut, e, sizeof e) && !strcmp(st, "ok"), "verify: %s", e);
+    }
+}
+static char *said(Vdb *d, const char *q, char *e) {                  /* the first row as text */
+    VdbResult *r = NULL; char *o = calloc(1, 1000); size_t n = 0;
+    if (vdb_query(d, VDB_POSTGRES, q, NULL, 0, &r, e, 300)) { vdb_result_free(r); free(o); return NULL; }
+    for (uint32_t k = 0; k < vdb_result_cols(r); k++) { const VdbCell *c = vdb_result_cell(r, 0, k); n += (size_t)snprintf(o + n, 1000 - n, "%d:%lld:%.17g:%.*s ", c->type, (long long)c->i, c->f, c->p ? (int)c->n : 0, c->p ? (const char *)c->p : ""); }
+    vdb_result_free(r); return o;
+}
+static void part_lookups(void) {                                     /* a condition that is looked up finds what the same condition finds in every row */
+    enum { N = 20000 };
+    char e[300], a[500], b[500]; static int64_t id[N], v[N]; static uint64_t u[N]; static uint8_t ok[N]; static char text[N * 8]; static uint64_t ends[N];
+    fresh(0, 10); Vdb *d = open_db(0); if (!d) { failed++; return; }
+    uint64_t x = 88172645463325252ull, at = 0;
+    for (int k = 0; k < N; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; id[k] = k; v[k] = (int64_t)(x % 400) - 200; ok[k] = x % 11 != 0; u[k] = k % 97 ? x >> 50 : UINT64_MAX - 3; at += (uint64_t)sprintf(text + at, "t%d", (int)(x >> 20) % 300); ends[k] = at; }
+    W5In c[4] = {{.name = (const uint8_t *)"id", .name_len = 2, .rows = N, .kind = W5I_NUMBERS, .values = id, .nk = 'i', .nw = 8}, {.name = (const uint8_t *)"v", .name_len = 1, .rows = N, .kind = W5I_NUMBERS, .values = v, .nk = 'i', .nw = 8, .valid = ok},
+        {.name = (const uint8_t *)"u", .name_len = 1, .rows = N, .kind = W5I_NUMBERS, .values = u, .nk = 'u', .nw = 8}, {.name = (const uint8_t *)"t", .name_len = 1, .rows = N, .kind = W5I_TEXT, .bytes = (const uint8_t *)text, .ends = ends}};
+    W5Op o = {.op = W5OP_APPEND, .in = c, .ncols = 4};
+    CHECK(!vdb_create(d, &(VdbTable){.name = "l"}, e, sizeof e) && !vdb_change(d, "l", &o, 1, e, sizeof e), "%s", e);
+    static const char *const op[] = {"=", "<", "<=", ">", ">="};
+    for (int state = 0; state < 3; state++) {                         /* as it was written, with changes over it, inside a transaction */
+        if (state == 1) CHECK(!sql(d, "UPDATE l SET v = 7, t = 't5' WHERE id % 1000 = 3", e) && !sql(d, "DELETE FROM l WHERE id % 1000 = 5", e), "%s", e);
+        if (state == 2) CHECK(!vdb_begin(d, 0, e, sizeof e) && !sql(d, "INSERT INTO l VALUES (30000, 7, 5, 't5'), (30001, -7, 6, NULL)", e) && !sql(d, "UPDATE l SET v = NULL WHERE id = 77", e), "%s", e);
+        for (int k = 0; k < 120 && !failed; k++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            const char *p = op[x % 5], *q = op[(x >> 8) % 5]; long long n = (long long)((x >> 16) % 440) - 220, m = (long long)((x >> 30) % 21000), w = (long long)((x >> 40) % 17000);
+            static const char *const all = "SELECT count(*), sum(id), min(id), max(id) FROM l WHERE ";
+            switch (k % 6) {
+            case 0: snprintf(a, sizeof a, "%sv %s %lld", all, p, n); snprintf(b, sizeof b, "%sv + 0 %s %lld", all, p, n); break;
+            case 1: snprintf(a, sizeof a, "%s%lld %s id AND v %s %lld", all, m, p, q, n); snprintf(b, sizeof b, "%s%lld %s id + 0 AND v + 0 %s %lld", all, m, p, q, n); break;
+            case 2: snprintf(a, sizeof a, "%st = 't%lld'", all, m % 310); snprintf(b, sizeof b, "%st || '' = 't%lld'", all, m % 310); break;
+            case 3: snprintf(a, sizeof a, "%su %s %lld", all, k % 4 ? "=" : p, w - 100); snprintf(b, sizeof b, "%su + 0.0 %s %lld", all, k % 4 ? "=" : p, w - 100); break;
+            case 4: snprintf(a, sizeof a, "%sid BETWEEN %lld AND %lld AND t = 't%lld'", all, m, m + w, m % 300); snprintf(b, sizeof b, "%sid + 0 BETWEEN %lld AND %lld AND t || '' = 't%lld'", all, m, m + w, m % 300); break;
+            default: snprintf(a, sizeof a, "SELECT count(*), sum(a.id) FROM l a LEFT JOIN l b ON a.id = b.v AND b.id %s %lld WHERE a.id = %lld", p, m, m % 200); snprintf(b, sizeof b, "SELECT count(*), sum(a.id) FROM l a LEFT JOIN l b ON a.id = b.v AND b.id + 0 %s %lld WHERE a.id + 0 = %lld", p, m, m % 200);
+            }
+            char *f = said(d, a, e), *g = f ? said(d, b, e) : NULL;
+            CHECK(f && g && !strcmp(f, g), "%s\n      %s\n      %s\n      %s", a, f ? f : e, g ? g : e, b);
+            free(f); free(g);
+        }
+    }
+    vdb_close(d, e, sizeof e);
+}
 static void part_wiped(void) {                                       /* what was deleted is not in the file any more, also when dead places lie side by side */
     char e[300]; fresh(0, 10); Vdb *d = open_db(0);
     CHECK(!sql(d, "CREATE TABLE s (id int, t text)", e), "%s", e);
@@ -271,7 +347,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

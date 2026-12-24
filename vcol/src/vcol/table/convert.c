@@ -1083,7 +1083,9 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
     if (opts) w = *opts; else w5_write_defaults(&w);
     if (vt_is(path)) { int first = vt_first_ops(path, ops, nops, &w, err, errlen); if (first <= 0) return first; }
     W5Lock l;
-    W5Many *s = begin(path, &l, err, errlen);
+    int only = !w.versioned;                                         /* new rows and nothing else */
+    for (uint32_t k = 0; k < nops && only; k++) only = ops[k].op == W5OP_APPEND;
+    W5Many *s = only ? begin_few(path, &l, err, errlen) : begin(path, &l, err, errlen);
     if (!s) return -1;
     int rc = -1;
     W5Keep keep = {0};

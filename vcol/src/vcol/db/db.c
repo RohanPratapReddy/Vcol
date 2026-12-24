@@ -1788,6 +1788,43 @@ static int vk_add(W5Map *m, const W5In *const *c, uint32_t n, uint64_t rows, int
     free(b.p);
     return rc;
 }
+#define VK_FEW 16                                                    /* so many values are looked up one by one, with what the file knows of its chunks, not in every row */
+static int vk_whole(W5Many *s, uint32_t col) { uint32_t d = w5set_col_dtype(s, col); return (d >= 0x50 && d <= 0x53) || (d >= 0x40 && d <= 0x42) || (d == 0x43 && w5set_dt_unit(s, col) < 0); }      /* a column of whole numbers */
+static int vk_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+/* the rows in which one of these values stands, ascending. 0: look at every row, it is not worth it or cannot be told */
+static int vk_rows(W5Many *s, uint32_t col, const uint8_t *const *v, const uint64_t *len, uint32_t n, uint64_t **rows, uint64_t *nr) {
+    char e[200];
+    *rows = NULL; *nr = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t *o = NULL, m = 0;
+        if (w5set_find(s, col, v[k], len[k], v[k], len[k], &o, &m, e, sizeof e) || *nr + m > s->rows / 4 + 64) { free(o); free(*rows); *rows = NULL; return 0; }
+        *rows = (uint64_t *)conv_xrealloc(*rows, (size_t)(*nr + m) * 8 + 8);
+        if (m) memcpy(*rows + *nr, o, (size_t)m * 8);
+        *nr += m;
+        free(o);
+    }
+    qsort(*rows, (size_t)*nr, 8, vk_cmp);
+    uint64_t m = 0;
+    for (uint64_t k = 0; k < *nr; k++) if (!m || (*rows)[k] != (*rows)[m - 1]) (*rows)[m++] = (*rows)[k];
+    *nr = m;
+    return 1;
+}
+/* the same for the first column of the keys in m, as vk_of writes them */
+static int vk_near(W5Many *s, uint32_t col, const W5Map *m, uint64_t **rows, uint64_t *nr) {
+    const uint8_t *v[VK_FEW]; uint64_t len[VK_FEW]; char num[VK_FEW][24];
+    int whole = m->n <= VK_FEW && s->rows > 4096 && vk_whole(s, col);
+    if (m->n > VK_FEW || s->rows <= 4096 || (!whole && w5set_col_dtype(s, col) != 0x90)) return 0;
+    for (uint32_t k = 0; k < m->n; k++) {
+        const uint8_t *p = m->kb + m->ko[k];
+        memcpy(&len[k], p, 8); v[k] = p + 8;
+        if (!whole) continue;
+        if (len[k] != 9 || (p[8] != 'p' && p[8] != 'm')) return 0;
+        uint64_t x; memcpy(&x, p + 9, 8);
+        len[k] = (uint64_t)(p[8] == 'm' ? snprintf(num[k], sizeof num[k], "%lld", (long long)(int64_t)x) : snprintf(num[k], sizeof num[k], "%llu", VU_U(x)));
+        v[k] = (const uint8_t *)num[k];
+    }
+    return vk_rows(s, col, v, len, m->n, rows, nr);
+}
 /* how often each key is in the table; row: the last row that has it */
 static int vk_count(W5Many *s, const VNames *cols, const W5Map *m, uint32_t *count, uint64_t *row, char *err, size_t errlen) {
     if (!m->n) return VU_OK;
@@ -1796,17 +1833,19 @@ static int vk_count(W5Many *s, const VNames *cols, const W5Map *m, uint32_t *cou
     const W5In **p = (const W5In **)edit_xmalloc(((size_t)cols->n + 1) * sizeof *p);
     WJBuf b = {0};
     int rc = VU_OK;
-    for (uint64_t at = 0; at < s->rows && !rc; at += KEY_BATCH) {
+    uint64_t *ids = NULL, n = 0;
+    if (!vk_near(s, c[0], m, &ids, &n)) n = s->rows;
+    for (uint64_t at = 0; at < n && !rc; at += KEY_BATCH) {
         VRows v;
-        if (vt_rows_get(s, c, cols->n, NULL, at, s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+        if (vt_rows_get(s, c, cols->n, ids ? ids + at : NULL, at, n - at < KEY_BATCH ? n - at : KEY_BATCH, &v, err, errlen)) { rc = vu_classify(0, err); break; }
         for (uint32_t k = 0; k < cols->n; k++) p[k] = &v.in[k];
         for (uint64_t r = 0; r < v.rows; r++) {
             int64_t e = vk_of(p, cols->n, r, &b) == 1 ? w5map_get(m, b.p, b.n) : -1;
-            if (e >= 0) { count[e]++; if (row) row[e] = at + r; }
+            if (e >= 0) { count[e]++; if (row) row[e] = ids ? ids[at + r] : at + r; }
         }
         vt_rows_free(&v);
     }
-    free(b.p); free(p); free(c);
+    free(ids); free(b.p); free(p); free(c);
     return rc;
 }
 static void vn_text(const VNames *n, WJBuf *o) { for (uint32_t k = 0; k < n->n; k++) { if (k) vu_s(o, ", "); vu_s(o, n->c[k]); } wjb_put(o, "", 1); }
@@ -1978,7 +2017,10 @@ static int vt_fields(const char *file, const VReg *r, VrDb *d, VrTab *t, VuSchem
     int rc = vr_head(r, t, err, errlen);
     if (rc) return rc;
     if (t->nseg) {
-        W5Many *s = vt_open_tab(file, r, d, t, err, errlen);
+        if (vr_db_name(r, d, err, errlen)) return vu_classify(0, err);
+        char *a = vdb_address(file, d->name, t->name);
+        W5Many *s = w5set_open_few(a, !vt_inside(a), err, errlen);
+        free(a);
         if (!s) return vu_classify(0, err);
         rc = vt_schema(s, o, err, errlen);
         w5set_close(s);
@@ -2485,6 +2527,7 @@ out:
 
 typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; } VChg;      /* a waiting change: deep copies */
 typedef struct { char *name; uint32_t n; } VSave;
+typedef struct { char *db, *table, *tmp; uint32_t at; int there; } VMine;      /* a table with the changes [0, at) of this transaction as a file of its own; there: it has rows, so the file exists */
 struct Vdb {
     char *file, *use; VdbOpt o;
     int pid, in, now, mutex;                                         /* in: a transaction is open; now: it has the writers' lock */
@@ -2493,7 +2536,8 @@ struct Vdb {
     int keep, broken, no_files, still; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. no_files: commands may not name files */
     uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
     struct { char db[24]; uint64_t gen; } *did; uint32_t ndid; int leased;      /* did: generations of the tables of Redis that the last commit changed. leased: they are held by this handle */
-    char **tmp; uint32_t ntmp;                                       /* tables with the changes of the transaction, made for reading */
+    char **tmp; uint32_t ntmp;                                       /* files made for reading: they go when the transaction ends */
+    VMine *mine; uint32_t nmine;
     VCOL_OWNER_FIELD
 };
 #define VD_BEGIN(d) VU_ERR; vt_code = 0; if (!(d)) return vu_fail(err, errlen, VU_E_ARG, "no database file is open")
@@ -2666,11 +2710,16 @@ int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t err
     return rc_;
 }
 static void vd_chg_free(VChg *c) { w5b_keep_free(&c->keep); free(c->label); free(c->scope); free(c->op); free(c->db); free(c->table); }
+static void vd_mine_drop(Vdb *d, uint32_t k) { free(d->mine[k].db); free(d->mine[k].table); d->mine[k] = d->mine[--d->nmine]; }      /* the file itself is in d->tmp */
+static void vd_mine_back(Vdb *d, uint32_t n) { for (uint32_t k = d->nmine; k-- > 0;) if (!n || d->mine[k].at > n) vd_mine_drop(d, k); }      /* only the first n changes are left */
+static void vd_cut(Vdb *d, uint32_t n) { while (d->nchg > n) vd_chg_free(&d->chg[--d->nchg]); vd_mine_back(d, n); }      /* later changes are taken back */
 static void vd_end(Vdb *d) {                                         /* the transaction is over, one way or the other */
     for (uint32_t k = 0; k < d->nchg; k++) vd_chg_free(&d->chg[k]);
     for (uint32_t k = 0; k < d->nsave; k++) free(d->save[k].name);
     int mine = d->pid == v9_getpid();                                /* after a fork the files and the lock are those of the parent */
     for (uint32_t k = 0; k < d->ntmp; k++) { if (mine) { cv_sweep(d->tmp[k]); v9_unlink(d->tmp[k]); } free(d->tmp[k]); }      /* w5_apply on it made a lock file */
+    vd_mine_back(d, 0);
+    free(d->mine); d->mine = NULL;
     free(d->chg); free(d->save); free(d->tmp);
     d->chg = NULL; d->save = NULL; d->tmp = NULL; d->nchg = d->nsave = d->ntmp = 0;
     vr_free(d->was); d->was = NULL;
@@ -3403,15 +3452,23 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
     }
     if (!rc && !mine && t->nseg) { char *a = vdb_address(d->file, d->use, table); s = w5set_open(a, 2, err, errlen); free(a); }
     if (!rc && mine) {                                               /* the state at the begin, with the changes of this transaction, as a file of its own */
-        char *tmp = tmp_name(d->file, "read");
-        int there = t->nseg != 0;
+        VMine *m = NULL;
+        for (uint32_t k = 0; k < d->nmine; k++) if (!strcmp(d->mine[k].db, d->use) && !strcmp(d->mine[k].table, table)) m = &d->mine[k];
+        char *tmp = m ? m->tmp : tmp_name(d->file, "read");          /* made once, later only what is new is added: whoever still reads it keeps what he opened */
+        int there = m ? m->there : t->nseg != 0;
         if (!tmp) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
         else {
-            d->tmp = (char **)conv_xrealloc(d->tmp, ((size_t)d->ntmp + 1) * sizeof *d->tmp);
-            d->tmp[d->ntmp++] = tmp;
-            if (there) rc = vd_plain(r, t, tmp, err, errlen);
+            if (!m) {
+                d->tmp = (char **)conv_xrealloc(d->tmp, ((size_t)d->ntmp + 1) * sizeof *d->tmp);
+                d->tmp[d->ntmp++] = tmp;
+                if (there) rc = vd_plain(r, t, tmp, err, errlen);
+                d->mine = (VMine *)conv_xrealloc(d->mine, ((size_t)d->nmine + 1) * sizeof *d->mine);
+                m = &d->mine[d->nmine++];
+                *m = (VMine){v9_strdup(d->use), v9_strdup(table), tmp, 0, there};
+            }
+            segs_join = 1;
             W5Write w; w5_write_defaults(&w);
-            for (uint32_t k = 0; !rc && k < d->nchg; k++) {
+            for (uint32_t k = m->at; !rc && k < d->nchg; k++) {
                 const VChg *c = &d->chg[k];
                 if (strcmp(c->db, d->use) || strcmp(c->table, table)) continue;
                 for (uint32_t q = 0; q < c->n && !rc; q++) {
@@ -3421,7 +3478,10 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
                     if (o->in[0].rows) { rc = w5_write(tmp, o->in, o->ncols, &w, err, errlen); there = !rc; }
                 }
             }
+            segs_join = 0;
+            m->at = d->nchg; m->there = there;
             if (!rc && there) s = w5set_open(tmp, 2, err, errlen);
+            if (rc) vd_mine_drop(d, (uint32_t)(m - d->mine));        /* half done: the next one begins again */
         }
     }
     vt_snap = was;
@@ -3822,7 +3882,7 @@ int vdb_rollback(Vdb *d, const char *to, char *err, size_t errlen) {
     if (!to) { vd_end(d); return VU_OK; }
     int64_t k = vd_save(d, to);
     if (k < 0) return vu_fail(err, errlen, VU_E_NOTFOUND, "no such savepoint");
-    while (d->nchg > d->save[k].n) vd_chg_free(&d->chg[--d->nchg]);
+    vd_cut(d, d->save[k].n);
     while (d->nsave > (uint32_t)k + 1) free(d->save[--d->nsave].name);      /* the savepoint itself stays */
     return VU_OK;
 }

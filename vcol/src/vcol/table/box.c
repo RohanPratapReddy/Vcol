@@ -607,6 +607,7 @@ static inline void w5set_build_colmap(W5Many *s) {
 static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen);
 static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock, char *err, size_t errlen) { return w5set_open_when(path, profile, take_lock, 0, -1, err, errlen); }
 /* version: as before that change (0: now); entry: as before that entry of the log (-1: all of it) */
+static __thread int open_few;                                        /* see w5set_open_few */
 static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
     int box = w5box_is(path);
     if (box < 0) { int e = errno; W5Trailer t; if (vt_is(path)) { if (!vt_trailer(path, &t, err, errlen)) { w5box_trailer_free(&t); box_fail(err, errlen, "%s: %s", path, strerror(e)); } } else box_fail(err, errlen, "%s: %s", path, strerror(e)); return NULL; }
@@ -658,11 +659,12 @@ static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t 
         s->gf[g] = (W5R **)box_xcalloc((cnt + 1) * sizeof *s->gf[g]);
         s->gfirst[g] = (uint64_t *)box_xcalloc((cnt + 1) * 8);
         uint64_t pos = 0;
+        if (open_few && !changed && cnt > 1) { cnt = 1; pos = t.rows - gs[0].nrows; }
         for (uint32_t k = 0; k < cnt; k++) {
             s->gf[g][k] = vt_seg_open(path, &gs[k], profile, err, errlen);
             if (!s->gf[g][k]) { free(gs); goto bad; }
             s->gn[g] = k + 1;
-            s->gfirst[g][k] = pos;
+            s->gfirst[g][k] = k ? pos : 0;
             pos += w5r_rows(s->gf[g][k]);
             int same = w5r_rows(s->gf[g][k]) == gs[k].nrows && w5r_ncols(s->gf[g][k]) == w5r_ncols(s->gf[g][0]);
             for (uint32_t c = 0; c < w5r_ncols(s->gf[g][0]) && same; c++) {
@@ -743,6 +745,14 @@ static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uin
 }
 static W5Many *w5set_open_go(const char *path, int profile, char *err, size_t errlen) {
     return w5set_open_ex(path, profile, 1, err, errlen);
+}
+/* for who needs the columns, their types and how many rows there are, but no values: of every group only the first segment is opened, unless changes wait. A table that
+ * grew by many small appends has thousands of them. Only row 0 can be read */
+static W5Many *w5set_open_few(const char *path, int take_lock, char *err, size_t errlen) {
+    open_few = 1;
+    W5Many *s = w5set_open_ex(path, 2, take_lock, err, errlen);
+    open_few = 0;
+    return s;
 }
 W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_OPEN, VCOL_SUB_READER, err, errlen);
