@@ -519,6 +519,22 @@ static int fill_clips(PyObject *spec, W5In *in, W5Keep *keep) {
 
 static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep *keep);
 /* trees, graphs and state machines (SPEC 19.16 to 19.18): JSON texts, or dicts and lists of that shape; trees and graphs also as arrays for all rows together, see fill_nested_arrays */
+/* "index" of a tree, "node_index" and "edge_index" of a graph: True, False, "all" or "auto" */
+static int nested_index(PyObject *spec, const char *key, int *to) {
+    PyObject *o = PyDict_GetItemString(spec, key);
+    if (!o || o == Py_None) return 0;
+    if (PyBool_Check(o)) { *to = o == Py_True ? W5IDS_ROW : W5IDS_NEVER; return 0; }
+    if (PyUnicode_Check(o) && !PyUnicode_CompareWithASCIIString(o, "all")) { *to = W5IDS_ALL; return 0; }
+    if (PyUnicode_Check(o) && !PyUnicode_CompareWithASCIIString(o, "auto")) { *to = W5IDS_AUTO; return 0; }
+    PyErr_Format(PyExc_ValueError, "'%s' is True, False, 'all' or 'auto', not %R", key, o);
+    return -1;
+}
+static int nested_indexes(PyObject *spec, const W5In *in) {            /* the inputs are ours: made just before */
+    if (in->kind == W5I_TREE) return nested_index(spec, "index", &((W5TreeIn *)(uintptr_t)in->tree)->find);
+    if (in->kind != W5I_GRAPH) return 0;
+    W5GraphIn *g = (W5GraphIn *)(uintptr_t)in->graph;
+    return nested_index(spec, "node_index", &g->node_find) || nested_index(spec, "edge_index", &g->edge_find) ? -1 : 0;
+}
 static int nested_code(const char *k) { return !strcmp(k, "tree") ? W5I_TREE : !strcmp(k, "graph") ? W5I_GRAPH : !strcmp(k, "machine") ? W5I_MACHINE : -1; }
 static int fill_nested(PyObject *spec, PyObject *values, int code, W5In *in, W5Keep *keep) {
     PyObject *json = NULL, *dumps = NULL, *kw = NULL, *none = NULL, *texts = NULL, *ty = PyDict_GetItemString(spec, "types"), *tyt = NULL;
@@ -544,7 +560,7 @@ static int fill_nested(PyObject *spec, PyObject *values, int code, W5In *in, W5K
     if (tyt && !tp) goto out;
     char err[600] = "";
     if (w5_nested_json(&t, code, tp, (size_t)tl, in, keep, err, sizeof err)) { PyErr_SetString(PyExc_ValueError, err); goto out; }
-    rc = 0;
+    rc = nested_indexes(spec, in);
 out:
     Py_DECREF(seq); Py_XDECREF(json); Py_XDECREF(dumps); Py_XDECREF(kw); Py_XDECREF(none); Py_XDECREF(texts); Py_XDECREF(tyt);
     return rc;
@@ -644,7 +660,7 @@ static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) 
     }
     if (nested_array(spec, "valid", 'b', 1, rows, NULL, &in->valid, keep)) return -1;
     in->kind = code; in->rows = rows;
-    return 0;
+    return nested_indexes(spec, in);
 }
 static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep *keep) {
     memset(in, 0, sizeof *in);
@@ -1547,6 +1563,60 @@ static PyObject *table_row_of(PyVcolTable *self, PyObject *args, PyObject *kw) {
     return PyLong_FromLongLong(row);
 }
 
+/* a node or an edge by the id it has for its owner (SPEC 19.20) */
+static int node_question(PyVcolTable *self, PyObject *col_obj, PyObject *id_obj, uint32_t *col, W5Id *id) {
+    Py_ssize_t n = 0;
+    memset(id, 0, sizeof *id);
+    if (resolve_col(self->set, col_obj, col)) return -1;
+    if (PyUnicode_Check(id_obj)) { id->text = (const uint8_t *)PyUnicode_AsUTF8AndSize(id_obj, &n); id->len = (uint64_t)n; return id->text ? 0 : -1; }
+    if (!PyLong_Check(id_obj) || PyBool_Check(id_obj)) { PyErr_SetString(PyExc_TypeError, "an id is a whole number or a text"); return -1; }
+    int over = 0;
+    id->number = (int64_t)PyLong_AsLongLongAndOverflow(id_obj, &over);
+    if (over > 0) { id->number = (int64_t)PyLong_AsUnsignedLongLong(id_obj); over = PyErr_Occurred() != NULL; PyErr_Clear(); }
+    if (over) PyErr_SetString(PyExc_ValueError, "an id has 64 bits");
+    return PyErr_Occurred() ? -1 : 0;
+}
+static PyObject *table_find_node(PyVcolTable *self, PyObject *args, PyObject *kw) {
+    if (ensure_open(self)) return NULL;
+    static char *kwlist[] = {"col", "row", "id", "edges", NULL};
+    PyObject *col_obj, *id_obj;
+    unsigned long long row;
+    int edges = 0;
+    uint32_t col;
+    W5Id id;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OKO|p", kwlist, &col_obj, &row, &id_obj, &edges) || node_question(self, col_obj, id_obj, &col, &id)) return NULL;
+    char err[512] = "";
+    int64_t got;
+    TABLE_BEGIN
+    got = w5set_node(self->set, col, row, edges, &id, err, sizeof err);
+    TABLE_END
+    if (got == -2) { set_vcol_err(err); return NULL; }
+    if (got < 0) Py_RETURN_NONE;
+    return PyLong_FromLongLong(got);
+}
+static PyObject *table_find_nodes(PyVcolTable *self, PyObject *args, PyObject *kw) {
+    if (ensure_open(self)) return NULL;
+    static char *kwlist[] = {"col", "id", "edges", NULL};
+    PyObject *col_obj, *id_obj;
+    int edges = 0, rc;
+    uint32_t col;
+    W5Id id;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|p", kwlist, &col_obj, &id_obj, &edges) || node_question(self, col_obj, id_obj, &col, &id)) return NULL;
+    char err[512] = "";
+    uint64_t *rows, *nodes, n;
+    TABLE_BEGIN
+    rc = w5set_nodes(self->set, col, edges, &id, &rows, &nodes, &n, err, sizeof err);
+    TABLE_END
+    if (rc) { set_vcol_err(err); return NULL; }
+    PyObject *o = PyList_New((Py_ssize_t)n);
+    for (uint64_t k = 0; o && k < n; k++) {
+        PyObject *t = Py_BuildValue("(KK)", (unsigned long long)rows[k], (unsigned long long)nodes[k]);
+        if (!t) Py_CLEAR(o); else PyList_SET_ITEM(o, (Py_ssize_t)k, t);
+    }
+    free(rows); free(nodes);
+    return o;
+}
+
 static PyObject *table_history(PyVcolTable *self, PyObject *Py_UNUSED(ignored)) {
     if (ensure_open(self)) return NULL;
     W5R *r = w5set_file(self->set, 0, NULL);
@@ -1676,6 +1746,8 @@ static PyMethodDef PyVcolTable_methods[] = {
     {"field", (PyCFunction)table_field, METH_VARARGS | METH_KEYWORDS, "Extract one JSON field by dotted path for a row."},
     {"fields", (PyCFunction)table_fields, METH_VARARGS, "Return JSON object describing paths and types of a document column."},
     {"raw_yaml", (PyCFunction)table_raw_yaml, METH_VARARGS, "Retrieve verbatim YAML bytes from vcol.rawyaml sidecar."},
+    {"find_node", (PyCFunction)table_find_node, METH_VARARGS | METH_KEYWORDS, "The number of the node (or edge) of one row that has this id, or None."},
+    {"find_nodes", (PyCFunction)table_find_nodes, METH_VARARGS | METH_KEYWORDS, "All nodes (or edges) with this id, as (row, number)."},
     {"row_of", (PyCFunction)table_row_of, METH_VARARGS | METH_KEYWORDS, "Lookup row index of a key in a hashed document column."},
     {"history", (PyCFunction)table_history, METH_NOARGS, "Return JSON schema history."},
     {"verify", (PyCFunction)table_verify, METH_NOARGS, "Verify every hash, chunk, and column."},

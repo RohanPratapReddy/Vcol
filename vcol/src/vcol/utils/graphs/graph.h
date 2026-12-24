@@ -11,6 +11,9 @@ extern "C" {
  * The nodes of a tree may come in any order. The writer puts them depth first (or breadth first) and keeps the number each one had. */
 enum { W5TREE_PARENT, W5TREE_DEPTH, W5TREE_CHILDREN };
 enum { W5TREE_AUTO, W5TREE_LINK, W5TREE_LEVELS };
+/* an index from the keys to the nodes or edges (SPEC 19.20). AUTO: where one tree or graph has more than 65,536 keys, but not with optimize. ROW: always, for questions about one tree or
+ * graph. ALL: always, for questions about one and about all of them. NEVER: the keys are read instead */
+enum { W5IDS_AUTO, W5IDS_ROW, W5IDS_ALL, W5IDS_NEVER = -1 };
 typedef struct W5TreeIn {
     int given;                              /* which of these say what the tree is: */
     const int64_t *parent;                  /*   number of the parent inside the tree, -1: a root */
@@ -24,6 +27,7 @@ typedef struct W5TreeIn {
     int structure;                          /* W5TREE_AUTO: depth for trees of up to 65,536 nodes, else link */
     int reach;                              /* 1: always the jump table (then with link), -1: never, 0: for trees of more than 65,536 nodes */
     int forget_order;                       /* 1: the numbers the nodes had are not kept */
+    int find;                               /* W5IDS_..: the index of the keys */
 } W5TreeIn;
 
 /* ---- reading */
@@ -52,6 +56,16 @@ int w5t_field(W5R *r, uint32_t k, uint32_t j, uint64_t first, uint64_t n, W5Val 
 uint64_t w5t_subtree(const W5Tree *t, uint64_t q, uint64_t i);                          /* depth first: the subtree is nodes i .. i + this. 0: breadth first, or no such node */
 uint64_t w5t_children(const W5Tree *t, uint64_t q, uint64_t i, uint64_t *out, uint64_t cap);    /* -> how many there are; the first cap of them in out. i = UINT64_MAX: the roots */
 
+/* ---- by the key a node or an edge has for its owner. what 0: the nodes of a tree or a graph, 1: the edges of a graph */
+typedef struct { const uint8_t *text; uint64_t len; int64_t number; } W5Id;             /* text NULL: a number; for keys of type u8 its 64 bits */
+/* its number in the tree or graph of this row, as the readers count; -1: none has it; -2: an error, also when the key is of another type. With the index three small reads */
+int64_t w5r_node(W5R *r, uint32_t k, uint64_t row, int what, const W5Id *id, char *err, size_t errlen);
+/* in all rows: row and number of every one that has it, by row. Free both. Fast with an index of the kind ALL, else all keys are read */
+int w5r_nodes(W5R *r, uint32_t k, int what, const W5Id *id, uint64_t **rows, uint64_t **nodes, uint64_t *n, char *err, size_t errlen);
+/* the same for a table of several segments, and with its changes */
+int64_t w5set_node(W5Many *s, uint32_t col, uint64_t row, int what, const W5Id *id, char *err, size_t errlen);
+int w5set_nodes(W5Many *s, uint32_t col, int what, const W5Id *id, uint64_t **rows, uint64_t **nodes, uint64_t *n, char *err, size_t errlen);
+
 /* ==== graphs: a column of kind W5I_GRAPH */
 
 /* ---- writing. rows and valid stand in the W5In; nodes and edges of all graphs one after the other here. Numbers of nodes count from 0 inside each graph. Nodes keep their order.
@@ -69,6 +83,7 @@ typedef struct W5GraphIn {
     int form, forget_order;
     const W5In *node_kind, *node_key, *node_fields; uint32_t n_node_fields;
     const W5In *edge_kind, *edge_key, *edge_fields; uint32_t n_edge_fields;
+    int node_find, edge_find;               /* W5IDS_..: the indexes of the keys */
 } W5GraphIn;
 
 /* ---- reading */

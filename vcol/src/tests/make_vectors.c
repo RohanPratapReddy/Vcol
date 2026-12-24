@@ -432,6 +432,27 @@ static void gen_runs(const char *dir) {
     path_of(p, sizeof p, dir, "runs.vcol");
     must(w5_write(p, &in, 1, &w, err, sizeof err), "runs.vcol", err);
 }
+/* ids of nodes and edges with an index (SPEC 19.20): numbers for one row, texts for all rows. */
+static void gen_ids(const char *dir) {
+    static const uint64_t ends[3] = {4, 4, 7}, edges[3] = {2, 2, 3};
+    static const int64_t parent[7] = {-1, 0, 0, 2, -1, 0, 1}, id[7] = {-5, 10, 1ll << 40, 7, 10, -5, 3}, source[3] = {0, 3, 2}, target[3] = {1, 0, 2};
+    static const uint8_t has[7] = {1, 1, 0, 1, 1, 1, 1};
+    static const char *const name[7] = {"ann", "bob", "", "eve", "bob", "ann", "\xC3\xA4"}, *const road[3] = {"a", "b", "a"};
+    uint8_t *nb, *rb; uint64_t *ne, *re;
+    build_text(name, 7, has, &nb, &ne); build_text(road, 3, NULL, &rb, &re);
+    W5In k = mk_num("key", 'i', 8, id, 7, NULL), n = mk_text("key", nb, ne, 7, has), e = mk_text("key", rb, re, 3, NULL), in[2] = {{0}, {0}};
+    W5TreeIn t = {0}; W5GraphIn g = {0};
+    t.given = W5TREE_PARENT; t.parent = parent; t.key = &k; t.find = W5IDS_ROW;
+    g.given = W5G_PAIRS; g.node_ends = ends; g.edge_ends = edges; g.source = source; g.target = target; g.form = W5G_LIST; g.node_key = &n; g.edge_key = &e; g.node_find = W5IDS_ALL; g.edge_find = W5IDS_ROW;
+    in[0].name = (const uint8_t *)"tree"; in[0].name_len = 4; in[0].kind = W5I_TREE; in[0].rows = 3; in[0].ends = ends; in[0].tree = &t;
+    in[1].name = (const uint8_t *)"graph"; in[1].name_len = 5; in[1].kind = W5I_GRAPH; in[1].rows = 3; in[1].graph = &g;
+    W5Write w = {0};
+    char err[256] = "", p[1100];
+    w.level = 3; w.read_speed = 1000; w.partition_rows = 1u << 23; w.threads = 1;
+    path_of(p, sizeof p, dir, "ids.vcol");
+    must(w5_write(p, in, 2, &w, err, sizeof err), "ids.vcol", err);
+    free(nb); free(ne); free(rb); free(re);
+}
 static void gen_machines(const char *dir) {
     static const uint64_t se[3] = {4, 4, 6}, te[3] = {6, 6, 8}, ee[3] = {3, 3, 4}, fe[3] = {3, 3, 3}, ve[3] = {1, 1, 1};
     static const uint8_t valid[3] = {1, 0, 1}, is[6] = {1, 0, 2, 4, 1, 0}, on[8] = {0, 0, 2, 0, 1, 0, 0, 0}, goes[8] = {0, 0, 0, 1, 0, 2, 0, 0}, use[3] = {0, 1, 2}, hv[8] = {0, 0, 0, 0, 1, 0, 0, 0}, re[8] = {0, 0, 0, 0, 1, 0, 0, 0}, none[4] = {1, 0, 0, 0};
@@ -470,6 +491,7 @@ int main(int argc, char **argv) {
     gen_graphs(dir);
     gen_machines(dir);
     gen_runs(dir);
-    printf("generated 17 v5 conformance vectors in %s\n", dir);
+    gen_ids(dir);
+    printf("generated 18 v5 conformance vectors in %s\n", dir);
     return 0;
 }

@@ -70,6 +70,7 @@
 #include "read/read.c"
 #include "read/query.c"
 #include "utils/graphs/runs.c"                       /* equal stretches of values once */
+#include "utils/graphs/ids.c"                        /* from own ids to nodes and edges */
 #include "utils/graphs/tree.c"                       /* trees: writer and reader */
 #include "utils/graphs/graph.c"                      /* graphs, after trees */
 #include "utils/statemachine/statemachine.c"         /* state machines, after graphs */

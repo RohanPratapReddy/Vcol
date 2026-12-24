@@ -215,6 +215,15 @@ class VColio:
     def raw_yaml(self, col, row):
         return self._ensure_open().raw_yaml(col, row)
 
+    def find_node(self, col, row, id, edges=False):
+        """The number of the node (edges=True: the edge) of one tree or graph that has this id, or None. Numbers count from 0, as
+        the file keeps the nodes and edges of the row."""
+        return self._ensure_open().find_node(col, row, id, edges)
+
+    def find_nodes(self, col, id, edges=False):
+        """All nodes (edges=True: edges) with this id in all rows: [(row, number)]."""
+        return self._ensure_open().find_nodes(col, id, edges)
+
     def row_of(self, col, key, as_int=False):
         return self._ensure_open().row_of(col, key, as_int)
 
@@ -251,6 +260,10 @@ class VColio:
         with "types": {field: "i8" .. "u64", "f32", "f64", "bool", "text" or "json"} where the values do not say it. Trees and graphs also as arrays for all rows
         together: "ends" with "parent" or "depth"; "node_ends", "edge_ends" with "source", "target" or "start", "other"; and "nodes", "edges": {field: column}.
         Names of functions in state machines are only names: nothing calls them.
+
+        "index" of a tree, "node_index" and "edge_index" of a graph: an index from ids to nodes and edges, for find_node and
+        find_nodes. True: for questions about one row; "all": also about all rows; False: none; "auto" (default): where one
+        row has more than 65,536 ids, but not with optimize.
 
         sharing: equal stretches of values inside trees, graphs and state machines. True (default): stored once
         where the file gets smaller; False: never; "always": wherever there are any.

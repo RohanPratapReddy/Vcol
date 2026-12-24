@@ -55,7 +55,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     v9_set_default_limit(64u << 20);
     W5R *r = w5r_open_buf(d, n, 2, a, sizeof a);
     int x = r && !w5r_verify(r, a, sizeof a), y;
-    if (!x && !strstr(a, "tree") && !strstr(a, "graph") && !strstr(a, "machine") && !strstr(a, "runs") && !strstr(a, "a text column with")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
+    if (!x && !strstr(a, "tree") && !strstr(a, "graph") && !strstr(a, "machine") && !strstr(a, "runs") && !strstr(a, "index of ids") && !strstr(a, "a text column with")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
     V5cFile *f = v5c_open_buf(d, n, 2 | V5C_KNOWS, b, sizeof b);
     y = f && !v5c_verify(f, b, sizeof b) && v5c_trees(f, b, sizeof b) >= 0;
     if (f) v5c_close(f);

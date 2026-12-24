@@ -172,7 +172,7 @@ static int machine_col(W5B *b, const W5In *in, const At *at) {
             tree_part(b, q, s, "for", W5R_FOR, tmp, nf);
         } else { extra = t->variable_start; role = W5R_ABOUT; }
         const uint64_t *turn = p == W5SM_TRANSITIONS && moved ? old : NULL;
-        if (part_columns(b, q, s, NULL, names[p], p == W5SM_STATES ? t->state_fields : p == W5SM_TRANSITIONS ? t->transition_fields : NULL, p == W5SM_STATES ? t->n_state_fields : p == W5SM_TRANSITIONS ? t->n_transition_fields : 0, turn)) goto out;
+        if (part_columns(b, q, s, NULL, names[p], p == W5SM_STATES ? t->state_fields : p == W5SM_TRANSITIONS ? t->transition_fields : NULL, p == W5SM_STATES ? t->n_state_fields : p == W5SM_TRANSITIONS ? t->n_transition_fields : 0, turn, NULL, 0, W5IDS_NEVER)) goto out;
         if (extra) {
             W5In x = *extra;
             if (turn && w5b_permute(extra, turn, &x, &b->bld_keep, b->err, b->errlen)) goto out;

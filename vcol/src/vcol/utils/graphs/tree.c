@@ -59,7 +59,7 @@ static int part_twice(const W5In *key, uint64_t a, uint64_t m, uint64_t *sort, u
     return 0;
 }
 /* the columns of these. old: the row of the caller that each row was, or NULL */
-static int part_columns(W5B *b, uint32_t i, uint32_t space, const W5In *kind, const W5In *key, const W5In *fields, uint32_t nfields, const uint64_t *old) {
+static int part_columns(W5B *b, uint32_t i, uint32_t space, const W5In *kind, const W5In *key, const W5In *fields, uint32_t nfields, const uint64_t *old, const uint64_t *ends, uint64_t rows, int find) {
     for (uint32_t j = 0; j < nfields + 2; j++) {
         const W5In *f = j == 0 ? kind : j == 1 ? key : &fields[j - 2];
         if (!f) continue;
@@ -69,7 +69,7 @@ static int part_columns(W5B *b, uint32_t i, uint32_t space, const W5In *kind, co
         a.name = j == 0 ? kid(b, i, "kind", 4, &a.nl) : j == 1 ? kid(b, i, "key", 3, &a.nl) : kid(b, i, (const char *)f->name, f->name_len, &a.nl);
         a.parent = i; a.space = space; a.role = j == 0 ? W5R_KIND : j == 1 ? W5R_KEY : W5R_VALUES;
         x.name = a.name; x.name_len = a.nl;
-        if (column_in(b, &x, &a) < 0) return -1;
+        if (column_in(b, &x, &a) < 0 || (j == 1 && ids_write(b, i, &x, ends, rows, find))) return -1;
     }
     runs_in(b, i, space);
     return 0;
@@ -218,7 +218,7 @@ static int tree_col(W5B *b, const W5In *in, const At *at) {
     }
     if (moved && !t->forget_order) tree_part(b, i, s, "order", W5R_ORDER, old, total);
     for (uint64_t r = 0, a = 0; moved && r < rows; a = in->ends[r++]) for (uint64_t k = a; k < in->ends[r]; k++) old[k] += a;      /* rows of all nodes */
-    if (part_columns(b, i, s, t->kind, t->key, t->fields, t->nfields, moved ? old : NULL)) goto out;
+    if (part_columns(b, i, s, t->kind, t->key, t->fields, t->nfields, moved ? old : NULL, in->ends, rows, t->find)) goto out;
     rc = (int)i;
 out:
     free(old); free(num); free(first); free(next); free(par); free(link); free(depth); free(reach); free(sort); free(slot); free(tmp);
@@ -292,6 +292,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allo
             if (k->space != (uint64_t)s || !x->n || x->n == k->name_len || !wj_utf8(x->p, x->n)) bad = "a bad field of a tree or a graph";
             break;
         }
+        case KEYS: { IdsCol o; if (k->space != c->space) bad = "a bad index of ids"; else bad = ids_rules(r, j, s, &o); break; }
         case VALUE: if (k->space != (uint64_t)s) bad = "a bad part of a state machine"; break;
         case ABOUT: if (k->space != (uint64_t)s || k->dtype != W5T_JSON) bad = "a bad part of a state machine"; break;
         case NODES: case EDGES: case EVENTS: case FUNCTIONS: case VARIABLES: if (k->space != c->space || k->dtype != W5T_TABLE || k->elem || k->rank || tl || k->nulls) bad = "bad nodes or edges of a graph, or bad parts of a state machine"; break;
@@ -299,6 +300,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allo
         }
     }
     if (!bad) for (int q = 1; q < NROLES; q++) if (by[q] > 1) bad = "a column has two children of one kind";
+    if (!bad && by[KEYS] && !by[KEY]) bad = "an index of ids without ids";
     if (!bad && nn > 1) {
         qsort(names, nn, sizeof *names, tree_name_cmp);
         for (uint32_t q = 1; q < nn; q++) if (!tree_name_cmp(&names[q - 1], &names[q])) bad = "two fields of a tree or a graph have one name";
@@ -316,7 +318,7 @@ static int tree_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
     int64_t s = tree_space(r, i);
     NEED(!c->elem && !c->rank && !tree_kind_of(r, i, &bfs, &many), "a tree with settings that this program does not know");
     NEED(s >= 0 && r->sp[s][0] == c->space, "a tree without nodes of its own");
-    const char *bad = part_rules(r, i, s, PART_DATA | BIT(VALID) | BIT(ENDS) | BIT(LINK) | BIT(REACH) | BIT(SLOT) | BIT(ORDER) | BIT(DEPTH), by);
+    const char *bad = part_rules(r, i, s, PART_DATA | BIT(KEYS) | BIT(VALID) | BIT(ENDS) | BIT(LINK) | BIT(REACH) | BIT(SLOT) | BIT(ORDER) | BIT(DEPTH), by);
     if (bad) return rd_fail(err, errlen, "%s", bad);
     NEED(by[LINK] + by[DEPTH] == 1 && (!by[REACH] || by[LINK]), "a tree needs link or depth");
     NEED(!by[DEPTH] || (!bfs && r->c[rd_kid(r, i, DEPTH)].elem != 0x53), "a bad part of a tree");
@@ -538,6 +540,7 @@ static int trees_verify(W5R *r, char *err, size_t errlen) {
             if (at == r->c[i].rows && end != r->sp[tree_space(r, i)][1]) return rd_fail(err, errlen, "nodes that are in no tree");
         }
         if (nulls != r->c[i].nulls) return rd_fail(err, errlen, "wrong null count of a column of trees");
+        if (ids_verify(r, i, err, errlen)) return -1;
     }
     return 0;
 }

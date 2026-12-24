@@ -75,12 +75,22 @@ def nested(vcol, VColio, path):
     got = [json.loads(x) for x in v.read_column("c")]
     _eq([[(e["source"], e["target"], e["directed"]) for e in g["edges"]] for g in got], [[(0, 1, True), (1, 1, False)], [], [(0, 0, True)]], "arrays: starts")
     v.close()
+    for index in (True, "all", False, "auto"):
+        v = VColio.create(path, {"t": {"kind": "tree", "values": tree, "index": index}, "g": {"kind": "graph", "values": graph, "node_index": index, "edge_index": index},
+                                 "a": {"kind": "tree", "ends": [2, 2, 3], "parent": [-1, 0, -1], "node_key": {"kind": "u64", "values": [2**64 - 1, 7, 7]}, "index": index}})
+        _eq([v.find_node("t", 0, "b.c"), v.find_node("t", 0, "x"), v.find_node("t", 1, "x"), v.find_node("t", 2, "x"), v.find_nodes("t", "x")], [2, None, None, 0, [(2, 0)]], "ids of trees")
+        _eq([v.find_node("g", 0, 7), v.find_node("g", 0, 8), v.find_nodes("g", 5)], [1, None, [(0, 0)]], "ids of graphs")
+        _eq([v.find_node("a", 0, 2**64 - 1), v.find_node("a", 0, -1 + 2**63), v.find_nodes("a", 7)], [0, None, [(0, 1), (2, 0)]], "ids of 64 bits")
+        for wrong in (lambda: v.find_node("t", 0, 5), lambda: v.find_node("g", 0, "x"), lambda: v.find_node("g", 0, 5, edges=True), lambda: v.find_node("t", 9, "x"), lambda: v.find_node("a", 0, 2**64)):
+            _raises(wrong, "a wrong question")
+        v.close()
     for spec in ({"kind": "tree", "values": [{"children": 3, "$children": [4]}]}, {"kind": "tree", "values": ["{"]}, {"kind": "tree", "values": [{"a": float("nan")}]}, {"kind": "graph", "values": [{"nodes": [], "edges": [{}]}]},
                  {"kind": "machine", "values": [{"states": [], "transitions": []}]}, {"kind": "machine"}, {"kind": "tree"}, {"kind": "graph"}, {"kind": "tree", "ends": [5, 3], "parent": [-1, 0, 0]},
                  {"kind": "tree", "ends": [2**62], "parent": [-1]}, {"kind": "tree", "ends": [2], "parent": [-1]}, {"kind": "tree", "ends": [1], "parent": [7]}, {"kind": "tree", "ends": [1], "parent": [None]},
                  {"kind": "graph", "node_ends": [1], "edge_ends": [1], "source": [0], "target": [1]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "start": [0], "other": [0]},
                  {"kind": "graph", "node_ends": [2], "edge_ends": [1], "start": [0, 9, 1], "other": [0]}, {"kind": "graph", "node_ends": [1], "edge_ends": [0], "source": [], "target": [], "form": "what"},
-                 {"kind": "tree", "ends": [1], "parent": [-1], "nodes": {"a": [1, 2]}}, {"kind": "tree", "values": [{"a": 300}], "types": {"a": "u8"}}):
+                 {"kind": "tree", "ends": [1], "parent": [-1], "nodes": {"a": [1, 2]}}, {"kind": "tree", "values": [{"a": 300}], "types": {"a": "u8"}},
+                 {"kind": "tree", "values": tree, "index": "yes"}):
         _raises(lambda: VColio.create(path + "2", {"x": spec}), "refused: %r" % (spec,))
 
 

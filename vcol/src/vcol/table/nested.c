@@ -69,6 +69,8 @@ static int first_of(W5R *r, int t, uint64_t at, uint64_t n, uint64_t *first, cha
 /* an array turned back; NULL stays NULL */
 static const void *back_to(const void *p, const uint64_t *back, uint64_t n, uint64_t w, W5Keep *k) { return !p ? NULL : back ? perm_fixed(k, p, n, w, back) : kdup(k, p, n * w); }
 
+/* the index that a column has, so that a change keeps it */
+static int ids_kind(const W5R *r, int t) { uint32_t tl; const int x = t < 0 ? -1 : rd_kid(r, (uint32_t)t, KEYS); return x < 0 ? W5IDS_AUTO : tail_of(r, (uint32_t)x, &tl)[17] ? W5IDS_ALL : W5IDS_ROW; }
 static int tree_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     W5Tree t;
     uint64_t first;
@@ -83,7 +85,7 @@ static int tree_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep 
         if (t.order) p[a + t.order[j]] = x < 0 ? -1 : (int64_t)t.order[a + (uint64_t)x]; else p[j] = x;
     }
     q->given = W5TREE_PARENT; q->parent = p; q->slot = (const uint64_t *)back_to(t.slot, back, total, 8, k);
-    q->bfs = t.bfs; q->many = t.many;
+    q->bfs = t.bfs; q->many = t.many; q->find = ids_kind(r, (int)i);
     q->structure = rd_kid(r, i, LINK) >= 0 ? W5TREE_LINK : W5TREE_LEVELS; q->reach = rd_kid(r, i, REACH) >= 0 ? 1 : -1;
     o->kind = W5I_TREE; o->rows = n; o->tree = q; o->ends = (const uint64_t *)kdup(k, t.ends, n * 8); o->valid = t.valid ? (const uint8_t *)kdup(k, t.valid, n) : NULL;
     w5t_free(&t);
@@ -99,7 +101,7 @@ static int graph_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep
     memset(q, 0, sizeof *q);
     const uint64_t nodes = n ? g.node_ends[n - 1] : 0, edges = n ? g.edge_ends[n - 1] : 0;
     const uint64_t *back = way_back(g.edge_ends, n, g.order, k);
-    q->given = W5G_PAIRS; q->form = g.form; q->directed = g.directed;
+    q->given = W5G_PAIRS; q->form = g.form; q->directed = g.directed; q->node_find = ids_kind(r, V); q->edge_find = ids_kind(r, E);
     q->node_ends = (const uint64_t *)kdup(k, g.node_ends, n * 8); q->edge_ends = (const uint64_t *)kdup(k, g.edge_ends, n * 8);
     q->source = (const int64_t *)back_to(g.source, back, edges, 8, k); q->target = (const int64_t *)back_to(g.target, back, edges, 8, k); q->mixed = (const uint8_t *)back_to(g.mixed, back, edges, 1, k);
     o->kind = W5I_GRAPH; o->rows = n; o->graph = q; o->valid = g.valid ? (const uint8_t *)kdup(k, g.valid, n) : NULL;
@@ -346,6 +348,7 @@ static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char
             e[q] = x[q].ends; slots |= y->slot != NULL; t->many |= y->many; t->forget_order &= y->forget_order;
             if (y->structure != t->structure) t->structure = W5TREE_AUTO;
             if (y->reach != t->reach) t->reach = 0;
+            if (!t->find) t->find = y->find;
         }
         if (t->bfs) t->structure = t->structure == W5TREE_LEVELS ? W5TREE_AUTO : t->structure;
         if (t->structure == W5TREE_LEVELS && t->reach > 0) t->structure = W5TREE_AUTO;
@@ -362,7 +365,7 @@ static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char
 #define from graph
         W5GraphIn *t = (W5GraphIn *)kdup(k, x[0].graph, sizeof *t);
         int mixed = 0;
-        for (uint32_t q = 0; q < n; q++) { const W5GraphIn *y = x[q].graph; if (t->form == W5G_AUTO) t->form = y->form; if (y->directed != t->directed) mixed = 1; t->forget_order &= y->forget_order; }
+        for (uint32_t q = 0; q < n; q++) { const W5GraphIn *y = x[q].graph; if (t->form == W5G_AUTO) t->form = y->form; if (!t->node_find) t->node_find = y->node_find; if (!t->edge_find) t->edge_find = y->edge_find; if (y->directed != t->directed) mixed = 1; t->forget_order &= y->forget_order; }
         for (uint32_t q = 0; q < n; q++) e[q] = x[q].graph->node_ends;
         t->node_ends = join_ends(e, x, n, rows, each[0], k);
         for (uint32_t q = 0; q < n; q++) e[q] = x[q].graph->edge_ends;
@@ -491,4 +494,39 @@ static uint64_t nested_bytes(const W5In *c) {
 #undef ADD
 #undef ADDS
     return b;
+}
+
+/* ---- by own ids, in a table of several segments and with its changes */
+int64_t w5set_node(W5Many *s, uint32_t col, uint64_t row, int what, const W5Id *id, char *err, size_t errlen) {
+    W5R *r; uint32_t lc; uint64_t at;
+    if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -2;
+    return w5r_node(r, lc, at, what, id, err, errlen);
+}
+int w5set_nodes(W5Many *s, uint32_t col, int what, const W5Id *id, uint64_t **rows, uint64_t **nodes, uint64_t *n, char *err, size_t errlen) {
+    uint64_t cap = 16, m = 0, *a = (uint64_t *)xmalloc(cap * 8), *b = (uint64_t *)xmalloc(cap * 8);
+    *rows = *nodes = NULL; *n = 0;
+    if (col >= s->ncols) { free(a); free(b); return rd_fail(err, errlen, "no such column"); }
+#define IDS_ROOM(more) do { if (m + (more) > cap) { while (m + (more) > cap) cap *= 2; a = (uint64_t *)xrealloc(a, cap * 8); b = (uint64_t *)xrealloc(b, cap * 8); } } while (0)
+    if (s->ov) {                                                       /* rows were changed or taken out: each one where it stands now */
+        for (uint64_t q = 0; q < s->rows; q++) {
+            const int64_t x = w5set_node(s, col, q, what, id, err, errlen);
+            if (x == -2) goto bad;
+            if (x >= 0) { IDS_ROOM(1); a[m] = q; b[m++] = (uint64_t)x; }
+        }
+    } else {
+        const uint32_t g = s->col_group[col];
+        for (uint32_t k = 0; k < s->gn[g]; k++) {
+            uint64_t *x, *y, z;
+            if (w5r_nodes(s->gf[g][k], s->col_local[col], what, id, &x, &y, &z, err, errlen)) goto bad;
+            IDS_ROOM(z);
+            for (uint64_t q = 0; q < z; q++) { a[m] = x[q] + s->gfirst[g][k]; b[m++] = y[q]; }
+            free(x); free(y);
+        }
+    }
+#undef IDS_ROOM
+    *rows = a; *nodes = b; *n = m;
+    return 0;
+bad:
+    free(a); free(b);
+    return -1;
 }

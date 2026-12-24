@@ -162,7 +162,7 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
         if (!z) {
             if (out) tree_part(b, c, sp, "out", W5R_OUT, out, nodes);
             if (arr) tree_part(b, c, sp, "in", W5R_IN, arr, nodes);
-            if (part_columns(b, c, sp, t->node_kind, t->node_key, t->node_fields, t->n_node_fields, NULL)) goto out;
+            if (part_columns(b, c, sp, t->node_kind, t->node_key, t->node_fields, t->n_node_fields, NULL, ends, rows, t->node_find)) goto out;
             continue;
         }
         if (!out) tree_part(b, c, sp, "source", W5R_SOURCE, src, edges);
@@ -175,7 +175,7 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
             for (uint64_t k = 0; k < edges; k++) way[k] = t->mixed[moved ? old[k] : k] != 0;
             tree_part(b, c, sp, "directed", W5R_DIRECTED, way, edges);
         }
-        if (part_columns(b, c, sp, t->edge_kind, t->edge_key, t->edge_fields, t->n_edge_fields, moved ? old : NULL)) goto out;
+        if (part_columns(b, c, sp, t->edge_kind, t->edge_key, t->edge_fields, t->n_edge_fields, moved ? old : NULL, ends, rows, t->edge_find)) goto out;
     }
     rc = (int)i;
 out:
@@ -249,7 +249,7 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
         const uint64_t must = z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
                                 : (HAS_OUT(form) ? BIT(OUT) : 0) | (HAS_IN(form) ? BIT(IN) : 0);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a graph without nodes or edges of its own");
-        if ((bad = part_rules(r, p, s, PART_DATA | BIT(ENDS) | must | (z ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
+        if ((bad = part_rules(r, p, s, PART_DATA | BIT(KEYS) | BIT(ENDS) | must | (z ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
         for (int q = LINK; q < NROLES; q++) if ((must >> q & 1) && !by[q]) return rd_fail(err, errlen, "a graph lacks a part of its form");
         if (way == W5G_MIXED && z && r->c[rd_kid(r, p, DIRECTED)].elem != 0x50) return rd_fail(err, errlen, "a bad part of a graph");
     }
@@ -422,6 +422,7 @@ static int graphs_verify(W5R *r, char *err, size_t errlen) {
         }
         for (int z = 0; z < 2; z++) if (end[z] != r->sp[tree_space(r, part[z])][1]) return rd_fail(err, errlen, "nodes or edges that are in no graph");
         if (nulls != r->c[i].nulls) return rd_fail(err, errlen, "wrong null count of a column of graphs");
+        if (ids_verify(r, part[0], err, errlen) || ids_verify(r, part[1], err, errlen)) return -1;
     }
     return 0;
 }
