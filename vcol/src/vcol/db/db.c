@@ -930,7 +930,8 @@ static int vt_wipe(int fd, uint64_t off, uint64_t len) {
     return 0;
 }
 static int vt_wiped(int fd, const VrSpan *g) { uint8_t b[32]; uint64_t n = g->len < 32 ? g->len : 32; if (fec_read_all(fd, b, n, g->off)) return 0; for (uint64_t k = 0; k < n; k++) if (b[k]) return 0; return 1; }
-/* dead bytes and an old WAL lose their values as soon as nobody reads them */
+/* Dead bytes and an old WAL lose their values as soon as nobody reads them. The lock is held for a moment only: it shows that nobody is left who began with an older state. Who comes
+ * after that finds this one, which is on the disk and names none of these bytes, and no other writer is here meanwhile. So readers do not wait for the wiping, even when it is stopped */
 static void vt_erase(VTx *x, int old_wal) {
     int any = old_wal >= 0;
     x->left = 0;
@@ -940,12 +941,12 @@ static void vt_erase(VTx *x, int old_wal) {
     int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
     free(l);
     if (fd < 0 || VCOL_FLOCK(fd, 1, "readers")) { x->left = 1; if (fd >= 0) v9_close_fd(fd); return; }
+    VCOL_FUNLOCK(fd); v9_close_fd(fd);
     int bad = 0;
     for (uint32_t k = 0; k < x->r->ngone && !bad; k++) if (!vt_wiped(x->r->fd, &x->r->gone[k])) bad = vt_wipe(x->r->fd, x->r->gone[k].off, x->r->gone[k].len);
     if (v9_fsync(x->r->fd) || bad) x->left = 1;
     V9Stat st;
     if (old_wal >= 0 && !v9_fstat(old_wal, &st) && st.st_size > 0 && (vt_wipe(old_wal, 0, (uint64_t)st.st_size) || v9_fsync(old_wal))) x->left = 1;
-    VCOL_FUNLOCK(fd); v9_close_fd(fd);
 }
 static int vt_references(VTx *x, char *err, size_t errlen);
 /* One flush for many commits: a commit is written under the writers' lock and flushed after it was given back. Threads that wait for the same WAL stand at one mutex; who gets
@@ -2801,6 +2802,8 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     VReg *r = d->o.read_only || d->pid != v9_getpid() ? NULL : vr_load(d->file, 0, err, errlen);
     int wait = 0;                                                    /* dead bytes that could not be wiped while somebody read */
     for (uint32_t k = 0; r && k < r->ngone && !wait; k++) wait = !vt_wiped(r->fd, &r->gone[k]);
+    V9Stat st;
+    if (r && !v9_fstat(r->fd, &st) && (uint64_t)st.st_size > r->end) wait = 1;      /* a writer that died left something behind the last state: vd_enter cuts it off */
     if (r && (r->salt || wait) && !vrep_may_write(d->file, NULL, 0)) {                                    /* one file again, when nobody is reading */
         W5Lock l;
         char e[200], *p = vu_join(d->file, ".readers");

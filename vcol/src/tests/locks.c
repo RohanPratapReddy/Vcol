@@ -213,6 +213,19 @@ static void part_killed_writer(void) {
     }
     whole(sure); printf("    killed %d times, %llu commits\n", kills, (unsigned long long)sure - 1);
 }
+static void part_tail(void) {                                        /* a writer killed in its first commit after a clean close: opening and closing the database cuts off what it left */
+    fresh(1, 10); int tails = 0;
+    for (int k = 0; k < 20 && !failed; k++) {
+        struct stat was, is; stat(db, &was); pid_t p = child(large, 0); sh->go = 1;
+        for (double end = now() + 5; now() < end && !stat(db, &is) && is.st_size == was.st_size;) {}      /* until it writes */
+        kill(p, SIGKILL); int st; waitpid(p, &st, 0);
+        char e[300] = "", now_[128] = ""; uint64_t cut;
+        CHECK(!w5box_repair(db, 0, NULL, now_, sizeof now_, &cut, e, sizeof e), "%s", e); tails += !strcmp(now_, "repairable");
+        Vdb *d = open_db(0); CHECK(d && vdb_rows(d, "a", e, sizeof e) == 1, "%s", e); vdb_close(d, e, sizeof e);
+        CHECK(!w5box_repair(db, 0, NULL, now_, sizeof now_, &cut, e, sizeof e) && !strcmp(now_, "ok"), "after a close: %s %s", now_, e);
+    }
+    printf("    killed 20 times, something was left behind %d times\n", tails); CHECK(tails > 5, "the test missed its moment");
+}
 static void part_turns(void) {                                       /* finding 11 */
     pid_t p[6]; fresh(1, 10); uint64_t all = 0, few = UINT64_MAX, most = 0, worst = 0;
     for (int k = 0; k < 6; k++) p[k] = child(adds, k);
@@ -421,7 +434,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());
