@@ -1,7 +1,7 @@
 /* utils/graphs/graph.c: graphs as values of a column (SPEC 19.17): from the arrays of a caller to stored columns, and back. Part of vcol.c, which includes it after tree.c;
  * kinds, keys and fields of nodes and edges are handled there (part_...). */
 static const char *const GRAPH_FORM[] = {"", "list", "out", "in", "both"}, *const GRAPH_WAY[] = {"true", "false", "\"mixed\""};
-static int graph_text(char out[80], int form, int way) { return snprintf(out, 80, "{\"graph\": 2, \"form\": \"%s\", \"directed\": %s}", GRAPH_FORM[form], GRAPH_WAY[way]); }
+static int graph_text(char out[80], int form, int way, int wide) { return snprintf(out, 80, "{\"graph\": 2, \"form\": \"%s\", \"directed\": %s%s}", GRAPH_FORM[form], GRAPH_WAY[way], wide ? ", \"hyper\": true" : ""); }
 #define HAS_OUT(f) ((f) == W5G_OUT || (f) == W5G_BOTH)
 #define HAS_IN(f) ((f) == W5G_IN || (f) == W5G_BOTH)
 
@@ -38,6 +38,21 @@ static void graph_sort(uint64_t *at, uint64_t m, const uint64_t *by, uint64_t n,
 #define GRAPH_NO(...) do { bld_fail(b, __VA_ARGS__); goto out; } while (0)
 #define AT_EDGE "column '%.*s', row %llu, edge %llu: "
 #define WHERE(e_) cl, in->name, (unsigned long long)r, (unsigned long long)(e_)
+/* the nodes a .. a + n that have a key, sorted by it in at; and which of them has the key x of id */
+static uint64_t graph_known(const W5In *key, uint64_t a, uint64_t n, uint64_t *at) {
+    TreeKeys c = {key};
+    uint64_t known = 0;
+    for (uint64_t v = 0; v < n; v++) if (!key->valid || key->valid[a + v]) at[known++] = a + v;
+    v9_qsort_r(at, known, 8, tree_key_sort, &c);
+    return known;
+}
+static uint64_t graph_who(const W5In *key, const uint64_t *at, uint64_t known, const W5In *id, uint64_t x) {
+    uint64_t lo = 0, hi = known;
+    if (id->valid && !id->valid[x]) return UINT64_MAX;
+    while (lo < hi) { const uint64_t q = lo + (hi - lo) / 2; if (graph_key_cmp(key, at[q], id, x) < 0) lo = q + 1; else hi = q; }
+    return lo == known || graph_key_cmp(key, at[lo], id, x) ? UINT64_MAX : at[lo];
+}
+static int graph_id_like(const W5In *key, const W5In *id, uint64_t rows) { return key && id && id->rows == rows && id->kind == key->kind && (id->kind != W5I_NUMBERS || (id->nw == 8 && id->nk == key->nk)); }
 #define PAIRS_NO(...) do { snprintf(err, errlen, __VA_ARGS__); goto out; } while (0)
 /* the two ends of every edge, from whatever the caller gave; every number is checked */
 static int graph_pairs(const W5In *in, uint64_t *src, uint64_t *dst, char *err, size_t errlen) {
@@ -57,22 +72,43 @@ static int graph_pairs(const W5In *in, uint64_t *src, uint64_t *dst, char *err, 
                 for (int64_t k = st[v]; k < st[v + 1]; k++) (given == W5G_CSR ? src : dst)[e + (uint64_t)k] = v;
             }
         }
-        uint64_t known = 0;
-        if (given == W5G_IDS) {
-            TreeKeys c = {t->node_key};
-            for (uint64_t v = 0; v < n; v++) if (!t->node_key->valid || t->node_key->valid[a + v]) w1[known++] = a + v;
-            v9_qsort_r(w1, known, 8, tree_key_sort, &c);
-        }
+        const uint64_t known = given == W5G_IDS ? graph_known(t->node_key, a, n, w1) : 0;
         for (int z = 0; z < 2; z++) {
             const int64_t *g = given == W5G_PAIRS ? (z ? t->target : t->source) : given == (z ? W5G_CSR : W5G_CSC) ? t->other : NULL;
             const W5In *id = given == W5G_IDS ? (z ? t->target_id : t->source_id) : NULL;
             uint64_t *to = (z ? dst : src) + e;
             for (uint64_t k = 0; g && k < m; k++) { if (g[e + k] < 0 || (uint64_t)g[e + k] >= n) PAIRS_NO(AT_EDGE "there is no node %lld", WHERE(k), (long long)g[e + k]); to[k] = (uint64_t)g[e + k]; }
             for (uint64_t k = 0; id && k < m; k++) {
-                uint64_t lo = 0, hi = known;
-                while (lo < hi) { const uint64_t q = lo + (hi - lo) / 2; if (graph_key_cmp(t->node_key, w1[q], id, e + k) < 0) lo = q + 1; else hi = q; }
-                if ((id->valid && !id->valid[e + k]) || lo == known || graph_key_cmp(t->node_key, w1[lo], id, e + k)) PAIRS_NO(AT_EDGE "its %s is not the key of a node", WHERE(k), z ? "target" : "source");
-                to[k] = w1[lo] - a;
+                const uint64_t x = graph_who(t->node_key, w1, known, id, e + k);
+                if (x == UINT64_MAX) PAIRS_NO(AT_EDGE "its %s is not the key of a node", WHERE(k), z ? "target" : "source");
+                to[k] = x - a;
+            }
+        }
+    }
+    rc = 0;
+out:
+    free(w1);
+    return rc;
+}
+/* edges with any number of nodes: the node of every member; ends, nodes and sides are checked */
+static int graph_members(const W5In *in, int64_t *node, char *err, size_t errlen) {
+    const W5GraphIn *t = in->graph;
+    const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
+    const uint64_t edges = in->rows ? t->edge_ends[in->rows - 1] : 0, total = edges ? t->member_ends[edges - 1] : 0;
+    uint64_t wide = 0;
+    int rc = -1;
+    if (total && !t->member && !graph_id_like(t->node_key, t->member_id, total)) { snprintf(err, errlen, "column '%.*s': the members of edges are numbers of nodes, or keys of nodes of the same type", cl, in->name); return -1; }
+    for (uint64_t r = 0; r < in->rows; r++) { const uint64_t n = t->node_ends[r] - (r ? t->node_ends[r - 1] : 0); if (n > wide) wide = n; }
+    uint64_t *w1 = (uint64_t *)w5_alloc((wide + 1) * 8);
+    for (uint64_t r = 0, a = 0, e = 0, x = 0; r < in->rows; a = t->node_ends[r++]) {
+        const uint64_t n = t->node_ends[r] - a, from = e, known = t->member || !total ? 0 : graph_known(t->node_key, a, n, w1);
+        for (; e < t->edge_ends[r]; e++) {
+            if (t->member_ends[e] < x) PAIRS_NO(AT_EDGE "the ends of the members go back", WHERE(e - from));
+            for (; x < t->member_ends[e]; x++) {
+                const uint64_t v = t->member ? (uint64_t)t->member[x] : graph_who(t->node_key, w1, known, t->member_id, x);
+                if (t->member ? v >= n : v == UINT64_MAX) PAIRS_NO(AT_EDGE "%s", WHERE(e - from), t->member ? "a member is no node of the graph" : "a member is not the key of a node");
+                node[x] = (int64_t)(t->member ? v : v - a);
+                if (t->side && (t->side[x] > W5G_ARRIVES || (t->side[x] && (t->directed == W5G_UNDIRECTED || (t->directed == W5G_MIXED && !t->mixed[e]))))) PAIRS_NO(AT_EDGE "a side that is none, or a side in an edge without direction", WHERE(e - from));
             }
         }
     }
@@ -82,6 +118,74 @@ out:
     return rc;
 }
 #undef PAIRS_NO
+/* the column for them. Their order stays; the form IN adds the way from a node to the members that are it */
+static int graph_wide(W5B *b, const W5In *in, const At *at, uint64_t nodes, uint64_t edges) {
+    const W5GraphIn *t = in->graph;
+    const int cl = (int)(in->name_len > 200 ? 200 : in->name_len), form = t->form == W5G_AUTO ? W5G_LIST : t->form;
+    const uint64_t rows = in->rows;
+    if (HAS_OUT(form)) return bld_fail(b, "column '%.*s': edges with any number of nodes have the form list or in", cl, in->name);
+    if (edges && !t->member_ends) return bld_fail(b, "column '%.*s': it is not said where the members of the edges end", cl, in->name);
+    const uint64_t total = edges ? t->member_ends[edges - 1] : 0;
+    if (total >= TREE_TOP) return bld_fail(b, "column '%.*s': too many members", cl, in->name);
+    if (part_inputs(b, in, "member", NULL, NULL, t->member_fields, t->n_member_fields, total)) return -1;
+    int64_t *node = (int64_t *)w5_alloc(total * 8 + 8);
+    uint64_t *way = NULL, *arr = NULL, *back = NULL, *counts = NULL, *w1 = NULL;
+    int rc = -1;
+    if (graph_members(in, node, b->err, b->errlen)) goto out;
+    w1 = (uint64_t *)w5_alloc((nodes > edges ? nodes : edges) * 8 + 16);
+    for (uint64_t r = 0, a = 0, e = 0; r < rows; a = t->node_ends[r], e = t->edge_ends[r++]) {
+        uint64_t x, y;
+        if (t->node_key && part_twice(t->node_key, a, t->node_ends[r] - a, w1, &x, &y)) GRAPH_NO("column '%.*s', row %llu, node %llu: it has the key of node %llu", WHERE(y - a), (unsigned long long)(x - a));
+        if (t->edge_key && part_twice(t->edge_key, e, t->edge_ends[r] - e, w1, &x, &y)) GRAPH_NO(AT_EDGE "it has the key of edge %llu", WHERE(y - e), (unsigned long long)(x - e));
+    }
+    if (form == W5G_IN) {
+        arr = (uint64_t *)w5_alloc(nodes * 8 + 8); back = (uint64_t *)w5_alloc(total * 8 + 8);
+        for (uint64_t r = 0, a = 0, x = 0; r < rows; a = t->node_ends[r++]) {
+            const uint64_t n = t->node_ends[r] - a, end = t->edge_ends[r] ? t->member_ends[t->edge_ends[r] - 1] : 0;
+            memset(w1, 0, (n + 1) * 8);
+            for (uint64_t k = x; k < end; k++) w1[node[k] + 1]++;
+            for (uint64_t v = 0; v < n; v++) arr[a + v] = w1[v + 1] += w1[v];
+            for (uint64_t k = x; k < end; k++) back[x + w1[node[k]]++] = k - x;
+            x = end;
+        }
+    }
+    char text[80];
+    Kw kw = {0};
+    graph_text(text, form, t->directed, 1);
+    kw.tail = text_of(b, text, &kw.tail_len);
+    const uint32_t i = add_at(b, at, W5T_GRAPH, NULL, NULL, 0, &kw);
+    valid_col(b, i, at->space, in->valid, rows);
+    counts = (uint64_t *)w5_alloc((rows > edges ? rows : edges) * 8 + 8);
+    way = (uint64_t *)w5_alloc((total > edges ? total : edges) * 8 + 8);
+    for (int z = 0; z < 2; z++) {
+        const uint64_t *ends = z ? t->edge_ends : t->node_ends;
+        At p;
+        p.name = z ? kid(b, i, "edges", 5, &p.nl) : kid(b, i, "nodes", 5, &p.nl);
+        p.parent = i; p.space = at->space; p.role = z ? W5R_EDGES : W5R_NODES;
+        const uint32_t c = add_at(b, &p, W5T_TABLE, NULL, NULL, 0, NULL);
+        for (uint64_t r = 0; r < rows; r++) counts[r] = ends[r] - (r ? ends[r - 1] : 0);
+        const uint32_t sp = ends_col(b, c, at->space, counts, rows);
+        if (!z) {
+            if (arr) tree_part(b, c, sp, "in", W5R_IN, arr, nodes);
+            if (part_columns(b, c, sp, t->node_kind, t->node_key, t->node_fields, t->n_node_fields, NULL, ends, rows, t->node_find)) goto out;
+            continue;
+        }
+        if (t->directed == W5G_MIXED) { for (uint64_t k = 0; k < edges; k++) way[k] = t->mixed[k] != 0; tree_part(b, c, sp, "directed", W5R_DIRECTED, way, edges); }
+        if (part_columns(b, c, sp, t->edge_kind, t->edge_key, t->edge_fields, t->n_edge_fields, NULL, ends, rows, t->edge_find)) goto out;
+        p.name = kid(b, c, "members", 7, &p.nl); p.parent = c; p.space = sp; p.role = W5R_MEMBERS;
+        const uint32_t m = add_at(b, &p, W5T_TABLE, NULL, NULL, 0, NULL);
+        for (uint64_t k = 0; k < edges; k++) counts[k] = t->member_ends[k] - (k ? t->member_ends[k - 1] : 0);
+        const uint32_t ms = ends_col(b, m, sp, counts, edges);
+        tree_part(b, m, ms, "node", W5R_NODE, (const uint64_t *)node, total);
+        if (t->directed != W5G_UNDIRECTED) { for (uint64_t k = 0; k < total; k++) way[k] = t->side ? t->side[k] : 0; tree_part(b, m, ms, "side", W5R_SIDE, way, total); }
+        if (back) tree_part(b, m, ms, "back", W5R_BACK, back, total);
+        if (part_columns(b, m, ms, NULL, NULL, t->member_fields, t->n_member_fields, NULL, NULL, 0, W5IDS_NEVER)) goto out;
+    }
+    rc = (int)i;
+out:
+    free(node); free(way); free(arr); free(back); free(counts); free(w1);
+    return rc;
+}
 static int graph_col(W5B *b, const W5In *in, const At *at) {
     const W5GraphIn *t = in->graph;
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
@@ -92,12 +196,13 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
     if (t->form < W5G_AUTO || t->form > W5G_BOTH || t->directed < W5G_DIRECTED || t->directed > W5G_MIXED) return bld_fail(b, "column '%.*s': no such form or direction", cl, in->name);
     if (t->directed == W5G_MIXED && edges && !t->mixed) return bld_fail(b, "column '%.*s': mixed edges need to say which of them are directed", cl, in->name);
     const int given = t->given, csr = given == W5G_CSR || given == W5G_CSC;
-    if (given < W5G_PAIRS || given > W5G_IDS || (csr && ((rows && !t->start) || (edges && !t->other))) || (edges && ((given == W5G_PAIRS && (!t->source || !t->target)) || (given == W5G_IDS && (!t->source_id || !t->target_id)))))
+    if (given < W5G_PAIRS || given > W5G_MEMBERS || (csr && ((rows && !t->start) || (edges && !t->other))) || (edges && ((given == W5G_PAIRS && (!t->source || !t->target)) || (given == W5G_IDS && (!t->source_id || !t->target_id)))))
         return bld_fail(b, "column '%.*s': it is not said where the edges are", cl, in->name);
     if (part_inputs(b, in, "node", t->node_kind, t->node_key, t->node_fields, t->n_node_fields, nodes) || part_inputs(b, in, "edge", t->edge_kind, t->edge_key, t->edge_fields, t->n_edge_fields, edges)) return -1;
+    if (given == W5G_MEMBERS) return graph_wide(b, in, at, nodes, edges);
     for (int z = 0; given == W5G_IDS && z < 2; z++) {
         const W5In *k = z ? t->target_id : t->source_id;
-        if (!t->node_key || !k || k->rows != edges || k->kind != t->node_key->kind || (k->kind == W5I_NUMBERS && (k->nw != 8 || k->nk != t->node_key->nk)))
+        if (!graph_id_like(t->node_key, k, edges))
             return bld_fail(b, "column '%.*s': the ends of edges must be keys of nodes, of the same type, two for each edge", cl, in->name);
     }
 
@@ -146,7 +251,7 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
 
     char text[80];
     Kw kw = {0};
-    graph_text(text, form, t->directed);
+    graph_text(text, form, t->directed, 0);
     kw.tail = text_of(b, text, &kw.tail_len);
     const uint32_t i = add_at(b, at, W5T_GRAPH, NULL, NULL, 0, &kw);
     valid_col(b, i, at->space, in->valid, rows);
@@ -211,6 +316,20 @@ static int graph_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W
         q->start = s;
         for (uint64_t r = 0; r < n; r++) { const uint64_t a = o[r] ? t->node_ends[o[r] - 1] : 0, m = t->node_ends[o[r]] - a + 1; memcpy(s, t->start + a + o[r], m * 8); s += m; }
     }
+    if (t->given == W5G_MEMBERS) {
+        uint64_t was = 0, tm;
+        if (edges && !t->member_ends) { snprintf(err, errlen, "it is not said where the members of the edges end"); return -1; }
+        for (uint64_t e = 0; e < edges; e++) { if (t->member_ends[e] < was) { snprintf(err, errlen, "the ends of the members go back"); return -1; } was = t->member_ends[e]; }
+        const uint64_t *am = graph_pick_rows(t->member_ends, ae, te, k, &q->member_ends, &tm);
+        q->member = (const int64_t *)perm_fixed(k, t->member, tm, 8, am); q->side = (const uint8_t *)perm_fixed(k, t->side, tm, 1, am);
+        W5In *y = (W5In *)kept(k, w5_alloc((t->n_member_fields + 1ull) * sizeof *y));
+        for (uint32_t j = 0; j <= t->n_member_fields; j++) {
+            const W5In *f = j ? &t->member_fields[j - 1] : t->member_id;
+            if (f && f->rows != was) { snprintf(err, errlen, "a column of members has the wrong number of rows"); return -1; }
+            if (f && in_pick(f, am, tm, &y[j], k, err, errlen)) return -1;
+        }
+        q->member_id = t->member_id ? y : NULL; q->member_fields = y + 1;
+    }
     const uint32_t many = t->n_node_fields + t->n_edge_fields;
     W5In *x = (W5In *)kept(k, w5_alloc((many + 6ull) * sizeof *x));
     const W5In *one[6] = {t->node_kind, t->node_key, t->edge_kind, t->edge_key, t->source_id, t->target_id};
@@ -229,36 +348,45 @@ static int graph_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W
 
 /* ---------------------------------------------------------------- reading */
 
-static int graph_kind_of(const W5R *r, uint32_t i, int *form, int *way) {   /* the settings: one of twelve texts */
+static int graph_kind_of(const W5R *r, uint32_t i, int *form, int *way, int *wide) {   /* the settings: one of eighteen texts */
     uint32_t n;
     const uint8_t *t = tail_of(r, i, &n);
-    for (int f = W5G_LIST; f <= W5G_BOTH; f++) for (int w = 0; w < 3; w++) { char x[80]; int l = graph_text(x, f, w); if ((uint32_t)l == n && !memcmp(x, t, n)) { *form = f; *way = w; return 0; } }
+    for (int f = W5G_LIST; f <= W5G_BOTH; f++) for (int w = 0; w < 6; w++) { char x[80]; if (w > 2 && HAS_OUT(f)) break; int l = graph_text(x, f, w % 3, w > 2); if ((uint32_t)l == n && !memcmp(x, t, n)) { *form = f; *way = w % 3; *wide = w > 2; return 0; } }
     return -1;
 }
 static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
     const V5Col *c = &r->c[i];
-    int form = 0, way = 0;
+    int form = 0, way = 0, wide = 0;
     uint32_t by[NROLES];
     const char *bad = NULL;
-    if (c->elem || c->rank || graph_kind_of(r, i, &form, &way)) return rd_fail(err, errlen, "a graph with settings that this program does not know");
+    if (c->elem || c->rank || graph_kind_of(r, i, &form, &way, &wide)) return rd_fail(err, errlen, "a graph with settings that this program does not know");
     if ((bad = part_rules(r, i, -1, BIT(VALID) | BIT(NODES) | BIT(EDGES), by))) return rd_fail(err, errlen, "%s", bad);
     if (!by[NODES] || !by[EDGES]) return rd_fail(err, errlen, "a graph needs nodes and edges");
     for (int z = 0; z < 2; z++) {
         const uint32_t p = (uint32_t)rd_kid(r, i, z ? EDGES : NODES);
         const int64_t s = tree_space(r, p);
-        const uint64_t must = z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
+        const uint64_t must = z && wide ? BIT(MEMBERS) | (way == W5G_MIXED ? BIT(DIRECTED) : 0) : z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
                                 : (HAS_OUT(form) ? BIT(OUT) : 0) | (HAS_IN(form) ? BIT(IN) : 0);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a graph without nodes or edges of its own");
-        if ((bad = part_rules(r, p, s, PART_DATA | BIT(KEYS) | BIT(ENDS) | must | (z ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
+        if ((bad = part_rules(r, p, s, PART_DATA | BIT(KEYS) | BIT(ENDS) | must | (z && !wide ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
         for (int q = LINK; q < NROLES; q++) if ((must >> q & 1) && !by[q]) return rd_fail(err, errlen, "a graph lacks a part of its form");
         if (way == W5G_MIXED && z && r->c[rd_kid(r, p, DIRECTED)].elem != 0x50) return rd_fail(err, errlen, "a bad part of a graph");
+        if (!z || !wide) continue;
+        const uint32_t m = (uint32_t)rd_kid(r, p, MEMBERS);
+        const int64_t ms = tree_space(r, m);
+        const uint64_t need = BIT(NODE) | (way == W5G_UNDIRECTED ? 0 : BIT(SIDE)) | (form == W5G_IN ? BIT(BACK) : 0);
+        if (ms < 0 || r->sp[ms][0] != (uint64_t)s) return rd_fail(err, errlen, "bad members of the edges of a graph");
+        if ((bad = part_rules(r, m, ms, BIT(VALUES) | BIT(ENDS) | need, by))) return rd_fail(err, errlen, "%s", bad);
+        for (int q = LINK; q < NROLES; q++) if ((need >> q & 1) && !by[q]) return rd_fail(err, errlen, "the members of the edges of a graph lack a part");
+        if (way != W5G_UNDIRECTED && r->c[rd_kid(r, m, SIDE)].elem != 0x50) return rd_fail(err, errlen, "bad members of the edges of a graph");
     }
     return 0;
 }
 void w5g_free(W5Graph *g) {
     if (!g) return;
     free(g->valid); free(g->node_ends); free(g->edge_ends); free(g->source); free(g->target); free(g->out); free(g->in); free(g->back); free(g->order); free(g->mixed);
-    part_free(&g->nodes); part_free(&g->edges);
+    free(g->member_ends); free(g->member); free(g->side);
+    part_free(&g->nodes); part_free(&g->edges); part_free(&g->members);
     memset(g, 0, sizeof *g);
 }
 /* the rules of SPEC 19.17 for one graph with n nodes and m edges. What the form does not store of source and target is made here. seen: room for m, when there is an order */
@@ -293,12 +421,29 @@ static const char *graph_check(const W5Graph *g, uint64_t a, uint64_t n, uint64_
     }
     return NULL;
 }
+/* the same for edges with any number of nodes: SPEC 19.21. n nodes from a, edges from .. to with members x .. x + m */
+static const char *wide_check(const W5Graph *g, uint64_t a, uint64_t n, uint64_t from, uint64_t to, uint64_t x, uint64_t m) {
+    for (uint64_t e = from, k = x; e < to; e++) for (; k < g->member_ends[e]; k++) {
+        if ((uint64_t)g->member[k] >= n) return "a member of an edge that is no node of the graph";
+        if (g->side && (g->side[k] > W5G_ARRIVES || (g->side[k] && g->mixed && !g->mixed[e]))) return "a side of an edge of a graph that is none";
+    }
+    for (uint64_t e = from; g->mixed && e < to; e++) if (g->mixed[e] > 1) return "a direction in a graph that is not 0 or 1";
+    if (!g->in) return NULL;
+    uint64_t was = 0;
+    for (uint64_t v = 0; v < n; v++) {
+        const uint64_t end = g->in[a + v];
+        if (end < was || end > m) return "the ends of the edges of a graph go back";
+        for (uint64_t k = was; k < end; k++) { const uint64_t y = g->back[x + k]; if (y >= m || g->member[x + y] != (int64_t)v || (k > was && y <= g->back[x + k - 1])) return "the way back in a graph is wrong"; }
+        was = end;
+    }
+    return was != m ? "members of the edges of a graph that belong to no node" : NULL;
+}
 static int graph_load(W5R *r, uint32_t i, uint64_t start, uint64_t count, int what, W5Graph *o, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
     if (start > r->c[i].rows || count > r->c[i].rows - start) return rd_fail(err, errlen, "rows out of range");
-    if (graph_kind_of(r, i, &o->form, &o->directed)) return rd_fail(err, errlen, "not a graph");
+    if (graph_kind_of(r, i, &o->form, &o->directed, &o->wide)) return rd_fail(err, errlen, "not a graph");
     const uint32_t part[2] = {(uint32_t)rd_kid(r, i, NODES), (uint32_t)rd_kid(r, i, EDGES)};
-    uint64_t first[2] = {0, 0}, total[2] = {0, 0}, most = 0;
+    uint64_t first[2] = {0, 0}, total[2] = {0, 0}, most = 0, mfirst = 0, mtotal = 0;
     uint8_t *seen = NULL;
     int bad = 0, rc = -1;
     o->rows = count;
@@ -318,19 +463,34 @@ static int graph_load(W5R *r, uint32_t i, uint64_t start, uint64_t count, int wh
         if (bad) { rd_fail(err, errlen, "a null graph with nodes or edges, or one with too many"); goto out; }
     }
     if (total[0] > default_limit() / 32 || total[1] > default_limit() / 48) { rd_fail(err, errlen, "the graphs are larger than the limit: read fewer rows at once"); goto out; }
+    const int M = o->wide ? rd_kid(r, part[1], MEMBERS) : -1;
+    if (M >= 0) {
+        uint64_t *b, *n;
+        o->member_ends = (uint64_t *)xmalloc(total[1] * 8 + 8);
+        if (spans(r, (uint32_t)M, first[1], total[1], &b, &n, err, errlen)) goto out;
+        if (total[1]) mfirst = b[0];
+        for (uint64_t e = 0; e < total[1]; e++) { if (n[e] >= TREE_TOP) bad = 1; o->member_ends[e] = mtotal += n[e]; }
+        free(b); free(n);
+        if (bad || mtotal > default_limit() / 32) { rd_fail(err, errlen, bad ? "an edge with too many members" : "the graphs are larger than the limit: read fewer rows at once"); goto out; }
+        if (!(o->member = (int64_t *)tree_numbers(r, rd_kid(r, (uint32_t)M, NODE), mfirst, mtotal, err, errlen))) goto out;
+        if (o->directed != W5G_UNDIRECTED && !(o->side = mtotal ? raw1(r, (uint32_t)rd_kid(r, (uint32_t)M, SIDE), mfirst, mtotal, err, errlen) : (uint8_t *)xmalloc(1))) goto out;
+        if (o->form == W5G_IN && !(o->back = tree_numbers(r, rd_kid(r, (uint32_t)M, BACK), mfirst, mtotal, err, errlen))) goto out;
+    }
     const struct { int z, role; uint64_t **to; } get[] = {{0, OUT, &o->out}, {0, IN, &o->in}, {1, SOURCE, (uint64_t **)&o->source}, {1, TARGET, (uint64_t **)&o->target}, {1, BACK, &o->back}, {1, ORDER, &o->order}};
     for (unsigned k = 0; k < sizeof get / sizeof *get; k++) {
         const int c = rd_kid(r, part[get[k].z], get[k].role);
         if (c >= 0) { if (!(*get[k].to = tree_numbers(r, c, first[get[k].z], total[get[k].z], err, errlen))) goto out; }
-        else if (get[k].role == SOURCE || get[k].role == TARGET) *get[k].to = (uint64_t *)xmalloc(total[1] * 8 + 8);
+        else if (!o->wide && (get[k].role == SOURCE || get[k].role == TARGET)) *get[k].to = (uint64_t *)xmalloc(total[1] * 8 + 8);
     }
     if (o->directed == W5G_MIXED && !(o->mixed = total[1] ? raw1(r, (uint32_t)rd_kid(r, part[1], DIRECTED), first[1], total[1], err, errlen) : (uint8_t *)xmalloc(1))) goto out;
     seen = (uint8_t *)xmalloc(most + 1);
     for (uint64_t q = 0, a = 0, e = 0; q < count; a = o->node_ends[q], e = o->edge_ends[q++]) {
-        const char *no = graph_check(o, a, o->node_ends[q] - a, e, o->edge_ends[q] - e, seen);
+        const uint64_t to = o->edge_ends[q], x = o->wide && e ? o->member_ends[e - 1] : 0;
+        const char *no = o->wide ? wide_check(o, a, o->node_ends[q] - a, e, to, x, to > e ? o->member_ends[to - 1] - x : 0) : graph_check(o, a, o->node_ends[q] - a, e, to - e, seen);
         if (no) { rd_fail(err, errlen, "%s", no); goto out; }
     }
     for (int z = 0; z < 2; z++) if (part_load(r, part[z], first[z], total[z], z ? o->edge_ends : o->node_ends, count, what, z ? &o->edges : &o->nodes, err, errlen)) goto out;
+    if (M >= 0 && part_load(r, (uint32_t)M, mfirst, mtotal, NULL, 0, what & TREE_DATA, &o->members, err, errlen)) goto out;
     rc = 0;
 out:
     free(seen);
@@ -347,12 +507,13 @@ int w5g_read(W5R *r, uint32_t k, uint64_t start, uint64_t count, int with_fields
     return i < 0 ? -1 : graph_load(r, (uint32_t)i, start, count, with_fields ? TREE_DATA | TREE_NAMES : 0, o, err, errlen);
 }
 int w5g_near(W5R *r, uint32_t k, uint64_t row, uint64_t node, int incoming, uint64_t **edge, uint64_t **other, uint64_t *n, char *err, size_t errlen) {
-    int form, way, rc = -1;
+    int form, way, wide, rc = -1;
     uint64_t *b = NULL, *len = NULL, *x = NULL, *out = NULL, at[2], many[2];
     *edge = *other = NULL; *n = 0;
     const int i = graph_named(r, k, err, errlen);
     if (i < 0) return -1;
-    if (graph_kind_of(r, (uint32_t)i, &form, &way)) return rd_fail(err, errlen, "not a graph");
+    if (graph_kind_of(r, (uint32_t)i, &form, &way, &wide)) return rd_fail(err, errlen, "not a graph");
+    if (wide) return rd_fail(err, errlen, "the edges of these graphs have any number of nodes: ask for the edges that touch a node");
     if (incoming ? !HAS_IN(form) : !HAS_OUT(form)) return rd_fail(err, errlen, "not indexed: a graph in the form '%s' has no list of the edges that %s a node", GRAPH_FORM[form], incoming ? "arrive at" : "leave");
     if (row >= r->c[i].rows) return rd_fail(err, errlen, "rows out of range");
     const uint32_t part[2] = {(uint32_t)rd_kid(r, (uint32_t)i, NODES), (uint32_t)rd_kid(r, (uint32_t)i, EDGES)};
@@ -398,12 +559,81 @@ out:
     return rc;
 }
 
+int w5g_touching(W5R *r, uint32_t k, uint64_t row, uint64_t node, uint64_t **edge, uint8_t **side, uint64_t *n, char *err, size_t errlen) {
+    int form, way, wide, rc = -1;
+    uint64_t *b = NULL, *len = NULL, *x = NULL, *mem = NULL, *is = NULL, *ends = NULL, at[2], many[2], mfirst = 0, mtotal = 0;
+    *edge = NULL; *side = NULL; *n = 0;
+    const int i = graph_named(r, k, err, errlen);
+    if (i < 0) return -1;
+    if (graph_kind_of(r, (uint32_t)i, &form, &way, &wide)) return rd_fail(err, errlen, "not a graph");
+    if (!wide || form != W5G_IN) return rd_fail(err, errlen, wide ? "not indexed: a graph in the form 'list' has no list of the edges at a node" : "the edges of these graphs have two ends: ask for those that leave or arrive");
+    if (row >= r->c[i].rows) return rd_fail(err, errlen, "rows out of range");
+    const uint32_t part[2] = {(uint32_t)rd_kid(r, (uint32_t)i, NODES), (uint32_t)rd_kid(r, (uint32_t)i, EDGES)}, M = (uint32_t)rd_kid(r, part[1], MEMBERS);
+    for (int z = 0; z < 2; z++) {
+        if (spans(r, part[z], row, 1, &b, &len, err, errlen)) return -1;
+        at[z] = b[0]; many[z] = len[0];
+        free(b); free(len);
+    }
+    if (node >= many[0]) return rd_fail(err, errlen, "the graph has no such node");
+    if (many[1]) {                                                      /* its members: from the first of its first edge to the last of its last one */
+        for (int z = 0; z < 2; z++) {
+            if (spans(r, M, at[1] + (z ? many[1] - 1 : 0), 1, &b, &len, err, errlen)) return -1;
+            if (z) mtotal = b[0] + len[0] - mfirst; else mfirst = b[0];
+            const int back = z && b[0] + len[0] < mfirst;
+            free(b); free(len);
+            if (back) return rd_fail(err, errlen, "the ends of the edges of a graph go back");
+        }
+    }
+    const uint64_t lead = node > 0;
+    if (!(x = tree_numbers(r, rd_kid(r, part[0], IN), at[0] + node - lead, 1 + lead, err, errlen))) return -1;
+    const uint64_t from = lead ? x[0] : 0, to = x[lead], m = to - from;
+    free(x);
+    if (to < from || to > mtotal) return rd_fail(err, errlen, "the ends of the edges of a graph go back");
+    if (m > default_limit() / 48) return rd_fail(err, errlen, "the edges at this node are larger than the limit");
+    *edge = (uint64_t *)xmalloc(m * 8 + 8); *side = (uint8_t *)xmalloc(m + 1);
+    if (!(mem = tree_numbers(r, rd_kid(r, M, BACK), mfirst + from, m, err, errlen))) goto out;
+    const int all = m > 64;
+    if (all && !(ends = tree_numbers(r, rd_kid(r, M, ENDS), at[1], many[1], err, errlen))) goto out;
+    for (uint64_t q = 0; q < m; q++) {
+        if (mem[q] >= mtotal) { rd_fail(err, errlen, "the way back in a graph is wrong"); goto out; }
+        uint64_t lo = 0, hi = many[1];
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            uint64_t v;
+            if (all) v = ends[mid]; else { uint64_t *one = tree_numbers(r, rd_kid(r, M, ENDS), at[1] + mid, 1, err, errlen); if (!one) goto out; v = *one; free(one); }
+            if (v > mfirst + mem[q]) hi = mid; else lo = mid + 1;
+        }
+        if (lo >= many[1]) { rd_fail(err, errlen, "the way back in a graph is wrong"); goto out; }
+        (*edge)[q] = lo; (*side)[q] = 0;
+    }
+    /* what stands there: the node must be this one */
+    for (int z = 0; z < (way == W5G_UNDIRECTED ? 1 : 2); z++) {
+        for (uint64_t q = 0; q < m;) {                                  /* members that follow each other in one read */
+            uint64_t e = q + 1;
+            while (e < m && mem[e] == mem[e - 1] + 1) e++;
+            if (!(is = tree_numbers(r, rd_kid(r, M, z ? SIDE : NODE), mfirst + mem[q], e - q, err, errlen))) goto out;
+            for (uint64_t y = q; y < e; y++) {
+                if (z ? is[y - q] > W5G_ARRIVES : is[y - q] != node) { rd_fail(err, errlen, "the way back in a graph is wrong"); goto out; }
+                if (z) (*side)[y] = (uint8_t)is[y - q];
+            }
+            free(is); is = NULL;
+            q = e;
+        }
+    }
+    *n = m;
+    rc = 0;
+out:
+    free(mem); free(is); free(ends);
+    if (rc) { free(*edge); free(*side); *edge = NULL; *side = NULL; }
+    return rc;
+}
+
 /* every graph of the file with its fields, in pieces of about a million nodes and edges; and the number of nulls */
 static int graphs_verify(W5R *r, char *err, size_t errlen) {
     for (uint32_t i = 0; i < r->ncol; i++) {
         if (r->c[i].dtype != W5T_GRAPH) continue;
         const uint32_t part[2] = {(uint32_t)rd_kid(r, i, NODES), (uint32_t)rd_kid(r, i, EDGES)};
-        uint64_t nulls = 0, end[2] = {0, 0};
+        uint64_t nulls = 0, end[2] = {0, 0}, members = 0;
         for (uint64_t at = 0; at < r->c[i].rows;) {
             uint64_t *b[2] = {NULL, NULL}, *n[2] = {NULL, NULL}, m = r->c[i].rows - at < 65536 ? r->c[i].rows - at : 65536;
             int rc = spans(r, part[0], at, m, &b[0], &n[0], err, errlen);
@@ -413,7 +643,7 @@ static int graphs_verify(W5R *r, char *err, size_t errlen) {
                 while (z < m && (z == q || sum + n[0][z] + n[1][z] <= 1u << 20)) { sum += n[0][z] + n[1][z]; z++; }
                 W5Graph g;
                 rc = graph_load(r, i, at + q, z - q, TREE_DATA | TREE_NAMES | TREE_ALL, &g, err, errlen);
-                if (!rc) { for (uint64_t x = 0; g.valid && x < z - q; x++) nulls += !g.valid[x]; w5g_free(&g); }
+                if (!rc) { for (uint64_t x = 0; g.valid && x < z - q; x++) nulls += !g.valid[x]; if (g.wide && sum && g.edge_ends[z - q - 1]) members += g.member_ends[g.edge_ends[z - q - 1] - 1]; w5g_free(&g); }
                 q = z;
             }
             for (int z = 0; z < 2; z++) { if (!rc) end[z] = b[z][m - 1] + n[z][m - 1]; free(b[z]); free(n[z]); }
@@ -421,6 +651,8 @@ static int graphs_verify(W5R *r, char *err, size_t errlen) {
             at += m;
         }
         for (int z = 0; z < 2; z++) if (end[z] != r->sp[tree_space(r, part[z])][1]) return rd_fail(err, errlen, "nodes or edges that are in no graph");
+        const int M = rd_kid(r, part[1], MEMBERS);
+        if (M >= 0 && members != r->sp[tree_space(r, (uint32_t)M)][1]) return rd_fail(err, errlen, "members of the edges of a graph that are in no edge");
         if (nulls != r->c[i].nulls) return rd_fail(err, errlen, "wrong null count of a column of graphs");
         if (ids_verify(r, part[0], err, errlen) || ids_verify(r, part[1], err, errlen)) return -1;
     }
@@ -451,7 +683,7 @@ static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val 
         for (uint64_t k = 0; k < m; k++) {
             int any = 0;
             wjb_put(&out, k ? ",{" : "{", k ? 2 : 1);
-            for (int z = 0; z < 2; z++) {
+            for (int z = 0; z < 2 && !g.wide; z++) {
                 const uint64_t v = (uint64_t)(z ? g.target : g.source)[e + k];
                 tree_member(&out, &any, &g.edges, z ? "target" : "source");
                 if (ids) rc |= w5v_json(&g.nodes.key, a + v, 0, &out); else tree_number(&out, v);
@@ -459,9 +691,24 @@ static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val 
             rc |= part_json_names(&out, &any, &g.edges, e + k);
             if (g.mixed) { tree_member(&out, &any, &g.edges, "directed"); if (g.mixed[e + k]) wjb_put(&out, "true", 4); else wjb_put(&out, "false", 5); }
             rc |= part_json_fields(&out, &any, &g.edges, e + k);
+            if (g.wide) {
+                static const char *const sides[] = {"", "\"source\"", "\"target\""};
+                tree_member(&out, &any, &g.edges, "members");
+                wjb_put(&out, "[", 1);
+                for (uint64_t x = e + k ? g.member_ends[e + k - 1] : 0, x0 = x; x < g.member_ends[e + k]; x++) {
+                    int more = 0;
+                    wjb_put(&out, x > x0 ? ",{" : "{", x > x0 ? 2 : 1);
+                    tree_member(&out, &more, &g.members, "node");
+                    if (ids) rc |= w5v_json(&g.nodes.key, a + (uint64_t)g.member[x], 0, &out); else tree_number(&out, (uint64_t)g.member[x]);
+                    if (g.side && g.side[x]) { tree_member(&out, &more, &g.members, "side"); wjb_put(&out, sides[g.side[x]], strlen(sides[g.side[x]])); }
+                    rc |= part_json_fields(&out, &more, &g.members, x);
+                    wjb_put(&out, "}", 1);
+                }
+                wjb_put(&out, "]", 1);
+            }
             wjb_put(&out, "}", 1);
         }
-        wjb_put(&out, "],\"directed\":", 13); wjb_put(&out, GRAPH_WAY[g.directed], strlen(GRAPH_WAY[g.directed])); wjb_put(&out, "}", 1);
+        wjb_put(&out, "],\"directed\":", 13); wjb_put(&out, GRAPH_WAY[g.directed], strlen(GRAPH_WAY[g.directed])); if (g.wide) wjb_put(&out, ",\"hyper\":true", 13); wjb_put(&out, "}", 1);
         ends[q] = out.n;
     }
     if (rc) { rd_fail(err, errlen, "a value JSON cannot hold"); free(out.p); free(ends); }

@@ -70,15 +70,21 @@ int w5set_nodes(W5Many *s, uint32_t col, int what, const W5Id *id, uint64_t **ro
 
 /* ---- writing. rows and valid stand in the W5In; nodes and edges of all graphs one after the other here. Numbers of nodes count from 0 inside each graph. Nodes keep their order.
  * Edges keep it in the form LIST; the other forms sort them, and the writer keeps the number each one had */
-enum { W5G_PAIRS, W5G_CSR, W5G_CSC, W5G_IDS };
+enum { W5G_PAIRS, W5G_CSR, W5G_CSC, W5G_IDS, W5G_MEMBERS };
 enum { W5G_AUTO, W5G_LIST, W5G_OUT, W5G_IN, W5G_BOTH };                 /* AUTO: OUT when the edges of directed graphs come sorted, else LIST */
 enum { W5G_DIRECTED, W5G_UNDIRECTED, W5G_MIXED };
+enum { W5G_NEITHER, W5G_LEAVES, W5G_ARRIVES };                          /* a member of an edge: its source, its target */
 typedef struct W5GraphIn {
     const uint64_t *node_ends, *edge_ends;  /* nodes of graph r: node_ends[r-1] .. node_ends[r] */
     int given;                              /* which of these say where the edges are: */
     const int64_t *source, *target;         /*   PAIRS */
     const int64_t *start, *other;           /*   CSR (other = target), CSC (other = source): for every graph its nodes + 1 starts, counted from 0, then as many others as edges */
     const W5In *source_id, *target_id;      /*   IDS: keys of nodes, of the type of node_key */
+    const uint64_t *member_ends;            /*   MEMBERS: edges with any number of nodes, also 0, 1 or 2 (SPEC 19.21). Members of edge e of all graphs: member_ends[e-1] .. member_ends[e]. */
+    const int64_t *member;                  /*     one node for each member, */
+    const W5In *member_id;                  /*     or its key */
+    const uint8_t *side;                    /*     W5G_NEITHER, W5G_LEAVES, W5G_ARRIVES for each member, or NULL: all neither. Edges without direction have no sides */
+    const W5In *member_fields; uint32_t n_member_fields;
     int directed; const uint8_t *mixed;     /* MIXED: 1 or 0 per edge */
     int form, forget_order;
     const W5In *node_kind, *node_key, *node_fields; uint32_t n_node_fields;
@@ -94,6 +100,10 @@ typedef struct {
     uint64_t *order; uint8_t *mixed;                    /* the number each edge had, or NULL; MIXED only */
     W5NodeData nodes, edges;
     int form, directed;
+    int wide;                                           /* 1: edges with any number of nodes. Then source and target are NULL, and these are there: */
+    uint64_t *member_ends;                              /*   per edge of all rows read: the end of its members */
+    int64_t *member; uint8_t *side;                     /*   per member: the node; W5G_NEITHER .. (NULL: no edge has a direction) */
+    W5NodeData members;                                 /*   fields only. in and back count members then, not edges */
 } W5Graph;
 /* whole graphs of rows [start, start + count) of column k; every rule of SPEC 19.17 for them is checked. with_fields 0: the structure only */
 int w5g_read(W5R *r, uint32_t k, uint64_t start, uint64_t count, int with_fields, W5Graph *o, char *err, size_t errlen);
@@ -101,6 +111,8 @@ void w5g_free(W5Graph *g);
 /* the edges at one node, without reading the graph. incoming 0: those that leave it, 1: those that arrive. edge: their numbers in the graph, other: the node at the other end; free both.
  * The form must answer it: OUT and BOTH for leaving, IN and BOTH for arriving edges; else -1 with "not indexed" in err. The neighbours in an undirected graph are both answers together */
 int w5g_near(W5R *r, uint32_t k, uint64_t row, uint64_t node, int incoming, uint64_t **edge, uint64_t **other, uint64_t *n, char *err, size_t errlen);
+/* the same for edges with any number of nodes, in the form IN: every member that is this node, by edge: the edge, and its side; free both. An edge in which the node stands twice comes twice */
+int w5g_touching(W5R *r, uint32_t k, uint64_t row, uint64_t node, uint64_t **edge, uint8_t **side, uint64_t *n, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

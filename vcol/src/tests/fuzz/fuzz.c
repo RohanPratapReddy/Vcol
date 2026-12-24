@@ -84,6 +84,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
             for (uint64_t q = 0; q < w5r_rows(r) && q < 4; q++) for (uint64_t v = 0; v < 6; v++) for (int in = 0; in < 2; in++) {
                 uint64_t *e, *o, c;
                 if (!w5g_near(r, k, q, v, in, &e, &o, &c, a, sizeof a)) { free(e); free(o); }
+                uint8_t *side;
+                if (in && !w5g_touching(r, k, q, v, &e, &side, &c, a, sizeof a)) { free(e); free(side); }
             }
             continue;
         }

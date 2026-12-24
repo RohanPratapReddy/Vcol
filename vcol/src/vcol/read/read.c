@@ -2,7 +2,7 @@
 
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
-enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, DEPTH = 31, PARTS, REF, RUNS = 37,
+enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, MEMBERS, NODE, SIDE, DEPTH, PARTS, REF, RUNS = 37,
        EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR, NROLES, NFAST = LINK };
 #define T_TEXT 0x90
 #define T_JSON 0xEA
@@ -113,7 +113,7 @@ static const char *run_rules(const W5R *r, uint32_t i) {
     uint32_t at = i, tl;
     if (c->role == VALID || c->role == INDEX) at = c->parent;
     const uint32_t up = at == V5_NONE ? V5_NONE : r->c[at].parent;
-    if (up == V5_NONE || r->c[at].role == VALID || r->c[at].role == ENDS || (r->c[up].dtype != T_TREE && !(r->c[up].dtype == T_TABLE && (r->c[up].role == NODES || r->c[up].role == EDGES || (r->c[up].role >= EVENTS && r->c[up].role <= VARIABLES)))))
+    if (up == V5_NONE || r->c[at].role == VALID || r->c[at].role == ENDS || (r->c[up].dtype != T_TREE && !(r->c[up].dtype == T_TABLE && (r->c[up].role == NODES || r->c[up].role == EDGES || r->c[up].role == MEMBERS || (r->c[up].role >= EVENTS && r->c[up].role <= VARIABLES)))))
         return "runs in a column that cannot have them";
     if (r->c[at].space != c->space || !c->elem || c->rank || c->parts) return "runs in a column that cannot have them";
     const int part = rd_kid(r, i, PARTS), run = rd_kid(r, i, RUNS), ref = rd_kid(r, i, REF);
@@ -166,7 +166,7 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     if (d == T_TREE) return tree_rules(r, i, err, errlen);
     if (d == T_GRAPH) return graph_rules(r, i, err, errlen);
     if (d == T_MACHINE) return machine_rules(r, i, err, errlen);
-    if (d == T_TABLE && (c->role == NODES || c->role == EDGES || (c->role >= EVENTS && c->role <= VARIABLES))) return 0;      /* its graph or machine looks at it */
+    if (d == T_TABLE && (c->role == NODES || c->role == EDGES || c->role == MEMBERS || (c->role >= EVENTS && c->role <= VARIABLES))) return 0;      /* its graph or machine looks at it */
     if (by[PARTS] || by[RUNS] || by[REF]) { const char *no = run_rules(r, i); if (no) return rd_fail(err, errlen, "%s", no); }
     for (int q = LINK; q < NROLES; q++) NEED(!by[q] || q == PARTS || q == RUNS || q == REF, "a part of a tree, a graph or a machine outside of one");
     int stored = c->width && (c->parts || !c->rows || by[RUNS]);

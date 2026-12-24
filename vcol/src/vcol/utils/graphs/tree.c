@@ -293,6 +293,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allo
             break;
         }
         case KEYS: { IdsCol o; if (k->space != c->space) bad = "a bad index of ids"; else bad = ids_rules(r, j, s, &o); break; }
+        case MEMBERS: if (k->space != (uint64_t)s || k->dtype != W5T_TABLE || k->elem || k->rank || tl || k->nulls) bad = "bad members of the edges of a graph"; break;
         case VALUE: if (k->space != (uint64_t)s) bad = "a bad part of a state machine"; break;
         case ABOUT: if (k->space != (uint64_t)s || k->dtype != W5T_JSON) bad = "a bad part of a state machine"; break;
         case NODES: case EDGES: case EVENTS: case FUNCTIONS: case VARIABLES: if (k->space != c->space || k->dtype != W5T_TABLE || k->elem || k->rank || tl || k->nulls) bad = "bad nodes or edges of a graph, or bad parts of a state machine"; break;

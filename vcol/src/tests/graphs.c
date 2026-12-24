@@ -6,11 +6,12 @@
 #include "trees.c"
 
 typedef struct {
-    uint64_t rows, n, m; uint8_t *valid, *mixed, *nval; uint64_t *ne, *ee, *tend; int64_t *s, *d, *start, *nk, *ek, *w, *sid, *did; uint32_t *code; uint8_t *text;
-    W5In nkey, ekey, src, dst, nkind, ekind, nf, ef[2], in; W5GraphIn g;
+    uint64_t rows, n, m; uint8_t *valid, *mixed, *nval; uint64_t *ne, *ee, *tend; int64_t *s, *d, *start, *nk, *ek, *w, *sid, *did; uint32_t *code; uint8_t *text; uint64_t *me, t; int64_t *mem, *amount, *mid; uint8_t *side;
+    W5In nkey, ekey, src, dst, nkind, ekind, nf, ef[2], mf, midc, in; W5GraphIn g;
 } GSet;
-static void g_free(GSet *g) { void *p[] = {g->valid, g->mixed, g->nval, g->ne, g->ee, g->tend, g->s, g->d, g->start, g->nk, g->ek, g->w, g->sid, g->did, g->code, g->text}; for (size_t k = 0; k < sizeof p / sizeof *p; k++) free(p[k]); }
+static void g_free(GSet *g) { void *p[] = {g->valid, g->mixed, g->nval, g->ne, g->ee, g->tend, g->s, g->d, g->start, g->nk, g->ek, g->w, g->sid, g->did, g->code, g->text, g->me, g->mem, g->amount, g->mid, g->side}; for (size_t k = 0; k < sizeof p / sizeof *p; k++) free(p[k]); }
 static W5In ints(const char *name, const int64_t *v, uint64_t n) { return (W5In){.name = (const uint8_t *)name, .name_len = (uint32_t)strlen(name), .kind = W5I_NUMBERS, .rows = n, .values = v, .nw = 8, .nk = 'i'}; }
+static void g_wide(GSet *g, int ids);
 static void g_make(GSet *g, uint64_t rows, uint64_t nodes, uint64_t edges, int given, int form, int way, int sorted) {
     static const uint8_t labels[] = "useritem"; static const uint64_t lends[] = {4, 8};
     memset(g, 0, sizeof *g);
@@ -47,6 +48,28 @@ static void g_make(GSet *g, uint64_t rows, uint64_t nodes, uint64_t edges, int g
     g->g = (W5GraphIn){.node_ends = g->ne, .edge_ends = g->ee, .given = given, .source = g->s, .target = g->d, .start = g->start, .other = given == W5G_CSC ? g->s : g->d, .source_id = &g->src, .target_id = &g->dst, .directed = way, .mixed = g->mixed,
                        .form = form, .node_kind = &g->nkind, .node_key = &g->nkey, .node_fields = &g->nf, .n_node_fields = 1, .edge_kind = &g->ekind, .edge_key = &g->ekey, .edge_fields = g->ef, .n_edge_fields = 2};
     g->in = (W5In){.name = (const uint8_t *)"graph", .name_len = 5, .kind = W5I_GRAPH, .rows = rows, .valid = g->valid, .graph = &g->g};
+    if (given == W5G_MEMBERS) g_wide(g, sorted);
+}
+/* the edges get members in place of two ends: none, one, two, many, the same node twice. ids: given by the keys of the nodes */
+static void g_wide(GSet *g, int ids) {
+    const int way = g->g.directed;
+    uint64_t cap = 64;
+    g->me = malloc(g->m * 8 + 8); g->mem = malloc(cap * 8);
+    for (uint64_t r = 0, a = 0, e = 0; r < g->rows; a = g->ne[r++]) for (; e < g->ee[r]; e++) {
+        const uint64_t c = rng() % 9 == 0 ? rng() % 20 : rng() % 4;
+        if (g->t + c > cap) g->mem = realloc(g->mem, (cap = cap * 2 + c) * 8);
+        for (uint64_t z = 0; z < c; z++) g->mem[g->t++] = (int64_t)(rng() % (g->ne[r] - a));
+        g->me[e] = g->t;
+    }
+    g->side = malloc(g->t + 1); g->amount = malloc(g->t * 8 + 8); g->mid = malloc(g->t * 8 + 8);
+    for (uint64_t r = 0, a = 0, e = 0, x = 0; r < g->rows; a = g->ne[r++]) for (; e < g->ee[r]; e++) for (; x < g->me[e]; x++) {
+        g->side[x] = way == W5G_UNDIRECTED || (way == W5G_MIXED && !g->mixed[e]) ? 0 : (uint8_t)(rng() % 3);
+        g->amount[x] = (int64_t)(rng() % 100); g->mid[x] = g->nk[a + (uint64_t)g->mem[x]];
+    }
+    g->mf = ints("node", g->amount, g->t); g->midc = ints("m", g->mid, g->t);
+    g->g.given = W5G_MEMBERS; g->g.source = g->g.target = NULL; g->g.member_ends = g->me; g->g.member = ids ? NULL : g->mem; g->g.member_id = ids ? &g->midc : NULL; g->g.side = way == W5G_UNDIRECTED ? NULL : g->side;
+    g->g.member_fields = &g->mf; g->g.n_member_fields = 1;
+    g->g.node_find = rng() % 3 ? W5IDS_AUTO : 1 + (int)(rng() % 2); g->g.edge_find = rng() % 3 ? W5IDS_AUTO : 1 + (int)(rng() % 2);
 }
 static void g_same(const char *what, const GSet *g, uint64_t start, uint64_t count) {
     W5R *r = w5r_open(path, 0, 0, 2, er, sizeof er);
@@ -238,19 +261,21 @@ static void g_special(void) {
     CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 59, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);
     vu_report_free(&rep); g_free(&g);
 }
+static W5Col *h_part(Hand *h, int table, int role);
 static void g_damaged(uint64_t many) {
     uint64_t taken = 0;
     char why[400], name[60];
     for (uint64_t k = 0; k < many; k++) {
         GSet g; Hand h;
-        g_make(&g, 1 + rng() % 5, 1 + rng() % 12, rng() % 30, W5G_PAIRS, 1 + (int)(rng() % 4), (int)(rng() % 3), 0);
+        const int wide = k % 3 == 0;
+        g_make(&g, 1 + rng() % 5, 1 + rng() % 12, rng() % 30, wide ? W5G_MEMBERS : W5G_PAIRS, wide ? 1 + 2 * (int)(rng() % 2) : 1 + (int)(rng() % 4), (int)(rng() % 3), 0);
         if (rng() % 2) { g.g.node_kind = NULL; g.g.edge_key = NULL; }
         if (rng() % 3 == 0) g.g.n_edge_fields = g.g.n_node_fields = 0;
         if (g_hand(&h, &g)) { CHECK(0, "%s", er); g_free(&g); continue; }
-        const uint32_t nodes = (uint32_t)(g_part(&h, W5R_NODES, -1) - h.c), edges = (uint32_t)(g_part(&h, W5R_EDGES, -1) - h.c);
+        const uint32_t nodes = (uint32_t)(g_part(&h, W5R_NODES, -1) - h.c), edges = (uint32_t)(g_part(&h, W5R_EDGES, -1) - h.c), members = wide ? (uint32_t)(h_part(&h, W5R_MEMBERS, -1) - h.c) : edges;
         for (int z = 1 + (int)(rng() % 2); z--;) {
             W5Col *c = &h.c[rng() % h.n];
-            for (int q = 0; q < 6 && c->parent != nodes && c->parent != edges; q++) c = &h.c[rng() % h.n];
+            for (int q = 0; q < 6 && c->parent != nodes && c->parent != edges && c->parent != members; q++) c = &h.c[rng() % h.n];
             const uint64_t what = rng() % 24;
             if (what == 0) c->role = (uint8_t)(rng() % 34);
             else if (what == 1) { const uint32_t v = (uint32_t)(rng() % h.ns); if (h.s[v].rows <= h.s[c->space].rows && !c->ndims) { c->space = v; c->rows = h.s[v].rows; if (c->has_data) c->data.n = c->rows; } }
@@ -270,13 +295,160 @@ static void g_damaged(uint64_t many) {
     }
     printf("damaged: %llu, still whole graphs: %llu, refused for something else than its graphs: %llu\n", (unsigned long long)many, (unsigned long long)taken, (unsigned long long)others);
 }
+
+/* ---------------------------------------------------------------- edges with any number of nodes: SPEC 19.21 */
+
+static void h_same(const char *what, const GSet *g, uint64_t start, uint64_t count) {
+    W5R *r = w5r_open(path, 0, 0, 2, er, sizeof er);
+    W5Graph t;
+    CHECK(r && !w5g_read(r, 0, start, count, 1, &t, er, sizeof er), "%s: %s", what, er);
+    if (!r) return;
+    if (!t.rows) { w5r_close(r); return; }
+    const uint64_t e0 = start ? g->ee[start - 1] : 0, x0 = e0 ? g->me[e0 - 1] : 0;
+    int shape = t.rows == count && t.wide && !t.source && !t.target && !t.order && t.directed == g->g.directed && (g->g.form == W5G_AUTO || t.form == g->g.form) && t.members.nfields == 1, near = 1;
+    for (uint64_t q = 0, a = 0, e = 0; shape && q < count; a = t.node_ends[q], e = t.edge_ends[q++]) {
+        const uint64_t n = t.node_ends[q] - a, m = t.edge_ends[q] - e;
+        shape &= n == g->ne[start + q] - (start + q ? g->ne[start + q - 1] : 0) && t.edge_ends[q] == g->ee[start + q] - e0;
+        for (uint64_t k = e; shape && k < e + m; k++) {
+            shape &= t.member_ends[k] == g->me[e0 + k] - x0 && (!t.mixed || t.mixed[k] == g->mixed[e0 + k]) && ((int64_t *)t.edges.key.data)[k] == g->ek[e0 + k];
+            for (uint64_t x = k ? t.member_ends[k - 1] : 0; shape && x < t.member_ends[k]; x++) shape &= t.member[x] == g->mem[x0 + x] && ((int64_t *)t.members.fields[0].data)[x] == g->amount[x0 + x] && (!t.side ? g->g.directed == W5G_UNDIRECTED : t.side[x] == g->side[x0 + x]);
+        }
+        for (int z = 0; shape && z < 4 && n; z++) {
+            const uint64_t v = rng() % n;
+            uint64_t *ed, *e2, *ot, c, c2, have = 0; uint8_t *sd;
+            const int rc = w5g_touching(r, 0, start + q, v, &ed, &sd, &c, er, sizeof er);
+            near &= (rc == 0) == (t.form == W5G_IN) && (!rc || strstr(er, "not indexed"));
+            near &= w5g_near(r, 0, start + q, v, 0, &e2, &ot, &c2, er, sizeof er) != 0 && strstr(er, "any number of nodes") != NULL;
+            if (rc) continue;
+            for (uint64_t k = e; k < e + m; k++) for (uint64_t x = k ? t.member_ends[k - 1] : 0; x < t.member_ends[k]; x++) if ((uint64_t)t.member[x] == v) { near &= have < c && ed[have] == k - e && sd[have] == (t.side ? t.side[x] : 0); have++; }
+            near &= have == c;
+            free(ed); free(sd);
+        }
+    }
+    for (uint64_t q = 0, e = 0; near && q < count; e = t.edge_ends[q++]) if (t.edge_ends[q] > e) {      /* an edge by its own id */
+        const uint64_t k = e + rng() % (t.edge_ends[q] - e); const W5Id id = {NULL, 0, ((int64_t *)t.edges.key.data)[k]};
+        near &= w5r_node(r, 0, start + q, 1, &id, er, sizeof er) == (int64_t)(k - e);
+    }
+    CHECK(shape && near, "%s: shape %d near %d", what, shape, near);
+    w5g_free(&t);
+    W5Val v;
+    int rc = w5r_values(r, 0, start, count, &v, er, sizeof er);
+    CHECK(!rc && v.json, "%s: JSON: %s", what, er);
+    if (!rc) w5v_free(&v);
+    w5r_close(r);
+}
+/* the example of the layout: {0 1 2} {2 3} {1}: ends 3 5 6, node 0 1 2 2 3 1, in 1 3 5 6, back 0 1 5 2 3 4 */
+static void h_small(GSet *g, int form, int way) {
+    static const uint64_t ends[3] = {3, 5, 6}; static const int64_t node[6] = {0, 1, 2, 2, 3, 1};
+    g_make(g, 1, 4, 3, W5G_PAIRS, form, way, 0);
+    memset(g->mixed, 1, 3); g->mixed[2] = 0;
+    g_wide(g, 0);
+    g->mem = realloc(g->mem, 64); g->side = realloc(g->side, 8); g->amount = realloc(g->amount, 64);
+    memcpy(g->me, ends, sizeof ends); memcpy(g->mem, node, sizeof node); g->t = 6; memcpy(g->side, "\1\2\2\0\1\0", 6);
+    for (int k = 0; k < 6; k++) g->amount[k] = k;
+    g->mf = ints("part", g->amount, 6); g->g.member = g->mem; g->g.side = way == W5G_UNDIRECTED ? NULL : g->side;
+}
+static W5Col *h_part(Hand *h, int table, int role) {
+    if (table != W5R_MEMBERS) return g_part(h, table, role);
+    W5Col *m = g_part(h, W5R_EDGES, W5R_MEMBERS);
+    if (!m || role < 0) return m;
+    for (uint32_t i = 0; i < h->n; i++) if (h->c[i].parent == (uint32_t)(m - h->c) && h->c[i].role == role) return &h->c[i];
+    return NULL;
+}
+static void h_rule(const char *what, int form, int way, int how, int table, int role, uint64_t at, uint64_t v, int want) {
+    GSet g; Hand h; char why[400];
+    h_small(&g, form, way);
+    if (g_hand(&h, &g)) { CHECK(0, "%s: %s", what, er); g_free(&g); return; }
+    W5Col *c = h_part(&h, table, role);
+    if (!c) CHECK(0, "%s: the part is not there", what);
+    else {
+        if (how == NUMBER) set(c, at, v);
+        if (how == ROLE) c->role = (uint8_t)v;
+        if (how == TAIL) c->tail[at] = (uint8_t)v;
+        if (how == ELEM) c->dtype = (uint32_t)v;
+        if (hand_write(&h)) CHECK(want == 0, "%s: %s", what, er);
+        else { int got = both(what, why); CHECK(got == want, "%s: %s", what, got ? "accepted" : why); }
+    }
+    w5b_free(h.b); g_free(&g);
+}
+static void h_rules(void) {
+    const int N = W5R_NODES, E = W5R_EDGES, T = W5R_MEMBERS, D = W5G_DIRECTED, U = W5G_UNDIRECTED, M = W5G_MIXED;
+    for (int f = W5G_LIST; f <= W5G_IN; f += 2) for (int w = 0; w < 3; w++) h_rule("wide", f, w, NOTHING, 0, -1, 0, 0, 1);
+    h_rule("member too large", W5G_LIST, D, NUMBER, T, W5R_NODE, 1, 4, 0);
+    h_rule("another member", W5G_LIST, D, NUMBER, T, W5R_NODE, 1, 3, 1);
+    h_rule("another member, not in back", W5G_IN, D, NUMBER, T, W5R_NODE, 1, 3, 0);
+    h_rule("side 3", W5G_LIST, D, NUMBER, T, W5R_SIDE, 1, 3, 0);
+    h_rule("another side", W5G_LIST, D, NUMBER, T, W5R_SIDE, 1, 0, 1);
+    h_rule("a side without direction", W5G_LIST, M, NUMBER, T, W5R_SIDE, 5, 1, 0);
+    h_rule("direction 2", W5G_LIST, M, NUMBER, E, W5R_DIRECTED, 2, 2, 0);
+    h_rule("direction 1", W5G_LIST, M, NUMBER, E, W5R_DIRECTED, 2, 1, 1);
+    h_rule("in falls", W5G_IN, D, NUMBER, N, W5R_IN, 1, 0, 0);
+    h_rule("in too large", W5G_IN, D, NUMBER, N, W5R_IN, 3, 7, 0);
+    h_rule("in too small", W5G_IN, D, NUMBER, N, W5R_IN, 3, 5, 0);
+    h_rule("in, one more", W5G_IN, D, NUMBER, N, W5R_IN, 0, 2, 0);
+    h_rule("back twice", W5G_IN, D, NUMBER, T, W5R_BACK, 1, 5, 0);
+    h_rule("back too large", W5G_IN, D, NUMBER, T, W5R_BACK, 5, 6, 0);
+    h_rule("back to another", W5G_IN, D, NUMBER, T, W5R_BACK, 0, 1, 0);
+    h_rule("members in no edge", W5G_LIST, D, NUMBER, T, W5R_ENDS, 2, 5, 0);
+    h_rule("ends of members fall", W5G_LIST, D, NUMBER, T, W5R_ENDS, 1, 2, 0);
+    h_rule("another edge", W5G_LIST, D, NUMBER, T, W5R_ENDS, 1, 4, 1);
+    h_rule("edges in no graph", W5G_LIST, D, NUMBER, E, W5R_ENDS, 0, 2, 0);
+    h_rule("no node", W5G_LIST, U, ROLE, T, W5R_NODE, 0, W5R_SIDE, 0);
+    h_rule("side is back", W5G_LIST, D, ROLE, T, W5R_SIDE, 0, W5R_BACK, 0);
+    h_rule("node twice", W5G_LIST, D, ROLE, T, W5R_SIDE, 0, W5R_NODE, 0);
+    h_rule("members as a field", W5G_LIST, D, ROLE, T, -1, 0, W5R_VALUES, 0);
+    h_rule("members are edges", W5G_LIST, D, ROLE, T, -1, 0, W5R_EDGES, 0);
+    h_rule("members are a tree", W5G_LIST, D, ELEM, T, -1, 0, 0xED, 0);
+    h_rule("hyper: another word", W5G_LIST, D, TAIL, 0, -1, 45, 'x', 0);
+    h_rule("a direction it does not have", W5G_LIST, D, ROLE, E, W5R_KEY, 0, W5R_DIRECTED, 0);
+    h_rule("a source it does not have", W5G_LIST, D, ROLE, E, W5R_KEY, 0, W5R_SOURCE, 0);
+}
+static void h_special(void) {
+    GSet g;
+    h_small(&g, 0, 0); g.mem[4] = 4; g_refused("member outside", &g, "edge 1: a member is no node");
+    h_small(&g, 0, 0); g.mem[0] = -1; g_refused("member -1", &g, "edge 0: a member is no node");
+    h_small(&g, 0, 0); g.me[1] = 2; g_refused("ends back", &g, "go back");
+    h_small(&g, 0, 0); g.side[2] = 3; g_refused("side 3", &g, "edge 0: a side");
+    h_small(&g, 0, 2); g.side[5] = 1; g_refused("side without direction", &g, "edge 2: a side");
+    h_small(&g, 2, 0); g_refused("form out", &g, "the form list or in");
+    h_small(&g, 4, 0); g_refused("form both", &g, "the form list or in");
+    h_small(&g, 0, 0); g.g.member_ends = NULL; g_refused("no ends", &g, "where the members");
+    h_small(&g, 0, 0); g.g.member = NULL; g_refused("no members", &g, "numbers of nodes, or keys");
+    h_small(&g, 0, 0); g.mf.rows = 5; g_refused("field too short", &g, "5 rows for 6 member");
+    h_small(&g, W5G_IN, 0);
+    g.g.node_kind = g.g.edge_kind = g.g.edge_key = NULL; g.g.n_node_fields = g.g.n_edge_fields = 0; for (int k = 0; k < 4; k++) g.nk[k] = 10 + k;
+    CHECK(!put(&g.in, 1, 3), "wide: %s", er); CHECK(both("wide", NULL) == 1, "wide");
+    json("wide", "{\"nodes\":[{\"id\":10},{\"id\":11},{\"id\":12},{\"id\":13}],\"edges\":[{\"members\":[{\"node\":10,\"side\":\"source\",\"part\":0},{\"node\":11,\"side\":\"target\",\"part\":1},{\"node\":12,\"side\":\"target\",\"part\":2}]},"
+         "{\"members\":[{\"node\":12,\"part\":3},{\"node\":13,\"side\":\"source\",\"part\":4}]},{\"members\":[{\"node\":11,\"part\":5}]}],\"directed\":true,\"hyper\":true}");
+    {
+        static const uint64_t in[4] = {1, 3, 5, 6}, back[6] = {0, 1, 5, 2, 3, 4};
+        W5R *r = w5r_open(path, 0, 0, 2, er, sizeof er); W5Graph t;
+        if (r && !w5g_read(r, 0, 0, 1, 1, &t, er, sizeof er)) { CHECK(!memcmp(t.in, in, sizeof in) && !memcmp(t.back, back, sizeof back), "the numbers of the layout"); w5g_free(&t); } else CHECK(0, "%s", er);
+        if (r) w5r_close(r);
+    }
+    g_free(&g);
+    for (int f = 1; f < 4; f += 2) {
+        g_make(&g, 0, 1, 1, W5G_MEMBERS, f, f - 1, 0); CHECK(!put(&g.in, 1, 3), "no rows: %s", er); CHECK(both("wide, no rows", NULL) == 1, "no rows"); g_free(&g);
+        g_make(&g, 1, 5, 0, W5G_MEMBERS, f, f - 1, 0); CHECK(!put(&g.in, 1, 3), "no edges: %s", er); CHECK(both("wide, no edges", NULL) == 1, "no edges"); h_same("wide, no edges", &g, 0, 1); g_free(&g);
+    }
+}
 #ifndef GRAPHS_NO_MAIN
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 1500;
     const char *of = n > 3 ? a[3] : "rtld";
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
     snprintf(path, sizeof path, "%s/graphs_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
-    if (strchr(of, 'r')) { g_rules(); CHECK(!others, "%llu rules that the checker did not see", (unsigned long long)others); g_inputs(); g_special(); }
+    if (strchr(of, 'r')) { g_rules(); h_rules(); CHECK(!others, "%llu rules that the checker did not see", (unsigned long long)others); g_inputs(); g_special(); h_special(); }
+    for (uint64_t k = 0; strchr(of, 't') && k < many / 8; k++) {
+        GSet g; char what[80];
+        g_make(&g, 1 + rng() % 40, 1 + rng() % 30, rng() % 90, W5G_MEMBERS, (int)(k % 3 ? k % 3 * 2 - 1 : 0), (int)(k / 3 % 3), (int)(k % 2));
+        snprintf(what, sizeof what, "wide %llu", (unsigned long long)k);
+        CHECK(!put(&g.in, 1, k % 7 ? 1 : 9), "%s: %s", what, er);
+        CHECK(both(what, NULL) == 1, "%s", what);
+        h_same(what, &g, 0, g.rows);
+        uint64_t at = rng() % g.rows; h_same(what, &g, at, 1 + rng() % (g.rows - at));
+        g_free(&g);
+    }
     for (uint64_t k = 0; strchr(of, 't') && k < many / 4; k++) {
         GSet g; char what[80];
         g_make(&g, 1 + rng() % 40, 1 + rng() % 30, rng() % 90, (int)(k % 4), (int)(k / 4 % 5), (int)(k / 20 % 3), k % 7 == 0 && k % 4 == 0);
@@ -288,6 +460,7 @@ int main(int n, char **a) {
         g_free(&g);
     }
     if (strchr(of, 'l')) for (int f = 1; f < 5; f++) { GSet g; g_make(&g, 1, 100000, 400000, W5G_PAIRS, f, f == 1, 0); CHECK(!put(&g.in, 1, 1), "large: %s", er); CHECK(both("large", NULL) == 1, "large"); g_same("large", &g, 0, 1); g_free(&g); }
+    if (strchr(of, 'l')) for (int f = 1; f < 4; f += 2) { GSet g; g_make(&g, 1, 100000, 200000, W5G_MEMBERS, f, f - 1, 0); CHECK(!put(&g.in, 1, 1), "large, wide: %s", er); CHECK(both("large, wide", NULL) == 1, "large, wide"); h_same("large, wide", &g, 0, 1); g_free(&g); }
     if (strchr(of, 'd')) g_damaged(many);
     remove(path);
     printf("graphs: %d checks, %d failed\n", good_ + bad_, bad_);

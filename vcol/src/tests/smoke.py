@@ -75,6 +75,17 @@ def nested(vcol, VColio, path):
     got = [json.loads(x) for x in v.read_column("c")]
     _eq([[(e["source"], e["target"], e["directed"]) for e in g["edges"]] for g in got], [[(0, 1, True), (1, 1, False)], [], [(0, 0, True)]], "arrays: starts")
     v.close()
+    wide = [{"nodes": [{"id": "a"}, {"id": "b"}], "edges": [{"w": 1, "members": [{"node": "b", "side": "target", "n": 2}, {"node": "a", "n": None}, {"node": "b", "n": 1}]}, {"w": None, "members": []}], "directed": True, "hyper": True}, None]
+    v = VColio.create(path, {"w": {"kind": "graph", "values": wide, "node_index": "all"}, "x": {"kind": "graph", "node_ends": [2, 3], "edge_ends": [2, 3], "member_ends": [3, 3, 4], "member": [1, 0, 1, 0], "side": [1, 2, 0, 0],
+                             "members": {"n": [1, 2, 3, 4]}, "form": "in", "directed": True}})
+    _eq([None if x is None else json.loads(x) for x in v.read_column("w")], wide, "edges with members")
+    _eq([[[(m["node"], m.get("side"), m["n"]) for m in e["members"]] for e in json.loads(g)["edges"]] for g in v.read_column("x")], [[[(1, "source", 1), (0, "target", 2), (1, None, 3)], []], [[(0, None, 4)]]], "arrays: members")
+    _eq(v.find_nodes("w", "b"), [(0, 1)], "ids with members")
+    v.append({"w": {"kind": "graph", "values": wide}, "x": {"kind": "graph", "values": [wide[0], wide[1]]}})
+    _raises(lambda: v.append({"w": {"kind": "graph", "values": [{"nodes": [{}], "edges": [{"source": 0, "target": 0}]}]}, "x": {"kind": "graph", "values": [None]}}), "both kinds of edges in one column")
+    v.compact()
+    _eq([None if x is None else json.loads(x) for x in v.read_column("w")], wide * 2, "edges with members, changed")
+    v.close()
     for index in (True, "all", False, "auto"):
         v = VColio.create(path, {"t": {"kind": "tree", "values": tree, "index": index}, "g": {"kind": "graph", "values": graph, "node_index": index, "edge_index": index},
                                  "a": {"kind": "tree", "ends": [2, 2, 3], "parent": [-1, 0, -1], "node_key": {"kind": "u64", "values": [2**64 - 1, 7, 7]}, "index": index}})
@@ -85,7 +96,7 @@ def nested(vcol, VColio, path):
             _raises(wrong, "a wrong question")
         v.close()
     for spec in ({"kind": "tree", "values": [{"children": 3, "$children": [4]}]}, {"kind": "tree", "values": ["{"]}, {"kind": "tree", "values": [{"a": float("nan")}]}, {"kind": "graph", "values": [{"nodes": [], "edges": [{}]}]},
-                 {"kind": "machine", "values": [{"states": [], "transitions": []}]}, {"kind": "machine"}, {"kind": "tree"}, {"kind": "graph"}, {"kind": "tree", "ends": [5, 3], "parent": [-1, 0, 0]},
+                 {"kind": "machine", "values": [{"states": [], "transitions": []}]}, {"kind": "machine"}, {"kind": "tree"}, {"kind": "graph"}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "member_ends": [2], "member": [0]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "member_ends": [1], "member": [1]}, {"kind": "tree", "ends": [5, 3], "parent": [-1, 0, 0]},
                  {"kind": "tree", "ends": [2**62], "parent": [-1]}, {"kind": "tree", "ends": [2], "parent": [-1]}, {"kind": "tree", "ends": [1], "parent": [7]}, {"kind": "tree", "ends": [1], "parent": [None]},
                  {"kind": "graph", "node_ends": [1], "edge_ends": [1], "source": [0], "target": [1]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "start": [0], "other": [0]},
                  {"kind": "graph", "node_ends": [2], "edge_ends": [1], "start": [0, 9, 1], "other": [0]}, {"kind": "graph", "node_ends": [1], "edge_ends": [0], "source": [], "target": [], "form": "what"},

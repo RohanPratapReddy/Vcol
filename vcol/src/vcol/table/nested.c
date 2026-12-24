@@ -101,7 +101,14 @@ static int graph_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep
     memset(q, 0, sizeof *q);
     const uint64_t nodes = n ? g.node_ends[n - 1] : 0, edges = n ? g.edge_ends[n - 1] : 0;
     const uint64_t *back = way_back(g.edge_ends, n, g.order, k);
-    q->given = W5G_PAIRS; q->form = g.form; q->directed = g.directed; q->node_find = ids_kind(r, V); q->edge_find = ids_kind(r, E);
+    const int M = g.wide ? rd_kid(r, E, MEMBERS) : -1;
+    uint64_t mfirst = 0, members = 0;
+    if (M >= 0) {
+        if (first_of(r, M, first[1], edges, &mfirst, err, errlen)) { w5g_free(&g); return -1; }
+        members = edges ? g.member_ends[edges - 1] : 0;
+        q->member_ends = (const uint64_t *)kdup(k, g.member_ends, edges * 8); q->member = (const int64_t *)kdup(k, g.member, members * 8); q->side = g.side ? (const uint8_t *)kdup(k, g.side, members) : NULL;
+    }
+    q->given = M >= 0 ? W5G_MEMBERS : W5G_PAIRS; q->form = g.form; q->directed = g.directed; q->node_find = ids_kind(r, V); q->edge_find = ids_kind(r, E);
     q->node_ends = (const uint64_t *)kdup(k, g.node_ends, n * 8); q->edge_ends = (const uint64_t *)kdup(k, g.edge_ends, n * 8);
     q->source = (const int64_t *)back_to(g.source, back, edges, 8, k); q->target = (const int64_t *)back_to(g.target, back, edges, 8, k); q->mixed = (const uint8_t *)back_to(g.mixed, back, edges, 1, k);
     o->kind = W5I_GRAPH; o->rows = n; o->graph = q; o->valid = g.valid ? (const uint8_t *)kdup(k, g.valid, n) : NULL;
@@ -109,7 +116,8 @@ static int graph_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep
     return child_in(r, V, KIND, first[0], nodes, NULL, &q->node_kind, k, err, errlen) || child_in(r, V, KEY, first[0], nodes, NULL, &q->node_key, k, err, errlen)
         || fields_in(r, V, first[0], nodes, NULL, &q->node_fields, &q->n_node_fields, k, err, errlen)
         || child_in(r, E, KIND, first[1], edges, back, &q->edge_kind, k, err, errlen) || child_in(r, E, KEY, first[1], edges, back, &q->edge_key, k, err, errlen)
-        || fields_in(r, E, first[1], edges, back, &q->edge_fields, &q->n_edge_fields, k, err, errlen) ? -1 : 0;
+        || fields_in(r, E, first[1], edges, back, &q->edge_fields, &q->n_edge_fields, k, err, errlen)
+        || (M >= 0 && fields_in(r, M, mfirst, members, NULL, &q->member_fields, &q->n_member_fields, k, err, errlen)) ? -1 : 0;
 }
 static int machine_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     W5Machine m;
@@ -302,6 +310,14 @@ static int graph_plain(W5In *c, W5Keep *k, char *err, size_t errlen) {
     if (t->given == W5G_PAIRS) return 0;
     const uint64_t edges = c->rows ? t->edge_ends[c->rows - 1] : 0;
     W5GraphIn *q = (W5GraphIn *)kdup(k, t, sizeof *q);
+    if (t->given == W5G_MEMBERS) {                                      /* keys -> numbers */
+        if (edges && !t->member_ends) return edit_fail(err, errlen, "it is not said where the members of the edges end");
+        if (t->member || !edges) return 0;
+        int64_t *m = (int64_t *)kalloc(k, t->member_ends[edges - 1] * 8 + 8);
+        if (graph_members(c, m, err, errlen)) return -1;
+        q->member = m; q->member_id = NULL; c->graph = q;
+        return 0;
+    }
     int64_t *s = (int64_t *)kalloc(k, edges * 8 + 8), *d = (int64_t *)kalloc(k, edges * 8 + 8);
     if (graph_pairs(c, (uint64_t *)s, (uint64_t *)d, err, errlen)) return -1;
     q->given = W5G_PAIRS; q->source = s; q->target = d; q->start = q->other = NULL; q->source_id = q->target_id = NULL;
@@ -370,7 +386,31 @@ static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char
         t->node_ends = join_ends(e, x, n, rows, each[0], k);
         for (uint32_t q = 0; q < n; q++) e[q] = x[q].graph->edge_ends;
         t->edge_ends = join_ends(e, x, n, rows, each[1], k);
-        PLAIN(t, source, each[1], 8, 0); PLAIN(t, target, each[1], 8, 0);
+        int wide = 0, two = 0;
+        for (uint32_t q = 0; q < n; q++) {                              /* pieces without an edge go with both */
+            const W5GraphIn *y = x[q].graph;
+            if (!each[1][q]) continue;
+            if (y->given == W5G_MEMBERS) wide = 1; else two = 1;
+        }
+        if (wide && two) { edit_fail(err, errlen, "edges with two ends and edges with any number of nodes cannot stand in one column"); goto out; }
+        for (uint32_t q = 0; q < n && !two && !wide; q++) wide = x[q].graph->given == W5G_MEMBERS;
+        if (wide) {
+            W5In *at = (W5In *)edit_xcalloc((n + 1) * sizeof *at);
+            uint64_t edges = 0;
+            for (uint32_t q = 0; q < n; q++) { edges += at[q].rows = each[1][q]; e[q] = x[q].graph->member_ends; }
+            t->member_ends = join_ends(e, at, n, edges, each[2], k);
+            free(at);
+            for (uint32_t q = 0; q < n; q++) if (x[q].graph->given != W5G_MEMBERS) each[2][q] = 0;
+            t->given = W5G_MEMBERS; t->source = t->target = NULL; t->member_id = NULL;
+            if (t->form == W5G_OUT || t->form == W5G_BOTH) t->form = W5G_AUTO;
+            for (uint32_t q = 0; q < n && t->form == W5G_AUTO; q++) if (x[q].graph->given == W5G_MEMBERS) t->form = x[q].graph->form;
+            PLAIN(t, member, each[2], 8, 0); PLAIN(t, side, each[2], 1, 0);
+            for (uint32_t q = 0; q < n; q++) f[q] = x[q].graph->given == W5G_MEMBERS ? (Fields){x[q].graph->member_fields, x[q].graph->n_member_fields} : (Fields){NULL, 0};
+            if (join_fields(f, each[2], n, &t->member_fields, &t->n_member_fields, k, err, errlen)) goto out;
+        } else {
+            t->given = W5G_PAIRS; t->member_ends = NULL; t->member = NULL; t->side = NULL; t->member_fields = NULL; t->n_member_fields = 0;
+            PLAIN(t, source, each[1], 8, 0); PLAIN(t, target, each[1], 8, 0);
+        }
         if (mixed || t->directed == W5G_MIXED) {
             for (uint32_t q = 0; q < n; q++) { const W5GraphIn *y = x[q].graph; uint8_t *w = y->directed == W5G_MIXED ? NULL : (uint8_t *)kalloc(k, each[1][q] + 1); if (w) memset(w, y->directed == W5G_DIRECTED, each[1][q]); v[q] = w ? w : y->mixed; }
             t->mixed = (const uint8_t *)join_plain(v, each[1], n, 1, 0, k); t->directed = W5G_MIXED;
@@ -426,7 +466,11 @@ static int columns_fit(W5R *a, uint32_t i, W5R *b, uint32_t j, char *err, size_t
     if (p->dtype != q->dtype || p->rank != q->rank) return edit_fail(err, errlen, "field '%.*s' has another type than in the rows that are there", (int)(nl > 200 ? 200 : nl), nm);
     if (p->dtype >= 0xE1 && p->dtype <= 0xE6 && p->elem != q->elem) return edit_fail(err, errlen, "field '%.*s' has another type than in the rows that are there", (int)(nl > 200 ? 200 : nl), nm);
     if (p->dtype == W5T_TREE) return tables_fit(a, (int)i, b, (int)j, "nodes", err, errlen);
-    if (p->dtype == W5T_GRAPH) return tables_fit(a, rd_kid(a, i, NODES), b, rd_kid(b, j, NODES), "nodes", err, errlen) || tables_fit(a, rd_kid(a, i, EDGES), b, rd_kid(b, j, EDGES), "edges", err, errlen) ? -1 : 0;
+    if (p->dtype == W5T_GRAPH) {
+        const int x = rd_kid(a, i, EDGES), y = rd_kid(b, j, EDGES), m = x < 0 ? -1 : rd_kid(a, (uint32_t)x, MEMBERS), o = y < 0 ? -1 : rd_kid(b, (uint32_t)y, MEMBERS);
+        if (x >= 0 && y >= 0 && (m < 0) != (o < 0) && a->sp[tree_space(a, (uint32_t)x)][1] && b->sp[tree_space(b, (uint32_t)y)][1]) return edit_fail(err, errlen, "edges with two ends and edges with any number of nodes cannot stand in one column");
+        return tables_fit(a, rd_kid(a, i, NODES), b, rd_kid(b, j, NODES), "nodes", err, errlen) || tables_fit(a, x, b, y, "edges", err, errlen) || tables_fit(a, m, b, o, "members", err, errlen) ? -1 : 0;
+    }
     if (p->dtype != W5T_MACHINE) return 0;
     t = tail_of(a, i, &tn); u = tail_of(b, j, &un);
     if (tn != un || memcmp(t, u, tn)) return edit_fail(err, errlen, "state machines of one column have the same settings for unfit and failed");
@@ -470,7 +514,7 @@ static int nested_like(const W5In *a, const W5In *b) {
     if (a->kind == W5I_TREE) { const W5TreeIn *x = a->tree, *y = b->tree; return x && y && cols_like(x->kind, y->kind) && cols_like(x->key, y->key) && x->bfs == y->bfs && fields_like(x->fields, x->nfields, y->fields, y->nfields); }
     if (a->kind == W5I_GRAPH) {
         const W5GraphIn *x = a->graph, *y = b->graph;
-        return x && y && x->form == y->form && x->directed == y->directed && cols_like(x->node_kind, y->node_kind) && cols_like(x->node_key, y->node_key) && cols_like(x->edge_kind, y->edge_kind) && cols_like(x->edge_key, y->edge_key)
+        return x && y && x->form == y->form && (x->given == W5G_MEMBERS) == (y->given == W5G_MEMBERS) && fields_like(x->member_fields, x->n_member_fields, y->member_fields, y->n_member_fields) && x->directed == y->directed && cols_like(x->node_kind, y->node_kind) && cols_like(x->node_key, y->node_key) && cols_like(x->edge_kind, y->edge_kind) && cols_like(x->edge_key, y->edge_key)
             && fields_like(x->node_fields, x->n_node_fields, y->node_fields, y->n_node_fields) && fields_like(x->edge_fields, x->n_edge_fields, y->edge_fields, y->n_edge_fields);
     }
     const W5MachineIn *x = a->machine, *y = b->machine;
@@ -489,7 +533,7 @@ static uint64_t nested_bytes(const W5In *c) {
 #define ADD(x) do { if (x) b += in_bytes(x); } while (0)
 #define ADDS(f, n) do { for (uint32_t q = 0; q < (n); q++) b += in_bytes(&(f)[q]); } while (0)
     if (c->kind == W5I_TREE && c->tree) { b = c->ends[last] * 8; ADD(c->tree->key); ADDS(c->tree->fields, c->tree->nfields); }
-    if (c->kind == W5I_GRAPH && c->graph) { const W5GraphIn *g = c->graph; b = g->edge_ends[last] * 16 + g->node_ends[last]; ADD(g->node_key); ADD(g->edge_key); ADDS(g->node_fields, g->n_node_fields); ADDS(g->edge_fields, g->n_edge_fields); }
+    if (c->kind == W5I_GRAPH && c->graph) { const W5GraphIn *g = c->graph; b = g->edge_ends[last] * 16 + g->node_ends[last]; ADD(g->node_key); ADD(g->edge_key); ADDS(g->node_fields, g->n_node_fields); ADDS(g->edge_fields, g->n_edge_fields); if (g->given == W5G_MEMBERS && g->edge_ends[last] && g->member_ends) b += g->member_ends[g->edge_ends[last] - 1] * 9; ADDS(g->member_fields, g->n_member_fields); }
     if (c->kind == W5I_MACHINE && c->machine) { const W5MachineIn *m = c->machine; b = m->ends[0][last] * 32 + (m->ends[1] ? m->ends[1][last] * 60 : 0); ADD(m->state_name); ADDS(m->state_fields, m->n_state_fields); ADDS(m->transition_fields, m->n_transition_fields); }
 #undef ADD
 #undef ADDS

@@ -414,6 +414,28 @@ static void gen_graphs(const char *dir) {
     must(w5_write(p, in, 4, &w, err, sizeof err), "graphs.vcol", err);
 }
 
+/* edges with any number of nodes (SPEC 19.21): the example of the layout, a null, an edge without a node, one with the same node twice; in both forms and all directions */
+static void gen_wide(const char *dir) {
+    static const uint64_t ne[4] = {4, 4, 4, 6}, ee[4] = {3, 3, 3, 6}, me[6] = {3, 5, 6, 6, 8, 11};
+    static const uint8_t valid[4] = {1, 0, 1, 1}, way[6] = {1, 1, 0, 0, 1, 0}, side[11] = {1, 2, 2, 0, 1, 0, 1, 2, 0, 0, 0};
+    static const int64_t node[11] = {0, 1, 2, 2, 3, 1, 1, 1, 0, 1, 0}, id[6] = {10, 11, 12, 13, 10, 11};
+    static const double part[11] = {0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5};
+    static const char *const names[3] = {"list", "in", "mixed"};
+    W5In key = mk_num("key", 'i', 8, id, 6, NULL), f = mk_num("part", 'f', 8, part, 11, NULL), in[3];
+    W5GraphIn g[3];
+    memset(g, 0, sizeof g); memset(in, 0, sizeof in);
+    for (int j = 0; j < 3; j++) {
+        g[j].given = W5G_MEMBERS; g[j].node_ends = ne; g[j].edge_ends = ee; g[j].member_ends = me; g[j].member = node; g[j].side = j == 1 ? side : NULL; g[j].form = j ? W5G_IN : W5G_LIST;
+        g[j].directed = j == 0 ? W5G_UNDIRECTED : j == 1 ? W5G_DIRECTED : W5G_MIXED; g[j].mixed = way; g[j].node_key = &key; g[j].member_fields = &f; g[j].n_member_fields = 1;
+        in[j].name = (const uint8_t *)names[j]; in[j].name_len = (uint32_t)strlen(names[j]); in[j].kind = W5I_GRAPH; in[j].rows = 4; in[j].valid = valid; in[j].graph = &g[j];
+    }
+    W5Write w = {0};
+    w.level = 3; w.read_speed = 100.0; w.partition_rows = 1u << 20; w.threads = 1;
+    char p[512], err[512] = "";
+    path_of(p, sizeof p, dir, "wide.vcol");
+    must(w5_write(p, in, 3, &w, err, sizeof err), "wide.vcol", err);
+}
+
 /* the machine of an order, a null, and a lamp with two states and no functions (SPEC 19.18) */
 /* a tree of 300 nodes, itself again, and again with one value changed: its columns are stored in runs (SPEC 19.19) */
 static void gen_runs(const char *dir) {
@@ -489,9 +511,10 @@ int main(int argc, char **argv) {
     gen_jpeg(dir);
     gen_trees(dir);
     gen_graphs(dir);
+    gen_wide(dir);
     gen_machines(dir);
     gen_runs(dir);
     gen_ids(dir);
-    printf("generated 18 v5 conformance vectors in %s\n", dir);
+    printf("generated 19 v5 conformance vectors in %s\n", dir);
     return 0;
 }

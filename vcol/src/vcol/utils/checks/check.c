@@ -710,7 +710,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         uint64_t ident = v5c_le(x, 4), parent = v5c_le(x + 4, 4), space = v5c_le(x + 8, 4), elem = v5c_le(x + 12, 4), nulls = v5c_le(x + 24, 8), xo = v5c_le(x + 32, 4), xl = v5c_le(x + 36, 4);
         unsigned role = x[16], rank = x[17], quality = x[18], order = x[19];
         NEED(c, (dtype != 0x90 && dtype != 0xEA && dtype != 0xEB) || !elem, "a text column with numbers of its own");
-        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 27 || (role >= 31 && role <= 33) || role == 37 || (role >= 47 && role <= 63)) && rank <= 8 && quality <= 5 && order <= 2 &&
+        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 33 || role == 37 || (role >= 47 && role <= 63)) && rank <= 8 && quality <= 5 && order <= 2 &&
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
         uint64_t width = WIDTH((uint32_t)elem), rows = f->spaces[space][1];
@@ -1915,20 +1915,73 @@ static void ids_index(V5cCtx *c, V5cFile *f, uint32_t t, uint32_t i, uint32_t ke
 }
 /* ---------------------------------------------------------------- graphs: SPEC 19.17 */
 
+/* SPEC 19.21: edges with any number of nodes. mt: the table of the members, in the space of the edges; form 0 list, 2 in */
+static void wide_graphs(V5cCtx *c, V5cFile *f, uint32_t t, const uint32_t *top, uint32_t kid[2][64], const uint64_t *space, int form, int way) {
+    const V5cCol *q = &f->cols[t].c;
+    const uint32_t mt = kid[1][28];
+    uint32_t mk[64];
+    uint64_t ms = NONE;
+    memset(mk, 0xFF, sizeof mk);
+    NEED(c, mt != NONE && (form == 0 || form == 2) && (kid[0][25] != NONE) == (form == 2) && (kid[1][27] != NONE) == (way == 2), "graph: the parts of its form");
+    const V5cCol *m = &f->cols[mt].c;
+    NEED(c, m->space == space[1] && m->dtype == 0xEC && !m->elem && !m->rank && !m->extra_len && !m->nulls, "graph: members");
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5cCol *k = &f->cols[i].c;
+        if (k->parent != mt) continue;
+        const unsigned r = k->role;
+        NEED(c, r == 0 || r == 2 || r == 29 || (r == 30 && way != 1) || (r == 26 && form == 2), "graph: a part that members do not have");
+        NEED(c, !r || mk[r] == NONE, "graph: a part twice");
+        if (r) mk[r] = i;
+    }
+    NEED(c, mk[2] != NONE && mk[29] != NONE && (mk[30] != NONE) == (way != 1) && (mk[26] != NONE) == (form == 2), "graph: the parts of members");
+    for (uint32_t s = 0; s < f->ns; s++) if (f->spaces[s][2] == mk[2]) { NEED(c, ms == NONE, "graph: ends of members"); ms = s; }
+    NEED(c, ms != NONE && f->spaces[ms][0] == space[1], "graph: space of members");
+    for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == mt) tree_part(c, f, mt, i, ms, f->cols[i].c.role == 30 ? 0x50 : 0x53);
+    const uint64_t N = f->spaces[space[0]][1], E = f->spaces[space[1]][1], T = f->spaces[ms][1];
+    const uint8_t *valid = top[1] == NONE ? NULL : safe_all(c, f, top[1]), *ne = safe_all(c, f, kid[0][2]), *ee = safe_all(c, f, kid[1][2]), *me = safe_all(c, f, mk[2]), *node = safe_all(c, f, mk[29]);
+    const uint8_t *side = mk[30] == NONE ? NULL : safe_all(c, f, mk[30]), *back = mk[26] == NONE ? NULL : safe_all(c, f, mk[26]), *in = form == 2 ? safe_all(c, f, kid[0][25]) : NULL, *dir = way == 2 ? safe_all(c, f, kid[1][27]) : NULL;
+    const Keys nk = keys_of(c, f, kid[0][19], N), ek = keys_of(c, f, kid[1][19], E);
+    uint64_t a = 0, e = 0, x = 0, nulls = 0;
+    for (uint64_t g = 0; g < q->rows; g++) {
+        const uint64_t a1 = v5c_le(ne + 8 * g, 8), e1 = v5c_le(ee + 8 * g, 8), x0 = x, e0 = e;
+        NEED(c, !valid || valid[g] < 2, "graph: validity");
+        nulls += valid && !valid[g];
+        NEED(c, a1 >= a && a1 <= N && e1 >= e && e1 <= E && a1 - a < 1ull << 40 && e1 - e < 1ull << 40 && (!valid || valid[g] || (a1 == a && e1 == e)), "graph: ends");
+        size_t mark = v5c_mark(c);
+        for (; e < e1; e++) {
+            const uint64_t end = v5c_le(me + 8 * e, 8), d = way == 2 ? tree_at(dir, &f->cols[kid[1][27]].c, e) : way == 0;
+            NEED(c, end >= x && end <= T && end - x < 1ull << 40 && d < 2, "graph: ends of members, or a direction");
+            for (; x < end; x++) NEED(c, tree_at(node, &f->cols[mk[29]].c, x) < a1 - a && (!side || side[x] <= (d ? 2 : 0)), "graph: a member");
+        }
+        if (form == 2) {                                               /* count, add up, and go through the members once more */
+            uint64_t *want = (uint64_t *)v5c_zalloc(c, 8 * (a1 - a) + 8);
+            for (uint64_t k = x0; k < x; k++) want[tree_at(node, &f->cols[mk[29]].c, k) + 1]++;
+            for (uint64_t v = 0; v < a1 - a; v++) { want[v + 1] += want[v]; NEED(c, tree_at(in, &f->cols[kid[0][25]].c, a + v) == want[v + 1], "graph: in"); }
+            for (uint64_t k = x0; k < x; k++) NEED(c, tree_at(back, &f->cols[mk[26]].c, x0 + want[tree_at(node, &f->cols[mk[29]].c, k)]++) == k - x0, "graph: back");
+        }
+        if (nk.from) tree_keys(c, nk.valid ? nk.valid + a : NULL, nk.bytes, nk.from + a, nk.len + a, a1 - a);
+        if (ek.from) tree_keys(c, ek.valid ? ek.valid + e0 : NULL, ek.bytes, ek.from + e0, ek.len + e0, e1 - e0);
+        v5c_release(c->tmp, mark);
+        a = a1;
+    }
+    NEED(c, a == N && e == E && x == T, "graph: nodes, edges or members in no graph");
+    for (int z = 0; z < 2; z++) if (kid[z][10] != NONE) ids_index(c, f, top[20 + z], kid[z][10], kid[z][19], z ? ee : ne, (uint32_t)space[z]);
+    NEED(c, nulls == q->nulls, "graph: null count");
+}
 static void graph_column(V5cCtx *c, V5cFile *f, uint32_t t) {
     static const char *const forms[] = {"list", "out", "in", "both"}, *const ways[] = {"true", "false", "\"mixed\""};
     const V5cCol *q = &f->cols[t].c;
     uint32_t top[64], kid[2][64], part[2];
     uint64_t space[2];
-    int form = -1, way = 0;
+    int form = -1, way = 0, wide = 0;
     memset(top, 0xFF, sizeof top); memset(kid, 0xFF, sizeof kid);
     NEED(c, !q->elem && !q->rank, "graph: the column");
-    for (int k = 0; k < 12; k++) {
+    for (int k = 0; k < 24; k++) {
         char s[96];
-        int n = snprintf(s, sizeof s, "{\"graph\": 2, \"form\": \"%s\", \"directed\": %s}", forms[k / 3], ways[k % 3]);
-        if (q->extra_len == (uint32_t)n && !memcmp(q->extra, s, (size_t)n)) { form = k / 3; way = k % 3; }
+        int n = snprintf(s, sizeof s, "{\"graph\": 2, \"form\": \"%s\", \"directed\": %s%s}", forms[k / 3 % 4], ways[k % 3], k < 12 ? "" : ", \"hyper\": true");
+        if (q->extra_len == (uint32_t)n && !memcmp(q->extra, s, (size_t)n)) { form = k / 3 % 4; way = k % 3; wide = k >= 12; }
     }
-    NEED(c, form >= 0, "graph: settings");
+    NEED(c, form >= 0 && (!wide || form == 0 || form == 2), "graph: settings");
     const int fo = form == 1 || form == 3, fi = form >= 2;
     for (uint32_t i = 0; i < f->nc; i++) {
         const V5cCol *k = &f->cols[i].c;
@@ -1946,15 +1999,16 @@ static void graph_column(V5cCtx *c, V5cFile *f, uint32_t t) {
             const V5cCol *k = &f->cols[i].c;
             if (k->parent != part[z]) continue;
             const unsigned r = k->role;
-            NEED(c, r == 0 || r == 2 || r == 10 || r == 17 || r == 19 || (z ? (r == 9 || (r == 22 && !fo) || (r == 23 && form != 2) || (r == 26 && form == 3) || (r == 27 && way == 2)) : ((r == 24 && fo) || (r == 25 && fi))), "graph: a part it does not have");
+            NEED(c, r == 0 || r == 2 || r == 10 || r == 17 || r == 19 || (z && wide ? (r == 28 || (r == 27 && way == 2)) : z ? (r == 9 || (r == 22 && !fo) || (r == 23 && form != 2) || (r == 26 && form == 3) || (r == 27 && way == 2)) : ((r == 24 && fo) || (r == 25 && fi))), "graph: a part it does not have");
             NEED(c, !r || kid[z][r] == NONE, "graph: a part twice");
             if (r) kid[z][r] = i;
         }
         NEED(c, kid[z][2] != NONE, "graph: no ends");
         for (uint32_t s = 0; s < f->ns; s++) if (f->spaces[s][2] == kid[z][2]) { NEED(c, space[z] == NONE, "graph: ends"); space[z] = s; }
         NEED(c, space[z] != NONE && f->spaces[space[z]][0] == q->space, "graph: space");
-        for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == part[z] && f->cols[i].c.role != 10) tree_part(c, f, part[z], i, space[z], f->cols[i].c.role == 27 ? 0x50 : 0x53);
+        for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == part[z] && f->cols[i].c.role != 10 && f->cols[i].c.role != 28) tree_part(c, f, part[z], i, space[z], f->cols[i].c.role == 27 ? 0x50 : 0x53);
     }
+    if (wide) { wide_graphs(c, f, t, top, kid, space, form, way); return; }
     NEED(c, (kid[0][24] != NONE) == fo && (kid[0][25] != NONE) == fi && (kid[1][22] != NONE) == !fo && (kid[1][23] != NONE) == (form != 2) && (kid[1][26] != NONE) == (form == 3) && (kid[1][27] != NONE) == (way == 2), "graph: the parts of its form");
     const uint8_t *valid = top[1] == NONE ? NULL : safe_all(c, f, top[1]), *ends[2], *all[2][32];
     Keys key[2];
@@ -2137,7 +2191,7 @@ static void run_part(V5cCtx *c, V5cFile *f, uint32_t i) {
     const V5cCol *p = &f->cols[q->parent].c, *h = (p->role == 1 || p->role == 4) && p->parent != NONE ? &f->cols[p->parent].c : p;
     NEED(c, h->parent != NONE && h->role != 1 && h->role != 2 && p->role != 2 && h->space == p->space, "runs: a column that cannot have them");
     const V5cCol *t = &f->cols[h->parent].c;
-    NEED(c, t->dtype == 0xED || (t->dtype == 0xEC && (t->role == 20 || t->role == 21 || (t->role >= 47 && t->role <= 49))), "runs: outside of a tree, a graph or a machine");
+    NEED(c, t->dtype == 0xED || (t->dtype == 0xEC && (t->role == 20 || t->role == 21 || t->role == 28 || (t->role >= 47 && t->role <= 49))), "runs: outside of a tree, a graph or a machine");
     NEED(c, p->elem && !p->rank && !p->parts && q->elem == q->dtype && !q->rank && !q->nulls && !q->extra_len && q->space < f->ns && f->spaces[q->space][0] == p->space, "runs: a part");
     NEED(c, q->role == 32 ? q->elem == p->elem : q->elem == 0x52 || q->elem == 0x53, "runs: a part");
     uint32_t seen[3] = {0, 0, 0}, space[3] = {0, 0, 0};
@@ -2158,7 +2212,7 @@ int64_t v5c_trees(V5cFile *f, char *err, size_t errlen) {
         if (q->dtype >= 0xED && q->dtype <= 0xEF) { size_t mark = v5c_mark(&c); (q->dtype == 0xED ? tree_column : q->dtype == 0xEE ? graph_column : machine_column)(&c, f, i); v5c_release(c.tmp, mark); n++; }
         const int table = q->role >= 47 && q->role <= 49, both = q->role == 20 || q->role == 21;                          /* the tables of a machine; those that a graph has, too */
         if (q->role == 32 || q->role == 33 || q->role == 37) run_part(&c, f, i);
-        else if (q->role >= 15) NEED(&c, p && (table ? p->dtype == 0xEF : both ? p->dtype == 0xEE || p->dtype == 0xEF : p->dtype == 0xED || (p->dtype == 0xEC && (p->role == 20 || p->role == 21 || (p->role >= 47 && p->role <= 49)))), "tree: a part without a tree, a graph or a machine");
+        else if (q->role >= 15) NEED(&c, p && (table ? p->dtype == 0xEF : both ? p->dtype == 0xEE || p->dtype == 0xEF : q->role == 28 ? p->dtype == 0xEC && p->role == 21 : q->role == 29 || q->role == 30 ? p->dtype == 0xEC && p->role == 28 : p->dtype == 0xED || (p->dtype == 0xEC && (p->role == 20 || p->role == 21 || p->role == 28 || (p->role >= 47 && p->role <= 49)))), "tree: a part without a tree, a graph or a machine");
     }
     v5c_release(&f->tmp, 0);
     return n;

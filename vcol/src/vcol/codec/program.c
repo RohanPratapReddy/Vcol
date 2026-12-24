@@ -1350,7 +1350,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         uint32_t qt = v5f_r32(x + 20); memcpy(&c->target, &qt, 4);
         c->nulls = r64(x + 24); c->stages = stg[i]; any |= stg[i];
         uint64_t xo = v5f_r32(x + 32), xl = v5f_r32(x + 36);
-        if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 27 && !(c->role >= 31 && c->role <= 33) && c->role != 37 && (c->role < 47 || c->role > 63)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
+        if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 33 && c->role != 37 && (c->role < 47 || c->role > 63)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
             xo > plen[2] || xl > plen[2] - xo || (xl && xo < 40 * nc) || xl < 4ull * c->rank) FAIL("bad column metadata of column %u", i);
         c->extra = part[2] + xo; c->extra_len = (uint32_t)xl;
         c->rows = r64(part[3] + 24ull * c->space + 8);

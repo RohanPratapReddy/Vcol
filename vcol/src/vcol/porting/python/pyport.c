@@ -619,6 +619,7 @@ static int nested_word(PyObject *spec, const char *key, const char *const *words
 static int nested_flag(PyObject *spec, const char *key) { PyObject *o = PyDict_GetItemString(spec, key); return o ? PyObject_IsTrue(o) : 0; }
 /* {"kind": "tree", "ends": [..], "parent" | "depth" | "left" and "right": [..], "slot", "node_kind", "node_key", "nodes": {field: column}, "many", "bfs"}
  * {"kind": "graph", "node_ends", "edge_ends", "source" and "target" | "start" and "other" (with "incoming": the edges by target), "directed": bool or one per edge, "form": "list", "out", "in", "both",
+ *  or "member_ends" (one per edge), "member" and "side" (0 neither, 1 source, 2 target), "members": {field: column} in place of source and target: edges with any number of nodes;
  *  "node_kind", "node_key", "nodes": {..}, "edge_kind", "edge_key", "edges": {..}}: the numbers of all rows one after the other; ends says where each row ends. "valid": one per row */
 static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) {
     static const char *const forms[] = {"auto", "list", "out", "in", "both"};
@@ -651,8 +652,15 @@ static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) 
             || nested_array(spec, "other", 'i', 8, m, NULL, &g->other, keep) || nested_word(spec, "form", forms, 5, &g->form)
             || nested_col(spec, "node_kind", n, &g->node_kind, keep) || nested_col(spec, "node_key", n, &g->node_key, keep) || nested_fields(spec, "nodes", n, &g->node_fields, &g->n_node_fields, keep)
             || nested_col(spec, "edge_kind", m, &g->edge_kind, keep) || nested_col(spec, "edge_key", m, &g->edge_key, keep) || nested_fields(spec, "edges", m, &g->edge_fields, &g->n_edge_fields, keep)) return -1;
-        if (!(g->source && g->target) && !(g->start && g->other)) { PyErr_SetString(PyExc_ValueError, "graphs need 'source' and 'target', or 'start' and 'other'"); return -1; }
-        g->given = g->source && g->target ? W5G_PAIRS : in_ ? W5G_CSC : W5G_CSR;
+        uint64_t many = 0;
+        if (nested_array(spec, "member_ends", 'u', 8, m, NULL, &g->member_ends, keep)) return -1;
+        if (g->member_ends) {
+            many = m ? g->member_ends[m - 1] : 0;
+            if (nested_array(spec, "member", 'i', 8, many, NULL, &g->member, keep) || nested_array(spec, "side", 'u', 1, many, NULL, &g->side, keep) || nested_fields(spec, "members", many, &g->member_fields, &g->n_member_fields, keep)) return -1;
+            if (!g->member) { PyErr_SetString(PyExc_ValueError, "edges with 'member_ends' need 'member'"); return -1; }
+        }
+        if (!g->member_ends && !(g->source && g->target) && !(g->start && g->other)) { PyErr_SetString(PyExc_ValueError, "graphs need 'source' and 'target', 'start' and 'other', or 'member_ends' and 'member'"); return -1; }
+        g->given = g->member_ends ? W5G_MEMBERS : g->source && g->target ? W5G_PAIRS : in_ ? W5G_CSC : W5G_CSR;
         PyObject *d = PyDict_GetItemString(spec, "directed");
         if (d && PyBool_Check(d)) g->directed = d == Py_True ? W5G_DIRECTED : W5G_UNDIRECTED;
         else if (d && d != Py_None) { if (nested_array(spec, "directed", 'b', 1, m, NULL, &g->mixed, keep)) return -1; g->directed = W5G_MIXED; }

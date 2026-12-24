@@ -50,7 +50,7 @@ static void part_make(Part *p, uint64_t rows) {
     char keep[sizeof path];
     memset(p, 0, sizeof *p);
     set_make(&p->t, rows, 1 + rng() % 12, c_shape, 1, c_many, c_bfs);
-    g_make(&p->g, rows, 1 + rng() % 9, rng() % 20, c_given, c_form, c_way, 0);
+    g_make(&p->g, rows, 1 + rng() % 9, rng() % 20, c_given, c_given == W5G_MEMBERS && (c_form == W5G_OUT || c_form == W5G_BOTH) ? c_form - 1 : c_form, c_way, 0);
     m_make(&p->m, rows, 1 + rng() % 7, rng() % 14, 1);
     p->m.m.unfit = W5SM_TO_FAULT; p->m.m.failed = W5SM_ERROR;
     if (c_plain) { p->g.g.edge_key = NULL; p->g.g.n_edge_fields = 1; p->t.t.nfields = 0; p->m.m.priority = NULL; p->m.m.payload = NULL; }
@@ -96,7 +96,7 @@ static void run(uint64_t round) {
     struct { uint64_t version; Rows rows; } old[16];
     int no = 0;
     char what[120];
-    c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = (int)(rng() % 2); c_form = 1 + (int)(rng() % 4); c_way = (int)(rng() % 3); c_given = (int)(rng() % 4); c_plain = rng() % 4 == 0;
+    c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = (int)(rng() % 2); c_form = 1 + (int)(rng() % 4); c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0;
     Part p; part_make(&p, 5 + rng() % 40);
     Rows now = rows_copy(&p.rows);
     W5Write w = how();
@@ -172,6 +172,9 @@ static void refusals(void) {
     m_small(&b); b.sf[0].name = (const uint8_t *)"other"; refused_change("another field", &a.in, &b.in, NULL); m_free(&b); m_free(&a);
     g_small(&g, W5G_BOTH, 0); g_small(&h, W5G_LIST, 1); refused_change("another form and direction", &g.in, &h.in, NULL);
     h.g.node_kind = NULL; refused_change("no kinds", &g.in, &h.in, "kinds"); g_free(&g); g_free(&h);
+    g_small(&g, W5G_BOTH, 0); g_make(&h, 1, 4, 5, W5G_MEMBERS, W5G_IN, 0, 0);
+    if (h.t) { refused_change("edges with members beside edges with two ends", &g.in, &h.in, "cannot stand in one column"); refused_change("edges with two ends beside edges with members", &h.in, &g.in, "cannot stand in one column"); }
+    g_free(&h); g_make(&h, 1, 3, 0, W5G_MEMBERS, W5G_IN, 0, 0); refused_change("no edges", &g.in, &h.in, NULL); refused_change("no edges first", &h.in, &g.in, NULL); g_free(&g); g_free(&h);
     small(&s, 0, 0, 0, 0, 0); small(&t, 1, 0, 0, 0, 0); t.t.slot = t.slot; refused_change("depth and link, slots", &s.in, &t.in, NULL); set_free(&s); set_free(&t);
 }
 /* trees whose nodes hold graphs, changed */
@@ -260,6 +263,15 @@ static void hand_written(void) {
     one_text(G, "{\"nodes\":[{\"id\":\"a\"},{\"id\":\"a\"}],\"edges\":[]}", NULL, NULL, "another node has its id");
     one_text(G, "{\"nodes\":[{}],\"edges\":[{\"source\":0,\"target\":1}]}", NULL, NULL, "is not the number of a node");
     one_text(G, "{\"nodes\":[],\"edges\":[],\"extra\":1}", NULL, NULL, "no member 'extra'");
+    one_text(G, "{\"nodes\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"edges\":[{\"members\":[{\"node\":\"b\",\"side\":\"target\",\"n\":2},{\"node\":\"a\",\"n\":null},{\"node\":\"b\",\"n\":1}],\"w\":1},{\"members\":[],\"w\":null}],\"directed\":true,\"hyper\":true}", NULL, "{\"nodes\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"edges\":[{\"w\":1,\"members\":[{\"node\":\"b\",\"side\":\"target\",\"n\":2},{\"node\":\"a\",\"n\":null},{\"node\":\"b\",\"n\":1}]},{\"w\":null,\"members\":[]}],\"directed\":true,\"hyper\":true}", NULL);
+    one_text(G, "{\"hyper\":true,\"nodes\":[{},{}],\"edges\":[{\"$members\":[{\"node\":1},{\"node\":0}],\"members\":5}],\"directed\":false}", NULL, "{\"nodes\":[{},{}],\"edges\":[{\"members\":5,\"$members\":[{\"node\":1},{\"node\":0}]}],\"directed\":false,\"hyper\":true}", NULL);
+    one_text(G, "{\"nodes\":[],\"edges\":[],\"directed\":true,\"hyper\":true}", NULL, NULL, NULL);
+    one_text(G, "{\"nodes\":[{}],\"edges\":[{\"members\":[{\"node\":1}]}],\"hyper\":true}", NULL, NULL, "its node is not the number of a node");
+    one_text(G, "{\"nodes\":[{}],\"edges\":[{\"members\":[{\"node\":0,\"side\":\"left\"}]}],\"hyper\":true}", NULL, NULL, "a side is");
+    one_text(G, "{\"nodes\":[{}],\"edges\":[{\"members\":[{\"node\":0,\"side\":\"source\"}]}],\"directed\":false,\"hyper\":true}", NULL, NULL, "a side in an edge without direction");
+    one_text(G, "{\"nodes\":[{}],\"edges\":[{\"members\":[3]}],\"hyper\":true}", NULL, NULL, "is a list of objects");
+    one_text(G, "{\"nodes\":[{}],\"edges\":[{\"source\":0,\"target\":0}],\"hyper\":true}", NULL, NULL, "has a list of members");
+    one_text(G, "{\"nodes\":[],\"edges\":[],\"hyper\":1}", NULL, NULL, "hyper is true or false");
     one_text(M, "{\"states\":[{\"id\":\"new\",\"start\":true},{\"id\":\"paid\",\"end\":true}],\"transitions\":[{\"source\":\"new\",\"target\":\"paid\",\"event\":\"pay\",\"guard\":\"enough\"}]}", NULL,
         "{\"states\":[{\"id\":\"new\",\"start\":true},{\"id\":\"paid\",\"end\":true}],\"transitions\":[{\"source\":\"new\",\"target\":\"paid\",\"on\":\"event\",\"event\":\"pay\",\"guard\":\"enough\"}],\"events\":[{\"id\":\"pay\"}],\"functions\":[{\"id\":\"enough\",\"for\":\"guard\"}],\"unfit\":\"error\",\"failed\":\"error\"}", NULL);
     one_text(M, "{\"states\":[{\"id\":\"a\",\"start\":true}],\"transitions\":[{\"source\":\"a\",\"target\":\"b\",\"event\":\"e\"}]}", NULL, NULL, "target is not the name of a state");
@@ -269,13 +281,14 @@ static void hand_written(void) {
 }
 /* JSON with bytes changed, taken out and doubled: refused or written, and what is written is valid */
 static void damaged_texts(uint64_t many) {
-    static const char *const seed[3] = {
+    static const char *const seed[4] = {
         "{\"kind\":\"dir\",\"id\":1,\"slot\":0,\"a\":1.5,\"children\":[{\"kind\":\"f\",\"id\":2,\"slot\":0,\"a\":null},{\"kind\":\"f\",\"id\":3,\"slot\":1,\"a\":2,\"children\":[{\"kind\":\"g\",\"id\":4,\"slot\":0}]}]}",
         "{\"nodes\":[{\"kind\":\"k\",\"id\":\"a\"},{\"kind\":\"l\",\"id\":\"b\"}],\"edges\":[{\"source\":\"a\",\"target\":\"b\",\"directed\":true,\"w\":[1]},{\"source\":\"b\",\"target\":\"b\",\"directed\":false}],\"directed\":\"mixed\"}",
-        "{\"states\":[{\"id\":\"a\",\"start\":true,\"enter\":\"f\"},{\"id\":\"b\",\"end\":true}],\"transitions\":[{\"source\":\"a\",\"target\":\"b\",\"event\":\"e\",\"priority\":1},{\"source\":null,\"goes\":\"previous\",\"on\":\"time\",\"after\":5},{\"source\":\"a\",\"target\":\"a\",\"on\":\"value\",\"value\":3}],\"variables\":[{\"id\":\"v\",\"start\":[1]}],\"unfit\":\"ignore\"}"};
+        "{\"states\":[{\"id\":\"a\",\"start\":true,\"enter\":\"f\"},{\"id\":\"b\",\"end\":true}],\"transitions\":[{\"source\":\"a\",\"target\":\"b\",\"event\":\"e\",\"priority\":1},{\"source\":null,\"goes\":\"previous\",\"on\":\"time\",\"after\":5},{\"source\":\"a\",\"target\":\"a\",\"on\":\"value\",\"value\":3}],\"variables\":[{\"id\":\"v\",\"start\":[1]}],\"unfit\":\"ignore\"}",
+        "{\"nodes\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"edges\":[{\"members\":[{\"node\":\"a\",\"side\":\"source\",\"n\":1},{\"node\":\"b\"}],\"w\":2},{\"members\":[]}],\"directed\":true,\"hyper\":true}"};
     uint64_t taken = 0;
     for (uint64_t q = 0; q < many; q++) {
-        const int c = (int)(q % 3);
+        const int c = (int)(q % 4);
         char t[1200]; size_t n = strlen(seed[c]);
         memcpy(t, seed[c], n);
         for (uint64_t z = 1 + rng() % 3; z--;) {
@@ -287,7 +300,7 @@ static void damaged_texts(uint64_t many) {
         const uint64_t ends[1] = {n};
         W5In x = {.name = (const uint8_t *)"x", .name_len = 1, .bytes = (const uint8_t *)t, .ends = ends, .rows = 1}, in; W5Keep k = {0}; W5Write w = how();
         remove(path);
-        if (!w5_nested_json(&x, (const int[]){W5I_TREE, W5I_GRAPH, W5I_MACHINE}[c], NULL, 0, &in, &k, er, sizeof er) && !w5_write(path, &in, 1, &w, er, sizeof er)) { char why[300] = ""; taken++; CHECK(both("damaged text", why) == 1, "%.*s: %s", (int)n, t, why); }
+        if (!w5_nested_json(&x, (const int[]){W5I_TREE, W5I_GRAPH, W5I_MACHINE, W5I_GRAPH}[c], NULL, 0, &in, &k, er, sizeof er) && !w5_write(path, &in, 1, &w, er, sizeof er)) { char why[300] = ""; taken++; CHECK(both("damaged text", why) == 1, "%.*s: %s", (int)n, t, why); }
         w5b_keep_free(&k);
     }
     CHECK(taken || many < 50, "damaged texts: all refused");
@@ -298,7 +311,7 @@ int main(int n, char **a) {
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
     snprintf(path, sizeof path - 40, "%s/changes_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
     refusals(); inside(); hand_written();
-    for (uint64_t k = 0; k < many * 3; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = W5G_LIST; c_way = (int)(rng() % 3); c_given = (int)(rng() % 4); c_plain = rng() % 4 == 0; texts(k); }
+    for (uint64_t k = 0; k < many * 3; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = W5G_LIST; c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0; texts(k); }
     damaged_texts(many * 20);
     for (uint64_t k = 0; k < many; k++) run(k);
     remove(path);

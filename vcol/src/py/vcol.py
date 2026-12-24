@@ -259,6 +259,8 @@ class VColio:
           machine  {"states": [{"id": .., "start": True}], "transitions": [{"source": .., "target": .., "event": .., "guard": ..}]}
         with "types": {field: "i8" .. "u64", "f32", "f64", "bool", "text" or "json"} where the values do not say it. Trees and graphs also as arrays for all rows
         together: "ends" with "parent" or "depth"; "node_ends", "edge_ends" with "source", "target" or "start", "other"; and "nodes", "edges": {field: column}.
+        Edges with any number of nodes: {.., "edges": [{"members": [{"node": id, "side": "source" or "target" or left out, fields ..}], fields ..}], "hyper": True}, or as arrays
+        "member_ends" (one per edge), "member", "side" (0 none, 1 source, 2 target) and "members": {field: column}. All graphs of a column have such edges or none.
         Names of functions in state machines are only names: nothing calls them.
 
         "index" of a tree, "node_index" and "edge_index" of a graph: an index from ids to nodes and edges, for find_node and
