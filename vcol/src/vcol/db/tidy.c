@@ -89,8 +89,9 @@ static void *td_work(void *none) {
         if (!f || f->due > now) { td_until(f ? f->due : now + 3600); continue; }
         if (f->wanted) { f->due = now + 0.1; continue; }             /* somebody is about to write */
         f->running = 1; f->waits = 0;                                /* f stays while it is running: td_drop waits */
+        int no_companion = f->no_companion, leased = f->leased;      /* others may set them as soon as the lock is gone; the name never changes */
         VCOL_UNLOCK(&td_mu);
-        int rc = td_run(f->file, f->no_companion, f->leased);
+        int rc = td_run(f->file, no_companion, leased);
         VCOL_LOCK(&td_mu, "old values");
         f->running = 0;
         if (!rc) f->tries = 0;
