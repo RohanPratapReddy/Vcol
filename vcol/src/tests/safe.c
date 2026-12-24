@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef C_ALONE                                                          /* the rules in C must hold without the reader in Rust, too. Only here is it left out */
 int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeOpt *o, VcolSafeFound *f, char *err, size_t errlen) { (void)p; (void)n; (void)o; (void)f; (void)err; (void)errlen; return 1; }
