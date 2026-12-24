@@ -39,6 +39,8 @@ int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *co
 /* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
 int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
+/* the rules of SPEC-SAFE.md for a file that v5c_verify accepted: its structure (S1 .. S16) and its values (section 3). no_nan 1: no NaN and no infinity */
+int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen);
 /* a database file (trailer version 5, SPEC 20): file root, pages, database roots, table heads, rules, segment lists, and every segment as v5c_verify does.
  * The state in the file itself; commits that are only in path.wal are not looked at. The number of segments, or -1 */
 int64_t v5c_db_verify(const char *path, char *err, size_t errlen);

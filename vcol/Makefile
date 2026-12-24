@@ -65,16 +65,21 @@ $(B)/make_vectors: $(TOP)/src/tests/make_vectors.c $(B)/vcol.o
 $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
+# safe files (.dmp/SPEC-SAFE.md); the samples and their verdicts stay in $(B)/safe_files for the Rust reader
+$(B)/safe: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)
+	cd $(REPO) && $(B)/safe $(B)/safe_files
 
 SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 asan: $(B)/make_vectors
@@ -83,8 +88,10 @@ asan: $(B)/make_vectors
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/asan/vcol.o
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/asan/vcol.o -o $(B)/asan/test $(LIBS)
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/asan/cross $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/asan/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/asan/safe $(LIBS)
 	cd $(REPO) && $(B)/asan/test
 	cd $(REPO) && $(B)/asan/cross $(CHECK_FILES)
+	cd $(REPO) && $(B)/asan/safe $(B)/asan/safe_files
 
 # fuzzing: checksums are off in these builds so that changed bytes reach the decoders
 FUZZ_C = -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION $(WARN) $(ZSTD_CFLAGS)

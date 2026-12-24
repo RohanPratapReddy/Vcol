@@ -19272,7 +19272,53 @@ static inline void forget(W5Enc *e, uint32_t before, W5Work *works, uint32_t nw)
 
 static inline int cmp_job(const enc_Job *a, const enc_Job *b) { if (a->set != b->set) return a->set < b->set ? -1 : 1; if (a->at != b->at) return a->at < b->at ? -1 : 1; return a->n < b->n ? -1 : a->n > b->n; }
 
+/* safe files: every column by itself, cut into chunks of equal rows, each chunk the plain bytes */
+static int enc_run_safe(W5Enc *e) {
+    uint32_t n = 0, cap = 0;
+    W5Work *works = NULL;
+    for (uint32_t i = 0; i < e->ncols; i++) {
+        W5Col *c = &e->cols[i];
+        if (!c->has_data || !c->rows) continue;
+        uint64_t width = w5a_bytes(c->data) / c->rows, lim = (1ull << 30) / width, size = e->partition_rows;
+        int a = 0;
+        while (a < 24 && width << (a + 1) <= e->opt.chunk_bytes) a++;
+        if (size >= 1u << 20 || size > lim) size = lim;                 /* asked for less than the usual size: taken as it is */
+        for (uint64_t at = 0; at < c->rows; at += size) {
+            if (n == cap) { cap = cap * 2 + 16; works = (W5Work *)w5_realloc(works, cap * sizeof *works); }
+            W5Work *w = &works[n++];
+            memset(w, 0, sizeof *w);
+            w->ids = (int32_t *)w5_alloc(4); w->ids[0] = (int32_t)i; w->nids = 1;
+            w->first = at; w->rows = c->rows - at < size ? c->rows - at : size;
+            w->ncuts = ((w->rows - 1) >> a) + 1;
+            w->a = a;
+            w->cuts = (W5Cut *)w5_alloc(w->ncuts * sizeof *w->cuts);
+            w->chunks = (W5Asm ***)w5_alloc(w->ncuts * sizeof *w->chunks);
+            w->nchunk = (uint32_t *)w5_alloc(w->ncuts * 4);
+            for (uint64_t k = 0; k < w->ncuts; k++) {
+                uint64_t x = at + (k << a), y = k + 1 == w->ncuts ? at + w->rows : x + (1ull << a);
+                w->cuts[k].a = x; w->cuts[k].b = y;
+                w->chunks[k] = (W5Asm **)w5_alloc(2 * sizeof(W5Asm *));
+                W5Asm *s = raw_asm(&e->opt, 0, rows_of_col(c, x, y));
+                w5emit(s, s->out, i);
+                w->chunks[k][0] = s; w->nchunk[k] = 1;
+            }
+        }
+    }
+    works = (W5Work *)w5_realloc(works, (n + 1) * sizeof *works);
+    n = together(e, works, n);
+    e->parts = (W5Part *)w5_zalloc((n + 1) * sizeof *e->parts);
+    for (uint32_t i = 0; i < n; i++) {
+        W5Work *w = &works[i];
+        block(e, w, &e->parts[i]);
+        e->nparts++;
+        for (uint64_t k = 0; k < w->ncuts; k++) { for (uint32_t j = 0; j < w->nchunk[k]; j++) w5asm_free(w->chunks[k][j]); free(w->chunks[k]); }
+        free(w->chunks); free(w->nchunk); free(w->cuts); free(w->ids);
+    }
+    free(works);
+    return 0;
+}
 int w5_enc_run(W5Enc *e) {
+    if (e->opt.safe) return enc_run_safe(e);
     Trained *trained = (Trained *)w5_zalloc((e->ncols + 1) * sizeof *trained);
     TrainJob tj = {e, trained};
     w5_map(e->opt.threads, e->ncols, train_job, &tj);
@@ -22250,7 +22296,7 @@ static inline int digits3(uint64_t n) { return n < 256 ? 1 : n < 65536 ? 2 : 4; 
 static inline void packed(W5B *b, uint32_t i, uint32_t space, const uint8_t *data, const uint64_t *ends, uint64_t n, uint32_t *number, const uint32_t *first, uint64_t m) {
     uint32_t *num = number, *fst = (uint32_t *)first;
     int own = 0;
-    if (!num && n > 1) {
+    if (!num && n > 1 && !b->opt->safe) {
         uint64_t most = (uint64_t)(.6 * (double)n);
         num = (uint32_t *)w5_alloc(n * 4 + 4);
         fst = (uint32_t *)w5_alloc((most + 1) * 4 + 4);
@@ -22623,14 +22669,16 @@ static inline int array_col(W5B *b, const At *at, const W5In *in, const W5Arr *a
         start[n] = s;
     }
     const uint8_t *src = (const uint8_t *)a->data;
-    if (fixed && size <= 1u << 16) {
+    if (b->opt->safe && (list && !fixed)) { free(start); return bld_fail(b, "column '%.*s': in a safe file all arrays of a column have one shape", (int)in->name_len, in->name); }
+    if (b->opt->safe && size > 1u << 24) { free(start); return bld_fail(b, "column '%.*s': a row of a safe file has at most 16 MiB", (int)in->name_len, in->name); }
+    if (fixed && (size <= 1u << 16 || b->opt->safe)) {
         W5A data;
         if (!list && !valid) data = w5a(src, n * items, w, a->ek);
         else {
             data = owned(b, n * items, w, a->ek);
             for (uint64_t r = 0; r < n; r++) if (!valid || valid[r]) memcpy(data.p + r * size, src + start[r], size);
         }
-        int al = !a->lossy && size >= 256 && n > 1 && ndim > 1 && code != 0xE2;
+        int al = !a->lossy && size >= 256 && n > 1 && ndim > 1 && code != 0xE2 && !b->opt->safe;
         if (a->has_similarity && !al) { free(start); return bld_fail(b, "column '%.*s': similarity is for lossless pictures, matrices and tensors", (int)in->name_len, in->name); }
         kw.shape = fixed; kw.nshape = ndim; kw.has_shape = 1;
         uint32_t i = add_at(b, at, (uint32_t)code, NULL, NULL, 0, &kw);
@@ -25090,7 +25138,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         if (count(b, at->space, n, nm, nl)) return -1;
         static const char *u[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
         if (in->unit < 0 || in->unit > 9) return bld_fail(b, "column '%.*s': unsupported datetime unit", (int)nl, nm);
-        int use_tree = n > 0;
+        int use_tree = n > 0 && !b->opt->safe;
         W5DateTime *dts = use_tree ? (W5DateTime *)w5_alloc(n * sizeof *dts) : NULL;
         uint8_t *vld = use_tree ? (uint8_t *)w5_alloc(n) : NULL;
         uint64_t nat = 0;
@@ -25152,7 +25200,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
             if (in->ends[r] < a) return bld_fail(b, "column '%.*s': ends go back", (int)nl, nm);
             if ((!in->valid || in->valid[r]) && !wj_utf8(in->bytes + a, in->ends[r] - a)) return bld_fail(b, "column '%.*s': text is not UTF-8", (int)nl, nm);
         }
-        int sk = (in->kind == W5I_TEXT) ? sem_detect_kind(in->bytes, in->ends, n, in->valid) : in->kind;
+        int sk = b->opt->safe ? 0 : (in->kind == W5I_TEXT) ? sem_detect_kind(in->bytes, in->ends, n, in->valid) : in->kind;
         if (sk && n > 0) {
             uint8_t *blob = NULL; uint64_t blen = 0;
             uint32_t *ids = (uint32_t *)w5_alloc(n * 4);
@@ -25207,6 +25255,10 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         if (in->places < 0 || in->places > 18) return bld_fail(b, "decimal places must be 0 to 18");
         if (count(b, at->space, n, nm, nl)) return -1;
         W5A x = w5a(in->values, n, 8, 'i');
+        if (in->valid) {                                              /* what lay under a null stays out of the file */
+            x = owned(b, n, 8, 'i');
+            for (uint64_t r = 0; r < n; r++) if (in->valid[r]) memcpy(x.p + r * 8, (const uint8_t *)in->values + r * 8, 8);
+        }
         Kw kw = {0}; kw.elem = 0x43; kw.has_elem = 1;
         uint32_t i = add_at(b, at, W5T_DECIMAL | (uint32_t)in->places, &x, NULL, 0, &kw);
         valid_col(b, i, at->space, in->valid, n);
@@ -25251,6 +25303,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         if (count(b, at->space, n, nm, nl)) return -1;
         uint32_t i = add_at(b, at, (uint32_t)in->arr.code, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
+        if (b->opt->safe) { strings(b, i, at->space, in->bytes, in->ends, n, in->valid); return (int)i; }
         if (!jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
         W5A f = owned(b, n, 1, 'u');
         for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : w5_format_of(in->bytes + a, in->ends[r] - a); }
@@ -26270,7 +26323,7 @@ void w5_write_defaults(W5Write *w) {
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen);
 /* with a budget: passes of more effort while there is time for one more, each into a file of its own; the smallest becomes path */
 static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
-    if (!(w->budget > 0)) return write_once(path, in, n, w, 0, err, errlen);
+    if (!(w->budget > 0) || w->safe) return write_once(path, in, n, w, 0, err, errlen);
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     double t0 = mono_now(), end = t0 + w->budget, first = 0;
     uint8_t r[6];
@@ -26296,6 +26349,25 @@ static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write 
     for (int k = 0; k < 3; k++) if (names[k]) { if (rc || k != best) v9_unlink(names[k]); free(names[k]); }
     return rc;
 }
+/* what a safe file cannot hold is refused by name, before anything is written */
+static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    const char *no = w->cluster_by ? "cluster_by" : w->next ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir" : w->fec_pct ? "error correction"
+                     : w->versioned ? "versions" : w->budget > 0 ? "budget" : NULL;
+    if (no) { snprintf(err, errlen, "a safe file cannot be written with this option: %s", no); return -1; }
+    for (uint32_t k = 0; k < n; k++) {
+        const char *what = NULL;
+        switch (in[k].kind) {
+        case W5I_LABELS: what = "labels"; break;
+        case W5I_DOCS: what = "documents"; break;
+        case W5I_TABLE: what = "nested tables"; break;
+        case W5I_CLIPS: what = "clips"; break;
+        case W5I_ARRAY: if (in[k].arr.lossy || in[k].arr.has_similarity) what = "arrays with loss or similarity"; break;
+        default: break;
+        }
+        if (what) { snprintf(err, errlen, "column '%.*s': a safe file cannot hold %s", (int)(in[k].name_len > 200 ? 200 : in[k].name_len), in[k].name, what); return -1; }
+    }
+    return 0;
+}
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen) {
     char own[4096]; const char *at = path;
     if (w->fec_pct > 0) { uint8_t q[8]; if (v9_random_bytes(q, 8)) return -1; snprintf(own, sizeof own, "%s.fec-%02x%02x%02x%02x%02x%02x%02x%02x", path, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]); at = own; }
@@ -26303,6 +26375,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     if (!(w->read_speed > 0) || w->partition_rows < 1 || w->chunk_bytes > 1u << 23) { snprintf(err, errlen, "read_speed and partition_rows must be positive, chunk_bytes at most 8 MiB"); return -1; }
     if (!n) { snprintf(err, errlen, "empty table"); return -1; }
+    if (w->safe && safe_fits(in, n, w, err, errlen)) return -1;
     W5Keep keep = {0};
     W5In *cols = NULL;
     uint64_t *order = NULL;
@@ -26325,6 +26398,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     W5Opt o;
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
+    if (w->safe) { o.safe = 1; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
     int rc = -1;
     W5B *b = w5b_build_ex(in, n, &o, w->seed, w->collection, w->max_shred_cols, err, errlen);
     uint8_t *tree = NULL, *recs = NULL;
@@ -32040,6 +32114,7 @@ static int lock_name(const char *path, W5Lock *l, char *err, size_t errlen) {
 }
 int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     V9Stat st;
+    if (vt_is(path) && w->safe) return edit_fail(err, errlen, "a table in a database file cannot be a safe file");
     if (vt_is(path)) return vt_write(path, in, n, w, err, errlen);
     if (vr_is(path)) return edit_fail(err, errlen, "%s: this is a database file: name a table, or remove the file first", path);
     if (v9_stat(path, &st)) return write_in(path, in, n, w, err, errlen);
@@ -32069,6 +32144,7 @@ static int same_columns(const W5Many *a, const W5Many *b) {
     return 1;
 }
 static int commit(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
+    if (w->safe) { w5set_close(*sp); *sp = NULL; return edit_fail(err, errlen, "a safe file is not changed in place: write it again"); }
     W5Many *s = *sp;
     int rc = -1, partly = 0, held = 0, waits = 0;
     Files f = {0};
@@ -36064,6 +36140,440 @@ int w5_arrow_stream(const char *path, int profile, uint64_t version, const W5Sca
 /* ---- the utils (utils/utils.h): part of this file, so that they can use what is static here */
 #define VCOL_UTILS_INSIDE
 #include "utils/utils.c"
+/* ================================================================================================================================ */
+
+/* Safe files (.dmp/SPEC-SAFE.md): files of which every value is stored as it is, so that nothing has to be decoded. The rules S1 .. S16 are named in the messages.
+ * w5set_open_safe reads the file into memory of its own, checks all of it there and gives out values of that copy only. */
+
+#define SF_PARTS 65536u
+#define SF_CHUNKS (1u << 24)
+#define SF_CHUNK (16ull << 20)
+#define SF_TAIL 4096u
+#define SF_FILE (4ull << 30)
+#define SF_COLS 65536u
+static int sf_no(char *err, size_t errlen, const char *f, ...) __attribute__((format(printf, 3, 4)));
+static int sf_no(char *err, size_t errlen, const char *f, ...) {
+    va_list a;
+    va_start(a, f);
+    if (err && errlen) { int k = snprintf(err, errlen, "not a safe file: "); if (k > 0 && (size_t)k < errlen) vsnprintf(err + k, errlen - (size_t)k, f, a); }
+    va_end(a);
+    return -1;
+}
+#define SF_NEED(ok, ...) do { if (!(ok)) return sf_no(err, errlen, __VA_ARGS__); } while (0)
+static int sf_num(uint32_t d) { return (d >= 0x40 && d <= 0x43) || (d >= 0x50 && d <= 0x53) || (d >= 0x61 && d <= 0x63); }
+static int sf_strings(const V5Col *c) { return (c->dtype == 0x90 || (c->dtype >= 0xE1 && c->dtype <= 0xE3)) && !c->elem; }      /* text and files: rows of any length */
+enum { SF_VALID = 0, SF_ENDS = 1, SF_BYTES = 2 };
+
+/* structure only: header, metadata, programs. kids: 3 numbers per column, its validity, ends and bytes (V5_NONE) */
+static int sf_rules(const V5File *f, const VuLimits *lim, uint32_t **kids, char *err, size_t errlen) {
+    const uint8_t *h = f->head, *md = h + f->hlen + 72;
+    *kids = NULL;
+    SF_NEED(!r64(h + VCOL_OFF_HDR_ECC) && !r64(h + VCOL_OFF_META_ECC) && !r64(h + VCOL_OFF_DATA_ECC), "S3: the pointers to error correction are not zero");
+    SF_NEED(f->nc <= (lim && lim->max_columns ? lim->max_columns : SF_COLS), "limit: %u columns", f->nc);
+    SF_NEED(f->np <= SF_PARTS, "limit: %u partitions", f->np);
+    SF_NEED(!lim || !lim->max_rows || f->rows <= lim->max_rows, "limit: %llu rows", (unsigned long long)f->rows);
+    SF_NEED(!f->content, "S7: a collection of documents");
+    uint32_t nmeta = v5f_r16(md + 6), id = nmeta == 4 ? v5f_r32(md + 16 + 96) : 0;
+    SF_NEED(nmeta == 3 || (nmeta == 4 && id == 6), "S7: a metadata part that is not allowed");
+    if (nmeta == 4) {
+        const uint8_t *x = f->extra[1];
+        SF_NEED(v5f_r32(x + 4) == 1 && v5f_r32(x + 16) == V5_NONE && v5f_r32(x + 20) == 2 && !v5f_r32(x + 24) && v5f_r32(x + 28) == 11 && v5f_r32(x + 32) == 11 &&
+                !memcmp(x + 40, "vcol.hashes", 11), "S8: an extension that is not allowed");
+    }
+    const uint8_t *cm = md + r64(md + 16 + 32 + 8);
+    uint64_t cml = r64(md + 16 + 32 + 16), run = 40ull * f->nc;
+    for (uint32_t i = 0; i < f->nc; i++) {
+        uint64_t xo = v5f_r32(cm + 40ull * i + 32), xl = v5f_r32(cm + 40ull * i + 36);
+        SF_NEED(xo == (xl ? run : 0), "S9: the extras of column %u are out of place", i);
+        run += xl;
+    }
+    SF_NEED(run == cml, "S9: bytes behind the extras");
+    SF_NEED(!f->nm, "S10: models");
+    uint32_t *kid = (uint32_t *)malloc((3ull * f->nc + 1) * 4);
+    SF_NEED(kid != NULL, "out of memory");
+    *kids = kid;
+    memset(kid, 0xFF, 12ull * f->nc);
+    int keyed = 0;
+    uint64_t decoded = 0;
+    uint8_t *used = (uint8_t *)calloc(f->ns + 1, 1);                  /* row spaces of bytes, each for one column */
+    SF_NEED(used != NULL, "out of memory");
+#define SF_COL(ok, ...) do { if (!(ok)) { free(used); return sf_no(err, errlen, __VA_ARGS__); } } while (0)
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5Col *c = &f->cols[i].c;
+        SF_COL(c->stages == 1, "S12: column %u is compressed", i);
+        SF_COL(!c->quality && !c->order && !v5f_r32(cm + 40ull * i + 20), "3: column %u has an order or a loss", i);
+        SF_COL(!c->width || !c->rows || c->parts, "3: column %u: its rows are not stored", i);
+        SF_COL(c->extra_len - 4u * c->rank <= SF_TAIL, "limit: the description of column %u is too long", i);
+        uint32_t tail = c->extra_len - 4u * c->rank;
+        decoded = c->width && c->rows > UINT64_MAX / 2 / c->width ? UINT64_MAX / 2 : decoded + c->rows * c->width < decoded ? UINT64_MAX / 2 : decoded + c->rows * c->width;
+        if (c->role == 0) {
+            SF_COL(c->parent == V5_NONE && !c->space, "3: column %u is part of another one", i);
+            SF_COL(!memchr(c->name, 0, c->name_len), "S15: a zero byte in the name of column %u", i);
+            if (sf_strings(c)) SF_COL(!c->rank && !tail && !c->parts, "3: column %u: a text with something of its own", i);
+            else if (c->dtype >= 0xE1 && c->dtype <= 0xE6) {
+                uint32_t d = c->dtype, r = c->rank;
+                SF_COL(sf_num(c->elem) && !tail, "3: column %u: arrays of another kind", i);
+                SF_COL(d == 0xE1 ? r == 2 || r == 3 : d == 0xE2 ? r == 4 : d == 0xE3 ? r == 1 || r == 2 : d == 0xE4 ? r == 1 : d == 0xE5 ? r == 2 : r >= 1, "3: column %u: wrong number of dimensions", i);
+                SF_COL(c->width, "3: column %u: an axis of length 0", i);
+            } else if (c->dtype >= 0xC0004000u) SF_COL(c->elem == 0x43 && !c->rank && !tail, "3: column %u: not a plain decimal", i);
+            else {
+                SF_COL((sf_num(c->dtype) || c->dtype == 0x30 || (c->dtype >= 0x70 && c->dtype <= 0x72)) && c->elem == c->dtype && !c->rank, "3: column %u: a type that is not allowed", i);
+                if (tail) {
+                    static const char *const u[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+                    int ok = 0;
+                    for (int k = 0; k < 10 && c->dtype == 0x43; k++) { char t[40]; int n = snprintf(t, sizeof t, "{\"datetime\": \"%s\"}", u[k]); ok |= tail == (uint32_t)n && !memcmp(c->extra, t, tail); }
+                    SF_COL(ok, "3: column %u: a description that is not allowed", i);
+                }
+            }
+        } else {
+            SF_COL(c->parent != V5_NONE && c->name[0] == 0, "S15: column %u has a role, but is not hidden under another one", i);
+            const V5Col *p = &f->cols[c->parent].c;
+            int what = c->role == 1 ? SF_VALID : c->role == 2 ? SF_ENDS : c->role == 3 ? SF_BYTES : -1;
+            SF_COL(what >= 0 && p->role == 0, "3: column %u: a role that is not allowed", i);
+            SF_COL(c->elem == c->dtype && !c->rank && !tail && !c->nulls, "3: column %u: not a plain part of a column", i);
+            SF_COL(kid[3 * c->parent + what] == V5_NONE, "3: column %u: a second part of one kind", i);
+            kid[3 * c->parent + what] = i;
+            if (what == SF_VALID) { keyed = 1; SF_COL(c->dtype == 0x50 && !c->space, "3: column %u: a bad validity column", i); }
+            else {
+                SF_COL(sf_strings(p), "3: column %u: ends or bytes of a column that has none", i);
+                if (what == SF_ENDS) SF_COL(c->dtype == 0x53 && !c->space, "3: column %u: bad ends", i);
+                else { SF_COL(c->dtype == 0x50 && c->space && !used[c->space], "3: column %u: bad bytes", i); used[c->space] = 1; }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5Col *c = &f->cols[i].c;
+        if (c->role) continue;
+        uint32_t *k = kid + 3ull * i;
+        int dt = c->dtype == 0x43 && c->extra_len;
+        SF_COL(!dt || k[SF_VALID] == V5_NONE, "3: column %u: a time with a validity column", i);
+        SF_COL(dt || !c->nulls == (k[SF_VALID] == V5_NONE), "3: column %u: the number of nulls does not fit", i);
+        if (!sf_strings(c)) continue;
+        SF_COL(k[SF_ENDS] != V5_NONE && k[SF_BYTES] != V5_NONE, "3: column %u: a text without ends or bytes", i);
+        const uint8_t *s = f->spaces + 24ull * f->cols[k[SF_BYTES]].c.space;
+        SF_COL(!v5f_r32(s + 4) && v5f_r32(s + 16) == k[SF_ENDS], "3: column %u: its bytes are not those of its ends", i);
+    }
+    for (uint32_t s = 1; s < f->ns; s++) SF_COL(used[s], "3: a row space without a use");
+    free(used);
+#undef SF_COL
+    SF_NEED(!lim || !lim->max_decoded || decoded <= lim->max_decoded, "limit: %llu bytes of values", (unsigned long long)decoded);
+    SF_NEED(h[226] == keyed && zero(h + 227, 33), "S11: special values that are not allowed");
+    uint64_t chunks = 0;
+    for (uint32_t i = 0; i < f->np; i++) {
+        const v5f_Part *p = &f->parts[i];
+        uint32_t n = p->ncols;
+        SF_NEED(p->nprog == 1 && !(p->flags & 3) && !p->su, "S13: partition %u is not plain", i);
+        SF_NEED((chunks += p->nchunks) <= SF_CHUNKS, "limit: too many chunks");
+        const uint8_t *g = f->pa + v5f_r32(f->master + 32 + 80ull * i + 24);
+        uint32_t len = v5f_r16(g), at = (uint32_t)up(4 + n, 8);
+        g += 8;
+        SF_NEED(n <= 127 && len == at + 16 * n && g[0] == 2 * n && g[1] == n && g[2] == n && (g[3] == 1 || g[3] == 2 || g[3] == 4) && zero(g + 4 + n, at - 4 - n), "S14: the program of partition %u", i);
+        for (uint32_t k = 0; k < n; k++) {
+            uint8_t want[16] = {V5_LOAD, (uint8_t)k, 0, 0, 0, 0, 0, 0, V5_EMIT, 0, (uint8_t)k, 0};
+            wn(want + 12, p->cols[k], 4);
+            SF_NEED(g[4 + k] == k && !memcmp(g + at + 16 * k, want, 16), "S14: the program of partition %u", i);
+            uint64_t w = f->cols[p->cols[k]].c.width, rows = p->chunk < 32 && 1ull << p->chunk < p->rows ? 1ull << p->chunk : p->rows;
+            SF_NEED(w <= SF_CHUNK && rows <= SF_CHUNK / w, "limit: a chunk of partition %u is too large", i);
+        }
+    }
+    return 0;
+}
+
+/* bytes a .. b of chunk q within its partition's block; the tables were loaded */
+static void sf_chunk(const v5f_Part *p, uint32_t q, uint64_t *a, uint64_t *b) {
+    const uint8_t *nd = p->tables + p->table + (q >> 8) * node_size(p);
+    uint32_t j = q & 255;
+    *a = p->blobs + r64(nd) + (j ? rn(nd + 8 + (uint64_t)(j - 1) * p->ow, p->ow) : 0);
+    *b = p->blobs + r64(nd) + rn(nd + 8 + (uint64_t)j * p->ow, p->ow);
+}
+static uint64_t sf_rows(const v5f_Part *p, uint32_t q) { return q + 1 == p->nchunks ? p->rows - ((uint64_t)q << p->chunk) : 1ull << p->chunk; }
+static uint32_t sf_lw(const V5File *f, const v5f_Part *p) { (void)f; return p->prog[0][3]; }
+/* one chunk, bytes b .. b + len: the lengths are those that follow from the rows, the checksums are right */
+static int sf_chunk_ok(const V5File *f, const v5f_Part *p, uint32_t q, const uint8_t *b, uint64_t len, char *err, size_t errlen) {
+    uint32_t n = p->ncols, lw = sf_lw(f, p);
+    uint64_t rows = sf_rows(p, q), at = (4ull + lw) * n;
+    SF_NEED(len >= at, "2.1: a chunk is too short");
+    uint32_t c0 = v5_crc(0, b + 4ull * n, (uint64_t)lw * n);
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t w = rows * f->cols[p->cols[k]].c.width;
+        SF_NEED(rn(b + 4ull * n + (uint64_t)lw * k, lw) == w && w <= len - at, "2.1: a chunk does not hold its rows");
+        SF_NEED(SUMS_OFF || v5_crc(c0, b + at, w) == v5f_r32(b + 4ull * k), "chunk CRC mismatch");
+        at += w;
+    }
+    SF_NEED(at == len, "2.1: a chunk does not hold its rows");
+    return 0;
+}
+/* smallest and largest value of m elements as 8 byte bounds. 0: only NaN */
+static int sf_range(uint32_t e, const uint8_t *p, uint64_t m, uint8_t lo[8], uint8_t hi[8]) {
+#define SF_INT(T, W) do { T l, h; memcpy(&l, p, sizeof l); h = l; for (uint64_t i = 1; i < m; i++) { T v; memcpy(&v, p + i * sizeof v, sizeof v); if (v < l) l = v; if (v > h) h = v; } W a = l, b = h; memcpy(lo, &a, 8); memcpy(hi, &b, 8); return 1; } while (0)
+#define SF_FLT(T) do { double l = 0, h = 0; int any = 0; for (uint64_t i = 0; i < m; i++) { T v; memcpy(&v, p + i * sizeof v, sizeof v); if (v != v) continue; if (!any) { l = h = v; any = 1; } else { if (v < l) l = v; if (v > h) h = v; } } memcpy(lo, &l, 8); memcpy(hi, &h, 8); return any; } while (0)
+    switch (e) {
+    case 0x40: SF_INT(int8_t, int64_t); case 0x41: SF_INT(int16_t, int64_t); case 0x42: SF_INT(int32_t, int64_t); case 0x43: SF_INT(int64_t, int64_t);
+    case 0x62: SF_FLT(float); case 0x63: SF_FLT(double);
+    case 0x51: case 0x71: SF_INT(uint16_t, uint64_t); case 0x52: case 0x72: SF_INT(uint32_t, uint64_t); case 0x53: SF_INT(uint64_t, uint64_t);
+    default: SF_INT(uint8_t, uint64_t);
+    }
+#undef SF_INT
+#undef SF_FLT
+}
+static int sf_le(uint32_t e, const uint8_t *a, const uint8_t *b) {                  /* a bound that is NaN holds nothing */
+    double x, y;
+    if (e >> 4 != 6) return !above(e, a, b);
+    memcpy(&x, a, 8); memcpy(&y, b, 8);
+    return x <= y;
+}
+/* the level table of a partition: every value lies between the bounds of its chunk, and these inside those above */
+static int sf_levels(const V5File *f, const v5f_Part *p, const uint8_t *block, char *err, size_t errlen) {
+    const uint8_t *t = p->tables;
+    uint32_t n = p->ncols, lw = sf_lw(f, p);
+    SF_NEED(t[0] == n && zero(t + 1, 7) && zero(t + 8 + 4ull * n, up(4ull * n, 8) - 4ull * n), "bad level table");
+    uint64_t at = 8 + up(4ull * n, 8), leaf = 0;
+    for (uint32_t k = 0; k < n; k++) { const V5Col *c = &f->cols[p->cols[k]].c; SF_NEED(v5f_r32(t + 8 + 4 * k) == p->cols[k] && c->elem != 0x61 && !c->rank, "bad level table"); }
+    uint64_t prev = 0;
+    for (unsigned l = p->levels - 1u; l; l--) {
+        uint64_t m = nodes_at(p->nchunks, l);
+        for (uint32_t k = 0; prev && k < n; k++) {
+            uint32_t e = f->cols[p->cols[k]].c.elem;
+            const uint8_t *here = t + at + 16 * m * k, *top = t + prev + 16 * nodes_at(p->nchunks, l + 1) * k;
+            for (uint64_t i = 0; i < m; i++) SF_NEED(sf_le(e, top + 16 * (i >> 8), here + 16 * i) && sf_le(e, here + 16 * i + 8, top + 16 * (i >> 8) + 8), "a level table does not hold what is below it");
+        }
+        prev = leaf = at; at += 16 * m * n;
+    }
+    for (uint32_t q = 0; q < p->nchunks; q++) {
+        uint64_t a, b, rows = sf_rows(p, q);
+        sf_chunk(p, q, &a, &b);
+        a += (4ull + lw) * n;
+        for (uint32_t k = 0; k < n; k++) {
+            const V5Col *c = &f->cols[p->cols[k]].c; uint8_t lo[8], hi[8];
+            const uint8_t *z = t + leaf + 16ull * p->nchunks * k + 16ull * q;
+            if (sf_range(c->elem, block + a, rows, lo, hi)) SF_NEED(sf_le(c->elem, z, lo) && sf_le(c->elem, hi, z + 8), "a value is outside of its level table");
+            a += rows * c->width;
+        }
+    }
+    return 0;
+}
+
+/* rows of a column from row on, up to the end of the chunk: where they lie in the checked copy */
+typedef struct { const V5File *f; const v5f_Col *c; uint32_t col, k; } SfCur;
+static const uint8_t *sf_at(SfCur *u, uint64_t row, uint64_t *n) {
+    while (row >= u->f->parts[u->c->plist[u->k]].first + u->f->parts[u->c->plist[u->k]].rows) u->k++;
+    const v5f_Part *p = &u->f->parts[u->c->plist[u->k]];
+    uint64_t x = row - p->first, a, b;
+    uint32_t q = (uint32_t)(x >> p->chunk);
+    sf_chunk(p, q, &a, &b);
+    a += (4ull + sf_lw(u->f, p)) * p->ncols;
+    uint64_t rows = sf_rows(p, q), in = x - ((uint64_t)q << p->chunk);
+    for (uint32_t t = 0; p->cols[t] != u->col; t++) a += rows * u->f->cols[p->cols[t]].c.width;
+    *n = rows - in;
+    return u->f->mem + p->off + a + in * u->c->c.width;
+}
+static SfCur sf_cur(const V5File *f, uint32_t col) { SfCur u = {f, &f->cols[col], col, 0}; return u; }
+static int sf_finite(uint32_t e, const uint8_t *p, uint64_t n) {
+    if (e == 0x61) for (uint64_t i = 0; i < n; i++) { if ((p[2 * i + 1] & 0x7C) == 0x7C) return 0; }
+    else if (e == 0x62) for (uint64_t i = 0; i < n; i++) { if ((v5f_r32(p + 4 * i) & 0x7F800000u) == 0x7F800000u) return 0; }
+    else if (e == 0x63) for (uint64_t i = 0; i < n; i++) if ((r64(p + 8 * i) & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return 0;
+    return 1;
+}
+/* a text cut into pieces at any byte: keep holds the start of a character that goes on in the next piece */
+typedef struct { uint8_t keep[4]; unsigned n; } SfUtf;
+static int sf_utf8(SfUtf *u, const uint8_t *p, uint64_t n) {
+    while (u->n && n) {
+        unsigned want = u->keep[0] >= 0xF0 ? 4 : u->keep[0] >= 0xE0 ? 3 : 2;
+        u->keep[u->n++] = *p++; n--;
+        if (u->n == want) { if (!wj_utf8(u->keep, want)) return 0; u->n = 0; }
+    }
+    unsigned back = 0;
+    for (unsigned k = 1; k <= 3 && k <= n; k++) {
+        uint8_t c = p[n - k];
+        if ((c & 0xC0) == 0x80) continue;
+        if (c >= 0xC0 && k < (c >= 0xF0 ? 4u : c >= 0xE0 ? 3u : 2u)) back = k;
+        break;
+    }
+    if (!wj_utf8(p, n - back)) return 0;
+    if (back) { memcpy(u->keep, p + n - back, back); u->n = back; }
+    return 1;
+}
+/* what S 3 asks of the values of one column */
+static int sf_values(const V5File *f, uint32_t i, const uint32_t *kid, int no_nan, char *err, size_t errlen) {
+    const V5Col *c = &f->cols[i].c;
+    uint64_t rows = c->rows, nulls = 0, n, m;
+    int text = sf_strings(c), nm = (int)(c->name_len > 100 ? 100 : c->name_len);
+#define SF_VAL(ok, msg) SF_NEED(ok, "column '%.*s': %s", nm, c->name, msg)
+    int has = kid[SF_VALID] != V5_NONE;
+    SfCur cv = sf_cur(f, has ? kid[SF_VALID] : i), cx = sf_cur(f, text ? kid[SF_ENDS] : i);
+    uint64_t prev = 0, w = f->cols[cx.col].c.width;
+    int dt = c->dtype == 0x43 && c->extra_len;
+    for (uint64_t r = 0; r < rows; r += n) {
+        const uint8_t *x = sf_at(&cx, r, &n), *v = NULL;
+        if (has) { v = sf_at(&cv, r, &m); if (m < n) n = m; }
+        for (uint64_t k = 0; v && k < n; k++) {
+            SF_VAL(v[k] <= 1, "a validity byte is not 0 or 1");
+            if (v[k]) continue;
+            nulls++;
+            if (!text) SF_VAL(zero(x + k * w, w), "a value under a null");
+        }
+        if (text) for (uint64_t k = 0; k < n; k++) {
+            uint64_t e = r64(x + 8 * k);
+            SF_VAL(e >= prev, "ends that fall");
+            SF_VAL(!v || v[k] || e == prev, "a value under a null");
+            SF_VAL(e - prev <= SF_CHUNK, "a row is larger than 16 MiB");
+            prev = e;
+        }
+        else if (c->dtype == 0x30) { uint8_t any = 0; for (uint64_t k = 0; k < n; k++) any |= x[k]; SF_VAL(any <= 1, "a bool that is not 0 or 1"); }
+        else if (c->dtype == 0x70) { uint8_t any = 0; for (uint64_t k = 0; k < n; k++) any |= x[k]; SF_VAL(any < 0x80, "not a character"); }
+        else if (c->dtype == 0x71 || c->dtype == 0x72) for (uint64_t k = 0; k < n; k++) { uint64_t q = rn(x + k * w, (unsigned)w); SF_VAL(q <= 0x10FFFF && (q < 0xD800 || q > 0xDFFF), "not a character"); }
+        else if (dt) for (uint64_t k = 0; k < n; k++) nulls += r64(x + 8 * k) == 1ull << 63;
+        if (no_nan && c->elem >= 0x61 && c->elem <= 0x63) SF_VAL(sf_finite(c->elem, x, n * (w / elem_size(c->elem))), "NaN or an infinity");
+    }
+    SF_VAL(nulls == c->nulls, "another number of nulls than its description says");
+    if (!text) return 0;
+    uint32_t b = kid[SF_BYTES];
+    uint64_t total = f->cols[b].c.rows, r = 0, left = 0;
+    SF_VAL(prev == total, "the last end is not the number of bytes");
+    if (c->dtype != 0x90 || !total) return 0;
+    SfCur cb = sf_cur(f, b), ce = sf_cur(f, kid[SF_ENDS]);
+    SfUtf u = {{0}, 0};
+    const uint8_t *e = NULL;
+    for (uint64_t at = 0; at < total; at += n) {                       /* the text is UTF-8 as a whole, and no row starts inside a character */
+        const uint8_t *p = sf_at(&cb, at, &n);
+        SF_VAL(sf_utf8(&u, p, n), "text that is not UTF-8");
+        for (;;) {
+            if (!left) { if (r == rows) break; e = sf_at(&ce, r, &left); }
+            uint64_t z = r64(e);
+            if (z >= at + n) break;
+            SF_VAL((p[z - at] & 0xC0) != 0x80, "text that is not UTF-8");
+            e += 8; left--; r++;
+        }
+    }
+    SF_VAL(!u.n, "text that is not UTF-8");
+#undef SF_VAL
+    return 0;
+}
+
+typedef struct { V5File *f; const uint32_t *kids; int no_nan; pthread_mutex_t lock; uint64_t first; int bad; char err[256]; } SfJob;
+static void sf_job(uint64_t k, void *ctx) {                             /* 0: the digest of all data; then the partitions; then the columns */
+    SfJob *j = (SfJob *)ctx;
+    V5File *f = j->f;
+    char e[256] = "";
+    int rc = 0;
+    uint8_t dg[32];
+    if (!k) {
+        if (!SUMS_OFF) { v9_sha256(f->mem + f->dstart, f->len - 72 - f->dstart, dg); if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) rc = sf_no(e, sizeof e, "data digest mismatch"); }
+    } else if (k <= f->np) {
+        const v5f_Part *p = &f->parts[k - 1];
+        const uint8_t *b = f->mem + p->off;
+        uint64_t x = p->blobs, y = 0, te = p->table + (uint64_t)(p->nchunks / 256) * node_size(p) + (p->nchunks % 256 ? 8 + (uint64_t)(p->nchunks % 256) * p->ow : 0);
+        if (!SUMS_OFF) { v9_sha256(b, p->len, dg); if (memcmp(dg, f->master + 32 + 80 * (k - 1) + 48, 32)) rc = sf_no(e, sizeof e, "partition digest mismatch"); }
+        for (uint32_t q = 0; q < p->nchunks && !rc; q++) { sf_chunk(p, q, &x, &y); rc = sf_chunk_ok(f, p, q, b + x, y - x, e, sizeof e); }
+        if (!rc && (!zero(b + te, p->blobs - te) || !zero(b + y, p->len - y))) rc = sf_no(e, sizeof e, "S16: padding that is not zero");
+        if (!rc && p->flags & 4) rc = sf_levels(f, p, b, e, sizeof e);
+    }
+    if (rc) { pthread_mutex_lock(&j->lock); if (!j->bad || k < j->first) { j->bad = 1; j->first = k; memcpy(j->err, e, sizeof e); } pthread_mutex_unlock(&j->lock); }
+}
+static void sf_col_job(uint64_t k, void *ctx) {
+    SfJob *j = (SfJob *)ctx;
+    char e[256] = "";
+    if (j->f->cols[k].c.role || !sf_values(j->f, (uint32_t)k, j->kids + 3 * k, j->no_nan, e, sizeof e)) return;
+    pthread_mutex_lock(&j->lock); if (!j->bad || k < j->first) { j->bad = 1; j->first = k; memcpy(j->err, e, sizeof e); } pthread_mutex_unlock(&j->lock);
+}
+/* all bytes and values of a file in memory whose structure is right */
+static int sf_all(V5File *f, const uint32_t *kids, int no_nan, char *err, size_t errlen) {
+    long cpus = v9_ncpus();
+    int threads = f->len < 1u << 20 || cpus < 2 ? 1 : cpus > 8 ? 8 : (int)cpus;
+    SfJob j = {.f = f, .kids = kids, .no_nan = no_nan};
+    for (uint32_t i = 0; i < f->np; i++) if (load_tables(f, &f->parts[i], err, errlen)) return -1;
+    pthread_mutex_init(&j.lock, NULL);
+    w5_map(threads, f->np + 1ull, sf_job, &j);
+    if (!j.bad) w5_map(threads, f->nc, sf_col_job, &j);
+    pthread_mutex_destroy(&j.lock);
+    if (j.bad && err && errlen) snprintf(err, errlen, "%s", j.err);
+    return j.bad ? -1 : 0;
+}
+
+/* a file whole into memory of our own */
+static uint8_t *sf_load(const char *path, uint64_t most, uint64_t *len, char *err, size_t errlen) {
+    int flags = O_RDONLY | O_CLOEXEC | O_BINARY;
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;                                                 /* a pipe of that name does not hold us up */
+#endif
+    int fd = v9_open(path, flags);
+    V9Stat st;
+    if (fd < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
+    uint8_t *b = NULL;
+    if (v9_fstat(fd, &st) || !V9_ISREG(st.st_mode) || st.st_size < 0) box_fail(err, errlen, "%s: not a regular file", path);
+    else if ((uint64_t)st.st_size > most) box_fail(err, errlen, "limit: %s has %llu bytes, allowed are %llu", path, (unsigned long long)st.st_size, (unsigned long long)most);
+    else if (!(b = (uint8_t *)malloc(st.st_size ? (size_t)st.st_size : 1))) box_fail(err, errlen, "out of memory");
+    else if (fec_read_all(fd, b, (uint64_t)st.st_size, 0)) { box_fail(err, errlen, "%s: cannot be read, or became shorter", path); free(b); b = NULL; }
+    v9_close_fd(fd);
+    if (b) *len = (uint64_t)st.st_size;
+    return b;
+}
+static int sf_schema(W5Many *s, const VuSchema *want, char *err, size_t errlen) {
+    VuSchema got;
+    if (vu_schema_of(s, &got, err, errlen)) return -1;
+    int rc = 0;
+    if (got.n != want->n) rc = box_fail(err, errlen, "schema: the file has %u columns, expected %u", got.n, want->n);
+    for (uint32_t k = 0; k < want->n && !rc; k++) {
+        const VuField *w = &want->f[k];
+        int64_t at = vu_schema_find(&got, w->name, w->name_len);
+        if (at < 0) { rc = box_fail(err, errlen, "schema: there is no column '%.*s'", (int)w->name_len, w->name); break; }
+        const VuField *g = &got.f[at];
+        int dt = !strcmp(w->type, "datetime");
+        if (strcmp(g->type, w->type) || (dt && g->unit != w->unit) || (!strcmp(w->type, "decimal") && g->places != w->places)) rc = box_fail(err, errlen, "schema: column '%.*s' is %s, expected %s", (int)w->name_len, w->name, g->type, w->type);
+        else if (!w->nullable && g->nullable && !dt) rc = box_fail(err, errlen, "schema: column '%.*s' has nulls", (int)w->name_len, w->name);
+    }
+    vu_schema_free(&got);
+    return rc;
+}
+/* one image that is ours as a table. It has no path: nothing is ever read from the disk again */
+static W5Many *sf_table(W5R *r, int profile) {
+    W5Many *s = (W5Many *)box_xcalloc(sizeof *s);
+    s->profile = profile; s->rfd = -1;
+    s->ngroups = 1;
+    s->gf = (W5R ***)box_xcalloc(sizeof *s->gf); s->gfirst = (uint64_t **)box_xcalloc(sizeof *s->gfirst); s->gn = (uint32_t *)box_xcalloc(sizeof *s->gn);
+    s->gf[0] = (W5R **)box_xcalloc(sizeof *s->gf[0]); s->gfirst[0] = (uint64_t *)box_xcalloc(16);
+    s->gf[0][0] = r; s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
+    s->rows = s->prows = w5r_rows(r);
+    w5set_build_colmap(s);
+    return s;
+}
+W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
+    static const W5SafeOpt none;
+    if (!o) o = &none;
+    if (err && errlen) err[0] = 0;
+    int profile = o->any_profile ? 2 : 0;
+    if (len >= 72 && !memcmp(b + len - 8, "TRLCVCLV", 8)) { sf_no(err, errlen, "S1: a table with changes or a database; compact it or write it again"); free(b); return NULL; }
+    if (len >= 72 && !memcmp(b + len - 8, "CEFVCEFV", 8)) {
+        if (!o->any_profile) { sf_no(err, errlen, "S1: it has an error correction block"); free(b); return NULL; }
+        len = w5_fec_logical_end_buf(b, len);
+    }
+    V5File *f = (V5File *)calloc(1, sizeof *f);
+    if (!f) { free(b); box_fail(err, errlen, "out of memory"); return NULL; }
+    f->owned = b; f->mem = b; f->len = len; f->fd = -1;
+    if (!(f = open_common(f, profile | V5_KNOWS, err, errlen))) return NULL;
+    uint32_t *kids = NULL;
+    if (!o->any_profile) {
+        int bad = sf_rules(f, &o->limits, &kids, err, errlen) || sf_all(f, kids, o->no_nan, err, errlen);
+        free(kids);
+        if (bad) { v5_close(f); return NULL; }
+    }
+    W5R *r = opened(f, err, errlen);
+    if (!r) return NULL;
+    if (o->any_profile && ((o->limits.max_columns && w5r_ncols(r) > o->limits.max_columns) || (o->limits.max_rows && w5r_rows(r) > o->limits.max_rows))) { box_fail(err, errlen, "limit: too many rows or columns"); w5r_close(r); return NULL; }
+    if (o->any_profile && w5r_verify(r, err, errlen)) { w5r_close(r); return NULL; }
+    W5Many *s = sf_table(r, profile);
+    if (o->schema && sf_schema(s, o->schema, err, errlen)) { w5set_close(s); return NULL; }
+    return s;
+}
+W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen) {
+    static const W5SafeOpt none;
+    if (!o) o = &none;
+    if (fp) fp[0] = 0;
+    uint64_t len = 0;
+    uint8_t *b = sf_load(path, o->limits.max_file_bytes ? o->limits.max_file_bytes : SF_FILE, &len, err, errlen);
+    return b ? w5set_open_safe_buf(b, len, o, err, errlen) : NULL;
+}
+
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
 #include "db/db.c"
 /* ---- what the packages for Go and Rust call (porting/). Python has a module of its own, porting/python/pyport.c */

@@ -1573,6 +1573,164 @@ int v5c_verify(V5cFile *f, char *err, size_t errlen) {
     return 0;
 }
 
+/* ---------------------------------------------------------------- the safe class: SPEC-SAFE 2 and 3 */
+
+/* all rows of a column in one piece */
+static const uint8_t *safe_all(V5cCtx *c, V5cFile *f, uint32_t col) {
+    const V5cCol *q = &f->cols[col].c;
+    uint64_t zero = 0, rows = q->rows, n = mul_sat(rows, q->width);
+    NEED(c, n < 1ull << 40, "safe: limit");
+    uint8_t *b = (uint8_t *)v5c_alloc(c, n ? n : 1);
+    if (rows) read_rows(c, f, col, &zero, &rows, 1, b, n);
+    return b;
+}
+static int safe_utf8(const uint8_t *p, uint64_t n) {
+    for (uint64_t i = 0; i < n;) {
+        unsigned b = p[i], more = b < 0x80 ? 0 : b >= 0xC2 && b < 0xE0 ? 1 : b >= 0xE0 && b < 0xF0 ? 2 : b >= 0xF0 && b < 0xF5 ? 3 : 9;
+        if (more == 9 || more > n - 1 - i) return 0;
+        uint32_t v = more ? b & (0x3Fu >> more) : b;
+        for (unsigned k = 1; k <= more; k++) { if (p[i + k] >> 6 != 2) return 0; v = v << 6 | (p[i + k] & 63); }
+        if ((more == 2 && (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF))) || (more == 3 && (v < 0x10000 || v > 0x10FFFF))) return 0;
+        i += 1 + more;
+    }
+    return 1;
+}
+static int safe_array(uint32_t dtype, unsigned rank) {
+    static const unsigned char most[] = {3, 4, 2, 1, 2, 8}, least[] = {2, 4, 1, 1, 2, 1};
+    return dtype >= 0xE1 && dtype <= 0xE6 && rank >= least[dtype - 0xE1] && rank <= most[dtype - 0xE1];
+}
+int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
+    CALL(f, err, errlen);
+    V5cBuf h = at(&c, f, 0, 344);
+    NEED(&c, v5c_zero(h.p + 88, 8) && v5c_zero(h.p + 128, 8) && v5c_zero(h.p + 168, 8), "safe S3");
+    NEED(&c, f->nc <= 65536 && f->np <= 65536, "safe: limit");
+    NEED(&c, !f->content && !f->have[4] && !f->have[5], "safe S7");
+    if (f->have[6]) {
+        const uint8_t *x = f->part[6].p;
+        NEED(&c, v5c_le(x + 4, 4) == 1 && v5c_le(x + 16, 4) == NONE && v5c_le(x + 20, 4) == 2 && v5c_le(x + 28, 4) == 11 && !memcmp(x + 40, "vcol.hashes", 11), "safe S8");
+    }
+    uint64_t next = 40ull * f->nc;
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const uint8_t *x = f->part[2].p + 40ull * i;
+        uint64_t n = v5c_le(x + 36, 4);
+        NEED(&c, v5c_le(x + 32, 4) == (n ? next : 0), "safe S9");
+        next += n;
+    }
+    NEED(&c, next == f->part[2].n, "safe S9");
+    NEED(&c, !f->nm, "safe S10");
+    uint32_t *part = (uint32_t *)v5c_alloc(&c, 16ull * f->nc);      /* per column and role 1, 2, 3: the child */
+    uint8_t *space = (uint8_t *)v5c_zalloc(&c, f->ns);
+    memset(part, 0xFF, 16ull * f->nc);
+    int valid = 0;
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5cCol *q = &f->cols[i].c, *p = q->parent == NONE ? NULL : &f->cols[q->parent].c;
+        uint64_t tail = q->extra_len - 4ull * q->rank;
+        int bytes = q->dtype == 0x90 || (q->dtype >= 0xE1 && q->dtype <= 0xE3);
+        NEED(&c, q->stages == 1, "safe S12");
+        NEED(&c, !q->quality && !q->order && v5c_zero(f->part[2].p + 40ull * i + 20, 4) && tail <= 4096, "safe 3: column");
+        NEED(&c, !q->rows || !q->width || q->parts, "safe 3: rows that are not stored");
+        if (!q->role) {
+            NEED(&c, !p && !q->space, "safe 3: parent");
+            for (uint32_t k = 0; k < q->name_len; k++) NEED(&c, q->name[k], "safe S15");
+            NEED(&c, safe_utf8(q->name, q->name_len), "safe S15");
+            if (bytes && !q->elem) { NEED(&c, !q->rank && !tail && !q->parts, "safe 3: text"); continue; }
+            unsigned kind = q->elem >> 4;
+            int number = kind == 4 || kind == 5 || kind == 6;
+            if (q->dtype >= 0xE1 && q->dtype <= 0xEC) NEED(&c, safe_array(q->dtype, q->rank) && number && !tail && q->width, "safe 3: array");
+            else if (q->dtype > 0xFF) NEED(&c, q->elem == 0x43 && !q->rank && !tail, "safe 3: decimal");
+            else {
+                NEED(&c, q->elem == q->dtype && !q->rank, "safe 3: type");
+                if (tail) {
+                    int ok = q->dtype == 0x43 && tail >= 17 && tail <= 18 && !memcmp(q->extra, "{\"datetime\": \"", 14) && !memcmp(q->extra + tail - 2, "\"}", 2);
+                    const char *u = (const char *)q->extra + 14;
+                    if (ok && tail == 17) ok = memchr("YMWDhms", u[0], 7) != NULL;
+                    else if (ok) ok = u[1] == 's' && (u[0] == 'm' || u[0] == 'u' || u[0] == 'n');
+                    NEED(&c, ok, "safe 3: description");
+                }
+            }
+        } else {
+            NEED(&c, p && !q->name[0] && q->role <= 3 && !p->role && part[4ull * q->parent + q->role] == NONE, "safe 3: role");
+            NEED(&c, q->elem == q->dtype && q->dtype == (q->role == 2 ? 0x53 : 0x50) && !q->rank && !tail && !q->nulls, "safe 3: part");
+            part[4ull * q->parent + q->role] = i;
+            if (q->role == 1) valid = 1;
+            else NEED(&c, (p->dtype == 0x90 || (p->dtype >= 0xE1 && p->dtype <= 0xE3)) && !p->elem, "safe 3: part");
+            if (q->role == 3) { NEED(&c, q->space && !space[q->space], "safe 3: space"); space[q->space] = 1; }
+            else NEED(&c, !q->space, "safe 3: space");
+        }
+    }
+    for (uint32_t s = 1; s < f->ns; s++) NEED(&c, space[s], "safe 3: space");
+    for (uint32_t i = 0; i < f->nc; i++) for (uint32_t j = 0; j < i && !f->cols[i].c.role; j++)
+        NEED(&c, f->cols[j].c.role || f->cols[j].c.name_len != f->cols[i].c.name_len || memcmp(f->cols[j].c.name, f->cols[i].c.name, f->cols[i].c.name_len), "safe S15");
+    NEED(&c, h.p[226] == valid && v5c_zero(h.p + 227, 33), "safe S11");
+    uint64_t chunks = 0;
+    for (uint32_t i = 0; i < f->np; i++) {
+        const Part *p = &f->parts[i];
+        NEED(&c, p->nprog == 1 && !p->grain && (p->flags & 3) == 0 && !p->su, "safe S13");
+        const Prog *g = &p->progs[0];
+        NEED(&c, (chunks += p->chunks) <= 1u << 24, "safe: limit");
+        NEED(&c, p->ncols < 128 && g->n == 2 * p->ncols && g->ns == p->ncols && g->ng == p->ncols && (g->lw == 1 || g->lw == 2 || g->lw == 4), "safe S14");
+        for (uint32_t k = 0; k < p->ncols; k++) {
+            const Ins *l = &g->ins[2 * k], *e = l + 1;
+            NEED(&c, g->groups[k] == k && !l->op && l->out == k && !l->a && !l->x && !l->arg && e->op == 0xFF && !e->out && e->a == k && !e->x && e->arg == p->cols[k], "safe S14");
+            uint64_t row = f->cols[p->cols[k]].c.width, most = p->chunk < 32 && 1ull << p->chunk < p->rows ? 1ull << p->chunk : p->rows;
+            NEED(&c, mul_sat(row, most) <= 16 * V5C_MB, "safe: limit");
+        }
+        uint64_t row = 4 + g->lw, one = 0;                             /* a chunk is its checksums, its lengths and its rows, and nothing more */
+        for (uint32_t k = 0; k < p->ncols; k++) one += f->cols[p->cols[k]].c.width;
+        tables(&c, f, i);
+        for (uint32_t k = 0; p->flags & 4 && k < p->ncols; k++) NEED(&c, f->cols[p->cols[k]].c.elem != 0x61 && !f->cols[p->cols[k]].c.rank, "safe 3: level table");
+        if (p->flags & 4 && p->ncols % 2) NEED(&c, v5c_zero(p->t + 8 + 4ull * p->ncols, 4), "safe S16");
+        for (uint32_t q = 0; q < p->chunks; q++) {
+            uint64_t rows = q + 1 < p->chunks ? 1ull << p->chunk : p->rows - ((uint64_t)q << p->chunk);
+            NEED(&c, p->start[q + 1] - p->start[q] == row * p->ncols + rows * one, "safe 2.1");
+        }
+    }
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5cCol *q = &f->cols[i].c;
+        if (q->role) continue;
+        const uint32_t *kid = part + 4ull * i;
+        size_t here = v5c_mark(&c);
+        int text = kid[2] != NONE || kid[3] != NONE || !q->elem, when = q->dtype == 0x43 && q->extra_len;
+        const uint8_t *v = kid[1] == NONE ? NULL : safe_all(&c, f, kid[1]);
+        uint64_t nulls = 0;
+        NEED(&c, !(when && v) && (when || !v == !q->nulls), "safe 3: nulls");
+        for (uint64_t r = 0; v && r < q->rows; r++) { NEED(&c, v[r] < 2, "safe 3: validity"); nulls += !v[r]; }
+        if (text) {
+            NEED(&c, kid[2] != NONE && kid[3] != NONE, "safe 3: text");
+            const V5cCol *u = &f->cols[kid[3]].c;
+            NEED(&c, f->spaces[u->space][0] == 0 && f->spaces[u->space][2] == kid[2], "safe 3: ends");
+            const uint8_t *e = safe_all(&c, f, kid[2]), *b = safe_all(&c, f, kid[3]);
+            uint64_t was = 0;
+            for (uint64_t r = 0; r < q->rows; r++) {
+                uint64_t z = v5c_le(e + 8 * r, 8);
+                NEED(&c, z >= was && z <= u->rows && z - was <= 16 * V5C_MB && (!v || v[r] || z == was), "safe 3: ends");
+                NEED(&c, q->dtype != 0x90 || safe_utf8(b + was, z - was), "safe 3: UTF-8");
+                was = z;
+            }
+            NEED(&c, was == u->rows, "safe 3: ends");
+        } else {
+            const uint8_t *x = safe_all(&c, f, i);
+            unsigned w = (unsigned)WIDTH(q->elem);
+            uint64_t per = q->width / w;
+            for (uint64_t r = 0; r < q->rows; r++, x += q->width) {
+                if (v && !v[r]) NEED(&c, v5c_zero(x, q->width), "safe 3: a value under a null");
+                uint64_t one = v5c_le(x, w);
+                if (q->dtype == 0x30) NEED(&c, one < 2, "safe 3: bool");
+                if (q->dtype >> 4 == 7) NEED(&c, one <= (w == 1 ? 0x7Fu : 0x10FFFFu) && (one < 0xD800 || one > 0xDFFF), "safe 3: char");
+                if (when) nulls += one == 1ull << 63;
+                for (uint64_t k = 0; no_nan && q->elem >> 4 == 6 && k < per; k++) {
+                    uint64_t bits = v5c_le(x + k * w, w), top = w == 2 ? 0x7C00 : w == 4 ? 0x7F800000 : 0x7FF0000000000000ull;
+                    NEED(&c, (bits & top) != top, "safe 3: NaN or infinity");
+                }
+            }
+        }
+        NEED(&c, nulls == q->nulls, "safe 3: nulls");
+        v5c_release(&f->tmp, here);
+    }
+    v5c_release(&f->tmp, 0);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- a database file: SPEC 20, read without db.c */
 
 typedef struct { int fd; uint64_t end; const char *path; char *err; size_t errlen; } V5cDb;

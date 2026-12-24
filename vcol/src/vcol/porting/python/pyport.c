@@ -177,6 +177,7 @@ static int parse_write_opts(PyObject *opts_dict, PyWriteOpts *wo) {
         }
         wo->w.fec_pct = (uint8_t)fp;
     }
+    if ((v = PyDict_GetItemString(opts_dict, "safe"))) wo->w.safe = PyObject_IsTrue(v);
     wo->w.version_made = &wo->made;
     if ((v = PyDict_GetItemString(opts_dict, "versioned"))) wo->w.versioned = PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "max_changes"))) wo->w.max_changes = (uint32_t)PyLong_AsUnsignedLong(v);
@@ -2940,6 +2941,59 @@ static PyObject *py_open(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     return PyObject_Call((PyObject *)&PyVcolTableType, args, kw);
 }
 
+/* open_safe(path, keys, schema (JSON), parts, no_nan, any_profile, limits) -> Table, with the fingerprint of the key that signed the file */
+static PyObject *py_open_safe(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "keys", "schema", "sig_path", "parts", "no_nan", "any_profile", "limits", NULL};
+    const char *path = NULL, *schema = NULL, *sig = NULL;
+    PyObject *keys = Py_None, *lim = Py_None, *seq = NULL;
+    Py_ssize_t sl = 0;
+    W5SafeOpt o = {0};
+    VuSchema sc = {0};
+    char err[512] = "", fp[65] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Oz#zpppO", kwlist, &path, &keys, &schema, &sl, &sig, &o.parts, &o.no_nan, &o.any_profile, &lim)) return NULL;
+    if (lim != Py_None) {
+        static const char *const names[] = {"max_file_bytes", "max_rows", "max_columns", "max_decoded"};
+        uint64_t v64[4] = {0};
+        PyObject *k, *v; Py_ssize_t pos = 0;
+        if (!PyDict_Check(lim)) { PyErr_SetString(PyExc_TypeError, "limits is a dict"); return NULL; }
+        while (PyDict_Next(lim, &pos, &k, &v)) {
+            int j = 0;
+            while (j < 4 && !(PyUnicode_Check(k) && !PyUnicode_CompareWithASCIIString(k, names[j]))) j++;
+            if (j == 4) { PyErr_Format(PyExc_ValueError, "unknown limit %R", k); return NULL; }
+            v64[j] = PyLong_AsUnsignedLongLong(v);
+            if (PyErr_Occurred()) return NULL;
+        }
+        o.limits = (VuLimits){.max_file_bytes = v64[0], .max_rows = v64[1], .max_decoded = v64[3], .max_columns = v64[2] > UINT32_MAX ? UINT32_MAX : (uint32_t)v64[2]};
+    }
+    const char **kp = NULL;
+    PyVcolTable *t = NULL;
+    if (keys != Py_None) {
+        if (PyUnicode_Check(keys)) { PyErr_SetString(PyExc_TypeError, "keys is a list of key files or fingerprints"); return NULL; }
+        if (!(seq = PySequence_Fast(keys, "keys is a list of key files or fingerprints"))) return NULL;
+        o.nkeys = (uint32_t)PySequence_Fast_GET_SIZE(seq);
+        if (!o.nkeys) { Py_DECREF(seq); PyErr_SetString(PyExc_ValueError, "keys is empty: no signature could be trusted"); return NULL; }
+        kp = (const char **)PyMem_Malloc(o.nkeys * sizeof *kp);
+        if (!kp) { Py_DECREF(seq); return PyErr_NoMemory(); }
+        for (uint32_t k = 0; k < o.nkeys; k++) if (!(kp[k] = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(seq, k)))) goto out;
+        o.keys = kp;
+    }
+    if (schema) {
+        if (vu_schema_parse((const uint8_t *)schema, (uint64_t)sl, &sc, err, sizeof err)) { set_vcol_err(err); goto out; }
+        o.schema = &sc;
+    }
+    o.sig_path = sig;
+    W5Many *s;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open_safe(path, &o, fp, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!s) { set_vcol_err(err); goto out; }
+    if (!(t = (PyVcolTable *)PyVcolTableType.tp_alloc(&PyVcolTableType, 0))) w5set_close(s);
+    else t->set = s;
+out:
+    vu_schema_free(&sc); PyMem_Free(kp); Py_XDECREF(seq);
+    return t ? Py_BuildValue("Ns", t, fp) : NULL;
+}
+
 static PyObject *py_write(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
     static char *kwlist[] = {"path", "columns", "options", NULL};
     const char *path = NULL;
@@ -5449,6 +5503,7 @@ static PyMethodDef module_methods[] = {
     {"db_export", (PyCFunction)py_db_export, METH_VARARGS | METH_KEYWORDS, "db_export(src, dump, kind, ...) -> report."},
     {"arrow_stream", (PyCFunction)py_arrow_stream, METH_VARARGS | METH_KEYWORDS, "Batches of rows as an Arrow stream capsule."},
     {"open", (PyCFunction)py_open, METH_VARARGS | METH_KEYWORDS, "Open a .vcol file or container."},
+    {"open_safe", (PyCFunction)py_open_safe, METH_VARARGS | METH_KEYWORDS, "Open a file from anyone, checked whole before its first value -> (Table, fingerprint or '')."},
     {"write", (PyCFunction)py_write, METH_VARARGS | METH_KEYWORDS, "Write columns dict to a .vcol file."},
     {"append", (PyCFunction)py_append, METH_VARARGS | METH_KEYWORDS, "Append rows to a .vcol file/container."},
     {"append_columns", (PyCFunction)py_append_columns, METH_VARARGS | METH_KEYWORDS, "Append new columns as a new column group without rewriting existing bytes."},

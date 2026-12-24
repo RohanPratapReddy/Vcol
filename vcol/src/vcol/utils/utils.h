@@ -263,6 +263,22 @@ int64_t vu_frame_get(const uint8_t *p, uint64_t n, uint64_t max, VuFrame *f);
 int vu_batch_frame(const VuBatch *b, int level, WJBuf *out, char *err, size_t errlen);       /* a batch as one frame: its payload is a complete .vcol image */
 int vu_frame_batch(const VuFrame *f, VuBatch *out, char *err, size_t errlen);
 
+/* ================================================================ 8c. safe files, from anyone (SPEC-SAFE.md) */
+
+typedef struct {
+    const char *const *keys; uint32_t nkeys;    /* public key files or fingerprints of 64 hex digits that are trusted; 0: a signature is not asked for */
+    const char *sig_path;                       /* a detached signature; NULL: path + ".sig" */
+    const VuSchema *schema;                     /* the columns and types the file must have, in any order; NULL: any */
+    VuLimits limits;                            /* 0 fields: 4 GiB of file, 65,536 columns, rows and values as many as fit */
+    int parts;                                  /* 1: check in parts, when they are read, where the file allows it */
+    int no_nan;                                 /* 1: NaN and infinities are refused */
+    int any_profile;                            /* 1: compressed files too, with every check there is, but not without risk: their decoders run */
+} W5SafeOpt;
+/* reads the file into private memory, checks every byte and value of it there, and gives a table of that copy: what was checked is what is read, whatever happens to the
+ * file. fp: the fingerprint of the key that signed it, or "" */
+W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen);
+W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen);      /* b: malloc'ed, freed with the table or on error. No signature */
+
 /* ================================================================ 8b. masking, personal data, ages */
 
 /* NULL: no value. FIXED: "***". LAST: stars but for the last `keep` characters (values that short become stars whole). HASH: 32 hex digits, the same for the same value and key, so

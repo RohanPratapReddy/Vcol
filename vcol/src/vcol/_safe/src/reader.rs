@@ -1,0 +1,626 @@
+//! Opening and reading. [`SafeFile`] holds the whole file in memory of its own and has checked every byte and value of it before anybody sees one.
+//! [`PartsFile`] reads groups of chunks when they are asked for and compares each with its hash first. Neither maps a file.
+use crate::error::{bad, extent, need, unsupported, Error, Result};
+use crate::format::*;
+use crate::header::{self, Footer, Layout, Part};
+use crate::integrity::{self, check_sha256, crc32, Hashes};
+use crate::limits::Limits;
+use crate::profile::{self, Type, Visible};
+use crate::sign::{self, PublicKey, Signed};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// How a file is opened.
+#[derive(Debug, Clone, Default)]
+pub struct OpenOptions {
+    pub limits: Limits,
+    /// Keys that are trusted. Not empty: the file must be signed by one of them, or it is refused.
+    pub keys: Vec<PublicKey>,
+    /// The text of a detached signature. Without it one inside the file (`SIG5`) is taken.
+    pub signature: Option<Vec<u8>>,
+}
+
+/// Rows of one column. Nulls have the value 0 or no bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rows {
+    /// Fixed types: the values one after the other, little endian. Text and files: their bytes.
+    pub data: Vec<u8>,
+    /// Text and files: where each row ends in `data`.
+    pub ends: Option<Vec<u64>>,
+    /// 1: a value, 0: a null. `None`: no nulls (times: they are the smallest number).
+    pub valid: Option<Vec<u8>>,
+    pub width: u64,
+}
+impl Rows {
+    pub fn len(&self) -> usize {
+        self.ends.as_ref().map_or_else(|| self.data.len().checked_div(self.width as usize).unwrap_or(0), Vec::len)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The bytes of a row; `None`: a null, or no such row.
+    pub fn get(&self, r: usize) -> Option<&[u8]> {
+        if r >= self.len() || self.valid.as_ref().is_some_and(|v| v[r] == 0) {
+            return None;
+        }
+        let (a, e) = match &self.ends {
+            Some(ends) => (if r > 0 { ends[r - 1] } else { 0 }, ends[r]),
+            None => (r as u64 * self.width, (r as u64 + 1) * self.width),
+        };
+        self.data.get(a as usize..e as usize)
+    }
+    pub fn text(&self, r: usize) -> Option<&str> {
+        std::str::from_utf8(self.get(r)?).ok()
+    }
+}
+
+/// Something that gives checked chunks.
+trait Chunks {
+    fn layout(&self) -> &Layout;
+    fn chunk(&self, part: usize, q: u64, take: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+}
+/// `count` rows from `start` of a stored column.
+fn gather<C: Chunks + ?Sized>(src: &C, col: u32, start: u64, count: u64) -> Result<Vec<u8>> {
+    let c = &src.layout().cols[col as usize];
+    let end = start.checked_add(count).filter(|&e| e <= c.rows).ok_or_else(|| extent("rows outside of the column"))?;
+    let size = usize::try_from(count.saturating_mul(c.width)).map_err(|_| extent("too many rows"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| Error::LimitExceeded { limit: "memory", value: size as u64, max: 0 })?;
+    let mut k = c.parts.partition_point(|&(i, _)| { let p = &src.layout().parts[i as usize]; p.first + p.rows <= start });
+    let mut row = start;
+    while row < end {
+        let (i, j) = c.parts[k];
+        let p = &src.layout().parts[i as usize];
+        while row < end && row < p.first + p.rows {
+            let q = (row - p.first) >> p.shift;
+            let from = p.first + (q << p.shift);
+            let rows = p.chunk_rows(q);
+            let to = end.min(from + rows);
+            src.chunk(i as usize, q, &mut |b| {
+                let at = p.chunk_head() + rows * p.before[j as usize] + (row - from) * c.width;
+                out.extend_from_slice(slice(b, at, (to - row) * c.width)?);
+                Ok(())
+            })?;
+            row = to;
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+/// Rows of a visible column. `prove`: also check what section 3 asks of these values.
+fn read_rows<C: Chunks + ?Sized>(src: &C, v: &Visible, start: u64, count: u64, prove: Option<&Limits>) -> Result<Rows> {
+    need!(start <= v.rows && count <= v.rows - start, extent("rows outside of the column"));
+    let valid = v.valid.map(|c| gather(src, c, start, count)).transpose()?;
+    let out = if let (Some(e), Some(b)) = (v.ends, v.bytes) {
+        let before = u64::from(start > 0);
+        let raw = gather(src, e, start - before, count + before)?;
+        let mut ends: Vec<u64> = raw.chunks_exact(8).map(|x| u64::from_le_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]])).collect();
+        let base = if before == 1 { ends.remove(0) } else { 0 };
+        let last = ends.last().copied().unwrap_or(base);
+        let total = src.layout().cols[b as usize].rows;
+        need!(base <= last && last <= total && ends.first().map_or(true, |&e| base <= e) && ends.windows(2).all(|w| w[0] <= w[1]), hygiene(v, "ends that fall"));
+        need!(start + count < v.rows || last == total, hygiene(v, "the last end is not the number of bytes"));
+        ends.iter_mut().for_each(|x| *x -= base);
+        Rows { data: gather(src, b, base, last - base)?, ends: Some(ends), valid, width: 0 }
+    } else {
+        Rows { data: gather(src, v.id, start, count)?, ends: None, valid, width: v.width }
+    };
+    if let Some(l) = prove {
+        let mut prev = 0;
+        for r in 0..count as usize {
+            let null = match &out.valid {
+                Some(m) => {
+                    need!(m[r] <= 1, hygiene(v, "a validity byte is not 0 or 1"));
+                    m[r] == 0
+                }
+                None => false,
+            };
+            let one = match &out.ends {
+                Some(e) => {
+                    let one = slice(&out.data, prev, e[r] - prev)?;
+                    prev = e[r];
+                    need!(!null || one.is_empty(), hygiene(v, "a value under a null"));
+                    Limits::check("a row", one.len() as u64, l.max_row_bytes)?;
+                    need!(v.ty != Type::Text || std::str::from_utf8(one).is_ok(), hygiene(v, "text that is not UTF-8"));
+                    continue;
+                }
+                None => slice(&out.data, r as u64 * v.width, v.width)?,
+            };
+            need!(!null || is_zero(one), hygiene(v, "a value under a null"));
+        }
+        if out.ends.is_none() {
+            fixed_values(v, &out.data, l)?;
+        }
+    }
+    Ok(out)
+}
+fn hygiene(v: &Visible, what: &str) -> Error {
+    Error::DataHygiene { detail: format!("3: column '{}': {what}", v.name.chars().take(100).collect::<String>()) }
+}
+/// Bools, characters and, on request, floats. -> the number of times that are nulls
+fn fixed_values(v: &Visible, b: &[u8], l: &Limits) -> Result<u64> {
+    let mut nulls = 0;
+    match v.ty {
+        Type::Bool => need!(b.iter().all(|&x| x <= 1), hygiene(v, "a bool that is not 0 or 1")),
+        Type::Char(1) => need!(b.is_ascii(), hygiene(v, "not a character")),
+        Type::Char(w) => {
+            let good = |x: &[u8]| char::from_u32(x.iter().rev().fold(0, |s, &y| s << 8 | u32::from(y))).is_some();
+            need!(b.chunks_exact(w.into()).all(good), hygiene(v, "not a character"));
+        }
+        Type::Datetime(_) => nulls = b.chunks_exact(8).filter(|x| *x == i64::MIN.to_le_bytes()).count() as u64,
+        Type::Float(_) | Type::Array(_, 0x61..=0x63) if l.no_nan => {
+            let w = match v.ty { Type::Float(w) => usize::from(w), Type::Array(_, e) => width_of(e).unwrap_or(1) as usize, _ => 1 };
+            // the exponent lies in the two highest bytes
+            let mask = [0x7C00, 0x7F80, 0x7FF0][w.trailing_zeros() as usize - 1];
+            need!(b.chunks_exact(w).all(|x| u16::from_le_bytes([x[w - 2], x[w - 1]]) & mask != mask), hygiene(v, "NaN or an infinity"));
+        }
+        _ => {}
+    }
+    Ok(nulls)
+}
+
+/// Runs `f(0 .. n)` on several threads when there is much to do; the error with the lowest number is the one that is returned.
+fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, big: bool, f: F) -> Result<()> {
+    let threads = if big { std::thread::available_parallelism().map_or(1, usize::from).min(8).min(n) } else { 1 };
+    if threads < 2 {
+        return (0..n).try_for_each(f);
+    }
+    let (next, first) = (AtomicUsize::new(0), Mutex::new(None::<(usize, Error)>));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                if let Err(e) = f(k) {
+                    next.store(n, Ordering::Relaxed);
+                    let mut m = first.lock().unwrap_or_else(|p| p.into_inner());
+                    if m.as_ref().map_or(true, |x| k < x.0) {
+                        *m = Some((k, e));
+                    }
+                }
+            });
+        }
+    });
+    first.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), |(_, e)| Err(e))
+}
+
+// ---- one block
+
+/// The tables before the chunks: the level tables' own form, the chunk table (it must say what follows from the rows), zeros between them.
+fn check_tables(l: &Layout, p: &Part, b: &[u8]) -> Result<()> {
+    let odd = |d: &str| bad("chunk table", d);
+    let node = 8 + 256 * p.ow;
+    for q in 0..p.chunks {
+        let (n, j) = (p.table + (q >> 8) * node, q & 255);
+        let base = u64_at(b, n)?;
+        need!(j > 0 || base == p.chunk_at(q) - p.blobs, odd("a wrong start"));
+        need!(base.checked_add(num(b, n + 8 + j * p.ow, p.ow)?) == Some(p.chunk_at(q) + p.chunk_len(q) - p.blobs), extent("2.1: a chunk does not hold its rows"));
+    }
+    zero(slice(b, p.table_end, p.blobs - p.table_end)?, "S16: a block")?;
+    let end = p.chunk_at(p.chunks);
+    zero(slice(b, end, p.len - end)?, "S16: a block")?;
+    if !p.level_table {
+        return Ok(());
+    }
+    let n = p.cols.len() as u64;
+    let odd = |d: &str| bad("level table", d);
+    need!(u64::from(b[0]) == n, odd("bad head"));
+    zero(&b[1..8], "S16: a level table")?;
+    for (k, &c) in p.cols.iter().enumerate() {
+        let c = &l.cols[c as usize];
+        need!(u32_at(b, 8 + 4 * k as u64)? == p.cols[k] && c.elem != 0x61 && c.shape.is_empty(), odd("a column that has none"));
+    }
+    let mut at = 8 + up(4 * n, 8)?;
+    zero(slice(b, 8 + 4 * n, at - 8 - 4 * n)?, "S16: a level table")?;
+    for lv in (1..u32::from(p.levels) - 1).rev() {                      // each level against the one below it
+        let (m, below) = (header::nodes(p.chunks, lv), header::nodes(p.chunks, lv - 1));
+        let next = at + 16 * m * n;
+        for (k, &c) in p.cols.iter().enumerate() {
+            let e = l.cols[c as usize].elem;
+            for i in 0..below {
+                let (a, z) = (at + 16 * (m * k as u64 + (i >> 8)), next + 16 * (below * k as u64 + i));
+                let fits = Bound::read(e, b, a)?.le(&Bound::read(e, b, z)?) && Bound::read(e, b, z + 8)?.le(&Bound::read(e, b, a + 8)?);
+                need!(fits, odd("it does not hold what is below it"));
+            }
+        }
+        at = next;
+    }
+    Ok(())
+}
+#[derive(Clone, Copy)]
+enum Bound {
+    I(i64),
+    U(u64),
+    F(f64),
+}
+impl Bound {
+    fn read(elem: u32, b: &[u8], at: u64) -> Result<Bound> {
+        let v = u64_at(b, at)?;
+        Ok(match elem >> 4 { 4 => Bound::I(v as i64), 6 => Bound::F(f64::from_bits(v)), _ => Bound::U(v) })
+    }
+    fn value(elem: u32, x: &[u8]) -> Bound {
+        let v = x.iter().rev().fold(0u64, |s, &y| s << 8 | u64::from(y));
+        let s = 64 - 8 * x.len() as u32;
+        match elem {
+            0x62 => Bound::F(f32::from_bits(v as u32).into()),
+            0x63 => Bound::F(f64::from_bits(v)),
+            0x40..=0x43 => Bound::I((v << s) as i64 >> s),
+            _ => Bound::U(v),
+        }
+    }
+    fn le(&self, o: &Bound) -> bool {
+        match (self, o) {
+            (Bound::I(a), Bound::I(b)) => a <= b,
+            (Bound::U(a), Bound::U(b)) => a <= b,
+            (Bound::F(a), Bound::F(b)) => a <= b,
+            _ => false,
+        }
+    }
+    fn is_nan(&self) -> bool {
+        matches!(self, Bound::F(x) if x.is_nan())
+    }
+}
+/// One chunk: the lengths are those that follow from the rows, the checksums are right.
+fn check_chunk(p: &Part, q: u64, c: &[u8]) -> Result<()> {
+    let (n, rows) = (p.cols.len() as u64, p.chunk_rows(q));
+    need!(c.len() as u64 == p.chunk_len(q), extent("2.1: a chunk does not hold its rows"));
+    let start = crc32(0, slice(c, 4 * n, p.lw * n)?);
+    for k in 0..n {
+        let (from, to) = (p.before[k as usize], p.before[k as usize + 1]);
+        let len = rows * (to - from);
+        need!(num(c, 4 * n + p.lw * k, p.lw)? == len, extent("2.1: a chunk does not hold its rows"));
+        need!(crc32(start, slice(c, p.chunk_head() + rows * from, len)?) == u32_at(c, 4 * k)?, Error::CrcMismatch { region: "S5: a chunk" });
+    }
+    Ok(())
+}
+fn check_block(l: &Layout, i: usize, b: &[u8]) -> Result<()> {
+    let p = &l.parts[i];
+    check_sha256(b, &p.sha, "S5: a partition")?;
+    check_tables(l, p, b)?;
+    let leaves = p.blobs.min(8 + up(4 * p.cols.len() as u64, 8)? + (1..u32::from(p.levels) - 1).map(|k| 16 * p.cols.len() as u64 * header::nodes(p.chunks, k)).sum::<u64>());
+    for q in 0..p.chunks {
+        let c = slice(b, p.chunk_at(q), p.chunk_len(q))?;
+        check_chunk(p, q, c)?;
+        if !p.level_table {
+            continue;
+        }
+        let rows = p.chunk_rows(q);
+        for (k, &col) in p.cols.iter().enumerate() {
+            let col = &l.cols[col as usize];
+            let at = leaves + 16 * (p.chunks * k as u64 + q);
+            let (lo, hi) = (Bound::read(col.elem, b, at)?, Bound::read(col.elem, b, at + 8)?);
+            let values = slice(c, p.chunk_head() + rows * p.before[k], rows * col.width)?;
+            let inside = values.chunks_exact(col.width as usize).map(|x| Bound::value(col.elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi)));
+            need!(inside, bad("level table", "a value is outside of it"));
+        }
+    }
+    Ok(())
+}
+
+// ---- whole files
+
+/// A file that was checked whole. It holds its own bytes, so what was checked is what is read, whatever happens to the file afterwards.
+#[derive(Debug)]
+pub struct SafeFile {
+    image: Vec<u8>,
+    layout: Layout,
+    columns: Vec<Visible>,
+    limits: Limits,
+    signed: Option<Signed>,
+}
+
+impl Chunks for SafeFile {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    fn chunk(&self, part: usize, q: u64, take: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        take(self.stored(part, q)?)
+    }
+}
+
+/// Reads a regular file, no more than `max` bytes of it.
+pub fn load(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let regular = |m: &std::fs::Metadata| m.is_file().then_some(m.len()).ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")));
+    regular(&std::fs::metadata(path)?)?;                               // before opening: a pipe would hold us up
+    let f = File::open(path)?;
+    let len = regular(&f.metadata()?)?;
+    Limits::check("the file", len, max)?;
+    let mut b = Vec::new();
+    b.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX)).map_err(|_| Error::LimitExceeded { limit: "memory", value: len, max })?;
+    f.take(len).read_to_end(&mut b)?;
+    need!(b.len() as u64 == len, Error::Truncated { needed: len, available: b.len() as u64 });
+    Ok(b)
+}
+
+impl SafeFile {
+    pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Self> {
+        Self::open_buf(load(path.as_ref(), options.limits.max_file_bytes)?, options)
+    }
+    /// Opens a file that must be signed by one of `keys`, with the signature inside of it or the one in `signature`.
+    pub fn open_verified(path: impl AsRef<Path>, keys: &[PublicKey], signature: Option<&Path>) -> Result<Self> {
+        need!(!keys.is_empty(), Error::BadSignature { detail: "no key is trusted".into() });
+        let signature = signature.map(|p| load(p, sign::MAX_DETACHED)).transpose()?;
+        Self::open(path, &OpenOptions { keys: keys.to_vec(), signature, ..Default::default() })
+    }
+    /// Checks everything there is to check; an error means that nothing about the file is known to be true.
+    pub fn open_buf(mut image: Vec<u8>, options: &OpenOptions) -> Result<Self> {
+        let l = options.limits;
+        Limits::check("the file", image.len() as u64, l.max_file_bytes)?;
+        for (tail, what) in [(CONTAINER_TAIL, "S1: a table with changes or a database"), (FEC_TAIL, "S1: it has an error correction block")] {
+            need!(!image.ends_with(tail), unsupported(what));
+        }
+        let mut signed = None;
+        if let Some(text) = options.signature.as_ref().filter(|_| !options.keys.is_empty()) {
+            signed = Some(sign::check_detached(text, &image, &options.keys)?);
+        }
+        let block = sign::split(&image)?.map(|at| image.split_off(at));
+        if let Some(b) = &block {
+            let hlen = Footer::parse(slice(&image, (image.len() as u64).saturating_sub(FOOTER_LEN), FOOTER_LEN)?, image.len() as u64, &l)?.hlen;
+            let s = sign::check_block(b, slice(&image, 0, hlen)?, &image[image.len() - 72..], image.len() as u64, &options.keys)?;
+            signed = signed.or(s);
+        }
+        need!(options.keys.is_empty() || signed.is_some(), Error::BadSignature { detail: "the file is not signed by a key that is trusted".into() });
+
+        let size = image.len() as u64;
+        let footer = slice(&image, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
+        let ft = Footer::parse(footer, size, &l)?;
+        let head = slice(&image, 0, ft.dstart)?;
+        let mut layout = header::parse(head, slice(&image, ft.master, ft.master_len)?, footer, &ft, size, &l)?;
+        let area = slice(&image, layout.area, layout.area_len)?;
+        let columns = profile::check(&mut layout, area, &l)?;
+        let hashes = integrity::record(&layout)?.map(|r| Hashes::parse(r, &layout.parts)).transpose()?;
+        if let Some(h) = &hashes {
+            check_sha256(area, &h.programs, "vcol.hashes")?;
+        }
+        let out = SafeFile { image, layout, columns, limits: l, signed };
+        let big = size >= 1 << 20;
+        each(out.layout.parts.len() + 1, big, |k| {
+            let Some(i) = k.checked_sub(1) else {
+                let data = slice(&out.image, out.layout.dstart, size - FOOTER_LEN - out.layout.dstart)?;
+                return check_sha256(data, &out.layout.data_sha, "S5: data");
+            };
+            let p = &out.layout.parts[i];
+            let block = slice(&out.image, p.off, p.len)?;
+            check_block(&out.layout, i, block)?;
+            hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, p, block))
+        })?;
+        each(out.columns.len(), big, |k| out.check_values(&out.columns[k]))?;
+        Ok(out)
+    }
+
+    /// The checked bytes themselves, without a signature block.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.image
+    }
+    pub fn rows(&self) -> u64 {
+        self.layout.rows
+    }
+    pub fn columns(&self) -> &[Visible] {
+        &self.columns
+    }
+    pub fn column(&self, name: &str) -> Option<&Visible> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+    /// Who signed it; `None` unless keys were given to the open call.
+    pub fn signed(&self) -> Option<&Signed> {
+        self.signed.as_ref()
+    }
+    pub fn read(&self, c: &Visible, start: u64, count: u64) -> Result<Rows> {
+        read_rows(self, c, start, count, None)
+    }
+    pub fn read_all(&self, name: &str) -> Result<Rows> {
+        let c = self.column(name).ok_or_else(|| extent(format!("no column '{name}'")))?;
+        self.read(c, 0, c.rows)
+    }
+    /// SHA-256 over the rows of all stored columns, hidden ones too: the same for every reader that reads the same.
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for (i, c) in self.layout.cols.iter().enumerate().filter(|(_, c)| c.width > 0) {
+            let mut row = 0;
+            while row < c.rows {
+                let (b, n) = self.run(i as u32, row)?;
+                h.update(b);
+                row += n;
+            }
+        }
+        Ok(h.finalize().into())
+    }
+
+    fn stored(&self, part: usize, q: u64) -> Result<&[u8]> {
+        let p = &self.layout.parts[part];
+        slice(&self.image, p.off + p.chunk_at(q), p.chunk_len(q))
+    }
+    /// The rows of a stored column from `row` to the end of its chunk, and how many they are.
+    fn run(&self, col: u32, row: u64) -> Result<(&[u8], u64)> {
+        let c = &self.layout.cols[col as usize];
+        let k = c.parts.partition_point(|&(i, _)| { let p = &self.layout.parts[i as usize]; p.first + p.rows <= row });
+        let &(i, j) = c.parts.get(k).ok_or_else(|| extent("rows outside of the column"))?;
+        let p = &self.layout.parts[i as usize];
+        let q = (row - p.first) >> p.shift;
+        let (rows, skip) = (p.chunk_rows(q), row - p.first - (q << p.shift));
+        let b = slice(self.stored(i as usize, q)?, p.chunk_head() + rows * p.before[j as usize] + skip * c.width, (rows - skip) * c.width)?;
+        Ok((b, rows - skip))
+    }
+    /// What section 3 asks of the values of one column, without a copy.
+    fn check_values(&self, v: &Visible) -> Result<()> {
+        let (main, w) = (v.ends.unwrap_or(v.id), if v.ends.is_some() { 8 } else { v.width });
+        let (mut row, mut nulls, mut prev) = (0, 0, 0u64);
+        while row < v.rows {
+            let (mut x, mut n) = self.run(main, row)?;
+            let mut mask = None;
+            if let Some(m) = v.valid {
+                let (b, k) = self.run(m, row)?;
+                n = n.min(k);
+                x = &x[..(n * w) as usize];
+                let b = &b[..n as usize];
+                need!(b.iter().all(|&y| y <= 1), hygiene(v, "a validity byte is not 0 or 1"));
+                nulls += b.iter().filter(|&&y| y == 0).count() as u64;
+                mask = Some(b);
+            }
+            let null = |k: usize| mask.is_some_and(|m| m[k] == 0);
+            if v.ends.is_some() {
+                for (k, e) in x.chunks_exact(8).enumerate() {
+                    let e = u64_at(e, 0)?;
+                    need!(e >= prev, hygiene(v, "ends that fall"));
+                    need!(e == prev || !null(k), hygiene(v, "a value under a null"));
+                    Limits::check("a row", e - prev, self.limits.max_row_bytes)?;
+                    prev = e;
+                }
+            } else {
+                need!(mask.is_none() || x.chunks_exact(w as usize).enumerate().all(|(k, y)| !null(k) || is_zero(y)), hygiene(v, "a value under a null"));
+                nulls += fixed_values(v, x, &self.limits)?;
+            }
+            row += n;
+        }
+        need!(nulls == v.nulls, hygiene(v, "another number of nulls than its description says"));
+        let (Some(e), Some(b)) = (v.ends, v.bytes) else { return Ok(()) };
+        let total = self.layout.cols[b as usize].rows;
+        need!(prev == total, hygiene(v, "the last end is not the number of bytes"));
+        if v.ty == Type::Text { self.check_text(v, e, b, total) } else { Ok(()) }
+    }
+    /// The text is UTF-8 as a whole, and no row starts inside of a character.
+    fn check_text(&self, v: &Visible, ends: u32, bytes: u32, total: u64) -> Result<()> {
+        let no = || hygiene(v, "text that is not UTF-8");
+        let mut keep: Vec<u8> = Vec::with_capacity(4);                   // a character that goes on in the next chunk
+        let (mut at, mut row) = (0, 0);
+        let mut left: &[u8] = &[];
+        while at < total {
+            let (p, n) = self.run(bytes, at)?;
+            let mut rest = p;
+            while !keep.is_empty() && !rest.is_empty() {
+                keep.push(rest[0]);
+                rest = &rest[1..];
+                match std::str::from_utf8(&keep) {
+                    Ok(_) => keep.clear(),
+                    Err(e) => need!(e.error_len().is_none(), no()),
+                }
+            }
+            if let Err(e) = std::str::from_utf8(rest) {
+                need!(e.error_len().is_none(), no());
+                keep.extend_from_slice(&rest[e.valid_up_to()..]);
+            }
+            loop {
+                if left.is_empty() {
+                    if row == v.rows {
+                        break;
+                    }
+                    let (x, k) = self.run(ends, row)?;
+                    left = x;
+                    row += k;
+                }
+                let z = u64_at(left, 0)?;
+                if z >= at + n {
+                    break;
+                }
+                need!(p[(z - at) as usize] & 0xC0 != 0x80, no());
+                left = &left[8..];
+            }
+            at += n;
+        }
+        need!(keep.is_empty(), no());
+        Ok(())
+    }
+}
+
+// ---- files in parts
+
+/// A file with `vcol.hashes`: its description is checked when it is opened, its values group by group, each time they are read.
+pub struct PartsFile<R> {
+    from: Mutex<(R, Option<(usize, u64, Vec<u8>)>)>,
+    layout: Layout,
+    columns: Vec<Visible>,
+    hashes: Hashes,
+    limits: Limits,
+    signed: Option<Signed>,
+}
+
+fn pread<R: Read + Seek>(r: &mut R, off: u64, len: u64) -> Result<Vec<u8>> {
+    r.seek(SeekFrom::Start(off))?;
+    let mut b = Vec::new();
+    b.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX)).map_err(|_| Error::LimitExceeded { limit: "memory", value: len, max: 0 })?;
+    r.take(len).read_to_end(&mut b)?;
+    need!(b.len() as u64 == len, Error::Truncated { needed: len, available: b.len() as u64 });
+    Ok(b)
+}
+
+impl PartsFile<File> {
+    pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Self> {
+        need!(std::fs::metadata(path.as_ref())?.is_file(), Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")));
+        Self::open_from(File::open(path)?, options)
+    }
+}
+impl<R: Read + Seek> PartsFile<R> {
+    pub fn open_from(mut r: R, options: &OpenOptions) -> Result<Self> {
+        let l = options.limits;
+        need!(options.signature.is_none(), Error::BadSignature { detail: "a detached signature is over the whole file: open it whole".into() });
+        let mut size = r.seek(SeekFrom::End(0))?;
+        let tail = pread(&mut r, size.saturating_sub(24), size.min(24))?;
+        for (t, what) in [(CONTAINER_TAIL, "S1: a table with changes or a database"), (FEC_TAIL, "S1: it has an error correction block")] {
+            need!(!tail.ends_with(t), unsupported(what));
+        }
+        let mut block = None;
+        if tail.ends_with(sign::BLOCK_TAIL) {
+            let len = sign::block_len(&tail, size)?;
+            size -= len;
+            block = Some(pread(&mut r, size, len)?);
+        }
+        let footer = pread(&mut r, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
+        let ft = Footer::parse(&footer, size, &l)?;
+        let head = pread(&mut r, 0, ft.dstart)?;
+        let signed = match &block {
+            Some(b) => sign::check_block(b, slice(&head, 0, ft.hlen)?, &footer, size, &options.keys)?,
+            None => None,
+        };
+        need!(options.keys.is_empty() || signed.is_some(), Error::BadSignature { detail: "the file is not signed by a key that is trusted".into() });
+        let master = pread(&mut r, ft.master, ft.master_len)?;
+        let mut layout = header::parse(&head, &master, &footer, &ft, size, &l)?;
+        let area = pread(&mut r, layout.area, layout.area_len)?;
+        let columns = profile::check(&mut layout, &area, &l)?;
+        let rec = integrity::record(&layout)?.ok_or_else(|| unsupported("it has no vcol.hashes: open it whole"))?;
+        let hashes = Hashes::parse(rec, &layout.parts)?;
+        check_sha256(&area, &hashes.programs, "vcol.hashes")?;
+        Ok(PartsFile { from: Mutex::new((r, None)), layout, columns, hashes, limits: l, signed })
+    }
+    pub fn rows(&self) -> u64 {
+        self.layout.rows
+    }
+    pub fn columns(&self) -> &[Visible] {
+        &self.columns
+    }
+    pub fn column(&self, name: &str) -> Option<&Visible> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+    pub fn signed(&self) -> Option<&Signed> {
+        self.signed.as_ref()
+    }
+    pub fn read(&self, c: &Visible, start: u64, count: u64) -> Result<Rows> {
+        read_rows(self, c, start, count, Some(&self.limits))
+    }
+}
+impl<R: Read + Seek> Chunks for PartsFile<R> {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    fn chunk(&self, part: usize, q: u64, take: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let p = &self.layout.parts[part];
+        let g = q >> self.hashes.shift(part);
+        let (a, e) = p.group(g, self.hashes.shift(part));
+        let mut m = self.from.lock().unwrap_or_else(|x| x.into_inner());
+        let (r, last) = &mut *m;
+        if !matches!(last, Some((i, h, _)) if *i == part && *h == g) {
+            Limits::check("a group of chunks", e - a, self.limits.max_group_bytes)?;
+            *last = None;
+            let b = pread(r, p.off + a, e - a)?;
+            self.hashes.check(part, 1 + g, &b)?;
+            *last = Some((part, g, b));
+        }
+        let b = last.as_ref().map_or(&[][..], |x| &x.2);
+        take(slice(b, p.chunk_at(q) - a, p.chunk_len(q))?)
+    }
+}

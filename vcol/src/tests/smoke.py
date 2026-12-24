@@ -25,6 +25,14 @@ def _eq(got, exp, what):
         _fail("%s: got %r, expected %r" % (what, got, exp))
 
 
+def _raises(fn, what):
+    try:
+        fn()
+    except (ValueError, vcol.VcolError):
+        return
+    _fail("accepted: " + what)
+
+
 def leftovers(d):
     return [x for x in os.listdir(d) if ".stream-" in x]
 
@@ -365,6 +373,26 @@ def main():
         else:
             raise AssertionError("accepted %r" % (bad,))
     _eq(len(mt), 1000, "a refused call changes nothing")
+    # files from anyone
+    sp = os.path.join(tmp, "safe.vcol")
+    cols = {"id": array.array("i", range(100)), "s": ["s%d" % i if i % 3 else None for i in range(100)], "x": array.array("d", [i / 4 for i in range(100)])}
+    VColio.create(sp, cols, safe=True)
+    want = [{"name": "x", "type": "f8"}, {"name": "id", "type": "i8"}, {"name": "s", "type": "text"}]
+    with vcol.open_safe(sp, schema=want) as sf:
+        _eq((sf.columns(), sf.read_column("id"), sf.read_column("s"), sf.signed_by), (["id", "s", "x"], list(range(100)), cols["s"], None), "safe file")
+    with open(sp, "rb") as f:
+        good = bytearray(f.read())
+    for at in (40, 100, len(good) // 2, len(good) - 100):
+        bad = bytearray(good); bad[at] ^= 1
+        with open(sp, "wb") as f:
+            f.write(bad)
+        _raises(lambda: vcol.open_safe(sp), "a changed byte in a safe file")
+    with open(sp, "wb") as f:
+        f.write(good)
+    _raises(lambda: vcol.open_safe(sp, schema=want[:2]), "another schema")
+    _raises(lambda: vcol.open_safe(sp, limits={"max_rows": 99}), "too many rows")
+    _raises(lambda: vcol.open_safe(mp), "a normal file in place of a safe one")
+    _raises(lambda: VColio.create(sp, {"d": {"kind": "json", "values": ['{"a": 1}']}}, safe=True), "documents in a safe file")
     _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])

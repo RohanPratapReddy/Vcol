@@ -112,9 +112,10 @@ class VColWriter(_vcol.Writer):
 class VColio:
     """Direct 1-call Python facade over the `_vcol` C library."""
 
-    __slots__ = ("_path", "_profile", "_table")
+    __slots__ = ("_path", "_profile", "_table", "signed_by")
 
     def __init__(self, path=None, profile=2):
+        self.signed_by = None
         self._path = path
         self._profile = profile
         self._table = None
@@ -1010,6 +1011,20 @@ def untrusted():
     configure(untrusted=True)
 
 
+def open_safe(path, keys=None, schema=None, sig_path=None, parts=False, no_nan=False, any_profile=False, limits=None):
+    """A file from anyone: read into private memory and checked whole, every byte and value of it, before anything is returned.
+    Only files written with safe=True pass (any_profile=True: others too, whose decoders then run). keys: public key files or
+    fingerprints, one of which must have signed the file; the one that did is in .signed_by. schema: [{"name": .., "type": ..}, ..]
+    that the columns must have. limits: max_file_bytes (4 GiB), max_rows, max_columns, max_decoded.
+    What comes back reads from the checked copy and knows no path, so nothing can go around the check."""
+    if schema is not None and not isinstance(schema, str):
+        schema = json.dumps(schema)
+    out = VColio()
+    out._table, who = _vcol.open_safe(path, keys, schema, sig_path, parts, no_nan, any_profile, limits)
+    out.signed_by = who or None
+    return out
+
+
 __all__ = [
     "VColio",
     "VcolError",
@@ -1022,6 +1037,7 @@ __all__ = [
     "verify_file",
     "configure",
     "untrusted",
+    "open_safe",
     "read_vcol",
     "patch_pandas",
     "patch_numpy",

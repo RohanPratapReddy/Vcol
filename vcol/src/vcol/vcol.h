@@ -84,6 +84,8 @@ static inline int vcol_hdr_prefix_ok(const uint8_t *p) {
 #ifdef far
 #undef far
 #endif
+#undef FAR
+#define FAR                                     /* windows.h makes it `far`, which is gone now; zlib.h uses it */
 #include <malloc.h>
 #include <direct.h>
 #include <errno.h>
@@ -1558,6 +1560,7 @@ typedef struct {
     double read_ns;               /* what fetching a byte takes at the asked read speed */
     uint64_t chunk_bytes, sample;
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
+    int safe;                     /* the safe class (SPEC-SAFE.md): every value as it is, one array per column, nothing searched */
 } W5Opt;
 int w5_late(const W5Opt *o);
 void w5_options(W5Opt *o, int level, double read_speed, int optimize /* 0, 1 size, 2 best */, uint64_t chunk_bytes, int threads, int vocabulary /* -1: with optimize */);
@@ -1792,6 +1795,8 @@ typedef struct {
     int purge;                    /* W5_PURGE_NOW: old values that no version keeps are gone from the file when the call returns; W5_PURGE_LATER: at the next fold */
     uint32_t max_changes;         /* change segments that may wait before a change folds them in (0: 64) */
     uint64_t *version_made;       /* out: the number of the new version */
+    int safe;                     /* 1: a safe file (SPEC-SAFE.md) for w5set_open_safe and the Rust reader: nothing compressed, the same bytes for the same input. Column kinds
+                                     and options outside of that class are refused. For w5_write to a file of its own only */
 } W5Write;
 enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1 };
 /* a scope: cells = rows x columns, several parts together. Rows by id (w5set_row_ids), by tests on columns, or both. A name "doc.orders[].sku" of a document column doc and a path
