@@ -2,6 +2,27 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
+pub use vcol_safe_ffi::vcol_safe_check;                 // vcol.c calls it
+
+#[repr(C)]
+pub struct VuLimits {
+    pub max_file_bytes: u64,
+    pub max_rows: u64,
+    pub max_decoded: u64,
+    pub max_columns: u32,
+}
+/// utils/utils.h
+#[repr(C)]
+pub struct W5SafeOpt {
+    pub keys: *const *const c_char,
+    pub nkeys: u32,
+    pub sig_path: *const c_char,
+    pub schema: *const c_void,
+    pub limits: VuLimits,
+    pub parts: c_int,
+    pub no_nan: c_int,
+}
+
 #[repr(C)]
 pub struct W5Many {
     _private: [u8; 0],
@@ -411,6 +432,7 @@ extern "C" {
     pub fn w5_restore(path: *const c_char, version: u64, scope: *const c_char, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_scopes(path: *const c_char, out: *mut WJBuf, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_scope_drop(path: *const c_char, name: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_open_safe(path: *const c_char, o: *const W5SafeOpt, fp: *mut c_char, err: *mut c_char, errlen: usize) -> *mut W5Many;
     pub fn w5set_open_at(path: *const c_char, profile: c_int, version: u64, err: *mut c_char, errlen: usize) -> *mut W5Many;
     pub fn w5set_version(s: *const W5Many) -> u64;
     pub fn w5set_row_ids(s: *mut W5Many, start: u64, count: u64, out: *mut u64, err: *mut c_char, errlen: usize) -> c_int;

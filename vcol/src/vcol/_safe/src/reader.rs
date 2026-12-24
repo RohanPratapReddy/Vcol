@@ -3,7 +3,7 @@
 use crate::error::{bad, extent, need, unsupported, Error, Result};
 use crate::format::*;
 use crate::header::{self, Footer, Layout, Part};
-use crate::integrity::{self, check_sha256, crc32, Hashes};
+use crate::integrity::{self, check_sha256, crc32, sha256, Hashes, Sha256Fn};
 use crate::limits::Limits;
 use crate::profile::{self, Type, Visible};
 use crate::sign::{self, PublicKey, Signed};
@@ -21,6 +21,9 @@ pub struct OpenOptions {
     pub keys: Vec<PublicKey>,
     /// The text of a detached signature. Without it one inside the file (`SIG5`) is taken.
     pub signature: Option<Vec<u8>>,
+    /// Another SHA-256 for the large digests, those of the data and the partitions: a program that has a faster one can hand it over.
+    /// It only computes; what is compared with what is decided here. `None`: the one of this crate.
+    pub sha256: Option<Sha256Fn>,
 }
 
 /// Rows of one column. Nulls have the value 0 or no bytes.
@@ -278,9 +281,9 @@ fn check_chunk(p: &Part, q: u64, c: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn check_block(l: &Layout, i: usize, b: &[u8]) -> Result<()> {
+fn check_block(l: &Layout, i: usize, b: &[u8], sha: Sha256Fn) -> Result<()> {
     let p = &l.parts[i];
-    check_sha256(b, &p.sha, "S5: a partition")?;
+    need!(sha(b) == p.sha, Error::DigestMismatch { region: "S5: a partition" });
     check_tables(l, p, b)?;
     let leaves = p.blobs.min(8 + up(4 * p.cols.len() as u64, 8)? + (1..u32::from(p.levels) - 1).map(|k| 16 * p.cols.len() as u64 * header::nodes(p.chunks, k)).sum::<u64>());
     for q in 0..p.chunks {
@@ -306,15 +309,17 @@ fn check_block(l: &Layout, i: usize, b: &[u8]) -> Result<()> {
 
 /// A file that was checked whole. It holds its own bytes, so what was checked is what is read, whatever happens to the file afterwards.
 #[derive(Debug)]
-pub struct SafeFile {
-    image: Vec<u8>,
+pub struct SafeFile<B = Vec<u8>> {
+    /// Its first `size` bytes are the image; a signature block may follow.
+    bytes: B,
+    size: usize,
     layout: Layout,
     columns: Vec<Visible>,
     limits: Limits,
     signed: Option<Signed>,
 }
 
-impl Chunks for SafeFile {
+impl<B: AsRef<[u8]> + Sync> Chunks for SafeFile<B> {
     fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -347,55 +352,65 @@ impl SafeFile {
         let signature = signature.map(|p| load(p, sign::MAX_DETACHED)).transpose()?;
         Self::open(path, &OpenOptions { keys: keys.to_vec(), signature, ..Default::default() })
     }
+    /// The checked bytes themselves, without a signature block.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.size);
+        self.bytes
+    }
+}
+impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
     /// Checks everything there is to check; an error means that nothing about the file is known to be true.
-    pub fn open_buf(mut image: Vec<u8>, options: &OpenOptions) -> Result<Self> {
+    pub fn open_buf(bytes: B, options: &OpenOptions) -> Result<Self> {
+        let all = bytes.as_ref();
         let l = options.limits;
-        Limits::check("the file", image.len() as u64, l.max_file_bytes)?;
+        Limits::check("the file", all.len() as u64, l.max_file_bytes)?;
         for (tail, what) in [(CONTAINER_TAIL, "S1: a table with changes or a database"), (FEC_TAIL, "S1: it has an error correction block")] {
-            need!(!image.ends_with(tail), unsupported(what));
+            need!(!all.ends_with(tail), unsupported(what));
         }
         let mut signed = None;
         if let Some(text) = options.signature.as_ref().filter(|_| !options.keys.is_empty()) {
-            signed = Some(sign::check_detached(text, &image, &options.keys)?);
+            signed = Some(sign::check_detached(text, all, &options.keys)?);
         }
-        let block = sign::split(&image)?.map(|at| image.split_off(at));
-        if let Some(b) = &block {
-            let hlen = Footer::parse(slice(&image, (image.len() as u64).saturating_sub(FOOTER_LEN), FOOTER_LEN)?, image.len() as u64, &l)?.hlen;
-            let s = sign::check_block(b, slice(&image, 0, hlen)?, &image[image.len() - 72..], image.len() as u64, &options.keys)?;
+        let (image, block) = all.split_at(sign::split(all)?.unwrap_or(all.len()));
+        if !block.is_empty() {
+            let hlen = Footer::parse(slice(image, (image.len() as u64).saturating_sub(FOOTER_LEN), FOOTER_LEN)?, image.len() as u64, &l)?.hlen;
+            let s = sign::check_block(block, slice(image, 0, hlen)?, &image[image.len() - 72..], image.len() as u64, &options.keys)?;
             signed = signed.or(s);
         }
         need!(options.keys.is_empty() || signed.is_some(), Error::BadSignature { detail: "the file is not signed by a key that is trusted".into() });
 
         let size = image.len() as u64;
-        let footer = slice(&image, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
+        let footer = slice(image, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
         let ft = Footer::parse(footer, size, &l)?;
-        let head = slice(&image, 0, ft.dstart)?;
-        let mut layout = header::parse(head, slice(&image, ft.master, ft.master_len)?, footer, &ft, size, &l)?;
-        let area = slice(&image, layout.area, layout.area_len)?;
+        let head = slice(image, 0, ft.dstart)?;
+        let mut layout = header::parse(head, slice(image, ft.master, ft.master_len)?, footer, &ft, size, &l)?;
+        let area = slice(image, layout.area, layout.area_len)?;
         let columns = profile::check(&mut layout, area, &l)?;
         let hashes = integrity::record(&layout)?.map(|r| Hashes::parse(r, &layout.parts)).transpose()?;
         if let Some(h) = &hashes {
             check_sha256(area, &h.programs, "vcol.hashes")?;
         }
-        let out = SafeFile { image, layout, columns, limits: l, signed };
+        let out = SafeFile { size: size as usize, bytes, layout, columns, limits: l, signed };
+        let image = out.image();
         let big = size >= 1 << 20;
+        let sha = options.sha256.unwrap_or(sha256);
         each(out.layout.parts.len() + 1, big, |k| {
             let Some(i) = k.checked_sub(1) else {
-                let data = slice(&out.image, out.layout.dstart, size - FOOTER_LEN - out.layout.dstart)?;
-                return check_sha256(data, &out.layout.data_sha, "S5: data");
+                let data = slice(image, out.layout.dstart, size - FOOTER_LEN - out.layout.dstart)?;
+                need!(sha(data) == out.layout.data_sha, Error::DigestMismatch { region: "S5: data" });
+                return Ok(());
             };
             let p = &out.layout.parts[i];
-            let block = slice(&out.image, p.off, p.len)?;
-            check_block(&out.layout, i, block)?;
+            let block = slice(image, p.off, p.len)?;
+            check_block(&out.layout, i, block, sha)?;
             hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, p, block))
         })?;
         each(out.columns.len(), big, |k| out.check_values(&out.columns[k]))?;
         Ok(out)
     }
 
-    /// The checked bytes themselves, without a signature block.
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.image
+    fn image(&self) -> &[u8] {
+        &self.bytes.as_ref()[..self.size]
     }
     pub fn rows(&self) -> u64 {
         self.layout.rows
@@ -434,7 +449,7 @@ impl SafeFile {
 
     fn stored(&self, part: usize, q: u64) -> Result<&[u8]> {
         let p = &self.layout.parts[part];
-        slice(&self.image, p.off + p.chunk_at(q), p.chunk_len(q))
+        slice(self.image(), p.off + p.chunk_at(q), p.chunk_len(q))
     }
     /// The rows of a stored column from `row` to the end of its chunk, and how many they are.
     fn run(&self, col: u32, row: u64) -> Result<(&[u8], u64)> {

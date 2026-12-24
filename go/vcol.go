@@ -545,6 +545,33 @@ func Restore(path string, version uint64, scope string, c Change) (uint64, error
 	})
 }
 
+// OpenSafe opens a file from anyone (written with safe): the reader in Rust checks every byte and value of a private copy before
+// C code sees it. keys are public key files, one of which must have signed it (path + ".sig"); none: a signature is not asked for.
+// It also returns the fingerprint of the key that signed.
+func OpenSafe(path string, keys ...string) (*Table, string, error) {
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	o := (*C.W5SafeOpt)(C.calloc(1, C.sizeof_W5SafeOpt)) // in C memory: it holds pointers to C memory
+	defer C.free(unsafe.Pointer(o))
+	if len(keys) > 0 {
+		list := (**C.char)(C.calloc(C.size_t(len(keys)), C.size_t(unsafe.Sizeof(uintptr(0)))))
+		defer C.free(unsafe.Pointer(list))
+		at := unsafe.Slice(list, len(keys))
+		for i, k := range keys {
+			at[i] = C.CString(k)
+			defer C.free(unsafe.Pointer(at[i]))
+		}
+		o.keys, o.nkeys = list, C.uint32_t(len(keys))
+	}
+	var errBuf [256]C.char
+	var fp [65]C.char
+	p := C.w5set_open_safe(cp, o, &fp[0], &errBuf[0], C.size_t(len(errBuf)))
+	if p == nil {
+		return nil, "", errFromBuf(&errBuf)
+	}
+	return &Table{ptr: p}, C.GoString(&fp[0]), nil
+}
+
 // OpenAt opens the table as it was right before change version (0: as it is now).
 func OpenAt(path string, version uint64) (*Table, error) {
 	cp := C.CString(path)

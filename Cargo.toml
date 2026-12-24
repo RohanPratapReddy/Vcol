@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/vcol-sys", "crates/vcol"]
+exclude = ["vcol/src/vcol/_safe"]            # a workspace of its own
 resolver = "2"
 
 [workspace.package]
@@ -7,3 +8,6 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/RohanPratapReddy/Vcol"
+
+[profile.release.package.vcol-safe]
+overflow-checks = true

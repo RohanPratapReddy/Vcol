@@ -31,7 +31,33 @@ endif()
 set(VCOL_SOURCES vcol/src/vcol/vcol.c)
 set(VCOL_PUBLIC_HEADER vcol/src/vcol/vcol.h)
 
+# the reader in Rust that every file from others goes through first (w5set_open_safe)
+find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+set(VCOL_RUST_TARGET "" CACHE STRING "Rust target, when it is not that of cargo")
+if(MINGW AND NOT VCOL_RUST_TARGET)
+    set(VCOL_RUST_TARGET x86_64-pc-windows-gnu)
+endif()
+set(VCOL_SAFE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vcol/src/vcol/_safe")
+set(VCOL_SAFE_OUT "${CMAKE_CURRENT_BINARY_DIR}/rust")
+set(VCOL_SAFE_ARGS build --release --locked -p vcol-safe-ffi --manifest-path "${VCOL_SAFE_DIR}/Cargo.toml" --target-dir "${VCOL_SAFE_OUT}")
+if(VCOL_RUST_TARGET)
+    list(APPEND VCOL_SAFE_ARGS --target ${VCOL_RUST_TARGET})
+    set(VCOL_SAFE_LIB "${VCOL_SAFE_OUT}/${VCOL_RUST_TARGET}/release")
+else()
+    set(VCOL_SAFE_LIB "${VCOL_SAFE_OUT}/release")
+endif()
+if(MSVC)
+    set(VCOL_SAFE_LIB "${VCOL_SAFE_LIB}/vcol_safe_ffi.lib")
+else()
+    set(VCOL_SAFE_LIB "${VCOL_SAFE_LIB}/libvcol_safe_ffi.a")
+endif()
+file(GLOB VCOL_SAFE_SOURCES CONFIGURE_DEPENDS "${VCOL_SAFE_DIR}/src/*.rs" "${VCOL_SAFE_DIR}/ffi/src/*.rs" "${VCOL_SAFE_DIR}/Cargo.*" "${VCOL_SAFE_DIR}/ffi/Cargo.toml")
+add_custom_command(OUTPUT "${VCOL_SAFE_LIB}" COMMAND ${CARGO} ${VCOL_SAFE_ARGS} DEPENDS ${VCOL_SAFE_SOURCES} VERBATIM)
+add_custom_target(vcol_safe_ffi DEPENDS "${VCOL_SAFE_LIB}")
+
 set(VCOL_LINK_LIBS
+    $<BUILD_INTERFACE:${VCOL_SAFE_LIB}>
+    $<INSTALL_INTERFACE:vcol_safe_ffi>
     ${ZSTD_LIBRARY}
     OpenSSL::Crypto
     ZLIB::ZLIB
@@ -44,7 +70,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND VCOL_LINK_LIBS ${CMAKE_DL_LIBS})
 endif()
 if(WIN32)
-    list(APPEND VCOL_LINK_LIBS advapi32)
+    list(APPEND VCOL_LINK_LIBS advapi32 ws2_32 userenv ntdll dbghelp)
 endif()
 
 function(vcol_configure_target tgt)
@@ -56,6 +82,8 @@ function(vcol_configure_target tgt)
             ${ZSTD_INCLUDE_DIR}
     )
     target_link_libraries(${tgt} PRIVATE ${VCOL_LINK_LIBS})
+    target_compile_definitions(${tgt} PRIVATE VCOL_SAFE_RUST)
+    add_dependencies(${tgt} vcol_safe_ffi)
     if(MSVC)
         target_compile_options(${tgt} PRIVATE /W3 /fp:precise)
     else()
@@ -91,11 +119,11 @@ elseif(VCOL_BUILD_STATIC)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(VCOL_PC_LIBS_PRIVATE "-lzstd -lcrypto -lz -lm -ldl -lpthread")
+    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -ldl -lpthread")
 elseif(WIN32)
-    set(VCOL_PC_LIBS_PRIVATE "-lzstd -lcrypto -lz -ladvapi32")
+    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp")
 else()
-    set(VCOL_PC_LIBS_PRIVATE "-lzstd -lcrypto -lz -lm -lpthread")
+    set(VCOL_PC_LIBS_PRIVATE "-lvcol_safe_ffi -lzstd -lcrypto -lz -lm -lpthread")
 endif()
 
 configure_file(
@@ -123,6 +151,8 @@ install(TARGETS ${VCOL_EXPORT_TARGETS}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+
+install(FILES "${VCOL_SAFE_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 # vcol.h includes "utils/utils.h" and "db/db.h", which includes the other two
 install(FILES vcol/src/vcol/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/utils)

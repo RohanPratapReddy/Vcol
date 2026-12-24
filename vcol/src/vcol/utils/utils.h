@@ -272,12 +272,17 @@ typedef struct {
     VuLimits limits;                            /* 0 fields: 4 GiB of file, 65,536 columns, rows and values as many as fit */
     int parts;                                  /* 1: check in parts, when they are read, where the file allows it */
     int no_nan;                                 /* 1: NaN and infinities are refused */
-    int any_profile;                            /* 1: compressed files too, with every check there is, but not without risk: their decoders run */
 } W5SafeOpt;
 /* reads the file into private memory, checks every byte and value of it there, and gives a table of that copy: what was checked is what is read, whatever happens to the
  * file. fp: the fingerprint of the key that signed it, or "" */
 W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen);
 W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen);      /* b: malloc'ed, freed with the table or on error. No signature */
+
+/* The reader in Rust, _safe/ (libvcol_safe_ffi.a): w5set_open_safe always has it check the whole file first; no C code looks at a byte that it did not accept. There is no
+ * way around it: a library that was compiled without it (VCOL_SAFE_RUST not defined) refuses every file here */
+typedef struct { uint64_t max_file_bytes, max_rows, max_columns, max_decoded, no_nan; } VcolSafeLimits;       /* 0: the default */
+typedef void (*VcolSafeHasher)(const uint8_t *p, size_t n, uint8_t out[32]);                                  /* SHA-256; NULL: that of the reader */
+int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeLimits *l, VcolSafeHasher h, char *err, size_t errlen);      /* 0: every byte and value is right */
 
 /* ================================================================ 8b. masking, personal data, ages */
 

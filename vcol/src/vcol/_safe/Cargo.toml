@@ -1,4 +1,6 @@
 [workspace]
+members = ["ffi"]
+exclude = ["fuzz"]
 
 [package]
 name = "vcol-safe"
@@ -27,3 +29,5 @@ hkdf = { version = "0.12.4", optional = true }
 
 [profile.release]
 overflow-checks = true
+lto = true
+codegen-units = 1

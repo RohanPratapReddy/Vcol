@@ -2941,16 +2941,16 @@ static PyObject *py_open(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     return PyObject_Call((PyObject *)&PyVcolTableType, args, kw);
 }
 
-/* open_safe(path, keys, schema (JSON), parts, no_nan, any_profile, limits) -> Table, with the fingerprint of the key that signed the file */
+/* open_safe(path, keys, schema (JSON), parts, no_nan, limits) -> Table, with the fingerprint of the key that signed the file */
 static PyObject *py_open_safe(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
-    static char *kwlist[] = {"path", "keys", "schema", "sig_path", "parts", "no_nan", "any_profile", "limits", NULL};
+    static char *kwlist[] = {"path", "keys", "schema", "sig_path", "parts", "no_nan", "limits", NULL};
     const char *path = NULL, *schema = NULL, *sig = NULL;
     PyObject *keys = Py_None, *lim = Py_None, *seq = NULL;
     Py_ssize_t sl = 0;
     W5SafeOpt o = {0};
     VuSchema sc = {0};
     char err[512] = "", fp[65] = "";
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Oz#zpppO", kwlist, &path, &keys, &schema, &sl, &sig, &o.parts, &o.no_nan, &o.any_profile, &lim)) return NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Oz#zppO", kwlist, &path, &keys, &schema, &sl, &sig, &o.parts, &o.no_nan, &lim)) return NULL;
     if (lim != Py_None) {
         static const char *const names[] = {"max_file_bytes", "max_rows", "max_columns", "max_decoded"};
         uint64_t v64[4] = {0};

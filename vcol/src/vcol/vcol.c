@@ -36537,31 +36537,39 @@ static W5Many *sf_table(W5R *r, int profile) {
     w5set_build_colmap(s);
     return s;
 }
+/* the reader in Rust sees the bytes before any code here does. Only SHA-256 comes from here, for its speed: it reads the bytes as numbers and nothing else. -> -1 refused; 0 every
+ * byte and value was checked; 1 the function says that it checked nothing (that of tests/safe.c, which tests the rules in C): then all of it is checked here */
+static void sf_hash(const uint8_t *p, size_t n, uint8_t out[32]) { v9_sha256(p, n, out); }
+static int sf_rust(const uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
+#ifdef VCOL_SAFE_RUST
+    VcolSafeLimits l = {o->limits.max_file_bytes ? o->limits.max_file_bytes : len, o->limits.max_rows, o->limits.max_columns, o->limits.max_decoded, o->no_nan != 0};
+    char e[300] = "";
+    int rc = vcol_safe_check(b, (size_t)len, &l, sf_hash, e, sizeof e);
+    return rc == 0 || rc == 1 ? rc : box_fail(err, errlen, "%s", e[0] ? e : "not a safe file");
+#else
+    (void)b; (void)len; (void)o; (void)sf_hash;
+    return box_fail(err, errlen, "this library was built without the safe reader in Rust, so it opens no files from others");
+#endif
+}
 W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
     static const W5SafeOpt none;
     if (!o) o = &none;
     if (err && errlen) err[0] = 0;
-    int profile = o->any_profile ? 2 : 0;
+    int here = sf_rust(b, len, o, err, errlen);
+    if (here < 0) { free(b); return NULL; }
     if (len >= 72 && !memcmp(b + len - 8, "TRLCVCLV", 8)) { sf_no(err, errlen, "S1: a table with changes or a database; compact it or write it again"); free(b); return NULL; }
-    if (len >= 72 && !memcmp(b + len - 8, "CEFVCEFV", 8)) {
-        if (!o->any_profile) { sf_no(err, errlen, "S1: it has an error correction block"); free(b); return NULL; }
-        len = w5_fec_logical_end_buf(b, len);
-    }
+    if (len >= 72 && !memcmp(b + len - 8, "CEFVCEFV", 8)) { sf_no(err, errlen, "S1: it has an error correction block"); free(b); return NULL; }
     V5File *f = (V5File *)calloc(1, sizeof *f);
     if (!f) { free(b); box_fail(err, errlen, "out of memory"); return NULL; }
     f->owned = b; f->mem = b; f->len = len; f->fd = -1;
-    if (!(f = open_common(f, profile | V5_KNOWS, err, errlen))) return NULL;
+    if (!(f = open_common(f, 0 | V5_KNOWS, err, errlen))) return NULL;
     uint32_t *kids = NULL;
-    if (!o->any_profile) {
-        int bad = sf_rules(f, &o->limits, &kids, err, errlen) || sf_all(f, kids, o->no_nan, err, errlen);
-        free(kids);
-        if (bad) { v5_close(f); return NULL; }
-    }
+    int bad = sf_rules(f, &o->limits, &kids, err, errlen) || (here && sf_all(f, kids, o->no_nan, err, errlen));      /* the same bytes in the same memory: once is enough */
+    free(kids);
+    if (bad) { v5_close(f); return NULL; }
     W5R *r = opened(f, err, errlen);
     if (!r) return NULL;
-    if (o->any_profile && ((o->limits.max_columns && w5r_ncols(r) > o->limits.max_columns) || (o->limits.max_rows && w5r_rows(r) > o->limits.max_rows))) { box_fail(err, errlen, "limit: too many rows or columns"); w5r_close(r); return NULL; }
-    if (o->any_profile && w5r_verify(r, err, errlen)) { w5r_close(r); return NULL; }
-    W5Many *s = sf_table(r, profile);
+    W5Many *s = sf_table(r, 0);
     if (o->schema && sf_schema(s, o->schema, err, errlen)) { w5set_close(s); return NULL; }
     return s;
 }

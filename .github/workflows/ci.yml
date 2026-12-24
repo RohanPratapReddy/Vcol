@@ -77,6 +77,7 @@ jobs:
             MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             export CC=gcc
+            rustup target add x86_64-pc-windows-gnu      # libraries that this gcc can link
           fi
           export ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include"
           export ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"

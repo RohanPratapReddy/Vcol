@@ -132,6 +132,25 @@ impl Table {
         Ok(Self { ptr })
     }
 
+    /// A file from anyone (written with `safe`): the reader in Rust checks every byte and value of a private copy before C code sees it.
+    /// `keys`: public key files, one of which must have signed it (`path` + ".sig"); empty: not asked for. -> the table and the key that signed.
+    pub fn open_safe(path: impl AsRef<Path>, keys: &[&Path]) -> Result<(Self, Option<String>)> {
+        let cp = c_path(path)?;
+        let keys = keys.iter().map(c_path).collect::<Result<Vec<_>>>()?;
+        let list: Vec<*const c_char> = keys.iter().map(|k| k.as_ptr()).collect();
+        let o = vcol_sys::W5SafeOpt {
+            keys: if list.is_empty() { ptr::null() } else { list.as_ptr() }, nkeys: list.len() as u32, sig_path: ptr::null(), schema: ptr::null(),
+            limits: vcol_sys::VuLimits { max_file_bytes: 0, max_rows: 0, max_decoded: 0, max_columns: 0 }, parts: 0, no_nan: 0,
+        };
+        let (mut err, mut fp) = ([0 as c_char; 512], [0 as c_char; 65]);
+        let ptr = unsafe { vcol_sys::w5set_open_safe(cp.as_ptr(), &o, fp.as_mut_ptr(), err.as_mut_ptr(), err.len()) };
+        if ptr.is_null() {
+            return Err(err_from_buf(&err));
+        }
+        let by: String = fp.iter().take_while(|&&c| c != 0).map(|&c| c as u8 as char).collect();
+        Ok((Self { ptr }, (!by.is_empty()).then_some(by)))
+    }
+
     /// The table as it was right before change `version` (0: as it is now).
     pub fn open_at(path: impl AsRef<Path>, version: u64) -> Result<Self> {
         let cp = c_path(path)?;
@@ -1118,6 +1137,20 @@ mod tests {
         assert!(versions(&p).unwrap().is_empty());
         let _ = std::fs::remove_file(p.with_extension("vcol.lock"));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn files_from_others_go_through_the_safe_reader() {
+        let normal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dmp/conformance/numeric.vcol");
+        if normal.exists() {
+            let e = Table::open_safe(&normal, &[]).err().expect("a normal file is not a safe one");
+            assert!(!e.to_string().contains("built without"), "{e}");
+        }
+        let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dmp/build/safe_files/good-300-0.vcol");
+        if good.exists() {
+            let (t, by) = Table::open_safe(&good, &[]).unwrap();
+            assert_eq!((t.rows(), by), (300, None));
+        }
     }
 
     #[test]

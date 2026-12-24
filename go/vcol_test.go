@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,24 @@ func TestYearRoundtrip(t *testing.T) {
 		if bce != (y < 0) {
 			t.Fatalf("YearDecode(%d) bce=%v", y, bce)
 		}
+	}
+}
+
+func TestOpenSafe(t *testing.T) {
+	good := filepath.Join("..", ".dmp", "build", "safe_files", "good-300-0.vcol")
+	if _, err := os.Stat(good); err == nil {
+		tbl, by, err := OpenSafe(good)
+		if err != nil || by != "" || tbl.Rows() != 300 {
+			t.Fatalf("OpenSafe: %v, signed by %q", err, by)
+		}
+		tbl.Close()
+	}
+	bad := filepath.Join(t.TempDir(), "bad.vcol")
+	if err := os.WriteFile(bad, []byte("not a file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenSafe(bad); err == nil || strings.Contains(err.Error(), "built without") {
+		t.Fatalf("a bad file: %v", err)
 	}
 }
 

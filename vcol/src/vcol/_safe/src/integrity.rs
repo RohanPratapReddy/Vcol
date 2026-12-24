@@ -1,6 +1,6 @@
 //! SHA-256, CRC-32 and the list of hashes `vcol.hashes` (SPEC-SAFE 4.1).
 use crate::error::{bad, need, Error, Result};
-use crate::format::{hash_at, num, slice, u32_at, u64_at, up, zero};
+use crate::format::{hash_at, num, slice, u32_at, u64_at, zero};
 use crate::header::{Layout, Part};
 use sha2::{Digest, Sha256};
 
@@ -9,6 +9,8 @@ pub type Hash = [u8; 32];
 pub fn sha256(data: &[u8]) -> Hash {
     Sha256::digest(data).into()
 }
+/// A function that computes SHA-256.
+pub type Sha256Fn = fn(&[u8]) -> Hash;
 pub fn check_sha256(data: &[u8], want: &[u8], region: &'static str) -> Result<()> {
     need!(sha256(data)[..] == *want, Error::DigestMismatch { region });
     Ok(())
@@ -147,8 +149,9 @@ pub fn record(layout: &Layout) -> Result<Option<&[u8]>> {
     slice(x, 51, len).map(Some)
 }
 
-/// Length of a structure padded to 8 bytes.
+/// Zeros up to a multiple of 8 bytes.
+#[cfg(feature = "writer")]
 pub(crate) fn pad8(b: &mut Vec<u8>) {
-    let n = up(b.len() as u64, 8).unwrap_or(0) as usize;
+    let n = b.len().next_multiple_of(8);
     b.resize(n, 0);
 }

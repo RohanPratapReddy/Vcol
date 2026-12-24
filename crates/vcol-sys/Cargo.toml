@@ -8,3 +8,7 @@ description = "Low-level FFI bindings to the vcol v5 C11 columnar storage librar
 links = "vcol"
 build = "build.rs"
 include = ["build.rs", "src/**", "csrc/**"]
+
+# the safe reader that vcol.c calls before it looks at a file from others
+[dependencies]
+vcol-safe-ffi = { version = "0.1.0", path = "../../vcol/src/vcol/_safe/ffi" }

@@ -8,9 +8,13 @@ Needs a C11 compiler, zstd headers (with ZDICT), zlib, and OpenSSL libcrypto.
 Release wheels set ``VCOL_STATIC_ZSTD=1`` and ``VCOL_ZSTD_PREFIX`` to a prefix
 produced by ``vcol/src/py/libzstd.py``. ``VCOL_OPENSSL_PREFIX``
 points at a keg-only OpenSSL (Homebrew ``openssl@3``).
+
+``open_safe`` has every file checked by a reader in Rust (vcol/src/vcol/_safe) before C code sees it, so cargo (Rust 1.85 or
+newer, https://rustup.rs) is needed too. There is no build without it. ``VCOL_RUST_TARGET``: another target than that of cargo.
 """
 import os
 import shutil
+import subprocess
 import sys
 
 from setuptools import Extension, setup
@@ -75,6 +79,27 @@ def static_zstd():
     )
 
 
+def rust_check():
+    """The static library with vcol_safe_check, built from _safe/."""
+    cargo = shutil.which("cargo") or shutil.which("cargo", path=os.path.join(os.path.expanduser("~"), ".cargo", "bin"))
+    if not cargo:
+        raise SystemExit("vcol needs Rust for its safe reader, and cargo was not found: https://rustup.rs")
+    out = os.environ.get("CARGO_TARGET_DIR") or os.path.join(REPO, "build", "vcol-safe")
+    cmd = [cargo, "build", "--release", "--locked", "-p", "vcol-safe-ffi", "--target-dir", out,
+           "--manifest-path", os.path.join(REPO, "vcol", "src", "vcol", "_safe", "Cargo.toml")]
+    target = os.environ.get("VCOL_RUST_TARGET", "").strip() or ("x86_64-pc-windows-gnu" if is_mingw else "")
+    if target:
+        cmd += ["--target", target]
+        out = os.path.join(out, target)
+    if subprocess.call(cmd):
+        raise SystemExit("vcol: the safe reader in Rust could not be built")
+    for name in ("libvcol_safe_ffi.a", "vcol_safe_ffi.lib"):
+        lib = os.path.join(out, "release", name)
+        if os.path.isfile(lib):
+            return lib
+    raise SystemExit("vcol: cargo built no static library in " + out)
+
+
 class BuildPy(build_py):
     """Keep build helpers out of the installed ``vcol`` package."""
 
@@ -104,6 +129,13 @@ class BuildExt(build_ext):
                     self.compiler.compile_options_debug = [
                         f for f in self.compiler.compile_options_debug if f != "/GL"
                     ]
+        lib = rust_check()                       # here, so that sdist and metadata do not need cargo
+        for e in self.extensions:
+            e.extra_objects = list(e.extra_objects) + [lib]
+            if sys.platform == "win32":          # what Rust's standard library asks for
+                e.libraries = list(e.libraries) + ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"]
+            elif sys.platform.startswith("linux"):
+                e.libraries = list(e.libraries) + ["gcc_s"]
         build_ext.build_extensions(self)
 
 
@@ -114,7 +146,7 @@ zlib_prefix = _prefix("VCOL_ZLIB_PREFIX")
 
 include_dirs = [SRC]
 library_dirs = []
-define_macros = []
+define_macros = [("VCOL_SAFE_RUST", "1")]
 is_win = sys.platform == "win32"
 is_bsd = sys.platform.startswith(("freebsd", "openbsd", "netbsd", "dragonfly"))
 is_mingw = is_win and (os.environ.get("CC", "").endswith("gcc") or os.environ.get("VCOL_MINGW") == "1")

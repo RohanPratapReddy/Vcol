@@ -82,13 +82,13 @@ fn main() {
 
     let mut cmd = Command::new(&cc);
     if is_msvc {
-        cmd.arg("/nologo").arg("/c").arg("/O2").arg("/std:c11").arg("/fp:precise");
+        cmd.arg("/nologo").arg("/c").arg("/O2").arg("/std:c11").arg("/fp:precise").arg("/DVCOL_SAFE_RUST");
         for d in &include_dirs {
             cmd.arg(format!("/I{}", d.display()));
         }
         cmd.arg(&src_c).arg(format!("/Fo{}", obj.display()));
     } else {
-        cmd.arg("-O2").arg("-std=gnu11").arg("-fPIC").arg("-ffp-contract=off");
+        cmd.arg("-O2").arg("-std=gnu11").arg("-fPIC").arg("-ffp-contract=off").arg("-DVCOL_SAFE_RUST");
         cmd.arg("-Wno-missing-field-initializers");
         for d in &include_dirs {
             cmd.arg(format!("-I{}", d.display()));

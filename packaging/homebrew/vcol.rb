@@ -6,6 +6,7 @@ class Vcol < Formula
   license "MIT"
 
   depends_on "cmake" => :build
+  depends_on "rust" => :build
   depends_on "openssl@3"
   depends_on "zstd"
 

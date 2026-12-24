@@ -11,12 +11,13 @@ REPO        := $(abspath $(TOP)/..)
 VERSION      = 0.0.0
 CC          ?= gcc
 CFLAGS      ?= -O2
-WARN         = -Wall -Wextra -Werror -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off
+WARN         = -DVCOL_SAFE_RUST -Wall -Wextra -Werror -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off
 ZSTD_CFLAGS ?=
 ZSTD_LIBS   ?= -lzstd
 UNAME_S     := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp
+    RUST_TARGET ?= x86_64-pc-windows-gnu
     PICFLAG  =
 else ifneq (,$(filter Darwin FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S)))
     LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -lpthread
@@ -31,7 +32,16 @@ B            = $(REPO)/.dmp/build
 BYTE_FILES  ?= $(REPO)/.dmp/conformance/arrays_media.vcol $(REPO)/.dmp/conformance/lzma_optimize.vcol
 CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
 
+# the reader in Rust that every file from others goes through first (w5set_open_safe). Needs cargo
+SAFE = $(TOP)/src/vcol/_safe
+RUST = $(B)/rust/$(if $(RUST_TARGET),$(RUST_TARGET)/)release/libvcol_safe_ffi.a
+SYSLIBS := $(LIBS)
+override LIBS := $(RUST) $(LIBS)
+$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs) $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
+	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
+
 all: lib
+$(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe asan fuzz replay install: $(RUST)
 
 $(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h $(TOP)/src/vcol/utils/utils.c $(TOP)/src/vcol/utils/utils.h $(wildcard $(TOP)/src/vcol/db/*.[ch] $(TOP)/src/vcol/db/*/*.[ch] $(TOP)/src/vcol/porting/golang/*.[ch] $(TOP)/src/vcol/porting/rust/*.[ch])
 	mkdir -p $(B)
@@ -49,7 +59,7 @@ $(B)/lib/libvcol.so: $(B)/vcol.o
 
 $(B)/lib/vcol.pc: $(TOP)/Makefile
 	mkdir -p $(B)/lib
-	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: $(LIBS)\nCflags: -I$${includedir}\n' > $@
+	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: -lvcol_safe_ffi $(SYSLIBS)\nCflags: -I$${includedir}\n' > $@
 
 # the independent checker and the program that compares both readers
 $(B)/check.o: $(TOP)/src/vcol/checks/check.c $(TOP)/src/vcol/checks/check.h
@@ -67,19 +77,26 @@ $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 
 # safe files (.dmp/SPEC-SAFE.md); the samples and their verdicts stay in $(B)/safe_files for the Rust reader
 $(B)/safe: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DC_ALONE $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+
+# the same tests with the reader in Rust in front, as it always is outside of $(B)/safe; then that reader's own tests
+$(B)/safe_rust: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+rust-check: $(B)/safe $(B)/safe_rust
+	cd $(REPO) && $(B)/safe $(B)/safe_files && $(B)/safe_rust $(B)/safe_files_rust
+	VCOL_SAFE_FILES=$(B)/safe_files cargo test --release --locked --all-features --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)
-	cd $(REPO) && $(B)/safe $(B)/safe_files
+	$(MAKE) -f $(TOP)/Makefile --no-print-directory rust-check
 
 SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 asan: $(B)/make_vectors
@@ -116,6 +133,7 @@ install: all
 	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
+	install -m 644 $(RUST) $(DESTDIR)$(PREFIX)/lib/libvcol_safe_ffi.a
 	install -m 644 $(B)/lib/vcol.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/vcol.pc
 	install -m 644 $(TOP)/src/vcol/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
 	install -m 644 $(TOP)/src/vcol/utils/utils.h $(DESTDIR)$(PREFIX)/include/utils/utils.h
@@ -128,4 +146,5 @@ install: all
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib vectors check asan fuzz replay install clean
+
+.PHONY: all lib vectors check rust-check asan fuzz replay install clean
