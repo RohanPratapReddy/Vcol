@@ -8,6 +8,7 @@
 #ifndef VCOL_GOPORT_H
 #define VCOL_GOPORT_H
 #include "../../vcol.h"
+#include "../logport.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +40,11 @@ int vgo_redis_open(VgoDb *d, int sync, uint64_t memory, VdbRedis **out, char *er
 /* words: for every word u32 length and bytes. Waits by itself (BLPOP ..) until vgo_stop. out: the answer in RESP */
 int vgo_redis(VdbRedisConn *c, const uint8_t *words, uint64_t n, VgoOut *out, char *err, size_t errlen);
 void vgo_redis_mail(VdbRedisConn *c, VgoOut *out);                    /* messages of channels that came in, RESP; nothing: n = 0 */
+
+/* log and audit trail: vcol_port_log with options that need no zero at the end. Crash reports are refused: the runtime of Go uses SIGSEGV itself.
+ * vgo_start: once, before anything else (init of the package): from then on neither a call nor VCOL_CRASH installs signal handlers in this process */
+void vgo_start(void);
+int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

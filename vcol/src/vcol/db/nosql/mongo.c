@@ -2326,7 +2326,16 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
     xm_free(&mem);
     return rc;
 }
-int vdb_mongo(Vdb *d, const char *command, uint64_t n, WJBuf *reply, char *err, size_t errlen) {
+/* the name of a command for the log: its first key. Nothing else of it is written there */
+static const char *mc_shape(const char *s, uint64_t n, char *out, size_t cap) {
+    uint64_t k = 0; size_t m = 0;
+    while (s && k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r' || s[k] == '{')) k++;
+    if (!s || k >= n || (s[k] != '"' && s[k] != '\'')) return NULL;
+    for (k++; k < n && isalpha((unsigned char)s[k]) && m + 1 < cap; k++) out[m++] = s[k];
+    out[m] = 0;
+    return m && k < n && (s[k] == '"' || s[k] == '\'') ? out : NULL;
+}
+static int vdb_mongo_go(Vdb *d, const char *command, uint64_t n, WJBuf *reply, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!command || !reply) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (n > (64u << 20)) return vu_fail(err, errlen, VU_E_LIMIT, "a command can have 64 MiB");
@@ -2340,4 +2349,14 @@ int vdb_mongo(Vdb *d, const char *command, uint64_t n, WJBuf *reply, char *err, 
         if (again == 2) hard = 1; else { if (v9_random_bytes(&z, 1)) z = 7; v9_sleep_ms((1u << k) + z % (1u << k)); }
         err[0] = 0;
     }
+}
+int vdb_mongo(Vdb *d, const char *command, uint64_t n, WJBuf *reply, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_MONGO, err, errlen);
+    int rc_ = vdb_mongo_go(d, command, n, reply, err, errlen);
+    char shape[48];
+    if (c_.on && !c_.was && VCOL_LOG_ON(VCOL_SUB_MONGO, rc_ < 0 ? VCOL_LVL_ERROR : VCOL_LVL_DEBUG)) c_.what = mc_shape(command, n, shape, sizeof shape);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }

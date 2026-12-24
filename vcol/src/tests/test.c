@@ -636,6 +636,12 @@ static void test_timetree(void) {
     free(found);
     w5r_close(r);
     free(ts);
+    /* a level that says 2^30 + 1 entries: four times that is 4 in 32 bits */
+    uint8_t big[40] = {0}; uint16_t two = 3; uint32_t many = (1u << 30) + 1, one = 1, left = many; size_t end = 26;
+    memcpy(big, "DTR5", 4); big[4] = 1; memcpy(big + 6, &two, 2); memcpy(big + 8, &many, 4); memcpy(big + 16, &one, 4); memcpy(big + 20, &many, 4);
+    for (; left > 127; left >>= 7) big[end++] = (uint8_t)(left | 128);
+    big[end++] = (uint8_t)left;
+    CHECK(w5tt_open(big, end + 8, e, sizeof e) == NULL, "tt with more entries than bytes");
 }
 
 static void test_semantic_strings(void) {

@@ -9,6 +9,7 @@
 #ifndef VCOL_RSPORT_H
 #define VCOL_RSPORT_H
 #include "../../vcol.h"
+#include "../logport.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -33,6 +34,23 @@ int32_t vrs_redis_tick(VdbRedis *s, VrsErr *e);
 int32_t vrs_redis_flush(VdbRedis *s, VrsErr *e);
 int32_t vrs_redis_close(VdbRedis *s, VrsErr *e);                      /* after an error s is still there: again, or vdb_redis_abandon */
 int32_t vrs_redis(VdbRedisConn *c, const VrsStr *words, uint32_t n, WJBuf *out, VrsErr *e);      /* waits by itself until the flag of vrs_limits; out: RESP. Messages of channels: vdb_redis_mail */
+
+/* log, audit trail, crash reports. options: JSON as in logport.h */
+int32_t vrs_log(int32_t what, VrsStr options, WJBuf *out, VrsErr *e);
+/* a record for a function of the program; all of it is only there during the call. raw: for vrs_log_field */
+typedef struct {
+    uint64_t wall_ns, seq, trace_id, span_id;
+    const void *raw;
+    VrsStr message, subsystem, code, file, func;                       /* code: the class of an error, or nothing */
+    int32_t level, sys_errno;                                          /* level: 1 trace, 2 debug, 3 info, 4 warn, 5 error, 6 fatal */
+    uint32_t line, pid, tid;
+} VrsLogRecord;
+typedef struct { VrsStr name, text; int64_t i; uint64_t u; double f; int32_t type; } VrsLogField;      /* type: 1 text, 3 i, 4 u, 5 f, 6 boolean in i */
+int32_t vrs_log_field(const void *raw, uint32_t *at /* 0 for the first */, VrsLogField *out);      /* 1, or 0: no more */
+/* one record at a time, by the writer thread (with "sync": by the thread that logs). Not 0: it could not take it. It must not unwind. Starts the log as vcol_port_log_to does.
+ * done: once, when nobody uses ctx any more; also when this call fails */
+typedef int32_t (*VrsLogFn)(void *ctx, const VrsLogRecord *r);
+int32_t vrs_log_to(VrsStr levels, VrsLogFn fn, void (*done)(void *ctx), void *ctx, VrsErr *e);
 
 #ifdef __cplusplus
 }

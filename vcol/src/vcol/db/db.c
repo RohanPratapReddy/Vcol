@@ -44,6 +44,7 @@ typedef struct VReg {
     uint8_t id[16]; uint32_t next_db, flags, head_len; uint8_t *head; uint64_t dead, salt;
     VrDb *db; uint32_t ndb; VrPage *pg; uint32_t npg;
     VrSpan *gone; uint32_t ngone;                                    /* dead segments that may still hold old values */
+    uint64_t freed;                                                  /* bytes that became dead since the last commit */
     int wal_new;                                                     /* 1: the WAL is still called .wal.new */
     uint64_t wal_end, wal_txn, wal_first; uint32_t wal_crc;
 } VReg;
@@ -205,11 +206,14 @@ static int vr_db_in(const VReg *r, VrDb *d, char *err, size_t errlen) {
 }
 static int vr_head(const VReg *r, VrTab *t, char *err, size_t errlen) {
     if (t->name) return VU_OK;
-    if (t->head_len < 8 || t->head_len > 2 * VR_JSON_MAX + 64 || !(t->head = vr_get(r, t->head_off, t->head_len, t->head_crc, "a table head", err, errlen))) return t->head_len < 8 || t->head_len > 2 * VR_JSON_MAX + 64 ? VR_BAD("bad table head") : VU_E_CORRUPT;
-    uint64_t j = box_g32(t->head), b = box_g32(t->head + 4);
-    if (8 + j + b != t->head_len) return VR_BAD("bad table head");
-    t->name = vj_text(t->head + 8, j, "name");
-    return t->name ? VU_OK : VR_BAD("bad registry: a table without a name");
+    if (t->head_len < 8 || t->head_len > 2 * VR_JSON_MAX + 64) return VR_BAD("bad table head");
+    uint8_t *h = vr_get(r, t->head_off, t->head_len, t->head_crc, "a table head", err, errlen);
+    if (!h) return VU_E_CORRUPT;
+    uint64_t j = box_g32(h), b = box_g32(h + 4);
+    if (8 + j + b != t->head_len) { free(h); return VR_BAD("bad table head"); }
+    if (!(t->name = vj_text(h + 8, j, "name"))) { free(h); return VR_BAD("bad registry: a table without a name"); }
+    free(t->head); t->head = h;
+    return VU_OK;
 }
 static int vr_segs(const VReg *r, VrTab *t, char *err, size_t errlen) {
     if (t->segs_in) return VU_OK;
@@ -534,6 +538,7 @@ static void vr_head_member(VrTab *t, const char *key, const char *val, uint64_t 
     free(o.p);
 }
 static void vr_gone(VReg *r, uint64_t off, uint64_t len) {
+    r->freed += len;
     if (r->ngone && r->gone[r->ngone - 1].off + r->gone[r->ngone - 1].len == off) { r->gone[r->ngone - 1].len += len; return; }
     r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone);
     r->gone[r->ngone++] = (VrSpan){off, len};
@@ -697,6 +702,7 @@ typedef struct VTx {
     uint64_t wal_pos; uint32_t wal_crc;
     VPend *pend; uint32_t npend;
     int left;                                                        /* old bytes are still there: somebody reads */
+    int moves;                                                       /* a checkpoint that was asked for: nothing is new */
     int later; uint64_t flush;                                       /* later: who began this flushes the WAL up to flush after the lock is gone */
 } VTx;
 static __thread VTx *vt_tx;
@@ -710,7 +716,7 @@ static int vt_readers(const char *path) {
     char *f = vt_file(path), *l = vu_join(f, ".readers");
     int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
     free(f); free(l);
-    if (fd >= 0) { int rc; while ((rc = v9_flock_sh(fd)) && errno == EINTR) {} if (rc) { v9_close_fd(fd); fd = -1; } }
+    if (fd >= 0) { int rc; while ((rc = VCOL_FLOCK_SH(fd, "readers")) && errno == EINTR) {} if (rc) { v9_close_fd(fd); fd = -1; } }
     return fd;                                                       /* no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
 }
 static int vt_reload(VTx *x, char *err, size_t errlen) {
@@ -726,6 +732,10 @@ static int vt_reload(VTx *x, char *err, size_t errlen) {
 static int vt_clean(VTx *x, char *err, size_t errlen) {
     V9Stat st;
     if (v9_fstat(x->r->fd, &st)) return VU_SYS(x->file);
+    if ((uint64_t)st.st_size > x->r->end && VCOL_LOG_ON(VCOL_SUB_WAL, VCOL_LVL_WARN)) {
+        const vcol_kv kv[2] = {{"path", VCOL_KV_NAME, {.s = x->file}}, {"bytes", VCOL_KV_U64, {.u = (uint64_t)st.st_size - x->r->end}}};
+        vcol_log_fields_at(VCOL_LVL_WARN, VCOL_SUB_WAL, __FILE__, __LINE__, __func__, "a writer did not finish; what it left behind the last commit is cut off", kv, 2);
+    }
     if ((uint64_t)st.st_size > x->r->end && (v9_ftruncate(x->r->fd, x->r->end) || v9_fsync(x->r->fd))) return VU_SYS(x->file);
     if (x->r->walfd >= 0) {
         if (x->r->wal_new) { char *a = vu_join(x->file, ".wal.new"), *b = vu_join(x->file, ".wal"); int bad = v9_rename_replace(a, b); free(a); free(b); if (bad) return VU_SYS(x->file); x->r->wal_new = 0; }
@@ -759,6 +769,7 @@ static int vt_take_lock(const char *file, W5Lock *l, char *err, size_t errlen) {
     for (uint32_t t = 0;; t += 2) {
         if (!lock_file(file, l, e, sizeof e)) return VU_OK;
         if (!strstr(e, "another writer") || t >= most) break;
+        if (!t) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
         v9_sleep_ms(2);
     }
     return vu_fail(err, errlen, strstr(e, "another writer") || strstr(e, "a reader") ? VU_E_BUSY : vu_classify(0, e), "%s", e);
@@ -846,13 +857,13 @@ static void vt_erase(VTx *x, int old_wal) {
     char *l = vu_join(x->file, ".readers");
     int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
     free(l);
-    if (fd < 0 || v9_flock_ex(fd, 1)) { x->left = 1; if (fd >= 0) v9_close_fd(fd); return; }
+    if (fd < 0 || VCOL_FLOCK(fd, 1, "readers")) { x->left = 1; if (fd >= 0) v9_close_fd(fd); return; }
     int bad = 0;
     for (uint32_t k = 0; k < x->r->ngone && !bad; k++) if (!vt_wiped(x->r->fd, &x->r->gone[k])) bad = vt_wipe(x->r->fd, x->r->gone[k].off, x->r->gone[k].len);
     if (v9_fsync(x->r->fd) || bad) x->left = 1;
     V9Stat st;
     if (old_wal >= 0 && !v9_fstat(old_wal, &st) && st.st_size > 0 && (vt_wipe(old_wal, 0, (uint64_t)st.st_size) || v9_fsync(old_wal))) x->left = 1;
-    v9_funlock(fd); v9_close_fd(fd);
+    VCOL_FUNLOCK(fd); v9_close_fd(fd);
 }
 static int vt_references(VTx *x, char *err, size_t errlen);
 /* One flush for many commits: a commit is written under the writers' lock and flushed after it was given back. Threads that wait for the same WAL stand at one mutex; who gets
@@ -860,33 +871,39 @@ static int vt_references(VTx *x, char *err, size_t errlen);
 typedef struct VFlush { uint64_t salt, want, done; int refs, bad; pthread_mutex_t mu; struct VFlush *next; } VFlush;
 static VFlush *vf_all;
 static pthread_mutex_t vf_mu = PTHREAD_MUTEX_INITIALIZER;
-static int vf_failed(uint64_t salt) { int bad = 0; pthread_mutex_lock(&vf_mu); for (VFlush *f = vf_all; f; f = f->next) bad |= f->salt == salt && f->bad; pthread_mutex_unlock(&vf_mu); return bad; }
+static int vf_failed(uint64_t salt) { int bad = 0; VCOL_LOCK(&vf_mu, "wal flushes"); for (VFlush *f = vf_all; f; f = f->next) bad |= f->salt == salt && f->bad; VCOL_UNLOCK(&vf_mu); return bad; }
+static int vf_sync(int fd) { vcol_timer t = vlog_clock(VCOL_OP_WAL_FLUSH); int rc = v9_fsync(fd); vcol_latency_end(&t, rc != 0); return rc; }
 static int vf_flush(int fd, uint64_t salt, uint64_t to) {            /* -> 0 when everything before to is on the disk */
-    pthread_mutex_lock(&vf_mu);
+    VCOL_LOCK(&vf_mu, "wal flushes");
     VFlush *f = vf_all;
     while (f && f->salt != salt) f = f->next;
     if (!f) { f = (VFlush *)edit_xcalloc(sizeof *f); f->salt = salt; pthread_mutex_init(&f->mu, NULL); f->next = vf_all; vf_all = f; }
     f->refs++;
     if (to > f->want) f->want = to;
-    pthread_mutex_unlock(&vf_mu);
-    pthread_mutex_lock(&f->mu);
+    VCOL_UNLOCK(&vf_mu);
+    VCOL_LOCK(&f->mu, "wal flush");
     if (!f->bad && f->done < to) {
-        pthread_mutex_lock(&vf_mu); uint64_t all = f->want; pthread_mutex_unlock(&vf_mu);
-        int bad = v9_fsync(fd) != 0;
-        pthread_mutex_lock(&vf_mu); if (bad) f->bad = 1; else f->done = all; pthread_mutex_unlock(&vf_mu);
+        VCOL_LOCK(&vf_mu, "wal flushes"); uint64_t all = f->want; VCOL_UNLOCK(&vf_mu);
+        int bad = vf_sync(fd) != 0;
+        VCOL_LOCK(&vf_mu, "wal flushes"); if (bad) f->bad = 1; else f->done = all; VCOL_UNLOCK(&vf_mu);
     }
     int rc = f->done >= to ? 0 : -1;
-    pthread_mutex_unlock(&f->mu);
-    pthread_mutex_lock(&vf_mu);
+    VCOL_UNLOCK(&f->mu);
+    VCOL_LOCK(&vf_mu, "wal flushes");
     if (!--f->refs && !f->bad) { VFlush **p = &vf_all; while (*p != f) p = &(*p)->next; *p = f->next; pthread_mutex_destroy(&f->mu); free(f); }
-    pthread_mutex_unlock(&vf_mu);
+    VCOL_UNLOCK(&vf_mu);
     return rc;
+}
+static void vt_counted(VTx *x, int commit) {                         /* what this state of the file added to the numbers of the log */
+    if (vlog_on()) { if (commit && !x->moves) vcol_count_add(VCOL_COUNT_COMMITS, 1); if (x->r->freed) vcol_count_add(VCOL_COUNT_DEAD_BYTES, x->r->freed); }
+    x->r->freed = 0;
 }
 static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     VReg *r = x->r;
     int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
     vt_pend_free(x);
     if (rc || (!x->touched && !(close_wal && r->salt))) return rc;
+    int news = x->touched;
     if (!x->to_file && x->wal_pos != r->wal_end) {                   /* all of it is in the WAL: the record that makes it count, and one flush */
         if (vf_failed(r->salt)) return vu_fail(err, errlen, VU_E_IO, "%s.wal could not be flushed before: close the database and look at the disk", x->file);
         WJBuf p = {0};
@@ -901,16 +918,20 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
         h[0] = 5; memcpy(h + 8, &r->wal_txn, 8); memcpy(h + 16, &p.n, 8);
         uint32_t c = vwl_crc(r->salt, x->wal_crc, h, p.p, p.n, NULL, 0);
         memcpy(h + 4, &c, 4);
-        if (wall(r->walfd, h, VWL_REC, x->wal_pos) || wall(r->walfd, p.p, p.n, x->wal_pos + VWL_REC) || (!x->normal && !x->later && v9_fsync(r->walfd))) rc = VU_SYS(x->file);
+        if (wall(r->walfd, h, VWL_REC, x->wal_pos) || wall(r->walfd, p.p, p.n, x->wal_pos + VWL_REC) || (!x->normal && !x->later && vf_sync(r->walfd))) rc = VU_SYS(x->file);
         x->wal_pos += VWL_REC + p.n;
         if (!rc && !x->normal && x->later) x->flush = x->wal_pos;
         free(p.p);
         if (rc) return rc;
+        VLOG_COUNT(VCOL_COUNT_WAL_BYTES, x->wal_pos - r->wal_end);
         r->wal_end = x->wal_pos; r->wal_crc = x->wal_crc = c; r->wal_txn++;
         for (uint32_t k = 0; k < r->ndb; k++) { r->db[k].bumped = 0; for (uint32_t q = 0; q < r->db[k].nt; q++) r->db[k].t[q].staged = r->db[k].t[q].bumped = 0; }
         x->touched = 0; done = 1;                                    /* it is a commit now, whatever becomes of the rest */
+        vt_counted(x, 1);
         if (r->wal_end < VWL_MAX_BYTES && r->wal_txn - r->wal_first < VWL_MAX_TXN && !close_wal) return VU_OK;
     }
+    vcol_timer clock = {0, VCOL_OP_CHECKPOINT};
+    if (r->walfd >= 0) clock = vlog_clock(VCOL_OP_CHECKPOINT);
     if ((rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
     uint32_t m = 0;
     for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
@@ -919,6 +940,8 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     if ((r->flags & 1) && !close_wal) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
     r->salt = salt;
     if ((rc = vr_write(r, r->fd, &x->pos, x->base, err, errlen))) goto bad;
+    VLOG_COUNT(VCOL_COUNT_BYTES_WRITTEN, x->pos - x->base);
+    vt_counted(x, news && !done);
     x->base = x->pos; x->flush = 0;                                  /* all of it is in the file, and flushed */
     /* the file names the new WAL now. Its old one is not needed by anybody who opens the file from here on */
     int old = r->walfd;
@@ -935,9 +958,18 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     x->wal_pos = r->wal_end; x->wal_crc = r->wal_crc;
     x->to_file = x->touched = x->noted = 0;
     vt_erase(x, old);
-    if (old >= 0) v9_close_fd(old);
+    if (old >= 0) {
+        v9_close_fd(old);
+        VLOG_COUNT(VCOL_COUNT_CHECKPOINTS, 1);
+        uint64_t ns = vcol_latency_end(&clock, 0);
+        if (vlog_on() && VCOL_LOG_ON(VCOL_SUB_WAL, VCOL_LVL_INFO)) {
+            const vcol_kv kv[2] = {{"path", VCOL_KV_NAME, {.s = x->file}}, {"us", VCOL_KV_U64, {.u = ns / 1000}}};
+            vcol_log_fields_at(VCOL_LVL_INFO, VCOL_SUB_WAL, __FILE__, __LINE__, __func__, "checkpoint", kv, 2);
+        }
+    }
     return VU_OK;
 bad:
+    vcol_latency_end(&clock, 1);
     if (!done) return rc;
     vt_cut(x);                                                       /* only the clean-up failed: the commit is in the WAL and stays there; the next writer tries again */
     if (vt_reload(x, err, errlen)) x->failed = 1;
@@ -973,7 +1005,7 @@ static int vt_there(const char *path) {
     if (gone) return -1;
     int lk = -1;
 #ifndef _WIN32
-    if (!vt_inside(path)) { f = vt_file(path); lk = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY); free(f); if (lk >= 0) v9_flock_sh(lk); }      /* not in the middle of a commit */
+    if (!vt_inside(path)) { f = vt_file(path); lk = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY); free(f); if (lk >= 0) VCOL_FLOCK_SH(lk, "file"); }      /* not in the middle of a commit */
 #endif
     VReg *r = vt_reg(path, &own, e, sizeof e);
     int rc = !r ? -2 : vt_find(r, path, &d, &t, e, sizeof e) ? -1 : t->nseg != 0;
@@ -1024,7 +1056,7 @@ static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err
 static char *vt_sole(const char *path, char *err, size_t errlen) {
     int lk = -1;
 #ifndef _WIN32
-    if (!vt_inside(path)) { lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) v9_flock_sh(lk); }
+    if (!vt_inside(path)) { lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) VCOL_FLOCK_SH(lk, "file"); }
 #endif
     int own;
     VReg *r = vt_reg(path, &own, err, errlen);
@@ -1891,7 +1923,7 @@ static int vt_fields(const char *file, const VReg *r, VrDb *d, VrTab *t, VuSchem
         w5set_close(s);
         return rc;
     }
-    if (t->parent != VR_NONE) { VrTab *up = vr_find_no(d, t->parent); return up ? vt_fields(file, r, d, up, o, err, errlen) : VR_BAD("a partition without its table"); }
+    if (t->parent != VR_NONE) { VrTab *up = vr_find_no(d, t->parent); return up && up->parent == VR_NONE ? vt_fields(file, r, d, up, o, err, errlen) : VR_BAD("a partition without its table"); }
     WJDoc j; int64_t x = vt_json(t, &j), c = ov_get(&j, x, "columns");
     WJBuf b = {0};
     if (c >= 0) { wj_dump(&j, (uint64_t)c, 0, &b); rc = vu_schema_parse(b.p, b.n, o, err, errlen); }
@@ -1913,7 +1945,7 @@ static int vt_lease_free(const char *file, char *err, size_t errlen) {      /* w
     char *lp = vu_join(file, ".lease"); int fd = v9_open(lp, (O_RDWR | O_CLOEXEC) | O_BINARY), no = 0;
     free(lp);
     if (fd < 0) return VU_OK;
-    if (v9_flock_ex(fd, 1)) no = 1; else v9_funlock(fd);
+    if (VCOL_FLOCK(fd, 1, "lease")) no = 1; else VCOL_FUNLOCK(fd);
     v9_close_fd(fd);
     return no ? vu_fail(err, errlen, VU_E_BUSY, "the keys of Redis in this file are held by a program that is running: change them through it") : VU_OK;
 }
@@ -2119,7 +2151,7 @@ static int vt_leave(W5Lock *l, int rc, char *err, size_t errlen) {
     if (rc) vt_undo(x->file);
     else if (!x->hold && (rc = vt_publish_now(x, 0, err, errlen))) vt_undo(x->file);
     int fd = !rc && x->flush && x->lock == l ? dup(x->r->walfd) : -1; uint64_t salt = x->r ? x->r->salt : 0, to = x->flush; char *f = NULL;
-    if (!rc && x->flush && fd < 0 && v9_fsync(x->r->walfd)) rc = VU_SYS(x->file);
+    if (!rc && x->flush && fd < 0 && vf_sync(x->r->walfd)) rc = VU_SYS(x->file);
     if (fd >= 0) f = v9_strdup(x->file);
     if (x->lock == l) w5box_unlock(l);
     if (fd >= 0) { if (vf_flush(fd, salt, to)) rc = vu_fail(err, errlen, VU_E_IO, "%s.wal: the flush failed, nobody can say if this change will survive a power cut", f); v9_close_fd(fd); free(f); }
@@ -2242,6 +2274,7 @@ static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write 
         rc = vt_leave(&l, rc, err, errlen);
     }
     v9_unlink(tmp); free(tmp);
+    if (!rc && !late) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows);
     return rc ? -1 : late;
 }
 static int vt_first_ops(const char *path, const struct W5Op_ *ops, uint32_t nops, const W5Write *w, char *err, size_t errlen) {
@@ -2388,6 +2421,7 @@ struct Vdb {
     uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
     struct { char db[24]; uint64_t gen; } *did; uint32_t ndid; int leased;      /* did: generations of the tables of Redis that the last commit changed. leased: they are held by this handle */
     char **tmp; uint32_t ntmp;                                       /* tables with the changes of the transaction, made for reading */
+    VCOL_OWNER_FIELD
 };
 #define VD_BEGIN(d) VU_ERR; vt_code = 0; if (!(d)) return vu_fail(err, errlen, VU_E_ARG, "no database file is open")
 
@@ -2468,7 +2502,7 @@ static char *vd_stem(const char *path) {                             /* shop.sal
     size_t n = e && e > a ? (size_t)(e - a) : strlen(a);
     return n ? vu_dup(a, n) : v9_strdup("table");
 }
-int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
+static int vdb_init_go(const char *path, const char *database, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
     if (!path || !*path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
@@ -2520,9 +2554,15 @@ int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
     vr_free(r);
     return rc;
 }
+int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_init_go(path, database, err, errlen);
+    VLOG_DONE(c_, rc_, path, 0);
+    return rc_;
+}
 
 /* ---- handles */
-int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t errlen) {
+static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
     if (!path || !out || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
@@ -2545,6 +2585,12 @@ int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t err
     *out = d;
     return VU_OK;
 }
+int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(VCOL_OP_OPEN, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_open_go(path, o, out, err, errlen);
+    VLOG_DONE(c_, rc_, path, 0);
+    return rc_;
+}
 static void vd_chg_free(VChg *c) { w5b_keep_free(&c->keep); free(c->label); free(c->scope); free(c->op); free(c->db); free(c->table); }
 static void vd_end(Vdb *d) {                                         /* the transaction is over, one way or the other */
     for (uint32_t k = 0; k < d->nchg; k++) vd_chg_free(&d->chg[k]);
@@ -2554,7 +2600,7 @@ static void vd_end(Vdb *d) {                                         /* the tran
     d->chg = NULL; d->save = NULL; d->tmp = NULL; d->nchg = d->nsave = d->ntmp = 0;
     vr_free(d->was); d->was = NULL;
     if (d->rfd >= 0) v9_close_fd(d->rfd);
-    if (d->mutex >= 0) { v9_funlock(d->mutex); v9_close_fd(d->mutex); }
+    if (d->mutex >= 0) { VCOL_FUNLOCK(d->mutex); v9_close_fd(d->mutex); }
     d->rfd = d->mutex = -1; d->in = d->now = d->broken = d->still = 0;
 }
 /* the start and the end of a change of the file. ddl: the file itself, not the WAL */
@@ -2616,7 +2662,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     if (r && r->salt) {                                              /* one file again, when nobody is reading */
         W5Lock l;
         char e[200], *p = vu_join(d->file, ".readers");
-        int fd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644), alone = fd >= 0 && !v9_flock_ex(fd, 1);
+        int fd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644), alone = fd >= 0 && !VCOL_FLOCK(fd, 1, "readers");
         if (fd >= 0) v9_close_fd(fd);
         free(p);
         uint32_t was = d->o.wait_ms;
@@ -2653,7 +2699,7 @@ static int vd_json_ok(const char *text, char *err, size_t errlen) {
     wj_free(&j);
     return ok ? VU_OK : vu_fail(err, errlen, VU_E_ARG, "this must be a JSON object of at most 1 MiB");
 }
-int vdb_db_create(Vdb *d, const char *name, const char *settings, char *err, size_t errlen) {
+static int vdb_db_create_go(Vdb *d, const char *name, const char *settings, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l;
     int rc = vr_name_ok(name, err, errlen);
@@ -2671,7 +2717,15 @@ int vdb_db_create(Vdb *d, const char *name, const char *settings, char *err, siz
     if (!rc && !d->use) d->use = v9_strdup(name);
     return rc;
 }
-int vdb_db_rename(Vdb *d, const char *name, const char *to, char *err, size_t errlen) {
+int vdb_db_create(Vdb *d, const char *name, const char *settings, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_db_create_go(d, name, settings, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_db_rename_go(Vdb *d, const char *name, const char *to, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l;
     int rc = vr_name_ok(to, err, errlen);
@@ -2693,6 +2747,14 @@ int vdb_db_rename(Vdb *d, const char *name, const char *to, char *err, size_t er
     if (!rc && mine) { char *n = v9_strdup(to); free(d->use); d->use = n; }
     return rc;
 }
+int vdb_db_rename(Vdb *d, const char *name, const char *to, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_db_rename_go(d, name, to, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
 static int vd_db_gone(VReg *r, VrDb *b, char *err, size_t errlen) {
     if (r->ndb == 1) return vu_fail(err, errlen, VU_E_ARG, "a file keeps at least one database: remove the file instead");
     int rc = VU_OK;
@@ -2706,7 +2768,7 @@ static int vd_db_gone(VReg *r, VrDb *b, char *err, size_t errlen) {
     vt_tx->touched = 1;
     return VU_OK;
 }
-int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
+static int vdb_db_drop_go(Vdb *d, const char *name, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b;
     int rc = name ? vd_enter(d, 1, &l, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "which database?");
@@ -2715,6 +2777,14 @@ int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
     rc = vd_leave(d, &l, rc, err, errlen);
     if (!rc && d->use && !strcmp(d->use, name)) { free(d->use); d->use = NULL; }
     return rc;
+}
+int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_db_drop_go(d, name, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 int vdb_db_list(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
@@ -2784,13 +2854,21 @@ static int vd_attach(Vdb *d, const char *path, const char *const *names, const c
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
 }
-int vdb_db_attach(Vdb *d, const char *path, const char *name, const char *as, char *err, size_t errlen) {
+static int vdb_db_attach_go(Vdb *d, const char *path, const char *name, const char *as, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!path || !name) return vu_fail(err, errlen, VU_E_ARG, "which file and which database?");
     if (!as) as = name;
     return vd_attach(d, path, &name, &as, 1, err, errlen);
 }
-int vdb_db_detach(Vdb *d, const char *name, const char *path, int keep, char *err, size_t errlen) {
+int vdb_db_attach(Vdb *d, const char *path, const char *name, const char *as, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_db_attach_go(d, path, name, as, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_db_detach_go(Vdb *d, const char *name, const char *path, int keep, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!name || !path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "which database, and into which file?");
     W5Lock l; VrDb *b;
@@ -2818,6 +2896,14 @@ int vdb_db_detach(Vdb *d, const char *name, const char *path, int keep, char *er
     rc = vd_leave(d, &l, rc, err, errlen);
     if (!rc && !keep && d->use && !strcmp(d->use, name)) { free(d->use); d->use = NULL; }
     return rc;
+}
+int vdb_db_detach(Vdb *d, const char *name, const char *path, int keep, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_db_detach_go(d, name, path, keep, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 
 /* ---- tables */
@@ -2925,7 +3011,7 @@ static int vd_foreign_ok(VTx *x, VrDb *b, VrTab *t, const VRules *r, const VuSch
 typedef struct { int keep; const char *label, *scope; } VKeep;       /* keep: the old values stay as a version */
 static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, char *err, size_t errlen);
 
-int vdb_create(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
+static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l;
     int rc = t ? vr_name_ok(t->name, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "which table?");
@@ -2953,7 +3039,7 @@ int vdb_create(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
         if (!rc) rc = vd_body(x->r, b, n, &t->block, 1, &blk, err, errlen);
         if (!rc) {
             vr_head_set(n, j.p, j.n, blk.p, blk.n);
-            rc = vt_rules(x->r, n, &r, err, errlen);
+            rc = n->name ? vt_rules(x->r, n, &r, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "a name, a type or a setting that is no valid text");
         }
         if (!rc) rc = vt_fit(r, &c, err, errlen);
         if (!rc) rc = vd_foreign_ok(x, b, n, r, &c, err, errlen);
@@ -2965,7 +3051,15 @@ int vdb_create(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
     }
     return vd_leave(d, &l, rc, err, errlen);
 }
-int vdb_alter(Vdb *d, const char *table, const VdbBlock *in, uint64_t if_version, char *err, size_t errlen) {
+int vdb_create(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_create_go(d, t, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_alter_go(Vdb *d, const char *table, const VdbBlock *in, uint64_t if_version, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!in) return vu_fail(err, errlen, VU_E_ARG, "which rules?");
     W5Lock l; VrDb *b; VrTab *t;
@@ -3010,7 +3104,15 @@ int vdb_alter(Vdb *d, const char *table, const VdbBlock *in, uint64_t if_version
     }
     return vd_leave(d, &l, rc, err, errlen);
 }
-int vdb_storage(Vdb *d, const char *table, const char *storage, char *err, size_t errlen) {
+int vdb_alter(Vdb *d, const char *table, const VdbBlock *in, uint64_t if_version, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_alter_go(d, table, in, if_version, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_storage_go(Vdb *d, const char *table, const char *storage, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b; VrTab *t;
     int rc = vd_json_ok(storage, err, errlen);
@@ -3031,8 +3133,16 @@ int vdb_storage(Vdb *d, const char *table, const char *storage, char *err, size_
     }
     return vd_leave(d, &l, rc, err, errlen);
 }
+int vdb_storage(Vdb *d, const char *table, const char *storage, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_storage_go(d, table, storage, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
 static void vd_name(VTx *x, VrDb *b, VrTab *t, const char *to) { WJBuf j = {0}; vj_set_text(t->head + 8, box_g32(t->head), "name", to, &j); vr_head_set(t, j.p, j.n, NULL, 0); free(j.p); vt_touch(x, b, t); }
-int vdb_rename(Vdb *d, const char *table, const char *to, char *err, size_t errlen) {
+static int vdb_rename_go(Vdb *d, const char *table, const char *to, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b; VrTab *t, *o;
     int rc = vr_name_ok(to, err, errlen);
@@ -3048,7 +3158,15 @@ int vdb_rename(Vdb *d, const char *table, const char *to, char *err, size_t errl
     }
     return vd_leave(d, &l, rc, err, errlen);
 }
-int vdb_drop(Vdb *d, const char *table, char *err, size_t errlen) {
+int vdb_rename(Vdb *d, const char *table, const char *to, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_rename_go(d, table, to, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_drop_go(Vdb *d, const char *table, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b; VrTab *t;
     int rc = vd_enter(d, 1, &l, err, errlen);
@@ -3070,6 +3188,14 @@ int vdb_drop(Vdb *d, const char *table, char *err, size_t errlen) {
         x->touched = 1;
     }
     return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_drop(Vdb *d, const char *table, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_drop_go(d, table, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 static void vd_member(const WJDoc *j, int64_t o, const char *key, WJBuf *out) { int64_t v = ov_get(j, o, key); if (v < 0) return; vu_s(out, ","); vu_q(out, key); vu_s(out, ":"); wj_dump(j, (uint64_t)v, 0, out); }
 int vdb_tables(Vdb *d, WJBuf *o, char *err, size_t errlen) {
@@ -3154,7 +3280,7 @@ static int vd_plain(const VReg *r, VrTab *t, const char *dst, char *err, size_t 
     files_free(&f);
     return rc;
 }
-int vdb_to_plain(Vdb *d, const char *table, const char *path, char *err, size_t errlen) {
+static int vdb_to_plain_go(Vdb *d, const char *table, const char *path, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "into which file?");
     VrDb *b; VrTab *t;
@@ -3170,6 +3296,14 @@ int vdb_to_plain(Vdb *d, const char *table, const char *path, char *err, size_t 
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
+}
+int vdb_to_plain(Vdb *d, const char *table, const char *path, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_EXPORT, VCOL_SUB_EXPORT, err, errlen);
+    int rc_ = vdb_to_plain_go(d, table, path, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
     VU_ERR;
@@ -3517,7 +3651,7 @@ static int vd_deep(const W5Op *ops, uint32_t n, VChg *c, char *err, size_t errle
     }
     return VU_OK;
 }
-int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
+static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!table || (!ops && n)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (!d->use) return vu_fail(err, errlen, VU_E_ARG, "which database? vdb_use names it");
@@ -3552,6 +3686,15 @@ int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err
     vt_code = 0;
     return rc;
 }
+int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_UPDATE, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_change_go(d, table, ops, n, err, errlen);
+    c_.quiet = d && d->in;                                           /* it is not in the file yet: the commit is told */
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
 int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (d->in) return vu_fail(err, errlen, VU_E_ARG, "a transaction is open already");
@@ -3563,11 +3706,12 @@ int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
             char *lp = vu_join(d->file, ".lock");
             l.mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644); l.fd = -1;
             if (l.mutex < 0) { int rc = VU_SYS(lp); free(lp); return rc; }
-            int got = !v9_flock_ex(l.mutex, 1) && same_file(l.mutex, lp);
+            int got = !VCOL_FLOCK(l.mutex, 1, "writers") && same_file(l.mutex, lp);
             free(lp);
             if (got) break;
             v9_close_fd(l.mutex);
             if (t >= most) return vu_fail(err, errlen, VU_E_BUSY, "another writer is changing this file");
+            if (!t) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
             v9_sleep_ms(10);
         }
         d->mutex = l.mutex; d->now = 1;
@@ -3585,12 +3729,12 @@ static int vd_lease(Vdb *d, int *fd, char *err, size_t errlen) {     /* taken wi
     if (rc) return rc;
     char *lp = vu_join(d->file, ".lease"); *fd = v9_open(lp, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
     if (*fd < 0) rc = VU_SYS(lp);
-    else if (v9_flock_ex(*fd, 1)) { v9_close_fd(*fd); *fd = -1; rc = vu_fail(err, errlen, VU_E_BUSY, "%s: another program holds the keys of Redis in this file", d->file); }
+    else if (VCOL_FLOCK(*fd, 1, "lease")) { v9_close_fd(*fd); *fd = -1; rc = vu_fail(err, errlen, VU_E_BUSY, "%s: another program holds the keys of Redis in this file", d->file); }
     free(lp); vdb_rollback(d, NULL, e, sizeof e);
     if (!rc) d->leased = 1;
     return rc;
 }
-static void vd_release(Vdb *d, int fd) { if (fd < 0) return; d->leased = 0; v9_funlock(fd); v9_close_fd(fd); }      /* the file stays: taking it away would be a race */
+static void vd_release(Vdb *d, int fd) { if (fd < 0) return; d->leased = 0; VCOL_FUNLOCK(fd); v9_close_fd(fd); }      /* the file stays: taking it away would be a race */
 int vdb_savepoint(Vdb *d, const char *name, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!d->in || !name) return vu_fail(err, errlen, VU_E_ARG, d->in ? "a savepoint needs a name" : "no transaction is open");
@@ -3776,7 +3920,7 @@ static int vg_move(Vdb *d, VTx *x, const VMerge *g, VrDb *b, VrTab *t, W5Op **no
     return rc;
 }
 
-int vdb_commit(Vdb *d, char *err, size_t errlen) {
+static int vdb_commit_go(Vdb *d, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!d->in) return vu_fail(err, errlen, VU_E_ARG, "no transaction is open");
     if (!d->nchg) { vd_end(d); return VU_OK; }
@@ -3843,6 +3987,16 @@ again:
     vd_end(d);
     return rc;
 }
+int vdb_commit(Vdb *d, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_COMMIT, VCOL_SUB_DB, err, errlen);
+    c_.quiet = !d || !d->nchg;                                       /* the end of a transaction that only read */
+    int rc_ = vdb_commit_go(d, err, errlen);
+    if (rc_ == VU_E_CONFLICT) VLOG_COUNT(VCOL_COUNT_CONFLICTS, 1);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
 int vdb_next_id(Vdb *d, const char *table, const char *column, uint64_t count, int64_t *first, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!column || !count || !first || count > (uint64_t)INT64_MAX) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -3907,13 +4061,23 @@ int vdb_wal(Vdb *d, int on, char *err, size_t errlen) {
     if ((vt_tx->r->flags & 1) != (uint32_t)(on != 0)) { vt_tx->r->flags = on ? 1 : 0; vt_tx->touched = 1; }
     return vd_leave(d, &l, VU_OK, err, errlen);
 }
-int vdb_checkpoint(Vdb *d, char *err, size_t errlen) {
+static int vdb_checkpoint_go(Vdb *d, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l;
     int rc = vd_enter(d, 1, &l, err, errlen);                        /* what is in the WAL is moved over there */
-    return rc ? rc : vd_leave(d, &l, VU_OK, err, errlen);
+    if (rc) return rc;
+    vt_tx->moves = 1;
+    return vd_leave(d, &l, VU_OK, err, errlen);
 }
-int vdb_fold(Vdb *d, const char *table, const W5Write *given, char *err, size_t errlen) {
+int vdb_checkpoint(Vdb *d, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_WAL, err, errlen);
+    int rc_ = vdb_checkpoint_go(d, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_fold_go(Vdb *d, const char *table, const W5Write *given, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b; VrTab *t;
     int rc = vd_enter(d, 1, &l, err, errlen);
@@ -3931,6 +4095,14 @@ int vdb_fold(Vdb *d, const char *table, const W5Write *given, char *err, size_t 
         }
     }
     return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_fold(Vdb *d, const char *table, const W5Write *given, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_fold_go(d, table, given, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 /* the same rules with another name for a column. where: 0 a plain value, 1 in this place a text is the name of a column, 2 its keys are columns too, 3 a test, 4 a foreign key, 5 the storage */
 static void vr_named(const WJDoc *d, uint64_t x, int where, const char *a, const char *b, WJBuf *o) {
@@ -3987,7 +4159,7 @@ static int vr_rename(VTx *x, VrDb *b, VrTab *t, int where, uint32_t no, const ch
     free(j.p); free(blk.p); vdb_block_free(&k);
     return VU_OK;
 }
-int vdb_rename_column(Vdb *d, const char *table, const char *from, const char *to, char *err, size_t errlen) {
+static int vdb_rename_column_go(Vdb *d, const char *table, const char *from, const char *to, char *err, size_t errlen) {
     VD_BEGIN(d);
     W5Lock l; VrDb *b; VrTab *t; VuSchema c = {0}, n = {0};
     if (!table || !from || !to || !*to) return vu_fail(err, errlen, VU_E_ARG, "which column?");
@@ -4015,7 +4187,15 @@ int vdb_rename_column(Vdb *d, const char *table, const char *from, const char *t
     vu_schema_free(&c); vu_schema_free(&n);
     return vd_leave(d, &l, rc, err, errlen);
 }
-int vdb_vacuum(Vdb *d, const char *into, char *err, size_t errlen) {
+int vdb_rename_column(Vdb *d, const char *table, const char *from, const char *to, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_rename_column_go(d, table, from, to, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_vacuum_go(Vdb *d, const char *into, char *err, size_t errlen) {
     VD_BEGIN(d);
     VuStage g;
     int rc;
@@ -4052,7 +4232,15 @@ int vdb_vacuum(Vdb *d, const char *into, char *err, size_t errlen) {
     }
     return vd_leave(d, &l, rc, err, errlen);
 }
-int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
+int vdb_vacuum(Vdb *d, const char *into, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_vacuum_go(d, into, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
+}
+static int vdb_backup_go(const char *path, const char *dst, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
     if (!path || !dst || vt_is(path) || vt_is(dst)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -4067,6 +4255,12 @@ int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
+}
+int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_backup_go(path, dst, err, errlen);
+    VLOG_DONE(c_, rc_, path, 0);
+    return rc_;
 }
 int vdb_state(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
@@ -4130,7 +4324,7 @@ static void vn_put(const WJDoc *j, int64_t obj, const char *key, WJBuf *val, WJB
 }
 static void vn_more(WJBuf *o, const char *key, const char *val, uint64_t n) { WJBuf t = {0}; vj_set(o->p, o->n, key, val, n, &t); free(o->p); *o = t; }
 static void vn_text_member(WJBuf *o, const char *key, const char *text) { WJBuf t = {0}; vj_set_text(o->p, o->n, key, text, &t); free(o->p); *o = t; }
-int vdb_note_set(Vdb *d, const char *table, const char *json, char *err, size_t errlen) {
+static int vdb_note_set_go(Vdb *d, const char *table, const char *json, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
     char file[33], db[33], tab[33], *dn;
@@ -4173,6 +4367,14 @@ int vdb_note_set(Vdb *d, const char *table, const char *json, char *err, size_t 
     wj_free(&j); free(text); free(dn); free(p);
     w5box_unlock(&l);
     return rc;
+}
+int vdb_note_set(Vdb *d, const char *table, const char *json, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_note_set_go(d, table, json, err, errlen);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, 0);
+    VLOG_LEAVE(d);
+    return rc_;
 }
 
 /* ================================================================ 6. dumps: what all kinds share */
@@ -4665,7 +4867,7 @@ static int cv_files(const Cv *c, const char *dst, const WJBuf *rep, char *err, s
     free(p); free(dir);
     return rc;
 }
-int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+static int vdb_import_go(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
     static const VdbConvert none;
     VU_ERR;
     vt_code = 0;
@@ -4735,6 +4937,12 @@ int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *re
     vt_code = 0;
     return rc;
 }
+int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(VCOL_OP_IMPORT, VCOL_SUB_IMPORT, err, errlen);
+    int rc_ = vdb_import_go(dump, dst, o, report, err, errlen);
+    VLOG_DONE(c_, rc_, dst, 0);
+    return rc_;
+}
 static int cv_rmdir(const char *p) {
 #ifdef _WIN32
     return RemoveDirectoryA(p) ? 0 : -1;
@@ -4742,7 +4950,7 @@ static int cv_rmdir(const char *p) {
     return rmdir(p);
 #endif
 }
-int vdb_export(const char *src, const char *dump, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
     static const char *const kinds[] = {"", "postgres", "mysql", "sqlite", "mongodb", "redis"};
     VU_ERR;
     vt_code = 0;
@@ -4799,6 +5007,12 @@ int vdb_export(const char *src, const char *dump, const VdbConvert *o, WJBuf *re
     free(c.lost.p); free(own); free(to); free(tmp); vnames_free(&made);
     vt_code = 0;
     return rc;
+}
+int vdb_export(const char *src, const char *dump, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(VCOL_OP_EXPORT, VCOL_SUB_EXPORT, err, errlen);
+    int rc_ = vdb_export_go(src, dump, o, report, err, errlen);
+    VLOG_DONE(c_, rc_, src, 0);
+    return rc_;
 }
 
 #undef ENTRY

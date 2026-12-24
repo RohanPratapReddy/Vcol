@@ -46,16 +46,16 @@ pub type Result<T> = std::result::Result<T, DbError>;
 fn bad(message: &str) -> DbError {
     DbError { code: -1, message: message.to_string() }
 }
-fn text(s: &str) -> VrsStr {
+pub(crate) fn text(s: &str) -> VrsStr {
     bytes(s.as_bytes())
 }
 fn bytes(b: &[u8]) -> VrsStr {
     VrsStr { p: b.as_ptr(), n: b.len() }
 }
-const NONE: VrsStr = VrsStr { p: ptr::null(), n: 0 };
+pub(crate) const NONE: VrsStr = VrsStr { p: ptr::null(), n: 0 };
 
 /// Calls into the library with room for its error.
-fn call(f: impl FnOnce(*mut VrsErr) -> i64) -> Result<i64> {
+pub(crate) fn call(f: impl FnOnce(*mut VrsErr) -> i64) -> Result<i64> {
     let mut e = VrsErr { code: 0, message: [0; 508] };
     let rc = f(&mut e);
     if rc < 0 {
@@ -64,9 +64,9 @@ fn call(f: impl FnOnce(*mut VrsErr) -> i64) -> Result<i64> {
     }
     Ok(rc)
 }
-struct Buf(WJBuf);
+pub(crate) struct Buf(pub(crate) WJBuf);
 impl Buf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Buf(WJBuf { p: ptr::null_mut(), n: 0, cap: 0 })
     }
     fn get(&self) -> &[u8] {
@@ -75,7 +75,7 @@ impl Buf {
         }
         unsafe { slice::from_raw_parts(self.0.p, self.0.n as usize) }
     }
-    fn json(&self) -> String {
+    pub(crate) fn json(&self) -> String {
         String::from_utf8_lossy(self.get()).into_owned()
     }
 }

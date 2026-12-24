@@ -18,14 +18,9 @@ fn main() {
     };
 
     println!("cargo:rerun-if-changed={}", src_c.display());
-    println!("cargo:rerun-if-changed={}", inc_dir.join("vcol.h").display());
-    println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.c").display());
-    println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.h").display());
-    for f in ["db.c", "db.h", "exec/exec.c", "exec/exec.h", "sql/sql.c", "sql/sql.h", "sql/query.c", "nosql/nosql.c", "nosql/mongo.c", "nosql/redis.c", "nosql/nosql.h"] {
-        println!("cargo:rerun-if-changed={}", inc_dir.join("db").join(f).display());
-    }
-    for f in ["golang/goport.c", "golang/goport.h", "rust/rsport.c", "rust/rsport.h"] {
-        println!("cargo:rerun-if-changed={}", inc_dir.join("porting").join(f).display());
+    // vcol.c includes all the others; of a folder cargo looks at everything inside
+    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "safe", "utils", "logging", "db", "porting"] {
+        println!("cargo:rerun-if-changed={}", inc_dir.join(f).display());
     }
     for var in [
         "CC",
@@ -90,6 +85,21 @@ fn main() {
     } else {
         cmd.arg("-O2").arg("-std=gnu11").arg("-fPIC").arg("-ffp-contract=off").arg("-DVCOL_SAFE_RUST");
         cmd.arg("-Wno-missing-field-initializers");
+        // against overwritten stacks and changed return addresses; _FORTIFY_SOURCE is set in vcol.c
+        if target_os != "windows" {
+            cmd.arg("-fstack-protector-strong");
+        }
+        if target_os == "linux" {
+            match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+                Ok("x86_64") => {
+                    cmd.arg("-fstack-clash-protection").arg("-fcf-protection=full");
+                }
+                Ok("aarch64") => {
+                    cmd.arg("-fstack-clash-protection").arg("-mbranch-protection=standard");
+                }
+                _ => {}
+            }
+        }
         for d in &include_dirs {
             cmd.arg(format!("-I{}", d.display()));
         }

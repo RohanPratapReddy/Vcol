@@ -2087,7 +2087,7 @@ int vdb_redis_open(Vdb *d, const VdbRedisOpt *o, VdbRedis **out, char *err, size
     *out = s;
     return VU_OK;
 }
-int vdb_redis_flush(VdbRedis *s, char *err, size_t errlen) { VU_ERR; if (!s) return VU_OK; pthread_mutex_lock(&s->mu); int rc = s->holds ? rs_flush(s, err, errlen) : VU_OK; pthread_mutex_unlock(&s->mu); return rc; }
+int vdb_redis_flush(VdbRedis *s, char *err, size_t errlen) { VU_ERR; if (!s) return VU_OK; VCOL_LOCK(&s->mu, "redis"); int rc = s->holds ? rs_flush(s, err, errlen) : VU_OK; VCOL_UNLOCK(&s->mu); return rc; }
 int vdb_redis_close(VdbRedis *s, char *err, size_t errlen) {         /* what could not be written stays, and so does s: try again, or give it up with vdb_redis_abandon */
     int rc = vdb_redis_flush(s, err, errlen);
     if (!rc) vdb_redis_abandon(s);
@@ -2099,26 +2099,26 @@ void vdb_redis_abandon(VdbRedis *s) {
     rs_forget(s); free(s->db); vd_release(s->d, s->lease); free(s->label); free(s->out); free(s->outc);
     pthread_mutex_destroy(&s->mu); free(s);
 }
-VdbRedisConn *vdb_redis_connect(VdbRedis *s) { VdbRedisConn *c = (VdbRedisConn *)edit_xcalloc(sizeof *c); c->st = s; c->proto = 2; pthread_mutex_lock(&s->mu); c->id = ++s->ids; c->next = s->c; s->c = c; pthread_mutex_unlock(&s->mu); return c; }
+VdbRedisConn *vdb_redis_connect(VdbRedis *s) { VdbRedisConn *c = (VdbRedisConn *)edit_xcalloc(sizeof *c); c->st = s; c->proto = 2; VCOL_LOCK(&s->mu, "redis"); c->id = ++s->ids; c->next = s->c; s->c = c; VCOL_UNLOCK(&s->mu); return c; }
 void vdb_redis_leave(VdbRedisConn *c) {
     if (!c) return;
-    VdbRedis *s = c->st; pthread_mutex_lock(&s->mu);
+    VdbRedis *s = c->st; VCOL_LOCK(&s->mu, "redis");
     for (VdbRedisConn **p = &s->c; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
-    pthread_mutex_unlock(&s->mu);
+    VCOL_UNLOCK(&s->mu);
     rq_drop(c); rq_unwatch(c); while (c->nch) free(c->ch[--c->nch].p); while (c->npat) free(c->pat[--c->npat].p);
     free(c->ch); free(c->pat); free(c->mail.p); free(c->name.p); free(c->xid); free(c);
 }
-int vdb_redis_mail(VdbRedisConn *c, WJBuf *o) { pthread_mutex_lock(&c->st->mu); int any = c->mail.n != 0; if (any) { wjb_put(o, c->mail.p, c->mail.n); c->mail.n = 0; } pthread_mutex_unlock(&c->st->mu); return any; }
+int vdb_redis_mail(VdbRedisConn *c, WJBuf *o) { VCOL_LOCK(&c->st->mu, "redis"); int any = c->mail.n != 0; if (any) { wjb_put(o, c->mail.p, c->mail.n); c->mail.n = 0; } VCOL_UNLOCK(&c->st->mu); return any; }
 int64_t vdb_redis_until(const VdbRedisConn *c) { return c->until; }
 int vdb_redis_tick(VdbRedis *s, char *err, size_t errlen) {          /* now and then: expired keys go in small batches, changes that are due are written */
-    VU_ERR; int rc = VU_OK; pthread_mutex_lock(&s->mu);
+    VU_ERR; int rc = VU_OK; VCOL_LOCK(&s->mu, "redis");
     int64_t now = vu_now_ms();
     if (s->holds) {
         for (uint32_t q = 0; q < s->ndb; q++) { RD *d = &s->db[q]; for (int z = 0, hit = 1; z < 100 && d->n && hit; z++) { hit = 0; for (int y = 0; y < 20 && d->n; y++) { uint32_t k = (uint32_t)(rq_random() % d->n); if (d->k[k].exp != INT64_MIN && d->k[k].exp <= now) { rk_drop_at(s, d, k, 1); s->expired++; hit = 1; if (!s->due) s->due = now + 1000; } } } }
         if (s->due && s->o.sync == VDB_R_EVERYSEC && now >= s->due) rc = rs_flush(s, err, errlen);
         s->rc = rc;
     }
-    pthread_mutex_unlock(&s->mu);
+    VCOL_UNLOCK(&s->mu);
     return rc;
 }
 static uint64_t vr_stamp(const VReg *r) { return r ? (r->gen << 24) + ((r->wal_end >> 3) & 0xFFFFFF) : 0; }      /* as vdb_data_version */
@@ -2178,12 +2178,19 @@ static int rq_go(VdbRedisConn *c, const RCmd *f, const RA *a, uint32_t n, WJBuf 
     if (q.wait) o->n = at;
     return q.wait;
 }
-int vdb_redis_run(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, int late, char *err, size_t errlen) {
+/* the name of a command for the log, never its arguments */
+static const char *rs_shape(const char *s, uint64_t n, char *out, size_t cap) {
+    if (!s || !n || n >= cap) return NULL;
+    for (uint64_t k = 0; k < n; k++) { if (!isalpha((unsigned char)s[k])) return NULL; out[k] = (char)toupper((unsigned char)s[k]); }
+    out[n] = 0;
+    return out;
+}
+static int vdb_redis_run_go(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, int late, char *err, size_t errlen) {
     VU_ERR;
     if (!c || !argc || !argv || !reply) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     VdbRedis *s = c->st; RA few[16], *a = argc > 16 ? (RA *)edit_xmalloc((size_t)argc * sizeof *a) : few; uint64_t size = 0; int64_t ms = 0; int rc = 0;
     for (uint32_t k = 0; k < argc; k++) { a[k] = (RA){(const uint8_t *)argv[k], len ? len[k] : strlen(argv[k])}; size += a[k].n; }
-    pthread_mutex_lock(&s->mu);
+    VCOL_LOCK(&s->mu, "redis");
     RQ q; memset(&q, 0, sizeof q); q.st = s; q.c = c; q.a = a; q.n = argc; q.o = reply; q.now = vu_now_ms();
     if (size > UINT32_MAX / 2) ro_err(&q, "ERR a command is too large");
     const RCmd *f = q.bad ? NULL : rq_look(&q);
@@ -2200,12 +2207,20 @@ int vdb_redis_run(VdbRedisConn *c, uint32_t argc, const char *const *argv, const
         else if (s->holds && s->due && s->o.sync == VDB_R_EVERYSEC && q.now >= s->due) { if ((rc = rs_flush(s, err, errlen))) s->due = q.now + 1000; else rc = w; }
         rs_room(s);
     }
-    pthread_mutex_unlock(&s->mu);
+    VCOL_UNLOCK(&s->mu);
     if (a != few) free(a);
     return rc;
 }
-static uint64_t rs_moved(VdbRedis *s) { if (!s->holds) return vdb_data_version(s->d); pthread_mutex_lock(&s->mu); uint64_t v = s->clock; pthread_mutex_unlock(&s->mu); return v; }
-int vdb_redis(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, char *err, size_t errlen) {
+int vdb_redis_run(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, int late, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_REDIS, err, errlen);
+    int rc_ = vdb_redis_run_go(c, argc, argv, len, reply, late, err, errlen);
+    char shape[24];
+    if (c_.on && !c_.was && argc && argv) c_.what = rs_shape(argv[0], len ? len[0] : strlen(argv[0]), shape, sizeof shape);
+    VLOG_DONE(c_, rc_, c && c->st && c->st->d ? c->st->d->file : NULL, 0);
+    return rc_;
+}
+static uint64_t rs_moved(VdbRedis *s) { if (!s->holds) return vdb_data_version(s->d); VCOL_LOCK(&s->mu, "redis"); uint64_t v = s->clock; VCOL_UNLOCK(&s->mu); return v; }
+static int vdb_redis_go(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, char *err, size_t errlen) {
     VdbRedis *s = c ? c->st : NULL; uint64_t was = 0; int64_t look = 0; int rc; uint32_t nap = 1;
     if (s) was = rs_moved(s);
     rc = vdb_redis_run(c, argc, argv, len, reply, 0, err, errlen);
@@ -2220,6 +2235,14 @@ int vdb_redis(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uin
     }
     if (rc >= 0 && c->st->holds && c->st->o.sync == VDB_R_ALWAYS) rc = vdb_redis_flush(c->st, err, errlen);
     return rc;
+}
+int vdb_redis(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, char *err, size_t errlen) {
+    VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_REDIS, err, errlen);
+    int rc_ = vdb_redis_go(c, argc, argv, len, reply, err, errlen);
+    char shape[24];
+    if (c_.on && !c_.was && argc && argv) c_.what = rs_shape(argv[0], len ? len[0] : strlen(argv[0]), shape, sizeof shape);
+    VLOG_DONE(c_, rc_, c && c->st && c->st->d ? c->st->d->file : NULL, 0);
+    return rc_;
 }
 
 /* ================================================================ 12. an append-only file, by running it */

@@ -4,6 +4,15 @@
  *   -DFUZZ_PATCH  the patch store decoder. Input: u8 element code, u8 element size, then a "VPS2" store
  *   -DFUZZ_CROSS  both readers (vcol.c and the independent checker check.c) on the same bytes: they must both refuse, or both give the same
  *                 everything (src/tests/cross.c compares). A disagreement aborts, so the input is kept
+ *   -DFUZZ_SAFE   files from others: w5set_open_safe with the reader in Rust, whose checksums are always on. Every second input gets its checksums made
+ *                 right first, so that changed numbers and values reach the rules. What it accepts the checker must accept, too, and every column must be readable,
+ *                 whole and in parts, with the same values
+ *   -DFUZZ_ROWS   what open does with a file: every column as values (dates, documents, addresses, pictures), as text, searches, change history, verify
+ *   -DFUZZ_DB     a database file from others: opened, looked through, checked, read
+ *   -DFUZZ_CMD    commands on a small database. First byte: '0' PostgreSQL, '1' MySQL, '2' SQLite, '3' MongoDB (JSON), '4' Redis (a line per command, words
+ *                 between blanks), '5' BSON, '6' a CHECK rule. Inputs that name other files (COPY, IMPORT, EXPORT, VACUUM INTO) are left out
+ *   -DFUZZ_DUMP   a dump of another database, first byte: its kind 0 .. 5, is taken in
+ * All but the first three write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +20,10 @@
 #if defined(FUZZ_CROSS)
 #define V5_CROSS_NO_MAIN
 #include "../cross.c"
+#elif defined(FUZZ_SAFE)
+#define SAFE_NO_MAIN
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../safe.c"
 #else
 #include "../../vcol/vcol.h"
 #endif
@@ -39,6 +52,202 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     rnd_state = 88172645463325252ull;
     cross_one(&x, NULL, d, n);
     if (x.bad) abort();
+    return 0;
+}
+
+#elif defined(FUZZ_SAFE)
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    char e[300] = "", c[300] = "";
+    if (n < 2) return 0;
+    int fix = d[n - 1] & 1; n--;                                        /* the last byte is a switch */
+    uint8_t *b = (uint8_t *)malloc(n), *own = (uint8_t *)malloc(n);
+    if (!b || !own) abort();
+    memcpy(b, d, n);
+    if (fix && n >= 416) { crcs(b, n); reseal(b, n); }
+    memcpy(own, b, n);
+    W5Many *s = w5set_open_safe_buf(own, n, NULL, e, sizeof e);
+    if (s) {
+        if (!check_says(b, n, 0, c)) { fprintf(stderr, "accepted, but the checker says: %s\n", c); abort(); }
+        if (w5set_rows(s) < 1u << 16 && w5set_ncols(s) < 200) {
+            if (!tmp[0]) { if (!getenv("TMPDIR")) abort(); snprintf(tmp, sizeof tmp, "%s/fuzz_safe_%d.vcol", getenv("TMPDIR"), v9_getpid()); }
+            spit(tmp, b, n);
+            W5SafeOpt o = {.parts = 1};
+            W5Many *p = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
+            int r = p ? same(s, p, 0, w5set_rows(s), e) : 0;
+            if (r != 1) { fprintf(stderr, "in parts it is not the same (%d): %s\n", r, e); abort(); }
+            w5set_close(p);
+        }
+        w5set_close(s);
+    }
+    free(b);
+    return 0;
+}
+
+#elif defined(FUZZ_ROWS)
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    static char path[600];
+    char e[300];
+    if (!path[0]) { if (!getenv("TMPDIR")) abort(); snprintf(path, sizeof path, "%s/fuzz_rows_%d.vcol", getenv("TMPDIR"), v9_getpid()); }
+    v9_set_default_limit(1 << 24); v9_set_thread_limit(1);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(d, 1, n, f) != n || fclose(f)) abort();
+    for (int was = 0; was < 2; was++) {
+        W5Many *s = was ? w5set_open_at(path, 2, 1, e, sizeof e) : w5set_open(path, 2, e, sizeof e);
+        if (!s) continue;
+        uint64_t rows = w5set_rows(s), *hit, nh, ids[4];
+        uint32_t nc = w5set_ncols(s) < 24 ? w5set_ncols(s) : 24;
+        if (rows <= 1 << 16) for (uint32_t i = 0; i < nc; i++) {
+            W5Val v;
+            for (int part = 0; part < 2; part++) {
+                uint64_t from = part ? rows / 2 : 0, take = part ? (rows - from < 3 ? rows - from : 3) : rows;
+                if (w5set_values(s, i, from, take, &v, e, sizeof e)) continue;
+                WJBuf o = {0};
+                for (uint64_t r = 0; r < v.rows && r < 300 && o.n < 1 << 20; r++) (void)w5v_json(&v, r, 0, &o);
+                free(o.p); w5v_free(&v);
+            }
+            WJBuf y = {0};
+            if (rows) (void)w5set_raw_yaml(s, i, rows - 1, &y, e, sizeof e);
+            free(y.p);
+#define TRY(call) do { hit = NULL; nh = 0; if (!(call)) free(hit); } while (0)
+            TRY(w5set_find(s, i, (const uint8_t *)"2", 1, (const uint8_t *)"3", 1, &hit, &nh, e, sizeof e));
+            TRY(w5set_find(s, i, (const uint8_t *)"2024-02-29", 10, (const uint8_t *)"2024-02-29", 10, &hit, &nh, e, sizeof e));
+            TRY(w5set_doc_find(s, i, "a", (const uint8_t *)"1", 1, (const uint8_t *)"1", 1, &hit, &nh, e, sizeof e));
+            TRY(w5set_url_find_domain(s, i, "example", "com", &hit, &nh, e, sizeof e));
+            TRY(w5set_phone_find_cc(s, i, "1", &hit, &nh, e, sizeof e));
+        }
+        (void)w5set_row_ids(s, 0, rows < 4 ? rows : 4, ids, e, sizeof e);
+        if (rows <= 1 << 16) (void)w5set_verify(s, e, sizeof e);
+        w5set_close(s);
+    }
+    remove(path);
+    return 0;
+}
+
+#elif defined(FUZZ_DB) || defined(FUZZ_CMD) || defined(FUZZ_DUMP)
+#include "../../vcol/utils/utils.h"
+#include "../../vcol/db/db.h"
+#include "../../vcol/db/sql/sql.h"
+#include "../../vcol/db/nosql/nosql.h"
+#include "../../vcol/utils/checks/check.h"
+#define wjb_free(b) free((b)->p)
+static char path[600];
+static void name_it(void) {
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) { fprintf(stderr, "TMPDIR must be set\n"); abort(); }
+    if (!path[0]) snprintf(path, sizeof path, "%s/fuzz_db_%d.vcol", t, v9_getpid());
+}
+static void put(const char *p, const uint8_t *b, size_t n) { FILE *f = fopen(p, "wb"); if (!f || fwrite(b, 1, n, f) != n || fclose(f)) abort(); }
+static void clean(void) {
+    static const char *const more[] = {"", ".wal", ".lock", ".shm", ".idx", ".dump"};
+    char p[640];
+    for (int k = 0; k < 6; k++) { snprintf(p, sizeof p, "%s%s", path, more[k]); remove(p); }
+}
+#endif
+#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS)
+#elif defined(FUZZ_DB)
+static void look(char kind) {
+    char e[300]; Vdb *d = NULL; VdbOpt o = {.wait_ms = 1, .read_only = kind & 1};
+    if (vdb_open(path, &o, &d, e, sizeof e)) return;
+    WJBuf w = {0}, r = {0}; VdbResult *q = NULL;
+    vdb_limits(d, 32u << 20, NULL);
+    (void)vdb_db_list(d, &w, e, sizeof e); (void)vdb_state(d, &r, e, sizeof e);
+    static const char *const names[] = {"t", "u", "docs", "h"};
+    (void)vdb_use(d, "d", e, sizeof e);
+    for (int k = 0; k < 4; k++) {
+        VdbBlock b = {0}; char sql[80];
+        if (!vdb_block(d, names[k], &b, e, sizeof e)) vdb_block_free(&b);
+        r.n = 0; (void)vdb_verify(d, names[k], &r, e, sizeof e);
+        snprintf(sql, sizeof sql, "SELECT * FROM %s ORDER BY 1 LIMIT 50", names[k]);
+        if (!vdb_query(d, VDB_POSTGRES, sql, NULL, 0, &q, e, sizeof e)) { uint64_t n = vdb_result_rows(q); for (uint64_t i = 0; i < n; i++) (void)vdb_result_cell(q, i, 0); vdb_result_free(q); }
+        q = NULL;
+    }
+    if (!(kind & 1)) (void)vdb_exec(d, VDB_SQLITE, "DELETE FROM t WHERE a = 1", NULL, 0, NULL, &q, e, sizeof e);
+    vdb_result_free(q); wjb_free(&w); wjb_free(&r);
+    (void)vdb_close(d, e, sizeof e);
+}
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    char e[300];
+    if (n < 2) return 0;
+    name_it(); v9_set_default_limit(1 << 24); clean(); put(path, d, n - 1);
+    look((char)d[n - 1]);
+    if (vdb_is(path) == 1) (void)v5c_db_verify(path, e, sizeof e);
+    clean();
+    return 0;
+}
+
+#elif defined(FUZZ_CMD)
+static uint8_t *start_; static size_t start_n;
+static void run(Vdb *d, int kind, const char *sql) {
+    char e[300]; const char *rest = sql;
+    for (int k = 0; k < 20 && rest && *rest; k++) {
+        VdbResult *q = NULL; const char *was = rest;
+        if (vdb_exec(d, kind, rest, NULL, 0, &rest, &q, e, sizeof e)) return;
+        if (q) { uint64_t n = vdb_result_rows(q); for (uint64_t i = 0; i < n && i < 100; i++) (void)vdb_result_cell(q, i, 0); }
+        vdb_result_free(q);
+        if (rest == was) return;
+    }
+}
+static int has(const char *s, const char *w) { size_t n = strlen(w); for (; *s; s++) { size_t k = 0; while (k < n && (s[k] | 32) == w[k]) k++; if (k == n) return 1; } return 0; }
+int LLVMFuzzerTestOneInput(const uint8_t *in, size_t n) {
+    char e[300]; Vdb *d = NULL; VdbOpt o = {.wait_ms = 1}; WJBuf w = {0};
+    if (n < 2 || n > 4096) return 0;
+    char *s = (char *)malloc(n);
+    if (!s) abort();
+    memcpy(s, in + 1, n - 1); s[n - 1] = 0;
+    if (in[0] == '5') { if (!vdb_bson_to_json(s, n - 1, &w, e, sizeof e)) { WJBuf b = {0}; (void)vdb_json_to_bson((const char *)w.p, w.n, &b, e, sizeof e); wjb_free(&b); } goto out; }
+    if (in[0] == '6') { for (int k = VDB_POSTGRES; k <= VDB_SQLITE; k++) { uint32_t np; w.n = 0; (void)vdb_sql_check(s, k, &np, e, sizeof e); if (!vdb_sql_to_test(s, k, &w, e, sizeof e)) { WJBuf b = {0}; wjb_put(&w, "", 1); (void)vdb_test_to_sql((const char *)w.p, k, &b, e, sizeof e); wjb_free(&b); } } goto out; }
+    if (in[0] < '0' || in[0] > '4' || has(s, "copy") || has(s, "import") || has(s, "export") || has(s, "vacuum") || has(s, "\\u")) goto out;
+    name_it();
+    if (!start_) {
+        static const char *const make[] = {"CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, c DOUBLE PRECISION, d DATE)", "CREATE TABLE u (a INTEGER, j TEXT, n NUMERIC(8,2))",
+            "INSERT INTO t VALUES (1, 'one', 1.5, '2020-01-02'), (2, NULL, -3, NULL), (3, 'three', 0, '1999-12-31')", "INSERT INTO u VALUES (1, '{\"x\": [1, 2]}', 3.25), (3, 'z', NULL)"};
+        clean();
+        if (vdb_init(path, "d", e, sizeof e) || vdb_open(path, &o, &d, e, sizeof e)) { fprintf(stderr, "%s\n", e); abort(); }
+        for (int k = 0; k < 4; k++) { VdbResult *q = NULL; if (vdb_exec(d, VDB_POSTGRES, make[k], NULL, 0, NULL, &q, e, sizeof e)) { fprintf(stderr, "%s\n", e); abort(); } vdb_result_free(q); }
+        static const char ins[] = "{\"insert\": \"docs\", \"documents\": [{\"_id\": 1, \"x\": {\"y\": [1, 2, 3]}}, {\"_id\": 2, \"x\": \"s\"}], \"$db\": \"d\"}";
+        if (vdb_mongo(d, ins, sizeof ins - 1, &w, e, sizeof e)) { fprintf(stderr, "%s\n", e); abort(); }
+        w.n = 0;
+        if (vdb_close(d, e, sizeof e)) abort();
+        d = NULL;
+        FILE *f = fopen(path, "rb"); if (!f) abort();
+        fseek(f, 0, SEEK_END); start_n = (size_t)ftell(f); rewind(f); start_ = (uint8_t *)malloc(start_n); if (!start_ || fread(start_, 1, start_n, f) != start_n) abort();
+        fclose(f);
+        if (getenv("FUZZ_DB_SEED")) put(getenv("FUZZ_DB_SEED"), start_, start_n);      /* a first input for -DFUZZ_DB: its checksums are those of this build */
+    }
+    clean(); put(path, start_, start_n);
+    if (vdb_open(path, &o, &d, e, sizeof e)) { fprintf(stderr, "%s\n", e); abort(); }
+    vdb_limits(d, 32u << 20, NULL);
+    if (in[0] < '3') run(d, VDB_POSTGRES + in[0] - '0', s);
+    else if (in[0] == '3') (void)vdb_mongo(d, s, n - 1, &w, e, sizeof e);
+    else {
+        VdbRedis *r = NULL; VdbRedisOpt ro = {0};
+        if (!vdb_redis_open(d, &ro, &r, e, sizeof e)) {
+            VdbRedisConn *c = vdb_redis_connect(r);
+            for (char *l = s, *end; c && *l; l = end) {
+                const char *v[32]; uint64_t len[32]; uint32_t k = 0; end = l + strcspn(l, "\n"); int more = *end != 0; *end = 0;
+                for (char *x = l; *x && k < 32;) { while (*x == ' ') x++; if (!*x) break; v[k] = x; len[k] = strcspn(x, " "); x += len[k]; k++; if (*x) *x++ = 0; }
+                w.n = 0; if (k) (void)vdb_redis(c, k, v, len, &w, e, sizeof e);
+                end += more;
+            }
+            if (c) vdb_redis_leave(c);
+            if (vdb_redis_close(r, e, sizeof e)) vdb_redis_abandon(r);
+        }
+    }
+    (void)vdb_close(d, e, sizeof e);
+    clean();
+out:
+    wjb_free(&w); free(s);
+    return 0;
+}
+
+#elif defined(FUZZ_DUMP)
+int LLVMFuzzerTestOneInput(const uint8_t *in, size_t n) {
+    char e[300], from[640]; WJBuf w = {0};
+    if (n < 2) return 0;
+    name_it(); clean(); snprintf(from, sizeof from, "%s.dump", path); put(from, in + 1, n - 1);
+    VdbConvert o = {.kind = in[0] % 6, .max_value = 1 << 20, .max_tables = 100};
+    (void)vdb_import(from, path, &o, &w, e, sizeof e);
+    wjb_free(&w); clean();
     return 0;
 }
 

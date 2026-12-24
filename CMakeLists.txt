@@ -73,6 +73,20 @@ if(WIN32)
     list(APPEND VCOL_LINK_LIBS advapi32 ws2_32 userenv ntdll dbghelp synchronization)
 endif()
 
+# against overwritten stacks and changed return addresses, where the compiler has it; _FORTIFY_SOURCE is set in vcol.c
+option(VCOL_HARDENING "Hardening flags of the compiler and the linker" ON)
+set(VCOL_HARD "")
+if(VCOL_HARDENING AND NOT MSVC AND NOT WIN32)
+    include(CheckCCompilerFlag)
+    foreach(flag -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -mbranch-protection=standard)
+        string(MAKE_C_IDENTIFIER "VCOL_HAS${flag}" var)
+        check_c_compiler_flag("-Werror ${flag}" ${var})
+        if(${var})
+            list(APPEND VCOL_HARD ${flag})
+        endif()
+    endforeach()
+endif()
+
 function(vcol_configure_target tgt)
     target_include_directories(${tgt}
         PUBLIC
@@ -87,7 +101,10 @@ function(vcol_configure_target tgt)
     if(MSVC)
         target_compile_options(${tgt} PRIVATE /W3 /fp:precise)
     else()
-        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wno-missing-field-initializers -ffp-contract=off)
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wno-missing-field-initializers -ffp-contract=off ${VCOL_HARD})
+    endif()
+    if(VCOL_HARDENING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(${tgt} PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
     endif()
     set_target_properties(${tgt} PROPERTIES
         OUTPUT_NAME vcol
@@ -159,7 +176,12 @@ install(FILES vcol/src/vcol/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR
 install(FILES vcol/src/vcol/db/db.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db)
 install(FILES vcol/src/vcol/db/sql/sql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/sql)
 install(FILES vcol/src/vcol/db/nosql/nosql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/nosql)
+# what the library writes into a log, for programs that ask for it; vcol.h does not include them
+install(FILES vcol/src/vcol/logging/logging.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/logging)
+install(FILES vcol/src/vcol/logging/audit/audit.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/logging/audit)
+install(FILES vcol/src/vcol/logging/crash/crash.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/logging/crash)
 # what the Go and Rust packages call; vcol.h does not include them
+install(FILES vcol/src/vcol/porting/logport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting)
 install(FILES vcol/src/vcol/porting/golang/goport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/golang)
 install(FILES vcol/src/vcol/porting/rust/rsport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/rust)
 

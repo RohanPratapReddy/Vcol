@@ -1,0 +1,348 @@
+/* change.c: append set rm mv cp merge split touch. rm works on what is inside a file; it never takes the file itself away */
+
+/* ================================================================ rows from outside */
+
+enum { CI_AUTO, CI_CSV, CI_JSONL, CI_VCOL };
+static int c_ends(const char *s, const char *end) { size_t n = strlen(s), m = strlen(end); return n >= m && !v9_strcasecmp(s + n - m, end); }
+static int c_input_kind(const char *path, const char *from) {
+    const char *s = from ? from : path;
+    if (!strcmp(s, "csv") || c_ends(s, ".csv")) return CI_CSV;
+    if (!strcmp(s, "jsonl") || !strcmp(s, "json") || c_ends(s, ".jsonl") || c_ends(s, ".ndjson")) return CI_JSONL;
+    if (!strcmp(s, "vcol") || c_ends(s, ".vcol")) return CI_VCOL;
+    return CI_AUTO;
+}
+/* standard input as a file: the readers want to look at it twice. The name is new and nobody else can read it; the caller removes it */
+static int c_stdin_file(char **out, int *kind) {
+    char *dir;
+#ifdef _WIN32
+    char t[MAX_PATH + 1];
+    DWORD n = GetTempPathA(sizeof t, t);
+    dir = n && n < sizeof t ? c_dup(t, n) : c_dup(".\\", 2);
+#else
+    const char *e = getenv("TMPDIR");
+    e = e && *e ? e : "/tmp";
+    dir = c_dup(e, strlen(e));
+#endif
+    uint64_t r;
+    if (v9_random64(&r)) { free(dir); return c_say(VU_E_OTHER, "the system gives no random numbers"); }
+    char *p = (char *)c_get(strlen(dir) + 40), *buf = (char *)c_get(1 << 16);
+    sprintf(p, "%s/vcol-%016llx.in", dir, (unsigned long long)r);
+    free(dir);
+    int fd = v9_open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600), rc = CX_OK, seen = 0;
+    if (fd < 0) { rc = c_say(vu_classify(errno, NULL), "%s: %s", p, strerror(errno)); free(p); free(buf); return rc; }
+    size_t n;
+    while (!rc && (n = fread(buf, 1, 1 << 16, stdin)) > 0) {
+        for (size_t k = 0; !seen && k < n; k++) if (buf[k] != ' ' && buf[k] != '\n' && buf[k] != '\r' && buf[k] != '\t') { seen = 1; if (*kind == CI_AUTO) *kind = buf[k] == '{' ? CI_JSONL : CI_CSV; }
+        for (size_t at = 0; at < n && !rc;) { int64_t w = v9_write(fd, buf + at, n - at); if (w > 0) at += (size_t)w; else if (w == 0 || errno != EINTR) rc = c_say(vu_classify(errno, NULL), "%s: %s", p, strerror(errno)); }
+    }
+    if (!rc && ferror(stdin)) rc = c_say(VU_E_IO, "standard input cannot be read");
+    v9_close_fd(fd); free(buf);
+    if (rc) { v9_unlink(p); free(p); return rc; }
+    *out = p;
+    return CX_OK;
+}
+/* CSV or JSON lines, whole, as one batch */
+static int c_load(const char *path, const char *from, VuBatch *b) {
+    char err[512] = "", *own = NULL;
+    int kind = c_input_kind(strcmp(path, "-") ? path : "", from), rc = CX_OK;
+    memset(b, 0, sizeof *b);
+    if (from && kind != CI_CSV && kind != CI_JSONL) return c_usage("--from %s: csv or jsonl", from);
+    if (!strcmp(path, "-")) { if ((rc = c_stdin_file(&own, &kind))) return rc; if (kind == CI_AUTO) kind = CI_CSV; }
+    if (kind == CI_AUTO) return c_usage("%s: what is it? --from csv or --from jsonl", path);
+    const char *p = own ? own : c_path(path);
+    int r = kind == CI_CSV ? w5_read_csv(p, &b->in, &b->n, &b->keep, err, sizeof err) : w5_read_jsonl(p, &b->in, &b->n, &b->keep, err, sizeof err);
+    if (own) { v9_unlink(own); free(own); }
+    if (r < 0) { rc = c_w5(err); vu_batch_free(b); return rc; }
+    b->rows = b->n ? b->in[0].rows : 0;
+    return CX_OK;
+}
+/* the types that the table has. every: a column that is not given becomes nulls; else it is left out, and a database fills in its default */
+static int c_fit(const char *address, VuBatch *b, int every) {
+    char err[512] = "";
+    VuSchema s;
+    memset(&s, 0, sizeof s);
+    int r = vu_schema_read(address, &s, err, sizeof err);
+    if (!r) {
+        VuSchema q = s;
+        q.f = (VuField *)c_get((s.n + 1) * sizeof *q.f); q.n = 0;
+        for (uint32_t k = 0; k < s.n; k++) {
+            int there = every;
+            for (uint32_t c = 0; !there && c < b->n; c++) there = b->in[c].name_len == s.f[k].name_len && !memcmp(b->in[c].name, s.f[k].name, s.f[k].name_len);
+            if (there) { q.f[q.n] = s.f[k]; q.f[q.n++].nullable = 1; }
+        }
+        r = vu_coerce(b, &q, 1, VU_BAD_FAIL, NULL, NULL, err, sizeof err);
+        free(q.f);                                                     /* the names are those of s */
+    }
+    vu_schema_free(&s);
+    return r ? c_say(r, "%s", err) : CX_OK;
+}
+static int c_made(uint64_t v) { if (v) c_note("version %llu", (unsigned long long)v); return CX_OK; }
+
+static int c_append(CArgs *a) {
+    char *at, err[512] = "";
+    uint64_t made, rows = 0;
+    int rc = c_table(a, a->pos[0], &at), db = vdb_is(c_path(a->pos[0])) == 1;
+    if (rc) return rc;
+    if (vu_exists(c_path(a->pos[0])) <= 0) { free(at); return c_say(VU_E_NOTFOUND, "%s: there is no such file. vcol import makes one", a->pos[0]); }
+    static const char *const in[] = {"-"};
+    const char *const *src = a->n > 1 ? a->pos + 1 : in;
+    W5Write w = c_write(a, &made);
+    for (uint32_t k = 0; !rc && k < (a->n > 1 ? a->n - 1 : 1); k++) {
+        VuWriteOpt o;
+        VuWriter *q = NULL;
+        VuBatch b;
+        int r = 0;
+        memset(&o, 0, sizeof o);
+        o.mode = c_has(a, "key") ? VU_UPSERT : VU_APPEND; o.key = c_opt(a, "key"); o.w = &w;
+        if (c_input_kind(src[k], c_opt(a, "from")) == CI_VCOL) {
+            VuMetrics m;
+            const char *one[1] = {c_path(src[k])};
+            memset(&m, 0, sizeof m);
+            if ((r = vu_merge(one, 1, at, NULL, &o, &m, err, sizeof err))) rc = c_say(r, "%s", err); else rows += m.rows_out;
+            continue;
+        }
+        if ((rc = c_load(src[k], c_opt(a, "from"), &b))) break;
+        if (!(rc = c_fit(at, &b, !db)) && b.rows) {
+            r = vu_writer_open(at, &o, &q, err, sizeof err);
+            if (!r && (r = vu_writer_push(q, &b, err, sizeof err))) { vu_writer_abort(q); q = NULL; }
+            if (!r) r = vu_writer_finish(q, NULL, err, sizeof err);
+            if (r) rc = c_say(r, "%s: %s", src[k], err); else rows += b.rows;
+        }
+        vu_batch_free(&b);
+    }
+    if (rows) c_note("%llu rows", (unsigned long long)rows);
+    if (rc && rows) c_note("the files before the one that failed are in");
+    free(at);
+    return rc ? rc : c_made(made);
+}
+
+/* ================================================================ rows that are there: set, rm */
+
+static int c_pick(const CArgs *a, W5Many *s, const CWhere *w, uint64_t **rows, uint64_t *n) {
+    char err[512] = "";
+    uint64_t total = w5set_rows(s);
+    if (c_has(a, "row")) {
+        int rc = c_rows(c_opt(a, "row"), rows, n);
+        if (!rc && *n && (*rows)[*n - 1] >= total) { rc = c_say(VU_E_ARG, "row %llu is not there: the table has %llu, from 0 on", (unsigned long long)(*rows)[*n - 1], (unsigned long long)total); free(*rows); *rows = NULL; }
+        return rc;
+    }
+    W5Pred *p;
+    int rc = c_preds(s, w, &p);
+    if (rc) return rc;
+    if (w5set_filter(s, p, w->n, !w->any, rows, n, err, sizeof err)) rc = c_w5(err);
+    free(p);
+    return rc;
+}
+static int c_same(const uint64_t *a, uint64_t n, const uint64_t *b, uint64_t m) { return n == m && (!n || !memcmp(a, b, (size_t)n * 8)); }
+/* the name of the table in an address, behind its last separator byte */
+static char *c_table_of(const char *file, const char *address, char **db) {
+    size_t p = strlen(c_path(file));
+    const char *d = address + p + 1, *t = strchr(d, address[p]);
+    if (db) *db = c_dup(d, (size_t)(t - d));
+    return c_dup(t + 1, strlen(t + 1));
+}
+/* deletes the picked rows (pairs NULL), or gives them values. Who says "yes" says it to these rows: they are looked for again just before the change, and if somebody changed the
+ * table meanwhile nothing is done. In a database that happens under the writers' lock. In a plain file there is a moment between the two that no function of the library closes */
+static int c_change_rows(CArgs *a, const char *const *pairs, uint32_t np) {
+    char *at, err[512] = "";
+    CWhere w;
+    uint64_t *rows = NULL, n = 0, *now = NULL, m = 0, made;
+    int given = (c_has(a, "where") != 0) + (c_has(a, "row") != 0) + (c_has(a, "all") != 0), rc, r = 0, db = vdb_is(c_path(a->pos[0])) == 1;
+    if (given != 1) return c_usage("which rows? One of --where, --row and --all");
+    if ((rc = c_table(a, a->pos[0], &at))) return rc;
+    if ((rc = c_where(a, &w))) { free(at); return rc; }
+    VuBatch b;
+    memset(&b, 0, sizeof b);
+    W5Many *s = c_open(a, at, &rc);
+    if (s) { rc = c_pick(a, s, &w, &rows, &n); w5set_close(s); }
+    if (rc) goto out;
+    if (!n) { c_note("no rows"); rc = CX_NONE; goto out; }
+    if (c_has(a, "dry-run")) { c_note("%llu rows would be %s", (unsigned long long)n, pairs ? "changed" : "deleted"); goto out; }
+    if (pairs) {                                                       /* every row the same text, which then becomes the type of the column */
+        b.in = (W5In *)c_get((np + 1) * sizeof *b.in); b.n = np; b.rows = n;
+        b.keep.p = (void **)c_get((np * 4 + 2) * sizeof(void *)); b.keep.cap = np * 4 + 2; b.keep.p[b.keep.n++] = b.in;
+        for (uint32_t k = 0; k < np && !rc; k++) {
+            const char *eq = strchr(pairs[k], '=');
+            int null = 0;
+            if (!eq || eq == pairs[k]) { rc = c_usage("'%s': column=value is meant", pairs[k]); break; }
+            size_t nl = (size_t)(eq - pairs[k]), l;
+            const char *v = eq + 1;
+            if (pairs[k][nl - 1] == ':') { nl--; if (strcmp(v, "null") || !nl) { rc = c_usage("'%s': only null can stand behind :=", pairs[k]); break; } null = 1; v = ""; }
+            l = strlen(v);
+            if (l && n > (1ull << 32) / l) { rc = c_say(VU_E_LIMIT, "too much text for one change: change fewer rows at a time"); break; }
+            char *name = c_dup(pairs[k], nl), *text = (char *)c_get((size_t)(l * n + 1));
+            uint64_t *ends = (uint64_t *)c_get((size_t)n * 8);
+            uint8_t *valid = null ? (uint8_t *)c_get((size_t)n) : NULL;      /* all 0 */
+            for (uint64_t q = 0; q < n; q++) { memcpy(text + l * q, v, l); ends[q] = l * (q + 1); }
+            b.keep.p[b.keep.n++] = name; b.keep.p[b.keep.n++] = text; b.keep.p[b.keep.n++] = ends;
+            if (valid) b.keep.p[b.keep.n++] = valid;
+            W5In *i = &b.in[k];
+            i->kind = W5I_TEXT; i->name = (const uint8_t *)name; i->name_len = (uint32_t)nl; i->rows = n; i->valid = valid; i->bytes = (const uint8_t *)text; i->ends = ends;
+        }
+        if (rc || (rc = c_fit(at, &b, 0))) goto out;
+    }
+    if ((!pairs || n > 1) && !c_has(a, "keep") && !c_sure("%s: %llu rows are %s, and their old values are gone for good (--keep keeps them)", a->pos[0], (unsigned long long)n, pairs ? "changed" : "deleted")) { rc = CX_USAGE; goto out; }
+    W5Write opt = c_write(a, &made);
+    if (db && !c_has(a, "keep")) {
+        char *name, *use;
+        Vdb *d = c_db(a->pos[0], 0, &rc);
+        if (!d) goto out;
+        name = c_table_of(a->pos[0], at, &use);
+        if ((r = vdb_use(d, use, err, sizeof err)) || (r = vdb_begin(d, 1, err, sizeof err))) rc = c_say(r, "%s", err);
+        else {
+            if (!(s = vdb_table(d, name, err, sizeof err))) rc = c_say(*err ? vu_classify(0, err) : VU_E_CONFLICT, "%s", *err ? err : "the table has no rows any more");
+            else { rc = c_pick(a, s, &w, &now, &m); w5set_close(s); }
+            if (!rc && !c_same(rows, n, now, m)) rc = c_say(VU_E_CONFLICT, "somebody changed the table meanwhile: nothing was done");
+            if (!rc) {
+                W5Op op;
+                memset(&op, 0, sizeof op);
+                op.op = pairs ? W5OP_UPDATE : W5OP_DELETE; op.rows = rows; op.nrows = n; op.in = b.in; op.ncols = pairs ? b.n : 0;
+                if ((r = vdb_change(d, name, &op, 1, err, sizeof err)) || (r = vdb_commit(d, err, sizeof err))) rc = c_say(r, "%s", err);
+            }
+        }
+        free(name); free(use);
+        rc = c_db_close(d, rc);                                       /* rolls back what was not committed */
+    } else {
+        if ((s = c_open(a, at, &rc))) { rc = c_pick(a, s, &w, &now, &m); w5set_close(s); }
+        if (!rc && !c_same(rows, n, now, m)) rc = c_say(VU_E_CONFLICT, "somebody changed the table meanwhile: nothing was done");
+        if (!rc) { r = pairs ? w5_update_rows(at, rows, n, b.in, b.n, &opt, err, sizeof err) : w5_delete_rows(at, rows, n, &opt, err, sizeof err); if (r) rc = r < -1 ? c_say(r, "%s", err) : c_w5(err); }
+    }
+    if (!rc) { c_note("%llu rows %s", (unsigned long long)n, pairs ? "changed" : "deleted"); c_made(made); }
+out:
+    vu_batch_free(&b); c_where_free(&w);
+    free(rows); free(now); free(at);
+    return rc;
+}
+static int c_set(CArgs *a) { return c_change_rows(a, a->pos + 1, a->n - 1); }
+static int c_rm(CArgs *a) {
+    char err[512] = "", *at;
+    int rc, r;
+    if (!c_has(a, "drop") && !c_has(a, "columns")) {
+        if (!c_has(a, "where") && !c_has(a, "row") && !c_has(a, "all")) return c_usage("what goes? Rows: --where, --row or --all; columns: -c a,b; a table: --drop -t name. The file itself stays: that is what rm of the system is for");
+        return c_change_rows(a, NULL, 0);
+    }
+    if (c_has(a, "where") || c_has(a, "row") || c_has(a, "all") || (c_has(a, "drop") && c_has(a, "columns"))) return c_usage("rows, columns and tables go one after the other");
+    if (c_has(a, "drop") && !c_has(a, "table")) return c_usage("which table? --drop -t name");
+    if ((rc = c_table(a, a->pos[0], &at))) return rc;
+    if (c_has(a, "drop")) {
+        char *use, *name = c_table_of(a->pos[0], at, &use);
+        if (!c_sure("%s: table '%s' of database '%s' goes for good, with all its rows and versions", a->pos[0], name, use)) rc = CX_USAGE;
+        else {
+            Vdb *d = c_db(a->pos[0], 0, &rc);
+            if (d) {
+                if ((r = vdb_use(d, use, err, sizeof err)) || (r = vdb_drop(d, name, err, sizeof err))) rc = c_say(r, "%s", err);
+                rc = c_db_close(d, rc);
+            }
+        }
+        free(name); free(use);
+    } else {
+        CNames n = c_split(c_opt(a, "columns"));
+        uint64_t made;
+        W5Write w = c_write(a, &made);
+        if (!n.n) rc = c_usage("which columns? -c a,b");
+        else if (!c_has(a, "keep") && !c_sure("%s: %u columns go for good (--keep keeps them)", a->pos[0], n.n)) rc = CX_USAGE;
+        else if (w5_drop_columns(at, (const char *const *)n.p, n.n, &w, err, sizeof err)) rc = c_w5(err);
+        else c_made(made);
+        c_names_free(&n);
+    }
+    free(at);
+    return rc;
+}
+/* mv file old new: a column; with --rename-table a table, with --rename-db a database */
+static int c_mv(CArgs *a) {
+    char err[512] = "";
+    const char *f = a->pos[0], *from = a->pos[1], *to = a->pos[2], *db = c_opt(a, "db");
+    int rc, r;
+    if (c_has(a, "rename-table") || c_has(a, "rename-db")) {
+        Vdb *d = c_db(f, 0, &rc);
+        if (!d) return rc;
+        if ((!c_has(a, "rename-db") && db && (r = vdb_use(d, db, err, sizeof err))) || (r = c_has(a, "rename-db") ? vdb_db_rename(d, from, to, err, sizeof err) : vdb_rename(d, from, to, err, sizeof err))) rc = c_say(r, "%s", err);
+        return c_db_close(d, rc);
+    }
+    char *at;
+    if ((rc = c_table(a, f, &at))) return rc;
+    if (vdb_is(c_path(f)) == 1) {                                      /* the rules of all tables follow */
+        char *use, *name = c_table_of(f, at, &use);
+        Vdb *d = c_db(f, 0, &rc);
+        if (d) {
+            if ((r = vdb_use(d, use, err, sizeof err)) || (r = vdb_rename_column(d, name, from, to, err, sizeof err))) rc = c_say(r, "%s", err);
+            rc = c_db_close(d, rc);
+        }
+        free(name); free(use);
+    } else if (w5_rename_column(at, from, to, err, sizeof err)) rc = c_w5(err);
+    free(at);
+    return rc;
+}
+
+/* ================================================================ whole files */
+
+/* tables into a new plain file: all of it appears at once, or nothing does */
+static int c_gather(CArgs *a, const CTabs *t, const char *dst) {
+    char err[512] = "";
+    CWhere w;
+    int rc = c_where(a, &w);
+    if (rc) return rc;
+    CNames cols = c_split(c_opt(a, "columns"));
+    VuReadOpt ro;
+    VuWriteOpt wo;
+    VuMetrics m;
+    W5Write opt = c_write(a, NULL);
+    memset(&ro, 0, sizeof ro); memset(&wo, 0, sizeof wo); memset(&m, 0, sizeof m);
+    ro.cols = (const char *const *)cols.p; ro.ncols = cols.n; ro.tests = w.t; ro.ntests = w.n; ro.match_any = w.any; ro.version = c_num(a, "at", 0);
+    opt.versioned = 0;
+    if (c_has(a, "optimize")) opt.optimize = (int)c_num(a, "optimize", 1);
+    if (c_has(a, "level")) opt.level = (int)c_num(a, "level", 3);
+    opt.safe = c_has(a, "safe"); opt.hashes = c_has(a, "hashes");
+    wo.mode = c_has(a, "force") ? VU_REPLACE : VU_CREATE; wo.w = &opt;
+    int r = vu_merge((const char *const *)t->p, t->n, c_path(dst), &ro, &wo, &m, err, sizeof err);
+    if (r) rc = c_say(r, r == VU_E_EXISTS ? "%s (--force replaces it)" : "%s", err); else c_note("%llu rows", (unsigned long long)m.rows_out);
+    c_names_free(&cols); c_where_free(&w);
+    return rc;
+}
+static int c_cp(CArgs *a) {
+    char err[512] = "";
+    const char *src = a->pos[0], *dst = a->pos[1];
+    int r;
+    static const char *const part[] = {"table", "columns", "where", "at", "optimize", "level", "safe", "hashes"};
+    for (size_t k = 0; k < sizeof part / sizeof *part; k++) if (c_has(a, part[k])) {
+        CTabs t;
+        int rc = c_tables(a, src, &t);
+        if (!rc) rc = c_gather(a, &t, dst);
+        c_tabs_free(&t);
+        return rc;
+    }
+    if (vdb_is(c_path(src)) == 1) {                                    /* with what is in its WAL */
+        if (c_has(a, "force")) return c_usage("--force does not go with a whole database: choose a new name");
+        r = vdb_backup(c_path(src), c_path(dst), err, sizeof err);
+    } else r = vu_copy(c_path(src), c_path(dst), c_has(a, "force") ? VU_REPLACE : VU_CREATE, err, sizeof err);
+    return r ? c_say(r, "%s", err) : CX_OK;
+}
+static int c_merge(CArgs *a) {
+    CTabs t = {NULL, 0};
+    int rc = CX_OK;
+    for (uint32_t k = 1; !rc && k < a->n; k++) {
+        CTabs one;
+        if ((rc = c_tables(a, a->pos[k], &one))) break;
+        for (uint32_t q = 0; q < one.n; q++) c_tabs_add(&t, c_dup(one.p[q], strlen(one.p[q])));
+        c_tabs_free(&one);
+    }
+    if (!rc) rc = c_gather(a, &t, a->pos[0]);
+    c_tabs_free(&t);
+    return rc;
+}
+static int c_split_cmd(CArgs *a) {
+    char *at, err[512] = "";
+    uint32_t parts = 0;
+    uint64_t rows = c_num(a, "rows", 0);
+    if (!rows) return c_usage("how many rows in a part? -n 1000000");
+    int rc = c_table(a, a->pos[0], &at), r;
+    if (rc) return rc;
+    if ((r = vu_split(at, c_path(a->pos[1]), rows, NULL, NULL, &parts, err, sizeof err))) rc = c_say(r, "%s", err); else c_note("%u files, %s-00000.vcol and on", parts, a->pos[1]);
+    free(at);
+    return rc;
+}
+static int c_touch(CArgs *a) {
+    char err[512] = "";
+    for (uint32_t k = 0; k < a->n; k++) { int r = vu_touch(c_path(a->pos[k]), err, sizeof err); if (r) return c_say(r, "%s", err); }
+    return CX_OK;
+}

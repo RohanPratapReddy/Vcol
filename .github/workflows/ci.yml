@@ -166,6 +166,13 @@ jobs:
           ./.dmp/build/fuzz_read -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_read
           ./.dmp/build/fuzz_cross -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_cross
           ./.dmp/build/fuzz_patch -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_patch
+          C=$PWD/.dmp/build/corpus; W=/dev/shm/vcol-fuzz; mkdir -p "$C/db" "$W"
+          python3 -I vcol/src/tests/fuzz/seeds.py "$C" .dmp/build/asan/safe_files
+          TMPDIR=$W FUZZ_DB_SEED=$C/db/seed ./.dmp/build/fuzz_cmd -runs=1 "$(ls -d "$C"/cmd/* | head -1)"
+          printf 1 >> "$C/db/seed"
+          for t in safe db cmd dump; do
+            TMPDIR=$W ./.dmp/build/fuzz_$t -max_total_time=30 -rss_limit_mb=2048 -timeout=30 -max_len=20000 "$C/$t"
+          done
 
   python:
     name: python (${{ matrix.os }}, ${{ matrix.python }})

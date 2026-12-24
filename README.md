@@ -65,7 +65,7 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
   - **Virtual I/O (`W5IO`):** callback vtable (`pread`, `pwrite`, `size`, `close`) via `w5r_open_io` for S3, GCS, HTTP range requests, or encrypted/in-memory streams.
 - **Verification & security**
   - Optional `FEC5` Reed-Solomon error correction (`w5_fec_add`, `w5_fec_verify`, `w5_fec_repair`) and detached Ed25519 signatures (`w5_keygen`, `w5_sign`, `w5_check_sig`).
-  - Independent zero-shared-code checking reader (`vcol/src/vcol/checks/check.c`) verified against `vcol.c` on all conformance vectors.
+  - Independent zero-shared-code checking reader (`vcol/src/vcol/utils/checks/check.c`) verified against `vcol.c` on all conformance vectors.
 - **Cross-platform OS & compiler support**
   - **Linux** (`x86_64`, `arm64`), **macOS** (`arm64`), **BSD** (FreeBSD/OpenBSD/NetBSD/DragonFlyBSD), and **Windows NT** (`x64`, MSVC/`clang-cl` & MinGW UCRT64) via a unified `v9_*` OS/threading/atomic layer in `vcol.h`.
 
@@ -177,6 +177,26 @@ func main() {
 
 ---
 
+## Log, audit trail, crash reports
+
+Off until asked for. Values of tables, commands, keys and passwords are never written.
+
+```bash
+VCOL_LOG=info,wal=trace VCOL_LOG_DIR=/var/log/app  program     # what the library does; without the folder: stderr
+VCOL_AUDIT=/var/log/app/audit.jsonl                program     # every change, signature, encryption, export: on the disk before the call returns
+VCOL_CRASH=/var/log/app/crash.txt                  program     # C and Python; refused where a runtime handles signals itself (Go, Rust: vcol::log::crash_to)
+```
+
+```python
+import logging, vcol
+vcol.log_to(logging.getLogger("vcol"), "info")                 # Go: vcol.LogTo(slog.Default(), "info"), Rust: vcol::log_to(Some("info"), |r| ..)
+vcol.audit_start("audit.jsonl", key="private.pem", actor="billing job")
+```
+
+C programs use `logging/logging.h`, `logging/audit/audit.h` and `logging/crash/crash.h`.
+
+---
+
 ## Testing & Verification
 
 ```bash
@@ -185,6 +205,9 @@ make -f vcol/Makefile all vectors check
 
 # Same under AddressSanitizer + UndefinedBehaviorSanitizer
 make -f vcol/Makefile asan
+
+# The library's own checks of lock order, open memory and handles used by two threads
+make -f vcol/Makefile watch
 
 # Rust crates
 cargo test
@@ -198,7 +221,7 @@ cargo test
 ## Repository Layout
 
 ```text
-vcol/src/vcol/       vcol.h, vcol.c (core C11 library), checks/check.c (independent reader), porting/python/pyport.c (Python bridge)
+vcol/src/vcol/       vcol.h, vcol.c (the C11 library: one unit that includes core/ codec/ parse/ write/ read/ table/ safe/ utils/ logging/ db/ porting/), utils/checks/check.c (independent reader), porting/python/pyport.c (Python bridge)
 vcol/src/vcol/utils/ utils.h, utils.c (schemas, batches, atomic files, datasets, masking; part of vcol.c)
 vcol/src/py/         Python package (vcol.py, setup.py, libzstd.py)
 vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), smoke.py, fuzz/

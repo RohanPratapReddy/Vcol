@@ -606,9 +606,9 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
     while (l->mutex < 0 && !rc) {
         int fd = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
         if (fd < 0) { rc = VU_SYS(lp); break; }
-        if (!v9_flock_ex(fd, 1)) {
+        if (!VCOL_FLOCK(fd, 1, "writers")) {
             if (vu_same_file(fd, lp)) { l->mutex = fd; break; }      /* else somebody removed the lock file in between: this one guards nothing */
-            v9_funlock(fd);
+            VCOL_FUNLOCK(fd);
         } else if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) rc = VU_SYS(lp);
         v9_close_fd(fd);
         if (!rc && mono_now() >= end) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", path);
@@ -619,7 +619,7 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
     if (!rc) {
         l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
         if (l->fd < 0 && errno != ENOENT) rc = VU_SYS(path);
-        while (l->fd >= 0 && !rc && v9_flock_ex(l->fd, 1)) {
+        while (l->fd >= 0 && !rc && VCOL_FLOCK(l->fd, 1, "file")) {
             if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) rc = VU_SYS(path);
             else if (mono_now() >= end) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: a reader does not let go of this file", path);
             else v9_sleep_ms(5);
@@ -630,8 +630,8 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
     return rc;
 }
 void vu_unlock(W5Lock *l) {                                          /* unlocked by name: a child that was forked meanwhile has the descriptor too */
-    if (l->fd >= 0) { v9_funlock(l->fd); v9_close_fd(l->fd); }
-    if (l->mutex >= 0) { v9_funlock(l->mutex); v9_close_fd(l->mutex); }
+    if (l->fd >= 0) { VCOL_FUNLOCK(l->fd); v9_close_fd(l->fd); }
+    if (l->mutex >= 0) { VCOL_FUNLOCK(l->mutex); v9_close_fd(l->mutex); }
     l->fd = l->mutex = -1;
 }
 int vu_etag(const char *path, int strong, char out[80], char *err, size_t errlen) {
@@ -738,7 +738,7 @@ static int vu_get_file(const char *path, uint64_t most, uint8_t **out, uint64_t 
 static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err, size_t errlen) {
     int in = v9_open(src, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (in < 0) return VU_SYS(src);
-    if (shared) v9_flock_sh(in);
+    if (shared) VCOL_FLOCK_SH(in, "file");
     V9Stat st;
     int rc = v9_fstat(in, &st) ? VU_SYS(src) : !V9_ISREG(st.st_mode) ? vu_fail(err, errlen, VU_E_ARG, "%s: not a file", src) : VU_OK;
     int out = rc ? -1 : v9_open(dst, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
@@ -755,7 +755,7 @@ static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err
     }
     free(b);
     if (out >= 0 && v9_close_fd(out) && !rc) rc = VU_SYS(dst);
-    if (shared) v9_funlock(in);
+    if (shared) VCOL_FUNLOCK(in);
     v9_close_fd(in);
     return rc;
 }
@@ -2251,10 +2251,10 @@ static int64_t vu_cache_pread(void *ctx, void *buf, size_t n, uint64_t at) {
         uint64_t b = (at + done) / c->block, in = (at + done) % c->block, want = c->block - in;
         if (want > n - done) want = n - done;
         int hit = 0;
-        pthread_mutex_lock(&c->mu);
+        VCOL_LOCK(&c->mu, "cache");
         uint64_t s = b % c->sets * VU_WAYS;
         for (uint64_t k = s; k < s + VU_WAYS && !hit; k++) if (c->tag[k] == b + 1) { memcpy(out + done, c->data + k * c->block + in, (size_t)want); c->used[k] = ++c->clock; hit = 1; }
-        pthread_mutex_unlock(&c->mu);
+        VCOL_UNLOCK(&c->mu);
         if (hit) { done += (size_t)want; continue; }
         uint64_t rest = n - done, start = b * c->block, len = (uint64_t)c->block * (1 + (uint64_t)c->ahead);
         if (rest >= len) { if (vu_io_all(&c->in, out + done, rest, at + done, e, sizeof e)) { if (!errno) errno = EIO; return -1; } return (int64_t)n; }      /* large: straight through */
@@ -2263,7 +2263,7 @@ static int64_t vu_cache_pread(void *ctx, void *buf, size_t n, uint64_t at) {
         uint8_t *t = (uint8_t *)malloc((size_t)len + 1);             /* read without the lock: others go on meanwhile */
         if (!t) { errno = ENOMEM; return -1; }
         if (vu_io_all(&c->in, t, len, start, e, sizeof e)) { free(t); if (!errno) errno = EIO; return -1; }
-        pthread_mutex_lock(&c->mu);
+        VCOL_LOCK(&c->mu, "cache");
         for (uint64_t o = 0; o < len; o += c->block) {
             uint64_t l = len - o < c->block ? len - o : c->block, q = b + o / c->block, old;
             if (l < c->block && start + o + l != c->size) break;     /* a part of a block is not kept, unless it is the end */
@@ -2274,7 +2274,7 @@ static int64_t vu_cache_pread(void *ctx, void *buf, size_t n, uint64_t at) {
             memcpy(c->data + old * c->block, t + o, (size_t)l);
             c->tag[old] = q + 1; c->used[old] = ++c->clock;
         }
-        pthread_mutex_unlock(&c->mu);
+        VCOL_UNLOCK(&c->mu);
         memcpy(out + done, t + in, (size_t)rest);
         free(t);
         done = n;

@@ -1,9 +1,11 @@
 # vcol, version 5 (v0.0.0): the C library (vcol/src/vcol/vcol.c, vcol/src/vcol/vcol.h)
-# and the independent checking reader (vcol/src/vcol/checks/check.c). Needs zstd (with ZDICT), zlib and OpenSSL's libcrypto (signatures).
+# and the independent checking reader (vcol/src/vcol/utils/checks/check.c). Needs zstd (with ZDICT), zlib and OpenSSL's libcrypto (signatures).
 #   make -f vcol/Makefile                 .dmp/build/lib/libvcol.a, libvcol.so and vcol.pc
+#   make -f vcol/Makefile cli             the program .dmp/build/vcol (src/vcol/cmd)
 #   make -f vcol/Makefile check           run test suite and cross-check both readers on CHECK_FILES
 #   make -f vcol/Makefile asan            the test suite and cross-check with AddressSanitizer and UBSan
-#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_read, fuzz_patch, fuzz_cross (clang)
+#   make -f vcol/Makefile watch           the test suite with the library's own checks of locks, memory and handles
+#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,safe,rows,db,cmd,dump} (clang; see src/tests/fuzz/fuzz.c)
 #   make -f vcol/Makefile replay          the same without libFuzzer
 #   make -f vcol/Makefile install PREFIX=/usr/local
 TOP         := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -19,6 +21,8 @@ ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
     LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization
     RUST_TARGET ?= x86_64-pc-windows-gnu
     PICFLAG  =
+    CLI_LIBS = -lshell32
+    CLI_RES  = $(B)/cmd.res.o
 else ifneq (,$(filter Darwin FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S)))
     LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -lpthread
     PICFLAG  = -fPIC
@@ -27,6 +31,14 @@ else
     PICFLAG  = -fPIC
 endif
 PREFIX      ?= /usr/local
+# what the compiler has against overwritten stacks and changed return addresses; _FORTIFY_SOURCE is set in vcol.c. HARD= : without
+ifeq ($(origin HARD),undefined)
+HARD        := $(shell for f in -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -mbranch-protection=standard; do echo 'int x;' | $(CC) -Werror $$f -x c -c -o /dev/null - 2>/dev/null && printf '%s ' $$f; done)
+endif
+override CFLAGS += $(HARD)
+ifeq ($(UNAME_S),Linux)
+    HARD_LINK = -Wl,-z,relro,-z,now,-z,noexecstack
+endif
 B            = $(REPO)/.dmp/build
 # small files of which every byte is changed in turn
 BYTE_FILES  ?= $(REPO)/.dmp/conformance/arrays_media.vcol $(REPO)/.dmp/conformance/lzma_optimize.vcol
@@ -40,10 +52,12 @@ override LIBS := $(RUST) $(LIBS)
 $(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs) $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
 	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
-all: lib
-$(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe asan fuzz replay install: $(RUST)
+all: lib cli
+$(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol asan fuzz replay install: $(RUST)
 
-$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h $(TOP)/src/vcol/utils/utils.c $(TOP)/src/vcol/utils/utils.h $(wildcard $(TOP)/src/vcol/db/*.[ch] $(TOP)/src/vcol/db/*/*.[ch] $(TOP)/src/vcol/porting/golang/*.[ch] $(TOP)/src/vcol/porting/rust/*.[ch])
+# vcol.c includes all the others: one unit for the compiler
+MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core codec parse write read table safe utils utils/sys utils/os utils/replication logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
+$(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
 
@@ -55,16 +69,26 @@ $(B)/lib/libvcol.a: $(B)/vcol.o
 
 $(B)/lib/libvcol.so: $(B)/vcol.o
 	mkdir -p $(B)/lib
-	$(CC) -shared $(B)/vcol.o -o $@ $(LIBS)
+	$(CC) -shared $(HARD_LINK) $(B)/vcol.o -o $@ $(LIBS)
+
+# the program for a terminal: one unit as well, with the library inside
+cli: $(B)/vcol
+$(B)/vcol: $(wildcard $(TOP)/src/vcol/cmd/*) $(B)/vcol.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/vcol/cmd/cmd.c $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
 
 $(B)/lib/vcol.pc: $(TOP)/Makefile
 	mkdir -p $(B)/lib
 	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: -lvcol_safe_ffi $(SYSLIBS)\nCflags: -I$${includedir}\n' > $@
 
-# the independent checker and the program that compares both readers
-$(B)/check.o: $(TOP)/src/vcol/checks/check.c $(TOP)/src/vcol/checks/check.h
+$(B)/cmd.res.o: $(TOP)/src/vcol/cmd/cmd.rc $(TOP)/src/vcol/cmd/cmd.manifest
 	mkdir -p $(B)
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/checks/check.c -o $@
+	cd $(TOP)/src/vcol/cmd && windres cmd.rc -O coff -o $@
+$(B)/vcol: $(CLI_RES)
+
+# the independent checker and the program that compares both readers
+$(B)/check.o: $(TOP)/src/vcol/utils/checks/check.c $(TOP)/src/vcol/utils/checks/check.h
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/utils/checks/check.c -o $@
 
 $(B)/cross: $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
@@ -104,11 +128,25 @@ asan: $(B)/make_vectors
 	mkdir -p $(B)/asan
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/asan/vcol.o
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/asan/vcol.o -o $(B)/asan/test $(LIBS)
-	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/asan/cross $(LIBS)
-	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/asan/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/asan/safe $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/asan/cross $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/asan/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/asan/safe $(LIBS)
 	cd $(REPO) && $(B)/asan/test
 	cd $(REPO) && $(B)/asan/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/asan/safe $(B)/asan/safe_files
+
+# the test suite with the library watching its own locks, memory and handles (logging/checks.h). The tests give memory back through the same names (-include).
+# Fails when two locks were taken in both orders or two threads were in one handle; what was not freed is only listed: asan and valgrind judge that
+WATCH = -O1 -g -DVCOL_LOG_LOCKS -DVCOL_LOG_LEAKS -DVCOL_LOG_RACE
+WATCH_TEST = $(WATCH) -D_GNU_SOURCE= -include $(TOP)/src/vcol/logging/checks.h
+watch: $(RUST)
+	mkdir -p $(B)/watch
+	$(CC) $(WATCH) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/watch/vcol.o
+	$(CC) $(WATCH_TEST) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/watch/vcol.o -o $(B)/watch/test $(LIBS)
+	rm -f $(B)/watch/report.json
+	cd $(REPO) && VCOL_CHECKS=$(B)/watch/report.json $(B)/watch/test
+	test -s $(B)/watch/report.json
+	! grep -qE '"both_orders":\[\[|"mistakes":[1-9]' $(B)/watch/report.json
+	@echo "locks and open memory: $(B)/watch/report.json"
 
 # fuzzing: checksums are off in these builds so that changed bytes reach the decoders
 FUZZ_C = -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION $(WARN) $(ZSTD_CFLAGS)
@@ -118,7 +156,12 @@ fuzz:
 	clang $(FUZZ_C) -c $(TOP)/src/vcol/vcol.c -o $(B)/fuzz/vcol.o
 	clang $(FUZZ) -DFUZZ_READ $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_read $(LIBS)
 	clang $(FUZZ) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_patch $(LIBS)
-	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/fuzz_cross $(LIBS)
+	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cross $(LIBS)
+	clang $(FUZZ) -DFUZZ_SAFE $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_safe $(LIBS)
+	clang $(FUZZ) -DFUZZ_ROWS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_rows $(LIBS)
+	clang $(FUZZ) -DFUZZ_DB $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_db $(LIBS)
+	clang $(FUZZ) -DFUZZ_CMD $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cmd $(LIBS)
+	clang $(FUZZ) -DFUZZ_DUMP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_dump $(LIBS)
 
 REPLAY = $(SAN) -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -DFUZZ_REPLAY $(WARN) $(ZSTD_CFLAGS)
 replay:
@@ -126,11 +169,12 @@ replay:
 	$(CC) $(REPLAY) -c $(TOP)/src/vcol/vcol.c -o $(B)/replay/vcol.o
 	$(CC) $(REPLAY) -DFUZZ_READ $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o -o $(B)/replay_read $(LIBS)
 	$(CC) $(REPLAY) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o -o $(B)/replay_patch $(LIBS)
-	$(CC) $(REPLAY) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o $(TOP)/src/vcol/checks/check.c -o $(B)/replay_cross $(LIBS)
+	$(CC) $(REPLAY) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/replay_cross $(LIBS)
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash
+	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
 	install -m 644 $(RUST) $(DESTDIR)$(PREFIX)/lib/libvcol_safe_ffi.a
@@ -140,6 +184,10 @@ install: all
 	install -m 644 $(TOP)/src/vcol/db/db.h $(DESTDIR)$(PREFIX)/include/db/db.h
 	install -m 644 $(TOP)/src/vcol/db/sql/sql.h $(DESTDIR)$(PREFIX)/include/db/sql/sql.h
 	install -m 644 $(TOP)/src/vcol/db/nosql/nosql.h $(DESTDIR)$(PREFIX)/include/db/nosql/nosql.h
+	install -m 644 $(TOP)/src/vcol/logging/logging.h $(DESTDIR)$(PREFIX)/include/logging/logging.h
+	install -m 644 $(TOP)/src/vcol/logging/audit/audit.h $(DESTDIR)$(PREFIX)/include/logging/audit/audit.h
+	install -m 644 $(TOP)/src/vcol/logging/crash/crash.h $(DESTDIR)$(PREFIX)/include/logging/crash/crash.h
+	install -m 644 $(TOP)/src/vcol/porting/logport.h $(DESTDIR)$(PREFIX)/include/porting/logport.h
 	install -m 644 $(TOP)/src/vcol/porting/golang/goport.h $(DESTDIR)$(PREFIX)/include/porting/golang/goport.h
 	install -m 644 $(TOP)/src/vcol/porting/rust/rsport.h $(DESTDIR)$(PREFIX)/include/porting/rust/rsport.h
 
@@ -147,4 +195,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: all lib vectors check rust-check asan fuzz replay install clean
+.PHONY: all lib cli vectors check rust-check asan watch fuzz replay install clean

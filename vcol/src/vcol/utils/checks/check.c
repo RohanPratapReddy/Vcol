@@ -84,7 +84,7 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
     return 1;
 }
 
-/* Internals of the checking reader (checks/check.c). Nothing here is shared with src/vcol/vcol.c.
+/* Internals of the checking reader (utils/checks/check.c). Nothing here is shared with src/vcol/vcol.c.
  * A failed rule ends the call with longjmp; everything the call allocated is in an arena that is then freed. */
 
 #if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) || defined(V5C_SUMS_OFF)

@@ -678,6 +678,62 @@ pub const VDB_DO_FOLD: i32 = 21;
 pub const VDB_DO_BLOCK: i32 = 22;
 pub const VDB_DO_TO_PLAIN: i32 = 23;
 
+pub const VCOL_LOG_START: i32 = 1;
+pub const VCOL_LOG_STOP: i32 = 2;
+pub const VCOL_LOG_FLUSH: i32 = 3;
+pub const VCOL_LOG_LEVELS: i32 = 4;
+pub const VCOL_LOG_LIMITS: i32 = 5;
+pub const VCOL_LOG_OUTPUT: i32 = 6;
+pub const VCOL_LOG_REMOVE: i32 = 7;
+pub const VCOL_LOG_METRICS: i32 = 8;
+pub const VCOL_LOG_END: i32 = 9;
+pub const VCOL_LOG_AUDIT_START: i32 = 20;
+pub const VCOL_LOG_AUDIT_STOP: i32 = 21;
+pub const VCOL_LOG_AUDIT_EVENT: i32 = 22;
+pub const VCOL_LOG_AUDIT_SIGN: i32 = 23;
+pub const VCOL_LOG_AUDIT_VERIFY: i32 = 24;
+pub const VCOL_LOG_CRASH_ON: i32 = 30;
+pub const VCOL_LOG_CRASH_OFF: i32 = 31;
+
+/// One record of the log, only there during the call (`porting/rust/rsport.h`).
+#[repr(C)]
+pub struct VrsLogRecord {
+    pub wall_ns: u64,
+    pub seq: u64,
+    pub trace_id: u64,
+    pub span_id: u64,
+    pub raw: *const c_void,
+    pub message: VrsStr,
+    pub subsystem: VrsStr,
+    pub code: VrsStr,
+    pub file: VrsStr,
+    pub func: VrsStr,
+    pub level: i32,
+    pub sys_errno: i32,
+    pub line: u32,
+    pub pid: u32,
+    pub tid: u32,
+}
+/// `kind`: 1 text, 3 `i`, 4 `u`, 5 `f`, 6 a boolean in `i`.
+#[repr(C)]
+pub struct VrsLogField {
+    pub name: VrsStr,
+    pub text: VrsStr,
+    pub i: i64,
+    pub u: u64,
+    pub f: f64,
+    pub kind: i32,
+}
+/// Neither may unwind.
+pub type VrsLogFn = unsafe extern "C" fn(ctx: *mut c_void, r: *const VrsLogRecord) -> i32;
+pub type VrsLogDone = unsafe extern "C" fn(ctx: *mut c_void);
+
+extern "C" {
+    pub fn vrs_log(what: i32, options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_log_field(raw: *const c_void, at: *mut u32, out: *mut VrsLogField) -> i32;
+    pub fn vrs_log_to(levels: VrsStr, f: Option<VrsLogFn>, done: Option<VrsLogDone>, ctx: *mut c_void, e: *mut VrsErr) -> i32;
+}
+
 extern "C" {
     pub fn vrs_bytes_free(b: *mut WJBuf);
     pub fn vrs_open(path: VrsStr, wait_ms: u32, flags: i32, out: *mut *mut Vdb, e: *mut VrsErr) -> i32;

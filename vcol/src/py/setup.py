@@ -12,6 +12,7 @@ points at a keg-only OpenSSL (Homebrew ``openssl@3``).
 ``open_safe`` has every file checked by a reader in Rust (vcol/src/vcol/_safe) before C code sees it, so cargo (Rust 1.85 or
 newer, https://rustup.rs) is needed too. There is no build without it. ``VCOL_RUST_TARGET``: another target than that of cargo.
 """
+import glob
 import os
 import shutil
 import subprocess
@@ -80,7 +81,7 @@ def static_zstd():
 
 
 def rust_check():
-    """The static library with vcol_safe_check, built from _safe/."""
+    """The static library of the safe reader in Rust, built from _safe/."""
     cargo = shutil.which("cargo") or shutil.which("cargo", path=os.path.join(os.path.expanduser("~"), ".cargo", "bin"))
     if not cargo:
         raise SystemExit("vcol needs Rust for its safe reader, and cargo was not found: https://rustup.rs")
@@ -207,6 +208,16 @@ else:
     libraries = ["z", "crypto", "m"]
     compile_args = ["-std=gnu11", "-ffp-contract=off"]
 
+# against overwritten stacks and changed return addresses; _FORTIFY_SOURCE is set in vcol.c
+link_args = []
+if not is_win:
+    compile_args.append("-fstack-protector-strong")
+if sys.platform.startswith("linux"):
+    machine = os.uname().machine
+    if machine in ("x86_64", "aarch64"):
+        compile_args += ["-fstack-clash-protection", "-fcf-protection=full" if machine == "x86_64" else "-mbranch-protection=standard"]
+    link_args = ["-Wl,-z,relro,-z,now,-z,noexecstack"]
+
 if zstd_prefix:
     include_dirs.append(os.path.join(zstd_prefix, "include"))
     library_dirs.append(os.path.join(zstd_prefix, "lib"))
@@ -229,33 +240,15 @@ ext = Extension(
         "vcol/src/vcol/porting/python/pyport.c",
         "vcol/src/vcol/vcol.c",
     ],
-    # vcol.c includes utils/utils.c and db/db.c, which includes the other two
-    depends=[
-        "vcol/src/vcol/vcol.h",
-        "vcol/src/vcol/utils/utils.c",
-        "vcol/src/vcol/utils/utils.h",
-        "vcol/src/vcol/db/db.c",
-        "vcol/src/vcol/db/db.h",
-        "vcol/src/vcol/db/exec/exec.c",
-        "vcol/src/vcol/db/exec/exec.h",
-        "vcol/src/vcol/db/sql/query.c",
-        "vcol/src/vcol/db/nosql/mongo.c",
-        "vcol/src/vcol/db/nosql/redis.c",
-        "vcol/src/vcol/db/sql/sql.c",
-        "vcol/src/vcol/db/sql/sql.h",
-        "vcol/src/vcol/db/nosql/nosql.c",
-        "vcol/src/vcol/db/nosql/nosql.h",
-        "vcol/src/vcol/porting/python/pyport.h",
-        "vcol/src/vcol/porting/golang/goport.c",
-        "vcol/src/vcol/porting/golang/goport.h",
-        "vcol/src/vcol/porting/rust/rsport.c",
-        "vcol/src/vcol/porting/rust/rsport.h",
-    ],
+    # vcol.c includes all the others
+    depends=sorted(f for d in ("", "core/", "codec/", "parse/", "write/", "read/", "table/", "safe/", "utils/", "utils/sys/", "utils/os/", "utils/replication/", "logging/", "logging/*/", "db/", "db/exec/", "db/sql/", "db/nosql/", "porting/", "porting/python/", "porting/golang/", "porting/rust/")
+                   for f in glob.glob("vcol/src/vcol/" + d + "*.[ch]")),
     include_dirs=include_dirs,
     library_dirs=library_dirs,
     libraries=libraries,
     extra_objects=zobj,
     extra_compile_args=compile_args,
+    extra_link_args=link_args,
     define_macros=define_macros,
 )
 

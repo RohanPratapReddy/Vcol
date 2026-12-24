@@ -1086,3 +1086,113 @@ __all__ = [
     "W5V_BYTES", "W5V_ARRAY", "W5V_CLIPS",
     "W5T_TEXT", "W5T_JSON", "W5T_YAML", "W5T_AV", "W5T_TABLE", "W5T_DECIMAL",
 ]
+
+
+# ---- what the library does: its log, an audit trail, crash reports. All of it is done in C; VCOL_LOG, VCOL_LOG_DIR, VCOL_AUDIT and VCOL_CRASH work without these calls.
+
+def _log(what, **options):
+    return _vcol.log(what, json.dumps({k: v for k, v in options.items() if v is not None}))
+
+
+def log_start(level=None, dir=None, limits=None, **options):
+    """Starts the log: to files in dir, else to stderr. level: "info" or "info,wal=trace". limits: see log_limits. Others: app, sync, queue_slots,
+    drop_oldest, hide_names, with_error_text, no_env, no_output."""
+    _log(_vcol.LOG_START, level=level, dir=dir if dir is None else str(dir), limits=limits, **options)
+
+
+def log_stop():
+    """Writes what is left and ends the log. It ends by itself with the interpreter."""
+    _log(_vcol.LOG_STOP)
+
+
+def log_flush(timeout=5.0):
+    """Returns when all that was logged before is written. Not from inside a logging handler that gets records of vcol."""
+    _log(_vcol.LOG_FLUSH, timeout_ms=int(timeout * 1000))
+
+
+_LEVELS = {"trace": 5, "debug": 10, "info": 20, "warn": 30, "error": 40, "fatal": 50}
+
+
+def log_to(logger=None, level=None, name="python"):
+    """Records of the library go to a logger of Python's logging (none: "vcol"), as record.vcol also with all their fields. Starts the log if
+    needed; it cannot be used with sync=True. The handlers run in the thread of the log and hold up neither the library nor the program."""
+    import logging
+    from datetime import datetime
+    target = logger if logger is not None else logging.getLogger("vcol")
+
+    def batch(records):
+        for r in json.loads(records):
+            no = _LEVELS.get(r["level"], 20)
+            if not target.isEnabledFor(no):
+                continue
+            more = [f"{k}={v}" for k, v in r.get("fields", {}).items()]
+            if "code" in r:
+                more.append("code=" + r["code"])
+            text = " ".join([r["sub"] + ": " + r["msg"], *more])
+            rec = target.makeRecord(target.name, no, r.get("file", ""), r.get("line", 0), text, (), None, r.get("func"), {"vcol": r})
+            rec.created = datetime.fromisoformat(r["time"].replace("Z", "+00:00")).timestamp()      # when it happened, not when it came here
+            rec.msecs = rec.created % 1 * 1000
+            target.handle(rec)
+
+    _vcol.log_to(batch, level, name)
+
+
+def log_level(levels=None):
+    """Sets levels ("debug", or "info,wal=trace,sql=off") and returns the level of every subsystem."""
+    return json.loads(_log(_vcol.LOG_LEVELS, levels=levels))
+
+
+def log_limits(max_age_days=None, max_files=None, max_total_bytes=None, max_file_bytes=None, compress_after_days=None):
+    """How much the log files may hold; -1: no limit. What is not given stays as it is."""
+    _log(_vcol.LOG_LIMITS, max_age_days=max_age_days, max_files=max_files, max_total_bytes=max_total_bytes, max_file_bytes=max_file_bytes, compress_after_days=compress_after_days)
+
+
+def log_output(to, **options):
+    """One more output of a running log: "console" (stdout=), "dir" (dir=), "syslog", "socket" (host=, port=, tcp=) or "database" (path=, documents=); with level= and format=."""
+    _log(_vcol.LOG_OUTPUT, to=to, **options)
+
+
+def log_remove(name):
+    """Takes an output away: "console", "file", "syslog", "socket", "database", "python"."""
+    _log(_vcol.LOG_REMOVE, name=name)
+
+
+def log_metrics(text=False):
+    """What the library did and how long it took, as a dict or as a table for people."""
+    out = _log(_vcol.LOG_METRICS, text=bool(text))
+    return out if text else json.loads(out)
+
+
+def audit_start(path, key=None, password=None, actor=None):
+    """From now on every change, signature, encryption and export of this process is written to path, on the disk before the call returns. key: a private key (keygen)
+    for signed marks. A fork has to start its own."""
+    _log(_vcol.LOG_AUDIT_START, path=str(path), key=key, password=password, actor=actor)
+
+
+def audit_stop():
+    """Signs and closes the audit trail; an error if events are missing in it."""
+    _log(_vcol.LOG_AUDIT_STOP)
+
+
+def audit_event(action, resource=None, actor=None, outcome="ok", **meta):
+    """An event of the program itself. An error means that it is not on the disk."""
+    _log(_vcol.LOG_AUDIT_EVENT, action=action, resource=resource, actor=actor, outcome=outcome, meta=meta or None)
+
+
+def audit_sign():
+    """Signs now and returns the newest mark. Keep it on another machine: it proves that nothing was cut off behind it."""
+    return _log(_vcol.LOG_AUDIT_SIGN)
+
+
+def audit_verify(path, keys=()):
+    """Checks an audit file -> dict; good says whether the chain is whole. keys: files with public keys for the marks."""
+    return json.loads(_log(_vcol.LOG_AUDIT_VERIFY, path=str(path), keys=list(keys)))
+
+
+def crash_to(path=None):
+    """A report when the process crashes: into a file, or to stderr. With faulthandler, whichever was started last writes first, then the other one."""
+    _log(_vcol.LOG_CRASH_ON, path=path if path is None else str(path))
+
+
+def crash_off():
+    _log(_vcol.LOG_CRASH_OFF)

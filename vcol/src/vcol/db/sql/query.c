@@ -1924,7 +1924,28 @@ static int qr_param(QRun *r, const VdbCell *p, uint32_t n) {
     return VU_OK;
 }
 void vdb_limits(Vdb *d, uint64_t max_memory, const volatile int *stop) { if (d) { d->mem_max = max_memory; d->stop = stop; } }
-int vdb_query(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, VdbResult **out, char *err, size_t errlen) {
+/* a command for the log: what it does, never with which values. SELECT a FROM t WHERE b = ? . Only the first word when names are hidden */
+static const char *sq_shape(int kind, const char *sql, char *out, size_t cap) {
+    char e[8]; size_t n = 0; int t; CvIn in; Sq q;
+    out[0] = 0;
+    if (!sql) return NULL;
+    memset(&q, 0, sizeof q);
+    cv_mem(&in, sql, strnlen(sql, 1u << 16));                         /* more than fits into the record in any case */
+    q.in = &in; q.kind = kind; q.max = 1u << 16; q.err = e; q.errlen = sizeof e;
+    while ((t = sq_next(&q)) != SQ_END) {
+        if (t == SQ_SIGN && q.s.p[0] == ';') { if (n) break; continue; }
+        /* in SQLite "x" can be a text as well, so what stands in quotes there is left out */
+        int value = t == SQ_STR || t == SQ_NUM || t == SQ_BYTES || (t == SQ_NAME && kind == VDB_SQLITE);
+        const char *w = value ? "?" : (const char *)q.s.p; size_t m = value ? 1 : (size_t)q.s.n;
+        if (n + m + 5 > cap) { memcpy(out + n, " ..", 4); break; }
+        if (n) out[n++] = ' ';
+        memcpy(out + n, w, m); n += m; out[n] = 0;
+        if (__atomic_load_n(&vcol_hide_names, __ATOMIC_RELAXED)) break;
+    }
+    free(q.s.p); cv_close(&in);
+    return out;
+}
+static int vdb_query_go(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, VdbResult **out, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!sql || !out || (!params && nparams)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     char own[512] = "";                                               /* the engine tells "empty" from "failed" by the message, so it always has one */
@@ -1949,6 +1970,16 @@ int vdb_query(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t
     err[0] = 0;
     *out = s;
     return VU_OK;
+}
+int vdb_query(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, VdbResult **out, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_SQL, err, errlen);
+    int rc_ = vdb_query_go(d, kind, sql, params, nparams, out, err, errlen);
+    char shape[400];
+    if (c_.on && !c_.was && VCOL_LOG_ON(VCOL_SUB_SQL, rc_ < 0 ? VCOL_LVL_ERROR : VCOL_LVL_DEBUG)) c_.what = sq_shape(kind, sql, shape, sizeof shape);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, vdb_result_rows(*out));
+    VLOG_LEAVE(d);
+    return rc_;
 }
 #endif
 
@@ -3283,7 +3314,7 @@ static int qx_one(Vdb *d, int kind, const char *sql, const VdbCell *params, uint
     *out = s;
     return VU_OK;
 }
-int vdb_exec(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen) {
+static int vdb_exec_go(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!sql || !out || (!params && nparams)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (kind != VDB_POSTGRES && kind != VDB_MYSQL && kind != VDB_SQLITE) return vu_fail(err, errlen, VU_E_ARG, "which SQL? PostgreSQL, MySQL or SQLite");
@@ -3299,6 +3330,16 @@ int vdb_exec(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t 
         v9_sleep_ms((1u << k) + z % (1u << k));
         err[0] = 0;
     }
+}
+int vdb_exec(Vdb *d, int kind, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen) {
+    VLOG_ENTER(d, "Vdb");
+    VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_SQL, err, errlen);
+    int rc_ = vdb_exec_go(d, kind, sql, params, nparams, rest, out, err, errlen);
+    char shape[400];
+    if (c_.on && !c_.was && VCOL_LOG_ON(VCOL_SUB_SQL, rc_ < 0 ? VCOL_LVL_ERROR : VCOL_LVL_DEBUG)) c_.what = sq_shape(kind, sql, shape, sizeof shape);
+    VLOG_DONE(c_, rc_, d ? d->file : NULL, vdb_result_changed(*out) ? vdb_result_changed(*out) : vdb_result_rows(*out));
+    VLOG_LEAVE(d);
+    return rc_;
 }
 uint64_t vdb_result_changed(const VdbResult *s) { return s->changed; }
 int64_t vdb_result_last_id(const VdbResult *s) { return s->last_id; }

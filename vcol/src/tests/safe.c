@@ -3,7 +3,7 @@
  *   safe [DIR [HOW_MANY_DAMAGED [SEED]]] */
 #include "../vcol/vcol.h"
 #include "../vcol/utils/utils.h"
-#include "../vcol/checks/check.h"
+#include "../vcol/utils/checks/check.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

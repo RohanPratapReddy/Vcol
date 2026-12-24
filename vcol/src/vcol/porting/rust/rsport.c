@@ -60,3 +60,44 @@ int32_t vrs_redis(VdbRedisConn *c, const VrsStr *w, uint32_t n, WJBuf *out, VrsE
     free((void *)a); free(l);
     return vrs_end(rc, e);
 }
+
+int32_t vrs_log(int32_t what, VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_log(what, (const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
+static VrsStr vrs_str(const char *s) { VrsStr r = {(const uint8_t *)s, s ? strlen(s) : 0}; return r; }
+int32_t vrs_log_field(const void *raw, uint32_t *at, VrsLogField *o) {
+    vcol_field f;
+    if (!raw || !at || !o || !vcol_fields_next((const vcol_log_record *)raw, at, &f)) return 0;
+    memset(o, 0, sizeof *o);
+    o->type = f.type; o->name.p = (const uint8_t *)f.key; o->name.n = f.key_len;
+    if (f.type == VCOL_KV_STR) { o->text.p = (const uint8_t *)f.s; o->text.n = f.n; }
+    else if (f.type == VCOL_KV_I64) o->i = f.i;
+    else if (f.type == VCOL_KV_U64) o->u = f.u;
+    else if (f.type == VCOL_KV_F64) o->f = f.d;
+    else o->i = f.b;
+    return 1;
+}
+typedef struct { VrsLogFn fn; void (*done)(void *); void *ctx; } VrsSink;
+static int vrs_sink_write(VlogSink *s, const vcol_log_record *const *r, uint32_t n) {
+    VrsSink *p = (VrsSink *)s->ctx;
+    int bad = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const vcol_log_record *x = r[k];
+        VrsLogRecord v;
+        memset(&v, 0, sizeof v);
+        v.wall_ns = x->wall_ns; v.seq = x->seq; v.trace_id = x->trace_id; v.span_id = x->span_id; v.raw = x;
+        v.message.p = (const uint8_t *)x->text; v.message.n = x->msg_len;
+        v.subsystem = vrs_str(vcol_log_subsystem_name(x->subsystem)); v.code = vrs_str(x->code ? vu_error_name(x->code) : NULL); v.file = vrs_str(x->file); v.func = vrs_str(x->func);
+        v.level = x->level; v.sys_errno = x->sys_errno; v.line = x->line; v.pid = x->pid; v.tid = x->tid;
+        bad |= p->fn(p->ctx, &v) != 0;
+    }
+    return bad ? -1 : 0;
+}
+static void vrs_sink_close(VlogSink *s) { VrsSink *p = (VrsSink *)s->ctx; if (p->done) p->done(p->ctx); free(p); }
+int32_t vrs_log_to(VrsStr levels, VrsLogFn fn, void (*done)(void *), void *ctx, VrsErr *e) {
+    VRS_E(e);
+    VrsSink *p = fn ? (VrsSink *)calloc(1, sizeof *p) : NULL;
+    VlogSink *s = p ? vlog_sink_new("rust", 0, 0, p) : NULL;
+    if (!s) { free(p); if (done) done(ctx); return vrs_end(vu_fail(VRS_M(e), VU_E_ARG, "invalid argument"), e); }
+    p->fn = fn; p->done = done; p->ctx = ctx;
+    s->write = vrs_sink_write; s->close = vrs_sink_close;
+    return vrs_end(lp_attach(s, levels.p ? (const char *)levels.p : NULL, levels.n, VRS_M(e)), e);
+}

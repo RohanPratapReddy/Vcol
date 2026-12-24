@@ -126,3 +126,6 @@ int vgo_redis(VdbRedisConn *c, const uint8_t *w, uint64_t n, VgoOut *out, char *
     return rc;
 }
 void vgo_redis_mail(VdbRedisConn *c, VgoOut *out) { WJBuf b = {0}; vgo_none(out); if (c && out && vdb_redis_mail(c, &b)) vgo_give(out, &b); }
+
+void vgo_start(void) { __atomic_store_n(&vlog_crash_never, 1, __ATOMIC_RELAXED); }
+int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_log(what, options, n, &b, err, errlen); vgo_give(out, &b); return rc; }

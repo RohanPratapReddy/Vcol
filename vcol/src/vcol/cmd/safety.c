@@ -1,0 +1,151 @@
+/* safety.c: verify repair keygen sign check seal unseal audit */
+
+static int c_verify(CArgs *a) {
+    int rc = CX_OK, bad = 0;
+    for (uint32_t k = 0; !rc && k < a->n; k++) {
+        const char *f = a->pos[k];
+        char err[512] = "";
+        if (c_has(a, "untrusted") || c_has(a, "secret-file")) {
+            W5Many *s = c_open(a, c_path(f), &rc);
+            if (!s) break;
+            if (!c_has(a, "untrusted") && w5set_verify(s, err, sizeof err)) rc = c_w5(err);
+            w5set_close(s);
+        } else if (vdb_is(c_path(f)) == 1) {                           /* every rule on every row, so every value is read */
+            static const char *const keys[] = {"database", "table", "rule", "row", "detail", NULL};
+            WJBuf b = {NULL, 0, 0};
+            Vdb *d = c_db(f, 1, &rc);
+            if (!d) break;
+            int64_t n = vdb_verify(d, c_opt(a, "table"), &b, err, sizeof err);
+            if (n < 0) rc = c_say((int)n, "%s", err);
+            else if (n) { bad = 1; c_list(c_form(a), &b, NULL, keys); }
+            free(b.p);
+            rc = c_db_close(d, rc);
+        } else {
+            static const char *const keys[] = {"level", "what", "column", "detail", NULL};
+            VuReport r;
+            int e = vu_validate(c_path(f), NULL, NULL, &r, err, sizeof err);
+            if (e) rc = c_say(e, "%s", err);
+            else { if (!r.ok) { rc = CX_CORRUPT; c_list(c_form(a), &r.json, NULL, keys); } vu_report_free(&r); }
+        }
+        if (!rc && !bad) c_note("%s: good", f);
+    }
+    return rc ? rc : bad ? CX_NONE : CX_OK;
+}
+static int c_repair(CArgs *a) {
+    char err[512] = "", status[200] = "";
+    const char *f = c_path(a->pos[0]), *backup = c_opt(a, "backup");
+    int fix = c_has(a, "fix");
+    if (c_has(a, "protect")) {
+        uint64_t p = c_num(a, "protect", 0);
+        if (!p || p > 50) return c_usage("--protect takes 1 to 50 percent");
+        return w5_fec_add(f, (uint8_t)p, err, sizeof err) ? c_w5(err) : CX_OK;
+    }
+    if (vdb_is(f) == 1) return c_say(VU_E_UNSUPPORTED, "%s: a database file mends an interrupted commit itself when it is opened. For more there are its backups", a->pos[0]);
+    if (fix && !backup && !c_sure("%s is changed without a copy of it (--backup FILE makes one)", a->pos[0])) return CX_USAGE;
+    uint32_t bad = 0;
+    if (w5_fec_pct(f)) {                                               /* with correction data: first what was overwritten */
+        if (fix && backup) { int r = vu_copy(f, c_path(backup), VU_CREATE, err, sizeof err); if (r) return c_say(r, "%s", err); backup = NULL; }
+        if (w5_fec_repair(f, fix, &bad, err, sizeof err)) return c_w5(err);
+        if (bad) c_note("%u damaged pieces%s", bad, fix ? " put right" : ": --fix puts them right");
+    }
+    uint64_t cut = 0;
+    if (w5box_repair(f, fix, backup ? c_path(backup) : NULL, status, sizeof status, &cut, err, sizeof err)) return c_w5(err);
+    fprintf(c_file ? c_file : stdout, "%s\n", status);
+    if (!strcmp(status, "repairable")) c_note("it ends in the middle of a change; whole up to byte %llu. --fix cuts the rest off", (unsigned long long)cut);
+    return !strcmp(status, "ok") || !strncmp(status, "repaired", 8) ? bad && !fix ? CX_NONE : CX_OK : !strcmp(status, "repairable") ? CX_NONE : CX_CORRUPT;
+}
+static int c_keygen(CArgs *a) {
+    char err[512] = "", fp[65] = "";
+    int rc;
+    size_t n = strlen(a->pos[0]);
+    char *p = (char *)c_get(n + 8), *q = (char *)c_get(n + 8);
+    if (c_has(a, "secret")) {                                          /* for seal: nobody but the owner can read it, and none that exists is overwritten */
+        uint8_t s[32];
+        char hex[66];
+        sprintf(p, "%s.secret", a->pos[0]);
+        rc = v9_random_bytes(s, 32) ? c_say(VU_E_OTHER, "the system gives no random numbers") : CX_OK;
+        int fd = rc ? -1 : v9_open(c_path(p), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600);
+        if (!rc && fd < 0) rc = c_say(vu_classify(errno, NULL), "%s: %s", p, strerror(errno));
+        for (int k = 0; k < 32; k++) sprintf(hex + 2 * k, "%02x", s[k]);
+        hex[64] = '\n';
+        if (fd >= 0) { int bad = v9_write(fd, hex, 65) != 65 || v9_fsync(fd); if ((v9_close_fd(fd) || bad) && !rc) rc = c_say(VU_E_IO, "%s: it cannot be written", p); }
+        memset(s, 0, sizeof s); memset(hex, 0, sizeof hex);
+        if (!rc) c_note("%s: whoever has this file can read what is sealed with it", p);
+    } else {
+        char *pw = c_password(a, 1, &rc);
+        sprintf(p, "%s.key", a->pos[0]); sprintf(q, "%s.pub", a->pos[0]);
+        if (!rc && w5_keygen(c_path(p), c_path(q), pw, fp, err, sizeof err)) rc = c_w5(err);
+        c_forget(pw);
+        if (!rc) { fprintf(c_file ? c_file : stdout, "%s\n", fp); c_note("%s stays with you%s, %s is for everybody", p, c_has(a, "password") || c_has(a, "password-file") ? "" : " (it has no password)", q); }
+    }
+    free(p); free(q);
+    return rc;
+}
+static int c_sign(CArgs *a) {
+    char err[512] = "", out[PATH_MAX] = "", fp[65] = "";
+    int rc;
+    const char *f = c_path(a->pos[0]), *key = c_opt(a, "key");
+    if (c_has(a, "remove")) return w5_sign_remove(f, err, sizeof err) ? c_w5(err) : CX_OK;
+    if (!key) return c_usage("with which private key? --key name.key");
+    char *pw = c_password(a, 0, &rc);
+    if (!rc) {
+        if (c_has(a, "inside")) { if (w5_sign_inside(f, c_path(key), pw, c_opt(a, "name"), c_opt(a, "time"), c_has(a, "version") ? (int64_t)c_num(a, "version", 0) : -1, fp, err, sizeof err)) rc = c_w5(err); else fprintf(c_file ? c_file : stdout, "%s\n", fp); }
+        else if (w5_sign(f, c_path(key), c_opt(a, "sig") ? c_path(c_opt(a, "sig")) : NULL, pw, out, sizeof out, err, sizeof err)) rc = c_w5(err);
+        else fprintf(c_file ? c_file : stdout, "%s\n", out);
+    }
+    c_forget(pw);
+    return rc;
+}
+/* 0 only when the signature is there and right */
+static int c_check(CArgs *a) {
+    char err[512] = "", fp[65] = "", attr[4097] = "";
+    const char *f = c_path(a->pos[0]), *key = c_opt(a, "key"), *sig = c_opt(a, "sig");
+    if (!key) return c_usage("signed with which public key? --key name.pub");
+    if (c_has(a, "inside")) {
+        const char *keys[1] = {c_path(key)};
+        W5SafeOpt o;
+        memset(&o, 0, sizeof o);
+        o.keys = keys; o.nkeys = 1; o.file = c_opt(a, "name"); o.min_version = c_num(a, "version", 0); o.attributes = attr;
+        W5Many *s = w5set_open_safe(f, &o, fp, err, sizeof err);
+        if (!s) { c_say(VU_E_CORRUPT, "%s", err); return CX_CORRUPT; }
+        w5set_close(s);
+        if (*attr) c_note("%s", attr);
+    } else if (w5_check_sig(f, c_path(key), sig ? c_path(sig) : NULL, fp, err, sizeof err)) { c_say(VU_E_CORRUPT, "%s", err); return CX_CORRUPT; }
+    fprintf(c_file ? c_file : stdout, "%s\n", fp);
+    return CX_OK;
+}
+static int c_seal_cmd(CArgs *a, int open) {
+    char err[512] = "";
+    uint8_t s[32];
+    const char *f = c_opt(a, "secret-file");
+    if (!f) return c_usage("--secret-file FILE (vcol keygen --secret makes one)");
+    int rc = c_secret(f, s);
+    if (!rc && vu_exists(c_path(a->pos[1])) == 1 && !c_has(a, "force")) rc = c_say(VU_E_EXISTS, "%s: it exists already (--force replaces it)", a->pos[1]);
+    if (!rc && (open ? w5_unseal : w5_seal)(c_path(a->pos[0]), c_path(a->pos[1]), s, err, sizeof err)) rc = c_w5(err);
+    memset(s, 0, sizeof s);
+    return rc;
+}
+static int c_seal(CArgs *a) { return c_seal_cmd(a, 0); }
+static int c_unseal(CArgs *a) { return c_seal_cmd(a, 1); }
+static int c_audit(CArgs *a) {
+    static const char *const names[] = {"what", "value"};
+    char err[512] = "";
+    const char *keys[16];
+    uint32_t nk = 0;
+    vcol_audit_report r;
+    COut o;
+    if (strcmp(a->pos[0], "verify") || a->n != 2) return c_usage("vcol audit verify FILE [--key name.pub]...");
+    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "key")) { if (nk == 16) return c_usage("at most 16 keys"); keys[nk++] = a->v[k].val; }
+    memset(&r, 0, sizeof r);
+    int e = vcol_audit_verify(c_path(a->pos[1]), keys, nk, &r, err, sizeof err);
+    if (e && e != VU_E_CORRUPT) return c_say(e, "%s", err);
+    c_out_open(&o, c_form(a), 2, names);
+#define C_FACT(name, v) do { c_out(&o, CT_TEXT, name, strlen(name)); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)(v)); } while (0)
+    C_FACT("events that are whole", r.events); C_FACT("signed marks", r.marks); C_FACT("proven up to event", r.marked);
+    if (r.unknown_marks) C_FACT("marks of other keys", r.unknown_marks);
+    if (r.torn_bytes) C_FACT("bytes of a last line that is cut", r.torn_bytes);
+    if (r.bad_line) { C_FACT("first wrong line", r.bad_line); c_out(&o, CT_TEXT, "why", 3); c_out(&o, CT_TEXT, r.why, strlen(r.why)); }
+#undef C_FACT
+    c_out_close(&o);
+    return e ? CX_CORRUPT : CX_OK;
+}

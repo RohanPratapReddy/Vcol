@@ -1,0 +1,238 @@
+/* term.c: the terminal, on Linux, macOS, BSD and Windows (cmd.exe, PowerShell, Windows Terminal) */
+
+#ifdef _WIN32
+static UINT c_was_out, c_was_in; static DWORD c_was_mode; static int c_had_mode, c_vt;
+static void c_term_back(void) {
+    if (c_was_out) SetConsoleOutputCP(c_was_out);
+    if (c_was_in) SetConsoleCP(c_was_in);
+    if (c_had_mode) SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), c_was_mode);
+}
+static BOOL WINAPI c_ctrl(DWORD what) {
+    if (what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT) return FALSE;
+    if (c_stoppable && !c_stop) { c_stop = 1; return TRUE; }
+    c_term_back();
+    ExitProcess(CX_STOPPED);
+}
+/* the arguments in UTF-8: those of main have lost what the code page cannot say */
+static void c_start(int *argc, char ***argv) {
+    int n = 0;
+    LPWSTR *w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (w && n) {
+        char **v = (char **)c_get(((size_t)n + 1) * sizeof *v);
+        for (int k = 0; k < n; k++) { int m = WideCharToMultiByte(CP_UTF8, 0, w[k], -1, NULL, 0, NULL, NULL); v[k] = (char *)c_get((size_t)m + 1); WideCharToMultiByte(CP_UTF8, 0, w[k], -1, v[k], m, NULL, NULL); }
+        *argc = n; *argv = v;
+    }
+    if (w) LocalFree(w);
+    _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY);       /* no \r is added, no 0x1A ends a file */
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (_isatty(_fileno(stdout)) || _isatty(_fileno(stderr))) {
+        c_was_out = GetConsoleOutputCP(); c_was_in = GetConsoleCP();
+        SetConsoleOutputCP(CP_UTF8); SetConsoleCP(CP_UTF8);
+        if (GetConsoleMode(h, &c_was_mode)) { c_had_mode = 1; c_vt = SetConsoleMode(h, c_was_mode | ENABLE_PROCESSED_OUTPUT | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */) != 0; }
+        atexit(c_term_back);
+    }
+    SetConsoleCtrlHandler(c_ctrl, TRUE);
+}
+/* With the manifest of cmd.rc (Windows 10 from 1903 on) paths are UTF-8 for the C library. On older systems only what the code page can say can be opened */
+static const char *c_path(const char *s) {
+    int ascii = 1;
+    for (const char *p = s; *p; p++) ascii &= (uint8_t)*p < 128;
+    if (ascii || GetACP() == CP_UTF8) return s;
+    wchar_t w[PATH_MAX]; BOOL lost = FALSE;
+    static char out[4][PATH_MAX]; static int at;
+    char *o = out[at++ & 3];
+    if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, w, PATH_MAX) || !WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, w, -1, o, PATH_MAX, NULL, &lost) || lost) {
+        c_say(VU_E_ARG, "%s: this version of Windows cannot hand this name over: rename the file", s);
+        exit(CX_USAGE);
+    }
+    return o;
+}
+static int c_tty(FILE *f) { return _isatty(_fileno(f)); }
+static uint32_t c_width(void) { CONSOLE_SCREEN_BUFFER_INFO i; return GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &i) ? (uint32_t)(i.srWindow.Right - i.srWindow.Left + 1) : 80; }
+static int c_can_colour(void) { return c_vt; }
+/* a line without echo; NULL: no terminal */
+static char *c_hidden(const char *ask) {
+    HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD mode, n = 0;
+    wchar_t w[512];
+    if (in == INVALID_HANDLE_VALUE) return NULL;
+    if (!GetConsoleMode(in, &mode)) { CloseHandle(in); return NULL; }
+    fputs(ask, stderr); fflush(stderr);
+    SetConsoleMode(in, (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~(DWORD)ENABLE_ECHO_INPUT);
+    BOOL ok = ReadConsoleW(in, w, 511, &n, NULL);
+    SetConsoleMode(in, mode); CloseHandle(in);
+    fputc('\n', stderr);
+    if (!ok) return NULL;
+    while (n && (w[n - 1] == L'\n' || w[n - 1] == L'\r')) n--;
+    w[n] = 0;
+    char *out = (char *)c_get(2048);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, 2048, NULL, NULL);
+    SecureZeroMemory(w, sizeof w);
+    return out;
+}
+#else
+static void c_int(int s) {
+    (void)s;
+    if (c_stoppable && !c_stop) { c_stop = 1; return; }
+    signal(SIGINT, SIG_DFL); raise(SIGINT);                            /* so that the shell sees how it ended */
+}
+static void c_start(int *argc, char ***argv) {
+    (void)argc; (void)argv;
+    struct sigaction s;
+    memset(&s, 0, sizeof s);
+    s.sa_handler = c_int; sigemptyset(&s.sa_mask);                     /* no SA_RESTART: a read that waits comes back */
+    sigaction(SIGINT, &s, NULL);
+    signal(SIGPIPE, SIG_DFL);                                          /* vcol cat x | head: the end of the pipe ends the program, without a word */
+}
+static const char *c_path(const char *s) { return s; }
+static int c_tty(FILE *f) { return isatty(fileno(f)); }
+static uint32_t c_width(void) { struct winsize w; return !ioctl(1, TIOCGWINSZ, &w) && w.ws_col ? w.ws_col : 80; }
+static int c_can_colour(void) { const char *t = getenv("TERM"); return t && strcmp(t, "dumb"); }
+static char *c_hidden(const char *ask) {
+    int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+    struct termios was, now;
+    if (fd < 0) return NULL;
+    if (tcgetattr(fd, &was)) { close(fd); return NULL; }
+    now = was; now.c_lflag &= ~(tcflag_t)(ECHO | ISIG);                /* no signal in between: the echo would stay off */
+    tcsetattr(fd, TCSAFLUSH, &now);
+    char *out = (char *)c_get(2048);
+    size_t n = 0; char ch; int64_t r; int left = 0;
+    if (v9_write(fd, ask, strlen(ask)) < 0) left = 1;
+    while (!left && (r = v9_read(fd, &ch, 1)) != 0) { if (r < 0) { if (errno == EINTR) continue; left = 1; } else if (ch == 3) left = 1; else if (ch == '\n' || ch == '\r') break; else if (n < 2047) out[n++] = ch; }
+    tcsetattr(fd, TCSAFLUSH, &was);
+    if (v9_write(fd, "\n", 1) < 0) left = 1;
+    close(fd);
+    if (left) { memset(out, 0, 2048); free(out); return NULL; }
+    return out;
+}
+#endif
+
+/* ================================================================ text that is safe to show */
+
+static uint32_t c_utf8(const uint8_t *s, uint64_t n, uint32_t *cp) {   /* -> bytes, 0: not UTF-8 */
+    if (s[0] < 0x80) { *cp = s[0]; return 1; }
+    uint32_t l = s[0] >= 0xF0 && s[0] < 0xF5 ? 4 : s[0] >= 0xE0 && s[0] < 0xF0 ? 3 : s[0] >= 0xC2 && s[0] < 0xE0 ? 2 : 0;
+    if (!l || l > n) return 0;
+    uint32_t c = s[0] & (0xFFu >> (l + 1));
+    for (uint32_t k = 1; k < l; k++) { if ((s[k] & 0xC0) != 0x80) return 0; c = c << 6 | (s[k] & 0x3F); }
+    if ((l == 3 && c < 0x800) || (l == 4 && (c < 0x10000 || c > 0x10FFFF)) || (c >= 0xD800 && c < 0xE000)) return 0;
+    *cp = c;
+    return l;
+}
+static uint32_t c_cols(uint32_t c) {                                   /* places a character takes: near enough for tables */
+    if ((c >= 0x300 && c < 0x370) || (c >= 0x483 && c < 0x48A) || (c >= 0x591 && c < 0x5C0) || (c >= 0x610 && c < 0x61B) || (c >= 0x64B && c < 0x660) || (c >= 0x1AB0 && c < 0x1B00) || (c >= 0x1DC0 && c < 0x1E00) ||
+        c == 0x200B || c == 0x200C || c == 0x200D || (c >= 0x20D0 && c < 0x2100) || (c >= 0xFE00 && c < 0xFE10) || (c >= 0xFE20 && c < 0xFE30) || (c >= 0xE0100 && c < 0xE01F0)) return 0;
+    return (c >= 0x1100 && c < 0x1160) || (c >= 0x2E80 && c < 0xA4D0 && c != 0x303F) || (c >= 0xAC00 && c < 0xD7A4) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFE30 && c < 0xFE70) || (c >= 0xFF00 && c < 0xFF61) ||
+        (c >= 0xFFE0 && c < 0xFFE7) || (c >= 0x1F300 && c < 0x1F650) || (c >= 0x1F680 && c < 0x1F700) || (c >= 0x1F900 && c < 0x1FA00) || (c >= 0x20000 && c < 0x3FFFE) ? 2 : 1;
+}
+static uint32_t c_clean(const uint8_t *s, uint64_t n, uint32_t most, WJBuf *out) {
+    uint32_t w = 0;
+    uint64_t back = out->n;                                            /* where "…" would go */
+    uint32_t back_w = 0;
+    for (uint64_t k = 0; k < n;) {
+        uint32_t cp = 0, l = c_utf8(s + k, n - k, &cp), m;
+        char t[16];
+        if (!l) { snprintf(t, sizeof t, "\\x%02x", s[k]); l = 1; m = 4; }
+        else if (cp == '\n' || cp == '\r' || cp == '\t') { snprintf(t, sizeof t, "\\%c", cp == '\n' ? 'n' : cp == '\r' ? 'r' : 't'); m = 2; }
+        else if (cp < 32 || cp == 127) { snprintf(t, sizeof t, "\\x%02x", (unsigned)cp); m = 4; }
+        else if ((cp >= 0x80 && cp < 0xA0) || cp == 0x200E || cp == 0x200F || cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp < 0x202F) || (cp >= 0x2066 && cp < 0x206A)) { snprintf(t, sizeof t, "\\u%04x", (unsigned)cp); m = 6; }
+        else { memcpy(t, s + k, l); t[l] = 0; m = c_cols(cp); }
+        if (most && w + m > most) { out->n = back; wjb_put(out, "\xE2\x80\xA6", 3); return back_w + 1; }
+        c_put(out, t);
+        w += m; k += l;
+        if (most && w < most) { back = out->n; back_w = w; }
+    }
+    return w;
+}
+
+/* ================================================================ messages */
+
+static void c_tell(const char *before, const char *format, va_list ap) {
+    WJBuf raw = {NULL, 0, 0}, b = {NULL, 0, 0};
+    char t[2048];
+    vsnprintf(t, sizeof t, format, ap);
+    c_put(&raw, t);
+    for (uint64_t k = 0, from = 0; k <= raw.n; k++) if (k == raw.n || raw.p[k] == '\n') { if (from) c_put(&b, "\n"); c_clean(raw.p + from, k - from, 0, &b); from = k + 1; }      /* line ends of our own stay */
+    fflush(stdout);
+    fprintf(stderr, "%s%.*s\n", before, (int)b.n, b.n ? (const char *)b.p : "");
+    free(raw.p); free(b.p);
+}
+static int c_exit(int code) {
+    switch (code) {
+    case VU_OK: return CX_OK;
+    case VU_E_ARG: return CX_USAGE;
+    case VU_E_NOTFOUND: return CX_NOTFOUND;
+    case VU_E_BUSY: case VU_E_CONFLICT: return CX_BUSY;
+    case VU_E_CORRUPT: return CX_CORRUPT;
+    case VU_E_PERM: return CX_PERM;
+    case VU_E_SCHEMA: case VU_E_DATA: case VU_E_EXISTS: return CX_DATA;
+    default: return CX_FAIL;
+    }
+}
+static int c_say(int code, const char *format, ...) {
+    char before[64];
+    va_list ap;
+    if (c_stop) { fflush(stdout); fputs("vcol: stopped\n", stderr); return CX_STOPPED; }
+    snprintf(before, sizeof before, c_name ? "vcol %s: " : "vcol: ", c_name);
+    va_start(ap, format); c_tell(before, format, ap); va_end(ap);
+    return c_exit(code);
+}
+static int c_w5(const char *err) { return c_say(vu_classify(0, err), "%s", *err ? err : "it failed"); }
+static int c_usage(const char *format, ...) {
+    char before[64];
+    va_list ap;
+    snprintf(before, sizeof before, c_name ? "vcol %s: " : "vcol: ", c_name);
+    va_start(ap, format); c_tell(before, format, ap); va_end(ap);
+    fprintf(stderr, c_name ? "Try: vcol help %s\n" : "Try: vcol help\n", c_name);
+    return CX_USAGE;
+}
+static void c_note(const char *format, ...) { if (c_quiet) return; va_list ap; va_start(ap, format); c_tell("", format, ap); va_end(ap); }
+static int c_sure(const char *format, ...) {
+    if (c_yes) return 1;
+    va_list ap;
+    va_start(ap, format); c_tell("", format, ap); va_end(ap);
+    if (!c_tty(stdin) || !c_tty(stderr)) { fputs("Nothing was done. In a script, say --yes\n", stderr); return 0; }
+    fputs("Go on? [y/N] ", stderr); fflush(stderr);
+    char t[16];
+    if (!fgets(t, sizeof t, stdin) || (t[0] != 'y' && t[0] != 'Y')) { fputs("Nothing was done\n", stderr); return 0; }
+    return 1;
+}
+
+/* the whole of a file, or of standard input for "-" */
+static int c_slurp(const char *path, uint64_t most, WJBuf *out) {
+    char t[65536];
+    size_t r;
+    FILE *f = strcmp(path, "-") ? fopen(c_path(path), "rb") : stdin;
+    if (!f) return c_say(vu_classify(errno, NULL), "%s: %s", path, strerror(errno));
+    while ((r = fread(t, 1, sizeof t, f)) > 0) { if (out->n + r > most) { if (f != stdin) fclose(f); return c_say(VU_E_LIMIT, "%s: more than %llu bytes", path, (unsigned long long)most); } wjb_put(out, t, r); }
+    int bad = ferror(f), e = errno;
+    if (f != stdin) fclose(f);
+    memset(t, 0, sizeof t);
+    return bad ? c_say(vu_classify(e, NULL), "%s: %s", path, strerror(e)) : CX_OK;
+}
+static char *c_password(const CArgs *a, int again, int *rc) {
+    const char *file = c_opt(a, "password-file");
+    *rc = CX_OK;
+    if (!file && !c_has(a, "password")) return NULL;
+    if (file) {
+        WJBuf b = {NULL, 0, 0};
+        if ((*rc = c_slurp(file, 4096, &b))) { free(b.p); return NULL; }
+        while (b.n && (b.p[b.n - 1] == '\n' || b.p[b.n - 1] == '\r')) b.n--;
+        char *s = c_dup((const char *)b.p, (size_t)b.n);
+        if (b.p) memset(b.p, 0, (size_t)b.n);
+        free(b.p);
+        if (!*s) { free(s); *rc = c_usage("%s: no password in it", file); return NULL; }
+        return s;
+    }
+    char *s = c_hidden("Password: ");
+    if (!s || !*s) { free(s); *rc = c_say(VU_E_ARG, "a password is needed: from a terminal, or with --password-file"); return NULL; }
+    if (again) {
+        char *t = c_hidden("Again: ");
+        int same = t && !strcmp(s, t);
+        if (t) memset(t, 0, strlen(t));
+        free(t);
+        if (!same) { memset(s, 0, strlen(s)); free(s); *rc = c_say(VU_E_ARG, "the two are not the same"); return NULL; }
+    }
+    return s;
+}
+static void c_forget(char *s) { if (s) { volatile char *p = s; while (*p) *p++ = 0; free(s); } }

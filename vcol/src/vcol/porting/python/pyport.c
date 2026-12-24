@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <limits.h>
 #include <zlib.h>
+#include "../logport.h"
+#include "../../logging/checks.h"                /* only in test builds: what the library made is given back through the same names */
 
 /*
  * Python C-extension bridge (`_vcol`) for libvcol.
@@ -2868,17 +2870,42 @@ static PyObject *call_from_fmt(const char *fmt, const char *src, const char *dst
     return r;
 }
 
+/* the formats that this module writes by itself, not with w5_dump: the library does not see them, so the audit trail is told here */
+static PyObject *exported(PyCFunctionWithKeywords go, PyObject *args, PyObject *kw) {
+    PyObject *r = go(NULL, args, kw), *type, *value, *trace;
+    PyErr_Fetch(&type, &value, &trace);
+    PyObject *src = args && PyTuple_Check(args) && PyTuple_GET_SIZE(args) > 0 ? PyTuple_GET_ITEM(args, 0) : kw ? PyDict_GetItemString(kw, "src") : NULL;
+    const char *path = src && PyUnicode_Check(src) ? PyUnicode_AsUTF8(src) : NULL;
+    int failed = !r;
+    if (path) {
+        Py_BEGIN_ALLOW_THREADS
+        vcol_port_exported(path, failed);
+        Py_END_ALLOW_THREADS
+    }
+    PyErr_Clear();
+    PyErr_Restore(type, value, trace);
+    return r;
+}
+#define EXPORTED(name) static PyObject *name##_told(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) { return exported(name, args, kw); }
+EXPORTED(py_to_tsv)
+EXPORTED(py_to_json)
+EXPORTED(py_to_flatbuffer)
+EXPORTED(py_to_xlsx)
+EXPORTED(py_to_parquet)
+EXPORTED(py_to_arrow)
+#undef EXPORTED
+
 static PyObject *call_to_fmt(const char *fmt, const char *src, const char *dst) {
     PyObject *a = Py_BuildValue("(ss)", src, dst);
     PyObject *r = NULL;
     if (!strcmp(fmt, "csv")) r = py_to_csv(NULL, a, NULL);
-    else if (!strcmp(fmt, "tsv")) r = py_to_tsv(NULL, a, NULL);
-    else if (!strcmp(fmt, "json")) r = py_to_json(NULL, a, NULL);
+    else if (!strcmp(fmt, "tsv")) r = py_to_tsv_told(NULL, a, NULL);
+    else if (!strcmp(fmt, "json")) r = py_to_json_told(NULL, a, NULL);
     else if (!strcmp(fmt, "jsonl")) r = py_to_jsonl(NULL, a, NULL);
-    else if (!strcmp(fmt, "xlsx")) r = py_to_xlsx(NULL, a, NULL);
-    else if (!strcmp(fmt, "parquet")) r = py_to_parquet(NULL, a, NULL);
-    else if (!strcmp(fmt, "arrow")) r = py_to_arrow(NULL, a, NULL);
-    else if (!strcmp(fmt, "flatbuffer")) r = py_to_flatbuffer(NULL, a, NULL);
+    else if (!strcmp(fmt, "xlsx")) r = py_to_xlsx_told(NULL, a, NULL);
+    else if (!strcmp(fmt, "parquet")) r = py_to_parquet_told(NULL, a, NULL);
+    else if (!strcmp(fmt, "arrow")) r = py_to_arrow_told(NULL, a, NULL);
+    else if (!strcmp(fmt, "flatbuffer")) r = py_to_flatbuffer_told(NULL, a, NULL);
     else PyErr_Format(PyExc_ValueError, "unsupported output format '%s'", fmt);
     Py_DECREF(a);
     return r;
@@ -5545,9 +5572,74 @@ done:
 static PyObject *py_db_import(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) { return db_convert(args, kw, 0); }
 static PyObject *py_db_export(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) { return db_convert(args, kw, 1); }
 
+/* ---------------------------------------------------------------- log, audit trail, crash reports (../logport.h)
+ *
+ * The thread that writes the log needs the interpreter lock to hand over a batch, so whoever waits for that thread must not hold it: every call below gives it up. At the end of
+ * the interpreter log_end stops the thread (atexit runs before anything is taken down). Should an output hang longer than the log waits, py_log_over keeps the thread out. */
+
+static int py_log_over;
+static int py_log_batch(uintptr_t ctx, uint8_t *json, uint64_t n) {
+    if (__atomic_load_n(&py_log_over, __ATOMIC_ACQUIRE)) return -1;
+    PyGILState_STATE g = PyGILState_Ensure();
+    PyObject *r = PyObject_CallFunction((PyObject *)ctx, "s#", (const char *)json, (Py_ssize_t)n);
+    int bad = !r;
+    if (!r) PyErr_WriteUnraisable((PyObject *)ctx);                    /* nothing of it goes into C, or into the program's own calls */
+    Py_XDECREF(r);
+    PyGILState_Release(g);
+    return bad;
+}
+static void py_log_done(uintptr_t ctx) {
+    if (__atomic_load_n(&py_log_over, __ATOMIC_ACQUIRE)) return;       /* the interpreter goes, and the function with it */
+    PyGILState_STATE g = PyGILState_Ensure();
+    Py_DECREF((PyObject *)ctx);
+    PyGILState_Release(g);
+}
+/* log_end as the first thing at the end of the program: before logging.shutdown, which was registered when logging was imported */
+static int py_log_at_exit(PyObject *module) {
+    PyObject *at = PyImport_ImportModule("atexit"), *f = at ? PyObject_GetAttrString(module, "log_end") : NULL;
+    PyObject *a = f ? PyObject_CallMethod(at, "unregister", "O", f) : NULL, *b = a ? PyObject_CallMethod(at, "register", "O", f) : NULL;
+    int bad = !b;
+    Py_XDECREF(a); Py_XDECREF(b); Py_XDECREF(f); Py_XDECREF(at);
+    return bad;
+}
+static PyObject *py_log_call(PyObject *Py_UNUSED(self), PyObject *args) {
+    int what, rc; const char *o = NULL; Py_ssize_t n = 0; char err[512] = ""; WJBuf out = {0};
+    if (!PyArg_ParseTuple(args, "i|z#", &what, &o, &n)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_log(what, o, o ? (uint64_t)n : 0, &out, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    PyObject *r = rc ? db_err(rc, err) : out.p ? PyUnicode_DecodeUTF8((const char *)out.p, (Py_ssize_t)out.n, "replace") : Py_NewRef(Py_None);
+    free(out.p);
+    return r;
+}
+static PyObject *py_log_to(PyObject *self, PyObject *args) {
+    PyObject *fn; const char *levels = NULL, *name = "python"; Py_ssize_t n = 0; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "O|z#s", &fn, &levels, &n, &name)) return NULL;
+    if (!PyCallable_Check(fn)) { PyErr_SetString(PyExc_TypeError, "a function that takes a text is needed"); return NULL; }
+    if (__atomic_load_n(&py_log_over, __ATOMIC_ACQUIRE)) { PyErr_SetString(PyExc_RuntimeError, "the interpreter is ending"); return NULL; }
+    if (py_log_at_exit(self)) return NULL;
+    Py_INCREF(fn);                                                     /* py_log_done gives it back */
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_log_to(name, levels, levels ? (uint64_t)n : 0, py_log_batch, py_log_done, (uintptr_t)fn, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    return db_rc(rc, err);
+}
+static PyObject *py_log_end(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(none)) {
+    char err[512] = ""; int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_log(VCOL_LOG_END, NULL, 0, NULL, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    __atomic_store_n(&py_log_over, 1, __ATOMIC_RELEASE);
+    if (rc) PySys_WriteStderr("vcol: %.400s\n", err);                  /* events are missing in the audit trail */
+    Py_RETURN_NONE;
+}
+
 /* ---------------------------------------------------------------- module definition */
 
 static PyMethodDef module_methods[] = {
+    {"log", (PyCFunction)py_log_call, METH_VARARGS, "log(what, options as JSON) -> text or None: the LOG_ calls."},
+    {"log_to", (PyCFunction)py_log_to, METH_VARARGS, "log_to(function, levels=None, name='python'): batches of records as JSON arrays, called by the thread of the log."},
+    {"log_end", (PyCFunction)py_log_end, METH_NOARGS, "Ends log and audit trail for good; runs by itself when the interpreter ends."},
     {"db_init", (PyCFunction)py_db_init, METH_VARARGS, "db_init(path, database='main'): a new database file, or a plain .vcol file made into one."},
     {"db_is", (PyCFunction)py_db_is, METH_VARARGS, "Whether this is a database file."},
     {"db_backup", (PyCFunction)py_db_backup, METH_VARARGS, "db_backup(path, dst): one state of the whole file, while others go on."},
@@ -5570,17 +5662,17 @@ static PyMethodDef module_methods[] = {
     {"to_csv", (PyCFunction)py_to_csv, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to CSV."},
     {"to_jsonl", (PyCFunction)py_to_jsonl, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to JSON Lines."},
     {"from_tsv", (PyCFunction)py_from_tsv, METH_VARARGS | METH_KEYWORDS, "Convert TSV file to .vcol."},
-    {"to_tsv", (PyCFunction)py_to_tsv, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to TSV."},
+    {"to_tsv", (PyCFunction)py_to_tsv_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to TSV."},
     {"from_json", (PyCFunction)py_from_json, METH_VARARGS | METH_KEYWORDS, "Convert JSON file to .vcol."},
-    {"to_json", (PyCFunction)py_to_json, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to JSON."},
+    {"to_json", (PyCFunction)py_to_json_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to JSON."},
     {"from_xlsx", (PyCFunction)py_from_xlsx, METH_VARARGS | METH_KEYWORDS, "Convert XLSX file to .vcol."},
-    {"to_xlsx", (PyCFunction)py_to_xlsx, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to XLSX."},
+    {"to_xlsx", (PyCFunction)py_to_xlsx_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to XLSX."},
     {"from_parquet", (PyCFunction)py_from_parquet, METH_VARARGS | METH_KEYWORDS, "Convert Parquet file to .vcol."},
-    {"to_parquet", (PyCFunction)py_to_parquet, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to Parquet."},
+    {"to_parquet", (PyCFunction)py_to_parquet_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to Parquet."},
     {"from_arrow", (PyCFunction)py_from_arrow, METH_VARARGS | METH_KEYWORDS, "Convert Arrow IPC/Feather file to .vcol."},
-    {"to_arrow", (PyCFunction)py_to_arrow, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to Arrow IPC/Feather."},
+    {"to_arrow", (PyCFunction)py_to_arrow_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to Arrow IPC/Feather."},
     {"from_flatbuffer", (PyCFunction)py_from_flatbuffer, METH_VARARGS | METH_KEYWORDS, "Convert VCFB FlatBuffer file to .vcol."},
-    {"to_flatbuffer", (PyCFunction)py_to_flatbuffer, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to VCFB FlatBuffer."},
+    {"to_flatbuffer", (PyCFunction)py_to_flatbuffer_told, METH_VARARGS | METH_KEYWORDS, "Export a .vcol file to VCFB FlatBuffer."},
     {"convert", (PyCFunction)py_convert, METH_VARARGS | METH_KEYWORDS, "Convert between vcol, csv, tsv, json, jsonl, xlsx, parquet, arrow, and flatbuffer."},
     {"is_vcol_file", (PyCFunction)py_is_vcol_file, METH_VARARGS, "Return True if file starts with the vcol header magic bytecode and valid prefix."},
     {"has_vcol_header", (PyCFunction)py_has_vcol_header, METH_VARARGS, "Return True if bytes start with the vcol header magic bytecode and valid prefix."},
@@ -5738,6 +5830,24 @@ PyMODINIT_FUNC PyInit__vcol(void) {
     PyModule_AddIntConstant(m, "W5_OP_IS_NULL", W5_OP_IS_NULL);
     PyModule_AddIntConstant(m, "W5_OP_IS_NOT_NULL", W5_OP_IS_NOT_NULL);
     PyModule_AddIntConstant(m, "W5_OP_PREFIX", W5_OP_PREFIX);
+
+    /* calls of log() */
+    PyModule_AddIntConstant(m, "LOG_START", VCOL_LOG_START);
+    PyModule_AddIntConstant(m, "LOG_STOP", VCOL_LOG_STOP);
+    PyModule_AddIntConstant(m, "LOG_FLUSH", VCOL_LOG_FLUSH);
+    PyModule_AddIntConstant(m, "LOG_LEVELS", VCOL_LOG_LEVELS);
+    PyModule_AddIntConstant(m, "LOG_LIMITS", VCOL_LOG_LIMITS);
+    PyModule_AddIntConstant(m, "LOG_OUTPUT", VCOL_LOG_OUTPUT);
+    PyModule_AddIntConstant(m, "LOG_REMOVE", VCOL_LOG_REMOVE);
+    PyModule_AddIntConstant(m, "LOG_METRICS", VCOL_LOG_METRICS);
+    PyModule_AddIntConstant(m, "LOG_AUDIT_START", VCOL_LOG_AUDIT_START);
+    PyModule_AddIntConstant(m, "LOG_AUDIT_STOP", VCOL_LOG_AUDIT_STOP);
+    PyModule_AddIntConstant(m, "LOG_AUDIT_EVENT", VCOL_LOG_AUDIT_EVENT);
+    PyModule_AddIntConstant(m, "LOG_AUDIT_SIGN", VCOL_LOG_AUDIT_SIGN);
+    PyModule_AddIntConstant(m, "LOG_AUDIT_VERIFY", VCOL_LOG_AUDIT_VERIFY);
+    PyModule_AddIntConstant(m, "LOG_CRASH_ON", VCOL_LOG_CRASH_ON);
+    PyModule_AddIntConstant(m, "LOG_CRASH_OFF", VCOL_LOG_CRASH_OFF);
+    if (py_log_at_exit(m)) { Py_DECREF(m); return NULL; }              /* also for what VCOL_LOG and VCOL_AUDIT start */
 
     return m;
 }

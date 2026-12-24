@@ -1,4 +1,4 @@
-//! The same verdict and the same bytes as `vcol.c` and `checks/check.c`, on the files that `src/tests/safe.c` leaves in a directory with `verdicts.txt`.
+//! The same verdict and the same bytes as `vcol.c` and `utils/checks/check.c`, on the files that `src/tests/safe.c` leaves in a directory with `verdicts.txt`.
 //! Skipped when that program has not been run (`make -f vcol/Makefile check`). Another directory: VCOL_SAFE_FILES.
 use std::path::PathBuf;
 use vcol_safe::{sign::hex, OpenOptions, SafeFile};

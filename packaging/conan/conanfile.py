@@ -13,7 +13,7 @@ class VcolConan(ConanFile):
     settings = "os", "compiler", "build_type", "arch"
     options = {"shared": [True, False], "fPIC": [True, False]}
     default_options = {"shared": False, "fPIC": True}
-    exports_sources = "CMakeLists.txt", "cmake/*", "vcol/src/vcol/vcol.c", "vcol/src/vcol/vcol.h", "vcol/src/vcol/utils/*", "vcol/src/vcol/db/*", "vcol/src/vcol/porting/*", "vcol/src/vcol/_safe/*"
+    exports_sources = "CMakeLists.txt", "cmake/*", "vcol/src/vcol/vcol.c", "vcol/src/vcol/vcol.h", "vcol/src/vcol/internal.h", "vcol/src/vcol/core/*", "vcol/src/vcol/codec/*", "vcol/src/vcol/parse/*", "vcol/src/vcol/write/*", "vcol/src/vcol/read/*", "vcol/src/vcol/table/*", "vcol/src/vcol/safe/*", "vcol/src/vcol/logging/*", "vcol/src/vcol/utils/*", "vcol/src/vcol/db/*", "vcol/src/vcol/porting/*", "vcol/src/vcol/_safe/*"
 
     def config_options(self):
         if self.settings.os == "Windows":

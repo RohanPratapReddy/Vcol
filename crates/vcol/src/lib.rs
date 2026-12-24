@@ -6,6 +6,8 @@ use std::ptr;
 use std::slice;
 
 pub mod db;
+pub mod log;
+pub use log::log_to;
 
 pub use vcol_sys::{
     W5DateTime, W5_CAP_APPEND_COLS, W5_CAP_ARROW_C, W5_CAP_DTR5, W5_CAP_ED25519, W5_CAP_FEC5,
