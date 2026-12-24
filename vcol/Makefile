@@ -4,6 +4,7 @@
 #   make -f vcol/Makefile cli             the program .dmp/build/vcol (src/vcol/cmd)
 #   make -f vcol/Makefile check           run test suite and cross-check both readers on CHECK_FILES
 #   make -f vcol/Makefile asan            the test suite and cross-check with AddressSanitizer and UBSan
+#   make -f vcol/Makefile races           threads against each other under ThreadSanitizer
 #   make -f vcol/Makefile watch           the test suite with the library's own checks of locks, memory and handles
 #   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,safe,rows,db,cmd,dump} (clang; see src/tests/fuzz/fuzz.c)
 #   make -f vcol/Makefile replay          the same without libFuzzer
@@ -142,6 +143,16 @@ asan: $(B)/make_vectors
 	cd $(REPO) && $(B)/asan/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/asan/safe $(B)/asan/safe_files
 
+# threads of one program against each other under ThreadSanitizer. OpenSSL is not built for it: what is seen inside of it is left out. fork and cancelled processes are not for it: only these parts
+RACE = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
+RACE_PARTS = everything clearing old_values counted create cancel_join
+races: $(RUST)
+	mkdir -p $(B)/races
+	$(CC) $(RACE) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/races/vcol.o
+	$(CC) $(RACE) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/locks.c $(B)/races/vcol.o -o $(B)/races/locks $(LIBS)
+	echo 'called_from_lib:libcrypto.so' > $(B)/races/ignored
+	cd $(REPO) && for p in $(RACE_PARTS); do TSAN_OPTIONS="die_after_fork=0 exitcode=66 suppressions=$(B)/races/ignored" $(B)/races/locks 10 $$p || exit 1; done
+
 # the test suite with the library watching its own locks, memory and handles (logging/checks.h). The tests give memory back through the same names (-include).
 # Fails when two locks were taken in both orders or two threads were in one handle; what was not freed is only listed: asan and valgrind judge that
 WATCH = -O1 -g -DVCOL_LOG_LOCKS -DVCOL_LOG_LEAKS -DVCOL_LOG_RACE
@@ -203,4 +214,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: all lib cli vectors check check-system rust-check asan watch fuzz replay install clean
+.PHONY: all lib cli vectors check check-system rust-check asan races watch fuzz replay install clean

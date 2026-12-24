@@ -4,6 +4,8 @@
  * writer, writers that never had their turn, locks that a forked child inherited. Not for Windows: it needs fork */
 #include "../vcol/vcol.h"
 #include "../vcol/db/db.h"
+#include "../vcol/db/nosql/nosql.h"
+#include "../vcol/logging/logging.h"
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -526,9 +528,110 @@ static void part_counted(void) {
         printf("    %llu times replaced beside %llu looks\n", (unsigned long long)sh->n[0], (unsigned long long)(sh->n[1] + sh->n[2] + sh->n[3])); whole(50);
     }
 }
+/* ---- everything at once in one program: threads that begin at the same moment, so that what the library makes on first use is made by several of them, and then go on beside each other.
+   For ThreadSanitizer, Helgrind and DRD; without them it looks for wrong answers */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t opened = PTHREAD_COND_INITIALIZER; static int waiting, wanted_threads, over;
+static void together(void) { pthread_mutex_lock(&gate); if (++waiting == wanted_threads) pthread_cond_broadcast(&opened); while (waiting < wanted_threads) pthread_cond_wait(&opened, &gate); pthread_mutex_unlock(&gate); }
+static void wrong(const char *f, const char *e) { pthread_mutex_lock(&gate); bad(15, f, e); pthread_mutex_unlock(&gate); }
+static int ended(void) { return __atomic_load_n(&over, __ATOMIC_RELAXED); }
+static int red(VdbRedisConn *c, const char *a, const char *b, const char *v, const char *want) {
+    const char *arg[3] = {a, b, v}; uint32_t n = v ? 3 : b ? 2 : 1; uint64_t len[3]; WJBuf r = {0}; char e[300] = "";
+    for (uint32_t k = 0; k < n; k++) len[k] = strlen(arg[k]);
+    int rc = vdb_redis(c, n, arg, len, &r, e, sizeof e), ok = !rc && (!want || (r.n == strlen(want) && !memcmp(r.p, want, (size_t)r.n)));
+    if (!ok) { snprintf(e + strlen(e), sizeof e - strlen(e), " %s %s: %.*s", a, b ? b : "", (int)(r.n < 100 ? r.n : 100), r.p ? (char *)r.p : ""); wrong("redis", e); }
+    free(r.p); return ok;
+}
+static VdbRedis *shared_redis;
+static void *all_redis(void *x) {                                    /* a store of its own, which hashes at once, and a session of the shared one */
+    int me = (int)(intptr_t)x; char p[800], e[300], k[40], v[40], w[60]; snprintf(p, sizeof p, "%s.r%d", db, me); Vdb *d = NULL; VdbRedis *s = NULL;
+    if (vdb_open(p, &(VdbOpt){.create = 1}, &d, e, sizeof e)) { wrong("open", e); together(); return NULL; }
+    together();
+    if (vdb_redis_open(d, &(VdbRedisOpt){.sync = VDB_R_NO}, &s, e, sizeof e)) { wrong("vdb_redis_open", e); vdb_close(d, e, sizeof e); return NULL; }
+    VdbRedisConn *c = vdb_redis_connect(s), *o; VdbRedis *all;
+    while (!(all = __atomic_load_n(&shared_redis, __ATOMIC_ACQUIRE))) usleep(1000);
+    o = vdb_redis_connect(all);
+    for (int n = 0; !ended() || n < 3; n++) {
+        for (int q = 0; q < 20; q++) { snprintf(k, sizeof k, "k%d", n * 20 + q); snprintf(v, sizeof v, "%d", q); red(c, "SET", k, v, "+OK\r\n"); }
+        for (int q = 0; q < 20; q++) { snprintf(k, sizeof k, "k%d", n * 20 + q); snprintf(w, sizeof w, "$%d\r\n%d\r\n", q > 9 ? 2 : 1, q); red(c, "GET", k, NULL, w); }
+        snprintf(k, sizeof k, "own%d", me); snprintf(v, sizeof v, "%d", n % 10); snprintf(w, sizeof w, "$1\r\n%d\r\n", n % 10); red(o, "SET", k, v, "+OK\r\n"); red(o, "GET", k, NULL, w); red(o, "INCR", "all", NULL, NULL);
+        if (n % 5 == 4 && vdb_redis_flush(s, e, sizeof e)) wrong("vdb_redis_flush", e);
+        if (vdb_redis_tick(all, e, sizeof e)) wrong("vdb_redis_tick", e);
+        __atomic_fetch_add(&sh->n[1], 1, __ATOMIC_RELAXED);
+    }
+    vdb_redis_leave(c); vdb_redis_leave(o); if (vdb_redis_close(s, e, sizeof e)) wrong("vdb_redis_close", e); vdb_close(d, e, sizeof e); return NULL;
+}
+static void *all_sql(void *x) {                                      /* one file for all of these threads: SQL and MongoDB, every one its own rows */
+    int me = (int)(intptr_t)x; char e[300], q[300]; Vdb *d = NULL; static const int kind[3] = {VDB_POSTGRES, VDB_MYSQL, VDB_SQLITE};
+    if (vdb_open(db, &(VdbOpt){.idle_ms = 20, .wait_ms = 600000}, &d, e, sizeof e)) { wrong("open", e); together(); return NULL; }
+    together();
+    for (int n = 0; !ended() || n < 3; n++) {
+        const char *step[4] = {"INSERT INTO m VALUES (%d, %d)", "UPDATE m SET v = v + 1 WHERE id = %d AND v = %d", "SELECT v FROM m WHERE id = %d AND v = %d + 1", "DELETE FROM m WHERE id = %d AND v = %d + 1"};
+        for (int s = 0; s < 4; s++) {
+            VdbResult *r = NULL; snprintf(q, sizeof q, step[s], me * 100000 + n, n);
+            if (vdb_exec(d, kind[(n + s) % 3], q, NULL, 0, NULL, &r, e, sizeof e)) wrong(q, e); else if (s == 2 && vdb_result_rows(r) != 1) wrong(q, "not one row");
+            vdb_result_free(r);
+        }
+        WJBuf o = {0}; int len = snprintf(q, sizeof q, "{\"insert\":\"docs\",\"documents\":[{\"_id\":\"%d-%d\",\"n\":%d}]}", me, n, n);
+        if (vdb_mongo(d, q, (uint64_t)len, &o, e, sizeof e)) wrong("insert", e);
+        o.n = 0; len = snprintf(q, sizeof q, "{\"find\":\"docs\",\"filter\":{\"_id\":\"%d-%d\"}}", me, n);
+        if (vdb_mongo(d, q, (uint64_t)len, &o, e, sizeof e) || !o.p || !strstr((char *)o.p, "\"n\"")) wrong("find", o.p ? (char *)o.p : e);
+        free(o.p); if (vdb_rows(d, "m", e, sizeof e) < 0) wrong("vdb_rows", e);
+        __atomic_fetch_add(&sh->n[2], 1, __ATOMIC_RELAXED);
+    }
+    if (vdb_close(d, e, sizeof e)) wrong("vdb_close", e);
+    return NULL;
+}
+static void *all_files(void *x) {                                    /* plain files with documents and words: written, read, checked, changed; and dumps */
+    int me = (int)(intptr_t)x; char p[800], e[300]; enum { N = 9000 }; int64_t *a = malloc(N * 8); uint64_t *ends = malloc(N * 8); char *txt = malloc(N * 40); uint64_t at = 0;
+    for (int k = 0; k < N; k++) { a[k] = k; at += (uint64_t)sprintf(txt + at, "{\"k\":%d,\"w\":\"word %d\"}", k, k % 97); ends[k] = at; }
+    snprintf(p, sizeof p, "%s.f%d", db, me);
+    together();
+    for (int n = 0; !ended() || n < 2; n++) {
+        W5In in[2] = {{.name = (const uint8_t *)"a", .name_len = 1, .rows = N, .kind = W5I_NUMBERS, .values = a, .nk = 'i', .nw = 8}, {.name = (const uint8_t *)"t", .name_len = 1, .rows = N, .kind = W5I_TEXT, .bytes = (const uint8_t *)txt, .ends = ends}};
+        W5Write w; w5_write_defaults(&w); W5Val v = {0}; uint64_t cut; char st[100] = "";
+        if (w5_write(p, in, 2, &w, e, sizeof e)) { wrong("w5_write", e); break; }
+        W5Many *s = w5set_open(p, 2, e, sizeof e);
+        if (!s || w5set_values(s, 1, 0, N, &v, e, sizeof e)) wrong("read", e); else if (v.ends[N - 1] != at || memcmp(v.bytes, txt, at)) wrong("read", "other bytes than were written");
+        w5v_free(&v); w5set_close(s);
+        if (w5box_repair(p, 0, NULL, st, sizeof st, &cut, e, sizeof e) || strcmp(st, "ok")) wrong("verify", st);
+        __atomic_fetch_add(&sh->n[3], 1, __ATOMIC_RELAXED);
+    }
+    free(a); free(ends); free(txt); return NULL;
+}
+static void *all_dumps(void *x) {
+    char from[800], to[800], e[300]; snprintf(from, sizeof from, "%s.sql%d", db, (int)(intptr_t)x); FILE *f = fopen(from, "w"); fputs("CREATE TABLE z (id int, t text);\nINSERT INTO z VALUES (1,'one'),(2,'two');\n", f); fclose(f);
+    snprintf(to, sizeof to, "%s.in%d", db, (int)(intptr_t)x);
+    together();
+    for (int n = 0; !ended() || n < 2; n++) {
+        WJBuf o = {0}; unlink(to);
+        if (vdb_import(from, to, &(VdbConvert){.kind = VDB_SQLITE}, &o, e, sizeof e)) wrong("vdb_import", e);
+        free(o.p); __atomic_fetch_add(&sh->n[4], 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *all_log(void *x) {                                      /* the log starts and stops beside them, with and without names */
+    char to[800], e[300]; snprintf(to, sizeof to, "%s.log", db); mkdir(to, 0755); together();
+    for (int n = 0; !ended() || n < 3; n++) {
+        vcol_log_config c = {.size = sizeof c}; c.dir = to; c.no_env = 1; c.hide_names = n & 1; c.with_error_text = !(n & 1); c.level = VCOL_LVL_DEBUG;
+        if (vcol_log_init(&c, e, sizeof e)) wrong("vcol_log_init", e);
+        usleep(30000); vcol_metrics m = {.size = sizeof m}; vcol_log_metrics_get(&m); vcol_log_set_level(-1, VCOL_LVL_TRACE); usleep(20000); vcol_log_shutdown(); __atomic_fetch_add(&sh->n[5], 1, __ATOMIC_RELAXED);
+    }
+    return x;
+}
+static void part_everything(void) {
+    char e[300], p[800]; fresh(1, 10); Vdb *d = open_db(0), *r = NULL; CHECK(!sql(d, "CREATE TABLE m (id int primary key, v int)", e), "%s", e); vdb_close(d, e, sizeof e);
+    snprintf(p, sizeof p, "%s.shared", db); CHECK(!vdb_open(p, &(VdbOpt){.create = 1}, &r, e, sizeof e), "%s", e);
+    waiting = over = 0; wanted_threads = 11; shared_redis = NULL; VdbRedis *all = NULL; static void *(*const what[10])(void *) = {all_redis, all_redis, all_redis, all_sql, all_sql, all_sql, all_files, all_files, all_dumps, all_log};
+    pthread_t t[10]; for (long k = 0; k < 10; k++) pthread_create(&t[k], NULL, what[k], (void *)k);
+    together(); if (vdb_redis_open(r, &(VdbRedisOpt){.sync = VDB_R_EVERYSEC}, &all, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }      /* nobody has opened one before: four threads do now */
+    __atomic_store_n(&shared_redis, all, __ATOMIC_RELEASE); usleep((useconds_t)(seconds * 1e6)); __atomic_store_n(&over, 1, __ATOMIC_RELAXED);
+    for (int k = 0; k < 10; k++) pthread_join(t[k], NULL);
+    CHECK(!vdb_redis_close(all, e, sizeof e), "%s", e); vdb_close(r, e, sizeof e);
+    CHECK(!sh->why[0], "%s", sh->why); printf("    %llu redis, %llu sql, %llu files, %llu dumps, %llu logs\n", (unsigned long long)sh->n[1], (unsigned long long)sh->n[2], (unsigned long long)sh->n[3], (unsigned long long)sh->n[4], (unsigned long long)sh->n[5]); whole(1);
+}
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"everything", part_everything}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

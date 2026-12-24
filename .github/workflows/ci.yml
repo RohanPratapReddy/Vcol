@@ -148,6 +148,11 @@ jobs:
           make -f vcol/Makefile asan \
             ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
             ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+      - name: threads against each other (ThreadSanitizer)
+        run: |
+          make -f vcol/Makefile races CC=clang \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
       - name: replay harnesses
         run: |
           make -f vcol/Makefile vectors \

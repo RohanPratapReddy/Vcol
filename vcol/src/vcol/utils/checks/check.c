@@ -1995,7 +1995,7 @@ int v5c_zero(const uint8_t *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) if
 
 /* ------------------------------------------------------------------ CRC-32, CRC-32C, SHA-256 */
 
-static uint32_t crc_t[256], crcc_t[256];
+static _Thread_local uint32_t crc_t[256], crcc_t[256];                /* each thread fills its own: no other one can see them half done */
 static void crc_tables(void) {
     if (crc_t[1]) return;
     for (uint32_t i = 0; i < 256; i++) {

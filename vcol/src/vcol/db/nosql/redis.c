@@ -19,7 +19,9 @@ enum { RD_VAL = 1, RD_EXP = 2 };                                     /* dirty: a
 typedef struct { RH k; RV *v; int64_t exp; uint64_t row, ver; uint32_t size, mark; uint8_t type, dirty; } RK;      /* v NULL: not read yet. row: in the table, UINT64_MAX: none */
 typedef struct { int no; RK *k; uint32_t n, cap; RT t; uint64_t gen, *gone, ngone, cgone, rows; uint32_t mark, clean; uint8_t loaded, table; } RD;      /* gone: rows to be deleted */
 
-static uint64_t rh_seed;
+static uint64_t rh_seed;                                              /* once for the program: maps that exist would not find their keys with another one. Not to be guessed, or somebody sends keys that all meet */
+static pthread_once_t rh_once = PTHREAD_ONCE_INIT;
+static void rh_first(void) { uint64_t x = 0; if (v9_random_bytes((uint8_t *)&x, 8)) x = v9_random_seed(); rh_seed = x | 1; }
 static uint32_t rh_of(const uint8_t *p, uint64_t n) {
     uint64_t h = rh_seed ^ (n * 0x9E3779B97F4A7C15ull), w;
     for (; n >= 8; p += 8, n -= 8) { memcpy(&w, p, 8); h = (h ^ w) * 0xD6E8FEB86659FD93ull; h ^= h >> 32; }
@@ -2081,7 +2083,7 @@ int vdb_redis_open(Vdb *d, const VdbRedisOpt *o, VdbRedis **out, char *err, size
     if (o->sync < VDB_R_EACH || o->sync > VDB_R_NO) return vu_fail(err, errlen, VU_E_ARG, "sync is one of VDB_R_");
     VdbRedis *s = (VdbRedis *)edit_xcalloc(sizeof *s);
     s->d = d; s->o = *o; s->max = o->max_memory ? o->max_memory : 256ull << 20; s->lease = -1; s->began = s->saved = vu_now_ms();
-    if (!rh_seed) { uint64_t x = 1; if (v9_random_bytes((uint8_t *)&x, 8)) x = (uint64_t)s->began; __atomic_store_n(&rh_seed, x | 1, __ATOMIC_RELAXED); }
+    pthread_once(&rh_once, rh_first);
     if (o->sync != VDB_R_EACH) { int rc = vd_lease(d, &s->lease, err, errlen); if (rc) { free(s); return rc; } s->holds = 1; }
     pthread_mutex_init(&s->mu, NULL);
     *out = s;
@@ -2249,7 +2251,7 @@ int vdb_redis(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uin
 
 typedef struct { Cv *c; VdbRedis s; RD *use; int multi; int64_t now; WJBuf *arg; uint32_t argc, acap; uint64_t ncmd, expired; } Rd;
 #define RD_NO(code, ...) vu_fail(r->c->err, r->c->errlen, (code), __VA_ARGS__)
-static void rd_init(Rd *r, Cv *c) { memset(r, 0, sizeof *r); r->c = c; r->s.cv = c; r->s.holds = 1; r->s.max = UINT64_MAX; if (!rh_seed) rh_seed = 0x5bd1e995; }
+static void rd_init(Rd *r, Cv *c) { memset(r, 0, sizeof *r); r->c = c; r->s.cv = c; r->s.holds = 1; r->s.max = UINT64_MAX; pthread_once(&rh_once, rh_first); }
 static void rd_free(Rd *r) { rs_forget(&r->s); free(r->s.db); for (uint32_t k = 0; k < r->acap; k++) free(r->arg[k].p); free(r->arg); }
 static void rd_lost(Rd *r, const char *what) {
     Cv *c = r->c;
