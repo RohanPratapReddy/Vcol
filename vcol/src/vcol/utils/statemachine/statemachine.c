@@ -76,7 +76,6 @@ static int machine_col(W5B *b, const W5In *in, const At *at) {
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
     const uint64_t rows = in->rows;
     uint64_t total[W5SM_PARTS] = {0}, most = 0;
-    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", cl, in->name);
     if (!t || !t->ends[W5SM_STATES]) return bld_fail(b, "column '%.*s': no state machines given", cl, in->name);
     for (int p = 0; p < W5SM_PARTS; p++) { if (t->ends[p] && graph_ends(b, in, t->ends[p], SM_PART[p], &total[p])) return -1; if (total[p] > most) most = total[p]; }
     const uint64_t ns = total[W5SM_STATES], nt = total[W5SM_TRANSITIONS], ne = total[W5SM_EVENTS], nf = total[W5SM_FUNCTIONS], nv = total[W5SM_VARIABLES];

@@ -1139,9 +1139,10 @@ static void meta_copy(WJBuf *b, const char *kind, const WJDoc *d, int64_t m, uin
 static int old_values(W5Many *s, uint32_t k, const uint64_t *pos, uint64_t n, InList *l, char *err, size_t errlen) {
     W5Val v;
     uint32_t lc;
+    W5In c;
+    if (nested_type(w5set_col_dtype(s, k))) { if (native_in(s, k, pos, n, &c, &l->keep, err, errlen)) return -1; *in_add(l) = c; return 0; }
     if (w5set_take(s, &k, 1, pos, n, &v, err, errlen)) return -1;
     W5R *h = w5set_home(s, k, &lc);
-    W5In c;
     int rc = val_in(h, lc, &v, &c, &l->keep, err, errlen);
     w5v_free(&v);
     if (!rc) rc = yaml_in(s, k, pos, n, &c, &l->keep, err, errlen);
@@ -1153,6 +1154,7 @@ static int old_values(W5Many *s, uint32_t k, const uint64_t *pos, uint64_t n, In
 #define OLD_SMALL 256                                                /* fewer bytes are kept whole without asking */
 #define HISTORY_LOOSE 64                                             /* more small history images than this are packed into one by the next fold */
 #define HISTORY_SMALL (1ull << 18)
+static uint64_t nested_bytes(const W5In *c);
 static uint64_t in_bytes(const W5In *c) {
     uint64_t n = c->rows;
     if (!n) return 0;
@@ -1166,6 +1168,7 @@ static uint64_t in_bytes(const W5In *c) {
         if (c->kind == W5I_CLIPS) { s = arr_starts(&c->audio, n, c->valid); b += s[n] * (uint64_t)c->audio.ew; free(s); }
         return b;
     }
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: return nested_bytes(c);
     default: return c->ends[n - 1];
     }
 }
@@ -1230,7 +1233,7 @@ static int history_form(const char *path, uint32_t i, W5Many *s, W5Many **after,
     W5In *c = &l->c[l->n - 1];
     c->name = (const uint8_t *)kdup(&l->keep, nm, nl); c->name_len = nl;
     Run *run = run_of(runs, nm, nl);
-    if (run->n >= OLD_RUN - 1 || in_bytes(c) <= OLD_SMALL || c->kind == W5I_LABELS || c->lossless_yaml) { run->n = 0; return 0; }
+    if (run->n >= OLD_RUN - 1 || in_bytes(c) <= OLD_SMALL || c->kind == W5I_LABELS || c->lossless_yaml || nested_kind(c->kind)) { run->n = 0; return 0; }
     uint32_t was = run->n;
     run->n = 0;
     if (!*after && !(*after = w5set_open_when(path, 2, 0, 0, -2 - ((int64_t)i + 1), err, errlen))) return -1;
@@ -1353,6 +1356,12 @@ static inline int newer_goes(const OvCol *c, uint64_t i) { return i && c->all[i 
 /* rows [at, at + n) of a stored column of an image, as an input column of the same name */
 static int image_in(W5R *x, uint32_t lc, uint64_t at, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     W5Val v;
+    if (nested_type(w5r_dtype(x, lc))) {
+        uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl);
+        const int bad = native_rows(x, w5r_named(x, lc), at, n, o, keep, err, errlen);
+        o->name = (const uint8_t *)kdup(keep, nm, nl); o->name_len = nl;
+        return bad;
+    }
     if (w5r_values(x, lc, at, n, &v, err, errlen)) return -1;
     int rc = val_in(x, lc, &v, o, keep, err, errlen);
     w5v_free(&v);
@@ -1407,7 +1416,7 @@ static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, i
         out->name = (const uint8_t *)kdup(keep, nm + 9, nl - 9); out->name_len = nl - 9;
         w5v_free(&v); memset(&v, 0, sizeof v);
     }
-    if (goes || out->kind == W5I_LABELS || out->lossless_yaml || in_bytes(out) <= OLD_SMALL || (want != ONLY_DIFFERENCE && !ws)) { if (ws) *ws = form_size(out); rc = 0; goto out; }
+    if (goes || out->kind == W5I_LABELS || nested_kind(out->kind) || out->lossless_yaml || in_bytes(out) <= OLD_SMALL || (want != ONLY_DIFFERENCE && !ws)) { if (ws) *ws = form_size(out); rc = 0; goto out; }
     if ((is_old ? ov_old_read(h, c, idx, e->rows, 0, &v, err, errlen) : w5r_values(x, lc, e->at, e->rows, &v, err, errlen)) || ov_newer_read(h, c, idx, e->rows, 0, &nv, err, errlen)) goto out;
     {
         W5In d;
@@ -1452,6 +1461,7 @@ out:
 /* several changes in one image */
 typedef struct { InList l; WJBuf meta; uint64_t rows; } HPart;
 typedef struct { HPart *p; uint32_t n; uint64_t rows; } HPack;
+static int nested_like(const W5In *a, const W5In *b);
 static int same_input(const W5In *a, const W5In *b) {
     if (a->kind != b->kind || a->yaml != b->yaml || a->lossless_yaml != b->lossless_yaml || a->ordered != b->ordered) return 0;
 #define ARR_AS(x, y) ((x).code == (y).code && (x).ek == (y).ek && (x).ew == (y).ew && (x).ndim == (y).ndim)
@@ -1462,6 +1472,7 @@ static int same_input(const W5In *a, const W5In *b) {
     case W5I_FILES: return a->arr.code == b->arr.code;
     case W5I_CLIPS: return ARR_AS(a->arr, b->arr) && ARR_AS(a->audio, b->audio) && a->has_fps == b->has_fps && a->has_rate == b->has_rate && a->fps == b->fps && a->sample_rate == b->sample_rate;
     case W5I_ARRAY: return ARR_AS(a->arr, b->arr);
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: return nested_like(a, b);
     case W5I_TABLE: return a->types_len == b->types_len && (!a->types_len || !memcmp(a->types, b->types, a->types_len));
     }
     return 1;
@@ -2050,7 +2061,7 @@ static int w5_restore_go(const char *path, uint64_t version, const char *scope_n
         if (!bad && w2) {
             if (!(bad = w5set_take(old, &col, 1, from, w2, &v, err, errlen))) {
                 uint32_t lc; W5R *h = w5set_home(s, c, &lc);
-                bad = val_in(h, lc, &v, &sets[np], &set.keep, err, errlen);
+                bad = val_in(h, lc, &v, &sets[np], &set.keep, err, errlen) || yaml_in(old, (uint32_t)d, from, w2, &sets[np], &set.keep, err, errlen);
                 w5v_free(&v);
             }
             sets[np].name = (const uint8_t *)kdup(&set.keep, nm, nl); sets[np].name_len = nl;

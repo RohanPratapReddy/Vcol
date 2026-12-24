@@ -81,7 +81,6 @@ static int tree_col(W5B *b, const W5In *in, const At *at) {
     const W5TreeIn *t = in->tree;
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
     const uint64_t rows = in->rows, none = UINT64_MAX;
-    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", cl, in->name);
     if (!t || (rows && !in->ends)) return bld_fail(b, "column '%.*s': no trees given", cl, in->name);
     uint64_t total = 0, big = 0;
     for (uint64_t r = 0; r < rows; r++) {
@@ -545,10 +544,18 @@ static int trees_verify(W5R *r, char *err, size_t errlen) {
 /* a tree as JSON: {"kind": .., "id": .., "slot": .., fields .., "children": [..]} */
 static void tree_member(WJBuf *o, int *any, const W5NodeData *d, const char *name) {
     const size_t n = strlen(name);
-    int taken = 0;
-    for (uint32_t j = 0; j < d->nfields; j++) taken |= d->name_len[j] == n && !memcmp(d->names[j], name, n);
+    size_t taken = 0;                                                   /* one $ more than any field with this name has */
+    for (uint32_t j = 0; j < d->nfields; j++) {
+        const size_t l = d->name_len[j];
+        size_t q = 0;
+        if (l < n || memcmp(d->names[j] + l - n, name, n)) continue;
+        while (q < l - n && d->names[j][q] == '$') q++;
+        if (q == l - n && q + 1 > taken) taken = q + 1;
+    }
     if ((*any)++) wjb_put(o, ",", 1);
-    wjb_put(o, taken ? "\"$" : "\"", taken ? 2 : 1); wjb_put(o, name, n); wjb_put(o, "\":", 2);
+    wjb_put(o, "\"", 1);
+    while (taken--) wjb_put(o, "$", 1);
+    wjb_put(o, name, n); wjb_put(o, "\":", 2);
 }
 static int part_json_names(WJBuf *o, int *any, const W5NodeData *d, uint64_t x) {
     int rc = 0;

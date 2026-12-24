@@ -1811,6 +1811,7 @@ typedef struct {
     const struct W5TreeIn *tree;                /* trees: utils/graphs/graph.h */
     const struct W5GraphIn *graph;              /* graphs, the same */
     const struct W5MachineIn *machine;          /* state machines: utils/statemachine/statemachine.h */
+    const uint8_t *text; const uint64_t *text_ends;    /* of these three, when they were read from a file: the values as JSON, to look at. The writer does not need them */
 } W5In;
 
 typedef struct W5B W5B;
@@ -2090,6 +2091,9 @@ uint8_t *w5_read_verified(const char *path, const char *public_path, const char 
 /* the columns of a CSV file (header row; types inferred: bool, i8, f8, datetime, text; an empty cell is null) or a JSON lines file (one object per line;
  * nested values make a json column). The memory stays in *keep. -> number of columns, or -1 */
 int w5_read_csv(const char *path, W5In **cols, uint32_t *n, W5Keep *keep, char *err, size_t errlen);
+/* trees, graphs or state machines (kind: W5I_TREE, W5I_GRAPH, W5I_MACHINE) from JSON, one text per row, in the shapes in which Vcol shows them (SPEC 19.16 to 19.18). The types of the
+ * fields come from their values, or from types: a JSON object {"field": "i8".."u64", "f32", "f64", "bool", "text" or "json"}, NULL: none given; "nodes.field" where two parts have the name */
+int w5_nested_json(const W5In *texts, int kind, const char *types, size_t types_len, W5In *o, W5Keep *keep, char *err, size_t errlen);
 int w5_read_jsonl(const char *path, W5In **cols, uint32_t *n, W5Keep *keep, char *err, size_t errlen);
 /* rows of a table as CSV or JSON lines. columns: NULL (all) or k names; rows: NULL (all) or m row numbers; limit: -1 none.
  * escape: CSV text that a spreadsheet would run as a formula (= + - @) gets a leading ' */

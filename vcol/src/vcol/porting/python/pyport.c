@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <zlib.h>
 #include "../logport.h"
+#include "../../utils/graphs/graph.h"
 #include "../../logging/checks.h"                /* only in test builds: what the library made is given back through the same names */
 
 /* one call of the library that can wait for a lock or the disk: other threads of Python go on meanwhile */
@@ -515,6 +516,135 @@ static int fill_clips(PyObject *spec, W5In *in, W5Keep *keep) {
     return clip_info(spec, in);
 }
 
+static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep *keep);
+/* trees, graphs and state machines (SPEC 19.16 to 19.18): JSON texts, or dicts and lists of that shape; trees and graphs also as arrays for all rows together, see fill_nested_arrays */
+static int nested_code(const char *k) { return !strcmp(k, "tree") ? W5I_TREE : !strcmp(k, "graph") ? W5I_GRAPH : !strcmp(k, "machine") ? W5I_MACHINE : -1; }
+static int fill_nested(PyObject *spec, PyObject *values, int code, W5In *in, W5Keep *keep) {
+    PyObject *json = NULL, *dumps = NULL, *kw = NULL, *none = NULL, *texts = NULL, *ty = PyDict_GetItemString(spec, "types"), *tyt = NULL;
+    PyObject *seq = PySequence_Fast(values, "column 'values' must be a sequence");
+    int rc = -1;
+    if (!seq) return -1;
+    if (!(json = PyImport_ImportModule("json")) || !(dumps = PyObject_GetAttrString(json, "dumps")) || !(kw = Py_BuildValue("{s:O}", "allow_nan", Py_False)) || !(none = PyTuple_New(0))) goto out;
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    if (!(texts = PyList_New(n))) goto out;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *it = PySequence_Fast_GET_ITEM(seq, i), *t;
+        if (it == Py_None || PyUnicode_Check(it)) t = Py_NewRef(it);
+        else { PyObject *a = PyTuple_Pack(1, it); t = a ? PyObject_Call(dumps, a, kw) : NULL; Py_XDECREF(a); }
+        if (!t) goto out;
+        PyList_SET_ITEM(texts, i, t);
+    }
+    if (ty && ty != Py_None) { if (PyUnicode_Check(ty)) tyt = Py_NewRef(ty); else tyt = PyObject_CallFunctionObjArgs(dumps, ty, NULL); if (!tyt) goto out; }
+    W5In t; memset(&t, 0, sizeof t);
+    t.name = in->name; t.name_len = in->name_len;
+    if (fill_bytes_col(texts, &t, keep, 0)) goto out;
+    Py_ssize_t tl = 0;
+    const char *tp = tyt ? PyUnicode_AsUTF8AndSize(tyt, &tl) : NULL;
+    if (tyt && !tp) goto out;
+    char err[600] = "";
+    if (w5_nested_json(&t, code, tp, (size_t)tl, in, keep, err, sizeof err)) { PyErr_SetString(PyExc_ValueError, err); goto out; }
+    rc = 0;
+out:
+    Py_DECREF(seq); Py_XDECREF(json); Py_XDECREF(dumps); Py_XDECREF(kw); Py_XDECREF(none); Py_XDECREF(texts); Py_XDECREF(tyt);
+    return rc;
+}
+/* spec[key], whole numbers or booleans without nulls: want of them, or any number of them -> *got (want UINT64_MAX). A missing one stays NULL */
+static int nested_array(PyObject *spec, const char *key, char nk, int nw, uint64_t want, uint64_t *got, const void *to, W5Keep *keep) {
+    PyObject *o = PyDict_GetItemString(spec, key);
+    W5In c; memset(&c, 0, sizeof c);
+    if (!o || o == Py_None) return 0;
+    const int fast = fill_buffer_col(o, nk, nw, &c, keep);
+    if (fast < 0) return -1;
+    if (!fast) { PyObject *seq = PySequence_Fast(o, "this is an array"); if (!seq) return -1; const int bad = fill_num_col(seq, nk, nw, &c, keep); Py_DECREF(seq); if (bad) return -1; }
+    if (c.valid) { PyErr_Format(PyExc_ValueError, "'%s' has no nulls", key); return -1; }
+    if (want != UINT64_MAX && c.rows != want) { PyErr_Format(PyExc_ValueError, "'%s' has %llu values, %llu are needed", key, (unsigned long long)c.rows, (unsigned long long)want); return -1; }
+    if (got) *got = c.rows;
+    memcpy((void *)(uintptr_t)to, &c.values, sizeof c.values);
+    return 0;
+}
+static int nested_col(PyObject *spec, const char *key, uint64_t want, const W5In **to, W5Keep *keep) {
+    PyObject *o = PyDict_GetItemString(spec, key), *name;
+    *to = NULL;
+    if (!o || o == Py_None) return 0;
+    W5In *c = (W5In *)keep_alloc(keep, sizeof *c);
+    if (!c) { PyErr_NoMemory(); return -1; }
+    if (!(name = PyUnicode_FromString(key))) return -1;
+    const int bad = parse_one_col(name, o, c, keep);
+    Py_DECREF(name);
+    if (bad) return -1;
+    if (c->rows != want) { PyErr_Format(PyExc_ValueError, "'%s' has %llu rows, %llu are needed", key, (unsigned long long)c->rows, (unsigned long long)want); return -1; }
+    *to = c;
+    return 0;
+}
+static int nested_fields(PyObject *spec, const char *key, uint64_t want, const W5In **to, uint32_t *n, W5Keep *keep) {
+    PyObject *o = PyDict_GetItemString(spec, key), *k, *v;
+    *to = NULL; *n = 0;
+    if (!o || o == Py_None) return 0;
+    if (!PyDict_Check(o)) { PyErr_Format(PyExc_TypeError, "'%s' is a dict: field -> column", key); return -1; }
+    W5In *c = (W5In *)keep_alloc(keep, ((size_t)PyDict_Size(o) + 1) * sizeof *c);
+    if (!c) { PyErr_NoMemory(); return -1; }
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(o, &pos, &k, &v)) {
+        if (parse_one_col(k, v, &c[*n], keep)) return -1;
+        if (c[*n].rows != want) { PyErr_Format(PyExc_ValueError, "field %R has %llu rows, %llu are needed", k, (unsigned long long)c[*n].rows, (unsigned long long)want); return -1; }
+        ++*n;
+    }
+    *to = c;
+    return 0;
+}
+static int nested_word(PyObject *spec, const char *key, const char *const *words, int n, int *to) {
+    PyObject *o = PyDict_GetItemString(spec, key);
+    if (!o || o == Py_None) return 0;
+    for (int k = 0; k < n; k++) if (PyUnicode_Check(o) && !PyUnicode_CompareWithASCIIString(o, words[k])) { *to = k; return 0; }
+    PyErr_Format(PyExc_ValueError, "'%s' cannot be %R", key, o);
+    return -1;
+}
+static int nested_flag(PyObject *spec, const char *key) { PyObject *o = PyDict_GetItemString(spec, key); return o ? PyObject_IsTrue(o) : 0; }
+/* {"kind": "tree", "ends": [..], "parent" | "depth" | "left" and "right": [..], "slot", "node_kind", "node_key", "nodes": {field: column}, "many", "bfs"}
+ * {"kind": "graph", "node_ends", "edge_ends", "source" and "target" | "start" and "other" (with "incoming": the edges by target), "directed": bool or one per edge, "form": "list", "out", "in", "both",
+ *  "node_kind", "node_key", "nodes": {..}, "edge_kind", "edge_key", "edges": {..}}: the numbers of all rows one after the other; ends says where each row ends. "valid": one per row */
+static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) {
+    static const char *const forms[] = {"auto", "list", "out", "in", "both"};
+    uint64_t rows = 0;
+    if (code == W5I_MACHINE) { PyErr_SetString(PyExc_ValueError, "state machines are given as 'values': dicts or JSON texts"); return -1; }
+    if (code == W5I_TREE) {
+        W5TreeIn *t = (W5TreeIn *)keep_alloc(keep, sizeof *t);
+        if (!t) { PyErr_NoMemory(); return -1; }
+        memset(t, 0, sizeof *t);
+        if (nested_array(spec, "ends", 'u', 8, UINT64_MAX, &rows, &in->ends, keep)) return -1;
+        if (!in->ends) { PyErr_SetString(PyExc_ValueError, "trees need 'values', or 'ends' and 'parent'"); return -1; }
+        const uint64_t n = rows ? in->ends[rows - 1] : 0;
+        if (nested_array(spec, "parent", 'i', 8, n, NULL, &t->parent, keep) || nested_array(spec, "depth", 'u', 4, n, NULL, &t->depth, keep) || nested_array(spec, "left", 'i', 8, n, NULL, &t->left, keep)
+            || nested_array(spec, "right", 'i', 8, n, NULL, &t->right, keep) || nested_array(spec, "slot", 'u', 8, n, NULL, &t->slot, keep)
+            || nested_col(spec, "node_kind", n, &t->kind, keep) || nested_col(spec, "node_key", n, &t->key, keep) || nested_fields(spec, "nodes", n, &t->fields, &t->nfields, keep)) return -1;
+        if (!t->parent && !t->depth && !(t->left && t->right)) { PyErr_SetString(PyExc_ValueError, "trees need 'parent', 'depth', or 'left' and 'right'"); return -1; }
+        t->given = t->parent ? W5TREE_PARENT : t->depth ? W5TREE_DEPTH : W5TREE_CHILDREN;
+        t->many = nested_flag(spec, "many"); t->bfs = nested_flag(spec, "bfs");
+        if (t->many < 0 || t->bfs < 0) return -1;
+        in->tree = t;
+    } else {
+        W5GraphIn *g = (W5GraphIn *)keep_alloc(keep, sizeof *g);
+        if (!g) { PyErr_NoMemory(); return -1; }
+        memset(g, 0, sizeof *g);
+        if (nested_array(spec, "node_ends", 'u', 8, UINT64_MAX, &rows, &g->node_ends, keep) || (g->node_ends && nested_array(spec, "edge_ends", 'u', 8, rows, NULL, &g->edge_ends, keep))) return -1;
+        if (!g->node_ends || !g->edge_ends) { PyErr_SetString(PyExc_ValueError, "graphs need 'values', or 'node_ends', 'edge_ends', 'source' and 'target'"); return -1; }
+        const uint64_t n = rows ? g->node_ends[rows - 1] : 0, m = rows ? g->edge_ends[rows - 1] : 0;
+        const int in_ = nested_flag(spec, "incoming");
+        if (in_ < 0 || nested_array(spec, "source", 'i', 8, m, NULL, &g->source, keep) || nested_array(spec, "target", 'i', 8, m, NULL, &g->target, keep) || nested_array(spec, "start", 'i', 8, n + rows, NULL, &g->start, keep)
+            || nested_array(spec, "other", 'i', 8, m, NULL, &g->other, keep) || nested_word(spec, "form", forms, 5, &g->form)
+            || nested_col(spec, "node_kind", n, &g->node_kind, keep) || nested_col(spec, "node_key", n, &g->node_key, keep) || nested_fields(spec, "nodes", n, &g->node_fields, &g->n_node_fields, keep)
+            || nested_col(spec, "edge_kind", m, &g->edge_kind, keep) || nested_col(spec, "edge_key", m, &g->edge_key, keep) || nested_fields(spec, "edges", m, &g->edge_fields, &g->n_edge_fields, keep)) return -1;
+        if (!(g->source && g->target) && !(g->start && g->other)) { PyErr_SetString(PyExc_ValueError, "graphs need 'source' and 'target', or 'start' and 'other'"); return -1; }
+        g->given = g->source && g->target ? W5G_PAIRS : in_ ? W5G_CSC : W5G_CSR;
+        PyObject *d = PyDict_GetItemString(spec, "directed");
+        if (d && PyBool_Check(d)) g->directed = d == Py_True ? W5G_DIRECTED : W5G_UNDIRECTED;
+        else if (d && d != Py_None) { if (nested_array(spec, "directed", 'b', 1, m, NULL, &g->mixed, keep)) return -1; g->directed = W5G_MIXED; }
+        in->graph = g;
+    }
+    if (nested_array(spec, "valid", 'b', 1, rows, NULL, &in->valid, keep)) return -1;
+    in->kind = code; in->rows = rows;
+    return 0;
+}
 static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep *keep) {
     memset(in, 0, sizeof *in);
     Py_ssize_t nlen = 0;
@@ -530,6 +660,9 @@ static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep
         PyObject *kobj = PyDict_GetItemString(val_obj, "kind");
         PyObject *vobj = PyDict_GetItemString(val_obj, "values");
         if (kobj && PyUnicode_Check(kobj) && !PyUnicode_CompareWithASCIIString(kobj, "clips")) return fill_clips(val_obj, in, keep);
+        const char *kn = kobj && PyUnicode_Check(kobj) ? PyUnicode_AsUTF8(kobj) : NULL;
+        const int nested = kn ? nested_code(kn) : -1;
+        if (nested >= 0) return vobj ? fill_nested(val_obj, vobj, nested, in, keep) : fill_nested_arrays(val_obj, nested, in, keep);
         if (!kobj || !vobj) {
             PyErr_SetString(PyExc_ValueError, "column spec dict requires 'kind' and 'values'");
             return -1;

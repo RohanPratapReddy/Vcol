@@ -242,6 +242,15 @@ class VColio:
     # ---- creator / writer / save / load
     @classmethod
     def create(cls, path, columns, **options):
+        """Writes a new file. columns: {name: list, or {"kind": .., "values": ..}}.
+
+        Trees, graphs and state machines ("tree", "graph", "machine") take dicts or JSON texts of the shape in which they are read:
+          tree     {"id": .., "kind": .., fields .., "children": [..]}
+          graph    {"nodes": [{"id": .., fields ..}], "edges": [{"source": id, "target": id, fields ..}], "directed": True}
+          machine  {"states": [{"id": .., "start": True}], "transitions": [{"source": .., "target": .., "event": .., "guard": ..}]}
+        with "types": {field: "i8" .. "u64", "f32", "f64", "bool", "text" or "json"} where the values do not say it. Trees and graphs also as arrays for all rows
+        together: "ends" with "parent" or "depth"; "node_ends", "edge_ends" with "source", "target" or "start", "other"; and "nodes", "edges": {field: column}.
+        Names of functions in state machines are only names: nothing calls them."""
         _vcol.write(path, columns, options or None)
         return cls(path)
 

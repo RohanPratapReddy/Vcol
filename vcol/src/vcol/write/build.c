@@ -2583,6 +2583,7 @@ static int in_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Ke
     *out = *c;
     out->rows = n;
     out->valid = (const uint8_t *)perm_fixed(k, c->valid, n, 1, o);
+    if (c->text) perm_var(k, c->text, c->text_ends, c->rows, n, 1, o, &out->text, &out->text_ends);
     switch (c->kind) {
     case W5I_NUMBERS: out->values = perm_fixed(k, c->values, n, (uint64_t)c->nw, o); break;
     case W5I_DATETIME: case W5I_DECIMAL: out->values = perm_fixed(k, c->values, n, 8, o); break;

@@ -37,6 +37,53 @@ def leftovers(d):
     return [x for x in os.listdir(d) if ".stream-" in x]
 
 
+def nested(vcol, VColio, path):
+    """trees, graphs and state machines: written as dicts, as JSON texts and as arrays, changed, read"""
+    import array
+    import json
+
+    tree = [{"kind": "dir", "id": "src", "size": None, "children": [{"kind": "file", "id": "a.c", "size": 10}, {"kind": "file", "id": "b.c", "size": 2**63}]}, None, {"kind": "dir", "id": "x", "size": 1}]
+    graph = [{"nodes": [{"id": 5, "w": 1.5}, {"id": 7, "w": None}], "edges": [{"source": 7, "target": 5, "tags": ["a", {"b": 1}]}], "directed": True}, None, {"nodes": [], "edges": [], "directed": True}]
+    machine = [None, {"states": [{"id": "new", "start": True}, {"id": "paid", "end": True}],
+                      "transitions": [{"source": "new", "target": "paid", "on": "event", "event": "pay", "guard": "enough"}],
+                      "events": [{"id": "pay", "payload": {"amount": "f64"}}], "functions": [{"id": "enough", "for": "guard"}], "unfit": "ignore", "failed": "error"}, None]
+    cols = {"t": {"kind": "tree", "values": tree}, "g": {"kind": "graph", "values": graph}, "m": {"kind": "machine", "values": machine}, "n": [1, 2, 3]}
+    want = {"t": tree, "g": graph, "m": machine}
+
+    def look(v, what):
+        for k, w in want.items():
+            _eq([None if x is None else json.loads(x) for x in v.read_column(k)], w, what + " " + k)
+    v = VColio.create(path, cols)
+    look(v, "dicts")
+    v = VColio.create(path, dict(cols, t={"kind": "tree", "values": [None if x is None else json.dumps(x) for x in tree]}))
+    look(v, "texts")
+    v.append(cols)
+    v.delete(0, 3)
+    v.update(0, {"t": {"kind": "tree", "values": [tree[0]]}})
+    v.compact()
+    look(v, "changed")
+    v.close()
+    a = array.array
+    flat = {"t": {"kind": "tree", "ends": a("Q", [3, 3, 5]), "parent": a("q", [-1, 0, 0, -1, 0]), "node_key": a("q", [1, 2, 3, 1, 2]), "nodes": {"v": {"kind": "f32", "values": [1, 2, 3, 4, 5]}, "s": list("abcde")}, "valid": [True, False, True]},
+            "g": {"kind": "graph", "node_ends": [2, 2, 3], "edge_ends": [2, 2, 3], "source": [0, 1, 0], "target": [1, 1, 0], "form": "both", "directed": False, "edges": {"w": [1.0, 2.0, 3.0]}},
+            "c": {"kind": "graph", "node_ends": [2, 2, 3], "edge_ends": [2, 2, 3], "start": [0, 1, 2, 0, 0, 1], "other": [1, 1, 0], "directed": [True, False, True]}}
+    v = VColio.create(path, flat)
+    got = [None if x is None else json.loads(x) for x in v.read_column("t")]
+    _eq(got, [{"id": 1, "v": 1.0, "s": "a", "children": [{"id": 2, "v": 2.0, "s": "b"}, {"id": 3, "v": 3.0, "s": "c"}]}, None, {"id": 1, "v": 4.0, "s": "d", "children": [{"id": 2, "v": 5.0, "s": "e"}]}], "arrays: trees")
+    got = [json.loads(x) for x in v.read_column("g")]
+    _eq([[(e["source"], e["target"], e["w"]) for e in g["edges"]] for g in got], [[(0, 1, 1.0), (1, 1, 2.0)], [], [(0, 0, 3.0)]], "arrays: graphs")
+    got = [json.loads(x) for x in v.read_column("c")]
+    _eq([[(e["source"], e["target"], e["directed"]) for e in g["edges"]] for g in got], [[(0, 1, True), (1, 1, False)], [], [(0, 0, True)]], "arrays: starts")
+    v.close()
+    for spec in ({"kind": "tree", "values": [{"children": 3, "$children": [4]}]}, {"kind": "tree", "values": ["{"]}, {"kind": "tree", "values": [{"a": float("nan")}]}, {"kind": "graph", "values": [{"nodes": [], "edges": [{}]}]},
+                 {"kind": "machine", "values": [{"states": [], "transitions": []}]}, {"kind": "machine"}, {"kind": "tree"}, {"kind": "graph"}, {"kind": "tree", "ends": [5, 3], "parent": [-1, 0, 0]},
+                 {"kind": "tree", "ends": [2**62], "parent": [-1]}, {"kind": "tree", "ends": [2], "parent": [-1]}, {"kind": "tree", "ends": [1], "parent": [7]}, {"kind": "tree", "ends": [1], "parent": [None]},
+                 {"kind": "graph", "node_ends": [1], "edge_ends": [1], "source": [0], "target": [1]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "start": [0], "other": [0]},
+                 {"kind": "graph", "node_ends": [2], "edge_ends": [1], "start": [0, 9, 1], "other": [0]}, {"kind": "graph", "node_ends": [1], "edge_ends": [0], "source": [], "target": [], "form": "what"},
+                 {"kind": "tree", "ends": [1], "parent": [-1], "nodes": {"a": [1, 2]}}, {"kind": "tree", "values": [{"a": 300}], "types": {"a": "u8"}}):
+        _raises(lambda: VColio.create(path + "2", {"x": spec}), "refused: %r" % (spec,))
+
+
 def main():
     if not getattr(vcol, "__version__", None):
         _fail("vcol.__version__ is missing")
@@ -431,6 +478,7 @@ def main():
     _raises(lambda: vcol.open_safe(sp, limits={"max_rows": 99}), "too many rows")
     _raises(lambda: vcol.open_safe(mp), "a normal file in place of a safe one")
     _raises(lambda: VColio.create(sp, {"d": {"kind": "json", "values": ['{"a": 1}']}}, safe=True), "documents in a safe file")
+    nested(vcol, VColio, os.path.join(tmp, "nested.vcol"))
     _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])

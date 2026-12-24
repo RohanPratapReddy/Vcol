@@ -1762,7 +1762,13 @@ static int vt_rows_get(W5Many *s, const uint32_t *cols, uint32_t nc, const uint6
     W5Val *v = (W5Val *)edit_xcalloc(((size_t)nc + 1) * sizeof *v);
     o->in = (W5In *)edit_xcalloc(((size_t)nc + 1) * sizeof *o->in); o->n = nc; o->rows = n;
     int rc = !nc ? 0 : ids ? w5set_take(s, cols, nc, ids, n, v, err, errlen) : w5set_read_columns(s, cols, nc, start, n, 1, v, err, errlen), got = !rc;
-    for (uint32_t k = 0; k < nc && got; k++) { uint32_t lc; W5R *r0 = w5set_home(s, cols[k], &lc); if (!rc) rc = val_in(r0, lc, &v[k], &o->in[k], &o->keep, err, errlen); w5v_free(&v[k]); }
+    for (uint32_t k = 0; k < nc && got; k++) { uint32_t lc; W5R *r0 = w5set_home(s, cols[k], &lc); if (!rc) rc = val_in(r0, lc, &v[k], &o->in[k], &o->keep, err, errlen); w5v_free(&v[k]);
+        if (rc || !nested_type(w5set_col_dtype(s, cols[k]))) continue;
+        uint64_t *at = (uint64_t *)edit_xmalloc(n * 8 + 8);
+        for (uint64_t q = 0; q < n; q++) at[q] = ids ? ids[q] : start + q;
+        rc = yaml_in(s, cols[k], at, n, &o->in[k], &o->keep, err, errlen);
+        free(at);
+    }
     free(v);
     if (rc) vt_rows_free(o);
     return rc ? -1 : 0;

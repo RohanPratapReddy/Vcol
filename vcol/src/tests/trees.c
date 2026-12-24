@@ -320,22 +320,22 @@ static void special(void) {
     else CHECK(0, "clustered: %s", er);
     if (r) w5r_close(r);
     free(k);
-    /* more rows; changes are refused with a clear word and leave the file as it is */
+    /* more rows and changes; changes.c looks at them closely */
     CHECK(!put(&s.in, 1, 1), "before changes: %s", er);
     W5Write ap = {.level = 1, .threads = 1, .read_speed = 100, .partition_rows = 1u << 20};
     CHECK(!w5_append(path, &s.in, 1, &ap, NULL, er, sizeof er), "append: %s", er);
     Set one; set_make(&one, 1, 5, 0, 0, 0, 0);
-    CHECK(w5_update(path, 3, &one.in, 1, &ap, er, sizeof er) && strstr(er, "trees"), "update: %s", er);
+    CHECK(!w5_update(path, 3, &one.in, 1, &ap, er, sizeof er), "update: %s", er);
     set_free(&one);
     W5Many *m = w5set_open(path, 2, er, sizeof er);
     W5Val v;
     CHECK(m && !w5set_verify(m, er, sizeof er) && w5set_rows(m) == 100, "after changes: %s", er);
     if (m && !w5set_values(m, 0, 40, 60, &v, er, sizeof er)) { CHECK(v.rows == 60 && v.json, "rows of two pieces"); w5v_free(&v); } else CHECK(0, "rows of two pieces: %s", er);
     if (m) w5set_close(m);
-    CHECK(w5_delete(path, 0, 1, &ap, er, sizeof er) && strstr(er, "trees"), "delete: %s", er);
-    CHECK(w5_compact(path, &ap, er, sizeof er) && strstr(er, "trees"), "compact: %s", er);
+    CHECK(!w5_delete(path, 0, 1, &ap, er, sizeof er), "delete: %s", er);
+    CHECK(!w5_compact(path, &ap, er, sizeof er), "compact: %s", er);
     VuReport rep;
-    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 100, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);      /* what vcol verify asks; it reads in batches */
+    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 99, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);      /* what vcol verify asks; it reads in batches */
     vu_report_free(&rep);
     set_free(&s);
 }

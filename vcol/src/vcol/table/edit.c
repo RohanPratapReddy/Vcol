@@ -53,11 +53,18 @@ static inline int arr_of(const W5Val *v, W5Arr *a, W5Keep *k) {
     else a->shapes = (const uint32_t *)kdup(k, v->shapes, v->rows * v->ndim * 4);
     return 0;
 }
+/* table/nested.c */
+static int nested_type(uint32_t d);
+static int nested_kind(int k);
+static int native_rows(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen);
+static int native_in(W5Many *s, uint32_t c, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen);
+static int nested_fits(W5Many *s, uint32_t k, W5R *x, uint32_t c, char *err, size_t errlen);
 static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen);
 static int yaml_in(W5Many *s, uint32_t k, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen);
 int w5_column_in(W5Many *s, uint32_t k, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
     if (k >= s->ncols) return edit_fail(err, errlen, "no such column");
+    if (nested_type(w5set_col_dtype(s, k))) return native_in(s, k, NULL, s->rows, o, keep, err, errlen);
     uint32_t lc;
     W5R *r0 = w5set_home(s, k, &lc);
     W5Val v;
@@ -66,8 +73,15 @@ int w5_column_in(W5Many *s, uint32_t k, W5In *o, W5Keep *keep, char *err, size_t
     w5v_free(&v);
     return rc ? rc : yaml_in(s, k, NULL, s->rows, o, keep, err, errlen);
 }
-/* YAML kept word for word (vcol.rawyaml): the documents as they were written, in place of their JSON text. rows: NULL: all */
+/* what the values do not say. YAML kept word for word (vcol.rawyaml): the documents as they were written, in place of their JSON text; trees, graphs and state machines: the arrays
+ * they are made of. rows: NULL: 0 .. n */
 static int yaml_in(W5Many *s, uint32_t k, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    if (nested_type(w5set_col_dtype(s, k))) {
+        const W5In was = *o;
+        const int bad = native_in(s, k, rows, n, o, keep, err, errlen);
+        o->text = was.text; o->text_ends = was.text_ends;
+        return bad;
+    }
     if (w5set_col_dtype(s, k) != 0xEB || !n) return 0;
     RawYaml *c = NULL; uint32_t nc = 0;                              /* the sidecars seen so far */
     box_Buf b = {0};
@@ -91,15 +105,20 @@ static int yaml_in(W5Many *s, uint32_t k, const uint64_t *rows, uint64_t n, W5In
     return 0;
 }
 /* values read from column lc of a segment -> the input of write, with the settings the column has there */
-static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+static int val_in_at(W5R *r0, uint32_t i, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen);
+static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen) { return val_in_at(r0, w5r_named(r0, lc), vp, o, keep, err, errlen); }
+/* the same for any stored column. Trees, graphs and state machines get only their kind here: see yaml_in */
+static int val_in_at(W5R *r0, uint32_t i, const W5Val *vp, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
-    uint32_t nl;
-    const uint8_t *nm = w5r_name(r0, lc, &nl);
+    uint32_t nl, ncols;
+    const V5Col *me = &w5r_cols(r0, &ncols)[i];
+    const uint8_t *nm = me->name;
+    nl = me->name_len;
     o->name = (const uint8_t *)kdup(keep, nm, nl); o->name_len = nl;
     W5Val v = *vp;
     uint64_t rows = v.rows;
     o->rows = rows;
-    uint32_t d = w5r_dtype(r0, lc), i = w5r_named(r0, lc), tl;
+    uint32_t d = me->dtype, tl;
     const uint8_t *tail = w5r_tail(r0, i, &tl);
     WJDoc dd; wj_init(&dd);
     int64_t m = tl ? wj_parse(&dd, tail, tl) : -1;
@@ -125,7 +144,7 @@ static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, 
         o->ends = (const uint64_t *)kdup(keep, v.ends, rows * 8);
         if (d == 0x90) o->kind = W5I_TEXT;
         else if (d == 0xEC) o->kind = W5I_TABLE;
-        else if (d >= W5T_TREE && d <= W5T_MACHINE) rc = edit_fail(err, errlen, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", (int)(nl > 200 ? 200 : nl), nm);
+        else if (d >= W5T_TREE && d <= W5T_MACHINE) { o->kind = d == W5T_TREE ? W5I_TREE : d == W5T_GRAPH ? W5I_GRAPH : W5I_MACHINE; o->text = o->bytes; o->text_ends = o->ends; o->bytes = NULL; o->ends = NULL; }
         else if (d >= 0xE1 && d <= 0xE6) { o->kind = W5I_FILES; o->arr.code = (int)d; }
         else {
             o->kind = W5I_DOCS; o->yaml = d == 0xEB;
@@ -203,8 +222,10 @@ static inline int join_arr(const edit_Piece *p, uint32_t n, int audio, W5Arr *o,
     else { o->shape = NULL; o->shapes = (const uint32_t *)edit_kept(k, sh.p ? sh.p : edit_xmalloc(1)); }
     return 0;
 }
+static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char *err, size_t errlen);
 static inline int join_in(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     const W5In *f = p[0].c;
+    if (nested_kind(f->kind)) return join_nested(p, n, o, k, err, errlen);
     *o = *f;
     uint64_t rows = 0;
     int any_valid = 0;
@@ -572,7 +593,7 @@ static int same_type(W5Many *s, uint32_t k, W5R *x, uint32_t c, char *err, size_
         if (same && a.kind == W5V_CLIPS) same = a.video->w == b.video->w && a.video->k == b.video->k && a.video->ndim == b.video->ndim && a.audio->w == b.audio->w && a.audio->k == b.audio->k && a.audio->ndim == b.audio->ndim;
         w5v_free(&a); w5v_free(&b);
     }
-    return same ? 0 : edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)nl, nm);
+    return same ? nested_fits(s, k, x, c, err, errlen) : edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)nl, nm);
 }
 static int check_image(W5Many *s, const char *file, char *err, size_t errlen) {
     W5R *x = w5r_open(file, 0, 0, 2, err, errlen);
@@ -595,6 +616,13 @@ static int own_name(const W5In *c, uint32_t n, char *err, size_t errlen) {
 static int filler(W5Many *s, uint32_t g, uint32_t lc, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     W5R *r = s->gf[g][0];
     W5Val v, w;
+    if (nested_type(w5r_dtype(r, lc))) {
+        W5In one;
+        uint64_t *z = (uint64_t *)edit_xcalloc(n * 8 + 8);
+        const int bad = native_rows(r, w5r_named(r, lc), 0, 1, &one, k, err, errlen) || in_pick(&one, z, n, o, k, err, errlen);
+        free(z);
+        return bad ? -1 : 0;
+    }
     if (w5r_values(r, lc, 0, 1, &v, err, errlen)) return -1;
     VPick *p = (VPick *)edit_xmalloc(n * sizeof *p + 1);
     for (uint64_t q = 0; q < n; q++) p[q] = (VPick){0, 0, 1};
@@ -762,7 +790,10 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
             if (!nw) goto out;
             int same = w5r_ncols(nw) == gnc;
             for (uint32_t lc = 0; lc < gnc && same; lc++) same = w5r_dtype(nw, lc) == w5r_dtype(s->gf[g][0], lc);
+            int fits = 1;
+            for (uint32_t q = 0; q < s->ncols && same && fits; q++) if (s->col_group[q] == g) fits = !nested_fits(s, q, nw, s->col_local[q], err, errlen);
             w5r_close(nw);
+            if (!fits) goto out;
             if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
             in_free(&l);
         }

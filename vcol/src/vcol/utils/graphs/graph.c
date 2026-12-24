@@ -38,12 +38,55 @@ static void graph_sort(uint64_t *at, uint64_t m, const uint64_t *by, uint64_t n,
 #define GRAPH_NO(...) do { bld_fail(b, __VA_ARGS__); goto out; } while (0)
 #define AT_EDGE "column '%.*s', row %llu, edge %llu: "
 #define WHERE(e_) cl, in->name, (unsigned long long)r, (unsigned long long)(e_)
+#define PAIRS_NO(...) do { snprintf(err, errlen, __VA_ARGS__); goto out; } while (0)
+/* the two ends of every edge, from whatever the caller gave; every number is checked */
+static int graph_pairs(const W5In *in, uint64_t *src, uint64_t *dst, char *err, size_t errlen) {
+    const W5GraphIn *t = in->graph;
+    const int cl = (int)(in->name_len > 200 ? 200 : in->name_len), given = t->given, csr = given == W5G_CSR || given == W5G_CSC;
+    uint64_t wide = 0;
+    int rc = -1;
+    for (uint64_t r = 0; r < in->rows; r++) { const uint64_t n = t->node_ends[r] - (r ? t->node_ends[r - 1] : 0); if (n > wide) wide = n; }
+    uint64_t *w1 = (uint64_t *)w5_alloc((wide + 1) * 8);
+    for (uint64_t r = 0, a = 0, e = 0; r < in->rows; a = t->node_ends[r], e = t->edge_ends[r++]) {
+        const uint64_t n = t->node_ends[r] - a, m = t->edge_ends[r] - e;
+        if (csr) {
+            const int64_t *st = t->start + a + r;
+            if (st[0] || st[n] < 0 || (uint64_t)st[n] != m) PAIRS_NO("column '%.*s', row %llu: the starts of its edges do not go from 0 to their number", cl, in->name, (unsigned long long)r);
+            for (uint64_t v = 0; v < n; v++) {
+                if (st[v + 1] < st[v] || (uint64_t)st[v + 1] > m) PAIRS_NO("column '%.*s', row %llu, node %llu: the starts of the edges go back", WHERE(v));
+                for (int64_t k = st[v]; k < st[v + 1]; k++) (given == W5G_CSR ? src : dst)[e + (uint64_t)k] = v;
+            }
+        }
+        uint64_t known = 0;
+        if (given == W5G_IDS) {
+            TreeKeys c = {t->node_key};
+            for (uint64_t v = 0; v < n; v++) if (!t->node_key->valid || t->node_key->valid[a + v]) w1[known++] = a + v;
+            v9_qsort_r(w1, known, 8, tree_key_sort, &c);
+        }
+        for (int z = 0; z < 2; z++) {
+            const int64_t *g = given == W5G_PAIRS ? (z ? t->target : t->source) : given == (z ? W5G_CSR : W5G_CSC) ? t->other : NULL;
+            const W5In *id = given == W5G_IDS ? (z ? t->target_id : t->source_id) : NULL;
+            uint64_t *to = (z ? dst : src) + e;
+            for (uint64_t k = 0; g && k < m; k++) { if (g[e + k] < 0 || (uint64_t)g[e + k] >= n) PAIRS_NO(AT_EDGE "there is no node %lld", WHERE(k), (long long)g[e + k]); to[k] = (uint64_t)g[e + k]; }
+            for (uint64_t k = 0; id && k < m; k++) {
+                uint64_t lo = 0, hi = known;
+                while (lo < hi) { const uint64_t q = lo + (hi - lo) / 2; if (graph_key_cmp(t->node_key, w1[q], id, e + k) < 0) lo = q + 1; else hi = q; }
+                if ((id->valid && !id->valid[e + k]) || lo == known || graph_key_cmp(t->node_key, w1[lo], id, e + k)) PAIRS_NO(AT_EDGE "its %s is not the key of a node", WHERE(k), z ? "target" : "source");
+                to[k] = w1[lo] - a;
+            }
+        }
+    }
+    rc = 0;
+out:
+    free(w1);
+    return rc;
+}
+#undef PAIRS_NO
 static int graph_col(W5B *b, const W5In *in, const At *at) {
     const W5GraphIn *t = in->graph;
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
     const uint64_t rows = in->rows;
     uint64_t nodes = 0, edges = 0, wide = 0;
-    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", cl, in->name);
     if (!t) return bld_fail(b, "column '%.*s': no graphs given", cl, in->name);
     if (graph_ends(b, in, t->node_ends, "node", &nodes) || graph_ends(b, in, t->edge_ends, "edge", &edges)) return -1;
     if (t->form < W5G_AUTO || t->form > W5G_BOTH || t->directed < W5G_DIRECTED || t->directed > W5G_MIXED) return bld_fail(b, "column '%.*s': no such form or direction", cl, in->name);
@@ -63,37 +106,12 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
     uint64_t *src = (uint64_t *)w5_alloc(edges * 8 + 8), *dst = (uint64_t *)w5_alloc(edges * 8 + 8), *old = (uint64_t *)w5_alloc(edges * 8 + 8), *w1 = (uint64_t *)w5_alloc((wide + 1) * 8), *w2 = (uint64_t *)w5_alloc((wide + 1) * 8);
     uint64_t *out = NULL, *arr = NULL, *back = NULL, *way = NULL, *counts = NULL;
     /* the two ends of every edge */
+    if (graph_pairs(in, src, dst, b->err, b->errlen)) goto out;
     for (uint64_t r = 0, a = 0, e = 0; r < rows; a = t->node_ends[r], e = t->edge_ends[r++]) {
         const uint64_t n = t->node_ends[r] - a, m = t->edge_ends[r] - e;
         uint64_t x, y;
         if (t->node_key && part_twice(t->node_key, a, n, w1, &x, &y)) GRAPH_NO("column '%.*s', row %llu, node %llu: it has the key of node %llu", WHERE(y - a), (unsigned long long)(x - a));
         if (t->edge_key && part_twice(t->edge_key, e, m, w1, &x, &y)) GRAPH_NO(AT_EDGE "it has the key of edge %llu", WHERE(y - e), (unsigned long long)(x - e));
-        if (csr) {
-            const int64_t *st = t->start + a + r;
-            if (st[0] || st[n] < 0 || (uint64_t)st[n] != m) GRAPH_NO("column '%.*s', row %llu: the starts of its edges do not go from 0 to their number", cl, in->name, (unsigned long long)r);
-            for (uint64_t v = 0; v < n; v++) {
-                if (st[v + 1] < st[v] || (uint64_t)st[v + 1] > m) GRAPH_NO("column '%.*s', row %llu, node %llu: the starts of the edges go back", WHERE(v));
-                for (int64_t k = st[v]; k < st[v + 1]; k++) (given == W5G_CSR ? src : dst)[e + (uint64_t)k] = v;
-            }
-        }
-        uint64_t known = 0;
-        if (given == W5G_IDS) {
-            TreeKeys c = {t->node_key};
-            for (uint64_t v = 0; v < n; v++) if (!t->node_key->valid || t->node_key->valid[a + v]) w1[known++] = a + v;
-            v9_qsort_r(w1, known, 8, tree_key_sort, &c);
-        }
-        for (int z = 0; z < 2; z++) {
-            const int64_t *g = given == W5G_PAIRS ? (z ? t->target : t->source) : given == (z ? W5G_CSR : W5G_CSC) ? t->other : NULL;
-            const W5In *id = given == W5G_IDS ? (z ? t->target_id : t->source_id) : NULL;
-            uint64_t *to = (z ? dst : src) + e;
-            for (uint64_t k = 0; g && k < m; k++) { if (g[e + k] < 0 || (uint64_t)g[e + k] >= n) GRAPH_NO(AT_EDGE "there is no node %lld", WHERE(k), (long long)g[e + k]); to[k] = (uint64_t)g[e + k]; }
-            for (uint64_t k = 0; id && k < m; k++) {
-                uint64_t lo = 0, hi = known;
-                while (lo < hi) { const uint64_t q = lo + (hi - lo) / 2; if (graph_key_cmp(t->node_key, w1[q], id, e + k) < 0) lo = q + 1; else hi = q; }
-                if ((id->valid && !id->valid[e + k]) || lo == known || graph_key_cmp(t->node_key, w1[lo], id, e + k)) GRAPH_NO(AT_EDGE "its %s is not the key of a node", WHERE(k), z ? "target" : "source");
-                to[k] = w1[lo] - a;
-            }
-        }
         for (uint64_t k = e; k < e + m; k++) if (src[k] > dst[k] && (t->directed == W5G_UNDIRECTED || (t->directed == W5G_MIXED && !t->mixed[k]))) { x = src[k]; src[k] = dst[k]; dst[k] = x; }
     }
     if (form == W5G_AUTO) {

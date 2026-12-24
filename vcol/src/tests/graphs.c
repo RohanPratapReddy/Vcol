@@ -233,9 +233,9 @@ static void g_special(void) {
     g_make(&g, 30, 9, 20, W5G_PAIRS, W5G_OUT, 0, 0);
     W5Write w = {.level = 1, .threads = 1, .read_speed = 100, .partition_rows = 1u << 20};
     CHECK(!put(&g.in, 1, 1) && !w5_append(path, &g.in, 1, &w, NULL, er, sizeof er), "append: %s", er);
-    CHECK(w5_delete(path, 0, 1, &w, er, sizeof er) && strstr(er, "graphs"), "delete: %s", er);
+    CHECK(!w5_delete(path, 0, 1, &w, er, sizeof er), "delete: %s", er);
     VuReport rep;
-    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 60, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);
+    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 59, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);
     vu_report_free(&rep); g_free(&g);
 }
 static void g_damaged(uint64_t many) {

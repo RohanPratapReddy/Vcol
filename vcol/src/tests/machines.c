@@ -276,9 +276,9 @@ static void m_special(void) {
     if (r) w5r_close(r);
     w.cluster_by = NULL; w.cluster_len = 0;
     CHECK(!put(&m.in, 1, 1) && !w5_append(path, &m.in, 1, &w, NULL, er, sizeof er), "append: %s", er);
-    CHECK(w5_delete(path, 0, 1, &w, er, sizeof er) && strstr(er, "state machines"), "delete: %s", er);
+    CHECK(!w5_delete(path, 0, 1, &w, er, sizeof er), "delete: %s", er);
     VuReport rep;
-    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 80, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);
+    CHECK(!vu_validate(path, NULL, NULL, &rep, er, sizeof er) && rep.ok && rep.rows == 79, "validate: %s", rep.json.p ? (const char *)rep.json.p : er);
     vu_report_free(&rep); m_free(&m);
     /* a graph whose nodes hold a machine each */
     GSet g; m_make(&m, 5, 4, 6, 1); g_make(&g, 1, 5, 9, W5G_PAIRS, W5G_OUT, 0, 0); g.g.node_fields = &m.in;
@@ -314,6 +314,7 @@ static void m_damaged(uint64_t many) {
     }
     printf("damaged: %llu, still whole machines: %llu, refused for something else than its machines: %llu\n", (unsigned long long)many, (unsigned long long)taken, (unsigned long long)others);
 }
+#ifndef MACHINES_NO_MAIN
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 1500;
     const char *of = n > 3 ? a[3] : "rtd";
@@ -335,3 +336,4 @@ int main(int n, char **a) {
     printf("machines: %d checks, %d failed\n", good_ + bad_, bad_);
     return bad_ != 0;
 }
+#endif

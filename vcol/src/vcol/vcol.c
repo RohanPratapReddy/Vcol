@@ -78,6 +78,8 @@
 #include "table/box.c"
 #include "table/edit.c"
 #include "table/versioning.c"
+#include "table/nested.c"                             /* trees, graphs and state machines when a table is changed */
+#include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
 #include "table/convert.c"
 /* ---- files from others */
 #include "safe/safe.c"
