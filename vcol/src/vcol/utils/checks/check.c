@@ -709,7 +709,8 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         const uint8_t *x = cm.p + 40 * i;
         uint64_t ident = v5c_le(x, 4), parent = v5c_le(x + 4, 4), space = v5c_le(x + 8, 4), elem = v5c_le(x + 12, 4), nulls = v5c_le(x + 24, 8), xo = v5c_le(x + 32, 4), xl = v5c_le(x + 36, 4);
         unsigned role = x[16], rank = x[17], quality = x[18], order = x[19];
-        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 27 || role == 31 || (role >= 47 && role <= 63)) && rank <= 8 && quality <= 5 && order <= 2 &&
+        NEED(c, (dtype != 0x90 && dtype != 0xEA && dtype != 0xEB) || !elem, "a text column with numbers of its own");
+        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 27 || (role >= 31 && role <= 33) || role == 37 || (role >= 47 && role <= 63)) && rank <= 8 && quality <= 5 && order <= 2 &&
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
         uint64_t width = WIDTH((uint32_t)elem), rows = f->spaces[space][1];
@@ -1425,10 +1426,14 @@ static V5cBuf decode(V5cCtx *c, V5cFile *f, uint32_t k, uint64_t q, uint32_t col
         return -1;                                                                             \
     }
 
+/* SPEC 19.19: a column whose values stand in "parts". For every row asked for: the last run that begins at or before it */
+static void run_column(V5cCtx *c, V5cFile *f, uint32_t i, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len);
+static uint32_t child_of(const V5cFile *f, uint32_t i, uint32_t role) { for (uint32_t j = 0; j < f->nc; j++) if (f->cols[j].c.parent == i && f->cols[j].c.role == role) return j; return NONE; }
 static void read_rows(V5cCtx *c, V5cFile *f, uint32_t i, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len) {
     NEED(c, i < f->nc, "no such column");
     Col *q = &f->cols[i];
     uint64_t w = q->c.width;
+    if (w && !q->c.parts && q->c.rows && child_of(f, i, 37) != NONE) { run_column(c, f, i, start, count, n, out, out_len); return; }
     NEED(c, w && (q->c.parts || !q->c.rows), "the column has no rows of its own");
     for (uint64_t k = 0; k < n; k++) {
         uint64_t s = start[k], m = count[k];
@@ -1459,6 +1464,39 @@ static void read_rows(V5cCtx *c, V5cFile *f, uint32_t i, const uint64_t *start, 
             out += take * w; s += take; m -= take;
         }
     }
+    NEED(c, !out_len, "the output is too large");
+}
+
+static void run_column(V5cCtx *c, V5cFile *f, uint32_t i, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len) {
+    const uint32_t kid[3] = {child_of(f, i, 32), child_of(f, i, 37), child_of(f, i, 33)};
+    NEED(c, kid[0] != NONE && kid[1] != NONE && kid[2] != NONE, "runs: a part is missing");
+    const V5cCol *q = &f->cols[i].c, *p = &f->cols[kid[0]].c, *a = &f->cols[kid[1]].c, *b = &f->cols[kid[2]].c;
+    const uint64_t w = q->width, zero = 0, nr = a->rows;
+    NEED(c, p->width == w && nr && b->rows == nr && (a->elem == 0x52 || a->elem == 0x53) && (b->elem == 0x52 || b->elem == 0x53) && !a->rank && !b->rank && nr < 1ull << 36, "runs: their columns");
+    const size_t mark = v5c_mark(c);
+    uint8_t *ab = (uint8_t *)v5c_alloc(c, nr * a->width), *bb = (uint8_t *)v5c_alloc(c, nr * b->width);
+    read_rows(c, f, kid[1], &zero, &nr, 1, ab, nr * a->width);
+    read_rows(c, f, kid[2], &zero, &nr, 1, bb, nr * b->width);
+#define AT(k) ((k) < nr ? v5c_le(ab + (k) * a->width, (unsigned)a->width) : q->rows)
+    NEED(c, !AT(0), "runs: the first does not begin at row 0");
+    for (uint64_t k = 0; k < nr; k++) {
+        const uint64_t s = AT(k), e = AT(k + 1), r = v5c_le(bb + k * b->width, (unsigned)b->width);
+        NEED(c, e > s && r <= p->rows && e - s <= p->rows - r, "runs: out of order or outside of the parts");
+    }
+    for (uint64_t z = 0; z < n; z++) {
+        uint64_t s = start[z], m = count[z], k = 0, hi = nr;
+        NEED(c, s <= q->rows && m <= q->rows - s, "rows out of range");
+        NEED(c, mul_sat(m, w) <= out_len, "the output is too small");
+        out_len -= m * w;
+        while (hi - k > 1) { const uint64_t mid = (k + hi) / 2; if (AT(mid) <= s) k = mid; else hi = mid; }
+        for (; m; k++) {
+            const uint64_t e = AT(k + 1), take = e - s < m ? e - s : m, from = v5c_le(bb + k * b->width, (unsigned)b->width) + (s - AT(k));
+            read_rows(c, f, kid[0], &from, &take, 1, out, take * w);
+            out += take * w; s += take; m -= take;
+        }
+    }
+#undef AT
+    v5c_release(c->tmp, mark);
     NEED(c, !out_len, "the output is too large");
 }
 
@@ -1694,7 +1732,7 @@ static void tree_part(V5cCtx *c, V5cFile *f, uint32_t t, uint32_t i, uint64_t sp
     else {
         NEED(c, k->dtype == k->elem && k->elem >= 0x50 && k->elem <= most && !k->rank && !tail && !k->nulls, "tree: a part");
         NEED(c, own ? k->elem == (k->role == 1 ? 0x50u : 0x53u) : 1, "tree: a part");
-        for (uint32_t j = i + 1; j < f->nc; j++) NEED(c, f->cols[j].c.parent != i, "tree: a part with children");
+        for (uint32_t j = i + 1; j < f->nc; j++) NEED(c, f->cols[j].c.parent != i || (!own && (f->cols[j].c.role == 32 || f->cols[j].c.role == 33 || f->cols[j].c.role == 37)), "tree: a part with children");
     }
 }
 static void tree_column(V5cCtx *c, V5cFile *f, uint32_t t) {
@@ -1996,6 +2034,25 @@ static void machine_column(V5cCtx *c, V5cFile *f, uint32_t t) {
     for (int p = 0; p < NP; p++) NEED(c, from[p] == total[p], "machine: parts of no machine");
     NEED(c, nulls == q->nulls, "machine: null count");
 }
+/* SPEC 19.19: one of parts, runs and ref, and the column above it */
+static void run_part(V5cCtx *c, V5cFile *f, uint32_t i) {
+    const V5cCol *q = &f->cols[i].c;
+    NEED(c, q->parent != NONE, "runs: no column above");
+    const V5cCol *p = &f->cols[q->parent].c, *h = (p->role == 1 || p->role == 4) && p->parent != NONE ? &f->cols[p->parent].c : p;
+    NEED(c, h->parent != NONE && h->role != 1 && h->role != 2 && p->role != 2 && h->space == p->space, "runs: a column that cannot have them");
+    const V5cCol *t = &f->cols[h->parent].c;
+    NEED(c, t->dtype == 0xED || (t->dtype == 0xEC && (t->role == 20 || t->role == 21 || (t->role >= 47 && t->role <= 49))), "runs: outside of a tree, a graph or a machine");
+    NEED(c, p->elem && !p->rank && !p->parts && q->elem == q->dtype && !q->rank && !q->nulls && !q->extra_len && q->space < f->ns && f->spaces[q->space][0] == p->space, "runs: a part");
+    NEED(c, q->role == 32 ? q->elem == p->elem : q->elem == 0x52 || q->elem == 0x53, "runs: a part");
+    uint32_t seen[3] = {0, 0, 0}, space[3] = {0, 0, 0};
+    for (uint32_t j = 0; j < f->nc; j++) {
+        const V5cCol *k = &f->cols[j].c;
+        NEED(c, k->parent != i, "runs: a part with children");
+        if (k->parent == q->parent && (k->role == 32 || k->role == 33 || k->role == 37)) { const int z = k->role == 32 ? 0 : k->role == 33 ? 1 : 2; seen[z]++; space[z] = k->space; }
+    }
+    NEED(c, seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && space[1] == space[2], "runs: a part is missing or there twice");
+    if (q->role == 37 && p->rows) { const uint64_t none = 0; uint8_t b = 0; run_column(c, f, q->parent, &none, &none, 0, &b, 0); }      /* the runs themselves, also of fields that nothing else here reads */
+}
 int64_t v5c_trees(V5cFile *f, char *err, size_t errlen) {
     CALL(f, err, errlen);
     int64_t n = 0;
@@ -2004,7 +2061,8 @@ int64_t v5c_trees(V5cFile *f, char *err, size_t errlen) {
         const V5cCol *p = q->parent == NONE ? NULL : &f->cols[q->parent].c;
         if (q->dtype >= 0xED && q->dtype <= 0xEF) { size_t mark = v5c_mark(&c); (q->dtype == 0xED ? tree_column : q->dtype == 0xEE ? graph_column : machine_column)(&c, f, i); v5c_release(c.tmp, mark); n++; }
         const int table = q->role >= 47 && q->role <= 49, both = q->role == 20 || q->role == 21;                          /* the tables of a machine; those that a graph has, too */
-        if (q->role >= 15) NEED(&c, p && (table ? p->dtype == 0xEF : both ? p->dtype == 0xEE || p->dtype == 0xEF : p->dtype == 0xED || (p->dtype == 0xEC && (p->role == 20 || p->role == 21 || (p->role >= 47 && p->role <= 49)))), "tree: a part without a tree, a graph or a machine");
+        if (q->role == 32 || q->role == 33 || q->role == 37) run_part(&c, f, i);
+        else if (q->role >= 15) NEED(&c, p && (table ? p->dtype == 0xEF : both ? p->dtype == 0xEE || p->dtype == 0xEF : p->dtype == 0xED || (p->dtype == 0xEC && (p->role == 20 || p->role == 21 || (p->role >= 47 && p->role <= 49)))), "tree: a part without a tree, a graph or a machine");
     }
     v5c_release(&f->tmp, 0);
     return n;

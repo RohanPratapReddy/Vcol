@@ -1618,6 +1618,7 @@ typedef struct {
     uint64_t chunk_bytes, sample;
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
     int safe;                     /* the safe class (SPEC-SAFE.md): every value as it is, one array per column, nothing searched */
+    int no_runs;                  /* equal stretches inside trees, graphs and state machines are not looked for */
     int hashes;                   /* the record vcol.hashes: SHA-256 of every group of chunks */
 } W5Opt;
 int w5_late(const W5Opt *o);
@@ -1770,7 +1771,7 @@ uint32_t w5_steps(const uint8_t *p, uint32_t n, uint32_t *at, uint32_t *len);
 
 enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE, W5I_GRAPH, W5I_MACHINE };
 enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT,
-       W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_NODES, W5R_EDGES, W5R_SOURCE, W5R_TARGET, W5R_OUT, W5R_IN, W5R_BACK, W5R_DIRECTED, W5R_DEPTH = 31,      /* from LINK on: trees and graphs */
+       W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_NODES, W5R_EDGES, W5R_SOURCE, W5R_TARGET, W5R_OUT, W5R_IN, W5R_BACK, W5R_DIRECTED, W5R_DEPTH = 31, W5R_PARTS, W5R_REF, W5R_RUNS = 37,      /* from LINK on: trees and graphs */
        W5R_EVENTS = 47, W5R_FUNCTIONS, W5R_VARIABLES, W5R_IS, W5R_ENTER, W5R_STAY, W5R_EXIT, W5R_RULE, W5R_EVENT, W5R_VALUE, W5R_AFTER, W5R_GUARD, W5R_ACTION, W5R_PRIORITY, W5R_INTERNAL,
        W5R_ABOUT, W5R_FOR };                    /* state machines */
 #define W5T_TEXT 0x90
@@ -1842,6 +1843,7 @@ typedef struct {
     uint64_t chunk_bytes;         /* 0 or at most 8 MiB */
     uint64_t partition_rows;      /* default 2^20 */
     int threads, vocabulary;      /* vocabulary: -1 with optimize, 0, 1 */
+    int no_sharing;               /* equal stretches of values inside trees, graphs and state machines (SPEC 19.19). 0: stored once where the file gets smaller, 1: never, -1: wherever there are any */
     int filters;                  /* default 1 */
     const uint8_t *cluster_by; uint32_t cluster_len;
     const W5Ext *ext; uint32_t next;

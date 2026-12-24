@@ -250,7 +250,11 @@ class VColio:
           machine  {"states": [{"id": .., "start": True}], "transitions": [{"source": .., "target": .., "event": .., "guard": ..}]}
         with "types": {field: "i8" .. "u64", "f32", "f64", "bool", "text" or "json"} where the values do not say it. Trees and graphs also as arrays for all rows
         together: "ends" with "parent" or "depth"; "node_ends", "edge_ends" with "source", "target" or "start", "other"; and "nodes", "edges": {field: column}.
-        Names of functions in state machines are only names: nothing calls them."""
+        Names of functions in state machines are only names: nothing calls them.
+
+        sharing: equal stretches of values inside trees, graphs and state machines. True (default): stored once
+        where the file gets smaller; False: never; "always": wherever there are any.
+        """
         _vcol.write(path, columns, options or None)
         return cls(path)
 

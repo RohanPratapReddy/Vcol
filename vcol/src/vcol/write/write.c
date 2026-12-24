@@ -461,6 +461,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     W5Opt o;
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
+    o.no_runs = w->no_sharing;
     if (w->safe) { o.safe = 1; o.hashes = w->hashes != 0; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
     int rc = -1;
     W5B *b = w5b_build_ex(in, n, &o, w->seed, w->collection, w->max_shred_cols, err, errlen);

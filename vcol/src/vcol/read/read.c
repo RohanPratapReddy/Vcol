@@ -2,7 +2,7 @@
 
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
-enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, DEPTH = 31,
+enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, DEPTH = 31, PARTS, REF, RUNS = 37,
        EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR, NROLES, NFAST = LINK };
 #define T_TEXT 0x90
 #define T_JSON 0xEA
@@ -107,11 +107,30 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen);        /* 
 static int machine_rules(W5R *r, uint32_t i, char *err, size_t errlen);      /* utils/statemachine/statemachine.c */
 static int machine_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
+/* parts, runs and ref: all three, below a column with one value per row of the nodes, edges or parts of a tree, a graph or a state machine (or below its validity or index column) */
+static const char *run_rules(const W5R *r, uint32_t i) {
+    const V5Col *c = &r->c[i];
+    uint32_t at = i, tl;
+    if (c->role == VALID || c->role == INDEX) at = c->parent;
+    const uint32_t up = at == V5_NONE ? V5_NONE : r->c[at].parent;
+    if (up == V5_NONE || r->c[at].role == VALID || r->c[at].role == ENDS || (r->c[up].dtype != T_TREE && !(r->c[up].dtype == T_TABLE && (r->c[up].role == NODES || r->c[up].role == EDGES || (r->c[up].role >= EVENTS && r->c[up].role <= VARIABLES)))))
+        return "runs in a column that cannot have them";
+    if (r->c[at].space != c->space || !c->elem || c->rank || c->parts) return "runs in a column that cannot have them";
+    const int part = rd_kid(r, i, PARTS), run = rd_kid(r, i, RUNS), ref = rd_kid(r, i, REF);
+    if (part < 0 || run < 0 || ref < 0) return "runs need parts, runs and ref";
+    const int all[3] = {part, run, ref};
+    for (int z = 0; z < 3; z++) {
+        const V5Col *k = &r->c[all[z]];
+        (void)tail_of(r, (uint32_t)all[z], &tl);
+        if (k->dtype != k->elem || k->rank || tl || k->nulls || r->kstart[all[z]] != r->kstart[all[z] + 1] || k->space >= r->nsp || r->sp[k->space][0] != c->space || (z ? k->elem != 0x52 && k->elem != 0x53 : k->elem != c->elem)) return "bad runs of a column";
+    }
+    return r->c[run].space != r->c[ref].space || (c->rows && !r->c[run].rows) ? "bad runs of a column" : NULL;
+}
 static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     const V5Col *c = &r->c[i];
     uint32_t d = c->dtype, by[NROLES] = {0};
     for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) by[r->c[r->kids[q]].role < NROLES ? r->c[r->kids[q]].role : 0]++;
-    static const int once[] = {VALID, ENDS, INDEX, UNIQUE, SKELETON, SHAPE, KEYS, BASE, DELTA, STEP, FORMAT};
+    static const int once[] = {VALID, ENDS, INDEX, UNIQUE, SKELETON, SHAPE, KEYS, BASE, DELTA, STEP, FORMAT, PARTS, RUNS, REF};
     for (unsigned j = 0; j < sizeof once / sizeof *once; j++) NEED(by[once[j]] <= 1, "a column has two children of one kind");
     int64_t space_of = -1;
     for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) {
@@ -148,14 +167,16 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     if (d == T_GRAPH) return graph_rules(r, i, err, errlen);
     if (d == T_MACHINE) return machine_rules(r, i, err, errlen);
     if (d == T_TABLE && (c->role == NODES || c->role == EDGES || (c->role >= EVENTS && c->role <= VARIABLES))) return 0;      /* its graph or machine looks at it */
-    for (int q = LINK; q < NROLES; q++) NEED(!by[q], "a part of a tree, a graph or a machine outside of one");
-    int stored = c->width && (c->parts || !c->rows);
+    if (by[PARTS] || by[RUNS] || by[REF]) { const char *no = run_rules(r, i); if (no) return rd_fail(err, errlen, "%s", no); }
+    for (int q = LINK; q < NROLES; q++) NEED(!by[q] || q == PARTS || q == RUNS || q == REF, "a part of a tree, a graph or a machine outside of one");
+    int stored = c->width && (c->parts || !c->rows || by[RUNS]);
     int simple = (d < 0xE0 && d != T_TEXT) || d >= T_DEC || d == 0xE8 || d == 0xE9;
     if (simple && c->role != KEYS && !(d == 0x43 && by[INDEX] && by[UNIQUE])) {
         NEED(stored, "a column has no data");
         NEED(d == 0xE8 || d == 0xE9 ? c->elem == 0x50 || c->elem == 0x51 : c->elem == (d >= T_DEC ? 0x43 : d), "a column does not hold the type its column table says");
     }
     NEED(d < T_DEC || !c->rank, "bad decimal column");
+    NEED((d != T_TEXT && d != T_JSON && d != T_YAML) || !c->elem, "a text column with numbers of its own");
     return 0;
 }
 

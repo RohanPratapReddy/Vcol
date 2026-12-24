@@ -415,6 +415,23 @@ static void gen_graphs(const char *dir) {
 }
 
 /* the machine of an order, a null, and a lamp with two states and no functions (SPEC 19.18) */
+/* a tree of 300 nodes, itself again, and again with one value changed: its columns are stored in runs (SPEC 19.19) */
+static void gen_runs(const char *dir) {
+    enum { N = 300 };
+    static uint64_t ends[3] = {N, 2 * N, 3 * N};
+    static int64_t parent[3 * N], size[3 * N];
+    for (int k = 0; k < 3 * N; k++) { const int i = k % N; parent[k] = i ? (i - 1) / 2 : -1; size[k] = (i * 7919) % 1009; }
+    size[2 * N + 150] = -1;
+    W5In f = mk_num("size", 'i', 8, size, 3 * N, NULL), in = {0};
+    W5TreeIn t = {0};
+    t.given = W5TREE_PARENT; t.parent = parent; t.fields = &f; t.nfields = 1;
+    in.name = (const uint8_t *)"again"; in.name_len = 5; in.kind = W5I_TREE; in.rows = 3; in.ends = ends; in.tree = &t;
+    W5Write w = {0};
+    char err[256] = "", p[1100];
+    w.level = 3; w.read_speed = 1000; w.partition_rows = 1u << 23; w.threads = 1; w.no_sharing = -1;
+    path_of(p, sizeof p, dir, "runs.vcol");
+    must(w5_write(p, &in, 1, &w, err, sizeof err), "runs.vcol", err);
+}
 static void gen_machines(const char *dir) {
     static const uint64_t se[3] = {4, 4, 6}, te[3] = {6, 6, 8}, ee[3] = {3, 3, 4}, fe[3] = {3, 3, 3}, ve[3] = {1, 1, 1};
     static const uint8_t valid[3] = {1, 0, 1}, is[6] = {1, 0, 2, 4, 1, 0}, on[8] = {0, 0, 2, 0, 1, 0, 0, 0}, goes[8] = {0, 0, 0, 1, 0, 2, 0, 0}, use[3] = {0, 1, 2}, hv[8] = {0, 0, 0, 0, 1, 0, 0, 0}, re[8] = {0, 0, 0, 0, 1, 0, 0, 0}, none[4] = {1, 0, 0, 0};
@@ -452,6 +469,7 @@ int main(int argc, char **argv) {
     gen_trees(dir);
     gen_graphs(dir);
     gen_machines(dir);
-    printf("generated 15 v5 conformance vectors in %s\n", dir);
+    gen_runs(dir);
+    printf("generated 17 v5 conformance vectors in %s\n", dir);
     return 0;
 }

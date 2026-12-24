@@ -57,6 +57,7 @@ typedef struct {
     uint32_t *plist;                       /* its partitions, by first row */
     uint8_t *data; uint64_t cap, first, n; /* one decoded chunk: rows [first, first + n) of the column; n 0 = none */
     struct Old { uint8_t *data; uint64_t cap, first, n; } *old; unsigned turn;      /* small chunks decoded before, so that fetching here and there does not decode again */
+    uint64_t *run, *ref, nrun; uint32_t parts_col;     /* SPEC 19.19: where its runs begin, and where they go on in parts. Read once, small beside the values */
 } v5f_Col;
 typedef struct {
     uint64_t first, rows, off, len, blobs, sect;         /* sect: length of the level tables */
@@ -116,7 +117,7 @@ void v5_close(V5File *f) {
     if (f->fd >= 0) v9_close_fd(f->fd);
     if (f->has_io && f->io.close) f->io.close(f->io.ctx);
     if (f->map) v9_munmap(f->map, (size_t)f->map_len);
-    if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
+    if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].run); free(f->cols[i].ref); free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
     if (f->parts) for (uint32_t i = 0; i < f->np; i++) { free(f->parts[i].tables); free(f->parts[i].cut); }
     if (f->models) for (uint32_t i = 0; i < f->nm; i++) { free(f->models[i].data); free(f->models[i].cum); free(f->models[i].slot); ZSTD_freeDDict(f->models[i].dd); gsrvt_close(f->models[i].tensor); free(f->models[i].atoms.table); v5o_wave_close(&f->models[i].wave); v5o_sizes_close(&f->models[i].sizes); v5w_close(&f->models[i].words); }
     free(f->blob_own); free(f->ra_buf); free(f->owned); free(f->head); free(f->master); free(f->cols); free(f->parts); free(f->models); free(f->clist); free(f->plists);
@@ -1069,11 +1070,89 @@ static int par_read(V5File *f, uint32_t col, uint64_t start, uint64_t count, uin
     for (uint64_t k = 0; k < t; k++) if (j[k].rc) return fail(err, errlen, "%s", j[k].err);
     return 0;
 }
+/* a column in runs (SPEC 19.19): the runs that these rows touch, then their places in parts, each place read once */
+typedef struct { uint64_t from, n; } RunPlace;
+static int run_place_cmp(const void *a, const void *b) { const RunPlace *x = (const RunPlace *)a, *y = (const RunPlace *)b; return x->from != y->from ? (x->from > y->from) - (x->from < y->from) : (x->n < y->n) - (x->n > y->n); }
+static uint64_t *run_numbers(V5File *f, uint32_t col, char *err, size_t errlen) {
+    const V5Col *c = &f->cols[col].c;
+    const uint64_t zero = 0, n = c->rows, w = c->width;
+    uint64_t *o = (uint64_t *)malloc(n * 8 + 8);
+    if (!o) { fail(err, errlen, "out of memory"); return NULL; }
+    if (n && v5_read(f, col, &zero, &n, 1, (uint8_t *)o, n * w, err, errlen)) { free(o); return NULL; }
+    if (w == 4) for (uint64_t k = n; k--;) { uint32_t v; memcpy(&v, (uint8_t *)o + 4 * k, 4); o[k] = v; }
+    return o;
+}
+static int runs_load(V5File *f, uint32_t col, char *err, size_t errlen) {
+    v5f_Col *c = &f->cols[col];
+    if (c->run) return 0;
+    uint32_t kid[3] = {V5_NONE, V5_NONE, V5_NONE};
+    for (uint32_t i = col + 1; i < f->nc; i++) if (f->cols[i].c.parent == col) { const int z = f->cols[i].c.role == 32 ? 0 : f->cols[i].c.role == 37 ? 1 : f->cols[i].c.role == 33 ? 2 : 3; if (z < 3) kid[z] = i; }
+    if (kid[0] == V5_NONE || kid[1] == V5_NONE || kid[2] == V5_NONE) RFAIL("the column has no rows of its own");
+    const V5Col *p = &f->cols[kid[0]].c, *a = &f->cols[kid[1]].c, *b = &f->cols[kid[2]].c;
+    const uint64_t n = a->rows;
+    if (!n || b->rows != n || p->width != c->c.width || !p->parts || !a->parts || !b->parts || (a->elem != 0x52 && a->elem != 0x53) || (b->elem != 0x52 && b->elem != 0x53) || a->rank || b->rank) RFAIL("bad runs of a column");
+    uint64_t *x = run_numbers(f, kid[1], err, errlen), *y = x ? run_numbers(f, kid[2], err, errlen) : NULL;
+    if (!y) { free(x); return -1; }
+    int ok = !x[0];
+    for (uint64_t k = 0; ok && k < n; k++) { const uint64_t e = k + 1 < n ? x[k + 1] : c->c.rows; ok = e > x[k] && e <= c->c.rows && y[k] <= p->rows && e - x[k] <= p->rows - y[k]; }
+    if (!ok) { free(x); free(y); RFAIL("bad runs of a column"); }
+    c->run = x; c->ref = y; c->nrun = n; c->parts_col = kid[0];
+    return 0;
+}
+static int run_rows(V5File *f, uint32_t col, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len, char *err, size_t errlen) {
+    if (runs_load(f, col, err, errlen)) return -1;
+    const v5f_Col *q = &f->cols[col];
+    const uint64_t w = q->c.width, rows = q->c.rows;
+    uint64_t m = 0, cap = n + 16, u = 0, sum = 0;
+    int rc = -1;
+    RunPlace *want = (RunPlace *)malloc(cap * sizeof *want), *s = NULL;
+    uint64_t *at_ = NULL; uint8_t *got = NULL;
+    for (uint64_t j = 0; want && j < n; j++) {
+        uint64_t at = start[j], left = count[j], lo = 0, hi = q->nrun;
+        if (at > rows || left > rows - at) { fail(err, errlen, "rows out of range"); goto done; }
+        if (left > out_len / w) { fail(err, errlen, "the output is too small"); goto done; }
+        out_len -= left * w;
+        while (hi - lo > 1) { const uint64_t mid = lo + (hi - lo) / 2; if (q->run[mid] <= at) lo = mid; else hi = mid; }
+        for (; left; lo++) {
+            const uint64_t end = lo + 1 < q->nrun ? q->run[lo + 1] : rows, take = end - at < left ? end - at : left;
+            if (m == cap) { RunPlace *z = (RunPlace *)realloc(want, 2 * cap * sizeof *z); if (!z) goto memory; want = z; cap *= 2; }
+            want[m++] = (RunPlace){q->ref[lo] + (at - q->run[lo]), take};
+            at += take; left -= take;
+        }
+    }
+    if (m == 1) { rc = v5_read(f, q->parts_col, &want[0].from, &want[0].n, 1, out, want[0].n * w, err, errlen); goto done; }
+    s = want ? (RunPlace *)malloc((m + 1) * sizeof *s) : NULL;
+    if (!s) goto memory;
+    memcpy(s, want, m * sizeof *s);
+    qsort(s, m, sizeof *s, run_place_cmp);
+    for (uint64_t k = 0; k < m; k++) {
+        if (u && s[k].from <= s[u - 1].from + s[u - 1].n) { const uint64_t e = s[k].from + s[k].n, had = s[u - 1].from + s[u - 1].n; if (e > had) s[u - 1].n = e - s[u - 1].from; }
+        else s[u++] = s[k];
+    }
+    if (!(at_ = (uint64_t *)malloc((3 * u + 1) * 8))) goto memory;
+    for (uint64_t k = 0; k < u; k++) { at_[k] = s[k].from; at_[u + k] = s[k].n; at_[2 * u + k] = sum; sum += s[k].n; }
+    if (!(got = (uint8_t *)malloc(sum * w + 8))) goto memory;
+    if (v5_read(f, q->parts_col, at_, at_ + u, u, got, sum * w, err, errlen)) goto done;
+    for (uint64_t k = 0; k < m; k++) {
+        uint64_t lo = 0, hi = u;
+        while (hi - lo > 1) { const uint64_t mid = lo + (hi - lo) / 2; if (at_[mid] <= want[k].from) lo = mid; else hi = mid; }
+        memcpy(out, got + (at_[2 * u + lo] + want[k].from - at_[lo]) * w, want[k].n * w);
+        out += want[k].n * w;
+    }
+    rc = 0;
+    goto done;
+memory:
+    fail(err, errlen, "out of memory");
+done:
+    free(want); free(s); free(at_); free(got);
+    return rc;
+}
 int v5_read(V5File *f, uint32_t col, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len, char *err, size_t errlen) {
     if (col >= f->nc) RFAIL("no such column");
     v5f_Col *c = &f->cols[col];
     uint64_t w = c->c.width, rows = c->c.rows;
-    if (!w || (rows && !c->c.parts)) RFAIL("the column has no rows of its own");
+    if (w && rows && !c->c.parts) return run_rows(f, col, start, count, n, out, out_len, err, errlen);
+    if (!w) RFAIL("the column has no rows of its own");
     for (uint64_t k = 0; k < n; k++) {
         uint64_t r = start[k], m = count[k];
         if (r > rows || m > rows - r) RFAIL("rows out of range");
@@ -1271,7 +1350,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         uint32_t qt = v5f_r32(x + 20); memcpy(&c->target, &qt, 4);
         c->nulls = r64(x + 24); c->stages = stg[i]; any |= stg[i];
         uint64_t xo = v5f_r32(x + 32), xl = v5f_r32(x + 36);
-        if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 27 && c->role != 31 && (c->role < 47 || c->role > 63)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
+        if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 27 && !(c->role >= 31 && c->role <= 33) && c->role != 37 && (c->role < 47 || c->role > 63)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
             xo > plen[2] || xl > plen[2] - xo || (xl && xo < 40 * nc) || xl < 4ull * c->rank) FAIL("bad column metadata of column %u", i);
         c->extra = part[2] + xo; c->extra_len = (uint32_t)xl;
         c->rows = r64(part[3] + 24ull * c->space + 8);

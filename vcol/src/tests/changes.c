@@ -292,6 +292,7 @@ static void damaged_texts(uint64_t many) {
     }
     CHECK(taken || many < 50, "damaged texts: all refused");
 }
+#ifndef CHANGES_NO_MAIN
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 60;
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
@@ -304,3 +305,4 @@ int main(int n, char **a) {
     printf("changes: %d checks, %d failed\n", good_ + bad_, bad_);
     return bad_ != 0;
 }
+#endif

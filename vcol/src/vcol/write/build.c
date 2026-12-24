@@ -2548,7 +2548,9 @@ static inline const void *perm_fixed(W5Keep *k, const void *v, uint64_t n, uint6
     return q;
 }
 static inline void perm_var(W5Keep *k, const uint8_t *bytes, const uint64_t *ends, uint64_t all, uint64_t n, uint64_t unit, const uint64_t *o, const uint8_t **ob, const uint64_t **oe) {
-    uint64_t total = all ? ends[all - 1] : 0;
+    uint64_t total = 0;                                                  /* not ends[all - 1]: a row may be picked more than once */
+    (void)all;
+    for (uint64_t r = 0; r < n; r++) total += ends[o[r]] - (o[r] ? ends[o[r] - 1] : 0);
     uint8_t *q = (uint8_t *)kept(k, w5_alloc(total * unit + 1));
     uint64_t *e = (uint64_t *)kept(k, w5_alloc(n * 8 + 8)), at = 0;
     for (uint64_t r = 0; r < n; r++) { uint64_t a = o[r] ? ends[o[r] - 1] : 0, len = ends[o[r]] - a; memcpy(q + at * unit, bytes + a * unit, len * unit); at += len; e[r] = at; }
@@ -2563,6 +2565,8 @@ static inline void perm_arr(W5Keep *k, W5Arr *a, uint64_t n, uint64_t picked, co
         else s += item * (uint64_t)a->ew;
     }
     start[n] = s;
+    s = 0;
+    for (uint64_t r = 0; r < picked; r++) s += start[o[r] + 1] - start[o[r]];
     uint8_t *q = (uint8_t *)kept(k, w5_alloc(s + 1));
     uint64_t at = 0;
     for (uint64_t r = 0; r < picked; r++) {

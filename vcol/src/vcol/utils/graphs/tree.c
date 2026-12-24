@@ -71,6 +71,7 @@ static int part_columns(W5B *b, uint32_t i, uint32_t space, const W5In *kind, co
         x.name = a.name; x.name_len = a.nl;
         if (column_in(b, &x, &a) < 0) return -1;
     }
+    runs_in(b, i, space);
     return 0;
 }
 
@@ -280,7 +281,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allo
         (void)tail_of(r, j, &tl);
         if (k->role >= NROLES || !(allowed >> k->role & 1)) { bad = "a part that a tree or a graph does not have there"; break; }
         by[k->role]++;
-        const int plain = k->dtype == k->elem && k->elem >= 0x50 && k->elem <= 0x53 && !k->rank && !tl && !k->nulls && r->kstart[j] == r->kstart[j + 1];
+        const int plain = k->dtype == k->elem && k->elem >= 0x50 && k->elem <= 0x53 && !k->rank && !tl && !k->nulls && (r->kstart[j] == r->kstart[j + 1] || (rd_kid(r, j, RUNS) >= 0 && k->role != VALID && k->role != ENDS));
         switch (k->role) {
         case VALID: case ENDS: if (!plain || k->space != c->space) bad = "a bad part of a tree or a graph"; break;
         case KIND: if (k->space != (uint64_t)s || (k->dtype != 0xE8 && k->dtype != 0xE9) || k->nulls) bad = "a bad column of kinds in a tree or a graph"; break;
