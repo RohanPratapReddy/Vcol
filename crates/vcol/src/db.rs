@@ -225,6 +225,8 @@ pub struct DbOptions {
     pub no_companion: bool,
     /// With a WAL: a power cut may take the last commits.
     pub normal: bool,
+    /// Old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed. Slow on large tables.
+    pub purge_now: bool,
     /// For the writers' lock, 0: ten seconds.
     pub wait_ms: u32,
     /// For one command, 0: 256 MiB.
@@ -258,7 +260,7 @@ impl Drop for Db {
 
 impl Db {
     pub fn open(path: &str, o: &DbOptions) -> Result<Db> {
-        let flags = [(o.create, sys::VRS_CREATE), (o.read_only, sys::VRS_READ_ONLY), (o.no_companion, sys::VRS_NO_COMPANION), (o.normal, sys::VRS_NORMAL)].iter().filter(|f| f.0).map(|f| f.1).sum();
+        let flags = [(o.create, sys::VRS_CREATE), (o.read_only, sys::VRS_READ_ONLY), (o.no_companion, sys::VRS_NO_COMPANION), (o.normal, sys::VRS_NORMAL), (o.purge_now, sys::VRS_PURGE_NOW)].iter().filter(|f| f.0).map(|f| f.1).sum();
         let mut p = ptr::null_mut();
         call(|e| i64::from(unsafe { sys::vrs_open(text(path), o.wait_ms, flags, &mut p, e) }))?;
         let mut d = Db { p, stop: Arc::new(AtomicI32::new(0)) };

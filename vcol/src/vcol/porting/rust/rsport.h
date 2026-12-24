@@ -18,7 +18,7 @@ typedef struct { const uint8_t *p; size_t n; } VrsStr;                /* p NULL:
 typedef struct { int32_t code; char message[508]; } VrsErr;           /* code: VU_E_, message: UTF-8 with a zero at the end */
 void vrs_bytes_free(WJBuf *b);
 
-enum { VRS_CREATE = 1, VRS_READ_ONLY = 2, VRS_NO_COMPANION = 4, VRS_NORMAL = 8 };
+enum { VRS_CREATE = 1, VRS_READ_ONLY = 2, VRS_NO_COMPANION = 4, VRS_NORMAL = 8, VRS_PURGE_NOW = 16 };
 int32_t vrs_open(VrsStr path, uint32_t wait_ms, int32_t flags, Vdb **out, VrsErr *e);
 int32_t vrs_close(Vdb *d, VrsErr *e);                                 /* d is gone also after an error */
 void vrs_limits(Vdb *d, uint64_t memory, const int32_t *stop);        /* for one command; stop: NULL, or a flag that lives as long as d */

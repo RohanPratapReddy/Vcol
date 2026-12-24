@@ -82,6 +82,7 @@
 #include "utils/utils.c"
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
 #include "db/db.c"
+#include "db/tidy.c"                               /* old values of UPDATE and DELETE go when a file is left alone or closed */
 #include "utils/replication/replication.c"          /* reads the registry and the WAL that db/db.c has inside. db/db.c does not call it yet */
 #include "logging/db/db.c"                       /* records as rows or documents of a database file */
 /* ---- what the packages for Go and Rust call (porting/). Python has a module of its own, porting/python/pyport.c */

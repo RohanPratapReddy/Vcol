@@ -35,7 +35,11 @@ void vdb_block_free(VdbBlock *b);
 typedef struct { const char *name; VdbBlock block; const W5In *cols; uint32_t ncols; const char *storage; } VdbTable;
 
 enum { VDB_FULL = 0, VDB_NORMAL = 1 };                                /* with a WAL: a commit is on the disk when the call returns, or a power cut may take the last ones */
-typedef struct { uint32_t wait_ms; int durability; int read_only; int create; int no_companion; } VdbOpt;      /* wait_ms: for the writers' lock, 0: ten seconds. no_companion: write although the companion file is missing */
+/* wait_ms: for the writers' lock, 0: ten seconds. no_companion: write although the companion file is missing.
+ * UPDATE and DELETE do not write the table again: the old values stay in the file, where nothing names them, until the file was left alone for idle_ms (0: 2 seconds, and more for
+ * a large file; UINT32_MAX: never by itself), until a handle that wrote is closed, or until vdb_fold or vdb_vacuum. Then the table is written once without them.
+ * purge_now: they are gone when the call returns; every change of some rows costs as much as the table is large */
+typedef struct { uint32_t wait_ms; int durability; int read_only; int create; int no_companion; int purge_now; uint32_t idle_ms; } VdbOpt;
 
 /* a new file with one empty database (NULL: "main"), or a plain .vcol file that becomes one: its table is called like the file, and its data stays as it is */
 int vdb_init(const char *path, const char *database, char *err, size_t errlen);

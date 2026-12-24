@@ -643,10 +643,11 @@ static int same_columns(const W5Many *a, const W5Many *b) {
     for (uint32_t c = 0; c < a->ncols; c++) if (a->col_group[c] != b->col_group[c] || a->col_local[c] != b->col_local[c]) return 0;
     return 1;
 }
+static __thread int old_left;                                        /* a change of a database left old values in the file */
 static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     if (w->safe) { w5set_close(*sp); *sp = NULL; return edit_fail(err, errlen, "a safe file is not changed in place: write it again"); }
     W5Many *s = *sp;
-    int rc = -1, partly = 0, held = 0, waits = 0;
+    int rc = -1, partly = 0, held = 0, waits = 0, left = 1;
     Files f = {0};
     InList l = {0};
     W5Keep keep = {0};
@@ -824,8 +825,10 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
         if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
+            left = 0;
         } else if (pct && fec_add_held(path, pct, err, errlen)) goto undo;
     }
+    if (table && partly && !ver && (c->nset || c->ndel || c->ndrop) && left) old_left = 1;
     if (table && vt_after(path, c, was, err, errlen)) goto undo;
     if (waits) { vt_hold(path, -1); waits = 0; }
     if (table && vt_publish(path, err, errlen)) goto undo;

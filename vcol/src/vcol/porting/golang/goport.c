@@ -58,7 +58,7 @@ int vgo_open(const char *path, uint64_t pathlen, uint32_t wait_ms, int flags, Vg
     int rc = port_text(path, pathlen, &p, err, errlen);
     if (rc) return rc;
     if (!p) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    o.wait_ms = wait_ms; o.create = (flags & VGO_CREATE) != 0; o.read_only = (flags & VGO_READ_ONLY) != 0; o.no_companion = (flags & VGO_NO_COMPANION) != 0; o.durability = flags & VGO_NORMAL ? VDB_NORMAL : VDB_FULL;
+    o.wait_ms = wait_ms; o.create = (flags & VGO_CREATE) != 0; o.read_only = (flags & VGO_READ_ONLY) != 0; o.no_companion = (flags & VGO_NO_COMPANION) != 0; o.durability = flags & VGO_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VGO_PURGE_NOW) != 0;
     rc = vdb_open(p, &o, &d, err, errlen); free(p);
     if (rc) return rc;
     VgoDb *g = (VgoDb *)edit_xcalloc(sizeof *g); g->d = d; vdb_limits(d, 0, &g->stop); *out = g;

@@ -75,6 +75,7 @@ func dbTake(o *C.VgoOut) []byte {
 type DbOptions struct {
 	Create, ReadOnly, NoCompanion bool
 	Normal                        bool // with a WAL: a power cut may take the last commits
+	PurgeNow                      bool // old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed; slow on large tables
 	Wait                          time.Duration
 	Memory                        uint64 // for one command, 0: 256 MiB
 	Database                      string
@@ -96,7 +97,7 @@ func OpenDb(path string, o DbOptions) (*Db, error) {
 	for _, f := range []struct {
 		on  bool
 		bit C.int
-	}{{o.Create, C.VGO_CREATE}, {o.ReadOnly, C.VGO_READ_ONLY}, {o.NoCompanion, C.VGO_NO_COMPANION}, {o.Normal, C.VGO_NORMAL}} {
+	}{{o.Create, C.VGO_CREATE}, {o.ReadOnly, C.VGO_READ_ONLY}, {o.NoCompanion, C.VGO_NO_COMPANION}, {o.Normal, C.VGO_NORMAL}, {o.PurgeNow, C.VGO_PURGE_NOW}} {
 		if f.on {
 			flags |= f.bit
 		}

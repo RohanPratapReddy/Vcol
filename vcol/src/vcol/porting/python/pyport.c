@@ -5092,11 +5092,11 @@ static PyObject *db_rc(int rc, const char *err) { if (rc) return db_err(rc, err)
 
 static void db_dealloc(PyDb *self) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); Py_TYPE(self)->tp_free((PyObject *)self); }
 static int db_init(PyDb *self, PyObject *args, PyObject *kw) {
-    static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", NULL};
-    const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, rc; unsigned int wait = 0; char err[512] = "";
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zppIpp", words, &path, &use, &create, &ro, &wait, &normal, &nc)) return -1;
+    static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", "purge_now", NULL};
+    const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, purge = 0, rc; unsigned int wait = 0; char err[512] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zppIppp", words, &path, &use, &create, &ro, &wait, &normal, &nc, &purge)) return -1;
     if (self->busy || self->d) { PyErr_SetString(PyExc_RuntimeError, "this handle is in use"); return -1; }
-    VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc};
+    VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc, .purge_now = purge};
     RUN(self, rc = vdb_open(path, &o, &self->d, err, sizeof err); if (!rc && use) rc = vdb_use(self->d, use, err, sizeof err));
     if (rc) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); self->d = NULL; db_err(rc, err); return -1; }
     return 0;

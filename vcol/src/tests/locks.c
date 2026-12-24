@@ -432,9 +432,73 @@ static void part_wiped(void) {                                       /* what was
     int seen = 0; for (long k = 0; k + 5 < n; k++) seen += !memcmp(b + k, "xyzzy", 5);
     CHECK(!seen, "%d deleted values are still in the file", seen); free(b); whole(1);
 }
+static int left(const char *what) {                                  /* how often these bytes are in the file or in its WAL */
+    int seen = 0; size_t w = strlen(what);
+    for (int z = 0; z < 2; z++) {
+        char p[800]; snprintf(p, sizeof p, "%s%s", db, z ? ".wal" : "");
+        FILE *f = fopen(p, "rb"); if (!f) continue;
+        fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f); char *b = malloc((size_t)n + 1); n = (long)fread(b, 1, (size_t)n, f); fclose(f);
+        for (long k = 0; k + (long)w <= n; k++) seen += !memcmp(b + k, what, w);
+        free(b);
+    }
+    return seen;
+}
+static Vdb *open_idle(uint32_t idle, int purge) { char e[300]; Vdb *d = NULL; if (vdb_open(db, &(VdbOpt){.create = 1, .idle_ms = idle, .purge_now = purge}, &d, e, sizeof e)) { printf("    open: %s\n", e); return NULL; } return d; }
+static void secrets(Vdb *d) {
+    char e[300], q[200];
+    CHECK(!sql(d, "CREATE TABLE s (id int, t text)", e), "%s", e);
+    for (int k = 0; k < 20; k++) { snprintf(q, sizeof q, "INSERT INTO s VALUES (%d, 'geheim-%d-xyzzy-%d')", k, k, k * 7919); CHECK(!sql(d, q, e), "%s", e); }
+}
+static void hide(Vdb *d) { char e[300], q[200]; for (int k = 0; k < 20; k++) { snprintf(q, sizeof q, k & 1 ? "UPDATE s SET t = 'neu' WHERE id = %d" : "DELETE FROM s WHERE id = %d", k); CHECK(!sql(d, q, e), "%s", e); } }
+static void part_old_values(void) {                                  /* UPDATE and DELETE leave old values until the file is idle or closed; readers never see them */
+    char e[300];
+    for (int wal = 0; wal < 2; wal++) {
+        fresh(wal, 10); Vdb *d = open_idle(UINT32_MAX, 0); secrets(d); hide(d);      /* closing */
+        CHECK(vdb_rows(d, "s", e, sizeof e) == 10, "rows: %s", e); CHECK(left("xyzzy"), "wal %d: the table was written again for every change", wal);
+        CHECK(!vdb_close(d, e, sizeof e), "%s", e); CHECK(!left("xyzzy"), "wal %d: %d old values after closing", wal, left("xyzzy")); whole(1);
+        fresh(wal, 10); d = open_idle(100, 0); secrets(d); hide(d);                  /* idle: the handle stays open */
+        double t = now(); while (now() - t < 20 && left("xyzzy")) usleep(20000);
+        CHECK(!left("xyzzy"), "wal %d: %d old values in an idle file", wal, left("xyzzy")); CHECK(vdb_rows(d, "s", e, sizeof e) == 10, "rows: %s", e);
+        CHECK(!add(d, "a", 1, e), "a change after the idle time: %s", e); vdb_close(d, e, sizeof e); whole(2);
+        fresh(wal, 10); d = open_idle(0, 1); secrets(d); hide(d);                    /* purge_now */
+        CHECK(wal || !left("xyzzy"), "%d old values with purge_now", left("xyzzy")); vdb_close(d, e, sizeof e); CHECK(!left("xyzzy"), "purge_now, closed"); whole(1);
+        fresh(wal, 10); fflush(stdout); pid_t p = fork();                            /* a writer that was killed: the next one who writes and closes does it */
+        if (!p) { d = open_idle(UINT32_MAX, 0); secrets(d); hide(d); kill(getpid(), SIGKILL); }
+        waitpid(p, NULL, 0); CHECK(left("xyzzy"), "nothing was left");
+        d = open_db(0); CHECK(vdb_rows(d, "s", e, sizeof e) == 10, "after a kill: %s", e); CHECK(!add(d, "a", 1, e), "%s", e); vdb_close(d, e, sizeof e);
+        CHECK(!left("xyzzy"), "wal %d: %d old values after a killed writer", wal, left("xyzzy")); whole(2);
+    }
+}
+static void churn(int k) {                                           /* updates and deletes beside the thread that clears: every handle sees its own rows right */
+    char e[300], q[200]; Vdb *d = open_idle(1, 0); int64_t x = 0;
+    if (!d) { bad(k, "open", "?"); return; }
+    while (!sh->stop) {
+        double t = now(); x++;
+        snprintf(q, sizeof q, "UPDATE s SET n = %lld WHERE id = %d", (long long)x, k);
+        if (sql(d, q, e)) { bad(k, "update", e); continue; }
+        timed(k, t); sh->n[k]++;
+        snprintf(q, sizeof q, "SELECT n FROM s WHERE id = %d AND n = %lld", k, (long long)x);
+        VdbResult *r = NULL;
+        if (vdb_exec(d, VDB_POSTGRES, q, NULL, 0, NULL, &r, e, sizeof e)) bad(k, "select", e); else if (vdb_result_rows(r) != 1) bad(k, "select", "the row does not have the value that was just written");
+        vdb_result_free(r);
+        if (!(x & 7)) usleep(15000);                                 /* long enough for the thread to begin */
+        if (!(x & 63)) { if (vdb_close(d, e, sizeof e)) bad(k, "close", e); if (!(d = open_idle(1, 0))) { bad(k, "open", "?"); return; } }
+    }
+    if (vdb_close(d, e, sizeof e)) bad(k, "close", e);
+}
+static void *churns(void *k) { churn((int)(intptr_t)k); return NULL; }
+static void part_clearing(void) {
+    char e[300]; fresh(1, 10); Vdb *d = open_db(0); CHECK(!sql(d, "CREATE TABLE s (id int, n bigint)", e) && !sql(d, "INSERT INTO s VALUES (0,0),(1,0),(2,0),(3,0),(4,0)", e), "%s", e); vdb_close(d, e, sizeof e);
+    pid_t p[2]; for (int k = 0; k < 2; k++) p[k] = child(churn, k);  /* processes, and threads of this one */
+    pthread_t t[3]; for (long k = 0; k < 3; k++) pthread_create(&t[k], NULL, churns, (void *)(k + 2));
+    run(p, 2); for (int k = 0; k < 3; k++) pthread_join(t[k], NULL);
+    CHECK(!sh->why[0], "%s", sh->why);
+    for (int k = 0; k < 5; k++) CHECK(sh->n[k] > 3, "writer %d had %llu turns", k, (unsigned long long)sh->n[k]);
+    printf("    %llu %llu %llu %llu %llu updates\n", (unsigned long long)sh->n[0], (unsigned long long)sh->n[1], (unsigned long long)sh->n[2], (unsigned long long)sh->n[3], (unsigned long long)sh->n[4]); whole(1);
+}
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

@@ -653,6 +653,7 @@ pub const VRS_CREATE: i32 = 1;
 pub const VRS_READ_ONLY: i32 = 2;
 pub const VRS_NO_COMPANION: i32 = 4;
 pub const VRS_NORMAL: i32 = 8;
+pub const VRS_PURGE_NOW: i32 = 16;
 
 pub const VDB_DO_USE: i32 = 1;
 pub const VDB_DO_BEGIN: i32 = 2;

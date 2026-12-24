@@ -18,7 +18,7 @@ typedef struct VgoRows VgoRows;                                       /* rows of
 typedef struct { uint8_t *p; uint64_t n; } VgoOut;
 void vgo_free(void *p);
 
-enum { VGO_CREATE = 1, VGO_READ_ONLY = 2, VGO_NO_COMPANION = 4, VGO_NORMAL = 8 /* VDB_NORMAL */ };
+enum { VGO_CREATE = 1, VGO_READ_ONLY = 2, VGO_NO_COMPANION = 4, VGO_NORMAL = 8 /* VDB_NORMAL */, VGO_PURGE_NOW = 16 };
 int vgo_open(const char *path, uint64_t pathlen, uint32_t wait_ms, int flags, VgoDb **out, char *err, size_t errlen);
 int vgo_close(VgoDb *d, char *err, size_t errlen);                    /* d is gone also after an error */
 void vgo_stop(VgoDb *d, int on);                                      /* on: the command that runs ends with an error; 0 before the next one */

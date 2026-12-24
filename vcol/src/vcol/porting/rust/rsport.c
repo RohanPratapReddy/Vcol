@@ -19,7 +19,7 @@ int32_t vrs_open(VrsStr path, uint32_t wait_ms, int32_t flags, Vdb **out, VrsErr
     *out = NULL;
     int rc = vrs_text(path, &p, e);
     if (!rc && !p) rc = vu_fail(VRS_M(e), VU_E_ARG, "invalid argument");
-    o.wait_ms = wait_ms; o.create = (flags & VRS_CREATE) != 0; o.read_only = (flags & VRS_READ_ONLY) != 0; o.no_companion = (flags & VRS_NO_COMPANION) != 0; o.durability = flags & VRS_NORMAL ? VDB_NORMAL : VDB_FULL;
+    o.wait_ms = wait_ms; o.create = (flags & VRS_CREATE) != 0; o.read_only = (flags & VRS_READ_ONLY) != 0; o.no_companion = (flags & VRS_NO_COMPANION) != 0; o.durability = flags & VRS_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VRS_PURGE_NOW) != 0;
     if (!rc) rc = vdb_open(p, &o, out, VRS_M(e));
     free(p);
     return vrs_end(rc, e);
