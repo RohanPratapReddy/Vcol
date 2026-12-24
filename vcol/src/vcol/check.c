@@ -118,6 +118,9 @@ int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *co
 /* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
 int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
+/* a database file (trailer version 5, SPEC 20): file root, pages, database roots, table heads, rules, segment lists, and every segment as v5c_verify does.
+ * The state in the file itself; commits that are only in path.wal are not looked at. The number of segments, or -1 */
+int64_t v5c_db_verify(const char *path, char *err, size_t errlen);
 
 /* Internals of the checking reader (src/vcol/check.c). Nothing here is shared with src/vcol/vcol.c.
  * A failed rule ends the call with longjmp; everything the call allocated is in an arena that is then freed. */
@@ -1579,6 +1582,129 @@ int v5c_verify(V5cFile *f, char *err, size_t errlen) {
     verify(&c, f);
     v5c_release(&f->tmp, 0);
     return 0;
+}
+
+/* ---------------------------------------------------------------- a database file: SPEC 20, read without db.c */
+
+typedef struct { int fd; uint64_t end; const char *path; char *err; size_t errlen; } V5cDb;
+typedef struct { uint64_t off, len, row, rows; uint32_t group, flags; } V5cSeg;
+static int v5c_db_no(V5cDb *d, const char *what, uint32_t k) { if (d->err && d->errlen) snprintf(d->err, d->errlen, "database file: %s (%u)", what, k); return -1; }
+static uint8_t *v5c_db_get(V5cDb *d, uint64_t off, uint64_t n, uint32_t crc, const char *what, uint32_t k) {
+    uint8_t *p = off % 8 || off > d->end || n > d->end - off || n > (1u << 31) ? NULL : (uint8_t *)malloc((size_t)n + 1);
+    if (!p) { v5c_db_no(d, what, k); return NULL; }
+    if (v5c_pread(d->fd, p, (size_t)n, off) != (int64_t)n || (v5c_crc32(0, p, n) != crc && !V5C_NOSUMS)) { free(p); v5c_db_no(d, what, k); return NULL; }
+    return p;
+}
+static int v5c_seg_row(const void *a, const void *b) { const V5cSeg *x = (const V5cSeg *)a, *y = (const V5cSeg *)b; return x->group != y->group ? (x->group > y->group) - (x->group < y->group) : (x->row > y->row) - (x->row < y->row); }
+static int v5c_seg_off(const void *a, const void *b) { uint64_t x = ((const V5cSeg *)a)->off, y = ((const V5cSeg *)b)->off; return (x > y) - (x < y); }
+/* one 96-byte entry of a table page */
+static int64_t v5c_db_table(V5cDb *d, const uint8_t *e) {
+    uint32_t no = (uint32_t)v5c_le(e + 16, 4), n = (uint32_t)v5c_le(e + 48, 4), groups = (uint32_t)v5c_le(e + 52, 4), hl = (uint32_t)v5c_le(e + 72, 4);
+    uint64_t rows = v5c_le(e + 32, 8), list = v5c_le(e + 40, 8), live = v5c_le(e + 80, 8), sum = 0;
+    if (hl < 8 + 48) return v5c_db_no(d, "bad head of a table", no);
+    uint8_t *h = v5c_db_get(d, v5c_le(e + 64, 8), hl, (uint32_t)v5c_le(e + 60, 4), "bad head of a table", no);
+    if (!h) return -1;
+    uint64_t j = v5c_le(h, 4), b = v5c_le(h + 4, 4);
+    const uint8_t *r = h + 8 + j;
+    int ok = 8 + j + b == hl && b >= 48 && j >= 2 && h[8] == '{' && !memcmp(r, "VDB5", 4) && r[4] == 1 && r[5] >= 1 && r[5] <= 2 && !memcmp(r + 8, e, 16) && 48 + v5c_le(r + 36, 4) == b;
+    free(h);
+    if (!ok) return v5c_db_no(d, "bad vcol.db block of a table", no);
+    if (v5c_le(e + 76, 4) || !n != !rows || !n != !list || (n && (!groups || groups > n))) return v5c_db_no(d, "bad entry of a table", no);
+    if (!n) return live ? v5c_db_no(d, "an empty table with live bytes", no) : 0;
+    uint8_t *l = v5c_db_get(d, list, 48ull * n, (uint32_t)v5c_le(e + 56, 4), "bad segment list of a table", no);
+    V5cSeg *s = l ? (V5cSeg *)malloc(sizeof *s * n) : NULL;
+    if (!s) { free(l); return l ? v5c_db_no(d, "out of memory", no) : -1; }
+    ok = 1;
+    for (uint32_t k = 0; k < n && ok; k++) {
+        const uint8_t *x = l + 48ull * k; uint8_t f[72];
+        s[k] = (V5cSeg){v5c_le(x, 8), v5c_le(x + 8, 8), v5c_le(x + 16, 8), v5c_le(x + 24, 8), (uint32_t)v5c_le(x + 32, 4), (uint32_t)v5c_le(x + 36, 4)};
+        sum += s[k].len;
+        ok = !v5c_le(x + 44, 4) && s[k].flags <= 2 && !(s[k].flags && (s[k].group || s[k].row)) && s[k].off % 8 == 0 && s[k].len >= 56 + 32 + 72 && s[k].off <= d->end && s[k].len <= d->end - s[k].off && s[k].rows && s[k].group < groups;
+        ok = ok && v5c_pread(d->fd, f, 72, s[k].off + s[k].len - 72) == 72 && (V5C_NOSUMS || v5c_crc32(0, f, 72) == v5c_le(x + 40, 4));
+    }
+    free(l);
+    if (ok && sum != live) ok = 0;
+    if (ok) { qsort(s, n, sizeof *s, v5c_seg_off); for (uint32_t k = 1; k < n; k++) if (s[k - 1].off + s[k - 1].len > s[k].off) ok = 0; }
+    if (ok) {                                                        /* the segments of every group cover all rows, once */
+        uint64_t at = 0; uint32_t g = 0; int any = 0;
+        qsort(s, n, sizeof *s, v5c_seg_row);
+        for (uint32_t k = 0; k < n && ok; k++) {
+            if (s[k].flags) continue;
+            if (s[k].group != g) { ok = at == rows && s[k].group == g + 1; g++; at = 0; }
+            ok = ok && s[k].row == at; at += s[k].rows; any = 1;
+        }
+        ok = ok && any && at == rows && g + 1 == groups;
+    }
+    for (uint32_t k = 0; k < n && ok; k++) {
+        V5cFile *f = v5c_open(d->path, s[k].off, s[k].len, 2 | V5C_KNOWS, d->err, d->errlen);
+        int bad = !f || v5c_verify(f, d->err, d->errlen);
+        uint64_t o[8] = {0};
+        if (f) v5c_info(f, o);
+        v5c_close(f);
+        if (bad) { free(s); return -1; }
+        if (!s[k].flags && o[0] != s[k].rows) ok = 0;
+    }
+    free(s);
+    return ok ? (int64_t)n : v5c_db_no(d, "the segments of a table do not fit", no);
+}
+/* one 64-byte entry of a database page */
+static int64_t v5c_db_one(V5cDb *d, const uint8_t *e) {
+    uint32_t no = (uint32_t)v5c_le(e + 16, 4), rl = (uint32_t)v5c_le(e + 40, 4), at = 0, last = 0;
+    if (rl < 64) return v5c_db_no(d, "bad root of a database", no);
+    uint8_t *r = v5c_db_get(d, v5c_le(e + 32, 8), rl, (uint32_t)v5c_le(e + 44, 4), "bad root of a database", no), *h = NULL;
+    if (!r) return -1;
+    uint64_t next = v5c_le(r + 24, 4), nt = v5c_le(r + 28, 4), pages = v5c_le(r + 48, 4);
+    int64_t n = 0;
+    if (memcmp(r, "VDBR", 4) || v5c_le(r + 4, 4) != 1 || memcmp(r + 8, e, 16) || v5c_le(r + 52, 4) || v5c_le(r + 56, 8) || rl != 64 + 16 * pages) n = v5c_db_no(d, "bad root of a database", no);
+    else if (!(h = v5c_db_get(d, v5c_le(r + 32, 8), v5c_le(r + 40, 4), (uint32_t)v5c_le(r + 44, 4), "bad head of a database", no))) n = -1;
+    free(h);
+    for (uint64_t p = 0; p < pages && n >= 0; p++) {
+        const uint8_t *x = r + 64 + 16 * p; uint32_t m = (uint32_t)v5c_le(x + 8, 4);
+        uint8_t *g = !m || m > 64 ? NULL : v5c_db_get(d, v5c_le(x, 8), 96ull * m, (uint32_t)v5c_le(x + 12, 4), "bad table page", no);
+        if (!g) { n = v5c_db_no(d, "bad table page", no); break; }
+        for (uint32_t k = 0; k < m && n >= 0; k++, at++) {
+            uint32_t t = (uint32_t)v5c_le(g + 96 * k + 16, 4);
+            int64_t c = t >= next || (at && t <= last) ? v5c_db_no(d, "bad number of a table", t) : v5c_db_table(d, g + 96 * k);
+            last = t;
+            n = c < 0 ? -1 : n + c;
+        }
+        free(g);
+    }
+    if (n >= 0 && at != nt) n = v5c_db_no(d, "the number of tables does not fit", no);
+    free(r);
+    return n;
+}
+int64_t v5c_db_verify(const char *path, char *err, size_t errlen) {
+    V5cDb d = {v5c_open_ro(path), 0, path, err, errlen};
+    uint8_t t[72], *r = NULL, *h = NULL;
+    int64_t n = -1;
+    if (err && errlen) err[0] = 0;
+    if (d.fd < 0 || v5c_fsize_reg(d.fd, &d.end)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); goto out; }
+    d.end = v5c_fec_end_fd(d.fd, d.end);
+    if (d.end < 72 || v5c_pread(d.fd, t, 72, d.end - 72) != 72 || memcmp(t, "VCLT", 4) || memcmp(t + 64, "TRLCVCLV", 8) || v5c_le(t + 4, 2) != 5) { v5c_db_no(&d, "there is no trailer of version 5", 0); goto out; }
+    uint64_t ndb = v5c_le(t + 40, 4), pages = v5c_le(t + 44, 4), at = 0; uint32_t last = 0;
+    if ((v5c_crc32(0, t, 60) != v5c_le(t + 60, 4) && !V5C_NOSUMS) || v5c_le(t + 6, 2) || v5c_le(t + 8, 8) != d.end || v5c_le(t + 48, 8) || !ndb || ndb > 64 * pages) { v5c_db_no(&d, "bad trailer", 0); goto out; }
+    if (!(r = v5c_db_get(&d, v5c_le(t + 32, 8), 64 + 16 * pages, (uint32_t)v5c_le(t + 56, 4), "bad file root", 0))) goto out;
+    if (memcmp(r, "VREG", 4) || v5c_le(r + 4, 4) != 1 || v5c_le(r + 28, 4) > 1) { v5c_db_no(&d, "bad file root", 0); goto out; }
+    if (!(h = v5c_db_get(&d, v5c_le(r + 32, 8), v5c_le(r + 40, 4), (uint32_t)v5c_le(r + 44, 4), "bad file head", 0))) goto out;
+    n = 0;
+    for (uint64_t p = 0; p < pages && n >= 0; p++) {
+        const uint8_t *x = r + 64 + 16 * p; uint32_t m = (uint32_t)v5c_le(x + 8, 4);
+        uint8_t *g = !m || m > 64 ? NULL : v5c_db_get(&d, v5c_le(x, 8), 64ull * m, (uint32_t)v5c_le(x + 12, 4), "bad database page", (uint32_t)p);
+        if (!g) { n = v5c_db_no(&d, "bad database page", (uint32_t)p); break; }
+        for (uint32_t k = 0; k < m && n >= 0; k++, at++) {
+            uint32_t no = (uint32_t)v5c_le(g + 64 * k + 16, 4);
+            int64_t c = v5c_le(g + 64 * k + 20, 4) || no >= v5c_le(r + 24, 4) || (at && no <= last) ? v5c_db_no(&d, "bad entry of a database", no) : v5c_db_one(&d, g + 64 * k);
+            last = no;
+            n = c < 0 ? -1 : n + c;
+        }
+        free(g);
+    }
+    if (n >= 0 && at != ndb) n = v5c_db_no(&d, "the number of databases does not fit", 0);
+out:
+    if (d.fd >= 0) v5c_close_fd(d.fd);
+    free(r); free(h);
+    return n;
 }
 #undef NONE
 #undef MB

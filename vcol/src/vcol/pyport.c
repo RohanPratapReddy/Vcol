@@ -4356,16 +4356,20 @@ static PyObject *py_update_rows(PyObject *Py_UNUSED(self), PyObject *args, PyObj
     return out;
 }
 /* apply(path, ops, options): ops are ("append", columns), ("update", rows, columns), ("delete", rows) and ("upsert", key, columns) */
-static PyObject *py_apply(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
-    static char *words[] = {"path", "ops", "options", NULL};
-    const char *path; PyObject *oo, *opts = Py_None, *out = NULL; PyWriteOpts wo;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|O", words, &path, &oo, &opts) || parse_write_opts(opts, &wo)) return NULL;
-    PyObject *seq = PySequence_Fast(oo, "ops must be a sequence of tuples");
-    Py_ssize_t n = seq ? PySequence_Fast_GET_SIZE(seq) : 0, k = 0;
-    W5Op *op = (W5Op *)calloc((size_t)n + 1, sizeof *op); W5Keep *keep = (W5Keep *)calloc((size_t)n + 1, sizeof *keep);
-    if (seq && (!op || !keep)) PyErr_NoMemory();
-    for (; seq && op && keep && k < n; k++) {
-        PyObject *t = PySequence_Fast_GET_ITEM(seq, k); W5Op *o = &op[k];
+/* [('append', columns), ('update', rows, columns), ('delete', rows), ('upsert', key, columns)] -> W5Op. ops_free also after a failure */
+typedef struct { W5Op *op; W5Keep *keep; Py_ssize_t n; PyObject *seq; } PyOps;
+static void ops_free(PyOps *p) {
+    for (Py_ssize_t q = 0; q < p->n && p->op && p->keep; q++) { free((void *)(uintptr_t)p->op[q].rows); w5b_keep_free(&p->keep[q]); }
+    free(p->op); free(p->keep); Py_XDECREF(p->seq);
+}
+static int ops_from_py(PyObject *oo, PyOps *p) {
+    memset(p, 0, sizeof *p);
+    if (!(p->seq = PySequence_Fast(oo, "ops must be a sequence of tuples"))) return -1;
+    Py_ssize_t n = p->n = PySequence_Fast_GET_SIZE(p->seq), k = 0;
+    p->op = (W5Op *)calloc((size_t)n + 1, sizeof *p->op); p->keep = (W5Keep *)calloc((size_t)n + 1, sizeof *p->keep);
+    if (!p->op || !p->keep) { PyErr_NoMemory(); return -1; }
+    for (; k < n; k++) {
+        PyObject *t = PySequence_Fast_GET_ITEM(p->seq, k); W5Op *o = &p->op[k];
         Py_ssize_t len = PyTuple_Check(t) ? PyTuple_GET_SIZE(t) : 0;
         const char *what = len ? PyUnicode_AsUTF8(PyTuple_GET_ITEM(t, 0)) : NULL;
         PyErr_Clear();
@@ -4374,18 +4378,23 @@ static PyObject *py_apply(PyObject *Py_UNUSED(self), PyObject *args, PyObject *k
         if (o->op == W5OP_UPDATE || o->op == W5OP_DELETE) { if (!(o->rows = u64_from_py(PyTuple_GET_ITEM(t, 1), &o->nrows))) break; }
         if (o->op == W5OP_UPSERT && !(o->key = PyUnicode_AsUTF8(PyTuple_GET_ITEM(t, 1)))) break;
         W5In *in = NULL;
-        if (o->op != W5OP_DELETE && py_to_w5in_list(PyTuple_GET_ITEM(t, len - 1), &in, &o->ncols, &keep[k])) break;
+        if (o->op != W5OP_DELETE && py_to_w5in_list(PyTuple_GET_ITEM(t, len - 1), &in, &o->ncols, &p->keep[k])) break;
         o->in = in;
     }
-    if (!PyErr_Occurred()) {
+    return PyErr_Occurred() ? -1 : 0;
+}
+static PyObject *py_apply(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *words[] = {"path", "ops", "options", NULL};
+    const char *path; PyObject *oo, *opts = Py_None, *out = NULL; PyWriteOpts wo; PyOps p;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|O", words, &path, &oo, &opts) || parse_write_opts(opts, &wo)) return NULL;
+    if (!ops_from_py(oo, &p)) {
         char err[512] = ""; int rc;
         Py_BEGIN_ALLOW_THREADS
-        rc = w5_apply(path, op, (uint32_t)n, &wo.w, err, sizeof err);
+        rc = w5_apply(path, p.op, (uint32_t)p.n, &wo.w, err, sizeof err);
         Py_END_ALLOW_THREADS
         if (rc) set_vcol_err(err); else out = made_version(wo.made);
     }
-    for (Py_ssize_t q = 0; q < n && op && keep; q++) { free((void *)(uintptr_t)op[q].rows); w5b_keep_free(&keep[q]); }
-    free(op); free(keep); Py_XDECREF(seq); free_write_opts(&wo);
+    ops_free(&p); free_write_opts(&wo);
     return out;
 }
 static PyObject *py_drop_columns(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
@@ -4889,9 +4898,308 @@ static PyTypeObject PyWriterType = {
     .tp_doc = "Rows in batches of any size into a table.", .tp_methods = writer_methods, .tp_init = (initproc)writer_init, .tp_new = PyType_GenericNew,
 };
 
+/* ---------------------------------------------------------------- _vcol.Db: a database file (db/db.h). JSON goes in and comes out as Python values */
+
+typedef struct { PyObject_HEAD Vdb *d; int busy; } PyDb;
+static PyObject *db_err(int64_t rc, const char *msg) {                       /* VcolError with .code: VU_E_BUSY and VU_E_CONFLICT mean try again */
+    PyObject *type = VcolError ? VcolError : PyExc_RuntimeError, *e = PyObject_CallFunction(type, "s", msg && *msg ? msg : "vcol error"), *c = PyLong_FromLongLong((long long)rc);
+    if (e && c) { PyObject_SetAttrString(e, "code", c); PyErr_SetObject(type, e); }
+    Py_XDECREF(e); Py_XDECREF(c);
+    return NULL;
+}
+static PyObject *db_json(const char *f, PyObject *arg) { PyObject *m = PyImport_ImportModule("json"), *r = m ? PyObject_CallMethod(m, f, "O", arg) : NULL; Py_XDECREF(m); return r; }
+static PyObject *db_done(int64_t rc, WJBuf *o, const char *err) {             /* frees o */
+    PyObject *t = rc < 0 ? db_err(rc, err) : PyUnicode_DecodeUTF8(o->n ? (const char *)o->p : "null", o->n ? (Py_ssize_t)o->n : 4, "strict"), *r = t ? db_json("loads", t) : NULL;
+    Py_XDECREF(t); free(o->p);
+    return r;
+}
+/* None -> NULL; a str as it is; anything else as its JSON. *own is to be given back */
+static int db_text(PyObject *v, const char **out, PyObject **own) {
+    *own = NULL; *out = NULL;
+    if (!v || v == Py_None) return 0;
+    if (!(*own = PyUnicode_Check(v) ? Py_NewRef(v) : db_json("dumps", v))) return -1;
+    if (!(*out = PyUnicode_AsUTF8(*own))) { Py_CLEAR(*own); return -1; }
+    return 0;
+}
+static PyObject *db_rc(int rc, const char *err) { if (rc) return db_err(rc, err); Py_RETURN_NONE; }
+#define DB(o) do { BUSY(o); if (!(o)->d) { PyErr_SetString(PyExc_ValueError, "the database file is closed"); return NULL; } } while (0)
+
+static void db_dealloc(PyDb *self) { char e[200]; if (self->d) vdb_close(self->d, e, sizeof e); Py_TYPE(self)->tp_free((PyObject *)self); }
+static int db_init(PyDb *self, PyObject *args, PyObject *kw) {
+    static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", NULL};
+    const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, rc; unsigned int wait = 0; char err[512] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zppIpp", words, &path, &use, &create, &ro, &wait, &normal, &nc)) return -1;
+    if (self->busy || self->d) { PyErr_SetString(PyExc_RuntimeError, "this handle is in use"); return -1; }
+    VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc};
+    RUN(self, rc = vdb_open(path, &o, &self->d, err, sizeof err); if (!rc && use) rc = vdb_use(self->d, use, err, sizeof err));
+    if (rc) { char e[200]; if (self->d) vdb_close(self->d, e, sizeof e); self->d = NULL; db_err(rc, err); return -1; }
+    return 0;
+}
+static PyObject *db_close(PyDb *self, PyObject *Py_UNUSED(ignored)) {
+    char err[512] = ""; int rc = 0; Vdb *d = self->d;
+    BUSY(self);
+    self->d = NULL;
+    if (d) RUN(self, rc = vdb_close(d, err, sizeof err));
+    return db_rc(rc, err);
+}
+static PyObject *db_exit(PyDb *self, PyObject *Py_UNUSED(args)) { return db_close(self, NULL); }      /* a transaction that is open is rolled back */
+
+/* calls with up to two texts, and calls that give JSON */
+#define DB_TEXT1(fn, call) static PyObject *fn(PyDb *self, PyObject *args) { const char *a = NULL; char err[512] = ""; int rc; if (!PyArg_ParseTuple(args, "s", &a)) return NULL; DB(self); RUN(self, rc = call(self->d, a, err, sizeof err)); return db_rc(rc, err); }
+#define DB_TEXT2(fn, call) static PyObject *fn(PyDb *self, PyObject *args) { const char *a, *b; char err[512] = ""; int rc; if (!PyArg_ParseTuple(args, "ss", &a, &b)) return NULL; DB(self); RUN(self, rc = call(self->d, a, b, err, sizeof err)); return db_rc(rc, err); }
+#define DB_NONE(fn, call) static PyObject *fn(PyDb *self, PyObject *Py_UNUSED(ignored)) { char err[512] = ""; int rc; DB(self); RUN(self, rc = call(self->d, err, sizeof err)); return db_rc(rc, err); }
+#define DB_JSON(fn, call) static PyObject *fn(PyDb *self, PyObject *Py_UNUSED(ignored)) { char err[512] = ""; int rc; WJBuf o = {0}; DB(self); RUN(self, rc = call(self->d, &o, err, sizeof err)); return db_done(rc, &o, err); }
+DB_TEXT1(db_use, vdb_use) DB_TEXT1(db_drop, vdb_drop) DB_TEXT1(db_db_drop, vdb_db_drop) DB_TEXT1(db_savepoint, vdb_savepoint) DB_TEXT1(db_release, vdb_release)
+DB_TEXT2(db_rename, vdb_rename) DB_TEXT2(db_db_rename, vdb_db_rename) DB_TEXT2(db_to_plain, vdb_to_plain)
+DB_NONE(db_commit, vdb_commit) DB_NONE(db_checkpoint, vdb_checkpoint)
+DB_JSON(db_tables, vdb_tables) DB_JSON(db_databases, vdb_db_list) DB_JSON(db_state, vdb_state)
+
+static PyObject *db_db_create(PyDb *self, PyObject *args) {
+    const char *name, *set; PyObject *so = Py_None, *own; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "s|O", &name, &so)) return NULL;
+    DB(self);
+    if (db_text(so, &set, &own)) return NULL;
+    RUN(self, rc = vdb_db_create(self->d, name, set, err, sizeof err));
+    Py_XDECREF(own);
+    return db_rc(rc, err);
+}
+static PyObject *db_attach(PyDb *self, PyObject *args) {
+    const char *path, *name, *as = NULL; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "ss|z", &path, &name, &as)) return NULL;
+    DB(self);
+    RUN(self, rc = vdb_db_attach(self->d, path, name, as, err, sizeof err));
+    return db_rc(rc, err);
+}
+static PyObject *db_detach(PyDb *self, PyObject *args) {
+    const char *name, *path; int keep = 0, rc; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "ss|p", &name, &path, &keep)) return NULL;
+    DB(self);
+    RUN(self, rc = vdb_db_detach(self->d, name, path, keep, err, sizeof err));
+    return db_rc(rc, err);
+}
+static int db_form(const char *form, const char *outer, const char *inner, VdbBlock *b) {
+    b->form = !strcmp(form, "sql") ? VDB_SQL : !strcmp(form, "nosql") ? VDB_NOSQL : -1;
+    b->outer = !outer ? 0 : !strcmp(outer, "table") ? VDB_TABLE : !strcmp(outer, "stream") ? VDB_STREAM : -1;
+    b->inner = !strcmp(inner, "both") ? VDB_BOTH : !strcmp(inner, "structured") ? VDB_STRUCTURED : !strcmp(inner, "unstructured") ? VDB_UNSTRUCTURED : -1;
+    if (b->form >= 0 && b->outer >= 0 && b->inner >= 0) return 0;
+    PyErr_SetString(PyExc_ValueError, "form is sql or nosql, outer is table or stream, inner is structured, unstructured or both");
+    return -1;
+}
+static PyObject *db_create(PyDb *self, PyObject *args, PyObject *kw) {
+    static char *words[] = {"name", "columns", "rules", "storage", "form", "outer", "inner", "flags", NULL};
+    const char *name, *form = "sql", *outer = NULL, *inner = "both", *body, *store; PyObject *cols = Py_None, *ro = Py_None, *so = Py_None, *o1 = NULL, *o2 = NULL, *out = NULL; unsigned int flags = 0;
+    W5Keep keep = {0}; W5In *in = NULL; VdbTable t = {0}; char err[512] = ""; int rc;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|OOOszsI", words, &name, &cols, &ro, &so, &form, &outer, &inner, &flags) || db_form(form, outer, inner, &t.block)) return NULL;
+    DB(self);
+    if (db_text(ro, &body, &o1) || db_text(so, &store, &o2) || (cols != Py_None && py_to_w5in_list(cols, &in, &t.ncols, &keep))) goto done;
+    t.name = name; t.cols = in; t.storage = store; t.block.flags = flags;
+    t.block.body = (char *)(uintptr_t)body; t.block.len = body ? strlen(body) : 0;
+    RUN(self, rc = vdb_create(self->d, &t, err, sizeof err));
+    out = db_rc(rc, err);
+done:
+    Py_XDECREF(o1); Py_XDECREF(o2); w5b_keep_free(&keep);
+    return out;
+}
+static PyObject *db_alter(PyDb *self, PyObject *args, PyObject *kw) {        /* what is not given stays */
+    static char *words[] = {"table", "rules", "if_version", "form", "outer", "inner", "flags", NULL};
+    const char *table, *form = NULL, *outer = NULL, *inner = NULL, *body; PyObject *ro, *own, *fo = Py_None; unsigned long long iv = 0; VdbBlock was, b = {0}, w = {0}; char err[512] = ""; int rc;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|KzzzO", words, &table, &ro, &iv, &form, &outer, &inner, &fo) || db_form(form ? form : "sql", outer, inner ? inner : "both", &w)) return NULL;
+    unsigned long flags = fo == Py_None ? 0 : PyLong_AsUnsignedLong(fo);
+    if (PyErr_Occurred()) return NULL;
+    DB(self);
+    if (db_text(ro, &body, &own)) return NULL;
+    RUN(self, rc = vdb_block(self->d, table, &was, err, sizeof err));
+    if (!rc) {
+        b.form = form ? w.form : was.form; b.outer = outer ? w.outer : form ? 0 : was.outer; b.inner = inner ? w.inner : was.inner; b.flags = fo == Py_None ? was.flags : (uint32_t)flags;
+        b.body = (char *)(uintptr_t)body; b.len = body ? strlen(body) : 0;
+        if (!iv) iv = was.version;                                           /* nobody else in between */
+        vdb_block_free(&was);
+        RUN(self, rc = vdb_alter(self->d, table, &b, iv, err, sizeof err));
+    }
+    Py_XDECREF(own);
+    return db_rc(rc, err);
+}
+static PyObject *db_storage(PyDb *self, PyObject *args) {
+    const char *table, *s; PyObject *so, *own; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "sO", &table, &so)) return NULL;
+    DB(self);
+    if (db_text(so, &s, &own)) return NULL;
+    RUN(self, rc = vdb_storage(self->d, table, s, err, sizeof err));
+    Py_XDECREF(own);
+    return db_rc(rc, err);
+}
+static PyObject *db_rows(PyDb *self, PyObject *args) {
+    const char *table; char err[512] = ""; int64_t n;
+    if (!PyArg_ParseTuple(args, "s", &table)) return NULL;
+    DB(self);
+    RUN(self, n = vdb_rows(self->d, table, err, sizeof err));
+    return n < 0 ? db_err(n, err) : PyLong_FromLongLong((long long)n);
+}
+static PyObject *db_table(PyDb *self, PyObject *args) {                       /* a _vcol.Table, as open gives one */
+    const char *table; char err[512] = ""; W5Many *s;
+    if (!PyArg_ParseTuple(args, "s", &table)) return NULL;
+    DB(self);
+    RUN(self, s = vdb_table(self->d, table, err, sizeof err));
+    if (!s) return db_err(-1, err);
+    PyVcolTable *t = (PyVcolTable *)PyVcolTableType.tp_alloc(&PyVcolTableType, 0);
+    if (!t) { w5set_close(s); return NULL; }
+    t->set = s;
+    return (PyObject *)t;
+}
+static PyObject *db_parts(PyDb *self, PyObject *args) {
+    const char *table; char err[512] = ""; int rc; WJBuf o = {0};
+    if (!PyArg_ParseTuple(args, "s", &table)) return NULL;
+    DB(self);
+    RUN(self, rc = vdb_parts(self->d, table, &o, err, sizeof err));
+    return db_done(rc, &o, err);
+}
+static PyObject *db_verify(PyDb *self, PyObject *args) {                      /* the rows that break a rule */
+    const char *table = NULL; char err[512] = ""; int64_t n; WJBuf o = {0};
+    if (!PyArg_ParseTuple(args, "|z", &table)) return NULL;
+    DB(self);
+    RUN(self, n = vdb_verify(self->d, table, &o, err, sizeof err));
+    return db_done(n, &o, err);
+}
+static PyObject *db_change(PyDb *self, PyObject *args) {
+    const char *table; PyObject *oo; PyOps p; char err[512] = ""; int rc = 0, bad;
+    if (!PyArg_ParseTuple(args, "sO", &table, &oo)) return NULL;
+    DB(self);
+    if (!(bad = ops_from_py(oo, &p))) RUN(self, rc = vdb_change(self->d, table, p.op, (uint32_t)p.n, err, sizeof err));
+    ops_free(&p);
+    return bad ? NULL : db_rc(rc, err);
+}
+static PyObject *db_begin(PyDb *self, PyObject *args) { int now = 0, rc; char err[512] = ""; if (!PyArg_ParseTuple(args, "|p", &now)) return NULL; DB(self); RUN(self, rc = vdb_begin(self->d, now, err, sizeof err)); return db_rc(rc, err); }
+static PyObject *db_rollback(PyDb *self, PyObject *args) { const char *to = NULL; int rc; char err[512] = ""; if (!PyArg_ParseTuple(args, "|z", &to)) return NULL; DB(self); RUN(self, rc = vdb_rollback(self->d, to, err, sizeof err)); return db_rc(rc, err); }
+static PyObject *db_wal(PyDb *self, PyObject *args) { int on, rc; char err[512] = ""; if (!PyArg_ParseTuple(args, "p", &on)) return NULL; DB(self); RUN(self, rc = vdb_wal(self->d, on, err, sizeof err)); return db_rc(rc, err); }
+static PyObject *db_vacuum(PyDb *self, PyObject *args) { const char *into = NULL; int rc; char err[512] = ""; if (!PyArg_ParseTuple(args, "|z", &into)) return NULL; DB(self); RUN(self, rc = vdb_vacuum(self->d, into, err, sizeof err)); return db_rc(rc, err); }
+static PyObject *db_fold(PyDb *self, PyObject *args) {
+    const char *table; PyObject *opts = Py_None; PyWriteOpts wo; int rc; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "s|O", &table, &opts)) return NULL;
+    DB(self);
+    if (parse_write_opts(opts, &wo)) return NULL;
+    RUN(self, rc = vdb_fold(self->d, table, &wo.w, err, sizeof err));
+    free_write_opts(&wo);
+    return db_rc(rc, err);
+}
+static PyObject *db_next_id(PyDb *self, PyObject *args) {
+    const char *table, *col; unsigned long long n = 1; int64_t first = 0; int rc; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "ss|K", &table, &col, &n)) return NULL;
+    DB(self);
+    RUN(self, rc = vdb_next_id(self->d, table, col, n, &first, err, sizeof err));
+    return rc ? db_err(rc, err) : PyLong_FromLongLong((long long)first);
+}
+static PyObject *db_data_version(PyDb *self, PyObject *Py_UNUSED(ignored)) { uint64_t v; DB(self); RUN(self, v = vdb_data_version(self->d)); return PyLong_FromUnsignedLongLong(v); }
+static PyObject *db_note(PyDb *self, PyObject *args) {                        /* note(table) -> (value or None, stale) */
+    const char *table = NULL; int rc, stale = 0; char err[512] = ""; WJBuf o = {0};
+    if (!PyArg_ParseTuple(args, "|z", &table)) return NULL;
+    DB(self);
+    RUN(self, rc = vdb_note_get(self->d, table, &o, &stale, err, sizeof err));
+    PyObject *v = db_done(rc, &o, err);
+    return v ? Py_BuildValue("(NO)", v, stale ? Py_True : Py_False) : NULL;
+}
+static PyObject *db_set_note(PyDb *self, PyObject *args) {                    /* None takes it out */
+    const char *table, *s; PyObject *vo, *own; int rc; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "zO", &table, &vo)) return NULL;
+    DB(self);
+    if (db_text(vo, &s, &own)) return NULL;
+    RUN(self, rc = vdb_note_set(self->d, table, s, err, sizeof err));
+    Py_XDECREF(own);
+    return db_rc(rc, err);
+}
+static PyMethodDef db_methods[] = {
+    {"use", (PyCFunction)db_use, METH_VARARGS, "use(database): where the names of tables are looked up."},
+    {"databases", (PyCFunction)db_databases, METH_NOARGS, "All databases of the file."},
+    {"create_database", (PyCFunction)db_db_create, METH_VARARGS, "create_database(name, settings=None)"},
+    {"rename_database", (PyCFunction)db_db_rename, METH_VARARGS, "rename_database(name, to)"},
+    {"drop_database", (PyCFunction)db_db_drop, METH_VARARGS, "drop_database(name)"},
+    {"attach", (PyCFunction)db_attach, METH_VARARGS, "attach(path, name, as_=None): copy a database of another file in."},
+    {"detach", (PyCFunction)db_detach, METH_VARARGS, "detach(name, path, keep=False): into a file of its own."},
+    {"create", (PyCFunction)db_create, METH_VARARGS | METH_KEYWORDS, "create(name, columns=None, rules=None, storage=None, form='sql', outer=None, inner='both', flags=0)"},
+    {"alter", (PyCFunction)db_alter, METH_VARARGS | METH_KEYWORDS, "alter(table, rules, if_version=0, ...): new rules, tested on all rows."},
+    {"storage", (PyCFunction)db_storage, METH_VARARGS, "storage(table, storage): how it is laid out from the next fold on."},
+    {"rename", (PyCFunction)db_rename, METH_VARARGS, "rename(table, to)"}, {"drop", (PyCFunction)db_drop, METH_VARARGS, "drop(table)"},
+    {"tables", (PyCFunction)db_tables, METH_NOARGS, "The tables with their columns, rules and storage."},
+    {"rows", (PyCFunction)db_rows, METH_VARARGS, "rows(table) -> number of rows."},
+    {"table", (PyCFunction)db_table, METH_VARARGS, "table(name) -> Table, for reading."},
+    {"parts", (PyCFunction)db_parts, METH_VARARGS, "parts(table): the partitions and their bounds."},
+    {"to_plain", (PyCFunction)db_to_plain, METH_VARARGS, "to_plain(table, path): as a plain .vcol file."},
+    {"verify", (PyCFunction)db_verify, METH_VARARGS, "verify(table=None): the rows that break a rule."},
+    {"change", (PyCFunction)db_change, METH_VARARGS, "change(table, ops): all of them or none; ops as for apply."},
+    {"begin", (PyCFunction)db_begin, METH_VARARGS, "begin(immediate=False): a transaction."},
+    {"savepoint", (PyCFunction)db_savepoint, METH_VARARGS, "savepoint(name)"}, {"release", (PyCFunction)db_release, METH_VARARGS, "release(name)"},
+    {"rollback", (PyCFunction)db_rollback, METH_VARARGS, "rollback(to=None)"}, {"commit", (PyCFunction)db_commit, METH_NOARGS, "Commit the transaction."},
+    {"next_id", (PyCFunction)db_next_id, METH_VARARGS, "next_id(table, column, count=1) -> the first of the numbers."},
+    {"data_version", (PyCFunction)db_data_version, METH_NOARGS, "Another number after every commit."},
+    {"wal", (PyCFunction)db_wal, METH_VARARGS, "wal(on): small commits go to a log first."}, {"checkpoint", (PyCFunction)db_checkpoint, METH_NOARGS, "The log goes into the file."},
+    {"fold", (PyCFunction)db_fold, METH_VARARGS, "fold(table, options=None): one table in one piece."},
+    {"vacuum", (PyCFunction)db_vacuum, METH_VARARGS, "vacuum(into=None): the file without dead bytes."}, {"state", (PyCFunction)db_state, METH_NOARGS, "Sizes and counts."},
+    {"note", (PyCFunction)db_note, METH_VARARGS, "note(table=None) -> (value, stale), from the companion file."}, {"set_note", (PyCFunction)db_set_note, METH_VARARGS, "set_note(table, value)"},
+    {"close", (PyCFunction)db_close, METH_NOARGS, "Close; an open transaction is rolled back."},
+    {"__enter__", (PyCFunction)self_enter, METH_NOARGS, ""}, {"__exit__", (PyCFunction)db_exit, METH_VARARGS, ""}, {NULL}
+};
+static PyTypeObject PyDbType = {
+    PyVarObject_HEAD_INIT(NULL, 0) .tp_name = "_vcol.Db", .tp_basicsize = sizeof(PyDb), .tp_dealloc = (destructor)db_dealloc, .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_doc = "A file with many databases and tables.", .tp_methods = db_methods, .tp_init = (initproc)db_init, .tp_new = PyType_GenericNew,
+};
+#undef DB
+#undef DB_TEXT1
+#undef DB_TEXT2
+#undef DB_NONE
+#undef DB_JSON
+
+static PyObject *py_db_init(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path, *name = NULL; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "s|z", &path, &name)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vdb_init(path, name, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    return db_rc(rc, err);
+}
+static PyObject *py_db_is(PyObject *Py_UNUSED(self), PyObject *args) { const char *path; if (!PyArg_ParseTuple(args, "s", &path)) return NULL; return PyBool_FromLong(vdb_is(path)); }
+static PyObject *py_db_backup(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path, *dst; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "ss", &path, &dst)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vdb_backup(path, dst, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    return db_rc(rc, err);
+}
+static PyObject *db_convert(PyObject *args, PyObject *kw, int out) {
+    static char *words[] = {"src", "dst", "kind", "database", "tables", "strict", "batch_rows", "options", NULL};
+    static const char *const kinds[] = {"auto", "postgres", "mysql", "sqlite", "mongodb", "redis"};
+    const char *src, *dst, *kind = "auto"; PyObject *to = Py_None, *opts = Py_None, *seq = NULL, *r = NULL; int strict = 0, rc = -1; unsigned long long batch = 0;
+    VdbConvert o = {.kind = -1}; PyWriteOpts wo; WJBuf rep = {0}; char err[512] = ""; const char **names = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|szOpKO", words, &src, &dst, &kind, &o.database, &to, &strict, &batch, &opts)) return NULL;
+    for (int k = 0; k < 6; k++) if (!strcmp(kind, kinds[k])) o.kind = k;
+    if (o.kind < 0) { PyErr_SetString(PyExc_ValueError, "kind is auto, postgres, mysql, sqlite, mongodb or redis"); return NULL; }
+    if (parse_write_opts(opts, &wo)) return NULL;
+    if (to != Py_None) {
+        if (!(seq = PySequence_Fast(to, "tables must be a list of names"))) goto done;
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+        if (!(names = (const char **)calloc((size_t)n + 1, sizeof *names))) { PyErr_NoMemory(); goto done; }
+        for (Py_ssize_t k = 0; k < n; k++) if (!(names[k] = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(seq, k)))) goto done;
+        o.tables = names; o.ntables = (uint32_t)n;
+    }
+    o.strict = strict; o.batch_rows = batch; o.w = opts == Py_None ? NULL : &wo.w;
+    Py_BEGIN_ALLOW_THREADS
+    rc = out ? vdb_export(src, dst, &o, &rep, err, sizeof err) : vdb_import(src, dst, &o, &rep, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    r = db_done(rc, &rep, err);
+done:
+    Py_XDECREF(seq); free(names); free_write_opts(&wo);
+    return r;
+}
+static PyObject *py_db_import(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) { return db_convert(args, kw, 0); }
+static PyObject *py_db_export(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) { return db_convert(args, kw, 1); }
+
 /* ---------------------------------------------------------------- module definition */
 
 static PyMethodDef module_methods[] = {
+    {"db_init", (PyCFunction)py_db_init, METH_VARARGS, "db_init(path, database='main'): a new database file, or a plain .vcol file made into one."},
+    {"db_is", (PyCFunction)py_db_is, METH_VARARGS, "Whether this is a database file."},
+    {"db_backup", (PyCFunction)py_db_backup, METH_VARARGS, "db_backup(path, dst): one state of the whole file, while others go on."},
+    {"db_import", (PyCFunction)py_db_import, METH_VARARGS | METH_KEYWORDS, "db_import(dump, dst, kind='auto', ...) -> report. Dumps of PostgreSQL, MySQL, SQLite, MongoDB, Redis."},
+    {"db_export", (PyCFunction)py_db_export, METH_VARARGS | METH_KEYWORDS, "db_export(src, dump, kind, ...) -> report."},
     {"arrow_stream", (PyCFunction)py_arrow_stream, METH_VARARGS | METH_KEYWORDS, "Batches of rows as an Arrow stream capsule."},
     {"open", (PyCFunction)py_open, METH_VARARGS | METH_KEYWORDS, "Open a .vcol file or container."},
     {"write", (PyCFunction)py_write, METH_VARARGS | METH_KEYWORDS, "Write columns dict to a .vcol file."},
@@ -4984,7 +5292,7 @@ static struct PyModuleDef vcol_module = {
 };
 
 PyMODINIT_FUNC PyInit__vcol(void) {
-    if (PyType_Ready(&PyVcolTableType) < 0 || PyType_Ready(&PyScanType) < 0 || PyType_Ready(&PyBlobType) < 0 || PyType_Ready(&PyWriterType) < 0) return NULL;
+    if (PyType_Ready(&PyVcolTableType) < 0 || PyType_Ready(&PyScanType) < 0 || PyType_Ready(&PyBlobType) < 0 || PyType_Ready(&PyWriterType) < 0 || PyType_Ready(&PyDbType) < 0) return NULL;
     PyObject *m = PyModule_Create(&vcol_module);
     if (!m) return NULL;
 
@@ -5006,6 +5314,7 @@ PyMODINIT_FUNC PyInit__vcol(void) {
     PyModule_AddObject(m, "Scan", Py_NewRef((PyObject *)&PyScanType));
     PyModule_AddObject(m, "Blob", Py_NewRef((PyObject *)&PyBlobType));
     PyModule_AddObject(m, "Writer", Py_NewRef((PyObject *)&PyWriterType));
+    PyModule_AddObject(m, "Db", Py_NewRef((PyObject *)&PyDbType));
 
     /* Header magic / version constants */
     PyModule_AddObject(m, "VCOL_HDR_MAGIC", PyBytes_FromStringAndSize(VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN));

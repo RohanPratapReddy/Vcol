@@ -124,8 +124,11 @@ install(TARGETS ${VCOL_EXPORT_TARGETS}
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-# vcol.h includes "utils/utils.h"
+# vcol.h includes "utils/utils.h" and "db/db.h", which includes the other two
 install(FILES vcol/src/vcol/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/utils)
+install(FILES vcol/src/vcol/db/db.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db)
+install(FILES vcol/src/vcol/db/sql/sql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/sql)
+install(FILES vcol/src/vcol/db/nosql/nosql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/nosql)
 
 install(EXPORT vcolTargets
     FILE vcolTargets.cmake

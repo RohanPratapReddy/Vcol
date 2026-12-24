@@ -377,8 +377,11 @@ jobs:
             exit 0
           fi
           sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
-          mkdir -p crates/vcol-sys/csrc/utils
+          mkdir -p crates/vcol-sys/csrc/utils crates/vcol-sys/csrc/db/sql crates/vcol-sys/csrc/db/nosql
           cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
           cp vcol/src/vcol/utils/utils.c vcol/src/vcol/utils/utils.h crates/vcol-sys/csrc/utils/
+          cp vcol/src/vcol/db/db.c vcol/src/vcol/db/db.h vcol/src/vcol/db/exec.c vcol/src/vcol/db/exec.h crates/vcol-sys/csrc/db/
+          cp vcol/src/vcol/db/sql/sql.c vcol/src/vcol/db/sql/sql.h vcol/src/vcol/db/sql/query.c crates/vcol-sys/csrc/db/sql/
+          cp vcol/src/vcol/db/nosql/nosql.c vcol/src/vcol/db/nosql/nosql.h vcol/src/vcol/db/nosql/mongo.c crates/vcol-sys/csrc/db/nosql/
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty

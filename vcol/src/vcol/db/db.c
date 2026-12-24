@@ -1,0 +1,4770 @@
+/* db.c: see db.h and SPEC section 20. vcol.c includes this file at its end; compiled by itself it is empty.
+ *
+ *   1 registry    trailer -> file root -> databases -> tables -> segments, read and written      4 rules       the vcol.db block, tests, keys, foreign keys
+ *   2 change      one commit under way: what is staged, the WAL, publishing, dead bytes          5 functions   what db.h declares
+ *   3 addresses   what vcol.c calls for a table instead of a file */
+#ifndef VCOL_UTILS_INSIDE
+typedef int vdb_part_of_vcol_c;
+#else
+#include "db.h"
+#include <ctype.h>
+#define ENTRY 48                                                     /* bytes of a segment entry, and of the footer of an image, as in vcol.c */
+#define FOOT 72
+
+/* ================================================================ 1. the registry */
+
+#define VR_PAGE 64u                                                  /* entries of a page */
+#define VR_DBE 64u                                                   /* bytes of an entry of a database page */
+#define VR_TABE 96u                                                  /* .. of a table page */
+#define VR_NONE 0xFFFFFFFFu
+#define VR_JSON_MAX (1u << 20)
+#define VWL_HEAD 64u
+#define VWL_REC 32u
+#define VWL_SEG 32u                                                  /* before the image of a segment record */
+#define VWL_TAB 40u                                                  /* per changed table in a commit record */
+#define VWL_MAX_BYTES (16ull << 20)
+#define VWL_MAX_TXN 1000u
+#define VWL_SMALL (1ull << 20)                                       /* larger changes go straight to the file */
+
+typedef struct { uint64_t off; uint32_t n, crc; int dirty; } VrPage;
+typedef struct { uint64_t off, len; } VrSpan;
+struct VRules;
+typedef struct {
+    uint8_t id[16]; uint32_t no, parent; uint64_t gen, rows, list_off; uint32_t nseg, ngroups, list_crc, head_crc; uint64_t head_off; uint32_t head_len, flags; uint64_t live, hash;
+    W5Seg *seg; uint8_t *head; char *name; uint32_t page; int segs_in, dirty, bumped, head_new, staged;      /* staged: segments of this change, for the WAL */
+    struct VRules *rules;
+} VrTab;
+typedef struct {
+    uint8_t id[16]; uint32_t no, flags; uint64_t gen, root_off; uint32_t root_len, root_crc; uint64_t live, hash;
+    uint32_t next_table, head_len, head_crc; uint64_t head_off; uint8_t *head; char *name;
+    VrTab *t; uint32_t nt; VrPage *pg; uint32_t npg, page; int in, dirty, bumped, head_new;
+} VrDb;
+typedef struct VReg {
+    int fd, walfd; uint64_t ino, end, gen;                           /* end: of the state shown here; what lies behind it is not finished */
+    uint8_t id[16]; uint32_t next_db, flags, head_len; uint8_t *head; uint64_t dead, salt;
+    VrDb *db; uint32_t ndb; VrPage *pg; uint32_t npg;
+    VrSpan *gone; uint32_t ngone;                                    /* dead segments that may still hold old values */
+    int wal_new;                                                     /* 1: the WAL is still called .wal.new */
+    uint64_t wal_end, wal_txn, wal_first; uint32_t wal_crc;
+} VReg;
+/* one state to look at instead of the newest: that of the begin of a transaction */
+typedef struct { const char *file; uint64_t ino, end, salt, wal_end; int wal; } VSnap;      /* wal: its WAL is still open as wal - 1, whoever has begun a new one since; 0: not */
+static __thread const VSnap *vt_snap;
+static __thread uint32_t vt_wait_ms;                                 /* 0: ten seconds */
+static __thread int vt_no_companion;
+static __thread int vr_moved;                                        /* the WAL the file names is not there: somebody may just have begun a new one */
+
+static char *vt_file(const char *path) { return vu_dup(path, strcspn(path, "\x1f")); }
+/* the parts of an address; free(*file). The names lie in it too */
+static int vt_split(const char *path, char **file, const char **db, const char **tab) {
+    char *f = v9_strdup(path), *a = strchr(f, VT_SEP), *b = a ? strchr(a + 1, VT_SEP) : NULL;
+    *file = f;
+    if (!b) { *db = *tab = ""; return -1; }
+    *a = 0; *b = 0; *db = a + 1; *tab = b + 1;
+    return 0;
+}
+char *vdb_address(const char *path, const char *database, const char *table) {
+    size_t a = strlen(path), b = strlen(database), c = strlen(table);
+    char *p = (char *)edit_xmalloc(a + b + c + 3);
+    memcpy(p, path, a); p[a] = VT_SEP; memcpy(p + a + 1, database, b); p[a + 1 + b] = VT_SEP; memcpy(p + a + b + 2, table, c + 1);
+    return p;
+}
+W5Many *w5set_open_table(const char *path, const char *database, const char *table, int profile, char *err, size_t errlen) {
+    char *a = vdb_address(path, database, table);
+    W5Many *s = w5set_open(a, profile, err, errlen);
+    free(a);
+    return s;
+}
+static uint64_t vr_hash(const char *name) { uint8_t h[8]; w5_blake2b(h, 8, NULL, 0, (const uint8_t *)name, strlen(name)); return box_g64(h); }
+static int vr_name_ok(const char *n, char *err, size_t errlen) {
+    size_t l = n ? strlen(n) : 0;
+    if (!l || l > 1000 || !wj_utf8((const uint8_t *)n, l)) return vu_fail(err, errlen, VU_E_ARG, "a name needs 1 to 1000 bytes of UTF-8");
+    for (size_t k = 0; k < l; k++) if ((uint8_t)n[k] < 32 || n[k] == 127) return vu_fail(err, errlen, VU_E_ARG, "a name cannot hold control characters");
+    return VU_OK;
+}
+static int vr_is_fd(int fd) {
+    V9Stat st; uint8_t t[72];
+    if (v9_fstat(fd, &st) || (uint64_t)st.st_size < 72 || v9_pread(fd, t, 72, (uint64_t)st.st_size - 72) != 72) return 0;
+    return !memcmp(t, "VCLT", 4) && !memcmp(t + 64, "TRLCVCLV", 8) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60);
+}
+
+/* before the first byte is written behind the end, path.lock says where the end was: a writer that dies in between leaves a file that can be told from one that was cut short */
+#define VR_NOTE 32
+static int vr_note_get(const char *file, uint64_t *size, uint64_t *gen) {
+    char *lp = vu_join(file, ".lock");
+    int fd = v9_open(lp, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    uint8_t b[VR_NOTE];
+    free(lp);
+    if (fd < 0) return 0;
+    int ok = v9_pread(fd, b, VR_NOTE, 0) == VR_NOTE && !memcmp(b, "VNT5", 4) && box_crc(b, 24) == box_g32(b + 24);
+    v9_close_fd(fd);
+    if (ok) { *size = box_g64(b + 8); *gen = box_g64(b + 16); }
+    return ok;
+}
+static int vr_note_put(const char *file, uint64_t size, uint64_t gen) {
+#ifdef _WIN32                                                        /* the lock on that file is mandatory there: such a file is mended by repair */
+    (void)file; (void)size; (void)gen;
+    return 0;
+#else
+    char *lp = vu_join(file, ".lock");
+    int fd = v9_open(lp, (O_WRONLY | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+    free(lp);
+    if (fd < 0) return -1;
+    uint8_t b[VR_NOTE] = {0};
+    memcpy(b, "VNT5", 4); memcpy(b + 8, &size, 8); memcpy(b + 16, &gen, 8);
+    uint32_t c = box_crc(b, 24); memcpy(b + 24, &c, 4);
+    int rc = wall(fd, b, VR_NOTE, 0) || v9_fsync(fd) ? -1 : 0;
+    int e = errno; v9_close_fd(fd); errno = e;
+    return rc;
+#endif
+}
+/* the end of the last finished state: that of the file, or where an unfinished commit began. 0: not a database file */
+static uint64_t vr_end(int fd, const char *file) {
+    V9Stat st;
+    if (v9_fstat(fd, &st)) return 0;
+    if (vr_is_fd(fd)) return (uint64_t)st.st_size;
+    uint64_t size, gen; uint8_t t[72];
+    if (!vr_note_get(file, &size, &gen) || size < 72 || size >= (uint64_t)st.st_size || v9_pread(fd, t, 72, size - 72) != 72) return 0;
+    return !memcmp(t, "VCLT", 4) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60) && box_g64(t + 8) == size && box_g64(t + 16) == gen ? size : 0;
+}
+static int vr_is(const char *path) {
+    if (vt_is(path)) return 0;
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return 0;
+    int e = errno, r = vr_end(fd, path) != 0;
+    v9_close_fd(fd); errno = e;
+    return r;
+}
+int vdb_is(const char *path) { return path && vr_is(path); }
+
+static void vrules_free(struct VRules *r);
+static void vr_tab_free(VrTab *t) { free(t->seg); free(t->head); free(t->name); vrules_free(t->rules); }
+static void vr_db_free(VrDb *d) { for (uint32_t k = 0; k < d->nt; k++) vr_tab_free(&d->t[k]); free(d->t); free(d->pg); free(d->head); free(d->name); }
+static void vr_free(VReg *r) {
+    if (!r) return;
+    for (uint32_t k = 0; k < r->ndb; k++) vr_db_free(&r->db[k]);
+    free(r->db); free(r->pg); free(r->head); free(r->gone);
+    if (r->fd >= 0) v9_close_fd(r->fd);
+    if (r->walfd >= 0) v9_close_fd(r->walfd);
+    free(r);
+}
+#define VR_BAD(...) vu_fail(err, errlen, VU_E_CORRUPT, __VA_ARGS__)
+static uint8_t *vr_get(const VReg *r, uint64_t off, uint64_t n, uint32_t crc, const char *what, char *err, size_t errlen) {
+    if (n > (1ull << 31) || off % 8 || off > r->end || n > r->end - off) { VR_BAD("bad registry: %s lies outside the file", what); return NULL; }
+    uint8_t *p = (uint8_t *)edit_xmalloc((size_t)n + 8);
+    if (fec_read_all(r->fd, p, n, off)) { free(p); vu_fail(err, errlen, VU_E_IO, "the registry cannot be read"); return NULL; }
+    if (box_crc(p, n) != crc) { free(p); VR_BAD("CRC mismatch in the registry (%s)", what); return NULL; }
+    memset(p + n, 0, 8);
+    return p;
+}
+/* the member of a JSON object as text; free() */
+static char *vj_text(const uint8_t *p, uint64_t n, const char *key) {
+    WJDoc d; wj_init(&d);
+    int64_t x = ov_get(&d, wj_parse(&d, p, n), key);
+    char *t = x >= 0 && d.node[x].t == WJ_STR ? vu_dup(d.text + d.node[x].v.s.a, (size_t)d.node[x].v.s.b) : NULL;
+    wj_free(&d);
+    if (t && strlen(t) == 0) { free(t); t = NULL; }
+    return t;
+}
+static int vr_db_name(const VReg *r, VrDb *d, char *err, size_t errlen) {
+    if (d->name) return VU_OK;
+    if (!(d->head = vr_get(r, d->head_off, d->head_len, d->head_crc, "a database head", err, errlen))) return VU_E_CORRUPT;
+    d->name = vj_text(d->head, d->head_len, "name");
+    return d->name ? VU_OK : VR_BAD("bad registry: a database without a name");
+}
+/* the root and the table pages of a database */
+static int vr_db_in(const VReg *r, VrDb *d, char *err, size_t errlen) {
+    if (d->in) return vr_db_name(r, d, err, errlen);
+    uint8_t *b = d->root_len >= 64 ? vr_get(r, d->root_off, d->root_len, d->root_crc, "a database root", err, errlen) : NULL;
+    if (!b) return VU_E_CORRUPT;
+    uint32_t nt = box_g32(b + 28), npg = box_g32(b + 48), at = 0;
+    d->next_table = box_g32(b + 24); d->head_off = box_g64(b + 32); d->head_len = box_g32(b + 40); d->head_crc = box_g32(b + 44);
+    if (memcmp(b, "VDBR", 4) || box_g32(b + 4) != 1 || memcmp(b + 8, d->id, 16) || box_g32(b + 52) || box_g64(b + 56) || d->root_len != 64 + 16ull * npg || d->head_len > VR_JSON_MAX) { free(b); return VR_BAD("bad database root"); }
+    d->t = (VrTab *)edit_xcalloc(((size_t)npg * VR_PAGE + 1) * sizeof *d->t);
+    d->pg = (VrPage *)edit_xcalloc(((size_t)npg + 1) * sizeof *d->pg); d->npg = npg;
+    for (uint32_t p = 0; p < npg; p++) {
+        VrPage *g = &d->pg[p];
+        g->off = box_g64(b + 64 + 16ull * p); g->n = box_g32(b + 72 + 16ull * p); g->crc = box_g32(b + 76 + 16ull * p);
+        uint8_t *e = g->n && g->n <= VR_PAGE ? vr_get(r, g->off, (uint64_t)g->n * VR_TABE, g->crc, "a table page", err, errlen) : NULL;
+        if (!e) { free(b); return g->n && g->n <= VR_PAGE ? VU_E_CORRUPT : VR_BAD("bad table page"); }
+        for (uint32_t k = 0; k < g->n; k++) {
+            const uint8_t *x = e + k * VR_TABE;
+            VrTab *t = &d->t[at];
+            memcpy(t->id, x, 16); t->no = box_g32(x + 16); t->parent = box_g32(x + 20); t->gen = box_g64(x + 24); t->rows = box_g64(x + 32); t->list_off = box_g64(x + 40);
+            t->nseg = box_g32(x + 48); t->ngroups = box_g32(x + 52); t->list_crc = box_g32(x + 56); t->head_crc = box_g32(x + 60); t->head_off = box_g64(x + 64);
+            t->head_len = box_g32(x + 72); t->flags = box_g32(x + 76); t->live = box_g64(x + 80); t->hash = box_g64(x + 88); t->page = p;
+            if (t->no >= d->next_table || (at && t->no <= d->t[at - 1].no) || t->flags || !t->nseg != !t->rows || !t->nseg != !t->list_off || (t->nseg && (!t->ngroups || t->ngroups > t->nseg))) { free(e); free(b); return VR_BAD("bad entry of a table"); }
+            d->nt = ++at;
+        }
+        free(e);
+    }
+    free(b);
+    if (at != nt) return VR_BAD("bad database root: the number of tables does not fit");
+    d->in = 1;
+    return vr_db_name(r, d, err, errlen);
+}
+static int vr_head(const VReg *r, VrTab *t, char *err, size_t errlen) {
+    if (t->name) return VU_OK;
+    if (t->head_len < 8 || t->head_len > 2 * VR_JSON_MAX + 64 || !(t->head = vr_get(r, t->head_off, t->head_len, t->head_crc, "a table head", err, errlen))) return t->head_len < 8 || t->head_len > 2 * VR_JSON_MAX + 64 ? VR_BAD("bad table head") : VU_E_CORRUPT;
+    uint64_t j = box_g32(t->head), b = box_g32(t->head + 4);
+    if (8 + j + b != t->head_len) return VR_BAD("bad table head");
+    t->name = vj_text(t->head + 8, j, "name");
+    return t->name ? VU_OK : VR_BAD("bad registry: a table without a name");
+}
+static int vr_segs(const VReg *r, VrTab *t, char *err, size_t errlen) {
+    if (t->segs_in) return VU_OK;
+    if (t->nseg) {
+        uint8_t *e = vr_get(r, t->list_off, (uint64_t)t->nseg * ENTRY, t->list_crc, "a segment list", err, errlen);
+        if (!e) return VU_E_CORRUPT;
+        t->seg = (W5Seg *)edit_xcalloc(((size_t)t->nseg + 1) * sizeof *t->seg);
+        for (uint32_t k = 0; k < t->nseg; k++) {
+            const uint8_t *x = e + (uint64_t)k * ENTRY; W5Seg *s = &t->seg[k];
+            s->off = box_g64(x); s->len = box_g64(x + 8); s->row_start = box_g64(x + 16); s->nrows = box_g64(x + 24); s->group = box_g32(x + 32); s->flags = box_g32(x + 36); s->footer_crc = box_g32(x + 40);
+            if (box_g32(x + 44) || s->flags > 2 || (s->flags && (s->group || s->row_start)) || (!k && s->flags) || s->off % 8 || s->len < 56 + 32 + FOOT || s->off > r->end || s->len > r->end - s->off || !s->nrows || s->group >= t->ngroups) { free(e); return VR_BAD("bad segment entry"); }
+        }
+        free(e);
+    }
+    t->segs_in = 1;
+    return VU_OK;
+}
+/* the groups tile the rows, no two segments overlap, every footer is the one the list means */
+static int vr_segs_ok(const VReg *r, const VrTab *t, char *err, size_t errlen) {
+    if (!t->nseg) return VU_OK;
+    W5Seg *by = (W5Seg *)edit_xmalloc((size_t)t->nseg * sizeof *by);
+    int rc = VU_OK;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < t->nseg; k++) if (!t->seg[k].reserved) by[n++] = t->seg[k];
+    qsort(by, n, sizeof *by, cmp_off);
+    for (uint32_t k = 1; k < n && !rc; k++) if (by[k - 1].off + by[k - 1].len > by[k].off) rc = VR_BAD("segments overlap");
+    memcpy(by, t->seg, (size_t)t->nseg * sizeof *by);
+    qsort(by, t->nseg, sizeof *by, cmp_row);
+    for (uint32_t g = 0; g < t->ngroups && !rc; g++) {
+        uint64_t pos = 0;
+        for (uint32_t k = 0; k < t->nseg && !rc; k++) { if (by[k].flags || by[k].group != g) continue; if (by[k].row_start != pos) rc = VR_BAD("a group's segments do not tile the rows"); pos += by[k].nrows; }
+        if (!rc && pos != t->rows) rc = VR_BAD("a group does not cover every row");
+    }
+    for (uint32_t k = 0; k < t->nseg && !rc; k++) {
+        uint8_t f[FOOT];
+        const W5Seg *s = &t->seg[k];
+        if (fec_read_all(s->reserved ? r->walfd : r->fd, f, FOOT, s->off + s->len - FOOT)) rc = vu_fail(err, errlen, VU_E_IO, "a segment cannot be read");
+        else if (box_crc(f, FOOT) != s->footer_crc) rc = VR_BAD("segment footer does not match the list");
+    }
+    free(by);
+    return rc;
+}
+static VrDb *vr_find_db_no(const VReg *r, uint32_t no) { for (uint32_t k = 0; k < r->ndb; k++) if (r->db[k].no == no) return &r->db[k]; return NULL; }
+static VrTab *vr_find_no(const VrDb *d, uint32_t no) { for (uint32_t k = 0; k < d->nt; k++) if (d->t[k].no == no) return &d->t[k]; return NULL; }
+/* -> 1: found, 0: no such database, < 0 */
+static int vr_find_db(const VReg *r, const char *name, VrDb **out, char *err, size_t errlen) {
+    uint64_t h = vr_hash(name);
+    for (uint32_t k = 0; k < r->ndb; k++) {
+        VrDb *d = &r->db[k];
+        if (d->hash != h) continue;
+        int rc = vr_db_in(r, d, err, errlen);
+        if (rc) return rc;
+        if (!strcmp(d->name, name)) { *out = d; return 1; }
+    }
+    return 0;
+}
+static int vr_find_tab(const VReg *r, VrDb *d, const char *name, VrTab **out, char *err, size_t errlen) {
+    uint64_t h = vr_hash(name);
+    int rc = vr_db_in(r, d, err, errlen);
+    if (rc) return rc;
+    for (uint32_t k = 0; k < d->nt; k++) {
+        if (d->t[k].hash != h) continue;
+        if ((rc = vr_head(r, &d->t[k], err, errlen))) return rc;
+        if (!strcmp(d->t[k].name, name)) { *out = &d->t[k]; return 1; }
+    }
+    return 0;
+}
+/* both, with a message when one is not there */
+static int vr_need(const VReg *r, const char *db, const char *tab, VrDb **d, VrTab **t, char *err, size_t errlen) {
+    int f = vr_find_db(r, db, d, err, errlen);
+    if (f < 0) return f;
+    if (!f) return vu_fail(err, errlen, VU_E_NOTFOUND, "no database '%s' in this file", db);
+    if (!tab) return VU_OK;
+    f = vr_find_tab(r, *d, tab, t, err, errlen);
+    return f < 0 ? f : f ? VU_OK : vu_fail(err, errlen, VU_E_NOTFOUND, "no table '%s' in database '%s'", tab, db);
+}
+
+/* ---- the WAL */
+static uint32_t vwl_crc(uint64_t salt, uint32_t before, const uint8_t head[VWL_REC], const uint8_t *a, uint64_t na, const uint8_t *b, uint64_t nb) {
+    uint8_t t[40];
+    memcpy(t, &salt, 8); memcpy(t + 8, &before, 4); memcpy(t + 12, head, 4); memcpy(t + 16, head + 8, 24);
+    uLong c = crc32(crc32(0, Z_NULL, 0), t, 40);
+    for (int k = 0; k < 2; k++) { const uint8_t *p = k ? b : a; uint64_t n = k ? nb : na; while (n) { uInt z = n > (1u << 30) ? 1u << 30 : (uInt)n; c = crc32(c, p, z); p += z; n -= z; } }
+    return (uint32_t)c;
+}
+static int vwl_open(const char *file, const VReg *r, int *is_new, uint8_t h[VWL_HEAD]) {
+    if (vt_snap && vt_snap->wal && !strcmp(vt_snap->file, file)) {
+        int fd = dup(vt_snap->wal - 1);
+        if (fd >= 0 && v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_crc(h, 60) == box_g32(h + 60) && box_g64(h + 24) == r->salt) { *is_new = 0; return fd; }
+        if (fd >= 0) v9_close_fd(fd);
+    }
+    for (int k = 0; k < 2; k++) {
+        char *p = vu_join(file, k ? ".wal.new" : ".wal");
+        int fd = v9_open(p, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (fd < 0) fd = v9_open(p, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        free(p);
+        if (fd < 0) continue;
+        if (v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_g32(h + 4) == 1 && box_crc(h, 60) == box_g32(h + 60) && !memcmp(h + 8, r->id, 16) && box_g64(h + 24) == r->salt) { *is_new = k; return fd; }
+        v9_close_fd(fd);
+    }
+    return -1;
+}
+/* adds the finished commits of the WAL to the state. most: not behind this byte (0: all) */
+static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_t errlen) {
+    uint8_t h[VWL_HEAD];
+    r->walfd = vwl_open(file, r, &r->wal_new, h);
+    if (r->walfd < 0 && vt_snap) return vu_fail(err, errlen, VU_E_CONFLICT, "%s: the write-ahead log was emptied since the transaction began: begin again", file);
+    if (r->walfd < 0) vr_moved = 1;
+    if (r->walfd < 0) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: its write-ahead log (%s.wal) is missing or belongs to another state: the last commits are in it", file, file);
+    r->wal_first = r->wal_txn = box_g64(h + 48);
+    r->wal_end = VWL_HEAD;
+    uint32_t crc = r->wal_crc = box_crc(h, VWL_HEAD);
+    V9Stat st;
+    if (v9_fstat(r->walfd, &st)) return VU_SYS(file);
+    uint64_t size = (uint64_t)st.st_size, at = VWL_HEAD;
+    if (most && most < size) size = most;
+    typedef struct { uint32_t db, tab; W5Seg s; } Wait;
+    Wait *wait = NULL; uint32_t nw = 0;
+    int rc = VU_OK;
+    while (!rc && at + VWL_REC <= size) {
+        uint8_t e[VWL_REC];
+        if (fec_read_all(r->walfd, e, VWL_REC, at)) break;
+        uint64_t n = box_g64(e + 16), pad = (8 - n % 8) % 8;
+        if ((e[0] != 1 && e[0] != 5) || e[1] || e[2] || e[3] || n > size - at - VWL_REC || pad > size - at - VWL_REC - n || box_g64(e + 8) != r->wal_txn) break;
+        uint8_t *p = (uint8_t *)edit_xmalloc((size_t)n + 1);
+        if (fec_read_all(r->walfd, p, n, at + VWL_REC) || vwl_crc(r->salt, crc, e, p, n, NULL, 0) != box_g32(e + 4)) { free(p); break; }
+        crc = box_g32(e + 4);
+        if (e[0] == 1) {
+            if (n < VWL_SEG + 56 + 32 + FOOT) { free(p); break; }
+            wait = (Wait *)conv_xrealloc(wait, (nw + 1ull) * sizeof *wait);
+            Wait *w = &wait[nw++];
+            memset(w, 0, sizeof *w);
+            w->tab = box_g32(e + 24); w->db = box_g32(e + 28);
+            w->s.flags = box_g32(p); w->s.group = box_g32(p + 4); w->s.row_start = box_g64(p + 8); w->s.nrows = box_g64(p + 16); w->s.footer_crc = box_g32(p + 24);
+            w->s.off = at + VWL_REC + VWL_SEG; w->s.len = n - VWL_SEG; w->s.reserved = 1;
+        } else {
+            for (uint64_t k = 0; k + VWL_TAB <= n && !rc; k += VWL_TAB) {
+                VrDb *d = vr_find_db_no(r, box_g32(p + k));
+                VrTab *t = NULL;
+                if (d && !(rc = vr_db_in(r, d, err, errlen))) t = vr_find_no(d, box_g32(p + k + 4));
+                if (!rc && !t) rc = VR_BAD("the write-ahead log names a table that is not there");
+                if (rc || (rc = vr_segs(r, t, err, errlen))) break;
+                for (uint32_t q = 0; q < nw; q++) if (wait[q].db == d->no && wait[q].tab == t->no) {
+                    t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 1) * sizeof *t->seg);
+                    t->seg[t->nseg++] = wait[q].s; t->live += wait[q].s.len;
+                }
+                t->rows = box_g64(p + k + 8); t->gen = box_g64(p + k + 16); d->gen = box_g64(p + k + 24); t->ngroups = box_g32(p + k + 32);
+                t->dirty = d->dirty = 1; d->pg[t->page].dirty = 1;     /* for the next time the file itself is written */
+            }
+            nw = 0; r->wal_txn++;
+            r->wal_end = at + VWL_REC + n + pad; r->wal_crc = crc;
+        }
+        free(p);
+        at += VWL_REC + n + pad;
+    }
+    free(wait);
+    return rc;
+}
+
+static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
+    const VSnap *sn = vt_snap && !strcmp(vt_snap->file, file) ? vt_snap : NULL;
+    VReg *r = (VReg *)edit_xcalloc(sizeof *r);
+    r->walfd = -1;
+    r->fd = v9_open(file, ((rw ? O_RDWR : O_RDONLY) | O_CLOEXEC) | O_BINARY);
+    V9Stat st;
+    uint8_t t[72], *b = NULL;
+    if (r->fd < 0 || v9_fstat(r->fd, &st)) { VU_SYS(file); goto bad; }
+    r->ino = (uint64_t)st.st_ino;
+    if (sn && sn->ino != r->ino) { vu_fail(err, errlen, VU_E_CONFLICT, "%s: the file was rewritten since the transaction began: begin again", file); goto bad; }
+    r->end = sn ? sn->end : vr_end(r->fd, file);
+    if (!r->end) { vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this is not a database file, or it was cut short (repair looks for its last whole state)", file); goto bad; }
+    if (fec_read_all(r->fd, t, 72, r->end - 72)) { VU_SYS(file); goto bad; }
+    uint32_t ndb = box_g32(t + 40), at = 0;
+    r->npg = box_g32(t + 44); r->gen = box_g64(t + 16);
+    uint64_t root = box_g64(t + 32), rlen = 64 + 16ull * r->npg;
+    if (memcmp(t, "VCLT", 4) || box_g16(t + 4) != 5 || box_crc(t, 60) != box_g32(t + 60) || box_g16(t + 6) || box_g64(t + 8) != r->end || box_g64(t + 48) || !ndb || ndb > (uint64_t)r->npg * VR_PAGE) { VR_BAD("bad trailer of a database file"); goto bad; }
+    if (!(b = vr_get(r, root, rlen, box_g32(t + 56), "the file root", err, errlen))) goto bad;
+    memcpy(r->id, b + 8, 16);
+    r->next_db = box_g32(b + 24); r->flags = box_g32(b + 28); r->head_len = box_g32(b + 40); r->dead = box_g64(b + 48); r->salt = box_g64(b + 56);
+    if (memcmp(b, "VREG", 4) || box_g32(b + 4) != 1 || r->flags > 1 || r->head_len > 64 * VR_JSON_MAX) { VR_BAD("bad file root"); goto bad; }
+    if (!(r->head = vr_get(r, box_g64(b + 32), r->head_len, box_g32(b + 44), "the file head", err, errlen))) goto bad;
+    r->pg = (VrPage *)edit_xcalloc(((size_t)r->npg + 1) * sizeof *r->pg);
+    r->db = (VrDb *)edit_xcalloc(((size_t)ndb + 1) * sizeof *r->db);
+    for (uint32_t p = 0; p < r->npg; p++) {
+        VrPage *g = &r->pg[p];
+        g->off = box_g64(b + 64 + 16ull * p); g->n = box_g32(b + 72 + 16ull * p); g->crc = box_g32(b + 76 + 16ull * p);
+        if (!g->n || g->n > VR_PAGE || g->n > ndb - at) { VR_BAD("bad database page"); goto bad; }
+        uint8_t *e = vr_get(r, g->off, (uint64_t)g->n * VR_DBE, g->crc, "a database page", err, errlen);
+        if (!e) goto bad;
+        for (uint32_t k = 0; k < g->n; k++) {
+            const uint8_t *x = e + k * VR_DBE; VrDb *d = &r->db[at];
+            memcpy(d->id, x, 16); d->no = box_g32(x + 16); d->flags = box_g32(x + 20); d->gen = box_g64(x + 24); d->root_off = box_g64(x + 32); d->root_len = box_g32(x + 40); d->root_crc = box_g32(x + 44);
+            d->live = box_g64(x + 48); d->hash = box_g64(x + 56); d->page = p;
+            if (d->flags || d->no >= r->next_db || (at && d->no <= r->db[at - 1].no)) { free(e); VR_BAD("bad entry of a database"); goto bad; }
+            r->ndb = ++at;
+        }
+        free(e);
+    }
+    if (at != ndb) { VR_BAD("bad trailer: the number of databases does not fit"); goto bad; }
+    {
+        WJDoc d; wj_init(&d);
+        int64_t x = wj_parse(&d, r->head, r->head_len), g = ov_get(&d, x, "dead");
+        int ok = x >= 0;
+        if (g >= 0 && d.node[g].t == WJ_ARR) {
+            uint64_t c = (uint64_t)g + 1;
+            r->gone = (VrSpan *)edit_xmalloc(((size_t)d.node[g].n + 1) * sizeof *r->gone);
+            for (uint32_t k = 0; k < d.node[g].n && ok; k++, c = wj_next(&d, c)) {
+                ok = d.node[c].t == WJ_ARR && d.node[c].n == 2 && d.node[c + 1].t == WJ_INT && d.node[c + 2].t == WJ_INT && d.node[c + 1].v.i >= 0 && d.node[c + 2].v.i > 0;
+                if (ok) { r->gone[k] = (VrSpan){(uint64_t)d.node[c + 1].v.i, (uint64_t)d.node[c + 2].v.i}; r->ngone = k + 1; ok = r->gone[k].off <= r->end && r->gone[k].len <= r->end - r->gone[k].off; }
+            }
+        }
+        wj_free(&d);
+        if (!ok) { VR_BAD("bad file head"); goto bad; }
+    }
+    if (r->salt && vwl_replay(file, r, sn ? sn->wal_end : 0, err, errlen)) goto bad;
+    free(b);
+    return r;
+bad:
+    free(b); vr_free(r);
+    return NULL;
+}
+static VReg *vr_load(const char *file, int rw, char *err, size_t errlen) {
+    for (int k = 0;; k++) {
+        vr_moved = 0;
+        VReg *r = vr_load_once(file, rw, err, errlen);
+        if (r || !vr_moved || k == 10) return r;
+        v9_sleep_ms(2);
+    }
+}
+/* everything of it in memory */
+static int vr_all(const VReg *r, int lists, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < r->ndb; k++) {
+        VrDb *d = &r->db[k];
+        int rc = vr_db_in(r, d, err, errlen);
+        for (uint32_t q = 0; q < d->nt && !rc; q++) if (!(rc = vr_head(r, &d->t[q], err, errlen)) && lists) rc = vr_segs(r, &d->t[q], err, errlen);
+        if (rc) return rc;
+    }
+    return VU_OK;
+}
+
+/* ---- writing it. A JSON object with one member replaced (val NULL: taken out) */
+static void vj_set(const uint8_t *p, uint64_t n, const char *key, const char *val, uint64_t vn, WJBuf *o) {
+    WJDoc d; wj_init(&d);
+    int64_t x = wj_parse(&d, p, n);
+    uint64_t *k = NULL, *v = NULL;
+    uint32_t m = x >= 0 && d.node[x].t == WJ_OBJ ? wj_items(&d, (uint64_t)x, &k, &v) : 0, put = 0;
+    vu_s(o, "{");
+    for (uint32_t q = 0; q < m; q++) {
+        const uint8_t *kp = d.text + d.node[k[q]].v.s.a; uint64_t kn = d.node[k[q]].v.s.b;
+        if (kn == strlen(key) && !memcmp(kp, key, kn)) continue;
+        if (put++) vu_s(o, ",");
+        wj_quote(kp, kn, 0, o); vu_s(o, ":"); wj_dump(&d, v[q], 0, o);
+    }
+    if (val) { if (put) vu_s(o, ","); vu_q(o, key); vu_s(o, ":"); wjb_put(o, val, vn); }
+    vu_s(o, "}");
+    free(k); free(v); wj_free(&d);
+}
+static void vj_set_text(const uint8_t *p, uint64_t n, const char *key, const char *text, WJBuf *o) { WJBuf t = {0}; vu_q(&t, text); vj_set(p, n, key, (const char *)t.p, t.n, o); free(t.p); }
+/* writes at the next multiple of 8 -> its place */
+static int vr_put(int fd, uint64_t *pos, const void *p, uint64_t n, uint64_t *off) {
+    static const uint8_t zero[8] = {0};
+    uint64_t pad = (8 - *pos % 8) % 8;
+    if ((pad && wall(fd, zero, pad, *pos)) || wall(fd, p, n, *pos + pad)) return -1;
+    *off = *pos + pad; *pos += pad + n;
+    return 0;
+}
+static uint32_t vr_page_for(VrPage **pg, uint32_t *npg, uint32_t last_n) {      /* the page a new entry goes to: the last one while it has room */
+    if (!*npg || last_n >= VR_PAGE) { *pg = (VrPage *)conv_xrealloc(*pg, ((size_t)*npg + 2) * sizeof **pg); memset(&(*pg)[*npg], 0, sizeof **pg); ++*npg; }
+    (*pg)[*npg - 1].dirty = 1;
+    return *npg - 1;
+}
+static void vr_touch(VReg *r, VrDb *d, VrTab *t) {
+    if (t) { if (!t->bumped) t->gen++; t->dirty = t->bumped = 1; d->pg[t->page].dirty = 1; }
+    if (!d->bumped) d->gen++;                                        /* once per change, however many steps it has */
+    d->dirty = d->bumped = 1; r->pg[d->page].dirty = 1;
+}
+static VrTab *vr_new_tab(VReg *r, VrDb *d, const char *name) {
+    uint32_t in_last = 0;
+    for (uint32_t k = 0; k < d->nt; k++) in_last += d->t[k].page + 1 == d->npg;
+    d->t = (VrTab *)conv_xrealloc(d->t, ((size_t)d->nt + 2) * sizeof *d->t);
+    VrTab *t = &d->t[d->nt++];
+    memset(t, 0, sizeof *t);
+    if (v9_random_bytes(t->id, 16)) { d->nt--; return NULL; }
+    t->no = d->next_table++; t->parent = VR_NONE; t->segs_in = 1; t->head_new = 1; t->name = v9_strdup(name); t->hash = vr_hash(name);
+    t->page = vr_page_for(&d->pg, &d->npg, in_last);
+    vr_touch(r, d, t);
+    return t;
+}
+static VrDb *vr_new_db(VReg *r, const char *name) {
+    uint32_t in_last = 0;
+    for (uint32_t k = 0; k < r->ndb; k++) in_last += r->db[k].page + 1 == r->npg;
+    r->db = (VrDb *)conv_xrealloc(r->db, ((size_t)r->ndb + 2) * sizeof *r->db);
+    VrDb *d = &r->db[r->ndb++];
+    memset(d, 0, sizeof *d);
+    if (v9_random_bytes(d->id, 16)) { r->ndb--; return NULL; }
+    d->no = r->next_db++; d->in = 1; d->head_new = 1; d->name = v9_strdup(name); d->hash = vr_hash(name);
+    WJBuf h = {0};
+    vj_set_text((const uint8_t *)"{}", 2, "name", name, &h);
+    d->head = h.p; d->head_len = (uint32_t)h.n;
+    d->page = vr_page_for(&r->pg, &r->npg, in_last);
+    vr_touch(r, d, NULL);
+    return d;
+}
+/* the head: its JSON (with the name) and the block. blk NULL: keeps the one it has */
+static void vr_head_set(VrTab *t, const uint8_t *js, uint64_t jn, const uint8_t *blk, uint64_t bn) {
+    if (!blk && t->head) { bn = box_g32(t->head + 4); blk = t->head + 8 + box_g32(t->head); }
+    uint8_t *h = (uint8_t *)edit_xmalloc((size_t)(8 + jn + bn) + 8);
+    uint32_t a = (uint32_t)jn, b = (uint32_t)bn;
+    memcpy(h, &a, 4); memcpy(h + 4, &b, 4); memcpy(h + 8, js, jn);
+    if (bn) memcpy(h + 8 + jn, blk, bn);
+    memset(h + 8 + jn + bn, 0, 8);
+    char *name = vj_text(js, jn, "name");
+    free(t->head); free(t->name);
+    t->head = h; t->head_len = (uint32_t)(8 + jn + bn); t->head_new = 1;
+    t->name = name; t->hash = vr_hash(name ? name : "");
+    vrules_free(t->rules); t->rules = NULL;
+}
+static void vr_head_member(VrTab *t, const char *key, const char *val, uint64_t n) {
+    WJBuf o = {0};
+    vj_set(t->head + 8, box_g32(t->head), key, val, n, &o);
+    vr_head_set(t, o.p, o.n, NULL, 0);
+    free(o.p);
+}
+static void vr_gone(VReg *r, uint64_t off, uint64_t len) {
+    if (r->ngone && r->gone[r->ngone - 1].off + r->gone[r->ngone - 1].len == off) { r->gone[r->ngone - 1].len += len; return; }
+    r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone);
+    r->gone[r->ngone++] = (VrSpan){off, len};
+}
+/* the segments of the table are not needed any more */
+static void vr_let_go(VReg *r, VrTab *t) {
+    for (uint32_t k = 0; k < t->nseg; k++) if (!t->seg[k].reserved) vr_gone(r, t->seg[k].off, t->seg[k].len);
+    t->nseg = t->ngroups = t->staged = 0; t->rows = t->live = 0; t->list_off = 0;
+}
+static void vr_drop_tab(VReg *r, VrDb *d, VrTab *t) {
+    vr_let_go(r, t);
+    vr_touch(r, d, t);
+    uint32_t k = (uint32_t)(t - d->t);
+    vr_tab_free(t);
+    memmove(&d->t[k], &d->t[k + 1], (size_t)(d->nt - k - 1) * sizeof *t);
+    d->nt--;
+}
+/* pages without entries go, those behind them move up */
+static void vr_squeeze(VrPage *pg, uint32_t *npg, const uint32_t *count, uint32_t *to) {
+    uint32_t m = 0;
+    for (uint32_t p = 0; p < *npg; p++) { to[p] = m; if (count[p]) { pg[m] = pg[p]; pg[m].n = count[p]; m++; } }
+    *npg = m;
+}
+/* everything that changed, then the trailer. prev: the end of the state before, 0: none. On success r describes what is on the disk */
+static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, size_t errlen) {
+    uint64_t live = 0, off;
+    uint8_t *b = NULL;
+    int rc = VU_E_IO;
+    for (uint32_t k = 0; k < r->ndb; k++) {
+        VrDb *d = &r->db[k];
+        if (d->dirty) {
+            uint32_t *cnt = (uint32_t *)edit_xcalloc(((size_t)d->npg + 1) * 4), *to = (uint32_t *)edit_xcalloc(((size_t)d->npg + 1) * 4);
+            d->live = 0;
+            for (uint32_t q = 0; q < d->nt; q++) {
+                VrTab *t = &d->t[q];
+                cnt[t->page]++; d->live += t->live;
+                if (!t->dirty) continue;
+                if (t->nseg && !t->seg) {}                            /* the list was not read, so it is the one on the disk */
+                else if (t->nseg) {
+                    uint8_t *e = (uint8_t *)edit_xcalloc((size_t)t->nseg * ENTRY);
+                    for (uint32_t z = 0; z < t->nseg; z++) {
+                        const W5Seg *s = &t->seg[z]; uint8_t *x = e + (uint64_t)z * ENTRY;
+                        memcpy(x, &s->off, 8); memcpy(x + 8, &s->len, 8); memcpy(x + 16, &s->row_start, 8); memcpy(x + 24, &s->nrows, 8); memcpy(x + 32, &s->group, 4); memcpy(x + 36, &s->flags, 4); memcpy(x + 40, &s->footer_crc, 4);
+                    }
+                    t->list_crc = box_crc(e, (uint64_t)t->nseg * ENTRY);
+                    int bad = vr_put(fd, pos, e, (uint64_t)t->nseg * ENTRY, &t->list_off);
+                    free(e);
+                    if (bad) { free(cnt); free(to); goto io; }
+                } else { t->list_off = 0; t->list_crc = 0; t->ngroups = 0; }
+                if (t->head_new) { t->head_crc = box_crc(t->head, t->head_len); if (vr_put(fd, pos, t->head, t->head_len, &t->head_off)) { free(cnt); free(to); goto io; } }
+            }
+            vr_squeeze(d->pg, &d->npg, cnt, to);
+            for (uint32_t q = 0; q < d->nt; q++) d->t[q].page = to[d->t[q].page];
+            free(cnt); free(to);
+            for (uint32_t p = 0, at = 0; p < d->npg; at += d->pg[p].n, p++) {
+                if (!d->pg[p].dirty) continue;
+                uint8_t e[VR_PAGE * VR_TABE] = {0};
+                for (uint32_t q = 0; q < d->pg[p].n; q++) {
+                    const VrTab *t = &d->t[at + q]; uint8_t *x = e + q * VR_TABE;
+                    memcpy(x, t->id, 16); memcpy(x + 16, &t->no, 4); memcpy(x + 20, &t->parent, 4); memcpy(x + 24, &t->gen, 8); memcpy(x + 32, &t->rows, 8); memcpy(x + 40, &t->list_off, 8);
+                    memcpy(x + 48, &t->nseg, 4); memcpy(x + 52, &t->ngroups, 4); memcpy(x + 56, &t->list_crc, 4); memcpy(x + 60, &t->head_crc, 4); memcpy(x + 64, &t->head_off, 8);
+                    memcpy(x + 72, &t->head_len, 4); memcpy(x + 76, &t->flags, 4); memcpy(x + 80, &t->live, 8); memcpy(x + 88, &t->hash, 8);
+                }
+                d->pg[p].crc = box_crc(e, (uint64_t)d->pg[p].n * VR_TABE);
+                if (vr_put(fd, pos, e, (uint64_t)d->pg[p].n * VR_TABE, &d->pg[p].off)) goto io;
+            }
+            if (d->head_new) { d->head_crc = box_crc(d->head, d->head_len); if (vr_put(fd, pos, d->head, d->head_len, &d->head_off)) goto io; }
+            uint32_t one = 1;
+            d->root_len = 64 + 16 * d->npg;
+            b = (uint8_t *)edit_xcalloc(d->root_len);
+            memcpy(b, "VDBR", 4); memcpy(b + 4, &one, 4); memcpy(b + 8, d->id, 16); memcpy(b + 24, &d->next_table, 4); memcpy(b + 28, &d->nt, 4); memcpy(b + 32, &d->head_off, 8); memcpy(b + 40, &d->head_len, 4);
+            memcpy(b + 44, &d->head_crc, 4); memcpy(b + 48, &d->npg, 4);
+            for (uint32_t p = 0; p < d->npg; p++) { memcpy(b + 64 + 16ull * p, &d->pg[p].off, 8); memcpy(b + 72 + 16ull * p, &d->pg[p].n, 4); memcpy(b + 76 + 16ull * p, &d->pg[p].crc, 4); }
+            d->root_crc = box_crc(b, d->root_len);
+            if (vr_put(fd, pos, b, d->root_len, &d->root_off)) goto io;
+            free(b); b = NULL;
+        }
+        live += d->live;
+    }
+    {
+        uint32_t *cnt = (uint32_t *)edit_xcalloc(((size_t)r->npg + 1) * 4), *to = (uint32_t *)edit_xcalloc(((size_t)r->npg + 1) * 4);
+        for (uint32_t k = 0; k < r->ndb; k++) cnt[r->db[k].page]++;
+        vr_squeeze(r->pg, &r->npg, cnt, to);
+        for (uint32_t k = 0; k < r->ndb; k++) r->db[k].page = to[r->db[k].page];
+        free(cnt); free(to);
+    }
+    for (uint32_t p = 0, at = 0; p < r->npg; at += r->pg[p].n, p++) {
+        if (!r->pg[p].dirty) continue;
+        uint8_t e[VR_PAGE * VR_DBE] = {0};
+        for (uint32_t q = 0; q < r->pg[p].n; q++) {
+            const VrDb *d = &r->db[at + q]; uint8_t *x = e + q * VR_DBE;
+            memcpy(x, d->id, 16); memcpy(x + 16, &d->no, 4); memcpy(x + 20, &d->flags, 4); memcpy(x + 24, &d->gen, 8); memcpy(x + 32, &d->root_off, 8); memcpy(x + 40, &d->root_len, 4); memcpy(x + 44, &d->root_crc, 4);
+            memcpy(x + 48, &d->live, 8); memcpy(x + 56, &d->hash, 8);
+        }
+        r->pg[p].crc = box_crc(e, (uint64_t)r->pg[p].n * VR_DBE);
+        if (vr_put(fd, pos, e, (uint64_t)r->pg[p].n * VR_DBE, &r->pg[p].off)) goto io;
+    }
+    {
+        WJBuf g = {0}, h = {0};
+        vu_s(&g, "[");
+        for (uint32_t k = 0; k < r->ngone; k++) vu_f(&g, k ? ",[%llu,%llu]" : "[%llu,%llu]", VU_U(r->gone[k].off), VU_U(r->gone[k].len));
+        vu_s(&g, "]");
+        vj_set(r->head ? r->head : (const uint8_t *)"{}", r->head ? r->head_len : 2, "dead", r->ngone ? (const char *)g.p : NULL, g.n, &h);
+        free(g.p); free(r->head);
+        r->head = h.p; r->head_len = (uint32_t)h.n;
+    }
+    if (vr_put(fd, pos, r->head, r->head_len, &off)) goto io;
+    {
+        uint32_t one = 1, hc = box_crc(r->head, r->head_len), rlen = 64 + 16 * r->npg;
+        r->dead = *pos > live + VCOL_HDR_PREFIX_LEN ? *pos - live - VCOL_HDR_PREFIX_LEN : 0;      /* old registries count as well */
+        b = (uint8_t *)edit_xcalloc(rlen);
+        memcpy(b, "VREG", 4); memcpy(b + 4, &one, 4); memcpy(b + 8, r->id, 16); memcpy(b + 24, &r->next_db, 4); memcpy(b + 28, &r->flags, 4); memcpy(b + 32, &off, 8); memcpy(b + 40, &r->head_len, 4); memcpy(b + 44, &hc, 4);
+        memcpy(b + 48, &r->dead, 8); memcpy(b + 56, &r->salt, 8);
+        for (uint32_t p = 0; p < r->npg; p++) { memcpy(b + 64 + 16ull * p, &r->pg[p].off, 8); memcpy(b + 72 + 16ull * p, &r->pg[p].n, 4); memcpy(b + 76 + 16ull * p, &r->pg[p].crc, 4); }
+        if (vr_put(fd, pos, b, rlen, &off)) goto io;
+        uint32_t rc32 = box_crc(b, rlen);
+        uint8_t t[72] = {0}, pad[8] = {0};
+        uint16_t ver = 5;
+        uint64_t gap = (8 - *pos % 8) % 8, end = *pos + gap + 72, gen = r->gen + 1;
+        memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &off, 8); memcpy(t + 40, &r->ndb, 4); memcpy(t + 44, &r->npg, 4);
+        memcpy(t + 56, &rc32, 4);
+        uint32_t tc = box_crc(t, 60);
+        memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
+        /* everything the trailer names is on the disk before the trailer is */
+        if ((gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || wall(fd, t, 72, end - 72) || v9_fsync(fd)) goto io;
+        *pos = end; r->end = end; r->gen = gen;
+    }
+    for (uint32_t k = 0; k < r->npg; k++) r->pg[k].dirty = 0;
+    for (uint32_t k = 0; k < r->ndb; k++) {
+        VrDb *d = &r->db[k];
+        for (uint32_t q = 0; q < d->nt; q++) d->t[q].dirty = d->t[q].bumped = d->t[q].head_new = d->t[q].staged = 0;
+        for (uint32_t q = 0; q < d->npg; q++) d->pg[q].dirty = 0;
+        d->dirty = d->bumped = d->head_new = 0;
+    }
+    free(b);
+    return VU_OK;
+io:
+    rc = vu_classify(errno, NULL);
+    vu_fail(err, errlen, rc, "the registry cannot be written: %s", strerror(errno));
+    free(b);
+    return rc;
+}
+
+/* ================================================================ 2. a change under way */
+
+typedef struct { char **c; uint32_t n; } VNames;
+static void vnames_free(VNames *v) { for (uint32_t k = 0; k < v->n; k++) free(v->c[k]); free(v->c); v->c = NULL; v->n = 0; }
+static void vn_add(void *p, const char *name) {                      /* each name once */
+    VNames *v = (VNames *)p;
+    for (uint32_t k = 0; k < v->n; k++) if (!strcmp(v->c[k], name)) return;
+    v->c = (char **)conv_xrealloc(v->c, ((size_t)v->n + 1) * sizeof *v->c);
+    v->c[v->n++] = v9_strdup(name);
+}
+static int vn_has(const VNames *v, const char *name) { for (uint32_t k = 0; k < v->n; k++) if (!strcmp(v->c[k], name)) return 1; return 0; }
+/* keys to look for when the change is complete. parent 0: new values of the child, which must be in the other table; 1: values that went from the other table: no child may have them */
+typedef struct { int parent; uint32_t db, child, up; VNames ccol, pcol; W5Map keys; } VPend;
+typedef struct VTx {
+    char *file; VReg *r; W5Lock lock_here, *lock; int own_lock;
+    uint64_t base, pos; int noted;                                   /* the end of the last finished state, and where the next byte goes */
+    int hold, failed, touched, to_file, normal;                       /* hold: a transaction is open, publishing is its business; to_file: nothing goes to the WAL now */
+    uint64_t wal_pos; uint32_t wal_crc;
+    VPend *pend; uint32_t npend;
+    int left;                                                        /* old bytes are still there: somebody reads */
+    int later; uint64_t flush;                                       /* later: who began this flushes the WAL up to flush after the lock is gone */
+} VTx;
+static __thread VTx *vt_tx;
+
+static int vt_inside(const char *path) { size_t n = strcspn(path, "\x1f"); return vt_tx && strlen(vt_tx->file) == n && !memcmp(vt_tx->file, path, n); }
+static void vt_pend_free(VTx *x) {
+    for (uint32_t k = 0; k < x->npend; k++) { vnames_free(&x->pend[k].ccol); vnames_free(&x->pend[k].pcol); w5map_free(&x->pend[k].keys); }
+    free(x->pend); x->pend = NULL; x->npend = 0;
+}
+static int vt_readers(const char *path) {
+    char *f = vt_file(path), *l = vu_join(f, ".readers");
+    int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+    free(f); free(l);
+    if (fd >= 0) { int rc; while ((rc = v9_flock_sh(fd)) && errno == EINTR) {} if (rc) { v9_close_fd(fd); fd = -1; } }
+    return fd;                                                       /* no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
+}
+static int vt_reload(VTx *x, char *err, size_t errlen) {
+    vr_free(x->r);
+    x->r = vr_load(x->file, 1, err, errlen);
+    if (!x->r) return VU_E_CORRUPT;
+    x->base = x->pos = x->r->end;
+    x->wal_pos = x->r->wal_end; x->wal_crc = x->r->wal_crc;
+    x->to_file = x->touched = x->noted = 0;
+    return VU_OK;
+}
+/* under the lock: what a writer that died left behind goes */
+static int vt_clean(VTx *x, char *err, size_t errlen) {
+    V9Stat st;
+    if (v9_fstat(x->r->fd, &st)) return VU_SYS(x->file);
+    if ((uint64_t)st.st_size > x->r->end && (v9_ftruncate(x->r->fd, x->r->end) || v9_fsync(x->r->fd))) return VU_SYS(x->file);
+    if (x->r->walfd >= 0) {
+        if (x->r->wal_new) { char *a = vu_join(x->file, ".wal.new"), *b = vu_join(x->file, ".wal"); int bad = v9_rename_replace(a, b); free(a); free(b); if (bad) return VU_SYS(x->file); x->r->wal_new = 0; }
+        if (!v9_fstat(x->r->walfd, &st) && (uint64_t)st.st_size > x->r->wal_end && v9_ftruncate(x->r->walfd, x->r->wal_end)) return VU_SYS(x->file);
+    }
+    return VU_OK;
+}
+static int vt_open(const char *file, W5Lock *l, int own, VTx **out, char *err, size_t errlen) {
+    VTx *x = (VTx *)edit_xcalloc(sizeof *x);
+    x->file = v9_strdup(file); x->lock = l; x->own_lock = own;
+    int rc = vt_reload(x, err, errlen);
+    if (!rc) rc = vt_clean(x, err, errlen);
+    if (rc) { vr_free(x->r); free(x->file); free(x); return rc; }
+    vt_tx = *out = x; w5_scratch = 1;
+    return VU_OK;
+}
+static void vt_cut(VTx *x) {                                         /* back to the last finished state */
+    if (!x->r) return;
+    if (x->pos != x->base || x->noted) { if (!v9_ftruncate(x->r->fd, x->base)) v9_fsync(x->r->fd); }
+    if (x->r->walfd >= 0 && x->wal_pos != x->r->wal_end) { if (v9_ftruncate(x->r->walfd, x->r->wal_end)) {} }
+}
+static void vt_close(VTx *x) {                                       /* without publish: nothing happened */
+    vt_cut(x);
+    vt_pend_free(x);
+    if (vt_tx == x) { vt_tx = NULL; w5_scratch = 0; }
+    vr_free(x->r); free(x->file); free(x);
+}
+static int vt_take_lock(const char *file, W5Lock *l, char *err, size_t errlen) {
+    uint32_t most = vt_wait_ms ? vt_wait_ms : 10000;
+    char e[400] = "";
+    for (uint32_t t = 0;; t += 2) {
+        if (!lock_file(file, l, e, sizeof e)) return VU_OK;
+        if (!strstr(e, "another writer") || t >= most) break;
+        v9_sleep_ms(2);
+    }
+    return vu_fail(err, errlen, strstr(e, "another writer") || strstr(e, "a reader") ? VU_E_BUSY : vu_classify(0, e), "%s", e);
+}
+static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
+    if (vt_inside(path)) return 0;                                   /* l stays without a lock: the change that is open has it */
+    if (vt_tx) return box_fail(err, errlen, "a change of another database file is open in this thread");
+    char *f = vt_file(path);
+    VTx *x;
+    int rc = vt_take_lock(f, l, err, errlen);
+    if (!rc && vt_open(f, l, 0, &x, err, errlen)) { w5box_unlock(l); rc = -1; }
+    free(f);
+    return rc ? -1 : 0;
+}
+static void vt_unlock(W5Lock *l) { if (vt_tx && vt_tx->lock == l) vt_close(vt_tx); }
+static void vt_hold(const char *path, int more) { if (vt_inside(path)) vt_tx->hold += more; }
+static void vt_undo(const char *path) {
+    if (!vt_inside(path)) return;
+    VTx *x = vt_tx;
+    char e[8];
+    if (x->hold) { x->failed = 1; return; }                          /* the whole transaction goes back */
+    vt_cut(x); vt_pend_free(x);
+    if (vt_reload(x, e, sizeof e)) x->failed = 1;
+}
+/* before the first byte goes behind the end */
+static int vt_ready(VTx *x, char *err, size_t errlen) {
+    if (x->noted) return VU_OK;
+    if (vr_note_put(x->file, x->base, x->r->gen)) return VU_SYS(x->file);
+    x->noted = 1;
+    return VU_OK;
+}
+static int vt_copy(int from, uint64_t at, uint64_t n, int to, uint64_t *pos, uint64_t *off) {
+    uint64_t cap = n < (1u << 20) ? n : 1u << 20, done = 0;
+    uint8_t *b = (uint8_t *)edit_xcalloc((size_t)cap + 1);
+    int rc = vr_put(to, pos, b, 0, off);
+    while (!rc && done < n) { uint64_t k = n - done < cap ? n - done : cap; rc = fec_read_all(from, b, k, at + done) || wall(to, b, k, *pos) ? -1 : 0; *pos += rc ? 0 : k; done += k; }
+    free(b);
+    return rc;
+}
+/* what is in the WAL, finished or staged, goes into the file: from here on this change is one of the file itself */
+static int vt_to_file(VTx *x, char *err, size_t errlen) {
+    VReg *r = x->r;
+    if (x->to_file) return VU_OK;
+    x->to_file = 1;
+    if (r->walfd < 0) return VU_OK;
+    int rc = vt_ready(x, err, errlen);
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) for (uint32_t q = 0; q < r->db[k].nt && !rc; q++) {
+        VrTab *t = &r->db[k].t[q];
+        for (uint32_t z = 0; t->segs_in && z < t->nseg && !rc; z++) {
+            if (!t->seg[z].reserved) continue;
+            if (vt_copy(r->walfd, t->seg[z].off, t->seg[z].len, r->fd, &x->pos, &t->seg[z].off)) rc = VU_SYS(x->file);
+            else { t->seg[z].reserved = 0; t->dirty = r->db[k].dirty = 1; r->db[k].pg[t->page].dirty = 1; r->pg[r->db[k].page].dirty = 1; }
+        }
+    }
+    x->touched = 1;                                                  /* there is something to publish */
+    return rc;
+}
+/* a new, empty WAL as path.wal.new */
+static int vwl_make(const char *file, const VReg *r, uint64_t salt, char *err, size_t errlen) {
+    char *p = vu_join(file, ".wal.new");
+    int fd = v9_open(p, (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC) | O_BINARY, 0644), rc = VU_OK;
+    uint8_t h[VWL_HEAD] = {0};
+    uint32_t one = 1; uint64_t gen = r->gen + 1, first = r->wal_txn + 1;
+    memcpy(h, "VWL5", 4); memcpy(h + 4, &one, 4); memcpy(h + 8, r->id, 16); memcpy(h + 24, &salt, 8); memcpy(h + 32, &gen, 8); memcpy(h + 48, &first, 8);
+    uint32_t c = box_crc(h, 60); memcpy(h + 60, &c, 4);
+    if (fd < 0 || wall(fd, h, VWL_HEAD, 0) || v9_fsync(fd)) rc = VU_SYS(p);
+    if (fd >= 0) v9_close_fd(fd);
+    if (!rc) { char *dir = vu_dir_of(file); v9_fsync_dir(dir); free(dir); }
+    free(p);
+    return rc;
+}
+/* overwrites with zeros, the start of the range last: a range whose first bytes are zero is done */
+static int vt_wipe(int fd, uint64_t off, uint64_t len) {
+    static const uint8_t z[1 << 16];
+    for (uint64_t n = len; n;) { uint64_t k = n % sizeof z ? n % sizeof z : sizeof z; n -= k; if (!n && v9_fsync(fd)) return -1; if (wall(fd, z, k, off + n)) return -1; }
+    return 0;
+}
+static int vt_wiped(int fd, const VrSpan *g) { uint8_t b[32]; uint64_t n = g->len < 32 ? g->len : 32; if (fec_read_all(fd, b, n, g->off)) return 0; for (uint64_t k = 0; k < n; k++) if (b[k]) return 0; return 1; }
+/* dead bytes and an old WAL lose their values as soon as nobody reads them */
+static void vt_erase(VTx *x, int old_wal) {
+    int any = old_wal >= 0;
+    x->left = 0;
+    for (uint32_t k = 0; k < x->r->ngone; k++) any |= !vt_wiped(x->r->fd, &x->r->gone[k]);
+    if (!any) return;
+    char *l = vu_join(x->file, ".readers");
+    int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+    free(l);
+    if (fd < 0 || v9_flock_ex(fd, 1)) { x->left = 1; if (fd >= 0) v9_close_fd(fd); return; }
+    int bad = 0;
+    for (uint32_t k = 0; k < x->r->ngone && !bad; k++) if (!vt_wiped(x->r->fd, &x->r->gone[k])) bad = vt_wipe(x->r->fd, x->r->gone[k].off, x->r->gone[k].len);
+    if (v9_fsync(x->r->fd) || bad) x->left = 1;
+    V9Stat st;
+    if (old_wal >= 0 && !v9_fstat(old_wal, &st) && st.st_size > 0 && (vt_wipe(old_wal, 0, (uint64_t)st.st_size) || v9_fsync(old_wal))) x->left = 1;
+    v9_funlock(fd); v9_close_fd(fd);
+}
+static int vt_references(VTx *x, char *err, size_t errlen);
+/* One flush for many commits: a commit is written under the writers' lock and flushed after it was given back. Threads that wait for the same WAL stand at one mutex; who gets
+ * it flushes all that was written so far, and the next ones find their bytes on the disk already. A flush that failed is never tried again: what it left is not known */
+typedef struct VFlush { uint64_t salt, want, done; int refs, bad; pthread_mutex_t mu; struct VFlush *next; } VFlush;
+static VFlush *vf_all;
+static pthread_mutex_t vf_mu = PTHREAD_MUTEX_INITIALIZER;
+static int vf_failed(uint64_t salt) { int bad = 0; pthread_mutex_lock(&vf_mu); for (VFlush *f = vf_all; f; f = f->next) bad |= f->salt == salt && f->bad; pthread_mutex_unlock(&vf_mu); return bad; }
+static int vf_flush(int fd, uint64_t salt, uint64_t to) {            /* -> 0 when everything before to is on the disk */
+    pthread_mutex_lock(&vf_mu);
+    VFlush *f = vf_all;
+    while (f && f->salt != salt) f = f->next;
+    if (!f) { f = (VFlush *)edit_xcalloc(sizeof *f); f->salt = salt; pthread_mutex_init(&f->mu, NULL); f->next = vf_all; vf_all = f; }
+    f->refs++;
+    if (to > f->want) f->want = to;
+    pthread_mutex_unlock(&vf_mu);
+    pthread_mutex_lock(&f->mu);
+    if (!f->bad && f->done < to) {
+        pthread_mutex_lock(&vf_mu); uint64_t all = f->want; pthread_mutex_unlock(&vf_mu);
+        int bad = v9_fsync(fd) != 0;
+        pthread_mutex_lock(&vf_mu); if (bad) f->bad = 1; else f->done = all; pthread_mutex_unlock(&vf_mu);
+    }
+    int rc = f->done >= to ? 0 : -1;
+    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_lock(&vf_mu);
+    if (!--f->refs && !f->bad) { VFlush **p = &vf_all; while (*p != f) p = &(*p)->next; *p = f->next; pthread_mutex_destroy(&f->mu); free(f); }
+    pthread_mutex_unlock(&vf_mu);
+    return rc;
+}
+static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
+    VReg *r = x->r;
+    int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
+    vt_pend_free(x);
+    if (rc || (!x->touched && !(close_wal && r->salt))) return rc;
+    if (!x->to_file && x->wal_pos != r->wal_end) {                   /* all of it is in the WAL: the record that makes it count, and one flush */
+        if (vf_failed(r->salt)) return vu_fail(err, errlen, VU_E_IO, "%s.wal could not be flushed before: close the database and look at the disk", x->file);
+        WJBuf p = {0};
+        for (uint32_t k = 0; k < r->ndb; k++) for (uint32_t q = 0; q < r->db[k].nt; q++) {
+            VrDb *d = &r->db[k]; VrTab *t = &d->t[q];
+            if (!t->staged) continue;
+            uint8_t e[VWL_TAB] = {0}; uint32_t n = (uint32_t)t->staged;
+            memcpy(e, &d->no, 4); memcpy(e + 4, &t->no, 4); memcpy(e + 8, &t->rows, 8); memcpy(e + 16, &t->gen, 8); memcpy(e + 24, &d->gen, 8); memcpy(e + 32, &t->ngroups, 4); memcpy(e + 36, &n, 4);
+            wjb_put(&p, e, VWL_TAB);
+        }
+        uint8_t h[VWL_REC] = {0};
+        h[0] = 5; memcpy(h + 8, &r->wal_txn, 8); memcpy(h + 16, &p.n, 8);
+        uint32_t c = vwl_crc(r->salt, x->wal_crc, h, p.p, p.n, NULL, 0);
+        memcpy(h + 4, &c, 4);
+        if (wall(r->walfd, h, VWL_REC, x->wal_pos) || wall(r->walfd, p.p, p.n, x->wal_pos + VWL_REC) || (!x->normal && !x->later && v9_fsync(r->walfd))) rc = VU_SYS(x->file);
+        x->wal_pos += VWL_REC + p.n;
+        if (!rc && !x->normal && x->later) x->flush = x->wal_pos;
+        free(p.p);
+        if (rc) return rc;
+        r->wal_end = x->wal_pos; r->wal_crc = x->wal_crc = c; r->wal_txn++;
+        for (uint32_t k = 0; k < r->ndb; k++) { r->db[k].bumped = 0; for (uint32_t q = 0; q < r->db[k].nt; q++) r->db[k].t[q].staged = r->db[k].t[q].bumped = 0; }
+        x->touched = 0; done = 1;                                    /* it is a commit now, whatever becomes of the rest */
+        if (r->wal_end < VWL_MAX_BYTES && r->wal_txn - r->wal_first < VWL_MAX_TXN && !close_wal) return VU_OK;
+    }
+    if ((rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
+    r->ngone = m;
+    uint64_t salt = 0, was = r->salt;
+    if ((r->flags & 1) && !close_wal) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
+    r->salt = salt;
+    if ((rc = vr_write(r, r->fd, &x->pos, x->base, err, errlen))) goto bad;
+    x->base = x->pos; x->flush = 0;                                  /* all of it is in the file, and flushed */
+    /* the file names the new WAL now. Its old one is not needed by anybody who opens the file from here on */
+    int old = r->walfd;
+    char *w = vu_join(x->file, ".wal"), *wn = vu_join(x->file, ".wal.new");
+    r->walfd = -1; r->wal_new = 0; r->wal_end = 0;
+    if (salt) {
+        if (v9_rename_replace(wn, w)) r->wal_new = 1;                /* found under that name as well */
+        uint8_t h[VWL_HEAD];
+        r->walfd = vwl_open(x->file, r, &r->wal_new, h);
+        if (r->walfd < 0) x->failed = 1;                             /* what was asked for is done; this handle cannot go on */
+        else { r->wal_first = r->wal_txn = box_g64(h + 48); r->wal_end = VWL_HEAD; r->wal_crc = box_crc(h, VWL_HEAD); }
+    } else if (was) v9_unlink(w);
+    free(w); free(wn);
+    x->wal_pos = r->wal_end; x->wal_crc = r->wal_crc;
+    x->to_file = x->touched = x->noted = 0;
+    vt_erase(x, old);
+    if (old >= 0) v9_close_fd(old);
+    return VU_OK;
+bad:
+    if (!done) return rc;
+    vt_cut(x);                                                       /* only the clean-up failed: the commit is in the WAL and stays there; the next writer tries again */
+    if (vt_reload(x, err, errlen)) x->failed = 1;
+    return VU_OK;
+}
+static int vt_publish(const char *path, char *err, size_t errlen) {
+    if (!vt_inside(path)) return edit_fail(err, errlen, "no change is open");
+    return vt_tx->hold ? 0 : vt_publish_now(vt_tx, 0, err, errlen) ? -1 : 0;
+}
+
+/* ================================================================ 3. what vcol.c calls for a table */
+
+/* the state an address is looked up in: that of the change under way, or a new look at the file */
+static VReg *vt_reg(const char *path, int *own, char *err, size_t errlen) {
+    if (vt_inside(path)) { *own = 0; return vt_tx->r; }
+    char *f = vt_file(path);
+    VReg *r = vr_load(f, 0, err, errlen);
+    free(f); *own = 1;
+    return r;
+}
+static int vt_find(const VReg *r, const char *path, VrDb **d, VrTab **t, char *err, size_t errlen) {
+    char *f; const char *dn, *tn;
+    int rc = vt_split(path, &f, &dn, &tn) ? vu_fail(err, errlen, VU_E_ARG, "bad address of a table") : vr_need(r, dn, tn, d, t, err, errlen);
+    free(f);
+    return rc;
+}
+static int vt_there(const char *path) {
+    char e[8]; int own; VrDb *d; VrTab *t;
+    char *f = vt_file(path);
+    V9Stat st;
+    int gone = v9_stat(f, &st);
+    free(f);
+    if (gone) return -1;
+    int lk = -1;
+#ifndef _WIN32
+    if (!vt_inside(path)) { f = vt_file(path); lk = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY); free(f); if (lk >= 0) v9_flock_sh(lk); }      /* not in the middle of a commit */
+#endif
+    VReg *r = vt_reg(path, &own, e, sizeof e);
+    int rc = !r ? -2 : vt_find(r, path, &d, &t, e, sizeof e) ? -1 : t->nseg != 0;
+    if (r && own) vr_free(r);
+    if (lk >= 0) v9_close_fd(lk);
+    if (rc < 0) errno = rc == -2 ? EIO : ENOENT;
+    return rc < 0 ? -1 : rc;
+}
+static int vt_trailer(const char *path, W5Trailer *o, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
+    int own; VrDb *d; VrTab *t;
+    VReg *r = vt_reg(path, &own, err, errlen);
+    if (!r) return -1;
+    int rc = vt_find(r, path, &d, &t, err, errlen);
+    if (!rc) rc = vr_segs(r, t, err, errlen);
+    if (!rc && t->parent == VR_NONE) for (uint32_t k = 0; k < d->nt; k++) if (d->t[k].parent == t->no) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' is partitioned: open its partitions", t->name); break; }
+    if (!rc && !t->nseg) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "table '%s' has no rows yet", t->name);
+    if (!rc) rc = vr_segs_ok(r, t, err, errlen);
+    if (!rc) {
+        o->gen = t->gen; o->prev = o->entries_off = 1; o->rows = t->rows; o->end = r->end; o->ngroups = t->ngroups; o->nseg = t->nseg;
+        o->seg = (W5Seg *)edit_xmalloc((size_t)t->nseg * sizeof *o->seg);
+        memcpy(o->seg, t->seg, (size_t)t->nseg * sizeof *o->seg);
+        for (uint32_t k = 0; k < t->nseg; k++) if (o->seg[k].reserved) o->seg[k].reserved = 1 + (uint32_t)r->wal_new;
+    }
+    if (own) vr_free(r);
+    return rc ? -1 : 0;
+}
+static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err, size_t errlen) {
+    if (!vt_is(path)) return w5r_open(path, g->off, g->len, profile, err, errlen);
+    char *f = vt_file(path);
+    W5R *r = NULL;
+    if (!g->reserved) r = w5r_open(f, g->off, g->len, profile, err, errlen);
+    else {                                                           /* in the WAL: small, and the file may be replaced at any time, so the image is taken into memory */
+        int mine = vt_snap && vt_snap->wal && !strcmp(vt_snap->file, f), fd = mine ? vt_snap->wal - 1 : -1;
+        char *w = vu_join(f, g->reserved == 2 ? ".wal.new" : ".wal");
+        uint8_t *b = g->len <= VWL_MAX_BYTES + VWL_SMALL ? (uint8_t *)edit_xmalloc((size_t)g->len + 1) : NULL;
+        if (!mine && b) fd = v9_open(w, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        if (!b) edit_fail(err, errlen, "%s: a segment of %llu bytes cannot be in there", w, VU_U(g->len));
+        else if (fd < 0 || fec_read_all(fd, b, g->len, g->off)) edit_fail(err, errlen, "%s: %s", w, fd < 0 ? strerror(errno) : "a segment cannot be read");
+        else r = w5r_open_buf(b, g->len, profile, err, errlen);
+        if (r) r->bytes = b; else free(b);
+        if (!mine && fd >= 0) v9_close_fd(fd);
+        free(w);
+    }
+    free(f);
+    return r;
+}
+static char *vt_sole(const char *path, char *err, size_t errlen) {
+    int lk = -1;
+#ifndef _WIN32
+    if (!vt_inside(path)) { lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) v9_flock_sh(lk); }
+#endif
+    int own;
+    VReg *r = vt_reg(path, &own, err, errlen);
+    if (lk >= 0) v9_close_fd(lk);
+    if (!r) return NULL;
+    char *a = NULL;
+    uint32_t n = 0;
+    WJBuf names = {0};
+    if (!vr_all(r, 0, err, errlen)) {
+        for (uint32_t k = 0; k < r->ndb; k++) for (uint32_t q = 0; q < r->db[k].nt; q++) {
+            if (r->db[k].t[q].parent != VR_NONE) continue;
+            if (n++ < 8) { if (names.n) vu_s(&names, ", "); vu_s(&names, r->db[k].name); vu_s(&names, "."); vu_s(&names, r->db[k].t[q].name); }
+            if (n == 1) a = vdb_address(path, r->db[k].name, r->db[k].t[q].name);
+        }
+        if (n != 1) {
+            free(a); a = NULL;
+            wjb_put(&names, "", 1);
+            if (!n) vu_fail(err, errlen, VU_E_NOTFOUND, "%s: a database file without tables", path);
+            else vu_fail(err, errlen, VU_E_ARG, "%s: this file has %u tables, name one: %s%s", path, n, (const char *)names.p, n > 8 ? ", ..." : "");
+        }
+    }
+    free(names.p);
+    if (own) vr_free(r);
+    return a;
+}
+
+/* ---- the parts of a head */
+static int64_t vt_json(const VrTab *t, WJDoc *d) { wj_init(d); return wj_parse(d, t->head + 8, box_g32(t->head)); }
+static int64_t vj_int(const WJDoc *d, int64_t o, const char *key, int64_t none) { int64_t x = ov_get(d, o, key); return x >= 0 && d->node[x].t == WJ_INT ? d->node[x].v.i : none; }
+static void vj_storage(const WJDoc *d, int64_t s, W5Write *w) {
+    W5Write z; w5_write_defaults(&z);
+    int64_t lv = vj_int(d, s, "level", INT64_MIN), cb = vj_int(d, s, "chunk_bytes", 0), pr = vj_int(d, s, "partition_rows", 0);
+    if (ov_is(d, ov_get(d, s, "layout"), "contiguous")) { if (!cb) cb = 8 << 20; if (!pr) pr = 1ll << 31; }     /* one partition block, chunks as large as they may be */
+    if (lv != INT64_MIN && w->level == z.level) w->level = (int)lv;
+    if (cb > 0 && w->chunk_bytes == z.chunk_bytes) w->chunk_bytes = (uint64_t)cb;
+    if (pr > 0 && w->partition_rows == z.partition_rows) w->partition_rows = (uint64_t)pr;
+}
+static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen) {
+    if (w->fec_pct) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a database file cannot have error correction yet");
+    int own; VrDb *d; VrTab *t;
+    VReg *r = vt_reg(path, &own, err, errlen);
+    if (!r) return -1;
+    int rc = vt_find(r, path, &d, &t, err, errlen);
+    if (!rc) {
+        VrTab *up = t->parent != VR_NONE ? vr_find_no(d, t->parent) : t;      /* a partition has the storage "part" of its table */
+        if (up && !(rc = vr_head(r, up, err, errlen))) {
+            WJDoc j; int64_t x = vt_json(up, &j), s = ov_get(&j, x, "storage");
+            vj_storage(&j, up != t ? ov_get(&j, s, "part") : s, w);
+            wj_free(&j);
+        }
+    }
+    if (own) vr_free(r);
+    return rc ? -1 : 0;
+}
+
+/* ---- staging */
+static int vt_put_file(VTx *x, VrDb *d, VrTab *t, const char *file, W5Seg s, int wal, char *err, size_t errlen) {      /* one image as a segment */
+    box_Map m;
+    if (map_file(file, &m, err, errlen)) return VU_E_IO;
+    uint64_t len = w5_fec_logical_end_buf(m.p, m.n);
+    int rc = VU_OK;
+    if (len < 56 + 32 + FOOT) rc = VR_BAD("%s: this is no image", file);
+    else {
+        s.len = len; s.footer_crc = box_crc(m.p + len - FOOT, FOOT);
+        if (wal) {
+            uint8_t h[VWL_REC] = {0}, g[VWL_SEG] = {0}, z[8] = {0};
+            uint64_t n = VWL_SEG + len, pad = (8 - n % 8) % 8;
+            h[0] = 1; memcpy(h + 8, &x->r->wal_txn, 8); memcpy(h + 16, &n, 8); memcpy(h + 24, &t->no, 4); memcpy(h + 28, &d->no, 4);
+            memcpy(g, &s.flags, 4); memcpy(g + 4, &s.group, 4); memcpy(g + 8, &s.row_start, 8); memcpy(g + 16, &s.nrows, 8); memcpy(g + 24, &s.footer_crc, 4);
+            uint32_t c = vwl_crc(x->r->salt, x->wal_crc, h, g, VWL_SEG, m.p, len);
+            memcpy(h + 4, &c, 4);
+            if (wall(x->r->walfd, h, VWL_REC, x->wal_pos) || wall(x->r->walfd, g, VWL_SEG, x->wal_pos + VWL_REC) || wall(x->r->walfd, m.p, len, x->wal_pos + VWL_REC + VWL_SEG) || wall(x->r->walfd, z, pad, x->wal_pos + VWL_REC + n)) rc = VU_SYS(x->file);
+            else { s.off = x->wal_pos + VWL_REC + VWL_SEG; s.reserved = 1; x->wal_pos += VWL_REC + n + pad; x->wal_crc = c; t->staged++; }
+        } else if (!(rc = vt_ready(x, err, errlen))) { if (vr_put(x->r->fd, &x->pos, m.p, len, &s.off)) rc = VU_SYS(x->file); s.reserved = 0; }
+    }
+    unmap(&m);
+    if (!rc) { t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 2) * sizeof *t->seg); t->seg[t->nseg++] = s; t->live += len; }
+    return rc;
+}
+static int vt_need_tx(const char *path, VrDb **d, VrTab **t, char *err, size_t errlen) {
+    if (!vt_inside(path)) return vu_fail(err, errlen, VU_E_OTHER, "no change is open");
+    if (vt_tx->failed) return vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed");
+    int rc = vt_find(vt_tx->r, path, d, t, err, errlen);
+    return rc ? rc : vr_segs(vt_tx->r, *t, err, errlen);
+}
+static void vt_touch(VTx *x, VrDb *d, VrTab *t) { vr_touch(x->r, d, t); x->touched = 1; }
+static int vt_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t ngroups, uint64_t rows, uint64_t *gen, char *err, size_t errlen) {
+    VrDb *d; VrTab *t;
+    if (vt_need_tx(path, &d, &t, err, errlen)) return -1;
+    VTx *x = vt_tx;
+    uint64_t bytes = 0;
+    for (uint32_t k = 0; k < n; k++) { V9Stat st; if (!v9_stat(files[k], &st)) bytes += (uint64_t)st.st_size; }
+    int wal = x->r->walfd >= 0 && !x->to_file && bytes < VWL_SMALL;
+    if (!wal && vt_to_file(x, err, errlen)) return -1;
+    for (uint32_t k = 0; k < n; k++) {
+        W5Seg s = {0};
+        s.row_start = row_start[k]; s.nrows = nrows[k]; s.group = groups ? groups[k] : 0; s.flags = flags ? flags[k] : 0;
+        if (vt_put_file(x, d, t, files[k], s, wal, err, errlen)) return -1;
+    }
+    if (ngroups > t->ngroups) t->ngroups = ngroups;
+    if (!t->ngroups) t->ngroups = 1;
+    t->rows = rows;
+    vt_touch(x, d, t);
+    if (vr_segs_ok(x->r, t, err, errlen)) return -1;                 /* what does not fit is found before it counts */
+    if (gen) *gen = t->gen;
+    return 0;
+}
+static int vt_replace(const char *path, const char *tmp, char *err, size_t errlen) {
+    VrDb *d; VrTab *t;
+    W5State st;
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_to_file(vt_tx, err, errlen) || w5box_state(tmp, &st, err, errlen)) return -1;
+    VTx *x = vt_tx;
+    box_Map m;
+    int rc = map_file(tmp, &m, err, errlen), mapped = !rc;
+    if (!rc) rc = vt_ready(x, err, errlen);
+    if (!rc) {
+        vr_let_go(x->r, t);
+        t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)st.nseg + 2) * sizeof *t->seg);
+        for (uint32_t k = 0; k < st.nseg && !rc; k++) {
+            W5Seg s = st.seg[k];
+            if (vr_put(x->r->fd, &x->pos, m.p + s.off, s.len, &s.off)) rc = VU_SYS(x->file);
+            s.reserved = 0;
+            t->seg[t->nseg++] = s; t->live += s.len;
+        }
+        t->rows = st.rows; t->ngroups = st.ngroups;
+        vt_touch(x, d, t);
+    }
+    if (mapped) unmap(&m);
+    free(st.seg);
+    if (rc) { vt_undo(path); return -1; }
+    v9_unlink(tmp);
+    return 0;
+}
+static int vt_settle(const char *path, W5Many **sp, char *err, size_t errlen) {
+    if (!vt_inside(path)) return edit_fail(err, errlen, "no change is open");
+    if (vt_tx->to_file || vt_tx->r->walfd < 0) return 0;
+    if (vt_to_file(vt_tx, err, errlen)) return -1;
+    w5set_close(*sp);                                                /* its segments have other places now */
+    return (*sp = w5set_open_ex(path, 2, 0, err, errlen)) ? 0 : -1;
+}
+
+/* ================================================================ 4. rules: the vcol.db block */
+
+#define VB_HEAD 48u
+#define VB_NODES 256
+#define VB_DEEP 32
+
+void vdb_block_free(VdbBlock *b) { if (b) { free(b->body); memset(b, 0, sizeof *b); } }
+static void vb_pack(const VdbBlock *b, WJBuf *o) {
+    uint8_t h[VB_HEAD] = {0};
+    uint32_t n = (uint32_t)b->len;
+    memcpy(h, "VDB5", 4); h[4] = 1; h[5] = (uint8_t)b->form; h[6] = (uint8_t)b->outer; h[7] = (uint8_t)b->inner;
+    memcpy(h + 8, b->id, 16); memcpy(h + 24, &b->version, 8); memcpy(h + 32, &b->flags, 4); memcpy(h + 36, &n, 4); memcpy(h + 40, &b->time_ms, 8);
+    wjb_put(o, h, VB_HEAD); wjb_put(o, b->body, b->len);
+}
+/* -> VU_OK; VU_E_UNSUPPORTED: made by a newer program: the table can be read, not written */
+static int vb_unpack(const uint8_t *p, uint64_t n, VdbBlock *b, char *err, size_t errlen) {
+    memset(b, 0, sizeof *b);
+    if (n < VB_HEAD || memcmp(p, "VDB5", 4)) return VR_BAD("bad vcol.db block");
+    uint32_t len = box_g32(p + 36);
+    if (p[4] != 1) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the rules of this table were written by a newer program");
+    b->form = p[5]; b->outer = p[6]; b->inner = p[7]; memcpy(b->id, p + 8, 16); b->version = box_g64(p + 24); b->flags = box_g32(p + 32); memcpy(&b->time_ms, p + 40, 8);
+    if (len > VR_JSON_MAX || len != n - VB_HEAD) return VR_BAD("bad vcol.db block: its length does not fit");
+    if (b->form < 1 || b->form > 2 || b->outer < 1 || b->outer > 2 || b->inner < 1 || b->inner > 3 || (b->flags & ~(uint32_t)VDB_F_COMPANION)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the rules of this table use something this program does not know");
+    b->body = vu_dup(p + VB_HEAD, len); b->len = len;
+    return VU_OK;
+}
+
+typedef struct { char *name; int not_null, ordered; int64_t values, shape, deflt; } VrCol;      /* nodes, -1: none */
+typedef struct { VNames col, to; uint32_t table; } VrFk;
+typedef struct VRules {
+    WJDoc d; int64_t root;
+    int code; char why[200];                                         /* not VU_OK: the table is not written */
+    int form, outer, inner; uint32_t flags; uint64_t version;
+    VNames *uniq; uint32_t nuniq; int has_key;                       /* the first one is the key when has_key */
+    VrCol *col; uint32_t ncol;
+    VrFk *fk; uint32_t nfk;
+    int64_t *chk; char **chk_name; uint32_t nchk;
+    char **by; uint32_t nby; int kind;                               /* partitioned: by these columns; 1 range, 2 list, 3 hash */
+} VRules;
+static void vrules_free(struct VRules *r) {
+    if (!r) return;
+    for (uint32_t k = 0; k < r->nuniq; k++) vnames_free(&r->uniq[k]);
+    for (uint32_t k = 0; k < r->ncol; k++) free(r->col[k].name);
+    for (uint32_t k = 0; k < r->nfk; k++) { vnames_free(&r->fk[k].col); vnames_free(&r->fk[k].to); }
+    for (uint32_t k = 0; k < r->nchk; k++) free(r->chk_name[k]);
+    free(r->uniq); free(r->col); free(r->fk); free(r->chk); free(r->chk_name);
+    wj_free(&r->d); free(r);
+}
+static char *vj_dup(const WJDoc *d, int64_t x) { return x >= 0 && d->node[x].t == WJ_STR ? vu_dup(d->text + d->node[x].v.s.a, (size_t)d->node[x].v.s.b) : NULL; }
+/* a list of different names, at least one */
+static int vj_names(const WJDoc *d, int64_t x, VNames *o) {
+    memset(o, 0, sizeof *o);
+    if (x < 0 || d->node[x].t != WJ_ARR || !d->node[x].n || d->node[x].n > 64) return -1;
+    o->c = (char **)edit_xcalloc((size_t)d->node[x].n * sizeof *o->c);
+    uint64_t c = (uint64_t)x + 1;
+    for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) {
+        if (!(o->c[k] = vj_dup(d, (int64_t)c))) return -1;
+        o->n = k + 1;
+        for (uint32_t q = 0; q < k; q++) if (!strcmp(o->c[q], o->c[k])) return -1;
+    }
+    return 0;
+}
+static int vj_known(const WJDoc *d, int64_t o, const char *const *keys, char *bad, size_t badlen) {      /* 1: only members of this list */
+    if (o < 0 || d->node[o].t != WJ_OBJ) { snprintf(bad, badlen, "not an object"); return 0; }
+    uint64_t *k, *v; uint32_t n = wj_items(d, (uint64_t)o, &k, &v), z;
+    int ok = 1;
+    for (uint32_t q = 0; q < n && ok; q++) {
+        for (z = 0; keys[z] && !ov_is(d, (int64_t)k[q], keys[z]); z++) {}
+        if (!keys[z]) { ok = 0; snprintf(bad, badlen, "%.*s", (int)(d->node[k[q]].v.s.b > 60 ? 60 : d->node[k[q]].v.s.b), d->text + d->node[k[q]].v.s.a); }
+    }
+    free(k); free(v);
+    return ok;
+}
+/* is this a test? value 1: an operand, which may be a constant, a column, length or type. -> 0, -1: broken, 1: not known here */
+static int vb_test_ok(const WJDoc *d, uint64_t x, int value, int deep, uint32_t *nodes) {
+    static const char *const cmp[] = {"eq", "ne", "lt", "le", "gt", "ge"};
+    if (deep > VB_DEEP || ++*nodes > VB_NODES) return -1;
+    const WJNode *n = &d->node[x];
+    if (n->t == WJ_OBJ) {
+        static const char *const keys[] = {"col", "path", NULL};
+        char t[8]; int64_t c = ov_get(d, (int64_t)x, "col"), p = ov_get(d, (int64_t)x, "path");
+        if (c < 0 || d->node[c].t != WJ_STR || !vj_known(d, (int64_t)x, keys, t, sizeof t)) return -1;
+        if (p >= 0) { if (d->node[p].t != WJ_ARR) return -1; uint64_t q = (uint64_t)p + 1; for (uint32_t k = 0; k < d->node[p].n; k++, q = wj_next(d, q)) if (d->node[q].t != WJ_STR && d->node[q].t != WJ_INT) return -1; }
+        return 0;                                                    /* as a test: a column of truth values */
+    }
+    if (n->t != WJ_ARR) return value || n->t == WJ_TRUE || n->t == WJ_FALSE ? 0 : -1;
+    if (!n->n || d->node[x + 1].t != WJ_STR) return -1;
+    int64_t op = (int64_t)x + 1;
+    uint32_t args = n->n - 1; uint64_t a = wj_next(d, x + 1);
+    int kids = 0, least = 1, most = 1;                               /* what the arguments are: 0 tests, 1 values */
+    if (ov_is(d, op, "length") || ov_is(d, op, "type")) { if (!value) return -1; kids = 1; }
+    else if (value) return -1;
+    else if (ov_is(d, op, "and") || ov_is(d, op, "or")) most = VB_NODES;
+    else if (ov_is(d, op, "not")) {}
+    else if (ov_is(d, op, "is_null") || ov_is(d, op, "not_null")) kids = 1;
+    else if (ov_is(d, op, "between")) { kids = 1; least = most = 3; }
+    else if (ov_is(d, op, "prefix")) { kids = 1; least = most = 2; }
+    else if (ov_is(d, op, "in")) { kids = 1; least = 2; most = VB_NODES; }
+    else {
+        int k = 0;
+        while (k < 6 && !ov_is(d, op, cmp[k])) k++;
+        if (k == 6) return 1;
+        kids = 1; least = most = 2;
+    }
+    if ((int)args < least || (int)args > most) return -1;
+    for (uint32_t k = 0; k < args; k++, a = wj_next(d, a)) { int r = vb_test_ok(d, a, kids, deep + 1, nodes); if (r) return r; }
+    return 0;
+}
+/* fn is called with every column name below x */
+static void vb_test_cols(const WJDoc *d, uint64_t x, void (*fn)(void *, const char *), void *ctx) {
+    if (d->node[x].t == WJ_OBJ) { char *c = vj_dup(d, ov_get(d, (int64_t)x, "col")); if (c) fn(ctx, c); free(c); return; }
+    if (d->node[x].t != WJ_ARR) return;
+    uint64_t c = x + 1;
+    for (uint32_t k = 0; k < d->node[x].n; k++, c = wj_next(d, c)) vb_test_cols(d, c, fn, ctx);
+}
+#define VB_NO(c, ...) do { r->code = (c); snprintf(r->why, sizeof r->why, __VA_ARGS__); return r; } while (0)
+static VRules *vb_rules(const VdbBlock *b) {
+    VRules *r = (VRules *)edit_xcalloc(sizeof *r);
+    char bad[80];
+    wj_init(&r->d);
+    r->form = b->form; r->outer = b->outer; r->inner = b->inner; r->flags = b->flags; r->version = b->version;
+    r->root = b->len ? wj_parse(&r->d, (const uint8_t *)b->body, b->len) : wj_parse(&r->d, (const uint8_t *)"{}", 2);
+    const WJDoc *d = &r->d;
+    static const char *const top[] = {"name", "key", "unique", "columns", "checks", "foreign", "view", "app", NULL};
+    static const char *const incol[] = {"not_null", "default", "values", "ordered", "shape", "as", "digits", "places", "source", "identity", NULL};
+    static const char *const infk[] = {"columns", "table", "to", "on_delete", "name", NULL};
+    static const char *const inchk[] = {"name", "test", NULL};
+    if (r->root < 0 || d->node[r->root].t != WJ_OBJ) VB_NO(VU_E_DATA, "the rules are not a JSON object");
+    if (!vj_known(d, r->root, top, bad, sizeof bad)) VB_NO(VU_E_UNSUPPORTED, "rules: '%s' is not known here", bad);
+    int64_t k = ov_get(d, r->root, "key"), u = ov_get(d, r->root, "unique"), c = ov_get(d, r->root, "columns"), f = ov_get(d, r->root, "foreign"), t = ov_get(d, r->root, "checks");
+    uint32_t nu = u >= 0 && d->node[u].t == WJ_ARR ? d->node[u].n : 0;
+    if (u >= 0 && d->node[u].t != WJ_ARR) VB_NO(VU_E_DATA, "rules: 'unique' is a list of lists of columns");
+    r->uniq = (VNames *)edit_xcalloc(((size_t)nu + 1) * sizeof *r->uniq);
+    if (k >= 0) { r->nuniq = 1; r->has_key = 1; if (vj_names(d, k, &r->uniq[0])) VB_NO(VU_E_DATA, "rules: 'key' is a list of different columns"); }
+    for (uint64_t q = nu ? (uint64_t)u + 1 : 0, z = 0; z < nu; z++, q = wj_next(d, q)) if (r->nuniq++, vj_names(d, (int64_t)q, &r->uniq[r->nuniq - 1])) VB_NO(VU_E_DATA, "rules: 'unique' is a list of lists of columns");
+    if (c >= 0) {
+        if (d->node[c].t != WJ_OBJ) VB_NO(VU_E_DATA, "rules: 'columns' is an object");
+        uint64_t *kk, *vv; uint32_t n = wj_items(d, (uint64_t)c, &kk, &vv);
+        r->col = (VrCol *)edit_xcalloc(((size_t)n + 1) * sizeof *r->col);
+        for (uint32_t q = 0; q < n && !r->code; q++) {
+            VrCol *o = &r->col[r->ncol++];
+            int64_t v = (int64_t)vv[q], nn;
+            o->name = vj_dup(d, (int64_t)kk[q]);
+            if (!vj_known(d, v, incol, bad, sizeof bad)) { r->code = VU_E_UNSUPPORTED; snprintf(r->why, sizeof r->why, "rules of column '%.60s': '%s' is not known here", o->name, bad); o->values = o->shape = o->deflt = -1; break; }
+            nn = ov_get(d, v, "not_null"); o->not_null = nn >= 0 && d->node[nn].t == WJ_TRUE;
+            nn = ov_get(d, v, "ordered"); o->ordered = nn >= 0 && d->node[nn].t == WJ_TRUE;
+            o->values = ov_get(d, v, "values"); o->shape = ov_get(d, v, "shape"); o->deflt = ov_get(d, v, "default");
+            if ((o->values >= 0 && d->node[o->values].t != WJ_ARR) || (o->shape >= 0 && d->node[o->shape].t != WJ_ARR)) { r->code = VU_E_DATA; snprintf(r->why, sizeof r->why, "rules of column '%.60s': 'values' and 'shape' are lists", o->name); }
+        }
+        free(kk); free(vv);
+        if (r->code) return r;
+    }
+    if (f >= 0) {
+        if (d->node[f].t != WJ_ARR) VB_NO(VU_E_DATA, "rules: 'foreign' is a list");
+        r->fk = (VrFk *)edit_xcalloc(((size_t)d->node[f].n + 1) * sizeof *r->fk);
+        uint64_t q = (uint64_t)f + 1;
+        for (uint32_t z = 0; z < d->node[f].n; z++, q = wj_next(d, q)) {
+            VrFk *o = &r->fk[r->nfk++];
+            int64_t tb = vj_int(d, (int64_t)q, "table", -1), od = ov_get(d, (int64_t)q, "on_delete");
+            if (!vj_known(d, (int64_t)q, infk, bad, sizeof bad)) VB_NO(VU_E_UNSUPPORTED, "foreign key: '%s' is not known here", bad);
+            if (od >= 0 && !ov_is(d, od, "restrict")) VB_NO(VU_E_UNSUPPORTED, "foreign key: only \"on_delete\": \"restrict\" is known here");
+            if (tb < 0 || vj_names(d, ov_get(d, (int64_t)q, "columns"), &o->col) || vj_names(d, ov_get(d, (int64_t)q, "to"), &o->to) || o->col.n != o->to.n) VB_NO(VU_E_DATA, "a foreign key needs \"columns\", the number of a \"table\" and as many columns \"to\"");
+            o->table = (uint32_t)tb;
+        }
+    }
+    if (t >= 0) {
+        if (d->node[t].t != WJ_ARR) VB_NO(VU_E_DATA, "rules: 'checks' is a list");
+        r->chk = (int64_t *)edit_xcalloc(((size_t)d->node[t].n + 1) * sizeof *r->chk); r->chk_name = (char **)edit_xcalloc(((size_t)d->node[t].n + 1) * sizeof *r->chk_name);
+        uint64_t q = (uint64_t)t + 1; uint32_t nodes = 0;
+        for (uint32_t z = 0; z < d->node[t].n; z++, q = wj_next(d, q)) {
+            int64_t e = ov_get(d, (int64_t)q, "test");
+            char *nm = vj_dup(d, ov_get(d, (int64_t)q, "name"));
+            r->chk_name[r->nchk] = nm ? nm : v9_strdup("check"); r->chk[r->nchk++] = e;
+            if (!vj_known(d, (int64_t)q, inchk, bad, sizeof bad)) VB_NO(VU_E_UNSUPPORTED, "check: '%s' is not known here", bad);
+            int s = e < 0 ? -1 : vb_test_ok(d, (uint64_t)e, 0, 0, &nodes);
+            if (s) VB_NO(s < 0 ? VU_E_DATA : VU_E_UNSUPPORTED, "check '%.60s': %s", r->chk_name[r->nchk - 1], s < 0 ? "this is no test (or it is too large)" : "a test that is not known here");
+        }
+    }
+    int64_t vw = ov_get(d, r->root, "view"), wh = ov_get(d, vw, "where");
+    uint32_t nodes = 0;
+    if (vw >= 0 && (d->node[vw].t != WJ_OBJ || (wh >= 0 && vb_test_ok(d, (uint64_t)wh, 0, 0, &nodes)))) VB_NO(VU_E_DATA, "rules: the main view has a \"select\" list and one test \"where\"");
+    return r;
+}
+static int vt_rules(const VReg *g, VrTab *t, VRules **out, char *err, size_t errlen) {
+    int rc = vr_head(g, t, err, errlen);
+    if (rc) return rc;
+    if (!t->rules) {
+        VdbBlock b;
+        char e[200] = "";
+        uint32_t j = box_g32(t->head), n = box_g32(t->head + 4);
+        if ((rc = vb_unpack(t->head + 8 + j, n, &b, e, sizeof e))) { t->rules = (VRules *)edit_xcalloc(sizeof *t->rules); wj_init(&t->rules->d); t->rules->root = -1; t->rules->code = rc; snprintf(t->rules->why, sizeof t->rules->why, "%s", e); }
+        else t->rules = vb_rules(&b);
+        vdb_block_free(&b);
+    }
+    *out = t->rules;
+    return VU_OK;
+}
+
+/* ---- values of a row, as a test sees them */
+enum { VC_NULL, VC_BOOL, VC_INT, VC_UINT, VC_FLOAT, VC_DEC, VC_DATE, VC_TEXT, VC_OTHER };       /* UINT: only above the largest int64 */
+typedef struct { int t; int64_t i; double f; int sc; const uint8_t *p; uint64_t n; const char *type; uint64_t len; } VCell;      /* sc: places or unit; len: of a list or object */
+static void vc_node(const WJDoc *d, uint64_t x, VCell *o) {
+    const WJNode *n = &d->node[x];
+    memset(o, 0, sizeof *o);
+    switch (n->t) {
+    case WJ_NULL: o->t = VC_NULL; o->type = "null"; break;
+    case WJ_FALSE: case WJ_TRUE: o->t = VC_BOOL; o->i = n->t == WJ_TRUE; o->type = "bool"; break;
+    case WJ_INT: o->t = VC_INT; o->i = n->v.i; o->type = "number"; break;
+    case WJ_FLOAT: o->t = VC_FLOAT; o->f = n->v.f; o->type = "number"; break;
+    case WJ_STR: case WJ_BIG:
+        o->t = VC_TEXT; o->p = d->text + n->v.s.a; o->n = n->v.s.b; o->type = n->t == WJ_BIG ? "number" : "text";
+        if (n->t == WJ_BIG) { VuField f = {.type = "u8"}; uint8_t v[8]; if (vu_cast(&f, o->p, o->n, v) == 8) { o->t = VC_UINT; memcpy(&o->i, v, 8); } else { char *z = vu_dup(o->p, (size_t)o->n); o->t = VC_FLOAT; o->f = strtod(z, NULL); free(z); } }
+        break;
+    default: o->t = VC_OTHER; o->type = n->t == WJ_ARR ? "list" : "object"; o->len = n->t == WJ_ARR ? n->n : n->n / 2;
+    }
+}
+static int vc_cell(const W5In *c, uint64_t r, WJBuf *tmp, VCell *o) {
+    memset(o, 0, sizeof *o);
+    o->type = "value";
+    if (vu_null(c, r)) { o->type = "null"; return 0; }
+    const uint8_t *v = (const uint8_t *)c->values;
+    switch (c->kind) {
+    case W5I_NUMBERS:
+        if (c->nk == 'b') { o->t = VC_BOOL; o->i = v[r] != 0; }
+        else if (c->nk == 'f') { o->t = VC_FLOAT; if (c->nw == 8) memcpy(&o->f, v + 8 * r, 8); else if (c->nw == 4) { float f; memcpy(&f, v + 4 * r, 4); o->f = f; } else { W5A a = w5a(c->values, c->rows, 2, 'f'); o->f = w5a_f(a, r); } }
+        else { W5A a = w5a(c->values, c->rows, c->nw, c->nk); o->t = VC_INT; o->i = c->nk == 'u' ? (int64_t)w5a_u(a, r) : w5a_i(a, r); if (c->nk == 'u' && o->i < 0) o->t = VC_UINT; }
+        return 0;
+    case W5I_DATETIME: o->t = VC_DATE; memcpy(&o->i, v + 8 * r, 8); o->sc = c->unit; return 0;
+    case W5I_DECIMAL: o->t = VC_DEC; memcpy(&o->i, v + 8 * r, 8); o->sc = c->places; return 0;
+    case W5I_ARRAY: case W5I_CLIPS: case W5I_FILES: o->t = VC_OTHER; return 0;
+    default:
+        o->t = VC_TEXT;
+        return vu_cell_text(c, r, tmp, &o->p, &o->n);
+    }
+}
+static int vc_dec(const uint8_t *p, uint64_t n, __int128 *v, int *sc) {      /* a number as text, exactly */
+    uint64_t i = 0; int neg = 0, dot = 0, dig = 0;
+    *v = 0; *sc = 0;
+    if (n && (p[0] == '-' || p[0] == '+')) neg = p[i++] == '-';
+    for (; i < n; i++) { if (p[i] == '.' && !dot) { dot = 1; continue; } if (p[i] < '0' || p[i] > '9' || ++dig > 36) return -1; *v = *v * 10 + (p[i] - '0'); *sc += dot; }
+    if (neg) *v = -*v;
+    return dig ? 0 : -1;
+}
+static int vc_exact(const VCell *a, __int128 *v, int *sc) {
+    *sc = 0;
+    if (a->t == VC_INT || a->t == VC_BOOL) *v = a->i;
+    else if (a->t == VC_UINT) *v = (__int128)(uint64_t)a->i;
+    else if (a->t == VC_DEC) { *v = a->i; *sc = a->sc; }
+    else return -1;
+    return 0;
+}
+/* -1, 0, 1; 2: cannot be compared */
+static int vc_cmp(const VCell *a, const VCell *b) {
+    __int128 x = 0, y = 0; int s = 0, t = 0;
+    if (a->t == VC_TEXT && b->t == VC_TEXT) { uint64_t m = a->n < b->n ? a->n : b->n; int c = m ? memcmp(a->p, b->p, (size_t)m) : 0; return c ? (c < 0 ? -1 : 1) : a->n < b->n ? -1 : a->n > b->n; }
+    if (a->t == VC_DATE || b->t == VC_DATE) {
+        if (a->t == VC_DATE && b->t == VC_DATE) {
+            if (a->sc == b->sc) return a->i < b->i ? -1 : a->i > b->i;
+            WJBuf o = {0};                                           /* different units: both in the finer one, by way of the text */
+            const VCell *lo = a->sc < b->sc ? a : b, *hi = lo == a ? b : a;
+            w5_iso(lo->i, lo->sc, &o);
+            VCell z = {.t = VC_TEXT, .p = o.p, .n = o.n};
+            int c = vc_cmp(hi, &z);
+            free(o.p);
+            return c == 2 ? 2 : lo == a ? -c : c;
+        }
+        const VCell *q = a->t == VC_DATE ? a : b, *z = q == a ? b : a;
+        int64_t v; int ok = 1, c;
+        if (z->t == VC_TEXT) v = w5_parse_datetime(z->p, z->n, q->sc, &ok); else if (z->t == VC_INT) v = z->i; else return 2;
+        if (!ok) return 2;
+        c = q->i < v ? -1 : q->i > v;
+        return q == a ? c : -c;
+    }
+    if (a->t == VC_TEXT || b->t == VC_TEXT) {                        /* large numbers and decimals are written as text */
+        const VCell *q = a->t == VC_TEXT ? b : a, *z = q == a ? b : a;
+        if (q->t == VC_NULL || q->t == VC_OTHER || q->t == VC_BOOL || vc_dec(z->p, z->n, &y, &t)) return 2;
+        if (q->t == VC_FLOAT) { double w = (double)y / pow(10, t); int c = q->f < w ? -1 : q->f > w ? 1 : q->f == w ? 0 : 2; return c == 2 ? 2 : q == a ? c : -c; }
+        if (vc_exact(q, &x, &s)) return 2;
+        while (s < t) { if (x > (((__int128)1) << 120) || x < -(((__int128)1) << 120)) return 2; x *= 10; s++; }
+        while (t < s) { if (y > (((__int128)1) << 120) || y < -(((__int128)1) << 120)) return 2; y *= 10; t++; }
+        int c = x < y ? -1 : x > y;
+        return q == a ? c : -c;
+    }
+    if (a->t == VC_OTHER || b->t == VC_OTHER || a->t == VC_NULL || b->t == VC_NULL || (a->t == VC_BOOL) != (b->t == VC_BOOL)) return 2;
+    if (!vc_exact(a, &x, &s) && !vc_exact(b, &y, &t)) { while (s < t) { x *= 10; s++; } while (t < s) { y *= 10; t++; } return x < y ? -1 : x > y; }
+    double f = a->t == VC_FLOAT ? a->f : (double)x / (vc_exact(a, &x, &s), pow(10, s)), g = 0;
+    if (a->t != VC_FLOAT) { vc_exact(a, &x, &s); f = (double)x / pow(10, s); }
+    if (b->t == VC_FLOAT) g = b->f; else { vc_exact(b, &y, &t); g = (double)y / pow(10, t); }
+    return f < g ? -1 : f > g ? 1 : f == g ? 0 : 2;
+}
+typedef struct { const VRules *r; const W5In *in; uint32_t n; W5Keep keep; char say[160]; } VEval;
+static int64_t ve_col(const VEval *e, const char *name) { return is_named(e->in, e->n, (const uint8_t *)name, (uint32_t)strlen(name)); }
+static int ve_value(VEval *e, uint64_t x, uint64_t row, VCell *o) {
+    const WJDoc *d = &e->r->d;
+    if (d->node[x].t == WJ_ARR) {                                    /* length, type */
+        VCell a;
+        if (ve_value(e, wj_next(d, x + 1), row, &a)) return -1;
+        memset(o, 0, sizeof *o);
+        if (ov_is(d, (int64_t)x + 1, "type")) { o->t = VC_TEXT; o->p = (const uint8_t *)a.type; o->n = strlen(a.type); return 0; }
+        if (a.t == VC_NULL) return 0;
+        o->t = VC_INT;
+        if (a.t == VC_TEXT) for (uint64_t k = 0; k < a.n; k++) o->i += (a.p[k] & 0xC0) != 0x80;      /* characters, not bytes */
+        else if (a.t == VC_OTHER) o->i = (int64_t)a.len;
+        else { snprintf(e->say, sizeof e->say, "a number has no length"); return -1; }
+        return 0;
+    }
+    if (d->node[x].t != WJ_OBJ) { vc_node(d, x, o); return 0; }
+    char *name = vj_dup(d, ov_get(d, (int64_t)x, "col"));
+    int64_t c = ve_col(e, name), p = ov_get(d, (int64_t)x, "path");
+    if (c < 0) { snprintf(e->say, sizeof e->say, "there is no column '%.80s'", name); free(name); return -1; }
+    free(name);
+    WJBuf *t = (WJBuf *)kalloc(&e->keep, sizeof *t);
+    memset(t, 0, sizeof *t);
+    const W5In *in = &e->in[c];
+    int bad = vc_cell(in, row, t, o);
+    if (t->p) edit_kept(&e->keep, t->p);
+    if (bad) { snprintf(e->say, sizeof e->say, "a value of this kind cannot be tested"); return -1; }
+    if (o->t == VC_NULL || (p < 0 && in->kind != W5I_DOCS && in->kind != W5I_TABLE)) return 0;
+    if (in->kind != W5I_DOCS && in->kind != W5I_TABLE) { snprintf(e->say, sizeof e->say, "only a document has a path"); return -1; }
+    WJDoc *j = (WJDoc *)edit_xmalloc(sizeof *j);
+    wj_init(j);
+    int64_t at = in->yaml ? wy_parse(j, o->p, o->n) : wj_parse(j, o->p, o->n);
+    if (at < 0) { wj_free(j); free(j); snprintf(e->say, sizeof e->say, "the document cannot be read"); return -1; }
+    if (p >= 0) {
+        uint64_t s = (uint64_t)p + 1;
+        for (uint32_t k = 0; k < d->node[p].n && at >= 0; k++, s = wj_next(d, s)) {
+            if (d->node[s].t == WJ_INT) { int64_t want = d->node[s].v.i; if (j->node[at].t != WJ_ARR || want < 0 || want >= (int64_t)j->node[at].n) { at = -1; break; } uint64_t q = (uint64_t)at + 1; while (want--) q = wj_next(j, q); at = (int64_t)q; }
+            else { char *key = vj_dup(d, (int64_t)s); at = strlen(key) == d->node[s].v.s.b ? ov_get(j, at, key) : -1; free(key); }
+        }
+    }
+    if (at < 0) { memset(o, 0, sizeof *o); o->type = "null"; }       /* not there */
+    else { vc_node(j, (uint64_t)at, o); if (o->p) o->p = (const uint8_t *)kdup(&e->keep, o->p, (size_t)o->n); }
+    wj_free(j); free(j);
+    return 0;
+}
+/* 0 no, 1 yes, 2 unknown (a null), -1 cannot be decided */
+static int ve_test(VEval *e, uint64_t x, uint64_t row) {
+    const WJDoc *d = &e->r->d;
+    VCell a, b;
+    if (d->node[x].t == WJ_TRUE) return 1;
+    if (d->node[x].t == WJ_FALSE) return 0;
+    if (d->node[x].t == WJ_OBJ) { if (ve_value(e, x, row, &a)) return -1; if (a.t == VC_NULL) return 2; if (a.t != VC_BOOL) { snprintf(e->say, sizeof e->say, "this is no truth value"); return -1; } return a.i != 0; }
+    int64_t op = (int64_t)x + 1;
+    uint32_t n = d->node[x].n - 1; uint64_t k = wj_next(d, x + 1);
+    int is_and = ov_is(d, op, "and");
+    if (is_and || ov_is(d, op, "or")) {
+        int r = is_and;
+        for (uint32_t q = 0; q < n; q++, k = wj_next(d, k)) { int z = ve_test(e, k, row); if (z < 0) return -1; if (z == !is_and) return z; if (z == 2) r = 2; }
+        return r;
+    }
+    if (ov_is(d, op, "not")) { int z = ve_test(e, k, row); return z == 0 ? 1 : z == 1 ? 0 : z; }
+    if (ve_value(e, k, row, &a)) return -1;
+    if (ov_is(d, op, "is_null")) return a.t == VC_NULL;
+    if (ov_is(d, op, "not_null")) return a.t != VC_NULL;
+    k = wj_next(d, k);
+    if (a.t == VC_NULL) return 2;
+    if (ov_is(d, op, "between")) {
+        int lo, hi;
+        if (ve_value(e, k, row, &b)) return -1;
+        lo = b.t == VC_NULL ? 3 : vc_cmp(&a, &b);
+        if (ve_value(e, wj_next(d, k), row, &b)) return -1;
+        hi = b.t == VC_NULL ? 3 : vc_cmp(&a, &b);
+        if (lo == 2 || hi == 2) goto no;
+        if (lo == -1 || hi == 1) return 0;
+        return lo == 3 || hi == 3 ? 2 : 1;
+    }
+    if (ov_is(d, op, "in")) {
+        int r = 0;
+        for (uint32_t q = 1; q < n; q++, k = wj_next(d, k)) { if (ve_value(e, k, row, &b)) return -1; if (b.t == VC_NULL) { r = 2; continue; } if (vc_cmp(&a, &b) == 0) return 1; }
+        return r;
+    }
+    if (ve_value(e, k, row, &b)) return -1;
+    if (b.t == VC_NULL) return 2;
+    if (ov_is(d, op, "prefix")) { if (a.t != VC_TEXT || b.t != VC_TEXT) goto no; return a.n >= b.n && !memcmp(a.p, b.p, (size_t)b.n); }
+    {
+        int c = vc_cmp(&a, &b), ne = ov_is(d, op, "ne");
+        if (ov_is(d, op, "eq")) return c == 0;
+        if (ne) return c != 0;
+        if (c == 2) { if (a.t == VC_FLOAT || b.t == VC_FLOAT) return 0; goto no; }      /* NaN is in no order */
+        return ov_is(d, op, "lt") ? c < 0 : ov_is(d, op, "le") ? c <= 0 : ov_is(d, op, "gt") ? c > 0 : c >= 0;
+    }
+no:
+    snprintf(e->say, sizeof e->say, "these two values cannot be compared");
+    return -1;
+}
+
+/* what the first rule that row r breaks is; 0: it breaks none. in: at least the columns that rules name; a column that is not there is not tested (some 1: nor are its checks) */
+typedef struct { char *rule; char detail[240]; } VBroke;
+typedef struct { const VEval *e; int all; } VHave;
+static void ve_have(void *p, const char *name) { VHave *h = (VHave *)p; if (ve_col(h->e, name) < 0) h->all = 0; }
+static int ve_row(VEval *e, uint64_t row, int some, char *rule, size_t rn, char *say, size_t sn) {
+    const VRules *r = e->r;
+    WJBuf t = {0};
+    int bad = 0;
+    for (uint32_t k = 0; k < r->ncol && !bad; k++) {
+        const VrCol *c = &r->col[k];
+        int64_t at = ve_col(e, c->name);
+        if (at < 0) continue;
+        const W5In *in = &e->in[at];
+        if (vu_null(in, row)) { if (c->not_null) { bad = 1; snprintf(rule, rn, "not_null"); snprintf(say, sn, "column '%.80s' has no value", c->name); } continue; }
+        if (c->values >= 0) {
+            VCell a, b; int hit = 0;
+            if (vc_cell(in, row, &t, &a)) hit = 1;
+            uint64_t q = (uint64_t)c->values + 1;
+            for (uint32_t z = 0; z < r->d.node[c->values].n && !hit; z++, q = wj_next(&r->d, q)) { vc_node(&r->d, q, &b); hit = vc_cmp(&a, &b) == 0; }
+            if (!hit) { bad = 1; snprintf(rule, rn, "values"); snprintf(say, sn, "column '%.80s' has a value that is not in its list", c->name); }
+        }
+        if (c->shape >= 0 && !bad && in->kind == W5I_ARRAY) {
+            const uint32_t *sh = in->arr.shape ? in->arr.shape : in->arr.shapes + row * in->arr.ndim;
+            uint64_t q = (uint64_t)c->shape + 1; int ok = r->d.node[c->shape].n == in->arr.ndim;
+            for (uint32_t z = 0; z < in->arr.ndim && ok; z++, q = wj_next(&r->d, q)) ok = r->d.node[q].t == WJ_NULL || (r->d.node[q].t == WJ_INT && r->d.node[q].v.i == (int64_t)sh[z]);      /* null: any length */
+            if (!ok) { bad = 1; snprintf(rule, rn, "shape"); snprintf(say, sn, "column '%.80s' has a value of another shape", c->name); }
+        }
+    }
+    if (r->has_key) for (uint32_t k = 0; k < r->uniq[0].n && !bad; k++) { int64_t at = ve_col(e, r->uniq[0].c[k]); if (at >= 0 && vu_null(&e->in[at], row)) { bad = 1; snprintf(rule, rn, "key"); snprintf(say, sn, "column '%.80s' of the key has no value", r->uniq[0].c[k]); } }
+    for (uint32_t k = 0; k < r->nchk && !bad; k++) {
+        VHave h = {e, 1};
+        if (some) { vb_test_cols(&r->d, (uint64_t)r->chk[k], ve_have, &h); if (!h.all) continue; }
+        int z = ve_test(e, (uint64_t)r->chk[k], row);
+        if (z == 0 || z < 0) { bad = 1; snprintf(rule, rn, "%.100s", r->chk_name[k]); snprintf(say, sn, "%s", z ? e->say : "the test is not true"); }
+    }
+    free(t.p);
+    if (e->keep.n) w5b_keep_free(&e->keep);
+    return bad;
+}
+int64_t vdb_check(const VdbBlock *b, const W5In *cols, uint32_t n, uint8_t *bad, char *err, size_t errlen) {
+    VU_ERR;
+    if (!b || (!cols && n)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    VRules *r = vb_rules(b);
+    int64_t count = 0;
+    if (r->code) count = vu_fail(err, errlen, r->code, "%s", r->why);
+    else {
+        VEval e = {.r = r, .in = cols, .n = n};
+        char rule[120], say[240];
+        for (uint64_t q = 0; n && q < cols[0].rows; q++) {
+            int z = ve_row(&e, q, 1, rule, sizeof rule, say, sizeof say);
+            if (bad) bad[q] = (uint8_t)z;
+            if (z && !count++) snprintf(err, errlen, "row %llu: %s: %s", (unsigned long long)q, rule, say);
+        }
+    }
+    vrules_free(r);
+    return count;
+}
+
+/* ---- the rules of a table while it is written */
+
+static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
+static __thread int vt_routing;                                      /* the rows at hand belong to the partition they are written to */
+static int vt_part_ok(const VReg *g, VrDb *d, const VrTab *t, const struct Change_ *c, char *err, size_t errlen);
+static __thread uint64_t vt_seen;                                    /* the schema version the rows of the change under way were tested with */
+#define VT_NO(code, ...) (vt_code = vu_fail(err, errlen, (code), __VA_ARGS__))
+static int vt_class(const char *err) { int c = vt_code ? vt_code : vu_classify(0, err); vt_code = 0; return c; }
+
+static uint32_t vt_root(const VrTab *t) { return t->parent != VR_NONE ? t->parent : t->no; }
+static int vt_has_parts(const VrDb *d, const VrTab *t) { for (uint32_t k = 0; k < d->nt; k++) if (d->t[k].parent == t->no) return 1; return 0; }
+static int vt_parted(const VrTab *t) { WJDoc j; int64_t x = vt_json(t, &j); int r = ov_is(&j, ov_get(&j, ov_get(&j, x, "storage"), "layout"), "partitioned"); wj_free(&j); return r; }
+/* every column the rules speak of. view: also those of the main view */
+static void vb_names(const VRules *r, int view, VNames *o) {
+    const WJDoc *d = &r->d;
+    for (uint32_t k = 0; k < r->ncol; k++) vn_add(o, r->col[k].name);
+    for (uint32_t k = 0; k < r->nuniq; k++) for (uint32_t q = 0; q < r->uniq[k].n; q++) vn_add(o, r->uniq[k].c[q]);
+    for (uint32_t k = 0; k < r->nfk; k++) for (uint32_t q = 0; q < r->fk[k].col.n; q++) vn_add(o, r->fk[k].col.c[q]);
+    for (uint32_t k = 0; k < r->nchk; k++) vb_test_cols(d, (uint64_t)r->chk[k], vn_add, o);
+    int64_t v = view ? ov_get(d, r->root, "view") : -1, s = ov_get(d, v, "select"), w = ov_get(d, v, "where");
+    if (s >= 0 && d->node[s].t == WJ_ARR) { uint64_t c = (uint64_t)s + 1; for (uint32_t k = 0; k < d->node[s].n; k++, c = wj_next(d, c)) if (d->node[c].t == WJ_OBJ) vb_test_cols(d, c, vn_add, o); }
+    if (w >= 0) vb_test_cols(d, (uint64_t)w, vn_add, o);
+}
+static int vt_row_rules(const VRules *r) { return r->ncol || r->nchk || r->has_key; }
+static int vt_rows_ok(const VRules *r, const W5In *in, uint32_t n, uint64_t first, const char *table, char *err, size_t errlen) {
+    VEval e = {.r = r, .in = in, .n = n};
+    char rule[120], say[240];
+    if (!vt_row_rules(r) || !n) return VU_OK;
+    for (uint64_t q = 0; q < in[0].rows; q++) if (ve_row(&e, q, 0, rule, sizeof rule, say, sizeof say)) return VT_NO(VU_E_DATA, "table '%s', row %llu: %s: %s", table, VU_U(first + q), rule, say);
+    return VU_OK;
+}
+
+typedef struct { W5In *in; uint32_t n; uint64_t rows; W5Keep keep; } VRows;
+static void vt_rows_free(VRows *v) { free(v->in); w5b_keep_free(&v->keep); memset(v, 0, sizeof *v); }
+static int vt_rows_get(W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *ids, uint64_t start, uint64_t n, VRows *o, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
+    W5Val *v = (W5Val *)edit_xcalloc(((size_t)nc + 1) * sizeof *v);
+    o->in = (W5In *)edit_xcalloc(((size_t)nc + 1) * sizeof *o->in); o->n = nc; o->rows = n;
+    int rc = !nc ? 0 : ids ? w5set_take(s, cols, nc, ids, n, v, err, errlen) : w5set_read_columns(s, cols, nc, start, n, 1, v, err, errlen), got = !rc;
+    for (uint32_t k = 0; k < nc && got; k++) { uint32_t lc; W5R *r0 = w5set_home(s, cols[k], &lc); if (!rc) rc = val_in(r0, lc, &v[k], &o->in[k], &o->keep, err, errlen); w5v_free(&v[k]); }
+    free(v);
+    if (rc) vt_rows_free(o);
+    return rc ? -1 : 0;
+}
+static uint32_t *vt_cols(const W5Many *s, const VNames *n, char *err, size_t errlen) {
+    uint32_t *c = (uint32_t *)edit_xmalloc(((size_t)n->n + 1) * 4);
+    for (uint32_t k = 0; k < n->n; k++) {
+        int64_t x = w5set_find_name(s, (const uint8_t *)n->c[k], (uint32_t)strlen(n->c[k]));
+        if (x < 0) { free(c); VT_NO(VU_E_SCHEMA, "the rules name a column '%s' that the table does not have", n->c[k]); return NULL; }
+        c[k] = (uint32_t)x;
+    }
+    return c;
+}
+static int vt_in_cols(const W5In *in, uint32_t n, const VNames *names, const W5In **out, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < names->n; k++) {
+        int x = is_named(in, n, (const uint8_t *)names->c[k], (uint32_t)strlen(names->c[k]));
+        if (x < 0) return VT_NO(VU_E_SCHEMA, "column '%s' is missing", names->c[k]);
+        out[k] = &in[x];
+    }
+    return VU_OK;
+}
+/* the values of several columns of one row as bytes: equal bytes, equal values. 1; 0: one of them is null; -1: no key type */
+static int vk_of(const W5In *const *c, uint32_t n, uint64_t r, WJBuf *b) {
+    static const W5Val none;
+    b->n = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        uint8_t kb[24]; const uint8_t *p; uint64_t l;
+        int got = vu_null(c[k], r) ? 0 : ups_key_in(c[k], r, &none, kb, &p, &l);
+        if (got <= 0) return got;
+        wjb_put(b, &l, 8); wjb_put(b, p, l);
+    }
+    return 1;
+}
+static int vk_add(W5Map *m, const W5In *const *c, uint32_t n, uint64_t rows, int once, uint64_t *twice, char *err, size_t errlen) {
+    WJBuf b = {0};
+    int rc = VU_OK;
+    for (uint64_t r = 0; r < rows && !rc; r++) {
+        int got = vk_of(c, n, r, &b), added = 1;
+        if (got < 0) rc = VT_NO(VU_E_UNSUPPORTED, "a column of this type cannot be part of a key");
+        else if (got) w5map_put(m, b.p, b.n, &added);
+        if (!added && once) { *twice = r; rc = 1; }
+    }
+    free(b.p);
+    return rc;
+}
+/* how often each key is in the table; row: the last row that has it */
+static int vk_count(W5Many *s, const VNames *cols, const W5Map *m, uint32_t *count, uint64_t *row, char *err, size_t errlen) {
+    if (!m->n) return VU_OK;
+    uint32_t *c = vt_cols(s, cols, err, errlen);
+    if (!c) return VU_E_SCHEMA;
+    const W5In **p = (const W5In **)edit_xmalloc(((size_t)cols->n + 1) * sizeof *p);
+    WJBuf b = {0};
+    int rc = VU_OK;
+    for (uint64_t at = 0; at < s->rows && !rc; at += KEY_BATCH) {
+        VRows v;
+        if (vt_rows_get(s, c, cols->n, NULL, at, s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+        for (uint32_t k = 0; k < cols->n; k++) p[k] = &v.in[k];
+        for (uint64_t r = 0; r < v.rows; r++) {
+            int64_t e = vk_of(p, cols->n, r, &b) == 1 ? w5map_get(m, b.p, b.n) : -1;
+            if (e >= 0) { count[e]++; if (row) row[e] = at + r; }
+        }
+        vt_rows_free(&v);
+    }
+    free(b.p); free(p); free(c);
+    return rc;
+}
+static void vn_text(const VNames *n, WJBuf *o) { for (uint32_t k = 0; k < n->n; k++) { if (k) vu_s(o, ", "); vu_s(o, n->c[k]); } wjb_put(o, "", 1); }
+
+/* what has to be looked up when the change is complete */
+static VPend *vt_pend(VTx *x, int parent, uint32_t db, uint32_t child, uint32_t up, const VrFk *f) {
+    for (uint32_t k = 0; k < x->npend; k++) {
+        VPend *p = &x->pend[k];
+        int same = p->parent == parent && p->db == db && p->child == child && p->up == up && p->ccol.n == f->col.n;
+        for (uint32_t q = 0; q < f->col.n && same; q++) same = !strcmp(p->ccol.c[q], f->col.c[q]) && !strcmp(p->pcol.c[q], f->to.c[q]);
+        if (same) return p;
+    }
+    x->pend = (VPend *)conv_xrealloc(x->pend, ((size_t)x->npend + 1) * sizeof *x->pend);
+    VPend *p = &x->pend[x->npend++];
+    memset(p, 0, sizeof *p);
+    p->parent = parent; p->db = db; p->child = child; p->up = up;
+    for (uint32_t q = 0; q < f->col.n; q++) { vn_add(&p->ccol, f->col.c[q]); vn_add(&p->pcol, f->to.c[q]); }
+    w5map_init(&p->keys);
+    return p;
+}
+static W5Many *vt_open_tab(const char *file, const VReg *r, VrDb *d, VrTab *t, char *err, size_t errlen) {
+    if (vr_db_name(r, d, err, errlen) || vr_head(r, t, err, errlen)) return NULL;
+    char *a = vdb_address(file, d->name, t->name);
+    W5Many *s = w5set_open_ex(a, 2, !vt_inside(a), err, errlen);
+    free(a);
+    return s;
+}
+/* the same over a table with all its partitions */
+static int vk_count_all(const char *file, const VReg *r, VrDb *d, uint32_t no, const VNames *cols, const W5Map *m, uint32_t *count, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < d->nt; k++) {
+        if (vt_root(&d->t[k]) != no || !d->t[k].nseg) continue;
+        W5Many *s = vt_open_tab(file, r, d, &d->t[k], err, errlen);
+        if (!s) return vu_classify(0, err);
+        int rc = vk_count(s, cols, m, count, NULL, err, errlen);
+        w5set_close(s);
+        if (rc) return rc;
+    }
+    return VU_OK;
+}
+/* -> how many of the keys break the foreign key, < 0: error */
+static int64_t vt_pend_test(const char *file, const VReg *r, const VPend *p, char *err, size_t errlen) {
+    if (!p->keys.n) return 0;
+    VrDb *d = vr_find_db_no(r, p->db);
+    if (!d || vr_db_in(r, d, err, errlen)) return d ? VU_E_CORRUPT : 0;
+    if (!vr_find_no(d, p->child)) return 0;                          /* the child is gone too */
+    uint32_t *up = (uint32_t *)edit_xcalloc((size_t)p->keys.n * 4 + 4), *down = (uint32_t *)edit_xcalloc((size_t)p->keys.n * 4 + 4);
+    int64_t bad = 0, missing = 0;
+    int rc = vk_count_all(file, r, d, p->up, &p->pcol, &p->keys, up, err, errlen);
+    for (uint64_t k = 0; k < p->keys.n; k++) missing += !up[k];
+    if (!rc && p->parent && missing) rc = vk_count_all(file, r, d, p->child, &p->ccol, &p->keys, down, err, errlen);
+    for (uint64_t k = 0; k < p->keys.n && !rc; k++) bad += !up[k] && (!p->parent || down[k]);
+    free(up); free(down);
+    return rc ? rc : bad;
+}
+static int vt_references(VTx *x, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < x->npend; k++) {
+        const VPend *p = &x->pend[k];
+        int64_t bad = vt_pend_test(x->file, x->r, p, err, errlen);
+        if (bad < 0) return (int)bad;
+        if (!bad) continue;
+        VrDb *d = vr_find_db_no(x->r, p->db);
+        VrTab *c = vr_find_no(d, p->child), *u = vr_find_no(d, p->up);
+        if (vr_head(x->r, c, err, errlen) || (u && vr_head(x->r, u, err, errlen))) return VU_E_CORRUPT;
+        WJBuf cn = {0};
+        vn_text(&p->ccol, &cn);
+        int rc = p->parent ? VT_NO(VU_E_DATA, "foreign key: rows of table '%s' (%s) still point to %lld values that would go from table '%s'", c->name, (const char *)cn.p, (long long)bad, u ? u->name : "?")
+                           : VT_NO(VU_E_DATA, "foreign key: %lld values of table '%s' (%s) are not in table '%s'", (long long)bad, c->name, (const char *)cn.p, u ? u->name : "?");
+        free(cn.p);
+        return rc;
+    }
+    return VU_OK;
+}
+
+/* a table that others point to: the values of these rows (ids NULL: all) go, or may change. only: columns that change, NULL: the rows go */
+static int vt_values_go(VTx *x, VrDb *d, VrTab *t, W5Many *s, const uint64_t *ids, uint64_t n, const W5In *only, uint32_t nonly, char *err, size_t errlen) {
+    int rc = VU_OK;
+    uint32_t me = vt_root(t);
+    for (uint32_t k = 0; k < d->nt && !rc; k++) {
+        VrTab *c = &d->t[k];
+        VRules *r;
+        if (c->parent != VR_NONE) continue;
+        if ((rc = vt_rules(x->r, c, &r, err, errlen))) return rc;
+        for (uint32_t f = 0; f < r->nfk && !rc; f++) {
+            if (r->fk[f].table != me) continue;
+            int hit = !only;
+            for (uint32_t q = 0; q < r->fk[f].to.n && !hit; q++) hit = is_named(only, nonly, (const uint8_t *)r->fk[f].to.c[q], (uint32_t)strlen(r->fk[f].to.c[q])) >= 0;
+            if (!hit) continue;
+            uint32_t *cols = vt_cols(s, &r->fk[f].to, err, errlen);
+            if (!cols) return VU_E_SCHEMA;
+            VPend *p = vt_pend(x, 1, d->no, c->no, me, &r->fk[f]);
+            const W5In **in = (const W5In **)edit_xmalloc(((size_t)r->fk[f].to.n + 1) * sizeof *in);
+            uint64_t all = ids ? n : s->rows;
+            for (uint64_t at = 0; at < all && !rc; at += KEY_BATCH) {
+                VRows v;
+                uint64_t m = all - at < KEY_BATCH ? all - at : KEY_BATCH;
+                if (vt_rows_get(s, cols, r->fk[f].to.n, ids ? ids + at : NULL, at, m, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+                for (uint32_t q = 0; q < r->fk[f].to.n; q++) in[q] = &v.in[q];
+                rc = vk_add(&p->keys, in, r->fk[f].to.n, m, 0, NULL, err, errlen);
+                vt_rows_free(&v);
+            }
+            free(in); free(cols);
+        }
+    }
+    return rc;
+}
+/* the foreign keys of the table itself, for these rows of it */
+static int vt_values_come(VTx *x, VrDb *d, VrTab *t, const VRules *r, const W5In *in, uint32_t n, const W5In *only, uint32_t nonly, char *err, size_t errlen) {
+    int rc = VU_OK;
+    for (uint32_t f = 0; f < r->nfk && !rc; f++) {
+        int hit = !only;
+        for (uint32_t q = 0; q < r->fk[f].col.n && !hit; q++) hit = is_named(only, nonly, (const uint8_t *)r->fk[f].col.c[q], (uint32_t)strlen(r->fk[f].col.c[q])) >= 0;
+        if (!hit) continue;
+        const W5In **c = (const W5In **)edit_xmalloc(((size_t)r->fk[f].col.n + 1) * sizeof *c);
+        if (!(rc = vt_in_cols(in, n, &r->fk[f].col, c, err, errlen))) rc = vk_add(&vt_pend(x, 0, d->no, vt_root(t), r->fk[f].table, &r->fk[f])->keys, c, r->fk[f].col.n, c[0]->rows, 0, NULL, err, errlen);
+        free(c);
+    }
+    return rc;
+}
+
+static int vt_structured(const char *type) {
+    static const char *const other[] = {"json", "yaml", "table", "vector", "matrix", "tensor", "image", "video", "audio", "av"};
+    for (size_t k = 0; k < sizeof other / sizeof *other; k++) if (!strcmp(type, other[k])) return 0;
+    return 1;
+}
+static int vt_inner(const VRules *r, const VuField *f, char *err, size_t errlen) {
+    if (r->inner == VDB_BOTH) return VU_OK;
+    for (uint32_t k = 0; r->has_key && k < r->uniq[0].n; k++) if (strlen(r->uniq[0].c[k]) == f->name_len && !memcmp(r->uniq[0].c[k], f->name, f->name_len)) return VU_OK;
+    if (vt_structured(f->type) == (r->inner == VDB_STRUCTURED)) return VU_OK;
+    return VT_NO(VU_E_SCHEMA, "column '%.*s' has the type %s, but this table is for %s columns only", (int)f->name_len, f->name, f->type, r->inner == VDB_STRUCTURED ? "structured" : "unstructured");
+}
+/* do rules and columns go together? */
+static int vt_fit(const VRules *r, const VuSchema *s, char *err, size_t errlen) {
+    if (r->code) return VT_NO(r->code, "%s", r->why);
+    int rc = VU_OK;
+    if (!s->n) return VU_OK;                                         /* the columns are not known yet: the first rows say them */
+    VNames n = {0};
+    vb_names(r, 1, &n);
+    for (uint32_t k = 0; k < n.n && !rc; k++) if (vu_schema_find(s, n.c[k], strlen(n.c[k])) < 0) rc = VT_NO(VU_E_SCHEMA, "the rules name a column '%s' that the table does not have", n.c[k]);
+    vnames_free(&n);
+    for (uint32_t k = 0; k < s->n && !rc; k++) rc = vt_inner(r, &s->f[k], err, errlen);
+    for (uint32_t k = 0; k < r->nuniq && !rc; k++) for (uint32_t q = 0; q < r->uniq[k].n && !rc; q++) if (!vt_structured(s->f[vu_schema_find(s, r->uniq[k].c[q], strlen(r->uniq[k].c[q]))].type)) rc = VT_NO(VU_E_SCHEMA, "column '%s' cannot be part of a key: its type has no order", r->uniq[k].c[q]);
+    return rc;
+}
+static int vt_schema(W5Many *s, VuSchema *o, char *err, size_t errlen) {      /* as vu_schema_of, without a look into the documents */
+    memset(o, 0, sizeof *o);
+    for (uint32_t c = 0; c < w5set_ncols(s); c++) {
+        W5ColInfo in;
+        if (w5set_col_info(s, c, &in)) { vu_schema_free(o); return vu_fail(err, errlen, VU_E_OTHER, "column %u cannot be described", c); }
+        VuField *f = vu_field_new(o, in.name, in.name_len);
+        int u = w5set_dt_unit(s, c);
+        snprintf(f->type, sizeof f->type, "%s", u >= 0 ? "datetime" : w5r_type_name(in.dtype));
+        if (u >= 0) f->unit = u;
+        if (in.dtype >= W5T_DECIMAL) f->places = (int)(in.dtype - W5T_DECIMAL);
+        f->nullable = 1;
+    }
+    return VU_OK;
+}
+static void vt_schema_in(const W5In *in, uint32_t n, VuSchema *o) {
+    memset(o, 0, sizeof *o);
+    for (uint32_t k = 0; k < n; k++) {
+        VuField t, *f = vu_field_new(o, in[k].name, in[k].name_len);
+        vu_in_field(&in[k], &t);
+        memcpy(f->type, t.type, sizeof f->type); f->unit = t.unit; f->places = t.places; f->nullable = 1;
+    }
+}
+/* the columns of a table: from its segments, or as the head declares them. n = 0: nobody has said yet */
+static int vt_fields(const char *file, const VReg *r, VrDb *d, VrTab *t, VuSchema *o, char *err, size_t errlen) {
+    memset(o, 0, sizeof *o);
+    int rc = vr_head(r, t, err, errlen);
+    if (rc) return rc;
+    if (t->nseg) {
+        W5Many *s = vt_open_tab(file, r, d, t, err, errlen);
+        if (!s) return vu_classify(0, err);
+        rc = vt_schema(s, o, err, errlen);
+        w5set_close(s);
+        return rc;
+    }
+    if (t->parent != VR_NONE) { VrTab *up = vr_find_no(d, t->parent); return up ? vt_fields(file, r, d, up, o, err, errlen) : VR_BAD("a partition without its table"); }
+    WJDoc j; int64_t x = vt_json(t, &j), c = ov_get(&j, x, "columns");
+    WJBuf b = {0};
+    if (c >= 0) { wj_dump(&j, (uint64_t)c, 0, &b); rc = vu_schema_parse(b.p, b.n, o, err, errlen); }
+    free(b.p); wj_free(&j);
+    return rc;
+}
+static void vt_declare(VrTab *t, const VuSchema *s) {                 /* NULL: the segments say it now */
+    WJBuf b = {0};
+    if (s) vu_schema_json(s, &b);
+    vr_head_member(t, "columns", s ? (const char *)b.p : NULL, b.n);
+    free(b.p);
+}
+
+static int vt_may_write(const VReg *g, const char *path, VrTab *t, VRules **out, char *err, size_t errlen) {
+    int rc = vt_rules(g, t, out, err, errlen);
+    if (rc) return rc;
+    if ((*out)->code) return VT_NO((*out)->code, "table '%s' cannot be written: %s", t->name, (*out)->why);
+    if (((*out)->flags & VDB_F_COMPANION) && !vt_no_companion) {
+        char *f = vt_file(path), *c = vu_join(f, ".db");
+        V9Stat st;
+        int gone = v9_stat(c, &st);
+        free(f); free(c);
+        if (gone) return VT_NO(VU_E_NOTFOUND, "table '%s' expects a companion file (.db) beside its file, and there is none: it is not written without it", t->name);
+    }
+    return VU_OK;
+}
+static int vt_strict(const char *path) {
+    char e[8]; int own, r = 1; VrDb *d; VrTab *t; VRules *u;
+    VReg *g = vt_reg(path, &own, e, sizeof e);
+    if (g && !vt_find(g, path, &d, &t, e, sizeof e) && !vt_rules(g, t, &u, e, sizeof e)) r = u->nuniq || u->nfk;
+    if (g && own) vr_free(g);
+    return r;
+}
+static int vt_before(const char *path, W5Many *s, const struct Change_ *c, char *err, size_t errlen) {
+    int own; VrDb *d; VrTab *t; VRules *r;
+    vt_code = 0;
+    VReg *g = vt_reg(path, &own, err, errlen);
+    if (!g) return -1;
+    int rc = vt_find(g, path, &d, &t, err, errlen);
+    if (!rc) rc = vt_may_write(g, path, t, &r, err, errlen);
+    if (!rc) vt_seen = r->version;
+    if (!rc && t->parent != VR_NONE) rc = vt_part_ok(g, d, t, c, err, errlen);
+    if (!rc && c->rows) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, t->name, err, errlen);
+    for (uint32_t k = 0; !rc && k < c->ncols; k++) { VuField f; vu_in_field(&c->cols[k], &f); rc = vt_inner(r, &f, err, errlen); }
+    if (!rc && (c->ndrop || c->ncols) && t->parent != VR_NONE) rc = VT_NO(VU_E_UNSUPPORTED, "the columns of a partitioned table cannot change yet");
+    if (!rc && c->ndrop) {
+        VNames n = {0};
+        vb_names(r, 1, &n);
+        for (uint32_t k = 0; k < c->ndrop && !rc; k++) if (vn_has(&n, c->drop[k])) rc = VT_NO(VU_E_SCHEMA, "column '%s' is part of the rules of table '%s': change the rules first", c->drop[k], t->name);
+        vnames_free(&n);
+        for (uint32_t k = 0; k < d->nt && !rc; k++) {
+            VRules *u;
+            if ((rc = vt_rules(g, &d->t[k], &u, err, errlen))) break;
+            for (uint32_t f = 0; f < u->nfk && !rc; f++) for (uint32_t q = 0; q < c->ndrop && !rc; q++) if (u->fk[f].table == t->no && vn_has(&u->fk[f].to, c->drop[q])) rc = VT_NO(VU_E_SCHEMA, "a foreign key of table '%s' points to column '%s'", d->t[k].name, c->drop[q]);
+        }
+    }
+    if (!rc && !own) {
+        if (c->ndel) rc = vt_values_go(vt_tx, d, t, s, c->del, c->ndel, NULL, 0, err, errlen);
+        for (uint32_t z = 0; z < c->nset && !rc; z++) rc = vt_values_go(vt_tx, d, t, s, c->set[z].pos, c->set[z].n, c->set[z].set, c->set[z].nset, err, errlen);
+    }
+    if (own) vr_free(g);
+    return rc ? -1 : 0;
+}
+typedef struct { WJBuf *json; int64_t bad; const char *db, *table; int more; } VSay;      /* json NULL: the first broken rule ends it */
+static int vt_say(VSay *y, int64_t row, const char *rule, const char *detail, char *err, size_t errlen) {
+    y->bad++;
+    if (!y->json) return row >= 0 ? VT_NO(VU_E_DATA, "table '%s', row %lld: %s: %s", y->table, (long long)row, rule, detail) : VT_NO(VU_E_DATA, "table '%s': %s: %s", y->table, rule, detail);
+    if (y->bad > 1000) { y->more = 1; return VU_OK; }                /* counted, but not listed */
+    vu_s(y->json, y->json->n > 1 ? ",{\"database\":" : "{\"database\":"); vu_q(y->json, y->db); vu_s(y->json, ",\"table\":"); vu_q(y->json, y->table);
+    vu_s(y->json, ",\"rule\":"); vu_q(y->json, rule);
+    if (row >= 0) vu_f(y->json, ",\"row\":%lld", (long long)row);
+    vu_s(y->json, ",\"detail\":"); vu_q(y->json, detail); vu_s(y->json, "}");
+    return VU_OK;
+}
+/* every rule on every row. x: foreign keys wait for the end of the change; NULL: they are looked up now */
+static int vt_all_rows(VTx *x, const char *file, const VReg *g, VrDb *d, VrTab *t, const VRules *r, W5Many *s, VSay *y, char *err, size_t errlen) {
+    VNames names = {0};
+    VTx alone = {0};
+    vb_names(r, 0, &names);
+    uint32_t *c = vt_cols(s, &names, err, errlen);
+    int rc = c ? VU_OK : VU_E_SCHEMA;
+    W5Map *seen = (W5Map *)edit_xcalloc(((size_t)r->nuniq + 1) * sizeof *seen);
+    for (uint32_t k = 0; k < r->nuniq; k++) w5map_init(&seen[k]);
+    for (uint64_t at = 0; at < s->rows && !rc && names.n; at += 65536) {
+        VRows v;
+        if (vt_rows_get(s, c, names.n, NULL, at, s->rows - at < 65536 ? s->rows - at : 65536, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+        VEval e = {.r = r, .in = v.in, .n = v.n};
+        char rule[120], say[240];
+        for (uint64_t q = 0; q < v.rows && !rc; q++) if (vt_row_rules(r) && ve_row(&e, q, 0, rule, sizeof rule, say, sizeof say)) rc = vt_say(y, (int64_t)(at + q), rule, say, err, errlen);
+        for (uint32_t k = 0; k < r->nuniq && !rc; k++) {
+            const W5In *in[64]; WJBuf b = {0}, nm = {0};
+            rc = vt_in_cols(v.in, v.n, &r->uniq[k], in, err, errlen);
+            vn_text(&r->uniq[k], &nm);
+            for (uint64_t q = 0; q < v.rows && !rc; q++) {
+                int got = vk_of(in, r->uniq[k].n, q, &b), added = 1;
+                if (got < 0) rc = VT_NO(VU_E_UNSUPPORTED, "a column of this type cannot be part of a key");
+                else if (got) w5map_put(&seen[k], b.p, b.n, &added);
+                if (!added) { snprintf(say, sizeof say, "the value of (%.180s) is there more than once", (const char *)nm.p); rc = vt_say(y, (int64_t)(at + q), !k && r->has_key ? "key" : "unique", say, err, errlen); }
+            }
+            free(b.p); free(nm.p);
+        }
+        if (!rc) rc = vt_values_come(x ? x : &alone, d, t, r, v.in, v.n, NULL, 0, err, errlen);
+        vt_rows_free(&v);
+    }
+    for (uint32_t k = 0; k < alone.npend && !rc; k++) {
+        int64_t bad = vt_pend_test(file, g, &alone.pend[k], err, errlen);
+        if (bad < 0) rc = (int)bad;
+        else if (bad) { char say[120]; snprintf(say, sizeof say, "%lld values are not in table number %u", (long long)bad, alone.pend[k].up); rc = vt_say(y, -1, "foreign", say, err, errlen); }
+    }
+    vt_pend_free(&alone);
+    for (uint32_t k = 0; k < r->nuniq; k++) w5map_free(&seen[k]);
+    free(seen); free(c); vnames_free(&names);
+    return rc;
+}
+static int vt_all_ok(VTx *x, VrDb *d, VrTab *t, const VRules *r, char *err, size_t errlen) {
+    if (!t->nseg || !(vt_row_rules(r) || r->nuniq || r->nfk)) return VU_OK;
+    W5Many *s = vt_open_tab(x->file, x->r, d, t, err, errlen);
+    if (!s) return vu_classify(0, err);
+    VSay y = {.db = d->name, .table = t->name};
+    int rc = vt_all_rows(x, x->file, x->r, d, t, r, s, &y, err, errlen);
+    w5set_close(s);
+    return rc;
+}
+/* rows ids (NULL: from first to the end) are new or changed: no key of theirs may be there twice */
+static int vt_unique(W5Many *s, const VRules *r, const char *table, const uint8_t *which, const uint64_t *ids, uint64_t nids, uint64_t first, char *err, size_t errlen) {
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < r->nuniq && !rc; k++) {
+        const VNames *u = &r->uniq[k];
+        if (which && !which[k]) continue;
+        uint32_t *c = vt_cols(s, u, err, errlen);
+        if (!c) return VU_E_SCHEMA;
+        W5Map m; w5map_init(&m);
+        const W5In *in[64];
+        uint64_t n = ids ? nids : s->rows - first;
+        for (uint64_t at = 0; at < n && !rc; at += KEY_BATCH) {
+            VRows v; uint64_t z = n - at < KEY_BATCH ? n - at : KEY_BATCH;
+            if (vt_rows_get(s, c, u->n, ids ? ids + at : NULL, first + at, z, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+            for (uint32_t q = 0; q < u->n; q++) in[q] = &v.in[q];
+            rc = vk_add(&m, in, u->n, z, 0, NULL, err, errlen);
+            vt_rows_free(&v);
+        }
+        uint32_t *count = (uint32_t *)edit_xcalloc((size_t)m.n * 4 + 4);
+        uint64_t *row = (uint64_t *)edit_xcalloc((size_t)m.n * 8 + 8);
+        if (!rc) rc = vk_count(s, u, &m, count, row, err, errlen);
+        for (uint64_t q = 0; q < m.n && !rc; q++) if (count[q] > 1) {
+            WJBuf nm = {0};
+            vn_text(u, &nm);
+            rc = VT_NO(VU_E_EXISTS, "table '%s', row %llu: %s: the value of (%.200s) is there more than once", table, VU_U(row[q]), !k && r->has_key ? "key" : "unique", (const char *)nm.p);
+            free(nm.p);
+        }
+        free(count); free(row); free(c); w5map_free(&m);
+    }
+    return rc;
+}
+static int vt_after(const char *path, const struct Change_ *c, uint64_t was, char *err, size_t errlen) {
+    VrDb *d; VrTab *t; VRules *r;
+    (void)was;
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_may_write(vt_tx->r, path, t, &r, err, errlen)) return -1;
+    VTx *x = vt_tx;
+    int rc = VU_OK;
+    if (c->rows && r->version != vt_seen) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, t->name, err, errlen);      /* the rules changed while the rows were encoded */
+    if (rc || !(vt_row_rules(r) || r->nuniq || r->nfk)) return rc ? -1 : 0;
+    if (c->nins) return vt_all_ok(x, d, t, r, err, errlen) ? -1 : 0;
+    if (c->rows && (rc = vt_values_come(x, d, t, r, c->rows, c->nrows_cols, NULL, 0, err, errlen))) return -1;
+    if (!c->nset && !(c->rows && r->nuniq)) return 0;
+    W5Many *s = vt_open_tab(x->file, x->r, d, t, err, errlen);
+    if (!s) return -1;
+    if (c->rows && r->nuniq) rc = vt_unique(s, r, t->name, NULL, NULL, 0, s->rows - c->rows[0].rows, err, errlen);
+    VNames names = {0};
+    vb_names(r, 0, &names);
+    uint32_t *cols = c->nset ? vt_cols(s, &names, err, errlen) : NULL;
+    if (c->nset && !cols) rc = VU_E_SCHEMA;
+    for (uint32_t z = 0; z < c->nset && !rc; z++) {
+        const SetPart *u = &c->set[z];
+        int any = 0;
+        for (uint32_t k = 0; k < u->nset; k++) for (uint32_t q = 0; q < names.n; q++) any |= strlen(names.c[q]) == u->set[k].name_len && !memcmp(names.c[q], u->set[k].name, u->set[k].name_len);
+        if (!any) continue;
+        uint64_t *ids = (uint64_t *)edit_xmalloc(u->n * 8 + 8), m = 0, gone = 0;
+        for (uint64_t q = 0; q < u->n; q++) { while (gone < c->ndel && c->del[gone] < u->pos[q]) gone++; if (gone < c->ndel && c->del[gone] == u->pos[q]) continue; ids[m++] = u->pos[q] - gone; }      /* where the row is now */
+        for (uint64_t at = 0; at < m && !rc; at += 65536) {
+            VRows v;
+            if (vt_rows_get(s, cols, names.n, ids + at, 0, m - at < 65536 ? m - at : 65536, &v, err, errlen)) { rc = -1; break; }
+            VEval e = {.r = r, .in = v.in, .n = v.n};
+            char rule[120], say[240];
+            for (uint64_t q = 0; q < v.rows && !rc && vt_row_rules(r); q++) if (ve_row(&e, q, 0, rule, sizeof rule, say, sizeof say)) rc = VT_NO(VU_E_DATA, "table '%s', row %llu: %s: %s", t->name, VU_U(ids[at + q]), rule, say);
+            if (!rc) rc = vt_values_come(x, d, t, r, v.in, v.n, u->set, u->nset, err, errlen);
+            vt_rows_free(&v);
+        }
+        uint8_t *which = (uint8_t *)edit_xcalloc((size_t)r->nuniq + 1);
+        for (uint32_t k = 0; k < r->nuniq; k++) for (uint32_t q = 0; q < r->uniq[k].n; q++) which[k] |= is_named(u->set, u->nset, (const uint8_t *)r->uniq[k].c[q], (uint32_t)strlen(r->uniq[k].c[q])) >= 0;
+        if (!rc && m) rc = vt_unique(s, r, t->name, which, ids, m, 0, err, errlen);
+        free(which); free(ids);
+    }
+    free(cols); vnames_free(&names);
+    w5set_close(s);
+    return rc ? -1 : 0;
+}
+
+/* ---- whole tables: the first rows, all rows out, everything new */
+
+/* lock and hold: what follows is one change, made or not made by vt_leave */
+static int vt_enter(const char *path, W5Lock *l, char *err, size_t errlen) {
+    l->fd = l->mutex = -1;
+    if (vt_lock(path, l, err, errlen)) return -1;
+    vt_tx->hold++;
+    return 0;
+}
+static int vt_leave(W5Lock *l, int rc, char *err, size_t errlen) {
+    VTx *x = vt_tx;
+    x->hold--;
+    if (rc) vt_undo(x->file);
+    else if (!x->hold && (rc = vt_publish_now(x, 0, err, errlen))) vt_undo(x->file);
+    int fd = !rc && x->flush && x->lock == l ? dup(x->r->walfd) : -1; uint64_t salt = x->r ? x->r->salt : 0, to = x->flush; char *f = NULL;
+    if (!rc && x->flush && fd < 0 && v9_fsync(x->r->walfd)) rc = VU_SYS(x->file);
+    if (fd >= 0) f = v9_strdup(x->file);
+    if (x->lock == l) w5box_unlock(l);
+    if (fd >= 0) { if (vf_flush(fd, salt, to)) rc = vu_fail(err, errlen, VU_E_IO, "%s.wal: the flush failed, nobody can say if this change will survive a power cut", f); v9_close_fd(fd); free(f); }
+    return rc ? -1 : 0;
+}
+/* the only state of the table is what tmp holds */
+static int vt_all_new(const char *path, const char *tmp, char *err, size_t errlen) {
+    VrDb *d; VrTab *t; VRules *r;
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_may_write(vt_tx->r, path, t, &r, err, errlen)) return -1;
+    VTx *x = vt_tx;
+    if (t->parent == VR_NONE && vt_parted(t)) { VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: rows go in with vdb_change", t->name); return -1; }
+    if (t->parent != VR_NONE) { VT_NO(VU_E_UNSUPPORTED, "'%s' is a partition: new rows go to its table, with vdb_change", t->name); return -1; }
+    int rc = VU_OK, empty = !t->nseg;
+    VuSchema want = {0}, have = {0};
+    if (empty) rc = vt_fields(x->file, x->r, d, t, &want, err, errlen);
+    else {
+        W5Many *s = vt_open_tab(x->file, x->r, d, t, err, errlen);
+        rc = s ? vt_values_go(x, d, t, s, NULL, 0, NULL, 0, err, errlen) : -1;
+        w5set_close(s);
+    }
+    if (rc || vt_replace(path, tmp, err, errlen) || vt_need_tx(path, &d, &t, err, errlen) || vt_rules(x->r, t, &r, err, errlen)) { vu_schema_free(&want); return -1; }
+    rc = vt_fields(x->file, x->r, d, t, &have, err, errlen);
+    for (uint32_t k = 0; k < want.n && !rc; k++) if (want.n != have.n || vu_schema_find(&have, want.f[k].name, want.f[k].name_len) != k || !vu_same_type(&want.f[k], &have.f[k])) rc = VT_NO(VU_E_SCHEMA, "table '%s' was made for other columns: number %u is '%s' of type %s", t->name, k, want.f[k].name, want.f[k].type);
+    if (!rc) rc = vt_fit(r, &have, err, errlen);
+    vu_schema_free(&want); vu_schema_free(&have);
+    if (!rc && empty && t->parent == VR_NONE) { vt_declare(t, NULL); vt_touch(x, d, t); rc = vt_rules(x->r, t, &r, err, errlen); }
+    return rc || vt_all_ok(x, d, t, r, err, errlen) ? -1 : 0;
+}
+static int vt_adopt(const char *path, const char *tmp, char *err, size_t errlen) {
+    W5Lock l;
+    vt_code = 0;
+    if (vt_enter(path, &l, err, errlen)) return -1;
+    return vt_leave(&l, vt_all_new(path, tmp, err, errlen), err, errlen);
+}
+static int vt_clear(const char *path, W5Many *s, const W5Write *w, char *err, size_t errlen) {
+    VrDb *d; VrTab *t; VRules *r;
+    if (w->versioned) { VT_NO(VU_E_UNSUPPORTED, "a table that loses all its rows cannot keep a version of them"); return -1; }
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_may_write(vt_tx->r, path, t, &r, err, errlen)) return -1;
+    VuSchema c;
+    int rc = vt_schema(s, &c, err, errlen);
+    if (!rc) rc = vt_values_go(vt_tx, d, t, s, NULL, 0, NULL, 0, err, errlen);
+    if (!rc) rc = vt_to_file(vt_tx, err, errlen);
+    if (!rc) {
+        vr_let_go(vt_tx->r, t);
+        if (t->parent == VR_NONE) vt_declare(t, &c);
+        vt_touch(vt_tx, d, t);
+    }
+    vu_schema_free(&c);
+    if (rc || vt_publish(path, err, errlen)) { vt_undo(path); return -1; }
+    return 0;
+}
+static int vt_write(const char *path, const W5In *in, uint32_t n, const W5Write *given, char *err, size_t errlen) {
+    W5Write w = *given;
+    vt_code = 0;
+    if (!in || !n) return edit_fail(err, errlen, "no columns");
+    if (vt_there(path) < 0) return edit_fail(err, errlen, "no such table: make it with vdb_create first");
+    if (vt_opts(path, &w, err, errlen)) return -1;
+    if (!in[0].rows) {                                               /* no rows: the columns alone */
+        W5Lock l; VrDb *d; VrTab *t;
+        if (vt_enter(path, &l, err, errlen)) return -1;
+        int rc = vt_need_tx(path, &d, &t, err, errlen);
+        W5Many *s = !rc && t->nseg ? vt_open_tab(vt_tx->file, vt_tx->r, d, t, err, errlen) : NULL;
+        if (!rc && t->nseg) rc = s ? vt_clear(path, s, &w, err, errlen) : -1;
+        w5set_close(s);
+        if (!rc && t->parent == VR_NONE) {
+            VuSchema c; VRules *r;
+            vt_schema_in(in, n, &c);
+            rc = vt_rules(vt_tx->r, t, &r, err, errlen);
+            if (!rc) rc = vt_fit(r, &c, err, errlen);
+            if (!rc) { vt_declare(t, &c); vt_touch(vt_tx, d, t); }
+            vu_schema_free(&c);
+        }
+        return vt_leave(&l, rc, err, errlen);
+    }
+    char *tmp = tmp_name(path, "whole");
+    if (!tmp) return edit_fail(err, errlen, "no random bytes");
+    w.versioned = 0;
+    int rc = write_in(tmp, in, n, &w, err, errlen);
+    if (!rc) rc = vt_adopt(path, tmp, err, errlen);
+    v9_unlink(tmp);                                                  /* gone already when all went well */
+    free(tmp);
+    return rc;
+}
+static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write *given, char *err, size_t errlen) {
+    int there = vt_there(path);
+    vt_code = 0;
+    if (there > 0) return 1;
+    if (there < 0) return edit_fail(err, errlen, "%s", errno == ENOENT ? "no such table: make it with vdb_create first" : "the file cannot be read");
+    if (!in || !n) return edit_fail(err, errlen, "no columns");
+    if (!in[0].rows) return 0;
+    W5Write w = *given;
+    if (vt_opts(path, &w, err, errlen)) return -1;
+    w.versioned = 0;                                                 /* there is nothing before the first rows */
+    char *tmp = tmp_name(path, "first");
+    if (!tmp) return edit_fail(err, errlen, "no random bytes");
+    W5Lock l;
+    int rc = write_in(tmp, in, n, &w, err, errlen), late = 0;
+    if (!rc && !(rc = vt_enter(path, &l, err, errlen))) {
+        VrDb *d; VrTab *t;
+        rc = vt_need_tx(path, &d, &t, err, errlen);
+        late = !rc && t->nseg;                                       /* somebody else was first */
+        if (!rc && !late) {
+            VuSchema c; const VuSchema *cp = &c; VRules *r;
+            VTx *x = vt_tx;
+            rc = vt_fields(x->file, x->r, d, t, &c, err, errlen);
+            if (!rc) rc = vt_may_write(x->r, path, t, &r, err, errlen);
+            if (!rc && t->parent == VR_NONE && vt_parted(t)) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: rows go in with vdb_change", t->name);
+            if (!rc && t->parent != VR_NONE && !vt_routing) rc = VT_NO(VU_E_UNSUPPORTED, "'%s' is a partition: new rows go to its table, with vdb_change", t->name);
+            if (!rc && c.n && c.n != n) rc = VT_NO(VU_E_SCHEMA, "table '%s' has %u columns, not %u", t->name, c.n, n);
+            for (uint32_t k = 0; k < cp->n && !rc; k++) { VuField f; vu_in_field(&in[k], &f); if (f.name_len != c.f[k].name_len || memcmp(f.name, c.f[k].name, f.name_len) || !vu_same_type(&f, &c.f[k])) rc = VT_NO(VU_E_SCHEMA, "column %u of table '%s' is '%s' of type %s, not '%.*s' of type %s", k, t->name, c.f[k].name, c.f[k].type, (int)f.name_len, f.name, f.type); }
+            vu_schema_free(&c);
+            if (!rc) { vt_schema_in(in, n, &c); rc = vt_fit(r, &c, err, errlen); vu_schema_free(&c); }
+            uint64_t zero = 0, rows = in[0].rows;
+            const char *f = tmp;
+            if (!rc) rc = vt_append(path, &f, &zero, &rows, NULL, NULL, 1, 1, rows, NULL, err, errlen);
+            if (!rc && t->parent == VR_NONE) { WJDoc j; int64_t o = vt_json(t, &j), has = ov_get(&j, o, "columns"); wj_free(&j); if (has >= 0) { if (!(rc = vt_to_file(x, err, errlen))) vt_declare(t, NULL); } }
+            if (!rc) rc = vt_rules(x->r, t, &r, err, errlen);
+            if (!rc) rc = vt_all_ok(x, d, t, r, err, errlen);
+        }
+        rc = vt_leave(&l, rc, err, errlen);
+    }
+    v9_unlink(tmp); free(tmp);
+    return rc ? -1 : late;
+}
+static int vt_first_ops(const char *path, const struct W5Op_ *ops, uint32_t nops, const W5Write *w, char *err, size_t errlen) {
+    int there = vt_there(path);
+    vt_code = 0;
+    if (there > 0) return 1;
+    if (there < 0) return edit_fail(err, errlen, "%s", errno == ENOENT ? "no such table: make it with vdb_create first" : "the file cannot be read");
+    uint32_t at = nops;
+    for (uint32_t k = 0; k < nops; k++) {
+        if ((ops[k].op == W5OP_UPDATE || ops[k].op == W5OP_DELETE) && ops[k].nrows) return edit_fail(err, errlen, "operation %u: the table has no rows", k);
+        if ((ops[k].op == W5OP_APPEND || ops[k].op == W5OP_UPSERT) && at == nops && ops[k].in && ops[k].ncols && ops[k].in[0].rows) at = k;
+    }
+    if (at == nops) return 0;
+    W5Lock l;
+    W5Keep keep = {0};
+    if (vt_enter(path, &l, err, errlen)) return -1;
+    VrDb *d; VrTab *t;
+    int rc = vt_need_tx(path, &d, &t, err, errlen);
+    if (!rc && t->nseg) return vt_leave(&l, 0, err, errlen) ? -1 : 1;
+    const W5In *in = ops[at].in; uint32_t n = ops[at].ncols;
+    if (!rc && ops[at].op == W5OP_UPSERT) {                          /* of rows with one key the last one stays, also within the operation */
+        int kc = ops[at].key ? is_named(in, n, (const uint8_t *)ops[at].key, (uint32_t)strlen(ops[at].key)) : -1;
+        if (kc < 0) rc = edit_fail(err, errlen, "an upsert needs a key column");
+        uint64_t rows = in[0].rows, *pick = (uint64_t *)edit_xmalloc(rows * 8 + 8), to = rows;
+        W5Map m; w5map_init(&m);
+        WJBuf b = {0};
+        for (uint64_t r = rows; !rc && r-- > 0;) { const W5In *c = &in[kc]; int added = 1, got = vk_of(&c, 1, r, &b); if (got < 0) rc = edit_fail(err, errlen, "key column '%s': this type cannot be a key", ops[at].key); else if (got) w5map_put(&m, b.p, b.n, &added); if (added) pick[--to] = r; }
+        W5In *less = (W5In *)kalloc(&keep, ((size_t)n + 1) * sizeof *less);
+        for (uint32_t k = 0; k < n && !rc && to; k++) rc = in_pick(&in[k], pick + to, rows - to, &less[k], &keep, err, errlen);
+        if (to) in = less;
+        w5map_free(&m); free(b.p); free(pick);
+    }
+    if (!rc) rc = vt_first(path, in, n, w, err, errlen);
+    if (!rc && at + 1 < nops) rc = w5_apply(path, ops + at + 1, nops - at - 1, w, err, errlen);
+    w5b_keep_free(&keep);
+    return vt_leave(&l, rc, err, errlen);
+}
+
+/* ---- the whole file */
+
+static int vt_cmp_span(const void *a, const void *b) { const VrSpan *x = (const VrSpan *)a, *y = (const VrSpan *)b; return x->off < y->off ? -1 : x->off > y->off; }
+static int vt_data_ok(const char *file, const VReg *r, VrDb *d, VrTab *t, char *err, size_t errlen) {      /* every checksum of its segments */
+    char *a = vdb_address(file, d->name, t->name);
+    int rc = VU_OK;
+    for (uint32_t z = 0; z < t->nseg && !rc; z++) {
+        W5Seg g = t->seg[z];
+        if (g.reserved) g.reserved = 1 + (uint32_t)r->wal_new;
+        W5R *f = vt_seg_open(a, &g, 2, err, errlen);
+        if (!f || w5r_verify(f, err, errlen)) rc = VU_E_CORRUPT;
+        if (f) w5r_close(f);
+    }
+    free(a);
+    return rc;
+}
+static int vr_check(const char *file, const VReg *r, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
+    int rc = vr_all(r, 1, err, errlen);
+    VrSpan *s = NULL; uint64_t n = 0;
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) for (uint32_t q = 0; q < r->db[k].nt && !rc; q++) {
+        VrDb *d = &r->db[k]; VrTab *t = &d->t[q];
+        VrTab *up = t->parent != VR_NONE ? vr_find_no(d, t->parent) : NULL;
+        if (t->hash != vr_hash(t->name) || d->hash != vr_hash(d->name)) rc = VR_BAD("the hash of a name is wrong");
+        else if (t->parent != VR_NONE && (!up || up->parent != VR_NONE || up->nseg)) rc = VR_BAD("a partition without its table");
+        for (uint32_t z = 0; z < q && !rc; z++) if (!strcmp(d->t[z].name, t->name)) rc = VR_BAD("two tables are called '%s'", t->name);
+        uint64_t live = 0;
+        s = (VrSpan *)conv_xrealloc(s, (n + t->nseg + 1) * sizeof *s);
+        for (uint32_t z = 0; z < t->nseg; z++) { live += t->seg[z].len; if (!t->seg[z].reserved) s[n++] = (VrSpan){t->seg[z].off, t->seg[z].len}; }
+        if (!rc && live != t->live) rc = VR_BAD("table '%s': its size is wrong", t->name);
+        if (!rc) rc = vr_segs_ok(r, t, err, errlen);
+        if (!rc) rc = vt_data_ok(file, r, d, t, err, errlen);
+        if (segs) *segs += t->nseg;
+        if (rows) *rows += t->rows;
+    }
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) for (uint32_t z = 0; z < k && !rc; z++) if (!strcmp(r->db[k].name, r->db[z].name) || !memcmp(r->db[k].id, r->db[z].id, 16)) rc = VR_BAD("two databases have one name or one id");
+    for (uint32_t k = 0; k < r->ngone && !rc; k++) { s = (VrSpan *)conv_xrealloc(s, (n + 1) * sizeof *s); s[n++] = r->gone[k]; }
+    if (n) qsort(s, n, sizeof *s, vt_cmp_span);
+    for (uint64_t k = 1; k < n && !rc; k++) if (s[k - 1].off + s[k - 1].len > s[k].off) rc = VR_BAD("two segments of the file overlap");
+    free(s);
+    return rc;
+}
+static int vr_verify(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
+    int fd = vt_readers(path);
+    VReg *r = vr_load(path, 0, err, errlen);
+    if (segs) *segs = 0;
+    if (rows) *rows = 0;
+    int rc = r ? vr_check(path, r, segs, rows, err, errlen) : -1;
+    if (r && gens) *gens = r->gen;
+    vr_free(r);
+    if (fd >= 0) v9_close_fd(fd);
+    return rc ? -1 : 0;
+}
+static int vr_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) {
+    char e[300];
+    W5Lock l;
+    *cut = 0;
+    if (vt_take_lock(path, &l, err, errlen)) return -1;
+    int rc = 0;
+    V9Stat st;
+    VSnap sn = {.file = path};
+    uint64_t found = 0;
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0 || v9_fstat(fd, &st)) { rc = VU_SYS(path); goto out; }
+    if (vr_is_fd(fd) && !vr_verify(path, NULL, NULL, NULL, e, sizeof e)) { snprintf(status, slen, "ok"); goto out; }
+    {
+        box_Map m;
+        if (map_file(path, &m, err, errlen)) { rc = -1; goto out; }
+        for (uint64_t p = m.n; p >= 72 && !found; p--) {             /* the newest end whose whole state can be read */
+            if (memcmp(m.p + p - 8, "TRLCVCLV", 8) || memcmp(m.p + p - 72, "VCLT", 4) || box_g16(m.p + p - 68) != 5 || box_g64(m.p + p - 64) != p) continue;
+            sn.ino = (uint64_t)st.st_ino; sn.end = p;
+            const VSnap *was = vt_snap;
+            vt_snap = &sn;
+            VReg *r = vr_load(path, 0, e, sizeof e);
+            if (r && !vr_check(path, r, NULL, NULL, e, sizeof e)) found = p;
+            vr_free(r);
+            vt_snap = was;
+        }
+        unmap(&m);
+    }
+    if (!found) { snprintf(status, slen, "unrecoverable: %.200s", e); goto out; }
+    *cut = found;
+    if (!fix) { snprintf(status, slen, "repairable"); goto out; }
+    if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) { rc = -1; goto out; }
+    {
+        int w = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (w < 0 || v9_ftruncate(w, found) || v9_fsync(w)) rc = VU_SYS(path);
+        if (w >= 0) v9_close_fd(w);
+    }
+    if (!rc) snprintf(status, slen, "repaired");
+out:
+    if (fd >= 0) v9_close_fd(fd);
+    w5box_unlock(&l);
+    return rc ? -1 : 0;
+}
+
+/* ================================================================ 5. the functions of db.h */
+
+typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; } VChg;      /* a waiting change: deep copies */
+typedef struct { char *name; uint32_t n; } VSave;
+struct Vdb {
+    char *file, *use; VdbOpt o;
+    int in, now, mutex, rfd;                                         /* in: a transaction is open; now: it has the writers' lock */
+    VSnap snap; VReg *was;                                           /* the state at its begin */
+    VChg *chg; uint32_t nchg; VSave *save; uint32_t nsave;
+    int keep, broken, no_files, still; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. no_files: commands may not name files */
+    uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
+    char **tmp; uint32_t ntmp;                                       /* tables with the changes of the transaction, made for reading */
+};
+#define VD_BEGIN(d) VU_ERR; vt_code = 0; if (!(d)) return vu_fail(err, errlen, VU_E_ARG, "no database file is open")
+
+static uint8_t *vd_slurp(const char *path, uint64_t most, uint64_t *n, char *err, size_t errlen) {
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    V9Stat st;
+    if (fd < 0 || v9_fstat(fd, &st)) { VU_SYS(path); if (fd >= 0) v9_close_fd(fd); return NULL; }
+    if ((uint64_t)st.st_size > most) { v9_close_fd(fd); vu_fail(err, errlen, VU_E_LIMIT, "%s: larger than %llu bytes", path, VU_U(most)); return NULL; }
+    uint8_t *p = (uint8_t *)edit_xmalloc((size_t)st.st_size + 1);
+    *n = (uint64_t)st.st_size;
+    if (fec_read_all(fd, p, *n, 0)) { VU_SYS(path); free(p); p = NULL; } else p[*n] = 0;
+    v9_close_fd(fd);
+    return p;
+}
+static void vd_hex(const uint8_t *p, char out[33]) { for (int k = 0; k < 16; k++) sprintf(out + 2 * k, "%02x", p[k]); }
+
+/* ---- a new file, and one made of another */
+static int vd_head64(int fd, uint64_t *pos) {
+    uint8_t h[64] = {0};
+    memcpy(h, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN); memcpy(h + VCOL_HDR_MAGIC_LEN, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
+    *pos = 64;
+    return wall(fd, h, 64, 0);
+}
+/* the whole registry with all live segments into fd, one table after another. only: this database alone */
+static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, char *err, size_t errlen) {
+    int rc = VU_OK;
+    if (only) {
+        VrDb keep = *only;
+        for (uint32_t k = 0; k < r->ndb; k++) if (&r->db[k] != only) vr_db_free(&r->db[k]);
+        r->db[0] = keep; r->ndb = 1;
+    }
+    if ((rc = vr_all(r, 1, err, errlen))) return rc;
+    r->npg = (r->ndb + VR_PAGE - 1) / VR_PAGE;
+    r->pg = (VrPage *)conv_xrealloc(r->pg, ((size_t)r->npg + 1) * sizeof *r->pg);
+    for (uint32_t k = 0; k < r->npg; k++) r->pg[k] = (VrPage){.dirty = 1};
+    for (uint32_t k = 0; k < r->ndb; k++) {
+        VrDb *d = &r->db[k];
+        d->page = k / VR_PAGE; d->dirty = d->head_new = 1; d->npg = (d->nt + VR_PAGE - 1) / VR_PAGE;
+        d->pg = (VrPage *)conv_xrealloc(d->pg, ((size_t)d->npg + 1) * sizeof *d->pg);
+        for (uint32_t q = 0; q < d->npg; q++) d->pg[q] = (VrPage){.dirty = 1};
+        for (uint32_t q = 0; q < d->nt; q++) {
+            VrTab *t = &d->t[q];
+            t->page = q / VR_PAGE; t->dirty = t->head_new = 1;
+            for (uint32_t z = 0; z < t->nseg; z++) { if (vt_copy(t->seg[z].reserved ? r->walfd : r->fd, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) return VU_SYS("copy"); t->seg[z].reserved = 0; }
+        }
+    }
+    r->ngone = 0; r->salt = 0;
+    return VU_OK;
+}
+/* r as a file of its own at the name of the stage */
+static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errlen) {
+    uint64_t pos = 0;
+    int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+    if (fd < 0) return VU_SYS(tmp);
+    int rc = vd_head64(fd, &pos) ? VU_SYS(tmp) : r->ndb ? vr_rebuild(r, only, fd, &pos, err, errlen) : VU_OK;
+    if (!rc) rc = vr_write(r, fd, &pos, 0, err, errlen);
+    v9_close_fd(fd);
+    return rc;
+}
+static void vd_blank(VrTab *t, int form, int inner) {                /* a head with a name and a block without rules */
+    WJBuf j = {0}, b = {0};
+    VdbBlock k = {.form = form, .outer = VDB_TABLE, .inner = inner, .version = 1, .time_ms = vu_now_ms(), .body = (char *)(uintptr_t)"{}", .len = 2};
+    memcpy(k.id, t->id, 16);
+    vb_pack(&k, &b);
+    char *name = v9_strdup(t->name);
+    vj_set_text((const uint8_t *)"{}", 2, "name", name, &j);
+    vr_head_set(t, j.p, j.n, b.p, b.n);
+    free(name); free(j.p); free(b.p);
+}
+static char *vd_stem(const char *path) {                             /* shop.sales.vcol -> shop.sales */
+    const char *a = strrchr(path, '/');
+#ifdef _WIN32
+    const char *w = strrchr(path, '\\');
+    if (w && (!a || w > a)) a = w;
+#endif
+    a = a ? a + 1 : path;
+    const char *e = strrchr(a, '.');
+    size_t n = e && e > a ? (size_t)(e - a) : strlen(a);
+    return n ? vu_dup(a, n) : v9_strdup("table");
+}
+int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
+    VU_ERR;
+    vt_code = 0;
+    if (!path || !*path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
+    const char *dn = database ? database : "main";
+    int rc = vr_name_ok(dn, err, errlen);
+    if (rc) return rc;
+    V9Stat st;
+    VReg *r = (VReg *)edit_xcalloc(sizeof *r);
+    r->fd = r->walfd = -1;
+    if (v9_random_bytes(r->id, 16)) { vr_free(r); return vu_fail(err, errlen, VU_E_IO, "no random bytes"); }
+    if (v9_stat(path, &st)) {
+        VuStage g;
+        if (!(rc = vu_stage_open(path, &g, err, errlen))) {
+            if (!vr_new_db(r, dn)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+            if (!rc) rc = vr_build(r, NULL, g.tmp, err, errlen);
+            if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+        }
+        vr_free(r);
+        return rc;
+    }
+    W5Lock l;
+    W5State s = {0};
+    if (vr_is(path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this is a database file already", path);
+    else if (w5box_lock(path, &l, err, errlen)) rc = vu_classify(0, err);
+    else {
+        char *stem = vd_stem(path);
+        VrDb *d; VrTab *t = NULL;
+        if (w5box_verify_chain(path, NULL, NULL, NULL, err, errlen) && w5box_is(path) == 1) rc = vu_classify(0, err);      /* what is not whole does not become the start of something */
+        else if (err[0] = 0, w5box_state(path, &s, err, errlen)) rc = vu_classify(0, err);
+        else if (!s.rows) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file without rows cannot become a table", path);
+        else if ((r->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY)) < 0) rc = VU_SYS(path);
+        else if (!(d = vr_new_db(r, dn)) || !(t = vr_new_tab(r, d, stem))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        if (!rc) {
+            vd_blank(t, VDB_SQL, VDB_BOTH);
+            t->seg = (W5Seg *)edit_xmalloc(((size_t)s.nseg + 1) * sizeof *t->seg);
+            memcpy(t->seg, s.seg, (size_t)s.nseg * sizeof *t->seg);
+            t->nseg = s.nseg; t->ngroups = s.ngroups; t->rows = s.rows; t->gen = s.gen;
+            for (uint32_t k = 0; k < t->nseg; k++) t->live += t->seg[k].len;
+            uint64_t pos = s.size;                                   /* a block of error correction behind that is written over */
+            if (v9_ftruncate(r->fd, pos) || vr_write(r, r->fd, &pos, 0, err, errlen)) {
+                rc = *err ? vu_classify(0, err) : VU_SYS(path);
+                if (v9_ftruncate(r->fd, s.size)) {}
+                v9_fsync(r->fd);
+            }
+        }
+        free(stem); free(s.seg);
+        w5box_unlock(&l);
+    }
+    vr_free(r);
+    return rc;
+}
+
+/* ---- handles */
+int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t errlen) {
+    VU_ERR;
+    vt_code = 0;
+    if (!path || !out || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
+    *out = NULL;
+    V9Stat st;
+    int rc = VU_OK;
+    if (v9_stat(path, &st)) {
+        if (!o || !o->create) return VU_SYS(path);
+        if ((rc = vdb_init(path, NULL, err, errlen)) && rc != VU_E_EXISTS) return rc;
+    }
+    if (!vr_is(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this is not a database file (vdb_init makes one of a plain .vcol file)", path);
+    VReg *r = vr_load(path, 0, err, errlen);
+    if (!r) return vu_classify(0, err);
+    Vdb *d = (Vdb *)edit_xcalloc(sizeof *d);
+    d->file = v9_strdup(path); d->mutex = d->rfd = -1;
+    if (o) d->o = *o;
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) if (!(rc = vr_db_in(r, &r->db[k], err, errlen)) && (r->ndb == 1 || !strcmp(r->db[k].name, "main"))) d->use = v9_strdup(r->db[k].name);
+    vr_free(r);
+    if (rc) { free(d->use); free(d->file); free(d); return rc; }
+    *out = d;
+    return VU_OK;
+}
+static void vd_chg_free(VChg *c) { w5b_keep_free(&c->keep); free(c->label); free(c->scope); free(c->op); free(c->db); free(c->table); }
+static void vd_end(Vdb *d) {                                         /* the transaction is over, one way or the other */
+    for (uint32_t k = 0; k < d->nchg; k++) vd_chg_free(&d->chg[k]);
+    for (uint32_t k = 0; k < d->nsave; k++) free(d->save[k].name);
+    for (uint32_t k = 0; k < d->ntmp; k++) { v9_unlink(d->tmp[k]); free(d->tmp[k]); }
+    free(d->chg); free(d->save); free(d->tmp);
+    d->chg = NULL; d->save = NULL; d->tmp = NULL; d->nchg = d->nsave = d->ntmp = 0;
+    vr_free(d->was); d->was = NULL;
+    if (d->rfd >= 0) v9_close_fd(d->rfd);
+    if (d->mutex >= 0) { v9_funlock(d->mutex); v9_close_fd(d->mutex); }
+    d->rfd = d->mutex = -1; d->in = d->now = d->broken = d->still = 0;
+}
+/* the start and the end of a change of the file. ddl: the file itself, not the WAL */
+static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
+    l->fd = l->mutex = -1;
+    if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
+    if (ddl && d->in) return vu_fail(err, errlen, VU_E_ARG, "this cannot be done inside a transaction");
+    vt_wait_ms = d->o.wait_ms; vt_no_companion = d->o.no_companion;
+    lock_given = d->mutex; d->mutex = -1;
+    int rc = vt_enter(d->file, l, err, errlen);
+    if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
+    if (rc) { vt_wait_ms = 0; vt_no_companion = 0; return vt_class(err); }
+    vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1;
+    if (ddl && (rc = vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; }
+    return rc;
+}
+static int vd_leave(Vdb *d, W5Lock *l, int rc, char *err, size_t errlen) {
+    int m = -1;
+    if (d->in && d->now) { m = l->mutex; l->mutex = -1; }            /* the transaction keeps it */
+    int bad = vt_leave(l, rc, err, errlen);
+    if (d->in && d->now) d->mutex = m;
+    vt_wait_ms = 0; vt_no_companion = 0;
+    if (!bad) { vt_code = 0; return VU_OK; }
+    if (rc < -1) { vt_code = 0; return rc; }
+    bad = vt_class(err);
+    return rc && bad == VU_E_OTHER ? VU_E_ARG : bad;                 /* -1 is that as well */
+}
+static int vd_use(Vdb *d, const VReg *r, VrDb **b, char *err, size_t errlen) {
+    if (!d->use) return vu_fail(err, errlen, VU_E_ARG, "which database? vdb_use names it");
+    return vr_need(r, d->use, NULL, b, NULL, err, errlen);
+}
+static int vd_tab(Vdb *d, const VReg *r, const char *table, VrDb **b, VrTab **t, char *err, size_t errlen) {
+    if (!table) return vu_fail(err, errlen, VU_E_ARG, "which table?");
+    if (!d->use) return vu_fail(err, errlen, VU_E_ARG, "which database? vdb_use names it");
+    return vr_need(r, d->use, table, b, t, err, errlen);
+}
+/* the state a reading function sees */
+static VReg *vd_look(Vdb *d, char *err, size_t errlen) {
+    const VSnap *was = vt_snap;
+    if (d->in) vt_snap = &d->snap;
+    VReg *r = vr_load(d->file, 0, err, errlen);
+    vt_snap = was;
+    return r;
+}
+int vdb_close(Vdb *d, char *err, size_t errlen) {
+    VU_ERR;
+    if (!d) return VU_OK;
+    vd_end(d);
+    int rc = VU_OK;
+    VReg *r = d->o.read_only ? NULL : vr_load(d->file, 0, err, errlen);
+    if (r && r->salt) {                                              /* one file again, when nobody is reading */
+        W5Lock l;
+        char e[200], *p = vu_join(d->file, ".readers");
+        int fd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644), alone = fd >= 0 && !v9_flock_ex(fd, 1);
+        if (fd >= 0) v9_close_fd(fd);
+        free(p);
+        uint32_t was = d->o.wait_ms;
+        d->o.wait_ms = 1;
+        if (alone && !vd_enter(d, 0, &l, e, sizeof e)) {
+            rc = vt_publish_now(vt_tx, 1, err, errlen);
+            rc = vd_leave(d, &l, rc, err, errlen);
+        }
+        d->o.wait_ms = was;
+    }
+    vr_free(r);
+    free(d->file); free(d->use); free(d);
+    return rc;
+}
+int vdb_use(Vdb *d, const char *name, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!name) return vu_fail(err, errlen, VU_E_ARG, "which database?");
+    VReg *r = vd_look(d, err, errlen);
+    if (!r) return vu_classify(0, err);
+    VrDb *b;
+    int rc = vr_need(r, name, NULL, &b, NULL, err, errlen);
+    vr_free(r);
+    if (!rc) { char *n = v9_strdup(name); free(d->use); d->use = n; }
+    return rc;
+}
+const char *vdb_using(const Vdb *d) { return d ? d->use : NULL; }
+
+/* ---- databases */
+static int vd_json_ok(const char *text, char *err, size_t errlen) {
+    if (!text) return VU_OK;
+    WJDoc j; wj_init(&j);
+    int64_t x = strlen(text) > VR_JSON_MAX ? -1 : wj_parse(&j, (const uint8_t *)text, strlen(text));
+    int ok = x >= 0 && j.node[x].t == WJ_OBJ;
+    wj_free(&j);
+    return ok ? VU_OK : vu_fail(err, errlen, VU_E_ARG, "this must be a JSON object of at most 1 MiB");
+}
+int vdb_db_create(Vdb *d, const char *name, const char *settings, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l;
+    int rc = vr_name_ok(name, err, errlen);
+    if (!rc) rc = vd_json_ok(settings, err, errlen);
+    if (rc || (rc = vd_enter(d, 1, &l, err, errlen))) return rc;
+    VrDb *b;
+    int f = vr_find_db(vt_tx->r, name, &b, err, errlen);
+    if (f) rc = f < 0 ? f : vu_fail(err, errlen, VU_E_EXISTS, "there is a database '%s' already", name);
+    else if (!(b = vr_new_db(vt_tx->r, name))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+    else {
+        if (settings) { WJBuf h = {0}; vj_set_text((const uint8_t *)settings, strlen(settings), "name", name, &h); free(b->head); b->head = h.p; b->head_len = (uint32_t)h.n; }
+        vt_tx->touched = 1;
+    }
+    rc = vd_leave(d, &l, rc, err, errlen);
+    if (!rc && !d->use) d->use = v9_strdup(name);
+    return rc;
+}
+int vdb_db_rename(Vdb *d, const char *name, const char *to, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l;
+    int rc = vr_name_ok(to, err, errlen);
+    if (rc || !name || (rc = vd_enter(d, 1, &l, err, errlen))) return rc ? rc : vu_fail(err, errlen, VU_E_ARG, "which database?");
+    VrDb *b, *o;
+    if (!(rc = vr_need(vt_tx->r, name, NULL, &b, NULL, err, errlen))) {
+        int f = strcmp(name, to) ? vr_find_db(vt_tx->r, to, &o, err, errlen) : 0;
+        if (f) rc = f < 0 ? f : vu_fail(err, errlen, VU_E_EXISTS, "there is a database '%s' already", to);
+        else {
+            WJBuf h = {0};
+            vj_set_text(b->head, b->head_len, "name", to, &h);
+            free(b->head); free(b->name);
+            b->head = h.p; b->head_len = (uint32_t)h.n; b->head_new = 1; b->name = v9_strdup(to); b->hash = vr_hash(to);
+            vr_touch(vt_tx->r, b, NULL); vt_tx->touched = 1;
+        }
+    }
+    int mine = d->use && !strcmp(d->use, name);
+    rc = vd_leave(d, &l, rc, err, errlen);
+    if (!rc && mine) { char *n = v9_strdup(to); free(d->use); d->use = n; }
+    return rc;
+}
+static int vd_db_gone(VReg *r, VrDb *b, char *err, size_t errlen) {
+    if (r->ndb == 1) return vu_fail(err, errlen, VU_E_ARG, "a file keeps at least one database: remove the file instead");
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < b->nt && !rc; k++) if (!(rc = vr_segs(r, &b->t[k], err, errlen))) vr_let_go(r, &b->t[k]);
+    if (rc) return rc;
+    r->pg[b->page].dirty = 1;
+    uint32_t k = (uint32_t)(b - r->db);
+    vr_db_free(b);
+    memmove(b, b + 1, (size_t)(r->ndb - k - 1) * sizeof *b);
+    r->ndb--;
+    vt_tx->touched = 1;
+    return VU_OK;
+}
+int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b;
+    int rc = name ? vd_enter(d, 1, &l, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "which database?");
+    if (rc) return rc;
+    if (!(rc = vr_need(vt_tx->r, name, NULL, &b, NULL, err, errlen))) rc = vd_db_gone(vt_tx->r, b, err, errlen);
+    rc = vd_leave(d, &l, rc, err, errlen);
+    if (!rc && d->use && !strcmp(d->use, name)) { free(d->use); d->use = NULL; }
+    return rc;
+}
+int vdb_db_list(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    VReg *r = vd_look(d, err, errlen);
+    int rc = r ? VU_OK : vu_classify(0, err);
+    if (!rc) vu_s(o, "[");
+    for (uint32_t k = 0; !rc && k < r->ndb; k++) {
+        VrDb *b = &r->db[k];
+        if ((rc = vr_db_in(r, b, err, errlen))) break;
+        uint64_t rows = 0, live = 0; uint32_t n = 0; char id[33];
+        for (uint32_t q = 0; q < b->nt; q++) { rows += b->t[q].rows; live += b->t[q].live; n += b->t[q].parent == VR_NONE; }
+        vd_hex(b->id, id);
+        vu_s(o, k ? ",{\"name\":" : "{\"name\":"); vu_q(o, b->name);
+        vu_f(o, ",\"number\":%u,\"id\":\"%s\",\"tables\":%u,\"rows\":%llu,\"bytes\":%llu,\"generation\":%llu}", b->no, id, n, VU_U(rows), VU_U(live), VU_U(b->gen));
+    }
+    if (!rc) vu_s(o, "]");
+    vr_free(r);
+    return rc;
+}
+/* databases of another file, all of them in one change */
+static int vd_attach(Vdb *d, const char *path, const char *const *names, const char *const *news, uint32_t n, char *err, size_t errlen) {
+    int rc = VU_OK, rfd = -1;
+    for (uint32_t q = 0; q < n; q++) if ((rc = vr_name_ok(news[q], err, errlen))) return rc;
+    if (!vr_is(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this is not a database file", path);
+    rfd = vt_readers(path);
+    VReg *s = vr_load(path, 0, err, errlen);
+    VrDb *from, *b;
+    W5Lock l;
+    if (!s) rc = vu_classify(0, err);
+    for (uint32_t q = 0; q < n && !rc; q++) if (!(rc = vr_need(s, names[q], NULL, &from, NULL, err, errlen))) for (uint32_t k = 0; k < from->nt && !rc; k++) if (!(rc = vr_head(s, &from->t[k], err, errlen))) rc = vr_segs(s, &from->t[k], err, errlen);
+    if (!rc && !(rc = vd_enter(d, 1, &l, err, errlen))) {
+        VTx *x = vt_tx;
+        for (uint32_t q = 0; q < n && !rc; q++) {
+        const char *as = news[q];
+        int f = vr_find_db(x->r, as, &b, err, errlen);
+        if (f < 0 || (rc = vr_need(s, names[q], NULL, &from, NULL, err, errlen))) rc = rc ? rc : f;
+        else if (f) rc = f < 0 ? f : vu_fail(err, errlen, VU_E_EXISTS, "there is a database '%s' already", as);
+        else if (!(b = vr_new_db(x->r, as))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        else if (!(rc = vt_ready(x, err, errlen))) {
+            int copy = 0;                                            /* a copy of a database that is here keeps the new id */
+            for (uint32_t k = 0; k < x->r->ndb; k++) copy |= !memcmp(x->r->db[k].id, from->id, 16);
+            if (!copy) memcpy(b->id, from->id, 16);
+            WJBuf h = {0};
+            vj_set_text(from->head, from->head_len, "name", as, &h);
+            free(b->head); b->head = h.p; b->head_len = (uint32_t)h.n;
+            b->next_table = from->next_table;
+            b->t = (VrTab *)edit_xcalloc(((size_t)from->nt + 1) * sizeof *b->t);
+            b->npg = (from->nt + VR_PAGE - 1) / VR_PAGE;
+            b->pg = (VrPage *)edit_xcalloc(((size_t)b->npg + 1) * sizeof *b->pg);
+            for (uint32_t k = 0; k < b->npg; k++) b->pg[k].dirty = 1;
+            for (uint32_t k = 0; k < from->nt && !rc; k++) {
+                VrTab *t = &b->t[k], *q = &from->t[k];
+                *t = *q;
+                t->rules = NULL; t->name = v9_strdup(q->name); t->page = k / VR_PAGE; t->dirty = t->bumped = t->head_new = 1; t->staged = 0;
+                t->head = (uint8_t *)vu_dup(q->head, q->head_len);
+                t->seg = (W5Seg *)edit_xcalloc(((size_t)q->nseg + 1) * sizeof *t->seg);
+                if (q->nseg) memcpy(t->seg, q->seg, (size_t)q->nseg * sizeof *t->seg);
+                b->nt = k + 1;
+                for (uint32_t z = 0; z < t->nseg && !rc; z++) { if (vt_copy(t->seg[z].reserved ? s->walfd : s->fd, t->seg[z].off, t->seg[z].len, x->r->fd, &x->pos, &t->seg[z].off)) rc = VU_SYS(d->file); t->seg[z].reserved = 0; }
+            }
+            x->touched = 1;
+        }
+        }
+        rc = vd_leave(d, &l, rc, err, errlen);
+    }
+    vr_free(s);
+    if (rfd >= 0) v9_close_fd(rfd);
+    return rc;
+}
+int vdb_db_attach(Vdb *d, const char *path, const char *name, const char *as, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!path || !name) return vu_fail(err, errlen, VU_E_ARG, "which file and which database?");
+    if (!as) as = name;
+    return vd_attach(d, path, &name, &as, 1, err, errlen);
+}
+int vdb_db_detach(Vdb *d, const char *name, const char *path, int keep, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!name || !path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "which database, and into which file?");
+    W5Lock l; VrDb *b;
+    VuStage g;
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    if (!(rc = vr_need(vt_tx->r, name, NULL, &b, NULL, err, errlen)) && !keep && vt_tx->r->ndb == 1) rc = vu_fail(err, errlen, VU_E_ARG, "this is the only database: the file has the wanted form already");
+    if (!rc) {
+        rc = vt_publish_now(vt_tx, 0, err, errlen);                  /* what was in the WAL is read from the file below */
+    }
+    if (!rc && !(rc = vu_stage_open(path, &g, err, errlen))) {
+        VReg *r = vr_load(d->file, 0, err, errlen);
+        VrDb *one;
+        if (!r) rc = vu_classify(0, err);
+        if (!rc && !(rc = vr_need(r, name, NULL, &one, NULL, err, errlen))) {
+            if (v9_random_bytes(r->id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+            r->flags = 0; r->gen = 0;
+            if (!rc) rc = vr_build(r, one, g.tmp, err, errlen);
+        }
+        vr_free(r);
+        if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+        /* from here on it is there twice: a stop in between loses nothing */
+        if (!rc && !keep && !(rc = vr_need(vt_tx->r, name, NULL, &b, NULL, err, errlen))) rc = vd_db_gone(vt_tx->r, b, err, errlen);
+    }
+    rc = vd_leave(d, &l, rc, err, errlen);
+    if (!rc && !keep && d->use && !strcmp(d->use, name)) { free(d->use); d->use = NULL; }
+    return rc;
+}
+
+/* ---- tables */
+typedef struct { int parted, kind, parts; VNames by; char step[24]; double num; } VPart;      /* kind: 1 range, 2 list, 3 hash. num: the step of a range of numbers, 0: a part of a date */
+static int vp_parse(const WJDoc *d, int64_t s, VPart *p, char *err, size_t errlen) {
+    static const char *const known[] = {"layout", "chunk_bytes", "partition_rows", "level", "by", "kind", "step", "parts", "part", NULL};
+    char bad[80];
+    memset(p, 0, sizeof *p);
+    if (s < 0) return VU_OK;
+    if (!vj_known(d, s, known, bad, sizeof bad)) return vu_fail(err, errlen, VU_E_ARG, "storage: '%s' is not known here", bad);
+    int64_t l = ov_get(d, s, "layout"), by = ov_get(d, s, "by"), k = ov_get(d, s, "kind"), st = ov_get(d, s, "step"), cb = vj_int(d, s, "chunk_bytes", 0), pr = vj_int(d, s, "partition_rows", 0);
+    if (cb < 0 || cb > (8 << 20) || pr < 0) return vu_fail(err, errlen, VU_E_ARG, "storage: chunk_bytes is at most 8 MiB, and partition_rows is not negative");
+    if (l < 0 || ov_is(d, l, "chunked") || ov_is(d, l, "contiguous")) return by < 0 ? VU_OK : vu_fail(err, errlen, VU_E_ARG, "storage: only a partitioned table has \"by\"");
+    if (!ov_is(d, l, "partitioned")) return vu_fail(err, errlen, VU_E_ARG, "storage: the layout is contiguous, chunked or partitioned");
+    p->parted = 1;
+    if (by >= 0 && d->node[by].t == WJ_STR) { char *one = vj_dup(d, by); vn_add(&p->by, one); free(one); }
+    else if (vj_names(d, by, &p->by)) { vnames_free(&p->by); return vu_fail(err, errlen, VU_E_ARG, "storage: \"by\" names the columns that divide the rows"); }
+    p->kind = k < 0 || ov_is(d, k, "range") ? 1 : ov_is(d, k, "list") ? 2 : ov_is(d, k, "hash") ? 3 : 0;
+    int ok = p->kind != 0;
+    if (p->kind == 1) {
+        static const char *const steps[] = {"1 year", "1 month", "1 day", "1 hour"};
+        ok = p->by.n == 1 && st >= 0;
+        if (ok && d->node[st].t == WJ_STR) { ok = 0; for (int q = 0; q < 4; q++) if (ov_is(d, st, steps[q])) { ok = 1; snprintf(p->step, sizeof p->step, "%s", steps[q]); } }
+        else if (ok) { p->num = d->node[st].t == WJ_INT ? (double)d->node[st].v.i : d->node[st].t == WJ_FLOAT ? d->node[st].v.f : 0; ok = p->num > 0 && isfinite(p->num); }
+    }
+    if (p->kind == 3) { int64_t n = vj_int(d, s, "parts", 0); ok = n > 0 && n <= 4096; p->parts = (int)n; }
+    if (!ok) { vnames_free(&p->by); return vu_fail(err, errlen, VU_E_ARG, "storage: a range has one column and a \"step\" (\"1 year\", \"1 month\", \"1 day\", \"1 hour\" or a number), a list has columns, a hash has \"parts\" up to 4096"); }
+    return VU_OK;
+}
+static int vp_of(const VrTab *t, VPart *p, char *err, size_t errlen) { WJDoc j; int64_t x = vt_json(t, &j); int rc = vp_parse(&j, ov_get(&j, x, "storage"), p, err, errlen); wj_free(&j); return rc; }
+static int vp_key_ok(const VRules *r, const VPart *p, char *err, size_t errlen) {      /* else every insert would have to search all partitions */
+    for (uint32_t k = 0; p->parted && k < r->nuniq; k++) for (uint32_t q = 0; q < p->by.n; q++) if (!vn_has(&r->uniq[k], p->by.c[q])) return vu_fail(err, errlen, VU_E_ARG, "a key of a partitioned table has to contain the column '%s' that divides it", p->by.c[q]);
+    return VU_OK;
+}
+static int vt_part_ok(const VReg *g, VrDb *d, const VrTab *t, const struct Change_ *c, char *err, size_t errlen) {
+    if (c->rows && !vt_routing) return VT_NO(VU_E_UNSUPPORTED, "'%s' is a partition: new rows go to its table, with vdb_change", t->name);
+    VrTab *u = vr_find_no(d, t->parent);
+    VPart p = {0};
+    int rc = !u ? VR_BAD("a partition without its table") : vr_head(g, u, err, errlen);
+    if (!rc) rc = vp_of(u, &p, err, errlen);
+    for (uint32_t z = 0; z < c->nset && !rc; z++) for (uint32_t q = 0; q < p.by.n && !rc; q++)
+        if (is_named(c->set[z].set, c->set[z].nset, (const uint8_t *)p.by.c[q], (uint32_t)strlen(p.by.c[q])) >= 0) rc = VT_NO(VU_E_UNSUPPORTED, "column '%s' says in which partition a row is: delete the row and add it again", p.by.c[q]);
+    vnames_free(&p.by);
+    return rc;
+}
+/* the rules a caller gives, as the table keeps them: foreign keys name tables by number */
+static int vd_body(const VReg *r, VrDb *b, VrTab *t, const VdbBlock *in, uint64_t version, WJBuf *out, char *err, size_t errlen) {
+    WJBuf o = {0}, f = {0};
+    const char *body = in->body && in->len ? in->body : "{}";
+    uint64_t n = in->body && in->len ? in->len : 2;
+    WJDoc j; wj_init(&j);
+    int64_t x = n > VR_JSON_MAX ? -1 : wj_parse(&j, (const uint8_t *)body, n), fk = ov_get(&j, x, "foreign");
+    int rc = x >= 0 && j.node[x].t == WJ_OBJ ? VU_OK : vu_fail(err, errlen, VU_E_ARG, "the rules must be a JSON object of at most 1 MiB");
+    if (!rc && fk >= 0 && j.node[fk].t == WJ_ARR) {
+        uint64_t c = (uint64_t)fk + 1;
+        vu_s(&f, "[");
+        for (uint32_t k = 0; k < j.node[fk].n && !rc; k++, c = wj_next(&j, c)) {
+            char *to = vj_dup(&j, ov_get(&j, (int64_t)c, "table"));
+            WJBuf one = {0};
+            if (k) vu_s(&f, ",");
+            wj_dump(&j, c, 0, &one);
+            if (to) {
+                VrTab *u = NULL;
+                int got = !strcmp(to, t->name) ? (u = t, 1) : vr_find_tab(r, b, to, &u, err, errlen);
+                if (got <= 0) rc = got < 0 ? got : vu_fail(err, errlen, VU_E_NOTFOUND, "foreign key: no table '%s'", to);
+                else { char no[16]; snprintf(no, sizeof no, "%u", u->no); vj_set(one.p, one.n, "table", no, strlen(no), &f); }
+            } else wjb_put(&f, one.p, one.n);
+            free(one.p); free(to);
+        }
+        vu_s(&f, "]");
+        vj_set((const uint8_t *)body, n, "foreign", (const char *)f.p, f.n, &o);
+    } else if (!rc) wjb_put(&o, body, n);
+    wj_free(&j); free(f.p);
+    VdbBlock k = *in;
+    k.version = version; k.time_ms = vu_now_ms(); k.body = (char *)o.p; k.len = o.n;
+    if (!k.form) k.form = VDB_SQL;
+    if (!k.outer) k.outer = k.form == VDB_SQL ? VDB_TABLE : VDB_STREAM;
+    if (!k.inner) k.inner = VDB_BOTH;
+    memcpy(k.id, t->id, 16);
+    if (!rc) vb_pack(&k, out);
+    free(o.p);
+    return rc;
+}
+static int vd_foreign_ok(VTx *x, VrDb *b, VrTab *t, const VRules *r, const VuSchema *mine, char *err, size_t errlen) {
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < r->nfk && !rc; k++) {
+        VrTab *u = vr_find_no(b, r->fk[k].table);
+        if (!u || u->parent != VR_NONE) return vu_fail(err, errlen, VU_E_NOTFOUND, "foreign key: there is no table number %u in this database", r->fk[k].table);
+        VuSchema other;
+        if (!mine->n) return vu_fail(err, errlen, VU_E_ARG, "a foreign key needs a table whose columns are known");
+        if ((rc = u == t ? VU_OK : vt_fields(x->file, x->r, b, u, &other, err, errlen))) return rc;
+        const VuSchema *o = u == t ? mine : &other;
+        for (uint32_t q = 0; q < r->fk[k].col.n && !rc; q++) {
+            int64_t a = vu_schema_find(mine, r->fk[k].col.c[q], strlen(r->fk[k].col.c[q])), z = vu_schema_find(o, r->fk[k].to.c[q], strlen(r->fk[k].to.c[q]));
+            if (z < 0) { rc = vu_fail(err, errlen, VU_E_SCHEMA, "foreign key: table '%s' has no column '%s'", u->name, r->fk[k].to.c[q]); break; }
+            const VuField *f = &mine->f[a], *g = &o->f[z];
+            char c1 = 0, c2 = 0; int w = 0;
+            int n1 = vu_num_type(f->type, &c1, &w), n2 = vu_num_type(g->type, &c2, &w);
+            if (!vu_same_type(f, g) && !(n1 && n2 && (c1 == 'f') == (c2 == 'f'))) rc = vu_fail(err, errlen, VU_E_SCHEMA, "foreign key: columns '%s' and '%s' must have one type", f->name, g->name);
+        }
+        if (u != t) vu_schema_free(&other);
+    }
+    return rc;
+}
+typedef struct { int keep; const char *label, *scope; } VKeep;       /* keep: the old values stay as a version */
+static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, char *err, size_t errlen);
+
+int vdb_create(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l;
+    int rc = t ? vr_name_ok(t->name, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "which table?");
+    if (!rc && strchr(t->name, '#')) rc = vu_fail(err, errlen, VU_E_ARG, "'#' in a name is for partitions");
+    if (!rc) rc = vd_json_ok(t->storage, err, errlen);
+    for (uint32_t k = 0; !rc && k < t->ncols; k++) if (t->cols[k].rows != t->cols[0].rows) rc = vu_fail(err, errlen, VU_E_ARG, "all columns must have the same number of rows");
+    if (rc || (rc = vd_enter(d, 1, &l, err, errlen))) return rc;
+    VTx *x = vt_tx; VrDb *b; VrTab *n;
+    if (!(rc = vd_use(d, x->r, &b, err, errlen))) {
+        int f = vr_find_tab(x->r, b, t->name, &n, err, errlen);
+        if (f) rc = f < 0 ? f : vu_fail(err, errlen, VU_E_EXISTS, "there is a table '%s' already", t->name);
+        else if (!(n = vr_new_tab(x->r, b, t->name))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+    }
+    if (!rc) {
+        WJBuf j = {0}, blk = {0}, a = {0}, s = {0};
+        VuSchema c;
+        VRules *r; VPart p = {0};
+        x->touched = 1;
+        vt_schema_in(t->cols, t->ncols, &c);
+        vu_schema_json(&c, &s);
+        vj_set_text((const uint8_t *)"{}", 2, "name", t->name, &j);
+        if (c.n) { vj_set(j.p, j.n, "columns", (const char *)s.p, s.n, &a); free(j.p); j = a; memset(&a, 0, sizeof a); }
+        if (t->storage) { vj_set(j.p, j.n, "storage", t->storage, strlen(t->storage), &a); free(j.p); j = a; }
+        for (uint32_t k = 0; k < c.n && !rc; k++) for (uint32_t q = 0; q < k && !rc; q++) if (c.f[k].name_len == c.f[q].name_len && !memcmp(c.f[k].name, c.f[q].name, c.f[k].name_len)) rc = vu_fail(err, errlen, VU_E_ARG, "two columns are called '%s'", c.f[k].name);
+        if (!rc) rc = vd_body(x->r, b, n, &t->block, 1, &blk, err, errlen);
+        if (!rc) {
+            vr_head_set(n, j.p, j.n, blk.p, blk.n);
+            rc = vt_rules(x->r, n, &r, err, errlen);
+        }
+        if (!rc) rc = vt_fit(r, &c, err, errlen);
+        if (!rc) rc = vd_foreign_ok(x, b, n, r, &c, err, errlen);
+        if (!rc) rc = vp_of(n, &p, err, errlen);
+        if (!rc) rc = vp_key_ok(r, &p, err, errlen);
+        for (uint32_t k = 0; k < p.by.n && !rc; k++) { int64_t at = vu_schema_find(&c, p.by.c[k], strlen(p.by.c[k])); if (at < 0 || !vt_structured(c.f[at].type)) rc = vu_fail(err, errlen, VU_E_SCHEMA, "storage: '%s' is no column that can divide the rows", p.by.c[k]); }
+        if (!rc && t->ncols && t->cols[0].rows) { W5Op op = {.op = W5OP_APPEND, .in = t->cols, .ncols = t->ncols}; char *dn = v9_strdup(b->name); rc = vd_run(x, dn, t->name, &op, 1, (VKeep){0, NULL, NULL}, err, errlen); free(dn); }
+        vnames_free(&p.by); vu_schema_free(&c); free(j.p); free(blk.p); free(s.p);
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_alter(Vdb *d, const char *table, const VdbBlock *in, uint64_t if_version, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!in) return vu_fail(err, errlen, VU_E_ARG, "which rules?");
+    W5Lock l; VrDb *b; VrTab *t;
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    VTx *x = vt_tx;
+    if (!(rc = vd_tab(d, x->r, table, &b, &t, err, errlen)) && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "the rules belong to the table, not to a partition of it");
+    if (!rc) {
+        VRules *r; VPart p = {0}; VuSchema c = {0};
+        WJBuf blk = {0};
+        uint64_t was = 0;
+        if (!(rc = vt_rules(x->r, t, &r, err, errlen))) was = r->version;
+        if (!rc && r->code == VU_E_UNSUPPORTED && !was) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s", r->why);
+        if (!rc && if_version && if_version != was) rc = vu_fail(err, errlen, VU_E_CONFLICT, "the rules were changed: this is version %llu now", VU_U(was));
+        if (!rc) rc = vt_fields(x->file, x->r, b, t, &c, err, errlen);
+        if (!rc) rc = vd_body(x->r, b, t, in, was + 1, &blk, err, errlen);
+        if (!rc) {
+            WJBuf j = {0};
+            wjb_put(&j, t->head + 8, box_g32(t->head));
+            vr_head_set(t, j.p, j.n, blk.p, blk.n);
+            free(j.p);
+            vt_touch(x, b, t);
+            rc = vt_rules(x->r, t, &r, err, errlen);
+        }
+        if (!rc) rc = vt_fit(r, &c, err, errlen);
+        if (!rc) rc = vd_foreign_ok(x, b, t, r, &c, err, errlen);
+        if (!rc) rc = vp_of(t, &p, err, errlen);
+        if (!rc) rc = vp_key_ok(r, &p, err, errlen);
+        if (!rc) rc = vt_all_ok(x, b, t, r, err, errlen);
+        for (uint32_t k = 0; k < b->nt && !rc; k++) {                /* every partition has a copy */
+            VrTab *q = &b->t[k];
+            if (q->parent != t->no || (rc = vr_head(x->r, q, err, errlen)) || (rc = vr_segs(x->r, q, err, errlen))) continue;
+            WJBuf j = {0};
+            memcpy(blk.p + 8, q->id, 16);
+            wjb_put(&j, q->head + 8, box_g32(q->head));
+            vr_head_set(q, j.p, j.n, blk.p, blk.n);
+            free(j.p);
+            vt_touch(x, b, q);
+            if (!(rc = vt_rules(x->r, q, &r, err, errlen))) rc = vt_all_ok(x, b, q, r, err, errlen);
+        }
+        vnames_free(&p.by); vu_schema_free(&c); free(blk.p);
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_storage(Vdb *d, const char *table, const char *storage, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b; VrTab *t;
+    int rc = vd_json_ok(storage, err, errlen);
+    if (rc || (rc = vd_enter(d, 1, &l, err, errlen))) return rc;
+    VTx *x = vt_tx;
+    if (!(rc = vd_tab(d, x->r, table, &b, &t, err, errlen)) && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "the storage belongs to the table (\"part\"), not to one partition");
+    if (!rc) {
+        VPart was = {0}, now = {0}; VRules *r; VuSchema c = {0};
+        rc = vp_of(t, &was, err, errlen);
+        if (!rc) rc = vt_fields(x->file, x->r, b, t, &c, err, errlen);
+        if (!rc) { vr_head_member(t, "storage", storage, storage ? strlen(storage) : 0); vt_touch(x, b, t); rc = vp_of(t, &now, err, errlen); }
+        int same = was.parted == now.parted && was.kind == now.kind && was.parts == now.parts && was.num == now.num && !strcmp(was.step, now.step) && was.by.n == now.by.n;
+        for (uint32_t k = 0; k < now.by.n && same; k++) same = !strcmp(was.by.c[k], now.by.c[k]);
+        if (!rc && !same && (t->nseg || vt_has_parts(b, t))) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "how rows are divided can only change while the table is empty");
+        for (uint32_t k = 0; k < now.by.n && !rc; k++) { int64_t at = vu_schema_find(&c, now.by.c[k], strlen(now.by.c[k])); if (at < 0 || !vt_structured(c.f[at].type)) rc = vu_fail(err, errlen, VU_E_SCHEMA, "storage: '%s' is no column that can divide the rows", now.by.c[k]); }
+        if (!rc && !(rc = vt_rules(x->r, t, &r, err, errlen))) rc = vp_key_ok(r, &now, err, errlen);
+        vnames_free(&was.by); vnames_free(&now.by); vu_schema_free(&c);
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+static void vd_name(VTx *x, VrDb *b, VrTab *t, const char *to) { WJBuf j = {0}; vj_set_text(t->head + 8, box_g32(t->head), "name", to, &j); vr_head_set(t, j.p, j.n, NULL, 0); free(j.p); vt_touch(x, b, t); }
+int vdb_rename(Vdb *d, const char *table, const char *to, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b; VrTab *t, *o;
+    int rc = vr_name_ok(to, err, errlen);
+    if (!rc && strchr(to, '#')) rc = vu_fail(err, errlen, VU_E_ARG, "'#' in a name is for partitions");
+    if (rc || (rc = vd_enter(d, 1, &l, err, errlen))) return rc;
+    VTx *x = vt_tx;
+    if (!(rc = vd_tab(d, x->r, table, &b, &t, err, errlen)) && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "a partition cannot get another name");
+    if (!rc && strcmp(table, to)) {
+        int f = vr_find_tab(x->r, b, to, &o, err, errlen);
+        if (f) rc = f < 0 ? f : vu_fail(err, errlen, VU_E_EXISTS, "there is a table '%s' already", to);
+        for (uint32_t k = 0; k < b->nt && !rc; k++) if (b->t[k].parent == t->no && !(rc = vr_head(x->r, &b->t[k], err, errlen))) { char *n = vu_join(to, b->t[k].name + strlen(t->name)); vd_name(x, b, &b->t[k], n); free(n); }
+        if (!rc) vd_name(x, b, t, to);
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_drop(Vdb *d, const char *table, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b; VrTab *t;
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    VTx *x = vt_tx;
+    if (!(rc = vd_tab(d, x->r, table, &b, &t, err, errlen))) {
+        uint32_t no = t->no; int part = t->parent != VR_NONE;
+        VRules *r;
+        for (uint32_t k = 0; k < b->nt && !rc; k++) {
+            if (b->t[k].no == no || b->t[k].parent == no || b->t[k].parent != VR_NONE || (rc = vt_rules(x->r, &b->t[k], &r, err, errlen))) continue;
+            for (uint32_t f = 0; f < r->nfk && !rc && !part; f++) if (r->fk[f].table == no) rc = vu_fail(err, errlen, VU_E_ARG, "a foreign key of table '%s' points to it", b->t[k].name);
+        }
+        if (!rc && part && t->nseg && !(rc = vr_segs(x->r, t, err, errlen))) {      /* the rows of a partition may be pointed to */
+            W5Many *s = vt_open_tab(x->file, x->r, b, t, err, errlen);
+            rc = s ? vt_values_go(x, b, t, s, NULL, 0, NULL, 0, err, errlen) : -1;
+            w5set_close(s);
+        }
+        for (uint32_t k = b->nt; k-- > 0 && !rc;) if (b->t[k].no == no || b->t[k].parent == no) if (!(rc = vr_segs(x->r, &b->t[k], err, errlen))) vr_drop_tab(x->r, b, &b->t[k]);
+        x->touched = 1;
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+static void vd_member(const WJDoc *j, int64_t o, const char *key, WJBuf *out) { int64_t v = ov_get(j, o, key); if (v < 0) return; vu_s(out, ","); vu_q(out, key); vu_s(out, ":"); wj_dump(j, (uint64_t)v, 0, out); }
+int vdb_tables(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+    static const char *const outer[] = {"?", "table", "stream"}, *const inner[] = {"?", "structured", "unstructured", "both"};
+    VD_BEGIN(d);
+    VrDb *b = NULL;
+    int rfd = vt_readers(d->file), rc = VU_OK, first = 1;
+    VReg *r = vd_look(d, err, errlen);
+    if (!r) rc = vu_classify(0, err);
+    if (!rc) rc = vd_use(d, r, &b, err, errlen);
+    if (!rc) vu_s(o, "[");
+    for (uint32_t k = 0; !rc && k < b->nt; k++) {
+        VrTab *t = &b->t[k]; VRules *u;
+        if (t->parent != VR_NONE) continue;
+        if ((rc = vt_rules(r, t, &u, err, errlen))) break;
+        uint64_t rows = 0, live = 0; uint32_t segs = 0, parts = 0; char id[33];
+        for (uint32_t q = 0; q < b->nt; q++) if (vt_root(&b->t[q]) == t->no) { rows += b->t[q].rows; live += b->t[q].live; segs += b->t[q].nseg; parts += b->t[q].parent == t->no; }
+        vd_hex(t->id, id);
+        vu_s(o, first ? "{\"name\":" : ",{\"name\":"); first = 0; vu_q(o, t->name);
+        vu_f(o, ",\"number\":%u,\"id\":\"%s\",\"rows\":%llu,\"bytes\":%llu,\"segments\":%u,\"partitions\":%u,\"generation\":%llu", t->no, id, VU_U(rows), VU_U(live), segs, parts, VU_U(t->gen));
+        vu_f(o, ",\"form\":\"%s\",\"outer\":\"%s\",\"inner\":\"%s\",\"flags\":%u,\"version\":%llu", u->form == VDB_NOSQL ? "nosql" : "sql", outer[u->outer <= 2 ? u->outer : 0], inner[u->inner <= 3 ? u->inner : 0], u->flags, VU_U(u->version));
+        WJDoc j; int64_t x = vt_json(t, &j);
+        vd_member(&j, x, "storage", o); vd_member(&j, x, "next", o);
+        wj_free(&j);
+        VuSchema c;
+        const VSnap *was = vt_snap;
+        if (d->in) vt_snap = &d->snap;
+        rc = vt_fields(d->file, r, b, t, &c, err, errlen);
+        vt_snap = was;
+        if (rc) break;
+        vu_s(o, ",\"columns\":"); vu_schema_json(&c, o);
+        vu_schema_free(&c);
+        vu_s(o, ",\"rules\":");
+        if (u->root >= 0) wj_dump(&u->d, (uint64_t)u->root, 0, o); else vu_s(o, "null");
+        if (u->code) { vu_s(o, ",\"read_only\":"); vu_q(o, u->why); }
+        vu_s(o, "}");
+    }
+    if (!rc) vu_s(o, "]");
+    vr_free(r);
+    if (rfd >= 0) v9_close_fd(rfd);
+    return rc;
+}
+int vdb_block(Vdb *d, const char *table, VdbBlock *out, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    memset(out, 0, sizeof *out);
+    VrDb *b = NULL; VrTab *t = NULL;
+    VReg *r = vd_look(d, err, errlen);
+    int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err);
+    if (!rc) rc = vb_unpack(t->head + 8 + box_g32(t->head), box_g32(t->head + 4), out, err, errlen);
+    vr_free(r);
+    return rc;
+}
+int64_t vdb_rows(Vdb *d, const char *table, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    VrDb *b = NULL; VrTab *t = NULL;
+    VReg *r = vd_look(d, err, errlen);
+    int64_t n = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err);
+    if (!n) { n = (int64_t)t->rows; for (uint32_t k = 0; k < b->nt; k++) if (b->t[k].parent == t->no) n += (int64_t)b->t[k].rows; }
+    vr_free(r);
+    return n;
+}
+
+/* a table as a plain file: its images word for word */
+static int vd_plain(const VReg *r, VrTab *t, const char *dst, char *err, size_t errlen) {
+    int rc = vr_segs(r, t, err, errlen);
+    if (rc) return rc;
+    if (!t->nseg) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' has no rows: a plain file needs one", t->name);
+    Files f = {0};
+    uint32_t base = 0;
+    while (base < t->nseg && (t->seg[base].flags || t->seg[base].group || t->seg[base].row_start)) base++;
+    if (base == t->nseg) return VR_BAD("table '%s' has no first segment", t->name);
+    for (uint32_t k = 0; k < t->nseg && !rc; k++) {
+        const W5Seg *s = &t->seg[k];
+        const char *to = k == base ? dst : files_new(&f, dst, "piece", s->flags, s->group, s->row_start, s->nrows);
+        uint64_t pos = 0, off;
+        int fd = to ? v9_open(to, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644) : -1;
+        if (fd < 0 || vt_copy(s->reserved ? r->walfd : r->fd, s->off, s->len, fd, &pos, &off) || (k == base && v9_fsync(fd))) rc = VU_SYS(dst);
+        if (fd >= 0) v9_close_fd(fd);
+    }
+    if (!rc && f.n && w5box_append_fl(dst, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, t->ngroups, t->rows, t->seg[base].len, NULL, err, errlen)) rc = vu_classify(0, err);
+    files_free(&f);
+    return rc;
+}
+int vdb_to_plain(Vdb *d, const char *table, const char *path, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "into which file?");
+    VrDb *b; VrTab *t;
+    VuStage g;
+    int rfd = vt_readers(d->file);
+    VReg *r = vd_look(d, err, errlen);
+    int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err);
+    if (!rc && vt_has_parts(b, t)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' is partitioned: write its partitions out one by one", table);
+    if (!rc && !(rc = vu_stage_open(path, &g, err, errlen))) {
+        rc = vd_plain(r, t, g.tmp, err, errlen);
+        if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+    }
+    vr_free(r);
+    if (rfd >= 0) v9_close_fd(rfd);
+    return rc;
+}
+W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
+    VU_ERR;
+    vt_code = 0;
+    if (!d || !table) { vu_fail(err, errlen, VU_E_ARG, "which table?"); return NULL; }
+    VrDb *b; VrTab *t;
+    W5Many *s = NULL;
+    int rfd = vt_readers(d->file);
+    const VSnap *was = vt_snap;
+    if (d->in) vt_snap = &d->snap;
+    VReg *r = vr_load(d->file, 0, err, errlen);
+    int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : -1;
+    if (!rc && t->parent == VR_NONE && vt_parted(t)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' is partitioned: vdb_parts names its partitions, each can be read", table);
+    int mine = 0;
+    for (uint32_t k = 0; !rc && k < d->nchg; k++) {
+        if (strcmp(d->chg[k].db, d->use)) continue;
+        mine |= !strcmp(d->chg[k].table, table);
+        size_t n = strlen(d->chg[k].table);
+        if (t->parent != VR_NONE && !strncmp(table, d->chg[k].table, n) && table[n] == '#') rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "this transaction has put rows into the partitioned table: its partitions can be read again after the commit");
+    }
+    if (!rc && !mine && t->nseg) { char *a = vdb_address(d->file, d->use, table); s = w5set_open(a, 2, err, errlen); free(a); }
+    if (!rc && mine) {                                               /* the state at the begin, with the changes of this transaction, as a file of its own */
+        char *tmp = tmp_name(d->file, "read");
+        int there = t->nseg != 0;
+        if (!tmp) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        else {
+            d->tmp = (char **)conv_xrealloc(d->tmp, ((size_t)d->ntmp + 1) * sizeof *d->tmp);
+            d->tmp[d->ntmp++] = tmp;
+            if (there) rc = vd_plain(r, t, tmp, err, errlen);
+            W5Write w; w5_write_defaults(&w);
+            for (uint32_t k = 0; !rc && k < d->nchg; k++) {
+                const VChg *c = &d->chg[k];
+                if (strcmp(c->db, d->use) || strcmp(c->table, table)) continue;
+                for (uint32_t q = 0; q < c->n && !rc; q++) {
+                    const W5Op *o = &c->op[q];
+                    if (there) { w5_emptied = 1; rc = w5_apply(tmp, o, c->n - q, &w, err, errlen); if (!rc && w5_emptied == 2) { there = 0; if (v9_unlink(tmp)) rc = VU_SYS(tmp); } w5_emptied = 0; break; }      /* the rest in one step */
+                    if (o->op != W5OP_APPEND && o->op != W5OP_UPSERT) { if (o->nrows) rc = vu_fail(err, errlen, VU_E_ARG, "the table has no rows to change"); continue; }
+                    if (o->in[0].rows) { rc = w5_write(tmp, o->in, o->ncols, &w, err, errlen); there = !rc; }
+                }
+            }
+            if (!rc && there) s = w5set_open(tmp, 2, err, errlen);
+        }
+    }
+    vt_snap = was;
+    vr_free(r);
+    if (rfd >= 0) v9_close_fd(rfd);
+    return s;
+}
+int vdb_parts(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    VrDb *b; VrTab *t;
+    VReg *r = vd_look(d, err, errlen);
+    int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err), first = 1;
+    if (!rc) vu_s(o, "[");
+    for (uint32_t k = 0; !rc && k < b->nt; k++) {
+        VrTab *q = &b->t[k];
+        if (q->parent != t->no || (rc = vr_head(r, q, err, errlen))) continue;
+        WJDoc j; int64_t x = vt_json(q, &j), z = ov_get(&j, x, "bounds");
+        vu_s(o, first ? "{\"name\":" : ",{\"name\":"); first = 0; vu_q(o, q->name); vu_f(o, ",\"rows\":%llu", VU_U(q->rows));
+        vd_member(&j, z, "low", o); vd_member(&j, z, "high", o);
+        vu_s(o, "}");
+        wj_free(&j);
+    }
+    if (!rc) vu_s(o, "]");
+    vr_free(r);
+    return rc;
+}
+int64_t vdb_verify(Vdb *d, const char *table, WJBuf *rep, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    int rfd = vt_readers(d->file), rc = VU_OK;
+    VReg *r = vr_load(d->file, 0, err, errlen);
+    VSay y = {.json = rep};
+    if (!r) rc = vu_classify(0, err);
+    if (!rc && rep) vu_s(rep, "[");
+    WJBuf own = {0};
+    if (!rep) y.json = &own;
+    if (!rc && table) { VrDb *b; VrTab *t; rc = vd_tab(d, r, table, &b, &t, err, errlen); }
+    for (uint32_t k = 0; !rc && k < r->ndb; k++) {
+        VrDb *b = &r->db[k];
+        if ((rc = vr_db_in(r, b, err, errlen)) || (table && strcmp(b->name, d->use))) continue;
+        for (uint32_t q = 0; !rc && q < b->nt; q++) {
+            VrTab *t = &b->t[q]; VRules *u;
+            if ((rc = vt_rules(r, t, &u, err, errlen)) || !t->nseg) continue;
+            if (table) { VrTab *up = vr_find_no(b, vt_root(t)); if (strcmp(t->name, table) && (!up || (rc = vr_head(r, up, err, errlen)) || strcmp(up->name, table))) continue; }
+            y.db = b->name; y.table = t->name;
+            if (u->code) { rc = vt_say(&y, -1, "rules", u->why, err, errlen); continue; }
+            W5Many *s = vt_open_tab(d->file, r, b, t, err, errlen);
+            if (!s) { rc = vu_classify(0, err); break; }
+            rc = vt_all_rows(NULL, d->file, r, b, t, u, s, &y, err, errlen);
+            w5set_close(s);
+        }
+    }
+    if (!rc && rep) vu_s(rep, "]");
+    free(own.p);
+    vr_free(r);
+    if (rfd >= 0) v9_close_fd(rfd);
+    vt_code = 0;
+    return rc ? rc : y.bad;
+}
+
+/* ---- changes */
+
+/* a column of rows that all have one value; node -1: none */
+static int vd_fill(const VuField *f, const WJDoc *d, int64_t node, uint64_t rows, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    if (node >= 0 && d->node[node].t == WJ_NULL && strcmp(f->type, "json")) node = -1;
+    WJBuf t = {0};
+    const uint8_t *p = NULL; uint64_t n = 0;
+    if (node >= 0) {
+        if (d->node[node].t == WJ_STR && strcmp(f->type, "json")) { p = d->text + d->node[node].v.s.a; n = d->node[node].v.s.b; }
+        else { wj_dump(d, (uint64_t)node, 0, &t); p = t.p; n = t.n; }
+    }
+    int rc = VU_OK;
+    if (vu_width(f) >= 0) {
+        VuBuild b = {0};
+        for (uint64_t r = 0; r < rows && !rc; r++) { if (node < 0) vu_build_null(&b, f); else if (vu_build_put(&b, f, p, n)) rc = VT_NO(VU_E_DATA, "the default of column '%s' does not fit its type %s", f->name, f->type); }
+        if (rc) vu_build_free(&b); else vu_build_done(&b, f, o, keep);
+    } else if (!strcmp(f->type, "nominal") || !strcmp(f->type, "ordinal")) {
+        memset(o, 0, sizeof *o);
+        uint64_t *end = (uint64_t *)kalloc(keep, 8);
+        *end = n;
+        o->kind = W5I_LABELS; o->name = (const uint8_t *)kdup(keep, f->name, f->name_len); o->name_len = f->name_len; o->rows = rows; o->ordered = f->type[0] == 'o';
+        o->codes = (const uint32_t *)edit_kept(keep, edit_xcalloc((size_t)rows * 4 + 4)); o->nlevels = 1; o->lends = end; o->lbytes = (const uint8_t *)kdup(keep, p ? (const void *)p : "", (size_t)n);
+        if (node < 0) o->valid = (const uint8_t *)edit_kept(keep, edit_xcalloc((size_t)rows + 1));
+    } else rc = VT_NO(VU_E_SCHEMA, "column '%s' of type %s has to be given", f->name, f->type);
+    free(t.p);
+    return rc;
+}
+/* new rows with all columns of the table, in its order */
+static int vd_full(const VRules *r, const VuSchema *c, const W5Op *o, W5In **out, W5Keep *keep, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < o->ncols; k++) {
+        if (o->in[k].rows != o->in[0].rows) return VT_NO(VU_E_ARG, "all columns must have the same number of rows");
+        if (vu_schema_find(c, (const char *)o->in[k].name, o->in[k].name_len) < 0) return VT_NO(VU_E_SCHEMA, "the table has no column '%.*s'", (int)o->in[k].name_len, o->in[k].name);
+    }
+    W5In *in = (W5In *)kalloc(keep, ((size_t)c->n + 1) * sizeof *in);
+    for (uint32_t k = 0; k < c->n; k++) {
+        const VuField *f = &c->f[k];
+        int at = is_named(o->in, o->ncols, (const uint8_t *)f->name, f->name_len);
+        if (at >= 0) { in[k] = o->in[at]; continue; }
+        int64_t node = -1;
+        for (uint32_t q = 0; q < r->ncol; q++) if (!strcmp(r->col[q].name, f->name)) node = r->col[q].deflt;
+        int rc = vd_fill(f, &r->d, node, o->in[0].rows, &in[k], keep, err, errlen);
+        if (rc) return rc;
+    }
+    *out = in;
+    return VU_OK;
+}
+
+/* the partition of one row: its name behind '#', and where it begins and ends */
+static int vp_key(const VPart *p, const W5In *const *c, uint64_t row, WJBuf *name, WJBuf *bounds, char *err, size_t errlen) {
+    name->n = bounds->n = 0;
+    if (p->kind == 3) {
+        WJBuf b = {0}; uint8_t h[8] = {0};
+        int got = vk_of(c, p->by.n, row, &b);
+        if (got > 0) w5_blake2b(h, 8, NULL, 0, b.p, b.n);
+        free(b.p);
+        if (got < 0) return VT_NO(VU_E_UNSUPPORTED, "a column of this type cannot divide rows");
+        vu_f(name, "%u", (unsigned)(box_g64(h) % (uint64_t)p->parts)); vu_s(bounds, "{}");
+        return VU_OK;
+    }
+    if (p->kind == 2) {
+        vu_s(bounds, "{\"low\":[");
+        for (uint32_t k = 0; k < p->by.n; k++) {
+            WJBuf t = {0}; const uint8_t *q; uint64_t n;
+            if (k) { vu_s(name, "/"); vu_s(bounds, ","); }
+            if (vu_null(c[k], row)) { vu_s(name, "%00"); vu_s(bounds, "null"); continue; }      /* no value gives this text */
+            if (vu_cell_text(c[k], row, &t, &q, &n)) { free(t.p); return VT_NO(VU_E_UNSUPPORTED, "a column of this type cannot divide rows"); }
+            for (uint64_t z = 0; z < n; z++) { if (q[z] < 32 || q[z] == 127 || q[z] == '%' || q[z] == '/' || q[z] == '#') vu_f(name, "%%%02X", q[z]); else wjb_put(name, q + z, 1); }
+            wj_quote(q, n, 0, bounds);
+            free(t.p);
+        }
+        vu_s(bounds, "]}");
+        if (name->n > 400) { uint8_t h[16]; char x[33]; w5_blake2b(h, 16, NULL, 0, name->p, name->n); vd_hex(h, x); name->n = 0; vu_s(name, x); }
+        return VU_OK;
+    }
+    if (vu_null(c[0], row)) { vu_s(name, "null"); vu_s(bounds, "{\"low\":null,\"high\":null}"); return VU_OK; }
+    WJBuf t = {0}; VCell v;
+    if (vc_cell(c[0], row, &t, &v)) { free(t.p); return VT_NO(VU_E_UNSUPPORTED, "a column of this type cannot divide rows"); }
+    free(t.p);
+    if (p->num > 0) {
+        __int128 z; int sc;
+        double x = v.t == VC_FLOAT ? v.f : 0;
+        if (v.t != VC_FLOAT) { if (vc_exact(&v, &z, &sc)) return VT_NO(VU_E_SCHEMA, "a step that is a number needs a column of numbers"); x = (double)z / pow(10, sc); }
+        if (!isfinite(x)) { vu_s(name, isnan(x) ? "nan" : x < 0 ? "-inf" : "inf"); vu_s(bounds, "{\"low\":null,\"high\":null}"); return VU_OK; }
+        double lo = floor(x / p->num) * p->num;
+        if (v.t == VC_INT && p->num == floor(p->num) && p->num < 9e18) {      /* whole numbers exactly */
+            int64_t s = (int64_t)p->num, q = v.i / s - (v.i % s < 0);
+            __int128 l = (__int128)q * s;
+            if (l < INT64_MIN) l = INT64_MIN;
+            vu_f(name, "%lld", (long long)l);
+            if (l + s > INT64_MAX) vu_f(bounds, "{\"low\":%lld,\"high\":null}", (long long)l); else vu_f(bounds, "{\"low\":%lld,\"high\":%lld}", (long long)l, (long long)(l + s));
+            return VU_OK;
+        }
+        vu_f(name, "%.17g", lo); vu_f(bounds, "{\"low\":%.17g,\"high\":%.17g}", lo, lo + p->num);
+        return VU_OK;
+    }
+    if (v.t != VC_DATE) return VT_NO(VU_E_SCHEMA, "a step of time needs a column of dates");
+    int unit = !strcmp(p->step, "1 year") ? 0 : !strcmp(p->step, "1 month") ? 1 : !strcmp(p->step, "1 day") ? 3 : 4, ok = 0;      /* Y M D h */
+    static const int len[] = {4, 7, 0, 10, 13};
+    WJBuf a = {0}, z = {0};
+    w5_iso(v.i, v.sc, &a);
+    uint64_t neg = a.n && (a.p[0] == '-' || a.p[0] == '+'), n = a.n;
+    if (n > neg + (uint64_t)len[unit] && n >= 4 + neg) n = neg + (uint64_t)len[unit];
+    int64_t lo = w5_parse_datetime(a.p, n, unit, &ok);
+    wjb_put(name, a.p, n);
+    vu_s(bounds, "{\"low\":"); wj_quote(a.p, n, 1, bounds);
+    if (ok) { w5_iso(lo + 1, unit, &z); vu_s(bounds, ",\"high\":"); wj_quote(z.p, z.n, 1, bounds); }
+    vu_s(bounds, "}");
+    free(a.p); free(z.p);
+    return VU_OK;
+}
+static int vp_child(VTx *x, VrDb *b, uint32_t up, const char *name, const WJBuf *bounds, char *err, size_t errlen) {      /* makes the partition when it is not there */
+    VrTab *t;
+    int f = vr_find_tab(x->r, b, name, &t, err, errlen);
+    if (f) return f < 0 ? f : t->parent == up ? VU_OK : VT_NO(VU_E_EXISTS, "'%s' is the name of another table", name);
+    int rc = vt_to_file(x, err, errlen);
+    if (rc) return rc;
+    if (!(t = vr_new_tab(x->r, b, name))) return VT_NO(VU_E_IO, "no random bytes");
+    VrTab *u = vr_find_no(b, up);
+    t->parent = up;
+    WJBuf j = {0}, a = {0}, blk = {0};
+    vj_set_text((const uint8_t *)"{}", 2, "name", name, &a);
+    vj_set(a.p, a.n, "bounds", (const char *)bounds->p, bounds->n, &j);
+    wjb_put(&blk, u->head + 8 + box_g32(u->head), box_g32(u->head + 4));
+    memcpy(blk.p + 8, t->id, 16);
+    vr_head_set(t, j.p, j.n, blk.p, blk.n);
+    x->touched = 1;
+    free(a.p); free(j.p); free(blk.p);
+    return VU_OK;
+}
+/* rows for a partitioned table go to their partitions */
+static int vd_route(VTx *x, VrDb *b, VrTab *t, const VPart *p, const char *db, const W5Op *o, const W5In *in, uint32_t n, char *err, size_t errlen) {
+    const W5In *by[64];
+    int rc = vt_in_cols(in, n, &p->by, by, err, errlen);
+    uint64_t rows = in[0].rows;
+    uint32_t up = t->no;
+    char *table = v9_strdup(t->name);
+    W5Map m; w5map_init(&m);
+    WJBuf name = {0}, bounds = {0};
+    uint32_t *part = (uint32_t *)edit_xmalloc((size_t)rows * 4 + 4);
+    if (!rc && o->op == W5OP_UPSERT && !(p->by.n == 1 && o->key && !strcmp(p->by.c[0], o->key))) rc = VT_NO(VU_E_UNSUPPORTED, "an upsert into a partitioned table needs the column that divides it as its key");
+    for (uint64_t r = 0; r < rows && !rc; r++) {
+        int added = 0;
+        if ((rc = vp_key(p, by, r, &name, &bounds, err, errlen))) break;
+        part[r] = (uint32_t)w5map_put(&m, name.p, name.n, &added);
+        if (!added) continue;
+        wjb_put(&name, "", 1);
+        char *a = vu_join(table, "#"), *full = vu_join(a, (const char *)name.p);
+        rc = m.n > 65536 ? VT_NO(VU_E_LIMIT, "these rows would make more than 65536 partitions") : vp_child(x, b, up, full, &bounds, err, errlen);
+        free(a); free(full);
+    }
+    uint64_t *at = (uint64_t *)edit_xcalloc(((size_t)m.n + 2) * 8), *pick = (uint64_t *)edit_xmalloc((size_t)rows * 8 + 8);
+    for (uint64_t r = 0; r < rows && !rc; r++) at[part[r] + 1]++;
+    for (uint64_t k = 0; k < m.n; k++) at[k + 1] += at[k];
+    uint64_t *to = (uint64_t *)edit_xmalloc(((size_t)m.n + 1) * 8);
+    memcpy(to, at, (size_t)m.n * 8);
+    for (uint64_t r = 0; r < rows && !rc; r++) pick[to[part[r]]++] = r;
+    char **names = (char **)edit_xcalloc(((size_t)m.n + 1) * sizeof *names);
+    for (uint64_t r = 0; r < rows && !rc; r++) if (!names[part[r]]) {
+        rc = vp_key(p, by, r, &name, &bounds, err, errlen);
+        wjb_put(&name, "", 1);
+        char *a = vu_join(table, "#");
+        names[part[r]] = vu_join(a, (const char *)name.p);
+        free(a);
+    }
+    for (uint64_t k = 0; k < m.n && !rc; k++) {
+        W5Keep keep = {0};
+        W5In *some = (W5In *)kalloc(&keep, ((size_t)n + 1) * sizeof *some);
+        for (uint32_t c = 0; c < n && !rc; c++) rc = in_pick(&in[c], pick + at[k], at[k + 1] - at[k], &some[c], &keep, err, errlen);
+        W5Op one = {.op = o->op, .in = some, .ncols = n, .key = o->key};
+        char *a = vdb_address(x->file, db, names[k]);
+        W5Write w; w5_write_defaults(&w);
+        vt_routing++;
+        if (!rc) rc = w5_apply(a, &one, 1, &w, err, errlen);
+        vt_routing--;
+        free(a);
+        w5b_keep_free(&keep);
+    }
+    for (uint64_t k = 0; k < m.n; k++) free(names[k]);
+    free(names); free(to); free(at); free(pick); free(part); free(name.p); free(bounds.p); free(table); w5map_free(&m);
+    return rc;
+}
+/* the operations on one table, inside a change that is open */
+static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, char *err, size_t errlen) {
+    VrDb *b; VrTab *t; VRules *r; VPart p = {0}; VuSchema c = {0};
+    char *a = vdb_address(x->file, db, table);
+    W5Keep keep = {0};
+    W5Op *own = (W5Op *)edit_xmalloc(((size_t)n + 1) * sizeof *own);
+    int rc = vr_need(x->r, db, table, &b, &t, err, errlen);
+    if (!rc) rc = vt_may_write(x->r, a, t, &r, err, errlen);
+    if (!rc) rc = vt_fields(x->file, x->r, b, t, &c, err, errlen);
+    if (!rc && t->parent == VR_NONE) rc = vp_of(t, &p, err, errlen);
+    if (!rc && t->parent != VR_NONE) {                               /* a partition by its own name: its rows must stay where they belong */
+        VPart q = {0}; VrTab *u = vr_find_no(b, t->parent);
+        if (!u || (rc = vr_head(x->r, u, err, errlen)) || (rc = vp_of(u, &q, err, errlen))) rc = rc ? rc : VR_BAD("a partition without its table");
+        for (uint32_t k = 0; k < n && !rc; k++) {
+            if (ops[k].op == W5OP_APPEND || ops[k].op == W5OP_UPSERT) rc = VT_NO(VU_E_ARG, "new rows go to table '%s', which finds the partition", u->name);
+            for (uint32_t z = 0; ops[k].op == W5OP_UPDATE && z < q.by.n && !rc; z++) if (is_named(ops[k].in, ops[k].ncols, (const uint8_t *)q.by.c[z], (uint32_t)strlen(q.by.c[z])) >= 0) rc = VT_NO(VU_E_UNSUPPORTED, "column '%s' says in which partition a row is: delete the row and add it again", q.by.c[z]);
+        }
+        vnames_free(&q.by);
+    }
+    for (uint32_t k = 0; k < n && !rc; k++) {
+        own[k] = ops[k];
+        if (ops[k].op != W5OP_APPEND && ops[k].op != W5OP_UPSERT) {
+            if (p.parted && ops[k].nrows) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: a row is named by its partition (vdb_parts) and its number there", table);
+            continue;
+        }
+        if (!ops[k].in || !ops[k].ncols) { rc = VT_NO(VU_E_ARG, "operation %u: no columns", k); break; }
+        if (c.n) { W5In *in; if (!(rc = vd_full(r, &c, &ops[k], &in, &keep, err, errlen))) { own[k].in = in; own[k].ncols = c.n; } }
+        if (!rc && p.parted && own[k].in[0].rows) {
+            rc = vd_route(x, b, t, &p, db, &own[k], own[k].in, own[k].ncols, err, errlen);
+            if (!rc && (rc = vr_need(x->r, db, table, &b, &t, err, errlen)) == 0) rc = vt_rules(x->r, t, &r, err, errlen);      /* new partitions move the list of tables */
+        }
+    }
+    if (!rc && p.parted && v.keep) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: versions belong to its partitions", table);
+    if (!rc && !p.parted) { W5Write w; w5_write_defaults(&w); w.versioned = v.keep; w.version_label = v.label; w.scope_name = v.scope; rc = w5_apply(a, own, n, &w, err, errlen); }
+    vnames_free(&p.by); vu_schema_free(&c); free(own); free(a); w5b_keep_free(&keep);
+    return rc;
+}
+static int vd_deep(const W5Op *ops, uint32_t n, VChg *c, char *err, size_t errlen) {      /* copies that last until the commit */
+    c->op = (W5Op *)edit_xcalloc(((size_t)n + 1) * sizeof *c->op); c->n = n; c->adds = 1;
+    for (uint32_t k = 0; k < n; k++) {
+        W5Op *o = &c->op[k];
+        *o = ops[k];
+        c->adds &= o->op == W5OP_APPEND;
+        if (o->nrows) { if (!o->rows) return vu_fail(err, errlen, VU_E_ARG, "operation %u: no row numbers", k); o->rows = (const uint64_t *)kdup(&c->keep, o->rows, (size_t)o->nrows * 8); }
+        if (o->key) o->key = (const char *)kdup(&c->keep, o->key, strlen(o->key) + 1);
+        if (o->op == W5OP_DELETE) continue;
+        if (!o->in || !o->ncols) return vu_fail(err, errlen, VU_E_ARG, "operation %u: no columns", k);
+        W5In *in = (W5In *)kalloc(&c->keep, ((size_t)o->ncols + 1) * sizeof *in);
+        for (uint32_t q = 0; q < o->ncols; q++) {
+            uint64_t m = o->in[q].rows, *all = (uint64_t *)edit_xmalloc((size_t)m * 8 + 8);
+            for (uint64_t z = 0; z < m; z++) all[z] = z;
+            int bad = in_pick(&o->in[q], all, m, &in[q], &c->keep, err, errlen);
+            free(all);
+            if (bad) return vu_classify(0, err);
+            W5In *w = &in[q]; const W5In *f = &o->in[q];             /* what picking rows leaves with the caller */
+            w->name = (const uint8_t *)kdup(&c->keep, f->name, f->name_len);
+            if (f->nlevels) { w->lends = (const uint64_t *)kdup(&c->keep, f->lends, (size_t)f->nlevels * 8); w->lbytes = (const uint8_t *)kdup(&c->keep, f->lbytes, (size_t)f->lends[f->nlevels - 1]); }
+            if (f->key) w->key = (const uint8_t *)kdup(&c->keep, f->key, f->key_len);
+            if (f->types) w->types = (const uint8_t *)kdup(&c->keep, f->types, (size_t)f->types_len);
+            if (f->arr.shape) w->arr.shape = (const uint32_t *)kdup(&c->keep, f->arr.shape, (size_t)f->arr.ndim * 4);
+            if (f->audio.shape) w->audio.shape = (const uint32_t *)kdup(&c->keep, f->audio.shape, (size_t)f->audio.ndim * 4);
+        }
+        o->in = in;
+    }
+    return VU_OK;
+}
+int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!table || (!ops && n)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (!d->use) return vu_fail(err, errlen, VU_E_ARG, "which database? vdb_use names it");
+    if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
+    if (!n) return VU_OK;
+    if (!d->in) {
+        W5Lock l;
+        int rc = vd_enter(d, 0, &l, err, errlen);
+        return rc ? rc : vd_leave(d, &l, vd_run(vt_tx, d->use, table, ops, n, (VKeep){d->keep, d->label, d->scope}, err, errlen), err, errlen);
+    }
+    VrDb *b; VrTab *t; VRules *r; VuSchema c;
+    int rc = vd_tab(d, d->was, table, &b, &t, err, errlen);
+    if (rc) return rc;
+    d->chg = (VChg *)conv_xrealloc(d->chg, ((size_t)d->nchg + 1) * sizeof *d->chg);
+    VChg *g = &d->chg[d->nchg];
+    memset(g, 0, sizeof *g);
+    g->db = v9_strdup(d->use); g->table = v9_strdup(table);
+    g->kept = d->keep; g->label = d->label ? v9_strdup(d->label) : NULL; g->scope = d->scope ? v9_strdup(d->scope) : NULL;
+    if (!(rc = vd_deep(ops, n, g, err, errlen)) && !(rc = vt_rules(d->was, t, &r, err, errlen))) {
+        const VSnap *was = vt_snap;
+        vt_snap = &d->snap;
+        rc = vt_fields(d->file, d->was, b, t, &c, err, errlen);
+        vt_snap = was;
+        for (uint32_t k = 0; k < n && !rc; k++) {                    /* filled now, so that the transaction sees its own rows whole */
+            if ((g->op[k].op != W5OP_APPEND && g->op[k].op != W5OP_UPSERT) || !c.n) continue;
+            W5In *in;
+            if (!(rc = vd_full(r, &c, &g->op[k], &in, &g->keep, err, errlen))) { g->op[k].in = in; g->op[k].ncols = c.n; }
+        }
+        if (!rc || c.n) vu_schema_free(&c);
+    }
+    if (rc) vd_chg_free(g); else d->nchg++;
+    vt_code = 0;
+    return rc;
+}
+int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (d->in) return vu_fail(err, errlen, VU_E_ARG, "a transaction is open already");
+    if (immediate && d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
+    if (immediate) {
+        W5Lock l;
+        uint32_t t = 0, most = d->o.wait_ms ? d->o.wait_ms : 10000;
+        for (;; t += 10) {                                           /* lock_name waits by itself, but only as long as it likes */
+            char *lp = vu_join(d->file, ".lock");
+            l.mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644); l.fd = -1;
+            if (l.mutex < 0) { int rc = VU_SYS(lp); free(lp); return rc; }
+            int got = !v9_flock_ex(l.mutex, 1) && same_file(l.mutex, lp);
+            free(lp);
+            if (got) break;
+            v9_close_fd(l.mutex);
+            if (t >= most) return vu_fail(err, errlen, VU_E_BUSY, "another writer is changing this file");
+            v9_sleep_ms(10);
+        }
+        d->mutex = l.mutex; d->now = 1;
+    }
+    d->rfd = vt_readers(d->file);
+    d->was = vr_load(d->file, 0, err, errlen);
+    if (!d->was) { int rc = vu_classify(0, err); vd_end(d); return rc; }
+    d->snap = (VSnap){d->file, d->was->ino, d->was->end, d->was->salt, d->was->wal_end, d->was->walfd + 1};
+    d->in = 1;
+    return VU_OK;
+}
+static int64_t vd_save(const Vdb *d, const char *name) { for (uint32_t k = d->nsave; k-- > 0;) if (!strcmp(d->save[k].name, name)) return k; return -1; }
+int vdb_savepoint(Vdb *d, const char *name, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!d->in || !name) return vu_fail(err, errlen, VU_E_ARG, d->in ? "a savepoint needs a name" : "no transaction is open");
+    d->save = (VSave *)conv_xrealloc(d->save, ((size_t)d->nsave + 1) * sizeof *d->save);
+    d->save[d->nsave++] = (VSave){v9_strdup(name), d->nchg};
+    return VU_OK;
+}
+int vdb_release(Vdb *d, const char *name, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    int64_t k = d->in && name ? vd_save(d, name) : -1;
+    if (k < 0) return vu_fail(err, errlen, VU_E_NOTFOUND, "no such savepoint");
+    while (d->nsave > (uint32_t)k) free(d->save[--d->nsave].name);
+    return VU_OK;
+}
+int vdb_rollback(Vdb *d, const char *to, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!d->in) return vu_fail(err, errlen, VU_E_ARG, "no transaction is open");
+    if (!to) { vd_end(d); return VU_OK; }
+    int64_t k = vd_save(d, to);
+    if (k < 0) return vu_fail(err, errlen, VU_E_NOTFOUND, "no such savepoint");
+    while (d->nchg > d->save[k].n) vd_chg_free(&d->chg[--d->nchg]);
+    while (d->nsave > (uint32_t)k + 1) free(d->save[--d->nsave].name);      /* the savepoint itself stays */
+    return VU_OK;
+}
+/* Two transactions that changed different rows of one table both stand (vcol-commands.md, B3). What this one saw is noted without the lock: for every row it touches, the
+ * row id and a digest of all its values. Under the lock its rows are looked for in the table as it is now, and its row numbers are translated. A row that is gone or has other
+ * values is a conflict. Ids mean the same rows while the first segment is the same, or when a fold has carried them over into the new one (vcol.rowids). */
+#define VG_MINE (1ull << 63)                                         /* in a view: a row that this transaction has added */
+typedef struct { const char *db, *table; uint64_t *id, nid, *pos, npos, seg_rows, seg_len; uint32_t seg_crc; uint8_t *sum; } VMerge;
+typedef struct { uint64_t *v, n, mine; int vague; } VView;           /* the rows in their order, always ascending. vague: after an upsert nobody knows the numbers */
+static void vg_free(VMerge *g, uint32_t n) { for (uint32_t k = 0; k < n; k++) { free(g[k].id); free(g[k].pos); free(g[k].sum); } free(g); }
+static VView vg_view(uint64_t n) { VView w = {(uint64_t *)edit_xmalloc((size_t)n * 8 + 8), n, 0, 0}; for (uint64_t k = 0; k < n; k++) w.v[k] = k; return w; }
+static void vg_step(VView *w, const W5Op *op, uint32_t n) {          /* the view after one call */
+    uint8_t *gone = (uint8_t *)edit_xcalloc((size_t)(w->n / 8) + 1);
+    uint64_t m = 0, add = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (op[k].op == W5OP_DELETE) for (uint64_t q = 0; q < op[k].nrows; q++) gone[op[k].rows[q] >> 3] |= (uint8_t)(1u << (op[k].rows[q] & 7));
+        if (op[k].op == W5OP_APPEND) add += op[k].in[0].rows;
+        if (op[k].op == W5OP_UPSERT) w->vague = 1;
+    }
+    for (uint64_t q = 0; q < w->n; q++) if (!(gone[q >> 3] >> (q & 7) & 1)) w->v[m++] = w->v[q];
+    free(gone);
+    w->v = (uint64_t *)conv_xrealloc(w->v, (size_t)(m + add) * 8 + 8);
+    while (add--) w->v[m++] = VG_MINE | w->mine++;
+    w->n = m;
+}
+static int64_t vg_at(const uint64_t *v, uint64_t n, uint64_t x) { uint64_t a = 0, b = n; while (a < b) { uint64_t m = a + (b - a) / 2; if (v[m] < x) a = m + 1; else b = m; } return a < n && v[a] == x ? (int64_t)a : -1; }
+/* 16 bytes for each of these rows, over the names and values of all columns. -> 0, 1: a value that cannot be compared, < 0 */
+static int vg_sums(W5Many *s, const uint64_t *pos, uint64_t n, uint8_t *out, char *err, size_t errlen) {
+    uint32_t nc = w5set_ncols(s);
+    uint32_t *cols = (uint32_t *)edit_xmalloc((size_t)nc * 4 + 4);
+    WJBuf b = {0};
+    int rc = 0;
+    for (uint32_t k = 0; k < nc; k++) cols[k] = k;
+    for (uint64_t at = 0; at < n && !rc; at += 1024) {
+        uint64_t m = n - at < 1024 ? n - at : 1024;
+        VRows v;
+        if (vt_rows_get(s, cols, nc, pos + at, 0, m, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+        for (uint64_t r = 0; r < m && !rc; r++) {
+            b.n = 0;
+            for (uint32_t k = 0; k < nc && !rc; k++) {
+                uint32_t nl; const uint8_t *nm = w5set_col_name(s, k, &nl);
+                wjb_put(&b, &nl, 4); wjb_put(&b, nm, nl);
+                if (vu_null(&v.in[k], r)) { vu_s(&b, "-"); continue; }
+                vu_s(&b, "+");
+                uint64_t from = b.n, len = 0;
+                wjb_put(&b, &len, 8);
+                if (vu_cell_json(&v.in[k], r, &b)) rc = 1;
+                else { len = b.n - from - 8; memcpy(b.p + from, &len, 8); }
+            }
+            w5_blake2b(out + 16 * (at + r), 16, NULL, 0, b.p, b.n);
+        }
+        vt_rows_free(&v);
+    }
+    free(cols); free(b.p);
+    return rc;
+}
+static int vg_same_table(const VChg *a, const char *db, const char *table) { return !strcmp(a->db, db) && !strcmp(a->table, table); }
+#define VG_CONFLICT(t) vu_fail(err, errlen, VU_E_CONFLICT, "somebody else changed the same rows of table '%s' since the transaction began: begin again", (t))
+/* what this transaction saw of one table: without the lock, from the state of its begin */
+static int vg_saw(Vdb *d, const char *db, const char *table, VMerge *g, char *err, size_t errlen) {
+    VrDb *b; VrTab *t;
+    memset(g, 0, sizeof *g);
+    g->db = db; g->table = table;
+    int rc = vr_need(d->was, db, table, &b, &t, err, errlen);
+    if (rc || (rc = vr_segs(d->was, t, err, errlen))) return rc;
+    if (!t->nseg) return VU_OK;                                      /* it was empty: there is no row of it that could be touched */
+    g->seg_rows = t->seg[0].nrows; g->seg_len = t->seg[0].len; g->seg_crc = t->seg[0].footer_crc;
+    const VSnap *was = vt_snap;
+    vt_snap = &d->snap;
+    char *a = vdb_address(d->file, db, table);
+    W5Many *s = w5set_open(a, 2, err, errlen);
+    free(a);
+    vt_snap = was;
+    if (!s) return vu_classify(0, err);
+    VView w = vg_view(w5set_rows(s));
+    uint64_t cap = 0;
+    g->nid = w.n;
+    g->id = (uint64_t *)edit_xmalloc((size_t)w.n * 8 + 8);
+    if (w5set_row_ids(s, 0, w.n, g->id, err, errlen)) rc = vu_classify(0, err);
+    for (uint32_t k = 0; k < d->nchg && !rc; k++) {
+        const VChg *c = &d->chg[k];
+        if (!vg_same_table(c, db, table)) continue;
+        for (uint32_t q = 0; q < c->n && !rc; q++) {
+            const W5Op *o = &c->op[q];
+            if ((o->op != W5OP_UPDATE && o->op != W5OP_DELETE) || !o->nrows) continue;
+            if (w.vague) { rc = VG_CONFLICT(table); break; }
+            if (g->npos + o->nrows > cap) { cap = 2 * cap + o->nrows; g->pos = (uint64_t *)conv_xrealloc(g->pos, (size_t)cap * 8 + 8); }
+            for (uint64_t z = 0; z < o->nrows && !rc; z++) {
+                if (o->rows[z] >= w.n) rc = vu_fail(err, errlen, VU_E_ARG, "table '%s': row %llu is out of range", table, VU_U(o->rows[z]));
+                else if (!(w.v[o->rows[z]] & VG_MINE)) g->pos[g->npos++] = w.v[o->rows[z]];
+            }
+        }
+        if (!rc) vg_step(&w, c->op, c->n);
+    }
+    free(w.v);
+    if (!rc && g->npos) {
+        uint64_t m = 0;
+        qsort(g->pos, (size_t)g->npos, 8, cmp_u64s);
+        for (uint64_t k = 0; k < g->npos; k++) if (!k || g->pos[k] != g->pos[m - 1]) g->pos[m++] = g->pos[k];
+        g->npos = m;
+        g->sum = (uint8_t *)edit_xmalloc((size_t)m * 16 + 1);
+        if ((rc = vg_sums(s, g->pos, m, g->sum, err, errlen)) > 0) rc = VG_CONFLICT(table);
+    }
+    w5set_close(s);
+    return rc;
+}
+static int vg_kept_ids(const W5Many *s) {                             /* a fold that kept the ids says so in the first segment */
+    IdMap m; char e[8];
+    int yes = !ids_open(s, &m, e, sizeof e) && m.runs;
+    if (m.first) ids_free(&m);
+    return yes;
+}
+/* the changes of this transaction to that table, with the row numbers of the table as it is now. now[k]: the operations of change k. Under the lock, before anything is written */
+static int vg_move(Vdb *d, VTx *x, const VMerge *g, VrDb *b, VrTab *t, W5Op **now, W5Keep *keep, char *err, size_t errlen) {
+    int rc = vr_segs(x->r, t, err, errlen);
+    if (rc) return rc;
+    int same = t->nseg && t->seg[0].nrows == g->seg_rows && t->seg[0].len == g->seg_len && t->seg[0].footer_crc == g->seg_crc;
+    if (g->npos && !t->nseg) return VG_CONFLICT(g->table);
+    uint64_t n = 0, *id = NULL, *pair = NULL, *to = (uint64_t *)edit_xmalloc((size_t)g->npos * 8 + 8);
+    W5Many *s = NULL;
+    if (t->nseg) {
+        if (!(s = vt_open_tab(x->file, x->r, b, t, err, errlen))) rc = vu_classify(0, err);
+        else if (g->npos && !same && !vg_kept_ids(s)) rc = VG_CONFLICT(g->table);
+        else { n = w5set_rows(s); id = (uint64_t *)edit_xmalloc((size_t)n * 8 + 8); if (w5set_row_ids(s, 0, n, id, err, errlen)) rc = vu_classify(0, err); }
+    }
+    if (!rc && g->npos) {                                            /* id -> its place now */
+        pair = (uint64_t *)edit_xmalloc((size_t)n * 16 + 16);
+        int up = 1;
+        for (uint64_t k = 0; k < n; k++) { pair[2 * k] = id[k]; pair[2 * k + 1] = k; up &= !k || id[k - 1] < id[k]; }
+        if (!up) qsort(pair, (size_t)n, 16, cmp_pair);
+        for (uint64_t k = 0; k < g->npos && !rc; k++) {
+            uint64_t want = g->id[g->pos[k]], lo = 0, hi = n;
+            while (lo < hi) { uint64_t m = lo + (hi - lo) / 2; if (pair[2 * m] < want) lo = m + 1; else hi = m; }
+            if (lo == n || pair[2 * lo] != want) rc = VG_CONFLICT(g->table); else to[k] = pair[2 * lo + 1];
+        }
+        uint8_t *sum = (uint8_t *)edit_xmalloc((size_t)g->npos * 16 + 1);
+        if (!rc && (rc = vg_sums(s, to, g->npos, sum, err, errlen)) >= 0) rc = rc || memcmp(sum, g->sum, (size_t)g->npos * 16) ? VG_CONFLICT(g->table) : VU_OK;
+        free(sum);
+    }
+    w5set_close(s);
+    VView was = vg_view(g->nid), is = vg_view(n);
+    for (uint32_t k = 0; k < d->nchg && !rc; k++) {
+        const VChg *c = &d->chg[k];
+        if (!vg_same_table(c, g->db, g->table)) continue;
+        W5Op *op = (W5Op *)kdup(keep, c->op, ((size_t)c->n + 1) * sizeof *op);
+        for (uint32_t q = 0; q < c->n && !rc; q++) {
+            W5Op *o = &op[q];
+            if ((o->op != W5OP_UPDATE && o->op != W5OP_DELETE) || !o->nrows) continue;
+            uint64_t *rows = (uint64_t *)kalloc(keep, (size_t)o->nrows * 8 + 8);
+            for (uint64_t z = 0; z < o->nrows && !rc; z++) {
+                if (o->rows[z] >= was.n) { rc = vu_fail(err, errlen, VU_E_ARG, "table '%s': row %llu is out of range", g->table, VU_U(o->rows[z])); break; }
+                uint64_t e = was.v[o->rows[z]];
+                int64_t p = e & VG_MINE ? 0 : vg_at(g->pos, g->npos, e), at = p < 0 ? -1 : vg_at(is.v, is.n, e & VG_MINE ? e : to[p]);
+                if (at < 0) rc = VG_CONFLICT(g->table); else rows[z] = (uint64_t)at;
+            }
+            o->rows = rows;
+        }
+        if (!rc) { vg_step(&was, c->op, c->n); vg_step(&is, op, c->n); }
+        now[k] = op;
+    }
+    free(was.v); free(is.v); free(id); free(pair); free(to);
+    return rc;
+}
+
+int vdb_commit(Vdb *d, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!d->in) return vu_fail(err, errlen, VU_E_ARG, "no transaction is open");
+    if (!d->nchg) { vd_end(d); return VU_OK; }
+    W5Lock l;
+    W5Keep keep = {0};
+    W5Op **now = (W5Op **)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *now);
+    VMerge *g = NULL; uint32_t ng = 0;
+    int rc, known = 0;
+again:
+    if ((rc = vd_enter(d, 0, &l, err, errlen))) {                    /* busy: the transaction is still open, commit again */
+        vg_free(g, ng); free(now); w5b_keep_free(&keep);
+        if (rc != VU_E_BUSY) vd_end(d);
+        return rc;
+    }
+    VTx *x = vt_tx;
+    int look = 0;
+    for (uint32_t k = 0; k < d->nchg && !rc && !look; k++) {         /* did somebody else change what this transaction looked at? */
+        const VChg *c = &d->chg[k];
+        VrDb *b0 = NULL, *b1; VrTab *t0 = NULL, *t1;
+        if ((rc = vr_need(d->was, c->db, c->table, &b0, &t0, err, errlen))) break;
+        b1 = vr_find_db_no(x->r, b0->no);
+        t1 = b1 && !(rc = vr_db_in(x->r, b1, err, errlen)) ? vr_find_no(b1, t0->no) : NULL;
+        if (!rc && (!t1 || memcmp(t1->id, t0->id, 16) || (rc = vr_head(x->r, t1, err, errlen)) || strcmp(t1->name, c->table) || strcmp(b1->name, c->db))) rc = rc ? rc : vu_fail(err, errlen, VU_E_CONFLICT, "table '%s' was dropped or renamed since the transaction began", c->table);
+        else if (!rc && !c->adds && t1->gen != t0->gen && !now[k]) {
+            uint32_t q = 0;
+            while (q < ng && (strcmp(g[q].db, c->db) || strcmp(g[q].table, c->table))) q++;
+            if (q < ng) rc = vg_move(d, x, &g[q], b1, t1, now, &keep, err, errlen); else look = 1;
+        }
+        if (!rc && !look && !c->adds && vt_has_parts(b1, t1)) for (uint32_t q = 0; q < b1->nt && !rc; q++) if (b1->t[q].parent == t1->no) { VrTab *o = vr_find_no(b0, b1->t[q].no); if (!o || o->gen != b1->t[q].gen) rc = vu_fail(err, errlen, VU_E_CONFLICT, "somebody else changed table '%s' since the transaction began: begin again", c->table); }
+    }
+    if (!rc && look && !known) {                                     /* the reading is done without the lock; once, for every table, so the second time is the last */
+        memset(now, 0, (size_t)d->nchg * sizeof *now);
+        w5b_keep_free(&keep); memset(&keep, 0, sizeof keep);
+        rc = vd_leave(d, &l, VU_OK, err, errlen);
+        g = (VMerge *)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *g);
+        for (uint32_t k = 0; k < d->nchg && !rc; k++) {
+            uint32_t q = 0;
+            if (d->chg[k].adds) continue;
+            while (q < ng && !vg_same_table(&d->chg[k], g[q].db, g[q].table)) q++;
+            if (q == ng) rc = vg_saw(d, d->chg[k].db, d->chg[k].table, &g[ng++], err, errlen);
+        }
+        known = 1;
+        if (!rc) goto again;
+        vg_free(g, ng); free(now); w5b_keep_free(&keep);
+        vd_end(d); vt_code = 0;
+        return rc;
+    }
+    if (!rc && look) rc = vu_fail(err, errlen, VU_E_OTHER, "a change was not looked at");
+    if (d->rfd >= 0) { v9_close_fd(d->rfd); d->rfd = -1; }           /* the old state is not read any more: deleted values may be overwritten */
+    for (uint32_t k = 0; k < d->nchg && !rc;) {
+        const VChg *c = &d->chg[k];
+        uint32_t to = k + 1, n = c->n;
+        while (c->adds && !c->kept && to < d->nchg && d->chg[to].adds && !d->chg[to].kept && !strcmp(d->chg[to].db, c->db) && !strcmp(d->chg[to].table, c->table)) n += d->chg[to++].n;      /* rows added again and again are one change */
+        W5Op *all = (W5Op *)edit_xmalloc(((size_t)n + 1) * sizeof *all);
+        uint32_t at = 0;
+        for (uint32_t q = k; q < to; q++) { memcpy(all + at, now[q] ? now[q] : d->chg[q].op, (size_t)d->chg[q].n * sizeof *all); at += d->chg[q].n; }
+        rc = vd_run(x, c->db, c->table, all, n, (VKeep){c->kept, c->label, c->scope}, err, errlen);
+        free(all);
+        k = to;
+    }
+    rc = vd_leave(d, &l, rc, err, errlen);
+    vg_free(g, ng); free(now); w5b_keep_free(&keep);
+    vd_end(d);
+    return rc;
+}
+int vdb_next_id(Vdb *d, const char *table, const char *column, uint64_t count, int64_t *first, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (!column || !count || !first || count > (uint64_t)INT64_MAX) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    W5Lock l; VrDb *b; VrTab *t;
+    int rc = vd_enter(d, 0, &l, err, errlen);                        /* also inside a transaction: numbers given out are not taken back */
+    if (rc) return rc;
+    VTx *x = vt_tx;
+    int64_t top = 0;
+    rc = vt_to_file(x, err, errlen);
+    if (!rc) rc = vd_tab(d, x->r, table, &b, &t, err, errlen);
+    if (!rc && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "numbers belong to the table, not to a partition");
+    uint32_t no = rc ? 0 : t->no;
+    for (uint32_t k = 0; !rc && k < b->nt; k++) {
+        if (vt_root(&b->t[k]) != no || !b->t[k].nseg) continue;
+        W5Many *s = vt_open_tab(x->file, x->r, b, &b->t[k], err, errlen);
+        int64_t c = s ? w5set_find_name(s, (const uint8_t *)column, (uint32_t)strlen(column)) : -1;
+        if (!s) rc = vu_classify(0, err);
+        else if (c < 0) rc = vu_fail(err, errlen, VU_E_SCHEMA, "no column '%s'", column);
+        for (uint64_t at = 0; !rc && at < s->rows; at += KEY_BATCH) {
+            W5Val v;
+            uint64_t n = s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH;
+            if (w5set_values(s, (uint32_t)c, at, n, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+            if (v.kind != W5V_NUMBERS || (v.k != 'i' && v.k != 'u')) rc = vu_fail(err, errlen, VU_E_SCHEMA, "column '%s' has no whole numbers", column);
+            else { W5A a = w5a(v.data, n, v.w, v.k); for (uint64_t q = 0; q < n && !rc; q++) { if (v.valid && !v.valid[q]) continue; if (v.k == 'u' && w5a_u(a, q) > (uint64_t)INT64_MAX) rc = vu_fail(err, errlen, VU_E_LIMIT, "column '%s' has no larger number left", column); else { int64_t z = v.k == 'u' ? (int64_t)w5a_u(a, q) : w5a_i(a, q); if (z > top) top = z; } } }
+            w5v_free(&v);
+        }
+        w5set_close(s);
+    }
+    if (!rc) {
+        WJDoc j; int64_t o = vt_json(t, &j), nx = ov_get(&j, o, "next"), had = vj_int(&j, nx, column, 1);
+        WJBuf old = {0}, now = {0};
+        if (nx >= 0) wj_dump(&j, (uint64_t)nx, 0, &old); else vu_s(&old, "{}");
+        wj_free(&j);
+        *first = had > top && had > 0 ? had : top + 1;
+        if (top == INT64_MAX || *first > INT64_MAX - (int64_t)count) rc = vu_fail(err, errlen, VU_E_LIMIT, "column '%s' has no larger number left", column);
+        else {
+            char num[32]; snprintf(num, sizeof num, "%lld", (long long)(*first + (int64_t)count));
+            vj_set(old.p, old.n, column, num, strlen(num), &now);
+            uint64_t gen = t->gen; int bumped = t->bumped;
+            vr_head_member(t, "next", (const char *)now.p, now.n);
+            vt_touch(x, b, t);
+            t->gen = gen; t->bumped = bumped;                        /* no row changed: a transaction that is open does not conflict with it */
+        }
+        free(old.p); free(now.p);
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+uint64_t vdb_data_version(Vdb *d) {
+    char e[8];
+    VReg *r = d ? vr_load(d->file, 0, e, sizeof e) : NULL;
+    uint64_t v = r ? (r->gen << 24) + ((r->wal_end >> 3) & 0xFFFFFF) : 0;
+    vr_free(r);
+    return v;
+}
+
+/* ---- care of the file */
+int vdb_wal(Vdb *d, int on, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l;
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    if ((vt_tx->r->flags & 1) != (uint32_t)(on != 0)) { vt_tx->r->flags = on ? 1 : 0; vt_tx->touched = 1; }
+    return vd_leave(d, &l, VU_OK, err, errlen);
+}
+int vdb_checkpoint(Vdb *d, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l;
+    int rc = vd_enter(d, 1, &l, err, errlen);                        /* what is in the WAL is moved over there */
+    return rc ? rc : vd_leave(d, &l, VU_OK, err, errlen);
+}
+int vdb_fold(Vdb *d, const char *table, const W5Write *given, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b; VrTab *t;
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    W5Write w;
+    if (given) w = *given; else w5_write_defaults(&w);
+    if (!(rc = vd_tab(d, vt_tx->r, table, &b, &t, err, errlen))) {
+        uint32_t no = t->no;
+        for (uint32_t k = 0; k < b->nt && !rc; k++) {
+            if (vt_root(&b->t[k]) != no && b->t[k].no != no) continue;
+            if (!b->t[k].nseg || (rc = vr_head(vt_tx->r, &b->t[k], err, errlen))) continue;
+            char *a = vdb_address(d->file, b->name, b->t[k].name);
+            rc = w5_compact(a, &w, err, errlen);
+            free(a);
+        }
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+/* the same rules with another name for a column. where: 0 a plain value, 1 in this place a text is the name of a column, 2 its keys are columns too, 3 a test, 4 a foreign key, 5 the storage */
+static void vr_named(const WJDoc *d, uint64_t x, int where, const char *a, const char *b, WJBuf *o) {
+    const WJNode *n = &d->node[x];
+    if (n->t == WJ_STR && where == 1 && ov_is(d, (int64_t)x, a)) { vu_q(o, b); return; }
+    if (n->t == WJ_ARR) { uint64_t c = x + 1; vu_s(o, "["); for (uint32_t k = 0; k < n->n; k++, c = wj_next(d, c)) { if (k) vu_s(o, ","); vr_named(d, c, where, a, b, o); } vu_s(o, "]"); return; }
+    if (n->t != WJ_OBJ) { wj_dump(d, x, 0, o); return; }
+    uint64_t *kk, *vv; uint32_t m = wj_items(d, x, &kk, &vv);
+    vu_s(o, "{");
+    for (uint32_t k = 0; k < m; k++) {
+        char *key = vj_dup(d, (int64_t)kk[k]); int in = 0;
+        if (k) vu_s(o, ",");
+        if (where == 6) in = !strcmp(key, "key") || !strcmp(key, "unique") ? 1 : !strcmp(key, "columns") ? 2 : !strcmp(key, "checks") || !strcmp(key, "view") ? 3 : !strcmp(key, "foreign") ? 4 : 0;      /* the whole body */
+        else if (where == 3) in = !strcmp(key, "col") ? 1 : !strcmp(key, "val") || !strcmp(key, "name") ? 0 : 3;
+        else if (where == 4) in = !strcmp(key, "columns");
+        else if (where == 5) in = !strcmp(key, "by") ? 1 : 5;
+        else if (where == 7) in = !strcmp(key, "to");
+        vu_q(o, where == 2 && !strcmp(key, a) ? b : key); vu_s(o, ":"); vr_named(d, vv[k], in, a, b, o);
+        free(key);
+    }
+    vu_s(o, "}");
+    free(kk); free(vv);
+}
+/* rewrites the rules in the head of t. where: 6 its own column, 7 only what its foreign keys to the table no say */
+static int vr_rename(VTx *x, VrDb *b, VrTab *t, int where, uint32_t no, const char *from, const char *to, char *err, size_t errlen) {
+    VdbBlock k; WJDoc d; WJBuf o = {0}, blk = {0}, j = {0};
+    uint32_t jn = box_g32(t->head), bn = box_g32(t->head + 4);
+    int rc = vb_unpack(t->head + 8 + jn, bn, &k, err, errlen);
+    if (rc) return rc;
+    wj_init(&d);
+    int64_t r = k.len ? wj_parse(&d, (const uint8_t *)k.body, k.len) : -1;
+    if (r >= 0 && where == 6) vr_named(&d, (uint64_t)r, 6, from, to, &o);
+    else if (r >= 0) {
+        int64_t f = ov_get(&d, r, "foreign"); WJBuf l = {0}; uint64_t c = (uint64_t)f + 1;
+        vu_s(&l, "[");
+        for (uint32_t z = 0; f >= 0 && z < d.node[f].n; z++, c = wj_next(&d, c)) { if (z) vu_s(&l, ","); if (vj_int(&d, (int64_t)c, "table", -1) == (int64_t)no) vr_named(&d, c, 7, from, to, &l); else wj_dump(&d, c, 0, &l); }
+        vu_s(&l, "]");
+        vj_set((const uint8_t *)k.body, k.len, "foreign", (const char *)l.p, l.n, &o);
+        free(l.p);
+    }
+    wj_free(&d);
+    if (o.n) { free(k.body); k.body = (char *)o.p; k.len = o.n; }
+    k.version++; k.time_ms = vu_now_ms();
+    vb_pack(&k, &blk);
+    if (where == 6) {
+        wj_init(&d);
+        int64_t h = wj_parse(&d, t->head + 8, jn), s = ov_get(&d, h, "storage"); WJBuf n = {0};
+        if (s >= 0) { vr_named(&d, (uint64_t)s, 5, from, to, &n); vj_set(t->head + 8, jn, "storage", (const char *)n.p, n.n, &j); free(n.p); }
+        wj_free(&d);
+    }
+    if (!j.n) wjb_put(&j, t->head + 8, jn);
+    vr_head_set(t, j.p, j.n, blk.p, blk.n);
+    vt_touch(x, b, t);
+    free(j.p); free(blk.p); vdb_block_free(&k);
+    return VU_OK;
+}
+int vdb_rename_column(Vdb *d, const char *table, const char *from, const char *to, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    W5Lock l; VrDb *b; VrTab *t; VuSchema c = {0}, n = {0};
+    if (!table || !from || !to || !*to) return vu_fail(err, errlen, VU_E_ARG, "which column?");
+    int rc = vd_enter(d, 1, &l, err, errlen);
+    if (rc) return rc;
+    VTx *x = vt_tx;
+    if (!(rc = vd_tab(d, x->r, table, &b, &t, err, errlen)) && t->parent != VR_NONE) rc = vu_fail(err, errlen, VU_E_ARG, "a column is renamed in the table, not in a partition of it");
+    if (!rc) rc = vt_fields(x->file, x->r, b, t, &c, err, errlen);
+    if (!rc && vu_schema_find(&c, from, strlen(from)) < 0) rc = vu_fail(err, errlen, VU_E_SCHEMA, "table '%s' has no column '%s'", table, from);
+    if (!rc && vu_schema_find(&c, to, strlen(to)) >= 0) rc = vu_fail(err, errlen, VU_E_EXISTS, "table '%s' has a column '%s' already", table, to);
+    if (!rc) {
+        uint32_t no = t->no;
+        for (uint32_t k = 0; k < c.n; k++) { const VuField *f = &c.f[k]; const char *z = strcmp(f->name, from) ? f->name : to; VuField *g = vu_field_new(&n, z, strlen(z)); memcpy(g->type, f->type, sizeof f->type); g->unit = f->unit; g->places = f->places; g->nullable = 1; }
+        int bare = !t->nseg;
+        for (uint32_t k = 0; k < b->nt && !rc; k++) {
+            VrTab *u = &b->t[k];
+            if ((rc = vr_head(x->r, u, err, errlen))) break;
+            if (u->no != no && u->parent != no) { rc = vr_rename(x, b, u, 7, no, from, to, err, errlen); continue; }
+            if (u->nseg) { char *a = vdb_address(d->file, b->name, u->name); if (w5_rename_column(a, from, to, err, errlen)) rc = vu_classify(0, err); free(a); }
+            u = &b->t[k];
+            if (!rc && !(rc = vr_head(x->r, u, err, errlen))) rc = vr_rename(x, b, u, 6, no, from, to, err, errlen);
+        }
+        if (!rc && bare && (t = vr_find_no(b, no))) { vt_declare(t, &n); vt_touch(x, b, t); }
+    }
+    vu_schema_free(&c); vu_schema_free(&n);
+    return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_vacuum(Vdb *d, const char *into, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    VuStage g;
+    int rc;
+    if (into) {
+        int rfd = vt_readers(d->file);
+        VReg *r = vd_look(d, err, errlen);
+        rc = r ? vu_stage_open(into, &g, err, errlen) : vu_classify(0, err);
+        if (!rc) {
+            if (v9_random_bytes(r->id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+            if (!rc) rc = vr_build(r, NULL, g.tmp, err, errlen);
+            if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+        }
+        vr_free(r);
+        if (rfd >= 0) v9_close_fd(rfd);
+        return rc;
+    }
+    W5Lock l;
+    if ((rc = vd_enter(d, 1, &l, err, errlen))) return rc;
+    VTx *x = vt_tx;
+    rc = vt_publish_now(x, 1, err, errlen);                          /* no WAL while the file is replaced */
+    if (!rc) rc = vu_stage_open(d->file, &g, err, errlen);
+    if (!rc) {
+        VReg *r = vr_load(d->file, 0, err, errlen);
+        rc = r ? vr_build(r, NULL, g.tmp, err, errlen) : vu_classify(0, err);
+        vr_free(r);
+#ifdef _WIN32
+        if (!rc) { v9_close_fd(x->r->fd); x->r->fd = -1; }
+#endif
+        if (!rc && rename_held(g.tmp, d->file)) rc = VU_SYS(d->file);
+        if (!rc) { char *dir = vu_dir_of(d->file); v9_fsync_dir(dir); free(dir); }
+        vu_stage_abort(&g);
+        int again = vt_reload(x, err, errlen);                       /* on the new file, or on the old one when it stayed */
+        if (!rc) rc = again;
+    }
+    return vd_leave(d, &l, rc, err, errlen);
+}
+int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
+    VU_ERR;
+    vt_code = 0;
+    if (!path || !dst || vt_is(path) || vt_is(dst)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    VuStage g;
+    int rfd = vt_readers(path);                                      /* nothing that this state names is overwritten meanwhile */
+    VReg *r = vr_load(path, 0, err, errlen);
+    int rc = r ? vu_stage_open(dst, &g, err, errlen) : vu_classify(0, err);
+    if (!rc) {
+        rc = vr_build(r, NULL, g.tmp, err, errlen);
+        if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
+    }
+    vr_free(r);
+    if (rfd >= 0) v9_close_fd(rfd);
+    return rc;
+}
+int vdb_state(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    VReg *r = vr_load(d->file, 0, err, errlen);
+    if (!r) return vu_classify(0, err);
+    uint64_t live = 0, wait = 0, nt = 0;
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) if (!(rc = vr_db_in(r, &r->db[k], err, errlen))) for (uint32_t q = 0; q < r->db[k].nt; q++) { live += r->db[k].t[q].live; nt += r->db[k].t[q].parent == VR_NONE; }
+    for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) wait += r->gone[k].len;
+    if (!rc) vu_f(o, "{\"bytes\":%llu,\"live\":%llu,\"dead\":%llu,\"waiting\":%llu,\"wal\":%llu,", VU_U(r->end), VU_U(live), VU_U(r->dead), VU_U(wait), VU_U(r->wal_end));
+    if (!rc) vu_f(o, "\"generation\":%llu,\"databases\":%u,\"tables\":%llu}", VU_U(r->gen), r->ndb, VU_U(nt));
+    vr_free(r);
+    return rc;
+}
+
+/* ---- the companion file: {"vcol.db":1,"file":id,"databases":{id:{"name","note","tables":{id:{"name","version","note"}}}}} */
+static int vn_where(Vdb *d, const char *table, char file[33], char db[33], char tab[33], char **dbname, uint64_t *version, char *err, size_t errlen) {
+    VrDb *b; VrTab *t; VRules *u;
+    VReg *r = vd_look(d, err, errlen);
+    int rc = r ? (table ? vd_tab(d, r, table, &b, &t, err, errlen) : vd_use(d, r, &b, err, errlen)) : vu_classify(0, err);
+    tab[0] = 0; *version = 0; *dbname = NULL;
+    if (!rc) { vd_hex(r->id, file); vd_hex(b->id, db); *dbname = v9_strdup(b->name); }
+    if (!rc && table && !(rc = vt_rules(r, t, &u, err, errlen))) { vd_hex(t->id, tab); *version = u->version; }
+    vr_free(r);
+    return rc;
+}
+int vdb_note_get(Vdb *d, const char *table, WJBuf *out, int *stale, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (stale) *stale = 0;
+    char file[33], db[33], tab[33], *dn, *p;
+    uint64_t v, n = 0;
+    int rc = vn_where(d, table, file, db, tab, &dn, &v, err, errlen);
+    free(dn);
+    if (rc) return rc;
+    V9Stat st;
+    p = vu_join(d->file, ".db");
+    if (v9_stat(p, &st)) { rc = errno == ENOENT ? 0 : VU_SYS(p); free(p); return rc; }
+    uint8_t *text = vd_slurp(p, 256ull << 20, &n, err, errlen);
+    free(p);
+    if (!text) return vu_classify(0, err);
+    WJDoc j; wj_init(&j);
+    int64_t x = wj_parse(&j, text, n), b = ov_get(&j, ov_get(&j, x, "databases"), db), ts = ov_get(&j, b, "tables"), o = table ? ov_get(&j, ts, tab) : b, note = ov_get(&j, o, "note");
+    if (x < 0 || ov_get(&j, x, "vcol.db") < 0) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s.db: this is no companion file", d->file);
+    else if (b < 0) { if (!ov_is(&j, ov_get(&j, x, "file"), file)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "the companion file belongs to another file"); }
+    else if (note >= 0) { wj_dump(&j, (uint64_t)note, 0, out); rc = 1; if (stale && table) *stale = vj_int(&j, o, "version", 0) != (int64_t)v; }
+    else if (table && o < 0 && ts >= 0) {                            /* the same name, another table */
+        uint64_t *kk, *vv; uint32_t m = wj_items(&j, (uint64_t)ts, &kk, &vv);
+        for (uint32_t k = 0; k < m; k++) if (ov_is(&j, ov_get(&j, (int64_t)vv[k], "name"), table)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "what the companion file says about '%s' was made for another table of that name", table);
+        free(kk); free(vv);
+    }
+    wj_free(&j); free(text);
+    return rc;
+}
+/* obj[key] = val, with everything else of obj as it is; frees val */
+static void vn_put(const WJDoc *j, int64_t obj, const char *key, WJBuf *val, WJBuf *out) {
+    WJBuf t = {0};
+    if (obj >= 0 && j->node[obj].t == WJ_OBJ) wj_dump(j, (uint64_t)obj, 0, &t); else vu_s(&t, "{}");
+    vj_set(t.p, t.n, key, val ? (const char *)val->p : NULL, val ? val->n : 0, out);
+    free(t.p);
+    if (val) { free(val->p); memset(val, 0, sizeof *val); }
+}
+static void vn_more(WJBuf *o, const char *key, const char *val, uint64_t n) { WJBuf t = {0}; vj_set(o->p, o->n, key, val, n, &t); free(o->p); *o = t; }
+static void vn_text_member(WJBuf *o, const char *key, const char *text) { WJBuf t = {0}; vj_set_text(o->p, o->n, key, text, &t); free(o->p); *o = t; }
+int vdb_note_set(Vdb *d, const char *table, const char *json, char *err, size_t errlen) {
+    VD_BEGIN(d);
+    if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
+    char file[33], db[33], tab[33], *dn;
+    uint64_t v, n = 0;
+    int rc = vd_json_ok(json, err, errlen);
+    if (rc || (rc = vn_where(d, table, file, db, tab, &dn, &v, err, errlen))) return rc;
+    char *p = vu_join(d->file, ".db");
+    uint8_t *text = NULL;
+    W5Lock l = {-1, -1};
+    V9Stat st;
+    if (lock_name(p, &l, err, errlen)) rc = vu_classify(0, err);
+    if (!rc && !v9_stat(p, &st) && !(text = vd_slurp(p, 256ull << 20, &n, err, errlen))) rc = vu_classify(0, err);
+    WJDoc j; wj_init(&j);
+    int64_t x = text ? wj_parse(&j, text, n) : -1, dbs, b, ts, o;
+    if (!rc && text && (x < 0 || ov_get(&j, x, "vcol.db") < 0)) rc = vu_fail(err, errlen, VU_E_CORRUPT, "%s: this is no companion file", p);
+    if (!rc) {
+        WJBuf nt = {0}, bt = {0}, tst = {0}, dst = {0}, all = {0}, val = {0};
+        dbs = ov_get(&j, x, "databases"); b = ov_get(&j, dbs, db); ts = ov_get(&j, b, "tables"); o = table ? ov_get(&j, ts, tab) : b;
+        if (json) wjb_put(&val, json, strlen(json));
+        vn_put(&j, o, "note", json ? &val : NULL, &nt);
+        if (table) {
+            char num[24]; snprintf(num, sizeof num, "%llu", VU_U(v));
+            vn_text_member(&nt, "name", table); vn_more(&nt, "version", num, strlen(num));
+            if (!json) { free(nt.p); memset(&nt, 0, sizeof nt); vn_put(&j, ts, tab, NULL, &tst); } else vn_put(&j, ts, tab, &nt, &tst);
+            vn_put(&j, b, "tables", &tst, &bt);
+        } else bt = nt;
+        vn_text_member(&bt, "name", dn);
+        vn_put(&j, dbs, db, &bt, &dst);
+        vn_put(&j, x, "databases", &dst, &all);
+        vn_more(&all, "vcol.db", "1", 1); vn_text_member(&all, "file", file);
+        VuStage g;
+        if (!(rc = vu_stage_open(p, &g, err, errlen))) {
+            int fd = v9_open(g.tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+            if (fd < 0 || wall(fd, all.p, all.n, 0)) rc = VU_SYS(g.tmp);
+            if (fd >= 0) v9_close_fd(fd);
+            if (rc) vu_stage_abort(&g); else rc = vu_commit(&g, VU_REPLACE, NULL, 1, err, errlen);
+        }
+        free(all.p);
+    }
+    wj_free(&j); free(text); free(dn); free(p);
+    w5box_unlock(&l);
+    return rc;
+}
+
+/* ================================================================ 6. dumps: what all kinds share */
+
+/* ---- a file read byte by byte: plain, gzip or zstd; or a piece of memory */
+typedef struct {
+    gzFile gz; FILE *zf; ZSTD_DStream *zs; uint8_t *zin; size_t znin, zat, zleft;
+    uint8_t *own; const uint8_t *p; uint64_t n, at, total; int end, bad;
+    WJBuf *rec; uint64_t max;                                        /* rec: a copy of what is read goes there, up to max bytes */
+} CvIn;
+#define CV_BUF (1u << 18)
+static int cv_open(CvIn *s, const char *path, char *err, size_t errlen) {
+    memset(s, 0, sizeof *s);
+    uint8_t h[4] = {0};
+    FILE *f = fopen(path, "rb");
+    if (!f) return VU_SYS(path);
+    size_t n = fread(h, 1, 4, f);
+    s->own = (uint8_t *)edit_xmalloc(CV_BUF); s->p = s->own; s->max = 64ull << 20;
+    if (n == 4 && box_g32(h) == ZSTD_MAGICNUMBER) { rewind(f); s->zf = f; s->zs = ZSTD_createDStream(); s->zin = (uint8_t *)edit_xmalloc(CV_BUF); if (!s->zs) abort(); ZSTD_initDStream(s->zs); return VU_OK; }
+    fclose(f);
+    if (!(s->gz = gzopen(path, "rb"))) return VU_SYS(path);          /* reads what is not gzip as it is */
+    return VU_OK;
+}
+static void cv_mem(CvIn *s, const void *p, uint64_t n) { memset(s, 0, sizeof *s); s->p = (const uint8_t *)p; s->n = n; s->end = 1; }
+static void cv_close(CvIn *s) { if (s->gz) gzclose(s->gz); if (s->zf) fclose(s->zf); if (s->zs) ZSTD_freeDStream(s->zs); free(s->zin); free(s->own); memset(s, 0, sizeof *s); }
+static int cv_fill(CvIn *s) {                                        /* 1: there is more. What is not used yet stays */
+    if (s->end) return 0;
+    uint64_t left = s->n - s->at;
+    memmove(s->own, s->p + s->at, (size_t)left);
+    s->p = s->own; s->at = 0; s->n = left;
+    if (s->gz) {
+        int k = gzread(s->gz, s->own + left, (unsigned)(CV_BUF - left)), e = 0;
+        if (k <= 0) { gzerror(s->gz, &e); s->end = 1; s->bad = k < 0 || (e != Z_OK && e != Z_STREAM_END); return 0; }
+        s->n += (uint64_t)k;
+    } else for (ZSTD_outBuffer o = {s->own + left, CV_BUF - left, 0}; !o.pos;) {
+        if (s->zat == s->znin) { s->zat = 0; s->znin = fread(s->zin, 1, CV_BUF, s->zf); if (!s->znin) { s->end = 1; s->bad = ferror(s->zf) || s->zleft; return 0; } }
+        ZSTD_inBuffer i = {s->zin, s->znin, s->zat};
+        s->zleft = ZSTD_decompressStream(s->zs, &o, &i);
+        s->zat = i.pos;
+        if (ZSTD_isError(s->zleft)) { s->end = s->bad = 1; return 0; }
+        s->n = left + o.pos;
+    }
+    return 1;
+}
+static inline int cv_peek(CvIn *s, uint64_t k) { while (s->at + k >= s->n) if (!cv_fill(s)) return -1; return s->p[s->at + k]; }
+static inline int cv_get(CvIn *s) {
+    if (s->at >= s->n && !cv_fill(s)) return -1;
+    int c = s->p[s->at++];
+    s->total++;
+    if (s->rec && s->rec->n < s->max) { uint8_t b = (uint8_t)c; wjb_put(s->rec, &b, 1); }
+    return c;
+}
+static int cv_read(CvIn *s, void *out, uint64_t n) { uint8_t *o = (uint8_t *)out; for (uint64_t k = 0; k < n; k++) { int c = cv_get(s); if (c < 0) return -1; o[k] = (uint8_t)c; } return 0; }
+
+/* ---- what a dump becomes. It is read twice: the first time says which types all values fit, the second one stores them */
+enum { CV_NULL, CV_TEXT, CV_NUM, CV_BYTES };                          /* a value: none, text, a number as text, bytes */
+enum { CC_CAST, CC_LABEL, CC_BYTES, CC_FLOATS, CC_LIST, CC_SKIP };    /* a column: by vu_cast, one of a list, u1 vectors, f4 vectors, a PostgreSQL array as JSON, not kept */
+typedef struct {
+    VuField f; int how; char *as, *source; VNames lev; W5Map levmap; WJBuf dflt;
+    int not_null, tz, may_bool, no_bool, bad, mixed, ident; uint32_t digits, places, maxlen;
+    uint64_t nulled, first_null, first_bad;
+    VuBuild b; conv_Buf shape;
+} CvCol;
+typedef struct {
+    char *db, *name; CvCol *c; uint32_t n; int form, skip;
+    VNames nwant;                                                    /* columns that a primary key makes NOT NULL */
+    WJBuf key, uniq, fk, check, note, index, lost;                          /* JSON, the lists without their brackets. lost: rules that did not fit, as JSON texts */
+    uint64_t rows, again, bytes, all, first;                         /* seen in the first and in the second pass; waiting; altogether */
+} CvTab;
+typedef struct {
+    const VdbConvert *o; int kind, pass; Vdb *v; char *db, *deflt;
+    CvTab *t; uint32_t nt; VNames dbs;
+    struct { char *name; VNames lev; } *en; uint32_t nen;            /* CREATE TYPE .. AS ENUM */
+    WJBuf other; uint64_t nother;
+    uint64_t batch, max_value, max_tables;
+    char *err; size_t errlen;
+} Cv;
+#define CV_NO(code, ...) vu_fail(c->err, c->errlen, (code), __VA_ARGS__)
+
+static CvTab *cv_tab(Cv *c, const char *name) { for (uint32_t k = 0; k < c->nt; k++) if (!strcmp(c->t[k].name, name) && !strcmp(c->t[k].db, c->db)) return &c->t[k]; return NULL; }
+static int cv_wanted(const Cv *c, const char *name) { for (uint32_t k = 0; k < c->o->ntables; k++) if (!strcmp(c->o->tables[k], name)) return 1; return !c->o->ntables; }
+static CvTab *cv_new_tab(Cv *c, const char *name) {
+    if (c->nt >= c->max_tables) { CV_NO(VU_E_LIMIT, "the dump has more than %llu tables", VU_U(c->max_tables)); return NULL; }
+    if (cv_tab(c, name)) { CV_NO(VU_E_DATA, "the dump makes table '%s' twice", name); return NULL; }
+    c->t = (CvTab *)conv_xrealloc(c->t, ((size_t)c->nt + 1) * sizeof *c->t);
+    CvTab *t = &c->t[c->nt++];
+    memset(t, 0, sizeof *t);
+    t->db = v9_strdup(c->db); t->name = v9_strdup(name); t->form = VDB_SQL; t->skip = !cv_wanted(c, name);
+    vn_add(&c->dbs, c->db);
+    return t;
+}
+static CvCol *cv_new_col(CvTab *t, const char *name, const char *type, int more) {
+    t->c = (CvCol *)conv_xrealloc(t->c, ((size_t)t->n + 1) * sizeof *t->c);
+    CvCol *k = &t->c[t->n++];
+    memset(k, 0, sizeof *k);
+    k->f.name = v9_strdup(name); k->f.name_len = (uint32_t)strlen(name); k->f.nullable = 1;
+    snprintf(k->f.type, sizeof k->f.type, "%s", type);
+    if (!strcmp(type, "datetime")) k->f.unit = more;
+    if (!strcmp(type, "decimal")) k->f.places = more;
+    return k;
+}
+static int64_t cv_col(const CvTab *t, const char *name) { for (uint32_t k = 0; k < t->n; k++) if (!strcmp(t->c[k].f.name, name)) return k; return -1; }
+static void cv_free(Cv *c) {
+    for (uint32_t k = 0; k < c->nt; k++) {
+        CvTab *t = &c->t[k];
+        for (uint32_t q = 0; q < t->n; q++) { CvCol *x = &t->c[q]; free(x->f.name); free(x->as); free(x->source); vnames_free(&x->lev); w5map_free(&x->levmap); free(x->dflt.p); vu_build_free(&x->b); free(x->shape.p); }
+        free(t->c); vnames_free(&t->nwant); free(t->db); free(t->name); free(t->key.p); free(t->uniq.p); free(t->fk.p); free(t->check.p); free(t->note.p); free(t->index.p); free(t->lost.p);
+    }
+    for (uint32_t k = 0; k < c->nen; k++) { free(c->en[k].name); vnames_free(&c->en[k].lev); }
+    free(c->t); free(c->en); vnames_free(&c->dbs); free(c->other.p); free(c->db); free(c->deflt);
+    memset(c, 0, sizeof *c);
+}
+static void cv_item(WJBuf *b, const char *json, uint64_t n) { if (b->n) vu_s(b, ","); wjb_put(b, json, n); }
+static void cv_lost(CvTab *t, const char *what, const char *text, uint64_t n) {      /* a rule that is not carried over: named in the report */
+    WJBuf o = {0};
+    vu_s(&o, "{\"what\":"); vu_q(&o, what); vu_s(&o, ",\"text\":"); if (n > 2000) n = 2000; if (wj_utf8((const uint8_t *)text, n)) wj_quote((const uint8_t *)text, n, 0, &o); else vu_s(&o, "\"?\""); vu_s(&o, "}");
+    cv_item(&t->lost, (const char *)o.p, o.n);
+    free(o.p);
+}
+static void cv_db(Cv *c, const char *name) { char *n = v9_strdup(name); free(c->db); c->db = n; }
+
+/* a PostgreSQL array ({1,2,{..}}, "..", NULL) as a JSON list; the items are numbers when they look like it and num says so */
+static int cv_list(const uint8_t *p, uint64_t n, int num, WJBuf *o) {
+    uint64_t i = 0; int deep = 0;
+    o->n = 0;
+    if (n && p[0] == '[') { while (i < n && p[i] != '=') i++; i++; }      /* bounds that do not start at 1 */
+    if (i >= n || p[i] != '{') return -1;
+    for (; i < n; i++) {
+        uint8_t ch = p[i];
+        if (ch == '{') { vu_s(o, "["); if (++deep > 16) return -1; }
+        else if (ch == '}') { vu_s(o, "]"); if (--deep < 0) return -1; if (!deep) return i + 1 == n ? 0 : -1; }
+        else if (ch == ',') vu_s(o, ",");
+        else {
+            WJBuf w = {0}; int q = ch == '"', bad = 0;
+            if (q) i++;
+            for (; i < n && (q ? p[i] != '"' : p[i] != ',' && p[i] != '}'); i++) { if (p[i] == '\\') i++; if (i < n) wjb_put(&w, p + i, 1); }
+            if (i >= n) bad = 1;
+            if (!q) i--;
+            double d;
+            if (!q && w.n == 4 && ieq(w.p, 4, "null")) vu_s(o, "null");
+            else if (!q && num && as_float(w.p, w.n, &d) && isfinite(d) && (w.p[0] == '-' || (w.p[0] >= '0' && w.p[0] <= '9'))) wjb_put(o, w.p, w.n);
+            else if (!q && w.n == 1 && num == 2 && (w.p[0] == 't' || w.p[0] == 'f')) vu_s(o, w.p[0] == 't' ? "true" : "false");
+            else wj_quote(w.p, w.n, 0, o);
+            free(w.p);
+            if (bad) return -1;
+        }
+    }
+    return -1;
+}
+/* a moment with its distance from UTC -> the same moment in UTC */
+static int cv_utc(const uint8_t *p, uint64_t n, int unit, WJBuf *o) {
+    int64_t off = 0; uint64_t m = n; int ok;
+    if (n && (p[n - 1] == 'Z' || p[n - 1] == 'z')) m = n - 1;
+    else for (uint64_t k = n; k-- > 11;) if (p[k] == '+' || p[k] == '-') {
+        int64_t v[3] = {0, 0, 0}; int z = 0;
+        for (uint64_t q = k + 1; q < n; q++) { if (p[q] == ':') { if (++z > 2) return -1; } else if (p[q] < '0' || p[q] > '9') return -1; else v[z] = v[z] * 10 + p[q] - '0'; }
+        if (!z && v[0] > 99) { v[1] = v[0] % 100; v[0] /= 100; }     /* +0530 */
+        off = (v[0] * 3600 + v[1] * 60 + v[2]) * (p[k] == '-' ? -1 : 1);
+        m = k;
+        break;
+    }
+    int u = date_unit(p, m);
+    if (u < 0 || u > unit || unit < 6 || unit > 8) return -1;
+    int64_t x = w5_parse_datetime(p, m, unit, &ok), per = unit == 6 ? 1 : unit == 7 ? 1000 : 1000000;
+    if (!ok || x == INT64_MIN) return -1;
+    o->n = 0;
+    w5_iso(x - off * per, unit, o);
+    return 0;
+}
+static int cv_unhex(const uint8_t *p, uint64_t n, WJBuf *o) {
+    for (uint64_t q = 0; q < n; q++) if (!isxdigit(p[q])) return -1;
+    for (uint64_t q = 0; q + 1 < n; q += 2) { uint8_t x = (uint8_t)(hexv(p[q]) << 4 | hexv(p[q + 1])); wjb_put(o, &x, 1); }
+    return n % 2 ? -1 : 0;
+}
+static void cv_level(CvCol *k, const char *text) { if (!k->levmap.n && !k->lev.n) w5map_init(&k->levmap); if (vn_has(&k->lev, text)) return; vn_add(&k->lev, text); w5map_put(&k->levmap, text, strlen(text), NULL); }
+static int cv_flush(Cv *c, CvTab *t);
+/* one value. In the first pass it is only looked at */
+static int cv_cell(Cv *c, CvTab *t, CvCol *k, int kind, const uint8_t *p, uint64_t n) {
+    uint64_t row = c->pass == 1 ? t->rows : t->again;
+    WJBuf tmp = {0};
+    int rc = VU_OK, fits = 1;
+    if (k->how == CC_SKIP) return VU_OK;
+    if (n > c->max_value) return CV_NO(VU_E_LIMIT, "table '%s', row %llu, column '%s': a value of %llu bytes", t->name, VU_U(row), k->f.name, VU_U(n));
+    if (kind == CV_NULL) { if (c->pass == 2) { vu_build_null(&k->b, &k->f); if (k->how == CC_BYTES || k->how == CC_FLOATS) { uint32_t z = 0; conv_put(&k->shape, &z, 4); } } return VU_OK; }
+    t->bytes += c->pass == 2 ? n + 8 : 0;
+    if (k->mixed && k->bad && c->pass == 2) {                        /* SQLite: values of any type in one column */
+        double d;
+        if (kind == CV_BYTES) { vu_s(&tmp, "{\"$b64\":"); b64(p, n, &tmp); vu_s(&tmp, "}"); }
+        else if (kind == CV_NUM && as_float(p, n, &d) && isfinite(d) && n && p[0] != '+' && p[0] != '.') wjb_put(&tmp, p, n);
+        else if (wj_utf8(p, n)) wj_quote(p, n, 0, &tmp);
+        else rc = CV_NO(VU_E_DATA, "table '%s', row %llu, column '%s': the text is not UTF-8", t->name, VU_U(row), k->f.name);
+        if (!rc && vu_build_put(&k->b, &k->f, tmp.p, tmp.n)) rc = CV_NO(VU_E_DATA, "table '%s', row %llu, column '%s': a value that cannot be kept", t->name, VU_U(row), k->f.name);
+        goto out;
+    }
+    if (k->how == CC_BYTES) {
+        if (kind != CV_BYTES && c->kind == VDB_POSTGRES && n >= 2 && p[0] == '\\' && p[1] == 'x') {
+            fits = !cv_unhex(p + 2, n - 2, &tmp);
+            p = tmp.p; n = tmp.n;
+        }
+        if (n > UINT32_MAX) return CV_NO(VU_E_LIMIT, "a value of more than 4 GiB");
+        if (fits && c->pass == 2) { uint32_t len = (uint32_t)n; conv_put(&k->b.data, p, n); conv_put(&k->shape, &len, 4); putc_(&k->b.valid, 1); k->b.rows++; }
+    } else if (k->how == CC_FLOATS) {
+        WJDoc d; wj_init(&d);
+        int64_t x = wj_parse(&d, p, n);
+        fits = x >= 0 && d.node[x].t == WJ_ARR;
+        uint32_t len = fits ? d.node[x].n : 0;
+        conv_Buf v = {0};
+        for (uint32_t q = 0; q < len && fits; q++) { const WJNode *y = &d.node[x + 1 + q]; float f = y->t == WJ_INT ? (float)y->v.i : (float)y->v.f; fits = y->t == WJ_INT || y->t == WJ_FLOAT; conv_put(&v, &f, 4); }
+        if (fits && c->pass == 2) { conv_put(&k->b.data, v.p, v.n); conv_put(&k->shape, &len, 4); putc_(&k->b.valid, 1); k->b.rows++; }
+        free(v.p); wj_free(&d);
+    } else if (k->how == CC_LABEL) {
+        int64_t e = w5map_get(&k->levmap, p, n);
+        fits = e >= 0;
+        if (fits && c->pass == 2) { uint32_t code = (uint32_t)e; conv_put(&k->b.data, &code, 4); putc_(&k->b.valid, 1); k->b.rows++; }
+    } else {
+        if (k->how == CC_LIST && !(fits = !cv_list(p, n, k->digits ? (int)k->digits : 0, &tmp))) {}
+        else if (k->how == CC_LIST) { p = tmp.p; n = tmp.n; }
+        else if (k->tz && !strcmp(k->f.type, "datetime") && !cv_utc(p, n, k->f.unit, &tmp)) { p = tmp.p; n = tmp.n; }
+        if (kind == CV_BYTES && !wj_utf8(p, n)) fits = 0;
+        if (k->may_bool && !(n == 1 && (*p == '0' || *p == '1'))) k->no_bool = 1;
+        if (fits && c->kind == VDB_POSTGRES && !strcmp(k->f.type, "bool") && n == 1 && (*p == 't' || *p == 'f')) { p = (const uint8_t *)(*p == 't' ? "1" : "0"); }
+        if (fits && k->mixed && kind == CV_TEXT && strcmp(k->f.type, "text")) fits = 0;      /* '5' in an integer column is a text in SQLite */
+        if (fits && k->mixed && kind == CV_NUM && !strcmp(k->f.type, "text")) fits = 0;
+        uint8_t v[8];
+        if (fits) fits = c->pass == 2 ? !vu_build_put(&k->b, &k->f, p, n) : vu_cast(&k->f, p, n, v) >= 0;
+    }
+    if (!fits) {
+        int date = !strcmp(k->f.type, "datetime") && (ieq(p, n, "infinity") || ieq(p, n, "-infinity") || (n >= 10 && (!memcmp(p, "0000-", 5) || !memcmp(p + 4, "-00", 3) || !memcmp(p + 7, "-00", 3))));
+        if (c->o->strict || c->pass == 2) rc = date && !c->o->strict ? VU_OK : CV_NO(VU_E_DATA, "table '%s', row %llu, column '%s': '%.*s' does not fit the type %s", t->name, VU_U(row), k->f.name, (int)(kind == CV_BYTES || !wj_utf8(p, n) ? 0 : n > 60 ? 60 : n), p, k->f.type);
+        if (date && !rc) { if (c->pass == 2) vu_build_null(&k->b, &k->f); else if (!k->nulled++) k->first_null = row; }
+        else if (!rc) {
+            if (!strcmp(k->f.type, "text") && k->how == CC_CAST && !k->mixed) rc = CV_NO(VU_E_DATA, "table '%s', row %llu, column '%s': the text is not UTF-8", t->name, VU_U(row), k->f.name);
+            if (!k->bad) k->first_bad = row;
+            k->bad = 1;
+        }
+    }
+out:
+    free(tmp.p);
+    return rc;
+}
+static int cv_row_done(Cv *c, CvTab *t) {
+    if (c->pass == 1) { t->rows++; return VU_OK; }
+    t->again++;
+    return t->again - t->first >= c->batch || t->bytes >= (64ull << 20) ? cv_flush(c, t) : VU_OK;
+}
+static void cv_in(CvCol *k, uint64_t rows, W5In *o, W5Keep *keep) {
+    VuBuild b = k->b;
+    if (k->how == CC_CAST || k->how == CC_LIST) { vu_build_done(&k->b, &k->f, o, keep); return; }
+    memset(&k->b, 0, sizeof k->b);
+    memset(o, 0, sizeof *o);
+    o->name = (const uint8_t *)kdup(keep, k->f.name, k->f.name_len); o->name_len = k->f.name_len; o->rows = rows;
+    const void *data = edit_kept(keep, b.data.p ? b.data.p : (uint8_t *)edit_xcalloc(8));
+    const uint8_t *valid = b.valid.p ? (const uint8_t *)edit_kept(keep, b.valid.p) : NULL;
+    free(b.ends.p);
+    if (b.nulls) o->valid = valid;
+    if (k->how == CC_LABEL) {
+        uint64_t *ends = (uint64_t *)kalloc(keep, ((size_t)k->lev.n + 1) * 8), at = 0;
+        WJBuf t = {0};
+        for (uint32_t q = 0; q < k->lev.n; q++) { vu_s(&t, k->lev.c[q]); at += strlen(k->lev.c[q]); ends[q] = at; }
+        o->kind = W5I_LABELS; o->ordered = 1; o->codes = (const uint32_t *)data; o->nlevels = k->lev.n; o->lends = ends; o->lbytes = (const uint8_t *)edit_kept(keep, t.p ? t.p : (uint8_t *)edit_xcalloc(1));
+        return;
+    }
+    o->kind = W5I_ARRAY; o->arr.code = 0xE4; o->arr.ek = k->how == CC_BYTES ? 'u' : 'f'; o->arr.ew = k->how == CC_BYTES ? 1 : 4; o->arr.data = data; o->arr.ndim = 1;
+    o->arr.shapes = (const uint32_t *)edit_kept(keep, k->shape.p ? k->shape.p : (uint8_t *)edit_xcalloc(4));
+    memset(&k->shape, 0, sizeof k->shape);
+}
+static int cv_cols(CvTab *t, uint64_t rows, W5In *in, W5Keep *keep) { uint32_t n = 0; for (uint32_t k = 0; k < t->n; k++) if (t->c[k].how != CC_SKIP) cv_in(&t->c[k], rows, &in[n++], keep); return (int)n; }
+static int cv_flush(Cv *c, CvTab *t) {
+    uint64_t rows = t->again - t->first;
+    if (!rows || t->skip) return VU_OK;
+    W5Keep keep = {0};
+    W5In *in = (W5In *)edit_xcalloc(((size_t)t->n + 1) * sizeof *in);
+    W5Op op = {.op = W5OP_APPEND, .in = in, .ncols = (uint32_t)cv_cols(t, rows, in, &keep)};
+    int rc = vdb_use(c->v, t->db, c->err, c->errlen);
+    if (!rc) rc = vdb_change(c->v, t->name, &op, 1, c->err, c->errlen);
+    w5b_keep_free(&keep); free(in);
+    t->first = t->again; t->all += t->bytes; t->bytes = 0;
+    return rc;
+}
+/* between the passes: every column gets the type all its values fit, and the tables are made */
+static int cv_make(Cv *c) {
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < c->dbs.n && !rc; k++) if ((rc = vdb_db_create(c->v, c->dbs.c[k], NULL, c->err, c->errlen)) == VU_E_EXISTS) rc = VU_OK;
+    for (uint32_t k = 0; k < c->nt && !rc; k++) {
+        CvTab *t = &c->t[k];
+        if (t->skip) continue;
+        if (!t->n) { t->skip = 1; cv_lost(t, "a table without columns", t->name, strlen(t->name)); continue; }
+        for (uint32_t q = 0; q < t->n; q++) {
+            CvCol *x = &t->c[q];
+            if (x->may_bool && !x->no_bool && t->rows) { snprintf(x->f.type, sizeof x->f.type, "bool"); x->bad = 0; }
+            if (x->bad) {
+                if (!x->source) x->source = v9_strdup(x->f.type);
+                snprintf(x->f.type, sizeof x->f.type, "%s", x->mixed ? "json" : "text");
+                if (x->how == CC_BYTES || x->how == CC_FLOATS || x->how == CC_LABEL || x->how == CC_LIST) x->how = CC_CAST;
+                free(x->as); x->as = v9_strdup(x->mixed ? "any" : "text");
+                x->dflt.n = 0;
+            }
+        }
+        W5Keep keep = {0};
+        W5In *in = (W5In *)edit_xcalloc(((size_t)t->n + 1) * sizeof *in);
+        VdbTable n = {.name = t->name, .cols = in, .ncols = (uint32_t)cv_cols(t, 0, in, &keep), .storage = t->rows < 65536 ? "{\"layout\":\"contiguous\"}" : "{\"layout\":\"chunked\"}"};
+        n.block.form = t->form; n.block.outer = t->form == VDB_SQL ? VDB_TABLE : VDB_STREAM; n.block.inner = VDB_BOTH;
+        if (!(rc = vdb_use(c->v, t->db, c->err, c->errlen))) rc = vdb_create(c->v, &n, c->err, c->errlen);
+        w5b_keep_free(&keep); free(in);
+    }
+    return rc;
+}
+static void cv_body(const CvTab *t, int keys, int foreign, int checks, WJBuf *o) {
+    int any = 0;
+    vu_s(o, "{\"columns\":{");
+    for (uint32_t q = 0; q < t->n; q++) {
+        const CvCol *x = &t->c[q];
+        WJBuf m = {0};
+        if (x->how == CC_SKIP) continue;
+        if (x->not_null && !x->nulled) vu_s(&m, ",\"not_null\":true");
+        if (x->ident && (x->f.type[0] == 'i' || x->f.type[0] == 'u')) vu_s(&m, ",\"identity\":true");
+        if (x->dflt.n) { vu_s(&m, ",\"default\":"); wjb_put(&m, x->dflt.p, x->dflt.n); }
+        if (x->as) { vu_s(&m, ",\"as\":"); vu_q(&m, x->as); }
+        if (x->digits && x->as && !strcmp(x->as, "decimal")) vu_f(&m, ",\"digits\":%u,\"places\":%u", x->digits, x->places);
+        if (x->source) { vu_s(&m, ",\"source\":"); vu_q(&m, x->source); }
+        if (x->lev.n && x->how == CC_LABEL) { vu_s(&m, ",\"ordered\":true,\"values\":["); for (uint32_t z = 0; z < x->lev.n; z++) { if (z) vu_s(&m, ","); vu_q(&m, x->lev.c[z]); } vu_s(&m, "]"); }
+        if (m.n) { if (any++) vu_s(o, ","); vu_q(o, x->f.name); vu_s(o, ":{"); wjb_put(o, m.p + 1, m.n - 1); vu_s(o, "}"); }
+        free(m.p);
+    }
+    vu_s(o, "}");
+    if (keys && t->key.n) { vu_s(o, ",\"key\":"); wjb_put(o, t->key.p, t->key.n); }
+    if (keys && t->uniq.n) { vu_s(o, ",\"unique\":["); wjb_put(o, t->uniq.p, t->uniq.n); vu_s(o, "]"); }
+    if (foreign && t->fk.n) { vu_s(o, ",\"foreign\":["); wjb_put(o, t->fk.p, t->fk.n); vu_s(o, "]"); }
+    if (checks && t->check.n) { vu_s(o, ",\"checks\":["); wjb_put(o, t->check.p, t->check.n); vu_s(o, "]"); }
+    if (t->index.n) { vu_s(o, ",\"app\":{\"indexes\":["); wjb_put(o, t->index.p, t->index.n); vu_s(o, "]}"); }
+    vu_s(o, "}");
+}
+static int cv_rules(Cv *c) {                                         /* when all rows are in: the rules are tested on them */
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < c->nt && !rc; k++) if (!c->t[k].skip) rc = cv_flush(c, &c->t[k]);
+    for (uint32_t k = 0; k < c->nt && !rc; k++) {
+        CvTab *t = &c->t[k];
+        if (t->skip) continue;
+        if (t->rows != t->again) { rc = CV_NO(VU_E_CONFLICT, "table '%s': the dump changed while it was read", t->name); break; }
+        if ((rc = vdb_use(c->v, t->db, c->err, c->errlen))) break;
+        if (t->all > 0 && t->all < (512ull << 20) && t->again > c->batch) rc = vdb_fold(c->v, t->name, c->o->w, c->err, c->errlen);
+        static const int with[][3] = {{1, 1, 1}, {1, 0, 1}, {1, 1, 0}, {0, 1, 1}, {1, 0, 0}, {0, 0, 1}, {0, 0, 0}};      /* keys, foreign keys, checks: as many as hold */
+        for (int z = 0; z < 7 && !rc; z++) {
+            WJBuf b = {0};
+            char why[300] = "";
+            cv_body(t, with[z][0], with[z][1], with[z][2], &b);
+            VdbBlock n = {.form = t->form, .outer = t->form == VDB_SQL ? VDB_TABLE : VDB_STREAM, .inner = VDB_BOTH, .body = (char *)b.p, .len = b.n};
+            int bad = vdb_alter(c->v, t->name, &n, 0, why, sizeof why);
+            free(b.p);
+            if (!bad) break;
+            if (c->o->strict || z == 6 || bad == VU_E_IO || bad == VU_E_BUSY || bad == VU_E_FULL) { rc = CV_NO(bad, "table '%s': %.250s", t->name, why); break; }
+            cv_lost(t, "a rule that the rows or the format do not allow", why, strlen(why));
+        }
+        if (!rc && t->note.n) {
+            WJBuf b = {0};
+            vu_s(&b, "{"); wjb_put(&b, t->note.p, t->note.n); vu_s(&b, "}"); wjb_put(&b, "", 1);
+            rc = vdb_note_set(c->v, t->name, (const char *)b.p, c->err, c->errlen);
+            free(b.p);
+        }
+    }
+    return rc;
+}
+static void cv_report(const Cv *c, WJBuf *o) {
+    static const char *const kind[] = {"auto", "postgres", "mysql", "sqlite", "mongodb", "redis"};
+    vu_s(o, "{\"kind\":"); vu_q(o, kind[c->kind]); vu_s(o, ",\"tables\":[");
+    for (uint32_t k = 0; k < c->nt; k++) {
+        const CvTab *t = &c->t[k];
+        vu_s(o, k ? ",{\"database\":" : "{\"database\":"); vu_q(o, t->db); vu_s(o, ",\"table\":"); vu_q(o, t->name);
+        vu_f(o, ",\"rows_read\":%llu,\"rows_written\":%llu,\"skipped\":%s,\"changed\":[", VU_U(t->rows), VU_U(t->skip ? 0 : t->again), t->skip ? "true" : "false");
+        int any = 0;
+        for (uint32_t q = 0; q < t->n; q++) {
+            const CvCol *x = &t->c[q];
+            if (x->nulled) { vu_s(o, any++ ? ",{\"column\":" : "{\"column\":"); vu_q(o, x->f.name); vu_f(o, ",\"what\":\"dates that do not exist became null\",\"count\":%llu,\"first_row\":%llu}", VU_U(x->nulled), VU_U(x->first_null)); }
+            if (x->bad) { vu_s(o, any++ ? ",{\"column\":" : "{\"column\":"); vu_q(o, x->f.name); vu_s(o, ",\"what\":\"not all values fit the type\",\"from\":"); vu_q(o, x->source ? x->source : "?"); vu_s(o, ",\"to\":"); vu_q(o, x->f.type); vu_f(o, ",\"first_row\":%llu}", VU_U(x->first_bad)); }
+            if (x->how == CC_SKIP) { vu_s(o, any++ ? ",{\"column\":" : "{\"column\":"); vu_q(o, x->f.name); vu_s(o, ",\"what\":\"a computed column: its rule and values are not kept\"}"); }
+        }
+        vu_s(o, "],\"not_carried_over\":["); if (t->lost.n) wjb_put(o, t->lost.p, t->lost.n); vu_s(o, "]}");
+    }
+    vu_f(o, "],\"other_statements\":%llu}", VU_U(c->nother));
+}
+static int cv_write_file(const char *path, const void *p, uint64_t n, char *err, size_t errlen) {
+    int fd = v9_open(path, (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC) | O_BINARY, 0644), rc = VU_OK;
+    if (fd < 0 || wall(fd, p, n, 0)) rc = VU_SYS(path);
+    if (fd >= 0) v9_close_fd(fd);
+    return rc;
+}
+
+/* ---- the way out: tables as their rows, in batches */
+typedef struct { const char *name; VuSchema c; const VRules *r; uint32_t no; int64_t rows; } CvOutTab;
+typedef struct { Vdb *v; VReg *r; VrDb *b; const VdbConvert *o; int kind; FILE *f; WJBuf lost; uint64_t changed; char *err; size_t errlen; } CvOut;
+typedef int (*CvRows)(void *ctx, const W5In *in, uint32_t n, uint64_t rows);
+static int cv_rows(CvOut *c, VrTab *t, CvRows fn, void *ctx) {       /* of the table, or of all its partitions */
+    char *err = c->err; size_t errlen = c->errlen;
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < c->b->nt && !rc; k++) {
+        VrTab *q = &c->b->t[k];
+        if (vt_root(q) != t->no || !q->nseg) continue;
+        W5Many *s = vt_open_tab(c->v->file, c->r, c->b, q, err, errlen);
+        if (!s) return vu_classify(0, err);
+        uint32_t n = w5set_ncols(s), *all = (uint32_t *)edit_xmalloc(((size_t)n + 1) * 4);
+        for (uint32_t z = 0; z < n; z++) all[z] = z;
+        uint64_t step = c->o->batch_rows ? c->o->batch_rows : 16384;
+        for (uint64_t at = 0; at < s->rows && !rc; at += step) {
+            VRows v;
+            if (vt_rows_get(s, all, n, NULL, at, s->rows - at < step ? s->rows - at : step, &v, err, errlen)) { rc = vu_classify(0, err); break; }
+            rc = fn(ctx, v.in, v.n, v.rows);
+            vt_rows_free(&v);
+        }
+        free(all);
+        w5set_close(s);
+    }
+    return rc;
+}
+static void cv_out_lost(CvOut *c, const char *table, const char *what, const char *detail) {
+    WJBuf o = {0};
+    vu_s(&o, "{\"table\":"); vu_q(&o, table); vu_s(&o, ",\"what\":"); vu_q(&o, what); vu_s(&o, ",\"detail\":"); vu_q(&o, detail); vu_s(&o, "}");
+    cv_item(&c->lost, (const char *)o.p, o.n);
+    free(o.p);
+}
+static const VrCol *cv_rule_col(const VRules *r, const char *name) { for (uint32_t k = 0; k < r->ncol; k++) if (!strcmp(r->col[k].name, name)) return &r->col[k]; return NULL; }
+static char *cv_rule_text(const VRules *r, const char *name, const char *key) { int64_t c = ov_get(&r->d, ov_get(&r->d, r->root, "columns"), name); return vj_dup(&r->d, ov_get(&r->d, c, key)); }
+
+#include "exec.c"
+#include "nosql/nosql.c"
+#include "sql/sql.c"
+#include "sql/query.c"
+#include "nosql/mongo.c"
+
+/* ================================================================ 7. import and export */
+
+static int cv_sniff(const char *path, int *kind, char *err, size_t errlen) {      /* from the first bytes, the name helps */
+    char **f, e[200], *p; uint32_t n;
+    if (!vu_names(path, &f, &n, e, sizeof e)) {
+        int aof = 0, pg = 0;
+        for (uint32_t k = 0; k < n; k++) { aof |= strstr(f[k], ".aof") != NULL; pg |= !strcmp(f[k], "toc.dat"); free(f[k]); }
+        free(f);
+        if (pg) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a dump in the folder format of PostgreSQL. As text it can be read: pg_restore -f out.sql %s", path, path);
+        if (aof) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: name the .aof file to read, not the folder", path);
+        *kind = VDB_MONGO;
+        return VU_OK;
+    }
+    CvIn in;
+    WJBuf b = {0};
+    int rc = cv_open(&in, path, err, errlen), c;
+    if (rc) return rc;
+    while (b.n < 16384 && (c = cv_get(&in)) >= 0) { uint8_t x = (uint8_t)c; wjb_put(&b, &x, 1); }
+    cv_close(&in);
+    uint64_t at = 0, len = b.n;
+    for (uint64_t k = 0; k < len; k++) if (!b.p[k]) b.p[k] = 1;      /* so that strstr sees all of it */
+    wjb_put(&b, "", 1);
+    p = (char *)b.p;
+    if (len >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3)) at = 3;
+    while (at < len && isspace((uint8_t)p[at])) at++;
+    *kind = VDB_AUTO;
+    if (!strncmp(p, "PGDMP", 5)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a dump in the custom format of PostgreSQL. As text it can be read: pg_restore -f out.sql %s", path, path);
+    else if (!strncmp(p, "SQLite format 3", 15)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a SQLite database file. Its dump can be read: sqlite3 %s .dump > out.sql", path, path);
+    else if (!strncmp(p, "REDIS0", 6)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: an RDB file. An append-only file can be read, made with aof-use-rdb-preamble set to no", path);
+    else if (len >= 4 && box_g32(b.p) == 0x8199E26Du) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: an archive of mongodump. A folder can be read: mongodump --out, or mongorestore the archive first", path);
+    else if (mg_ends(path, ".bson") || mg_ends(path, ".bson.gz")) *kind = VDB_MONGO;
+    else if ((p[0] == '*' && isdigit((uint8_t)p[1])) || !strncmp(p, "#TS:", 4)) *kind = VDB_REDIS;
+    else if (p[at] == '{' || p[at] == '[') *kind = VDB_MONGO;
+    else if (strstr(p, "PostgreSQL database") || strstr(p, "SET client_encoding") || strstr(p, "FROM stdin;")) *kind = VDB_POSTGRES;
+    else if (strstr(p, "MySQL dump") || strstr(p, "MariaDB dump") || strstr(p, "SET NAMES") || strstr(p, "ENGINE=")) *kind = VDB_MYSQL;
+    else if (strstr(p, "PRAGMA ") || strstr(p, "BEGIN TRANSACTION")) *kind = VDB_SQLITE;
+    else rc = vu_fail(err, errlen, VU_E_ARG, "%s: which database is this dump from? The kind has to be given", path);
+    free(b.p);
+    return rc;
+}
+static void cv_sweep(const char *tmp) { static const char *const e[] = {".lock", ".readers", ".wal", ".db", ".db.lock"}; for (size_t k = 0; k < sizeof e / sizeof *e; k++) { char *p = vu_join(tmp, e[k]); v9_unlink(p); free(p); } }
+static int cv_pass(Cv *c, const char *path, Rd *r, int pass) { c->pass = pass; return c->kind == VDB_REDIS ? rd_pass(r) : c->kind == VDB_MONGO ? mg_pass(c, path) : sq_pass(c, path); }
+static int cv_notes(Cv *c, Vdb *to) {                                /* what stands beside the temporary file */
+    int rc = VU_OK;
+    for (uint32_t k = 0; k < c->nt && !rc; k++) {
+        WJBuf n = {0}; char e[200];
+        if (c->t[k].skip || !c->t[k].note.n) continue;
+        if (!(rc = vdb_use(c->v, c->t[k].db, c->err, c->errlen)) && !(rc = vdb_use(to, c->t[k].db, c->err, c->errlen)) && vdb_note_get(c->v, c->t[k].name, &n, NULL, e, sizeof e) == 1) { wjb_put(&n, "", 1); rc = vdb_note_set(to, c->t[k].name, (const char *)n.p, c->err, c->errlen); }
+        free(n.p);
+    }
+    return rc;
+}
+static int cv_files(const Cv *c, const char *dst, const WJBuf *rep, char *err, size_t errlen) {      /* dst.import/: a further import gets a number of its own */
+    char *dir = vu_join(dst, ".import"), name[40], *p = NULL;
+    V9Stat st;
+    int rc = vu_mkdirs(dir, err, errlen);
+    uint32_t no = 1;
+    for (; !rc; no++) { if (no == 1) snprintf(name, sizeof name, "report.json"); else snprintf(name, sizeof name, "report-%u.json", no); free(p); p = vu_path(dir, name); if (v9_stat(p, &st)) break; }
+    if (!rc) rc = cv_write_file(p, rep->p, rep->n, err, errlen);
+    if (!rc && c->other.n) { if (no == 1) snprintf(name, sizeof name, "other.sql"); else snprintf(name, sizeof name, "other-%u.sql", no); free(p); p = vu_path(dir, name); rc = cv_write_file(p, c->other.p, c->other.n, err, errlen); }
+    free(p); free(dir);
+    return rc;
+}
+int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+    static const VdbConvert none;
+    VU_ERR;
+    vt_code = 0;
+    if (!dump || !*dump || !dst || !*dst || vt_is(dst)) return vu_fail(err, errlen, VU_E_ARG, "which dump, and into which file?");
+    if (!o) o = &none;
+    if (o->kind < VDB_AUTO || o->kind > VDB_REDIS) return vu_fail(err, errlen, VU_E_ARG, "there is no such kind of dump");
+    Cv c = {.o = o, .kind = o->kind, .err = err, .errlen = errlen};
+    c.batch = o->batch_rows ? o->batch_rows : 65536; c.max_value = o->max_value ? o->max_value : 1ull << 30; c.max_tables = o->max_tables ? o->max_tables : 100000;
+    if (c.batch > 1u << 24) c.batch = 1u << 24;
+    V9Stat st;
+    char *beside = vu_join(dst, ".db");
+    int there = !v9_stat(dst, &st), kind = VDB_AUTO, rc = cv_sniff(dump, &kind, err, errlen), staged = 0, moved = 0;
+    Rd r = {.c = &c}; w5map_init(&r.names);
+    VuStage g; Vdb *to = NULL;
+    memset(&g, 0, sizeof g);
+    if (rc == VU_E_ARG && c.kind) { rc = VU_OK; err[0] = 0; } else if (!rc && !c.kind) c.kind = kind;      /* what was given counts more than what it looks like */
+    if (!rc && there && !vr_is(dst)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists, and is no database file", dst);
+    if (!rc && !there && !v9_stat(beside, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it belongs to a file that is gone", beside);
+    if (!rc) {
+        if (o->target || o->database) c.deflt = v9_strdup(o->target ? o->target : o->database);
+        else {                                                       /* shop.sql.gz -> shop */
+            char *d = v9_strdup(dump); size_t n = strlen(d);
+            while (n > 1 && d[n - 1] == '/') d[--n] = 0;
+            if (mg_ends(d, ".gz")) d[n - 3] = 0; else if (mg_ends(d, ".zst")) d[n - 4] = 0;
+            c.deflt = vd_stem(d);
+            free(d);
+        }
+        rc = vr_name_ok(c.deflt, err, errlen);
+    }
+    if (!rc && c.kind == VDB_REDIS) rc = rd_read(&r, dump);
+    if (!rc) rc = cv_pass(&c, dump, &r, 1);
+    if (!rc && !c.nt) rc = vu_fail(err, errlen, VU_E_DATA, "%s: there is no table in it", dump);
+    if (!rc && o->target && c.dbs.n > 1) rc = vu_fail(err, errlen, VU_E_ARG, "%s: it holds %u databases, one name is not enough for them", dump, c.dbs.n);
+    if (!rc && !(rc = vu_stage_open(dst, &g, err, errlen))) {
+        staged = 1;
+        VdbOpt vo = {.durability = VDB_NORMAL};                      /* the file is flushed as a whole at the end */
+        if (!(rc = vdb_init(g.tmp, c.dbs.c[0], err, errlen))) rc = vdb_open(g.tmp, &vo, &c.v, err, errlen);
+        if (!rc) rc = cv_make(&c);
+        if (!rc) rc = cv_pass(&c, dump, &r, 2);
+        if (!rc) rc = cv_rules(&c);
+        if (!rc && o->target && strcmp(c.dbs.c[0], o->target) && !(rc = vdb_db_rename(c.v, c.dbs.c[0], o->target, err, errlen))) { free(c.dbs.c[0]); c.dbs.c[0] = v9_strdup(o->target); for (uint32_t k = 0; k < c.nt; k++) { free(c.t[k].db); c.t[k].db = v9_strdup(o->target); } }
+        if (!rc) rc = vdb_checkpoint(c.v, err, errlen);
+    }
+    if (!rc && there) {                                              /* as further databases, in one commit */
+        VdbOpt vo = {0};
+        if (!(rc = vdb_open(dst, &vo, &to, err, errlen))) rc = vd_attach(to, g.tmp, (const char *const *)c.dbs.c, (const char *const *)c.dbs.c, c.dbs.n, err, errlen);
+        if (!rc) rc = cv_notes(&c, to);
+        if (to) { char e[200]; int bad = vdb_close(to, rc ? e : err, rc ? sizeof e : errlen); if (!rc) rc = bad; }
+    }
+    if (c.v) { char e[200]; vdb_close(c.v, e, sizeof e); c.v = NULL; }
+    if (!rc && !there) {
+        char *d = vu_join(g.tmp, ".db"), *tmp = v9_strdup(g.tmp);
+        if (!v9_stat(d, &st)) { if (v9_rename_replace(d, beside)) rc = VU_SYS(beside); else moved = 1; }
+        if (!rc) { rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen); staged = 0; cv_sweep(tmp); }      /* takes the temporary name away, also when it fails */
+        if (rc && moved) v9_unlink(beside);
+        free(d); free(tmp);
+    }
+    if (staged) { cv_sweep(g.tmp); vu_stage_abort(&g); }
+    if (!rc) {
+        WJBuf rep = {0};
+        cv_report(&c, &rep);
+        if (report) wjb_put(report, rep.p, rep.n);
+        rc = cv_files(&c, dst, &rep, err, errlen);                   /* the data is in: only its report could be missing */
+        free(rep.p);
+    }
+    rd_free(&r); cv_free(&c); free(beside);
+    vt_code = 0;
+    return rc;
+}
+static int cv_rmdir(const char *p) {
+#ifdef _WIN32
+    return RemoveDirectoryA(p) ? 0 : -1;
+#else
+    return rmdir(p);
+#endif
+}
+int vdb_export(const char *src, const char *dump, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
+    static const char *const kinds[] = {"", "postgres", "mysql", "sqlite", "mongodb", "redis"};
+    VU_ERR;
+    vt_code = 0;
+    if (!src || !dump || !*dump || vt_is(src)) return vu_fail(err, errlen, VU_E_ARG, "which file, and into which dump?");
+    if (!o || o->kind <= VDB_AUTO || o->kind > VDB_REDIS) return vu_fail(err, errlen, VU_E_ARG, "for which database? The kind has to be given");
+    V9Stat st;
+    int mongo = o->kind == VDB_MONGO, many = o->kind != VDB_POSTGRES && o->kind != VDB_SQLITE, rc = VU_OK;
+    char *own = NULL, *to = v9_strdup(dump), *tmp = NULL;
+    size_t n = strlen(to);
+    while (n > 1 && to[n - 1] == '/') to[--n] = 0;
+    VdbOpt vo = {.read_only = 1};
+    Vdb *d = NULL;
+    VNames made = {0};
+    CvOut c = {.o = o, .kind = o->kind, .err = err, .errlen = errlen};
+    if (!v9_stat(to, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", to);
+    if (!rc && !(tmp = tmp_name(to, "stage"))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+    if (!rc && !vr_is(src)) {                                        /* a plain file: a copy of it becomes a database for a moment */
+        char *x = vu_join(to, "-src"), *stem = vd_stem(src);
+        own = tmp_name(x, "stage");
+        rc = own ? vu_copy(src, own, VU_CREATE, err, errlen) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        if (!rc) rc = vdb_init(own, NULL, err, errlen);
+        if (!rc) { VdbOpt w = {0}; Vdb *v = NULL; char *was = vd_stem(own); if (!(rc = vdb_open(own, &w, &v, err, errlen))) { if (strcmp(was, stem)) rc = vdb_rename(v, was, stem, err, errlen); char e[200]; vdb_close(v, e, sizeof e); } free(was); }
+        free(x); free(stem);
+    }
+    if (!rc) rc = vdb_open(own ? own : src, &vo, &d, err, errlen);
+    if (!rc) rc = vdb_begin(d, 0, err, errlen);                      /* one state of all tables, while others go on */
+    if (!rc && !o->database && !many && d->was->ndb > 1) rc = vu_fail(err, errlen, VU_E_ARG, "the file has %u databases, and such a dump holds one: name it", d->was->ndb);
+    if (!rc && mongo) { if (!(rc = vu_mkdirs(tmp, err, errlen))) vn_add(&made, tmp); }
+    else if (!rc && !(c.f = fopen(tmp, "wb"))) rc = VU_SYS(tmp);
+    if (!rc) {
+        const VSnap *was = vt_snap;
+        uint32_t found = 0;
+        c.v = d; c.r = d->was;
+        for (uint32_t k = 0; k < d->was->ndb && !rc; k++) {
+            VrDb *b = &d->was->db[k];
+            if ((rc = vr_db_in(d->was, b, err, errlen)) || (o->database && strcmp(o->database, b->name))) continue;
+            found++;
+            c.b = b;
+            if ((rc = vdb_use(d, b->name, err, errlen))) break;
+            vt_snap = &d->snap;
+            rc = o->kind == VDB_MONGO || o->kind == VDB_REDIS ? ns_export(&c, b->name, tmp, &made) : sq_export(&c, b->name);
+            vt_snap = was;
+        }
+        if (!rc && !found) rc = o->database ? vu_fail(err, errlen, VU_E_NOTFOUND, "no database '%s'", o->database) : vu_fail(err, errlen, VU_E_NOTFOUND, "the file has no database");
+    }
+    if (c.f && fclose(c.f) && !rc) rc = VU_SYS(tmp);
+    if (!rc && mongo) { if (rename(tmp, to)) rc = VU_SYS(to); else { char *dir = vu_dir_of(to); v9_fsync_dir(dir); free(dir); } }
+    if (!rc && !mongo) { VuStage g = {0}; g.tmp = v9_strdup(tmp); g.path = v9_strdup(to); rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen); }
+    if (rc && mongo) for (uint32_t k = made.n; k-- > 0;) { if (v9_unlink(made.c[k])) cv_rmdir(made.c[k]); }
+    if (rc && !mongo && tmp) v9_unlink(tmp);
+    if (d) { char e[200]; vdb_close(d, e, sizeof e); }
+    if (own) { cv_sweep(own); v9_unlink(own); }
+    if (!rc && report) { vu_s(report, "{\"kind\":"); vu_q(report, kinds[o->kind]); vu_s(report, ",\"not_carried_over\":["); if (c.lost.n) wjb_put(report, c.lost.p, c.lost.n); vu_s(report, "]}"); }
+    free(c.lost.p); free(own); free(to); free(tmp); vnames_free(&made);
+    vt_code = 0;
+    return rc;
+}
+
+#undef ENTRY
+#undef FOOT
+#endif

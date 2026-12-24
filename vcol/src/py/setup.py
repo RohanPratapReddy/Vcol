@@ -192,11 +192,21 @@ ext = Extension(
         "vcol/src/vcol/pyport.c",
         "vcol/src/vcol/vcol.c",
     ],
-    # vcol.c includes utils/utils.c
+    # vcol.c includes utils/utils.c and db/db.c, which includes the other two
     depends=[
         "vcol/src/vcol/vcol.h",
         "vcol/src/vcol/utils/utils.c",
         "vcol/src/vcol/utils/utils.h",
+        "vcol/src/vcol/db/db.c",
+        "vcol/src/vcol/db/db.h",
+        "vcol/src/vcol/db/exec.c",
+        "vcol/src/vcol/db/exec.h",
+        "vcol/src/vcol/db/sql/query.c",
+        "vcol/src/vcol/db/nosql/mongo.c",
+        "vcol/src/vcol/db/sql/sql.c",
+        "vcol/src/vcol/db/sql/sql.h",
+        "vcol/src/vcol/db/nosql/nosql.c",
+        "vcol/src/vcol/db/nosql/nosql.h",
     ],
     include_dirs=include_dirs,
     library_dirs=library_dirs,

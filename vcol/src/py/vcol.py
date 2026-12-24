@@ -9,6 +9,8 @@ except ImportError:
 
 VcolError = _vcol.VcolError
 Table = _vcol.Table
+Db = _vcol.Db                      # a file with many databases and tables
+db_init, db_is, db_backup, db_import, db_export = _vcol.db_init, _vcol.db_is, _vcol.db_backup, _vcol.db_import, _vcol.db_export
 VCOL_HDR_MAGIC = _vcol.VCOL_HDR_MAGIC
 VCOL_HDR_VERSION = _vcol.VCOL_HDR_VERSION
 

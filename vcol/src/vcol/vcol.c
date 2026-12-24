@@ -13403,10 +13403,9 @@ bad:
 
 static uint8_t fec_gf_exp[512];
 static uint8_t fec_gf_log[256];
-static int fec_gf_ready = 0;
+static pthread_once_t fec_gf_once = PTHREAD_ONCE_INIT;
 
-static inline void fec_gf_init(void) {
-    if (fec_gf_ready) return;
+static void fec_gf_fill(void) {
     uint32_t x = 1;
     for (int i = 0; i < 255; i++) {
         fec_gf_exp[i] = (uint8_t)x;
@@ -13416,8 +13415,8 @@ static inline void fec_gf_init(void) {
     }
     for (int i = 255; i < 512; i++) fec_gf_exp[i] = fec_gf_exp[i - 255];
     fec_gf_log[0] = 0;
-    fec_gf_ready = 1;
 }
+static inline void fec_gf_init(void) { pthread_once(&fec_gf_once, fec_gf_fill); }
 static inline uint8_t fec_gf_mul(uint8_t a, uint8_t b) {
     if (!a || !b) return 0;
     return fec_gf_exp[(int)fec_gf_log[a] + (int)fec_gf_log[b]];
@@ -13555,7 +13554,7 @@ uint8_t w5_fec_pct(const char *path) {
     v9_close_fd(fd);
     return (uint8_t)pct;
 }
-int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
+static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t errlen) {
     if (!path || fec_pct == 0 || fec_pct > 50) { if (err && errlen) snprintf(err, errlen, "fec_pct must be 1..50"); return -1; }
     fec_gf_init();
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
@@ -13864,7 +13863,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
 int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen) {
     return fec_process(path, 0, bad_shards, err, errlen);
 }
-int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen) {
+static int fec_repair_held(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen) {
     return fec_process(path, fix ? 1 : 2, repaired_shards, err, errlen);
 }
 
@@ -21803,6 +21802,9 @@ static inline void pair_job(uint64_t k, void *p) {
 /* set: w5_write puts the file here instead of on disk (this thread only) */
 typedef struct { uint8_t *p; uint64_t n, cap; } W5Sink;
 static __thread W5Sink *w5_sink;
+static __thread int w5_scratch;                                      /* in a change of a database file: images are copied into it and flushed there, their own files need no flush */
+static __thread const char *w5_name_from, *w5_name_to;               /* fold() gives this column another name */
+static __thread int w5_emptied;                                      /* 1: asks w5_apply to say with 2 that no row is left of a scratch file, instead of refusing */
 static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
     if (w5_sink) {
         W5Sink *k = w5_sink;
@@ -22059,7 +22061,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     bad |= put_all(fd, 0, hd.p, hd.n);
     int saved = 0;
     if (!w5_sink) {
-        if (!bad && v9_fsync(fd)) bad = 1;
+        if (!bad && !w5_scratch && v9_fsync(fd)) bad = 1;
         saved = errno;
         if (v9_close_fd(fd)) bad = 1;
         if (!bad && v9_rename_replace(tmp, path)) { saved = errno; bad = 1; }
@@ -25315,6 +25317,8 @@ int64_t w5_parse_datetime(const uint8_t *s, uint64_t n, int unit, int *ok) {
     if (i != n) return 0;
     if (neg) f[0] = -f[0];
     if (f[1] < 1 || f[1] > 12 || f[2] < 1 || f[2] > 31 || f[3] > 23 || f[4] > 59 || f[5] > 60) return 0;
+    static const uint8_t most[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (f[2] > most[f[1] - 1] || (f[1] == 2 && f[2] == 29 && (f[0] % 4 || (!(f[0] % 100) && f[0] % 400)))) return 0;      /* a day the month does not have */
     int64_t days = days_from_civil(f[0], (unsigned)f[1], (unsigned)f[2]);
     __int128 ns = ((__int128)days * 86400 + f[3] * 3600 + f[4] * 60 + f[5]) * 1000000000;
     if (parts == 7) { int64_t frac = f[6]; for (int k = fd; k < 9; k++) frac *= 10; for (int k = 9; k < fd; k++) frac /= 10; ns += frac; }
@@ -26215,7 +26219,7 @@ void w5_write_defaults(W5Write *w) {
 
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen);
 /* with a budget: passes of more effort while there is time for one more, each into a file of its own; the smallest becomes path */
-int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (!(w->budget > 0)) return write_once(path, in, n, w, 0, err, errlen);
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     double t0 = mono_now(), end = t0 + w->budget, first = 0;
@@ -26243,6 +26247,8 @@ int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, cha
     return rc;
 }
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen) {
+    char own[4096]; const char *at = path;
+    if (w->fec_pct > 0) { uint8_t q[8]; if (v9_random_bytes(q, 8)) return -1; snprintf(own, sizeof own, "%s.fec-%02x%02x%02x%02x%02x%02x%02x%02x", path, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]); at = own; }
     if (err && errlen) err[0] = 0;
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     if (!(w->read_speed > 0) || w->partition_rows < 1 || w->chunk_bytes > 1u << 23) { snprintf(err, errlen, "read_speed and partition_rows must be positive, chunk_bytes at most 8 MiB"); return -1; }
@@ -26355,8 +26361,8 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     uint64_t ml[2];
     if (tree) { mk[nm] = 5; mp[nm] = tree; ml[nm++] = tl; }
     if (recs) { mk[nm] = 6; mp[nm] = recs; ml[nm++] = xl; }
-    if (w5_assemble(e, w5b_rows(b), w5b_content(b), order ? cl : NULL, mk, mp, ml, nm, path, err, errlen)) goto out;
-    if (w->fec_pct > 0 && w5_fec_add(path, w->fec_pct, err, errlen)) goto out;
+    if (w5_assemble(e, w5b_rows(b), w5b_content(b), order ? cl : NULL, mk, mp, ml, nm, at, err, errlen)) goto out;
+    if (w->fec_pct > 0 && (fec_add_held(at, w->fec_pct, err, errlen) || v9_rename_replace(at, path))) { v9_unlink(at); goto out; }
     rc = 0;
 out:
     if (e) w5_enc_free(e);
@@ -26392,6 +26398,7 @@ struct W5R {
     Levels *lv;
     uint32_t next;
     const uint8_t *xtn; uint64_t xlen;
+    uint8_t *bytes;                /* its image, when it is not read from a file */
     uint8_t *jpeg;                 /* columns whose JPEG files may be in the smaller form (extension vcol.jpeg), or NULL */
 };
 
@@ -26594,7 +26601,7 @@ void w5r_close(W5R *r) {
     if (!r) return;
     v5_close(r->f);
     for (uint32_t i = 0; i < r->ncol; i++) { free(r->lv[i].lb); free(r->lv[i].le); free(r->lv[i].ok); }
-    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); free(r->jpeg);
+    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); free(r->jpeg); free(r->bytes);
     free(r);
 }
 V5File *w5r_core(W5R *r) { return r->f; }
@@ -29027,6 +29034,48 @@ static inline uint64_t box_g64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8);
 static inline uint32_t box_g32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint16_t box_g16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
+/* ---- a table inside a database file (SPEC 20; the code is in db/db.c). Every function that takes a path also takes the address of such a table: the file, the database and
+ * the table with VT_SEP between them. These functions do for it what the ones below do for a file */
+#define VT_SEP '\x1f'
+struct Change_;
+static inline int vt_is(const char *path) { return strchr(path, VT_SEP) != NULL; }
+static char *vt_file(const char *path);                               /* its file; free() */
+static int vr_is(const char *path);                                   /* 1: a database file (trailer version 5) */
+static int vt_there(const char *path);                                /* 1: the table has rows, 0: none, -1: no such table or file (errno) */
+static int vt_inside(const char *path);                               /* 1: this thread is changing that file: it sees its own state and takes no lock */
+static int vt_trailer(const char *path, W5Trailer *t, char *err, size_t errlen);
+static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen);
+static void vt_unlock(W5Lock *l);
+static int vt_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t ngroups, uint64_t rows, uint64_t *gen, char *err, size_t errlen);
+static int vt_replace(const char *path, const char *tmp, char *err, size_t errlen);        /* the table is now what the file tmp holds; tmp is removed */
+static int vt_adopt(const char *path, const char *tmp, char *err, size_t errlen);          /* the same as a whole change: lock, rules, commit */
+static int vt_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
+static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);   /* the first rows of an empty table; 1: it has rows */
+static int vt_first_ops(const char *path, const struct W5Op_ *ops, uint32_t nops, const W5Write *w, char *err, size_t errlen);
+static int vt_clear(const char *path, W5Many *s, const W5Write *w, char *err, size_t errlen);     /* takes all rows out */
+static int vt_publish(const char *path, char *err, size_t errlen);    /* the commit, unless a transaction is open: then that makes it */
+static void vt_undo(const char *path);
+static void vt_hold(const char *path, int more);                       /* 1: vt_publish waits, -1: not any more */
+static int vt_settle(const char *path, W5Many **s, char *err, size_t errlen);              /* nothing of the table is in the WAL any more */
+static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen);                /* the storage of the table, where the options say nothing */
+static int vt_strict(const char *path);                               /* 1: it has keys or foreign keys, which only hold when looked at under the lock */
+static int vt_before(const char *path, W5Many *s, const struct Change_ *c, char *err, size_t errlen);
+static int vt_after(const char *path, const struct Change_ *c, uint64_t rows_before, char *err, size_t errlen);
+static char *vt_sole(const char *path, char *err, size_t errlen);     /* the address of the only table of a file */
+static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err, size_t errlen);
+static int vt_readers(const char *path);                              /* a shared lock that says: somebody reads. A handle to close, or -1 */
+static int vr_verify(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen);
+static int vr_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen);
+static int path_stat(const char *path, V9Stat *st) {                  /* of a table: of its file, and "not there" while it has no rows */
+    if (!vt_is(path)) return v9_stat(path, st);
+    int t = vt_there(path);
+    if (t <= 0) { if (!t) errno = ENOENT; return -1; }
+    char *f = vt_file(path);
+    int rc = v9_stat(f, st);
+    free(f);
+    return rc;
+}
+
 typedef struct { const uint8_t *p; uint64_t n; int fd; } box_Map;
 static inline int map_file(const char *path, box_Map *m, char *err, size_t errlen) {
     m->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
@@ -29053,6 +29102,7 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
     uint16_t ver = box_g16(t + 4), res = box_g16(t + 6);
     uint64_t sz = box_g64(t + 8), gen = box_g64(t + 16), prev = box_g64(t + 24), eoff = box_g64(t + 32), rows = box_g64(t + 48);
     uint32_t n = box_g32(t + 40), ng = box_g32(t + 44), ecrc = box_g32(t + 56);
+    if (ver == 5) return box_fail(err, errlen, "this is a database file: name one of its tables");
     if ((ver != VERSION && ver != VERSION_CHANGES) || res) return box_fail(err, errlen, "unsupported trailer version");
     if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || prev > eoff || prev < 1)
         return box_fail(err, errlen, "bad trailer fields");
@@ -29093,6 +29143,7 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
 void w5box_trailer_free(W5Trailer *t) { free(t->seg); t->seg = NULL; }
 
 int w5box_is(const char *path) {
+    if (vt_is(path)) { int t = vt_there(path); if (!t) errno = ENOENT; return t > 0 ? 1 : -1; }
     int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return -1;
     V9Stat st;
@@ -29106,6 +29157,7 @@ int w5box_is(const char *path) {
     return r;
 }
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
+    if (vt_is(path)) return vt_trailer(path, t, err, errlen);
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
     uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
@@ -29117,25 +29169,54 @@ int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
     return rc;
 }
 
+static int same_file(int fd, const char *path) { V9Stat a, b; return !v9_fstat(fd, &a) && !v9_stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev; }
+#define LOCK_MS 10000
+static __thread int lock_given = -1;                                 /* the writers' lock of the file, when this thread has it already (vdb_begin) */
+static __thread W5Lock *box_held;                                    /* the lock this thread holds on a file: a fold that replaces the file moves it over */
+static int lock_file(const char *path, W5Lock *l, char *err, size_t errlen);
 int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
+    l->fd = l->mutex = -1;
+    if (vt_is(path)) return vt_lock(path, l, err, errlen);
+    if (vr_is(path)) return box_fail(err, errlen, "%s: this is a database file: change its tables, not the file", path);
+    return lock_file(path, l, err, errlen);
+}
+static int lock_file(const char *path, W5Lock *l, char *err, size_t errlen) {
     char *lp = (char *)box_xmalloc(strlen(path) + 6);
     sprintf(lp, "%s.lock", path);
-    l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
-    free(lp);
-    if (l->mutex < 0) return box_fail(err, errlen, "%s.lock: %s", path, strerror(errno));
-    if (v9_flock_ex(l->mutex, 1)) { v9_close_fd(l->mutex); return box_fail(err, errlen, "another writer is changing this file"); }
-#ifdef _WIN32
-    /* On Windows, LockFileEx is mandatory and blocks other handles in the same process (append pwrite / rename).
-     * The exclusive lock on <path>.lock already serializes writers. */
     l->fd = -1;
-#else
-    l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-    if (l->fd < 0) { v9_close_fd(l->mutex); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
-    v9_flock_ex(l->fd, 0);
+    l->mutex = lock_given; lock_given = -1;
+    while (l->mutex < 0) {
+        l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
+        if (l->mutex < 0) { free(lp); return box_fail(err, errlen, "%s.lock: %s", path, strerror(errno)); }
+        if (v9_flock_ex(l->mutex, 1)) { v9_close_fd(l->mutex); free(lp); return box_fail(err, errlen, "another writer is changing this file"); }
+        if (same_file(l->mutex, lp)) break;
+        v9_close_fd(l->mutex); l->mutex = -1;
+    }
+    free(lp);
+#ifndef _WIN32
+    int waited = 0;
+    for (;;) {
+        l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (l->fd < 0) { int e = errno; w5box_unlock(l); return box_fail(err, errlen, "%s: %s", path, strerror(e)); }
+        while (v9_flock_ex(l->fd, 1)) {
+            if (errno != EWOULDBLOCK && errno != EINTR) { int e = errno; w5box_unlock(l); return box_fail(err, errlen, "%s: %s", path, strerror(e)); }
+            if (waited >= LOCK_MS) { w5box_unlock(l); return box_fail(err, errlen, "a reader has kept this file locked for %d seconds", LOCK_MS / 1000); }
+            v9_sleep_ms(2); waited += 2;
+        }
+        if (same_file(l->fd, path)) break;
+        v9_close_fd(l->fd); l->fd = -1;
+    }
 #endif
+    box_held = l;
     return 0;
 }
-void w5box_unlock(W5Lock *l) { if (l->fd >= 0) v9_close_fd(l->fd); v9_close_fd(l->mutex); }
+void w5box_unlock(W5Lock *l) {
+    vt_unlock(l);
+    if (box_held == l) box_held = NULL;
+    if (l->fd >= 0) { v9_funlock(l->fd); v9_close_fd(l->fd); }
+    if (l->mutex >= 0) { v9_funlock(l->mutex); v9_close_fd(l->mutex); }
+    l->fd = l->mutex = -1;
+}
 
 int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
     memset(s, 0, sizeof *s);
@@ -29170,6 +29251,7 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
     return w5box_append_fl(path, files, row_start, nrows, groups, NULL, n, new_ngroups, rows, expect, gen, err, errlen);
 }
 int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
+    if (vt_is(path)) return vt_append(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, gen, err, errlen);
     W5State st;
     if (w5box_state(path, &st, err, errlen)) return -1;
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
@@ -29294,6 +29376,7 @@ static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uin
     return rc;
 }
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
+    if (vr_is(path)) return vr_verify(path, gens, segs, rows, err, errlen);
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
     uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
@@ -29324,7 +29407,7 @@ static inline int box_stale(const uint8_t *buf, uint64_t size, uint64_t end, uin
     w5box_trailer_free(&tr);
     return 1;
 }
-int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *truncate_to, char *err, size_t errlen) {
+static int repair_held(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *truncate_to, char *err, size_t errlen) {
     *truncate_to = 0;
     char e[300];
     int box = w5box_is(path);
@@ -29338,7 +29421,7 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
         char fe[256] = "";
         if (!w5_fec_verify(path, &bad_sh, fe, sizeof fe) && bad_sh > 0) {
             uint32_t can = 0;
-            int sure = !w5_fec_repair(path, 0, &can, fe, sizeof fe);
+            int sure = !fec_repair_held(path, 0, &can, fe, sizeof fe);
             if (!fix && sure) { snprintf(status, slen, "repairable (fec)"); return 0; }
             if (fix && sure && backup) {
                 box_Map s;
@@ -29350,7 +29433,7 @@ int w5box_repair(const char *path, int fix, const char *backup, char *status, si
                 if (bbad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
             }
             uint32_t fixed_sh = 0;
-            if (fix && sure && !w5_fec_repair(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
+            if (fix && sure && !fec_repair_held(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
                 int bx2 = w5box_is(path);
                 if (bx2 >= 0 && !(bx2 ? w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : plain_ok(path, 0, e, sizeof e))) {
                     snprintf(status, slen, "repaired (fec)");
@@ -29473,6 +29556,7 @@ struct W5Many {
     uint64_t prows;                             /* rows in the data segments (rows: what a reader sees) */
     struct W5Over *ov; uint32_t *ov_col;        /* changes and versions laid over them, NULL: none; logical column -> column there */
     uint64_t ino, gen;                          /* which file, and which state of it */
+    int rfd;                                    /* a table of a database file: the lock that says it is being read, -1: none, -2: opened by a writer */
     struct W5Many **twin; uint32_t ntwin;       /* more handles on that state, one per thread; kept from call to call while a scan is open */
     int scans;
 };
@@ -30028,7 +30112,7 @@ static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entr
             noted = 0; o->nlog++;
             continue;
         }
-        W5R *x = w5r_open(s->path, g->off, g->len, s->profile, err, errlen);
+        W5R *x = vt_seg_open(s->path, g, s->profile, err, errlen);
         if (!x) { free(seen); return -1; }
         uint32_t xi = o->nx++;
         o->xr[xi] = x; o->xoff[xi] = g->off; o->xlen[xi] = g->len; o->xhist[xi] = g->flags == 2;
@@ -30380,7 +30464,7 @@ static int mem_image(const W5In *c, uint32_t n, int level, uint8_t **out, uint64
     w.level = level; w.vocabulary = 0;
     W5Sink k = {0}, *was = w5_sink;
     w5_sink = &k;
-    int rc = w5_write("image", c, n, &w, err, errlen);
+    int rc = write_in("image", c, n, &w, err, errlen);
     w5_sink = was;
     if (rc) { free(k.p); return -1; }
     *out = k.p; *len = k.n;
@@ -30514,14 +30598,15 @@ static inline void w5set_build_colmap(W5Many *s) {
 static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen);
 static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock, char *err, size_t errlen) { return w5set_open_when(path, profile, take_lock, 0, -1, err, errlen); }
 /* version: as before that change (0: now); entry: as before that entry of the log (-1: all of it) */
-static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
+static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
     int box = w5box_is(path);
     if (box < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
     W5Many *s = (W5Many *)box_xcalloc(sizeof *s);
     s->path = v9_strdup(path);
     s->profile = profile;
     V9Stat sb;
-    s->ino = v9_stat(path, &sb) ? 0 : (uint64_t)sb.st_ino;
+    s->rfd = -1;
+    s->ino = path_stat(path, &sb) ? 0 : (uint64_t)sb.st_ino;
     if (!box) {
         if (version) { box_fail(err, errlen, "no version %llu in this file", (unsigned long long)version); free(s->path); free(s); return NULL; }
         s->ngroups = 1;
@@ -30565,7 +30650,7 @@ static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uin
         s->gfirst[g] = (uint64_t *)box_xcalloc((cnt + 1) * 8);
         uint64_t pos = 0;
         for (uint32_t k = 0; k < cnt; k++) {
-            s->gf[g][k] = w5r_open(path, gs[k].off, gs[k].len, profile, err, errlen);
+            s->gf[g][k] = vt_seg_open(path, &gs[k], profile, err, errlen);
             if (!s->gf[g][k]) { free(gs); goto bad; }
             s->gn[g] = k + 1;
             s->gfirst[g][k] = pos;
@@ -30594,6 +30679,40 @@ bad:
     w5set_close(s);
     return NULL;
 }
+static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
+    int table = vt_is(path);
+    if (!table && vr_is(path)) {                                     /* a database file by its name alone: its only table */
+        char *a = vt_sole(path, err, errlen);
+        W5Many *s = a ? w5set_open_when(a, profile, take_lock, version, entry, err, errlen) : NULL;
+        free(a);
+        return s;
+    }
+    if (!take_lock || (table && vt_inside(path))) {                  /* the lock is held already: no other thread may open the file, it would wait for ever */
+        W5Many *s = open_body(path, profile, 0, version, entry, err, errlen);
+        if (s) s->rfd = -2;
+        return s;
+    }
+    int rfd = table ? vt_readers(path) : -1;             /* before the state is looked at: from here on nothing it names is overwritten */
+    W5Many *s = NULL;
+    int done = 0;
+#ifndef _WIN32
+    char *file = table ? vt_file(path) : v9_strdup(path);
+    for (int k = 0; k < 1000 && !done; k++) {
+        int lk = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        if (lk < 0) break;
+        int rc; while ((rc = v9_flock_sh(lk)) && errno == EINTR) {}
+        s = open_body(path, profile, 0, version, entry, err, errlen);
+        done = rc || same_file(lk, file);
+        if (!rc) v9_funlock(lk);
+        v9_close_fd(lk);
+        if (!done) { w5set_close(s); s = NULL; }
+    }
+    free(file);
+#endif
+    if (!done) s = open_body(path, profile, 0, version, entry, err, errlen);
+    if (s) s->rfd = rfd; else if (rfd >= 0) v9_close_fd(rfd);
+    return s;
+}
 W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
     return w5set_open_ex(path, profile, 1, err, errlen);
 }
@@ -30613,6 +30732,7 @@ void w5set_close(W5Many *s) {
     }
     free(s->gf); free(s->gfirst); free(s->gn);
     ov_free(s->ov); free(s->ov_col);
+    if (s->rfd > 0) v9_close_fd(s->rfd);
     free(s->col_group); free(s->col_local);
     w5map_free(&s->names); free(s->name_col);
     free(s->path); free(s);
@@ -30752,7 +30872,7 @@ static void par_col_job(uint64_t idx, void *p) {
     if (!ls) {                                                       /* the file may have been changed or replaced since s was opened: only the same state will do */
         V9Stat sb;
         ls = w5set_open_at(s->path, s->profile, s->ov ? s->ov->version : 0, e, sizeof e);
-        if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || v9_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
+        if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || path_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
         if (!ls) return;                                             /* s reads this column itself */
     }
     int r = ranges_col(ls, j->cols[idx], j->g, j->ng, &j->outs[idx], e, sizeof e);
@@ -30775,6 +30895,7 @@ int w5set_read_ranges(W5Many *s, const uint32_t *cols, uint32_t nc, const W5Rang
     if (nc == 0) return 0;
     if (threads <= 0) { long n = v9_ncpus(); threads = n < 1 ? 1 : (n > 8 ? 8 : (int)n); }
     if (threads > TWINS) threads = TWINS;
+    if (s->rfd == -2) threads = 1;
     uint8_t *done = (uint8_t *)box_xcalloc(nc);
     int rc = 0;
     if (nc * 2 > (uint32_t)threads && threads > 1 && count >= 8192 && s->path) {      /* many columns: a thread for each */
@@ -31416,7 +31537,7 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
 
 typedef struct { const uint64_t *pos; uint64_t n; const W5In *set; uint32_t nset; } SetPart;      /* new values of these columns in these rows */
-typedef struct {
+typedef struct Change_ {
     const char *what;
     const SetPart *set; uint32_t nset;                                                 /* new values of cells, each cell once */
     const uint64_t *del; uint64_t ndel;                                                /* rows that go */
@@ -31431,7 +31552,8 @@ static inline char *tmp_name(const char *path, const char *kind) {
     uint8_t r[8];
     if (v9_random_bytes(r, 8)) return NULL;
     char *t = (char *)edit_xmalloc(strlen(path) + 48);
-    sprintf(t, "%s.%s-%02x%02x%02x%02x%02x%02x%02x%02x", path, kind, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    size_t pl = strcspn(path, "\x1f");                                /* of a table: beside its file */
+    sprintf(t, "%.*s.%s-%02x%02x%02x%02x%02x%02x%02x%02x", (int)pl, path, kind, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
     return t;
 }
 static inline void files_free(Files *f) { for (uint32_t k = 0; k < f->n; k++) { v9_unlink(f->p[k]); free(f->p[k]); } free(f->p); free(f->flags); free(f->groups); free(f->first); free(f->rows); memset(f, 0, sizeof *f); }
@@ -31467,7 +31589,7 @@ static int put_image(Files *f, const char *path, uint32_t flags, const W5In *col
     W5In *c = (W5In *)edit_xmalloc(n * sizeof *c);
     memcpy(c, cols, n * sizeof *c);
     for (uint32_t k = 0; k < n; k++) if (c[k].kind == W5I_DOCS && c[k].mode) { c[k].mode = 0; c[k].key = NULL; c[k].key_len = 0; c[k].types = NULL; c[k].types_len = 0; }
-    int rc = w5_write(t, c, n, &ww, err, errlen);
+    int rc = write_in(t, c, n, &ww, err, errlen);
     free(c);
     return rc;
 }
@@ -31844,6 +31966,37 @@ static int lock_wait(const char *path, W5Lock *l, char *err, size_t errlen) {
     }
     return edit_fail(err, errlen, "%s", e);
 }
+/* only the writers' lock: the table may not exist yet */
+static int lock_name(const char *path, W5Lock *l, char *err, size_t errlen) {
+    char *lp = (char *)edit_xmalloc(strlen(path) + 6);
+    sprintf(lp, "%s.lock", path);
+    l->fd = l->mutex = -1;
+    for (int k = 0; k < 5000; k++) {
+        l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
+        if (l->mutex < 0) { free(lp); return edit_fail(err, errlen, "%s.lock: %s", path, strerror(errno)); }
+        if (!v9_flock_ex(l->mutex, 1)) { if (same_file(l->mutex, lp)) { free(lp); return 0; } }
+        v9_close_fd(l->mutex); l->mutex = -1; v9_sleep_ms(2);
+    }
+    free(lp);
+    return edit_fail(err, errlen, "another writer is changing this file");
+}
+int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    V9Stat st;
+    if (vt_is(path)) return vt_write(path, in, n, w, err, errlen);
+    if (vr_is(path)) return edit_fail(err, errlen, "%s: this is a database file: name a table, or remove the file first", path);
+    if (v9_stat(path, &st)) return write_in(path, in, n, w, err, errlen);
+    char *tmp = tmp_name(path, "whole");
+    W5Lock l;
+    if (!tmp) return edit_fail(err, errlen, "no random bytes");
+    int rc = write_in(tmp, in, n, w, err, errlen);
+    if (!rc && !(rc = lock_name(path, &l, err, errlen))) { if (v9_rename_replace(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno)); w5box_unlock(&l); }
+    if (rc) v9_unlink(tmp);
+    free(tmp);
+    return rc;
+}
+int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); if (lock_wait(path, &l, err, errlen)) return -1; int rc = fec_add_held(path, p, err, errlen); w5box_unlock(&l); return rc; }
+int w5_fec_repair(const char *path, int fix, uint32_t *n, char *err, size_t errlen) { if (fix != 1) return fec_repair_held(path, fix, n, err, errlen); W5Lock l; if (lock_wait(path, &l, err, errlen)) return -1; int rc = fec_repair_held(path, fix, n, err, errlen); w5box_unlock(&l); return rc; }
+int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_wait(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
 /* makes a change to the table *sp shows; the caller holds the lock. *sp is closed */
 /* late: the caller has no lock yet; it is taken here once everything is encoded. A file that moved meanwhile is fine for rows at the end as long as its columns are
    the same; otherwise 2 is returned, nothing is done and the caller starts again with the lock */
@@ -31859,7 +32012,7 @@ static int same_columns(const W5Many *a, const W5Many *b) {
 }
 static int commit(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     W5Many *s = *sp;
-    int rc = -1, partly = 0, held = 0;
+    int rc = -1, partly = 0, held = 0, waits = 0;
     Files f = {0};
     InList l = {0};
     W5Keep keep = {0};
@@ -31867,7 +32020,10 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
     Names lost = {0}, names = {0};
     WJBuf meta = {0};
     W5Scope hold; const W5Scope *sc = NULL;
-    uint64_t ver = 0;
+    uint64_t ver = 0, was = s->rows;
+    int table = vt_is(path);
+    W5Write own = *w;
+    if (table) { if (vt_opts(path, &own, err, errlen) || vt_before(path, s, c, err, errlen)) goto out; w = &own; }
     uint8_t pct = w->fec_pct ? w->fec_pct : w5_fec_pct(path);
     W5Write fw = *w;
     fw.fec_pct = pct;                                                /* an append cuts the error correction off: the fold is told what there was */
@@ -31875,7 +32031,8 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
         if (fold(path, sp, &fw, 0, 0, err, errlen)) goto out;
         if (!(s = *sp = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
     }
-    if (w5box_state(path, &st, err, errlen)) goto out;
+    if (late) { int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) v9_flock_sh(lk); int bad = w5box_state(path, &st, err, errlen); if (lk >= 0) { v9_funlock(lk); v9_close_fd(lk); } if (bad) goto out; }
+    else if (w5box_state(path, &st, err, errlen)) goto out;
     if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }
     for (uint32_t z = 0; z < c->nset; z++) if (own_name(c->set[z].set, c->set[z].nset, err, errlen)) goto out;
     for (uint32_t z = 0; z < c->nset; z++) {
@@ -31961,7 +32118,7 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
                 for (uint32_t q = 0; q < ww.nhash_dir; q++) if (ww.hash_dir[q] && is_named(l.c, l.n, (const uint8_t *)ww.hash_dir[q], (uint32_t)strlen(ww.hash_dir[q])) >= 0) hd[m++] = ww.hash_dir[q];
                 ww.hash_dir = hd; ww.nhash_dir = m;
             }
-            int bad = w5_write(t, l.c, l.n, &ww, err, errlen);
+            int bad = write_in(t, l.c, l.n, &ww, err, errlen);
             free(hd);
             if (bad) goto out;
             W5R *nw = w5r_open(t, 0, 0, 2, err, errlen);
@@ -31995,7 +32152,7 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
         if (!t) { edit_fail(err, errlen, "no random bytes"); goto out; }
         W5Write ww = *w;
         ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
-        if (w5_write(t, l.c, l.n, &ww, err, errlen)) goto out;
+        if (write_in(t, l.c, l.n, &ww, err, errlen)) goto out;
         in_free(&l); ng++;
     }
     if (!f.n) { rc = 0; goto out; }
@@ -32016,6 +32173,7 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
         if (!w->fec_pct) fw.fec_pct = pct = w5_fec_pct(path);
     }
     w5set_close(s); *sp = s = NULL;
+    if (table) { vt_hold(path, 1); waits = 1; }                      /* a fold below is part of this change: nothing of it counts before the rules are tested */
     if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, err, errlen)) goto undo;
     files_free(&f);
     {
@@ -32024,27 +32182,48 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
         if (w5box_trailer(path, &t, err, errlen)) goto undo;
         for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].flags == 1) { waiting++; bytes += t.seg[k].len; }
         uint64_t end = t.end;
+        if (table) { end = 0; for (uint32_t k = 0; k < t.nseg; k++) end += t.seg[k].len; }       /* its share of the file */
         w5box_trailer_free(&t);
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
         if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5)) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
-        } else if (pct && w5_fec_add(path, pct, err, errlen)) goto undo;
+        } else if (pct && fec_add_held(path, pct, err, errlen)) goto undo;
     }
+    if (table && vt_after(path, c, was, err, errlen)) goto undo;
+    if (waits) { vt_hold(path, -1); waits = 0; }
+    if (table && vt_publish(path, err, errlen)) goto undo;
     if (ver && w->version_made) *w->version_made = ver;
     rc = 0;
     goto out;
 undo:                                                                /* the file as it was: a change is made whole or not at all */
     {
         w5set_close(*sp); *sp = NULL;
+        if (waits) vt_hold(path, -1);
+        if (table) { vt_undo(path); goto out; }
         char e[8];
         int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
         if (fd >= 0) { if (st.size) { if (v9_ftruncate(fd, st.size)) edit_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_fsync(fd); } v9_close_fd(fd); }
-        if (pct) w5_fec_add(path, pct, e, sizeof e);
+        if (pct) fec_add_held(path, pct, e, sizeof e);
     }
 out:
     if (held) w5box_unlock(late);
     in_free(&l); files_free(&f); w5b_keep_free(&keep); free(st.seg); free(meta.p); free(lost.b.p); free(names.b.p);
     return rc;
+}
+
+/* puts tmp in the place of path. The lock on the data goes over to the new file before it can be seen: a second change in the same call must not find readers in it */
+static int rename_held(const char *tmp, const char *path) {
+#ifndef _WIN32
+    if (box_held && box_held->fd >= 0 && same_file(box_held->fd, path)) {
+        int fd = v9_open(tmp, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (fd < 0) return -1;
+        if (v9_flock_ex(fd, 1) || v9_rename_replace(tmp, path)) { int e = errno; v9_close_fd(fd); errno = e; return -1; }
+        v9_funlock(box_held->fd); v9_close_fd(box_held->fd);
+        box_held->fd = fd;
+        return 0;
+    }
+#endif
+    return v9_rename_replace(tmp, path);
 }
 
 /* ---- the fold */
@@ -32550,7 +32729,10 @@ static int keep_history(Files *f, const char *tmp, const char *path, const W5Ove
             if (e->xr == last) continue;                             /* the other changes of an image that is copied already */
             last = e->xr;
             char *t = files_new(f, tmp, "history", 2, 0, 0, w5r_rows(o->xr[last]));      /* byte for byte */
-            if (!t || (!mapped && map_file(path, &map, err, errlen))) goto out;
+            char *whole = vt_file(path);
+            int none = !t || (!mapped && map_file(whole, &map, err, errlen));
+            free(whole);
+            if (none) goto out;
             mapped = 1;
             int fd = v9_open(t, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
             int bad = fd < 0 || wall(fd, map.p + o->xoff[last], o->xlen[last], 0);
@@ -32571,6 +32753,8 @@ out:
 /* writes the table *sp shows again as one segment, with the history that is still wanted after it. forget: versions below it are dropped (0: none).
    deep: 0, or write all history again, packed, with at most this many differences in a row. The caller holds the lock; *sp is closed */
 static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen) {
+    W5Write own = *given;
+    if (vt_is(path)) { if (vt_opts(path, &own, err, errlen) || vt_settle(path, sp, err, errlen)) return -1; given = &own; }
     W5Many *s = *sp;
     const W5Over *o = s->ov;
     W5Keep keep = {0};
@@ -32588,7 +32772,9 @@ static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t fo
     for (uint32_t i = 0; o && i < o->nlog; i++) if (o->log[i].ver && o->log[i].ver >= forget) { first = i; break; }
     if (o) scopes = scopes_text(s, &sc);
     tail = scopes || (o && first < o->nlog);
+    if (w5_name_from && tail) { edit_fail(err, errlen, "a table with versions or scopes keeps the names of its columns: drop them first"); goto out; }
     if (all_specs(s, &cols, &n, &keep, err, errlen) || edit_gather(s, &k, err, errlen)) goto out;
+    for (uint32_t i = 0; w5_name_from && i < n; i++) if (cols[i].name_len == strlen(w5_name_from) && !memcmp(cols[i].name, w5_name_from, cols[i].name_len)) { cols[i].name = (const uint8_t *)w5_name_to; cols[i].name_len = (uint32_t)strlen(w5_name_to); break; }
     if (o && k.order && w5set_nfiles(s) == 1) {                      /* a sorted table without some rows: the order of the others, numbered again */
         uint64_t m = 0, at = 0, all = s->prows;
         int whole = !o->nghost;
@@ -32603,8 +32789,9 @@ static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t fo
     W5Write w;
     with_kept(&w, given, &k, n, NULL);
     w.fec_pct = tail ? 0 : pct;
-    if (tail) {
-        if (!given->cluster_by && !k.order) w.cluster_by = NULL;     /* history counts rows as they stand: the table is not sorted again */
+    if (tail && !given->cluster_by && !k.order) w.cluster_by = NULL;
+    if (tail || (vt_is(path) && (!w.cluster_by || (k.order && !given->cluster_by)))) {      /* in a database file always: other writers find their rows by these ids */
+        /* history counts rows as they stand: the table is not sorted again */
         uint64_t next, runs = 0;
         if (!(ids = ids_all(s, &next, err, errlen))) goto out;
         uint64_t *b = (uint64_t *)edit_xmalloc(s->rows * 16 + 8);
@@ -32624,7 +32811,7 @@ static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t fo
     }
     if (given->cluster_by && tail) { edit_fail(err, errlen, "a file with versions or scopes cannot be sorted again: drop them first"); goto out; }
     if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
-    if (w5_write(tmp, cols, n, &w, err, errlen)) goto out;
+    if (write_in(tmp, cols, n, &w, err, errlen)) goto out;
     if (tail) {
         if (keep_history(&f, tmp, path, o, first, deep, given, err, errlen)) goto out;
         if (scopes) {
@@ -32637,10 +32824,11 @@ static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t fo
         V9Stat z;
         if (v9_stat(tmp, &z)) { edit_fail(err, errlen, "%s: %s", tmp, strerror(errno)); goto out; }
         if (w5box_append_fl(tmp, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, 1, s->rows, (uint64_t)z.st_size, NULL, err, errlen)) goto out;
-        if (pct && w5_fec_add(tmp, pct, err, errlen)) goto out;
+        if (pct && fec_add_held(tmp, pct, err, errlen)) goto out;
     }
     w5set_close(s); *sp = s = NULL; o = NULL;                        /* no handle on the file while it is replaced (Windows) */
-    if (v9_rename_replace(tmp, path)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }
+    if (vt_is(path)) { if (vt_replace(path, tmp, err, errlen) || vt_publish(path, err, errlen)) goto out; }
+    else if (rename_held(tmp, path)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }
     rc = 0;
 out:
     if (tmp) { if (rc) v9_unlink(tmp); free(tmp); }
@@ -32669,8 +32857,9 @@ static int append_once(const char *path, W5Many **sp, const W5In *in, uint32_t n
 int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
     W5Lock l;
     W5Many *s;
-    if (!w->versioned) {                                             /* writers encode at the same time and only the last step waits for the others */
-        if ((s = w5set_open_ex(path, 2, 0, err, errlen))) {           /* else: read in the middle of another append, or no table at all */
+    if (vt_is(path)) { int first = vt_first(path, in, n, w, err, errlen); if (first <= 0) return first; }
+    if (!w->versioned && !(vt_is(path) && vt_strict(path))) {                                             /* writers encode at the same time and only the last step waits for the others */
+        if ((s = w5set_open_ex(path, 2, 1, err, errlen))) {           /* else: read in the middle of another append, or no table at all */
             int rc = append_once(path, &s, in, n, w, &l, gen, err, errlen);
             w5set_close(s);
             if (!rc) return 0;                                        /* anything else may come from another append under way: again, with the lock */
@@ -32764,7 +32953,7 @@ int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const 
     qsort(d, n, 8, cmp_u64s);
     for (uint64_t q = 0; q < n; q++) if (d[q] < s->rows && (!m || d[q] != d[m - 1])) d[m++] = d[q];      /* rows that are not there are no error, as before */
     int rc = 0;
-    if (m == s->rows) rc = edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    if (m == s->rows) rc = vt_is(path) ? vt_clear(path, s, &w, err, errlen) : edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
     else if (m) { Change c = {.what = "delete", .del = d, .ndel = m}; rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen); }
     free(d);
     w5set_close(s);
@@ -32777,7 +32966,7 @@ int w5_delete(const char *path, uint64_t start, uint64_t count, const W5Write *w
     if (!s) return -1;
     int rc = 0;
     if (start > s->rows || count > s->rows - start) rc = edit_fail(err, errlen, "rows out of range");
-    else if (count && count == s->rows) rc = edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    else if (count && count == s->rows) rc = vt_is(path) ? vt_clear(path, s, w, err, errlen) : edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
     else if (count) {
         uint64_t *p = row_range(start, count);
         Change c = {.what = "delete", .del = p, .ndel = count};
@@ -32816,6 +33005,13 @@ int w5_drop_columns(const char *path, const char *const *names, uint32_t n, cons
 out:
     w5set_close(s);
     w5box_unlock(&l);
+    return rc;
+}
+int w5_rename_column(const char *path, const char *from, const char *to, char *err, size_t errlen) {
+    W5Write w; w5_write_defaults(&w);
+    w5_name_from = from; w5_name_to = to;
+    int rc = w5_compact(path, &w, err, errlen);
+    w5_name_from = w5_name_to = NULL;
     return rc;
 }
 int w5_compact(const char *path, const W5Write *w, char *err, size_t errlen) {
@@ -32933,7 +33129,7 @@ static int put_scopes(const char *path, const char *name, const W5Scope *sc, cha
     if (w5box_state(path, &st, err, errlen) || put_image(&f, path, 1, NULL, 0, &m, &w, err, errlen)) goto out;
     w5set_close(s); s = NULL;
     if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, st.ngroups, st.rows, st.size, NULL, err, errlen)) goto out;
-    rc = pct ? w5_fec_add(path, pct, err, errlen) : 0;
+    rc = vt_is(path) ? vt_publish(path, err, errlen) : pct ? fec_add_held(path, pct, err, errlen) : 0;
 out:
     w5set_close(s); files_free(&f); free(st.seg); free(t.p); free(m.p); wj_free(&d);
     w5box_unlock(&l);
@@ -33431,7 +33627,7 @@ static inline void cell(Cells *c, const uint8_t *p, uint64_t n, int null) {
     c->nulls |= null;
     c->rows++;
 }
-static inline int ieq(const uint8_t *p, uint64_t n, const char *s) { if (n != strlen(s)) return 0; for (uint64_t k = 0; k < n; k++) if ((p[k] | 32) != s[k]) return 0; return 1; }
+static inline int ieq(const uint8_t *p, uint64_t n, const char *s) { if (n != strlen(s)) return 0; for (uint64_t k = 0; k < n; k++) if ((p[k] >= 'A' && p[k] <= 'Z' ? p[k] | 32 : p[k]) != (uint8_t)s[k]) return 0; return 1; }
 static inline int as_int(const uint8_t *p, uint64_t n, int64_t *v) {
     char t[32];
     if (!n || n > 20) return 0;
@@ -33829,9 +34025,9 @@ int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
     for (uint32_t g = 0; g < s->ngroups; g++) out->nsegments += s->gn[g];
     if (s->path) {
         V9Stat st;
-        if (v9_stat(s->path, &st) == 0) {
+        if (path_stat(s->path, &st) == 0) {
             out->file_bytes = (uint64_t)st.st_size;
-            int fd = v9_open(s->path, O_RDONLY | O_BINARY);
+            int fd = vt_is(s->path) ? -1 : v9_open(s->path, O_RDONLY | O_BINARY);
             if (fd >= 0) {
                 uint64_t lend = w5_fec_logical_end_fd(fd, out->file_bytes);
                 v9_close_fd(fd);
@@ -34385,14 +34581,20 @@ int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t nc
         return -1;
     }
     V9Stat st;
-    if (v9_stat(path, &st) != 0) {
+    if (vt_is(path)) { W5Write w; if (opts) w = *opts; else w5_write_defaults(&w); int first = vt_first(path, in, ncols, &w, err, errlen); if (first <= 0) return first; }
+    else if (v9_stat(path, &st) != 0) {
         W5Write w;
         if (opts) w = *opts; else w5_write_defaults(&w);
-        return w5_write(path, in, ncols, &w, err, errlen);
+        W5Lock n;
+        if (lock_name(path, &n, err, errlen)) return -1;
+        int gone = v9_stat(path, &st) != 0, rc = gone ? write_in(path, in, ncols, &w, err, errlen) : 0;
+        w5box_unlock(&n);
+        if (gone) return rc;
     }
     W5Lock l;
-    W5Many *s = begin(path, &l, err, errlen);
-    if (!s) return -1;
+    if (lock_wait(path, &l, err, errlen)) return -1;
+    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
+    if (!s) { w5box_unlock(&l); return -1; }
     if (w5_schema_compatible(s, in, ncols, err, errlen) != 0) { w5set_close(s); w5box_unlock(&l); return -1; }
     int64_t kidx = w5set_find_name(s, (const uint8_t *)key_col, (uint32_t)strlen(key_col));
     if (kidx < 0) {
@@ -34434,6 +34636,7 @@ int w5_apply(const char *path, const W5Op *ops, uint32_t nops, const W5Write *op
     if (!nops) return 0;
     W5Write w;
     if (opts) w = *opts; else w5_write_defaults(&w);
+    if (vt_is(path)) { int first = vt_first_ops(path, ops, nops, &w, err, errlen); if (first <= 0) return first; }
     W5Lock l;
     W5Many *s = begin(path, &l, err, errlen);
     if (!s) return -1;
@@ -34505,6 +34708,8 @@ int w5_apply(const char *path, const W5Op *ops, uint32_t nops, const W5Write *op
     uint64_t *d = (uint64_t *)(void *)del.p, nd = 0;
     if (del.n > 8) qsort(d, del.n / 8, 8, cmp_u64s);
     for (uint64_t q = 0; q < del.n / 8; q++) if (!q || d[q] != d[nd - 1]) d[nd++] = d[q];
+    if (nd == s->rows && !np && vt_is(path)) { rc = vt_clear(path, s, &w, err, errlen); goto out; }
+    if (nd == s->rows && !np && w5_emptied) { w5_emptied = 2; rc = 0; goto out; }
     if (nd == s->rows && !np) { edit_fail(err, errlen, "a file keeps at least one row: delete the file instead"); goto out; }
     /* new values, column by column: of a cell given more than once the last one, and none for rows that go. Columns given by the same operations are one part */
     SetPart *parts = (SetPart *)kalloc(&keep, (nset + 1) * sizeof *parts);
@@ -34803,7 +35008,8 @@ W5StreamWriter *w5sw_open_opt(const char *path, const W5Write *opts, const W5Str
     if (so.mode < W5SW_NEW || so.mode > W5SW_DELETE) { edit_fail(err, errlen, "unknown mode"); return NULL; }
     if (so.mode == W5SW_UPSERT && (!so.key || !*so.key)) { edit_fail(err, errlen, "an upsert needs the name of the key column"); return NULL; }
     V9Stat st;
-    int there = v9_stat(path, &st) == 0;
+    int there = path_stat(path, &st) == 0;
+    if (!vt_is(path) && vr_is(path)) { edit_fail(err, errlen, "%s: this is a database file: name one of its tables", path); return NULL; }
     if (!there && (so.mode == W5SW_UPDATE || so.mode == W5SW_DELETE)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
     if (!there && so.mode == W5SW_APPEND) so.mode = W5SW_NEW;
     W5StreamWriter *sw = (W5StreamWriter *)edit_xcalloc(sizeof *sw);
@@ -34837,7 +35043,7 @@ static int cmp_pair(const void *a, const void *b) {
 static int sw_emit(W5StreamWriter *sw, const W5In *in, uint32_t nc, const uint64_t *ids, char *err, size_t errlen) {
     uint64_t n = in[0].rows, m = 0;
     int rc = 0;
-    if (sw->o.mode == W5SW_NEW) rc = sw->started ? w5_append(sw->tmp, in, nc, &sw->opts, NULL, err, errlen) : w5_write(sw->tmp, in, nc, &sw->opts, err, errlen);
+    if (sw->o.mode == W5SW_NEW) rc = sw->started ? w5_append(sw->tmp, in, nc, &sw->opts, NULL, err, errlen) : write_in(sw->tmp, in, nc, &sw->opts, err, errlen);
     else if (sw->o.mode == W5SW_APPEND) rc = w5_append(sw->path, in, nc, &sw->opts, NULL, err, errlen);
     else {
         uint64_t *pick = (uint64_t *)edit_xmalloc(n * 8 + 8), *rows = (uint64_t *)edit_xmalloc(n * 8 + 8);
@@ -35079,7 +35285,8 @@ int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errl
         rc = w5_delete_rows(sw->path, x, m, &sw->opts, err, errlen);
         sw->written = m;
     }
-    if (!rc && sw->tmp && sw->started && v9_rename_replace(sw->tmp, sw->path)) rc = edit_fail(err, errlen, "%s: %s", sw->path, strerror(errno));
+    if (!rc && sw->tmp && sw->started && vt_is(sw->path)) rc = vt_adopt(sw->path, sw->tmp, err, errlen);
+    else if (!rc && sw->tmp && sw->started && v9_rename_replace(sw->tmp, sw->path)) rc = edit_fail(err, errlen, "%s: %s", sw->path, strerror(errno));
     if (!rc && total_rows) *total_rows = sw->written;
     sw_free(sw);
     return rc;
@@ -35790,3 +35997,5 @@ int w5_arrow_stream(const char *path, int profile, uint64_t version, const W5Sca
 /* ---- the utils (utils/utils.h): part of this file, so that they can use what is static here */
 #define VCOL_UTILS_INSIDE
 #include "utils/utils.c"
+/* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
+#include "db/db.c"

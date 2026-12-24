@@ -2551,9 +2551,6 @@ int vu_lifecycle(const char *dir, const VuRule *rules, uint32_t n, int64_t now, 
     vu_files_free(f, m);
     return rc;
 }
-#undef VU_ERR
-#undef VU_SYS
-#undef VU_U
 #undef VU_NO_PART
 #undef VU_WAYS
 #endif

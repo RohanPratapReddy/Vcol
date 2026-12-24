@@ -1969,6 +1969,7 @@ int w5_delete(const char *path, uint64_t start, uint64_t count, const W5Write *w
 int w5_update_rows(const char *path, const uint64_t *rows, uint64_t nrows, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
 int w5_drop_columns(const char *path, const char *const *names, uint32_t n, const W5Write *w, char *err, size_t errlen);
 /* folds waiting changes in: writes a container (or file) again as one segment, with its history if it has versions; lossy values are kept as they are now */
+int w5_rename_column(const char *path, const char *from, const char *to, char *err, size_t errlen);      /* writes the file again; not with versions or scopes */
 int w5_compact(const char *path, const W5Write *w, char *err, size_t errlen);
 
 /* options for a change without the struct above, for callers in other languages; free() it. The texts must live as long as it is used */
@@ -2069,6 +2070,9 @@ int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *co
 /* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
 int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
 int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
+/* a database file (trailer version 5, SPEC 20): file root, pages, database roots, table heads, rules, segment lists, and every segment as v5c_verify does.
+ * The state in the file itself; commits that are only in path.wal are not looked at. The number of segments, or -1 */
+int64_t v5c_db_verify(const char *path, char *err, size_t errlen);
 
 /* ============================================================================
  * Backend Extensions: Introspection, Stats, Schema Diff, Streaming Scan/Write,
@@ -2172,7 +2176,7 @@ int w5set_find_many(W5Many *s, uint32_t col, const W5In *keys, uint64_t **rows, 
  * The operations count in their order: of a cell updated twice the last value stays, and a row gives way to a later upsert with its key; a deleted row stays deleted.
  * All upserts of a call use one key column. */
 enum { W5OP_APPEND = 1, W5OP_UPDATE = 2, W5OP_DELETE = 3, W5OP_UPSERT = 4 };
-typedef struct {
+typedef struct W5Op_ {
     int op;
     const uint64_t *rows; uint64_t nrows;       /* update, delete */
     const W5In *in; uint32_t ncols;             /* append, update, upsert */
@@ -2302,4 +2306,5 @@ W5R *w5r_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *
 
 /* schemas, batches, atomic files, datasets and the like, on top of the functions above */
 #include "utils/utils.h"
+#include "db/db.h"
 #endif

@@ -31,7 +31,7 @@ CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
 
 all: lib
 
-$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h $(TOP)/src/vcol/utils/utils.c $(TOP)/src/vcol/utils/utils.h
+$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h $(TOP)/src/vcol/utils/utils.c $(TOP)/src/vcol/utils/utils.h $(wildcard $(TOP)/src/vcol/db/*.[ch] $(TOP)/src/vcol/db/*/*.[ch])
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
 
@@ -103,12 +103,15 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils
+	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
 	install -m 644 $(B)/lib/vcol.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/vcol.pc
 	install -m 644 $(TOP)/src/vcol/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
 	install -m 644 $(TOP)/src/vcol/utils/utils.h $(DESTDIR)$(PREFIX)/include/utils/utils.h
+	install -m 644 $(TOP)/src/vcol/db/db.h $(DESTDIR)$(PREFIX)/include/db/db.h
+	install -m 644 $(TOP)/src/vcol/db/sql/sql.h $(DESTDIR)$(PREFIX)/include/db/sql/sql.h
+	install -m 644 $(TOP)/src/vcol/db/nosql/nosql.h $(DESTDIR)$(PREFIX)/include/db/nosql/nosql.h
 
 clean:
 	rm -rf $(B)

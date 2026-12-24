@@ -21,6 +21,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", inc_dir.join("vcol.h").display());
     println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.c").display());
     println!("cargo:rerun-if-changed={}", inc_dir.join("utils").join("utils.h").display());
+    for f in ["db.c", "db.h", "exec.c", "exec.h", "sql/sql.c", "sql/sql.h", "sql/query.c", "nosql/nosql.c", "nosql/mongo.c", "nosql/nosql.h"] {
+        println!("cargo:rerun-if-changed={}", inc_dir.join("db").join(f).display());
+    }
     for var in [
         "CC",
         "VCOL_ZSTD_PREFIX",
