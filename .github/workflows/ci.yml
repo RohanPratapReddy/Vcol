@@ -239,11 +239,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          vcpkg install zlib:x64-windows openssl:x64-windows --x-install-root="$RUNNER_TEMP/vcpkg"
-          ls -la "$RUNNER_TEMP/vcpkg/x64-windows/lib"
-          echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
-          echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/vcpkg/x64-windows/bin" >> "$GITHUB_PATH"
+          vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root="$RUNNER_TEMP/vcpkg"
+          ls -la "$RUNNER_TEMP/vcpkg/x64-windows-static-md/lib"
+          echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows-static-md" >> "$GITHUB_ENV"
+          echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows-static-md" >> "$GITHUB_ENV"
           if [ -d "/c/Program Files/LLVM/bin" ]; then
             echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           fi

@@ -496,9 +496,39 @@ static void part_clearing(void) {
     for (int k = 0; k < 5; k++) CHECK(sh->n[k] > 3, "writer %d had %llu turns", k, (unsigned long long)sh->n[k]);
     printf("    %llu %llu %llu %llu %llu updates\n", (unsigned long long)sh->n[0], (unsigned long long)sh->n[1], (unsigned long long)sh->n[2], (unsigned long long)sh->n[3], (unsigned long long)sh->n[4]); whole(1);
 }
+static void counts(int k) {                                          /* rows and lists while the file is replaced again and again: 50 rows, one more for a moment */
+    char e[300]; Vdb *d = NULL;
+    if (vdb_open(db, &(VdbOpt){.read_only = 1}, &d, e, sizeof e)) { bad(k, "open", e); return; }
+    while (!sh->stop) {
+        double t = now(); int64_t n = vdb_rows(d, "a", e, sizeof e); timed(k, t);
+        if (n < 0) bad(k, "vdb_rows", e); else if (n != 50 && n != 51) { snprintf(e, sizeof e, "%lld rows", (long long)n); bad(k, "vdb_rows", e); }
+        WJBuf o = {0}; if (vdb_tables(d, &o, e, sizeof e)) bad(k, "vdb_tables", e); free(o.p);
+        o = (WJBuf){0}; if (vdb_db_list(d, &o, e, sizeof e)) bad(k, "vdb_db_list", e); free(o.p);
+        sh->n[k]++;
+    }
+    vdb_close(d, e, sizeof e);
+}
+static void replaces(int k) {
+    char e[300]; Vdb *d = open_idle(UINT32_MAX, 0);
+    while (!sh->stop) {
+        if (sql(d, "INSERT INTO a VALUES (-1)", e) || sql(d, "DELETE FROM a WHERE v = -1", e)) bad(k, "change", e);
+        usleep(300);                                                 /* the DELETE waits now */
+        if (vdb_vacuum(d, NULL, e, sizeof e)) bad(k, "vacuum", e);
+        sh->n[k]++;
+    }
+    vdb_close(d, e, sizeof e);
+}
+static void part_counted(void) {
+    for (int wal = 0; wal < 2; wal++) {
+        char e[300]; fresh(wal, 10); Vdb *d = open_db(0); CHECK(!add(d, "a", 49, e), "%s", e); vdb_close(d, e, sizeof e);
+        pid_t p[4] = {child(replaces, 0), child(counts, 1), child(counts, 2), child(counts, 3)}; run(p, 4);
+        CHECK(!sh->why[0], "wal %d: %s", wal, sh->why); CHECK(sh->n[0] > 5 && sh->n[1] > 20, "it hardly ran");
+        printf("    %llu times replaced beside %llu looks\n", (unsigned long long)sh->n[0], (unsigned long long)(sh->n[1] + sh->n[2] + sh->n[3])); whole(50);
+    }
+}
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

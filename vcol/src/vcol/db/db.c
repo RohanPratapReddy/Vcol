@@ -2966,7 +2966,7 @@ int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
     VLOG_LEAVE(d);
     return rc_;
 }
-int vdb_db_list(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+static int vdb_db_list_go(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
     int rfd = vt_readers(d->file);
     VReg *r = vd_look(d, err, errlen);
@@ -2986,6 +2986,14 @@ int vdb_db_list(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
+}
+int vdb_db_list(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+    uint64_t at = o ? o->n : 0;
+    for (int k = 0;; k++) {                                           /* the file was replaced meanwhile, and no transaction is open: again with the new one */
+        if (o) o->n = at;
+        int rc = vdb_db_list_go(d, o, err, errlen);
+        if (rc != VU_E_CONFLICT || d->in || k == 20) return rc;
+    }
 }
 /* databases of another file, all of them in one change */
 static int vd_attach(Vdb *d, const char *path, const char *const *names, const char *const *news, uint32_t n, char *err, size_t errlen) {
@@ -3381,7 +3389,7 @@ int vdb_drop(Vdb *d, const char *table, char *err, size_t errlen) {
     return rc_;
 }
 static void vd_member(const WJDoc *j, int64_t o, const char *key, WJBuf *out) { int64_t v = ov_get(j, o, key); if (v < 0) return; vu_s(out, ","); vu_q(out, key); vu_s(out, ":"); wj_dump(j, (uint64_t)v, 0, out); }
-int vdb_tables(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+static int vdb_tables_go(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     static const char *const outer[] = {"?", "table", "stream"}, *const inner[] = {"?", "structured", "unstructured", "both"};
     VD_BEGIN(d);
     VrDb *b = NULL;
@@ -3422,6 +3430,14 @@ int vdb_tables(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
 }
+int vdb_tables(Vdb *d, WJBuf *o, char *err, size_t errlen) {
+    uint64_t at = o ? o->n : 0;
+    for (int k = 0;; k++) {                                           /* the file was replaced meanwhile, and no transaction is open: again with the new one */
+        if (o) o->n = at;
+        int rc = vdb_tables_go(d, o, err, errlen);
+        if (rc != VU_E_CONFLICT || d->in || k == 20) return rc;
+    }
+}
 int vdb_block(Vdb *d, const char *table, VdbBlock *out, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -3433,7 +3449,7 @@ int vdb_block(Vdb *d, const char *table, VdbBlock *out, char *err, size_t errlen
     vr_free(r);
     return rc;
 }
-int64_t vdb_rows(Vdb *d, const char *table, char *err, size_t errlen) {
+static int64_t vdb_rows_go(Vdb *d, const char *table, char *err, size_t errlen) {
     VD_BEGIN(d);
     VrDb *b = NULL; VrTab *t = NULL;
     int rfd = vt_readers(d->file);
@@ -3446,6 +3462,12 @@ int64_t vdb_rows(Vdb *d, const char *table, char *err, size_t errlen) {
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
     return n;
+}
+int64_t vdb_rows(Vdb *d, const char *table, char *err, size_t errlen) {
+    for (int k = 0;; k++) {                                           /* the file was replaced meanwhile, and no transaction is open: again with the new one */
+        int64_t rc = vdb_rows_go(d, table, err, errlen);
+        if (rc != VU_E_CONFLICT || d->in || k == 20) return rc;
+    }
 }
 
 /* a table as a plain file: its images word for word */
@@ -3552,7 +3574,7 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
     if (rfd >= 0) v9_close_fd(rfd);
     return s;
 }
-int vdb_parts(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
+static int vdb_parts_go(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
     VrDb *b; VrTab *t;
     int rfd = vt_readers(d->file);
@@ -3574,6 +3596,14 @@ int vdb_parts(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
     return rc;
+}
+int vdb_parts(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
+    uint64_t at = o ? o->n : 0;
+    for (int k = 0;; k++) {                                           /* the file was replaced meanwhile, and no transaction is open: again with the new one */
+        if (o) o->n = at;
+        int rc = vdb_parts_go(d, table, o, err, errlen);
+        if (rc != VU_E_CONFLICT || d->in || k == 20) return rc;
+    }
 }
 int64_t vdb_verify(Vdb *d, const char *table, WJBuf *rep, char *err, size_t errlen) {
     VD_BEGIN(d);
