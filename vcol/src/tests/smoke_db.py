@@ -72,8 +72,34 @@ def redis(p, sync):
         d.tables()
 
 
+def threads(p):
+    """one Table in many threads: each call gives the right values or says that the table is in use"""
+    with vcol.Db(p, create=True) as d:
+        d.exec("CREATE TABLE t (v bigint)")
+        d.exec("INSERT INTO t VALUES " + ",".join("(%d)" % k for k in range(20000)))
+    want, wrong, good = list(range(20000)), [], []
+    with vcol.Table(p) as t:
+
+        def read():
+            for _ in range(40):
+                try:
+                    got = t.read_column("v")
+                except RuntimeError as e:
+                    if "another thread" not in str(e):
+                        wrong.append(e)
+                    continue
+                (good if list(got) == want else wrong).append(1)
+
+        ts = [threading.Thread(target=read) for _ in range(6)]
+        [x.start() for x in ts]
+        [x.join() for x in ts]
+        assert list(t.read_column("v")) == want
+    assert good and not wrong, (len(good), wrong[:3])
+
+
 with tempfile.TemporaryDirectory() as t:
     sql(os.path.join(t, "s.vcol"))
+    threads(os.path.join(t, "t.vcol"))
     mongo(os.path.join(t, "m.vcol"))
     for s in ("each", "always", "everysec", "no"):
         redis(os.path.join(t, s + ".vcol"), s)

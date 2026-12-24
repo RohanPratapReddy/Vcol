@@ -355,6 +355,21 @@ static void part_lookups(void) {                                     /* a condit
     }
     vdb_close(d, e, sizeof e);
 }
+static void part_writer(void) {                                      /* the stream writer appends to a table of a database, with and without a WAL */
+    for (int k = 0; k < 2; k++) {
+        char e[300] = ""; fresh(k, 10); Vdb *d = open_db(0); if (!d) { failed++; return; }
+        char *a = vdb_address(db, "main", "a"); VuWriter *w = NULL; VuWriteOpt o = {.mode = VU_APPEND}; int64_t v[100] = {0};
+        CHECK(!vu_writer_open(a, &o, &w, e, sizeof e), "writer: %s", e);
+        for (int q = 0; w && q < 50; q++) {
+            W5In c = {.name = (const uint8_t *)"v", .name_len = 1, .rows = 100, .kind = W5I_NUMBERS, .values = v, .nk = 'i', .nw = 8}; VuBatch b = {.in = &c, .n = 1, .rows = 100};
+            CHECK(!vu_writer_push(w, &b, e, sizeof e), "push: %s", e);
+        }
+        if (w) CHECK(!vu_writer_finish(w, NULL, e, sizeof e), "finish: %s", e);
+        int64_t n = vdb_rows(d, "a", e, sizeof e); CHECK(n == 5001, "%lld rows %s", (long long)n, e);
+        CHECK(!add(d, "a", 1, e) && vdb_rows(d, "a", e, sizeof e) == 5002, "an insert after it: %s", e);
+        free(a); vdb_close(d, e, sizeof e);
+    }
+}
 static void part_moved(void) {                                       /* a database that is moved keeps the commits that are only in its WAL, and its notes */
     for (int k = 0; k < 4; k++) {
         char e[300], to[800]; int stale; WJBuf o = {0};
@@ -382,7 +397,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());
