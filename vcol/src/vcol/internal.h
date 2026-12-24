@@ -31,8 +31,12 @@ static inline uint16_t box_g16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2);
 struct Change_;
 static inline int vt_is(const char *path) { return strchr(path, VT_SEP) != NULL; }
 static char *vt_file(const char *path);                               /* its file; free() */
+static int vr_copy(const char *src, const char *dst, char *err, size_t errlen);      /* one state of a database file, all of it in one new file */
+static int vr_mark(const char *file, uint64_t m[4]);                  /* which state the file is in: inode, WAL, size and time. 0: could not be read */
+static void lib_fork_watch(void);                                     /* once: a child that was forked gets fresh locks */
 static int vr_is(const char *path);                                   /* 1: a database file (trailer version 5) */
 static int vt_there(const char *path);                                /* 1: the table has rows, 0: none, -1: no such table or file (errno) */
+static int vt_declared(const char *path, VuSchema *out, char *err, size_t errlen);      /* the columns of a table without rows, as they were declared; none: n = 0 */
 static int vt_inside(const char *path);                               /* 1: this thread is changing that file: it sees its own state and takes no lock */
 static int vt_trailer(const char *path, W5Trailer *t, char *err, size_t errlen);
 static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen);

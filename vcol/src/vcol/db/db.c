@@ -40,7 +40,7 @@ typedef struct {
     VrTab *t; uint32_t nt; VrPage *pg; uint32_t npg, page; int in, dirty, bumped, head_new;
 } VrDb;
 typedef struct VReg {
-    int fd, walfd; uint64_t ino, end, gen;                           /* end: of the state shown here; what lies behind it is not finished */
+    int fd, walfd, rfd; uint64_t ino, end, gen;                           /* end: of the state shown here; what lies behind it is not finished */
     uint8_t id[16]; uint32_t next_db, flags, head_len; uint8_t *head; uint64_t dead, salt;
     VrDb *db; uint32_t ndb; VrPage *pg; uint32_t npg;
     VrSpan *gone; uint32_t ngone;                                    /* dead segments that may still hold old values */
@@ -51,6 +51,7 @@ typedef struct VReg {
 /* one state to look at instead of the newest: that of the begin of a transaction */
 typedef struct { const char *file; uint64_t ino, end, salt, wal_end; int wal; } VSnap;      /* wal: its WAL is still open as wal - 1, whoever has begun a new one since; 0: not */
 static __thread const VSnap *vt_snap;
+static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
 static __thread uint32_t vt_wait_ms;                                 /* 0: ten seconds */
 static __thread int vt_no_companion;
 static __thread int vr_moved;                                        /* the WAL the file names is not there: somebody may just have begun a new one */
@@ -119,14 +120,35 @@ static int vr_note_put(const char *file, uint64_t size, uint64_t gen) {
     return rc;
 #endif
 }
-/* the end of the last finished state: that of the file, or where an unfinished commit began. 0: not a database file */
+static int vr_ends(const uint8_t t[72], uint64_t end) { return !memcmp(t, "VCLT", 4) && !memcmp(t + 64, "TRLCVCLV", 8) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60) && box_g64(t + 8) == end; }
+/* the end of the last finished state: that of the file, or where an unfinished commit began. 0: not a database file.
+ * A writer does not wait for readers, so the size, the last bytes and the note can be of different moments: then all of it is read again. Only files with a note come that far */
 static uint64_t vr_end(int fd, const char *file) {
+    for (int k = 0; k < 20; k++) {
+        V9Stat st;
+        uint64_t size, gen; uint8_t t[72];
+        if (v9_fstat(fd, &st)) return 0;
+        uint64_t n = (uint64_t)st.st_size;
+        if (n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n)) return n;
+        if (!vr_note_get(file, &size, &gen)) return 0;
+        if (size >= 72 && size < n && v9_pread(fd, t, 72, size - 72) == 72 && vr_ends(t, size) && box_g64(t + 16) == gen) return size;
+        v9_sleep_ms(k < 5 ? 0 : 1);
+    }
+    return 0;
+}
+static uint64_t vr_salt(int fd, uint64_t end) {                      /* of the WAL that this state names */
+    uint8_t t[72], b[64];
+    return end < 72 || fec_read_all(fd, t, 72, end - 72) || fec_read_all(fd, b, 64, box_g64(t + 32)) ? 0 : box_g64(b + 56);
+}
+static int vr_mark(const char *file, uint64_t m[4]) {
     V9Stat st;
-    if (v9_fstat(fd, &st)) return 0;
-    if (vr_is_fd(fd)) return (uint64_t)st.st_size;
-    uint64_t size, gen; uint8_t t[72];
-    if (!vr_note_get(file, &size, &gen) || size < 72 || size >= (uint64_t)st.st_size || v9_pread(fd, t, 72, size - 72) != 72) return 0;
-    return !memcmp(t, "VCLT", 4) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60) && box_g64(t + 8) == size && box_g64(t + 16) == gen ? size : 0;
+    int fd = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    memset(m, 0, 4 * sizeof *m);
+    if (fd < 0) return 0;
+    uint64_t end = v9_fstat(fd, &st) ? 0 : vr_end(fd, file);
+    if (end) { m[0] = (uint64_t)st.st_ino; m[1] = vr_salt(fd, end); m[2] = end; m[3] = (uint64_t)st.st_size; }
+    v9_close_fd(fd);
+    return end != 0;
 }
 static int vr_is(const char *path) {
     if (vt_is(path)) return 0;
@@ -146,6 +168,7 @@ static void vr_free(VReg *r) {
     for (uint32_t k = 0; k < r->ndb; k++) vr_db_free(&r->db[k]);
     free(r->db); free(r->pg); free(r->head); free(r->gone);
     if (r->fd >= 0) v9_close_fd(r->fd);
+    if (r->rfd >= 0) v9_close_fd(r->rfd);
     if (r->walfd >= 0) v9_close_fd(r->walfd);
     free(r);
 }
@@ -301,7 +324,7 @@ static uint32_t vwl_crc(uint64_t salt, uint32_t before, const uint8_t head[VWL_R
 }
 static int vwl_open(const char *file, const VReg *r, int *is_new, uint8_t h[VWL_HEAD]) {
     if (vt_snap && vt_snap->wal && !strcmp(vt_snap->file, file)) {
-        int fd = dup(vt_snap->wal - 1);
+        int fd = v9_dup(vt_snap->wal - 1);
         if (fd >= 0 && v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_crc(h, 60) == box_g32(h + 60) && box_g64(h + 24) == r->salt) { *is_new = 0; return fd; }
         if (fd >= 0) v9_close_fd(fd);
     }
@@ -376,7 +399,7 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
 static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
     const VSnap *sn = vt_snap && !strcmp(vt_snap->file, file) ? vt_snap : NULL;
     VReg *r = (VReg *)edit_xcalloc(sizeof *r);
-    r->walfd = -1;
+    r->walfd = r->rfd = -1;
     r->fd = v9_open(file, ((rw ? O_RDWR : O_RDONLY) | O_CLOEXEC) | O_BINARY);
     V9Stat st;
     uint8_t t[72], *b = NULL;
@@ -429,18 +452,29 @@ static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
         if (!ok) { VR_BAD("bad file head"); goto bad; }
     }
     if (r->salt && vwl_replay(file, r, sn ? sn->wal_end : 0, err, errlen)) goto bad;
+    if (r->salt && !sn && !rw) {                                     /* was the WAL emptied meanwhile? Then its records may have been wiped while they were read, and look like its end */
+        V9Stat now;
+        if (v9_stat(file, &now) || (uint64_t)now.st_ino != r->ino || vr_salt(r->fd, vr_end(r->fd, file)) != r->salt) { vr_moved = 1; vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", file); goto bad; }
+    }
     free(b);
     return r;
 bad:
     free(b); vr_free(r);
     return NULL;
 }
+/* a state that cannot be read may only have been caught in the middle of a commit: it is wrong when the file stands still and stays unreadable */
 static VReg *vr_load(const char *file, int rw, char *err, size_t errlen) {
-    for (int k = 0;; k++) {
+    uint64_t was[4] = {0}, now[4];
+    for (int k = 0, same = 0;; k++) {
         vr_moved = 0;
         VReg *r = vr_load_once(file, rw, err, errlen);
-        if (r || !vr_moved || k == 10) return r;
-        v9_sleep_ms(2);
+        if (r || (vt_snap && !strcmp(vt_snap->file, file))) return r;
+        int e = errno;
+        same = !vr_mark(file, now) || !memcmp(was, now, sizeof now) ? same + 1 : 0;
+        errno = e;
+        if (same >= (vr_moved ? 10 : 2) || k == 200) return NULL;
+        memcpy(was, now, sizeof was);
+        v9_sleep_ms(1);
     }
 }
 /* everything of it in memory */
@@ -537,9 +571,18 @@ static void vr_head_member(VrTab *t, const char *key, const char *val, uint64_t 
     vr_head_set(t, o.p, o.n, NULL, 0);
     free(o.p);
 }
+static int vt_wiped(int fd, const VrSpan *g);
 static void vr_gone(VReg *r, uint64_t off, uint64_t len) {
     r->freed += len;
-    if (r->ngone && r->gone[r->ngone - 1].off + r->gone[r->ngone - 1].len == off) { r->gone[r->ngone - 1].len += len; return; }
+    for (uint32_t k = r->ngone; k-- > 0 && len;) {                   /* neighbours become one: the list is written with every commit. Not one that is wiped already: the new bytes would pass for wiped too */
+        VrSpan *g = &r->gone[k];
+        if ((g->off + g->len != off && off + len != g->off) || vt_wiped(r->fd, g)) continue;
+        if (g->off < off) off = g->off;
+        len += g->len;
+        *g = r->gone[--r->ngone];
+        k = r->ngone;                                                /* what it is now may touch another one */
+    }
+    if (!len) return;
     r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone);
     r->gone[r->ngone++] = (VrSpan){off, len};
 }
@@ -715,9 +758,21 @@ static void vt_pend_free(VTx *x) {
 static int vt_readers(const char *path) {
     char *f = vt_file(path), *l = vu_join(f, ".readers");
     int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+    if (fd < 0) fd = v9_open(l, (O_RDONLY | O_CLOEXEC) | O_BINARY);      /* it belongs to another user, who may write */
+    V9Stat st;
+    int there = fd < 0 && errno != ENOENT && !v9_stat(l, &st);
     free(f); free(l);
-    if (fd >= 0) { int rc; while ((rc = VCOL_FLOCK_SH(fd, "readers")) && errno == EINTR) {} if (rc) { v9_close_fd(fd); fd = -1; } }
+    if (there) { errno = EACCES; return -2; }
+    if (fd >= 0) { int rc = lock_shared(fd, NULL, LOCK_READ_MS); if (rc) { int e = rc == LK_SYS ? errno : EAGAIN; v9_close_fd(fd); fd = -1; if (rc != LK_SYS) { errno = e; return -2; } } }
     return fd;                                                       /* no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
+}
+/* a state to read from without a change: nothing it names is overwritten before vr_free */
+static VReg *vr_look(const char *file, char *err, size_t errlen) {
+    int fd = vt_readers(file);
+    if (fd == -2) { VU_SYS(file); return NULL; }
+    VReg *r = vr_load(file, 0, err, errlen);
+    if (r) r->rfd = fd; else if (fd >= 0) v9_close_fd(fd);
+    return r;
 }
 static int vt_reload(VTx *x, char *err, size_t errlen) {
     vr_free(x->r);
@@ -763,16 +818,23 @@ static void vt_close(VTx *x) {                                       /* without 
     if (vt_tx == x) { vt_tx = NULL; w5_scratch = 0; }
     vr_free(x->r); free(x->file); free(x);
 }
+/* The writers' lock and no other: readers are not kept out, however long the change takes. They find the last finished state (vr_end), and see when it moved on (vr_mark) */
 static int vt_take_lock(const char *file, W5Lock *l, char *err, size_t errlen) {
-    uint32_t most = vt_wait_ms ? vt_wait_ms : 10000;
-    char e[400] = "";
-    for (uint32_t t = 0;; t += 2) {
-        if (!lock_file(file, l, e, sizeof e)) return VU_OK;
-        if (!strstr(e, "another writer") || t >= most) break;
-        if (!t) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
-        v9_sleep_ms(2);
+    l->fd = -1;
+    l->mutex = lock_given; lock_given = -1;
+    if (l->mutex >= 0) {
+        char *lp = vu_join(file, ".lock");
+        int same = same_file(l->mutex, lp);
+        free(lp);
+        if (same) return VU_OK;
+        v9_close_fd(l->mutex); l->mutex = -1;
+        return vu_fail(err, errlen, VU_E_CONFLICT, "%s.lock was removed while a transaction held it: begin again", file);
     }
-    return vu_fail(err, errlen, strstr(e, "another writer") || strstr(e, "a reader") ? VU_E_BUSY : vu_classify(0, e), "%s", e);
+    int rc = lock_writers(file, vt_wait_ms ? vt_wait_ms : LOCK_MS, &l->mutex);
+    if (!rc) return VU_OK;
+    l->mutex = -1;
+    if (rc == LK_SYS) return VU_SYS(file);
+    return rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "another writer is changing this file") : vu_fail(err, errlen, VU_E_OTHER, "waiting for another writer was cancelled");
 }
 static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
     if (vt_inside(path)) return 0;                                   /* l stays without a lock: the change that is open has it */
@@ -780,6 +842,7 @@ static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
     char *f = vt_file(path);
     VTx *x;
     int rc = vt_take_lock(f, l, err, errlen);
+    if (rc) vt_code = rc;
     if (!rc && vt_open(f, l, 0, &x, err, errlen)) { w5box_unlock(l); rc = -1; }
     free(f);
     return rc ? -1 : 0;
@@ -871,6 +934,13 @@ static int vt_references(VTx *x, char *err, size_t errlen);
 typedef struct VFlush { uint64_t salt, want, done; int refs, bad; pthread_mutex_t mu; struct VFlush *next; } VFlush;
 static VFlush *vf_all;
 static pthread_mutex_t vf_mu = PTHREAD_MUTEX_INITIALIZER;
+#ifndef _WIN32
+static void vf_forked(void) { pthread_mutex_init(&vf_mu, NULL); pthread_mutex_init(&ov_sort_lock, NULL); vf_all = NULL; }      /* another thread of the parent may have held them; it does not exist here. The list is lost, a few bytes */
+static void vf_watch(void) { pthread_atfork(NULL, NULL, vf_forked); }
+static void lib_fork_watch(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, vf_watch); }
+#else
+static void lib_fork_watch(void) {}
+#endif
 static int vf_failed(uint64_t salt) { int bad = 0; VCOL_LOCK(&vf_mu, "wal flushes"); for (VFlush *f = vf_all; f; f = f->next) bad |= f->salt == salt && f->bad; VCOL_UNLOCK(&vf_mu); return bad; }
 static int vf_sync(int fd) { vcol_timer t = vlog_clock(VCOL_OP_WAL_FLUSH); int rc = v9_fsync(fd); vcol_latency_end(&t, rc != 0); return rc; }
 static int vf_flush(int fd, uint64_t salt, uint64_t to) {            /* -> 0 when everything before to is on the disk */
@@ -1003,14 +1073,9 @@ static int vt_there(const char *path) {
     int gone = v9_stat(f, &st);
     free(f);
     if (gone) return -1;
-    int lk = -1;
-#ifndef _WIN32
-    if (!vt_inside(path)) { f = vt_file(path); lk = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY); free(f); if (lk >= 0) VCOL_FLOCK_SH(lk, "file"); }      /* not in the middle of a commit */
-#endif
     VReg *r = vt_reg(path, &own, e, sizeof e);
     int rc = !r ? -2 : vt_find(r, path, &d, &t, e, sizeof e) ? -1 : t->nseg != 0;
     if (r && own) vr_free(r);
-    if (lk >= 0) v9_close_fd(lk);
     if (rc < 0) errno = rc == -2 ? EIO : ENOENT;
     return rc < 0 ? -1 : rc;
 }
@@ -1054,13 +1119,8 @@ static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err
     return r;
 }
 static char *vt_sole(const char *path, char *err, size_t errlen) {
-    int lk = -1;
-#ifndef _WIN32
-    if (!vt_inside(path)) { lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) VCOL_FLOCK_SH(lk, "file"); }
-#endif
     int own;
     VReg *r = vt_reg(path, &own, err, errlen);
-    if (lk >= 0) v9_close_fd(lk);
     if (!r) return NULL;
     char *a = NULL;
     uint32_t n = 0;
@@ -1644,7 +1704,6 @@ int64_t vdb_check(const VdbBlock *b, const W5In *cols, uint32_t n, uint8_t *bad,
 
 /* ---- the rules of a table while it is written */
 
-static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
 static __thread int vt_routing;                                      /* the rows at hand belong to the partition they are written to */
 static int vt_part_ok(const VReg *g, VrDb *d, const VrTab *t, const struct Change_ *c, char *err, size_t errlen);
 static __thread uint64_t vt_seen;                                    /* the schema version the rows of the change under way were tested with */
@@ -1930,6 +1989,18 @@ static int vt_fields(const char *file, const VReg *r, VrDb *d, VrTab *t, VuSchem
     free(b.p); wj_free(&j);
     return rc;
 }
+static int vt_declared(const char *path, VuSchema *o, char *err, size_t errlen) {
+    int own; VrDb *d; VrTab *t;
+    VReg *r = vt_reg(path, &own, err, errlen);
+    memset(o, 0, sizeof *o);
+    if (!r) return vu_classify(0, err);
+    char *f = vt_file(path);
+    int rc = vt_find(r, path, &d, &t, err, errlen);
+    if (!rc) rc = vt_fields(f, r, d, t, o, err, errlen);
+    free(f);
+    if (own) vr_free(r);
+    return rc;
+}
 static void vt_declare(VrTab *t, const VuSchema *s) {                 /* NULL: the segments say it now */
     WJBuf b = {0};
     if (s) vu_schema_json(s, &b);
@@ -2150,7 +2221,7 @@ static int vt_leave(W5Lock *l, int rc, char *err, size_t errlen) {
     x->hold--;
     if (rc) vt_undo(x->file);
     else if (!x->hold && (rc = vt_publish_now(x, 0, err, errlen))) vt_undo(x->file);
-    int fd = !rc && x->flush && x->lock == l ? dup(x->r->walfd) : -1; uint64_t salt = x->r ? x->r->salt : 0, to = x->flush; char *f = NULL;
+    int fd = !rc && x->flush && x->lock == l ? v9_dup(x->r->walfd) : -1; uint64_t salt = x->r ? x->r->salt : 0, to = x->flush; char *f = NULL;
     if (!rc && x->flush && fd < 0 && vf_sync(x->r->walfd)) rc = VU_SYS(x->file);
     if (fd >= 0) f = v9_strdup(x->file);
     if (x->lock == l) w5box_unlock(l);
@@ -2414,7 +2485,7 @@ typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; 
 typedef struct { char *name; uint32_t n; } VSave;
 struct Vdb {
     char *file, *use; VdbOpt o;
-    int in, now, mutex, rfd;                                         /* in: a transaction is open; now: it has the writers' lock */
+    int pid, in, now, mutex;                                         /* in: a transaction is open; now: it has the writers' lock */
     VSnap snap; VReg *was;                                           /* the state at its begin */
     VChg *chg; uint32_t nchg; VSave *save; uint32_t nsave;
     int keep, broken, no_files, still; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. no_files: commands may not name files */
@@ -2562,6 +2633,7 @@ int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
 }
 
 /* ---- handles */
+static void cv_sweep(const char *tmp);
 static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
@@ -2574,10 +2646,10 @@ static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, 
         if ((rc = vdb_init(path, NULL, err, errlen)) && rc != VU_E_EXISTS) return rc;
     }
     if (!vr_is(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this is not a database file (vdb_init makes one of a plain .vcol file)", path);
-    VReg *r = vr_load(path, 0, err, errlen);
+    VReg *r = vr_look(path, err, errlen);
     if (!r) return vu_classify(0, err);
     Vdb *d = (Vdb *)edit_xcalloc(sizeof *d);
-    d->file = v9_strdup(path); d->mutex = d->rfd = -1;
+    d->file = v9_strdup(path); d->mutex = -1; d->pid = v9_getpid();
     if (o) d->o = *o;
     for (uint32_t k = 0; k < r->ndb && !rc; k++) if (!(rc = vr_db_in(r, &r->db[k], err, errlen)) && (r->ndb == 1 || !strcmp(r->db[k].name, "main"))) d->use = v9_strdup(r->db[k].name);
     vr_free(r);
@@ -2595,24 +2667,27 @@ static void vd_chg_free(VChg *c) { w5b_keep_free(&c->keep); free(c->label); free
 static void vd_end(Vdb *d) {                                         /* the transaction is over, one way or the other */
     for (uint32_t k = 0; k < d->nchg; k++) vd_chg_free(&d->chg[k]);
     for (uint32_t k = 0; k < d->nsave; k++) free(d->save[k].name);
-    for (uint32_t k = 0; k < d->ntmp; k++) { v9_unlink(d->tmp[k]); free(d->tmp[k]); }
+    int mine = d->pid == v9_getpid();                                /* after a fork the files and the lock are those of the parent */
+    for (uint32_t k = 0; k < d->ntmp; k++) { if (mine) { cv_sweep(d->tmp[k]); v9_unlink(d->tmp[k]); } free(d->tmp[k]); }      /* w5_apply on it made a lock file */
     free(d->chg); free(d->save); free(d->tmp);
     d->chg = NULL; d->save = NULL; d->tmp = NULL; d->nchg = d->nsave = d->ntmp = 0;
     vr_free(d->was); d->was = NULL;
-    if (d->rfd >= 0) v9_close_fd(d->rfd);
-    if (d->mutex >= 0) { VCOL_FUNLOCK(d->mutex); v9_close_fd(d->mutex); }
-    d->rfd = d->mutex = -1; d->in = d->now = d->broken = d->still = 0;
+    if (d->mutex >= 0) { if (mine) VCOL_FUNLOCK(d->mutex); v9_close_fd(d->mutex); }
+    d->mutex = -1; d->in = d->now = d->broken = d->still = 0;
 }
 /* the start and the end of a change of the file. ddl: the file itself, not the WAL */
 static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
+    if (d->pid != v9_getpid()) return vu_fail(err, errlen, VU_E_ARG, "this handle belongs to the process that opened it: open the file again after a fork");
     l->fd = l->mutex = -1;
     if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
     if (ddl && d->in) return vu_fail(err, errlen, VU_E_ARG, "this cannot be done inside a transaction");
     vt_wait_ms = d->o.wait_ms; vt_no_companion = d->o.no_companion; vt_leased = d->leased;
     lock_given = d->mutex; d->mutex = -1;
+    lock_stop = d->stop;
     int rc = vt_enter(d->file, l, err, errlen);
+    lock_stop = NULL;
     if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
-    if (rc) { vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }
+    if (rc) { d->now = 0; vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }      /* the lock of an immediate transaction is gone: from here on it is one like others */
     vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1;
     if (ddl && (rc = vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; }
     return rc;
@@ -2647,18 +2722,15 @@ static void vd_did(Vdb *d, const VReg *r, const char *db) {
 }
 /* the state a reading function sees */
 static VReg *vd_look(Vdb *d, char *err, size_t errlen) {
-    const VSnap *was = vt_snap;
-    if (d->in) vt_snap = &d->snap;
-    VReg *r = vr_load(d->file, 0, err, errlen);
-    vt_snap = was;
-    return r;
+    if (d->in) { const VSnap *was = vt_snap; vt_snap = &d->snap; VReg *r = vr_load(d->file, 0, err, errlen); vt_snap = was; return r; }
+    return vr_look(d->file, err, errlen);
 }
 int vdb_close(Vdb *d, char *err, size_t errlen) {
     VU_ERR;
     if (!d) return VU_OK;
     vd_end(d);
     int rc = VU_OK;
-    VReg *r = d->o.read_only ? NULL : vr_load(d->file, 0, err, errlen);
+    VReg *r = d->o.read_only || d->pid != v9_getpid() ? NULL : vr_load(d->file, 0, err, errlen);
     if (r && r->salt) {                                              /* one file again, when nobody is reading */
         W5Lock l;
         char e[200], *p = vu_join(d->file, ".readers");
@@ -3701,23 +3773,13 @@ int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
     if (immediate && d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
     if (immediate) {
         W5Lock l;
-        uint32_t t = 0, most = d->o.wait_ms ? d->o.wait_ms : 10000;
-        for (;; t += 10) {                                           /* lock_name waits by itself, but only as long as it likes */
-            char *lp = vu_join(d->file, ".lock");
-            l.mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644); l.fd = -1;
-            if (l.mutex < 0) { int rc = VU_SYS(lp); free(lp); return rc; }
-            int got = !VCOL_FLOCK(l.mutex, 1, "writers") && same_file(l.mutex, lp);
-            free(lp);
-            if (got) break;
-            v9_close_fd(l.mutex);
-            if (t >= most) return vu_fail(err, errlen, VU_E_BUSY, "another writer is changing this file");
-            if (!t) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
-            v9_sleep_ms(10);
-        }
+        vt_wait_ms = d->o.wait_ms; lock_stop = d->stop;
+        int rc = vt_take_lock(d->file, &l, err, errlen);
+        vt_wait_ms = 0; lock_stop = NULL;
+        if (rc) return rc;
         d->mutex = l.mutex; d->now = 1;
     }
-    d->rfd = vt_readers(d->file);
-    d->was = vr_load(d->file, 0, err, errlen);
+    d->was = vr_look(d->file, err, errlen);
     if (!d->was) { int rc = vu_classify(0, err); vd_end(d); return rc; }
     d->snap = (VSnap){d->file, d->was->ino, d->was->end, d->was->salt, d->was->wal_end, d->was->walfd + 1};
     d->in = 1;
@@ -3969,7 +4031,7 @@ again:
         return rc;
     }
     if (!rc && look) rc = vu_fail(err, errlen, VU_E_OTHER, "a change was not looked at");
-    if (d->rfd >= 0) { v9_close_fd(d->rfd); d->rfd = -1; }           /* the old state is not read any more: deleted values may be overwritten */
+    if (d->was->rfd >= 0) { v9_close_fd(d->was->rfd); d->was->rfd = -1; }           /* the old state is not read any more: deleted values may be overwritten */
     for (uint32_t k = 0; k < d->nchg && !rc;) {
         const VChg *c = &d->chg[k];
         uint32_t to = k + 1, n = c->n;
@@ -4046,7 +4108,7 @@ int vdb_next_id(Vdb *d, const char *table, const char *column, uint64_t count, i
 }
 uint64_t vdb_data_version(Vdb *d) {
     char e[8];
-    VReg *r = d ? vr_load(d->file, 0, e, sizeof e) : NULL;
+    VReg *r = d ? vr_look(d->file, e, sizeof e) : NULL;
     uint64_t v = r ? (r->gen << 24) + ((r->wal_end >> 3) & 0xFFFFFF) : 0;
     vr_free(r);
     return v;
@@ -4240,6 +4302,12 @@ int vdb_vacuum(Vdb *d, const char *into, char *err, size_t errlen) {
     VLOG_LEAVE(d);
     return rc_;
 }
+static int vr_copy(const char *src, const char *dst, char *err, size_t errlen) {
+    VReg *r = vr_look(src, err, errlen);
+    int rc = r ? vr_build(r, NULL, dst, err, errlen) : vu_classify(0, err);
+    vr_free(r);
+    return rc;
+}
 static int vdb_backup_go(const char *path, const char *dst, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
@@ -4264,7 +4332,7 @@ int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
 }
 int vdb_state(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
-    VReg *r = vr_load(d->file, 0, err, errlen);
+    VReg *r = vr_look(d->file, err, errlen);
     if (!r) return vu_classify(0, err);
     uint64_t live = 0, wait = 0, nt = 0;
     int rc = VU_OK;
@@ -4330,7 +4398,8 @@ static int vdb_note_set_go(Vdb *d, const char *table, const char *json, char *er
     char file[33], db[33], tab[33], *dn;
     uint64_t v, n = 0;
     int rc = vd_json_ok(json, err, errlen);
-    if (rc || (rc = vn_where(d, table, file, db, tab, &dn, &v, err, errlen))) return rc;
+    if (rc) return rc;
+    if ((rc = vn_where(d, table, file, db, tab, &dn, &v, err, errlen))) { free(dn); return rc; }
     char *p = vu_join(d->file, ".db");
     uint8_t *text = NULL;
     W5Lock l = {-1, -1};

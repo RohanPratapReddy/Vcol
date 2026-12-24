@@ -7,6 +7,7 @@ typedef struct {
     Vdb *d; const char *file;
     int lang, style, form, types, pretty, timing, go_on;               /* go_on: behind an error with the next command */
     VdbRedis *r; VdbRedisConn *rc;                                     /* it has d for itself while it is open */
+    char *use;                                                         /* the database that was in use before: the keys use db0, db1 .. */
     VdbCell *par; uint32_t npar;
 } CQuery;
 
@@ -21,7 +22,7 @@ static const char *c_sql_end(const char *s, int style, int *whole, int *empty) {
         if (*s == '/' && s[1] == '*') {
             depth = 1; s += 2;
             while (*s && depth) { if (*s == '*' && s[1] == '/') { depth--; s += 2; } else if (style == VDB_POSTGRES && *s == '/' && s[1] == '*') { depth++; s += 2; } else s++; }
-            if (depth) { *empty = 0; return s; }                      /* the library says what is wrong with it */
+            if (depth) { *whole = -1; *empty = 0; return s; }                      /* the library says what is wrong with it */
             continue;
         }
         if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') { s++; continue; }
@@ -32,7 +33,7 @@ static const char *c_sql_end(const char *s, int style, int *whole, int *empty) {
             int back = style == VDB_MYSQL && q != '`';
             if (q == '\'' && style == VDB_POSTGRES && s > from) back = (s[-1] == 'e' || s[-1] == 'E') && (s - 1 == from || !js_id(s[-2]));
             for (s++; *s; s++) { if (back && *s == '\\' && s[1]) { s++; continue; } if (*s == q) { if (s[1] == q && q != ']') s++; else break; } }
-            if (!*s) return s;
+            if (!*s) { *whole = -1; return s; }
             s++;
             continue;
         }
@@ -43,7 +44,7 @@ static const char *c_sql_end(const char *s, int style, int *whole, int *empty) {
                 size_t n = (size_t)(t - s) + 1;
                 const char *z = t + 1;
                 while (*z && strncmp(z, s, n)) z++;
-                if (!*z) return z;
+                if (!*z) { *whole = -1; return z; }
                 s = z + n;
                 continue;
             }
@@ -76,9 +77,9 @@ static void c_q_result(CQuery *q, VdbResult *r) {
             }
         }
         c_out_close(&o);
-        if (c_tty(c_file ? c_file : stdout)) c_note("(%llu row%s)", (unsigned long long)rows, rows == 1 ? "" : "s");
+        if (c_tty(c_file ? c_file : stdout)) c_note("(%s)", c_n(rows, "row"));
         free((void *)names); free(t.p);
-    } else if (vdb_result_changed(r)) c_note("%llu rows", (unsigned long long)vdb_result_changed(r));
+    } else if (vdb_result_changed(r)) c_note("%s", c_n(vdb_result_changed(r), "row"));
     if (says && *says) c_note("%s", says);
 }
 static void c_q_timed(const CQuery *q, const struct timespec *t) {
@@ -100,7 +101,7 @@ static int c_q_sql(CQuery *q, const char *s) {
             clock_gettime(CLOCK_MONOTONIC, &t);
             int x = vdb_exec(q->d, q->style, one, q->par, q->npar, NULL, &r, err, sizeof err);
             free(one);
-            if (x) { rc = c_say(x, "%s", err); if (!q->go_on || c_stop) return rc; } else { c_q_result(q, r); vdb_result_free(r); c_q_timed(q, &t); }
+            if (x) { rc = whole < 0 && x == VU_E_CORRUPT ? c_say(VU_E_ARG, "a quote or a comment has no end") : c_say(x, "%s", err); if (!q->go_on || c_stop) return rc; } else { c_q_result(q, r); vdb_result_free(r); c_q_timed(q, &t); }
         }
         s = *e ? e + 1 : e;
     }
@@ -136,6 +137,8 @@ static int c_q_keys_open(CQuery *q) {
     char err[512] = "";
     if (q->r) return CX_OK;
     VdbRedisOpt o = {VDB_R_EACH, 0};                                   /* every command is a commit: other programs may work on the same keys */
+    const char *use = vdb_using(q->d);
+    if (use && !q->use) q->use = c_dup(use, strlen(use));
     int r = vdb_redis_open(q->d, &o, &q->r, err, sizeof err);
     if (r) return c_say(r, "%s", err);
     q->rc = vdb_redis_connect(q->r);
@@ -148,6 +151,7 @@ static int c_q_keys_close(CQuery *q) {
     int r = vdb_redis_close(q->r, err, sizeof err);
     if (r) vdb_redis_abandon(q->r);
     q->r = NULL; q->rc = NULL;
+    if (q->use) { char e[256]; vdb_use(q->d, q->use, e, sizeof e); free(q->use); q->use = NULL; }      /* not there any more: the next command says so */
     return r ? c_say(r, "%s", err) : CX_OK;
 }
 static void c_q_mail(CQuery *q) { WJBuf b = {NULL, 0, 0}; if (q->rc && vdb_redis_mail(q->rc, &b)) c_key_answer(&b, q->form); free(b.p); }

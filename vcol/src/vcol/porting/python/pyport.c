@@ -8,6 +8,13 @@
 #include "../logport.h"
 #include "../../logging/checks.h"                /* only in test builds: what the library made is given back through the same names */
 
+/* one call of the library that can wait for a lock or the disk: other threads of Python go on meanwhile */
+static _Thread_local PyThreadState *gil_;
+static _Thread_local int gil_rc;
+static _Thread_local void *gil_p;
+#define NOGIL(call) (gil_ = PyEval_SaveThread(), gil_rc = (call), PyEval_RestoreThread(gil_), gil_rc)
+#define NOGIL_P(call) (gil_ = PyEval_SaveThread(), gil_p = (call), PyEval_RestoreThread(gil_), gil_p)
+
 /*
  * Python C-extension bridge (`_vcol`) for libvcol.
  * Exposes the full v5 reader/writer, container mutations, column-group append,
@@ -914,9 +921,14 @@ static int resolve_col(W5Many *s, PyObject *col_obj, uint32_t *out_col) {
 typedef struct {
     PyObject_HEAD
     W5Many *set;
+    int busy;                                       /* a call works on it without the GIL: a second one would use the same buffers, and close would free them */
 } PyVcolTable;
+#define TABLE_BEGIN self->busy = 1; Py_BEGIN_ALLOW_THREADS
+#define TABLE_END Py_END_ALLOW_THREADS self->busy = 0;
+static int table_busy(PyVcolTable *self) { if (self->busy) PyErr_SetString(PyExc_RuntimeError, "another thread is using this table: open one for each thread"); return self->busy; }
 
 static int ensure_open(PyVcolTable *self) {
+    if (table_busy(self)) return -1;
     if (!self->set) {
         PyErr_SetString(PyExc_ValueError, "Table is closed");
         return -1;
@@ -938,16 +950,18 @@ static int PyVcolTable_init(PyVcolTable *self, PyObject *args, PyObject *kw) {
     int profile = 2;
     unsigned long long version = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "s|iK", kwlist, &path, &profile, &version)) return -1;
+    if (table_busy(self)) return -1;
     if (self->set) { w5set_close(self->set); self->set = NULL; }
     char err[512] = "";
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     self->set = w5set_open_at(path, profile, version, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (!self->set) { set_vcol_err(err); return -1; }
     return 0;
 }
 
 static PyObject *table_close(PyVcolTable *self, PyObject *Py_UNUSED(ignored)) {
+    if (table_busy(self)) return NULL;
     if (self->set) { w5set_close(self->set); self->set = NULL; }
     Py_RETURN_NONE;
 }
@@ -958,12 +972,13 @@ static PyObject *table_enter(PyVcolTable *self, PyObject *Py_UNUSED(ignored)) {
 }
 
 static PyObject *table_exit(PyVcolTable *self, PyObject *Py_UNUSED(args)) {
+    if (table_busy(self)) return NULL;
     if (self->set) { w5set_close(self->set); self->set = NULL; }
     Py_RETURN_FALSE;
 }
 
 static Py_ssize_t table_len(PyVcolTable *self) {
-    if (!self->set) { PyErr_SetString(PyExc_ValueError, "Table is closed"); return -1; }
+    if (ensure_open(self)) return -1;
     return (Py_ssize_t)w5set_rows(self->set);
 }
 
@@ -1027,9 +1042,9 @@ static PyObject *table_read_column(PyVcolTable *self, PyObject *args, PyObject *
     memset(&v, 0, sizeof v);
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_values(self->set, col, start, count, &v, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = w5val_to_py(&v);
     w5v_free(&v);
@@ -1074,9 +1089,9 @@ static PyObject *table_read_columns_impl(PyVcolTable *self, PyObject *args, PyOb
     if (!outs) { free(cids); return PyErr_NoMemory(); }
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_read_columns(self->set, cids, nc, start, count, threads, outs, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) {
         free(outs); free(cids);
         set_vcol_err(err);
@@ -1133,9 +1148,9 @@ static PyObject *table_find(PyVcolTable *self, PyObject *args, PyObject *kw) {
     uint64_t *rows = NULL, n = 0;
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_find(self->set, col, (const uint8_t *)lp, (uint64_t)ll, (const uint8_t *)hp, (uint64_t)hl, &rows, &n, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = u64_arr_to_py(rows, n);
     free(rows);
@@ -1164,9 +1179,9 @@ static PyObject *table_read_ranges(PyVcolTable *self, PyObject *args, PyObject *
     }
     for (uint32_t c = 0; c < nc; c++) { cols[c] = c; if (cs && resolve_col(self->set, PySequence_Fast_GET_ITEM(cs, (Py_ssize_t)c), &cols[c])) goto out; }
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_read_ranges(self->set, cols, nc, g, ng, threads, v, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); goto out; }
     res = PyList_New((Py_ssize_t)nc);
     for (uint32_t c = 0; c < nc; c++) {
@@ -1194,9 +1209,9 @@ static PyObject *table_find_many(PyVcolTable *self, PyObject *args, PyObject *kw
     }
     if (!(ends = (uint64_t *)malloc(in.rows * 8 + 8))) { PyErr_NoMemory(); goto out; }
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_find_many(self->set, col, &in, &rows, ends, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); goto out; }
     res = PyList_New((Py_ssize_t)in.rows);
     for (uint64_t k = 0; res && k < in.rows; k++) {
@@ -1219,9 +1234,9 @@ static PyObject *table_read_array(PyVcolTable *self, PyObject *args, PyObject *k
     uint32_t d = w5set_col_dtype(self->set, col);
     if (d == 0x90 || d >= 0xE0) Py_RETURN_NONE;                      /* texts, files and arrays are not read for nothing */
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_values(self->set, col, start, n, &v, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res;
     if (v.kind == W5V_NUMBERS && !v.valid && (v.k == 'i' || v.k == 'u' || v.k == 'f' || v.k == 'b')) {
@@ -1248,9 +1263,9 @@ static PyObject *table_doc_find(PyVcolTable *self, PyObject *args, PyObject *kw)
     uint64_t *rows = NULL, n = 0;
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_doc_find(self->set, col, path, (const uint8_t *)lp, (uint64_t)ll, (const uint8_t *)hp, (uint64_t)hl, &rows, &n, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = u64_arr_to_py(rows, n);
     free(rows);
@@ -1268,9 +1283,9 @@ static PyObject *table_url_find_domain(PyVcolTable *self, PyObject *args, PyObje
     uint64_t *rows = NULL, n = 0;
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_url_find_domain(self->set, col, domain, suffix, &rows, &n, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = u64_arr_to_py(rows, n);
     free(rows);
@@ -1288,9 +1303,9 @@ static PyObject *table_phone_find_cc(PyVcolTable *self, PyObject *args, PyObject
     uint64_t *rows = NULL, n = 0;
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_phone_find_cc(self->set, col, cc, &rows, &n, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = u64_arr_to_py(rows, n);
     free(rows);
@@ -1310,9 +1325,9 @@ static PyObject *table_field(PyVcolTable *self, PyObject *args, PyObject *kw) {
     WJBuf out = {0};
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_field(self->set, col, row, (const uint8_t *)path, (uint64_t)pl, &out, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc < 0) { free(out.p); set_vcol_err(err); return NULL; }
     if (rc == 1) { free(out.p); Py_RETURN_NONE; }
     PyObject *res = PyUnicode_FromStringAndSize((const char *)out.p, (Py_ssize_t)out.n);
@@ -1329,9 +1344,9 @@ static PyObject *table_fields(PyVcolTable *self, PyObject *args) {
     WJBuf out = {0};
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_fields(self->set, col, &out, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { free(out.p); set_vcol_err(err); return NULL; }
     PyObject *res = PyUnicode_FromStringAndSize((const char *)out.p, (Py_ssize_t)out.n);
     free(out.p);
@@ -1348,9 +1363,9 @@ static PyObject *table_raw_yaml(PyVcolTable *self, PyObject *args) {
     WJBuf out = {0};
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_raw_yaml(self->set, col, row, &out, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc < 0) { free(out.p); set_vcol_err(err); return NULL; }
     if (rc == 1) { free(out.p); Py_RETURN_NONE; }
     PyObject *res = PyUnicode_FromStringAndSize((const char *)out.p, (Py_ssize_t)out.n);
@@ -1390,9 +1405,9 @@ static PyObject *table_row_of(PyVcolTable *self, PyObject *args, PyObject *kw) {
     }
     char err[512] = "";
     int64_t row;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     row = w5set_row_of(self->set, col, is_int, (const uint8_t *)ks, (uint64_t)kl, ikey, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (row == -2) { set_vcol_err(err); return NULL; }
     if (row < 0) Py_RETURN_NONE;
     return PyLong_FromLongLong(row);
@@ -1404,9 +1419,9 @@ static PyObject *table_history(PyVcolTable *self, PyObject *Py_UNUSED(ignored)) 
     WJBuf out = {0};
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5r_history(r, &out, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { free(out.p); set_vcol_err(err); return NULL; }
     PyObject *res = PyUnicode_FromStringAndSize((const char *)out.p, (Py_ssize_t)out.n);
     free(out.p);
@@ -1417,9 +1432,9 @@ static PyObject *table_verify(PyVcolTable *self, PyObject *Py_UNUSED(ignored)) {
     if (ensure_open(self)) return NULL;
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5set_verify(self->set, err, sizeof err);
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (rc) { set_vcol_err(err); return NULL; }
     Py_RETURN_TRUE;
 }
@@ -1457,10 +1472,10 @@ static PyObject *table_dump_impl(PyVcolTable *self, PyObject *args, PyObject *kw
     }
     char err[512] = "";
     int rc;
-    Py_BEGIN_ALLOW_THREADS
+    TABLE_BEGIN
     rc = w5_dump(self->set, (const char *const *)cnames, nc, NULL, 0, (int64_t)limit, jsonl, row_id, escape, fp, err, sizeof err);
     if (fclose(fp) != 0 && !rc) rc = -1;
-    Py_END_ALLOW_THREADS
+    TABLE_END
     if (cnames) { for (uint32_t i = 0; i < nc; i++) free(cnames[i]); free(cnames); }
     if (rc) { set_vcol_err(err); return NULL; }
     Py_RETURN_NONE;
@@ -3192,7 +3207,7 @@ static PyObject *py_from_jsonl(PyObject *Py_UNUSED(self), PyObject *args, PyObje
 static PyObject *py_is_container(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL;
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    int r = w5box_is(path);
+    int r = NOGIL(w5box_is(path));
     if (r < 0) { PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); return NULL; }
     return PyBool_FromLong(r);
 }
@@ -3202,7 +3217,7 @@ static PyObject *py_state(PyObject *Py_UNUSED(self), PyObject *args) {
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
     W5State st;
     char err[512] = "";
-    if (w5box_state(path, &st, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5box_state(path, &st, err, sizeof err))) { set_vcol_err(err); return NULL; }
     PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:I,s:I}",
                                 "gen", (unsigned long long)st.gen,
                                 "size", (unsigned long long)st.size,
@@ -3299,7 +3314,7 @@ static PyObject *py_sign(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     const char *path = NULL, *priv = NULL, *sig = NULL, *pw = NULL;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zz", kwlist, &path, &priv, &sig, &pw)) return NULL;
     char out_path[1024] = "", err[512] = "";
-    if (w5_sign(path, priv, sig, pw, out_path, sizeof out_path, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_sign(path, priv, sig, pw, out_path, sizeof out_path, err, sizeof err))) { set_vcol_err(err); return NULL; }
     return PyUnicode_FromString(out_path);
 }
 
@@ -3321,7 +3336,7 @@ static PyObject *py_sign_inside(PyObject *Py_UNUSED(self), PyObject *args, PyObj
 static PyObject *py_sign_remove(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL; char err[512] = "";
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    if (w5_sign_remove(path, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_sign_remove(path, err, sizeof err))) { set_vcol_err(err); return NULL; }
     Py_RETURN_NONE;
 }
 static PyObject *seal_or_not(PyObject *args, int (*f)(const char *, const char *, const uint8_t *, char *, size_t)) {
@@ -3356,7 +3371,7 @@ static PyObject *py_check_sig(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     const char *path = NULL, *pub = NULL, *sig = NULL;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|z", kwlist, &path, &pub, &sig)) return NULL;
     char fp[65] = "", err[512] = "";
-    if (w5_check_sig(path, pub, sig, fp, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_check_sig(path, pub, sig, fp, err, sizeof err))) { set_vcol_err(err); return NULL; }
     return PyUnicode_FromString(fp);
 }
 
@@ -3658,7 +3673,7 @@ static PyObject *py_inspect(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
     Py_END_ALLOW_THREADS
     if (!s) { set_vcol_err(err); return NULL; }
     W5R *r = w5set_file(s, 0, NULL);
-    int box = w5box_is(path);
+    int box = NOGIL(w5box_is(path));
     V9Stat st;
     if (v9_stat(path, &st)) {
         w5set_close(s);
@@ -3756,7 +3771,7 @@ static PyObject *py_advise(PyObject *Py_UNUSED(self), PyObject *args) {
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
     W5State st;
     char err[512] = "";
-    if (w5box_state(path, &st, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5box_state(path, &st, err, sizeof err))) { set_vcol_err(err); return NULL; }
     uint32_t small = 0;
     for (uint32_t k = 0; k < st.nseg; k++) small += st.seg[k].nrows * 50 < st.rows;
     PyObject *notes = PyList_New(0);
@@ -3792,7 +3807,7 @@ static PyObject *py_advise(PyObject *Py_UNUSED(self), PyObject *args) {
 static PyObject *py_verify_file(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL;
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    int box = w5box_is(path);
+    int box = NOGIL(w5box_is(path));
     if (box < 0) { PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); return NULL; }
     char err[512] = "";
     if (box > 0) {
@@ -3818,7 +3833,7 @@ static PyObject *py_verify_file(PyObject *Py_UNUSED(self), PyObject *args) {
     Py_END_ALLOW_THREADS
     w5set_close(s);
     if (rc) { set_vcol_err(err); return NULL; }
-    if (w5_fec_stale(path)) return Py_BuildValue("{s:O,s:O,s:s}", "ok", Py_True, "container", Py_False, "note", "the header points to a correction block that is no longer there");
+    if (NOGIL(w5_fec_stale(path))) return Py_BuildValue("{s:O,s:O,s:s}", "ok", Py_True, "container", Py_False, "note", "the header points to a correction block that is no longer there");
     return Py_BuildValue("{s:O,s:O}", "ok", Py_True, "container", Py_False);
 }
 
@@ -4194,7 +4209,7 @@ static PyObject *py_stats(PyObject *Py_UNUSED(self), PyObject *args, PyObject *k
     int profile = 2;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "s|i", kwlist, &path, &profile)) return NULL;
     char err[256] = "";
-    W5Many *s = w5set_open(path, profile, err, sizeof err);
+    W5Many *s = NOGIL_P(w5set_open(path, profile, err, sizeof err));
     if (!s) { set_vcol_err(err); return NULL; }
     W5FileStats st;
     int rc = w5set_stats(s, &st, err, sizeof err);
@@ -4258,7 +4273,7 @@ static PyObject *py_col_info(PyObject *Py_UNUSED(self), PyObject *args, PyObject
     int profile = 2;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|i", kwlist, &path, &col_obj, &profile)) return NULL;
     char err[256] = "";
-    W5Many *s = w5set_open(path, profile, err, sizeof err);
+    W5Many *s = NOGIL_P(w5set_open(path, profile, err, sizeof err));
     if (!s) { set_vcol_err(err); return NULL; }
     int64_t idx = py_resolve_col_idx(s, col_obj);
     if (idx < 0) { w5set_close(s); return NULL; }
@@ -4307,7 +4322,7 @@ static PyObject *py_take(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     uint64_t nrows = 0, *row_ids = u64_from_py(ids_obj, &nrows);
     if (!row_ids) return NULL;
     char err[256] = "";
-    W5Many *s = w5set_open(path, profile, err, sizeof err);
+    W5Many *s = NOGIL_P(w5set_open(path, profile, err, sizeof err));
     if (!s) { free(row_ids); set_vcol_err(err); return NULL; }
 
     uint32_t nc = 0, *cidx = NULL;
@@ -4422,7 +4437,7 @@ static PyObject *py_filter(PyObject *Py_UNUSED(self), PyObject *args, PyObject *
     int match_all = 1, profile = 2;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|pi", kwlist, &path, &preds_obj, &match_all, &profile)) return NULL;
     char err[256] = "";
-    W5Many *s = w5set_open(path, profile, err, sizeof err);
+    W5Many *s = NOGIL_P(w5set_open(path, profile, err, sizeof err));
     if (!s) { set_vcol_err(err); return NULL; }
     W5Keep keep = {0}; W5Pred *preds; uint32_t np;
     if (parse_preds(s, preds_obj, &preds, &np, &keep)) { w5b_keep_free(&keep); w5set_close(s); return NULL; }
@@ -4452,7 +4467,10 @@ static PyObject *py_delete_rows(PyObject *Py_UNUSED(self), PyObject *args, PyObj
     PyWriteOpts wo;
     if (parse_write_opts(opts_obj, &wo) != 0) { free(row_ids); return NULL; }
     char err[256] = "";
-    int rc = w5_delete_rows(path, row_ids, (uint64_t)n, &wo.w, err, sizeof err);
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5_delete_rows(path, row_ids, (uint64_t)n, &wo.w, err, sizeof err);
+    Py_END_ALLOW_THREADS
     free_write_opts(&wo);
     free(row_ids);
     if (rc != 0) { set_vcol_err(err); return NULL; }
@@ -4471,7 +4489,10 @@ static PyObject *py_upsert(PyObject *Py_UNUSED(self), PyObject *args, PyObject *
     PyWriteOpts wo;
     if (parse_write_opts(opts_obj, &wo) != 0) { w5b_keep_free(&keep); return NULL; }
     char err[256] = "";
-    int rc = w5_upsert(path, key_col, in, nc, &wo.w, err, sizeof err);
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5_upsert(path, key_col, in, nc, &wo.w, err, sizeof err);
+    Py_END_ALLOW_THREADS
     free_write_opts(&wo);
     w5b_keep_free(&keep);
     if (rc != 0) { set_vcol_err(err); return NULL; }
@@ -4572,7 +4593,7 @@ static PyObject *py_versions(PyObject *Py_UNUSED(self), PyObject *args) {
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
     W5VersionInfo *v = NULL; uint32_t n = 0;
     char err[512] = "";
-    if (w5_versions(path, &v, &n, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_versions(path, &v, &n, err, sizeof err))) { set_vcol_err(err); return NULL; }
     PyObject *l = PyList_New(0);
     for (uint32_t k = 0; l && k < n; k++) {
         PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:L,s:O,s:z,s:z,s:z}", "version", (unsigned long long)v[k].version, "rows", (unsigned long long)v[k].rows, "bytes", (unsigned long long)v[k].bytes, "time", (long long)v[k].time, "pending", v[k].pending ? Py_True : Py_False, "what", v[k].what, "label", v[k].label, "scope", v[k].scope);
@@ -4613,7 +4634,7 @@ static PyObject *py_versions_pack(PyObject *Py_UNUSED(self), PyObject *args, PyO
 static PyObject *py_changes_pending(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL; uint64_t c = 0, b = 0; char err[512] = "";
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    if (w5_changes_pending(path, &c, &b, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_changes_pending(path, &c, &b, err, sizeof err))) { set_vcol_err(err); return NULL; }
     return Py_BuildValue("(KK)", (unsigned long long)c, (unsigned long long)b);
 }
 static PyObject *buf_result(int rc, WJBuf *b, const char *err) {
@@ -4652,7 +4673,7 @@ static PyObject *py_scope_save(PyObject *Py_UNUSED(self), PyObject *args) {
     if (!PyArg_ParseTuple(args, "ssO", &path, &name, &o)) return NULL;
     W5Scope sc = {0}; W5Keep k = {0}; char err[512] = "";
     if (parse_scope(o, &sc, &k)) { w5b_keep_free(&k); return NULL; }
-    int rc = w5_scope_save(path, name, &sc, err, sizeof err);
+    int rc = NOGIL(w5_scope_save(path, name, &sc, err, sizeof err));
     w5b_keep_free(&k);
     if (rc) { set_vcol_err(err); return NULL; }
     Py_RETURN_NONE;
@@ -4660,13 +4681,13 @@ static PyObject *py_scope_save(PyObject *Py_UNUSED(self), PyObject *args) {
 static PyObject *py_scope_drop(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL, *name = NULL; char err[512] = "";
     if (!PyArg_ParseTuple(args, "ss", &path, &name)) return NULL;
-    if (w5_scope_drop(path, name, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    if (NOGIL(w5_scope_drop(path, name, err, sizeof err))) { set_vcol_err(err); return NULL; }
     Py_RETURN_NONE;
 }
 static PyObject *py_scopes(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path = NULL; char err[512] = ""; WJBuf o = {0};
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    return buf_result(w5_scopes(path, &o, err, sizeof err), &o, err);
+    return buf_result(NOGIL(w5_scopes(path, &o, err, sizeof err)), &o, err);
 }
 
 static void py_arrow_schema_capsule_dtor(PyObject *cap) {
@@ -4693,7 +4714,7 @@ static PyObject *py_export_arrow_capsule(PyObject *Py_UNUSED(self), PyObject *ar
     int profile = 2, paths = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "s|OKOip", kwlist, &path, &cols_obj, &start, &count_obj, &profile, &paths)) return NULL;
     char err[256] = "";
-    W5Many *s = w5set_open(path, profile, err, sizeof err);
+    W5Many *s = NOGIL_P(w5set_open(path, profile, err, sizeof err));
     if (!s) { set_vcol_err(err); return NULL; }
     uint64_t rows = w5set_rows(s);
     uint64_t count = (count_obj == Py_None) ? (start < rows ? rows - start : 0) : (uint64_t)PyLong_AsUnsignedLongLong(count_obj);
@@ -4845,7 +4866,7 @@ static PyObject *py_arrow_stream(PyObject *Py_UNUSED(self), PyObject *args, PyOb
     if (s) {
         char err[512] = ""; int rc = -1;
         w5set_close(s);
-        if (st) rc = w5_arrow_stream(a.path, a.profile, a.version, &a.o, paths, st, err, sizeof err);
+        if (st) rc = NOGIL(w5_arrow_stream(a.path, a.profile, a.version, &a.o, paths, st, err, sizeof err));
         free(a.cols); w5b_keep_free(&a.keep);
         if (rc) { set_vcol_err(st ? err : "out of memory"); free(st); }
         else if (!(cap = PyCapsule_New(st, "arrow_array_stream", stream_capsule_dtor))) { st->release(st); free(st); }
@@ -4863,7 +4884,7 @@ static int blob_init(PyBlob *self, PyObject *args, PyObject *kw) {
     if (!PyArg_ParseTupleAndKeywords(args, kw, "sOK|iK", words, &path, &col, &row, &profile, &version)) return -1;
     if (self->busy) { PyErr_SetString(PyExc_RuntimeError, "another thread is using this object"); return -1; }
     blob_end(self); self->at = 0;
-    if (!(self->s = w5set_open_at(path, profile, version, err, sizeof err))) { set_vcol_err(err); return -1; }
+    if (!(self->s = NOGIL_P(w5set_open_at(path, profile, version, err, sizeof err)))) { set_vcol_err(err); return -1; }
     if (resolve_col(self->s, col, &c)) return -1;
     RUN(self, rc = w5blob_open(self->s, c, row, &self->b, NULL, err, sizeof err));
     if (rc) { if (rc > 0) PyErr_SetString(PyExc_ValueError, "the value is null"); else set_vcol_err(err); return -1; }
@@ -4918,7 +4939,7 @@ static int writer_init(PyWriter *self, PyObject *args, PyObject *kw) {
     if (o.mode < 0) { PyErr_SetString(PyExc_ValueError, "mode is new, append, upsert, update or delete"); return -1; }
     writer_end(self);
     if (parse_write_opts(opts, &self->wo)) return -1;                        /* what the options point to lives as long as the writer */
-    if (!(self->w = w5sw_open_opt(path, &self->wo.w, &o, err, sizeof err))) { set_vcol_err(err); return -1; }
+    if (!(self->w = NOGIL_P(w5sw_open_opt(path, &self->wo.w, &o, err, sizeof err)))) { set_vcol_err(err); return -1; }
     return 0;
 }
 #define WRITER(o) do { BUSY(o); if (!(o)->w) { PyErr_SetString(PyExc_ValueError, "the writer is closed"); return NULL; } } while (0)
@@ -5069,7 +5090,7 @@ static int db_text(PyObject *v, const char **out, PyObject **own) {
 static PyObject *db_rc(int rc, const char *err) { if (rc) return db_err(rc, err); Py_RETURN_NONE; }
 #define DB(o) do { BUSY(o); if (!(o)->d) { PyErr_SetString(PyExc_ValueError, "the database file is closed"); return NULL; } } while (0)
 
-static void db_dealloc(PyDb *self) { char e[200]; if (self->d) vdb_close(self->d, e, sizeof e); Py_TYPE(self)->tp_free((PyObject *)self); }
+static void db_dealloc(PyDb *self) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); Py_TYPE(self)->tp_free((PyObject *)self); }
 static int db_init(PyDb *self, PyObject *args, PyObject *kw) {
     static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", NULL};
     const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, rc; unsigned int wait = 0; char err[512] = "";
@@ -5077,7 +5098,7 @@ static int db_init(PyDb *self, PyObject *args, PyObject *kw) {
     if (self->busy || self->d) { PyErr_SetString(PyExc_RuntimeError, "this handle is in use"); return -1; }
     VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc};
     RUN(self, rc = vdb_open(path, &o, &self->d, err, sizeof err); if (!rc && use) rc = vdb_use(self->d, use, err, sizeof err));
-    if (rc) { char e[200]; if (self->d) vdb_close(self->d, e, sizeof e); self->d = NULL; db_err(rc, err); return -1; }
+    if (rc) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); self->d = NULL; db_err(rc, err); return -1; }
     return 0;
 }
 static PyObject *db_close(PyDb *self, PyObject *Py_UNUSED(ignored)) {
@@ -5535,7 +5556,7 @@ static PyObject *py_db_init(PyObject *Py_UNUSED(self), PyObject *args) {
     Py_END_ALLOW_THREADS
     return db_rc(rc, err);
 }
-static PyObject *py_db_is(PyObject *Py_UNUSED(self), PyObject *args) { const char *path; if (!PyArg_ParseTuple(args, "s", &path)) return NULL; return PyBool_FromLong(vdb_is(path)); }
+static PyObject *py_db_is(PyObject *Py_UNUSED(self), PyObject *args) { const char *path; if (!PyArg_ParseTuple(args, "s", &path)) return NULL; return PyBool_FromLong(NOGIL(vdb_is(path))); }
 static PyObject *py_db_backup(PyObject *Py_UNUSED(self), PyObject *args) {
     const char *path, *dst; char err[512] = ""; int rc;
     if (!PyArg_ParseTuple(args, "ss", &path, &dst)) return NULL;

@@ -663,7 +663,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (fold(path, sp, &fw, 0, 0, err, errlen)) goto out;
         if (!(s = *sp = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
     }
-    if (late) { int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) VCOL_FLOCK_SH(lk, "file"); int bad = w5box_state(path, &st, err, errlen); if (lk >= 0) { VCOL_FUNLOCK(lk); v9_close_fd(lk); } if (bad) goto out; }
+    if (late) { int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) lock_shared(lk, path, LOCK_READ_MS); int bad = w5box_state(path, &st, err, errlen); if (lk >= 0) { VCOL_FUNLOCK(lk); v9_close_fd(lk); } if (bad) goto out; }
     else if (w5box_state(path, &st, err, errlen)) goto out;
     if (w->versioned && w->version_label && !wj_utf8((const uint8_t *)w->version_label, strlen(w->version_label))) { edit_fail(err, errlen, "the label of a version has to be UTF-8"); goto out; }      /* it goes into JSON: other bytes would make the image unreadable */
     if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }

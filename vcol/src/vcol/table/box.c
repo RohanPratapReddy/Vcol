@@ -609,7 +609,7 @@ static inline W5Many *w5set_open_ex(const char *path, int profile, int take_lock
 /* version: as before that change (0: now); entry: as before that entry of the log (-1: all of it) */
 static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
     int box = w5box_is(path);
-    if (box < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
+    if (box < 0) { int e = errno; W5Trailer t; if (vt_is(path)) { if (!vt_trailer(path, &t, err, errlen)) { w5box_trailer_free(&t); box_fail(err, errlen, "%s: %s", path, strerror(e)); } } else box_fail(err, errlen, "%s: %s", path, strerror(e)); return NULL; }
     W5Many *s = (W5Many *)box_xcalloc(sizeof *s);
     s->path = v9_strdup(path);
     s->profile = profile;
@@ -637,7 +637,7 @@ static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t 
     (void)take_lock;
 #else
     int lk = take_lock ? v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1;
-    if (lk >= 0) VCOL_FLOCK_SH(lk, "file");
+    if (lk >= 0) lock_shared(lk, path, LOCK_READ_MS);
 #endif
     W5Trailer t;
     if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) v9_close_fd(lk); free(s->path); free(s); return NULL; }
@@ -701,22 +701,35 @@ static W5Many *open_when(const char *path, int profile, int take_lock, uint64_t 
         if (s) s->rfd = -2;
         return s;
     }
-    int rfd = table ? vt_readers(path) : -1;             /* before the state is looked at: from here on nothing it names is overwritten */
+    int rfd = -1;
     W5Many *s = NULL;
     int done = 0;
+    lib_fork_watch();
+    if (table) {                                                     /* no lock keeps a writer out: the state is looked at before and after, and what it names is not overwritten while .readers is held */
+        if ((rfd = vt_readers(path)) == -2) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
+        char *file = vt_file(path);
+        for (int k = 0; k < 200 && !done; k++) {
+            uint64_t a[4], b[4];
+            int known = vr_mark(file, a);
+            s = open_body(path, profile, 0, version, entry, err, errlen);
+            known = vr_mark(file, b) && known;
+            done = !known || (s ? a[0] == b[0] && a[1] == b[1] : !memcmp(a, b, sizeof a));      /* new commits do not matter, another file or WAL does */
+            if (!done) { w5set_close(s); s = NULL; v9_sleep_ms(k < 5 ? 0 : 1); }
+        }
+        free(file);
+    }
 #ifndef _WIN32
-    char *file = table ? vt_file(path) : v9_strdup(path);
-    for (int k = 0; k < 1000 && !done; k++) {
-        int lk = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    for (int k = 0; k < 1000 && !done && !table; k++) {
+        int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
         if (lk < 0) break;
-        int rc; while ((rc = VCOL_FLOCK_SH(lk, "file")) && errno == EINTR) {}
+        int rc = lock_shared(lk, path, LOCK_READ_MS);
+        if (rc == LK_BUSY || rc == LK_STOP) { v9_close_fd(lk); lock_said(rc, path, 0, 0, err, errlen); return NULL; }
         s = open_body(path, profile, 0, version, entry, err, errlen);
-        done = rc || same_file(lk, file);
+        done = rc || same_file(lk, path);
         if (!rc) VCOL_FUNLOCK(lk);
         v9_close_fd(lk);
         if (!done) { w5set_close(s); s = NULL; }
     }
-    free(file);
 #endif
     if (!done) s = open_body(path, profile, 0, version, entry, err, errlen);
     if (s) s->rfd = rfd; else if (rfd >= 0) v9_close_fd(rfd);

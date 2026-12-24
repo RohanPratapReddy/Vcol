@@ -10,6 +10,7 @@ int vcol_unlock_mutex(pthread_mutex_t *m);
 int vcol_lock_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until, const char *file, uint32_t line);      /* until NULL: for ever */
 int vcol_lock_file(int fd, int nonblock, const char *name, const char *file, uint32_t line);
 int vcol_lock_file_shared(int fd, const char *name, const char *file, uint32_t line);
+int vcol_lock_file_shared_nb(int fd, const char *name, const char *file, uint32_t line);
 int vcol_unlock_file(int fd);
 int vcol_lock_close(int fd);                                            /* v9_close_fd, which lets the lock go as well */
 void vcol_locks_report(WJBuf *out);                                    /* JSON: every name with its numbers, and the pairs taken in both orders */
@@ -20,6 +21,7 @@ uint64_t vcol_locks_mistakes(void);                                    /* how ma
 #define VCOL_COND_TIMEDWAIT(c, m, t) vcol_lock_wait(c, m, t, __FILE__, __LINE__)
 #define VCOL_FLOCK(fd, nonblock, name) vcol_lock_file(fd, nonblock, name, __FILE__, __LINE__)
 #define VCOL_FLOCK_SH(fd, name) vcol_lock_file_shared(fd, name, __FILE__, __LINE__)
+#define VCOL_FLOCK_SH_NB(fd, name) vcol_lock_file_shared_nb(fd, name, __FILE__, __LINE__)
 #define VCOL_FUNLOCK(fd) vcol_unlock_file(fd)
 #else
 #define VCOL_LOCK(m, name) pthread_mutex_lock(m)
@@ -28,6 +30,7 @@ uint64_t vcol_locks_mistakes(void);                                    /* how ma
 #define VCOL_COND_TIMEDWAIT(c, m, t) pthread_cond_timedwait(c, m, t)
 #define VCOL_FLOCK(fd, nonblock, name) v9_flock_ex(fd, nonblock)
 #define VCOL_FLOCK_SH(fd, name) v9_flock_sh(fd)
+#define VCOL_FLOCK_SH_NB(fd, name) v9_flock_sh_nb(fd)
 #define VCOL_FUNLOCK(fd) v9_funlock(fd)
 #endif
 #endif

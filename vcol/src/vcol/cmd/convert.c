@@ -56,7 +56,7 @@ static int c_import(CArgs *a) {
         }
         free(own); free(name);
     }
-    if (!rc) c_note("%llu rows, %u columns", (unsigned long long)b.rows, b.n);
+    if (!rc) c_note("%s, %s", c_n(b.rows, "row"), c_n(b.n, "column"));
     vu_batch_free(&b);
     return rc;
 }

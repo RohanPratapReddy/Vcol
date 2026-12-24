@@ -305,7 +305,7 @@ static int sh_command(CShell *h, const char *line) {
         if (*w == 'l') { if (!(r = vdb_db_list(q->d, &b, err, sizeof err))) c_list(q->form, &b, NULL, dbs); }
         else if (*w == 'u') r = *arg ? vdb_use(q->d, arg, err, sizeof err) : 0;
         else if (!*arg) { if (!(r = vdb_tables(q->d, &b, err, sizeof err))) c_list(q->form, &b, NULL, tables); }
-        else { char *at = vdb_address(c_path(q->file), vdb_using(q->d), arg); rc = c_schema_show(q->form, at); free(at); }
+        else { char *at = vdb_address(c_path(q->file), vdb_using(q->d), arg); rc = c_schema_show(q->form, at, 0); free(at); }
         if (r) rc = c_say(r, "%s", err);
         free(b.p);
     }

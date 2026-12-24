@@ -22,7 +22,7 @@ static void sq_utf8(Sq *q, uint32_t c) {
 static void sq_quoted(Sq *q, int end, int esc) {
     for (;;) {
         int c = cv_get(q->in);
-        if (c < 0) { SQ_NO(VU_E_CORRUPT, "the dump ends inside a quoted text"); return; }
+        if (c < 0) { SQ_NO(VU_E_CORRUPT, "the text ends inside a quoted text"); return; }
         if (c == end) { if (cv_peek(q->in, 0) != end) return; cv_get(q->in); sq_c(q, end); continue; }
         if (c != '\\' || !esc) { sq_c(q, c); continue; }
         c = cv_get(q->in);
@@ -57,7 +57,7 @@ static int sq_space(Sq *q) {                                         /* spaces a
             else if (c == '/' && d == '*' && q->kind == VDB_POSTGRES) { cv_get(q->in); deep++; }
             else if (run && q->cond->n < q->in->max) { uint8_t b = (uint8_t)c; wjb_put(q->cond, &b, 1); }
         }
-        if (deep) { SQ_NO(VU_E_CORRUPT, "the dump ends inside a comment"); return -1; }
+        if (deep) { SQ_NO(VU_E_CORRUPT, "the text ends inside a comment"); return -1; }
         if (run) {                                                   /* !40101 SET ..: a setting of the session, no loss */
             uint64_t k = from + 1;
             while (k < q->cond->n && (isdigit(q->cond->p[k]) || isspace(q->cond->p[k]))) k++;
@@ -119,7 +119,7 @@ static int sq_next(Sq *q) {
         while (n < 65 && (c = cv_get(q->in)) >= 0) { tag[n++] = (char)c; if (c == '$') break; }
         uint64_t hit = 0;
         while (hit < n && (c = cv_get(q->in)) >= 0) { sq_c(q, c); hit = 0; if (c == '$' && q->s.n >= n && !memcmp(q->s.p + q->s.n - n, tag, n)) hit = n; }
-        if (hit == n) q->s.n -= n; else SQ_NO(VU_E_CORRUPT, "the dump ends inside a quoted text");
+        if (hit == n) q->s.n -= n; else SQ_NO(VU_E_CORRUPT, "the text ends inside a quoted text");
         q->t = SQ_STR;
     } else {
         cv_get(q->in); sq_c(q, c);
@@ -778,7 +778,7 @@ static int sq_copy(SqDump *s) {                                      /* COPY t (
             b.n = 0;
             for (;;) {
                 ch = cv_get(q->in);
-                if (ch < 0) { rc = SQ_NO(VU_E_CORRUPT, "table '%s': the dump ends inside its rows", t->name); break; }
+                if (ch < 0) { rc = SQ_NO(VU_E_CORRUPT, "table '%s': the text ends inside its rows", t->name); break; }
                 if (ch == '\t') break;
                 if (ch == '\n') { end = 1; break; }
                 if (ch == '\\') {

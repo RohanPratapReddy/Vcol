@@ -10,6 +10,7 @@
  *   open.c     which table of which file, and how it is opened                        dbs.c      init db backup vacuum checkpoint
  *   doc.c      the text of document commands -> JSON, and answers                     history.c  log restore fold versions
  *   query.c    query sql doc key                                                      safety.c   verify repair keygen sign check seal unseal audit
+ *   more.c     paste get sum rules note scope dataset
  *   shell.c    shell: the same, line by line                                          cmd.c      the list of commands, help, completion, main
  *
  * Text from files can hold bytes that change a terminal. Everything that goes to one passes c_clean first. */
@@ -94,7 +95,7 @@ static const char *c_path(const char *utf8);                                    
 enum { CP_AUTO, CP_TABLE, CP_TSV, CP_CSV, CP_JSON };
 enum { CT_NULL, CT_NUMBER, CT_BOOL, CT_TEXT, CT_JSON, CT_BYTES };
 typedef struct {
-    FILE *f; int form, tty, wide, header, open;
+    FILE *f; int form, tty, wide, header, named, open;
     uint32_t nc; char **name; uint32_t at;
     WJBuf line, held, tmp;                                                         /* held: the cells of rows that wait for their widths */
     uint64_t *end; uint8_t *type; uint64_t ncell, cap;
@@ -108,6 +109,7 @@ static void c_out(COut *o, int type, const void *p, uint64_t n);
 static void c_outf(COut *o, int type, const char *format, ...);
 static void c_out_json(COut *o, const char *json, uint64_t n);                      /* a JSON value as a cell of its kind */
 static void c_out_close(COut *o);
+static void c_out_drop(COut *o);                                                    /* the same when there was nothing to say: not even the names */
 static const char *c_size(uint64_t bytes, char out[24]);
 
 /* ---- tables (open.c) */

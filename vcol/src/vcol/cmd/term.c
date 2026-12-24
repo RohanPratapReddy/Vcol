@@ -151,6 +151,7 @@ static void c_tell(const char *before, const char *format, va_list ap) {
     WJBuf raw = {NULL, 0, 0}, b = {NULL, 0, 0};
     char t[2048];
     vsnprintf(t, sizeof t, format, ap);
+    for (char *p = t; *p; p++) if (*p == '\x1f') *p = ':';               /* the address of a table: shop.vcol:main:orders */
     c_put(&raw, t);
     for (uint64_t k = 0, from = 0; k <= raw.n; k++) if (k == raw.n || raw.p[k] == '\n') { if (from) c_put(&b, "\n"); c_clean(raw.p + from, k - from, 0, &b); from = k + 1; }      /* line ends of our own stay */
     fflush(stdout);
@@ -196,6 +197,15 @@ static int c_sure(const char *format, ...) {
     char t[16];
     if (!fgets(t, sizeof t, stdin) || (t[0] != 'y' && t[0] != 'Y')) { fputs("Nothing was done\n", stderr); return 0; }
     return 1;
+}
+
+/* "1 row", "2 rows", for messages. Two at a time */
+static const char *c_n(uint64_t n, const char *what) {
+    static char t[2][64];
+    static int at;
+    char *o = t[at++ & 1];
+    snprintf(o, 64, "%llu %s%s", (unsigned long long)n, what, n == 1 ? "" : "s");
+    return o;
 }
 
 /* the whole of a file, or of standard input for "-" */

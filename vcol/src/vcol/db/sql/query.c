@@ -1302,6 +1302,7 @@ static int qx_join(QRun *r, const QPlan *p, uint32_t k, QFrame *f, XVal *row, XM
             next[q] = added ? UINT64_MAX : head[h]; head[h] = q;
         }
     }
+    uint64_t tried = 0;
     for (uint64_t q = 0; q < left->n && !rc; q++) {
         const uint64_t *tup = left->t + q * left->w;
         int found = 0, all = !nh, null = 0;
@@ -1312,6 +1313,7 @@ static int qx_join(QRun *r, const QPlan *p, uint32_t k, QFrame *f, XVal *row, XM
         int64_t h = !rc && !all && !null ? w5map_get(&map, key.p, key.n) : -1;
         for (uint64_t i = all ? 0 : h < 0 ? UINT64_MAX : head[h]; !rc && !null && i < nr; i = all ? i + 1 : next[i]) {
             int ok = 1;
+            if (!(++tried & 4095) && (rc = qr_stop(r))) break;        /* without an equality every pair is looked at */
             if (t->w) memcpy(row + t->base, t->rows.v + i * t->w, t->w * sizeof *row);
             for (uint32_t z = 0; z < nt && ok; z++) ok = x_true(&c, test[z]);
             xm_clear(&tmp);

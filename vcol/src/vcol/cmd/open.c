@@ -83,12 +83,13 @@ static int c_db_close(Vdb *d, int rc) {
 static void c_tabs_free(CTabs *t) { for (uint32_t k = 0; k < t->n; k++) free(t->p[k]); free(t->p); memset(t, 0, sizeof *t); }
 static void c_tabs_add(CTabs *t, char *p) { t->p = (char **)c_more(t->p, (t->n + 1) * sizeof *t->p); t->p[t->n++] = p; }
 
+static int c_norows;                                                   /* the last table that c_which found has no rows: there is nothing to open */
 /* the database and the table that are meant. parts: a list of its partitions, or NULL */
 static int c_which(const CArgs *a, const char *file, char **out, CTabs *parts) {
     const char *t = c_opt(a, "table"), *db = c_opt(a, "db"), *p = c_path(file);
     char err[512] = "", *own = NULL;
     int rc = CX_OK, r;
-    *out = NULL;
+    *out = NULL; c_norows = 0;
     if (vdb_is(p) != 1) {
         if (t || db) return c_say(VU_E_ARG, "%s holds one table and no databases: leave --table and --db out", file);
         *out = c_dup(p, strlen(p));
@@ -114,11 +115,13 @@ static int c_which(const CArgs *a, const char *file, char **out, CTabs *parts) {
             free(m);
         }
         const char *use = vdb_using(d);
-        if (!n && !t) rc = c_say(VU_E_NOTFOUND, "%s: there is no table in database '%s'", file, use);
+        if (t && hit < 0 && !strchr(t, '#')) rc = c_say(VU_E_NOTFOUND, "%s: there is no table '%s' in database '%s'%s%.*s", file, t, use, n ? ", but: " : "", (int)names.n, n ? (const char *)names.p : "");
+        else if (!n && !t) rc = c_say(VU_E_NOTFOUND, "%s: there is no table in database '%s'", file, use);
         else if (hit < 0 && !t) rc = c_say(VU_E_ARG, "%s: which table? --table with one of: %.*s", file, (int)names.n, (const char *)names.p);
         else {
             char *name = hit >= 0 ? c_member_text(&w, hit, "name") : c_dup(t, strlen(t));      /* one that is not in the list can be a partition, a#p1; else the library says it is not there */
             *out = vdb_address(p, use, name);
+            c_norows = hit >= 0 && vdb_rows(d, name, err, sizeof err) == 0;
             if (parts && hit >= 0 && c_member_num(&w, hit, "partitions")) {
                 WJBuf q = {NULL, 0, 0};
                 WJDoc y;
@@ -147,6 +150,17 @@ static int c_tables(const CArgs *a, const char *file, CTabs *t) {
     int rc = c_which(a, file, &one, t);
     if (!rc && !t->n) c_tabs_add(t, one); else free(one);
     return rc;
+}
+
+static const char *c_kind(const char *p) {
+    int v;
+    uint8_t m[8] = {0};
+    if (vdb_is(p) == 1) return "database";
+    if (w5box_is(p) == 1) return "table in several segments";
+    if ((v = vu_is_vcol(p)) == 1) return "table";
+    FILE *f = fopen(p, "rb");
+    if (f) { size_t n = fread(m, 1, 8, f); fclose(f); if (n == 8 && !memcmp(m, "VCOLSEAL", 8)) return "encrypted"; }
+    return NULL;
 }
 
 /* 32 secret bytes: as they are, or as 64 hex digits */
@@ -183,13 +197,16 @@ static W5Many *c_open(const CArgs *a, const char *address, int *rc) {
         const char *keys[1] = {key ? c_path(key) : NULL};
         W5SafeOpt o;
         memset(&o, 0, sizeof o);
-        o.keys = keys; o.nkeys = key != NULL; o.secret = secret ? sec : NULL;
+        o.keys = key ? keys : NULL; o.nkeys = key != NULL; o.secret = secret ? sec : NULL;
         s = w5set_open_safe(address, &o, fp, err, sizeof err);
         if (s && *fp) c_note("signed by %s", fp);
     } else if (secret) s = w5set_open_sealed(address, sec, 2, err, sizeof err);
     else s = w5set_open_at(address, 2, c_num(a, "at", 0), err, sizeof err);
     memset(sec, 0, sizeof sec);
-    if (!s) *rc = c_w5(err);
+    if (!s) {
+        *rc = c_w5(err);
+        if (!secret && !c_has(a, "untrusted") && strstr(err, "bad footer")) { const char *k = c_kind(address); c_note(k && !strcmp(k, "encrypted") ? "the file is encrypted: --secret-file" : "if the file has a signature inside: --untrusted, with --key"); }
+    }
     return s;
 }
 static W5Write c_write(const CArgs *a, uint64_t *made) {

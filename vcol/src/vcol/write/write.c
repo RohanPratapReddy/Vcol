@@ -198,10 +198,10 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     /* ---- the file */
     char tmp[4096];
     uint8_t rnd[8];
-    if (v9_random_bytes(rnd, 8) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); return -1; }
+    if (v9_random_bytes(rnd, 8) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); goto none; }
     snprintf(tmp, sizeof tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
     int fd = w5_sink ? -1 : v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
-    if (fd < 0 && !w5_sink) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); return -1; }
+    if (fd < 0 && !w5_sink) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); goto none; }
     int bad = 0;
     uint64_t start = hlen + FOOT + meta.n, at = start;
     bad |= put_all(fd, hlen + FOOT, meta.p, meta.n);
@@ -357,6 +357,12 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     W5Buf *all[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &hashes, &dirs, &mbody, &meta, &recs, &area, &master, &foot, &body, &hd};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) w5buf_free(all[k]);
     return bad ? -1 : 0;
+none:
+    {
+        W5Buf *made[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &hashes, &dirs, &mbody, &meta};
+        for (size_t k = 0; k < sizeof made / sizeof *made; k++) w5buf_free(made[k]);
+    }
+    return -1;
 }
 
 /* One whole write: sort by a column, build the stored columns, encode, assemble (vcol.v5.write). */

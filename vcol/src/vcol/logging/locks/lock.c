@@ -121,6 +121,12 @@ int vcol_lock_file_shared(int fd, const char *name, const char *file, uint32_t l
     errno = e;
     return rc;
 }
+int vcol_lock_file_shared_nb(int fd, const char *name, const char *file, uint32_t line) {
+    int rc = v9_flock_sh_nb(fd), e = errno;
+    if (!rc) vlog_lock_after(NULL, fd, name, (VlogAt){file, line}, 0);
+    errno = e;
+    return rc;
+}
 /* the number is turned on before the descriptor can be given to somebody else */
 static void vlog_file_gone(int fd) { if (fd < 0) return; vlog_lock_gone(NULL, fd); __atomic_fetch_add(vlog_turn_of(fd), 1, __ATOMIC_ACQ_REL); }
 int vcol_unlock_file(int fd) { vlog_file_gone(fd); return v9_funlock(fd); }

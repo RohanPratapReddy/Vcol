@@ -46,13 +46,13 @@ static int c_repair(CArgs *a) {
     if (w5_fec_pct(f)) {                                               /* with correction data: first what was overwritten */
         if (fix && backup) { int r = vu_copy(f, c_path(backup), VU_CREATE, err, sizeof err); if (r) return c_say(r, "%s", err); backup = NULL; }
         if (w5_fec_repair(f, fix, &bad, err, sizeof err)) return c_w5(err);
-        if (bad) c_note("%u damaged pieces%s", bad, fix ? " put right" : ": --fix puts them right");
+        if (bad) c_note("%s%s", c_n(bad, "damaged piece"), fix ? " put right" : ": --fix puts them right");
     }
     uint64_t cut = 0;
     if (w5box_repair(f, fix, backup ? c_path(backup) : NULL, status, sizeof status, &cut, err, sizeof err)) return c_w5(err);
     fprintf(c_file ? c_file : stdout, "%s\n", status);
     if (!strcmp(status, "repairable")) c_note("it ends in the middle of a change; whole up to byte %llu. --fix cuts the rest off", (unsigned long long)cut);
-    return !strcmp(status, "ok") || !strncmp(status, "repaired", 8) ? bad && !fix ? CX_NONE : CX_OK : !strcmp(status, "repairable") ? CX_NONE : CX_CORRUPT;
+    return !strcmp(status, "ok") || !strncmp(status, "repaired", 8) ? bad && !fix ? CX_NONE : CX_OK : !strncmp(status, "repairable", 10) ? CX_NONE : CX_CORRUPT;
 }
 static int c_keygen(CArgs *a) {
     char err[512] = "", fp[65] = "";
@@ -109,7 +109,7 @@ static int c_check(CArgs *a) {
         W5Many *s = w5set_open_safe(f, &o, fp, err, sizeof err);
         if (!s) { c_say(VU_E_CORRUPT, "%s", err); return CX_CORRUPT; }
         w5set_close(s);
-        if (*attr) c_note("%s", attr);
+        if (*attr) { size_t n = strlen(attr); while (n && attr[n - 1] == '\n') attr[--n] = 0; c_note("%s", attr); }
     } else if (w5_check_sig(f, c_path(key), sig ? c_path(sig) : NULL, fp, err, sizeof err)) { c_say(VU_E_CORRUPT, "%s", err); return CX_CORRUPT; }
     fprintf(c_file ? c_file : stdout, "%s\n", fp);
     return CX_OK;

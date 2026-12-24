@@ -10,6 +10,7 @@
 #include "doc.c"
 #include "query.c"
 #include "shell.c"
+#include "more.c"
 #include "dbs.c"
 #include "history.c"
 #include "safety.c"
@@ -34,12 +35,13 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
         {0, "count", CO_FLAG, NULL, "only how many rows"}, {'n', "number", CO_FLAG, NULL, "with the number of every row"}, O_LIMIT('m'), O_READ, O_END},
     co_find[] = {O_TABLE, O_WHERE, O_COLS, O_LIMIT('m'), O_READ, O_END}, co_wc[] = {O_TABLE, O_WHERE, O_READ, O_END},
     co_stat[] = {O_TABLE, {0, "deep", CO_FLAG, NULL, "read the values too: nulls, the smallest and the largest"}, O_END}, co_ls[] = {O_TABLE, {'R', "recursive", CO_FLAG, NULL, "folders inside as well"}, O_END},
-    co_schema[] = {O_TABLE, {0, "rules", CO_FLAG, NULL, "also the rules of a database file: keys, checks, defaults"}, O_END}, co_none[] = {O_END},
+    co_schema[] = {O_TABLE, {0, "rules", CO_FLAG, NULL, "also the rules of a database file: keys, checks, defaults"}, {0, "personal", CO_FLAG, NULL, "columns that look like personal data; a guess"}, O_END}, co_none[] = {O_END},
     co_diff[] = {O_TABLE, O_LIMIT('n'), {0, "schema", CO_FLAG, NULL, "only the columns"}, {0, "from", CO_NUM, "VERSION", "with one file: what changed since"}, {0, "to", CO_NUM, "VERSION", ".. until (now)"}, O_SCOPE, O_READ, O_END},
     co_append[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or jsonl, when the name does not say it"}, {'k', "key", CO_TEXT, "COLUMN", "rows with a value that is there already replace the old ones"}, O_CHANGE, O_END},
     co_set[] = {O_TABLE, O_PICK, O_CHANGE, O_END}, co_rm[] = {O_TABLE, O_PICK, O_COLS, {0, "drop", CO_FLAG, NULL, "the whole table of a database file"}, O_CHANGE, O_END},
     co_mv[] = {O_TABLE, {0, "rename-table", CO_FLAG, NULL, "a table, not a column"}, {0, "rename-db", CO_FLAG, NULL, "a database"}, O_END},
-#define O_MAKE {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "safe", CO_FLAG, NULL, "a file that --untrusted can check"}, {0, "hashes", CO_FLAG, NULL, "with SHA-256 of its parts (safe files)"}, O_FORCE
+#define O_MAKE {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "safe", CO_FLAG, NULL, "a file that --untrusted can check"}, {0, "hashes", CO_FLAG, NULL, "with SHA-256 of its parts (safe files)"}, \
+    {0, "mask", CO_TEXT, "COL=HOW,..", "hide values: null, fixed (***), last4, hash"}, {0, "mask-key", CO_TEXT, "FILE", "the secret of hash: the same value and key, the same hash"}, O_FORCE
     co_cp[] = {O_TABLE, O_COLS, O_WHERE, O_READ, O_MAKE, O_END}, co_split[] = {O_TABLE, O_LIMIT('n'), O_END},
     co_import[] = {{'t', "table", CO_TEXT, "[DB.]TABLE", "as this table of a database file"}, {0, "db", CO_TEXT, "NAME", "into this database"}, {0, "from", CO_TEXT, "FORMAT", "csv, jsonl, or the dump of postgres, mysql, sqlite, mongo, redis"},
         {0, "strict", CO_FLAG, NULL, "a dump: stop at what cannot be taken over"}, {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, O_END},
@@ -48,7 +50,7 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
     co_init[] = {{0, "db", CO_TEXT, "NAME", "the name of its first database (main)"}, O_END},
     co_db[] = {{0, "db", CO_TEXT, "NAME", "attach: the database of the other file; to-plain: that of the table"}, {0, "as", CO_TEXT, "NAME", "attach: under this name"}, {0, "copy", CO_FLAG, NULL, "detach: it stays here as well"}, O_END},
     co_log[] = {O_TABLE, O_LIMIT('n'), O_END}, co_restore[] = {O_TABLE, O_SCOPE, O_CHANGE, O_END},
-    co_fold[] = {O_TABLE, {0, "if-changes", CO_NUM, "N", "only when it has N changes or more"}, O_END},
+    co_fold[] = {O_TABLE, {0, "if-changes", CO_NUM, "N", "only when it has N changes or more"}, {0, "storage", CO_TEXT, "JSON", "how a table of a database file is stored from now on: {\"layout\":\"chunked\",\"level\":9}"}, O_END},
     co_versions[] = {O_TABLE, O_LIMIT('n'), {0, "drop-before", CO_NUM, "VERSION", "delete the versions below it"}, {0, "pack", CO_FLAG, NULL, "store them smaller"}, {0, "scopes", CO_FLAG, NULL, "their scopes"}, O_END},
 #define O_KEY(help) {'k', "key", CO_TEXT, "FILE", help}
 #define O_SECRET {0, "secret-file", CO_TEXT, "FILE", "the secret: 32 bytes, or 64 hex digits"}
@@ -62,6 +64,13 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
     co_query[] = {O_FROM_FILE, O_STYLE, O_DOCS, O_LANGUAGE, O_END}, co_sql[] = {O_FROM_FILE, O_STYLE, O_LANGUAGE, O_END}, co_doc[] = {O_FROM_FILE, O_DOCS, O_LANGUAGE, O_END},
     co_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_LANGUAGE, O_END},
     co_shell[] = {{0, "doc", CO_FLAG, NULL, "begin with documents"}, {0, "key", CO_FLAG, NULL, "begin with keys"}, O_STYLE, O_DOCS, O_LANGUAGE, {0, "history", CO_TEXT, "FILE", "keep what is typed in FILE"}, O_END};
+static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or jsonl, when the name does not say it"}, O_CHANGE, O_END}, co_get[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "its column"}, {0, "row", CO_TEXT, "N", "its row; the first one is 0"}, O_READ, O_END},
+    co_sum[] = {{'c', "check", CO_FLAG, NULL, "the files are lists that this command wrote: are the sums still right?"}, O_END}, co_rules[] = {O_TABLE, {'f', "file", CO_TEXT, "FILE", "the new rules, - is standard input"}, O_END},
+    co_note[] = {O_TABLE, {'f', "file", CO_TEXT, "FILE", "the new note, - is standard input"}, {0, "remove", CO_FLAG, NULL, "take the note away"}, O_END},
+    co_scope[] = {O_TABLE, O_COLS, O_WHERE, {0, "row", CO_TEXT, "0,5,10-19", "these rows; the first one is 0"}, {0, "drop", CO_FLAG, NULL, "forget the scope"}, O_END},
+    co_dataset[] = {{0, "at", CO_NUM, "STATE", "list: an older state"}, {0, "id", CO_TEXT, "NAME", "add: a delivery that counts only once"}, {0, "digest", CO_FLAG, NULL, "add: with the SHA-256 of the files"}, {0, "size", CO_NUM, "BYTES", "compact: up to this size, like 256M"},
+        {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
+    co_version[] = {{0, "all", CO_FLAG, NULL, "also what this build can do"}, O_END};
 static int c_help(CArgs *a);
 static int c_version(CArgs *a);
 static int c_completion(CArgs *a);
@@ -80,12 +89,14 @@ static const CCmd c_cmds[] = {
     {"grep", "Search", "PATTERN FILE...", "rows in which a value fits a pattern", ". [a-z] * + ? ^ $ | \\d \\w \\s. Ends with 1 when there is none.\nvcol grep -i \"^ann\" people.vcol -c name", co_grep, 2, ANY, 0, c_grep},
     {"find", "Search", "FILE... -w CONDITION", "rows that meet a condition, with their numbers", "= != < <= > >= ^= (begins with), between A and B, is null, is not null; joined by and, or by or.\nWhere < and > mean something else: lt le gt ge eq ne.", co_find, 1, ANY, CF_FILES, c_find_cmd},
     {"cut", "Search", "FILE... -c COLUMNS", "some of the columns", NULL, co_cat, 1, ANY, CF_FILES, c_cut},
+    {"get", "Search", "FILE -c COLUMN --row N", "one value as it is: a stored file, a long text", "vcol get photos.vcol -c image --row 3 -o photo.jpg", co_get, 1, 1, 0, c_get_cmd},
     {"query", "Query", "FILE [COMMAND]", "SQL or a document command, whichever it is", "vcol query shop.vcol \"SELECT * FROM orders\"\nvcol query shop.vcol \"db.orders.find({price: {$gt: 10}})\"\nCommands work on .vcol database files only.", co_query, 1, ANY, 0, c_query},
     {"sql", "Query", "FILE [COMMAND]", "SQL", "vcol sql shop.vcol \"SELECT * FROM orders WHERE id = $1\" -p 7\nvcol sql shop.vcol --tx -f changes.sql", co_sql, 1, ANY, 0, c_sql},
     {"doc", "Query", "FILE [COMMAND]", "commands for documents", "vcol doc shop.vcol \"db.orders.find({price: {$gt: 10}}).sort({price: -1}).limit(5)\"\nvcol doc shop.vcol \"{count: 'orders'}\"", co_doc, 1, ANY, 0, c_doc},
     {"key", "Query", "FILE [COMMAND ARGUMENT...]", "commands for keys and values", "vcol key shop.vcol SET name Ann\nvcol key shop.vcol GET name\nOptions stand before FILE.", co_key, 1, ANY, CF_RAW, c_key},
     {"shell", "Query", "FILE", "all of these, line by line", NULL, co_shell, 1, 1, 0, c_shell},
     {"append", "Change", "FILE [SOURCE...]", "add rows from CSV, JSON lines, .vcol or standard input", NULL, co_append, 1, ANY, 0, c_append},
+    {"paste", "Change", "FILE SOURCE", "add columns from CSV or JSON lines, row by row", NULL, co_paste, 2, 2, 0, c_paste},
     {"set", "Change", "FILE COLUMN=VALUE...", "change values; COLUMN:=null makes nulls", "vcol set shop.vcol -t orders state=sent -w \"id = 7\"", co_set, 2, ANY, 0, c_set},
     {"rm", "Change", "FILE", "delete rows, columns or a table, never the file", NULL, co_rm, 1, 1, 0, c_rm},
     {"mv", "Change", "FILE OLD NEW", "another name for a column, a table or a database", NULL, co_mv, 3, 3, 0, c_mv},
@@ -100,12 +111,17 @@ static const CCmd c_cmds[] = {
     {"backup", "Databases", "FILE NEW", "a copy while others work with it", NULL, co_none, 2, 2, 0, c_backup},
     {"vacuum", "Databases", "FILE [NEW]", "give free space back", NULL, co_none, 1, 2, 0, c_vacuum},
     {"checkpoint", "Databases", "FILE", "what is in the WAL goes into the file", NULL, co_none, 1, 1, 0, c_checkpoint},
+    {"rules", "Databases", "FILE [JSON]", "show or replace the rules of a table: keys, checks, defaults", NULL, co_rules, 1, 2, 0, c_rules},
+    {"note", "Databases", "FILE [JSON]", "what is kept beside the file about a table or the database", NULL, co_note, 1, 2, 0, c_note_cmd},
+    {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.", co_dataset, 1, ANY, 0, c_dataset},
     {"log", "Versions", "FILE", "the versions that were kept (--keep)", NULL, co_log, 1, 1, 0, c_log},
     {"restore", "Versions", "FILE VERSION", "back to what it was before a change", NULL, co_restore, 2, 2, 0, c_restore},
     {"fold", "Versions", "FILE", "write changes into the columns, for faster reading", NULL, co_fold, 1, 1, 0, c_fold},
     {"versions", "Versions", "FILE", "list, delete or pack versions", NULL, co_versions, 1, 1, 0, c_versions},
+    {"scope", "Versions", "FILE [NAME]", "name some rows and columns, for versions of their own", NULL, co_scope, 1, 2, 0, c_scope},
     {"verify", "Safety", "FILE...", "is every byte as it was written?", NULL, co_verify, 1, ANY, CF_FILES, c_verify},
     {"repair", "Safety", "FILE", "say what is damaged, and mend it with --fix", NULL, co_repair, 1, 1, 0, c_repair},
+    {"sum", "Safety", "FILE...", "SHA-256 of files, as sha256sum writes it", NULL, co_sum, 1, ANY, CF_FILES, c_sum},
     {"keygen", "Safety", "NAME", "a pair of keys, NAME.key and NAME.pub", NULL, co_keygen, 1, 1, 0, c_keygen},
     {"sign", "Safety", "FILE -k KEY", "sign a file", NULL, co_sign, 1, 1, 0, c_sign},
     {"check", "Safety", "FILE -k KEY", "is the signature right?", NULL, co_check, 1, 1, 0, c_check},
@@ -114,7 +130,7 @@ static const CCmd c_cmds[] = {
     {"audit", "Safety", "verify FILE", "is an audit trail whole and unchanged?", NULL, co_audit, 2, 2, 0, c_audit},
     {"help", "Program", "[COMMAND]", "this list, or one command", NULL, co_none, 0, 1, 0, c_help},
     {"completion", "Program", "bash|zsh|fish|powershell", "a script that lets Tab complete commands", "bash: eval \"$(vcol completion bash)\"   zsh: the same with zsh\nfish: vcol completion fish | source\nPowerShell: vcol completion powershell | Out-String | Invoke-Expression", co_none, 1, 1, 0, c_completion},
-    {"version", "Program", "", "the version of this program", NULL, co_none, 0, 0, 0, c_version},
+    {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
 };
 #define C_NCMD (sizeof c_cmds / sizeof *c_cmds)
 static const CCmd *c_cmd(const char *name) { for (size_t k = 0; k < C_NCMD; k++) if (!strcmp(c_cmds[k].name, name)) return &c_cmds[k]; return NULL; }
@@ -162,7 +178,11 @@ static int c_help(CArgs *a) {
           "Ends with 0: done, 1: nothing found, or different, 2: wrong use, 3: failed, 4: not there, 5: busy, try again, 6: damaged, 7: not allowed, 8: the data does not fit\n", f);
     return CX_OK;
 }
-static int c_version(CArgs *a) { (void)a; fprintf(c_file ? c_file : stdout, "vcol %s\n", C_VERSION); return CX_OK; }
+static int c_version(CArgs *a) {
+    fprintf(c_file ? c_file : stdout, "vcol %s\n", C_VERSION);
+    if (a && c_has(a, "all")) { WJBuf b = {NULL, 0, 0}; fprintf(c_file ? c_file : stdout, "library %s\n", w5_version()); vu_capabilities_json(&b); c_json_line(&b); free(b.p); }
+    return CX_OK;
+}
 
 /* ================================================================ Tab in a shell
  *
@@ -237,7 +257,14 @@ static int c_run(CArgs *a) {
         if (!there || V9_ISREG(st.st_mode)) { if ((r = vu_stage_open(p, &g, err, sizeof err))) return c_say(r, "%s", err); staged = 1; p = g.tmp; }
         if (!(c_file = fopen(p, "wb"))) { r = errno; if (staged) vu_stage_abort(&g); return c_say(vu_classify(r, NULL), "%s: %s", out, strerror(r)); }
     }
+    if (c_has(a, "metrics")) {                                         /* the library counts while its log runs; VCOL_LOG may have started it */
+        vcol_log_config l;
+        memset(&l, 0, sizeof l);
+        l.size = sizeof l; l.no_output = 1; l.sync = 1;
+        if ((r = vcol_log_init(&l, err, sizeof err)) && r != VU_E_EXISTS) c_note("--metrics: %s", err);
+    }
     rc = c_has(a, "help") ? c_help_of(a->cmd) : a->cmd->run(a);
+    if (c_has(a, "metrics")) { WJBuf b = {NULL, 0, 0}; vcol_log_metrics(1, &b); fflush(stdout); fwrite(b.p, 1, (size_t)b.n, stderr); free(b.p); }
     if (c_file) {
         int bad = ferror(c_file);
         bad |= fclose(c_file) != 0;

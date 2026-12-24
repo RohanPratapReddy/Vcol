@@ -24,8 +24,12 @@ static void c_out_open(COut *o, int form, uint32_t nc, const char *const *names)
     o->name = (char **)c_get((nc + 1) * sizeof *o->name);
     o->w = (uint32_t *)c_get((nc + 1) * sizeof *o->w);
     for (uint32_t k = 0; k < nc; k++) o->name[k] = c_dup(names[k], strlen(names[k]));
-    if (o->form == CP_TABLE || o->form == CP_JSON || !o->header) return;
-    for (uint32_t k = 0; k < nc; k++) c_out(o, CT_TEXT, names[k], strlen(names[k]));
+    o->named = o->form == CP_TABLE || o->form == CP_JSON || !o->header;
+}
+static void c_out_names(COut *o) {                                     /* the first line of CSV and of tab-separated text */
+    if (o->named) return;
+    o->named = 1;
+    for (uint32_t k = 0; k < o->nc; k++) c_out(o, CT_TEXT, o->name[k], strlen(o->name[k]));
     o->rows = 0;
 }
 static void c_line(COut *o) {                                          /* a whole line goes out */
@@ -97,6 +101,7 @@ static void c_text_json(const uint8_t *p, uint64_t n, WJBuf *out) {
     c_put(out, "\"");
 }
 static void c_out(COut *o, int type, const void *q, uint64_t n) {
+    c_out_names(o);
     const uint8_t *p = (const uint8_t *)q;
     WJBuf hex = {NULL, 0, 0};
     uint32_t k = o->at;
@@ -154,11 +159,16 @@ static void c_out_json(COut *o, const char *j, uint64_t n) {
     }
     c_out(o, j[0] == '-' || (j[0] >= '0' && j[0] <= '9') ? CT_NUMBER : j[0] == 't' || j[0] == 'f' ? CT_BOOL : j[0] == '{' || j[0] == '[' ? CT_JSON : CT_NUMBER, j, n);
 }
-static void c_out_close(COut *o) {
+static void c_out_drop(COut *o) {                                       /* without a last word: no rows, no names */
     if (!o->open) return;
-    if (o->form == CP_TABLE && o->nc) c_table_out(o);
-    fflush(o->f);
     for (uint32_t k = 0; k < o->nc; k++) free(o->name[k]);
     free(o->name); free(o->w); free(o->end); free(o->type); free(o->line.p); free(o->held.p); free(o->tmp.p);
     memset(o, 0, sizeof *o);
+}
+static void c_out_close(COut *o) {
+    if (!o->open) return;
+    c_out_names(o);
+    if (o->form == CP_TABLE && o->nc) c_table_out(o);
+    fflush(o->f);
+    c_out_drop(o);
 }

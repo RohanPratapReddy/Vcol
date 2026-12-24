@@ -214,45 +214,123 @@ static inline void unmap(box_Map *m) { if (m->n) v9_munmap((void *)m->p, m->n); 
 
 static int same_file(int fd, const char *path) { V9Stat a, b; return !v9_fstat(fd, &a) && !v9_stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev; }
 #define LOCK_MS 10000
+#define LOCK_READ_MS 120000                                          /* readers of a plain file: a fold keeps the file locked as long as it writes */
 static __thread int lock_given = -1;                                 /* the writers' lock of the file, when this thread has it already (vdb_begin) */
+static __thread const volatile int *lock_stop;                       /* a flag of the caller that ends the waiting when it is not 0 */
 static __thread W5Lock *box_held;                                    /* the lock this thread holds on a file: a fold that replaces the file moves it over */
-static int lock_file(const char *path, W5Lock *l, char *err, size_t errlen);
-int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
-    l->fd = l->mutex = -1;
-    if (vt_is(path)) return vt_lock(path, l, err, errlen);
-    if (vr_is(path)) return box_fail(err, errlen, "%s: this is a database file: change its tables, not the file", path);
-    return lock_file(path, l, err, errlen);
+
+/* ---- waiting for a lock. All of it is done here: tries again until `most` ms are over or lock_stop is set, so nothing waits for ever.
+ * path.lock        writers, one at a time, for the whole of a change
+ * path.lock.next   only while somebody waits: who has it is the next one. A writer that has just finished stands behind it, so nobody is passed over again and again
+ * the file itself  of plain files alone: readers shared while they open it, a writer exclusively
+ * path.gate        only while a writer waits for readers: new ones wait in front of it, else readers that take turns would keep the writer out for ever
+ * The two extra files are taken away by who made them; one that a killed process left is without a lock, and the next one uses it */
+enum { LK_OK, LK_SYS, LK_BUSY, LK_STOP };
+static int lock_pause(uint32_t tries, double end) {
+    if (lock_stop && *lock_stop) return LK_STOP;
+    if (mono_now() >= end) return LK_BUSY;
+    v9_sleep_ms(tries < 4 ? 1 : 3);
+    return LK_OK;
 }
-static int lock_file(const char *path, W5Lock *l, char *err, size_t errlen) {
-    char *lp = (char *)box_xmalloc(strlen(path) + 6);
-    sprintf(lp, "%s.lock", path);
-    l->fd = -1;
-    l->mutex = lock_given; lock_given = -1;
-    while (l->mutex < 0) {
-        l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
-        if (l->mutex < 0) { free(lp); return box_fail(err, errlen, "%s.lock: %s", path, strerror(errno)); }
-        if (VCOL_FLOCK(l->mutex, 1, "writers")) { v9_close_fd(l->mutex); free(lp); return box_fail(err, errlen, "another writer is changing this file"); }
-        if (same_file(l->mutex, lp)) break;
-        v9_close_fd(l->mutex); l->mutex = -1;
-    }
-    free(lp);
-#ifndef _WIN32
-    int waited = 0;
-    for (;;) {
-        l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-        if (l->fd < 0) { int e = errno; w5box_unlock(l); return box_fail(err, errlen, "%s: %s", path, strerror(e)); }
-        while (VCOL_FLOCK(l->fd, 1, "file")) {
-            if (errno != EWOULDBLOCK && errno != EINTR) { int e = errno; w5box_unlock(l); return box_fail(err, errlen, "%s: %s", path, strerror(e)); }
-            if (waited >= LOCK_MS) { w5box_unlock(l); return box_fail(err, errlen, "a reader has kept this file locked for %d seconds", LOCK_MS / 1000); }
-            v9_sleep_ms(2); waited += 2;
+static int lock_would(void) { return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR; }
+static char *lock_path(const char *path, const char *end) { size_t n = strlen(path), m = strlen(end); char *p = (char *)edit_xmalloc(n + m + 1); memcpy(p, path, n); memcpy(p + n, end, m + 1); return p; }
+/* the writers' lock -> LK_. most 0: one try. LK_SYS: errno */
+static int lock_writers(const char *path, uint32_t most, int *out) {
+    char *lp = lock_path(path, ".lock"), *np = lock_path(path, ".lock.next");
+    double end = mono_now() + most / 1000.0;
+    int turn = -1, fd = -1, rc = LK_OK;
+    for (uint32_t k = 0;; k++) {
+        int mine = turn >= 0;
+        if (!mine) {
+            turn = v9_open(np, (O_RDWR | (k ? O_CREAT : 0) | O_CLOEXEC) | O_BINARY, 0644);
+            if (turn < 0) mine = 1;                                  /* nobody waits, or no such file can be made here: then without a line */
+            else if (!VCOL_FLOCK(turn, 1, "turn") && same_file(turn, np)) mine = 1;
+            else { v9_close_fd(turn); turn = -1; }
         }
-        if (same_file(l->fd, path)) break;
-        v9_close_fd(l->fd); l->fd = -1;
+        if (mine) {
+            fd = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
+            if (fd < 0) { rc = LK_SYS; break; }
+            if (!VCOL_FLOCK(fd, 1, "writers")) {
+                if (same_file(fd, lp)) break;                        /* else somebody removed the lock file in between: this one guards nothing */
+                VCOL_FUNLOCK(fd);
+            } else if (!lock_would()) { int e = errno; v9_close_fd(fd); fd = -1; errno = e; rc = LK_SYS; break; }
+            v9_close_fd(fd); fd = -1;
+        }
+        if (!k) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
+        if ((rc = lock_pause(k, end))) break;
     }
+    int e = errno;
+    if (turn >= 0) { v9_unlink(np); VCOL_FUNLOCK(turn); v9_close_fd(turn); }
+    free(lp); free(np);
+    errno = e; *out = fd;
+    return rc;
+}
+/* a shared lock on fd. gate: of the file with this name (NULL: it has none) */
+static int lock_shared(int fd, const char *gate, uint32_t most) {
+    double end = mono_now() + most / 1000.0;
+    int rc = LK_OK, g = -1;
+#ifndef _WIN32
+    if (gate) { char *gp = lock_path(gate, ".gate"); g = v9_open(gp, (O_RDONLY | O_CLOEXEC) | O_BINARY); free(gp); }
+#else
+    (void)gate;
 #endif
+    if (g >= 0) {
+        for (uint32_t k = 0; !rc && VCOL_FLOCK_SH_NB(g, "gate") && lock_would(); k++) rc = lock_pause(k, end);
+        VCOL_FUNLOCK(g); v9_close_fd(g);
+    }
+    for (uint32_t k = 0; !rc && VCOL_FLOCK_SH_NB(fd, gate ? "file" : "readers"); k++) rc = lock_would() ? lock_pause(k, end) : LK_SYS;
+    return rc;
+}
+/* the data itself, exclusively. The caller has the writers' lock, so only one can be here for a file */
+static int lock_data(const char *path, uint32_t most, int *out) {
+    int fd = -1, g = -1, rc = LK_OK, have = 0;
+#ifndef _WIN32
+    char *gp = lock_path(path, ".gate");
+    double end = mono_now() + most / 1000.0;
+    for (uint32_t k = 0;; k++) {
+        if (fd < 0 && (fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY)) < 0) { rc = LK_SYS; break; }
+        if (!VCOL_FLOCK(fd, 1, "file")) {
+            if (same_file(fd, path)) break;
+            VCOL_FUNLOCK(fd); v9_close_fd(fd); fd = -1;
+            continue;
+        }
+        if (!lock_would()) { rc = LK_SYS; break; }
+        if (k >= 2 && g < 0) g = v9_open(gp, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+        if (g >= 0 && !have) have = !VCOL_FLOCK(g, 1, "gate");
+        if ((rc = lock_pause(k, end))) break;
+    }
+    int e = errno;
+    if (g >= 0) { v9_unlink(gp); if (have) VCOL_FUNLOCK(g); v9_close_fd(g); }
+    if (rc && fd >= 0) { v9_close_fd(fd); fd = -1; }
+    free(gp);
+    errno = e;
+#else
+    (void)path; (void)most; (void)g; (void)have;
+#endif
+    *out = fd;
+    return rc;
+}
+static int lock_said(int rc, const char *path, int reader, uint32_t most, char *err, size_t errlen) {      /* the words are looked at by vu_classify */
+    if (rc == LK_SYS) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    if (rc == LK_STOP) return box_fail(err, errlen, "%s: waiting for a lock was cancelled", path);
+    if (reader) return box_fail(err, errlen, "a reader has kept this file locked for %u seconds", most / 1000);
+    return box_fail(err, errlen, "another writer is changing this file");
+}
+static int lock_both(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {      /* of a plain file */
+    l->fd = -1;
+    int rc = lock_writers(path, most, &l->mutex);
+    if (rc) { l->mutex = -1; return lock_said(rc, path, 0, most, err, errlen); }
+    if ((rc = lock_data(path, LOCK_MS, &l->fd))) { int e = errno; w5box_unlock(l); errno = e; return lock_said(rc, path, 1, LOCK_MS, err, errlen); }
     box_held = l;
     return 0;
 }
+static int box_lock_ms(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {
+    l->fd = l->mutex = -1;
+    if (vt_is(path)) return vt_lock(path, l, err, errlen);
+    if (vr_is(path)) return box_fail(err, errlen, "%s: this is a database file: change its tables, not the file", path);
+    return lock_both(path, l, most, err, errlen);
+}
+int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen) { return box_lock_ms(path, l, 0, err, errlen); }
 void w5box_unlock(W5Lock *l) {
     vt_unlock(l);
     if (box_held == l) box_held = NULL;
@@ -277,30 +355,13 @@ static inline char *tmp_name(const char *path, const char *kind) {
 }
 
 /* the writers' lock, waiting up to ten seconds for writers that only have their last step to do */
-static int lock_wait(const char *path, W5Lock *l, char *err, size_t errlen) {
-    char e[300];
-    for (int k = 0; k < 5000; k++) {
-        if (!w5box_lock(path, l, e, sizeof e)) return 0;
-        if (!strstr(e, "another writer")) break;
-        if (!k && !vt_is(path)) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
-        v9_sleep_ms(2);
-    }
-    return edit_fail(err, errlen, "%s", e);
-}
+static int lock_wait(const char *path, W5Lock *l, char *err, size_t errlen) { return box_lock_ms(path, l, LOCK_MS, err, errlen); }
 /* only the writers' lock: the table may not exist yet */
 static int lock_name(const char *path, W5Lock *l, char *err, size_t errlen) {
-    char *lp = (char *)edit_xmalloc(strlen(path) + 6);
-    sprintf(lp, "%s.lock", path);
-    l->fd = l->mutex = -1;
-    for (int k = 0; k < 5000; k++) {
-        l->mutex = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
-        if (l->mutex < 0) { free(lp); return edit_fail(err, errlen, "%s.lock: %s", path, strerror(errno)); }
-        if (!VCOL_FLOCK(l->mutex, 1, "writers")) { if (same_file(l->mutex, lp)) { free(lp); return 0; } }
-        if (!k) VLOG_COUNT(VCOL_COUNT_LOCK_WAITS, 1);
-        v9_close_fd(l->mutex); l->mutex = -1; v9_sleep_ms(2);
-    }
-    free(lp);
-    return edit_fail(err, errlen, "another writer is changing this file");
+    l->fd = -1;
+    int rc = lock_writers(path, LOCK_MS, &l->mutex);
+    if (rc) { l->mutex = -1; return lock_said(rc, path, 0, LOCK_MS, err, errlen); }
+    return 0;
 }
 
 /* puts tmp in the place of path. The lock on the data goes over to the new file before it can be seen: a second change in the same call must not find readers in it */

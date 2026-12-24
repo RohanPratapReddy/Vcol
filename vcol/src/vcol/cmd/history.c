@@ -45,7 +45,16 @@ static int c_fold(CArgs *a) {
     int rc = c_table(a, a->pos[0], &at), r;
     if (rc) return rc;
     W5Write w = c_write(a, NULL);
-    if (c_has(a, "if-changes")) { if ((r = vu_compact_if(at, c_num(a, "if-changes", 0), 0, &w, err, sizeof err)) < 0) rc = c_say(r, "%s", err); else c_note(r ? "done" : "not needed yet"); }
+    if (c_has(a, "storage")) {
+        char *use, *name = c_table_of(a->pos[0], at, &use);
+        Vdb *d = c_db(a->pos[0], 0, &rc);
+        if (d) {
+            if ((r = vdb_use(d, use, err, sizeof err)) || (r = vdb_storage(d, name, c_opt(a, "storage"), err, sizeof err)) || (r = vdb_fold(d, name, &w, err, sizeof err))) rc = c_say(r, "%s", err);
+            rc = c_db_close(d, rc);
+        }
+        free(use); free(name);
+    }
+    else if (c_has(a, "if-changes")) { if ((r = vu_compact_if(at, c_num(a, "if-changes", 0), 0, &w, err, sizeof err)) < 0) rc = c_say(r, "%s", err); else c_note(r ? "done" : "not needed yet"); }
     else if (w5_compact(at, &w, err, sizeof err)) rc = c_w5(err);
     free(at);
     return rc;

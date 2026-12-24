@@ -176,7 +176,7 @@ out:
 static int c_total(const CArgs *a, const CTabs *t, const CWhere *w, uint64_t *out) {      /* rows that pass */
     int rc = CX_OK;
     *out = 0;
-    for (uint32_t k = 0; !rc && k < t->n; k++) {
+    for (uint32_t k = 0; !rc && !c_norows && k < t->n; k++) {
         W5Many *s = c_open(a, t->p[k], &rc);
         if (!s) break;
         if (!w->n) *out += w5set_rows(s);
@@ -187,6 +187,25 @@ static int c_total(const CArgs *a, const CTabs *t, const CWhere *w, uint64_t *ou
         }
         w5set_close(s);
     }
+    return rc;
+}
+static int c_show_none(CShow *h, const char *address) {                /* a table without rows: its columns */
+    char err[512] = "";
+    VuSchema s;
+    memset(&s, 0, sizeof s);
+    int r = vu_schema_read(address, &s, err, sizeof err);
+    if (r) return c_say(r, "%s", err);
+    uint32_t n = 0, all = h->cols.n ? h->cols.n : s.n;
+    char **names = (char **)c_get((all + 2) * sizeof *names);
+    if (h->number) names[n++] = c_dup("row", 3);
+    int rc = CX_OK;
+    for (uint32_t k = 0; !rc && k < all; k++) {
+        if (h->cols.n && s.n && vu_schema_find(&s, h->cols.p[k], strlen(h->cols.p[k])) < 0) rc = c_say(VU_E_SCHEMA, "there is no column '%s'", h->cols.p[k]);
+        else names[n++] = h->cols.n ? c_dup(h->cols.p[k], strlen(h->cols.p[k])) : c_dup(s.f[k].name, s.f[k].name_len);
+    }
+    if (!rc && !h->count && !h->o.open && n) c_out_open(&h->o, c_form(h->a), n, (const char *const *)names);
+    for (uint32_t k = 0; k < n; k++) free(names[k]);
+    free(names); vu_schema_free(&s);
     return rc;
 }
 enum { SH_CAT, SH_HEAD, SH_TAIL, SH_GREP, SH_FIND, SH_CUT };
@@ -215,8 +234,9 @@ static int c_rows_cmd(CArgs *a, int which) {
         if ((rc = c_tables(a, a->pos[k], &t))) break;
         if (a->n - first > 1 && !h.count && !c_quiet) { fflush(stdout); fprintf(stderr, "%s==> ", k > first ? "\n" : ""); fflush(stderr); c_note("%s <==", a->pos[k]); }
         h.skip = c_num(a, "skip", 0); h.most = most; h.found = 0;
-        if (which == SH_TAIL) { uint64_t n; if (!(rc = c_total(a, &t, &h.w, &n))) h.skip = n > most ? n - most : 0; }
-        for (uint32_t q = 0; !rc && q < t.n; q++) rc = c_show(&h, t.p[q]);
+        if (c_norows) rc = c_show_none(&h, t.p[0]);
+        else if (which == SH_TAIL) { uint64_t n; if (!(rc = c_total(a, &t, &h.w, &n))) h.skip = n > most ? n - most : 0; }
+        for (uint32_t q = 0; !rc && !c_norows && q < t.n; q++) rc = c_show(&h, t.p[q]);
         c_out_close(&h.o);
         if (!rc && h.count) fprintf(c_file ? c_file : stdout, "%llu\n", (unsigned long long)h.found);
         found += h.found;
@@ -274,25 +294,23 @@ static void c_when(int64_t ms, char out[32]) {
 #endif
     strftime(out, 32, "%Y-%m-%d %H:%M:%S", &m);
 }
-static const char *c_kind(const char *p) {
-    int v;
-    uint8_t m[8] = {0};
-    if (vdb_is(p) == 1) return "database";
-    if (w5box_is(p) == 1) return "table in several segments";
-    if ((v = vu_is_vcol(p)) == 1) return "table";
-    FILE *f = fopen(p, "rb");
-    if (f) { size_t n = fread(m, 1, 8, f); fclose(f); if (n == 8 && !memcmp(m, "VCOLSEAL", 8)) return "encrypted"; }
-    return NULL;
-}
-static int c_schema_show(int form, const char *address) {
-    static const char *const names[] = {"column", "type", "nulls"}, *const unit[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+static int c_schema_show(int form, const char *address, int personal) {
+    static const char *const names[] = {"column", "type", "nulls", "personal"}, *const unit[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
     char err[512] = "";
     VuSchema s;
     COut o;
     memset(&s, 0, sizeof s);
     int r = vu_schema_read(address, &s, err, sizeof err);
     if (r) return c_say(r, "%s", err);
-    c_out_open(&o, form, 3, names);
+    if (personal) {                                                    /* guessed from the name and some values */
+        VuBatch b;
+        VuReadOpt ro;
+        memset(&ro, 0, sizeof ro);
+        if ((r = vu_peek(address, VU_SAMPLE, 200, 1, &ro, &b, err, sizeof err))) { vu_schema_free(&s); return c_say(r, "%s", err); }
+        vu_schema_tag(&s, &b);
+        vu_batch_free(&b);
+    }
+    c_out_open(&o, form, personal ? 4 : 3, names);
     for (uint32_t k = 0; k < s.n; k++) {
         const VuField *f = &s.f[k];
         c_out(&o, CT_TEXT, f->name, f->name_len);
@@ -300,6 +318,7 @@ static int c_schema_show(int form, const char *address) {
         else if (!strcmp(f->type, "decimal")) c_outf(&o, CT_TEXT, "decimal(%d)", f->places);
         else c_out(&o, CT_TEXT, f->type, strlen(f->type));
         c_out(&o, CT_BOOL, f->nullable ? "true" : "false", f->nullable ? 4 : 5);
+        if (personal && f->pii) { const char *p = vu_pii_name(f->pii); c_out(&o, CT_TEXT, p, strlen(p)); } else if (personal) c_out(&o, CT_NULL, NULL, 0);
     }
     c_out_close(&o);
     vu_schema_free(&s);
@@ -308,7 +327,7 @@ static int c_schema_show(int form, const char *address) {
 static int c_schema_out(CArgs *a, const char *file) {
     CTabs t;
     int rc = c_tables(a, file, &t);
-    if (!rc) rc = c_schema_show(c_form(a), t.p[0]);
+    if (!rc) rc = c_schema_show(c_form(a), t.p[0], c_has(a, "personal"));
     c_tabs_free(&t);
     return rc;
 }
@@ -431,14 +450,18 @@ static int c_wc(CArgs *a) {
         V9Stat st;
         if ((rc = c_tables(a, a->pos[k], &t))) break;
         if (!(rc = c_total(a, &t, &w, &n))) {
-            W5Many *s = c_open(a, t.p[0], &rc);
-            if (s) {
+            VuSchema sc;
+            memset(&sc, 0, sizeof sc);
+            W5Many *s = c_norows ? NULL : c_open(a, t.p[0], &rc);
+            if (c_norows) vu_schema_read(t.p[0], &sc, (char[256]){0}, 256);
+            if (!rc) {
                 uint64_t size = v9_stat(c_path(a->pos[k]), &st) ? 0 : (uint64_t)st.st_size;
-                c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)n); c_outf(&o, CT_NUMBER, "%u", w5set_ncols(s)); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)size);
+                c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)n); c_outf(&o, CT_NUMBER, "%u", s ? w5set_ncols(s) : sc.n); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)size);
                 c_out(&o, CT_TEXT, a->pos[k], strlen(a->pos[k]));
                 sum += n; bytes += size;
-                w5set_close(s);
+                if (s) w5set_close(s);
             }
+            vu_schema_free(&sc);
         }
         c_tabs_free(&t);
     }
@@ -567,7 +590,7 @@ static int c_diff_rows(CArgs *a, W5Many *x, W5Many *y, int *differ) {
         at += n;
     }
     c_stoppable = 0;
-    c_out_close(&o);
+    if (bad) c_out_close(&o); else c_out_drop(&o);
     if (c_stop && !rc) rc = c_say(VU_E_OTHER, "stopped");
     if (!rc) {
         if (bad > most) c_note("%llu values differ, the first %llu are shown (-n)", (unsigned long long)bad, (unsigned long long)most);

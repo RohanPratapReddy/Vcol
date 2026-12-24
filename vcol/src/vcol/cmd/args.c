@@ -27,6 +27,7 @@ static const COpt c_common[] = {
     {0, "grid", CO_FLAG, NULL, "a table for people (as it is on a terminal)"},
     {0, "no-header", CO_FLAG, NULL, "without the line of names"},
     {0, "wide", CO_FLAG, NULL, "do not cut long values in a table"},
+    {0, "metrics", CO_FLAG, NULL, "at the end, what the library did and how long it took"},
     {0, "color", CO_TEXT, "WHEN", "auto, always or never"},
     {0, NULL, 0, NULL, NULL}
 };

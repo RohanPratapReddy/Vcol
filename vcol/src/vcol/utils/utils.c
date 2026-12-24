@@ -56,7 +56,6 @@ static int64_t vu_mtime_ns(const V9Stat *s) {
     return (int64_t)s->st_mtim.tv_sec * 1000000000 + s->st_mtim.tv_nsec;
 #endif
 }
-static int vu_same_file(int fd, const char *path) { V9Stat a, b; return !v9_fstat(fd, &a) && !v9_stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev; }
 
 /* ================================================================ 6. errors and numbers */
 
@@ -91,7 +90,7 @@ int vu_classify(int e, const char *msg) {
     size_t n = strlen(msg);
     for (size_t k = 0; k < sizeof sys / sizeof *sys; k++) { const char *t = strerror(sys[k]); size_t m = strlen(t); if (m <= n && !strcmp(msg + n - m, t)) return vu_classify(sys[k], NULL); }
     static const struct { const char *t; int code; } say[] = {
-        {"another writer", VU_E_BUSY}, {"changed while", VU_E_CONFLICT},
+        {"another writer", VU_E_BUSY}, {"a reader has kept", VU_E_BUSY}, {"changed while", VU_E_CONFLICT},
         {"limit", VU_E_LIMIT}, {"too many", VU_E_LIMIT},
         {"no such column", VU_E_SCHEMA}, {"no column", VU_E_SCHEMA}, {"column count", VU_E_SCHEMA}, {"same names and types", VU_E_SCHEMA}, {"name or type", VU_E_SCHEMA}, {"mismatch: expected", VU_E_SCHEMA},
         {"not found", VU_E_NOTFOUND}, {"no version", VU_E_NOTFOUND},
@@ -183,6 +182,7 @@ int vu_schema_read(const char *path, VuSchema *out, char *err, size_t errlen) {
     VU_ERR;
     if (!path || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     memset(out, 0, sizeof *out);
+    if (vt_is(path) && !vt_there(path)) return vt_declared(path, out, err, errlen);      /* no rows yet: what was declared */
     W5Many *s = w5set_open(path, 2, err, errlen);
     if (!s) return vu_classify(0, err);
     int rc = vu_schema_of(s, out, err, errlen);
@@ -600,33 +600,17 @@ static int vu_cmp(const W5In *a, uint64_t ra, const W5In *b, uint64_t rb) {     
 int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t errlen) {
     VU_ERR;
     l->mutex = l->fd = -1;
-    char *lp = vu_join(path, ".lock");
-    double end = mono_now() + wait_ms / 1000.0;
-    int rc = VU_OK;
-    while (l->mutex < 0 && !rc) {
-        int fd = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
-        if (fd < 0) { rc = VU_SYS(lp); break; }
-        if (!VCOL_FLOCK(fd, 1, "writers")) {
-            if (vu_same_file(fd, lp)) { l->mutex = fd; break; }      /* else somebody removed the lock file in between: this one guards nothing */
-            VCOL_FUNLOCK(fd);
-        } else if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) rc = VU_SYS(lp);
-        v9_close_fd(fd);
-        if (!rc && mono_now() >= end) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", path);
-        if (!rc) v9_sleep_ms(5);
+    if (vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed, not a table inside one");
+    int rc = lock_writers(path, wait_ms, &l->mutex);
+    if (rc) {
+        l->mutex = -1;
+        if (rc == LK_SYS) return VU_SYS(path);
+        return rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", path) : vu_fail(err, errlen, VU_E_OTHER, "%s: waiting for a lock was cancelled", path);
     }
-    free(lp);
-#ifndef _WIN32                                                       /* as w5box_lock: keeps new readers out */
-    if (!rc) {
-        l->fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-        if (l->fd < 0 && errno != ENOENT) rc = VU_SYS(path);
-        while (l->fd >= 0 && !rc && VCOL_FLOCK(l->fd, 1, "file")) {
-            if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) rc = VU_SYS(path);
-            else if (mono_now() >= end) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: a reader does not let go of this file", path);
-            else v9_sleep_ms(5);
-        }
-        if (rc) vu_unlock(l);
-    }
-#endif
+    if ((rc = lock_data(path, wait_ms ? wait_ms : 1, &l->fd)) == LK_SYS && errno == ENOENT) return VU_OK;      /* not made yet: the name alone is held */
+    if (!rc) return VU_OK;
+    rc = rc == LK_SYS ? VU_SYS(path) : rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s: a reader does not let go of this file", path) : vu_fail(err, errlen, VU_E_OTHER, "%s: waiting for a lock was cancelled", path);
+    vu_unlock(l);
     return rc;
 }
 void vu_unlock(W5Lock *l) {                                          /* unlocked by name: a child that was forked meanwhile has the descriptor too */
@@ -641,7 +625,7 @@ int vu_etag(const char *path, int strong, char out[80], char *err, size_t errlen
         return vu_digest(path, out + 2, NULL, err, errlen);
     }
     V9Stat st;
-    if (v9_stat(path, &st)) return VU_SYS(path);
+    if (path_stat(path, &st)) return VU_SYS(path);
     snprintf(out, 80, "w-%llx-%llx-%llx", VU_U(st.st_ino), VU_U(st.st_size), VU_U(vu_mtime_ns(&st)));
     return VU_OK;
 }
@@ -652,6 +636,7 @@ int vu_stage_open(const char *path, VuStage *s, char *err, size_t errlen) {
     VU_ERR;
     memset(s, 0, sizeof *s);
     if (!path || !*path) return vu_fail(err, errlen, VU_E_ARG, "empty path");
+    if (vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed, not a table inside one");
     if (!(s->tmp = tmp_name(path, "stage"))) return vu_fail(err, errlen, VU_E_IO, "no random bytes");
     s->path = vu_dup(path, strlen(path));
     return VU_OK;
@@ -738,7 +723,7 @@ static int vu_get_file(const char *path, uint64_t most, uint8_t **out, uint64_t 
 static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err, size_t errlen) {
     int in = v9_open(src, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (in < 0) return VU_SYS(src);
-    if (shared) VCOL_FLOCK_SH(in, "file");
+    if (shared) { int lk = lock_shared(in, src, LOCK_READ_MS); if (lk && lk != LK_SYS) { v9_close_fd(in); return vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", src); } }      /* LK_SYS: a file system without locks */
     V9Stat st;
     int rc = v9_fstat(in, &st) ? VU_SYS(src) : !V9_ISREG(st.st_mode) ? vu_fail(err, errlen, VU_E_ARG, "%s: not a file", src) : VU_OK;
     int out = rc ? -1 : v9_open(dst, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
@@ -763,7 +748,7 @@ static int vu_copy_as(const char *src, const char *dst, int mode, int held, char
     if (mode != VU_CREATE && mode != VU_REPLACE) return vu_fail(err, errlen, VU_E_ARG, "the mode is VU_CREATE or VU_REPLACE");
     VuStage s;
     int rc = vu_stage_open(dst, &s, err, errlen);
-    if (!rc) rc = vu_copy_bytes(src, s.tmp, !held, err, errlen);
+    if (!rc) rc = !held && vr_is(src) ? vr_copy(src, s.tmp, err, errlen) : vu_copy_bytes(src, s.tmp, !held, err, errlen);      /* a database file: with what is in its WAL */
     if (rc) { vu_stage_abort(&s); return rc; }
     return vu_commit(&s, mode, NULL, held, err, errlen);
 }
@@ -802,9 +787,9 @@ int vu_touch(const char *path, char *err, size_t errlen) {
     return utime(path, NULL) ? VU_SYS(path) : VU_OK;
 #endif
 }
-int vu_exists(const char *path) {
+int vu_exists(const char *path) {                                     /* of a table inside a database file: 1 when it has rows */
     V9Stat st;
-    if (!v9_stat(path, &st)) return V9_ISREG(st.st_mode) ? 1 : 0;
+    if (!path_stat(path, &st)) return V9_ISREG(st.st_mode) ? 1 : 0;
     return errno == ENOENT || errno == ENOTDIR ? 0 : vu_classify(errno, NULL);
 }
 int vu_remove(const char *path, int missing_ok, char *err, size_t errlen) {
@@ -895,8 +880,8 @@ int vu_open(const char *path, const VuReadOpt *o, VuReader **out, char *err, siz
     if (r->o.schema && r->o.ncols) rc = vu_fail(err, errlen, VU_E_ARG, "give a schema or columns, not both");
     if (!rc && r->o.bad_rows == VU_BAD_KEEP && !r->o.reject_path) rc = vu_fail(err, errlen, VU_E_ARG, "VU_BAD_KEEP needs reject_path");
     if (!rc && r->o.bad_rows == VU_BAD_KEEP && vu_exists(r->o.reject_path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", r->o.reject_path);
-    if (!rc && v9_stat(path, &st)) rc = VU_SYS(path);
-    if (!rc && lim->max_file_bytes && (uint64_t)st.st_size > lim->max_file_bytes) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu bytes are over the limit", path, VU_U(st.st_size));
+    if (!rc && !vt_is(path) && v9_stat(path, &st)) rc = VU_SYS(path);       /* of a table the reader says what is wrong */
+    if (!rc && !vt_is(path) && lim->max_file_bytes && (uint64_t)st.st_size > lim->max_file_bytes) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu bytes are over the limit", path, VU_U(st.st_size));
     if (!rc && !(r->s = w5set_open_at(path, 2, r->o.version, err, errlen))) rc = vu_classify(0, err);
     if (!rc && lim->max_rows && w5set_rows(r->s) > lim->max_rows) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu rows are over the limit", path, VU_U(w5set_rows(r->s)));
     if (!rc && lim->max_columns && w5set_ncols(r->s) > lim->max_columns) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %u columns are over the limit", path, w5set_ncols(r->s));
@@ -1058,7 +1043,7 @@ static int vu_no_rows(VuReader *r, VuBatch *b, char *err, size_t errlen) {
 
 int vu_count(const char *path, uint64_t *rows, char *err, size_t errlen) {
     VU_ERR;
-    W5Many *s = w5set_open(path, 0, err, errlen);
+    W5Many *s = w5set_open(path, 2, err, errlen);
     if (!s) return vu_classify(0, err);
     *rows = w5set_rows(s);
     w5set_close(s);
@@ -1228,7 +1213,7 @@ end:
 
 struct VuWriter { char *path, *key, *match; VuWriteOpt o; W5Write w; W5StreamWriter *sw; VuStage st; int staged, code; VuBatch none; uint64_t rows, size0; VuMetrics m; };
 
-static uint64_t vu_size(const char *path) { V9Stat st; return v9_stat(path, &st) ? 0 : (uint64_t)st.st_size; }
+static uint64_t vu_size(const char *path) { V9Stat st; return path_stat(path, &st) ? 0 : (uint64_t)st.st_size; }
 void vu_writer_abort(VuWriter *w) {
     if (!w) return;
     if (w->sw) w5sw_abort(w->sw);
@@ -1251,11 +1236,13 @@ int vu_writer_open(const char *path, const VuWriteOpt *o, VuWriter **out, char *
     if (!rc && w->o.mode == VU_UPSERT && !w->key) rc = vu_fail(err, errlen, VU_E_ARG, "an upsert needs the name of the key column");
     if (!rc && w->match && w->o.mode != VU_REPLACE) rc = vu_fail(err, errlen, VU_E_ARG, "if_match is for VU_REPLACE");
     if (!rc && w->o.mode == VU_CREATE && there) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", path);
-    if (!rc && w->o.mode == VU_APPEND && !there) w->o.mode = VU_CREATE;      /* when somebody else makes the table meanwhile, theirs is not overwritten */
-    if (!rc && w->o.mode <= VU_REPLACE) { rc = vu_stage_open(path, &w->st, err, errlen); w->staged = !rc; }
+    int table = vt_is(path);                                          /* inside a database file: its own commit makes the rows appear, not a file that is renamed */
+    if (!rc && table && w->match) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "if_match is for files: use a transaction (vdb_begin)");
+    if (!rc && !table && w->o.mode == VU_APPEND && !there) w->o.mode = VU_CREATE;      /* when somebody else makes the table meanwhile, theirs is not overwritten */
+    if (!rc && !table && w->o.mode <= VU_REPLACE) { rc = vu_stage_open(path, &w->st, err, errlen); w->staged = !rc; }
     w->size0 = w->staged ? 0 : vu_size(path);
     if (!rc) {
-        W5StreamOpt so = {.mode = w->staged ? W5SW_NEW : w->o.mode == VU_APPEND ? W5SW_APPEND : W5SW_UPSERT, .key = w->o.mode == VU_UPSERT ? w->key : NULL};
+        W5StreamOpt so = {.mode = w->o.mode <= VU_REPLACE ? W5SW_NEW : w->o.mode == VU_APPEND ? W5SW_APPEND : W5SW_UPSERT, .key = w->o.mode == VU_UPSERT ? w->key : NULL};
         if (!(w->sw = w5sw_open_opt(w->staged ? w->st.tmp : path, &w->w, &so, err, errlen))) rc = vu_classify(0, err);
     }
     if (rc) { vu_writer_abort(w); return rc; }
@@ -1426,14 +1413,14 @@ int vu_is_vcol(const char *path) {
     int box = w5box_is(path);
     if (box) return box < 0 ? vu_classify(errno, NULL) : 1;
     char e[256];
-    V5File *f = v5_open(path, 0, 0, 0 | V5_KNOWS, e, sizeof e);
+    V5File *f = v5_open(path, 0, 0, 2 | V5_KNOWS, e, sizeof e);
     if (!f) return 0;
     v5_close(f);
     return 1;
 }
 int vu_check_ends(const char *path, char *err, size_t errlen) {
     VU_ERR;
-    W5Many *s = w5set_open(path, 0, err, errlen);
+    W5Many *s = w5set_open(path, 2, err, errlen);
     if (!s) return vu_classify(0, err);
     w5set_close(s);
     return VU_OK;

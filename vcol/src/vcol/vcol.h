@@ -257,6 +257,7 @@ static inline int v9_open(const char *path, int flags, ...) {
 }
 #define V9_EXCL_BUSY(e) ((e) == EEXIST || (e) == EACCES)
 static inline int v9_getpid(void) { return (int)_getpid(); }
+static inline int v9_dup(int fd) { return _dup(fd); }
 static inline int v9_close_fd(int fd) { return _close(fd); }
 static inline int64_t v9_read(int fd, void *buf, size_t n) {
     return (int64_t)_read(fd, buf, (unsigned)(n > 0x40000000u ? 0x40000000u : n));
@@ -281,6 +282,14 @@ static inline int v9_flock_ex(int fd, int nonblock) {
     memset(&ov, 0, sizeof ov);
     DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
     if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EWOULDBLOCK; return -1; }
+    return 0;
+}
+static inline int v9_flock_sh_nb(int fd) {                           /* does not wait: EWOULDBLOCK */
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    if (!LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) { errno = EWOULDBLOCK; return -1; }
     return 0;
 }
 static inline int v9_flock_sh(int fd) {
@@ -474,6 +483,7 @@ typedef struct stat V9Stat;
 #define v9_open open
 #define V9_EXCL_BUSY(e) ((e) == EEXIST)
 static inline int v9_getpid(void) { return (int)getpid(); }
+static inline int v9_dup(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }      /* a program that is started meanwhile does not get it */
 static inline int v9_close_fd(int fd) { return close(fd); }
 static inline int64_t v9_read(int fd, void *buf, size_t n) { return (int64_t)read(fd, buf, n); }
 static inline int64_t v9_write(int fd, const void *buf, size_t n) { return (int64_t)write(fd, buf, n); }
@@ -485,6 +495,7 @@ static inline int v9_strcasecmp(const char *a, const char *b) { return strcasecm
 static inline int v9_rename_replace(const char *from, const char *to) { return rename(from, to); }
 static inline int v9_flock_ex(int fd, int nonblock) { return flock(fd, LOCK_EX | (nonblock ? LOCK_NB : 0)); }
 static inline int v9_flock_sh(int fd) { return flock(fd, LOCK_SH); }
+static inline int v9_flock_sh_nb(int fd) { return flock(fd, LOCK_SH | LOCK_NB); }
 static inline int v9_funlock(int fd) { return flock(fd, LOCK_UN); }
 static inline int v9_fsync(int fd) { return fsync(fd); }
 static inline void v9_fsync_dir(const char *dir) {
