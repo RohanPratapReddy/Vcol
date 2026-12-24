@@ -290,9 +290,33 @@ static inline int v9_unlink(const char *path) { return _unlink(path); }
 static inline FILE *v9_fdopen(int fd, const char *mode) { return _fdopen(fd, mode); }
 static inline char *v9_strdup(const char *s) { return _strdup(s); }
 static inline int v9_strcasecmp(const char *a, const char *b) { return _stricmp(a, b); }
+/* rename() as POSIX has it: who has the old file open goes on reading it. From Windows 10 1607 on, on NTFS. The numbers are those of winbase.h, which has them only for new targets */
+static inline int v9_rename_open(const char *from, const char *to) {
+    typedef struct { DWORD flags; HANDLE root; DWORD len; WCHAR name[1]; } Info;
+    WCHAR w[1024], full[1024];
+    if (!MultiByteToWideChar(CP_ACP, 0, to, -1, w, 1024)) return 0;
+    DWORD n = GetFullPathNameW(w, 1024, full, NULL);
+    if (!n || n >= 1024) return 0;
+    HANDLE h = CreateFileA(from, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    size_t size = sizeof(Info) + n * sizeof(WCHAR);
+    Info *i = (Info *)calloc(1, size);
+    int ok = 0;
+    if (i) {
+        i->flags = 1 | 2;                                            /* FILE_RENAME_FLAG_REPLACE_IF_EXISTS, FILE_RENAME_FLAG_POSIX_SEMANTICS */
+        i->len = n * (DWORD)sizeof(WCHAR);
+        memcpy(i->name, full, n * sizeof(WCHAR));
+        ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, i, (DWORD)size) != 0;
+        free(i);
+    }
+    CloseHandle(h);
+    return ok;
+}
 static inline int v9_rename_replace(const char *from, const char *to) {
     if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
-    errno = EACCES;
+    DWORD e = GetLastError();
+    if ((e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_USER_MAPPED_FILE) && v9_rename_open(from, to)) return 0;
+    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT : e == ERROR_NOT_SAME_DEVICE ? EXDEV : EACCES;
     return -1;
 }
 static inline int v9_flock_ex(int fd, int nonblock) {
