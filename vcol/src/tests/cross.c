@@ -139,7 +139,42 @@ static int cross_one(Cross *x, const char *path, const uint8_t *buf, uint64_t le
 }
 
 #ifndef V5_CROSS_NO_MAIN
+static int put_file(const char *path, const uint8_t *b, uint64_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bad = fwrite(b, 1, n, f) != n;
+    return fclose(f) || bad ? -1 : 0;
+}
+/* every byte of a small file is changed in turn, and both readers must refuse the file at open or at verify, with one exception: the three pointers to a correction
+   block when there is none. Behind the image (correction block) only the verdicts are compared. tmp: a path to write to */
+static int every_byte(const char *path, const char *tmp) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { printf("%s: cannot read\n", path); return 1; }
+    fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+    uint8_t *b = (uint8_t *)malloc((size_t)n + 1);
+    if (!b || n < 192 || fread(b, 1, (size_t)n, fp) != (size_t)n) { printf("%s: cannot read\n", path); fclose(fp); free(b); return 1; }
+    fclose(fp);
+    uint64_t image = 0; memcpy(&image, b + 176, 8);
+    int bad = 0; long passed = 0;
+    for (long i = 0; i < n; i++) {
+        uint8_t was = b[i]; char e1[300] = "", e2[300] = "";
+        b[i] ^= (uint8_t)(1u << (i & 7));
+        if (put_file(tmp, b, (uint64_t)n)) { bad++; break; }
+        V5File *f = v5_open(tmp, 0, 0, 2 | V5_KNOWS, e1, sizeof e1); V5cFile *g = v5c_open(tmp, 0, 0, 2 | V5C_KNOWS, e2, sizeof e2);
+        int a = f && !v5_verify(f, e1, sizeof e1), c = g && !v5c_verify(g, e2, sizeof e2);
+        v5_close(f); if (g) v5c_close(g);
+        int may = (uint64_t)i >= image || (image == (uint64_t)n && i >= 88 && i < 176 && (i - 88) % 40 < 8);
+        if (a != c || (a && !may)) { if (bad++ < 5) printf("%s: byte %ld changed: main %s, checker %s\n", path, i, a ? "accepts" : e1, c ? "accepts" : e2); }
+        passed += a;
+        b[i] = was;
+    }
+    remove(tmp); free(b);
+    printf("%s: %ld bytes changed one by one, %ld changes not noticed, %d wrong\n", path, n, passed, bad);
+    return bad;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 3 && !strcmp(argv[1], "--bytes")) { int bad = 0; for (int i = 3; i < argc; i++) bad += every_byte(argv[i], argv[2]); return bad != 0; }
     int fuzz = 0, bad_files = 0, files = 0, refused = 0, segments = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fuzz")) { fuzz = 1; continue; }

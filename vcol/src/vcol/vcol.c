@@ -211,13 +211,18 @@ static inline int zstd_load(char *err, size_t errlen) {
  * truncates raises SIGBUS in the reader, and one that is modified after its checksums were verified is read in its new state; a private copy has neither
  * problem, at the price of memory equal to the file. */
 static uint64_t g_limit = 1ull << 32;
-static int g_no_mmap;
+static int g_no_mmap, g_untrusted;
 static pthread_once_t env_once = PTHREAD_ONCE_INIT;
 static inline void env_init(void) {
     const char *e = getenv("VCOL_LIMIT_MB");
     if (e && *e) { char *end; unsigned long long mb = strtoull(e, &end, 10); if (*end == 0 && mb > 0 && mb < (1ull << 40)) v9_atomic_store_u64(&g_limit, (uint64_t)(mb << 20)); }
     e = getenv("VCOL_NO_MMAP");
     if (e && *e && *e != '0') v9_atomic_store_i32(&g_no_mmap, 1);
+    e = getenv("VCOL_UNTRUSTED");
+    if (e && *e && *e != '0') {
+        v9_atomic_store_i32(&g_untrusted, 1); v9_atomic_store_i32(&g_no_mmap, 1);
+        if (v9_atomic_load_u64(&g_limit) > 256ull << 20) v9_atomic_store_u64(&g_limit, 256ull << 20);
+    }
 }
 static inline uint64_t default_limit(void) { pthread_once(&env_once, env_init); return v9_atomic_load_u64(&g_limit); }
 static inline int default_no_mmap(void) { pthread_once(&env_once, env_init); return v9_atomic_load_i32(&g_no_mmap); }
@@ -225,6 +230,12 @@ void v9_set_default_limit(uint64_t max_column_bytes) { pthread_once(&env_once, e
 uint64_t v9_get_default_limit(void) { return default_limit(); }
 void v9_set_no_mmap(int on) { pthread_once(&env_once, env_init); v9_atomic_store_i32(&g_no_mmap, on != 0); }
 int v9_get_no_mmap(void) { return default_no_mmap(); }
+void v9_set_untrusted(int on) {
+    pthread_once(&env_once, env_init);
+    if (on) { v9_atomic_store_u64(&g_limit, 256ull << 20); v9_atomic_store_i32(&g_no_mmap, 1); }
+    v9_atomic_store_i32(&g_untrusted, on != 0);
+}
+int v9_get_untrusted(void) { pthread_once(&env_once, env_init); return v9_atomic_load_i32(&g_untrusted); }
 
 /* ------------------------------------------------------------------ model */
 typedef struct { uint8_t *scratch; uint8_t *tmp; } Ctx;      /* per-thread buffers: BLOCK + 64 bytes each */
@@ -13504,6 +13515,33 @@ static inline uint64_t w5_fec_logical_end_fd(int fd, uint64_t size) {
     if (fec_parse_footer(ftr, size, &fs, &de, &fl)) return de;
     return size;
 }
+/* the three pointers in the header of a file that ends with a correction block (they are covered by no digest). Every stripe has the same number of parity shards */
+static int fec_points_ok(int fd, uint64_t size) {
+    uint8_t ft[FEC5_FOOTER], hd[32], h[VCOL_OFF_BODY], lf[72];
+    uint64_t fs, de, fl;
+    if (size < FEC5_FOOTER || v9_pread(fd, ft, sizeof ft, size - sizeof ft) != (int64_t)sizeof ft || !fec_parse_footer(ft, size, &fs, &de, &fl)) return 1;
+    if (de < VCOL_OFF_BODY + 72 || v9_pread(fd, hd, sizeof hd, fs) != (int64_t)sizeof hd || v9_pread(fd, h, sizeof h, 0) != (int64_t)sizeof h || v9_pread(fd, lf, 72, de - 72) != 72) return 0;
+    uint64_t k = fec_r16(hd + 6), m = fec_r16(hd + 8), shard = fec_r32(hd + 12), n = fec_r32(hd + 24), cap = k * shard;
+    if (memcmp(hd, "FEC5", 4) || !cap || !m || k + m > 255 || fec_r64(hd + 16) != de || n != (de - 1) / cap + 1 || n > fl / (m * shard)) return 0;
+    uint64_t at[3] = {0, fec_r64(h + VCOL_OFF_HLEN) + 72, fec_r64(lf + 24)};
+    static const int field[3] = {VCOL_OFF_HDR_ECC, VCOL_OFF_META_ECC, VCOL_OFF_DATA_ECC};
+    for (int i = 0; i < 3; i++) {
+        uint64_t s = at[i] < de ? at[i] / cap : 0;
+        if (fec_r64(h + field[i]) != (FEC5_FOOTER + (n - s) * m * shard) * 8) return 0;
+    }
+    return 1;
+}
+/* 1: the header still points to a correction block that is gone. Harmless; verify mentions it */
+int w5_fec_stale(const char *path) {
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), stale = 0;
+    V9Stat sb;
+    uint8_t h[VCOL_OFF_BODY];
+    if (fd < 0) return 0;
+    if (!v9_fstat(fd, &sb) && v9_pread(fd, h, sizeof h, 0) == (int64_t)sizeof h && vcol_hdr_prefix_ok(h) && w5_fec_logical_end_fd(fd, (uint64_t)sb.st_size) == (uint64_t)sb.st_size)
+        stale = (fec_r64(h + VCOL_OFF_HDR_ECC) | fec_r64(h + VCOL_OFF_META_ECC) | fec_r64(h + VCOL_OFF_DATA_ECC)) != 0;
+    v9_close_fd(fd);
+    return stale;
+}
 static inline int fec_write_all(int fd, const void *buf, uint64_t len, uint64_t off) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len) {
@@ -13881,7 +13919,10 @@ V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char 
     f->fd = v9_open(path, O_RDONLY | O_CLOEXEC);
     if (f->fd < 0 || v9_fstat(f->fd, &st) != 0 || !V9_ISREG(st.st_mode) || st.st_size < 0) { fail(err, errlen, "cannot read %s", path); v5_close(f); return NULL; }
     uint64_t size = (uint64_t)st.st_size;
-    if (off == 0 && len == 0) size = w5_fec_logical_end_fd(f->fd, size);
+    if (off == 0 && len == 0) {
+        size = w5_fec_logical_end_fd(f->fd, size);
+        if (size != (uint64_t)st.st_size && !SUMS_OFF && !fec_points_ok(f->fd, (uint64_t)st.st_size)) { fail(err, errlen, "the header does not point to the correction block"); v5_close(f); return NULL; }
+    }
     if (off > size || len > size - off) { fail(err, errlen, "segment outside the file"); v5_close(f); return NULL; }
     f->base = off; f->len = len ? len : size - off;
 #ifndef __SANITIZE_ADDRESS__                                    /* a checked build copies every chunk, so that a step that reads past its end is seen */
@@ -30688,11 +30729,11 @@ bad:
     w5set_close(s);
     return NULL;
 }
-static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
+static W5Many *open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
     int table = vt_is(path);
     if (!table && vr_is(path)) {                                     /* a database file by its name alone: its only table */
         char *a = vt_sole(path, err, errlen);
-        W5Many *s = a ? w5set_open_when(a, profile, take_lock, version, entry, err, errlen) : NULL;
+        W5Many *s = a ? open_when(a, profile, take_lock, version, entry, err, errlen) : NULL;
         free(a);
         return s;
     }
@@ -30720,6 +30761,12 @@ static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uin
 #endif
     if (!done) s = open_body(path, profile, 0, version, entry, err, errlen);
     if (s) s->rfd = rfd; else if (rfd >= 0) v9_close_fd(rfd);
+    return s;
+}
+static _Thread_local int box_verified;                               /* this state of the file was verified by the handle that opens it again */
+static W5Many *w5set_open_when(const char *path, int profile, int take_lock, uint64_t version, int64_t entry, char *err, size_t errlen) {
+    W5Many *s = open_when(path, profile, take_lock, version, entry, err, errlen);
+    if (s && !box_verified && v9_get_untrusted() && w5set_verify(s, err, errlen)) { w5set_close(s); return NULL; }
     return s;
 }
 W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
@@ -30880,7 +30927,9 @@ static void par_col_job(uint64_t idx, void *p) {
     if (stop) { if (ls) w5set_close(ls); return; }
     if (!ls) {                                                       /* the file may have been changed or replaced since s was opened: only the same state will do */
         V9Stat sb;
+        box_verified = 1;
         ls = w5set_open_at(s->path, s->profile, s->ov ? s->ov->version : 0, e, sizeof e);
+        box_verified = 0;
         if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || path_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
         if (!ls) return;                                             /* s reads this column itself */
     }

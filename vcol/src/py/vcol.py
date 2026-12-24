@@ -556,6 +556,10 @@ class VColio:
     def check_sig(self, public_path, sig_path=None):
         return _vcol.check_sig(self._require_path(), public_path, sig_path)
 
+    def read_verified(self, public_path, sig_path=None):
+        """the bytes of the file; the signature was checked on exactly these bytes"""
+        return _vcol.read_verified(self._require_path(), public_path, sig_path)
+
     # ---- DTR5 & runtime helpers
     @staticmethod
     def year_encode(year):

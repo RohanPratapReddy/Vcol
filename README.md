@@ -124,7 +124,7 @@ pip install ".[numpy,pandas,arrow,torch,duckdb]"   # optional adapters
 ```python
 from vcol import VColio, configure, patch_all
 
-configure(untrusted=True)              # 256 MiB per-column cap, no mmap
+configure(untrusted=True)              # 256 MiB per-column cap, no mmap, every table verified before its first value
 VColio.create("data.vcol", {"id": [1, 2, 3], "name": ["a", "b", None]})
 
 with VColio("data.vcol") as t:

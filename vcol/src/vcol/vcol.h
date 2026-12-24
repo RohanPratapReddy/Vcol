@@ -54,14 +54,8 @@ static inline int vcol_hdr_magic_ok(const uint8_t *p) {
     };
     return memcmp(p, magic, VCOL_HDR_MAGIC_LEN) == 0;
 }
-static inline int vcol_hdr_version_ok(const uint8_t *p) {
-    if (p[0] != (uint8_t)'v' || p[5] != (uint8_t)'.' || p[10] != (uint8_t)'.') return 0;
-    for (int i = 1; i < VCOL_HDR_VERSION_LEN; i++) {
-        if (i == 5 || i == 10) continue;
-        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
-    }
-    return 1;
-}
+/* only versions this release knows: the digits are covered by no digest, so any other text is damage or a file from a later release */
+static inline int vcol_hdr_version_ok(const uint8_t *p) { return !memcmp(p, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN); }
 static inline int vcol_hdr_prefix_ok(const uint8_t *p) {
     if (!vcol_hdr_magic_ok(p) || !vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN)) return 0;
     for (int i = VCOL_HDR_MAGIC_LEN + VCOL_HDR_VERSION_LEN; i < VCOL_HDR_PREFIX_LEN; i++) {
@@ -835,6 +829,10 @@ void v9_set_default_limit(uint64_t max_column_bytes);
 uint64_t v9_get_default_limit(void);
 void v9_set_no_mmap(int on);
 int v9_get_no_mmap(void);
+/* 1: files from others. Sets the limit to 256 MiB, turns mapping off, and every table opened afterwards (w5set_open and all that is built on it) is verified
+ * whole before its first value is given out. 0: tables are no longer verified; limit and mapping stay as they are. Also VCOL_UNTRUSTED=1 in the environment. */
+void v9_set_untrusted(int on);
+int v9_get_untrusted(void);
 
 /* Warm-up of one open file: with verify, every block's CRC is checked once (and remembered, so later reads skip it) and the mapping is prefaulted; the
  * dictionaries of dictionary columns and the string tables of text columns are decoded and cached. 0 or -1 + err. */
@@ -1958,6 +1956,7 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
 int w5_append_columns(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen);
 /* Forward Error Correction ("FEC5"): systematic Cauchy Reed-Solomon over GF(2^8) appended at EOF */
 int w5_fec_add(const char *path, uint8_t fec_pct, char *err, size_t errlen);
+int w5_fec_stale(const char *path);                                   /* 1: the header points to a correction block that is gone. Harmless */
 uint8_t w5_fec_pct(const char *path);                                 /* the redundancy of a file, 0: none */
 int w5_fec_verify(const char *path, uint32_t *bad_shards, char *err, size_t errlen);
 int w5_fec_repair(const char *path, int fix, uint32_t *repaired_shards, char *err, size_t errlen);

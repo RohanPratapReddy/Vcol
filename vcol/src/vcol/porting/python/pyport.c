@@ -3227,6 +3227,22 @@ static PyObject *py_check_sig(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     return PyUnicode_FromString(fp);
 }
 
+static PyObject *py_read_verified(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "public_path", "sig_path", NULL};
+    const char *path = NULL, *pub = NULL, *sig = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|z", kwlist, &path, &pub, &sig)) return NULL;
+    char err[512] = "";
+    uint64_t n = 0;
+    uint8_t *b;
+    Py_BEGIN_ALLOW_THREADS
+    b = w5_read_verified(path, pub, sig, &n, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!b) { set_vcol_err(err); return NULL; }
+    PyObject *o = PyBytes_FromStringAndSize((const char *)b, (Py_ssize_t)n);
+    free(b);
+    return o;
+}
+
 static PyObject *py_year_encode(PyObject *Py_UNUSED(self), PyObject *args) {
     int year = 0;
     if (!PyArg_ParseTuple(args, "i", &year)) return NULL;
@@ -3669,6 +3685,7 @@ static PyObject *py_verify_file(PyObject *Py_UNUSED(self), PyObject *args) {
     Py_END_ALLOW_THREADS
     w5set_close(s);
     if (rc) { set_vcol_err(err); return NULL; }
+    if (w5_fec_stale(path)) return Py_BuildValue("{s:O,s:O,s:s}", "ok", Py_True, "container", Py_False, "note", "the header points to a correction block that is no longer there");
     return Py_BuildValue("{s:O,s:O}", "ok", Py_True, "container", Py_False);
 }
 
@@ -3764,10 +3781,7 @@ static PyObject *py_configure(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     PyObject *limit_obj = Py_None, *nommap_obj = Py_None;
     int untrusted = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "|OpO", kwlist, &limit_obj, &untrusted, &nommap_obj)) return NULL;
-    if (untrusted) {
-        v9_set_default_limit(256ull << 20);
-        v9_set_no_mmap(1);
-    }
+    if (untrusted) v9_set_untrusted(1);
     if (limit_obj != Py_None) {
         unsigned long long mb = PyLong_AsUnsignedLongLong(limit_obj);
         if (PyErr_Occurred()) return NULL;
@@ -5473,6 +5487,7 @@ static PyMethodDef module_methods[] = {
     {"keygen", (PyCFunction)py_keygen, METH_VARARGS | METH_KEYWORDS, "Generate Ed25519 signing keypair."},
     {"sign", (PyCFunction)py_sign, METH_VARARGS | METH_KEYWORDS, "Sign a .vcol file with Ed25519."},
     {"check_sig", (PyCFunction)py_check_sig, METH_VARARGS | METH_KEYWORDS, "Verify detached Ed25519 signature."},
+    {"read_verified", (PyCFunction)py_read_verified, METH_VARARGS | METH_KEYWORDS, "The bytes of a file whose detached signature was checked on exactly these bytes."},
     {"year_encode", (PyCFunction)py_year_encode, METH_VARARGS, "Encode year into DTR5 16-bit representation."},
     {"year_decode", (PyCFunction)py_year_decode, METH_VARARGS, "Decode DTR5 16-bit year code."},
     {"epoch_to_dt", (PyCFunction)py_epoch_to_dt, METH_VARARGS | METH_KEYWORDS, "Convert epoch value to DTR5 datetime dict."},

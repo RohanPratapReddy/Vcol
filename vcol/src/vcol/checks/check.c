@@ -77,11 +77,7 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
         0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74
     };
     if (memcmp(p, magic, 34) != 0) return 0;
-    if (p[34] != (uint8_t)'v' || p[39] != (uint8_t)'.' || p[44] != (uint8_t)'.') return 0;
-    for (int i = 35; i < 50; i++) {
-        if (i == 39 || i == 44) continue;
-        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return 0;
-    }
+    if (memcmp(p + 34, "v0000.0000.00000", 16) != 0) return 0;
     for (int i = 50; i < 56; i++) {
         if (p[i] != 0) return 0;
     }
@@ -867,13 +863,40 @@ static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
     if (ver != 1 || flags != 0 || fs % 8 || de > fs || fs > size || fl != size - fs || fl < 104) return size;
     return de;
 }
+/* with a correction block behind the file, header fields 88, 128 and 168 say how many bits before the end of everything the parity of the first stripe,
+   of the stripe with the metadata and of the stripe with the data starts */
+static int v5c_fec_fields(int fd, uint64_t size, uint64_t end) {
+    uint8_t f[72], b[176], h[192], t[72];
+    if (end < 264 || v5c_pread(fd, f, 72, size - 72) != 72 || v5c_pread(fd, h, 192, 0) != 192 || v5c_pread(fd, t, 72, end - 72) != 72) return 0;
+    uint64_t start = v5c_le(f + 8, 8);
+    if (start > size - 176 || v5c_pread(fd, b, 176, start) != 176 || memcmp(b, "FEC5", 4)) return 0;
+    uint64_t data = v5c_le(b + 6, 2), par = v5c_le(b + 8, 2), shard = v5c_le(b + 12, 4), left = end, dir = 0, count = 0;
+    if (!data || !par || data + par > 255 || !shard || v5c_le(b + 16, 8) != end || v5c_le(b + 24, 4) > (size - start) / 32) return 0;
+    while (left) {                                                   /* one stripe after the other: its entry in the directory is 8 bytes and a digest per shard */
+        uint64_t take = left < data * shard ? left : data * shard;
+        dir += 8 + 32 * ((take + shard - 1) / shard + par);
+        left -= take;
+        if (++count > v5c_le(b + 24, 4)) return 0;
+    }
+    if (count != v5c_le(b + 24, 4)) return 0;
+    uint64_t parity = start + 176 + dir, where[3] = {0, v5c_le(h + 184, 8) + 72, v5c_le(t + 24, 8)};
+    for (int i = 0; i < 3; i++) {
+        uint64_t stripe = where[i] < end ? where[i] / (data * shard) : 0, at = parity + stripe * par * shard;
+        if (at > size || v5c_le(h + 88 + 40 * i, 8) != 8 * (size - at)) return 0;
+    }
+    return 1;
+}
 V5cFile *v5c_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     V5cFile *f = (V5cFile *)calloc(1, sizeof *f);
     uint64_t end = 0;
     if (!f) { if (err && errlen) snprintf(err, errlen, "out of memory"); return NULL; }
     f->fd = v5c_open_ro(path);
     if (f->fd < 0 || v5c_fsize_reg(f->fd, &end)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); v5c_close(f); return NULL; }
-    if (off == 0 && len == 0) end = v5c_fec_end_fd(f->fd, end);
+    if (off == 0 && len == 0) {
+        uint64_t whole = end;
+        end = v5c_fec_end_fd(f->fd, end);
+        if (end != whole && !V5C_NOSUMS && !v5c_fec_fields(f->fd, whole, end)) { if (err && errlen) snprintf(err, errlen, "the header does not point to the correction block"); v5c_close(f); return NULL; }
+    }
     if (off > end || len > end - off) { if (err && errlen) snprintf(err, errlen, "segment outside the file"); v5c_close(f); return NULL; }
     f->base = off; f->size = len ? len : end - off;
     return finish_open(f, profile, err, errlen);

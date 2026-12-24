@@ -27,6 +27,8 @@ else
 endif
 PREFIX      ?= /usr/local
 B            = $(REPO)/.dmp/build
+# small files of which every byte is changed in turn
+BYTE_FILES  ?= $(REPO)/.dmp/conformance/arrays_media.vcol $(REPO)/.dmp/conformance/lzma_optimize.vcol
 CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
 
 all: lib
@@ -72,6 +74,7 @@ check: $(B)/test $(B)/cross $(B)/make_vectors
 	cd $(REPO) && $(B)/test
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
+	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)
 
 SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 asan: $(B)/make_vectors

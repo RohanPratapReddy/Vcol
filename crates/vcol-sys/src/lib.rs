@@ -241,6 +241,8 @@ extern "C" {
     pub fn v9_get_default_limit() -> u64;
     pub fn v9_set_no_mmap(on: c_int);
     pub fn v9_get_no_mmap() -> c_int;
+    pub fn v9_set_untrusted(on: c_int);
+    pub fn v9_get_untrusted() -> c_int;
 
     pub fn w5set_open(
         path: *const c_char,

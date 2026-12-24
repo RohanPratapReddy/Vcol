@@ -1083,6 +1083,46 @@ static void test_header_magic(void) {
     CHECK(w5r_open(p2, 0, 0, 2, e, sizeof e) == NULL, "corrupted leading footer must be refused");
 }
 
+static int poke(const char *p, uint64_t at, const void *b, size_t n) { int fd = v9_open(p, O_RDWR | O_BINARY); int ok = fd >= 0 && v9_pwrite(fd, b, n, at) == (int64_t)n; if (fd >= 0) v9_close_fd(fd); return ok; }
+/* what no digest covers is checked by itself: version, pointers to the correction block. And files from others are verified before the first value */
+static void test_untrusted(void) {
+    char e[512] = "", p[512], q[512]; tpath(p, sizeof p, "unt.vcol"); tpath(q, sizeof q, "unt2.vcol");
+    int64_t x[300]; for (int i = 0; i < 300; i++) x[i] = i * 1000003;
+    W5In col = mk_num("x", 'i', 8, x, 300, NULL);
+    W5Write w; w5_write_defaults(&w); w.level = -1;
+    CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "%s", e);
+    CHECK(poke(p, 48, "1", 1) && !w5r_open(p, 0, 0, 2, e, sizeof e), "another version is refused");
+    CHECK(poke(p, 48, "0", 1) && !w5_fec_stale(p), "no pointers in a new file");
+    CHECKF(w5_fec_add(p, 20, e, sizeof e) == 0, "%s", e);
+    static const int f[3] = {88, 128, 168};
+    for (int k = 0; k < 3; k++) {
+        W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e); W5Integrity ig = {0};
+        CHECKF(r && !w5r_integrity(r, &ig), "%s", e); w5r_close(r);
+        uint64_t v = k == 0 ? ig.hdr_ecc_bit : k == 1 ? ig.meta_ecc_bit : ig.data_ecc_bit, no = 0, off = v + 64;
+        CHECK(poke(p, (uint64_t)f[k], &off, 8) && !w5r_open(p, 0, 0, 2, e, sizeof e) && strstr(e, "correction"), "a wrong pointer is refused");
+        CHECK(poke(p, (uint64_t)f[k], &no, 8) && !w5r_open(p, 0, 0, 2, e, sizeof e), "a missing pointer is refused");
+        CHECK(poke(p, (uint64_t)f[k], &v, 8), "put back");
+    }
+    CHECK(!w5_fec_stale(p), "the block is there");
+    /* cut off: the pointers stay, the file opens, and it is said */
+    CHECKF(w5_write(q, &col, 1, &w, e, sizeof e) == 0, "%s", e);
+    uint64_t v = 4800; CHECK(poke(q, 88, &v, 8) && w5_fec_stale(q) == 1, "stale pointers are noticed");
+    W5R *r = w5r_open(q, 0, 0, 2, e, sizeof e); CHECKF(r && !w5r_verify(r, e, sizeof e), "and harmless: %s", e); w5r_close(r);
+    /* a changed value byte: a table opened as untrusted never gives one out */
+    V9Stat sb; v9_stat(q, &sb);
+    uint8_t *b = (uint8_t *)malloc((size_t)sb.st_size); FILE *fp = fopen(q, "rb"); CHECK(fp && fread(b, 1, (size_t)sb.st_size, fp) == (size_t)sb.st_size, "read"); if (fp) fclose(fp);
+    uint64_t at; memcpy(&at, b + sb.st_size - 72 + 24, 8); uint8_t one = (uint8_t)(b[at + 90] ^ 1); free(b);
+    CHECK(poke(q, at + 90, &one, 1), "a byte of the data");
+    W5Many *s = w5set_open(q, 2, e, sizeof e); CHECKF(s != NULL, "opens as before: %s", e); w5set_close(s);
+    uint64_t lim = v9_get_default_limit(); int nm = v9_get_no_mmap();
+    v9_set_untrusted(1);
+    CHECK(v9_get_untrusted() == 1 && v9_get_no_mmap() == 1 && v9_get_default_limit() == 256ull << 20, "settings");
+    CHECK(!w5set_open(q, 2, e, sizeof e), "refused before a value is read");
+    s = w5set_open(p, 2, e, sizeof e); CHECKF(s != NULL, "a good file opens: %s", e); w5set_close(s);
+    v9_set_untrusted(0); v9_set_no_mmap(nm); v9_set_default_limit(lim);
+    CHECK(!v9_get_untrusted(), "off again");
+}
+
 /* ---- Phase 1–5 Backend Extension Tests ---- */
 
 static void test_stats_and_schema_diff(void) {
@@ -2731,6 +2771,7 @@ int main(int argc, char **argv) {
     run_test("append_columns", test_append_columns);
     run_test("unstructured_docs", test_unstructured_docs);
     run_test("header_magic", test_header_magic);
+    run_test("untrusted", test_untrusted);
     run_test("stats_and_schema_diff", test_stats_and_schema_diff);
     run_test("scan_and_stream_writer", test_scan_and_stream_writer);
     run_test("take_and_filter", test_take_and_filter);

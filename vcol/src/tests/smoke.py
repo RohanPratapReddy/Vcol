@@ -104,6 +104,8 @@ def main():
     checked = vc.check_sig(pub, sig)
     if not checked:
         _fail("check_sig failed")
+    if vc.read_verified(pub, sig) != open(vc.path, "rb").read():
+        _fail("read_verified gave other bytes")
 
     csv_path = os.path.join(tmp, "in.csv")
     vcol_from_csv = os.path.join(tmp, "from_csv.vcol")
