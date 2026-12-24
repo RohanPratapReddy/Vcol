@@ -18,7 +18,7 @@ ZSTD_CFLAGS ?=
 ZSTD_LIBS   ?= -lzstd
 UNAME_S     := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt
     RUST_TARGET ?= x86_64-pc-windows-gnu
     PICFLAG  =
     CLI_LIBS = -lshell32
