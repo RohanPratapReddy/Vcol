@@ -377,11 +377,14 @@ jobs:
             exit 0
           fi
           sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
-          mkdir -p crates/vcol-sys/csrc/utils crates/vcol-sys/csrc/db/sql crates/vcol-sys/csrc/db/nosql
+          mkdir -p crates/vcol-sys/csrc/utils crates/vcol-sys/csrc/db/exec crates/vcol-sys/csrc/db/sql crates/vcol-sys/csrc/db/nosql crates/vcol-sys/csrc/porting/golang crates/vcol-sys/csrc/porting/rust
           cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
           cp vcol/src/vcol/utils/utils.c vcol/src/vcol/utils/utils.h crates/vcol-sys/csrc/utils/
-          cp vcol/src/vcol/db/db.c vcol/src/vcol/db/db.h vcol/src/vcol/db/exec.c vcol/src/vcol/db/exec.h crates/vcol-sys/csrc/db/
+          cp vcol/src/vcol/db/db.c vcol/src/vcol/db/db.h crates/vcol-sys/csrc/db/
+          cp vcol/src/vcol/db/exec/exec.c vcol/src/vcol/db/exec/exec.h crates/vcol-sys/csrc/db/exec/
           cp vcol/src/vcol/db/sql/sql.c vcol/src/vcol/db/sql/sql.h vcol/src/vcol/db/sql/query.c crates/vcol-sys/csrc/db/sql/
-          cp vcol/src/vcol/db/nosql/nosql.c vcol/src/vcol/db/nosql/nosql.h vcol/src/vcol/db/nosql/mongo.c crates/vcol-sys/csrc/db/nosql/
+          cp vcol/src/vcol/db/nosql/nosql.c vcol/src/vcol/db/nosql/nosql.h vcol/src/vcol/db/nosql/mongo.c vcol/src/vcol/db/nosql/redis.c crates/vcol-sys/csrc/db/nosql/
+          cp vcol/src/vcol/porting/golang/goport.c vcol/src/vcol/porting/golang/goport.h crates/vcol-sys/csrc/porting/golang/
+          cp vcol/src/vcol/porting/rust/rsport.c vcol/src/vcol/porting/rust/rsport.h crates/vcol-sys/csrc/porting/rust/
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty

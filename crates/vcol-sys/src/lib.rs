@@ -561,3 +561,117 @@ pub struct W5IO {
     pub close: Option<extern "C" fn(*mut c_void)>,
     pub ctx: *mut c_void,
 }
+
+// ---- database files: porting/rust/rsport.h, and what db/db.h and db/nosql/nosql.h say of results and Redis sessions
+
+#[repr(C)]
+pub struct Vdb {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct VdbResult {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct VdbRedis {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct VdbRedisConn {
+    _private: [u8; 0],
+}
+
+/// Text with a length; `p` null: none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VrsStr {
+    pub p: *const u8,
+    pub n: usize,
+}
+
+#[repr(C)]
+pub struct VrsErr {
+    pub code: i32,
+    pub message: [c_char; 508],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VdbCell {
+    pub kind: c_int,
+    pub i: i64,
+    pub f: f64,
+    pub p: *const c_char,
+    pub n: u64,
+}
+
+pub const VDB_T_NULL: c_int = 0;
+pub const VDB_T_BOOL: c_int = 1;
+pub const VDB_T_INT: c_int = 2;
+pub const VDB_T_FLOAT: c_int = 3;
+pub const VDB_T_DECIMAL: c_int = 4;
+pub const VDB_T_DATE: c_int = 5;
+pub const VDB_T_TEXT: c_int = 6;
+pub const VDB_T_BYTES: c_int = 7;
+pub const VDB_T_JSON: c_int = 8;
+
+pub const VRS_CREATE: i32 = 1;
+pub const VRS_READ_ONLY: i32 = 2;
+pub const VRS_NO_COMPANION: i32 = 4;
+pub const VRS_NORMAL: i32 = 8;
+
+pub const VDB_DO_USE: i32 = 1;
+pub const VDB_DO_BEGIN: i32 = 2;
+pub const VDB_DO_BEGIN_NOW: i32 = 3;
+pub const VDB_DO_COMMIT: i32 = 4;
+pub const VDB_DO_ROLLBACK: i32 = 5;
+pub const VDB_DO_SAVEPOINT: i32 = 6;
+pub const VDB_DO_RELEASE: i32 = 7;
+pub const VDB_DO_WAL_ON: i32 = 8;
+pub const VDB_DO_WAL_OFF: i32 = 9;
+pub const VDB_DO_CHECKPOINT: i32 = 10;
+pub const VDB_DO_VACUUM: i32 = 11;
+pub const VDB_DO_VERIFY: i32 = 12;
+pub const VDB_DO_STATE: i32 = 13;
+pub const VDB_DO_DATABASES: i32 = 14;
+pub const VDB_DO_TABLES: i32 = 15;
+pub const VDB_DO_CREATE_DB: i32 = 16;
+pub const VDB_DO_RENAME_DB: i32 = 17;
+pub const VDB_DO_DROP_DB: i32 = 18;
+pub const VDB_DO_RENAME: i32 = 19;
+pub const VDB_DO_DROP: i32 = 20;
+pub const VDB_DO_FOLD: i32 = 21;
+pub const VDB_DO_BLOCK: i32 = 22;
+pub const VDB_DO_TO_PLAIN: i32 = 23;
+
+extern "C" {
+    pub fn vrs_bytes_free(b: *mut WJBuf);
+    pub fn vrs_open(path: VrsStr, wait_ms: u32, flags: i32, out: *mut *mut Vdb, e: *mut VrsErr) -> i32;
+    pub fn vrs_close(d: *mut Vdb, e: *mut VrsErr) -> i32;
+    pub fn vrs_limits(d: *mut Vdb, memory: u64, stop: *const i32);
+    pub fn vrs_do(d: *mut Vdb, what: i32, a: VrsStr, b: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i64;
+    pub fn vrs_exec(d: *mut Vdb, kind: i32, sql: VrsStr, params: *const VdbCell, n: u32, out: *mut *mut VdbResult, e: *mut VrsErr) -> i32;
+    pub fn vrs_mongo(d: *mut Vdb, command: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_import(dump: VrsStr, dst: VrsStr, options: VrsStr, report: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_export(src: VrsStr, dump: VrsStr, options: VrsStr, report: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_backup(path: VrsStr, dst: VrsStr, e: *mut VrsErr) -> i32;
+    pub fn vrs_redis_open(d: *mut Vdb, sync: i32, memory: u64, out: *mut *mut VdbRedis, e: *mut VrsErr) -> i32;
+    pub fn vrs_redis_tick(s: *mut VdbRedis, e: *mut VrsErr) -> i32;
+    pub fn vrs_redis_flush(s: *mut VdbRedis, e: *mut VrsErr) -> i32;
+    pub fn vrs_redis_close(s: *mut VdbRedis, e: *mut VrsErr) -> i32;
+    pub fn vrs_redis(c: *mut VdbRedisConn, words: *const VrsStr, n: u32, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+
+    pub fn vdb_redis_connect(s: *mut VdbRedis) -> *mut VdbRedisConn;
+    pub fn vdb_redis_leave(c: *mut VdbRedisConn);
+    pub fn vdb_redis_abandon(s: *mut VdbRedis);
+    pub fn vdb_redis_mail(c: *mut VdbRedisConn, out: *mut WJBuf) -> c_int;
+
+    pub fn vdb_result_changed(s: *const VdbResult) -> u64;
+    pub fn vdb_result_last_id(s: *const VdbResult) -> i64;
+    pub fn vdb_result_notice(s: *const VdbResult) -> *const c_char;
+    pub fn vdb_result_rows(s: *const VdbResult) -> u64;
+    pub fn vdb_result_cols(s: *const VdbResult) -> u32;
+    pub fn vdb_result_name(s: *const VdbResult, col: u32) -> *const c_char;
+    pub fn vdb_result_cell(s: *mut VdbResult, row: u64, col: u32) -> *const VdbCell;
+    pub fn vdb_result_free(s: *mut VdbResult);
+}

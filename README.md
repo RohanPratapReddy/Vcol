@@ -65,7 +65,7 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
   - **Virtual I/O (`W5IO`):** callback vtable (`pread`, `pwrite`, `size`, `close`) via `w5r_open_io` for S3, GCS, HTTP range requests, or encrypted/in-memory streams.
 - **Verification & security**
   - Optional `FEC5` Reed-Solomon error correction (`w5_fec_add`, `w5_fec_verify`, `w5_fec_repair`) and detached Ed25519 signatures (`w5_keygen`, `w5_sign`, `w5_check_sig`).
-  - Independent zero-shared-code checking reader (`vcol/src/vcol/check.c`) verified against `vcol.c` on all conformance vectors.
+  - Independent zero-shared-code checking reader (`vcol/src/vcol/checks/check.c`) verified against `vcol.c` on all conformance vectors.
 - **Cross-platform OS & compiler support**
   - **Linux** (`x86_64`, `arm64`), **macOS** (`arm64`), **BSD** (FreeBSD/OpenBSD/NetBSD/DragonFlyBSD), and **Windows NT** (`x64`, MSVC/`clang-cl` & MinGW UCRT64) via a unified `v9_*` OS/threading/atomic layer in `vcol.h`.
 
@@ -198,7 +198,7 @@ cargo test
 ## Repository Layout
 
 ```text
-vcol/src/vcol/       vcol.h, vcol.c (core C11 library), check.c (independent reader), pyport.c (Python bridge)
+vcol/src/vcol/       vcol.h, vcol.c (core C11 library), checks/check.c (independent reader), porting/python/pyport.c (Python bridge)
 vcol/src/vcol/utils/ utils.h, utils.c (schemas, batches, atomic files, datasets, masking; part of vcol.c)
 vcol/src/py/         Python package (vcol.py, setup.py, libzstd.py)
 vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), smoke.py, fuzz/

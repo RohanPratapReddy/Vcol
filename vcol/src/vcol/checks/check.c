@@ -63,13 +63,7 @@ static int64_t v5c_pread(int fd, void *buf, size_t n, uint64_t off) { return (in
 static void v5c_close_fd(int fd) { close(fd); }
 #endif
 
-/* A second, independent reader of version 5 files (SPEC.md section 19), ported from the Python reader vcol/v5py.py and vcol/gsrvqpy.py.
- * It shares no code with the main reader (src/vcol/vcol.c). Its purpose is checking: src/tests/cross.c
- * reads every file with both and requires the same verdict and the same bytes. It is slow and keeps little in memory.
- * The interface mirrors src/vcol/vcol.h (v5_open .. v5_verify). A V5cFile is not safe for use by two threads at once. */
-
-#define V5C_KNOWS 0x100        /* added to the profile: the caller looks at the critical extension records itself */
-#define V5C_NO 0xFFFFFFFFu
+#include "check.h"
 
 /* Independent of vcol.c: header prefix is 56 bytes:
  *   0..33   "volumetric columnar storage format" (34 bytes)
@@ -94,35 +88,7 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
     return 1;
 }
 
-typedef struct V5cFile V5cFile;
-typedef struct {
-    const uint8_t *name, *extra;
-    uint64_t rows, width, nulls;       /* width: bytes of one row (saturated at 2^64 - 1), 0 for a column without an element type */
-    uint32_t name_len, extra_len, dtype, elem, parent, space, parts;
-    uint8_t role, rank, quality, order, stages;
-    float target;
-} V5cCol;
-typedef struct { uint64_t first, rows; uint32_t chunks, levels, flags, grain, chunk, ncols; const uint8_t *tables; uint64_t tables_len; } V5cPart;
-
-/* len 0: to the end of the file. profile 0, 1, 2 as in v5_open, plus V5C_KNOWS. NULL and a message in err when the file breaks a rule */
-V5cFile *v5c_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen);
-V5cFile *v5c_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen);
-void v5c_close(V5cFile *f);
-void v5c_info(const V5cFile *f, uint64_t out[8]);   /* rows, columns, partitions, spaces, models, content byte, cluster column, order column (V5C_NO: none) */
-uint32_t v5c_model_kind(const V5cFile *f, uint32_t i);                   /* 0: no such model */
-int v5c_col(const V5cFile *f, uint32_t i, V5cCol *out);
-int v5c_space(const V5cFile *f, uint32_t i, uint64_t out[3]);            /* parent space, rows, ends column (V5C_NO: none) */
-const uint8_t *v5c_extra(const V5cFile *f, uint32_t part, uint64_t *len); /* metadata part 5 or 6, checked at open; NULL: none */
-/* rows [start[k], start[k] + count[k]) of a column, one range after the other; out_len must be the size of all of them */
-int v5c_read(V5cFile *f, uint32_t col, const uint64_t *start, const uint64_t *count, uint64_t n, uint8_t *out, uint64_t out_len, char *err, size_t errlen);
-/* the k-th partition of a column; tables: its level tables, row map and chunk table (the block up to the first chunk) */
-int v5c_part(V5cFile *f, uint32_t col, uint32_t k, V5cPart *out, char *err, size_t errlen);
-int v5c_verify(V5cFile *f, char *err, size_t errlen);   /* digests, padding, level tables, every chunk of every column and every model */
-/* a database file (trailer version 5, SPEC 20): file root, pages, database roots, table heads, rules, segment lists, and every segment as v5c_verify does.
- * The state in the file itself; commits that are only in path.wal are not looked at. The number of segments, or -1 */
-int64_t v5c_db_verify(const char *path, char *err, size_t errlen);
-
-/* Internals of the checking reader (src/vcol/check.c). Nothing here is shared with src/vcol/vcol.c.
+/* Internals of the checking reader (checks/check.c). Nothing here is shared with src/vcol/vcol.c.
  * A failed rule ends the call with longjmp; everything the call allocated is in an arena that is then freed. */
 
 #if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) || defined(V5C_SUMS_OFF)

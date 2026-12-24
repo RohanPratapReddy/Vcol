@@ -129,6 +129,9 @@ install(FILES vcol/src/vcol/utils/utils.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR
 install(FILES vcol/src/vcol/db/db.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db)
 install(FILES vcol/src/vcol/db/sql/sql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/sql)
 install(FILES vcol/src/vcol/db/nosql/nosql.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/db/nosql)
+# what the Go and Rust packages call; vcol.h does not include them
+install(FILES vcol/src/vcol/porting/golang/goport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/golang)
+install(FILES vcol/src/vcol/porting/rust/rsport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/rust)
 
 install(EXPORT vcolTargets
     FILE vcolTargets.cmake

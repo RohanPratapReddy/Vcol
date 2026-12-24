@@ -15,6 +15,30 @@ int vdb_json_to_bson(const char *json, uint64_t n, WJBuf *bson, char *err, size_
  * restoreVersion, dropVersions, createScope, dropScope, scopes, copyDatabase, importDump, exportDatabase */
 struct Vdb;
 int vdb_mongo(struct Vdb *d, const char *command, uint64_t n, WJBuf *reply, char *err, size_t errlen);
+/* ---- Redis. The keys of the numbered database N are the table 'keys' (key, type, expires, value) of database dbN; the first change makes it.
+ * VdbRedis: the keys, decoded in memory, for all sessions of this handle; safe for several threads. VdbRedisConn: one session (SELECT, MULTI, WATCH, SUBSCRIBE).
+ * sync: VDB_R_EACH: every command that changes something is a commit of its own, and other processes may write to the same keys. The others hold the keys for this handle alone
+ * (nobody else can change them meanwhile, reading goes on) and keep changes in memory: ALWAYS until vdb_redis_flush, which vdb_redis calls by itself, so many commands of a server
+ * share one commit; EVERYSEC for a second at most, by vdb_redis_tick or the next command; NO until vdb_redis_flush or vdb_redis_close. */
+enum { VDB_R_EACH, VDB_R_ALWAYS, VDB_R_EVERYSEC, VDB_R_NO };
+typedef struct { int sync; uint64_t max_memory; } VdbRedisOpt;        /* max_memory: for decoded values, 0: 256 MiB. More are read again when they are needed; changes are never thrown away */
+typedef struct VdbRedis VdbRedis;
+typedef struct VdbRedisConn VdbRedisConn;
+int vdb_redis_open(struct Vdb *d, const VdbRedisOpt *o, VdbRedis **out, char *err, size_t errlen);      /* d is used by it alone until it is closed */
+int vdb_redis_flush(VdbRedis *s, char *err, size_t errlen);
+int vdb_redis_tick(VdbRedis *s, char *err, size_t errlen);            /* some ten times a second: expired keys, changes that are due */
+int vdb_redis_close(VdbRedis *s, char *err, size_t errlen);           /* writes first; an error: s is still open */
+void vdb_redis_abandon(VdbRedis *s);                                  /* without what is not written */
+VdbRedisConn *vdb_redis_connect(VdbRedis *s);
+void vdb_redis_leave(VdbRedisConn *c);
+/* one command; the answer in the protocol of Redis (RESP2, after HELLO 3 RESP3) is added to reply, errors of commands too. < 0: the file, it is in the answer as well.
+ * run: 1 for a command that waits (BLPOP ..): nothing was answered; run it again when something has changed, and with late = 1 when vdb_redis_until (ms, 0: never) has come.
+ * vdb_redis waits by itself. */
+int vdb_redis_run(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, int late, char *err, size_t errlen);
+int vdb_redis(VdbRedisConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, char *err, size_t errlen);
+int64_t vdb_redis_until(const VdbRedisConn *c);
+int vdb_redis_mail(VdbRedisConn *c, WJBuf *out);                      /* 1: messages of channels that came in */
+
 #ifdef __cplusplus
 }
 #endif

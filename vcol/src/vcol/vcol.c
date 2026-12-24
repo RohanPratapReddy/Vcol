@@ -2,6 +2,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
+#define __USE_MINGW_ANSI_STDIO 1                 /* printf of long double and long long as everywhere else */
+#endif
 #define ZDICT_STATIC_LINKING_ONLY
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +22,10 @@
 #include <zdict.h>
 #include <zstd.h>
 #include "vcol.h"
+#ifdef _MSC_VER
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#endif
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -13122,7 +13129,7 @@ int64_t v5_lists(V5File *f, const uint32_t *what, uint32_t n, uint64_t row, uint
         uint8_t *len = out + o; o += 4 * m;
         if (u->width != 1) { fail(err, errlen, "bad text column"); return -1; }
         for (uint64_t j = 0; j < m; j++) {
-            uint64_t id = at + j, one = 1, a, l; uint8_t b[8] = {0};
+            uint64_t id = at + j, one = 1, a = 0, l = 0; uint8_t b[8] = {0};
             if (index != V5_NONE) {
                 if (first->width > 4) { fail(err, errlen, "bad index column"); return -1; }
                 if (v5_read(f, index, &id, &one, 1, b, first->width, err, errlen)) return -1;
@@ -14719,6 +14726,7 @@ void wj_init(WJDoc *d) { memset(d, 0, sizeof *d); }
 void wj_free(WJDoc *d) { free(d->node); free(d->text); wj_init(d); }
 void wj_clear(WJDoc *d) { d->nnode = d->ntext = 0; d->err[0] = 0; }
 void wjb_put(WJBuf *b, const void *p, uint64_t n) {
+    if (n > (uint64_t)PTRDIFF_MAX - b->n - 1) { fputs("vcol: out of memory\n", stderr); abort(); }      /* a length that was computed wrong must not wrap */
     b->p = (uint8_t *)wj_grow(b->p, &b->cap, b->n + n + 1, 1);
     if (n) memcpy(b->p + b->n, p, n);
     b->n += n;
@@ -24802,7 +24810,8 @@ static uint64_t about_size_delta(const void *p, uint64_t n) {
 static uint64_t about_size_text(const uint8_t *bytes, const uint64_t *ends, uint64_t n, const uint8_t *valid) {
     uint64_t *len = (uint64_t *)w5_alloc(n * 8 + 8), a = 0, un = 0, nu = 0;
     uint32_t *id = (uint32_t *)w5_alloc(n * 4 + 4);
-    uint8_t *u = (uint8_t *)w5_alloc(ends[n - 1] + 1);
+    memset(len, 0, (size_t)n * 8 + 8); memset(id, 0, (size_t)n * 4 + 4);                                 /* null rows get no number below */
+    uint8_t *u = (uint8_t *)w5_alloc(ends[n - 1] + 1); u[0] = 0;
     uint64_t cap = 16;
     while (cap < 2 * n) cap *= 2;
     uint32_t *slot = (uint32_t *)calloc(cap, 4);                     /* 1 + the row where a text came first */
@@ -32033,6 +32042,7 @@ static int commit(const char *path, W5Many **sp, const Change *c, const W5Write 
     }
     if (late) { int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) v9_flock_sh(lk); int bad = w5box_state(path, &st, err, errlen); if (lk >= 0) { v9_funlock(lk); v9_close_fd(lk); } if (bad) goto out; }
     else if (w5box_state(path, &st, err, errlen)) goto out;
+    if (w->versioned && w->version_label && !wj_utf8((const uint8_t *)w->version_label, strlen(w->version_label))) { edit_fail(err, errlen, "the label of a version has to be UTF-8"); goto out; }      /* it goes into JSON: other bytes would make the image unreadable */
     if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }
     for (uint32_t z = 0; z < c->nset; z++) if (own_name(c->set[z].set, c->set[z].nset, err, errlen)) goto out;
     for (uint32_t z = 0; z < c->nset; z++) {
@@ -32479,7 +32489,7 @@ static uint64_t *part_cells(const W5Over *o, const OldRefs *rf, const OvLog *e, 
     for (uint64_t q = 0; q < e->rows; q++) { if (idx[q] == UINT64_MAX) idx[q] = with; else with = idx[q]; }
     return idx;
 }
-enum { AS_IT_IS, WHOLE, DIFFERENCE };
+enum { AS_IT_IS, WHOLE, ONLY_DIFFERENCE };
 /* old values of a part's column (stored as column lc | OV_OLD?) in the wanted form. *ws, *ds (or NULL): the sizes of both forms, ds < 0: there is no difference */
 static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, int want, W5In *out, W5Keep *keep, double *ws, double *ds, char *err, size_t errlen) {
     const W5Over *o = h->ov;
@@ -32505,7 +32515,7 @@ static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, i
         out->name = (const uint8_t *)kdup(keep, nm + 9, nl - 9); out->name_len = nl - 9;
         w5v_free(&v); memset(&v, 0, sizeof v);
     }
-    if (goes || out->kind == W5I_LABELS || out->lossless_yaml || in_bytes(out) <= OLD_SMALL || (want != DIFFERENCE && !ws)) { if (ws) *ws = form_size(out); rc = 0; goto out; }
+    if (goes || out->kind == W5I_LABELS || out->lossless_yaml || in_bytes(out) <= OLD_SMALL || (want != ONLY_DIFFERENCE && !ws)) { if (ws) *ws = form_size(out); rc = 0; goto out; }
     if ((is_old ? ov_old_read(h, c, idx, e->rows, 0, &v, err, errlen) : w5r_values(x, lc, e->at, e->rows, &v, err, errlen)) || ov_newer_read(h, c, idx, e->rows, 0, &nv, err, errlen)) goto out;
     {
         W5In d;
@@ -32664,7 +32674,7 @@ static int choose_forms(W5Many *h, const OldRefs *rf, uint32_t first, uint32_t d
         }
         for (uint32_t q = m, r = back[m]; q > 0; q--) {
             const Touch *x = &t[at[q - 1]];
-            want[x->i][x->lc] = r ? DIFFERENCE : WHOLE;
+            want[x->i][x->lc] = r ? ONLY_DIFFERENCE : WHOLE;
             r = r ? r - 1 : back[q - 1];
         }
         free(at); free(cost); free(back);
@@ -33135,7 +33145,15 @@ out:
     w5box_unlock(&l);
     return rc;
 }
-int w5_scope_save(const char *path, const char *name, const W5Scope *s, char *err, size_t errlen) { return s ? put_scopes(path, name, s, err, errlen) : edit_fail(err, errlen, "no scope given"); }
+static int scope_text_ok(const char *name, const W5Scope *s) {
+    if (!name || !wj_utf8((const uint8_t *)name, strlen(name))) return 0;
+    for (uint32_t k = 0; k < s->nparts; k++) for (uint32_t z = 0; z < s->parts[k].ntests; z++) {
+        const W5ScopeTest *t = &s->parts[k].tests[z];
+        if ((t->val && !wj_utf8((const uint8_t *)t->val, t->val_len)) || (t->val2 && !wj_utf8((const uint8_t *)t->val2, t->val2_len))) return 0;
+    }
+    return 1;
+}
+int w5_scope_save(const char *path, const char *name, const W5Scope *s, char *err, size_t errlen) { if (s && !scope_text_ok(name, s)) return edit_fail(err, errlen, "the name and the values of a scope have to be UTF-8"); return s ? put_scopes(path, name, s, err, errlen) : edit_fail(err, errlen, "no scope given"); }
 int w5_scope_drop(const char *path, const char *name, char *err, size_t errlen) { return put_scopes(path, name, NULL, err, errlen); }
 int w5_scopes(const char *path, WJBuf *out, char *err, size_t errlen) {
     W5Many *s = w5set_open(path, 2, err, errlen);
@@ -33447,7 +33465,7 @@ int w5_sign(const char *path, const char *key, const char *sig_path, const char 
     EVP_PKEY *k = load(key, 1, password, err, errlen);
     if (!k) return -1;
     uint8_t d[32], m[52], sig[64];
-    uint64_t size;
+    uint64_t size = 0;
     char fp[65], dh[65];
     size_t sl = 64;
     int rc = -1;
@@ -33549,7 +33567,7 @@ static inline void sig_of(const char *path, const char *sig_path, char *o, size_
 
 int w5_check_sig(const char *path, const char *pub, const char *sig_path, char fp[65], char *err, size_t errlen) {
     uint8_t d[32];
-    uint64_t size;
+    uint64_t size = 0;
     char sp[4200];
     sig_of(path, sig_path, sp, sizeof sp);
     if (hash_file(path, d, &size, err, errlen)) return -1;
@@ -33635,7 +33653,7 @@ static inline int as_int(const uint8_t *p, uint64_t n, int64_t *v) {
     char *e;
     errno = 0;
     long long x = strtoll(t, &e, 10);
-    if (*e || errno || t[0] == ' ' || t[0] == '+') return 0;
+    if (e != t + n || errno || t[0] == ' ' || t[0] == '+') return 0;
     *v = x;
     return 1;
 }
@@ -33646,7 +33664,7 @@ static inline int as_float(const uint8_t *p, uint64_t n, double *v) {
     if (ieq(p, n, "nan")) { *v = NAN; return 1; }
     if (ieq(p, n, "inf") || ieq(p, n, "+inf") || ieq(p, n, "infinity")) { *v = INFINITY; return 1; }
     if (ieq(p, n, "-inf") || ieq(p, n, "-infinity")) { *v = -INFINITY; return 1; }
-    for (uint64_t k = 0; k < n; k++) if (!strchr("0123456789+-.eE", p[k])) return 0;
+    for (uint64_t k = 0; k < n; k++) if (!p[k] || !strchr("0123456789+-.eE", p[k])) return 0;
     char *e;
     *v = strtod(t, &e);
     return !*e;
@@ -35999,3 +36017,6 @@ int w5_arrow_stream(const char *path, int profile, uint64_t version, const W5Sca
 #include "utils/utils.c"
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
 #include "db/db.c"
+/* ---- what the packages for Go and Rust call (porting/). Python has a module of its own, porting/python/pyport.c */
+#include "porting/golang/goport.c"
+#include "porting/rust/rsport.c"

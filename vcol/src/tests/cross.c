@@ -1,4 +1,4 @@
-/* Reads version 5 files with both readers, the main one (src/vcol/vcol.c) and the independent checker (src/vcol/check.c), and requires the same
+/* Reads version 5 files with both readers, the main one (src/vcol/vcol.c) and the independent checker (src/vcol/checks/check.c), and requires the same
  * verdict and the same bytes everywhere: open, info, model kinds, every column's metadata, spaces, metadata parts 5 and 6, every partition (v5_part),
  * every column's rows (whole and a few random ranges, with the same call on both) and verify. A file one reader refuses must be refused by the other.
  *
@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../vcol/vcol.h"
+#include "../vcol/checks/check.h"
 
 #define CROSS_MAX_READ (64ull << 20)          /* larger reads are left out (in pieces they are still compared) */
 

@@ -637,7 +637,7 @@ int vdb_sql_check(const char *sql, int kind, uint32_t *params, char *err, size_t
 typedef struct QEnv { const char *name; const char **col; uint32_t ncol; QSel *q; int rec, ready, done; QRows rows; struct QEnv *up; } QEnv;      /* a name from WITH */
 typedef struct {
     const char *as;                                                   /* the name before the dot */
-    const char **col; uint8_t *hide, *key; uint32_t w, base;           /* hide: the second one of a USING pair, not in *; key: part of the primary key */
+    const char **col; uint8_t *hide, *key, *dec; uint32_t w, base;     /* dec: a decimal that is kept as text, see qd_wide. hide: the second one of a USING pair, not in *; key: part of the primary key */
     QSel *sub; QEnv *env;                                             /* else a table: */
     const char *db, **part; uint32_t npart; uint64_t version;          /* the tables to read: one, or its partitions */
     const char **from;                                                /* the names in the file, when FROM t (a, b) gives others */
@@ -835,6 +835,15 @@ static int qn_where(QRun *r, const char *name, const char **dbn, VrDb **bo, VrTa
     *dbn = z; *bo = b; *xo = x;
     return VU_OK;
 }
+/* numeric of more digits than a decimal column has (18), or without a limit, is kept as text with the rule "as":"decimal"; for commands it is a number all the same. -1: no limit */
+static int qd_wide(const VRules *ru, const VuField *f, int *digits, int *places) {
+    const WJDoc *d = &ru->d; int64_t c = strcmp(f->type, "text") ? -1 : ov_get(d, ru->root, "columns"), x = c < 0 ? -1 : ov_get(d, c, f->name), as = x < 0 ? -1 : ov_get(d, x, "as");
+    if (as < 0 || !ov_is(d, as, "decimal")) return 0;
+    int64_t n = ov_get(d, x, "digits"), p = ov_get(d, x, "places");
+    if (digits) *digits = n >= 0 && d->node[n].t == WJ_INT && d->node[n].v.i > 0 ? (int)d->node[n].v.i : -1;
+    if (places) *places = p >= 0 && d->node[p].t == WJ_INT ? (int)d->node[p].v.i : -1;
+    return 1;
+}
 static int qn_table(QRun *r, const QFrom *f, QItem *t, const QUsed *u) {
     Vdb *d = r->d; VrDb *b; VrTab *x; VRules *ru; VuSchema c = {0};
     int rc = qn_where(r, f->name, &t->db, &b, &x);
@@ -844,20 +853,21 @@ static int qn_table(QRun *r, const QFrom *f, QItem *t, const QUsed *u) {
     if (!(rc = vr_head(d->was, x, r->err, r->errlen)) && !(rc = vt_rules(d->was, x, &ru, r->err, r->errlen))) rc = vt_fields(d->file, d->was, b, x, &c, r->err, r->errlen);
     vt_snap = was;
     if (rc) { vu_schema_free(&c); return rc; }
-    t->col = (const char **)qr_get(r, ((uint64_t)c.n + 1) * sizeof *t->col); t->key = (uint8_t *)qr_get(r, (uint64_t)c.n + 1);
+    t->col = (const char **)qr_get(r, ((uint64_t)c.n + 1) * sizeof *t->col); t->key = (uint8_t *)qr_get(r, (uint64_t)c.n + 1); t->dec = (uint8_t *)qr_get(r, (uint64_t)c.n + 1);
     t->version = f->version;
-    for (uint32_t k = 0; k < c.n && t->col && t->key; k++) {
+    for (uint32_t k = 0; k < c.n && t->col && t->key && t->dec; k++) {
         if (!qu_has(r, u, c.f[k].name)) continue;
         char *z = (char *)qr_get(r, (uint64_t)c.f[k].name_len + 1);
         if (!z) break;
         memcpy(z, c.f[k].name, c.f[k].name_len);
+        t->dec[t->w] = (uint8_t)qd_wide(ru, &c.f[k], NULL, NULL);
         t->key[t->w] = ru->has_key && vn_has(&ru->uniq[0], z);
         t->col[t->w++] = z;
     }
     vu_schema_free(&c);
     int parted = x->parent == VR_NONE && vt_parted(x);
     t->part = (const char **)qr_get(r, ((uint64_t)(parted ? b->nt : 1) + 1) * sizeof *t->part);
-    if (!t->db || !t->col || !t->key || !t->part) return QR_BIG();
+    if (!t->db || !t->col || !t->key || !t->dec || !t->part) return QR_BIG();
     for (uint32_t k = 0; k < (parted ? b->nt : 1); k++) {
         VrTab *y = parted ? &b->t[k] : x;
         if (parted && (y->parent != x->no || (rc = vr_head(d->was, y, r->err, r->errlen)))) { if (rc) return rc; continue; }
@@ -1177,6 +1187,16 @@ static int qx_cell(QRun *r, XMem *m, const W5Val *v, uint64_t k, uint64_t *off, 
     *o = xv_bytes(t, z, n);
     return VU_OK;
 }
+static int qx_wide(QRun *r, XVal *o) {                               /* its text -> the number */
+    __int128 d; int sc; XVal t;
+    if (o->t != XV_TEXT) return VU_OK;
+    if (!vc_dec(o->v.p, o->n, &d, &sc)) { *o = xv_dec(d, sc); return VU_OK; }
+    uint64_t n = 0; int plain = 1;
+    for (uint64_t k = 0; k < o->n; k++) { int c = o->v.p[k]; if (isdigit(c)) n++; else if (c != '.' && c != '-' && c != '+') plain = 0; }
+    if (plain && n > 36) return QR_NO(VU_E_LIMIT, "a number of %llu digits: commands calculate with 36 at most", VU_U(n));
+    if (xv_number(o->v.p, o->n, 1, &t)) *o = t;                       /* 1e5, NaN. Anything else came from a program without types: it stays text */
+    return VU_OK;
+}
 /* the rows of a table that pass the conditions which need nothing else */
 static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, QItem *t) {
     int rc = VU_OK, safe = p->inner || (!at && p->it);
@@ -1213,7 +1233,7 @@ static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, Q
             for (uint64_t k = 0; k < n && !rc; k++) {
                 if ((rc = qr_room(r, m, o))) break;
                 XVal *to = o->v + o->n * o->w; int keep = 1;
-                for (uint32_t z = 0; z < t->w && !rc; z++) rc = qx_cell(r, m, &v[z], k, &off[z], &to[z]);
+                for (uint32_t z = 0; z < t->w && !rc; z++) if (!(rc = qx_cell(r, m, &v[z], k, &off[z], &to[z])) && t->dec[z]) rc = qx_wide(r, &to[z]);
                 if (rc) break;
                 if (safe && t->w) memcpy(row + t->base, to, t->w * sizeof *row);
                 for (uint32_t z = 0; z < p->nc && safe && keep && !rc; z++) { if (p->c[z].late || p->c[z].mask & ~(1ull << at)) continue; keep = x_true(&c, p->c[z].e); if (keep < 0) rc = c.code; }
@@ -1814,6 +1834,77 @@ const VdbCell *vdb_result_cell(VdbResult *s, uint64_t row, uint32_t col) {
     else if (v->t != XV_NULL) { if (x_text(&c, v, &t)) return NULL; s->cell.p = (const char *)t.v.p; s->cell.n = t.n; }
     return &s->cell;
 }
+static void pk_u(WJBuf *o, uint64_t v, int w) { uint8_t b[8]; for (int k = 0; k < w; k++) b[k] = (uint8_t)(v >> (8 * k)); wjb_put(o, b, (uint64_t)w); }
+static uint64_t pk_g(const uint8_t *p, int w) { uint64_t v = 0; for (int k = w; k-- > 0;) v = v << 8 | p[k]; return v; }
+int vdb_pack_result(VdbResult *s, uint64_t from, uint64_t count, WJBuf *o, char *err, size_t errlen) {
+    if (!s || !o) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    uint64_t rows = s->rows.n; if (from > rows) from = rows; if (count > rows - from) count = rows - from;
+    size_t nn = strlen(s->notice);
+    pk_u(o, s->ncol, 4); pk_u(o, rows, 8); pk_u(o, s->changed, 8); pk_u(o, (uint64_t)s->last_id, 8); pk_u(o, nn, 4); wjb_put(o, s->notice, nn);
+    for (uint32_t k = 0; k < s->ncol; k++) { size_t l = strlen(s->name[k]); pk_u(o, l, 4); wjb_put(o, s->name[k], l); }
+    pk_u(o, count, 8);
+    for (uint64_t r = from; r < from + count; r++) for (uint32_t k = 0; k < s->ncol; k++) {
+        const VdbCell *c = vdb_result_cell(s, r, k); uint8_t t; uint64_t f;
+        if (!c) return vu_fail(err, errlen, VU_E_LIMIT, "row %llu, column %u: out of memory", VU_U(r), k);
+        t = (uint8_t)c->type; wjb_put(o, &t, 1);
+        if (t == VDB_T_NULL) continue;
+        if (t == VDB_T_BOOL) pk_u(o, c->i != 0, 1); else if (t == VDB_T_INT) pk_u(o, (uint64_t)c->i, 8); else if (t == VDB_T_FLOAT) { memcpy(&f, &c->f, 8); pk_u(o, f, 8); }
+        else { pk_u(o, c->n, 8); wjb_put(o, c->p, c->n); }
+    }
+    return VU_OK;
+}
+int vdb_unpack_cells(const uint8_t *p, uint64_t n, VdbCell **out, uint32_t *count, char *err, size_t errlen) {
+    *out = NULL; *count = 0;
+    if (!n) return VU_OK;
+    uint64_t at = 4, m = p && n >= 4 ? pk_g(p, 4) : UINT64_MAX;
+    if (m > n - 4 || n < 4) return vu_fail(err, errlen, VU_E_ARG, "bad list of parameters");      /* a cell is one byte at least */
+    VdbCell *c = (VdbCell *)edit_xcalloc((size_t)(m + 1) * sizeof *c); int bad = 0;
+    for (uint64_t k = 0; k < m && !bad; k++) {
+        if (at >= n) { bad = 1; break; }
+        int t = p[at++]; uint64_t left = n - at, v; c[k].type = t;
+        if (t == VDB_T_NULL) continue;
+        if (t == VDB_T_BOOL) { if (!(bad = left < 1)) c[k].i = p[at++] != 0; }
+        else if (t == VDB_T_INT || t == VDB_T_FLOAT) { if (!(bad = left < 8)) { v = pk_g(p + at, 8); if (t == VDB_T_INT) c[k].i = (int64_t)v; else memcpy(&c[k].f, &v, 8); at += 8; } }
+        else if (t > VDB_T_JSON || left < 8 || (v = pk_g(p + at, 8)) > left - 8) bad = 1;
+        else { c[k].p = (const char *)p + at + 8; c[k].n = v; at += 8 + v; }
+    }
+    if (bad || at != n) { free(c); return vu_fail(err, errlen, VU_E_ARG, "bad list of parameters"); }
+    *out = c; *count = (uint32_t)m;
+    return VU_OK;
+}
+int64_t vdb_do(Vdb *d, int what, const char *a, const char *b, WJBuf *out, char *err, size_t errlen) {
+    VU_ERR; WJBuf own = {0}; int64_t rc = VU_OK;
+    if (!d) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (!out) out = &own;
+    switch (what) {
+    case VDB_DO_USE: rc = vdb_use(d, a, err, errlen); break;
+    case VDB_DO_BEGIN: rc = vdb_begin(d, 0, err, errlen); break;
+    case VDB_DO_BEGIN_NOW: rc = vdb_begin(d, 1, err, errlen); break;
+    case VDB_DO_COMMIT: rc = vdb_commit(d, err, errlen); break;
+    case VDB_DO_ROLLBACK: rc = vdb_rollback(d, a, err, errlen); break;
+    case VDB_DO_SAVEPOINT: rc = vdb_savepoint(d, a, err, errlen); break;
+    case VDB_DO_RELEASE: rc = vdb_release(d, a, err, errlen); break;
+    case VDB_DO_WAL_ON: rc = vdb_wal(d, 1, err, errlen); break;
+    case VDB_DO_WAL_OFF: rc = vdb_wal(d, 0, err, errlen); break;
+    case VDB_DO_CHECKPOINT: rc = vdb_checkpoint(d, err, errlen); break;
+    case VDB_DO_VACUUM: rc = vdb_vacuum(d, a, err, errlen); break;
+    case VDB_DO_VERIFY: rc = vdb_verify(d, a, out, err, errlen); break;
+    case VDB_DO_STATE: rc = vdb_state(d, out, err, errlen); break;
+    case VDB_DO_DATABASES: rc = vdb_db_list(d, out, err, errlen); break;
+    case VDB_DO_TABLES: rc = vdb_tables(d, out, err, errlen); break;
+    case VDB_DO_CREATE_DB: rc = vdb_db_create(d, a, b, err, errlen); break;
+    case VDB_DO_RENAME_DB: rc = vdb_db_rename(d, a, b, err, errlen); break;
+    case VDB_DO_DROP_DB: rc = vdb_db_drop(d, a, err, errlen); break;
+    case VDB_DO_RENAME: rc = vdb_rename(d, a, b, err, errlen); break;
+    case VDB_DO_DROP: rc = vdb_drop(d, a, err, errlen); break;
+    case VDB_DO_FOLD: rc = vdb_fold(d, a, NULL, err, errlen); break;
+    case VDB_DO_BLOCK: { VdbBlock k; memset(&k, 0, sizeof k); if (!(rc = vdb_block(d, a, &k, err, errlen))) { wjb_put(out, k.body, k.len); vdb_block_free(&k); } break; }
+    case VDB_DO_TO_PLAIN: rc = vdb_to_plain(d, a, b, err, errlen); break;
+    default: rc = vu_fail(err, errlen, VU_E_ARG, "there is no call number %d", what);
+    }
+    free(own.p);
+    return rc;
+}
 static int qr_param(QRun *r, const VdbCell *p, uint32_t n) {
     XVal *v = (XVal *)qr_get(r, ((uint64_t)n + 1) * sizeof *v);
     if (!v) return QR_BIG();
@@ -2016,6 +2107,7 @@ static int qw_tab(QRun *r, const char *name, QTab *o) {               /* free o-
     vt_snap = &r->d->snap;
     if (!(rc = vr_head(r->d->was, o->t, r->err, r->errlen)) && !(rc = vt_rules(r->d->was, o->t, &o->ru, r->err, r->errlen))) rc = vt_fields(r->d->file, r->d->was, o->b, o->t, &o->c, r->err, r->errlen);
     vt_snap = was;
+    for (uint32_t k = 0; k < o->c.n && !rc; k++) { VuField *f = &o->c.f[k]; int n, z; if (qd_wide(o->ru, f, &n, &z)) { f->unit = n; f->places = z < 0 ? INT_MIN : -1 - z; } }      /* for qw_fit; a text column has no use for them */
     o->name = o->t->name;
     if (!rc && !o->c.n) rc = QR_NO(VU_E_SCHEMA, "table '%s' has no columns yet", o->name);
     if (rc) { vu_schema_free(&o->c); memset(&o->c, 0, sizeof o->c); }
@@ -2035,6 +2127,15 @@ static int qw_fit(XCtx *c, const VuField *f, const XVal *a, XVal *o) {
     XVal t = *a, z; const char *y = f->type; char k; int w, cmp;
     *o = *a;
     if (a->t == XV_NULL) { o->sc = 0; return 0; }
+    if (f->places < 0 && !strcmp(y, "text") && (c->s->kind != VDB_SQLITE || a->t != XV_TEXT)) {      /* qd_wide. SQLite keeps words in such a column */
+        if (a->t == XV_TEXT && !xv_number(a->v.p, a->n, 1, &t)) return qw_no(c, f, a);
+        if (t.t == XV_BOOL) t = xv_int(t.v.i);
+        if (!xv_isnum(&t)) return qw_no(c, f, a);
+        if (t.t == XV_FLOAT && isnan(t.v.f) && c->s->kind == VDB_POSTGRES) { *o = xv_bytes(XV_TEXT, (const uint8_t *)"NaN", 3); return 0; }
+        if (x_cast(c, &t, XV_DEC, c->s->kind == VDB_SQLITE || f->places == INT_MIN ? 255 : -1 - f->places, o)) return -1;
+        __int128 v = o->v.d < 0 ? -o->v.d : o->v.d; int n = 0; while (v) { v /= 10; n++; }
+        return f->unit > 0 && n > f->unit && c->s->kind != VDB_SQLITE ? qw_no(c, f, a) : 0;
+    }
     if (!strcmp(y, "text") || !strcmp(y, "char") || !strcmp(y, "nominal") || !strcmp(y, "ordinal")) {
         if (a->t == XV_BYTES) { if (!wj_utf8(a->v.p, a->n)) return qw_no(c, f, a); o->t = XV_TEXT; return 0; }
         return x_cast(c, a, XV_TEXT, 0, o);
@@ -2883,7 +2984,7 @@ static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW 
     if (rc) { d->use = was; return rc; }
     char *at = vdb_address(d->file, d->use, tab); W5Write w; w5_write_defaults(&w); WJBuf o = {0};
     int bad = 0;
-    vt_code = 0;
+    vt_code = 0; vt_leased = d->leased;
     if (what == 1) {
         static const char *const h[] = {"version", "time", "rows", "bytes", "what", "label", "scope", "pending"};
         W5VersionInfo *v; uint32_t n;
@@ -2898,7 +2999,8 @@ static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW 
     else if (what == 5) { W5Scope sc = {&part, 1}; bad = w5_scope_save(at, scope, &sc, r->err, r->errlen); }
     else if (what == 6) bad = w5_scope_drop(at, scope, r->err, r->errlen);
     else { static const char *const h[] = {"scopes"}; if (!(bad = w5_scopes(at, &o, r->err, r->errlen)) && !(rc = qs_head(r, s, 1, h))) { XVal *x = qs_row(r, s); XCtx c; memset(&c, 0, sizeof c); c.mem = r->mem; c.err = r->err; c.errlen = r->errlen; if (!x || xv_copy(&c, XV_JSON, o.p, o.n, x)) rc = VU_E_LIMIT; } }
-    if (bad) rc = vu_classify(0, r->err);
+    vt_leased = 0;
+    if (bad) rc = vt_code ? vt_code : vu_classify(0, r->err);
     free(at); free(o.p); d->use = was;
     return rc;
 }

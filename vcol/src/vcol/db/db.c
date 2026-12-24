@@ -1905,10 +1905,24 @@ static void vt_declare(VrTab *t, const VuSchema *s) {                 /* NULL: t
     free(b.p);
 }
 
+/* The keys of Redis are held in memory by whoever has the lease: the lock on file.lease. It ends with the process, so nothing is left over after a crash */
+static __thread int vt_leased;                                       /* this thread writes for the one who has it */
+static int vt_is_redis(const char *db, const char *table) { return db && db[0] == 'd' && db[1] == 'b' && db[2] >= '0' && db[2] <= '9' && (!table || !strcmp(table, "keys")); }
+static int vt_lease_free(const char *file, char *err, size_t errlen) {      /* with the writers' lock */
+    if (vt_leased) return VU_OK;
+    char *lp = vu_join(file, ".lease"); int fd = v9_open(lp, (O_RDWR | O_CLOEXEC) | O_BINARY), no = 0;
+    free(lp);
+    if (fd < 0) return VU_OK;
+    if (v9_flock_ex(fd, 1)) no = 1; else v9_funlock(fd);
+    v9_close_fd(fd);
+    return no ? vu_fail(err, errlen, VU_E_BUSY, "the keys of Redis in this file are held by a program that is running: change them through it") : VU_OK;
+}
 static int vt_may_write(const VReg *g, const char *path, VrTab *t, VRules **out, char *err, size_t errlen) {
     int rc = vt_rules(g, t, out, err, errlen);
     if (rc) return rc;
     if ((*out)->code) return VT_NO((*out)->code, "table '%s' cannot be written: %s", t->name, (*out)->why);
+    const char *db = strchr(path, '\x1f');
+    if (db && !vt_leased && !strcmp(t->name, "keys") && vt_is_redis(db + 1, NULL)) { char *f = vt_file(path); rc = vt_lease_free(f, err, errlen); free(f); if (rc) return rc; }
     if (((*out)->flags & VDB_F_COMPANION) && !vt_no_companion) {
         char *f = vt_file(path), *c = vu_join(f, ".db");
         V9Stat st;
@@ -2372,6 +2386,7 @@ struct Vdb {
     VChg *chg; uint32_t nchg; VSave *save; uint32_t nsave;
     int keep, broken, no_files, still; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. no_files: commands may not name files */
     uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
+    struct { char db[24]; uint64_t gen; } *did; uint32_t ndid; int leased;      /* did: generations of the tables of Redis that the last commit changed. leased: they are held by this handle */
     char **tmp; uint32_t ntmp;                                       /* tables with the changes of the transaction, made for reading */
 };
 #define VD_BEGIN(d) VU_ERR; vt_code = 0; if (!(d)) return vu_fail(err, errlen, VU_E_ARG, "no database file is open")
@@ -2547,13 +2562,13 @@ static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
     l->fd = l->mutex = -1;
     if (d->o.read_only) return vu_fail(err, errlen, VU_E_PERM, "%s was opened for reading only", d->file);
     if (ddl && d->in) return vu_fail(err, errlen, VU_E_ARG, "this cannot be done inside a transaction");
-    vt_wait_ms = d->o.wait_ms; vt_no_companion = d->o.no_companion;
+    vt_wait_ms = d->o.wait_ms; vt_no_companion = d->o.no_companion; vt_leased = d->leased;
     lock_given = d->mutex; d->mutex = -1;
     int rc = vt_enter(d->file, l, err, errlen);
     if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
-    if (rc) { vt_wait_ms = 0; vt_no_companion = 0; return vt_class(err); }
+    if (rc) { vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }
     vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1;
-    if (ddl && (rc = vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; }
+    if (ddl && (rc = vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; }
     return rc;
 }
 static int vd_leave(Vdb *d, W5Lock *l, int rc, char *err, size_t errlen) {
@@ -2561,7 +2576,7 @@ static int vd_leave(Vdb *d, W5Lock *l, int rc, char *err, size_t errlen) {
     if (d->in && d->now) { m = l->mutex; l->mutex = -1; }            /* the transaction keeps it */
     int bad = vt_leave(l, rc, err, errlen);
     if (d->in && d->now) d->mutex = m;
-    vt_wait_ms = 0; vt_no_companion = 0;
+    vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0;
     if (!bad) { vt_code = 0; return VU_OK; }
     if (rc < -1) { vt_code = 0; return rc; }
     bad = vt_class(err);
@@ -2574,7 +2589,15 @@ static int vd_use(Vdb *d, const VReg *r, VrDb **b, char *err, size_t errlen) {
 static int vd_tab(Vdb *d, const VReg *r, const char *table, VrDb **b, VrTab **t, char *err, size_t errlen) {
     if (!table) return vu_fail(err, errlen, VU_E_ARG, "which table?");
     if (!d->use) return vu_fail(err, errlen, VU_E_ARG, "which database? vdb_use names it");
+    if (vt_tx && r == vt_tx->r && vt_is_redis(d->use, table)) { int rc = vt_lease_free(d->file, err, errlen); if (rc) return rc; }
     return vr_need(r, d->use, table, b, t, err, errlen);
+}
+static void vd_did(Vdb *d, const VReg *r, const char *db) {
+    VrDb *b; VrTab *t; char e[8];
+    if (vr_need(r, db, "keys", &b, &t, e, sizeof e)) return;
+    uint32_t k = 0; while (k < d->ndid && strcmp(d->did[k].db, db)) k++;
+    if (k == d->ndid) { d->did = conv_xrealloc(d->did, ((size_t)k + 1) * sizeof *d->did); snprintf(d->did[k].db, sizeof d->did[k].db, "%s", db); d->ndid++; }
+    d->did[k].gen = t->gen;
 }
 /* the state a reading function sees */
 static VReg *vd_look(Vdb *d, char *err, size_t errlen) {
@@ -2605,7 +2628,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
         d->o.wait_ms = was;
     }
     vr_free(r);
-    free(d->file); free(d->use); free(d);
+    free(d->file); free(d->use); free(d->did); free(d);
     return rc;
 }
 int vdb_use(Vdb *d, const char *name, char *err, size_t errlen) {
@@ -3557,6 +3580,17 @@ int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
     return VU_OK;
 }
 static int64_t vd_save(const Vdb *d, const char *name) { for (uint32_t k = d->nsave; k-- > 0;) if (!strcmp(d->save[k].name, name)) return k; return -1; }
+static int vd_lease(Vdb *d, int *fd, char *err, size_t errlen) {     /* taken with the writers' lock: whoever writes without it is through by then */
+    int rc = vdb_begin(d, 1, err, errlen); char e[8];
+    if (rc) return rc;
+    char *lp = vu_join(d->file, ".lease"); *fd = v9_open(lp, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+    if (*fd < 0) rc = VU_SYS(lp);
+    else if (v9_flock_ex(*fd, 1)) { v9_close_fd(*fd); *fd = -1; rc = vu_fail(err, errlen, VU_E_BUSY, "%s: another program holds the keys of Redis in this file", d->file); }
+    free(lp); vdb_rollback(d, NULL, e, sizeof e);
+    if (!rc) d->leased = 1;
+    return rc;
+}
+static void vd_release(Vdb *d, int fd) { if (fd < 0) return; d->leased = 0; v9_funlock(fd); v9_close_fd(fd); }      /* the file stays: taking it away would be a race */
 int vdb_savepoint(Vdb *d, const char *name, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!d->in || !name) return vu_fail(err, errlen, VU_E_ARG, d->in ? "a savepoint needs a name" : "no transaction is open");
@@ -3801,6 +3835,7 @@ again:
         for (uint32_t q = k; q < to; q++) { memcpy(all + at, now[q] ? now[q] : d->chg[q].op, (size_t)d->chg[q].n * sizeof *all); at += d->chg[q].n; }
         rc = vd_run(x, c->db, c->table, all, n, (VKeep){c->kept, c->label, c->scope}, err, errlen);
         free(all);
+        if (!rc && vt_is_redis(c->db, c->table)) vd_did(d, x->r, c->db);
         k = to;
     }
     rc = vd_leave(d, &l, rc, err, errlen);
@@ -4560,11 +4595,12 @@ static void cv_out_lost(CvOut *c, const char *table, const char *what, const cha
 static const VrCol *cv_rule_col(const VRules *r, const char *name) { for (uint32_t k = 0; k < r->ncol; k++) if (!strcmp(r->col[k].name, name)) return &r->col[k]; return NULL; }
 static char *cv_rule_text(const VRules *r, const char *name, const char *key) { int64_t c = ov_get(&r->d, ov_get(&r->d, r->root, "columns"), name); return vj_dup(&r->d, ov_get(&r->d, c, key)); }
 
-#include "exec.c"
+#include "exec/exec.c"
 #include "nosql/nosql.c"
 #include "sql/sql.c"
 #include "sql/query.c"
 #include "nosql/mongo.c"
+#include "nosql/redis.c"
 
 /* ================================================================ 7. import and export */
 
@@ -4642,7 +4678,7 @@ int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *re
     V9Stat st;
     char *beside = vu_join(dst, ".db");
     int there = !v9_stat(dst, &st), kind = VDB_AUTO, rc = cv_sniff(dump, &kind, err, errlen), staged = 0, moved = 0;
-    Rd r = {.c = &c}; w5map_init(&r.names);
+    Rd r; rd_init(&r, &c);
     VuStage g; Vdb *to = NULL;
     memset(&g, 0, sizeof g);
     if (rc == VU_E_ARG && c.kind) { rc = VU_OK; err[0] = 0; } else if (!rc && !c.kind) c.kind = kind;      /* what was given counts more than what it looks like */

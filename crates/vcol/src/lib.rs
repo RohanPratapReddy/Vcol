@@ -5,6 +5,8 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 
+pub mod db;
+
 pub use vcol_sys::{
     W5DateTime, W5_CAP_APPEND_COLS, W5_CAP_ARROW_C, W5_CAP_DTR5, W5_CAP_ED25519, W5_CAP_FEC5,
     W5_CAP_GSRVQ, W5_CAP_LZMA, W5_CAP_SIMD_X86, W5_CAP_URL5, W5_CAP_VIRTUAL_IO, W5_CAP_ZSTD,

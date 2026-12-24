@@ -2,7 +2,7 @@
  * styles do differently stands in one table (xstyle). The code is in exec.c, which db.c includes. Internal: programs use the functions of db.h. */
 #ifndef VCOL_EXEC_H
 #define VCOL_EXEC_H
-#include "../vcol.h"
+#include "../../vcol.h"
 
 enum { XV_NULL, XV_BOOL, XV_INT, XV_FLOAT, XV_DEC, XV_DATE, XV_TEXT, XV_BYTES, XV_JSON };
 typedef struct {

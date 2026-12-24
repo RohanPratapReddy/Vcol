@@ -1,12 +1,10 @@
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include "pyport.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
 #include <zlib.h>
-#include "vcol.h"
 
 /*
  * Python C-extension bridge (`_vcol`) for libvcol.
@@ -5106,7 +5104,242 @@ static PyObject *db_set_note(PyDb *self, PyObject *args) {                    /*
     Py_XDECREF(own);
     return db_rc(rc, err);
 }
+/* ---- commands: SQL in three styles, MongoDB, Redis */
+static PyObject *py_decimal(void) { PyObject *m = PyImport_ImportModule("decimal"), *t = m ? PyObject_GetAttrString(m, "Decimal") : NULL; Py_XDECREF(m); return t; }
+/* None, bool, int, float, str, bytes, Decimal, date / datetime (ISO text); dict and list as JSON. What the cells point to is kept in keep */
+static int db_params(PyObject *seq, VdbCell **out, uint32_t *n, PyObject **keep) {
+    PyObject *f = PySequence_Fast(seq, "params: a list of values is needed"), *dec = NULL; *out = NULL; *n = 0; *keep = NULL;
+    if (!f || !(*keep = PyList_New(0)) || !(dec = py_decimal())) { Py_XDECREF(f); return -1; }
+    Py_ssize_t m = PySequence_Fast_GET_SIZE(f), k; VdbCell *c = (VdbCell *)calloc((size_t)m + 1, sizeof *c);
+    if (!c) PyErr_NoMemory();
+    for (k = 0; c && k < m; k++) {
+        PyObject *v = PySequence_Fast_GET_ITEM(f, k), *t = NULL; Py_ssize_t l = 0;
+        if (v == Py_None) { c[k].type = VDB_T_NULL; continue; }
+        if (PyBool_Check(v)) { c[k].type = VDB_T_BOOL; c[k].i = v == Py_True; continue; }
+        if (PyLong_Check(v)) {
+            int big = 0; c[k].i = PyLong_AsLongLongAndOverflow(v, &big); c[k].type = VDB_T_INT;
+            if (PyErr_Occurred()) break;
+            if (!big) continue;
+            t = PyObject_Str(v); c[k].type = VDB_T_DECIMAL;                  /* larger than 64 bits */
+        } else if (PyFloat_Check(v)) { c[k].type = VDB_T_FLOAT; c[k].f = PyFloat_AS_DOUBLE(v); continue; }
+        else if (PyUnicode_Check(v)) { c[k].type = VDB_T_TEXT; t = Py_NewRef(v); }
+        else if (PyObject_CheckBuffer(v)) { c[k].type = VDB_T_BYTES; t = PyBytes_FromObject(v); }
+        else if (PyDict_Check(v) || PyList_Check(v)) { c[k].type = VDB_T_JSON; t = db_json("dumps", v); }
+        else {
+            int is = PyObject_IsInstance(v, dec);
+            if (is > 0) { c[k].type = VDB_T_DECIMAL; t = PyObject_CallMethod(v, "__format__", "s", "f"); }
+            else if (!is && PyObject_HasAttrString(v, "isoformat")) { c[k].type = VDB_T_DATE; t = PyObject_CallMethod(v, "isoformat", NULL); }
+            else if (!is) PyErr_Format(PyExc_TypeError, "params[%zd]: a value of type %s is not possible", k, Py_TYPE(v)->tp_name);
+        }
+        if (!t || PyList_Append(*keep, t)) { Py_XDECREF(t); break; }
+        Py_DECREF(t);                                                        /* the list holds it */
+        if (PyBytes_Check(t)) { c[k].p = PyBytes_AS_STRING(t); l = PyBytes_GET_SIZE(t); } else if (!(c[k].p = PyUnicode_AsUTF8AndSize(t, &l))) break;
+        c[k].n = (uint64_t)l;
+    }
+    Py_DECREF(f); Py_DECREF(dec);
+    if (!c || k < m) { free(c); return -1; }
+    *out = c; *n = (uint32_t)m;
+    return 0;
+}
+static PyObject *db_cell(const VdbCell *c, PyObject *dec) {
+    switch (c->type) {
+    case VDB_T_NULL: Py_RETURN_NONE;
+    case VDB_T_BOOL: return PyBool_FromLong(c->i != 0);
+    case VDB_T_INT: return PyLong_FromLongLong(c->i);
+    case VDB_T_FLOAT: return PyFloat_FromDouble(c->f);
+    case VDB_T_BYTES: return PyBytes_FromStringAndSize(c->n ? c->p : "", (Py_ssize_t)c->n);
+    }
+    PyObject *t = PyUnicode_DecodeUTF8(c->n ? c->p : "", (Py_ssize_t)c->n, "strict"), *r = t;
+    if (t && c->type == VDB_T_DECIMAL) { r = PyObject_CallOneArg(dec, t); Py_DECREF(t); }
+    if (t && c->type == VDB_T_JSON) { r = db_json("loads", t); Py_DECREF(t); }
+    return r;
+}
+static PyObject *db_exec(PyDb *self, PyObject *args, PyObject *kw) {
+    static char *words[] = {"sql", "params", "style", NULL}; static const char *const names[] = {"postgres", "mysql", "sqlite"};
+    const char *sql, *style = "postgres"; PyObject *params = NULL, *keep = NULL, *cols = NULL, *rows = NULL, *dec = NULL, *out = NULL; VdbCell *c = NULL; uint32_t n = 0; VdbResult *res = NULL; int rc = 0, kind = 0; char err[512] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Os", words, &sql, &params, &style)) return NULL;
+    DB(self);
+    while (kind < 3 && strcmp(style, names[kind])) kind++;
+    if (kind == 3) { PyErr_SetString(PyExc_ValueError, "style: 'postgres', 'mysql' or 'sqlite'"); return NULL; }
+    if (params && params != Py_None && db_params(params, &c, &n, &keep)) { Py_XDECREF(keep); return NULL; }
+    RUN(self, rc = vdb_exec(self->d, VDB_POSTGRES + kind, sql, c, n, NULL, &res, err, sizeof err));
+    free(c); Py_XDECREF(keep);
+    if (rc) { vdb_result_free(res); return db_err(rc, err); }
+    uint32_t w = vdb_result_cols(res); uint64_t h = vdb_result_rows(res);
+    if (!(cols = PyList_New(w)) || !(rows = PyList_New((Py_ssize_t)h)) || !(dec = py_decimal())) goto out;
+    for (uint32_t k = 0; k < w; k++) { PyObject *t = PyUnicode_FromString(vdb_result_name(res, k)); if (!t) goto out; PyList_SET_ITEM(cols, k, t); }
+    for (uint64_t r = 0; r < h; r++) {
+        PyObject *t = PyTuple_New(w); if (!t) goto out;
+        PyList_SET_ITEM(rows, (Py_ssize_t)r, t);
+        for (uint32_t k = 0; k < w; k++) { const VdbCell *v = vdb_result_cell(res, r, k); PyObject *o = v ? db_cell(v, dec) : PyErr_NoMemory(); if (!o) goto out; PyTuple_SET_ITEM(t, k, o); }
+    }
+    out = Py_BuildValue("{s:O,s:O,s:K,s:L,s:s}", "columns", cols, "rows", rows, "changed", (unsigned long long)vdb_result_changed(res), "last_id", (long long)vdb_result_last_id(res), "notice", vdb_result_notice(res));
+out:
+    Py_XDECREF(cols); Py_XDECREF(rows); Py_XDECREF(dec); vdb_result_free(res);
+    return out;
+}
+static PyObject *db_mongo(PyDb *self, PyObject *arg) {
+    const char *s; PyObject *own; int rc; char err[512] = ""; WJBuf o = {0};
+    DB(self);
+    if (db_text(arg, &s, &own)) return NULL;
+    if (!s) { PyErr_SetString(PyExc_TypeError, "a command is needed"); return NULL; }
+    RUN(self, rc = vdb_mongo(self->d, s, strlen(s), &o, err, sizeof err));
+    Py_DECREF(own);
+    return db_done(rc, &o, err);
+}
+
+/* Redis: takes the Db until it is closed; sessions share it and may be used by several threads */
+typedef struct { PyObject_HEAD PyDb *db; VdbRedis *s; int users; } PyRedis;
+typedef struct { PyObject_HEAD PyRedis *of; VdbRedisConn *c; int busy; } PyRedisConn;
+static PyTypeObject PyRedisType, PyRedisConnType;
+static PyObject *resp_value(const char **p, const char *end) {               /* one value of the protocol; an error is a VcolError object */
+    const char *a = *p, *e = a; PyObject *r, *k, *v; char num[40];
+    while (e + 1 < end && !(e[0] == '\r' && e[1] == '\n')) e++;
+    if (e + 1 >= end) goto bad;
+    size_t l = (size_t)(e - a - 1); *p = e + 2;
+    if (*a == '+' || *a == '(') return PyUnicode_DecodeUTF8(a + 1, (Py_ssize_t)l, "replace");
+    if (*a == '-') return PyObject_CallFunction(VcolError, "s#", a + 1, (Py_ssize_t)l);
+    if (*a == '_') Py_RETURN_NONE;
+    if (*a == '#') return PyBool_FromLong(a[1] == 't');
+    if (l >= sizeof num) goto bad;
+    memcpy(num, a + 1, l); num[l] = 0;
+    if (*a == ',') { double f = PyOS_string_to_double(num, NULL, NULL); return PyErr_Occurred() ? NULL : PyFloat_FromDouble(f); }
+    long long n = strtoll(num, NULL, 10);
+    if (*a == ':') return PyLong_FromLongLong(n);
+    if (n < 0) Py_RETURN_NONE;
+    if (*a == '$' || *a == '=' || *a == '!') {
+        if (end - *p < n + 2) goto bad;
+        a = *p; *p += n + 2;
+        return PyBytes_FromStringAndSize(a, (Py_ssize_t)n);
+    }
+    if (*a == '*' || *a == '~' || *a == '>') {
+        if (!(r = PyList_New(0))) return NULL;
+        for (; n > 0; n--) { v = resp_value(p, end); if (!v || PyList_Append(r, v)) { Py_XDECREF(v); Py_DECREF(r); return NULL; } Py_DECREF(v); }
+        return r;
+    }
+    if (*a == '%' || *a == '|') {
+        if (!(r = PyDict_New())) return NULL;
+        for (; n > 0; n--) { k = resp_value(p, end); v = k ? resp_value(p, end) : NULL; if (!v || PyDict_SetItem(r, k, v)) { Py_XDECREF(k); Py_XDECREF(v); Py_DECREF(r); return NULL; } Py_DECREF(k); Py_DECREF(v); }
+        return r;
+    }
+bad:
+    PyErr_SetString(PyExc_ValueError, "bad answer");
+    return NULL;
+}
+static PyObject *resp_list(WJBuf *o) {                                       /* all values in o, which it frees */
+    const char *p = (const char *)o->p, *end = p + o->n; PyObject *l = PyList_New(0);
+    while (l && p < end) { PyObject *v = resp_value(&p, end); if (!v || PyList_Append(l, v)) Py_CLEAR(l); Py_XDECREF(v); }
+    free(o->p);
+    return l;
+}
+static PyObject *db_redis(PyDb *self, PyObject *args, PyObject *kw) {
+    static char *words[] = {"sync", "memory", NULL}; static const char *const names[] = {"each", "always", "everysec", "no"};
+    const char *sync = "each"; unsigned long long mem = 0; int k = 0, rc; char err[512] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|sK", words, &sync, &mem)) return NULL;
+    DB(self);
+    while (k < 4 && strcmp(sync, names[k])) k++;
+    if (k == 4) { PyErr_SetString(PyExc_ValueError, "sync: 'each', 'always', 'everysec' or 'no'"); return NULL; }
+    PyRedis *r = PyObject_New(PyRedis, &PyRedisType);
+    if (!r) return NULL;
+    r->db = NULL; r->s = NULL; r->users = 0;
+    VdbRedisOpt o = {k, mem};
+    RUN(self, rc = vdb_redis_open(self->d, &o, &r->s, err, sizeof err));
+    if (rc) { r->s = NULL; Py_DECREF(r); return db_err(rc, err); }
+    self->busy = 1; r->db = (PyDb *)Py_NewRef((PyObject *)self);           /* until close */
+    return (PyObject *)r;
+}
+static int redis_end(PyRedis *self, char *err, size_t errlen) {
+    int rc = 0; VdbRedis *s = self->s;
+    if (!s) return 0;
+    self->users++;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vdb_redis_close(s, err, errlen);
+    Py_END_ALLOW_THREADS
+    self->users--;
+    if (!rc) { self->s = NULL; self->db->busy = 0; }
+    return rc;
+}
+static void redis_dealloc(PyRedis *self) {
+    char e[200];
+    if (self->s && redis_end(self, e, sizeof e)) { vdb_redis_abandon(self->s); self->s = NULL; self->db->busy = 0; }
+    Py_XDECREF(self->db); PyObject_Free(self);
+}
+#define REDIS(o) do { if (!(o)->s) { PyErr_SetString(PyExc_ValueError, "the Redis side is closed"); return NULL; } } while (0)
+static PyObject *redis_close(PyRedis *self, PyObject *Py_UNUSED(ignored)) {
+    char err[512] = "";
+    if (self->users) { PyErr_SetString(PyExc_RuntimeError, "a session is still open"); return NULL; }
+    return db_rc(redis_end(self, err, sizeof err), err);
+}
+static PyObject *redis_exit(PyRedis *self, PyObject *Py_UNUSED(args)) { return redis_close(self, NULL); }
+static PyObject *redis_call(PyRedis *self, int (*f)(VdbRedis *, char *, size_t)) {
+    char err[512] = ""; int rc;
+    REDIS(self);
+    self->users++;
+    Py_BEGIN_ALLOW_THREADS
+    rc = f(self->s, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    self->users--;
+    return db_rc(rc, err);
+}
+static PyObject *redis_flush(PyRedis *self, PyObject *Py_UNUSED(ignored)) { return redis_call(self, vdb_redis_flush); }
+static PyObject *redis_tick(PyRedis *self, PyObject *Py_UNUSED(ignored)) { return redis_call(self, vdb_redis_tick); }
+static PyObject *redis_connect(PyRedis *self, PyObject *Py_UNUSED(ignored)) {
+    REDIS(self);
+    PyRedisConn *c = PyObject_New(PyRedisConn, &PyRedisConnType);
+    if (!c) return NULL;
+    c->busy = 0; c->of = (PyRedis *)Py_NewRef((PyObject *)self); c->c = vdb_redis_connect(self->s); self->users++;
+    return (PyObject *)c;
+}
+static void rconn_end(PyRedisConn *self) { if (self->c) { vdb_redis_leave(self->c); self->c = NULL; self->of->users--; } }
+static void rconn_dealloc(PyRedisConn *self) { rconn_end(self); Py_DECREF(self->of); PyObject_Free(self); }
+static PyObject *rconn_close(PyRedisConn *self, PyObject *Py_UNUSED(ignored)) { BUSY(self); rconn_end(self); Py_RETURN_NONE; }
+static PyObject *rconn_exit(PyRedisConn *self, PyObject *Py_UNUSED(args)) { return rconn_close(self, NULL); }
+#define RCONN(o) do { BUSY(o); if (!(o)->c) { PyErr_SetString(PyExc_ValueError, "the session is closed"); return NULL; } } while (0)
+static PyObject *rconn_run(PyRedisConn *self, PyObject *args) {              /* run("SET", "k", b"v", 5): str, bytes, numbers */
+    Py_ssize_t n = PyTuple_GET_SIZE(args), k = 0; const char **a; uint64_t *l; PyObject *keep, *out = NULL; int rc = 0; char err[512] = ""; WJBuf o = {0};
+    RCONN(self);
+    if (!n) { PyErr_SetString(PyExc_TypeError, "a command is needed"); return NULL; }
+    a = (const char **)malloc((size_t)n * sizeof *a); l = (uint64_t *)malloc((size_t)n * sizeof *l); keep = PyList_New(0);
+    if (!a || !l) PyErr_NoMemory();
+    else if (keep) for (; k < n; k++) {
+        PyObject *v = PyTuple_GET_ITEM(args, k), *t = PyUnicode_Check(v) ? PyUnicode_AsUTF8String(v) : PyObject_CheckBuffer(v) ? PyBytes_FromObject(v) : NULL;
+        if (!t && !PyErr_Occurred()) {
+            if ((PyLong_Check(v) && !PyBool_Check(v)) || PyFloat_Check(v)) { PyObject *s = PyObject_Repr(v); t = s ? PyUnicode_AsUTF8String(s) : NULL; Py_XDECREF(s); }
+            else PyErr_Format(PyExc_TypeError, "a word of type %s is not possible", Py_TYPE(v)->tp_name);
+        }
+        if (!t || PyList_Append(keep, t)) { Py_XDECREF(t); break; }
+        Py_DECREF(t); a[k] = PyBytes_AS_STRING(t); l[k] = (uint64_t)PyBytes_GET_SIZE(t);
+    }
+    if (keep && a && l && k == n) {
+        RUN(self, rc = vdb_redis(self->c, (uint32_t)n, a, l, &o, err, sizeof err));
+        if (rc < 0) { free(o.p); db_err(rc, err); } else out = resp_list(&o);
+    }
+    free((void *)a); free(l); Py_XDECREF(keep);
+    if (!out) return NULL;
+    PyObject *r = PyList_GET_SIZE(out) == 1 ? Py_NewRef(PyList_GET_ITEM(out, 0)) : PyList_GET_SIZE(out) ? Py_NewRef(out) : Py_NewRef(Py_None);
+    Py_DECREF(out);
+    if (PyObject_TypeCheck(r, (PyTypeObject *)VcolError)) { PyErr_SetObject(VcolError, r); Py_DECREF(r); return NULL; }
+    return r;
+}
+static PyObject *rconn_messages(PyRedisConn *self, PyObject *Py_UNUSED(ignored)) { WJBuf o = {0}; RCONN(self); RUN(self, vdb_redis_mail(self->c, &o)); return resp_list(&o); }
+static PyMethodDef rconn_methods[] = {
+    {"run", (PyCFunction)rconn_run, METH_VARARGS, "run(*words): one command. An error answer is raised; SUBSCRIBE of several channels gives a list of answers."},
+    {"messages", (PyCFunction)rconn_messages, METH_NOARGS, "The messages of channels that came in since."}, {"close", (PyCFunction)rconn_close, METH_NOARGS, "Ends the session."},
+    {"__enter__", (PyCFunction)self_enter, METH_NOARGS, ""}, {"__exit__", (PyCFunction)rconn_exit, METH_VARARGS, ""}, {NULL}
+};
+static PyMethodDef redis_methods[] = {
+    {"connect", (PyCFunction)redis_connect, METH_NOARGS, "A session: SELECT, MULTI, WATCH and SUBSCRIBE belong to it."}, {"flush", (PyCFunction)redis_flush, METH_NOARGS, "Writes what is not written yet."},
+    {"tick", (PyCFunction)redis_tick, METH_NOARGS, "Some ten times a second: expired keys, changes that are due."}, {"close", (PyCFunction)redis_close, METH_NOARGS, "Writes and gives the Db back; close the sessions first."},
+    {"__enter__", (PyCFunction)self_enter, METH_NOARGS, ""}, {"__exit__", (PyCFunction)redis_exit, METH_VARARGS, ""}, {NULL}
+};
+static PyTypeObject PyRedisType = { PyVarObject_HEAD_INIT(NULL, 0) .tp_name = "_vcol.Redis", .tp_basicsize = sizeof(PyRedis), .tp_dealloc = (destructor)redis_dealloc, .tp_flags = Py_TPFLAGS_DEFAULT, .tp_doc = "Redis commands on a database file.", .tp_methods = redis_methods };
+static PyTypeObject PyRedisConnType = { PyVarObject_HEAD_INIT(NULL, 0) .tp_name = "_vcol.RedisConn", .tp_basicsize = sizeof(PyRedisConn), .tp_dealloc = (destructor)rconn_dealloc, .tp_flags = Py_TPFLAGS_DEFAULT, .tp_doc = "A session.", .tp_methods = rconn_methods };
+#undef REDIS
+#undef RCONN
 static PyMethodDef db_methods[] = {
+    {"exec", (PyCFunction)(void (*)(void))db_exec, METH_VARARGS | METH_KEYWORDS, "exec(sql, params=None, style='postgres') -> {columns, rows, changed, last_id, notice}. Values belong into params."},
+    {"mongo", (PyCFunction)db_mongo, METH_O, "mongo(command) -> reply: one command of MongoDB, a dict or Extended JSON."},
+    {"redis", (PyCFunction)(void (*)(void))db_redis, METH_VARARGS | METH_KEYWORDS, "redis(sync='each', memory=0): the file for Redis commands, until that is closed."},
     {"use", (PyCFunction)db_use, METH_VARARGS, "use(database): where the names of tables are looked up."},
     {"databases", (PyCFunction)db_databases, METH_NOARGS, "All databases of the file."},
     {"create_database", (PyCFunction)db_db_create, METH_VARARGS, "create_database(name, settings=None)"},
@@ -5292,7 +5525,7 @@ static struct PyModuleDef vcol_module = {
 };
 
 PyMODINIT_FUNC PyInit__vcol(void) {
-    if (PyType_Ready(&PyVcolTableType) < 0 || PyType_Ready(&PyScanType) < 0 || PyType_Ready(&PyBlobType) < 0 || PyType_Ready(&PyWriterType) < 0 || PyType_Ready(&PyDbType) < 0) return NULL;
+    if (PyType_Ready(&PyVcolTableType) < 0 || PyType_Ready(&PyScanType) < 0 || PyType_Ready(&PyBlobType) < 0 || PyType_Ready(&PyWriterType) < 0 || PyType_Ready(&PyDbType) < 0 || PyType_Ready(&PyRedisType) < 0 || PyType_Ready(&PyRedisConnType) < 0) return NULL;
     PyObject *m = PyModule_Create(&vcol_module);
     if (!m) return NULL;
 

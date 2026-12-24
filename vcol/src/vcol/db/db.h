@@ -130,6 +130,17 @@ const char *vdb_result_name(const VdbResult *s, uint32_t col);
 const VdbCell *vdb_result_cell(VdbResult *s, uint64_t row, uint32_t col);      /* lasts until the next call */
 void vdb_result_free(VdbResult *s);
 
+/* 5c. for the ports and the server: whole values in one piece of bytes, so that a language crosses into C once for a batch and not once for a value. Little-endian.
+ * A cell: u8 type (VDB_T_), then nothing (NULL), u8 (BOOL), i64 (INT), f64 (FLOAT), or u64 length and bytes. A list of cells: u32 number, cells.
+ * A result: u32 columns, u64 rows of all of it, u64 changed, i64 last id, u32 length + bytes of the notice, u32 length + bytes of every name, u64 rows that follow, their cells */
+int vdb_pack_result(VdbResult *s, uint64_t from, uint64_t count, WJBuf *out, char *err, size_t errlen);     /* goes behind what is in out */
+int vdb_unpack_cells(const uint8_t *p, uint64_t n, VdbCell **out, uint32_t *count, char *err, size_t errlen);      /* the cells point into p; free(*out) */
+/* the calls that have only names as arguments. a, b: text or NULL; out: JSON where there is some. VERIFY returns how many rows break a rule */
+enum { VDB_DO_USE = 1, VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK /* a: savepoint */, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_WAL_ON, VDB_DO_WAL_OFF, VDB_DO_CHECKPOINT,
+    VDB_DO_VACUUM /* a: into */, VDB_DO_VERIFY /* a: table */, VDB_DO_STATE, VDB_DO_DATABASES, VDB_DO_TABLES, VDB_DO_CREATE_DB /* b: settings */, VDB_DO_RENAME_DB, VDB_DO_DROP_DB,
+    VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD, VDB_DO_BLOCK /* a: table; out: its rules */, VDB_DO_TO_PLAIN /* a: table, b: path */ };
+int64_t vdb_do(Vdb *d, int what, const char *a, const char *b, WJBuf *out, char *err, size_t errlen);
+
 /* ================================================================ 6. dumps of other databases */
 
 enum { VDB_AUTO, VDB_POSTGRES, VDB_MYSQL, VDB_SQLITE, VDB_MONGO, VDB_REDIS };

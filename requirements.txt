@@ -1,4 +1,4 @@
-# System C libraries required to build _vcol (vcol/src/vcol/pyport.c + vcol.c):
+# System C libraries required to build _vcol (vcol/src/vcol/porting/python/pyport.c + vcol.c):
 #   libzstd (with ZDICT), zlib, OpenSSL libcrypto
 
 # Build tools

@@ -2364,7 +2364,7 @@ static void test_streams_model(void) {
         MTab t = st_table(N, MK_KINDS);
         W5Write w; w5_write_defaults(&w); uint64_t total = 0, wait = 0;
         FILE *f = fopen(p, "wb"); fputs("something else", f); fclose(f);
-        W5StreamOpt o = {.mode = W5SW_NEW, .batch_rows = 40 + rng() % 400, .batch_bytes = round == 1 ? 9000 : 0};
+        W5StreamOpt o = {.mode = W5SW_NEW, .batch_rows = 40 + rng() % 250, .batch_bytes = round == 1 ? 9000 : 0};      /* less than are written before the end, so that some went out */
         W5StreamWriter *sw = w5sw_open_opt(p, &w, &o, e, sizeof e); CHECKF(sw != NULL, "%s", e);
         t.n = N / 2; st_push(sw, &t, 0, N / 2, 60, e, sizeof e);
         CHECK(w5sw_rows(sw, &wait) == N / 2 && wait < N / 2 && file_has(p, "something else") == 1 && oh_size(p) == 14, "nothing is seen before the end");

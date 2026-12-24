@@ -111,6 +111,13 @@ jobs:
           EOF
           cc -std=gnu11 /tmp/vcol-install-check.c $(pkg-config --cflags --libs vcol) -Wl,-rpath,"$PREFIX/lib" -o /tmp/vcol-install-check
           LD_LIBRARY_PATH="$PREFIX/lib" /tmp/vcol-install-check
+      - name: Go and Rust packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          PREFIX="${{ runner.temp }}/vcol-inst"
+          (cd go && PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" LD_LIBRARY_PATH="$PREFIX/lib" go test ./...) & g=$!
+          VCOL_ZSTD_PREFIX="${{ runner.temp }}/zstd-static" cargo test --workspace & r=$!
+          wait $g; wait $r
 
   sanitizers-and-fuzz:
     name: sanitizers and fuzz
@@ -246,6 +253,7 @@ jobs:
           python -m pip install .
           python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
           python vcol/src/tests/smoke.py
+          python vcol/src/tests/smoke_db.py
       - name: optional numpy / pandas / pyarrow adapters
         shell: bash
         run: |
