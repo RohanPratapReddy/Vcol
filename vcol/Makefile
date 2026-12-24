@@ -80,9 +80,9 @@ $(B)/lib/vcol.pc: $(TOP)/Makefile
 	mkdir -p $(B)/lib
 	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: -lvcol_safe_ffi $(SYSLIBS)\nCflags: -I$${includedir}\n' > $@
 
-$(B)/cmd.res.o: $(TOP)/src/vcol/cmd/cmd.rc $(TOP)/src/vcol/cmd/cmd.manifest
+$(B)/cmd.res.o: $(TOP)/src/vcol/cmd.rc $(TOP)/src/vcol/cmd.manifest
 	mkdir -p $(B)
-	cd $(TOP)/src/vcol/cmd && windres cmd.rc -O coff -o $@
+	cd $(TOP)/src/vcol && windres cmd.rc -O coff -o $@
 $(B)/vcol: $(CLI_RES)
 
 # the independent checker and the program that compares both readers
