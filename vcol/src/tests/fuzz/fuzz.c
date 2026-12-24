@@ -12,7 +12,7 @@
  *   -DFUZZ_CMD    commands on a small database. First byte: '0' PostgreSQL, '1' MySQL, '2' SQLite, '3' MongoDB (JSON), '4' Redis (a line per command, words
  *                 between blanks), '5' BSON, '6' a CHECK rule. Inputs that name other files (COPY, IMPORT, EXPORT, VACUUM INTO) are left out
  *   -DFUZZ_DUMP   a dump of another database, first byte: its kind 0 .. 5, is taken in
- *   -DFUZZ_TREES  trees and graphs (SPEC 19.16, 19.17): what the library accepts the checker must accept, and what the library refuses for its trees or graphs the checker must refuse
+ *   -DFUZZ_TREES  trees, graphs and state machines (SPEC 19.16 to 19.18): what the library accepts the checker must accept, and what the library refuses for its trees or graphs the checker must refuse
  * All but the first three and the last write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #include <stdio.h>
@@ -27,7 +27,7 @@
 #include "../safe.c"
 #else
 #include "../../vcol/vcol.h"
-#include "../../vcol/utils/graphs/graph.h"
+#include "../../vcol/utils/statemachine/statemachine.h"
 #include "../../vcol/utils/checks/check.h"
 #endif
 
@@ -55,13 +55,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     v9_set_default_limit(64u << 20);
     W5R *r = w5r_open_buf(d, n, 2, a, sizeof a);
     int x = r && !w5r_verify(r, a, sizeof a), y;
-    if (!x && !strstr(a, "tree") && !strstr(a, "graph")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
+    if (!x && !strstr(a, "tree") && !strstr(a, "graph") && !strstr(a, "machine")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
     V5cFile *f = v5c_open_buf(d, n, 2 | V5C_KNOWS, b, sizeof b);
     y = f && !v5c_verify(f, b, sizeof b) && v5c_trees(f, b, sizeof b) >= 0;
     if (f) v5c_close(f);
     if (x != y && !strstr(a, "larger than the limit")) { fprintf(stderr, "library: %s, checker: %s\n", x ? "accepts" : a, y ? "accepts" : b); abort(); }
     for (uint32_t k = 0; x && k < w5r_ncols(r); k++) {
         W5Tree t; W5Val v;
+        if (w5r_dtype(r, k) == W5T_MACHINE) {
+            W5Machine m;
+            if (w5sm_read(r, k, 0, w5r_rows(r), &m, a, sizeof a)) continue;
+            for (uint64_t q = 0; q < m.rows && q < 4; q++) {
+                const uint64_t n = m.ends[W5SM_STATES][q] - (q ? m.ends[W5SM_STATES][q - 1] : 0), t = m.ends[W5SM_TRANSITIONS][q] - (q ? m.ends[W5SM_TRANSITIONS][q - 1] : 0);
+                uint8_t *x = malloc(n + 1), *y = malloc(t + 1);
+                w5sm_doubts(&m, q, x, y); free(x); free(y);
+                for (int64_t s = 0; s < 6; s++) for (int on = 0; on < 4; on++) {
+                    W5MachineGot got = {.on = on, .event = s & 1, .value = "1", .value_len = 1, .waited = 1000};
+                    W5MachineStep to;
+                    for (int64_t z = -1, turns = 0; turns < 8 && (z = w5sm_next(&m, q, s, &got, z)) >= 0; turns++) w5sm_go(&m, q, z, s, -1, 0, &to, a, sizeof a);
+                }
+            }
+            w5sm_free(&m);
+            continue;
+        }
         if (w5r_dtype(r, k) != W5T_TREE && w5r_dtype(r, k) != W5T_GRAPH) continue;
         if (!w5r_values(r, k, 0, w5r_rows(r), &v, a, sizeof a)) w5v_free(&v);
         if (w5r_dtype(r, k) == W5T_GRAPH) {

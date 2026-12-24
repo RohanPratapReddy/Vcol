@@ -71,6 +71,7 @@
 #include "read/query.c"
 #include "utils/graphs/tree.c"                       /* trees: writer and reader */
 #include "utils/graphs/graph.c"                      /* graphs, after trees */
+#include "utils/statemachine/statemachine.c"         /* state machines, after graphs */
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
 #include "utils/os/os.c"

@@ -2,7 +2,7 @@
  *   .dmp/build/make_vectors [OUT_DIR]    (default: .dmp/conformance) */
 #define _GNU_SOURCE
 #include "../vcol/vcol.h"
-#include "../vcol/utils/graphs/graph.h"
+#include "../vcol/utils/statemachine/statemachine.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -414,6 +414,27 @@ static void gen_graphs(const char *dir) {
     must(w5_write(p, in, 4, &w, err, sizeof err), "graphs.vcol", err);
 }
 
+/* the machine of an order, a null, and a lamp with two states and no functions (SPEC 19.18) */
+static void gen_machines(const char *dir) {
+    static const uint64_t se[3] = {4, 4, 6}, te[3] = {6, 6, 8}, ee[3] = {3, 3, 4}, fe[3] = {3, 3, 3}, ve[3] = {1, 1, 1};
+    static const uint8_t valid[3] = {1, 0, 1}, is[6] = {1, 0, 2, 4, 1, 0}, on[8] = {0, 0, 2, 0, 1, 0, 0, 0}, goes[8] = {0, 0, 0, 1, 0, 2, 0, 0}, use[3] = {0, 1, 2}, hv[8] = {0, 0, 0, 0, 1, 0, 0, 0}, re[8] = {0, 0, 0, 0, 1, 0, 0, 0}, none[4] = {1, 0, 0, 0};
+    static const int64_t source[8] = {1, 0, 0, -1, 1, 3, 0, 1}, target[8] = {2, 1, 3, -1, 1, -1, 1, 0}, event[8] = {1, 0, -1, 2, -1, 2, 0, 0}, guard[8] = {-1, 0, -1, -1, -1, -1, -1, -1}, action[8] = {1, -1, -1, -1, -1, -1, -1, -1}, enter[6] = {-1, 2, -1, -1, -1, -1}, value[8] = {0, 0, 0, 0, 42, 0, 0, 0}, tries[6] = {0, 3, 0, 0, 0, 0};
+    static const uint64_t after[8] = {0, 0, 86400000000000ull, 0, 0, 0, 0, 0}, first[8] = {0, 0, 1, 0, 2, 0, 0, 0};
+    static const uint64_t sn[6] = {3, 7, 11, 17, 20, 22}, en[4] = {3, 7, 11, 17}, fn[3] = {6, 11, 17}, vn[1] = {5}, pe[4] = {16, 16, 16, 16}, st[1] = {2};
+    W5In name = mk_text("name", (const uint8_t *)"newpaidsentfailedoffon", sn, 6, NULL), ename = mk_text("name", (const uint8_t *)"paysendbackswitch", en, 4, NULL), fname = mk_text("name", (const uint8_t *)"amountstorenotify", fn, 3, NULL), vname = mk_text("name", (const uint8_t *)"total", vn, 1, NULL);
+    W5In about = mk_text("about", (const uint8_t *)"{\"amount\":\"f64\"}", pe, 4, NULL), start = mk_text("start", (const uint8_t *)"10", st, 1, NULL), val = mk_num("value", 'i', 8, value, 8, NULL), field = mk_num("tries", 'i', 8, tries, 6, NULL);
+    static const uint64_t pend[4] = {16, 16, 16, 16};
+    val.valid = hv; about.kind = start.kind = W5I_DOCS; about.ends = pend; about.valid = none;
+    W5MachineIn m = {.ends = {se, te, ee, fe, ve}, .unfit = W5SM_ERROR, .failed = W5SM_IGNORE, .state_name = &name, .state_is = is, .enter = enter, .state_fields = &field, .n_state_fields = 1, .source = source, .target = target, .goes = goes, .on = on,
+                     .event = event, .guard = guard, .action = action, .value = &val, .after = after, .priority = first, .reenter = re, .event_name = &ename, .payload = &about, .function_name = &fname, .function_for = use, .variable_name = &vname, .variable_start = &start};
+    W5In in = {.name = (const uint8_t *)"machine", .name_len = 7, .kind = W5I_MACHINE, .rows = 3, .valid = valid, .machine = &m};
+    W5Write w = {0};
+    w.level = 3; w.read_speed = 100.0; w.partition_rows = 1u << 20; w.threads = 1;
+    char p[512], err[512] = "";
+    path_of(p, sizeof p, dir, "machines.vcol");
+    must(w5_write(p, &in, 1, &w, err, sizeof err), "machines.vcol", err);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".dmp/conformance";
     gen_numeric(dir);
@@ -430,6 +451,7 @@ int main(int argc, char **argv) {
     gen_jpeg(dir);
     gen_trees(dir);
     gen_graphs(dir);
-    printf("generated 14 v5 conformance vectors in %s\n", dir);
+    gen_machines(dir);
+    printf("generated 15 v5 conformance vectors in %s\n", dir);
     return 0;
 }

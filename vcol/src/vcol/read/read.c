@@ -2,7 +2,8 @@
 
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
-enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, DEPTH = 31, NROLES };
+enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, DEPTH = 31,
+       EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR, NROLES, NFAST = LINK };
 #define T_TEXT 0x90
 #define T_JSON 0xEA
 #define T_YAML 0xEB
@@ -10,6 +11,7 @@ enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, 
 #define T_TABLE 0xEC
 #define T_TREE 0xED
 #define T_GRAPH 0xEE
+#define T_MACHINE 0xEF
 #define T_DEC 0xC0004000u
 
 typedef struct { uint8_t *lb; uint64_t *le; uint8_t *ok; uint32_t n; int done; } Levels;
@@ -19,7 +21,7 @@ struct W5R {
     uint32_t ncol, nsp;
     V5Col *c;
     uint64_t (*sp)[3];
-    int32_t *rd_kid;                  /* kid[i * NROLES + role]: the first child of column i with that role, -1 */
+    int32_t *rd_kid;                  /* rd_kid[i * NFAST + role]: the first child of column i with that role, -1; roles from NFAST on are looked for */
     uint32_t *kids, *kstart;       /* children of column i: kids[kstart[i] .. kstart[i + 1]) */
     uint32_t *named, nnamed;
     int64_t cluster, order;
@@ -44,7 +46,11 @@ static inline void *xcalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) 
 static inline void *xrealloc(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) { fputs("vcol: out of memory\n", stderr); abort(); } return p; }
 
 static inline int is_media(uint32_t d) { return d >= 0xE1 && d <= 0xE6; }
-static inline int rd_kid(const W5R *r, uint32_t i, int role) { return r->rd_kid[(uint64_t)i * NROLES + role]; }
+static inline int rd_kid(const W5R *r, uint32_t i, int role) {
+    if (role < NFAST) return r->rd_kid[(uint64_t)i * NFAST + role];
+    for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) if (r->c[r->kids[q]].role == role) return (int)r->kids[q];
+    return -1;
+}
 static inline const uint8_t *label_of(const W5R *r, uint32_t i, uint32_t *n) {
     const V5Col *c = &r->c[i];
     uint32_t s = c->name_len;
@@ -98,6 +104,8 @@ static inline uint64_t get_u(const uint8_t *p, int w) { uint64_t v = 0; memcpy(&
 static int tree_rules(W5R *r, uint32_t i, char *err, size_t errlen);         /* utils/graphs/tree.c */
 static int tree_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen);        /* utils/graphs/graph.c */
+static int machine_rules(W5R *r, uint32_t i, char *err, size_t errlen);      /* utils/statemachine/statemachine.c */
+static int machine_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     const V5Col *c = &r->c[i];
@@ -138,8 +146,9 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     NEED(by[INDEX] == by[UNIQUE], "an index needs unique values");
     if (d == T_TREE) return tree_rules(r, i, err, errlen);
     if (d == T_GRAPH) return graph_rules(r, i, err, errlen);
-    if (d == T_TABLE && (c->role == NODES || c->role == EDGES)) return 0;       /* its graph looks at it */
-    for (int q = LINK; q < NROLES; q++) NEED(!by[q], "a part of a tree or a graph outside of one");
+    if (d == T_MACHINE) return machine_rules(r, i, err, errlen);
+    if (d == T_TABLE && (c->role == NODES || c->role == EDGES || (c->role >= EVENTS && c->role <= VARIABLES))) return 0;      /* its graph or machine looks at it */
+    for (int q = LINK; q < NROLES; q++) NEED(!by[q], "a part of a tree, a graph or a machine outside of one");
     int stored = c->width && (c->parts || !c->rows);
     int simple = (d < 0xE0 && d != T_TEXT) || d >= T_DEC || d == 0xE8 || d == 0xE9;
     if (simple && c->role != KEYS && !(d == 0x43 && by[INDEX] && by[UNIQUE])) {
@@ -161,8 +170,8 @@ static inline W5R *opened(V5File *f, char *err, size_t errlen) {
     r->sp = (uint64_t(*)[3])xcalloc((r->nsp + 1) * sizeof *r->sp);
     for (uint32_t i = 0; i < r->ncol; i++) v5_col(f, i, &r->c[i]);
     for (uint32_t s = 0; s < r->nsp; s++) v5_space(f, s, r->sp[s]);
-    r->rd_kid = (int32_t *)xmalloc(((uint64_t)r->ncol * NROLES + 1) * 4);
-    memset(r->rd_kid, 0xFF, ((uint64_t)r->ncol * NROLES + 1) * 4);
+    r->rd_kid = (int32_t *)xmalloc(((uint64_t)r->ncol * NFAST + 1) * 4);
+    memset(r->rd_kid, 0xFF, ((uint64_t)r->ncol * NFAST + 1) * 4);
     r->kstart = (uint32_t *)xcalloc(((uint64_t)r->ncol + 2) * 4);
     r->kids = (uint32_t *)xcalloc(((uint64_t)r->ncol + 1) * 4);
     for (uint32_t i = 0; i < r->ncol; i++) if (r->c[i].parent != V5_NONE) r->kstart[r->c[i].parent + 1]++;
@@ -172,7 +181,7 @@ static inline W5R *opened(V5File *f, char *err, size_t errlen) {
         uint32_t p = r->c[i].parent;
         if (p == V5_NONE) continue;
         r->kids[r->kstart[p] + at[p]++] = i;
-        if (r->c[i].role < NROLES && r->rd_kid[(uint64_t)p * NROLES + r->c[i].role] < 0) r->rd_kid[(uint64_t)p * NROLES + r->c[i].role] = (int32_t)i;
+        if (r->c[i].role < NFAST && r->rd_kid[(uint64_t)p * NFAST + r->c[i].role] < 0) r->rd_kid[(uint64_t)p * NFAST + r->c[i].role] = (int32_t)i;
     }
     free(at);
     r->named = (uint32_t *)xcalloc(((uint64_t)r->ncol + 1) * 4);
@@ -264,7 +273,7 @@ const char *w5r_type_name(uint32_t d) {
     case 0x61: return "f2"; case 0x62: return "f4"; case 0x63: return "f8";
     case 0x70: case 0x71: case 0x72: return "char";
     case 0x90: return "text"; case 0xE1: return "image"; case 0xE2: return "video"; case 0xE3: return "audio"; case 0xE4: return "vector"; case 0xE5: return "matrix";
-    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree"; case 0xEE: return "graph";
+    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree"; case 0xEE: return "graph"; case 0xEF: return "machine";
     }
     return "unknown";
 }
@@ -736,6 +745,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
     }
     o->valid = valid_of(r, i, start, count, err, errlen, &bad);
     if (bad) return -1;
+    if (d == T_MACHINE) return machine_json(r, i, start, count, o, err, errlen);
     if (d == T_GRAPH) return graph_json(r, i, start, count, o, err, errlen);
     if (d == T_TREE) return tree_json(r, i, start, count, o, err, errlen);
     if (d == T_TABLE) return w5_tables(r, i, start, count, o, err, errlen);
@@ -920,5 +930,6 @@ const uint8_t *w5r_xtn(const W5R *r, uint64_t *len) { *len = r->xlen; return r->
 #undef T_TABLE
 #undef T_TREE
 #undef T_GRAPH
+#undef T_MACHINE
 #undef T_DEC
 #undef NEED

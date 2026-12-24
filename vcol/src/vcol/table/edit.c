@@ -125,7 +125,7 @@ static int val_in(W5R *r0, uint32_t lc, const W5Val *vp, W5In *o, W5Keep *keep, 
         o->ends = (const uint64_t *)kdup(keep, v.ends, rows * 8);
         if (d == 0x90) o->kind = W5I_TEXT;
         else if (d == 0xEC) o->kind = W5I_TABLE;
-        else if (d == W5T_TREE || d == W5T_GRAPH) rc = edit_fail(err, errlen, "column '%.*s': trees and graphs cannot be changed or written again yet", (int)(nl > 200 ? 200 : nl), nm);
+        else if (d >= W5T_TREE && d <= W5T_MACHINE) rc = edit_fail(err, errlen, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", (int)(nl > 200 ? 200 : nl), nm);
         else if (d >= 0xE1 && d <= 0xE6) { o->kind = W5I_FILES; o->arr.code = (int)d; }
         else {
             o->kind = W5I_DOCS; o->yaml = d == 0xEB;

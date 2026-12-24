@@ -1666,9 +1666,10 @@ int w5r_integrity(const W5R *r, W5Integrity *out) {
     return (r && w5r_core((W5R *)r)) ? v5_integrity(w5r_core((W5R *)r), out) : -1;
 }
 static int graphs_verify(W5R *r, char *err, size_t errlen);
+static int machines_verify(W5R *r, char *err, size_t errlen);
 static int trees_verify(W5R *r, char *err, size_t errlen);                      /* utils/graphs/tree.c */
 int w5r_verify(W5R *r, char *err, size_t errlen) {
-    if (v5_verify(w5r_core(r), err, errlen) || trees_verify(r, err, errlen) || graphs_verify(r, err, errlen)) return -1;
+    if (v5_verify(w5r_core(r), err, errlen) || trees_verify(r, err, errlen) || graphs_verify(r, err, errlen) || machines_verify(r, err, errlen)) return -1;
     TreePath *tp; uint32_t ntp; int has;
     if (read_tree(r, &tp, &ntp, &has, err, errlen)) return -1;
     if (has) {
@@ -1698,7 +1699,7 @@ int w5r_verify(W5R *r, char *err, size_t errlen) {
         uint32_t i = w5r_named(r, k), nc;
         const V5Col *c = &w5r_cols(r, &nc)[i];
         uint64_t invalid = 0;
-        if (c->dtype == W5T_TREE || c->dtype == W5T_GRAPH) continue;   /* trees_verify and graphs_verify read them */
+        if (c->dtype >= W5T_TREE && c->dtype <= W5T_MACHINE) continue;         /* trees_verify, graphs_verify and machines_verify read them */
         int has_valid = 0;
         for (uint64_t at = 0; at < rows || (!rows && at == 0); at += 1 << 16) {
             uint64_t n = rows - at < (1u << 16) ? rows - at : 1u << 16;

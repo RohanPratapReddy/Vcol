@@ -422,6 +422,7 @@ static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, si
         case W5I_TABLE: what = "nested tables"; break;
         case W5I_TREE: what = "trees"; break;
         case W5I_GRAPH: what = "graphs"; break;
+        case W5I_MACHINE: what = "state machines"; break;
         case W5I_CLIPS: what = "clips"; break;
         case W5I_ARRAY: if (in[k].arr.lossy || in[k].arr.has_similarity) what = "arrays with loss or similarity"; break;
         default: break;

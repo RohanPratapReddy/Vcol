@@ -270,6 +270,7 @@ static void g_damaged(uint64_t many) {
     }
     printf("damaged: %llu, still whole graphs: %llu, refused for something else than its graphs: %llu\n", (unsigned long long)many, (unsigned long long)taken, (unsigned long long)others);
 }
+#ifndef GRAPHS_NO_MAIN
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 1500;
     const char *of = n > 3 ? a[3] : "rtld";
@@ -292,3 +293,4 @@ int main(int n, char **a) {
     printf("graphs: %d checks, %d failed\n", good_ + bad_, bad_);
     return bad_ != 0;
 }
+#endif

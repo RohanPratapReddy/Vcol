@@ -241,7 +241,7 @@ ext = Extension(
         "vcol/src/vcol/vcol.c",
     ],
     # vcol.c includes all the others
-    depends=sorted(f for d in ("", "core/", "codec/", "parse/", "write/", "read/", "table/", "safe/", "utils/", "utils/sys/", "utils/os/", "utils/replication/", "utils/graphs/", "logging/", "logging/*/", "db/", "db/exec/", "db/sql/", "db/nosql/", "porting/", "porting/python/", "porting/golang/", "porting/rust/")
+    depends=sorted(f for d in ("", "core/", "codec/", "parse/", "write/", "read/", "table/", "safe/", "utils/", "utils/sys/", "utils/os/", "utils/replication/", "utils/graphs/", "utils/statemachine/", "logging/", "logging/*/", "db/", "db/exec/", "db/sql/", "db/nosql/", "porting/", "porting/python/", "porting/golang/", "porting/rust/")
                    for f in glob.glob("vcol/src/vcol/" + d + "*.[ch]")),
     include_dirs=include_dirs,
     library_dirs=library_dirs,

@@ -3,7 +3,7 @@
  *   trees [HOW_MANY [SEED [PART]]]      PART r: rules, inputs and special ones, t: random ones, l: large ones, d: damaged ones; else all */
 #include "../vcol/vcol.h"
 #include "../vcol/utils/utils.h"
-#include "../vcol/utils/graphs/graph.h"
+#include "../vcol/utils/statemachine/statemachine.h"
 #include "../vcol/utils/checks/check.h"
 #include <stdio.h>
 #include <stdlib.h>

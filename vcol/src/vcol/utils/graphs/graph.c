@@ -43,7 +43,7 @@ static int graph_col(W5B *b, const W5In *in, const At *at) {
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
     const uint64_t rows = in->rows;
     uint64_t nodes = 0, edges = 0, wide = 0;
-    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees and graphs cannot be changed or written again yet", cl, in->name);
+    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", cl, in->name);
     if (!t) return bld_fail(b, "column '%.*s': no graphs given", cl, in->name);
     if (graph_ends(b, in, t->node_ends, "node", &nodes) || graph_ends(b, in, t->edge_ends, "edge", &edges)) return -1;
     if (t->form < W5G_AUTO || t->form > W5G_BOTH || t->directed < W5G_DIRECTED || t->directed > W5G_MIXED) return bld_fail(b, "column '%.*s': no such form or direction", cl, in->name);
@@ -228,7 +228,7 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
     for (int z = 0; z < 2; z++) {
         const uint32_t p = (uint32_t)rd_kid(r, i, z ? EDGES : NODES);
         const int64_t s = tree_space(r, p);
-        const uint32_t must = z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
+        const uint64_t must = z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
                                 : (HAS_OUT(form) ? BIT(OUT) : 0) | (HAS_IN(form) ? BIT(IN) : 0);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a graph without nodes or edges of its own");
         if ((bad = part_rules(r, p, s, PART_DATA | BIT(ENDS) | must | (z ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
@@ -452,7 +452,3 @@ static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val 
 }
 #undef HAS_OUT
 #undef HAS_IN
-#undef BIT
-#undef PART_DATA
-#undef TREE_TOP
-#undef TREE_CHUNK

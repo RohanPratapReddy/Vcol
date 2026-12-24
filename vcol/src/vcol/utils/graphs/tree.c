@@ -81,7 +81,7 @@ static int tree_col(W5B *b, const W5In *in, const At *at) {
     const W5TreeIn *t = in->tree;
     const int cl = (int)(in->name_len > 200 ? 200 : in->name_len);
     const uint64_t rows = in->rows, none = UINT64_MAX;
-    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees and graphs cannot be changed or written again yet", cl, in->name);
+    if (!t && in->bytes) return bld_fail(b, "column '%.*s': trees, graphs and state machines cannot be changed or written again yet", cl, in->name);
     if (!t || (rows && !in->ends)) return bld_fail(b, "column '%.*s': no trees given", cl, in->name);
     uint64_t total = 0, big = 0;
     for (uint64_t r = 0; r < rows; r++) {
@@ -267,7 +267,7 @@ static int tree_kind_of(const W5R *r, uint32_t i, int *bfs, int *many) {     /* 
 }
 #define NEED(ok, msg) do { if (!(ok)) return rd_fail(err, errlen, "%s", msg); } while (0)
 /* the children of a column whose own space is c->space and whose nodes or edges are space s: roles, types, names of the fields. allowed: one bit per role; by: how many of each. -> NULL, or what is wrong */
-static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint32_t allowed, uint32_t by[NROLES]) {
+static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allowed, uint32_t by[NROLES]) {
     const V5Col *c = &r->c[i];
     const uint32_t a = r->kstart[i], n = r->kstart[i + 1] - a;
     TreeName *names = (TreeName *)xmalloc((n + 1) * sizeof *names);
@@ -292,7 +292,9 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint32_t allo
             if (k->space != (uint64_t)s || !x->n || x->n == k->name_len || !wj_utf8(x->p, x->n)) bad = "a bad field of a tree or a graph";
             break;
         }
-        case NODES: case EDGES: if (k->space != c->space || k->dtype != W5T_TABLE || k->elem || k->rank || tl || k->nulls) bad = "bad nodes or edges of a graph"; break;
+        case VALUE: if (k->space != (uint64_t)s) bad = "a bad part of a state machine"; break;
+        case ABOUT: if (k->space != (uint64_t)s || k->dtype != W5T_JSON) bad = "a bad part of a state machine"; break;
+        case NODES: case EDGES: case EVENTS: case FUNCTIONS: case VARIABLES: if (k->space != c->space || k->dtype != W5T_TABLE || k->elem || k->rank || tl || k->nulls) bad = "bad nodes or edges of a graph, or bad parts of a state machine"; break;
         default: if (!plain || k->space != (uint64_t)s) bad = "a bad part of a tree or a graph";
         }
     }
@@ -304,7 +306,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint32_t allo
     free(names);
     return bad;
 }
-#define BIT(x) (1u << (x))
+#define BIT(x) (1ull << (x))
 #define PART_DATA (BIT(VALUES) | BIT(KIND) | BIT(KEY))
 /* what a file says about a tree column, when it is opened. Ends and validity were looked at by check_col */
 static int tree_rules(W5R *r, uint32_t i, char *err, size_t errlen) {

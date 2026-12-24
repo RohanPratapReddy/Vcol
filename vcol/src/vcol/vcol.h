@@ -1768,9 +1768,11 @@ uint32_t w5_steps(const uint8_t *p, uint32_t n, uint32_t *at, uint32_t *len);
 /* The columns a user gives -> the stored columns and row spaces of a version 5 file (SPEC.md 19.3 to 19.5, 19.11).
  * The input refers to the caller's memory; nothing is copied until the stored columns are made. */
 
-enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE, W5I_GRAPH };
+enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE, W5I_GRAPH, W5I_MACHINE };
 enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT,
-       W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_NODES, W5R_EDGES, W5R_SOURCE, W5R_TARGET, W5R_OUT, W5R_IN, W5R_BACK, W5R_DIRECTED, W5R_DEPTH = 31 };      /* from LINK on: trees and graphs */
+       W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_NODES, W5R_EDGES, W5R_SOURCE, W5R_TARGET, W5R_OUT, W5R_IN, W5R_BACK, W5R_DIRECTED, W5R_DEPTH = 31,      /* from LINK on: trees and graphs */
+       W5R_EVENTS = 47, W5R_FUNCTIONS, W5R_VARIABLES, W5R_IS, W5R_ENTER, W5R_STAY, W5R_EXIT, W5R_RULE, W5R_EVENT, W5R_VALUE, W5R_AFTER, W5R_GUARD, W5R_ACTION, W5R_PRIORITY, W5R_INTERNAL,
+       W5R_ABOUT, W5R_FOR };                    /* state machines */
 #define W5T_TEXT 0x90
 #define W5T_JSON 0xEA
 #define W5T_YAML 0xEB
@@ -1778,6 +1780,7 @@ enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PA
 #define W5T_TABLE 0xEC
 #define W5T_TREE 0xED
 #define W5T_GRAPH 0xEE
+#define W5T_MACHINE 0xEF
 #define W5T_DECIMAL 0xC0004000u
 
 typedef struct {
@@ -1807,6 +1810,7 @@ typedef struct {
     double fps, sample_rate; int has_fps, has_rate;
     const struct W5TreeIn *tree;                /* trees: utils/graphs/graph.h */
     const struct W5GraphIn *graph;              /* graphs, the same */
+    const struct W5MachineIn *machine;          /* state machines: utils/statemachine/statemachine.h */
 } W5In;
 
 typedef struct W5B W5B;
