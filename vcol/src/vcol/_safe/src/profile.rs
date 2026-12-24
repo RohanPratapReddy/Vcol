@@ -150,15 +150,12 @@ fn programs(l: &mut Layout, area: &[u8]) -> Result<()> {
 pub fn check(l: &mut Layout, area: &[u8], lim: &Limits) -> Result<Vec<Visible>> {
     need!(l.content == 0, unsupported("S7: a collection of documents"));
     need!(!l.odd_parts, unsupported("S7: a metadata part that is not allowed"));
-    let mut run = 40 * l.cols.len() as u64;
     let mut decoded = 0u64;
     let mut names = HashSet::new();
     let mut kids = vec![[None::<u32>; 4]; l.cols.len()];
     let mut taken = vec![false; l.spaces.len()];
     for (i, c) in l.cols.iter().enumerate() {
         let no = |d: &str| unsupported(format!("3: column {i}: {d}"));
-        need!(u64::from(c.extras_at) == if c.extras_len > 0 { run } else { 0 }, crate::error::extent(format!("S9: the extras of column {i}")));
-        run += u64::from(c.extras_len);
         need!(c.stages == 1, unsupported(format!("S12: column {i} is compressed")));
         need!(c.quality == 0 && c.order == 0 && c.target == 0, no("an order or a loss"));
         need!(c.width == 0 || c.rows == 0 || !c.parts.is_empty(), no("its rows are not stored"));
@@ -183,7 +180,6 @@ pub fn check(l: &mut Layout, area: &[u8], lim: &Limits) -> Result<Vec<Visible>> 
             need!(c.space == 0, no("a wrong row space"));
         }
     }
-    let cm_len = run;
     need!(taken.iter().skip(1).all(|&t| t), unsupported("3: a row space without a use"));
     Limits::check("bytes of values", decoded, lim.max_decoded)?;
     let mut out = Vec::new();
@@ -206,7 +202,6 @@ pub fn check(l: &mut Layout, area: &[u8], lim: &Limits) -> Result<Vec<Visible>> 
     }
     let keyed = kids.iter().any(|k| k[1].is_some());
     need!(l.special[2] == u8::from(keyed) && is_zero(&l.special[3..]), bad("S11", "special values that are not allowed"));
-    need!(cm_len == l.meta_columns, crate::error::extent("S9: bytes behind the extras"));
     programs(l, area)?;
     Ok(out)
 }

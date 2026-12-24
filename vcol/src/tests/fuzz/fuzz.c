@@ -4,9 +4,9 @@
  *   -DFUZZ_PATCH  the patch store decoder. Input: u8 element code, u8 element size, then a "VPS2" store
  *   -DFUZZ_CROSS  both readers (vcol.c and the independent checker check.c) on the same bytes: they must both refuse, or both give the same
  *                 everything (src/tests/cross.c compares). A disagreement aborts, so the input is kept
- *   -DFUZZ_SAFE   files from others: w5set_open_safe with the reader in Rust, whose checksums are always on. Every second input gets its checksums made
- *                 right first, so that changed numbers and values reach the rules. What it accepts the checker must accept, too, and every column must be readable,
- *                 whole and in parts, with the same values
+ *   -DFUZZ_SAFE   files from others (make fuzz-safe): the reader in Rust, the library and the checker must give one verdict. Every second input gets its
+ *                 checksums and hashes made right first, so that changed numbers and values reach the rules. No panic in Rust, no control character in a
+ *                 message, no more memory than 32 times the file. What is accepted must give the same values whole and in parts
  *   -DFUZZ_ROWS   what open does with a file: every column as values (dates, documents, addresses, pictures), as text, searches, change history, verify
  *   -DFUZZ_DB     a database file from others: opened, looked through, checked, read
  *   -DFUZZ_CMD    commands on a small database. First byte: '0' PostgreSQL, '1' MySQL, '2' SQLite, '3' MongoDB (JSON), '4' Redis (a line per command, words
@@ -56,28 +56,66 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
 }
 
 #elif defined(FUZZ_SAFE)
+#ifndef FUZZ_REPLAY                                                     /* how much memory a file from others makes the reader take */
+#include <sanitizer/allocator_interface.h>
+#include <stdatomic.h>
+static _Atomic int64_t held, most;
+static void took(const volatile void *p, size_t n) { (void)p; int64_t h = atomic_fetch_add(&held, (int64_t)n) + (int64_t)n, m = atomic_load(&most); while (h > m && !atomic_compare_exchange_weak(&most, &m, h)); }
+static void gave(const volatile void *p) { if (p) atomic_fetch_sub(&held, (int64_t)__sanitizer_get_allocated_size((const void *)p)); }
+#endif
+static void bug(const char *what, const char *more) { fprintf(stderr, "%s: %s\n", what, more); abort(); }
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
-    char e[300] = "", c[300] = "";
+    char e[300] = "", c[300] = "", r[300] = "";
     if (n < 2) return 0;
     int fix = d[n - 1] & 1; n--;                                        /* the last byte is a switch */
     uint8_t *b = (uint8_t *)malloc(n), *own = (uint8_t *)malloc(n);
     if (!b || !own) abort();
     memcpy(b, d, n);
-    if (fix && n >= 416) { crcs(b, n); reseal(b, n); }
+    if (fix && n >= 416) { crcs(b, n); rehash(b, n); reseal(b, n); }
     memcpy(own, b, n);
+    /* the reader in Rust alone: never a panic, the verdict of the checker, and no more memory than the file is worth */
+#ifndef FUZZ_REPLAY
+    static int hooked;
+    if (!hooked) { hooked = 1; __sanitizer_install_malloc_and_free_hooks(took, gave); }
+    int64_t before = atomic_load(&held); atomic_store(&most, before);
+#endif
+    VcolSafeOpt q = {.hasher = NULL}; static VcolSafeFound found;
+    int good = vcol_safe_check(b, n, &q, &found, r, sizeof r) == 0;
+#ifndef FUZZ_REPLAY
+    int64_t top = atomic_load(&most) - before;
+    if (top > 32 * (int64_t)n + (1 << 20)) { snprintf(e, sizeof e, "%lld bytes for a file of %zu", (long long)top, n); bug("too much memory", e); }
+#endif
+    if (strstr(r, "the check itself failed")) bug("a panic in the reader in Rust", r);
+    if (good != check_says(b, n, 0, c) && strncmp(r, "limit: ", 7)) bug(good ? "Rust accepts, the checker does not" : "the checker accepts, Rust does not", good ? c : r);
+    for (const char *t = r; *t; t++) if ((uint8_t)*t < 32 || *t == 127) bug("a control character in a message", r);
     W5Many *s = w5set_open_safe_buf(own, n, NULL, e, sizeof e);
+    if (good != (s != NULL)) bug("the library has another verdict", good ? e : r);
     if (s) {
-        if (!check_says(b, n, 0, c)) { fprintf(stderr, "accepted, but the checker says: %s\n", c); abort(); }
         if (w5set_rows(s) < 1u << 16 && w5set_ncols(s) < 200) {
             if (!tmp[0]) { if (!getenv("TMPDIR")) abort(); snprintf(tmp, sizeof tmp, "%s/fuzz_safe_%d.vcol", getenv("TMPDIR"), v9_getpid()); }
             spit(tmp, b, n);
             W5SafeOpt o = {.parts = 1};
             W5Many *p = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
-            int r = p ? same(s, p, 0, w5set_rows(s), e) : 0;
-            if (r != 1) { fprintf(stderr, "in parts it is not the same (%d): %s\n", r, e); abort(); }
+            int k = p ? same(s, p, 0, w5set_rows(s), e) : 0;
+            if (k != 1) { fprintf(stderr, "in parts it is not the same (%d): %s\n", k, e); abort(); }
             w5set_close(p);
         }
         w5set_close(s);
+    } else {                                                            /* refused: in parts it may open, but every read must end in an answer or a clean refusal */
+        if (!tmp[0]) { if (!getenv("TMPDIR")) abort(); snprintf(tmp, sizeof tmp, "%s/fuzz_safe_%d.vcol", getenv("TMPDIR"), v9_getpid()); }
+        spit(tmp, b, n);
+        VcolSafeParts *p = vcol_safe_parts_open(tmp, &q, &found, e, sizeof e);
+        if (strstr(e, "the check itself failed")) bug("a panic in the reader in Rust, in parts", e);
+        if (p) {
+            uint8_t *all = (uint8_t *)malloc(4097);
+            for (uint64_t at = 0; at < found.image; at += 4096) {
+                uint64_t l = found.image - at < 4096 ? found.image - at : 4096;
+                e[0] = 0;
+                if (!vcol_safe_parts_read(p, all, l, at, e, sizeof e) && memcmp(all, b + at, l)) bug("other bytes than those of the file", "");
+                if (strstr(e, "the check itself failed")) bug("a panic in the reader in Rust, in parts", e);
+            }
+            free(all); vcol_safe_parts_close(p);
+        }
     }
     free(b);
     return 0;

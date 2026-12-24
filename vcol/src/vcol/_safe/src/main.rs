@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vcol_safe::{reader, sign, Error, Limits, OpenOptions, PublicKey, SafeFile};
+use vcol_safe::{error::printable, reader, sign, Error, Limits, OpenOptions, PublicKey, SafeFile};
 
 const HELP: &str = "vcol-safe verify FILE [--key PUBLIC.pem].. [--sig FILE.sig] [--file NAME] [--version LOWEST] [--no-nan]
 vcol-safe inspect FILE [the same]
@@ -47,17 +47,13 @@ fn args() -> Result<Args, String> {
     a.path = path.ok_or("no file")?;
     Ok(a)
 }
-/// Text from a file for a terminal: no control characters.
-fn plain(s: &str) -> String {
-    s.chars().flat_map(|c| if c.is_control() { c.escape_unicode().collect::<Vec<_>>() } else { vec![c] }).collect()
-}
 fn run(a: &Args) -> Result<(), Error> {
     let f = SafeFile::open(&a.path, &a.options)?;
     if let Some(s) = f.signed() {
         s.demand(a.file.as_deref(), a.version)?;
         println!("signed by {}", s.key);
         for (n, v) in &s.attributes {
-            println!("  {} = {}", plain(n), plain(v));
+            println!("  {} = {}", printable(n), printable(v));
         }
     } else {
         println!("verified: the file agrees with itself. Nothing says who made it");
@@ -65,7 +61,7 @@ fn run(a: &Args) -> Result<(), Error> {
     println!("{} rows, {} columns", f.rows(), f.columns().len());
     for c in f.columns().iter().filter(|_| a.inspect) {
         let shape = if c.shape.is_empty() { String::new() } else { format!(" {:?}", c.shape) };
-        println!("  {}: {}{shape}, {} nulls", plain(&c.name), c.ty, c.nulls);
+        println!("  {}: {}{shape}, {} nulls", printable(&c.name), c.ty, c.nulls);
     }
     Ok(())
 }
@@ -78,7 +74,7 @@ fn main() -> ExitCode {
         Ok(a) => match run(&a) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("{}: {}", a.path.display(), plain(&e.to_string()));
+                eprintln!("{}: {e}", a.path.display());
                 ExitCode::from(1)
             }
         },

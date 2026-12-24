@@ -87,6 +87,38 @@ static void both(const char *name, const uint8_t *b, uint64_t n, int want, const
 }
 
 /* ---- all checksums of a changed image made right again */
+static void rehash(uint8_t *b, uint64_t n) {                            /* the record vcol.hashes; stops where a damaged image points outside of itself. After crcs, before reseal */
+#define IN(at, l) ((at) <= n && (uint64_t)(l) <= n - (at))
+    if (n < 416) return;
+    uint64_t md = g64(b + 184) + 72, m = g64(b + n - 32), x = 0;
+    if (!IN(md, 16) || !IN(m, 32)) return;
+    for (uint32_t i = 0, k = b[md + 6]; i < k && IN(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
+    if (!x || !IN(x, 51 + 48) || memcmp(b + x + 51, "HSH5", 4)) return;
+    uint64_t r = x + 51, np = g32(b + m + 4), pa = g64(b + m + 16), pl = g64(b + m + 24), list = r + 48 + 16 * np;
+    if (IN(pa, pl)) v9_sha256(b + pa, pl, b + r + 16);
+    for (uint64_t i = 0; i < np; i++) {
+        uint64_t e = m + 32 + 80 * i, d = r + 48 + 16 * i;
+        if (!IN(e, 80) || !IN(d, 16)) return;
+        uint64_t off = g64(b + e), len = g64(b + e + 8), chunks = g32(b + e + 16), ow = b[e + 20] & 15, table = g32(b + e + 36), blobs = g64(b + e + 40), first = g64(b + d), s = b[d + 12];
+        if (!IN(off, len) || blobs > len || ow > 4 || s > 16 || first > n) return;
+        uint64_t from = 0, to = blobs;
+        for (uint64_t g = 0; g < g32(b + d + 8); g++) {                  /* 0: what is before the chunks */
+            if (g) {
+                uint64_t q = g << s, t = off + table + (q >> 8) * (8 + 256 * ow), v = 0;
+                from = to; to = len;
+                if (q < chunks) {
+                    if (!IN(t, 8 + 256 * ow)) return;
+                    if (q & 255) memcpy(&v, b + t + 8 + ((q & 255) - 1) * ow, ow);
+                    to = blobs + v + g64(b + t);
+                }
+            }
+            uint64_t h = list + 32 * (first + g);
+            if (from > to || to > len || !IN(h, 32)) return;
+            v9_sha256(b + off + from, to - from, b + h);
+        }
+    }
+#undef IN
+}
 static void reseal(uint8_t *b, uint64_t n) {
     if (n < 416) return;
     uint64_t hlen = g64(b + 184), ds = g64(b + n - 48), mo = g64(b + n - 32), ml = g64(b + n - 24);
@@ -359,6 +391,7 @@ static void bad(void) {
     /* S9: the descriptions of two time columns in the other order */
     Tab tt = {{tim.in[0], tim.in[0]}, 2}; tt.in[1].name = (const uint8_t *)"u";
     b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + 184) + 72, *cm = md + g64(md + 16 + 32 + 8); uint32_t a1 = g32(cm + 32), a2 = g32(cm + 72); CHECK(a1 && a2, "no extras"); p32(cm + 32, a2); p32(cm + 72, a1); reseal(b, n); both("bad-S9-order", b, n, 0, "S9"); } free(b);
+    b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + 184) + 72, *cm = md + g64(md + 16 + 32 + 8); p32(cm + 72, g32(cm + 32)); reseal(b, n); both("bad-S9-shared", b, n, 0, "S9"); } free(b);
     /* S14: two columns that are given each other's values */
     Tab sm = two; sm.in[0].rows = sm.in[1].rows = 50;
     b = image(sm.in, 2, 0, 0, &n); { uint8_t *g = b + g64(b + g64(b + n - 32) + 16) + 8; CHECK(g[1] == 2, "not in one partition"); p32(g + 8 + 12, 1); p32(g + 8 + 28, 0); reseal(b, n); both("bad-S14-swapped", b, n, 0, "S14"); } free(b);
@@ -397,6 +430,11 @@ static void bad(void) {
 static void options(void) {
     char e[300] = ""; uint64_t n; Tab t = every_type(300);
     free(image(t.in, t.n, 0, 0, &n));
+    for (int k = 0; k < 2; k++) {                                       /* who asks for a signed name or version must never get a table that has none */
+        W5SafeOpt q = {.file = k ? "x" : NULL, .min_version = k ? 0 : 3}; uint64_t l; uint8_t *b = slurp(tmp, &l);
+        CHECK(!w5set_open_safe_buf(b, l, &q, e, sizeof e) && strstr(e, "w5set_open_safe"), "%s", e);
+        CHECK(!w5set_open_safe(tmp, &q, NULL, e, sizeof e) && strstr(e, "without a key"), "%s", e);
+    }
     VuSchema s = {0};
     CHECK(!vu_schema_read(tmp, &s, e, sizeof e), "%s", e);
     W5SafeOpt o = {.schema = &s}; W5Many *m = w5set_open_safe(tmp, &o, NULL, e, sizeof e); CHECK(m != NULL, "schema: %s", e); w5set_close(m);
@@ -601,7 +639,7 @@ static void damaged(int many) {
             switch (rng() % 4) { case 0: b[at] ^= (uint8_t)(1u << rng() % 8); break; case 1: b[at] = (uint8_t)rng(); break; case 2: b[at] = (uint8_t)(b[at] + 1); break; default: { uint64_t from = rng() % n[k], l = 1 + rng() % 8; if (from + l <= n[k] && at + l <= n[k]) memmove(b + at, b + from, l); } }
         }
         int how = (int)(rng() % 4);
-        if (how) { if (how == 2 && g64(b + n[k] - 32) == mo && !memcmp(b + mo, src[k] + mo, n[k] - mo)) crcs(b, n[k]); reseal(b, n[k]); }
+        if (how) { if (how == 2 && g64(b + n[k] - 32) == mo && !memcmp(b + mo, src[k] + mo, n[k] - mo)) { crcs(b, n[k]); rehash(b, n[k]); } reseal(b, n[k]); }
         char nm[60]; snprintf(nm, sizeof nm, "damaged-%05d", i);
         char e[300]; yes += main_says(b, n[k], 0, e);
         both(nm, b, n[k], -1, NULL); free(b);

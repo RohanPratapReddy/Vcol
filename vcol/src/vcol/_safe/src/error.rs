@@ -59,6 +59,11 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Text from a file for a message, a log or a terminal: nothing in it that is not seen (line ends, escape codes, marks that turn the direction of writing).
+pub fn printable(s: &str) -> String {
+    s.escape_debug().to_string()
+}
+
 pub(crate) fn bad(section: &'static str, detail: impl Into<String>) -> Error {
     Error::MalformedStructure { section, detail: detail.into() }
 }

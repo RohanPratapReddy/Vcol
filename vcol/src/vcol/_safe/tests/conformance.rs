@@ -128,3 +128,29 @@ fn encrypted_files() {
         assert!(Sealed::open(Cursor::new(b), &key).is_err(), "byte {at}");
     }
 }
+/// What a file says about itself reaches messages only with everything visible: no line ends, no escape codes, no marks that turn the writing.
+#[test]
+fn messages_cannot_be_forged() {
+    let mut b = sample(5, false);
+    b[36..42].copy_from_slice(b"\x1b[2J\nx");
+    let e = SafeFile::open_buf(b, &OpenOptions::default()).unwrap_err().to_string();
+    assert!(!e.contains(char::is_control), "{e:?}");
+    let nan = f32::NAN.to_le_bytes();
+    let col = NewColumn { name: "a\x1b[2J\n\u{202e}b", ty: Type::Float(4), shape: &[], data: &nan, ends: None, valid: None };
+    let o = OpenOptions { limits: Limits { no_nan: true, ..Default::default() }, ..Default::default() };
+    let e = SafeFile::open_buf(write(&[col], 1, false).unwrap(), &o).unwrap_err().to_string();
+    assert!(e.contains("NaN") && !e.contains(|c: char| c.is_control() || c == '\u{202e}'), "{e:?}");
+}
+#[test]
+fn a_signature_without_a_key_is_an_error() {
+    let o = OpenOptions { signature: Some(b"vcol-signature 1\n".to_vec()), ..Default::default() };
+    let b = sample(5, true);
+    assert!(matches!(SafeFile::open_buf(b.clone(), &o), Err(Error::BadSignature { .. })));
+    assert!(matches!(PartsFile::open_from(Cursor::new(b), &o), Err(Error::BadSignature { .. })));
+}
+/// Trees (0xED) and graphs (0xEE) are not in the safe class; a new type or role is refused until someone decides otherwise here.
+#[test]
+fn types_that_are_not_known_are_refused() {
+    use vcol_safe::format::is_type;
+    assert!((0xE1..=0xEC).all(is_type) && !(0xED..=0xFF).any(is_type) && !(0x91..=0xE0).any(is_type));
+}

@@ -1082,7 +1082,7 @@ static W5Many *w5set_open_safe_buf_go(uint8_t *b, uint64_t len, const W5SafeOpt 
     VcolSafeOpt q; VcolSafeFound found = {0};
     if (!o) o = &none;
     if (err && errlen) err[0] = 0;
-    if (o->nkeys || o->keys || o->sig_path || o->secret) { free(b); box_fail(err, errlen, "keys and secrets are for w5set_open_safe"); return NULL; }
+    if (o->nkeys || o->keys || o->sig_path || o->secret || o->file || o->min_version || o->attributes) { free(b); box_fail(err, errlen, "keys and secrets are for w5set_open_safe"); return NULL; }
     sf_opt(&q, o, len);
     return sf_whole(b, len, o, &q, NULL, &found, err, errlen);
 }

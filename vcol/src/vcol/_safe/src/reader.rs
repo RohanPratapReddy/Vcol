@@ -1,6 +1,6 @@
 //! Opening and reading. [`SafeFile`] holds the whole file in memory of its own and has checked every byte and value of it before anybody sees one.
 //! [`PartsFile`] reads groups of chunks when they are asked for and compares each with its hash first. Neither maps a file.
-use crate::error::{bad, extent, need, unsupported, Error, Result};
+use crate::error::{bad, extent, need, printable, unsupported, Error, Result};
 use crate::format::*;
 use crate::header::{self, Footer, Layout, Part};
 use crate::integrity::{self, check_sha256, crc32, sha256, Hashes, Sha256Fn};
@@ -20,11 +20,18 @@ pub struct OpenOptions {
     pub limits: Limits,
     /// Keys that are trusted. Not empty: the file must be signed by one of them, or it is refused.
     pub keys: Vec<PublicKey>,
-    /// The text of a detached signature. Without it one inside the file (`SIG5`) is taken.
+    /// The text of a detached signature. Without it one inside the file (`SIG5`) is taken. Only with keys: without them it would prove nothing.
     pub signature: Option<Vec<u8>>,
     /// Another SHA-256 for the large digests, those of the data and the partitions: a program that has a faster one can hand it over.
     /// It only computes; what is compared with what is decided here. `None`: the one of this crate.
     pub sha256: Option<Sha256Fn>,
+}
+
+impl OpenOptions {
+    fn sane(&self) -> Result<()> {
+        need!(self.signature.is_none() || !self.keys.is_empty(), Error::BadSignature { detail: "it means nothing without a key that is trusted".into() });
+        Ok(())
+    }
 }
 
 /// Rows of one column. Nulls have the value 0 or no bytes.
@@ -142,7 +149,7 @@ fn read_rows<C: Chunks + ?Sized>(src: &C, v: &Visible, start: u64, count: u64, p
     Ok(out)
 }
 fn hygiene(v: &Visible, what: &str) -> Error {
-    Error::DataHygiene { detail: format!("3: column '{}': {what}", v.name.chars().take(100).collect::<String>()) }
+    Error::DataHygiene { detail: format!("3: column '{}': {what}", printable(&v.name.chars().take(100).collect::<String>())) }
 }
 /// Bools, characters and, on request, floats. -> the number of times that are nulls
 fn fixed_values(v: &Visible, b: &[u8], l: &Limits) -> Result<u64> {
@@ -187,8 +194,10 @@ fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, most: usize, f: F) -> Resul
         }
     };
     std::thread::scope(|s| {
-        for _ in 1..threads {
-            s.spawn(work);
+        for _ in 1..threads {                                           // the system may refuse one: then there are fewer
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
         }
         work();                                                        // this thread, too
     });
@@ -346,12 +355,13 @@ pub fn load(path: &Path, max: u64) -> Result<Vec<u8>> {
 impl<'a> SafeFile<&'a [u8]> {
     fn check(all: &'a [u8], options: &OpenOptions) -> Result<Self> {
         let l = options.limits;
+        options.sane()?;
         Limits::check("the file", all.len() as u64, l.max_file_bytes)?;
         for (tail, what) in [(CONTAINER_TAIL, "S1: a table with changes or a database"), (FEC_TAIL, "S1: it has an error correction block")] {
             need!(!all.ends_with(tail), unsupported(what));
         }
         let mut signed = None;
-        if let Some(text) = options.signature.as_ref().filter(|_| !options.keys.is_empty()) {
+        if let Some(text) = &options.signature {
             signed = Some(sign::check_detached(text, all, &options.keys, options.sha256.unwrap_or(sha256))?);
         }
         let (image, block) = all.split_at(sign::split(all)?.unwrap_or(all.len()));
@@ -370,7 +380,7 @@ impl<'a> SafeFile<&'a [u8]> {
         let data = slice(image, ft.dstart, (size - FOOTER_LEN).saturating_sub(ft.dstart))?;
         // the digest of all data is the longest job and cannot be divided, so it starts first, beside the look at the header
         std::thread::scope(|s| {
-            let digest = (most > 1).then(|| s.spawn(move || sha(data)));
+            let digest = (most > 1).then(|| std::thread::Builder::new().spawn_scoped(s, move || sha(data)).ok()).flatten();
             let out = Self::check_parts(all, image, &ft, options, signed, if most > 2 { most - 1 } else { 1 })?;
             let digest = match digest {
                 Some(t) => t.join().map_err(|_| bad("data", "its digest could not be computed"))?,
@@ -664,6 +674,7 @@ impl PartsFile<File> {
 impl<R: Read + Seek> PartsFile<R> {
     pub fn open_from(mut r: R, options: &OpenOptions) -> Result<Self> {
         let l = options.limits;
+        options.sane()?;
         need!(options.signature.is_none(), Error::BadSignature { detail: "a detached signature is over the whole file: open it whole".into() });
         let mut size = r.seek(SeekFrom::End(0))?;
         let tail = pread(&mut r, size.saturating_sub(24), size.min(24))?;
@@ -740,7 +751,7 @@ impl<R: Read + Seek> PartsFile<R> {
                 out[..n].copy_from_slice(&b[..n]);
                 Ok(())
             };
-            if let Some(b) = self.front.get(off as usize..).filter(|b| !b.is_empty()) {
+            if let Some(b) = usize::try_from(off).ok().and_then(|a| self.front.get(a..)).filter(|b| !b.is_empty()) {
                 put(b)?;
             } else if off >= self.layout.area {
                 put(slice(&self.back, off - self.layout.area, self.size - off)?)?;

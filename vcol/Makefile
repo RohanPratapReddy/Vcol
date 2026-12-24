@@ -176,11 +176,21 @@ fuzz:
 	clang $(FUZZ) -DFUZZ_READ $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_read $(LIBS)
 	clang $(FUZZ) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_patch $(LIBS)
 	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cross $(LIBS)
-	clang $(FUZZ) -DFUZZ_SAFE $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_safe $(LIBS)
 	clang $(FUZZ) -DFUZZ_ROWS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_rows $(LIBS)
 	clang $(FUZZ) -DFUZZ_DB $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_db $(LIBS)
 	clang $(FUZZ) -DFUZZ_CMD $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cmd $(LIBS)
 	clang $(FUZZ) -DFUZZ_DUMP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_dump $(LIBS)
+
+# files from others: all checksums stay on (the target makes them right), and the reader in Rust counts its own branches, so that the fuzzer sees them too
+RUST_COV = -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares -Cdebug-assertions=on
+FUZZ_S   = -g -O1 -fno-sanitize-recover=undefined $(WARN) $(ZSTD_CFLAGS)
+RUST_HOST = $(shell rustc -vV | sed -n 's/^host: //p')
+fuzz: fuzz-safe
+fuzz-safe:
+	mkdir -p $(B)/fuzz
+	RUSTFLAGS="$(RUST_COV)" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 cargo build --release --locked -p vcol-safe-ffi --target $(RUST_HOST) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/fuzz/rust
+	clang $(FUZZ_S) -fsanitize=fuzzer-no-link,address,undefined -c $(TOP)/src/vcol/vcol.c -o $(B)/fuzz/vcol_safe.o
+	clang $(FUZZ_S) -fsanitize=fuzzer,address,undefined -DFUZZ_SAFE $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol_safe.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_safe $(B)/fuzz/rust/$(RUST_HOST)/release/libvcol_safe_ffi.a $(SYSLIBS)
 
 REPLAY = $(SAN) -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -DFUZZ_REPLAY $(WARN) $(ZSTD_CFLAGS)
 replay:
@@ -214,4 +224,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: all lib cli vectors check check-system rust-check asan races watch fuzz replay install clean
+.PHONY: all lib cli vectors check check-system rust-check asan races watch fuzz fuzz-safe replay install clean

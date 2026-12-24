@@ -1,6 +1,6 @@
 //! The structure of an image (SPEC 19.2, 19.3, 19.6): header, both footers, metadata, master table. Every number is checked before it is used, every extent
 //! lies in the file and none over another one. What else a safe file must fulfil is in `profile`.
-use crate::error::{bad, extent, need, unsupported, Error, Result};
+use crate::error::{bad, extent, need, printable, unsupported, Error, Result};
 use crate::format::*;
 use crate::integrity::{Sha256Fn, crc32};
 use crate::limits::Limits;
@@ -50,8 +50,6 @@ pub struct Column {
     pub nulls: u64,
     pub shape: Vec<u32>,
     pub tail: Vec<u8>,
-    pub extras_at: u32,
-    pub extras_len: u32,
     pub rows: u64,
     /// Bytes of one row; 0: none of its own.
     pub width: u64,
@@ -120,8 +118,6 @@ pub struct Layout {
     pub cols: Vec<Column>,
     pub spaces: Vec<Space>,
     pub parts: Vec<Part>,
-    /// Length of metadata part 2.
-    pub meta_columns: u64,
     /// Bytes 224 .. 260 of the header.
     pub special: [u8; 36],
     /// Metadata parts 4 and 5, which no safe file has.
@@ -153,7 +149,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     let h = slice(head, 0, hlen)?;
     need!(slice(head, hlen, FOOTER_LEN)? == footer, Error::FooterMismatch);
     need!(&h[..34] == HDR_MAGIC, Error::BadMagic { expected: "the first line of a vcol file" });
-    need!(&h[34..50] == HDR_VERSION, Error::BadVersion { found: String::from_utf8_lossy(&h[34..50]).into_owned() });
+    need!(&h[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&h[34..50])) });
     zero(&h[50..56], "S16: header")?;
     need!(u64_at(h, 176)? == size && u64_at(h, 184)? == hlen, extent("the header has another length"));
     need!(sha(&h[192..])[..] == h[56..88], Error::DigestMismatch { region: "S5: header" });
@@ -232,6 +228,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     need!(framed(names, b"CNM5", b"cnm5"), bad("columns", "bad names"));
     let mut cols: Vec<Column> = Vec::with_capacity(nc as usize);
     let (mut at, mut any) = (4u64, 0u8);
+    let mut run = 40 * nc;
     for i in 0..nc {
         let o = 4 + i * entry;
         let len = num(ct, o + iw, nw)?;
@@ -244,7 +241,10 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
         let (extras_at, extras_len, rank) = (u32_at(x, 32)?, u32_at(x, 36)?, x[17]);
         need!(u64::from(u32_at(x, 0)?) == i && (parent == NONE || u64::from(parent) < i) && u64::from(space) < ns, odd(i, "bad metadata"));
         need!((elem == 0 || width_of(elem).is_some()) && x[16] <= 14 && rank <= 8 && x[18] <= 5 && x[19] <= 2, odd(i, "bad metadata"));
-        need!((extras_len == 0 || u64::from(extras_at) >= 40 * nc) && extras_len >= 4 * u32::from(rank), odd(i, "bad extras"));
+        // each its own, before they are copied: many columns that share one long description would take far more memory than the file has bytes
+        need!(u64::from(extras_at) == if extras_len > 0 { run } else { 0 }, extent(format!("S9: the extras of column {i}")));
+        run += u64::from(extras_len);
+        need!(extras_len >= 4 * u32::from(rank), odd(i, "bad extras"));
         let extras = slice(cm, extras_at.into(), extras_len.into())?;
         let (shape, tail) = extras.split_at(4 * usize::from(rank));
         Limits::check("the description of a column", tail.len() as u64, l.max_tail_bytes)?;
@@ -254,11 +254,12 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
         need!(nulls <= rows, odd(i, "more nulls than rows"));
         any |= stages[i as usize];
         cols.push(Column {
-            name, dtype, elem, parent, space, nulls, shape, extras_at, extras_len, rows, width,
+            name, dtype, elem, parent, space, nulls, shape, rows, width,
             role: x[16], quality: x[18], order: x[19], target: u32_at(x, 20)?, stages: stages[i as usize], tail: tail.to_vec(), parts: Vec::new(),
         });
     }
     need!(at == names.len() as u64 - 4, bad("columns", "bad names"));
+    need!(run == cm.len() as u64, extent("S9: bytes behind the extras"));
     need!(any == h[260], bad("columns", "bad stage flags"));
 
     // ---- master table and partitions
@@ -336,7 +337,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     let mut special = [0; 36];
     special.copy_from_slice(&h[224..260]);
     Ok(Layout {
-        rows, content: h[210], cols, spaces, parts, meta_columns: cm.len() as u64, special, odd_parts: part[4].is_some() || part[5].is_some(), extensions: part[6].map(<[u8]>::to_vec),
+        rows, content: h[210], cols, spaces, parts, special, odd_parts: part[4].is_some() || part[5].is_some(), extensions: part[6].map(<[u8]>::to_vec),
         data_sha: hash_at(h, 136)?, dstart: ft.dstart, area, area_len, area_crc: u32_at(master, 12)?,
     })
 }

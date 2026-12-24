@@ -110,7 +110,7 @@ pub fn check_detached(text: &[u8], file: &[u8], keys: &[PublicKey], hasher: Sha2
         need!(val[k].replace(v).is_none(), odd());
     }
     let [Some(alg), Some(size), Some(sha), Some(key), Some(sig)] = val else { return Err(odd()) };
-    need!(alg == "ed25519" && !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit()) && sha.len() == 64 && key.len() == 64 && sig.len() == 88, odd());
+    need!(alg == "ed25519" && !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit()) && [sha, key].iter().all(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())) && sig.len() == 88, odd());
     let k = keys.iter().find(|k| hex(&k.identity()) == key).ok_or_else(|| no(format!("made with another key ({key})")))?;
     let sum = hasher(file);
     need!(size.parse() == Ok(file.len() as u64) && unhex(sha.as_bytes()).as_deref() == Some(&sum[..]), no("the file is not the one that was signed"));
