@@ -21917,6 +21917,69 @@ static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
     return 0;
 }
 
+/* the program list of a partition as it lies in the file */
+static void prog_list(const W5Part *p, W5Buf *key) {
+    for (uint32_t k = 0; k < p->nprogs; k++) num(key, p->proglen[k], 2);
+    file_pad8(key);
+    for (uint32_t k = 0; k < p->nprogs; k++) w5buf_put(key, p->progs[k], p->proglen[k]);
+}
+/* vcol.hashes (SPEC-SAFE.md 4.1) as part 6 of the metadata: SHA-256 of the program area, of what lies before the chunks of every partition, and of every 2^s chunks.
+ * Nothing when it would be larger than 16 MiB */
+#define HSH_MOST (16ull << 20)
+typedef struct { const uint8_t *p; uint64_t n; uint8_t *out; } HshJob;
+static void hsh_job(uint64_t k, void *ctx) { HshJob *j = (HshJob *)ctx + k; v9_sha256(j->p, j->n, j->out); }
+static uint64_t hsh_groups(uint64_t chunks, int s) { return (chunks + (1ull << s) - 1) >> s; }
+static uint64_t hsh_chunk_at(const W5Part *p, uint64_t q) {             /* where chunk q starts in the block */
+    const uint8_t *nd = p->body.p + p->table + (q >> 8) * (8 + 256ull * p->ow);
+    uint64_t base, v = 0;
+    memcpy(&base, nd, 8);
+    if (q & 255) memcpy(&v, nd + 8 + ((q & 255) - 1) * (uint64_t)p->ow, (size_t)p->ow);
+    return p->blobs + base + v;
+}
+static void hsh_build(const W5Enc *e, W5Buf *out) {
+    W5Buf area = {0}, *keys = (W5Buf *)w5_zalloc((e->nparts + 1ull) * sizeof *keys);
+    for (uint32_t i = 0; i < e->nparts; i++) {
+        prog_list(&e->parts[i], &keys[i]);
+        int seen = 0;
+        for (uint32_t j = 0; j < i && !seen; j++) seen = keys[j].n == keys[i].n && !memcmp(keys[j].p, keys[i].p, keys[i].n);
+        if (!seen) w5buf_put(&area, keys[i].p, keys[i].n);
+    }
+    int s = 0;
+    uint64_t len = 0, count = 0;
+    for (; s <= 16; s++) {
+        count = 0;
+        for (uint32_t i = 0; i < e->nparts; i++) count += 1 + hsh_groups(e->parts[i].n, s);
+        len = 48 + 16ull * e->nparts + 32 * count;
+        if (len <= HSH_MOST) break;
+    }
+    if (s <= 16) {
+        uint8_t *r = (uint8_t *)w5_zalloc(len), *h = r + 48 + 16ull * e->nparts;
+        HshJob *jobs = (HshJob *)w5_alloc((count + 1) * sizeof *jobs);
+        uint64_t k = 0;
+        memcpy(r, "HSH5\1\1", 6); memcpy(r + 8, &e->nparts, 4);
+        for (uint32_t i = 0; i < e->nparts; i++) {
+            const W5Part *p = &e->parts[i];
+            uint64_t groups = hsh_groups(p->n, s), at = p->blobs;
+            uint32_t n = (uint32_t)(1 + groups);
+            memcpy(r + 48 + 16ull * i, &k, 8); memcpy(r + 48 + 16ull * i + 8, &n, 4); r[48 + 16ull * i + 12] = (uint8_t)s;
+            jobs[k] = (HshJob){p->body.p, p->blobs, h + 32 * k}; k++;
+            for (uint64_t g = 0; g < groups; g++, k++) {
+                uint64_t to = g + 1 == groups ? p->body.n : hsh_chunk_at(p, (g + 1) << s);
+                jobs[k] = (HshJob){p->body.p + at, to - at, h + 32 * k};
+                at = to;
+            }
+        }
+        jobs[k] = (HshJob){area.p, area.n, r + 16};
+        w5_map(e->opt.threads, count + 1, hsh_job, jobs);
+        free(jobs);
+        uint32_t x[9] = {1, 11 + (uint32_t)len, 0, W5_NONE, 2, 0, 11, 11, (uint32_t)len};
+        w5buf_put(out, "XTN5", 4); w5buf_put(out, x, sizeof x); w5buf_put(out, "vcol.hashes", 11); w5buf_put(out, r, len);
+        free(r);
+    }
+    for (uint32_t i = 0; i < e->nparts; i++) w5buf_free(&keys[i]);
+    free(keys); w5buf_free(&area);
+}
+
 int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, const uint32_t *more_kind, const uint8_t *const *more, const uint64_t *more_len, uint32_t nmore,
                 const char *path, char *err, size_t errlen) {
     W5Col *cols = e->cols;
@@ -21974,7 +22037,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     }
     w5buf_put(&rowsof, extra.p, extra.n);
     for (uint32_t i = 0; i < e->nspaces; i++) { num(&sp, i, 4); num(&sp, e->spaces[i].parent, 4); num(&sp, e->spaces[i].rows, 8); num(&sp, e->spaces[i].ends, 4); num(&sp, 0, 4); }
-    uint32_t nmeta = 3 + (cluster ? 1 : 0) + nmore;
+    W5Buf hashes = {0};
+    if (e->opt.safe && e->opt.hashes) hsh_build(e, &hashes);
+    uint32_t nmeta = 3 + (cluster ? 1 : 0) + nmore + (hashes.n ? 1 : 0);
     const uint8_t **mp = (const uint8_t **)w5_alloc(nmeta * sizeof *mp);
     uint64_t *ml = (uint64_t *)w5_alloc(nmeta * 8);
     uint32_t *mk = (uint32_t *)w5_alloc(nmeta * 4);
@@ -21985,6 +22050,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     mk[q] = 3; mp[q] = sp.p; ml[q++] = sp.n;
     if (cluster) { mk[q] = 4; mp[q] = (const uint8_t *)cl; ml[q++] = 8; }
     for (uint32_t k = 0; k < nmore; k++) { mk[q] = more_kind[k]; mp[q] = more[k]; ml[q++] = more_len[k]; }
+    if (hashes.n) { mk[q] = 6; mp[q] = hashes.p; ml[q++] = hashes.n; }
     W5Buf dirs = {0}, mbody = {0}, meta = {0};
     uint64_t pos = 16 + 32ull * nmeta;
     for (uint32_t k = 0; k < nmeta; k++) {
@@ -22018,9 +22084,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     for (uint32_t i = 0; i < np && !bad; i++) {
         W5Part *p = &e->parts[i];
         W5Buf *key = &keys[i];
-        for (uint32_t k = 0; k < p->nprogs; k++) num(key, p->proglen[k], 2);
-        file_pad8(key);
-        for (uint32_t k = 0; k < p->nprogs; k++) w5buf_put(key, p->progs[k], p->proglen[k]);
+        prog_list(p, key);
         int64_t same = -1;
         for (uint32_t j = 0; j < i && same < 0; j++) if (keys[j].n == key->n && !memcmp(keys[j].p, key->p, key->n)) same = j;
         if (same >= 0) listat[i] = listat[same];
@@ -22162,7 +22226,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         if (!bad && v9_rename_replace(tmp, path)) { saved = errno; bad = 1; }
     }
     if (bad) { if (!w5_sink) v9_unlink(tmp); snprintf(err, errlen, "%s: %s", path, strerror(saved ? saved : EIO)); }
-    W5Buf *all[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &dirs, &mbody, &meta, &recs, &area, &master, &foot, &body, &hd};
+    W5Buf *all[] = {&ctab, &ptab, &stages, &names, &rowsof, &extra, &sp, &hashes, &dirs, &mbody, &meta, &recs, &area, &master, &foot, &body, &hd};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) w5buf_free(all[k]);
     return bad ? -1 : 0;
 }
@@ -26351,6 +26415,8 @@ static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write 
 }
 /* what a safe file cannot hold is refused by name, before anything is written */
 static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    if (w->hashes && !w->safe) { snprintf(err, errlen, "hashes: only a safe file can have them"); return -1; }
+    if (!w->safe) return 0;
     const char *no = w->cluster_by ? "cluster_by" : w->next ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir" : w->fec_pct ? "error correction"
                      : w->versioned ? "versions" : w->budget > 0 ? "budget" : NULL;
     if (no) { snprintf(err, errlen, "a safe file cannot be written with this option: %s", no); return -1; }
@@ -26375,7 +26441,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     if (w->optimize < 0 || w->optimize > 2) { snprintf(err, errlen, "optimize is 0, 1 (size) or 2 (best)"); return -1; }
     if (!(w->read_speed > 0) || w->partition_rows < 1 || w->chunk_bytes > 1u << 23) { snprintf(err, errlen, "read_speed and partition_rows must be positive, chunk_bytes at most 8 MiB"); return -1; }
     if (!n) { snprintf(err, errlen, "empty table"); return -1; }
-    if (w->safe && safe_fits(in, n, w, err, errlen)) return -1;
+    if (safe_fits(in, n, w, err, errlen)) return -1;
     W5Keep keep = {0};
     W5In *cols = NULL;
     uint64_t *order = NULL;
@@ -26398,7 +26464,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     W5Opt o;
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
-    if (w->safe) { o.safe = 1; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
+    if (w->safe) { o.safe = 1; o.hashes = w->hashes != 0; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
     int rc = -1;
     W5B *b = w5b_build_ex(in, n, &o, w->seed, w->collection, w->max_shred_cols, err, errlen);
     uint8_t *tree = NULL, *recs = NULL;
@@ -36476,12 +36542,47 @@ static void sf_col_job(uint64_t k, void *ctx) {
     if (j->f->cols[k].c.role || !sf_values(j->f, (uint32_t)k, j->kids + 3 * k, j->no_nan, e, sizeof e)) return;
     pthread_mutex_lock(&j->lock); if (!j->bad || k < j->first) { j->bad = 1; j->first = k; memcpy(j->err, e, sizeof e); } pthread_mutex_unlock(&j->lock);
 }
+/* vcol.hashes, when it is there: every hash is that of its bytes */
+static int sf_hashes(V5File *f, char *err, size_t errlen) {
+    const uint8_t *md = f->head + f->hlen + 72, *x = f->extra[1], *r = x + 51, *mt = f->master;
+    if (v5f_r16(md + 6) != 4) return 0;
+    uint64_t len = v5f_r32(x + 36), next = 0, start = 48 + 16ull * f->np;
+    uint8_t dg[32];
+    if (len < start || memcmp(r, "HSH5\1\1\0", 8) || v5f_r32(r + 8) != f->np || v5f_r32(r + 12)) return sf_no(err, errlen, "vcol.hashes: bad head");
+    for (uint32_t i = 0; i < f->np; i++) {
+        const uint8_t *q = r + 48 + 16ull * i;
+        uint64_t n = 1 + (q[12] > 16 ? 0 : hsh_groups(f->parts[i].nchunks, q[12]));
+        if (q[12] > 16 || q[13] || q[14] || q[15] || r64(q) != next || v5f_r32(q + 8) != n) return sf_no(err, errlen, "vcol.hashes: bad number of hashes");
+        next += n;
+    }
+    if (len != start + 32 * next) return sf_no(err, errlen, "vcol.hashes: bad length");
+    if (SUMS_OFF) return 0;
+    v9_sha256(f->mem + r64(mt + 16), r64(mt + 24), dg);
+    if (memcmp(dg, r + 16, 32)) return sf_no(err, errlen, "vcol.hashes: the programs");
+    for (uint32_t i = 0; i < f->np; i++) {
+        const v5f_Part *p = &f->parts[i];
+        const uint8_t *b = f->mem + p->off, *h = r + start + 32 * r64(r + 48 + 16ull * i);
+        int s = r[48 + 16ull * i + 12];
+        uint64_t groups = hsh_groups(p->nchunks, s), at = p->blobs, x0, x1;
+        v9_sha256(b, p->blobs, dg);
+        if (memcmp(dg, h, 32)) return sf_no(err, errlen, "vcol.hashes: a partition");
+        for (uint64_t g = 0; g < groups; g++) {
+            if (g + 1 == groups) x0 = p->len; else sf_chunk(p, (uint32_t)((g + 1) << s), &x0, &x1);
+            if (x0 < at || x0 > p->len) return sf_no(err, errlen, "vcol.hashes: a group");
+            v9_sha256(b + at, x0 - at, dg);
+            if (memcmp(dg, h + 32 * (1 + g), 32)) return sf_no(err, errlen, "vcol.hashes: a group");
+            at = x0;
+        }
+    }
+    return 0;
+}
 /* all bytes and values of a file in memory whose structure is right */
 static int sf_all(V5File *f, const uint32_t *kids, int no_nan, char *err, size_t errlen) {
     long cpus = v9_ncpus();
     int threads = f->len < 1u << 20 || cpus < 2 ? 1 : cpus > 8 ? 8 : (int)cpus;
     SfJob j = {.f = f, .kids = kids, .no_nan = no_nan};
     for (uint32_t i = 0; i < f->np; i++) if (load_tables(f, &f->parts[i], err, errlen)) return -1;
+    if (sf_hashes(f, err, errlen)) return -1;
     pthread_mutex_init(&j.lock, NULL);
     w5_map(threads, f->np + 1ull, sf_job, &j);
     if (!j.bad) w5_map(threads, f->nc, sf_col_job, &j);

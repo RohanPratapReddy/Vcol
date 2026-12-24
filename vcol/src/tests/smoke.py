@@ -389,6 +389,13 @@ def main():
         _raises(lambda: vcol.open_safe(sp), "a changed byte in a safe file")
     with open(sp, "wb") as f:
         f.write(good)
+    hp = os.path.join(tmp, "hashes.vcol")
+    VColio.create(hp, cols, safe=True, hashes=True)
+    with open(hp, "rb") as f:
+        _eq(b"vcol.hashes" in f.read(), True, "the record vcol.hashes")
+    with vcol.open_safe(hp, schema=want) as sf:
+        _eq(sf.read_column("s"), cols["s"], "safe file with hashes")
+    _raises(lambda: VColio.create(hp, cols, hashes=True), "hashes in a normal file")
     _raises(lambda: vcol.open_safe(sp, schema=want[:2]), "another schema")
     _raises(lambda: vcol.open_safe(sp, limits={"max_rows": 99}), "too many rows")
     _raises(lambda: vcol.open_safe(mp), "a normal file in place of a safe one")

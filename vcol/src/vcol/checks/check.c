@@ -1599,6 +1599,35 @@ static int safe_array(uint32_t dtype, unsigned rank) {
     static const unsigned char most[] = {3, 4, 2, 1, 2, 8}, least[] = {2, 4, 1, 1, 2, 1};
     return dtype >= 0xE1 && dtype <= 0xE6 && rank >= least[dtype - 0xE1] && rank <= most[dtype - 0xE1];
 }
+/* vcol.hashes: section 4.1 */
+static void safe_hashes(V5cCtx *c, V5cFile *f) {
+    const uint8_t *x = f->part[6].p;
+    uint64_t have = v5c_le(x + 36, 4), at_hash = 48 + 16ull * f->np, used = 0;
+    uint8_t d[32];
+    x += 51;
+    NEED(c, have >= at_hash && !memcmp(x, "HSH5", 4) && x[4] == 1 && x[5] == 1 && v5c_zero(x + 6, 2) && v5c_le(x + 8, 4) == f->np && v5c_zero(x + 12, 4), "safe 4.1: head");
+    uint64_t foot = v5c_le(at(c, f, 0, 344).p + 176, 8) - 72, master = v5c_le(at(c, f, foot, 72).p + 40, 8);
+    V5cBuf m = at(c, f, master, 32);
+    V5cBuf prog = at(c, f, v5c_le(m.p + 16, 8), v5c_le(m.p + 24, 8));
+    v5c_sha256(prog.p, prog.n, d);
+    NEED(c, V5C_NOSUMS || !memcmp(d, x + 16, 32), "safe 4.1: programs");
+    for (uint32_t i = 0; i < f->np; i++) {
+        const uint8_t *r = x + 48 + 16ull * i;
+        NEED(c, r[12] <= 16 && v5c_zero(r + 13, 3), "safe 4.1: group size");
+        const Part *p = tables(c, f, i);
+        uint64_t size = 1ull << r[12], n = 1 + p->chunks / size + (p->chunks % size != 0);
+        NEED(c, v5c_le(r, 8) == used && v5c_le(r + 8, 4) == n && have >= at_hash + 32 * (used + n), "safe 4.1: number of hashes");
+        for (uint64_t k = 0; k < n; k++, used++) {                     /* 0: before the chunks */
+            uint64_t from = k ? p->blobs + p->start[(k - 1) * size] : 0, to = !k ? p->blobs : k + 1 < n ? p->blobs + p->start[k * size] : p->len;
+            size_t mark = v5c_mark(c);
+            V5cBuf b = at(c, f, p->off + from, to - from);
+            v5c_sha256(b.p, b.n, d);
+            NEED(c, V5C_NOSUMS || !memcmp(d, x + at_hash + 32 * used, 32), "safe 4.1: a hash");
+            v5c_release(c->tmp, mark);
+        }
+    }
+    NEED(c, have == at_hash + 32 * used, "safe 4.1: length");
+}
 int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
     CALL(f, err, errlen);
     V5cBuf h = at(&c, f, 0, 344);
@@ -1685,6 +1714,7 @@ int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
             NEED(&c, p->start[q + 1] - p->start[q] == row * p->ncols + rows * one, "safe 2.1");
         }
     }
+    if (f->have[6]) safe_hashes(&c, f);
     for (uint32_t i = 0; i < f->nc; i++) {
         const V5cCol *q = &f->cols[i].c;
         if (q->role) continue;

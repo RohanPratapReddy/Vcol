@@ -178,6 +178,7 @@ static int parse_write_opts(PyObject *opts_dict, PyWriteOpts *wo) {
         wo->w.fec_pct = (uint8_t)fp;
     }
     if ((v = PyDict_GetItemString(opts_dict, "safe"))) wo->w.safe = PyObject_IsTrue(v);
+    if ((v = PyDict_GetItemString(opts_dict, "hashes"))) wo->w.hashes = PyObject_IsTrue(v);
     wo->w.version_made = &wo->made;
     if ((v = PyDict_GetItemString(opts_dict, "versioned"))) wo->w.versioned = PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "max_changes"))) wo->w.max_changes = (uint32_t)PyLong_AsUnsignedLong(v);

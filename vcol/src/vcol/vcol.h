@@ -1561,6 +1561,7 @@ typedef struct {
     uint64_t chunk_bytes, sample;
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
     int safe;                     /* the safe class (SPEC-SAFE.md): every value as it is, one array per column, nothing searched */
+    int hashes;                   /* the record vcol.hashes: SHA-256 of every group of chunks */
 } W5Opt;
 int w5_late(const W5Opt *o);
 void w5_options(W5Opt *o, int level, double read_speed, int optimize /* 0, 1 size, 2 best */, uint64_t chunk_bytes, int threads, int vocabulary /* -1: with optimize */);
@@ -1797,6 +1798,7 @@ typedef struct {
     uint64_t *version_made;       /* out: the number of the new version */
     int safe;                     /* 1: a safe file (SPEC-SAFE.md) for w5set_open_safe and the Rust reader: nothing compressed, the same bytes for the same input. Column kinds
                                      and options outside of that class are refused. For w5_write to a file of its own only */
+    int hashes;                   /* 1: a safe file also holds the SHA-256 of every group of chunks (vcol.hashes), so that a part of it can be read and checked without the rest */
 } W5Write;
 enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1 };
 /* a scope: cells = rows x columns, several parts together. Rows by id (w5set_row_ids), by tests on columns, or both. A name "doc.orders[].sku" of a document column doc and a path

@@ -176,8 +176,9 @@ static Tab every_type(uint64_t rows) {
     c.name = (const uint8_t *)"mat"; c.valid = v; c.arr = (W5Arr){.code = 0xE5, .ek = 'u', .ew = 1, .data = raw, .ndim = 2, .shape = s2}; t.in[t.n++] = c;
     return t;
 }
+static int hashes_;                                                     /* files with the record vcol.hashes */
 static int write_safe(const char *path, const W5In *in, uint32_t n, uint64_t part, uint64_t chunk, char *e) {
-    W5Write w; w5_write_defaults(&w); w.safe = 1; if (part) w.partition_rows = part;
+    W5Write w; w5_write_defaults(&w); w.safe = 1; w.hashes = hashes_; if (part) w.partition_rows = part;
     w.chunk_bytes = chunk;
     return w5_write(path, in, n, &w, e, 300);
 }
@@ -204,12 +205,13 @@ static void good(void) {
     static const uint64_t rows[] = {0, 1, 2, 300, 5000}, parts[] = {0, 100, 1000}, chunks[] = {0, 64, 4096};
     char e[300], q[620], nm[80];
     snprintf(q, sizeof q, "%s.plain", tmp);
-    for (int r = 0; r < 5; r++) for (int k = 0; k < 3; k++) {
+    for (int g = 0; g < 2; g++) for (int r = 0; r < 5; r++) for (int k = 0; k < 3; k++) {
         if (rows[r] < 100 && k) continue;
+        hashes_ = g;
         Tab t = every_type(rows[r]);
         uint64_t n, n2; uint8_t *b = image(t.in, t.n, parts[k], chunks[k], &n);
         if (!b) continue;
-        snprintf(nm, sizeof nm, "good-%llu-%d", (unsigned long long)rows[r], k);
+        snprintf(nm, sizeof nm, g ? "good-%llu-%d-hashes" : "good-%llu-%d", (unsigned long long)rows[r], k);
         both(nm, b, n, 1, NULL);
         uint8_t *b2 = image(t.in, t.n, parts[k], chunks[k], &n2);
         CHECK(b2 && n2 == n && !memcmp(b, b2, n), "%s: another file for the same input", nm);
@@ -220,6 +222,7 @@ static void good(void) {
         CHECK(x && z && !strcmp(x, z), "%s: other values in the normal reader", nm);
         free(x); free(y); free(z); free(b); free(b2);
     }
+    hashes_ = 0;
     remove(q);
 }
 
@@ -336,6 +339,15 @@ static void bad(void) {
         W5Ext q = {(const uint8_t *)xs[k].name, (uint32_t)strlen(xs[k].name), xs[k].col, xs[k].crit, xs[k].foll, (const uint8_t *)"abcd", 4}; char nm[80];
         b = built(&one, NULL, NULL, &q, 1, 0, &n); snprintf(nm, sizeof nm, "bad-S8-%s", xs[k].what); both(nm, b, n, 0, "S8"); free(b);
     }
+    /* 4.1: vcol.hashes, everything else right */
+    hashes_ = 1;
+    b = image(one.in, 1, 100, 64, &n); hashes_ = 0; both("good-hashes", b, n, 1, NULL); c = malloc(n);
+#define RECORD(name, ...) do { memcpy(c, b, n); uint8_t *md = c + g64(c + 184) + 72, *x = md + g64(md + 16 + 96 + 8), *r = x + 51; uint64_t len = g32(x + 36); (void)len; CHECK(!memcmp(r, "HSH5", 4), "no record"); \
+        __VA_ARGS__; reseal(c, n); both("bad-4.1-" name, c, n, 0, "vcol.hashes"); } while (0)
+    RECORD("magic", r[0] = 'X'); RECORD("version", r[4] = 2); RECORD("kind", r[5] = 2); RECORD("zero", r[7] = 1); RECORD("parts", r[8]++); RECORD("zero2", r[12] = 1);
+    RECORD("programs", r[16] ^= 1); RECORD("first", r[48]++); RECORD("count", r[56]++); RECORD("shift", r[60]++); RECORD("shift17", r[60] = 17); RECORD("zero3", r[61] = 1);
+    RECORD("tables", r[48 + 16 * g32(r + 8)] ^= 1); RECORD("last", r[len - 1] ^= 1);
+    free(c); free(b);
     /* S9: the descriptions of two time columns in the other order */
     Tab tt = {{tim.in[0], tim.in[0]}, 2}; tt.in[1].name = (const uint8_t *)"u";
     b = image(tt.in, 2, 0, 0, &n); { uint8_t *md = b + g64(b + 184) + 72, *cm = md + g64(md + 16 + 32 + 8); uint32_t a1 = g32(cm + 32), a2 = g32(cm + 72); CHECK(a1 && a2, "no extras"); p32(cm + 32, a2); p32(cm + 72, a1); reseal(b, n); both("bad-S9-order", b, n, 0, "S9"); } free(b);
@@ -418,11 +430,12 @@ static void signatures(void) {
 /* bytes changed at random; half of the time all checksums are made right again, so that the change gets as far as it can */
 static void damaged(int many) {
     int yes = 0; Tab t[3] = {every_type(3), every_type(40), every_type(300)};
-    uint64_t n[4]; uint8_t *src[4];
+    uint64_t n[5]; uint8_t *src[5];
     for (int k = 0; k < 3; k++) src[k] = image(t[k].in, t[k].n, k == 2 ? 100 : 0, k == 2 ? 128 : 0, &n[k]);
     src[3] = image(t[1].in + 15, 3, 0, 0, &n[3]);
+    hashes_ = 1; src[4] = image(t[1].in, t[1].n, 20, 64, &n[4]); hashes_ = 0;
     for (int i = 0; i < many; i++) {
-        int k = (int)(rng() % 4); uint8_t *b = (uint8_t *)malloc(n[k]); memcpy(b, src[k], n[k]);
+        int k = (int)(rng() % 5); uint8_t *b = (uint8_t *)malloc(n[k]); memcpy(b, src[k], n[k]);
         uint64_t hlen = g64(b + 184), ds = g64(b + n[k] - 48), mo = g64(b + n[k] - 32);
         for (int j = 1 + (int)(rng() % 3); j; j--) {
             uint64_t a = 0, z = n[k];
@@ -437,7 +450,7 @@ static void damaged(int many) {
         char e[300]; yes += main_says(b, n[k], 0, e);
         both(nm, b, n[k], -1, NULL); free(b);
     }
-    for (int k = 0; k < 4; k++) free(src[k]);
+    for (int k = 0; k < 5; k++) free(src[k]);
     printf("%d damaged files, %d of them still valid\n", many, yes);
 }
 
