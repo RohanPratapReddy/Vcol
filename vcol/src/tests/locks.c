@@ -122,6 +122,21 @@ static void beside(int wal) {                                        /* findings
     run(p, 5); whole(1 + sh->n[0]);
     printf("    %llu commits, %llu changes, %llu looks, %llu tables read\n", (unsigned long long)sh->n[0], (unsigned long long)sh->n[1], (unsigned long long)(sh->n[2] + sh->n[3]), (unsigned long long)sh->n[4]);
 }
+static void empties(int k) {                                         /* a new WAL after every second commit: it is .wal.new for a moment, and then .wal */
+    char e[300]; Vdb *d = open_db(0);
+    if (!d) { bad(k, "open", "?"); return; }
+    while (!sh->stop) {
+        if (add(d, "a", 1, e)) bad(k, "a small commit", e); else sh->n[k]++;
+        if (!(sh->n[k] % 2) && vdb_checkpoint(d, e, sizeof e)) bad(k, "checkpoint", e);
+    }
+    vdb_close(d, e, sizeof e);
+}
+static void part_new_wal(void) {
+    pid_t p[6]; fresh(1, 10);
+    p[0] = child(empties, 0); for (int k = 1; k < 6; k++) p[k] = child(opens, k);
+    run(p, 6); whole(1 + sh->n[0]);
+    printf("    %llu commits beside %llu tables read\n", (unsigned long long)sh->n[0], (unsigned long long)(sh->n[1] + sh->n[2] + sh->n[3] + sh->n[4] + sh->n[5]));
+}
 static void part_beside_wal(void) { beside(1); }
 static void part_beside_file(void) { beside(0); }
 static void part_readers_all_the_time(void) {                        /* finding 1 */
@@ -367,7 +382,7 @@ static void part_wiped(void) {                                       /* what was
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

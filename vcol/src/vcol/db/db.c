@@ -330,15 +330,30 @@ static int vwl_open(const char *file, const VReg *r, int *is_new, uint8_t h[VWL_
         if (fd >= 0 && v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_crc(h, 60) == box_g32(h + 60) && box_g64(h + 24) == r->salt) { *is_new = 0; return fd; }
         if (fd >= 0) v9_close_fd(fd);
     }
-    for (int k = 0; k < 2; k++) {
-        char *p = vu_join(file, k ? ".wal.new" : ".wal");
+    for (int k = 0; k < 3; k++) {                                    /* .wal twice: the new one may get its name between the two looks */
+        char *p = vu_join(file, k == 1 ? ".wal.new" : ".wal");
         int fd = v9_open(p, (O_RDWR | O_CLOEXEC) | O_BINARY);
         if (fd < 0) fd = v9_open(p, (O_RDONLY | O_CLOEXEC) | O_BINARY);
         free(p);
         if (fd < 0) continue;
-        if (v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_g32(h + 4) == 1 && box_crc(h, 60) == box_g32(h + 60) && !memcmp(h + 8, r->id, 16) && box_g64(h + 24) == r->salt) { *is_new = k; return fd; }
+        if (v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_g32(h + 4) == 1 && box_crc(h, 60) == box_g32(h + 60) && !memcmp(h + 8, r->id, 16) && box_g64(h + 24) == r->salt) { *is_new = k == 1; return fd; }
         v9_close_fd(fd);
     }
+    return -1;
+}
+/* A segment in the WAL that is handed to a reader says in reserved which WAL it is in, not what that is called: .wal.new may be .wal by the time it is opened, and the next one .wal.new */
+#define VWL_MARK(salt) ((uint32_t)(salt) | 1u)
+static int vwl_open_mark(const char *file, uint32_t mark) {
+    for (int k = 0; k < 3; k++) {
+        uint8_t h[VWL_HEAD];
+        char *p = vu_join(file, k == 1 ? ".wal.new" : ".wal");
+        int fd = v9_open(p, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        free(p);
+        if (fd < 0) continue;
+        if (v9_pread(fd, h, VWL_HEAD, 0) == VWL_HEAD && !memcmp(h, "VWL5", 4) && box_crc(h, 60) == box_g32(h + 60) && VWL_MARK(box_g64(h + 24)) == mark) return fd;
+        v9_close_fd(fd);
+    }
+    errno = ENOENT;
     return -1;
 }
 /* adds the finished commits of the WAL to the state. most: not behind this byte (0: all) */
@@ -1096,7 +1111,7 @@ static int vt_trailer(const char *path, W5Trailer *o, char *err, size_t errlen) 
         o->gen = t->gen; o->prev = o->entries_off = 1; o->rows = t->rows; o->end = r->end; o->ngroups = t->ngroups; o->nseg = t->nseg;
         o->seg = (W5Seg *)edit_xmalloc((size_t)t->nseg * sizeof *o->seg);
         memcpy(o->seg, t->seg, (size_t)t->nseg * sizeof *o->seg);
-        for (uint32_t k = 0; k < t->nseg; k++) if (o->seg[k].reserved) o->seg[k].reserved = 1 + (uint32_t)r->wal_new;
+        for (uint32_t k = 0; k < t->nseg; k++) if (o->seg[k].reserved) o->seg[k].reserved = VWL_MARK(r->salt);
     }
     if (own) vr_free(r);
     return rc ? -1 : 0;
@@ -1108,9 +1123,9 @@ static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err
     if (!g->reserved) r = w5r_open(f, g->off, g->len, profile, err, errlen);
     else {                                                           /* in the WAL: small, and the file may be replaced at any time, so the image is taken into memory */
         int mine = vt_snap && vt_snap->wal && !strcmp(vt_snap->file, f), fd = mine ? vt_snap->wal - 1 : -1;
-        char *w = vu_join(f, g->reserved == 2 ? ".wal.new" : ".wal");
+        char *w = vu_join(f, ".wal");
         uint8_t *b = g->len <= VWL_ONE_READ + VWL_SMALL ? (uint8_t *)edit_xmalloc((size_t)g->len + 1) : NULL;
-        if (!mine && b) fd = v9_open(w, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        if (!mine && b) fd = vwl_open_mark(f, g->reserved);
         if (!b) edit_fail(err, errlen, "%s: a segment of %llu bytes cannot be in there", w, VU_U(g->len));
         else if (fd < 0 || fec_read_all(fd, b, g->len, g->off)) edit_fail(err, errlen, "%s: %s", w, fd < 0 ? strerror(errno) : "a segment cannot be read");
         else r = w5r_open_buf(b, g->len, profile, err, errlen);
@@ -2437,7 +2452,7 @@ static int vt_data_ok(const char *file, const VReg *r, VrDb *d, VrTab *t, char *
     int rc = VU_OK;
     for (uint32_t z = 0; z < t->nseg && !rc; z++) {
         W5Seg g = t->seg[z];
-        if (g.reserved) g.reserved = 1 + (uint32_t)r->wal_new;
+        if (g.reserved) g.reserved = VWL_MARK(r->salt);
         W5R *f = vt_seg_open(a, &g, 2, err, errlen);
         if (!f || w5r_verify(f, err, errlen)) rc = VU_E_CORRUPT;
         if (f) w5r_close(f);
