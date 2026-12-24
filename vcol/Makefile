@@ -99,6 +99,14 @@ $(B)/make_vectors: $(TOP)/src/tests/make_vectors.c $(B)/vcol.o
 $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
+# processes and threads against each other; log, audit trail, crash reports, replication. Not on Windows (fork). cli.py runs the program vcol as a user would
+$(B)/locks $(B)/sys: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+check-system: $(B)/locks $(B)/sys $(B)/vcol
+	cd $(REPO) && $(B)/sys
+	cd $(REPO) && $(B)/locks 2
+	cd $(REPO) && python3 $(TOP)/src/tests/cli.py $(B)/vcol
+
 # safe files (.dmp/SPEC-SAFE.md); the samples and their verdicts stay in $(B)/safe_files for the Rust reader
 $(B)/safe: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DC_ALONE $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
@@ -195,4 +203,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: all lib cli vectors check rust-check asan watch fuzz replay install clean
+.PHONY: all lib cli vectors check check-system rust-check asan watch fuzz replay install clean

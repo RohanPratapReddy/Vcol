@@ -1,7 +1,7 @@
 /* sys.h: what Vcol asks the operating system for (design: .dmp/design/os-sys-replication.md, section 4). Internal, not installed.
  *
  * sys.c also has, from vcol.c: how many threads a call may use, w5_map (work for several threads), mono_now and wall_ms.
- * STATE: never compiled. The v9_ functions for files, clocks and mapping stay in vcol.h for now: the Python module and the tests use them from there.
+ * The v9_ functions for files, clocks and mapping stay in vcol.h for now: the Python module and the tests use them from there.
  * Functions that fail return -1 with errno set, on Windows too, unless it says something else. */
 #ifndef VCOL_SYS_H
 #define VCOL_SYS_H

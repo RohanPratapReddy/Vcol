@@ -177,6 +177,24 @@ func main() {
 
 ---
 
+## The program `vcol`
+
+For a terminal on Linux, macOS, BSD and Windows (PowerShell, cmd.exe). It works on `.vcol` files only. `make -f vcol/Makefile cli` builds it, `install` and CMake install it.
+
+```bash
+vcol import people.csv people.vcol            # CSV, JSON lines, dumps of PostgreSQL, MySQL, SQLite, MongoDB, Redis
+vcol head people.vcol                         # also cat, tail, wc, ls, schema, grep, find, cut, diff, du
+vcol init shop.vcol                           # a database file with many tables
+vcol sql shop.vcol "SELECT count(*) FROM orders"
+vcol doc shop.vcol 'db.users.find({age: {$gt: 30}})'
+vcol key shop.vcol SET greeting hello
+vcol shell shop.vcol                          # all three languages, line by line
+vcol verify shop.vcol
+vcol help            # every command; vcol help COMMAND: its options
+```
+
+---
+
 ## Log, audit trail, crash reports
 
 Off until asked for. Values of tables, commands, keys and passwords are never written.
@@ -200,8 +218,11 @@ C programs use `logging/logging.h`, `logging/audit/audit.h` and `logging/crash/c
 ## Testing & Verification
 
 ```bash
-# C library tests (22 tests) + independent checker cross-check
+# C library tests + independent checker cross-check
 make -f vcol/Makefile all vectors check
+
+# Threads and processes against each other, log, audit, crash reports, replication, the program vcol (not on Windows)
+make -f vcol/Makefile check-system
 
 # Same under AddressSanitizer + UndefinedBehaviorSanitizer
 make -f vcol/Makefile asan
@@ -224,7 +245,7 @@ cargo test
 vcol/src/vcol/       vcol.h, vcol.c (the C11 library: one unit that includes core/ codec/ parse/ write/ read/ table/ safe/ utils/ logging/ db/ porting/), utils/checks/check.c (independent reader), porting/python/pyport.c (Python bridge)
 vcol/src/vcol/utils/ utils.h, utils.c (schemas, batches, atomic files, datasets, masking; part of vcol.c)
 vcol/src/py/         Python package (vcol.py, setup.py, libzstd.py)
-vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), smoke.py, fuzz/
+vcol/src/tests/      C test suite (test.c), cross-checker (cross.c), vector generator (make_vectors.c), locks.c, sys.c, cli.py, smoke.py, fuzz/
 vcol/Makefile        C library build & test targets
 CMakeLists.txt       CMake build/install (shared + static + CMake config + pkg-config)
 cmake/               vcol.pc.in, vcolConfig.cmake.in

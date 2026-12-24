@@ -664,7 +664,7 @@ typedef struct { Vdb *d; const XStyle *st; int kind; XMem *mem; const XVal *para
 
 static void *qr_get(QRun *r, uint64_t n) { void *p = xm_get(r->mem, n); if (p) memset(p, 0, (size_t)n); return p; }
 static int qr_same(const QRun *r, const char *a, const char *b) { return r->kind == VDB_POSTGRES ? !strcmp(a, b) : !strcasecmp(a, b); }
-static int qr_stop(QRun *r) { return r->stop && *r->stop ? QR_NO(VU_E_OTHER, "the command was cancelled") : 0; }
+static int qr_stop(QRun *r) { return r->stop && __atomic_load_n(r->stop, __ATOMIC_RELAXED) ? QR_NO(VU_E_OTHER, "the command was cancelled") : 0; }
 static int qn_plan(QRun *r, QSel *q, QScope *up, QEnv *env);
 static int qx_run(QRun *r, QSel *q, QFrame *up, XMem *m, QRows *out);
 

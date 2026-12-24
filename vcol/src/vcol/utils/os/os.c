@@ -227,7 +227,7 @@ static __thread W5Lock *box_held;                                    /* the lock
  * The two extra files are taken away by who made them; one that a killed process left is without a lock, and the next one uses it */
 enum { LK_OK, LK_SYS, LK_BUSY, LK_STOP };
 static int lock_pause(uint32_t tries, double end) {
-    if (lock_stop && *lock_stop) return LK_STOP;
+    if (lock_stop && __atomic_load_n(lock_stop, __ATOMIC_RELAXED)) return LK_STOP;
     if (mono_now() >= end) return LK_BUSY;
     v9_sleep_ms(tries < 4 ? 1 : 3);
     return LK_OK;

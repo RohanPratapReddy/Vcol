@@ -463,6 +463,7 @@ typedef struct { uint8_t keep[4]; unsigned n; } SfUtf;
 static int sf_utf8(SfUtf *u, const uint8_t *p, uint64_t n) {
     while (u->n && n) {
         unsigned want = u->keep[0] >= 0xF0 ? 4 : u->keep[0] >= 0xE0 ? 3 : 2;
+        if (u->n > 3) return 0;                                        /* never: n stays below want */
         u->keep[u->n++] = *p++; n--;
         if (u->n == want) { if (!wj_utf8(u->keep, want)) return 0; u->n = 0; }
     }

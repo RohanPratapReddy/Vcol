@@ -10,9 +10,10 @@
  * Only database files (vdb_is). What Redis sessions hold in memory is not in the file before it is flushed. The role stands in path.repl; path.repl.lock belongs to the process
  * that replicates. Functions return VU_OK or a VU_E_ code with a message in err.
  *
- * STATE: part of the library, never compiled or tested, and db.c does not call it yet. db.c must call vrep_may_write before every change and vrep_committed after every commit. Until then a replica can be written to
- * by mistake, `confirm` waits for nothing, and new commits are noticed by looking at the file every 100 ms.
- * Known gap: when vrep_follow ends before readers let it overwrite dead ranges, a later one no longer knows of those the primary has forgotten; vdb_vacuum on the primary brings a clean copy. */
+ * STATE: tested with two replicas over sockets of one machine (src/tests/sys.c). Every commit asks vrep_may_write, so a replica refuses changes. db.c does not call
+ * vrep_committed yet: `confirm` waits for nothing, and new commits are noticed by looking at the file every 100 ms.
+ * path.repl.dead: dead ranges that a replica could not overwrite yet because somebody read. When the machine loses power between two steps, ranges can be missing in it that
+ * the primary has forgotten; vdb_vacuum on the primary brings a clean copy. */
 #ifndef VCOL_REPLICATION_H
 #define VCOL_REPLICATION_H
 #include "../../vcol.h"

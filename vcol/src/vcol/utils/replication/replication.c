@@ -517,7 +517,8 @@ typedef struct {
     RpSeen s;
     int what, locked, fd, aside, left;                               /* what: the step that is under way, 0: none. aside: this file is kept. left: old bytes are still to be overwritten */
     uint64_t at, base; W5Lock l; VuStage g; Sha sha;
-    VrSpan *old, *dead; uint32_t nold, ndead;                        /* old: the segments in use before this step. dead: those that no state names any more */
+    VrSpan *old, *dead, *sure; uint32_t nold, ndead, nsure; int noted;      /* sure: ranges of the list in the file that are wiped to their end. noted: there is a .repl.dead */
+    /*                        old: the segments in use before this step, and what was dead then and not wiped yet. dead: those that no state names any more */
 } RpFollow;
 
 static int rp_lock(RpFollow *f, char *err, size_t errlen) {
@@ -545,7 +546,7 @@ static int rp_wal_name(const char *file, int has, char *err, size_t errlen) {   
 }
 /* The primary forgets a dead range once it has overwritten it, so a replica that skips some states would never hear of it and keep what was deleted.
  * It therefore finds out by itself: what was in use before a step and is not after it. Bytes never move within a file, so the offset is enough */
-static int rp_live(const char *file, VrSpan **out, uint32_t *n, char *err, size_t errlen) {
+static int rp_live(const char *file, int gone, VrSpan **out, uint32_t *n, char *err, size_t errlen) {      /* gone: also the dead ranges that still have their bytes */
     const VSnap *was = vt_snap;
     vt_snap = NULL;
     VReg *r = vr_load(file, 0, err, errlen);
@@ -558,6 +559,10 @@ static int rp_live(const char *file, VrSpan **out, uint32_t *n, char *err, size_
         *out = (VrSpan *)conv_xrealloc(*out, ((size_t)*n + t->nseg + 1) * sizeof **out);
         for (uint32_t z = 0; z < t->nseg; z++) if (!t->seg[z].reserved) (*out)[(*n)++] = (VrSpan){t->seg[z].off, t->seg[z].len};
     }
+    if (gone && !rc) {
+        *out = (VrSpan *)conv_xrealloc(*out, ((size_t)*n + r->ngone + 1) * sizeof **out);
+        for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) (*out)[(*n)++] = r->gone[k];
+    }
     vr_free(r);
     return rc;
 }
@@ -565,7 +570,7 @@ static int rp_by_off(const void *a, const void *b) { uint64_t x = ((const VrSpan
 static int rp_dead(RpFollow *f, char *err, size_t errlen) {          /* after a step */
     VrSpan *now = NULL;
     uint32_t n = 0;
-    int rc = rp_live(f->file, &now, &n, err, errlen);
+    int rc = rp_live(f->file, 0, &now, &n, err, errlen);
     if (!rc) {
         if (n) qsort(now, n, sizeof *now, rp_by_off);
         f->dead = (VrSpan *)conv_xrealloc(f->dead, ((size_t)f->ndead + f->nold + 1) * sizeof *f->dead);
@@ -573,6 +578,43 @@ static int rp_dead(RpFollow *f, char *err, size_t errlen) {          /* after a 
     }
     free(now); free(f->old); f->old = NULL; f->nold = 0;
     return rc;
+}
+/* path.repl.dead: ranges that may be dead and are not wiped yet, for the next one who follows with this file: the primary may have dropped them from its list by then.
+ * Two trailers (the state now, and the one that is about to be written: the same when there is none), the ranges, a checksum. Good only for a file with one of the two */
+static void rp_note(RpFollow *f, const uint8_t *next) {
+    uint64_t k = (uint64_t)f->ndead + (next ? f->nold : 0), n = 144 + 16 * k + 4;
+    char *p = vu_join(f->file, ".repl.dead"), e[200];
+    if (!k) { if (f->noted) v9_unlink(p); f->noted = 0; free(p); return; }
+    uint8_t *b = (uint8_t *)conv_xrealloc(NULL, (size_t)n), *q = b + 144;
+    memcpy(b, f->s.trailer, 72); memcpy(b + 72, next ? next : f->s.trailer, 72);
+    for (uint64_t z = 0; z < k; z++, q += 16) { const VrSpan *g = z < f->ndead ? &f->dead[z] : &f->old[z - f->ndead]; memcpy(q, &g->off, 8); memcpy(q + 8, &g->len, 8); }
+    uint32_t c = box_crc(b, n - 4); memcpy(q, &c, 4);
+    vu_put_file(p, b, n, VU_REPLACE, 1, e, sizeof e);
+    f->noted = 1;
+    free(b); free(p);
+}
+static void rp_noted(RpFollow *f) {                                  /* reads it; f->s is the state of the file */
+    char *p = vu_join(f->file, ".repl.dead"), e[200];
+    uint8_t *b = NULL; uint64_t n = 0;
+    if (rp_there(p)) {
+        f->noted = 1;
+        if (!vu_get_file(p, 1u << 30, &b, &n, e, sizeof e) && n >= 148 && (n - 148) % 16 == 0 && box_crc(b, n - 4) == box_g32(b + n - 4) && (!memcmp(b, f->s.trailer, 72) || !memcmp(b + 72, f->s.trailer, 72))) {
+            f->nold = 0;
+            f->old = (VrSpan *)conv_xrealloc(f->old, (size_t)((n - 148) / 16 + 1) * sizeof *f->old);
+            for (const uint8_t *q = b + 144; q < b + n - 4; q += 16) { VrSpan g = {box_g64(q), box_g64(q + 8)}; if (g.len && g.len <= f->s.end && g.off <= f->s.end - g.len) f->old[f->nold++] = g; }
+            if (rp_dead(f, e, sizeof e)) f->ndead = 0;
+        }
+        free(b);
+    }
+    f->left = 1;                                                     /* what the file itself lists is looked at too */
+    free(p);
+}
+/* the bytes from which on a range that begins with zeros is not wiped: the primary joins neighbours, and here the first of them may be wiped already */
+static uint64_t rp_wiped_to(int fd, const VrSpan *g) {
+    static const uint8_t zero[1 << 12];
+    uint8_t b[1 << 12];
+    for (uint64_t at = 0; at < g->len;) { uint64_t k = g->len - at < sizeof b ? g->len - at : sizeof b; if (fec_read_all(fd, b, k, g->off + at) || memcmp(b, zero, (size_t)k)) return at; at += k; }
+    return g->len;
 }
 /* what is dead on the primary is overwritten here too, as soon as nobody reads it; with the writers' lock */
 static void rp_erase(RpFollow *f, int old_wal) {
@@ -588,10 +630,27 @@ static void rp_erase(RpFollow *f, int old_wal) {
     if (!x.r) return;
     /* one by one and not with vr_gone: that joins neighbours, and of a joined range only the first bytes tell whether it is done */
     x.r->gone = (VrSpan *)conv_xrealloc(x.r->gone, ((size_t)x.r->ngone + f->ndead + 1) * sizeof *x.r->gone);
+    uint32_t listed = x.r->ngone;
     for (uint32_t k = 0; k < f->ndead; k++) x.r->gone[x.r->ngone++] = f->dead[k];
+    for (uint32_t k = 0; k < listed; k++) {
+        VrSpan g = x.r->gone[k];
+        int sure = !vt_wiped(x.r->fd, &g);                           /* then all of it is overwritten below */
+        for (uint32_t z = 0; z < f->nsure && !sure; z++) sure = f->sure[z].off == g.off && f->sure[z].len == g.len;
+        uint64_t to = sure ? g.len : rp_wiped_to(x.r->fd, &g);
+        if (to == g.len) continue;
+        x.r->gone = (VrSpan *)conv_xrealloc(x.r->gone, ((size_t)x.r->ngone + 1) * sizeof *x.r->gone);
+        uint8_t b;                                                   /* from the first byte that is not zero, so that vt_erase takes it */
+        while (to < g.len && !fec_read_all(x.r->fd, &b, 1, g.off + to) && !b) to++;
+        if (to < g.len) x.r->gone[x.r->ngone++] = (VrSpan){g.off + to, g.len - to};
+    }
     vt_erase(&x, old_wal);
     f->left = x.left;
-    if (!f->left) f->ndead = 0;
+    if (!f->left) {
+        f->ndead = 0;
+        f->sure = (VrSpan *)conv_xrealloc(f->sure, ((size_t)listed + 1) * sizeof *f->sure);
+        memcpy(f->sure, x.r->gone, (size_t)listed * sizeof *f->sure); f->nsure = listed;
+    }
+    rp_note(f, NULL);
     vr_free(x.r);
 }
 /* the file is where the primary said: its term and history hold for this file as well */
@@ -634,7 +693,7 @@ static int rp_take_file(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
     int rc = VU_OK;
     if (m->flags & RP_FIRST) {
         if (f->s.fd < 0 || m->off != f->s.end || m->pos.generation <= f->s.gen) return vu_fail(err, errlen, VU_E_CORRUPT, "bytes that do not follow on this file");
-        if ((rc = rp_lock(f, err, errlen)) || (rc = rp_live(f->file, &f->old, &f->nold, err, errlen))) return rc;
+        if ((rc = rp_lock(f, err, errlen)) || (rc = rp_live(f->file, 1, &f->old, &f->nold, err, errlen))) return rc;
         V9Stat st;
         if (v9_fstat(f->s.fd, &st) || ((uint64_t)st.st_size > f->s.end && v9_ftruncate(f->s.fd, f->s.end)) || vr_note_put(f->file, f->s.end, f->s.gen)) return VU_SYS(f->file);
         f->base = f->at = f->s.end;
@@ -656,6 +715,7 @@ static int rp_take_file(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
         free(w);
         if (rc) return rc;
     }
+    rp_note(f, t);
     if (f->l.fd >= 0) while (VCOL_FLOCK(f->l.fd, 0, "file")) if (errno != EINTR) return VU_SYS(f->file);      /* nobody opens the file while the trailer is half there */
     int bad = wall(f->s.fd, t, 72, end - 72) || v9_fsync(f->s.fd) ? errno : 0;
     if (f->l.fd >= 0) VCOL_FUNLOCK(f->l.fd);
@@ -731,9 +791,10 @@ static int rp_take_copy(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
     if (wh) { char *w = vu_join(f->file, ".wal.new"); rc = rp_new_file(w, wh, VWL_HEAD, err, errlen); free(w); if (rc) return rc; }
     rp_seen_free(&f->s);                                             /* Windows replaces no file that is open here */
     if (f->l.fd >= 0 && f->locked && !f->aside) while (VCOL_FLOCK(f->l.fd, 0, "file")) if (errno != EINTR) return VU_SYS(f->file);
+    f->ndead = f->nsure = 0; rp_note(f, NULL);                         /* they are in the file that goes now */
     if (rename_held(f->g.tmp, f->file)) return VU_SYS(f->file);
     { char *d = vu_dir_of(f->file); v9_fsync_dir(d); free(d); }
-    f->aside = f->left = 0; f->ndead = 0;                            /* they were in the file that is gone */
+    f->aside = 0; f->left = 1;                                       /* the copy has the dead ranges that the primary could not wipe yet */
     rc = rp_wal_name(f->file, wh != NULL, err, errlen);
     rp_copy_drop(f);
     if (!rc) rc = rp_arrived(f, m, err, errlen);
@@ -765,6 +826,7 @@ static int rp_follow(RpFollow *f, RpLink *l, char *err, size_t errlen) {
         f->aside = 1;
     }
     if (f->s.fd >= 0 && (v9_fsync(f->s.fd) || (f->s.walfd >= 0 && v9_fsync(f->s.walfd)))) return VU_SYS(f->file);      /* what is reported here counts as safe over there */
+    if (f->s.fd >= 0) rp_noted(f);
     VrepPos mine = rp_pos(&f->s, f->st.term);
     WJBuf o = {0};
     rp_state_json(&f->st, &o);
@@ -922,7 +984,7 @@ int vrep_follow(const char *path, const char *node, const VrepIo *io, const vola
         rc = rp_follow(&f, &l, err, errlen);
         rp_give_up(&f);
         rp_seen_free(&f.s);
-        free(f.old); free(f.dead);
+        free(f.old); free(f.dead); free(f.sure);
         if (rc < 0) rp_no(&l, rc, err);
     }
     rp_disown(own);
@@ -948,6 +1010,16 @@ int vrep_promote(const char *path, int force, char *err, size_t errlen) {
         st.hist[st.nhist++] = at;
         st.role = RP_PRIMARY; st.confirm = 0;
         rc = rp_state_put(path, &st, err, errlen);
+    }
+    if (!rc) {                                                       /* deleted values that a reader kept: from now on nobody else knows of them */
+        RpFollow f;
+        char e[200];
+        memset(&f, 0, sizeof f);
+        f.file = path; f.s = s; f.fd = f.l.fd = f.l.mutex = -1;
+        rp_noted(&f);
+        for (int k = 0; k < 20 && f.left; k++) { if (k) v9_sleep_ms(50); if (!rp_lock(&f, e, sizeof e)) { rp_erase(&f, -1); rp_unlock(&f); } }
+        f.ndead = 0; rp_note(&f, NULL);
+        free(f.old); free(f.dead); free(f.sure);
     }
     rp_seen_free(&s);
     rp_disown(own);

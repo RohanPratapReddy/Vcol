@@ -90,7 +90,7 @@ int vu_classify(int e, const char *msg) {
     size_t n = strlen(msg);
     for (size_t k = 0; k < sizeof sys / sizeof *sys; k++) { const char *t = strerror(sys[k]); size_t m = strlen(t); if (m <= n && !strcmp(msg + n - m, t)) return vu_classify(sys[k], NULL); }
     static const struct { const char *t; int code; } say[] = {
-        {"another writer", VU_E_BUSY}, {"a reader has kept", VU_E_BUSY}, {"changed while", VU_E_CONFLICT},
+        {"another writer", VU_E_BUSY}, {"a reader has kept", VU_E_BUSY}, {"this file is a replica", VU_E_PERM}, {"only the program that replicates", VU_E_PERM}, {"another primary has taken over", VU_E_FENCED}, {"no word from the replicas", VU_E_BUSY}, {"changed while", VU_E_CONFLICT},
         {"limit", VU_E_LIMIT}, {"too many", VU_E_LIMIT},
         {"no such column", VU_E_SCHEMA}, {"no column", VU_E_SCHEMA}, {"column count", VU_E_SCHEMA}, {"same names and types", VU_E_SCHEMA}, {"name or type", VU_E_SCHEMA}, {"mismatch: expected", VU_E_SCHEMA},
         {"not found", VU_E_NOTFOUND}, {"no version", VU_E_NOTFOUND},

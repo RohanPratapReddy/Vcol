@@ -6,6 +6,7 @@
 #ifndef VCOL_UTILS_INSIDE
 typedef int vdb_part_of_vcol_c;
 #else
+#include "../utils/replication/replication.h"
 #include "db.h"
 #include <ctype.h>
 #define ENTRY 48                                                     /* bytes of a segment entry, and of the footer of an image, as in vcol.c */
@@ -973,6 +974,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
     vt_pend_free(x);
     if (rc || (!x->touched && !(close_wal && r->salt))) return rc;
+    if ((rc = vrep_may_write(x->file, err, errlen))) return rc;       /* a replica changes only by what the primary sends */
     int news = x->touched;
     if (!x->to_file && x->wal_pos != r->wal_end) {                   /* all of it is in the WAL: the record that makes it count, and one flush */
         if (vf_failed(r->salt)) return vu_fail(err, errlen, VU_E_IO, "%s.wal could not be flushed before: close the database and look at the disk", x->file);
@@ -2731,7 +2733,9 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     vd_end(d);
     int rc = VU_OK;
     VReg *r = d->o.read_only || d->pid != v9_getpid() ? NULL : vr_load(d->file, 0, err, errlen);
-    if (r && r->salt) {                                              /* one file again, when nobody is reading */
+    int wait = 0;                                                    /* dead bytes that could not be wiped while somebody read */
+    for (uint32_t k = 0; r && k < r->ngone && !wait; k++) wait = !vt_wiped(r->fd, &r->gone[k]);
+    if (r && (r->salt || wait) && !vrep_may_write(d->file, NULL, 0)) {                                    /* one file again, when nobody is reading */
         W5Lock l;
         char e[200], *p = vu_join(d->file, ".readers");
         int fd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644), alone = fd >= 0 && !VCOL_FLOCK(fd, 1, "readers");
@@ -2741,6 +2745,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
         d->o.wait_ms = 1;
         if (alone && !vd_enter(d, 0, &l, e, sizeof e)) {
             rc = vt_publish_now(vt_tx, 1, err, errlen);
+            if (!rc && wait) vt_erase(vt_tx, -1);
             rc = vd_leave(d, &l, rc, err, errlen);
         }
         d->o.wait_ms = was;
