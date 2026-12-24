@@ -6,7 +6,7 @@
 #   make -f vcol/Makefile asan            the test suite and cross-check with AddressSanitizer and UBSan
 #   make -f vcol/Makefile races           threads against each other under ThreadSanitizer
 #   make -f vcol/Makefile watch           the test suite with the library's own checks of locks, memory and handles
-#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,safe,rows,db,cmd,dump} (clang; see src/tests/fuzz/fuzz.c)
+#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,trees,safe,rows,db,cmd,dump} (clang; see src/tests/fuzz/fuzz.c)
 #   make -f vcol/Makefile replay          the same without libFuzzer
 #   make -f vcol/Makefile install PREFIX=/usr/local
 TOP         := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -57,7 +57,7 @@ all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core codec parse write read table safe utils utils/sys utils/os utils/replication logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core codec parse write read table safe utils utils/sys utils/os utils/replication utils/graphs logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
@@ -119,19 +119,24 @@ rust-check: $(B)/safe $(B)/safe_rust
 	cd $(REPO) && $(B)/safe $(B)/safe_files && $(B)/safe_rust $(B)/safe_files_rust
 	VCOL_SAFE_FILES=$(B)/safe_files cargo test --release --locked --all-features --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
+# trees: both readers on files made by hand (SPEC 19.16)
+$(B)/trees: $(TOP)/src/tests/trees.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/trees.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
+	cd $(B) && TMPDIR=$(B) $(B)/trees
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)
 	$(MAKE) -f $(TOP)/Makefile --no-print-directory rust-check
 
-SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+SAN = -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 asan: $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	mkdir -p $(B)/asan
@@ -177,6 +182,7 @@ fuzz:
 	clang $(FUZZ) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_patch $(LIBS)
 	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cross $(LIBS)
 	clang $(FUZZ) -DFUZZ_ROWS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_rows $(LIBS)
+	clang $(FUZZ) -DFUZZ_TREES $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_trees $(LIBS)
 	clang $(FUZZ) -DFUZZ_DB $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_db $(LIBS)
 	clang $(FUZZ) -DFUZZ_CMD $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cmd $(LIBS)
 	clang $(FUZZ) -DFUZZ_DUMP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_dump $(LIBS)

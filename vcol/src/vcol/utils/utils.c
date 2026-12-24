@@ -325,10 +325,12 @@ static void vu_val(const W5In *c, W5Val *v) {
         for (uint32_t j = 0; c->arr.shape && j < v->ndim && j < 8; j++) v->shape[j] = c->arr.shape[j];
         break;
     case W5I_CLIPS: break;                                           /* kind 0: w5v_json refuses it */
+    case W5I_TREE: if (!c->bytes) break;                             /* trees of a caller, not from a file */
+    /* fall through */
     default:
         v->kind = W5V_BYTES; v->bytes = (uint8_t *)(uintptr_t)c->bytes; v->ends = (uint64_t *)(uintptr_t)c->ends;
-        v->dtype = c->kind == W5I_TABLE ? W5T_TABLE : W5T_TEXT;
-        v->json = c->kind == W5I_TABLE || (c->kind == W5I_DOCS && !c->yaml);
+        v->dtype = c->kind == W5I_TABLE ? W5T_TABLE : c->kind == W5I_TREE ? W5T_TREE : W5T_TEXT;
+        v->json = c->kind == W5I_TABLE || c->kind == W5I_TREE || (c->kind == W5I_DOCS && !c->yaml);
         if (c->kind == W5I_FILES) v->formats = (uint8_t *)(uintptr_t)c->ends;      /* only says that these are files */
     }
 }
@@ -866,7 +868,13 @@ static int vu_batch_of(W5Many *s, const uint32_t *cols, uint32_t nc, W5Val *v, c
     int bad = 0;
     for (uint32_t k = 0; k < nc; k++) {
         uint32_t lc; W5R *r = w5set_home(s, cols[k], &lc);
-        if (!bad) bad = val_in(r, lc, &v[k], &b->in[k], &b->keep, err, errlen) || yaml_in(s, cols[k], ids, rows, &b->in[k], &b->keep, err, errlen);
+        if (!bad && v[k].dtype == W5T_TREE && v[k].kind == W5V_BYTES) {      /* to look at, as JSON; the writer does not take it (no W5TreeIn) */
+            uint32_t nl; const uint8_t *nm = w5r_name(r, lc, &nl);
+            W5In *x = &b->in[k];
+            x->name = (const uint8_t *)kdup(&b->keep, nm, nl); x->name_len = nl; x->kind = W5I_TREE; x->rows = v[k].rows;
+            x->ends = (const uint64_t *)kdup(&b->keep, v[k].ends, rows * 8); x->bytes = (const uint8_t *)kdup(&b->keep, v[k].bytes, rows ? v[k].ends[rows - 1] : 0);
+            if (v[k].valid) x->valid = (const uint8_t *)kdup(&b->keep, v[k].valid, rows);
+        } else if (!bad) bad = val_in(r, lc, &v[k], &b->in[k], &b->keep, err, errlen) || yaml_in(s, cols[k], ids, rows, &b->in[k], &b->keep, err, errlen);
         w5v_free(&v[k]);
     }
     if (bad) { vu_batch_free(b); return vu_classify(0, err); }

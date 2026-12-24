@@ -69,6 +69,7 @@
 /* ---- reading a file */
 #include "read/read.c"
 #include "read/query.c"
+#include "utils/graphs/tree.c"                       /* trees: writer and reader */
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
 #include "utils/os/os.c"

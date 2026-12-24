@@ -1768,13 +1768,15 @@ uint32_t w5_steps(const uint8_t *p, uint32_t n, uint32_t *at, uint32_t *len);
 /* The columns a user gives -> the stored columns and row spaces of a version 5 file (SPEC.md 19.3 to 19.5, 19.11).
  * The input refers to the caller's memory; nothing is copied until the stored columns are made. */
 
-enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE };
-enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT };
+enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE };
+enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT,
+       W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_DEPTH = 31 };      /* from LINK on: trees */
 #define W5T_TEXT 0x90
 #define W5T_JSON 0xEA
 #define W5T_YAML 0xEB
 #define W5T_AV 0xE7
 #define W5T_TABLE 0xEC
+#define W5T_TREE 0xED
 #define W5T_DECIMAL 0xC0004000u
 
 typedef struct {
@@ -1802,6 +1804,7 @@ typedef struct {
     const uint8_t *types; uint64_t types_len;   /* documents: typed paths; tables: column types (JSON) */
     W5Arr arr, audio;                           /* arrays, files (arr.code), clips (video, audio) */
     double fps, sample_rate; int has_fps, has_rate;
+    const struct W5TreeIn *tree;                /* trees: utils/graphs/graph.h */
 } W5In;
 
 typedef struct W5B W5B;

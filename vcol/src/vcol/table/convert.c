@@ -608,6 +608,7 @@ static inline uint32_t w5e_in_dtype(const W5In *c) {
     case W5I_CHAR:     return 0x72;
     case W5I_DOCS:     return 0xEA;
     case W5I_TABLE:    return 0xEC;
+    case W5I_TREE:     return W5T_TREE;
     case W5I_FILES:    return (uint32_t)c->arr.code; /* image, video or sound files: 0xE1 .. 0xE3, as the writer stores them */
     default:           return 0;
     }

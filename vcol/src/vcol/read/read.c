@@ -2,12 +2,13 @@
 
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
-enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, NROLES };
+enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, DEPTH = 31, NROLES };
 #define T_TEXT 0x90
 #define T_JSON 0xEA
 #define T_YAML 0xEB
 #define T_AV 0xE7
 #define T_TABLE 0xEC
+#define T_TREE 0xED
 #define T_DEC 0xC0004000u
 
 typedef struct { uint8_t *lb; uint64_t *le; uint8_t *ok; uint32_t n; int done; } Levels;
@@ -93,6 +94,8 @@ static inline uint64_t get_u(const uint8_t *p, int w) { uint64_t v = 0; memcpy(&
 
 /* ---------------------------------------------------------------- opening */
 
+static int tree_rules(W5R *r, uint32_t i, char *err, size_t errlen);         /* utils/graphs/tree.c */
+static int tree_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     const V5Col *c = &r->c[i];
     uint32_t d = c->dtype, by[NROLES] = {0};
@@ -130,6 +133,8 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
         if (k->role == UNITS) NEED(space_of >= 0 ? k->space == (uint64_t)space_of : (k->space < r->nsp && r->sp[k->space][0] == c->space), "units are in the wrong row space");
     }
     NEED(by[INDEX] == by[UNIQUE], "an index needs unique values");
+    if (d == T_TREE) return tree_rules(r, i, err, errlen);
+    for (int q = LINK; q < NROLES; q++) NEED(!by[q], "a part of a tree outside of a tree");
     int stored = c->width && (c->parts || !c->rows);
     int simple = (d < 0xE0 && d != T_TEXT) || d >= T_DEC || d == 0xE8 || d == 0xE9;
     if (simple && c->role != KEYS && !(d == 0x43 && by[INDEX] && by[UNIQUE])) {
@@ -254,7 +259,7 @@ const char *w5r_type_name(uint32_t d) {
     case 0x61: return "f2"; case 0x62: return "f4"; case 0x63: return "f8";
     case 0x70: case 0x71: case 0x72: return "char";
     case 0x90: return "text"; case 0xE1: return "image"; case 0xE2: return "video"; case 0xE3: return "audio"; case 0xE4: return "vector"; case 0xE5: return "matrix";
-    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table";
+    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree";
     }
     return "unknown";
 }
@@ -726,6 +731,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
     }
     o->valid = valid_of(r, i, start, count, err, errlen, &bad);
     if (bad) return -1;
+    if (d == T_TREE) return tree_json(r, i, start, count, o, err, errlen);
     if (d == T_TABLE) return w5_tables(r, i, start, count, o, err, errlen);
     if (d == T_AV) {
         int a = -1, b = -1;
@@ -906,5 +912,6 @@ const uint8_t *w5r_xtn(const W5R *r, uint64_t *len) { *len = r->xlen; return r->
 #undef T_YAML
 #undef T_AV
 #undef T_TABLE
+#undef T_TREE
 #undef T_DEC
 #undef NEED

@@ -12,7 +12,8 @@
  *   -DFUZZ_CMD    commands on a small database. First byte: '0' PostgreSQL, '1' MySQL, '2' SQLite, '3' MongoDB (JSON), '4' Redis (a line per command, words
  *                 between blanks), '5' BSON, '6' a CHECK rule. Inputs that name other files (COPY, IMPORT, EXPORT, VACUUM INTO) are left out
  *   -DFUZZ_DUMP   a dump of another database, first byte: its kind 0 .. 5, is taken in
- * All but the first three write small files into $TMPDIR (required: a folder in memory).
+ *   -DFUZZ_TREES  trees (SPEC 19.16): what the library accepts the checker must accept, and what the library refuses for its trees the checker must refuse
+ * All but the first three and the last write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,8 @@
 #include "../safe.c"
 #else
 #include "../../vcol/vcol.h"
+#include "../../vcol/utils/graphs/graph.h"
+#include "../../vcol/utils/checks/check.h"
 #endif
 
 #if defined(FUZZ_PATCH)
@@ -43,6 +46,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
         free(out);
     }
     vps_close(s);
+    return 0;
+}
+
+#elif defined(FUZZ_TREES)
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    char a[300] = "", b[300] = "";
+    v9_set_default_limit(64u << 20);
+    W5R *r = w5r_open_buf(d, n, 2, a, sizeof a);
+    int x = r && !w5r_verify(r, a, sizeof a), y;
+    if (!x && !strstr(a, "tree")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
+    V5cFile *f = v5c_open_buf(d, n, 2 | V5C_KNOWS, b, sizeof b);
+    y = f && !v5c_verify(f, b, sizeof b) && v5c_trees(f, b, sizeof b) >= 0;
+    if (f) v5c_close(f);
+    if (x != y && !strstr(a, "larger than the limit")) { fprintf(stderr, "library: %s, checker: %s\n", x ? "accepts" : a, y ? "accepts" : b); abort(); }
+    for (uint32_t k = 0; x && k < w5r_ncols(r); k++) {
+        W5Tree t; W5Val v;
+        if (w5r_dtype(r, k) != W5T_TREE) continue;
+        if (!w5r_values(r, k, 0, w5r_rows(r), &v, a, sizeof a)) w5v_free(&v);
+        if (w5t_read(r, k, 0, w5r_rows(r), 1, &t, a, sizeof a)) continue;
+        for (uint64_t q = 0; q < t.rows && q < 20; q++) for (uint64_t i = 0; i < t.ends[q] - (q ? t.ends[q - 1] : 0) && i < 20; i++) { uint64_t c[4]; w5t_children(&t, q, i, c, 4); w5t_subtree(&t, q, i); }
+        w5t_free(&t);
+    }
+    if (r) w5r_close(r);
     return 0;
 }
 
@@ -181,7 +207,7 @@ static void clean(void) {
     for (int k = 0; k < 6; k++) { snprintf(p, sizeof p, "%s%s", path, more[k]); remove(p); }
 }
 #endif
-#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS)
+#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS) || defined(FUZZ_TREES)
 #elif defined(FUZZ_DB)
 static void look(char kind) {
     char e[300]; Vdb *d = NULL; VdbOpt o = {.wait_ms = 1, .read_only = kind & 1};

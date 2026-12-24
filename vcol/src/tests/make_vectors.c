@@ -2,6 +2,7 @@
  *   .dmp/build/make_vectors [OUT_DIR]    (default: .dmp/conformance) */
 #define _GNU_SOURCE
 #include "../vcol/vcol.h"
+#include "../vcol/utils/graphs/graph.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -357,6 +358,37 @@ static void gen_jpeg(const char *dir) {
     must(w5_write(p, &c, 1, &w, e, sizeof e), "jpeg.vcol", e);
 }
 
+/* trees in both orders, with every part a tree can have (SPEC 19.16) */
+static void gen_trees(const char *dir) {
+    /* rows: 0(1(2, 3), 4(5)); null; no nodes; one node; a chain of 4 */
+    static const uint64_t ends[5] = {6, 6, 6, 7, 11}, slot[11] = {0, 1, 0, 7, 4, 2, 0, 0, 9, 3, 1};
+    static const uint8_t valid[5] = {1, 0, 1, 1, 1}, nval[11] = {1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1};
+    static const int64_t parent[11] = {-1, 0, 1, 1, 0, 4, -1, -1, 0, 1, 2}, mixed[11] = {1, -1, 1, 0, 0, 2, -1, 1, 2, 3, -1}, id[11] = {100, 101, 102, 103, 104, 105, 100, 7, 8, 9, 10};
+    static const double size[11] = {0, 1.5, 2, 3.25, 4, 5, 6, 7, 8, 9, 10};
+    static const uint32_t kind[11] = {0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1};
+    static const uint8_t lab[] = "dirfile"; static const uint64_t lends[2] = {3, 7};
+    static const char *const name[11] = {"root", "src", "", "b.c", "doc", "x.md", "alone", "a", "", "c", "d"};
+    uint8_t *nb; uint64_t *ne;
+    build_text(name, 11, nval, &nb, &ne);
+    W5In f[2] = {mk_num("size", 'f', 8, size, 11, NULL), mk_text("name", nb, ne, 11, nval)}, key = mk_num("key", 'i', 8, id, 11, NULL), k = {0};
+    k.name = (const uint8_t *)"kind"; k.name_len = 4; k.kind = W5I_LABELS; k.rows = 11; k.codes = kind; k.lbytes = lab; k.lends = lends; k.nlevels = 2;
+    W5TreeIn t[3] = {{0}, {0}, {0}};
+    t[0].given = t[1].given = t[2].given = W5TREE_PARENT;
+    t[0].parent = parent; t[0].kind = &k; t[0].key = &key; t[0].fields = f; t[0].nfields = 2;
+    t[1] = t[0]; t[1].bfs = 1; t[1].reach = 1; t[1].slot = slot;
+    t[2] = t[0]; t[2].parent = mixed; t[2].structure = W5TREE_LINK; t[2].reach = 1; t[2].many = 1; t[2].key = NULL;
+    W5In in[3];
+    memset(in, 0, sizeof in);
+    static const char *const names[3] = {"depth", "breadth", "mixed"};
+    for (int j = 0; j < 3; j++) { in[j].name = (const uint8_t *)names[j]; in[j].name_len = (uint32_t)strlen(names[j]); in[j].kind = W5I_TREE; in[j].rows = 5; in[j].valid = valid; in[j].ends = ends; in[j].tree = &t[j]; }
+    W5Write w = {0};
+    w.level = 3; w.read_speed = 100.0; w.partition_rows = 1u << 20; w.threads = 1;
+    char p[512], err[512] = "";
+    path_of(p, sizeof p, dir, "trees.vcol");
+    must(w5_write(p, in, 3, &w, err, sizeof err), "trees.vcol", err);
+    free(nb); free(ne);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".dmp/conformance";
     gen_numeric(dir);
@@ -371,6 +403,7 @@ int main(int argc, char **argv) {
     gen_versions(dir);
     gen_history(dir);
     gen_jpeg(dir);
-    printf("generated 10 v5 conformance vectors in %s\n", dir);
+    gen_trees(dir);
+    printf("generated 13 v5 conformance vectors in %s\n", dir);
     return 0;
 }
