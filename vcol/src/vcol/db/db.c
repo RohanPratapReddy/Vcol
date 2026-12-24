@@ -23,7 +23,8 @@ typedef int vdb_part_of_vcol_c;
 #define VWL_REC 32u
 #define VWL_SEG 32u                                                  /* before the image of a segment record */
 #define VWL_TAB 40u                                                  /* per changed table in a commit record */
-#define VWL_MAX_BYTES (16ull << 20)
+#define VWL_MAX_BYTES (4ull << 20)                                   /* every commit reads the WAL first: with 16 MiB one of 2000 rows took nearly twice as long */
+#define VWL_ONE_READ (16ull << 20)
 #define VWL_MAX_TXN 1000u
 #define VWL_SMALL (1ull << 20)                                       /* larger changes go straight to the file */
 
@@ -1108,7 +1109,7 @@ static W5R *vt_seg_open(const char *path, const W5Seg *g, int profile, char *err
     else {                                                           /* in the WAL: small, and the file may be replaced at any time, so the image is taken into memory */
         int mine = vt_snap && vt_snap->wal && !strcmp(vt_snap->file, f), fd = mine ? vt_snap->wal - 1 : -1;
         char *w = vu_join(f, g->reserved == 2 ? ".wal.new" : ".wal");
-        uint8_t *b = g->len <= VWL_MAX_BYTES + VWL_SMALL ? (uint8_t *)edit_xmalloc((size_t)g->len + 1) : NULL;
+        uint8_t *b = g->len <= VWL_ONE_READ + VWL_SMALL ? (uint8_t *)edit_xmalloc((size_t)g->len + 1) : NULL;
         if (!mine && b) fd = v9_open(w, (O_RDONLY | O_CLOEXEC) | O_BINARY);
         if (!b) edit_fail(err, errlen, "%s: a segment of %llu bytes cannot be in there", w, VU_U(g->len));
         else if (fd < 0 || fec_read_all(fd, b, g->len, g->off)) edit_fail(err, errlen, "%s: %s", w, fd < 0 ? strerror(errno) : "a segment cannot be read");
