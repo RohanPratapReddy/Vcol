@@ -7,6 +7,7 @@ use crate::integrity::{self, check_sha256, crc32, sha256, Hashes, Sha256Fn};
 use crate::limits::Limits;
 use crate::profile::{self, Type, Visible};
 use crate::sign::{self, PublicKey, Signed};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -196,7 +197,7 @@ fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, most: usize, f: F) -> Resul
 
 // ---- one block
 
-/// The tables before the chunks: the level tables' own form, the chunk table (it must say what follows from the rows), zeros between them.
+/// `b`: the block up to its first chunk, or more of it. The tables before the chunks: the level tables' own form, the chunk table (it must say what follows from the rows), zeros between them.
 fn check_tables(l: &Layout, p: &Part, b: &[u8]) -> Result<()> {
     let odd = |d: &str| bad("chunk table", d);
     let node = 8 + 256 * p.ow;
@@ -207,8 +208,6 @@ fn check_tables(l: &Layout, p: &Part, b: &[u8]) -> Result<()> {
         need!(base.checked_add(num(b, n + 8 + j * p.ow, p.ow)?) == Some(p.chunk_at(q) + p.chunk_len(q) - p.blobs), extent("2.1: a chunk does not hold its rows"));
     }
     zero(slice(b, p.table_end, p.blobs - p.table_end)?, "S16: a block")?;
-    let end = p.chunk_at(p.chunks);
-    zero(slice(b, end, p.len - end)?, "S16: a block")?;
     if !p.level_table {
         return Ok(());
     }
@@ -283,26 +282,28 @@ fn check_chunk(p: &Part, q: u64, c: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-/// The chunks `from .. to` of a partition: lengths, checksums, and values that lie inside of the bounds of the level table.
-fn check_chunks(l: &Layout, p: &Part, b: &[u8], from: u64, to: u64) -> Result<()> {
+/// Chunk `q`: lengths, checksums, and values that lie inside of the bounds of the level table. `b`: the block up to its first chunk, or more of it.
+fn check_one(l: &Layout, p: &Part, b: &[u8], q: u64, c: &[u8]) -> Result<()> {
+    check_chunk(p, q, c)?;
+    if !p.level_table {
+        return Ok(());
+    }
     let leaves = p.blobs.min(8 + up(4 * p.cols.len() as u64, 8)? + (1..u32::from(p.levels) - 1).map(|k| 16 * p.cols.len() as u64 * header::nodes(p.chunks, k)).sum::<u64>());
-    for q in from..to {
-        let c = slice(b, p.chunk_at(q), p.chunk_len(q))?;
-        check_chunk(p, q, c)?;
-        if !p.level_table {
-            continue;
-        }
-        let rows = p.chunk_rows(q);
-        for (k, &col) in p.cols.iter().enumerate() {
-            let col = &l.cols[col as usize];
-            let at = leaves + 16 * (p.chunks * k as u64 + q);
-            let (lo, hi) = (Bound::read(col.elem, b, at)?, Bound::read(col.elem, b, at + 8)?);
-            let values = slice(c, p.chunk_head() + rows * p.before[k], rows * col.width)?;
-            let inside = values.chunks_exact(col.width as usize).map(|x| Bound::value(col.elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi)));
-            need!(inside, bad("level table", "a value is outside of it"));
-        }
+    let rows = p.chunk_rows(q);
+    for (k, &col) in p.cols.iter().enumerate() {
+        let col = &l.cols[col as usize];
+        let at = leaves + 16 * (p.chunks * k as u64 + q);
+        let (lo, hi) = (Bound::read(col.elem, b, at)?, Bound::read(col.elem, b, at + 8)?);
+        let values = slice(c, p.chunk_head() + rows * p.before[k], rows * col.width)?;
+        let inside = values.chunks_exact(col.width as usize).map(|x| Bound::value(col.elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi)));
+        need!(inside, bad("level table", "a value is outside of it"));
     }
     Ok(())
+}
+/// What follows the last chunk; `b` starts at byte `from` of the block.
+fn check_end(p: &Part, b: &[u8], from: u64) -> Result<()> {
+    let end = p.chunk_at(p.chunks);
+    zero(slice(b, end - from, p.len - end)?, "S16: a block")
 }
 
 // ---- whole files
@@ -351,7 +352,7 @@ impl<'a> SafeFile<&'a [u8]> {
         }
         let mut signed = None;
         if let Some(text) = options.signature.as_ref().filter(|_| !options.keys.is_empty()) {
-            signed = Some(sign::check_detached(text, all, &options.keys)?);
+            signed = Some(sign::check_detached(text, all, &options.keys, options.sha256.unwrap_or(sha256))?);
         }
         let (image, block) = all.split_at(sign::split(all)?.unwrap_or(all.len()));
         if !block.is_empty() {
@@ -425,9 +426,15 @@ impl<'a> SafeFile<&'a [u8]> {
                 need!(sha(block(i)?) == parts[i].sha, Error::DigestMismatch { region: "S5: a partition" });
                 Ok(())
             }
-            Job::Record(i) => hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, &parts[i], block(i)?)),
-            Job::Tables(i) => check_tables(&out.layout, &parts[i], block(i)?),
-            Job::Chunks(i, from, to) => check_chunks(&out.layout, &parts[i], block(i)?, from, to),
+            Job::Record(i) => hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, &parts[i], block(i)?, sha)),
+            Job::Tables(i) => {
+                check_tables(&out.layout, &parts[i], block(i)?)?;
+                check_end(&parts[i], block(i)?, 0)
+            }
+            Job::Chunks(i, from, to) => (from..to).try_for_each(|q| {
+                let (p, b) = (&parts[i], block(i)?);
+                check_one(&out.layout, p, b, q, slice(b, p.chunk_at(q), p.chunk_len(q))?)
+            }),
             Job::Values(k) => out.check_values(&out.columns[k]),
         })?;
         Ok(out)
@@ -456,6 +463,10 @@ impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
         Ok(SafeFile { bytes, size, layout, columns, limits, signed })
     }
 
+    /// Length of the image: the file without a signature block behind it.
+    pub fn size(&self) -> u64 {
+        self.size as u64
+    }
     fn image(&self) -> &[u8] {
         &self.bytes.as_ref()[..self.size]
     }
@@ -592,13 +603,46 @@ impl<B: AsRef<[u8]> + Sync> SafeFile<B> {
 
 // ---- files in parts
 
-/// A file with `vcol.hashes`: its description is checked when it is opened, its values group by group, each time they are read.
+/// What a stored column is for the one that it belongs to.
+#[derive(Debug, Clone, Copy)]
+enum Use {
+    Values(usize),
+    Valid,
+    /// Of this column, whose bytes are so many.
+    Ends(usize, u64),
+    Bytes(bool),
+}
+/// A piece of a block whose hash was right: 0 what comes before the chunks, `1 + g` a group of chunks.
+struct Piece {
+    used: u64,
+    bytes: Vec<u8>,
+}
+struct Source<R> {
+    from: R,
+    clock: u64,
+    /// By partition and piece, and the bytes of all.
+    held: HashMap<(usize, u64), Piece>,
+    bytes: u64,
+    /// The pieces by the time of their last use.
+    order: BTreeMap<u64, (usize, u64)>,
+}
+/// How many bytes of pieces are kept, with what each costs beside them; the newest is always kept.
+const PIECE_COST: u64 = 256;
+const HELD_BYTES: u64 = 64 << 20;
+
+/// A file with `vcol.hashes`: its description is checked when it is opened, its values group by group, when they are read from the file.
 pub struct PartsFile<R> {
-    from: Mutex<(R, Option<(usize, u64, Vec<u8>)>)>,
+    from: Mutex<Source<R>>,
+    size: u64,
+    /// Bytes `0 .. dstart`, and those from the programs to the end of the image.
+    front: Vec<u8>,
+    back: Vec<u8>,
     layout: Layout,
+    uses: Vec<Use>,
     columns: Vec<Visible>,
     hashes: Hashes,
     limits: Limits,
+    sha: Sha256Fn,
     signed: Option<Signed>,
 }
 
@@ -647,7 +691,23 @@ impl<R: Read + Seek> PartsFile<R> {
         let rec = integrity::record(&layout)?.ok_or_else(|| unsupported("it has no vcol.hashes: open it whole"))?;
         let hashes = Hashes::parse(rec, &layout.parts)?;
         check_sha256(&area, &hashes.programs, "vcol.hashes")?;
-        Ok(PartsFile { from: Mutex::new((r, None)), layout, columns, hashes, limits: l, signed })
+        let mut uses = vec![Use::Bytes(false); layout.cols.len()];
+        for (i, v) in columns.iter().enumerate() {
+            uses[v.id as usize] = Use::Values(i);
+            if let Some(c) = v.valid {
+                uses[c as usize] = Use::Valid;
+            }
+            if let (Some(e), Some(b)) = (v.ends, v.bytes) {
+                uses[e as usize] = Use::Ends(i, layout.cols[b as usize].rows);
+                uses[b as usize] = Use::Bytes(v.ty == Type::Text);
+            }
+        }
+        let mut back = area;
+        back.extend(master);
+        back.extend(footer);
+        need!(layout.area + back.len() as u64 == size, extent("the end of the image"));
+        let from = Mutex::new(Source { from: r, clock: 0, held: HashMap::new(), bytes: 0, order: BTreeMap::new() });
+        Ok(PartsFile { from, size, front: head, back, layout, uses, columns, hashes, limits: l, sha: options.sha256.unwrap_or(sha256), signed })
     }
     pub fn rows(&self) -> u64 {
         self.layout.rows
@@ -664,6 +724,127 @@ impl<R: Read + Seek> PartsFile<R> {
     pub fn read(&self, c: &Visible, start: u64, count: u64) -> Result<Rows> {
         read_rows(self, c, start, count, Some(&self.limits))
     }
+    /// Length of the image: the file without a signature block behind it.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    /// Bytes of the image as they are stored, for a reader of another kind. Each of them was checked: the description when the file was opened, a block
+    /// piece by piece: its hash, the lengths and checksums of its chunks, and the values as far as they can be judged without other pieces.
+    pub fn read_image(&self, mut off: u64, mut out: &mut [u8]) -> Result<()> {
+        need!(off.checked_add(out.len() as u64).is_some_and(|e| e <= self.size), extent("outside of the image"));
+        let parts = &self.layout.parts;
+        while !out.is_empty() {
+            let mut n = 0;
+            let mut put = |b: &[u8]| {
+                n = b.len().min(out.len());
+                out[..n].copy_from_slice(&b[..n]);
+                Ok(())
+            };
+            if let Some(b) = self.front.get(off as usize..).filter(|b| !b.is_empty()) {
+                put(b)?;
+            } else if off >= self.layout.area {
+                put(slice(&self.back, off - self.layout.area, self.size - off)?)?;
+            } else {
+                let i = parts.partition_point(|p| p.off + p.len <= off);
+                let p = parts.get(i).filter(|p| p.off <= off).ok_or_else(|| extent("between two blocks"))?;
+                let at = off - p.off;
+                let k = if at < p.blobs { 0 } else { 1 + (((at - p.blobs) / p.chunk_len(0).max(1)).min(p.chunks.saturating_sub(1)) >> self.hashes.shift(i)) };
+                self.piece(i, k, &mut |b, a| put(slice(b, at - a, b.len() as u64 - (at - a))?))?;
+            }
+            need!(n > 0, extent("bytes that belong to nothing"));
+            off += n as u64;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+    /// Hands over a checked piece and where it starts in its block.
+    fn piece(&self, part: usize, k: u64, take: &mut dyn FnMut(&[u8], u64) -> Result<()>) -> Result<()> {
+        let mut m = self.from.lock().unwrap_or_else(|x| x.into_inner());
+        if k > 0 && self.layout.parts[part].level_table {
+            self.bring(&mut m, part, 0)?;
+        }
+        self.bring(&mut m, part, k)?;
+        take(m.held.get(&(part, k)).map_or(&[], |h| &h.bytes), self.span(part, k).0)
+    }
+    fn span(&self, part: usize, k: u64) -> (u64, u64) {
+        let p = &self.layout.parts[part];
+        if k == 0 { (0, p.blobs) } else { p.group(k - 1, self.hashes.shift(part)) }
+    }
+    fn bring(&self, m: &mut Source<R>, part: usize, k: u64) -> Result<()> {
+        m.clock += 1;
+        let clock = m.clock;
+        if let Some(h) = m.held.get_mut(&(part, k)) {
+            m.order.remove(&h.used);
+            h.used = clock;
+            m.order.insert(clock, (part, k));
+            return Ok(());
+        }
+        let p = &self.layout.parts[part];
+        let (a, e) = self.span(part, k);
+        Limits::check("a group of chunks", e - a, self.limits.max_group_bytes)?;
+        while m.bytes + (e - a) > HELD_BYTES {
+            // the tables of the same block are needed below; they were used last, so at most one is passed over
+            let Some((&used, &old)) = m.order.iter().find(|(_, &at)| at != (part, 0)) else { break };
+            m.order.remove(&used);
+            m.bytes -= m.held.remove(&old).map_or(0, |h| h.bytes.len() as u64 + PIECE_COST);
+        }
+        let b = pread(&mut m.from, p.off + a, e - a)?;
+        self.hashes.check(part, k, &b, self.sha)?;
+        if k == 0 {
+            check_tables(&self.layout, p, &b)?;
+        } else {
+            let tables = m.held.get(&(part, 0)).map_or(&[][..], |h| &h.bytes);
+            let s = self.hashes.shift(part);
+            let to = (k << s).min(p.chunks);
+            for q in (k - 1) << s..to {
+                let c = slice(&b, p.chunk_at(q) - a, p.chunk_len(q))?;
+                check_one(&self.layout, p, tables, q, c)?;
+                self.check_stored(p, q, c)?;
+            }
+            if to == p.chunks {
+                check_end(p, &b, a)?;
+            }
+        }
+        m.bytes += b.len() as u64 + PIECE_COST;
+        let used = m.clock;
+        m.order.insert(used, (part, k));
+        m.held.insert((part, k), Piece { used, bytes: b });
+        Ok(())
+    }
+    /// The values of one chunk, as far as they say something alone.
+    fn check_stored(&self, p: &Part, q: u64, c: &[u8]) -> Result<()> {
+        let rows = p.chunk_rows(q);
+        let first = p.first + (q << p.shift);
+        for (j, &id) in p.cols.iter().enumerate() {
+            let col = &self.layout.cols[id as usize];
+            let b = slice(c, p.chunk_head() + rows * p.before[j], rows * col.width)?;
+            let (starts, ends) = (first == 0, first + rows == col.rows);
+            match self.uses[id as usize] {
+                Use::Values(v) => {
+                    fixed_values(&self.columns[v], b, &self.limits)?;
+                }
+                Use::Valid => need!(b.iter().all(|&x| x <= 1), bad("3", "a validity byte is not 0 or 1")),
+                Use::Ends(v, total) => {
+                    let v = &self.columns[v];
+                    let mut prev = starts.then_some(0);
+                    for x in b.chunks_exact(8) {
+                        let e = u64_at(x, 0)?;
+                        need!(e <= total && prev.map_or(true, |p| p <= e), hygiene(v, "ends that fall"));
+                        Limits::check("a row", prev.map_or(0, |p| e - p), self.limits.max_row_bytes)?;
+                        prev = Some(e);
+                    }
+                    need!(!ends || prev.unwrap_or(0) == total, hygiene(v, "the last end is not the number of bytes"));
+                }
+                Use::Bytes(false) => {}
+                Use::Bytes(true) => {                                  // a character may go on in the next chunk
+                    let skip = if starts { 0 } else { b.iter().take(3).take_while(|&&x| x & 0xC0 == 0x80).count() };
+                    let good = std::str::from_utf8(&b[skip..]).map_or_else(|e| e.error_len().is_none() && !ends, |_| true);
+                    need!(good, bad("3", "text that is not UTF-8"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 impl<R: Read + Seek> Chunks for PartsFile<R> {
     fn layout(&self) -> &Layout {
@@ -671,18 +852,6 @@ impl<R: Read + Seek> Chunks for PartsFile<R> {
     }
     fn chunk(&self, part: usize, q: u64, take: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let p = &self.layout.parts[part];
-        let g = q >> self.hashes.shift(part);
-        let (a, e) = p.group(g, self.hashes.shift(part));
-        let mut m = self.from.lock().unwrap_or_else(|x| x.into_inner());
-        let (r, last) = &mut *m;
-        if !matches!(last, Some((i, h, _)) if *i == part && *h == g) {
-            Limits::check("a group of chunks", e - a, self.limits.max_group_bytes)?;
-            *last = None;
-            let b = pread(r, p.off + a, e - a)?;
-            self.hashes.check(part, 1 + g, &b)?;
-            *last = Some((part, g, b));
-        }
-        let b = last.as_ref().map_or(&[][..], |x| &x.2);
-        take(slice(b, p.chunk_at(q) - a, p.chunk_len(q))?)
+        self.piece(part, 1 + (q >> self.hashes.shift(part)), &mut |b, a| take(slice(b, p.chunk_at(q) - a, p.chunk_len(q))?))
     }
 }

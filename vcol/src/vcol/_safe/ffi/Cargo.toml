@@ -3,11 +3,11 @@ name = "vcol-safe-ffi"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "The one function of vcol-safe that vcol.c calls"
+description = "The functions of vcol-safe that vcol.c calls"
 
 [lib]
 name = "vcol_safe_ffi"
 crate-type = ["staticlib", "rlib"]             # rlib: for crates/vcol-sys
 
 [dependencies]
-vcol-safe = { version = "0.1.0", path = "..", default-features = false }
+vcol-safe = { version = "0.1.0", path = "..", default-features = false, features = ["aead"] }

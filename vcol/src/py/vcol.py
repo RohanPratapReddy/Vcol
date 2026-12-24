@@ -112,10 +112,11 @@ class VColWriter(_vcol.Writer):
 class VColio:
     """Direct 1-call Python facade over the `_vcol` C library."""
 
-    __slots__ = ("_path", "_profile", "_table", "signed_by")
+    __slots__ = ("_path", "_profile", "_table", "signed_by", "signed")
 
     def __init__(self, path=None, profile=2):
         self.signed_by = None
+        self.signed = {}
         self._path = path
         self._profile = profile
         self._table = None
@@ -1011,18 +1012,50 @@ def untrusted():
     configure(untrusted=True)
 
 
-def open_safe(path, keys=None, schema=None, sig_path=None, parts=False, no_nan=False, limits=None):
+def open_safe(path, keys=None, schema=None, sig_path=None, parts=False, no_nan=False, limits=None, secret=None, file=None, min_version=0):
     """A file from anyone: read into private memory and checked whole, every byte and value of it, before anything is returned.
-    Only files written with safe=True pass. keys: public key files, one
-    of which must have signed the file (sig_path, else path + ".sig"); the fingerprint of the one that did is in .signed_by. schema: [{"name": .., "type": ..}, ..]
+    Only files written with safe=True pass. keys: public key files, one of which must have signed the file (inside it, see sign_inside, else
+    sig_path or path + ".sig"); the fingerprint of the one that did is in .signed_by, and what it signed inside (file, time, version) in .signed. file and
+    min_version: the name and the lowest version that must be signed, so that an old or another file of the same signer is refused.
+    parts=True: a file written with hashes=True is not read whole: its description is checked now, and every group of rows right when it is read, from a
+    copy. Such a file may be larger than the memory; a changed part is found when it is read. secret: 32 bytes, for an encrypted file (seal). schema: [{"name": .., "type": ..}, ..]
     that the columns must have. limits: max_file_bytes (4 GiB), max_rows, max_columns, max_decoded.
     The reader in Rust (no unsafe code) checks the file first, always; C code only ever sees bytes that it accepted.
     What comes back reads from the checked copy and knows no path, so nothing can go around the check."""
     if schema is not None and not isinstance(schema, str):
         schema = json.dumps(schema)
     out = VColio()
-    out._table, who = _vcol.open_safe(path, keys, schema, sig_path, parts, no_nan, limits)
+    out._table, who, names = _vcol.open_safe(path, keys, schema, sig_path, parts, no_nan, limits, secret, file, min_version)
     out.signed_by = who or None
+    out.signed = dict(line.split("=", 1) for line in names.split("\n") if line)
+    return out
+
+
+def sign_inside(path, private_path, file=None, time="now", version=None, password=None):
+    """Signs a safe file with a block behind it, and with it a name, a time ("now", "YYYY-MM-DDTHH:MM:SSZ" or None) and a version; returns the fingerprint.
+    Up to 8 keys can sign one file; the later ones sign what is there already (file=None, time=None)."""
+    return _vcol.sign_inside(path, private_path, file, time, version, password)
+
+
+def sign_remove(path):
+    """Takes the signatures inside a file off."""
+    _vcol.sign_remove(path)
+
+
+def seal(path, out, secret):
+    """Encrypts a file (ChaCha20-Poly1305, 32 secret bytes, for example os.urandom(32)). It hides the file; who made it is what a signature says."""
+    _vcol.seal(path, out, secret)
+
+
+def unseal(path, out, secret):
+    """Decrypts it again into a file."""
+    _vcol.unseal(path, out, secret)
+
+
+def open_sealed(path, secret):
+    """An encrypted file of our own as a table; nothing decrypted is written to the disk. For files from others: open_safe(path, secret=...)."""
+    out = VColio()
+    out._table = _vcol.open_sealed(path, secret)
     return out
 
 
@@ -1039,6 +1072,7 @@ __all__ = [
     "configure",
     "untrusted",
     "open_safe",
+    "sign_inside", "sign_remove", "seal", "unseal", "open_sealed",
     "read_vcol",
     "patch_pandas",
     "patch_numpy",

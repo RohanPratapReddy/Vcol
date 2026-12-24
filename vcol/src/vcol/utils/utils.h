@@ -267,22 +267,39 @@ int vu_frame_batch(const VuFrame *f, VuBatch *out, char *err, size_t errlen);
 
 typedef struct {
     const char *const *keys; uint32_t nkeys;    /* public key files that are trusted: one of them must have signed the file; 0: a signature is not asked for */
-    const char *sig_path;                       /* a detached signature; NULL: path + ".sig" */
+    const char *sig_path;                       /* a detached signature; NULL: the block inside the file (w5_sign_inside), else path + ".sig" */
     const VuSchema *schema;                     /* the columns and types the file must have, in any order; NULL: any */
     VuLimits limits;                            /* 0 fields: 4 GiB of file, 65,536 columns, rows and values as many as fit */
-    int parts;                                  /* 1: check in parts, when they are read, where the file allows it */
+    int parts;                                  /* 1: a file with vcol.hashes is not read whole: its description is checked now, every group of chunks when it is read.
+                                                 * Its size has no limit then. A file without the record is checked whole as always */
     int no_nan;                                 /* 1: NaN and infinities are refused */
+    const uint8_t *secret;                      /* 32 bytes: the file is encrypted with them (w5_seal); NULL: it is not */
+    const char *file; uint64_t min_version;     /* with keys, and a signature inside: the signed name, and the lowest signed version (0: any). An old file sent again is refused */
+    char *attributes;                           /* out, room for 4097 bytes, or NULL: the signed lines "name=value" */
 } W5SafeOpt;
 /* reads the file into private memory, checks every byte and value of it there, and gives a table of that copy: what was checked is what is read, whatever happens to the
  * file. fp: the fingerprint of the key that signed it, or "" */
 W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen);
 W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen);      /* b: malloc'ed, freed with the table or on error. No signature */
 
-/* The reader in Rust, _safe/ (libvcol_safe_ffi.a): w5set_open_safe always has it check the whole file first; no C code looks at a byte that it did not accept. There is no
- * way around it: a library that was compiled without it (VCOL_SAFE_RUST not defined) refuses every file here */
-typedef struct { uint64_t max_file_bytes, max_rows, max_columns, max_decoded, no_nan; } VcolSafeLimits;       /* 0: the default */
+/* The reader in Rust, _safe/ (libvcol_safe_ffi.a): w5set_open_safe always has it check a file first; no C code looks at a byte that it did not accept. There is no
+ * way around it: a library that was compiled without it (VCOL_SAFE_RUST not defined) refuses every file here. ffi/src/lib.rs declares the same by hand */
 typedef void (*VcolSafeHasher)(const uint8_t *p, size_t n, uint8_t out[32]);                                  /* SHA-256; NULL: that of the reader */
-int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeLimits *l, VcolSafeHasher h, char *err, size_t errlen);      /* 0: every byte and value is right */
+typedef struct {
+    uint64_t max_file_bytes, max_rows, max_columns, max_decoded, no_nan;                                     /* 0: the default */
+    const uint8_t *keys; uint64_t nkeys;                                                                    /* 32 bytes each */
+    const uint8_t *sig; uint64_t sig_len;                                                                   /* the text of a detached signature */
+    const uint8_t *secret;                                                                                   /* 32 bytes: the file is encrypted */
+    const char *file; uint64_t version;                                                                      /* the name and the lowest version (plus one) that must be signed */
+    VcolSafeHasher hasher;
+} VcolSafeOpt;
+typedef struct { uint64_t image, nattributes; char key[72]; uint8_t attributes[4096]; } VcolSafeFound;       /* image: its length without a signature block */
+typedef struct VcolSafeParts VcolSafeParts;
+int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeOpt *o, VcolSafeFound *found, char *err, size_t errlen);     /* 0: every byte and value is right */
+int64_t vcol_safe_unseal(const uint8_t *p, size_t n, const uint8_t *secret, uint8_t *out, char *err, size_t errlen);       /* decrypts into n bytes of room -> length, or -1 */
+VcolSafeParts *vcol_safe_parts_open(const char *path, const VcolSafeOpt *o, VcolSafeFound *found, char *err, size_t errlen);
+int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen);             /* checked bytes of the image */
+void vcol_safe_parts_close(VcolSafeParts *f);
 
 /* ================================================================ 8b. masking, personal data, ages */
 

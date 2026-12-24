@@ -2942,16 +2942,19 @@ static PyObject *py_open(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     return PyObject_Call((PyObject *)&PyVcolTableType, args, kw);
 }
 
-/* open_safe(path, keys, schema (JSON), parts, no_nan, limits) -> Table, with the fingerprint of the key that signed the file */
+/* open_safe(path, keys, schema (JSON), sig_path, parts, no_nan, limits, secret, file, min_version) -> (Table, fingerprint of the key that signed the file, the signed lines) */
 static PyObject *py_open_safe(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
-    static char *kwlist[] = {"path", "keys", "schema", "sig_path", "parts", "no_nan", "limits", NULL};
-    const char *path = NULL, *schema = NULL, *sig = NULL;
+    static char *kwlist[] = {"path", "keys", "schema", "sig_path", "parts", "no_nan", "limits", "secret", "file", "min_version", NULL};
+    const char *secret = NULL, *path = NULL, *schema = NULL, *sig = NULL;
     PyObject *keys = Py_None, *lim = Py_None, *seq = NULL;
-    Py_ssize_t sl = 0;
+    Py_ssize_t sl = 0, secl = 0;
+    unsigned long long low = 0;
     W5SafeOpt o = {0};
     VuSchema sc = {0};
-    char err[512] = "", fp[65] = "";
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Oz#zppO", kwlist, &path, &keys, &schema, &sl, &sig, &o.parts, &o.no_nan, &lim)) return NULL;
+    char err[512] = "", fp[65] = "", names_[4097] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|Oz#zppOz#zK", kwlist, &path, &keys, &schema, &sl, &sig, &o.parts, &o.no_nan, &lim, &secret, &secl, &o.file, &low)) return NULL;
+    if (secret && secl != 32) { PyErr_SetString(PyExc_ValueError, "secret is 32 bytes"); return NULL; }
+    o.secret = (const uint8_t *)secret; o.min_version = low; o.attributes = names_;
     if (lim != Py_None) {
         static const char *const names[] = {"max_file_bytes", "max_rows", "max_columns", "max_decoded"};
         uint64_t v64[4] = {0};
@@ -2992,7 +2995,7 @@ static PyObject *py_open_safe(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
     else t->set = s;
 out:
     vu_schema_free(&sc); PyMem_Free(kp); Py_XDECREF(seq);
-    return t ? Py_BuildValue("Ns", t, fp) : NULL;
+    return t ? Py_BuildValue("Nss", t, fp, names_) : NULL;
 }
 
 static PyObject *py_write(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
@@ -3271,6 +3274,54 @@ static PyObject *py_sign(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
     char out_path[1024] = "", err[512] = "";
     if (w5_sign(path, priv, sig, pw, out_path, sizeof out_path, err, sizeof err)) { set_vcol_err(err); return NULL; }
     return PyUnicode_FromString(out_path);
+}
+
+static PyObject *py_sign_inside(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "private_path", "file", "time", "version", "password", NULL};
+    const char *path = NULL, *priv = NULL, *file = NULL, *when = NULL, *pw = NULL;
+    PyObject *ver = Py_None;
+    int64_t v = -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zzOz", kwlist, &path, &priv, &file, &when, &ver, &pw)) return NULL;
+    if (ver != Py_None && ((v = PyLong_AsLongLong(ver)) < 0)) { if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "version is 0 or more"); return NULL; }
+    char fp[65] = "", err[512] = "";
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5_sign_inside(path, priv, pw, file, when, v, fp, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) { set_vcol_err(err); return NULL; }
+    return PyUnicode_FromString(fp);
+}
+static PyObject *py_sign_remove(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path = NULL; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    if (w5_sign_remove(path, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    Py_RETURN_NONE;
+}
+static PyObject *seal_or_not(PyObject *args, int (*f)(const char *, const char *, const uint8_t *, char *, size_t)) {
+    const char *path = NULL, *out = NULL, *secret = NULL; Py_ssize_t n = 0; char err[512] = ""; int rc;
+    if (!PyArg_ParseTuple(args, "ssy#", &path, &out, &secret, &n)) return NULL;
+    if (n != 32) { PyErr_SetString(PyExc_ValueError, "secret is 32 bytes"); return NULL; }
+    Py_BEGIN_ALLOW_THREADS
+    rc = f(path, out, (const uint8_t *)secret, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) { set_vcol_err(err); return NULL; }
+    Py_RETURN_NONE;
+}
+static PyObject *py_seal(PyObject *Py_UNUSED(self), PyObject *args) { return seal_or_not(args, w5_seal); }
+static PyObject *py_unseal(PyObject *Py_UNUSED(self), PyObject *args) { return seal_or_not(args, w5_unseal); }
+static PyObject *py_open_sealed(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *path = NULL, *secret = NULL; Py_ssize_t n = 0; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "sy#", &path, &secret, &n)) return NULL;
+    if (n != 32) { PyErr_SetString(PyExc_ValueError, "secret is 32 bytes"); return NULL; }
+    W5Many *s;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open_sealed(path, (const uint8_t *)secret, 2, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (!s) { set_vcol_err(err); return NULL; }
+    PyVcolTable *t = (PyVcolTable *)PyVcolTableType.tp_alloc(&PyVcolTableType, 0);
+    if (!t) { w5set_close(s); return NULL; }
+    t->set = s;
+    return (PyObject *)t;
 }
 
 static PyObject *py_check_sig(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
@@ -5504,7 +5555,7 @@ static PyMethodDef module_methods[] = {
     {"db_export", (PyCFunction)py_db_export, METH_VARARGS | METH_KEYWORDS, "db_export(src, dump, kind, ...) -> report."},
     {"arrow_stream", (PyCFunction)py_arrow_stream, METH_VARARGS | METH_KEYWORDS, "Batches of rows as an Arrow stream capsule."},
     {"open", (PyCFunction)py_open, METH_VARARGS | METH_KEYWORDS, "Open a .vcol file or container."},
-    {"open_safe", (PyCFunction)py_open_safe, METH_VARARGS | METH_KEYWORDS, "Open a file from anyone, checked whole before its first value -> (Table, fingerprint or '')."},
+    {"open_safe", (PyCFunction)py_open_safe, METH_VARARGS | METH_KEYWORDS, "Open a file from anyone, checked before its first value -> (Table, fingerprint or '', signed lines)."},
     {"write", (PyCFunction)py_write, METH_VARARGS | METH_KEYWORDS, "Write columns dict to a .vcol file."},
     {"append", (PyCFunction)py_append, METH_VARARGS | METH_KEYWORDS, "Append rows to a .vcol file/container."},
     {"append_columns", (PyCFunction)py_append_columns, METH_VARARGS | METH_KEYWORDS, "Append new columns as a new column group without rewriting existing bytes."},
@@ -5542,6 +5593,11 @@ static PyMethodDef module_methods[] = {
     {"fec_repair", (PyCFunction)py_fec_repair, METH_VARARGS | METH_KEYWORDS, "Repair corrupted FEC5 shards in-place."},
     {"keygen", (PyCFunction)py_keygen, METH_VARARGS | METH_KEYWORDS, "Generate Ed25519 signing keypair."},
     {"sign", (PyCFunction)py_sign, METH_VARARGS | METH_KEYWORDS, "Sign a .vcol file with Ed25519."},
+    {"sign_inside", (PyCFunction)py_sign_inside, METH_VARARGS | METH_KEYWORDS, "Sign a safe file with a block behind it -> fingerprint."},
+    {"sign_remove", (PyCFunction)py_sign_remove, METH_VARARGS, "Take the signatures inside a file off."},
+    {"seal", (PyCFunction)py_seal, METH_VARARGS, "seal(path, out, secret): encrypt a file."},
+    {"unseal", (PyCFunction)py_unseal, METH_VARARGS, "unseal(path, out, secret): decrypt a file."},
+    {"open_sealed", (PyCFunction)py_open_sealed, METH_VARARGS, "open_sealed(path, secret) -> Table of an encrypted file; nothing decrypted goes to the disk."},
     {"check_sig", (PyCFunction)py_check_sig, METH_VARARGS | METH_KEYWORDS, "Verify detached Ed25519 signature."},
     {"read_verified", (PyCFunction)py_read_verified, METH_VARARGS | METH_KEYWORDS, "The bytes of a file whose detached signature was checked on exactly these bytes."},
     {"year_encode", (PyCFunction)py_year_encode, METH_VARARGS, "Encode year into DTR5 16-bit representation."},

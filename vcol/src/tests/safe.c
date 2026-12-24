@@ -9,7 +9,11 @@
 #include <string.h>
 
 #ifdef C_ALONE                                                          /* the rules in C must hold without the reader in Rust, too. Only here is it left out */
-int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeLimits *l, VcolSafeHasher h, char *err, size_t errlen) { (void)p; (void)n; (void)l; (void)h; (void)err; (void)errlen; return 1; }
+int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeOpt *o, VcolSafeFound *f, char *err, size_t errlen) { (void)p; (void)n; (void)o; (void)f; (void)err; (void)errlen; return 1; }
+int64_t vcol_safe_unseal(const uint8_t *p, size_t n, const uint8_t *k, uint8_t *out, char *err, size_t errlen) { (void)p; (void)n; (void)k; (void)out; (void)err; (void)errlen; return -1; }
+VcolSafeParts *vcol_safe_parts_open(const char *path, const VcolSafeOpt *o, VcolSafeFound *f, char *err, size_t errlen) { (void)path; (void)o; (void)f; (void)err; (void)errlen; return NULL; }
+int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen) { (void)f; (void)out; (void)n; (void)off; (void)err; (void)errlen; return -1; }
+void vcol_safe_parts_close(VcolSafeParts *f) { (void)f; }
 #endif
 static int bad_, good_;
 #define CHECK(ok, ...) do { if (ok) good_++; else { bad_++; if (bad_ < 40) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
@@ -40,7 +44,9 @@ static int main_says(const uint8_t *b, uint64_t n, int no_nan, char *err) {
     return s != NULL;
 }
 static int check_says(const uint8_t *b, uint64_t n, int no_nan, char *err) {
-    V5cFile *f = v5c_open_buf(b, n, 0 | V5C_KNOWS, err, 300);
+    int64_t image = v5c_signed(b, n, err, 300);
+    if (image < 0) return 0;
+    V5cFile *f = v5c_open_buf(b, (uint64_t)image, 0 | V5C_KNOWS, err, 300);
     int ok = f && !v5c_verify(f, err, 300) && !v5c_safe(f, no_nan, err, 300);
     if (f) v5c_close(f);
     return ok;
@@ -48,7 +54,8 @@ static int check_says(const uint8_t *b, uint64_t n, int no_nan, char *err) {
 /* a digest over the bytes of every column, hidden ones too: what the Rust reader must get */
 static void digest_of(const uint8_t *b, uint64_t n, char hex[65]) {
     char e[300] = ""; uint8_t dg[32];
-    V5cFile *f = v5c_open_buf(b, n, 0 | V5C_KNOWS, e, sizeof e);
+    int64_t image = v5c_signed(b, n, e, sizeof e);
+    V5cFile *f = image < 0 ? NULL : v5c_open_buf(b, (uint64_t)image, 0 | V5C_KNOWS, e, sizeof e);
     uint8_t *all = NULL; uint64_t at = 0, in[8];
     strcpy(hex, "-");
     if (!f) return;
@@ -427,6 +434,154 @@ static void signatures(void) {
     (void)f2;
     free(b); remove(k1); remove(p1); remove(k2); remove(p2); remove(sg);
 }
+/* the block SIG5 behind an image */
+static void sums5(uint8_t *b, uint64_t n) { uint64_t z = g64(b + n - 24); if (z >= 40 && z <= n) p32(b + n - 16, v5_crc(0, b + n - z, z - 16)); }
+static void inside(void) {
+    char e[300] = "", k_[9][620], p_[9][620], f_[9][65], fp[65], at[4097]; uint64_t n, m;
+    for (int k = 0; k < 9; k++) {
+        snprintf(k_[k], 620, "%s.k%d", tmp, k); snprintf(p_[k], 620, "%s.p%d", tmp, k);
+        CHECK(!w5_keygen(k_[k], p_[k], NULL, f_[k], e, sizeof e), "%s", e);
+    }
+    Tab t = every_type(40); hashes_ = 1; uint8_t *plain = image(t.in, t.n, 20, 64, &n), *b; hashes_ = 0;
+    const char *one[] = {p_[0]}, *two[] = {p_[1]}, *both_[] = {p_[1], p_[0]};
+    W5SafeOpt o = {.keys = one, .nkeys = 1, .attributes = at}; W5Many *s;
+    CHECK(w5_sign_inside(tmp, k_[0], NULL, "a\nb", NULL, -1, fp, e, sizeof e), "a line end in a name");
+    CHECK(w5_sign_inside(tmp, k_[0], NULL, "a", "2026-13", -1, fp, e, sizeof e), "a bad time");
+    CHECK(w5_sign_inside(tmp, p_[0], NULL, "a", NULL, -1, fp, e, sizeof e), "a public key cannot sign");
+    b = slurp(tmp, &m); CHECK(m == n && !memcmp(b, plain, n), "a refused signature changes nothing"); free(b);
+    CHECK(!w5_sign_inside(tmp, k_[0], NULL, "w\xC3\xA9.vcol", "2026-12-24T10:00:00Z", 7, fp, e, sizeof e) && !strcmp(fp, f_[0]), "%s", e);
+    b = slurp(tmp, &m); CHECK(m > n && !memcmp(b, plain, n), "the image is the same");
+    both("good-6-signed", b, m, 1, NULL);
+    s = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(s && !strcmp(fp, f_[0]), "%s", e); w5set_close(s);
+#ifndef C_ALONE
+    CHECK(!strcmp(at, "file=w\xC3\xA9.vcol\ntime=2026-12-24T10:00:00Z\nversion=7\n"), "%s", at);
+    o.file = "w\xC3\xA9.vcol"; o.min_version = 7; s = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(s != NULL, "%s", e); w5set_close(s);
+    o.min_version = 8; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "older"), "%s", e);
+    o.min_version = 0; o.file = "x"; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "another file name"), "%s", e); o.file = NULL;
+#endif
+    s = w5set_open_safe(tmp, NULL, fp, e, sizeof e); CHECK(s && !fp[0], "not asked for: %s", e); w5set_close(s);
+    o.keys = two; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && !fp[0] && strstr(e, "not signed by a key"), "%s", e);
+    o.keys = both_; o.nkeys = 2; s = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(s && !strcmp(fp, f_[0]), "%s", e); w5set_close(s);
+    s = w5set_open(tmp, 0, e, sizeof e); CHECK(!s, "a reader that does not know the block refuses the file"); if (s) w5set_close(s);
+    /* every byte of the block: with its checksum as it was, and made right again */
+    uint64_t names = g32(b + n + 16); int through = 0;
+    o.keys = one; o.nkeys = 1;
+    for (uint64_t k = n; k < m; k++) for (int fix = 0; fix < 2; fix++) {
+        uint8_t *x = (uint8_t *)malloc(m); memcpy(x, b, m); x[k] ^= 1; if (fix) sums5(x, m);
+        spit(tmp, x, m); s = w5set_open_safe(tmp, &o, fp, e, sizeof e);
+        if (s && !(fix && k >= m - 16 && k < m - 12)) through++;          /* the checksum itself, made right again, is the file as it was */
+        if (s) w5set_close(s);
+        if (!(fix && k % 5)) { char nm[60]; snprintf(nm, sizeof nm, "sig5-%04d-%d", (int)(k - n), fix); both(nm, x, m, -1, NULL); }
+        free(x);
+    }
+    CHECK(!through, "%d changed blocks were accepted", through); CHECK(names == 50, "%d", (int)names);
+    /* the block of another file; cut blocks */
+    Tab u = every_type(41); uint64_t un; uint8_t *other = image(u.in, u.n, 0, 0, &un), *x = (uint8_t *)malloc(un + m);
+    memcpy(x, other, un); memcpy(x + un, b + n, m - n); spit(tmp, x, un + m - n); CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e), "the block of another file");
+    memcpy(x + un + 8, &un, 8); sums5(x, un + m - n); spit(tmp, x, un + m - n); CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "verify"), "%s", e);
+    both("sig5-other", x, un + m - n, 1, NULL); free(x); free(other);
+    for (uint64_t k = 1; k < m - n; k += 7) { spit(tmp, b, m - k); CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e), "a cut block"); }
+    /* more signatures: both must be right, and a second one says the same */
+    spit(tmp, b, m);
+    CHECK(w5_sign_inside(tmp, k_[1], NULL, "z", NULL, -1, fp, e, sizeof e) && strstr(e, "another name"), "%s", e);
+    for (int k = 1; k < 8; k++) CHECK(!w5_sign_inside(tmp, k_[k], NULL, NULL, NULL, -1, fp, e, sizeof e), "%s", e);
+    CHECK(!w5_sign_inside(tmp, k_[1], NULL, NULL, NULL, -1, fp, e, sizeof e), "the same key again: %s", e);
+    CHECK(w5_sign_inside(tmp, k_[8], NULL, NULL, NULL, -1, fp, e, sizeof e) && strstr(e, "at most 8"), "%s", e);
+    free(b); b = slurp(tmp, &m); both("good-6-eight", b, m, 1, NULL);
+    for (int k = 0; k < 9; k++) { o.keys = &(const char *){p_[k]}; s = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(k < 8 ? s && !strcmp(fp, f_[k]) : !s, "key %d: %s", k, e); if (s) w5set_close(s); }
+    for (int k = 0; k < 8; k++) {                                        /* one bad signature among two trusted keys */
+        char id[65]; const uint8_t *q = b + n + 24 + 56 + 104 * k; for (int j = 0; j < 32; j++) sprintf(id + 2 * j, "%02x", q[j]);
+        if (strcmp(id, f_[1])) continue;
+        b[n + 24 + 56 + 104 * k + 40] ^= 1; sums5(b, m); spit(tmp, b, m);
+        o.keys = one; o.nkeys = 1; s = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(s != NULL, "the other key: %s", e); if (s) w5set_close(s);
+        o.keys = both_; o.nkeys = 2; CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e) && strstr(e, "verify"), "%s", e);
+    }
+    CHECK(!w5_sign_remove(tmp, e, sizeof e), "%s", e); free(b); b = slurp(tmp, &m); CHECK(m == n && !memcmp(b, plain, n), "without its signatures");
+    CHECK(w5_sign_remove(tmp, e, sizeof e), "there is none to take off");
+    W5Write w; w5_write_defaults(&w); CHECK(!w5_write(tmp, t.in, t.n, &w, e, sizeof e) && w5_sign_inside(tmp, k_[0], NULL, NULL, NULL, -1, fp, e, sizeof e), "a normal file is not signed inside");
+    free(b); free(plain);
+    for (int k = 0; k < 9; k++) { remove(k_[k]); remove(p_[k]); }
+}
+#ifndef C_ALONE
+static int same(W5Many *a, W5Many *b, uint64_t from, uint64_t count, char *e) {      /* every column; -1: b refuses, 0: not the same */
+    for (uint32_t c = 0; c < w5set_ncols(a); c++) {
+        W5Val x, y; int r = w5set_values(a, c, from, count, &x, e, 300);
+        if (r) return 0;
+        if (w5set_values(b, c, from, count, &y, e, 300)) { w5v_free(&x); return -1; }
+        uint64_t total = x.kind == W5V_BYTES && count ? x.ends[count - 1] : 0;
+        int ok = x.kind == y.kind && x.rows == y.rows && !x.valid == !y.valid && (!x.valid || !memcmp(x.valid, y.valid, count)) && (!x.ends || !memcmp(x.ends, y.ends, 8 * count)) && (!total || !memcmp(x.bytes, y.bytes, total)) &&
+                 (!x.data || x.kind == W5V_ARRAY || !memcmp(x.data, y.data, count * (uint64_t)x.w));
+        w5v_free(&x); w5v_free(&y);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+static void parts(void) {
+    char e[300] = "", key[620], pub[620], fp[65], sealed[620]; uint64_t n, m; uint8_t secret[32], other[32];
+    for (int k = 0; k < 32; k++) { secret[k] = (uint8_t)(k * 7 + 1); other[k] = (uint8_t)k; }
+    snprintf(key, sizeof key, "%s.k", tmp); snprintf(pub, sizeof pub, "%s.p", tmp); snprintf(sealed, sizeof sealed, "%sx", tmp);
+    CHECK(!w5_keygen(key, pub, NULL, fp, e, sizeof e), "%s", e);
+    Tab t = every_type(500); hashes_ = 1; uint8_t *b = image(t.in, t.n, 200, 64, &n); hashes_ = 0;
+    W5SafeOpt o = {.parts = 1}, sec = {.parts = 1, .secret = secret};
+    W5Many *w = w5set_open_safe(tmp, NULL, NULL, e, sizeof e), *p = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
+    CHECK(w && p, "%s", e);
+    if (!w || !p) return;
+    for (int k = 0; k < 40; k++) { uint64_t a = rng() % 500, c = rng() % (500 - a + 1); int r = same(w, p, a, c, e); CHECK(r == 1, "rows %d + %d: %d %s", (int)a, (int)c, r, e); }
+    /* a file that is changed while it is open: what was not read yet is refused or right, never wrong */
+    int refused = 0, wrong = 0;
+    for (int k = 0; k < 300; k++) {
+        uint8_t *x = (uint8_t *)malloc(n); memcpy(x, b, n); uint64_t at = rng() % n; x[at] ^= (uint8_t)(1u << rng() % 8);
+        FILE *f = fopen(tmp, "r+b"); fseek(f, (long)at, SEEK_SET); fwrite(x + at, 1, 1, f); fclose(f);
+        W5Many *q = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
+        if (!q) refused++; else { int r = same(w, q, 0, 500, e); refused += r < 0; wrong += !r; w5set_close(q); }
+        f = fopen(tmp, "r+b"); fseek(f, (long)at, SEEK_SET); fwrite(b + at, 1, 1, f); fclose(f);
+        free(x);
+    }
+    CHECK(!wrong && refused > 250, "%d of 300 refused, %d wrong", refused, wrong);
+    w5set_close(p); p = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
+    FILE *f = fopen(tmp, "r+b"); uint8_t *zeros = (uint8_t *)calloc(1, n); fwrite(zeros, 1, n, f); fclose(f); free(zeros);
+    int r = same(w, p, 0, 500, e); CHECK(r == -1 && strstr(e, "SHA-256"), "overwritten while open: %d %s", r, e);
+    spit(tmp, b, n); w5set_close(p); p = w5set_open_safe(tmp, &o, NULL, e, sizeof e);
+    CHECK(p && !truncate(tmp, 1000), "%s", e); r = same(w, p, 0, 500, e); CHECK(r == -1, "shortened while open: %d", r); w5set_close(p);
+    /* signed inside, and by a file of its own */
+    spit(tmp, b, n); o.keys = &(const char *){pub}; o.nkeys = 1;
+    CHECK(!w5set_open_safe(tmp, &o, fp, e, sizeof e), "not signed");
+    CHECK(!w5_sign_inside(tmp, key, NULL, "p", "now", 1, NULL, e, sizeof e), "%s", e);
+    p = w5set_open_safe(tmp, &o, fp, e, sizeof e); CHECK(p && fp[0] && same(w, p, 0, 500, e) == 1, "%s", e); w5set_close(p);
+    /* encrypted: whole, in parts, back as a file, and as a normal table */
+    free(b); b = slurp(tmp, &n);
+    CHECK(!w5_seal(tmp, sealed, secret, e, sizeof e), "%s", e);
+    for (int k = 0; k < 2; k++) { sec.parts = k; sec.keys = o.keys; sec.nkeys = 1; p = w5set_open_safe(sealed, &sec, fp, e, sizeof e); CHECK(p && fp[0] && same(w, p, 0, 500, e) == 1, "encrypted, parts %d: %s", k, e); if (p) w5set_close(p); }
+    sec.secret = other; CHECK(!w5set_open_safe(sealed, &sec, NULL, e, sizeof e) && strstr(e, "encryption"), "%s", e);
+    CHECK(!w5set_open_safe(sealed, NULL, NULL, e, sizeof e), "an encrypted file without its key"); CHECK(!w5set_open(sealed, 2, e, sizeof e), "the same, as a normal file");
+    CHECK(w5_unseal(sealed, tmp, other, e, sizeof e) && strstr(e, "another key"), "%s", e);
+    CHECK(!w5_unseal(sealed, tmp, secret, e, sizeof e), "%s", e); uint8_t *x = slurp(tmp, &m); CHECK(m == n && !memcmp(x, b, n), "decrypted"); free(x);
+    uint64_t zn; uint8_t *z = slurp(sealed, &zn); int out = 0, all = 0;
+    for (int k = 0; k < 400; k++) {
+        uint64_t at = k < 80 ? (uint64_t)k : rng() % zn, cut = k % 10 == 9 ? 1 + rng() % (zn - 1) : zn;
+        z[at] ^= 1; spit(sealed, z, cut); z[at] ^= 1; all++;
+        out += w5_unseal(sealed, tmp, secret, e, sizeof e) != 0;
+        sec.secret = secret; sec.parts = k & 1; p = w5set_open_safe(sealed, &sec, NULL, e, sizeof e);
+        if (p) { CHECK(sec.parts && same(w, p, 0, 500, e) != 0, "a changed encrypted file"); w5set_close(p); }
+    }
+    CHECK(out == all, "%d of %d changed encrypted files refused", out, all);
+    /* lengths around a frame, made here and read by the reader in Rust, too */
+    static const uint64_t sizes[] = {1, 65535, 65536, 65537, 131072, 200000};
+    for (int k = 0; k < 6; k++) {
+        uint8_t *y = (uint8_t *)malloc(sizes[k] + 1), *back = (uint8_t *)malloc(sizes[k] + 65536 + 200); for (uint64_t i = 0; i < sizes[k]; i++) y[i] = (uint8_t)rng();
+        spit(tmp, y, sizes[k]); CHECK(!w5_seal(tmp, sealed, secret, e, sizeof e) && !w5_unseal(sealed, tmp, secret, e, sizeof e), "%s", e);
+        x = slurp(tmp, &m); CHECK(m == sizes[k] && !memcmp(x, y, m), "%d bytes", (int)m); free(x);
+        free(z); z = slurp(sealed, &zn); int64_t got = vcol_safe_unseal(z, zn, secret, back, e, sizeof e); CHECK(got == (int64_t)sizes[k] && !memcmp(back, y, sizes[k]), "%d: %s", (int)got, e);
+        free(y); free(back);
+    }
+    W5Write d; w5_write_defaults(&d); CHECK(!w5_write(tmp, t.in, t.n, &d, e, sizeof e) && !w5_seal(tmp, sealed, secret, e, sizeof e), "%s", e);
+    p = w5set_open_sealed(sealed, secret, 2, e, sizeof e); CHECK(p && same(w, p, 0, 500, e) == 1, "a compressed file, encrypted: %s", e); if (p) w5set_close(p);
+    CHECK(!w5set_open_sealed(sealed, other, 2, e, sizeof e), "another key");
+    /* without the record it is checked whole */
+    free(image(t.in, t.n, 200, 64, &n)); W5SafeOpt q = {.parts = 1}; p = w5set_open_safe(tmp, &q, NULL, e, sizeof e); CHECK(p && same(w, p, 0, 500, e) == 1, "%s", e); if (p) w5set_close(p);
+    w5set_close(w); free(b); free(z); remove(key); remove(pub); remove(sealed);
+}
+#endif
 /* bytes changed at random; half of the time all checksums are made right again, so that the change gets as far as it can */
 static void damaged(int many) {
     int yes = 0; Tab t[3] = {every_type(3), every_type(40), every_type(300)};
@@ -454,6 +609,7 @@ static void damaged(int many) {
     printf("%d damaged files, %d of them still valid\n", many, yes);
 }
 
+#ifndef SAFE_NO_MAIN
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *base = argc > 1 ? argv[1] : getenv("TMPDIR");
@@ -463,10 +619,20 @@ int main(int argc, char **argv) {
     snprintf(tmp, sizeof tmp, "%s/safe_test_%d.vcol", t && *t && strcmp(t, "/tmp") ? t : dir, v9_getpid());
     if (argc > 1) { char p[600]; v9_mkdir(dir); snprintf(p, sizeof p, "%s/verdicts.txt", dir); if (!(list = fopen(p, "wb"))) { perror(p); return 1; } }
     if (argc > 3) rs ^= strtoull(argv[3], NULL, 0) * 0xD1342543DE82EF95ull;
-    good(); bad(); options(); signatures(); damaged(argc > 2 ? atoi(argv[2]) : 3000);
+    const char *only = argc > 4 ? argv[4] : "good bad options signatures inside parts damaged";      /* the groups to run */
+    if (strstr(only, "good")) good();
+    if (strstr(only, "bad")) bad();
+    if (strstr(only, "options")) options();
+    if (strstr(only, "signatures")) signatures();
+    if (strstr(only, "inside")) inside();
+#ifndef C_ALONE
+    if (strstr(only, "parts")) parts();
+#endif
+    if (strstr(only, "damaged")) damaged(argc > 2 ? atoi(argv[2]) : 3000);
     if (list) fclose(list);
     remove(tmp);
     while (nkept) free(kept[--nkept]);
     printf("safe files: %d checks passed, %d failed\n", good_, bad_);
     return bad_ != 0;
 }
+#endif

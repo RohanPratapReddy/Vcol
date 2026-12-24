@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unsafe"
 )
 
@@ -549,27 +550,147 @@ func Restore(path string, version uint64, scope string, c Change) (uint64, error
 // C code sees it. keys are public key files, one of which must have signed it (path + ".sig"); none: a signature is not asked for.
 // It also returns the fingerprint of the key that signed.
 func OpenSafe(path string, keys ...string) (*Table, string, error) {
-	cp := C.CString(path)
-	defer C.free(unsafe.Pointer(cp))
-	o := (*C.W5SafeOpt)(C.calloc(1, C.sizeof_W5SafeOpt)) // in C memory: it holds pointers to C memory
-	defer C.free(unsafe.Pointer(o))
-	if len(keys) > 0 {
-		list := (**C.char)(C.calloc(C.size_t(len(keys)), C.size_t(unsafe.Sizeof(uintptr(0)))))
-		defer C.free(unsafe.Pointer(list))
-		at := unsafe.Slice(list, len(keys))
-		for i, k := range keys {
-			at[i] = C.CString(k)
-			defer C.free(unsafe.Pointer(at[i]))
+	t, by, _, err := OpenSafeWith(path, SafeOptions{Keys: keys})
+	return t, by, err
+}
+
+// SafeOptions says how a file from others is opened.
+type SafeOptions struct {
+	Keys       []string // public key files, one of which must have signed the file: inside it (SignInside), or in path + ".sig"
+	File       string   // the name that must be signed, inside; "": any
+	MinVersion uint64   // the lowest signed version; 0: any
+	Secret     []byte   // 32 bytes: the file is encrypted with them (Seal)
+	Parts      bool     // a file with hashes is not read whole: every group of rows is checked when it is read
+	NoNaN      bool
+}
+
+// OpenSafeWith is OpenSafe with options. It returns the table, the key that signed, and the names and values that the block inside signs.
+func OpenSafeWith(path string, opt SafeOptions) (*Table, string, map[string]string, error) {
+	var mem arena
+	defer mem.free()
+	o := (*C.W5SafeOpt)(mem.alloc(C.sizeof_W5SafeOpt)) // in C memory: it holds pointers to C memory
+	if n := len(opt.Keys); n > 0 {
+		list := (**C.char)(mem.alloc(n * int(unsafe.Sizeof(uintptr(0)))))
+		for i, k := range opt.Keys {
+			unsafe.Slice(list, n)[i] = mem.text(k)
 		}
-		o.keys, o.nkeys = list, C.uint32_t(len(keys))
+		o.keys, o.nkeys = list, C.uint32_t(n)
+	}
+	if opt.File != "" {
+		o.file = mem.text(opt.File)
+	}
+	if opt.Secret != nil {
+		s, err := mem.secret(opt.Secret)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		o.secret = s
+	}
+	o.min_version = C.uint64_t(opt.MinVersion)
+	if opt.Parts {
+		o.parts = 1
+	}
+	if opt.NoNaN {
+		o.no_nan = 1
+	}
+	o.attributes = (*C.char)(mem.alloc(4097))
+	var errBuf [256]C.char
+	var fp [65]C.char
+	p := C.w5set_open_safe(mem.text(path), o, &fp[0], &errBuf[0], C.size_t(len(errBuf)))
+	if p == nil {
+		return nil, "", nil, errFromBuf(&errBuf)
+	}
+	signed := map[string]string{}
+	for _, l := range strings.Split(C.GoString(o.attributes), "\n") {
+		if k, v, ok := strings.Cut(l, "="); ok {
+			signed[k] = v
+		}
+	}
+	return &Table{ptr: p}, C.GoString(&fp[0]), signed, nil
+}
+
+func (a *arena) text(s string) *C.char {
+	p := C.CString(s)
+	a.p = append(a.p, unsafe.Pointer(p))
+	return p
+}
+func (a *arena) secret(b []byte) (*C.uint8_t, error) {
+	if len(b) != 32 {
+		return nil, errors.New("vcol: a secret is 32 bytes")
+	}
+	return a.bytes(b), nil
+}
+
+// SignInside signs a safe file with a block behind it, and a name, a time ("now" or YYYY-MM-DDTHH:MM:SSZ) and a version (-1: none) with
+// it; "" is not signed. It returns the fingerprint of the key.
+func SignInside(path, privateKey, password, file, time string, version int64) (string, error) {
+	var mem arena
+	defer mem.free()
+	opt := func(s string) *C.char {
+		if s == "" {
+			return nil
+		}
+		return mem.text(s)
 	}
 	var errBuf [256]C.char
 	var fp [65]C.char
-	p := C.w5set_open_safe(cp, o, &fp[0], &errBuf[0], C.size_t(len(errBuf)))
-	if p == nil {
-		return nil, "", errFromBuf(&errBuf)
+	if C.w5_sign_inside(mem.text(path), mem.text(privateKey), opt(password), opt(file), opt(time), C.int64_t(version), &fp[0], &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return "", errFromBuf(&errBuf)
 	}
-	return &Table{ptr: p}, C.GoString(&fp[0]), nil
+	return C.GoString(&fp[0]), nil
+}
+
+// SignRemove takes the signatures inside a file off.
+func SignRemove(path string) error {
+	var mem arena
+	defer mem.free()
+	var errBuf [256]C.char
+	if C.w5_sign_remove(mem.text(path), &errBuf[0], C.size_t(len(errBuf))) != 0 {
+		return errFromBuf(&errBuf)
+	}
+	return nil
+}
+
+// Seal encrypts a file with 32 secret bytes. It hides the file; who made it is what a signature says.
+func Seal(path, out string, secret []byte) error { return sealed(path, out, secret, true) }
+
+// Unseal decrypts it again into a file.
+func Unseal(path, out string, secret []byte) error { return sealed(path, out, secret, false) }
+
+func sealed(path, out string, secret []byte, seal bool) error {
+	var mem arena
+	defer mem.free()
+	s, err := mem.secret(secret)
+	if err != nil {
+		return err
+	}
+	var errBuf [256]C.char
+	var rc C.int
+	if seal {
+		rc = C.w5_seal(mem.text(path), mem.text(out), s, &errBuf[0], C.size_t(len(errBuf)))
+	} else {
+		rc = C.w5_unseal(mem.text(path), mem.text(out), s, &errBuf[0], C.size_t(len(errBuf)))
+	}
+	if rc != 0 {
+		return errFromBuf(&errBuf)
+	}
+	return nil
+}
+
+// OpenSealed opens an encrypted file of our own; nothing decrypted goes to the disk. For files from others: OpenSafeWith.
+func OpenSealed(path string, secret []byte) (*Table, error) {
+	var mem arena
+	defer mem.free()
+	s, err := mem.secret(secret)
+	if err != nil {
+		return nil, err
+	}
+	var errBuf [256]C.char
+	p := C.w5set_open_sealed(mem.text(path), s, 2, &errBuf[0], C.size_t(len(errBuf)))
+	if p == nil {
+		return nil, errFromBuf(&errBuf)
+	}
+	return &Table{ptr: p}, nil
 }
 
 // OpenAt opens the table as it was right before change version (0: as it is now).

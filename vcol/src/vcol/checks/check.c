@@ -1628,6 +1628,51 @@ static void safe_hashes(V5cCtx *c, V5cFile *f) {
     }
     NEED(c, have == at_hash + 32 * used, "safe 4.1: length");
 }
+/* SIG5, section 6.1: only its form */
+int64_t v5c_signed(const uint8_t *b, uint64_t len, char *err, size_t errlen) {
+    if (len < 24 || memcmp(b + len - 8, "5GIS5GIS", 8)) return (int64_t)len;
+    uint64_t n = v5c_le(b + len - 24, 8), names, list, end;
+    const uint8_t *s;
+    const char *bad = "SIG5: length";
+    if (n < 152 || n > 24 + 4096 + 832 + 24 || n >= len) goto no;
+    s = b + (len - n);
+    names = v5c_le(s + 16, 4);
+    bad = "SIG5: head";
+    if (memcmp(s, "SIG5", 4) || v5c_le(s + 4, 2) != 1 || v5c_le(s + 8, 8) != len - n || names > 4096 || v5c_le(s + 20, 4)) goto no;
+    list = 24 + (names + 7) / 8 * 8; end = list + 104 * v5c_le(s + 6, 2);
+    if (end == list || end > list + 832 || end + 24 != n || v5c_le(s + n - 12, 4)) goto no;
+    bad = "SIG5: checksum";
+    if (!V5C_NOSUMS && v5c_crc32(0, s, n - 16) != v5c_le(s + n - 16, 4)) goto no;
+    bad = "SIG5: names";
+    if (!v5c_zero(s + 24 + names, list - 24 - names) || (names && s[23 + names] != '\n')) goto no;
+    for (uint64_t at = 24, was = 0, wn = 0; at < 24 + names;) {        /* name=value, the names rising */
+        uint64_t q = at, e = at;
+        while (s[e] != '\n') { if (s[e] < 32 || s[e] == 127) goto no; e++; }
+        while (q < e && s[q] != '=') q++;
+        if (q == e || q == at) goto no;
+        if (was) {
+            uint64_t k = 0, m = q - at < wn ? q - at : wn;
+            while (k < m && s[was + k] == s[at + k]) k++;
+            if (k == m ? q - at <= wn : s[was + k] > s[at + k]) goto no;
+        }
+        for (uint64_t k = at; k < e;) {                                  /* UTF-8, without U+0080 .. U+009F */
+            unsigned x = s[k], more = x < 0x80 ? 0 : x >= 0xC2 && x < 0xE0 ? 1 : (x & 0xF0) == 0xE0 ? 2 : x >= 0xF0 && x < 0xF5 ? 3 : 9;
+            if (more == 9 || more > e - k - 1) goto no;
+            uint32_t v = more == 0 ? x : x & (0x3Fu >> more);
+            for (unsigned j = 1; j <= more; j++) { if ((s[k + j] & 0xC0) != 0x80) goto no; v = v << 6 | (s[k + j] & 0x3F); }
+            if ((more == 1 && v < 0xA0) || (more == 2 && (v < 0x800 || (v >= 0xD800 && v < 0xE000))) || (more == 3 && (v < 0x10000 || v > 0x10FFFF))) goto no;
+            k += 1 + more;
+        }
+        was = at; wn = q - at; at = e + 1;
+    }
+    bad = "SIG5: signatures";
+    for (uint64_t k = list; k < end; k += 104)
+        if (v5c_le(s + k + 96, 8) != 1 || (k > list && memcmp(s + k - 104, s + k, 32) >= 0)) goto no;
+    return (int64_t)(len - n);
+no:
+    if (err && errlen) snprintf(err, errlen, "%s", bad);
+    return -1;
+}
 int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
     CALL(f, err, errlen);
     V5cBuf h = at(&c, f, 0, 344);

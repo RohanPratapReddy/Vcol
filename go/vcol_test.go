@@ -31,6 +31,25 @@ func TestOpenSafe(t *testing.T) {
 			t.Fatalf("OpenSafe: %v, signed by %q", err, by)
 		}
 		tbl.Close()
+		x, secret := filepath.Join(t.TempDir(), "x.vcolx"), []byte("0123456789abcdef0123456789abcdef")
+		if err := Seal(good, x, secret); err != nil {
+			t.Fatal(err)
+		}
+		for _, parts := range []bool{false, true} {
+			tbl, _, _, err := OpenSafeWith(x, SafeOptions{Secret: secret, Parts: parts})
+			if err != nil || tbl.Rows() != 300 {
+				t.Fatalf("OpenSafeWith: %v", err)
+			}
+			tbl.Close()
+		}
+		if tbl, err := OpenSealed(x, secret); err != nil || tbl.Rows() != 300 {
+			t.Fatalf("OpenSealed: %v", err)
+		} else {
+			tbl.Close()
+		}
+		if _, err := OpenSealed(x, make([]byte, 32)); err == nil {
+			t.Fatal("another secret")
+		}
 	}
 	bad := filepath.Join(t.TempDir(), "bad.vcol")
 	if err := os.WriteFile(bad, []byte("not a file"), 0o644); err != nil {

@@ -102,6 +102,58 @@ fn c_path(path: impl AsRef<Path>) -> Result<CString> {
     CString::new(s).map_err(|_| VcolError("path contains NUL byte".to_string()))
 }
 
+/// How a file from others is opened ([`Table::open_safe_with`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SafeOptions<'a> {
+    /// Public key files, one of which must have signed the file: inside it ([`sign_inside`]), or in `path` + ".sig". Empty: not asked for.
+    pub keys: &'a [&'a Path],
+    /// The name that must be signed, inside.
+    pub file: Option<&'a str>,
+    /// The lowest signed version; 0: any.
+    pub min_version: u64,
+    /// The file is encrypted with these bytes.
+    pub secret: Option<&'a [u8; 32]>,
+    /// A file with hashes is not read whole: every group of rows is checked when it is read.
+    pub parts: bool,
+    pub no_nan: bool,
+}
+/// Who signed a file, and the names and values that the block inside it signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signer {
+    pub key: String,
+    pub signed: Vec<(String, String)>,
+}
+
+fn optional(s: Option<&str>) -> Result<Option<CString>> {
+    s.map(|s| CString::new(s).map_err(|_| VcolError("text contains NUL byte".to_string()))).transpose()
+}
+/// Signs a safe file with a block behind it, and a name, a time ("now" or `YYYY-MM-DDTHH:MM:SSZ`) and a version with it. -> the fingerprint of the key.
+pub fn sign_inside(path: impl AsRef<Path>, private_key: impl AsRef<Path>, password: Option<&str>, file: Option<&str>, time: Option<&str>, version: Option<i64>) -> Result<String> {
+    let (p, k, w, f, t) = (c_path(path)?, c_path(private_key)?, optional(password)?, optional(file)?, optional(time)?);
+    let at = |s: &Option<CString>| s.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+    let (mut err, mut fp) = ([0 as c_char; 512], [0 as c_char; 65]);
+    let rc = unsafe { vcol_sys::w5_sign_inside(p.as_ptr(), k.as_ptr(), at(&w), at(&f), at(&t), version.unwrap_or(-1), fp.as_mut_ptr(), err.as_mut_ptr(), err.len()) };
+    if rc != 0 {
+        return Err(err_from_buf(&err));
+    }
+    Ok(unsafe { CStr::from_ptr(fp.as_ptr()) }.to_string_lossy().into_owned())
+}
+/// Takes the signatures inside a file off.
+pub fn sign_remove(path: impl AsRef<Path>) -> Result<()> {
+    let (p, mut err) = (c_path(path)?, [0 as c_char; 512]);
+    if unsafe { vcol_sys::w5_sign_remove(p.as_ptr(), err.as_mut_ptr(), err.len()) } != 0 { Err(err_from_buf(&err)) } else { Ok(()) }
+}
+/// Encrypts a file. It hides the file; who made it is what a signature says.
+pub fn seal(path: impl AsRef<Path>, out: impl AsRef<Path>, secret: &[u8; 32]) -> Result<()> {
+    let (p, o, mut err) = (c_path(path)?, c_path(out)?, [0 as c_char; 512]);
+    if unsafe { vcol_sys::w5_seal(p.as_ptr(), o.as_ptr(), secret.as_ptr(), err.as_mut_ptr(), err.len()) } != 0 { Err(err_from_buf(&err)) } else { Ok(()) }
+}
+/// Decrypts it again into a file.
+pub fn unseal(path: impl AsRef<Path>, out: impl AsRef<Path>, secret: &[u8; 32]) -> Result<()> {
+    let (p, o, mut err) = (c_path(path)?, c_path(out)?, [0 as c_char; 512]);
+    if unsafe { vcol_sys::w5_unseal(p.as_ptr(), o.as_ptr(), secret.as_ptr(), err.as_mut_ptr(), err.len()) } != 0 { Err(err_from_buf(&err)) } else { Ok(()) }
+}
+
 pub struct Table {
     ptr: *mut vcol_sys::W5Many,
 }
@@ -135,20 +187,42 @@ impl Table {
     /// A file from anyone (written with `safe`): the reader in Rust checks every byte and value of a private copy before C code sees it.
     /// `keys`: public key files, one of which must have signed it (`path` + ".sig"); empty: not asked for. -> the table and the key that signed.
     pub fn open_safe(path: impl AsRef<Path>, keys: &[&Path]) -> Result<(Self, Option<String>)> {
+        Self::open_safe_with(path, &SafeOptions { keys, ..Default::default() }).map(|(t, s)| (t, s.map(|s| s.key)))
+    }
+
+    /// The same with more to ask for: a signed name and version, an encrypted file, reading in parts.
+    pub fn open_safe_with(path: impl AsRef<Path>, options: &SafeOptions) -> Result<(Self, Option<Signer>)> {
         let cp = c_path(path)?;
-        let keys = keys.iter().map(c_path).collect::<Result<Vec<_>>>()?;
+        let keys = options.keys.iter().map(c_path).collect::<Result<Vec<_>>>()?;
         let list: Vec<*const c_char> = keys.iter().map(|k| k.as_ptr()).collect();
+        let file = options.file.map(c_path).transpose()?;
+        let mut names = vec![0 as c_char; 4097];
         let o = vcol_sys::W5SafeOpt {
             keys: if list.is_empty() { ptr::null() } else { list.as_ptr() }, nkeys: list.len() as u32, sig_path: ptr::null(), schema: ptr::null(),
-            limits: vcol_sys::VuLimits { max_file_bytes: 0, max_rows: 0, max_decoded: 0, max_columns: 0 }, parts: 0, no_nan: 0,
+            limits: vcol_sys::VuLimits { max_file_bytes: 0, max_rows: 0, max_decoded: 0, max_columns: 0 }, parts: options.parts.into(), no_nan: options.no_nan.into(),
+            secret: options.secret.map_or(ptr::null(), |s| s.as_ptr()), file: file.as_ref().map_or(ptr::null(), |f| f.as_ptr()), min_version: options.min_version,
+            attributes: names.as_mut_ptr(),
         };
         let (mut err, mut fp) = ([0 as c_char; 512], [0 as c_char; 65]);
         let ptr = unsafe { vcol_sys::w5set_open_safe(cp.as_ptr(), &o, fp.as_mut_ptr(), err.as_mut_ptr(), err.len()) };
         if ptr.is_null() {
             return Err(err_from_buf(&err));
         }
-        let by: String = fp.iter().take_while(|&&c| c != 0).map(|&c| c as u8 as char).collect();
-        Ok((Self { ptr }, (!by.is_empty()).then_some(by)))
+        let text = |b: &[c_char]| String::from_utf8_lossy(&b.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>()).into_owned();
+        let key = text(&fp);
+        let signed = text(&names).lines().filter_map(|l| l.split_once('=')).map(|(n, v)| (n.to_owned(), v.to_owned())).collect();
+        Ok((Self { ptr }, (!key.is_empty()).then_some(Signer { key, signed })))
+    }
+
+    /// An encrypted file of our own ([`seal`]). Nothing decrypted goes to the disk. For files from others: [`Table::open_safe_with`].
+    pub fn open_sealed(path: impl AsRef<Path>, secret: &[u8; 32]) -> Result<Self> {
+        let cp = c_path(path)?;
+        let mut err = [0 as c_char; 256];
+        let ptr = unsafe { vcol_sys::w5set_open_sealed(cp.as_ptr(), secret.as_ptr(), 2, err.as_mut_ptr(), err.len()) };
+        if ptr.is_null() {
+            return Err(err_from_buf(&err));
+        }
+        Ok(Self { ptr })
     }
 
     /// The table as it was right before change `version` (0: as it is now).
@@ -1150,6 +1224,15 @@ mod tests {
         if good.exists() {
             let (t, by) = Table::open_safe(&good, &[]).unwrap();
             assert_eq!((t.rows(), by), (300, None));
+            let tmp = std::env::temp_dir().join(format!("vcol_sealed_{}.vcolx", std::process::id()));
+            seal(&good, &tmp, &[7; 32]).unwrap();
+            assert!(Table::open_safe_with(&tmp, &SafeOptions { secret: Some(&[8; 32]), ..Default::default() }).is_err());
+            assert_eq!(Table::open_safe_with(&tmp, &SafeOptions { secret: Some(&[7; 32]), parts: true, ..Default::default() }).unwrap().0.rows(), 300);
+            assert_eq!(Table::open_sealed(&tmp, &[7; 32]).unwrap().rows(), 300);
+            unseal(&tmp, &tmp, &[7; 32]).unwrap();
+            assert_eq!(std::fs::read(&tmp).unwrap(), std::fs::read(&good).unwrap());
+            assert!(sign_inside(&tmp, &tmp, None, None, Some("now"), None).is_err() && sign_remove(&tmp).is_err());
+            std::fs::remove_file(&tmp).unwrap();
         }
     }
 

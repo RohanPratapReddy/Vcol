@@ -5,6 +5,10 @@
 #if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 1                 /* printf of long double and long long as everywhere else */
 #endif
+/* checks of the C library in calls like memcpy, where the compiler has not chosen a level itself */
+#if defined(__OPTIMIZE__) && !defined(_FORTIFY_SOURCE) && !defined(_WIN32) && !defined(__SANITIZE_ADDRESS__) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#define _FORTIFY_SOURCE 2
+#endif
 #define ZDICT_STATIC_LINKING_ONLY
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +30,8 @@
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
 #endif
+#include <openssl/hmac.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -12104,6 +12110,8 @@ struct V5File {
 };
 static _Thread_local int v5_alone;                          /* this thread is one of many already: it starts no others */
 
+static _Thread_local char v5_io_why[300];                   /* why a callback refused to give bytes: what the reader in Rust says about a piece of a file */
+static inline const char *cannot(const V5File *f) { return f->has_io && v5_io_why[0] ? v5_io_why : "cannot read the file"; }
 static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
     if (off > f->len || n > f->len - off) return -1;
     f->reads++; f->read_bytes += n;
@@ -12232,7 +12240,7 @@ static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) 
     uint8_t *z = (uint8_t *)malloc(m->stored ? m->stored : 1), *d = NULL, dg[32];
     uint16_t *cum = NULL; uint8_t *slot = NULL;
     if (!z) FAIL("out of memory");
-    if (src_read(f, m->off, m->stored, z)) FAIL("cannot read the file");
+    if (src_read(f, m->off, m->stored, z)) FAIL("%s", cannot(f));
     v9_sha256(z, m->stored, dg);
     if (!SUMS_OFF && memcmp(dg, m->sha, 32)) FAIL("model digest mismatch");
     if (m->packing) {
@@ -12886,7 +12894,7 @@ static inline int load_tables(V5File *f, v5f_Part *p, char *err, size_t errlen) 
     uint8_t *t = (uint8_t *)malloc(p->blobs ? p->blobs : 1);
     uint32_t *cut = NULL;
     if (!t) FAIL("out of memory");
-    if (src_read(f, p->off, p->blobs, t)) FAIL("cannot read the file");
+    if (src_read(f, p->off, p->blobs, t)) FAIL("%s", cannot(f));
     uint64_t unit = 1ull << p->su, at = 0, total = p->len - p->blobs;
     for (uint32_t q = 0; q < p->nchunks; q++) {                 /* ends rise and stay inside the block */
         uint32_t j = q & 255, n = p->nchunks - (q - j) < 256 ? p->nchunks - (q - j) : 256;
@@ -13040,7 +13048,7 @@ static inline int load_chunk(V5File *f, uint32_t col, uint64_t row, uint8_t *to,
         } else {
             free(f->blob_own);
             if (!(f->blob_own = (uint8_t *)malloc(clen ? clen : 1))) RFAIL("out of memory");
-            if (v5_stream_read(f, where, clen, f->blob_own)) RFAIL("cannot read the file");
+            if (v5_stream_read(f, where, clen, f->blob_own)) RFAIL("%s", cannot(f));
             f->blob = f->blob_own;
         }
     }
@@ -13228,7 +13236,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     f->hlen = hlen; f->dstart = dstart; f->moff = moff; f->mlen = mlen;
     f->head = (uint8_t *)malloc(dstart); f->master = (uint8_t *)malloc(mlen); f->dctx = ZSTD_createDCtx();
     if (!f->head || !f->master || !f->dctx) FAIL("out of memory");
-    if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("cannot read the file");
+    if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("%s", cannot(f));
     const uint8_t *h = f->head, *m = f->master;
     if (!vcol_hdr_prefix_ok(h) || r64(h + VCOL_OFF_TOTAL) != len || r64(h + VCOL_OFF_HLEN) != hlen) FAIL("bad header");
     if (memcmp(h + hlen, ft, FOOT) != 0) FAIL("leading footer mismatch");
@@ -13367,7 +13375,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     f->pa = (uint8_t *)malloc(f->pa_len ? f->pa_len : 1);
     f->progs = (const uint8_t **)malloc((nprogs + 1) * sizeof *f->progs); f->plists = (uint32_t *)malloc((refs + 1) * 4);
     if (!f->pa || !f->progs || !f->plists) FAIL("out of memory");
-    if (src_read(f, f->pa_off, f->pa_len, f->pa)) FAIL("cannot read the file");
+    if (src_read(f, f->pa_off, f->pa_len, f->pa)) FAIL("%s", cannot(f));
     if (!SUMS_OFF && crc_of(0, f->pa, f->pa_len) != v5f_r32(m + 12)) FAIL("program CRC mismatch");
 
     /* the partitions of one column touch, do not overlap and cover its rows */
@@ -26589,6 +26597,7 @@ struct W5R {
     uint32_t next;
     const uint8_t *xtn; uint64_t xlen;
     uint8_t *bytes;                /* its image, when it is not read from a file */
+    int judge;                     /* a safe file that is read in parts: what one piece of it cannot show is checked on the values */
     uint8_t *jpeg;                 /* columns whose JPEG files may be in the smaller form (extension vcol.jpeg), or NULL */
 };
 
@@ -27400,8 +27409,24 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
     }
     return 0;
 }
+/* a null has the value 0 or no bytes, and every text is UTF-8 (SPEC-SAFE.md 3) */
+static int judged(const V5Col *c, const W5Val *o, char *err, size_t errlen) {
+    if (o->kind == W5V_BYTES) {
+        for (uint64_t q = 0; q < o->rows; q++) {
+            uint64_t a = q ? o->ends[q - 1] : 0, n = o->ends[q] - a;
+            NEED(!n || !o->valid || o->valid[q], "3: a value under a null");
+            NEED(c->dtype != 0x90 || wj_utf8(o->bytes + a, n), "3: text that is not UTF-8");
+        }
+    } else if (o->valid && o->data && o->kind != W5V_DATETIME) {
+        uint64_t w = (uint64_t)o->w;
+        for (uint32_t d = 0; o->kind == W5V_ARRAY && d < o->ndim; d++) w *= o->shape[d];
+        for (uint64_t q = 0; q < o->rows; q++) NEED(o->valid[q] || zero(o->data + q * w, w), "3: a value under a null");
+    }
+    return 0;
+}
 int w5r_col_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen) {
     int rc = rd_values(r, i, start, count, out, err, errlen);
+    if (!rc && r->judge) rc = judged(&r->c[i], out, err, errlen);
     if (rc) w5v_free(out);
     return rc;
 }
@@ -29216,9 +29241,13 @@ static inline int box_fail(char *err, size_t errlen, const char *f, ...) {
 static inline void *box_xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fputs("vcol: out of memory\n", stderr); abort(); } return p; }
 static inline void *box_xcalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fputs("vcol: out of memory\n", stderr); abort(); } return p; }
 static inline uint32_t box_crc(const uint8_t *p, uint64_t n) {
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    (void)p; (void)n; return 0;                                           /* changed bytes get through; such files are made and read by fuzz builds alone */
+#else
     uLong c = crc32(0, Z_NULL, 0);
     while (n) { uInt k = n > (1u << 30) ? 1u << 30 : (uInt)n; c = crc32(c, p, k); p += k; n -= k; }
     return (uint32_t)c;
+#endif
 }
 static inline uint64_t box_g64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint32_t box_g32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -36638,69 +36667,479 @@ static W5Many *sf_table(W5R *r, int profile) {
     w5set_build_colmap(s);
     return s;
 }
-/* the reader in Rust sees the bytes before any code here does. Only SHA-256 comes from here, for its speed: it reads the bytes as numbers and nothing else. -> -1 refused; 0 every
- * byte and value was checked; 1 the function says that it checked nothing (that of tests/safe.c, which tests the rules in C): then all of it is checked here */
-static void sf_hash(const uint8_t *p, size_t n, uint8_t out[32]) { v9_sha256(p, n, out); }
-static int sf_rust(const uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
-#ifdef VCOL_SAFE_RUST
-    VcolSafeLimits l = {o->limits.max_file_bytes ? o->limits.max_file_bytes : len, o->limits.max_rows, o->limits.max_columns, o->limits.max_decoded, o->no_nan != 0};
-    char e[300] = "";
-    int rc = vcol_safe_check(b, (size_t)len, &l, sf_hash, e, sizeof e);
-    return rc == 0 || rc == 1 ? rc : box_fail(err, errlen, "%s", e[0] ? e : "not a safe file");
+/* ---- the signature inside, SIG5 (SPEC-SAFE.md 6.1) */
+#define SIG5_LIST 104u
+#define SIG5_MOST (24 + 4096 + 8 * 104 + 24)
+/* length of the block at the end of a file, 0: there is none, -1: a bad one */
+static int64_t sig5_len(const uint8_t *b, uint64_t len) {
+    if (len < 24 || memcmp(b + len - 8, "5GIS5GIS", 8)) return 0;
+    uint64_t n = r64(b + len - 24);
+    return n < 24 + 104 + 24 || n > SIG5_MOST || n % 8 || n >= len ? -1 : (int64_t)n;
+}
+static int sig5_names(const uint8_t *a, uint64_t n) {                  /* lines name=value in rising order, UTF-8 without control characters */
+    if (!n) return 1;
+    if (a[n - 1] != '\n' || !wj_utf8(a, n)) return 0;
+    const uint8_t *was = NULL; uint64_t wn = 0;
+    for (uint64_t at = 0; at < n;) {
+        const uint8_t *l = a + at, *e = (const uint8_t *)memchr(l, '\n', n - at), *q = (const uint8_t *)memchr(l, '=', (size_t)(e - l));
+        if (!q || q == l) return 0;
+        for (const uint8_t *x = l; x < e; x++) if (*x < 32 || *x == 127 || (*x == 0xC2 && x[1] >= 0x80 && x[1] < 0xA0)) return 0;
+        uint64_t k = (uint64_t)(q - l), m = k < wn ? k : wn;
+        int c = was ? memcmp(was, l, m) : -1;
+        if (c > 0 || (!c && wn >= k)) return 0;
+        was = l; wn = k; at = (uint64_t)(e - a) + 1;
+    }
+    return 1;
+}
+static void sig5_message(const uint8_t *b, uint64_t image, const uint8_t *at, uint64_t an, const uint8_t id[32], uint8_t m[152]) {
+    uint64_t hlen = r64(b + VCOL_OFF_HLEN);
+    static const uint8_t z[8], one[4] = {1};
+    static const uint32_t ecc[3] = {VCOL_OFF_HDR_ECC, VCOL_OFF_META_ECC, VCOL_OFF_DATA_ECC};
+    Sha s; sha_init_big(&s);
+    uint64_t from = 0;
+    for (int k = 0; k < 3; k++) { sha_update(&s, b + from, ecc[k] - from); sha_update(&s, z, 8); from = ecc[k] + 8; }
+    sha_update(&s, b + from, hlen - from);
+    memcpy(m, "vcol-sig-v2", 12); memcpy(m + 12, one, 4); memcpy(m + 16, &image, 8);
+    sha_final(&s, m + 24);
+    v9_sha256(at, an, m + 56); memcpy(m + 88, id, 32); v9_sha256(b + image - 72, 72, m + 120);
+}
+/* the form of a block, and that the signature of one trusted key in it is right; every trusted one that is there must be. For the tests of the rules in C, and before a
+ * signature is added (nkeys 0). A file that is opened is judged by the reader in Rust */
+static int sig5_check(const uint8_t *b, uint64_t len, const char *const *keys, uint32_t nkeys, char fp[65], char *err, size_t errlen) {
+    int64_t bl = sig5_len(b, len);
+    if (bl <= 0) return box_fail(err, errlen, bl ? "signature: a block of a wrong length" : "signature: the file has none");
+    uint64_t image = len - (uint64_t)bl, n, an;
+    const uint8_t *s = b + image;
+    n = v5f_r16(s + 6); an = v5f_r32(s + 16);
+    if (memcmp(s, "SIG5\1\0", 6) || !n || n > 8 || r64(s + 8) != image || an > 4096 || v5f_r32(s + 20) || (uint64_t)bl != 24 + up8(an) + 104 * n + 24 || v5f_r32(s + bl - 12) ||
+        v5_crc(0, s, (uint64_t)bl - 16) != v5f_r32(s + bl - 16) || !zero(s + 24 + an, up8(an) - an) || !sig5_names(s + 24, an) || image < FIXED_HDR + FOOT || r64(b + VCOL_OFF_HLEN) > image - FOOT || r64(b + VCOL_OFF_HLEN) < FIXED_HDR)
+        return box_fail(err, errlen, "signature: a malformed block");
+    int found = 0;
+    for (uint64_t k = 0; k < n; k++) {
+        const uint8_t *e = s + 24 + up8(an) + 104 * k;
+        if (v5f_r16(e + 96) != 1 || !zero(e + 98, 6) || (k && memcmp(e - 104, e, 32) >= 0)) return box_fail(err, errlen, "signature: a malformed block");
+        char id[65]; hex(e, 32, id);
+        for (uint32_t j = 0; j < nkeys; j++) {
+            char f[65]; EVP_PKEY *p = load(keys[j], 0, NULL, err, errlen);
+            if (!p) return -1;
+            int mine = !fingerprint(p, f) && !strcmp(f, id), ok = 1;
+            if (mine) {
+                uint8_t m[152]; EVP_MD_CTX *c = EVP_MD_CTX_new();
+                sig5_message(b, image, s + 24, an, e, m);
+                ok = c && EVP_DigestVerifyInit(c, NULL, NULL, NULL, p) == 1 && EVP_DigestVerify(c, e + 32, 64, m, 152) == 1;
+                EVP_MD_CTX_free(c);
+                if (ok && !found && fp) memcpy(fp, id, 65);
+                found = 1;
+            }
+            EVP_PKEY_free(p);
+            if (!ok) return box_fail(err, errlen, "signature: it does not verify");
+        }
+    }
+    return !nkeys || found ? 0 : box_fail(err, errlen, "signature: the file is not signed by a key that is trusted");
+}
+
+/* a new file in the place of path, on the disk before it gets its name */
+typedef struct { int fd; char tmp[4200]; const char *path; } NewFile;
+static int new_file(NewFile *o, const char *path, int mode, char *err, size_t errlen) {
+    uint8_t q[8];
+    if (v9_random_bytes(q, 8)) return box_fail(err, errlen, "no random bytes");
+    o->path = path;
+    if ((size_t)snprintf(o->tmp, sizeof o->tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]) >= sizeof o->tmp) return box_fail(err, errlen, "the path is too long");
+    o->fd = v9_open(o->tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, mode);
+    return o->fd < 0 ? box_fail(err, errlen, "%s: %s", o->tmp, strerror(errno)) : 0;
+}
+static int new_put(NewFile *o, const uint8_t *p, uint64_t n) {
+    while (n) {
+        int64_t k = v9_write(o->fd, p, (size_t)(n > (1u << 30) ? 1u << 30 : n));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        p += k; n -= (uint64_t)k;
+    }
+    return 0;
+}
+static int new_done(NewFile *o, int bad, char *err, size_t errlen) {     /* bad: errno says why, or err is written already */
+    int why = errno, said = bad > 1;
+    if (!bad && v9_fsync(o->fd)) { bad = 1; why = errno; }
+    if (v9_close_fd(o->fd) && !bad) { bad = 1; why = errno; }
+    if (!bad && v9_rename_replace(o->tmp, o->path)) { bad = 1; why = errno; }
+    if (!bad) return 0;
+    v9_unlink(o->tmp);
+    return said ? -1 : box_fail(err, errlen, "%s: %s", o->path, strerror(why ? why : EIO));
+}
+static uint8_t *sf_load(const char *path, uint64_t most, uint64_t *len, char *err, size_t errlen);
+static int mode_of(const char *path) {                                  /* the permissions of a file that is replaced stay as they are */
+#ifdef _WIN32
+    (void)path; return 0644;
 #else
-    (void)b; (void)len; (void)o; (void)sf_hash;
-    return box_fail(err, errlen, "this library was built without the safe reader in Rust, so it opens no files from others");
+    struct stat st; return stat(path, &st) ? 0644 : (int)(st.st_mode & 0777);
 #endif
 }
-W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
-    static const W5SafeOpt none;
-    if (!o) o = &none;
+
+static int sig5_by(const void *a, const void *b) { return memcmp(a, b, 32); }
+int w5_sign_inside(const char *path, const char *key, const char *password, const char *file, const char *when, int64_t version, char fp[65], char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
-    int here = sf_rust(b, len, o, err, errlen);
-    if (here < 0) { free(b); return NULL; }
-    if (len >= 72 && !memcmp(b + len - 8, "TRLCVCLV", 8)) { sf_no(err, errlen, "S1: a table with changes or a database; compact it or write it again"); free(b); return NULL; }
-    if (len >= 72 && !memcmp(b + len - 8, "CEFVCEFV", 8)) { sf_no(err, errlen, "S1: it has an error correction block"); free(b); return NULL; }
-    V5File *f = (V5File *)calloc(1, sizeof *f);
-    if (!f) { free(b); box_fail(err, errlen, "out of memory"); return NULL; }
-    f->owned = b; f->mem = b; f->len = len; f->fd = -1;
-    if (!(f = open_common(f, 0 | V5_KNOWS, err, errlen))) return NULL;
+    char now[32], line[4200] = "";
+    if (when && !strcmp(when, "now")) {
+        time_t t = time(NULL); struct tm g;
+#ifdef _WIN32
+        gmtime_s(&g, &t);
+#else
+        gmtime_r(&t, &g);
+#endif
+        strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", &g); when = now;
+    }
+    if (when) {
+        static const char form[] = "dddd-dd-ddTdd:dd:ddZ";
+        int ok = strlen(when) == 20;
+        for (int k = 0; ok && k < 20; k++) ok = form[k] == 'd' ? when[k] >= '0' && when[k] <= '9' : when[k] == form[k];
+        if (!ok) return box_fail(err, errlen, "time is written as YYYY-MM-DDTHH:MM:SSZ");
+    }
+    uint8_t block[SIG5_MOST] = {0}, *at = block + 24;
+    uint64_t an = 0, len = 0, n = 0;
+    int l = 0;
+    if (file) l += snprintf(line + l, sizeof line - (size_t)l, "file=%s\n", file);
+    if (when && l < 4096) l += snprintf(line + l, sizeof line - (size_t)l, "time=%s\n", when);
+    if (version >= 0 && l < 4096) l += snprintf(line + l, sizeof line - (size_t)l, "version=%lld\n", (long long)version);
+    if (l > 4096 || !sig5_names((const uint8_t *)line, (uint64_t)l) || (file && strchr(file, '\n'))) return box_fail(err, errlen, "a signed name is too long or has control characters");
+    an = (uint64_t)l; memcpy(at, line, an);
+    /* only a file that the safe reader accepts is signed */
+    W5SafeOpt o = {.limits = {.max_file_bytes = 1ull << 40}};
+    W5Many *s = w5set_open_safe(path, &o, NULL, err, errlen);
+    if (!s) return -1;
+    w5set_close(s);
+    EVP_PKEY *k = load(key, 1, password, err, errlen);
+    if (!k) return -1;
+    int rc = -1;
+    uint8_t *b = sf_load(path, 1ull << 40, &len, err, errlen), id[32], raw[32], m[152];
+    size_t rl = 32, sl = 64;
+    char f[65];
+    if (!b) goto out;
+    int64_t bl = sig5_len(b, len);
+    uint64_t image = len;
+    uint8_t had[8][104];
+    if (bl) {
+        if (sig5_check(b, len, NULL, 0, NULL, err, errlen)) goto out;
+        image = len - (uint64_t)bl;
+        const uint8_t *q = b + image; uint64_t qn = v5f_r32(q + 16);
+        if (an && (an != qn || memcmp(at, q + 24, an))) { box_fail(err, errlen, "the file is signed with another name, time or version: take these signatures off first, or give none"); goto out; }
+        memset(at, 0, an); memcpy(at, q + 24, qn); an = qn;
+        n = v5f_r16(q + 6); memcpy(had, q + 24 + up8(qn), 104 * n);
+    }
+    if (EVP_PKEY_get_raw_public_key(k, raw, &rl) != 1 || rl != 32 || fingerprint(k, f)) { box_fail(err, errlen, "cannot read the public key"); goto out; }
+    v9_sha256(raw, 32, id);
+    uint64_t me = 0;
+    while (me < n && memcmp(had[me], id, 32)) me++;                      /* the same key again: its signature is replaced */
+    if (me == 8) { box_fail(err, errlen, "a file has at most 8 signatures"); goto out; }
+    memset(had[me], 0, 104); memcpy(had[me], id, 32); had[me][96] = 1;
+    if (me == n) n++;
+    sig5_message(b, image, at, an, id, m);
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = c && EVP_DigestSignInit(c, NULL, NULL, NULL, k) == 1 && EVP_DigestSign(c, had[me] + 32, &sl, m, 152) == 1 && sl == 64;
+    EVP_MD_CTX_free(c);
+    if (!ok) { box_fail(err, errlen, "cannot sign"); goto out; }
+    qsort(had, n, 104, sig5_by);
+    uint64_t total = 24 + up8(an) + 104 * n + 24; uint32_t v;
+    memcpy(block, "SIG5\1", 5); block[6] = (uint8_t)n; memcpy(block + 8, &image, 8); v = (uint32_t)an; memcpy(block + 16, &v, 4);
+    memcpy(block + 24 + up8(an), had, 104 * n);
+    memcpy(block + total - 24, &total, 8); v = v5_crc(0, block, total - 16); memcpy(block + total - 16, &v, 4); memcpy(block + total - 8, "5GIS5GIS", 8);
+    NewFile w;
+    if (new_file(&w, path, mode_of(path), err, errlen)) goto out;
+    rc = new_done(&w, new_put(&w, b, image) || new_put(&w, block, total), err, errlen);
+    if (!rc && fp) memcpy(fp, f, 65);
+out:
+    EVP_PKEY_free(k); free(b);
+    return rc;
+}
+int w5_sign_remove(const char *path, char *err, size_t errlen) {
+    uint64_t len;
+    if (err && errlen) err[0] = 0;
+    uint8_t *b = sf_load(path, 1ull << 40, &len, err, errlen);
+    if (!b) return -1;
+    int rc = sig5_check(b, len, NULL, 0, NULL, err, errlen);
+    NewFile w;
+    if (!rc && !(rc = new_file(&w, path, mode_of(path), err, errlen))) rc = new_done(&w, new_put(&w, b, len - (uint64_t)sig5_len(b, len)), err, errlen);
+    free(b);
+    return rc;
+}
+
+/* ---- encrypted files, .vcolx (SPEC-SAFE.md 7) */
+#define SEAL_HEAD 80
+#define SEAL_FRAME 65536u
+#define SEAL_TAG 16u
+static const uint8_t seal_start[16] = "VCOLSEAL\1\0\1\20\0\0\0";
+typedef struct { int fd; uint8_t head[SEAL_HEAD]; EVP_CIPHER_CTX *c; uint64_t frames, size, now; uint8_t *in, *plain; uint32_t have; } Sealed;
+static int seal_key(const uint8_t secret[32], const uint8_t salt[32], const char *what, uint8_t out[32]) {     /* HKDF-SHA256, one block of output */
+    uint8_t prk[32], info[32]; unsigned n = 32; size_t l = strlen(what);
+    memcpy(info, what, l); info[l] = 1;
+    int ok = HMAC(EVP_sha256(), salt, 32, secret, 32, prk, &n) && HMAC(EVP_sha256(), prk, 32, info, l + 1, out, &n);
+    OPENSSL_cleanse(prk, 32);
+    return ok ? 0 : -1;
+}
+/* one frame; enc: n bytes of text -> n + 16, else back. -1: the tag is wrong */
+static int seal_frame(EVP_CIPHER_CTX *c, int enc, const uint8_t head[SEAL_HEAD], uint64_t k, int last, const uint8_t *in, uint32_t n, uint8_t *out) {
+    uint8_t nonce[12] = {0}; int l, e;
+    memcpy(nonce, &k, 8); nonce[8] = last != 0;
+    if (EVP_CipherInit_ex(c, NULL, NULL, NULL, nonce, enc) != 1 || EVP_CipherUpdate(c, NULL, &l, head, SEAL_HEAD) != 1) return -1;
+    if (!enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, SEAL_TAG, (void *)(uintptr_t)(in + n)) != 1) return -1;
+    if (EVP_CipherUpdate(c, out, &l, in, (int)n) != 1 || EVP_CipherFinal_ex(c, out + l, &e) != 1) return -1;
+    return enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, SEAL_TAG, out + n) != 1 ? -1 : 0;
+}
+static EVP_CIPHER_CTX *seal_cipher(const uint8_t secret[32], const uint8_t salt[32], int enc) {
+    uint8_t key[32];
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    if (c && (seal_key(secret, salt, "vcol-seal-v1 data", key) || EVP_CipherInit_ex(c, EVP_chacha20_poly1305(), NULL, key, NULL, enc) != 1)) { EVP_CIPHER_CTX_free(c); c = NULL; }
+    OPENSSL_cleanse(key, 32);
+    return c;
+}
+static int64_t read_full(int fd, uint8_t *p, uint64_t n, uint64_t off) {     /* fewer only at the end of the file */
+    uint64_t at = 0;
+    while (at < n) {
+        int64_t k = v9_pread(fd, p + at, (size_t)(n - at), off + at);
+        if (k < 0 && errno == EINTR) continue;
+        if (k < 0) return -1;
+        if (!k) break;
+        at += (uint64_t)k;
+    }
+    return (int64_t)at;
+}
+static void sealed_close(void *ctx) {
+    Sealed *s = (Sealed *)ctx;
+    if (!s) return;
+    if (s->fd >= 0) v9_close_fd(s->fd);
+    EVP_CIPHER_CTX_free(s->c);
+    if (s->plain) OPENSSL_cleanse(s->plain, SEAL_FRAME);
+    free(s->in); free(s->plain); free(s);
+}
+static int sealed_frame(Sealed *s, uint64_t k) {
+    if (s->have && s->now == k) return 0;
+    s->have = 0;
+    int64_t n = read_full(s->fd, s->in, SEAL_FRAME + SEAL_TAG, SEAL_HEAD + k * (SEAL_FRAME + SEAL_TAG));
+    uint64_t want = k + 1 < s->frames ? SEAL_FRAME : s->size - k * SEAL_FRAME;
+    if (n < 0 || (uint64_t)n != want + SEAL_TAG || seal_frame(s->c, 0, s->head, k, k + 1 == s->frames, s->in, (uint32_t)want, s->plain)) return -1;
+    s->now = k; s->have = (uint32_t)want;
+    return 0;
+}
+static Sealed *sealed_open(const char *path, const uint8_t secret[32], char *err, size_t errlen) {
+    Sealed *s = (Sealed *)calloc(1, sizeof *s);
+    V9Stat st; uint8_t check[32];
+    const char *why = "out of memory";
+    if (!s || !(s->in = (uint8_t *)malloc(SEAL_FRAME + SEAL_TAG)) || !(s->plain = (uint8_t *)malloc(SEAL_FRAME))) goto bad;
+    s->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (s->fd < 0 || v9_fstat(s->fd, &st)) { why = strerror(errno); goto bad; }
+    why = "encryption: not an encrypted vcol file, or of a version that is not known";
+    if (!V9_ISREG(st.st_mode) || st.st_size <= SEAL_HEAD + (int64_t)SEAL_TAG || read_full(s->fd, s->head, SEAL_HEAD, 0) != SEAL_HEAD || memcmp(s->head, seal_start, 16)) goto bad;
+    uint64_t body = (uint64_t)st.st_size - SEAL_HEAD, full = SEAL_FRAME + SEAL_TAG;
+    if ((body - 1) % full < SEAL_TAG) { why = "encryption: a wrong length"; goto bad; }
+    s->frames = (body + full - 1) / full; s->size = body - SEAL_TAG * s->frames;
+    if (seal_key(secret, s->head + 16, "vcol-seal-v1 check", check) || CRYPTO_memcmp(check, s->head + 48, 32)) { why = "encryption: another key"; goto bad; }
+    if (!(s->c = seal_cipher(secret, s->head + 16, 0)) || sealed_frame(s, s->frames - 1)) { why = "encryption: a frame was changed"; goto bad; }      /* the last one proves the length */
+    return s;
+bad:
+    box_fail(err, errlen, "%s: %s", path, why);
+    sealed_close(s);
+    return NULL;
+}
+static int64_t sealed_pread(void *ctx, void *out, size_t n, uint64_t off) {
+    Sealed *s = (Sealed *)ctx;
+    if (off >= s->size) return 0;
+    v5_io_why[0] = 0;
+    if (sealed_frame(s, off / SEAL_FRAME)) { snprintf(v5_io_why, sizeof v5_io_why, "encryption: a frame was changed"); return -1; }
+    uint64_t skip = off % SEAL_FRAME, k = s->have - skip;
+    if (k > n) k = n;
+    memcpy(out, s->plain + skip, (size_t)k);
+    return (int64_t)k;
+}
+static int read_sealed_end(Sealed *s, uint8_t end[8]) {
+    for (int64_t at = 0, k; at < 8; at += k) if ((k = sealed_pread(s, end + at, (size_t)(8 - at), s->size - 8 + (uint64_t)at)) <= 0) return -1;
+    return 0;
+}
+static uint64_t sealed_size(void *ctx) { return ((Sealed *)ctx)->size; }
+
+int w5_seal(const char *path, const char *out, const uint8_t secret[32], char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    uint8_t head[SEAL_HEAD], *in = (uint8_t *)malloc(2 * SEAL_FRAME), *z = (uint8_t *)malloc(SEAL_FRAME + SEAL_TAG);
+    EVP_CIPHER_CTX *c = NULL;
+    NewFile w;
+    int rc = -1, fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }
+    memcpy(head, seal_start, 16);
+    if (!in || !z || v9_random_bytes(head + 16, 32) || seal_key(secret, head + 16, "vcol-seal-v1 check", head + 48) || !(c = seal_cipher(secret, head + 16, 1))) { box_fail(err, errlen, "cannot encrypt"); goto out; }
+    int64_t have = read_full(fd, in, SEAL_FRAME, 0);
+    if (have <= 0) { box_fail(err, errlen, "%s: %s", path, have ? strerror(errno) : "an empty file"); goto out; }
+    if (new_file(&w, out, 0600, err, errlen)) goto out;
+    int bad = new_put(&w, head, SEAL_HEAD);
+    for (uint64_t k = 0; !bad && have > 0; k++) {                       /* one frame ahead, to know which is the last */
+        int64_t next = have == SEAL_FRAME ? read_full(fd, in + SEAL_FRAME, SEAL_FRAME, (k + 1) * SEAL_FRAME) : 0;
+        if (next < 0) { bad = 1; break; }
+        if (seal_frame(c, 1, head, k, !next, in, (uint32_t)have, z)) { box_fail(err, errlen, "cannot encrypt"); bad = 2; break; }
+        bad = new_put(&w, z, (uint64_t)have + SEAL_TAG);
+        memcpy(in, in + SEAL_FRAME, (size_t)next); have = next;
+    }
+    rc = new_done(&w, bad < 0 ? 1 : bad, err, errlen);
+out:
+    if (fd >= 0) v9_close_fd(fd);
+    EVP_CIPHER_CTX_free(c);
+    if (in) OPENSSL_cleanse(in, 2 * SEAL_FRAME);
+    free(in); free(z);
+    return rc;
+}
+int w5_unseal(const char *path, const char *out, const uint8_t secret[32], char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    Sealed *s = sealed_open(path, secret, err, errlen);
+    if (!s) return -1;
+    NewFile w;
+    int rc = new_file(&w, out, 0600, err, errlen);
+    if (!rc) {
+        int bad = 0;
+        for (uint64_t k = 0; k < s->frames && !bad; k++) {
+            if (sealed_frame(s, k)) { box_fail(err, errlen, "%s: encryption: a frame was changed", path); bad = 2; }
+            else bad = new_put(&w, s->plain, s->have) ? 1 : 0;
+        }
+        rc = new_done(&w, bad, err, errlen);
+    }
+    sealed_close(s);
+    return rc;
+}
+W5Many *w5set_open_sealed(const char *path, const uint8_t secret[32], int profile, char *err, size_t errlen) {
+    if (err && errlen) err[0] = 0;
+    Sealed *s = sealed_open(path, secret, err, errlen);
+    if (!s) return NULL;
+    uint8_t end[8];
+    if (s->size < 8 || read_sealed_end(s, end) || !memcmp(end, "TRLCVCLV", 8)) { sealed_close(s); box_fail(err, errlen, "%s: a table with changes or a database, encrypted: decrypt it into a file first (w5_unseal)", path); return NULL; }
+    W5IO io = {.pread = sealed_pread, .size = sealed_size, .close = sealed_close, .ctx = s};
+    W5R *r = w5r_open_io(&io, 0, s->size, profile, err, errlen);          /* closes io when it fails */
+    return r ? sf_table(r, profile) : NULL;
+}
+
+/* ---- the reader in Rust sees the bytes before any code here does. Only SHA-256 comes from here, for its speed: it reads the bytes as numbers and nothing else */
+static void sf_hash(const uint8_t *p, size_t n, uint8_t out[32]) { v9_sha256(p, n, out); }
+#ifndef VCOL_SAFE_RUST
+static int sf_none(char *err, size_t errlen) { return box_fail(err, errlen, "this library was built without the safe reader in Rust, so it opens no files from others"); }
+int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeOpt *o, VcolSafeFound *found, char *err, size_t errlen) { (void)p; (void)n; (void)o; (void)found; return sf_none(err, errlen); }
+int64_t vcol_safe_unseal(const uint8_t *p, size_t n, const uint8_t *secret, uint8_t *out, char *err, size_t errlen) { (void)p; (void)n; (void)secret; (void)out; return sf_none(err, errlen); }
+VcolSafeParts *vcol_safe_parts_open(const char *path, const VcolSafeOpt *o, VcolSafeFound *found, char *err, size_t errlen) { (void)path; (void)o; (void)found; sf_none(err, errlen); return NULL; }
+int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen) { (void)f; (void)out; (void)n; (void)off; return sf_none(err, errlen); }
+void vcol_safe_parts_close(VcolSafeParts *f) { (void)f; }
+#endif
+static void sf_opt(VcolSafeOpt *q, const W5SafeOpt *o, uint64_t len) {
+    *q = (VcolSafeOpt){.max_file_bytes = o->limits.max_file_bytes ? o->limits.max_file_bytes : len, .max_rows = o->limits.max_rows, .max_columns = o->limits.max_columns, .max_decoded = o->limits.max_decoded,
+                       .no_nan = o->no_nan != 0, .hasher = sf_hash};
+}
+/* what is common to both ways: the rules in C, as a second look, and the table. here: the function in the place of the reader in Rust says that it checked nothing (that of
+ * tests/safe.c, which tests the rules in C), so all of it is checked here. Closes f when it fails */
+static W5Many *sf_made(V5File *f, const W5SafeOpt *o, int here, char *err, size_t errlen) {
     uint32_t *kids = NULL;
     int bad = sf_rules(f, &o->limits, &kids, err, errlen) || (here && sf_all(f, kids, o->no_nan, err, errlen));      /* the same bytes in the same memory: once is enough */
     free(kids);
     if (bad) { v5_close(f); return NULL; }
     W5R *r = opened(f, err, errlen);
     if (!r) return NULL;
+    r->judge = !f->mem;
     W5Many *s = sf_table(r, 0);
     if (o->schema && sf_schema(s, o->schema, err, errlen)) { w5set_close(s); return NULL; }
     return s;
 }
-/* the detached signature, over the copy in memory that will be read; one key of those that are trusted must have made it */
-static int sf_signed(const uint8_t *b, uint64_t len, const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen) {
-    uint8_t d[32];
-    char sp[4200], e[300], first[300] = "";
-    v9_sha256(b, len, d);
-    sig_of(path, o->sig_path, sp, sizeof sp);
-    for (uint32_t k = 0; k < o->nkeys; k++) {
-        e[0] = 0;
-        if (!check(d, len, sp, o->keys[k], fp, e, sizeof e)) return 0;
-        if (!first[0] || strstr(first, "with another key")) memcpy(first, e, sizeof first);      /* the reason of the key that is named says more */
+static W5Many *sf_whole(uint8_t *b, uint64_t len, const W5SafeOpt *o, const VcolSafeOpt *q, const char *path, VcolSafeFound *found, char *err, size_t errlen) {
+    char e[300] = "";
+    int here = vcol_safe_check(b, (size_t)len, q, found, e, sizeof e);
+    if (here != 0 && here != 1) { free(b); box_fail(err, errlen, "%s", e[0] ? e : "not a safe file"); return NULL; }
+    if (here) {
+        int64_t bl = sig5_len(b, len);
+        if (bl < 0 || (bl && sig5_check(b, len, q->sig ? NULL : o->keys, q->sig ? 0 : o->nkeys, found->key, err, errlen))) { free(b); if (bl < 0) box_fail(err, errlen, "signature: a block of a wrong length"); return NULL; }
+        if (q->sig) {
+            uint8_t d[32]; char sp[4200], one[300], first[300] = ""; uint32_t k = 0;
+            v9_sha256(b, len, d); sig_of(path ? path : "", o->sig_path, sp, sizeof sp);
+            for (; k < o->nkeys && check(d, len, sp, o->keys[k], found->key, one, sizeof one); k++) if (!first[0] || strstr(first, "with another key")) memcpy(first, one, sizeof first);
+            if (k == o->nkeys) { free(b); box_fail(err, errlen, "%s", first); return NULL; }
+        } else if (o->nkeys && !bl) { free(b); box_fail(err, errlen, "signature: the file has none"); return NULL; }
+        found->image = len - (uint64_t)bl;
     }
-    fp[0] = 0;
-    return box_fail(err, errlen, "%s", first);
+    len = found->image;
+    if (len >= 72 && !memcmp(b + len - 8, "TRLCVCLV", 8)) { sf_no(err, errlen, "S1: a table with changes or a database; compact it or write it again"); free(b); return NULL; }
+    if (len >= 72 && !memcmp(b + len - 8, "CEFVCEFV", 8)) { sf_no(err, errlen, "S1: it has an error correction block"); free(b); return NULL; }
+    V5File *f = (V5File *)calloc(1, sizeof *f);
+    if (!f) { free(b); box_fail(err, errlen, "out of memory"); return NULL; }
+    f->owned = b; f->mem = b; f->len = len; f->fd = -1;
+    return (f = open_common(f, 0 | V5_KNOWS, err, errlen)) ? sf_made(f, o, here, err, errlen) : NULL;
 }
+W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *err, size_t errlen) {
+    static const W5SafeOpt none;
+    VcolSafeOpt q; VcolSafeFound found = {0};
+    if (!o) o = &none;
+    if (err && errlen) err[0] = 0;
+    if (o->nkeys || o->keys || o->sig_path || o->secret) { free(b); box_fail(err, errlen, "keys and secrets are for w5set_open_safe"); return NULL; }
+    sf_opt(&q, o, len);
+    return sf_whole(b, len, o, &q, NULL, &found, err, errlen);
+}
+
+/* a file that is read in parts: C asks, the reader in Rust hands over what it has checked */
+typedef struct { VcolSafeParts *f; uint64_t size; } SfParts;
+static int64_t sf_parts_pread(void *ctx, void *out, size_t n, uint64_t off) {
+    v5_io_why[0] = 0;
+    return vcol_safe_parts_read(((SfParts *)ctx)->f, out, n, off, v5_io_why, sizeof v5_io_why) ? -1 : (int64_t)n;
+}
+static uint64_t sf_parts_size(void *ctx) { return ((SfParts *)ctx)->size; }
+static void sf_parts_close(void *ctx) { vcol_safe_parts_close(((SfParts *)ctx)->f); free(ctx); }
+
 W5Many *w5set_open_safe(const char *path, const W5SafeOpt *o, char fp[65], char *err, size_t errlen) {
     static const W5SafeOpt none;
     if (!o) o = &none;
     if (fp) fp[0] = 0;
-    uint64_t len = 0;
+    if (o->attributes) o->attributes[0] = 0;
     if (err && errlen) err[0] = 0;
-    if (!o->nkeys && (o->keys || o->sig_path)) { box_fail(err, errlen, "a signature means nothing without a key that is trusted"); return NULL; }
+    if (!o->nkeys && (o->keys || o->sig_path || o->file || o->min_version)) { box_fail(err, errlen, "a signature means nothing without a key that is trusted"); return NULL; }
+    W5Many *s = NULL;
+    VcolSafeOpt q; VcolSafeFound *found = (VcolSafeFound *)calloc(1, sizeof *found);
+    uint8_t *raw = (uint8_t *)malloc(32ull * o->nkeys + 1), *text = NULL;
+    uint64_t len = 0;
+    if (!found || !raw) { box_fail(err, errlen, "out of memory"); goto out; }
+    for (uint32_t k = 0; k < o->nkeys; k++) {
+        size_t n = 32; EVP_PKEY *p = load(o->keys[k], 0, NULL, err, errlen);
+        int ok = p && EVP_PKEY_get_raw_public_key(p, raw + 32ull * k, &n) == 1 && n == 32;
+        EVP_PKEY_free(p);
+        if (!ok) { if (p) box_fail(err, errlen, "%s: cannot read the public key", o->keys[k]); goto out; }
+    }
+    if (o->parts && !o->sig_path) {
+        char e[300] = "";
+        sf_opt(&q, o, UINT64_MAX);
+        q.keys = raw; q.nkeys = o->nkeys; q.secret = o->secret; q.file = o->file; q.version = o->min_version ? o->min_version + 1 : 0;
+        VcolSafeParts *f = vcol_safe_parts_open(path, &q, found, e, sizeof e);
+        if (f) {
+            SfParts *c = (SfParts *)malloc(sizeof *c);
+            if (!c) { vcol_safe_parts_close(f); box_fail(err, errlen, "out of memory"); goto out; }
+            *c = (SfParts){f, found->image};
+            W5IO io = {.pread = sf_parts_pread, .size = sf_parts_size, .close = sf_parts_close, .ctx = c};
+            V5File *v = v5_open_io(&io, 0, found->image, 0 | V5_KNOWS, err, errlen);
+            if (v) s = sf_made(v, o, 0, err, errlen);
+            goto done;
+        }
+        if (!strstr(e, "it has no vcol.hashes")) { box_fail(err, errlen, "%s", e[0] ? e : "not a safe file"); goto out; }
+    }
     uint8_t *b = sf_load(path, o->limits.max_file_bytes ? o->limits.max_file_bytes : SF_FILE, &len, err, errlen);
-    if (!b) return NULL;
-    char by[65] = "";
-    if (o->nkeys && sf_signed(b, len, path, o, by, err, errlen)) { free(b); return NULL; }
-    W5Many *s = w5set_open_safe_buf(b, len, o, err, errlen);
-    if (s && fp) memcpy(fp, by, 65);
+    if (!b) goto out;
+    if (o->secret) {
+        char e[300] = "";
+        uint8_t *plain = (uint8_t *)malloc(len + 1);
+        int64_t n = plain ? vcol_safe_unseal(b, (size_t)len, o->secret, plain, e, sizeof e) : -1;
+        free(b);
+        if (n < 0) { free(plain); box_fail(err, errlen, "%s", e[0] ? e : "out of memory"); goto out; }
+        b = plain; len = (uint64_t)n;
+    }
+    sf_opt(&q, o, len);
+    if (o->nkeys) {
+        q.keys = raw; q.nkeys = o->nkeys; q.file = o->file; q.version = o->min_version ? o->min_version + 1 : 0;
+        if (o->sig_path || !sig5_len(b, len)) {
+            char sp[4200]; sig_of(path, o->sig_path, sp, sizeof sp);
+            if (!(text = sf_load(sp, 4096, &q.sig_len, err, errlen))) { free(b); goto out; }
+            q.sig = text;
+        }
+    }
+    s = sf_whole(b, len, o, &q, path, found, err, errlen);
+done:
+    if (s && fp) memcpy(fp, found->key, 65);
+    if (s && o->attributes) { memcpy(o->attributes, found->attributes, found->nattributes); o->attributes[found->nattributes] = 0; }
+out:
+    free(raw); free(text); free(found);
     return s;
 }
 

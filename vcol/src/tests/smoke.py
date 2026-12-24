@@ -395,7 +395,38 @@ def main():
         _eq(b"vcol.hashes" in f.read(), True, "the record vcol.hashes")
     with vcol.open_safe(hp, schema=want) as sf:
         _eq(sf.read_column("s"), cols["s"], "safe file with hashes")
-    _raises(lambda: VColio.create(hp, cols, hashes=True), "hashes in a normal file")
+    with vcol.open_safe(hp, schema=want, parts=True) as sf:
+        _eq((sf.columns(), sf.read_column("s"), sf.read_column("x")), (["id", "s", "x"], cols["s"], list(cols["x"])), "safe file in parts")
+    _raises(lambda: VColio.create(sp, cols, hashes=True), "hashes in a normal file")
+    k1, p1, k2, p2 = (os.path.join(tmp, n) for n in ("k1", "p1", "k2", "p2"))
+    fp = VColio.keygen(k1, p1)
+    VColio.keygen(k2, p2)
+    _eq(vcol.sign_inside(hp, k1, file="hashes.vcol", version=3), fp, "sign_inside")
+    for parts in (False, True):
+        with vcol.open_safe(hp, keys=[p2, p1], file="hashes.vcol", min_version=3, parts=parts) as sf:
+            _eq((sf.signed_by, sf.signed["file"], sf.signed["version"], len(sf.signed["time"]), sf.read_column("id")), (fp, "hashes.vcol", "3", 20, list(range(100))), "signed inside")
+        _raises(lambda: vcol.open_safe(hp, keys=[p2], parts=parts), "a key that did not sign")
+        _raises(lambda: vcol.open_safe(hp, keys=[p1], min_version=4, parts=parts), "an old version")
+    xp, secret = hp + "x", os.urandom(32)
+    vcol.seal(hp, xp, secret)
+    for parts in (False, True):
+        with vcol.open_safe(xp, keys=[p1], secret=secret, parts=parts) as sf:
+            _eq(sf.read_column("s"), cols["s"], "encrypted")
+        _raises(lambda: vcol.open_safe(xp, secret=os.urandom(32), parts=parts), "another secret")
+    _raises(lambda: vcol.seal(hp, xp, b"short"), "a short secret")
+    vcol.seal(mp, xp, secret)
+    _raises(lambda: vcol.open_sealed(xp, secret), "an encrypted table with changes")
+    np = os.path.join(tmp, "normal.vcol")
+    VColio.create(np, cols)
+    vcol.seal(np, xp + "2", secret)
+    with vcol.open_sealed(xp + "2", secret) as sf:
+        _eq(sf.read_column("s"), cols["s"], "an encrypted normal file")
+    back = os.path.join(tmp, "back.vcol")
+    vcol.unseal(xp, back, secret)
+    with open(back, "rb") as f, open(mp, "rb") as g:
+        _eq(f.read() == g.read(), True, "decrypted")
+    vcol.sign_remove(hp)
+    _raises(lambda: vcol.open_safe(hp, keys=[p1]), "signatures taken off")
     _raises(lambda: vcol.open_safe(sp, schema=want[:2]), "another schema")
     _raises(lambda: vcol.open_safe(sp, limits={"max_rows": 99}), "too many rows")
     _raises(lambda: vcol.open_safe(mp), "a normal file in place of a safe one")

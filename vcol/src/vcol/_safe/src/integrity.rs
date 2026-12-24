@@ -95,15 +95,16 @@ impl Hashes {
     pub fn get(&self, part: usize, k: u64) -> &Hash {
         &self.all[self.parts[part].0 + k as usize]
     }
-    pub fn check(&self, part: usize, k: u64, data: &[u8]) -> Result<()> {
-        check_sha256(data, self.get(part, k), "vcol.hashes")
+    pub fn check(&self, part: usize, k: u64, data: &[u8], sha: Sha256Fn) -> Result<()> {
+        need!(sha(data) == *self.get(part, k), Error::DigestMismatch { region: "vcol.hashes" });
+        Ok(())
     }
     /// All hashes of one block that is in memory whole.
-    pub fn check_block(&self, i: usize, p: &Part, block: &[u8]) -> Result<()> {
-        self.check(i, 0, slice(block, 0, p.blobs)?)?;
+    pub fn check_block(&self, i: usize, p: &Part, block: &[u8], sha: Sha256Fn) -> Result<()> {
+        self.check(i, 0, slice(block, 0, p.blobs)?, sha)?;
         for g in 0..p.chunks.div_ceil(1 << self.shift(i)) {
             let (a, e) = p.group(g, self.shift(i));
-            self.check(i, 1 + g, slice(block, a, e - a)?)?;
+            self.check(i, 1 + g, slice(block, a, e - a)?, sha)?;
         }
         Ok(())
     }

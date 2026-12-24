@@ -2,7 +2,7 @@
 //! Both name a key by the SHA-256 of its 32 bytes only, so the caller must have the key itself.
 use crate::error::{need, Error, Result};
 use crate::format::{slice, u16_at, u32_at, u64_at, up, zero};
-use crate::integrity::{crc32, sha256};
+use crate::integrity::{crc32, sha256, Sha256Fn};
 use ed25519_dalek::{Signature, VerifyingKey};
 
 pub const BLOCK_TAIL: &[u8; 8] = b"5GIS5GIS";
@@ -99,7 +99,7 @@ impl Signed {
 }
 
 /// A detached signature over the whole file.
-pub fn check_detached(text: &[u8], file: &[u8], keys: &[PublicKey]) -> Result<Signed> {
+pub fn check_detached(text: &[u8], file: &[u8], keys: &[PublicKey], hasher: Sha256Fn) -> Result<Signed> {
     let odd = || no("malformed signature file");
     need!(text.len() as u64 <= MAX_DETACHED && text.is_ascii() && text.ends_with(b"\n"), odd());
     let body = std::str::from_utf8(text).ok().and_then(|t| t.strip_prefix("vcol-signature 1\n")).ok_or_else(odd)?;
@@ -112,7 +112,7 @@ pub fn check_detached(text: &[u8], file: &[u8], keys: &[PublicKey]) -> Result<Si
     let [Some(alg), Some(size), Some(sha), Some(key), Some(sig)] = val else { return Err(odd()) };
     need!(alg == "ed25519" && !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit()) && sha.len() == 64 && key.len() == 64 && sig.len() == 88, odd());
     let k = keys.iter().find(|k| hex(&k.identity()) == key).ok_or_else(|| no(format!("made with another key ({key})")))?;
-    let sum = sha256(file);
+    let sum = hasher(file);
     need!(size.parse() == Ok(file.len() as u64) && unhex(sha.as_bytes()).as_deref() == Some(&sum[..]), no("the file is not the one that was signed"));
     let mut m = b"vcol-sig-v1\0".to_vec();
     m.extend(sum);

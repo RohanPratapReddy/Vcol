@@ -2,7 +2,8 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub use vcol_safe_ffi::vcol_safe_check;                 // vcol.c calls it
+// vcol.c calls them
+pub use vcol_safe_ffi::{vcol_safe_check, vcol_safe_parts_close, vcol_safe_parts_open, vcol_safe_parts_read, vcol_safe_unseal};
 
 #[repr(C)]
 pub struct VuLimits {
@@ -21,6 +22,10 @@ pub struct W5SafeOpt {
     pub limits: VuLimits,
     pub parts: c_int,
     pub no_nan: c_int,
+    pub secret: *const u8,
+    pub file: *const c_char,
+    pub min_version: u64,
+    pub attributes: *mut c_char,
 }
 
 #[repr(C)]
@@ -341,6 +346,11 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    pub fn w5_sign_inside(path: *const c_char, private_path: *const c_char, password: *const c_char, file: *const c_char, time: *const c_char, version: i64, fp: *mut c_char, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_sign_remove(path: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_seal(path: *const c_char, out: *const c_char, secret: *const u8, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5_unseal(path: *const c_char, out: *const c_char, secret: *const u8, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_open_sealed(path: *const c_char, secret: *const u8, profile: c_int, err: *mut c_char, errlen: usize) -> *mut W5Many;
     pub fn w5_check_sig(
         path: *const c_char,
         public_path: *const c_char,

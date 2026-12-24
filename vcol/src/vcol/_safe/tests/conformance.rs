@@ -72,6 +72,32 @@ fn a_changed_group_is_not_read() {
     let bad = p.columns().iter().filter(|c| matches!(p.read(c, 0, c.rows), Err(Error::DigestMismatch { .. }))).count();
     assert_eq!(bad, 1);
 }
+/// The bytes that a reader of another kind asks for are those of the file, in any order and size, and none from a group that was changed.
+#[test]
+fn the_image_in_pieces() {
+    for rows in [0, 5, 200_000] {
+        let good = sample(rows, true);
+        let p = PartsFile::open_from(Cursor::new(&good), &OpenOptions::default()).unwrap();
+        assert_eq!(p.size(), good.len() as u64);
+        let mut all = vec![0; good.len()];
+        p.read_image(0, &mut all).unwrap();
+        assert!(all == good);
+        let (mut at, mut step) = (good.len() as u64, 1u64);
+        while at > step {
+            at -= step;
+            let mut b = vec![0; step as usize];
+            p.read_image(at, &mut b).unwrap();
+            assert!(b == good[at as usize..(at + step) as usize]);
+            step = step * 7 % 90_001;
+        }
+        assert!(p.read_image(1, &mut all).is_err() && p.read_image(u64::MAX, &mut [0; 2]).is_err());
+    }
+    let mut b = sample(200_000, true);
+    let at = b.len() / 2;
+    b[at] ^= 1;
+    let p = PartsFile::open_from(Cursor::new(&b), &OpenOptions::default()).unwrap();
+    assert!(p.read_image(at as u64, &mut [0]).is_err() && p.read_image(0, &mut [0; 4096]).is_ok());
+}
 #[test]
 fn limits_hold() {
     let b = sample(5, false);

@@ -1999,6 +1999,17 @@ int w5_scopes(const char *path, WJBuf *out, char *err, size_t errlen);          
 /* the ids of rows: given once, kept while the row lives, whatever is deleted around it */
 int w5set_row_ids(W5Many *s, uint64_t start, uint64_t count, uint64_t *out, char *err, size_t errlen);
 
+/* The signature inside a safe file (SPEC-SAFE.md 6.1): a block behind it that also signs a file name, a time ("now", or as YYYY-MM-DDTHH:MM:SSZ) and a version (-1: none);
+ * NULL: not signed. Up to 8 keys can sign one file, all of them the same names and values (NULL, NULL, -1: those that are there). The file is checked first, and
+ * replaced as a whole. w5set_open_safe with keys checks it. w5_sign_remove takes the block off */
+int w5_sign_inside(const char *path, const char *private_path, const char *password, const char *file, const char *time, int64_t version, char fp[65], char *err, size_t errlen);
+int w5_sign_remove(const char *path, char *err, size_t errlen);
+/* Encrypted files, name.vcolx (SPEC-SAFE.md 7): ChaCha20-Poly1305 around a finished file of any kind, with 32 secret bytes. Whoever has them can also make such files:
+ * this hides, a signature says who made it. Every call makes a new salt; a file is never changed in place. w5set_open_sealed opens one image without decrypting it whole
+ * and keeps nothing decrypted on the disk; for files from others there is w5set_open_safe with .secret */
+int w5_seal(const char *path, const char *out, const uint8_t secret[32], char *err, size_t errlen);
+int w5_unseal(const char *path, const char *out, const uint8_t secret[32], char *err, size_t errlen);
+W5Many *w5set_open_sealed(const char *path, const uint8_t secret[32], int profile, char *err, size_t errlen);
 /* Detached Ed25519 signatures of whole files, see w5sign.c. All return 0 or -1 with a message in err. fp: the key's fingerprint, 64 hex digits. */
 
 int w5_keygen(const char *private_path, const char *public_path, const char *password, char fp[65], char *err, size_t errlen);
