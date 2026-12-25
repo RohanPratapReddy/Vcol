@@ -85,7 +85,9 @@ static int through_arrow(uint64_t batch) {
         if (sw) { rc = w5sw_push_arrow_stream(sw, &st, er, sizeof er); if (!rc) rc = w5sw_finish(sw, NULL, er, sizeof er); else w5sw_abort(sw); }
         st.release(&st);
     }
-    return rc ? -1 : rename(q, path);
+    if (rc) return -1;
+    remove(path);                                                      /* Windows renames nothing onto a file that is there */
+    return rename(q, path);
 }
 static int both(const char *what, char *why) {
     char a[400] = "", b[400] = "";

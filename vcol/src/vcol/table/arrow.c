@@ -66,7 +66,7 @@ static int leaf_fits(const W5In *c, int ragged) {
     switch (c->kind) {
     case W5I_NUMBERS: case W5I_DATETIME: case W5I_DECIMAL: case W5I_CHAR: case W5I_LABELS: case W5I_TEXT: case W5I_FILES: return 1;
     case W5I_DOCS: return c->mode != 2;
-    case W5I_ARRAY: { uint64_t one = 1; for (uint32_t k = 0; !ragged && k < c->arr.ndim; k++) { one *= c->arr.shape[k]; if (one > INT32_MAX) return 0; } return !ragged || c->arr.ndim == 1; }
+    case W5I_ARRAY: { uint64_t one = 1; for (uint32_t k = 0; ragged != 1 && k < c->arr.ndim; k++) { one *= c->arr.shape[k]; if (one > INT32_MAX) return 0; } return ragged != 1 || c->arr.ndim == 1; }
     }
     return 0;
 }
@@ -117,7 +117,7 @@ static int nest_side(NestSide *o, const W5In *const *kind, const W5In *const *ke
             for (uint32_t q = 0; q < n; q++) { same[q] = NULL; for (uint32_t z = 0; z < f[q].n; z++) if (f[q].f[z].name_len == a->name_len && !memcmp(f[q].f[z].name, a->name, a->name_len)) same[q] = &f[q].f[z]; }
             all[j] = *levels_all(same, n, k);
         }
-        o->ragged[j] = a->kind == W5I_ARRAY && !a->arr.shape;
+        o->ragged[j] = a->kind != W5I_ARRAY ? 0 : a->arr.shape ? 2 : 1;       /* 2: one shape for all, which stands in the note */
         for (uint32_t q = 0; q < n && a->kind == W5I_ARRAY && a->arr.shape; q++) for (uint32_t z = 0; z < f[q].n; z++) {
             const W5In *b = &f[q].f[z];
             if (b->name_len == a->name_len && !memcmp(b->name, a->name, a->name_len) && (!b->arr.shape || b->arr.ndim != a->arr.ndim || memcmp(b->arr.shape, a->arr.shape, a->arr.ndim * 4))) o->ragged[j] = 1;
@@ -191,22 +191,22 @@ static int nest_leaf(const W5In *like, int ragged, const W5In *c, uint64_t n, co
     }
     case W5I_ARRAY: {
         const W5Arr *a = &c->arr; const uint32_t nd = like->arr.ndim;
-        uint64_t one = (uint64_t)like->arr.ew, at = 0, o = 0, all = 0;
-        v.kind = W5V_ARRAY; v.k = like->arr.ek; v.w = like->arr.ew; v.ndim = nd; v.fixed = !ragged;
-        if (!ragged) { memcpy(v.shape, like->arr.shape, nd * 4); for (uint32_t j = 0; j < nd; j++) one *= v.shape[j]; } else v.shapes = (uint32_t *)edit_xcalloc(n * nd * 4 + 4);
+        uint64_t at = 0, o = 0, all = 0;                                /* always lists of any length: programs that write Parquet cannot all have nulls among lists of one length */
+        v.kind = W5V_ARRAY; v.k = like->arr.ek; v.w = like->arr.ew; v.ndim = 1; v.shapes = (uint32_t *)edit_xcalloc(n * 4 + 4);
         for (int pass = 0; pass < 2; pass++) {                          /* how many bytes, then the bytes */
             for (uint64_t r = at = o = 0; r < n; r++) {
                 const int is = !c->valid || c->valid[r];
                 uint64_t len = (uint64_t)like->arr.ew;
-                for (uint32_t j = 0; j < nd; j++) { const uint32_t x = a->shape ? a->shape[j] : a->shapes[r * nd + j]; len *= x; if (pass && ragged && is) v.shapes[r * nd + j] = x; }
+                for (uint32_t j = 0; j < nd; j++) { const uint32_t x = a->shape ? a->shape[j] : a->shapes[r * nd + j]; len *= x; }
+                if (pass && is) v.shapes[r] = (uint32_t)(len / (uint64_t)like->arr.ew);
                 if (pass && is && len) memcpy(v.data + o, (const uint8_t *)a->data + at, len);
                 if (a->shape || is) at += len;
-                o += ragged ? (is ? len : 0) : one;
+                o += is ? len : 0;
             }
             if (!pass) { all = o; v.data = (uint8_t *)edit_xcalloc(all + 8); }
         }
         int l = snprintf(t, sizeof t, "\"type\": %d, \"shape\": [", like->arr.code);
-        for (uint32_t j = 0; j < nd && !ragged; j++) l += snprintf(t + l, sizeof t - (size_t)l, "%s%u", j ? ", " : "", v.shape[j]);
+        for (uint32_t j = 0; j < nd && ragged != 1; j++) l += snprintf(t + l, sizeof t - (size_t)l, "%s%u", j ? ", " : "", like->arr.shape[j]);
         snprintf(t + l, sizeof t - (size_t)l, "]");
         break;
     }
@@ -379,11 +379,19 @@ static void nest_note(const struct ArrowSchema *sc, W5In *c, W5Keep *k) {
             if (ok) { c->values = o; c->unit = to; c->valid = NULL; }
         } else if (c->kind == W5I_ARRAY && y >= 0 && d.node[y].t == WJ_INT && d.node[y].v.i >= 0xE1 && d.node[y].v.i <= 0xE6) {
             const int64_t sh = meta_get(&d, m, "shape");
-            if (c->arr.shapes) { if (sh >= 0 && d.node[sh].t == WJ_ARR && !d.node[sh].n) c->arr.code = (int)d.node[y].v.i; }
+            if (c->arr.shapes && sh >= 0 && d.node[sh].t == WJ_ARR && !d.node[sh].n) c->arr.code = (int)d.node[y].v.i;
             else if (sh >= 0 && d.node[sh].t == WJ_ARR && d.node[sh].n >= 1 && d.node[sh].n <= 8) {
                 uint32_t *s = (uint32_t *)kalloc(k, 32); uint64_t q = (uint64_t)sh + 1, all = 1; int ok = 1;
-                for (uint32_t j = 0; j < d.node[sh].n; j++) { ok &= d.node[q].t == WJ_INT && d.node[q].v.i > 0 && d.node[q].v.i <= INT32_MAX; if (!ok) break; s[j] = (uint32_t)d.node[q].v.i; all *= s[j]; ok &= all <= INT32_MAX; q = d.node[q].end; }
-                if (ok && all == c->arr.shape[0]) { c->arr.code = (int)d.node[y].v.i; c->arr.ndim = d.node[sh].n; c->arr.shape = s; }
+                for (uint32_t j = 0; j < d.node[sh].n; j++) { ok &= d.node[q].t == WJ_INT && d.node[q].v.i >= 0 && d.node[q].v.i <= INT32_MAX; if (!ok) break; s[j] = (uint32_t)d.node[q].v.i; all *= s[j]; ok &= all <= INT32_MAX; q = d.node[q].end; }
+                if (ok && c->arr.shapes) {                             /* lists that all have this many numbers are arrays of the one shape again; a null row has zeros */
+                    const uint64_t w = all * (uint64_t)c->arr.ew; const uint8_t *from = (const uint8_t *)c->arr.data;
+                    for (uint64_t r = 0; ok && r < c->rows; r++) ok = (c->valid && !c->valid[r]) || c->arr.shapes[r] == all;
+                    if (ok) {
+                        uint8_t *o = (uint8_t *)kalloc(k, c->rows * w + 8);
+                        for (uint64_t r = 0; r < c->rows; r++) { const int is = !c->valid || c->valid[r]; if (is && w) memcpy(o + r * w, from, w); else if (w) memset(o + r * w, 0, w); if (is) from += w; }
+                        c->arr.data = o; c->arr.shapes = NULL; c->arr.shape = s; c->arr.code = (int)d.node[y].v.i; c->arr.ndim = d.node[sh].n;
+                    }
+                } else if (ok && all == c->arr.shape[0]) { c->arr.code = (int)d.node[y].v.i; c->arr.ndim = d.node[sh].n; c->arr.shape = s; }
             }
         }
     }
