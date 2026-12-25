@@ -2142,8 +2142,9 @@ void vdb_redis_leave(VdbRedisConn *c) {
     if (!c) return;
     VdbRedis *s = c->st; VCOL_LOCK(&s->mu, "redis");
     for (VdbRedisConn **p = &s->c; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
+    rq_unwatch(c);                                                   /* it counts for all connections */
     VCOL_UNLOCK(&s->mu);
-    rq_drop(c); rq_unwatch(c); while (c->nch) free(c->ch[--c->nch].p); while (c->npat) free(c->pat[--c->npat].p);
+    rq_drop(c); while (c->nch) free(c->ch[--c->nch].p); while (c->npat) free(c->pat[--c->npat].p);
     free(c->ch); free(c->pat); free(c->mail.p); free(c->name.p); free(c->xid); free(c);
 }
 int vdb_redis_mail(VdbRedisConn *c, WJBuf *o) { VCOL_LOCK(&c->st->mu, "redis"); int any = c->mail.n != 0; if (any) { wjb_put(o, c->mail.p, c->mail.n); c->mail.n = 0; } VCOL_UNLOCK(&c->st->mu); return any; }
