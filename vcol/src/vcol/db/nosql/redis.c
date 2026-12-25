@@ -14,10 +14,10 @@ typedef struct { RId id; uint32_t c; int64_t t; uint64_t times; } RPend;
 typedef struct { uint8_t *name; uint64_t n; int64_t seen, active; } RCons;
 typedef struct { uint8_t *name; uint64_t n; RId last; int64_t read; RCons *c; uint32_t nc; RPend *p; uint64_t np, cap; } RGrp;      /* read: entries read, -1 unknown. p: by id */
 typedef struct { RX *x; uint64_t from, n, cap; RId last, gone; uint64_t added; RGrp *g; uint32_t ng; } RStr;
-typedef struct { int type; RI *it; uint32_t from, n, cap; RT t; uint32_t *ord; WJBuf str; RStr *x; } RV;      /* ord: the items of a sorted set by score and member, once somebody has asked */
+typedef struct { int type; RI *it; uint32_t from, n, cap; RT t; uint32_t *ord, *ob, ocap; WJBuf str; RStr *x; } RV;      /* ob: the memory in which ord stands, with room on both sides. ord: the items of a sorted set by score and member, once somebody has asked */
 enum { RD_VAL = 1, RD_EXP = 2 };                                     /* dirty: all of the key, or only when it expires */
 typedef struct { RH k; RV *v; int64_t exp; uint64_t row, ver; uint32_t size, mark; uint8_t type, dirty; } RK;      /* v NULL: not read yet. row: in the table, UINT64_MAX: none */
-typedef struct { int no; RK *k; uint32_t n, cap; RT t; uint64_t gen, *gone, ngone, cgone, rows; uint32_t mark, clean; uint8_t loaded, table; } RD;      /* gone: rows to be deleted */
+typedef struct { int no; RK *k; uint32_t n, cap; RT t; uint64_t gen, *gone, ngone, cgone, rows; uint32_t mark, clean, *mk, nmk, cmk; uint8_t loaded, table; } RD;      /* mk: places of keys that were marked; some of them may have been moved or written since. gone: rows to be deleted */
 
 static uint64_t rh_seed;                                              /* once for the program: maps that exist would not find their keys with another one. Not to be guessed, or somebody sends keys that all meet */
 static pthread_once_t rh_once = PTHREAD_ONCE_INIT;
@@ -71,7 +71,7 @@ static void rs_free(RStr *x) {
 }
 static void rv_empty(RV *v) {
     for (uint32_t k = 0; k < v->n; k++) { free(v->it[v->from + k].a.p); free(v->it[v->from + k].b); }
-    free(v->it); free(v->t.t); free(v->ord); free(v->str.p); rs_free(v->x);
+    free(v->it); free(v->t.t); free(v->ob); free(v->str.p); rs_free(v->x);
     int t = v->type; memset(v, 0, sizeof *v); v->type = t;
 }
 static void rv_free(RV *v) { if (v) { rv_empty(v); free(v); } }
@@ -87,7 +87,7 @@ static RI *rv_push(RV *v, int left) {                                /* an item 
     }
     if (!left && v->from + v->n == v->cap) {
         if (v->from > v->n) { memmove(v->it, v->it + v->from, (size_t)v->n * sizeof *v->it); v->from = 0; }      /* a queue that moves along */
-        else { v->it = (RI *)conv_xrealloc(v->it, (size_t)(v->cap = v->cap + v->cap / 2 + 4) * sizeof *v->it); if (v->ord) v->ord = (uint32_t *)conv_xrealloc(v->ord, (size_t)v->cap * 4); }
+        else { v->it = (RI *)conv_xrealloc(v->it, (size_t)(v->cap = v->cap + v->cap / 2 + 4) * sizeof *v->it); }
     }
     RI *i = left ? &v->it[--v->from] : &v->it[v->from + v->n];
     memset(i, 0, sizeof *i); v->n++;
@@ -104,8 +104,14 @@ static uint32_t rv_add(RV *v, const uint8_t *p, uint64_t n) {        /* a member
 static int zo_cmp(const RI *i, double s, const uint8_t *p, uint64_t n) { return i->s < s ? -1 : i->s > s ? 1 : rb_cmp(i->a.p, i->a.n, p, n); }
 static __thread const RI *zo_it;
 static int zo_two(const void *a, const void *b) { const RI *x = &zo_it[*(const uint32_t *)a], *y = &zo_it[*(const uint32_t *)b]; return zo_cmp(x, y->s, y->a.p, y->a.n); }
+static void zo_room(RV *v, uint32_t n) {                             /* the first n of ord go into new memory, in the middle of it */
+    const uint32_t cap = v->n + v->n / 2 + 16, from = (cap - v->n) / 2;
+    uint32_t *b = (uint32_t *)edit_xmalloc((size_t)cap * 4);
+    if (n) memcpy(b + from, v->ord, (size_t)n * 4);
+    free(v->ob); v->ob = b; v->ocap = cap; v->ord = b + from;
+}
 static uint32_t *zo_all(RV *v) {
-    if (!v->ord) { v->ord = (uint32_t *)edit_xmalloc(((size_t)v->cap + 1) * 4); for (uint32_t k = 0; k < v->n; k++) v->ord[k] = k; zo_it = v->it; qsort(v->ord, v->n, 4, zo_two); }
+    if (!v->ord) { zo_room(v, 0); for (uint32_t k = 0; k < v->n; k++) v->ord[k] = k; zo_it = v->it; qsort(v->ord, v->n, 4, zo_two); }
     return v->ord;
 }
 static uint32_t zo_pos(const RV *v, uint32_t n, double s, const uint8_t *p, uint64_t len) {      /* how many of the first n in order stand before it */
@@ -113,8 +119,13 @@ static uint32_t zo_pos(const RV *v, uint32_t n, double s, const uint8_t *p, uint
     while (lo < hi) { uint32_t m = lo + (hi - lo) / 2; if (zo_cmp(&v->it[v->ord[m]], s, p, len) < 0) lo = m + 1; else hi = m; }
     return lo;
 }
-static void zo_out(RV *v, uint32_t i) { uint32_t at = zo_pos(v, v->n, v->it[i].s, v->it[i].a.p, v->it[i].a.n); memmove(v->ord + at, v->ord + at + 1, (size_t)(v->n - at - 1) * 4); }
-static void zo_in(RV *v, uint32_t i) { uint32_t at = zo_pos(v, v->n - 1, v->it[i].s, v->it[i].a.p, v->it[i].a.n); memmove(v->ord + at + 1, v->ord + at, (size_t)(v->n - 1 - at) * 4); v->ord[at] = i; }
+static void zo_out(RV *v, uint32_t i) { uint32_t at = zo_pos(v, v->n, v->it[i].s, v->it[i].a.p, v->it[i].a.n); if (at < v->n / 2) { memmove(v->ord + 1, v->ord, (size_t)at * 4); v->ord++; } else memmove(v->ord + at, v->ord + at + 1, (size_t)(v->n - at - 1) * 4); }      /* the shorter side moves */
+static void zo_in(RV *v, uint32_t i) { uint32_t at = zo_pos(v, v->n - 1, v->it[i].s, v->it[i].a.p, v->it[i].a.n);
+    const uint32_t have = v->n - 1; const int front = at < have / 2;
+    if (front ? v->ord == v->ob : v->ord + have == v->ob + v->ocap) zo_room(v, have);      /* a quarter of n is then free on this side */
+    if (front) { v->ord--; memmove(v->ord, v->ord + 1, (size_t)at * 4); } else memmove(v->ord + at + 1, v->ord + at, (size_t)(have - at) * 4);
+    v->ord[at] = i;
+}
 static void rv_score(RV *v, uint32_t i, double s) { if (v->it[i].s == s) return; if (v->ord) zo_out(v, i); v->it[i].s = s; if (v->ord) zo_in(v, i); }
 static uint32_t rv_zadd(RV *v, const uint8_t *p, uint64_t n, double s) { uint32_t i = rv_add(v, p, n); v->it[i].s = s; if (v->ord) zo_in(v, i); return i; }
 static void rv_del(RV *v, uint32_t i) {                              /* a member of a set, sorted set or hash; the last one takes its place */
@@ -318,6 +329,7 @@ typedef struct { uint32_t n; ROwn *a; } RQueued;
 struct VdbRedis {
     Vdb *d; VdbRedisOpt o; RD *db; uint32_t ndb; uint64_t clock, used, max; int64_t now;
     pthread_mutex_t mu; VdbRedisConn *c; uint64_t ids, seen, nrun, hits, misses, expired; int64_t began;
+    uint32_t handq, handk, nwatch;                                    /* where the last search for a value to drop has ended; watched keys of all connections */
     int file, writes, lease, holds; int64_t due, saved;               /* file: values may be read from the table now; writes: this command may change something. due: when the oldest change has to be written */
     char *label; int keep; int rc; char err[400];                     /* rc: what went wrong with the file during a command */
     WJBuf *out; uint32_t nout; VdbRedisConn **outc; uint32_t cout;      /* messages, for when the command has worked */
@@ -329,13 +341,29 @@ struct VdbRedisConn {
 };
 typedef struct { VdbRedis *st; VdbRedisConn *c; RD *db; const RA *a; uint32_t n; WJBuf *o; int64_t now; int bad, wait, late, in_exec; int64_t ms; const char *cmd; } RQ;      /* wait: nothing there yet, ms: how long */
 
+static void rd_note(RD *d, uint32_t i) {
+    if (d->nmk == d->cmk && d->nmk > 2 * (uint64_t)d->n + 64) {      /* full of old ones: made anew */
+        d->nmk = 0;
+        for (uint32_t k = 0; k < d->n; k++) if (d->k[k].dirty && k != i) d->mk[d->nmk++] = k;
+    }
+    if (d->nmk == d->cmk) d->mk = (uint32_t *)conv_xrealloc(d->mk, (size_t)(d->cmk = d->cmk + d->cmk / 2 + 64) * 4);
+    d->mk[d->nmk++] = i;
+}
+static void rk_mark(RD *d, RK *k, int how) { if (!k->dirty) rd_note(d, (uint32_t)(k - d->k)); k->dirty |= (uint8_t)how; }
+static int rk_u32(const void *a, const void *b) { const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return (x > y) - (x < y); }
+static void rd_marks(RD *d) {                                        /* mk: each marked key once, in order */
+    uint32_t m = 0;
+    qsort(d->mk, d->nmk, 4, rk_u32);
+    for (uint32_t k = 0; k < d->nmk; k++) if (d->mk[k] < d->n && d->k[d->mk[k]].dirty && (!m || d->mk[m - 1] != d->mk[k])) d->mk[m++] = d->mk[k];
+    d->nmk = m;
+}
 static void rk_drop_at(VdbRedis *s, RD *d, uint32_t i, int file) {   /* file: its row goes too */
     RK *k = &d->k[i]; uint32_t last = d->n - 1;
     if (file && k->row != UINT64_MAX) { if (d->ngone == d->cgone) d->gone = (uint64_t *)conv_xrealloc(d->gone, (size_t)(d->cgone = d->cgone * 2 + 16) * 8); d->gone[d->ngone++] = k->row; }
     s->used -= k->size < s->used ? k->size : s->used;
     rt_out(&d->t, d->k, sizeof(RK), i, last);
     free(k->k.p); rv_free(k->v);
-    if (i != last) d->k[i] = d->k[last];
+    if (i != last) { d->k[i] = d->k[last]; if (d->k[i].dirty) rd_note(d, i); }
     d->n--;
     s->clock++;
 }
@@ -346,7 +374,7 @@ static RK *rk_new(RD *d, const uint8_t *p, uint64_t n) {
     rt_put(&d->t, d->k, sizeof(RK), d->n - 1);
     return k;
 }
-static void rd_wipe(RD *d) { for (uint32_t k = 0; k < d->n; k++) { free(d->k[k].k.p); rv_free(d->k[k].v); } free(d->k); free(d->t.t); free(d->gone); int no = d->no, tb = d->table; memset(d, 0, sizeof *d); d->no = no; d->table = (uint8_t)tb; }
+static void rd_wipe(RD *d) { for (uint32_t k = 0; k < d->n; k++) { free(d->k[k].k.p); rv_free(d->k[k].v); } free(d->k); free(d->t.t); free(d->gone); free(d->mk); int no = d->no, tb = d->table; memset(d, 0, sizeof *d); d->no = no; d->table = (uint8_t)tb; }
 static void rs_forget(VdbRedis *s) { for (uint32_t k = 0; k < s->ndb; k++) rd_wipe(&s->db[k]); s->used = 0; s->clock++; s->seen = 0; }
 static RD *rs_db(VdbRedis *s, int no) {                              /* pointers to others may move */
     for (uint32_t k = 0; k < s->ndb; k++) if (s->db[k].no == no) return &s->db[k];
@@ -458,12 +486,19 @@ static int rk_load(VdbRedis *s, RD *d, RK *k) {                      /* its valu
 }
 static void rs_room(VdbRedis *s) {                                   /* values that are in the table as they are can be read again */
     if (s->used <= s->max || s->cv) return;
-    for (uint32_t q = 0; q < s->ndb; q++) for (uint32_t k = 0; k < s->db[q].n && s->used > s->max / 4 * 3; k++) { RK *e = &s->db[q].k[k]; if (!e->v || e->dirty || e->row == UINT64_MAX) continue; rv_free(e->v); e->v = NULL; s->used -= e->size < s->used ? e->size : s->used; e->size = 0; }
+    uint64_t left = 0;
+    for (uint32_t q = 0; q < s->ndb; q++) left += s->db[q].n;
+    for (uint32_t turns = 0; left && s->ndb && turns <= 2 * s->ndb && s->used > s->max / 4 * 3;) {      /* once around, from where the last search has ended */
+        if (s->handq >= s->ndb) s->handq = 0;
+        RD *d = &s->db[s->handq];
+        if (s->handk >= d->n) { s->handk = 0; s->handq++; turns++; continue; }
+        RK *e = &d->k[s->handk++]; left--; if (!e->v || e->dirty || e->row == UINT64_MAX) continue; rv_free(e->v); e->v = NULL; s->used -= e->size < s->used ? e->size : s->used; e->size = 0; }
 }
 
 /* ---- writing */
 
-static int rs_dirty(const VdbRedis *s) { for (uint32_t q = 0; q < s->ndb; q++) { const RD *d = &s->db[q]; if (d->ngone) return 1; for (uint32_t k = 0; k < d->n; k++) if (d->k[k].dirty) return 1; } return 0; }
+static int rs_changed(const RD *d) { if (d->ngone) return 1; for (uint32_t k = d->nmk; k-- > 0;) if (d->mk[k] < d->n && d->k[d->mk[k]].dirty) return 1; return 0; }
+static int rs_dirty(const VdbRedis *s) { for (uint32_t q = 0; q < s->ndb; q++) if (rs_changed(&s->db[q])) return 1; return 0; }
 static int rs_make(VdbRedis *s, int no, char *err, size_t errlen) {  /* the table as an import makes it. Outside of a transaction */
     static const char *const nm[] = {"key", "type", "expires", "value"}, *const ty[] = {"text", "nominal", "datetime", "json"};
     char db[24]; VuField f[4]; VuBuild b[4]; W5In in[4]; W5Keep keep = {0}; WJBuf body = {0};
@@ -492,7 +527,8 @@ static int rd_ops(VdbRedis *s, RD *d, char *err, size_t errlen) {    /* the chan
     QTab t; memset(&t, 0, sizeof t); RPut put[3]; memset(put, 0, sizeof put);      /* 0: new, 1: changed, 2: only when it expires */
     uint32_t nd[3] = {0}; W5Op op[4]; W5In in[8]; uint32_t no = 0, nin = 0; W5Keep keep = {0}; WJBuf b = {0}; int rc = VU_OK;
     memset(op, 0, sizeof op);
-    for (uint32_t k = 0; k < d->n; k++) if (d->k[k].dirty) nd[d->k[k].row == UINT64_MAX ? 0 : d->k[k].dirty & RD_VAL ? 1 : 2]++;
+    rd_marks(d);
+    for (uint32_t y = 0; y < d->nmk; y++) { const RK *k = &d->k[d->mk[y]]; nd[k->row == UINT64_MAX ? 0 : k->dirty & RD_VAL ? 1 : 2]++; }
     if (!nd[0] && !nd[1] && !nd[2] && !d->ngone) return VU_OK;
     char db[24]; snprintf(db, sizeof db, "db%d", d->no); const VSnap *was = vt_snap;
     if ((rc = vdb_use(s->d, db, err, errlen)) || (rc = vr_need(s->d->was, s->d->use, "keys", &t.b, &t.t, err, errlen))) return rc;
@@ -504,7 +540,7 @@ static int rd_ops(VdbRedis *s, RD *d, char *err, size_t errlen) {    /* the chan
     for (int k = 0; k < 4 && !rc; k++) if ((at[k] = vu_schema_find(&t.c, nm[k], strlen(nm[k]))) < 0) rc = vu_fail(err, errlen, VU_E_SCHEMA, "the table 'keys' has no column '%s'", nm[k]);
     for (int g = 0; g < 3; g++) if (nd[g]) { put[g].v = (XVal *)xm_get(&mem, (uint64_t)nd[g] * 4 * sizeof(XVal)); put[g].row = (uint64_t *)xm_get(&mem, (uint64_t)nd[g] * 8); put[g].who = (uint32_t *)xm_get(&mem, (uint64_t)nd[g] * 4); }
     uint64_t *ord = (uint64_t *)edit_xmalloc(((size_t)nd[0] + nd[1] + nd[2] + 1) * 16), no2 = 0;      /* rows go up */
-    for (uint32_t k = 0; k < d->n; k++) if (d->k[k].dirty) { ord[2 * no2] = d->k[k].row; ord[2 * no2++ + 1] = k; }
+    for (uint32_t y = 0; y < d->nmk; y++) { ord[2 * no2] = d->k[d->mk[y]].row; ord[2 * no2++ + 1] = d->mk[y]; }
     qsort(ord, (size_t)no2, 16, rk_u64);
     for (uint64_t z = 0; z < no2 && !rc; z++) {
         RK *e = &d->k[ord[2 * z + 1]]; int g = e->row == UINT64_MAX ? 0 : e->dirty & RD_VAL ? 1 : 2; RPut *p = &put[g]; XVal *x = p->v + 4 * p->n; p->who[p->n] = (uint32_t)ord[2 * z + 1]; p->row[p->n++] = e->row;
@@ -531,15 +567,15 @@ static int rd_ops(VdbRedis *s, RD *d, char *err, size_t errlen) {    /* the chan
 }
 static void rd_written(RD *d) {                                      /* the rows as they are now */
     uint64_t left = d->rows - d->ngone, more = 0;
-    for (uint32_t k = 0; k < d->n; k++) {
-        RK *e = &d->k[k];
+    const int some = !d->ngone;                                      /* no row has gone: the numbers of the others stay */
+    for (uint32_t y = 0; y < (some ? d->nmk : d->n); y++) {
+        RK *e = &d->k[some ? d->mk[y] : y];
         if (e->row == UINT64_MAX) { e->row = left + e->mark; more++; }
         else if (d->ngone) { uint64_t lo = 0, hi = d->ngone; while (lo < hi) { uint64_t m = lo + (hi - lo) / 2; if (d->gone[m] < e->row) lo = m + 1; else hi = m; } e->row -= lo; }
         e->dirty = 0; e->mark = d->mark;
     }
-    d->rows = left + more; d->ngone = 0;
+    d->rows = left + more; d->ngone = 0; d->nmk = 0;
 }
-static int rs_changed(const RD *d) { if (d->ngone) return 1; for (uint32_t k = 0; k < d->n; k++) if (d->k[k].dirty) return 1; return 0; }
 static int rs_send(VdbRedis *s, char *err, size_t errlen) {          /* inside vdb_begin: everything that is marked, and the commit. 1: a table is missing */
     int rc = VU_OK; char db[24];
     uint8_t *did = (uint8_t *)edit_xcalloc((size_t)s->ndb + 1);
@@ -682,20 +718,20 @@ static RV *kv(RQ *q, RA a, int type) {                               /* NULL: no
     if (type && k->type != type) { ro_err(q, "%s", RE_TYPE); return NULL; }
     return rk_val(q, q->db, k);
 }
-static void rq_touch(RQ *q, const RD *d, RA a) { for (VdbRedisConn *c = q->st->c; c; c = c->next) for (uint32_t k = 0; k < c->nw; k++) if (c->w[k].db == d->no && !rb_cmp(c->w[k].key.p, c->w[k].key.n, a.p, a.n)) c->w[k].hit = 1; }
+static void rq_touch(RQ *q, const RD *d, RA a) { if (q->st->nwatch) for (VdbRedisConn *c = q->st->c; c; c = c->next) for (uint32_t k = 0; k < c->nw; k++) if (c->w[k].db == d->no && !rb_cmp(c->w[k].key.p, c->w[k].key.n, a.p, a.n)) c->w[k].hit = 1; }
 static void kt_in(RQ *q, RD *d, RA a) {                              /* the value of this key has changed; one with nothing in it goes */
     VdbRedis *s = q->st; int64_t at = rt_get(&d->t, d->k, sizeof(RK), d->n, a.p, a.n);
     if (at < 0) return;
     if (!s->due) s->due = q->now + 1000;
     RK *k = &d->k[at]; rq_touch(q, d, a);
     if (k->v && rv_none(k->v)) { rk_drop_at(s, d, (uint32_t)at, 1); return; }
-    k->dirty |= RD_VAL; k->ver = ++s->clock;
+    rk_mark(d, k, RD_VAL); k->ver = ++s->clock;
 }
 static void kt(RQ *q, RA a) { kt_in(q, q->db, a); }
 static RV *km(RQ *q, RA a, int type) {                               /* made when it is not there; kt has to follow */
     RV *v = kv(q, a, type);
     if (v || q->bad) return v;
-    RK *k = rk_new(q->db, a.p, a.n); k->type = (uint8_t)type; k->dirty = RD_VAL; k->ver = ++q->st->clock;
+    RK *k = rk_new(q->db, a.p, a.n); k->type = (uint8_t)type; rk_mark(q->db, k, RD_VAL); k->ver = ++q->st->clock;
     return k->v = rv_new(type);
 }
 static int kd_in(RQ *q, RD *d, RA a) { RK *k = rk_of(q, d, a); if (!k) return 0; rq_touch(q, d, a); rk_drop_at(q->st, d, (uint32_t)(k - d->k), 1); if (!q->st->due) q->st->due = q->now + 1000; return 1; }
@@ -705,10 +741,10 @@ static void kp(RQ *q, RD *d, RA a, RV *v, int64_t exp) {             /* this val
     if (rv_none(v)) { rv_free(v); if (k) kd_in(q, d, a); return; }
     rq_touch(q, d, a);
     if (!k) k = rk_new(d, a.p, a.n); else rv_free(k->v);
-    k->v = v; k->type = (uint8_t)v->type; k->exp = exp; k->dirty = RD_VAL; k->ver = ++s->clock;
+    k->v = v; k->type = (uint8_t)v->type; k->exp = exp; rk_mark(d, k, RD_VAL); k->dirty = RD_VAL; k->ver = ++s->clock;
     if (!s->due) s->due = q->now + 1000;
 }
-static void kx(RQ *q, RK *k, int64_t exp) { if (k->exp == exp) return; rq_touch(q, q->db, (RA){k->k.p, k->k.n}); k->exp = exp; k->dirty |= RD_EXP; k->ver = ++q->st->clock; if (!q->st->due) q->st->due = q->now + 1000; }
+static void kx(RQ *q, RK *k, int64_t exp) { if (k->exp == exp) return; rq_touch(q, q->db, (RA){k->k.p, k->k.n}); k->exp = exp; rk_mark(q->db, k, RD_EXP); k->ver = ++q->st->clock; if (!q->st->due) q->st->due = q->now + 1000; }
 static int rq_wait(RQ *q, RA t) {                                    /* 0: now it waits, or it has waited long enough */
     double x;
     if (ra_num(t, &x) || x > 1e15) { ro_err(q, "ERR timeout is not a float or out of range"); return -1; }
@@ -1823,7 +1859,7 @@ static void rc_xinfo(RQ *q) {
 
 static ROwn ow_dup(const uint8_t *p, uint64_t n) { ROwn o = {rb_dup(p, n), n}; return o; }
 static void rq_drop(VdbRedisConn *c) { for (uint32_t k = 0; k < c->nq; k++) { for (uint32_t z = 0; z < c->q[k].n; z++) free(c->q[k].a[z].p); free(c->q[k].a); } free(c->q); c->q = NULL; c->nq = 0; c->multi = c->bad = 0; }
-static void rq_unwatch(VdbRedisConn *c) { for (uint32_t k = 0; k < c->nw; k++) free(c->w[k].key.p); free(c->w); c->w = NULL; c->nw = 0; }
+static void rq_unwatch(VdbRedisConn *c) { for (uint32_t k = 0; k < c->nw; k++) free(c->w[k].key.p); free(c->w); c->st->nwatch -= c->nw; c->w = NULL; c->nw = 0; }
 static int rw_state(RQ *q, RWatch *w) {                              /* what the key is like: how often it was changed here, and, after others have written, what is in it */
     RD *d = w->db == q->db->no ? q->db : rq_other(q, w->db); if (!d) return -1;
     RK *k = rk_of(q, d, (RA){w->key.p, w->key.n}); w->ver = 0; w->gen = d->gen; memset(w->sum, 0, sizeof w->sum);
@@ -1837,7 +1873,7 @@ static int rw_state(RQ *q, RWatch *w) {                              /* what the
 static void rc_watch(RQ *q) {
     if (!q->c) { ro_s(q, "OK"); return; }
     if (q->in_exec || q->c->multi) { ro_err(q, "ERR WATCH inside MULTI is not allowed"); return; }
-    for (uint32_t k = 1; k < q->n; k++) { VdbRedisConn *c = q->c; int have = 0; for (uint32_t z = 0; z < c->nw; z++) have |= c->w[z].db == q->db->no && !rb_cmp(c->w[z].key.p, c->w[z].key.n, q->a[k].p, q->a[k].n); if (have) continue; c->w = (RWatch *)conv_xrealloc(c->w, ((size_t)c->nw + 1) * sizeof *c->w); RWatch *w = &c->w[c->nw]; memset(w, 0, sizeof *w); w->key = ow_dup(q->a[k].p, q->a[k].n); w->db = q->db->no; c->nw++; if (rw_state(q, w)) return; }
+    for (uint32_t k = 1; k < q->n; k++) { VdbRedisConn *c = q->c; int have = 0; for (uint32_t z = 0; z < c->nw; z++) have |= c->w[z].db == q->db->no && !rb_cmp(c->w[z].key.p, c->w[z].key.n, q->a[k].p, q->a[k].n); if (have) continue; c->w = (RWatch *)conv_xrealloc(c->w, ((size_t)c->nw + 1) * sizeof *c->w); RWatch *w = &c->w[c->nw]; memset(w, 0, sizeof *w); w->key = ow_dup(q->a[k].p, q->a[k].n); w->db = q->db->no; c->nw++; q->st->nwatch++; if (rw_state(q, w)) return; }
     ro_s(q, "OK");
 }
 static void rc_unwatch(RQ *q) { if (q->c) rq_unwatch(q->c); ro_s(q, "OK"); }

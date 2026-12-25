@@ -1113,6 +1113,7 @@ static inline void chunk_job(uint64_t k, void *p) {
 }
 
 typedef struct { const uint8_t *p; uint64_t n; uint32_t count; uint32_t first; } ProgKey;
+static inline int cmp_common(const void *x, const void *y, void *up) { const ProgKey *u = (const ProgKey *)up; const uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y; return u[a].count != u[b].count ? (u[a].count > u[b].count ? -1 : 1) : (a > b) - (a < b); }
 static inline void few_programs(W5Enc *e, W5Work *w, W5Fam *fam) {
     uint64_t n = w->ncuts;
     uint8_t **keys = (uint8_t **)w5_alloc(n * sizeof *keys);
@@ -1121,9 +1122,10 @@ static inline void few_programs(W5Enc *e, W5Work *w, W5Fam *fam) {
     ProgKey *u = (ProgKey *)w5_alloc((n + 1) * sizeof *u);
     uint32_t nu = 0;
     uint32_t *of = (uint32_t *)w5_alloc(n * 4);
+    W5Map had; w5map_init(&had);
     for (uint64_t k = 0; k < n; k++) {
-        uint32_t j = 0;
-        for (; j < nu; j++) if (u[j].n == (uint64_t)len[k] && !memcmp(u[j].p, keys[k], (size_t)len[k])) break;
+        if (len[k] < 0) { fputs("vcol writer: a program is too long\n", stderr); abort(); }
+        const uint32_t j = (uint32_t)w5map_put(&had, keys[k], (uint64_t)len[k], NULL);
         if (j == nu) { u[nu].p = keys[k]; u[nu].n = (uint64_t)len[k]; u[nu].count = 0; u[nu].first = (uint32_t)k; nu++; }
         u[j].count++;
         of[k] = j;
@@ -1132,7 +1134,7 @@ static inline void few_programs(W5Enc *e, W5Work *w, W5Fam *fam) {
         uint8_t *keep = (uint8_t *)w5_zalloc(nu);                  /* most_common(254): by count, then by first appearance */
         uint32_t *ord = (uint32_t *)w5_alloc(nu * 4);
         for (uint32_t j = 0; j < nu; j++) ord[j] = j;
-        for (uint32_t i = 1; i < nu; i++) { uint32_t t = ord[i], j = i; while (j > 0 && u[ord[j - 1]].count < u[t].count) { ord[j] = ord[j - 1]; j--; } ord[j] = t; }
+        v9_qsort_r(ord, nu, 4, cmp_common, u);
         for (uint32_t i = 0; i < 254; i++) keep[ord[i]] = 1;
         double share = 1.0 / (double)n;
         for (uint64_t k = 0; k < n; k++) {
@@ -1151,7 +1153,7 @@ static inline void few_programs(W5Enc *e, W5Work *w, W5Fam *fam) {
         free(keep); free(ord);
     }
     for (uint64_t k = 0; k < n; k++) free(keys[k]);
-    free(keys); free(len); free(u); free(of);
+    free(keys); free(len); free(u); free(of); w5map_free(&had);
 }
 
 static inline void partition(W5Enc *e, W5Set *set, uint64_t first, uint64_t rows, Ranking *ranking, W5Work *w) {

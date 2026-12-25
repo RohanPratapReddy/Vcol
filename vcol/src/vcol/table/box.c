@@ -11,10 +11,15 @@ static inline int cmp_off(const void *a, const void *b) { const W5Seg *x = a, *y
 static inline int cmp_row(const void *a, const void *b) { const W5Seg *x = a, *y = b; return x->row_start < y->row_start ? -1 : x->row_start > y->row_start; }
 
 /* the trailer that ends at `end` of buf; fixed: 72 bytes to use in its place (repair) */
-static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, const uint8_t *fixed, W5Trailer *o, char *err, size_t errlen) {
+static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t end, const uint8_t *fixed, W5Trailer *o, char *err, size_t errlen);
+static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, const uint8_t *fixed, W5Trailer *o, char *err, size_t errlen) { return trailer_in(buf, -1, size, end, fixed, o, err, errlen); }
+/* buf NULL: from the file fd, of which only the trailer, the list and the footers are read */
+static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t end, const uint8_t *fixed, W5Trailer *o, char *err, size_t errlen) {
+    uint8_t last[W5BOX_TRAILER], foot[FOOT];
     memset(o, 0, sizeof *o);
     if (end < W5BOX_TRAILER + ENTRY || end > size) return box_fail(err, errlen, "no trailer here");
-    const uint8_t *t = fixed ? fixed : buf + end - W5BOX_TRAILER;
+    if (!buf && !fixed && v9_pread(fd, last, W5BOX_TRAILER, end - W5BOX_TRAILER) != W5BOX_TRAILER) return box_fail(err, errlen, "read failed");
+    const uint8_t *t = fixed ? fixed : buf ? buf + end - W5BOX_TRAILER : last;
     if (memcmp(t, "VCLT", 4) || memcmp(t + 64, "TRLCVCLV", 8)) return box_fail(err, errlen, "no trailer here");
     if (box_crc(t, 60) != box_g32(t + 60)) return box_fail(err, errlen, "trailer CRC mismatch");
     uint16_t ver = box_g16(t + 4), res = box_g16(t + 6);
@@ -24,8 +29,10 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
     if ((ver != VERSION && ver != VERSION_CHANGES) || res) return box_fail(err, errlen, "unsupported trailer version");
     if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || prev > eoff || prev < 1)
         return box_fail(err, errlen, "bad trailer fields");
-    const uint8_t *ent = buf + eoff;
-    if (box_crc(ent, (uint64_t)n * ENTRY) != ecrc) return box_fail(err, errlen, "segment list CRC mismatch");
+    uint8_t *list = buf ? NULL : (uint8_t *)box_xmalloc((uint64_t)n * ENTRY);
+    if (list && v9_pread(fd, list, (uint64_t)n * ENTRY, eoff) != (int64_t)((uint64_t)n * ENTRY)) { free(list); return box_fail(err, errlen, "read failed"); }
+    const uint8_t *ent = buf ? buf + eoff : list;
+    if (box_crc(ent, (uint64_t)n * ENTRY) != ecrc) { free(list); return box_fail(err, errlen, "segment list CRC mismatch"); }
     W5Seg *s = (W5Seg *)box_xcalloc(n * sizeof *s);
     uint32_t flagged = 0;
     for (uint32_t k = 0; k < n; k++) {
@@ -35,9 +42,11 @@ static inline int trailer_at(const uint8_t *buf, uint64_t size, uint64_t end, co
         s[k].footer_crc = box_g32(e + 40); s[k].flags = fl;
         flagged += fl != 0;
         if (fl > 2 || (fl && (ver != VERSION_CHANGES || s[k].group || s[k].row_start)) || rv || s[k].off % 8 || s[k].len < 56 + 32 + FOOT || s[k].off > eoff || s[k].len > eoff - s[k].off || s[k].nrows < 1 || s[k].group >= ng || s[k].row_start > rows || (!fl && s[k].nrows > rows - s[k].row_start))
-            { free(s); return box_fail(err, errlen, "bad segment entry"); }
-        if (box_crc(buf + s[k].off + s[k].len - FOOT, FOOT) != s[k].footer_crc) { free(s); return box_fail(err, errlen, "segment footer does not match the list"); }
+            { free(list); free(s); return box_fail(err, errlen, "bad segment entry"); }
+        if (!buf && v9_pread(fd, foot, FOOT, s[k].off + s[k].len - FOOT) != FOOT) { free(list); free(s); return box_fail(err, errlen, "read failed"); }
+        if (box_crc(buf ? buf + s[k].off + s[k].len - FOOT : foot, FOOT) != s[k].footer_crc) { free(list); free(s); return box_fail(err, errlen, "segment footer does not match the list"); }
     }
+    free(list);
     if ((ver == VERSION_CHANGES) != (flagged != 0)) { free(s); return box_fail(err, errlen, "bad trailer version for its segments"); }
     W5Seg *by = (W5Seg *)box_xmalloc(n * sizeof *by);
     memcpy(by, s, n * sizeof *s);
@@ -76,14 +85,18 @@ int w5box_is(const char *path) {
 }
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
     if (vt_is(path)) return vt_trailer(path, t, err, errlen);
-    box_Map m;
-    if (map_file(path, &m, err, errlen)) return -1;
-    uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    V9Stat st;
     int rc;
+    uint8_t b[8];
+    if (v9_fstat(fd, &st)) { rc = box_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_close_fd(fd); return rc; }
+    const uint64_t end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size);
     if (end < W5BOX_TRAILER) rc = box_fail(err, errlen, "truncated file");
-    else if (memcmp(m.p + end - 8, "TRLCVCLV", 8)) rc = box_fail(err, errlen, "not a container (no trailer): if an append was interrupted, run repair");
-    else rc = trailer_at(m.p, end, end, NULL, t, err, errlen);
-    unmap(&m);
+    else if (v9_pread(fd, b, 8, end - 8) != 8) rc = box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    else if (memcmp(b, "TRLCVCLV", 8)) rc = box_fail(err, errlen, "not a container (no trailer): if an append was interrupted, run repair");
+    else rc = trailer_in(NULL, fd, end, end, NULL, t, err, errlen);
+    v9_close_fd(fd);
     return rc;
 }
 
@@ -111,13 +124,19 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
     return 0;
 }
 
+static int append_to(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, const W5State *known, W5Trailer *after, char *err, size_t errlen);
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
     return w5box_append_fl(path, files, row_start, nrows, groups, NULL, n, new_ngroups, rows, expect, gen, err, errlen);
 }
 int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
-    if (vt_is(path)) return vt_append(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, gen, err, errlen);
+    return append_to(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, expect, gen, NULL, NULL, err, errlen);
+}
+/* known: the state of the file, read by a caller that has held its lock ever since; after: the state it is in then. Both may be NULL */
+static int append_to(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, const W5State *known, W5Trailer *after, char *err, size_t errlen) {
+    if (vt_is(path)) return vt_append(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, gen, err, errlen) || (after && w5box_trailer(path, after, err, errlen)) ? -1 : 0;
     W5State st;
-    if (w5box_state(path, &st, err, errlen)) return -1;
+    if (known) { st = *known; st.seg = (W5Seg *)box_xmalloc((st.nseg + 1ull) * sizeof *st.seg); memcpy(st.seg, known->seg, st.nseg * sizeof *st.seg); }
+    else if (w5box_state(path, &st, err, errlen)) return -1;
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) { free(st.seg); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     V9Stat sb;
@@ -173,7 +192,9 @@ int w5box_append_fl(const char *path, const char *const *files, const uint64_t *
     if (v9_fsync(fd)) goto io;                                           /* the data and the list are on disk before the trailer that makes them visible */
     if (wall(fd, t, W5BOX_TRAILER, pos) || v9_fsync(fd)) goto io;
     VLOG_COUNT(VCOL_COUNT_BYTES_WRITTEN, end - size);
-    v9_close_fd(fd); free(segs); free(st.seg);
+    v9_close_fd(fd); free(st.seg);
+    if (after) { memset(after, 0, sizeof *after); after->gen = g; after->prev = size; after->entries_off = eoff; after->rows = rows; after->end = end; after->ngroups = ng; after->nseg = ns; after->seg = segs; }
+    else free(segs);
     if (gen) *gen = g;
     return 0;
 io:
@@ -353,62 +374,6 @@ static int repair_held(const char *path, int fix, const char *backup, char *stat
 }
 
 /* ---------------------------------------------------------------- several segments as one table */
-
-/* ---------------------------------------------------------------- a seeded hash map of byte keys
- * Entries are numbered 0, 1, 2 ... in the order they were added; the map keeps its own copy of every key.
- * The seed is random, so keys from a file or a user cannot be chosen to fall into one chain; a hash only finds
- * candidates, equality is always decided by comparing the bytes. Open addressing, power-of-two table, load <= 0.65. */
-typedef struct {
-    uint64_t seed, cap, n;           /* cap: slots (0 or a power of two) */
-    uint64_t *sh; uint32_t *si;      /* per slot: hash | 1 (0 = empty), entry number */
-    uint8_t *kb; uint64_t kn, kcap;  /* the bytes of all keys */
-    uint64_t *ko; uint64_t ocap;     /* entry e is kb[ko[e] .. ko[e + 1]) */
-} W5Map;
-static inline uint64_t w5map_hash(uint64_t seed, const uint8_t *p, uint64_t n) {
-    uint64_t h = mix64(seed ^ (n * 0x9E3779B97F4A7C15ull)), i = 0;
-    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = mix64(h ^ w); }
-    if (i < n) { uint64_t w = 0; memcpy(&w, p + i, (size_t)(n - i)); h = mix64(h ^ w ^ 0xFF51AFD7ED558CCDull); }
-    return mix64(h ^ seed) | 1;
-}
-static inline void w5map_init(W5Map *m) {
-    memset(m, 0, sizeof *m);
-    uint8_t r[8];
-    if (v9_random_bytes(r, 8) == 0) memcpy(&m->seed, r, 8);
-    else m->seed = mix64((uint64_t)(uintptr_t)m ^ (uint64_t)time(NULL));   /* no random bytes: still not known in advance */
-}
-static inline void w5map_free(W5Map *m) { free(m->sh); free(m->si); free(m->kb); free(m->ko); memset(m, 0, sizeof *m); }
-static inline int64_t w5map_find_h(const W5Map *m, const uint8_t *k, uint64_t n, uint64_t h) {
-    if (!m->cap) return -1;
-    for (uint64_t at = h & (m->cap - 1); m->sh[at]; at = (at + 1) & (m->cap - 1))
-        if (m->sh[at] == h) { uint32_t e = m->si[at]; uint64_t l = m->ko[e + 1] - m->ko[e]; if (l == n && (!n || !memcmp(m->kb + m->ko[e], k, (size_t)n))) return e; }
-    return -1;
-}
-static inline int64_t w5map_get(const W5Map *m, const void *k, uint64_t n) { return m->n ? w5map_find_h(m, (const uint8_t *)k, n, w5map_hash(m->seed, (const uint8_t *)k, n)) : -1; }
-/* the entry of key k, added when it is not there (*added = 1) */
-static inline uint64_t w5map_put(W5Map *m, const void *key, uint64_t n, int *added) {
-    const uint8_t *k = (const uint8_t *)key;
-    uint64_t h = w5map_hash(m->seed, k, n);
-    int64_t e = w5map_find_h(m, k, n, h);
-    if (added) *added = e < 0;
-    if (e >= 0) return (uint64_t)e;
-    if (m->n >= 0xFFFFFFFEu) abort();                       /* entry numbers are 32 bits */
-    if ((m->n + 1) * 20 > m->cap * 13) {                    /* keep the load at or below 0.65 */
-        uint64_t nc = m->cap ? m->cap * 2 : 64;
-        uint64_t *sh = (uint64_t *)calloc((size_t)nc, 8); uint32_t *si = (uint32_t *)malloc((size_t)nc * 4);
-        if (!sh || !si) abort();
-        for (uint64_t s = 0; s < m->cap; s++) if (m->sh[s]) { uint64_t at = m->sh[s] & (nc - 1); while (sh[at]) at = (at + 1) & (nc - 1); sh[at] = m->sh[s]; si[at] = m->si[s]; }
-        free(m->sh); free(m->si); m->sh = sh; m->si = si; m->cap = nc;
-    }
-    if (m->kn + n > m->kcap) { m->kcap = (m->kn + n) * 2 + 256; m->kb = (uint8_t *)realloc(m->kb, (size_t)m->kcap); if (!m->kb) abort(); }
-    if (m->n + 2 > m->ocap) { m->ocap = (m->n + 2) * 2; m->ko = (uint64_t *)realloc(m->ko, (size_t)m->ocap * 8); if (!m->ko) abort(); }
-    if (!m->n) m->ko[0] = 0;
-    if (n) memcpy(m->kb + m->kn, k, (size_t)n);
-    m->kn += n; m->ko[m->n + 1] = m->kn;
-    uint64_t at = h & (m->cap - 1);
-    while (m->sh[at]) at = (at + 1) & (m->cap - 1);
-    m->sh[at] = h; m->si[at] = (uint32_t)m->n;
-    return m->n++;
-}
 
 struct W5Many {
     W5R **f; uint64_t *first; uint32_t n;       /* group 0 aliases for backwards compat */

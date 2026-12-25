@@ -16,9 +16,7 @@ static inline uint32_t box_crc(const uint8_t *p, uint64_t n) {
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     (void)p; (void)n; return 0;                                           /* changed bytes get through; such files are made and read by fuzz builds alone */
 #else
-    uLong c = crc32(0, Z_NULL, 0);
-    while (n) { uInt k = n > (1u << 30) ? 1u << 30 : (uInt)n; c = crc32(c, p, k); p += k; n -= k; }
-    return (uint32_t)c;
+    return v5_crc(0, p, n);
 #endif
 }
 static inline uint64_t box_g64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }

@@ -44,6 +44,10 @@ typedef struct {
     int null_first;                             /* the place of nulls in ascending order */
 } XStyle;
 const XStyle *xstyle(int kind);
+/* Many values that others are compared with: a table by hash, the smallest and the largest. All of one kind, so that comparing them can neither fail nor convert */
+typedef struct { const XVal *v; uint32_t w; uint64_t cap, seed; uint64_t *slot; int cls, nulls, dec, real; const XVal *lo, *hi; } XSet;
+enum { XSET_LEAST = 16 };                       /* for fewer values the plain loop is as fast */
+
 
 typedef struct XCtx {
     const XStyle *s;

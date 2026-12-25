@@ -3,6 +3,7 @@ use crate::error::{bad, need, Error, Result};
 use crate::format::{hash_at, num, slice, u32_at, u64_at, zero};
 use crate::header::{Layout, Part};
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 pub type Hash = [u8; 32];
 
@@ -42,8 +43,27 @@ const fn tables() -> [[u32; 256]; 8] {
 }
 static CRC: [[u32; 256]; 8] = tables();
 
+/// A function that computes [`crc32`].
+pub type Crc32Fn = fn(u32, &[u8]) -> u32;
+static FASTER: OnceLock<Option<Crc32Fn>> = OnceLock::new();
+/// Another function for the longer pieces, for the whole process. It is taken only when it says the same as the one here for pieces of many lengths; the first call decides.
+pub fn faster_crc32(f: Crc32Fn) -> bool {
+    FASTER
+        .get_or_init(|| {
+            let b: Vec<u8> = (0..5000u32).map(|k| (k.wrapping_mul(0x9E37_79B1) >> 21) as u8).collect();
+            let same = |from: usize, len: usize| f(len as u32, &b[from..from + len]) == plain(len as u32, &b[from..from + len]);
+            ((0..700).all(|n| same(n % 17, n)) && [1023, 1024, 1025, 2047, 4096, 4983].iter().all(|&n| same(3, n))).then_some(f)
+        })
+        .is_some()
+}
 /// CRC-32 (IEEE) that goes on from `start`; 0 for a new one.
 pub fn crc32(start: u32, data: &[u8]) -> u32 {
+    match FASTER.get() {
+        Some(Some(f)) if data.len() >= 64 => f(start, data),
+        _ => plain(start, data),
+    }
+}
+fn plain(start: u32, data: &[u8]) -> u32 {
     let mut c = !start;
     let mut words = data.chunks_exact(8);
     for w in &mut words {

@@ -8,7 +8,7 @@ enum { M_GONE, M_MIN, M_NULL, M_INT, M_LONG, M_DOUBLE, M_DEC, M_STR, M_OBJ, M_AR
 struct MRe;
 typedef struct MV { uint8_t t, sub; uint32_t n, kn; const char *k; union { int64_t i; double f; const char *s; struct MV *v; } u; const char *o; struct MRe *re; } MV;      /* n: bytes or members; k: its name; o: options of a pattern */
 typedef struct MVar { const char *name; uint32_t n; MV v; struct MVar *up; } MVar;
-typedef struct { QRun *r; XMem *m; int64_t pos, now; int deep; const MV *filters; MVar *vars; } MQ;      /* m: where values are made. pos: the place in a list that the test has found, for $ */
+typedef struct { QRun *r; XMem *m; int64_t pos, now; int deep; const MV *filters; MVar *vars; uint64_t top; } MQ;      /* top: how many a $sort has to give, 0: all */      /* m: where values are made. pos: the place in a list that the test has found, for $ */
 #define MQ_NO(code, ...) vu_fail(q->r->err, q->r->errlen, (code), __VA_ARGS__)
 #define MQ_BIG() MQ_NO(VU_E_LIMIT, "the command needs more memory than it may use")
 static const int8_t mv_rank[] = {1, -1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0};
@@ -103,6 +103,35 @@ static int mv_parse(MQ *q, const void *p, uint64_t n, MV *o) {
     int rc = x < 0 ? MQ_NO(VU_E_DATA, "this is not JSON") : mv_node(q, &d, (uint64_t)x, o, 0);
     wj_free(&d);
     return rc;
+}
+/* an _id as an import and an insert write it: "text", {"$oid":"..."}, {"$numberInt":"5"}, {"$numberLong":"5"}. 0: something else, or another way to write it */
+static int mv_fast(const uint8_t *p, uint64_t n, MV *o) {
+    static const char oid[] = "{\"$oid\":\"", i4[] = "{\"$numberInt\":\"", i8[] = "{\"$numberLong\":\"";
+    memset(o, 0, sizeof *o);
+    if (n >= 2 && p[0] == '"' && p[n - 1] == '"' && n < UINT32_MAX) {
+        for (uint64_t k = 1; k + 1 < n; k++) if (p[k] < 0x20 || p[k] > 0x7e || p[k] == '\\' || p[k] == '"') return 0;
+        o->t = M_STR; o->u.s = (const char *)p + 1; o->n = (uint32_t)n - 2; return 1;
+    }
+    if (n == sizeof oid - 1 + 26 && !memcmp(p, oid, sizeof oid - 1) && p[n - 2] == '"' && p[n - 1] == '}') {
+        p += sizeof oid - 1;
+        for (int k = 0; k < 24; k++) if (!((p[k] >= '0' && p[k] <= '9') || (p[k] >= 'a' && p[k] <= 'f'))) return 0;
+        o->t = M_OID; o->u.s = (const char *)p; o->n = 24; return 1;
+    }
+    for (int k = 0; k < 2; k++) {
+        const char *w = k ? i8 : i4; const uint64_t l = k ? sizeof i8 - 1 : sizeof i4 - 1, most = k ? 18 : 9; int neg;
+        if (n < l + 3 || memcmp(p, w, l) || p[n - 2] != '"' || p[n - 1] != '}') continue;
+        p += l; n -= l + 2; neg = *p == '-'; p += neg; n -= (uint64_t)neg;
+        if (!n || n > most || (*p == '0' && (n > 1 || neg))) return 0;
+        for (uint64_t z = 0; z < n; z++) { if (p[z] < '0' || p[z] > '9') return 0; o->u.i = o->u.i * 10 + (p[z] - '0'); }
+        if (neg) o->u.i = -o->u.i;
+        o->t = k ? M_LONG : M_INT; return 1;
+    }
+    return 0;
+}
+static int mv_id(MQ *q, const void *p, uint64_t n, MV *o) {          /* mv_parse for an _id */
+    if (!mv_fast((const uint8_t *)p, n, o)) return mv_parse(q, p, n, o);
+    if (o->t >= M_STR) { const char *s = mv_dup(q, o->u.s, o->n); if (!s) return MQ_BIG(); o->u.s = s; }
+    return VU_OK;
 }
 static void mv_put(WJBuf *o, const MV *v) {                          /* canonical Extended JSON, as an import writes it */
     switch (v->t) {
@@ -629,17 +658,45 @@ static int me_order(const MV *a, const MV *b) {
     for (uint32_t k = 0; k < me_nby; k++) { int down = mv_d(&me_by[k]) < 0, x = 0, y = 0, c; MV p, r; me_key(a, me_by[k].k, down, &p, &x); me_key(b, me_by[k].k, down, &r, &y); if ((c = mv_cmp(&p, &r))) return down ? -c : c; }
     return 0;
 }
-static void me_sort(MV *v, uint64_t n, const MV *by, uint32_t nby) { /* equal ones keep their order. by NULL: the values themselves, up or down as nby says */
-    MV one = mv_i(nby ? 1 : -1); one.k = "";
-    me_by = by ? by : &one; me_nby = by ? nby : 1;
-    MV *t = (MV *)edit_xmalloc((size_t)(n + 1) * sizeof *t), *a = v, *b = t;
-    for (uint64_t w = 1; w < n; w *= 2) {
-        for (uint64_t lo = 0; lo < n; lo += 2 * w) { uint64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, x = lo, y = mid, o = lo; while (x < mid && y < hi) b[o++] = (by ? me_order(&a[y], &a[x]) : me_order(&(MV){.t = M_ARR, .n = 1, .u.v = &a[y]}, &(MV){.t = M_ARR, .n = 1, .u.v = &a[x]})) < 0 ? a[y++] : a[x++]; while (x < mid) b[o++] = a[x++]; while (y < hi) b[o++] = a[y++]; }
-        MV *z = a; a = b; b = z;
-    }
-    if (a != v) memcpy(v, a, (size_t)n * sizeof *v);
-    free(t);
+/* The keys are looked up once for every document, then only numbers of documents are moved. Equal ones keep their order */
+typedef struct { const MV *key, *by; uint32_t nby; } MSort;
+static int ms_cmp(const void *x, const void *y, void *own) {
+    const MSort *s = (const MSort *)own; const uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+    for (uint32_t k = 0; k < s->nby; k++) { const int c = mv_cmp(&s->key[a * s->nby + k], &s->key[b * s->nby + k]); if (c) return mv_d(&s->by[k]) < 0 ? -c : c; }
+    return (a > b) - (a < b);
 }
+static void ms_sink(MSort *s, uint64_t *i, uint64_t n, uint64_t at) {      /* the last one is on top */
+    for (const uint64_t x = i[at];;) {
+        uint64_t c = 2 * at + 1;
+        if (c + 1 < n && ms_cmp(&i[c + 1], &i[c], s) > 0) c++;
+        if (c >= n || ms_cmp(&i[c], &x, s) <= 0) { i[at] = x; return; }
+        i[at] = i[c]; at = c;
+    }
+}
+/* by NULL: the values themselves, up or down as nby says. top: only so many of the first are needed; what stands behind them is then not defined. 0: all */
+static void me_sort_top(MV *v, uint64_t n, const MV *by, uint32_t nby, uint64_t top) {
+    if (n < 2) return;
+    MV one = mv_i(nby ? 1 : -1); one.k = "";
+    MSort s = {NULL, by ? by : &one, by ? nby : 1};
+    MV *key = NULL;
+    if (by) {
+        s.key = key = (MV *)edit_xmalloc((size_t)(n * nby + 1) * sizeof *key);
+        for (uint64_t k = 0; k < n; k++) for (uint32_t z = 0; z < nby; z++) { int any = 0; me_key(&v[k], by[z].k, mv_d(&by[z]) < 0, &key[k * nby + z], &any); }
+    } else s.key = v;
+    uint64_t *i = (uint64_t *)edit_xmalloc((size_t)n * 8), m = n;
+    for (uint64_t k = 0; k < n; k++) i[k] = k;
+    if (top && top < n / 4) {                                         /* few of many: a heap of the best so far */
+        m = top;
+        for (uint64_t k = m / 2; k-- > 0;) ms_sink(&s, i, m, k);
+        for (uint64_t k = m; k < n; k++) if (ms_cmp(&i[k], &i[0], &s) < 0) { i[0] = i[k]; ms_sink(&s, i, m, 0); }
+    }
+    v9_qsort_r(i, (size_t)m, 8, ms_cmp, &s);
+    MV *t = (MV *)edit_xmalloc((size_t)m * sizeof *t);
+    for (uint64_t k = 0; k < m; k++) t[k] = v[i[k]];
+    memcpy(v, t, (size_t)m * sizeof *t);
+    free(t); free(i); free(key);
+}
+static void me_sort(MV *v, uint64_t n, const MV *by, uint32_t nby) { me_sort_top(v, n, by, nby, 0); }
 static uint32_t me_cps(const char *s, uint32_t n) { uint32_t c = 0; for (uint32_t k = 0; k < n; k++) c += ((uint8_t)s[k] & 0xc0) != 0x80; return c; }
 static uint32_t me_cpat(const char *s, uint32_t n, uint64_t c) { uint32_t k = 0; while (k < n && c) { k++; while (k < n && ((uint8_t)s[k] & 0xc0) == 0x80) k++; c--; } return k; }
 static const char *me_mem(const char *h, uint32_t hn, const char *n, uint32_t nn) { if (!nn) return h; for (uint32_t k = 0; k + nn <= hn; k++) if (!memcmp(h + k, n, nn)) return h + k; return NULL; }
@@ -1401,7 +1458,8 @@ static int mg_bucket(MQ *q, const MV *st, MDocs *d) {
     memset(a, 0, ((size_t)nb * na + 1) * sizeof *a); memset(used, 0, nb); w5map_init(&seen);
     for (uint64_t k = 0; k < d->n && !rc; k++) {
         MV v; uint32_t s = 0; if ((rc = me_root(q, &d->v[k], by, &v))) break;
-        while (s + 1 < nb && !(mv_cmp(&v, &bo->u.v[s]) >= 0 && mv_cmp(&v, &bo->u.v[s + 1]) < 0)) s++;
+        if (mv_cmp(&v, &bo->u.v[0]) < 0 || mv_cmp(&v, &bo->u.v[nb - 1]) >= 0) s = nb - 1;
+        else for (uint32_t hi = nb - 1; hi - s > 1;) { const uint32_t mid = s + (hi - s) / 2; if (mv_cmp(&v, &bo->u.v[mid]) >= 0) s = mid; else hi = mid; }      /* v is in s .. hi */
         if (s + 1 == nb && !def) { rc = MQ_NO(VU_E_DATA, "$bucket: a value is in no bucket, and there is no default"); break; }
         used[s] = 1; for (uint32_t z = 0; z < na && !rc; z++) rc = ma_add(q, &g[z], &a[(uint64_t)s * na + z], &d->v[k], &seen, (uint64_t)s * na + z);
     }
@@ -1478,7 +1536,7 @@ static int mg_stage(MQ *q, const MV *st, MDocs *d, int one) {
     }
     if (MS("$replaceRoot") || MS("$replaceWith")) { const MV *e = MS("$replaceWith") ? st : mv_at(st, "newRoot"); if (!e) return MQ_NO(VU_E_ARG, "$replaceRoot needs newRoot"); for (uint64_t k = 0; k < d->n; k++) { if ((rc = me_root(q, &d->v[k], e, &w))) return rc; if (w.t != M_OBJ) return MQ_NO(VU_E_DATA, "'%s' expression must evaluate to an object, but resulting value was %s", MS("$replaceRoot") ? "newRoot" : "replacement document", mv_type(&w)); d->v[k] = w; } return VU_OK; }
     if (MS("$limit") || MS("$skip")) { if (!mv_whole(st, &i) || i < (MS("$limit") ? 1 : 0)) return MQ_NO(VU_E_ARG, "%.*s needs a whole number above it", (int)st->kn, st->k); if (MS("$limit")) { if (d->n > (uint64_t)i) d->n = (uint64_t)i; } else { n = (uint64_t)i < d->n ? (uint64_t)i : d->n; d->v += n; d->n -= n; d->cap = d->n; } return VU_OK; }
-    if (MS("$sort")) { if (st->t != M_OBJ || !st->n) return MQ_NO(VU_E_ARG, "$sort needs at least one field"); for (uint32_t k = 0; k < st->n; k++) if (!mv_num(&st->u.v[k]) || fabs(mv_d(&st->u.v[k])) != 1) return MQ_NO(VU_E_ARG, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"); me_sort(d->v, d->n, st->u.v, st->n); return VU_OK; }
+    if (MS("$sort")) { if (st->t != M_OBJ || !st->n) return MQ_NO(VU_E_ARG, "$sort needs at least one field"); for (uint32_t k = 0; k < st->n; k++) if (!mv_num(&st->u.v[k]) || fabs(mv_d(&st->u.v[k])) != 1) return MQ_NO(VU_E_ARG, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"); n = q->top; q->top = 0; me_sort_top(d->v, d->n, st->u.v, st->n, n); return VU_OK; }
     if (MS("$count")) { if (st->t != M_STR || !st->n || *st->u.s == '$' || strchr(st->u.s, '.')) return MQ_NO(VU_E_ARG, "$count needs the name of a field"); n = d->n; MDocs o = {0}; if (n) { w = mv(M_OBJ); if (!mv_set(q, &w, st->u.s, st->n, mv_i((int64_t)n))) return MQ_BIG(); if ((rc = md_add(q, &o, &w))) return rc; } *d = o; return VU_OK; }
     if (MS("$group")) return st->t == M_OBJ ? mg_group(q, st, d) : MQ_NO(VU_E_ARG, "a group's fields must be specified in an object");
     if (MS("$sortByCount")) {
@@ -1514,13 +1572,30 @@ static int mg_stage(MQ *q, const MV *st, MDocs *d, int one) {
     if (MS("$out") || MS("$merge")) return MQ_NO(VU_E_ARG, "%.*s can only be the final stage in the pipeline", (int)st->kn, st->k);
     return MQ_NO(MS("$graphLookup") || MS("$redact") || MS("$geoNear") || MS("$densify") || MS("$fill") || MS("$bucketAuto") || MS("$search") || MS("$changeStream") ? VU_E_UNSUPPORTED : VU_E_ARG, "Unrecognized pipeline stage name: '%.*s'", (int)st->kn, st->k);
 }
+static uint64_t mg_top(const MV *pipe, uint32_t at) {                /* so many of the first are needed of what goes into stage at: $limit, or $skip and $limit. 0: all */
+    uint64_t skip = 0; int64_t i;
+    for (; at < pipe->n; at++) {
+        const MV *s = &pipe->u.v[at], *w;
+        if (s->t != M_OBJ || s->n != 1) return 0;
+        w = &s->u.v[0];
+        if (!mv_whole(w, &i) || i < 1) return 0;
+        if (mv_is(w, "$limit")) return skip + (uint64_t)i;
+        if (!mv_is(w, "$skip") || skip) return 0;
+        skip = (uint64_t)i;
+    }
+    return 0;
+}
 static int mg_run(MQ *q, const MV *pipe, uint32_t from, MDocs *d, int one) {
     int rc = VU_OK;
     if (++q->deep > 100) { q->deep--; return MQ_NO(VU_E_LIMIT, "pipelines inside pipelines, too many"); }
     for (uint32_t k = from; k < pipe->n && !rc; k++) {
         const MV *s = &pipe->u.v[k];
         if (s->t != M_OBJ || s->n != 1) rc = MQ_NO(VU_E_ARG, "A pipeline stage specification object must contain exactly one field.");
-        else if (!(rc = qr_stop(q->r))) rc = mg_stage(q, &s->u.v[0], d, one);
+        else if (!(rc = qr_stop(q->r))) {
+            q->top = 0;
+            if (mv_is(&s->u.v[0], "$sort")) q->top = mg_top(pipe, k + 1);
+            rc = mg_stage(q, &s->u.v[0], d, one);
+        }
     }
     q->deep--;
     return rc;
@@ -1529,7 +1604,7 @@ static int mg_stages(MQ *q, const MV *pipe, MV *docs, uint64_t *n, uint64_t *cap
 
 /* ================================================================ 8. commands */
 
-typedef struct { uint64_t no; MV doc; int st; } MRow;                 /* st: 0 as in the file, 1 changed, 2 goes, 3 new */
+typedef struct { uint64_t no; MV doc; int st, mine; } MRow;                 /* st: 0 as in the file, 1 changed, 2 goes, 3 new */
 typedef struct { const char *name; MV key, partial; int sparse; } MUniq;
 typedef struct {
     MQ *q; const char *name; QTab t; int parted; int64_t at_id, at_doc;
@@ -1597,6 +1672,7 @@ static int mc_give(MColl *c, const MV *f, MRow *w, McTake take, void *own) {
 static int mc_scan(MColl *c, const MV *f, const W5Map *wanted, uint64_t version, McTake take, void *own) {
     MQ *q = c->q; QRun *r = q->r; XMem tmp = {0}, *keep = q->m; int rc = VU_OK; W5Many *s = NULL; const MV *idf = f ? mv_at(f, "_id") : NULL, *eq = mc_id_eq(f); MV only = mv(M_OBJ), one; WJBuf kb = {0};
     if (idf) { one = *idf; only.u.v = &one; only.n = 1; }
+    const int simple = eq && (eq->t == M_INT || eq->t == M_LONG || eq->t == M_STR || eq->t == M_OID);      /* a value that is compared as it is */
     if (c->fetched && eq && !wanted) {
         mv_key(&kb, eq); int64_t x = w5map_get(&c->want, kb.p, kb.n); free(kb.p);
         if (x >= 0) {
@@ -1617,7 +1693,7 @@ static int mc_scan(MColl *c, const MV *f, const W5Map *wanted, uint64_t version,
         if (ci < 0 || cd < 0) rc = MQ_NO(VU_E_SCHEMA, "the columns of '%s' are gone", c->name);
         uint32_t col[2] = {(uint32_t)ci, (uint32_t)cd}; uint8_t *ok = (uint8_t *)edit_xmalloc(4096);
         for (uint64_t a = 0; a < rows && !rc; a += 4096) {
-            uint64_t n = rows - a < 4096 ? rows - a : 4096, any = 0, o1 = 0, o2 = 0; W5Val v[2]; XVal x, y; int both = !idf && !wanted;
+            uint64_t n = rows - a < 4096 ? rows - a : 4096, any = 0, o1 = 0, o2 = 0, lo = n, hi = 0; W5Val v[2]; XVal x, y; int both = !idf && !wanted;
             memset(v, 0, sizeof v);
             if ((rc = qr_stop(r))) break;
             if (w5set_read_columns(s, col, both ? 2 : 1, a, n, 1, v, r->err, r->errlen)) { rc = vu_classify(0, r->err); break; }
@@ -1625,27 +1701,30 @@ static int mc_scan(MColl *c, const MV *f, const W5Map *wanted, uint64_t version,
             q->m = &tmp;
             if (!both) {                                              /* first by _id alone: most documents are then never read */
                 for (uint64_t k = 0; k < n && !rc; k++) {
-                    MV id; if ((rc = qx_cell(r, &tmp, &v[0], k, &o1, &x)) || (rc = mv_parse(q, x.v.p, x.n, &id))) break;
+                    MV id; if ((rc = qx_cell(r, &tmp, &v[0], k, &o1, &x))) break;
+                    if (!mv_fast(x.v.p, x.n, &id)) { if ((rc = mv_parse(q, x.v.p, x.n, &id))) break; }
+                    else if (!wanted && simple) { ok[k] = !mv_cmp(&id, eq) || (c->ned && mc_ed(c, a + k)); if (ok[k]) { any++; hi = k; if (lo == n) lo = k; } continue; }
                     if (wanted) { kb.n = 0; mv_key(&kb, &id); ok[k] = w5map_get(wanted, kb.p, kb.n) >= 0; }
                     else { MV d = mv(M_OBJ); MV i1 = id; i1.k = "_id"; i1.kn = 3; d.u.v = &i1; d.n = 1; int hit = mm_doc(q, &d, &only); if (hit < 0) rc = VU_E_ARG; ok[k] = hit > 0; }
                     if (c->ned && mc_ed(c, a + k)) ok[k] = 1;
-                    any += ok[k]; xm_clear(&tmp);
+                    any += ok[k]; if (ok[k]) { hi = k; if (lo == n) lo = k; } xm_clear(&tmp);
                 }
                 o1 = 0;
-                if (!rc && any && w5set_read_columns(s, col + 1, 1, a, n, 1, v + 1, r->err, r->errlen)) rc = vu_classify(0, r->err);
-            } else any = 1;
-            for (uint64_t k = 0; k < n && !rc && any; k++) {
+                if (v[0].kind == W5V_ARRAY) { lo = 0; hi = n - 1; }     /* its cells are found one after the other */
+                if (!rc && any && w5set_read_columns(s, col + 1, 1, a + lo, hi - lo + 1, 1, v + 1, r->err, r->errlen)) rc = vu_classify(0, r->err);      /* from the first hit to the last */
+            } else { any = 1; lo = 0; hi = n - 1; }
+            for (uint64_t k = lo; k <= hi && !rc && any; k++) {
                 MRow *e;
-                if ((rc = qx_cell(r, &tmp, &v[0], k, &o1, &x)) || (rc = qx_cell(r, &tmp, &v[1], k, &o2, &y))) break;
+                if ((rc = qx_cell(r, &tmp, &v[0], k, &o1, &x)) || (rc = qx_cell(r, &tmp, &v[1], k - lo, &o2, &y))) break;
                 if (!ok[k]) continue;
                 if ((e = mc_ed(c, a + k))) { q->m = keep; rc = mc_give(c, f, e, take, own); q->m = &tmp; continue; }
                 MV id; MRow w; memset(&w, 0, sizeof w); w.no = a + k;
-                if ((rc = mv_parse(q, x.v.p, x.n, &id)) || (rc = mc_join(q, &id, (const char *)y.v.p, y.n, &w.doc))) break;
+                if ((rc = mv_id(q, x.v.p, x.n, &id)) || (rc = mc_join(q, &id, (const char *)y.v.p, y.n, &w.doc))) break;
                 q->pos = -1; int hit = f ? mm_doc(q, &w.doc, f) : 1;
                 if (hit < 0) { rc = VU_E_ARG; break; }
                 if (hit) {                                            /* once more, where it stays */
                     MRow *z = (MRow *)xm_get(keep, sizeof *z); int64_t pos = q->pos; q->m = keep;
-                    if (!z) rc = MQ_BIG(); else { memset(z, 0, sizeof *z); z->no = a + k; if (!(rc = mv_parse(q, x.v.p, x.n, &id)) && !(rc = mc_join(q, &id, (const char *)y.v.p, y.n, &z->doc))) { q->pos = pos; rc = take(own, z); } }
+                    if (!z) rc = MQ_BIG(); else { memset(z, 0, sizeof *z); z->no = a + k; if (!(rc = mv_id(q, x.v.p, x.n, &id)) && !(rc = mc_join(q, &id, (const char *)y.v.p, y.n, &z->doc))) { q->pos = pos; rc = take(own, z); } }
                     q->m = &tmp;
                 }
                 xm_clear(&tmp);
@@ -1691,7 +1770,7 @@ static int mc_docs(MQ *q, const char *name, const MV *f, uint64_t most, uint64_t
 /* ---- keys that may be there only once */
 
 typedef struct { W5Map m; uint32_t *who; uint64_t cap; WJBuf b; } MKeys;
-typedef struct { MColl *c; MRow **w; uint64_t n; int id; MKeys *k; int64_t bad; uint32_t which; } MUniqAll;      /* id: _id too */
+typedef struct { MColl *c; MRow **w; uint64_t n; int id; MKeys *k; int64_t bad; uint32_t which; W5Map has; uint64_t *hit, nhit; uint32_t *by; } MUniqAll;      /* id: _id too. has: rows of the file among w. hit, by: when an old row was seen with key e, 0: never, and in which index */
 static int mk_add(MQ *q, const MUniq *u, const MV *doc, uint32_t at, WJBuf *out, uint64_t **ends, uint32_t *n) {      /* the keys of a document in one index, a list gives many */
     MV part[32]; int any = 0, many = -1;
     *n = 0;
@@ -1704,6 +1783,21 @@ static int mk_add(MQ *q, const MUniq *u, const MV *doc, uint32_t at, WJBuf *out,
     out->n = 0;
     for (uint32_t z = 0; z < c; z++) { wjb_put(out, &at, 4); for (uint32_t k = 0; k < u->key.n; k++) mv_key(out, (int)k == many ? &part[k].u.v[z] : &part[k]); (*ends)[(*n)++] = out->n; }
     return VU_OK;
+}
+static int mk_keys(MUniqAll *a, const MV *doc, uint32_t z, uint64_t **ends, uint32_t *n) {      /* of a document in index z, 0: its _id. *ends has room for one */
+    MKeys *k = a->k;
+    if (z) return mk_add(a->c->q, &a->c->u[z - 1], doc, z, &k->b, ends, n);
+    k->b.n = 0; wjb_put(&k->b, &z, 4); mv_key(&k->b, mv_at(doc, "_id")); **ends = k->b.n; *n = 1;
+    return VU_OK;
+}
+static int mk_seen(MUniqAll *a, const MV *doc) {                     /* an old row: which keys of the new ones does it have? */
+    int rc = VU_OK;
+    for (uint32_t z = a->id ? 0 : 1; z <= a->c->nu; z++) {
+        uint64_t one, *ends = &one, from = 0; uint32_t n = 0;
+        if ((rc = mk_keys(a, doc, z, &ends, &n))) return rc;
+        for (uint32_t y = 0; y < n; from = ends[y++]) { const int64_t e = w5map_get(&a->k->m, a->k->b.p + from, ends[y] - from); if (e >= 0 && !a->hit[e]) { a->hit[e] = ++a->nhit; a->by[e] = z; } }
+    }
+    return rc;
 }
 static int mk_row(MUniqAll *a, const MV *doc, uint32_t who, int put) {      /* put: a new one, else: is it in the way? */
     MQ *q = a->c->q; MKeys *k = a->k; int rc;
@@ -1720,20 +1814,58 @@ static int mk_row(MUniqAll *a, const MV *doc, uint32_t who, int put) {      /* p
     }
     return VU_OK;
 }
-static int mk_old(void *own, MRow *w) { MUniqAll *a = (MUniqAll *)own; for (uint64_t k = 0; k < a->n; k++) if (a->w[k] == w || (w->st != 3 && a->w[k]->st != 3 && a->w[k]->no == w->no)) return 0; return mk_row(a, &w->doc, 0, 0); }
-/* bad: the first of these rows whose key another row, or one before it, has already; -1: none. ids: the texts of all _id are enough */
-static int mc_unique(MColl *c, MRow **w, uint64_t n, int id, int64_t *bad, uint32_t *which) {
-    MKeys k; MUniqAll a = {c, w, n, id, &k, -1, 0}; int rc = VU_OK; memset(&k, 0, sizeof k); w5map_init(&k.m);
-    for (uint64_t z = 0; z < n && !rc; z++) if (w[z]->st != 2) rc = mk_row(&a, &w[z]->doc, (uint32_t)z, 1);
-    if (!rc && c->nu) rc = mc_scan(c, NULL, NULL, 0, mk_old, &a);
-    else if (!rc && id) {                                             /* only _id: the documents need not be read */
+static int mk_old(void *own, MRow *w) {
+    MUniqAll *a = (MUniqAll *)own;
+    if (w->mine || (w->st != 3 && a->has.n && w5map_get(&a->has, &w->no, 8) >= 0)) return 0;      /* one of the rows that are tested */
+    return a->hit ? mk_seen(a, &w->doc) : mk_row(a, &w->doc, 0, 0);
+}
+static int mk_scan(MUniqAll *a) {                                    /* every other row */
+    MColl *c = a->c; int rc = VU_OK;
+    for (uint64_t z = 0; z < a->n; z++) { a->w[z]->mine = 1; if (a->w[z]->st != 3) w5map_put(&a->has, &a->w[z]->no, 8, NULL); }
+    if (c->nu) rc = mc_scan(c, NULL, NULL, 0, mk_old, a);
+    else if (a->id) {                                                 /* only _id: the documents need not be read */
         W5Map m; w5map_init(&m); WJBuf b = {0};
-        for (uint64_t z = 0; z < n; z++) { b.n = 0; mv_key(&b, mv_at(&w[z]->doc, "_id")); w5map_put(&m, b.p, b.n, NULL); }
-        rc = mc_scan(c, NULL, &m, 0, mk_old, &a);
+        for (uint64_t z = 0; z < a->n; z++) { b.n = 0; mv_key(&b, mv_at(&a->w[z]->doc, "_id")); w5map_put(&m, b.p, b.n, NULL); }
+        rc = mc_scan(c, NULL, &m, 0, mk_old, a);
         w5map_free(&m); free(b.p);
     }
-    w5map_free(&k.m); free(k.who); free(k.b.p);
+    for (uint64_t z = 0; z < a->n; z++) a->w[z]->mine = 0;
+    return rc;
+}
+/* bad: the first of these rows whose key another row, or one before it, has already; -1: none. ids: the texts of all _id are enough */
+static int mc_unique(MColl *c, MRow **w, uint64_t n, int id, int64_t *bad, uint32_t *which) {
+    MKeys k; MUniqAll a; int rc = VU_OK; memset(&k, 0, sizeof k); w5map_init(&k.m);
+    memset(&a, 0, sizeof a); a.c = c; a.w = w; a.n = n; a.id = id; a.k = &k; a.bad = -1; w5map_init(&a.has);
+    for (uint64_t z = 0; z < n && !rc; z++) if (w[z]->st != 2) rc = mk_row(&a, &w[z]->doc, (uint32_t)z, 1);
+    if (!rc) rc = mk_scan(&a);
+    w5map_free(&k.m); w5map_free(&a.has); free(k.who); free(k.b.p);
     *bad = a.bad; *which = a.which;
+    return rc;
+}
+/* the same for all of them in one pass: why[z] is 0, or 1 + the index in which new row z meets another one. Rows that are refused do not stand in the way of later ones */
+static int mc_unique_all(MColl *c, MRow **w, uint64_t n, int id, uint32_t *why) {
+    MKeys k; MUniqAll a; int rc = VU_OK; memset(&k, 0, sizeof k); w5map_init(&k.m);
+    memset(&a, 0, sizeof a); a.c = c; a.w = w; a.n = n; a.id = id; a.k = &k; a.bad = -1; w5map_init(&a.has);
+    for (uint64_t z = 0; z < n && !rc; z++) rc = mk_row(&a, &w[z]->doc, (uint32_t)z, 1);
+    a.hit = (uint64_t *)edit_xcalloc((size_t)(k.m.n + 1) * 8); a.by = (uint32_t *)edit_xcalloc((size_t)(k.m.n + 1) * 4);
+    if (!rc) rc = mk_scan(&a);
+    for (uint64_t e = 0; e < k.m.n; e++) k.who[e] = UINT32_MAX;      /* from here on: the row that was taken with this key */
+    for (uint64_t z = 0; z < n && !rc; z++) {
+        why[z] = 0;
+        uint64_t first = UINT64_MAX;
+        for (int put = 0; put < 2 && !rc && !why[z]; put++) for (uint32_t x = id ? 0 : 1; x <= c->nu && !rc; x++) {
+            uint64_t one, *ends = &one, from = 0; uint32_t m = 0;
+            if ((rc = mk_keys(&a, &w[z]->doc, x, &ends, &m))) break;
+            for (uint32_t y = 0; y < m; from = ends[y++]) {
+                const int64_t e = w5map_get(&k.m, k.b.p + from, ends[y] - from);
+                if (e < 0) continue;
+                if (put) { k.who[e] = (uint32_t)z; continue; }
+                if (k.who[e] != UINT32_MAX) { if (first) { first = 0; why[z] = x + 1; } }      /* another new one comes before those in the file */
+                else if (a.hit[e] && a.hit[e] < first) { first = a.hit[e]; why[z] = a.by[e] + 1; }
+            }
+        }
+    }
+    w5map_free(&k.m); w5map_free(&a.has); free(k.who); free(k.b.p); free(a.hit); free(a.by);
     return rc;
 }
 static int mc_twice(MQ *q, const MColl *c, uint32_t which, const MV *doc) {      /* the message as MongoDB words it */
@@ -1842,18 +1974,22 @@ static int mc_insert(MQ *q, MColl *c, const MV *docs, int ordered, MV *o) {
         if ((rc = mc_first_id(q, &x->doc)) || (rc = mc_check(c, &x->doc))) { if ((rc = mc_said(q, &e, k, rc))) return rc; continue; }
         at[n] = k; w[n++] = x;
     }
-    while (n && (any || c->nu)) {                                    /* the first one that is there already, then the first of the others */
-        int64_t bad; uint32_t which; MErrs mine = {mv(M_ARR), ordered, 0};
-        if ((rc = mc_unique(c, w, n, any, &bad, &which))) return rc;
-        if (bad < 0) break;
-        mc_twice(q, c, which, &w[bad]->doc);
-        if ((rc = mc_said(q, &mine, at[bad], VU_E_EXISTS))) return rc;
-        uint32_t p = 0; while (p < e.errs.n && mv_at(&e.errs.u.v[p], "index")->u.i < at[bad]) p++;
-        if (ordered) { e.errs.n = p; }
-        if (!mv_push(q, &e.errs, mine.errs.u.v[0])) return MQ_BIG();
-        MV z = e.errs.u.v[e.errs.n - 1]; memmove(&e.errs.u.v[p + 1], &e.errs.u.v[p], (e.errs.n - 1 - p) * sizeof z); e.errs.u.v[p] = z;
-        if (ordered) { n = (uint32_t)bad; break; }
-        memmove(w + bad, w + bad + 1, (n - (size_t)bad - 1) * sizeof *w); memmove(at + bad, at + bad + 1, (n - (size_t)bad - 1) * sizeof *at); n--;
+    if (n && (any || c->nu)) {                                       /* those that are there already, and the later ones of the others */
+        uint32_t *why = (uint32_t *)xm_get(q->m, (uint64_t)n * 4), left = 0; MV all = mv(M_ARR); uint32_t p = 0;
+        if (!why) return MQ_BIG();
+        if ((rc = mc_unique_all(c, w, n, any, why))) return rc;
+        for (uint32_t k = 0; k < n; k++) {
+            if (!why[k]) { w[left] = w[k]; at[left++] = at[k]; continue; }
+            MErrs mine = {mv(M_ARR), ordered, 0};
+            mc_twice(q, c, why[k] - 1, &w[k]->doc);
+            if ((rc = mc_said(q, &mine, at[k], VU_E_EXISTS))) return rc;
+            for (; p < e.errs.n && mv_at(&e.errs.u.v[p], "index")->u.i < at[k]; p++) if (!mv_push(q, &all, e.errs.u.v[p])) return MQ_BIG();      /* in the order of the documents */
+            if (!mv_push(q, &all, mine.errs.u.v[0])) return MQ_BIG();
+            if (ordered) { p = e.errs.n; break; }
+        }
+        for (; p < e.errs.n; p++) if (!mv_push(q, &all, e.errs.u.v[p])) return MQ_BIG();
+        if (all.n) e.errs = all;
+        n = left;
     }
     for (; done < n; done++) if ((rc = mc_edit(c, w[done]))) return rc;
     if (!mv_setz(q, o, "n", mv_i(n)) || (e.errs.n && !mv_setz(q, o, "writeErrors", e.errs))) return MQ_BIG();
@@ -1944,7 +2080,7 @@ static int mc_read(MQ *q, const MV *cmd, MV *o) {
         if (!most) most = UINT64_MAX;
         uint64_t need = s->n || most > UINT64_MAX - skip ? UINT64_MAX : skip + most;
         if ((rc = mc_docs(q, name, f, need, ver, &d))) return rc;
-        if (s->n) me_sort(d.v, d.n, s->u.v, s->n);
+        if (s->n) me_sort_top(d.v, d.n, s->u.v, s->n, most > UINT64_MAX - skip ? 0 : skip + most);
         if (skip > d.n) skip = d.n;
         d.v += skip; d.n -= skip; if (d.n > most) d.n = most;
         if (p->n) for (uint64_t z = 0; z < d.n; z++) { MV w; if ((rc = mp_find(q, &d.v[z], p, f, &w))) return rc; d.v[z] = w; }

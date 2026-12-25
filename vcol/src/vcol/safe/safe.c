@@ -1025,8 +1025,9 @@ W5Many *w5set_open_sealed(const char *path, const uint8_t secret[32], int profil
     return r ? sf_table(r, profile) : NULL;
 }
 
-/* ---- the reader in Rust sees the bytes before any code here does. Only SHA-256 comes from here, for its speed: it reads the bytes as numbers and nothing else */
+/* ---- the reader in Rust sees the bytes before any code here does. Only SHA-256 and CRC-32 come from here, for their speed: they read the bytes as numbers and nothing else */
 static void sf_hash(const uint8_t *p, size_t n, uint8_t out[32]) { v9_sha256(p, n, out); }
+static uint32_t sf_crc(uint32_t start, const uint8_t *p, size_t n) { return v5_crc(start, p, n); }
 #ifndef VCOL_SAFE_RUST
 static int sf_none(char *err, size_t errlen) { return box_fail(err, errlen, "this library was built without the safe reader in Rust, so it opens no files from others"); }
 int vcol_safe_check(const uint8_t *p, size_t n, const VcolSafeOpt *o, VcolSafeFound *found, char *err, size_t errlen) { (void)p; (void)n; (void)o; (void)found; return sf_none(err, errlen); }
@@ -1037,7 +1038,7 @@ void vcol_safe_parts_close(VcolSafeParts *f) { (void)f; }
 #endif
 static void sf_opt(VcolSafeOpt *q, const W5SafeOpt *o, uint64_t len) {
     *q = (VcolSafeOpt){.max_file_bytes = o->limits.max_file_bytes ? o->limits.max_file_bytes : len, .max_rows = o->limits.max_rows, .max_columns = o->limits.max_columns, .max_decoded = o->limits.max_decoded,
-                       .no_nan = o->no_nan != 0, .hasher = sf_hash};
+                       .no_nan = o->no_nan != 0, .hasher = sf_hash, .crc = sf_crc};
 }
 /* what is common to both ways: the rules in C, as a second look, and the table. here: the function in the place of the reader in Rust says that it checked nothing (that of
  * tests/safe.c, which tests the rules in C), so all of it is checked here. Closes f when it fails */

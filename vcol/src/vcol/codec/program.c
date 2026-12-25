@@ -112,6 +112,13 @@ static inline int src_read(V5File *f, uint64_t off, uint64_t n, uint8_t *out) {
     }
     return 0;
 }
+/* a file needs one, 100 KiB: the last one that was given back waits for the next file */
+static ZSTD_DCtx *dctx_spare;
+static ZSTD_DCtx *dctx_take(void) { ZSTD_DCtx *d = __atomic_exchange_n(&dctx_spare, (ZSTD_DCtx *)NULL, __ATOMIC_ACQ_REL); return d ? d : ZSTD_createDCtx(); }
+static void dctx_give(ZSTD_DCtx *d) {
+    if (!d || ZSTD_isError(ZSTD_DCtx_reset(d, ZSTD_reset_session_and_parameters))) { ZSTD_freeDCtx(d); return; }
+    ZSTD_freeDCtx(__atomic_exchange_n(&dctx_spare, d, __ATOMIC_ACQ_REL));
+}
 
 void v5_close(V5File *f) {
     if (!f) return;
@@ -125,7 +132,7 @@ void v5_close(V5File *f) {
     if (f->models) for (uint32_t i = 0; i < f->nm; i++) { free(f->models[i].data); free(f->models[i].cum); free(f->models[i].slot); ZSTD_freeDDict(f->models[i].dd); gsrvt_close(f->models[i].tensor); free(f->models[i].atoms.table); v5o_wave_close(&f->models[i].wave); v5o_sizes_close(&f->models[i].sizes); v5w_close(&f->models[i].words); }
     for (int k = 0; k < SPARES; k++) free(f->spare[k].p);
     free(f->blob_own); free(f->ra_buf); free(f->owned); free(f->head); free(f->master); free(f->cols); free(f->parts); free(f->models); free(f->clist); free(f->plists);
-    free(f->progs); free(f->plens); free(f->pa); ZSTD_freeDCtx(f->dctx); free(f);
+    free(f->progs); free(f->plens); free(f->pa); dctx_give(f->dctx); free(f);
 }
 
 /* ------------------------------------------------------------------ programs */
@@ -1320,7 +1327,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     if (r64(ft + 8) != len || hlen % 8 || hlen < FIXED_HDR + 24 || hlen > MAX_HEAD || dstart < hlen + FOOT || dstart % 64 || dstart - hlen - FOOT > MAX_META || dend != moff || dend < dstart || moff % 8 ||
         moff > len - FOOT || mlen != len - FOOT - moff || mlen < 40 || mlen % 8 || mlen > MAX_META) FAIL("bad extents");
     f->hlen = hlen; f->dstart = dstart; f->moff = moff; f->mlen = mlen;
-    f->head = (uint8_t *)malloc(dstart); f->master = (uint8_t *)malloc(mlen); f->dctx = ZSTD_createDCtx();
+    f->head = (uint8_t *)malloc(dstart); f->master = (uint8_t *)malloc(mlen); f->dctx = dctx_take();
     if (!f->head || !f->master || !f->dctx) FAIL("out of memory");
     if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("%s", cannot(f));
     const uint8_t *h = f->head, *m = f->master;

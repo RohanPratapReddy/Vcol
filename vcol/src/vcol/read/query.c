@@ -690,6 +690,32 @@ static int scan_part(V5File *f, uint32_t i, char kind, int w, Bound lo, Bound hi
     return rc;
 }
 
+/* the least and the largest of column k, as its level tables have them (nulls count with what is stored for them). 0: not known without reading the column */
+static int w5r_bounds(W5R *r, uint32_t k, __int128 *lo, __int128 *hi) {
+    uint32_t nc, any = 0;
+    if (k >= w5r_ncols(r)) return 0;
+    const uint32_t i = w5r_named(r, k);
+    const V5Col *c = &w5r_cols(r, &nc)[i];
+    if (!((c->dtype >= 0x40 && c->dtype <= 0x43) || (c->dtype >= 0x50 && c->dtype <= 0x53)) || c->rank || !c->width || w5r_kid(r, i, rd2_INDEX) >= 0) return 0;
+    const int sign = c->dtype <= 0x43;
+    for (uint32_t pk = 0; pk < c->parts; pk++) {
+        V5Part p; char e[128]; int64_t col = -1;
+        if (v5_part(w5r_core(r), i, pk, &p, e, sizeof e) || !(p.flags & 4) || p.levels < 2) return 0;
+        for (uint32_t q = 0; q < p.ncols && 8 + 4ull * q + 4 <= p.tables_len; q++) { uint32_t v; memcpy(&v, p.tables + 8 + 4 * q, 4); if (v == i) col = q; }
+        uint64_t div = 1;
+        for (uint32_t q = 1; q < p.levels - 1; q++) div *= 256;
+        const uint64_t nodes = (p.chunks + div - 1) / div, at = 8 + (4ull * p.ncols + 7) / 8 * 8 + 16 * nodes * (uint64_t)col;
+        if (col < 0 || !nodes || at + 16 * nodes > p.tables_len) return 0;
+        for (uint64_t q = 0; q < nodes; q++) {
+            uint64_t a, b; memcpy(&a, p.tables + at + 16 * q, 8); memcpy(&b, p.tables + at + 16 * q + 8, 8);
+            const __int128 x = sign ? (__int128)(int64_t)a : (__int128)a, y = sign ? (__int128)(int64_t)b : (__int128)b;
+            if (!any || x < *lo) *lo = x;
+            if (!any || y > *hi) *hi = y;
+            any = 1;
+        }
+    }
+    return any != 0;
+}
 /* rows of column i whose stored value lies in [low, high], chunks ruled out by the level tables or chunk_mask are not read; ids: only these values */
 static inline int scan(W5R *r, uint32_t i, char kind, int w, Bound lo, Bound hi, const uint8_t *ids, uint64_t nids, const uint8_t *chunk_mask, uint64_t **rows, uint64_t *nrows, char *err, size_t errlen) {
     uint32_t nc;
@@ -747,13 +773,15 @@ static inline int scan(W5R *r, uint32_t i, char kind, int w, Bound lo, Bound hi,
             }
             uint64_t g = (p.rows + (1ull << p.grain) - 1) >> p.grain;
             if (at + (g + 255) / 256 * 260 > p.tables_len) { free(first); free(take); free(out); return rd2_fail(err, errlen, "bad row map"); }
-            uint64_t *of = (uint64_t *)rd2_xmalloc(g * 8 + 8);
-            for (uint64_t q = 0; q < g; q++) { const uint8_t *m = p.tables + at + q / 256 * 260; uint32_t b; memcpy(&b, m, 4); of[q] = (uint64_t)b + m[4 + q % 256]; }
-            for (uint64_t ch = 0; ch < nch; ch++) { uint64_t lo2 = 0, hi2 = g; while (lo2 < hi2) { uint64_t mid = (lo2 + hi2) / 2; if (of[mid] < ch) lo2 = mid + 1; else hi2 = mid; } first[ch] = lo2 << p.grain; }
-            free(of);
+            const uint8_t *map = p.tables + at;
+            for (uint64_t q = 0; q < nt; q++) for (uint64_t ch = take[q]; ch <= take[q] + 1 && ch < nch; ch++) {      /* only of chunks that are read */
+                uint64_t lo2 = 0, hi2 = g;
+                while (lo2 < hi2) { const uint64_t mid = (lo2 + hi2) / 2; const uint8_t *m = map + mid / 256 * 260; uint32_t b; memcpy(&b, m, 4); if ((uint64_t)b + m[4 + mid % 256] < ch) lo2 = mid + 1; else hi2 = mid; }
+                first[ch] = lo2 << p.grain;
+            }
             first[nch] = p.rows;
         } else {
-            for (uint64_t ch = 0; ch <= nch; ch++) { uint64_t v = p.chunk < 64 ? ch << p.chunk : 0; first[ch] = ch && (v >> p.chunk != ch || v > p.rows) ? p.rows : v; }
+            for (uint64_t q = 0; q < nt; q++) for (uint64_t ch = take[q]; ch <= take[q] + 1 && ch <= nch; ch++) { uint64_t v = p.chunk < 64 ? ch << p.chunk : 0; first[ch] = ch && (v >> p.chunk != ch || v > p.rows) ? p.rows : v; }
             first[nch] = p.rows;
         }
         uint64_t *st = (uint64_t *)rd2_xmalloc(nt * 8 + 8), *ct = (uint64_t *)rd2_xmalloc(nt * 8 + 8), m = 0;
@@ -829,6 +857,42 @@ static inline int utf8_one(const uint8_t *s, uint64_t n, uint32_t *c) {
     return 1;
 }
 static inline int bytes_cmp(const uint8_t *a, uint64_t an, const uint8_t *b, uint64_t bn) { int c = memcmp(a, b, an < bn ? an : bn); return c ? c : (an > bn) - (an < bn); }
+
+/* ---- what a search unpacks and the next one needs again: the different values of a column. Kept in the handle, up to FIND_KEEP bytes for all columns */
+#define FIND_KEEP (16ull << 20)
+typedef struct FindKeep { int has; uint32_t uses; W5Val t; uint64_t seed, cap; uint32_t *slot; SemTable st; W5TimeTree *tt; } FindKeep;      /* has: 1 texts, 2 a semantic table, 3 a tree of times; slot: places in t by hash, + 1 */
+static FindKeep *find_keep(W5R *r, uint32_t i) { if (!r->keep) r->keep = (FindKeep *)rd2_xcalloc((r->ncol + 1ull) * sizeof *r->keep); return &r->keep[i]; }
+static void find_forget(W5R *r) {
+    for (uint32_t i = 0; r->keep && i < r->ncol; i++) { FindKeep *k = &r->keep[i]; if (k->has == 1) w5v_free(&k->t); if (k->has == 2) sem_table_free(&k->st); if (k->has == 3) w5tt_close(k->tt); free(k->slot); }
+    free(r->keep); r->keep = NULL;
+}
+static int find_room(W5R *r, uint64_t bytes) { if (bytes > FIND_KEEP - r->kept) return 0; r->kept += bytes; return 1; }
+/* the place of a text among many different ones: -1: it is not there, -2: look at all of them */
+static int64_t find_place(FindKeep *k, const uint8_t *p, uint64_t n) {
+    const W5Val *t = &k->t;
+    if (k->has != 1 || t->rows < 64 || t->rows > UINT32_MAX / 4 || ++k->uses < 2) return -2;      /* a table by hash pays from the second search on */
+    if (!k->slot && k->uses == 2) {
+        k->cap = 128;
+        while (k->cap < 2 * t->rows) k->cap *= 2;
+        if (v9_random_bytes((uint8_t *)&k->seed, 8)) return -2;
+        k->slot = (uint32_t *)rd2_xcalloc(k->cap * 4);
+        for (uint64_t q = 0; q < t->rows; q++) {
+            const uint64_t a = q ? t->ends[q - 1] : 0, len = t->ends[q] - a;
+            uint64_t at = w5map_hash(k->seed, t->bytes + a, len) & (k->cap - 1);
+            for (; k->slot[at]; at = (at + 1) & (k->cap - 1)) {
+                const uint64_t o = k->slot[at] - 1, b = o ? t->ends[o - 1] : 0;
+                if (t->ends[o] - b == len && (!len || !memcmp(t->bytes + a, t->bytes + b, len))) { free(k->slot); k->slot = NULL; return -2; }      /* twice in the file: a search has to give both */
+            }
+            k->slot[at] = (uint32_t)q + 1;
+        }
+    }
+    if (!k->slot) return -2;
+    for (uint64_t at = w5map_hash(k->seed, p, n) & (k->cap - 1); k->slot[at]; at = (at + 1) & (k->cap - 1)) {
+        const uint64_t o = k->slot[at] - 1, b = o ? t->ends[o - 1] : 0;
+        if (t->ends[o] - b == n && (!n || !memcmp(t->bytes + b, p, n))) return (int64_t)o;
+    }
+    return -1;
+}
 
 int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     *rows = NULL; *n = 0;
@@ -914,13 +978,17 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
                 return 0;
             }
         }
-        if (x >= 0 && u >= 0 && cs[u].dtype == 0x50 && cs[u].rows >= 8) {
-            uint8_t *ubuf = w5r_raw(r, (uint32_t)u, &(uint64_t){0}, &cs[u].rows, 1, err, errlen);
-            if (!ubuf) { free(hmask); return -1; }
-            if (sem_is_magic(ubuf, cs[u].rows)) {
+        FindKeep *kp = x >= 0 && u >= 0 ? find_keep(r, (uint32_t)u) : NULL;
+        if (kp && cs[u].dtype == 0x50 && cs[u].rows >= 8) {
+            uint8_t *ubuf = kp->has == 2 ? NULL : w5r_raw(r, (uint32_t)u, &(uint64_t){0}, &cs[u].rows, 1, err, errlen);
+            if (!ubuf && kp->has != 2) { free(hmask); return -1; }
+            if (kp->has == 2 || sem_is_magic(ubuf, cs[u].rows)) {
                 SemTable st;
-                if (sem_table_open(ubuf, cs[u].rows, &st)) { free(ubuf); free(hmask); return rd2_fail(err, errlen, "bad semantic string table"); }
+                int kept = kp->has == 2;
+                if (kept) st = kp->st;
+                else if (sem_table_open(ubuf, cs[u].rows, &st)) { free(ubuf); free(hmask); return rd2_fail(err, errlen, "bad semantic string table"); }
                 free(ubuf);
+                if (!kept && find_room(r, 8 * cs[u].rows + 64ull * st.U)) { kp->st = st; kp->has = 2; kept = 1; }
                 uint8_t *match = (uint8_t *)rd2_xcalloc((size_t)st.U + 1);
                 uint64_t first = UINT64_MAX, last = 0, nm = 0;
                 for (uint32_t q = 0; q < st.U; q++) {
@@ -932,7 +1000,7 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
                     }
                 }
                 uint32_t stU = st.U;
-                sem_table_free(&st);
+                if (!kept) sem_table_free(&st);
                 if (!nm) { free(match); free(hmask); return 0; }
                 Bound lo = {'u', 0, first, 0}, hi = {'u', 0, last, 0};
                 int w = (int)cs[x].width;
@@ -957,7 +1025,19 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             free(ubuf);
         }
         W5Val t;
-        if (w5r_col_values(r, x >= 0 ? (uint32_t)u : i, 0, cs[x >= 0 ? (uint32_t)u : i].rows, &t, err, errlen)) { free(hmask); return -1; }
+        int kept = kp && kp->has == 1;
+        if (kept) t = kp->t;
+        else if (w5r_col_values(r, x >= 0 ? (uint32_t)u : i, 0, cs[x >= 0 ? (uint32_t)u : i].rows, &t, err, errlen)) { free(hmask); return -1; }
+        if (kp && !kept && t.kind == W5V_BYTES && t.rows && find_room(r, t.ends[t.rows - 1] + 16 * t.rows)) { kp->t = t; kp->has = 1; kept = 1; }
+        const int64_t place = kept && exact ? find_place(kp, low, ll) : -2;
+        if (place == -1) { free(hmask); return 0; }
+        if (place >= 0) {
+            const Bound at = {'u', 0, (uint64_t)place, 0};
+            const int rc = scan(r, (uint32_t)x, 'u', (int)cs[x].width, at, at, NULL, 0, hmask, &got, &ng, err, errlen);
+            free(hmask);
+            if (rc) return -1;
+            goto nulls;
+        }
         uint8_t *match = (uint8_t *)rd2_xcalloc(t.rows + 1);
         uint64_t first = UINT64_MAX, last = 0, nm = 0;
         for (uint64_t q = 0; q < t.rows; q++) {
@@ -975,7 +1055,7 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             *rows = got; *n = ng;
             return 0;
         }
-        w5v_free(&t);
+        if (!kept) w5v_free(&t);
         if (!nm) { free(match); free(hmask); return 0; }
         Bound lo = {'u', 0, first, 0}, hi = {'u', 0, last, 0};
         int w = (int)cs[x].width;
@@ -1059,11 +1139,16 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
         uint8_t *hmask = NULL; uint32_t hnchunks = 0;
         if (d == 0x43 && unit >= 0 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0) {
             int xc = w5r_kid(r, i, rd2_INDEX), uc = w5r_kid(r, i, rd2_UNIQUE);
-            uint8_t *tbuf = w5r_raw(r, (uint32_t)uc, &(uint64_t){0}, &cs[uc].rows, 1, err, errlen);
-            if (!tbuf) return -1;
-            W5TimeTree *tt = w5tt_open(tbuf, cs[uc].rows, err, errlen);
-            free(tbuf);
-            if (!tt) return -1;
+            FindKeep *kp = find_keep(r, (uint32_t)uc);
+            W5TimeTree *tt = kp->has == 3 ? kp->tt : NULL;
+            if (!tt) {
+                uint8_t *tbuf = w5r_raw(r, (uint32_t)uc, &(uint64_t){0}, &cs[uc].rows, 1, err, errlen);
+                if (!tbuf) return -1;
+                tt = w5tt_open(tbuf, cs[uc].rows, err, errlen);
+                free(tbuf);
+                if (!tt) return -1;
+                if (find_room(r, 16 * cs[uc].rows)) { kp->tt = tt; kp->has = 3; }
+            }
             /* the tree's calendar holds the years -15999 .. 15999: a bound further out (an open end) is cut to that span */
             W5DateTime first_dt = {0}, last_dt = {0};
             first_dt.year = -15999; first_dt.month = 1; first_dt.day = 1;
@@ -1074,10 +1159,10 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             if (w5_dt_to_epoch(&last_dt, unit, &ehi)) ehi = INT64_MAX;
             int64_t tlo = lo.i < elo ? elo : lo.i, thi = hi.i > ehi ? ehi : hi.i;
             W5DateTime lo_dt, hi_dt;
-            if (tlo > thi || w5_epoch_to_dt(tlo, unit, &lo_dt) || w5_epoch_to_dt(thi, unit, &hi_dt)) { w5tt_close(tt); return 0; }
+            if (tlo > thi || w5_epoch_to_dt(tlo, unit, &lo_dt) || w5_epoch_to_dt(thi, unit, &hi_dt)) { if (kp->has != 3) w5tt_close(tt); return 0; }
             uint32_t f_id = 0, l_id = 0;
             int has_r = w5tt_range(tt, &lo_dt, &hi_dt, &f_id, &l_id);
-            w5tt_close(tt);
+            if (kp->has != 3) w5tt_close(tt);
             if (!has_r) return 0;
             if (exact && lo.i == hi.i) hdi5_lookup_num(r, k, (uint32_t)xc, 'i', (uint64_t)lo.i, &hmask, &hnchunks);
             Bound ilo = {'u', 0, f_id, 0}, ihi = {'u', 0, l_id, 0};
@@ -1097,7 +1182,9 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
             if (rc) return -1;
         }
     }
-    int v = w5r_kid(r, i, rd2_VALID);
+    int v;
+nulls:
+    v = w5r_kid(r, i, rd2_VALID);
     if (v >= 0 && ng) {
         uint64_t *one = (uint64_t *)rd2_xmalloc(ng * 8 + 8);
         for (uint64_t q = 0; q < ng; q++) one[q] = 1;
@@ -1652,21 +1739,21 @@ int w5r_fields(W5R *r, uint32_t k, WJBuf *out, char *err, size_t errlen) {
     else for (uint32_t q = 0; q < np; q++) { col[nn] = p[q].col; ps[nn] = p[q].path; pls[nn++] = p[q].plen; }
     if (has) {
         int okk = nn == np;
-        for (uint32_t q = 0; q < nn && okk; q++) { int f = 0; for (uint32_t z = 0; z < np; z++) f |= p[z].col == col[q] && p[z].plen == pls[q] && !memcmp(p[z].path, ps[q], pls[q]); okk = f; }
+        for (uint32_t q = 0; q < nn && okk; q++) { int f = 0; for (uint32_t y = 0; y < np && !f; y++) { const uint32_t z = (y + q) % np; f = p[z].col == col[q] && p[z].plen == pls[q] && !memcmp(p[z].path, ps[q], pls[q]); } okk = f; }      /* mostly at the same place */
         if (!okk) { free(col); free(ps); free(pls); free(p); tree_free(tp, ntp); return rd2_fail(err, errlen, "the path tree does not agree with the columns"); }
     }
     wjb_put(out, "{", 1);
-    uint32_t shown = 0;
+    uint32_t shown = 0, *after = (uint32_t *)rd2_xmalloc((nn + 1) * 4), *last = (uint32_t *)rd2_xmalloc((nn + 1) * 4);      /* after: the next one with the same path, nn: none */
+    W5Map had; w5map_init(&had);
+    uint8_t *again = (uint8_t *)rd2_xcalloc(nn + 1);
+    for (uint32_t q = 0; q < nn; q++) { int added; const uint64_t e = w5map_put(&had, ps[q], pls[q], &added); after[q] = nn; if (!added) { after[last[e]] = q; again[q] = 1; } last[e] = q; }
     for (uint32_t q = 0; q < nn; q++) {
-        int seen = 0;
-        for (uint32_t z = 0; z < q; z++) seen |= pls[z] == pls[q] && !memcmp(ps[z], ps[q], pls[q]);
-        if (seen) continue;
+        if (again[q]) continue;
         if (shown++) wjb_put(out, ", ", 2);
         wj_quote(ps[q], pls[q], 0, out);
         wjb_put(out, ": [", 3);
         uint32_t m = 0;
-        for (uint32_t z = q; z < nn; z++) {
-            if (pls[z] != pls[q] || memcmp(ps[z], ps[q], pls[q])) continue;
+        for (uint32_t z = q; z < nn; z = after[z]) {
             uint32_t ll;
             const uint8_t *l = w5r_label(r, col[z], &ll);
             char c = ll ? (char)l[0] : 0;
@@ -1678,6 +1765,7 @@ int w5r_fields(W5R *r, uint32_t k, WJBuf *out, char *err, size_t errlen) {
         wjb_put(out, "]", 1);
     }
     wjb_put(out, "}", 1);
+    w5map_free(&had); free(after); free(last); free(again);
     free(col); free(ps); free(pls); free(p); tree_free(tp, ntp);
     return 0;
 }

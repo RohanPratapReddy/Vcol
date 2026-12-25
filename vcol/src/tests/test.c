@@ -2936,6 +2936,25 @@ static void test_utils_ends(void) {
         remove(p);
     }
 }
+/* so many columns that follow from one another that their family does not fit into one program */
+static void test_many_related(void) {
+    enum { N = 3000, MOST = 300 };
+    static const int cols[] = {60, 125, 126, 200, 252, MOST};
+    int64_t *v = (int64_t *)malloc((size_t)MOST * N * 8);
+    for (int i = 0; i < N; i++) { const int64_t b = (int64_t)(rng() % 1000000); for (int k = 0; k < MOST; k++) v[k * N + i] = b * (k + 1) + k * 17; }
+    for (size_t q = 0; q < sizeof cols / sizeof *cols; q++) {
+        char p[512], e[512] = "", names[MOST][16]; tpath(p, sizeof p, "many.vcol");
+        W5In c[MOST]; for (int k = 0; k < cols[q]; k++) { snprintf(names[k], sizeof names[k], "c%d", k); c[k] = mk_num(names[k], 'i', 8, v + k * N, N, NULL); }
+        W5Write w; w5_write_defaults(&w);
+        CHECKF(!w5_write(p, c, (uint32_t)cols[q], &w, e, sizeof e), "%d columns: %s", cols[q], e);
+        W5Many *s = w5set_open(p, 2, e, sizeof e); int wrong = 0;
+        CHECKF(s != NULL, "%d columns: %s", cols[q], e);
+        for (int k = 0; s && k < cols[q]; k++) { W5Val x = {0}; wrong += w5set_values(s, (uint32_t)k, 0, N, &x, e, sizeof e) || memcmp(x.data, v + k * N, N * 8); w5v_free(&x); }
+        CHECKF(!wrong, "%d columns: %d are wrong %s", cols[q], wrong, e);
+        w5set_close(s); remove(p);
+    }
+    free(v);
+}
 int main(int argc, char **argv) {
     g_only = argv + 1; g_nonly = argc - 1;
     const char *base = getenv("TMPDIR");
@@ -2998,6 +3017,7 @@ int main(int argc, char **argv) {
     run_test("streams_edges", test_streams_edges);
     run_test("changes_model", test_changes_model);
     run_test("utils_ends", test_utils_ends);
+    run_test("many_related", test_many_related);
 
     rm_rf_dir(g_dir);
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

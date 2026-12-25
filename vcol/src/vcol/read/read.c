@@ -26,6 +26,8 @@ struct W5R {
     int32_t *rd_kid;                  /* rd_kid[i * NFAST + role]: the first child of column i with that role, -1; roles from NFAST on are looked for */
     uint32_t *kids, *kstart;       /* children of column i: kids[kstart[i] .. kstart[i + 1]) */
     uint32_t *named, nnamed;
+    struct FindKeep *keep; uint64_t kept;      /* what a search has unpacked, by stored column, and how large it is */
+    W5Map names;                   /* the names of a table with many of them, else empty */
     int64_t cluster, order;
     Levels *lv;
     uint32_t next;
@@ -213,11 +215,16 @@ static inline W5R *opened(V5File *f, char *err, size_t errlen) {
     r->lv = (Levels *)xcalloc(((uint64_t)r->ncol + 1) * sizeof *r->lv);
     r->cluster = in[6] == V5_NONE ? -1 : (int64_t)in[6];
     r->order = in[7] == V5_NONE ? -1 : (int64_t)in[7];
+    uint32_t given = 0;
+    for (uint32_t i = 0; i < r->ncol; i++) given += r->c[i].name_len && r->c[i].name[0];
+    const int many = given >= W5_MANY_NAMES;
+    if (many) w5map_init(&r->names);
     for (uint32_t i = 0; i < r->ncol; i++) {
         const V5Col *c = &r->c[i];
         if (c->name_len && c->name[0]) {
             if (!(c->space == 0 && c->parent == V5_NONE && c->role == VALUES)) { rd_fail(err, errlen, "bad column metadata"); goto bad; }
-            for (uint32_t j = 0; j < r->nnamed; j++) {
+            if (many) { int added; w5map_put(&r->names, c->name, c->name_len, &added); if (!added) { rd_fail(err, errlen, "duplicate column name"); goto bad; } }
+            for (uint32_t j = 0; j < r->nnamed && !many; j++) {
                 const V5Col *o = &r->c[r->named[j]];
                 if (o->name_len == c->name_len && !memcmp(o->name, c->name, c->name_len)) { rd_fail(err, errlen, "duplicate column name"); goto bad; }
             }
@@ -268,11 +275,13 @@ W5R *w5r_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, size
 W5R *w5r_open_io(const W5IO *io, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     return opened(v5_open_io(io, off, len, profile | V5_KNOWS, err, errlen), err, errlen);
 }
+static void find_forget(W5R *r);
 void w5r_close(W5R *r) {
     if (!r) return;
+    find_forget(r);
     v5_close(r->f);
     for (uint32_t i = 0; i < r->ncol; i++) { free(r->lv[i].lb); free(r->lv[i].le); free(r->lv[i].ok); }
-    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); free(r->jpeg); free(r->bytes);
+    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); w5map_free(&r->names); free(r->jpeg); free(r->bytes);
     free(r);
 }
 V5File *w5r_core(W5R *r) { return r->f; }
@@ -281,6 +290,7 @@ int w5r_mode(const W5R *r) { return r->mode; }
 uint32_t w5r_ncols(const W5R *r) { return r->nnamed; }
 const uint8_t *w5r_name(const W5R *r, uint32_t k, uint32_t *len) { *len = r->c[r->named[k]].name_len; return r->c[r->named[k]].name; }
 int64_t w5r_find_name(const W5R *r, const uint8_t *name, uint32_t len) {
+    if (r->names.n) return w5map_get(&r->names, name, len);
     for (uint32_t k = 0; k < r->nnamed; k++) { const V5Col *c = &r->c[r->named[k]]; if (c->name_len == len && !memcmp(c->name, name, len)) return k; }
     return -1;
 }

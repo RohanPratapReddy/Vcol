@@ -60,6 +60,22 @@ static const CodeFrom PY314[] = {
     {"CHECK_EXC_MATCH", C_HANDLER, 3, D_NONE, 0, 0}, {"CHECK_EG_MATCH", C_HANDLER, 4, D_NONE, 0, 0}, {"END_ASYNC_FOR", C_HANDLER, 5, D_NONE, 0, 0}, {"IMPORT_NAME", C_IMPORT, 0, D_NAME, 0, 0}, {"IMPORT_FROM", C_IMPORT, 1, D_NAME, 0, 0},
     {"MATCH_CLASS", C_MATCH, 0, D_ARG, 0, 0}, {"MATCH_MAPPING", C_MATCH, 1, D_NONE, 0, 0}, {"MATCH_SEQUENCE", C_MATCH, 2, D_NONE, 0, 0}, {"MATCH_KEYS", C_MATCH, 3, D_NONE, 0, 0}, {"GET_LEN", C_MATCH, 4, D_NONE, 0, 0},
     {"SETUP_ANNOTATIONS", 0, 0, D_NOTES, 0, 0}};
+/* the names of both lists by hash, made once */
+static struct { W5Map py, words; uint32_t *of; } code_all;            /* of: operation << 16 | kind of a word */
+static pthread_once_t code_all_once = PTHREAD_ONCE_INIT;
+static void code_all_fill(void) {
+    int added; uint32_t cap = 0;
+    w5map_init(&code_all.py); w5map_init(&code_all.words);
+    for (size_t z = 0; z < sizeof PY314 / sizeof *PY314; z++) w5map_put(&code_all.py, PY314[z].name, strlen(PY314[z].name), &added);
+    for (unsigned o = 1; o < C_OPS; o++) for (unsigned k = 0; CODE_OP[o].name && k < (CODE_OP[o].kinds ? CODE_OP[o].kinds : 1u); k++) {
+        char t[48]; const char *w = w5c_word_name(W5C_WORD(o, k, 0), t);
+        const uint64_t e = w ? w5map_put(&code_all.words, w, strlen(w), &added) : 0;
+        if (!w || !added) continue;                                  /* the first of a name counts */
+        if (e == cap) code_all.of = nj_grow(code_all.of, (cap = cap * 2 + 64) * sizeof *code_all.of);
+        code_all.of[e] = o << 16 | k;
+    }
+}
+#define code_by_name() (pthread_once(&code_all_once, code_all_fill), &code_all)
 
 typedef struct { uint64_t words, lines, names, name_text, consts, const_text, catches; } CodeMark;
 static CodeMark code_mark(const CodeMake *m) { return (CodeMark){m->word.n, m->line.n, m->names.ends.n, m->names.text.n, m->constant.ends.n, m->constant.text.n, m->catches.n}; }
@@ -87,7 +103,8 @@ static int code_from(CodeMake *m, const WJDoc *d, int64_t list, uint64_t **at_, 
         const WJNode *nm = &d->node[x[0]];
         const char *name = (const char *)d->text + nm->v.s.a; const int nl = (int)(nm->v.s.b > 60 ? 60 : nm->v.s.b);
         const CodeFrom *f = NULL;
-        for (size_t z = 0; !f && z < sizeof PY314 / sizeof *PY314; z++) if (strlen(PY314[z].name) == nm->v.s.b && !memcmp(PY314[z].name, name, nm->v.s.b)) f = &PY314[z];
+        const int64_t line_no = w5map_get(&code_by_name()->py, name, nm->v.s.b);
+        if (line_no >= 0) f = &PY314[line_no];
         at[i] = m->word.n - first;
         if (!f) WHY(1, "no words for %.*s", nl, name);
         const char *said[2] = {NULL, NULL}; uint64_t sl[2] = {0, 0};
@@ -154,12 +171,9 @@ static int code_said(CodeMake *m, const WJDoc *d, int64_t list, char *why, size_
         int64_t num;
         if (d->node[v].t != WJ_ARR || d->node[v].n != 2 || d->node[v + 1].t != WJ_STR || code_whole(d, v + 2, -INT32_MAX, UINT32_MAX, &num)) { snprintf(why, n_why, "word %llu is not a list of a name and a number", (unsigned long long)i); return -1; }
         const uint8_t *s = d->text + d->node[v + 1].v.s.a; const uint64_t sl = d->node[v + 1].v.s.b;
-        unsigned op = 0, kind = 0; int found = 0;
-        for (unsigned o = 1; o < C_OPS && !found; o++) for (unsigned k = 0; CODE_OP[o].name && k < (CODE_OP[o].kinds ? CODE_OP[o].kinds : 1u) && !found; k++) {
-            char t[48]; const char *w = w5c_word_name(W5C_WORD(o, k, 0), t);
-            if (w && strlen(w) == sl && !memcmp(w, s, sl)) { op = o; kind = k; found = 1; }
-        }
-        if (!found) { snprintf(why, n_why, "there is no word '%.*s'", (int)(sl > 60 ? 60 : sl), (const char *)s); return -1; }
+        const int64_t no = w5map_get(&code_by_name()->words, s, sl);
+        const unsigned op = no < 0 ? 0 : code_all.of[no] >> 16, kind = no < 0 ? 0 : code_all.of[no] & 0xFFFF;
+        if (no < 0) { snprintf(why, n_why, "there is no word '%.*s'", (int)(sl > 60 ? 60 : sl), (const char *)s); return -1; }
         const int goes = code_goes(op, kind);
         if (goes ? num > INT32_MAX - 1 : num < 0) { snprintf(why, n_why, "word %llu: its number is not allowed", (unsigned long long)i); return -1; }
         code_num(&m->word, W5C_WORD(op, kind, goes ? (uint32_t)(num < 0 ? -2 * num - 1 : 2 * num) : (uint32_t)num));

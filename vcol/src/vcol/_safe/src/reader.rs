@@ -278,6 +278,33 @@ impl Bound {
         matches!(self, Bound::F(x) if x.is_nan())
     }
 }
+/// Whether each value is NaN or lies in `lo ..= hi`. The type is looked at once, not for each value, and a run of values is judged without a branch in between.
+fn inside(elem: u32, width: usize, values: &[u8], lo: Bound, hi: Bound) -> bool {
+    fn all<const N: usize>(b: &[u8], good: impl Fn([u8; N]) -> bool) -> bool {
+        b.chunks(1024 * N).all(|run| {
+            run.chunks_exact(N).fold(true, |ok, x| {
+                let mut v = [0; N];
+                v.copy_from_slice(x);
+                ok & good(v)
+            })
+        })
+    }
+    match (elem, width, lo, hi) {
+        (0x40, 1, Bound::I(a), Bound::I(z)) => all(values, |x| (a <= i8::from_le_bytes(x).into()) & (i64::from(i8::from_le_bytes(x)) <= z)),
+        (0x41, 2, Bound::I(a), Bound::I(z)) => all(values, |x| (a <= i16::from_le_bytes(x).into()) & (i64::from(i16::from_le_bytes(x)) <= z)),
+        (0x42, 4, Bound::I(a), Bound::I(z)) => all(values, |x| (a <= i32::from_le_bytes(x).into()) & (i64::from(i32::from_le_bytes(x)) <= z)),
+        (0x43, 8, Bound::I(a), Bound::I(z)) => all(values, |x| (a <= i64::from_le_bytes(x)) & (i64::from_le_bytes(x) <= z)),
+        (0x62, 4, Bound::F(a), Bound::F(z)) => all(values, |x| {
+            let v = f64::from(f32::from_le_bytes(x));
+            v.is_nan() | ((a <= v) & (v <= z))
+        }),
+        (0x63, 8, Bound::F(a), Bound::F(z)) => all(values, |x| {
+            let v = f64::from_le_bytes(x);
+            v.is_nan() | ((a <= v) & (v <= z))
+        }),
+        _ => values.chunks_exact(width).map(|x| Bound::value(elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi))),
+    }
+}
 /// One chunk: the lengths are those that follow from the rows, the checksums are right.
 fn check_chunk(p: &Part, q: u64, c: &[u8]) -> Result<()> {
     let (n, rows) = (p.cols.len() as u64, p.chunk_rows(q));
@@ -304,8 +331,7 @@ fn check_one(l: &Layout, p: &Part, b: &[u8], q: u64, c: &[u8]) -> Result<()> {
         let at = leaves + 16 * (p.chunks * k as u64 + q);
         let (lo, hi) = (Bound::read(col.elem, b, at)?, Bound::read(col.elem, b, at + 8)?);
         let values = slice(c, p.chunk_head() + rows * p.before[k], rows * col.width)?;
-        let inside = values.chunks_exact(col.width as usize).map(|x| Bound::value(col.elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi)));
-        need!(inside, bad("level table", "a value is outside of it"));
+        need!(inside(col.elem, col.width as usize, values, lo, hi), bad("level table", "a value is outside of it"));
     }
     Ok(())
 }
@@ -864,5 +890,41 @@ impl<R: Read + Seek> Chunks for PartsFile<R> {
     fn chunk(&self, part: usize, q: u64, take: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let p = &self.layout.parts[part];
         self.piece(part, 1 + (q >> self.hashes.shift(part)), &mut |b, a| take(slice(b, p.chunk_at(q) - a, p.chunk_len(q))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inside, Bound};
+    /// The quick ways against the plain rule, with bounds at, below and above the values.
+    #[test]
+    fn values_inside_of_bounds() {
+        let mut s = 7u64;
+        let mut next = || {
+            s = s.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            s ^ s >> 29
+        };
+        for (elem, width) in [(0x40, 1), (0x41, 2), (0x42, 4), (0x43, 8), (0x62, 4), (0x63, 8), (0x50, 1), (0x53, 8)] {
+            for turn in 0..3000usize {
+                let mut b: Vec<u8> = (0..(turn % 40) * width).map(|_| next() as u8).collect();
+                if turn % 3 == 0 {
+                    b.chunks_exact_mut(width).for_each(|x| x[width - 1] = if elem >> 4 == 6 { 0x40 } else { 0 });
+                }
+                let some = |r: u64, b: &[u8]| {
+                    let v = if b.is_empty() { Bound::value(elem, &r.to_le_bytes()[..width]) } else { Bound::value(elem, &b[r as usize % (b.len() / width) * width..][..width]) };
+                    match (v, r >> 60) {
+                        (Bound::I(x), 0) => Bound::I(x.saturating_add(1)),
+                        (Bound::I(_), 1..=5) => Bound::I(i64::MIN),
+                        (Bound::I(_), 6..=10) => Bound::I(i64::MAX),
+                        (Bound::F(_), 1..=5) => Bound::F(f64::NEG_INFINITY),
+                        (Bound::F(_), 6..=10) => Bound::F(f64::INFINITY),
+                        (v, _) => v,
+                    }
+                };
+                let (lo, hi) = (some(next(), &b), some(next(), &b));
+                let plain = b.chunks_exact(width).map(|x| Bound::value(elem, x)).all(|v| v.is_nan() || (lo.le(&v) && v.le(&hi)));
+                assert_eq!(inside(elem, width, &b, lo, hi), plain, "{elem:x} {turn}");
+            }
+        }
     }
 }

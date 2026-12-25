@@ -13,6 +13,9 @@ use vcol_safe::{Limits, OpenOptions, PartsFile, PublicKey, SafeFile, Signed};
 /// SHA-256 of `n` bytes at `p` into 32 bytes at `out`.
 pub type Hasher = unsafe extern "C" fn(p: *const u8, n: usize, out: *mut u8);
 
+/// CRC-32 of `n` bytes at `p` that goes on from `start`.
+pub type Crc = unsafe extern "C" fn(start: u32, p: *const u8, n: usize) -> u32;
+
 /// 0 and null: the default of the reader, or not asked for.
 #[repr(C)]
 pub struct VcolSafeOpt {
@@ -35,6 +38,8 @@ pub struct VcolSafeOpt {
     pub version: u64,
     /// A faster SHA-256 than the one of the reader, the same one in every call.
     pub hasher: Option<Hasher>,
+    /// A faster CRC-32 than the one of the reader, the same one in every call. It is used only if it says the same on samples.
+    pub crc: Option<Crc>,
 }
 /// What was found out about a file that is right.
 #[repr(C)]
@@ -59,6 +64,15 @@ fn sha256(b: &[u8]) -> [u8; 32] {
             out
         }
         None => vcol_safe::integrity::sha256(b),
+    }
+}
+
+static CRC: OnceLock<Crc> = OnceLock::new();
+fn crc32(start: u32, b: &[u8]) -> u32 {
+    match CRC.get() {
+        // SAFETY: a slice; whoever gave the function promised that it does what `Crc` says
+        Some(c) => unsafe { c(start, b.as_ptr(), b.len()) },
+        None => vcol_safe::integrity::crc32(start, b),
     }
 }
 
@@ -113,6 +127,10 @@ unsafe fn asked(o: *const VcolSafeOpt) -> Answer<Asked> {
     let o = unsafe { o.as_ref() }.ok_or("invalid argument")?;
     if let Some(h) = o.hasher {
         HASHER.get_or_init(|| h);
+    }
+    if let Some(c) = o.crc {
+        CRC.get_or_init(|| c);
+        vcol_safe::integrity::faster_crc32(crc32);
     }
     let or = |v: u64, d: u64| if v == 0 { d } else { v };
     let d = Limits::default();

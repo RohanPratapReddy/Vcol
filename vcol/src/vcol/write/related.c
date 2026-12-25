@@ -13,7 +13,7 @@
 #define LEAVES 10
 typedef __int128 i128;
 
-static inline int32_t uf_find(const int32_t *home, int32_t v) { while (home[v] != v) v = home[v]; return v; }
+static inline int32_t uf_find(int32_t *home, int32_t v) { while (home[v] != v) v = home[v] = home[home[v]]; return v; }      /* each one on the way then stands closer to the end */
 
 static inline double pairwise(const double *a, uint64_t n) {
     if (n < 8) { double r = 0.; for (uint64_t i = 0; i < n; i++) r += a[i]; return r; }
@@ -299,13 +299,15 @@ static inline int holds(const W5Fam *f, W5Col *cols, const int32_t *ids, uint32_
 /* ================================================================================================ the groups of one row space */
 
 typedef struct { double cost; uint32_t *t; uint64_t nt; int has_rest; W5A rest; int ok; } Link;      /* t: the number of B for every number of A */
+typedef struct { int32_t b; Link *l; } Down;
 typedef struct {
     W5Enc *enc; W5Col *cols; int32_t *ids; uint32_t nids; uint64_t rows; double fetch;
     W5Opt opt; double ns;
     uint64_t *pick; uint64_t npick;
     Distinct *found; uint8_t *has;                                 /* by column */
     double *plain, *coded, *alone, *saved;
-    Link **links;                                                 /* links[b * ncols + a] */
+    Down **down; uint32_t *ndown;                                  /* per parent: what follows from it, only until the parents are known */
+    Link ***links;                                                /* per child: the links to its parents, in their order */
     uint32_t ncols;
     int32_t *child_order; uint32_t nchild;                         /* the children in the order they were found (Python's dict) */
     int32_t **parents; uint32_t *nparents;                         /* per child: the parents in order */
@@ -388,34 +390,43 @@ static inline void coded_job(uint64_t k, void *p) {
 
 /* ---- the tree */
 
-static inline int follows(const uint32_t *a, const uint32_t *b, uint64_t n, uint64_t na, double least, uint32_t *t) {
-    memset(t, 0, na * 4);
-    for (uint64_t k = 0; k < n; k++) t[a[k]] = b[k];
-    uint64_t same = 0;
-    for (uint64_t k = 0; k < n; k++) same += t[a[k]] == b[k];
-    return (double)same >= least * (double)n ? (int)(same > 0x7FFFFFFF ? 0x7FFFFFFF : same) : -1;
-}
-static inline uint64_t follows_count(const uint32_t *a, const uint32_t *b, uint64_t n, uint64_t na, double least, uint32_t *t, int *ok) {
-    memset(t, 0, na * 4);
-    for (uint64_t k = 0; k < n; k++) t[a[k]] = b[k];
-    uint64_t same = 0;
-    for (uint64_t k = 0; k < n; k++) same += t[a[k]] == b[k];
-    *ok = (double)same >= least * (double)n;
-    return same;
+/* Does b follow from a? t: the last b for every a. One pass from the end: what comes first is the last one. seen[a] == mark: a has its b.
+   It ends as soon as the least share cannot be reached any more, so columns that have nothing to do with each other cost a few hundred rows */
+typedef struct { uint32_t *t, *seen, mark; } Follow;
+static inline uint64_t follows(const uint32_t *a, const uint32_t *b, const uint64_t *pick, uint64_t n, uint64_t na, double least, Follow *f, int *ok) {
+    if (!++f->mark) { memset(f->seen, 0, na * 4); f->mark = 1; }
+    uint32_t *t = f->t, *seen = f->seen; const uint32_t mark = f->mark;
+    uint64_t may = n;                                                /* so many may differ */
+    { double x = (double)n - least * (double)n; may = x < 0 ? 0 : (uint64_t)x; while (may < n && (double)(n - may - 1) >= least * (double)n) may++; while (may && !((double)(n - may) >= least * (double)n)) may--; }
+    uint64_t miss = 0;
+    for (uint64_t k = n; k-- > 0;) {
+        const uint64_t row = pick ? pick[k] : k;
+        const uint32_t x = a[row], y = b[row];
+        if (seen[x] != mark) { seen[x] = mark; t[x] = y; } else if (t[x] != y && ++miss > may) { *ok = 0; return 0; }
+    }
+    *ok = (double)(n - miss) >= least * (double)n;
+    return n - miss;
 }
 static inline uint32_t *rel_gather(const uint32_t *x, const uint64_t *pick, uint64_t n) {
     uint32_t *o = (uint32_t *)w5_alloc(n * 4 + 4);
     for (uint64_t k = 0; k < n; k++) o[k] = x[pick ? pick[k] : k];
     return o;
 }
-typedef struct { uint64_t key, many; } KC;
-static inline int cmp_kc(const void *a, const void *b, void *nb_) {
-    uint64_t nb = *(uint64_t *)nb_;
-    const KC *x = (const KC *)a, *y = (const KC *)b;
-    uint64_t xa = x->key / nb, ya = y->key / nb;
-    if (xa != ya) return xa < ya ? -1 : 1;
-    if (x->many != y->many) return x->many < y->many ? -1 : 1;
-    return x->key < y->key ? -1 : x->key > y->key;                 /* lexsort is stable: equal ones keep the order of the keys */
+/* t[a]: the b that stands most often with a, of equal ones the largest. The rows are put in order of a by counting, then the bs of each a are counted */
+static inline void most_of(const uint32_t *x, const uint32_t *y, uint64_t rows, uint64_t na, uint64_t nb, uint32_t *t) {
+    uint64_t *at = (uint64_t *)w5_zalloc((na + 1) * 8);
+    uint32_t *by = (uint32_t *)w5_alloc(rows * 4 + 4), *many = (uint32_t *)w5_zalloc(nb * 4 + 4);
+    for (uint64_t k = 0; k < rows; k++) at[x[k] + 1]++;
+    for (uint64_t a = 0; a < na; a++) at[a + 1] += at[a];
+    for (uint64_t k = 0; k < rows; k++) by[at[x[k]]++] = y[k];       /* now at[a] is the end of a */
+    for (uint64_t a = 0, k = 0; a < na; a++) {
+        const uint64_t from = k;
+        uint32_t best = 0, top = 0;
+        for (; k < at[a]; k++) { const uint32_t c = ++many[by[k]]; if (c > top || (c == top && by[k] > best)) { top = c; best = by[k]; } }
+        if (top) t[a] = best;
+        for (uint64_t q = from; q < k; q++) many[by[q]] = 0;
+    }
+    free(at); free(by); free(many);
 }
 typedef struct { Rel *r; int32_t *order; uint32_t norder; uint32_t **small; uint64_t nsmall; uint64_t *first; uint64_t *some; uint64_t nsome; } LinkJob;
 static inline void link_job(uint64_t q, void *p) {
@@ -423,36 +434,22 @@ static inline void link_job(uint64_t q, void *p) {
     Rel *r = j->r;
     int32_t a = j->order[q];
     uint64_t n = r->found[a].nu;
-    uint32_t *t = (uint32_t *)w5_alloc(n * 4 + 4);
-    uint32_t *mid = NULL;
+    Follow fo = {(uint32_t *)w5_alloc(n * 4 + 4), (uint32_t *)w5_zalloc(n * 4 + 4), 0};
+    uint32_t *t = fo.t, nl = 0, cap = 0;
     for (uint32_t ob = q + 1; ob < j->norder; ob++) {
         int32_t b = j->order[ob];
-        if (follows(j->small[q], j->small[ob], j->nsmall, n, .85, t) < 0) continue;
-        const uint32_t *x = r->found[a].inv, *y = r->found[b].inv;
-        if (r->rows > 1u << 16) {
-            if (!mid) mid = rel_gather(x, j->some, j->nsome);
-            uint32_t *ys = rel_gather(y, j->some, j->nsome);
-            int bad = follows(mid, ys, j->nsome, n, .85, t) < 0;
-            free(ys);
-            if (bad) continue;
-        }
         int ok;
-        uint64_t same = follows_count(x, y, r->rows, n, .8, t, &ok);
+        (void)follows(j->small[q], j->small[ob], NULL, j->nsmall, n, .85, &fo, &ok);
+        if (!ok) continue;
+        const uint32_t *x = r->found[a].inv, *y = r->found[b].inv;
+        if (r->rows > 1u << 16) { (void)follows(x, y, j->some, j->nsome, n, .85, &fo, &ok); if (!ok) continue; }
+        uint64_t same = follows(x, y, NULL, r->rows, n, .8, &fo, &ok);
         if (!ok) continue;
         int w = width(r, b);
         Link *l = (Link *)w5_zalloc(sizeof *l);
         uint64_t nb = r->found[b].nu;
         if (same < r->rows) {                                     /* the most frequent one instead of the last one */
-            uint64_t *key = (uint64_t *)w5_alloc(r->rows * 8);
-            for (uint64_t k = 0; k < r->rows; k++) key[k] = (uint64_t)x[k] * nb + y[k];
-            qsort(key, r->rows, 8, rel_cmp_u64);
-            KC *kc = (KC *)w5_alloc(r->rows * sizeof *kc);
-            uint64_t m = 0;
-            for (uint64_t k = 0; k < r->rows; k++) { if (!k || key[k] != key[k - 1]) { kc[m].key = key[k]; kc[m].many = 0; m++; } kc[m - 1].many++; }
-            free(key);
-            v9_qsort_r(kc, m, sizeof *kc, cmp_kc, &nb);
-            for (uint64_t k = 0; k < m; k++) t[kc[k].key / nb] = (uint32_t)(kc[k].key % nb);
-            free(kc);
+            most_of(x, y, r->rows, n, nb, t);
             int64_t *rest = (int64_t *)w5_alloc(r->rows * 8);
             uint64_t nz = 0;
             for (uint64_t k = 0; k < r->rows; k++) {
@@ -475,9 +472,11 @@ static inline void link_job(uint64_t q, void *p) {
         memcpy(l->t, t, n * 4);
         l->nt = n;
         l->ok = 1;
-        r->links[(uint64_t)b * r->ncols + a] = l;
+        if (nl == cap) { cap = cap ? 2 * cap : 8; r->down[a] = (Down *)w5_realloc(r->down[a], cap * sizeof(Down)); }
+        r->down[a][nl++] = (Down){b, l};
     }
-    free(t); free(mid);
+    r->ndown[a] = nl;
+    free(fo.t); free(fo.seen);
 }
 static inline int cmp_order(const void *x, const void *y, void *rp) {
     Rel *r = (Rel *)rp;
@@ -499,18 +498,19 @@ static inline void links(Rel *r) {
     /* the children and parents in the order Python's dict has them: by parent in `order`, then child */
     for (uint32_t qa = 0; qa < no; qa++) {
         int32_t a = order[qa];
-        for (uint32_t qb = qa + 1; qb < no; qb++) {
-            int32_t b = order[qb];
-            if (!r->links[(uint64_t)b * r->ncols + a]) continue;
+        for (uint32_t qb = 0; qb < r->ndown[a]; qb++) {
+            int32_t b = r->down[a][qb].b;
             if (!r->nparents[b]) r->child_order[r->nchild++] = b;
             r->parents[b] = (int32_t *)w5_realloc(r->parents[b], (r->nparents[b] + 1) * 4);
+            r->links[b] = (Link **)w5_realloc(r->links[b], (r->nparents[b] + 1) * sizeof(Link *));
+            r->links[b][r->nparents[b]] = r->down[a][qb].l;
             r->parents[b][r->nparents[b]++] = a;
         }
     }
     for (uint32_t k = 0; k < no; k++) free(j.small[k]);
     free(j.small); free(first); free(some); free(order);
 }
-static inline Link *link_of(Rel *r, int32_t b, int32_t a) { return r->links[(uint64_t)b * r->ncols + a]; }
+static inline Link *link_of(Rel *r, int32_t b, int32_t a) { for (uint32_t t = 0; t < r->nparents[b]; t++) if (r->parents[b][t] == a) return r->links[b][t]; return NULL; }
 
 /* the cheapest parent of every column -> parent[b] (-1: none). out: columns that a formula gives: they neither hang nor carry */
 static inline void rel_grow(Rel *r, const uint8_t *out, int32_t *parent) {
@@ -526,7 +526,7 @@ static inline void rel_grow(Rel *r, const uint8_t *out, int32_t *parent) {
             if (out[b]) continue;
             for (uint32_t t = 0; t < r->nparents[b]; t++) {
                 int32_t a = r->parents[b][t];
-                double cost = link_of(r, b, a)->cost;
+                double cost = r->links[b][t]->cost;
                 double g = r->alone[b] - cost - more(r, r->coded[a] + cost, r->alone[b]);
                 double lim = .02 * r->alone[b] + 64 * r->ns;
                 if (!banned[a] && g > (best > lim ? best : lim)) { best = g; parent[b] = a; }
@@ -1126,8 +1126,15 @@ static inline Formulas formulas(Rel *r, const int32_t *parent, Reads *needs) {
 
 /* ---- families */
 
-typedef struct { Rel *r; W5Fam *f; int32_t *kids_of; uint32_t *nkids; uint32_t kidcap; Formulas *fs; int32_t *value; } Fb;
-static inline int32_t *kids(Fb *b, int32_t i, uint32_t *n) { *n = b->nkids[i]; return b->kids_of + (uint64_t)i * b->kidcap; }
+typedef struct { Rel *r; W5Fam *f; int32_t *kids_of; uint32_t *nkids; const uint32_t *kidat; Formulas *fs; int32_t *value; } Fb;
+static inline int32_t *kids(Fb *b, int32_t i, uint32_t *n) { *n = b->nkids[i]; return b->kids_of + b->kidat[i]; }
+/* the children of every column: kids_of[kidat[i] .. + nkids[i]), in the order they were found */
+static inline void rel_hang(const Rel *r, const int32_t *parent, int32_t *kids_of, uint32_t *nkids, uint32_t *kidat) {
+    memset(nkids, 0, (r->ncols + 1) * 4);
+    for (uint32_t q = 0; q < r->nchild; q++) { const int32_t b = r->child_order[q]; if (parent[b] >= 0) nkids[parent[b]]++; }
+    for (uint32_t i = 0, at = 0; i < r->ncols; i++) { kidat[i] = at; at += nkids[i]; nkids[i] = 0; }
+    for (uint32_t q = 0; q < r->nchild; q++) { const int32_t b = r->child_order[q]; if (parent[b] >= 0) kids_of[kidat[parent[b]] + nkids[parent[b]]++] = b; }
+}
 static inline int formula_of(Formulas *fs, int32_t i) { for (uint32_t t = 0; t < fs->n; t++) if (fs->f[t].y == i) return (int)t; return -1; }
 
 static inline int32_t look_up(Fb *b, int32_t reg, int w, W5A values) {
@@ -1212,9 +1219,9 @@ static inline int32_t single(Fb *b, int32_t i) {
     return b->value[i];
 }
 
-static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *units, uint32_t nunits, int32_t *kids_of, uint32_t *nkids, uint32_t kidcap, Formulas *fs) {
+static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *units, uint32_t nunits, int32_t *kids_of, uint32_t *nkids, const uint32_t *kidat, Formulas *fs) {
     W5Fam *f = (W5Fam *)w5_zalloc(sizeof *f);
-    Fb b = {r, f, kids_of, nkids, kidcap, fs, (int32_t *)w5_alloc((r->ncols + 1) * 4)};
+    Fb b = {r, f, kids_of, nkids, kidat, fs, (int32_t *)w5_alloc((r->ncols + 1) * 4)};
     for (uint32_t k = 0; k < r->ncols; k++) b.value[k] = -1;
     for (uint32_t k = 0; k < nids; k++) {
         int32_t i = ids[k];
@@ -1285,7 +1292,9 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     r->coded = (double *)w5_zalloc((r->ncols + 1) * 8);
     r->alone = (double *)w5_zalloc((r->ncols + 1) * 8);
     r->saved = (double *)w5_zalloc((r->ncols + 1) * 8);
-    r->links = (Link **)w5_zalloc((uint64_t)r->ncols * r->ncols * sizeof *r->links + 8);
+    r->links = (Link ***)w5_zalloc((r->ncols + 1) * sizeof *r->links);
+    r->down = (Down **)w5_zalloc((r->ncols + 1) * sizeof *r->down);
+    r->ndown = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
     r->child_order = (int32_t *)w5_alloc((r->ncols + 1) * 4);
     r->parents = (int32_t **)w5_zalloc((r->ncols + 1) * sizeof *r->parents);
     r->nparents = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
@@ -1299,14 +1308,13 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
         r->alone[i] = r->has[i] && cols[i].data.w > 1 ? (r->plain[i] < r->coded[i] ? r->plain[i] : r->coded[i]) : r->plain[i];
     }
     if (nfound > 1) links(r);
-    uint32_t kidcap = r->nids + 1;
-    int32_t *kids_of = (int32_t *)w5_alloc((uint64_t)r->ncols * kidcap * 4 + 4);
+    int32_t *kids_of = (int32_t *)w5_alloc((r->ncols + 1) * 4);
+    uint32_t *kidat = (uint32_t *)w5_alloc((r->ncols + 1) * 4);
     uint32_t *nkids = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
     int32_t *parent = (int32_t *)w5_alloc((r->ncols + 1) * 4);
     uint8_t *out_f = (uint8_t *)w5_zalloc(r->ncols + 1);
     rel_grow(r, out_f, parent);
-    memset(nkids, 0, (r->ncols + 1) * 4);
-    for (uint32_t q = 0; q < r->nchild; q++) { int32_t b = r->child_order[q]; if (parent[b] >= 0) kids_of[(uint64_t)parent[b] * kidcap + nkids[parent[b]]++] = b; }
+    rel_hang(r, parent, kids_of, nkids, kidat);
     /* needs: which stored arrays a column is read from */
     Reads *needs = (Reads *)w5_zalloc((r->ncols + 1) * sizeof *needs);
     {
@@ -1326,7 +1334,7 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
                 free(needs[t.i].it);
                 needs[t.i] = t.n;
                 for (uint32_t q = 0; q < nkids[t.i]; q++) {
-                    int32_t b = kids_of[(uint64_t)t.i * kidcap + q];
+                    int32_t b = kids_of[kidat[t.i] + q];
                     Link *l = link_of(r, b, t.i);
                     Reads n2 = {NULL, 0};
                     for (uint32_t u = 0; u < t.n.n; u++) reads_put(&n2, t.n.it[u].key_kind, t.n.it[u].key, t.n.it[u].v);
@@ -1341,8 +1349,7 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     if (fs.n) {
         for (uint32_t t = 0; t < fs.n; t++) out_f[fs.f[t].y] = 1;
         rel_grow(r, out_f, parent);
-        memset(nkids, 0, (r->ncols + 1) * 4);
-        for (uint32_t q = 0; q < r->nchild; q++) { int32_t b = r->child_order[q]; if (parent[b] >= 0) kids_of[(uint64_t)parent[b] * kidcap + nkids[parent[b]]++] = b; }
+        rel_hang(r, parent, kids_of, nkids, kidat);
     }
     int32_t *roots = (int32_t *)w5_alloc(r->nids * 4 + 4), *few = (int32_t *)w5_alloc(r->nids * 4 + 4);
     uint32_t nroots = 0, nfew = 0;
@@ -1369,35 +1376,42 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     for (uint32_t t = 0; t < fs.n; t++) for (uint32_t k = 0; k < fs.f[t].n; k++) home[FIND(fs.f[t].terms[k])] = FIND(fs.f[t].y);
     /* members in the order of their first column */
     int32_t *rootof = (int32_t *)w5_alloc(r->nids * 4 + 4), *rootorder = (int32_t *)w5_alloc(r->nids * 4 + 4);
-    uint32_t nro = 0;
+    uint32_t nro = 0, *place = (uint32_t *)w5_zalloc((r->ncols + 1) * 4), *size = (uint32_t *)w5_zalloc((r->nids + 1) * 4);      /* place: of a family in rootorder, + 1 */
     for (uint32_t k = 0; k < r->nids; k++) {
         int32_t h = FIND(r->ids[k]);
         rootof[k] = h;
-        int dup = 0;
-        for (uint32_t t = 0; t < nro; t++) dup |= rootorder[t] == h;
-        if (!dup) rootorder[nro++] = h;
+        if (!place[h]) { rootorder[nro++] = h; place[h] = nro; }
+        size[place[h] - 1]++;
     }
+    int32_t **members = (int32_t **)w5_alloc((nro + 1) * sizeof *members);
+    uint32_t *many = (uint32_t *)w5_zalloc((nro + 1) * 4), *mhead = (uint32_t *)w5_zalloc((nro + 1) * 4), *mnext = (uint32_t *)w5_alloc((nu + 1) * 4);      /* the units of every family as a list, in their order; + 1, 0: the end */
+    for (uint32_t g = 0; g < nro; g++) members[g] = (int32_t *)w5_alloc(size[g] * 4 + 4);
+    for (uint32_t k = 0; k < r->nids; k++) { const uint32_t g = place[rootof[k]] - 1; members[g][many[g]++] = r->ids[k]; }
+    for (uint32_t u = nu; u-- > 0;) { const uint32_t g = place[FIND(units[u].ids[0])] - 1; mnext[u] = mhead[g]; mhead[g] = u + 1; }
 #undef FIND
     for (uint32_t g = 0; g < nro; g++) {
-        int32_t *mem = (int32_t *)w5_alloc(r->nids * 4 + 4);
-        uint32_t nm = 0;
-        for (uint32_t k = 0; k < r->nids; k++) if (rootof[k] == rootorder[g]) mem[nm++] = r->ids[k];
-        Unit *mine = (Unit *)w5_alloc((nu + 1) * sizeof *mine);
+        int32_t *mem = members[g];
+        const uint32_t nm = many[g];
         uint32_t nmine = 0;
-        for (uint32_t u = 0; u < nu; u++) for (uint32_t k = 0; k < nm; k++) if (units[u].ids[0] == mem[k]) { mine[nmine++] = units[u]; break; }
+        for (uint32_t u = mhead[g]; u; u = mnext[u - 1]) nmine++;
+        Unit *mine = (Unit *)w5_alloc((nmine + 1) * sizeof *mine);
+        nmine = 0;
+        for (uint32_t u = mhead[g]; u; u = mnext[u - 1]) mine[nmine++] = units[u - 1];
         if (nm == 1 && !nmine) {
             out = (W5Set *)w5_realloc(out, (no + 1) * sizeof *out);
             out[no].ids = mem; out[no].nids = 1; out[no].fam = NULL; no++;
             free(mine);
             continue;
         }
-        W5Fam *f = family(r, mem, nm, mine, nmine, kids_of, nkids, kidcap, &fs);
+        W5Fam *f = family(r, mem, nm, mine, nmine, kids_of, nkids, kidat, &fs);
         free(mine);
-        if (holds(f, cols, mem, nm)) {
+        int fits;                                                    /* a program has 250 steps: hundreds of columns that hang on one are more than that */
+        { W5Asm *s = w5_fam_plain(f, 0, 1, &r->opt, 1.0); fits = w5fits(s); w5asm_free(s); }
+        if (fits && holds(f, cols, mem, nm)) {
             out = (W5Set *)w5_realloc(out, (no + 1) * sizeof *out);
             out[no].ids = mem; out[no].nids = nm; out[no].fam = f; no++;
         } else {
-            fputs("vcol writer: related columns did not give back their values and are stored one by one; please report this\n", stderr);
+            if (fits) fputs("vcol writer: related columns did not give back their values and are stored one by one; please report this\n", stderr);
             w5_fam_free(f); free(f);
             for (uint32_t k = 0; k < nm; k++) {
                 out = (W5Set *)w5_realloc(out, (no + 1) * sizeof *out);
@@ -1406,18 +1420,20 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
             free(mem);
         }
     }
+    free(place); free(size); free(members); free(many); free(mhead); free(mnext);
     /* free */
     for (uint32_t i = 0; i < r->ncols; i++) {
         distinct_free(&r->found[i]);
+        for (uint32_t t = 0; t < r->nparents[i]; t++) { Link *l = r->links[i][t]; free(l->t); w5a_free(&l->rest); free(l); }
+        free(r->links[i]); free(r->down[i]);
         free(r->parents[i]);
         free(needs[i].it);
         if (fs.scaled[i]) w5a_free(&fs.scale_v[i]);
     }
-    for (uint64_t k = 0; k < (uint64_t)r->ncols * r->ncols; k++) if (r->links[k]) { free(r->links[k]->t); w5a_free(&r->links[k]->rest); free(r->links[k]); }
     for (uint32_t t = 0; t < fs.n; t++) w5a_free(&fs.f[t].rest);
     free(fs.f); free(fs.scale_k); free(fs.scaled); free(fs.scale_v);
-    free(r->found); free(r->has); free(r->plain); free(r->coded); free(r->alone); free(r->saved); free(r->links); free(r->child_order); free(r->parents); free(r->nparents);
-    free(kids_of); free(nkids); free(parent); free(out_f); free(needs); free(roots); free(few); free(sets); free(units); free(taken); free(home); free(rootof); free(rootorder);
+    free(r->found); free(r->has); free(r->plain); free(r->coded); free(r->alone); free(r->saved); free(r->links); free(r->down); free(r->ndown); free(r->child_order); free(r->parents); free(r->nparents);
+    free(kids_of); free(kidat); free(nkids); free(parent); free(out_f); free(needs); free(roots); free(few); free(sets); free(units); free(taken); free(home); free(rootof); free(rootorder);
     *nout = no;
     return out;
 }

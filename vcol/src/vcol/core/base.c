@@ -98,9 +98,7 @@ static inline void sha_final(Sha *s, uint8_t out[32]) {
 static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; sha_init_big(&s); sha_update(&s, p, n); sha_final(&s, out); }
 
 static inline uint32_t crc32_of(const uint8_t *p, uint64_t n) {
-    uint32_t c = (uint32_t)crc32(0L, Z_NULL, 0);
-    while (n) { uInt k = n > (1u << 30) ? (1u << 30) : (uInt)n; c = (uint32_t)crc32(c, p, k); p += k; n -= k; }
-    return c;
+    return v5_crc(0, p, n);
 }
 
 /* ------------------------------------------------------------------ libzstd via dlopen */

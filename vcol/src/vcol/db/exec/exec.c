@@ -206,6 +206,62 @@ int x_order(const XStyle *s, const XVal *a, const XVal *b) {
     return rank[a->t] == 1 ? xc_num(a, b) : rank[a->t] == 2 ? xc_date(a, b) : xc_bytes(a, b, s->fold_case && a->t == XV_TEXT);
 }
 
+/* ---- a set of values. x_cmp decides what is equal, the hash only where to look */
+static int x_class(const XVal *a) { return a->t == XV_NULL ? 0 : xv_isnum(a) ? 1 : a->t == XV_DATE ? 16 + a->sc : a->t; }
+static uint64_t x_hash(const XStyle *s, uint64_t seed, const XVal *a) {      /* the same for values that are equal */
+    if (xv_isnum(a)) {
+        double f;
+        if (a->t == XV_FLOAT) f = a->v.f;
+        else if (a->t == XV_DEC) { __int128 d; int sc; xd_exact(a, &d, &sc); while (sc && d % 10 == 0) { d /= 10; sc--; } const XVal t = xv_dec(d, sc); f = xv_f(&t); }
+        else f = (double)a->v.i;
+        f = isnan(f) ? (double)NAN : f + 0.0;                         /* -0 is 0 */
+        return w5map_hash(seed, (const uint8_t *)&f, 8);
+    }
+    if (a->t == XV_DATE) return w5map_hash(seed, (const uint8_t *)&a->v.i, 8);
+    if (!s->fold_case || a->t != XV_TEXT) return w5map_hash(seed, a->v.p, a->n);
+    uint64_t h = seed;
+    for (uint64_t k = 0; k < a->n || !k; k += 64) { uint8_t b[64]; const uint64_t n = a->n - k < 64 ? a->n - k : 64; for (uint64_t z = 0; z < n; z++) b[z] = (uint8_t)xc_low(a->v.p[k + z]); h = w5map_hash(h, b, n); }
+    return h;
+}
+static int x_same_kind(XCtx *c, const XVal *a, const XVal *b) { int r = 1; return !x_cmp(c, a, b, &r) && !r; }
+/* n values, each w behind the one before; they must stay where they are. -> NULL: of several kinds, or no memory */
+static XSet *x_set_make(XCtx *c, XMem *m, const XVal *v, uint32_t w, uint64_t n) {
+    uint64_t cap = 64;
+    if (n > UINT64_MAX / 64) return NULL;
+    while (cap < 2 * n) cap *= 2;
+    XSet s; memset(&s, 0, sizeof s);
+    s.v = v; s.w = w; s.cap = cap;
+    for (uint64_t k = 0; k < n; k++) {
+        const XVal *a = v + k * w; const int cls = x_class(a);
+        if (!cls) { s.nulls = 1; continue; }
+        if (s.cls && s.cls != cls) return NULL;
+        s.cls = cls; s.dec |= a->t == XV_DEC; s.real |= a->t == XV_FLOAT;
+    }
+    if (s.dec && s.real) return NULL;                                 /* these are compared as floats: equal is then not the same for all of them */
+    XSet *o = (XSet *)xm_get(m, sizeof *o);
+    if (!o || !(s.slot = (uint64_t *)xm_get(m, cap * 8))) return NULL;
+    memset(s.slot, 0, (size_t)cap * 8);
+    if (v9_random_bytes((uint8_t *)&s.seed, 8)) s.seed = mix64((uint64_t)(uintptr_t)o ^ (uint64_t)time(NULL));
+    for (uint64_t k = 0; k < n; k++) {
+        const XVal *a = v + k * w; int r;
+        if (a->t == XV_NULL) continue;
+        if (!s.lo) s.lo = s.hi = a;
+        else { if (!x_cmp(c, a, s.lo, &r) && r < 0) s.lo = a; if (!x_cmp(c, a, s.hi, &r) && r > 0) s.hi = a; }
+        uint64_t at = x_hash(c->s, s.seed, a) & (cap - 1);
+        while (s.slot[at] && !x_same_kind(c, a, v + (s.slot[at] - 1) * w)) at = (at + 1) & (cap - 1);
+        if (!s.slot[at]) s.slot[at] = k + 1;
+    }
+    *o = s;
+    return o;
+}
+static int x_set_fits(const XSet *s, const XVal *a) { return !s->cls || (x_class(a) == s->cls && !(a->t == XV_FLOAT && s->dec) && !(a->t == XV_DEC && s->real)); }
+/* is a, not null, one of them? Only for a value that fits */
+static int x_set_has(XCtx *c, const XSet *s, const XVal *a) {
+    if (!s->cls) return 0;
+    for (uint64_t at = x_hash(c->s, s->seed, a) & (s->cap - 1); s->slot[at]; at = (at + 1) & (s->cap - 1)) if (x_same_kind(c, a, s->v + (s->slot[at] - 1) * s->w)) return 1;
+    return 0;
+}
+
 int x_cast(XCtx *c, const XVal *a, int to, int sc, XVal *out) {
     XVal t; __int128 d; int s;
     if (a->t == XV_NULL) { *out = *a; return 0; }
@@ -601,6 +657,11 @@ int x_eval(XCtx *c, const XE *e, XVal *out) {
     case XO_ISNULL: if (x_eval(c, e->a[0], &a)) return -1; *out = xv_bool(a.t == XV_NULL); return 0;
     case XO_IN:
         if (x_eval(c, e->a[0], &a)) return -1;
+        if (e->own && a.t != XV_NULL && x_set_fits((const XSet *)e->own, &a)) {      /* a long list of constants */
+            const XSet *t = (const XSet *)e->own;
+            *out = xv_three(x_set_has(c, t, &a) ? 1 : t->nulls ? 2 : 0);
+            return 0;
+        }
         q = 0;
         for (uint32_t k = 1; k < e->n; k++) {
             if (x_eval(c, e->a[k], &b)) return -1;

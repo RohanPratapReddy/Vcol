@@ -2498,15 +2498,20 @@ static inline W5B *w5b_build_ex(const W5In *in, uint32_t n, const W5Opt *o, cons
     space_of(b, W5_NONE, 0);
     b->number = (uint32_t *)w5_alloc((n + 1) * 4);
     if (!n) { bld_fail(b, "empty table"); w5b_free(b); return NULL; }
+    W5Map names; w5map_init(&names);
     for (uint32_t k = 0; k < n; k++) {
         const W5In *c = &in[k];
-        if (!c->name_len || memchr(c->name, 0, c->name_len) || c->name_len > 60000 || !wj_utf8(c->name, c->name_len)) { bld_fail(b, "bad column name"); w5b_free(b); return NULL; }
-        for (uint32_t j = 0; j < k; j++) if (in[j].name_len == c->name_len && !memcmp(in[j].name, c->name, c->name_len)) { bld_fail(b, "column '%.*s' is given twice", (int)c->name_len, c->name); w5b_free(b); return NULL; }
+        if (!c->name_len || memchr(c->name, 0, c->name_len) || c->name_len > 60000 || !wj_utf8(c->name, c->name_len)) { bld_fail(b, "bad column name"); w5map_free(&names); w5b_free(b); return NULL; }
+        int added = 1;
+        if (n >= W5_MANY_NAMES) w5map_put(&names, c->name, c->name_len, &added);
+        else for (uint32_t j = 0; j < k && added; j++) added = in[j].name_len != c->name_len || memcmp(in[j].name, c->name, c->name_len);
+        if (!added) { bld_fail(b, "column '%.*s' is given twice", (int)c->name_len, c->name); w5map_free(&names); w5b_free(b); return NULL; }
         At at = {c->name, c->name_len, W5_NONE, 0, W5R_VALUES};
         int i = column_in(b, c, &at);
-        if (i < 0) { w5b_free(b); return NULL; }
+        if (i < 0) { w5map_free(&names); w5b_free(b); return NULL; }
         b->number[k] = (uint32_t)i;
     }
+    w5map_free(&names);
     int docs = 0;
     for (uint32_t k = 0; k < b->ncols; k++) docs |= (b->cols[k].dtype == W5T_JSON || b->cols[k].dtype == W5T_YAML) && b->cols[k].role == W5R_VALUES;
     b->content = docs ? (!collection ? 1 : n == 2 ? 2 : 3) : 0;

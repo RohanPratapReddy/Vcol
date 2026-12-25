@@ -52,6 +52,7 @@
 #include "core/model.c"
 /* ---- codecs: how values are stored */
 #include "codec/tensor.c"
+#include "core/map.c"                              /* names and keys by hash, after mix64 */
 #include "codec/patch.c"
 #include "codec/words.c"
 #include "codec/ops.c"

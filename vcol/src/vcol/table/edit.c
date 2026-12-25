@@ -466,6 +466,9 @@ static inline int all_specs(W5Many *s, W5In **out, uint32_t *n, W5Keep *keep, ch
     for (uint32_t c = 0; c < *n; c++) if (w5_column_in(s, c, &(*out)[c], keep, err, errlen)) { free(*out); *out = NULL; return -1; }
     return 0;
 }
+/* the same; near: where it is likely to be */
+static inline int is_named(const W5In *in, uint32_t n, const uint8_t *name, uint32_t nl);
+static inline int is_named_by(const W5In *in, uint32_t n, uint32_t near, const uint8_t *name, uint32_t nl) { return near < n && in[near].name_len == nl && !memcmp(in[near].name, name, nl) ? (int)near : is_named(in, n, name, nl); }
 static inline int is_named(const W5In *in, uint32_t n, const uint8_t *name, uint32_t nl) { for (uint32_t k = 0; k < n; k++) if (in[k].name_len == nl && !memcmp(in[k].name, name, nl)) return (int)k; return -1; }
 
 /* the unit of a stored datetime column, -1 for any other column (a datetime and an int64 share their dtype) */
@@ -756,7 +759,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
                 int64_t k = w5set_find_name(s, nm, nl);
                 W5In one;
                 if (k >= 0 && s->col_group[k] == g && s->col_local[k] == lc) {
-                    int at = is_named(c->rows, c->nrows_cols, nm, nl);
+                    int at = is_named_by(c->rows, c->nrows_cols, (uint32_t)k, nm, nl);
                     if (at < 0) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
                     if (c->rows[at].rows != more) { edit_fail(err, errlen, "appended columns must match existing groups and row count"); goto out; }
                     one = c->rows[at];
@@ -842,12 +845,11 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     }
     w5set_close(s); *sp = s = NULL;
     if (table) { vt_hold(path, 1); waits = 1; }                      /* a fold below is part of this change: nothing of it counts before the rules are tested */
-    if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, err, errlen)) goto undo;
+    W5Trailer t;
+    if (append_to(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, &st, &t, err, errlen)) goto undo;
     files_free(&f);
     {
         uint32_t waiting = 0; uint64_t bytes = 0;
-        W5Trailer t;
-        if (w5box_trailer(path, &t, err, errlen)) goto undo;
         for (uint32_t k = 0; k < t.nseg; k++) if (t.seg[k].flags == 1) { waiting++; bytes += t.seg[k].len; }
         uint64_t end = t.end;
         if (table) { end = 0; for (uint32_t k = 0; k < t.nseg; k++) end += t.seg[k].len; }       /* its share of the file */

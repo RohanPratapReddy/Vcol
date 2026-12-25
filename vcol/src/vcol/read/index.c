@@ -29,7 +29,6 @@ static inline void meta_put(meta_Buf *b, const void *p, uint64_t n) {
     if (n) memcpy(b->p + b->n, p, n);
     b->n += n;
 }
-typedef struct { uint32_t root; uint32_t depth; const uint8_t *key; uint32_t klen; uint32_t meta_node; } meta_Made;  /* key: the path so far, of a document column */
 
 typedef struct { meta_Buf nodes, names; uint32_t count, at; } Tree;
 static inline uint32_t meta_node(Tree *t, uint32_t parent, uint32_t col, const uint8_t *name, uint32_t nl, uint8_t kind) {
@@ -50,17 +49,22 @@ int w5_tree(const W5Col *cols, uint32_t ncols, const W5Event *ev, uint32_t nev, 
     for (uint32_t k = 0; k < ncols; k++) paths += cols[k].role == 6;
     if (!nev && paths < FEW) return 0;
     Tree t = {0};
-    meta_Made *made = (meta_Made *)w5_alloc((paths * 64 + 1) * sizeof *made);
-    uint32_t nmade = 0;
+    uint64_t mcap = paths * 4ull + 16;
+    uint32_t *made = (uint32_t *)w5_alloc(mcap * sizeof *made), nmade = 0;      /* the node of every entry of had */
+    W5Map had; w5map_init(&had);                                     /* column, depth and path */
+    meta_Buf key = {0};
+    uint32_t *begin = (uint32_t *)w5_zalloc((ncols + 2) * 4ull), *below = (uint32_t *)w5_alloc((paths + 1) * 4ull);      /* the paths of column i: below[begin[i] .. begin[i + 1]) */
+    for (uint32_t k = 0; k < ncols; k++) if (cols[k].role == 6 && cols[k].parent < ncols) begin[cols[k].parent + 1]++;
+    for (uint32_t k = 0; k < ncols; k++) begin[k + 1] += begin[k];
+    for (uint32_t k = ncols; k-- > 0;) if (cols[k].role == 6 && cols[k].parent < ncols) below[--begin[cols[k].parent + 1]] = k;
+    for (uint32_t k = 0; k < ncols; k++) begin[k] = begin[k + 1];
+    begin[ncols] = 0; for (uint32_t k = 0; k < ncols; k++) begin[ncols] += cols[k].role == 6 && cols[k].parent < ncols;
     uint32_t *at = (uint32_t *)w5_alloc(65536 * 4), *ln = (uint32_t *)w5_alloc(65536 * 4);
     for (uint32_t i = 0; i < ncols; i++) {                            /* sorted(set(docs) | set(below)) */
-        int has = is_doc(&cols[i]);
-        for (uint32_t k = 0; k < ncols && !has; k++) has = cols[k].role == 6 && cols[k].parent == i;
-        if (!has) continue;
+        if (!is_doc(&cols[i]) && begin[i] == begin[i + 1]) continue;
         uint32_t root = meta_node(&t, W5_NONE, i, NULL, 0, 0);
-        uint32_t first = nmade;
-        for (uint32_t k = 0; k < ncols; k++) {
-            if (cols[k].role != 6 || cols[k].parent != i) continue;
+        for (uint32_t y = begin[i]; y < begin[i + 1]; y++) {
+            const uint32_t k = below[y];
             const uint8_t *nm = cols[k].name;
             uint32_t nl = cols[k].name_len, s = nl;
             while (s && nm[s - 1]) s--;                               /* the label: after the last NUL */
@@ -71,22 +75,22 @@ int w5_tree(const W5Col *cols, uint32_t ncols, const W5Event *ev, uint32_t nev, 
             for (uint32_t j = 0; j < m; j++) {
                 uint32_t keylen = at[j] + ln[j];
                 uint32_t found = W5_NONE;
-                for (uint32_t q = first; q < nmade && found == W5_NONE; q++)
-                    if (made[q].depth == j + 1 && made[q].klen == keylen && !memcmp(made[q].key, path, keylen)) {
-                        /* the same pieces: compare the pieces, not the text (dots between them may differ) */
-                        found = made[q].meta_node;
-                    }
+                int added;
+                key.n = 0; meta_put(&key, &i, 4); meta_put(&key, &j, 4); meta_put(&key, path, keylen);
+                const uint64_t e = w5map_put(&had, key.p, key.n, &added);
+                if (!added) found = made[e];
                 if (found == W5_NONE) {
-                    if (ln[j] > 65535) { free(made); free(at); free(ln); free(t.nodes.p); free(t.names.p); snprintf(err, errlen, "a key of a document is too long"); return -1; }
+                    if (ln[j] > 65535) { free(made); free(begin); free(below); free(key.p); w5map_free(&had); free(at); free(ln); free(t.nodes.p); free(t.names.p); snprintf(err, errlen, "a key of a document is too long"); return -1; }
                     found = meta_node(&t, up, W5_NONE, path + at[j], ln[j], 1);
-                    made[nmade++] = (meta_Made){i, j + 1, path, keylen, found};
+                    if (nmade == mcap) made = (uint32_t *)w5_realloc(made, (mcap *= 2) * sizeof *made);
+                    made[nmade++] = found;                       /* entry e */
                 }
                 up = found;
             }
             meta_node(&t, up, k, NULL, 0, 2);
         }
     }
-    free(made); free(at); free(ln);
+    free(made); free(begin); free(below); free(key.p); w5map_free(&had); free(at); free(ln);
     meta_Buf tail = {0};
     for (uint32_t k = 0; k < nev; k++) {
         uint8_t r[32] = {0};

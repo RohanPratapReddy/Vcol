@@ -712,9 +712,10 @@ static inline void w5e_minus(uint64_t **a, uint64_t *an, const uint64_t *b, uint
     }
     *an = m;
 }
+static inline int is_sorted64(const uint64_t *x, uint64_t n) { uint64_t bad = 0; for (uint64_t k = 1; k < n; k++) bad += x[k] < x[k - 1]; return !bad; }
 static inline int w5e_find_sorted(W5Many *s, uint32_t col, const uint8_t *lo, uint64_t ll, const uint8_t *hi, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     if (w5set_find(s, col, lo, ll, hi, hl, rows, n, err, errlen)) return -1;
-    if (*n > 1) qsort(*rows, (size_t)*n, 8, w5e_cmp_u64);
+    if (!is_sorted64(*rows, *n)) qsort(*rows, (size_t)*n, 8, w5e_cmp_u64);
     return 0;
 }
 /* the lowest and highest literal of a column's type, for find with one open end; 0: find cannot take this type */
@@ -850,7 +851,7 @@ int w5set_filter(W5Many *s, const W5Pred *preds, uint32_t npreds, int match_all,
     for (uint32_t p = 0; p < npreds; p++) {
         uint64_t *cur = NULL, cn = 0;
         if (w5e_eval_pred(s, &preds[p], &cur, &cn, err, errlen) != 0) { free(acc); return -1; }
-        if (cn > 1) qsort(cur, (size_t)cn, sizeof(uint64_t), w5e_cmp_u64);
+        if (!is_sorted64(cur, cn)) qsort(cur, (size_t)cn, sizeof(uint64_t), w5e_cmp_u64);
         if (p == 0) {
             acc = cur;
             an = cn;
@@ -962,6 +963,7 @@ static inline int ups_key_in(const W5In *c, uint64_t r, const W5Val *like, uint8
 }
 
 #define KEY_BATCH (1u << 20)                                         /* rows of a key column looked at together */
+enum { KEYS_FEW = 16, KEYS_LOOK = 4096 };                            /* so few keys, or more rows than this: not every row is looked at */
 static int keys_like(W5Many *s, uint32_t col, W5Val *v, char *err, size_t errlen) { return w5set_values(s, col, 0, s->rows ? 1 : 0, v, err, errlen); }
 /* puts the keys of these rows into the map; which[r]: the entry of row r, -1 for a null. NULL: not needed */
 static int keys_add(W5Many *s, uint32_t col, const W5In *in, W5Map *keys, int64_t *which, char *err, size_t errlen) {
@@ -979,11 +981,62 @@ static int keys_add(W5Many *s, uint32_t col, const W5In *in, W5Map *keys, int64_
     return rc;
 }
 /* the rows whose key is in the map, in order; which: the entry of each as u32. Reads the column in batches */
+static int cmp_pair(const void *a, const void *b);
 static int keys_hit(W5Many *s, uint32_t col, const W5Map *keys, box_Buf *rows, box_Buf *which, char *err, size_t errlen) {
+    uint8_t *skip = NULL;                                            /* segments whose values all lie outside the keys */
+    const uint32_t grp = s->ov ? 0 : s->col_group[col], nseg = s->ov ? 0 : s->gn[grp];
+    if (keys->n && s->rows > KEYS_LOOK) {
+        W5Val like;
+        if (keys_like(s, col, &like, err, errlen)) return -1;
+        const int whole = like.kind == W5V_NUMBERS && (like.k == 'i' || like.k == 'u') && w5set_col_dtype(s, col) != 0x30, text = like.kind == W5V_BYTES && w5set_col_dtype(s, col) == 0x90;
+        w5v_free(&like);
+        if ((whole || text) && keys->n <= KEYS_FEW) {                 /* each is looked for by itself, with the tables and the hash directory of the file */
+            box_Buf pair = {0};
+            int rc = 0;
+            for (uint64_t e = 0; e < keys->n && !rc; e++) {
+                const uint8_t *k = keys->kb + keys->ko[e]; uint64_t l = keys->ko[e + 1] - keys->ko[e], *hit = NULL, nh = 0;
+                char t[32];
+                if (whole) { int64_t v; if (l != 9 || (k[0] != 'p' && k[0] != 'm')) continue; memcpy(&v, k + 1, 8); l = (uint64_t)(k[0] == 'm' ? snprintf(t, sizeof t, "%lld", (long long)v) : snprintf(t, sizeof t, "%llu", (unsigned long long)v)); k = (const uint8_t *)t; }
+                rc = w5set_find(s, col, k, l, k, l, &hit, &nh, err, errlen);
+                for (uint64_t q = 0; q < nh && !rc; q++) { const uint64_t p[2] = {hit[q], e}; box_put(&pair, p, 16); }
+                free(hit);
+            }
+            const uint64_t n = pair.n / 16, *p = (const uint64_t *)(const void *)pair.p;
+            if (n > 1) qsort(pair.p, (size_t)n, 16, cmp_pair);
+            for (uint64_t q = 0; q < n && !rc; q++) { const uint32_t x = (uint32_t)p[2 * q + 1]; box_put(rows, &p[2 * q], 8); if (which) box_put(which, &x, 4); }
+            free(pair.p);
+            return rc ? -1 : 0;
+        }
+        if (whole && nseg > 1) {
+            __int128 lo = 0, hi = 0; int any = 0;
+            for (uint64_t e = 0; e < keys->n; e++) {
+                const uint8_t *k = keys->kb + keys->ko[e]; uint64_t u; int64_t i;
+                if (keys->ko[e + 1] - keys->ko[e] != 9 || (k[0] != 'p' && k[0] != 'm')) continue;
+                memcpy(&u, k + 1, 8); memcpy(&i, k + 1, 8);
+                const __int128 v = k[0] == 'm' ? (__int128)i : (__int128)u;
+                if (!any || v < lo) lo = v;
+                if (!any || v > hi) hi = v;
+                any = 1;
+            }
+            skip = (uint8_t *)edit_xcalloc(nseg);
+            for (uint32_t g = 0; g < nseg; g++) { __int128 a, b; skip[g] = !any || (w5r_bounds(s->gf[grp][g], s->col_local[col], &a, &b) && (a > hi || b < lo)); }
+        }
+    }
+    uint32_t g = 0;
     for (uint64_t at = 0; at < s->rows && keys->n; at += KEY_BATCH) {
         W5Val v;
         uint64_t n = s->rows - at < KEY_BATCH ? s->rows - at : KEY_BATCH;
-        if (w5set_values(s, col, at, n, &v, err, errlen)) return -1;
+        if (skip) {
+            while (g < nseg && skip[g]) g++;                          /* the next segment that may have one of them */
+            if (g == nseg) break;
+            uint32_t z = g;
+            while (z + 1 < nseg && !skip[z + 1]) z++;
+            const uint64_t from = s->gfirst[grp][g], to = z + 1 < nseg ? s->gfirst[grp][z + 1] : s->rows;
+            if (at < from) at = from;
+            if (at >= to) { g = z + 1; at -= KEY_BATCH; continue; }
+            n = to - at < KEY_BATCH ? to - at : KEY_BATCH;
+        }
+        if (w5set_values(s, col, at, n, &v, err, errlen)) { free(skip); return -1; }
         for (uint64_t r = 0; r < n; r++) {
             uint8_t kb[24]; const uint8_t *p; uint64_t len;
             int64_t e = ups_key_val(&v, r, kb, &p, &len) == 1 ? w5map_get(keys, p, len) : -1;
@@ -993,7 +1046,9 @@ static int keys_hit(W5Many *s, uint32_t col, const W5Map *keys, box_Buf *rows, b
             if (which) box_put(which, &x, 4);
         }
         w5v_free(&v);
+        if (skip && n < KEY_BATCH) at -= KEY_BATCH - n;               /* the end of a stretch of segments, not of the table */
     }
+    free(skip);
     return 0;
 }
 int w5set_find_many(W5Many *s, uint32_t col, const W5In *keys, uint64_t **rows, uint64_t *ends, char *err, size_t errlen) {
@@ -1192,7 +1247,7 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
             (void)op_uses(ops, nops, you, other);
             if (memcmp(uses, other, nops)) continue;
             uint32_t j = 0;
-            for (uint32_t z = k; z < nops; z++) if (uses[z] && ops[z].nrows) p[j++] = (edit_Piece){&ops[z].in[is_named(ops[z].in, ops[z].ncols, you->name, you->name_len)], 0, ops[z].nrows};
+            for (uint32_t z = k; z < nops; z++) if (uses[z] && ops[z].nrows) p[j++] = (edit_Piece){&ops[z].in[is_named_by(ops[z].in, ops[z].ncols, c2, you->name, you->name_len)], 0, ops[z].nrows};
             W5In all = *you;
             if (j && join_in(p, j, &all, &keep, err, errlen)) goto out;
             if (in_pick(&all, pick, n, &sets[nsets], &keep, err, errlen)) goto out;

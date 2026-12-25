@@ -323,9 +323,7 @@ static int vr_need(const VReg *r, const char *db, const char *tab, VrDb **d, VrT
 static uint32_t vwl_crc(uint64_t salt, uint32_t before, const uint8_t head[VWL_REC], const uint8_t *a, uint64_t na, const uint8_t *b, uint64_t nb) {
     uint8_t t[40];
     memcpy(t, &salt, 8); memcpy(t + 8, &before, 4); memcpy(t + 12, head, 4); memcpy(t + 16, head + 8, 24);
-    uLong c = crc32(crc32(0, Z_NULL, 0), t, 40);
-    for (int k = 0; k < 2; k++) { const uint8_t *p = k ? b : a; uint64_t n = k ? nb : na; while (n) { uInt z = n > (1u << 30) ? 1u << 30 : (uInt)n; c = crc32(c, p, z); p += z; n -= z; } }
-    return (uint32_t)c;
+    return v5_crc(v5_crc(v5_crc(0, t, 40), a, na), b, nb);
 }
 static int vwl_open(const char *file, const VReg *r, int *is_new, uint8_t h[VWL_HEAD]) {
     if (vt_snap && vt_snap->wal && !strcmp(vt_snap->file, file)) {
@@ -359,6 +357,58 @@ static int vwl_open_mark(const char *file, uint32_t mark) {
     errno = ENOENT;
     return -1;
 }
+/* What this process has read and checked of a WAL already. A finished commit stays as it is for as long as the WAL has its salt, so the next look needs only what came after it */
+typedef struct { uint32_t db, tab; W5Seg s; uint64_t at, n, end; uint32_t crc; } VwRec;      /* a segment, or (end > 0) a commit: its tables are n bytes at `at` of tabs */
+typedef struct { uint64_t ino, wino, salt, end, last, used; uint32_t n, cap; VwRec *a; WJBuf tabs; uint8_t head[VWL_REC]; } VwSeen;      /* last: where the last commit stands, head: its first bytes */
+#define VW_SEEN 4
+static VwSeen vw_seen[VW_SEEN];
+static uint64_t vw_clock;
+static pthread_mutex_t vw_mu = PTHREAD_MUTEX_INITIALIZER;
+static void vw_add(VwSeen *w, const VwRec *e) { if (w->n == w->cap) w->a = (VwRec *)conv_xrealloc(w->a, (size_t)(w->cap = w->cap * 2 + 16) * sizeof *w->a); w->a[w->n++] = *e; }
+static void vw_free(VwSeen *w) { free(w->a); free(w->tabs.p); memset(w, 0, sizeof *w); }
+static int vw_get(VwSeen *w, uint64_t ino, uint64_t wino, uint64_t salt) {      /* a copy of what is known; 0: nothing */
+    int got = 0;
+    VCOL_LOCK(&vw_mu, "wal seen");
+    for (int k = 0; k < VW_SEEN && !got; k++) {
+        VwSeen *s = &vw_seen[k];
+        if (!s->n || s->salt != salt || s->ino != ino || s->wino != wino) continue;
+        *w = *s; w->cap = s->n; memset(&w->tabs, 0, sizeof w->tabs);
+        w->a = (VwRec *)edit_xmalloc((size_t)s->n * sizeof *w->a); memcpy(w->a, s->a, (size_t)s->n * sizeof *w->a);
+        wjb_put(&w->tabs, s->tabs.p, s->tabs.n);
+        s->used = ++vw_clock; got = 1;
+    }
+    VCOL_UNLOCK(&vw_mu);
+    return got;
+}
+static void vw_keep(VwSeen *w) {                                     /* takes it over */
+    VCOL_LOCK(&vw_mu, "wal seen");
+    VwSeen *s = &vw_seen[0];
+    for (int k = 0; k < VW_SEEN; k++) {
+        if (vw_seen[k].n && vw_seen[k].salt == w->salt && vw_seen[k].ino == w->ino) { s = &vw_seen[k]; break; }
+        if (vw_seen[k].used < s->used) s = &vw_seen[k];
+    }
+    if (!(s->n && s->salt == w->salt && s->ino == w->ino && s->wino == w->wino && s->end >= w->end)) { VwSeen old = *s; *s = *w; s->used = ++vw_clock; *w = old; }
+    VCOL_UNLOCK(&vw_mu);
+    vw_free(w);
+}
+/* the segments wait[0 .. nw) and the tables p of one commit go into the state */
+static int vwl_apply(VReg *r, const VwRec *wait, uint32_t nw, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
+    int rc = VU_OK;
+    for (uint64_t k = 0; k + VWL_TAB <= n && !rc; k += VWL_TAB) {
+        VrDb *d = vr_find_db_no(r, box_g32(p + k));
+        VrTab *t = NULL;
+        if (d && !(rc = vr_db_in(r, d, err, errlen))) t = vr_find_no(d, box_g32(p + k + 4));
+        if (!rc && !t) rc = VR_BAD("the write-ahead log names a table that is not there");
+        if (rc || (rc = vr_segs(r, t, err, errlen))) break;
+        for (uint32_t q = 0; q < nw; q++) if (wait[q].db == d->no && wait[q].tab == t->no) {
+            t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 1) * sizeof *t->seg);
+            t->seg[t->nseg++] = wait[q].s; t->live += wait[q].s.len;
+        }
+        t->rows = box_g64(p + k + 8); t->gen = box_g64(p + k + 16); d->gen = box_g64(p + k + 24); t->ngroups = box_g32(p + k + 32);
+        t->dirty = d->dirty = 1; d->pg[t->page].dirty = 1;             /* for the next time the file itself is written */
+    }
+    return rc;
+}
 /* adds the finished commits of the WAL to the state. most: not behind this byte (0: all) */
 static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_t errlen) {
     uint8_t h[VWL_HEAD];
@@ -373,10 +423,24 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
     if (v9_fstat(r->walfd, &st)) return VU_SYS(file);
     uint64_t size = (uint64_t)st.st_size, at = VWL_HEAD;
     if (most && most < size) size = most;
-    typedef struct { uint32_t db, tab; W5Seg s; } Wait;
-    Wait *wait = NULL; uint32_t nw = 0;
     int rc = VU_OK;
-    while (!rc && at + VWL_REC <= size) {
+    uint32_t from = 0;                                               /* the first record of the commit that is being read */
+    VwSeen w; memset(&w, 0, sizeof w);
+    if (vw_get(&w, r->ino, (uint64_t)st.st_ino, r->salt)) {
+        uint8_t e[VWL_REC];
+        if (w.end > (uint64_t)st.st_size || fec_read_all(r->walfd, e, VWL_REC, w.last) || memcmp(e, w.head, VWL_REC)) vw_free(&w);      /* not what it was: all of it is read */
+    }
+    const uint32_t known = w.n;
+    for (uint32_t k = 0; k < known && !rc; k++) {
+        const VwRec *c = &w.a[k];
+        if (!c->end) continue;
+        if (c->end > size) break;
+        if ((rc = vwl_apply(r, w.a + from, k - from, w.tabs.p + c->at, c->n, err, errlen))) break;
+        from = k + 1; r->wal_txn++; at = r->wal_end = c->end; crc = r->wal_crc = c->crc;
+    }
+    const int go = !rc && from == known;                             /* 0: an older state than the one that is known */
+    w.ino = r->ino; w.wino = (uint64_t)st.st_ino; w.salt = r->salt;
+    while (go && !rc && at + VWL_REC <= size) {
         uint8_t e[VWL_REC];
         if (fec_read_all(r->walfd, e, VWL_REC, at)) break;
         uint64_t n = box_g64(e + 16), pad = (8 - n % 8) % 8;
@@ -384,35 +448,26 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
         uint8_t *p = (uint8_t *)edit_xmalloc((size_t)n + 1);
         if (fec_read_all(r->walfd, p, n, at + VWL_REC) || vwl_crc(r->salt, crc, e, p, n, NULL, 0) != box_g32(e + 4)) { free(p); break; }
         crc = box_g32(e + 4);
+        VwRec c; memset(&c, 0, sizeof c);
         if (e[0] == 1) {
             if (n < VWL_SEG + 56 + 32 + FOOT) { free(p); break; }
-            wait = (Wait *)conv_xrealloc(wait, (nw + 1ull) * sizeof *wait);
-            Wait *w = &wait[nw++];
-            memset(w, 0, sizeof *w);
-            w->tab = box_g32(e + 24); w->db = box_g32(e + 28);
-            w->s.flags = box_g32(p); w->s.group = box_g32(p + 4); w->s.row_start = box_g64(p + 8); w->s.nrows = box_g64(p + 16); w->s.footer_crc = box_g32(p + 24);
-            w->s.off = at + VWL_REC + VWL_SEG; w->s.len = n - VWL_SEG; w->s.reserved = 1;
+            c.tab = box_g32(e + 24); c.db = box_g32(e + 28);
+            c.s.flags = box_g32(p); c.s.group = box_g32(p + 4); c.s.row_start = box_g64(p + 8); c.s.nrows = box_g64(p + 16); c.s.footer_crc = box_g32(p + 24);
+            c.s.off = at + VWL_REC + VWL_SEG; c.s.len = n - VWL_SEG; c.s.reserved = 1;
+            vw_add(&w, &c);
         } else {
-            for (uint64_t k = 0; k + VWL_TAB <= n && !rc; k += VWL_TAB) {
-                VrDb *d = vr_find_db_no(r, box_g32(p + k));
-                VrTab *t = NULL;
-                if (d && !(rc = vr_db_in(r, d, err, errlen))) t = vr_find_no(d, box_g32(p + k + 4));
-                if (!rc && !t) rc = VR_BAD("the write-ahead log names a table that is not there");
-                if (rc || (rc = vr_segs(r, t, err, errlen))) break;
-                for (uint32_t q = 0; q < nw; q++) if (wait[q].db == d->no && wait[q].tab == t->no) {
-                    t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 1) * sizeof *t->seg);
-                    t->seg[t->nseg++] = wait[q].s; t->live += wait[q].s.len;
-                }
-                t->rows = box_g64(p + k + 8); t->gen = box_g64(p + k + 16); d->gen = box_g64(p + k + 24); t->ngroups = box_g32(p + k + 32);
-                t->dirty = d->dirty = 1; d->pg[t->page].dirty = 1;     /* for the next time the file itself is written */
-            }
-            nw = 0; r->wal_txn++;
-            r->wal_end = at + VWL_REC + n + pad; r->wal_crc = crc;
+            rc = vwl_apply(r, w.n > from ? w.a + from : NULL, w.n - from, p, n, err, errlen);
+            c.at = w.tabs.n; c.n = n; c.end = at + VWL_REC + n + pad; c.crc = crc;
+            wjb_put(&w.tabs, p, n); vw_add(&w, &c); from = w.n;
+            w.last = at; memcpy(w.head, e, VWL_REC); w.end = c.end;
+            r->wal_txn++;
+            r->wal_end = c.end; r->wal_crc = crc;
         }
         free(p);
         at += VWL_REC + n + pad;
     }
-    free(wait);
+    w.n = from;                                                      /* segments without a commit are read again */
+    if (go && !rc && w.n > known) vw_keep(&w); else vw_free(&w);
     return rc;
 }
 
@@ -974,7 +1029,7 @@ typedef struct VFlush { uint64_t salt, want, done; int refs, bad; pthread_mutex_
 static VFlush *vf_all;
 static pthread_mutex_t vf_mu = PTHREAD_MUTEX_INITIALIZER;
 #ifndef _WIN32
-static void vf_forked(void) { pthread_mutex_init(&vf_mu, NULL); pthread_mutex_init(&ov_sort_lock, NULL); vf_all = NULL; }      /* another thread of the parent may have held them; it does not exist here. The list is lost, a few bytes */
+static void vf_forked(void) { pthread_mutex_init(&vf_mu, NULL); pthread_mutex_init(&vw_mu, NULL); memset(vw_seen, 0, sizeof vw_seen); pthread_mutex_init(&ov_sort_lock, NULL); vf_all = NULL; }      /* another thread of the parent may have held them; it does not exist here. The list is lost, a few bytes */
 static void vf_watch(void) { pthread_atfork(NULL, NULL, vf_forked); }
 static void lib_fork_watch(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, vf_watch); }
 #else
