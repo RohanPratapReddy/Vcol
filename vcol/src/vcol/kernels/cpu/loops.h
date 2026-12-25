@@ -64,7 +64,16 @@ static uint64_t V(nonzero)(const uint8_t *x, uint64_t n, unsigned w) {
 #undef LOOP
     return m;
 }
-static void V(loops)(VKernels *k) { k->add = V(add); k->patch = V(patch); k->times = V(times); k->resize = V(resize); k->minmax = V(minmax); k->deltas = V(deltas); k->turns = V(turns); k->nonzero = V(nonzero); }
+static uint64_t V(total)(const uint8_t *x, uint64_t n, unsigned w) {
+    uint64_t m = 0;
+#define SUM(T) for (uint64_t k = 0; k < n;) { const uint64_t e = sizeof(T) < 4 && n - k > 4096 ? k + 4096 : sizeof(T) < 4 ? n : k; uint32_t s = 0; for (; k < e; k++) { GET(T, a, x, k); s += a; } m += s; \
+        if (sizeof(T) == 4) for (; k < n; k++) { GET(T, a, x, k); m += a; } }
+    if (w == 1) SUM(uint8_t) else if (w == 2) SUM(uint16_t) else SUM(uint32_t)
+#undef SUM
+    return m;
+}
+static void V(axpy)(double *restrict y, const double *restrict x, double w, uint64_t n) { for (uint64_t k = 0; k < n; k++) y[k] += w * x[k]; }
+static void V(loops)(VKernels *k) { k->axpy = V(axpy); k->total = V(total); k->add = V(add); k->patch = V(patch); k->times = V(times); k->resize = V(resize); k->minmax = V(minmax); k->deltas = V(deltas); k->turns = V(turns); k->nonzero = V(nonzero); }
 #undef BY_WIDTH_
 #undef GET
 #undef PUT

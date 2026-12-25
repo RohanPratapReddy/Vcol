@@ -12,10 +12,22 @@ static inline int room(mk_Buf *b, uint64_t more) {
     return 0;
 }
 static inline int mk_put(mk_Buf *b, const void *x, uint64_t n) { if (room(b, n)) return -1; if (n) memcpy(b->p + b->n, x, n); b->n += n; return 0; }
+static inline uint64_t few(const uint8_t *p, uint64_t n) {                             /* 1 to 7 bytes as a number, without a call of memcpy */
+    if (n < 4) return (uint64_t)p[0] | (uint64_t)p[n / 2] << (8 * (n / 2)) | (uint64_t)p[n - 1] << (8 * (n - 1));
+    uint32_t a, b; memcpy(&a, p, 4); memcpy(&b, p + n - 4, 4);
+    return (uint64_t)a | (uint64_t)b << (8 * (n - 4));
+}
+static inline int equal_bytes(const uint8_t *a, const uint8_t *b, uint64_t n) {
+    if (n < 8) return !n || few(a, n) == few(b, n);
+    uint64_t x, y;
+    for (uint64_t k = 0; k + 8 < n; k += 8) { memcpy(&x, a + k, 8); memcpy(&y, b + k, 8); if (x != y) return 0; }
+    memcpy(&x, a + n - 8, 8); memcpy(&y, b + n - 8, 8);
+    return x == y;
+}
 static inline uint64_t hash(const uint8_t *p, uint64_t n, uint64_t h) {                /* only finds candidates: equality is always decided by comparing */
     h ^= n * 0x9E3779B97F4A7C15ull;
     for (; n >= 8; p += 8, n -= 8) { uint64_t v; memcpy(&v, p, 8); h = (h ^ v) * 0xD6E8FEB86659FD93ull; h ^= h >> 32; }
-    if (n) { uint64_t v = 0; memcpy(&v, p, n); h = (h ^ v) * 0xD6E8FEB86659FD93ull; h ^= h >> 32; }
+    if (n) { const uint64_t v = few(p, n); h = (h ^ v) * 0xD6E8FEB86659FD93ull; h ^= h >> 32; }
     h *= 0xD6E8FEB86659FD93ull;
     return h ^ h >> 32;
 }
@@ -44,7 +56,7 @@ int64_t v5_unique(const uint8_t *s, const uint64_t *ends, uint64_t n, uint64_t m
                 tab[at] = (uint32_t)++used; tag[used - 1] = t; first[used - 1] = (uint32_t)k; number[k] = (uint32_t)used - 1;
                 break;
             }
-            if (tag[j - 1] == t) { uint64_t f = first[j - 1], b = f ? ends[f - 1] : 0; if (ends[f] - b == l && (!l || !memcmp(s + a, s + b, l))) { number[k] = j - 1; break; } }
+            if (tag[j - 1] == t) { uint64_t f = first[j - 1], b = f ? ends[f - 1] : 0; if (ends[f] - b == l && equal_bytes(s + a, s + b, l)) { number[k] = j - 1; break; } }
         }
         if (2 * used > size) {                                            /* a table twice as large */
             uint32_t *big = (uint32_t *)calloc(2 * size, 4);
@@ -56,6 +68,87 @@ int64_t v5_unique(const uint8_t *s, const uint64_t *ends, uint64_t n, uint64_t m
     }
     free(tab); free(tag);
     return (int64_t)used;
+}
+
+/* the same with several threads and for many strings: equal ones have equal hashes, so the strings are dealt out by 6 bits of theirs and every pile is searched alone, in a table that
+ * fits the cache. What it finds is the first string that is equal; the numbers are given at the end, in order */
+enum { PILES = 64, PILE_LEAST = 1 << 15, PILE_PIECE = 1 << 15 };
+typedef struct {
+    const uint8_t *s; const uint64_t *ends; uint64_t n, most, pieces;
+    uint64_t *h; uint32_t *row, *number; uint32_t (*at)[PILES];      /* hashes; rows by pile; where each piece puts its rows of a pile, then where the piles end */
+    uint64_t start[PILES + 1], used, bad;                            /* used, bad: atomic */
+} Piles;
+static inline void pile_hash(uint64_t p, void *ctx) {
+    Piles *u = (Piles *)ctx;
+    const uint64_t a = p * PILE_PIECE, b = u->n - a < PILE_PIECE ? u->n : a + PILE_PIECE;
+    uint32_t c[PILES] = {0};
+    for (uint64_t k = a, from = a ? u->ends[a - 1] : 0; k < b; from = u->ends[k++]) { const uint64_t h = u->h[k] = hash(u->s + from, u->ends[k] - from, 1); c[h >> 58]++; }
+    memcpy(u->at[p], c, sizeof c);
+}
+static inline void pile_deal(uint64_t p, void *ctx) {
+    Piles *u = (Piles *)ctx;
+    const uint64_t a = p * PILE_PIECE, b = u->n - a < PILE_PIECE ? u->n : a + PILE_PIECE;
+    for (uint64_t k = a; k < b; k++) u->row[u->at[p][u->h[k] >> 58]++] = (uint32_t)k;
+}
+static inline void pile_search(uint64_t p, void *ctx) {
+    Piles *u = (Piles *)ctx;
+    typedef struct { uint32_t tag, row; } Place;                     /* row: 1 more than it is, 0: free */
+    const uint32_t *row = u->row + u->start[p]; const uint64_t n = u->start[p + 1] - u->start[p];
+    uint64_t size = 1024, used = 0, told = 0;
+    if (!n || v9_atomic_load_u64(&u->used) > u->most) return;
+    Place *t = (Place *)calloc(size, sizeof *t);
+    if (!t) { v9_atomic_fetch_add_u64(&u->bad, 1); return; }
+    for (uint64_t i = 0; i < n; i++) {
+        const uint32_t k = row[i]; const uint64_t h = u->h[k], a = k ? u->ends[k - 1] : 0, l = u->ends[k] - a; const uint32_t tag = (uint32_t)(h >> 26);
+        if (i + 8 < n) __builtin_prefetch(&t[u->h[row[i + 8]] & (size - 1)]);
+        for (uint64_t at = h & (size - 1);; at = (at + 1) & (size - 1)) {
+            if (!t[at].row) { t[at].tag = tag; t[at].row = k + 1; u->number[k] = k; used++; break; }
+            if (t[at].tag == tag) { const uint32_t f = t[at].row - 1; const uint64_t b = f ? u->ends[f - 1] : 0; if (u->ends[f] - b == l && equal_bytes(u->s + a, u->s + b, l)) { u->number[k] = f; break; } }
+        }
+        if (used - told == 4096) { told = used; if (v9_atomic_fetch_add_u64(&u->used, 4096) + 4096 > u->most) { free(t); return; } }      /* too many already: nobody goes on */
+        if (2 * used > size) {
+            Place *big = (Place *)calloc(2 * size, sizeof *t);
+            if (!big) { free(t); v9_atomic_fetch_add_u64(&u->bad, 1); return; }
+            for (uint64_t j = 0; j < size; j++) if (t[j].row) { uint64_t to = u->h[t[j].row - 1] & (2 * size - 1); while (big[to].row) to = (to + 1) & (2 * size - 1); big[to] = t[j]; }
+            free(t); t = big; size *= 2;
+        }
+    }
+    v9_atomic_fetch_add_u64(&u->used, used - told);
+    free(t);
+}
+static inline int64_t unique_by_piles(int threads, const uint8_t *s, const uint64_t *ends, uint64_t n, uint64_t most, uint32_t *number, uint32_t *first) {
+    if (n < PILE_LEAST || n >= UINT32_MAX) return v5_unique(s, ends, n, most, number, first);
+    Piles u = {.s = s, .ends = ends, .n = n, .most = most, .pieces = (n + PILE_PIECE - 1) / PILE_PIECE, .number = number};
+    u.h = (uint64_t *)malloc(n * 8); u.row = (uint32_t *)malloc(n * 4); u.at = (uint32_t (*)[PILES])malloc(u.pieces * sizeof *u.at);
+    int64_t used = -1;
+    if (u.h && u.row && u.at) {
+        w5_map(threads, u.pieces, pile_hash, &u);
+        uint32_t sum = 0;
+        for (uint32_t p = 0; p < PILES; p++) { u.start[p] = sum; for (uint64_t q = 0; q < u.pieces; q++) { const uint32_t c = u.at[q][p]; u.at[q][p] = sum; sum += c; } }
+        u.start[PILES] = sum;
+        w5_map(threads, u.pieces, pile_deal, &u);
+        w5_map(threads, PILES, pile_search, &u);
+        if (u.used > most) used = (int64_t)most + 1;
+        else if (!u.bad) { uint32_t m = 0; for (uint64_t k = 0; k < n; k++) { if (number[k] == k) { first[m] = (uint32_t)k; number[k] = m++; } else number[k] = number[number[k]]; } used = m; }
+    }
+    free(u.h); free(u.row); free(u.at);
+    return used;
+}
+
+/* all texts, nulls apart, are UTF-8. In one run of bytes that is UTF-8, a text is not when it begins inside a character */
+enum { TEXT_PIECE = 1 << 15 };
+typedef struct { const W5In *in; uint64_t bad; } Texts;              /* bad: atomic */
+static inline void texts_check(uint64_t p, void *ctx) {
+    Texts *t = (Texts *)ctx; const W5In *in = t->in;
+    const uint64_t a = p * TEXT_PIECE, b = in->rows - a < TEXT_PIECE ? in->rows : a + TEXT_PIECE, from = a ? in->ends[a - 1] : 0, to = in->ends[b - 1];
+    if (v9_atomic_load_u64(&t->bad)) return;
+    uint64_t back = 0, at = from; unsigned inside = 0;
+    for (uint64_t r = a; r < b; r++) { back |= in->ends[r] < at; at = in->ends[r]; }
+    if (!back) {
+        for (uint64_t r = a; r < b; r++) { const uint64_t x = r ? in->ends[r - 1] : 0; if (x < to) inside |= (in->bytes[x] & 0xC0) == 0x80; }
+        if (!inside && wj_utf8(in->bytes + from, to - from)) return;
+    }
+    v9_atomic_fetch_add_u64(&t->bad, 1);                             /* or a null has other bytes: who asked looks at them one by one */
 }
 
 /* ------------------------------------------------------------------ marks of near rows */
@@ -427,7 +520,7 @@ static inline void packed(W5B *b, uint32_t i, uint32_t space, const uint8_t *dat
         uint64_t most = (uint64_t)(.6 * (double)n);
         num = (uint32_t *)w5_alloc(n * 4 + 4);
         fst = (uint32_t *)w5_alloc((most + 1) * 4 + 4);
-        int64_t got = v5_unique(data, ends, n, most, num, fst);
+        int64_t got = unique_by_piles(threads_for(b->opt->threads), data, ends, n, most, num, fst);
         own = 1;
         m = got >= 0 && (uint64_t)got <= most ? (uint64_t)got : UINT64_MAX;
     }
@@ -441,7 +534,7 @@ static inline void packed(W5B *b, uint32_t i, uint32_t space, const uint8_t *dat
         memcpy(nb, num, n * 4);
         if (v5_text_sort(data, ends, nb, n, fst, m, kind, stop, out) < 0) { fputs("vcol writer: out of memory\n", stderr); abort(); }
         W5A idx = owned(b, n, w, 'u');
-        for (uint64_t k = 0; k < n; k++) w5a_set(idx, k, nb[k]);
+        vk()->resize(idx.p, (unsigned)w, (const uint8_t *)nb, n, 4);
         free(nb);
         uint32_t nl;
         const uint8_t *nm = KID(b, i, "index", &nl);
@@ -757,6 +850,7 @@ static inline const uint8_t *text_of(W5B *b, const char *t, uint32_t *n) { *n = 
 static inline int array_col(W5B *b, const At *at, const W5In *in, const W5Arr *a, uint64_t n, const uint8_t *valid) {
     int code = a->code, w = a->ew;
     uint32_t ndim = a->ndim, elem = number_code(a->ek, w);
+    if (code < 0xE1 || code > 0xE6) return bld_fail(b, "column '%.*s': 0x%X is no type of arrays (0xE1 image .. 0xE6 tensor)", (int)in->name_len, in->name, (unsigned)code);
     int nd_ok = code == 0xE4 ? ndim == 1 : code == 0xE5 ? ndim == 2 : code == 0xE6 ? ndim >= 1 && ndim <= 8 : code == 0xE1 ? ndim == 2 || ndim == 3 : code == 0xE2 ? ndim == 4 : ndim == 1 || ndim == 2;
     if (!nd_ok || a->ek == 'b') return bld_fail(b, "column '%.*s': element type with %u dimensions does not fit this column type", (int)in->name_len, in->name, ndim);
     if (a->lossy && (!(a->max_rmse > 0) || elem == 0x61)) return bld_fail(b, "column '%.*s': max_rmse must be positive, and half floats have no lossy codec", (int)in->name_len, in->name);
@@ -2240,7 +2334,9 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
     case W5I_EMAIL:
     case W5I_PHONE: {
         if (count(b, at->space, n, nm, nl)) return -1;
-        for (uint64_t r = 0; r < n; r++) {
+        Texts seen = {in, 0};
+        w5_map(threads_for(b->opt->threads), (n + TEXT_PIECE - 1) / TEXT_PIECE, texts_check, &seen);
+        for (uint64_t r = 0; seen.bad && r < n; r++) {
             uint64_t a = r ? in->ends[r - 1] : 0;
             if (in->ends[r] < a) return bld_fail(b, "column '%.*s': ends go back", (int)nl, nm);
             if ((!in->valid || in->valid[r]) && !wj_utf8(in->bytes + a, in->ends[r] - a)) return bld_fail(b, "column '%.*s': text is not UTF-8", (int)nl, nm);

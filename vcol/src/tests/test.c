@@ -240,6 +240,7 @@ static void test_lossy_codecs_and_related(void) {
     char p[512], e[512] = "";
     tpath(p, sizeof p, "lossy.vcol");
     W5Write w; w5_write_defaults(&w);
+    col.arr.code = 0xE0; CHECK(w5_write(p, &col, 1, &w, e, sizeof e) != 0, "a type that no reader knows was written"); col.arr.code = 0xE1;
     CHECKF(w5_write(p, &col, 1, &w, e, sizeof e) == 0, "write: %s", e);
     W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
     CHECKF(r != NULL, "open: %s", e);
@@ -2602,6 +2603,19 @@ static void test_reading_beside_writers(void) {
     free(x); free(y);
 }
 /* batches that are read ahead: the same rows, sizes and errors as with one thread; jumps, an early end, another use of the table in between, a child process */
+/* the sums of CRC-32 against the definition, for every length that a fast version treats in its own way */
+static uint32_t crc_slow(uint32_t c, const uint8_t *p, size_t n) {
+    for (c = ~c; n--; p++) { c ^= *p; for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); }
+    return ~c;
+}
+static void test_crc(void) {
+    static uint8_t b[70000];
+    uint64_t x = 7;
+    for (size_t i = 0; i < sizeof b; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = (uint8_t)(x >> 20); }
+    for (size_t n = 0; n < 1200; n++) { const size_t at = n * 7 % 61; const uint32_t c = (uint32_t)(n * 2654435761u); CHECK(v5_crc(c, b + at, n) == crc_slow(c, b + at, n), "a sum of CRC-32"); }
+    for (size_t n = 60000; n < 60040; n++) CHECK(v5_crc(v5_crc(0, b, 5000), b + 5000, n) == crc_slow(0, b, 5000 + n), "a sum in two parts");
+    CHECK(v5_crc(0, (const uint8_t *)"123456789", 9) == 0xCBF43926u, "the known sum");
+}
 static void test_read_ahead(void) {
     enum { N = 400000 };
     char p[512], e[512] = ""; tpath(p, sizeof p, "ahead.vcol"); int64_t *x = (int64_t *)malloc(N * 8); uint64_t *te = (uint64_t *)malloc(N * 8), tn = 0; uint8_t *tb = (uint8_t *)malloc(N * 24ull), *ok = (uint8_t *)malloc(N);
@@ -2672,6 +2686,45 @@ static void test_write_behind(void) {
         size_t a; uint8_t *f = whole_file(p[0], &a); CHECK(!f, "a table that never came to its end has a file");
     }
     free(x); free(te); free(tb); free(ok); free(codes);
+}
+/* columns of many texts: the same files for every number of threads, equal texts found wherever they are, and only UTF-8, in every text of its own */
+static void test_many_texts(void) {
+    enum { N = 100000 };
+    static uint64_t te[N]; static uint8_t ok[N]; uint8_t *tb = (uint8_t *)malloc(N * 64);
+    char p[2][512], e[512] = ""; const uint32_t c0 = 0;
+    for (int kind = 0; kind < 8; kind++) {                           /* few values, one, all different, near the 60 % that decide, long ones, empty ones, with nulls */
+        uint64_t n = 0, fresh = 0;
+        for (int i = 0; i < N; i++) {
+            const uint64_t r = rng(); char t[80]; int l = 0; ok[i] = kind != 6 || r % 7 != 0;
+            if (kind == 0 || kind == 6) l = snprintf(t, sizeof t, "v%d\xC3\xA9", (int)(r % 13));
+            else if (kind == 1) l = snprintf(t, sizeof t, "same");
+            else if (kind == 2) l = snprintf(t, sizeof t, "%d", i * 7);
+            else if (kind == 3 || kind == 7) l = snprintf(t, sizeof t, "n%d", (int)(!i || r % 1000 < (kind == 3 ? 595u : 605u) ? fresh++ : rng() % fresh));
+            else if (kind == 4) l = snprintf(t, sizeof t, "a text of more than sixteen bytes, number %d", (int)(r % 30000));
+            else l = r % 3 ? 0 : snprintf(t, sizeof t, "%d", (int)(r % 50000));
+            memcpy(tb + n, t, (size_t)l); if (!ok[i] && l) tb[n] = 0xFF;      /* what lies under a null is nobody's business */
+            n += (uint64_t)l; te[i] = n;
+        }
+        W5In in = {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .bytes = tb, .ends = te, .rows = N, .valid = kind == 6 ? ok : NULL};
+        size_t a, b;
+        for (int z = 0; z < 2; z++) { snprintf(p[z], 512, "%s/texts%d.vcol", g_dir, z); remove(p[z]); W5Write w; w5_write_defaults(&w); w.threads = z ? 3 + kind : 1; CHECKF(w5_write(p[z], &in, 1, &w, e, sizeof e) == 0, "%s", e); }
+        uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100 && a == b && !memcmp(f, g, a), "kind %d: %d and %d bytes, not the same", kind, (int)a, (int)b); free(f); free(g);
+        W5Many *m = w5set_open(p[1], 2, e, sizeof e); W5Val v; memset(&v, 0, sizeof v); CHECKF(m && w5set_read_columns(m, &c0, 1, 0, N, 4, &v, e, sizeof e) == 0 && v.rows == N, "%s", e);
+        for (int i = 0; i < N; i++) {
+            const uint64_t x = i ? te[i - 1] : 0, y = i ? v.ends[i - 1] : 0, l = ok[i] ? te[i] - x : 0;
+            CHECKF(v.ends[i] - y == l && (!l || !memcmp(v.bytes + y, tb + x, (size_t)l)) && (!v.valid || v.valid[i] == ok[i]), "kind %d row %d", kind, i);
+        }
+        w5v_free(&v); w5set_close(m);
+    }
+    for (int k = 0; k < 6; k++) {                                    /* a character cut in two between rows, also where pieces of the work meet; half of one at the end; ends that go back */
+        const uint64_t cut[6] = {777, 32768, 65536, N - 1, 40000, 5};
+        for (uint64_t i = 0; i < N; i++) te[i] = 4 * (i + 1);
+        memset(tb, 'x', 4 * N);
+        if (k < 3) { tb[4 * cut[k] - 1] = 0xC3; tb[4 * cut[k]] = 0xA9; } else if (k == 3) tb[4 * N - 1] = 0xC3; else te[cut[k]] = k == 4 ? 7 : 4000000;
+        W5In in = {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .bytes = tb, .ends = te, .rows = N};
+        for (int z = 0; z < 2; z++) { W5Write w; w5_write_defaults(&w); w.threads = z ? 8 : 1; e[0] = 0; CHECKF(w5_write(p[0], &in, 1, &w, e, sizeof e) != 0 && strstr(e, k < 4 ? "not UTF-8" : "ends go back"), "cut %d was taken: %s", k, e); }
+    }
+    free(tb);
 }
 static void test_streams_arrow(void) {
     char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "sa.vcol"); tpath(q, sizeof q, "sa2.vcol");
@@ -2936,8 +2989,10 @@ int main(int argc, char **argv) {
     run_test("streams_model", test_streams_model);
     run_test("many_changes", test_many_changes);
     run_test("reading_beside_writers", test_reading_beside_writers);
+    run_test("crc", test_crc);
     run_test("read_ahead", test_read_ahead);
     run_test("write_behind", test_write_behind);
+    run_test("many_texts", test_many_texts);
     run_test("streams_arrow", test_streams_arrow);
     run_test("streams_pieces", test_streams_pieces);
     run_test("streams_edges", test_streams_edges);

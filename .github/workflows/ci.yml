@@ -94,6 +94,10 @@ jobs:
           if [ "$RUNNER_OS" != "Windows" ]; then
             make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           fi
+      - name: speed of the kernels (emulators cannot tell it)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: .dmp/build/kernels bench
       - name: installed library works (Linux)
         if: runner.os == 'Linux'
         run: |

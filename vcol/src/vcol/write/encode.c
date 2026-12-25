@@ -1244,7 +1244,7 @@ static inline void partition(W5Enc *e, W5Set *set, uint64_t first, uint64_t rows
 
 /* ================================================================================================ level tables, blocks */
 
-static inline void zones(W5Enc *e, const W5Work *w, int levels, W5Buf *out) {
+static inline void zones(const W5Enc *e, const W5Work *w, int levels, W5Buf *out) {
     const int32_t *ids = w->ids;
     uint32_t n = w->nids;
     uint64_t nc = w->ncuts;
@@ -1370,7 +1370,7 @@ static inline void lay(W5Part *p, const W5Work *w, uint8_t **blob_bytes, uint64_
     free(size);
 }
 
-static inline void block(W5Enc *e, const W5Work *w, W5Part *p) {
+static inline void block(const W5Enc *e, const W5Work *w, W5Part *p) {
     memset(p, 0, sizeof *p);
     uint64_t most = 0;
     for (uint64_t k = 0; k < w->ncuts; k++) for (uint32_t t = 0; t < w->nchunk[k]; t++) for (uint32_t s = 0; s < w->chunks[k][t]->nst; s++) if (w->chunks[k][t]->st[s].n > most) most = w->chunks[k][t]->st[s].n;
@@ -1392,7 +1392,6 @@ static inline void block(W5Enc *e, const W5Work *w, W5Part *p) {
             p->progs[j] = prog; p->proglen[j] = (uint16_t)pl; p->nprogs++;
         } else free(prog);
         progno[k] = (uint8_t)j;
-        for (uint32_t t = 0; t < w->nids; t++) for (uint32_t s = 0; s < w->nchunk[k]; s++) e->cols[w->ids[t]].stages |= w->chunks[k][s]->stages;
         /* streams of all parts */
         uint32_t total = 0;
         for (uint32_t s = 0; s < w->nchunk[k]; s++) total += w->chunks[k][s]->nst;
@@ -1428,6 +1427,15 @@ static inline void block(W5Enc *e, const W5Work *w, W5Part *p) {
     free(blob); free(blen); free(progno);
     w5buf_free(&tables);
     v9_sha256(p->body.p, p->body.n, p->hash);
+}
+
+typedef struct { const W5Enc *e; W5Work *works; } Blocks;
+static void block_job(uint64_t i, void *ctx) {
+    const Blocks *b = (const Blocks *)ctx;
+    W5Work *w = &b->works[i];
+    block(b->e, w, &b->e->parts[i]);
+    for (uint64_t k = 0; k < w->ncuts; k++) { for (uint32_t j = 0; j < w->nchunk[k]; j++) w5asm_free(w->chunks[k][j]); free(w->chunks[k]); }
+    free(w->chunks); free(w->nchunk); free(w->cuts); free(w->ids);
 }
 
 /* partitions of one small chunk over the same rows become one partition: a tiny table is read with one fetch and has one block */
@@ -1721,13 +1729,14 @@ int w5_enc_run(W5Enc *e) {
     }
     uint32_t nw = together(e, works, (uint32_t)nall);
     e->parts = (W5Part *)w5_zalloc((nw + 1) * sizeof *e->parts);
-    for (uint32_t i = 0; i < nw; i++) {
-        block(e, &works[i], &e->parts[i]);
-        e->nparts++;
-        W5Work *w = &works[i];
-        for (uint64_t k = 0; k < w->ncuts; k++) { for (uint32_t j = 0; j < w->nchunk[k]; j++) w5asm_free(w->chunks[k][j]); free(w->chunks[k]); }
-        free(w->chunks); free(w->nchunk); free(w->cuts); free(w->ids);
+    for (uint32_t i = 0; i < nw; i++) {                            /* the stages a column needs, in all its partitions */
+        const W5Work *w = &works[i];
+        for (uint64_t k = 0; k < w->ncuts; k++) for (uint32_t t = 0; t < w->nids; t++) for (uint32_t s = 0; s < w->nchunk[k]; s++) e->cols[w->ids[t]].stages |= w->chunks[k][s]->stages;
     }
+    Blocks blocks_of = {e, works};
+    uint8_t none[32]; v9_sha256(none, 0, none);                        /* OpenSSL sets itself up in this thread: what a helper sets up is not freed at the end of the program */
+    w5_map(e->opt.threads, nw, block_job, &blocks_of);
+    e->nparts = nw;
     for (uint32_t s = 0; s < nsets; s++) {
         uint32_t nr = sets[s].fam ? sets[s].fam->nleaves : sets[s].nids;
         for (uint32_t k = 0; k < nr; k++) free(rankings[s][k].plans);

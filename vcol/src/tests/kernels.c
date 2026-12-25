@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include <math.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -120,6 +121,67 @@ static void t_scale(const VKernels *c, const VKernels *k) {
 static void numbers(uint8_t *p, uint64_t n, unsigned w) {              /* few different, zeros, edges or anything */
     const int kind = (int)(rnd() % 4); const uint64_t base = rnd();
     for (uint64_t i = 0; i < n; i++) { uint64_t v = kind == 0 ? base + rnd() % 3 : kind == 1 ? (rnd() % 5 ? 0 : rnd()) : kind == 2 && rnd() % 3 ? (rnd() & 1 ? ~0ull : 1ull << (8 * w - 1)) - rnd() % 2 : rnd(); memcpy(p + i * w, &v, w); }
+}
+static void t_runs(const VKernels *c, const VKernels *k) {
+    const unsigned w = 1u << (rnd() % 4), l = 1u << (rnd() % 3); const uint64_t m = rnd() % 60, most = rnd() % 3 ? 1 + rnd() % 20 : 1 + rnd() % 250; uint64_t sum = 0;
+    uint8_t *x = in_ - m * w, *len = in2 - m * l;
+    fill(x, m * w);
+    for (uint64_t j = 0; j < m; j++) { const uint32_t q = (uint32_t)(rnd() % most); memcpy(len + j * l, &q, l); sum += q; }
+    uint8_t *a = place(a_, sum * w, 0), *b = place(b_, sum * w, 0);      /* the end is the end of memory */
+    OK(c->total(len, m, l) == sum && k->total(len, m, l) == sum, "total of %u bytes", l);
+    c->runs(a, a + sum * w, x, len, m, w, l); k->runs(b, b + sum * w, x, len, m, w, l);
+    OK(!memcmp(a, b, sum * w) && before_ok(a) && before_ok(b), "runs w %u l %u m %llu", w, l, (unsigned long long)m);
+}
+static void t_unscale(const VKernels *c, const VKernels *k) {
+    static const double by[] = {1, 10, 100, 1000, 1e6, 1e9}; static const double odd[] = {0, -0.0, NAN, INFINITY, -INFINITY, 1e300, 2251799813685247.5, 2251799813685248, 4503599627370497, 9007199254740991, 9007199254740992, -9007199254740992, 0.5, 1.5, -0.4, 5e-324};
+    const unsigned w = rnd() % 2 ? 8 : 4; const uint64_t n = rnd() % 200; const double d = by[rnd() % 6]; const int wild = rnd() % 3 == 0;
+    const size_t sh = rnd() % 64; uint8_t *x = in_ - n * w - sh, *a = place(a_, n * 8, sh), *b = place(b_, n * 8, sh);
+    for (uint64_t i = 0; i < n; i++) {
+        double v = wild && rnd() % 4 == 0 ? odd[rnd() % 16] / (rnd() % 2 ? d : 1) : (double)((int64_t)(rnd() % 2000001) - 1000000) / (rnd() % 8 ? d : 7);
+        const float f = (float)v;
+        if (w == 8) memcpy(x + 8 * i, &v, 8); else memcpy(x + 4 * i, &f, 4);
+    }
+    const uint64_t p = c->unscale(a, x, n, d, w), q = k->unscale(b, x, n, d, w);
+    OK(p == q && !memcmp(a, b, n * 8) && before_ok(a) && before_ok(b), "unscale w %u n %llu: %llu, not %llu", w, (unsigned long long)n, (unsigned long long)q, (unsigned long long)p);
+}
+static void t_waves(const VKernels *c, const VKernels *k) {
+    static int16_t c0[512], across[1024]; static int32_t q[1024], z[2][1024];
+    const uint64_t n = rnd() % 5 ? 8u * (1 + rnd() % 16) : 4, m = 2 * (rnd() % 20); const size_t sh = rnd() % 16 * 4;
+    int16_t *pr = (int16_t *)(void *)(in_ - 2 * m * n - 2 * (rnd() % 9)); const int most = 1 << (1 + rnd() % 15);
+    for (uint64_t i = 0; i < m * n; i++) { const int16_t v = (int16_t)((int)(rnd() % (2 * (unsigned)most)) - most + 1); memcpy((uint8_t *)pr + 2 * i, &v, 2); }
+    for (uint64_t i = 0; i < m; i++) c0[i] = rnd() % 3 ? 0 : (int16_t)((int)(rnd() % 65535) - 32767);
+    int32_t *a = (int32_t *)(void *)place(a_, 4 * n, sh), *b = (int32_t *)(void *)place(b_, 4 * n, sh);
+    c->mix(a, pr, c0, m, n); k->mix(b, pr, c0, m, n);
+    OK(!memcmp(a, b, 4 * n) && before_ok((uint8_t *)a) && before_ok((uint8_t *)b), "mix m %d n %d", (int)m, (int)n);
+    const unsigned w = 4u << (rnd() % 4), top = (unsigned)(rnd() % (w + 1)); static int16_t pairs[1024]; const int size = 1 << (rnd() % 15);
+    memset(q, 0, sizeof q); for (unsigned i = 0; i < top * w; i++) if (rnd() % 3 == 0) q[i] = (int)(rnd() % (2u * (unsigned)size)) - size + 1;
+    for (unsigned i = 0; i < w * w; i++) { pairs[i] = (int16_t)((int)(rnd() % 4001) - 2000); across[i] = (int16_t)((int)(rnd() % 4001) - 2000); }
+    memset(z, 0, sizeof z); const int x = c->wave(z[0], q, pairs, across, w, top), y = k->wave(z[1], q, pairs, across, w, top);
+    OK(x == y && (!x || !memcmp(z[0], z[1], sizeof z[0])), "wave n %u top %u: %d %d", w, top, x, y);
+    const uint64_t s = rnd() % 200; int32_t *v = (int32_t *)(void *)(in_ - 4 * s);
+    for (uint64_t i = 0; i < s; i++) { const int32_t t = (int32_t)(rnd() % 4 ? rnd() % 1000 - 500 : rnd() % (1u << 29) - (1u << 28)); memcpy(v + i, &t, 4); }
+    for (int g = 0; g < 4; g++) { uint8_t *d = place(a_, s * (g / 2 + 1u), 0), *e = place(b_, s * (g / 2 + 1u), 0); c->samples(d, v, s, g / 2 + 1u, g & 1); k->samples(e, v, s, g / 2 + 1u, g & 1); OK(!memcmp(d, e, s * (g / 2 + 1u)), "samples %d", g); }
+    static int32_t f[2][600], h[4][200]; for (int g = 0; g < 4; g++) for (uint64_t i = 0; i < s; i++) h[g][i] = (int32_t)(rnd() % (1u << 30)) - (1 << 29);
+    c->overlap(f[0], h[0], h[1], h[2], h[3], s); k->overlap(f[1], h[0], h[1], h[2], h[3], s); int good = !memcmp(f[0], f[1], 4 * s);
+    for (uint64_t i = 0; i < s; i++) good &= f[0][i] == (int32_t)(((int64_t)h[0][i] + h[2][i] + 4096 * ((int64_t)h[1][i] + h[3][i]) + 32768) >> 16);
+    OK(good, "overlap"); for (int g = 0; g < 600; g++) f[0][g] = f[1][g] = (int32_t)(rnd() % (1u << 29)) - (1 << 28);
+    c->colors(f[0], s); k->colors(f[1], s); OK(!memcmp(f[0], f[1], sizeof f[0]), "colors");
+}
+static void t_fractions(const VKernels *c, const VKernels *k) {
+    static double d[70], y[2][70], o[2][40]; static uint8_t mask[70];
+    const uint64_t n = 1 + rnd() % 69, count = rnd() % 40; const int kind = (int)(rnd() % 4);
+    double *rows = (double *)(void *)(in_ - 8 * n * count); float *few = (float *)(void *)(in_ - 4 * n * count);
+    for (uint64_t i = 0; i < 70; i++) { d[i] = ((double)(rnd() % 2000001) - 1e6) * (kind == 1 ? 1e100 : 1e-5); mask[i] = rnd() % 8 != 0; y[0][i] = y[1][i] = d[69 - i]; }
+    for (uint64_t i = 0; i < n * count; i++) { const double v = ((double)(rnd() % 2000001) - 1e6) * (rnd() % 9 ? 1e-6 : 1e30); memcpy(rows + i, &v, 8); }
+    c->dots(o[0], d, rows, count, n); k->dots(o[1], d, rows, count, n); OK(!memcmp(o[0], o[1], 8 * count), "dots of %d rows of %d", (int)count, (int)n);
+    const double w = ((double)(rnd() % 2001) - 1000) / 7; c->axpy(y[0], d, w, n); k->axpy(y[1], d, w, n); OK(!memcmp(y[0], y[1], sizeof y[0]), "axpy %d", (int)n);
+    for (uint64_t i = 0; i < count; i++) { const int zero = rnd() % 10 == 0; for (uint64_t j = 0; j < n; j++) { const float v = zero ? 0 : kind == 2 ? (float)(rnd() % 3) - 1 : (float)((double)(rnd() % 2001) / 1000 - 1); memcpy(few + i * n + j, &v, 4); } }
+    if (kind == 2) for (uint64_t i = 0; i < 70; i++) d[i] = (double)(rnd() % 3) - 1;               /* many equal distances: the first counts */
+    for (int g = 0; g < 4; g++) {
+        double e[2], f[2] = {5, 5}; e[0] = e[1] = g ? 1e300 : 3; const uint8_t *m = g & 1 ? mask : NULL;
+        const uint64_t a = c->nearest(d, m, few, count, n, g >> 1, &e[0], &f[0]), b = k->nearest(d, m, few, count, n, g >> 1, &e[1], &f[1]);
+        OK(a == b && e[0] == e[1] && f[0] == f[1], "nearest of %d rows of %d: %d %d", (int)count, (int)n, (int)a, (int)b);
+    }
 }
 static void t_loops(const VKernels *c, const VKernels *k) {
     const unsigned w = 1u << (rnd() % 4), dw = 1u << (rnd() % 4); const uint64_t n = some(), z = rnd(), step = rnd() & 1 ? 1 : rnd() % 65536; const size_t sh = rnd() % 64;
@@ -252,7 +314,7 @@ static void t_pool(void) {
         uint64_t x[3] = {0}, y[3] = {0}, z[3] = {0}, own = 0; Deep w[3]; Later *l[3]; const int n = 1 + r % 3, t = 1 + r % 5;
         for (int k = 0; k < n; k++) { w[k] = (Deep){NULL, 1, &x[k], &y[k], &z[k]}; l[k] = later_begin(t, later_piece, &w[k]); }
         if (r % 4 == 1) sched_yield();
-        if (r % 4 == 2) usleep(200);
+        if (r % 4 == 2) { const struct timespec z200 = {0, 200000}; nanosleep(&z200, NULL); }
         if (r % 4 == 3) { uint64_t p = 0, q = 0; Deep d2 = {NULL, 1, &p, &q, &own}; w5_map(3, 50, deep_piece, &d2); OK(own == 350, "a job beside work for later"); }
         for (int k = 0; k < n; k++) OK(later_end(l[k]) == 1 && z[k] == 350 && y[k] <= (uint64_t)t, "work for later: %llu, on %llu of %d threads", (unsigned long long)z[k], (unsigned long long)y[k], t);
     }
@@ -300,7 +362,24 @@ static void bench(const VKernels *k) {
     T("utf8, ASCII", 8 * N, keep += (uint64_t)k->utf8(in, 8 * N));
     for (int i = 0; i < N; i++) { const int64_t v = (int64_t)(rnd() % 2000000); memcpy(in + 8 * i, &v, 8); }
     T("scale to f8", 8 * N, k->scale(o, in, N, 100, 8)); T("scale to f4", 4 * N, k->scale(o, in, N, 100, 4));
+    for (int i = 0; i < N; i++) { const double v = (double)(rnd() % 2000000) / 100; const float f = (float)v; memcpy(in + 8 * i, &v, 8); memcpy(o + 4 * i, &f, 4); }
+    { static uint8_t to[8 * N]; T("unscale f8", 8 * N, keep += k->unscale(to, in, N, 100, 8)); T("unscale f4", 4 * N, keep += k->unscale(to, o, N, 100, 4)); }
+    for (int i = 0; i < N; i++) o[i] = (uint8_t)(1 + rnd() % 23);
+    { static uint8_t to[8 * 24 * 2048]; const uint64_t sum = k->total(o, 2048, 1); for (unsigned w = 1; w <= 8; w *= 2) { snprintf(nm, sizeof nm, "runs of 12, %u", w); T(nm, sum * w, k->runs(to, to + sum * w, in, o, 2048, w, 1)); } T("total", N, keep += k->total(o, N, 1)); }
     { static uint64_t e[N + 1]; T("ends", 8 * N, keep += (uint64_t)k->ends(e, N, 0, 0)); }
+    {
+        static double d[64], y[4096], x[4096], rows_[64 * 64]; static float few[64 * 64]; static int32_t q[64], z[64]; static int16_t pairs[2 * 256 * 512], c[256], in8[64], across[64]; static int32_t out[512];
+        for (int i = 0; i < 4096; i++) { rows_[i] = few[i] = (float)(rnd() % 2000) / 1000 - 1; x[i] = (double)i / 4096; y[i] = 0; }
+        for (int i = 0; i < 64; i++) { d[i] = (double)(rnd() % 2000) / 1000 - 1; q[i] = i < 20 ? (int)(rnd() % 200) - 100 : 0; in8[i] = across[i] = (int16_t)((int)(rnd() % 8000) - 4000); }
+        for (int i = 0; i < 2 * 256 * 512; i++) pairs[i] = (int16_t)((int)(rnd() % 1400) - 700);
+        for (int i = 0; i < 256; i++) c[i] = i % 4 ? 0 : (int16_t)(rnd() % 4000);
+        static uint8_t mask[64]; memset(mask, 1, sizeof mask);
+        double e, f = 0;
+        T("dots, 64 rows of 64", 8 * 4096, k->dots(y, d, rows_, 64, 64)); T("nearest, 64 rows of 64", 4 * 4096, (e = 1e300, keep += k->nearest(d, mask, few, 64, 64, 1, &e, &f))); T("axpy", 8 * 4096, k->axpy(y, x, 1e-9, 4096));
+        T("wave 8 x 8", 100 * 4 * 64, for (int i = 0; i < 100; i++) keep += (uint64_t)k->wave(z, q, in8, across, 8, 4)); T("mix, sound of 256", 10 * 4 * 512, for (int i = 0; i < 10; i++) k->mix(out, pairs, c, 256, 512));
+        T("samples to 1", 4 * N, k->samples(o, (const int32_t *)(const void *)in, N, 1, 0)); T("samples to 2", 4 * N, k->samples(o, (const int32_t *)(const void *)in, N, 2, 1));
+        static int32_t s1[4096 * 3]; memcpy(s1, in, sizeof s1); for (int i = 0; i < 3 * 4096; i++) s1[i] %= 1000; T("colors", sizeof s1, k->colors(s1, 4096)); T("overlap", 2048, k->overlap(out, s1, s1 + 512, s1 + 1024, s1 + 1536, 512));
+    }
     uint64_t n = 0; while (n < 8 * N) n += letter(in + n, rnd() % 4 ? 97 : 0x4E00 + (uint32_t)(rnd() % 2000));
     T("utf8, mixed", n, keep += (uint64_t)k->utf8(in, n));
 }
@@ -318,7 +397,7 @@ int main(int argc, char **argv) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_loops(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_unscale(c, k); t_runs(c, k); t_waves(c, k); t_fractions(c, k); t_loops(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

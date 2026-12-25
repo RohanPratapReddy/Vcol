@@ -87,7 +87,7 @@ static inline Distinct distinct(const uint64_t *x, uint64_t n) {
     return d;
 }
 /* the bits of a column's rows as unsigned numbers */
-static inline uint64_t *rel_bits_of(W5A x) { uint64_t *o = (uint64_t *)w5_alloc(x.n * 8 + 8); for (uint64_t k = 0; k < x.n; k++) o[k] = w5a_u(x, k); return o; }
+static inline uint64_t *rel_bits_of(W5A x) { uint64_t *o = (uint64_t *)w5_alloc(x.n * 8 + 8); vk()->resize((uint8_t *)o, 8, x.p, x.n, (unsigned)x.w); return o; }
 
 /* row numbers from a few places, whole stretches; NULL: all rows */
 static inline uint64_t *blocks(uint64_t rows, uint64_t most, uint64_t *n) {
@@ -126,6 +126,15 @@ static inline Whole whole(W5A x) {
     for (int k = 0; k < 7; k++) {
         double p = pow(10.0, k);
         int good = 1;
+        if (x.n >= 512) {                                            /* a few first, then all: no number may be 2^50 or more */
+            for (uint64_t i = 0; i < x.n && good; i += step) { int64_t v; good = !vk()->unscale((uint8_t *)&v, x.p + i * x.w, 1, p, (unsigned)x.w); }
+            uint64_t lo, hi;
+            if (good && !vk()->unscale((uint8_t *)y, x.p, x.n, p, (unsigned)x.w)) {
+                vk()->minmax((const uint8_t *)y, x.n, 8, 1, &lo, &hi);
+                if ((int64_t)lo > -(1ll << 50) && (int64_t)hi < 1ll << 50) { o.ok = 1; o.k = k; o.v = w5a_new(x.n, 8, 'i'); memcpy(o.v.p, y, x.n * 8); free(y); return o; }
+            }
+            good = 1;                                                /* the loop says why: the next k, or none */
+        }
         for (int part = 0; part < 2 && good; part++) {
             uint64_t st = part ? 1 : step, m = 0;
             for (uint64_t i = 0; i < x.n; i += st, m++) {
@@ -358,7 +367,7 @@ static inline void numbers_job(uint64_t k, void *p) {
 static inline void plain_job(uint64_t k, void *p) { Rel *r = (Rel *)p; int32_t i = r->ids[k]; r->plain[i] = price(r, r->cols[i].data, &r->cols[i]); }
 static inline W5A numbers_as(Rel *r, int32_t i, int w) {
     W5A x = w5a_new(r->found[i].n, w, 'u');
-    for (uint64_t k = 0; k < x.n; k++) w5a_set(x, k, r->found[i].inv[k]);
+    vk()->resize(x.p, (unsigned)w, (const uint8_t *)r->found[i].inv, x.n, 4);
     return x;
 }
 static inline W5A values_bytes(Rel *r, int32_t i) {                         /* the distinct values in the column's type */

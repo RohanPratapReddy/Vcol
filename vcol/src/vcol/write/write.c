@@ -45,6 +45,10 @@ static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
     return 0;
 }
 
+/* the sum over the bodies of all partitions, by another thread while this one writes them */
+typedef struct { Sha *sum; const W5Part *parts; uint32_t n; } SumParts;
+static void sum_parts(void *ctx) { const SumParts *s = (const SumParts *)ctx; for (uint32_t i = 0; i < s->n; i++) sha_update(s->sum, s->parts[i].body.p, s->parts[i].body.n); }
+
 /* the program list of a partition as it lies in the file */
 static void prog_list(const W5Part *p, W5Buf *key) {
     for (uint32_t k = 0; k < p->nprogs; k++) num(key, p->proglen[k], 2);
@@ -207,6 +211,10 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     bad |= put_all(fd, hlen + FOOT, meta.p, meta.n);
     Sha data_sha; sha_init_big(&data_sha);
     W5Buf recs = {0}, area = {0};
+    uint64_t inside = 0;
+    for (uint32_t i = 0; i < np; i++) inside += e->parts[i].body.n;
+    SumParts summed = {&data_sha, e->parts, np};
+    Later *sum = inside >= 1u << 20 && e->opt.threads > 1 ? later_begin(1, sum_parts, &summed) : NULL;
     uint64_t *listat = (uint64_t *)w5_alloc((np + 1) * 8);
     W5Buf *keys = (W5Buf *)w5_zalloc((np + 1) * sizeof *keys);
     for (uint32_t i = 0; i < np && !bad; i++) {
@@ -222,12 +230,13 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         w5buf_put(&recs, b2, 2);
         num(&recs, p->nprogs, 2); num(&recs, listat[i], 4); num(&recs, 0, 4); num(&recs, p->rowmap, 4); num(&recs, p->table, 4); num(&recs, p->blobs, 8);
         w5buf_put(&recs, p->hash, 32);
-        sha_update(&data_sha, p->body.p, p->body.n);
         bad |= put_all(fd, at, p->body.p, p->body.n);
         at += p->body.n;
     }
     for (uint32_t i = 0; i < np; i++) w5buf_free(&keys[i]);
     free(keys); free(listat);
+    if (!sum) sum_parts(&summed);
+    else if (!later_end(sum)) bad = 1;
 
     int real = e->opt.level >= 0;
     if (real) w5_map(e->opt.threads, nm, whole_job, e);

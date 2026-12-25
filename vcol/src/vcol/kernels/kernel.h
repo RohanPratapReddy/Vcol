@@ -35,6 +35,11 @@ typedef struct {
     int (*ends)(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus);
     /* n signed numbers of 8 bytes / by as floating point numbers of w bytes (8 or 4: the quotient rounded once more) */
     void (*scale)(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w);
+    /* the reverse: out[i] = the whole number nearest to x[i] * by, 0 when that is not below 2^53 (numbers of w bytes, 4 or 8, to signed ones of 8) -> how many x[i] are not
+     * out[i] / by in every bit */
+    uint64_t (*unscale)(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w);
+    /* m values of w bytes (1, 2, 4, 8), value j as often as length j says (l bytes: 1, 2, 4), one after another. end: where the last one ends; nothing is written behind it */
+    void (*runs)(uint8_t *out, const uint8_t *end, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned w, unsigned l);
     /* loops.h; w: bytes of a number, 1, 2, 4, 8. No output lies on an input */
     void (*add)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned w, uint64_t c);                         /* x[i] + c, wrapping */
     void (*patch)(uint8_t *out, const uint8_t *x, const uint8_t *d, uint64_t n, unsigned w, unsigned dw, uint64_t step);      /* x[i] + step * d[i]; d is signed, of dw bytes */
@@ -43,6 +48,7 @@ typedef struct {
     void (*minmax)(const uint8_t *x, uint64_t n, unsigned w, int sign, uint64_t *lo, uint64_t *hi);          /* n > 0. With sign the numbers are signed, and so are lo and hi */
     uint64_t (*deltas)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned w, int zig);                     /* out[i] = x[i + 1] - x[i], n - 1 of them, zig: 0, -1, 1 ... as 0, 1, 2 -> the largest */
     uint64_t (*turns)(const uint8_t *x, uint64_t n, unsigned w);                                             /* how many numbers differ from the one before */
+    uint64_t (*total)(const uint8_t *x, uint64_t n, unsigned w);                                             /* the sum of unsigned numbers of 1, 2 or 4 bytes */
     uint64_t (*nonzero)(const uint8_t *x, uint64_t n, unsigned w);
     /* smallest and largest of n floating point numbers of w bytes (4, 8), without NaN: none are INFINITY and -INFINITY. Of 0 and -0 the first counts */
     void (*minmaxf)(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi);
@@ -52,6 +58,20 @@ typedef struct {
     void (*count)(uint32_t count[256], const uint8_t *x, uint64_t n);
     /* the reverse of bits: the lowest `bits` bits (1 to 63) of n numbers of w bytes, one behind the other. out: (n * bits + 7) / 8 bytes */
     void (*pack)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned bits, unsigned w);
+    /* wave.h. mix: out[i] = the sum over k < m (even, up to 512) of c[k] * wave k at i, i < n (4 or a multiple of 8). pairs holds for k = 0, 2, 4 ...: n times (wave k, wave k + 1).
+     * It is computed modulo 2^32; no wave value or c is -2^15 */
+    void (*mix)(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t m, uint64_t n);
+    int (*wave)(int32_t *z, const int32_t *q, const int16_t *pairs, const int16_t *across, unsigned n, unsigned top);
+    void (*overlap)(int32_t *out, const int32_t *al, const int32_t *ah, const int32_t *bl, const int32_t *bh, uint64_t n);
+    void (*samples)(uint8_t *out, const int32_t *x, uint64_t n, unsigned w, int sign);
+    void (*colors)(int32_t *s, uint64_t n);
+    /* sums of numbers with a fraction, always added in the order of k: the same bits from every version.
+     * axpy: y[k] += w * x[k]. dots: out[a] = the sum of x[k] * rows[a * n + k], k < n.
+     * nearest: which of count rows, times the number that suits it best, is nearest to d, over the places k with mask[k] (NULL: all). The first with a smaller sum of squares than *err:
+     * its place, with *err and *coef set; count: none. Rows of zeros are not asked; both 0: no numbers below 0 */
+    void (*axpy)(double *y, const double *x, double w, uint64_t n);
+    void (*dots)(double *out, const double *x, const double *rows, uint64_t count, uint64_t n);
+    uint64_t (*nearest)(const double *d, const uint8_t *mask, const float *rows, uint64_t count, uint64_t n, int both, double *err, double *coef);
     /* 1: these bytes are UTF-8 */
     int (*utf8)(const uint8_t *s, uint64_t n);
 } VKernels;

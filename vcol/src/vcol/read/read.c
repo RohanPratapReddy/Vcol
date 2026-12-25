@@ -496,14 +496,16 @@ static inline void join(const uint8_t *units, const uint32_t *shape, uint32_t nd
     uint64_t tiles = 1;
     for (uint32_t k = 0; k < nt; k++) tiles *= m[k];
     uint64_t ti[8] = {0}, ii[8], at = 0;
+    const uint32_t z = nt - 1;                                      /* along the last axis a tile is one piece */
+    const uint64_t piece = tile[z] * rest;
     for (uint64_t t = 0; t < tiles; t++) {
+        const uint64_t from = ti[z] * tile[z], run = (shape[z] - from < tile[z] ? shape[z] - from : tile[z]) * rest;
         for (uint32_t k = 0; k < nt; k++) ii[k] = 0;
-        for (uint64_t e = 0; e < tsize; e++) {
-            uint64_t off = 0; int inside = 1;
-            for (uint32_t k = 0; k < nt; k++) { uint64_t x = ti[k] * tile[k] + ii[k]; if (x >= shape[k]) inside = 0; off += x * stride[k]; }
-            if (inside) memcpy(out + off, units + at, rest);
-            at += rest;
-            for (int k = (int)nt - 1; k >= 0; k--) { if (++ii[k] < tile[k]) break; ii[k] = 0; }
+        for (uint64_t e = 0; e < tsize; e += tile[z], at += piece) {
+            uint64_t off = from * stride[z]; int inside = 1;
+            for (uint32_t k = 0; k < z; k++) { const uint64_t x = ti[k] * tile[k] + ii[k]; if (x >= shape[k]) inside = 0; off += x * stride[k]; }
+            if (inside) memcpy(out + off, units + at, run);
+            for (int k = (int)z - 1; k >= 0; k--) { if (++ii[k] < tile[k]) break; ii[k] = 0; }
         }
         for (int k = (int)nt - 1; k >= 0; k--) { if (++ti[k] < m[k]) break; ti[k] = 0; }
     }

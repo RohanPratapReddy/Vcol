@@ -1596,6 +1596,31 @@ static inline void geom_tile_base(const Geom *g, uint64_t tid, uint64_t *base) {
     }
 }
 
+/* the base of the tile after this one */
+static inline void geom_tile_next(const Geom *g, uint64_t *base) {
+    for (int d = g->rank - 1; d >= 0; --d) {
+        base[d] += g->tile[d];
+        if (base[d] < g->shape[d]) return;
+        base[d] = 0;
+    }
+}
+
+/* A tile is read and written in rows along the last axis, whose elements lie side by side in the tensor too. Row `row` of the tile at base: how many of its elements the tensor
+ * has (0: it lies outside); *lin is where the first of them lies */
+static inline uint32_t geom_tile_row(const Geom *g, const uint64_t *base, uint32_t row, uint64_t *lin) {
+    const int last = g->rank - 1;
+    uint64_t at = base[last], rest = row;                             /* the stride of the last axis is 1 */
+    for (int d = last - 1; d >= 0; --d) {
+        const uint64_t c = base[d] + rest % g->tile[d];
+        rest /= g->tile[d];
+        if (c >= g->shape[d]) return 0;
+        at += c * g->strides[d];
+    }
+    *lin = at;
+    const uint64_t left = g->shape[last] - base[last];
+    return (uint32_t)(left < g->tile[last] ? left : g->tile[last]);
+}
+
 /* Extract raw tile bytes + valid mask from contiguous row-major tensor */
 static void geom_extract_tile_raw(const Geom *g, const uint8_t *src, uint8_t dt,
                                   uint64_t tid, uint8_t *tile_raw, uint8_t *valid_mask) {
@@ -1604,36 +1629,25 @@ static void geom_extract_tile_raw(const Geom *g, const uint8_t *src, uint8_t dt,
     geom_tile_base(g, tid, base);
     uint32_t P = g->tile_elems;
     memset(tile_raw, 0, (size_t)P * es);
-    for (uint32_t j = 0; j < P; ++j) {
+    const uint32_t wide = g->tile[g->rank - 1];
+    for (uint32_t j = 0, row = 0; j < P; j += wide, ++row) {
         uint64_t lin = 0;
-        uint8_t ok = 1;
-        for (int d = 0; d < g->rank; ++d) {
-            uint64_t loc = ((uint64_t)j / g->tile_strides[d]) % (uint64_t)g->tile[d];
-            uint64_t c = base[d] + loc;
-            if (c >= g->shape[d]) { ok = 0; break; }
-            lin += c * g->strides[d];
-        }
-        valid_mask[j] = ok;
-        if (ok) memcpy(tile_raw + (size_t)j * es, src + lin * es, es);
+        const uint32_t n = geom_tile_row(g, base, row, &lin);
+        memset(valid_mask + j, 1, n);
+        memset(valid_mask + j + n, 0, wide - n);
+        if (n) memcpy(tile_raw + (size_t)j * es, src + lin * es, n * es);
     }
 }
 
-static void geom_scatter_tile_raw(const Geom *g, uint8_t *dst, uint8_t dt,
-                                  uint64_t tid, const uint8_t *tile_raw) {
+static inline void geom_scatter_tile_raw(const Geom *g, uint8_t *dst, uint8_t dt,
+                                         const uint64_t *base, const uint8_t *tile_raw) {
     size_t es = gsrvt_dtype_size(dt);
-    uint64_t base[GSRVT_MAX_RANK];
-    geom_tile_base(g, tid, base);
     uint32_t P = g->tile_elems;
-    for (uint32_t j = 0; j < P; ++j) {
+    const uint32_t wide = g->tile[g->rank - 1];
+    for (uint32_t j = 0, row = 0; j < P; j += wide, ++row) {
         uint64_t lin = 0;
-        uint8_t ok = 1;
-        for (int d = 0; d < g->rank; ++d) {
-            uint64_t loc = ((uint64_t)j / g->tile_strides[d]) % (uint64_t)g->tile[d];
-            uint64_t c = base[d] + loc;
-            if (c >= g->shape[d]) { ok = 0; break; }
-            lin += c * g->strides[d];
-        }
-        if (ok) memcpy(dst + lin * es, tile_raw + (size_t)j * es, es);
+        const uint32_t n = geom_tile_row(g, base, row, &lin);
+        if (n) memcpy(dst + lin * es, tile_raw + (size_t)j * es, n * es);
     }
 }
 
@@ -2503,9 +2517,9 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
     double *cents = (double *)calloc((size_t)k_max * dim, sizeof(double));
     double *sums  = (double *)calloc((size_t)k_max * dim, sizeof(double));
     double *wsum  = (double *)calloc(k_max, sizeof(double));
-    uint32_t *asgn = (uint32_t *)malloc(n_vecs * sizeof(uint32_t));
-    if (!cents || !sums || !wsum || !asgn) {
-        free(cents); free(sums); free(wsum); free(asgn); return 0;
+    double *dots  = (double *)malloc(k_max * sizeof(double));
+    if (!cents || !sums || !wsum || !dots) {
+        free(cents); free(sums); free(wsum); free(dots); return 0;
     }
 
     uint32_t K = 0;
@@ -2515,11 +2529,9 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
         double xrms = safe_rms_masked(x, NULL, dim);
         if (xrms <= 1e-12) continue;
         double best_cos = -2.0;
+        vk()->dots(dots, x, cents, K, dim);
         for (uint32_t c = 0; c < K; ++c) {
-            const double *cp = cents + (size_t)c * dim;
-            double dot = 0.0;
-            for (uint32_t j = 0; j < dim; ++j) dot += x[j] * cp[j];
-            double cosv = dot / (double)dim;
+            double cosv = dots[c] / (double)dim;
             if (sign_canon) cosv = fabs(cosv);
             if (cosv > best_cos) best_cos = cosv;
         }
@@ -2537,7 +2549,7 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
             K++;
         }
     }
-    if (K == 0) { free(cents); free(sums); free(wsum); free(asgn); return 0; }
+    if (K == 0) { free(cents); free(sums); free(wsum); free(dots); return 0; }
 
     /* Weighted k-means refinement (6 iterations) */
     for (int it = 0; it < 6; ++it) {
@@ -2548,10 +2560,9 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
             double best_abs = -1.0;
             uint32_t best_c = 0;
             double best_sgn = 1.0;
+            vk()->dots(dots, x, cents, K, dim);
             for (uint32_t c = 0; c < K; ++c) {
-                const double *cp = cents + (size_t)c * dim;
-                double dot = 0.0;
-                for (uint32_t j = 0; j < dim; ++j) dot += x[j] * cp[j];
+                const double dot = dots[c];
                 double val = sign_canon ? fabs(dot) : dot;
                 if (val > best_abs) {
                     best_abs = val;
@@ -2559,11 +2570,10 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
                     best_sgn = (sign_canon && dot < 0.0) ? -1.0 : 1.0;
                 }
             }
-            asgn[i] = best_c;
             double w = weights ? weights[i] : 1.0;
             wsum[best_c] += w;
             double *sp = sums + (size_t)best_c * dim;
-            for (uint32_t j = 0; j < dim; ++j) sp[j] += w * best_sgn * x[j];
+            vk()->axpy(sp, x, w * best_sgn, dim);
         }
         for (uint32_t c = 0; c < K; ++c) {
             if (wsum[c] <= 0.0) continue;
@@ -2584,7 +2594,7 @@ static uint32_t train_unit_kmeans(const double *vecs, const double *weights,
     for (uint32_t c = 0; c < K; ++c) {
         for (uint32_t j = 0; j < dim; ++j) out_cb[c * dim + j] = (float)cents[c * dim + j];
     }
-    free(cents); free(sums); free(wsum); free(asgn);
+    free(cents); free(sums); free(wsum); free(dots);
     return K;
 }
 
@@ -2664,30 +2674,9 @@ static uint32_t match_stage1_id(const Model *m, const double *d, const uint8_t *
 
     /* Helper lambda-style macro for unit-RMS basis vector comparison */
     uint32_t base_hot = 1u + m->motif_k;
-    for (uint32_t h = 0; h < m->hot_k; ++h) {
-        const float *bp = m->hot_slab + (size_t)h * P;
-        double dot = 0.0, bb = 0.0;
-        for (uint32_t j = 0; j < P; ++j) {
-            if (mask && !mask[j]) continue;
-            dot += d[j] * (double)bp[j];
-            bb  += (double)bp[j] * (double)bp[j];
-        }
-        if (bb <= 1e-18) continue;
-        double coef = dot / bb;
-        if (!m->sign_canon && coef < 0.0) coef = 0.0;
-        double err = 0.0;
-        for (uint32_t j = 0; j < P; ++j) {
-            if (mask && !mask[j]) continue;
-            double e = d[j] - coef * (double)bp[j];
-            err += e * e;
-        }
-        if (err < best_err) {
-            best_err = err;
-            best_id = base_hot + h;
-            best_sgn = (coef < 0.0) ? -1 : 1;
-            best_w = fabs(coef);
-        }
-    }
+    double coef = 0.0;
+    uint64_t near = vk()->nearest(d, mask, m->hot_slab, m->hot_k, P, m->sign_canon, &best_err, &coef);
+    if (near < m->hot_k) { best_id = base_hot + (uint32_t)near; best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef); }
 
     uint32_t base_cold = base_hot + m->hot_k;
     double tmp[4096];
@@ -2719,30 +2708,8 @@ static uint32_t match_stage1_id(const Model *m, const double *d, const uint8_t *
 
     uint32_t base_cb = base_cold + m->cold_k;
     if (m->t_star >= 1) {
-        for (uint32_t k = 0; k < m->k_stage[0]; ++k) {
-            const float *bp = m->cb_slabs[0] + (size_t)k * P;
-            double dot = 0.0, bb = 0.0;
-            for (uint32_t j = 0; j < P; ++j) {
-                if (mask && !mask[j]) continue;
-                dot += d[j] * (double)bp[j];
-                bb  += (double)bp[j] * (double)bp[j];
-            }
-            if (bb <= 1e-18) continue;
-            double coef = dot / bb;
-            if (!m->sign_canon && coef < 0.0) coef = 0.0;
-            double err = 0.0;
-            for (uint32_t j = 0; j < P; ++j) {
-                if (mask && !mask[j]) continue;
-                double e = d[j] - coef * (double)bp[j];
-                err += e * e;
-            }
-            if (err < best_err) {
-                best_err = err;
-                best_id = base_cb + k;
-                best_sgn = (coef < 0.0) ? -1 : 1;
-                best_w = fabs(coef);
-            }
-        }
+        near = vk()->nearest(d, mask, m->cb_slabs[0], m->k_stage[0], P, m->sign_canon, &best_err, &coef);
+        if (near < m->k_stage[0]) { best_id = base_cb + (uint32_t)near; best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef); }
     }
 
     if (out_sgn) *out_sgn = best_sgn;
@@ -3255,28 +3222,9 @@ static int train_model(const Geom *g, const uint8_t *raw_data, uint8_t dt,
                 } else {
                     double best_err = DBL_MAX; uint32_t best_k = 0;
                     int best_sgn = 1; double best_w = 0.0;
-                    for (uint32_t k = 0; k < kt; ++k) {
-                        const float *cp = cb + (size_t)k * P;
-                        double dot = 0.0, bb = 0.0;
-                        for (uint32_t j = 0; j < P; ++j) {
-                            if (!mp[j]) continue;
-                            dot += dp[j] * (double)cp[j];
-                            bb  += (double)cp[j] * (double)cp[j];
-                        }
-                        if (bb <= 1e-18) continue;
-                        double coef = dot / bb;
-                        if (!m->sign_canon && coef < 0.0) coef = 0.0;
-                        double err = 0.0;
-                        for (uint32_t j = 0; j < P; ++j) {
-                            if (!mp[j]) continue;
-                            double e = dp[j] - coef * (double)cp[j];
-                            err += e * e;
-                        }
-                        if (err < best_err) {
-                            best_err = err; best_k = k;
-                            best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef);
-                        }
-                    }
+                    double coef = 0.0;
+                    const uint64_t near = vk()->nearest(dp, mp, cb, kt, P, m->sign_canon, &best_err, &coef);
+                    if (near < kt) { best_k = (uint32_t)near; best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef); }
                     uint32_t qw = quant_u_bits(log(fmax(best_w, (double)m->tau_stop_eff)),
                                                m->log_min, m->log_max, m->q_w_bits);
                     double wh = safe_exp_floor(dequant_u_bits(qw, m->log_min, m->log_max, m->q_w_bits), dt);
@@ -3465,28 +3413,9 @@ static int encode_sb_hier_dict(const Geom *g, const SBInfo *sb, const uint8_t *s
             }
             double best_err = DBL_MAX; uint32_t best_k = 0;
             int best_sgn = 1; double best_w = 0.0;
-            for (uint32_t k = 0; k < m->k_stage[t]; ++k) {
-                const float *cp = m->cb_slabs[t] + (size_t)k * P;
-                double dot = 0.0, bb = 0.0;
-                for (uint32_t j = 0; j < P; ++j) {
-                    if (!mp[j]) continue;
-                    dot += rp[j] * (double)cp[j];
-                    bb  += (double)cp[j] * (double)cp[j];
-                }
-                if (bb <= 1e-18) continue;
-                double coef = dot / bb;
-                if (!m->sign_canon && coef < 0.0) coef = 0.0;
-                double err = 0.0;
-                for (uint32_t j = 0; j < P; ++j) {
-                    if (!mp[j]) continue;
-                    double e = rp[j] - coef * (double)cp[j];
-                    err += e * e;
-                }
-                if (err < best_err) {
-                    best_err = err; best_k = k;
-                    best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef);
-                }
-            }
+            double coef = 0.0;
+            const uint64_t near = vk()->nearest(rp, mp, m->cb_slabs[t], m->k_stage[t], P, m->sign_canon, &best_err, &coef);
+            if (near < m->k_stage[t]) { best_k = (uint32_t)near; best_sgn = (coef < 0.0) ? -1 : 1; best_w = fabs(coef); }
             uint32_t qw = quant_u_bits(log(fmax(best_w, (double)m->tau_stop_eff)),
                                        m->log_min, m->log_max, m->q_w_bits);
             double wh = safe_exp_floor(dequant_u_bits(qw, m->log_min, m->log_max, m->q_w_bits), dt);
@@ -3750,12 +3679,12 @@ static int encode_super_block(const Geom *g, const SBInfo *sb, const uint8_t *sr
 
     /* Candidate E: PALETTE (<=256 unique values, NO Paeth on unsorted IDs!) */
     if ((force == GSRVT_MODE_AUTO || force == GSRVT_MODE_PALETTE) && n_valid > 0) {
-        uint64_t pal[256]; size_t npal = 0; int ok = 1;
+        uint64_t pal[256]; size_t npal = 0; int ok = 1; uint16_t seen[512] = {0};
         for (size_t j = 0; j < n_valid; ++j) {
             uint64_t rb = read_raw_bits_at(valid_raw, j, dt);
-            int f = 0;
-            for (size_t k = 0; k < npal; ++k) if (pal[k] == rb) { f = 1; break; }
-            if (!f) { if (npal >= 256) { ok = 0; break; } pal[npal++] = rb; }
+            uint32_t at = (uint32_t)(rb * 0x9E3779B97F4A7C15ull >> 55);      /* seen: 512 places, of which at most 256 are taken: place in pal + 1 */
+            while (seen[at] && pal[seen[at] - 1] != rb) at = (at + 1) & 511;
+            if (!seen[at]) { if (npal >= 256) { ok = 0; break; } pal[npal++] = rb; seen[at] = (uint16_t)npal; }
         }
         if (ok) {
             qsort(pal, npal, sizeof(uint64_t), cmp_u64);
@@ -3770,11 +3699,17 @@ static int encode_super_block(const Geom *g, const SBInfo *sb, const uint8_t *sr
             buf_u8(&b, (uint8_t)bits);
             if (bits > 0) {
                 uint8_t cur_b = 0; unsigned fl = 0;
+                memset(seen, 0, sizeof seen);                             /* again, for the sorted places */
+                for (size_t k = 0; k < npal; ++k) {
+                    uint32_t at = (uint32_t)(pal[k] * 0x9E3779B97F4A7C15ull >> 55);
+                    while (seen[at]) at = (at + 1) & 511;
+                    seen[at] = (uint16_t)(k + 1);
+                }
                 for (size_t j = 0; j < n_valid; ++j) {
                     uint64_t rb = read_raw_bits_at(valid_raw, j, dt);
-                    size_t lo = 0, hi = npal;
-                    while (lo < hi) { size_t mid = (lo + hi) >> 1; if (pal[mid] < rb) lo = mid + 1; else hi = mid; }
-                    cur_b |= (uint8_t)(lo << fl);
+                    uint32_t at = (uint32_t)(rb * 0x9E3779B97F4A7C15ull >> 55);
+                    while (pal[seen[at] - 1] != rb) at = (at + 1) & 511;
+                    cur_b |= (uint8_t)((seen[at] - 1u) << fl);
                     fl += bits;
                     if (fl == 8) { buf_u8(&b, cur_b); cur_b = 0; fl = 0; }
                 }
@@ -3848,16 +3783,14 @@ static int decode_sb_to_tiles(const Geom *g, const SBInfo *sb, const uint8_t *co
     size_t es = gsrvt_dtype_size(dt);
     size_t n_valid = 0;
     uint64_t base[GSRVT_MAX_RANK];
-    for (uint32_t ti = 0; ti < NT; ++ti) {
-        geom_tile_base(g, sb->tile_start + ti, base);
-        for (uint32_t j = 0; j < P; ++j) {
-            uint8_t ok = 1;
-            for (int d = 0; d < g->rank; ++d) {
-                uint64_t loc = ((uint64_t)j / g->tile_strides[d]) % (uint64_t)g->tile[d];
-                if (base[d] + loc >= g->shape[d]) { ok = 0; break; }
-            }
-            out_valid_masks[ti * P + j] = ok;
-            if (ok) n_valid++;
+    geom_tile_base(g, sb->tile_start, base);
+    for (uint32_t ti = 0; ti < NT; ++ti, geom_tile_next(g, base)) {
+        const uint32_t wide = g->tile[g->rank - 1];
+        for (uint32_t j = 0, row = 0; j < P; j += wide, ++row) {
+            uint64_t lin; const uint32_t n = geom_tile_row(g, base, row, &lin);
+            uint8_t *v = out_valid_masks + (size_t)ti * P + j;
+            memset(v, 1, n); memset(v + n, 0, wide - n);
+            n_valid += n;
         }
     }
     if (out_n_valid) *out_n_valid = n_valid;
@@ -4849,8 +4782,10 @@ static inline int decode_frame_raw(GSRVTReader *r, uint32_t frame_idx, uint8_t *
                                 is_grid, tiles_raw, &nv, masks);
         free(tmp);
         if (rc != GSRVT_OK) break;
-        for (uint32_t ti = 0; ti < sb.n_tiles; ++ti) {
-            geom_scatter_tile_raw(&r->geom, out_frame, r->hdr.dtype, sb.tile_start + ti,
+        uint64_t base[GSRVT_MAX_RANK];
+        geom_tile_base(&r->geom, sb.tile_start, base);
+        for (uint32_t ti = 0; ti < sb.n_tiles; ++ti, geom_tile_next(&r->geom, base)) {
+            geom_scatter_tile_raw(&r->geom, out_frame, r->hdr.dtype, base,
                                   tiles_raw + (size_t)ti * P * es);
         }
     }

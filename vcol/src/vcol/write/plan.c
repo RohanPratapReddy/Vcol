@@ -420,7 +420,7 @@ static inline int s_outliers(W5Env *e, W5A x, int full, W5Step *o) {
 
 static inline int s_scale(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e;
-    if (x.w < 4) return 0;
+    if (x.w < 4 || x.k != 'f') return 0;
     uint64_t n = x.n, step = n / 256 > 1 ? n / 256 : 1, nf = 0;
     double *f = (double *)w5_alloc(((n + step - 1) / step + 1) * sizeof *f);
     for (uint64_t i = 0; i < n; i += step) { double v = w5a_f(x, i); if (isfinite(v)) f[nf++] = v; }
@@ -438,16 +438,8 @@ static inline int s_scale(W5Env *e, W5A x, int full, W5Step *o) {
     }
     free(f);
     if (!found) return 0;
-    double p = pow(10.0, k);
     W5A ints = w5a_new(n, 8, 'i');
-    for (uint64_t i = 0; i < n; i++) {
-        double v = w5a_f(x, i);
-        double r = rint((isfinite(v) ? v : 0.0) * p);
-        if (fabs(r) >= 9007199254740992.0) r = 0;
-        w5a_set(ints, i, (uint64_t)(int64_t)r);
-    }
-    uint64_t m = 0;
-    for (uint64_t i = 0; i < n; i++) m += as_bits(scaled1((double)(int64_t)w5a_u(ints, i), k), x.w) != w5a_u(x, i);
+    const uint64_t m = vk()->unscale(ints.p, x.p, n, pow(10.0, k), (unsigned)x.w);
     o->v[0] = k; o->v[1] = x.w;
     if (!m) {
         sub_add(o, ints, full);

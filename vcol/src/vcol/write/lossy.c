@@ -86,10 +86,8 @@ static inline int cholesky_solve(double *a, double *b, int n, uint64_t m) {
             a[i * n + j] = t / a[j * n + j];
         }
     }
-    for (uint64_t c = 0; c < m; c++) {
-        for (int i = 0; i < n; i++) { double t = b[i * m + c]; for (int k = 0; k < i; k++) t -= a[i * n + k] * b[k * m + c]; b[i * m + c] = t / a[i * n + i]; }
-        for (int i = n - 1; i >= 0; i--) { double t = b[i * m + c]; for (int k = i + 1; k < n; k++) t -= a[k * n + i] * b[k * m + c]; b[i * m + c] = t / a[i * n + i]; }
-    }
+    for (int i = 0; i < n; i++) { double *y = b + i * m; for (int k = 0; k < i; k++) vk()->axpy(y, b + k * m, -a[i * n + k], m); for (uint64_t c = 0; c < m; c++) y[c] /= a[i * n + i]; }
+    for (int i = n - 1; i >= 0; i--) { double *y = b + i * m; for (int k = i + 1; k < n; k++) vk()->axpy(y, b + k * m, -a[k * n + i], m); for (uint64_t c = 0; c < m; c++) y[c] /= a[i * n + i]; }
     return 1;
 }
 /* eigenvectors of a symmetric n x n matrix by Jacobi rotations, largest eigenvalue first: vec column j (vec[i*n+j]) for val[j] */
@@ -129,11 +127,11 @@ static inline int right_vectors(const double *x, uint64_t m, uint64_t n, int r, 
     for (uint64_t k = 0; k < (uint64_t)r * n; k++) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; out[k] = (double)(seed >> 11) / 9007199254740992.0 - .5; }
     double *t = (double *)w5_alloc(m * r * sizeof *t + 8);
     for (int it = 0; it < 12; it++) {
-        for (uint64_t i = 0; i < m; i++) for (int j = 0; j < r; j++) { double s = 0; for (uint64_t k = 0; k < n; k++) s += x[i * n + k] * out[j * n + k]; t[i * r + j] = s; }
+        for (uint64_t i = 0; i < m; i++) vk()->dots(t + i * r, x + i * n, out, (uint64_t)r, n);
         memset(out, 0, (uint64_t)r * n * sizeof *out);
-        for (uint64_t i = 0; i < m; i++) for (int j = 0; j < r; j++) { double v = t[i * r + j]; if (v) for (uint64_t k = 0; k < n; k++) out[j * n + k] += v * x[i * n + k]; }
+        for (uint64_t i = 0; i < m; i++) for (int j = 0; j < r; j++) { double v = t[i * r + j]; if (v) vk()->axpy(out + j * n, x + i * n, v, n); }
         for (int j = 0; j < r; j++) {
-            for (int q = 0; q < j; q++) { double d = 0; for (uint64_t k = 0; k < n; k++) d += out[j * n + k] * out[q * n + k]; for (uint64_t k = 0; k < n; k++) out[j * n + k] -= d * out[q * n + k]; }
+            for (int q = 0; q < j; q++) { double d = 0; for (uint64_t k = 0; k < n; k++) d += out[j * n + k] * out[q * n + k]; vk()->axpy(out + j * n, out + q * n, -d, n); }
             double s = 0; for (uint64_t k = 0; k < n; k++) s += out[j * n + k] * out[j * n + k];
             s = sqrt(s);
             if (s > 0) for (uint64_t k = 0; k < n; k++) out[j * n + k] /= s;
@@ -173,7 +171,7 @@ static inline void pursue_row(uint64_t r, void *pp) {
     int n = p->count, beam = n < 3 ? n : 3, terms = p->terms < n ? p->terms : n;
     double *dots = (double *)w5_zalloc(n * sizeof *dots), *left = (double *)w5_alloc(n * sizeof *left);
     const double *x = p->x + r * p->size;
-    for (int a = 0; a < n; a++) { double s = 0; for (uint64_t k = 0; k < p->size; k++) s += x[k] * p->atoms[a * p->size + k]; dots[a] = s; }
+    vk()->dots(dots, x, p->atoms, (uint64_t)n, p->size);
     loss_Cand now[3], next[9];
     int top[3];
     top_by_abs(dots, n, beam, top);
@@ -182,7 +180,8 @@ static inline void pursue_row(uint64_t r, void *pp) {
     for (int k = 1; k < terms; k++) {
         int nx = 0;
         for (int b = 0; b < nn; b++) {
-            for (int a = 0; a < n; a++) { double s = dots[a]; for (int i = 0; i < k; i++) s -= now[b].w[i] * p->g[now[b].ids[i] * n + a]; left[a] = s; }
+            memcpy(left, dots, (size_t)n * sizeof *left);
+            for (int i = 0; i < k; i++) vk()->axpy(left, p->g + now[b].ids[i] * n, -now[b].w[i], (uint64_t)n);
             for (int i = 0; i < k; i++) left[now[b].ids[i]] = 0;
             int more[3];
             top_by_abs(left, n, beam, more);
@@ -205,7 +204,7 @@ static inline void pursue_row(uint64_t r, void *pp) {
 }
 static inline void pursue(int threads, const double *x, uint64_t m, uint64_t size, const double *atoms, int count, int terms, uint8_t *ids, double *w) {
     double *g = (double *)w5_alloc((uint64_t)count * count * sizeof *g);
-    for (int a = 0; a < count; a++) for (int b = 0; b <= a; b++) { double s = 0; for (uint64_t k = 0; k < size; k++) s += atoms[a * size + k] * atoms[b * size + k]; g[a * count + b] = g[b * count + a] = s; }
+    for (int a = 0; a < count; a++) { vk()->dots(g + a * count, atoms + a * size, atoms, (uint64_t)a + 1, size); for (int b = 0; b < a; b++) g[b * count + a] = g[a * count + b]; }
     Pursue p = {x, atoms, g, m, size, count, terms, ids, w};
     w5_map(threads, m, pursue_row, &p);
     free(g);

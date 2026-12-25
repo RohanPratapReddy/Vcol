@@ -9,30 +9,60 @@
 #define X86 1
 #endif
 
-/* ------------------------------------------------------------------ CRC-32 of zlib, 64 bytes at a time with carry-less products where the processor has them */
+/* ------------------------------------------------------------------ CRC-32 of zlib, 64 or 128 bytes at a time with carry-less products where the processor has them */
 
 #ifdef X86
-__attribute__((target("pclmul,sse4.1"))) static uint32_t crc_fold(uint32_t c, const uint8_t *p, size_t n) {      /* n >= 64, a multiple of 16; c: the inverted state */
-    const __m128i k12 = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4), k34 = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0), k5 = _mm_set_epi64x(0, 0x0163cd6124), pm = _mm_set_epi64x(0x01f7011641, 0x01db710641);
-#define AT(k) _mm_loadu_si128((const __m128i *)(const void *)(p + 16 * (k)))
 #define FOLD(x, k, y) _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11)), y)
+#define AT(k) _mm_loadu_si128((const __m128i *)(const void *)(p + 16 * (k)))
+#define K34 _mm_set_epi64x(0x00ccaa009e, 0x01751997d0)
+/* a: all before p. n: a multiple of 16 */
+__attribute__((target("pclmul,sse4.1"))) static V9_ALWAYS_INLINE uint32_t crc_end(__m128i a, const uint8_t *p, size_t n) {
+    const __m128i k34 = K34, k5 = _mm_set_epi64x(0, 0x0163cd6124), pm = _mm_set_epi64x(0x01f7011641, 0x01db710641), low = _mm_setr_epi32(-1, 0, -1, 0);
+    for (; n >= 16; p += 16, n -= 16) a = FOLD(a, k34, AT(0));
+    a = _mm_xor_si128(_mm_srli_si128(a, 8), _mm_clmulepi64_si128(a, k34, 0x10));                                  /* 128 -> 64 -> 32 bits */
+    a = _mm_xor_si128(_mm_srli_si128(a, 4), _mm_clmulepi64_si128(_mm_and_si128(a, low), k5, 0x00));
+    __m128i b = _mm_clmulepi64_si128(_mm_and_si128(a, low), pm, 0x10);
+    b = _mm_clmulepi64_si128(_mm_and_si128(b, low), pm, 0x00);
+    return (uint32_t)_mm_extract_epi32(_mm_xor_si128(a, b), 1);
+}
+__attribute__((target("pclmul,sse4.1"))) static uint32_t crc_fold(uint32_t c, const uint8_t *p, size_t n) {      /* n >= 64, a multiple of 16; c: the inverted state */
+    const __m128i k12 = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4), k34 = K34;
     __m128i a = _mm_xor_si128(AT(0), _mm_cvtsi32_si128((int)c)), b = AT(1), d = AT(2), e = AT(3);
     for (p += 64, n -= 64; n >= 64; p += 64, n -= 64) { a = FOLD(a, k12, AT(0)); b = FOLD(b, k12, AT(1)); d = FOLD(d, k12, AT(2)); e = FOLD(e, k12, AT(3)); }
     a = FOLD(a, k34, b); a = FOLD(a, k34, d); a = FOLD(a, k34, e);
-    for (; n >= 16; p += 16, n -= 16) a = FOLD(a, k34, AT(0));
-    const __m128i low = _mm_setr_epi32(-1, 0, -1, 0);
-    a = _mm_xor_si128(_mm_srli_si128(a, 8), _mm_clmulepi64_si128(a, k34, 0x10));                                  /* 128 -> 64 -> 32 bits */
-    a = _mm_xor_si128(_mm_srli_si128(a, 4), _mm_clmulepi64_si128(_mm_and_si128(a, low), k5, 0x00));
-    b = _mm_clmulepi64_si128(_mm_and_si128(a, low), pm, 0x10);
-    b = _mm_clmulepi64_si128(_mm_and_si128(b, low), pm, 0x00);
-    return (uint32_t)_mm_extract_epi32(_mm_xor_si128(a, b), 1);
+    return crc_end(a, p, n);
+}
+/* the same 128 bytes at a time: x^1056 and x^992 instead of x^544 and x^480 */
+__attribute__((target("vpclmulqdq,pclmul,avx2"))) static uint32_t crc_wide(uint32_t c, const uint8_t *p, size_t n) {      /* n >= 128, a multiple of 16 */
+#define FOLD4(x, k, y) _mm256_xor_si256(_mm256_xor_si256(_mm256_clmulepi64_epi128(x, k, 0x00), _mm256_clmulepi64_epi128(x, k, 0x11)), y)
+#define AT4(k) _mm256_loadu_si256((const __m256i *)(const void *)(p + 32 * (k)))
+    const __m256i k = _mm256_set_epi64x(0x014a7fe880, 0x01e88ef372, 0x014a7fe880, 0x01e88ef372);
+    const __m128i k34 = K34;
+    __m256i v[4] = {_mm256_xor_si256(AT4(0), _mm256_inserti128_si256(_mm256_setzero_si256(), _mm_cvtsi32_si128((int)c), 0)), AT4(1), AT4(2), AT4(3)};
+    for (p += 128, n -= 128; n >= 128; p += 128, n -= 128) { v[0] = FOLD4(v[0], k, AT4(0)); v[1] = FOLD4(v[1], k, AT4(1)); v[2] = FOLD4(v[2], k, AT4(2)); v[3] = FOLD4(v[3], k, AT4(3)); }
+    __m128i a = FOLD(_mm256_castsi256_si128(v[0]), k34, _mm256_extracti128_si256(v[0], 1));
+    for (int q = 1; q < 4; q++) { a = FOLD(a, k34, _mm256_castsi256_si128(v[q])); a = FOLD(a, k34, _mm256_extracti128_si256(v[q], 1)); }
+    return crc_end(a, p, n);
+#undef AT4
+#undef FOLD4
+}
+#undef K34
 #undef AT
 #undef FOLD
+#endif
+#ifdef CPU_ASKS_CRC                                                  /* ARM has an instruction for this very sum, 8 bytes at a time. c: the inverted state */
+__attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const uint8_t *p, uint64_t n) {
+    for (; n >= 8; p += 8, n -= 8) { uint64_t v; memcpy(&v, p, 8); __asm__("crc32x %w0, %w0, %x1" : "+r"(c) : "r"(v)); }
+    for (; n; p++, n--) __asm__("crc32b %w0, %w0, %w1" : "+r"(c) : "r"((uint32_t)*p));
+    return c;
 }
 #endif
 uint32_t v5_crc(uint32_t c, const uint8_t *p, uint64_t n) {
+#ifdef CPU_ASKS_CRC
+    if (cpu_can(CPU_CRC)) return ~crc_arm(~c, p, n);
+#endif
 #ifdef X86
-    if (n >= 64 && cpu_can(CPU_CLMUL)) { uint64_t k = n & ~15ull; c = ~crc_fold(~c, p, (size_t)k); p += k; n -= k; }
+    if (n >= 64 && cpu_can(CPU_CLMUL)) { const uint64_t k = n & ~15ull; c = ~(n >= 256 && cpu_can(CPU_CLMUL4) ? crc_wide : crc_fold)(~c, p, (size_t)k); p += k; n -= k; }
 #endif
     while (n) { uInt k = n > (1u << 30) ? 1u << 30 : (uInt)n; c = (uint32_t)crc32(c, p, k); p += k; n -= k; }
     return c;

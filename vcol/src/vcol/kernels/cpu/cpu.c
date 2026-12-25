@@ -99,6 +99,32 @@ static void scale_c(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsig
         if (w == 8) memcpy(out + 8 * i, &v, 8); else { const float s = (float)v; memcpy(out + 4 * i, &s, 4); }
     }
 }
+static uint64_t unscale_c(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w) {
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v; float s;
+        if (w == 8) memcpy(&v, x + 8 * i, 8); else { memcpy(&s, x + 4 * i, 4); v = s; }
+        const double r = rint(v * by);
+        const int64_t q = fabs(r) < 9007199254740992.0 ? (int64_t)r : 0;       /* no for NaN */
+        const double back = (double)q / by;
+        memcpy(out + 8 * i, &q, 8);
+        if (w == 8) bad += !!memcmp(&back, x + 8 * i, 8); else { s = (float)back; bad += !!memcmp(&s, x + 4 * i, 4); }
+    }
+    return bad;
+}
+/* a length of l bytes: 1, 2, 4 */
+static inline uint64_t len_at(const uint8_t *len, uint64_t j, unsigned l) {
+    if (l == 1) return len[j];
+    uint16_t a; uint32_t b;
+    if (l == 2) { memcpy(&a, len + 2 * j, 2); return a; }
+    memcpy(&b, len + 4 * j, 4); return b;
+}
+static void runs_c(uint8_t *out, const uint8_t *end, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned w, unsigned l) {
+    (void)end;
+#define VK_RUNS(T) for (uint64_t j = 0; j < m; j++) { T v; memcpy(&v, x + j * sizeof v, sizeof v); for (uint64_t q = len_at(len, j, l); q; q--, out += sizeof v) memcpy(out, &v, sizeof v); }
+    if (w == 1) VK_RUNS(uint8_t) else if (w == 2) VK_RUNS(uint16_t) else if (w == 4) VK_RUNS(uint32_t) else VK_RUNS(uint64_t)
+#undef VK_RUNS
+}
 static void minmaxf_c(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi) {
     double a = INFINITY, b = -INFINITY; int any = 0;
     for (uint64_t i = 0; i < n; i++) {
@@ -138,14 +164,38 @@ static void pack_c(uint8_t *out, const uint8_t *x, uint64_t n, unsigned bits, un
 #pragma GCC push_options
 #pragma GCC optimize("O3")
 #endif
+static void dots_c(double *out, const double *x, const double *rows, uint64_t count, uint64_t n) {
+    for (uint64_t a = 0; a < count; a++) { double s = 0; for (uint64_t k = 0; k < n; k++) s += x[k] * rows[a * n + k]; out[a] = s; }
+}
+static uint64_t nearest_c(const double *d, const uint8_t *mask, const float *rows, uint64_t count, uint64_t n, int both, double *err, double *coef) {
+    uint64_t best = count;
+    for (uint64_t a = 0; a < count; a++) {
+        const float *r = rows + a * n; double dot = 0, own = 0, sum = 0;
+        for (uint64_t k = 0; k < n; k++) if (!mask || mask[k]) { dot += d[k] * (double)r[k]; own += (double)r[k] * (double)r[k]; }
+        if (own <= 1e-18) continue;
+        double c = dot / own;
+        if (!both && c < 0) c = 0;
+        for (uint64_t k = 0; k < n; k++) if (!mask || mask[k]) { const double e = d[k] - c * (double)r[k]; sum += e * e; }
+        if (sum < *err) { *err = sum; *coef = c; best = a; }
+    }
+    return best;
+}
+static void mix_c(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t m, uint64_t n) {
+    memset(out, 0, n * sizeof *out);
+    for (uint64_t k = 0; k < m; k += 2, pairs += 2 * n) {
+        const int32_t a = c[k], b = c[k + 1];
+        if (a | b) for (uint64_t i = 0; i < n; i++) out[i] = (int32_t)((uint32_t)out[i] + (uint32_t)(pairs[2 * i] * a) + (uint32_t)(pairs[2 * i + 1] * b));
+    }
+}
 #define V(name) name##_c
 #include "loops.h"
+#include "wave.h"
 #undef V
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
-                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
-    loops_c(k);
+                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .runs = runs_c, .unscale = unscale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
+    loops_c(k); k->dots = dots_c; k->nearest = nearest_c; waves_c(k);
 }

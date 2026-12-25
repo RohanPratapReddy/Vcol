@@ -1032,7 +1032,7 @@ typedef struct { uint32_t form, order, idw, terms, count, size; uint32_t dim[4];
 int v5o_atoms_open(const uint8_t *m, uint64_t len, uint64_t max, V5Atoms *a);
 int v5o_atoms(const V5Atoms *a, const uint8_t *ids, const uint8_t *weights, uint64_t rows, uint8_t *out);
 
-typedef struct { uint32_t mode, n, elem, ch, h, w, color; const uint8_t *steps; int32_t *basis; uint16_t *scan; uint64_t coefs, bytes; } V5Wave;  /* coefs, bytes: per row */
+typedef struct { uint32_t mode, n, elem, ch, h, w, color; const uint8_t *steps; int32_t *basis; uint16_t *scan; uint64_t coefs, bytes; int16_t *pairs, *across; uint32_t limit; } V5Wave;  /* coefs, bytes: per row. pairs, across, limit: jpeg.c, wave_quick */
 int v5o_wave_open(const uint8_t *m, uint64_t len, uint64_t max, V5Wave *t);
 int v5o_wave(const V5Wave *t, const uint8_t *coefs, uint64_t rows, uint8_t *out);
 void v5o_wave_close(V5Wave *t);

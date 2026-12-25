@@ -463,15 +463,6 @@ static inline void step_give(V5File *f, uint8_t *p, uint64_t cap) {      /* a la
 }
 typedef struct { const uint8_t *p; uint8_t *own; uint64_t n, cap; uint8_t rep, one, lent; } Reg;      /* rep: these bytes repeat for the whole chunk. lent: own is the output */
 
-/* loops over numbers of one width */
-#define NUM_LOOPS(T, S, W) \
-static void runs##S(uint8_t *o, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned l) { \
-    for (uint64_t j = 0; j < m; j++) { T v = at##S(x, j); uint64_t q = l == 1 ? len[j] : l == 2 ? v5f_r16(len + 2 * j) : v5f_r32(len + 4 * j); for (uint64_t k = 0; k < q; k++) memcpy(o + k * W, &v, W); o += q * W; } \
-}
-NUM_LOOPS(uint8_t, 8, 1)
-NUM_LOOPS(uint16_t, 16, 2)
-NUM_LOOPS(uint32_t, 32, 4)
-NUM_LOOPS(uint64_t, 64, 8)
 #define BY_WIDTH(w, name, ...) do { if ((w) == 1) name##8(__VA_ARGS__); else if ((w) == 2) name##16(__VA_ARGS__); else if ((w) == 4) name##32(__VA_ARGS__); else name##64(__VA_ARGS__); } while (0)
 
 /* o[j] = t[a[j]]; 0 when a number is not below cnt */
@@ -606,9 +597,9 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             uint32_t w = x.arg & 255, l = x.arg >> 8; uint64_t m = count_of(a->n, w), k = count_of(b->n, l), total = 0;
             PLAIN(a); PLAIN(b);
             if (m == UINT64_MAX || m != k) FAIL("bad runs");
-            for (uint64_t j = 0; j < m; j++) if ((total += rn(b->p + j * l, l)) > MAX_REG) FAIL("a chunk is larger than the size limit");
+            if ((total = vk()->total(b->p, m, l)) > MAX_REG) FAIL("a chunk is larger than the size limit");
             ROOM(total * w);
-            BY_WIDTH(w, runs, o->own, a->p, b->p, m, l);
+            vk()->runs(o->own, o->own + total * w, a->p, b->p, m, w, l);
             break;
         }
         case V5_BITS: {                                          /* byte 0: unused bits at the end */
@@ -669,10 +660,12 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             uint32_t w = x.arg & 255, l = x.arg >> 8; uint64_t m = count_of(a->n, w), k = count_of(b->n, l), total = m, at = 0;
             PLAIN(a); PLAIN(b);
             if (m == UINT64_MAX || k != m + 1) FAIL("bad sparse values");
-            for (uint64_t j = 0; j < k; j++) if ((total += rn(b->p + j * l, l)) > MAX_REG) FAIL("a chunk is larger than the size limit");
+            if ((total += vk()->total(b->p, k, l)) > MAX_REG) FAIL("a chunk is larger than the size limit");
             ROOM(total * w);
             memset(o->own, 0, size);
-            for (uint64_t j = 0; j < m; j++) { at += rn(b->p + j * l, l) * w; memcpy(o->own + at, a->p + j * w, w); at += w; }
+#define SPARSE(T) for (uint64_t j = 0; j < m; j++, at += w) { T v; at += len_at(b->p, j, l) * w; memcpy(&v, a->p + j * w, w); memcpy(o->own + at, &v, w); }
+            if (w == 1) SPARSE(uint8_t) else if (w == 2) SPARSE(uint16_t) else if (w == 4) SPARSE(uint32_t) else SPARSE(uint64_t)
+#undef SPARSE
             break;
         }
         case V5_COPY: {

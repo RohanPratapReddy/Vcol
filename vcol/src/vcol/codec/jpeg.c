@@ -850,6 +850,27 @@ int v5_atoms(const uint8_t *m, uint64_t mlen, const uint8_t *ids, const uint8_t 
 /* ------------------------------------------------------------------ waves: whole number DCT (pictures) and MDCT (sound) */
 
 #define PI 3.14159265358979323846
+/* the same waves as numbers of 16 bits, as the kernels take them, and how far their 32 bits reach. With B the largest value of a wave (at most 8192 * sqrt(2 / n)):
+ * - pictures: when the sizes of all frequencies of a block sum up to L, the first step stays below L * B, the second below L * B / 1024 * B + n * B + 2^18. limit is the L for which
+ *   both are below 2^31; larger blocks are computed in 64 bits
+ * - sound: a frequency q (up to 2^24) is q / 4096, rounded down, and what is left. Both sums stay below 4096 * M, M the largest sum of the sizes of all waves at one place, and two of
+ *   them are added. limit 0: M is too large for that (it is not, for any n; then 64 bits do it) */
+static inline int wave_quick(V5Wave *t) {
+    const uint64_t n = t->n, wide = t->mode == 1 ? n : 2 * n; int64_t most = 1, sum = 0;
+    t->pairs = (int16_t *)malloc(n * wide * 2); t->across = (int16_t *)malloc(n * n * 2);
+    if (!t->pairs || !t->across) return -1;
+    for (uint64_t k = 0; k < n; k++) for (uint64_t x = 0; x < wide; x++) {
+        const int32_t v = t->basis[k * wide + x];
+        if (v > most) most = v; else if (-(int64_t)v > most) most = -(int64_t)v;
+        t->pairs[k / 2 * 2 * wide + 2 * x + k % 2] = (int16_t)v;
+        if (x < n) t->across[x * n + k] = (int16_t)v;
+    }
+    for (uint64_t x = 0; x < wide; x++) { int64_t s = 0; for (uint64_t k = 0; k < n; k++) s += t->basis[k * wide + x] < 0 ? -(int64_t)t->basis[k * wide + x] : t->basis[k * wide + x]; if (s > sum) sum = s; }
+    if (t->mode == 1) { const int64_t a = ((1ll << 31) - 1024) / most, b = (1ll << 30) / most * 1024 / most; t->limit = (uint32_t)(a < b ? a : b); }
+    else t->limit = 2 * 4096 * sum + (1 << 20) < 1ll << 31;
+    if (most > 8192) t->limit = 0;
+    return 0;
+}
 int v5o_wave_open(const uint8_t *m, uint64_t len, uint64_t max, V5Wave *t) {
     memset(t, 0, sizeof *t);
     if (len < 16 || m[0] < 1 || m[0] > 2 || m[1] < 2 || m[1] > 9 || !m[3] || m[8] > 1) return -1;
@@ -870,62 +891,80 @@ int v5o_wave_open(const uint8_t *m, uint64_t len, uint64_t max, V5Wave *t) {
         for (uint64_t d = 0; d < 2 * n - 1; d++) for (uint64_t y = 0; y < n; y++) if (d >= y && d - y < n) t->scan[o++] = (uint16_t)(y * n + d - y);
     } else for (uint64_t k = 0; k < n; k++) for (uint64_t x = 0; x < 2 * n; x++)
         t->basis[k * 2 * n + x] = (int32_t)floor(8192 * sqrt(2.0 / (double)n) * sin(PI * (double)(2 * x + 1) / (double)(4 * n)) * cos(PI * (double)((2 * x + 1 + n) * (2 * k + 1) % (8 * n)) / (double)(4 * n)) + .5);
-    return 0;
+    return wave_quick(t);
 }
-void v5o_wave_close(V5Wave *t) { free(t->basis); free(t->scan); t->basis = NULL; t->scan = NULL; }
+void v5o_wave_close(V5Wave *t) { free(t->basis); free(t->scan); free(t->pairs); free(t->across); t->basis = NULL; t->scan = NULL; t->pairs = t->across = NULL; }
 
-static inline void put_sample(uint8_t *out, uint32_t elem, uint64_t at, int64_t v) {
-    if (elem == 0x50) { v += 128; out[at] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
-    else if (elem == 0x40) out[at] = (uint8_t)(v < -128 ? -128 : v > 127 ? 127 : v);
-    else { if (elem == 0x51) { v += 32768; v = v < 0 ? 0 : v > 65535 ? 65535 : v; } else v = v < -32768 ? -32768 : v > 32767 ? 32767 : v; out[2 * at] = (uint8_t)v; out[2 * at + 1] = (uint8_t)((uint64_t)v >> 8); }
+/* a block of a picture in 64 bits, for frequencies that are too large for the kernel */
+static void wave_wide(const V5Wave *t, int32_t *out, const int32_t *q, uint64_t top) {
+    const uint64_t n = t->n; int64_t tmp[32 * 32] = {0};
+    for (uint64_t k = 0; k < top; k++) for (uint64_t y = 0; y < n; y++) { const int64_t w = t->basis[k * n + y]; for (uint64_t u = 0; u < n; u++) tmp[y * n + u] += w * q[k * n + u]; }
+    for (uint64_t y = 0; y < n; y++) {
+        int64_t z[32]; for (uint64_t x = 0; x < n; x++) z[x] = 1 << 18;
+        for (uint64_t u = 0; u < n; u++) { const int64_t w = (tmp[y * n + u] + 512) >> 10; if (w) for (uint64_t x = 0; x < n; x++) z[x] += w * t->basis[u * n + x]; }
+        for (uint64_t x = 0; x < n; x++) { const int64_t v = z[x] >> 19; out[y * n + x] = (int32_t)(v > 1 << 28 ? 1 << 28 : v < -(1 << 28) ? -(1 << 28) : v); }
+    }
 }
-/* coefs: i2, [channel][place in the scan][block], the blocks of all rows in order */
+/* coefs: i2, [channel][place in the scan][block], the blocks of all rows in order. They are taken for WAVE_SOME blocks at a time: neighbours lie side by side, and are often all 0 */
+enum { WAVE_SOME = 16 };
 int v5o_wave(const V5Wave *t, const uint8_t *c, uint64_t rows, uint8_t *out) {
-    uint64_t n = t->n, ch = t->ch, per = t->mode == 1 ? n * n : n, blocks = rows * t->coefs / ch / per, line = t->bytes / (t->elem & 1 ? 2 : 1) * rows;
-    int64_t *q = (int64_t *)calloc(per * 3, 8), *tmp = q + per, *half = tmp + per; int32_t *s = (int32_t *)malloc((line ? line : 1) * 4);
+    const VKernels *K = vk();
+    const uint64_t n = t->n, ch = t->ch, per = t->mode == 1 ? n * n : n, blocks = rows * t->coefs / ch / per, line = t->bytes / (t->elem & 1 ? 2 : 1) * rows;
+    int32_t *const q = (int32_t *)malloc((per * WAVE_SOME + 10 * n) * 4), *s = (int32_t *)malloc((line ? line : 1) * 4);      /* per block: its frequencies. Sound: sums of two blocks and their overlap */
+    int32_t z[32 * 32], *lo = q + per * WAVE_SOME, *hi = lo + 2 * n, *lo0 = hi + 2 * n, *hi0 = lo0 + 2 * n; int32_t *const both = hi0 + 2 * n;
+    int64_t *wide = t->mode == 2 && !t->limit ? (int64_t *)malloc(2 * n * 8) : NULL;
     int rc = -1;
-    if (!q || !s) goto end;
+    if (!q || !s || (t->mode == 2 && !t->limit && !wide)) goto end;
     for (uint64_t p = 0; p < ch; p++) {
         const uint8_t *cp = c + 2 * p * per * blocks, *st = t->steps + 2 * p * per;
-        for (uint64_t b = 0; b < blocks; b++) {
-            uint64_t top = 0;                                             /* rows of the block above top are empty: most blocks need few sums */
+        for (uint64_t b0 = 0; b0 < blocks; b0 += WAVE_SOME) {
+            const uint64_t some = blocks - b0 < WAVE_SOME ? blocks - b0 : WAVE_SOME;
+            uint64_t top[WAVE_SOME] = {0}, sum[WAVE_SOME] = {0}, big[WAVE_SOME] = {0};      /* rows of the block above top are empty: most blocks need few sums */
+            memset(q, 0, per * WAVE_SOME * 4);
             for (uint64_t k = 0; k < per; k++) {
-                const uint8_t *x = cp + 2 * (k * blocks + b); int64_t v = (int16_t)(uint16_t)(x[0] | x[1] << 8);
-                uint64_t to = t->mode == 1 ? t->scan[k] : k;
-                if (v) { v *= r16(st + 2 * k); if (v > 1 << 24 || v < -(1 << 24)) goto end; if (t->mode == 1 && to / n + 1 > top) top = to / n + 1; }
-                q[to] = v;
+                const uint8_t *x = cp + 2 * (k * blocks + b0); uint64_t any = 0, u;
+                if (some == WAVE_SOME) for (unsigned w = 0; w < 2 * WAVE_SOME; w += 8) { memcpy(&u, x + w, 8); any |= u; } else any = 1;
+                if (!any) continue;
+                const uint64_t to = t->mode == 1 ? t->scan[k] : k; const int32_t step = (int32_t)r16(st + 2 * k);
+                for (uint64_t b = 0; b < some; b++) {
+                    int64_t v = (int16_t)(uint16_t)(x[2 * b] | x[2 * b + 1] << 8);
+                    if (!v) continue;
+                    v *= step; if (v > 1 << 24 || v < -(1 << 24)) goto end;
+                    q[b * per + to] = (int32_t)v; { const uint64_t a = (uint64_t)(v < 0 ? -v : v); sum[b] += a; if (a > big[b]) big[b] = a; } if (to / n + 1 > top[b]) top[b] = to / n + 1;
+                }
             }
-            if (t->mode == 1) {
-                uint64_t hb = t->h / n, wb = t->w / n, row = b / (hb * wb), by = b / wb % hb, bx = b % wb;
-                uint64_t base = (row * t->h + by * n) * t->w + bx * n;
-                memset(tmp, 0, per * 8);
-                for (uint64_t k = 0; k < top; k++) for (uint64_t y = 0; y < n; y++) { int64_t w = t->basis[k * n + y]; for (uint64_t u = 0; u < n; u++) tmp[y * n + u] += w * q[k * n + u]; }
-                for (uint64_t y = 0; y < n; y++) {
-                    int64_t z[32]; for (uint64_t x = 0; x < n; x++) z[x] = 1 << 18;
-                    for (uint64_t u = 0; u < n; u++) { int64_t w = (tmp[y * n + u] + 512) >> 10; if (w) for (uint64_t x = 0; x < n; x++) z[x] += w * t->basis[u * n + x]; }
-                    for (uint64_t x = 0; x < n; x++) { int64_t v = z[x] >> 19; s[((base + y * t->w + x) * ch + p)] = (int32_t)(v > 1 << 28 ? 1 << 28 : v < -(1 << 28) ? -(1 << 28) : v); }
+            for (uint64_t g = 0; g < some; g++) {
+                const uint64_t b = b0 + g; const int32_t *f = q + g * per;
+                if (t->mode == 1) {
+                    const uint64_t hb = t->h / n, wb = t->w / n, row = b / (hb * wb), by = b / wb % hb, bx = b % wb;
+                    int32_t *to = s + ((row * t->h + by * n) * t->w + bx * n) * ch + p;
+                    if (sum[g] > t->limit || big[g] > 32767 || !K->wave(z, f, t->pairs, t->across, (unsigned)n, (unsigned)top[g])) wave_wide(t, z, f, top[g]);
+                    for (uint64_t y = 0; y < n; y++, to += t->w * ch) for (uint64_t x = 0; x < n; x++) to[x * ch] = z[y * n + x];
+                    continue;
                 }
-            } else {                                                      /* h / n + 1 blocks per row; a block gives half of two stretches */
-                uint64_t each = t->h / n + 1, row = b / each, j = b % each;
-                if (!j) memset(half, 0, n * 8);
-                memset(tmp, 0, n * 8);
-                for (uint64_t k = 0; k < n; k++) if (q[k]) {
-                    const int32_t *a = t->basis + k * 2 * n;
-                    if (j) for (uint64_t x = 0; x < n; x++) half[x] += q[k] * a[x];
-                    for (uint64_t x = 0; x < n; x++) tmp[x] += q[k] * a[n + x];
+                const uint64_t each = t->h / n + 1, row = b / each, j = b % each;      /* h / n + 1 blocks per row; a block gives half of two stretches */
+                int32_t *to = s + (row * t->h + (j - 1) * n) * ch + p;
+                if (t->limit) {
+                    int16_t a[512], h[512];
+                    for (uint64_t k = 0; k < n; k++) { a[k] = (int16_t)(f[k] & 4095); h[k] = (int16_t)(f[k] >> 12); }
+                    K->mix(lo, t->pairs, a, n, 2 * n); K->mix(hi, t->pairs, h, n, 2 * n);
+                    if (j) { K->overlap(both, lo0 + n, hi0 + n, lo, hi, n); for (uint64_t x = 0; x < n; x++) to[x * ch] = both[x]; }
+                    int32_t *l1 = lo, *h1 = hi; lo = lo0; hi = hi0; lo0 = l1; hi0 = h1;
+                } else {
+                    int64_t *half = wide + n;
+                    memset(wide, 0, n * 8); if (!j) memset(half, 0, n * 8);
+                    for (uint64_t k = 0; k < n; k++) if (f[k]) { const int32_t *a = t->basis + k * 2 * n; for (uint64_t x = 0; x < n; x++) { half[x] += (int64_t)f[k] * a[x]; wide[x] += (int64_t)f[k] * a[n + x]; } }
+                    if (j) for (uint64_t x = 0; x < n; x++) { const int64_t v = (half[x] + 32768) >> 16; to[x * ch] = (int32_t)(v > 1 << 28 ? 1 << 28 : v < -(1 << 28) ? -(1 << 28) : v); }
+                    memcpy(half, wide, n * 8);
                 }
-                if (j) for (uint64_t x = 0; x < n; x++) { int64_t v = (half[x] + 32768) >> 16; s[((row * t->h + (j - 1) * n + x) * ch + p)] = (int32_t)(v > 1 << 28 ? 1 << 28 : v < -(1 << 28) ? -(1 << 28) : v); }
-                memcpy(half, tmp, n * 8);
             }
         }
     }
-    if (t->color) for (uint64_t i = 0; i + 2 < line; i += 3) {            /* Y Co Cg -> R G B */
-        int64_t a = s[i] - (int64_t)(s[i + 2] >> 1), g = s[i + 2] + a, b = a - (s[i + 1] >> 1), r = b + s[i + 1];
-        put_sample(out, t->elem, i, r); put_sample(out, t->elem, i + 1, g); put_sample(out, t->elem, i + 2, b);
-    } else for (uint64_t i = 0; i < line; i++) put_sample(out, t->elem, i, s[i]);
+    if (t->color) K->colors(s, line / 3);                               /* Y Co Cg -> R G B */
+    K->samples(out, s, line, t->elem & 1 ? 2 : 1, t->elem < 0x50);
     rc = 0;
 end:
-    free(q); free(s);
+    free(q); free(s); free(wide);
     return rc;
 }
 int v5_wave(const uint8_t *m, uint64_t mlen, const uint8_t *coefs, uint64_t rows, uint8_t *out, uint64_t cap) {
