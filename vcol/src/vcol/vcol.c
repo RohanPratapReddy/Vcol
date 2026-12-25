@@ -90,6 +90,7 @@
 #include "table/box.c"
 #include "table/edit.c"
 #include "table/versioning.c"
+#include "table/join.c"                               /* small segments become larger ones */
 #include "table/nested.c"                             /* trees, graphs and state machines when a table is changed */
 #include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
 #include "utils/graphs/disasm.c"                     /* code from JSON and from what dis lists; its listing */

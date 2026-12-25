@@ -385,6 +385,7 @@ static W5Write *jp_options(Jp *j, jobjectArray o, uint64_t *made) {
     JP_W(level, JP_W_LEVEL, int); JP_W(optimize, JP_W_OPTIMIZE, int); JP_W(read_speed, JP_W_READ_SPEED, double); JP_W(chunk_bytes, JP_W_CHUNK_BYTES, uint64_t);
     JP_W(partition_rows, JP_W_PARTITION_ROWS, uint64_t); JP_W(threads, JP_W_THREADS, int); JP_W(vocabulary, JP_W_VOCABULARY, int); JP_W(filters, JP_W_FILTERS, int);
     JP_W(max_changes, JP_W_MAX_CHANGES, uint32_t); JP_W(safe, JP_W_SAFE, int); JP_W(hashes, JP_W_HASHES, int); JP_W(versioned, JP_W_VERSIONED, int);
+    JP_W(forget_order, JP_W_FORGET_ORDER, int); JP_W(qat, JP_W_QAT, int);
 #undef JP_W
     if (x[JP_W_BUDGET_MS] != INT64_MIN) w->budget = (double)x[JP_W_BUDGET_MS] / 1000;
     if (x[JP_W_FEC] != INT64_MIN) { if (x[JP_W_FEC] < 0 || x[JP_W_FEC] > 50) jp_fail(j, VU_E_ARG, "fecPercent is 0 to 50"); w->fec_pct = (uint8_t)x[JP_W_FEC]; }

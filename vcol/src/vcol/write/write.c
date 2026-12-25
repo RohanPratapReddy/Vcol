@@ -459,7 +459,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
         if (by < 0) { snprintf(err, errlen, "cluster_by: no column '%.*s'", (int)(w->cluster_len > 200 ? 200 : w->cluster_len), w->cluster_by); return -1; }
         for (uint32_t k = 0; k < n; k++)
             if (in[k].rows != in[by].rows) { snprintf(err, errlen, "column '%.*s' has %llu rows, expected %llu", (int)in[k].name_len, in[k].name, (unsigned long long)in[k].rows, (unsigned long long)in[by].rows); return -1; }
-        if (w->order) { order = (uint64_t *)w5_alloc(in[by].rows * 8 + 8); memcpy(order, w->order, in[by].rows * 8); }
+        if (w->order) { if (!w->forget_order) { order = (uint64_t *)w5_alloc(in[by].rows * 8 + 8); memcpy(order, w->order, in[by].rows * 8); } }
         else {
             order = w5b_order(&in[by], err, errlen);
             if (!order) return -1;
@@ -467,6 +467,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
             for (uint32_t k = 0; k < n; k++)
                 if (w5b_permute(&in[k], order, &cols[k], &keep, err, errlen)) { free(cols); free(order); w5b_keep_free(&keep); return -1; }
             in = cols;
+            if (w->forget_order) { free(order); order = NULL; }
         }
     }
     W5Opt o;

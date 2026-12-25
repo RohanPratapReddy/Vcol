@@ -2031,6 +2031,16 @@ V5File *v5_open(const char *path, uint64_t off, uint64_t len, int profile, char 
 #endif
     return open_common(f, profile, err, errlen);
 }
+/* an image inside a file that the caller has open and keeps open; all: the whole file in memory, or NULL */
+static V5File *v5_open_part(int fd, const uint8_t *all, uint64_t size, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
+    if (!len || off > size || len > size - off) { fail(err, errlen, "segment outside the file"); return NULL; }
+    V5File *f = (V5File *)calloc(1, sizeof *f);
+    if (!f) { fail(err, errlen, "out of memory"); return NULL; }
+    f->base = off; f->len = len; f->fd = -1;
+    if (all) f->mem = all + off;
+    else if ((f->fd = v9_dup(fd)) < 0) { fail(err, errlen, "%s", strerror(errno)); v5_close(f); return NULL; }
+    return open_common(f, profile, err, errlen);
+}
 static V5File *v5_borrow(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen) {      /* the bytes stay the caller's */
     V5File *f = (V5File *)calloc(1, sizeof *f);
     if (!f) { fail(err, errlen, "out of memory"); return NULL; }

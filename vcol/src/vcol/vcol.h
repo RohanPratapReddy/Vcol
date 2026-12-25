@@ -1878,6 +1878,8 @@ typedef struct {
     int hashes;                   /* 1: a safe file also holds the SHA-256 of every group of chunks (vcol.hashes), so that a part of it can be read and checked without the rest */
     int qat;                      /* 1: Intel QAT finds the repetitions for zstd (levels 1 to 12): the same values, but other bytes than without it. The write fails where there is no such
                                      device. Not together with safe */
+    int forget_order;             /* 1, with cluster_by: the rows stay sorted and nobody can know any more how they were given: the hidden column with their old numbers (up to about 2.5
+                                     bytes a row) is not stored. When a sorted file is written again (w5_compact), it loses that column too */
 } W5Write;
 enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1 };
 /* a scope: cells = rows x columns, several parts together. Rows by id (w5set_row_ids), by tests on columns, or both. A name "doc.orders[].sku" of a document column doc and a path

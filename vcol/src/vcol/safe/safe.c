@@ -652,7 +652,7 @@ static W5Many *sf_table(W5R *r, int profile) {
     s->ngroups = 1;
     s->gf = (W5R ***)box_xcalloc(sizeof *s->gf); s->gfirst = (uint64_t **)box_xcalloc(sizeof *s->gfirst); s->gn = (uint32_t *)box_xcalloc(sizeof *s->gn);
     s->gf[0] = (W5R **)box_xcalloc(sizeof *s->gf[0]); s->gfirst[0] = (uint64_t *)box_xcalloc(16);
-    s->gf[0][0] = r; s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
+    s->gf[0][0] = r; s->gfirst[0][1] = w5r_rows(r); s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
     s->rows = s->prows = w5r_rows(r);
     w5set_build_colmap(s);
     return s;

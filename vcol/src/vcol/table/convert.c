@@ -496,7 +496,8 @@ int w5set_col_info(const W5Many *s, uint32_t col, W5ColInfo *out) {
     out->nsegments = g == OV_NOGROUP ? 1 : s->gn[g];
     out->width = r0->c[r0->named[lc]].width;
     for (uint32_t k = 0; g != OV_NOGROUP && k < s->gn[g]; k++) {
-        const W5R *rk = s->gf[g][k];
+        char e[8]; const W5R *rk = w5set_at(s, g, k, e, sizeof e);
+        if (!rk) return -1;
         out->nulls += rk->c[rk->named[lc]].nulls;
         uint32_t next = w5r_next(rk);
         for (uint32_t e = 0; e < next; e++) {
@@ -751,7 +752,8 @@ static inline int w5e_nulls(W5Many *s, uint32_t col, int want_null, uint64_t **o
         return 0;
     }
     for (uint32_t k = 0; k < s->gn[g]; k++) {
-        W5R *rk = s->gf[g][k];
+        W5R *rk = w5set_at(s, g, k, err, errlen);
+        if (!rk) { free(res); return -1; }
         uint64_t first = s->gfirst[g][k], rows = w5r_rows(rk), nulls = rk->c[rk->named[lc]].nulls;
         if (rn + rows > cap) { cap = (rn + rows) * 2 + 64; res = (uint64_t *)realloc(res, (size_t)cap * 8); if (!res) abort(); }
         if (nulls == 0 || nulls == rows) {
@@ -1019,7 +1021,7 @@ static int keys_hit(W5Many *s, uint32_t col, const W5Map *keys, box_Buf *rows, b
                 any = 1;
             }
             skip = (uint8_t *)edit_xcalloc(nseg);
-            for (uint32_t g = 0; g < nseg; g++) { __int128 a, b; skip[g] = !any || (w5r_bounds(s->gf[grp][g], s->col_local[col], &a, &b) && (a > hi || b < lo)); }
+            for (uint32_t g = 0; g < nseg; g++) { __int128 a, b; W5R *r = any ? w5set_at(s, grp, g, err, errlen) : NULL; if (any && !r) { free(skip); return -1; } skip[g] = !any || (w5r_bounds(r, s->col_local[col], &a, &b) && (a > hi || b < lo)); }
         }
     }
     uint32_t g = 0;
@@ -1349,7 +1351,8 @@ static int scan_sizes(W5Scan *sc, uint32_t k, uint64_t n, uint64_t *add, char *e
             W5R *r = NULL; uint32_t lc = x.lc; uint64_t at = x.at, m = x.n;
             if (x.seg == OV_BASE) {
                 uint32_t g = s->col_group[col], f = w5set_seg(s->gfirst[g], s->gn[g], at);
-                r = s->gf[g][f]; lc = s->col_local[col]; at -= s->gfirst[g][f];
+                if (!(r = w5set_at(s, g, f, err, errlen))) { rc = -1; break; }
+                lc = s->col_local[col]; at -= s->gfirst[g][f];
                 if (m > w5r_rows(r) - at) m = w5r_rows(r) - at;
             } else if (x.seg != OV_DIFF) r = s->ov->xr[x.seg];
             uint32_t i = r ? r->named[lc] : 0;
@@ -2299,7 +2302,8 @@ static int dt_pass(DTree *t, int pass, W5Many *s, uint32_t col, uint64_t start, 
             uint64_t n = left;
             if (whole) {
                 uint32_t g = s->col_group[col], z = w5set_seg(s->gfirst[g], s->gn[g], at);
-                W5R *r = s->gf[g][z];
+                W5R *r = w5set_at(s, g, z, err, errlen);
+                if (!r) { rc = -1; break; }
                 uint64_t from = at - s->gfirst[g][z];
                 if (n > w5r_rows(r) - from) n = w5r_rows(r) - from;
                 uint32_t i = w5r_named(r, s->col_local[col]);

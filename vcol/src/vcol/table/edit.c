@@ -352,7 +352,8 @@ static inline int edit_gather(W5Many *s, Kept *k, char *err, size_t errlen) {
     W5R *r0 = w5set_file(s, 0, NULL);
     /* extensions: of all segments, a later one wins */
     for (uint32_t gr = 0; gr < s->ngroups; gr++) for (uint32_t f = 0; f < s->gn[gr]; f++) {
-        W5R *r = s->gf[gr][f];
+        W5R *r = w5set_at(s, gr, f, err, errlen);
+        if (!r) return -1;
         for (uint32_t q = 0; q < w5r_next(r); q++) {
             W5Ext x;
             int64_t col;
@@ -499,6 +500,7 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
 #define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
 static __thread int segs_join;                                       /* the same for the file in which a transaction reads its own changes */
 #define SEGS_FREE 64                                                 /* a table of a database with more segments than this, and more than one for 4 KiB, is written again as one: every reader opens all of them */
+#define SEGS_LOG 256                                                 /* a table whose changes go into the write-ahead log: joining its segments empties the log, so not at every eighth */
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
 
 typedef struct { const uint64_t *pos; uint64_t n; const W5In *set; uint32_t nset; } SetPart;      /* new values of these columns in these rows */
@@ -636,6 +638,7 @@ static int filler(W5Many *s, uint32_t g, uint32_t lc, uint64_t n, W5In *o, W5Kee
     return rc;
 }
 static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen);
+static int join_small(const char *path, const W5Trailer *t, const W5Write *w, uint8_t pct, int *did, char *err, size_t errlen);      /* table/join.c */
 static uint64_t next_version(const W5Many *s) { uint64_t v = 0; if (s->ov) for (uint32_t k = 0; k < s->ov->nlog; k++) if (s->ov->log[k].ver > v) v = s->ov->log[k].ver; return v + 1; }
 
 static int w5_write_go(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
@@ -833,7 +836,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (w5box_state(path, &now, err, errlen)) { w5box_unlock(late); goto out; }
         int moved = now.size != st.size || now.gen != st.gen || now.nseg != st.nseg || (st.nseg && memcmp(now.seg, st.seg, st.nseg * sizeof *st.seg));
         if (moved) {
-            W5Many *n = w5set_open_few(path, 0, err, errlen);
+            W5Many *n = w5set_open_ex(path, 2, 0, err, errlen);
             int ok = n && now.nseg && st.nseg && same_columns(s, n);
             w5set_close(n);
             if (!ok) { free(now.seg); w5box_unlock(late); rc = 2; goto out; }
@@ -854,13 +857,21 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         uint64_t end = t.end;
         if (table) { end = 0; for (uint32_t k = 0; k < t.nseg; k++) end += t.seg[k].len; }       /* its share of the file */
         uint32_t each = t.ngroups ? t.nseg / t.ngroups : 0;
+        int small = (table || segs_join) && more && !ver && each > SEGS_FREE + end / 4096, joined = 0, bad = 0;
+        const int logged = table && vt_logged(path);
+        /* a plain file is copied for it: once in so many appends that this is at most 1 MiB for each */
+        if (more && !ver && (small || (!table ? each > SEGS_FREE + (end >> 20) : logged ? each > SEGS_LOG : each % 8 == 0))) {
+            if (logged) { w5box_trailer_free(&t); bad = vt_unlog(path, err, errlen) || w5box_trailer(path, &t, err, errlen); }
+            if (!bad) bad = join_small(path, &t, w, pct, &joined, err, errlen);
+        }
         w5box_trailer_free(&t);
-        int small = (table || segs_join) && more && !ver && each > SEGS_FREE + end / 4096;
+        if (bad) goto undo;
+        small &= !joined;
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
         if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
             left = 0;
-        } else if (pct && fec_add_held(path, pct, err, errlen)) goto undo;
+        } else if (pct && !(joined && !table) && fec_add_held(path, pct, err, errlen)) goto undo;
     }
     if (table && partly && !ver && (c->nset || c->ndel || c->ndrop) && left) old_left = 1;
     if (table && vt_after(path, c, was, err, errlen)) goto undo;
@@ -906,7 +917,7 @@ static W5Many *begin(const char *path, W5Lock *l, char *err, size_t errlen) {
 }
 static W5Many *begin_few(const char *path, W5Lock *l, char *err, size_t errlen) {      /* to append only */
     if (w5box_lock(path, l, err, errlen)) return NULL;
-    W5Many *s = w5set_open_few(path, 0, err, errlen);
+    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) w5box_unlock(l);
     return s;
 }
@@ -931,7 +942,7 @@ static int w5_append_go(const char *path, const W5In *in, uint32_t n, const W5Wr
         }
         if (err && errlen) err[0] = 0;
         if (lock_wait(path, &l, err, errlen)) return -1;
-        if (!(s = w5set_open_few(path, 0, err, errlen))) { w5box_unlock(&l); return -1; }
+        if (!(s = w5set_open_ex(path, 2, 0, err, errlen))) { w5box_unlock(&l); return -1; }
     } else if (!(s = w->versioned ? begin(path, &l, err, errlen) : begin_few(path, &l, err, errlen))) return -1;
     int rc = append_once(path, &s, in, n, w, NULL, gen, err, errlen);
     w5set_close(s);

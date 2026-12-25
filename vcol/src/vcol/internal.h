@@ -50,6 +50,9 @@ static int vt_clear(const char *path, W5Many *s, const W5Write *w, char *err, si
 static int vt_publish(const char *path, char *err, size_t errlen);    /* the commit, unless a transaction is open: then that makes it */
 static void vt_undo(const char *path);
 static void vt_hold(const char *path, int more);                       /* 1: vt_publish waits, -1: not any more */
+static int vt_join(const char *path, const uint8_t *gone, uint32_t nseg, const uint32_t *at, const char *const *files, const uint64_t *first, const uint64_t *rows, const uint32_t *groups, uint32_t n, char *err, size_t errlen);      /* these images instead of the segments that are gone, each at its place in the list */
+static int vt_logged(const char *path);                                                   /* small changes of this table go into the WAL */
+static int vt_unlog(const char *path, char *err, size_t errlen);                          /* what is there comes into the file */
 static int vt_settle(const char *path, W5Many **s, char *err, size_t errlen);              /* nothing of the table is in the WAL any more */
 static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen);                /* the storage of the table, where the options say nothing */
 static int vt_strict(const char *path);                               /* 1: it has keys or foreign keys, which only hold when looked at under the lock */

@@ -239,6 +239,8 @@ export interface WriteOptions extends ChangeOptions {
   /** Seconds for the search of the smallest file. */ budget?: number;
   chunkBytes?: number; partitionRows?: number; threads?: number; vocabulary?: number; filters?: boolean;
   /** Sorts the rows by this column. */ clusterBy?: string;
+  /** With it: the order in which the rows were given is not stored, so the file is smaller and that order is gone. */ forgetOrder?: boolean;
+  /** Intel QAT finds the repetitions for zstd (levels 1 to 12); the write fails where there is no such device. */ qat?: boolean;
   /** Columns that get a directory for fast finding of equal values. */ hashDirectory?: string[];
   /** 0 to 50 percent of redundancy for repairs. */ fecPercent?: number;
   /** A file for openSafe. */ safe?: boolean; /** With it, so that parts can be checked alone. */ hashes?: boolean;

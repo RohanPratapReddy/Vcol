@@ -5,7 +5,7 @@ import java.util.Arrays;
 /** How a table is written or changed. What is not set is as the library has it. Every method gives this object back. */
 public final class WriteOptions {
     /* the places of JP_W_ in javaport.h */
-    private final long[] n = new long[15];
+    private final long[] n = new long[17];
     private String clusterBy, scope, label;
     private String[] hashDirectory;
 
@@ -39,6 +39,10 @@ public final class WriteOptions {
     public WriteOptions versioned(boolean x) { return set(13, x); }
     /** Old values that no version keeps may stay in the bytes until the next fold. */
     public WriteOptions purgeLater(boolean x) { return set(14, x); }
+    /** With clusterBy: the order in which the rows were given is not stored, so the file is smaller and that order is gone. */
+    public WriteOptions forgetOrder(boolean x) { return set(15, x); }
+    /** Intel QAT finds the repetitions for zstd (levels 1 to 12); the write fails where there is no such device. */
+    public WriteOptions qat(boolean x) { return set(16, x); }
     /** Sorts the rows by this column. */
     public WriteOptions clusterBy(String column) { clusterBy = column; return this; }
     /** Columns that get a directory for fast finding of equal values. */

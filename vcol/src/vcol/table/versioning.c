@@ -392,7 +392,7 @@ static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entr
             noted = 0; o->nlog++;
             continue;
         }
-        W5R *x = vt_seg_open(s->path, g, s->profile, err, errlen);
+        W5R *x = seg_open(s, g, err, errlen);
         if (!x) { free(seen); return -1; }
         uint32_t xi = o->nx++;
         o->xr[xi] = x; o->xoff[xi] = g->off; o->xlen[xi] = g->len; o->xhist[xi] = g->flags == 2;
@@ -790,7 +790,8 @@ static int ov_one(W5Many *s, uint32_t col, uint64_t row, W5R **r, uint32_t *lc, 
     free(q.p);
     if (p.seg != OV_BASE) { *r = s->ov->xr[p.seg]; *lc = p.lc; *at = p.at; return 0; }
     uint32_t g = s->col_group[col], k = w5set_seg(s->gfirst[g], s->gn[g], p.at);
-    *r = s->gf[g][k]; *lc = s->col_local[col]; *at = p.at - s->gfirst[g][k];
+    if (!(*r = w5set_at(s, g, k, err, errlen))) return -1;
+    *lc = s->col_local[col]; *at = p.at - s->gfirst[g][k];
     return 0;
 }
 static int cmp_u64s(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }

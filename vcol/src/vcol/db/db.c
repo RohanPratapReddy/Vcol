@@ -1345,6 +1345,31 @@ static int vt_replace(const char *path, const char *tmp, char *err, size_t errle
     v9_unlink(tmp);
     return 0;
 }
+static int vt_join(const char *path, const uint8_t *gone, uint32_t nseg, const uint32_t *at, const char *const *files, const uint64_t *first, const uint64_t *rows, const uint32_t *groups, uint32_t n, char *err, size_t errlen) {
+    VrDb *d; VrTab *t;
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_to_file(vt_tx, err, errlen)) return -1;
+    if (nseg != t->nseg) return edit_fail(err, errlen, "the segments of the table are not those that were joined");
+    W5Seg *was = (W5Seg *)edit_xmalloc((size_t)nseg * sizeof *was);
+    memcpy(was, t->seg, (size_t)nseg * sizeof *was);
+    int rc = 0;
+    t->nseg = 0;
+    for (uint32_t k = 0; k < nseg && !rc; k++) {
+        if (!gone[k]) { t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 2) * sizeof *t->seg); t->seg[t->nseg++] = was[k]; continue; }
+        vr_gone(vt_tx->r, was[k].off, was[k].len); t->live -= was[k].len;
+        for (uint32_t q = 0; q < n && !rc; q++) {
+            if (at[q] != k) continue;
+            W5Seg s = {0};
+            s.row_start = first[q]; s.nrows = rows[q]; s.group = groups[q];
+            rc = vt_put_file(vt_tx, d, t, files[q], s, 0, err, errlen);
+        }
+    }
+    free(was);
+    if (rc) return -1;
+    vt_touch(vt_tx, d, t);
+    return vr_segs_ok(vt_tx->r, t, err, errlen) ? -1 : 0;
+}
+static int vt_logged(const char *path) { return vt_inside(path) && !vt_tx->to_file && vt_tx->r->walfd >= 0; }
+static int vt_unlog(const char *path, char *err, size_t errlen) { return vt_inside(path) ? vt_to_file(vt_tx, err, errlen) : edit_fail(err, errlen, "no change is open"); }
 static int vt_settle(const char *path, W5Many **sp, char *err, size_t errlen) {
     if (!vt_inside(path)) return edit_fail(err, errlen, "no change is open");
     if (vt_tx->to_file || vt_tx->r->walfd < 0) return 0;

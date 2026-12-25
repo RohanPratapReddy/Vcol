@@ -130,7 +130,7 @@ static int w5set_card_ask_go(W5Many *s, uint32_t col, uint64_t start, uint64_t c
     c->bytes = one * count;
     const uint32_t g = s->col_group[col];
     c->may_null = s->ov != NULL || g == OV_NOGROUP;
-    if (g != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[g]; k++) c->may_null |= rd_kid(s->gf[g][k], w5r_named(s->gf[g][k], s->col_local[col]), VALID) >= 0;
+    if (g != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[g]; k++) { W5R *r = w5set_at(s, g, k, err, errlen); if (!r) return -1; c->may_null |= rd_kid(r, w5r_named(r, s->col_local[col]), VALID) >= 0; }
     c->work_size = c->bytes < CARD_WORTH ? 0 : card_need(c->bytes < CARD_PIECE ? c->bytes : CARD_PIECE, 256) + 256;
     return 0;
 }
@@ -168,8 +168,8 @@ static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t 
     const uint32_t g = s->col_group[col];
     int rc = 0, plain = !s->ov && g != OV_NOGROUP;
     if (plain) for (uint32_t k = 0; k < s->gn[g]; k++) {      /* a column whose segments differ is put together by the processor */
-        W5R *r = s->gf[g][k]; W5Val v;
-        if (w5r_values(r, s->col_local[col], 0, 0, &v, err, errlen)) { nv_close(&card); return -1; }
+        W5R *r = w5set_at(s, g, k, err, errlen); W5Val v;
+        if (!r || w5r_values(r, s->col_local[col], 0, 0, &v, err, errlen)) { nv_close(&card); return -1; }
         plain &= card_like(&v, c);
         w5v_free(&v);
     }
@@ -180,7 +180,8 @@ static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t 
         rc = w5set_values_go(s, col, start, count, &v, err, errlen);
         if (!rc) { rc = card_copy(&card, &v, c, count, c->to, c->mask, &c->nulls, err, errlen); w5v_free(&v); }
     } else for (uint32_t k = w5set_seg(s->gfirst[g], s->gn[g], start); k < s->gn[g] && s->gfirst[g][k] < start + count && !rc; k++) {
-        W5R *r = s->gf[g][k];
+        W5R *r = w5set_at(s, g, k, err, errlen);
+        if (!r) { rc = -1; break; }
         const uint64_t first = s->gfirst[g][k], a = start > first ? start - first : 0, end = start + count - first, b = end < w5r_rows(r) ? end : w5r_rows(r), row = first + a - start;
         const uint32_t i = w5r_named(r, s->col_local[col]);
         if (a >= b) continue;

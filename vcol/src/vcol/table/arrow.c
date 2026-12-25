@@ -45,13 +45,13 @@ static int nest_ext(const struct ArrowSchema *sc) {
 
 /* ---- what the column is, from all segments and changes that hold rows of it, without reading a row: every batch has the same schema */
 typedef struct { W5R *r; uint32_t i; } NestSeg;
-static NestSeg *nest_segs(W5Many *s, uint32_t col, uint32_t *n) {
+static NestSeg *nest_segs(W5Many *s, uint32_t col, uint32_t *n, char *err, size_t errlen) {      /* NULL: a segment is damaged */
     NestSeg *o = NULL; uint32_t cap = 0;
     *n = 0;
 #define SEG(r_, lc_) do { W5R *a_ = (r_); const uint32_t i_ = a_->named[lc_]; uint32_t z_ = *n; while (z_ && (o[z_ - 1].r != a_ || o[z_ - 1].i != i_)) z_--; \
         if (!z_) { if (*n == cap) { cap = cap * 2 + 8; o = (NestSeg *)realloc(o, cap * sizeof *o); if (!o) abort(); } o[(*n)++] = (NestSeg){a_, i_}; } } while (0)
     const uint32_t g = s->col_group[col];
-    if (g != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[g]; k++) SEG(s->gf[g][k], s->col_local[col]);
+    if (g != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[g]; k++) { if (!w5set_at(s, g, k, err, errlen)) { free(o); return NULL; } SEG(s->gf[g][k], s->col_local[col]); }
     if (s->ov) {
         const OvCol *c = &s->ov->col[s->ov_col[col]];
         for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg != OV_BASE && c->c[q].seg != OV_LOST && c->c[q].seg != OV_DIFF && (!q || c->c[q].seg != c->c[q - 1].seg)) SEG(s->ov->xr[c->c[q].seg], c->c[q].lc);
@@ -127,7 +127,8 @@ static int nest_side(NestSide *o, const W5In *const *kind, const W5In *const *ke
     return 0;
 }
 static int nest_plan(W5Many *s, uint32_t col, NestPlan *p, W5Keep *k, char *err, size_t errlen) {
-    uint32_t n; NestSeg *g = nest_segs(s, col, &n);
+    uint32_t n; NestSeg *g = nest_segs(s, col, &n, err, errlen);
+    if (!g) return -1;
     int rc = -1;
     W5In *x = (W5In *)kalloc(k, n * sizeof *x);
     const W5In **c[6]; Fields *f[3];

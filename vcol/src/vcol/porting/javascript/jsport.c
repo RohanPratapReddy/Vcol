@@ -415,6 +415,7 @@ static void js_options(napi_env env, JsJob *j, napi_value o) {
     if ((v = js_prop(env, o, "fecPercent"))) { uint32_t p = js_u32(env, j, v, 0); if (p > 50) js_fail(j, VU_E_ARG, "fecPercent is 0 to 50"); w->fec_pct = (uint8_t)p; }
     w->max_changes = js_u32(env, j, js_prop(env, o, "maxChanges"), w->max_changes);
     w->safe = js_flag(env, js_prop(env, o, "safe")); w->hashes = js_flag(env, js_prop(env, o, "hashes"));
+    w->forget_order = js_flag(env, js_prop(env, o, "forgetOrder")); w->qat = js_flag(env, js_prop(env, o, "qat"));
     w->versioned = js_flag(env, js_prop(env, o, "versioned"));
     w->purge = js_flag(env, js_prop(env, o, "purgeLater")) ? W5_PURGE_LATER : W5_PURGE_NOW;
     w->scope_name = js_text(env, j, js_prop(env, o, "scope"), NULL); w->version_label = js_text(env, j, js_prop(env, o, "label"), NULL);

@@ -546,7 +546,7 @@ static int nested_fits(W5Many *s, uint32_t k, W5R *x, uint32_t c, char *err, siz
     char e[300] = "";
     const uint32_t g = s->col_group[k];
     int bad = 0;
-    for (uint32_t f = 0; g != OV_NOGROUP && f < s->gn[g] && !bad; f++) { W5R *a = s->gf[g][f]; if (w5r_dtype(a, s->col_local[k]) == w5r_dtype(x, c)) bad = columns_fit(a, a->named[s->col_local[k]], x, x->named[c], e, sizeof e); }
+    if (g != OV_NOGROUP) { W5R *a = s->gf[g][0]; if (w5r_dtype(a, s->col_local[k]) == w5r_dtype(x, c)) bad = columns_fit(a, a->named[s->col_local[k]], x, x->named[c], e, sizeof e); }
     for (uint32_t f = 0; s->ov && f < s->ov->nx && !bad; f++) for (uint32_t q = 0; q < w5r_ncols(s->ov->xr[f]) && !bad; q++) {
         W5R *a = s->ov->xr[f]; const uint8_t *an = w5r_name(a, q, &l);
         if (l == nl && !memcmp(an, nm, nl) && w5r_dtype(a, q) == w5r_dtype(x, c)) bad = columns_fit(a, a->named[q], x, x->named[c], e, sizeof e);
@@ -653,7 +653,7 @@ int w5set_nodes(W5Many *s, uint32_t col, int what, const W5Id *id, uint64_t **ro
         const uint32_t g = s->col_group[col];
         for (uint32_t k = 0; k < s->gn[g]; k++) {
             uint64_t *x, *y, z;
-            if (w5r_nodes(s->gf[g][k], s->col_local[col], what, id, &x, &y, &z, err, errlen)) goto bad;
+            if (!w5set_at(s, g, k, err, errlen) || w5r_nodes(s->gf[g][k], s->col_local[col], what, id, &x, &y, &z, err, errlen)) goto bad;
             IDS_ROOM(z);
             for (uint64_t q = 0; q < z; q++) { a[m] = x[q] + s->gfirst[g][k]; b[m++] = y[q]; }
             free(x); free(y);

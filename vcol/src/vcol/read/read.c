@@ -269,6 +269,9 @@ bad:
 W5R *w5r_open(const char *path, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
     return opened(v5_open(path, off, len, profile | V5_KNOWS, err, errlen), err, errlen);
 }
+static W5R *w5r_open_part(int fd, const uint8_t *all, uint64_t size, uint64_t off, uint64_t len, int profile, char *err, size_t errlen) {
+    return opened(v5_open_part(fd, all, size, off, len, profile | V5_KNOWS, err, errlen), err, errlen);
+}
 W5R *w5r_open_buf(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen) {
     return opened(v5_open_buf(buf, len, profile | V5_KNOWS, err, errlen), err, errlen);
 }
