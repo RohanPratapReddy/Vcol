@@ -270,7 +270,8 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
         let (shape, tail) = extras.split_at(4 * usize::from(rank));
         Limits::check("the description of a column", tail.len() as u64, l.max_tail_bytes)?;
         let shape: Vec<u32> = shape.chunks_exact(4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])).collect();
-        let width = shape.iter().fold(width_of(elem).unwrap_or(0), |w, &d| w.saturating_mul(d.into()));
+        let width = shape.iter().try_fold(width_of(elem).unwrap_or(0), |w, &d| w.checked_mul(d.into()).filter(|&w| w <= MAX_ROW));
+        let width = width.ok_or_else(|| extent(format!("a row of column {i} is too large")))?;
         let rows = spaces[space as usize].rows;
         need!(nulls <= rows, odd(i, "more nulls than rows"));
         any |= stages[i as usize];

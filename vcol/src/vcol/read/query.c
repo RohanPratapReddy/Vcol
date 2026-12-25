@@ -690,14 +690,50 @@ static int scan_part(V5File *f, uint32_t i, char kind, int w, Bound lo, Bound hi
     return rc;
 }
 
-/* the least and the largest of column k, as its level tables have them (nulls count with what is stored for them). 0: not known without reading the column */
-static int w5r_bounds(W5R *r, uint32_t k, __int128 *lo, __int128 *hi) {
+/* the unit of a datetime column, -1: it has none */
+static int dt_unit(W5R *r, uint32_t i) {
+    static const char *const units[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+    WJDoc d; wj_init(&d);
+    int unit = -1;
+    const int64_t m = w5r_meta(r, i, &d);
+    if (m >= 0) {
+        uint64_t *ks, *vs;
+        const uint32_t n = wj_items(&d, (uint64_t)m, &ks, &vs);
+        for (uint32_t q = 0; q < n; q++)
+            if (d.node[ks[q]].v.s.b == 8 && !memcmp(d.text + d.node[ks[q]].v.s.a, "datetime", 8) && d.node[vs[q]].t == WJ_STR)
+                for (int z = 0; z < 10; z++) if (d.node[vs[q]].v.s.b == strlen(units[z]) && !memcmp(d.text + d.node[vs[q]].v.s.a, units[z], strlen(units[z]))) unit = z;
+        free(ks); free(vs);
+    }
+    wj_free(&d);
+    return unit;
+}
+/* 'i', 'u', 'f': a column of numbers that are stored as they are; 0: another one */
+static char plain_kind(W5R *r, uint32_t i) {
+    uint32_t nc;
+    const V5Col *c = &w5r_cols(r, &nc)[i];
+    if (c->rank || !c->width || w5r_kid(r, i, rd2_INDEX) >= 0) return 0;
+    return (c->dtype >= 0x40 && c->dtype <= 0x43) || c->dtype >= T_DEC ? 'i' : c->dtype >= 0x50 && c->dtype <= 0x53 ? 'u' : c->dtype == 0x62 || c->dtype == 0x63 ? 'f' : 0;
+}
+static int bits_before(char kind, uint64_t a, uint64_t b) {
+    if (kind == 'i') return (int64_t)a < (int64_t)b;
+    if (kind == 'u') return a < b;
+    double x, y; memcpy(&x, &a, 8); memcpy(&y, &b, 8);
+    return x < y;
+}
+static int bits_rise(char kind, uint64_t a, uint64_t b) {             /* a <= b; never with a NaN */
+    double x, y; memcpy(&x, &a, 8); memcpy(&y, &b, 8);
+    return kind == 'f' ? x <= y : !bits_before(kind, b, a);
+}
+/* the least and the largest of column k, as its level tables have them (nulls count with what is stored for them): 'i', 'u' or 'f', and the 8 bytes of each.
+ * rising: every stretch of rows that the tables know begins where the one before ended, or later. 0: not known without reading the column */
+static char w5r_ends_of(W5R *r, uint32_t k, uint64_t *lo, uint64_t *hi, int *rising) {
     uint32_t nc, any = 0;
     if (k >= w5r_ncols(r)) return 0;
     const uint32_t i = w5r_named(r, k);
     const V5Col *c = &w5r_cols(r, &nc)[i];
-    if (!((c->dtype >= 0x40 && c->dtype <= 0x43) || (c->dtype >= 0x50 && c->dtype <= 0x53)) || c->rank || !c->width || w5r_kid(r, i, rd2_INDEX) >= 0) return 0;
-    const int sign = c->dtype <= 0x43;
+    const char kind = plain_kind(r, i);
+    *rising = 1;
+    if (!kind) return 0;
     for (uint32_t pk = 0; pk < c->parts; pk++) {
         V5Part p; char e[128]; int64_t col = -1;
         if (v5_part(w5r_core(r), i, pk, &p, e, sizeof e) || !(p.flags & 4) || p.levels < 2) return 0;
@@ -708,13 +744,21 @@ static int w5r_bounds(W5R *r, uint32_t k, __int128 *lo, __int128 *hi) {
         if (col < 0 || !nodes || at + 16 * nodes > p.tables_len) return 0;
         for (uint64_t q = 0; q < nodes; q++) {
             uint64_t a, b; memcpy(&a, p.tables + at + 16 * q, 8); memcpy(&b, p.tables + at + 16 * q + 8, 8);
-            const __int128 x = sign ? (__int128)(int64_t)a : (__int128)a, y = sign ? (__int128)(int64_t)b : (__int128)b;
-            if (!any || x < *lo) *lo = x;
-            if (!any || y > *hi) *hi = y;
+            if (kind == 'f') { double x, y; memcpy(&x, &a, 8); memcpy(&y, &b, 8); if (isnan(x) || isnan(y)) return 0; }
+            if (any && bits_before(kind, a, *hi)) *rising = 0;
+            if (!any || bits_before(kind, a, *lo)) *lo = a;
+            if (!any || bits_before(kind, *hi, b)) *hi = b;
             any = 1;
         }
     }
-    return any != 0;
+    return any ? kind : 0;
+}
+static int w5r_bounds(W5R *r, uint32_t k, __int128 *lo, __int128 *hi) {
+    uint64_t a, b; int rising;
+    const char kind = w5r_ends_of(r, k, &a, &b, &rising);
+    if ((kind != 'i' && kind != 'u') || w5r_dtype(r, k) >= T_DEC) return 0;
+    *lo = kind == 'i' ? (__int128)(int64_t)a : (__int128)a; *hi = kind == 'i' ? (__int128)(int64_t)b : (__int128)b;
+    return 1;
 }
 /* rows of column i whose stored value lies in [low, high], chunks ruled out by the level tables or chunk_mask are not read; ids: only these values */
 static inline int scan(W5R *r, uint32_t i, char kind, int w, Bound lo, Bound hi, const uint8_t *ids, uint64_t nids, const uint8_t *chunk_mask, uint64_t **rows, uint64_t *nrows, char *err, size_t errlen) {
@@ -894,6 +938,55 @@ static int64_t find_place(FindKeep *k, const uint8_t *p, uint64_t n) {
     return -1;
 }
 
+/* what [low, high] is in the stored values of column i, a column of numbers; tu: its unit, -1: none. -> 1, 0: nothing lies in it, -1: the column or the text is none */
+static int find_range(W5R *r, uint32_t i, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, Bound *lo, Bound *hi, int *tu, char *err, size_t errlen) {
+    uint32_t nc;
+    const V5Col *c = &w5r_cols(r, &nc)[i];
+    const uint32_t d = c->dtype;
+    int is_tt = (d == 0x43 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0);
+    if ((!c->width && !is_tt) || c->rank || ((d >= 0xE0 && d < T_DEC) || d == T_TEXT)) return rd2_fail(err, errlen, "find does not take a column of type %s", w5r_type_name(d));
+    int w = is_tt ? 8 : (int)c->width;
+    char kind = d == 0x61 || d == 0x62 || d == 0x63 ? 'f' : (d >= 0x40 && d <= 0x43) || d >= T_DEC ? 'i' : 'u';
+    *lo = *hi = (Bound){kind, 0, 0, 0};
+    __int128 a, b;
+    const int unit = *tu = d == 0x43 ? dt_unit(r, i) : -1;
+    if (unit >= 0) {
+        int ok1, ok2;
+        int64_t x = parse_int(low, ll, &a) ? (int64_t)a : w5_parse_datetime(low, ll, unit, &ok1), y = parse_int(high, hl, &b) ? (int64_t)b : w5_parse_datetime(high, hl, unit, &ok2);
+        if (!parse_int(low, ll, &a) && !ok1) return rd2_fail(err, errlen, "not a date");
+        if (!parse_int(high, hl, &b) && !ok2) return rd2_fail(err, errlen, "not a date");
+        a = x; b = y;
+    } else if (d >= T_DEC) {
+        if (!dec_bound(low, ll, (int)(d - T_DEC), 1, &a) || !dec_bound(high, hl, (int)(d - T_DEC), 0, &b)) return rd2_fail(err, errlen, "not a number");
+    } else if (d >= 0x70 && d <= 0x72) {
+        uint32_t x, y;
+        if (!utf8_one(low, ll, &x) || !utf8_one(high, hl, &y)) return rd2_fail(err, errlen, "a char is one character");
+        a = x; b = y;
+    } else if (kind == 'f') {
+        if (!parse_double(low, ll, &lo->f) || !parse_double(high, hl, &hi->f)) return rd2_fail(err, errlen, "not a number");
+    } else if (d == 0x30) {
+        int x = ll == 4 && !memcmp(low, "true", 4) ? 1 : ll == 5 && !memcmp(low, "false", 5) ? 0 : -1, y = hl == 4 && !memcmp(high, "true", 4) ? 1 : hl == 5 && !memcmp(high, "false", 5) ? 0 : -1;
+        if (x < 0 && !int_bound(low, ll, 1, &a)) return rd2_fail(err, errlen, "not a bool");
+        if (y < 0 && !int_bound(high, hl, 0, &b)) return rd2_fail(err, errlen, "not a bool");
+        if (x >= 0) a = x;
+        if (y >= 0) b = y;
+    } else if (!int_bound(low, ll, 1, &a) || !int_bound(high, hl, 0, &b)) return rd2_fail(err, errlen, "not a number");
+    if (kind == 'i') {
+        __int128 top = w == 8 ? INT64_MAX : ((__int128)1 << (8 * w - 1)) - 1, bot = -top - 1;
+        if (a < bot) a = bot;
+        if (b > top) b = top;
+        if (a > b) return 0;
+        lo->i = (int64_t)a; hi->i = (int64_t)b;
+        if (unit >= 0 && lo->i == INT64_MIN) { if (hi->i == INT64_MIN) return 0; lo->i++; }      /* that value stands for "no time": it is in no range */
+    } else if (kind == 'u') {
+        __int128 top = w == 8 ? (__int128)UINT64_MAX : ((__int128)1 << (8 * w)) - 1;
+        if (a < 0) a = 0;
+        if (b > top) b = top;
+        if (a > b) return 0;
+        lo->u = (uint64_t)a; hi->u = (uint64_t)b;
+    } else if (!(lo->f <= hi->f)) return 0;
+    return 1;
+}
 int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen) {
     *rows = NULL; *n = 0;
     if (k >= w5r_ncols(r)) return rd2_fail(err, errlen, "no such column");
@@ -1080,62 +1173,12 @@ int w5r_find(W5R *r, uint32_t k, const uint8_t *low, uint64_t ll, const uint8_t 
         free(hmask);
         if (rc) return -1;
     } else {
-        int is_tt = (d == 0x43 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0);
-        if ((!c->width && !is_tt) || c->rank || ((d >= 0xE0 && d < T_DEC) || d == T_TEXT)) return rd2_fail(err, errlen, "find does not take a column of type %s", w5r_type_name(d));
-        int w = is_tt ? 8 : (int)c->width;
-        char kind = d == 0x61 || d == 0x62 || d == 0x63 ? 'f' : (d >= 0x40 && d <= 0x43) || d >= T_DEC ? 'i' : 'u';
-        Bound lo = {kind, 0, 0, 0}, hi = {kind, 0, 0, 0};
-        __int128 a, b;
-        int unit = -1;
-        if (d == 0x43) {
-            WJDoc dd; wj_init(&dd);
-            int64_t m = w5r_meta(r, i, &dd);
-            if (m >= 0) {
-                uint64_t *ks, *vs;
-                uint32_t mm = wj_items(&dd, (uint64_t)m, &ks, &vs);
-                static const char *units[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
-                for (uint32_t q = 0; q < mm; q++)
-                    if (dd.node[ks[q]].v.s.b == 8 && !memcmp(dd.text + dd.node[ks[q]].v.s.a, "datetime", 8) && dd.node[vs[q]].t == WJ_STR)
-                        for (int z = 0; z < 10; z++) if (dd.node[vs[q]].v.s.b == strlen(units[z]) && !memcmp(dd.text + dd.node[vs[q]].v.s.a, units[z], strlen(units[z]))) unit = z;
-                free(ks); free(vs);
-            }
-            wj_free(&dd);
-        }
-        if (unit >= 0) {
-            int ok1, ok2;
-            int64_t x = parse_int(low, ll, &a) ? (int64_t)a : w5_parse_datetime(low, ll, unit, &ok1), y = parse_int(high, hl, &b) ? (int64_t)b : w5_parse_datetime(high, hl, unit, &ok2);
-            if (!parse_int(low, ll, &a) && !ok1) return rd2_fail(err, errlen, "not a date");
-            if (!parse_int(high, hl, &b) && !ok2) return rd2_fail(err, errlen, "not a date");
-            a = x; b = y;
-        } else if (d >= T_DEC) {
-            if (!dec_bound(low, ll, (int)(d - T_DEC), 1, &a) || !dec_bound(high, hl, (int)(d - T_DEC), 0, &b)) return rd2_fail(err, errlen, "not a number");
-        } else if (d >= 0x70 && d <= 0x72) {
-            uint32_t x, y;
-            if (!utf8_one(low, ll, &x) || !utf8_one(high, hl, &y)) return rd2_fail(err, errlen, "a char is one character");
-            a = x; b = y;
-        } else if (kind == 'f') {
-            if (!parse_double(low, ll, &lo.f) || !parse_double(high, hl, &hi.f)) return rd2_fail(err, errlen, "not a number");
-        } else if (d == 0x30) {
-            int x = ll == 4 && !memcmp(low, "true", 4) ? 1 : ll == 5 && !memcmp(low, "false", 5) ? 0 : -1, y = hl == 4 && !memcmp(high, "true", 4) ? 1 : hl == 5 && !memcmp(high, "false", 5) ? 0 : -1;
-            if (x < 0 && !int_bound(low, ll, 1, &a)) return rd2_fail(err, errlen, "not a bool");
-            if (y < 0 && !int_bound(high, hl, 0, &b)) return rd2_fail(err, errlen, "not a bool");
-            if (x >= 0) a = x;
-            if (y >= 0) b = y;
-        } else if (!int_bound(low, ll, 1, &a) || !int_bound(high, hl, 0, &b)) return rd2_fail(err, errlen, "not a number");
-        if (kind == 'i') {
-            __int128 top = w == 8 ? INT64_MAX : ((__int128)1 << (8 * w - 1)) - 1, bot = -top - 1;
-            if (a < bot) a = bot;
-            if (b > top) b = top;
-            if (a > b) return 0;
-            lo.i = (int64_t)a; hi.i = (int64_t)b;
-            if (unit >= 0 && lo.i == INT64_MIN) { if (hi.i == INT64_MIN) return 0; lo.i++; }      /* that value stands for "no time": it is in no range */
-        } else if (kind == 'u') {
-            __int128 top = w == 8 ? (__int128)UINT64_MAX : ((__int128)1 << (8 * w)) - 1;
-            if (a < 0) a = 0;
-            if (b > top) b = top;
-            if (a > b) return 0;
-            lo.u = (uint64_t)a; hi.u = (uint64_t)b;
-        } else if (!(lo.f <= hi.f)) return 0;
+        Bound lo, hi;
+        int unit;
+        const int in = find_range(r, i, low, ll, high, hl, &lo, &hi, &unit, err, errlen);
+        if (in < 1) return in;
+        const char kind = lo.k;
+        const int w = d == 0x43 && w5r_kid(r, i, rd2_INDEX) >= 0 ? 8 : (int)c->width;
         uint8_t *hmask = NULL; uint32_t hnchunks = 0;
         if (d == 0x43 && unit >= 0 && w5r_kid(r, i, rd2_INDEX) >= 0 && w5r_kid(r, i, rd2_UNIQUE) >= 0) {
             int xc = w5r_kid(r, i, rd2_INDEX), uc = w5r_kid(r, i, rd2_UNIQUE);

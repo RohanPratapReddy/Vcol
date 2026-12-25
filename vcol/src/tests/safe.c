@@ -356,6 +356,7 @@ TWIST(t_kid_name, c[role(c, n, 1)].name = (uint8_t *)"x"; c[role(c, n, 1)].name_
 TWIST(t_places, c[0].dtype = 0xC0004013u; c[0].elem = 0x43)
 TWIST(t_rank, c[0].dtype = 0xE5)
 TWIST(t_bool_vec, c[0].elem = 0x30)
+TWIST(t_huge, c[0].nshape = 3; c[0].shape[0] = c[0].shape[1] = 1u << 16; c[0].shape[2] = 1u << 10)
 
 static void refused(const char *rule, const char *name, const Tab *t, Twist a, Twist b) {
     char nm[100]; uint64_t n; uint8_t *f = built(t, a, b, NULL, 0, 0, &n);
@@ -465,6 +466,7 @@ static void bad(void) {
     refused("3", "unit", &tim, t_unit, NULL); refused("3", "unit2", &tim, t_unit2, NULL); refused("3", "nulls", &one, t_nulls, NULL); refused("3", "nulls2", &tim, t_nulls, NULL);
     refused("3", "labels", &(Tab){{num("x", 'u', 1, bo, 900, NULL)}, 1}, t_label, NULL); refused("3", "role", &nul, t_role, NULL); refused("3", "kidnulls", &te, t_kid_nulls, NULL);
     refused("3", "kidtype", &nul, t_kid_type, NULL); refused("3", "places", &tim, t_places, NULL); refused("3", "rank", &ve, t_rank, NULL); refused("3", "boolvec", &ve, t_bool_vec, NULL);
+    { Tab none = ve; none.in[0].rows = 0; refused("3", "hugerow", &none, NULL, t_huge); }      /* 0 rows of 4 TiB each: every reader says no */
     /* values */
     uint8_t two_ = 2, hi = 0x80, cc = 0xC3, zz = 0; uint64_t q; int32_t minus = -5; uint32_t sur = 0xD800, big = 0x110000;
     value("bool", (W5In[]){num("b", 'b', 1, bo, 900, NULL)}, 1, 0, 7, &two_, 1, "bool");

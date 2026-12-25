@@ -1021,7 +1021,11 @@ static int keys_hit(W5Many *s, uint32_t col, const W5Map *keys, box_Buf *rows, b
                 any = 1;
             }
             skip = (uint8_t *)edit_xcalloc(nseg);
-            for (uint32_t g = 0; g < nseg; g++) { __int128 a, b; W5R *r = any ? w5set_at(s, grp, g, err, errlen) : NULL; if (any && !r) { free(skip); return -1; } skip[g] = !any || (w5r_bounds(r, s->col_local[col], &a, &b) && (a > hi || b < lo)); }
+            for (uint32_t g = 0; g < nseg; g++) {
+                const W5Bound *w = any && s->gseg ? seg_has(&s->gseg[grp][g], s->col_local[col]) : NULL;      /* the list may rule it out before it is opened */
+                if (w && w->kind < 2 && (w->kind ? hi < (__int128)w->lo || lo > (__int128)w->hi : hi < (__int128)(int64_t)w->lo || lo > (__int128)(int64_t)w->hi)) { skip[g] = 1; continue; }
+                __int128 a, b; W5R *r = any ? w5set_at(s, grp, g, err, errlen) : NULL; if (any && !r) { free(skip); return -1; } skip[g] = !any || (w5r_bounds(r, s->col_local[col], &a, &b) && (a > hi || b < lo));
+            }
         }
     }
     uint32_t g = 0;

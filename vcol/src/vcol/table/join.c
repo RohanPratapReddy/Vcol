@@ -85,7 +85,7 @@ static int join_file(const char *path, const W5Trailer *t, const uint8_t *gone, 
     char *tmp = tmp_name(path, "new");
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
     W5Seg *seg = (W5Seg *)edit_xcalloc(((size_t)t->nseg + f->n) * sizeof *seg);
-    int from = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), to = v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644), rc = from < 0 || to < 0;
+    int from = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), to = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644), rc = from < 0 || to < 0;
     uint64_t pos = 0; uint32_t n = 0;
     for (uint32_t k = 0; k < t->nseg && !rc; k++) {
         uint32_t q = 0;
@@ -104,7 +104,7 @@ static int join_file(const char *path, const W5Trailer *t, const uint8_t *gone, 
         pos += pad;
         if (!rc && fd != from) { uint8_t foot[FOOT]; rc = fec_read_all(fd, foot, FOOT, s.len - FOOT); s.footer_crc = box_crc(foot, FOOT); }
         if (fd >= 0 && fd != from) v9_close_fd(fd);
-        s.off = pos; pos += s.len; seg[n++] = s;
+        s.off = pos; pos += s.len; memset(&s.page, 0, sizeof s.page); seg[n++] = s;      /* a new file: no page of its list is there yet */
     }
     uint64_t end = 0;
     if (!rc) rc = box_list(to, pos, seg, n, t->ngroups, t->rows, 1, seg[0].len, NULL, &end);

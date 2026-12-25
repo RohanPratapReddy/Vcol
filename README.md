@@ -45,6 +45,7 @@ Every file starts with a self-identifying 56-byte prefix followed by a 3-section
   - **Tensors & media:** arrays, tensors (GS-RVQ / patch codecs), images, audio, and video.
 - **Zero-rewrite appends & atomic mutations**
   - Append rows (`w5_append`) as new container segments and new columns (`w5_append_columns`) as new column groups without rewriting existing bytes.
+  - The list of segments stands in pages with the smallest and largest value of up to 8 columns, so an append writes only the pages that changed, and a search by number or time passes over segments without opening them.
   - Atomic mutations: `w5_update`, `w5_delete`, `w5_delete_rows` (sparse IDs), `w5_upsert` (key-based merge/dedup), `w5_compact`, and crash recovery (`w5box_repair`).
 - **Changes & versions**
   - Every change is appended as a small segment under one trailer: it happens at once or not at all. A fold (`w5_compact`, or by itself) writes the table again without them.

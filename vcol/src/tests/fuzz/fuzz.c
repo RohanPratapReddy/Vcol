@@ -376,12 +376,30 @@ static void look(char kind) {
     vdb_result_free(q); wjb_free(&w); wjb_free(&r);
     (void)vdb_close(d, e, sizeof e);
 }
+/* a file of segments: its list, the bounds, searches over them, the chain, one more segment behind it, a repair */
+static void parts(char kind) {
+    char e[300], st[100]; uint64_t cut, rows; W5Trailer t; W5State now;
+    if (!w5box_trailer(path, &t, e, sizeof e)) w5box_trailer_free(&t);
+    W5Many *s = w5set_open(path, 2, e, sizeof e);
+    if (s) {
+        static const char *const from[] = {"0", "100", "1700000000000000", "-5"}, *const to[] = {"0", "9000", "1700000001000000", "1e300"};
+        for (uint32_t c = 0; c < 8; c++) for (int k = 0; k < 4; k++) { uint64_t *at = NULL, hits = 0; if (!w5set_find(s, c, (const uint8_t *)from[k], strlen(from[k]), (const uint8_t *)to[k], strlen(to[k]), &at, &hits, e, sizeof e)) free(at); }
+        (void)w5set_verify(s, e, sizeof e); w5set_close(s);
+    }
+    (void)w5box_verify_chain(path, NULL, NULL, &rows, e, sizeof e);
+    if ((kind & 2) && !w5box_state(path, &now, e, sizeof e)) {
+        int64_t x[3] = {1, 2, 3}; W5In in = {.name = (const uint8_t *)"id", .name_len = 2, .rows = 3, .values = x, .kind = W5I_NUMBERS, .nk = 'i', .nw = 8}; W5Write w; w5_write_defaults(&w); w.level = 1; w.threads = 1;
+        free(now.seg); (void)w5_append(path, &in, 1, &w, NULL, e, sizeof e);
+    }
+    (void)w5box_repair(path, 1, NULL, st, sizeof st, &cut, e, sizeof e);
+}
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     char e[300];
     if (n < 2) return 0;
     name_it(); v9_set_default_limit(1 << 24); clean(); put(path, d, n - 1);
     look((char)d[n - 1]);
     if (vdb_is(path) == 1) (void)v5c_db_verify(path, e, sizeof e);
+    if (w5box_is(path) == 1) parts((char)d[n - 1]);
     clean();
     return 0;
 }

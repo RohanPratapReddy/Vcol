@@ -5,7 +5,7 @@
  * A saved scope never acts by itself. Asking for a value that was not kept is an error ("not kept"), never a guess. This is about versions of the DATA in a file;
  * the version of the file format is the trailer version and the footer version (.dmp/SPEC.md).
  *
- * IN THE FILE (SPEC 15.4 and 19.13, trailer version 4)
+ * IN THE FILE (SPEC 15.4 and 19.13, trailer version 6, in older files 4)
  *     [ data segments ][ change images ][ history images ][ list | trailer ]
  *     change image    flag 1. What an update, delete, insert, append, new or dropped column did. Appended, so nothing in the file moves; the trailer makes it count
  *     history image   flag 2. Old values of versioned changes, written by a fold
@@ -23,7 +23,7 @@
  *     5 for callers w5_versions, w5_versions_drop, w5_versions_pack, w5_scope_save/drop, w5_scopes, w5_diff, w5_restore, w5set_version, w5set_kept, w5set_row_ids */
 
 /* ---------------------------------------------------------------- changes and versions (SPEC section 15.4)
- * A file with trailer version 4 holds, besides its data segments, small images that say what was changed (flag 1: a change not yet folded in, flag 2: history).
+ * A file with changes holds, besides its data segments, small images that say what was changed (flag 1: a change not yet folded in, flag 2: history).
  * Together with the data segments added later they are a log. Rows are named by their number in the table as it was when the change was made, so the log can
  * be played forwards over the data (changes) or backwards (history). What a reader sees is then: runs of stored rows, and for every column the cells that
  * come from somewhere else than its stored rows. Stored rows are numbered as in the data segments; rows that are only in an image get numbers after them. */

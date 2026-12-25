@@ -29,12 +29,14 @@ typedef int vdb_part_of_vcol_c;
 #define VWL_SMALL (1ull << 20)                                       /* larger changes go straight to the file */
 
 typedef struct { uint64_t off; uint32_t n, crc; int dirty; } VrPage;
-typedef struct { uint64_t off, len; } VrSpan;
+#define VR_SPANS 256                                                 /* dead ranges in a page */
+typedef struct { uint64_t off, len; W5Page page; } VrSpan;
 struct VRules;
 typedef struct {
-    uint8_t id[16]; uint32_t no, parent; uint64_t gen, rows, list_off; uint32_t nseg, ngroups, list_crc, head_crc; uint64_t head_off; uint32_t head_len, flags; uint64_t live, hash;
+    uint8_t id[16]; uint32_t no, parent; uint64_t gen, rows, list_off; uint32_t nseg, ngroups, list_crc, head_crc; uint64_t head_off; uint32_t head_len, npages; uint64_t live, hash;      /* npages: of the segment list, 0: it is in one piece, as in file roots of version 1 */
     W5Seg *seg; uint8_t *head; char *name; uint32_t page; int segs_in, dirty, bumped, head_new, staged;      /* staged: segments of this change, for the WAL */
     struct VRules *rules;
+    W5Page *list; uint32_t nlist;                                    /* the pages of its segment list that stand in the file, by offset: their bounds are values too, so they are wiped like segments */
 } VrTab;
 typedef struct {
     uint8_t id[16]; uint32_t no, flags; uint64_t gen, root_off; uint32_t root_len, root_crc; uint64_t live, hash;
@@ -43,9 +45,9 @@ typedef struct {
 } VrDb;
 typedef struct VReg {
     int fd, walfd, rfd; uint64_t ino, end, gen;                           /* end: of the state shown here; what lies behind it is not finished */
-    uint8_t id[16]; uint32_t next_db, flags, head_len; uint8_t *head; uint64_t dead, salt;
+    uint8_t id[16]; uint32_t ver, next_db, flags, head_len; uint8_t *head; uint64_t dead, salt;
     VrDb *db; uint32_t ndb; VrPage *pg; uint32_t npg;
-    VrSpan *gone; uint32_t ngone;                                    /* dead segments that may still hold old values */
+    VrSpan *gone; uint32_t ngone;                                    /* dead segments that may still hold old values, by offset */
     uint64_t freed;                                                  /* bytes that became dead since the last commit */
     int wal_new;                                                     /* 1: the WAL is still called .wal.new */
     uint64_t wal_end, wal_txn, wal_first; uint32_t wal_crc;
@@ -165,7 +167,7 @@ static int vr_is(const char *path) {
 int vdb_is(const char *path) { return path && vr_is(path); }
 
 static void vrules_free(struct VRules *r);
-static void vr_tab_free(VrTab *t) { free(t->seg); free(t->head); free(t->name); vrules_free(t->rules); }
+static void vr_tab_free(VrTab *t) { free(t->seg); free(t->list); free(t->head); free(t->name); vrules_free(t->rules); }
 static void vr_db_free(VrDb *d) { for (uint32_t k = 0; k < d->nt; k++) vr_tab_free(&d->t[k]); free(d->t); free(d->pg); free(d->head); free(d->name); }
 static VReg *vr_none(void) { VReg *r = (VReg *)edit_xcalloc(sizeof *r); r->fd = r->rfd = r->walfd = -1; return r; }      /* 0 is a handle like any other: vr_free would close that of somebody else */
 static void vr_free(VReg *r) {
@@ -221,8 +223,8 @@ static int vr_db_in(const VReg *r, VrDb *d, char *err, size_t errlen) {
             VrTab *t = &d->t[at];
             memcpy(t->id, x, 16); t->no = box_g32(x + 16); t->parent = box_g32(x + 20); t->gen = box_g64(x + 24); t->rows = box_g64(x + 32); t->list_off = box_g64(x + 40);
             t->nseg = box_g32(x + 48); t->ngroups = box_g32(x + 52); t->list_crc = box_g32(x + 56); t->head_crc = box_g32(x + 60); t->head_off = box_g64(x + 64);
-            t->head_len = box_g32(x + 72); t->flags = box_g32(x + 76); t->live = box_g64(x + 80); t->hash = box_g64(x + 88); t->page = p;
-            if (t->no >= d->next_table || (at && t->no <= d->t[at - 1].no) || t->flags || !t->nseg != !t->rows || !t->nseg != !t->list_off || (t->nseg && (!t->ngroups || t->ngroups > t->nseg))) { free(e); free(b); return VR_BAD("bad entry of a table"); }
+            t->head_len = box_g32(x + 72); t->npages = box_g32(x + 76); t->live = box_g64(x + 80); t->hash = box_g64(x + 88); t->page = p;
+            if (t->no >= d->next_table || (at && t->no <= d->t[at - 1].no) || t->npages > (r->ver < 2 ? 0 : t->nseg) || !t->nseg != !t->rows || !t->nseg != !t->list_off || (t->nseg && (!t->ngroups || t->ngroups > t->nseg))) { free(e); free(b); return VR_BAD("bad entry of a table"); }
             d->nt = ++at;
         }
         free(e);
@@ -243,18 +245,31 @@ static int vr_head(const VReg *r, VrTab *t, char *err, size_t errlen) {
     free(t->head); t->head = h;
     return VU_OK;
 }
+static int cmp_page(const void *a, const void *b) { const W5Page *x = (const W5Page *)a, *y = (const W5Page *)b; return x->off < y->off ? -1 : x->off > y->off; }
+/* the pages its segments stand in, by offset; free() */
+static W5Page *vr_pages(const VrTab *t, uint32_t *n) {
+    W5Page *p = (W5Page *)edit_xmalloc(((size_t)t->nseg + 1) * sizeof *p);
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < t->nseg; k++) if (t->seg[k].page.off && (!m || p[m - 1].off != t->seg[k].page.off)) p[m++] = t->seg[k].page;
+    qsort(p, m, sizeof *p, cmp_page);
+    *n = m;
+    return p;
+}
 static int vr_segs(const VReg *r, VrTab *t, char *err, size_t errlen) {
     if (t->segs_in) return VU_OK;
     if (t->nseg) {
-        uint8_t *e = vr_get(r, t->list_off, (uint64_t)t->nseg * ENTRY, t->list_crc, "a segment list", err, errlen);
+        const uint64_t len = t->npages ? (uint64_t)t->npages * PAGE_REF : (uint64_t)t->nseg * ENTRY;
+        uint8_t *e = vr_get(r, t->list_off, len, t->list_crc, "a segment list", err, errlen);
         if (!e) return VU_E_CORRUPT;
         t->seg = (W5Seg *)edit_xcalloc(((size_t)t->nseg + 1) * sizeof *t->seg);
+        if (t->npages && segs_load(NULL, r->fd, r->end, e, t->npages, t->seg, t->nseg, err, errlen)) { free(e); free(t->seg); t->seg = NULL; return VU_E_CORRUPT; }
         for (uint32_t k = 0; k < t->nseg; k++) {
             const uint8_t *x = e + (uint64_t)k * ENTRY; W5Seg *s = &t->seg[k];
-            s->off = box_g64(x); s->len = box_g64(x + 8); s->row_start = box_g64(x + 16); s->nrows = box_g64(x + 24); s->group = box_g32(x + 32); s->flags = box_g32(x + 36); s->footer_crc = box_g32(x + 40);
-            if (box_g32(x + 44) || s->flags > 2 || (s->flags && (s->group || s->row_start)) || (!k && s->flags) || s->off % 8 || s->len < 56 + 32 + FOOT || s->off > r->end || s->len > r->end - s->off || !s->nrows || s->group >= t->ngroups) { free(e); return VR_BAD("bad segment entry"); }
+            if (!t->npages) seg_entry(x, s);
+            if ((!t->npages && box_g32(x + 44)) || s->flags > 2 || (s->flags && (s->group || s->row_start)) || (!k && s->flags) || s->off % 8 || s->len < 56 + 32 + FOOT || s->off > r->end || s->len > r->end - s->off || !s->nrows || s->group >= t->ngroups) { free(e); return VR_BAD("bad segment entry"); }
         }
-        free(e);
+        free(e); free(t->list);
+        t->list = vr_pages(t, &t->nlist);
     }
     t->segs_in = 1;
     return VU_OK;
@@ -262,26 +277,14 @@ static int vr_segs(const VReg *r, VrTab *t, char *err, size_t errlen) {
 /* the groups tile the rows, no two segments overlap, every footer is the one the list means */
 static int vr_segs_ok(const VReg *r, const VrTab *t, char *err, size_t errlen) {
     if (!t->nseg) return VU_OK;
-    W5Seg *by = (W5Seg *)edit_xmalloc((size_t)t->nseg * sizeof *by);
-    int rc = VU_OK;
-    uint32_t n = 0;
-    for (uint32_t k = 0; k < t->nseg; k++) if (!t->seg[k].reserved) by[n++] = t->seg[k];
-    qsort(by, n, sizeof *by, cmp_off);
-    for (uint32_t k = 1; k < n && !rc; k++) if (by[k - 1].off + by[k - 1].len > by[k].off) rc = VR_BAD("segments overlap");
-    memcpy(by, t->seg, (size_t)t->nseg * sizeof *by);
-    qsort(by, t->nseg, sizeof *by, cmp_row);
-    for (uint32_t g = 0; g < t->ngroups && !rc; g++) {
-        uint64_t pos = 0;
-        for (uint32_t k = 0; k < t->nseg && !rc; k++) { if (by[k].flags || by[k].group != g) continue; if (by[k].row_start != pos) rc = VR_BAD("a group's segments do not tile the rows"); pos += by[k].nrows; }
-        if (!rc && pos != t->rows) rc = VR_BAD("a group does not cover every row");
-    }
+    const char *wrong = segs_wrong(t->seg, t->nseg, t->ngroups, t->rows);
+    int rc = wrong ? VR_BAD("%s", wrong) : VU_OK;
     for (uint32_t k = 0; k < t->nseg && !rc; k++) {
         uint8_t f[FOOT];
         const W5Seg *s = &t->seg[k];
         if (fec_read_all(s->reserved ? r->walfd : r->fd, f, FOOT, s->off + s->len - FOOT)) rc = vu_fail(err, errlen, VU_E_IO, "a segment cannot be read");
         else if (box_crc(f, FOOT) != s->footer_crc) rc = VR_BAD("segment footer does not match the list");
     }
-    free(by);
     return rc;
 }
 static VrDb *vr_find_db_no(const VReg *r, uint32_t no) { for (uint32_t k = 0; k < r->ndb; k++) if (r->db[k].no == no) return &r->db[k]; return NULL; }
@@ -471,6 +474,26 @@ static int vwl_replay(const char *file, VReg *r, uint64_t most, char *err, size_
     return rc;
 }
 
+/* the dead ranges: np pages of a root of version 2, by offset, none over another */
+static int vr_spans(VReg *r, const uint8_t *ref, uint32_t np, char *err, size_t errlen) {
+    uint64_t to = 0;
+    for (uint32_t p = 0; p < np; p++, ref += 16) {
+        W5Page g = {box_g64(ref), 0, box_g32(ref + 8), box_g32(ref + 12), 0};
+        g.len = g.n * 16;
+        uint8_t *e = g.n && g.n <= VR_SPANS ? vr_get(r, g.off, g.len, g.crc, "a page of dead ranges", err, errlen) : NULL;
+        if (!e) return g.n && g.n <= VR_SPANS ? VU_E_CORRUPT : VR_BAD("bad page of dead ranges");
+        r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + g.n) * sizeof *r->gone);
+        for (uint32_t k = 0; k < g.n; k++) {
+            const VrSpan s = {box_g64(e + 16 * k), box_g64(e + 16 * k + 8), g};
+            if (s.off < to || !s.len || s.off > r->end || s.len > r->end - s.off) { free(e); return VR_BAD("bad dead range"); }
+            to = s.off + s.len;
+            r->gone[r->ngone++] = s;
+        }
+        free(e);
+    }
+    return VU_OK;
+}
+static int vt_cmp_span(const void *a, const void *b);
 static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
     const VSnap *sn = vt_snap && !strcmp(vt_snap->file, file) ? vt_snap : NULL;
     VReg *r = vr_none();
@@ -485,12 +508,13 @@ static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
     if (fec_read_all(r->fd, t, 72, r->end - 72)) { VU_SYS(file); goto bad; }
     uint32_t ndb = box_g32(t + 40), at = 0;
     r->npg = box_g32(t + 44); r->gen = box_g64(t + 16);
-    uint64_t root = box_g64(t + 32), rlen = 64 + 16ull * r->npg;
-    if (memcmp(t, "VCLT", 4) || box_g16(t + 4) != 5 || box_crc(t, 60) != box_g32(t + 60) || box_g16(t + 6) || box_g64(t + 8) != r->end || box_g64(t + 48) || !ndb || ndb > (uint64_t)r->npg * VR_PAGE) { VR_BAD("bad trailer of a database file"); goto bad; }
+    uint64_t root = box_g64(t + 32), rlen = 64 + 16ull * ((uint64_t)r->npg + box_g32(t + 48));      /* behind the pages of databases those of dead ranges */
+    if (memcmp(t, "VCLT", 4) || box_g16(t + 4) != 5 || box_crc(t, 60) != box_g32(t + 60) || box_g16(t + 6) || box_g64(t + 8) != r->end || box_g32(t + 52) || !ndb || ndb > (uint64_t)r->npg * VR_PAGE) { VR_BAD("bad trailer of a database file"); goto bad; }
     if (!(b = vr_get(r, root, rlen, box_g32(t + 56), "the file root", err, errlen))) goto bad;
     memcpy(r->id, b + 8, 16);
+    r->ver = box_g32(b + 4);
     r->next_db = box_g32(b + 24); r->flags = box_g32(b + 28); r->head_len = box_g32(b + 40); r->dead = box_g64(b + 48); r->salt = box_g64(b + 56);
-    if (memcmp(b, "VREG", 4) || box_g32(b + 4) != 1 || r->flags > 1 || r->head_len > 64 * VR_JSON_MAX) { VR_BAD("bad file root"); goto bad; }
+    if (memcmp(b, "VREG", 4) || r->ver < 1 || r->ver > 2 || (r->ver < 2 && box_g32(t + 48)) || r->flags > 1 || r->head_len > 64 * VR_JSON_MAX) { VR_BAD("bad file root"); goto bad; }
     if (!(r->head = vr_get(r, box_g64(b + 32), r->head_len, box_g32(b + 44), "the file head", err, errlen))) goto bad;
     r->pg = (VrPage *)edit_xcalloc(((size_t)r->npg + 1) * sizeof *r->pg);
     r->db = (VrDb *)edit_xcalloc(((size_t)ndb + 1) * sizeof *r->db);
@@ -510,7 +534,8 @@ static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
         free(e);
     }
     if (at != ndb) { VR_BAD("bad trailer: the number of databases does not fit"); goto bad; }
-    {
+    if (r->ver > 1) { if (vr_spans(r, b + 64 + 16ull * r->npg, box_g32(t + 48), err, errlen)) goto bad; }
+    else {                                                           /* version 1: a member of the head, in any order */
         WJDoc d; wj_init(&d);
         int64_t x = wj_parse(&d, r->head, r->head_len), g = ov_get(&d, x, "dead");
         int ok = x >= 0;
@@ -519,11 +544,12 @@ static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
             r->gone = (VrSpan *)edit_xmalloc(((size_t)d.node[g].n + 1) * sizeof *r->gone);
             for (uint32_t k = 0; k < d.node[g].n && ok; k++, c = wj_next(&d, c)) {
                 ok = d.node[c].t == WJ_ARR && d.node[c].n == 2 && d.node[c + 1].t == WJ_INT && d.node[c + 2].t == WJ_INT && d.node[c + 1].v.i >= 0 && d.node[c + 2].v.i > 0;
-                if (ok) { r->gone[k] = (VrSpan){(uint64_t)d.node[c + 1].v.i, (uint64_t)d.node[c + 2].v.i}; r->ngone = k + 1; ok = r->gone[k].off <= r->end && r->gone[k].len <= r->end - r->gone[k].off; }
+                if (ok) { r->gone[k] = (VrSpan){.off = (uint64_t)d.node[c + 1].v.i, .len = (uint64_t)d.node[c + 2].v.i}; r->ngone = k + 1; ok = r->gone[k].off <= r->end && r->gone[k].len <= r->end - r->gone[k].off; }
             }
         }
         wj_free(&d);
         if (!ok) { VR_BAD("bad file head"); goto bad; }
+        if (r->ngone) qsort(r->gone, r->ngone, sizeof *r->gone, vt_cmp_span);
     }
     if (r->salt && vwl_replay(file, r, sn ? sn->wal_end : 0, err, errlen)) goto bad;
     if (r->salt && !sn && !rw) {                                     /* was the WAL emptied meanwhile? Then its records may have been wiped while they were read, and look like its end */
@@ -648,22 +674,55 @@ static void vr_head_member(VrTab *t, const char *key, const char *val, uint64_t 
 static int vt_wiped(int fd, const VrSpan *g);
 static void vr_gone(VReg *r, uint64_t off, uint64_t len) {
     r->freed += len;
-    for (uint32_t k = r->ngone; k-- > 0 && len;) {                   /* neighbours become one: the list is written with every commit. Not one that is wiped already: the new bytes would pass for wiped too */
-        VrSpan *g = &r->gone[k];
-        if ((g->off + g->len != off && off + len != g->off) || vt_wiped(r->fd, g)) continue;
-        if (g->off < off) off = g->off;
-        len += g->len;
-        *g = r->gone[--r->ngone];
-        k = r->ngone;                                                /* what it is now may touch another one */
-    }
     if (!len) return;
-    r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone);
-    r->gone[r->ngone++] = (VrSpan){off, len};
+    uint32_t a = 0, z = r->ngone;                                    /* it goes before a */
+    while (a < z) { const uint32_t m = a + (z - a) / 2; if (r->gone[m].off < off) a = m + 1; else z = m; }
+    /* neighbours become one. Not one that is wiped already: the new bytes would pass for wiped too */
+    const int left = a && r->gone[a - 1].off + r->gone[a - 1].len == off && !vt_wiped(r->fd, &r->gone[a - 1]);
+    const int right = a < r->ngone && off + len == r->gone[a].off && !vt_wiped(r->fd, &r->gone[a]);
+    if (left) { off = r->gone[a - 1].off; len += r->gone[a - 1].len; }
+    if (right) len += r->gone[a].len;
+    if (left && right) memmove(&r->gone[a], &r->gone[a + 1], (size_t)(--r->ngone - a) * sizeof *r->gone);
+    if (left) a--;
+    else if (!right) {
+        r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone);
+        memmove(&r->gone[a + 1], &r->gone[a], (size_t)(r->ngone++ - a) * sizeof *r->gone);
+    }
+    r->gone[a] = (VrSpan){.off = off, .len = len};
+}
+/* the pages of dead ranges that changed; ref: 16 bytes for each page, free() */
+static int vr_spans_put(VReg *r, int fd, uint64_t *pos, uint8_t **ref, uint32_t *np) {
+    PageRun *run = page_runs(r->gone ? &r->gone->page : NULL, sizeof *r->gone, r->ngone, VR_SPANS, np);
+    uint8_t *o = *ref = (uint8_t *)edit_xcalloc((size_t)*np * 16 + 1), b[VR_SPANS * 16];
+    int rc = 0;
+    for (uint32_t k = 0; k < *np && !rc; k++, o += 16) {
+        VrSpan *g = &r->gone[run[k].at];
+        const uint32_t n = run[k].n;
+        for (uint32_t q = 0; q < n; q++) { memcpy(b + 16 * q, &g[q].off, 8); memcpy(b + 16 * q + 8, &g[q].len, 8); }
+        W5Page p = {0, n * 16, n, box_crc(b, (uint64_t)n * 16), 0};
+        if (run[k].old && g->page.crc == p.crc) p = g->page; else rc = vr_put(fd, pos, b, (uint64_t)n * 16, &p.off);
+        for (uint32_t q = 0; q < n; q++) g[q].page = p;
+        memcpy(o, &p.off, 8); memcpy(o + 8, &n, 4); memcpy(o + 12, &p.crc, 4);
+    }
+    free(run);
+    return rc;
+}
+/* the pages of its list that no segment stands in any more are dead */
+static void vr_list_go(VReg *r, VrTab *t) {
+    uint32_t n, q = 0;
+    W5Page *now = vr_pages(t, &n);
+    for (uint32_t k = 0; k < t->nlist; k++) {
+        while (q < n && now[q].off < t->list[k].off) q++;
+        if (q == n || now[q].off != t->list[k].off) vr_gone(r, t->list[k].off, t->list[k].len);
+    }
+    free(t->list);
+    t->list = now; t->nlist = n;
 }
 /* the segments of the table are not needed any more */
 static void vr_let_go(VReg *r, VrTab *t) {
     for (uint32_t k = 0; k < t->nseg; k++) if (!t->seg[k].reserved) vr_gone(r, t->seg[k].off, t->seg[k].len);
-    t->nseg = t->ngroups = t->staged = 0; t->rows = t->live = 0; t->list_off = 0;
+    t->nseg = t->ngroups = t->staged = 0; t->rows = t->live = 0; t->list_off = 0; t->npages = 0;
+    vr_list_go(r, t);
 }
 static void vr_drop_tab(VReg *r, VrDb *d, VrTab *t) {
     vr_let_go(r, t);
@@ -682,7 +741,7 @@ static void vr_squeeze(VrPage *pg, uint32_t *npg, const uint32_t *count, uint32_
 /* everything that changed, then the trailer. prev: the end of the state before, 0: none. On success r describes what is on the disk */
 static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, size_t errlen) {
     uint64_t live = 0, off;
-    uint8_t *b = NULL;
+    uint8_t *b = NULL, *dead = NULL;
     int rc = VU_E_IO;
     for (uint32_t k = 0; k < r->ndb; k++) {
         VrDb *d = &r->db[k];
@@ -695,16 +754,13 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
                 if (!t->dirty) continue;
                 if (t->nseg && !t->seg) {}                            /* the list was not read, so it is the one on the disk */
                 else if (t->nseg) {
-                    uint8_t *e = (uint8_t *)edit_xcalloc((size_t)t->nseg * ENTRY);
-                    for (uint32_t z = 0; z < t->nseg; z++) {
-                        const W5Seg *s = &t->seg[z]; uint8_t *x = e + (uint64_t)z * ENTRY;
-                        memcpy(x, &s->off, 8); memcpy(x + 8, &s->len, 8); memcpy(x + 16, &s->row_start, 8); memcpy(x + 24, &s->nrows, 8); memcpy(x + 32, &s->group, 4); memcpy(x + 36, &s->flags, 4); memcpy(x + 40, &s->footer_crc, 4);
-                    }
-                    t->list_crc = box_crc(e, (uint64_t)t->nseg * ENTRY);
-                    int bad = vr_put(fd, pos, e, (uint64_t)t->nseg * ENTRY, &t->list_off);
+                    uint8_t *e = NULL;
+                    int bad = vr_put(fd, pos, "", 0, &off) || segs_save(fd, pos, t->seg, t->nseg, &e, &t->npages);
+                    if (!bad) { t->list_crc = box_crc(e, (uint64_t)t->npages * PAGE_REF); bad = vr_put(fd, pos, e, (uint64_t)t->npages * PAGE_REF, &t->list_off); }
                     free(e);
                     if (bad) { free(cnt); free(to); goto io; }
-                } else { t->list_off = 0; t->list_crc = 0; t->ngroups = 0; }
+                    vr_list_go(r, t);
+                } else { t->list_off = 0; t->list_crc = 0; t->ngroups = 0; t->npages = 0; }
                 if (t->head_new) { t->head_crc = box_crc(t->head, t->head_len); if (vr_put(fd, pos, t->head, t->head_len, &t->head_off)) { free(cnt); free(to); goto io; } }
             }
             vr_squeeze(d->pg, &d->npg, cnt, to);
@@ -717,7 +773,7 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
                     const VrTab *t = &d->t[at + q]; uint8_t *x = e + q * VR_TABE;
                     memcpy(x, t->id, 16); memcpy(x + 16, &t->no, 4); memcpy(x + 20, &t->parent, 4); memcpy(x + 24, &t->gen, 8); memcpy(x + 32, &t->rows, 8); memcpy(x + 40, &t->list_off, 8);
                     memcpy(x + 48, &t->nseg, 4); memcpy(x + 52, &t->ngroups, 4); memcpy(x + 56, &t->list_crc, 4); memcpy(x + 60, &t->head_crc, 4); memcpy(x + 64, &t->head_off, 8);
-                    memcpy(x + 72, &t->head_len, 4); memcpy(x + 76, &t->flags, 4); memcpy(x + 80, &t->live, 8); memcpy(x + 88, &t->hash, 8);
+                    memcpy(x + 72, &t->head_len, 4); memcpy(x + 76, &t->npages, 4); memcpy(x + 80, &t->live, 8); memcpy(x + 88, &t->hash, 8);
                 }
                 d->pg[p].crc = box_crc(e, (uint64_t)d->pg[p].n * VR_TABE);
                 if (vr_put(fd, pos, e, (uint64_t)d->pg[p].n * VR_TABE, &d->pg[p].off)) goto io;
@@ -754,34 +810,33 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
         if (vr_put(fd, pos, e, (uint64_t)r->pg[p].n * VR_DBE, &r->pg[p].off)) goto io;
     }
     {
-        WJBuf g = {0}, h = {0};
-        vu_s(&g, "[");
-        for (uint32_t k = 0; k < r->ngone; k++) vu_f(&g, k ? ",[%llu,%llu]" : "[%llu,%llu]", VU_U(r->gone[k].off), VU_U(r->gone[k].len));
-        vu_s(&g, "]");
-        vj_set(r->head ? r->head : (const uint8_t *)"{}", r->head ? r->head_len : 2, "dead", r->ngone ? (const char *)g.p : NULL, g.n, &h);
-        free(g.p); free(r->head);
+        WJBuf h = {0};                                               /* roots of version 1 had the dead ranges in there */
+        vj_set(r->head ? r->head : (const uint8_t *)"{}", r->head ? r->head_len : 2, "dead", NULL, 0, &h);
+        free(r->head);
         r->head = h.p; r->head_len = (uint32_t)h.n;
     }
-    if (vr_put(fd, pos, r->head, r->head_len, &off)) goto io;
+    uint32_t ndead = 0;
+    if (vr_spans_put(r, fd, pos, &dead, &ndead) || vr_put(fd, pos, r->head, r->head_len, &off)) goto io;
     {
-        uint32_t one = 1, hc = box_crc(r->head, r->head_len), rlen = 64 + 16 * r->npg;
+        uint32_t two = 2, hc = box_crc(r->head, r->head_len), rlen = 64 + 16 * (r->npg + ndead);
         r->dead = *pos > live + VCOL_HDR_PREFIX_LEN ? *pos - live - VCOL_HDR_PREFIX_LEN : 0;      /* old registries count as well */
         b = (uint8_t *)edit_xcalloc(rlen);
-        memcpy(b, "VREG", 4); memcpy(b + 4, &one, 4); memcpy(b + 8, r->id, 16); memcpy(b + 24, &r->next_db, 4); memcpy(b + 28, &r->flags, 4); memcpy(b + 32, &off, 8); memcpy(b + 40, &r->head_len, 4); memcpy(b + 44, &hc, 4);
+        memcpy(b, "VREG", 4); memcpy(b + 4, &two, 4); memcpy(b + 8, r->id, 16); memcpy(b + 24, &r->next_db, 4); memcpy(b + 28, &r->flags, 4); memcpy(b + 32, &off, 8); memcpy(b + 40, &r->head_len, 4); memcpy(b + 44, &hc, 4);
         memcpy(b + 48, &r->dead, 8); memcpy(b + 56, &r->salt, 8);
         for (uint32_t p = 0; p < r->npg; p++) { memcpy(b + 64 + 16ull * p, &r->pg[p].off, 8); memcpy(b + 72 + 16ull * p, &r->pg[p].n, 4); memcpy(b + 76 + 16ull * p, &r->pg[p].crc, 4); }
+        memcpy(b + 64 + 16ull * r->npg, dead, 16ull * ndead);
         if (vr_put(fd, pos, b, rlen, &off)) goto io;
         uint32_t rc32 = box_crc(b, rlen);
         uint8_t t[72] = {0}, pad[8] = {0};
         uint16_t ver = 5;
         uint64_t gap = (8 - *pos % 8) % 8, end = *pos + gap + 72, gen = r->gen + 1;
-        memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &off, 8); memcpy(t + 40, &r->ndb, 4); memcpy(t + 44, &r->npg, 4);
+        memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &off, 8); memcpy(t + 40, &r->ndb, 4); memcpy(t + 44, &r->npg, 4); memcpy(t + 48, &ndead, 4);
         memcpy(t + 56, &rc32, 4);
         uint32_t tc = box_crc(t, 60);
         memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
         /* everything the trailer names is on the disk before the trailer is */
         if ((gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || wall(fd, t, 72, end - 72) || v9_fsync(fd)) goto io;
-        *pos = end; r->end = end; r->gen = gen;
+        *pos = end; r->end = end; r->gen = gen; r->ver = 2;
     }
     for (uint32_t k = 0; k < r->npg; k++) r->pg[k].dirty = 0;
     for (uint32_t k = 0; k < r->ndb; k++) {
@@ -790,12 +845,12 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
         for (uint32_t q = 0; q < d->npg; q++) d->pg[q].dirty = 0;
         d->dirty = d->bumped = d->head_new = 0;
     }
-    free(b);
+    free(b); free(dead);
     return VU_OK;
 io:
     rc = vu_classify(errno, NULL);
     vu_fail(err, errlen, rc, "the registry cannot be written: %s", strerror(errno));
-    free(b);
+    free(b); free(dead);
     return rc;
 }
 
@@ -1335,7 +1390,7 @@ static int vt_replace(const char *path, const char *tmp, char *err, size_t errle
         for (uint32_t k = 0; k < st.nseg && !rc; k++) {
             W5Seg s = st.seg[k];
             if (vr_put(x->r->fd, &x->pos, m.p + s.off, s.len, &s.off)) rc = VU_SYS(x->file);
-            s.reserved = 0;
+            s.reserved = 0; memset(&s.page, 0, sizeof s.page);
             t->seg[t->nseg++] = s; t->live += s.len;
         }
         t->rows = st.rows; t->ngroups = st.ngroups;
@@ -2561,10 +2616,10 @@ static int vt_data_ok(const char *file, const VReg *r, VrDb *d, VrTab *t, char *
     char *a = vdb_address(file, d->name, t->name);
     int rc = VU_OK;
     for (uint32_t z = 0; z < t->nseg && !rc; z++) {
-        W5Seg g = t->seg[z];
+        W5Seg g = t->seg[z];                                         /* also that its bounds hold */
         if (g.reserved) g.reserved = VWL_MARK(r->salt);
         W5R *f = vt_seg_open(a, &g, 2, err, errlen);
-        if (!f || w5r_verify(f, err, errlen)) rc = VU_E_CORRUPT;
+        if (!f || seg_true(f, &g, err, errlen)) rc = VU_E_CORRUPT;
         if (f) w5r_close(f);
     }
     free(a);
@@ -2581,7 +2636,7 @@ static int vr_check(const char *file, const VReg *r, uint32_t *segs, uint64_t *r
         for (uint32_t z = 0; z < q && !rc; z++) if (!strcmp(d->t[z].name, t->name)) rc = VR_BAD("two tables are called '%s'", t->name);
         uint64_t live = 0;
         s = (VrSpan *)conv_xrealloc(s, (n + t->nseg + 1) * sizeof *s);
-        for (uint32_t z = 0; z < t->nseg; z++) { live += t->seg[z].len; if (!t->seg[z].reserved) s[n++] = (VrSpan){t->seg[z].off, t->seg[z].len}; }
+        for (uint32_t z = 0; z < t->nseg; z++) { live += t->seg[z].len; if (!t->seg[z].reserved) s[n++] = (VrSpan){.off = t->seg[z].off, .len = t->seg[z].len}; }
         if (!rc && live != t->live) rc = VR_BAD("table '%s': its size is wrong", t->name);
         if (!rc) rc = vr_segs_ok(r, t, err, errlen);
         if (!rc) rc = vt_data_ok(file, r, d, t, err, errlen);
@@ -2713,8 +2768,8 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, char *err, siz
         for (uint32_t q = 0; q < d->npg; q++) d->pg[q] = (VrPage){.dirty = 1};
         for (uint32_t q = 0; q < d->nt; q++) {
             VrTab *t = &d->t[q];
-            t->page = q / VR_PAGE; t->dirty = t->head_new = 1;
-            for (uint32_t z = 0; z < t->nseg; z++) { if (vt_copy(t->seg[z].reserved ? r->walfd : r->fd, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) return VU_SYS("copy"); t->seg[z].reserved = 0; }
+            t->page = q / VR_PAGE; t->dirty = t->head_new = 1; t->nlist = 0;
+            for (uint32_t z = 0; z < t->nseg; z++) { if (vt_copy(t->seg[z].reserved ? r->walfd : r->fd, t->seg[z].off, t->seg[z].len, fd, pos, &t->seg[z].off)) return VU_SYS("copy"); t->seg[z].reserved = 0; memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
         }
     }
     r->ngone = 0; r->salt = 0;
@@ -2789,6 +2844,17 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
             memcpy(t->seg, s.seg, (size_t)s.nseg * sizeof *t->seg);
             t->nseg = s.nseg; t->ngroups = s.ngroups; t->rows = s.rows; t->gen = s.gen;
             for (uint32_t k = 0; k < t->nseg; k++) t->live += t->seg[k].len;
+            t->list = vr_pages(t, &t->nlist);
+            {                                                        /* the lists of its generations before: their bounds are values too */
+                box_Span *in = (box_Span *)edit_xmalloc(((size_t)t->nseg + t->nlist + 1) * sizeof *in);
+                uint32_t m = 0; uint64_t at = VCOL_HDR_PREFIX_LEN;
+                for (uint32_t k = 0; k < t->nseg; k++) in[m++] = (box_Span){t->seg[k].off, t->seg[k].off + t->seg[k].len};
+                for (uint32_t k = 0; k < t->nlist; k++) in[m++] = (box_Span){t->list[k].off, t->list[k].off + t->list[k].len};
+                in[m++] = (box_Span){s.size, s.size};
+                spans_sort(in, m);
+                for (uint32_t k = 0; k < m; k++) { if (in[k].a > at && in[k].a - at >= 8) vr_gone(r, at, in[k].a - at); if (in[k].b > at) at = in[k].b; }
+                free(in);
+            }
             uint64_t pos = s.size;                                   /* a block of error correction behind that is written over */
             if (v9_ftruncate(r->fd, pos) || vr_write(r, r->fd, &pos, 0, err, errlen)) {
                 rc = *err ? vu_classify(0, err) : VU_SYS(path);
@@ -3133,12 +3199,12 @@ static int vd_attach(Vdb *d, const char *path, const char *const *names, const c
             for (uint32_t k = 0; k < from->nt && !rc; k++) {
                 VrTab *t = &b->t[k], *q = &from->t[k];
                 *t = *q;
-                t->rules = NULL; t->name = v9_strdup(q->name); t->page = k / VR_PAGE; t->dirty = t->bumped = t->head_new = 1; t->staged = 0;
+                t->rules = NULL; t->name = v9_strdup(q->name); t->page = k / VR_PAGE; t->dirty = t->bumped = t->head_new = 1; t->staged = 0; t->list = NULL; t->nlist = 0;
                 t->head = (uint8_t *)vu_dup(q->head, q->head_len);
                 t->seg = (W5Seg *)edit_xcalloc(((size_t)q->nseg + 1) * sizeof *t->seg);
                 if (q->nseg) memcpy(t->seg, q->seg, (size_t)q->nseg * sizeof *t->seg);
                 b->nt = k + 1;
-                for (uint32_t z = 0; z < t->nseg && !rc; z++) { if (vt_copy(t->seg[z].reserved ? s->walfd : s->fd, t->seg[z].off, t->seg[z].len, x->r->fd, &x->pos, &t->seg[z].off)) rc = VU_SYS(d->file); t->seg[z].reserved = 0; }
+                for (uint32_t z = 0; z < t->nseg && !rc; z++) { if (vt_copy(t->seg[z].reserved ? s->walfd : s->fd, t->seg[z].off, t->seg[z].len, x->r->fd, &x->pos, &t->seg[z].off)) rc = VU_SYS(d->file); t->seg[z].reserved = 0; memset(&t->seg[z].page, 0, sizeof t->seg[z].page); }
             }
             x->touched = 1;
         }

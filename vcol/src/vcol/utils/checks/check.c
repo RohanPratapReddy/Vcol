@@ -716,7 +716,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
         uint64_t width = WIDTH((uint32_t)elem), rows = f->spaces[space][1];
-        for (unsigned d = 0; d < rank; d++) width = mul_sat(width, v5c_le(cm.p + xo + 4 * d, 4));
+        for (unsigned d = 0; d < rank; d++) { width = mul_sat(width, v5c_le(cm.p + xo + 4 * d, 4)); NEED(c, width <= 1ull << 40, "a row is too large"); }
         NEED(c, nulls <= rows, "bad null count");
         q->name = name.p; q->name_len = (uint32_t)name.n; q->extra = cm.p + xo; q->extra_len = (uint32_t)xl; q->rows = rows; q->width = width; q->nulls = nulls;
         q->dtype = dtype; q->elem = (uint32_t)elem; q->parent = (uint32_t)parent; q->space = (uint32_t)space; q->role = (uint8_t)role; q->rank = (uint8_t)rank;
@@ -2605,8 +2605,8 @@ int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
 
 /* ---------------------------------------------------------------- a database file: SPEC 20, read without db.c */
 
-typedef struct { int fd; uint64_t end; const char *path; char *err; size_t errlen; } V5cDb;
-typedef struct { uint64_t off, len, row, rows; uint32_t group, flags; } V5cSeg;
+typedef struct { int fd; uint64_t end; const char *path; char *err; size_t errlen; uint64_t ver; } V5cDb;      /* ver: of the file root */
+typedef struct { uint64_t off, len, row, rows; uint32_t group, flags, bound, nb; } V5cSeg;
 static int v5c_db_no(V5cDb *d, const char *what, uint32_t k) { if (d->err && d->errlen) snprintf(d->err, d->errlen, "database file: %s (%u)", what, k); return -1; }
 static uint8_t *v5c_db_get(V5cDb *d, uint64_t off, uint64_t n, uint32_t crc, const char *what, uint32_t k) {
     uint8_t *p = off % 8 || off > d->end || n > d->end - off || n > (1u << 31) ? NULL : (uint8_t *)malloc((size_t)n + 1);
@@ -2616,6 +2616,64 @@ static uint8_t *v5c_db_get(V5cDb *d, uint64_t off, uint64_t n, uint32_t crc, con
 }
 static int v5c_seg_row(const void *a, const void *b) { const V5cSeg *x = (const V5cSeg *)a, *y = (const V5cSeg *)b; return x->group != y->group ? (x->group > y->group) - (x->group < y->group) : (x->row > y->row) - (x->row < y->row); }
 static int v5c_seg_off(const void *a, const void *b) { uint64_t x = ((const V5cSeg *)a)->off, y = ((const V5cSeg *)b)->off; return (x > y) - (x < y); }
+/* no value of the segment lies outside the bounds that the list gives for it (SPEC 15.1): 24 bytes for each column */
+static int v5c_bounds_ok(V5cFile *f, const uint8_t *b, uint64_t nb) {
+    uint64_t last = 0;
+    for (uint64_t k = 0; k < nb; k++, b += 24) {
+        const uint64_t col = v5c_le(b + 16, 4); const unsigned kind = b[20], unit = b[21];
+        uint64_t at = 0; uint32_t i = 0; V5cCol q;
+        if (kind > 3 || (unit > 9 && unit != 255) || v5c_le(b + 22, 2) || (k && col <= last)) return 0;
+        const uint64_t from = v5c_le(b, 8), to = v5c_le(b + 8, 8); double fa, fb; memcpy(&fa, &from, 8); memcpy(&fb, &to, 8);
+        if (kind == 1 ? from > to : kind == 2 ? !(fa <= fb) : (int64_t)from > (int64_t)to) return 0;
+        last = col;
+        for (;; i++) { if (v5c_col(f, i, &q)) return 0; if (!q.role && at++ == col) break; }
+        static const char *const names[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+        if (unit != 255) {                                           /* the description of the column begins {"datetime": "unit" */
+            char want[32]; const int n = snprintf(want, sizeof want, "{\"datetime\": \"%s\"", names[unit]);
+            if (q.dtype != 0x43 || q.extra_len - 4u * q.rank < (uint32_t)n || memcmp(q.extra + 4 * q.rank, want, (size_t)n)) return 0;
+        }
+        if (kind == 3) { V5cCol z; int tree = 0; for (uint32_t j = 0; !v5c_col(f, j, &z); j++) tree |= z.role && z.parent == i; if (!tree || unit == 255 || (int64_t)v5c_le(b, 8) > (int64_t)v5c_le(b + 8, 8)) return 0; continue; }      /* its values are not looked at here */
+        const unsigned w = (unsigned)q.width; const uint32_t d = q.dtype;
+        const int have = (d >= 0x40 && d <= 0x43) || d >= 0xC0004000u ? 0 : d >= 0x50 && d <= 0x53 ? 1 : d == 0x62 || d == 0x63 ? 2 : -1;
+        if (have != (int)kind || q.rank || !(w == 1 || w == 2 || w == 4 || w == 8)) return 0;
+        const uint64_t step = (1u << 20) / w;
+        uint8_t *x = (uint8_t *)malloc(1u << 20);
+        int ok = x != NULL;
+        for (uint64_t r = 0; r < q.rows && ok; r += step) {
+            const uint64_t n = q.rows - r < step ? q.rows - r : step; char e[8];
+            ok = !v5c_read(f, i, &r, &n, 1, x, n * w, e, sizeof e);
+            for (uint64_t z = 0; z < n && ok; z++) {
+                uint64_t v = v5c_le(x + z * w, w); const uint64_t lo = v5c_le(b, 8), hi = v5c_le(b + 8, 8);
+                if (kind == 1) ok = v >= lo && v <= hi;
+                else if (kind == 0) { if (w < 8 && v >> (8 * w - 1)) v |= ~0ull << (8 * w); ok = (int64_t)v >= (int64_t)lo && (int64_t)v <= (int64_t)hi; }
+                else { double y, a, c; float g; const uint32_t v4 = (uint32_t)v; memcpy(&g, &v4, 4); memcpy(&y, &v, 8); if (w == 4) y = g; memcpy(&a, &lo, 8); memcpy(&c, &hi, 8); ok = y != y || (y >= a && y <= c); }
+            }
+        }
+        free(x);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+/* a list in pages as one piece: n entries of 48 bytes; bound[k]: where those of entry k begin in *bounds */
+static uint8_t *v5c_list(V5cDb *d, const uint8_t *root, uint32_t pages, uint32_t n, uint8_t **bounds, uint32_t *bound, uint32_t no) {
+    uint8_t *l = (uint8_t *)malloc(48ull * n + 1), *b = NULL; uint32_t at = 0, nb = 0;
+    int ok = l != NULL;
+    for (uint32_t p = 0; p < pages && ok; p++, root += 24) {
+        const uint64_t len = v5c_le(root + 8, 4), m = v5c_le(root + 12, 4); uint64_t sum = 0;
+        uint8_t *g = !m || m > 64 || m > n - at || len < 48 * m || len > 240 * m || (len - 48 * m) % 24 || v5c_le(root + 20, 4) ? NULL : v5c_db_get(d, v5c_le(root, 8), len, (uint32_t)v5c_le(root + 16, 4), "bad page of a segment list", no);
+        ok = g != NULL;
+        const uint32_t more = ok ? (uint32_t)((len - 48 * m) / 24) : 0;
+        uint8_t *t = ok ? (uint8_t *)realloc(b, 24ull * (nb + more) + 1) : NULL;
+        if (t) b = t; else ok = 0;
+        for (uint64_t k = 0; k < m && ok; k++) { bound[at + k] = nb + (uint32_t)sum; const uint64_t c = v5c_le(g + 48 * k + 44, 4); ok = c <= 8; sum += c; }
+        ok = ok && sum == more;
+        if (ok) { memcpy(l + 48ull * at, g, 48 * m); memcpy(b + 24ull * nb, g + 48 * m, 24ull * more); nb += more; at += (uint32_t)m; }
+        free(g);
+    }
+    if (!ok || at != n) { free(l); free(b); v5c_db_no(d, "bad page of a segment list", no); return NULL; }
+    *bounds = b;
+    return l;
+}
 /* one 96-byte entry of a table page */
 static int64_t v5c_db_table(V5cDb *d, const uint8_t *e) {
     uint32_t no = (uint32_t)v5c_le(e + 16, 4), n = (uint32_t)v5c_le(e + 48, 4), groups = (uint32_t)v5c_le(e + 52, 4), hl = (uint32_t)v5c_le(e + 72, 4);
@@ -2628,20 +2686,23 @@ static int64_t v5c_db_table(V5cDb *d, const uint8_t *e) {
     int ok = 8 + j + b == hl && b >= 48 && j >= 2 && h[8] == '{' && !memcmp(r, "VDB5", 4) && r[4] == 1 && r[5] >= 1 && r[5] <= 2 && !memcmp(r + 8, e, 16) && 48 + v5c_le(r + 36, 4) == b;
     free(h);
     if (!ok) return v5c_db_no(d, "bad vcol.db block of a table", no);
-    if (v5c_le(e + 76, 4) || !n != !rows || !n != !list || (n && (!groups || groups > n))) return v5c_db_no(d, "bad entry of a table", no);
+    const uint32_t pages = (uint32_t)v5c_le(e + 76, 4);
+    if ((pages && (d->ver < 2 || pages > n)) || !n != !rows || !n != !list || (n && (!groups || groups > n))) return v5c_db_no(d, "bad entry of a table", no);
     if (!n) return live ? v5c_db_no(d, "an empty table with live bytes", no) : 0;
-    uint8_t *l = v5c_db_get(d, list, 48ull * n, (uint32_t)v5c_le(e + 56, 4), "bad segment list of a table", no);
-    V5cSeg *s = l ? (V5cSeg *)malloc(sizeof *s * n) : NULL;
-    if (!s) { free(l); return l ? v5c_db_no(d, "out of memory", no) : -1; }
+    uint8_t *l = v5c_db_get(d, list, pages ? 24ull * pages : 48ull * n, (uint32_t)v5c_le(e + 56, 4), "bad segment list of a table", no), *bounds = NULL;
+    uint32_t *bound = (uint32_t *)calloc(n, 4);
+    if (pages && l && bound) { uint8_t *root = l; l = v5c_list(d, root, pages, n, &bounds, bound, no); free(root); }
+    V5cSeg *s = l && bound ? (V5cSeg *)malloc(sizeof *s * n) : NULL;
+    if (!s) { free(bound); free(bounds); if (!l) return -1; free(l); return v5c_db_no(d, "out of memory", no); }
     ok = 1;
     for (uint32_t k = 0; k < n && ok; k++) {
         const uint8_t *x = l + 48ull * k; uint8_t f[72];
-        s[k] = (V5cSeg){v5c_le(x, 8), v5c_le(x + 8, 8), v5c_le(x + 16, 8), v5c_le(x + 24, 8), (uint32_t)v5c_le(x + 32, 4), (uint32_t)v5c_le(x + 36, 4)};
+        s[k] = (V5cSeg){v5c_le(x, 8), v5c_le(x + 8, 8), v5c_le(x + 16, 8), v5c_le(x + 24, 8), (uint32_t)v5c_le(x + 32, 4), (uint32_t)v5c_le(x + 36, 4), bound[k], pages ? (uint32_t)v5c_le(x + 44, 4) : 0};
         sum += s[k].len;
-        ok = !v5c_le(x + 44, 4) && s[k].flags <= 2 && !(s[k].flags && (s[k].group || s[k].row)) && s[k].off % 8 == 0 && s[k].len >= 56 + 32 + 72 && s[k].off <= d->end && s[k].len <= d->end - s[k].off && s[k].rows && s[k].group < groups;
+        ok = (pages ? !s[k].nb || !s[k].flags : !v5c_le(x + 44, 4)) && s[k].flags <= 2 && !(s[k].flags && (s[k].group || s[k].row)) && s[k].off % 8 == 0 && s[k].len >= 56 + 32 + 72 && s[k].off <= d->end && s[k].len <= d->end - s[k].off && s[k].rows && s[k].group < groups;
         ok = ok && v5c_pread(d->fd, f, 72, s[k].off + s[k].len - 72) == 72 && (V5C_NOSUMS || v5c_crc32(0, f, 72) == v5c_le(x + 40, 4));
     }
-    free(l);
+    free(l); free(bound);
     if (ok && sum != live) ok = 0;
     if (ok) { qsort(s, n, sizeof *s, v5c_seg_off); for (uint32_t k = 1; k < n; k++) if (s[k - 1].off + s[k - 1].len > s[k].off) ok = 0; }
     if (ok) {                                                        /* the segments of every group cover all rows, once */
@@ -2659,11 +2720,12 @@ static int64_t v5c_db_table(V5cDb *d, const uint8_t *e) {
         int bad = !f || v5c_verify(f, d->err, d->errlen);
         uint64_t o[8] = {0};
         if (f) v5c_info(f, o);
+        if (!bad && s[k].nb && !v5c_bounds_ok(f, bounds + 24ull * s[k].bound, s[k].nb)) { bad = 1; v5c_db_no(d, "bad bounds of a segment, or a value outside of them", no); }
         v5c_close(f);
-        if (bad) { free(s); return -1; }
+        if (bad) { free(s); free(bounds); return -1; }
         if (!s[k].flags && o[0] != s[k].rows) ok = 0;
     }
-    free(s);
+    free(s); free(bounds);
     return ok ? (int64_t)n : v5c_db_no(d, "the segments of a table do not fit", no);
 }
 /* one 64-byte entry of a database page */
@@ -2694,17 +2756,18 @@ static int64_t v5c_db_one(V5cDb *d, const uint8_t *e) {
     return n;
 }
 int64_t v5c_db_verify(const char *path, char *err, size_t errlen) {
-    V5cDb d = {v5c_open_ro(path), 0, path, err, errlen};
+    V5cDb d = {v5c_open_ro(path), 0, path, err, errlen, 0};
     uint8_t t[72], *r = NULL, *h = NULL;
     int64_t n = -1;
     if (err && errlen) err[0] = 0;
     if (d.fd < 0 || v5c_fsize_reg(d.fd, &d.end)) { if (err && errlen) snprintf(err, errlen, "cannot read %s", path); goto out; }
     d.end = v5c_fec_end_fd(d.fd, d.end);
     if (d.end < 72 || v5c_pread(d.fd, t, 72, d.end - 72) != 72 || memcmp(t, "VCLT", 4) || memcmp(t + 64, "TRLCVCLV", 8) || v5c_le(t + 4, 2) != 5) { v5c_db_no(&d, "there is no trailer of version 5", 0); goto out; }
-    uint64_t ndb = v5c_le(t + 40, 4), pages = v5c_le(t + 44, 4), at = 0; uint32_t last = 0;
-    if ((v5c_crc32(0, t, 60) != v5c_le(t + 60, 4) && !V5C_NOSUMS) || v5c_le(t + 6, 2) || v5c_le(t + 8, 8) != d.end || v5c_le(t + 48, 8) || !ndb || ndb > 64 * pages) { v5c_db_no(&d, "bad trailer", 0); goto out; }
-    if (!(r = v5c_db_get(&d, v5c_le(t + 32, 8), 64 + 16 * pages, (uint32_t)v5c_le(t + 56, 4), "bad file root", 0))) goto out;
-    if (memcmp(r, "VREG", 4) || v5c_le(r + 4, 4) != 1 || v5c_le(r + 28, 4) > 1) { v5c_db_no(&d, "bad file root", 0); goto out; }
+    uint64_t ndb = v5c_le(t + 40, 4), pages = v5c_le(t + 44, 4), dead = v5c_le(t + 48, 4), at = 0, to = 0; uint32_t last = 0;
+    if ((v5c_crc32(0, t, 60) != v5c_le(t + 60, 4) && !V5C_NOSUMS) || v5c_le(t + 6, 2) || v5c_le(t + 8, 8) != d.end || v5c_le(t + 52, 4) || !ndb || ndb > 64 * pages) { v5c_db_no(&d, "bad trailer", 0); goto out; }
+    if (!(r = v5c_db_get(&d, v5c_le(t + 32, 8), 64 + 16 * (pages + dead), (uint32_t)v5c_le(t + 56, 4), "bad file root", 0))) goto out;
+    d.ver = v5c_le(r + 4, 4);
+    if (memcmp(r, "VREG", 4) || d.ver < 1 || d.ver > 2 || (d.ver < 2 && dead) || v5c_le(r + 28, 4) > 1) { v5c_db_no(&d, "bad file root", 0); goto out; }
     if (!(h = v5c_db_get(&d, v5c_le(r + 32, 8), v5c_le(r + 40, 4), (uint32_t)v5c_le(r + 44, 4), "bad file head", 0))) goto out;
     n = 0;
     for (uint64_t p = 0; p < pages && n >= 0; p++) {
@@ -2720,6 +2783,17 @@ int64_t v5c_db_verify(const char *path, char *err, size_t errlen) {
         free(g);
     }
     if (n >= 0 && at != ndb) n = v5c_db_no(&d, "the number of databases does not fit", 0);
+    for (uint64_t p = 0; p < dead && n >= 0; p++) {                  /* dead ranges, by offset, none over another */
+        const uint8_t *x = r + 64 + 16 * (pages + p); const uint32_t m = (uint32_t)v5c_le(x + 8, 4);
+        uint8_t *g = !m || m > 256 ? NULL : v5c_db_get(&d, v5c_le(x, 8), 16ull * m, (uint32_t)v5c_le(x + 12, 4), "bad page of dead ranges", (uint32_t)p);
+        if (!g) { n = v5c_db_no(&d, "bad page of dead ranges", (uint32_t)p); break; }
+        for (uint32_t k = 0; k < m && n >= 0; k++) {
+            const uint64_t off = v5c_le(g + 16 * k, 8), len = v5c_le(g + 16 * k + 8, 8);
+            if (off < to || !len || off > d.end || len > d.end - off) n = v5c_db_no(&d, "bad dead range", (uint32_t)p);
+            to = off + len;
+        }
+        free(g);
+    }
 out:
     if (d.fd >= 0) v5c_close_fd(d.fd);
     free(r); free(h);

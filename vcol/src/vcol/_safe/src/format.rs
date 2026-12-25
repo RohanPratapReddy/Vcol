@@ -10,6 +10,8 @@ pub const FOOTER_TAIL: &[u8; 8] = b"FLCVFCLV";
 pub const CONTAINER_TAIL: &[u8; 8] = b"TRLCVCLV";
 pub const FEC_TAIL: &[u8; 8] = b"CEFVCEFV";
 pub const NONE: u32 = u32::MAX;
+/// The most bytes that the shape of a row can stand for, also of a column without rows.
+pub const MAX_ROW: u64 = 1 << 40;
 /// The largest number of columns in the format.
 pub const FORMAT_COLUMNS: u64 = 1 << 20;
 /// Columns that fit into one safe program.

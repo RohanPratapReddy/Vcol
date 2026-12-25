@@ -1975,7 +1975,11 @@ uint8_t w5_format_of(const uint8_t *d, uint64_t n);
  * W5Many reads a plain file or a container as one table. */
 
 #define W5BOX_TRAILER 72
-typedef struct { uint64_t off, len, row_start, nrows; uint32_t group, footer_crc, flags, reserved; } W5Seg;   /* flags: 0 data, 1 a change not yet folded in, 2 history */
+typedef struct { uint64_t off; uint32_t len, n, crc, zero; } W5Page;  /* where the page of a list stands in the file that an entry was read from, and how many entries it has. off 0: in none */
+/* no value of column col of a segment (counted in its group) lies outside lo..hi. kind 0: int64, 1: uint64, 2: double, 3: int64 of a column kept as a time tree; unit of a datetime, 255: none */
+typedef struct { uint64_t lo, hi; uint32_t col; uint8_t kind, unit; uint16_t zero; } W5Bound;
+#define W5SEG_BOUNDS 8
+typedef struct { uint64_t off, len, row_start, nrows; uint32_t group, footer_crc, flags, reserved; W5Page page; uint32_t nb, zero; W5Bound b[W5SEG_BOUNDS]; } W5Seg;   /* flags: 0 data, 1 a change not yet folded in, 2 history */
 typedef struct { uint64_t gen, prev, entries_off, rows, end; uint32_t ngroups, nseg; W5Seg *seg; } W5Trailer;
 
 int w5box_is(const char *path);                                       /* 1: a container, 0: not, -1: cannot read */
@@ -1994,7 +1998,7 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen);
 int w5box_append(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, uint32_t n, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 /* extended append supporting explicit column group assignment and increasing ngroups (zero-rewrite column append) */
 int w5box_append_ex(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
-/* the same with flags for every new segment: 1 a change, 2 history (a file with one of them gets trailer version 4) */
+/* the same with flags for every new segment: 1 a change, 2 history */
 int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen);
 /* every generation's trailer and list, zero padding between, every segment verified -> 0 */
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen);

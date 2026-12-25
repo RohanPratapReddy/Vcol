@@ -151,7 +151,7 @@ static int rp_trailer_ok(const uint8_t t[72], uint64_t end) {
 }
 /* the root that a trailer names: id, salt and the SHA-256 of it, which tells states apart that share a generation and a length */
 static int rp_root(int fd, const uint8_t t[72], uint8_t sha[32], uint8_t id[16], uint64_t *salt) {
-    uint64_t end = box_g64(t + 8), off = box_g64(t + 32), len = 64 + 16ull * box_g32(t + 44);
+    uint64_t end = box_g64(t + 8), off = box_g64(t + 32), len = 64 + 16ull * ((uint64_t)box_g32(t + 44) + box_g32(t + 48));
     if (end < 72 || len > end - 72 || off > end - 72 - len) return -1;
     uint8_t *b = (uint8_t *)malloc((size_t)len);
     if (!b) return -1;
@@ -557,7 +557,7 @@ static int rp_live(const char *file, int gone, VrSpan **out, uint32_t *n, char *
     for (uint32_t k = 0; k < r->ndb && !rc; k++) for (uint32_t q = 0; q < r->db[k].nt; q++) {
         const VrTab *t = &r->db[k].t[q];
         *out = (VrSpan *)conv_xrealloc(*out, ((size_t)*n + t->nseg + 1) * sizeof **out);
-        for (uint32_t z = 0; z < t->nseg; z++) if (!t->seg[z].reserved) (*out)[(*n)++] = (VrSpan){t->seg[z].off, t->seg[z].len};
+        for (uint32_t z = 0; z < t->nseg; z++) if (!t->seg[z].reserved) (*out)[(*n)++] = (VrSpan){.off = t->seg[z].off, .len = t->seg[z].len};
     }
     if (gone && !rc) {
         *out = (VrSpan *)conv_xrealloc(*out, ((size_t)*n + r->ngone + 1) * sizeof **out);
@@ -601,7 +601,7 @@ static void rp_noted(RpFollow *f) {                                  /* reads it
         if (!vu_get_file(p, 1u << 30, &b, &n, e, sizeof e) && n >= 148 && (n - 148) % 16 == 0 && box_crc(b, n - 4) == box_g32(b + n - 4) && (!memcmp(b, f->s.trailer, 72) || !memcmp(b + 72, f->s.trailer, 72))) {
             f->nold = 0;
             f->old = (VrSpan *)conv_xrealloc(f->old, (size_t)((n - 148) / 16 + 1) * sizeof *f->old);
-            for (const uint8_t *q = b + 144; q < b + n - 4; q += 16) { VrSpan g = {box_g64(q), box_g64(q + 8)}; if (g.len && g.len <= f->s.end && g.off <= f->s.end - g.len) f->old[f->nold++] = g; }
+            for (const uint8_t *q = b + 144; q < b + n - 4; q += 16) { VrSpan g = {.off = box_g64(q), .len = box_g64(q + 8)}; if (g.len && g.len <= f->s.end && g.off <= f->s.end - g.len) f->old[f->nold++] = g; }
             if (rp_dead(f, e, sizeof e)) f->ndead = 0;
         }
         free(b);
@@ -641,7 +641,7 @@ static void rp_erase(RpFollow *f, int old_wal) {
         x.r->gone = (VrSpan *)conv_xrealloc(x.r->gone, ((size_t)x.r->ngone + 1) * sizeof *x.r->gone);
         uint8_t b;                                                   /* from the first byte that is not zero, so that vt_erase takes it */
         while (to < g.len && !fec_read_all(x.r->fd, &b, 1, g.off + to) && !b) to++;
-        if (to < g.len) x.r->gone[x.r->ngone++] = (VrSpan){g.off + to, g.len - to};
+        if (to < g.len) x.r->gone[x.r->ngone++] = (VrSpan){.off = g.off + to, .len = g.len - to};
     }
     vt_erase(&x, old_wal);
     f->left = x.left;

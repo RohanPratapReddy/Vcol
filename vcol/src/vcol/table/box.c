@@ -4,11 +4,184 @@
 
 #define ENTRY 48
 #define FOOT 72
-#define VERSION 3
-#define VERSION_CHANGES 4                                            /* the list holds change or history segments */
+#define VERSION 3                                                    /* the list in one piece; only read */
+#define VERSION_CHANGES 4                                            /* the same, and it holds change or history segments */
+#define VERSION_PAGES 6                                              /* the list in pages. 5 is a database file */
+#define PAGE_REF 24                                                  /* a page in the root of a list */
+#define PAGE_SEGS 64
+#define BOUND 24
 
-static inline int cmp_off(const void *a, const void *b) { const W5Seg *x = a, *y = b; return x->off < y->off ? -1 : x->off > y->off; }
 static inline int cmp_row(const void *a, const void *b) { const W5Seg *x = a, *y = b; return x->row_start < y->row_start ? -1 : x->row_start > y->row_start; }
+
+/* ---------------------------------------------------------------- lists in pages (SPEC 15.1): segments here, dead ranges in db.c
+ * Every entry knows the page it was read from. A page whose entries are all there still, one after the other, stays where it is in the file; only the others are written */
+typedef struct { uint32_t at, n; int old; } PageRun;
+#define PG_OF(base, stride, k) ((const W5Page *)(const void *)((const uint8_t *)(base) + (size_t)(k) * (stride)))
+static uint32_t page_whole(const void *pg, size_t stride, uint32_t at, uint32_t n) {      /* entries of the page that begins at entry `at`, 0: it is not whole */
+    const W5Page *p = PG_OF(pg, stride, at);
+    if (!p->off || !p->n || p->n > n - at) return 0;
+    for (uint32_t k = 1; k < p->n; k++) if (PG_OF(pg, stride, at + k)->off != p->off) return 0;
+    return p->n;
+}
+/* pg: the page of entry 0, that of the next one lies stride bytes further. A small page beside entries that are written is written with them, so that small ones do not add up */
+static PageRun *page_runs(const void *pg, size_t stride, uint32_t n, uint32_t most, uint32_t *out) {
+    PageRun *r = (PageRun *)box_xcalloc(((size_t)n + 1) * sizeof *r);
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < n;) {
+        uint32_t w = page_whole(pg, stride, k, n);
+        const int beside = (m && !r[m - 1].old) || (w && k + w < n && !page_whole(pg, stride, k + w, n)), small = w && w < most / 2;
+        if (w && !(small && beside)) { r[m++] = (PageRun){k, w, 1}; k += w; continue; }
+        if (!w) w = 1;
+        for (; w; w--, k++) { if (!m || r[m - 1].old || r[m - 1].n == most) r[m++] = (PageRun){k, 0, 0}; r[m - 1].n++; }
+    }
+    *out = m;
+    return r;
+}
+static void seg_know(int fd, W5Seg *s);
+#define BOUND_READ (1u << 20)                                        /* a column of so many bytes is read for its bounds when no table has them */
+#define BOUND_COLS 256
+/* the bounds of column k of a segment. tables: only when its level tables say them. 0: it has none */
+static int seg_bound(W5R *r, uint32_t k, int tables, W5Bound *b, int *rising) {
+    uint32_t nc;
+    if (k >= w5r_ncols(r)) return 0;
+    const uint32_t i = w5r_named(r, k);
+    const V5Col *c = &w5r_cols(r, &nc)[i];
+    char e[128];
+    memset(b, 0, sizeof *b);
+    b->col = k; b->unit = 255;
+    if (c->dtype == 0x43) { const int u = dt_unit(r, i); if (u >= 0) b->unit = (uint8_t)u; }
+    const int uc = w5r_kid(r, i, rd2_UNIQUE);
+    if (c->dtype == 0x43 && b->unit != 255 && !c->rank && uc >= 0 && w5r_kid(r, i, rd2_INDEX) >= 0) {      /* a time tree is in order */
+        const uint64_t n = w5r_cols(r, &nc)[uc].rows;
+        uint8_t *t = tables ? NULL : w5r_raw(r, (uint32_t)uc, &(uint64_t){0}, &n, 1, e, sizeof e);
+        W5TimeTree *tt = t ? w5tt_open(t, n, e, sizeof e) : NULL;
+        W5DateTime x, y; int64_t p, q;
+        const uint32_t u = tt ? w5tt_count(tt) : 0;
+        const int ok = u && !w5tt_reverse(tt, 0, &x) && !w5tt_reverse(tt, u - 1, &y) && !w5_dt_to_epoch(&x, b->unit, &p) && !w5_dt_to_epoch(&y, b->unit, &q) && p <= q;
+        if (tt) w5tt_close(tt);
+        free(t);
+        if (ok) { b->kind = 3; b->lo = (uint64_t)p; b->hi = (uint64_t)q; }
+        return ok;
+    }
+    char kind = w5r_ends_of(r, k, &b->lo, &b->hi, rising);
+    if (!kind) {                                                     /* a small column has no tables */
+        kind = tables ? 0 : plain_kind(r, i);
+        uint8_t *x = kind && c->rows && c->rows <= BOUND_READ / c->width ? w5r_raw(r, i, &(uint64_t){0}, &c->rows, 1, e, sizeof e) : NULL;
+        if (!x) return 0;
+        if (kind == 'f') { double lo = INFINITY, hi = -INFINITY; vk()->minmaxf(x, c->rows, (unsigned)c->width, &lo, &hi); memcpy(&b->lo, &lo, 8); memcpy(&b->hi, &hi, 8); }
+        else vk()->minmax(x, c->rows, (unsigned)c->width, kind == 'i', &b->lo, &b->hi);
+        free(x);
+    }
+    b->kind = kind == 'i' ? 0 : kind == 'u' ? 1 : 2;
+    return 1;
+}
+static int cmp_bound(const void *a, const void *b) { const W5Bound *x = (const W5Bound *)a, *y = (const W5Bound *)b; return x->col < y->col ? -1 : x->col > y->col; }
+/* the bounds of a segment that is in the file: of W5SEG_BOUNDS columns at most, first of those whose values rise, then of the first ones */
+static void seg_know(int fd, W5Seg *s) {
+    char e[128];
+    W5R *r = w5r_open_part(fd, NULL, s->off + s->len, s->off, s->len, 2, e, sizeof e);
+    if (!r) return;
+    const uint32_t nc = w5r_ncols(r) < BOUND_COLS ? w5r_ncols(r) : BOUND_COLS;
+    int rising = 0;
+    if (nc > W5SEG_BOUNDS) for (uint32_t k = 0; k < nc && s->nb < W5SEG_BOUNDS; k++) if (seg_bound(r, k, 1, &s->b[s->nb], &rising) && rising) s->nb++;
+    for (uint32_t k = 0; k < nc && s->nb < W5SEG_BOUNDS; k++) {
+        int had = 0;
+        for (uint32_t q = 0; q < s->nb; q++) had |= s->b[q].col == k;
+        if (!had && seg_bound(r, k, 0, &s->b[s->nb], &rising)) s->nb++;
+    }
+    for (uint32_t k = s->nb; k < W5SEG_BOUNDS; k++) memset(&s->b[k], 0, sizeof s->b[k]);
+    qsort(s->b, s->nb, sizeof *s->b, cmp_bound);
+    w5r_close(r);
+}
+static const W5Bound *seg_has(const W5Seg *s, uint32_t col) { for (uint32_t k = 0; k < s->nb; k++) if (s->b[k].col == col) return &s->b[k]; return NULL; }
+static uint64_t seg_page_len(const W5Seg *s, uint32_t n) { uint64_t len = (uint64_t)n * ENTRY; for (uint32_t k = 0; k < n; k++) len += (uint64_t)s[k].nb * BOUND; return len; }
+static void seg_page_out(const W5Seg *s, uint32_t n, uint8_t *p) {   /* the entries, then the bounds of all of them */
+    uint8_t *b = p + (uint64_t)n * ENTRY;
+    for (uint32_t k = 0; k < n; k++, p += ENTRY) {
+        memcpy(p, &s[k].off, 8); memcpy(p + 8, &s[k].len, 8); memcpy(p + 16, &s[k].row_start, 8); memcpy(p + 24, &s[k].nrows, 8);
+        memcpy(p + 32, &s[k].group, 4); memcpy(p + 36, &s[k].flags, 4); memcpy(p + 40, &s[k].footer_crc, 4); memcpy(p + 44, &s[k].nb, 4);
+        for (uint32_t q = 0; q < s[k].nb; q++, b += BOUND) { const W5Bound *x = &s[k].b[q]; memcpy(b, &x->lo, 8); memcpy(b + 8, &x->hi, 8); memcpy(b + 16, &x->col, 4); b[20] = x->kind; b[21] = x->unit; b[22] = b[23] = 0; }
+    }
+}
+/* the pages of this list that are not in the file yet, from *pos on (a multiple of 8), and its root, free(): PAGE_REF bytes for each of the *np pages. The bounds of segments that
+ * no page has yet are looked up in the file. -> 0, or -1 and errno */
+static int segs_save(int fd, uint64_t *pos, W5Seg *s, uint32_t n, uint8_t **root, uint32_t *np) {
+    uint32_t m;
+    for (uint32_t k = 0; k < n; k++) if (!s[k].page.off && !s[k].flags && !s[k].nb) seg_know(fd, &s[k]);
+    PageRun *r = page_runs(&s->page, sizeof *s, n, PAGE_SEGS, &m);
+    uint8_t *o = (uint8_t *)box_xcalloc((uint64_t)m * PAGE_REF + 1), *b = (uint8_t *)box_xmalloc(PAGE_SEGS * (ENTRY + W5SEG_BOUNDS * BOUND));
+    int rc = 0;
+    for (uint32_t k = 0; k < m && !rc; k++) {
+        W5Seg *x = &s[r[k].at];
+        const uint64_t len = seg_page_len(x, r[k].n);
+        seg_page_out(x, r[k].n, b);
+        W5Page p = {*pos, (uint32_t)len, r[k].n, box_crc(b, len), 0};
+        if (r[k].old && x->page.len == p.len && x->page.crc == p.crc) p = x->page;
+        else { rc = wall(fd, b, len, *pos); *pos += len; }
+        for (uint32_t q = 0; q < r[k].n; q++) x[q].page = p;
+        memcpy(o + (uint64_t)k * PAGE_REF, &p, PAGE_REF);
+    }
+    free(b); free(r);
+    if (rc) { free(o); return -1; }
+    *root = o; *np = m;
+    return 0;
+}
+static void seg_entry(const uint8_t *e, W5Seg *s) {
+    s->off = box_g64(e); s->len = box_g64(e + 8); s->row_start = box_g64(e + 16); s->nrows = box_g64(e + 24); s->group = box_g32(e + 32); s->flags = box_g32(e + 36); s->footer_crc = box_g32(e + 40);
+}
+/* n segments from the np pages of a root; the pages end before most. buf NULL: from the file fd. What an entry says of its segment is for the caller to judge */
+static int segs_load(const uint8_t *buf, int fd, uint64_t most, const uint8_t *root, uint32_t np, W5Seg *s, uint32_t n, char *err, size_t errlen) {
+    uint32_t at = 0;
+    uint8_t *own = buf ? NULL : (uint8_t *)box_xmalloc(PAGE_SEGS * (ENTRY + W5SEG_BOUNDS * BOUND));
+    const char *bad = NULL;
+    for (uint32_t k = 0; k < np && !bad; k++) {
+        W5Page p;
+        memcpy(&p, root + (uint64_t)k * PAGE_REF, PAGE_REF);
+        if (!p.off || p.off % 8 || p.zero || !p.n || p.n > PAGE_SEGS || p.n > n - at || p.len < p.n * ENTRY || p.len > p.n * (ENTRY + W5SEG_BOUNDS * BOUND) || p.off > most || p.len > most - p.off) { bad = "bad page of a segment list"; break; }
+        if (own && v9_pread(fd, own, p.len, p.off) != (int64_t)p.len) { bad = "read failed"; break; }
+        const uint8_t *e = own ? own : buf + p.off, *b = e + (uint64_t)p.n * ENTRY, *z = e + p.len;
+        if (box_crc(e, p.len) != p.crc) { bad = "segment list CRC mismatch"; break; }
+        for (uint32_t q = 0; q < p.n && !bad; q++, e += ENTRY) {
+            W5Seg *x = &s[at++];
+            seg_entry(e, x);
+            x->page = p; x->nb = box_g32(e + 44);
+            if (x->nb > W5SEG_BOUNDS || (x->nb && x->flags) || (uint64_t)(z - b) < (uint64_t)x->nb * BOUND) { bad = "bad segment entry"; break; }
+            for (uint32_t i = 0; i < x->nb; i++, b += BOUND) {
+                W5Bound *y = &x->b[i];
+                y->lo = box_g64(b); y->hi = box_g64(b + 8); y->col = box_g32(b + 16); y->kind = b[20]; y->unit = b[21];
+                if (y->kind > 3 || (y->unit > 9 && y->unit != 255) || b[22] || b[23] || (i && y->col <= x->b[i - 1].col) || !bits_rise("iufi"[y->kind], y->lo, y->hi)) { bad = "bad bounds of a segment"; break; }
+            }
+        }
+        if (!bad && b != z) bad = "bad page of a segment list";
+    }
+    free(own);
+    if (!bad && at != n) bad = "the pages of a segment list do not fit";
+    return bad ? box_fail(err, errlen, "%s", bad) : 0;
+}
+typedef struct { uint64_t a, b; } box_Span;
+static inline int cmp_span(const void *x, const void *y) { const box_Span *a = x, *b = y; return a->a < b->a ? -1 : a->a > b->a; }
+static void spans_sort(box_Span *s, uint32_t n) { for (uint32_t k = 1; k < n; k++) if (s[k].a < s[k - 1].a) { qsort(s, n, sizeof *s, cmp_span); return; } }
+/* no two segments of the file overlap (those in a write-ahead log are left out), and those of every group tile the rows. NULL, or what is wrong */
+static const char *segs_wrong(const W5Seg *s, uint32_t n, uint32_t ng, uint64_t rows) {
+    box_Span *by = (box_Span *)box_xmalloc(((size_t)n + 1) * sizeof *by);
+    uint64_t *pos = (uint64_t *)box_xcalloc((size_t)ng * 8);
+    const char *bad = NULL;
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < n; k++) if (!s[k].reserved) by[m++] = (box_Span){s[k].off, s[k].off + s[k].len};
+    spans_sort(by, m);
+    for (uint32_t k = 1; k < m && !bad; k++) if (by[k - 1].b > by[k].a) bad = "segments overlap";
+    for (uint32_t k = 0; k < n; k++) by[k] = (box_Span){s[k].row_start, k};
+    spans_sort(by, n);
+    for (uint32_t k = 0; k < n && !bad; k++) {
+        const W5Seg *x = &s[by[k].b];
+        if (x->flags) continue;
+        if (x->row_start != pos[x->group]) bad = "a group's segments do not tile the rows";
+        pos[x->group] += x->nrows;
+    }
+    for (uint32_t g = 0; g < ng && !bad; g++) if (pos[g] != rows) bad = "a group does not cover every row";
+    free(by); free(pos);
+    return bad;
+}
 
 /* the trailer that ends at `end` of buf; fixed: 72 bytes to use in its place (repair) */
 static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t end, const uint8_t *fixed, W5Trailer *o, char *err, size_t errlen);
@@ -26,44 +199,33 @@ static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t
     uint64_t sz = box_g64(t + 8), gen = box_g64(t + 16), prev = box_g64(t + 24), eoff = box_g64(t + 32), rows = box_g64(t + 48);
     uint32_t n = box_g32(t + 40), ng = box_g32(t + 44), ecrc = box_g32(t + 56);
     if (ver == 5) return box_fail(err, errlen, "this is a database file: name one of its tables");
-    if ((ver != VERSION && ver != VERSION_CHANGES) || res) return box_fail(err, errlen, "unsupported trailer version");
-    if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || prev > eoff || prev < 1)
-        return box_fail(err, errlen, "bad trailer fields");
-    uint8_t *list = buf ? NULL : (uint8_t *)box_xmalloc((uint64_t)n * ENTRY);
-    if (list && v9_pread(fd, list, (uint64_t)n * ENTRY, eoff) != (int64_t)((uint64_t)n * ENTRY)) { free(list); return box_fail(err, errlen, "read failed"); }
+    if ((ver != VERSION && ver != VERSION_CHANGES && ver != VERSION_PAGES) || res) return box_fail(err, errlen, "unsupported trailer version");
+    const int paged = ver == VERSION_PAGES;
+    if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff > end - W5BOX_TRAILER || prev > eoff || prev < 1) return box_fail(err, errlen, "bad trailer fields");
+    const uint64_t rlen = end - W5BOX_TRAILER - eoff;                /* the list itself, or the root of its pages */
+    if (paged ? rlen % PAGE_REF || !rlen || rlen / PAGE_REF > n : rlen != (uint64_t)n * ENTRY) return box_fail(err, errlen, "bad trailer fields");
+    uint8_t *list = buf ? NULL : (uint8_t *)box_xmalloc(rlen);
+    if (list && v9_pread(fd, list, rlen, eoff) != (int64_t)rlen) { free(list); return box_fail(err, errlen, "read failed"); }
     const uint8_t *ent = buf ? buf + eoff : list;
-    if (box_crc(ent, (uint64_t)n * ENTRY) != ecrc) { free(list); return box_fail(err, errlen, "segment list CRC mismatch"); }
+    if (box_crc(ent, rlen) != ecrc) { free(list); return box_fail(err, errlen, "segment list CRC mismatch"); }
     W5Seg *s = (W5Seg *)box_xcalloc(n * sizeof *s);
     uint32_t flagged = 0;
+    if (paged && segs_load(buf, fd, eoff, ent, (uint32_t)(rlen / PAGE_REF), s, n, err, errlen)) { free(list); free(s); return -1; }
     for (uint32_t k = 0; k < n; k++) {
         const uint8_t *e = ent + (uint64_t)k * ENTRY;
-        s[k].off = box_g64(e); s[k].len = box_g64(e + 8); s[k].row_start = box_g64(e + 16); s[k].nrows = box_g64(e + 24); s[k].group = box_g32(e + 32);
-        uint32_t fl = box_g32(e + 36), rv = box_g32(e + 44);
-        s[k].footer_crc = box_g32(e + 40); s[k].flags = fl;
+        const uint32_t rv = paged ? 0 : box_g32(e + 44);
+        if (!paged) seg_entry(e, &s[k]);
+        const uint32_t fl = s[k].flags;
         flagged += fl != 0;
-        if (fl > 2 || (fl && (ver != VERSION_CHANGES || s[k].group || s[k].row_start)) || rv || s[k].off % 8 || s[k].len < 56 + 32 + FOOT || s[k].off > eoff || s[k].len > eoff - s[k].off || s[k].nrows < 1 || s[k].group >= ng || s[k].row_start > rows || (!fl && s[k].nrows > rows - s[k].row_start))
+        if (fl > 2 || (fl && (ver == VERSION || s[k].group || s[k].row_start)) || rv || s[k].off % 8 || s[k].len < 56 + 32 + FOOT || s[k].off > eoff || s[k].len > eoff - s[k].off || s[k].nrows < 1 || s[k].group >= ng || s[k].row_start > rows || (!fl && s[k].nrows > rows - s[k].row_start))
             { free(list); free(s); return box_fail(err, errlen, "bad segment entry"); }
         if (!buf && v9_pread(fd, foot, FOOT, s[k].off + s[k].len - FOOT) != FOOT) { free(list); free(s); return box_fail(err, errlen, "read failed"); }
         if (box_crc(buf ? buf + s[k].off + s[k].len - FOOT : foot, FOOT) != s[k].footer_crc) { free(list); free(s); return box_fail(err, errlen, "segment footer does not match the list"); }
     }
     free(list);
-    if ((ver == VERSION_CHANGES) != (flagged != 0)) { free(s); return box_fail(err, errlen, "bad trailer version for its segments"); }
-    W5Seg *by = (W5Seg *)box_xmalloc(n * sizeof *by);
-    memcpy(by, s, n * sizeof *s);
-    qsort(by, n, sizeof *by, cmp_off);
-    for (uint32_t k = 1; k < n; k++) if (by[k - 1].off + by[k - 1].len > by[k].off) { free(by); free(s); return box_fail(err, errlen, "segments overlap"); }
-    memcpy(by, s, n * sizeof *s);
-    qsort(by, n, sizeof *by, cmp_row);
-    for (uint32_t g = 0; g < ng; g++) {
-        uint64_t pos = 0;
-        for (uint32_t k = 0; k < n; k++) {
-            if (by[k].flags || by[k].group != g) continue;
-            if (by[k].row_start != pos) { free(by); free(s); return box_fail(err, errlen, "a group's segments do not tile the rows"); }
-            pos += by[k].nrows;
-        }
-        if (pos != rows) { free(by); free(s); return box_fail(err, errlen, "a group does not cover every row"); }
-    }
-    free(by);
+    if (!paged && (ver == VERSION_CHANGES) != (flagged != 0)) { free(s); return box_fail(err, errlen, "bad trailer version for its segments"); }
+    const char *wrong = segs_wrong(s, n, ng, rows);
+    if (wrong) { free(s); return box_fail(err, errlen, "%s", wrong); }
     o->gen = gen; o->prev = prev; o->entries_off = eoff; o->rows = rows; o->end = end; o->ngroups = ng; o->nseg = n; o->seg = s;
     return 0;
 }
@@ -125,26 +287,20 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
 }
 
 /* the list of the segments at pos and the trailer behind it. -> 0, or -1 and errno */
-static int box_list(int fd, uint64_t pos, const W5Seg *segs, uint32_t ns, uint32_t ng, uint64_t rows, uint64_t gen, uint64_t prev, uint64_t *list, uint64_t *fin) {
+static int box_list(int fd, uint64_t pos, W5Seg *segs, uint32_t ns, uint32_t ng, uint64_t rows, uint64_t gen, uint64_t prev, uint64_t *list, uint64_t *fin) {
     static const uint8_t zero[8] = {0};
     const uint64_t pad = (8 - pos % 8) % 8;
+    const uint16_t ver = VERSION_PAGES;
+    uint8_t *root; uint32_t np;
     if (wall(fd, zero, pad, pos)) return -1;
     pos += pad;
-    const uint64_t eoff = pos;
-    uint16_t ver = VERSION;
-    uint8_t *ent = (uint8_t *)box_xcalloc((uint64_t)ns * ENTRY);
-    for (uint32_t k = 0; k < ns; k++) {
-        uint8_t *e = ent + (uint64_t)k * ENTRY;
-        memcpy(e, &segs[k].off, 8); memcpy(e + 8, &segs[k].len, 8); memcpy(e + 16, &segs[k].row_start, 8); memcpy(e + 24, &segs[k].nrows, 8);
-        memcpy(e + 32, &segs[k].group, 4); memcpy(e + 36, &segs[k].flags, 4); memcpy(e + 40, &segs[k].footer_crc, 4);
-        if (segs[k].flags) ver = VERSION_CHANGES;
-    }
-    const int bad = wall(fd, ent, (uint64_t)ns * ENTRY, pos);
-    pos += (uint64_t)ns * ENTRY;
+    if (segs_save(fd, &pos, segs, ns, &root, &np)) return -1;
+    const uint64_t eoff = pos, rlen = (uint64_t)np * PAGE_REF, end = pos + rlen + W5BOX_TRAILER;
+    const int bad = wall(fd, root, rlen, pos);
+    const uint32_t ecrc = box_crc(root, rlen);
     uint8_t t[W5BOX_TRAILER] = {0};
-    const uint64_t end = pos + W5BOX_TRAILER;
-    const uint32_t ecrc = box_crc(ent, (uint64_t)ns * ENTRY);
-    free(ent);
+    pos += rlen;
+    free(root);
     if (bad) return -1;
     memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &eoff, 8);
     memcpy(t + 40, &ns, 4); memcpy(t + 44, &ng, 4); memcpy(t + 48, &rows, 8); memcpy(t + 56, &ecrc, 4);
@@ -216,31 +372,63 @@ int w5box_append(const char *path, const char *const *files, const uint64_t *row
     return w5box_append_ex(path, files, row_start, nrows, NULL, n, 0, rows, expect, gen, err, errlen);
 }
 
+/* the image is whole, and no value lies outside the bounds that the list gives for it */
+static int seg_true(W5R *r, const W5Seg *s, char *err, size_t errlen) {
+    if (w5r_verify(r, err, errlen)) return -1;
+    for (uint32_t k = 0; k < s->nb; k++) {
+        W5Bound b; int rising;
+        if (!seg_bound(r, s->b[k].col, 0, &b, &rising) || b.kind != s->b[k].kind || b.unit != s->b[k].unit) return box_fail(err, errlen, "bounds of a column that has none like them");
+        const char kind = "iufi"[b.kind];
+        if (bits_before(kind, b.lo, s->b[k].lo) || bits_before(kind, s->b[k].hi, b.hi)) return box_fail(err, errlen, "a value outside the bounds of its segment");
+    }
+    return 0;
+}
 static inline int verify_ranges(const char *path, const W5Seg *s, uint32_t n, char *err, size_t errlen) {
     for (uint32_t k = 0; k < n; k++) {
         W5R *r = w5r_open(path, s[k].off, s[k].len, 2, err, errlen);
         if (!r) return -1;
-        int rc = w5r_verify(r, err, errlen);
+        int rc = seg_true(r, &s[k], err, errlen);
         w5r_close(r);
         if (rc) return -1;
     }
     return 0;
 }
-typedef struct { uint64_t a, b; } box_Span;
-static inline int cmp_span(const void *x, const void *y) { const box_Span *a = x, *b = y; return a->a < b->a ? -1 : a->a > b->a; }
+/* where the list of a generation begins in the file. Its new pages stand one after the other before the root, the others are those the generation before has (older NULL: there is none) */
+static int list_start(const W5Trailer *t, const W5Trailer *older, uint64_t *start) {
+    uint64_t at = 0;
+    *start = t->entries_off;
+    for (uint32_t k = 0; k < t->nseg; k += t->seg[k].page.n) {
+        const W5Page *p = &t->seg[k].page;
+        if (!p->off) return 0;                                       /* a list in one piece */
+        if (p->off < t->prev) { if (at || !older || k >= older->nseg || memcmp(p, &older->seg[k].page, sizeof *p)) return -1; continue; }
+        if (!at) *start = p->off; else if (p->off != at) return -1;
+        at = p->off + p->len;
+    }
+    return at && at != t->entries_off ? -1 : 0;
+}
+static int seg_same(const W5Seg *a, const W5Seg *b) { return !memcmp(a, b, offsetof(W5Seg, page)); }
 static int ov_check(const char *path, char *err, size_t errlen);
 static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
     W5Trailer cur, newer, older;
     if (trailer_at(buf, size, size, NULL, &cur, err, errlen)) return -1;
+    if (cur.gen > size / W5BOX_TRAILER) { w5box_trailer_free(&cur); return box_fail(err, errlen, "more generations than the file has room for"); }
     box_Span *cover = (box_Span *)box_xmalloc((cur.nseg + cur.gen + 2) * sizeof *cover);
     uint32_t nc = 0;
     for (uint32_t k = 0; k < cur.nseg; k++) cover[nc++] = (box_Span){cur.seg[k].off, cur.seg[k].off + cur.seg[k].len};
     newer = cur;
     int own = 0;
     for (;;) {
-        cover[nc++] = (box_Span){newer.entries_off, newer.end};
         char e2[8];
-        if (trailer_at(buf, size, newer.prev, NULL, &older, e2, sizeof e2)) {
+        const int first = trailer_at(buf, size, newer.prev, NULL, &older, e2, sizeof e2);
+        uint64_t from;
+        if (list_start(&newer, first ? NULL : &older, &from)) {
+            if (!first) w5box_trailer_free(&older);
+            if (own) w5box_trailer_free(&newer);
+            free(cover); w5box_trailer_free(&cur);
+            return box_fail(err, errlen, "a page of the segment list is not where it belongs");
+        }
+        cover[nc++] = (box_Span){from, newer.end};
+        if (first) {
             int ok = 0;
             for (uint32_t k = 0; k < newer.nseg; k++) if (newer.seg[k].off == 0) ok = newer.seg[k].len == newer.prev;
             if (own) w5box_trailer_free(&newer);
@@ -248,7 +436,7 @@ static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uin
             break;
         }
         int same = older.nseg <= newer.nseg;
-        for (uint32_t k = 0; k < older.nseg && same; k++) same = !memcmp(&older.seg[k], &newer.seg[k], sizeof older.seg[k]);
+        for (uint32_t k = 0; k < older.nseg && same; k++) same = seg_same(&older.seg[k], &newer.seg[k]);
         if (own) w5box_trailer_free(&newer);
         if (!same || nc >= cur.nseg + cur.gen + 1) { w5box_trailer_free(&older); free(cover); w5box_trailer_free(&cur); return box_fail(err, errlen, "a generation does not extend the previous one"); }
         newer = older; own = 1;
@@ -281,19 +469,23 @@ int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_
     return rc;
 }
 static inline int plain_ok(const char *path, uint64_t end, char *err, size_t errlen) {
-    W5Seg s = {0, end, 0, 0, 0, 0, 0, 0};
+    const W5Seg s = {.len = end};
     return verify_ranges(path, &s, 1, err, errlen);
 }
 
 /* the corrected trailer when only its checksums are wrong */
 static inline int box_stale(const uint8_t *buf, uint64_t size, uint64_t end, uint8_t fixed[W5BOX_TRAILER]) {
+    if (end < W5BOX_TRAILER) return 0;
     const uint8_t *t = buf + end - W5BOX_TRAILER;
     if (memcmp(t, "VCLT", 4) || memcmp(t + 64, "TRLCVCLV", 8)) return 0;
     uint64_t sz = box_g64(t + 8), prev = box_g64(t + 24), eoff = box_g64(t + 32);
     uint32_t n = box_g32(t + 40);
-    if ((box_g16(t + 4) != VERSION && box_g16(t + 4) != VERSION_CHANGES) || box_g16(t + 6) || sz != end || eoff % 8 || n < 1 || n > end / ENTRY || eoff + (uint64_t)n * ENTRY + W5BOX_TRAILER != end || !(prev > 0 && prev <= eoff)) return 0;
+    const int ver = box_g16(t + 4), paged = ver == VERSION_PAGES;
+    if ((ver != VERSION && ver != VERSION_CHANGES && !paged) || box_g16(t + 6) || sz != end || eoff % 8 || n < 1 || n > end / ENTRY || eoff > end - W5BOX_TRAILER || !(prev > 0 && prev <= eoff)) return 0;
+    const uint64_t rlen = end - W5BOX_TRAILER - eoff;
+    if (paged ? rlen % PAGE_REF != 0 : rlen != (uint64_t)n * ENTRY) return 0;
     memcpy(fixed, t, W5BOX_TRAILER);
-    uint32_t c = box_crc(buf + eoff, (uint64_t)n * ENTRY);
+    uint32_t c = box_crc(buf + eoff, rlen);
     memcpy(fixed + 56, &c, 4);
     c = box_crc(fixed, 60);
     memcpy(fixed + 60, &c, 4);
@@ -666,7 +858,7 @@ static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t 
         W5Seg *gs = s->gseg[g] = (W5Seg *)box_xmalloc((cnt + 1) * sizeof *gs);
         uint32_t at = 0;
         for (uint32_t k = 0; k < t.nseg; k++) if (!t.seg[k].flags && t.seg[k].group == g) gs[at++] = t.seg[k];
-        qsort(gs, cnt, sizeof *gs, cmp_row);
+        for (uint32_t k = 1; k < cnt; k++) if (gs[k].row_start < gs[k - 1].row_start) { qsort(gs, cnt, sizeof *gs, cmp_row); break; }
         s->gf[g] = (W5R **)box_xcalloc((cnt + 1) * sizeof *s->gf[g]);
         s->gfirst[g] = (uint64_t *)box_xcalloc((cnt + 1) * 8);
         uint64_t pos = 0;
@@ -1029,25 +1221,50 @@ static int base_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, c
     uint32_t grp = s->col_group[col], lcol = s->col_local[col];
     W5R **gf = s->gf[grp]; uint64_t *gfirst = s->gfirst[grp]; uint32_t gn = s->gn[grp];
     if (gn == 1) return w5r_find(gf[0], lcol, low, ll, high, hl, rows, n, err, errlen);
-    for (uint32_t k = 0; k < gn; k++) if (!w5set_at(s, grp, k, err, errlen)) return -1;
-    uint64_t **rs = (uint64_t **)box_xcalloc(gn * sizeof *rs);
-    uint64_t *ns = (uint64_t *)box_xcalloc(gn * 8);
-    int *rcs = (int *)box_xcalloc(gn * sizeof *rcs);
-    char **errs = (char **)box_xcalloc(gn * sizeof *errs);
+    uint32_t *hit = (uint32_t *)box_xmalloc((size_t)gn * 4), nh = 0; /* the segments that may have such a value: those the list rules out are not even opened */
+    Bound lo = {0}, hi = {0}; int unit = -1, known = 0;
+    if (s->gseg && s->gseg[grp]) {
+        char e[128];
+        const uint32_t d = w5r_dtype(gf[0], lcol);
+        if ((d >= 0x40 && d <= 0x43) || (d >= 0x50 && d <= 0x53) || d == 0x62 || d == 0x63 || d >= 0xC0004000u) known = find_range(gf[0], w5r_named(gf[0], lcol), low, ll, high, hl, &lo, &hi, &unit, e, sizeof e) == 1;
+    }
+    for (uint32_t k = 0; k < gn; k++) {
+        const W5Bound *b = known ? seg_has(&s->gseg[grp][k], lcol) : NULL;
+        if (b && "iufi"[b->kind] == lo.k && b->unit == (unit < 0 ? 255 : unit)) {
+            uint64_t from, to;
+            if (lo.k == 'f') { memcpy(&from, &lo.f, 8); memcpy(&to, &hi.f, 8); } else if (lo.k == 'i') { from = (uint64_t)lo.i; to = (uint64_t)hi.i; } else { from = lo.u; to = hi.u; }
+            if (bits_before(lo.k, to, b->lo) || bits_before(lo.k, b->hi, from)) continue;
+        }
+        if (!w5set_at(s, grp, k, err, errlen)) { free(hit); return -1; }
+        hit[nh++] = k;
+    }
+    if (nh < 2) {                                                    /* none: the first one says whether what is looked for is a value at all */
+        const uint32_t k = nh ? hit[0] : 0;
+        free(hit);
+        if (w5r_find(gf[k], lcol, low, ll, high, hl, rows, n, err, errlen)) return -1;
+        for (uint64_t q = 0; q < *n; q++) (*rows)[q] += gfirst[k];
+        return 0;
+    }
+    W5R **some = (W5R **)box_xmalloc((size_t)nh * sizeof *some);
+    for (uint32_t k = 0; k < nh; k++) some[k] = gf[hit[k]];
+    uint64_t **rs = (uint64_t **)box_xcalloc(nh * sizeof *rs);
+    uint64_t *ns = (uint64_t *)box_xcalloc(nh * 8);
+    int *rcs = (int *)box_xcalloc(nh * sizeof *rcs);
+    char **errs = (char **)box_xcalloc(nh * sizeof *errs);
     int nthr = threads_for(0);
-    if (nthr > (int)gn) nthr = (int)gn;
+    if (nthr > (int)nh) nthr = (int)nh;
     W5Many grp_view = *s;
-    grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
+    grp_view.f = some; grp_view.n = nh;
     SegFindJob fj = {&grp_view, lcol, low, high, ll, hl, rs, ns, rcs, errs};
-    w5_map(nthr, gn, seg_find_job, &fj);
+    w5_map(nthr, nh, seg_find_job, &fj);
     box_Buf o = {0};
     int rc = 0;
-    for (uint32_t k = 0; k < gn; k++) {
+    for (uint32_t k = 0; k < nh; k++) {
         if (rcs[k] && !rc) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", errs[k] ? errs[k] : "find error"); }
-        if (!rc) box_rows(&o, rs[k], ns[k], gfirst[k]);
+        if (!rc) box_rows(&o, rs[k], ns[k], gfirst[hit[k]]);
         free(rs[k]); free(errs[k]);
     }
-    free(rs); free(ns); free(rcs); free(errs);
+    free(rs); free(ns); free(rcs); free(errs); free(some); free(hit);
     if (rc) { free(o.p); return -1; }
     *rows = (uint64_t *)o.p; *n = o.n / 8;
     return 0;
@@ -1129,7 +1346,7 @@ int w5set_phone_find_cc(W5Many *s, uint32_t col, const char *cc, uint64_t **rows
 static int w5set_verify_go(W5Many *s, char *err, size_t errlen) {
     for (uint32_t g = 0; g < s->ngroups; g++)
         for (uint32_t k = 0; k < s->gn[g]; k++)
-            if (!w5set_at(s, g, k, err, errlen) || w5r_verify(s->gf[g][k], err, errlen)) return -1;
+            if (!w5set_at(s, g, k, err, errlen) || (s->gseg ? seg_true(s->gf[g][k], &s->gseg[g][k], err, errlen) : w5r_verify(s->gf[g][k], err, errlen))) return -1;
     if (s->ov) for (uint32_t k = 0; k < s->ov->nx; k++) if (w5r_verify(s->ov->xr[k], err, errlen)) return -1;
     return 0;
 }
