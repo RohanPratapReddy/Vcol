@@ -135,7 +135,7 @@ static int xml_value(Xml *x, uint64_t a, uint64_t b, int attr) {
     }
     return 0;
 }
-static const uint8_t *xml_find(const Xml *x, uint64_t from, const char *w) { return from < x->n ? (const uint8_t *)memmem(x->s + from, x->n - from, w, strlen(w)) : NULL; }
+static const uint8_t *xml_find(const Xml *x, uint64_t from, const char *w) { return from < x->n ? (const uint8_t *)v9_memmem(x->s + from, x->n - from, w, strlen(w)) : NULL; }
 /* the next piece. X_TEXT: in val; X_OPEN: name and attr, then X_CLOSE comes also for <a/>. from .. at: where it stands */
 static int xml_next(Xml *x) {
     for (;;) {
@@ -223,7 +223,7 @@ static const XAttr *xml_attr(const Xml *x, const char *w) { for (uint32_t k = 0;
 /* the text as UTF-8 without a mark at its start; other codings than UTF-8 and Latin-1 are refused */
 static int xml_utf8(const uint8_t **s, uint64_t *n, WJBuf *own, char *err, size_t errlen) {
     if (*n >= 3 && !memcmp(*s, "\xEF\xBB\xBF", 3)) { *s += 3; *n -= 3; }
-    const uint8_t *e = *n >= 5 && !memcmp(*s, "<?xml", 5) ? (const uint8_t *)memmem(*s, *n < 400 ? *n : 400, "?>", 2) : NULL, *c = e ? (const uint8_t *)memmem(*s, (size_t)(e - *s), "encoding", 8) : NULL;
+    const uint8_t *e = *n >= 5 && !memcmp(*s, "<?xml", 5) ? (const uint8_t *)v9_memmem(*s, *n < 400 ? *n : 400, "?>", 2) : NULL, *c = e ? (const uint8_t *)v9_memmem(*s, (size_t)(e - *s), "encoding", 8) : NULL;
     if (c) {
         for (c += 8; c < e && (nf_space(*c) || *c == '=' || *c == '"' || *c == '\''); c++) {}
         const uint8_t *z = c;
@@ -400,7 +400,7 @@ static int graphml_in(NjFile *f) {
     uint64_t row0[3] = {0, 0, 0};
     for (int z = 0; z < 3; z++) f->g.p[z].marked = 1;
     if (xml_utf8(&x->s, &x->n, &own, f->err, f->errlen)) goto out;
-    const int wide = memmem(x->s, x->n, "<hyperedge", 10) || memmem(x->s, x->n, ":hyperedge", 10) || memmem(x->s, x->n, " vcol:hyper=\"true\"", 18);
+    const int wide = v9_memmem(x->s, x->n, "<hyperedge", 10) || v9_memmem(x->s, x->n, ":hyperedge", 10) || v9_memmem(x->s, x->n, " vcol:hyper=\"true\"", 18);
     f->g.wide = wide;
     NjPart *V = &f->g.p[0], *E = &f->g.p[1], *M = &f->g.p[2];
 #define GM_BAD(what) do { xml_bad(x, what); goto out; } while (0)

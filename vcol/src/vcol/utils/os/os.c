@@ -201,6 +201,7 @@ static int path_stat(const char *path, V9Stat *st) {                  /* of a ta
 
 typedef struct { const uint8_t *p; uint64_t n; int fd; } box_Map;
 static inline int map_file(const char *path, box_Map *m, char *err, size_t errlen) {
+    m->p = NULL; m->n = 0;
     m->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (m->fd < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
     V9Stat st;

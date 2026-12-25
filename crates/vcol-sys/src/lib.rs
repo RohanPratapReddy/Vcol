@@ -234,6 +234,12 @@ pub struct W5In {
     pub sample_rate: f64,
     pub has_fps: c_int,
     pub has_rate: c_int,
+    /// trees, graphs, state machines (utils/graphs/graph.h, utils/statemachine/statemachine.h): not in this crate yet, always NULL
+    pub tree: *const c_void,
+    pub graph: *const c_void,
+    pub machine: *const c_void,
+    pub text: *const u8,
+    pub text_ends: *const u64,
 }
 
 extern "C" {
@@ -745,6 +751,7 @@ extern "C" {
     pub fn vrs_mongo(d: *mut Vdb, command: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_import(dump: VrsStr, dst: VrsStr, options: VrsStr, report: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_export(src: VrsStr, dump: VrsStr, options: VrsStr, report: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_sizes(out: *mut usize, n: usize) -> usize;
     pub fn vrs_backup(path: VrsStr, dst: VrsStr, e: *mut VrsErr) -> i32;
     pub fn vrs_redis_open(d: *mut Vdb, sync: i32, memory: u64, out: *mut *mut VdbRedis, e: *mut VrsErr) -> i32;
     pub fn vrs_redis_tick(s: *mut VdbRedis, e: *mut VrsErr) -> i32;
@@ -765,4 +772,20 @@ extern "C" {
     pub fn vdb_result_name(s: *const VdbResult, col: u32) -> *const c_char;
     pub fn vdb_result_cell(s: *mut VdbResult, row: u64, col: u32) -> *const VdbCell;
     pub fn vdb_result_free(s: *mut VdbResult);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The structures above are written by hand: a field that only C has would shift all that follow it.
+    #[test]
+    fn structures_as_in_c() {
+        macro_rules! sizes { ($($t:ident)*) => { [$((stringify!($t), std::mem::size_of::<$t>())),*] } }
+        let own = sizes!(VuLimits W5SafeOpt W5Val WJBuf W5VersionInfo W5Integrity W5DateTime W5ScanOpt W5Range W5Op W5StreamOpt W5Arr W5In W5FileStats W5ColInfo W5Pred ArrowSchema ArrowArray W5IO VrsStr VrsErr VdbCell VrsLogRecord VrsLogField);
+        let mut c = vec![0usize; own.len()];
+        assert_eq!(unsafe { vrs_sizes(c.as_mut_ptr(), c.len()) }, own.len());
+        for ((name, size), c) in own.iter().zip(&c) {
+            assert_eq!(size, c, "{name}");
+        }
+    }
 }

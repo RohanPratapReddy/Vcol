@@ -2,7 +2,7 @@
 
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
-enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUT, IN, BACK, DIRECTED, MEMBERS, NODE, SIDE, DEPTH, PARTS, REF, RUNS = 37,
+enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUTS, INS, BACK, DIRECTED, MEMBERS, NODE, SIDE, DEPTH, PARTS, REF, RUNS = 37,
        EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR, NROLES, NFAST = LINK };
 #define T_TEXT 0x90
 #define T_JSON 0xEA
@@ -437,6 +437,7 @@ done:
 /* where the items of rows [start, start + count) lie in the child space: begin and number per row */
 static inline int spans(W5R *r, uint32_t i, uint64_t start, uint64_t count, uint64_t **begin, uint64_t **num, char *err, size_t errlen) {
     int e = rd_kid(r, i, ENDS);
+    *begin = *num = NULL;
     NEED(e >= 0, "a column has no ends");
     uint64_t lead = start > 0, *x = numbers_of(r, (uint32_t)e, start - lead, count + lead, err, errlen);
     if (!x) return -1;

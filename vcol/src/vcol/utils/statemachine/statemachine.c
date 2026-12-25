@@ -234,7 +234,7 @@ static int machine_kind_of(const W5R *r, uint32_t i, int *unfit, int *failed) { 
     return -1;
 }
 static int machine_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
-    static const uint64_t must[] = {BIT(ENDS) | BIT(KEY) | BIT(IS) | BIT(OUT), BIT(ENDS) | BIT(RULE) | BIT(TARGET), BIT(ENDS) | BIT(KEY) | BIT(INTERNAL), BIT(ENDS) | BIT(KEY) | BIT(FOR), BIT(ENDS) | BIT(KEY)};
+    static const uint64_t must[] = {BIT(ENDS) | BIT(KEY) | BIT(IS) | BIT(OUTS), BIT(ENDS) | BIT(RULE) | BIT(TARGET), BIT(ENDS) | BIT(KEY) | BIT(INTERNAL), BIT(ENDS) | BIT(KEY) | BIT(FOR), BIT(ENDS) | BIT(KEY)};
     static const uint64_t may[] = {BIT(VALUES) | BIT(ENTER) | BIT(STAY) | BIT(EXIT), BIT(VALUES) | BIT(ORDER) | BIT(EVENT) | BIT(VALUE) | BIT(AFTER) | BIT(GUARD) | BIT(ACTION) | BIT(PRIORITY), BIT(ABOUT), 0, BIT(ABOUT)};
     const V5Col *c = &r->c[i];
     int unfit, failed;
@@ -304,7 +304,7 @@ static int machine_load(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Ma
 #define REFS(x, p, role) if (!(o->x = (int64_t *)machine_numbers(r, part[p], role, first[p], total[p], 1, err, errlen))) goto out
 #define NUMBERS(x, p, role) if (!(o->x = machine_numbers(r, part[p], role, first[p], total[p], 0, err, errlen))) goto out
 #define BYTES(x, p, role) if (!(x = machine_bytes(r, part[p], role, first[p], total[p], err, errlen))) goto out
-    BYTES(o->state_is, W5SM_STATES, IS); NUMBERS(out, W5SM_STATES, OUT); REFS(enter, W5SM_STATES, ENTER); REFS(stay, W5SM_STATES, STAY); REFS(exit, W5SM_STATES, EXIT);
+    BYTES(o->state_is, W5SM_STATES, IS); NUMBERS(out, W5SM_STATES, OUTS); REFS(enter, W5SM_STATES, ENTER); REFS(stay, W5SM_STATES, STAY); REFS(exit, W5SM_STATES, EXIT);
     BYTES(rule, W5SM_TRANSITIONS, RULE); REFS(target, W5SM_TRANSITIONS, TARGET); REFS(event, W5SM_TRANSITIONS, EVENT); REFS(guard, W5SM_TRANSITIONS, GUARD); REFS(action, W5SM_TRANSITIONS, ACTION); NUMBERS(after, W5SM_TRANSITIONS, AFTER);
     if (rd_kid(r, (uint32_t)part[W5SM_TRANSITIONS], PRIORITY) >= 0) NUMBERS(priority, W5SM_TRANSITIONS, PRIORITY);
     if (rd_kid(r, (uint32_t)part[W5SM_TRANSITIONS], ORDER) >= 0) NUMBERS(order, W5SM_TRANSITIONS, ORDER);

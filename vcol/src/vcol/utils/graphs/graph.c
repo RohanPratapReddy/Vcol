@@ -366,7 +366,7 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
         const uint32_t p = (uint32_t)rd_kid(r, i, z ? EDGES : NODES);
         const int64_t s = tree_space(r, p);
         const uint64_t must = z && wide ? BIT(MEMBERS) | (way == W5G_MIXED ? BIT(DIRECTED) : 0) : z ? (HAS_OUT(form) ? 0 : BIT(SOURCE)) | (form == W5G_IN ? 0 : BIT(TARGET)) | (form == W5G_BOTH ? BIT(BACK) : 0) | (way == W5G_MIXED ? BIT(DIRECTED) : 0)
-                                : (HAS_OUT(form) ? BIT(OUT) : 0) | (HAS_IN(form) ? BIT(IN) : 0);
+                                : (HAS_OUT(form) ? BIT(OUTS) : 0) | (HAS_IN(form) ? BIT(INS) : 0);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a graph without nodes or edges of its own");
         if ((bad = part_rules(r, p, s, PART_DATA | BIT(KEYS) | BIT(ENDS) | must | (z && !wide ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
         for (int q = LINK; q < NROLES; q++) if ((must >> q & 1) && !by[q]) return rd_fail(err, errlen, "a graph lacks a part of its form");
@@ -476,7 +476,7 @@ static int graph_load(W5R *r, uint32_t i, uint64_t start, uint64_t count, int wh
         if (o->directed != W5G_UNDIRECTED && !(o->side = mtotal ? raw1(r, (uint32_t)rd_kid(r, (uint32_t)M, SIDE), mfirst, mtotal, err, errlen) : (uint8_t *)xmalloc(1))) goto out;
         if (o->form == W5G_IN && !(o->back = tree_numbers(r, rd_kid(r, (uint32_t)M, BACK), mfirst, mtotal, err, errlen))) goto out;
     }
-    const struct { int z, role; uint64_t **to; } get[] = {{0, OUT, &o->out}, {0, IN, &o->in}, {1, SOURCE, (uint64_t **)&o->source}, {1, TARGET, (uint64_t **)&o->target}, {1, BACK, &o->back}, {1, ORDER, &o->order}};
+    const struct { int z, role; uint64_t **to; } get[] = {{0, OUTS, &o->out}, {0, INS, &o->in}, {1, SOURCE, (uint64_t **)&o->source}, {1, TARGET, (uint64_t **)&o->target}, {1, BACK, &o->back}, {1, ORDER, &o->order}};
     for (unsigned k = 0; k < sizeof get / sizeof *get; k++) {
         const int c = rd_kid(r, part[get[k].z], get[k].role);
         if (c >= 0) { if (!(*get[k].to = tree_numbers(r, c, first[get[k].z], total[get[k].z], err, errlen))) goto out; }
@@ -524,8 +524,8 @@ int w5g_near(W5R *r, uint32_t k, uint64_t row, uint64_t node, int incoming, uint
     }
     if (node >= many[0]) return rd_fail(err, errlen, "the graph has no such node");
     const uint64_t lead = node > 0;
-    const int oc = rd_kid(r, part[0], OUT);
-    if (!(x = tree_numbers(r, rd_kid(r, part[0], incoming ? IN : OUT), at[0] + node - lead, 1 + lead, err, errlen))) return -1;
+    const int oc = rd_kid(r, part[0], OUTS);
+    if (!(x = tree_numbers(r, rd_kid(r, part[0], incoming ? INS : OUTS), at[0] + node - lead, 1 + lead, err, errlen))) return -1;
     const uint64_t from = lead ? x[0] : 0, to = x[lead], m = to - from;
     free(x);
     if (to < from || to > many[1]) return rd_fail(err, errlen, "the ends of the edges of a graph go back");
@@ -585,7 +585,7 @@ int w5g_touching(W5R *r, uint32_t k, uint64_t row, uint64_t node, uint64_t **edg
         }
     }
     const uint64_t lead = node > 0;
-    if (!(x = tree_numbers(r, rd_kid(r, part[0], IN), at[0] + node - lead, 1 + lead, err, errlen))) return -1;
+    if (!(x = tree_numbers(r, rd_kid(r, part[0], INS), at[0] + node - lead, 1 + lead, err, errlen))) return -1;
     const uint64_t from = lead ? x[0] : 0, to = x[lead], m = to - from;
     free(x);
     if (to < from || to > mtotal) return rd_fail(err, errlen, "the ends of the edges of a graph go back");

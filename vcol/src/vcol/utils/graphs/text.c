@@ -289,7 +289,7 @@ static void nj_longest(const uint8_t *s, uint64_t n, const char *name, char out[
     for (int k = 3; k >= 0; k--) {
         char q[20];
         const int l = snprintf(q, sizeof q, "\"%.*s%s\"", k, "$$$", name);
-        if (k && !(n && memmem(s, n, q, (size_t)l))) continue;
+        if (k && !(n && v9_memmem(s, n, q, (size_t)l))) continue;
         snprintf(out, 16, "%.*s", l - 2, q + 1);
         return;
     }

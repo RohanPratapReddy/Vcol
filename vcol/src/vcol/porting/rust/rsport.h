@@ -17,6 +17,7 @@ extern "C" {
 typedef struct { const uint8_t *p; size_t n; } VrsStr;                /* p NULL: none */
 typedef struct { int32_t code; char message[508]; } VrsErr;           /* code: VU_E_, message: UTF-8 with a zero at the end */
 void vrs_bytes_free(WJBuf *b);
+size_t vrs_sizes(size_t *out, size_t n);                              /* sizes of the structures that crates/vcol-sys writes down again, in the order of its test; -> how many there are */
 
 enum { VRS_CREATE = 1, VRS_READ_ONLY = 2, VRS_NO_COMPANION = 4, VRS_NORMAL = 8, VRS_PURGE_NOW = 16 };
 int32_t vrs_open(VrsStr path, uint32_t wait_ms, int32_t flags, Vdb **out, VrsErr *e);

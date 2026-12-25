@@ -228,8 +228,9 @@ static int handles(int print) {                                      /* how many
         if (print) { char p[100], to[500]; snprintf(p, sizeof p, "/proc/self/fd/%ld", k); ssize_t m = readlink(p, to, sizeof to - 1); printf("      %ld %.*s\n", k, (int)(m < 0 ? 0 : m), to); } }
     closedir(x); return n;
 }
-static int lost_mark(int from) { for (int k = from; k < 200; k++) { int f = fcntl(k, F_GETFD); if (f >= 0 && !(f & FD_CLOEXEC)) return k; } return -1; }
-static int first_own; static void marked(const char *where) { int k = lost_mark(first_own); CHECK(k < 0, "%s: handle %d goes to programs that are started", where, k); }
+static unsigned char given[200];                                     /* open before main: from the program that started this one, with gaps in the numbers */
+static int lost_mark(void) { for (int k = 3; k < 200; k++) { int f = fcntl(k, F_GETFD); if (f >= 0 && !(f & FD_CLOEXEC) && !given[k]) return k; } return -1; }
+static void marked(const char *where) { int k = lost_mark(); CHECK(k < 0, "%s: handle %d goes to programs that are started", where, k); }
 static const VdbOpt quick = {.create = 1, .idle_ms = UINT32_MAX, .wait_ms = 50};
 static void h_database(void) {
     char x[800], to[800]; snprintf(x, sizeof x, "%s", at("h.vcol")); snprintf(to, sizeof to, "%s", at("h2.vcol")); Vdb *d = NULL, *b = NULL; if (vdb_open(x, &quick, &d, e, sizeof e)) return;
@@ -302,7 +303,7 @@ static void h_replica(void) {                                        /* a replic
 static const char *only;
 static void part_handles(void) {
     static const struct { const char *name; void (*f)(void); } w[] = {{"database", h_database}, {"redis", h_redis}, {"dumps", h_dumps}, {"files", h_files}, {"sockets", h_sockets}, {"log", h_log}, {"audit", h_audit}, {"replica", h_replica}};
-    struct rlimit was; getrlimit(RLIMIT_NOFILE, &was); first_own = 3; while (fcntl(first_own, F_GETFD) >= 0) first_own++;
+    struct rlimit was; getrlimit(RLIMIT_NOFILE, &was);
     for (size_t k = 0; k < sizeof w / sizeof *w; k++) {
         if (only && strcmp(only, w[k].name)) continue;
         double began = now(); w[k].f(); w[k].f(); int start = handles(0), n = start, ran_out = 0;      /* what is opened once for the program is there now */
@@ -322,6 +323,7 @@ static void part_handles(void) {
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"log_threads", part_log_threads}, {"log_outputs", part_log_outputs}, {"log_slow_output", part_log_slow_output}, {"log_stop_and_start", part_log_stop_and_start}, {"log_limits", part_log_limits}, {"log_fork", part_log_fork},
         {"metrics", part_metrics}, {"audit", part_audit}, {"crash", part_crash}, {"channel", part_channel}, {"handles", part_handles}, {"replication_wal", part_replication_wal}, {"replication_file", part_replication_file}};
+    for (int k = 0; k < 200; k++) given[k] = fcntl(k, F_GETFD) >= 0;
     const char *t = getenv("TMPDIR"); int all = 0;
     snprintf(dir, sizeof dir, "%s/vcol_sys_%d", t && *t ? t : ".", (int)getpid()); if (mkdir(dir, 0755)) { perror(dir); return 2; }
     for (size_t k = 0; k < sizeof parts / sizeof *parts; k++) {
