@@ -12,7 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { volatile int stop, go; volatile uint64_t n[16], bad[16], worst_us[16]; char why[300]; } Shared;
+typedef struct { _Atomic int stop, go; volatile uint64_t n[16], bad[16], worst_us[16]; char why[300]; } Shared;
 static Shared *sh;
 static double seconds = 3;
 static char dir[600], db[700];
