@@ -164,6 +164,8 @@ static void pack_c(uint8_t *out, const uint8_t *x, uint64_t n, unsigned bits, un
 #pragma GCC push_options
 #pragma GCC optimize("O3")
 #endif
+static void correct_c(uint8_t *restrict out, const uint8_t *restrict x, const uint8_t *restrict product, uint64_t n) { for (uint64_t k = 0; k < n; k++) out[k] ^= product[x[k]]; }
+static uint64_t pixels_c(uint8_t *x, uint64_t i, uint64_t n, int mode, uint32_t near, uint32_t far, unsigned w) { (void)x; (void)n; (void)mode; (void)near; (void)far; (void)w; return i; }      /* codec/program.c has the loops */
 static void dots_c(double *out, const double *x, const double *rows, uint64_t count, uint64_t n) {
     for (uint64_t a = 0; a < count; a++) { double s = 0; for (uint64_t k = 0; k < n; k++) s += x[k] * rows[a * n + k]; out[a] = s; }
 }
@@ -197,5 +199,5 @@ static void mix_c(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
                     .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .runs = runs_c, .unscale = unscale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
-    loops_c(k); k->dots = dots_c; k->nearest = nearest_c; waves_c(k);
+    loops_c(k); k->pixels = pixels_c; k->correct = correct_c; k->dots = dots_c; k->nearest = nearest_c; waves_c(k);
 }

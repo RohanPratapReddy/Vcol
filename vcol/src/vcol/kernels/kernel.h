@@ -72,6 +72,11 @@ typedef struct {
     void (*axpy)(double *y, const double *x, double w, uint64_t n);
     void (*dots)(double *out, const double *x, const double *rows, uint64_t count, uint64_t n);
     uint64_t (*nearest)(const double *d, const uint8_t *mask, const float *rows, uint64_t count, uint64_t n, int both, double *err, double *coef);
+    /* out[k] ^= product[x[k]]: a row of an error correction. product: every byte times one factor in GF(256), so product[a ^ b] == product[a] ^ product[b] */
+    void (*correct)(uint8_t *out, const uint8_t *x, const uint8_t *product, uint64_t n);
+    /* predicted numbers (w 1 or 2 bytes) back in place, from number i on, near (3 or 4) at a time: x[i] += guess, mode 3 Paeth, 4 median of (left, above, left + above - corner), modulo
+     * 2^(8w). i >= near + far. Returns where it stopped: at i when it has nothing for this, and always before n; the caller goes on from there */
+    uint64_t (*pixels)(uint8_t *x, uint64_t i, uint64_t n, int mode, uint32_t near, uint32_t far, unsigned w);
     /* 1: these bytes are UTF-8 */
     int (*utf8)(const uint8_t *s, uint64_t n);
 } VKernels;

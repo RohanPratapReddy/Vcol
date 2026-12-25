@@ -387,6 +387,42 @@ AVX2 static uint64_t nearest_avx2(const double *d, const uint8_t *mask, const fl
     return best;
 }
 
+/* ---- pictures with 16 bits: the numbers of one pixel at once. For 8 bits SSE2 does the same, in codec/program.c */
+AVX2 static inline __attribute__((always_inline)) uint64_t pixels2(uint8_t *x, uint64_t i, uint64_t n, int mode, const uint32_t near, uint32_t far) {
+#define PIXEL(at) _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(x + 2 * (at))))
+    const __m128i low = _mm_set1_epi32(65535); __m128i a = PIXEL(i - near), d = PIXEL(i - near - far);
+    for (; i + 4 <= n; i += near) {
+        const __m128i b = PIXEL(i - far), s = _mm_sub_epi32(_mm_add_epi32(a, b), d); __m128i g;
+        if (mode == 4) g = _mm_max_epi32(_mm_min_epi32(a, b), _mm_min_epi32(_mm_max_epi32(a, b), s));
+        else {
+            const __m128i pa = _mm_abs_epi32(_mm_sub_epi32(b, d)), pb = _mm_abs_epi32(_mm_sub_epi32(a, d)), pc = _mm_abs_epi32(_mm_sub_epi32(_mm_and_si128(s, low), d));
+            g = _mm_blendv_epi8(a, _mm_blendv_epi8(b, d, _mm_cmpgt_epi32(pb, pc)), _mm_or_si128(_mm_cmpgt_epi32(pa, pb), _mm_cmpgt_epi32(pa, pc)));
+        }
+        a = _mm_and_si128(_mm_add_epi32(PIXEL(i), g), low); d = b;
+        const __m128i v = _mm_packus_epi32(a, a);
+        if (near == 4) _mm_storel_epi64((__m128i *)(void *)(x + 2 * i), v);
+        else { const int32_t two = _mm_cvtsi128_si32(v); const uint16_t one = (uint16_t)_mm_extract_epi16(v, 2); memcpy(x + 2 * i, &two, 4); memcpy(x + 2 * i + 4, &one, 2); }
+    }
+#undef PIXEL
+    return i;
+}
+AVX2 static uint64_t pixels_avx2(uint8_t *x, uint64_t i, uint64_t n, int mode, uint32_t near, uint32_t far, unsigned w) {
+    if (w != 2 || far < near + 4 || i + 4 > n) return i;
+    if (near == 3) return mode == 3 ? pixels2(x, i, n, 3, 3, far) : pixels2(x, i, n, 4, 3, far);
+    return mode == 3 ? pixels2(x, i, n, 3, 4, far) : pixels2(x, i, n, 4, 4, far);
+}
+
+/* ---- error correction: a byte is the sum of its two halves, and so is its product: two tables of 16 */
+AVX2 static void correct_avx2(uint8_t *out, const uint8_t *x, const uint8_t *product, uint64_t n) {
+    uint8_t up[16]; for (unsigned k = 0; k < 16; k++) up[k] = product[k << 4];
+    const __m256i lo = _mm256_broadcastsi128_si256(LOAD2(product)), hi = _mm256_broadcastsi128_si256(LOAD2(up)), half = _mm256_set1_epi8(15); uint64_t k = 0;
+    for (; k + 32 <= n; k += 32) {
+        const __m256i v = LOAD4(x + k);
+        SAVE4(out + k, _mm256_xor_si256(LOAD4(out + k), _mm256_xor_si256(_mm256_shuffle_epi8(lo, _mm256_and_si256(v, half)), _mm256_shuffle_epi8(hi, _mm256_and_si256(_mm256_srli_epi16(v, 4), half)))));
+    }
+    correct_c(out + k, x + k, product, n - k);
+}
+
 /* ---- waves: one instruction multiplies 16 numbers of 16 bits and adds them in pairs. Which pairs are not 0 is asked once, then the sums of up to 32 places stay in registers */
 AVX2 static void mix_avx2(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t m, uint64_t n) {
     uint16_t at[256]; int32_t two[256]; unsigned some = 0; uint64_t i = 0;
@@ -454,7 +490,7 @@ AVX2 static int wave8_avx2(int32_t *z, const int32_t *q, const int16_t *pairs, c
 
 static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; k->pick = pick_sse2; }
 static void vk_avx2(VKernels *k) {
-    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2; k->runs = runs_avx2; k->unscale = unscale_avx2; k->minmaxf = minmaxf_avx2; loops_avx2(k); waves_avx2(k); k->wave = wave8_avx2; k->dots = dots_avx2; k->nearest = nearest_avx2; k->colors = colors_c;      /* AVX2 was slower there */
+    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2; k->runs = runs_avx2; k->unscale = unscale_avx2; k->minmaxf = minmaxf_avx2; loops_avx2(k); waves_avx2(k); k->wave = wave8_avx2; k->pixels = pixels_avx2; k->correct = correct_avx2; k->dots = dots_avx2; k->nearest = nearest_avx2; k->colors = colors_c;      /* AVX2 was slower there */
     k->range8 = range8_avx2; k->range16 = range16_avx2; k->range32 = range32_avx2; k->range64 = range64_avx2; k->rangef4 = rangef4_avx2; k->rangef8 = rangef8_avx2;
 }
 #undef AVX2

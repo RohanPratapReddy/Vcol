@@ -19,8 +19,10 @@
 #include "cpu/intel/intel.c"
 #include "cpu/arm/arm.h"
 #include "cpu/arm/arm.c"
+#include "cpu/risc_v/risc_v.h"
+#include "cpu/risc_v/risc_v.c"
 
-enum { VK_PLAIN, VK_SSE2, VK_AVX2, VK_NEON, VK_KINDS };
+enum { VK_PLAIN, VK_SSE2, VK_AVX2, VK_NEON, VK_RVV, VK_KINDS };
 static VKernels vk_all[VK_KINDS];
 static const VKernels *vk_best;
 static pthread_once_t vk_once = PTHREAD_ONCE_INIT;
@@ -36,6 +38,9 @@ static void vk_fill(void) {
 #ifdef VK_ARM
     vk_all[VK_NEON] = vk_all[VK_PLAIN]; vk_neon(&vk_all[VK_NEON]);
     vk_best = &vk_all[VK_NEON];
+#endif
+#ifdef VK_RISCV
+    if (cpu_can(CPU_RVV)) { vk_all[VK_RVV] = vk_all[VK_PLAIN]; vk_rvv(&vk_all[VK_RVV]); }      /* there, but only for those who ask: it never ran on a real processor */
 #endif
     const char *want = getenv("VCOL_KERNELS");
     if (want && *want) for (int k = 0; k < VK_KINDS; k++) if (vk_all[k].name && !strcmp(vk_all[k].name, want)) vk_best = &vk_all[k];

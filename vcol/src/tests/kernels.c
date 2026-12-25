@@ -183,6 +183,30 @@ static void t_fractions(const VKernels *c, const VKernels *k) {
         OK(a == b && e[0] == e[1] && f[0] == f[1], "nearest of %d rows of %d: %d %d", (int)count, (int)n, (int)a, (int)b);
     }
 }
+static uint8_t times2(uint8_t a, unsigned f) { unsigned r = 0, x = a; for (; f; f >>= 1, x = x << 1 ^ (x & 128 ? 0x11D : 0)) if (f & 1) r ^= x; return (uint8_t)r; }
+static void t_correct(const VKernels *c, const VKernels *k) {
+    uint8_t product[256]; const unsigned f = (unsigned)(rnd() % 256); for (unsigned i = 0; i < 256; i++) product[i] = times2((uint8_t)i, f);
+    const uint64_t n = rnd() % 300; const uint8_t *x = in_ - n; fill(in_ - 300, 300);
+    uint8_t *a = place(a_, n, 0), *b = place(b_, n, 0); fill(a, n); memcpy(b, a, n);
+    c->correct(a, x, product, n); k->correct(b, x, product, n); OK(!memcmp(a, b, n), "correct %d times %u", (int)n, f);
+}
+static uint32_t number(const uint8_t *x, uint64_t i, unsigned w) { return w == 1 ? x[i] : x[2 * i] | (uint32_t)x[2 * i + 1] << 8; }
+static void pixels_back(uint8_t *x, uint64_t i, uint64_t n, int mode, uint32_t near, uint32_t far, unsigned w) {      /* as the rules say it, one number after the other */
+    for (; i < n; i++) {
+        const int a = (int)number(x, i - near, w), b = (int)number(x, i - far, w), d = (int)number(x, i - near - far, w), s = a + b - d; int g;
+        if (mode == 4) { const int lo = a < b ? a : b, hi = a < b ? b : a; g = d >= hi ? lo : d <= lo ? hi : s; }
+        else { const int pa = abs(b - d), pb = abs(a - d), pc = abs((s & (w == 1 ? 255 : 65535)) - d); g = pa <= pb && pa <= pc ? a : pb <= pc ? b : d; }
+        const uint32_t v = number(x, i, w) + (uint32_t)g; x[w * i] = (uint8_t)v; if (w == 2) x[2 * i + 1] = (uint8_t)(v >> 8);
+    }
+}
+static void t_pixels(const VKernels *k) {
+    const unsigned w = 1 + rnd() % 2; const uint32_t near = 3 + (uint32_t)(rnd() % 2), far = 1 + (uint32_t)(rnd() % 60); const int mode = 3 + (int)(rnd() % 2), calm = (int)(rnd() % 2);
+    const uint64_t n = near + far + rnd() % 300; uint8_t *a = place(a_, n * w, 0), *b = place(b_, n * w, 0);
+    fill(a, n * w); if (calm) for (uint64_t i = 0; i < n * w; i++) a[i] &= 3;
+    memcpy(b, a, n * w); pixels_back(a, near + far, n, mode, near, far, w);
+    const uint64_t at = k->pixels(b, near + far, n, mode, near, far, w); OK(at >= near + far && at <= n && before_ok(b), "pixels: stopped at %d of %d", (int)at, (int)n);
+    pixels_back(b, at, n, mode, near, far, w); OK(!memcmp(a, b, n * w), "pixels: mode %d, near %u, far %u, width %u, %d numbers", mode, near, far, w, (int)n);
+}
 static void t_loops(const VKernels *c, const VKernels *k) {
     const unsigned w = 1u << (rnd() % 4), dw = 1u << (rnd() % 4); const uint64_t n = some(), z = rnd(), step = rnd() & 1 ? 1 : rnd() % 65536; const size_t sh = rnd() % 64;
     uint8_t *x = in_ - n * w - (rnd() & 1 ? sh : 0), *d = in2 - n * dw; const char *what[10] = {"add", "patch", "times", "resize", "deltas", "minmax", "turns", "nonzero", "pick", "count"};
@@ -333,7 +357,15 @@ static void bench(const VKernels *k) {
     enum { N = 32768 };
     static uint8_t in[N * 8 + 64], o[N * 8 + 128]; static uint64_t rows[N + 8]; const uint8_t *pl[8]; volatile uint64_t keep = 0; (void)keep;
     printf("-- %s, %d values in cache, GB/s of numbers\n", k->name, N);
-#define T(what, bytes, call) do { double best = 1e9; for (int r = 0; r < 300; r++) { const double t = now(); call; const double e = now() - t; if (e < best) best = e; } printf("  %-22s %6.1f\n", what, (double)(bytes) / best / 1e9); } while (0)
+/* some clocks count whole microseconds only: a call is repeated until it takes 50 of them */
+#define T(what, bytes, call) do { \
+    double best = 1e9; int many = 1; \
+    for (int r = 0; r < 100; r++) { \
+        const double t = now(); for (int q_ = 0; q_ < many; q_++) { call; } const double e = now() - t; \
+        if (e < 50e-6 && many < 1 << 20) { many *= 2; r = -1; best = 1e9; continue; } \
+        if (e / many < best) best = e / many; \
+    } \
+    printf("  %-22s %6.1f\n", what, (double)(bytes) / best / 1e9); } while (0)
     char nm[40];
     fill(in, sizeof in);
     for (int q = 0; q < 8; q++) pl[q] = in + q * N;
@@ -367,6 +399,8 @@ static void bench(const VKernels *k) {
     for (int i = 0; i < N; i++) o[i] = (uint8_t)(1 + rnd() % 23);
     { static uint8_t to[8 * 24 * 2048]; const uint64_t sum = k->total(o, 2048, 1); for (unsigned w = 1; w <= 8; w *= 2) { snprintf(nm, sizeof nm, "runs of 12, %u", w); T(nm, sum * w, k->runs(to, to + sum * w, in, o, 2048, w, 1)); } T("total", N, keep += k->total(o, N, 1)); }
     { static uint64_t e[N + 1]; T("ends", 8 * N, keep += (uint64_t)k->ends(e, N, 0, 0)); }
+    fill(in, sizeof in); for (unsigned w = 1; w <= 2; w++) for (int m = 3; m <= 4; m++) { if (k->pixels(in, 800, N, m, 3, 768, w) == 800) continue; snprintf(nm, sizeof nm, "pixels %u, mode %d", w, m); T(nm, N * w, keep += k->pixels(in, 800, N, m, 3, 768, w)); }
+    { uint8_t pr[256]; for (unsigned i = 0; i < 256; i++) pr[i] = times2((uint8_t)i, 77); T("correct", N, k->correct(o, in, pr, N)); }
     {
         static double d[64], y[4096], x[4096], rows_[64 * 64]; static float few[64 * 64]; static int32_t q[64], z[64]; static int16_t pairs[2 * 256 * 512], c[256], in8[64], across[64]; static int32_t out[512];
         for (int i = 0; i < 4096; i++) { rows_[i] = few[i] = (float)(rnd() % 2000) / 1000 - 1; x[i] = (double)i / 4096; y[i] = 0; }
@@ -385,19 +419,19 @@ static void bench(const VKernels *k) {
 }
 
 int main(int argc, char **argv) {
-    static const char *names[4] = {"plain", "sse2", "avx2", "neon"};
+    static const char *names[5] = {"plain", "sse2", "avx2", "neon", "rvv"};
     const VKernels *c = vk_named("plain");
-    if (argc > 1 && !strcmp(argv[1], "bench")) { for (int q = 0; q < 4; q++) if (vk_named(names[q])) bench(vk_named(names[q])); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "bench")) { for (int q = 0; q < 5; q++) if (vk_named(names[q])) bench(vk_named(names[q])); return 0; }
     const uint64_t rounds = argc > 1 ? strtoull(argv[1], NULL, 10) : 4000;
     if (argc > 2) seed = strtoull(argv[2], NULL, 10) * 2 + 1;
     in_ = fence(); in2 = fence(); a_ = fence(); b_ = fence();
     t_pool();
     OK(!vk_named("nothing"), "a version that does not exist");
-    for (int q = 0; q < 4; q++) {
+    for (int q = 0; q < 5; q++) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_unscale(c, k); t_runs(c, k); t_waves(c, k); t_fractions(c, k); t_loops(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_unscale(c, k); t_runs(c, k); t_waves(c, k); t_fractions(c, k); t_correct(c, k); t_pixels(k); t_loops(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

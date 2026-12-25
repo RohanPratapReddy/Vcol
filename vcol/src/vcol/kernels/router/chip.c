@@ -39,6 +39,9 @@ static inline int cpu_can(int what) { return !(what & ~(CPU_NEON | CPU_CRC)); }
 #else
 static inline int cpu_can(int what) { return what == CPU_NEON; }
 #endif
+#elif defined(__riscv) && defined(__linux__)
+#include <sys/auxv.h>
+static inline int cpu_can(int what) { return what == CPU_RVV && (getauxval(AT_HWCAP) >> ('v' - 'a') & 1); }
 #else
 static inline int cpu_can(int what) { (void)what; return 0; }
 #endif

@@ -216,6 +216,11 @@ static int utf8_neon(const uint8_t *s, uint64_t n) {
     uint8_t rest[16] = {0};
     int was = 1;                                                     /* the 16 bytes before are ASCII */
     for (uint64_t i = 0;; i += 16) {
+        if (was) {                                                   /* ASCII only: 64 bytes at a time. What came before is as good as a zero then */
+            const uint64_t from = i;
+            for (; n - i >= 64; i += 64) if (vmaxvq_u8(vorrq_u8(vorrq_u8(LOADN(s + i), LOADN(s + i + 16)), vorrq_u8(LOADN(s + i + 32), LOADN(s + i + 48)))) >= 0x80) break;
+            if (i != from) before = vdupq_n_u8(0);
+        }
         const int last = n - i < 16;
         if (last && n - i) memcpy(rest, s + i, (size_t)(n - i));     /* zeros behind the end: a character that is cut off meets them */
         const uint8x16_t x = last ? LOADN(rest) : LOADN(s + i);
@@ -300,6 +305,42 @@ static uint64_t nearest_neon(const double *d, const uint8_t *mask, const float *
     return best;
 }
 
+/* ---- pictures with 8 or 16 bits: the numbers of one pixel at once, as in intel.c */
+static inline __attribute__((always_inline)) int32x4_t pixel_neon(const uint8_t *p, const unsigned w) {
+    if (w == 2) { uint16x4_t v = vdup_n_u16(0); memcpy(&v, p, 8); return vreinterpretq_s32_u32(vmovl_u16(v)); }
+    uint32_t t; memcpy(&t, p, 4); return vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(t)))));
+}
+static inline __attribute__((always_inline)) uint64_t pixels_of(uint8_t *x, uint64_t i, uint64_t n, const int mode, const uint32_t near, uint32_t far, const unsigned w) {
+    const int32x4_t low = vdupq_n_s32(w == 2 ? 65535 : 255); int32x4_t a = pixel_neon(x + w * (i - near), w), d = pixel_neon(x + w * (i - near - far), w);
+    for (; i + 4 <= n; i += near) {
+        const int32x4_t b = pixel_neon(x + w * (i - far), w), s = vsubq_s32(vaddq_s32(a, b), d); int32x4_t g;
+        if (mode == 4) g = vmaxq_s32(vminq_s32(a, b), vminq_s32(vmaxq_s32(a, b), s));
+        else {
+            const int32x4_t pa = vabdq_s32(b, d), pb = vabdq_s32(a, d), pc = vabdq_s32(vandq_s32(s, low), d);
+            g = vbslq_s32(vorrq_u32(vcgtq_s32(pa, pb), vcgtq_s32(pa, pc)), vbslq_s32(vcgtq_s32(pb, pc), d, b), a);
+        }
+        a = vandq_s32(vaddq_s32(pixel_neon(x + w * i, w), g), low); d = b;
+        const uint16x4_t v = vmovn_u32(vreinterpretq_u32_s32(a));
+        const uint64_t all = w == 2 ? vget_lane_u64(vreinterpret_u64_u16(v), 0) : vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vcombine_u16(v, v))), 0);
+        memcpy(x + w * i, &all, near * w);
+    }
+    return i;
+}
+static uint64_t pixels_neon(uint8_t *x, uint64_t i, uint64_t n, int mode, uint32_t near, uint32_t far, unsigned w) {
+    if (w > 2 || far < near + 4 || i + 4 > n) return i;
+#define PIXELS(m, q) (w == 1 ? pixels_of(x, i, n, m, q, far, 1) : pixels_of(x, i, n, m, q, far, 2))
+    return near == 3 ? mode == 3 ? PIXELS(3, 3) : PIXELS(4, 3) : mode == 3 ? PIXELS(3, 4) : PIXELS(4, 4);
+#undef PIXELS
+}
+
+/* ---- error correction, as in intel.c */
+static void correct_neon(uint8_t *out, const uint8_t *x, const uint8_t *product, uint64_t n) {
+    uint8_t up[16]; for (unsigned k = 0; k < 16; k++) up[k] = product[k << 4];
+    const uint8x16_t lo = vld1q_u8(product), hi = vld1q_u8(up), half = vdupq_n_u8(15); uint64_t k = 0;
+    for (; k + 16 <= n; k += 16) { const uint8x16_t v = vld1q_u8(x + k); vst1q_u8(out + k, veorq_u8(vld1q_u8(out + k), veorq_u8(vqtbl1q_u8(lo, vandq_u8(v, half)), vqtbl1q_u8(hi, vshrq_n_u8(v, 4))))); }
+    correct_c(out + k, x + k, product, n - k);
+}
+
 /* ---- waves, as in intel.c */
 static void mix_neon(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t m, uint64_t n) {
     uint16_t at[256]; unsigned some = 0; uint64_t i = 0;
@@ -334,9 +375,14 @@ static void mix_neon(int32_t *out, const int16_t *pairs, const int16_t *c, uint6
 #endif
 
 static void vk_neon(VKernels *k) {
-    waves_neon(k); k->dots = dots_neon; k->nearest = nearest_neon;
+    k->pixels = pixels_neon; k->correct = correct_neon; k->dots = dots_neon; k->nearest = nearest_neon;
     k->name = "neon"; k->planes = planes_neon; k->bits = bits_neon; k->sums = sums_neon; k->utf8 = utf8_neon; k->ends = ends_neon; k->scale = scale_neon; k->runs = runs_neon; k->unscale = unscale_neon; k->pick = pick_neon; k->minmaxf = minmaxf_neon;
-    k->range8 = range8_neon; k->range16 = range16_neon; k->range32 = range32_neon; k->range64 = range64_neon; k->rangef4 = rangef4_neon; k->rangef8 = rangef8_neon;
+    k->range8 = range8_neon; k->range16 = range16_neon; k->range32 = range32_neon; k->rangef4 = rangef4_neon;
+#ifdef __APPLE__
+    k->range64 = range64_neon; k->rangef8 = rangef8_neon; waves_neon(k);      /* two numbers in a register: on other processors (measured: Neoverse) slower than plain C as soon as many rows fit; no gain for waves */
+#else
+    (void)range64_neon; (void)rangef8_neon; (void)waves_neon;
+#endif
 }
 #undef LOADN
 #undef SAVEN

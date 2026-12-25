@@ -415,6 +415,7 @@ static inline uint64_t middle_pixels(uint8_t *x, uint64_t i, uint64_t n, uint32_
 static inline void predict(uint8_t *x, uint64_t n, int mode, uint32_t near, uint32_t far, uint32_t w) {
     uint64_t k = (uint64_t)near + far < n ? (uint64_t)near + far : n;
     for (uint64_t i = 0; i < k; i++) wn(x + i * w, rn(x + i * w, w) + guess(x, i, mode, near, far, w), w);
+    if (w <= 2 && mode >= 3 && (near == 3 || near == 4) && k < n) k = vk()->pixels(x, k, n, mode, near, far, w);
 #ifdef __SSE2__
     if (w == 1 && mode == 3 && (near == 3 || near == 4) && k < n) k = paeth_pixels(x, k, n, near, far);
 #endif
@@ -1532,7 +1533,17 @@ static inline void fec_xor_mul_row(uint8_t *dst, const uint8_t *src, uint8_t coe
     int lg = fec_gf_log[coeff];
     tbl[0] = 0;
     for (int b = 1; b < 256; b++) tbl[b] = fec_gf_exp[lg + fec_gf_log[b]];
-    for (uint64_t i = 0; i < len; i++) dst[i] ^= tbl[src[i]];
+    vk()->correct(dst, src, tbl, len);
+}
+/* one stripe: jobs 0 to k - 1 hash its pieces, the next m make one row of the correction each and hash it */
+typedef struct { const uint8_t *data; uint8_t *rows, *hashes; uint64_t size; uint32_t k; } FecStripe;
+static void fec_stripe_job(uint64_t j, void *ctx) {
+    const FecStripe *s = (const FecStripe *)ctx;
+    if (j < s->k) { v9_sha256(s->data + j * s->size, s->size, s->hashes + 32 * j); return; }
+    uint8_t *row = s->rows + (j - s->k) * s->size;
+    memset(row, 0, s->size);
+    for (uint32_t i = 0; i < s->k; i++) fec_xor_mul_row(row, s->data + (uint64_t)i * s->size, fec_gf_inv((uint8_t)((uint8_t)j ^ (uint8_t)i)), s->size);
+    v9_sha256(row, s->size, s->hashes + 32 * j);
 }
 /* Invert K x K matrix over GF(2^8) in-place using Gauss-Jordan; returns 0 on success, -1 if singular */
 static inline int fec_mat_inv(uint8_t *a, uint8_t *inv, uint32_t k) {
@@ -1735,9 +1746,8 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
     W5Buf fec_buf = {0};
     w5buf_put(&fec_buf, hdr, FEC5_HDR);
 
-    /* Allocate reusable stripe buffers */
+    /* Allocate a reusable stripe buffer */
     uint8_t *d_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
-    uint8_t *p_buf = (uint8_t *)w5_alloc((uint64_t)m_per * shard_size);
 
     /* Reserve space for stripe directory + hashes */
     uint64_t dir_off = fec_buf.n;
@@ -1780,7 +1790,7 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
             fec_w64(eb, ecc_meta_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_META_ECC);
             fec_w64(eb, ecc_data_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_DATA_ECC);
             if (wrc) {
-                free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
+                free(d_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
                 if (err && errlen) snprintf(err, errlen, "write error");
                 return -1;
             }
@@ -1796,7 +1806,7 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
         if (k + m > 255) m = 255 - k;
         memset(d_buf, 0, (uint64_t)k * shard_size);
         if (fec_read_all(fd, d_buf, sbytes, off)) {
-            free(d_buf); free(p_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
+            free(d_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
             if (err && errlen) snprintf(err, errlen, "read error");
             return -1;
         }
@@ -1804,26 +1814,13 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
         fec_w16(dir + dpos + 2, (uint16_t)m);
         fec_w32(dir + dpos + 4, (uint32_t)sbytes);
         dpos += 8;
-        for (uint32_t j = 0; j < k; j++) {
-            v9_sha256(d_buf + (uint64_t)j * shard_size, shard_size, dir + dpos);
-            dpos += 32;
-        }
-        memset(p_buf, 0, (uint64_t)m * shard_size);
-        for (uint32_t i = 0; i < m; i++) {
-            uint8_t *dst = p_buf + (uint64_t)i * shard_size;
-            uint8_t xi = (uint8_t)(k + i);
-            for (uint32_t j = 0; j < k; j++) {
-                uint8_t coeff = fec_gf_inv((uint8_t)(xi ^ (uint8_t)j));
-                fec_xor_mul_row(dst, d_buf + (uint64_t)j * shard_size, coeff, shard_size);
-            }
-            v9_sha256(dst, shard_size, dir + dpos);
-            dpos += 32;
-        }
-        memcpy(par_all + ppos, p_buf, (uint64_t)m * shard_size);
+        FecStripe job = {d_buf, par_all + ppos, dir + dpos, shard_size, k};
+        w5_map(sbytes < 1u << 20 ? 1 : threads_for(0), (uint64_t)k + m, fec_stripe_job, &job);
+        dpos += 32 * ((uint64_t)k + m);
         ppos += (uint64_t)m * shard_size;
     }
     (void)dir_off;
-    free(d_buf); free(p_buf);
+    free(d_buf);
     w5buf_put(&fec_buf, dir, total_dir);
     w5buf_put(&fec_buf, par_all, total_parity);
     free(dir); free(par_all);
