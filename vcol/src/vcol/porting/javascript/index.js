@@ -1,0 +1,819 @@
+'use strict';
+/* index.js: the classes of the package, around the calls of jsport.c. No format, codec or table logic is here, only the shapes that people in JavaScript expect.
+ *
+ * Every call that works on a file is there twice: read() gives a promise and leaves the thread free, readSync() waits. Promises on one table, writer or database take turns by
+ * themselves; a ..Sync call while one of them runs is refused with ErrorCode.Busy. */
+
+const native = require('./build/Release/vcol.node');
+const { Op, WriteMode, SqlStyle, RedisSync, ErrorCode, Capability, ChangeOp, CellType, OpenFlag, DbCall, LogCall } = native;
+
+/** An error of the library. code: ErrorCode; kind: its name in C, such as "corrupt"; reply: the answer of MongoDB, which is there after an error too. */
+class VcolError extends Error {
+  constructor(message, code, kind, reply) {
+    super(message);
+    this.name = 'VcolError';
+    this.code = code;
+    this.kind = kind;
+    if (reply != null) this.reply = reply;
+  }
+  /** Another program holds the lock: the same call may work later. */
+  get busy() { return this.code === ErrorCode.Busy; }
+  /** Another writer changed the same rows: begin again. */
+  get conflict() { return this.code === ErrorCode.Conflict; }
+}
+native.setError(VcolError);
+const bad = (message) => new VcolError(message, ErrorCode.Argument, 'argument');
+
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });
+const encoder = new TextEncoder();
+const dispose = Symbol.dispose ?? Symbol.for('nodejs.dispose');
+const asyncDispose = Symbol.asyncDispose ?? Symbol.for('nodejs.asyncDispose');
+
+/* ---- helpers for the two forms of a call */
+
+/** Calls that must not run at the same time. */
+class Turns {
+  constructor() { this.last = Promise.resolve(); }
+  next(f) {
+    const p = this.last.then(f);
+    this.last = p.then(() => {}, () => {});
+    return p;
+  }
+}
+/** Gives a class name() and nameSync(). raw: the call of jsport.c; args: what it gets; done: what becomes of the answer. `this.turns` puts promises in a row. */
+function both(proto, name, raw, args = () => [], done = (x) => x) {
+  const later = native[raw + 'Async'], now = native[raw];
+  const hidden = (value) => ({ value, writable: true, configurable: true });
+  Object.defineProperty(proto, name, hidden(async function (...a) {
+    const list = args.apply(this, a);
+    return done.call(this, await this.turns.next(() => later(this.handle, ...list)), ...a);
+  }));
+  Object.defineProperty(proto, name + 'Sync', hidden(function (...a) { return done.call(this, now(this.handle, ...args.apply(this, a)), ...a); }));
+}
+/** The same for a function that begins with a path. */
+function pair(raw, args, done = (x) => x) {
+  const later = native[raw + 'Async'], now = native[raw];
+  return [async (...a) => done(await later(...args(...a)), ...a), (...a) => done(now(...args(...a)), ...a)];
+}
+const parsed = (text) => (text == null ? null : JSON.parse(text));
+const rowList = (rows) => (rows instanceof BigUint64Array ? rows : BigUint64Array.from(rows, (r) => {
+  if (r < 0) throw bad('row numbers begin at 0');
+  return BigInt(r);
+}));
+
+/* ---- columns */
+
+const UNITS = ['Y', 'M', 'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns'];                  // the numbers of vcol.h
+const NONE = -(2n ** 63n);                                                            // a date that is not there
+const ARRAYS = { i8: Int8Array, i16: Int16Array, i32: Int32Array, i64: BigInt64Array, u8: Uint8Array, u16: Uint16Array, u32: Uint32Array, u64: BigUint64Array, f32: Float32Array, f64: Float64Array, bool: Uint8Array };
+const MEDIA = { image: 0xe1, video: 0xe2, audio: 0xe3, vector: 0xe4, matrix: 0xe5, tensor: 0xe6 };
+const PIECES = new Set(['text', 'json', 'yaml', 'table', 'file', 'url', 'email', 'phone']);
+
+function half(x) {                                                                    // a number of 16 bits
+  const s = x & 0x8000 ? -1 : 1, e = (x >> 10) & 31, m = x & 1023;
+  return e === 31 ? (m ? NaN : s * Infinity) : e ? s * 2 ** (e - 15) * (1 + m / 1024) : s * 2 ** -14 * (m / 1024);
+}
+function decimalText(v, places) {
+  if (places <= 0) return String(v * 10n ** BigInt(-places));
+  const s = String(v < 0n ? -v : v).padStart(places + 1, '0');
+  return (v < 0n ? '-' : '') + s.slice(0, -places) + '.' + s.slice(-places);
+}
+function decimalNumber(v, places) {
+  if (typeof v === 'bigint') return v;                                                // already without the point
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(String(v));
+  const rest = m && (m[3] ?? '').replace(/0+$/, '');
+  if (!m || rest.length > places) throw bad(`'${v}' is not a decimal number with ${places} places`);
+  const n = BigInt(m[2] + rest.padEnd(places, '0'));
+  return m[1] === '-' ? -n : n;
+}
+const isTyped = (v) => ArrayBuffer.isView(v) && !(v instanceof DataView);
+
+/** One column of a batch: typed arrays, as they come from C. Values are made one by one when they are asked for. */
+class Column {
+  constructor(name, raw) {
+    this.name = name;
+    Object.assign(this, raw);
+    if (raw.video) { this.video = new Column('video', raw.video); this.audio = new Column('audio', raw.audio); }
+  }
+  get length() { return this.rows; }
+  isNull(row) {
+    if (!(row >= 0 && row < this.rows)) throw new RangeError(`row ${row} of ${this.rows}`);
+    return (this.valid !== null && this.valid !== undefined && !this.valid[row]) || (this.kind === 'datetime' && this.values[row] === NONE);
+  }
+  /** The bytes of a text, document or file, as they are kept; null for a null. */
+  bytes(row) {
+    if (this.isNull(row)) return null;
+    if (this.kind === 'labels') return this.data.subarray(this.offsets[this.values[row]], this.offsets[this.values[row] + 1]);
+    if (!PIECES.has(this.kind)) throw new TypeError(`a column of kind ${this.kind} has no bytes`);
+    return this.data.subarray(this.offsets[row], this.offsets[row + 1]);
+  }
+  /** The same as a text: a document as its JSON, in which no number loses a digit. */
+  text(row) {
+    const b = this.bytes(row);
+    return b && utf8.decode(b);
+  }
+  /** A datetime as a Date, which knows no more than milliseconds. */
+  date(row) {
+    if (this.kind !== 'datetime') throw new TypeError(`a column of kind ${this.kind} has no dates`);
+    if (this.isNull(row)) return null;
+    const v = this.values[row], u = UNITS[this.unit];
+    if (u === 'Y' || u === 'M') {
+      const d = new Date(0);
+      d.setUTCFullYear(u === 'Y' ? 1970 + Number(v) : 1970, u === 'Y' ? 0 : Number(v));
+      return d;
+    }
+    if (u === 'us' || u === 'ns') { const by = u === 'us' ? 1000n : 1000000n; return new Date(Number((v - (((v % by) + by) % by)) / by)); }
+    return new Date(Number(v) * { W: 604800000, D: 86400000, h: 3600000, m: 60000, s: 1000, ms: 1 }[u]);
+  }
+  /** One value. number, boolean, bigint (i64, u64 and datetime, in units of the column), string (text, label, char, decimal), Uint8Array (file), what JSON says, or
+   *  {shape, values} for an array. */
+  get(row) {
+    if (this.isNull(row)) return null;
+    switch (this.kind) {
+      case 'number': return this.element === 'bool' ? this.values[row] !== 0 : this.element === 'f16' ? half(this.values[row]) : this.values[row];
+      case 'datetime': return this.values[row];
+      case 'decimal': return decimalText(this.values[row], this.places);
+      case 'char': return String.fromCodePoint(this.values[row]);
+      case 'array': {
+        const n = this.dimensions, shape = this.shape ?? this.shapes.subarray(row * n, (row + 1) * n), at = this.#places();
+        return { shape: Array.from(shape), values: this.values.subarray(at[row], at[row + 1]) };
+      }
+      case 'clips': return { video: this.video.get(row), audio: this.audio.get(row) };
+      case 'file': return this.bytes(row);
+      case 'json': case 'table': return JSON.parse(this.text(row));
+      default: return this.text(row);
+    }
+  }
+  #at;
+  #places() {                                                                         // where the array of every row begins
+    if (this.#at) return this.#at;
+    const n = this.dimensions, at = new Float64Array(this.rows + 1), same = this.shape && this.shape.reduce((a, b) => a * b, 1);
+    for (let r = 0; r < this.rows; r++) {
+      let m = same;
+      if (!this.shape) { m = this.valid && !this.valid[r] ? 0 : 1; for (let d = 0; d < n; d++) m *= this.shapes[r * n + d]; }
+      at[r + 1] = at[r] + m;
+    }
+    return (this.#at = at);
+  }
+  toArray() { return Array.from({ length: this.rows }, (_, r) => this.get(r)); }
+  *[Symbol.iterator]() { for (let r = 0; r < this.rows; r++) yield this.get(r); }
+}
+
+/* values of any kind -> what js_column_in of jsport.c reads */
+function pieces(name, list) {
+  const n = list.length, parts = new Array(n), offsets = new Float64Array(n + 1);
+  let valid = null, at = 0;
+  for (let r = 0; r < n; r++) {
+    const v = list[r];
+    if (v == null) {
+      valid ??= new Uint8Array(n).fill(1);
+      valid[r] = 0;
+    } else {
+      const b = (parts[r] = typeof v === 'string' ? encoder.encode(v) : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null);
+      if (!b) throw bad(`column '${name}', value ${r}: a string or bytes are needed`);
+      at += b.length;
+    }
+    offsets[r + 1] = at;
+  }
+  const data = new Uint8Array(at);
+  for (let r = 0; r < n; r++) if (parts[r]) data.set(parts[r], offsets[r]);
+  return { data, offsets, valid };
+}
+function numbers(Type, list, turn) {
+  const values = new Type(list.length);
+  let valid = null;
+  for (let r = 0; r < list.length; r++) {
+    if (list[r] == null) {
+      valid ??= new Uint8Array(list.length).fill(1);
+      valid[r] = 0;
+    } else values[r] = turn(list[r]);
+  }
+  return { values, valid };
+}
+function wholeOf(element, name) {                                                     // a value that does not fit is an error, not another value
+  const bits = Number(element.slice(1)), signed = element[0] === 'i';
+  const low = signed ? -(2n ** BigInt(bits - 1)) : 0n, high = 2n ** BigInt(signed ? bits - 1 : bits) - 1n;
+  return (v) => {
+    const b = BigInt(v);
+    if (b < low || b > high) throw bad(`column '${name}': ${v} does not fit ${element}`);
+    return bits === 64 ? b : Number(b);
+  };
+}
+function guess(name, list) {
+  const v = list.find((x) => x != null);
+  if (v === undefined || typeof v === 'string' || ArrayBuffer.isView(v)) return 'text';
+  if (typeof v === 'number') return 'f64';                                            // 1 and 1.0 are one value here, so whole numbers need a kind, a bigint or a typed array
+  if (typeof v === 'bigint') return 'i64';
+  if (typeof v === 'boolean') return 'bool';
+  if (v instanceof Date) return 'datetime';
+  if (typeof v === 'object') return 'json';
+  throw bad(`column '${name}': values of type ${typeof v} are not possible`);
+}
+function columnIn(name, v) {
+  if (v instanceof Column) return { ...v, name, video: v.video && { ...v.video }, audio: v.audio && { ...v.audio } };
+  if (isTyped(v)) return { name, kind: 'number', values: v };
+  if (Array.isArray(v)) v = { kind: guess(name, v), values: v };
+  if (!v || typeof v !== 'object' || !v.kind) throw bad(`column '${name}': an array, a typed array, a Column or {kind, values}`);
+  const { kind, values, ...rest } = v;
+  if (kind === 'clips') return { name, kind, ...rest };
+  if (kind === 'number') return { name, kind, values, ...rest };
+  if (kind === 'array') return { name, kind, values, ...rest, dtype: typeof rest.media === 'string' ? MEDIA[rest.media] : rest.dtype, shape: rest.shape && Uint32Array.from(rest.shape), shapes: rest.shapes && Uint32Array.from(rest.shapes) };
+  if (rest.data && rest.offsets) return { name, kind, values, ...rest };              // flat already
+  if (values == null || typeof values.length !== 'number') throw bad(`column '${name}': no values`);
+  if (Object.hasOwn(ARRAYS, kind)) {
+    if (values instanceof ARRAYS[kind]) return { name, kind: 'number', element: kind, values, valid: rest.valid };
+    const turn = kind === 'bool' ? (x) => (x ? 1 : 0) : kind[0] === 'f' ? Number : wholeOf(kind, name);
+    return { name, kind: 'number', element: kind, ...numbers(ARRAYS[kind], values, turn) };
+  }
+  if (kind === 'datetime') {
+    const u = rest.unit ?? (values instanceof BigInt64Array ? 'us' : 'ms'), unit = typeof u === 'number' ? u : UNITS.indexOf(u);
+    if (!(unit >= 0 && unit < UNITS.length)) throw bad(`column '${name}': unknown unit '${u}'`);
+    if (values instanceof BigInt64Array) return { name, kind, values, valid: rest.valid, unit };
+    const turn = (x) => {
+      if (!(x instanceof Date)) return BigInt(x);
+      if (Number.isNaN(x.getTime())) throw bad(`column '${name}': an invalid date`);
+      const ms = BigInt(x.getTime());
+      if (unit < 6) throw bad(`column '${name}': Date values need the unit s, ms, us or ns`);
+      return unit === 6 ? (ms - (((ms % 1000n) + 1000n) % 1000n)) / 1000n : ms * 1000n ** BigInt(unit - 7);
+    };
+    return { name, kind, unit, ...numbers(BigInt64Array, values, turn) };
+  }
+  if (kind === 'decimal') {
+    const places = rest.places ?? 2;
+    return values instanceof BigInt64Array ? { name, kind, values, valid: rest.valid, places } : { name, kind, places, ...numbers(BigInt64Array, values, (x) => decimalNumber(x, places)) };
+  }
+  if (kind === 'char') return values instanceof Uint32Array ? { name, kind, values, valid: rest.valid } : { name, kind, ...numbers(Uint32Array, values, (x) => (typeof x === 'number' ? x : x.codePointAt(0))) };
+  if (kind === 'labels') {
+    if (!rest.levels) {                                                               // the labels in the order in which they come
+      const seen = new Map();
+      const c = numbers(Uint32Array, values, (x) => { if (!seen.has(x)) seen.set(x, seen.size); return seen.get(x); });
+      const l = pieces(name, [...seen.keys()]);
+      return { name, kind, ordered: false, ...c, data: l.data, offsets: l.offsets };
+    }
+    const place = new Map(rest.levels.map((x, k) => [x, k])), l = pieces(name, rest.levels);
+    const c = values instanceof Uint32Array ? { values, valid: rest.valid } : numbers(Uint32Array, values, (x) => {
+      const k = typeof x === 'number' ? x : place.get(x);
+      if (k === undefined) throw bad(`column '${name}': '${x}' is not one of the levels`);
+      return k;
+    });
+    return { name, kind, ordered: !!rest.ordered, ...c, data: l.data, offsets: l.offsets };
+  }
+  if (PIECES.has(kind)) {
+    const list = kind === 'json' || kind === 'table' ? Array.from(values, (x) => (x == null || rest.raw ? x : JSON.stringify(x))) : values;
+    if (rest.types && typeof rest.types !== 'string') rest.types = JSON.stringify(rest.types);
+    return { name, kind, ...rest, dtype: MEDIA[rest.media] ?? rest.dtype, ...pieces(name, list) };
+  }
+  throw bad(`column '${name}': unknown kind '${kind}'`);
+}
+/* {name: values} or [Column] */
+function columnsIn(columns) {
+  if (columns == null) return null;
+  return Array.isArray(columns) ? columns.map((c) => columnIn(c.name, c)) : Object.entries(columns).map(([name, v]) => columnIn(name, v));
+}
+
+/* ---- tests of a filter */
+
+const OPS = { '=': Op.Eq, '==': Op.Eq, '!=': Op.Ne, '<>': Op.Ne, '<': Op.Lt, '<=': Op.Le, '>': Op.Gt, '>=': Op.Ge, between: Op.Between, null: Op.IsNull, 'not null': Op.IsNotNull, prefix: Op.Prefix };
+function valueIn(v) {                                                                 // values of tests are texts for the library
+  if (v == null || typeof v === 'string' || ArrayBuffer.isView(v)) return v;
+  return v instanceof Date ? v.toISOString().replace('Z', '') : String(v);
+}
+function testsIn(table, where) {
+  if (!where) return [];
+  return where.map((t) => {
+    const [column, op, value, value2] = Array.isArray(t) ? t : [t.column, t.op, t.value, t.value2];
+    const code = typeof op === 'number' ? op : OPS[op];
+    if (code === undefined) throw bad(`unknown test '${op}'`);
+    return { column: table.columnIndex(column), op: code, value: valueIn(value), value2: valueIn(value2) };
+  });
+}
+
+/* ---- tables */
+
+const KEY = Symbol('made by the package');
+/** An open .vcol file, or a table of a database file (tableAddress). */
+class Table {
+  constructor(key, handle, info, more) {
+    if (key !== KEY) throw new TypeError('use Table.open');
+    this.handle = handle;
+    this.turns = new Turns();
+    this.rows = info.rows;
+    /** The version this handle shows, 0: the table as it is now. */
+    this.version = info.version;
+    this.schema = info.columns;
+    this.names = info.columns.map((c) => c.name);
+    Object.assign(this, more);
+  }
+  static async open(path, { version = 0 } = {}) { return Table.#of(await native.openAsync(path, version)); }
+  static openSync(path, { version = 0 } = {}) { const h = native.open(path, version); return new Table(KEY, h, native.tableInfo(h)); }
+  static async #of(h, more) { return new Table(KEY, h, await native.tableInfoAsync(h), more); }
+  static #safe(path, o) { return [path, o.keys, o.file, o.minVersion, o.secret, o.parts, o.noNaN]; }
+  static #signed(r) {
+    return { signedBy: r.key || null, signed: Object.fromEntries(r.signed.split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])) };
+  }
+  /** A file from anyone, written with {safe: true}: every byte and value is checked before the first one is used. */
+  static async openSafe(path, options = {}) { const r = await native.openSafeAsync(...Table.#safe(path, options)); return Table.#of(r.handle, Table.#signed(r)); }
+  static openSafeSync(path, options = {}) { const r = native.openSafe(...Table.#safe(path, options)); return new Table(KEY, r.handle, native.tableInfo(r.handle), Table.#signed(r)); }
+  /** An encrypted file of our own; nothing decrypted goes to the disk. */
+  static async openSealed(path, secret) { return Table.#of(await native.openSealedAsync(path, secret)); }
+  static openSealedSync(path, secret) { const h = native.openSealed(path, secret); return new Table(KEY, h, native.tableInfo(h)); }
+
+  get length() { return this.rows; }
+  columnIndex(column) {
+    const k = typeof column === 'number' ? column : this.names.indexOf(column);
+    if (!(Number.isInteger(k) && k >= 0 && k < this.names.length)) throw bad(`no column '${column}'`);
+    return k;
+  }
+  columnList(columns) { return Uint32Array.from(columns ?? this.names.keys(), (c) => this.columnIndex(c)); }
+  /** Closes the file as soon as no scan and no value reads from it. */
+  close() { native.close(this.handle); }
+  [dispose]() { this.close(); }
+
+  async *batches(options) {
+    const s = await this.scan(options);
+    try { for (let b; (b = await s.next()); ) yield b; } finally { s.close(); }
+  }
+  *batchesSync(options) {
+    const s = this.scanSync(options);
+    try { for (let b; (b = s.nextSync()); ) yield b; } finally { s.close(); }
+  }
+}
+/** Columns by name; one that is there twice counts once. */
+const byName = (list) => Object.fromEntries(list.map((c) => [c.name, c]));
+const named = function (list, names) { return byName(list.map((c, k) => new Column(names[k], c))); };
+const namesOf = (t, columns) => Array.from(t.columnList(columns), (k) => t.names[k]);
+
+both(Table.prototype, 'read', 'tableRead', function ({ columns, start = 0, count = this.rows - start, ranges, threads = 0 } = {}) {
+  const list = ranges ?? [[start, count]];
+  return [this.columnList(columns), rowList(list.flatMap((r) => (Array.isArray(r) ? r : [r.start, r.count]))), threads];
+}, function (list, o = {}) { return named(list, namesOf(this, o.columns)); });
+both(Table.prototype, 'take', 'tableTake', function (rows, columns) { return [this.columnList(columns), rowList(rows)]; }, function (list, rows, columns) { return named(list, namesOf(this, columns)); });
+both(Table.prototype, 'find', 'tableFind', function (column, low, high = low) { return [this.columnIndex(column), valueIn(low), valueIn(high)]; });
+both(Table.prototype, 'findMany', 'tableFindMany', function (column, keys) { return [this.columnIndex(column), columnIn('key', keys)]; }, (r) =>
+  Array.from({ length: r.offsets.length - 1 }, (_, k) => r.rows.subarray(r.offsets[k], r.offsets[k + 1])));
+both(Table.prototype, 'filter', 'tableFilter', function (where, { any = false } = {}) { return [testsIn(this, where), any]; });
+both(Table.prototype, 'findInDocuments', 'tableDocFind', function (column, path, low, high = low) { return [this.columnIndex(column), path, valueIn(low), valueIn(high)]; });
+both(Table.prototype, 'rowIds', 'tableRowIds', function (start = 0, count = this.rows - start) { return [start, count]; });
+both(Table.prototype, 'field', 'tableField', function (column, row, path) { return [this.columnIndex(column), row, path]; }, (text) => (text == null ? undefined : JSON.parse(text)));
+both(Table.prototype, 'fields', 'tableFields', function (column) { return [this.columnIndex(column)]; }, parsed);
+both(Table.prototype, 'stats', 'tableStats');
+both(Table.prototype, 'verify', 'tableVerify');
+const dumpArgs = (lines) => function (path, { columns, rows, limit, rowId = false, escape = false } = {}) { return [path, lines, columns && namesOf(this, columns), rows && rowList(rows), limit, rowId, escape]; };
+both(Table.prototype, 'toCsv', 'tableDump', dumpArgs(false));
+both(Table.prototype, 'toJsonLines', 'tableDump', dumpArgs(true));
+both(Table.prototype, 'scan', 'scanOpen', function ({ columns, start = 0, count = 0, batchRows = 0, batchBytes = 0, where, any = false, threads = 0 } = {}) {
+  return [this.columnList(columns), start, count, batchRows, batchBytes, testsIn(this, where), any, threads];
+}, function (handle, o = {}) { return new Scan(KEY, handle, this, namesOf(this, o.columns)); });
+both(Table.prototype, 'openValue', 'valueOpen', function (column, row) { return [this.columnIndex(column), row]; }, function (r) { return r && new Value(KEY, r.handle, this, r.size); });
+
+/** A table read in batches. */
+class Scan {
+  constructor(key, handle, table, names) {
+    if (key !== KEY) throw new TypeError('use table.scan');
+    this.handle = handle;
+    this.turns = table.turns;
+    this.names = names;
+  }
+  close() { native.close(this.handle); }
+  [dispose]() { this.close(); }
+  async *[Symbol.asyncIterator]() { try { for (let b; (b = await this.next()); ) yield b; } finally { this.close(); } }
+  *[Symbol.iterator]() { try { for (let b; (b = this.nextSync()); ) yield b; } finally { this.close(); } }
+}
+both(Scan.prototype, 'next', 'scanNext', undefined, function (b) { return b && { columns: named(b.columns, this.names), rows: b.rows }; });
+both(Scan.prototype, 'seek', 'scanSeek', (row) => [row]);
+
+/** One text, document or file in pieces. It may be larger than memory. */
+class Value {
+  constructor(key, handle, table, size) {
+    if (key !== KEY) throw new TypeError('use table.openValue');
+    this.handle = handle;
+    this.turns = table.turns;
+    this.size = size;
+  }
+  close() { native.close(this.handle); }
+  [dispose]() { this.close(); }
+  async *[Symbol.asyncIterator]() { try { for (let b; (b = await this.read()).length; ) yield b; } finally { this.close(); } }
+}
+both(Value.prototype, 'read', 'valueRead', (most = 1 << 18) => [most]);
+both(Value.prototype, 'seek', 'valueSeek', (at) => [at]);
+
+/* ---- writers */
+
+/** Writes rows in batches of any size. End it with finish or abort. */
+class Writer {
+  constructor(key, handle) {
+    if (key !== KEY) throw new TypeError('use Writer.open');
+    this.handle = handle;
+    this.turns = new Turns();
+  }
+  static #args(path, { mode = WriteMode.New, key, batchRows = 0, batchBytes = 0, ...options } = {}) { return [path, mode, key, batchRows, batchBytes, options]; }
+  static async open(path, options) { return new Writer(KEY, await native.writerOpenAsync(...Writer.#args(path, options))); }
+  static openSync(path, options) { return new Writer(KEY, native.writerOpen(...Writer.#args(path, options))); }
+  /** Drops the rows that are not written yet; a new table does not appear. Does nothing after finish. */
+  abort() { native.close(this.handle); }
+  [dispose]() { this.abort(); }
+  /** One row whose value in `column` comes from an iterable or stream of bytes or strings. After an error only abort is left. */
+  async writeFrom(columns, column, source, row) {
+    const list = columnsIn(columns), k = list.findIndex((c) => c.name === column);
+    if (k < 0) throw bad(`no column '${column}'`);
+    return this.turns.next(async () => {
+      await native.writerBeginAsync(this.handle, list, row === undefined ? null : rowList([row]));
+      for await (const piece of source) await native.writerMoreAsync(this.handle, k, piece);
+      await native.writerEndAsync(this.handle);
+    });
+  }
+}
+both(Writer.prototype, 'write', 'writerPush', (columns) => [columnsIn(columns), null]);
+both(Writer.prototype, 'update', 'writerPush', (rows, columns) => [columnsIn(columns), rowList(rows)]);
+both(Writer.prototype, 'delete', 'writerPush', (rows) => [null, rowList(rows)]);
+both(Writer.prototype, 'flush', 'writerFlush');
+both(Writer.prototype, 'finish', 'writerFinish');
+Writer.prototype.writeScan = async function (scan) { return this.turns.next(() => scan.turns.next(() => native.writerScanAsync(this.handle, scan.handle))); };
+Writer.prototype.writeScanSync = function (scan) { native.writerScan(this.handle, scan.handle); };
+
+/* ---- functions on files */
+
+const [write, writeSync] = pair('write', (path, columns, options) => [path, columnsIn(columns), options]);
+const [append, appendSync] = pair('append', (path, columns, options) => [path, columnsIn(columns), options]);
+const [appendColumns, appendColumnsSync] = pair('appendColumns', (path, columns, options) => [path, columnsIn(columns), options]);
+const changesIn = (list) => list.map((c) => {
+  if (c.append) return { op: ChangeOp.Append, columns: columnsIn(c.append) };
+  if (c.upsert) return { op: ChangeOp.Upsert, key: c.key, columns: columnsIn(c.upsert) };
+  if (c.update) return { op: ChangeOp.Update, rows: rowList(c.rows), columns: columnsIn(c.update) };
+  if (c.delete) return { op: ChangeOp.Delete, rows: rowList(c.delete) };
+  throw bad('a change is {append}, {upsert, key}, {update, rows} or {delete}');
+});
+const [apply, applySync] = pair('apply', (path, changes, options) => [path, changesIn(changes), options]);
+const [upsert, upsertSync] = pair('apply', (path, key, columns, options) => [path, changesIn([{ upsert: columns, key }]), options]);
+const [updateRows, updateRowsSync] = pair('apply', (path, rows, columns, options) => [path, changesIn([{ update: columns, rows }]), options]);
+const [deleteRows, deleteRowsSync] = pair('apply', (path, rows, options) => [path, changesIn([{ delete: rows }]), options]);
+const [dropColumns, dropColumnsSync] = pair('dropColumns', (path, names, options) => [path, names, options]);
+const [compact, compactSync] = pair('compact', (path, options) => [path, options]);
+const [versions, versionsSync] = pair('versions', (path) => [path], (list) => list.map((v) => ({ ...v, time: new Date(v.time) })));
+const [dropVersions, dropVersionsSync] = pair('versionsDrop', (path, before) => [path, before]);
+const [packVersions, packVersionsSync] = pair('versionsPack', (path, deep = 0) => [path, deep]);
+const [changesPending, changesPendingSync] = pair('changesPending', (path) => [path]);
+const [diff, diffSync] = pair('diff', (path, from, to = 0, scope) => [path, from, to, scope], parsed);
+const [restore, restoreSync] = pair('restore', (path, version, { scope, ...options } = {}) => [path, version, scope, options]);
+const [scopes, scopesSync] = pair('scopes', (path) => [path], parsed);
+const [fromCsv, fromCsvSync] = pair('importText', (source, path, options) => [source, path, false, options]);
+const [fromJsonLines, fromJsonLinesSync] = pair('importText', (source, path, options) => [source, path, true, options]);
+const [fecAdd, fecAddSync] = pair('fecAdd', (path, percent) => [path, percent]);
+const [fecVerify, fecVerifySync] = pair('fecVerify', (path) => [path]);
+const [fecRepair, fecRepairSync] = pair('fecRepair', (path, fix = true) => [path, fix ? 1 : 0]);
+const [keygen, keygenSync] = pair('keygen', (privateKey, publicKey, password) => [privateKey, publicKey, password]);
+const [sign, signSync] = pair('sign', (path, privateKey, { signature, password } = {}) => [path, privateKey, signature, password]);
+const [checkSignature, checkSignatureSync] = pair('checkSignature', (path, publicKey, signature) => [path, publicKey, signature]);
+const [signInside, signInsideSync] = pair('signInside', (path, privateKey, { password, file, time, version } = {}) => [path, privateKey, password, file, time, version]);
+const [signRemove, signRemoveSync] = pair('signRemove', (path) => [path]);
+const [seal, sealSync] = pair('seal', (path, out, secret) => [path, out, secret]);
+const [unseal, unsealSync] = pair('unseal', (path, out, secret) => [path, out, secret]);
+
+/* ---- database files: cells and answers in one piece of bytes (vdb_pack_result), read here */
+
+/** A decimal or a date of SQL, as the text that is kept. */
+class Decimal { constructor(text) { this.text = String(text); } toString() { return this.text; } toJSON() { return this.text; } }
+class SqlDate { constructor(text) { this.text = String(text); } toString() { return this.text; } toJSON() { return this.text; } }
+/** A document as a parameter of SQL. */
+class Json { constructor(value) { this.value = value; } }
+
+const whole = (b) => (b >= -9007199254740991n && b <= 9007199254740991n ? Number(b) : b);      // a bigint only where a number would lose digits
+class Packer {
+  constructor() { this.b = new Uint8Array(256); this.v = new DataView(this.b.buffer); this.n = 0; }
+  room(n) {
+    if (this.n + n <= this.b.length) return;
+    const b = new Uint8Array(Math.max(this.b.length * 2, this.n + n));
+    b.set(this.b); this.b = b; this.v = new DataView(b.buffer);
+  }
+  u8(x) { this.room(1); this.b[this.n++] = x; }
+  u32(x) { this.room(4); this.v.setUint32(this.n, x, true); this.n += 4; }
+  i64(x) { this.room(8); this.v.setBigInt64(this.n, x, true); this.n += 8; }
+  f64(x) { this.room(8); this.v.setFloat64(this.n, x, true); this.n += 8; }
+  bytes(x) { this.room(x.length); this.b.set(x, this.n); this.n += x.length; }
+  done() { return this.b.subarray(0, this.n); }
+}
+function packCells(params) {
+  if (!params || !params.length) return null;
+  const p = new Packer();
+  const piece = (type, x) => { const b = typeof x === 'string' ? encoder.encode(x) : x; p.u8(type); p.i64(BigInt(b.length)); p.bytes(b); };
+  p.u32(params.length);
+  for (const v of params) {
+    if (v == null) p.u8(CellType.Null);
+    else if (typeof v === 'boolean') { p.u8(CellType.Bool); p.u8(v ? 1 : 0); }
+    else if (typeof v === 'number') { if (Number.isSafeInteger(v) && !Object.is(v, -0)) { p.u8(CellType.Int); p.i64(BigInt(v)); } else { p.u8(CellType.Float); p.f64(v); } }
+    else if (typeof v === 'bigint') { if (BigInt.asIntN(64, v) === v) { p.u8(CellType.Int); p.i64(v); } else piece(CellType.Decimal, String(v)); }
+    else if (typeof v === 'string') piece(CellType.Text, v);
+    else if (ArrayBuffer.isView(v)) piece(CellType.Bytes, new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    else if (v instanceof Date) piece(CellType.Date, v.toISOString().replace('T', ' ').replace('Z', ''));
+    else if (v instanceof Decimal) piece(CellType.Decimal, v.text);
+    else if (v instanceof SqlDate) piece(CellType.Date, v.text);
+    else if (v instanceof Json) piece(CellType.Json, JSON.stringify(v.value));
+    else throw bad(`a parameter of type ${v.constructor?.name ?? typeof v} is not possible: for a document there is Json`);
+  }
+  return p.done();
+}
+class Unpacker {
+  constructor(b) { this.b = b; this.v = new DataView(b.buffer, b.byteOffset, b.byteLength); this.n = 0; }
+  u8() { return this.b[this.n++]; }
+  u32() { const x = this.v.getUint32(this.n, true); this.n += 4; return x; }
+  u64() { const x = Number(this.v.getBigUint64(this.n, true)); this.n += 8; return x; }
+  i64() { const x = whole(this.v.getBigInt64(this.n, true)); this.n += 8; return x; }
+  take(n) { const x = this.b.subarray(this.n, this.n + n); this.n += n; return x; }
+  text(n) { return utf8.decode(this.take(n)); }
+  cell() {
+    const t = this.u8();
+    switch (t) {
+      case CellType.Null: return null;
+      case CellType.Bool: return this.u8() !== 0;
+      case CellType.Int: return this.i64();
+      case CellType.Float: { const x = this.v.getFloat64(this.n, true); this.n += 8; return x; }
+      case CellType.Bytes: return this.take(this.u64()).slice();
+      case CellType.Decimal: return new Decimal(this.text(this.u64()));
+      case CellType.Date: return new SqlDate(this.text(this.u64()));
+      case CellType.Json: return JSON.parse(this.text(this.u64()));
+      default: return this.text(this.u64());
+    }
+  }
+}
+/* one piece of an answer: its head and its rows as arrays */
+function unpack(data) {
+  const u = new Unpacker(data), n = u.u32();
+  const r = { rowCount: u.u64(), changed: u.u64(), lastId: u.i64(), notice: u.text(u.u32()), columns: [], rows: [] };
+  for (let k = 0; k < n; k++) r.columns.push(u.text(u.u32()));
+  for (let left = u.u64(); left > 0; left--) { const row = new Array(n); for (let k = 0; k < n; k++) row[k] = u.cell(); r.rows.push(row); }
+  return r;
+}
+const BATCH = 4096;
+
+/** A file with many databases and tables. A transaction belongs to the Database, so give every one a Database of its own. */
+class Database {
+  constructor(key, handle) {
+    if (key !== KEY) throw new TypeError('use Database.open');
+    this.handle = handle;
+    this.turns = new Turns();
+  }
+  static #args(path, { create, readOnly, noCompanion, normal, purgeNow, wait = 0, memory = 0 } = {}) {
+    return [path, wait, (create ? OpenFlag.Create : 0) | (readOnly ? OpenFlag.ReadOnly : 0) | (noCompanion ? OpenFlag.NoCompanion : 0) | (normal ? OpenFlag.Normal : 0) | (purgeNow ? OpenFlag.PurgeNow : 0), memory];
+  }
+  static async open(path, options) {
+    const d = new Database(KEY, await native.dbOpenAsync(...Database.#args(path, options)));
+    try { if (options?.database) await d.use(options.database); } catch (e) { await d.close().catch(() => {}); throw e; }
+    return d;
+  }
+  static openSync(path, options) {
+    const d = new Database(KEY, native.dbOpen(...Database.#args(path, options)));
+    try { if (options?.database) d.useSync(options.database); } catch (e) { try { d.closeSync(); } catch { /* the first error counts */ } throw e; }
+    return d;
+  }
+  async [asyncDispose]() { if (!this.closed) await this.close(); }
+  /** Ends the command that runs now, with an error. */
+  stop() { native.dbStop(this.handle, true); }
+
+  /* one command in its turn; `signal` ends it */
+  #run(signal, f) {
+    return this.turns.next(async () => {
+      signal?.throwIfAborted();
+      const p = f(), stop = () => this.stop();                                       // f has begun: a stop before it would be taken back
+      signal?.addEventListener('abort', stop, { once: true });
+      try { return await p; } catch (e) { signal?.throwIfAborted(); throw e; } finally { signal?.removeEventListener('abort', stop); }
+    });
+  }
+  /** One SQL command. Values belong into params ($1 or ?, as the style has it), never into the text. */
+  async exec(sql, params, { style = SqlStyle.Postgres, signal } = {}) {
+    let r = null;
+    for await (const b of this.#pieces(sql, params, style, signal)) if (r) { for (const row of b.rows) r.rows.push(row); } else r = b;
+    return r;
+  }
+  execSync(sql, params, { style = SqlStyle.Postgres } = {}) { return unpack(native.dbExec(this.handle, style, sql, packCells(params), 0).data); }
+  /** The rows of a large answer, some thousand at a time in memory of JavaScript. */
+  async *query(sql, params, { style = SqlStyle.Postgres, signal } = {}) { for await (const b of this.#pieces(sql, params, style, signal)) yield* b.rows; }
+  async *#pieces(sql, params, style, signal) {
+    const packed = packCells(params);
+    const { data, more } = await this.#run(signal, () => native.dbExecAsync(this.handle, style, sql, packed, BATCH));
+    try {
+      yield unpack(data);
+      for (let end = !more; !end; ) { const p = await native.rowsNextAsync(more, BATCH); end = p.end; yield unpack(p.data); }
+    } finally { if (more) native.close(more); }
+  }
+  /** One command of MongoDB: an object, or Extended JSON as a string. */
+  async mongo(command, { signal } = {}) {
+    const text = typeof command === 'string' ? command : JSON.stringify(command);
+    return parsed(await this.#run(signal, () => native.dbMongoAsync(this.handle, text)));
+  }
+  mongoSync(command) { return parsed(native.dbMongo(this.handle, typeof command === 'string' ? command : JSON.stringify(command))); }
+  /** Runs f in a transaction: commits when it is done, rolls back when it fails. */
+  async transaction(f, { now = false } = {}) {
+    await this.begin(now);
+    let r;
+    try { r = await f(this); } catch (e) { await this.rollback().catch(() => {}); throw e; }
+    try { await this.commit(); } catch (e) { if (e.busy) await this.rollback().catch(() => {}); throw e; }      // busy leaves it open, every other error has ended it
+    return r;
+  }
+  /** Takes the file for Redis commands, until that is closed. memory: for decoded values, 0: 256 MiB. */
+  async redis({ sync = RedisSync.Each, memory = 0 } = {}) { return new Redis(KEY, this, await this.turns.next(() => native.redisOpenAsync(this.handle, sync, memory))); }
+}
+both(Database.prototype, 'close', 'dbClose', undefined, function () { this.closed = true; });
+const calls = {
+  use: DbCall.Use, commit: DbCall.Commit, rollback: DbCall.Rollback, savepoint: DbCall.Savepoint, release: DbCall.Release, checkpoint: DbCall.Checkpoint, vacuum: DbCall.Vacuum,
+  renameDatabase: DbCall.RenameDatabase, dropDatabase: DbCall.DropDatabase, rename: DbCall.Rename, drop: DbCall.Drop, fold: DbCall.Fold, toPlain: DbCall.ToPlain,
+};
+for (const [name, call] of Object.entries(calls)) both(Database.prototype, name, 'dbDo', (a, b) => [call, a, b], () => undefined);
+both(Database.prototype, 'begin', 'dbDo', (now = false) => [now ? DbCall.BeginNow : DbCall.Begin], () => undefined);
+both(Database.prototype, 'wal', 'dbDo', (on) => [on ? DbCall.WalOn : DbCall.WalOff], () => undefined);
+both(Database.prototype, 'createDatabase', 'dbDo', (name, settings) => [DbCall.CreateDatabase, name, settings && JSON.stringify(settings)], () => undefined);
+for (const [name, call] of Object.entries({ state: DbCall.State, databases: DbCall.Databases, tables: DbCall.Tables, rules: DbCall.Rules })) both(Database.prototype, name, 'dbDo', (a) => [call, a], (r) => parsed(r.json));
+both(Database.prototype, 'verify', 'dbDo', (table) => [DbCall.Verify, table], (r) => ({ bad: r.count, report: parsed(r.json) ?? [] }));
+
+const convertArgs = (source, target, options) => [source, target, options && JSON.stringify(options)];
+const [importDump, importDumpSync] = pair('dbImport', convertArgs, parsed);
+const [exportDump, exportDumpSync] = pair('dbExport', convertArgs, parsed);
+const [backup, backupSync] = pair('dbBackup', (path, target) => [path, target]);
+const [isDatabase, isDatabaseSync] = pair('isDatabase', (path) => [path]);
+
+/* ---- Redis */
+
+/** An answer that begins with -, such as WRONGTYPE. */
+class RedisError extends Error { constructor(message) { super(message); this.name = 'RedisError'; } }
+
+/* one value of the protocol of Redis, version 2 or 3 -> [value, the place behind it]. Errors inside of a list stay values */
+function resp(b, at) {
+  let end = at + 1;
+  while (end + 1 < b.length && (b[end] !== 13 || b[end + 1] !== 10)) end++;
+  if (end + 1 >= b.length) throw new VcolError('a bad answer', ErrorCode.Other, 'other');
+  const line = utf8.decode(b.subarray(at + 1, end)), type = String.fromCharCode(b[at]);
+  let next = end + 2, n;
+  switch (type) {
+    case '+': return [line, next];
+    case '-': return [new RedisError(line), next];
+    case '_': return [null, next];
+    case '#': return [line === 't', next];
+    case '(': return [BigInt(line), next];
+    case ',': return [line === 'inf' ? Infinity : line === '-inf' ? -Infinity : Number(line), next];
+    case ':': return [whole(BigInt(line)), next];
+  }
+  n = Number(line);
+  switch (type) {
+    case '$': case '=': case '!': {
+      if (n < 0) return [null, next];
+      if (!Number.isInteger(n) || next + n + 2 > b.length) break;
+      const v = b.slice(next, next + n);
+      return [type === '!' ? new RedisError(utf8.decode(v)) : v, next + n + 2];
+    }
+    case '*': case '~': case '>': {
+      if (n < 0) return [null, next];
+      const list = [];
+      for (let v; n > 0; n--) { [v, next] = resp(b, next); list.push(v); }
+      return [list, next];
+    }
+    case '%': case '|': {
+      const m = new Map();
+      for (let k, v; n > 0; n--) { [k, next] = resp(b, next); [v, next] = resp(b, next); m.set(k instanceof Uint8Array ? utf8.decode(k) : k, v); }
+      return [m, next];
+    }
+  }
+  throw new VcolError('a bad answer', ErrorCode.Other, 'other');
+}
+/* bytes -> strings, for `run` */
+function readable(v) {
+  if (v instanceof Uint8Array) return utf8.decode(v);
+  if (Array.isArray(v)) return v.map(readable);
+  return v instanceof Map ? new Map(Array.from(v, ([k, x]) => [k, readable(x)])) : v;
+}
+
+/** A Database that is used for Redis commands only, until close. */
+class Redis {
+  #db; #timer; #ticking = null;
+  constructor(key, db, handle) {
+    if (key !== KEY) throw new TypeError('use database.redis');
+    this.#db = db;
+    this.handle = handle;
+    this.sessions = new Set();
+    this.running = new Set();
+    this.#timer = setInterval(() => {                                                // expired keys, changes that are due. An error comes again with the next flush
+      if (!this.#ticking) this.#ticking = native.redisTickAsync(this.handle).catch(() => {}).finally(() => { this.#ticking = null; });
+    }, 100);
+    this.#timer.unref();
+  }
+  /** A session: SELECT, MULTI, WATCH and SUBSCRIBE belong to it. */
+  connect() { if (this.closing) throw bad('Redis is closed'); return new RedisSession(KEY, this, native.connOpen(this.handle)); }
+  /** Writes what is not written yet. */
+  flush() { return this.track(native.redisFlushAsync(this.handle)); }
+  track(p) { this.running.add(p); const done = () => this.running.delete(p); p.then(done, done); return p; }
+  /** Ends commands that wait, writes, closes all sessions and gives the Database back. If it cannot write, everything stays open. */
+  async close() {
+    if (this.closing) return this.closing;
+    let written = false;
+    this.closing = (async () => {
+      native.dbStop(this.#db.handle, true);
+      try { await Promise.allSettled([...this.running]); } finally { native.dbStop(this.#db.handle, false); }
+      await native.redisFlushAsync(this.handle);
+      written = true;
+      clearInterval(this.#timer);
+      await this.#ticking;
+      for (const s of this.sessions) s.close();
+      await native.redisCloseAsync(this.handle);
+    })();
+    try { await this.closing; } catch (e) { if (!written) this.closing = null; throw e; }
+  }
+  async [asyncDispose]() { await this.close(); }
+}
+/** One session. Its commands run one after another; one that waits, such as BLPOP, needs a thread of the pool of Node (UV_THREADPOOL_SIZE) meanwhile. */
+class RedisSession {
+  constructor(key, redis, handle) {
+    if (key !== KEY) throw new TypeError('use redis.connect');
+    this.redis = redis;
+    this.handle = handle;
+    this.turns = new Turns();
+    this.mail = [];
+    redis.sessions.add(this);
+  }
+  /** One command. Words: strings, numbers, bigints or bytes. Values come as strings; an error answer is thrown as a RedisError. */
+  async run(...words) { return readable(await this.runBytes(...words)); }
+  /** The same with values as Uint8Array. */
+  runBytes(...words) {
+    const p = new Packer();
+    for (const w of words) {
+      if (!(typeof w === 'string' || typeof w === 'number' || typeof w === 'bigint' || ArrayBuffer.isView(w))) return Promise.reject(bad(`a word of type ${typeof w} is not possible`));
+      const b = ArrayBuffer.isView(w) ? new Uint8Array(w.buffer, w.byteOffset, w.byteLength) : encoder.encode(String(w));
+      p.u32(b.length); p.bytes(b);
+    }
+    const packed = p.done();
+    return this.redis.track(this.turns.next(async () => {
+      if (this.redis.closing) throw bad('Redis is closed');
+      const a = await native.connRunAsync(this.handle, packed);
+      if (!a.length) return null;                                                    // CLIENT REPLY OFF
+      let [v, at] = resp(a, 0);
+      for (let m; at < a.length; ) { [m, at] = resp(a, at); this.mail.push(m); }     // SUBSCRIBE a b: an answer for each
+      if (v instanceof RedisError) throw v;
+      return v;
+    }));
+  }
+  /** The messages of channels that came in since. */
+  messages() {
+    return this.turns.next(async () => {
+      const a = native.connMail(this.handle), list = this.mail;
+      this.mail = [];
+      for (let v, at = 0; at < a.length; ) { [v, at] = resp(a, at); list.push(v); }
+      return list.map(readable);
+    });
+  }
+  close() { native.close(this.handle); this.redis.sessions.delete(this); }
+  [dispose]() { this.close(); }
+}
+
+/* ---- log and audit trail (logport.h). VCOL_LOG, VCOL_LOG_DIR and VCOL_AUDIT work without these calls */
+
+let ending = false;
+const atExit = () => {                                                                // what is left is written before the program ends
+  if (ending) return;
+  ending = true;
+  process.on('exit', () => { try { native.log(LogCall.End); } catch (e) { process.stderr.write(`vcol: ${e.message}\n`); } });
+};
+const json = (o) => (o === undefined ? undefined : JSON.stringify(o, (k, v) => (typeof v === 'bigint' ? whole(v) : v)));
+const options = (o = {}) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()), v]));
+const logCall = (what, o) => native.logAsync(what, json(o));
+const log = {
+  async start({ limits, ...o } = {}) { atExit(); await logCall(LogCall.Start, { ...options(o), ...(limits && { limits: options(limits) }) }); },
+  async stop() { await logCall(LogCall.Stop); },
+  async flush(timeoutMs = 5000) { await logCall(LogCall.Flush, { timeout_ms: timeoutMs }); },
+  /** Sets levels, "info,wal=trace", if there are any -> the level of every subsystem. */
+  async levels(levels) { return parsed(await logCall(LogCall.Levels, levels ? { levels } : undefined)); },
+  async limits(o) { await logCall(LogCall.Limits, options(o)); },
+  async addOutput(o) { await logCall(LogCall.Output, options(o)); },
+  async removeOutput(name) { await logCall(LogCall.Remove, { name }); },
+  async metrics() { return parsed(await logCall(LogCall.Metrics)); },
+  async metricsText() { return logCall(LogCall.Metrics, { text: true }); },
+  /** Gives every record of the library to f, and starts the log if needed. */
+  to(f, levels) {
+    if (typeof f !== 'function') throw new TypeError('a function is needed');
+    atExit();
+    native.logTo((batch) => { for (const r of JSON.parse(batch)) f(r); }, levels);
+  },
+};
+const audit = {
+  /** Every change, signature, encryption and export of this process goes to a file from now on, on the disk before the call returns. */
+  async start(path, o) { atExit(); await logCall(LogCall.AuditStart, { path, ...options(o) }); },
+  async stop() { await logCall(LogCall.AuditStop); },
+  async event({ action, resource, actor, outcome = 'ok', meta }) { await logCall(LogCall.AuditEvent, { action, resource, actor, outcome, meta }); },
+  async sign() { return parsed(await logCall(LogCall.AuditSign)); },
+  async verify(path, keys) { return parsed(await logCall(LogCall.AuditVerify, { path, keys })); },
+};
+
+const version = () => native.version();
+const capabilities = () => native.capabilities();
+/** The name of a format in Column.formats, such as "png". */
+const formatName = (id) => native.formatName(id);
+/** The path under which Table.open and all functions on files find a table of a database file. */
+const tableAddress = (path, database, table) => native.tableAddress(path, database, table);
+
+module.exports = {
+  VcolError, RedisError, Op, WriteMode, SqlStyle, RedisSync, ErrorCode, Capability,
+  Table, Column, Scan, Value, Writer, Database, Redis, RedisSession, Decimal, SqlDate, Json,
+  write, writeSync, append, appendSync, appendColumns, appendColumnsSync, apply, applySync, upsert, upsertSync, updateRows, updateRowsSync, deleteRows, deleteRowsSync,
+  dropColumns, dropColumnsSync, compact, compactSync, versions, versionsSync, dropVersions, dropVersionsSync, packVersions, packVersionsSync, changesPending, changesPendingSync,
+  diff, diffSync, restore, restoreSync, scopes, scopesSync, fromCsv, fromCsvSync, fromJsonLines, fromJsonLinesSync,
+  fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
+  signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
+  importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
+  log, audit, version, capabilities, formatName, tableAddress,
+};
