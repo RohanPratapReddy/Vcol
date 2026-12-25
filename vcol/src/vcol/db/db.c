@@ -1013,7 +1013,7 @@ static int vt_wiped(int fd, const VrSpan *g) { uint8_t b[32]; uint64_t n = g->le
 static void vt_erase(VTx *x, int old_wal) {
     int any = old_wal >= 0;
     x->left = 0;
-    for (uint32_t k = 0; k < x->r->ngone; k++) any |= !vt_wiped(x->r->fd, &x->r->gone[k]);
+    for (uint32_t k = x->r->ngone; k-- > 0 && !any;) any = !vt_wiped(x->r->fd, &x->r->gone[k]);      /* the newest are the last */
     if (!any) return;
     if (!vt_alone(x->file)) { x->left = 1; return; }
     int bad = 0;
@@ -1098,9 +1098,11 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     vcol_timer clock = {0, VCOL_OP_CHECKPOINT};
     if (r->walfd >= 0) clock = vlog_clock(VCOL_OP_CHECKPOINT);
     if ((rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
-    uint32_t m = 0;
-    for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
-    r->ngone = m;
+    if (r->ngone && vt_wiped(r->fd, &r->gone[0])) {        /* wiping begins at the first one. While a reader keeps it from beginning there can be thousands, and none has to be looked at */
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
+        r->ngone = m;
+    }
     uint64_t salt = 0, was = r->salt;
     if ((r->flags & 1) && !close_wal) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
     r->salt = salt;
