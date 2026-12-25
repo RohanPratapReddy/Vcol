@@ -100,6 +100,7 @@ jobs:
         run: |
           grep -m1 'model name' /proc/cpuinfo 2>/dev/null && { grep -o -w -m1 -E 'avx512[a-z0-9_]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo; } || true
           .dmp/build/kernels bench
+          if [ "$RUNNER_OS" = "Linux" ]; then make -f vcol/Makefile "$PWD/.dmp/build/wide" ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a" && TMPDIR=$PWD/.dmp/build .dmp/build/wide; fi
       - name: a trial of Metal (tests/metal)
         if: runner.os == 'macOS'
         continue-on-error: true

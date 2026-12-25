@@ -129,6 +129,10 @@ $(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# what AVX-512 gives beside AVX2 on this processor
+$(B)/wide: $(TOP)/src/tests/wide.c $(MODULES) $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
 # writing with Intel QAT: a made plugin with and without faults, and the real one if there is one (Linux)
 $(B)/qat: $(TOP)/src/tests/qat.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DPLUGIN -fPIC -shared $< -o $(B)/qat_made.so

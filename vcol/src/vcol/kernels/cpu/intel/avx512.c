@@ -1,7 +1,13 @@
 /* kernels/cpu/intel/avx512.c: 64 bytes at a time, for processors that have AVX-512 with VBMI2: Intel from Ice Lake on, AMD from Zen 4 on. Older ones slow down when they use it, and they
  * lack the instructions that make the difference here. Part of vcol.c, after intel.c: what is not here is taken from there. */
 #ifdef VK_WIDE
+#if defined(__SANITIZE_ADDRESS__) && !defined(__clang__)
+/* gcc 15 with its address checker: an array of 64 bytes stands 32 bytes into a frame that the checker has moved, and is read as if it stood at a multiple of 64. Without the checker its
+ * place is right. clang's checker looks at these functions, and tests/kernels.c ends every buffer where memory ends that nobody may touch */
+#define WIDE __attribute__((no_sanitize_address, target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx2,bmi2,popcnt")))
+#else
 #define WIDE __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx2,bmi2,popcnt")))
+#endif
 #define LOAD8(p) _mm512_loadu_si512((const void *)(p))
 #define SAVE8(p, x) _mm512_storeu_si512((void *)(p), x)
 #define HALF(p) _mm256_loadu_si256((const __m256i *)(const void *)(p))
@@ -105,40 +111,6 @@ WIDE static uint64_t mark_avx512(uint64_t *out, const uint8_t *x, uint64_t n, ui
     return m + mark_c(out + m, x + i * w, n - i, first + i, w, yes, nyes);
 }
 
-/* ---- digit planes to numbers: the bytes meet within quarters of the registers, then the quarters are put in order */
-#define QUARTERS(at, a, b, c, d, step) do { \
-    const __m512i s_ = _mm512_shuffle_i64x2(a, b, 0x44), t_ = _mm512_shuffle_i64x2(c, d, 0x44), u_ = _mm512_shuffle_i64x2(a, b, 0xEE), v_ = _mm512_shuffle_i64x2(c, d, 0xEE); uint8_t *const o_ = out + w * j + 64 * (at); \
-    SAVE8(o_, _mm512_shuffle_i64x2(s_, t_, 0x88)); SAVE8(o_ + 64 * (step), _mm512_shuffle_i64x2(s_, t_, 0xDD)); SAVE8(o_ + 128 * (step), _mm512_shuffle_i64x2(u_, v_, 0x88)); SAVE8(o_ + 192 * (step), _mm512_shuffle_i64x2(u_, v_, 0xDD)); } while (0)
-WIDE static void planes_avx512(uint8_t *out, const uint8_t *const *plane, uint32_t same, uint64_t n, uint32_t w) {
-    if (w != 2 && w != 4 && w != 8) { planes_c(out, plane, same, n, w); return; }
-    uint64_t j = 0;
-    __m512i c[8];
-    const uint8_t *left[8];
-    for (uint32_t k = 0; k < w; k++) c[k] = _mm512_set1_epi8((char)(same >> k & 1 ? plane[k][0] : 0));
-#define P(k) (same >> (k) & 1 ? c[k] : LOAD8(plane[k] + j))
-    if (w == 2) {
-        const __m512i lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
-        for (; j + 64 <= n; j += 64) {
-            const __m512i a = P(0), b = P(1), l = _mm512_unpacklo_epi8(a, b), h = _mm512_unpackhi_epi8(a, b);
-            SAVE8(out + 2 * j, _mm512_permutex2var_epi64(l, lo, h)); SAVE8(out + 2 * j + 64, _mm512_permutex2var_epi64(l, hi, h));
-        }
-    } else if (w == 4) for (; j + 64 <= n; j += 64) {
-        const __m512i a = P(0), b = P(1), d = P(2), e = P(3), l = _mm512_unpacklo_epi8(a, b), h = _mm512_unpackhi_epi8(a, b), l2 = _mm512_unpacklo_epi8(d, e), h2 = _mm512_unpackhi_epi8(d, e);
-        const __m512i q0 = _mm512_unpacklo_epi16(l, l2), q1 = _mm512_unpackhi_epi16(l, l2), q2 = _mm512_unpacklo_epi16(h, h2), q3 = _mm512_unpackhi_epi16(h, h2);
-        QUARTERS(0, q0, q1, q2, q3, 1);
-    } else for (; j + 64 <= n; j += 64) {
-        __m512i x[8], y[8], z[8];
-        for (int k = 0; k < 4; k++) { const __m512i a = P(2 * k), b = P(2 * k + 1); x[k] = _mm512_unpacklo_epi8(a, b); x[k + 4] = _mm512_unpackhi_epi8(a, b); }
-        for (int k = 0; k < 8; k += 4) { y[k] = _mm512_unpacklo_epi16(x[k], x[k + 1]); y[k + 1] = _mm512_unpackhi_epi16(x[k], x[k + 1]); y[k + 2] = _mm512_unpacklo_epi16(x[k + 2], x[k + 3]); y[k + 3] = _mm512_unpackhi_epi16(x[k + 2], x[k + 3]); }
-        for (int k = 0; k < 4; k++) { const int q = k < 2 ? k : k + 2; z[2 * k] = _mm512_unpacklo_epi32(y[q], y[q + 2]); z[2 * k + 1] = _mm512_unpackhi_epi32(y[q], y[q + 2]); }
-        QUARTERS(0, z[0], z[1], z[2], z[3], 2); QUARTERS(1, z[4], z[5], z[6], z[7], 2);
-    }
-#undef P
-    for (uint32_t k = 0; k < w; k++) left[k] = plane[k] + (same >> k & 1 ? 0 : j);
-    planes_avx2(out + w * j, left, same, n - j, w);
-}
-#undef QUARTERS
-
 /* ---- packed numbers: 16 (up to 25 bits, not to 8 bytes) or 8 (up to 57) out of one register, as long as 64 bytes may be read */
 WIDE static void bits_avx512(uint8_t *out, const uint8_t *in, uint64_t n, unsigned bits, unsigned w) {
     const uint64_t end = n / 8 * bits + 9;                           /* readable bytes */
@@ -216,32 +188,6 @@ WIDE static int ends_avx512(uint64_t *x, uint64_t n, uint64_t before, uint64_t m
     }
     if (bad) return 0;
     return ends_c(x + i, n - i, i ? x[i - 1] + minus : before, minus);
-}
-
-/* ---- whole numbers to parts of ten and back: here the processor has instructions for both ways, rounding as C does */
-WIDE static void scale_avx512(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w) {
-    const __m512d d = _mm512_set1_pd(by);
-    uint64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        const __m512d q = _mm512_div_pd(_mm512_cvtepi64_pd(LOAD8(x + 8 * i)), d);
-        if (w == 8) SAVE8(out + 8 * i, _mm512_castpd_si512(q)); else _mm256_storeu_ps((float *)(void *)(out + 4 * i), _mm512_cvtpd_ps(q));
-    }
-    scale_c(out + i * w, x + 8 * i, n - i, by, w);
-}
-WIDE static uint64_t unscale_avx512(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w) {
-    const __m512d d = _mm512_set1_pd(by), most = _mm512_set1_pd(9007199254740992.0);
-    uint64_t i = 0, bad = 0;
-    for (; i + 8 <= n; i += 8) {
-        const __m512d v = w == 8 ? _mm512_castsi512_pd(LOAD8(x + 8 * i)) : _mm512_cvtps_pd(_mm256_castsi256_ps(HALF(x + 4 * i)));
-        const __m512d r = _mm512_mul_pd(v, d);
-        const __m512d whole = _mm512_roundscale_pd(r, _MM_FROUND_CUR_DIRECTION);
-        const __m512i q = _mm512_maskz_cvttpd_epi64(_mm512_cmp_pd_mask(_mm512_abs_pd(whole), most, _CMP_LT_OQ), whole);
-        const __m512d back = _mm512_div_pd(_mm512_cvtepi64_pd(q), d);
-        SAVE8(out + 8 * i, q);
-        bad += (uint64_t)_mm_popcnt_u32(w == 8 ? (unsigned)_mm512_cmpneq_epi64_mask(_mm512_castpd_si512(back), LOAD8(x + 8 * i))
-                                               : (unsigned)_mm256_cmpneq_epi32_mask(_mm256_castps_si256(_mm512_cvtpd_ps(back)), HALF(x + 4 * i)));
-    }
-    return bad + unscale_c(out + 8 * i, x + i * w, n - i, by, w);
 }
 
 /* ---- UTF-8: utf8.h says how it works */
@@ -324,21 +270,10 @@ WIDE static uint64_t total_avx512(const uint8_t *x, uint64_t n, unsigned w) {
     return all + total_c(x + i * w, n - i, w);
 }
 
-/* ---- error correction: as in intel.c */
-WIDE static void correct_avx512(uint8_t *out, const uint8_t *x, const uint8_t *product, uint64_t n) {
-    uint8_t up[16]; for (unsigned k = 0; k < 16; k++) up[k] = product[k << 4];
-    const __m512i lo = _mm512_broadcast_i32x4(PART(product)), hi = _mm512_broadcast_i32x4(PART(up)), half = _mm512_set1_epi8(15); uint64_t k = 0;
-    for (; k + 64 <= n; k += 64) {
-        const __m512i v = LOAD8(x + k);
-        SAVE8(out + k, _mm512_ternarylogic_epi64(LOAD8(out + k), _mm512_shuffle_epi8(lo, _mm512_and_si512(v, half)), _mm512_shuffle_epi8(hi, _mm512_and_si512(_mm512_srli_epi16(v, 4), half)), 0x96));
-    }
-    correct_avx2(out + k, x + k, product, n - k);
-}
-
 static void vk_avx512(VKernels *k) {
     k->name = "avx512"; k->range8 = range8_avx512; k->range16 = range16_avx512; k->range32 = range32_avx512; k->range64 = range64_avx512; k->rangef4 = rangef4_avx512; k->rangef8 = rangef8_avx512; k->mark = mark_avx512;
-    k->planes = planes_avx512; k->bits = bits_avx512; k->sums = sums_avx512; k->ends = ends_avx512; k->scale = scale_avx512; k->unscale = unscale_avx512; k->utf8 = utf8_avx512; k->pick = pick_avx512;
-    k->minmaxf = minmaxf_avx512; k->total = total_avx512; k->correct = correct_avx512;
+    k->bits = bits_avx512; k->sums = sums_avx512; k->ends = ends_avx512; k->utf8 = utf8_avx512; k->pick = pick_avx512;
+    k->minmaxf = minmaxf_avx512; k->total = total_avx512;
 }
 #undef WIDE
 #undef LOAD8
