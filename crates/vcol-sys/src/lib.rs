@@ -234,10 +234,11 @@ pub struct W5In {
     pub sample_rate: f64,
     pub has_fps: c_int,
     pub has_rate: c_int,
-    /// trees, graphs, state machines (utils/graphs/graph.h, utils/statemachine/statemachine.h): not in this crate yet, always NULL
+    /// trees, graphs, state machines, code (utils/graphs/graph.h, code.h, utils/statemachine/statemachine.h): not in this crate yet, always NULL
     pub tree: *const c_void,
     pub graph: *const c_void,
     pub machine: *const c_void,
+    pub code: *const c_void,
     pub text: *const u8,
     pub text_ends: *const u64,
 }

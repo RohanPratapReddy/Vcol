@@ -14,7 +14,7 @@
  *   -DFUZZ_DUMP   a dump of another database, first byte: its kind 0 .. 5, is taken in
  *   -DFUZZ_TREES  trees, graphs and state machines (SPEC 19.16 to 19.18): what the library accepts the checker must accept, and what the library refuses for its trees or graphs the checker must refuse
  *   -DFUZZ_FILES  a text with trees or graphs (SPEC 19.22), first byte: '0' GraphML, '1' node-link, '2' Matrix Market, '3' nested, '4' Newick, '5' NEXUS, and '6' '7' '8' the JSON of a tree, a graph, a
- *                 machine. What a parser accepts must be written, be whole for the library and the checker, and come back the same through the JSON of its kind. First inputs: FILES_SEEDS=folder ./files 5
+ *                 machine, 9 code, and 'a' pickle, 'b' marshal, 'c' Java, 'd' V8, 'e' gob. What a parser accepts must be written, be whole for the library and the checker, and come back the same through the JSON of its kind. First inputs: FILES_SEEDS=folder ./files 5
  * All but the first three and FUZZ_TREES write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #include <stdio.h>
@@ -30,6 +30,7 @@
 #else
 #include "../../vcol/vcol.h"
 #include "../../vcol/utils/statemachine/statemachine.h"
+#include "../../vcol/utils/graphs/code.h"
 #include "../../vcol/utils/checks/check.h"
 #endif
 
@@ -54,6 +55,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
 #elif defined(FUZZ_FILES)
 #include <unistd.h>
 #include "../../vcol/utils/graphs/graph.h"
+#include "../../vcol/utils/graphs/code.h"
 static char path[600], again[620], e[400];
 static void wrong(const char *what) { fprintf(stderr, "%s: %s\n", what, e); abort(); }
 /* columns -> the file at to, whole for both readers, and its text in format */
@@ -80,6 +82,12 @@ static int bring(const char *to, W5In *in, uint32_t n, int format, uint8_t **tex
         free(notes); notes = NULL;
         if (k == format) { if (bad) { w5set_close(s); return -1; } *text = t; *size = z; } else free(t);
     }
+    if (w5set_col_dtype(s, 0) == W5T_CODE) for (int k = 0; k < 2; k++) {
+        WJBuf b = {NULL, 0, 0};
+        if (w5c_print(s, 0, 0, NULL, k, &b, e, sizeof e)) wrong("its code is not listed");
+        for (uint64_t q = 0; q < b.n; q++) if ((b.p[q] < 32 && b.p[q] != '\n') || b.p[q] > 126) wrong("a listing with a byte that is not plain");
+        free(b.p);
+    }
     w5set_close(s);
     return 0;
 }
@@ -92,23 +100,24 @@ static int only_moved(const uint8_t *a, uint64_t na, const uint8_t *b, uint64_t 
     return 1;
 }
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
-    if (n < 2 || d[0] < '0' || d[0] > '8') return 0;
+    if (n < 2 || d[0] < '0' || (d[0] > '9' && d[0] < 'a') || d[0] > 'e') return 0;
     const char *t = getenv("TMPDIR");
     if (!t || !*t) { fprintf(stderr, "TMPDIR must be set\n"); abort(); }
     if (!path[0]) { snprintf(path, sizeof path, "%s/fuzz_files_%d.vcol", t, (int)getpid()); snprintf(again, sizeof again, "%s.2", path); v9_set_default_limit(64u << 20); }
-    W5In in[2]; W5Keep k = {0}, k2 = {0}; uint32_t m = 1; const W5FileOpt o = {0}; char *notes = NULL;
+    W5In in[3]; W5Keep k = {0}, k2 = {0}; uint32_t m = 1; const W5FileOpt o = {0}; char *notes = NULL;
     uint8_t *a = NULL, *b = NULL; uint64_t na = 0, nb = 0; int bad;
     memset(in, 0, sizeof in);
     if (d[0] < '6') bad = w5_graph_parse(d[0] - '0' + 1, d + 1, n - 1, &o, in, &m, &k, &notes, e, sizeof e);
+    else if (d[0] >= 'a') bad = w5_graph_parse(d[0] - 'a' + W5FILE_PICKLE, d + 1, n - 1, &o, in, &m, &k, &notes, e, sizeof e);
     else {
-        static const int kinds[] = {W5I_TREE, W5I_GRAPH, W5I_MACHINE};
+        static const int kinds[] = {W5I_TREE, W5I_GRAPH, W5I_MACHINE, W5I_CODE};
         const uint64_t end = n - 1;
         const W5In x = {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .rows = 1, .bytes = d + 1, .ends = &end};
         bad = w5_nested_json(&x, kinds[d[0] - '6'], NULL, 0, in, &k, e, sizeof e);
         in[0].name = x.name; in[0].name_len = 1;
     }
     free(notes); notes = NULL;
-    const int f = d[0] == '8' ? 0 : in[0].kind == W5I_TREE ? W5FILE_NESTED : W5FILE_NODELINK;
+    const int f = d[0] >= '8' ? 0 : in[0].kind == W5I_TREE ? W5FILE_NESTED : W5FILE_NODELINK;
     if (!bad && !bring(path, in, m, f, &a, &na) && f && na) {
         if (w5_graph_parse(f, a, na, &o, in, &m, &k2, &notes, e, sizeof e)) { fprintf(stderr, "%.*s\n", (int)na, (char *)a); wrong("its own text is refused"); }
         if (bring(again, in, m, f, &b, &nb)) wrong("its own text is not written");
@@ -128,7 +137,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     v9_set_default_limit(64u << 20);
     W5R *r = w5r_open_buf(d, n, 2, a, sizeof a);
     int x = r && !w5r_verify(r, a, sizeof a), y;
-    if (!x && !strstr(a, "tree") && !strstr(a, "graph") && !strstr(a, "machine") && !strstr(a, "runs") && !strstr(a, "index of ids") && !strstr(a, "a text column with")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
+    if (!x && !strstr(a, "tree") && !strstr(a, "graph") && !strstr(a, "machine") && !strstr(a, "code") && !strstr(a, "runs") && !strstr(a, "index of ids") && !strstr(a, "a text column with")) { if (r) w5r_close(r); return 0; }    /* refused for something else: FUZZ_READ and FUZZ_CROSS look at that */
     V5cFile *f = v5c_open_buf(d, n, 2 | V5C_KNOWS, b, sizeof b);
     y = f && !v5c_verify(f, b, sizeof b) && v5c_trees(f, b, sizeof b) >= 0;
     if (f) v5c_close(f);
@@ -149,6 +158,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
                 }
             }
             w5sm_free(&m);
+            continue;
+        }
+        if (w5r_dtype(r, k) == W5T_CODE) {
+            W5Code c;
+            if (!w5c_read(r, k, 0, w5r_rows(r), &c, a, sizeof a)) w5c_free(&c);
+            if (!w5r_values(r, k, 0, w5r_rows(r), &v, a, sizeof a)) w5v_free(&v);
             continue;
         }
         if (w5r_dtype(r, k) != W5T_TREE && w5r_dtype(r, k) != W5T_GRAPH) continue;

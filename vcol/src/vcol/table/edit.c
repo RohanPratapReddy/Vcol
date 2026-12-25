@@ -144,7 +144,7 @@ static int val_in_at(W5R *r0, uint32_t i, const W5Val *vp, W5In *o, W5Keep *keep
         o->ends = (const uint64_t *)kdup(keep, v.ends, rows * 8);
         if (d == 0x90) o->kind = W5I_TEXT;
         else if (d == 0xEC) o->kind = W5I_TABLE;
-        else if (d >= W5T_TREE && d <= W5T_MACHINE) { o->kind = d == W5T_TREE ? W5I_TREE : d == W5T_GRAPH ? W5I_GRAPH : W5I_MACHINE; o->text = o->bytes; o->text_ends = o->ends; o->bytes = NULL; o->ends = NULL; }
+        else if (d >= W5T_TREE && d <= W5T_CODE) { o->kind = d == W5T_TREE ? W5I_TREE : d == W5T_GRAPH ? W5I_GRAPH : d == W5T_MACHINE ? W5I_MACHINE : W5I_CODE; o->text = o->bytes; o->text_ends = o->ends; o->bytes = NULL; o->ends = NULL; }
         else if (d >= 0xE1 && d <= 0xE6) { o->kind = W5I_FILES; o->arr.code = (int)d; }
         else {
             o->kind = W5I_DOCS; o->yaml = d == 0xEB;

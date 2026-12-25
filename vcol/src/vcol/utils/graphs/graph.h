@@ -126,8 +126,11 @@ int w5g_once(const int64_t *source, const int64_t *target, uint64_t m, uint64_t 
 int w5g_twice(const int64_t *source, const int64_t *target, uint64_t m, uint64_t nodes, const uint8_t *directed, int64_t *s, int64_t *t, int64_t *edge, uint64_t *n, char *err, size_t errlen);
 
 /* ==== trees and graphs in the files of other programs. Inside a .vcol file there is only the layout of Vcol; these texts are read and made at the border.
+ * OBJECTS and behind it: objects of Python, Java, JavaScript and Go as their programs dump them, read as graphs and never written; nothing in them is run, imported or looked up by its name (pickle.c);
+ * OBJECTS finds out which it is where the bytes say so.
  * NODELINK: JSON of NetworkX and D3; NESTED: JSON objects with a list of children; MTX: Matrix Market; DOT is only written; EDGES, NODES and PARENTS are CSV tables, for reading see below */
-enum { W5FILE_NONE, W5FILE_GRAPHML, W5FILE_NODELINK, W5FILE_MTX, W5FILE_NESTED, W5FILE_NEWICK, W5FILE_NEXUS, W5FILE_DOT, W5FILE_EDGES, W5FILE_NODES, W5FILE_PARENTS };
+enum { W5FILE_NONE, W5FILE_GRAPHML, W5FILE_NODELINK, W5FILE_MTX, W5FILE_NESTED, W5FILE_NEWICK, W5FILE_NEXUS, W5FILE_DOT, W5FILE_EDGES, W5FILE_NODES, W5FILE_PARENTS,
+       W5FILE_OBJECTS, W5FILE_PICKLE, W5FILE_MARSHAL, W5FILE_JAVA, W5FILE_V8, W5FILE_GOB };
 typedef struct {
     const char *id, *source, *target, *parent, *nodes, *edges, *children;       /* names of columns or JSON members; NULL: the usual ones */
     const char *weight, *name, *length;     /* fields: the value of a matrix, the name and the length of a Newick node */

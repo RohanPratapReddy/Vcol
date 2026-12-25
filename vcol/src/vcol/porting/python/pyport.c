@@ -535,7 +535,7 @@ static int nested_indexes(PyObject *spec, const W5In *in) {            /* the in
     W5GraphIn *g = (W5GraphIn *)(uintptr_t)in->graph;
     return nested_index(spec, "node_index", &g->node_find) || nested_index(spec, "edge_index", &g->edge_find) ? -1 : 0;
 }
-static int nested_code(const char *k) { return !strcmp(k, "tree") ? W5I_TREE : !strcmp(k, "graph") ? W5I_GRAPH : !strcmp(k, "machine") ? W5I_MACHINE : -1; }
+static int nested_code(const char *k) { return !strcmp(k, "tree") ? W5I_TREE : !strcmp(k, "graph") ? W5I_GRAPH : !strcmp(k, "machine") ? W5I_MACHINE : !strcmp(k, "code") ? W5I_CODE : -1; }
 static int fill_nested(PyObject *spec, PyObject *values, int code, W5In *in, W5Keep *keep) {
     PyObject *json = NULL, *dumps = NULL, *kw = NULL, *none = NULL, *texts = NULL, *ty = PyDict_GetItemString(spec, "types"), *tyt = NULL;
     PyObject *seq = PySequence_Fast(values, "column 'values' must be a sequence");
@@ -624,6 +624,7 @@ static int nested_flag(PyObject *spec, const char *key) { PyObject *o = PyDict_G
 static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) {
     static const char *const forms[] = {"auto", "list", "out", "in", "both"};
     uint64_t rows = 0;
+    if (code == W5I_CODE) { PyErr_SetString(PyExc_ValueError, "code is given as 'values': dicts or JSON texts, see vcol.code_of"); return -1; }
     if (code == W5I_MACHINE) { PyErr_SetString(PyExc_ValueError, "state machines are given as 'values': dicts or JSON texts"); return -1; }
     if (code == W5I_TREE) {
         W5TreeIn *t = (W5TreeIn *)keep_alloc(keep, sizeof *t);
@@ -4206,7 +4207,7 @@ static PyObject *py_graph_in(PyObject *Py_UNUSED(self), PyObject *args, PyObject
     if (!PyArg_ParseTupleAndKeywords(args, kw, "y*ss|OpO", kwlist, &d, &path, &format, &names, &append, &opts)) return NULL;
     W5FileOpt o; PyWriteOpts wo;
     const int f = w5_file_format(format, NULL);
-    if (!f || f >= W5FILE_DOT) { PyBuffer_Release(&d); return PyErr_Format(PyExc_ValueError, "'%s' is not read: graphml, node-link, mtx, nested, newick, nexus", format); }
+    if (!f || (f >= W5FILE_DOT && f < W5FILE_OBJECTS)) { PyBuffer_Release(&d); return PyErr_Format(PyExc_ValueError, "'%s' is not read: graphml, node-link, mtx, nested, newick, nexus, objects, pickle, marshal, java, v8, gob", format); }
     if (graph_opts(names, &o) || parse_write_opts(opts, &wo)) { PyBuffer_Release(&d); return NULL; }
     W5Keep keep = {0}; W5In cols[2], *in = NULL;
     uint32_t n = 0; char err[512] = "", *notes = NULL; int rc;
@@ -4308,6 +4309,19 @@ static PyObject *arrays_col(const W5In *c, int masks) {
         } else l = arrays_view(a->shapes, c->rows * a->ndim, 4, "I");
         if (arrays_put(d, a->shape ? "shape" : "shapes", l) || (c->valid && arrays_put(d, "valid", arrays_view(c->valid, c->rows, 1, "?")))) { Py_DECREF(d); return NULL; }
         return d;
+    }
+    if (c->kind == W5I_FILES && c->arr.code >= 0xE1 && c->arr.code <= 0xE3) {      /* bytes as they are */
+        static const char *const media[] = {"image", "video", "audio"};
+        l = PyList_New((Py_ssize_t)c->rows);
+        for (uint64_t r = 0; l && r < c->rows; r++) {
+            const uint64_t a = r ? c->ends[r - 1] : 0;
+            PyObject *t = Py_None;
+            if (c->valid && !c->valid[r]) Py_INCREF(Py_None);
+            else t = PyBytes_FromStringAndSize(c->ends[r] > a ? (const char *)c->bytes + a : "", (Py_ssize_t)(c->ends[r] - a));
+            if (!t) { Py_CLEAR(l); break; }
+            PyList_SET_ITEM(l, (Py_ssize_t)r, t);
+        }
+        return l ? Py_BuildValue("{s:s,s:s,s:N}", "kind", "files", "media", media[c->arr.code - 0xE1], "values", l) : NULL;
     }
     if (c->kind != W5I_TEXT && c->kind != W5I_DOCS) return PyErr_Format(PyExc_TypeError, "a field of kind %d is not given as an array", c->kind);
     if (!(l = arrays_texts(c->bytes, c->ends, c->valid, c->rows))) return NULL;

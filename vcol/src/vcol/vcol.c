@@ -74,6 +74,7 @@
 #include "utils/graphs/tree.c"                       /* trees: writer and reader */
 #include "utils/graphs/graph.c"                      /* graphs, after trees */
 #include "utils/statemachine/statemachine.c"         /* state machines, after graphs */
+#include "utils/graphs/code.c"                       /* methods that nothing runs, after all of these */
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
 #include "utils/os/os.c"
@@ -82,9 +83,11 @@
 #include "table/versioning.c"
 #include "table/nested.c"                             /* trees, graphs and state machines when a table is changed */
 #include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
+#include "utils/graphs/disasm.c"                     /* code from JSON and from what dis lists; its listing */
 #include "table/convert.c"
 #include "table/arrow.c"                              /* trees and graphs as Arrow arrays */
 #include "utils/graphs/files.c"                      /* trees and graphs from the files of other programs, and back */
+#include "utils/graphs/pickle.c"                     /* objects of other programs: written down, never run */
 /* ---- files from others */
 #include "safe/safe.c"
 /* ---- the utils (utils/utils.h) */

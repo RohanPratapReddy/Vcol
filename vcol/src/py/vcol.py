@@ -116,7 +116,7 @@ def _warn(notes):
 
 
 def _format_of(name):
-    ends = {"graphml": "graphml", "mtx": "mtx", "nwk": "newick", "newick": "newick", "tree": "newick", "nex": "nexus", "nexus": "nexus", "nxs": "nexus"}
+    ends = {"graphml": "graphml", "mtx": "mtx", "nwk": "newick", "newick": "newick", "tree": "newick", "nex": "nexus", "nexus": "nexus", "nxs": "nexus", "pkl": "pickle", "pickle": "pickle", "pyc": "marshal", "ser": "java", "v8": "v8", "gob": "gob"}
     parts = name.lower().split(".")
     if len(parts) > 1 and parts[-1] in ("gz", "zst"):
         parts.pop()
@@ -667,6 +667,8 @@ class VColio:
         Edges with any number of nodes: {.., "edges": [{"members": [{"node": id, "side": "source" or "target" or left out, fields ..}], fields ..}], "hyper": True}, or as arrays
         "member_ends" (one per edge), "member", "side" (0 none, 1 source, 2 target) and "members": {field: column}. All graphs of a column have such edges or none.
         Names of functions in state machines are only names: nothing calls them.
+        Methods of classes ("code") are what vcol.code_of(a function or a class) gives, or JSON as they are read. They are words that say
+        what a method does; Vcol has nothing that could run them.
 
         "index" of a tree, "node_index" and "edge_index" of a graph: an index from ids to nodes and edges, for find_node and
         find_nodes. True: for questions about one row; "all": also about all rows; False: none; "auto" (default): where one
@@ -961,7 +963,8 @@ class VColio:
         """Trees or graphs of another program into a file: the column "graph" or "tree", one row for each, and "about" with what belongs to the whole of it.
 
         source: the name of a file, or its content as bytes; .gz and .zst are opened. format: "graphml", "node-link" (JSON of NetworkX and D3), "mtx" (Matrix Market), "nested" (JSON
-        objects with "children"), "newick" or "nexus"; None: by the ending of the name. names: {"id", "source", "target", "nodes", "edges", "children", "name", "length": the name that is
+        objects with "children"), "newick" or "nexus"; or objects that other programs have dumped: "pickle", "marshal" (Python), "java", "v8" (JavaScript), "gob" (Go), "objects": one of them that
+        says itself what it is. They become graphs of objects and references: nothing in them is run or imported, a class is only a name. None: by the ending of the name. names: {"id", "source", "target", "nodes", "edges", "children", "name", "length": the name that is
         used there}. directed: where the text does not say it. What had to be changed or left out comes as a warning, or with strict as an error. Nothing in such a file is run or fetched."""
         if not isinstance(source, (bytes, bytearray, memoryview)):
             format = format or _format_of(str(source))
@@ -1529,6 +1532,134 @@ def patch_all():
         "torch": patch_torch(),
         "duckdb": patch_duckdb(),
     }
+
+
+# ---- code that nothing runs (SPEC 19.23). Here live functions are only looked at: their attributes, and what dis lists
+def _constant(v, inner, deep=0):
+    """a constant of a method as JSON; what JSON has no form for is an object with one name"""
+    if v is None or v is True or v is False:
+        return v
+    kind = type(v)
+    if kind is str:
+        try:
+            v.encode()
+            return v
+        except UnicodeEncodeError:
+            return {"text": v.encode("utf-8", "surrogatepass").hex()}
+    if kind is int:
+        return v if v.bit_length() <= 1024 else {"int": hex(v)}
+    if kind is float:
+        return v if v - v == 0 else {"float": repr(v)}
+    if kind is bytes:
+        return {"bytes": v.hex()}
+    if kind is complex:
+        return {"complex": [_constant(v.real, inner), _constant(v.imag, inner)]}
+    if v is Ellipsis:
+        return {"name": "Ellipsis"}
+    if deep < 50:
+        if kind is tuple:
+            return {"tuple": [_constant(x, inner, deep + 1) for x in v]}
+        if kind is frozenset:
+            return {"set": sorted((_constant(x, inner, deep + 1) for x in v), key=lambda x: json.dumps(x, sort_keys=True))}
+        if kind is slice:
+            return {"slice": [_constant(x, inner, deep + 1) for x in (v.start, v.stop, v.step)]}
+    if kind is type(_constant.__code__) and inner:
+        return {"method": inner(v)}
+    return {"unknown": kind.__name__}
+
+
+def _instructions(code):
+    """what dis lists, and the catches, with instructions counted from 0"""
+    import dis
+    named = set(dis.hasname) | set(dis.haslocal) | set(dis.hasfree)
+    book = dis.Bytecode(code)
+    ins = list(book)
+    at = {x.offset: k for k, x in enumerate(ins)}
+    out = []
+    for x in ins:
+        said = x.argval if x.opcode in named else None
+        effect = dis.stack_effect(x.opcode, x.arg if x.opcode in dis.hasarg else None, jump=False)
+        out.append([x.opname, x.arg or 0, list(said) if isinstance(said, tuple) else said, at.get(x.jump_target), x.line_number or 0, effect])
+    return out, [[at.get(e.start, len(ins)), at.get(e.end, len(ins)), at.get(e.target, len(ins)), e.depth, int(e.lasti)] for e in book.exception_entries]
+
+
+def code_of(what, source=False):
+    """A function, a method, a class or a code object -> its methods in words, for a column {"kind": "code", "values": [..]}.
+
+    Nothing is called, compiled or imported: the instructions that Python has already made are listed and written down as words of
+    Vcol. Nothing in Vcol can run them, and nothing turns them back into Python. Instructions of CPython 3.14 become words; with
+    another version, or for an instruction that is not known, a method keeps its name, its constants and the reason.
+    source=True: with the source text, where its file is still there."""
+    import sys
+    version = "%s %d.%d" % (sys.implementation.name, *sys.version_info[:2])
+    here = version == "cpython 3.14"
+    kind_of_code = type(_constant.__code__)
+    methods, todo = [], []
+
+    def add(code, about, text=None):
+        n, k = code.co_argcount, code.co_kwonlyargcount
+        about = dict(about, arguments=list(code.co_varnames[:n + k]), flags=code.co_flags, line=code.co_firstlineno)
+        if code.co_posonlyargcount:
+            about["positional only"] = code.co_posonlyargcount
+        if k:
+            about["keyword only"] = k
+        for bit, name in ((4, "rest"), (8, "keywords")):
+            if code.co_flags & bit:
+                about[name] = code.co_varnames[n + k + (name == "keywords" and code.co_flags & 4 != 0)]
+        for name, those in (("cells", code.co_cellvars), ("free", code.co_freevars)):
+            if those:
+                about[name] = list(those)
+        methods.append({"id": getattr(code, "co_qualname", code.co_name), "about": about})
+        if text is not None:
+            methods[-1]["source"] = text
+        todo.append(code)
+        return len(methods) - 1
+
+    def text_of(x):
+        if not source:
+            return None
+        import inspect as look
+        try:
+            return look.getsource(x)
+        except (OSError, TypeError):
+            return None
+
+    def function(f, about):
+        code = getattr(f, "__code__", None)
+        if type(code) is not kind_of_code:
+            return
+        for key, value in (("defaults", getattr(f, "__defaults__", None)), ("keyword defaults", getattr(f, "__kwdefaults__", None))):
+            if value:
+                about = dict(about, **{key: {k: _constant(v, None) for k, v in value.items()} if isinstance(value, dict) else [_constant(v, None) for v in value]})
+        add(code, about, text_of(f))
+
+    about = {"language": version, "python": "%d.%d.%d" % sys.version_info[:3]}
+    if isinstance(what, type):
+        about.update({"class": what.__qualname__, "module": what.__module__, "bases": ["%s.%s" % (b.__module__, b.__qualname__) for b in what.__bases__]})
+        for name, x in vars(what).items():
+            if isinstance(x, (staticmethod, classmethod)):
+                function(x.__func__, {"name": name, "as": type(x).__name__})
+            elif isinstance(x, property):
+                for part, f in (("get", x.fget), ("set", x.fset), ("delete", x.fdel)):
+                    if f is not None:
+                        function(f, {"name": name, "as": "property " + part})
+            else:
+                function(x, {"name": name})
+    elif type(what) is kind_of_code:
+        add(what, {})
+    else:
+        what = getattr(what, "__func__", what)
+        if type(getattr(what, "__code__", None)) is not kind_of_code:
+            raise TypeError("code_of takes a function, a class or a code object written in Python, not %r" % type(what).__name__)
+        about["module"] = getattr(what, "__module__", None)
+        function(what, {})
+    done = 0
+    while done < len(todo):                                    # a method inside of another always comes behind it
+        code, m = todo[done], methods[done]
+        m["constants"] = [_constant(v, lambda c: add(c, {})) for v in code.co_consts]
+        m["instructions"], m["catches"] = _instructions(code) if here else ([], [])
+        done += 1
+    return {"language": version, "about": about, "methods": methods}
 
 
 def inspect(path, profile=2):

@@ -3,7 +3,8 @@
 /* Reading a version 5 file: see w5read.h. A file is untrusted: every number in it is checked before use. */
 
 enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, KEYS, BASE, DELTA, STEP, FORMAT, LINK, REACH, KIND, SLOT, KEY, NODES, EDGES, SOURCE, TARGET, OUTS, INS, BACK, DIRECTED, MEMBERS, NODE, SIDE, DEPTH, PARTS, REF, RUNS = 37,
-       EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR, NROLES, NFAST = LINK };
+       EVENTS = 47, FUNCTIONS, VARIABLES, IS, ENTER, STAY, EXIT, RULE, EVENT, VALUE, AFTER, GUARD, ACTION, PRIORITY, INTERNAL, ABOUT, FOR,
+       NROLES = W5R_INNER + 1, NFAST = LINK };                       /* from 64 on: utils/graphs/code.c, by their names in vcol.h */
 #define T_TEXT 0x90
 #define T_JSON 0xEA
 #define T_YAML 0xEB
@@ -12,6 +13,7 @@ enum { VALUES, VALID, ENDS, UNITS, INDEX, UNIQUE, PATH, SKELETON, SHAPE, ORDER, 
 #define T_TREE 0xED
 #define T_GRAPH 0xEE
 #define T_MACHINE 0xEF
+#define T_CODE 0xF0
 #define T_DEC 0xC0004000u
 
 typedef struct { uint8_t *lb; uint64_t *le; uint8_t *ok; uint32_t n; int done; } Levels;
@@ -107,6 +109,8 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen);        /* 
 static int machine_rules(W5R *r, uint32_t i, char *err, size_t errlen);      /* utils/statemachine/statemachine.c */
 static int machine_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
+static int code_rules(W5R *r, uint32_t i, char *err, size_t errlen);         /* utils/graphs/code.c */
+static int code_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 /* parts, runs and ref: all three, below a column with one value per row of the nodes, edges or parts of a tree, a graph or a state machine (or below its validity or index column) */
 static const char *run_rules(const W5R *r, uint32_t i) {
     const V5Col *c = &r->c[i];
@@ -166,7 +170,8 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
     if (d == T_TREE) return tree_rules(r, i, err, errlen);
     if (d == T_GRAPH) return graph_rules(r, i, err, errlen);
     if (d == T_MACHINE) return machine_rules(r, i, err, errlen);
-    if (d == T_TABLE && (c->role == NODES || c->role == EDGES || c->role == MEMBERS || (c->role >= EVENTS && c->role <= VARIABLES))) return 0;      /* its graph or machine looks at it */
+    if (d == T_CODE) return code_rules(r, i, err, errlen);
+    if (d == T_TABLE && (c->role == NODES || c->role == EDGES || c->role == MEMBERS || (c->role >= EVENTS && c->role <= VARIABLES) || (c->role >= W5R_METHODS && c->role <= W5R_CONSTANTS))) return 0;      /* its graph, machine or code looks at it */
     if (by[PARTS] || by[RUNS] || by[REF]) { const char *no = run_rules(r, i); if (no) return rd_fail(err, errlen, "%s", no); }
     for (int q = LINK; q < NROLES; q++) NEED(!by[q] || q == PARTS || q == RUNS || q == REF, "a part of a tree, a graph or a machine outside of one");
     int stored = c->width && (c->parts || !c->rows || by[RUNS]);
@@ -293,7 +298,7 @@ const char *w5r_type_name(uint32_t d) {
     case 0x61: return "f2"; case 0x62: return "f4"; case 0x63: return "f8";
     case 0x70: case 0x71: case 0x72: return "char";
     case 0x90: return "text"; case 0xE1: return "image"; case 0xE2: return "video"; case 0xE3: return "audio"; case 0xE4: return "vector"; case 0xE5: return "matrix";
-    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree"; case 0xEE: return "graph"; case 0xEF: return "machine";
+    case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree"; case 0xEE: return "graph"; case 0xEF: return "machine"; case 0xF0: return "code";
     }
     return "unknown";
 }
@@ -767,6 +772,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
     o->valid = valid_of(r, i, start, count, err, errlen, &bad);
     if (bad) return -1;
     if (d == T_MACHINE) return machine_json(r, i, start, count, o, err, errlen);
+    if (d == T_CODE) return code_json(r, i, start, count, o, err, errlen);
     if (d == T_GRAPH) return graph_json(r, i, start, count, o, err, errlen);
     if (d == T_TREE) return tree_json(r, i, start, count, o, err, errlen);
     if (d == T_TABLE) return w5_tables(r, i, start, count, o, err, errlen);
@@ -952,5 +958,6 @@ const uint8_t *w5r_xtn(const W5R *r, uint64_t *len) { *len = r->xlen; return r->
 #undef T_TREE
 #undef T_GRAPH
 #undef T_MACHINE
+#undef T_CODE
 #undef T_DEC
 #undef NEED

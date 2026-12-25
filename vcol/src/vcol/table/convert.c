@@ -611,6 +611,7 @@ static inline uint32_t w5e_in_dtype(const W5In *c) {
     case W5I_TREE:     return W5T_TREE;
     case W5I_GRAPH:    return W5T_GRAPH;
     case W5I_MACHINE:  return W5T_MACHINE;
+    case W5I_CODE:     return W5T_CODE;
     case W5I_FILES:    return (uint32_t)c->arr.code; /* image, video or sound files: 0xE1 .. 0xE3, as the writer stores them */
     default:           return 0;
     }
@@ -1607,7 +1608,7 @@ static void sw_head(SwCol *c, const W5In *b) {
     PUT(arr.shape, s1); PUT(audio.shape, s2); PUT(name, b->name_len); PUT(key, b->key_len); PUT(types, b->types_len);
 #undef PUT
     c->h.valid = NULL; c->h.values = NULL; c->h.bytes = NULL; c->h.ends = NULL; c->h.codes = NULL; c->h.lbytes = NULL; c->h.lends = NULL; c->h.nlevels = 0;
-    c->h.tree = NULL; c->h.graph = NULL; c->h.machine = NULL;
+    c->h.tree = NULL; c->h.graph = NULL; c->h.machine = NULL; c->h.code = NULL;
     c->vary = b->arr.shapes != NULL; c->vary2 = b->audio.shapes != NULL;
     c->h.arr.data = c->h.audio.data = NULL; c->h.arr.shapes = c->h.audio.shapes = NULL;
 }

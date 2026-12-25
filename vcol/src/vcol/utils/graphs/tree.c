@@ -279,7 +279,7 @@ static const char *part_rules(const W5R *r, uint32_t i, int64_t s, uint64_t allo
         const V5Col *k = &r->c[j];
         uint32_t tl;
         (void)tail_of(r, j, &tl);
-        if (k->role >= NROLES || !(allowed >> k->role & 1)) { bad = "a part that a tree or a graph does not have there"; break; }
+        if (k->role >= 64 || !(allowed >> k->role & 1)) { bad = "a part that a tree or a graph does not have there"; break; }
         by[k->role]++;
         const int plain = k->dtype == k->elem && k->elem >= 0x50 && k->elem <= 0x53 && !k->rank && !tl && !k->nulls && (r->kstart[j] == r->kstart[j + 1] || (rd_kid(r, j, RUNS) >= 0 && k->role != VALID && k->role != ENDS));
         switch (k->role) {

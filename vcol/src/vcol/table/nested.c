@@ -2,8 +2,8 @@
  * with every type, in the order of the caller. Here: rows of a file -> the input of the writer, rows of several inputs one after the other, and whether two columns go together.
  * Part of vcol.c, which includes it after edit.c and versioning.c. */
 
-static int nested_type(uint32_t d) { return d >= W5T_TREE && d <= W5T_MACHINE; }
-static int nested_kind(int k) { return k == W5I_TREE || k == W5I_GRAPH || k == W5I_MACHINE; }
+static int nested_type(uint32_t d) { return d >= W5T_TREE && d <= W5T_CODE; }
+static int nested_kind(int k) { return k == W5I_TREE || k == W5I_GRAPH || k == W5I_MACHINE || k == W5I_CODE; }
 static int native_rows(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen);
 
 /* ---------------------------------------------------------------- from a file */
@@ -144,13 +144,29 @@ static int machine_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Ke
     return fields_in(r, t[W5SM_STATES], first[W5SM_STATES], s, NULL, &q->state_fields, &q->n_state_fields, k, err, errlen)
         || fields_in(r, t[W5SM_TRANSITIONS], first[W5SM_TRANSITIONS], e, back, &q->transition_fields, &q->n_transition_fields, k, err, errlen) ? -1 : 0;
 }
+static int code_in(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    W5Code c;
+    if (code_load(r, i, at, n, &c, err, errlen)) return -1;
+    W5CodeIn *q = (W5CodeIn *)kalloc(k, sizeof *q);
+    memset(q, 0, sizeof *q);
+    uint64_t total[W5C_PARTS] = {0}, first[W5C_PARTS] = {0};
+    int t[W5C_PARTS], bad = 0;
+    for (int p = 0; p < W5C_PARTS; p++) { t[p] = rd_kid(r, i, CODE_ROLE[p]); total[p] = n ? c.ends[p][n - 1] : 0; q->ends[p] = (const uint64_t *)kdup(k, c.ends[p], n * 8); bad |= first_of(r, t[p], at, n, &first[p], err, errlen); }
+    q->to = (const uint64_t *)kdup(k, c.to, total[W5C_METHODS] * 32); q->word = (const uint64_t *)kdup(k, c.word, total[W5C_WORDS] * 8); q->line = c.line ? (const uint64_t *)kdup(k, c.line, total[W5C_WORDS] * 8) : NULL;
+    q->catches = (const uint64_t *)kdup(k, c.catches, total[W5C_CATCHES] * 40); q->inner = (const int64_t *)kdup(k, c.inner, total[W5C_CONSTANTS] * 8);
+    o->kind = W5I_CODE; o->rows = n; o->code = q; o->valid = c.valid ? (const uint8_t *)kdup(k, c.valid, n) : NULL;
+    w5c_free(&c);
+    const struct { int p, role; const W5In **to; } get[] = {{-1, ABOUT, &q->about}, {W5C_METHODS, KEY, &q->name}, {W5C_METHODS, ABOUT, &q->method_about}, {W5C_METHODS, W5R_SOURCE_TEXT, &q->source}, {W5C_NAMES, KEY, &q->names}, {W5C_CONSTANTS, ABOUT, &q->constant}};
+    for (unsigned z = 0; !bad && z < sizeof get / sizeof *get; z++) { const int p = get[z].p; bad = child_in(r, p < 0 ? (int)i : t[p], get[z].role, p < 0 ? at : first[p], p < 0 ? n : total[p], NULL, get[z].to, k, err, errlen); }
+    return bad ? -1 : 0;
+}
 static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char *err, size_t errlen);
 /* rows of one stored column; more than the reader takes at once in pieces */
 static int native_rows(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     const uint32_t d = r->c[i].dtype;
     memset(o, 0, sizeof *o);
     char e[400] = "";
-    if (!(d == W5T_TREE ? tree_in : d == W5T_GRAPH ? graph_in : machine_in)(r, i, at, n, o, k, e, sizeof e)) return 0;
+    if (!(d == W5T_TREE ? tree_in : d == W5T_GRAPH ? graph_in : d == W5T_MACHINE ? machine_in : code_in)(r, i, at, n, o, k, e, sizeof e)) return 0;
     if (n < 2 || !strstr(e, "larger than the limit")) return edit_fail(err, errlen, "%s", e);
     W5In *x = (W5In *)kalloc(k, 2 * sizeof *x);
     if (native_rows(r, i, at, n / 2, &x[0], k, err, errlen) || native_rows(r, i, at + n / 2, n - n / 2, &x[1], k, err, errlen)) return -1;
@@ -199,6 +215,7 @@ static int null_rows(const W5In *c, uint64_t n, W5In *o, W5Keep *k, char *err, s
     for (int q = 0; q < 2; q++) { a[q]->data = z; a[q]->shape = NULL; a[q]->shapes = (const uint32_t *)(const void *)z; }
     if (c->kind == W5I_GRAPH) { W5GraphIn *g = (W5GraphIn *)kdup(k, o->graph, sizeof *g); g->node_ends = g->edge_ends = (const uint64_t *)(const void *)z; g->start = (const int64_t *)(const void *)z; o->graph = g; }
     if (c->kind == W5I_MACHINE) { W5MachineIn *m = (W5MachineIn *)kdup(k, o->machine, sizeof *m); for (int p = 0; p < W5SM_PARTS; p++) m->ends[p] = (const uint64_t *)(const void *)z; o->machine = m; }
+    if (c->kind == W5I_CODE) { W5CodeIn *m = (W5CodeIn *)kdup(k, o->code, sizeof *m); for (int p = 0; p < W5C_PARTS; p++) m->ends[p] = (const uint64_t *)(const void *)z; m->about = NULL; o->code = m; }
     return 0;
 }
 /* the columns c[q] with rows[q] rows each -> one; c[q] NULL: nulls. need: what they are, when a missing one is an error. NULL in *o: nobody has it */
@@ -342,7 +359,7 @@ static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char
     for (uint32_t q = 0; q < n; q++) {
         const W5In *a = p[q].c;
         const uint64_t m = p[q].b - p[q].a;
-        if (a->kind != kind || !(kind == W5I_TREE ? (const void *)a->tree : kind == W5I_GRAPH ? (const void *)a->graph : (const void *)a->machine)) return edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)p[0].c->name_len, p[0].c->name);
+        if (a->kind != kind || !(kind == W5I_TREE ? (const void *)a->tree : kind == W5I_GRAPH ? (const void *)a->graph : kind == W5I_MACHINE ? (const void *)a->machine : (const void *)a->code)) return edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)p[0].c->name_len, p[0].c->name);
         if (!p[q].a && m == a->rows) x[q] = *a;
         else {
             uint64_t *at = (uint64_t *)edit_xmalloc(m * 8 + 8);
@@ -432,6 +449,21 @@ static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char
         for (uint32_t q = 0; q < n; q++) f[q] = (Fields){x[q].graph->edge_fields, x[q].graph->n_edge_fields};
         if (join_fields(f, each[1], n, &t->edge_fields, &t->n_edge_fields, k, err, errlen)) goto out;
         o->graph = t;
+#undef from
+    } else if (kind == W5I_CODE) {
+#define from code
+        W5CodeIn *t = (W5CodeIn *)kdup(k, x[0].code, sizeof *t);
+        uint64_t *of_row = (uint64_t *)kalloc(k, (n + 1) * 8);
+        for (uint32_t q = 0; q < n; q++) of_row[q] = x[q].rows;
+        for (int z = 0; z < W5C_PARTS; z++) { for (uint32_t q = 0; q < n; q++) e[q] = x[q].code->ends[z]; t->ends[z] = join_ends(e, x, n, rows, each[z], k); }
+        PLAIN(t, to, each[W5C_METHODS], 32, 0); PLAIN(t, word, each[W5C_WORDS], 8, 0); PLAIN(t, line, each[W5C_WORDS], 8, 0); PLAIN(t, catches, each[W5C_CATCHES], 40, 0); PLAIN(t, inner, each[W5C_CONSTANTS], 8, 0xFF);
+        EACH(x[q].code->about); if (join_cols(c, of_row, n, NULL, &t->about, k, err, errlen)) goto out;
+        EACH(x[q].code->name); if (join_cols(c, each[W5C_METHODS], n, NULL, &t->name, k, err, errlen)) goto out;
+        EACH(x[q].code->method_about); if (join_cols(c, each[W5C_METHODS], n, NULL, &t->method_about, k, err, errlen)) goto out;
+        EACH(x[q].code->source); if (join_cols(c, each[W5C_METHODS], n, NULL, &t->source, k, err, errlen)) goto out;
+        EACH(x[q].code->names); if (join_cols(c, each[W5C_NAMES], n, NULL, &t->names, k, err, errlen)) goto out;
+        EACH(x[q].code->constant); if (join_cols(c, each[W5C_CONSTANTS], n, NULL, &t->constant, k, err, errlen)) goto out;
+        o->code = t;
 #undef from
     } else {
 #define from machine
@@ -525,6 +557,7 @@ static int nested_like(const W5In *a, const W5In *b) {
         return x && y && x->form == y->form && (x->given == W5G_MEMBERS) == (y->given == W5G_MEMBERS) && fields_like(x->member_fields, x->n_member_fields, y->member_fields, y->n_member_fields) && x->directed == y->directed && cols_like(x->node_kind, y->node_kind) && cols_like(x->node_key, y->node_key) && cols_like(x->edge_kind, y->edge_kind) && cols_like(x->edge_key, y->edge_key)
             && fields_like(x->node_fields, x->n_node_fields, y->node_fields, y->n_node_fields) && fields_like(x->edge_fields, x->n_edge_fields, y->edge_fields, y->n_edge_fields);
     }
+    if (a->kind == W5I_CODE) return a->code && b->code;
     const W5MachineIn *x = a->machine, *y = b->machine;
     return x && y && x->unfit == y->unfit && x->failed == y->failed && cols_like(x->value, y->value) && fields_like(x->state_fields, x->n_state_fields, y->state_fields, y->n_state_fields) && fields_like(x->transition_fields, x->n_transition_fields, y->transition_fields, y->n_transition_fields);
 }
@@ -558,6 +591,13 @@ static void in_own(W5In *c, W5Keep *k) {
         if (m->ends[W5SM_FUNCTIONS]) ONE(m->function_name);
         if (m->ends[W5SM_VARIABLES]) { ONE(m->variable_name); ONE(m->variable_start); }
     }
+    if (c->kind == W5I_CODE) {
+        const W5CodeIn *t = c->code;
+        ONE(t->about);
+        if (t->ends[W5C_METHODS]) { ONE(t->name); ONE(t->method_about); ONE(t->source); }
+        if (t->ends[W5C_NAMES]) ONE(t->names);
+        if (t->ends[W5C_CONSTANTS]) ONE(t->constant);
+    }
 #undef ONE
 #undef ALL
 }
@@ -580,6 +620,7 @@ static uint64_t nested_bytes(const W5In *c) {
     if (c->kind == W5I_TREE && c->tree) { b = c->ends[last] * 8; ADD(c->tree->key); ADDS(c->tree->fields, c->tree->nfields); }
     if (c->kind == W5I_GRAPH && c->graph) { const W5GraphIn *g = c->graph; b = g->edge_ends[last] * 16 + g->node_ends[last]; ADD(g->node_key); ADD(g->edge_key); ADDS(g->node_fields, g->n_node_fields); ADDS(g->edge_fields, g->n_edge_fields); if (g->given == W5G_MEMBERS && g->edge_ends[last] && g->member_ends) b += g->member_ends[g->edge_ends[last] - 1] * 9; ADDS(g->member_fields, g->n_member_fields); }
     if (c->kind == W5I_MACHINE && c->machine) { const W5MachineIn *m = c->machine; b = m->ends[0][last] * 32 + (m->ends[1] ? m->ends[1][last] * 60 : 0); ADD(m->state_name); ADDS(m->state_fields, m->n_state_fields); ADDS(m->transition_fields, m->n_transition_fields); }
+    if (c->kind == W5I_CODE && c->code) { const W5CodeIn *t = c->code; for (int p = 0; p < W5C_PARTS; p++) if (t->ends[p]) b += t->ends[p][last] * (p == W5C_METHODS ? 32 : 8); ADD(t->about); ADD(t->name); ADD(t->source); ADD(t->names); ADD(t->constant); }
 #undef ADD
 #undef ADDS
     return b;

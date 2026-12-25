@@ -42,7 +42,7 @@ static int c_stdin_file(char **out, int *kind) {
     return CX_OK;
 }
 /* --names source=from,target=to,.. and the other options for trees and graphs. names holds the texts */
-#define C_FILES "graphml, node-link, mtx, nested, newick, nexus"
+#define C_FILES "graphml, node-link, mtx, nested, newick, nexus, objects (or pickle, marshal, java, v8, gob)"
 static int c_file_opt(const CArgs *a, W5FileOpt *o, CNames *names) {
     const struct { const char *word; const char **to; } role[] = {{"id", &o->id}, {"source", &o->source}, {"target", &o->target}, {"parent", &o->parent}, {"nodes", &o->nodes}, {"edges", &o->edges}, {"children", &o->children}, {"weight", &o->weight}, {"name", &o->name}, {"length", &o->length}};
     memset(o, 0, sizeof *o);

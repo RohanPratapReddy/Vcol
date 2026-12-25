@@ -1168,7 +1168,7 @@ static uint64_t in_bytes(const W5In *c) {
         if (c->kind == W5I_CLIPS) { s = arr_starts(&c->audio, n, c->valid); b += s[n] * (uint64_t)c->audio.ew; free(s); }
         return b;
     }
-    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: return nested_bytes(c);
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: case W5I_CODE: return nested_bytes(c);
     default: return c->ends[n - 1];
     }
 }
@@ -1472,7 +1472,7 @@ static int same_input(const W5In *a, const W5In *b) {
     case W5I_FILES: return a->arr.code == b->arr.code;
     case W5I_CLIPS: return ARR_AS(a->arr, b->arr) && ARR_AS(a->audio, b->audio) && a->has_fps == b->has_fps && a->has_rate == b->has_rate && a->fps == b->fps && a->sample_rate == b->sample_rate;
     case W5I_ARRAY: return ARR_AS(a->arr, b->arr);
-    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: return nested_like(a, b);
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: case W5I_CODE: return nested_like(a, b);
     case W5I_TABLE: return a->types_len == b->types_len && (!a->types_len || !memcmp(a->types, b->types, a->types_len));
     }
     return 1;

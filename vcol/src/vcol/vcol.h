@@ -1771,11 +1771,12 @@ uint32_t w5_steps(const uint8_t *p, uint32_t n, uint32_t *at, uint32_t *len);
 /* The columns a user gives -> the stored columns and row spaces of a version 5 file (SPEC.md 19.3 to 19.5, 19.11).
  * The input refers to the caller's memory; nothing is copied until the stored columns are made. */
 
-enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE, W5I_GRAPH, W5I_MACHINE };
+enum { W5I_NUMBERS, W5I_DATETIME, W5I_TEXT, W5I_CHAR, W5I_DECIMAL, W5I_LABELS, W5I_DOCS, W5I_TABLE, W5I_ARRAY, W5I_FILES, W5I_CLIPS, W5I_URL, W5I_EMAIL, W5I_PHONE, W5I_TREE, W5I_GRAPH, W5I_MACHINE, W5I_CODE };
 enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PATH, W5R_SKELETON, W5R_SHAPE, W5R_ORDER, W5R_KEYS, W5R_BASE, W5R_DELTA, W5R_STEP, W5R_FORMAT,
        W5R_LINK, W5R_REACH, W5R_KIND, W5R_SLOT, W5R_KEY, W5R_NODES, W5R_EDGES, W5R_SOURCE, W5R_TARGET, W5R_OUT, W5R_IN, W5R_BACK, W5R_DIRECTED, W5R_MEMBERS, W5R_NODE, W5R_SIDE, W5R_DEPTH, W5R_PARTS, W5R_REF, W5R_RUNS = 37,      /* from LINK on: trees and graphs */
        W5R_EVENTS = 47, W5R_FUNCTIONS, W5R_VARIABLES, W5R_IS, W5R_ENTER, W5R_STAY, W5R_EXIT, W5R_RULE, W5R_EVENT, W5R_VALUE, W5R_AFTER, W5R_GUARD, W5R_ACTION, W5R_PRIORITY, W5R_INTERNAL,
-       W5R_ABOUT, W5R_FOR };                    /* state machines */
+       W5R_ABOUT, W5R_FOR,                      /* state machines */
+       W5R_METHODS, W5R_WORDS, W5R_CATCHES, W5R_NAMES, W5R_CONSTANTS, W5R_WORD, W5R_LINE, W5R_TO_WORDS, W5R_TO_CATCHES, W5R_TO_NAMES, W5R_TO_CONSTANTS, W5R_FROM, W5R_UNTIL, W5R_HANDLER, W5R_PILE, W5R_SOURCE_TEXT, W5R_INNER };      /* code */
 #define W5T_TEXT 0x90
 #define W5T_JSON 0xEA
 #define W5T_YAML 0xEB
@@ -1784,6 +1785,7 @@ enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PA
 #define W5T_TREE 0xED
 #define W5T_GRAPH 0xEE
 #define W5T_MACHINE 0xEF
+#define W5T_CODE 0xF0
 #define W5T_DECIMAL 0xC0004000u
 
 typedef struct {
@@ -1814,7 +1816,8 @@ typedef struct {
     const struct W5TreeIn *tree;                /* trees: utils/graphs/graph.h */
     const struct W5GraphIn *graph;              /* graphs, the same */
     const struct W5MachineIn *machine;          /* state machines: utils/statemachine/statemachine.h */
-    const uint8_t *text; const uint64_t *text_ends;    /* of these three, when they were read from a file: the values as JSON, to look at. The writer does not need them */
+    const struct W5CodeIn *code;                /* code, which nothing runs: utils/graphs/code.h */
+    const uint8_t *text; const uint64_t *text_ends;    /* of these four, when they were read from a file: the values as JSON, to look at. The writer does not need them */
 } W5In;
 
 typedef struct W5B W5B;
@@ -2098,7 +2101,7 @@ uint8_t *w5_read_verified(const char *path, const char *public_path, const char 
 /* the columns of a CSV file (header row; types inferred: bool, i8, f8, datetime, text; an empty cell is null) or a JSON lines file (one object per line;
  * nested values make a json column). The memory stays in *keep. -> number of columns, or -1 */
 int w5_read_csv(const char *path, W5In **cols, uint32_t *n, W5Keep *keep, char *err, size_t errlen);
-/* trees, graphs or state machines (kind: W5I_TREE, W5I_GRAPH, W5I_MACHINE) from JSON, one text per row, in the shapes in which Vcol shows them (SPEC 19.16 to 19.18). The types of the
+/* trees, graphs, state machines or code (kind: W5I_TREE, W5I_GRAPH, W5I_MACHINE, W5I_CODE) from JSON, one text per row, in the shapes in which Vcol shows them (SPEC 19.16 to 19.18, 19.23). The types of the
  * fields come from their values, or from types: a JSON object {"field": "i8".."u64", "f32", "f64", "bool", "text" or "json"}, NULL: none given; "nodes.field" where two parts have the name */
 int w5_nested_json(const W5In *texts, int kind, const char *types, size_t types_len, W5In *o, W5Keep *keep, char *err, size_t errlen);
 int w5_read_jsonl(const char *path, W5In **cols, uint32_t *n, W5Keep *keep, char *err, size_t errlen);

@@ -325,10 +325,10 @@ static void vu_val(const W5In *c, W5Val *v) {
         for (uint32_t j = 0; c->arr.shape && j < v->ndim && j < 8; j++) v->shape[j] = c->arr.shape[j];
         break;
     case W5I_CLIPS: break;                                           /* kind 0: w5v_json refuses it */
-    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE:
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: case W5I_CODE:
         if (!c->text) break;                                         /* those of a caller, not from a file */
         v->kind = W5V_BYTES; v->json = 1; v->bytes = (uint8_t *)(uintptr_t)c->text; v->ends = (uint64_t *)(uintptr_t)c->text_ends;
-        v->dtype = c->kind == W5I_TREE ? W5T_TREE : c->kind == W5I_GRAPH ? W5T_GRAPH : W5T_MACHINE;
+        v->dtype = c->kind == W5I_TREE ? W5T_TREE : c->kind == W5I_GRAPH ? W5T_GRAPH : c->kind == W5I_MACHINE ? W5T_MACHINE : W5T_CODE;
         break;
     default:
         v->kind = W5V_BYTES; v->bytes = (uint8_t *)(uintptr_t)c->bytes; v->ends = (uint64_t *)(uintptr_t)c->ends;

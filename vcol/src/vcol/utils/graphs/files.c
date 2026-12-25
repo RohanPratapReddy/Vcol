@@ -7,7 +7,7 @@
  *   Newick             G. Olsen's grammar of 1990 and J. Felsenstein's page; NEXUS: its TREES block
  *   DOT                graphviz.org/doc/info/lang.html, only written */
 
-typedef struct { const uint8_t *s; uint64_t n; const W5FileOpt *o; NjGraph g; NjTree t; NjInner about; NjPart row; WJBuf notes; uint64_t lost; char *err; size_t errlen; uint8_t *was; int hyper; } NjFile;      /* row: data of the graph itself, one row for each; was: the directions before nf_unmix and nf_unwide; hyper: its edges are to have members */
+typedef struct { const uint8_t *s; uint64_t n; const W5FileOpt *o; NjGraph g; NjTree t; NjInner about; NjPart row; WJBuf notes; uint64_t lost; char *err; size_t errlen; uint8_t *was; int hyper; WJBuf blob; uint64_t *blob_ends, nblob, capblob, blobs; uint8_t *blob_is; } NjFile;      /* row: data of the graph itself, one row for each; was: the directions before nf_unmix and nf_unwide; hyper: its edges are to have members */
 
 /* what the other format has no place for: said, or with strict an error */
 static int nf_note(NjFile *f, const char *fmt, ...) {
@@ -1814,9 +1814,11 @@ out:
 /* ---------------------------------------------------------------- from outside */
 
 static const struct { const char *word, *end[4]; int tree; } NF[] = {{NULL, {NULL}, 0}, {"graphml", {".graphml", NULL}, 0}, {"node-link", {NULL}, 0}, {"mtx", {".mtx", NULL}, 0}, {"nested", {NULL}, 1}, {"newick", {".nwk", ".newick", ".tree", NULL}, 1},
-    {"nexus", {".nex", ".nexus", ".nxs", NULL}, 1}, {"dot", {".dot", ".gv", NULL}, 2}, {"edges", {NULL}, 0}, {"nodes", {NULL}, 0}, {"parents", {NULL}, 1}};
+    {"nexus", {".nex", ".nexus", ".nxs", NULL}, 1}, {"dot", {".dot", ".gv", NULL}, 2}, {"edges", {NULL}, 0}, {"nodes", {NULL}, 0}, {"parents", {NULL}, 1},
+    {"objects", {NULL}, 0}, {"pickle", {".pkl", ".pickle", NULL}, 0}, {"marshal", {".pyc", NULL}, 0}, {"java", {".ser", NULL}, 0}, {"v8", {".v8", NULL}, 0}, {"gob", {".gob", NULL}, 0}};
+static int so_in(NjFile *f, int format);                               /* utils/graphs/pickle.c */
 int w5_file_format(const char *word, const char *path) {
-    for (int k = 1; k <= W5FILE_PARENTS; k++) {
+    for (int k = 1; k <= W5FILE_GOB; k++) {
         if (word && !strcmp(word, NF[k].word)) return k;
         size_t n = !word && path ? strlen(path) : 0;
         if (n > 3 && !memcmp(path + n - 3, ".gz", 3)) n -= 3; else if (n > 4 && !memcmp(path + n - 4, ".zst", 4)) n -= 4;
@@ -1824,7 +1826,7 @@ int w5_file_format(const char *word, const char *path) {
     }
     return W5FILE_NONE;
 }
-int w5_file_is_tree(int format) { return format > 0 && format <= W5FILE_PARENTS ? NF[format].tree : 0; }
+int w5_file_is_tree(int format) { return format > 0 && format <= W5FILE_GOB ? NF[format].tree : 0; }
 /* gzip and zstd around a text, up to the limit of memory */
 static int nf_open(const uint8_t **s, uint64_t *n, WJBuf *own, char *err, size_t errlen) {
     const uint64_t most = default_limit() / 4;
@@ -1874,7 +1876,7 @@ static void nf_begin(NjFile *f, const W5FileOpt *o, char *err, size_t errlen) {
 }
 static void nf_end(NjFile *f, char **notes) {
     if (notes) { *notes = NULL; if (f->notes.n) *notes = nf_dup(f->notes.p, f->notes.n); }
-    nj_graph_free(&f->g); nj_tree_free(&f->t); nj_free(&f->row); free(f->notes.p); free(f->was);
+    nj_graph_free(&f->g); nj_tree_free(&f->t); nj_free(&f->row); free(f->notes.p); free(f->was); free(f->blob.p); free(f->blob_ends); free(f->blob_is);
 }
 int w5_graph_parse(int format, const uint8_t *text, uint64_t n, const W5FileOpt *opt, W5In *o, uint32_t *ncols, W5Keep *keep, char **notes, char *err, size_t errlen) {
     NjFile f; nf_begin(&f, opt, err, errlen);
@@ -1883,7 +1885,7 @@ int w5_graph_parse(int format, const uint8_t *text, uint64_t n, const W5FileOpt 
     *ncols = 0; memset(o, 0, 2 * sizeof *o);
     f.s = text; f.n = n;
     if (nf_open(&f.s, &f.n, &own, err, errlen)) goto out;
-    if (format != W5FILE_GRAPHML) { if (f.n >= 3 && !memcmp(f.s, "\xEF\xBB\xBF", 3)) { f.s += 3; f.n -= 3; } if (!wj_utf8(f.s, f.n)) { edit_fail(err, errlen, "the text is not UTF-8"); goto out; } }
+    if (format != W5FILE_GRAPHML && format < W5FILE_OBJECTS) { if (f.n >= 3 && !memcmp(f.s, "\xEF\xBB\xBF", 3)) { f.s += 3; f.n -= 3; } if (!wj_utf8(f.s, f.n)) { edit_fail(err, errlen, "the text is not UTF-8"); goto out; } }
     switch (format) {
     case W5FILE_GRAPHML: rc = graphml_in(&f); if (!rc) { nf_mix(&f.g); rc = nf_wide(&f); } break;
     case W5FILE_NODELINK: rc = nodelink_in(&f); break;
@@ -1891,6 +1893,7 @@ int w5_graph_parse(int format, const uint8_t *text, uint64_t n, const W5FileOpt 
     case W5FILE_NESTED: rc = nested_in(&f); break;
     case W5FILE_NEWICK: rc = newick_in(&f); break;
     case W5FILE_NEXUS: rc = nexus_in(&f); break;
+    case W5FILE_OBJECTS: case W5FILE_PICKLE: case W5FILE_MARSHAL: case W5FILE_JAVA: case W5FILE_V8: case W5FILE_GOB: rc = so_in(&f, format); break;
     default: edit_fail(err, errlen, format == W5FILE_DOT ? "DOT files are written, not read" : "this is no format of a text with trees or graphs");
     }
     if (rc) goto out;
@@ -1898,6 +1901,15 @@ int w5_graph_parse(int format, const uint8_t *text, uint64_t n, const W5FileOpt 
     f.row.rows = tree ? f.t.rows : f.g.rows;
     if (f.g.wide < 0) f.g.wide = 0;
     if (tree ? nj_tree_done(&f.t, NULL, -1, &o[0], keep, err, errlen) : nj_graph_done(&f.g, NULL, -1, &o[0], keep, err, errlen)) { rc = -1; goto out; }
+    if (f.blobs) {                                                      /* the bytes of arrays: a field of the nodes, stored as files are */
+        W5GraphIn *g = (W5GraphIn *)(uintptr_t)o[0].graph; const uint32_t m = g->n_node_fields; const uint64_t nodes = f.nblob;
+        W5In *x = (W5In *)kalloc(keep, (m + 1) * sizeof *x);
+        if (m) memcpy(x, g->node_fields, m * sizeof *x);
+        memset(&x[m], 0, sizeof *x);
+        x[m].name = (const uint8_t *)"data"; x[m].name_len = 4; x[m].kind = W5I_FILES; x[m].arr.code = 0xE1; x[m].rows = nodes;
+        x[m].bytes = (const uint8_t *)kdup(keep, f.blob.p ? (const void *)f.blob.p : "", f.blob.n); x[m].ends = (const uint64_t *)kdup(keep, f.blob_ends, nodes * 8); x[m].valid = (const uint8_t *)kdup(keep, f.blob_is, nodes);
+        g->node_fields = x; g->n_node_fields = m + 1;
+    }
     o[0].name = (const uint8_t *)(tree ? "tree" : "graph"); o[0].name_len = tree ? 4 : 5;
     *ncols = 1;
     if (f.row.n) {                                                      /* data of the graph itself: a column of JSON objects beside it */

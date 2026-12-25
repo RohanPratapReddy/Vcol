@@ -702,7 +702,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         uint64_t o = 4 + i * e, ln = v5c_num(c, ct, o + iw, nw);
         uint32_t dtype = widen(v5c_num(c, ct, o + iw + nw, dw), dw);
         NEED(c, v5c_num(c, ct, o, iw) == i && v5c_num(c, names, pos2, iw) == i && ln > 0 && ln < 65536, "bad column entry");
-        NEED(c, WIDTH(dtype) || dtype == 0x90 || (dtype >= 0xE1 && dtype <= 0xEF) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
+        NEED(c, WIDTH(dtype) || dtype == 0x90 || (dtype >= 0xE1 && dtype <= 0xF0) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
         V5cBuf name = sub(names, pos2 + iw, pos2 + iw + ln);
         pos2 += iw + ln;
         NEED(c, 40 * i + 40 <= cm.n, "truncated structure");
@@ -710,7 +710,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         uint64_t ident = v5c_le(x, 4), parent = v5c_le(x + 4, 4), space = v5c_le(x + 8, 4), elem = v5c_le(x + 12, 4), nulls = v5c_le(x + 24, 8), xo = v5c_le(x + 32, 4), xl = v5c_le(x + 36, 4);
         unsigned role = x[16], rank = x[17], quality = x[18], order = x[19];
         NEED(c, (dtype != 0x90 && dtype != 0xEA && dtype != 0xEB) || !elem, "a text column with numbers of its own");
-        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 33 || role == 37 || (role >= 47 && role <= 63)) && rank <= 8 && quality <= 5 && order <= 2 &&
+        NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 33 || role == 37 || (role >= 47 && role <= 80)) && rank <= 8 && quality <= 5 && order <= 2 &&
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
         uint64_t width = WIDTH((uint32_t)elem), rows = f->spaces[space][1];
@@ -1688,7 +1688,7 @@ static void tree_keys(V5cCtx *c, const uint8_t *v, const uint8_t *b, const uint6
 typedef struct { const uint8_t *valid, *bytes; uint64_t *from, *len; } Keys;      /* from NULL: there are none */
 static Keys keys_of(V5cCtx *c, V5cFile *f, uint32_t col, uint64_t total) {
     Keys o = {NULL, NULL, NULL, NULL};
-    uint32_t part[64];
+    uint32_t part[96];                                                 /* roles end at 80 */
     if (col == NONE) return o;
     memset(part, 0xFF, sizeof part);
     for (uint32_t i = 0; i < f->nc; i++) if (f->cols[i].c.parent == col) part[f->cols[i].c.role] = i;
@@ -2184,6 +2184,180 @@ static void machine_column(V5cCtx *c, V5cFile *f, uint32_t t) {
     for (int p = 0; p < NP; p++) NEED(c, from[p] == total[p], "machine: parts of no machine");
     NEED(c, nulls == q->nulls, "machine: null count");
 }
+/* ---------------------------------------------------------------- code: SPEC 19.23. Its words are looked at here with a table and a verifier of their own; nothing runs them */
+
+typedef struct { uint8_t op, kind; uint8_t t0, tn, l0, ln; char num, flow; } CodeWord;      /* takes t0 + tn * number, leaves l0 + ln * number */
+/* num: 0 zero, n a name, k a constant, * any, j a distance, d 1 .. 1000, m to 65536, 1 2 3 at most that, s 2 or 3, h to 15, r 24 bits, c 1 .. 3, p one bit of 1 .. 16, b to 255. flow: . goes on, ? goes on or away, > goes away, x ends */
+static const CodeWord CODE_WORD[] = {
+    {0x01, 0, 0, 0, 0, 0, '0', '.'}, {0x02, 0, 0, 0, 1, 0, 'k', '.'}, {0x03, 0, 0, 0, 1, 0, '*', '.'},
+    {0x04, 0, 0, 0, 1, 0, '0', '.'}, {0x04, 1, 0, 0, 1, 0, '0', '.'}, {0x04, 2, 0, 0, 1, 0, '0', '.'}, {0x04, 3, 0, 0, 1, 0, '0', '.'}, {0x04, 4, 0, 0, 1, 0, '0', '.'}, {0x04, 5, 0, 0, 1, 0, '0', '.'}, {0x04, 6, 0, 0, 1, 0, '0', '.'},
+    {0x10, 0, 0, 0, 1, 0, 'n', '.'}, {0x10, 1, 0, 0, 1, 0, 'n', '.'}, {0x10, 2, 0, 0, 1, 0, 'n', '.'}, {0x10, 3, 0, 0, 1, 0, 'n', '.'}, {0x10, 4, 1, 0, 1, 0, 'n', '.'}, {0x10, 5, 1, 0, 2, 0, 'n', '.'}, {0x10, 6, 2, 0, 1, 0, '0', '.'},
+    {0x10, 7, 3, 0, 1, 0, '0', '.'}, {0x10, 8, 3, 0, 1, 0, 'n', '.'}, {0x10, 9, 3, 0, 2, 0, 'n', '.'}, {0x10, 10, 1, 0, 2, 0, '3', '.'}, {0x10, 11, 0, 0, 1, 0, '0', '.'}, {0x10, 12, 1, 0, 1, 0, 'n', '.'}, {0x10, 13, 1, 0, 1, 0, 'n', '.'},
+    {0x11, 0, 1, 0, 0, 0, 'n', '.'}, {0x11, 1, 1, 0, 0, 0, 'n', '.'}, {0x11, 2, 1, 0, 0, 0, 'n', '.'}, {0x11, 3, 1, 0, 0, 0, 'n', '.'}, {0x11, 4, 2, 0, 0, 0, 'n', '.'}, {0x11, 6, 3, 0, 0, 0, '0', '.'}, {0x11, 7, 4, 0, 0, 0, '0', '.'},
+    {0x12, 0, 0, 0, 0, 0, 'n', '.'}, {0x12, 1, 0, 0, 0, 0, 'n', '.'}, {0x12, 2, 0, 0, 0, 0, 'n', '.'}, {0x12, 3, 0, 0, 0, 0, 'n', '.'}, {0x12, 4, 1, 0, 0, 0, 'n', '.'}, {0x12, 6, 2, 0, 0, 0, '0', '.'}, {0x13, 0, 0, 0, 1, 0, 'n', '.'},
+    {0x18, 0, 1, 0, 0, 0, '0', '.'}, {0x18, 1, 1, 0, 0, 0, '0', '.'}, {0x18, 2, 1, 0, 0, 0, '0', '.'}, {0x19, 0, 0, 1, 1, 1, 'd', '.'}, {0x1A, 0, 0, 1, 0, 1, 'd', '.'},
+    {0x21, 0, 1, 0, 1, 0, '0', '.'}, {0x21, 1, 1, 0, 1, 0, '0', '.'}, {0x21, 2, 1, 0, 1, 0, '0', '.'}, {0x21, 3, 1, 0, 1, 0, '0', '.'},
+    {0x28, 0, 0, 1, 1, 0, 'm', '.'}, {0x28, 1, 0, 1, 1, 0, 'm', '.'}, {0x28, 2, 0, 1, 1, 0, 'm', '.'}, {0x28, 3, 0, 2, 1, 0, 'm', '.'}, {0x28, 4, 0, 1, 1, 0, 'm', '.'}, {0x28, 5, 0, 1, 1, 0, 's', '.'}, {0x28, 6, 2, 0, 1, 0, '0', '.'}, {0x28, 7, 2, 0, 1, 0, 'h', '.'},
+    {0x29, 0, 1, 1, 0, 1, 'd', '.'}, {0x29, 1, 1, 1, 0, 1, 'd', '.'}, {0x29, 2, 2, 1, 0, 1, 'd', '.'}, {0x29, 3, 1, 1, 0, 1, 'd', '.'}, {0x29, 4, 1, 1, 0, 1, 'd', '.'}, {0x29, 5, 1, 1, 0, 1, 'd', '.'}, {0x29, 6, 3, 1, 2, 1, 'd', '.'},
+    {0x2A, 0, 1, 0, 0, 1, 'm', '.'}, {0x2A, 1, 1, 0, 1, 0, 'r', '.'}, {0x2B, 0, 1, 0, 1, 0, '0', '.'}, {0x2B, 1, 2, 0, 1, 0, '0', '.'}, {0x2B, 2, 1, 0, 1, 0, 'c', '.'},
+    {0x30, 0, 2, 1, 1, 0, 'm', '.'}, {0x30, 1, 3, 1, 1, 0, 'm', '.'}, {0x30, 2, 4, 0, 1, 0, '0', '.'}, {0x31, 0, 1, 0, 1, 0, '0', '.'}, {0x31, 1, 2, 0, 1, 0, 'p', '.'}, {0x32, 0, 0, 0, 0, 0, 'n', '.'}, {0x33, 0, 0, 0, 0, 0, 'm', '.'},
+    {0x34, 0, 1, 0, 1, 0, 'b', '.'}, {0x34, 1, 2, 0, 1, 0, 'b', '.'},
+    {0x38, 0, 0, 0, 0, 0, 'j', '>'}, {0x38, 1, 1, 0, 0, 0, 'j', '?'}, {0x38, 2, 1, 0, 0, 0, 'j', '?'}, {0x38, 3, 1, 0, 0, 0, 'j', '?'}, {0x38, 4, 1, 0, 0, 0, 'j', '?'}, {0x39, 0, 1, 0, 2, 0, 'j', '?'},
+    {0x3A, 0, 1, 0, 1, 0, '0', '.'}, {0x3A, 1, 1, 0, 1, 0, '0', '.'}, {0x3A, 2, 1, 0, 1, 0, '2', '.'}, {0x3A, 3, 1, 0, 1, 0, '0', '.'}, {0x3A, 4, 1, 0, 2, 0, '0', '.'},
+    {0x3B, 0, 2, 0, 2, 0, 'j', '?'}, {0x3B, 1, 2, 0, 1, 0, '0', '.'}, {0x3B, 2, 3, 0, 2, 0, '0', '.'}, {0x3B, 3, 1, 0, 1, 0, '1', '.'}, {0x3B, 4, 0, 0, 1, 0, '0', '.'},
+    {0x40, 0, 1, 0, 0, 0, '0', 'x'}, {0x41, 0, 0, 1, 0, 0, '2', 'x'}, {0x42, 0, 1, 0, 0, 0, '2', 'x'},
+    {0x43, 0, 1, 0, 2, 0, '0', '.'}, {0x43, 1, 1, 0, 0, 0, '0', '.'}, {0x43, 2, 5, 0, 6, 0, '0', '.'}, {0x43, 3, 2, 0, 2, 0, '0', '.'}, {0x43, 4, 2, 0, 2, 0, '0', '.'}, {0x43, 5, 2, 0, 0, 0, '0', '.'},
+    {0x48, 0, 2, 0, 1, 0, 'n', '.'}, {0x48, 1, 1, 0, 2, 0, 'n', '.'}, {0x50, 0, 3, 0, 1, 0, 'm', '.'}, {0x50, 1, 1, 0, 2, 0, '0', '.'}, {0x50, 2, 1, 0, 2, 0, '0', '.'}, {0x50, 3, 2, 0, 3, 0, '0', '.'}, {0x50, 4, 1, 0, 2, 0, '0', '.'}};
+static CodeWord code_word(uint32_t op, uint32_t kind) {
+    const CodeWord none = {0};
+    if ((op == 0x20 && kind < 13) || (op == 0x22 && kind < 10)) return (CodeWord){(uint8_t)op, (uint8_t)kind, 2, 0, 1, 0, op == 0x22 && kind > 5 ? '0' : '1', '.'};
+    for (size_t k = 0; k < sizeof CODE_WORD / sizeof *CODE_WORD; k++) if (CODE_WORD[k].op == op && CODE_WORD[k].kind == kind) return CODE_WORD[k];
+    return none;
+}
+static int code_number_ok(char num, uint64_t x, uint64_t names, uint64_t constants) {
+    switch (num) {
+    case '0': return !x;
+    case '1': case '2': case '3': return x <= (uint64_t)(num - '0');
+    case 'n': return x < names;
+    case 'k': return x < constants;
+    case 'd': return x && x <= 1000;
+    case 'm': return x <= 65536;
+    case 's': return x == 2 || x == 3;
+    case 'h': return x < 16;
+    case 'r': return x < 1u << 24;
+    case 'c': return x && x < 4;
+    case 'p': return x && x <= 16 && !(x & (x - 1));
+    case 'b': return x < 256;
+    }
+    return 1;
+}
+/* w: n words of a method; c: its catches, [from, until, handler, 2 * depth + 1 bit] */
+static void code_method(V5cCtx *c, const uint8_t *w, uint64_t n, const uint64_t *catches, uint64_t nc, uint64_t names, uint64_t constants) {
+    NEED(c, n <= 1u << 20 && names <= 65536 && constants <= 65536, "code: too large a method");
+    if (!n) { NEED(c, !nc, "code: catches without words"); return; }
+    NEED(c, v5c_le(w, 8) == 0x1F01000000000000ull, "code: no seal");
+    uint32_t *high = (uint32_t *)v5c_zalloc(c, 4 * n + 4), *todo = (uint32_t *)v5c_alloc(c, 4 * n + 4), *by = (uint32_t *)v5c_zalloc(c, 4 * n + 4), have = 0;
+    CodeWord *is = (CodeWord *)v5c_alloc(c, n * sizeof *is + 1);
+    for (uint64_t i = 0; i < n; i++) {
+        const uint64_t x = v5c_le(w + 8 * i, 8);
+        is[i] = code_word((uint32_t)(x >> 48 & 255), (uint32_t)(x >> 40 & 255));
+        NEED(c, x >> 56 == 0x1F && !(x >> 32 & 255) && is[i].op && (is[i].op != 1 || !i), "code: a word that does not exist");
+        NEED(c, code_number_ok(is[i].num, x & 0xFFFFFFFFu, names, constants), "code: a number that is not allowed");
+    }
+    uint64_t end = 1;
+    for (uint64_t k = 0; k < nc; k++) {
+        const uint64_t *x = catches + 4 * k;
+        NEED(c, x[0] >= end && x[1] > x[0] && x[1] <= n && x[2] && x[2] < n && x[3] <= 2001, "code: catches");
+        for (uint64_t i = x[0]; i < x[1]; i++) by[i] = (uint32_t)(k + 1);
+        end = x[1];
+    }
+#define SEE(to, h) do { const uint64_t z_ = (to), y_ = (h); NEED(c, z_ < n && y_ <= 1000, "code: it runs off the end, or piles up too much"); if (!high[z_]) { high[z_] = (uint32_t)y_ + 1; todo[have++] = (uint32_t)z_; } NEED(c, high[z_] == y_ + 1, "code: two heights at one word"); } while (0)
+    SEE(0, 0);
+    while (have) {
+        const uint32_t i = todo[--have];
+        const uint64_t h = high[i] - 1, x = v5c_le(w + 8ull * i, 4);
+        const CodeWord *q = &is[i];
+        uint64_t takes = q->t0 + q->tn * x, leaves = q->l0 + q->ln * x;
+        if (q->num == 'r') leaves += x % 256 + x / 256;
+        if (q->num == 'h') takes += x & 1;
+        NEED(c, takes <= h, "code: it takes more than there is");
+        if (by[i]) { const uint64_t *k = catches + 4 * (by[i] - 1ull); NEED(c, k[3] / 2 <= h, "code: a catch below the pile"); SEE(k[2], k[3] / 2 + k[3] % 2 + 1); }
+        if (q->num == 'j') { const uint64_t far = x / 2 + x % 2; NEED(c, x % 2 ? far < i : i + far < n && i + far, "code: it leads out of the method"); SEE(x % 2 ? i - far : i + far, h - takes + leaves); }
+        if (q->flow == '.' || q->flow == '?') SEE(i + 1ull, h - takes + leaves);
+    }
+#undef SEE
+    for (uint64_t i = 0; i < n; i++) if (is[i].num == 'j') { const uint64_t x = v5c_le(w + 8 * i, 4), far = x / 2 + x % 2; NEED(c, x % 2 ? far < i : i + far < n, "code: it leads out of the method"); }      /* also where nothing gets to */
+}
+static void code_column(V5cCtx *c, V5cFile *f, uint32_t t) {
+    enum { M, W, C, N, K, NP };                                        /* methods, words, catches, names, constants */
+    static const uint8_t must[NP][6] = {{2, 19, 71, 72, 73, 74}, {2, 69}, {2, 75, 76, 77, 78}, {2, 19}, {2, 62}}, may[NP][2] = {{62, 79}, {70}, {0}, {0}, {80}};
+    const V5cCol *q = &f->cols[t].c;
+    uint32_t top[96], kid[NP][96];
+    uint64_t space[NP], total[NP], nulls = 0;
+    const uint8_t *all[NP][96], *ends[NP];
+    memset(top, 0xFF, sizeof top); memset(kid, 0xFF, sizeof kid); memset(all, 0, sizeof all);
+    NEED(c, !q->elem && !q->rank && q->extra_len == 11 && !memcmp(q->extra, "{\"code\": 1}", 11), "code: the column");
+    for (uint32_t i = 0; i < f->nc; i++) {
+        const V5cCol *k = &f->cols[i].c;
+        if (k->parent != t) continue;
+        NEED(c, (k->role == 1 || k->role == 62 || (k->role >= 64 && k->role <= 68)) && top[k->role] == NONE && k->space == q->space, "code: a part it does not have");
+        top[k->role] = i;
+        if (k->role == 1) tree_part(c, f, t, i, 0, 0x50);
+        else if (k->role == 62) NEED(c, k->dtype == 0xEA, "code: documents");
+        else NEED(c, k->dtype == 0xEC && !k->elem && !k->rank && !k->extra_len && !k->nulls, "code: a table");
+    }
+    for (int p = 0; p < NP; p++) {
+        const uint32_t own = top[64 + p];
+        NEED(c, own != NONE, "code: a part is missing");
+        for (uint32_t i = 0; i < f->nc; i++) {
+            const uint32_t r = f->cols[i].c.role;
+            if (f->cols[i].c.parent != own) continue;
+            int known = 0;
+            for (int z = 0; z < 6; z++) known |= must[p][z] == r;
+            for (int z = 0; z < 2; z++) known |= may[p][z] == r;
+            NEED(c, r && known && kid[p][r] == NONE, "code: a part it does not have");
+            kid[p][r] = i;
+        }
+        for (int z = 0; z < 6; z++) NEED(c, !must[p][z] || kid[p][must[p][z]] != NONE, "code: a part is missing");
+        space[p] = NONE;
+        for (uint32_t s = 0; s < f->ns; s++) if (f->spaces[s][2] == kid[p][2]) { NEED(c, space[p] == NONE, "code: ends"); space[p] = s; }
+        NEED(c, space[p] != NONE && f->spaces[space[p]][0] == q->space, "code: space");
+        total[p] = f->spaces[space[p]][1];
+        ends[p] = NULL;
+        for (uint32_t r = 1; r < 96; r++) {
+            if (kid[p][r] == NONE) continue;
+            const uint32_t i = kid[p][r]; const V5cCol *k = &f->cols[i].c;
+            NEED(c, k->space == (r == 2 ? q->space : space[p]), "code: a part in the wrong space");
+            if (r == 19) NEED(c, k->dtype == 0x90 && !k->rank && !k->extra_len && !k->nulls && child_of(f, i, 1) == NONE, "code: names");
+            else if (r == 79) NEED(c, k->dtype == 0x90 && !k->rank && !k->extra_len, "code: sources");
+            else if (r == 62) NEED(c, k->dtype == 0xEA, "code: documents");
+            else {
+                NEED(c, k->dtype == k->elem && k->elem >= 0x50 && k->elem <= 0x53 && !k->rank && !k->extra_len && !k->nulls && ((r != 2 && r != 69) || k->elem == 0x53), "code: a bad part");
+                for (uint32_t j = 0; j < f->nc; j++) NEED(c, f->cols[j].c.parent != i, "code: a part with children");
+                all[p][r] = safe_all(c, f, i);
+                if (r == 2) ends[p] = all[p][r];
+            }
+        }
+    }
+    const uint8_t *valid = top[1] == NONE ? NULL : safe_all(c, f, top[1]), *said = NULL;
+    const uint32_t docs = child_of(f, kid[K][62], 1);
+    if (docs != NONE) said = safe_all(c, f, docs);
+#define AT(p, r, i) (all[p][r] ? tree_at(all[p][r], &f->cols[kid[p][r]].c, (i)) : 0)
+    for (uint64_t i = 0; i < total[K]; i++) NEED(c, !AT(K, 80, i) == (!said || said[i]), "code: a constant is a document or a method");
+    uint64_t from[NP] = {0}, to[NP];
+    for (uint64_t g = 0; g < q->rows; g++) {
+        const int here = !valid || valid[g];
+        NEED(c, !valid || valid[g] < 2, "code: validity");
+        nulls += !here;
+        for (int p = 0; p < NP; p++) { to[p] = v5c_le(ends[p] + 8 * g, 8); NEED(c, to[p] >= from[p] && to[p] <= total[p] && (here || to[p] == from[p]), "code: ends"); }
+        size_t mark = v5c_mark(c);
+        const uint64_t many = to[M] - from[M];
+        uint8_t *deep = (uint8_t *)v5c_zalloc(c, many + 1);
+        uint64_t was[4] = {0}, now[4];
+        for (uint64_t m = 0; m < many; m++) {
+            for (int z = 0; z < 4; z++) { now[z] = AT(M, 71 + z, from[M] + m); NEED(c, now[z] >= was[z] && now[z] <= to[1 + z] - from[1 + z], "code: the parts of a method"); }
+            size_t inside = v5c_mark(c);
+            const uint64_t nc = now[1] - was[1];
+            uint64_t *x = (uint64_t *)v5c_alloc(c, 32 * nc + 8);
+            for (uint64_t k = 0; k < nc; k++) for (int z = 0; z < 4; z++) x[4 * k + (uint64_t)z] = AT(C, 75 + z, from[C] + was[1] + k);
+            code_method(c, all[W][69] + 8 * (from[W] + was[0]), now[0] - was[0], x, nc, now[2] - was[2], now[3] - was[3]);
+            v5c_release(c->tmp, inside);
+            for (uint64_t k = was[3]; k < now[3]; k++) {
+                const uint64_t y = AT(K, 80, from[K] + k);
+                if (!y) continue;
+                NEED(c, y - 1 > m && y <= many && deep[m] < 63, "code: a method inside of another");
+                if (deep[y - 1] <= deep[m]) deep[y - 1] = (uint8_t)(deep[m] + 1);
+            }
+            memcpy(was, now, sizeof was);
+        }
+        for (int z = 0; z < 4; z++) NEED(c, was[z] == to[1 + z] - from[1 + z], "code: parts of no method");
+        v5c_release(c->tmp, mark);
+        memcpy(from, to, sizeof from);
+    }
+#undef AT
+    for (int p = 0; p < NP; p++) NEED(c, from[p] == total[p], "code: parts of no row");
+    NEED(c, nulls == q->nulls, "code: null count");
+}
 /* SPEC 19.19: one of parts, runs and ref, and the column above it */
 static void run_part(V5cCtx *c, V5cFile *f, uint32_t i) {
     const V5cCol *q = &f->cols[i].c;
@@ -2209,9 +2383,11 @@ int64_t v5c_trees(V5cFile *f, char *err, size_t errlen) {
     for (uint32_t i = 0; i < f->nc; i++) {
         const V5cCol *q = &f->cols[i].c;
         const V5cCol *p = q->parent == NONE ? NULL : &f->cols[q->parent].c;
-        if (q->dtype >= 0xED && q->dtype <= 0xEF) { size_t mark = v5c_mark(&c); (q->dtype == 0xED ? tree_column : q->dtype == 0xEE ? graph_column : machine_column)(&c, f, i); v5c_release(c.tmp, mark); n++; }
+        if (q->dtype >= 0xED && q->dtype <= 0xF0) { size_t mark = v5c_mark(&c); (q->dtype == 0xED ? tree_column : q->dtype == 0xEE ? graph_column : q->dtype == 0xEF ? machine_column : code_column)(&c, f, i); v5c_release(c.tmp, mark); n++; }
         const int table = q->role >= 47 && q->role <= 49, both = q->role == 20 || q->role == 21;                          /* the tables of a machine; those that a graph has, too */
         if (q->role == 32 || q->role == 33 || q->role == 37) run_part(&c, f, i);
+        else if (q->role >= 64 || (p && p->dtype == 0xF0) || (p && p->role >= 64 && p->role <= 68))                       /* code_column has looked at what is in one */
+            NEED(&c, p && (q->role <= 2 || (q->role == 19 || q->role == 62 || q->role >= 64)) && (p->dtype == 0xF0 || (p->dtype == 0xEC && p->role >= 64 && p->role <= 68)), "tree: a part of code outside of code");
         else if (q->role >= 15) NEED(&c, p && (table ? p->dtype == 0xEF : both ? p->dtype == 0xEE || p->dtype == 0xEF : q->role == 28 ? p->dtype == 0xEC && p->role == 21 : q->role == 29 || q->role == 30 ? p->dtype == 0xEC && p->role == 28 : p->dtype == 0xED || (p->dtype == 0xEC && (p->role == 20 || p->role == 21 || p->role == 28 || (p->role >= 47 && p->role <= 49)))), "tree: a part without a tree, a graph or a machine");
     }
     v5c_release(&f->tmp, 0);

@@ -7,7 +7,8 @@ typedef struct { uint8_t *name; uint32_t nl; uint32_t kinds; NjCell *c; uint64_t
 typedef struct { NjCol *f; uint32_t n, cap; W5Map names; WJBuf text; uint64_t rows; int marked, bad; } NjPart;             /* bad: a value nested too deep to be written as one */
 #define NJ_DEEP (1 << 21)                                              /* how deep a tree may be as JSON; every level is a list and an object */
 static void *nj_grow(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) abort(); return p; }
-static const char *const NJ_KIND[] = {"tree", "graph", "machine"};
+static const char *const NJ_KIND[] = {"tree", "graph", "machine", "code"};
+static int nj_code(const W5In *src, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen);      /* utils/graphs/disasm.c */
 
 static void nj_free(NjPart *p) { for (uint32_t k = 0; k < p->n; k++) { free(p->f[k].name); free(p->f[k].c); } free(p->f); free(p->text.p); w5map_free(&p->names); }
 static int nj_name_is(const WJDoc *d, uint64_t key, const char *name, size_t n) { return d->node[key].v.s.b == n && !memcmp(d->text + d->node[key].v.s.a, name, n); }
@@ -635,8 +636,8 @@ int w5_nested_json(const W5In *texts, int kind, const char *types, size_t types_
     o->kind = kind; o->name = src.name; o->name_len = src.name_len; o->rows = src.rows; o->valid = src.valid;
     int rc = 0;
     if (types && ((root = wj_parse(&d, (const uint8_t *)types, types_len)) < 0 || d.node[root].t != WJ_OBJ)) rc = edit_fail(e, sizeof e, "types is a JSON object: {\"field\": \"type\"}");
-    if (!rc && !nested_kind(kind)) rc = edit_fail(e, sizeof e, "this is none of tree, graph and machine");
-    if (!rc) rc = (kind == W5I_TREE ? nj_tree : kind == W5I_GRAPH ? nj_graph : nj_machine)(&src, &d, root, o, keep, e, sizeof e);
+    if (!rc && !nested_kind(kind)) rc = edit_fail(e, sizeof e, "this is none of tree, graph, machine and code");
+    if (!rc) rc = (kind == W5I_TREE ? nj_tree : kind == W5I_GRAPH ? nj_graph : kind == W5I_MACHINE ? nj_machine : nj_code)(&src, &d, root, o, keep, e, sizeof e);
     wj_free(&d);
-    return rc ? edit_fail(err, errlen, "%s '%.*s': %s", nested_kind(kind) ? NJ_KIND[kind == W5I_TREE ? 0 : kind == W5I_GRAPH ? 1 : 2] : "column", (int)(src.name_len > 200 ? 200 : src.name_len), src.name ? (const char *)src.name : "", e) : 0;
+    return rc ? edit_fail(err, errlen, "%s '%.*s': %s", nested_kind(kind) ? NJ_KIND[kind == W5I_TREE ? 0 : kind == W5I_GRAPH ? 1 : kind == W5I_MACHINE ? 2 : 3] : "column", (int)(src.name_len > 200 ? 200 : src.name_len), src.name ? (const char *)src.name : "", e) : 0;
 }

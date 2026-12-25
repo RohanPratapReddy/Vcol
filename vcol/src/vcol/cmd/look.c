@@ -331,6 +331,41 @@ static int c_schema_out(CArgs *a, const char *file) {
     c_tabs_free(&t);
     return rc;
 }
+/* methods that are stored as words. They are shown; there is nothing that could run them */
+static int c_code(CArgs *a) {
+    char *at, err[512] = "";
+    uint64_t row = 0;
+    int rc;
+    const char *col = c_opt(a, "columns"), *one = c_opt(a, "row"), *name = a->n > 1 ? a->pos[1] : NULL;
+    if (one && c_number(one, &row)) return c_usage("--row is the number of a row, the first one is 0");
+    if ((rc = c_table(a, a->pos[0], &at))) return rc;
+    W5Many *s = c_open(a, at, &rc);
+    free(at);
+    if (!s) return rc;
+    int64_t c = col ? w5set_find_name(s, (const uint8_t *)col, (uint32_t)strlen(col)) : -1;
+    for (uint32_t k = 0; !col && c < 0 && k < w5set_ncols(s); k++) if (w5set_col_dtype(s, k) == W5T_CODE) c = k;
+    if (c < 0) rc = c_say(VU_E_SCHEMA, col ? "there is no column '%s'" : "%s: no column holds code", col ? col : a->pos[0]);
+    else if (w5set_col_dtype(s, (uint32_t)c) != W5T_CODE) rc = c_say(VU_E_SCHEMA, "column '%s' holds no code", col);
+    else if (one && row >= w5set_rows(s)) rc = c_say(VU_E_ARG, "row %llu is not there", (unsigned long long)row);
+    else {
+        const uint64_t rows = one ? row + 1 : w5set_rows(s);
+        uint64_t found = 0;
+        for (uint64_t r = row; !rc && r < rows; r++) {
+            WJBuf b = {NULL, 0, 0};
+            if (!w5c_print(s, (uint32_t)c, r, name, c_has(a, "touches"), &b, err, sizeof err)) {
+                char head[60]; WJBuf o = {NULL, 0, 0};
+                if (rows - row > 1) wjb_put(&o, head, (uint64_t)snprintf(head, sizeof head, "%srow %llu\n", found ? "\n" : "", (unsigned long long)r));
+                if (b.n) wjb_put(&o, b.p, b.n - 1);                   /* the end of the last line comes from c_json_line */
+                if (o.n) c_json_line(&o);
+                free(o.p); found++;
+            } else if (!name || !strstr(err, "no method")) rc = c_w5(err);
+            free(b.p);
+        }
+        if (!rc && name && !found) { c_note("no method is called %s", name); rc = CX_NONE; }
+    }
+    w5set_close(s);
+    return rc;
+}
 static int c_schema(CArgs *a) {
     int rc = c_schema_out(a, a->pos[0]);
     if (rc || !c_has(a, "rules")) return rc;

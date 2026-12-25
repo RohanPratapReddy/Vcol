@@ -249,7 +249,7 @@ static int machine_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
         const int64_t s = tree_space(r, (uint32_t)q);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a part of a state machine without rows of its own");
         if ((bad = part_rules(r, (uint32_t)q, s, must[p] | may[p], by))) return rd_fail(err, errlen, "%s", bad);
-        for (int z = 1; z < NROLES; z++) if ((must[p] >> z & 1) && !by[z]) return rd_fail(err, errlen, "a state machine lacks a part");
+        for (int z = 1; z < 64; z++) if ((must[p] >> z & 1) && !by[z]) return rd_fail(err, errlen, "a state machine lacks a part");
         const int name = rd_kid(r, (uint32_t)q, KEY);
         if (name >= 0 && (r->c[name].dtype != W5T_TEXT || r->c[name].nulls || rd_kid(r, (uint32_t)name, VALID) >= 0)) return rd_fail(err, errlen, "names in a state machine are texts without nulls");
         static const uint8_t small[] = {IS, RULE, INTERNAL, FOR};

@@ -52,6 +52,11 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
   - `versioned = 1` keeps the table as it was before the change, whole or only a scope of it (rows x columns, by row id or by tests): `w5_versions`, `w5set_open_at`, `w5_diff`, `w5_restore`, `w5_versions_drop`, `w5_scope_save`. A scope may name a place inside documents (`doc.orders[].sku`).
   - Old values are stored as differences where that is smaller; `w5_versions_pack` rewrites all history as small as possible.
   - More changes: `w5_update_rows` (rows in any order) and `w5_drop_columns`. Several writers can append at once: each encodes by itself and only the last step waits.
+- **Old object dumps made safe**
+  - `vcol import x.pkl x.vcol` reads Python `pickle` and `marshal`, Java serialization, Node's `v8.serialize` and Go `gob` as graphs of objects. Every step is written down and none is done: nothing is imported or called, and the dump itself is not stored.
+- **Code that nothing runs**
+  - Methods of classes as values of a column: words, names, constants and catches, checked when they are written and when they are read. No reader, writer or tool executes them, and there is no option for it.
+  - `vcol.code_of(cls)` takes them from a live class without calling it (words for CPython 3.14; for other versions the names, the constants and the reason), `vcol code FILE [METHOD]` lists them, `--touches` shows what they would reach for.
 - **Streaming, query pushdown & interop (C11 backend)**
   - **Introspection & stats:** `w5_version`, `w5_capabilities`, `w5set_stats`, `w5set_col_info`, `w5_schema_diff`, `w5_schema_compatible`.
   - **Streams in batches:** `W5Scan` reads chosen columns in batches limited by rows and bytes, with a filter and `w5scan_seek`; `W5StreamWriter` takes batches of any size and gathers them into large segments (modes: new, append, upsert, update, delete). A new table appears under its name only at `w5sw_finish`; `w5sw_abort` leaves the old one. `w5sw_push_scan` copies one table into another.

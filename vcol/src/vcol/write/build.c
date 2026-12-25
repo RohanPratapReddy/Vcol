@@ -2151,6 +2151,7 @@ static inline int table_col(W5B *b, const W5In *in, const At *at) { return neste
 
 static int tree_col(W5B *b, const W5In *in, const At *at);                       /* utils/graphs/tree.c */
 static int graph_col(W5B *b, const W5In *in, const At *at);                      /* utils/graphs/graph.c */
+static int code_col(W5B *b, const W5In *in, const At *at);                       /* utils/graphs/code.c */
 static int machine_col(W5B *b, const W5In *in, const At *at);                    /* utils/statemachine/statemachine.c */
 static inline int column_in(W5B *b, const W5In *in, const At *at) {
     uint64_t n = in->rows;
@@ -2333,11 +2334,11 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
     case W5I_TABLE:
         if (count(b, at->space, n, nm, nl)) return -1;
         return table_col(b, in, at);
-    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE:
+    case W5I_TREE: case W5I_GRAPH: case W5I_MACHINE: case W5I_CODE:
         if (count(b, at->space, n, nm, nl)) return -1;
         if (b->depth == 64) return bld_fail(b, "column '%.*s': nested too deep", (int)(nl > 200 ? 200 : nl), nm);
         b->depth++;
-        { int i = in->kind == W5I_TREE ? tree_col(b, in, at) : in->kind == W5I_GRAPH ? graph_col(b, in, at) : machine_col(b, in, at); b->depth--; return i; }
+        { int i = in->kind == W5I_TREE ? tree_col(b, in, at) : in->kind == W5I_GRAPH ? graph_col(b, in, at) : in->kind == W5I_MACHINE ? machine_col(b, in, at) : code_col(b, in, at); b->depth--; return i; }
     case W5I_ARRAY:
         return array_col(b, at, in, &in->arr, n, in->valid);
     case W5I_FILES: {
@@ -2581,6 +2582,7 @@ static inline void perm_arr(W5Keep *k, W5Arr *a, uint64_t n, uint64_t picked, co
 }
 /* rows o[0 .. n) of a column, none of them twice */
 static int tree_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen);       /* utils/graphs/tree.c */
+static int code_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen);
 static int machine_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen);
 static int graph_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen);
 static int in_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Keep *k, char *err, size_t errlen) {
@@ -2598,6 +2600,7 @@ static int in_pick(const W5In *c, const uint64_t *o, uint64_t n, W5In *out, W5Ke
     case W5I_TREE: return tree_pick(c, o, n, out, k, err, errlen);
     case W5I_GRAPH: return graph_pick(c, o, n, out, k, err, errlen);
     case W5I_MACHINE: return machine_pick(c, o, n, out, k, err, errlen);
+    case W5I_CODE: return code_pick(c, o, n, out, k, err, errlen);
     default: snprintf(err, errlen, "cannot reorder this column"); return -1;
     }
     return 0;

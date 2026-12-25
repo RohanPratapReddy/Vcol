@@ -495,6 +495,24 @@ static void gen_machines(const char *dir) {
     must(w5_write(p, &in, 1, &w, err, sizeof err), "machines.vcol", err);
 }
 
+/* a class with two methods, one inside of the other, with a catch and constants; a null; a method whose words are not known (SPEC 19.23) */
+static void gen_code(const char *dir) {
+    static const char text[] = "{\"about\":{\"class\":\"Shop\",\"language\":\"cpython 3.14\"},\"methods\":[{\"id\":\"Shop.total\",\"about\":{\"arguments\":[\"self\"]},\"words\":[[\"seal\",0],[\"int\",0],[\"put local\",1],[\"get local\",0],[\"get attribute\",2],"
+        "[\"iter for loop\",0],[\"next\",7],[\"put local\",3],[\"get local\",1],[\"get local\",3],[\"math +\",1],[\"put local\",1],[\"go always\",-6],[\"drop end of loop\",0],[\"drop iterator\",0],[\"get local\",1],[\"return\",0],[\"handler begin\",0],[\"const\",0],[\"drop value\",0],[\"again\",0],[\"const\",1],[\"return\",0]],"
+        "\"lines\":[0,2,2,3,3,3,3,3,4,4,4,4,4,3,3,5,5,6,6,6,6,7,7],\"catches\":[[3,6,17,0,0]],\"names\":[\"self\",\"sum\",\"prices\",\"p\"],\"constants\":[{\"method\":1},null,{\"bytes\":\"00ff\"},1.5]},"
+        "{\"id\":\"Shop.total.<lambda>\",\"words\":[[\"seal\",0],[\"const\",0],[\"return\",0]],\"constants\":[\"text\"],\"source\":\"lambda: 'text'\"}]}{\"methods\":[{\"id\":\"old\",\"about\":{\"unknown\":\"another language\"}}]}";
+    const uint64_t cut = (uint64_t)(strstr(text, "}{\"methods") - text) + 1, ends[3] = {cut, cut, sizeof text - 1};
+    static const uint8_t valid[3] = {1, 0, 1};
+    W5In t = mk_text("code", (const uint8_t *)text, ends, 3, valid), in; W5Keep k = {0};
+    W5Write w = {0};
+    w.level = 3; w.read_speed = 100.0; w.partition_rows = 1u << 20; w.threads = 1;
+    char p[512], err[512] = "";
+    must(w5_nested_json(&t, W5I_CODE, NULL, 0, &in, &k, err, sizeof err), "code.vcol", err);
+    path_of(p, sizeof p, dir, "code.vcol");
+    must(w5_write(p, &in, 1, &w, err, sizeof err), "code.vcol", err);
+    w5b_keep_free(&k);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".dmp/conformance";
     gen_numeric(dir);
@@ -515,6 +533,7 @@ int main(int argc, char **argv) {
     gen_machines(dir);
     gen_runs(dir);
     gen_ids(dir);
-    printf("generated 19 v5 conformance vectors in %s\n", dir);
+    gen_code(dir);
+    printf("generated 20 v5 conformance vectors in %s\n", dir);
     return 0;
 }

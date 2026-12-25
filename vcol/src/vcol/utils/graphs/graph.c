@@ -369,7 +369,7 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
                                 : (HAS_OUT(form) ? BIT(OUTS) : 0) | (HAS_IN(form) ? BIT(INS) : 0);
         if (s < 0 || r->sp[s][0] != c->space) return rd_fail(err, errlen, "a graph without nodes or edges of its own");
         if ((bad = part_rules(r, p, s, PART_DATA | BIT(KEYS) | BIT(ENDS) | must | (z && !wide ? BIT(ORDER) : 0), by))) return rd_fail(err, errlen, "%s", bad);
-        for (int q = LINK; q < NROLES; q++) if ((must >> q & 1) && !by[q]) return rd_fail(err, errlen, "a graph lacks a part of its form");
+        for (int q = LINK; q < 64; q++) if ((must >> q & 1) && !by[q]) return rd_fail(err, errlen, "a graph lacks a part of its form");
         if (way == W5G_MIXED && z && r->c[rd_kid(r, p, DIRECTED)].elem != 0x50) return rd_fail(err, errlen, "a bad part of a graph");
         if (!z || !wide) continue;
         const uint32_t m = (uint32_t)rd_kid(r, p, MEMBERS);
@@ -377,7 +377,7 @@ static int graph_rules(W5R *r, uint32_t i, char *err, size_t errlen) {
         const uint64_t need = BIT(NODE) | (way == W5G_UNDIRECTED ? 0 : BIT(SIDE)) | (form == W5G_IN ? BIT(BACK) : 0);
         if (ms < 0 || r->sp[ms][0] != (uint64_t)s) return rd_fail(err, errlen, "bad members of the edges of a graph");
         if ((bad = part_rules(r, m, ms, BIT(VALUES) | BIT(ENDS) | need, by))) return rd_fail(err, errlen, "%s", bad);
-        for (int q = LINK; q < NROLES; q++) if ((need >> q & 1) && !by[q]) return rd_fail(err, errlen, "the members of the edges of a graph lack a part");
+        for (int q = LINK; q < 64; q++) if ((need >> q & 1) && !by[q]) return rd_fail(err, errlen, "the members of the edges of a graph lack a part");
         if (way != W5G_UNDIRECTED && r->c[rd_kid(r, m, SIDE)].elem != 0x50) return rd_fail(err, errlen, "bad members of the edges of a graph");
     }
     return 0;

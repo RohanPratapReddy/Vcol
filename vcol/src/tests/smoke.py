@@ -190,6 +190,80 @@ def nested(vcol, VColio, path):
 
 
 
+class _Point:
+    """for _code: a class whose methods are looked at and never called"""
+    def __init__(self, x, y=2, *rest, scale=1.5, **more):
+        self.x, self.y = x, [y for _ in rest if more.get(_) or b"\x00\xff"]
+
+    @property
+    def size(self):
+        try:
+            return (self.x ** 2 + self.y ** 2) ** 0.5
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f"{e!r:>10}") from e
+
+    @staticmethod
+    def later(n):
+        import os.path
+        yield from (os.path.join(str(k), "a") for k in range(n) if k != 1 + 2j)
+
+    @classmethod
+    async def wait(cls, things):
+        async with things as t:
+            async for x in t:
+                await x
+        with things:
+            del things
+
+
+def _code(path):
+    """methods in words: taken from live classes without calling them, stored, changed, read"""
+    import json
+    import dis
+    here = sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
+    values = [vcol.code_of(_Point, source=True), None, vcol.code_of(_code), vcol.code_of(_Point.size.fget.__code__), vcol.code_of(dis.dis)]
+    v = VColio.create(path, {"c": {"kind": "code", "values": values}, "n": [1, 2, 3, 4, 5]})
+    def check(row, value):
+        _eq(row is None, value is None, "a null")
+        if row is None:
+            return
+        got = json.loads(row)
+        _eq((got["about"], [m["id"] for m in got["methods"]], [m.get("source") for m in got["methods"]]), (value["about"], [m["id"] for m in value["methods"]], [m.get("source") for m in value["methods"]]), "code")
+        for g, w in zip(got["methods"], value["methods"]):
+            _eq(g.get("constants", []), w["constants"], "constants of " + g["id"])
+            _eq("words" in g, here, "words of " + g["id"])
+            _eq("unknown" in g["about"], not here, "about " + g["id"])
+    for row, value in zip(v.read_column("c"), values):
+        check(row, value)
+    first = json.loads(v.read_column("c")[0])
+    _eq((first["about"]["class"], first["about"]["bases"], len(first["methods"]) >= 5), ("_Point", ["builtins.object"], True), "a class")
+    init = first["methods"][0]["about"]
+    _eq((init["arguments"], init["rest"], init["keywords"], init["keyword only"], init["defaults"], init["keyword defaults"]), (["self", "x", "y", "scale"], "rest", "more", 1, [2], {"scale": 1.5}), "arguments")
+    if here:
+        _eq(["import module", 0] in [[w[0], 0] for w in first["methods"][[m["id"] for m in first["methods"]].index("_Point.later")]["words"]], True, "an import is a word")
+    # as it was read it can be written again, as texts and as dicts
+    again = VColio.create(path + "2", {"c": {"kind": "code", "values": [x if x is None or k % 2 else json.loads(x) for k, x in enumerate(v.read_column("c"))]}})
+    _eq(again.read_column("c"), v.read_column("c"), "written again")
+    v.append({"c": {"kind": "code", "values": values[2:3]}, "n": [6]})
+    v.delete(1, 1)
+    check(v.read_column("c")[4], values[2])
+    v.compact()
+    check(v.read_column("c")[4], values[2])
+    v.verify()
+    for wrong in (3, "text", len, print):
+        try:
+            vcol.code_of(wrong)
+        except TypeError:
+            continue
+        raise AssertionError("code_of(%r)" % (wrong,))
+    for bad in ({"methods": [{"id": "f", "words": [["seal", 0], ["return", 0]]}]}, {"methods": [{"id": "f", "words": [["system", 0]]}]}, {"methods": 1}, {"kind": 1}):
+        _raises(lambda: VColio.create(path + "3", {"c": {"kind": "code", "values": [bad]}}), "refused: %r" % (bad,))
+    more = "match z:\n case {'a': [1, *_]}: pass\n case str(): pass\n" if sys.version_info >= (3, 10) else ""
+    odd = compile(more + "x = %r\ny = '\\ud800'\nz = (b'\\x7fELF', 1e999, -0.0, 3j, ..., frozenset({1, 2}), %d)\n" % (("a", (None, True)), 1 << 5000), "odd", "exec")
+    v = VColio.create(path + "4", {"c": {"kind": "code", "values": [vcol.code_of(odd)]}})
+    _eq(json.loads(v.read_column("c")[0])["methods"][0]["constants"], vcol.code_of(odd)["methods"][0]["constants"], "constants of every kind")
+
+
 def _arrow(path, pa, pq):
     """trees and graphs as Arrow types: in memory, in batches, through Parquet and Arrow files, and what is refused"""
     import json
@@ -794,6 +868,7 @@ def main():
     _raises(lambda: VColio.create(sp, {"d": {"kind": "json", "values": ['{"a": 1}']}}, safe=True), "documents in a safe file")
     nested(vcol, VColio, os.path.join(tmp, "nested.vcol"))
     graph_files(os.path.join(tmp, "nested_files.vcol"))
+    _code(os.path.join(tmp, "code.vcol"))
     _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])

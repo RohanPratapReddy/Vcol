@@ -87,6 +87,16 @@ def look(v):
     assert [c["column"] for c in v.rows("schema", "p.vcol")] == ["id", "name", "price", "note"]
     assert v.rows("ls", ".")[0]["kind"] == "table" and v.rows("file", "p.vcol")[0]["kind"] == "vcol: table"
     v("file", "p.csv", code=NONE)
+    v("code", "p.vcol", code=DATA)
+    code = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), ".dmp", "conformance", "code.vcol")
+    if os.path.exists(code):
+        out = v("code", code)
+        assert out.splitlines()[0] == "row 0" and "Shop.total  23 words, at most 3 values" in out and "another language" in out, out
+        out = v("code", code, "Shop.total", "--row", "0")
+        assert "next -> 13" in out and "get attribute  prices" in out and "const  method Shop.total.<lambda>" in out and "catch 3 .. 6 -> 17" in out, out
+        assert v("code", code, "Shop.total", "--touches", "--row", "0").splitlines() == ["attributes and methods", "  prices"]
+        v("code", code, "nobody", code=NONE)
+        v("code", code, "--row", "9", code=USAGE)
     assert json.loads(v("stat", "p.vcol", "--json"))["rows"] == 4 and v.rows("du", "p.vcol")[0]["bytes"] == os.path.getsize(v.path("p.vcol"))
     v("cat", "p.vcol", "-o", "p.vcol", code=USAGE)
     v("cat", "p.vcol", "-o", "out.csv", "--csv")
