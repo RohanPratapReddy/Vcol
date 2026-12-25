@@ -747,8 +747,8 @@ static int rp_set_aside(RpFollow *f, char *err, size_t errlen) {
 static void rp_copy_drop(RpFollow *f) {                              /* the stage, and what checking it left beside it */
     if (f->fd >= 0) { uint8_t t[32]; v9_close_fd(f->fd); f->fd = -1; sha_final(&f->sha, t); }
     if (!f->g.tmp) return;
-    static const char *const more[] = {".wal", ".readers", ".lock"};
-    for (int k = 0; k < 3; k++) { char *x = vu_join(f->g.tmp, more[k]); v9_unlink(x); free(x); }
+    static const char *const more[] = {".wal", ".readers", ".readers.next", ".lock"};
+    for (int k = 0; k < 4; k++) { char *x = vu_join(f->g.tmp, more[k]); v9_unlink(x); free(x); }
     vu_stage_abort(&f->g);
 }
 static int rp_take_copy(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {

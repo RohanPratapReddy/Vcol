@@ -162,7 +162,7 @@ int vos_mark_get(const char *file, uint64_t *size, uint64_t *gen) {
 /* <name>.(vcol|json).<kind>-<12 or 16 hex digits>, perhaps several times, perhaps with what lies beside a file */
 int vos_is_temp(const char *path) {
     static const char *const kinds[] = {"stage", "stream", "new", "history", "segment", "colgrp", "tmp", "pass0", "pass1", "pass2", "whole", "first", "read", "change"};
-    static const char *const ends[] = {".lock", ".readers", ".wal", ".wal.new", ".commit"};
+    static const char *const ends[] = {".lock", ".readers", ".readers.next", ".wal", ".wal.new", ".commit"};
     const char *b = path;
     for (const char *p = path; *p; p++) {
 #ifdef _WIN32

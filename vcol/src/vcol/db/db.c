@@ -775,16 +775,38 @@ static void vt_pend_free(VTx *x) {
     for (uint32_t k = 0; k < x->npend; k++) { vnames_free(&x->pend[k].ccol); vnames_free(&x->pend[k].pcol); w5map_free(&x->pend[k].keys); }
     free(x->pend); x->pend = NULL; x->npend = 0;
 }
+/* Who reads holds one of two files shared. A writer takes each of them alone for an instant (vt_alone), after its new state is on the disk. If it is stopped in that instant (SIGSTOP, a debugger,
+ * a frozen container), the readers that come then take the other file: they find the new state, which names nothing that this writer wipes, and the writers after it see them there */
+#define READERS_MS 20
+static const char *const vt_reader_file[2] = {".readers", ".readers.next"};
 static int vt_readers(const char *path) {
-    char *f = vt_file(path), *l = vu_join(f, ".readers");
-    int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
-    if (fd < 0) fd = v9_open(l, (O_RDONLY | O_CLOEXEC) | O_BINARY);      /* it belongs to another user, who may write */
-    V9Stat st;
-    int there = fd < 0 && errno != ENOENT && !v9_stat(l, &st);
-    free(f); free(l);
-    if (there) { errno = EACCES; return -2; }
-    if (fd >= 0) { int rc = lock_shared(fd, NULL, LOCK_READ_MS); if (rc) { int e = rc == LK_SYS ? errno : EAGAIN; v9_close_fd(fd); fd = -1; if (rc != LK_SYS) { errno = e; return -2; } } }
-    return fd;                                                       /* no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
+    char *f = vt_file(path), *l[2] = {vu_join(f, vt_reader_file[0]), vu_join(f, vt_reader_file[1])};
+    int got = -1, rc = LK_BUSY, e = EAGAIN;
+    const double end = mono_now() + LOCK_READ_MS / 1000.0;
+    for (int k = 0; rc == LK_BUSY && (!k || mono_now() < end); k ^= 1) {
+        int fd = v9_open(l[k], (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
+        if (fd < 0) fd = v9_open(l[k], (O_RDONLY | O_CLOEXEC) | O_BINARY);      /* it belongs to another user, who may write */
+        V9Stat st;
+        if (fd < 0 && k) continue;                                   /* only the first one, then */
+        if (fd < 0) { rc = errno != ENOENT && !v9_stat(l[k], &st) ? LK_STOP : LK_SYS; e = EACCES; break; }      /* LK_SYS: no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
+        rc = lock_shared(fd, NULL, READERS_MS);
+        if (rc) v9_close_fd(fd); else got = fd;
+    }
+    free(f); free(l[0]); free(l[1]);
+    if (rc && rc != LK_SYS) { errno = e; return -2; }
+    return got;
+}
+/* -> 1: nobody reads a state that is older than the one on the disk. The caller has the writers' lock */
+static int vt_alone(const char *file) {
+    int alone = 1;
+    for (int k = 0; k < 2 && alone; k++) {
+        char *l = vu_join(file, vt_reader_file[k]);
+        int fd = v9_open(l, (O_RDWR | (k ? 0 : O_CREAT) | O_CLOEXEC) | O_BINARY, 0644);
+        alone = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : k && errno == ENOENT;
+        if (fd >= 0) { if (alone) VCOL_FUNLOCK(fd); v9_close_fd(fd); }
+        free(l);
+    }
+    return alone;
 }
 /* a state to read from without a change: nothing it names is overwritten before vr_free */
 static VReg *vr_look(const char *file, char *err, size_t errlen) {
@@ -938,11 +960,7 @@ static void vt_erase(VTx *x, int old_wal) {
     x->left = 0;
     for (uint32_t k = 0; k < x->r->ngone; k++) any |= !vt_wiped(x->r->fd, &x->r->gone[k]);
     if (!any) return;
-    char *l = vu_join(x->file, ".readers");
-    int fd = v9_open(l, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
-    free(l);
-    if (fd < 0 || VCOL_FLOCK(fd, 1, "readers")) { x->left = 1; if (fd >= 0) v9_close_fd(fd); return; }
-    VCOL_FUNLOCK(fd); v9_close_fd(fd);
+    if (!vt_alone(x->file)) { x->left = 1; return; }
     int bad = 0;
     for (uint32_t k = 0; k < x->r->ngone && !bad; k++) if (!vt_wiped(x->r->fd, &x->r->gone[k])) bad = vt_wipe(x->r->fd, x->r->gone[k].off, x->r->gone[k].len);
     if (v9_fsync(x->r->fd) || bad) x->left = 1;
@@ -2844,10 +2862,8 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     int old = r && d->wrote && td_any(r);                            /* values that UPDATE and DELETE left */
     if (r && (r->salt || wait || old) && !vrep_may_write(d->file, NULL, 0)) {      /* one file again, when nobody is reading */
         W5Lock l;
-        char e[200], *p = vu_join(d->file, ".readers");
-        int fd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644), alone = fd >= 0 && !VCOL_FLOCK(fd, 1, "readers");
-        if (fd >= 0) v9_close_fd(fd);
-        free(p);
+        char e[200];
+        const int alone = vt_alone(d->file);
         uint32_t was = d->o.wait_ms;
         d->o.wait_ms = 1;
         if (old && !vd_enter(d, 0, &l, e, sizeof e)) vd_leave(d, &l, td_fold(e, sizeof e), e, sizeof e);      /* somebody else writes, or the disk is full: the next one who closes. Nothing is lost */
@@ -5100,7 +5116,7 @@ static int cv_sniff(const char *path, int *kind, char *err, size_t errlen) {    
     free(b.p);
     return rc;
 }
-static void cv_sweep(const char *tmp) { static const char *const e[] = {".lock", ".readers", ".wal", ".db", ".db.lock"}; for (size_t k = 0; k < sizeof e / sizeof *e; k++) { char *p = vu_join(tmp, e[k]); v9_unlink(p); free(p); } }
+static void cv_sweep(const char *tmp) { static const char *const e[] = {".lock", ".readers", ".readers.next", ".wal", ".db", ".db.lock"}; for (size_t k = 0; k < sizeof e / sizeof *e; k++) { char *p = vu_join(tmp, e[k]); v9_unlink(p); free(p); } }
 static int cv_pass(Cv *c, const char *path, Rd *r, int pass) { c->pass = pass; return c->kind == VDB_REDIS ? rd_pass(r) : c->kind == VDB_MONGO ? mg_pass(c, path) : sq_pass(c, path); }
 static int cv_notes(Cv *c, Vdb *to) {                                /* what stands beside the temporary file */
     int rc = VU_OK;

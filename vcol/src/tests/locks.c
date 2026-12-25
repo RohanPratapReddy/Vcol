@@ -7,6 +7,7 @@
 #include "../vcol/db/nosql/nosql.h"
 #include "../vcol/logging/logging.h"
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -200,6 +201,33 @@ static void part_stopped_writer(void) {                              /* finding 
     whole(1 + sh->n[0]);
     CHECK(most < 0.5, "a reader waited %.0f ms", most * 1e3);
     printf("    stopped %d times, %d times in the middle of a commit; a reader took %.1f ms at most\n", turns, held, most * 1e3);
+}
+static void part_stopped_look(void) {                                /* the same, stopped in the one instant in which a writer looks whether somebody reads: it holds that lock alone */
+    char e[300], name[720]; fresh(1, 1000);
+    for (int k = 0; k < 2; k++) {
+        snprintf(name, sizeof name, "%s%s", db, k ? ".readers.next" : ".readers");
+        int fd = open(name, O_RDWR | O_CREAT, 0644);
+        CHECK(fd >= 0 && !flock(fd, LOCK_EX), "%s", name);
+        double most = 0; Vdb *d = open_db(1000);
+        for (int q = 0; q < 10; q++) {
+            double t = now(); char *a = vdb_address(db, "main", "a");
+            W5Many *s = w5set_open(a, 2, e, sizeof e);
+            CHECK(s, "open beside a stopped look: %s", e);
+            CHECK(vdb_rows(d, "a", e, sizeof e) > 0, "rows beside a stopped look: %s", e);
+            if (s && q == 5) {                                       /* what this reader reads, whichever file it holds, is not wiped by the writers that come later */
+                flock(fd, LOCK_UN); CHECK(!vdb_drop(d, "a", e, sizeof e) && !vdb_wal(d, 0, e, sizeof e), "drop: %s", e);
+                W5Val v; CHECK(!w5set_values(s, 0, 0, w5set_rows(s), &v, e, sizeof e), "a dropped table that is being read: %s", e); w5v_free(&v);
+                w5set_close(s); free(a);
+                break;
+            }
+            w5set_close(s); free(a);
+            if (now() - t > most) most = now() - t;
+        }
+        CHECK(most < 0.5, "a reader waited %.0f ms", most * 1e3);
+        printf("    %s held: a reader took %.1f ms at most\n", k ? ".readers.next" : ".readers", most * 1e3);
+        flock(fd, LOCK_UN); close(fd); vdb_close(d, e, sizeof e);
+        fresh(1, 1000);
+    }
 }
 static void part_killed_writer(void) {
     fresh(1, 1000); uint64_t sure = 1; int kills = 0;
@@ -631,7 +659,7 @@ static void part_everything(void) {
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"everything", part_everything}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"stopped_look", part_stopped_look}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"everything", part_everything}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());
