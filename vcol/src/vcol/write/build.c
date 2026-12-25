@@ -811,7 +811,7 @@ static inline int array_col(W5B *b, const At *at, const W5In *in, const W5Arr *a
         free(start);
         return (int)i;
     }
-    int line = code == 0xE4 || code == 0xE3;
+    int line = code == 0xE4 || code == 0xE3 || ndim == 1;               /* a tensor of one axis is stored as a vector is */
     if (a->has_similarity && (a->lossy || line)) { free(start); return bld_fail(b, "column '%.*s': similarity is for lossless pictures, matrices and tensors", (int)in->name_len, in->name); }
     uint32_t tile[8], nt;
     const uint32_t *first_shape = NULL;

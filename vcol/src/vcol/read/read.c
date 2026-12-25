@@ -176,7 +176,6 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
         NEED(d == 0xE8 || d == 0xE9 ? c->elem == 0x50 || c->elem == 0x51 : c->elem == (d >= T_DEC ? 0x43 : d), "a column does not hold the type its column table says");
     }
     NEED(d < T_DEC || !c->rank, "bad decimal column");
-    NEED((d != T_TEXT && d != T_JSON && d != T_YAML) || !c->elem, "a text column with numbers of its own");
     return 0;
 }
 

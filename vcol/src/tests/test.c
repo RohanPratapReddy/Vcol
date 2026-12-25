@@ -252,6 +252,47 @@ static void test_lossy_codecs_and_related(void) {
     w5r_close(r);
 }
 
+/* rows longer than the pieces that threads read (1 MiB), and tensors of one axis, which are stored as vectors are. Every part of the rows is read */
+static void long_rows(int code, uint32_t ndim, uint32_t len, int own_shapes, int safe) {
+    enum { N = 5 };
+    uint32_t shape[2] = {len, 1}, shapes[2 * N];
+    uint64_t at[N + 1] = {0};
+    if (ndim == 2) { shape[0] = 64; shape[1] = len / 64; }
+    for (uint32_t r = 0; r < N; r++) {
+        for (uint32_t k = 0; k < ndim; k++) shapes[r * ndim + k] = shape[k] - (own_shapes && !k ? r : 0);
+        at[r + 1] = at[r] + (uint64_t)shapes[r * ndim] * (ndim == 2 ? shapes[r * ndim + 1] : 1);
+    }
+    uint8_t *x = (uint8_t *)malloc(at[N]);
+    CHECK(x != NULL, "memory");
+    for (uint64_t k = 0; k < at[N]; k++) x[k] = (uint8_t)(k / 4096 * 7 + k / len);
+    W5In col = {0};
+    col.kind = W5I_ARRAY; col.name = (const uint8_t *)"t"; col.name_len = 1; col.rows = N;
+    col.arr = (W5Arr){code, 'u', 1, x, ndim, own_shapes ? NULL : shape, own_shapes ? shapes : NULL, 0, 0, 0, 0};
+    char p[512], e[512] = "";
+    tpath(p, sizeof p, "long_rows.vcol");
+    W5Write o; w5_write_defaults(&o);
+    o.safe = safe;
+    CHECKF(w5_write(p, &col, 1, &o, e, sizeof e) == 0, "write %x, %u bytes: %s", (unsigned)code, len, e);
+    W5R *r = w5r_open(p, 0, 0, 2, e, sizeof e);
+    CHECKF(r != NULL, "open: %s", e);
+    for (uint64_t from = 0; from < N; from++) for (uint64_t n = 1; n <= N - from; n++) {
+        W5Val v = {0};
+        CHECKF(w5r_values(r, 0, from, n, &v, e, sizeof e) == 0, "read %x, %u bytes, own shapes %d, safe %d: %s", (unsigned)code, len, own_shapes, safe, e);
+        CHECKF(v.ndim == ndim && !memcmp(v.data, x + at[from], at[from + n] - at[from]), "%x, %u bytes: rows %d+%d", (unsigned)code, len, (int)from, (int)n);
+        w5v_free(&v);
+    }
+    w5r_close(r); free(x);
+}
+static void test_long_rows(void) {
+    static const uint32_t len[] = {64, 1u << 16, (1u << 16) + 64, (1u << 20) - 64, 1u << 20, (1u << 20) + 64, 3u << 20};
+    for (size_t z = 0; z < sizeof len / sizeof *len; z++) for (int own = 0; own < 2; own++) for (int safe = 0; safe < 2 - own; safe++) {
+        long_rows(0xE4, 1, len[z], own, safe);
+        long_rows(0xE5, 2, len[z], own, safe);
+        long_rows(0xE6, 1, len[z], own, safe);
+        long_rows(0xE6, 2, len[z], own, safe);
+    }
+}
+
 static void test_lzma_and_budget(void) {
     static const char *para =
         "Columnar storage with bounded programs, checksums, independent checking, and built-in LZMA coding "
@@ -2780,6 +2821,7 @@ int main(int argc, char **argv) {
     run_test("text_vocab_and_cluster", test_text_vocab_and_cluster);
     run_test("documents_and_hash_key", test_documents_and_hash_key);
     run_test("lossy_codecs_and_related", test_lossy_codecs_and_related);
+    run_test("long_rows", test_long_rows);
     run_test("lzma_and_budget", test_lzma_and_budget);
     run_test("hashdir", test_hashdir);
     run_test("readahead_window", test_readahead_window);

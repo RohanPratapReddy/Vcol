@@ -1049,9 +1049,10 @@ static void par_read_job(uint64_t k, void *p) {
 }
 /* one long range of a column, in pieces on all threads. 1: not worth it or not possible here */
 static int par_read(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t w, uint8_t *out, char *err, size_t errlen) {
-    if (v5_alone || !f->mem || f->has_io || count < 2 * PAR_PIECE / w) return 1;
+    const uint64_t least = w < PAR_PIECE ? PAR_PIECE / w : 1;   /* rows of a piece; a row may be longer than one */
+    if (v5_alone || !f->mem || f->has_io || count < 2 * least) return 1;
     long cpus = v9_ncpus();
-    uint64_t t = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, most = count / (PAR_PIECE / w);
+    uint64_t t = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, most = count / least;
     if (t > most) t = most;
     if (t < 2) return 1;
     if (f->nkin < t - 1) {
@@ -1352,6 +1353,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         uint64_t xo = v5f_r32(x + 32), xl = v5f_r32(x + 36);
         if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 33 && c->role != 37 && (c->role < 47 || c->role > 63)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
             xo > plen[2] || xl > plen[2] - xo || (xl && xo < 40 * nc) || xl < 4ull * c->rank) FAIL("bad column metadata of column %u", i);
+        if ((c->dtype == 0x90 || c->dtype == 0xEA || c->dtype == 0xEB) && c->elem) FAIL("a text column with numbers of its own");
         c->extra = part[2] + xo; c->extra_len = (uint32_t)xl;
         c->rows = r64(part[3] + 24ull * c->space + 8);
         if (c->nulls > c->rows) FAIL("bad null count");

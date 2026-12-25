@@ -88,32 +88,32 @@ static void both(const char *name, const uint8_t *b, uint64_t n, int want, const
 
 /* ---- all checksums of a changed image made right again */
 static void rehash(uint8_t *b, uint64_t n) {                            /* the record vcol.hashes; stops where a damaged image points outside of itself. After crcs, before reseal */
-#define IN(at, l) ((at) <= n && (uint64_t)(l) <= n - (at))
+#define INSIDE(at, l) ((at) <= n && (uint64_t)(l) <= n - (at))
     if (n < 416) return;
     uint64_t md = g64(b + 184) + 72, m = g64(b + n - 32), x = 0;
-    if (!IN(md, 16) || !IN(m, 32)) return;
-    for (uint32_t i = 0, k = b[md + 6]; i < k && IN(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
-    if (!x || !IN(x, 51 + 48) || memcmp(b + x + 51, "HSH5", 4)) return;
+    if (!INSIDE(md, 16) || !INSIDE(m, 32)) return;
+    for (uint32_t i = 0, k = b[md + 6]; i < k && INSIDE(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
+    if (!x || !INSIDE(x, 51 + 48) || memcmp(b + x + 51, "HSH5", 4)) return;
     uint64_t r = x + 51, np = g32(b + m + 4), pa = g64(b + m + 16), pl = g64(b + m + 24), list = r + 48 + 16 * np;
-    if (IN(pa, pl)) v9_sha256(b + pa, pl, b + r + 16);
+    if (INSIDE(pa, pl)) v9_sha256(b + pa, pl, b + r + 16);
     for (uint64_t i = 0; i < np; i++) {
         uint64_t e = m + 32 + 80 * i, d = r + 48 + 16 * i;
-        if (!IN(e, 80) || !IN(d, 16)) return;
+        if (!INSIDE(e, 80) || !INSIDE(d, 16)) return;
         uint64_t off = g64(b + e), len = g64(b + e + 8), chunks = g32(b + e + 16), ow = b[e + 20] & 15, table = g32(b + e + 36), blobs = g64(b + e + 40), first = g64(b + d), s = b[d + 12];
-        if (!IN(off, len) || blobs > len || ow > 4 || s > 16 || first > n) return;
+        if (!INSIDE(off, len) || blobs > len || ow > 4 || s > 16 || first > n) return;
         uint64_t from = 0, to = blobs;
         for (uint64_t g = 0; g < g32(b + d + 8); g++) {                  /* 0: what is before the chunks */
             if (g) {
                 uint64_t q = g << s, t = off + table + (q >> 8) * (8 + 256 * ow), v = 0;
                 from = to; to = len;
                 if (q < chunks) {
-                    if (!IN(t, 8 + 256 * ow)) return;
+                    if (!INSIDE(t, 8 + 256 * ow)) return;
                     if (q & 255) memcpy(&v, b + t + 8 + ((q & 255) - 1) * ow, ow);
                     to = blobs + v + g64(b + t);
                 }
             }
             uint64_t h = list + 32 * (first + g);
-            if (from > to || to > len || !IN(h, 32)) return;
+            if (from > to || to > len || !INSIDE(h, 32)) return;
             v9_sha256(b + off + from, to - from, b + h);
         }
     }
