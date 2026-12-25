@@ -525,7 +525,6 @@ static int rp_lock(RpFollow *f, char *err, size_t errlen) {
     int rc = vt_take_lock(f->file, &f->l, err, errlen);
     if (rc) return rc;
     f->locked = 1;
-    if (f->l.fd >= 0) VCOL_FUNLOCK(f->l.fd);                           /* readers go on opening the file: the mark in path.lock tells them where it ends */
     return VU_OK;
 }
 static void rp_unlock(RpFollow *f) { if (f->locked) w5box_unlock(&f->l); f->locked = 0; }
@@ -716,9 +715,7 @@ static int rp_take_file(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
         if (rc) return rc;
     }
     rp_note(f, t);
-    if (f->l.fd >= 0) while (VCOL_FLOCK(f->l.fd, 0, "file")) if (errno != EINTR) return VU_SYS(f->file);      /* nobody opens the file while the trailer is half there */
     int bad = wall(f->s.fd, t, 72, end - 72) || v9_fsync(f->s.fd) ? errno : 0;
-    if (f->l.fd >= 0) VCOL_FUNLOCK(f->l.fd);
     if (bad) return vu_sys(err, errlen, bad, f->file);
     f->base = f->at = end;                                           /* it is the state now: a failure after this takes nothing back */
     int old = f->s.walfd;
@@ -790,7 +787,6 @@ static int rp_take_copy(RpFollow *f, const RpMsg *m, char *err, size_t errlen) {
     if (there && f->aside && (rc = rp_set_aside(f, err, errlen))) return rc;
     if (wh) { char *w = vu_join(f->file, ".wal.new"); rc = rp_new_file(w, wh, VWL_HEAD, err, errlen); free(w); if (rc) return rc; }
     rp_seen_free(&f->s);                                             /* Windows replaces no file that is open here */
-    if (f->l.fd >= 0 && f->locked && !f->aside) while (VCOL_FLOCK(f->l.fd, 0, "file")) if (errno != EINTR) return VU_SYS(f->file);
     f->ndead = f->nsure = 0; rp_note(f, NULL);                         /* they are in the file that goes now */
     if (rename_held(f->g.tmp, f->file)) return VU_SYS(f->file);
     { char *d = vu_dir_of(f->file); v9_fsync_dir(d); free(d); }

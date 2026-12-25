@@ -1874,9 +1874,15 @@ static int put_scopes(const char *path, const char *name, const W5Scope *sc, cha
     js(&m, "}}");
     if (w5box_state(path, &st, err, errlen) || put_image(&f, path, 1, NULL, 0, &m, &w, err, errlen)) goto out;
     w5set_close(s); s = NULL;
-    if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, st.ngroups, st.rows, st.size, NULL, err, errlen)) goto out;
+    if (mark_begin(path) < 0) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }
+    if (w5box_append_fl(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, st.ngroups, st.rows, st.size, NULL, err, errlen)) {
+        int fd = vt_is(path) ? -1 : v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);      /* as it was */
+        if (fd >= 0) { char e[8]; if (v9_ftruncate(fd, st.size)) {} v9_close_fd(fd); if (pct) fec_add_held(path, pct, e, sizeof e); }
+        goto out;
+    }
     rc = vt_is(path) ? vt_publish(path, err, errlen) : pct ? fec_add_held(path, pct, err, errlen) : 0;
 out:
+    mark_end();
     w5set_close(s); files_free(&f); free(st.seg); free(t.p); free(m.p); wj_free(&d);
     w5box_unlock(&l);
     return rc;

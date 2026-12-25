@@ -8,6 +8,7 @@
 #include "../vcol/logging/logging.h"
 #include <signal.h>
 #include <sys/file.h>
+#include <utime.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -265,6 +266,37 @@ static void part_turns(void) {                                       /* finding 
     CHECK(few * 10 > most && worst < 3000000, "between %llu and %llu commits, the longest wait %.0f ms", (unsigned long long)few, (unsigned long long)most, (double)worst / 1e3);
     printf("    6 writers: between %llu and %llu commits each, the longest %.1f ms\n", (unsigned long long)few, (unsigned long long)most, (double)worst / 1e3);
 }
+/* first come, first served: writers that come one after another while the lock is held get it in that order. Two of them are killed while they wait: they are passed over, and nobody waits for them */
+static void part_line(void) {
+#ifndef F_OFD_SETLK
+    printf("    not here: this system has no locks on bytes that belong to an open file\n"); return;
+#endif
+    enum { MEN = 12 }; char p[700], next[720], e[300]; snprintf(p, sizeof p, "%s/line.vcol", dir); snprintf(next, sizeof next, "%s.lock.next", p);
+    for (int round = 0; round < 6; round++) {
+        W5Write w; w5_write_defaults(&w); w.level = 1; w.threads = 1; int64_t x = -1; W5In in = {.name = (const uint8_t *)"x", .name_len = 1, .rows = 1, .values = &x, .kind = W5I_NUMBERS, .nk = 'i', .nw = 8};
+        unlink(p); CHECK(!w5_write(p, &in, 1, &w, e, sizeof e), "%s", e);
+        char own[720]; snprintf(own, sizeof own, "%s.lock", p); const int l = open(own, O_RDWR | O_CREAT | O_CLOEXEC, 0644); CHECK(l >= 0 && !flock(l, LOCK_EX | LOCK_NB), "the writers' lock");
+        pid_t man[MEN];
+        for (int k = 0; k < MEN; k++) {
+            if (!(man[k] = fork())) { x = k; const int rc = w5_append(p, &in, 1, &w, NULL, e, sizeof e); if (rc) fprintf(stderr, "writer %d: %s\n", k, e); _exit(rc != 0); }
+            for (int t = 0; t < 300; t++) { uint64_t no = 0; int fd = open(next, O_RDONLY); if (fd >= 0) { if (pread(fd, &no, 8, 0) != 8) no = 0; close(fd); } if (no == (uint64_t)k + 1) break; usleep(1000); }      /* it stands in line */
+        }
+        const int dead[2] = {round % MEN, 7}; int st;
+        for (int k = 0; k < 2; k++) if (!k || dead[0] != dead[1]) { kill(man[dead[k]], SIGKILL); waitpid(man[dead[k]], &st, 0); }
+        const double t = now(); flock(l, LOCK_UN); close(l);
+        for (int k = 0; k < MEN; k++) if (k != dead[0] && k != dead[1]) { waitpid(man[k], &st, 0); CHECK(st == 0, "writer %d", k); }
+        const double took = now() - t;
+        W5Many *s = w5set_open(p, 1, e, sizeof e); W5Val v; const uint64_t want = MEN + 1 - (dead[0] == dead[1] ? 1 : 2);
+        CHECK(s && w5set_rows(s) == want, "%llu rows, not %llu", (unsigned long long)(s ? w5set_rows(s) : 0), (unsigned long long)want);
+        if (s && !w5set_values(s, 0, 0, w5set_rows(s), &v, e, sizeof e)) {
+            int wrong = 0; for (uint64_t k = 1; k < v.rows; k++) wrong += ((int64_t *)(void *)v.data)[k] <= ((int64_t *)(void *)v.data)[k - 1];
+            CHECK(!wrong, "round %d: %d writers were served before their turn", round, wrong); w5v_free(&v);
+        }
+        w5set_close(s);
+        CHECK(took < 3, "%.1f s for %d writers", took, MEN); CHECK(access(next, F_OK), "the line was left behind");
+    }
+    unlink(p);
+}
 static void part_busy(void) {                                        /* findings 7, 13, 22 */
     char e[300]; fresh(1, 10);
     Vdb *a = open_db(0), *b = open_db(100); static volatile int stop;
@@ -474,6 +506,91 @@ static int left(const char *what) {                                  /* how ofte
     return seen;
 }
 static Vdb *open_idle(uint32_t idle, int purge) { char e[300]; Vdb *d = NULL; if (vdb_open(db, &(VdbOpt){.create = 1, .idle_ms = idle, .purge_now = purge}, &d, e, sizeof e)) { printf("    open: %s\n", e); return NULL; } return d; }
+/* a plain file is opened while others change it: nobody waits, each state is whole, and a writer that is killed in the middle leaves the state before it */
+static int64_t *many; enum { MANY = 10000000 };                      /* about 80 MB: above the size that is written again for every change */
+static W5In ints(int64_t *v, uint64_t n) { return (W5In){.name = (const uint8_t *)"v", .name_len = 1, .rows = n, .kind = W5I_NUMBERS, .values = v, .nk = 'i', .nw = 8}; }
+static void norm_opens(int k) {                                      /* rows: always a number of whole changes */
+    char e[300]; W5Val v;
+    while (!sh->stop) {
+        const double t = now(); W5Many *s = w5set_open(db, 2, e, sizeof e); timed(k, t);
+        if (!s) { bad(k, "open", e); continue; }
+        const uint64_t n = w5set_rows(s);
+        if (n != MANY && (n - MANY) % 1000000) bad(k, "half a change", "seen");
+        if (w5set_values(s, 0, n - 3, 3, &v, e, sizeof e)) bad(k, "read", e); else w5v_free(&v);
+        w5set_close(s); sh->n[k]++;
+    }
+}
+static void part_plain_norm(void) {
+    char e[300]; W5Write w; w5_write_defaults(&w); w.level = 1;
+    memset((void *)sh, 0, sizeof *sh); snprintf(db, sizeof db, "%s/norm.vcol", dir);
+    many = malloc(MANY * 8ull); uint64_t x = 88172645463325252ull; for (int k = 0; k < MANY; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; many[k] = (int64_t)x; }
+    const int64_t old = many[17]; W5In all = ints(many, MANY), more = ints(many, 1000000); int64_t nine = 9; W5In one = ints(&nine, 1);
+    CHECK(!w5_write(db, &all, 1, &w, e, sizeof e), "%s", e);
+    W5Many *kept = w5set_open(db, 2, e, sizeof e); CHECK(kept, "%s", e);
+    pid_t p[3]; for (int k = 0; k < 3; k++) p[k] = child(norm_opens, k);
+    sh->go = 1; usleep(100000);
+    double t = now(); CHECK(!w5_update(db, 17, &one, 1, &w, e, sizeof e), "%s", e); const double update = now() - t;
+    for (int k = 0; k < 3; k++) CHECK(!w5_append(db, &more, 1, &w, NULL, e, sizeof e), "%s", e);
+    t = now(); CHECK(!w5_compact(db, &w, e, sizeof e), "%s", e); const double fold = now() - t;
+    int cut = 0;
+    for (int k = 0; k < 16; k++) {                                   /* killed at any moment of an append */
+        fflush(NULL); const pid_t c = fork();
+        if (!c) { for (;;) if (w5_append(db, &more, 1, &w, NULL, e, sizeof e)) _exit(1); }
+        usleep((useconds_t)(3000 + 4100 * k)); kill(c, SIGKILL); int st; waitpid(c, &st, 0);
+        struct stat a, b; stat(db, &a);
+        W5Many *s = w5set_open(db, 2, e, sizeof e); const uint64_t n = s ? w5set_rows(s) : 0; w5set_close(s);
+        CHECK(n >= MANY && (n - MANY) % 1000000 == 0, "after a kill: %llu rows: %s", (unsigned long long)n, e);
+        W5Lock l; CHECK(!w5box_lock(db, &l, e, sizeof e), "%s", e); w5box_unlock(&l);      /* the next writer cuts off what is not finished */
+        stat(db, &b); cut += b.st_size < a.st_size;
+        CHECK(w5box_is(db) != 1 || !w5box_verify_chain(db, NULL, NULL, NULL, e, sizeof e), "%s", e);      /* after the fold it is one image without a list */
+        s = w5set_open(db, 2, e, sizeof e); CHECK(s && w5set_rows(s) == n, "the next writer lost or found rows"); w5set_close(s);
+    }
+    sh->stop = 1; for (int k = 0; k < 3; k++) { int st; waitpid(p[k], &st, 0); }
+    CHECK(!sh->why[0], "%s", sh->why);
+    W5Val v; CHECK(kept && !w5set_values(kept, 0, 17, 1, &v, e, sizeof e) && *(int64_t *)(void *)v.data == old, "the handle from before the changes must still read its own state"); w5set_close(kept);
+    double worst = 0; for (int k = 0; k < 3; k++) if ((double)sh->worst_us[k] / 1e3 > worst) worst = (double)sh->worst_us[k] / 1e3;
+    CHECK(cut > 0, "only %d of 16 kills came in the middle", cut);
+    CHECK(worst < 100, "opening waited %.0f ms", worst);
+    printf("    update of one row in 80 MB %.1f ms, fold %.0f ms; %llu times opened beside it, the longest %.1f ms; %d of 16 kills in the middle\n", update * 1e3, fold * 1e3, (unsigned long long)(sh->n[0] + sh->n[1] + sh->n[2]), worst, cut);
+    free(many); unlink(db);
+}
+static long bytes_left(const void *what, size_t w) { FILE *f = fopen(db, "rb"); if (!f) return -1; fseek(f, 0, SEEK_END); long n = ftell(f), seen = 0; rewind(f); char *b = malloc((size_t)n + 1); n = (long)fread(b, 1, (size_t)n, f); fclose(f); for (const char *q = b; (q = memmem(q, (size_t)(b + n - q), what, w)); q++) seen++; free(b); return seen; }
+static void part_purge_auto(void) {
+    char e[300]; W5Write w; w5_write_defaults(&w); w.level = 1; w.threads = 4; snprintf(db, sizeof db, "%s/purge.vcol", dir);
+    for (int big = 0; big < 2; big++) {
+        const uint64_t n = big ? 9000000 : 1000; int64_t *a = malloc(n * 8), nine = 9; uint64_t x = 1234567890123ull; for (uint64_t k = 0; k < n; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; a[k] = (int64_t)x; }
+        W5In all = ints(a, n), one = ints(&nine, 1);
+        CHECK(!w5_write(db, &all, 1, &w, e, sizeof e), "%s", e);
+        const long was = bytes_left(&a[17], 7);
+        CHECK(!w5_update(db, 17, &one, 1, &w, e, sizeof e), "%s", e);
+        const long after = bytes_left(&a[17], 7); W5Val v; W5Many *s = w5set_open(db, 2, e, sizeof e);
+        CHECK(s && !w5set_values(s, 0, 17, 1, &v, e, sizeof e) && *(int64_t *)(void *)v.data == 9, "the new value"); w5set_close(s);
+        CHECK(was == 1 && after == big, "%s file: the old value was there %ld times, then %ld", big ? "large" : "small", was, after);
+        if (big) {
+            struct utimbuf u = {time(NULL) - 100, time(NULL) - 100}; utime(db, &u);      /* nobody changed it for a while: the next change clears up */
+            CHECK(!w5_append(db, &one, 1, &w, NULL, e, sizeof e) && !bytes_left(&a[17], 7), "still there after a change that came later: %s", e);
+            w.purge = W5_PURGE_NOW; CHECK(!w5_update(db, 18, &one, 1, &w, e, sizeof e) && !bytes_left(&a[18], 7), "purge now left it"); w.purge = W5_PURGE_AUTO;
+        }
+        free(a); unlink(db);
+    }
+}
+/* one reader that stays keeps back what its own state names. What came after it and was replaced again goes, though it is still reading */
+static void part_steps(void) {
+#ifndef F_OFD_SETLK
+    printf("    not here: this system has no locks on bytes that belong to an open file\n"); return;
+#endif
+    char e[300], q[200]; fresh(0, 10); Vdb *d = open_idle(0, 1);
+    CHECK(!sql(d, "CREATE TABLE s (id int, t text)", e) && !sql(d, "INSERT INTO s VALUES (1, 'erste-aaaaaaaaqqq')", e), "%s", e);
+    char at[800]; snprintf(at, sizeof at, "%s", vdb_address(db, "main", "s"));
+    W5Many *s = w5set_open(at, 2, e, sizeof e); CHECK(s, "%s", e);
+    for (int k = 0; k < 30; k++) { snprintf(q, sizeof q, "UPDATE s SET t = 'spaeter-%c%c%c%c%c%czzz' WHERE id = 1", 'a' + k % 26, 'b' + k % 25, 'c' + k % 24, 'd' + k % 23, 'e' + k % 22, 'f' + k % 21); CHECK(!sql(d, q, e), "%s", e); }
+    W5Val v; CHECK(s && !w5set_values(s, 1, 0, 1, &v, e, sizeof e) && v.ends && !memcmp(v.bytes, "erste-aaaaaaaaqqq", 17), "the reader lost its state: %s", e);
+    printf("    beside a reader: its own value %d times, values that came after it %d times\n", left("erste-aaaaaaaaqqq"), left("spaeter-"));
+    CHECK(left("erste-aaaaaaaaqqq") == 1 && left("spaeter-") <= 2, "the reader keeps back more than its own state");
+    w5set_close(s); vdb_close(d, e, sizeof e);
+    d = open_db(0); CHECK(!sql(d, "DELETE FROM s", e) && !sql(d, "INSERT INTO b VALUES (1)", e), "%s", e); vdb_close(d, e, sizeof e);
+    CHECK(!left("erste-") && !left("spaeter-"), "after the reader: %d and %d values left", left("erste-"), left("spaeter-"));
+}
 static void secrets(Vdb *d) {
     char e[300], q[200];
     CHECK(!sql(d, "CREATE TABLE s (id int, t text)", e), "%s", e);
@@ -659,7 +776,7 @@ static void part_everything(void) {
 }
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*f)(void); } parts[] = {{"beside_wal", part_beside_wal}, {"beside_file", part_beside_file}, {"readers_all_the_time", part_readers_all_the_time}, {"plain_file", part_plain_file},
-        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"stopped_look", part_stopped_look}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"everything", part_everything}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
+        {"large_commit", part_large_commit}, {"stopped_writer", part_stopped_writer}, {"stopped_look", part_stopped_look}, {"killed_writer", part_killed_writer}, {"turns", part_turns}, {"line", part_line}, {"plain_norm", part_plain_norm}, {"purge_auto", part_purge_auto}, {"steps", part_steps}, {"busy", part_busy}, {"fork", part_fork}, {"cancel_join", part_cancel_join}, {"wiped", part_wiped}, {"old_values", part_old_values}, {"clearing", part_clearing}, {"counted", part_counted}, {"everything", part_everything}, {"small_inserts", part_small_inserts}, {"lookups", part_lookups}, {"moved", part_moved}, {"new_wal", part_new_wal}, {"writer", part_writer}, {"create", part_create}, {"tail", part_tail}};
     const char *t = getenv("TMPDIR"); int all = 0, from = 1;
     if (argc > 1 && atof(argv[1]) > 0) { seconds = atof(argv[1]); from = 2; }
     snprintf(dir, sizeof dir, "%s/vcol_locks_%d", t && *t ? t : ".", (int)getpid());

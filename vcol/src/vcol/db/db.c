@@ -55,6 +55,7 @@ typedef struct VReg {
 /* one state to look at instead of the newest: that of the begin of a transaction */
 typedef struct { const char *file; uint64_t ino, end, salt, wal_end; int wal; } VSnap;      /* wal: its WAL is still open as wal - 1, whoever has begun a new one since; 0: not */
 static __thread const VSnap *vt_snap;
+static int vt_old_state(void) { return vt_snap != NULL; }
 static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
 static __thread uint32_t vt_wait_ms;                                 /* 0: ten seconds */
 static __thread int vt_no_companion;
@@ -103,7 +104,7 @@ static int vr_note_get(const char *file, uint64_t *size, uint64_t *gen) {
     uint8_t b[VR_NOTE];
     free(lp);
     if (fd < 0) return 0;
-    int all = v9_pread(fd, b, VR_NOTE, 0) == VR_NOTE, ok = !all ? 0 : !memcmp(b, "VNT5", 4) && box_crc(b, 24) == box_g32(b + 24) ? 1 : -1;
+    int all = v9_pread(fd, b, VR_NOTE, 0) == VR_NOTE, ok = !all || !memcmp(b, "VNP1", 4) ? 0 : !memcmp(b, "VNT5", 4) && box_crc(b, 24) == box_g32(b + 24) ? 1 : -1;
     v9_close_fd(fd);
     if (ok > 0) { *size = box_g64(b + 8); *gen = box_g64(b + 16); }
     return ok;
@@ -899,27 +900,91 @@ static int vt_readers(const char *path) {
         V9Stat st;
         if (fd < 0 && k) continue;                                   /* only the first one, then */
         if (fd < 0) { rc = errno != ENOENT && !v9_stat(l[k], &st) ? LK_STOP : LK_SYS; e = EACCES; break; }      /* LK_SYS: no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
-        rc = lock_shared(fd, NULL, READERS_MS);
+        rc = lock_shared(fd, READERS_MS);
         if (rc) v9_close_fd(fd); else got = fd;
     }
     free(f); free(l[0]); free(l[1]);
     if (rc && rc != LK_SYS) { errno = e; return -2; }
     return got;
 }
-/* -> 1: nobody reads a state that is older than the one on the disk. The caller has the writers' lock */
+/* Where the system has locks on single bytes that belong to an open file, a reader does not hold the file but the byte whose number is the end of the state it reads. Such an end is never used
+ * twice, so a writer knows for each dead range whether somebody can still need it, and one long reader keeps back only what lies before the end of its own state */
+#define READ_AT LINE_AT
+#if !defined(_WIN32) && defined(F_OFD_SETLK)
+static int read_held(int fd, uint64_t from, uint64_t n, uint64_t *end) {      /* 1: somebody reads a state that ends in [from, from + n); n 0: anywhere from there on */
+    struct flock f; memset(&f, 0, sizeof f);
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = (off_t)(READ_AT + from); f.l_len = (off_t)n;
+    if (fcntl(fd, F_OFD_GETLK, &f)) { *end = from + (n ? n - 1 : 0); return 1; }      /* not known: as if */
+    if (f.l_type == F_UNLCK) return 0;
+    *end = (uint64_t)f.l_start > READ_AT + from ? (uint64_t)f.l_start - READ_AT : from;
+    return 1;
+}
+/* -> a handle that says: somebody reads the state that ends at *end. -1: not possible here, vt_readers does it */
+static int vt_reader_at(const char *file, uint64_t *ino, uint64_t *end) {
+    int fd = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY), l = -1, ok = 0;
+    V9Stat st;
+    if (fd < 0) return -1;
+    if (!v9_fstat(fd, &st)) {
+        char *f = vu_join(file, vt_reader_file[0]);
+        *ino = (uint64_t)st.st_ino;
+        for (int k = 0; k < 5 && !ok; k++) {
+            if (!(*end = vr_end(fd, file)) || *end >= READ_AT - 1) break;
+            if ((l = v9_open(f, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644)) < 0 && (l = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY)) < 0) break;
+            if (line_lock(l, READ_AT + *end, 1, 0)) { v9_close_fd(l); l = -1; break; }
+            ok = vr_end(fd, file) == *end;                           /* still the state: a writer that ends it from here on finds this lock */
+            if (!ok) { v9_close_fd(l); l = -1; }
+        }
+        free(f);
+    }
+    v9_close_fd(fd);
+    return ok ? l : -1;
+}
+#else
+static int read_held(int fd, uint64_t from, uint64_t n, uint64_t *end) { (void)fd; (void)from; (void)n; (void)end; return 0; }
+static int vt_reader_at(const char *file, uint64_t *ino, uint64_t *end) { (void)file; (void)ino; (void)end; return -1; }
+#endif
+/* Dead ranges that begin before *keep may still be read. cur: the end of the state on the disk; who reads that one needs no dead range, unless changes in the WAL (wal) made some since.
+ * *other: somebody reads any other state, also one of a file that had this name before. -> 0: somebody reads and does not say what. The caller has the writers' lock and its state is on the disk */
+static int vt_keep(const char *file, uint64_t cur, int wal, uint64_t *keep, int *other) {
+    int known = 1;
+    *keep = 0; *other = 0;
+    for (int k = 0; k < 2 && known; k++) {
+        char *l = vu_join(file, vt_reader_file[k]);
+        int fd = v9_open(l, (O_RDWR | (k ? 0 : O_CREAT) | O_CLOEXEC) | O_BINARY, 0644);
+        known = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : k && errno == ENOENT;
+        if (fd >= 0) {
+            if (known) VCOL_FUNLOCK(fd);
+            uint64_t e, to = cur + (wal != 0);
+            for (uint64_t from = 1; known && from < to && read_held(fd, from, to - from, &e); from = e + 1) if (e > *keep) *keep = e;
+            *other |= *keep != 0 || (known && read_held(fd, cur + 1, 0, &e));
+            v9_close_fd(fd);
+        }
+        free(l);
+    }
+    return known;
+}
+/* -> 1: nobody reads. The caller has the writers' lock */
 static int vt_alone(const char *file) {
     int alone = 1;
     for (int k = 0; k < 2 && alone; k++) {
         char *l = vu_join(file, vt_reader_file[k]);
         int fd = v9_open(l, (O_RDWR | (k ? 0 : O_CREAT) | O_CLOEXEC) | O_BINARY, 0644);
         alone = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : k && errno == ENOENT;
-        if (fd >= 0) { if (alone) VCOL_FUNLOCK(fd); v9_close_fd(fd); }
+        if (fd >= 0) { uint64_t e; if (alone) { VCOL_FUNLOCK(fd); alone = !read_held(fd, 0, 0, &e); } v9_close_fd(fd); }
         free(l);
     }
     return alone;
 }
 /* a state to read from without a change: nothing it names is overwritten before vr_free */
 static VReg *vr_look(const char *file, char *err, size_t errlen) {
+    for (int k = 0; k < 5 && !vt_snap; k++) {
+        uint64_t ino, end;
+        const int at = vt_reader_at(file, &ino, &end);
+        if (at < 0) break;
+        VReg *r = vr_load(file, 0, err, errlen);
+        if (r && r->end == end && r->ino == ino) { r->rfd = at; return r; }
+        vr_free(r); v9_close_fd(at);
+    }
     int fd = vt_readers(file);
     if (fd == -2) { VU_SYS(file); return NULL; }
     VReg *r = vr_load(file, 0, err, errlen);
@@ -1063,19 +1128,38 @@ static int vt_wipe(int fd, uint64_t off, uint64_t len) {
     return 0;
 }
 static int vt_wiped(int fd, const VrSpan *g) { uint8_t b[32]; uint64_t n = g->len < 32 ? g->len : 32; if (fec_read_all(fd, b, n, g->off)) return 0; for (uint64_t k = 0; k < n; k++) if (b[k]) return 0; return 1; }
-/* Dead bytes and an old WAL lose their values as soon as nobody reads them. The lock is held for a moment only: it shows that nobody is left who began with an older state. Who comes
- * after that finds this one, which is on the disk and names none of these bytes, and no other writer is here meanwhile. So readers do not wait for the wiping, even when it is stopped */
+/* what of a dead range is behind everything that somebody may still read */
+static int vt_free_part(const VrSpan *g, uint64_t keep, VrSpan *part) {
+    *part = *g;
+    if (g->off >= keep) return 1;
+    if (g->off + g->len <= keep) return 0;
+    part->off = keep; part->len = g->off + g->len - keep;
+    return 1;
+}
+static int vt_part_wiped(int fd, const VrSpan *g, int whole) {       /* a part can have grown at its end since it was wiped */
+    if (whole || g->len <= 32) return vt_wiped(fd, g);
+    const VrSpan last = {.off = g->off + g->len - 32, .len = 32};
+    return vt_wiped(fd, g) && vt_wiped(fd, &last);
+}
+/* Dead bytes and an old WAL lose their values as soon as nobody reads them, step by step: a reader keeps back what its own state names, and nothing that came after it. Whoever begins to read
+ * now finds the state on the disk, which names none of these bytes, and no other writer is here meanwhile. So readers do not wait for the wiping, even when it is stopped */
 static void vt_erase(VTx *x, int old_wal) {
-    int any = old_wal >= 0;
+    VReg *r = x->r; uint64_t keep; int other, bad = 0, did = 0;
     x->left = 0;
-    for (uint32_t k = x->r->ngone; k-- > 0 && !any;) any = !vt_wiped(x->r->fd, &x->r->gone[k]);      /* the newest are the last */
-    if (!any) return;
-    if (!vt_alone(x->file)) { x->left = 1; return; }
-    int bad = 0;
-    for (uint32_t k = 0; k < x->r->ngone && !bad; k++) if (!vt_wiped(x->r->fd, &x->r->gone[k])) bad = vt_wipe(x->r->fd, x->r->gone[k].off, x->r->gone[k].len);
-    if (v9_fsync(x->r->fd) || bad) x->left = 1;
+    if (!r->ngone && old_wal < 0) return;
+    if (!vt_keep(x->file, r->end, r->walfd >= 0 && r->wal_end > VWL_HEAD, &keep, &other)) {
+        x->left = old_wal >= 0;
+        for (uint32_t k = r->ngone; k-- > 0 && !x->left;) x->left = !vt_wiped(r->fd, &r->gone[k]);
+        return;
+    }
+    for (uint32_t k = 0; k < r->ngone && !bad; k++) {
+        VrSpan g;
+        if (r->gone[k].off < keep) x->left = 1;
+        if (vt_free_part(&r->gone[k], keep, &g) && !vt_part_wiped(r->fd, &g, r->gone[k].off >= keep)) { bad = vt_wipe(r->fd, g.off, g.len); did = 1; }
+    }
+    if ((did && v9_fsync(r->fd)) || bad) x->left = 1;
     V9Stat st;
-    if (old_wal >= 0 && !v9_fstat(old_wal, &st) && st.st_size > 0 && (vt_wipe(old_wal, 0, (uint64_t)st.st_size) || v9_fsync(old_wal))) x->left = 1;
+    if (old_wal >= 0 && !v9_fstat(old_wal, &st) && st.st_size > 0) { if (other) x->left = 1; else if (vt_wipe(old_wal, 0, (uint64_t)st.st_size) || v9_fsync(old_wal)) x->left = 1; }
 }
 static int vt_references(VTx *x, char *err, size_t errlen);
 /* One flush for many commits: a commit is written under the writers' lock and flushed after it was given back. Threads that wait for the same WAL stand at one mutex; who gets
@@ -1153,7 +1237,9 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     vcol_timer clock = {0, VCOL_OP_CHECKPOINT};
     if (r->walfd >= 0) clock = vlog_clock(VCOL_OP_CHECKPOINT);
     if ((rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
-    if (r->ngone && vt_wiped(r->fd, &r->gone[0])) {        /* wiping begins at the first one. While a reader keeps it from beginning there can be thousands, and none has to be looked at */
+    int wiped = 0;                                                   /* a reader can keep thousands of them back: a few of them show whether some are done */
+    for (uint32_t k = 0, step = r->ngone > 16 ? r->ngone / 16 : 1; k < r->ngone && !wiped; k += step) wiped = vt_wiped(r->fd, &r->gone[k]);
+    if (wiped) {
         uint32_t m = 0;
         for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
         r->ngone = m;
@@ -2856,11 +2942,13 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
                 free(in);
             }
             uint64_t pos = s.size;                                   /* a block of error correction behind that is written over */
-            if (v9_ftruncate(r->fd, pos) || vr_write(r, r->fd, &pos, 0, err, errlen)) {
+            if (mark_begin(path) < 0) rc = VU_SYS(path);             /* who opens the plain file now still finds it */
+            else if (v9_ftruncate(r->fd, pos) || vr_write(r, r->fd, &pos, 0, err, errlen)) {
                 rc = *err ? vu_classify(0, err) : VU_SYS(path);
                 if (v9_ftruncate(r->fd, s.size)) {}
                 v9_fsync(r->fd);
             }
+            mark_end();
         }
         free(stem); free(s.seg);
         w5box_unlock(&l);
@@ -3019,7 +3107,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
             rc = vt_publish_now(vt_tx, 1, err, errlen);
             if (!rc && (wait || old)) vt_erase(vt_tx, -1);
             rc = vd_leave(d, &l, rc, err, errlen);
-        }
+        } else if (!alone && wait && !vd_enter(d, 0, &l, e, sizeof e)) { vt_erase(vt_tx, -1); vd_leave(d, &l, VU_OK, e, sizeof e); }      /* what the readers do not need */
         d->o.wait_ms = was;
         td_drop(d);                                                  /* the steps above are changes as well */
     }

@@ -232,6 +232,36 @@ static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t
 }
 void w5box_trailer_free(W5Trailer *t) { free(t->seg); t->seg = NULL; }
 
+/* ---- which state of a plain file is read. Who opens one looks once (plain_end), and everything below uses that */
+static __thread const char *open_path;                               /* the very pointer, not its text */
+static __thread PlainEnd open_at;
+static uint64_t box_end(int fd, const char *path, uint64_t raw) {
+    if (open_path == path) return open_at.end;
+    if (mark_own && !strcmp(mark_own, path)) return w5_fec_logical_end_fd(fd, raw);
+    PlainEnd e;
+    plain_end(fd, path, &e);
+    return e.end;
+}
+static uint64_t box_len(const char *path) { return open_path == path && open_at.live ? open_at.end : 0; }      /* for w5r_open: 0 is the whole file */
+typedef struct { int fd; const char *path; PlainEnd at; } BoxPin;
+static int pin_begin(const char *path, BoxPin *p) {                  /* -> 0: nothing to pin, the path is opened as it is */
+    if (vt_is(path) || open_path == path || (mark_own && !strcmp(mark_own, path))) return 0;
+    p->fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (p->fd < 0) return 0;
+    p->path = open_path; p->at = open_at;
+    PlainEnd e;
+    plain_end(p->fd, path, &e);
+    open_path = path; open_at = e;
+    return 1;
+}
+static int pin_end(const char *path, BoxPin *p, int good) {          /* -> 1: what was read is one state. 0: the file was replaced, or changed while it could not be read: again */
+    const uint64_t seq = open_at.seq;
+    open_path = p->path; open_at = p->at;
+    const int one = same_file(p->fd, path) && (good || mark_no(path) == seq);
+    v9_close_fd(p->fd);
+    return one;
+}
+
 int w5box_is(const char *path) {
     if (vt_is(path)) { int t = vt_there(path); if (!t) errno = ENOENT; return t > 0 ? 1 : -1; }
     int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
@@ -240,7 +270,7 @@ int w5box_is(const char *path) {
     uint8_t b[8];
     int r = 0;
     if (!v9_fstat(fd, &st)) {
-        uint64_t end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size);
+        uint64_t end = box_end(fd, path, (uint64_t)st.st_size);
         if (end >= W5BOX_TRAILER && v9_pread(fd, b, 8, end - 8) == 8) r = !memcmp(b, "TRLCVCLV", 8);
     }
     v9_close_fd(fd);
@@ -254,7 +284,7 @@ int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
     int rc;
     uint8_t b[8];
     if (v9_fstat(fd, &st)) { rc = box_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_close_fd(fd); return rc; }
-    const uint64_t end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size);
+    const uint64_t end = box_end(fd, path, (uint64_t)st.st_size);
     if (end < W5BOX_TRAILER) rc = box_fail(err, errlen, "truncated file");
     else if (v9_pread(fd, b, 8, end - 8) != 8) rc = box_fail(err, errlen, "%s: %s", path, strerror(errno));
     else if (memcmp(b, "TRLCVCLV", 8)) rc = box_fail(err, errlen, "not a container (no trailer): if an append was interrupted, run repair");
@@ -263,7 +293,7 @@ int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen) {
     return rc;
 }
 
-int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
+static int state_in(const char *path, W5State *s, char *err, size_t errlen) {
     memset(s, 0, sizeof *s);
     int box = w5box_is(path);
     if (box < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
@@ -273,18 +303,28 @@ int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
         s->gen = t.gen; s->size = t.end; s->rows = t.rows; s->ngroups = t.ngroups; s->nseg = t.nseg; s->seg = t.seg;
         return 0;
     }
-    W5R *r = w5r_open(path, 0, 0, 2, err, errlen);
+    W5R *r = w5r_open(path, 0, box_len(path), 2, err, errlen);
     if (!r) return -1;
     s->rows = w5r_rows(r);
     w5r_close(r);
     box_Map m;
     if (map_file(path, &m, err, errlen)) return -1;
-    s->size = w5_fec_logical_end_buf(m.p, m.n); s->ngroups = 1; s->nseg = 1;
+    s->size = box_end(m.fd, path, m.n); s->ngroups = 1; s->nseg = 1;
+    if (s->size > m.n || s->size < FOOT) { unmap(&m); return box_fail(err, errlen, "the file changed while it was read"); }
     s->seg = (W5Seg *)box_xcalloc(sizeof *s->seg);
     s->seg[0].len = s->size; s->seg[0].nrows = s->rows;
     s->seg[0].footer_crc = box_crc(m.p + s->size - FOOT, FOOT);
     unmap(&m);
     return 0;
+}
+
+int w5box_state(const char *path, W5State *s, char *err, size_t errlen) {
+    for (int k = 0;; k++) {
+        BoxPin p;
+        const int pinned = pin_begin(path, &p), rc = state_in(path, s, err, errlen);
+        if (!pinned || pin_end(path, &p, !rc) || k > 1000) return rc;
+        free(s->seg); s->seg = NULL;
+    }
 }
 
 /* the list of the segments at pos and the trailer behind it. -> 0, or -1 and errno */
@@ -318,7 +358,15 @@ int w5box_append_ex(const char *path, const char *const *files, const uint64_t *
     return w5box_append_fl(path, files, row_start, nrows, groups, NULL, n, new_ngroups, rows, expect, gen, err, errlen);
 }
 int w5box_append_fl(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, char *err, size_t errlen) {
-    return append_to(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, expect, gen, NULL, NULL, err, errlen);
+    const int mark = mark_begin(path);
+    if (mark < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    const int rc = append_to(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, expect, gen, NULL, NULL, err, errlen);
+    if (rc && mark) {                                                /* as it was */
+        int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY); V9Stat st;
+        if (fd >= 0) { if (!v9_fstat(fd, &st) && (uint64_t)st.st_size > mark_size && w5_fec_logical_end_fd(fd, (uint64_t)st.st_size) != mark_size && v9_ftruncate(fd, mark_size)) {} v9_close_fd(fd); }
+    }
+    if (mark) mark_end();
+    return rc;
 }
 /* known: the state of the file, read by a caller that has held its lock ever since; after: the state it is in then. Both may be NULL */
 static int append_to(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, const W5State *known, W5Trailer *after, char *err, size_t errlen) {
@@ -463,11 +511,17 @@ static inline int chain(const uint8_t *buf, uint64_t size, const char *path, uin
 int w5box_verify_chain(const char *path, uint64_t *gens, uint32_t *segs, uint64_t *rows, char *err, size_t errlen) {
     if (vr_is(path)) return vr_verify(path, gens, segs, rows, err, errlen);
     box_Map m;
-    if (map_file(path, &m, err, errlen)) return -1;
-    uint64_t end = w5_fec_logical_end_buf(m.p, m.n);
-    int rc = chain(m.p, end, path, gens, segs, rows, err, errlen);
-    unmap(&m);
-    return rc;
+    for (int k = 0;; k++) {
+        BoxPin p;
+        const int pinned = pin_begin(path, &p);
+        int rc = map_file(path, &m, err, errlen);
+        if (!rc) {
+            const uint64_t end = box_end(m.fd, path, m.n);
+            rc = end > m.n ? box_fail(err, errlen, "the file changed while it was read") : chain(m.p, end, path, gens, segs, rows, err, errlen);
+            unmap(&m);
+        }
+        if (!pinned || pin_end(path, &p, !rc) || k > 1000) return rc;
+    }
 }
 static inline int plain_ok(const char *path, uint64_t end, char *err, size_t errlen) {
     const W5Seg s = {.len = end};
@@ -827,23 +881,16 @@ static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t 
         s->gn = (uint32_t *)box_xcalloc(sizeof *s->gn);
         s->gf[0] = (W5R **)box_xcalloc(sizeof *s->gf[0]);
         s->gfirst[0] = (uint64_t *)box_xcalloc(16);
-        s->gf[0][0] = w5r_open(path, 0, 0, profile, err, errlen);
+        s->gf[0][0] = w5r_open(path, 0, box_len(path), profile, err, errlen);
         if (!s->gf[0][0]) { free(s->gf[0]); free(s->gfirst[0]); free(s->gf); free(s->gfirst); free(s->gn); free(s->path); free(s); return NULL; }
         s->gn[0] = 1; s->f = s->gf[0]; s->first = s->gfirst[0]; s->n = 1;
         s->rows = s->prows = s->gfirst[0][1] = w5r_rows(s->gf[0][0]);
         w5set_build_colmap(s);
         return s;
     }
-    /* readers take the shared lock while they open: an append is never seen half done (skip when caller already holds w5box_lock) */
-#ifdef _WIN32
-    int lk = -1;
     (void)take_lock;
-#else
-    int lk = take_lock ? v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1;
-    if (lk >= 0) lock_shared(lk, path, LOCK_READ_MS);
-#endif
     W5Trailer t;
-    if (w5box_trailer(path, &t, err, errlen)) { if (lk >= 0) v9_close_fd(lk); free(s->path); free(s); return NULL; }
+    if (w5box_trailer(path, &t, err, errlen)) { free(s->path); free(s); return NULL; }
     s->ngroups = t.ngroups;
     s->gf = (W5R ***)box_xcalloc(t.ngroups * sizeof *s->gf);
     s->gfirst = (uint64_t **)box_xcalloc(t.ngroups * sizeof *s->gfirst);
@@ -873,11 +920,9 @@ static W5Many *open_body(const char *path, int profile, int take_lock, uint64_t 
     if (changed) { if (ov_open(s, &t, version, entry, err, errlen)) goto bad; }
     else if (version) { box_fail(err, errlen, "no version %llu in this file", (unsigned long long)version); goto bad; }
     w5set_build_colmap(s);
-    if (lk >= 0) v9_close_fd(lk);
     w5box_trailer_free(&t);
     return s;
 bad:
-    if (lk >= 0) v9_close_fd(lk);
     w5box_trailer_free(&t);
     w5set_close(s);
     return NULL;
@@ -903,7 +948,16 @@ static W5Many *open_when(const char *path, int profile, int take_lock, uint64_t 
     int done = 0;
     lib_fork_watch();
     if (table) {                                                     /* no lock keeps a writer out: the state is looked at before and after, and what it names is not overwritten while .readers is held */
-        if ((rfd = vt_readers(path)) == -2) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
+        for (int k = 0; k < 5 && !done && !vt_old_state(); k++) {            /* it says which state it reads (vt_reader_at), so only what that one names is kept for it */
+            uint64_t ino, end, b[4];
+            char *f = vt_file(path);
+            if ((rfd = vt_reader_at(f, &ino, &end)) < 0) { free(f); break; }
+            s = open_body(path, profile, 0, version, entry, err, errlen);
+            done = s && vr_mark(f, b) && b[0] == ino && b[2] == end;
+            free(f);
+            if (!done) { w5set_close(s); s = NULL; v9_close_fd(rfd); rfd = -1; }
+        }
+        if (!done && (rfd = vt_readers(path)) == -2) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }
         char *file = vt_file(path);
         for (int k = 0; k < 200 && !done; k++) {
             uint64_t a[4], b[4];
@@ -915,19 +969,13 @@ static W5Many *open_when(const char *path, int profile, int take_lock, uint64_t 
         }
         free(file);
     }
-#ifndef _WIN32
-    for (int k = 0; k < 1000 && !done && !table; k++) {
-        int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
-        if (lk < 0) break;
-        int rc = lock_shared(lk, path, LOCK_READ_MS);
-        if (rc == LK_BUSY || rc == LK_STOP) { v9_close_fd(lk); lock_said(rc, path, 0, 0, err, errlen); return NULL; }
+    for (int k = 0; k < 1000 && !done && !table; k++) {              /* no lock: the last finished state is read, whoever is changing the file */
+        BoxPin p;
+        if (!pin_begin(path, &p)) break;
         s = open_body(path, profile, 0, version, entry, err, errlen);
-        done = rc || same_file(lk, path);
-        if (!rc) VCOL_FUNLOCK(lk);
-        v9_close_fd(lk);
-        if (!done) { w5set_close(s); s = NULL; }
+        done = pin_end(path, &p, s != NULL);
+        if (!done) { w5set_close(s); s = NULL; if (vr_is(path)) return open_when(path, profile, take_lock, version, entry, err, errlen); }
     }
-#endif
     if (!done) s = open_body(path, profile, 0, version, entry, err, errlen);
     if (s) s->rfd = rfd; else if (rfd >= 0) v9_close_fd(rfd);
     return s;

@@ -847,7 +847,7 @@ class VColio:
         self.close()
         return _vcol.upsert(self._require_path(), key_col, columns, options or None)
 
-    # ---- changes and versions. Every change takes versioned=True, label=, scope= (a saved name or parts), purge="now" | "later"
+    # ---- changes and versions. Every change takes versioned=True, label=, scope= (a saved name or parts), purge="auto" | "now" | "later"
     def update_rows(self, rows, columns, **options):
         self.close()
         return _vcol.update_rows(self._require_path(), rows, columns, options or None)

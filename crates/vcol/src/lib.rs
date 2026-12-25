@@ -512,6 +512,13 @@ pub struct Change {
     pub label: Option<String>,
     /// Old values that no version keeps may stay in the bytes until the next fold.
     pub purge_later: bool,
+    /// They are gone from the file when the call returns. With neither of the two: at once from files below 64 MiB, later from larger ones.
+    pub purge_now: bool,
+}
+impl Change {
+    fn purge(&self) -> c_int {
+        if self.purge_later { 1 } else if self.purge_now { 0 } else { 2 }
+    }
 }
 
 /// Runs one change with C options -> the number of the version it made, if any.
@@ -520,7 +527,7 @@ fn with_options(c: &Change, f: impl FnOnce(*const vcol_sys::W5Write, *mut c_char
     let mut made: u64 = 0;
     let mut err = [0 as c_char; 512];
     let rc = unsafe {
-        let w = vcol_sys::w5_change_options(c.versioned as c_int, opt_ptr(&scope), opt_ptr(&label), c.purge_later as c_int, &mut made);
+        let w = vcol_sys::w5_change_options(c.versioned as c_int, opt_ptr(&scope), opt_ptr(&label), c.purge(), &mut made);
         let rc = f(w, err.as_mut_ptr(), err.len());
         vcol_sys::free(w as *mut _);
         rc
@@ -1112,7 +1119,7 @@ impl Writer {
         let so = vcol_sys::W5StreamOpt { mode, key: opt_ptr(&key), batch_rows: o.batch_rows, batch_bytes: o.batch_bytes };
         let mut err = [0 as c_char; 512];
         let ptr = unsafe {
-            let w = vcol_sys::w5_change_options(o.change.versioned as c_int, opt_ptr(&texts[0]), opt_ptr(&texts[1]), o.change.purge_later as c_int, &mut *made);
+            let w = vcol_sys::w5_change_options(o.change.versioned as c_int, opt_ptr(&texts[0]), opt_ptr(&texts[1]), o.change.purge(), &mut *made);
             let p = vcol_sys::w5sw_open_opt(cp.as_ptr(), w, &so, err.as_mut_ptr(), err.len());
             vcol_sys::free(w as *mut _);
             p

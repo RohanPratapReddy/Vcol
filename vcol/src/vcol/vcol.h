@@ -1870,7 +1870,9 @@ typedef struct {
     const struct W5Scope *scope;  /* with versioned = 1: which of the touched cells to keep (NULL: all) */
     const char *scope_name;       /* or a scope saved in the file */
     const char *version_label;    /* a text stored with the version */
-    int purge;                    /* W5_PURGE_NOW: old values that no version keeps are gone from the file when the call returns; W5_PURGE_LATER: at the next fold */
+    int purge;                    /* when old values that no version keeps leave the file. W5_PURGE_AUTO (what w5_write_defaults sets): a plain file below 64 MiB, and a table of a database, is
+                                     rid of them when the call returns; a larger one when a change comes after a minute without one, when many changes wait, or with w5_compact.
+                                     W5_PURGE_NOW: always when the call returns. W5_PURGE_LATER: when many changes wait, or with w5_compact */
     uint32_t max_changes;         /* change segments that may wait before a change folds them in (0: 64) */
     uint64_t *version_made;       /* out: the number of the new version */
     int safe;                     /* 1: a safe file (SPEC-SAFE.md) for w5set_open_safe and the Rust reader: nothing compressed, the same bytes for the same input. Column kinds
@@ -1881,7 +1883,7 @@ typedef struct {
     int forget_order;             /* 1, with cluster_by: the rows stay sorted and nobody can know any more how they were given: the hidden column with their old numbers (up to about 2.5
                                      bytes a row) is not stored. When a sorted file is written again (w5_compact), it loses that column too */
 } W5Write;
-enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1 };
+enum { W5_PURGE_NOW = 0, W5_PURGE_LATER = 1, W5_PURGE_AUTO = 2 };
 /* a scope: cells = rows x columns, several parts together. Rows by id (w5set_row_ids), by tests on columns, or both. A name "doc.orders[].sku" of a document column doc and a path
  * in it means the documents whose value at that path changes; the version keeps those documents whole */
 typedef struct { const char *col; uint8_t op; const uint8_t *val; uint64_t val_len; const uint8_t *val2; uint64_t val2_len; } W5ScopeTest;   /* op: W5_OP_* */
@@ -1986,7 +1988,7 @@ int w5box_is(const char *path);                                       /* 1: a co
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen);
 void w5box_trailer_free(W5Trailer *t);
 
-/* one appender at a time: path.lock is the writers' mutex, the file's own lock keeps new readers out until the trailer is written */
+/* one writer at a time, first come, first served: path.lock. Readers take no lock: they read the last finished state (fd is not used any more, -1) */
 typedef struct { int mutex, fd; } W5Lock;
 int w5box_lock(const char *path, W5Lock *l, char *err, size_t errlen);
 void w5box_unlock(W5Lock *l);

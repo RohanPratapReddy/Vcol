@@ -389,7 +389,7 @@ static W5Write *jp_options(Jp *j, jobjectArray o, uint64_t *made) {
 #undef JP_W
     if (x[JP_W_BUDGET_MS] != INT64_MIN) w->budget = (double)x[JP_W_BUDGET_MS] / 1000;
     if (x[JP_W_FEC] != INT64_MIN) { if (x[JP_W_FEC] < 0 || x[JP_W_FEC] > 50) jp_fail(j, VU_E_ARG, "fecPercent is 0 to 50"); w->fec_pct = (uint8_t)x[JP_W_FEC]; }
-    if (x[JP_W_PURGE_LATER] == 1) w->purge = W5_PURGE_LATER;
+    if (x[JP_W_PURGE_LATER] != INT64_MIN) w->purge = x[JP_W_PURGE_LATER] == 1 ? W5_PURGE_LATER : W5_PURGE_NOW;
     w->cluster_by = jp_col_bytes(j, o, 1, &n); w->cluster_len = (uint32_t)n;
     h = jp_at(j, o, 2); w->scope_name = jp_text(j, (jbyteArray)h); jp_let(j, h);
     h = jp_at(j, o, 3); w->version_label = jp_text(j, (jbyteArray)h); jp_let(j, h);

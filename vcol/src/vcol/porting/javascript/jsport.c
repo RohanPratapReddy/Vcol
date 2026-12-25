@@ -417,7 +417,7 @@ static void js_options(napi_env env, JsJob *j, napi_value o) {
     w->safe = js_flag(env, js_prop(env, o, "safe")); w->hashes = js_flag(env, js_prop(env, o, "hashes"));
     w->forget_order = js_flag(env, js_prop(env, o, "forgetOrder")); w->qat = js_flag(env, js_prop(env, o, "qat"));
     w->versioned = js_flag(env, js_prop(env, o, "versioned"));
-    w->purge = js_flag(env, js_prop(env, o, "purgeLater")) ? W5_PURGE_LATER : W5_PURGE_NOW;
+    if ((v = js_prop(env, o, "purgeLater"))) w->purge = js_flag(env, v) ? W5_PURGE_LATER : W5_PURGE_NOW;
     w->scope_name = js_text(env, j, js_prop(env, o, "scope"), NULL); w->version_label = js_text(env, j, js_prop(env, o, "label"), NULL);
 }
 static void js_secret(napi_env env, JsJob *j, napi_value v, int k) {

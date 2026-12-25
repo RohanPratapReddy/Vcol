@@ -370,12 +370,23 @@ func (t *Table) Filter(preds []Pred, matchAll bool) ([]uint64, error) {
 	return out, nil
 }
 
-// Change says how a change is made. The zero value is permanent: old values are not kept and are gone from the file when the call returns.
+// Change says how a change is made. The zero value is permanent: old values are not kept.
 type Change struct {
 	Versioned  bool   // keep a version of the table as it was before this change
 	Scope      string // a scope saved in the file: which of the touched cells the version keeps
 	Label      string // a text stored with the version
 	PurgeLater bool   // old values that no version keeps may stay in the bytes until the next fold
+	PurgeNow   bool   // they are gone from the file when the call returns. With neither: at once from files below 64 MiB, later from larger ones
+}
+
+func (c Change) purge() C.int {
+	if c.PurgeLater {
+		return 1
+	}
+	if c.PurgeNow {
+		return 0
+	}
+	return 2
 }
 
 func optText(s string) *C.char {
@@ -395,12 +406,10 @@ func withOptions(path string, c Change, f func(cp *C.char, w *C.W5Write, err *C.
 		C.free(unsafe.Pointer(label))
 		C.free(unsafe.Pointer(made))
 	}()
-	var versioned, purge C.int
+	var versioned C.int
+	purge := c.purge()
 	if c.Versioned {
 		versioned = 1
-	}
-	if c.PurgeLater {
-		purge = 1
 	}
 	w := C.w5_change_options(versioned, scope, label, purge, made)
 	defer C.free(unsafe.Pointer(w))
@@ -1040,12 +1049,10 @@ func NewWriter(path string, o WriterOptions) (*Writer, error) {
 		return (*C.char)(unsafe.Pointer(w.keep.bytes([]byte(s))))
 	}
 	w.made = (*C.uint64_t)(w.keep.alloc(8))
-	var versioned, purge C.int
+	var versioned C.int
+	purge := o.Change.purge()
 	if o.Change.Versioned {
 		versioned = 1
-	}
-	if o.Change.PurgeLater {
-		purge = 1
 	}
 	opts := C.w5_change_options(versioned, text(o.Change.Scope), text(o.Change.Label), purge, w.made)
 	defer C.free(unsafe.Pointer(opts))
@@ -1375,12 +1382,10 @@ func Apply(path string, ops []Op, ch Change) (uint64, error) {
 			x.in, x.ncols = in, C.uint32_t(len(o.Cols))
 		}
 	}
-	var versioned, purge C.int
+	var versioned C.int
+	purge := ch.purge()
 	if ch.Versioned {
 		versioned = 1
-	}
-	if ch.PurgeLater {
-		purge = 1
 	}
 	text := func(s string) *C.char {
 		if s == "" {

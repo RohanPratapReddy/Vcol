@@ -49,7 +49,8 @@ Every file starts with a self-identifying 56-byte prefix followed by a 3-section
   - Atomic mutations: `w5_update`, `w5_delete`, `w5_delete_rows` (sparse IDs), `w5_upsert` (key-based merge/dedup), `w5_compact`, and crash recovery (`w5box_repair`).
 - **Changes & versions**
   - Every change is appended as a small segment under one trailer: it happens at once or not at all. A fold (`w5_compact`, or by itself) writes the table again without them.
-  - Changes are permanent by default: overwritten and deleted values are gone from the file when the call returns (`purge = W5_PURGE_LATER` leaves that to the next fold).
+  - Changes are permanent by default. From files below 64 MiB, overwritten and deleted values are gone when the call returns. Larger files are not written again for every change: nobody reads the old values any more, but they stay in the bytes until a change comes after a minute without one, until many changes wait, or until `w5_compact`. `purge = W5_PURGE_NOW` removes them at once from files of any size, `W5_PURGE_LATER` leaves it to the last two for small files too.
+  - Readers and writers do not wait for each other: whoever opens a file while it is changed reads its last finished state. Writers take turns, first come, first served.
   - `versioned = 1` keeps the table as it was before the change, whole or only a scope of it (rows x columns, by row id or by tests): `w5_versions`, `w5set_open_at`, `w5_diff`, `w5_restore`, `w5_versions_drop`, `w5_scope_save`. A scope may name a place inside documents (`doc.orders[].sku`).
   - Old values are stored as differences where that is smaller; `w5_versions_pack` rewrites all history as small as possible.
   - More changes: `w5_update_rows` (rows in any order) and `w5_drop_columns`. Several writers can append at once: each encodes by itself and only the last step waits.

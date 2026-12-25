@@ -37,7 +37,7 @@ public final class WriteOptions {
     public WriteOptions hashes(boolean x) { return set(12, x); }
     /** Keeps a version of the table as it was before. */
     public WriteOptions versioned(boolean x) { return set(13, x); }
-    /** Old values that no version keeps may stay in the bytes until the next fold. */
+    /** Old values that no version keeps: true: they may stay in the bytes until the next fold; false: gone when the call returns; not given: gone at once from files below 64 MiB. */
     public WriteOptions purgeLater(boolean x) { return set(14, x); }
     /** With clusterBy: the order in which the rows were given is not stored, so the file is smaller and that order is gone. */
     public WriteOptions forgetOrder(boolean x) { return set(15, x); }

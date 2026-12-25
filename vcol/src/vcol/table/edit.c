@@ -499,6 +499,8 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
 
 #define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
 static __thread int segs_join;                                       /* the same for the file in which a transaction reads its own changes */
+#define PURGE_SMALL (64ull << 20)                                    /* W5_PURGE_AUTO: a plain file below this is written again at once */
+#define PURGE_IDLE_S 60                                              /* and a larger one by the first change after this many seconds without one */
 #define SEGS_FREE 64                                                 /* a table of a database with more segments than this, and more than one for 4 KiB, is written again as one: every reader opens all of them */
 #define SEGS_LOG 256                                                 /* a table whose changes go into the write-ahead log: joining its segments empties the log, so not at every eighth */
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
@@ -662,7 +664,7 @@ int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, cha
     VLOG_DONE(c_, rc_, path, in && n ? in[0].rows : 0);
     return rc_;
 }
-int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); if (lock_wait(path, &l, err, errlen)) return -1; int rc = fec_add_held(path, p, err, errlen); w5box_unlock(&l); return rc; }
+int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); if (lock_wait(path, &l, err, errlen)) return -1; int rc = mark_begin(path) < 0 ? edit_fail(err, errlen, "%s: %s", path, strerror(errno)) : fec_add_held(path, p, err, errlen); mark_end(); w5box_unlock(&l); return rc; }
 int w5_fec_repair(const char *path, int fix, uint32_t *n, char *err, size_t errlen) { if (fix != 1) return fec_repair_held(path, fix, n, err, errlen); W5Lock l; if (lock_wait(path, &l, err, errlen)) return -1; int rc = fec_repair_held(path, fix, n, err, errlen); w5box_unlock(&l); return rc; }
 int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_wait(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
 /* makes a change to the table *sp shows; the caller holds the lock. *sp is closed */
@@ -682,7 +684,7 @@ static __thread int old_left;                                        /* a change
 static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     if (w->safe) { w5set_close(*sp); *sp = NULL; return edit_fail(err, errlen, "a safe file is not changed in place: write it again"); }
     W5Many *s = *sp;
-    int rc = -1, partly = 0, held = 0, waits = 0, left = 1;
+    int rc = -1, partly = 0, held = 0, waits = 0, left = 1, mark = 0;
     Files f = {0};
     InList l = {0};
     W5Keep keep = {0};
@@ -701,8 +703,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (fold(path, sp, &fw, 0, 0, err, errlen)) goto out;
         if (!(s = *sp = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
     }
-    if (late) { int lk = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (lk >= 0) lock_shared(lk, path, LOCK_READ_MS); int bad = w5box_state(path, &st, err, errlen); if (lk >= 0) { VCOL_FUNLOCK(lk); v9_close_fd(lk); } if (bad) goto out; }
-    else if (w5box_state(path, &st, err, errlen)) goto out;
+    if (w5box_state(path, &st, err, errlen)) goto out;
     if (w->versioned && w->version_label && !wj_utf8((const uint8_t *)w->version_label, strlen(w->version_label))) { edit_fail(err, errlen, "the label of a version has to be UTF-8"); goto out; }      /* it goes into JSON: other bytes would make the image unreadable */
     if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }
     for (uint32_t z = 0; z < c->nset; z++) if (own_name(c->set[z].set, c->set[z].nset, err, errlen)) goto out;
@@ -849,6 +850,13 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     w5set_close(s); *sp = s = NULL;
     if (table) { vt_hold(path, 1); waits = 1; }                      /* a fold below is part of this change: nothing of it counts before the rules are tested */
     W5Trailer t;
+    int idle = 0;                                                    /* old values of earlier calls wait, and nobody has changed the file for a while */
+    if (!table) {
+        V9Stat was_st;
+        for (uint32_t k = 0; k < st.nseg && !idle; k++) idle = st.seg[k].flags == 1;
+        idle = idle && !v9_stat(path, &was_st) && (int64_t)time(NULL) - (int64_t)was_st.st_mtime >= PURGE_IDLE_S;
+        if ((mark = mark_begin(path)) < 0) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }      /* readers go on with the state before this change */
+    }
     if (append_to(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, &st, &t, err, errlen)) goto undo;
     files_free(&f);
     {
@@ -868,7 +876,9 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (bad) goto undo;
         small &= !joined;
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
-        if ((destroys && w->purge == W5_PURGE_NOW) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
+        /* W5_PURGE_AUTO: a small file is written again at once; a large one after it has rested, so that many changes one after the other do not each pay for all of it */
+        const int now = w->purge == W5_PURGE_NOW || (w->purge == W5_PURGE_AUTO && (table || end < PURGE_SMALL));
+        if ((destroys && now) || (idle && w->purge == W5_PURGE_AUTO) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
             left = 0;
         } else if (pct && !(joined && !table) && fec_add_held(path, pct, err, errlen)) goto undo;
@@ -893,10 +903,11 @@ undo:                                                                /* the file
         if (table) { vt_undo(path); goto out; }
         char e[8];
         int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-        if (fd >= 0) { if (st.size) { if (v9_ftruncate(fd, st.size)) edit_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_fsync(fd); } v9_close_fd(fd); }
-        if (pct) fec_add_held(path, pct, e, sizeof e);
+        if (fd >= 0) { if (st.size && (!mark || mark_own)) {      /* else another file is there already */ if (v9_ftruncate(fd, st.size)) edit_fail(err, errlen, "%s: %s", path, strerror(errno)); v9_fsync(fd); } v9_close_fd(fd); }
+        if (pct && (!mark || mark_own)) fec_add_held(path, pct, e, sizeof e);
     }
 out:
+    if (mark > 0) mark_end();
     if (held) w5box_unlock(late);
     in_free(&l); files_free(&f); w5b_keep_free(&keep); free(st.seg); free(meta.p); free(lost.b.p); free(names.b.p);
     return rc;

@@ -627,11 +627,8 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
         if (rc == LK_SYS) return VU_SYS(path);
         return rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", path) : vu_fail(err, errlen, VU_E_OTHER, "%s: waiting for a lock was cancelled", path);
     }
-    if ((rc = lock_data(path, wait_ms ? wait_ms : 1, &l->fd)) == LK_SYS && errno == ENOENT) return VU_OK;      /* not made yet: the name alone is held */
-    if (!rc) return VU_OK;
-    rc = rc == LK_SYS ? VU_SYS(path) : rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s: a reader does not let go of this file", path) : vu_fail(err, errlen, VU_E_OTHER, "%s: waiting for a lock was cancelled", path);
-    vu_unlock(l);
-    return rc;
+    if (!vr_is(path)) mark_mend(path);                               /* readers are not kept out: a file of this name is replaced, not written over */
+    return VU_OK;
 }
 void vu_unlock(W5Lock *l) {                                          /* unlocked by name: a child that was forked meanwhile has the descriptor too */
     if (l->fd >= 0) { VCOL_FUNLOCK(l->fd); v9_close_fd(l->fd); }
@@ -743,24 +740,26 @@ static int vu_get_file(const char *path, uint64_t most, uint8_t **out, uint64_t 
 static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err, size_t errlen) {
     int in = v9_open(src, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (in < 0) return VU_SYS(src);
-    if (shared) { int lk = lock_shared(in, src, LOCK_READ_MS); if (lk && lk != LK_SYS) { v9_close_fd(in); return vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", src); } }      /* LK_SYS: a file system without locks */
+    PlainEnd e = {0};                                                /* the last finished state: a writer may be at work behind it */
+    if (shared) plain_end(in, src, &e);
     V9Stat st;
     int rc = v9_fstat(in, &st) ? VU_SYS(src) : !V9_ISREG(st.st_mode) ? vu_fail(err, errlen, VU_E_ARG, "%s: not a file", src) : VU_OK;
     int out = rc ? -1 : v9_open(dst, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (!rc && out < 0) rc = VU_SYS(dst);
     uint8_t *b = (uint8_t *)edit_xmalloc(1u << 20);
-    uint64_t at = 0, size = rc ? 0 : (uint64_t)st.st_size;
+    uint64_t at = 0, size = rc ? 0 : e.live ? e.end : (uint64_t)st.st_size;
     while (!rc && at < size) {
         int64_t k = v9_pread(in, b, size - at < 1u << 20 ? (size_t)(size - at) : 1u << 20, at);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0) rc = VU_SYS(src);
+        else if (!k && shared && at >= e.end) break;                 /* its error correction went away for a change */
         else if (!k) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s: it was cut off while it was read", src);
         else if (wall(out, b, (uint64_t)k, at)) rc = VU_SYS(dst);
         else at += (uint64_t)k;
     }
     free(b);
+    if (!rc && shared && !e.live && e.end < size && mark_no(src) != e.seq && v9_ftruncate(out, e.end)) rc = VU_SYS(dst);      /* a change began: what lies behind the state may be of two */
     if (out >= 0 && v9_close_fd(out) && !rc) rc = VU_SYS(dst);
-    if (shared) VCOL_FUNLOCK(in);
     v9_close_fd(in);
     return rc;
 }

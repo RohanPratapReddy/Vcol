@@ -375,7 +375,7 @@ none:
 
 void w5_write_defaults(W5Write *w) {
     memset(w, 0, sizeof *w);
-    w->level = 3; w->read_speed = 100; w->partition_rows = 1u << 20; w->vocabulary = -1; w->filters = 1;
+    w->level = 3; w->read_speed = 100; w->partition_rows = 1u << 20; w->vocabulary = -1; w->filters = 1; w->purge = W5_PURGE_AUTO;
 }
 
 static int write_once(const char *path, const W5In *in, uint32_t n, const W5Write *w, double deadline, char *err, size_t errlen);

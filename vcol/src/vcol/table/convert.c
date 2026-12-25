@@ -463,10 +463,10 @@ int w5set_stats(const W5Many *s, W5FileStats *out, char *err, size_t errlen) {
             out->file_bytes = (uint64_t)st.st_size;
             int fd = vt_is(s->path) ? -1 : v9_open(s->path, O_RDONLY | O_CLOEXEC | O_BINARY);
             if (fd >= 0) {
-                uint64_t lend = w5_fec_logical_end_fd(fd, out->file_bytes);
+                uint64_t lend = box_end(fd, s->path, out->file_bytes);
                 v9_close_fd(fd);
                 out->logical_bytes = lend;
-                if (lend < out->file_bytes) {
+                if (lend < out->file_bytes && w5_fec_pct(s->path)) {      /* else a writer is at work behind it */
                     out->has_fec = 1;
                     out->fec_bytes = out->file_bytes - lend;
                 }

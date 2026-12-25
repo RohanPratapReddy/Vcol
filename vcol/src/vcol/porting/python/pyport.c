@@ -199,7 +199,8 @@ static int parse_write_opts(PyObject *opts_dict, PyWriteOpts *wo) {
     if ((v = PyDict_GetItemString(opts_dict, "purge")) && v != Py_None) {
         const char *p = PyUnicode_Check(v) ? PyUnicode_AsUTF8(v) : "";
         if (p && !strcmp(p, "later")) wo->w.purge = W5_PURGE_LATER;
-        else if (!p || strcmp(p, "now")) { PyErr_SetString(PyExc_ValueError, "purge is 'now' or 'later'"); free_write_opts(wo); return -1; }
+        else if (p && !strcmp(p, "now")) wo->w.purge = W5_PURGE_NOW;
+        else if (!p || strcmp(p, "auto")) { PyErr_SetString(PyExc_ValueError, "purge is 'auto', 'now' or 'later'"); free_write_opts(wo); return -1; }
     }
     if ((v = PyDict_GetItemString(opts_dict, "scope")) && v != Py_None) {       /* the name of a saved scope, or its parts */
         if (PyUnicode_Check(v)) wo->w.scope_name = keep_text(&wo->keep, v, NULL);

@@ -229,7 +229,7 @@ export interface ChangeOptions {
   /** Keeps a version of the table as it was before. */ versioned?: boolean;
   /** A scope saved in the file: which of the touched cells the version keeps. */ scope?: string;
   /** A text stored with the version. */ label?: string;
-  /** Old values that no version keeps may stay in the bytes until the next fold. */ purgeLater?: boolean;
+  /** Old values that no version keeps: true: they may stay in the bytes until the next fold; false: gone when the call returns; not given: gone at once from files below 64 MiB. */ purgeLater?: boolean;
   /** Changes that may wait before one folds them in. */ maxChanges?: number;
 }
 export interface WriteOptions extends ChangeOptions {
