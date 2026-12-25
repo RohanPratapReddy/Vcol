@@ -257,6 +257,26 @@ static void gone(const char *p) {
     }
     remove(p); remove(wal);
 }
+/* a table that claims more segments than its pages or the file can have, all checksums right: it is refused before anything is reserved */
+static void claims(const char *p) {
+    VdbOpt o; memset(&o, 0, sizeof o); o.create = 1; o.wait_ms = 20000; Vdb *d = NULL;
+    CHECK(vdb_open(p, &o, &d, er, sizeof er) >= 0, "open");
+    if (!d) return;
+    vdb_result_free(run(d, "CREATE TABLE a (x bigint)")); vdb_result_free(run(d, "INSERT INTO a VALUES (1)")); vdb_close(d, er, sizeof er);
+    uint64_t len; uint8_t *b = slurp(p, &len), *was = malloc(len); memcpy(was, b, len);
+    static const uint32_t many[] = {65, 1000, 10000000, 0xFFFFFFFF, 1};
+    for (int z = 0; z < 5; z++) {
+        uint8_t *t = b + len - 72, *root = b + g8(t + 32), *dbs = b + g8(root + 64), *one = b + g8(dbs + 32), *tabs = b + g8(one + 64);
+        p4(tabs + 48, many[z]);
+        p4(one + 76, crc(tabs, 96ull * g4(one + 72))); p4(dbs + 44, crc(one, g4(dbs + 40))); p4(root + 76, crc(dbs, 64ull * g4(root + 72))); p4(t + 56, crc(root, 64 + 16ull * (g4(t + 44) + g4(t + 48)))); p4(t + 60, crc(t, 60));
+        spit(p, b, len);
+        char *a = vdb_address(p, "main", "a"); W5Many *s = w5set_open(a, 2, er, sizeof er); const int good = many[z] == 1;
+        CHECK(good == (s != NULL), "%u segments claimed: %s", many[z], s ? "opened" : "refused");
+        CHECK(good == (v5c_db_verify(p, er, sizeof er) > 0), "%u segments claimed: the checker", many[z]);
+        w5set_close(s); free(a); memcpy(b, was, len);
+    }
+    free(b); free(was); remove(p);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const int segs = argc > 1 ? atoi(argv[1]) : 170; const uint64_t s0 = argc > 2 ? strtoull(argv[2], NULL, 10) : 1;
@@ -269,6 +289,7 @@ int main(int argc, char **argv) {
     remove(p); remove(q);
     dead(p, segs * 4);
     gone(p);
+    claims(p);
     remove(p); snprintf(l, sizeof l, "%s.lock", p); remove(l); snprintf(l, sizeof l, "%s.readers", p); remove(l); snprintf(l, sizeof l, "%s.readers.next", p); remove(l);
     snprintf(l, sizeof l, "%s.lock", q); remove(l);
     free(all);

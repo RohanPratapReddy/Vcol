@@ -2687,7 +2687,7 @@ static int64_t v5c_db_table(V5cDb *d, const uint8_t *e) {
     free(h);
     if (!ok) return v5c_db_no(d, "bad vcol.db block of a table", no);
     const uint32_t pages = (uint32_t)v5c_le(e + 76, 4);
-    if ((pages && (d->ver < 2 || pages > n)) || !n != !rows || !n != !list || (n && (!groups || groups > n))) return v5c_db_no(d, "bad entry of a table", no);
+    if ((pages && (d->ver < 2 || pages > n || n > 64ull * pages)) || n > d->end / 208 || !n != !rows || !n != !list || (n && (!groups || groups > n))) return v5c_db_no(d, "bad entry of a table", no);
     if (!n) return live ? v5c_db_no(d, "an empty table with live bytes", no) : 0;
     uint8_t *l = v5c_db_get(d, list, pages ? 24ull * pages : 48ull * n, (uint32_t)v5c_le(e + 56, 4), "bad segment list of a table", no), *bounds = NULL;
     uint32_t *bound = (uint32_t *)calloc(n, 4);

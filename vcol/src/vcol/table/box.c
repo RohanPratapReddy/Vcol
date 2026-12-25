@@ -4,6 +4,7 @@
 
 #define ENTRY 48
 #define FOOT 72
+#define SEG_LEAST (56 + 32 + FOOT + ENTRY)                          /* what one segment takes in a file at least, with its entry: nothing is reserved for more than there can be */
 #define VERSION 3                                                    /* the list in one piece; only read */
 #define VERSION_CHANGES 4                                            /* the same, and it holds change or history segments */
 #define VERSION_PAGES 6                                              /* the list in pages. 5 is a database file */
@@ -201,9 +202,9 @@ static inline int trailer_in(const uint8_t *buf, int fd, uint64_t size, uint64_t
     if (ver == 5) return box_fail(err, errlen, "this is a database file: name one of its tables");
     if ((ver != VERSION && ver != VERSION_CHANGES && ver != VERSION_PAGES) || res) return box_fail(err, errlen, "unsupported trailer version");
     const int paged = ver == VERSION_PAGES;
-    if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > (end / ENTRY) || eoff > end - W5BOX_TRAILER || prev > eoff || prev < 1) return box_fail(err, errlen, "bad trailer fields");
+    if (sz != end || gen < 1 || eoff % 8 || n < 1 || ng < 1 || ng > n || rows < 1 || n > end / SEG_LEAST || eoff > end - W5BOX_TRAILER || prev > eoff || prev < 1) return box_fail(err, errlen, "bad trailer fields");
     const uint64_t rlen = end - W5BOX_TRAILER - eoff;                /* the list itself, or the root of its pages */
-    if (paged ? rlen % PAGE_REF || !rlen || rlen / PAGE_REF > n : rlen != (uint64_t)n * ENTRY) return box_fail(err, errlen, "bad trailer fields");
+    if (paged ? rlen % PAGE_REF || !rlen || rlen / PAGE_REF > n || n > rlen / PAGE_REF * PAGE_SEGS : rlen != (uint64_t)n * ENTRY) return box_fail(err, errlen, "bad trailer fields");
     uint8_t *list = buf ? NULL : (uint8_t *)box_xmalloc(rlen);
     if (list && v9_pread(fd, list, rlen, eoff) != (int64_t)rlen) { free(list); return box_fail(err, errlen, "read failed"); }
     const uint8_t *ent = buf ? buf + eoff : list;

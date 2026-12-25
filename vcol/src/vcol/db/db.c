@@ -224,7 +224,7 @@ static int vr_db_in(const VReg *r, VrDb *d, char *err, size_t errlen) {
             memcpy(t->id, x, 16); t->no = box_g32(x + 16); t->parent = box_g32(x + 20); t->gen = box_g64(x + 24); t->rows = box_g64(x + 32); t->list_off = box_g64(x + 40);
             t->nseg = box_g32(x + 48); t->ngroups = box_g32(x + 52); t->list_crc = box_g32(x + 56); t->head_crc = box_g32(x + 60); t->head_off = box_g64(x + 64);
             t->head_len = box_g32(x + 72); t->npages = box_g32(x + 76); t->live = box_g64(x + 80); t->hash = box_g64(x + 88); t->page = p;
-            if (t->no >= d->next_table || (at && t->no <= d->t[at - 1].no) || t->npages > (r->ver < 2 ? 0 : t->nseg) || !t->nseg != !t->rows || !t->nseg != !t->list_off || (t->nseg && (!t->ngroups || t->ngroups > t->nseg))) { free(e); free(b); return VR_BAD("bad entry of a table"); }
+            if (t->no >= d->next_table || (at && t->no <= d->t[at - 1].no) || t->npages > (r->ver < 2 ? 0 : t->nseg) || (t->npages && t->nseg > (uint64_t)t->npages * PAGE_SEGS) || t->nseg > r->end / SEG_LEAST || !t->nseg != !t->rows || !t->nseg != !t->list_off || (t->nseg && (!t->ngroups || t->ngroups > t->nseg))) { free(e); free(b); return VR_BAD("bad entry of a table"); }
             d->nt = ++at;
         }
         free(e);
