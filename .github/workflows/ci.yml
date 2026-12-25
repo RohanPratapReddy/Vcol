@@ -177,6 +177,13 @@ jobs:
             ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
           ./.dmp/build/replay_read .dmp/conformance/*.vcol
           ./.dmp/build/replay_cross .dmp/conformance/*.vcol
+      - name: Vulkan on the processor, with the validation layer
+        run: |
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          make -f vcol/Makefile "$PWD/.dmp/build/card" \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          VCOL_CHECK=1 TMPDIR=/dev/shm ./.dmp/build/card 6
       - name: libFuzzer smoke runs (30 s each)
         run: |
           make -f vcol/Makefile fuzz \

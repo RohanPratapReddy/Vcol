@@ -62,21 +62,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     char a[300], b[300];
     fake_on();
+    setenv("VCOL_UNTESTED", "vulkan", 1);
+    W5Vulkan own; W5Vk *vk = NULL; uint64_t stage = 0;     /* every second length as a Vulkan device */
     V5File *f = v5_open_buf(d, n, 2, a, sizeof a);
     if (!f) return 0;
+    if (n % 2) { stage = late_stage(&own, 1 << 17); if (!(vk = w5vk_open(&own, b, sizeof b))) abort(); }
     for (uint32_t i = 0; i < f->nc && i < 16; i++) {
         const V5Col *c = &f->cols[i].c;
         const uint64_t size = c->rows * c->width;
         if (!c->parts || !c->width || !c->rows || c->width > 1 << 20 || c->rows > 1 << 21 || size > 4 << 20) continue;
         const uint64_t start = 0, work = n % 3 ? 5 << 20 : 30000;
         uint8_t *want = (uint8_t *)malloc(size);
-        NvCard card;
-        const uint64_t at[2] = {fake_take(size, 0), fake_take(work, 0)}, room[2] = {size, work};
-        if (!want || nv_open(&card, at, room, 2, b, sizeof b) || nv_ready(&card, b, sizeof b)) abort();
-        const int x = v5_read(f, i, &start, &c->rows, 1, want, size, a, sizeof a), y = card_col(f, i, 0, c->rows, at[0], &card, at[1], work, b, sizeof b);
-        if (!x != !y || (!x && memcmp(want, (void *)(uintptr_t)at[0], size))) { fprintf(stderr, "column %u: %s / %s\n", i, x ? a : "read", y ? b : "read"); abort(); }
-        nv_close(&card); fake_give(at[0]); fake_give(at[1]); free(want);
+        GpuCard card;
+        const uint64_t at[3] = {fake_take(size, 0), 0, fake_take(work, 0)}, room[3] = {size, 0, work};
+        const W5VkBuffer block[3] = {{at[0], at[0], size}, {0, 0, 0}, {at[2], at[2], work}};
+        if (!want || gpu_open(&card, vk, block, at, room, b, sizeof b) || gpu_ready(&card, b, sizeof b)) abort();
+        const int x = v5_read(f, i, &start, &c->rows, 1, want, size, a, sizeof a), y = card_col(f, i, 0, c->rows, at[0], &card, at[2], work, b, sizeof b), z = gpu_wait(&card, a, sizeof a);
+        if (z || !x != !y || (!x && memcmp(want, (void *)(uintptr_t)at[0], size))) { fprintf(stderr, "column %u: %s / %s\n", i, x ? a : "read", y ? b : "read"); abort(); }
+        gpu_close(&card); fake_give(at[0]); fake_give(at[2]); free(want);
     }
+    if (vk) { w5vk_close(vk); fake_give(stage); if (late_objects) abort(); }
     v5_close(f);
     return 0;
 }

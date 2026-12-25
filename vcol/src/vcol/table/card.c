@@ -7,7 +7,7 @@
 #define CARD_WHOLE (32ull << 20)                           /* up to here one block holds all values, and pieces without work for the card go up together: every copy costs some 40 us */
 #define CARD_WORTH (10ull << 20)                           /* smaller columns are there before a kernel has begun */
 
-typedef struct { uint32_t col; uint64_t start, count, step, w, to, work; const NvCard *card; uint64_t cap; pthread_mutex_t lock; CardStage *idle[THREADS_MOST + 1]; uint8_t *flat[THREADS_MOST + 1]; uint32_t nidle; uint8_t *whole, *waits; } CardRead;      /* waits: per piece, whether it lies in `whole` and has not been sent */
+typedef struct { uint32_t col; uint64_t start, count, step, w, to, work; const GpuCard *card; uint64_t cap; pthread_mutex_t lock; CardStage *idle[THREADS_MOST + 1]; uint8_t *flat[THREADS_MOST + 1]; uint32_t nidle; uint8_t *whole, *waits; } CardRead;      /* waits: per piece, whether it lies in `whole` and has not been sent */
 
 /* rows [r, r + m) of one stored column; what the card cannot take is in flat, at its place, and goes up as it is */
 static int card_rows(V5File *f, CardRead *j, uint64_t piece, CardStage *s, uint8_t *flat, uint64_t r, uint64_t m, char *err, size_t errlen) {
@@ -29,7 +29,7 @@ static int card_rows(V5File *f, CardRead *j, uint64_t piece, CardStage *s, uint8
         }
         if (s->took) {
             pthread_mutex_lock(&j->lock);
-            rc = nv_up(j->card, to + from, flat + from, at - from, err, errlen);
+            rc = gpu_up(j->card, GPU_VALUES, to + from, flat + from, at - from, err, errlen);
             pthread_mutex_unlock(&j->lock);
             from = at + take * w;
         }
@@ -40,8 +40,8 @@ static int card_rows(V5File *f, CardRead *j, uint64_t piece, CardStage *s, uint8
     if (rc) return rc;
     if (j->waits && !s->ncells) { j->waits[piece] = 1; return 0; }
     pthread_mutex_lock(&j->lock);
-    rc = nv_up(j->card, to + from, flat + from, at - from, err, errlen);
-    if (!rc && s->ncells) rc = nv_up(j->card, s->at, s->p, s->used, err, errlen) || nv_cells(j->card, cells, which, s->groups, err, errlen) ? -1 : 0;
+    rc = gpu_up(j->card, GPU_VALUES, to + from, flat + from, at - from, err, errlen);
+    if (!rc && s->ncells) rc = gpu_up(j->card, GPU_WORK, s->at, s->p, s->used, err, errlen) || gpu_cells(j->card, cells, which, s->groups, err, errlen) ? -1 : 0;
     pthread_mutex_unlock(&j->lock);
     return rc;
 }
@@ -68,7 +68,7 @@ static int card_piece(V5File *f, uint64_t k, void *p, char *err, size_t errlen) 
     return rc;
 }
 /* rows [start, start + count) of a stored column, whose values lie there as the caller gets them. work: size bytes on the card, or 0 */
-static int card_col(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t to, const NvCard *card, uint64_t work, uint64_t size, char *err, size_t errlen) {
+static int card_col(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t to, const GpuCard *card, uint64_t work, uint64_t size, char *err, size_t errlen) {
     if (!count) return 0;
     const V5Col *c = &f->cols[col].c;
     const v5f_Part *p = &f->parts[f->cols[col].plist[0]];
@@ -92,7 +92,7 @@ static int card_col(V5File *f, uint32_t col, uint64_t start, uint64_t count, uin
         for (e = k; e < n && j->waits[e]; e++) {}
         if (e == k) continue;
         const uint64_t a = k ? (start / j->step + k) * j->step - start : 0, b = e < n ? (start / j->step + e) * j->step - start : count;
-        rc = nv_up(card, to + a * j->w, j->whole + a * j->w, (b - a) * j->w, err, errlen);
+        rc = gpu_up(card, GPU_VALUES, to + a * j->w, j->whole + a * j->w, (b - a) * j->w, err, errlen);
     }
     for (uint32_t k = 0; k < j->nidle; k++) { free(j->idle[k]->p); free(j->idle[k]); if (!j->whole) free(j->flat[k]); }
     free(j->whole); free(j->waits);
@@ -135,9 +135,9 @@ static int w5set_card_ask_go(W5Many *s, uint32_t col, uint64_t start, uint64_t c
     return 0;
 }
 /* the values of these rows as always, then copied. mask: where their 0s and 1s go, 0: nowhere */
-static int card_copy(const NvCard *card, W5Val *v, const W5Card *c, uint64_t rows, uint64_t to, uint64_t mask, uint64_t *nulls, char *err, size_t errlen) {
+static int card_copy(const GpuCard *card, W5Val *v, const W5Card *c, uint64_t rows, uint64_t to, uint64_t mask, uint64_t *nulls, char *err, size_t errlen) {
     if (v->rows != rows || !card_like(v, c)) return box_fail(err, errlen, "the column changed its type");
-    if (c->rows && nv_up(card, to, v->data, c->bytes / c->rows * rows, err, errlen)) return -1;
+    if (c->rows && gpu_up(card, GPU_VALUES, to, v->data, c->bytes / c->rows * rows, err, errlen)) return -1;
     uint64_t none = 0;
     for (uint64_t k = 0; v->valid && k < rows; k++) none += !v->valid[k];
     *nulls += none;
@@ -145,11 +145,11 @@ static int card_copy(const NvCard *card, W5Val *v, const W5Card *c, uint64_t row
     if (!mask || !rows) return 0;
     uint8_t *all = v->valid;
     if (!all) { all = (uint8_t *)box_xmalloc(rows); memset(all, 1, rows); }
-    const int rc = nv_up(card, mask, all, rows, err, errlen);
+    const int rc = gpu_up(card, GPU_MASK, mask, all, rows, err, errlen);
     if (all != v->valid) free(all);
     return rc;
 }
-static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, char *err, size_t errlen) {
+static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, W5Vk *vk, const W5VkBuffer *block, char *err, size_t errlen) {
     W5Card now;
     if (w5set_card_ask_go(s, col, start, count, &now, err, errlen)) return -1;
     c->nulls = 0;
@@ -161,19 +161,19 @@ static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t 
     if (c->to % (uint64_t)c->w) return box_fail(err, errlen, "the address of the values does not suit their width");
     const uint64_t at[3] = {c->to, c->mask, c->work}, size[3] = {c->bytes, c->mask ? c->rows : 0, c->work ? c->work_size : 0};
     for (int a = 0; a < 3; a++) for (int b = 0; b < a; b++) if (size[a] && size[b] && at[a] < at[b] + size[b] && at[b] < at[a] + size[a]) return box_fail(err, errlen, "the blocks of memory overlap");
-    NvCard card;
-    if (nv_open(&card, at, size, 3, err, errlen)) return -1;
+    GpuCard card;
+    if (gpu_open(&card, vk, block, at, size, err, errlen)) return -1;
     const uint64_t work = up(c->work, 256), lost = work - c->work;
     uint64_t room = size[2] > lost ? size[2] - lost : 0;
     const uint32_t g = s->col_group[col];
     int rc = 0, plain = !s->ov && g != OV_NOGROUP;
     if (plain) for (uint32_t k = 0; k < s->gn[g]; k++) {      /* a column whose segments differ is put together by the processor */
         W5R *r = w5set_at(s, g, k, err, errlen); W5Val v;
-        if (!r || w5r_values(r, s->col_local[col], 0, 0, &v, err, errlen)) { nv_close(&card); return -1; }
+        if (!r || w5r_values(r, s->col_local[col], 0, 0, &v, err, errlen)) { gpu_close(&card); return -1; }
         plain &= card_like(&v, c);
         w5v_free(&v);
     }
-    if (room && plain && nv_ready(&card, err, errlen)) { nv_close(&card); return -1; }
+    if (room && plain && gpu_ready(&card, err, errlen)) { gpu_close(&card); return -1; }
     const uint64_t one = c->bytes / c->rows;
     if (!plain) {
         W5Val v;
@@ -196,8 +196,8 @@ static int w5set_card_read_go(W5Many *s, uint32_t col, uint64_t start, uint64_t 
         w5v_free(&v);
     }
     char late[200] = "";
-    if (nv_wait(&card, late, sizeof late) && !rc) rc = box_fail(err, errlen, "%s", late);      /* also after an error: nothing is on its way when the caller gets the memory back */
-    nv_close(&card);
+    if (gpu_wait(&card, late, sizeof late) && !rc) rc = box_fail(err, errlen, "%s", late);      /* also after an error: nothing is on its way when the caller gets the memory back */
+    gpu_close(&card);
     return rc;
 }
 int w5set_card_ask(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, char *err, size_t errlen) {
@@ -207,12 +207,21 @@ int w5set_card_ask(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Ca
     VLOG_LEAVE(s);
     return rc;
 }
-int w5set_card_read(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, char *err, size_t errlen) {
-    if (!s || !c) return box_fail(err, errlen, "bad arguments");
+static int card_read_as(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, W5Vk *vk, const W5VkBuffer *block, char *err, size_t errlen) {
     VLOG_ENTER(s, "W5Many");
     VlogHook c_ = vlog_in(VCOL_OP_READ, VCOL_SUB_READER, err, errlen);
-    int rc_ = w5set_card_read_go(s, col, start, count, c, err, errlen);
+    int rc_ = w5set_card_read_go(s, col, start, count, c, vk, block, err, errlen);
     VLOG_DONE(c_, rc_, s->path, count);
     VLOG_LEAVE(s);
     return rc_;
+}
+int w5set_card_read(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, char *err, size_t errlen) {
+    return s && c ? card_read_as(s, col, start, count, c, NULL, NULL, err, errlen) : box_fail(err, errlen, "bad arguments");
+}
+int w5set_card_read_vk(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *c, W5Vk *vk, const W5VkBuffer block[3], char *err, size_t errlen) {
+    if (!s || !c || !vk || !block) return box_fail(err, errlen, "bad arguments");
+    pthread_mutex_lock(&vk->lock);
+    const int rc = card_read_as(s, col, start, count, c, vk, block, err, errlen);
+    pthread_mutex_unlock(&vk->lock);
+    return rc;
 }

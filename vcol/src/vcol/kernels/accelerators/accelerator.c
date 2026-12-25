@@ -24,7 +24,7 @@ static size_t ac_find(void *state, void *seqs, size_t cap, const void *src, size
 }
 static void ac_open(void) {
     const char *may = getenv("VCOL_UNTESTED"), *pin = getenv("VCOL_QAT_LIBRARY");
-    if (!may || strcmp(may, "qat")) { snprintf(ac.why, sizeof ac.why, "Intel QAT has not been tested on a real device yet; VCOL_UNTESTED=qat uses it all the same"); return; }
+    if (!may || !strstr(may, "qat")) { snprintf(ac.why, sizeof ac.why, "Intel QAT has not been tested on a real device yet; VCOL_UNTESTED=qat uses it all the same"); return; }
     if (!ZSTD_registerSequenceProducer) { snprintf(ac.why, sizeof ac.why, "this libzstd takes no help from a device"); return; }
     void *h = v9_dlopen(pin && *pin ? pin : "libqatseqprod.so.1");
     if (!h && !(pin && *pin)) h = v9_dlopen("libqatseqprod.so");

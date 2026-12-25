@@ -1,7 +1,15 @@
 /* Columns in the memory of a graphics card (w5set_card_read) against the same rows read as always: first with a card made of ordinary memory (card.h), then with the real one, if there is one.
+ * The same with Vulkan: a made device, then every real one that fits, if vulkan.h was there to compile this. VCOL_CHECK=1: with the validation layer. VCOL_CARDS=made: no real one.
  * card [ROUNDS [SEED]]; card seeds FOLDER: small files for the fuzzer. Writes into $TMPDIR */
 #include "../vcol/vcol.c"
 #include "card.h"
+#if defined(__has_include)
+#if __has_include(<vulkan/vulkan.h>)
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#define REAL_VULKAN
+#endif
+#endif
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -12,23 +20,53 @@ static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed 
 static char dir[400], e[400];
 
 /* ---- the card: a made one or the real one */
-static int real;
+static int real;                                           /* 1: the card is real */
+static W5Vk *vulkan;                                       /* not NULL: everything goes through this */
+#ifdef REAL_VULKAN
+#include "card_vulkan.h"
+#endif
 static int (NV_CALL *r_alloc)(uint64_t *, size_t), (NV_CALL *r_free)(uint64_t), (NV_CALL *r_down)(void *, uint64_t, size_t), (NV_CALL *r_fill)(uint64_t, unsigned char, size_t);
 static void *r_context;
 enum { EDGE = 256 };
 static uint64_t dev_take(size_t n) {                       /* the real card has no address checker: marked bytes on both sides */
     if (!real) return fake_take(n, 0);
+#ifdef REAL_VULKAN
+    if (vulkan) return tv_take(n, EDGE);
+#endif
     uint64_t p = 0;
     if (r_alloc(&p, n + 2 * EDGE) || r_fill(p, 0xA5, n + 2 * EDGE)) { puts("the card has no memory left"); exit(2); }
     return p + EDGE;
 }
-static void dev_read(void *o, uint64_t at, size_t n) { if (!real) memcpy(o, (void *)(uintptr_t)at, n); else if (n && r_down(o, at, n)) abort(); }
+static void dev_read(void *o, uint64_t at, size_t n) {
+#ifdef REAL_VULKAN
+    if (vulkan && real) { tv_move(at, o, n, 0); return; }
+#endif
+    if (!real) memcpy(o, (void *)(uintptr_t)at, n); else if (n && r_down(o, at, n)) abort(); }
 static void dev_give(uint64_t at, size_t n) {
     if (!real) { fake_give(at); return; }
     uint8_t edge[EDGE]; int same = 1;
     for (int k = 0; k < 2; k++) { dev_read(edge, k ? at + n : at - EDGE, EDGE); for (int b = 0; b < EDGE; b++) same &= edge[b] == 0xA5; }
     OK(same, "bytes beside the block were written");
+#ifdef REAL_VULKAN
+    if (vulkan) { tv_give(at - EDGE); return; }
+#endif
     r_free(at - EDGE);
+}
+static int card_read(W5Many *m, uint32_t col, uint64_t start, uint64_t count, W5Card *c, char *er, size_t erlen) {
+    if (!vulkan) return w5set_card_read(m, col, start, count, c, er, erlen);
+    const uint64_t at[3] = {c->to, c->mask, c->work};
+    W5VkBuffer block[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+    for (int k = 0; k < 3; k++) {
+        if (!at[k]) continue;
+#ifdef REAL_VULKAN
+        if (real) { tv_block(at[k], &block[k]); continue; }
+#endif
+        const int f = fake_of(at[k]);
+        if (f >= 0) { block[k].buffer = block[k].address = (uint64_t)(uintptr_t)fake_block[f].p; block[k].size = fake_block[f].n; }
+    }
+    const int rc = w5set_card_read_vk(m, col, start, count, c, vulkan, block, er, erlen);
+    if (!real && late_queued) abort();                     /* something was still on its way */
+    return rc;
 }
 static int real_on(void) {
 #ifdef _WIN32
@@ -61,7 +99,7 @@ static void same(W5Many *m, uint32_t col, uint64_t start, uint64_t count, uint64
     OK(c.kind == v.kind && c.k == v.k && c.w == v.w && c.rows == count && c.bytes == one * count && (c.may_null || !nulls), "%s: ask says something else", what);
     const int masked = c.may_null && (nulls || rnd() & 1);
     c.to_size = c.bytes; c.to = dev_take(c.bytes); c.mask_size = count; c.mask = masked ? dev_take(count) : 0; c.work_size = work; c.work = work ? dev_take(work) : 0;
-    const int got = w5set_card_read(m, col, start, count, &c, e, sizeof e);
+    const int got = card_read(m, col, start, count, &c, e, sizeof e);
     OK(!got, "%s: %s", what, e);
     uint8_t *b = (uint8_t *)malloc(c.bytes + count + 1);
     if (!got && b) {
@@ -212,7 +250,7 @@ static void t_refused(void) {
     NO(w5set_card_ask(m, 0, 1, R, &c, e, sizeof e), "out of range");
     OK(!w5set_card_ask(m, 1, 0, R, &c, e, sizeof e) && c.may_null, "nulls are announced");
     c.to = dev_take(c.bytes); c.to_size = c.bytes; c.work_size = 0;
-#define READ(...) (x = c, __VA_ARGS__, w5set_card_read(m, 1, 0, R, &x, e, sizeof e))
+#define READ(...) (x = c, __VA_ARGS__, card_read(m, 1, 0, R, &x, e, sizeof e))
     NO(READ(x.mask = 0), "a mask is needed");
     NO(READ(x.to_size--), "too small");
     NO(READ(x.to_size += 64, x.bytes += 8), "not what w5set_card_ask said");
@@ -222,7 +260,7 @@ static void t_refused(void) {
     NO(READ(x.to = 0), "not in the memory");
     NO(READ(x.mask = x.to + 16, x.mask_size = R), "overlap");
     NO(READ(x.mask = x.to, x.mask_size = R - 1), "mask is too small");
-    if (!real) {
+    if (!real && !vulkan) {
         const uint64_t other = fake_take(R, 1);            /* of another context */
         NO(READ(x.mask = other, x.mask_size = R), "different contexts");
         fake_give(other);
@@ -247,6 +285,48 @@ static void t_refused(void) {
     dev_give(c.to, c.bytes);
     w5set_close(m); remove(path); table_gone(&t);
     snprintf(path, sizeof path, "%s/card_%d_r.vcol.lock", dir, (int)getpid()); remove(path);
+}
+
+/* a made Vulkan device whose calls fail, one after another, from w5vk_open on: an error comes back, nothing is left over, and the next read is right */
+static void t_errors(void) {
+    char path[500];
+    snprintf(path, sizeof path, "%s/card_%d_e.vcol", dir, (int)getpid());
+    enum { R = 200000 };
+    W5In in; W5Write o; W5Vulkan v; int errors = 0, calls = 0, later = 0;
+    int64_t *x = (int64_t *)malloc(R * 8);
+    if (!x) abort();
+    for (int i = 0; i < R; i++) x[i] = (int64_t)(rnd() % 1000);
+    memset(&in, 0, sizeof in); in.kind = W5I_NUMBERS; in.name = (const uint8_t *)"a"; in.name_len = 1; in.rows = R; in.values = x; in.nk = 'i'; in.nw = 8;
+    w5_write_defaults(&o); o.partition_rows = 30000;
+    OK(!w5_write(path, &in, 1, &o, e, sizeof e), "write: %s", e);
+    W5Many *m = w5set_open(path, 2, e, sizeof e);
+    OK(m != NULL, "open: %s", e);
+    const uint64_t stage = late_stage(&v, W5VK_STAGING_LEAST);
+#define REFUSED(change, text_) do { W5Vulkan y = v; change; e[0] = 0; W5Vk *k_ = w5vk_open(&y, e, sizeof e); OK(!k_ && strstr(e, text_), "should say '%s', says '%s'", text_, e); } while (0)
+    REFUSED(y.device = NULL, "are needed"); REFUSED(y.unlock = NULL, "are needed"); REFUSED(y.staging_size--, "too small");
+    snprintf(late_missing, sizeof late_missing, "vkCmdDispatch"); REFUSED((void)y, "functions that are needed"); late_missing[0] = 0;
+    for (int k = 1; m && k < 400; k++) {
+        W5Card y;
+        late_code = k % 3 == 0 ? VLK_LOST : -2; late_was = late_healed = 0;
+        fake_fail = k; e[0] = 0;
+        vulkan = w5vk_open(&v, e, sizeof e);
+        if (!vulkan) { errors++; fake_fail = 0; OK(strstr(e, "Vulkan result") != NULL, "%s", e); OK(!late_objects, "%d objects are left", late_objects); continue; }
+        OK(!w5set_card_ask(m, 0, 0, R, &y, e, sizeof e), "%s", e);
+        y.to_size = y.bytes; y.to = dev_take(y.bytes); y.work_size = 1 << 20; y.work = dev_take(1 << 20);
+        const int rc = card_read(m, 0, 0, R, &y, e, sizeof e), more = fake_fail;
+        fake_fail = 0;
+        if (rc) { errors++; later++; OK(strstr(e, "Vulkan result") != NULL, "%s", e); }
+        else { OK(more > 0 || late_healed, "call %d failed and nobody heard of it", k); OK(!memcmp((void *)(uintptr_t)y.to, x, R * 8), "other values"); if (more) calls = k - more; }
+        dev_give(y.to, y.bytes); dev_give(y.work, 1 << 20);
+        if (rc && vulkan->lost) { W5Card z; e[0] = 0; w5set_card_ask(m, 0, 0, R, &z, e, sizeof e); z.to = dev_take(z.bytes); z.to_size = z.bytes; z.work = 0; OK(card_read(m, 0, 0, R, &z, e, sizeof e) && strstr(e, "open it again"), "%s", e); dev_give(z.to, z.bytes); }
+        else same(m, 0, 0, R, 1 << 20, "after an error");
+        w5vk_close(vulkan); vulkan = NULL;
+        OK(!late_objects, "%d objects are left", late_objects);
+        if (calls) break;
+    }
+    OK(calls > 20 && later > 10, "%d errors came back, %d of them while reading; %d calls", errors, later, calls);
+    w5set_close(m); fake_give(stage); free(x); remove(path);
+    snprintf(path, sizeof path, "%s/card_%d_e.vcol.lock", dir, (int)getpid()); remove(path);
 }
 
 /* the driver of NVIDIA keeps 300 bytes for ever: the only leak that the address checker is to pass over */
@@ -312,8 +392,39 @@ int main(int argc, char **argv) {
            (unsigned long long)fake_copies, (unsigned long long)fake_seen[0], (unsigned long long)fake_seen[1], (unsigned long long)fake_seen[2], (unsigned long long)fake_seen[3], (unsigned long long)fake_sums, (unsigned long long)fake_zig,
            (unsigned long long)fake_adds, (unsigned long long)fake_tables, (unsigned long long)fake_quotients);
     OK(fake_seen[0] && fake_seen[1] && fake_seen[2] && fake_seen[3] && fake_sums && fake_zig && fake_adds && fake_tables && fake_quotients, "a part of the kernel was never used");
-    if (real_on()) { const uint64_t was = checks; real = 1; t_habits(); t_tables(rounds); t_refused(); printf("real card: %llu checks\n", (unsigned long long)(checks - was)); }
-    else puts("no real card here");
+#define ALL(what) do { const uint64_t was = checks; t_habits(); t_tables(rounds); t_refused(); printf("%s: %llu checks\n", what, (unsigned long long)(checks - was)); } while (0)
+    {
+        W5Vulkan v; const uint64_t stage = late_stage(&v, 1 << 20), was = fake_launches;
+        OK(getenv("VCOL_UNTESTED") || (!w5vk_open(&v, e, sizeof e) && strstr(e, "VCOL_UNTESTED")), "it is not switched off");
+#ifdef _WIN32
+        _putenv_s("VCOL_UNTESTED", "vulkan");
+#else
+        setenv("VCOL_UNTESTED", "vulkan", 1);
+#endif
+        vulkan = w5vk_open(&v, e, sizeof e);
+        OK(vulkan != NULL, "%s", e);
+        if (vulkan) ALL("made Vulkan device");
+        OK(fake_launches > was, "its kernel was never used");
+        w5vk_close(vulkan); vulkan = NULL;
+        OK(!late_objects, "%d objects are left", late_objects);
+        fake_give(stage);
+        t_errors();
+        for (int k = 0; k < 2; k++) { free(late_list[k].l); memset(&late_list[k], 0, sizeof late_list[k]); }
+    }
+    const char *cards = getenv("VCOL_CARDS");
+    const int made = cards && !strcmp(cards, "made");
+#ifdef REAL_VULKAN
+    real = 1;
+    int tried = 0;
+    for (int k = 0; !made && tv_on(k); k++) { if (vulkan) { tried++; ALL(tv_name); w5vk_close(vulkan); vulkan = NULL; } tv_off(); }
+    OK(tried || made || !getenv("VCOL_CHECK"), "no Vulkan device was there to be checked");
+    OK(!tv_complaints, "%d complaints of the validation layer", tv_complaints);
+    real = 0;
+#else
+    puts("compiled without vulkan.h: no real Vulkan device was tried");
+#endif
+    if (!made && real_on()) { real = 1; ALL("real card of NVIDIA"); }
+    else puts("no real card of NVIDIA here");
     printf("%llu checks, %llu failed\n", (unsigned long long)checks, (unsigned long long)failed);
     return failed != 0;
 }

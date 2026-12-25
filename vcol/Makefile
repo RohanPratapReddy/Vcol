@@ -140,6 +140,9 @@ $(B)/qat: $(TOP)/src/tests/qat.c $(B)/vcol.o $(B)/check.o $(RUST)
 # the kernel for NVIDIA cards, after a change of cells_device.h: CLANG=clang-21
 ptx:
 	sh $(TOP)/src/vcol/kernels/gpu/nvidia/ptx.sh
+# the kernel for Vulkan devices, after a change of cells.comp
+spirv:
+	sh $(TOP)/src/vcol/kernels/gpu/spirv.sh
 
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
 $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
@@ -269,4 +272,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: all lib cli vectors check check-system rust-check asan races watch fuzz fuzz-safe replay install clean
+.PHONY: ptx spirv all lib cli vectors check check-system rust-check asan races watch fuzz fuzz-safe replay install clean

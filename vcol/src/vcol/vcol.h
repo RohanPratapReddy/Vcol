@@ -2038,6 +2038,27 @@ typedef struct {
 } W5Card;
 int w5set_card_ask(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *out, char *err, size_t errlen);
 int w5set_card_read(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *card, char *err, size_t errlen);
+/* The same onto a Vulkan device of the caller (cards of AMD and Intel). Not yet tested on a real AMD card, so it is refused unless the environment has VCOL_UNTESTED=vulkan.
+ *   1. w5vk_open once for a device; w5vk_close before the device is destroyed. In between Vcol keeps its kernel there, but no memory for data;
+ *   2. w5set_card_ask as above. The addresses in W5Card are those of vkGetBufferDeviceAddress, and block[0], [1], [2] say in which buffers values, mask and working memory lie;
+ *   3. w5set_card_read_vk. When it returns, everything is there and nothing is on its way. Calls with the same W5Vk from several threads wait for each other.
+ * The device: Vulkan 1.2 with bufferDeviceAddress, storageBuffer8BitAccess, storageBuffer16BitAccess, scalarBlockLayout and shaderInt64 switched on, and groups of 256 invocations
+ * (maxComputeWorkGroupInvocations, maxComputeWorkGroupSize[0]). The buffers: usage STORAGE_BUFFER, TRANSFER_DST and SHADER_DEVICE_ADDRESS, of the same queue family or shared;
+ * no other work may use them meanwhile. The driver does not say whether any of this is so: Vcol cannot check it.
+ * Graphics that share the memory of the processor (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) are slower than the processor at this work: give no working memory (work = 0) there. */
+typedef struct {
+    void *get;                                      /* the address of vkGetDeviceProcAddr */
+    void *device, *queue; uint32_t family;          /* VkDevice; VkQueue that can compute, and its family */
+    uint64_t staging_buffer;                        /* VkBuffer with usage TRANSFER_SRC in memory that is HOST_VISIBLE and HOST_COHERENT: all bytes travel through it */
+    void *staging; uint64_t staging_size;           /* where offset 0 of that buffer is mapped, and how much Vcol may use: at least W5VK_STAGING_LEAST, 16 MiB is good */
+    void (*lock)(void *user), (*unlock)(void *user); void *user;      /* called around vkQueueSubmit when other threads use the queue; or both NULL */
+} W5Vulkan;
+enum { W5VK_STAGING_LEAST = 65536 };
+typedef struct { uint64_t buffer, address, size; } W5VkBuffer;      /* VkBuffer, its vkGetBufferDeviceAddress, its size */
+typedef struct W5Vk W5Vk;
+W5Vk *w5vk_open(const W5Vulkan *v, char *err, size_t errlen);
+void w5vk_close(W5Vk *v);
+int w5set_card_read_vk(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *card, W5Vk *vk, const W5VkBuffer block[3], char *err, size_t errlen);
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen);
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen);
