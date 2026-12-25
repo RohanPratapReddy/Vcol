@@ -659,13 +659,13 @@ typedef struct QScope { QPlan *p; uint32_t vis; int agg; struct QScope *up; int 
 typedef struct { int how, up; uint32_t at; } QOuter;                  /* XO_CALL: a column of a query around this one. how is QS_OUTER */
 enum { QS_OUTER = 100 };
 typedef struct QFrame { const QPlan *p; const XVal *row, *slot; struct QFrame *up; } QFrame;
-typedef struct { Vdb *d; const XStyle *st; int kind; XMem *mem; const XVal *param; uint32_t nparam; int64_t now; const volatile int *stop; int deep, views; char *err; size_t errlen; } QRun;
+typedef struct { Vdb *d; const XStyle *st; int kind; XMem *mem; const XVal *param; uint32_t nparam; int64_t now; const volatile int *stop; double until; int deep, views; char *err; size_t errlen; } QRun;      /* until: mono_now() at which it gives up, 0: never */
 #define QR_NO(code, ...) vu_fail(r->err, r->errlen, (code), __VA_ARGS__)
 #define QR_BIG() QR_NO(VU_E_LIMIT, "the command needs more memory than it may use")
 
 static void *qr_get(QRun *r, uint64_t n) { void *p = xm_get(r->mem, n); if (p) memset(p, 0, (size_t)n); return p; }
 static int qr_same(const QRun *r, const char *a, const char *b) { return r->kind == VDB_POSTGRES ? !strcmp(a, b) : !strcasecmp(a, b); }
-static int qr_stop(QRun *r) { return r->stop && __atomic_load_n(r->stop, __ATOMIC_RELAXED) ? QR_NO(VU_E_OTHER, "the command was cancelled") : 0; }
+static int qr_stop(QRun *r) { if (r->until > 0 && mono_now() >= r->until) return QR_NO(VU_E_BUSY, "operation exceeded time limit"); return r->stop && __atomic_load_n(r->stop, __ATOMIC_RELAXED) ? QR_NO(VU_E_OTHER, "the command was cancelled") : 0; }
 static int qn_plan(QRun *r, QSel *q, QScope *up, QEnv *env);
 static int qx_run(QRun *r, QSel *q, QFrame *up, XMem *m, QRows *out);
 

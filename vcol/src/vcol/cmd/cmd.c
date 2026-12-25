@@ -13,6 +13,7 @@
 #include "more.c"
 #include "dbs.c"
 #include "history.c"
+#include "live.c"
 #include "safety.c"
 
 #define C_VERSION "0.0.0"
@@ -46,7 +47,8 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
 #define O_MAKE {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "safe", CO_FLAG, NULL, "a file that --untrusted can check"}, {0, "hashes", CO_FLAG, NULL, "with SHA-256 of its parts (safe files)"}, \
     {0, "mask", CO_TEXT, "COL=HOW,..", "hide values: null, fixed (***), last4, hash"}, {0, "mask-key", CO_TEXT, "FILE", "the secret of hash: the same value and key, the same hash"}, O_FORCE
     co_cp[] = {O_TABLE, O_COLS, O_WHERE, O_READ, O_MAKE, O_END}, co_split[] = {O_TABLE, O_LIMIT('n'), O_END},
-    co_import[] = {{'t', "table", CO_TEXT, "[DB.]TABLE", "as this table of a database file"}, {0, "db", CO_TEXT, "NAME", "into this database"}, {0, "from", CO_TEXT, "FORMAT", "csv, jsonl, the dump of postgres, mysql, sqlite, mongo, redis, or trees and graphs: graphml, node-link, mtx, nested, newick, nexus, edges, parents"}, O_GRAPHS,
+    co_import[] = {{'t', "table", CO_TEXT, "[DB.]TABLE", "as this table of a database file"}, {0, "db", CO_TEXT, "NAME", "into this database"}, {0, "from", CO_TEXT, "FORMAT", "csv, jsonl, the dump of postgres, mysql, sqlite, mongo, redis, saved objects: pickle, marshal, java, v8, gob, or trees and graphs: graphml, node-link, mtx, nested, newick, nexus, edges, parents"}, O_GRAPHS,
+        {0, "types", CO_TEXT, "COLUMN=TYPE,..", "CSV and JSON lines: i8, f4, text, json, date, decimal:2, tree, graph, machine, ..; else the values decide"},
         {0, "strict", CO_FLAG, NULL, "a dump, trees and graphs: stop at what cannot be taken over"}, {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, O_END},
     co_export[] = {O_TABLE, O_COLS, O_WHERE, O_LIMIT('n'), {0, "to", CO_TEXT, "FORMAT", "csv, jsonl, vcol, a dump for postgres, mysql, sqlite, mongo, redis, or trees and graphs: graphml, node-link, mtx, nested, newick, nexus, dot, edges, nodes, parents"}, {0, "row", CO_NUM, "N", "trees and graphs: only this row, from 0"}, O_NAMES,
         {0, "strict", CO_FLAG, NULL, "a dump, trees and graphs: stop at what cannot be said there"},
@@ -66,7 +68,7 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
     co_sign[] = {O_KEY("the private key"), O_SIGNED, {0, "time", CO_TEXT, "TIME", "--inside: when"}, {0, "remove", CO_FLAG, NULL, "take the signature inside away"}, O_PASSWORD, O_END}, co_check[] = {O_KEY("the public key"), O_SIGNED, O_END},
     co_seal[] = {O_SECRET, O_FORCE, O_END}, co_audit[] = {O_KEY("a public key; again for more"), O_END},
     co_query[] = {O_FROM_FILE, O_STYLE, O_DOCS, O_LANGUAGE, O_END}, co_sql[] = {O_FROM_FILE, O_STYLE, O_LANGUAGE, O_END}, co_doc[] = {O_FROM_FILE, O_DOCS, O_LANGUAGE, O_END},
-    co_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_LANGUAGE, O_END},
+    co_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_CHANGE, O_LANGUAGE, O_END},
     co_shell[] = {{0, "doc", CO_FLAG, NULL, "begin with documents"}, {0, "key", CO_FLAG, NULL, "begin with keys"}, O_STYLE, O_DOCS, O_LANGUAGE, {0, "history", CO_TEXT, "FILE", "keep what is typed in FILE"}, O_END};
 static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or jsonl, when the name does not say it"}, O_CHANGE, O_END}, co_get[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "its column"}, {0, "row", CO_TEXT, "N", "its row; the first one is 0"}, O_READ, O_END},
     co_sum[] = {{'c', "check", CO_FLAG, NULL, "the files are lists that this command wrote: are the sums still right?"}, O_END}, co_rules[] = {O_TABLE, {'f', "file", CO_TEXT, "FILE", "the new rules, - is standard input"}, O_END},
@@ -74,6 +76,9 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
     co_scope[] = {O_TABLE, O_COLS, O_WHERE, {0, "row", CO_TEXT, "0,5,10-19", "these rows; the first one is 0"}, {0, "drop", CO_FLAG, NULL, "forget the scope"}, O_END},
     co_dataset[] = {{0, "at", CO_NUM, "STATE", "list: an older state"}, {0, "id", CO_TEXT, "NAME", "add: a delivery that counts only once"}, {0, "digest", CO_FLAG, NULL, "add: with the SHA-256 of the files"}, {0, "size", CO_NUM, "BYTES", "compact: up to this size, like 256M"},
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
+    co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
+        {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
+    co_replica[] = {{0, "force", CO_FLAG, NULL, "promote: also a copy that was shut out because another one took over"}, {0, "seconds", CO_NUM, "N", "wait: at most so long (30)"}, O_END},
     co_version[] = {{0, "all", CO_FLAG, NULL, "also what this build can do"}, O_END};
 static int c_help(CArgs *a);
 static int c_version(CArgs *a);
@@ -99,6 +104,7 @@ static const CCmd c_cmds[] = {
     {"sql", "Query", "FILE [COMMAND]", "SQL", "vcol sql shop.vcol \"SELECT * FROM orders WHERE id = $1\" -p 7\nvcol sql shop.vcol --tx -f changes.sql", co_sql, 1, ANY, 0, c_sql},
     {"doc", "Query", "FILE [COMMAND]", "commands for documents", "vcol doc shop.vcol \"db.orders.find({price: {$gt: 10}}).sort({price: -1}).limit(5)\"\nvcol doc shop.vcol \"{count: 'orders'}\"", co_doc, 1, ANY, 0, c_doc},
     {"key", "Query", "FILE [COMMAND ARGUMENT...]", "commands for keys and values", "vcol key shop.vcol SET name Ann\nvcol key shop.vcol GET name\nOptions stand before FILE.", co_key, 1, ANY, CF_RAW, c_key},
+    {"step", "Query", "FILE [STATE]", "state machines: what comes next in this state", "vcol step orders.vcol -c machine --row 3 waiting --event paid\nEvery transition that fits, in the order of trying; the first one whose guard says yes is the one.\nNothing is called: guards and actions are names. Without STATE: the start. Without a reason: transitions that need none.", co_step, 1, 2, 0, c_step},
     {"shell", "Query", "FILE", "all of these, line by line", NULL, co_shell, 1, 1, 0, c_shell},
     {"append", "Change", "FILE [SOURCE...]", "add rows from CSV, JSON lines, .vcol or standard input", NULL, co_append, 1, ANY, 0, c_append},
     {"paste", "Change", "FILE SOURCE", "add columns from CSV or JSON lines, row by row", NULL, co_paste, 2, 2, 0, c_paste},
@@ -109,7 +115,7 @@ static const CCmd c_cmds[] = {
     {"merge", "Change", "NEW FILE...", "one file with the rows of several", NULL, co_cp, 2, ANY, CF_FILES, c_merge},
     {"split", "Change", "FILE PREFIX -n ROWS", "several files with N rows each", NULL, co_split, 2, 2, 0, c_split_cmd},
     {"touch", "Change", "FILE...", "the time of a file becomes now", NULL, co_none, 1, ANY, CF_FILES, c_touch},
-    {"import", "Convert", "SOURCE FILE", "CSV, JSON lines, a dump, trees or graphs -> .vcol", NULL, co_import, 2, 2, 0, c_import},
+    {"import", "Convert", "SOURCE FILE", "CSV, JSON lines, a dump, trees or graphs -> .vcol", "Also files with saved objects of other languages: pickle and marshal of Python, serialized objects of Java, V8 and Go (gob). They are\nread as data and nothing in them is ever run. --from pickle, marshal, java, v8 or gob, when the name does not say it.", co_import, 2, 2, 0, c_import},
     {"export", "Convert", "FILE [TARGET]", ".vcol -> CSV, JSON lines, a dump, trees or graphs", "vcol export shop.vcol shop.sql --to postgres", co_export, 1, 2, 0, c_export},
     {"init", "Databases", "FILE", "a new database file, or one out of a plain file", NULL, co_init, 1, 1, 0, c_init},
     {"db", "Databases", "FILE [WHAT ...]", "the databases of a file", "list, create NAME, drop NAME, rename NAME NEW, attach OTHER.vcol, detach NAME NEW.vcol, wal on|off, to-plain TABLE NEW.vcol", co_db, 1, 4, 0, c_db_cmd},
@@ -133,6 +139,14 @@ static const CCmd c_cmds[] = {
     {"seal", "Safety", "FILE NEW --secret-file FILE", "encrypt", NULL, co_seal, 2, 2, 0, c_seal},
     {"unseal", "Safety", "FILE NEW --secret-file FILE", "decrypt", NULL, co_seal, 2, 2, 0, c_unseal},
     {"audit", "Safety", "verify FILE", "is an audit trail whole and unchanged?", NULL, co_audit, 2, 2, 0, c_audit},
+    {"replica", "Databases", "FILE [WHAT ...]", "exact copies of a database file that follow it", "status, init NODE, serve SOCKET, follow NODE SOCKET, promote, leave, wait TERM.GENERATION.TRANSACTION\n\n"
+        "  vcol replica shop.vcol init one                     once: this file is the one that is written to\n"
+        "  vcol replica shop.vcol serve /run/me/shop.sock      sends it to every replica that comes, until Ctrl+C\n"
+        "  vcol replica copy.vcol follow two /run/me/shop.sock      makes the copy and keeps it equal; it can be read, not changed\n"
+        "  vcol replica copy.vcol promote                      when the first one is lost: this copy takes over\n\n"
+        "The socket is one of this machine and of this user. Between two machines ssh carries it, encrypted:\n"
+        "  ssh -N -L /run/me/here.sock:/run/me/shop.sock other-machine\n"
+        "A change does not wait for the replicas: what the last moment before a loss brought may be missing in a copy.", co_replica, 1, 4, 0, c_replica},
     {"help", "Program", "[COMMAND]", "this list, or one command", NULL, co_none, 0, 1, 0, c_help},
     {"completion", "Program", "bash|zsh|fish|powershell", "a script that lets Tab complete commands", "bash: eval \"$(vcol completion bash)\"   zsh: the same with zsh\nfish: vcol completion fish | source\nPowerShell: vcol completion powershell | Out-String | Invoke-Expression", co_none, 1, 1, 0, c_completion},
     {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
@@ -268,7 +282,13 @@ static int c_run(CArgs *a) {
         l.size = sizeof l; l.no_output = 1; l.sync = 1;
         if ((r = vcol_log_init(&l, err, sizeof err)) && r != VU_E_EXISTS) c_note("--metrics: %s", err);
     }
-    rc = c_has(a, "help") ? c_help_of(a->cmd) : a->cmd->run(a);
+    const int help = c_has(a, "help");
+    rc = help ? c_help_of(a->cmd) : a->cmd->run(a);
+    if (!help && rc == CX_OK) for (uint32_t k = 0; k < a->nv; k++) {       /* what was asked for and not done is said, also with --quiet */
+        const char *n = a->v[k].o->name;
+        if (!a->v[k].seen && strcmp(n, "table") && strcmp(n, "db")) fprintf(stderr, "vcol %s: --%s did nothing here\n", a->cmd->name, n);
+        else if (!a->v[k].seen) { fprintf(stderr, "vcol %s: --%s was not used: this is the answer for the whole file\n", a->cmd->name, n); if (rc < CX_USAGE) rc = CX_USAGE; }
+    }
     if (c_has(a, "metrics")) { WJBuf b = {NULL, 0, 0}; vcol_log_metrics(1, &b); fflush(stdout); fwrite(b.p, 1, (size_t)b.n, stderr); free(b.p); }
     if (c_file) {
         int bad = ferror(c_file);

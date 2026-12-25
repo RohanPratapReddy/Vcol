@@ -157,6 +157,9 @@ typedef struct {
     uint64_t batch_rows;                        /* 0: 65536 */
     uint64_t max_value, max_tables;             /* limits for files from others; 0: 1 GiB, 100000 */
     const W5Write *w;
+    const VuReadOpt *read;                      /* export: only these rows and columns of one table (then tables has one name, or the file has one table): also from older versions, from files
+                                                 * of others and from encrypted plain files. Its keys, checks and defaults go along where they still hold, else the report names them */
+    int replace;                                /* export: a file of that name is replaced when the dump is whole; a folder never */
 } VdbConvert;
 /* a dump into a database file: SQL text of pg_dump, mysqldump or sqlite3 (.dump), a folder or .bson file of mongodump, JSON lines of mongoexport, a Redis append-only file.
  * dst: a new file, or one that exists and gets further databases. All of it, or nothing. No statement of a dump is ever run.

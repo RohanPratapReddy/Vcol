@@ -50,6 +50,8 @@ typedef struct {
 } W5Machine;
 /* whole machines of rows [start, start + count) of column k; every rule of SPEC 19.18 is checked */
 int w5sm_read(W5R *r, uint32_t k, uint64_t start, uint64_t count, W5Machine *o, char *err, size_t errlen);
+/* one machine of a table or of a folder of files, as it is now: from the segment or the change that holds it. Its number in *o is 0 */
+int w5sm_of_row(W5Many *s, uint32_t col, uint64_t row, W5Machine *o, char *err, size_t errlen);
 void w5sm_free(W5Machine *m);
 
 /* ---- what the definition says. q: which of the machines that were read; states, transitions and functions by their numbers in it */

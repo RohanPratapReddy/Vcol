@@ -35,6 +35,9 @@
 #include "../vcol.h"
 #include "../utils/graphs/graph.h"
 #include "../utils/graphs/code.h"
+#include "../utils/statemachine/statemachine.h"
+#include "../utils/replication/replication.h"
+#include "../utils/sys/sys.h"
 #include "../logging/logging.h"
 #include "../logging/audit/audit.h"
 #ifdef _WIN32
@@ -52,7 +55,7 @@ enum { CX_OK = 0, CX_NONE = 1 /* nothing found, or a difference */, CX_USAGE = 2
 /* ---- options (args.c) */
 enum { CO_FLAG, CO_TEXT, CO_NUM };
 typedef struct { char c; const char *name; int kind; const char *arg, *help; } COpt;      /* c 0: no short form. A list ends with name NULL */
-typedef struct { const COpt *o; const char *val; } COptVal;
+typedef struct { const COpt *o; const char *val; int seen; } COptVal;                    /* seen: the command has asked for it. One that nobody asked for did nothing, and c_run says so */
 struct CCmd;
 typedef struct { const struct CCmd *cmd; const char **pos; uint32_t n; COptVal *v; uint32_t nv; } CArgs;
 enum { CF_FILES = 1 /* every argument is a file: * is expanded on Windows */, CF_RAW = 2 /* behind the first argument nothing is an option */, CF_NUMBER = 4 /* -20 means -n 20 */ };

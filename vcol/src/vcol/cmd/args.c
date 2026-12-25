@@ -36,7 +36,7 @@ static const COpt *c_find(const CCmd *c, const char *name, size_t n, char s) {
     for (int k = 0; k < 2; k++) for (const COpt *o = l[k]; o && o->name; o++) if (name ? strlen(o->name) == n && !memcmp(o->name, name, n) : o->c && o->c == s) return o;
     return NULL;
 }
-static void c_give(CArgs *a, const COpt *o, const char *val) { a->v = (COptVal *)c_more(a->v, (a->nv + 1) * sizeof *a->v); a->v[a->nv++] = (COptVal){o, val}; }
+static void c_give(CArgs *a, const COpt *o, const char *val) { a->v = (COptVal *)c_more(a->v, (a->nv + 1) * sizeof *a->v); a->v[a->nv++] = (COptVal){o, val, 0}; }
 static int c_number(const char *s, uint64_t *out) {                    /* 20, 20k, 5M, 1G (powers of 1024) */
     char *end;
     if (*s < '0' || *s > '9') return -1;
@@ -123,7 +123,7 @@ static int c_parse(CArgs *a, const CCmd *cmd, int argc, char **argv) {
     return CX_OK;
 }
 static int c_has(const CArgs *a, const char *name) { return c_opt(a, name) != NULL; }
-static const char *c_opt(const CArgs *a, const char *name) { for (uint32_t k = a->nv; k-- > 0;) if (!strcmp(a->v[k].o->name, name)) return a->v[k].val; return NULL; }
+static const char *c_opt(const CArgs *a, const char *name) { const char *r = NULL; for (uint32_t k = a->nv; k-- > 0;) if (!strcmp(a->v[k].o->name, name)) { a->v[k].seen = 1; if (!r) r = a->v[k].val; } return r; }
 static uint64_t c_num(const CArgs *a, const char *name, uint64_t none) { const char *s = c_opt(a, name); uint64_t x = none; if (s) c_number(s, &x); return x; }
 
 /* ================================================================ lists of names, and of row numbers */
@@ -244,6 +244,7 @@ static int c_where(const CArgs *a, CWhere *w) {
     uint32_t given = 0;
     memset(w, 0, sizeof *w);
     for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "where")) {
+        a->v[k].seen = 1;
         if (c_where_add(w, a->v[k].val, err, sizeof err)) { c_where_free(w); return c_usage("--where: %s", err); }
         given++;
     }

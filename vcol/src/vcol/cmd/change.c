@@ -117,6 +117,43 @@ static int c_load(const char *path, const char *from, VuBatch *b, const CArgs *a
     b->rows = b->n ? b->in[0].rows : 0;
     return CX_OK;
 }
+/* --types: some columns get the type that is asked for */
+static int c_types(VuBatch *b, const char *types) {
+    char err[512] = "";
+    CNames n = c_split(types);
+    VuSchema s;
+    int rc = CX_OK, r;
+    memset(&s, 0, sizeof s);
+    for (uint32_t c = 0; c < n.n && !rc; c++) {
+        char *eq = strrchr(n.p[c], '='), *places = eq ? strchr(eq, ':') : NULL;
+        uint64_t x = 0;
+        uint32_t k = 0;
+        if (!eq || !eq[1] || (places && c_number(places + 1, &x)) || x > 1000) { rc = c_usage("--types COLUMN=TYPE,..: '%s'", n.p[c]); break; }
+        *eq = 0; if (places) *places = 0;
+        while (k < b->n && (b->in[k].name_len != strlen(n.p[c]) || memcmp(b->in[k].name, n.p[c], b->in[k].name_len))) k++;
+        if (k == b->n) rc = c_say(VU_E_SCHEMA, "--types: there is no column '%s'", n.p[c]);
+        else if (vu_schema_find(&s, n.p[c], strlen(n.p[c])) >= 0) rc = c_usage("--types: '%s' is there twice", n.p[c]);
+        else if (!strcmp(eq + 1, "date") && !places) (void)vu_schema_add(&s, n.p[c], "datetime", 3, 1);
+        else if (vu_schema_add(&s, n.p[c], eq + 1, places || strcmp(eq + 1, "datetime") ? (int)x : 8, 1)) rc = c_usage("--types: there is no type '%s'", eq + 1);
+    }
+    if (!rc && s.n) {
+        VuBatch t = *b;                                                /* only these columns */
+        t.in = (W5In *)c_get(s.n * sizeof *t.in); t.n = s.n;
+        W5In *own = t.in;
+        for (uint32_t k = 0; k < b->n; k++) { int64_t z = vu_schema_find(&s, (const char *)b->in[k].name, b->in[k].name_len); if (z >= 0) t.in[z] = b->in[k]; }
+        if ((r = vu_coerce(&t, &s, 0, VU_BAD_FAIL, NULL, NULL, err, sizeof err))) rc = c_say(r, "%s", err);
+        b->keep = t.keep;                                              /* it has grown */
+        for (uint32_t k = 0; !rc && k < b->n; k++) {
+            int64_t z = vu_schema_find(&s, (const char *)b->in[k].name, b->in[k].name_len);
+            if (z < 0) continue;
+            const uint8_t *name = b->in[k].name;                       /* that of t belongs to the schema */
+            b->in[k] = t.in[z]; b->in[k].name = name;
+        }
+        free(own);
+    }
+    vu_schema_free(&s); c_names_free(&n);
+    return rc;
+}
 /* the types that the table has. every: a column that is not given becomes nulls; else it is left out, and a database fills in its default */
 static int c_fit(const char *address, VuBatch *b, int every) {
     char err[512] = "";
@@ -403,12 +440,17 @@ static int c_gather(CArgs *a, const CTabs *t, const char *dst) {
     wo.mode = c_has(a, "force") ? VU_REPLACE : VU_CREATE; wo.w = &opt;
     VuMask *mask;
     WJBuf key = {NULL, 0, 0};
-    CNames masked;
+    CNames masked = {NULL, 0};
+    CSafe safe;
+    if ((rc = c_safe(a, &safe))) { mask = NULL; goto out; }
+    c_safe_read(&safe, &ro);
+    if (c_has(a, "rows") && !(ro.most = c_num(a, "rows", 0))) { mask = NULL; rc = c_usage("--rows: at least 1"); goto out; }
     if ((rc = c_masks(a, &mask, &wo.nmasks, &key, &masked))) goto out;
     wo.masks = mask;
     int r = vu_merge((const char *const *)t->p, t->n, c_path(dst), &ro, &wo, &m, err, sizeof err);
     if (r) rc = c_say(r, r == VU_E_EXISTS ? "%s (--force replaces it)" : "%s", err); else c_note("%s", c_n(m.rows_out, "row"));
 out:
+    c_safe_done(&safe);
     if (key.p) memset(key.p, 0, (size_t)key.n);
     free(mask); free(key.p); c_names_free(&masked);
     c_names_free(&cols); c_where_free(&w);
@@ -418,7 +460,7 @@ static int c_cp(CArgs *a) {
     char err[512] = "";
     const char *src = a->pos[0], *dst = a->pos[1];
     int r;
-    static const char *const part[] = {"table", "columns", "where", "at", "optimize", "level", "safe", "hashes", "mask"};
+    static const char *const part[] = {"table", "db", "columns", "where", "at", "optimize", "level", "safe", "hashes", "mask", "mask-key", "untrusted", "key", "secret-file"};      /* with any of them it is written again, and what it is read with counts */
     for (size_t k = 0; k < sizeof part / sizeof *part; k++) if (c_has(a, part[k])) {
         CTabs t;
         int rc = c_tables(a, src, &t);

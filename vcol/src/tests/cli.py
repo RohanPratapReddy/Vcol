@@ -1,7 +1,7 @@
 """The program vcol, command by command: python cli.py PATH_OF_VCOL [WRAPPER ...]     (WRAPPER: for example valgrind -q --error-exitcode=99 --leak-check=full)
 
 Only the standard library is needed. Works in a folder of its own below $TMPDIR."""
-import json, os, re, shutil, subprocess, sys, tempfile, time
+import json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 VCOL = os.path.abspath(sys.argv[1])
@@ -17,10 +17,11 @@ class T:
         self.dir = os.path.join(base, name)
         os.mkdir(self.dir)
 
-    def __call__(self, *args, code=OK, data=None, env=None, raw=False):
+    def __call__(self, *args, code=OK, data=None, env=None, raw=False, idle=False):
         e = dict(os.environ, **(env or {}))
         r = subprocess.run([*WRAP, VCOL, *args], cwd=self.dir, input=data.encode() if isinstance(data, str) else data if data is not None else b"", capture_output=True, env=e, timeout=600)
         self.err = r.stderr.decode("utf-8", "replace")
+        assert "did nothing here" not in self.err and "was not used" not in self.err or idle, self.err
         assert r.returncode == code, "vcol %s: ended with %d, not %d\n%s%s" % (" ".join(args), r.returncode, code, r.stdout.decode("utf-8", "replace"), self.err)
         return r.stdout if raw else r.stdout.decode("utf-8")
 
@@ -29,6 +30,9 @@ class T:
 
     def path(self, name):
         return os.path.join(self.dir, name)
+
+    def exists(self, name):
+        return os.path.lexists(self.path(name))
 
     def write(self, name, text):
         with open(self.path(name), "wb") as f:
@@ -299,6 +303,222 @@ def convert(v):
             assert len(v.rows("cat", "i_%s.vcol" % kind)) == 4, kind
 
 
+def options(v):
+    """an option works, or it is an error: no command may pass over one"""
+    v.write("p.csv", "id,name,price\n1,Ann,9.5\n2,Bob-secret,12.25\n3,Cy-secret,100\n")
+    v("import", "p.csv", "p.vcol")
+    v("cp", "p.vcol", "safe.vcol", "--safe")
+    for n in "good", "wrong":
+        v("keygen", n)
+    v("keygen", "--secret", "s")
+    v("keygen", "--secret", "t")
+    v("sign", "safe.vcol", "--inside", "--key", "good.key")
+    v("seal", "p.vcol", "p.sealed", "--secret-file", "s.secret")
+    want = v.rows("cat", "p.vcol")
+    trust, wrong = ("--untrusted", "--key", "good.pub"), ("--untrusted", "--key", "wrong.pub")
+    makes = [(["cp", "safe.vcol", "o.vcol"], "o.vcol"), (["merge", "o.vcol", "safe.vcol", "safe.vcol"], "o.vcol")] + [(["export", "safe.vcol", "o." + t, "--to", t], "o." + t) for t in ("csv", "jsonl", "vcol", "postgres", "mysql", "sqlite", "redis", "mongo")]
+    for args, out in makes:  # 1. what checks a file from others does so everywhere
+        r = subprocess.run([*WRAP, VCOL, *args, *wrong], cwd=v.dir, capture_output=True)
+        assert r.returncode not in (OK, USAGE) and not os.path.exists(v.path(out)), (args, r.returncode, r.stderr)
+        v(*args, "--key", "good.pub", code=USAGE)
+        v(*args, *trust, "--at", "1", code=USAGE)
+        v(*args, *trust)
+        assert os.path.exists(v.path(out)), args
+        if out == "o.vcol":
+            assert v.rows("cat", out)[:3] == want
+        shutil.rmtree(v.path(out)) if os.path.isdir(v.path(out)) else os.remove(v.path(out))
+        sealed = [a if a != "safe.vcol" else "p.sealed" for a in args]
+        r = subprocess.run([*WRAP, VCOL, *sealed, "--secret-file", "t.secret"], cwd=v.dir, capture_output=True)
+        assert r.returncode not in (OK, USAGE) and not os.path.exists(v.path(out)), (args, r.returncode, r.stderr)
+        v(*sealed, "--secret-file", "s.secret")
+        if out == "o.vcol":
+            assert v.rows("cat", out)[:3] == want
+        shutil.rmtree(v.path(out)) if os.path.isdir(v.path(out)) else os.remove(v.path(out))
+    v("verify", "safe.vcol", "--key", "wrong.pub", code=USAGE)
+    # 2. a dump holds what was asked for, and nothing else
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE p (id int primary key, name text not null, price float check (price > 0)); INSERT INTO p VALUES (1,'Ann',9.5),(2,'Bob-secret',12.25),(3,'Cy-secret',100); CREATE TABLE other (x int); INSERT INTO other VALUES (77)")
+    v("set", "s.vcol", "-t", "p", "name=New", "-w", "id = 1", "--keep")
+    for kind in "postgres", "mysql", "sqlite", "mongo", "redis":
+        for src, t in ("p.vcol", []), ("s.vcol", ["-t", "p"]), ("s.vcol", ["-t", "main.p"]):
+            v("export", src, "d", "--to", kind, *t, "-w", "id = 1", "-c", "id,price")
+            text = b"".join(open(os.path.join(w, f), "rb").read() for w, _, fs in os.walk(v.path("d")) for f in fs) if kind == "mongo" else open(v.path("d"), "rb").read()
+            assert b"secret" not in text and b"Ann" not in text and b"New" not in text and b"9.5" in text or kind == "mongo" and b"secret" not in text and b"New" not in text, (kind, src)
+            shutil.rmtree(v.path("d")) if kind == "mongo" else os.remove(v.path("d"))
+        v("export", "s.vcol", "d", "--to", kind, "-t", "p", "--at", "1", "-n", "2")
+        text = b"".join(open(os.path.join(w, f), "rb").read() for w, _, fs in os.walk(v.path("d")) for f in fs) if kind == "mongo" else open(v.path("d"), "rb").read()
+        assert b"Ann" in text and b"Bob" in text and b"Cy" not in text and b"New" not in text, kind
+        v("export", "s.vcol", "d", "--to", kind, "-t", "p", code=DATA)
+        v("export", "s.vcol", "d", "--to", kind, "-t", "p", "--force", code=DATA if kind == "mongo" else OK)
+        shutil.rmtree(v.path("d")) if kind == "mongo" else os.remove(v.path("d"))
+    v("export", "s.vcol", "d.sql", "--to", "sqlite", "-t", "p", "-w", "id < 3")
+    assert "PRIMARY KEY" in open(v.path("d.sql")).read().upper(), "the key goes along"
+    v("import", "d.sql", "back.vcol")
+    assert [r["id"] for r in v.rows("cat", "back.vcol")] == [1, 2]
+    v("export", "s.vcol", "e", "--to", "postgres", "-w", "id = 1", code=USAGE)
+    v("export", "s.vcol", "e", "--to", "postgres", "-t", "nix", code=NOTFOUND)
+    v("export", "s.vcol", "e", "--to", "postgres", "-t", "nix", "-w", "id = 1", code=NOTFOUND)
+    v("export", "s.vcol", "e", "--to", "postgres", "-t", "p", "-w", "nix = 1", code=DATA)
+    v("export", "s.vcol", "e", "--to", "postgres", "--db", "nix", code=NOTFOUND)
+    v("export", "p.vcol", "e", "--to", "postgres", "--escape", code=USAGE)
+    v("export", "p.vcol", "e.csv", "--row", "1", code=USAGE)
+    v("export", "p.vcol", "e.vcol", "-n", "2")
+    assert len(v.rows("cat", "e.vcol")) == 2
+    assert not [x for x in os.listdir(v.dir) if x == "e" or "stage" in x], os.listdir(v.dir)
+    # 3. verify looks at the database that is named
+    v("db", "s.vcol", "create", "two")
+    v("import", "p.csv", "s.vcol", "-t", "two.q")
+    for ok in ["--db", "two"], ["--db", "main"], ["--db", "two", "-t", "q"], ["-t", "two.q"], ["-t", "p"]:
+        v("verify", "s.vcol", *ok)
+    v("verify", "s.vcol", "--db", "nix", code=NOTFOUND)
+    v("verify", "s.vcol", "--db", "two", "-t", "p", code=NOTFOUND)
+    v("verify", "p.vcol", "--db", "main", code=USAGE)
+    # 4. and 5. keys: the database, and commands that mean nothing alone
+    v("key", "--db", "3", "s.vcol", "SET", "a", "drei")
+    assert v("key", "--db", "db3", "s.vcol", "GET", "a") == "drei\n" and v("key", "--db", "0", "s.vcol", "EXISTS", "a") == "0\n" and v("key", "s.vcol", data="SELECT 3\nGET a\n").split() == ["OK", "drei"]
+    v("key", "--db", "shop", "s.vcol", "GET", "a", code=USAGE)
+    v("key", "--keep", "--label", "why", "s.vcol", "SET", "a", "vier")
+    v("key", "--db", "3", "--keep", "--label", "why", "s.vcol", "SET", "a", "vier")
+    assert [r["label"] for r in v.rows("log", "s.vcol", "-t", "db3.keys")] == ["why"]
+    v("key", "--label", "why", "s.vcol", "SET", "a", "vier", code=USAGE)
+    for w in ["VCOL.KEEP"], ["SUBSCRIBE", "c"], ["psubscribe", "c*"], ["MULTI"], ["SELECT", "3"]:
+        v("key", "s.vcol", *w, code=USAGE)
+
+
+def documents(v):
+    """the short forms of document commands, and their answers as tables; views in ls and cat"""
+    v("init", "s.vcol")
+    one = lambda c, **k: json.loads(v("doc", "s.vcol", c, **k))
+    many = lambda c, **k: [json.loads(x) for x in v("doc", "s.vcol", c, **k).splitlines()]
+    r = many("db.p.bulkWrite([{insertOne: {document: {_id: 1, a: 'x', k: 1}}}, {insertOne: {document: {_id: 2, a: 'y,z'}}}, {updateOne: {filter: {_id: 1}, update: {$set: {a: 'q'}}}}, {replaceOne: {filter: {_id: 3}, replacement: {a: 'r'}, upsert: true}}, {updateMany: {filter: {}, update: {$inc: {n: 1}}}}, {deleteOne: {filter: {_id: 2}}}])")
+    assert [x["n"] for x in r] == [1, 1, 1, 1, 3, 1], r
+    assert many("db.p.find().sort({_id: 1})") == [{"_id": 1, "a": "q", "k": 1, "n": 1}, {"_id": 3, "a": "r", "n": 1}]
+    v("doc", "s.vcol", "db.p.bulkWrite([{insertOne: {document: {_id: 1}}}, {insertOne: {document: {_id: 4}}}])", code=DATA)
+    assert one("db.p.countDocuments({_id: 4})")["n"] == 0, "ordered: the first that fails ends it"
+    v("doc", "s.vcol", "db.p.bulkWrite([{insertOne: {document: {_id: 1}}}, {insertOne: {document: {_id: 4}}}], {ordered: false})", code=DATA)
+    assert one("db.p.countDocuments({_id: 4})")["n"] == 1
+    for bad in "[]", "{}", "[{foo: {}}]", "[{insertOne: {}}]", "[{updateOne: {filter: {}}}]", "[{deleteMany: {}}]", "[{insertOne: {document: {}}, deleteOne: {filter: {}}}]":
+        v("doc", "s.vcol", "db.p.bulkWrite(%s)" % bad, code=USAGE)
+    assert one("db.p.findAndModify({query: {_id: 4}, update: {$set: {a: 'n'}}, new: true})")["value"] == {"_id": 4, "a": "n"}
+    one("db.p.save({_id: 4, z: 1})")
+    one("db.p.save({_id: 5, z: 2})")
+    one("db.p.save({z: 3})")
+    assert one("db.p.find({_id: 4})") == {"_id": 4, "z": 1} and one("db.p.find({z: {$gt: 0}}).count()")["n"] == 3 and one("db.p.find({z: {$gt: 0}}).skip(1).limit(1).size()")["n"] == 1
+    one("db.p.update({z: {$gt: 1}}, {$set: {w: 1}})")
+    assert one("db.p.find({w: 1}).count()")["n"] == 1
+    one("db.p.update({z: {$gt: 1}}, {$set: {w: 1}}, {multi: true})")
+    assert one("db.p.find({w: 1}).count()")["n"] == 2
+    one("db.p.remove({w: 1}, true)")
+    assert one("db.p.find({w: 1}).count()")["n"] == 1
+    one("db.p.remove({w: 1}, {justOne: false}); ")
+    assert one("db.p.find({w: 1}).count()")["n"] == 0
+    one("db.p.createIndexes([{a: 1}, {k: -1}])")
+    assert [i["name"] for i in many("db.p.getIndexes()")] == ["_id_", "a_1", "k_-1"]
+    st = one("db.p.stats()")
+    assert st["ns"] == "main.p" and st["count"] == one("db.p.countDocuments({})")["n"] and st["nindexes"] == 3 and st["size"] > 0, st
+    one("db.p.dropIndexes()")
+    assert [i["name"] for i in many("db.p.getIndexes()")] == ["_id_"]
+    assert one("db.stats()")["collections"] == 1 and one("db.p.scopes()")["ok"] == 1
+    v("doc", "s.vcol", "db.nix.stats()", code=NOTFOUND)
+    assert one("db.p.aggregate([{$match: {_id: 1}}]).toArray()")["_id"] == 1 and one("db.p.find({_id: 1}).maxTimeMS(60000)")["_id"] == 1
+    v("doc", "s.vcol", "db.p.find().maxTimeMS(-1)", code=USAGE)
+    v("doc", "s.vcol", "db.p.find().explain()", code=USAGE)
+    v("doc", "s.vcol", "db.big.insertMany([" + ",".join("{_id: %d}" % k for k in range(3000)) + "])")
+    at = time.time()
+    v("doc", "s.vcol", "db.big.aggregate([{$lookup: {from: 'big', pipeline: [{$match: {$expr: {$eq: ['$_id', -1]}}}], as: 'x'}}]).maxTimeMS(1)", code=BUSY)
+    assert time.time() - at < (60 if WRAP else 10)
+    v("set", "s.vcol", "-t", "p", 'doc={"_id": 1, "kept": 1}', "--row", "0", "--keep")
+    assert many("db.p.versions()") and one("db.p.diffVersions(1)")["ok"] == 1
+    one("db.p.restoreVersion(1)")
+    # tables of documents
+    v("doc", "s.vcol", "db.q.insertMany([{_id: 1, a: 'x,y'}, {_id: 2, b: [1, 2]}, {_id: 3, a: null, c: true}])")
+    assert v("doc", "s.vcol", "db.q.find().sort({_id: 1})", "--csv").splitlines() == ["_id,a,b,c", '1,"x,y",,', '2,,"[1,2]",', "3,,,true"]
+    assert "_id" in v("doc", "s.vcol", "db.q.find()", "--grid").splitlines()[0] and v("doc", "s.vcol", "{count: 'q'}", "--tsv").splitlines() == ["n\tok", "3\t1.0"]
+    # views
+    v("sql", "s.vcol", "CREATE TABLE t (id int, name text); INSERT INTO t VALUES (1,'a''b'),(2,'b'),(3,NULL),(4,'bcd'); CREATE VIEW w AS SELECT id, name FROM t WHERE id > 1; CREATE DATABASE two")
+    assert [r["form"] for r in v.rows("ls", "s.vcol") if r["table"] == "w"] == ["view"]
+    assert [r["id"] for r in v.rows("cat", "s.vcol", "-t", "w")] == [2, 3, 4] and v.rows("cat", "s.vcol", "-t", "main.w", "-c", "name", "-w", "id >= 2 and name ^= b") == [{"name": "b"}, {"name": "bcd"}]
+    assert [r["id"] for r in v.rows("tail", "-2", "s.vcol", "-t", "w")] == [3, 4] and [r["id"] for r in v.rows("head", "-1", "s.vcol", "-t", "w", "--skip", "1")] == [3]
+    assert [r["id"] for r in v.rows("cat", "s.vcol", "-t", "w", "-w", "name is null or id = 4")] == [3, 4] and v("cut", "s.vcol", "-t", "w", "-c", "id", "--csv").split() == ["id", "2", "3", "4"]
+    v("cat", "s.vcol", "-t", "w", "--at", "1", code=USAGE)
+    v("grep", "b", "s.vcol", "-t", "w", code=USAGE)
+    v("cat", "s.vcol", "-t", "two.w", code=NOTFOUND)
+    v("cat", "s.vcol", "-t", "nix", code=NOTFOUND)
+    assert "pickle" in v("help", "import") and "gob" in v("help", "import")
+
+
+def machines(v):
+    """types for import, and what a state machine does next"""
+    m = {"states": [{"id": "new", "start": True}, {"id": "waiting", "exit": "bye", "enter": "hi"}, {"id": "paid", "end": True}, {"id": "lost"}],
+         "transitions": [{"source": "new", "target": "waiting", "event": "order"}, {"source": "waiting", "target": "paid", "event": "pay", "guard": "enough", "action": "book"},
+                         {"source": "waiting", "goes": "previous", "event": "pay"}, {"source": "waiting", "target": "new", "on": "time", "after": 60 * 10**9}, {"source": "waiting", "target": "lost", "on": "value", "value": "gone"}],
+         "events": [{"id": "order"}, {"id": "pay"}], "functions": [{"id": "enough", "for": "guard"}, {"id": "book", "for": "action"}, {"id": "hi", "for": "enter"}, {"id": "bye", "for": "exit"}]}
+    v.write("m.jsonl", "".join(json.dumps(x) + "\n" for x in ({"id": 1, "d": "2.5", "t": "2024-01-02", "b": "true", "m": m}, {"id": 2, "d": "3", "t": None, "b": "false", "m": None})))
+    v("import", "m.jsonl", "plain.vcol")                                 # texts that look like numbers, dates and truths are texts
+    assert [r["type"] for r in v.rows("schema", "plain.vcol")] == ["i8", "text", "text", "text", "json"] and v.rows("cat", "plain.vcol", "-c", "d,t,b")[0] == {"d": "2.5", "t": "2024-01-02", "b": "true"}
+    v("import", "m.jsonl", "m.vcol", "--types", "m=machine,d=decimal:2,t=date,b=bool")
+    assert [r["type"] for r in v.rows("schema", "m.vcol")] == ["i8", "decimal(2)", "datetime(D)", "bool", "machine"]
+    for bad, code in ("m=nix", USAGE), ("m", USAGE), ("nix=i8", DATA), ("m=i8", DATA), ("d=machine", DATA), ("d=i8,d=i4", USAGE):
+        v("import", "m.jsonl", "bad.vcol", "--types", bad, code=code)
+        assert not v.exists("bad.vcol")
+    step = lambda *a, **k: [json.loads(x) for x in v("step", "m.vcol", *a, "--json", **k).splitlines()]
+    assert step("--event", "order")[0] == {"guard": None, "state": "waiting", "previous": "new", "exit": None, "action": None, "enter": "hi", "stay": None}
+    assert [(r["guard"], r["state"]) for r in step("waiting", "--event", "pay", "--previous", "new")] == [("enough", "paid"), (None, "new")]
+    assert step("waiting", "--waited", "2m")[0]["state"] == "new" and step("waiting", "--value", "gone")[0]["state"] == "lost" and step("waiting", "--value", '"gone"')[0]["state"] == "lost"
+    for none in ("waiting", "--waited", "59s"), ("paid", "--event", "pay"), ("new",), ("--row", "1"), ("waiting", "--value", "3"):
+        assert step(*none, code=NONE) == []
+    for bad in ("waiting", "--event", "pay", "--value", "1"), ("waiting", "--waited", "long"), ("--doubts", "--event", "pay"), ("--row", "x"):
+        step(*bad, code=USAGE)
+    step("waiting", "--event", "pay", code=USAGE)                         # no --previous
+    step("nix", code=NOTFOUND); step("--event", "nix", code=NOTFOUND); step("--row", "2", code=USAGE); step("-c", "id", code=DATA)
+    v("step", "plain.vcol", code=DATA)
+    assert step("--doubts") == []
+    m["transitions"].pop()
+    v("set", "m.vcol", "m=" + json.dumps(m), "--row", "0", "--keep")          # the machine of a change
+    assert step("waiting", "--value", "gone", code=NONE) == [] and [r["name"] for r in step("--doubts", code=NONE)] == ["lost"]
+    assert step("waiting", "--value", "gone", "--at", "1")[0]["state"] == "lost"
+
+
+def replicas(v):
+    """a copy that follows, is read, refuses changes and takes over"""
+    v("init", "one.vcol")
+    v("sql", "one.vcol", "CREATE TABLE t (id int primary key); INSERT INTO t VALUES (1)")
+    v("replica", "one.vcol", code=NONE)
+    v("replica", "one.vcol", "init", "one")
+    v("replica", "one.vcol", "nix", code=USAGE); v("replica", "one.vcol", "serve", code=USAGE); v("replica", "nix.vcol", code=NOTFOUND)
+    sock = os.path.join(v.dir, "s")
+    where = lambda f: json.loads(v("replica", f))
+    ids = lambda f: [r["id"] for r in v.rows("cat", f, "-t", "t")]
+    go = lambda *a: subprocess.Popen(WRAP + [VCOL, *a], cwd=v.dir, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    run = [go("replica", "one.vcol", "serve", sock), go("replica", "two.vcol", "follow", "two", sock)]
+    try:
+        def level():
+            p = where("one.vcol")
+            end = time.time() + 60
+            while not v.exists("two.vcol.repl") and time.time() < end: time.sleep(0.05)
+            v("replica", "two.vcol", "wait", "%d.%d.%d" % (p["term"], p["generation"], p["transaction"]), "--seconds", "60")
+        level()
+        assert ids("two.vcol") == [1]
+        for k in 2, 3, 4: v("sql", "one.vcol", "INSERT INTO t VALUES (%d)" % k)
+        level()
+        assert ids("two.vcol") == [1, 2, 3, 4] and where("two.vcol")["role"] == "replica" and where("one.vcol")["role"] == "primary"
+        v("sql", "two.vcol", "INSERT INTO t VALUES (9)", code=PERM)
+        v("replica", "two.vcol", "wait", "1.999999.0", "--seconds", "0", code=BUSY)
+        v("replica", "two.vcol", "wait", "1.2", code=USAGE)
+        v("replica", "one.vcol", "serve", os.path.join(v.dir, "s2"), code=BUSY)
+    finally:
+        for p in run: p.send_signal(signal.SIGTERM)                  # on Windows this ends it at once
+        out = [p.communicate(timeout=60)[1].decode() for p in run]
+    assert WINDOWS or [p.returncode for p in run] == [0, 0] and "replica 1 has come" in out[0] and "connected" in out[1] and not v.exists("s"), out
+    v("replica", "two.vcol", "promote", code=USAGE)
+    v("replica", "two.vcol", "promote", "--yes")
+    v("sql", "two.vcol", "INSERT INTO t VALUES (5)")
+    assert ids("two.vcol") == [1, 2, 3, 4, 5] and where("two.vcol")["term"] == 2
+    v("replica", "one.vcol", "leave", "--yes")
+    v("replica", "one.vcol", code=NONE)
+    v("verify", "one.vcol", "two.vcol")
+
+
 def trees_graphs(v):
     """files of other programs with trees and graphs, there and back"""
     v.write("g.graphml", '<graphml xmlns="http://graphml.graphdrawing.org/xmlns"><key id="w" for="edge" attr.name="w" attr.type="double"/><graph id="G" edgedefault="directed"><node id="a"/><node id="b"/><edge source="a" target="b"><data key="w">1.5</data></edge></graph></graphml>')
@@ -490,7 +710,7 @@ def terminal(v):
 def main():
     base = tempfile.mkdtemp(prefix="vcol_cli_")
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, convert, trees_graphs, safety, together, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, convert, options, documents, machines, replicas, trees_graphs, safety, together, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

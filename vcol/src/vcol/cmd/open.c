@@ -184,25 +184,32 @@ static int c_secret(const char *file, uint8_t out[32]) {
     free(b.p);
     return rc;
 }
+/* how the files of a call are opened, from --untrusted, --key and --secret-file: every command that reads rows asks here, so none can forget one of them */
+typedef struct { int untrusted, sealed; uint8_t sec[32]; const char *keys[1]; char *key; W5SafeOpt o; } CSafe;
+static int c_safe(const CArgs *a, CSafe *x) {
+    const char *secret = c_opt(a, "secret-file"), *key = c_opt(a, "key");
+    memset(x, 0, sizeof *x);
+    x->untrusted = c_has(a, "untrusted"); x->sealed = secret != NULL;
+    if (key && !x->untrusted) return c_usage("--key belongs to --untrusted. For a signature in a file of its own there is vcol check");
+    if ((x->sealed || x->untrusted) && c_has(a, "at")) return c_usage("--at does not go with --untrusted or --secret-file");
+    if (secret) { int rc = c_secret(secret, x->sec); if (rc) return rc; x->o.secret = x->sec; }
+    if (key) { const char *p = c_path(key); x->key = c_dup(p, strlen(p)); x->keys[0] = x->key; x->o.keys = x->keys; x->o.nkeys = 1; }
+    return CX_OK;
+}
+static void c_safe_done(CSafe *x) { free(x->key); memset(x, 0, sizeof *x); }
+static void c_safe_read(CSafe *x, VuReadOpt *r) { r->safe = x->untrusted ? &x->o : NULL; r->secret = x->sealed && !x->untrusted ? x->sec : NULL; }
 static W5Many *c_open(const CArgs *a, const char *address, int *rc) {
     char err[512] = "", fp[65] = "";
-    const char *secret = c_opt(a, "secret-file"), *key = c_opt(a, "key");
-    uint8_t sec[32];
+    CSafe x;
     W5Many *s;
-    *rc = CX_OK;
-    if (secret && (*rc = c_secret(secret, sec))) return NULL;
-    if (key && !c_has(a, "untrusted")) { *rc = c_usage("--key belongs to --untrusted. For a signature in a file of its own there is vcol check"); return NULL; }
-    if ((secret || c_has(a, "untrusted")) && c_has(a, "at")) { *rc = c_usage("--at does not go with --untrusted or --secret-file"); return NULL; }
-    if (c_has(a, "untrusted")) {
-        const char *keys[1] = {key ? c_path(key) : NULL};
-        W5SafeOpt o;
-        memset(&o, 0, sizeof o);
-        o.keys = key ? keys : NULL; o.nkeys = key != NULL; o.secret = secret ? sec : NULL;
-        s = w5set_open_safe(address, &o, fp, err, sizeof err);
+    if ((*rc = c_safe(a, &x))) { c_safe_done(&x); return NULL; }
+    const int secret = x.sealed;
+    if (x.untrusted) {
+        s = w5set_open_safe(address, &x.o, fp, err, sizeof err);
         if (s && *fp) c_note("signed by %s", fp);
-    } else if (secret) s = w5set_open_sealed(address, sec, 2, err, sizeof err);
+    } else if (secret) s = w5set_open_sealed(address, x.sec, 2, err, sizeof err);
     else s = w5set_open_at(address, 2, c_num(a, "at", 0), err, sizeof err);
-    memset(sec, 0, sizeof sec);
+    c_safe_done(&x);
     if (!s) {
         *rc = c_w5(err);
         if (!secret && !c_has(a, "untrusted") && strstr(err, "bad footer")) { const char *k = c_kind(address); c_note(k && !strcmp(k, "encrypted") ? "the file is encrypted: --secret-file" : "if the file has a signature inside: --untrusted, with --key"); }

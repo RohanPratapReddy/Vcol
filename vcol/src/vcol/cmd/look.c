@@ -208,6 +208,8 @@ static int c_show_none(CShow *h, const char *address) {                /* a tabl
     free(names); vu_schema_free(&s);
     return rc;
 }
+static char *c_view(const CArgs *a, const char *file, char **db, int *style);       /* query.c */
+static int c_view_rows(const CArgs *a, const char *file, const char *db, int style, const char *name, const CNames *cols, const CWhere *w, uint64_t skip, uint64_t most, int tail, uint64_t *found);
 enum { SH_CAT, SH_HEAD, SH_TAIL, SH_GREP, SH_FIND, SH_CUT };
 static int c_rows_cmd(CArgs *a, int which) {
     CShow h;
@@ -231,6 +233,16 @@ static int c_rows_cmd(CArgs *a, int which) {
     uint64_t most = c_num(a, "rows", which == SH_HEAD || which == SH_TAIL ? 10 : UINT64_MAX);
     for (uint32_t k = first; !rc && k < a->n; k++) {
         CTabs t;
+        char *db = NULL, *view;
+        int style = 0;
+        if ((view = c_view(a, a->pos[k], &db, &style))) {
+            uint64_t n = 0;
+            if (which == SH_GREP || which == SH_FIND) rc = c_usage("'%s' is a view: rows of tables have numbers and can be searched. vcol cat -w, or vcol sql", view);
+            else rc = c_view_rows(a, a->pos[k], db, style, view, &h.cols, &h.w, c_num(a, "skip", 0), most, which == SH_TAIL, &n);
+            found += n;
+            free(view); free(db);
+            continue;
+        }
         if ((rc = c_tables(a, a->pos[k], &t))) break;
         if (a->n - first > 1 && !h.count && !c_quiet) { fflush(stdout); fprintf(stderr, "%s==> ", k > first ? "\n" : ""); fflush(stderr); c_note("%s <==", a->pos[k]); }
         h.skip = c_num(a, "skip", 0); h.most = most; h.found = 0;
@@ -428,6 +440,17 @@ static int c_db_tables(CArgs *a, const char *file) {
                 c_out_node(&o, &q, c_member(&q, (int64_t)e, "form"));
             }
             wj_free(&q); free(t.p);
+            WJBuf note = {NULL, 0, 0};                               /* its views stand in the notes */
+            WJDoc w;
+            wj_init(&w);
+            if (!rc && vdb_note_get(d, NULL, &note, NULL, err, sizeof err) == 1) {
+                int64_t v = c_member(&w, wj_parse(&w, note.p, note.n), "views");
+                uint64_t *kk = NULL, *vv = NULL;
+                uint32_t nv = v >= 0 && w.node[v].t == WJ_OBJ ? wj_items(&w, (uint64_t)v, &kk, &vv) : 0;
+                for (uint32_t m = 0; m < nv; m++) { c_out(&o, CT_TEXT, db, strlen(db)); c_out_node(&o, &w, (int64_t)kk[m]); for (int z = 0; z < 4; z++) c_out(&o, CT_NULL, NULL, 0); c_out(&o, CT_TEXT, "view", 4); }
+                free(kk); free(vv);
+            }
+            wj_free(&w); free(note.p);
         }
         free(db);
     }

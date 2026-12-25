@@ -4,7 +4,10 @@
  *   db.orders.find({price: {$gt: 10}}).sort({price: -1}).limit(5)       the same
  *   show tables   show databases   use shop */
 
-typedef struct { const char *p, *e; char err[200]; } CJs;
+typedef struct {
+    const char *p, *e; char err[200];
+    WJBuf *more; uint32_t nmore, at; int loose;                        /* the other commands of a bulkWrite; loose: one that fails does not end it */
+} CJs;
 static int js_bad(CJs *j, const char *what) { if (!j->err[0]) snprintf(j->err, sizeof j->err, "%s near '%.30s'", what, j->p < j->e ? j->p : ""); return -1; }
 static void js_blank(CJs *j) {
     for (;;) {
@@ -162,6 +165,78 @@ static void js_index_name(WJBuf *o, const WJBuf *keys) {               /* {a: 1,
     wj_quote(s.p, s.n, 0, o);
     free(k); free(v); free(s.p); wj_free(&d);
 }
+static void js_member(WJBuf *o, const WJBuf *obj, const char *key, const char *as, const char *none) {      /* ,"as":obj[key], or none */
+    WJDoc d;
+    wj_init(&d);
+    int64_t x = c_member(&d, obj->n ? wj_parse(&d, obj->p, obj->n) : -1, key);
+    if (x >= 0 || none) { c_putf(o, ",\"%s\":", as); if (x >= 0) wj_dump(&d, (uint64_t)x, 0, o); else c_put(o, none); }
+    wj_free(&d);
+}
+/* {a: 1} or [{a: 1}, {b: 1}], and options that hold for all of them -> "indexes":[..] */
+static int js_indexes(CJs *j, WJBuf *o, const WJBuf *keys, const WJBuf *opt) {
+    WJDoc d;
+    wj_init(&d);
+    int64_t x = keys->n ? wj_parse(&d, keys->p, keys->n) : -1;
+    uint32_t n = x >= 0 && d.node[x].t == WJ_ARR ? d.node[x].n : 1;
+    uint64_t c = x >= 0 && d.node[x].t == WJ_ARR ? (uint64_t)x + 1 : (uint64_t)x;
+    int rc = x < 0 || !n ? js_bad(j, "the keys of an index are expected, {a: 1}") : 0;
+    char *name = opt ? js_text_of(opt, "name") : NULL;
+    if (!rc && name && n > 1) rc = js_bad(j, "one name for several indexes");
+    c_put(o, ",\"indexes\":[");
+    for (uint32_t k = 0; k < n && !rc; k++, c = wj_next(&d, c)) {
+        WJBuf one = {NULL, 0, 0};
+        wj_dump(&d, c, 0, &one);
+        if (d.node[c].t != WJ_OBJ) rc = js_bad(j, "the keys of an index are expected, {a: 1}");
+        c_put(o, k ? ",{\"key\":" : "{\"key\":"); wjb_put(o, one.p, one.n);
+        if (!name) { c_put(o, ",\"name\":"); js_index_name(o, &one); }
+        if (opt) js_inner(o, opt, NULL);
+        c_put(o, "}");
+        free(one.p);
+    }
+    c_put(o, "]");
+    free(name); wj_free(&d);
+    return rc;
+}
+/* [{insertOne: {document: {..}}}, {updateOne: {filter, update}}, ..]: one command each; the first goes to o, the others wait in j->more */
+static int js_bulk(CJs *j, const WJBuf *coll, const WJBuf *ops, WJBuf *o) {
+    static const char *const kinds[] = {"insertOne", "updateOne", "updateMany", "replaceOne", "deleteOne", "deleteMany"};
+    WJDoc d;
+    wj_init(&d);
+    int64_t x = ops->n ? wj_parse(&d, ops->p, ops->n) : -1;
+    int rc = x < 0 || d.node[x].t != WJ_ARR || !d.node[x].n ? js_bad(j, "bulkWrite takes a list, [{insertOne: {document: {..}}}, ..]") : 0;
+    uint64_t c = (uint64_t)x + 1;
+    if (!rc) j->more = (WJBuf *)c_get(d.node[x].n * sizeof *j->more);
+    for (uint32_t k = 0; !rc && k < d.node[x].n; k++, c = wj_next(&d, c)) {
+        int64_t in = -1;
+        int kind = 0;
+        while (kind < 6 && (in = c_member(&d, (int64_t)c, kinds[kind])) < 0) kind++;
+        if (kind == 6 || d.node[c].n != 2 || d.node[in].t != WJ_OBJ) { rc = js_bad(j, "bulkWrite knows insertOne, updateOne, updateMany, replaceOne, deleteOne and deleteMany"); break; }
+        if (c_member(&d, in, kind ? "filter" : "document") < 0 || (kind && kind < 4 && c_member(&d, in, kind == 3 ? "replacement" : "update") < 0)) { rc = js_bad(j, kind ? "bulkWrite: a filter, an update or a replacement is missing" : "bulkWrite: insertOne needs a document"); break; }
+        WJBuf m = {NULL, 0, 0}, q = {NULL, 0, 0}, *to = k ? &j->more[j->nmore++] : o;
+        wj_dump(&d, (uint64_t)in, 0, &m);
+        c_put(to, !kind ? "{\"insert\":" : kind < 4 ? "{\"update\":" : "{\"delete\":"); wjb_put(to, coll->p, coll->n);
+        if (!kind) { js_member(&q, &m, "document", "x", NULL); c_put(to, ",\"documents\":["); wjb_put(to, q.p + 5, q.n - 5); c_put(to, "]}"); }      /* behind ,"x": */
+        else {
+            js_member(&q, &m, "filter", "q", NULL);
+            if (kind < 4) { js_member(&q, &m, kind == 3 ? "replacement" : "update", "u", NULL); js_member(&q, &m, "upsert", "upsert", "false"); js_member(&q, &m, "arrayFilters", "arrayFilters", NULL); c_put(&q, kind == 2 ? ",\"multi\":true" : ",\"multi\":false"); }
+            else c_put(&q, kind == 4 ? ",\"limit\":1" : ",\"limit\":0");
+            c_put(to, kind < 4 ? ",\"updates\":[{" : ",\"deletes\":[{"); wjb_put(to, q.p + 1, q.n - 1); c_put(to, "}]}");
+        }
+        free(m.p); free(q.p);
+    }
+    wj_free(&d);
+    return rc;
+}
+static int js_true(const WJBuf *b, const char *key) {                  /* b, or the member key of it, is true or a number that is not 0 */
+    WJDoc d;
+    wj_init(&d);
+    int64_t x = b->n ? wj_parse(&d, b->p, b->n) : -1;
+    if (key) x = c_member(&d, x, key);
+    int r = x >= 0 && (d.node[x].t == WJ_TRUE || (d.node[x].t == WJ_INT && d.node[x].v.i));
+    wj_free(&d);
+    return r;
+}
+static void js_done(CJs *j) { for (uint32_t k = 0; k < j->nmore; k++) free(j->more[k].p); free(j->more); j->more = NULL; j->nmore = j->at = 0; j->loose = 0; }
 #define JS_ARGS 4
 /* collection.method(arguments).. -> a command */
 static int js_method(CJs *j, const char *db, const WJBuf *coll, const char *m, WJBuf *a, uint32_t n, WJBuf *o) {
@@ -169,13 +244,15 @@ static int js_method(CJs *j, const char *db, const WJBuf *coll, const char *m, W
 #define A(k) wjb_put(o, a[k].p, a[k].n)
 #define HEAD(cmd) do { c_put(o, "{\"" cmd "\":"); wjb_put(o, coll->p, coll->n); } while (0)
 #define NEED(k) if (n < (k)) return js_bad(j, "too few arguments")
-    static const char *const plain[][2] = {{"drop", "drop"}, {"getIndexes", "listIndexes"}, {"validate", "validate"}, {"versions", "versions"}, {"estimatedDocumentCount", "count"}};
+    static const char *const plain[][2] = {{"drop", "drop"}, {"getIndexes", "listIndexes"}, {"validate", "validate"}, {"versions", "versions"}, {"estimatedDocumentCount", "count"}, {"stats", "collStats"}, {"scopes", "scopes"}};
+    uint64_t from = o->n;
     if (M("find") || M("findOne")) {
         HEAD("find");
         c_put(o, ",\"filter\":"); if (n) A(0); else c_put(o, "{}");
         if (n > 1 && a[1].n > 2) { c_put(o, ",\"projection\":"); A(1); }
         if (n > 2) js_inner(o, &a[2], NULL);
         if (M("findOne")) c_put(o, ",\"limit\":1");
+        int count = 0;
         while (M("find") && js_take(j, '.')) {
             const char *s;
             WJBuf b[1] = {{NULL, 0, 0}};
@@ -184,12 +261,52 @@ static int js_method(CJs *j, const char *db, const WJBuf *coll, const char *m, W
             char w[32] = "";
             if (l < sizeof w) memcpy(w, s, l);
             if (js_list(j, b, 1, &nb)) { free(b[0].p); return -1; }
-            if (!strcmp(w, "sort") || !strcmp(w, "limit") || !strcmp(w, "skip") || !strcmp(w, "projection") || !strcmp(w, "hint")) { if (!nb) { js_bad(j, "an argument is missing"); return -1; } c_putf(o, ",\"%s\":", w); wjb_put(o, b[0].p, b[0].n); }
-            else if (strcmp(w, "toArray") && strcmp(w, "pretty") && strcmp(w, "batchSize")) { free(b[0].p); return js_bad(j, "behind find: sort, limit, skip, projection, hint"); }
+            if (!strcmp(w, "sort") || !strcmp(w, "limit") || !strcmp(w, "skip") || !strcmp(w, "projection") || !strcmp(w, "hint") || !strcmp(w, "maxTimeMS") || !strcmp(w, "comment")) { if (!nb) { js_bad(j, "an argument is missing"); return -1; } c_putf(o, ",\"%s\":", w); wjb_put(o, b[0].p, b[0].n); }
+            else if (!strcmp(w, "count") || !strcmp(w, "size")) count = 1;
+            else if (!strcmp(w, "explain")) { free(b[0].p); return js_bad(j, "documents have no explain; vcol sql has one"); }
+            else if (strcmp(w, "toArray") && strcmp(w, "pretty") && strcmp(w, "batchSize")) { free(b[0].p); return js_bad(j, "behind find: sort, limit, skip, projection, hint, maxTimeMS, count"); }
             free(b[0].p);
         }
+        if (count) {                                                   /* count() alone counts what the filter finds, size() also minds limit and skip: here both do */
+            WJBuf q = {NULL, 0, 0};
+            wjb_put(&q, o->p + from, o->n - from); c_put(&q, "}");
+            o->n = from; HEAD("count"); js_member(o, &q, "filter", "query", NULL); js_member(o, &q, "skip", "skip", NULL); js_member(o, &q, "limit", "limit", NULL); js_member(o, &q, "maxTimeMS", "maxTimeMS", NULL);
+            free(q.p);
+        }
     }
-    else if (M("aggregate")) { NEED(1); HEAD("aggregate"); c_put(o, ",\"pipeline\":"); A(0); c_put(o, ",\"cursor\":{}"); if (n > 1) js_inner(o, &a[1], "cursor"); }
+    else if (M("aggregate")) { NEED(1); HEAD("aggregate"); c_put(o, ",\"pipeline\":"); A(0); c_put(o, ",\"cursor\":{}"); if (n > 1) js_inner(o, &a[1], "cursor");
+        while (js_take(j, '.')) {
+            const char *s;
+            WJBuf b[1] = {{NULL, 0, 0}};
+            uint32_t nb;
+            size_t l = js_name(j, &s);
+            int bad = js_list(j, b, 1, &nb), time = l == 9 && !memcmp(s, "maxTimeMS", 9);
+            if (!bad && time && nb) { c_put(o, ",\"maxTimeMS\":"); wjb_put(o, b[0].p, b[0].n); }
+            free(b[0].p);
+            if (bad) return -1;
+            if ((time && !nb) || (!time && (l != 7 || memcmp(s, "toArray", 7)) && (l != 6 || memcmp(s, "pretty", 6)) && (l != 9 || memcmp(s, "batchSize", 9)))) return js_bad(j, "behind aggregate: toArray, pretty, maxTimeMS");
+        }
+    }
+    else if (M("bulkWrite")) {
+        NEED(1);
+        if (n > 1) { WJBuf t = {NULL, 0, 0}; js_member(&t, &a[1], "ordered", "x", "true"); j->loose = t.n >= 5 && !memcmp(t.p + t.n - 5, "false", 5); free(t.p); }
+        return js_bulk(j, coll, &a[0], o);
+    }
+    else if (M("update")) { NEED(2); HEAD("update"); c_put(o, ",\"updates\":[{\"q\":"); A(0); c_put(o, ",\"u\":"); A(1); if (n > 2) js_inner(o, &a[2], NULL); c_put(o, "}]"); }
+    else if (M("remove")) { NEED(1); int one = n > 1 && (a[1].p[0] == '{' ? js_true(&a[1], "justOne") : js_true(&a[1], NULL)); HEAD("delete"); c_put(o, ",\"deletes\":[{\"q\":"); A(0); c_put(o, one ? ",\"limit\":1}]" : ",\"limit\":0}]"); }
+    else if (M("save")) {                                              /* with an _id: in the place of the document that has it, or a new one */
+        NEED(1);
+        WJBuf id = {NULL, 0, 0};
+        js_member(&id, &a[0], "_id", "_id", NULL);
+        if (id.n) { HEAD("update"); c_put(o, ",\"updates\":[{\"q\":{"); wjb_put(o, id.p + 1, id.n - 1); c_put(o, "},\"u\":"); A(0); c_put(o, ",\"upsert\":true,\"multi\":false}]"); }
+        else { HEAD("insert"); c_put(o, ",\"documents\":["); A(0); c_put(o, "]"); }
+        free(id.p);
+    }
+    else if (M("findAndModify")) { NEED(1); HEAD("findAndModify"); js_inner(o, &a[0], NULL); }
+    else if (M("diffVersions")) { NEED(1); HEAD("diffVersions"); c_put(o, ",\"from\":"); A(0); if (n > 1 && a[1].p[0] != '{') { c_put(o, ",\"to\":"); A(1); } if (n > 1 && a[n - 1].p[0] == '{') js_inner(o, &a[n - 1], NULL); }
+    else if (M("restoreVersion")) { NEED(1); HEAD("restoreVersion"); c_put(o, ",\"version\":"); A(0); if (n > 1) js_inner(o, &a[1], NULL); }
+    else if (M("dropVersions")) { HEAD("dropVersions"); if (n) { c_put(o, ",\"before\":"); A(0); } }
+    else if (M("createScope") || M("dropScope")) { NEED(1); if (M("dropScope")) HEAD("dropScope"); else HEAD("createScope"); c_put(o, ",\"name\":"); A(0); if (n > 1 && M("createScope")) js_inner(o, &a[1], NULL); }
     else if (M("countDocuments") || M("count")) { HEAD("count"); if (n) { c_put(o, ",\"query\":"); A(0); } if (n > 1) js_inner(o, &a[1], NULL); }
     else if (M("distinct")) { NEED(1); HEAD("distinct"); c_put(o, ",\"key\":"); A(0); if (n > 1) { c_put(o, ",\"query\":"); A(1); } }
     else if (M("insertOne")) { NEED(1); HEAD("insert"); c_put(o, ",\"documents\":["); A(0); c_put(o, "]"); if (n > 1) js_inner(o, &a[1], NULL); }
@@ -206,14 +323,11 @@ static int js_method(CJs *j, const char *db, const WJBuf *coll, const char *m, W
         if (del) c_put(o, ",\"remove\":true"); else { c_put(o, ",\"update\":"); A(1); }
         if (n > (uint32_t)opt) { char *r = js_text_of(&a[opt], "returnDocument"); if (r && !strcmp(r, "after")) c_put(o, ",\"new\":true"); free(r); js_inner(o, &a[opt], "returnDocument"); }
     }
-    else if (M("createIndex")) {
-        NEED(1); HEAD("createIndexes"); c_put(o, ",\"indexes\":[{\"key\":"); A(0);
-        char *name = n > 1 ? js_text_of(&a[1], "name") : NULL;
-        if (!name) { c_put(o, ",\"name\":"); js_index_name(o, &a[0]); }
-        free(name);
-        if (n > 1) js_inner(o, &a[1], NULL);
-        c_put(o, "}]");
+    else if (M("createIndex") || M("createIndexes")) {
+        NEED(1); HEAD("createIndexes");
+        if (js_indexes(j, o, &a[0], n > 1 ? &a[1] : NULL)) return -1;
     }
+    else if (M("dropIndexes")) { HEAD("dropIndexes"); c_put(o, ",\"index\":"); if (n) A(0); else c_put(o, "\"*\""); }
     else if (M("dropIndex")) { NEED(1); HEAD("dropIndexes"); c_put(o, ",\"index\":"); A(0); }
     else if (M("renameCollection")) {
         NEED(1);
@@ -245,6 +359,8 @@ static int js_method(CJs *j, const char *db, const WJBuf *coll, const char *m, W
 static int c_doc_next(CJs *j, const char *db, WJBuf *o) {
     const char *s;
     o->n = 0; j->err[0] = 0;
+    if (j->at < j->nmore) { wjb_put(o, j->more[j->at].p, j->more[j->at].n); j->at++; return 1; }
+    js_done(j);
     for (js_blank(j); j->p < j->e && *j->p == ';'; js_blank(j)) j->p++;
     if (j->p >= j->e) return 0;
     if (*j->p == '{') return js_value(j, o, 0) ? -1 : 1;
@@ -301,6 +417,7 @@ static int c_doc_next(CJs *j, const char *db, WJBuf *o) {
     else if (!rc) {
         if ((!strcmp(m, "runCommand") || !strcmp(m, "adminCommand")) && na == 1) wjb_put(o, a[0].p, a[0].n);
         else if (!strcmp(m, "createCollection") && na) { c_put(o, "{\"create\":"); wjb_put(o, a[0].p, a[0].n); if (na > 1) js_inner(o, &a[1], NULL); c_put(o, "}"); }
+        else if (!strcmp(m, "stats")) c_put(o, "{\"dbStats\":1}");
         else if (!strcmp(m, "dropDatabase")) c_put(o, "{\"dropDatabase\":1}");
         else if (!strcmp(m, "getCollectionNames")) c_put(o, "{\"listCollections\":1,\"nameOnly\":true}");
         else { snprintf(j->err, sizeof j->err, "db.%s has no short form here: write the command as {..}", m); rc = -1; }
@@ -384,11 +501,44 @@ static void c_doc_line(const WJDoc *d, uint64_t x, int types, int pretty) {
     free(b.p); free(t.p);
 }
 /* the documents of an answer, one in a line, or the answer itself. -> 0, or -1: some of the writes in it failed */
-static int c_doc_answer(const WJBuf *r, int types, int pretty) {
+/* documents as a table, for whoever asks for --csv, --tsv or --grid: a column for every name on the outside, in the order in which they come first; a document without it has null there */
+static void c_doc_table(const WJDoc *d, uint64_t first, uint32_t n, int form, int types) {
+    CNames nm = {NULL, 0};
+    COut o;
+    uint64_t c = first;
+    for (uint32_t q = 0; q < n; q++, c = wj_next(d, c)) {
+        uint64_t *k = NULL, *v = NULL;
+        uint32_t m = d->node[c].t == WJ_OBJ ? wj_items(d, c, &k, &v) : 0, at = 0;
+        for (uint32_t i = 0; i < m; i++) {
+            const char *s = (const char *)d->text + d->node[k[i]].v.s.a;
+            size_t l = (size_t)d->node[k[i]].v.s.b;
+            uint32_t z = 0;
+            for (; z < nm.n; z++, at++) { if (at >= nm.n) at = 0; if (strlen(nm.p[at]) == l && !memcmp(nm.p[at], s, l)) break; }      /* mostly the next one */
+            if (z < nm.n) { at++; continue; }
+            nm.p = (char **)c_more(nm.p, (nm.n + 1) * sizeof *nm.p); nm.p[nm.n++] = c_dup(s, l);
+        }
+        free(k); free(v);
+    }
+    if (nm.n) {
+        c_out_open(&o, form, nm.n, (const char *const *)nm.p);
+        c = first;
+        for (uint32_t q = 0; q < n; q++, c = wj_next(d, c)) for (uint32_t z = 0; z < nm.n; z++) {
+            int64_t x = c_member(d, (int64_t)c, nm.p[z]);
+            WJBuf b = {NULL, 0, 0};
+            if (x >= 0) c_doc_put(d, (uint64_t)x, types, -1, &b);
+            c_out_json(&o, (const char *)b.p, b.n);
+            free(b.p);
+        }
+        c_out_close(&o);
+    }
+    c_names_free(&nm);
+}
+static int c_doc_answer(const WJBuf *r, int types, int pretty, int form) {
     WJDoc d;
     wj_init(&d);
     int64_t x = r->n ? wj_parse(&d, r->p, r->n) : -1, c = c_member(&d, x, "cursor"), l = c_member(&d, c, "firstBatch");
-    if (l >= 0 && d.node[l].t == WJ_ARR) { uint64_t k = (uint64_t)l + 1; for (uint32_t q = 0; q < d.node[l].n; q++, k = wj_next(&d, k)) c_doc_line(&d, k, types, pretty); }
+    if (form == CP_CSV || form == CP_TSV || form == CP_TABLE) { if (l >= 0 && d.node[l].t == WJ_ARR) c_doc_table(&d, (uint64_t)l + 1, d.node[l].n, form, types); else if (x >= 0) c_doc_table(&d, (uint64_t)x, 1, form, types); }
+    else if (l >= 0 && d.node[l].t == WJ_ARR) { uint64_t k = (uint64_t)l + 1; for (uint32_t q = 0; q < d.node[l].n; q++, k = wj_next(&d, k)) c_doc_line(&d, k, types, pretty); }
     else if (x >= 0) c_doc_line(&d, (uint64_t)x, types, pretty);
     int bad = c_member(&d, x, "writeErrors") >= 0;
     wj_free(&d);

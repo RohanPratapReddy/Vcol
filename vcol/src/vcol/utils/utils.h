@@ -102,6 +102,9 @@ typedef struct {
     VuLimits limits;
     uint64_t version;                           /* the table before this change (0: now) */
     int threads;
+    uint64_t most;                              /* at most so many rows, of all files together in vu_merge (0: all) */
+    const struct W5SafeOpt *safe;               /* the file is from somebody else: w5set_open_safe with these options, signature included. Not with version */
+    const uint8_t *secret;                      /* 32 bytes: the file is encrypted with them (w5_seal). With safe: safe->secret */
 } VuReadOpt;
 typedef struct VuReader VuReader;
 /* what the options point to must live as long as the reader. The reader stays with the state the file had when it was opened */
@@ -265,7 +268,7 @@ int vu_frame_batch(const VuFrame *f, VuBatch *out, char *err, size_t errlen);
 
 /* ================================================================ 8c. safe files, from anyone (SPEC-SAFE.md) */
 
-typedef struct {
+typedef struct W5SafeOpt {
     const char *const *keys; uint32_t nkeys;    /* public key files that are trusted: one of them must have signed the file; 0: a signature is not asked for */
     const char *sig_path;                       /* a detached signature; NULL: the block inside the file (w5_sign_inside), else path + ".sig" */
     const VuSchema *schema;                     /* the columns and types the file must have, in any order; NULL: any */

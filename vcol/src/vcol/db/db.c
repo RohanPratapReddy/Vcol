@@ -5222,6 +5222,60 @@ static int cv_rmdir(const char *p) {
     return rmdir(p);
 #endif
 }
+/* the rows and columns that are asked for, as a database of one table: own, which is new */
+static int cv_part(CvOut *c, const char *src, const VdbConvert *o, const char *own, char *err, size_t errlen) {
+    Vdb *d = NULL, *v = NULL;
+    VdbOpt ro = {.read_only = 1}, rw = {0};
+    VdbBlock rules = {0};
+    WJBuf q = {0}; WJDoc j;
+    VNames at = {0};
+    char *table = NULL, *was = vd_stem(own), e[300] = "";
+    int rc = VU_OK, plain = !vr_is(src);
+    wj_init(&j);
+    if (o->ntables > 1) rc = vu_fail(err, errlen, VU_E_ARG, "conditions, columns and numbers of rows belong to one table: name one");
+    if (!rc && plain) { table = vd_stem(src); vn_add(&at, src); }
+    else if (!rc && !(rc = vdb_open(src, &ro, &d, err, errlen))) {
+        char *db = NULL;
+        const char *t = NULL;
+        VReg *r = vr_load(src, 0, err, errlen);
+        if (!r) rc = vu_classify(0, err);
+        for (uint32_t k = 0; !rc && k < r->ndb; k++) {
+            if ((rc = vr_db_in(r, &r->db[k], err, errlen))) break;
+            if (o->database && strcmp(o->database, r->db[k].name)) continue;
+            for (uint32_t z = 0; z < r->db[k].nt && !rc; z++) {
+                VrTab *x = &r->db[k].t[z];
+                if (x->parent != VR_NONE) continue;
+                if ((rc = vr_head(r, x, err, errlen)) || (o->ntables && strcmp(x->name, o->tables[0]))) continue;
+                if (t) rc = vu_fail(err, errlen, VU_E_ARG, "conditions, columns and numbers of rows belong to one table, and there are several: name it, and its database");
+                t = x->name; db = r->db[k].name;
+            }
+        }
+        if (!rc && !t) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "no such table: %s", o->ntables ? o->tables[0] : "the file has none");
+        if (!rc) {
+            table = v9_strdup(t);
+            if (!(rc = vdb_use(d, db, err, errlen)) && !(rc = vdb_block(d, table, &rules, err, errlen)) && !(rc = vdb_parts(d, table, &q, err, errlen))) {
+                int64_t x = q.n ? wj_parse(&j, q.p, q.n) : -1; uint64_t y = (uint64_t)x + 1;
+                for (uint32_t k = 0; x >= 0 && j.node[x].t == WJ_ARR && k < j.node[x].n; k++, y = wj_next(&j, y)) { char *m = vj_dup(&j, ov_get(&j, (int64_t)y, "name")); if (m) { char *a = vdb_address(src, db, m); vn_add(&at, a); free(a); } free(m); }
+                if (!at.n) { char *a = vdb_address(src, db, table); vn_add(&at, a); free(a); }
+            }
+        }
+        vr_free(r);
+    }
+    if (d) vdb_close(d, e, sizeof e);
+    VuWriteOpt wo = {.mode = VU_CREATE};
+    if (!rc) rc = vu_merge((const char *const *)at.c, at.n, own, o->read, &wo, NULL, err, errlen);
+    if (!rc) rc = vdb_init(own, NULL, err, errlen);
+    if (!rc && !(rc = vdb_open(own, &rw, &v, err, errlen))) {
+        if (strcmp(was, table)) rc = vdb_rename(v, was, table, err, errlen);
+        if (!rc && rules.body && rules.len > 2) {
+            VdbBlock b = {.form = rules.form, .outer = rules.outer, .inner = rules.inner, .body = rules.body, .len = rules.len};
+            if (vdb_alter(v, table, &b, 0, e, sizeof e)) { cv_out_lost(c, table, "its keys, checks and defaults: they do not fit the part that was asked for", e); vt_code = 0; }
+        }
+        vdb_close(v, e, sizeof e);
+    }
+    vdb_block_free(&rules); vnames_free(&at); wj_free(&j); free(q.p); free(table); free(was);
+    return rc;
+}
 static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
     static const char *const kinds[] = {"", "postgres", "mysql", "sqlite", "mongodb", "redis"};
     VU_ERR;
@@ -5237,9 +5291,13 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     Vdb *d = NULL;
     VNames made = {0};
     CvOut c = {.o = o, .kind = o->kind, .err = err, .errlen = errlen};
-    if (!v9_stat(to, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", to);
+    if (!v9_stat(to, &st) && (!o->replace || !V9_ISREG(st.st_mode) || mongo)) rc = vu_fail(err, errlen, VU_E_EXISTS, V9_ISDIR(st.st_mode) ? "%s: it exists already, and a folder is never replaced" : "%s: it exists already", to);
     if (!rc && !(tmp = tmp_name(to, "stage"))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
-    if (!rc && !vr_is(src)) {                                        /* a plain file: a copy of it becomes a database for a moment */
+    if (!rc && o->read) {
+        char *x = vu_join(to, "-src");
+        own = tmp_name(x, "stage"); free(x);
+        rc = own ? cv_part(&c, src, o, own, err, errlen) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
+    } else if (!rc && !vr_is(src)) {                                 /* a plain file: a copy of it becomes a database for a moment */
         char *x = vu_join(to, "-src"), *stem = vd_stem(src);
         own = tmp_name(x, "stage");
         rc = own ? vu_copy(src, own, VU_CREATE, err, errlen) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
@@ -5249,7 +5307,16 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     }
     if (!rc) rc = vdb_open(own ? own : src, &vo, &d, err, errlen);
     if (!rc) rc = vdb_begin(d, 0, err, errlen);                      /* one state of all tables, while others go on */
-    if (!rc && !o->database && !many && d->was->ndb > 1) rc = vu_fail(err, errlen, VU_E_ARG, "the file has %u databases, and such a dump holds one: name it", d->was->ndb);
+    if (!rc && !o->read) for (uint32_t z = 0; z < o->ntables && !rc; z++) {      /* a name that is nowhere would give an empty dump */
+        int hit = 0;
+        for (uint32_t k = 0; k < d->was->ndb && !rc; k++) {
+            VrDb *b = &d->was->db[k];
+            if ((rc = vr_db_in(d->was, b, err, errlen)) || (o->database && strcmp(o->database, b->name))) continue;
+            for (uint32_t q = 0; q < b->nt && !rc; q++) if (b->t[q].parent == VR_NONE && !(rc = vr_head(d->was, &b->t[q], err, errlen))) hit |= !strcmp(b->t[q].name, o->tables[z]);
+        }
+        if (!rc && !hit) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "no such table: %s", o->tables[z]);
+    }
+    if (!rc && !o->read && !o->database && !many && d->was->ndb > 1) rc = vu_fail(err, errlen, VU_E_ARG, "the file has %u databases, and such a dump holds one: name it", d->was->ndb);
     if (!rc && mongo) { if (!(rc = vu_mkdirs(tmp, err, errlen))) vn_add(&made, tmp); }
     else if (!rc && !(c.f = v9_fopen(tmp, "wb"))) rc = VU_SYS(tmp);
     if (!rc) {
@@ -5258,7 +5325,7 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
         c.v = d; c.r = d->was;
         for (uint32_t k = 0; k < d->was->ndb && !rc; k++) {
             VrDb *b = &d->was->db[k];
-            if ((rc = vr_db_in(d->was, b, err, errlen)) || (o->database && strcmp(o->database, b->name))) continue;
+            if ((rc = vr_db_in(d->was, b, err, errlen)) || (!o->read && o->database && strcmp(o->database, b->name))) continue;
             found++;
             c.b = b;
             if ((rc = vdb_use(d, b->name, err, errlen))) break;
@@ -5270,7 +5337,7 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     }
     if (c.f && fclose(c.f) && !rc) rc = VU_SYS(tmp);
     if (!rc && mongo) { if (rename(tmp, to)) rc = VU_SYS(to); else { char *dir = vu_dir_of(to); v9_fsync_dir(dir); free(dir); } }
-    if (!rc && !mongo) { VuStage g = {0}; g.tmp = v9_strdup(tmp); g.path = v9_strdup(to); rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen); }
+    if (!rc && !mongo) { VuStage g = {0}; g.tmp = v9_strdup(tmp); g.path = v9_strdup(to); rc = vu_stage_commit(&g, o->replace ? VU_REPLACE : VU_CREATE, NULL, err, errlen); }
     if (rc && mongo) for (uint32_t k = made.n; k-- > 0;) { if (v9_unlink(made.c[k])) cv_rmdir(made.c[k]); }
     if (rc && !mongo && tmp) v9_unlink(tmp);
     if (d) { char e[200]; vdb_close(d, e, sizeof e); }

@@ -9,6 +9,7 @@ typedef struct {
     VdbRedis *r; VdbRedisConn *rc;                                     /* it has d for itself while it is open */
     char *use;                                                         /* the database that was in use before: the keys use db0, db1 .. */
     VdbCell *par; uint32_t npar;
+    long first;                                                        /* keys: the database to begin with (--db 3 or db3) */
 } CQuery;
 
 /* ---- the end of the SQL command that begins at s: its ';', or the end of the text. whole: 0 when a quote, a comment or the ';' is missing */
@@ -82,6 +83,84 @@ static void c_q_result(CQuery *q, VdbResult *r) {
     } else if (vdb_result_changed(r)) c_note("%s", c_n(vdb_result_changed(r), "row"));
     if (says && *says) c_note("%s", says);
 }
+/* ---- views: a name that stands for a SELECT, in the notes of a database: {"views":{name:{"style","sql"}}} */
+static char *c_view(const CArgs *a, const char *file, char **db, int *style) {      /* the name when -t means a view, else NULL */
+    const char *t = c_opt(a, "table"), *use = c_opt(a, "db"), *dot = t && !use ? strchr(t, '.') : NULL;
+    char err[256], *name = NULL;
+    Vdb *d = NULL;
+    VdbOpt o;
+    WJBuf b = {NULL, 0, 0};
+    WJDoc w;
+    *db = NULL;
+    if (!t || vdb_is(c_path(file)) != 1) return NULL;
+    memset(&o, 0, sizeof o); o.read_only = 1;
+    if (vdb_open(c_path(file), &o, &d, err, sizeof err)) return NULL;
+    char *own = dot ? c_dup(t, (size_t)(dot - t)) : use ? c_dup(use, strlen(use)) : NULL;
+    wj_init(&w);
+    if (dot) t = dot + 1;
+    if ((!own || !vdb_use(d, own, err, sizeof err)) && vdb_rows(d, t, err, sizeof err) == VU_E_NOTFOUND && vdb_note_get(d, NULL, &b, NULL, err, sizeof err) == 1) {
+        int64_t v = c_member(&w, c_member(&w, wj_parse(&w, b.p, b.n), "views"), t);
+        if (v >= 0) {
+            char *s = c_member_text(&w, v, "style");
+            int k = c_dump_kind(s);
+            *style = k >= VDB_POSTGRES && k <= VDB_SQLITE ? k : VDB_POSTGRES;
+            free(s);
+            name = c_dup(t, strlen(t));
+            if (vdb_using(d)) *db = c_dup(vdb_using(d), strlen(vdb_using(d)));
+        }
+    }
+    wj_free(&w); free(b.p); free(own);
+    vdb_close(d, err, sizeof err);
+    return name;
+}
+static void c_q_quoted(WJBuf *o, const char *s, char q, int style) { wjb_put(o, &q, 1); for (; *s; s++) { if (*s == q || (*s == '\\' && style == VDB_MYSQL && q == '\'')) wjb_put(o, s, 1); wjb_put(o, s, 1); } wjb_put(o, &q, 1); }
+/* its rows: SELECT with the conditions, columns and limits of the call. most: UINT64_MAX all. tail: the last ones -> found */
+static int c_view_rows(const CArgs *a, const char *file, const char *db, int style, const char *name, const CNames *cols, const CWhere *w, uint64_t skip, uint64_t most, int tail, uint64_t *found) {
+    static const char *const no[] = {"at", "untrusted", "key", "secret-file", "number", "sample", "ignore-case", "fixed", "invert", "count"};
+    static const struct { int op; const char *sign; } ops[] = {{W5_OP_EQ, "="}, {W5_OP_NE, "<>"}, {W5_OP_LT, "<"}, {W5_OP_LE, "<="}, {W5_OP_GT, ">"}, {W5_OP_GE, ">="}};
+    char err[1024] = "";
+    const char q = style == VDB_MYSQL ? '`' : '"';
+    CQuery c;
+    int rc = CX_OK, r = 0;
+    WJBuf from = {NULL, 0, 0}, s = {NULL, 0, 0};
+    VdbResult *res = NULL;
+    *found = 0;
+    for (size_t k = 0; k < sizeof no / sizeof *no; k++) if (c_has(a, no[k])) return c_usage("'%s' is a view, and --%s is for tables. vcol sql can do more", name, no[k]);
+    memset(&c, 0, sizeof c);
+    c.form = c_form(a);
+    if (!(c.d = c_db(file, 1, &rc))) return rc;
+    c_put(&from, " FROM "); c_q_quoted(&from, name, q, style);
+    for (uint32_t k = 0; k < w->n; k++) {
+        const VuTest *t = &w->t[k];
+        c_put(&from, k ? w->any ? " OR " : " AND " : " WHERE ");
+        if (t->op == W5_OP_PREFIX) { c_put(&from, "SUBSTR("); c_q_quoted(&from, t->col, q, style); c_putf(&from, ", 1, %u) = ", c_clean((const uint8_t *)t->val, strlen(t->val), 0, &s)); s.n = 0; c_q_quoted(&from, t->val, '\'', style); continue; }
+        c_q_quoted(&from, t->col, q, style);
+        if (t->op == W5_OP_IS_NULL || t->op == W5_OP_IS_NOT_NULL) c_put(&from, t->op == W5_OP_IS_NULL ? " IS NULL" : " IS NOT NULL");
+        else if (t->op == W5_OP_BETWEEN) { c_put(&from, " BETWEEN "); c_q_quoted(&from, t->val, '\'', style); c_put(&from, " AND "); c_q_quoted(&from, t->val2, '\'', style); }
+        else for (size_t z = 0; z < sizeof ops / sizeof *ops; z++) if (ops[z].op == t->op) { c_putf(&from, " %s ", ops[z].sign); c_q_quoted(&from, t->val, '\'', style); }
+    }
+    vdb_limits(c.d, 0, &c_stop);
+    c_stoppable = 1;
+    if (db) r = vdb_use(c.d, db, err, sizeof err);
+    if (!r && tail) {
+        c_put(&s, "SELECT count(*)"); wjb_put(&s, from.p, from.n); wjb_put(&s, "", 1);
+        if (!(r = vdb_exec(c.d, style, (const char *)s.p, NULL, 0, NULL, &res, err, sizeof err))) { const VdbCell *v = vdb_result_cell(res, 0, 0); uint64_t n = v ? (uint64_t)v->i : 0; skip = n > most ? n - most : 0; vdb_result_free(res); res = NULL; }
+    }
+    if (!r) {
+        s.n = 0;
+        c_put(&s, "SELECT ");
+        for (uint32_t k = 0; k < cols->n; k++) { if (k) c_put(&s, ", "); c_q_quoted(&s, cols->p[k], q, style); }
+        if (!cols->n) c_put(&s, "*");
+        wjb_put(&s, from.p, from.n);
+        if (skip || most != UINT64_MAX) c_putf(&s, " LIMIT %llu OFFSET %llu", (unsigned long long)(most > INT64_MAX ? INT64_MAX : most), (unsigned long long)skip);
+        wjb_put(&s, "", 1);
+        r = vdb_exec(c.d, style, (const char *)s.p, NULL, 0, NULL, &res, err, sizeof err);
+    }
+    if (r) rc = c_say(r, "%s", err); else { *found = vdb_result_rows(res); c_q_result(&c, res); vdb_result_free(res); }
+    c_stoppable = 0;
+    free(from.p); free(s.p);
+    return c_db_close(c.d, rc);
+}
 static void c_q_timed(const CQuery *q, const struct timespec *t) {
     struct timespec now;
     if (!q->timing) return;
@@ -124,12 +203,14 @@ static int c_q_doc(CQuery *q, const char *s, uint64_t n) {
             WJBuf b = {NULL, 0, 0};
             int r = vdb_mongo(q->d, (const char *)cmd.p, cmd.n, &b, err, sizeof err);
             if (r < 0) rc = c_say(r, "%s", err);
-            else if (c_doc_answer(&b, q->types, q->pretty)) rc = CX_DATA;
+            else if (c_doc_answer(&b, q->types, q->pretty, q->form)) rc = CX_DATA;
             free(b.p);
             c_q_timed(q, &t);
         }
-        if (rc && !q->go_on) break;
+        if (rc && !q->go_on && !(j.loose && k == 1)) break;
+        if (rc && !q->go_on && j.at >= j.nmore) break;                 /* the end of a bulkWrite with ordered: false */
     }
+    js_done(&j);
     free(cmd.p);
     return c_stop && !rc ? c_say(VU_E_OTHER, "stopped") : rc;
 }
@@ -142,6 +223,16 @@ static int c_q_keys_open(CQuery *q) {
     int r = vdb_redis_open(q->d, &o, &q->r, err, sizeof err);
     if (r) return c_say(r, "%s", err);
     q->rc = vdb_redis_connect(q->r);
+    if (q->first) {
+        char no[24];
+        uint64_t l[2] = {6, (uint64_t)snprintf(no, sizeof no, "%ld", q->first)};
+        const char *w[2] = {"SELECT", no};
+        WJBuf b = {NULL, 0, 0};
+        r = vdb_redis(q->rc, 2, w, l, &b, err, sizeof err);
+        if (r < 0 || (b.n && b.p[0] == '-')) r = c_say(r < 0 ? r : VU_E_ARG, "%s", *err ? err : "there is no such database");
+        free(b.p);
+        return r > 0 ? r : CX_OK;
+    }
     return CX_OK;
 }
 static int c_q_keys_close(CQuery *q) {
@@ -202,6 +293,7 @@ static int c_q_params(const CArgs *a, CQuery *q) {
     for (uint32_t k = 0; k < a->nv; k++) {
         if (strcmp(a->v[k].o->name, "param")) continue;
         const char *s = a->v[k].val;
+        a->v[k].seen = 1;
         char *end = NULL;
         int type = -1;
         VdbCell c;
@@ -239,7 +331,12 @@ static int c_q_open(CQuery *q, const CArgs *a, const char *file, int lang) {
     if ((rc = c_q_style(c_opt(a, "style"), &q->style)) || (rc = c_q_params(a, q))) { free(q->par); return rc; }
     if (!(q->d = c_db(file, c_has(a, "read-only"), &rc))) { free(q->par); return rc; }
     vdb_limits(q->d, c_num(a, "memory", 0), &c_stop);
-    if (c_opt(a, "db") && (r = vdb_use(q->d, c_opt(a, "db"), err, sizeof err))) { rc = c_say(r, "%s", err); free(q->par); return c_db_close(q->d, rc); }
+    if (c_opt(a, "db") && lang == QL_KEY) {
+        const char *s = c_opt(a, "db"), *n = strncmp(s, "db", 2) ? s : s + 2;
+        char *end = NULL;
+        q->first = *n >= '0' && *n <= '9' ? strtol(n, &end, 10) : -1;
+        if (q->first < 0 || q->first > 1000000 || *end) { free(q->par); return c_db_close(q->d, c_usage("--db %s: keys are kept in databases with numbers, --db 3 or --db db3", s)); }
+    } else if (c_opt(a, "db") && (r = vdb_use(q->d, c_opt(a, "db"), err, sizeof err))) { rc = c_say(r, "%s", err); free(q->par); return c_db_close(q->d, rc); }
     c_stoppable = 1;
     return CX_OK;
 }
@@ -249,6 +346,16 @@ static int c_q_close(CQuery *q, int rc) {
     free(q->par);
     return c_db_close(q->d, rc ? rc : r);
 }
+/* commands whose effect ends with the program: alone they would say OK and do nothing */
+static int c_q_alone(const char *w) {
+    static const char *const none[][2] = {{"vcol.keep", "it counts for the changes behind it: give --keep to the change itself"}, {"subscribe", "messages go from one connection to another inside this program, and a command alone has no other"},
+        {"psubscribe", "messages go from one connection to another inside this program, and a command alone has no other"}, {"ssubscribe", "messages go from one connection to another inside this program, and a command alone has no other"},
+        {"multi", "it counts for the commands behind it"}, {"watch", "it counts for the commands behind it"}, {"select", "it counts for the commands behind it: --db 3 is the same for one command"}};
+    char l[16] = "";
+    for (size_t k = 0; w[k] && k + 1 < sizeof l; k++) l[k] = w[k] >= 'A' && w[k] <= 'Z' ? (char)(w[k] + 32) : w[k];
+    for (size_t k = 0; k < sizeof none / sizeof *none; k++) if (!strcmp(none[k][0], l)) return c_usage("%s alone does nothing: %s. Several commands: --file, or vcol shell", w, none[k][1]);
+    return CX_OK;
+}
 static int c_q_run(CArgs *a, int lang) {
     CQuery q;
     WJBuf text = {NULL, 0, 0};
@@ -256,6 +363,9 @@ static int c_q_run(CArgs *a, int lang) {
     const char *file = c_opt(a, "file");
     int rc, r, words = lang == QL_KEY && a->n > 1;
     if (file && a->n > 1) return c_usage("a command, or --file: not both");
+    if (words && (rc = c_q_alone(a->pos[1]))) return rc;
+    if (c_has(a, "label") && !c_has(a, "keep")) return c_usage("--label is a text for the version that --keep makes");
+    if (c_has(a, "stdin") && !words) return c_usage("--stdin is the last argument of a command: vcol key FILE SET name -x");
     if (!words) {
         if (a->n > 2) return c_usage("the command has to be one argument: put it into quotes, or use --file (- is standard input)");
         if (a->n == 2 && strcmp(a->pos[1], "-")) c_put(&text, a->pos[1]);
@@ -275,7 +385,15 @@ static int c_q_run(CArgs *a, int lang) {
     else if (tx && q.go_on) rc = c_usage("--tx means all or nothing, so it does not go with --keep-going");
     else if (tx && (r = vdb_begin(q.d, 1, err, sizeof err))) rc = c_say(r, "%s", err);
     else {
-        if (words) {
+        if (c_has(a, "keep")) {
+            const char *l = c_opt(a, "label"), *k[2] = {"VCOL.KEEP", l};
+            uint64_t kl[2] = {9, l ? strlen(l) : 0};
+            WJBuf b = {NULL, 0, 0};
+            if (!(rc = c_q_keys_open(&q)) && ((r = vdb_redis(q.rc, l ? 2 : 1, k, kl, &b, err, sizeof err)) < 0 || (b.n && b.p[0] == '-'))) rc = c_say(r < 0 ? r : VU_E_ARG, "%s", *err ? err : "--label: that text cannot be a label");
+            free(b.p);
+        }
+        if (rc) {}
+        else if (words) {
             uint32_t n = a->n - 1;
             const char **w = (const char **)c_get((n + 1) * sizeof *w);
             uint64_t *l = (uint64_t *)c_get((n + 1) * sizeof *l);

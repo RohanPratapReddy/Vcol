@@ -2223,6 +2223,30 @@ static int md_schema(MQ *q, const MV *cmd, MV *o, int *hit) {
         MO_SET("databases", l); if (!names) { MO_SET("totalSize", mv_l((int64_t)total)); }
         return VU_OK;
     }
+    if (MC("collStats") || MC("dbStats")) {                          /* from the list of tables; nothing is read for it */
+        static const char *const k[] = {"scale", "freeStorage", NULL}; int one = MC("collStats"), hit = 0; double n = 0, bytes = 0, idx = 0; int64_t many = 0; uint64_t scale;
+        name = NULL;
+        if ((rc = mr_known(q, cmd, k)) || (rc = mr_whole(q, cmd, "scale", 1, &scale))) return rc;
+        if (one && !(name = mc_name(q, c0))) return VU_E_ARG;
+        if (!scale) return MQ_NO(VU_E_ARG, "scale has to be 1 or more");
+        if (!(rc = vdb_tables(d, &t, r->err, r->errlen))) rc = mv_parse(q, t.p, t.n, &v);
+        free(t.p);
+        if (rc) return rc;
+        for (uint32_t z = 0; z < v.n; z++) {
+            const MV *x = &v.u.v[z], *nm = mv_at(x, "name"), *ro = mv_at(x, "rows"), *by = mv_at(x, "bytes"), *ru = mv_at(x, "rules"), *app = ru && ru->t == M_OBJ ? mv_at(ru, "app") : NULL, *ix = app && app->t == M_OBJ ? mv_at(app, "indexes") : NULL;
+            if (!nm || nm->t != M_STR || (one && strcmp(nm->u.s, name))) continue;
+            hit = 1; many++; n += ro ? mv_d(ro) : 0; bytes += by ? mv_d(by) : 0; idx += 1 + (ix && ix->t == M_ARR ? ix->n : 0);
+        }
+        if (one && !hit) return MQ_NO(VU_E_NOTFOUND, "collection '%s' does not exist", name);
+        if (one) {
+            WJBuf s = {0}; vu_s(&s, d->use ? d->use : ""); vu_s(&s, "."); vu_s(&s, name); const char *ns = mv_dup(q, s.p, s.n); free(s.p); if (!ns) return MQ_BIG();
+            MO_SET("ns", mv_z(ns)); MO_SET("count", mv_l((int64_t)n));
+        } else { const char *z = mv_dup(q, d->use ? d->use : "", strlen(d->use ? d->use : "")); if (!z) return MQ_BIG(); MO_SET("db", mv_z(z)); MO_SET("collections", mv_l(many)); MO_SET("objects", mv_l((int64_t)n)); }
+        MO_SET(one ? "size" : "dataSize", mv_l((int64_t)(bytes / (double)scale))); MO_SET("storageSize", mv_l((int64_t)(bytes / (double)scale)));
+        if (n > 0) { MO_SET("avgObjSize", mv_l((int64_t)(bytes / n))); }
+        MO_SET(one ? "nindexes" : "indexes", mv_l((int64_t)idx)); MO_SET("scaleFactor", mv_l((int64_t)scale));
+        return VU_OK;
+    }
     if (MC("validate")) { int64_t n; if (!(name = mc_name(q, c0))) return VU_E_ARG; static const char *const k[] = {"full", NULL}; if ((rc = mr_known(q, cmd, k))) return rc; n = vdb_verify(d, name, &t, r->err, r->errlen); rc = n < 0 ? (int)n : mv_parse(q, t.p, t.n, &v); free(t.p); if (rc) return rc; MO_SET("valid", mv_b(n == 0)); MO_SET("errors", v); return VU_OK; }
     /* what MongoDB does not have */
     if (MC("versions") || MC("diffVersions") || MC("restoreVersion") || MC("dropVersions") || MC("createScope") || MC("dropScope") || MC("scopes")) {
@@ -2273,6 +2297,7 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
     MV cmd, o = mv(M_OBJ), *x; int rc = mv_parse(q, json, n, &cmd), own = !d->in, begun = 0; char *was = NULL; int moved = 0;
     if (!rc && (cmd.t != M_OBJ || !cmd.n)) rc = MQ_NO(VU_E_ARG, "a command is an object, its first field is the name");
     if (!rc && (x = mv_at(&cmd, "$db")) && x->t == M_STR && strcmp(x->u.s, d->use ? d->use : "")) { was = d->use; d->use = v9_strdup(x->u.s); moved = 1; }
+    if (!rc && (x = mv_at(&cmd, "maxTimeMS"))) { int64_t ms; if (!mv_whole(x, &ms) || ms < 0) rc = MQ_NO(VU_E_ARG, "maxTimeMS has to be a whole number that is not negative"); else if (ms) r->until = mono_now() + (double)ms / 1e3; }
     const MV *c0 = rc ? NULL : &cmd.u.v[0]; int ends = 0, asked = *again;
     *again = 0;
     if (!rc) {

@@ -72,14 +72,14 @@ static inline int date_unit(const uint8_t *p, uint64_t n) {
     int fd = dot ? (int)(n - (uint64_t)(dot - p) - 1) : 0;
     return fd == 0 ? 6 : fd <= 3 ? 7 : fd <= 6 ? 8 : 9;
 }
-static inline int conv_typed(Cells *c, const uint8_t *name, uint32_t nl, W5In *o, W5Keep *k, char *err, size_t errlen) {
+static inline int conv_typed(Cells *c, int text, const uint8_t *name, uint32_t nl, W5In *o, W5Keep *k, char *err, size_t errlen) {
     memset(o, 0, sizeof *o);
     o->name = name; o->name_len = nl; o->rows = c->rows;
     const uint8_t *b = c->bytes.p ? c->bytes.p : (const uint8_t *)"";
     const uint64_t *e = (const uint64_t *)c->ends.p;
     const uint8_t *valid = c->valid.p;
-    int isb = 1, isi = 1, isf = 1, unit = -2, any = 0;
-    for (uint64_t r = 0; r < c->rows; r++) {
+    int isb = !text, isi = !text, isf = !text, unit = text ? -1 : -2, any = 0;      /* text: JSON says that it is one, also "2.5" */
+    for (uint64_t r = 0; r < c->rows && !text; r++) {
         if (!valid[r]) continue;
         any = 1;
         const uint8_t *p = b + (r ? e[r - 1] : 0);
@@ -193,7 +193,7 @@ static int w5_read_csv_go(const char *path, W5In **cols, uint32_t *ncols, W5Keep
     free(f.p);
     conv_unmap(&m);
     *cols = (W5In *)conv_kalloc(keep, n * sizeof **cols);
-    for (uint32_t k = 0; k < n; k++) conv_typed(&c[k], names[k], nlen[k], &(*cols)[k], keep, err, errlen);
+    for (uint32_t k = 0; k < n; k++) conv_typed(&c[k], 0, names[k], nlen[k], &(*cols)[k], keep, err, errlen);
     free(c); free(names); free(nlen);
     *ncols = n;
     return (int)n;
@@ -299,7 +299,7 @@ static int w5_read_jsonl_go(const char *path, W5In **cols, uint32_t *ncols, W5Ke
         }
         free(c->c.bytes.p); free(c->c.ends.p); free(c->c.valid.p);
         W5In *in = &(*cols)[k];
-        if (simple || text || !kinds) { if (conv_typed(&o, name, c->nl, in, keep, err, errlen)) goto out; if (text) in->kind = W5I_TEXT; if (text && in->values) { /* a text column stays text */ } }
+        if (simple || text || !kinds) { if (conv_typed(&o, text, name, c->nl, in, keep, err, errlen)) goto out; }
         else {
             memset(in, 0, sizeof *in);
             in->kind = W5I_DOCS; in->name = name; in->name_len = c->nl; in->rows = o.rows;

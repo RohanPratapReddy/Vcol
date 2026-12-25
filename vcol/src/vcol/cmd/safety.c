@@ -2,21 +2,43 @@
 
 static int c_verify(CArgs *a) {
     int rc = CX_OK, bad = 0;
+    const char *t = c_opt(a, "table"), *use = c_opt(a, "db"), *dot = t && !use ? strchr(t, '.') : NULL;
+    char *own = dot ? c_dup(t, (size_t)(dot - t)) : NULL;
+    if (own) { use = own; t = dot + 1; }
+    if (c_has(a, "key") && !c_has(a, "untrusted")) { free(own); return c_usage("--key belongs to --untrusted. For a signature in a file of its own there is vcol check"); }
     for (uint32_t k = 0; !rc && k < a->n; k++) {
         const char *f = a->pos[k];
         char err[512] = "";
-        if (c_has(a, "untrusted") || c_has(a, "secret-file")) {
+        int db = vdb_is(c_path(f)) == 1;
+        if ((t || use) && !db) rc = c_say(VU_E_ARG, "%s holds one table and no databases: leave --table and --db out", f);
+        else if ((t || use) && (c_has(a, "untrusted") || c_has(a, "secret-file"))) rc = c_usage("--untrusted and --secret-file are for files with one table: leave --table and --db out");
+        else if (c_has(a, "untrusted") || c_has(a, "secret-file")) {
             W5Many *s = c_open(a, c_path(f), &rc);
-            if (!s) break;
+            if (!s) continue;                                        /* rc ends it */
             if (!c_has(a, "untrusted") && w5set_verify(s, err, sizeof err)) rc = c_w5(err);
             w5set_close(s);
-        } else if (vdb_is(c_path(f)) == 1) {                           /* every rule on every row, so every value is read */
+        } else if (db) {                           /* every rule on every row, so every value is read */
             static const char *const keys[] = {"database", "table", "rule", "row", "detail", NULL};
             WJBuf b = {NULL, 0, 0};
             Vdb *d = c_db(f, 1, &rc);
-            if (!d) break;
-            int64_t n = vdb_verify(d, c_opt(a, "table"), &b, err, sizeof err);
-            if (n < 0) rc = c_say((int)n, "%s", err);
+            if (!d) { free(b.p); continue; }
+            int r = use ? vdb_use(d, use, err, sizeof err) : 0;
+            WJBuf l = {NULL, 0, 0}; WJDoc j;
+            wj_init(&j);
+            if (!r && use && !t) r = vdb_tables(d, &l, err, sizeof err);      /* all tables of one database */
+            int64_t n = 0, x = !r && l.n ? wj_parse(&j, l.p, l.n) : -1; uint64_t e = (uint64_t)x + 1;
+            if (!r && (t || !use)) n = vdb_verify(d, t, &b, err, sizeof err);
+            for (uint32_t q = 0; n >= 0 && x >= 0 && q < j.node[x].n; q++, e = wj_next(&j, e)) {
+                char *m = c_member_text(&j, (int64_t)e, "name");
+                WJBuf one = {NULL, 0, 0};
+                int64_t y = vdb_verify(d, m, &one, err, sizeof err);
+                if (y > 0) { if (b.n) { b.n--; c_put(&b, ","); wjb_put(&b, one.p + 1, one.n - 1); } else wjb_put(&b, one.p, one.n); }      /* [..] and [..] as one list */
+                n = y < 0 ? y : n + y;
+                free(one.p); free(m);
+            }
+            wj_free(&j); free(l.p);
+            if (r) rc = c_say(r, "%s", err);
+            else if (n < 0) rc = c_say((int)n, "%s", err);
             else if (n) { bad = 1; c_list(c_form(a), &b, NULL, keys); }
             free(b.p);
             rc = c_db_close(d, rc);
@@ -29,6 +51,7 @@ static int c_verify(CArgs *a) {
         }
         if (!rc && !bad) c_note("%s: good", f);
     }
+    free(own);
     return rc ? rc : bad ? CX_NONE : CX_OK;
 }
 static int c_repair(CArgs *a) {
@@ -135,7 +158,7 @@ static int c_audit(CArgs *a) {
     vcol_audit_report r;
     COut o;
     if (strcmp(a->pos[0], "verify") || a->n != 2) return c_usage("vcol audit verify FILE [--key name.pub]...");
-    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "key")) { if (nk == 16) return c_usage("at most 16 keys"); keys[nk++] = a->v[k].val; }
+    for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "key")) { if (nk == 16) return c_usage("at most 16 keys"); a->v[k].seen = 1; keys[nk++] = a->v[k].val; }
     memset(&r, 0, sizeof r);
     int e = vcol_audit_verify(c_path(a->pos[1]), keys, nk, &r, err, sizeof err);
     if (e && e != VU_E_CORRUPT) return c_say(e, "%s", err);

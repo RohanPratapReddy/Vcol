@@ -173,6 +173,12 @@ static int native_rows(W5R *r, uint32_t i, uint64_t at, uint64_t n, W5In *o, W5K
     const edit_Piece p[2] = {{&x[0], 0, n / 2}, {&x[1], 0, n - n / 2}};
     return join_nested(p, 2, o, k, err, errlen);
 }
+int w5sm_of_row(W5Many *s, uint32_t col, uint64_t row, W5Machine *o, char *err, size_t errlen) {
+    W5R *r; uint32_t lc; uint64_t at;
+    memset(o, 0, sizeof *o);
+    if (!s) return edit_fail(err, errlen, "no table");
+    return ov_one(s, col, row, &r, &lc, &at, err, errlen) ? -1 : w5sm_read(r, lc, at, 1, o, err, errlen);
+}
 /* the same for rows of a table (NULL: 0 .. n), each from the segment or change that holds it */
 static int native_in(W5Many *s, uint32_t c, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     typedef struct { W5R *r; uint32_t i; uint64_t at, n; } Run;

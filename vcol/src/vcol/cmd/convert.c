@@ -29,6 +29,7 @@ static int c_import(CArgs *a) {
     if (there == 1 && !db) return c_say(VU_E_EXISTS, "%s: it exists already. vcol append adds rows", dst);
     VuBatch b;
     if ((rc = c_load(src, from, &b, a))) return rc;
+    if (c_has(a, "types") && (rc = c_types(&b, c_opt(a, "types")))) { vu_batch_free(&b); return rc; }
     if (!db && !c_has(a, "table") && !c_has(a, "db")) {                /* a plain file */
         VuWriteOpt o;
         VuWriter *w = NULL;
@@ -78,10 +79,12 @@ static int c_export_text(CArgs *a, const CTabs *t, int jsonl, FILE *f) {
         static const COpt form[] = {{0, "json", CO_FLAG, NULL, ""}, {0, "csv", CO_FLAG, NULL, ""}};
         a->v = (COptVal *)c_get((a->nv + 1) * sizeof *a->v);
         for (uint32_t k = 0; k < a->nv; k++) a->v[k] = v[k];
-        a->v[a->nv++] = (COptVal){&form[jsonl ? 0 : 1], ""};
+        a->v[a->nv++] = (COptVal){&form[jsonl ? 0 : 1], "", 1};
         for (uint32_t k = 0; !rc && k < t->n; k++) rc = c_show(&h, t->p[k]);
         c_out_close(&h.o);
-        free(a->v); a->v = v; a->nv--;
+        a->nv--;
+        for (uint32_t k = 0; k < a->nv; k++) v[k].seen = a->v[k].seen;
+        free(a->v); a->v = v;
         c_file = was;
     } else {
         W5Many *s = c_open(a, t->p[0], &rc);
@@ -118,29 +121,70 @@ static int c_export_file(CArgs *a, const CTabs *t, int format, FILE *f) {
     c_names_free(&names); c_names_free(&cols);
     return rc;
 }
+/* a dump for another database. Conditions, columns and the rest: the library makes the part first, so nothing else can get into it */
+static int c_export_dump(CArgs *a, int kind, const char *dst) {
+    static const char *const part[] = {"where", "columns", "rows", "at", "untrusted", "key", "secret-file"};
+    char err[1024] = "";
+    const char *src = a->pos[0], *db = c_opt(a, "db"), *name = c_opt(a, "table"), *dot = name && !db && !strchr(name, ',') ? strchr(name, '.') : NULL;
+    char *own = dot ? c_dup(name, (size_t)(dot - name)) : NULL;
+    VdbConvert o;
+    VuReadOpt ro;
+    CWhere w;
+    CSafe safe;
+    WJBuf b = {NULL, 0, 0};
+    int some = 0, r;
+    if ((name || db) && vdb_is(c_path(src)) != 1) { free(own); return c_say(VU_E_ARG, "%s holds one table and no databases: leave --table and --db out", src); }
+    int rc = c_where(a, &w);
+    if (rc) { free(own); return rc; }
+    CNames t = c_split(dot ? dot + 1 : name), cols = c_split(c_opt(a, "columns"));
+    memset(&o, 0, sizeof o); memset(&ro, 0, sizeof ro);
+    for (size_t k = 0; k < sizeof part / sizeof *part; k++) some |= c_has(a, part[k]);
+    o.kind = kind; o.strict = c_has(a, "strict"); o.database = own ? own : db; o.tables = (const char *const *)t.p; o.ntables = t.n; o.replace = c_has(a, "force");
+    if (!(rc = c_safe(a, &safe)) && some) {
+        c_safe_read(&safe, &ro);
+        ro.cols = (const char *const *)cols.p; ro.ncols = cols.n; ro.tests = w.t; ro.ntests = w.n; ro.match_any = w.any; ro.version = c_num(a, "at", 0); ro.most = c_num(a, "rows", 0);
+        o.read = &ro;
+        if (c_has(a, "rows") && !ro.most) rc = c_usage("--rows: at least 1");
+    }
+    if (!rc) {
+        r = vdb_export(c_path(src), c_path(dst), &o, &b, err, sizeof err);
+        if (b.n && !c_quiet) c_json_line(&b);
+        if (r) rc = c_say(r, r == VU_E_EXISTS && kind != VDB_MONGO && !o.replace ? "%s (--force replaces it)" : "%s", err);
+    }
+    c_safe_done(&safe);
+    free(b.p); free(own); c_names_free(&t); c_names_free(&cols); c_where_free(&w);
+    return rc;
+}
+/* an option that means nothing for this kind of file is an error, never ignored */
+static int c_only(const CArgs *a, const char *kind, const char *const *takes) {
+    for (uint32_t k = 0; k < a->nv; k++) {
+        const char *n = a->v[k].o->name;
+        int ok = 0;
+        for (const COpt *o = c_common; o->name && !ok; o++) ok = o == a->v[k].o;
+        for (const char *const *t = takes; *t && !ok; t++) ok = !strcmp(*t, n);
+        if (!ok) return c_usage("--%s does nothing for %s", n, kind);
+    }
+    return CX_OK;
+}
 static int c_export(CArgs *a) {
+    static const char *const dumps[] = {"to", "table", "db", "columns", "where", "rows", "at", "untrusted", "key", "secret-file", "strict", "force", NULL},
+        *const texts[] = {"to", "table", "db", "columns", "where", "rows", "at", "untrusted", "key", "secret-file", "escape", "force", NULL},
+        *const graphs[] = {"to", "table", "db", "columns", "rows", "row", "names", "nodes", "directed", "undirected", "strict", "at", "untrusted", "key", "secret-file", "force", NULL},
+        *const files[] = {"to", "table", "db", "columns", "where", "rows", "at", "untrusted", "key", "secret-file", "force", NULL};
     char err[1024] = "";
     const char *src = a->pos[0], *dst = a->n > 1 ? a->pos[1] : "-", *to = c_opt(a, "to");
     int rc, r, dump = c_dump_kind(to), kind = c_input_kind(dst, to);
     if (dump > 0) {
         if (!strcmp(dst, "-")) return c_usage("a dump needs the name of a new file or folder");
-        VdbConvert o;
-        WJBuf b = {NULL, 0, 0};
-        CNames t = c_split(c_opt(a, "table"));
-        memset(&o, 0, sizeof o);
-        o.kind = dump; o.strict = c_has(a, "strict"); o.database = c_opt(a, "db"); o.tables = (const char *const *)t.p; o.ntables = t.n;
-        r = vdb_export(c_path(src), c_path(dst), &o, &b, err, sizeof err);
-        if (b.n && !c_quiet) c_json_line(&b);
-        free(b.p); c_names_free(&t);
-        return r ? c_say(r, "%s", err) : CX_OK;
+        return (rc = c_only(a, "a dump", dumps)) ? rc : c_export_dump(a, dump, dst);
     }
     const int format = kind == CI_FILE ? w5_file_format(to, to ? NULL : dst) : W5FILE_NONE;
     if (to && kind == CI_AUTO) return c_usage("--to %s: csv, jsonl, vcol, " C_FILES ", dot, edges, nodes, parents, postgres, mysql, sqlite, mongo or redis", to);
     if (kind == CI_AUTO) { if (strcmp(dst, "-")) return c_usage("%s: as what? --to csv, jsonl, vcol, " C_FILES ", dot, edges, nodes, parents, postgres, mysql, sqlite, mongo or redis", dst); kind = CI_CSV; }
     CTabs t;
+    if ((rc = c_only(a, format ? "trees and graphs" : kind == CI_VCOL ? "a .vcol file" : "CSV and JSON lines", format ? graphs : kind == CI_VCOL ? files : texts))) return rc;
     if ((rc = c_tables(a, src, &t))) return rc;
-    if (kind == CI_VCOL && c_has(a, "rows")) rc = c_usage("--rows is for text: a .vcol file takes all rows, or those of --where");
-    else if (kind == CI_VCOL) rc = strcmp(dst, "-") ? c_gather(a, &t, dst) : c_usage("a .vcol file needs a name");
+    if (kind == CI_VCOL) rc = strcmp(dst, "-") ? c_gather(a, &t, dst) : c_usage("a .vcol file needs a name");
     else if (format && !strcmp(dst, "-")) rc = c_export_file(a, &t, format, c_file ? c_file : stdout);
     else if (!strcmp(dst, "-")) rc = c_export_text(a, &t, kind == CI_JSONL, c_file ? c_file : stdout);
     else {                                                             /* it appears under its name when it is whole */

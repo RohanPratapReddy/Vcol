@@ -1,5 +1,8 @@
 /* kernels/kernel.c: the table of kernels and which version is in it. Part of vcol.c, which includes it before the codecs. */
 #include "kernel.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>                       /* before any pragma that asks for speed: behind one, a build without optimisation cannot read it */
+#endif
 #include "router/router.h"
 #include "router/chip.c"
 #include "router/os.c"

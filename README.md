@@ -195,6 +195,8 @@ vcol sql shop.vcol "SELECT count(*) FROM orders"
 vcol doc shop.vcol 'db.users.find({age: {$gt: 30}})'
 vcol key shop.vcol SET greeting hello
 vcol shell shop.vcol                          # all three languages, line by line
+vcol step orders.vcol waiting --event paid    # what a stored state machine does next; nothing is run
+vcol replica shop.vcol serve shop.sock        # copies follow the file (vcol replica COPY.vcol follow NAME shop.sock) and one can take over
 vcol verify shop.vcol
 vcol help            # every command; vcol help COMMAND: its options
 ```

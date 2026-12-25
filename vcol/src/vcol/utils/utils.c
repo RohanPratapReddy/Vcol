@@ -141,7 +141,7 @@ static VuField *vu_field_new(VuSchema *s, const void *name, uint64_t n) {
 }
 static int vu_type_known(const char *t) {
     static const char *const all[] = {"bool", "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f2", "f4", "f8", "char", "text", "json", "yaml", "table", "datetime", "decimal", "nominal", "ordinal",
-                                      "image", "video", "audio", "vector", "matrix", "tensor", "av"};
+                                      "image", "video", "audio", "vector", "matrix", "tensor", "av", "tree", "graph", "machine"};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) if (!strcmp(all[k], t)) return 1;
     return 0;
 }
@@ -528,6 +528,21 @@ static int vu_coerce_in(VuBatch *b, const VuSchema *to, int extra, uint32_t *why
             continue;
         }
         if (!c && !f->nullable) return vu_fail(err, errlen, VU_E_SCHEMA, "column '%s' is missing", f->name);
+        const int nest = !strcmp(f->type, "tree") ? W5I_TREE : !strcmp(f->type, "graph") ? W5I_GRAPH : !strcmp(f->type, "machine") ? W5I_MACHINE : 0;
+        if (nest && c && (!strcmp(have.type, "text") || !strcmp(have.type, "json"))) {      /* text or json: from the JSON in which they are shown */
+            VuBuild q = {0};
+            WJBuf t = {0};
+            VuField text = {.type = "text", .nullable = 1};
+            W5In in;
+            char e[400] = "";
+            for (uint64_t r = 0; r < b->rows; r++) { const uint8_t *p; uint64_t n; if (vu_null(c, r) || vu_cell_text(c, r, &t, &p, &n) || vu_build_put(&q, &text, p, n)) vu_build_null(&q, &text); }
+            free(t.p);
+            vu_build_done(&q, &text, &in, &b->keep);
+            in.name = (const uint8_t *)edit_kept(&b->keep, vu_dup(f->name, f->name_len)); in.name_len = f->name_len;
+            if (w5_nested_json(&in, nest, NULL, 0, &out[k], &b->keep, e, sizeof e)) return vu_fail(err, errlen, VU_E_DATA, "%s", e);
+            for (uint64_t r = 0; !f->nullable && r < b->rows; r++) if (vu_null(c, r) && why[r] == UINT32_MAX) { why[r] = k; ++*nbad; }
+            continue;
+        }
         if (vu_width(f) < 0) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "column '%s': %s cannot be made from %s", f->name, f->type, c ? have.type : "nothing");
         if (c && (c->kind == W5I_CLIPS || c->kind == W5I_FILES || c->kind == W5I_ARRAY)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "column '%s': %s cannot be made from %s", f->name, f->type, have.type);
         VuBuild q = {0};
@@ -899,7 +914,8 @@ int vu_open(const char *path, const VuReadOpt *o, VuReader **out, char *err, siz
     if (!rc && r->o.bad_rows == VU_BAD_KEEP && vu_exists(r->o.reject_path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", r->o.reject_path);
     if (!rc && !vt_is(path) && v9_stat(path, &st)) rc = VU_SYS(path);       /* of a table the reader says what is wrong */
     if (!rc && !vt_is(path) && lim->max_file_bytes && (uint64_t)st.st_size > lim->max_file_bytes) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu bytes are over the limit", path, VU_U(st.st_size));
-    if (!rc && !(r->s = w5set_open_at(path, 2, r->o.version, err, errlen))) rc = vu_classify(0, err);
+    if (!rc && (r->o.safe || r->o.secret) && r->o.version) rc = vu_fail(err, errlen, VU_E_ARG, "older versions are not read from files of others, or from encrypted ones");
+    if (!rc && !(r->s = r->o.safe ? w5set_open_safe(path, r->o.safe, NULL, err, errlen) : r->o.secret ? w5set_open_sealed(path, r->o.secret, 2, err, errlen) : w5set_open_at(path, 2, r->o.version, err, errlen))) rc = vu_classify(0, err);
     if (!rc && lim->max_rows && w5set_rows(r->s) > lim->max_rows) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %llu rows are over the limit", path, VU_U(w5set_rows(r->s)));
     if (!rc && lim->max_columns && w5set_ncols(r->s) > lim->max_columns) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: %u columns are over the limit", path, w5set_ncols(r->s));
     if (!rc && r->o.schema) {                                        /* only what the schema names is read */
@@ -940,6 +956,7 @@ int vu_open(const char *path, const VuReadOpt *o, VuReader **out, char *err, siz
             r->v = (W5Val *)edit_xcalloc(((size_t)r->nc + 1) * sizeof *r->v);
             r->m.bytes_file = (uint64_t)st.st_size;
             if (r->o.ntests) r->m.rows_filtered = w5set_rows(r->s) - r->sc->end;
+            if (r->o.most && r->sc->end - r->sc->pos > r->o.most) r->sc->end = r->sc->pos + r->o.most;
         }
     }
     free(p);
@@ -1342,6 +1359,7 @@ int vu_merge(const char *const *srcs, uint32_t n, const char *dst, const VuReadO
     for (uint32_t k = 0; !rc && k < n; k++) {
         VuReader *r = NULL;
         VuReadOpt q = o;
+        if (o.most && k) { if (mm.rows_read >= o.most) break; q.most = o.most - mm.rows_read; }
         if (first.n) { q.schema = &first; q.cols = NULL; q.ncols = 0; q.extra = !o.ncols; }      /* a column only this file has is an error, not lost */
         if ((rc = vu_open(srcs[k], &q, &r, err, errlen))) break;
         if (!k) {
