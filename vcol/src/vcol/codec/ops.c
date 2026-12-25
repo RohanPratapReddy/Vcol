@@ -46,6 +46,24 @@ __attribute__((target("vpclmulqdq,pclmul,avx2"))) static uint32_t crc_wide(uint3
 #undef AT4
 #undef FOLD4
 }
+#ifdef VK_WIDE
+/* 256 bytes at a time: x^2080 and x^2016. Below that, 64 with x^544 and x^480 */
+__attribute__((target("avx512f,vpclmulqdq,pclmul,avx2"))) static uint32_t crc_widest(uint32_t c, const uint8_t *p, size_t n) {      /* n >= 256, a multiple of 16 */
+#define FOLD8(x, k, y) _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128(x, k, 0x00), _mm512_clmulepi64_epi128(x, k, 0x11), y, 0x96)
+#define AT8(k) _mm512_loadu_si512((const void *)(p + 64 * (k)))
+    const __m512i k = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01322d1430, 0x011542778a)), k12 = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01c6e41596, 0x0154442bd4));
+    const __m128i k34 = K34;
+    __m512i v = _mm512_xor_si512(AT8(0), _mm512_inserti32x4(_mm512_setzero_si512(), _mm_cvtsi32_si128((int)c), 0)), v1 = AT8(1), v2 = AT8(2), v3 = AT8(3);
+    for (p += 256, n -= 256; n >= 256; p += 256, n -= 256) { v = FOLD8(v, k, AT8(0)); v1 = FOLD8(v1, k, AT8(1)); v2 = FOLD8(v2, k, AT8(2)); v3 = FOLD8(v3, k, AT8(3)); }
+    v = FOLD8(v, k12, v1); v = FOLD8(v, k12, v2); v = FOLD8(v, k12, v3);
+    for (; n >= 64; p += 64, n -= 64) v = FOLD8(v, k12, AT8(0));
+    __m128i a = FOLD(_mm512_castsi512_si128(v), k34, _mm512_extracti32x4_epi32(v, 1));
+    a = FOLD(a, k34, _mm512_extracti32x4_epi32(v, 2)); a = FOLD(a, k34, _mm512_extracti32x4_epi32(v, 3));
+    return crc_end(a, p, n);
+#undef AT8
+#undef FOLD8
+}
+#endif
 #undef K34
 #undef AT
 #undef FOLD
@@ -62,6 +80,10 @@ uint32_t v5_crc(uint32_t c, const uint8_t *p, uint64_t n) {
     if (cpu_can(CPU_CRC)) return ~crc_arm(~c, p, n);
 #endif
 #ifdef X86
+#ifdef VK_WIDE
+    if (n >= 512 && cpu_can(CPU_CLMUL | CPU_CLMUL4 | CPU_AVX512)) { const uint64_t k = n & ~15ull; c = ~crc_widest(~c, p, (size_t)k); p += k; n -= k; }
+    else
+#endif
     if (n >= 64 && cpu_can(CPU_CLMUL)) { const uint64_t k = n & ~15ull; c = ~(n >= 256 && cpu_can(CPU_CLMUL4) ? crc_wide : crc_fold)(~c, p, (size_t)k); p += k; n -= k; }
 #endif
     while (n) { uInt k = n > (1u << 30) ? 1u << 30 : (uInt)n; c = (uint32_t)crc32(c, p, k); p += k; n -= k; }

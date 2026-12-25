@@ -649,6 +649,18 @@ static void damaged(int many) {
 }
 
 #ifndef SAFE_NO_MAIN
+/* the CRC of every length and place against one computed bit by bit: each processor has its own way (codec/ops.c) */
+static void sums(void) {
+    static uint8_t b[70000]; uint32_t t[256]; int wrong = 0;
+    for (uint32_t k = 0; k < 256; k++) { t[k] = k; for (int j = 0; j < 8; j++) t[k] = t[k] >> 1 ^ (t[k] & 1 ? 0xEDB88320u : 0); }
+    for (size_t k = 0; k < sizeof b; k++) b[k] = (uint8_t)(k * k * 2654435761u >> 13);
+    for (size_t n = 0; n < 2400 + 60; n++) {
+        const size_t len = n < 2400 ? n : 2400 + (n - 2400) * 1117, at = n * 7 % 65; const uint32_t start = n % 3 ? (uint32_t)n * 2654435761u : 0; uint32_t c = ~start;
+        for (size_t k = 0; k < len; k++) c = c >> 8 ^ t[(c ^ b[at + k]) & 255];
+        wrong += v5_crc(start, b + at, len) != ~c;
+    }
+    if (wrong) { printf("FAIL %d CRCs are wrong\n", wrong); exit(1); }
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *base = argc > 1 ? argv[1] : getenv("TMPDIR");
@@ -659,6 +671,7 @@ int main(int argc, char **argv) {
     if (argc > 1) { char p[600]; v9_mkdir(dir); snprintf(p, sizeof p, "%s/verdicts.txt", dir); if (!(list = fopen(p, "wb"))) { perror(p); return 1; } }
     if (argc > 3) rs ^= strtoull(argv[3], NULL, 0) * 0xD1342543DE82EF95ull;
     const char *only = argc > 4 ? argv[4] : "good bad options signatures inside parts damaged";      /* the groups to run */
+    sums();
     if (strstr(only, "good")) good();
     if (strstr(only, "bad")) bad();
     if (strstr(only, "options")) options();

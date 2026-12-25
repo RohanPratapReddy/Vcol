@@ -81,6 +81,6 @@ typedef struct {
     int (*utf8)(const uint8_t *s, uint64_t n);
 } VKernels;
 
-static inline const VKernels *vk(void);                                    /* the versions for this processor, chosen once. VCOL_KERNELS=plain, sse2, avx2, neon: these, if it has them */
+static inline const VKernels *vk(void);                                    /* the versions for this processor, chosen once. VCOL_KERNELS=plain, sse2, avx2, avx512, neon: these, if it has them */
 static inline const VKernels *vk_named(const char *name);                  /* NULL: not known, or the processor does not have them */
 #endif

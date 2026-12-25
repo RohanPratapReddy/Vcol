@@ -13,9 +13,10 @@ static inline int cpu_can(int what) {
         int most = r[0];
         __cpuid(r, 1);
         if ((r[2] >> 1 & 1) && (r[2] >> 19 & 1)) k |= CPU_CLMUL;
-        int wide = 0;
-        if ((r[2] >> 27 & 1) && (r[2] >> 28 & 1)) { unsigned a, d; __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0)); (void)d; wide = (a & 6) == 6; }
-        if (most >= 7) { __cpuidex(r, 7, 0); if (r[1] >> 8 & 1) k |= CPU_BMI2; if (wide && (r[1] >> 5 & 1)) k |= CPU_AVX2 | ((k & CPU_CLMUL) && (r[2] >> 10 & 1) ? CPU_CLMUL4 : 0); }
+        int wide = 0, wider = 0;
+        if ((r[2] >> 27 & 1) && (r[2] >> 28 & 1)) { unsigned a, d; __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0)); (void)d; wide = (a & 6) == 6; wider = (a & 0xE6) == 0xE6; }
+        if (most >= 7) { __cpuidex(r, 7, 0); if (r[1] >> 8 & 1) k |= CPU_BMI2; if (wide && (r[1] >> 5 & 1)) k |= CPU_AVX2 | ((k & CPU_CLMUL) && (r[2] >> 10 & 1) ? CPU_CLMUL4 : 0);
+            if (wide && wider && (r[1] >> 5 & 1) && ((unsigned)r[1] & 0xC0030000u) == 0xC0030000u && (r[2] & 0x42) == 0x42) k |= CPU_AVX512; }
         known = k;
     }
     return (k & what) == what;
@@ -23,7 +24,8 @@ static inline int cpu_can(int what) {
 #else
 static inline int cpu_can(int what) {
     return (!(what & CPU_CLMUL) || (__builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1"))) && (!(what & CPU_BMI2) || __builtin_cpu_supports("bmi2")) &&
-           (!(what & CPU_AVX2) || __builtin_cpu_supports("avx2")) && (!(what & CPU_CLMUL4) || (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("vpclmulqdq"))) && !(what & (CPU_NEON | CPU_CRC));
+           (!(what & CPU_AVX2) || __builtin_cpu_supports("avx2")) && (!(what & CPU_CLMUL4) || (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("vpclmulqdq"))) &&
+           (!(what & CPU_AVX512) || (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("avx512vbmi2"))) && !(what & (CPU_NEON | CPU_CRC));
 }
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)

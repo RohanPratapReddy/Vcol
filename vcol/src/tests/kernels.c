@@ -419,15 +419,15 @@ static void bench(const VKernels *k) {
 }
 
 int main(int argc, char **argv) {
-    static const char *names[5] = {"plain", "sse2", "avx2", "neon", "rvv"};
+    static const char *names[6] = {"plain", "sse2", "avx2", "avx512", "neon", "rvv"};
     const VKernels *c = vk_named("plain");
-    if (argc > 1 && !strcmp(argv[1], "bench")) { for (int q = 0; q < 5; q++) if (vk_named(names[q])) bench(vk_named(names[q])); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "bench")) { for (int q = 0; q < 6; q++) if (vk_named(names[q])) bench(vk_named(names[q])); return 0; }
     const uint64_t rounds = argc > 1 ? strtoull(argv[1], NULL, 10) : 4000;
     if (argc > 2) seed = strtoull(argv[2], NULL, 10) * 2 + 1;
     in_ = fence(); in2 = fence(); a_ = fence(); b_ = fence();
     t_pool();
     OK(!vk_named("nothing"), "a version that does not exist");
-    for (int q = 0; q < 5; q++) {
+    for (int q = 0; q < 6; q++) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;

@@ -17,12 +17,13 @@
 #include "cpu/utf8.h"
 #include "cpu/intel/intel.h"
 #include "cpu/intel/intel.c"
+#include "cpu/intel/avx512.c"
 #include "cpu/arm/arm.h"
 #include "cpu/arm/arm.c"
 #include "cpu/risc_v/risc_v.h"
 #include "cpu/risc_v/risc_v.c"
 
-enum { VK_PLAIN, VK_SSE2, VK_AVX2, VK_NEON, VK_RVV, VK_KINDS };
+enum { VK_PLAIN, VK_SSE2, VK_AVX2, VK_AVX512, VK_NEON, VK_RVV, VK_KINDS };
 static VKernels vk_all[VK_KINDS];
 static const VKernels *vk_best;
 static pthread_once_t vk_once = PTHREAD_ONCE_INIT;
@@ -34,6 +35,9 @@ static void vk_fill(void) {
     vk_all[VK_SSE2] = vk_all[VK_PLAIN]; vk_sse2(&vk_all[VK_SSE2]);
     vk_best = &vk_all[VK_SSE2];
     if (cpu_can(CPU_AVX2)) { vk_all[VK_AVX2] = vk_all[VK_SSE2]; vk_avx2(&vk_all[VK_AVX2]); vk_best = &vk_all[VK_AVX2]; }
+#ifdef VK_WIDE
+    if (cpu_can(CPU_AVX2 | CPU_AVX512)) { vk_all[VK_AVX512] = vk_all[VK_AVX2]; vk_avx512(&vk_all[VK_AVX512]); vk_best = &vk_all[VK_AVX512]; }
+#endif
 #endif
 #ifdef VK_ARM
     vk_all[VK_NEON] = vk_all[VK_PLAIN]; vk_neon(&vk_all[VK_NEON]);
