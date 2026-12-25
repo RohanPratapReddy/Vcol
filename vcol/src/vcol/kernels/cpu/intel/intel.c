@@ -218,6 +218,20 @@ AVX2 static int ends_avx2(uint64_t *x, uint64_t n, uint64_t before, uint64_t min
     return ends_c(x + i, n - i, i ? x[i - 1] + minus : before, minus);
 }
 
+/* ---- whole numbers to parts of ten. There is no instruction from 8 byte numbers to doubles; between -2^51 and 2^51 adding them to the bits of 1.5 * 2^52 does it */
+AVX2 static void scale_avx2(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w) {
+    const __m256i half = _mm256_set1_epi64x(1ll << 51), high = _mm256_set1_epi64x(~((1ll << 52) - 1)), magic = _mm256_set1_epi64x(0x4338000000000000ll);
+    const __m256d back = _mm256_set1_pd(6755399441055744.0), d = _mm256_set1_pd(by);
+    uint64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m256i v = LOAD4(x + 8 * i);
+        if (!_mm256_testz_si256(_mm256_add_epi64(v, half), high)) { scale_c(out + i * w, x + 8 * i, 4, by, w); continue; }
+        const __m256d q = _mm256_div_pd(_mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(v, magic)), back), d);
+        if (w == 8) SAVE4(out + 8 * i, _mm256_castpd_si256(q)); else SAVE2(out + 4 * i, _mm_castps_si128(_mm256_cvtpd_ps(q)));
+    }
+    scale_c(out + i * w, x + 8 * i, n - i, by, w);
+}
+
 /* ---- UTF-8: the first two bytes of a character decide nearly everything; three tables of 16 name the mistakes that are possible after the high half, the low half
    and before the next high half, and what all three name is one (the method of Keiser and Lemire, "Validating UTF-8 in less than one instruction per byte") */
 enum { U_SHORT = 1, U_LONG = 2, U_OVER3 = 4, U_LARGE = 8, U_SURR = 16, U_OVER2 = 32, U_LARGE8 = 64, U_OVER4 = 64, U_CONTS = 128, U_ANY = U_SHORT | U_LONG | U_CONTS };
@@ -253,7 +267,7 @@ AVX2 static int utf8_avx2(const uint8_t *s, uint64_t n) {
 
 static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; }
 static void vk_avx2(VKernels *k) {
-    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2;
+    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2;
     k->range8 = range8_avx2; k->range16 = range16_avx2; k->range32 = range32_avx2; k->range64 = range64_avx2; k->rangef4 = rangef4_avx2; k->rangef8 = rangef8_avx2;
 }
 #undef AVX2

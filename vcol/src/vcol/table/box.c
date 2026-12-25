@@ -867,7 +867,7 @@ static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, uint64_t start, uin
     W5Val *parts = (W5Val *)box_xcalloc((m + 1) * sizeof *parts);
     int *rcs = (int *)box_xcalloc((gn + 1) * sizeof *rcs);
     char **errs = (char **)box_xcalloc((gn + 1) * sizeof *errs);
-    int nthr = (int)v9_ncpus(); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
+    int nthr = threads_for(0);
     if (nthr > (int)m) nthr = (int)m;
     W5Many grp_view = *s;
     grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;
@@ -918,9 +918,14 @@ static int ranges_col(W5Many *s, uint32_t col, const W5Range *g, uint64_t ng, W5
     if (!rc && v->valid && !memchr(v->valid, 0, v->rows)) { free(v->valid); v->valid = NULL; }
     return rc;
 }
-typedef struct { W5Many *s; const uint32_t *cols; const W5Range *g; uint64_t ng; W5Val *outs; uint8_t *done; pthread_mutex_t lock; int rc; char err[256]; } ParColJob;
+/* the bytes of a column and of all it is made of, about: the largest are read first, and threads that are done help with what is left */
+static uint64_t col_weight(W5R *r, uint32_t i) { uint64_t n = r->c[i].rows * r->c[i].width; for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) n += col_weight(r, r->kids[q]); return n; }
+typedef struct { uint64_t weight; uint32_t k; } ColTurn;
+static int col_turn_cmp(const void *a, const void *b) { const ColTurn *x = (const ColTurn *)a, *y = (const ColTurn *)b; return x->weight != y->weight ? (x->weight < y->weight ? 1 : -1) : (x->k > y->k) - (x->k < y->k); }
+typedef struct { const ColTurn *turn; W5Many *s; const uint32_t *cols; const W5Range *g; uint64_t ng; W5Val *outs; uint8_t *done; pthread_mutex_t lock; int rc; char err[256]; } ParColJob;
 static void par_col_job(uint64_t idx, void *p) {
     ParColJob *j = (ParColJob *)p;
+    idx = j->turn[idx].k;
     W5Many *s = j->s;
     char e[256] = "";
     VCOL_LOCK(&j->lock, "range jobs");
@@ -955,24 +960,25 @@ static int w5set_read_ranges_go(W5Many *s, const uint32_t *cols, uint32_t nc, co
     }
     for (uint32_t k = 0; k < nc; k++) if (cols[k] >= s->ncols) return box_fail(err, errlen, "column index %u out of range", cols[k]);
     if (nc == 0) return 0;
-    if (threads <= 0) { long n = v9_ncpus(); threads = n < 1 ? 1 : (n > 8 ? 8 : (int)n); }
-    if (threads > TWINS) threads = TWINS;
+    threads = threads_for(threads);
     if (s->rfd == -2) threads = 1;
+    const int was = threads_let(threads);                            /* all that happens inside, on whatever thread */
     uint8_t *done = (uint8_t *)box_xcalloc(nc);
     int rc = 0;
     if (nc * 2 > (uint32_t)threads && threads > 1 && count >= 8192 && s->path) {      /* many columns: a thread for each */
         if (threads > (int)nc) threads = (int)nc;
         if (!s->twin) s->twin = (W5Many **)box_xcalloc(TWINS * sizeof *s->twin);
-        ParColJob pj = {s, cols, g, ng, outs, done, PTHREAD_MUTEX_INITIALIZER, 0, ""};
+        ColTurn *turn = (ColTurn *)box_xmalloc(nc * sizeof *turn);
+        for (uint32_t k = 0; k < nc; k++) { const uint32_t gr = s->col_group[cols[k]]; turn[k] = (ColTurn){0, k}; if (gr != OV_NOGROUP && s->gn[gr]) turn[k].weight = col_weight(s->gf[gr][0], w5r_named(s->gf[gr][0], s->col_local[cols[k]])); }
+        qsort(turn, nc, sizeof *turn, col_turn_cmp);
+        ParColJob pj = {turn, s, cols, g, ng, outs, done, PTHREAD_MUTEX_INITIALIZER, 0, ""};
         w5_map(threads, nc, par_col_job, &pj);
-        pthread_mutex_destroy(&pj.lock);
+        pthread_mutex_destroy(&pj.lock); free(turn);
         while (!s->scans && s->ntwin) w5set_close(s->twin[--s->ntwin]);
         if (pj.rc) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", pj.err); }
     }
-    int was = v5_alone;                                              /* few columns: the threads work inside each */
-    if (threads <= 1) v5_alone = 1;
     for (uint32_t k = 0; k < nc && !rc; k++) if (!done[k]) rc = ranges_col(s, cols[k], g, ng, &outs[k], err, errlen);
-    v5_alone = was;
+    threads_let(was);
     free(done);
     if (rc) { for (uint32_t k = 0; k < nc; k++) w5v_free(&outs[k]); memset(outs, 0, nc * sizeof *outs); }
     return rc;
@@ -1017,7 +1023,7 @@ static int base_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, c
     uint64_t *ns = (uint64_t *)box_xcalloc(gn * 8);
     int *rcs = (int *)box_xcalloc(gn * sizeof *rcs);
     char **errs = (char **)box_xcalloc(gn * sizeof *errs);
-    int nthr = (int)v9_ncpus(); if (nthr < 1) nthr = 1; if (nthr > 8) nthr = 8;
+    int nthr = threads_for(0);
     if (nthr > (int)gn) nthr = (int)gn;
     W5Many grp_view = *s;
     grp_view.f = gf; grp_view.first = gfirst; grp_view.n = gn;

@@ -585,23 +585,6 @@ void sys_chan_close(void *chan) {
 
 /* ================================================================ moved here from vcol.c */
 
-static _Thread_local int v5_alone;                          /* this thread is one of many already: it starts no others */
-
-/* Threads the reader may use inside one call: up to 8 CPUs, or a per-thread limit set with v9_set_thread_limit (the engine does this so the
- * workers share the machine), or the number in the environment variable VCOL_THREADS (1..8). */
-static V9_THREAD_LOCAL uint32_t tl_limit;
-void v9_set_thread_limit(uint32_t n) { tl_limit = n; }
-static inline uint32_t cpu_threads(void) {
-    if (tl_limit) return tl_limit > 8 ? 8 : tl_limit;
-    const char *e = getenv("VCOL_THREADS");
-    if (e && *e) {
-        long n = strtol(e, NULL, 10);
-        if (n >= 1) return n > 8 ? 8 : (uint32_t)n;
-    }
-    long cpus = v9_ncpus();
-    return cpus > 8 ? 8 : (uint32_t)cpus;
-}
-
 /* memory for a large result: one page of 2 MiB costs the system far less than 512 small ones. free() as always */
 static inline void *big_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
@@ -610,32 +593,6 @@ static inline void *big_alloc(size_t n) {
     if (p && n >= 2 * page) { const uintptr_t a = ((uintptr_t)p + page - 1) & ~(page - 1), b = ((uintptr_t)p + n) & ~(page - 1); if (b > a) { const int e = errno; (void)madvise((void *)a, b - a, MADV_HUGEPAGE); errno = e; } }
 #endif
     return p;
-}
-
-/* ---- threads */
-typedef struct { void (*f)(uint64_t, void *); void *ctx; uint64_t n; uint64_t next; } Job;
-static inline void *worker(void *p) {
-    Job *j = (Job *)p;
-    int was = v5_alone;
-    v5_alone = 1;
-    for (uint64_t i; (i = v9_atomic_fetch_add_u64(&j->next, 1)) < j->n;) j->f(i, j->ctx);
-    v5_alone = was;
-    return NULL;
-}
-void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
-    if (threads <= 1 || n <= 1) { for (uint64_t i = 0; i < n; i++) f(i, ctx); return; }
-    Job j = {f, ctx, n, 0};
-    int t = (uint64_t)threads < n ? threads : (int)n;
-    pthread_t *th = (pthread_t *)w5_alloc(sizeof(pthread_t) * t);
-    int started = 0;
-    for (int k = 1; k < t; k++) {
-        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);
-        if (pthread_create(&th[started], &at, worker, &j) == 0) started++;
-        pthread_attr_destroy(&at);
-    }
-    worker(&j);
-    for (int k = 0; k < started; k++) pthread_join(th[k], NULL);
-    free(th);
 }
 
 static inline double mono_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }

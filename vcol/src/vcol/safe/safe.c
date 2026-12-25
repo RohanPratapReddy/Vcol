@@ -597,8 +597,7 @@ static int sf_hashes(V5File *f, char *err, size_t errlen) {
 }
 /* all bytes and values of a file in memory whose structure is right */
 static int sf_all(V5File *f, const uint32_t *kids, int no_nan, char *err, size_t errlen) {
-    long cpus = v9_ncpus();
-    int threads = f->len < 1u << 20 || cpus < 2 ? 1 : cpus > 8 ? 8 : (int)cpus;
+    const int threads = f->len < 1u << 20 ? 1 : threads_for(0);
     SfJob j = {.f = f, .kids = kids, .no_nan = no_nan};
     for (uint32_t i = 0; i < f->np; i++) if (load_tables(f, &f->parts[i], err, errlen)) return -1;
     if (sf_hashes(f, err, errlen)) return -1;

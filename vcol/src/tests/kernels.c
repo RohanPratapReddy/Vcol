@@ -11,6 +11,7 @@
 #include "../vcol/kernels/kernel.c"
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -105,8 +106,16 @@ static void t_texts(const VKernels *c, const VKernels *k) {
     for (uint64_t i = 0; i < n; i++) { uint32_t v = 0; memcpy(&v, x + i * w, w); if (!ok || ok[i]) want += off[v + 1] - off[v]; }
     if (want + 32 + 8 * n > ROOM - 64) return;
     uint8_t *a = place(a_, want + 32, 0), *b = place(b_, want + 32, 0); static uint64_t ea[25100], eb[25100];
-    OK(c->texts(a, ea, off, d, x, w, ok, n) == want && k->texts(b, eb, off, d, x, w, ok, n) == want && !memcmp(a, b, want) && !memcmp(ea, eb, 8 * n) && before_ok(a) && before_ok(b), "texts w %u n %llu", w, (unsigned long long)n);
+    OK(c->texts(a, 0, ea, off, d, x, w, ok, n) == want && k->texts(b, 0, eb, off, d, x, w, ok, n) == want && !memcmp(a, b, want) && !memcmp(ea, eb, 8 * n) && before_ok(a) && before_ok(b), "texts w %u n %llu", w, (unsigned long long)n);
     for (int z = 0; n && z < 4; z++) { const uint64_t i = rnd() % n, s = i ? ea[i - 1] : 0; uint32_t v = 0; memcpy(&v, x + i * w, w); OK(ok && !ok[i] ? ea[i] == s : ea[i] - s == off[v + 1] - off[v] && !memcmp(a + s, d + off[v], ea[i] - s), "texts plain"); }
+}
+static void t_scale(const VKernels *c, const VKernels *k) {
+    static const double by[6] = {1, 10, 100, 1e6, 1e15, 1e18}; static const int64_t edge[8] = {0, INT64_MIN, INT64_MAX, 1ll << 51, -(1ll << 51), (1ll << 51) - 1, -(1ll << 51) - 1, (1ll << 53) + 1};
+    const uint64_t n = some(); const unsigned w = rnd() & 1 ? 8 : 4; const size_t sh = rnd() % 64; const int few = (int)(rnd() % 3); uint8_t *x = in_ - 8 * n - sh; const double d = by[rnd() % 6];
+    for (uint64_t i = 0; i < n; i++) { const int64_t v = few && rnd() % 20 ? (int64_t)rnd() >> (13 + rnd() % 40) : rnd() & 1 ? edge[rnd() % 8] : (int64_t)rnd(); memcpy(x + 8 * i, &v, 8); }
+    uint8_t *a = place(a_, n * w, sh), *b = place(b_, n * w, sh);
+    c->scale(a, x, n, d, w); k->scale(b, x, n, d, w);
+    OK(!memcmp(a, b, n * w) && before_ok(a) && before_ok(b), "scale w %u n %llu", w, (unsigned long long)n);
 }
 static void t_ends(const VKernels *c, const VKernels *k) {
     const uint64_t n = some(), before = rnd() % 1000, minus = rnd() & 1 ? before : 0; uint64_t *a = (uint64_t *)(void *)a_ - n, *b = (uint64_t *)(void *)b_ - n, v = before; int good = 1;
@@ -148,6 +157,57 @@ static void t_utf8_all(const VKernels *c, const VKernels *k) {       /* all begi
     checks += n - 1; OK(!bad, "%llu of all beginnings judged differently", (unsigned long long)bad);
 }
 
+/* ---- the threads: every piece once, jobs inside jobs, many callers at the same time, never more threads than the outer job may use */
+typedef struct { uint8_t *seen; int depth; uint64_t *in, *top; uint64_t *sum; } Deep;
+static void deep_piece(uint64_t k, void *p) {
+    Deep *d = (Deep *)p;
+    if (d->seen && ++d->seen[k] != 1) v9_atomic_fetch_add_u64(d->sum, 1ull << 40);
+    if (d->depth) { Deep e = *d; e.depth--; e.seen = NULL; w5_map(5, 7, deep_piece, &e); return; }
+    const uint64_t now_in = v9_atomic_fetch_add_u64(d->in, 1) + 1;
+    for (uint64_t t = v9_atomic_load_u64(d->top); now_in > t; t = v9_atomic_load_u64(d->top)) v9_atomic_fetch_add_u64(d->top, now_in - t);      /* at least the largest */
+    volatile uint64_t x = k; for (int q = 0; q < 300; q++) x = x * 7 + 1;
+    v9_atomic_fetch_add_u64(d->in, (uint64_t)-1);
+    v9_atomic_fetch_add_u64(d->sum, 1);
+}
+static uint64_t pool_bad;
+static void *pool_caller(void *p) {
+    const uint64_t me = (uint64_t)(uintptr_t)p;
+    for (uint64_t r = 0; r < 150; r++) {
+        uint8_t seen[200] = {0}; uint64_t in = 0, top = 0, sum = 0; const uint64_t n = (me * 31 + r * 7) % 200; const int deep = (int)((me + r) % 3), t = 1 + (int)((me + r) % 9);
+        Deep d = {seen, deep, &in, &top, &sum};
+        w5_map(t, n, deep_piece, &d);
+        uint64_t want = n; for (int q = 0; q < deep; q++) want *= 7;
+        int ok = sum == want && !in; for (uint64_t k = 0; k < n; k++) ok &= seen[k] == 1;
+        if (!ok) v9_atomic_fetch_add_u64(&pool_bad, 1);
+    }
+    return NULL;
+}
+static void hand_part(void *p, uint32_t k, int me) { uint64_t (*own)[2] = (uint64_t (*)[2])p; own[me][0] += k; own[me][1]++; }      /* no lock: a hand is never used twice at a time */
+static int let_seen[64]; static void let_piece(uint64_t k, void *p) { (void)p; let_seen[k] = threads_for(0); }
+static void t_pool(void) {
+    pthread_t t[6]; int up = 0;
+    for (; up < 6; up++) if (pthread_create(&t[up], NULL, pool_caller, (void *)(uintptr_t)(up + 1))) break;
+    pool_caller(NULL);
+    for (int k = 0; k < up; k++) pthread_join(t[k], NULL);
+    checks += 1050; OK(!pool_bad, "%llu jobs with a piece missing or done twice", (unsigned long long)pool_bad);
+    for (int r = 0; r < 200; r++) { uint64_t own[8][2] = {{0}}, a = 0, b = 0; spread_work(8, 500, hand_part, own); for (int k = 0; k < 8; k++) { a += own[k][0]; b += own[k][1]; } OK(a == 500 * 499 / 2 && b == 500, "parts by hand"); }
+    uint64_t in = 0, top = 0, sum = 0; Deep d = {NULL, 2, &in, &top, &sum};
+    w5_map(3, 40, deep_piece, &d); OK(sum == 40 * 49 && top <= 6, "3 threads became %llu", (unsigned long long)top);
+    const int was = threads_let(3); w5_map(4, 64, let_piece, NULL); threads_let(was);
+    int same = 1; for (int k = 0; k < 64; k++) same &= let_seen[k] == 3;
+    OK(same, "a limit does not reach the helpers");
+    OK(threads_for(5) == 5 && threads_for(1000) == THREADS_MOST, "the number of the call");
+    v9_set_thread_limit(2); OK(threads_for(0) == 2, "v9_set_thread_limit"); v9_set_thread_limit(0);
+#ifndef _WIN32
+    for (int r = 0; r < 20; r++) {                                   /* a child has no threads of its parent and starts its own */
+        const pid_t c = fork();
+        if (!c) { uint64_t x = 0, y = 0, z = 0; Deep e = {NULL, 1, &x, &y, &z}; w5_map(4, 50, deep_piece, &e); _exit(z == 350 ? 0 : 1); }
+        int st = 1; waitpid(c, &st, 0); OK(c > 0 && !st, "a job after fork");
+        uint64_t x = 0, y = 0, z = 0; Deep e = {NULL, 1, &x, &y, &z}; w5_map(4, 50, deep_piece, &e); OK(z == 350, "a job in the parent after fork");
+    }
+#endif
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 static void bench(const VKernels *k) {
     enum { N = 32768 };
@@ -174,6 +234,8 @@ static void bench(const VKernels *k) {
     }
     for (int i = 0; i < 8 * N; i++) in[i] = (uint8_t)(32 + rnd() % 90);
     T("utf8, ASCII", 8 * N, keep += (uint64_t)k->utf8(in, 8 * N));
+    for (int i = 0; i < N; i++) { const int64_t v = (int64_t)(rnd() % 2000000); memcpy(in + 8 * i, &v, 8); }
+    T("scale to f8", 8 * N, k->scale(o, in, N, 100, 8)); T("scale to f4", 4 * N, k->scale(o, in, N, 100, 4));
     { static uint64_t e[N + 1]; T("ends", 8 * N, keep += (uint64_t)k->ends(e, N, 0, 0)); }
     uint64_t n = 0; while (n < 8 * N) n += letter(in + n, rnd() % 4 ? 97 : 0x4E00 + (uint32_t)(rnd() % 2000));
     T("utf8, mixed", n, keep += (uint64_t)k->utf8(in, n));
@@ -186,12 +248,13 @@ int main(int argc, char **argv) {
     const uint64_t rounds = argc > 1 ? strtoull(argv[1], NULL, 10) : 4000;
     if (argc > 2) seed = strtoull(argv[2], NULL, 10) * 2 + 1;
     in_ = fence(); in2 = fence(); a_ = fence(); b_ = fence();
+    t_pool();
     OK(!vk_named("nothing"), "a version that does not exist");
     for (int q = 0; q < 4; q++) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

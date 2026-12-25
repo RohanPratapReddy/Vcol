@@ -465,26 +465,10 @@ typedef struct { const uint8_t *p; uint8_t *own; uint64_t n, cap; uint8_t rep, o
 
 /* loops over numbers of one width */
 #define NUM_LOOPS(T, S, W) \
-static void add##S(uint8_t *o, const uint8_t *x, uint64_t n, uint64_t c) { for (uint64_t i = 0; i < n; i++) { T v = (T)(at##S(x, i) + (T)c); memcpy(o + i * W, &v, W); } } \
-static void bits##S(uint8_t *o, const uint8_t *s, uint64_t n, unsigned bits) {      /* every number has 9 readable bytes behind its first */ \
-    uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1, at = 0; \
-    if (bits <= 14) for (uint64_t i = 0; i + 4 <= n; i += 4, at += 4 * bits) { /* n is a multiple of 8 */ \
-        uint64_t v; memcpy(&v, s + at / 8, 8); v >>= at & 7; \
-        for (unsigned k = 0; k < 4; k++, v >>= bits) { T t = (T)(v & mask); memcpy(o + (i + k) * W, &t, W); } } \
-    else if (bits <= 57) for (uint64_t i = 0; i < n; i++, at += bits) { uint64_t v; memcpy(&v, s + at / 8, 8); T t = (T)(v >> (at & 7) & mask); memcpy(o + i * W, &t, W); } \
-    else for (uint64_t i = 0; i < n; i++, at += bits) { uint64_t v; unsigned k = at & 7; memcpy(&v, s + at / 8, 8); v = v >> k | (uint64_t)s[at / 8 + 8] << 1 << (63 - k); T t = (T)(v & mask); memcpy(o + i * W, &t, W); } \
-}
+static void add##S(uint8_t *o, const uint8_t *x, uint64_t n, uint64_t c) { for (uint64_t i = 0; i < n; i++) { T v = (T)(at##S(x, i) + (T)c); memcpy(o + i * W, &v, W); } }
 /* out = something of number j of x and the signed number y at j of d, in types that the compiler can do many of at once; 1u keeps short products unsigned */
 #define WITH(D, T, value) for (uint64_t j = 0; j < m; j++) { D y; memcpy(&y, d + j * sizeof y, sizeof y); T v = (T)(value); memcpy(o + j * sizeof v, &v, sizeof v); }
 #define NUM_LOOPS2(T, S, W) \
-static void sums##S(uint8_t *o, const uint8_t *d, uint64_t n, uint64_t first, unsigned dw, int zig) {      /* o[0] = first, then sums */ \
-    T v = (T)first; memcpy(o, &v, W); \
-    if (dw == 1) { if (zig) for (uint64_t i = 0; i < n; i++) { T x = d[i]; v = (T)(v + (T)((x >> 1) ^ (T)(0 - (x & 1)))); memcpy(o + (i + 1) * W, &v, W); } \
-                   else for (uint64_t i = 0; i < n; i++) { v = (T)(v + d[i]); memcpy(o + (i + 1) * W, &v, W); } } \
-    else if (dw == 2) for (uint64_t i = 0; i < n; i++) { uint64_t x = v5f_r16(d + 2 * i); v = (T)(v + (T)(zig ? (x >> 1) ^ (0 - (x & 1)) : x)); memcpy(o + (i + 1) * W, &v, W); } \
-    else if (dw == 4) for (uint64_t i = 0; i < n; i++) { uint64_t x = v5f_r32(d + 4 * i); v = (T)(v + (T)(zig ? (x >> 1) ^ (0 - (x & 1)) : x)); memcpy(o + (i + 1) * W, &v, W); } \
-    else for (uint64_t i = 0; i < n; i++) { uint64_t x = r64(d + 8 * i); v = (T)(v + (T)(zig ? (x >> 1) ^ (0 - (x & 1)) : x)); memcpy(o + (i + 1) * W, &v, W); } \
-} \
 static void runs##S(uint8_t *o, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned l) { \
     for (uint64_t j = 0; j < m; j++) { T v = at##S(x, j); uint64_t q = l == 1 ? len[j] : l == 2 ? v5f_r16(len + 2 * j) : v5f_r32(len + 4 * j); for (uint64_t k = 0; k < q; k++) memcpy(o + k * W, &v, W); o += q * W; } \
 } \
@@ -598,11 +582,9 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             }
             if (all) m = 1;
             ROOM(m * x.b);
-            for (unsigned k = 0; k < x.b; k++) {
-                const uint8_t *s = a[k].p; uint8_t *d = o->own + k;
-                if (a[k].rep) for (uint64_t j = 0; j < m; j++) d[j * x.b] = s[0];
-                else for (uint64_t j = 0; j < m; j++) d[j * x.b] = s[j];
-            }
+            const uint8_t *from[256]; uint32_t same = 0;
+            for (unsigned k = 0; k < x.b; k++) { from[k] = a[k].p; if (a[k].rep) same |= 1u << k; }
+            vk()->planes(o->own, from, same, m, x.b);
             o->rep = (uint8_t)all;
             break;
         }
@@ -619,7 +601,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             PLAIN(a); PLAIN(b);
             if (m == UINT64_MAX || a->n != w) FAIL("bad differences");
             ROOM((m + 1) * w);
-            BY_WIDTH(w, sums, o->own, b->p, m, rn(a->p, w), dw, zig != 0);
+            vk()->sums(o->own, b->p, m, rn(a->p, w), w, dw, zig != 0);
             break;
         }
         case V5_DICT: {
@@ -655,7 +637,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             ROOM(m * w);
             const uint8_t *s = a->p + 1, *end = a->p + a->n;
             uint64_t fast = m > 80 ? (m - 80) / 8 * 8 : 0;       /* the last numbers are read without looking behind the end */
-            BY_WIDTH(w, bits, o->own, s, fast, bits);
+            vk()->bits(o->own, s, fast, bits, w);
             at = fast * bits;
             for (uint64_t j = fast; j < m; j++, at += bits) {
                 const uint8_t *q = s + at / 8; unsigned sh = at % 8, have = (unsigned)(end - q > 8 ? 8 : end - q);
@@ -839,11 +821,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             if (m == UINT64_MAX) FAIL("bad scaled numbers");
             ROOM(m * x.arg); o->rep = a->rep;
             const double by = p10[x.b];
-            for (uint64_t j = 0; j < m; j++) {
-                double v = (double)(int64_t)r64(a->p + 8 * j) / by;
-                if (x.arg == 8) memcpy(o->own + 8 * j, &v, 8);
-                else { float s = (float)v; memcpy(o->own + 4 * j, &s, 4); }
-            }
+            vk()->scale(o->own, a->p, m, by, x.arg);
             break;
         }
         case V5_GSRVQ: {
@@ -1066,38 +1044,78 @@ static inline int load_chunk(V5File *f, uint32_t col, uint64_t row, uint8_t *to,
 }
 
 static V5File *v5_borrow(const uint8_t *buf, uint64_t len, int profile, char *err, size_t errlen);
-#define PAR_PIECE (1ull << 20)                              /* bytes a thread should have to do */
-typedef struct { V5File *f; uint32_t col; uint64_t start, count; uint8_t *out; uint64_t len; int rc; char err[200]; } ParRead;
-static void par_read_job(uint64_t k, void *p) {
-    ParRead *j = (ParRead *)p + k;
-    int was = v5_alone;
-    v5_alone = 1;
-    j->rc = v5_read(j->f, j->col, &j->start, &j->count, 1, j->out, j->len, j->err, sizeof j->err);
-    v5_alone = was;
+/* ---- pieces of a read on several threads. A handle keeps state while it decodes, so each piece borrows one; more are opened on the same bytes when they are needed, and stay */
+#define PAR_PIECE (1ull << 19)                              /* bytes a piece should have at least */
+typedef int (*ParDo)(V5File *f, uint64_t k, void *ctx, char *err, size_t errlen);
+typedef struct { V5File *f; ParDo what; void *ctx; pthread_mutex_t lock; V5File **idle; uint32_t nidle, made; uint64_t bad; char err[200]; } ParRun;
+static void par_piece(uint64_t k, void *p) {
+    ParRun *q = (ParRun *)p;
+    char e[200] = "";
+    pthread_mutex_lock(&q->lock);
+    V5File *g = q->nidle ? q->idle[--q->nidle] : NULL;
+    const int stop = q->bad < k;
+    pthread_mutex_unlock(&q->lock);
+    if (stop) { pthread_mutex_lock(&q->lock); if (g) q->idle[q->nidle++] = g; pthread_mutex_unlock(&q->lock); return; }
+    int rc = 0;
+    if (!g) { g = v5_borrow(q->f->mem, q->f->len, q->f->profile | V5_KNOWS, e, sizeof e); rc = g ? 0 : -1; }
+    const int made = g != NULL;
+    if (!rc) rc = q->what(g, k, q->ctx, e, sizeof e);
+    pthread_mutex_lock(&q->lock);
+    if (made) q->idle[q->nidle++] = g;
+    if (rc && k < q->bad) { q->bad = k; memcpy(q->err, e, sizeof q->err); }      /* the first piece that fails speaks, whichever thread was faster */
+    pthread_mutex_unlock(&q->lock);
+}
+static inline int par_threads(const V5File *f) { return !f->mem || f->has_io ? 1 : threads_for(0); }      /* that pieces of this file can use */
+/* what(handle, k, ctx) for all n pieces on t threads. The first error in their order is reported */
+static inline int par_run(V5File *f, int t, uint64_t n, ParDo what, void *ctx, char *err, size_t errlen) {
+    if (t > 1 && f->nkin < (uint32_t)THREADS_MOST) {
+        V5File **q = (V5File **)realloc(f->kin, THREADS_MOST * sizeof *q);
+        if (q) f->kin = q; else t = 1;
+    }
+    if (t <= 1 || n <= 1) { for (uint64_t k = 0; k < n; k++) if (what(f, k, ctx, err, errlen)) return -1; return 0; }
+    V5File *idle[THREADS_MOST + 1];
+    ParRun q = {.f = f, .what = what, .ctx = ctx, .lock = PTHREAD_MUTEX_INITIALIZER, .idle = idle, .bad = UINT64_MAX};
+    for (uint32_t k = 0; k < f->nkin; k++) idle[q.nidle++] = f->kin[k];
+    idle[q.nidle++] = f;
+    w5_map(t, n, par_piece, &q);
+    pthread_mutex_destroy(&q.lock);
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < q.nidle; k++) if (idle[k] != f) { f->kin[m++] = idle[k]; f->reads += idle[k]->reads; f->read_bytes += idle[k]->read_bytes; idle[k]->reads = idle[k]->read_bytes = 0; }
+    f->nkin = m;
+    return q.bad == UINT64_MAX ? 0 : fail(err, errlen, "%s", q.err);
+}
+static int chunk_rows(V5File *f, uint32_t col, uint64_t r, uint64_t m, uint64_t w, uint8_t *out, char *err, size_t errlen) {      /* on this thread */
+    v5f_Col *c = &f->cols[col];
+    while (m) {
+        uint64_t direct = 0;
+        if (load_chunk(f, col, r, out, m, &direct, err, errlen)) return -1;
+        if (direct) { out += direct * w; r += direct; m -= direct; continue; }
+        uint64_t at = r - c->first, take = c->n - at < m ? c->n - at : m;
+        if (w == 1 && take == 1) *out = c->data[at]; else memcpy(out, c->data + at * w, take * w);
+        out += take * w; r += take; m -= take;
+    }
+    return 0;
+}
+typedef struct { uint32_t col; uint64_t start, count, step, w; uint8_t *out; } ParRead;
+static int par_read_piece(V5File *f, uint64_t k, void *p, char *err, size_t errlen) {
+    const ParRead *j = (const ParRead *)p;
+    uint64_t a = k ? (j->start / j->step + k) * j->step : j->start, b = (j->start / j->step + k + 1) * j->step;
+    if (b > j->start + j->count) b = j->start + j->count;
+    return a >= b ? 0 : chunk_rows(f, j->col, a, b - a, j->w, j->out + (a - j->start) * j->w, err, errlen);
 }
 /* one long range of a column, in pieces on all threads. 1: not worth it or not possible here */
-static int par_read(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t w, uint8_t *out, char *err, size_t errlen) {
-    const uint64_t least = w < PAR_PIECE ? PAR_PIECE / w : 1;   /* rows of a piece; a row may be longer than one */
-    if (v5_alone || !f->mem || f->has_io || count < 2 * least) return 1;
-    long cpus = v9_ncpus();
-    uint64_t t = cpus < 1 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, most = count / least;
-    if (t > most) t = most;
+static inline int par_read(V5File *f, uint32_t col, uint64_t start, uint64_t count, uint64_t w, uint8_t *out, char *err, size_t errlen) {
+    if (count < 2 || count < 2 * PAR_PIECE / w) return 1;
+    const int t = par_threads(f);
     if (t < 2) return 1;
-    if (f->nkin < t - 1) {
-        V5File **q = (V5File **)realloc(f->kin, (size_t)(t - 1) * sizeof *q);
-        if (!q) return 1;
-        f->kin = q;
-        while (f->nkin < t - 1) { char e[8]; V5File *g = v5_borrow(f->mem, f->len, f->profile | V5_KNOWS, e, sizeof e); if (!g) return 1; f->kin[f->nkin++] = g; }
-    }
-    ParRead j[8]; memset(j, 0, sizeof j);
-    for (uint64_t k = 0; k < t; k++) {
-        uint64_t a = count / t * k, b = k + 1 == t ? count : count / t * (k + 1);
-        j[k].f = k ? f->kin[k - 1] : f; j[k].col = col; j[k].start = start + a; j[k].count = b - a; j[k].out = out + a * w; j[k].len = (b - a) * w;
-    }
-    w5_map((int)t, t, par_read_job, j);
-    for (uint64_t k = 0; k < t; k++) { if (k) { f->reads += j[k].f->reads; f->read_bytes += j[k].f->read_bytes; j[k].f->reads = j[k].f->read_bytes = 0; } }
-    for (uint64_t k = 0; k < t; k++) if (j[k].rc) return fail(err, errlen, "%s", j[k].err);
-    return 0;
+    const v5f_Part *p = &f->parts[f->cols[col].plist[0]];           /* pieces end where chunks do, or a chunk is unpacked twice */
+    uint64_t step = p->flags & 2 || p->chunk > 40 ? 1 : 1ull << p->chunk;
+    uint64_t many = PAR_PIECE / w / step + 1;
+    if (count / (step * many) > 8ull * (uint64_t)t) many = count / (8ull * (uint64_t)t) / step + 1;
+    step *= many;
+    ParRead j = {col, start, count, step, w, out};
+    const uint64_t n = (start + count - 1) / step - start / step + 1;
+    return n < 2 ? 1 : par_run(f, t, n, par_read_piece, &j, err, errlen);
 }
 /* a column in runs (SPEC 19.19): the runs that these rows touch, then their places in parts, each place read once */
 typedef struct { uint64_t from, n; } RunPlace;
@@ -1190,14 +1208,8 @@ int v5_read(V5File *f, uint32_t col, const uint64_t *start, const uint64_t *coun
         int par = par_read(f, col, r, m, w, out, err, errlen);
         if (par < 0) return -1;
         if (!par) { out += m * w; continue; }
-        while (m) {
-            uint64_t direct = 0;
-            if (load_chunk(f, col, r, out, m, &direct, err, errlen)) return -1;
-            if (direct) { out += direct * w; r += direct; m -= direct; continue; }
-            uint64_t at = r - c->first, take = c->n - at < m ? c->n - at : m;
-            if (w == 1 && take == 1) *out = c->data[at]; else memcpy(out, c->data + at * w, take * w);
-            out += take * w; r += take; m -= take;
-        }
+        if (chunk_rows(f, col, r, m, w, out, err, errlen)) return -1;
+        out += m * w;
     }
     return out_len ? fail(err, errlen, "the output is too large") : 0;
 }

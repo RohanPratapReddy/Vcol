@@ -79,8 +79,8 @@ static inline uint8_t *text_put(uint8_t *o, const uint8_t *s, uint64_t n) {
     if (n > 32) memcpy(o + 32, s + 32, n - 32);
     return o + n;
 }
-static uint64_t texts_c(uint8_t *out, uint64_t *ends, const uint64_t *offsets, const uint8_t *data, const uint8_t *x, unsigned w, const uint8_t *valid, uint64_t n) {
-    uint8_t *o = out;
+static uint64_t texts_c(uint8_t *out, uint64_t at, uint64_t *ends, const uint64_t *offsets, const uint8_t *data, const uint8_t *x, unsigned w, const uint8_t *valid, uint64_t n) {
+    uint8_t *o = out + at;
 #define VK_TEXTS(T) { if (valid) for (uint64_t i = 0; i < n; i++) { T k; memcpy(&k, x + i * sizeof k, sizeof k); if (valid[i]) o = text_put(o, data + offsets[k], offsets[k + 1] - offsets[k]); ends[i] = (uint64_t)(o - out); } \
                       else for (uint64_t i = 0; i < n; i++) { T k; memcpy(&k, x + i * sizeof k, sizeof k); o = text_put(o, data + offsets[k], offsets[k + 1] - offsets[k]); ends[i] = (uint64_t)(o - out); } }
     if (w == 1) VK_TEXTS(uint8_t) else if (w == 2) VK_TEXTS(uint16_t) else VK_TEXTS(uint32_t)
@@ -92,7 +92,14 @@ static int ends_c(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus) {
     for (uint64_t i = 0; i < n; i++) { const uint64_t v = x[i]; bad |= (uint64_t)(v < before) | v >> 63; before = v; x[i] = v - minus; }
     return !bad;
 }
+static void scale_c(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w) {
+    for (uint64_t i = 0; i < n; i++) {
+        int64_t q; memcpy(&q, x + 8 * i, 8);
+        const double v = (double)q / by;
+        if (w == 8) memcpy(out + 8 * i, &v, 8); else { const float s = (float)v; memcpy(out + 4 * i, &s, 4); }
+    }
+}
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
-                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .utf8 = utf8_c};
+                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .utf8 = utf8_c};
 }

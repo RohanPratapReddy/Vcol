@@ -116,20 +116,7 @@ void v5w_text(const V5Words *w, const uint8_t *ids, uint64_t n, unsigned width, 
     for (; k < n; k++) { uint32_t q = ID(k), l = g16(w->len + 2 * q); memcpy(out, w->text + w->at[q], l); out += l; }
 }
 
-/* ------------------------------------------------------------------------------------------------ threads */
-
-typedef struct { void (*fn)(void *, uint32_t, int); void *arg; uint32_t next, parts; } Work;
-typedef struct { Work *w; int me; } Hand;
-static inline void *hand(void *p) { Hand *h = (Hand *)p; uint32_t k; while ((k = v9_atomic_fetch_add_u32(&h->w->next, 1)) < h->w->parts) h->w->fn(h->w->arg, k, h->me); return NULL; }
-#define MOST 64
-/* fn(arg, part, thread) for every part; threads that cannot start leave their work to the others */
-static inline void spread_work(int threads, uint32_t parts, void (*fn)(void *, uint32_t, int), void *arg) {
-    Work w = {fn, arg, 0, parts}; Hand h[MOST]; pthread_t t[MOST]; int n = threads > MOST ? MOST : threads, up[MOST];
-    if ((uint32_t)n > parts) n = (int)parts;
-    for (int k = 0; k < n; k++) { h[k] = (Hand){&w, k}; up[k] = k && !pthread_create(&t[k], NULL, hand, &h[k]); }
-    if (n) hand(&h[0]);
-    for (int k = 1; k < n; k++) if (up[k]) pthread_join(t[k], NULL);
-}
+#define MOST THREADS_MOST
 
 /* ------------------------------------------------------------------------------------------------ the cheapest split of a text */
 

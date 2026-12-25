@@ -40,14 +40,14 @@
 #include "logging/logging.h"                     /* so that every module can log, count and take times */
 /* ---- the operating system */
 #include "utils/sys/sys.c"
+/* ---- the busiest loops for each kind of processor, and the threads */
+#include "kernels/kernel.c"
 /* ---- the ground */
 #include "core/base.c"
 #include "logging/logging.c"                     /* what the library does, for the program that uses it; its output into a database file is below */
 #include "logging/hooks.h"                       /* how the modules below use it */
 #include "logging/checks.h"                      /* test builds: locks, leaks and owners of the modules below are watched */
 #include "core/model.c"
-/* ---- the busiest loops, for each kind of processor */
-#include "kernels/kernel.c"
 /* ---- codecs: how values are stored */
 #include "codec/tensor.c"
 #include "codec/patch.c"

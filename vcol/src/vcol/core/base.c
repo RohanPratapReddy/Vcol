@@ -380,8 +380,7 @@ void w5_options(W5Opt *o, int level, double read_speed, int optimize, uint64_t c
     o->ns_byte = o->optimize ? 1e6 : o->read_ns;
     o->cut = chunk_bytes != 0;
     o->chunk_bytes = chunk_bytes ? chunk_bytes : (o->optimize ? 1u << 20 : 1u << 18);
-    if (threads <= 0) { long n = v9_ncpus(); if (n < 1) n = 1; threads = n < 8 ? (int)n : 8; }
-    o->threads = threads;
+    o->threads = threads_for(threads);
     o->lw = 2;
     o->depth = o->optimize ? 3 : 1;
     o->sample = o->optimize ? 1u << 16 : 1u << 14;

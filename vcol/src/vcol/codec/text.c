@@ -153,9 +153,31 @@ bad:
     return -1;
 }
 
+/* rows of numbers of a table to texts, in blocks: first how long each is, then all of them side by side */
+enum { TEXT_BLOCK = 1 << 16 };                                               /* rows; a value is shorter than 2^40, so the bytes of a block fit into 64 bits */
+typedef struct { const uint64_t *offsets; const uint8_t *data, *x, *valid; unsigned w; uint64_t n, *at; uint8_t *out; uint64_t *ends; } TextJob;
+static void text_sizes(uint64_t k, void *p) {
+    const TextJob *j = (const TextJob *)p;
+    const uint64_t a = k * TEXT_BLOCK, b = j->n - a < TEXT_BLOCK ? j->n : a + TEXT_BLOCK;
+    uint64_t size = 0;
+#define SIZES(T) for (uint64_t r = a; r < b; r++) { T q; memcpy(&q, j->x + r * sizeof q, sizeof q); const uint64_t l = j->offsets[q + 1] - j->offsets[q]; size += j->valid && !j->valid[r] ? 0 : l; }
+    if (j->w == 1) SIZES(uint8_t) else if (j->w == 2) SIZES(uint16_t) else SIZES(uint32_t)
+#undef SIZES
+    j->at[k] = size;
+}
+static void text_blocks(uint64_t k, void *p) {
+    const TextJob *j = (const TextJob *)p;
+    const uint64_t a = k * TEXT_BLOCK, b = j->n - a < TEXT_BLOCK ? j->n : a + TEXT_BLOCK;
+    uint64_t c = b, last = 0, at;
+#define VALUE(r) const uint32_t q = widen(j->x, r, j->w); const uint64_t l = j->valid && !j->valid[r] ? 0 : j->offsets[q + 1] - j->offsets[q]
+    while (c > a && last < 32) { VALUE(c - 1); last += l; c--; }             /* the kernel writes up to 32 bytes behind its rows: not into the next block, which another thread writes */
+    at = vk()->texts(j->out, j->at[k], j->ends + a, j->offsets, j->data, j->x + a * j->w, j->w, j->valid ? j->valid + a : NULL, c - a);
+    for (; c < b; c++) { VALUE(c); if (l) memcpy(j->out + at, j->data + j->offsets[q], l); at += l; j->ends[c] = at; }
+#undef VALUE
+}
 /* the same with one value for every row, one after another: bytes, where each row ends, and valid. *ends and *bytes have room for 8 and 32 bytes more */
 static inline int text_rows(V5File *f, uint32_t col, uint64_t start, uint64_t count, int utf8, uint8_t **bytes, uint64_t **ends, uint8_t **valid, char *err, size_t errlen) {
-    V5Text t; V5Col c, x, u; uint8_t *raw = NULL, *out = NULL; uint64_t *e = NULL, size = 0;
+    V5Text t; V5Col c, x, u; uint8_t *raw = NULL, *out = NULL; uint64_t *e = NULL, *at = NULL, size = 0;
     const uint32_t index = child(f, col, R_INDEX), unique = child(f, col, R_UNIQUE), ok = child(f, col, R_VALID);
     memset(&t, 0, sizeof t);
     if (!v5_col(f, col, &c) && c.dtype != 0xE8 && c.dtype != 0xE9 && index != V5_NONE && unique != V5_NONE && !v5_col(f, index, &x) && !v5_col(f, unique, &u) && !x.rank &&
@@ -176,11 +198,13 @@ static inline int text_rows(V5File *f, uint32_t col, uint64_t start, uint64_t co
         else for (uint64_t r = 0; r < count; r++) { uint32_t v; memcpy(&v, raw + 4 * r, 4); top = v > top ? v : top; }
         if (top >= u.rows) TFAIL("an index is out of range");
         TRY(values(f, unique, &zero, &all, 1, &t, err, errlen));
-        for (uint64_t r = 0; r < count;) {                                   /* a value is shorter than 2^40: 65,536 of them do not wrap around */
-            const uint64_t to = count - r < 65536 ? count : r + 65536;
-            for (; r < to; r++) { const uint32_t k = widen(raw, r, (unsigned)x.width); const uint64_t n = t.offsets[k + 1] - t.offsets[k]; size += t.valid && !t.valid[r] ? 0 : n; }
-            if (size >> 46) TFAIL("too much text");
-        }
+        const uint64_t blocks = (count + TEXT_BLOCK - 1) / TEXT_BLOCK;
+        const int hands = count < 2 * TEXT_BLOCK ? 1 : threads_for(0);
+        if (!(at = (uint64_t *)malloc((blocks + 1) * 8))) TFAIL("out of memory");
+        TextJob j = {.offsets = t.offsets, .data = t.data, .x = raw, .valid = t.valid, .w = (unsigned)x.width, .n = count, .at = at};
+        w5_map(hands, blocks, text_sizes, &j);
+        for (uint64_t k = 0; k < blocks; k++) { const uint64_t n = at[k]; at[k] = size; if (n >> 56 || (size += n) >> 46) TFAIL("too much text"); }
+        at[blocks] = size;
         out = (uint8_t *)big_alloc(size + 32); e = (uint64_t *)big_alloc(count * 8 + 8);
         if (!out || !e) TFAIL("out of memory");
         if (utf8) {
@@ -188,7 +212,8 @@ static inline int text_rows(V5File *f, uint32_t col, uint64_t start, uint64_t co
             for (uint64_t k = 0; k < t.values; k++) if (t.offsets[k] < t.bytes) bad_start |= (t.data[t.offsets[k]] & 0xC0) == 0x80;
             if (bad_start || !v5_utf8(t.data, t.bytes)) TFAIL("text is not UTF-8");
         }
-        vk()->texts(out, e, t.offsets, t.data, raw, (unsigned)x.width, t.valid, count);
+        j.out = out; j.ends = e;
+        w5_map(hands, blocks, text_blocks, &j);
         *valid = t.valid; t.valid = NULL;
     } else {
         int same = 1;
@@ -207,10 +232,10 @@ static inline int text_rows(V5File *f, uint32_t col, uint64_t start, uint64_t co
         *valid = t.valid; t.valid = NULL;
     }
     *bytes = out; *ends = e;
-    free(raw); v5_text_free(&t);
+    free(raw); free(at); v5_text_free(&t);
     return 0;
 bad:
-    free(raw); free(out); free(e); v5_text_free(&t);
+    free(raw); free(at); free(out); free(e); v5_text_free(&t);
     return -1;
 }
 

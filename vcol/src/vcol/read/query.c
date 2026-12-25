@@ -448,8 +448,8 @@ int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8
     }
     for (uint32_t k = 0; k < np; k++) if (used[k] && rd2_path_values(r, paths[k].col, start, count, &feed[k], err, errlen)) goto done;
     {
-        long cpus = v9_ncpus();
-        uint64_t t = v5_alone || cpus < 2 ? 1 : cpus > 8 ? 8 : (uint64_t)cpus, at = 0;
+        uint64_t t = (uint64_t)threads_for(0), at = 0;
+        if (t > 8) t = 8;
         if (t > count / 512) t = count / 512 ? count / 512 : 1;
         DocJob j[8]; memset(j, 0, sizeof j);
         for (uint64_t z = 0; z < t; z++) j[z] = (DocJob){.from = count / t * z, .to = z + 1 == t ? count : count / t * (z + 1), .valid = valid, .np = np, .paths = paths, .used = used, .all = feed, .pc = pc, .dpool_s = dpool_s, .dpool_l = dpool_l, .ends = ends};
@@ -607,6 +607,89 @@ static inline int hdi5_lookup_bytes(W5R *r, uint32_t named_col, uint32_t target_
     return rc;
 }
 
+/* which of n values lie between the limits, or are among the wanted numbers: first + their places go to out, which has room for n + 8 */
+static uint64_t compare(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, char kind, int w, Bound lo, Bound hi, const uint8_t *ids, uint64_t nids) {
+    const VKernels *k = vk();
+    uint64_t m = 0;
+    if (ids && kind == 'u' && w <= 4) return k->mark(out, x, n, first, (unsigned)w, ids, nids);     /* nothing outside the limits is wanted */
+    if (kind == 'f' && w == 8) return k->rangef8(out, x, n, first, lo.f, hi.f);
+    if (kind == 'f' && w == 4) {                                     /* the limits as f4, rounded inwards */
+        float a = (float)lo.f, b = (float)hi.f;
+        if (a < lo.f) a = nextafterf(a, INFINITY);
+        if (b > hi.f) b = nextafterf(b, -INFINITY);
+        return k->rangef4(out, x, n, first, a, b);
+    }
+    if (kind != 'f' && !ids) {                                       /* the limits cut to the type; the difference of both fits into it */
+        uint64_t a, span;
+        if (kind == 'i') {
+            const int64_t top = w == 8 ? INT64_MAX : ((int64_t)1 << (8 * w - 1)) - 1, low = -top - 1;
+            if (lo.i > hi.i || lo.i > top || hi.i < low) return 0;
+            const int64_t p = lo.i < low ? low : lo.i, q = hi.i > top ? top : hi.i;
+            a = (uint64_t)p; span = (uint64_t)q - (uint64_t)p;
+        } else {
+            const uint64_t top = w == 8 ? UINT64_MAX : (1ull << 8 * w) - 1;
+            if (lo.u > hi.u || lo.u > top) return 0;
+            a = lo.u; span = (hi.u > top ? top : hi.u) - a;
+        }
+        if (w == 1) return k->range8(out, x, n, first, (uint8_t)a, (uint8_t)span);
+        if (w == 2) return k->range16(out, x, n, first, (uint16_t)a, (uint16_t)span);
+        if (w == 4) return k->range32(out, x, n, first, (uint32_t)a, (uint32_t)span);
+        if (w == 8) return k->range64(out, x, n, first, a, span);
+    }
+    for (uint64_t e = 0; e < n; e++) {
+        const uint8_t *v = x + e * (uint64_t)w;
+        int hit;
+        if (kind == 'f') { double a = get_f(v, w); hit = a >= lo.f && a <= hi.f; }
+        else if (kind == 'i') { int64_t a = get_i(v, w); hit = a >= lo.i && a <= hi.i; }
+        else { uint64_t a = rd2_get_u(v, w); hit = a >= lo.u && a <= hi.u; if (hit && ids) hit = a < nids && ids[a]; }
+        out[m] = first + e; m += (uint64_t)hit;
+    }
+    return m;
+}
+typedef struct { uint64_t *p, n, cap; } Hits;
+typedef struct { uint32_t i; char kind; int w; Bound lo, hi; const uint8_t *ids; uint64_t nids; const uint64_t *st, *ct, *from; Hits *hits; } RangeJob;
+/* ranges from[k] .. from[k + 1]: a chunk is compared as soon as it is unpacked, while it is in the cache */
+static int scan_piece(V5File *f, uint64_t k, void *p, char *err, size_t errlen) {
+    const RangeJob *j = (const RangeJob *)p;
+    Hits *h = &j->hits[k];
+    uint8_t *x = NULL; uint64_t room = 0;
+    for (uint64_t q = j->from[k]; q < j->from[k + 1]; q++) for (uint64_t at = 0, take; at < j->ct[q]; at += take) {
+        take = j->ct[q] - at < 1u << 20 ? j->ct[q] - at : 1u << 20;
+        const uint64_t bytes = take * (uint64_t)j->w, row = j->st[q] + at;
+        if (bytes > room) { free(x); x = (uint8_t *)rd2_xmalloc(bytes); room = bytes; }
+        if (chunk_rows(f, j->i, row, take, (uint64_t)j->w, x, err, errlen)) { free(x); return -1; }
+        if (h->cap - h->n < take + 8) { h->cap = h->cap + h->cap / 2 + take + 8; h->p = (uint64_t *)rd2_xrealloc(h->p, h->cap * 8); }
+        h->n += compare(h->p + h->n, x, take, row, j->kind, j->w, j->lo, j->hi, j->ids, j->nids);
+    }
+    free(x);
+    return 0;
+}
+static int scan_part(V5File *f, uint32_t i, char kind, int w, Bound lo, Bound hi, const uint8_t *ids, uint64_t nids, const uint64_t *st, const uint64_t *ct, uint64_t m, uint64_t **out, uint64_t *n, uint64_t *cap, char *err, size_t errlen) {
+    uint64_t all = 0, np = 0, had = 0;
+    if (!m) return 0;
+    const V5Col *c = &f->cols[i].c;
+    if (c->width != (uint32_t)w) return rd2_fail(err, errlen, "a column has no data");
+    for (uint64_t q = 0; q < m; q++) { if (st[q] > c->rows || ct[q] > c->rows - st[q]) return rd2_fail(err, errlen, "rows out of range"); all += ct[q]; }
+    int t = all * (uint64_t)w < 8 * PAR_PIECE || m < 2 ? 1 : par_threads(f);
+    const uint64_t least = t < 2 ? UINT64_MAX : PAR_PIECE / (uint64_t)w > all / (8 * (uint64_t)t) ? PAR_PIECE / (uint64_t)w : all / (8 * (uint64_t)t);      /* rows of a piece */
+    uint64_t *from = (uint64_t *)rd2_xmalloc((m + 1) * 8);
+    from[0] = 0;
+    for (uint64_t q = 0; q < m; q++) { had += ct[q]; if (had >= least && q + 1 < m) { from[++np] = q + 1; had = 0; } }
+    from[++np] = m;
+    RangeJob j = {i, kind, w, lo, hi, ids, nids, st, ct, from, (Hits *)rd2_xcalloc(np * sizeof(Hits))};
+    const int rc = par_run(f, t, np, scan_piece, &j, err, errlen);
+    if (!rc && !*n && np == 1) { free(*out); *out = j.hits[0].p; *n = j.hits[0].n; *cap = j.hits[0].cap; j.hits[0].p = NULL; }
+    else if (!rc) {
+        uint64_t sum = *n;
+        for (uint64_t k = 0; k < np; k++) sum += j.hits[k].n;
+        if (sum > *cap) { *out = (uint64_t *)rd2_xrealloc(*out, sum * 8); *cap = sum; }
+        for (uint64_t k = 0; k < np; k++) { if (j.hits[k].n) memcpy(*out + *n, j.hits[k].p, j.hits[k].n * 8); *n += j.hits[k].n; }
+    }
+    for (uint64_t k = 0; k < np; k++) free(j.hits[k].p);
+    free(j.hits); free(from);
+    return rc;
+}
+
 /* rows of column i whose stored value lies in [low, high], chunks ruled out by the level tables or chunk_mask are not read; ids: only these values */
 static inline int scan(W5R *r, uint32_t i, char kind, int w, Bound lo, Bound hi, const uint8_t *ids, uint64_t nids, const uint8_t *chunk_mask, uint64_t **rows, uint64_t *nrows, char *err, size_t errlen) {
     uint32_t nc;
@@ -679,19 +762,9 @@ static inline int scan(W5R *r, uint32_t i, char kind, int w, Bound lo, Bound hi,
             uint64_t a = first[take[q]] + p.first, cnt = first[take[q] + 1] - first[take[q]];
             if (cnt) { st[m] = a; ct[m] = cnt; m++; }
         }
-        uint8_t *x = m ? w5r_raw(r, i, st, ct, m, err, errlen) : (uint8_t *)rd2_xmalloc(1);
-        if (!x) { free(st); free(ct); free(first); free(take); free(out); return -1; }
-        uint64_t pos = 0;
-        for (uint64_t q = 0; q < m; q++)
-            for (uint64_t e = 0; e < ct[q]; e++, pos++) {
-                const uint8_t *v = x + pos * w;
-                int hit;
-                if (kind == 'f') { double a = get_f(v, w); hit = a >= lo.f && a <= hi.f; }
-                else if (kind == 'i') { int64_t a = get_i(v, w); hit = a >= lo.i && a <= hi.i; }
-                else { uint64_t a = rd2_get_u(v, w); hit = a >= lo.u && a <= hi.u; if (hit && ids) hit = a < nids && ids[a]; }
-                if (hit) { if (n == cap) { cap = cap * 2 + 64; out = (uint64_t *)rd2_xrealloc(out, cap * 8); } out[n++] = st[q] + e; }
-            }
-        free(x); free(st); free(ct); free(first); free(take);
+        const int rc = scan_part(f, i, kind, w, lo, hi, ids, nids, st, ct, m, &out, &n, &cap, err, errlen);
+        free(st); free(ct); free(first); free(take);
+        if (rc) { free(out); return -1; }
         gbase += nch;
     }
     *rows = out; *nrows = n;

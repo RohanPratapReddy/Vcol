@@ -1473,7 +1473,7 @@ int v9_fetch(V9File *f, const V9Pred *preds, uint32_t n, uint64_t **rows, uint64
             if (!blks) { errf(err, errlen, "out of memory"); goto done_fail; }
             uint64_t nc = 0;
             for (uint32_t b = 0; b < S->nb; b++) if (p->cand[b]) blks[nc++] = b;
-            uint32_t nt = nc >= PAR_SCAN_BLOCKS ? cpu_threads() : 1;
+            uint32_t nt = nc >= PAR_SCAN_BLOCKS ? (uint32_t)threads_for(0) : 1;
             if ((uint64_t)nt > nc / 2) nt = (uint32_t)(nc / 2 > 0 ? nc / 2 : 1);
             ScanJob jobs[8]; pthread_t th[8]; int started[8] = {0};
             for (uint32_t t = 0; t < nt; t++) {
@@ -1722,7 +1722,7 @@ int v9_read_columns(V9File *f, const uint32_t *cols, uint32_t n, void *const *ou
     for (uint32_t i = 0; i < n; i++) if (P.cols[i]->isdict && !P.cols[i]->isconst) for (uint32_t b = 0; b < P.cols[i]->d.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 1};
     for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst && !P.cols[i]->isdict) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 0};
     for (uint32_t i = 0; i < n; i++) if (!P.cols[i]->isconst && P.cols[i]->isdict) for (uint32_t b = 0; b < P.cols[i]->l0.nb; b++) P.tasks[P.ntasks++] = (Task){i, b, 2};
-    if (nthreads == 0) nthreads = cpu_threads();
+    if (nthreads == 0) nthreads = (uint32_t)threads_for(0);
     if (nthreads > P.ntasks) nthreads = (uint32_t)P.ntasks;
     if (nthreads == 0) { rc = 0; goto done; }
     (void)zstd_load(NULL, 0);                                   /* load libzstd once, before any thread needs it */
@@ -1766,7 +1766,7 @@ static inline int text_check(const uint8_t *raw, uint64_t raw_len, uint32_t coun
     if (raw_len < 4ull * (count + 1ull)) { errf(err, errlen, "string table too short"); return -1; }
     uint64_t hdr = 4ull * (count + 1ull), body = raw_len - hdr;
     if (rd32(raw) != 0 || rd32(raw + 4ull * count) != body) { errf(err, errlen, "bad string offsets"); return -1; }
-    uint32_t nt = (raw_len >= (4u << 20) && count >= 4096) ? cpu_threads() : 1;
+    uint32_t nt = (raw_len >= (4u << 20) && count >= 4096) ? (uint32_t)threads_for(0) : 1;
     if (nt > 1) {
         ChkJob jobs[8]; pthread_t th[8]; int started[8] = {0};
         for (uint32_t t = 0; t < nt; t++) {
@@ -1828,7 +1828,7 @@ static inline void *tab_worker(void *arg) {
 int v9_text_tables(V9File *f, const uint32_t *cols, uint32_t n, uint32_t nthreads, char *err, size_t errlen) {
     for (uint32_t i = 0; i < n; i++)
         if (cols[i] >= f->nc || !f->cols[cols[i]].has_ext || f->cols[cols[i]].kind != V9_TEXT) { errf(err, errlen, "column has no string table"); return -1; }
-    if (nthreads == 0) nthreads = cpu_threads();
+    if (nthreads == 0) nthreads = (uint32_t)threads_for(0);
     if (nthreads > n) nthreads = n;
     TabJob J = {f, cols, n, 0, 0, {0}, PTHREAD_MUTEX_INITIALIZER};
     pthread_t th[8]; uint32_t started = 0;

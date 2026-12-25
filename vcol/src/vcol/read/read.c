@@ -686,8 +686,7 @@ static int jpeg_back(W5R *r, W5Val *o, char *err, size_t errlen) {
     uint8_t *out = (uint8_t *)malloc(at + 1);
     if (!out) { free(e); return rd_fail(err, errlen, "out of memory"); }
     JpegBack j = {o, e, out, 0};
-    long cpus = v9_ncpus();
-    w5_map(v5_alone || some < 2 ? 1 : cpus > 8 ? 8 : (int)cpus, n, jpeg_back_job, &j);
+    w5_map(some < 2 ? 1 : threads_for(0), n, jpeg_back_job, &j);
     if (j.bad) { free(e); free(out); return rd_fail(err, errlen, "a damaged JPEG file"); }
     free(o->bytes); free(o->ends);
     o->bytes = out; o->ends = e;
