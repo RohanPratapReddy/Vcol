@@ -265,9 +265,62 @@ AVX2 static int utf8_avx2(const uint8_t *s, uint64_t n) {
     }
 }
 
-static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; }
+/* ---- one byte of every number */
+static void pick_sse2(uint8_t *out, const uint8_t *x, uint64_t n, uint32_t step) {
+    uint64_t i = 0;
+    if (step == 2 || step == 4 || step == 8) for (; i + 16 < n; i += 16, x += 16 * step) {      /* not the last number: what lies behind its byte may not be there */
+        const __m128i low = step == 2 ? _mm_set1_epi16(255) : _mm_set1_epi32(255);
+        __m128i v[8];
+        for (uint32_t k = 0; k < step; k++) v[k] = _mm_and_si128(LOAD2(x + 16 * k), low);
+        if (step == 8) for (int k = 0; k < 4; k++) v[k] = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(v[2 * k]), _mm_castsi128_ps(v[2 * k + 1]), 0x88));      /* the lower halves */
+        if (step >= 4) { v[0] = _mm_packs_epi32(v[0], v[1]); v[1] = _mm_packs_epi32(v[2], v[3]); }
+        SAVE2(out + i, _mm_packus_epi16(v[0], v[1]));
+    }
+    for (; i < n; i++, x += step) out[i] = *x;
+}
+
+/* ---- smallest and largest. min and max of the processor give their second value when one is NaN; they do not tell 0 from -0, so then plain C decides */
+AVX2 static void minmaxf_avx2(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi) {
+    double t[4], a = INFINITY, b = -INFINITY; uint64_t i = 0;
+    if (w == 8) {
+        __m256d l = _mm256_set1_pd(INFINITY), h = _mm256_set1_pd(-INFINITY);
+        for (; i + 4 <= n; i += 4) { const __m256d v = _mm256_castsi256_pd(LOAD4(x + 8 * i)); l = _mm256_min_pd(v, l); h = _mm256_max_pd(v, h); }
+        SAVE4(t, _mm256_castpd_si256(l)); for (int k = 0; k < 4; k++) a = t[k] < a ? t[k] : a;
+        SAVE4(t, _mm256_castpd_si256(h)); for (int k = 0; k < 4; k++) b = t[k] > b ? t[k] : b;
+    } else {
+        float f[8];
+        __m256 l = _mm256_set1_ps(INFINITY), h = _mm256_set1_ps(-INFINITY);
+        for (; i + 8 <= n; i += 8) { const __m256 v = _mm256_castsi256_ps(LOAD4(x + 4 * i)); l = _mm256_min_ps(v, l); h = _mm256_max_ps(v, h); }
+        SAVE4(f, _mm256_castps_si256(l)); for (int k = 0; k < 8; k++) a = f[k] < a ? f[k] : a;
+        SAVE4(f, _mm256_castps_si256(h)); for (int k = 0; k < 8; k++) b = f[k] > b ? f[k] : b;
+    }
+    double c, d;
+    minmaxf_c(x + i * w, n - i, w, &c, &d);
+    a = c < a ? c : a; b = d > b ? d : b;
+    if (a == 0 || b == 0) minmaxf_c(x, n, w, &a, &b);
+    *lo = a; *hi = b;
+}
+
+/* ---- the loops of loops.h again */
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
+#else
+#pragma GCC push_options
+#pragma GCC target("avx2")
+#pragma GCC optimize("O3")
+#endif
+#define V(name) name##_avx2
+#include "../loops.h"
+#undef V
+#ifdef __clang__
+#pragma clang attribute pop
+#else
+#pragma GCC pop_options
+#endif
+
+static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; k->pick = pick_sse2; }
 static void vk_avx2(VKernels *k) {
-    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2;
+    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2; k->minmaxf = minmaxf_avx2; loops_avx2(k);
     k->range8 = range8_avx2; k->range16 = range16_avx2; k->range32 = range32_avx2; k->range64 = range64_avx2; k->rangef4 = rangef4_avx2; k->rangef8 = rangef8_avx2;
 }
 #undef AVX2

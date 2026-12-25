@@ -35,6 +35,23 @@ typedef struct {
     int (*ends)(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus);
     /* n signed numbers of 8 bytes / by as floating point numbers of w bytes (8 or 4: the quotient rounded once more) */
     void (*scale)(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsigned w);
+    /* loops.h; w: bytes of a number, 1, 2, 4, 8. No output lies on an input */
+    void (*add)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned w, uint64_t c);                         /* x[i] + c, wrapping */
+    void (*patch)(uint8_t *out, const uint8_t *x, const uint8_t *d, uint64_t n, unsigned w, unsigned dw, uint64_t step);      /* x[i] + step * d[i]; d is signed, of dw bytes */
+    void (*times)(uint8_t *out, const uint8_t *x, const uint8_t *d, uint64_t n, unsigned w, unsigned dw);                     /* x[i] * d[i] */
+    void (*resize)(uint8_t *out, unsigned to, const uint8_t *x, uint64_t n, unsigned w);                     /* the lowest `to` bytes of unsigned numbers, or zeros in front of them */
+    void (*minmax)(const uint8_t *x, uint64_t n, unsigned w, int sign, uint64_t *lo, uint64_t *hi);          /* n > 0. With sign the numbers are signed, and so are lo and hi */
+    uint64_t (*deltas)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned w, int zig);                     /* out[i] = x[i + 1] - x[i], n - 1 of them, zig: 0, -1, 1 ... as 0, 1, 2 -> the largest */
+    uint64_t (*turns)(const uint8_t *x, uint64_t n, unsigned w);                                             /* how many numbers differ from the one before */
+    uint64_t (*nonzero)(const uint8_t *x, uint64_t n, unsigned w);
+    /* smallest and largest of n floating point numbers of w bytes (4, 8), without NaN: none are INFINITY and -INFINITY. Of 0 and -0 the first counts */
+    void (*minmaxf)(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi);
+    /* out[i] = x[i * step]. Reads nothing behind x[(n - 1) * step] */
+    void (*pick)(uint8_t *out, const uint8_t *x, uint64_t n, uint32_t step);
+    /* count[b] += how often byte b is there */
+    void (*count)(uint32_t count[256], const uint8_t *x, uint64_t n);
+    /* the reverse of bits: the lowest `bits` bits (1 to 63) of n numbers of w bytes, one behind the other. out: (n * bits + 7) / 8 bytes */
+    void (*pack)(uint8_t *out, const uint8_t *x, uint64_t n, unsigned bits, unsigned w);
     /* 1: these bytes are UTF-8 */
     int (*utf8)(const uint8_t *s, uint64_t n);
 } VKernels;

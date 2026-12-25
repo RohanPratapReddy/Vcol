@@ -76,7 +76,7 @@ static inline int seq(const uint8_t *p, const uint8_t *e) {
     if (c == 0xF4 && p[1] >= 0x90) return 0;
     return n;
 }
-int wj_utf8(const uint8_t *s, uint64_t n) { const uint8_t *p = s, *e = s + n; while (p < e) { int k = seq(p, e); if (!k) return 0; p += k; } return 1; }
+int wj_utf8(const uint8_t *s, uint64_t n) { return vk()->utf8(s, n); }
 int wj_lone(const uint8_t *s, uint64_t n) { for (uint64_t i = 0; i + 1 < n; i++) if (s[i] == 0xED && s[i + 1] >= 0xA0) return 1; return 0; }
 
 static inline int string(P *s, uint64_t *a, uint64_t *b) {

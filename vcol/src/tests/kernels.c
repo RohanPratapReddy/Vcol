@@ -117,6 +117,55 @@ static void t_scale(const VKernels *c, const VKernels *k) {
     c->scale(a, x, n, d, w); k->scale(b, x, n, d, w);
     OK(!memcmp(a, b, n * w) && before_ok(a) && before_ok(b), "scale w %u n %llu", w, (unsigned long long)n);
 }
+static void numbers(uint8_t *p, uint64_t n, unsigned w) {              /* few different, zeros, edges or anything */
+    const int kind = (int)(rnd() % 4); const uint64_t base = rnd();
+    for (uint64_t i = 0; i < n; i++) { uint64_t v = kind == 0 ? base + rnd() % 3 : kind == 1 ? (rnd() % 5 ? 0 : rnd()) : kind == 2 && rnd() % 3 ? (rnd() & 1 ? ~0ull : 1ull << (8 * w - 1)) - rnd() % 2 : rnd(); memcpy(p + i * w, &v, w); }
+}
+static void t_loops(const VKernels *c, const VKernels *k) {
+    const unsigned w = 1u << (rnd() % 4), dw = 1u << (rnd() % 4); const uint64_t n = some(), z = rnd(), step = rnd() & 1 ? 1 : rnd() % 65536; const size_t sh = rnd() % 64;
+    uint8_t *x = in_ - n * w - (rnd() & 1 ? sh : 0), *d = in2 - n * dw; const char *what[10] = {"add", "patch", "times", "resize", "deltas", "minmax", "turns", "nonzero", "pick", "count"};
+    numbers(x, n, w); numbers(d, n, dw);
+    for (int q = 0; q < 10; q++) {
+        const unsigned to = q == 3 ? dw : q == 8 ? 1 : w; const uint64_t m = q == 4 && n ? n - 1 : q > 4 && q != 8 ? 0 : n;
+        uint8_t *a = place(a_, m * to, sh), *b = place(b_, m * to, sh); uint64_t r[2][2] = {{0, 0}, {0, 0}}; uint32_t cnt[2][256]; memset(cnt, 0, sizeof cnt);
+        if ((q == 4 || q == 5) && !n) continue;
+        for (int s = 0; s < 2; s++) {
+            const VKernels *v = s ? k : c; uint8_t *o = s ? b : a;
+            if (q == 0) v->add(o, x, n, w, z); else if (q == 1) v->patch(o, x, d, n, w, dw, step); else if (q == 2) v->times(o, x, d, n, w, dw); else if (q == 3) v->resize(o, to, x, n, w);
+            else if (q == 4) r[s][0] = v->deltas(o, x, n, w, (int)(z & 1)); else if (q == 5) v->minmax(x, n, w, (int)(z & 1), &r[s][0], &r[s][1]); else if (q == 6) r[s][0] = v->turns(x, n, w);
+            else if (q == 7) r[s][0] = v->nonzero(x, n, w); else if (q == 8) { if (n) v->pick(o, in_ - ((n - 1) * w + 1), n, w); } else v->count(cnt[s], x, n * w);
+        }
+        OK(!memcmp(a, b, m * to) && before_ok(a) && before_ok(b) && !memcmp(r[0], r[1], sizeof r[0]) && !memcmp(cnt[0], cnt[1], sizeof cnt[0]), "%s w %u dw %u n %llu", what[q], w, dw, (unsigned long long)n);
+        if (n > 1) {                                                 /* the meaning, for one number */
+            const uint64_t i = rnd() % (n - 1), top = w == 8 ? ~0ull : (1ull << 8 * w) - 1; uint64_t u = 0, u2 = 0, o = 0; int64_t e = 0; memcpy(&u, x + i * w, w); memcpy(&u2, x + (i + 1) * w, w); memcpy(&e, d + i * dw, dw);
+            if (dw < 8) e = (int64_t)((uint64_t)e << (64 - 8 * dw)) >> (64 - 8 * dw);
+            if (q < 5) memcpy(&o, a + i * to, to);
+            const uint64_t del = (u2 - u) & top, half = 1ull << (8 * w - 1), toz = z & 1 ? (del & half ? (~del << 1 | 1) & top : del << 1) : del;
+            if (q == 0) OK(o == ((u + z) & top), "add");
+            if (q == 1) OK(o == ((u + step * (uint64_t)e) & top), "patch");
+            if (q == 2) OK(o == ((u * (uint64_t)e) & top), "times");
+            if (q == 3) OK(o == (to == 8 ? u : u & ((1ull << 8 * to) - 1)), "resize");
+            if (q == 4) OK(o == toz && r[0][0] >= o, "deltas");
+            if (q == 6) OK(r[0][0] >= (u != u2) && r[0][0] < n, "turns");
+            if (q == 5) { const int64_t v = w == 8 ? (int64_t)u : (int64_t)(u << (64 - 8 * w)) >> (64 - 8 * w); OK(z & 1 ? (int64_t)r[0][0] <= v && v <= (int64_t)r[0][1] : r[0][0] <= u && u <= r[0][1], "minmax"); }
+            if (q == 7) { uint64_t m2 = 0; for (uint64_t j = 0; j < n; j++) { uint64_t t = 0; memcpy(&t, x + j * w, w); m2 += t != 0; } OK(m2 == r[0][0], "nonzero"); }
+            if (q == 9) { uint64_t m2 = 0; for (uint64_t j = 0; j < n * w; j++) m2 += x[j] == (uint8_t)z; OK(m2 == cnt[0][(uint8_t)z], "count"); }
+        }
+    }
+    if (w >= 4) {
+        const double odd[6] = {NAN, INFINITY, -INFINITY, 0.0, -0.0, 1e-42}; const int few = (int)(rnd() % 3), near = (int)(rnd() & 1); double r[2][2];
+        for (uint64_t i = 0; i < n; i++) { const double v = few == 0 || (few == 1 && !(rnd() % 9)) ? odd[near ? 3 + rnd() % 2 : rnd() % 6] : near ? (double)(rnd() % 1000) : (double)(rnd() % 100000) / 7 - 5000; const float f = (float)v; if (w == 8) memcpy(x + 8 * i, &v, 8); else memcpy(x + 4 * i, &f, 4); }
+        c->minmaxf(x, n, w, &r[0][0], &r[0][1]); k->minmaxf(x, n, w, &r[1][0], &r[1][1]);
+        OK(!memcmp(r[0], r[1], sizeof r[0]), "minmaxf w %u n %llu: %g %g, %g %g", w, (unsigned long long)n, r[0][0], r[0][1], r[1][0], r[1][1]);
+    }
+    const unsigned bits = 1 + (unsigned)(rnd() % (8 * w == 64 ? 63 : 8 * w)); const uint64_t m = n / 8 * 8, len = m / 8 * bits;      /* packed and unpacked again */
+    numbers(x, n, w);
+    uint8_t *a = in2 - len - 9, *b = place(b_, m * w, 0);
+    k->pack(a, x, m, bits, w); k->bits(b, a, m, bits, w); int same = 1;
+    for (uint64_t i = 0; i < m; i++) { uint64_t u = 0, v = 0; memcpy(&u, x + i * w, w); memcpy(&v, b + i * w, w); same &= (u & ((1ull << bits) - 1)) == v; }
+    OK(same, "pack %u bits w %u n %llu", bits, w, (unsigned long long)m);
+    k->pack(in2 - (n * bits + 7) / 8, x, n, bits, w);
+}
 static void t_ends(const VKernels *c, const VKernels *k) {
     const uint64_t n = some(), before = rnd() % 1000, minus = rnd() & 1 ? before : 0; uint64_t *a = (uint64_t *)(void *)a_ - n, *b = (uint64_t *)(void *)b_ - n, v = before; int good = 1;
     for (uint64_t i = 0; i < n; i++) a[i] = v += rnd() % 3 ? rnd() % 100 : 0;
@@ -221,6 +270,12 @@ static void bench(const VKernels *k) {
     T("planes 8, 4 same", N * 8, k->planes(o, pl, 0xF0, N, 8));
     for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = w == 1 ? 3 : 7; b <= 8 * w && b < 64; b = b * 2 + 5) { snprintf(nm, sizeof nm, "bits %u to u%u", b, 8 * w); T(nm, N * w, k->bits(o, in, N, b, w)); }
     for (unsigned w = 1; w <= 8; w *= 2) for (unsigned d = 1; d <= w; d *= 2) { snprintf(nm, sizeof nm, "sums u%u to u%u", 8 * d, 8 * w); T(nm, N * w, k->sums(o, in, N, 5, w, d, 1)); }
+    for (unsigned w = 1; w <= 8; w *= 2) {
+        uint64_t a, b;
+        snprintf(nm, sizeof nm, "add %u", w); T(nm, N * w, k->add(o, in, N, w, 77)); T("  patch by 1 byte", N * w, k->patch(o, in, in + 5, N, w, 1, 9)); T("  minmax", N * w, k->minmax(in, N, w, 1, &a, &b); keep += a); T("  deltas", N * w, keep += k->deltas(o, in, N, w, 1));
+        T("  turns", N * w, keep += k->turns(in, N, w)); T("  nonzero", N * w, keep += k->nonzero(in, N, w)); if (w > 1) T("  pick", N, k->pick(o, in, N, w)); T("  resize to 1", N * w, k->resize(o, 1, in, N, w)); T("  pack 7 bits", N * w, k->pack(o, in, N, 7, w));
+    }
+    { uint32_t cn[256] = {0}; T("count", N, k->count(cn, in, N)); double a, b; for (int i = 0; i < N; i++) { const double v = 1 + (double)(rnd() % 100); memcpy(in + 8 * i, &v, 8); } T("minmaxf 8", 8 * N, k->minmaxf(in, N, 8, &a, &b); keep += (uint64_t)a); fill(in, sizeof in); }
     for (int pc = 1; pc <= 50; pc *= 7) {
         for (int i = 0; i < N; i++) in[i] = (uint8_t)(rnd() % 100);
         snprintf(nm, sizeof nm, "range8 %d%%", pc); T(nm, N, keep += k->range8(rows, in, N, 0, 0, (uint8_t)(pc - 1)));
@@ -254,7 +309,7 @@ int main(int argc, char **argv) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_loops(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

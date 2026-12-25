@@ -159,7 +159,7 @@ static inline int lengths(const uint32_t *cnt, uint8_t *len) {
 int64_t v5_huffman(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) {
     uint32_t cnt[256] = {0}; uint8_t len[256]; uint16_t code[256];
     if (!n || n > 32u << 20 || cap < n + n / 2 + 256) return -1;
-    for (size_t i = 0; i < n; i++) cnt[src[i]]++;
+    vk()->count(cnt, src, n);
     if (lengths(cnt, len) || codes(len, code)) return -1;
     w32(dst, (uint32_t)n);
     for (int s = 0; s < 128; s++) dst[4 + s] = (uint8_t)(len[2 * s] | len[2 * s + 1] << 4);

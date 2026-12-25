@@ -328,7 +328,7 @@ static inline void norm(const uint32_t *cnt, uint8_t *freq) {
 int64_t v5_ans(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) {
     uint32_t cnt[256] = {0}; uint8_t freq[512];
     if (!n || n > MAX_REG || cap < 36 + 512) return -1;
-    for (size_t i = 0; i < n; i++) cnt[src[i]]++;
+    vk()->count(cnt, src, n);
     norm(cnt, freq);
     memset(dst, 0, 36); wn(dst, n, 4);
     size_t at = 36;
@@ -465,30 +465,13 @@ typedef struct { const uint8_t *p; uint8_t *own; uint64_t n, cap; uint8_t rep, o
 
 /* loops over numbers of one width */
 #define NUM_LOOPS(T, S, W) \
-static void add##S(uint8_t *o, const uint8_t *x, uint64_t n, uint64_t c) { for (uint64_t i = 0; i < n; i++) { T v = (T)(at##S(x, i) + (T)c); memcpy(o + i * W, &v, W); } }
-/* out = something of number j of x and the signed number y at j of d, in types that the compiler can do many of at once; 1u keeps short products unsigned */
-#define WITH(D, T, value) for (uint64_t j = 0; j < m; j++) { D y; memcpy(&y, d + j * sizeof y, sizeof y); T v = (T)(value); memcpy(o + j * sizeof v, &v, sizeof v); }
-#define NUM_LOOPS2(T, S, W) \
 static void runs##S(uint8_t *o, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned l) { \
     for (uint64_t j = 0; j < m; j++) { T v = at##S(x, j); uint64_t q = l == 1 ? len[j] : l == 2 ? v5f_r16(len + 2 * j) : v5f_r32(len + 4 * j); for (uint64_t k = 0; k < q; k++) memcpy(o + k * W, &v, W); o += q * W; } \
-} \
-static void patch##S(uint8_t *o, const uint8_t *x, const uint8_t *d, uint64_t m, unsigned dw, uint64_t step) { \
-    const T q = (T)step; \
-    if (dw == 1) { WITH(int8_t, T, at##S(x, j) + 1u * q * (T)y) } else if (dw == 2) { WITH(int16_t, T, at##S(x, j) + 1u * q * (T)y) } else if (dw == 4) { WITH(int32_t, T, at##S(x, j) + 1u * q * (T)y) } \
-    else if (step == 1) { WITH(int64_t, T, at##S(x, j) + (T)y) } else { WITH(int64_t, T, at##S(x, j) + 1u * q * (T)y) } \
-} \
-static void times##S(uint8_t *o, const uint8_t *x, const uint8_t *d, uint64_t m, unsigned dw) { \
-    if (dw == 1) { WITH(int8_t, T, 1u * at##S(x, j) * (T)y) } else if (dw == 2) { WITH(int16_t, T, 1u * at##S(x, j) * (T)y) } else if (dw == 4) { WITH(int32_t, T, 1u * at##S(x, j) * (T)y) } else { WITH(int64_t, T, 1u * at##S(x, j) * (T)y) } \
 }
 NUM_LOOPS(uint8_t, 8, 1)
-NUM_LOOPS2(uint8_t, 8, 1)
-NUM_LOOPS2(uint16_t, 16, 2)
-NUM_LOOPS2(uint32_t, 32, 4)
-NUM_LOOPS2(uint64_t, 64, 8)
 NUM_LOOPS(uint16_t, 16, 2)
 NUM_LOOPS(uint32_t, 32, 4)
 NUM_LOOPS(uint64_t, 64, 8)
-#undef WITH
 #define BY_WIDTH(w, name, ...) do { if ((w) == 1) name##8(__VA_ARGS__); else if ((w) == 2) name##16(__VA_ARGS__); else if ((w) == 4) name##32(__VA_ARGS__); else name##64(__VA_ARGS__); } while (0)
 
 /* o[j] = t[a[j]]; 0 when a number is not below cnt */
@@ -593,7 +576,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             if (m == UINT64_MAX || b->n != w) FAIL("bad addition");
             uint64_t c = rn(b->p, w);
             ROOM(a->n); o->rep = a->rep;
-            BY_WIDTH(w, add, o->own, a->p, m, c);
+            vk()->add(o->own, a->p, m, w, c);
             break;
         }
         case V5_DELTA: {
@@ -734,7 +717,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             PLAIN(a); PLAIN(b);
             if (m == UINT64_MAX || b->n != m * dw) FAIL("bad patch");
             ROOM(a->n);
-            BY_WIDTH(w, patch, o->own, a->p, b->p, m, dw, step);
+            vk()->patch(o->own, a->p, b->p, m, w, dw, step);
             break;
         }
         case V5_TIMES: {                                         /* two columns multiplied, modulo 2^bits */
@@ -742,7 +725,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             PLAIN(a); PLAIN(b);
             if (m == UINT64_MAX || b->n != m * bw) FAIL("bad product");
             ROOM(a->n);
-            BY_WIDTH(w, times, o->own, a->p, b->p, m, bw);
+            vk()->times(o->own, a->p, b->p, m, w, bw);
             break;
         }
         case V5_WAVE: {
@@ -2306,10 +2289,10 @@ int64_t v5_pack(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, size_t s
     if (cap < 3 * n + 2048) return -1;                            /* the best so far, and room for a coder that may grow by half */
     if (step > 1) {
         if (!(own = (uint8_t *)malloc(n + 1))) return -1;
-        for (size_t i = 0; i < n; i++) own[i] = src[i * step];
+        if (step <= 255) vk()->pick(own, src, n, (uint32_t)step); else for (size_t i = 0; i < n; i++) own[i] = src[i * step];
         src = own;
     }
-    for (size_t i = 0; i < n; i++) cnt[src[i]]++;
+    vk()->count(cnt, src, n);
     double bits = 0;
     for (int k = 0; k < 256; k++) if (cnt[k]) { used++; bits += cnt[k] * log2((double)n / cnt[k]); }
     *code = V5_LOAD;

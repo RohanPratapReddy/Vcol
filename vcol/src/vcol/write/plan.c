@@ -173,11 +173,9 @@ static inline i128 val(W5A x, uint64_t k) { return x.k == 'u' ? (i128)w5a_u(x, k
 #define W5_BY_WIDTH(w, LOOP) switch (w) { case 1: LOOP(uint8_t, int8_t) break; case 2: LOOP(uint16_t, int16_t) break; case 4: LOOP(uint32_t, int32_t) break; default: LOOP(uint64_t, int64_t) }
 static inline void range_of(W5A x, i128 *lo, i128 *hi) {
     if (x.n && (x.k == 'i' || x.k == 'u')) {
-#define LOOP(T, S) { T v; memcpy(&v, x.p, sizeof v); \
-        if (x.k == 'i') { S a = (S)v, b = a; for (uint64_t k = 0; k < x.n; k++) { S s; memcpy(&s, x.p + k * sizeof s, sizeof s); if (s < a) a = s; if (s > b) b = s; } *lo = a; *hi = b; } \
-        else { T a = v, b = v; for (uint64_t k = 0; k < x.n; k++) { T s; memcpy(&s, x.p + k * sizeof s, sizeof s); if (s < a) a = s; if (s > b) b = s; } *lo = a; *hi = b; } }
-        W5_BY_WIDTH(x.w, LOOP)
-#undef LOOP
+        uint64_t a, b;
+        vk()->minmax(x.p, x.n, x.w, x.k == 'i', &a, &b);
+        if (x.k == 'i') { *lo = (int64_t)a; *hi = (int64_t)b; } else { *lo = a; *hi = b; }
         return;
     }
     *lo = *hi = 0;
@@ -190,27 +188,18 @@ static inline int64_t prod(const uint32_t *s, uint32_t a, uint32_t b) { int64_t 
 /* x - lo, wrapping, as unsigned numbers of x's width */
 static inline W5A minus(W5A x, i128 lo) {
     W5A y = w5a_new(x.n, x.w, 'u');
-    uint64_t m = plan_mask_of(lo, x.w);
-#define LOOP(T, S) for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); v = (T)(v - (T)m); memcpy(y.p + k * sizeof v, &v, sizeof v); }
-    W5_BY_WIDTH(x.w, LOOP)
-#undef LOOP
+    vk()->add(y.p, x.p, x.n, x.w, 0 - plan_mask_of(lo, x.w));
     return y;
 }
 static inline W5A as_u(W5A x) { W5A y = x; y.own = NULL; y.k = 'u'; return y; }
 static inline W5A narrowed(W5A x, int w) {
     W5A y = w5a_new(x.n, w, 'u');
-#define TO(T, U) for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); U u = (U)v; memcpy(y.p + k * sizeof u, &u, sizeof u); }
-#define LOOP(T, S) switch (w) { case 1: TO(T, uint8_t) break; case 2: TO(T, uint16_t) break; case 4: TO(T, uint32_t) break; default: TO(T, uint64_t) }
-    W5_BY_WIDTH(x.w, LOOP)
-#undef LOOP
-#undef TO
+    vk()->resize(y.p, (unsigned)w, x.p, x.n, x.w);
     return y;
 }
 static inline uint64_t umax(W5A x) {
-    uint64_t m = 0;
-#define LOOP(T, S) { T a = 0; for (uint64_t k = 0; k < x.n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); if (v > a) a = v; } m = a; }
-    W5_BY_WIDTH(x.w, LOOP)
-#undef LOOP
+    uint64_t lo, m = 0;
+    if (x.n) vk()->minmax(x.p, x.n, x.w, 0, &lo, &m);
     return m;
 }
 static inline W5A take(W5A x, const uint64_t *at, uint64_t n) {
@@ -247,7 +236,7 @@ static inline int s_planes(W5Env *e, W5A x, int full, W5Step *o) {
     if (e->deep)
         for (int k = 0; k < w; k++) {
             W5A b = w5a_new(x.n, 1, 'u');
-            for (uint64_t i = 0; i < x.n; i++) b.p[i] = x.p[i * w + k];
+            vk()->pick(b.p, x.p + k, x.n, (uint32_t)w);
             sub_add(o, b, k == 0 && full);
         }
     o->ns = W5_NS[V5_PLANES] * (double)w5a_bytes(x);
@@ -298,11 +287,7 @@ static inline int s_delta(W5Env *e, W5A x, int full, W5Step *o, int zig) {
         } else for (uint64_t k = 1; k < n; k++) if (val(x, k) < val(x, k - 1)) return 0;
     }
     W5A d = w5a_new(n - 1, w, 'u');
-    uint64_t top = 0;
-#define LOOP(T, S) { T most = 0, a, b; memcpy(&a, x.p, sizeof a); \
-        for (uint64_t k = 1; k < n; k++) { memcpy(&b, x.p + k * sizeof b, sizeof b); T v = (T)(b - a); a = b; if (zig) v = (T)((T)(v << 1) ^ (T)((S)v >> (8 * sizeof v - 1))); memcpy(d.p + (k - 1) * sizeof v, &v, sizeof v); if (v > most) most = v; } top = most; }
-    W5_BY_WIDTH(w, LOOP)
-#undef LOOP
+    const uint64_t top = vk()->deltas(d.p, x.p, n, (unsigned)w, zig);
     int dw = w5_digits(top, 8);
     if (dw >= w && w > 1) { w5a_free(&d); return 0; }
     sub_add(o, dw == w ? d : narrowed(d, dw), 1);
@@ -341,8 +326,7 @@ static inline int s_step(W5Env *e, W5A x, int full, W5Step *o) {
 
 static inline int s_runs(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e; (void)full;
-    uint64_t n = x.n, turns = 0;
-    for (uint64_t k = 1; k < n; k++) turns += memcmp(x.p + k * x.w, x.p + (k - 1) * x.w, x.w) != 0;
+    const uint64_t n = x.n, turns = vk()->turns(x.p, n, x.w);
     if (turns >= n / 4 || !turns) return 0;
     uint64_t *at = (uint64_t *)w5_alloc((turns + 1) * 8), m = 0;
     at[m++] = 0;
@@ -362,8 +346,7 @@ static inline int s_runs(W5Env *e, W5A x, int full, W5Step *o) {
 
 static inline int s_sparse(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e; (void)full;
-    uint64_t n = x.n, m = 0;
-    for (uint64_t k = 0; k < n; k++) m += w5a_u(x, k) != 0;
+    const uint64_t n = x.n, m = vk()->nonzero(x.p, n, x.w);
     if (m > n / 4 || !m) return 0;
     uint64_t *at = (uint64_t *)w5_alloc(m * 8), j = 0, top = 0;
     for (uint64_t k = 0; k < n; k++) if (w5a_u(x, k)) at[j++] = k;
@@ -390,16 +373,37 @@ static inline void patched(W5Step *o, W5A x, W5A y, const uint64_t *at, uint64_t
     sub_add(o, v, 1);
 }
 
-static inline int cmp_i128(const void *a, const void *b) { i128 x = *(const i128 *)a, y = *(const i128 *)b; return x < y ? -1 : x > y; }
+/* the number that would be v[k] if v were sorted; v is changed. By the highest byte in which they differ, then only among those that share it: never more than 8 times over the numbers */
+static uint64_t nth(uint64_t *v, uint64_t n, uint64_t k) {
+    uint64_t lo, hi;
+    for (;;) {
+        vk()->minmax((const uint8_t *)v, n, 8, 0, &lo, &hi);
+        if (lo == hi) return lo;
+        int shift = 0; uint64_t at[256] = {0}, m = 0; unsigned b = 0;
+        while ((hi - lo) >> shift >> 8) shift += 8;
+        for (uint64_t i = 0; i < n; i++) at[(v[i] - lo) >> shift]++;
+        while (k >= at[b]) k -= at[b++];
+        if (!shift) return lo + b;
+        for (uint64_t i = 0; i < n; i++) { const uint64_t x = v[i]; v[m] = x; m += (x - lo) >> shift == b; }
+        n = m;
+    }
+}
 static inline int s_outliers(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e; (void)full;
     uint64_t n = x.n;
     if (n < 256 || x.w == 1) return 0;
     uint64_t k = n / 64 > 1 ? n / 64 : 1;
-    i128 *s = (i128 *)w5_alloc(n * sizeof *s);
-    for (uint64_t i = 0; i < n; i++) s[i] = val(x, i);
-    qsort(s, n, sizeof *s, cmp_i128);
-    i128 lo = s[k], hi = s[n - 1 - k], a = s[0], b = s[n - 1];
+    uint64_t *s = (uint64_t *)w5_alloc(n * 16), *t = s + n, first = 0, last = 0;      /* as unsigned numbers in the same order: the sign turned round */
+    const uint64_t turn = x.k == 'u' ? 0 : 1ull << 63;
+    for (uint64_t i = 0; i < n; i++) s[i] = (uint64_t)w5a_i(x, i) ^ turn;
+    vk()->minmax((const uint8_t *)s, n, 8, 0, &first, &last);
+#define BACK(v) (turn ? (i128)(int64_t)((v) ^ turn) : (i128)(v))
+    const i128 a = BACK(first), b = BACK(last);
+    if (first == last) { free(s); return 0; }
+    memcpy(t, s, n * 8);
+    const uint64_t low = nth(s, n, k), high = nth(t, n, n - 1 - k);
+    const i128 lo = BACK(low), hi = BACK(high);
+#undef BACK
     free(s);
     if ((bitlen(hi - lo) + 7) / 8 >= (bitlen(b - a) + 7) / 8) return 0;
     uint64_t m = 0;
@@ -699,13 +703,7 @@ static inline uint32_t emit_bits(W5Asm *s, const W5Step *t, W5A x) {
     uint64_t nbits = (uint64_t)bits * x.n, len = 1 + (nbits + 7) / 8;
     uint8_t *b = (uint8_t *)w5_zalloc(len);
     b[0] = (uint8_t)((8 - nbits % 8) % 8);
-    uint64_t have = 0, at = 1, low = bits < 64 ? (1ull << bits) - 1 : UINT64_MAX;
-    unsigned __int128 acc = 0;                                       /* the bits not written yet, the first one lowest */
-    for (uint64_t k = 0; k < x.n; k++) {
-        acc |= (unsigned __int128)(w5a_u(off, k) & low) << have; have += (uint64_t)bits;
-        if (have >= 64) { uint64_t u = (uint64_t)acc; memcpy(b + at, &u, 8); at += 8; acc >>= 64; have -= 64; }
-    }
-    for (; at < len; at++, acc >>= 8) b[at] = (uint8_t)acc;
+    vk()->pack(b + 1, off.p, x.n, (unsigned)bits, off.w);
     uint32_t q = w5op(s, V5_BITS, w5load_own(s, b, len), bits, w, (double)w5a_bytes(x) * slow);
     if (t->v[1]) { uint64_t lo = (uint64_t)t->v[0]; uint32_t c = w5load(s, (const uint8_t *)&lo, w); return w5op(s, V5_ADD, q, c, w, (double)w5a_bytes(x)); }
     return q;

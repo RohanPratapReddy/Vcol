@@ -99,7 +99,53 @@ static void scale_c(uint8_t *out, const uint8_t *x, uint64_t n, double by, unsig
         if (w == 8) memcpy(out + 8 * i, &v, 8); else { const float s = (float)v; memcpy(out + 4 * i, &s, 4); }
     }
 }
+static void minmaxf_c(const uint8_t *x, uint64_t n, unsigned w, double *lo, double *hi) {
+    double a = INFINITY, b = -INFINITY; int any = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v;
+        if (w == 8) memcpy(&v, x + 8 * i, 8); else { float f; memcpy(&f, x + 4 * i, 4); v = f; }
+        if (v != v) continue;
+        if (!any || v < a) a = v;
+        if (!any || v > b) b = v;
+        any = 1;
+    }
+    *lo = a; *hi = b;
+}
+static void pick_c(uint8_t *out, const uint8_t *x, uint64_t n, uint32_t step) { for (uint64_t i = 0; i < n; i++) out[i] = x[i * step]; }
+/* four tables: a byte that comes several times in a row does not wait for its own last sum */
+static void count_c(uint32_t count[256], const uint8_t *x, uint64_t n) {
+    uint64_t i = 0;
+    if (n >= 1024) {
+        uint32_t t[4][256];
+        memset(t, 0, sizeof t);
+        for (; i + 8 <= n; i += 8) {
+            uint64_t v; memcpy(&v, x + i, 8);
+            t[0][v & 255]++; t[1][v >> 8 & 255]++; t[2][v >> 16 & 255]++; t[3][v >> 24 & 255]++; t[0][v >> 32 & 255]++; t[1][v >> 40 & 255]++; t[2][v >> 48 & 255]++; t[3][v >> 56]++;
+        }
+        for (int k = 0; k < 256; k++) count[k] += t[0][k] + t[1][k] + t[2][k] + t[3][k];
+    }
+    for (; i < n; i++) count[x[i]]++;
+}
+static void pack_c(uint8_t *out, const uint8_t *x, uint64_t n, unsigned bits, unsigned w) {
+    const uint64_t low = (1ull << bits) - 1; uint64_t acc = 0; unsigned have = 0;
+#define VK_PACK(T) for (uint64_t i = 0; i < n; i++) { T t; memcpy(&t, x + i * sizeof t, sizeof t); const uint64_t v = t & low; acc |= v << have; have += bits; \
+        if (have >= 64) { memcpy(out, &acc, 8); out += 8; have -= 64; acc = have ? v >> (bits - have) : 0; } }
+    if (w == 1) VK_PACK(uint8_t) else if (w == 2) VK_PACK(uint16_t) else if (w == 4) VK_PACK(uint32_t) else VK_PACK(uint64_t)
+#undef VK_PACK
+    for (; have; have = have > 8 ? have - 8 : 0, acc >>= 8) *out++ = (uint8_t)acc;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+#endif
+#define V(name) name##_c
+#include "loops.h"
+#undef V
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
-                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .utf8 = utf8_c};
+                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
+    loops_c(k);
 }

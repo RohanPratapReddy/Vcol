@@ -22,14 +22,21 @@ static inline uint64_t hash(const uint8_t *p, uint64_t n, uint64_t h) {         
 
 /* ------------------------------------------------------------------ equal strings */
 
+enum { UNIQUE_AHEAD = 32 };
 /* string k lies at ends[k - 1] .. ends[k]. number[k]: the number of its value in the order of first use; first[j]: where value j is first. -> values, or -1; stops when there are more than most */
 int64_t v5_unique(const uint8_t *s, const uint64_t *ends, uint64_t n, uint64_t most, uint32_t *number, uint32_t *first) {
     uint64_t size = 1024, used = 0;
     if (n >= 1ull << 32) return -1;
     uint32_t *tab = (uint32_t *)calloc(size, 4); uint32_t *tag = (uint32_t *)malloc((most + 1) * 4);
     if (!tab || !tag) { free(tab); free(tag); return -1; }
+    uint64_t ahead[UNIQUE_AHEAD];                                       /* hashes; the places in the table, and then the values there, are in the cache when their turn comes */
     for (uint64_t k = 0; k < n; k++) {
-        uint64_t a = k ? ends[k - 1] : 0, l = ends[k] - a, h = hash(s + a, l, 1), at = h & (size - 1); uint32_t t = (uint32_t)(h >> 32);
+        if (k % UNIQUE_AHEAD == 0) {
+            const uint64_t m = n - k < UNIQUE_AHEAD ? n - k : UNIQUE_AHEAD;
+            for (uint64_t q = 0; q < m; q++) { const uint64_t a = k + q ? ends[k + q - 1] : 0; ahead[q] = hash(s + a, ends[k + q] - a, 1); __builtin_prefetch(&tab[ahead[q] & (size - 1)]); }
+            for (uint64_t q = 0; q < m; q++) { const uint32_t j = tab[ahead[q] & (size - 1)]; if (j) { __builtin_prefetch(&tag[j - 1]); __builtin_prefetch(&first[j - 1]); } }
+        }
+        uint64_t a = k ? ends[k - 1] : 0, l = ends[k] - a, h = ahead[k % UNIQUE_AHEAD], at = h & (size - 1); uint32_t t = (uint32_t)(h >> 32);
         for (;; at = (at + 1) & (size - 1)) {
             uint32_t j = tab[at];
             if (!j) {

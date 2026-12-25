@@ -1273,20 +1273,11 @@ static inline void zones(W5Enc *e, const W5Work *w, int levels, W5Buf *out) {
         for (uint64_t q = 0; q < nc; q++) {
             uint64_t a = w->cuts[q].a, b = w->cuts[q].b;
             if (x.k == 'f') {
-                double mn = NAN, mx = NAN;
-                for (uint64_t r = a; r < b; r++) { double v = w5a_f(x, r); if (isnan(v)) continue; if (isnan(mn) || v < mn) mn = v; if (isnan(mx) || v > mx) mx = v; }
-                if (isnan(mn)) mn = INFINITY;
-                if (isnan(mx)) mx = -INFINITY;
+                double mn = INFINITY, mx = -INFINITY; int any = 0;
+                if (x.w >= 4) vk()->minmaxf(x.p + a * x.w, b - a, x.w, &mn, &mx);
+                else for (uint64_t r = a; r < b; r++) { double v = w5a_f(x, r); if (isnan(v)) continue; if (!any || v < mn) mn = v; if (!any || v > mx) mx = v; any = 1; }
                 memcpy(&l[q], &mn, 8); memcpy(&h[q], &mx, 8);
-            } else if (x.k == 'i') {
-                int64_t mn = w5a_i(x, a), mx = mn;
-                for (uint64_t r = a + 1; r < b; r++) { int64_t v = w5a_i(x, r); if (v < mn) mn = v; if (v > mx) mx = v; }
-                l[q] = (uint64_t)mn; h[q] = (uint64_t)mx;
-            } else {
-                uint64_t mn = w5a_u(x, a), mx = mn;
-                for (uint64_t r = a + 1; r < b; r++) { uint64_t v = w5a_u(x, r); if (v < mn) mn = v; if (v > mx) mx = v; }
-                l[q] = mn; h[q] = mx;
-            }
+            } else vk()->minmax(x.p + a * x.w, b - a, x.w, x.k == 'i', &l[q], &h[q]);
         }
         lo[k * (levels - 1)] = l; hi[k * (levels - 1)] = h; cnt[0] = m;
         for (int lv = 1; lv < levels - 1; lv++) {

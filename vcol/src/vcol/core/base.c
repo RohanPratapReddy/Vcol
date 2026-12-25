@@ -231,7 +231,7 @@ W5A w5a(const void *p, uint64_t n, int w, char k) { W5A x = {(uint8_t *)p, n, (u
 W5A w5a_new(uint64_t n, int w, char k) { W5A x = {NULL, n, (uint8_t)w, k, NULL}; x.p = x.own = (uint8_t *)w5_zalloc(n * w + 8); return x; }
 W5A w5a_copy(W5A x) { W5A y = w5a_new(x.n, x.w, x.k); if (x.n) memcpy(y.p, x.p, x.n * x.w); return y; }
 void w5a_free(W5A *x) { free(x->own); x->own = NULL; x->p = NULL; x->n = 0; }
-uint64_t w5a_u(W5A x, uint64_t k) {
+static inline __attribute__((always_inline)) uint64_t a_u(W5A x, uint64_t k) {
     const uint8_t *p = x.p + k * x.w;
     switch (x.w) {
     case 1: return p[0];
@@ -240,8 +240,9 @@ uint64_t w5a_u(W5A x, uint64_t k) {
     default: { uint64_t v; memcpy(&v, p, 8); return v; }
     }
 }
+uint64_t w5a_u(W5A x, uint64_t k) { return a_u(x, k); }
 int64_t w5a_i(W5A x, uint64_t k) {
-    uint64_t v = w5a_u(x, k);
+    uint64_t v = a_u(x, k);
     if (x.k == 'u') return (int64_t)v;
     switch (x.w) { case 1: return (int8_t)v; case 2: return (int16_t)v; case 4: return (int32_t)v; default: return (int64_t)v; }
 }
