@@ -44,6 +44,8 @@
 #include "kernels/kernel.c"
 #include "kernels/gpu/gpu.h"
 #include "kernels/gpu/gpu.c"
+#include "kernels/accelerators/accelerator.h"
+#include "kernels/accelerators/accelerator.c"
 /* ---- the ground */
 #include "core/base.c"
 #include "logging/logging.c"                     /* what the library does, for the program that uses it; its output into a database file is below */

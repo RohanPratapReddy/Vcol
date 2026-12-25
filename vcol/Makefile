@@ -129,6 +129,10 @@ $(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# writing with Intel QAT: a made plugin with and without faults, and the real one if there is one (Linux)
+$(B)/qat: $(TOP)/src/tests/qat.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DPLUGIN -fPIC -shared $< -o $(B)/qat_made.so
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 # the kernel for NVIDIA cards, after a change of cells_device.h: CLANG=clang-21
 ptx:
 	sh $(TOP)/src/vcol/kernels/gpu/nvidia/ptx.sh
@@ -146,6 +150,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
 	cd $(B) && TMPDIR=$(B) $(B)/card
+	if [ "$$(uname)" = Linux ]; then $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/qat && cd $(B) && TMPDIR=$(B) $(B)/qat $(B)/qat_made.so; fi
 	cd $(B) && TMPDIR=$(B) $(B)/trees
 	cd $(B) && TMPDIR=$(B) $(B)/graphs
 	cd $(B) && TMPDIR=$(B) $(B)/machines
@@ -175,6 +180,8 @@ asan: $(B)/make_vectors
 
 # threads of one program against each other under ThreadSanitizer. OpenSSL is not built for it: what is seen inside of it is left out. fork and cancelled processes are not for it: only these parts
 RACE = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
+# newer GCC says of every fence that this check does not know it (logging/queue); the queue is checked through its other steps
+RACE       += $(if $(findstring clang,$(shell $(CC) --version)),,-Wno-tsan)
 RACE_PARTS = everything clearing old_values counted create cancel_join
 races: $(RUST)
 	mkdir -p $(B)/races

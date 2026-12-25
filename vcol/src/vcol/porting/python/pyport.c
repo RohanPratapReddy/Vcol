@@ -179,6 +179,7 @@ static int parse_write_opts(PyObject *opts_dict, PyWriteOpts *wo) {
     if ((v = PyDict_GetItemString(opts_dict, "filters"))) wo->w.filters = PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "sharing"))) wo->w.no_sharing = PyUnicode_Check(v) && !PyUnicode_CompareWithASCIIString(v, "always") ? -1 : !PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "collection"))) wo->w.collection = PyObject_IsTrue(v);
+    if ((v = PyDict_GetItemString(opts_dict, "qat"))) wo->w.qat = PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "budget"))) wo->w.budget = PyFloat_AsDouble(v);
     if ((v = PyDict_GetItemString(opts_dict, "fec_pct"))) {
         long fp = PyLong_AsLong(v);

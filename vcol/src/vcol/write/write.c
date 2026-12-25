@@ -419,9 +419,10 @@ static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write 
 /* what a safe file cannot hold is refused by name, before anything is written */
 static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (w->hashes && !w->safe) { snprintf(err, errlen, "hashes: only a safe file can have them"); return -1; }
+    if (w->qat && !w->safe && accel_start(err, errlen)) return -1;
     if (!w->safe) return 0;
     const char *no = w->cluster_by ? "cluster_by" : w->next ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir" : w->fec_pct ? "error correction"
-                     : w->versioned ? "versions" : w->budget > 0 ? "budget" : NULL;
+                     : w->versioned ? "versions" : w->budget > 0 ? "budget" : w->qat ? "qat" : NULL;
     if (no) { snprintf(err, errlen, "a safe file cannot be written with this option: %s", no); return -1; }
     for (uint32_t k = 0; k < n; k++) {
         const char *what = NULL;
@@ -472,6 +473,7 @@ static int write_once(const char *path, const W5In *in, uint32_t n, const W5Writ
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
     o.no_runs = w->no_sharing;
+    o.qat = w->qat && o.level >= 1 && o.level <= 12;      /* the device knows these; optimize searches longer than it can */
     if (w->safe) { o.safe = 1; o.hashes = w->hashes != 0; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
     int rc = -1;
     W5B *b = w5b_build_ex(in, n, &o, w->seed, w->collection, w->max_shred_cols, err, errlen);

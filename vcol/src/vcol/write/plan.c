@@ -70,7 +70,7 @@ uint32_t w5leaf(W5Asm *s, W5A x, int full, int step, int at) {
     uint64_t cap = 3 * n + 2048;
     uint8_t *z = (uint8_t *)w5_alloc(cap);
     int code = 0;
-    int64_t k = v5_pack(z, cap, x.p + at, n, step, o->level, o->ns_byte, W5_NS, (full ? 0 : 1) | (o->level >= 2 ? 2 : 0) | (o->optimize && o->level > 6 && !w5_late(o) ? 4 : 0), &code);      /* LZMA: where chunks are written at the real level */
+    int64_t k = v5_pack(z, cap, x.p + at, n, step, o->level, o->ns_byte, W5_NS, (full ? 0 : 1) | (o->level >= 2 ? 2 : 0) | (o->optimize && o->level > 6 && !w5_late(o) ? 4 : 0) | (o->qat ? 8 : 0), &code);      /* LZMA: where chunks are written at the real level */
     if (k < 0) { free(z); k = 0; code = V5_LOAD; }                 /* no memory for a coder: as it is */
     if (code == V5_CONST) { uint8_t c = z[0]; free(z); return w5op(s, V5_CONST, 0, 0, c, 0); }
     /* the slow text model, only where the asked read speed pays for it: bytes to fetch + time to decode, by read_speed also when size is optimized */

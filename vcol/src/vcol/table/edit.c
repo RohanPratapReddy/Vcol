@@ -541,7 +541,7 @@ static int put_image(Files *f, const char *path, uint32_t flags, const W5In *col
     char *t = files_new(f, path, flags == 2 ? "history" : "change", flags, 0, 0, cols[0].rows);
     if (!t) return edit_fail(err, errlen, "no random bytes");
     W5Write ww; w5_write_defaults(&ww);
-    ww.level = w->level; ww.optimize = w->optimize; ww.threads = w->threads; ww.vocabulary = 0; ww.read_speed = w->read_speed;
+    ww.level = w->level; ww.optimize = w->optimize; ww.threads = w->threads; ww.vocabulary = 0; ww.read_speed = w->read_speed; ww.qat = w->qat;
     W5Ext x = {(const uint8_t *)"vcol.change", 11, -1, 0, 0, meta->p, meta->n};
     ww.ext = &x; ww.next = 1;
     W5In *c = (W5In *)edit_xmalloc(n * sizeof *c);

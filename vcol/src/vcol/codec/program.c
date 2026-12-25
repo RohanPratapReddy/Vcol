@@ -2310,7 +2310,8 @@ int64_t v5_pack(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, size_t s
     if (n) memcpy(dst, src, n);
     if (level >= 0 && n > 16) {
         if (level > 6 && n >= 4096 && v5_repeats(src, n) < n / 1024) level = 1;      /* nothing repeats: a long search would end with the same bytes */
-        int64_t z = v5_zstd(tmp, room, src, n, level, NULL, 0);
+        int64_t z = allow & 8 ? accel_zstd(tmp, room, src, n, level) : -1;
+        if (z < 0) z = v5_zstd(tmp, room, src, n, level, NULL, 0);
         if (z > 0 && (double)z * ns_byte + ns[V5_ZSTD] * (double)n < price) { price = (double)z * ns_byte + ns[V5_ZSTD] * (double)n; best = z; *code = V5_ZSTD; memcpy(dst, tmp, (size_t)z); }
         if ((allow & 2) && n >= 512 && used > 1) {                /* only when the statistics promise a gain */
             if ((size + 144) * ns_byte + ns[V5_HUFFMAN] * (double)n < price && (z = v5_huffman(tmp, room, src, n)) > 0 && (double)z * ns_byte + ns[V5_HUFFMAN] * (double)n < price) {
