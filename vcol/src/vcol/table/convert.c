@@ -1432,7 +1432,7 @@ int64_t w5blob_read(W5Blob *b, uint8_t *out, uint64_t cap, char *err, size_t err
 }
 
 /* ---- writing in batches: rows are gathered until they make a segment of a good size */
-typedef struct { W5In h; int vary, vary2, has_valid; box_Buf text, valid, data, ends, shapes, data2, shapes2, names, lends; W5Map labels; } SwCol;   /* h: the settings; text: what h points to */
+typedef struct { W5In h; int vary, vary2, has_valid; box_Buf text, valid, data, ends, shapes, data2, shapes2, names, lends; W5Map labels; edit_Piece *part; uint32_t np, pcap; uint64_t bytes; W5Keep keep; } SwCol;   /* h: the settings; text: what h points to; part: trees, graphs and state machines as they came, copied, joined when they are written */
 struct W5StreamWriter {
     char *path, *tmp, *key;                     /* tmp: a new table grows here and takes its name at the end */
     W5Write opts; W5StreamOpt o;
@@ -1443,8 +1443,8 @@ struct W5StreamWriter {
 static void sw_drop(W5StreamWriter *sw) {
     for (uint32_t k = 0; k < sw->nc; k++) {
         SwCol *c = &sw->c[k];
-        free(c->text.p); free(c->valid.p); free(c->data.p); free(c->ends.p); free(c->shapes.p); free(c->data2.p); free(c->shapes2.p); free(c->names.p); free(c->lends.p);
-        w5map_free(&c->labels);
+        free(c->text.p); free(c->valid.p); free(c->data.p); free(c->ends.p); free(c->shapes.p); free(c->data2.p); free(c->shapes2.p); free(c->names.p); free(c->lends.p); free(c->part);
+        w5b_keep_free(&c->keep); w5map_free(&c->labels);
     }
     free(sw->c); sw->c = NULL; sw->nc = 0; sw->rows = 0;
 }
@@ -1453,6 +1453,7 @@ static void sw_empty(W5StreamWriter *sw) {
         SwCol *c = &sw->c[k];
         c->valid.n = c->data.n = c->ends.n = c->shapes.n = c->data2.n = c->shapes2.n = c->names.n = c->lends.n = 0;
         c->has_valid = 0; w5map_free(&c->labels); w5map_init(&c->labels);
+        c->np = 0; c->bytes = 0; w5b_keep_free(&c->keep);
     }
     sw->rows = 0;
     if (sw->o.mode != W5SW_DELETE) sw->ids.n = 0;
@@ -1544,7 +1545,7 @@ static int sw_emit(W5StreamWriter *sw, const W5In *in, uint32_t nc, const uint64
 }
 static uint64_t sw_bytes(const W5StreamWriter *sw) {
     uint64_t t = 0;
-    for (uint32_t k = 0; k < sw->nc; k++) t += sw->c[k].data.n + sw->c[k].data2.n + sw->c[k].ends.n + sw->c[k].names.n;
+    for (uint32_t k = 0; k < sw->nc; k++) t += sw->c[k].data.n + sw->c[k].data2.n + sw->c[k].ends.n + sw->c[k].names.n + sw->c[k].bytes;
     return t;
 }
 static int sw_ready(W5StreamWriter *sw, char *err, size_t errlen) {
@@ -1558,8 +1559,10 @@ static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
     if (!sw->rows) return 0;
 #define OR(x) ((x).p ? (x).p : none)
     W5In *in = (W5In *)edit_xcalloc(sw->nc * sizeof *in);
-    for (uint32_t k = 0; k < sw->nc; k++) {
+    int rc = 0;
+    for (uint32_t k = 0; k < sw->nc && !rc; k++) {
         SwCol *c = &sw->c[k]; W5In *i = &in[k];
+        if (nested_kind(c->h.kind)) { rc = join_nested(c->part, c->np, i, &c->keep, err, errlen); i->name = c->h.name; i->name_len = c->h.name_len; continue; }
         *i = c->h; i->rows = sw->rows;
         if (c->has_valid) i->valid = c->valid.p;
         i->values = i->bytes = OR(c->data); i->codes = (const uint32_t *)(const void *)OR(c->data); i->ends = (const uint64_t *)(const void *)OR(c->ends);
@@ -1569,7 +1572,7 @@ static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
         if (i->kind == W5I_LABELS) { i->lbytes = OR(c->names); i->lends = (const uint64_t *)(const void *)OR(c->lends); i->nlevels = (uint32_t)(c->lends.n / 8); }
     }
 #undef OR
-    int rc = sw_emit(sw, in, sw->nc, (const uint64_t *)(const void *)sw->ids.p, err, errlen);
+    if (rc) sw->failed = 1; else rc = sw_emit(sw, in, sw->nc, (const uint64_t *)(const void *)sw->ids.p, err, errlen);
     free(in);
     sw_empty(sw);
     return rc;
@@ -1587,6 +1590,7 @@ static int sw_same(const SwCol *c, const W5In *b) {
     if (a->kind != b->kind || !same_bytes(a->name, a->name_len, b->name, b->name_len)) return 0;
     if (a->kind == W5I_NUMBERS && (a->nk != b->nk || a->nw != b->nw)) return 0;
     if ((a->kind == W5I_DATETIME && a->unit != b->unit) || (a->kind == W5I_DECIMAL && a->places != b->places) || (a->kind == W5I_LABELS && a->ordered != b->ordered)) return 0;
+    if (nested_kind(a->kind)) return !c->np || nested_like(c->part[0].c, b) ? 2 : 1;
     if (a->kind == W5I_LABELS && a->ordered && c->lends.n) {          /* their order means something: only the same list can go on */
         if (c->lends.n != 8ull * b->nlevels || memcmp(c->lends.p, b->lends, c->lends.n) || !same_bytes(c->names.p, c->names.n, b->lbytes, b->nlevels ? b->lends[b->nlevels - 1] : 0)) return 1;
     }
@@ -1603,6 +1607,7 @@ static void sw_head(SwCol *c, const W5In *b) {
     PUT(arr.shape, s1); PUT(audio.shape, s2); PUT(name, b->name_len); PUT(key, b->key_len); PUT(types, b->types_len);
 #undef PUT
     c->h.valid = NULL; c->h.values = NULL; c->h.bytes = NULL; c->h.ends = NULL; c->h.codes = NULL; c->h.lbytes = NULL; c->h.lends = NULL; c->h.nlevels = 0;
+    c->h.tree = NULL; c->h.graph = NULL; c->h.machine = NULL;
     c->vary = b->arr.shapes != NULL; c->vary2 = b->audio.shapes != NULL;
     c->h.arr.data = c->h.audio.data = NULL; c->h.arr.shapes = c->h.audio.shapes = NULL;
 }
@@ -1616,8 +1621,16 @@ static void sw_arr(const W5Arr *a, uint64_t n, const uint8_t *valid, box_Buf *da
     }
     box_put(data, a->data, items * (uint64_t)a->ew);
 }
-static void sw_rows(SwCol *c, const W5In *b, uint64_t have) {
+static int sw_rows(SwCol *c, const W5In *b, uint64_t have, char *err, size_t errlen) {
     uint64_t n = b->rows;
+    if (nested_kind(b->kind)) {
+        W5In *own = (W5In *)kalloc(&c->keep, sizeof *own);
+        if (w5b_copy(b, own, &c->keep, err, errlen)) return -1;
+        if (c->np == c->pcap) { c->pcap = c->pcap * 2 + 8; c->part = (edit_Piece *)nj_grow(c->part, c->pcap * sizeof *c->part); }
+        c->part[c->np++] = (edit_Piece){own, 0, n};
+        c->bytes += nested_bytes(own);
+        return 0;
+    }
     if (b->valid || c->has_valid) {
         if (c->valid.n < have) { uint64_t m = have - c->valid.n; memset(box_room(&c->valid, m), 1, m); }
         if (b->valid) box_put(&c->valid, b->valid, n); else memset(box_room(&c->valid, n), 1, n);
@@ -1646,9 +1659,10 @@ static void sw_rows(SwCol *c, const W5In *b, uint64_t have) {
         box_put(&c->data, b->bytes, n ? b->ends[n - 1] : 0);
     }
     }
+    return 0;
 }
 static int sw_full(const W5StreamWriter *sw) { return sw->rows >= sw->o.batch_rows || sw_bytes(sw) >= sw->o.batch_bytes; }
-static uint64_t sw_size(const W5In *b) { return b->kind == W5I_NUMBERS ? b->rows * (uint64_t)b->nw : b->ends && b->rows ? b->ends[b->rows - 1] : 0; }
+static uint64_t sw_size(const W5In *b) { return nested_kind(b->kind) ? nested_bytes(b) : b->kind == W5I_NUMBERS ? b->rows * (uint64_t)b->nw : b->ends && b->rows ? b->ends[b->rows - 1] : 0; }
 static int sw_push(W5StreamWriter *sw, const uint64_t *ids, uint64_t nids, const W5In *in, uint32_t nc, int hold, char *err, size_t errlen) {
     if (sw_ready(sw, err, errlen)) return -1;
     if (sw->o.mode == W5SW_DELETE) {
@@ -1678,7 +1692,7 @@ static int sw_push(W5StreamWriter *sw, const uint64_t *ids, uint64_t nids, const
     uint64_t bytes = 0;
     for (uint32_t k = 0; k < nc; k++) bytes += sw_size(&in[k]);
     if (!sw->rows && !hold && (n >= sw->o.batch_rows || bytes >= sw->o.batch_bytes)) return sw_emit(sw, in, nc, ids, err, errlen);      /* large enough as it is: no copy */
-    for (uint32_t k = 0; k < nc; k++) sw_rows(&sw->c[k], &in[k], sw->rows);
+    for (uint32_t k = 0; k < nc; k++) if (sw_rows(&sw->c[k], &in[k], sw->rows, err, errlen)) { sw->failed = 1; return -1; }
     if (ids) box_put(&sw->ids, ids, n * 8);
     sw->rows += n;
     return !hold && sw_full(sw) ? sw_out(sw, err, errlen) : 0;
@@ -1720,7 +1734,8 @@ int w5sw_push_scan(W5StreamWriter *sw, W5Scan *sc, char *err, size_t errlen) {
         int rc = 0;
         for (uint32_t k = 0; k < sc->nc; k++) {
             uint32_t lc; W5R *r = w5set_home(sc->s, sc->cols[k], &lc);
-            if (!rc) rc = val_in(r, lc, &v[k], &in[k], &keep, err, errlen) || yaml_in(sc->s, sc->cols[k], ids, n, &in[k], &keep, err, errlen);
+            if (!rc && nested_type(w5r_dtype(r, lc))) rc = native_in(sc->s, sc->cols[k], ids, n, &in[k], &keep, err, errlen);
+            else if (!rc) rc = val_in(r, lc, &v[k], &in[k], &keep, err, errlen) || yaml_in(sc->s, sc->cols[k], ids, n, &in[k], &keep, err, errlen);
             w5v_free(&v[k]);
         }
         if (!rc) rc = sw_push(sw, sw->o.mode == W5SW_UPDATE ? ids : NULL, sw->o.mode == W5SW_UPDATE ? n : 0, in, sc->nc, 0, err, errlen);

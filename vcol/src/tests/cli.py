@@ -289,6 +289,40 @@ def convert(v):
             assert len(v.rows("cat", "i_%s.vcol" % kind)) == 4, kind
 
 
+def trees_graphs(v):
+    """files of other programs with trees and graphs, there and back"""
+    v.write("g.graphml", '<graphml xmlns="http://graphml.graphdrawing.org/xmlns"><key id="w" for="edge" attr.name="w" attr.type="double"/><graph id="G" edgedefault="directed"><node id="a"/><node id="b"/><edge source="a" target="b"><data key="w">1.5</data></edge></graph></graphml>')
+    v("import", "g.graphml", "g.vcol")
+    want = v.rows("cat", "g.vcol")
+    assert want[0]["about"] == {"id": "G"} or json.loads(want[0]["about"]) == {"id": "G"}
+    for to in "graphml", "node-link":
+        v("export", "g.vcol", "h." + to, "--to", to)
+        v("import", "h." + to, "h_%s.vcol" % to, "--from", to)
+        assert v.rows("cat", "h_%s.vcol" % to, "-c", "graph") == v.rows("cat", "g.vcol", "-c", "graph"), to
+    assert v("export", "g.vcol", "--to", "edges").splitlines() == ["source,target,w", "a,b,1.5"]
+    assert v("export", "g.vcol", "g.dot").strip() == "" and "->" in open(os.path.join(v.dir, "g.dot")).read()
+    assert v("export", "g.vcol", "--to", "mtx", "--names", "weight=w").splitlines()[1:] == ["2 2 1", "1 2 1.5"]
+    v("export", "g.vcol", "--to", "newick", code=DATA)
+    v("export", "g.vcol", "--to", "mtx", "--strict", code=DATA)
+    v("append", "g.vcol", "g.graphml")
+    assert len(v.rows("cat", "g.vcol")) == 2
+    v("export", "g.vcol", "--to", "mtx", code=DATA)
+    assert v("export", "g.vcol", "--to", "nodes", "--row", "1").split() == ["id", "a", "b"]
+    v.write("e.csv", "from,to,w\n1,2,0.5\n2,3,1\n")
+    v.write("n.csv", "id,kind,name\n1,x,Ann\n2,y,Bob\n3,x,Cy\n")
+    v("import", "e.csv", "e.vcol", "--from", "edges", "--names", "source=from,target=to", "--nodes", "n.csv", "--undirected")
+    assert v("export", "e.vcol", "--to", "nodes").splitlines() == ["id,kind,name", "1,x,Ann", "2,y,Bob", "3,x,Cy"]
+    v("import", "e.csv", "f.vcol", "--from", "edges", code=DATA)
+    v("import", "e.csv", "f.vcol", "--from", "edges", "--names", "what=x", code=USAGE)
+    v.write("t.nwk", "(a:1,b:2)c;\n(d,e);\n")
+    v("import", "t.nwk", "t.vcol")
+    assert v("export", "t.vcol", "--to", "newick").splitlines() == ["(a:1.0,b:2.0)c;", "(d,e);"]
+    assert v("export", "t.vcol", "--to", "newick", "--row", "1").splitlines() == ["(d,e);"]
+    v.write("bad.graphml", '<!DOCTYPE g [<!ENTITY x SYSTEM "file:///etc/passwd">]><graphml>&x;</graphml>')
+    v("import", "bad.graphml", "bad.vcol", code=DATA)
+    assert not os.path.exists(os.path.join(v.dir, "bad.vcol"))
+
+
 def safety(v):
     v.write("p.csv", CSV)
     v("import", "p.csv", "p.vcol")
@@ -446,7 +480,7 @@ def terminal(v):
 def main():
     base = tempfile.mkdtemp(prefix="vcol_cli_")
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, convert, safety, together, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, convert, trees_graphs, safety, together, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

@@ -1551,7 +1551,7 @@ static inline int read_tree(W5R *r, TreePath **tp, uint32_t *ntp, int *has, char
             wjb_put(&pt[k], s, ln);
         } else {
             o[m].doc = root[k]; o[m].col = col;
-            o[m].path = (uint8_t *)rd2_xmalloc(pt[up].n + 1); memcpy(o[m].path, pt[up].p, pt[up].n); o[m].plen = (uint32_t)pt[up].n;
+            o[m].path = (uint8_t *)rd2_xmalloc(pt[up].n + 1); if (pt[up].n) memcpy(o[m].path, pt[up].p, pt[up].n); o[m].plen = (uint32_t)pt[up].n;
             m++;
         }
     }

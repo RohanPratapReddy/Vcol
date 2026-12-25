@@ -114,6 +114,32 @@ int w5g_near(W5R *r, uint32_t k, uint64_t row, uint64_t node, int incoming, uint
 /* the same for edges with any number of nodes, in the form IN: every member that is this node, by edge: the edge, and its side; free both. An edge in which the node stands twice comes twice */
 int w5g_touching(W5R *r, uint32_t k, uint64_t row, uint64_t node, uint64_t **edge, uint8_t **side, uint64_t *n, char *err, size_t errlen);
 
+/* whole trees or graphs of a table, its changes included, as the writer takes them: trees with parent, graphs with source and target or with member_ends, member and side; nodes and edges in the order
+ * in which they were given. rows NULL: 0 .. n. Lives as long as keep and s */
+int w5set_arrays(W5Many *s, uint32_t col, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen);
+
+/* ==== trees and graphs in the files of other programs. Inside a .vcol file there is only the layout of Vcol; these texts are read and made at the border.
+ * NODELINK: JSON of NetworkX and D3; NESTED: JSON objects with a list of children; MTX: Matrix Market; DOT is only written; EDGES, NODES and PARENTS are CSV tables, for reading see below */
+enum { W5FILE_NONE, W5FILE_GRAPHML, W5FILE_NODELINK, W5FILE_MTX, W5FILE_NESTED, W5FILE_NEWICK, W5FILE_NEXUS, W5FILE_DOT, W5FILE_EDGES, W5FILE_NODES, W5FILE_PARENTS };
+typedef struct {
+    const char *id, *source, *target, *parent, *nodes, *edges, *children;       /* names of columns or JSON members; NULL: the usual ones */
+    const char *weight, *name, *length;     /* fields: the value of a matrix, the name and the length of a Newick node */
+    int directed;                           /* where the text does not say it: 1 directed, -1 not, 0 as the format has it */
+    int strict;                             /* 1: what has no place on the other side is an error, not a note */
+} W5FileOpt;
+int w5_file_format(const char *word, const char *path);                                 /* "graphml", "node-link" ..; word NULL: by the ending of path, also before .gz and .zst. 0: none */
+int w5_file_is_tree(int format);                                                        /* 1 trees, 0 graphs, 2 both */
+/* a text, also gzip or zstd -> cols[0]: the column "tree" or "graph", one row for each; cols[1], when ncols is 2: "about", data of the tree or graph itself as JSON. notes (or NULL): what was changed or
+ * left out, a line for each, NULL when nothing; free it. The columns live as long as keep */
+int w5_graph_parse(int format, const uint8_t *text, uint64_t n, const W5FileOpt *opt, W5In *cols, uint32_t *ncols, W5Keep *keep, char **notes, char *err, size_t errlen);
+/* the column that goes into such a text: the one with this name, or with NULL the only one that fits. -1: none, or several */
+int64_t w5_file_column(W5Many *s, int format, const char *name, char *err, size_t errlen);
+/* rows of a stored column -> such a text; free it. The column "about" of the table goes with them */
+int w5_graph_print(int format, W5Many *s, uint32_t col, uint64_t row, uint64_t count, const W5FileOpt *opt, uint8_t **text, uint64_t *n, char **notes, char *err, size_t errlen);
+/* one graph from a table of edges and one of nodes (NULL: who stands in an edge is a node), one tree from a table with the id of each parent (null: a root). The other columns become fields, with their types */
+int w5_graph_of_tables(const W5In *edges, uint32_t ne, const W5In *nodes, uint32_t nn, const W5FileOpt *opt, W5In *o, W5Keep *keep, char *err, size_t errlen);
+int w5_tree_of_table(const W5In *cols, uint32_t n, const W5FileOpt *opt, W5In *o, W5Keep *keep, char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

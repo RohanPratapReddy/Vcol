@@ -83,6 +83,7 @@
 #include "table/nested.c"                             /* trees, graphs and state machines when a table is changed */
 #include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
 #include "table/convert.c"
+#include "utils/graphs/files.c"                      /* trees and graphs from the files of other programs, and back */
 /* ---- files from others */
 #include "safe/safe.c"
 /* ---- the utils (utils/utils.h) */

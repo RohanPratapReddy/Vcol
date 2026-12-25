@@ -1529,6 +1529,8 @@ typedef struct {
     WJNode *node; uint64_t nnode, cap;
     uint8_t *text; uint64_t ntext, tcap;
     char err[160];
+    int loose;                                                        /* 1: NaN, Infinity and -Infinity are numbers, as Python writes them */
+    int deep;                                                         /* how deep lists and objects may stand in each other; 0: 1000 */
 } WJDoc;
 
 void wj_init(WJDoc *d);
@@ -1833,6 +1835,8 @@ uint64_t *w5b_order(const W5In *c, char *err, size_t errlen);
 /* the input with its rows in this order: the copies live in *keep (free with w5b_keep_free) */
 typedef struct { void **p; uint32_t n, cap; } W5Keep;
 int w5b_permute(const W5In *c, const uint64_t *order, W5In *out, W5Keep *keep, char *err, size_t errlen);
+/* a copy that shares nothing with c */
+int w5b_copy(const W5In *c, W5In *out, W5Keep *keep, char *err, size_t errlen);
 void w5b_keep_free(W5Keep *k);
 
 /* ---- one whole write (vcol.v5.write) */

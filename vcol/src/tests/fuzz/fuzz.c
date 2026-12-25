@@ -13,7 +13,9 @@
  *                 between blanks), '5' BSON, '6' a CHECK rule. Inputs that name other files (COPY, IMPORT, EXPORT, VACUUM INTO) are left out
  *   -DFUZZ_DUMP   a dump of another database, first byte: its kind 0 .. 5, is taken in
  *   -DFUZZ_TREES  trees, graphs and state machines (SPEC 19.16 to 19.18): what the library accepts the checker must accept, and what the library refuses for its trees or graphs the checker must refuse
- * All but the first three and the last write small files into $TMPDIR (required: a folder in memory).
+ *   -DFUZZ_FILES  a text with trees or graphs (SPEC 19.22), first byte: '0' GraphML, '1' node-link, '2' Matrix Market, '3' nested, '4' Newick, '5' NEXUS, and '6' '7' '8' the JSON of a tree, a graph, a
+ *                 machine. What a parser accepts must be written, be whole for the library and the checker, and come back the same through the JSON of its kind. First inputs: FILES_SEEDS=folder ./files 5
+ * All but the first three and FUZZ_TREES write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +48,63 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
         free(out);
     }
     vps_close(s);
+    return 0;
+}
+
+#elif defined(FUZZ_FILES)
+#include <unistd.h>
+#include "../../vcol/utils/graphs/graph.h"
+static char path[600], again[620], e[400];
+static void wrong(const char *what) { fprintf(stderr, "%s: %s\n", what, e); abort(); }
+/* columns -> the file at to, whole for both readers, and its text in format */
+static int bring(const char *to, W5In *in, uint32_t n, int format, uint8_t **text, uint64_t *size) {
+    W5Write w = {.level = 1, .threads = 1, .read_speed = 100, .partition_rows = 1u << 20}; char *notes = NULL; const W5FileOpt o = {0};
+    remove(to);
+    if (w5_write(to, in, n, &w, e, sizeof e)) { if (getenv("FUZZ_SAY")) fprintf(stderr, "not written: %s\n", e); return -1; }
+    W5R *r = w5r_open(to, 0, 0, 2, e, sizeof e);
+    if (!r || w5r_verify(r, e, sizeof e)) wrong("the library refuses its own file");
+    w5r_close(r);
+    V5cFile *f = v5c_open(to, 0, 0, 2 | V5C_KNOWS, e, sizeof e);
+    if (!f || v5c_verify(f, e, sizeof e) || v5c_trees(f, e, sizeof e) < 0) wrong("the checker refuses it");
+    v5c_close(f);
+    W5Many *s = w5set_open(to, 2, e, sizeof e);
+    if (!s) wrong("it does not open");
+    W5Val v;
+    if (w5set_values(s, 0, 0, w5set_rows(s), &v, e, sizeof e)) wrong("its values are not read");
+    w5v_free(&v);
+    for (int k = W5FILE_GRAPHML; k <= W5FILE_PARENTS; k++) {
+        uint8_t *t = NULL; uint64_t z = 0;
+        const int bad = w5_graph_print(k, s, 0, 0, w5set_rows(s), &o, &t, &z, &notes, e, sizeof e);
+        free(notes); notes = NULL;
+        if (k == format) { if (bad) { w5set_close(s); return -1; } *text = t; *size = z; } else free(t);
+    }
+    w5set_close(s);
+    return 0;
+}
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    if (n < 2 || d[0] < '0' || d[0] > '8') return 0;
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) { fprintf(stderr, "TMPDIR must be set\n"); abort(); }
+    if (!path[0]) { snprintf(path, sizeof path, "%s/fuzz_files_%d.vcol", t, (int)getpid()); snprintf(again, sizeof again, "%s.2", path); v9_set_default_limit(64u << 20); }
+    W5In in[2]; W5Keep k = {0}, k2 = {0}; uint32_t m = 1; const W5FileOpt o = {0}; char *notes = NULL;
+    uint8_t *a = NULL, *b = NULL; uint64_t na = 0, nb = 0; int bad;
+    memset(in, 0, sizeof in);
+    if (d[0] < '6') bad = w5_graph_parse(d[0] - '0' + 1, d + 1, n - 1, &o, in, &m, &k, &notes, e, sizeof e);
+    else {
+        static const int kinds[] = {W5I_TREE, W5I_GRAPH, W5I_MACHINE};
+        const uint64_t end = n - 1;
+        const W5In x = {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .rows = 1, .bytes = d + 1, .ends = &end};
+        bad = w5_nested_json(&x, kinds[d[0] - '6'], NULL, 0, in, &k, e, sizeof e);
+        in[0].name = x.name; in[0].name_len = 1;
+    }
+    free(notes); notes = NULL;
+    const int f = d[0] == '8' ? 0 : in[0].kind == W5I_TREE ? W5FILE_NESTED : W5FILE_NODELINK;
+    if (!bad && !bring(path, in, m, f, &a, &na) && f && na) {
+        if (w5_graph_parse(f, a, na, &o, in, &m, &k2, &notes, e, sizeof e)) { fprintf(stderr, "%.*s\n", (int)na, (char *)a); wrong("its own text is refused"); }
+        if (bring(again, in, m, f, &b, &nb)) wrong("its own text is not written");
+        if (na != nb || memcmp(a, b, na)) { fprintf(stderr, "%.*s\nand\n%.*s\n", (int)na, (char *)a, (int)nb, (char *)b); wrong("the second time it is another"); }
+    }
+    free(notes); free(a); free(b); w5b_keep_free(&k); w5b_keep_free(&k2); remove(path); remove(again);
     return 0;
 }
 
@@ -232,7 +291,7 @@ static void clean(void) {
     for (int k = 0; k < 6; k++) { snprintf(p, sizeof p, "%s%s", path, more[k]); remove(p); }
 }
 #endif
-#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS) || defined(FUZZ_TREES)
+#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS) || defined(FUZZ_TREES) || defined(FUZZ_FILES)
 #elif defined(FUZZ_DB)
 static void look(char kind) {
     char e[300]; Vdb *d = NULL; VdbOpt o = {.wait_ms = 1, .read_only = kind & 1};

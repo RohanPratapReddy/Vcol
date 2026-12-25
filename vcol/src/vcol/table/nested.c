@@ -326,6 +326,14 @@ static int graph_plain(W5In *c, W5Keep *k, char *err, size_t errlen) {
 }
 #define EACH(expr) do { for (uint32_t q = 0; q < n; q++) c[q] = (expr); } while (0)
 #define PLAIN(to, field, rows_, w, fill) do { for (uint32_t q = 0; q < n; q++) v[q] = x[q].from->field; *(const void **)&(to)->field = join_plain(v, rows_, n, w, fill, k); } while (0)
+int w5set_arrays(W5Many *s, uint32_t col, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    if (col >= w5set_ncols(s)) return edit_fail(err, errlen, "no such column");
+    const uint32_t d = w5set_col_dtype(s, col);
+    if (d != W5T_TREE && d != W5T_GRAPH) return edit_fail(err, errlen, "this column holds neither trees nor graphs");
+    for (uint64_t r = 0; rows && r < n; r++) if (rows[r] >= w5set_rows(s)) return edit_fail(err, errlen, "rows out of range");
+    if (!rows && n > w5set_rows(s)) return edit_fail(err, errlen, "rows out of range");
+    return native_in(s, col, rows, n, o, k, err, errlen) || (d == W5T_TREE ? tree_plain(o, k, err, errlen) : graph_plain(o, k, err, errlen)) ? -1 : 0;
+}
 static int join_nested(const edit_Piece *p, uint32_t n, W5In *o, W5Keep *k, char *err, size_t errlen) {
     const int kind = p[0].c->kind;
     W5In *x = (W5In *)kalloc(k, (n + 1) * sizeof *x);
@@ -524,6 +532,43 @@ static int fields_like(const W5In *a, uint32_t na, const W5In *b, uint32_t nb) {
     if (na != nb) return 0;
     for (uint32_t k = 0; k < na; k++) if (a[k].name_len != b[k].name_len || memcmp(a[k].name, b[k].name, a[k].name_len) || !same_input(&a[k], &b[k])) return 0;
     return 1;
+}
+/* what a picked column still shares with the one it came from: names, labels, shapes. Made its own, in the tables inside as well */
+static void in_own(W5In *c, W5Keep *k) {
+    c->name = (const uint8_t *)kdup(k, c->name, c->name_len);
+#define OWN(field, type, n) do { if (c->field) c->field = (const type *)kdup(k, c->field, n); } while (0)
+    OWN(key, uint8_t, c->key_len); OWN(types, uint8_t, c->types_len);
+    if (c->kind == W5I_LABELS) { OWN(lbytes, uint8_t, c->nlevels ? c->lends[c->nlevels - 1] : 0); OWN(lends, uint64_t, c->nlevels * 8ull); }
+    OWN(arr.shape, uint32_t, c->arr.ndim * 4ull); OWN(audio.shape, uint32_t, c->audio.ndim * 4ull);
+#undef OWN
+    /* the parts were made by in_pick: they can be written to */
+#define ONE(x) do { if (x) in_own((W5In *)(uintptr_t)(x), k); } while (0)
+#define ALL(x, n) do { for (uint32_t q_ = 0; q_ < (n); q_++) in_own((W5In *)(uintptr_t)&(x)[q_], k); } while (0)
+    if (c->kind == W5I_TREE) { const W5TreeIn *t = c->tree; ONE(t->kind); ONE(t->key); ALL(t->fields, t->nfields); }
+    if (c->kind == W5I_GRAPH) {
+        const W5GraphIn *g = c->graph;
+        ONE(g->node_kind); ONE(g->node_key); ONE(g->edge_kind); ONE(g->edge_key); ONE(g->source_id); ONE(g->target_id); ALL(g->node_fields, g->n_node_fields); ALL(g->edge_fields, g->n_edge_fields);
+        if (g->given == W5G_MEMBERS) { ONE(g->member_id); ALL(g->member_fields, g->n_member_fields); }
+    }
+    if (c->kind == W5I_MACHINE) {
+        const W5MachineIn *m = c->machine;
+        ONE(m->state_name); ALL(m->state_fields, m->n_state_fields);
+        if (m->ends[W5SM_TRANSITIONS]) { ONE(m->value); ALL(m->transition_fields, m->n_transition_fields); }
+        if (m->ends[W5SM_EVENTS]) { ONE(m->event_name); ONE(m->payload); }
+        if (m->ends[W5SM_FUNCTIONS]) ONE(m->function_name);
+        if (m->ends[W5SM_VARIABLES]) { ONE(m->variable_name); ONE(m->variable_start); }
+    }
+#undef ONE
+#undef ALL
+}
+int w5b_copy(const W5In *c, W5In *out, W5Keep *k, char *err, size_t errlen) {
+    uint64_t *at = (uint64_t *)edit_xmalloc(c->rows * 8 + 8);
+    for (uint64_t r = 0; r < c->rows; r++) at[r] = r;
+    const int bad = in_pick(c, at, c->rows, out, k, err, errlen);
+    free(at);
+    if (bad) return -1;
+    in_own(out, k);
+    return 0;
 }
 /* about how many bytes they are in memory */
 static uint64_t nested_bytes(const W5In *c) {

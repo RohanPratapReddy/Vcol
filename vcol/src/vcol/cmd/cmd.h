@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <time.h>
 #include "../vcol.h"
+#include "../utils/graphs/graph.h"
 #include "../logging/logging.h"
 #include "../logging/audit/audit.h"
 #ifdef _WIN32

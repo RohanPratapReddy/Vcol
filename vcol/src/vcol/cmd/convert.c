@@ -28,7 +28,7 @@ static int c_import(CArgs *a) {
     if (kind == CI_VCOL) return c_usage("vcol cp copies a .vcol file, vcol db attach puts a database into another file");
     if (there == 1 && !db) return c_say(VU_E_EXISTS, "%s: it exists already. vcol append adds rows", dst);
     VuBatch b;
-    if ((rc = c_load(src, from, &b))) return rc;
+    if ((rc = c_load(src, from, &b, a))) return rc;
     if (!db && !c_has(a, "table") && !c_has(a, "db")) {                /* a plain file */
         VuWriteOpt o;
         VuWriter *w = NULL;
@@ -95,6 +95,29 @@ static int c_export_text(CArgs *a, const CTabs *t, int jsonl, FILE *f) {
     c_names_free(&cols); c_where_free(&w);
     return rc;
 }
+/* trees or graphs of one column as a text of another program */
+static int c_export_file(CArgs *a, const CTabs *t, int format, FILE *f) {
+    char err[600] = "", *notes = NULL;
+    uint8_t *text = NULL; uint64_t n = 0;
+    W5FileOpt o; CNames names, cols = c_split(c_opt(a, "columns"));
+    int rc = c_file_opt(a, &o, &names);
+    if (!rc && t->n > 1) rc = c_usage("one partition at a time: -t name#part");
+    if (!rc && (c_has(a, "where") || cols.n > 1)) rc = c_usage("trees and graphs: one column (-c), and --row N or the first -n rows");
+    W5Many *s = rc ? NULL : c_open(a, t->p[0], &rc);
+    if (s) {
+        const uint64_t rows = w5set_rows(s), most = c_num(a, "rows", UINT64_MAX), one = c_num(a, "row", UINT64_MAX), at = one == UINT64_MAX ? 0 : one, m = one != UINT64_MAX ? 1 : most < rows ? most : rows;
+        const int64_t c = w5_file_column(s, format, cols.n ? cols.p[0] : NULL, err, sizeof err);
+        if (c < 0) rc = c_say(VU_E_DATA, "%s", err);
+        else if (one != UINT64_MAX && one >= rows) rc = c_say(VU_E_DATA, "there is no row %llu", (unsigned long long)one);
+        else if (w5_graph_print(format, s, (uint32_t)c, at, m, &o, &text, &n, &notes, err, sizeof err)) rc = c_say(VU_E_DATA, "%s", err);
+        else fwrite(text, 1, (size_t)n, f);
+        c_notes(notes);
+        free(text);
+        w5set_close(s);
+    }
+    c_names_free(&names); c_names_free(&cols);
+    return rc;
+}
 static int c_export(CArgs *a) {
     char err[1024] = "";
     const char *src = a->pos[0], *dst = a->n > 1 ? a->pos[1] : "-", *to = c_opt(a, "to");
@@ -111,12 +134,14 @@ static int c_export(CArgs *a) {
         free(b.p); c_names_free(&t);
         return r ? c_say(r, "%s", err) : CX_OK;
     }
-    if (to && kind == CI_AUTO) return c_usage("--to %s: csv, jsonl, vcol, postgres, mysql, sqlite, mongo or redis", to);
-    if (kind == CI_AUTO) { if (strcmp(dst, "-")) return c_usage("%s: as what? --to csv, jsonl, vcol, postgres, mysql, sqlite, mongo or redis", dst); kind = CI_CSV; }
+    const int format = kind == CI_FILE ? w5_file_format(to, to ? NULL : dst) : W5FILE_NONE;
+    if (to && kind == CI_AUTO) return c_usage("--to %s: csv, jsonl, vcol, " C_FILES ", dot, edges, nodes, parents, postgres, mysql, sqlite, mongo or redis", to);
+    if (kind == CI_AUTO) { if (strcmp(dst, "-")) return c_usage("%s: as what? --to csv, jsonl, vcol, " C_FILES ", dot, edges, nodes, parents, postgres, mysql, sqlite, mongo or redis", dst); kind = CI_CSV; }
     CTabs t;
     if ((rc = c_tables(a, src, &t))) return rc;
     if (kind == CI_VCOL && c_has(a, "rows")) rc = c_usage("--rows is for text: a .vcol file takes all rows, or those of --where");
     else if (kind == CI_VCOL) rc = strcmp(dst, "-") ? c_gather(a, &t, dst) : c_usage("a .vcol file needs a name");
+    else if (format && !strcmp(dst, "-")) rc = c_export_file(a, &t, format, c_file ? c_file : stdout);
     else if (!strcmp(dst, "-")) rc = c_export_text(a, &t, kind == CI_JSONL, c_file ? c_file : stdout);
     else {                                                             /* it appears under its name when it is whole */
         VuStage g;
@@ -124,7 +149,7 @@ static int c_export(CArgs *a) {
         else {
             FILE *f = v9_fopen(g.tmp, "wb");
             if (!f) rc = c_say(vu_classify(errno, NULL), "%s: %s", g.tmp, strerror(errno));
-            else { rc = c_export_text(a, &t, kind == CI_JSONL, f); int bad = ferror(f); if ((fclose(f) || bad) && !rc) rc = c_say(VU_E_IO, "%s: it cannot be written", dst); }
+            else { rc = format ? c_export_file(a, &t, format, f) : c_export_text(a, &t, kind == CI_JSONL, f); int bad = ferror(f); if ((fclose(f) || bad) && !rc) rc = c_say(VU_E_IO, "%s: it cannot be written", dst); }
             if (rc) vu_stage_abort(&g);
             else if ((r = vu_stage_commit(&g, c_has(a, "force") ? VU_REPLACE : VU_CREATE, NULL, err, sizeof err))) rc = c_say(r, r == VU_E_EXISTS ? "%s (--force replaces it)" : "%s", err);
         }

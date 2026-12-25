@@ -95,7 +95,7 @@ def nested(vcol, VColio, path):
         for wrong in (lambda: v.find_node("t", 0, 5), lambda: v.find_node("g", 0, "x"), lambda: v.find_node("g", 0, 5, edges=True), lambda: v.find_node("t", 9, "x"), lambda: v.find_node("a", 0, 2**64)):
             _raises(wrong, "a wrong question")
         v.close()
-    for spec in ({"kind": "tree", "values": [{"children": 3, "$children": [4]}]}, {"kind": "tree", "values": ["{"]}, {"kind": "tree", "values": [{"a": float("nan")}]}, {"kind": "graph", "values": [{"nodes": [], "edges": [{}]}]},
+    for spec in ({"kind": "tree", "values": [{"children": 3, "$children": [4]}]}, {"kind": "tree", "values": ["{"]}, {"kind": "tree", "values": [{"a": [float("nan")]}]}, {"kind": "graph", "values": [{"nodes": [], "edges": [{}]}]},
                  {"kind": "machine", "values": [{"states": [], "transitions": []}]}, {"kind": "machine"}, {"kind": "tree"}, {"kind": "graph"}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "member_ends": [2], "member": [0]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "member_ends": [1], "member": [1]}, {"kind": "tree", "ends": [5, 3], "parent": [-1, 0, 0]},
                  {"kind": "tree", "ends": [2**62], "parent": [-1]}, {"kind": "tree", "ends": [2], "parent": [-1]}, {"kind": "tree", "ends": [1], "parent": [7]}, {"kind": "tree", "ends": [1], "parent": [None]},
                  {"kind": "graph", "node_ends": [1], "edge_ends": [1], "source": [0], "target": [1]}, {"kind": "graph", "node_ends": [1], "edge_ends": [1], "start": [0], "other": [0]},
@@ -103,6 +103,99 @@ def nested(vcol, VColio, path):
                  {"kind": "tree", "ends": [1], "parent": [-1], "nodes": {"a": [1, 2]}}, {"kind": "tree", "values": [{"a": 300}], "types": {"a": "u8"}},
                  {"kind": "tree", "values": tree, "index": "yes"}):
         _raises(lambda: VColio.create(path + "2", {"x": spec}), "refused: %r" % (spec,))
+
+
+
+def graph_files(path):
+    """trees and graphs of other programs: files, arrays, NetworkX and SciPy (these two when they are installed)"""
+    import json
+    import warnings
+
+    xml = b'<graphml><key id="w" for="edge" attr.name="w" attr.type="float"/><graph id="G" edgedefault="directed"><node id="a"/><node id="b"/><edge source="a" target="b"><data key="w">1.5</data></edge></graph></graphml>'
+    want = {"nodes": [{"id": "a"}, {"id": "b"}], "edges": [{"source": "a", "target": "b", "w": 1.5}], "directed": True}
+    v = VColio.from_graph(xml, path, "graphml")
+    _eq([json.loads(x) for x in v.read_column("graph")], [want], "GraphML")
+    v = VColio.from_graph(xml, path, "graphml", append=True)
+    a = v.graph_arrays()
+    _eq((list(a["node_ends"]), list(a["source"]), list(a["edges"]["w"]["values"]), a["edges"]["w"]["kind"], a["node_key"]), ([2, 4], [0, 0], [1.5, 1.5], "f32", ["a", "b", "a", "b"]), "arrays of graphs")
+    _eq([json.loads(x) for x in VColio.create(path + "2", {"graph": a}).read_column("graph")], [want, want], "arrays written again")
+    _eq(v.to_graph("edges", row=1), "source,target,w\na,b,1.5\n", "edges")
+    v.to_graph("graphml", path + ".graphml", row=0)
+    _eq([json.loads(x) for x in VColio.from_graph(path + ".graphml", path + "2").read_column("graph")], [want], "GraphML again")
+    _raises(lambda: v.to_graph("newick"), "graphs as Newick")
+    _raises(lambda: VColio.from_graph(b"<graphml>", path + "3", "graphml"), "half a file")
+    _raises(lambda: VColio.from_graph(xml, path + "3"), "no format")
+    _raises(lambda: VColio.from_graph(xml, path + "3", "graphml", names={"nose": "x"}), "names")
+    t = VColio.from_graph(b"(a:1,b:2)c;(d,e);", path + "2", "newick")
+    _eq(t.to_graph("newick"), "(a:1.0,b:2.0)c;\n(d,e);\n", "Newick")
+    a = t.graph_arrays()
+    _eq((list(a["parent"]), a["nodes"]["name"], a["nodes"]["length"]), ([-1, 0, 0, -1, 0, 0], ["c", "a", "b", None, "d", "e"], {"kind": "f64", "values": [None, 1.0, 2.0, None, None, None]}), "arrays of trees")
+    kinds = [{"nodes": [{"id": 2**63 + 1, "kind": "p", "n": 5, "j": [1]}, {"id": 4, "kind": "q", "n": None, "j": None}], "edges": [{"source": 4, "target": 4, "kind": "e", "id": "x", "b": True}], "directed": False}, None]
+    b = VColio.create(path + "3", {"graph": {"kind": "graph", "values": kinds}}).graph_arrays()
+    c = VColio.create(path + "3", {"graph": b})
+    _eq([x and json.loads(x) for x in c.read_column("graph")], kinds, "kinds and ids as arrays")
+    c = c.graph_arrays()
+    _eq((c["node_key"]["kind"], c["node_kind"]["levels"], c["nodes"]["n"], list(c["valid"])), ("u64", ["p", "q"], {"kind": "i64", "values": [5, None]}, [True, False]), "types of arrays")
+    _eq(VColio.create(path + "3", {"tree": a}).to_graph("newick"), t.to_graph("newick"), "arrays of trees written again")
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        VColio.from_graph(b'{"nodes": [], "links": []}', path + "2", "node-link")
+        _eq(len(w), 1, "a note")
+    _raises(lambda: VColio.from_graph(b'{"nodes": [], "links": []}', path + "2", "node-link", strict=True), "strict")
+    try:
+        import networkx as nx
+    except ImportError:
+        print("  no NetworkX here: its connector is not tested")
+    else:
+        for make in (nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph):
+            g = make(name="g", n=[1, {"a": None}])
+            g.add_node(1, kind="k", id="own", size=1.5)
+            g.add_node("x", source=3)
+            g.add_node(2)
+            g.add_edge(1, 2, source="s", weight=2, kind="e")
+            g.add_edge(2, "x", tags=["a"])
+            if g.is_multigraph():
+                g.add_edge(1, 2, key="second", weight=3)
+            _raises(lambda: VColio.from_networkx(g, path + "2"), "ids of two types")
+            g = nx.relabel_nodes(g, {"x": 7})
+            h = VColio.from_networkx(g, path + "2").to_networkx()
+            _eq((type(h), h.graph, dict(h.nodes(data=True))), (type(g), dict(g.graph), dict(g.nodes(data=True))), make.__name__)
+            _eq(nx.utils.graphs_equal(g, h), True, make.__name__ + ": edges")
+        d = nx.node_link_data(nx.karate_club_graph(), edges="edges")
+        h = VColio.from_graph(json.dumps(d).encode(), path + "2", "node-link").to_networkx()
+        _eq(nx.utils.graphs_equal(h, nx.karate_club_graph()), True, "node_link_data of NetworkX")
+        text = VColio(path + "2").to_graph("node-link")
+        _eq(nx.utils.graphs_equal(nx.node_link_graph(json.loads(text), edges="edges"), nx.karate_club_graph()), True, "node_link_graph of NetworkX")
+        nx.write_graphml_xml(nx.les_miserables_graph(), path + ".graphml")
+        h = VColio.from_graph(path + ".graphml", path + "2").to_networkx()
+        _eq(nx.utils.graphs_equal(h, nx.les_miserables_graph()), True, "GraphML of NetworkX")
+        VColio(path + "2").to_graph("graphml", path + ".graphml")
+        h = nx.read_graphml(path + ".graphml")
+        h.graph.clear()                                                # NetworkX writes its own defaults in there
+        _eq(nx.utils.graphs_equal(h, nx.les_miserables_graph()), True, "GraphML for NetworkX")
+        wide = {"nodes": [{"id": 1}, {"id": 2}, {"id": 3}], "edges": [{"w": 5, "members": [{"node": 1, "side": "source"}, {"node": 2}, {"node": 3, "side": "target"}]}], "directed": True, "hyper": True}
+        v = VColio.create(path + "2", {"graph": {"kind": "graph", "values": [wide]}})
+        _eq([json.loads(x) for x in VColio.from_networkx(v.to_networkx(), path + "3").read_column("graph")], [wide], "edges with members through NetworkX")
+    try:
+        import numpy as np
+        import scipy.io
+        import scipy.sparse as sp
+    except ImportError:
+        print("  no SciPy here: its connector is not tested")
+    else:
+        for shape, dtype in ((5, 5), "float64"), ((3, 7), "float32"), ((4, 4), "int32"), ((2, 2), "bool"):
+            m = sp.random_array(shape, density=0.4, format="coo", rng=np.random.default_rng(3))
+            m.data = (m.data * 100).astype(dtype)
+            b = VColio.from_scipy(m, path + "2").to_scipy()
+            _eq((b.shape, b.dtype, (b.toarray() == m.toarray()).all()), (m.shape, m.dtype, True), "SciPy %s %s" % (shape, dtype))
+        m = sp.coo_array(np.array([[1, 2, 0], [2, 0, 5], [0, 5, 0]]))
+        v = VColio.from_scipy(m, path + "2", directed=False)
+        _eq((json.loads(v.read_column("graph")[0])["directed"], (v.to_scipy().toarray() == m.toarray()).all()), (False, True), "a symmetric matrix")
+        scipy.io.mmwrite(path + ".mtx", m, symmetry="symmetric")
+        v = VColio.from_graph(path + ".mtx", path + "2")
+        _eq((v.to_scipy().toarray() == m.toarray()).all(), True, "Matrix Market of SciPy")
+        v.to_graph("mtx", path + ".mtx")
+        _eq((scipy.io.mmread(path + ".mtx").toarray() == m.toarray()).all(), True, "Matrix Market for SciPy")
 
 
 def main():
@@ -500,6 +593,7 @@ def main():
     _raises(lambda: vcol.open_safe(mp), "a normal file in place of a safe one")
     _raises(lambda: VColio.create(sp, {"d": {"kind": "json", "values": ['{"a": 1}']}}, safe=True), "documents in a safe file")
     nested(vcol, VColio, os.path.join(tmp, "nested.vcol"))
+    graph_files(os.path.join(tmp, "nested_files.vcol"))
     _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])

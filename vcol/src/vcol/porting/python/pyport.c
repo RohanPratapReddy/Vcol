@@ -4051,6 +4051,190 @@ static PyObject *py_verify_file(PyObject *Py_UNUSED(self), PyObject *args) {
     return Py_BuildValue("{s:O,s:O}", "ok", Py_True, "container", Py_False);
 }
 
+/* ---- trees and graphs in the files of other programs, and as arrays (utils/graphs/graph.h) */
+
+/* names: {"source": "from", ..}, "directed": True, False or None, "strict". The texts belong to the dict */
+static int graph_opts(PyObject *d, W5FileOpt *o) {
+    const struct { const char *word; const char **to; } role[] = {{"id", &o->id}, {"source", &o->source}, {"target", &o->target}, {"parent", &o->parent}, {"nodes", &o->nodes}, {"edges", &o->edges}, {"children", &o->children}, {"weight", &o->weight}, {"name", &o->name}, {"length", &o->length}};
+    PyObject *k, *v; Py_ssize_t pos = 0;
+    memset(o, 0, sizeof *o);
+    if (!d || d == Py_None) return 0;
+    if (!PyDict_Check(d)) { PyErr_SetString(PyExc_TypeError, "names is a dict"); return -1; }
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        const char *w = PyUnicode_AsUTF8(k);
+        size_t z = 0;
+        if (!w) return -1;
+        if (v == Py_None) continue;
+        if (!strcmp(w, "directed") || !strcmp(w, "strict")) { const int y = PyObject_IsTrue(v); if (y < 0) return -1; if (*w == 'd') o->directed = y ? 1 : -1; else o->strict = y; continue; }
+        while (z < sizeof role / sizeof *role && strcmp(w, role[z].word)) z++;
+        if (z == sizeof role / sizeof *role) { PyErr_Format(PyExc_ValueError, "names: %R is none of id, source, target, parent, nodes, edges, children, weight, name, length", k); return -1; }
+        if (!(*role[z].to = PyUnicode_AsUTF8(v))) return -1;
+    }
+    return 0;
+}
+static PyObject *graph_notes(char *notes) {                             /* one text for each line */
+    PyObject *l = PyList_New(0);
+    for (char *p = notes, *e; l && p && (e = strchr(p, '\n')); p = e + 1) { PyObject *t = PyUnicode_DecodeUTF8(p, e - p, "replace"); if (!t || PyList_Append(l, t)) { Py_XDECREF(t); Py_CLEAR(l); break; } Py_DECREF(t); }
+    free(notes);
+    return l;
+}
+static PyObject *py_graph_in(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"data", "path", "format", "names", "append", "options", NULL};
+    Py_buffer d; const char *path, *format; PyObject *names = Py_None, *opts = Py_None; int append = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "y*ss|OpO", kwlist, &d, &path, &format, &names, &append, &opts)) return NULL;
+    W5FileOpt o; PyWriteOpts wo;
+    const int f = w5_file_format(format, NULL);
+    if (!f || f >= W5FILE_DOT) { PyBuffer_Release(&d); return PyErr_Format(PyExc_ValueError, "'%s' is not read: graphml, node-link, mtx, nested, newick, nexus", format); }
+    if (graph_opts(names, &o) || parse_write_opts(opts, &wo)) { PyBuffer_Release(&d); return NULL; }
+    W5Keep keep = {0}; W5In cols[2], *in = NULL;
+    uint32_t n = 0; char err[512] = "", *notes = NULL; int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = w5_graph_parse(f, (const uint8_t *)d.buf, (uint64_t)d.len, &o, cols, &n, &keep, &notes, err, sizeof err);
+    if (!rc && append) {
+        W5Many *s = w5set_open(path, 2, err, sizeof err);
+        rc = s ? reorder_in_to_table(s, cols, n, &in, err, sizeof err) : -1;
+        if (s) w5set_close(s);
+        if (!rc) rc = w5_append(path, in, n, &wo.w, NULL, err, sizeof err);
+    } else if (!rc) rc = w5_write(path, cols, n, &wo.w, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    free(in); w5b_keep_free(&keep); free_write_opts(&wo); PyBuffer_Release(&d);
+    if (rc) { free(notes); set_vcol_err(err); return NULL; }
+    return graph_notes(notes);
+}
+static PyObject *py_graph_out(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "format", "column", "start", "count", "names", NULL};
+    const char *path, *format, *column = NULL; unsigned long long start = 0; long long count = -1; PyObject *names = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|zKLO", kwlist, &path, &format, &column, &start, &count, &names)) return NULL;
+    W5FileOpt o;
+    const int f = w5_file_format(format, NULL);
+    if (!f) return PyErr_Format(PyExc_ValueError, "'%s' is none of graphml, node-link, mtx, nested, newick, nexus, dot, edges, nodes, parents", format);
+    if (graph_opts(names, &o)) return NULL;
+    char err[512] = "", *notes = NULL; uint8_t *text = NULL; uint64_t n = 0; int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    W5Many *s = w5set_open(path, 2, err, sizeof err);
+    const int64_t c = s ? w5_file_column(s, f, column, err, sizeof err) : -1;
+    if (c >= 0) rc = w5_graph_print(f, s, (uint32_t)c, start, count >= 0 ? (uint64_t)count : start < w5set_rows(s) ? w5set_rows(s) - start : 0, &o, &text, &n, &notes, err, sizeof err);
+    if (s) w5set_close(s);
+    Py_END_ALLOW_THREADS
+    if (rc) { free(notes); set_vcol_err(err); return NULL; }
+    PyObject *t = PyBytes_FromStringAndSize((const char *)text, (Py_ssize_t)n), *l = graph_notes(notes);
+    free(text);
+    if (!t || !l) { Py_XDECREF(t); Py_XDECREF(l); return NULL; }
+    return Py_BuildValue("(NN)", t, l);
+}
+/* numbers without nulls: a memoryview, which numpy takes without a copy. format: as in struct */
+static PyObject *arrays_view(const void *p, uint64_t n, int w, const char *format) {
+    PyObject *b = PyBytes_FromStringAndSize((const char *)p, (Py_ssize_t)(n * (uint64_t)w)), *m = b ? PyMemoryView_FromObject(b) : NULL, *o = m ? PyObject_CallMethod(m, "cast", "s", format) : NULL;
+    Py_XDECREF(b); Py_XDECREF(m);
+    return o;
+}
+/* v, or with nulls a list with None in their places. Takes v */
+static PyObject *arrays_nulls(PyObject *v, const uint8_t *valid, uint64_t n) {
+    int nulls = 0;
+    for (uint64_t r = 0; valid && r < n; r++) nulls |= !valid[r];
+    if (!v || !nulls) return v;
+    PyObject *l = PyObject_CallMethod(v, "tolist", NULL);
+    Py_DECREF(v);
+    for (uint64_t r = 0; l && r < n; r++) if (!valid[r]) { Py_INCREF(Py_None); if (PyList_SetItem(l, (Py_ssize_t)r, Py_None)) Py_CLEAR(l); }
+    return l;
+}
+static PyObject *arrays_texts(const uint8_t *b, const uint64_t *e, const uint8_t *valid, uint64_t n) {
+    PyObject *l = PyList_New((Py_ssize_t)n);
+    for (uint64_t r = 0; l && r < n; r++) {
+        const uint64_t a = r ? e[r - 1] : 0;
+        PyObject *t = Py_None;
+        if (valid && !valid[r]) Py_INCREF(Py_None);
+        else t = PyUnicode_DecodeUTF8(e[r] > a ? (const char *)b + a : "", (Py_ssize_t)(e[r] - a), "surrogatepass");
+        if (!t) { Py_CLEAR(l); break; }
+        PyList_SET_ITEM(l, (Py_ssize_t)r, t);
+    }
+    return l;
+}
+/* a column as parse_one_col takes it, with its exact type: numbers {"kind", "values"}, texts a list */
+static PyObject *arrays_col(const W5In *c) {
+    static const struct { char k; int w; const char *f, *name; } num[] = {{'i', 1, "b", "i8"}, {'i', 2, "h", "i16"}, {'i', 4, "i", "i32"}, {'i', 8, "q", "i64"}, {'u', 1, "B", "u8"}, {'u', 2, "H", "u16"}, {'u', 4, "I", "u32"}, {'u', 8, "Q", "u64"}, {'f', 4, "f", "f32"}, {'f', 8, "d", "f64"}, {'b', 1, "?", "bool"}};
+    PyObject *v, *l;
+    if (c->kind == W5I_NUMBERS) {
+        size_t z = 0;
+        while (z < 11 && (num[z].k != c->nk || num[z].w != c->nw)) z++;
+        if (z == 11) return PyErr_Format(PyExc_TypeError, "a field of numbers of the type %c%d is not given as an array", c->nk, 8 * c->nw);
+        v = arrays_nulls(arrays_view(c->values, c->rows, c->nw, num[z].f), c->valid, c->rows);
+        return v ? Py_BuildValue("{s:s,s:N}", "kind", num[z].name, "values", v) : NULL;
+    }
+    if (c->kind == W5I_LABELS) {
+        if (!(l = arrays_texts(c->lbytes, c->lends, NULL, c->nlevels))) return NULL;
+        if (!(v = arrays_nulls(arrays_view(c->codes, c->rows, 4, "I"), c->valid, c->rows))) { Py_DECREF(l); return NULL; }
+        return Py_BuildValue("{s:s,s:N,s:N,s:O}", "kind", "labels", "levels", l, "values", v, "ordered", c->ordered ? Py_True : Py_False);
+    }
+    if (c->kind != W5I_TEXT && c->kind != W5I_DOCS) return PyErr_Format(PyExc_TypeError, "a field of kind %d is not given as an array", c->kind);
+    if (!(l = arrays_texts(c->bytes, c->ends, c->valid, c->rows))) return NULL;
+    return c->kind == W5I_DOCS ? Py_BuildValue("{s:s,s:N}", "kind", "json", "values", l) : l;
+}
+static int arrays_put(PyObject *d, const char *key, PyObject *o) { const int bad = !o || PyDict_SetItemString(d, key, o); Py_XDECREF(o); return bad ? -1 : 0; }
+static int arrays_fields(PyObject *d, const char *key, const W5In *f, uint32_t n) {
+    PyObject *o = PyDict_New();
+    for (uint32_t k = 0; o && k < n; k++) {
+        PyObject *nm = PyUnicode_DecodeUTF8((const char *)f[k].name, (Py_ssize_t)f[k].name_len, "surrogatepass"), *v = nm ? arrays_col(&f[k]) : NULL;
+        if (!v || PyDict_SetItem(o, nm, v)) Py_CLEAR(o);
+        Py_XDECREF(nm); Py_XDECREF(v);
+    }
+    return arrays_put(d, key, o);
+}
+static PyObject *arrays_dict(const W5In *c) {
+    PyObject *d = PyDict_New();
+    int bad = !d;
+#define PUT(key, p, n, w, f) do { if (!bad && (p)) bad = arrays_put(d, key, arrays_view(p, n, w, f)); } while (0)
+#define COL(key, x) do { if (!bad && (x)) bad = arrays_put(d, key, arrays_col(x)); } while (0)
+    if (!bad && c->kind == W5I_TREE) {
+        const W5TreeIn *t = c->tree; const uint64_t n = c->rows ? c->ends[c->rows - 1] : 0;
+        bad = arrays_put(d, "kind", PyUnicode_FromString("tree"));
+        PUT("ends", c->ends, c->rows, 8, "Q"); PUT("parent", t->parent, n, 8, "q"); PUT("slot", t->slot, n, 8, "Q");
+        COL("node_kind", t->kind); COL("node_key", t->key);
+        if (!bad) bad = arrays_fields(d, "nodes", t->fields, t->nfields) || arrays_put(d, "many", PyBool_FromLong(t->many));
+    } else if (!bad) {
+        const W5GraphIn *g = c->graph; const uint64_t m = c->rows ? g->edge_ends[c->rows - 1] : 0;
+        bad = arrays_put(d, "kind", PyUnicode_FromString("graph"));
+        PUT("node_ends", g->node_ends, c->rows, 8, "Q"); PUT("edge_ends", g->edge_ends, c->rows, 8, "Q");
+        if (g->given == W5G_MEMBERS) {
+            const uint64_t q = m ? g->member_ends[m - 1] : 0;
+            PUT("member_ends", g->member_ends, m, 8, "Q"); PUT("member", g->member, q, 8, "q"); PUT("side", g->side, q, 1, "B");
+            if (!bad) bad = arrays_fields(d, "members", g->member_fields, g->n_member_fields);
+        } else { PUT("source", g->source, m, 8, "q"); PUT("target", g->target, m, 8, "q"); }
+        if (!bad) bad = arrays_put(d, "directed", g->directed == W5G_MIXED ? arrays_view(g->mixed, m, 1, "?") : PyBool_FromLong(g->directed == W5G_DIRECTED));
+        COL("node_kind", g->node_kind); COL("node_key", g->node_key); COL("edge_kind", g->edge_kind); COL("edge_key", g->edge_key);
+        if (!bad) bad = arrays_fields(d, "nodes", g->node_fields, g->n_node_fields) || arrays_fields(d, "edges", g->edge_fields, g->n_edge_fields);
+    }
+#undef PUT
+#undef COL
+    if (!bad && c->valid) bad = arrays_put(d, "valid", arrays_view(c->valid, c->rows, 1, "?"));
+    if (bad) { Py_XDECREF(d); return NULL; }
+    return d;
+}
+static PyObject *py_graph_arrays(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
+    static char *kwlist[] = {"path", "column", "start", "count", NULL};
+    const char *path, *column = NULL; unsigned long long start = 0; long long count = -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zKL", kwlist, &path, &column, &start, &count)) return NULL;
+    char err[512] = ""; int rc = -1; W5In in; W5Keep keep = {0}; W5Many *s;
+    Py_BEGIN_ALLOW_THREADS
+    s = w5set_open(path, 2, err, sizeof err);
+    const int64_t c = s ? w5_file_column(s, W5FILE_DOT, column, err, sizeof err) : -1;      /* of trees or graphs */
+    if (c >= 0) {
+        const uint64_t have = w5set_rows(s), n = count >= 0 ? (uint64_t)count : start < have ? have - start : 0;
+        if (start > have || n > have - start) snprintf(err, sizeof err, "rows out of range");
+        else {
+            uint64_t *rows = (uint64_t *)keep_alloc(&keep, (size_t)n * 8 + 8);
+            for (uint64_t r = 0; rows && r < n; r++) rows[r] = start + r;
+            rc = rows ? w5set_arrays(s, (uint32_t)c, rows, n, &in, &keep, err, sizeof err) : -1;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyObject *d = NULL;
+    if (rc) set_vcol_err(err); else d = arrays_dict(&in);
+    w5b_keep_free(&keep);
+    if (s) w5set_close(s);
+    return d;
+}
+
 static PyObject *py_append_file(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
     static char *kwlist[] = {"path", "src", "from_fmt", "options", NULL};
     const char *path = NULL, *src = NULL, *from_fmt = NULL;
@@ -5937,6 +6121,9 @@ static PyMethodDef module_methods[] = {
     {"dump", (PyCFunction)py_dump, METH_VARARGS | METH_KEYWORDS, "Dump a table to CSV or JSON Lines, optionally filtered."},
     {"advise", (PyCFunction)py_advise, METH_VARARGS, "Advise whether a container should be compacted."},
     {"verify_file", (PyCFunction)py_verify_file, METH_VARARGS, "Verify a file, or a container generation chain."},
+    {"graph_in", (PyCFunction)py_graph_in, METH_VARARGS | METH_KEYWORDS, "graph_in(data, path, format, names=None, append=False, options=None) -> notes. A text with trees or graphs -> a file."},
+    {"graph_out", (PyCFunction)py_graph_out, METH_VARARGS | METH_KEYWORDS, "graph_out(path, format, column=None, start=0, count=-1, names=None) -> (text, notes)"},
+    {"graph_arrays", (PyCFunction)py_graph_arrays, METH_VARARGS | METH_KEYWORDS, "graph_arrays(path, column=None, start=0, count=-1) -> trees or graphs as arrays, as write takes them."},
     {"append_file", (PyCFunction)py_append_file, METH_VARARGS | METH_KEYWORDS, "Append rows from a CSV or JSON Lines file."},
     {"update_file", (PyCFunction)py_update_file, METH_VARARGS | METH_KEYWORDS, "Update rows from a CSV or JSON Lines file."},
     {"append_columns_file", (PyCFunction)py_append_columns_file, METH_VARARGS | METH_KEYWORDS, "Append columns from a CSV or JSON Lines file."},

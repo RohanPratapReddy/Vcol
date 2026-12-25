@@ -129,6 +129,8 @@ static inline int string(P *s, uint64_t *a, uint64_t *b) {
 static inline int number(P *s, uint64_t at) {
     const uint8_t *q = s->p;
     int neg = 0, real = 0;
+    static const struct { const char *w; double v; } odd[] = {{"NaN", NAN}, {"Infinity", INFINITY}, {"-Infinity", -INFINITY}};
+    for (int k = 0; s->d->loose && k < 3; k++) { const size_t n = strlen(odd[k].w); if ((size_t)(s->e - q) >= n && !memcmp(q, odd[k].w, n)) { s->d->node[at].t = WJ_FLOAT; s->d->node[at].v.f = odd[k].v; s->p += n; return 0; } }
     if (q < s->e && *q == '-') { q++; neg = 1; }
     if (q >= s->e || *q < '0' || *q > '9') return wj_fail(s, "bad value");
     if (*q == '0') q++; else while (q < s->e && *q >= '0' && *q <= '9') q++;
@@ -157,52 +159,60 @@ static inline int number(P *s, uint64_t at) {
     s->p = q;
     return 0;
 }
-static inline int wj_value(P *s) {
+static inline int wj_key(P *s) {
     space(s);
-    if (s->p >= s->e) return wj_fail(s, "missing value");
-    if (++s->depth > 1000) return wj_fail(s, "nested too deep");
-    uint8_t c = *s->p;
-    uint64_t at;
-    if (c == '{' || c == '[') {
-        int obj = c == '{';
-        at = add(s->d, obj ? WJ_OBJ : WJ_ARR);
-        s->p++;
-        space(s);
-        uint32_t n = 0;
-        if (s->p < s->e && *s->p == (obj ? '}' : ']')) s->p++;
-        else
-            for (;;) {
-                if (obj) {
-                    space(s);
-                    if (s->p >= s->e || *s->p != '"') return wj_fail(s, "a key must be a string");
-                    uint64_t k = add(s->d, WJ_STR), a, b;
-                    if (string(s, &a, &b)) return -1;
-                    s->d->node[k].v.s.a = a; s->d->node[k].v.s.b = b;
-                    space(s);
-                    if (s->p >= s->e || *s->p != ':') return wj_fail(s, "missing ':'");
-                    s->p++;
-                    n++;
-                }
-                if (wj_value(s)) return -1;
-                n++;
-                space(s);
-                if (s->p < s->e && *s->p == ',') { s->p++; continue; }
-                if (s->p < s->e && *s->p == (obj ? '}' : ']')) { s->p++; break; }
-                return wj_fail(s, obj ? "missing ',' or '}'" : "missing ',' or ']'");
-            }
-        s->d->node[at].n = n;
-        s->d->node[at].end = s->d->nnode;
-    } else if (c == '"') {
-        at = add(s->d, WJ_STR);
-        uint64_t a, b;
-        if (string(s, &a, &b)) return -1;
-        s->d->node[at].v.s.a = a; s->d->node[at].v.s.b = b;
-    } else if (s->e - s->p >= 4 && !memcmp(s->p, "null", 4)) { add(s->d, WJ_NULL); s->p += 4; }
-    else if (s->e - s->p >= 4 && !memcmp(s->p, "true", 4)) { add(s->d, WJ_TRUE); s->p += 4; }
-    else if (s->e - s->p >= 5 && !memcmp(s->p, "false", 5)) { add(s->d, WJ_FALSE); s->p += 5; }
-    else { at = add(s->d, WJ_NULL); if (number(s, at)) return -1; }
-    s->depth--;
+    if (s->p >= s->e || *s->p != '"') return wj_fail(s, "a key must be a string");
+    uint64_t k = add(s->d, WJ_STR), a, b;
+    if (string(s, &a, &b)) return -1;
+    s->d->node[k].v.s.a = a; s->d->node[k].v.s.b = b;
+    space(s);
+    if (s->p >= s->e || *s->p != ':') return wj_fail(s, "missing ':'");
+    s->p++;
     return 0;
+}
+/* no call of itself: while a list or an object is open, its end holds the number of the one around it */
+static inline int wj_value(P *s) {
+    uint64_t up = UINT64_MAX;
+    const int most = s->d->deep ? s->d->deep : 1000;
+    for (;;) {
+        space(s);
+        if (s->p >= s->e) return wj_fail(s, "missing value");
+        if (s->depth >= most) return wj_fail(s, "nested too deep");
+        const uint8_t c = *s->p;
+        if (c == '{' || c == '[') {
+            const int obj = c == '{';
+            const uint64_t at = add(s->d, obj ? WJ_OBJ : WJ_ARR);
+            s->d->node[at].n = 0;
+            s->p++;
+            space(s);
+            if (s->p < s->e && *s->p == (obj ? '}' : ']')) { s->p++; s->d->node[at].end = s->d->nnode; }
+            else {
+                s->d->node[at].end = up; up = at; s->depth++;
+                if (obj && wj_key(s)) return -1;
+                continue;
+            }
+        } else if (c == '"') {
+            const uint64_t at = add(s->d, WJ_STR);
+            uint64_t a, b;
+            if (string(s, &a, &b)) return -1;
+            s->d->node[at].v.s.a = a; s->d->node[at].v.s.b = b;
+        } else if (s->e - s->p >= 4 && !memcmp(s->p, "null", 4)) { add(s->d, WJ_NULL); s->p += 4; }
+        else if (s->e - s->p >= 4 && !memcmp(s->p, "true", 4)) { add(s->d, WJ_TRUE); s->p += 4; }
+        else if (s->e - s->p >= 5 && !memcmp(s->p, "false", 5)) { add(s->d, WJ_FALSE); s->p += 5; }
+        else { const uint64_t at = add(s->d, WJ_NULL); if (number(s, at)) return -1; }
+        for (;;) {                                                    /* a value is complete: the next one, or the end of what is around it */
+            if (up == UINT64_MAX) return 0;
+            WJNode *q = &s->d->node[up];
+            const int obj = q->t == WJ_OBJ;
+            q->n += obj ? 2 : 1;
+            space(s);
+            if (s->p < s->e && *s->p == ',') { s->p++; if (obj && wj_key(s)) return -1; break; }
+            if (s->p >= s->e || *s->p != (obj ? '}' : ']')) return wj_fail(s, obj ? "missing ',' or '}'" : "missing ',' or ']'");
+            s->p++; s->depth--;
+            const uint64_t around = q->end;
+            q->end = s->d->nnode; up = around;
+        }
+    }
 }
 int64_t wj_parse(WJDoc *d, const uint8_t *p, uint64_t n) {
     P s = {d, p, p + n, 0};
@@ -311,7 +321,8 @@ void wj_float(double x, WJBuf *out) {
     }
     wjb_put(out, o, (uint64_t)n);
 }
-int wj_dump(const WJDoc *d, uint64_t i, int ascii, WJBuf *out) {
+static int wj_out(const WJDoc *d, uint64_t i, int ascii, WJBuf *out, int depth) {
+    if (depth > 1000) return -1;
     const WJNode *q = &d->node[i];
     char t[32];
     switch (q->t) {
@@ -320,12 +331,12 @@ int wj_dump(const WJDoc *d, uint64_t i, int ascii, WJBuf *out) {
     case WJ_TRUE: wjb_put(out, "true", 4); return 0;
     case WJ_INT: { int n = snprintf(t, sizeof t, "%lld", (long long)q->v.i); wjb_put(out, t, (uint64_t)n); return 0; }
     case WJ_BIG: wjb_put(out, d->text + q->v.s.a, q->v.s.b); return 0;
-    case WJ_FLOAT: if (!isfinite(q->v.f)) return -1; wj_float(q->v.f, out); return 0;          /* allow_nan=False */
+    case WJ_FLOAT: if (!d->loose && !isfinite(q->v.f)) return -1; wj_float(q->v.f, out); return 0;          /* allow_nan=False */
     case WJ_STR: return wj_quote(d->text + q->v.s.a, q->v.s.b, ascii, out);
     case WJ_ARR: {
         wjb_put(out, "[", 1);
         uint64_t c = i + 1;
-        for (uint32_t k = 0; k < q->n; k++) { if (k) wjb_put(out, ",", 1); if (wj_dump(d, c, ascii, out)) return -1; c = d->node[c].end; }
+        for (uint32_t k = 0; k < q->n; k++) { if (k) wjb_put(out, ",", 1); if (wj_out(d, c, ascii, out, depth + 1)) return -1; c = d->node[c].end; }
         wjb_put(out, "]", 1);
         return 0;
     }
@@ -338,7 +349,7 @@ int wj_dump(const WJDoc *d, uint64_t i, int ascii, WJBuf *out) {
             if (k) wjb_put(out, ",", 1);
             rc = wj_quote(d->text + d->node[keys[k]].v.s.a, d->node[keys[k]].v.s.b, ascii, out);
             wjb_put(out, ":", 1);
-            if (!rc) rc = wj_dump(d, vals[k], ascii, out);
+            if (!rc) rc = wj_out(d, vals[k], ascii, out, depth + 1);
         }
         wjb_put(out, "}", 1);
         free(keys); free(vals);
@@ -347,3 +358,4 @@ int wj_dump(const WJDoc *d, uint64_t i, int ascii, WJBuf *out) {
     }
     return -1;
 }
+int wj_dump(const WJDoc *d, uint64_t i, int ascii, WJBuf *out) { return wj_out(d, i, ascii, out, 0); }

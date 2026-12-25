@@ -5,7 +5,7 @@ static int c_paste(CArgs *a) {
     char *at, err[512] = "";
     VuBatch b;
     uint64_t made;
-    int rc = c_load(a->pos[1], c_opt(a, "from"), &b);
+    int rc = c_load(a->pos[1], c_opt(a, "from"), &b, a);
     if (rc) return rc;
     if (!(rc = c_table(a, a->pos[0], &at))) {
         W5Write w = c_write(a, &made);

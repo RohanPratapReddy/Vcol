@@ -1,6 +1,7 @@
 """Thin Python wrapper over the compiled `_vcol` C extension (pyport.c + vcol.c)."""
 import io
 import json
+import warnings
 
 try:
     from . import _vcol
@@ -107,6 +108,67 @@ class VColWriter(_vcol.Writer):
             for piece in iter(lambda: src.read(chunk), b"") if hasattr(src, "read") else src:
                 self.more(col, piece)
         self.end()
+
+
+def _warn(notes):
+    for n in notes:
+        warnings.warn(n, stacklevel=3)
+
+
+def _format_of(name):
+    ends = {"graphml": "graphml", "mtx": "mtx", "nwk": "newick", "newick": "newick", "tree": "newick", "nex": "nexus", "nexus": "nexus", "nxs": "nexus"}
+    parts = name.lower().split(".")
+    if len(parts) > 1 and parts[-1] in ("gz", "zst"):
+        parts.pop()
+    if len(parts) < 2 or parts[-1] not in ends:
+        raise ValueError("%s: its name does not say the format" % name)
+    return ends[parts[-1]]
+
+
+def _escaped(attributes, taken, means=("kind",)):
+    """An attribute with a name that means something gets a $ before it, as Vcol does it. means: these names have that meaning on purpose, when their values allow it."""
+    out = {}
+    for k, v in attributes.items():
+        if not isinstance(k, str):
+            raise TypeError("the name of an attribute is a text, not %r" % (k,))
+        out["$" + k if k.lstrip("$") in taken or (k[:1] == "$" and k.lstrip("$") in means) else k] = v
+    return out
+
+
+def _node_link(g):
+    about = dict(g.graph)
+    own = dict(about.pop("vcol", None) or {}, escaped=True)
+    edges, means = [], ("kind", "id") if own.get("edge ids") else ("kind",)
+    for e in g.edges(keys=True, data=True) if g.is_multigraph() else g.edges(data=True):
+        x = _escaped(e[-1], ("source", "target"), means)
+        if g.is_multigraph():
+            x["key"] = e[2]
+        edges.append(dict(x, source=e[0], target=e[1]))
+    return {"directed": g.is_directed(), "multigraph": g.is_multigraph(), "vcol": own, "graph": about, "nodes": [dict(_escaped(a, ("id",)), id=n) for n, a in g.nodes(data=True)], "edges": edges}
+
+
+def _of_node_link(networkx, d):
+    own = d.get("vcol") or {}
+    many = d["multigraph"]
+    g = getattr(networkx, ("Multi" if many else "") + ("DiGraph" if d["directed"] else "Graph"))()
+    g.graph.update(d["graph"])
+    kept = {k: v for k, v in own.items() if k not in ("escaped", "numbered")}
+    if kept:
+        g.graph["vcol"] = kept
+
+    def rest(x, taken):
+        return {k[1:] if own.get("escaped") and k[:1] == "$" and k.lstrip("$") in taken and x.get(k[1:]) is None else k: v for k, v in x.items() if v is not None}
+
+    for x in d["nodes"]:
+        n = x.pop("id")
+        g.add_node(n, **rest(x, ("id", "kind")))
+    for x in d["edges"]:
+        s, t = x.pop("source"), x.pop("target")
+        if many:
+            g.add_edge(s, t, x.pop("key", None), **rest(x, ("source", "target", "kind", "id")))
+        else:
+            g.add_edge(s, t, **rest(x, ("source", "target", "kind", "id")))
+    return g
 
 
 class VColio:
@@ -549,6 +611,91 @@ class VColio:
     @staticmethod
     def convert(src, dst, from_fmt=None, to_fmt=None, **options):
         return _vcol.convert(src, dst, from_fmt, to_fmt, options or None)
+
+    # ---- trees and graphs of other programs. Inside the file there is only Vcol's own layout
+    @classmethod
+    def from_graph(cls, source, path, format=None, append=False, names=None, directed=None, strict=False, **options):
+        """Trees or graphs of another program into a file: the column "graph" or "tree", one row for each, and "about" with what belongs to the whole of it.
+
+        source: the name of a file, or its content as bytes; .gz and .zst are opened. format: "graphml", "node-link" (JSON of NetworkX and D3), "mtx" (Matrix Market), "nested" (JSON
+        objects with "children"), "newick" or "nexus"; None: by the ending of the name. names: {"id", "source", "target", "nodes", "edges", "children", "name", "length": the name that is
+        used there}. directed: where the text does not say it. What had to be changed or left out comes as a warning, or with strict as an error. Nothing in such a file is run or fetched."""
+        if not isinstance(source, (bytes, bytearray, memoryview)):
+            format = format or _format_of(str(source))
+            with open(source, "rb") as f:
+                source = f.read()
+        elif format is None:
+            raise ValueError("bytes need a format")
+        _warn(_vcol.graph_in(source, str(path), format, dict(names or {}, directed=directed, strict=strict), append, options or None))
+        return cls(path)
+
+    def to_graph(self, format, out_path=None, column=None, row=None, names=None, strict=False):
+        """Trees or graphs as a text for other programs: the formats of from_graph, and "dot", "edges", "nodes", "parents" (CSV). column: None is the only one that fits; row: one
+        of them, None: all. -> the text, or None when it goes to out_path."""
+        text, notes = _vcol.graph_out(self._require_path(), format, column, row or 0, -1 if row is None else 1, dict(names or {}, strict=strict))
+        _warn(notes)
+        if out_path is None:
+            return text.decode("utf-8")
+        with open(out_path, "wb") as f:
+            f.write(text)
+
+    def graph_arrays(self, column=None, row=None):
+        """Trees or graphs as arrays, all rows together or one: a dict that create() and append() take again. Whole numbers are memoryviews, which numpy.asarray takes without a copy;
+        fields are {"kind": type, "values": ..}, texts lists. Changes that wait in the file are in it."""
+        return _vcol.graph_arrays(self._require_path(), column, row or 0, -1 if row is None else 1)
+
+    @classmethod
+    def from_networkx(cls, graphs, path, append=False, **options):
+        """One graph of NetworkX, or a list of them, into a file. Attributes become fields: numbers, texts, True and False, None, and lists and dicts of them; anything else is an error."""
+        text = "\n".join(json.dumps(_node_link(g)) for g in (graphs if isinstance(graphs, (list, tuple)) else [graphs]))
+        return cls.from_graph(text.encode(), path, "node-link", append, **options)
+
+    def to_networkx(self, column=None, row=0):
+        """One graph as a graph of NetworkX. Fields without a value are left out. Edges with any number of nodes become nodes with "vcol:edge", which from_networkx turns back."""
+        import networkx
+        return _of_node_link(networkx, json.loads(self.to_graph("node-link", None, column, row)))
+
+    @classmethod
+    def from_scipy(cls, matrix, path, weight="weight", directed=True, append=False, **options):
+        """A sparse matrix of SciPy: an edge from its row to its column for each entry that is stored. directed=False: the matrix is symmetric, and its lower half is taken."""
+        m = matrix.tocoo()
+        n, k = m.shape
+        s, d, v = m.row, m.col, m.data
+        if not directed:
+            if n != k:
+                raise ValueError("a matrix without directions is square")
+            keep = s >= d
+            s, d, v = d[keep], s[keep], v[keep]
+        spec = {"kind": "graph", "node_ends": [n if n == k else n + k], "edge_ends": [len(s)], "source": s.astype("int64"), "target": d.astype("int64") + (0 if n == k else n), "directed": bool(directed),
+                "edges": {weight: {"kind": {"b": "bool"}.get(v.dtype.kind, v.dtype.kind + str(8 * v.dtype.itemsize)), "values": v}}}
+        if n != k:
+            spec["node_kind"] = {"kind": "labels", "levels": ["row", "column"], "values": [0] * n + [1] * k}
+        if append:
+            cls(path).append({"graph": spec}, **options)
+            return cls(path)
+        return cls.create(path, {"graph": spec}, **options)
+
+    def to_scipy(self, column=None, row=0, weight="weight"):
+        """One graph as a sparse matrix of SciPy (coo_array): the field weight of each edge, or 1 without such a field. Edges without a direction stand there both ways."""
+        import numpy
+        import scipy.sparse
+        a = self.graph_arrays(column, row)
+        if a["kind"] != "graph" or "source" not in a:
+            raise ValueError("a matrix needs a graph whose edges join two nodes")
+        s, d, n = numpy.asarray(a["source"]), numpy.asarray(a["target"]), a["node_ends"][0] if len(a["node_ends"]) else 0
+        f = a["edges"].get(weight)
+        if isinstance(f, dict) and None in f["values"]:
+            raise ValueError("%r is null on some edges" % weight)
+        v = numpy.asarray(f["values"]) if isinstance(f, dict) and f["kind"] != "json" else numpy.ones(len(s))
+        if a["directed"] is not True:
+            both = (s != d) & (numpy.ones(len(s), bool) if a["directed"] is False else ~numpy.asarray(a["directed"]))
+            s, d, v = numpy.concatenate([s, d[both]]), numpy.concatenate([d, s[both]]), numpy.concatenate([v, v[both]])
+        k = a.get("node_kind") or {"levels": [], "values": []}
+        k = [k["levels"][c] for c in k["values"]]
+        rows = k.count("row")
+        if rows and k == ["row"] * rows + ["column"] * (n - rows) and (not len(s) or (s.max() < rows and d.min() >= rows)):
+            return scipy.sparse.coo_array((v, (s, d - rows)), shape=(rows, n - rows))
+        return scipy.sparse.coo_array((v, (s, d)), shape=(n, n))
 
     # ---- container / FEC5 / repair
     def is_container(self):

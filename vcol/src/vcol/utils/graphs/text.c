@@ -2,32 +2,45 @@
  * fields are found from all values of the column, or given. The text only says what the values are: nothing in it is ever called. Part of vcol.c, after nested.c. */
 
 typedef struct { uint8_t t; uint64_t a, b; } NjCell;                    /* WJ_*: INT and FLOAT their 8 bytes in a; STR, BIG, OBJ: b bytes at a in the text of the part (OBJ: JSON of an array or object) */
-typedef struct { uint8_t *name; uint32_t nl; uint32_t kinds; NjCell *c; uint64_t n, cap; int used; } NjCol;     /* rows behind n are null */
-typedef struct { NjCol *f; uint32_t n, cap; W5Map names; WJBuf text; uint64_t rows; } NjPart;
+typedef struct { uint8_t *name; uint32_t nl; uint32_t kinds; NjCell *c; uint64_t n, cap; int used; char type[8]; } NjCol;     /* rows behind n are null. type: "", or what the source says */
+/* marked: made from another format (files.c). What has a meaning is then called \1id, \1source .., and every other name is a field */
+typedef struct { NjCol *f; uint32_t n, cap; W5Map names; WJBuf text; uint64_t rows; int marked, bad; } NjPart;             /* bad: a value nested too deep to be written as one */
+#define NJ_DEEP (1 << 21)                                              /* how deep a tree may be as JSON; every level is a list and an object */
 static void *nj_grow(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) abort(); return p; }
 static const char *const NJ_KIND[] = {"tree", "graph", "machine"};
 
 static void nj_free(NjPart *p) { for (uint32_t k = 0; k < p->n; k++) { free(p->f[k].name); free(p->f[k].c); } free(p->f); free(p->text.p); w5map_free(&p->names); }
 static int nj_name_is(const WJDoc *d, uint64_t key, const char *name, size_t n) { return d->node[key].v.s.b == n && !memcmp(d->text + d->node[key].v.s.a, name, n); }
-static void nj_put(NjPart *p, const uint8_t *name, uint64_t nl, const WJDoc *d, uint64_t v) {
+/* the column with this name, made when it is not there */
+static uint32_t nj_named(NjPart *p, const void *name, uint64_t nl) {
     int added = 0;
-    const uint64_t k = (uint64_t)w5map_put(&p->names, name, nl, &added);
+    const uint32_t k = (uint32_t)w5map_put(&p->names, (const uint8_t *)name, nl, &added);
     if (added) {
         if (p->n == p->cap) { p->cap = p->cap * 2 + 16; p->f = (NjCol *)nj_grow(p->f, p->cap * sizeof *p->f); }
         memset(&p->f[p->n], 0, sizeof *p->f);
-        p->f[p->n].name = (uint8_t *)edit_xmalloc(nl + 1); memcpy(p->f[p->n].name, name, nl); p->f[p->n++].nl = (uint32_t)nl;
+        p->f[p->n].name = (uint8_t *)edit_xmalloc(nl + 1); if (nl) memcpy(p->f[p->n].name, name, nl);
+        p->f[p->n++].nl = (uint32_t)nl;
     }
+    return k;
+}
+/* the cell of a row that is there; b bytes at v for STR, BIG and OBJ, else the 8 bytes a */
+static void nj_set(NjPart *p, uint32_t k, uint64_t row, uint8_t t, uint64_t a, const void *v, uint64_t b) {
     NjCol *c = &p->f[k];
+    NjCell e = {t, a, 0};
+    if (t == WJ_NULL) return;
+    if (t == WJ_STR || t == WJ_BIG || t == WJ_OBJ) { e.a = p->text.n; e.b = b; wjb_put(&p->text, v, b); }
+    if (row >= c->cap) { c->cap = row * 2 + 16; c->c = (NjCell *)nj_grow(c->c, c->cap * sizeof *c->c); }
+    while (c->n <= row) c->c[c->n++] = (NjCell){WJ_NULL, 0, 0};
+    c->c[row] = e; c->kinds |= 1u << t;
+}
+static void nj_put(NjPart *p, const uint8_t *name, uint64_t nl, const WJDoc *d, uint64_t v) {
+    const uint32_t k = nj_named(p, name, nl);
     const WJNode *x = &d->node[v];
-    NjCell e = {x->t, 0, 0};
-    if (x->t == WJ_INT) memcpy(&e.a, &x->v.i, 8);
-    else if (x->t == WJ_FLOAT) memcpy(&e.a, &x->v.f, 8);
-    else if (x->t == WJ_STR || x->t == WJ_BIG) { e.a = p->text.n; e.b = x->v.s.b; wjb_put(&p->text, d->text + x->v.s.a, x->v.s.b); }
-    else if (x->t == WJ_ARR || x->t == WJ_OBJ) { e.t = WJ_OBJ; e.a = p->text.n; wj_dump(d, v, 1, &p->text); e.b = p->text.n - e.a; }
-    if (x->t == WJ_NULL) return;
-    if (p->rows > c->cap) { c->cap = p->rows * 2 + 16; c->c = (NjCell *)nj_grow(c->c, c->cap * sizeof *c->c); }
-    while (c->n < p->rows - 1) c->c[c->n++] = (NjCell){WJ_NULL, 0, 0};
-    c->c[c->n++] = e; c->kinds |= 1u << e.t;
+    uint64_t a = 0;
+    if (x->t == WJ_INT) memcpy(&a, &x->v.i, 8); else if (x->t == WJ_FLOAT) memcpy(&a, &x->v.f, 8);
+    if (x->t == WJ_STR || x->t == WJ_BIG) nj_set(p, k, p->rows - 1, x->t, 0, d->text + x->v.s.a, x->v.s.b);
+    else if (x->t == WJ_ARR || x->t == WJ_OBJ) { WJBuf b = {0}; p->bad |= wj_dump(d, v, 1, &b) != 0; nj_set(p, k, p->rows - 1, WJ_OBJ, 0, b.p, b.n); free(b.p); }
+    else nj_set(p, k, p->rows - 1, x->t, a, NULL, 0);
 }
 /* the members of an object -> one row. but: a member that is no value (its node in *found). 0, or -1: not an object */
 static int nj_row(NjPart *p, const WJDoc *d, uint64_t obj, const char *but, uint64_t *found) {
@@ -48,6 +61,10 @@ static NjCell nj_at(const NjCol *c, uint64_t r) { return c && r < c->n ? c->c[r]
 static NjCol *nj_find(NjPart *p, const char *name) {
     const size_t n = strlen(name);
     NjCol *best = NULL;
+    if (p->marked) {
+        for (uint32_t k = 0; k < p->n; k++) if (p->f[k].nl == n + 1 && p->f[k].name[0] == 1 && !memcmp(p->f[k].name + 1, name, n)) return &p->f[k];
+        return NULL;
+    }
     for (uint32_t k = 0; k < p->n; k++) {
         NjCol *c = &p->f[k];
         if (c->nl < n || memcmp(c->name + c->nl - n, name, n)) continue;
@@ -77,7 +94,7 @@ static void nj_json(const NjPart *p, NjCell e, WJBuf *o) {
 }
 static int nj_big(const NjPart *p, NjCell e, uint64_t *v) {             /* 1: it fits in 64 bits without a sign */
     if (e.t == WJ_INT) { *v = e.a; return (int64_t)e.a >= 0; }
-    if (e.t != WJ_BIG || e.b != 20) return 0;
+    if (e.t != WJ_BIG || (e.b != 19 && e.b != 20)) return 0;
     uint64_t x = 0;
     for (uint64_t k = 0; k < e.b; k++) { const uint8_t c = p->text.p[e.a + k]; if (c < '0' || c > '9') return 0; if (x > (UINT64_MAX - (uint64_t)(c - '0')) / 10) return 0; x = x * 10 + (uint64_t)(c - '0'); }
     *v = x;
@@ -85,7 +102,7 @@ static int nj_big(const NjPart *p, NjCell e, uint64_t *v) {             /* 1: it
 }
 /* the type of a field, "" when the caller does not say one */
 static int nj_type(const WJDoc *types, int64_t root, const char *part, const NjCol *c, char out[8]) {
-    out[0] = 0;
+    memcpy(out, c->type, 8);
     if (root < 0) return 0;
     uint64_t *ks, *vs;
     const uint32_t n = wj_items(types, (uint64_t)root, &ks, &vs);
@@ -212,8 +229,17 @@ static int nj_id(NjPart *p, const uint64_t *ends, uint64_t rows, const W5In **o,
 }
 /* whatever has no meaning of its own */
 static int nj_fields(NjPart *p, const WJDoc *types, int64_t root, const char *part, const W5In **o, uint32_t *many, W5Keep *k, char *err, size_t errlen) {
+    if (p->bad) return edit_fail(err, errlen, "%s: a value nested deeper than 1,000 levels", part);
     W5In *x = (W5In *)kalloc(k, (p->n + 1) * sizeof *x);
     *many = 0;
+    for (uint32_t j = 0; p->marked && j < p->n; j++) {                 /* a meaning that did not fit is a field, with a name of its own */
+        NjCol *c = &p->f[j];
+        if (c->used || !c->nl || c->name[0] != 1) continue;
+        c->name[0] = '$';
+        uint32_t from = 1, at = 0;
+        while (at < p->n) { const NjCol *q = &p->f[at]; if (at++ != j && q->nl == c->nl - from && !memcmp(q->name, c->name + from, q->nl)) { if (!from--) return edit_fail(err, errlen, "%s: '%.*s' is a field and has a meaning too", part, (int)c->nl, c->name); at = 0; } }
+        memmove(c->name, c->name + from, c->nl -= from);
+    }
     for (uint32_t j = 0; j < p->n; j++) {
         char type[8];
         if (p->f[j].used) continue;
@@ -227,16 +253,36 @@ static int nj_fields(NjPart *p, const WJDoc *types, int64_t root, const char *pa
 
 /* ---------------------------------------------------------------- trees */
 
-typedef struct { NjPart p; int64_t *parent; uint64_t cap; const char *children; } NjTree;
+typedef struct { NjPart p; int64_t *parent; uint64_t cap; const char *children; uint64_t *ends, rows, rcap; int many; } NjTree;
+static void nj_tree_free(NjTree *t) { nj_free(&t->p); free(t->parent); free(t->ends); memset(t, 0, sizeof *t); }
+/* the tree is complete */
+static void nj_tree_row(NjTree *t) { if (t->rows == t->rcap) { t->rcap = t->rcap * 2 + 16; t->ends = (uint64_t *)nj_grow(t->ends, t->rcap * 8); } t->ends[t->rows++] = t->p.rows; }
+/* a new node; parent: its number in the tree, or -1 */
+static uint64_t nj_tree_node(NjTree *t, int64_t parent) {
+    if (t->p.rows == t->cap) { t->cap = t->cap * 2 + 64; t->parent = (int64_t *)nj_grow(t->parent, t->cap * 8); }
+    t->parent[t->p.rows] = parent;
+    return t->p.rows++;
+}
 static int nj_node(NjTree *t, const WJDoc *d, uint64_t v, uint64_t base, int64_t parent) {
-    uint64_t kids;
-    const uint64_t me = t->p.rows;
-    if (nj_row(&t->p, d, v, t->children, &kids)) return -1;
-    if (me == t->cap) { t->cap = t->cap * 2 + 64; t->parent = (int64_t *)nj_grow(t->parent, t->cap * 8); }
-    t->parent[me] = parent;
-    if (kids == UINT64_MAX) return 0;
-    for (uint64_t c = kids + 1; c < d->node[kids].end; c = wj_next(d, c)) if (nj_node(t, d, c, base, (int64_t)(me - base))) return -1;      /* as deep as the parser goes: 1,000 levels of JSON */
-    return 0;
+    typedef struct { uint64_t at, end; int64_t me; } Open;               /* the children of node me that are still to come */
+    Open *open = NULL;
+    uint64_t n = 0, cap = 0;
+    int bad = 0;
+    for (;;) {
+        uint64_t kids;
+        const uint64_t me = nj_tree_node(t, parent);
+        t->p.rows--;
+        if ((bad = nj_row(&t->p, d, v, t->children, &kids))) break;
+        if (kids != UINT64_MAX && kids + 1 < d->node[kids].end) {
+            if (n == cap) { cap = cap * 2 + 32; open = (Open *)nj_grow(open, cap * sizeof *open); }
+            open[n++] = (Open){kids + 1, d->node[kids].end, (int64_t)(me - base)};
+        }
+        while (n && open[n - 1].at >= open[n - 1].end) n--;
+        if (!n) break;
+        v = open[n - 1].at; parent = open[n - 1].me; open[n - 1].at = wj_next(d, v);
+    }
+    free(open);
+    return bad ? -1 : 0;
 }
 /* the member with the children: with $ before it when a field is called so. A quotation mark inside a text has a \ before it, so this cannot be found in one */
 static void nj_longest(const uint8_t *s, uint64_t n, const char *name, char out[16]) {
@@ -248,41 +294,50 @@ static void nj_longest(const uint8_t *s, uint64_t n, const char *name, char out[
         return;
     }
 }
-static int nj_tree(const W5In *src, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
-    NjTree t; memset(&t, 0, sizeof t); w5map_init(&t.p.names);
-    WJDoc d; wj_init(&d);
-    W5TreeIn *q = (W5TreeIn *)kalloc(k, sizeof *q); memset(q, 0, sizeof *q);
-    uint64_t *ends = (uint64_t *)kalloc(k, src->rows * 8 + 8);
+/* JSON -> nodes. t is empty but for the name of the children */
+static int nj_tree_read(const W5In *src, NjTree *t, char *err, size_t errlen) {
+    WJDoc d; wj_init(&d); d.loose = 1; d.deep = NJ_DEEP;                  /* the reader writes NaN and Infinity as Python does */
     int rc = -1;
-    char children[16];
-    nj_longest(src->bytes, src->rows ? src->ends[src->rows - 1] : 0, "children", children);
-    t.children = children;
-    for (uint64_t r = 0; r < src->rows; r++) {
-        const uint64_t a = r ? src->ends[r - 1] : 0, base = t.p.rows;
-        ends[r] = base;
+    w5map_free(&t->p.names); w5map_init(&t->p.names);
+    for (uint64_t r = 0; r < src->rows; nj_tree_row(t), r++) {
+        const uint64_t a = r ? src->ends[r - 1] : 0, base = t->p.rows;
         if (src->valid && !src->valid[r]) continue;
         wj_clear(&d);
         const int64_t v = wj_parse(&d, src->bytes + a, src->ends[r] - a);
         if (v < 0) { edit_fail(err, errlen, "row %llu: %s", (unsigned long long)r, d.err); goto out; }
         const int list = d.node[v].t == WJ_ARR;
         int bad = 0;
-        if (list) { q->many |= d.node[v].n > 0; for (uint64_t c = (uint64_t)v + 1; c < d.node[v].end && !bad; c = wj_next(&d, c)) bad = nj_node(&t, &d, c, base, -1); }
-        else bad = nj_node(&t, &d, (uint64_t)v, base, -1);
-        if (bad) { edit_fail(err, errlen, "row %llu: a tree is an object, {\"children\": [..]} with its fields, or an array of them, and so is every child", (unsigned long long)r); goto out; }
-        ends[r] = t.p.rows;
+        if (list) { t->many |= d.node[v].n > 0; for (uint64_t c = (uint64_t)v + 1; c < d.node[v].end && !bad; c = wj_next(&d, c)) bad = nj_node(t, &d, c, base, -1); }
+        else bad = nj_node(t, &d, (uint64_t)v, base, -1);
+        if (bad) { edit_fail(err, errlen, "row %llu: a tree is an object, {\"%s\": [..]} with its fields, or an array of them, and so is every child", (unsigned long long)r, t->children); goto out; }
     }
-    NjCol *s = nj_find(&t.p, "slot");
-    if (s && s->kinds == NJ_B(WJ_INT) && nj_full(s, t.p.rows)) {
-        uint64_t *slot = (uint64_t *)kalloc(k, t.p.rows * 8 + 8), x = 0;
-        while (x < t.p.rows && (int64_t)s->c[x].a >= 0) { slot[x] = s->c[x].a; x++; }
-        if (x == t.p.rows) { s->used = 1; q->slot = slot; }
-    }
-    if (nj_kind(&t.p, &q->kind, k) || nj_id(&t.p, ends, src->rows, &q->key, k, err, errlen) || nj_fields(&t.p, types, troot, "nodes", &q->fields, &q->nfields, k, err, errlen)) goto out;
-    q->given = W5TREE_PARENT; q->parent = (const int64_t *)kdup(k, t.parent, t.p.rows * 8);
-    o->ends = ends; o->tree = q;
     rc = 0;
 out:
-    nj_free(&t.p); free(t.parent); wj_free(&d);
+    wj_free(&d);
+    return rc;
+}
+static int nj_tree_done(NjTree *t, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    W5TreeIn *q = (W5TreeIn *)kalloc(k, sizeof *q); memset(q, 0, sizeof *q);
+    const uint64_t *ends = (const uint64_t *)kdup(k, t->ends, t->rows * 8);
+    q->many = t->many;
+    NjCol *s = nj_find(&t->p, "slot");
+    if (s && s->kinds == NJ_B(WJ_INT) && nj_full(s, t->p.rows)) {
+        uint64_t *slot = (uint64_t *)kalloc(k, t->p.rows * 8 + 8), x = 0;
+        while (x < t->p.rows && (int64_t)s->c[x].a >= 0) { slot[x] = s->c[x].a; x++; }
+        if (x == t->p.rows) { s->used = 1; q->slot = slot; }
+    }
+    if (nj_kind(&t->p, &q->kind, k) || nj_id(&t->p, ends, t->rows, &q->key, k, err, errlen) || nj_fields(&t->p, types, troot, "nodes", &q->fields, &q->nfields, k, err, errlen)) return -1;
+    q->given = W5TREE_PARENT; q->parent = (const int64_t *)kdup(k, t->parent, t->p.rows * 8);
+    o->kind = W5I_TREE; o->rows = t->rows; o->ends = ends; o->tree = q;
+    return 0;
+}
+static int nj_tree(const W5In *src, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    NjTree t; memset(&t, 0, sizeof t);
+    char children[16];
+    nj_longest(src->bytes, src->rows ? src->ends[src->rows - 1] : 0, "children", children);
+    t.children = children;
+    const int rc = nj_tree_read(src, &t, err, errlen) || nj_tree_done(&t, types, troot, o, k, err, errlen) ? -1 : 0;
+    nj_tree_free(&t);
     return rc;
 }
 
@@ -290,6 +345,8 @@ out:
 
 /* the list in each row of a part whose objects are rows of another one: the members of an edge */
 typedef struct { const char *name; NjPart *to; uint64_t *ends, n, cap; } NjInner;
+/* the edge that was added last has all its members */
+static void nj_edge_done(NjInner *in) { if (in->n == in->cap) { in->cap = in->cap * 2 + 64; in->ends = (uint64_t *)nj_grow(in->ends, in->cap * 8); } in->ends[in->n++] = in->to->rows; }
 /* the parts of one row: every member of the object that is one of names, a list of objects, becomes rows of its part; others stand in *at, or NONE */
 static int nj_parts(const WJDoc *d, uint64_t v, uint64_t row, const char *const *names, NjPart *p, uint32_t np, const char *const *more, uint64_t *at, uint32_t nm, NjInner *in, uint32_t *has, char *err, size_t errlen) {
     uint64_t *ks, *vs;
@@ -310,8 +367,7 @@ static int nj_parts(const WJDoc *d, uint64_t v, uint64_t row, const char *const 
             if (rc || !in || z != 1) continue;
             if (list == UINT64_MAX) { free(ks); free(vs); return edit_fail(err, errlen, "row %llu: every edge of a graph with \"hyper\": true has a list of members", (unsigned long long)row); }
             for (uint64_t x = list + 1; x < d->node[list].end && !rc; x = wj_next(d, x)) rc = nj_row(in->to, d, x, NULL, NULL);
-            if (in->n == in->cap) { in->cap = in->cap * 2 + 64; in->ends = (uint64_t *)nj_grow(in->ends, in->cap * 8); }
-            in->ends[in->n++] = in->to->rows;
+            nj_edge_done(in);
         }
         if (rc) rc = edit_fail(err, errlen, "row %llu: %s is a list of objects", (unsigned long long)row, names[z]);
         *has |= 1u << z;
@@ -321,75 +377,86 @@ static int nj_parts(const WJDoc *d, uint64_t v, uint64_t row, const char *const 
 }
 static int nj_word(const WJDoc *d, uint64_t v, const char *const *words, int n) { for (int z = 0; z < n; z++) if (d->node[v].t == WJ_STR && nj_name_is(d, v, words[z], strlen(words[z]))) return z; return -1; }
 static int nj_one_of(const NjPart *p, NjCell c, const char *const *w, int n) { for (int z = 0; z < n; z++) if (c.t == WJ_STR && c.b == strlen(w[z]) && !memcmp(p->text.p + c.a, w[z], c.b)) return z; return -1; }
-static int nj_graph(const W5In *src, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
-    static const char *const names[] = {"nodes", "edges"}, *const more[] = {"directed", "hyper"};
-    NjPart p[3]; memset(p, 0, sizeof p); for (int z = 0; z < 3; z++) w5map_init(&p[z].names);
-    char members[16];
-    NjInner inner = {members, &p[2], NULL, 0, 0};
-    nj_longest(src->bytes, src->rows ? src->ends[src->rows - 1] : 0, "members", members);
-    WJDoc d; wj_init(&d);
-    W5GraphIn *g = (W5GraphIn *)kalloc(k, sizeof *g); memset(g, 0, sizeof *g);
-    uint64_t *ends[2]; uint8_t *way = (uint8_t *)kalloc(k, src->rows + 1);
-    WJBuf b = {0};
-    int rc = -1, seen = 0, wide = -1;
-    for (int z = 0; z < 2; z++) ends[z] = (uint64_t *)kalloc(k, src->rows * 8 + 8);
+/* graphs, one after the other: nodes, edges and the members of edges; ends of nodes and edges per graph; way: W5G_DIRECTED .., or 9: a null */
+typedef struct { NjPart p[3]; uint64_t *ends[2], rows, cap; uint8_t *way; NjInner inner; int wide; char members[16]; } NjGraph;
+static void nj_graph_init(NjGraph *t) { memset(t, 0, sizeof *t); for (int z = 0; z < 3; z++) w5map_init(&t->p[z].names); t->inner.name = t->members; t->inner.to = &t->p[2]; t->wide = -1; }
+static void nj_graph_free(NjGraph *t) { for (int z = 0; z < 3; z++) nj_free(&t->p[z]); free(t->ends[0]); free(t->ends[1]); free(t->way); free(t->inner.ends); memset(t, 0, sizeof *t); }
+/* the graph is complete */
+static void nj_graph_row(NjGraph *t, int way) {
+    if (t->rows == t->cap) { t->cap = t->cap * 2 + 16; for (int z = 0; z < 2; z++) t->ends[z] = (uint64_t *)nj_grow(t->ends[z], t->cap * 8); t->way = (uint8_t *)nj_grow(t->way, t->cap); }
+    t->way[t->rows] = (uint8_t)way; t->ends[0][t->rows] = t->p[0].rows; t->ends[1][t->rows++] = t->p[1].rows;
+}
+static int nj_graph_read(const W5In *src, NjGraph *t, char *err, size_t errlen) {
+    static const char *const names[] = {"nodes", "edges"}, *const more[] = {"directed", "hyper"}, *const mixed[] = {"mixed"};
+    WJDoc d; wj_init(&d); d.loose = 1;
+    int rc = -1;
+    nj_longest(src->bytes, src->rows ? src->ends[src->rows - 1] : 0, "members", t->members);
     for (uint64_t r = 0; r < src->rows; r++) {
         const uint64_t a = r ? src->ends[r - 1] : 0;
         uint64_t what[2]; uint32_t has;
-        way[r] = 9;
-        for (int z = 0; z < 2; z++) ends[z][r] = p[z].rows;
-        if (src->valid && !src->valid[r]) continue;
+        if (src->valid && !src->valid[r]) { nj_graph_row(t, 9); continue; }
         wj_clear(&d);
         const int64_t v = wj_parse(&d, src->bytes + a, src->ends[r] - a);
         if (v < 0) { edit_fail(err, errlen, "row %llu: %s", (unsigned long long)r, d.err); goto out; }
         int hyper = 0;
         for (uint64_t c = (uint64_t)v + 1; d.node[v].t == WJ_OBJ && c < d.node[v].end;) { const uint64_t x = wj_next(&d, c); if (nj_name_is(&d, c, "hyper", 5)) hyper = d.node[x].t == WJ_TRUE ? 1 : d.node[x].t == WJ_FALSE ? 0 : 2; c = wj_next(&d, x); }
         if (hyper == 2) { edit_fail(err, errlen, "row %llu: hyper is true or false", (unsigned long long)r); goto out; }
-        if (wide >= 0 && wide != hyper) { edit_fail(err, errlen, "row %llu: \"hyper\": true stands in all graphs of a column or in none", (unsigned long long)r); goto out; }
-        wide = hyper;
-        if (nj_parts(&d, (uint64_t)v, r, names, p, 2, more, what, 2, hyper ? &inner : NULL, &has, err, errlen)) goto out;
+        if (t->wide >= 0 && t->wide != hyper) { edit_fail(err, errlen, "row %llu: \"hyper\": true stands in all graphs of a column or in none", (unsigned long long)r); goto out; }
+        t->wide = hyper;
+        if (nj_parts(&d, (uint64_t)v, r, names, t->p, 2, more, what, 2, hyper ? &t->inner : NULL, &has, err, errlen)) goto out;
         const uint64_t dir = what[0];
-        static const char *const mixed[] = {"mixed"};
-        way[r] = dir == UINT64_MAX || d.node[dir].t == WJ_TRUE ? W5G_DIRECTED : d.node[dir].t == WJ_FALSE ? W5G_UNDIRECTED : nj_word(&d, dir, mixed, 1) == 0 ? W5G_MIXED : 8;
-        if (way[r] == 8) { edit_fail(err, errlen, "row %llu: directed is true, false or \"mixed\"", (unsigned long long)r); goto out; }
-        seen |= 1 << way[r];
-        for (int z = 0; z < 2; z++) ends[z][r] = p[z].rows;
+        const int way = dir == UINT64_MAX || d.node[dir].t == WJ_TRUE ? W5G_DIRECTED : d.node[dir].t == WJ_FALSE ? W5G_UNDIRECTED : nj_word(&d, dir, mixed, 1) == 0 ? W5G_MIXED : 8;
+        if (way == 8) { edit_fail(err, errlen, "row %llu: directed is true, false or \"mixed\"", (unsigned long long)r); goto out; }
+        nj_graph_row(t, way);
     }
+    rc = 0;
+out:
+    wj_free(&d);
+    return rc;
+}
+static int nj_graph_done(NjGraph *t, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    W5GraphIn *g = (W5GraphIn *)kalloc(k, sizeof *g); memset(g, 0, sizeof *g);
+    const uint64_t rows = t->rows;
+    const uint64_t *ends[2] = {(const uint64_t *)kdup(k, t->ends[0], rows * 8), (const uint64_t *)kdup(k, t->ends[1], rows * 8)};
+    WJBuf b = {0};
+    int seen = 0, rc = -1;
+    for (uint64_t r = 0; r < rows; r++) if (t->way[r] < 9) seen |= 1 << t->way[r];
     g->directed = seen == 1 << W5G_UNDIRECTED ? W5G_UNDIRECTED : seen == 1 << W5G_DIRECTED || !seen ? W5G_DIRECTED : W5G_MIXED;
+    if (t->p[1].marked) nj_take(&t->p[1], "directed");
     if (g->directed == W5G_MIXED) {
-        uint8_t *m = (uint8_t *)kalloc(k, p[1].rows + 1);
-        NjCol *c = seen >> W5G_MIXED & 1 ? nj_take(&p[1], "directed") : NULL;
-        for (uint64_t r = 0, e = 0; r < src->rows; r++) for (; e < ends[1][r]; e++) {
+        uint8_t *m = (uint8_t *)kalloc(k, t->p[1].rows + 1);
+        const NjCol *c = seen >> W5G_MIXED & 1 ? nj_take(&t->p[1], "directed") : NULL;
+        for (uint64_t r = 0, e = 0; r < rows; r++) for (; e < ends[1][r]; e++) {
             const NjCell x = nj_at(c, e);
-            if (way[r] == W5G_MIXED && x.t != WJ_TRUE && x.t != WJ_FALSE) { edit_fail(err, errlen, "row %llu: every edge of a mixed graph says \"directed\": true or false", (unsigned long long)r); goto out; }
-            m[e] = way[r] == W5G_MIXED ? x.t == WJ_TRUE : way[r] == W5G_DIRECTED;
+            if (t->way[r] == W5G_MIXED && x.t != WJ_TRUE && x.t != WJ_FALSE) return edit_fail(err, errlen, "row %llu: every edge of a mixed graph says \"directed\": true or false", (unsigned long long)r);
+            m[e] = t->way[r] == W5G_MIXED ? x.t == WJ_TRUE : t->way[r] == W5G_DIRECTED;
         }
         g->mixed = m;
     }
     /* the ends of the edges: ids, when every node of the graph has one, else numbers */
-    const int hyper = wide == 1;
-    int64_t *at[2], *member = (int64_t *)kalloc(k, p[2].rows * 8 + 8); NjCol *side[2] = {hyper ? NULL : nj_take(&p[1], "source"), hyper ? NULL : nj_take(&p[1], "target")}, *id = nj_find(&p[0], "id"), *mn = hyper ? nj_take(&p[2], "node") : NULL, *ms = hyper ? nj_take(&p[2], "side") : NULL;
-    uint8_t *sides = (uint8_t *)kalloc(k, p[2].rows + 1);
-    for (int z = 0; z < 2; z++) at[z] = (int64_t *)kalloc(k, p[1].rows * 8 + 8);
-    for (uint64_t r = 0, a = 0, e = 0; r < src->rows; a = ends[0][r], e = ends[1][r++]) {
+    const int hyper = t->wide == 1;
+    int64_t *at[2], *member = (int64_t *)kalloc(k, t->p[2].rows * 8 + 8); NjCol *side[2] = {hyper ? NULL : nj_take(&t->p[1], "source"), hyper ? NULL : nj_take(&t->p[1], "target")}, *id = nj_find(&t->p[0], "id"), *mn = hyper ? nj_take(&t->p[2], "node") : NULL, *ms = hyper ? nj_take(&t->p[2], "side") : NULL;
+    uint8_t *sides = (uint8_t *)kalloc(k, t->p[2].rows + 1);
+    for (int z = 0; z < 2; z++) at[z] = (int64_t *)kalloc(k, t->p[1].rows * 8 + 8);
+    for (uint64_t r = 0, a = 0, e = 0; r < rows; a = ends[0][r], e = ends[1][r++]) {
         int ids = ends[0][r] > a, bad = 0;
         for (uint64_t x = a; x < ends[0][r] && ids; x++) ids = nj_at(id, x).t != WJ_NULL;
         W5Map m; w5map_init(&m);
-        for (uint64_t x = a; x < ends[0][r] && ids && !bad; x++) { int added = 0; nj_key(&p[0], id->c[x], &b); w5map_put(&m, b.p, b.n, &added); if (!added) { edit_fail(err, errlen, "row %llu, node %llu: another node has its id", (unsigned long long)r, (unsigned long long)(x - a)); bad = 1; } }
-        for (uint64_t x = e; hyper && x < ends[1][r] && !bad; x++) for (uint64_t y = x ? inner.ends[x - 1] : 0; y < inner.ends[x] && !bad; y++) {
+        for (uint64_t x = a; x < ends[0][r] && ids && !bad; x++) { int added = 0; nj_key(&t->p[0], id->c[x], &b); w5map_put(&m, b.p, b.n, &added); if (!added) { edit_fail(err, errlen, "row %llu, node %llu: another node has its id", (unsigned long long)r, (unsigned long long)(x - a)); bad = 1; } }
+        for (uint64_t x = e; hyper && x < ends[1][r] && !bad; x++) for (uint64_t y = x ? t->inner.ends[x - 1] : 0; y < t->inner.ends[x] && !bad; y++) {
             static const char *const word[] = {"source", "target"};
             const NjCell c = nj_at(mn, y), w = nj_at(ms, y);
-            const int s = w.t == WJ_NULL ? 0 : nj_one_of(&p[2], w, word, 2) + 1;
+            const int s = w.t == WJ_NULL ? 0 : nj_one_of(&t->p[2], w, word, 2) + 1;
             int64_t n = -1;
-            if (c.t != WJ_NULL && ids) { nj_key(&p[2], c, &b); n = w5map_get(&m, b.p, b.n); }
+            if (c.t != WJ_NULL && ids) { nj_key(&t->p[2], c, &b); n = w5map_get(&m, b.p, b.n); }
             else if (c.t == WJ_INT && !ids && (int64_t)c.a >= 0 && c.a < ends[0][r] - a) n = (int64_t)c.a;
-            if (n < 0 || (w.t != WJ_NULL && !s)) { edit_fail(err, errlen, n < 0 ? "row %llu, edge %llu, member %llu: its node is not %s" : "row %llu, edge %llu, member %llu: a side is \"source\" or \"target\"%s", (unsigned long long)r, (unsigned long long)(x - e), (unsigned long long)(y - (x ? inner.ends[x - 1] : 0)), n >= 0 ? "" : ids ? "the id of a node" : "the number of a node, from 0"); bad = 1; }
+            if (n < 0 || (w.t != WJ_NULL && !s)) { edit_fail(err, errlen, n < 0 ? "row %llu, edge %llu, member %llu: its node is not %s" : "row %llu, edge %llu, member %llu: a side is \"source\" or \"target\"%s", (unsigned long long)r, (unsigned long long)(x - e), (unsigned long long)(y - (x ? t->inner.ends[x - 1] : 0)), n >= 0 ? "" : ids ? "the id of a node" : "the number of a node, from 0"); bad = 1; }
             member[y] = n; sides[y] = (uint8_t)s;
         }
         for (uint64_t x = e; !hyper && x < ends[1][r] && !bad; x++) for (int z = 0; z < 2 && !bad; z++) {
             const NjCell c = nj_at(side[z], x);
             int64_t n = -1;
-            if (c.t != WJ_NULL && ids) { nj_key(&p[1], c, &b); n = w5map_get(&m, b.p, b.n); }
+            if (c.t != WJ_NULL && ids) { nj_key(&t->p[1], c, &b); n = w5map_get(&m, b.p, b.n); }
             else if (c.t == WJ_INT && !ids && (int64_t)c.a >= 0 && c.a < ends[0][r] - a) n = (int64_t)c.a;
             if (n < 0) { edit_fail(err, errlen, "row %llu, edge %llu: its %s is not %s", (unsigned long long)r, (unsigned long long)(x - e), z ? "target" : "source", ids ? "the id of a node" : "the number of a node, from 0"); bad = 1; }
             at[z][x] = n;
@@ -397,21 +464,25 @@ static int nj_graph(const W5In *src, const WJDoc *types, int64_t troot, W5In *o,
         w5map_free(&m);
         if (bad) goto out;
     }
-    if (nj_kind(&p[0], &g->node_kind, k) || nj_id(&p[0], ends[0], src->rows, &g->node_key, k, err, errlen)) goto out;
+    if (nj_kind(&t->p[0], &g->node_kind, k) || nj_id(&t->p[0], ends[0], rows, &g->node_key, k, err, errlen)) goto out;
     if (id && id->kinds && !g->node_key) { edit_fail(err, errlen, "the ids of nodes are whole numbers or texts, the same in the whole column"); goto out; }
-    if (nj_fields(&p[0], types, troot, "nodes", &g->node_fields, &g->n_node_fields, k, err, errlen) || nj_kind(&p[1], &g->edge_kind, k) || nj_id(&p[1], ends[1], src->rows, &g->edge_key, k, err, errlen)
-        || nj_fields(&p[1], types, troot, "edges", &g->edge_fields, &g->n_edge_fields, k, err, errlen)) goto out;
+    if (nj_fields(&t->p[0], types, troot, "nodes", &g->node_fields, &g->n_node_fields, k, err, errlen) || nj_kind(&t->p[1], &g->edge_kind, k) || nj_id(&t->p[1], ends[1], rows, &g->edge_key, k, err, errlen)
+        || nj_fields(&t->p[1], types, troot, "edges", &g->edge_fields, &g->n_edge_fields, k, err, errlen)) goto out;
     g->given = W5G_PAIRS; g->source = at[0]; g->target = at[1]; g->node_ends = ends[0]; g->edge_ends = ends[1];
     if (hyper) {
-        if (nj_fields(&p[2], types, troot, "members", &g->member_fields, &g->n_member_fields, k, err, errlen)) goto out;
-        g->given = W5G_MEMBERS; g->source = g->target = NULL; g->member = member; g->side = sides; g->member_ends = (const uint64_t *)kdup(k, inner.ends ? inner.ends : (const uint64_t *)ends[1], inner.n * 8);
+        if (nj_fields(&t->p[2], types, troot, "members", &g->member_fields, &g->n_member_fields, k, err, errlen)) goto out;
+        g->given = W5G_MEMBERS; g->source = g->target = NULL; g->member = member; g->side = sides; g->member_ends = (const uint64_t *)kdup(k, t->inner.ends ? t->inner.ends : ends[1], t->inner.n * 8);
     }
-    o->graph = g;
+    o->kind = W5I_GRAPH; o->rows = rows; o->graph = g;
     rc = 0;
 out:
-    for (int z = 0; z < 3; z++) nj_free(&p[z]);
-    free(inner.ends);
-    free(b.p); wj_free(&d);
+    free(b.p);
+    return rc;
+}
+static int nj_graph(const W5In *src, const WJDoc *types, int64_t troot, W5In *o, W5Keep *k, char *err, size_t errlen) {
+    NjGraph t; nj_graph_init(&t);
+    const int rc = nj_graph_read(src, &t, err, errlen) || nj_graph_done(&t, types, troot, o, k, err, errlen) ? -1 : 0;
+    nj_graph_free(&t);
     return rc;
 }
 
@@ -554,8 +625,6 @@ out:
     free(fis); free(eis); wj_free(&d);
     return rc;
 }
-#undef NJ_ONLY
-#undef NJ_B
 /* texts: bytes, ends, valid and rows of a column, one JSON value per row -> a column of this kind (W5I_TREE, W5I_GRAPH, W5I_MACHINE), its name kept */
 int w5_nested_json(const W5In *texts, int kind, const char *types, size_t types_len, W5In *o, W5Keep *keep, char *err, size_t errlen) {
     WJDoc d; wj_init(&d);

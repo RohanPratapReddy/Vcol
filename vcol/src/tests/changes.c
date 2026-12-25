@@ -305,6 +305,41 @@ static void damaged_texts(uint64_t many) {
     }
     CHECK(taken || many < 50, "damaged texts: all refused");
 }
+/* batches of a few rows, gathered and written as fewer segments; then all of it through a scan into another table, and rows replaced by a stream */
+static void streamed(uint64_t round) {
+    static const uint64_t sizes[] = {1, 7, 40, 1u << 20};
+    char home[sizeof path], what[60];
+    W5StreamOpt o = {.mode = W5SW_NEW, .batch_rows = sizes[rng() % 4]};
+    W5Write w = how(); Rows want = {0};
+    uint64_t total = 0, waiting = 0;
+    snprintf(what, sizeof what, "round %llu, streamed", (unsigned long long)round);
+    remove(path);
+    W5StreamWriter *sw = w5sw_open_opt(path, &w, &o, er, sizeof er);
+    CHECK(sw != NULL, "%s: %s", what, er);
+    if (!sw) return;
+    for (uint64_t k = 2 + rng() % 12; k--;) {
+        Part p; part_make(&p, 1 + rng() % 9);
+        CHECK(!w5sw_push(sw, p.in, 4, er, sizeof er), "%s: %s", what, er);
+        rows_put(&want, p.rows.r, p.rows.n);
+        part_free_(&p);                                                 /* what waits belongs to the writer */
+    }
+    CHECK(o.batch_rows < 100 || (w5sw_rows(sw, &waiting) == want.n && waiting == want.n), "%s: %llu rows wait", what, (unsigned long long)waiting);
+    CHECK(!w5sw_finish(sw, &total, er, sizeof er) && total == want.n, "%s: %s", what, er);
+    compare(what, &want, 0, 0);
+    memcpy(home, path, sizeof path);
+    W5Many *s = w5set_open(home, 2, er, sizeof er);
+    W5ScanOpt so = {.batch_rows = 5};
+    W5Scan *sc = s ? w5scan_open_opt(s, &so, er, sizeof er) : NULL;
+    snprintf(path + strlen(path), 8, ".two"); remove(path);
+    sw = sc ? w5sw_open_opt(path, &w, &o, er, sizeof er) : NULL;
+    CHECK(sw && !w5sw_push_scan(sw, sc, er, sizeof er), "%s: a scan: %s", what, er);
+    if (sw) { CHECK(!w5sw_finish(sw, &total, er, sizeof er), "%s: a scan: %s", what, er); compare("scanned", &want, 0, 0); }
+    if (sc) w5scan_close(sc);
+    if (s) w5set_close(s);
+    remove(path);
+    memcpy(path, home, sizeof path);
+    rows_free(&want);
+}
 #ifndef CHANGES_NO_MAIN
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 60;
@@ -313,6 +348,7 @@ int main(int n, char **a) {
     refusals(); inside(); hand_written();
     for (uint64_t k = 0; k < many * 3; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = W5G_LIST; c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0; texts(k); }
     damaged_texts(many * 20);
+    for (uint64_t k = 0; k < many; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = 1 + (int)(rng() % 4); c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0; streamed(k); }
     for (uint64_t k = 0; k < many; k++) run(k);
     remove(path);
     printf("changes: %d checks, %d failed\n", good_ + bad_, bad_);

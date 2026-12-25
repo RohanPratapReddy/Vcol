@@ -2,14 +2,14 @@
 
 /* ================================================================ rows from outside */
 
-enum { CI_AUTO, CI_CSV, CI_JSONL, CI_VCOL };
+enum { CI_AUTO, CI_CSV, CI_JSONL, CI_VCOL, CI_FILE };                 /* FILE: trees or graphs of another program */
 static int c_ends(const char *s, const char *end) { size_t n = strlen(s), m = strlen(end); return n >= m && !v9_strcasecmp(s + n - m, end); }
 static int c_input_kind(const char *path, const char *from) {
     const char *s = from ? from : path;
     if (!strcmp(s, "csv") || c_ends(s, ".csv")) return CI_CSV;
     if (!strcmp(s, "jsonl") || !strcmp(s, "json") || c_ends(s, ".jsonl") || c_ends(s, ".ndjson")) return CI_JSONL;
     if (!strcmp(s, "vcol") || c_ends(s, ".vcol")) return CI_VCOL;
-    return CI_AUTO;
+    return w5_file_format(from, from ? NULL : path) ? CI_FILE : CI_AUTO;
 }
 /* standard input as a file: the readers want to look at it twice. The name is new and nobody else can read it; the caller removes it */
 static int c_stdin_file(char **out, int *kind) {
@@ -41,15 +41,76 @@ static int c_stdin_file(char **out, int *kind) {
     *out = p;
     return CX_OK;
 }
-/* CSV or JSON lines, whole, as one batch */
-static int c_load(const char *path, const char *from, VuBatch *b) {
+/* --names source=from,target=to,.. and the other options for trees and graphs. names holds the texts */
+#define C_FILES "graphml, node-link, mtx, nested, newick, nexus"
+static int c_file_opt(const CArgs *a, W5FileOpt *o, CNames *names) {
+    const struct { const char *word; const char **to; } role[] = {{"id", &o->id}, {"source", &o->source}, {"target", &o->target}, {"parent", &o->parent}, {"nodes", &o->nodes}, {"edges", &o->edges}, {"children", &o->children}, {"weight", &o->weight}, {"name", &o->name}, {"length", &o->length}};
+    memset(o, 0, sizeof *o);
+    *names = c_split(c_opt(a, "names"));
+    o->strict = c_has(a, "strict"); o->directed = c_has(a, "directed") ? 1 : c_has(a, "undirected") ? -1 : 0;
+    if (c_has(a, "directed") && c_has(a, "undirected")) return c_usage("--directed or --undirected");
+    for (uint32_t k = 0; k < names->n; k++) {
+        char *eq = strchr(names->p[k], '=');
+        size_t z = 0;
+        if (eq) *eq = 0;
+        while (z < sizeof role / sizeof *role && strcmp(names->p[k], role[z].word)) z++;
+        if (!eq || !eq[1] || z == sizeof role / sizeof *role) return c_usage("--names ROLE=NAME,..: the roles are id, source, target, parent, nodes, edges, children, weight, name, length");
+        *role[z].to = eq + 1;
+    }
+    return CX_OK;
+}
+static void c_notes(char *notes) { for (char *p = notes, *e; p && *p; p = e + 1) { if (!(e = strchr(p, '\n'))) break; *e = 0; c_note("%s", p); } free(notes); }
+static int c_load(const char *path, const char *from, VuBatch *b, const CArgs *a);
+/* a file of trees or graphs, one row for each; tables of edges or parents: one row */
+static int c_load_file(const char *path, const char *shown, int format, VuBatch *b, const CArgs *a) {
+    static W5In in[2];                                                 /* the columns of the batch: only one of this sort is open at a time */
+    char err[512] = "", *notes = NULL;
+    W5FileOpt o; CNames names;
+    int rc = c_file_opt(a, &o, &names);
+    if (!rc && (format == W5FILE_EDGES || format == W5FILE_PARENTS)) {
+        const char *also = format == W5FILE_EDGES ? c_opt(a, "nodes") : NULL;
+        VuBatch t, n;
+        memset(&n, 0, sizeof n);
+        const char *form = c_input_kind(path, NULL) == CI_JSONL ? "jsonl" : "csv";
+        if (!(rc = c_load(path, form, &t, NULL))) {
+            if (!also || !(rc = c_load(also, c_input_kind(also, NULL) == CI_JSONL ? "jsonl" : "csv", &n, NULL))) {
+                W5In x;
+                if (format == W5FILE_EDGES ? w5_graph_of_tables(t.in, t.n, also ? n.in : NULL, n.n, &o, &x, &t.keep, err, sizeof err) : w5_tree_of_table(t.in, t.n, &o, &x, &t.keep, err, sizeof err)) rc = c_say(VU_E_DATA, "%s: %s", shown, err);
+                else {                                                 /* its own copy: the tables go */
+                    b->in = in;
+                    if (w5b_copy(&x, b->in, &b->keep, err, sizeof err)) { rc = c_w5(err); b->in = NULL; }
+                    else { b->n = 1; b->in[0].name = (const uint8_t *)(format == W5FILE_EDGES ? "graph" : "tree"); b->in[0].name_len = format == W5FILE_EDGES ? 5 : 4; }
+                }
+            }
+            vu_batch_free(&t); vu_batch_free(&n);
+        }
+    } else if (!rc && format != W5FILE_NONE) {
+        WJBuf text = {NULL, 0, 0};
+        if (!(rc = c_slurp(path, UINT64_MAX, &text))) {
+            const int r = w5_graph_parse(format, text.p, text.n, &o, in, &b->n, &b->keep, &notes, err, sizeof err);
+            if (r) { rc = c_say(VU_E_DATA, "%s: %s", shown, err); } else b->in = in;
+            c_notes(notes);
+        }
+        free(text.p);
+    }
+    c_names_free(&names);
+    return rc;
+}
+/* CSV, JSON lines, or trees and graphs, whole, as one batch */
+static int c_load(const char *path, const char *from, VuBatch *b, const CArgs *a) {
     char err[512] = "", *own = NULL;
     int kind = c_input_kind(strcmp(path, "-") ? path : "", from), rc = CX_OK;
     memset(b, 0, sizeof *b);
-    if (from && kind != CI_CSV && kind != CI_JSONL) return c_usage("--from %s: csv or jsonl", from);
+    if (from && kind != CI_CSV && kind != CI_JSONL && kind != CI_FILE) return c_usage("--from %s: csv, jsonl, " C_FILES ", edges or parents", from);
     if (!strcmp(path, "-")) { if ((rc = c_stdin_file(&own, &kind))) return rc; if (kind == CI_AUTO) kind = CI_CSV; }
     if (kind == CI_AUTO) return c_usage("%s: what is it? --from csv or --from jsonl", path);
     const char *p = own ? own : c_path(path);
+    if (kind == CI_FILE) {
+        rc = c_load_file(p, path, w5_file_format(from, from ? NULL : path), b, a);
+        if (own) { v9_unlink(own); free(own); }
+        if (rc) vu_batch_free(b); else b->rows = b->n ? b->in[0].rows : 0;
+        return rc;
+    }
     int r = kind == CI_CSV ? w5_read_csv(p, &b->in, &b->n, &b->keep, err, sizeof err) : w5_read_jsonl(p, &b->in, &b->n, &b->keep, err, sizeof err);
     if (own) { v9_unlink(own); free(own); }
     if (r < 0) { rc = c_w5(err); vu_batch_free(b); return rc; }
@@ -110,7 +171,7 @@ static int c_append(CArgs *a) {
             if (r) rc = c_say(r, "%s: %s", src[k], err); else rows += m.rows_out;
             continue;
         }
-        if ((rc = c_load(src[k], c_opt(a, "from"), &b))) break;
+        if ((rc = c_load(src[k], c_opt(a, "from"), &b, a))) break;
         if (db && !c_has(a, "keep")) {                                 /* through the rules: what is left out gets its default */
             char *use, *name = c_table_of(a->pos[0], at, &use);
             VuSchema said;

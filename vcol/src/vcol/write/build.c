@@ -1088,7 +1088,7 @@ static inline void sp_row(SPath *q, uint64_t row) {
 }
 static inline void bld_sp_val(SPath *q, const void *p, uint64_t n) {
     if (q->nv + n > q->capv) { q->capv = (q->nv + n) * 2 + 64; q->vals = (uint8_t *)w5_realloc(q->vals, q->capv); }
-    memcpy(q->vals + q->nv, p, n);
+    if (n) memcpy(q->vals + q->nv, p, n);
     q->nv += n;
     if (q->kind == SK_S) { if (q->ne == q->cape) { q->cape = q->cape * 2 + 16; q->ends = (uint64_t *)w5_realloc(q->ends, q->cape * 8); } q->ends[q->ne++] = q->nv; }
 }
