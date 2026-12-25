@@ -97,7 +97,16 @@ jobs:
       - name: speed of the kernels (emulators cannot tell it)
         if: runner.os != 'Windows'
         shell: bash
-        run: .dmp/build/kernels bench
+        run: |
+          grep -m1 'model name' /proc/cpuinfo 2>/dev/null && { grep -o -w -m1 -E 'avx512[a-z0-9_]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo; } || true
+          .dmp/build/kernels bench
+      - name: a trial of Metal (tests/metal)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
+        run: |
+          clang -O2 -fobjc-arc -I"$RUNNER_TEMP/zstd-static/include" vcol/src/tests/metal/metal.m -framework Foundation -framework Metal -o .dmp/build/metal
+          .dmp/build/metal vcol/src/tests/metal/cells.metal
       - name: installed library works (Linux)
         if: runner.os == 'Linux'
         run: |
