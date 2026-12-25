@@ -118,6 +118,13 @@ int w5g_touching(W5R *r, uint32_t k, uint64_t row, uint64_t node, uint64_t **edg
  * in which they were given. rows NULL: 0 .. n. Lives as long as keep and s */
 int w5set_arrays(W5Many *s, uint32_t col, const uint64_t *rows, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen);
 
+/* ---- libraries that keep an edge without direction as two edges, one each way (PyTorch Geometric, DGL) */
+/* 1: the m edges are sorted by source and target, none stands there twice, and each has its other way with the same data in f. Then keep[e] is 1 for the edges with source <= target: with these as
+ * edges without direction, w5g_twice gives back all of them in the same order. 0: that is not so. -1: a node that is not one of them, or no memory */
+int w5g_once(const int64_t *source, const int64_t *target, uint64_t m, uint64_t nodes, const W5In *f, uint32_t nf, uint8_t *keep, char *err, size_t errlen);
+/* m edges -> both ways of those without direction (directed NULL: all; else directed[e] is 0), sorted by source, target and their old number, which is in edge. Room for 2 m each; *n: how many */
+int w5g_twice(const int64_t *source, const int64_t *target, uint64_t m, uint64_t nodes, const uint8_t *directed, int64_t *s, int64_t *t, int64_t *edge, uint64_t *n, char *err, size_t errlen);
+
 /* ==== trees and graphs in the files of other programs. Inside a .vcol file there is only the layout of Vcol; these texts are read and made at the border.
  * NODELINK: JSON of NetworkX and D3; NESTED: JSON objects with a list of children; MTX: Matrix Market; DOT is only written; EDGES, NODES and PARENTS are CSV tables, for reading see below */
 enum { W5FILE_NONE, W5FILE_GRAPHML, W5FILE_NODELINK, W5FILE_MTX, W5FILE_NESTED, W5FILE_NEWICK, W5FILE_NEXUS, W5FILE_DOT, W5FILE_EDGES, W5FILE_NODES, W5FILE_PARENTS };

@@ -718,3 +718,72 @@ static int graph_json(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val 
 }
 #undef HAS_OUT
 #undef HAS_IN
+
+/* ---- edges without direction that others keep as two */
+
+/* do rows a and b of a field hold the same? Types that nobody gives here: no */
+static int once_same(const W5In *c, uint64_t a, uint64_t b) {
+    if (c->valid && c->valid[a] != c->valid[b]) return 0;
+    if (c->valid && !c->valid[a]) return 1;
+    const uint8_t *v = (const uint8_t *)c->values; uint64_t w = 8;
+    switch (c->kind) {
+    case W5I_NUMBERS: w = (uint64_t)c->nw; break;
+    case W5I_DATETIME: case W5I_DECIMAL: break;
+    case W5I_LABELS: v = (const uint8_t *)c->codes; w = 4; break;
+    case W5I_ARRAY:
+        if (!c->arr.shape) return 0;
+        v = (const uint8_t *)c->arr.data; w = (uint64_t)c->arr.ew;
+        for (uint32_t k = 0; k < c->arr.ndim; k++) w *= c->arr.shape[k];
+        break;
+    case W5I_TEXT: case W5I_DOCS: {
+        const uint64_t p = a ? c->ends[a - 1] : 0, q = b ? c->ends[b - 1] : 0, n = c->ends[a] - p;
+        return c->ends[b] - q == n && (!n || !memcmp(c->bytes + p, c->bytes + q, n));
+    }
+    default: return 0;
+    }
+    return !memcmp(v + a * w, v + b * w, w);
+}
+int w5g_once(const int64_t *s, const int64_t *t, uint64_t m, uint64_t nodes, const W5In *f, uint32_t nf, uint8_t *keep, char *err, size_t errlen) {
+    for (uint64_t e = 0; e < m; e++) if (s[e] < 0 || t[e] < 0 || (uint64_t)s[e] >= nodes || (uint64_t)t[e] >= nodes) return rd_fail(err, errlen, "edge %llu: a node that is not there", (unsigned long long)e);
+    if (!m) return 0;
+    for (uint64_t e = 1; e < m; e++) if (s[e] < s[e - 1] || (s[e] == s[e - 1] && t[e] <= t[e - 1])) return 0;
+    uint64_t *next = (uint64_t *)malloc((size_t)(nodes + 1) * 8);      /* of every node: its first edge whose other way was not met yet */
+    if (!next) return rd_fail(err, errlen, "out of memory");
+    for (uint64_t v = 0, e = 0; v <= nodes; v++) { while (e < m && (uint64_t)s[e] < v) e++; next[v] = e; }
+    int same = 1;
+    for (uint64_t e = 0; e < m && same; e++) {                          /* sources ascend, so the other ways at a node are met in their order */
+        const uint64_t o = next[t[e]]++;
+        same = o < m && s[o] == t[e] && t[o] == s[e];
+        for (uint32_t k = 0; same && s[e] < t[e] && k < nf; k++) same = once_same(&f[k], e, o);
+        keep[e] = s[e] <= t[e];
+    }
+    free(next);
+    return same;
+}
+int w5g_twice(const int64_t *s, const int64_t *t, uint64_t m, uint64_t nodes, const uint8_t *directed, int64_t *os, int64_t *ot, int64_t *oe, uint64_t *n, char *err, size_t errlen) {
+    uint64_t all = 0;
+    for (uint64_t e = 0; e < m; e++) {
+        if (s[e] < 0 || t[e] < 0 || (uint64_t)s[e] >= nodes || (uint64_t)t[e] >= nodes) return rd_fail(err, errlen, "edge %llu: a node that is not there", (unsigned long long)e);
+        all += 1 + (s[e] != t[e] && !(directed && directed[e]));
+    }
+    *n = all;
+    if (!all) return 0;
+    uint64_t *at = (uint64_t *)malloc((size_t)(nodes + 1) * 8);
+    int64_t *x = (int64_t *)malloc((size_t)all * 8);                    /* 2 e: as it is, 2 e + 1: the other way */
+    if (!at || !x) { free(at); free(x); return rd_fail(err, errlen, "out of memory"); }
+#define ONE_WAY(from, to) ((x_) & 1 ? (to)[x_ >> 1] : (from)[x_ >> 1])
+    uint64_t k = 0;
+    for (uint64_t e = 0; e < m; e++) { oe[k++] = (int64_t)(2 * e); if (s[e] != t[e] && !(directed && directed[e])) oe[k++] = (int64_t)(2 * e + 1); }
+    for (int by = 0; by < 2; by++) {                                    /* by target, then by source; each keeps the order it finds */
+        const int64_t *from = by ? x : oe; int64_t *to = by ? oe : x;
+        const int64_t *a = by ? s : t, *b = by ? t : s;
+        memset(at, 0, (size_t)(nodes + 1) * 8);
+        for (uint64_t q = 0; q < all; q++) { const int64_t x_ = from[q]; at[ONE_WAY(a, b) + 1]++; }
+        for (uint64_t v = 0; v < nodes; v++) at[v + 1] += at[v];
+        for (uint64_t q = 0; q < all; q++) { const int64_t x_ = from[q]; to[at[ONE_WAY(a, b)]++] = x_; }
+    }
+    for (uint64_t q = 0; q < all; q++) { const int64_t x_ = oe[q]; os[q] = ONE_WAY(s, t); ot[q] = ONE_WAY(t, s); oe[q] = x_ >> 1; }
+#undef ONE_WAY
+    free(at); free(x);
+    return 0;
+}

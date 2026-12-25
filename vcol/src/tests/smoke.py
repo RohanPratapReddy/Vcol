@@ -33,6 +33,89 @@ def _raises(fn, what):
     _fail("accepted: " + what)
 
 
+
+def _pyg_same(a, b, what):
+    """The same class, stores, keys in their order, types, shapes and values."""
+    _eq(type(a), type(b), what)
+    _eq([(x._key, list(x.keys())) for x in a.stores], [(x._key, list(x.keys())) for x in b.stores], what + ": keys")
+    for x, y in zip(a.stores, b.stores):
+        for k, v in x.items():
+            w = y[k]
+            _eq(type(v), type(w), "%s: %s" % (what, k))
+            if hasattr(v, "dtype"):
+                _eq((v.dtype, tuple(v.shape), v.tolist()), (w.dtype, tuple(w.shape), w.tolist()), "%s: %s" % (what, k))
+            else:
+                _eq(v, w, "%s: %s" % (what, k))
+
+
+def _pyg(path, torch, Data, HeteroData):
+    import json
+    import numpy as np
+    from torch_geometric.utils import to_undirected
+    way = lambda v: json.loads(v.read_column("graph")[0])["directed"]
+    torch.manual_seed(1)
+    e = torch.randint(0, 20, (2, 60))
+    data = Data(x=torch.rand(20, 5), edge_index=e, edge_attr=torch.rand(60, 3), y=torch.randint(0, 4, (20,)), pos=torch.rand(20, 3, dtype=torch.float64), train_mask=torch.rand(20) > 0.5,
+                split=torch.rand(20, 10) > 0.5, w=torch.arange(60, dtype=torch.int16), half=torch.rand(20, 2).half(), thin=torch.rand(20).half(), cube=torch.rand(20, 2, 3), label=torch.tensor([1.5]), one=torch.tensor(7),
+                wide=torch.rand(1, 6), flag=torch.tensor([True, False, True]), name="a graph", number=3, real=0.5, no=None, words=["n%d" % k for k in range(20)], more={"a": [1, 2.5, None]},
+                none=torch.empty(20, 0), arr=np.arange(20, dtype="u2"), edge_label_index=torch.randint(0, 20, (2, 8)))
+    v = VColio.from_pyg(data, path)
+    _pyg_same(v.to_pyg(), data, "PyG")
+    _eq(way(v), True, "PyG: edges with a direction")
+    _eq(v.verify() is not False, True, "PyG: verify")
+    one = to_undirected(e, num_nodes=20)
+    same = (one.min(0).values * 100 + one.max(0).values).float()       # the same for both ways of an edge
+    for attr, want in (None, False), (same, False), (torch.stack([same, -same], 1), False), (torch.arange(one.shape[1]), True):
+        data = Data(edge_index=one, edge_attr=attr, num_nodes=20)
+        v = VColio.from_pyg(data, path)
+        _pyg_same(v.to_pyg(), data, "PyG both ways")
+        _eq(way(v), want, "PyG: stored once")
+        _eq(v.graph_arrays()["edge_ends"][0], one.shape[1] if want else int((one[0] <= one[1]).sum()), "PyG: number of edges")
+    mixed = one[:, torch.randperm(one.shape[1])]
+    data = Data(edge_index=mixed, num_nodes=20)
+    v = VColio.from_pyg(data, path)
+    _pyg_same(v.to_pyg(), data, "PyG not sorted")
+    many = [Data(x=torch.rand(n, 4), edge_index=to_undirected(torch.randint(0, n, (2, m)), num_nodes=n) if m else torch.empty(2, 0, dtype=torch.long), y=torch.rand(1, 2), z=torch.arange(n)) for n, m in ((3, 2), (1, 0), (7, 9), (5, 5))]
+    many.append(Data(x=torch.rand(2, 4), z=torch.arange(2)))            # no edges at all, no y
+    v = VColio.from_pyg(many, path)
+    back = v.to_pyg(row=None)
+    _eq(len(back), 5, "PyG: a data set")
+    for k, (a, b) in enumerate(zip(back, many)):
+        _pyg_same(a, b, "PyG %d" % k)
+        _pyg_same(v.to_pyg(row=k), b, "PyG row %d" % k)
+    odd = [Data(x=torch.rand(1, 2), y=torch.rand(1, 3)), Data(x=torch.rand(4, 2), y=torch.rand(1, 3)), Data(x=torch.rand(2, 5), y=torch.rand(1, 1))]
+    for a, b in zip(VColio.from_pyg(odd, path).to_pyg(row=None), odd):
+        _pyg_same(a, b, "PyG: a graph of one node, and features of another number")
+    v = VColio.from_pyg(many, path)
+    VColio.from_pyg(many[2], path, append=True)
+    _pyg_same(VColio(path).to_pyg(row=5), many[2], "PyG appended")
+    h = HeteroData()
+    h.title = "papers"
+    h["paper"].x = torch.rand(6, 4)
+    h["paper"].year = torch.arange(6)
+    h["author"].x = torch.rand(3, 2)
+    h["author"].name = ["a", "b", "c"]
+    h["place"].num_nodes = 2
+    h["author", "writes", "paper"].edge_index = torch.tensor([[0, 1, 2, 2], [5, 0, 1, 1]])
+    h["author", "writes", "paper"].edge_attr = torch.rand(4, 2)
+    h["paper", "cites", "paper"].edge_index = torch.tensor([[3, 1], [1, 4]])
+    h["author", "knows", "author"].edge_index = torch.tensor([[0, 0, 1, 2], [1, 2, 0, 0]])
+    h["author", "knows", "author"].since = torch.tensor([5, 6, 5, 6])
+    h["paper", "at", "place"].edge_index = torch.empty(2, 0, dtype=torch.long)
+    v = VColio.from_pyg(h, path)
+    _pyg_same(v.to_pyg(), h, "PyG hetero")
+    _eq(len(json.loads(v.read_column("graph")[0])["edges"]), 4 + 2 + 2, "PyG hetero: stored once")
+    _pyg_same(VColio.from_pyg([h, h], path).to_pyg(row=1), h, "PyG hetero, second")
+    v = VColio.create(path, {"graph": {"kind": "graph", "values": [{"nodes": [{"id": "a", "kind": "k", "size": 1}, {"id": "b", "kind": "l", "size": 2}, {"id": "c", "kind": "k"}],
+                                                                    "edges": [{"source": "a", "target": "b", "w": 0.5}, {"source": "c", "target": "b", "w": 1.5}], "directed": False}]}})
+    d = v.to_pyg()
+    _eq((d.edge_index.tolist(), d.edge_w.tolist(), d.node_key, d["size"], d.node_type.tolist(), d.node_type_names), ([[0, 1, 1, 2], [1, 0, 2, 1]], [0.5, 0.5, 1.5, 1.5], ["a", "b", "c"], [1, 2, None], [0, 1, 0], ["k", "l"]), "another graph for PyG")
+    for bad, what in ((Data(x=torch.rand(3, 2).bfloat16()), "bfloat16"), (Data(x=torch.rand(2, 2), f=float("nan")), "nan"), (Data(x=torch.rand(2, 2), t=(1, 2)), "tuple"),
+                      (Data(x=torch.rand(2, 2), edge_index=torch.tensor([[0], [2]])), "a node too many"), (Data(x=torch.rand(2, 2), graph=torch.rand(3)), "a taken name"), ([], "no graph"),
+                      (Data(x=torch.rand(2, 2), adj=torch.eye(2).to_sparse_csr()), "a sparse tensor"), ([Data(x=torch.rand(2, 2)), Data(x=torch.rand(2, 2).double())], "two types"), ([Data(x=torch.rand(2, 2)), h], "two classes")):
+        _raises(lambda: VColio.from_pyg(bad, path), what)
+
+
 def leftovers(d):
     return [x for x in os.listdir(d) if ".stream-" in x]
 
@@ -142,6 +225,30 @@ def graph_files(path):
         VColio.from_graph(b'{"nodes": [], "links": []}', path + "2", "node-link")
         _eq(len(w), 1, "a note")
     _raises(lambda: VColio.from_graph(b'{"nodes": [], "links": []}', path + "2", "node-link", strict=True), "strict")
+    # arrays in one piece, as fields and as columns; nulls beside numbers
+    import struct
+    six = struct.pack("6f", 1, 2, 3, 4, 5, 6)
+    x = {"kind": "vector", "element": "f32", "shape": [2], "values": six, "valid": b"\1\0\1"}
+    g = {"kind": "graph", "node_ends": [3], "edge_ends": [2], "source": [0, 1], "target": [1, 2], "directed": True, "nodes": {"x": x, "n": {"kind": "i32", "values": memoryview(struct.pack("3i", 7, 0, 9)).cast("i"), "valid": b"\1\0\1"}},
+         "edges": {"m": {"kind": "matrix", "element": "u8", "ndim": 2, "shapes": memoryview(struct.pack("4I", 1, 2, 2, 2)).cast("I"), "values": b"abcdef"}}}
+    v = VColio.create(path + "2", {"graph": g})
+    for masks in (False, True):
+        a = v.graph_arrays(masks=masks)
+        f = a["nodes"]["x"]
+        _eq((f["kind"], f["element"], f["shape"], bytes(f["values"])[:8], bytes(f["values"])[16:], f["valid"].tolist()), ("vector", "f32", [2], six[:8], six[16:], [True, False, True]), "a field of vectors")
+        f = a["nodes"]["n"]
+        _eq((f["values"].tolist()[::2], f["valid"].tolist()) if masks else f["values"], ([7, 9], [True, False, True]) if masks else [7, None, 9], "nulls among numbers")
+        f = a["edges"]["m"]
+        _eq((f["ndim"], f["shapes"].tolist(), bytes(f["values"])), (2, [1, 2, 2, 2], b"abcdef"), "a field of matrices")
+        _eq(VColio.create(path + "3", {"graph": a}).read_column("graph"), v.read_column("graph"), "arrays there and back")
+    _eq(VColio.create(path + "2", {"x": x}).read_column("x"), [((2,), six[:8]), None, ((2,), six[16:])], "a column of vectors in one piece")
+    for bad in {"shape": None}, {"shape": []}, {"shape": [0]}, {"shape": [-1]}, {"shape": [5]}, {"shape": [2] * 9}, {"shape": [2**31, 2**31]}, {"shape": ["a"]}, {"element": "f8"}, {"element": 4}, {"valid": b"\1"}, {"values": six[:-1]}, \
+            {"shape": None, "shapes": b"abc"}, {"shape": None, "shapes": memoryview(struct.pack("2I", 2, 3)).cast("I"), "valid": None}, {"shape": None, "shapes": memoryview(struct.pack("2I", 2, 3)).cast("I"), "ndim": 0}:
+        try:
+            VColio.create(path + "2", {"x": dict(x, **bad)})
+        except (ValueError, TypeError, OverflowError, vcol.VcolError):
+            continue
+        _fail("accepted: %r" % (bad,))
     try:
         import networkx as nx
     except ImportError:
@@ -176,6 +283,13 @@ def graph_files(path):
         wide = {"nodes": [{"id": 1}, {"id": 2}, {"id": 3}], "edges": [{"w": 5, "members": [{"node": 1, "side": "source"}, {"node": 2}, {"node": 3, "side": "target"}]}], "directed": True, "hyper": True}
         v = VColio.create(path + "2", {"graph": {"kind": "graph", "values": [wide]}})
         _eq([json.loads(x) for x in VColio.from_networkx(v.to_networkx(), path + "3").read_column("graph")], [wide], "edges with members through NetworkX")
+    try:
+        import torch
+        from torch_geometric.data import Data, HeteroData
+    except ImportError:
+        print("  no PyTorch Geometric here: its connector is not tested")
+    else:
+        _pyg(path + "2", torch, Data, HeteroData)
     try:
         import numpy as np
         import scipy.io

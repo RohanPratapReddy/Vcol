@@ -433,12 +433,47 @@ static void h_special(void) {
     }
 }
 #ifndef GRAPHS_NO_MAIN
+/* edges that others keep as two (w5g_once, w5g_twice), against the definition: a table of all pairs */
+static void g_twice(uint64_t k) {
+    enum { MOST = 12 };
+    const uint64_t n = 1 + rng() % MOST, loops = rng() % 2, wrong = rng() % 4;
+    static int64_t s[2 * MOST * MOST + 2], t[2 * MOST * MOST + 2], w[2 * MOST * MOST + 2], x[MOST * MOST], y[MOST * MOST], os[2 * MOST * MOST], ot[2 * MOST * MOST], oe[2 * MOST * MOST];
+    uint8_t keep[2 * MOST * MOST + 2], way[MOST * MOST]; int64_t have[MOST][MOST] = {{0}};
+    for (uint64_t a = 0; a < n; a++) for (uint64_t b = a + !loops; b < n; b++) if (rng() % 3 == 0) have[a][b] = have[b][a] = 1 + (int64_t)(rng() % 5);
+    uint64_t m = 0, q = 0, all = 0;
+    for (uint64_t a = 0; a < n; a++) for (uint64_t b = 0; b < n; b++) if (have[a][b]) { s[m] = (int64_t)a; t[m] = (int64_t)b; w[m++] = have[a][b]; }
+    int want = m > 0;
+    if (m && wrong == 1) { const uint64_t e = rng() % m; if (s[e] != t[e]) { w[e]++; want = 0; } }                                                     /* other data */
+    if (m && wrong == 2) { const uint64_t e = rng() % m; if (s[e] != t[e]) want = 0; memmove(s + e, s + e + 1, (m - e - 1) * 8); memmove(t + e, t + e + 1, (m - e - 1) * 8); memmove(w + e, w + e + 1, (m - e - 1) * 8); m--; if (!m) want = 0; }
+    if (m > 1 && wrong == 3) { const uint64_t e = rng() % (m - 1); int64_t z = s[e]; s[e] = s[e + 1]; s[e + 1] = z; z = t[e]; t[e] = t[e + 1]; t[e + 1] = z; want = 0; }        /* another order */
+    const W5In f = ints("w", w, m);
+    CHECK(w5g_once(s, t, m, n, &f, 1, keep, er, sizeof er) == want, "once %llu: not %d", (unsigned long long)k, want);
+    if (want) {
+        for (uint64_t e = 0; e < m; e++) { CHECK(keep[e] == (s[e] <= t[e]), "once %llu: edge %llu", (unsigned long long)k, (unsigned long long)e); if (keep[e]) { x[q] = s[e]; y[q++] = t[e]; } }
+        CHECK(!w5g_twice(x, y, q, n, NULL, os, ot, oe, &all, er, sizeof er) && all == m && !memcmp(os, s, m * 8) && !memcmp(ot, t, m * 8), "twice %llu", (unsigned long long)k);
+        for (uint64_t e = 0; e < all; e++) CHECK((x[oe[e]] == s[e] && y[oe[e]] == t[e]) || (x[oe[e]] == t[e] && y[oe[e]] == s[e]), "twice %llu: the number of edge %llu", (unsigned long long)k, (unsigned long long)e);
+    }
+    /* any edges, some with a direction, also the same more than once */
+    q = rng() % (MOST * MOST);
+    uint64_t sum = 0, both_ways = 0;
+    for (uint64_t e = 0; e < q; e++) { x[e] = (int64_t)(rng() % n); y[e] = (int64_t)(rng() % n); way[e] = rng() % 2; both_ways += 1 + (!way[e] && x[e] != y[e]); }
+    CHECK(!w5g_twice(x, y, q, n, way, os, ot, oe, &all, er, sizeof er) && all == both_ways, "mixed %llu", (unsigned long long)k);
+    for (uint64_t e = 0; e < all; e++) {
+        const int64_t z = oe[e];
+        CHECK((os[e] == x[z] && ot[e] == y[z]) || (!way[z] && os[e] == y[z] && ot[e] == x[z]), "mixed %llu: edge %llu", (unsigned long long)k, (unsigned long long)e);
+        CHECK(!e || os[e - 1] < os[e] || (os[e - 1] == os[e] && (ot[e - 1] < ot[e] || (ot[e - 1] == ot[e] && oe[e - 1] < oe[e]))), "mixed %llu: order", (unsigned long long)k);
+        sum++;
+    }
+    CHECK(sum == all, "mixed %llu", (unsigned long long)k);
+    if (q) { x[rng() % q] = (int64_t)n; CHECK(w5g_twice(x, y, q, n, way, os, ot, oe, &all, er, sizeof er) == -1 && w5g_once(x, y, q, n, NULL, 0, keep, er, sizeof er) == -1, "a node too many"); }
+}
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 1500;
     const char *of = n > 3 ? a[3] : "rtld";
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
     snprintf(path, sizeof path, "%s/graphs_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
     if (strchr(of, 'r')) { g_rules(); h_rules(); CHECK(!others, "%llu rules that the checker did not see", (unsigned long long)others); g_inputs(); g_special(); h_special(); }
+    for (uint64_t k = 0; strchr(of, 't') && k < many * 20; k++) g_twice(k);
     for (uint64_t k = 0; strchr(of, 't') && k < many / 8; k++) {
         GSet g; char what[80];
         g_make(&g, 1 + rng() % 40, 1 + rng() % 30, rng() % 90, W5G_MEMBERS, (int)(k % 3 ? k % 3 * 2 - 1 : 0), (int)(k / 3 % 3), (int)(k % 2));

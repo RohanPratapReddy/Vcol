@@ -171,6 +171,349 @@ def _of_node_link(networkx, d):
     return g
 
 
+# ---- PyTorch Geometric. Written after its version 2.8.1: data/data.py, data/hetero_data.py, data/storage.py
+def _pyg_no(where, why):
+    raise ValueError("PyTorch Geometric: %s %s" % (where, why))
+
+
+def _pyg_type(name):
+    """The name of a node type, or of an edge type in the way PyTorch Geometric writes it as one word."""
+    parts = name if isinstance(name, tuple) else (name,)
+    if len(parts) not in (1, 3) or not all(isinstance(p, str) and p and "__" not in p and (len(parts) == 1 or (p[0] != "_" and p[-1] != "_")) for p in parts):
+        _pyg_no("the type %r" % (name,), "is not a text without __ in it, or three of them")
+    return "__".join(parts)
+
+
+class _PygFields:
+    """The fields of all nodes or all edges, collected type by type and graph by graph."""
+
+    def __init__(self):
+        self.n, self.f = 0, {}
+
+    def add(self, name, at, value):
+        kind = ("text",) if isinstance(value, list) else (value.dtype.kind, value.dtype.itemsize) + value.shape[1:]
+        if self.f.setdefault(name, (kind, []))[0] != kind:
+            _pyg_no(name, "has not the same type and shape everywhere: %r and %r" % (self.f[name][0], kind))
+        self.f[name][1].append((at, value))
+
+    def columns(self, np):
+        return {name: _pyg_column(np, kind, parts, self.n) for name, (kind, parts) in self.f.items()}
+
+
+def _pyg_column(np, kind, parts, n):
+    """n rows, null where no part is."""
+    if kind == ("text",):
+        out = [None] * n
+        for at, v in parts:
+            out[at:at + len(v)] = v
+        return {"kind": "text", "values": out}
+    if len(parts) == 1 and len(parts[0][1]) == n:
+        v, valid = parts[0][1], None
+    else:
+        v, valid = np.zeros((n,) + kind[2:], parts[0][1].dtype), np.zeros(n, bool)
+        for at, p in parts:
+            v[at:at + len(p)], valid[at:at + len(p)] = p, True
+    v = np.ascontiguousarray(v)
+    spec = {} if valid is None or valid.all() else {"valid": valid}
+    if len(kind) == 2 and kind != ("f", 2):
+        return dict(spec, kind="bool" if kind[0] == "b" else "%s%d" % (kind[0], 8 * kind[1]), values=v)
+    shape = list(kind[2:]) or [1]
+    return dict(spec, kind={1: "vector", 2: "matrix"}.get(len(shape), "tensor"), element="%s%d" % ({"b": "u"}.get(kind[0], kind[0]), 8 * kind[1]), shape=shape, values=v)
+
+
+def _pyg_in(graphs):
+    import numpy as np
+    import torch
+    from torch_geometric.data import Data, HeteroData
+    if not graphs:
+        raise ValueError("an empty list of graphs")
+    hetero = type(graphs[0]) is HeteroData
+    nodes, edges, rows, about = _PygFields(), _PygFields(), {}, []
+    kinds, levels, ends, sources, targets, ways = ([], []), ({}, {}), ([], []), [], [], []
+
+    def array(where, v):
+        try:
+            a = v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v
+        except (TypeError, RuntimeError) as e:
+            _pyg_no(where, "cannot be stored: %s" % e)
+        if a.dtype.kind not in "biuf" or a.dtype.itemsize > 8:
+            _pyg_no(where, "has the type %s, which has no place" % a.dtype)
+        return a.astype(a.dtype.newbyteorder("="), copy=False)
+
+    def stores_of(data):
+        return [(None, data.stores[0])] + (data.node_items() + data.edge_items() if hetero else [])
+
+    def place(data, of, store, key, v, a):
+        """"node", "edge" or "row": what PyTorch Geometric takes this tensor for."""
+        if a.ndim and data.__cat_dim__(key, v, store) == 0:
+            if not isinstance(of, tuple) and (of is not None or not hetero) and store.is_node_attr(key):
+                return "node"
+            if (isinstance(of, tuple) or not hetero) and "edge_index" in store and store["edge_index"].shape[-1] and store.is_edge_attr(key):
+                return "edge"
+        return "row"
+
+    # y of the shape [1, 3] belongs to the graph, but in a graph with one node it looks like one of the node: what is not the same everywhere belongs to the graphs
+    seen = {}
+    for data in graphs if len(graphs) > 1 else ():
+        for of, store in stores_of(data) if (type(data) is HeteroData) == hetero else ():
+            for key, v in store.items():
+                if type(v) in (torch.Tensor, np.ndarray) and v.ndim and 0 not in v.shape:
+                    seen.setdefault((of, key), set()).add((place(data, of, store, key, v, v), str(v.dtype), tuple(v.shape[1:])))
+
+    for r, data in enumerate(graphs):
+        if type(data) not in (Data, HeteroData) or (type(data) is HeteroData) != hetero:
+            _pyg_no("graph %d" % r, "is a %s; all are Data, or all are HeteroData" % type(data).__name__)
+        first, stores = nodes.n, []
+        parts = stores_of(data)
+        begin = {}                                                      # node type -> its first node in this graph, and how many
+        for of, store in parts if hetero else [(None, data)]:
+            if hetero and (of is None or isinstance(of, tuple)):
+                continue
+            n = store.num_nodes
+            if n is None:
+                if hetero or data.keys():
+                    _pyg_no("graph %d" % r, "does not say how many nodes it has%s: set num_nodes" % (" of the type %r" % of if hetero else ""))
+                n = 0
+            begin[of] = nodes.n, int(n)
+            if hetero:
+                kinds[0].append(np.full(n, levels[0].setdefault(_pyg_type(of), len(levels[0])), "u4"))
+            nodes.n += int(n)
+        for of, store in parts:
+            is_edge, word = isinstance(of, tuple) or not hetero, None if of is None else _pyg_type(of)
+            dot = "" if of is None else word + "."
+            m, keep, held, mine = 0, None, [], {}
+            if is_edge and "edge_index" in store:
+                v = store["edge_index"]
+                if type(v) not in (torch.Tensor, np.ndarray) or v.ndim != 2 or v.shape[0] != 2 or array("edge_index", v).dtype.kind not in "iu":
+                    _pyg_no(dot + "edge_index", "is not a tensor of whole numbers with the shape [2, edges]")
+                e = array("edge_index", v).astype("i8")
+                m = e.shape[1]
+            for key, v in store.items():
+                where, how = dot + key, {"key": key}
+                held.append(how)
+                if type(v) in (torch.Tensor, np.ndarray):
+                    a = array(where, v)
+                    how["type"] = str(v.dtype) if type(v) is torch.Tensor else "numpy." + v.dtype.name
+                    if a.ndim == 1 and a.dtype == "f2":
+                        how["flat"] = True                              # half floats are only stored in arrays
+                    at = place(data, of, store, key, v, a) if len(seen.get((of, key), ())) < 2 else "row"
+                    if key == "edge_index" and is_edge:
+                        how["in"] = "edges"
+                    elif not a.size or a.ndim > 8:
+                        if a.ndim > 8:
+                            _pyg_no(where, "has more than 8 axes")
+                        how.update({"in": "empty", "shape": list(a.shape)})
+                    elif at == "node":
+                        how["in"] = "node"
+                        nodes.add(where, begin[of][0], a)
+                    elif at == "edge":
+                        how["in"] = "edge"
+                        mine[where] = a
+                    else:
+                        how["in"] = "row"
+                        if not a.ndim:
+                            how["single"] = True
+                            a = a.reshape(1)
+                        if where in ("graph", "about"):
+                            _pyg_no(where, "is the name of a column that the graph itself needs")
+                        rows.setdefault(where, {})[r] = a
+                elif isinstance(v, list) and v and all(isinstance(t, str) for t in v) and (len(v) == begin[of][1] if of in begin else False):
+                    how["in"] = "node"
+                    nodes.add(where, begin[of][0], v)
+                elif isinstance(v, list) and m and len(v) == m and all(isinstance(t, str) for t in v):
+                    how["in"] = "edge"
+                    mine[where] = v
+                else:
+                    try:
+                        same = repr(json.loads(json.dumps(v, allow_nan=False))) == repr(v)
+                    except (TypeError, ValueError):
+                        same = False
+                    if not same:
+                        _pyg_no(where, "is a %s that has no place" % type(v).__name__)
+                    how.update({"in": "value", "value": v})
+            if m:
+                a, b = (begin.get(of[0]), begin.get(of[2])) if hetero else (begin[None],) * 2
+                if a is None or b is None:
+                    _pyg_no(word, "joins a type of nodes that the graph does not have")
+                for q, x in (a, 0), (b, 1):
+                    if e[x].min() < 0 or e[x].max() >= q[1]:
+                        _pyg_no(dot + "edge_index", "names a node that is not there")
+                if a == b:
+                    f = _PygFields()
+                    f.n = m
+                    for k, v in mine.items():
+                        f.add(k, 0, v)
+                    keep = _vcol.edges_once({"source": np.ascontiguousarray(e[0]), "target": np.ascontiguousarray(e[1]), "edges": f.columns(np)}, a[1])
+                if keep is not None:
+                    keep = np.asarray(keep)
+                    e = e[:, keep]
+                    mine = {k: [t for t, y in zip(v, keep) if y] if isinstance(v, list) else v[keep] for k, v in mine.items()}
+                m = e.shape[1]
+                for k, v in mine.items():
+                    edges.add(k, edges.n, v)
+                sources.append(e[0] + (a[0] - first))
+                targets.append(e[1] + (b[0] - first))
+                ways.append(np.full(m, keep is None))
+                if hetero:
+                    kinds[1].append(np.full(m, levels[1].setdefault(word, len(levels[1])), "u4"))
+                edges.n += m
+            stores.append({"of": of if of is None else list(of) if isinstance(of, tuple) else of, "keys": held})
+        ends[0].append(nodes.n)
+        ends[1].append(edges.n)
+        about.append(json.dumps({"pyg": {"class": type(data).__name__, "stores": stores}}))
+    for x, names in (0, nodes.f), (1, edges.f):
+        for name, (_, parts) in names.items() if hetero else ():        # paper.x may not be the field of two types
+            if sum(name.startswith(t + ".") for t in levels[x]) > 1:
+                _pyg_no(name, "could belong to two types")
+    join = lambda x, t: np.concatenate(x).astype(t, copy=False) if x else np.zeros(0, t)
+    way = join(ways, bool)
+    spec = {"kind": "graph", "node_ends": ends[0], "edge_ends": ends[1], "source": join(sources, "i8"), "target": join(targets, "i8"),
+            "directed": bool(way[0]) if len(way) and (way == way[0]).all() else way if len(way) else True, "nodes": nodes.columns(np), "edges": edges.columns(np)}
+    for x, key in (0, "node_kind"), (1, "edge_kind"):
+        if levels[x] and kinds[x]:
+            spec[key] = {"kind": "labels", "levels": list(levels[x]), "values": join(kinds[x], "u4").tolist()}
+    out = {"graph": spec, "about": {"kind": "json", "values": about}}
+    for name, of in rows.items():
+        have = list(of.values())
+        if any(a.dtype != have[0].dtype or a.ndim != have[0].ndim for a in have):
+            _pyg_no(name, "has not the same type everywhere")
+        a, shapes = have[0], np.zeros((len(graphs), have[0].ndim), "u4")
+        for r, v in of.items():
+            shapes[r] = v.shape
+        out[name] = {"kind": {1: "vector", 2: "matrix"}.get(a.ndim, "tensor"), "element": "%s%d" % ({"b": "u"}.get(a.dtype.kind, a.dtype.kind), 8 * a.dtype.itemsize), "ndim": a.ndim, "shapes": shapes,
+                     "values": np.concatenate([v.reshape(-1) for v in have]), "valid": np.array([r in of for r in range(len(graphs))])}
+    return out
+
+
+def _pyg_out(a, about, read):
+    import numpy as np
+    import torch
+    from torch_geometric.data import Data, HeteroData
+    source, target = np.asarray(a["source"]), np.asarray(a["target"])
+    ends = [np.concatenate([[0], np.asarray(a[k])]).astype("i8") for k in ("node_ends", "edge_ends")]
+    way = a["directed"] if isinstance(a["directed"], bool) else np.asarray(a["directed"])
+    codes = [np.asarray(a[k]["values"]) if k in a else None for k in ("node_kind", "edge_kind")]
+
+    def field(f, at):
+        """Rows at of a field: an array, or a list where it is none or has nulls."""
+        if isinstance(f, list):
+            return [f[i] for i in at]
+        if f["kind"] in ("labels", "json"):
+            v = [f["values"][i] for i in at]
+            return [None if x is None else f["levels"][x] if f["kind"] == "labels" else json.loads(x) for x in v]
+        v = np.asarray(f["values"])
+        if "element" in f:
+            if "shape" not in f:
+                k, size, begin, out = np.asarray(f["shapes"]).reshape(-1, f["ndim"]).astype("i8"), int(f["element"][1:]) // 8, 0, []
+                bytes_ = k.prod(axis=1) * size
+                begin = np.cumsum(bytes_) - bytes_
+                ok = f.get("valid")
+                return [None if ok is not None and not ok[i] else v[begin[i]:begin[i] + bytes_[i]].copy().view(f["element"][0] + str(size)).reshape(k[i]) for i in at]
+            v = np.frombuffer(f["values"], f["element"][0] + str(int(f["element"][1:]) // 8)).reshape([-1] + f["shape"])
+        v = v[at]
+        ok = np.asarray(f["valid"])[at] if "valid" in f else None
+        return v if ok is None or ok.all() else [x if y else None for x, y in zip(v if v.ndim > 1 else v.tolist(), ok)]
+
+    def edges_of(at, nodes, local):
+        s, t = local[source[at]], local[target[at]]
+        one = way if isinstance(way, bool) else way[at]
+        if one is True or (one is not False and one.all()):
+            return s, t, at
+        s, t, e = _vcol.edges_twice({"source": s, "target": t, "directed": None if one is False else one}, nodes)
+        return np.asarray(s), np.asarray(t), at[np.asarray(e)]
+
+    def typed(v, how, where):
+        if isinstance(v, list):
+            if "type" in how:
+                _pyg_no(where, "has nulls now")
+            return v
+        if how["type"].startswith("numpy."):
+            return np.array(v, how["type"][6:])
+        return torch.from_numpy(np.array(v)).to(getattr(torch, how["type"].split(".")[1]))
+
+    out = []
+    for r in range(len(ends[0]) - 1):
+        n0, n1, e0, e1 = (int(x) for x in (ends[0][r], ends[0][r + 1], ends[1][r], ends[1][r + 1]))
+        note = json.loads(about[r]) if about is not None and isinstance(about[r], str) else about[r] if about is not None else None
+        pyg = note.get("pyg") if isinstance(note, dict) else None
+        if not pyg:
+            local = np.arange(n1 - n0)
+            s, t, at = edges_of(np.arange(e0, e1), n1 - n0, local)
+            tensor = lambda v: v if isinstance(v, list) else torch.from_numpy(np.array(v))
+            data = Data(edge_index=torch.from_numpy(np.array([s, t])), num_nodes=n1 - n0)
+            for key, rows, group in ("node", np.arange(n0, n1), "nodes"), ("edge", at, "edges"):
+                for name, f in a[group].items():
+                    data[name if key == "node" or name.startswith("edge") else "edge_" + name] = tensor(field(f, rows))
+                if key + "_key" in a:
+                    data[key + "_key"] = tensor(field(a[key + "_key"], rows))
+                k = a.get(key + "_kind")
+                if k:
+                    codes_ = field(dict(k, kind="u32"), rows)
+                    data[key + "_type"] = codes_ if isinstance(codes_, list) else torch.from_numpy(codes_.astype("i8"))
+                    data[key + "_type_names"] = list(k["levels"])
+            if note:
+                data["about"] = note
+            out.append(data)
+            continue
+        hetero = pyg["class"] == "HeteroData"
+        data = HeteroData() if hetero else Data()
+        where = {None: np.arange(n0, n1)}
+        for store in pyg["stores"]:
+            of = tuple(store["of"]) if isinstance(store["of"], list) else store["of"]
+            word = None if of is None else _pyg_type(of)
+            dot, x = "" if of is None else word + ".", int(isinstance(of, tuple))
+            to = data if of is None else data[of]
+            if of is None and hetero:
+                at = nodes = None
+            else:
+                rows = np.arange(*((n0, n1), (e0, e1))[x])
+                if hetero:
+                    names = a[("node_kind", "edge_kind")[x]]["levels"] if codes[x] is not None else []
+                    rows = rows[codes[x][rows] == names.index(word)] if word in names else rows[:0]
+                if not x:
+                    where[of] = nodes = rows
+                if x or not hetero:
+                    local = np.full(n1 - n0, -1)
+                    if hetero:
+                        local[where[of[2]] - n0] = np.arange(len(where[of[2]]))
+                        t = local[target[rows]]
+                        local[:] = -1
+                        local[where[of[0]] - n0] = np.arange(len(where[of[0]]))
+                        if of[0] == of[2]:
+                            s, t, at = edges_of(rows, len(where[of[0]]), local)
+                        else:
+                            s, at = local[source[rows]], rows
+                    else:
+                        local[:] = np.arange(n1 - n0)
+                        s, t, at = edges_of(np.arange(e0, e1), n1 - n0, local)
+            for how in store["keys"]:
+                key, place, name = how["key"], how["in"], dot + how["key"]
+                if place == "value":
+                    v = how["value"]
+                elif place == "empty":
+                    v = typed(np.zeros(how["shape"]), how, name)
+                elif place == "edges":
+                    v = typed(np.array([s, t]), how, name)
+                elif place == "row":
+                    v = read(name)
+                    if v is None or v[r] is None:
+                        _pyg_no(name, "is not in the file any more")
+                    kind = np.dtype(how["type"].split(".")[1])
+                    v = np.frombuffer(v[r][1], "u1" if kind == bool else kind).reshape(v[r][0])
+                    v = typed(v.reshape(()) if how.get("single") else v, how, name)
+                else:
+                    f = a[place + "s"].get(name)
+                    if f is None:
+                        _pyg_no(name, "is not in the file any more")
+                    v = field(f, nodes if place == "node" else at)
+                    if how.get("flat") and not isinstance(v, list):
+                        v = v[:, 0]
+                    v = typed(v, how, name)
+                to[key] = v
+        out.append(data)
+    return out
+
+
 class VColio:
     """Direct 1-call Python facade over the `_vcol` C library."""
 
@@ -639,10 +982,11 @@ class VColio:
         with open(out_path, "wb") as f:
             f.write(text)
 
-    def graph_arrays(self, column=None, row=None):
+    def graph_arrays(self, column=None, row=None, masks=False):
         """Trees or graphs as arrays, all rows together or one: a dict that create() and append() take again. Whole numbers are memoryviews, which numpy.asarray takes without a copy;
-        fields are {"kind": type, "values": ..}, texts lists. Changes that wait in the file are in it."""
-        return _vcol.graph_arrays(self._require_path(), column, row or 0, -1 if row is None else 1)
+        fields are {"kind": type, "values": ..}, texts lists. Fields of arrays have "element", "shape" (of each) and the bytes of all of them. Nulls among numbers make a list, or
+        with masks they stay a memoryview, and "valid" says which are there. Changes that wait in the file are in it."""
+        return _vcol.graph_arrays(self._require_path(), column, row or 0, -1 if row is None else 1, masks)
 
     @classmethod
     def from_networkx(cls, graphs, path, append=False, **options):
@@ -696,6 +1040,30 @@ class VColio:
         if rows and k == ["row"] * rows + ["column"] * (n - rows) and (not len(s) or (s.max() < rows and d.min() >= rows)):
             return scipy.sparse.coo_array((v, (s, d - rows)), shape=(rows, n - rows))
         return scipy.sparse.coo_array((v, (s, d)), shape=(n, n))
+
+    @classmethod
+    def from_pyg(cls, data, path, append=False, **options):
+        """Data or HeteroData of PyTorch Geometric, or a list of them (a data set), into a file: a row for each. to_pyg gives the same again, on the CPU.
+
+        "graph" holds the graphs. What belongs to nodes or edges are fields of them, in a HeteroData with the type before the name: "paper.x", "author__writes__paper.edge_attr". Edges that
+        stand there both ways with the same data, sorted as to_undirected() leaves them, are stored once, without direction. Tensors of a whole graph are columns of their own, for
+        example "y"; "about" says what else is needed to make the same object. Anything that has no place, such as a SparseTensor, is an error."""
+        columns = _pyg_in(list(data) if isinstance(data, (list, tuple)) else [data])
+        if append:
+            cls(path).append(columns, **options)
+            return cls(path)
+        return cls.create(path, columns, **options)
+
+    def to_pyg(self, column=None, row=0):
+        """One graph for PyTorch Geometric, or with row None a list of all. What from_pyg stored comes back as it was. Any other graph becomes a Data: fields of nodes keep their names, those of
+        edges begin with "edge_", numbers are tensors and everything else lists; kinds are node_type and edge_type, whose names are in node_type_names and edge_type_names."""
+        a = self.graph_arrays(column, row, True)
+        if a["kind"] != "graph" or "source" not in a:
+            raise ValueError("PyTorch Geometric takes graphs whose edges join two nodes")
+        names = self.columns()
+        read = lambda c: self.read_column(c, row or 0, None if row is None else 1)
+        out = _pyg_out(a, read("about") if "about" in names else None, lambda c: read(c) if c in names else None)
+        return out if row is None else out[0]
 
     # ---- container / FEC5 / repair
     def is_container(self):

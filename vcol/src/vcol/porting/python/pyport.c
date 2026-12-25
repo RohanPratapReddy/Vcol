@@ -670,6 +670,71 @@ static int fill_nested_arrays(PyObject *spec, int code, W5In *in, W5Keep *keep) 
     in->kind = code; in->rows = rows;
     return nested_indexes(spec, in);
 }
+/* spec["valid"]: a buffer of one byte (or ?) for each row */
+static int col_valid(PyObject *spec, W5In *in, W5Keep *keep) {
+    PyObject *o = PyDict_GetItemString(spec, "valid");
+    Py_buffer b;
+    if (!o || o == Py_None) return 0;
+    if (PyObject_GetBuffer(o, &b, PyBUF_C_CONTIGUOUS)) return -1;
+    uint8_t *v = (uint64_t)b.len == in->rows && b.itemsize == 1 ? (uint8_t *)keep_alloc(keep, (size_t)b.len + 1) : NULL;
+    if (v) for (Py_ssize_t r = 0; r < b.len; r++) v[r] = ((const uint8_t *)b.buf)[r] != 0;
+    else PyErr_SetString(PyExc_ValueError, "'valid' has one byte for each row");
+    PyBuffer_Release(&b);
+    in->valid = v;
+    return v ? 0 : -1;
+}
+/* arrays of all rows in one piece: {"kind": .., "element": "f32", "shape": the shape of each row, or "shapes": u32, those of all rows one after the other, "values": a buffer, "valid"}.
+ * With "shape" a null row has its place in the values, with "shapes" it has none */
+static int fill_array_block(PyObject *spec, PyObject *values, int code, W5In *in, W5Keep *keep) {
+    PyObject *e = PyDict_GetItemString(spec, "element"), *sh = PyDict_GetItemString(spec, "shape"), *many = PyDict_GetItemString(spec, "shapes"), *nd = PyDict_GetItemString(spec, "ndim");
+    const char *t = e && PyUnicode_Check(e) ? PyUnicode_AsUTF8(e) : NULL;
+    const int bits = t && t[0] ? atoi(t + 1) : 0;
+    if (!t || !strchr("iuf", t[0]) || (bits != 8 && bits != 16 && bits != 32 && bits != 64) || (t[0] == 'f' && bits == 8)) { PyErr_SetString(PyExc_ValueError, "element is i8 .. i64, u8 .. u64, f16, f32 or f64"); return -1; }
+    W5Arr *a = &in->arr;
+    uint32_t *s = NULL; Py_buffer b; uint64_t w = (uint64_t)bits / 8, need = 0; int rc = -1;
+    if (sh && sh != Py_None) {
+        PyObject *q = PySequence_Fast(sh, "'shape' is a list of numbers");
+        if (!q) return -1;
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(q);
+        if (n >= 1 && n <= 8 && (s = (uint32_t *)keep_alloc(keep, 32))) for (Py_ssize_t k = 0; k < n; k++) {
+            const unsigned long long x = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(q, k));
+            if (PyErr_Occurred() || !x || x > UINT32_MAX || w > (1ull << 40) / x) { if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "a bad shape"); Py_DECREF(q); return -1; }
+            s[k] = (uint32_t)x; w *= x;
+        }
+        Py_DECREF(q);
+        if (!s) { PyErr_SetString(PyExc_ValueError, "'shape' has 1 to 8 numbers"); return -1; }
+        a->ndim = (uint32_t)n; a->shape = s;
+    } else {
+        const long n = nd ? PyLong_AsLong(nd) : 1;
+        if (PyErr_Occurred() || n < 1 || n > 8 || !many || PyObject_GetBuffer(many, &b, PyBUF_C_CONTIGUOUS)) { if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "arrays need 'shape', or 'shapes' and 'ndim' from 1 to 8"); return -1; }
+        if (b.itemsize != 4 || b.len % (4 * n) || !(s = (uint32_t *)keep_alloc(keep, (size_t)b.len + 4))) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "'shapes' are u32, 'ndim' for each row"); return -1; }
+        memcpy(s, b.buf, (size_t)b.len);
+        in->rows = (uint64_t)b.len / 4 / (uint64_t)n;
+        PyBuffer_Release(&b);
+        a->ndim = (uint32_t)n; a->shapes = s;
+    }
+    if (PyObject_GetBuffer(values, &b, PyBUF_C_CONTIGUOUS)) return -1;
+    if (a->shape) { in->rows = (uint64_t)b.len / w; need = in->rows * w; }
+    if (col_valid(spec, in, keep)) goto out;
+    for (uint64_t r = 0; a->shapes && r < in->rows; r++) {
+        uint64_t x = (uint64_t)bits / 8;
+        if (in->valid && !in->valid[r]) continue;
+        for (uint32_t k = 0; k < a->ndim; k++) { const uint32_t y = s[r * a->ndim + k]; if (y && x > (1ull << 40) / y) { PyErr_SetString(PyExc_ValueError, "a bad shape"); goto out; } x *= y; }
+        need += x;
+        if (need > (uint64_t)b.len) break;
+    }
+    if (need != (uint64_t)b.len) { PyErr_SetString(PyExc_ValueError, "the bytes of the arrays do not fit their shape"); goto out; }
+    uint8_t *d = (uint8_t *)keep_alloc(keep, (size_t)b.len + 1);
+    if (!d) { PyErr_NoMemory(); goto out; }
+    memcpy(d, b.buf, (size_t)b.len);
+    a->code = code; a->ek = t[0]; a->ew = bits / 8; a->data = d;
+    in->kind = W5I_ARRAY;
+    rc = 0;
+out:
+    PyBuffer_Release(&b);
+    return rc;
+}
+
 static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep *keep) {
     memset(in, 0, sizeof *in);
     Py_ssize_t nlen = 0;
@@ -695,7 +760,8 @@ static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep
         const char *ks = PyUnicode_AsUTF8(kobj);
         if (!ks) return -1;
         static const struct { const char *name; char k; int w; } nums[] = {{"i8", 'i', 1}, {"i16", 'i', 2}, {"i32", 'i', 4}, {"i64", 'i', 8}, {"u8", 'u', 1}, {"u16", 'u', 2}, {"u32", 'u', 4}, {"u64", 'u', 8}, {"f32", 'f', 4}, {"f64", 'f', 8}, {"bool", 'b', 1}};
-        for (size_t q = 0; q < sizeof nums / sizeof *nums; q++) if (!strcmp(ks, nums[q].name)) { int got = fill_buffer_col(vobj, nums[q].k, nums[q].w, in, keep); if (got) return got < 0 ? -1 : 0; }
+        for (size_t q = 0; q < sizeof nums / sizeof *nums; q++) if (!strcmp(ks, nums[q].name)) { int got = fill_buffer_col(vobj, nums[q].k, nums[q].w, in, keep); if (got) return got < 0 ? -1 : col_valid(val_obj, in, keep); }
+        if (array_code(ks) && PyObject_CheckBuffer(vobj) && (PyDict_GetItemString(val_obj, "shape") || PyDict_GetItemString(val_obj, "shapes"))) return fill_array_block(val_obj, vobj, array_code(ks), in, keep);
         PyObject *seq = PySequence_Fast(vobj, "column 'values' must be a sequence");
         if (!seq) return -1;
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
@@ -4150,14 +4216,16 @@ static PyObject *arrays_texts(const uint8_t *b, const uint64_t *e, const uint8_t
     }
     return l;
 }
+static int arrays_put(PyObject *d, const char *key, PyObject *o) { const int bad = !o || PyDict_SetItemString(d, key, o); Py_XDECREF(o); return bad ? -1 : 0; }
 /* a column as parse_one_col takes it, with its exact type: numbers {"kind", "values"}, texts a list */
-static PyObject *arrays_col(const W5In *c) {
+static PyObject *arrays_col(const W5In *c, int masks) {
     static const struct { char k; int w; const char *f, *name; } num[] = {{'i', 1, "b", "i8"}, {'i', 2, "h", "i16"}, {'i', 4, "i", "i32"}, {'i', 8, "q", "i64"}, {'u', 1, "B", "u8"}, {'u', 2, "H", "u16"}, {'u', 4, "I", "u32"}, {'u', 8, "Q", "u64"}, {'f', 4, "f", "f32"}, {'f', 8, "d", "f64"}, {'b', 1, "?", "bool"}};
     PyObject *v, *l;
     if (c->kind == W5I_NUMBERS) {
         size_t z = 0;
         while (z < 11 && (num[z].k != c->nk || num[z].w != c->nw)) z++;
         if (z == 11) return PyErr_Format(PyExc_TypeError, "a field of numbers of the type %c%d is not given as an array", c->nk, 8 * c->nw);
+        if (masks && c->valid) return Py_BuildValue("{s:s,s:N,s:N}", "kind", num[z].name, "values", arrays_view(c->values, c->rows, c->nw, num[z].f), "valid", arrays_view(c->valid, c->rows, 1, "?"));
         v = arrays_nulls(arrays_view(c->values, c->rows, c->nw, num[z].f), c->valid, c->rows);
         return v ? Py_BuildValue("{s:s,s:N}", "kind", num[z].name, "values", v) : NULL;
     }
@@ -4166,31 +4234,49 @@ static PyObject *arrays_col(const W5In *c) {
         if (!(v = arrays_nulls(arrays_view(c->codes, c->rows, 4, "I"), c->valid, c->rows))) { Py_DECREF(l); return NULL; }
         return Py_BuildValue("{s:s,s:N,s:N,s:O}", "kind", "labels", "levels", l, "values", v, "ordered", c->ordered ? Py_True : Py_False);
     }
+    if (c->kind == W5I_ARRAY && c->arr.code >= 0xE1 && c->arr.code <= 0xE6) {      /* as fill_array_block takes them */
+        static const char *const names[] = {"image", "video", "audio", "vector", "matrix", "tensor"};
+        const W5Arr *a = &c->arr; char el[8]; uint64_t size = 0;
+        PyObject *d;
+        snprintf(el, sizeof el, "%c%d", a->ek, 8 * a->ew);
+        for (uint64_t r = 0; r < c->rows; r++) {
+            uint64_t x = (uint64_t)a->ew;
+            if (!a->shape && c->valid && !c->valid[r]) continue;
+            for (uint32_t k = 0; k < a->ndim; k++) x *= a->shape ? a->shape[k] : a->shapes[r * a->ndim + k];
+            size += x;
+        }
+        if (!(d = Py_BuildValue("{s:s,s:s,s:I,s:N}", "kind", names[a->code - 0xE1], "element", el, "ndim", (unsigned)a->ndim, "values", arrays_view(a->data, size, 1, "B")))) return NULL;
+        if (a->shape) {
+            l = PyList_New((Py_ssize_t)a->ndim);
+            for (uint32_t k = 0; l && k < a->ndim; k++) { v = PyLong_FromUnsignedLong(a->shape[k]); if (!v) Py_CLEAR(l); else PyList_SET_ITEM(l, (Py_ssize_t)k, v); }
+        } else l = arrays_view(a->shapes, c->rows * a->ndim, 4, "I");
+        if (arrays_put(d, a->shape ? "shape" : "shapes", l) || (c->valid && arrays_put(d, "valid", arrays_view(c->valid, c->rows, 1, "?")))) { Py_DECREF(d); return NULL; }
+        return d;
+    }
     if (c->kind != W5I_TEXT && c->kind != W5I_DOCS) return PyErr_Format(PyExc_TypeError, "a field of kind %d is not given as an array", c->kind);
     if (!(l = arrays_texts(c->bytes, c->ends, c->valid, c->rows))) return NULL;
     return c->kind == W5I_DOCS ? Py_BuildValue("{s:s,s:N}", "kind", "json", "values", l) : l;
 }
-static int arrays_put(PyObject *d, const char *key, PyObject *o) { const int bad = !o || PyDict_SetItemString(d, key, o); Py_XDECREF(o); return bad ? -1 : 0; }
-static int arrays_fields(PyObject *d, const char *key, const W5In *f, uint32_t n) {
+static int arrays_fields(PyObject *d, const char *key, const W5In *f, uint32_t n, int masks) {
     PyObject *o = PyDict_New();
     for (uint32_t k = 0; o && k < n; k++) {
-        PyObject *nm = PyUnicode_DecodeUTF8((const char *)f[k].name, (Py_ssize_t)f[k].name_len, "surrogatepass"), *v = nm ? arrays_col(&f[k]) : NULL;
+        PyObject *nm = PyUnicode_DecodeUTF8((const char *)f[k].name, (Py_ssize_t)f[k].name_len, "surrogatepass"), *v = nm ? arrays_col(&f[k], masks) : NULL;
         if (!v || PyDict_SetItem(o, nm, v)) Py_CLEAR(o);
         Py_XDECREF(nm); Py_XDECREF(v);
     }
     return arrays_put(d, key, o);
 }
-static PyObject *arrays_dict(const W5In *c) {
+static PyObject *arrays_dict(const W5In *c, int masks) {
     PyObject *d = PyDict_New();
     int bad = !d;
 #define PUT(key, p, n, w, f) do { if (!bad && (p)) bad = arrays_put(d, key, arrays_view(p, n, w, f)); } while (0)
-#define COL(key, x) do { if (!bad && (x)) bad = arrays_put(d, key, arrays_col(x)); } while (0)
+#define COL(key, x) do { if (!bad && (x)) bad = arrays_put(d, key, arrays_col(x, masks)); } while (0)
     if (!bad && c->kind == W5I_TREE) {
         const W5TreeIn *t = c->tree; const uint64_t n = c->rows ? c->ends[c->rows - 1] : 0;
         bad = arrays_put(d, "kind", PyUnicode_FromString("tree"));
         PUT("ends", c->ends, c->rows, 8, "Q"); PUT("parent", t->parent, n, 8, "q"); PUT("slot", t->slot, n, 8, "Q");
         COL("node_kind", t->kind); COL("node_key", t->key);
-        if (!bad) bad = arrays_fields(d, "nodes", t->fields, t->nfields) || arrays_put(d, "many", PyBool_FromLong(t->many));
+        if (!bad) bad = arrays_fields(d, "nodes", t->fields, t->nfields, masks) || arrays_put(d, "many", PyBool_FromLong(t->many));
     } else if (!bad) {
         const W5GraphIn *g = c->graph; const uint64_t m = c->rows ? g->edge_ends[c->rows - 1] : 0;
         bad = arrays_put(d, "kind", PyUnicode_FromString("graph"));
@@ -4198,11 +4284,11 @@ static PyObject *arrays_dict(const W5In *c) {
         if (g->given == W5G_MEMBERS) {
             const uint64_t q = m ? g->member_ends[m - 1] : 0;
             PUT("member_ends", g->member_ends, m, 8, "Q"); PUT("member", g->member, q, 8, "q"); PUT("side", g->side, q, 1, "B");
-            if (!bad) bad = arrays_fields(d, "members", g->member_fields, g->n_member_fields);
+            if (!bad) bad = arrays_fields(d, "members", g->member_fields, g->n_member_fields, masks);
         } else { PUT("source", g->source, m, 8, "q"); PUT("target", g->target, m, 8, "q"); }
         if (!bad) bad = arrays_put(d, "directed", g->directed == W5G_MIXED ? arrays_view(g->mixed, m, 1, "?") : PyBool_FromLong(g->directed == W5G_DIRECTED));
         COL("node_kind", g->node_kind); COL("node_key", g->node_key); COL("edge_kind", g->edge_kind); COL("edge_key", g->edge_key);
-        if (!bad) bad = arrays_fields(d, "nodes", g->node_fields, g->n_node_fields) || arrays_fields(d, "edges", g->edge_fields, g->n_edge_fields);
+        if (!bad) bad = arrays_fields(d, "nodes", g->node_fields, g->n_node_fields, masks) || arrays_fields(d, "edges", g->edge_fields, g->n_edge_fields, masks);
     }
 #undef PUT
 #undef COL
@@ -4211,9 +4297,9 @@ static PyObject *arrays_dict(const W5In *c) {
     return d;
 }
 static PyObject *py_graph_arrays(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
-    static char *kwlist[] = {"path", "column", "start", "count", NULL};
-    const char *path, *column = NULL; unsigned long long start = 0; long long count = -1;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zKL", kwlist, &path, &column, &start, &count)) return NULL;
+    static char *kwlist[] = {"path", "column", "start", "count", "masks", NULL};
+    const char *path, *column = NULL; unsigned long long start = 0; long long count = -1; int masks = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zKLp", kwlist, &path, &column, &start, &count, &masks)) return NULL;
     char err[512] = ""; int rc = -1; W5In in; W5Keep keep = {0}; W5Many *s;
     Py_BEGIN_ALLOW_THREADS
     s = w5set_open(path, 2, err, sizeof err);
@@ -4229,10 +4315,46 @@ static PyObject *py_graph_arrays(PyObject *Py_UNUSED(self), PyObject *args, PyOb
     }
     Py_END_ALLOW_THREADS
     PyObject *d = NULL;
-    if (rc) set_vcol_err(err); else d = arrays_dict(&in);
+    if (rc) set_vcol_err(err); else d = arrays_dict(&in, masks);
     w5b_keep_free(&keep);
     if (s) w5set_close(s);
     return d;
+}
+
+/* edges_once({"source", "target", "edges": {field: column}}, nodes) -> which edges to keep as edges without direction, or None: utils/graphs/graph.h, w5g_once */
+static int edges_two(PyObject *spec, const int64_t **s, const int64_t **t, uint64_t *m, W5Keep *keep) {
+    *s = *t = NULL; *m = 0;
+    if (nested_array(spec, "source", 'i', 8, UINT64_MAX, m, s, keep) || nested_array(spec, "target", 'i', 8, *m, NULL, t, keep)) return -1;
+    if (*s && *t) return 0;
+    PyErr_SetString(PyExc_ValueError, "edges need 'source' and 'target'");
+    return -1;
+}
+static PyObject *py_edges_once(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *spec, *o = NULL; unsigned long long nodes; const int64_t *s, *t; uint64_t m; const W5In *f; uint32_t nf; W5Keep keep = {0}; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "O!K", &PyDict_Type, &spec, &nodes)) return NULL;
+    if (!edges_two(spec, &s, &t, &m, &keep) && !nested_fields(spec, "edges", m, &f, &nf, &keep)) {
+        uint8_t *k = (uint8_t *)keep_alloc(&keep, (size_t)m + 1); int rc = -1;
+        Py_BEGIN_ALLOW_THREADS
+        if (k) rc = w5g_once(s, t, m, nodes, f, nf, k, err, sizeof err);
+        Py_END_ALLOW_THREADS
+        if (!k) PyErr_NoMemory(); else if (rc < 0) set_vcol_err(err); else o = rc ? arrays_view(k, m, 1, "?") : Py_NewRef(Py_None);
+    }
+    w5b_keep_free(&keep);
+    return o;
+}
+static PyObject *py_edges_twice(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *spec, *o = NULL; unsigned long long nodes; const int64_t *s, *t; const uint8_t *way = NULL; uint64_t m, n = 0; W5Keep keep = {0}; char err[512] = "";
+    if (!PyArg_ParseTuple(args, "O!K", &PyDict_Type, &spec, &nodes)) return NULL;
+    if (!edges_two(spec, &s, &t, &m, &keep) && !nested_array(spec, "directed", 'b', 1, m, NULL, &way, &keep)) {
+        int64_t *x[3]; int rc = -1;
+        for (int k = 0; k < 3; k++) x[k] = (int64_t *)keep_alloc(&keep, (size_t)m * 16 + 8);
+        Py_BEGIN_ALLOW_THREADS
+        if (x[0] && x[1] && x[2]) rc = w5g_twice(s, t, m, nodes, way, x[0], x[1], x[2], &n, err, sizeof err);
+        Py_END_ALLOW_THREADS
+        if (rc) set_vcol_err(*err ? err : "out of memory"); else o = Py_BuildValue("(NNN)", arrays_view(x[0], n, 8, "q"), arrays_view(x[1], n, 8, "q"), arrays_view(x[2], n, 8, "q"));
+    }
+    w5b_keep_free(&keep);
+    return o;
 }
 
 static PyObject *py_append_file(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw) {
@@ -6123,7 +6245,9 @@ static PyMethodDef module_methods[] = {
     {"verify_file", (PyCFunction)py_verify_file, METH_VARARGS, "Verify a file, or a container generation chain."},
     {"graph_in", (PyCFunction)py_graph_in, METH_VARARGS | METH_KEYWORDS, "graph_in(data, path, format, names=None, append=False, options=None) -> notes. A text with trees or graphs -> a file."},
     {"graph_out", (PyCFunction)py_graph_out, METH_VARARGS | METH_KEYWORDS, "graph_out(path, format, column=None, start=0, count=-1, names=None) -> (text, notes)"},
-    {"graph_arrays", (PyCFunction)py_graph_arrays, METH_VARARGS | METH_KEYWORDS, "graph_arrays(path, column=None, start=0, count=-1) -> trees or graphs as arrays, as write takes them."},
+    {"graph_arrays", (PyCFunction)py_graph_arrays, METH_VARARGS | METH_KEYWORDS, "graph_arrays(path, column=None, start=0, count=-1, masks=False) -> trees or graphs as arrays, as write takes them. masks: nulls among numbers as \"valid\" beside them, not as a list."},
+    {"edges_once", py_edges_once, METH_VARARGS, "edges_once({source, target, edges: fields}, nodes) -> True for the edges to keep when each stands there both ways, else None."},
+    {"edges_twice", py_edges_twice, METH_VARARGS, "edges_twice({source, target, directed}, nodes) -> (source, target, edge): both ways of the edges without direction, sorted."},
     {"append_file", (PyCFunction)py_append_file, METH_VARARGS | METH_KEYWORDS, "Append rows from a CSV or JSON Lines file."},
     {"update_file", (PyCFunction)py_update_file, METH_VARARGS | METH_KEYWORDS, "Update rows from a CSV or JSON Lines file."},
     {"append_columns_file", (PyCFunction)py_append_columns_file, METH_VARARGS | METH_KEYWORDS, "Append columns from a CSV or JSON Lines file."},
