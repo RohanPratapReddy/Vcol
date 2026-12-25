@@ -86,6 +86,7 @@ struct V5File {
     ZSTD_DCtx *dctx;
     W5IO io; int has_io;
     struct { uint8_t *p; uint64_t cap; } spare[SPARES]; uint64_t blob_cap;      /* memory of decoding steps, used again by the next chunk; bytes of blob_own */
+    CardStage *card;                                       /* a graphics card is to have the values: card.h */
     struct V5File **kin; uint32_t nkin;                    /* more handles on the same bytes, one per thread, for large reads */
 };
 
@@ -477,6 +478,10 @@ TABLE_LOOPS(uint32_t, 32)
 TABLE_LOOPS(uint64_t, 64)
 static inline uint64_t count_of(uint64_t n, uint32_t w) { return n % w ? UINT64_MAX : n / w; }
 
+static void card_plan(V5File *f, const uint8_t *g, uint64_t bytes, uint8_t *want, const uint8_t *uses, CardPlan *q);      /* card.c */
+static int card_take(V5File *f, const CardPlan *q, const Reg *r, uint64_t bytes);
+
+/* CARD_NO: the card cannot have this chunk after all; again without it */
 static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, uint64_t len, uint32_t first, int has_first, uint64_t rows, uint64_t width,
                uint8_t *out, char *err, size_t errlen) {
     unsigned n = g[0], ns = g[1], ng = g[2], lw = g[3], stream = 0;
@@ -519,6 +524,8 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
         if (x.op == V5_EMIT) direct[x.a] = 1;                    /* only EMIT reads it: it is made in the output itself, and so is what a prediction starts from */
         else if (direct[x.out] && uses[x.out] == 1 && (x.op == V5_PREDICT || x.op == V5_GREEN)) direct[x.a] = 1;
     }
+    CardPlan later = {0};
+    if (f->card && f->card->on) card_plan(f, g, rows * width, want, uses, &later);      /* the steps left to the card are no longer wanted here */
     for (unsigned i = 0; i < n; i++) {
         Ins x = ins_at(g, i);
         unsigned st = stream;
@@ -819,6 +826,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
         }
         case V5_EMIT: {
             uint64_t total = rows * width;
+            if (later.steps) { rc = card_take(f, &later, r, total); goto bad; }
             if (a->rep) {
                 if (!a->n || width % a->n) FAIL("a repeated value does not fit its column");
                 if (a->n == 1) memset(out, a->p[0], total);
@@ -1013,7 +1021,10 @@ static inline int load_chunk(V5File *f, uint32_t col, uint64_t row, uint8_t *to,
             f->blob = f->blob_own;
         }
     }
-    if (run(f, p->prog[prog], col, f->blob, b - a, (uint32_t)first, (p->flags & 2) != 0, rows, c->c.width, straight ? to : c->data, err, errlen)) return -1;
+    if (f->card) f->card->on = straight;
+    int rc = run(f, p->prog[prog], col, f->blob, b - a, (uint32_t)first, (p->flags & 2) != 0, rows, c->c.width, straight ? to : c->data, err, errlen);
+    if (rc == CARD_NO) { f->card->on = 0; rc = run(f, p->prog[prog], col, f->blob, b - a, (uint32_t)first, (p->flags & 2) != 0, rows, c->c.width, to, err, errlen); }
+    if (rc) return -1;
     VLOG_COUNT(VCOL_COUNT_CHUNKS_DECODED, 1);
     if (straight) { *direct = rows; return 0; }
     c->first = p->first + first; c->n = rows;

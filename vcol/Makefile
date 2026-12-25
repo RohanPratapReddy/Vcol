@@ -6,7 +6,7 @@
 #   make -f vcol/Makefile asan            the test suite and cross-check with AddressSanitizer and UBSan
 #   make -f vcol/Makefile races           threads against each other under ThreadSanitizer
 #   make -f vcol/Makefile watch           the test suite with the library's own checks of locks, memory and handles
-#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,trees,files,safe,rows,db,cmd,dump} (clang; see src/tests/fuzz/fuzz.c)
+#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,trees,files,safe,rows,db,cmd,dump,card} (clang; see src/tests/fuzz/fuzz.c)
 #   make -f vcol/Makefile replay          the same without libFuzzer
 #   make -f vcol/Makefile install PREFIX=/usr/local
 TOP         := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -125,6 +125,14 @@ $(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
 
+# columns in the memory of a graphics card: a made one, and the real one if there is one
+$(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# the kernel for NVIDIA cards, after a change of cells_device.h: CLANG=clang-21
+ptx:
+	sh $(TOP)/src/vcol/kernels/gpu/nvidia/ptx.sh
+
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
 $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
@@ -133,10 +141,11 @@ vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/kernels $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/kernels $(B)/card $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
+	cd $(B) && TMPDIR=$(B) $(B)/card
 	cd $(B) && TMPDIR=$(B) $(B)/trees
 	cd $(B) && TMPDIR=$(B) $(B)/graphs
 	cd $(B) && TMPDIR=$(B) $(B)/machines
@@ -158,6 +167,8 @@ asan: $(B)/make_vectors
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/asan/vcol.o -o $(B)/asan/test $(LIBS)
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/asan/cross $(LIBS)
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/asan/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/asan/safe $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/card.c -o $(B)/asan/card $(LIBS)
+	cd $(B)/asan && TMPDIR=$(B)/asan ASAN_OPTIONS=protect_shadow_gap=0 $(B)/asan/card 6
 	cd $(REPO) && $(B)/asan/test
 	cd $(REPO) && $(B)/asan/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/asan/safe $(B)/asan/safe_files
@@ -201,6 +212,7 @@ fuzz:
 	clang $(FUZZ) -DFUZZ_DB $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_db $(LIBS)
 	clang $(FUZZ) -DFUZZ_CMD $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_cmd $(LIBS)
 	clang $(FUZZ) -DFUZZ_DUMP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/utils/checks/check.c -o $(B)/fuzz_dump $(LIBS)
+	clang $(FUZZ) -DFUZZ_CARD $(TOP)/src/tests/fuzz/fuzz.c -o $(B)/fuzz_card $(LIBS)
 
 # files from others: all checksums stay on (the target makes them right), and the reader in Rust counts its own branches, so that the fuzzer sees them too
 RUST_COV = -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares -Cdebug-assertions=on

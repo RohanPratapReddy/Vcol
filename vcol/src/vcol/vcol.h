@@ -2013,6 +2013,26 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
 typedef struct { uint64_t start, count; } W5Range;
 int w5set_read_ranges(W5Many *s, const uint32_t *cols, uint32_t nc, const W5Range *ranges, uint64_t nranges, int threads, W5Val *outs, char *err, size_t errlen);
 int w5set_read_columns(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int threads, W5Val *outs, char *err, size_t errlen);
+/* A column into the memory of a graphics card (NVIDIA; Linux, WSL, Windows). The memory is the caller's, before and after: Vcol takes none on the card and frees none. Three steps:
+ *   1. w5set_card_ask fills the first half of W5Card: what the values are, how many bytes they need, and how much working memory makes it faster;
+ *   2. the caller takes memory for them, all of one CUDA context, and writes the addresses (CUdeviceptr) and sizes into the second half;
+ *   3. w5set_card_read fills it. When it returns, everything is there and nothing is on its way; after an error the memory holds anything.
+ * The context is found by the address and need not be current. What goes to the card takes its place in the default stream: work in streams made with CU_STREAM_NON_BLOCKING that
+ * still uses this memory must have ended. Numbers, times, decimals (value * 10^places), labels (their codes), characters, and arrays of one shape; not texts. */
+typedef struct {
+    int kind; char k; int w, unit, places;          /* as in W5Val */
+    uint32_t ndim, shape[8];                        /* of every row of an array */
+    uint64_t rows, bytes;
+    int may_null;                                   /* the rows may have nulls: without a mask they would be an error */
+    uint64_t work_size;                             /* working memory, some 5 MB at most, 0 for small columns. Less is slower; the caller writes here how much there is */
+    /* from the caller */
+    uint64_t to, to_size;                           /* a multiple of w */
+    uint64_t mask, mask_size;                       /* one byte per row, 0 = null; 0: none */
+    uint64_t work;                                  /* free again after the call; 0: none, the processor decodes everything */
+    uint64_t nulls;                                 /* from w5set_card_read: how many rows are null. Their values are what the file holds, mostly 0 */
+} W5Card;
+int w5set_card_ask(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *out, char *err, size_t errlen);
+int w5set_card_read(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Card *card, char *err, size_t errlen);
 int w5set_find(W5Many *s, uint32_t col, const uint8_t *low, uint64_t ll, const uint8_t *high, uint64_t hl, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 int64_t w5set_row_of(W5Many *s, uint32_t col, int is_int, const uint8_t *key, uint64_t kl, int64_t ikey, char *err, size_t errlen);
 int w5set_field(W5Many *s, uint32_t col, uint64_t row, const uint8_t *path, uint64_t pl, WJBuf *out, char *err, size_t errlen);

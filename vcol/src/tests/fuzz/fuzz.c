@@ -15,8 +15,14 @@
  *   -DFUZZ_TREES  trees, graphs and state machines (SPEC 19.16 to 19.18): what the library accepts the checker must accept, and what the library refuses for its trees or graphs the checker must refuse
  *   -DFUZZ_FILES  a text with trees or graphs (SPEC 19.22), first byte: '0' GraphML, '1' node-link, '2' Matrix Market, '3' nested, '4' Newick, '5' NEXUS, and '6' '7' '8' the JSON of a tree, a graph, a
  *                 machine, 9 code, and 'a' pickle, 'b' marshal, 'c' Java, 'd' V8, 'e' gob. What a parser accepts must be written, be whole for the library and the checker, and come back the same through the JSON of its kind. First inputs: FILES_SEEDS=folder ./files 5
- * All but the first three and FUZZ_TREES write small files into $TMPDIR (required: a folder in memory).
+ *   -DFUZZ_CARD   columns for a graphics card, one made of ordinary memory (src/tests/card.h): the same bytes as without it, or the same refusal, and nothing beside the blocks. First
+ *                 inputs: card seeds FOLDER
+ * All but the first three, FUZZ_TREES and FUZZ_CARD write small files into $TMPDIR (required: a folder in memory).
  * With -DFUZZ_REPLAY as well (any compiler, no libFuzzer) it is a program that replays files: ./replay FILE... */
+#if defined(FUZZ_CARD)                                                      /* the whole library, before any header of the system */
+#include "../../vcol/vcol.c"
+#include "../card.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +33,7 @@
 #define SAFE_NO_MAIN
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../safe.c"
-#else
+#elif !defined(FUZZ_CARD)
 #include "../../vcol/vcol.h"
 #include "../../vcol/utils/statemachine/statemachine.h"
 #include "../../vcol/utils/graphs/code.h"
@@ -49,6 +55,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
         free(out);
     }
     vps_close(s);
+    return 0;
+}
+
+#elif defined(FUZZ_CARD)
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+    char a[300], b[300];
+    fake_on();
+    V5File *f = v5_open_buf(d, n, 2, a, sizeof a);
+    if (!f) return 0;
+    for (uint32_t i = 0; i < f->nc && i < 16; i++) {
+        const V5Col *c = &f->cols[i].c;
+        const uint64_t size = c->rows * c->width;
+        if (!c->parts || !c->width || !c->rows || c->width > 1 << 20 || c->rows > 1 << 21 || size > 4 << 20) continue;
+        const uint64_t start = 0, work = n % 3 ? 5 << 20 : 30000;
+        uint8_t *want = (uint8_t *)malloc(size);
+        NvCard card;
+        const uint64_t at[2] = {fake_take(size, 0), fake_take(work, 0)}, room[2] = {size, work};
+        if (!want || nv_open(&card, at, room, 2, b, sizeof b) || nv_ready(&card, b, sizeof b)) abort();
+        const int x = v5_read(f, i, &start, &c->rows, 1, want, size, a, sizeof a), y = card_col(f, i, 0, c->rows, at[0], &card, at[1], work, b, sizeof b);
+        if (!x != !y || (!x && memcmp(want, (void *)(uintptr_t)at[0], size))) { fprintf(stderr, "column %u: %s / %s\n", i, x ? a : "read", y ? b : "read"); abort(); }
+        nv_close(&card); fake_give(at[0]); fake_give(at[1]); free(want);
+    }
+    v5_close(f);
     return 0;
 }
 
@@ -320,7 +349,7 @@ static void clean(void) {
     for (int k = 0; k < 6; k++) { snprintf(p, sizeof p, "%s%s", path, more[k]); remove(p); }
 }
 #endif
-#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS) || defined(FUZZ_TREES) || defined(FUZZ_FILES)
+#if defined(FUZZ_SAFE) || defined(FUZZ_ROWS) || defined(FUZZ_PATCH) || defined(FUZZ_CROSS) || defined(FUZZ_TREES) || defined(FUZZ_FILES) || defined(FUZZ_CARD)
 #elif defined(FUZZ_DB)
 static void look(char kind) {
     char e[300]; Vdb *d = NULL; VdbOpt o = {.wait_ms = 1, .read_only = kind & 1};

@@ -46,7 +46,7 @@ int32_t vrs_mongo(Vdb *d, VrsStr c, WJBuf *out, VrsErr *e) { VRS_E(e); return vr
 int32_t vrs_import(VrsStr dump, VrsStr dst, VrsStr o, WJBuf *report, VrsErr *e) { VRS_E(e); return vrs_end(port_dump(1, VRS_N(dump), VRS_N(dst), VRS_N(o), report, VRS_M(e)), e); }
 int32_t vrs_export(VrsStr src, VrsStr dump, VrsStr o, WJBuf *report, VrsErr *e) { VRS_E(e); return vrs_end(port_dump(0, VRS_N(src), VRS_N(dump), VRS_N(o), report, VRS_M(e)), e); }
 size_t vrs_sizes(size_t *out, size_t n) {
-    const size_t s[] = {sizeof(VuLimits), sizeof(W5SafeOpt), sizeof(W5Val), sizeof(WJBuf), sizeof(W5VersionInfo), sizeof(W5Integrity), sizeof(W5DateTime), sizeof(W5ScanOpt), sizeof(W5Range), sizeof(W5Op), sizeof(W5StreamOpt), sizeof(W5Arr), sizeof(W5In), sizeof(W5FileStats), sizeof(W5ColInfo), sizeof(W5Pred), sizeof(struct ArrowSchema), sizeof(struct ArrowArray), sizeof(W5IO), sizeof(VrsStr), sizeof(VrsErr), sizeof(VdbCell), sizeof(VrsLogRecord), sizeof(VrsLogField)};
+    const size_t s[] = {sizeof(VuLimits), sizeof(W5SafeOpt), sizeof(W5Val), sizeof(WJBuf), sizeof(W5VersionInfo), sizeof(W5Integrity), sizeof(W5DateTime), sizeof(W5ScanOpt), sizeof(W5Range), sizeof(W5Op), sizeof(W5StreamOpt), sizeof(W5Arr), sizeof(W5In), sizeof(W5FileStats), sizeof(W5ColInfo), sizeof(W5Pred), sizeof(struct ArrowSchema), sizeof(struct ArrowArray), sizeof(W5IO), sizeof(W5Card), sizeof(VrsStr), sizeof(VrsErr), sizeof(VdbCell), sizeof(VrsLogRecord), sizeof(VrsLogField)};
     for (size_t k = 0; out && k < n && k < sizeof s / sizeof *s; k++) out[k] = s[k];
     return sizeof s / sizeof *s;
 }

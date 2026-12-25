@@ -42,6 +42,8 @@
 #include "utils/sys/sys.c"
 /* ---- the busiest loops for each kind of processor, and the threads */
 #include "kernels/kernel.c"
+#include "kernels/gpu/gpu.h"
+#include "kernels/gpu/gpu.c"
 /* ---- the ground */
 #include "core/base.c"
 #include "logging/logging.c"                     /* what the library does, for the program that uses it; its output into a database file is below */
@@ -55,7 +57,9 @@
 #include "codec/ops.c"
 #include "codec/jpeg.c"
 #include "codec/text.c"
+#include "codec/card.h"
 #include "codec/program.c"
+#include "codec/card.c"                              /* the last steps of a chunk on a graphics card */
 /* ---- texts to nodes */
 #include "parse/json.c"
 #include "parse/yaml.c"
@@ -87,6 +91,7 @@
 #include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
 #include "utils/graphs/disasm.c"                     /* code from JSON and from what dis lists; its listing */
 #include "table/convert.c"
+#include "table/card.c"                               /* columns into the memory of a graphics card */
 #include "table/arrow.c"                              /* trees and graphs as Arrow arrays */
 #include "utils/graphs/files.c"                      /* trees and graphs from the files of other programs, and back */
 #include "utils/graphs/pickle.c"                     /* objects of other programs: written down, never run */

@@ -784,6 +784,25 @@ class VColio:
         start = max(0, total - n)
         return self.load(cols=cols, start=start, count=total - start)
 
+    def to_cuda(self, col, start=0, count=None, device=None, mask=False):
+        """One column as a PyTorch tensor in the memory of an NVIDIA card, decoded there as far as that is faster: numbers, times, decimals (value * 10**places),
+        codes of labels, arrays of one shape. The memory is PyTorch's. With mask=True: (tensor, mask), mask False where the value is null, None: no nulls.
+        Without it a column with nulls is refused."""
+        torch, table = _imp_torch(), self._ensure_open()
+        about = table.card_ask(col, start, count)
+        kinds = {"b1": "bool", "f2": "float16", "f4": "float32", "f8": "float64"}
+        kind = getattr(torch, kinds.get(about["type"]) or ("uint" if about["type"][0] == "u" else "int") + str(8 * int(about["type"][1:])))
+        device = torch.device("cuda" if device is None else device)
+        if device.type != "cuda":
+            raise ValueError("to_cuda needs a cuda device")
+        rows = about["shape"][0]
+        out = torch.empty(about["shape"], dtype=kind, device=device)
+        valid = torch.empty(rows, dtype=torch.bool, device=device) if mask and about["may_null"] else None
+        work = torch.empty(about["work"], dtype=torch.uint8, device=device) if about["work"] else None
+        nulls = table.card_read(col, start, rows, out.data_ptr(), about["bytes"], valid.data_ptr() if valid is not None else 0, rows,
+                                work.data_ptr() if work is not None else 0, about["work"])
+        return (out, valid if nulls else None) if mask else out
+
     def scan(self, cols=None, batch_size=65536, batch_bytes=0, start=0, count=None, filter=None, match_all=True, version=0, threads=0):
         """Batches of rows as dicts: at most batch_size rows and, when given, about batch_bytes. filter: as in filter().
         The result is an iterator with rows() (the row numbers of the last batch), seek(row) and close()."""

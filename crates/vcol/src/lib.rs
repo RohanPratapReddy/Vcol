@@ -266,6 +266,23 @@ impl Table {
         unsafe { vcol_sys::w5set_rows(self.ptr) }
     }
 
+    /// What rows of a column need in the memory of a graphics card. The caller takes that memory and writes its addresses into the answer.
+    pub fn card_ask(&mut self, col: u32, start: u64, count: u64) -> Result<vcol_sys::W5Card> {
+        let mut card = vcol_sys::W5Card::default();
+        let mut err = [0 as c_char; 256];
+        check(unsafe { vcol_sys::w5set_card_ask(self.ptr, col, start, count, &mut card, err.as_mut_ptr(), err.len()) }, &err)?;
+        Ok(card)
+    }
+
+    /// Reads them into that memory; `card.nulls` tells how many are null.
+    ///
+    /// # Safety
+    /// The addresses in `card` must be memory of a graphics card that nothing else uses during the call.
+    pub unsafe fn card_read(&mut self, col: u32, start: u64, count: u64, card: &mut vcol_sys::W5Card) -> Result<()> {
+        let mut err = [0 as c_char; 256];
+        check(unsafe { vcol_sys::w5set_card_read(self.ptr, col, start, count, card, err.as_mut_ptr(), err.len()) }, &err)
+    }
+
     pub fn ncols(&self) -> u32 {
         unsafe { vcol_sys::w5set_ncols(self.ptr) }
     }
@@ -1236,6 +1253,27 @@ mod tests {
             assert!(sign_inside(&tmp, &tmp, None, None, Some("now"), None).is_err() && sign_remove(&tmp).is_err());
             std::fs::remove_file(&tmp).unwrap();
         }
+    }
+
+    #[test]
+    fn a_card_needs_card_memory() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dmp/conformance/numeric.vcol");
+        if !path.exists() {
+            return;
+        }
+        let mut t = Table::open(&path).unwrap();
+        let rows = t.rows();
+        let mut asked = 0;
+        for col in 0..t.ncols() {
+            let Ok(mut card) = t.card_ask(col, 0, rows) else { continue };
+            asked += 1;
+            assert_eq!((card.rows, card.to, card.nulls), (rows, 0, 0));
+            assert!(card.bytes >= rows * card.w as u64);
+            card.to_size = card.bytes;
+            assert!(unsafe { t.card_read(col, 0, rows, &mut card) }.is_err(), "address 0 is no memory of a card");
+        }
+        assert!(asked > 0);
+        assert!(t.card_ask(0, 1, rows).is_err());
     }
 
     #[test]

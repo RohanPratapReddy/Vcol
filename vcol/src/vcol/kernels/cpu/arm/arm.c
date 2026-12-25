@@ -376,11 +376,13 @@ static void mix_neon(int32_t *out, const int16_t *pairs, const int16_t *c, uint6
 
 static void vk_neon(VKernels *k) {
     k->pixels = pixels_neon; k->correct = correct_neon; k->dots = dots_neon; k->nearest = nearest_neon;
-    k->name = "neon"; k->planes = planes_neon; k->bits = bits_neon; k->sums = sums_neon; k->utf8 = utf8_neon; k->ends = ends_neon; k->scale = scale_neon; k->runs = runs_neon; k->unscale = unscale_neon; k->pick = pick_neon; k->minmaxf = minmaxf_neon;
+    k->name = "neon"; k->planes = planes_neon; k->bits = bits_neon; k->sums = sums_neon; k->utf8 = utf8_neon; k->scale = scale_neon; k->runs = runs_neon; k->unscale = unscale_neon; k->pick = pick_neon; k->minmaxf = minmaxf_neon;
     k->range8 = range8_neon; k->range16 = range16_neon; k->range32 = range32_neon; k->rangef4 = rangef4_neon;
 #ifdef __APPLE__
-    k->range64 = range64_neon; k->rangef8 = rangef8_neon; waves_neon(k);      /* two numbers in a register: on other processors (measured: Neoverse) slower than plain C as soon as many rows fit; no gain for waves */
+    k->range64 = range64_neon; k->rangef8 = rangef8_neon; k->wave = wave_neon;      /* two numbers in a register: on other processors (measured: Neoverse) slower than plain C as soon as many rows fit */
+    (void)waves_neon; (void)ends_neon;                                              /* measured on an M processor: plain C is as fast or faster, twice as fast for ends */
 #else
+    k->ends = ends_neon;
     (void)range64_neon; (void)rangef8_neon; (void)waves_neon;
 #endif
 }

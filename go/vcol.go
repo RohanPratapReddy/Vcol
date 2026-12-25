@@ -1223,6 +1223,59 @@ func (w *Writer) Abort() {
 	}
 }
 
+// Card is a column for the memory of a graphics card (NVIDIA). CardAsk fills the first part; the caller takes memory on the card, all of one CUDA context,
+// writes its addresses into the second part, and CardRead fills that memory. Vcol takes and frees none.
+type Card struct {
+	Kind         int // W5V_ of vcol.h
+	Type         byte // 'i', 'u', 'f' or 'b'
+	Width        int
+	Unit, Places int
+	Shape        []uint32 // of every row of an array
+	Rows, Bytes  uint64
+	MayNull      bool
+	WorkSize     uint64 // working memory that makes it faster; the caller writes here how much there is
+
+	To, ToSize, Mask, MaskSize, Work uint64 // Mask: one byte per row, 0 = null; 0: none. Work: 0: none
+	Nulls                            uint64 // from CardRead
+}
+
+func (t *Table) cardAsk(col uint32, start, count uint64, c *C.W5Card) error {
+	var e [256]C.char
+	if C.w5set_card_ask(t.ptr, C.uint32_t(col), C.uint64_t(start), C.uint64_t(count), c, &e[0], C.size_t(len(e))) != 0 {
+		return errFromBuf(&e)
+	}
+	return nil
+}
+
+// CardAsk tells what rows of a column need in the memory of a graphics card.
+func (t *Table) CardAsk(col uint32, start, count uint64) (*Card, error) {
+	var c C.W5Card
+	if err := t.cardAsk(col, start, count, &c); err != nil {
+		return nil, err
+	}
+	o := &Card{Kind: int(c.kind), Type: byte(c.k), Width: int(c.w), Unit: int(c.unit), Places: int(c.places), Rows: uint64(c.rows), Bytes: uint64(c.bytes), MayNull: c.may_null != 0, WorkSize: uint64(c.work_size)}
+	for k := 0; k < int(c.ndim); k++ {
+		o.Shape = append(o.Shape, uint32(c.shape[k]))
+	}
+	return o, nil
+}
+
+// CardRead reads the rows into the memory named in card and sets card.Nulls.
+func (t *Table) CardRead(col uint32, start, count uint64, card *Card) error {
+	var c C.W5Card
+	if err := t.cardAsk(col, start, count, &c); err != nil {
+		return err
+	}
+	c.to, c.to_size, c.mask, c.mask_size = C.uint64_t(card.To), C.uint64_t(card.ToSize), C.uint64_t(card.Mask), C.uint64_t(card.MaskSize)
+	c.work, c.work_size = C.uint64_t(card.Work), C.uint64_t(card.WorkSize)
+	var e [256]C.char
+	if C.w5set_card_read(t.ptr, C.uint32_t(col), C.uint64_t(start), C.uint64_t(count), &c, &e[0], C.size_t(len(e))) != 0 {
+		return errFromBuf(&e)
+	}
+	card.Nulls = uint64(c.nulls)
+	return nil
+}
+
 // Range is Count rows from Start on.
 type Range struct{ Start, Count uint64 }
 

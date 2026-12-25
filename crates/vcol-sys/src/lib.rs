@@ -33,6 +33,29 @@ pub struct W5Many {
     _private: [u8; 0],
 }
 
+/// A column for the memory of a graphics card: see vcol.h
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct W5Card {
+    pub kind: c_int,
+    pub k: c_char,
+    pub w: c_int,
+    pub unit: c_int,
+    pub places: c_int,
+    pub ndim: u32,
+    pub shape: [u32; 8],
+    pub rows: u64,
+    pub bytes: u64,
+    pub may_null: c_int,
+    pub work_size: u64,
+    pub to: u64,
+    pub to_size: u64,
+    pub mask: u64,
+    pub mask_size: u64,
+    pub work: u64,
+    pub nulls: u64,
+}
+
 #[repr(C)]
 pub struct W5Val {
     pub kind: c_int,
@@ -286,6 +309,8 @@ extern "C" {
     pub fn w5set_close(s: *mut W5Many);
     pub fn w5set_rows(s: *const W5Many) -> u64;
     pub fn w5set_ncols(s: *const W5Many) -> u32;
+    pub fn w5set_card_ask(s: *mut W5Many, col: u32, start: u64, count: u64, out: *mut W5Card, err: *mut c_char, errlen: usize) -> c_int;
+    pub fn w5set_card_read(s: *mut W5Many, col: u32, start: u64, count: u64, card: *mut W5Card, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5set_col_name(s: *const W5Many, col: u32, len: *mut u32) -> *const u8;
     pub fn w5set_find_name(s: *const W5Many, name: *const u8, len: u32) -> i64;
     pub fn w5set_find(
@@ -782,7 +807,7 @@ mod tests {
     #[test]
     fn structures_as_in_c() {
         macro_rules! sizes { ($($t:ident)*) => { [$((stringify!($t), std::mem::size_of::<$t>())),*] } }
-        let own = sizes!(VuLimits W5SafeOpt W5Val WJBuf W5VersionInfo W5Integrity W5DateTime W5ScanOpt W5Range W5Op W5StreamOpt W5Arr W5In W5FileStats W5ColInfo W5Pred ArrowSchema ArrowArray W5IO VrsStr VrsErr VdbCell VrsLogRecord VrsLogField);
+        let own = sizes!(VuLimits W5SafeOpt W5Val WJBuf W5VersionInfo W5Integrity W5DateTime W5ScanOpt W5Range W5Op W5StreamOpt W5Arr W5In W5FileStats W5ColInfo W5Pred ArrowSchema ArrowArray W5IO W5Card VrsStr VrsErr VdbCell VrsLogRecord VrsLogField);
         let mut c = vec![0usize; own.len()];
         assert_eq!(unsafe { vrs_sizes(c.as_mut_ptr(), c.len()) }, own.len());
         for ((name, size), c) in own.iter().zip(&c) {

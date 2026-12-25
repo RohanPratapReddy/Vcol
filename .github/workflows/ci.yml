@@ -182,6 +182,8 @@ jobs:
           python3 -I vcol/src/tests/fuzz/seeds.py "$C" .dmp/build/asan/safe_files
           TMPDIR=$W FUZZ_DB_SEED=$C/db/seed ./.dmp/build/fuzz_cmd -runs=1 "$(ls -d "$C"/cmd/* | head -1)"
           printf 1 >> "$C/db/seed"
+          mkdir -p "$C/card"; TMPDIR=$W ./.dmp/build/asan/card seeds "$C/card"
+          ./.dmp/build/fuzz_card -max_total_time=30 -rss_limit_mb=2048 -timeout=30 -max_len=320000 "$C/card"
           for t in safe db cmd dump; do
             TMPDIR=$W ./.dmp/build/fuzz_$t -max_total_time=30 -rss_limit_mb=2048 -timeout=30 -max_len=20000 "$C/$t"
           done

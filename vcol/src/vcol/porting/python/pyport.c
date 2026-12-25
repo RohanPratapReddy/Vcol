@@ -1472,6 +1472,42 @@ static PyObject *table_read_array(PyVcolTable *self, PyObject *args, PyObject *k
     return res;
 }
 
+/* card_ask(col, start=0, count=None) -> {kind, type, unit, places, shape, bytes, may_null, work}: what w5set_card_ask says. shape begins with the rows */
+static PyObject *table_card_ask(PyVcolTable *self, PyObject *args, PyObject *kw) {
+    if (ensure_open(self)) return NULL;
+    static char *words[] = {"col", "start", "count", NULL};
+    PyObject *co, *no = Py_None; unsigned long long start = 0; uint32_t col = 0; char err[512] = ""; W5Card c;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O|KO", words, &co, &start, &no) || resolve_col(self->set, co, &col)) return NULL;
+    uint64_t rows = w5set_rows(self->set), n = start < rows ? rows - start : 0;
+    if (no != Py_None) { n = PyLong_AsUnsignedLongLong(no); if (PyErr_Occurred()) return NULL; }
+    if (w5set_card_ask(self->set, col, start, n, &c, err, sizeof err)) { set_vcol_err(err); return NULL; }
+    static const char *kinds[] = {"", "number", "datetime", "decimal", "char", "label", "", "array"};
+    char t[8]; snprintf(t, sizeof t, "%c%d", c.k, c.w);
+    PyObject *shape = PyTuple_New(1 + (Py_ssize_t)c.ndim);
+    if (!shape) return NULL;
+    for (uint32_t k = 0; k <= c.ndim; k++) {
+        PyObject *x = PyLong_FromUnsignedLongLong(k ? c.shape[k - 1] : c.rows);
+        if (!x) { Py_DECREF(shape); return NULL; }
+        PyTuple_SET_ITEM(shape, (Py_ssize_t)k, x);
+    }
+    return Py_BuildValue("{s:s,s:s,s:i,s:i,s:N,s:K,s:O,s:K}", "kind", c.kind >= 0 && c.kind <= W5V_ARRAY ? kinds[c.kind] : "", "type", t, "unit", c.unit, "places", c.places, "shape", shape,
+                         "bytes", (unsigned long long)c.bytes, "may_null", c.may_null ? Py_True : Py_False, "work", (unsigned long long)c.work_size);
+}
+/* card_read(col, start, count, to, to_size, mask=0, mask_size=0, work=0, work_size=0) -> number of nulls. Addresses are CUdeviceptr */
+static PyObject *table_card_read(PyVcolTable *self, PyObject *args, PyObject *kw) {
+    if (ensure_open(self)) return NULL;
+    static char *words[] = {"col", "start", "count", "to", "to_size", "mask", "mask_size", "work", "work_size", NULL};
+    PyObject *co; unsigned long long start, n, to, to_size, mask = 0, mask_size = 0, work = 0, work_size = 0; uint32_t col = 0; char err[512] = ""; W5Card c;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OKKKK|KKKK", words, &co, &start, &n, &to, &to_size, &mask, &mask_size, &work, &work_size) || resolve_col(self->set, co, &col)) return NULL;
+    int rc;
+    TABLE_BEGIN
+    rc = w5set_card_ask(self->set, col, start, n, &c, err, sizeof err);
+    if (!rc) { c.to = to; c.to_size = to_size; c.mask = mask; c.mask_size = mask_size; c.work = work; c.work_size = work_size; rc = w5set_card_read(self->set, col, start, n, &c, err, sizeof err); }
+    TABLE_END
+    if (rc) { set_vcol_err(err); return NULL; }
+    return PyLong_FromUnsignedLongLong(c.nulls);
+}
+
 static PyObject *table_doc_find(PyVcolTable *self, PyObject *args, PyObject *kw) {
     if (ensure_open(self)) return NULL;
     static char *kwlist[] = {"col", "path", "low", "high", NULL};
@@ -1813,6 +1849,8 @@ static PyMethodDef PyVcolTable_methods[] = {
     {"read_ranges", (PyCFunction)table_read_ranges, METH_VARARGS | METH_KEYWORDS, "Read many (start, count) ranges of rows in one call: a list per column."},
     {"find_many", (PyCFunction)table_find_many, METH_VARARGS | METH_KEYWORDS, "The rows of many keys, found in one pass: a list of row numbers per key."},
     {"read_array", (PyCFunction)table_read_array, METH_VARARGS | METH_KEYWORDS, "(type, bytearray) of a number column without nulls, else None."},
+    {"card_ask", (PyCFunction)table_card_ask, METH_VARARGS | METH_KEYWORDS, "What a column needs in the memory of a graphics card."},
+    {"card_read", (PyCFunction)table_card_read, METH_VARARGS | METH_KEYWORDS, "Read a column into memory of a graphics card that the caller has taken -> number of nulls."},
     {"read_dict", (PyCFunction)table_read_dict, METH_VARARGS | METH_KEYWORDS, "Read multiple columns in parallel into a dict of name -> list."},
     {"find", (PyCFunction)table_find, METH_VARARGS | METH_KEYWORDS, "Find row indices where col in [low, high]."},
     {"doc_find", (PyCFunction)table_doc_find, METH_VARARGS | METH_KEYWORDS, "Predicate pushdown on a JSON/YAML document path."},
