@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 use vcol_safe::aead::Sealed;
 use vcol_safe::{Limits, OpenOptions, PartsFile, PublicKey, SafeFile, Signed};
 
-/// SHA-256 of `n` bytes at `p` into 32 bytes at `out`.
-pub type Hasher = unsafe extern "C" fn(p: *const u8, n: usize, out: *mut u8);
+/// SHA-256 of the byte `tag`, unless it is negative, and `n` bytes at `p` behind it into 32 bytes at `out`.
+pub type Hasher = unsafe extern "C" fn(tag: c_int, p: *const u8, n: usize, out: *mut u8);
 
 /// CRC-32 of `n` bytes at `p` that goes on from `start`.
 pub type Crc = unsafe extern "C" fn(start: u32, p: *const u8, n: usize) -> u32;
@@ -55,15 +55,15 @@ pub struct VcolSafeFound {
 }
 
 static HASHER: OnceLock<Hasher> = OnceLock::new();
-fn sha256(b: &[u8]) -> [u8; 32] {
+fn sha256(tag: Option<u8>, b: &[u8]) -> [u8; 32] {
     match HASHER.get() {
         Some(h) => {
             let mut out = [0; 32];
             // SAFETY: a slice, and room for a digest; whoever gave the function promised that it does what `Hasher` says
-            unsafe { h(b.as_ptr(), b.len(), out.as_mut_ptr()) };
+            unsafe { h(tag.map_or(-1, c_int::from), b.as_ptr(), b.len(), out.as_mut_ptr()) };
             out
         }
-        None => vcol_safe::integrity::sha256(b),
+        None => vcol_safe::integrity::hash(tag, b),
     }
 }
 

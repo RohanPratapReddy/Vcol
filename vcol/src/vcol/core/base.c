@@ -97,6 +97,45 @@ static inline void sha_final(Sha *s, uint8_t out[32]) {
 }
 static inline void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; sha_init_big(&s); sha_update(&s, p, n); sha_final(&s, out); }
 
+/* The digests of a version 6 image are a tree (SPEC.md 19.2.1), so that every byte is hashed once and by any number of threads. A first byte keeps the kinds apart:
+ * a leaf (bytes of the file), a partition (over its leaves), all data (over the programs' leaf and the digest of the master table) */
+enum { SHA_LEAF = 0, SHA_PART = 1, SHA_DATA = 2 };
+static inline void sha_tag(uint8_t tag, const uint8_t *p, uint64_t n, uint8_t out[32]) { Sha s; sha_init_big(&s); sha_update(&s, &tag, 1); sha_update(&s, p, n); sha_final(&s, out); }
+typedef struct { const uint8_t *b; uint64_t len, blobs, table, node, chunks; unsigned ow, su, s; } DigBlock;      /* a block; node: bytes of a full node of its chunk table */
+static inline uint64_t dig_groups(uint64_t chunks, unsigned s) { return (chunks + (1ull << s) - 1) >> s; }
+/* where leaf k begins, k = the number of leaves: the end. From the block's own chunk table, which nobody has checked yet: UINT64_MAX when it points outside */
+static inline uint64_t dig_at(const DigBlock *t, uint64_t k) {
+    const uint64_t q = k ? (k - 1) << t->s : 0;
+    if (!k) return 0;
+    if (q >= t->chunks) return t->len;
+    const uint8_t *nd = t->b + t->table + (q >> 8) * t->node;
+    uint64_t base, v = 0;
+    memcpy(&base, nd, 8);
+    if (q & 255) memcpy(&v, nd + 8 + ((q & 255) - 1) * (uint64_t)t->ow, t->ow);
+    v <<= t->su;
+    return base > t->len - t->blobs || v > t->len - t->blobs - base ? UINT64_MAX : t->blobs + base + v;
+}
+static inline int dig_leaf(const DigBlock *t, uint64_t k, uint8_t out[32]) {
+    const uint64_t a = dig_at(t, k), z = dig_at(t, k + 1);
+    if (z > t->len || a > z) return -1;
+    sha_tag(SHA_LEAF, t->b + a, z - a, out);
+    return 0;
+}
+static inline int dig_part(const DigBlock *t, uint8_t out[32]) {
+    const uint64_t n = 1 + dig_groups(t->chunks, t->s);
+    uint8_t tag = SHA_PART, h[32];
+    int bad = 0;
+    Sha s; sha_init_big(&s); sha_update(&s, &tag, 1);
+    for (uint64_t k = 0; k < n && !bad; k++) { bad = dig_leaf(t, k, h); if (!bad) sha_update(&s, h, 32); }
+    sha_final(&s, out);
+    return bad ? -1 : 0;
+}
+static inline void dig_data(const uint8_t *programs, uint64_t n, const uint8_t master[32], uint8_t out[32]) {
+    uint8_t two[64];
+    sha_tag(SHA_LEAF, programs, n, two); memcpy(two + 32, master, 32);
+    sha_tag(SHA_DATA, two, 64, out);
+}
+
 static inline uint32_t crc32_of(const uint8_t *p, uint64_t n) {
     return v5_crc(0, p, n);
 }

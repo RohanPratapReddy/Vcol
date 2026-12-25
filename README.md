@@ -10,9 +10,9 @@ It is designed for:
 
 ---
 
-## `.vcol` v5 File Layout
+## `.vcol` File Layout (footer versions 5 and 6)
 
-Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-section cryptographic integrity preamble:
+Every file starts with a self-identifying 56-byte prefix followed by a 3-section cryptographic integrity preamble:
 
 | Byte Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
@@ -23,7 +23,7 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
 | `88..95` | 8 B | `hdr_ecc_bit_eof` | Bit offset from EOF to header ECC parity (`0` if no `FEC5`) |
 | `96..127` | 32 B | `meta_sha256` | SHA-256 of metadata `[hlen + 72 .. dstart)` |
 | `128..135` | 8 B | `meta_ecc_bit_eof` | Bit offset from EOF to metadata ECC parity |
-| `136..167` | 32 B | `data_sha256` | SHA-256 of data, blobs, models, and master table `[dstart .. total - 72)` |
+| `136..167` | 32 B | `data_sha256` | Digest of all data: over the digests of all partitions and models, the programs and the master table, so all threads hash and each byte is hashed once (footer version 6; version 5: SHA-256 of `[dstart .. total - 72)`) |
 | `168..175` | 8 B | `data_ecc_bit_eof` | Bit offset from EOF to data/blobs ECC parity |
 | `176..191` | 16 B | `total`, `hlen` | Total file size and header length (u64 LE) |
 | `192..hlen` | var | Header body | Fixed fields + column, stage, and partition tables |

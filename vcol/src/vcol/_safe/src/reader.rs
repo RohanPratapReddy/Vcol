@@ -3,7 +3,7 @@
 use crate::error::{bad, extent, need, printable, unsupported, Error, Result};
 use crate::format::*;
 use crate::header::{self, Footer, Layout, Part};
-use crate::integrity::{self, check_sha256, crc32, sha256, Hashes, Sha256Fn};
+use crate::integrity::{self, crc32, data_digest, hash, partition_digest, Hash, Hashes, Sha256Fn, LEAF};
 use crate::limits::Limits;
 use crate::profile::{self, Type, Visible};
 use crate::sign::{self, PublicKey, Signed};
@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// How a file is opened.
 #[derive(Debug, Clone, Default)]
@@ -204,6 +204,16 @@ fn each<F: Fn(usize) -> Result<()> + Sync>(n: usize, most: usize, f: F) -> Resul
     first.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), |(_, e)| Err(e))
 }
 
+/// What says that the programs are right: the list of hashes, and in version 6 the digest of all data, which is made of theirs and that of the master table.
+fn check_programs(l: &Layout, area: &[u8], hashes: Option<&Hashes>, sha: Sha256Fn) -> Result<()> {
+    if l.tree() {
+        need!(data_digest(area, &l.master_sha, sha) == l.data_sha, Error::DigestMismatch { region: "S5: data" });
+    }
+    let tag = if l.tree() { LEAF } else { None };
+    need!(hashes.map_or(true, |h| sha(tag, area) == h.programs), Error::DigestMismatch { region: "vcol.hashes" });
+    Ok(())
+}
+
 // ---- one block
 
 /// `b`: the block up to its first chunk, or more of it. The tables before the chunks: the level tables' own form, the chunk table (it must say what follows from the rows), zeros between them.
@@ -388,7 +398,7 @@ impl<'a> SafeFile<&'a [u8]> {
         }
         let mut signed = None;
         if let Some(text) = &options.signature {
-            signed = Some(sign::check_detached(text, all, &options.keys, options.sha256.unwrap_or(sha256))?);
+            signed = Some(sign::check_detached(text, all, &options.keys, options.sha256.unwrap_or(hash))?);
         }
         let (image, block) = all.split_at(sign::split(all)?.unwrap_or(all.len()));
         if !block.is_empty() {
@@ -401,50 +411,61 @@ impl<'a> SafeFile<&'a [u8]> {
         let size = image.len() as u64;
         let footer = slice(image, size.saturating_sub(FOOTER_LEN), FOOTER_LEN)?;
         let ft = Footer::parse(footer, size, &l)?;
-        let sha = options.sha256.unwrap_or(sha256);
+        let sha = options.sha256.unwrap_or(hash);
         let most = match size { 0..=0x7FFF => 1, 0x8000..=0xF_FFFF => 2, _ => 8 };       // a thread costs as much as hashing some 10 KB
         let data = slice(image, ft.dstart, (size - FOOTER_LEN).saturating_sub(ft.dstart))?;
-        // the digest of all data is the longest job and cannot be divided, so it starts first, beside the look at the header
+        if ft.version > 5 {
+            return Self::check_parts(all, image, &ft, options, signed, most);
+        }
+        // version 5: the digest of all data is the longest job and cannot be divided, so it starts first, beside the look at the header
         std::thread::scope(|s| {
-            let digest = (most > 1).then(|| std::thread::Builder::new().spawn_scoped(s, move || sha(data)).ok()).flatten();
+            let digest = (most > 1).then(|| std::thread::Builder::new().spawn_scoped(s, move || sha(None, data)).ok()).flatten();
             let out = Self::check_parts(all, image, &ft, options, signed, if most > 2 { most - 1 } else { 1 })?;
             let digest = match digest {
                 Some(t) => t.join().map_err(|_| bad("data", "its digest could not be computed"))?,
-                None => sha(data),
+                None => sha(None, data),
             };
             need!(digest == out.layout.data_sha, Error::DigestMismatch { region: "S5: data" });
             Ok(out)
         })
     }
-    /// All but the signature and the digest of the data.
+    /// All but the signature and, in version 5, the digest of the data.
     fn check_parts(all: &'a [u8], image: &'a [u8], ft: &Footer, options: &OpenOptions, signed: Option<Signed>, most: usize) -> Result<Self> {
         let (l, size) = (options.limits, image.len() as u64);
         let footer = slice(image, size - FOOTER_LEN, FOOTER_LEN)?;
         let head = slice(image, 0, ft.dstart)?;
-        let sha = options.sha256.unwrap_or(sha256);
+        let sha = options.sha256.unwrap_or(hash);
         let mut layout = header::parse(head, slice(image, ft.master, ft.master_len)?, footer, ft, size, &l, sha)?;
         let area = slice(image, layout.area, layout.area_len)?;
         let columns = profile::check(&mut layout, area, &l)?;
-        let hashes = integrity::record(&layout)?.map(|r| Hashes::parse(r, &layout.parts)).transpose()?;
-        if let Some(h) = &hashes {
-            check_sha256(area, &h.programs, "vcol.hashes")?;
-        }
+        let hashes = integrity::record(&layout)?.map(|r| Hashes::parse(r, &layout, sha)).transpose()?;
+        check_programs(&layout, area, hashes.as_ref(), sha)?;
         let out = SafeFile { size: size as usize, bytes: all, layout, columns, limits: l, signed };
         let image = out.image();
         // Everything side by side, the long jobs (one digest is one job) first: nothing leaves this function before all of it is right.
         enum Job {
             Digest(usize),
             Record(usize),
+            Leaves(usize, u64, u64),
             Tables(usize),
             Chunks(usize, u64, u64),
             Values(usize),
         }
         const PIECE: u64 = 4 << 20;                                      // bytes of chunks in one job, about
         let parts = &out.layout.parts;
-        let mut jobs: Vec<Job> = (0..parts.len()).map(Job::Digest).collect();
-        if hashes.is_some() {
-            jobs.extend((0..parts.len()).map(Job::Record));
+        let mut jobs: Vec<Job> = Vec::new();
+        if out.layout.tree() {
+            for (i, p) in parts.iter().enumerate() {
+                let (n, step) = (p.leaves(p.group), (PIECE / p.chunk_len(0).max(1).saturating_mul(1 << p.group)).max(1));
+                jobs.extend((0..n).step_by(step as usize).map(|k| Job::Leaves(i, k, (k + step).min(n))));
+            }
+        } else {
+            jobs.extend((0..parts.len()).map(Job::Digest));
+            if hashes.is_some() {
+                jobs.extend((0..parts.len()).map(Job::Record));
+            }
         }
+        let leaves: Vec<OnceLock<Vec<Hash>>> = jobs.iter().map(|_| OnceLock::new()).collect();
         jobs.extend((0..out.columns.len()).map(Job::Values));
         for (i, p) in parts.iter().enumerate() {
             jobs.push(Job::Tables(i));
@@ -459,10 +480,15 @@ impl<'a> SafeFile<&'a [u8]> {
         let block = |i: usize| slice(image, parts[i].off, parts[i].len);
         each(jobs.len(), most, |k| match jobs[k] {
             Job::Digest(i) => {
-                need!(sha(block(i)?) == parts[i].sha, Error::DigestMismatch { region: "S5: a partition" });
+                need!(sha(None, block(i)?) == parts[i].sha, Error::DigestMismatch { region: "S5: a partition" });
                 Ok(())
             }
             Job::Record(i) => hashes.as_ref().map_or(Ok(()), |h| h.check_block(i, &parts[i], block(i)?, sha)),
+            Job::Leaves(i, from, to) => {
+                let (p, b) = (&parts[i], block(i)?);
+                let leaf = |n| { let (a, e) = p.leaf(n, p.group); slice(b, a, e - a).map(|x| sha(LEAF, x)) };
+                leaves[k].set((from..to).map(leaf).collect::<Result<_>>()?).map_err(|_| bad("data", "a digest was made twice"))
+            }
             Job::Tables(i) => {
                 check_tables(&out.layout, &parts[i], block(i)?)?;
                 check_end(&parts[i], block(i)?, 0)
@@ -473,6 +499,16 @@ impl<'a> SafeFile<&'a [u8]> {
             }),
             Job::Values(k) => out.check_values(&out.columns[k]),
         })?;
+        // the leaves are those of a partition, in the order of the jobs; with vcol.hashes this also compares every one of them with the list, whose digest is the same
+        let mut found: Vec<Vec<Hash>> = vec![Vec::new(); if out.layout.tree() { parts.len() } else { 0 }];
+        for (job, l) in jobs.iter().zip(&leaves) {
+            if let (Job::Leaves(i, ..), Some(l)) = (job, l.get()) {
+                found[*i].extend(l);
+            }
+        }
+        for (p, l) in parts.iter().zip(&found) {
+            need!(l.len() as u64 == p.leaves(p.group) && partition_digest(l, sha) == p.sha, Error::DigestMismatch { region: "S5: a partition" });
+        }
         Ok(out)
     }
 }
@@ -721,13 +757,14 @@ impl<R: Read + Seek> PartsFile<R> {
             None => None,
         };
         need!(options.keys.is_empty() || signed.is_some(), Error::BadSignature { detail: "the file is not signed by a key that is trusted".into() });
+        let sha = options.sha256.unwrap_or(hash);
         let master = pread(&mut r, ft.master, ft.master_len)?;
-        let mut layout = header::parse(&head, &master, &footer, &ft, size, &l, options.sha256.unwrap_or(sha256))?;
+        let mut layout = header::parse(&head, &master, &footer, &ft, size, &l, sha)?;
         let area = pread(&mut r, layout.area, layout.area_len)?;
         let columns = profile::check(&mut layout, &area, &l)?;
         let rec = integrity::record(&layout)?.ok_or_else(|| unsupported("it has no vcol.hashes: open it whole"))?;
-        let hashes = Hashes::parse(rec, &layout.parts)?;
-        check_sha256(&area, &hashes.programs, "vcol.hashes")?;
+        let hashes = Hashes::parse(rec, &layout, sha)?;
+        check_programs(&layout, &area, Some(&hashes), sha)?;
         let mut uses = vec![Use::Bytes(false); layout.cols.len()];
         for (i, v) in columns.iter().enumerate() {
             uses[v.id as usize] = Use::Values(i);
@@ -744,7 +781,7 @@ impl<R: Read + Seek> PartsFile<R> {
         back.extend(footer);
         need!(layout.area + back.len() as u64 == size, extent("the end of the image"));
         let from = Mutex::new(Source { from: r, clock: 0, held: HashMap::new(), bytes: 0, order: BTreeMap::new() });
-        Ok(PartsFile { from, size, front: head, back, layout, uses, columns, hashes, limits: l, sha: options.sha256.unwrap_or(sha256), signed })
+        Ok(PartsFile { from, size, front: head, back, layout, uses, columns, hashes, limits: l, sha, signed })
     }
     pub fn rows(&self) -> u64 {
         self.layout.rows
@@ -804,8 +841,7 @@ impl<R: Read + Seek> PartsFile<R> {
         take(m.held.get(&(part, k)).map_or(&[], |h| &h.bytes), self.span(part, k).0)
     }
     fn span(&self, part: usize, k: u64) -> (u64, u64) {
-        let p = &self.layout.parts[part];
-        if k == 0 { (0, p.blobs) } else { p.group(k - 1, self.hashes.shift(part)) }
+        self.layout.parts[part].leaf(k, self.hashes.shift(part))
     }
     fn bring(&self, m: &mut Source<R>, part: usize, k: u64) -> Result<()> {
         m.clock += 1;

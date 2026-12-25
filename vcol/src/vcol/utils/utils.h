@@ -287,7 +287,7 @@ W5Many *w5set_open_safe_buf(uint8_t *b, uint64_t len, const W5SafeOpt *o, char *
 
 /* The reader in Rust, _safe/ (libvcol_safe_ffi.a): w5set_open_safe always has it check a file first; no C code looks at a byte that it did not accept. There is no
  * way around it: a library that was compiled without it (VCOL_SAFE_RUST not defined) refuses every file here. ffi/src/lib.rs declares the same by hand */
-typedef void (*VcolSafeHasher)(const uint8_t *p, size_t n, uint8_t out[32]);                                  /* SHA-256; NULL: that of the reader */
+typedef void (*VcolSafeHasher)(int tag, const uint8_t *p, size_t n, uint8_t out[32]);                         /* SHA-256, of the byte tag before p unless it is negative; NULL: that of the reader */
 typedef uint32_t (*VcolSafeCrc)(uint32_t start, const uint8_t *p, size_t n);
 typedef struct {
     uint64_t max_file_bytes, max_rows, max_columns, max_decoded, no_nan;                                     /* 0: the default */

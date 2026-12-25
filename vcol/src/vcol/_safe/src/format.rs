@@ -1,4 +1,4 @@
-//! Constants of version 5, type codes, and reading numbers from bytes without ever leaving them.
+//! Constants of versions 5 and 6, type codes, and reading numbers from bytes without ever leaving them.
 use crate::error::{need, Error, Result};
 
 pub const HDR_MAGIC: &[u8; 34] = b"volumetric columnar storage format";

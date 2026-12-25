@@ -72,8 +72,10 @@ static void digest_of(const uint8_t *b, uint64_t n, char hex[65]) {
     v9_sha256(all ? all : (const uint8_t *)"", at, dg); free(all);
     for (int k = 0; k < 32; k++) sprintf(hex + 2 * k, "%02x", dg[k]);
 }
+static int old_;                                                        /* images of footer version 5, made from those that the writer makes */
 static void both(const char *name, const uint8_t *b, uint64_t n, int want, const char *rule) {
-    char e1[300] = "", e2[300] = "", hex[65] = "-", p[600];
+    char e1[300] = "", e2[300] = "", hex[65] = "-", p[600], v5[120];
+    if (old_) { snprintf(v5, sizeof v5, "v5-%s", name); name = v5; }
     int a = main_says(b, n, 0, e1), c = check_says(b, n, 0, e2);
     CHECK(a == c, "%s: main %s, checker %s", name, a ? "accepts" : e1, c ? "accepts" : e2);
     if (want >= 0) CHECK(a == want, "%s: %s", name, a ? "accepted" : e1);
@@ -86,7 +88,14 @@ static void both(const char *name, const uint8_t *b, uint64_t n, int want, const
     if (list) { snprintf(p, sizeof p, "%s/%s.vcol", dir, name); spit(p, b, n); fprintf(list, "%s.vcol %s\n", name, a ? hex : "bad"); }
 }
 
-/* ---- all checksums of a changed image made right again */
+/* ---- all checksums of a changed image made right again. The digests of version 6 are written down here once more, from SPEC.md 19.2.1 alone */
+static void tagged(int tag, const uint8_t *p, uint64_t n, uint8_t out[32]) {      /* a negative tag: none */
+    if (tag < 0) { v9_sha256(p, n, out); return; }
+    uint8_t *x = (uint8_t *)malloc(n + 1);
+    x[0] = (uint8_t)tag; if (n) memcpy(x + 1, p, n);
+    v9_sha256(x, n + 1, out); free(x);
+}
+static int is6(const uint8_t *b, uint64_t n) { return b[n - 68] == 6; }
 static void rehash(uint8_t *b, uint64_t n) {                            /* the record vcol.hashes; stops where a damaged image points outside of itself. After crcs, before reseal */
 #define INSIDE(at, l) ((at) <= n && (uint64_t)(l) <= n - (at))
     if (n < 416) return;
@@ -95,7 +104,7 @@ static void rehash(uint8_t *b, uint64_t n) {                            /* the r
     for (uint32_t i = 0, k = b[md + 6]; i < k && INSIDE(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
     if (!x || !INSIDE(x, 51 + 48) || memcmp(b + x + 51, "HSH5", 4)) return;
     uint64_t r = x + 51, np = g32(b + m + 4), pa = g64(b + m + 16), pl = g64(b + m + 24), list = r + 48 + 16 * np;
-    if (INSIDE(pa, pl)) v9_sha256(b + pa, pl, b + r + 16);
+    if (INSIDE(pa, pl)) tagged(is6(b, n) ? 0 : -1, b + pa, pl, b + r + 16);
     for (uint64_t i = 0; i < np; i++) {
         uint64_t e = m + 32 + 80 * i, d = r + 48 + 16 * i;
         if (!INSIDE(e, 80) || !INSIDE(d, 16)) return;
@@ -114,12 +123,33 @@ static void rehash(uint8_t *b, uint64_t n) {                            /* the r
             }
             uint64_t h = list + 32 * (first + g);
             if (from > to || to > len || !INSIDE(h, 32)) return;
-            v9_sha256(b + off + from, to - from, b + h);
+            tagged(is6(b, n) ? 0 : -1, b + off + from, to - from, b + h);
         }
     }
-#undef IN
+#undef INSIDE
 }
-static void reseal(uint8_t *b, uint64_t n) {
+/* of the partition that a record describes; as it was when its chunk table points outside */
+static void part_digest6(const uint8_t *b, uint64_t n, const uint8_t *rec, uint8_t out[32]) {
+    uint64_t off = g64(rec), len = g64(rec + 8), chunks = g32(rec + 16), ow = rec[20] & 15, su = rec[20] >> 4, one = ow + (rec[21] & 1), s = rec[21] >> 3, table = g32(rec + 36), blobs = g64(rec + 40);
+    uint64_t groups = (chunks + (1ull << s) - 1) >> s, from = 0, to = blobs;
+    if (off > n || len > n - off || blobs > len || ow > 4 || !groups || groups > len / 8 + 1) return;
+    uint8_t *all = (uint8_t *)malloc(32 * (groups + 1));
+    for (uint64_t g = 0; g <= groups; g++) {
+        if (g) {
+            uint64_t q = g << s, t = table + (q >> 8) * (8 + 256 * one), v = 0;
+            from = to; to = len;
+            if (q < chunks) {
+                if (t > len || 8 + 256 * one > len - t) { free(all); return; }
+                if (q & 255) memcpy(&v, b + off + t + 8 + ((q & 255) - 1) * ow, ow);
+                to = blobs + (v << su) + g64(b + off + t);
+            }
+        }
+        if (from > to || to > len) { free(all); return; }
+        tagged(0, b + off + from, to - from, all + 32 * g);
+    }
+    tagged(1, all, 32 * (groups + 1), out); free(all);
+}
+static void reseal_as(uint8_t *b, uint64_t n, int tree) {
     if (n < 416) return;
     uint64_t hlen = g64(b + 184), ds = g64(b + n - 48), mo = g64(b + n - 32), ml = g64(b + n - 24);
     if (hlen > n || hlen < 344 || ds > n || ds < hlen + 72 || mo > n - 72 || mo < ds || ml > n - 72 - mo || ml < 36) return;
@@ -128,13 +158,19 @@ static void reseal(uint8_t *b, uint64_t n) {
     uint64_t pa = g64(m + 16), pl = g64(m + 24);
     if (32 + 80ull * np <= ml) for (uint32_t i = 0; i < np; i++) {
         uint8_t *r = m + 32 + 80ull * i; uint64_t off = g64(r), len = g64(r + 8);
-        if (off <= n && len <= n - off) v9_sha256(b + off, len, r + 48);
+        if (tree) part_digest6(b, n, r, r + 48); else if (off <= n && len <= n - off) v9_sha256(b + off, len, r + 48);
+    }
+    const uint32_t nm = g32(m + 8);
+    if (32 + 80ull * np + 64ull * nm <= ml) for (uint32_t i = 0; i < nm; i++) {
+        uint8_t *r = m + 32 + 80ull * np + 64ull * i; uint64_t off = g64(r), len = g64(r + 8);
+        if (off <= n && len <= n - off) tagged(tree ? 0 : -1, b + off, len, r + 32);
     }
     if (pa <= n && pl <= n - pa) p32(m + 12, v5_crc(0, b + pa, pl));
     v9_sha256(m, ml, b + 312);
     p32(b + n - 72 + 56, v5_crc(0, m, ml)); p32(b + n - 72 + 60, v5_crc(0, b + n - 72, 60));
     memcpy(b + hlen, b + n - 72, 72);
-    v9_sha256(b + ds, n - 72 - ds, b + 136);
+    if (!tree) v9_sha256(b + ds, n - 72 - ds, b + 136);
+    else if (pa <= n && pl <= n - pa) { uint8_t two[64]; tagged(0, b + pa, pl, two); memcpy(two + 32, b + 312, 32); tagged(2, two, 64, b + 136); }
     uint32_t k = md[6] | (uint32_t)md[7] << 8; uint64_t mn = ds - hlen - 72;
     if (16 + 32ull * k <= mn) {
         for (uint32_t i = 0; i < k; i++) { uint8_t *d = md + 16 + 32 * i; uint64_t o = g64(d + 8), l = g64(d + 16); if (o <= mn && l <= mn - o) p32(d + 24, v5_crc(0, md + o, l)); }
@@ -142,6 +178,15 @@ static void reseal(uint8_t *b, uint64_t n) {
     }
     v9_sha256(md, mn, b + 280); memcpy(b + 96, b + 280, 32);
     v9_sha256(b + 192, hlen - 192, b + 56);
+}
+static void reseal(uint8_t *b, uint64_t n) { if (n >= 416) reseal_as(b, n, is6(b, n)); }
+/* the same file as version 5 had it: other digests, no leaves in the records */
+static void as5(uint8_t *b, uint64_t n) {
+    uint64_t m = g64(b + n - 32), md = g64(b + 184) + 72;
+    b[n - 68] = 5;
+    for (uint32_t i = 0; i < g32(b + m + 4); i++) b[m + 32 + 80ull * i + 21] &= 7;
+    for (uint32_t i = 0; i < b[md + 6]; i++) { uint8_t *d = b + md + 16 + 32 * i, *x = b + md + g64(d + 8); if (g32(d) == 6 && !memcmp(x + 51, "HSH5", 4)) x[55] = 1; }
+    rehash(b, n); reseal(b, n);
 }
 /* the bytes of column c in chunk q of partition i */
 static uint8_t *rows_at(uint8_t *b, uint64_t n, uint32_t i, uint32_t q, uint32_t col, uint64_t *len, uint8_t **chunk, uint64_t *clen) {
@@ -189,8 +234,8 @@ static void crcs(uint8_t *b, uint64_t n) {                              /* of ev
 static W5In num(const char *name, char nk, int nw, const void *v, uint64_t rows, const uint8_t *valid) { return (W5In){.kind = W5I_NUMBERS, .name = (const uint8_t *)name, .name_len = (uint32_t)strlen(name), .rows = rows, .valid = valid, .nk = nk, .nw = nw, .values = v}; }
 static W5In txt(const char *name, const uint8_t *b, const uint64_t *e, uint64_t rows, const uint8_t *valid) { return (W5In){.kind = W5I_TEXT, .name = (const uint8_t *)name, .name_len = (uint32_t)strlen(name), .rows = rows, .valid = valid, .bytes = b, .ends = e}; }
 typedef struct { W5In in[24]; uint32_t n; } Tab;
-static void *kept[400]; static int nkept;
-static void *keep(size_t n) { void *p = calloc(1, n); if (nkept < 400) kept[nkept++] = p; return p; }                    /* until the program ends */
+static void *kept[2000]; static int nkept;
+static void *keep(size_t n) { void *p = calloc(1, n); if (nkept < 2000) kept[nkept++] = p; return p; }                    /* until the program ends */
 static Tab every_type(uint64_t rows) {
     Tab t = {.n = 0};
     uint8_t *v = (uint8_t *)keep(rows + 1), *raw = (uint8_t *)keep(rows * 64 + 1), *b = (uint8_t *)keep(rows * 24 + 8);
@@ -226,7 +271,10 @@ static char tmp[600];
 static uint8_t *image(const W5In *in, uint32_t n, uint64_t part, uint64_t chunk, uint64_t *len) {
     char e[300] = "";
     if (write_safe(tmp, in, n, part, chunk, e)) { CHECK(0, "write: %s", e); *len = 0; return NULL; }
-    return slurp(tmp, len);
+    uint8_t *b = slurp(tmp, len);
+    CHECK(is6(b, *len), "not version 6");
+    if (old_) { as5(b, *len); spit(tmp, b, *len); }
+    return b;
 }
 static char *dumped(const char *path, int safe) {
     char e[300] = "", p[620]; uint64_t n;
@@ -358,6 +406,13 @@ static void bad(void) {
     BYTES("bad-crc-chunk", "CRC", 1, uint8_t *r = c + g64(c + n - 32) + 32; c[g64(r) + g64(r + 40)] ^= 1);
     BYTES("bad-crc-value", "CRC", 1, uint8_t *z = rows_at(c, n, 0, 0, 0, &l, NULL, NULL); z[5] ^= 1);
     BYTES("bad-digest-value", "digest", 0, uint8_t *z = rows_at(c, n, 0, 0, 0, &l, NULL, NULL); z[5] ^= 1; crcs(c, n));
+    /* the leaves: their size, and digests of one version in a file of the other */
+    BYTES("bad-leaf-size", "partition record", 1, uint8_t *r = c + g64(c + n - 32) + 32; r[21] |= 31 << 3);
+    BYTES("bad-leaf-size1", "partition record", 1, uint8_t *r = c + g64(c + n - 32) + 32; CHECK(g32(r + 16) == 1, "more than one chunk"); r[21] = (uint8_t)((r[21] & 7) | 1 << 3));
+    BYTES("bad-other-tree", "digest", 0, reseal_as(c, n, old_));
+    BYTES("bad-other-version", "digest", 0, c[n - 68] = old_ ? 6 : 5; reseal_as(c, n, !old_));
+    BYTES("bad-version-7", NULL, 1, c[n - 68] = 7);
+    BYTES("bad-version-4", NULL, 1, c[n - 68] = 4);
     memcpy(c, b, n); both("bad-short", c, n - 8, 0, NULL); both("bad-none", c, 0, 0, NULL); memset(c + n, 0, 8); both("bad-longer", c, n + 8, 0, NULL);
     free(b); free(c);
     /* S1 */
@@ -382,9 +437,18 @@ static void bad(void) {
     /* 4.1: vcol.hashes, everything else right */
     hashes_ = 1;
     b = image(one.in, 1, 100, 64, &n); hashes_ = 0; both("good-hashes", b, n, 1, NULL); c = malloc(n);
+    if (!old_) {                                                        /* leaves of another size are as good, but not beside a list of others */
+        memcpy(c, b, n); { uint8_t *r = c + g64(c + n - 32) + 32; CHECK(g32(r + 16) > 1, "one chunk"); r[21] += 8; } reseal(c, n); both("bad-leaf-list", c, n, 0, "vcol.hashes");
+        uint64_t m; uint8_t *a = image(one.in, 1, 0, 64, &m); const uint32_t chunks = g32(a + g64(a + m - 32) + 32 + 16); CHECK(chunks > 4, "%u chunks", chunks);
+        for (int k = 0; k < 12; k++) {
+            const int fits = !k || chunks > 1u << (k - 1); char nm[40]; uint8_t *r = a + g64(a + m - 32) + 32;
+            r[21] = (uint8_t)((r[21] & 7) | k << 3); reseal(a, m); snprintf(nm, sizeof nm, "%s-leaf-%d", fits ? "good" : "bad", k); both(nm, a, m, fits, NULL);
+        }
+        free(a);
+    }
 #define RECORD(name, ...) do { memcpy(c, b, n); uint8_t *md = c + g64(c + 184) + 72, *x = md + g64(md + 16 + 96 + 8), *r = x + 51; uint64_t len = g32(x + 36); (void)len; CHECK(!memcmp(r, "HSH5", 4), "no record"); \
         __VA_ARGS__; reseal(c, n); both("bad-4.1-" name, c, n, 0, "vcol.hashes"); } while (0)
-    RECORD("magic", r[0] = 'X'); RECORD("version", r[4] = 2); RECORD("kind", r[5] = 2); RECORD("zero", r[7] = 1); RECORD("parts", r[8]++); RECORD("zero2", r[12] = 1);
+    RECORD("magic", r[0] = 'X'); RECORD("version", r[4] ^= 3); RECORD("version3", r[4] = 3); RECORD("kind", r[5] = 2); RECORD("zero", r[7] = 1); RECORD("parts", r[8]++); RECORD("zero2", r[12] = 1);
     RECORD("programs", r[16] ^= 1); RECORD("first", r[48]++); RECORD("count", r[56]++); RECORD("shift", r[60]++); RECORD("shift17", r[60] = 17); RECORD("zero3", r[61] = 1);
     RECORD("tables", r[48 + 16 * g32(r + 8)] ^= 1); RECORD("last", r[len - 1] ^= 1);
     free(c); free(b);
@@ -414,7 +478,7 @@ static void bad(void) {
     q = 4; value("split", te.in, 1, 1, 8 - 8, &q, 8, "UTF-8"); value("utf8", te.in, 1, 2, 0, &hi, 1, "UTF-8"); value("utf8end", te.in, 1, 2, 7, &cc, 1, "UTF-8");
     q = 6; value("nullbytes", tn.in, 1, 2, 16, &q, 8, "under a null");
     /* level tables: the smallest value of a chunk said to be larger */
-    b = image(one.in, 1, 0, 256, &n); { uint8_t *r = b + g64(b + n - 32) + 32, *t = b + g64(r); CHECK(r[21] == 4, "no level table"); int64_t lo = (int64_t)g64(t + 16) + 1; memcpy(t + 16, &lo, 8); reseal(b, n); both("bad-level-table", b, n, 0, "level table"); } free(b);
+    b = image(one.in, 1, 0, 256, &n); { uint8_t *r = b + g64(b + n - 32) + 32, *t = b + g64(r); CHECK((r[21] & 7) == 4, "no level table"); int64_t lo = (int64_t)g64(t + 16) + 1; memcpy(t + 16, &lo, 8); reseal(b, n); both("bad-level-table", b, n, 0, "level table"); } free(b);
     /* NaN only on request */
     fl[3] = 0.0f / 0.0f * 0; memcpy(&fl[3], (const uint32_t[]){0x7FC00000}, 4); memcpy(&dd[4], (const uint64_t[]){0x7FF0000000000000ull}, 8);
     uint16_t hf[4] = {0, 0x7C00, 0x3C00, 1};
@@ -621,6 +685,28 @@ static void parts(void) {
     w5set_close(w); free(b); free(z); remove(key); remove(pub); remove(sealed);
 }
 #endif
+/* a normal, compressed file with models: both readers say that it is right, and that it is not with any bit of it changed. Only the pointers to error correction are not covered */
+static void normal(void) {
+    char e[300] = "", c[300] = ""; uint64_t n, at = 0; enum { ROWS = 6000 }; Tab t = every_type(ROWS); W5Write w; w5_write_defaults(&w); w.partition_rows = 4000; w.chunk_bytes = 4096; w.vocabulary = 1;
+    static const char *const word[] = {"delivered ", "customer ", "Amsterdam ", "Hyderabad ", "tomorrow ", "invoice ", "returned ", "warehouse ", "the ", "and ", "of ", "waiting ", "because ", "address ", "unknown ", "again "};
+    uint8_t *s = (uint8_t *)malloc(ROWS * 80); uint64_t *ends = (uint64_t *)malloc(ROWS * 8);
+    for (int k = 0; k < ROWS; k++) { for (int j = 0; j < 7; j++) { const char *x = word[rng() % 16]; memcpy(s + at, x, strlen(x)); at += strlen(x); } ends[k] = at; }
+    t.in[0] = txt("s", s, ends, ROWS, NULL); t.n = 2;
+    CHECK(!w5_write(tmp, t.in, t.n, &w, e, sizeof e), "%s", e);
+    uint8_t *b = slurp(tmp, &n);
+    if (old_) as5(b, n);
+    CHECK(g32(b + g64(b + n - 32) + 8) > 0, "no models");
+    for (at = 0; at <= n; at += at < 400 || at + 200 > n ? 1 : at + 1000 > n ? 1 + rng() % 5 : 1 + rng() % 80) {
+        if (at < n) b[at] ^= (uint8_t)(1u << at % 8);
+        V5File *f = v5_open_buf(b, n, 2, e, sizeof e); V5cFile *q = v5c_open_buf(b, n, 2, c, sizeof c);
+        const int one = f && !v5_verify(f, e, sizeof e), two = q && !v5c_verify(q, c, sizeof c), want = at == n || (at >= 88 && at < 96) || (at >= 128 && at < 136) || (at >= 168 && at < 176);
+        CHECK(one == want && two == want, "version %d, byte %llu of %llu: main %s, checker %s", old_ ? 5 : 6, (unsigned long long)at, (unsigned long long)n, one ? "accepts" : e, two ? "accepts" : c);
+        if (f) v5_close(f);
+        if (q) v5c_close(q);
+        if (at < n) b[at] ^= (uint8_t)(1u << at % 8);
+    }
+    free(b); free(s); free(ends);
+}
 /* bytes changed at random; half of the time all checksums are made right again, so that the change gets as far as it can */
 static void damaged(int many) {
     int yes = 0; Tab t[3] = {every_type(3), every_type(40), every_type(300)};
@@ -670,17 +756,21 @@ int main(int argc, char **argv) {
     snprintf(tmp, sizeof tmp, "%s/safe_test_%d.vcol", t && *t && strcmp(t, "/tmp") ? t : dir, v9_getpid());
     if (argc > 1) { char p[600]; v9_mkdir(dir); snprintf(p, sizeof p, "%s/verdicts.txt", dir); if (!(list = fopen(p, "wb"))) { perror(p); return 1; } }
     if (argc > 3) rs ^= strtoull(argv[3], NULL, 0) * 0xD1342543DE82EF95ull;
-    const char *only = argc > 4 ? argv[4] : "good bad options signatures inside parts damaged";      /* the groups to run */
+    const char *only = argc > 4 ? argv[4] : "normal good bad options signatures inside parts damaged";      /* the groups to run */
     sums();
-    if (strstr(only, "good")) good();
-    if (strstr(only, "bad")) bad();
+    for (old_ = 1; old_ >= 0; old_--) {                                 /* files of version 5 are read as before */
+        if (strstr(only, "normal")) normal();
+        if (strstr(only, "good")) good();
+        if (strstr(only, "bad")) bad();
+#ifndef C_ALONE
+        if (strstr(only, "parts")) parts();
+#endif
+        if (strstr(only, "damaged")) damaged((argc > 2 ? atoi(argv[2]) : 3000) / (old_ ? 3 : 1));
+    }
+    old_ = 0;
     if (strstr(only, "options")) options();
     if (strstr(only, "signatures")) signatures();
     if (strstr(only, "inside")) inside();
-#ifndef C_ALONE
-    if (strstr(only, "parts")) parts();
-#endif
-    if (strstr(only, "damaged")) damaged(argc > 2 ? atoi(argv[2]) : 3000);
     if (list) fclose(list);
     remove(tmp);
     while (nkept) free(kept[--nkept]);

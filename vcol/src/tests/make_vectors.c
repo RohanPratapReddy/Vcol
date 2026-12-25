@@ -1,4 +1,4 @@
-/* Generates deterministic version 5 conformance vectors in .dmp/conformance/ (pure C).
+/* Generates deterministic version 6 conformance vectors in .dmp/conformance/ (pure C).
  *   .dmp/build/make_vectors [OUT_DIR]    (default: .dmp/conformance) */
 #define _GNU_SOURCE
 #include "../vcol/vcol.h"
@@ -534,6 +534,6 @@ int main(int argc, char **argv) {
     gen_runs(dir);
     gen_ids(dir);
     gen_code(dir);
-    printf("generated 20 v5 conformance vectors in %s\n", dir);
+    printf("generated 20 conformance vectors in %s\n", dir);
     return 0;
 }

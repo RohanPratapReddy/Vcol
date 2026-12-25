@@ -1428,7 +1428,6 @@ static inline void block(const W5Enc *e, const W5Work *w, W5Part *p) {
     for (uint64_t k = 0; k < n; k++) free(blob[k]);
     free(blob); free(blen); free(progno);
     w5buf_free(&tables);
-    v9_sha256(p->body.p, p->body.n, p->hash);
 }
 
 typedef struct { const W5Enc *e; W5Work *works; } Blocks;

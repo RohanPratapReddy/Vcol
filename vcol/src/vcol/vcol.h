@@ -1,4 +1,4 @@
-/* vcol: the .vcol columnar format, version 5 (SPEC.md section 19). Every declaration of the library; the code is in vcol.c. */
+/* vcol: the .vcol columnar format, versions 5 and 6 (SPEC.md section 19). Every declaration of the library; the code is in vcol.c. */
 #ifndef VCOL_H
 #define VCOL_H
 #include <stddef.h>
@@ -21,7 +21,7 @@
  *   88..95    hdr_ecc_bit_eof  u64 LE bit distance from EOF to header ECC parity (0 if none)
  *   96..127   meta_sha256      SHA-256 of [hlen + 72 .. dstart)
  *  128..135   meta_ecc_bit_eof u64 LE bit distance from EOF to metadata ECC parity (0 if none)
- *  136..167   data_sha256      SHA-256 of [dstart .. total - 72) (data, blobs, models, master)
+ *  136..167   data_sha256      digest of all data: SPEC.md 19.2.1; in version 5 the SHA-256 of [dstart .. total - 72)
  *  168..175   data_ecc_bit_eof u64 LE bit distance from EOF to data/blobs ECC parity (0 if none)
  *  176..183   total            u64 LE total file length
  *  184..191   hlen             u64 LE header length (multiple of 8, >= 368)
@@ -907,7 +907,7 @@ int v9_verify(V9File *f, char *err, size_t errlen);
 }
 #endif
 
-/* Unified layout, footer version 5: header | metadata | partition blocks | models | programs | master | footer. Format: SPEC.md section 19.
+/* Unified layout, footer version 6 (5 is read, too): header | metadata | partition blocks | models | programs | master | footer. Format: SPEC.md section 19.
  * This is the core: it gives the rows of any stored column as fixed width bytes. vcol/v5.py puts strings, lists, media and documents together from them.
  * A V5File is not safe for use by two threads at once. */
 
@@ -1621,7 +1621,7 @@ typedef struct {
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
     int safe;                     /* the safe class (SPEC-SAFE.md): every value as it is, one array per column, nothing searched */
     int no_runs;                  /* equal stretches inside trees, graphs and state machines are not looked for */
-    int hashes;                   /* the record vcol.hashes: SHA-256 of every group of chunks */
+    int hashes;                   /* the record vcol.hashes: SHA-256 of every group of chunks: the leaves of the partitions' digests */
     int qat;                      /* chunks go to the accelerator */
 } W5Opt;
 int w5_late(const W5Opt *o);
@@ -1709,7 +1709,7 @@ typedef struct {
     uint32_t *cols, ncols; uint64_t first, rows; int chunk, grain, levels; uint64_t n; int ow, su, flags;
     uint8_t **progs; uint16_t *proglen; uint32_t nprogs;
     uint64_t rowmap, table, blobs;
-    W5Buf body; uint8_t hash[32];
+    W5Buf body; uint8_t hash[32]; int group;                                   /* a leaf of its digest is 2^group chunks */
 } W5Part;
 typedef struct W5Enc {
     W5Col *cols; uint32_t ncols; W5Space *spaces; uint32_t nspaces;

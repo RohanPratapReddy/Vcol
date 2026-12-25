@@ -10,8 +10,33 @@ pub type Hash = [u8; 32];
 pub fn sha256(data: &[u8]) -> Hash {
     Sha256::digest(data).into()
 }
-/// A function that computes SHA-256.
-pub type Sha256Fn = fn(&[u8]) -> Hash;
+/// What stands before the bytes of a digest in the tree of a version 6 file (SPEC 19.2.1), so that none can pass for one of another kind: bytes of the file,
+/// the leaves of a partition, what all data is.
+pub const LEAF: Option<u8> = Some(0);
+pub const PARTITION: Option<u8> = Some(1);
+pub const DATA: Option<u8> = Some(2);
+/// SHA-256 of the byte `tag`, if there is one, and `data` behind it.
+pub fn hash(tag: Option<u8>, data: &[u8]) -> Hash {
+    let mut h = Sha256::new();
+    if let Some(t) = tag {
+        h.update([t]);
+    }
+    h.update(data);
+    h.finalize().into()
+}
+/// A function that computes [`hash`].
+pub type Sha256Fn = fn(Option<u8>, &[u8]) -> Hash;
+/// The digest of all data in version 6: `area` are the programs, `master` is the digest of the master table, which has those of the partitions.
+pub fn data_digest(area: &[u8], master: &Hash, sha: Sha256Fn) -> Hash {
+    sha(DATA, &[sha(LEAF, area), *master].concat())
+}
+/// The digest of a partition in version 6.
+pub fn partition_digest(leaves: &[Hash], sha: Sha256Fn) -> Hash {
+    sha(PARTITION, &leaves.concat())
+}
+/// Bytes of chunks in one leaf, about, where nothing asks for smaller ones.
+#[cfg(feature = "writer")]
+pub const LEAF_BYTES: u64 = 256 << 10;
 pub fn check_sha256(data: &[u8], want: &[u8], region: &'static str) -> Result<()> {
     need!(sha256(data)[..] == *want, Error::DigestMismatch { region });
     Ok(())
@@ -83,21 +108,24 @@ fn plain(start: u32, data: &[u8]) -> u32 {
 #[derive(Debug, Clone)]
 pub struct Hashes {
     pub programs: Hash,
+    /// Version 6: the hashes are the leaves of the partitions.
+    tag: Option<u8>,
     parts: Vec<(usize, u8)>,
     all: Vec<Hash>,
 }
 
 impl Hashes {
-    pub fn parse(b: &[u8], parts: &[Part]) -> Result<Hashes> {
+    pub fn parse(b: &[u8], layout: &Layout, sha: Sha256Fn) -> Result<Hashes> {
         let no = |d: &str| bad("vcol.hashes", d);
-        need!(slice(b, 0, 8)? == b"HSH5\x01\x01\0\0" && u64::from(u32_at(b, 8)?) == parts.len() as u64 && u32_at(b, 12)? == 0, no("bad head"));
+        let (parts, tree) = (&layout.parts, layout.tree());
+        need!(slice(b, 0, 8)? == [b'H', b'S', b'H', b'5', 1 + u8::from(tree), 1, 0, 0] && u64::from(u32_at(b, 8)?) == parts.len() as u64 && u32_at(b, 12)? == 0, no("bad head"));
         let start = 48 + 16 * parts.len() as u64;
         let mut list = Vec::with_capacity(parts.len());
         let mut next = 0u64;
         for (i, p) in parts.iter().enumerate() {
             let r = slice(b, 48 + 16 * i as u64, 16)?;
             let shift = r[12];
-            need!(shift <= 16, no("bad group size"));
+            need!(shift <= 16 && (!tree || shift == p.group), no("bad group size"));
             zero(&r[13..], "vcol.hashes")?;
             let count = 1 + p.chunks.div_ceil(1 << shift);
             need!(u64_at(r, 0)? == next && num(r, 8, 4)? == count, no("bad number of hashes"));
@@ -105,8 +133,14 @@ impl Hashes {
             next += count;
         }
         need!(b.len() as u64 == start + 32 * next, no("bad length"));
-        let all = (0..next).map(|k| hash_at(b, start + 32 * k)).collect::<Result<_>>()?;
-        Ok(Hashes { programs: hash_at(b, 16)?, parts: list, all })
+        let all: Vec<Hash> = (0..next).map(|k| hash_at(b, start + 32 * k)).collect::<Result<_>>()?;
+        let out = Hashes { programs: hash_at(b, 16)?, tag: if tree { LEAF } else { None }, parts: list, all };
+        for (i, p) in parts.iter().enumerate().filter(|_| tree) {
+            let from = out.parts[i].0;
+            let to = out.parts.get(i + 1).map_or(out.all.len(), |n| n.0);
+            need!(partition_digest(&out.all[from..to], sha) == p.sha, Error::DigestMismatch { region: "vcol.hashes" });
+        }
+        Ok(out)
     }
     pub fn shift(&self, part: usize) -> u8 {
         self.parts[part].1
@@ -116,45 +150,63 @@ impl Hashes {
         &self.all[self.parts[part].0 + k as usize]
     }
     pub fn check(&self, part: usize, k: u64, data: &[u8], sha: Sha256Fn) -> Result<()> {
-        need!(sha(data) == *self.get(part, k), Error::DigestMismatch { region: "vcol.hashes" });
+        need!(sha(self.tag, data) == *self.get(part, k), Error::DigestMismatch { region: "vcol.hashes" });
         Ok(())
     }
     /// All hashes of one block that is in memory whole.
     pub fn check_block(&self, i: usize, p: &Part, block: &[u8], sha: Sha256Fn) -> Result<()> {
-        self.check(i, 0, slice(block, 0, p.blobs)?, sha)?;
-        for g in 0..p.chunks.div_ceil(1 << self.shift(i)) {
-            let (a, e) = p.group(g, self.shift(i));
-            self.check(i, 1 + g, slice(block, a, e - a)?, sha)?;
-        }
-        Ok(())
+        (0..p.leaves(self.shift(i))).try_for_each(|k| {
+            let (a, e) = p.leaf(k, self.shift(i));
+            self.check(i, k, slice(block, a, e - a)?, sha)
+        })
     }
+}
 
-    /// The record for blocks that are in memory. `None`: it would be larger than 16 MiB.
-    pub fn build(layout_parts: &[(u64, u64, u64)], programs: &[u8], blocks: &[&[u8]]) -> Option<Vec<u8>> {
-        // per partition: chunks, where they start, length of a chunk
-        let size = |s: u32| 48 + layout_parts.iter().map(|p| 16 + 32 * (1 + p.0.div_ceil(1 << s))).sum::<u64>();
-        let shift = (0..=16).find(|&s| size(s) <= 16 << 20)?;
-        let mut out = b"HSH5\x01\x01\0\0".to_vec();
-        out.extend((layout_parts.len() as u32).to_le_bytes());
+/// A block and what its leaves follow from: chunks, where they start, length of a chunk but the last.
+#[cfg(feature = "writer")]
+pub struct Block<'a> {
+    pub chunks: u64,
+    pub blobs: u64,
+    pub chunk: u64,
+    pub bytes: &'a [u8],
+}
+/// Of each partition: a leaf is `2^shift` chunks, and the leaves.
+#[cfg(feature = "writer")]
+pub type Leaves = Vec<(u8, Vec<Hash>)>;
+/// The leaves of all blocks, and with `record` also `vcol.hashes`, which is none when it would be larger than 16 MiB.
+#[cfg(feature = "writer")]
+pub fn leaves(blocks: &[Block], programs: &[u8], record: bool) -> (Leaves, Option<Vec<u8>>) {
+    let size = |s: u32| 48 + blocks.iter().map(|b| 16 + 32 * (1 + b.chunks.div_ceil(1 << s))).sum::<u64>();
+    let small = if record { (0..=16).find(|&s| size(s) <= 16 << 20) } else { None };
+    let all: Leaves = blocks
+        .iter()
+        .map(|b| {
+            let want = (b.bytes.len() as u64 - b.blobs).div_ceil(LEAF_BYTES).max(1);
+            let most = |n: u64| (0..32u32).find(|&s| b.chunks.div_ceil(1 << s) <= n).unwrap_or(31);
+            let shift = small.map_or_else(|| most(want), |s| s.min(most(1)));
+            let groups = b.chunks.div_ceil(1 << shift);
+            let at = |k: u64| (b.blobs + (k << shift) * b.chunk) as usize;
+            let mut out = vec![hash(LEAF, &b.bytes[..b.blobs as usize])];
+            out.extend((0..groups).map(|g| hash(LEAF, &b.bytes[at(g)..if g + 1 == groups { b.bytes.len() } else { at(g + 1) }])));
+            (shift as u8, out)
+        })
+        .collect();
+    let rec = small.map(|_| {
+        let mut out = b"HSH5\x02\x01\0\0".to_vec();
+        out.extend((blocks.len() as u32).to_le_bytes());
         out.extend([0; 4]);
-        out.extend(sha256(programs));
-        let mut hashes = Vec::new();
-        for (&(chunks, blobs, len), b) in layout_parts.iter().zip(blocks) {
-            let first = hashes.len() as u64;
-            hashes.push(sha256(&b[..blobs as usize]));
-            let groups = chunks.div_ceil(1 << shift);
-            for g in 0..groups {
-                let at = |k: u64| (blobs + (k << shift) * len) as usize;
-                let end = if g + 1 == groups { b.len() } else { at(g + 1) };
-                hashes.push(sha256(&b[at(g)..end]));
-            }
+        out.extend(hash(LEAF, programs));
+        let mut first = 0u64;
+        for (shift, l) in &all {
             out.extend(first.to_le_bytes());
-            out.extend((hashes.len() as u32 - first as u32).to_le_bytes());
-            out.extend([shift as u8, 0, 0, 0]);
+            out.extend((l.len() as u32).to_le_bytes());
+            out.extend([*shift, 0, 0, 0]);
+            first += l.len() as u64;
         }
-        out.extend(hashes.iter().flatten());
-        Some(out)
-    }
+        out.extend(all.iter().flat_map(|(_, l)| l.concat()));
+        out
+    });
+    (all, rec)
 }
 
 /// The record in part 6 of the metadata (S8), if there is one.

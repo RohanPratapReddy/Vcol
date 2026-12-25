@@ -63,7 +63,7 @@ typedef struct {
 typedef struct {
     uint64_t first, rows, off, len, blobs, sect;         /* sect: length of the level tables */
     uint32_t nchunks, nprog, ncols, *cols;
-    uint8_t chunk, grain, levels, ow, su, flags;
+    uint8_t chunk, grain, levels, ow, su, flags, group;  /* group: a leaf of the digest is 2^group chunks (version 6) */
     const uint8_t **prog; uint16_t *plen;
     uint8_t *tables; uint32_t *cut;                      /* loaded on first use; cut: first row of each variable chunk, and the end */
     uint64_t rowmap, table;
@@ -74,7 +74,7 @@ struct V5File {
     int fd, profile; const uint8_t *mem; uint8_t *owned; void *map; uint64_t map_len;      /* mem: the bytes of the file. map: they are the file itself, mapped */
     uint64_t base, len, hlen, dstart, mlen, moff, rows;
     uint8_t *head, *master;
-    uint32_t nc, np, ns, nm; uint8_t content;
+    uint32_t nc, np, ns, nm; uint8_t content, ver;       /* ver: of the footer, 5 or 6 */
     v5f_Col *cols; v5f_Part *parts; v5f_Model *models; const uint8_t *spaces;
     uint32_t *clist, *plists; const uint8_t **progs; uint16_t *plens;
     uint32_t cluster, order;
@@ -229,7 +229,7 @@ static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) 
     uint16_t *cum = NULL; uint8_t *slot = NULL;
     if (!z) FAIL("out of memory");
     if (src_read(f, m->off, m->stored, z)) FAIL("%s", cannot(f));
-    v9_sha256(z, m->stored, dg);
+    if (f->ver > 5) sha_tag(SHA_LEAF, z, m->stored, dg); else v9_sha256(z, m->stored, dg);
     if (!SUMS_OFF && memcmp(dg, m->sha, 32)) FAIL("model digest mismatch");
     if (m->packing) {
         if (!(d = (uint8_t *)malloc(m->raw ? m->raw : 1))) FAIL("out of memory");
@@ -1322,7 +1322,8 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     if (len < FIXED_HDR + 24 + FOOT || src_read(f, len - FOOT, FOOT, ft)) FAIL("truncated file");
     if (memcmp(ft + 64, "FLCVFCLV", 8) || memcmp(ft, "VCLF", 4)) FAIL("bad footer");
     if (!SUMS_OFF && crc_of(0, ft, 60) != v5f_r32(ft + 60)) FAIL("footer CRC mismatch");
-    if (v5f_r16(ft + 4) != 5 || v5f_r16(ft + 6)) FAIL("not a version 5 file");
+    if ((v5f_r16(ft + 4) != 5 && v5f_r16(ft + 4) != 6) || v5f_r16(ft + 6)) FAIL("not a version 5 or 6 file");
+    f->ver = ft[4];
     uint64_t hlen = r64(ft + 16), dstart = r64(ft + 24), dend = r64(ft + 32), moff = r64(ft + 40), mlen = r64(ft + 48);
     if (r64(ft + 8) != len || hlen % 8 || hlen < FIXED_HDR + 24 || hlen > MAX_HEAD || dstart < hlen + FOOT || dstart % 64 || dstart - hlen - FOOT > MAX_META || dend != moff || dend < dstart || moff % 8 ||
         moff > len - FOOT || mlen != len - FOOT - moff || mlen < 40 || mlen % 8 || mlen > MAX_META) FAIL("bad extents");
@@ -1436,11 +1437,11 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         for (uint32_t k = 0; k < q->ncols; k++) f->cols[q->cols[k]].c.parts++;
         refs += q->ncols;
         if (!q->rows || q->rows >= (1ull << 32) || q->chunk > 31 || (q->grain && (q->grain < 8 || q->grain > 16 || q->chunk)) || q->levels < 2 || q->levels > 5) FAIL("bad partition entry");
-        q->off = r64(x); q->len = r64(x + 8); q->nchunks = v5f_r32(x + 16); q->ow = x[20] & 15; q->su = x[20] >> 4; q->flags = x[21]; q->nprog = v5f_r16(x + 22);
+        q->off = r64(x); q->len = r64(x + 8); q->nchunks = v5f_r32(x + 16); q->ow = x[20] & 15; q->su = x[20] >> 4; q->flags = f->ver > 5 ? x[21] & 7 : x[21]; q->group = f->ver > 5 ? x[21] >> 3 : 0; q->nprog = v5f_r16(x + 22);
         uint64_t lv = v5f_r32(x + 28), rm = v5f_r32(x + 32), ctb = v5f_r32(x + 36);
         q->blobs = r64(x + 40); q->rowmap = rm; q->table = ctb;
         uint64_t grains = (q->rows + (1ull << q->grain) - 1) >> q->grain;
-        if (q->off != at || q->len % 64 || q->len > dend - at || !q->nchunks || q->ow < 1 || q->ow > 4 || (q->su && q->su != 6) || q->flags > 7 || !q->nprog || q->nprog > 256 ||
+        if (q->off != at || q->len % 64 || q->len > dend - at || !q->nchunks || q->ow < 1 || q->ow > 4 || (q->su && q->su != 6) || q->flags > 7 || (q->group && dig_groups(q->nchunks, q->group - 1u) < 2) || !q->nprog || q->nprog > 256 ||
             !(q->flags & 1) != (q->nprog == 1) || !(q->flags & 2) != !q->grain || (q->grain ? q->nchunks > grains : q->nchunks != ((q->rows - 1) >> q->chunk) + 1)) FAIL("bad partition record");
         unsigned levels = 2;
         while (levels < 5 && nodes_at(q->nchunks, levels) > 1) levels++;
@@ -1471,6 +1472,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     if (!f->pa || !f->progs || !f->plists) FAIL("out of memory");
     if (src_read(f, f->pa_off, f->pa_len, f->pa)) FAIL("%s", cannot(f));
     if (!SUMS_OFF && crc_of(0, f->pa, f->pa_len) != v5f_r32(m + 12)) FAIL("program CRC mismatch");
+    if (!SUMS_OFF && f->ver > 5) { dig_data(f->pa, f->pa_len, h + 312, dg); if (memcmp(dg, h + VCOL_OFF_DATA_SHA, 32)) FAIL("data digest mismatch"); }
 
     /* the partitions of one column touch, do not overlap and cover its rows */
     uint32_t *next = f->plists;
@@ -2142,9 +2144,15 @@ int v5_integrity(const V5File *f, W5Integrity *out) {
     return 0;
 }
 
+/* the digest of a partition that is in memory. A chunk table that points outside has none */
+static int part_digest(const V5File *f, const v5f_Part *p, const uint8_t *b, uint8_t dg[32]) {
+    if (f->ver < 6) { v9_sha256(b, p->len, dg); return 0; }
+    const DigBlock t = {b, p->len, p->blobs, p->table, node_size(p), p->nchunks, p->ow, p->su, p->group};
+    return dig_part(&t, dg);
+}
 int v5_verify(V5File *f, char *err, size_t errlen) {
     uint8_t dg[32], *b = NULL;
-    if (!SUMS_OFF) {
+    if (!SUMS_OFF && f->ver < 6) {                               /* version 6: compared at open, from the digests below it */
         Sha ds; sha_init_big(&ds);
         uint64_t pos = f->dstart, end = f->len - FOOT;
         uint8_t buf[65536];
@@ -2161,8 +2169,7 @@ int v5_verify(V5File *f, char *err, size_t errlen) {
         v5f_Part *p = &f->parts[i];
         if (!(b = (uint8_t *)malloc(p->len))) FAIL("out of memory");
         if (src_read(f, p->off, p->len, b)) FAIL("cannot read the file");
-        v9_sha256(b, p->len, dg);
-        if (!SUMS_OFF && memcmp(dg, f->master + 32 + 80ull * i + 48, 32)) FAIL("partition digest mismatch");
+        if (!SUMS_OFF && (part_digest(f, p, b, dg) || memcmp(dg, f->master + 32 + 80ull * i + 48, 32))) FAIL("partition digest mismatch");
         if (load_tables(f, p, err, errlen)) goto bad;
         uint64_t full = p->nchunks / 256, rest = p->nchunks % 256, te = p->table + full * node_size(p) + (rest ? 8 + rest * (p->ow + (p->flags & 1u)) : 0), q = p->nchunks - 1;
         const uint8_t *nd = b + p->table + (q >> 8) * node_size(p); uint64_t end = p->blobs + r64(nd) + (rn(nd + 8 + (q & 255) * p->ow, p->ow) << p->su);

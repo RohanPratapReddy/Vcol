@@ -1,6 +1,6 @@
 /* write/write.c: one whole write, and putting the file together (SPEC 19.2). Part of vcol.c, which includes it. */
 
-/* A version 5 file from the parts and models an encoder made (SPEC.md 19.2):
+/* A version 6 file from the parts and models an encoder made (SPEC.md 19.2):
  *   header | metadata | partition blocks | models | program lists | master | footer
  * The file is written under another name first and renamed when it is complete and on the disk: a crash never leaves half a file.
  * The header and the master hold hashes of what comes after them, so they are written last, at the places kept for them. */
@@ -45,71 +45,77 @@ static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
     return 0;
 }
 
-/* the sum over the bodies of all partitions, by another thread while this one writes them */
-typedef struct { Sha *sum; const W5Part *parts; uint32_t n; } SumParts;
-static void sum_parts(void *ctx) { const SumParts *s = (const SumParts *)ctx; for (uint32_t i = 0; i < s->n; i++) sha_update(s->sum, s->parts[i].body.p, s->parts[i].body.n); }
-
 /* the program list of a partition as it lies in the file */
 static void prog_list(const W5Part *p, W5Buf *key) {
     for (uint32_t k = 0; k < p->nprogs; k++) num(key, p->proglen[k], 2);
     file_pad8(key);
     for (uint32_t k = 0; k < p->nprogs; k++) w5buf_put(key, p->progs[k], p->proglen[k]);
 }
-/* vcol.hashes (SPEC-SAFE.md 4.1) as part 6 of the metadata: SHA-256 of the program area, of what lies before the chunks of every partition, and of every 2^s chunks.
- * Nothing when it would be larger than 16 MiB */
+/* The leaves of all partitions (SPEC.md 19.2.1), each byte once and by all threads, and over them the digest of every partition. A leaf is about 256 KiB of chunks.
+ * With `out` also vcol.hashes (SPEC-SAFE.md 4.1) as part 6 of the metadata, which is the list of the leaves: then of so few chunks each as fit into 16 MiB.
+ * Nothing in out when it would be larger */
 #define HSH_MOST (16ull << 20)
-typedef struct { const uint8_t *p; uint64_t n; uint8_t *out; } HshJob;
-static void hsh_job(uint64_t k, void *ctx) { HshJob *j = (HshJob *)ctx + k; v9_sha256(j->p, j->n, j->out); }
-static uint64_t hsh_groups(uint64_t chunks, int s) { return (chunks + (1ull << s) - 1) >> s; }
-static uint64_t hsh_chunk_at(const W5Part *p, uint64_t q) {             /* where chunk q starts in the block */
-    const uint8_t *nd = p->body.p + p->table + (q >> 8) * (8 + 256ull * p->ow);
-    uint64_t base, v = 0;
-    memcpy(&base, nd, 8);
-    if (q & 255) memcpy(&v, nd + 8 + ((q & 255) - 1) * (uint64_t)p->ow, (size_t)p->ow);
-    return p->blobs + base + v;
+#define LEAF_BYTES (256ull << 10)
+typedef struct { DigBlock *t; uint64_t *first; uint32_t n; uint8_t *out; _Atomic int bad; } Leaves;
+static void leaf_job(uint64_t k, void *ctx) {
+    Leaves *j = (Leaves *)ctx;
+    uint32_t a = 0, z = j->n;
+    while (z - a > 1) { uint32_t m = a + (z - a) / 2; if (j->first[m] <= k) a = m; else z = m; }
+    if (dig_leaf(&j->t[a], k - j->first[a], j->out + 32 * k)) j->bad = 1;
 }
-static void hsh_build(const W5Enc *e, W5Buf *out) {
-    W5Buf area = {0}, *keys = (W5Buf *)w5_zalloc((e->nparts + 1ull) * sizeof *keys);
-    for (uint32_t i = 0; i < e->nparts; i++) {
-        prog_list(&e->parts[i], &keys[i]);
-        int seen = 0;
-        for (uint32_t j = 0; j < i && !seen; j++) seen = keys[j].n == keys[i].n && !memcmp(keys[j].p, keys[i].p, keys[i].n);
-        if (!seen) w5buf_put(&area, keys[i].p, keys[i].n);
-    }
-    int s = 0;
-    uint64_t len = 0, count = 0;
-    for (; s <= 16; s++) {
-        count = 0;
-        for (uint32_t i = 0; i < e->nparts; i++) count += 1 + hsh_groups(e->parts[i].n, s);
-        len = 48 + 16ull * e->nparts + 32 * count;
-        if (len <= HSH_MOST) break;
-    }
-    if (s <= 16) {
-        uint8_t *r = (uint8_t *)w5_zalloc(len), *h = r + 48 + 16ull * e->nparts;
-        HshJob *jobs = (HshJob *)w5_alloc((count + 1) * sizeof *jobs);
-        uint64_t k = 0;
-        memcpy(r, "HSH5\1\1", 6); memcpy(r + 8, &e->nparts, 4);
-        for (uint32_t i = 0; i < e->nparts; i++) {
-            const W5Part *p = &e->parts[i];
-            uint64_t groups = hsh_groups(p->n, s), at = p->blobs;
-            uint32_t n = (uint32_t)(1 + groups);
-            memcpy(r + 48 + 16ull * i, &k, 8); memcpy(r + 48 + 16ull * i + 8, &n, 4); r[48 + 16ull * i + 12] = (uint8_t)s;
-            jobs[k] = (HshJob){p->body.p, p->blobs, h + 32 * k}; k++;
-            for (uint64_t g = 0; g < groups; g++, k++) {
-                uint64_t to = g + 1 == groups ? p->body.n : hsh_chunk_at(p, (g + 1) << s);
-                jobs[k] = (HshJob){p->body.p + at, to - at, h + 32 * k};
-                at = to;
-            }
+static unsigned leaf_shift(uint64_t chunks, unsigned most) {            /* no more than one group needs */
+    unsigned s = 0;
+    while (s < most && dig_groups(chunks, s) > 1) s++;
+    return s;
+}
+static int hash_parts(const W5Enc *e, W5Buf *out) {
+    const uint32_t np = e->nparts;
+    Leaves j = {(DigBlock *)w5_zalloc((np + 1ull) * sizeof(DigBlock)), (uint64_t *)w5_zalloc((np + 1ull) * 8), np, NULL, 0};
+    uint64_t count = 0, len = 0, inside = 0;
+    int s = 17;
+    if (out)
+        for (s = 0; s <= 16; s++) {
+            len = 48 + 48ull * np;
+            for (uint32_t i = 0; i < np; i++) len += 32 * dig_groups(e->parts[i].n, (unsigned)s);
+            if (len <= HSH_MOST) break;
         }
-        jobs[k] = (HshJob){area.p, area.n, r + 16};
-        w5_map(e->opt.threads, count + 1, hsh_job, jobs);
-        free(jobs);
+    for (uint32_t i = 0; i < np; i++) {
+        W5Part *p = &e->parts[i];
+        const uint64_t data = p->body.n - p->blobs, want = data > LEAF_BYTES ? (data + LEAF_BYTES - 1) / LEAF_BYTES : 1;
+        if (s <= 16) p->group = (int)leaf_shift(p->n, (unsigned)s);
+        else for (p->group = 0; p->group < 31 && dig_groups(p->n, (unsigned)p->group) > want;) p->group++;
+        j.t[i] = (DigBlock){p->body.p, p->body.n, p->blobs, p->table, 8 + 256ull * (uint64_t)(p->ow + (p->flags & 1)), p->n, (unsigned)p->ow, (unsigned)p->su, (unsigned)p->group};
+        j.first[i] = count;
+        count += 1 + dig_groups(p->n, (unsigned)p->group);
+        inside += p->body.n;
+    }
+    j.out = (uint8_t *)w5_alloc(32 * count + 1);
+    w5_map(inside >= 1u << 19 ? e->opt.threads : 1, count, leaf_job, &j);
+    for (uint32_t i = 0; i < np; i++) sha_tag(SHA_PART, j.out + 32 * j.first[i], 32 * ((i + 1 < np ? j.first[i + 1] : count) - j.first[i]), e->parts[i].hash);
+    if (s <= 16) {
+        W5Buf area = {0}, *keys = (W5Buf *)w5_zalloc((np + 1ull) * sizeof *keys);
+        for (uint32_t i = 0; i < np; i++) {
+            prog_list(&e->parts[i], &keys[i]);
+            int seen = 0;
+            for (uint32_t k = 0; k < i && !seen; k++) seen = keys[k].n == keys[i].n && !memcmp(keys[k].p, keys[i].p, keys[i].n);
+            if (!seen) w5buf_put(&area, keys[i].p, keys[i].n);
+        }
+        uint8_t *r = (uint8_t *)w5_zalloc(len);
+        memcpy(r, "HSH5\2\1", 6); memcpy(r + 8, &np, 4);
+        sha_tag(SHA_LEAF, area.p, area.n, r + 16);
+        for (uint32_t i = 0; i < np; i++) {
+            const uint32_t n = (uint32_t)((i + 1 < np ? j.first[i + 1] : count) - j.first[i]);
+            memcpy(r + 48 + 16ull * i, &j.first[i], 8); memcpy(r + 48 + 16ull * i + 8, &n, 4); r[48 + 16ull * i + 12] = (uint8_t)e->parts[i].group;
+        }
+        memcpy(r + 48 + 16ull * np, j.out, 32 * count);
         uint32_t x[9] = {1, 11 + (uint32_t)len, 0, W5_NONE, 2, 0, 11, 11, (uint32_t)len};
         w5buf_put(out, "XTN5", 4); w5buf_put(out, x, sizeof x); w5buf_put(out, "vcol.hashes", 11); w5buf_put(out, r, len);
         free(r);
+        for (uint32_t i = 0; i < np; i++) w5buf_free(&keys[i]);
+        free(keys); w5buf_free(&area);
     }
-    for (uint32_t i = 0; i < e->nparts; i++) w5buf_free(&keys[i]);
-    free(keys); w5buf_free(&area);
+    free(j.t); free(j.first); free(j.out);
+    return j.bad ? -1 : 0;
 }
 
 int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, const uint32_t *more_kind, const uint8_t *const *more, const uint64_t *more_len, uint32_t nmore,
@@ -170,7 +176,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     w5buf_put(&rowsof, extra.p, extra.n);
     for (uint32_t i = 0; i < e->nspaces; i++) { num(&sp, i, 4); num(&sp, e->spaces[i].parent, 4); num(&sp, e->spaces[i].rows, 8); num(&sp, e->spaces[i].ends, 4); num(&sp, 0, 4); }
     W5Buf hashes = {0};
-    if (e->opt.safe && e->opt.hashes) hsh_build(e, &hashes);
+    if (hash_parts(e, e->opt.safe && e->opt.hashes ? &hashes : NULL)) { snprintf(err, errlen, "a block whose chunks do not follow each other"); goto none; }
     uint32_t nmeta = 3 + (cluster ? 1 : 0) + nmore + (hashes.n ? 1 : 0);
     const uint8_t **mp = (const uint8_t **)w5_alloc(nmeta * sizeof *mp);
     uint64_t *ml = (uint64_t *)w5_alloc(nmeta * 8);
@@ -209,12 +215,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     int bad = 0;
     uint64_t start = hlen + FOOT + meta.n, at = start;
     bad |= put_all(fd, hlen + FOOT, meta.p, meta.n);
-    Sha data_sha; sha_init_big(&data_sha);
     W5Buf recs = {0}, area = {0};
-    uint64_t inside = 0;
-    for (uint32_t i = 0; i < np; i++) inside += e->parts[i].body.n;
-    SumParts summed = {&data_sha, e->parts, np};
-    Later *sum = inside >= 1u << 20 && e->opt.threads > 1 ? later_begin(1, sum_parts, &summed) : NULL;
     uint64_t *listat = (uint64_t *)w5_alloc((np + 1) * 8);
     W5Buf *keys = (W5Buf *)w5_zalloc((np + 1) * sizeof *keys);
     for (uint32_t i = 0; i < np && !bad; i++) {
@@ -226,7 +227,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         if (same >= 0) listat[i] = listat[same];
         else { listat[i] = area.n; w5buf_put(&area, key->p, key->n); }
         num(&recs, at, 8); num(&recs, p->body.n, 8); num(&recs, p->n, 4);
-        uint8_t b2[2] = {(uint8_t)(p->ow | p->su << 4), (uint8_t)p->flags};
+        uint8_t b2[2] = {(uint8_t)(p->ow | p->su << 4), (uint8_t)(p->flags | p->group << 3)};
         w5buf_put(&recs, b2, 2);
         num(&recs, p->nprogs, 2); num(&recs, listat[i], 4); num(&recs, 0, 4); num(&recs, p->rowmap, 4); num(&recs, p->table, 4); num(&recs, p->blobs, 8);
         w5buf_put(&recs, p->hash, 32);
@@ -235,8 +236,6 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     }
     for (uint32_t i = 0; i < np; i++) w5buf_free(&keys[i]);
     free(keys); free(listat);
-    if (!sum) sum_parts(&summed);
-    else if (!later_end(sum)) bad = 1;
 
     int real = e->opt.level >= 0;
     if (real) w5_map(e->opt.threads, nm, whole_job, e);
@@ -284,21 +283,19 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         if (!packing) { if (before) free((void *)z); z = mo->raw; zn = mo->len; before = 0; }
         depth[m] = before ? depth[before - 1] + 1 : 0;
         uint8_t h[32];
-        v9_sha256(z, zn, h);
+        sha_tag(SHA_LEAF, z, zn, h);
         num(&recs, at, 8); num(&recs, zn, 8); num(&recs, mo->len, 8);
         uint8_t b2[2] = {(uint8_t)mo->kind, (uint8_t)packing};
         w5buf_put(&recs, b2, 2);
         num(&recs, 0, 2); num(&recs, before, 4);
         w5buf_put(&recs, h, 32);
-        sha_update(&data_sha, z, zn);
         bad |= put_all(fd, at, z, zn);
-        if (zn % 8) { static const uint8_t zz[8]; sha_update(&data_sha, zz, 8 - zn % 8); bad |= put_all(fd, at + zn, zz, 8 - zn % 8); }
+        if (zn % 8) { static const uint8_t zz[8]; bad |= put_all(fd, at + zn, zz, 8 - zn % 8); }
         at += up8(zn);
         if (before) free((void *)z);
     }
     for (uint64_t k = 0; k < npair; k++) free(pr.z[k]);
     free(pr.m); free(pr.b); free(pr.z); free(pr.n); free(depth);
-    sha_update(&data_sha, area.p, area.n);
     bad |= put_all(fd, at, area.p, area.n);
     uint64_t mo_at = at + area.n, mlen = up8(36 + 80ull * np + 64ull * nm), total = mo_at + mlen + 72;
 
@@ -308,14 +305,14 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     w5buf_put(&master, recs.p, recs.n);
     w5buf_put(&master, "mst5", 4);
     file_pad8(&master);
-    sha_update(&data_sha, master.p, master.n);
     bad |= put_all(fd, mo_at, master.p, master.n);
-    uint8_t data_dg[32];
-    sha_final(&data_sha, data_dg);
+    uint8_t data_dg[32], mst_dg[32];
+    v9_sha256(master.p, master.n, mst_dg);
+    dig_data(area.p, area.n, mst_dg, data_dg);
 
     W5Buf foot = {0};
     w5buf_put(&foot, "VCLF", 4);
-    num(&foot, 5, 2); num(&foot, 0, 2);
+    num(&foot, 6, 2); num(&foot, 0, 2);
     num(&foot, total, 8); num(&foot, hlen, 8); num(&foot, start, 8); num(&foot, mo_at, 8); num(&foot, mo_at, 8); num(&foot, mlen, 8);
     num(&foot, crc(master.p, master.n), 4);
     num(&foot, crc(foot.p, foot.n), 4);
@@ -337,9 +334,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     uint8_t u4[4] = {used, 0, 0, 0};
     w5buf_put(&body, u4, 4);
     num(&body, hlen, 8); num(&body, meta.n, 8);
-    uint8_t hdr_dg[32], meta_dg[32], mst_dg[32];
+    uint8_t hdr_dg[32], meta_dg[32];
     v9_sha256(meta.p, meta.n, meta_dg); w5buf_put(&body, meta_dg, 32);
-    v9_sha256(master.p, master.n, mst_dg); w5buf_put(&body, mst_dg, 32);
+    w5buf_put(&body, mst_dg, 32);
     w5buf_put(&body, ctab.p, ctab.n);
     w5buf_put(&body, stages.p, stages.n);
     w5buf_put(&body, ptab.p, ptab.n);
@@ -351,7 +348,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     { static const uint8_t zp[VCOL_HDR_PAD_LEN] = {0}; w5buf_put(&hd, zp, VCOL_HDR_PAD_LEN); }
     w5buf_put(&hd, hdr_dg, 32);  num(&hd, 0, 8);  /* header SHA-256 + ECC bit offset from EOF */
     w5buf_put(&hd, meta_dg, 32); num(&hd, 0, 8);  /* metadata SHA-256 + ECC bit offset from EOF */
-    w5buf_put(&hd, data_dg, 32); num(&hd, 0, 8);  /* data/blobs/master SHA-256 + ECC bit offset from EOF */
+    w5buf_put(&hd, data_dg, 32); num(&hd, 0, 8);  /* digest of all data + ECC bit offset from EOF */
     num(&hd, total, 8); num(&hd, hlen, 8);
     w5buf_put(&hd, body.p, body.n);
     bad |= put_all(fd, 0, hd.p, hd.n);

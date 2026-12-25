@@ -1,4 +1,4 @@
-/* vcol_check: an independent checking reader of version 5 files. */
+/* vcol_check: an independent checking reader of files of version 5 and 6. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -128,6 +128,7 @@ int v5c_zero(const uint8_t *p, uint64_t n);
 uint32_t v5c_crc32(uint32_t crc, const uint8_t *p, uint64_t n);       /* as zlib.crc32(p, crc) */
 uint32_t v5c_crc32c(const uint8_t *p, uint64_t n);
 void v5c_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]);
+static void sha_after(uint8_t kind, const uint8_t *p, uint64_t n, uint8_t out[32]);
 
 /* zstd, as the Python reader calls the zstandard module. dict_type 0: none, 1: auto (a trained dictionary or raw bytes), 2: raw bytes.
  * size -1: the frame must say its size. Gives the bytes in the call's arena. */
@@ -449,7 +450,7 @@ typedef struct {
 typedef struct {
     uint32_t *cols, ncols;
     uint64_t first, rows, off, len, blobs, table_end;
-    uint32_t chunk, grain, levels, chunks, ow, su, flags, nprog, plist, rowmap, table, entry;
+    uint32_t chunk, grain, levels, chunks, ow, su, flags, group, nprog, plist, rowmap, table, entry;
     const uint8_t *sha; Prog *progs;
     int loaded; const uint8_t *t; uint64_t *firsts, *start; uint8_t *prog;
 } Part;
@@ -466,7 +467,7 @@ struct V5cFile {
     V5cArena keep, tmp;
     int profile, knows;
     uint64_t rows, dstart; uint32_t content, nc, ns, np, nm, cluster, order;
-    uint8_t data_sha[32];
+    uint8_t data_sha[32]; int ver; uint64_t area[2];      /* version of the footer; where the programs lie, and their length */
     Col *cols; uint64_t (*spaces)[3];
     V5cBuf part[7]; int have[7];
     Part *parts; Model *models;
@@ -647,7 +648,8 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     NEED(c, !memcmp(ft.p + 64, "FLCVFCLV", 8) && !memcmp(ft.p, "VCLF", 4) && (V5C_NOSUMS || v5c_crc32(0, ft.p, 60) == v5c_le(ft.p + 60, 4)), "bad footer");
     uint64_t ver = v5c_le(ft.p + 4, 2), z = v5c_le(ft.p + 6, 2), total = v5c_le(ft.p + 8, 8), hlen = v5c_le(ft.p + 16, 8), dstart = v5c_le(ft.p + 24, 8), dend = v5c_le(ft.p + 32, 8);
     uint64_t moff = v5c_le(ft.p + 40, 8), mlen = v5c_le(ft.p + 48, 8), mcrc = v5c_le(ft.p + 56, 4);
-    NEED(c, ver == 5 && !z, "not a version 5 file");
+    NEED(c, (ver == 5 || ver == 6) && !z, "not a version 5 or 6 file");
+    f->ver = (int)ver;
     NEED(c, total == size && !(hlen % 8) && hlen >= 368 && hlen <= 64 * MB && hlen + 72 <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
          mlen == size - 72 - moff && mlen >= 40 && !(mlen % 8), "bad extents");
     V5cBuf h = at(c, f, 0, hlen), lft = at(c, f, hlen, 72), m = at(c, f, moff, mlen);
@@ -736,6 +738,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     int ok = !memcmp(m.p, "MST5", 4) && mp == np_ && mlen == v5c_up(36 + 80 * np_ + 64 * nm, 8);
     ok = ok && !memcmp(m.p + tail, "mst5", 4) && v5c_zero(m.p + tail + 4, mlen - tail - 4);
     NEED(c, ok, "bad master table");
+    f->area[0] = pa; f->area[1] = pl;
     f->np = (uint32_t)np_; f->nm = (uint32_t)nm;
     f->parts = (Part *)v5c_zalloc(c, sizeof *f->parts * (np_ ? np_ : 1));
     f->models = (Model *)v5c_zalloc(c, sizeof *f->models * (nm ? nm : 1));
@@ -769,6 +772,10 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         }
         const uint8_t *r = m.p + 32 + 80 * i;
         p->off = v5c_le(r, 8); p->len = v5c_le(r + 8, 8); p->chunks = (uint32_t)v5c_le(r + 16, 4); p->ow = r[20] & 15; p->su = r[20] >> 4; p->flags = r[21];
+        if (f->ver == 6) {                                              /* the upper bits: chunks in a leaf, no more than hold them all */
+            p->group = p->flags >> 3; p->flags &= 7;
+            NEED(c, !p->group || p->chunks > 1ull << (p->group - 1), "bad partition record");
+        }
         p->nprog = (uint32_t)v5c_le(r + 22, 2); p->plist = (uint32_t)v5c_le(r + 24, 4); p->rowmap = (uint32_t)v5c_le(r + 32, 4); p->table = (uint32_t)v5c_le(r + 36, 4);
         p->blobs = v5c_le(r + 40, 8); p->sha = r + 48;
         uint64_t lv = v5c_le(r + 28, 4);
@@ -936,7 +943,8 @@ static Model *model(V5cCtx *c, V5cFile *f, uint32_t i) {
     if (m->loaded) return m;
     size_t mark = v5c_mark(c);
     V5cBuf b = at(c, f, m->off, m->stored);
-    NEED(c, digest_is(b.p, b.n, m->sha), "model digest mismatch");
+    if (f->ver == 6) { uint8_t d[32]; sha_after(0, b.p, b.n, d); NEED(c, V5C_NOSUMS || !memcmp(d, m->sha, 32), "model digest mismatch"); }
+    else NEED(c, digest_is(b.p, b.n, m->sha), "model digest mismatch");
     if (m->packing) {
         V5cBuf old = {NULL, 0};
         if (m->earlier) old = model(c, f, m->earlier - 1)->bytes;
@@ -1532,13 +1540,29 @@ static double half_value(uint32_t h) {
     return s * ldexp((double)(m | 1024), (int)e - 25);
 }
 
+/* leaves of a partition: its tables, then 2^group chunks each */
+static uint64_t leaves(const Part *p) { return 1 + v5c_up(p->chunks, 1ull << p->group) / (1ull << p->group); }
+static void leaf(const Part *p, uint64_t j, uint64_t *from, uint64_t *to) {
+    const uint64_t size = 1ull << p->group;
+    *from = j ? p->blobs + p->start[(j - 1) * size] : 0;
+    *to = !j ? p->blobs : j * size < p->chunks ? p->blobs + p->start[j * size] : p->len;
+}
+
 static void verify(V5cCtx *c, V5cFile *f) {
     for (uint32_t k = 0; k < f->np; k++) {
         Part *p = &f->parts[k];
         size_t mark = v5c_mark(c);
         V5cBuf b = at(c, f, p->off, p->len);
-        NEED(c, digest_is(b.p, b.n, p->sha), "partition digest mismatch");
+        if (f->ver == 5) NEED(c, digest_is(b.p, b.n, p->sha), "partition digest mismatch");
         tables(c, f, k);
+        if (f->ver == 6 && !V5C_NOSUMS) {
+            uint8_t d[32];
+            uint64_t n = leaves(p);
+            uint8_t *all = (uint8_t *)v5c_alloc(c, 32 * n);
+            for (uint64_t j = 0; j < n; j++) { uint64_t from, to; leaf(p, j, &from, &to); sha_after(0, b.p + from, to - from, all + 32 * j); }
+            sha_after(1, all, 32 * n, d);
+            NEED(c, !memcmp(d, p->sha, 32), "partition digest mismatch");
+        }
         const uint8_t *t = p->t;
         NEED(c, v5c_zero(t + p->table_end, p->blobs - p->table_end) && v5c_zero(b.p + p->blobs + p->start[p->chunks], p->len - p->blobs - p->start[p->chunks]), "non-zero padding");
         if (p->flags & 2) {
@@ -1602,7 +1626,13 @@ static void verify(V5cCtx *c, V5cFile *f) {
 
 int v5c_verify(V5cFile *f, char *err, size_t errlen) {
     CALL(f, err, errlen);
-    if (!V5C_NOSUMS) {
+    if (!V5C_NOSUMS && f->ver == 6) {
+        uint8_t two[64], d[32];
+        V5cBuf h = at(&c, f, 312, 32), prog = at(&c, f, f->area[0], f->area[1]);
+        sha_after(0, prog.p, prog.n, two); memcpy(two + 32, h.p, 32);
+        sha_after(2, two, 64, d);
+        NEED(&c, !memcmp(d, f->data_sha, 32), "data digest mismatch");
+    } else if (!V5C_NOSUMS) {
         V5cBuf db = at(&c, f, f->dstart, f->size - 72 - f->dstart);
         NEED(&c, digest_is(db.p, db.n, f->data_sha), "data digest mismatch");
     }
@@ -1643,23 +1673,24 @@ static void safe_hashes(V5cCtx *c, V5cFile *f) {
     uint64_t have = v5c_le(x + 36, 4), at_hash = 48 + 16ull * f->np, used = 0;
     uint8_t d[32];
     x += 51;
-    NEED(c, have >= at_hash && !memcmp(x, "HSH5", 4) && x[4] == 1 && x[5] == 1 && v5c_zero(x + 6, 2) && v5c_le(x + 8, 4) == f->np && v5c_zero(x + 12, 4), "safe 4.1: head");
+    NEED(c, have >= at_hash && !memcmp(x, "HSH5", 4) && x[4] == f->ver - 4 && x[5] == 1 && v5c_zero(x + 6, 2) && v5c_le(x + 8, 4) == f->np && v5c_zero(x + 12, 4), "safe 4.1: head");
     uint64_t foot = v5c_le(at(c, f, 0, 344).p + 176, 8) - 72, master = v5c_le(at(c, f, foot, 72).p + 40, 8);
     V5cBuf m = at(c, f, master, 32);
     V5cBuf prog = at(c, f, v5c_le(m.p + 16, 8), v5c_le(m.p + 24, 8));
-    v5c_sha256(prog.p, prog.n, d);
+    if (f->ver == 6) sha_after(0, prog.p, prog.n, d); else v5c_sha256(prog.p, prog.n, d);
     NEED(c, V5C_NOSUMS || !memcmp(d, x + 16, 32), "safe 4.1: programs");
     for (uint32_t i = 0; i < f->np; i++) {
         const uint8_t *r = x + 48 + 16ull * i;
         NEED(c, r[12] <= 16 && v5c_zero(r + 13, 3), "safe 4.1: group size");
         const Part *p = tables(c, f, i);
+        NEED(c, f->ver == 5 || r[12] == p->group, "safe 4.1: group size");
         uint64_t size = 1ull << r[12], n = 1 + p->chunks / size + (p->chunks % size != 0);
         NEED(c, v5c_le(r, 8) == used && v5c_le(r + 8, 4) == n && have >= at_hash + 32 * (used + n), "safe 4.1: number of hashes");
         for (uint64_t k = 0; k < n; k++, used++) {                     /* 0: before the chunks */
             uint64_t from = k ? p->blobs + p->start[(k - 1) * size] : 0, to = !k ? p->blobs : k + 1 < n ? p->blobs + p->start[k * size] : p->len;
             size_t mark = v5c_mark(c);
             V5cBuf b = at(c, f, p->off + from, to - from);
-            v5c_sha256(b.p, b.n, d);
+            if (f->ver == 6) sha_after(0, b.p, b.n, d); else v5c_sha256(b.p, b.n, d);
             NEED(c, V5C_NOSUMS || !memcmp(d, x + at_hash + 32 * used, 32), "safe 4.1: a hash");
             v5c_release(c->tmp, mark);
         }
@@ -2804,12 +2835,25 @@ static void sha_block(uint32_t h[8], const uint8_t *p) {
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
 }
+static void sha_from(uint32_t h[8], uint64_t before, const uint8_t *p, uint64_t n, uint8_t out[32]);
 void v5c_sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    sha_from(h, 0, p, n, out);
+}
+/* of a byte and what follows it (SPEC 19.2.1): 0 before bytes of the file, 1 before the leaves of a partition, 2 before what all data is */
+static void sha_after(uint8_t kind, const uint8_t *p, uint64_t n, uint8_t out[32]) {
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    uint8_t first[64] = {kind};
+    if (n < 63) { if (n) memcpy(first + 1, p, n); sha_from(h, 0, first, n + 1, out); return; }
+    memcpy(first + 1, p, 63);
+    sha_block(h, first);
+    sha_from(h, 64, p + 63, n - 63, out);
+}
+static void sha_from(uint32_t h[8], uint64_t before, const uint8_t *p, uint64_t n, uint8_t out[32]) {
     uint64_t i = 0;
     for (; n - i >= 64; i += 64) sha_block(h, p + i);
     uint8_t last[128] = {0};
-    uint64_t r = n - i, bits = n * 8;
+    uint64_t r = n - i, bits = (before + n) * 8;
     if (r) memcpy(last, p + i, r);
     last[r] = 0x80;
     unsigned len = r < 56 ? 64 : 128;

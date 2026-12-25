@@ -2,7 +2,7 @@
 use crate::error::{need, unsupported, Result};
 use crate::format::*;
 use crate::header::levels_for;
-use crate::integrity::{crc32, pad8, sha256, Hashes};
+use crate::integrity::{crc32, data_digest, hash, leaves, pad8, partition_digest, sha256, Block};
 use crate::profile::Type;
 use crate::reader::{OpenOptions, SafeFile};
 
@@ -159,7 +159,7 @@ pub fn write(cols: &[NewColumn], rows: u64, hashes: bool) -> Result<Vec<u8>> {
             put64(&mut pt, &[first, n]);
             pt.extend([shift as u8, 0, levels]);
             put(&mut pt, &[1, i as u32]);
-            records.push((blocks.len() as u64, b.len() as u64, chunks as u32, ow as u8, list as u32, blobs, sha256(&b)));
+            records.push((blocks.len() as u64, b.len() as u64, chunks as u32, ow as u8, list as u32, blobs));
             shape.push((chunks, blobs, full));
             cuts.push(blocks.len()..blocks.len() + b.len());
             blocks.extend(b);
@@ -201,15 +201,14 @@ pub fn write(cols: &[NewColumn], rows: u64, hashes: bool) -> Result<Vec<u8>> {
     ct.extend(b"ctb5");
     cm.extend(extras);
     let mut parts = vec![(1u32, names), (2, cm), (3, spaces)];
-    if hashes {
-        let cut: Vec<&[u8]> = cuts.iter().map(|r| &blocks[r.clone()]).collect();
-        if let Some(rec) = Hashes::build(&shape, &area, &cut) {
-            let mut x = b"XTN5".to_vec();
-            put(&mut x, &[1, 11 + rec.len() as u32, 0, NONE, 2, 0, 11, 11, rec.len() as u32]);
-            x.extend(b"vcol.hashes");
-            x.extend(rec);
-            parts.push((6, x));
-        }
+    let list: Vec<Block> = shape.iter().zip(&cuts).map(|(&(chunks, blobs, chunk), r)| Block { chunks, blobs, chunk, bytes: &blocks[r.clone()] }).collect();
+    let (tree, record) = leaves(&list, &area, hashes);
+    if let Some(rec) = record {
+        let mut x = b"XTN5".to_vec();
+        put(&mut x, &[1, 11 + rec.len() as u32, 0, NONE, 2, 0, 11, 11, rec.len() as u32]);
+        x.extend(b"vcol.hashes");
+        x.extend(rec);
+        parts.push((6, x));
     }
     let mut md = Vec::new();
     let mut heap = Vec::new();
@@ -236,18 +235,18 @@ pub fn write(cols: &[NewColumn], rows: u64, hashes: bool) -> Result<Vec<u8>> {
     let mut m = b"MST5".to_vec();
     put(&mut m, &[np, 0, crc32(0, &area)]);
     put64(&mut m, &[area_at, area.len() as u64]);
-    for (off, len, chunks, ow, list, blobs, sha) in records {
+    for ((off, len, chunks, ow, list, blobs), (group, l)) in records.into_iter().zip(&tree) {
         put64(&mut m, &[dstart + off, len]);
         put(&mut m, &[chunks]);
-        m.extend([ow, 0, 1, 0]);
+        m.extend([ow, group << 3, 1, 0]);
         put(&mut m, &[list, 0, 0, 0]);
         put64(&mut m, &[blobs]);
-        m.extend(sha);
+        m.extend(partition_digest(l, hash));
     }
     m.extend(b"mst5");
     pad8(&mut m);
     let total = master_at + m.len() as u64 + FOOTER_LEN;
-    let mut f = b"VCLF\x05\0\0\0".to_vec();
+    let mut f = b"VCLF\x06\0\0\0".to_vec();
     put64(&mut f, &[total, hlen, dstart, master_at, master_at, m.len() as u64]);
     put(&mut f, &[crc32(0, &m)]);
     let sum = crc32(0, &f);
@@ -269,6 +268,7 @@ pub fn write(cols: &[NewColumn], rows: u64, hashes: bool) -> Result<Vec<u8>> {
     body.resize(body.len() + st.len(), 1);
     body.extend(pt);
     body.resize(hlen as usize - 192, 0);
+    let digest = data_digest(&area, &sha256(&m), hash);
     let mut data = blocks;
     data.extend(area);
     data.extend(m);
@@ -279,7 +279,7 @@ pub fn write(cols: &[NewColumn], rows: u64, hashes: bool) -> Result<Vec<u8>> {
     out.resize(96, 0);
     out.extend(sha256(&meta));
     out.resize(136, 0);
-    out.extend(sha256(&data));
+    out.extend(digest);
     out.resize(176, 0);
     put64(&mut out, &[total, hlen]);
     out.extend(body);

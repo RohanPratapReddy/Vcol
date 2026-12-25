@@ -542,13 +542,13 @@ static void sf_job(uint64_t k, void *ctx) {                             /* 0: th
     char e[256] = "";
     int rc = 0;
     uint8_t dg[32];
-    if (!k) {
-        if (!SUMS_OFF) { v9_sha256(f->mem + f->dstart, f->len - 72 - f->dstart, dg); if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) rc = sf_no(e, sizeof e, "data digest mismatch"); }
+    if (!k) {                                                             /* version 6: open_common compared it */
+        if (!SUMS_OFF && f->ver < 6) { v9_sha256(f->mem + f->dstart, f->len - 72 - f->dstart, dg); if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) rc = sf_no(e, sizeof e, "data digest mismatch"); }
     } else if (k <= f->np) {
         const v5f_Part *p = &f->parts[k - 1];
         const uint8_t *b = f->mem + p->off;
         uint64_t x = p->blobs, y = 0, te = p->table + (uint64_t)(p->nchunks / 256) * node_size(p) + (p->nchunks % 256 ? 8 + (uint64_t)(p->nchunks % 256) * p->ow : 0);
-        if (!SUMS_OFF) { v9_sha256(b, p->len, dg); if (memcmp(dg, f->master + 32 + 80 * (k - 1) + 48, 32)) rc = sf_no(e, sizeof e, "partition digest mismatch"); }
+        if (!SUMS_OFF) { if (part_digest(f, p, b, dg) || memcmp(dg, f->master + 32 + 80 * (k - 1) + 48, 32)) rc = sf_no(e, sizeof e, "partition digest mismatch"); }
         for (uint32_t q = 0; q < p->nchunks && !rc; q++) { sf_chunk(p, q, &x, &y); rc = sf_chunk_ok(f, p, q, b + x, y - x, e, sizeof e); }
         if (!rc && (!zero(b + te, p->blobs - te) || !zero(b + y, p->len - y))) rc = sf_no(e, sizeof e, "S16: padding that is not zero");
         if (!rc && p->flags & 4) rc = sf_levels(f, p, b, e, sizeof e);
@@ -561,28 +561,37 @@ static void sf_col_job(uint64_t k, void *ctx) {
     if (j->f->cols[k].c.role || !sf_values(j->f, (uint32_t)k, j->kids + 3 * k, j->no_nan, e, sizeof e)) return;
     VCOL_LOCK(&j->lock, "safe jobs"); if (!j->bad || k < j->first) { j->bad = 1; j->first = k; memcpy(j->err, e, sizeof e); } VCOL_UNLOCK(&j->lock);
 }
-/* vcol.hashes, when it is there: every hash is that of its bytes */
+/* vcol.hashes, when it is there: every hash is that of its bytes. In version 6 they are the leaves of the partitions, so those of a partition also give its digest */
 static int sf_hashes(V5File *f, char *err, size_t errlen) {
     const uint8_t *md = f->head + f->hlen + 72, *x = f->extra[1], *r = x + 51, *mt = f->master;
     if (v5f_r16(md + 6) != 4) return 0;
     uint64_t len = v5f_r32(x + 36), next = 0, start = 48 + 16ull * f->np;
     uint8_t dg[32];
-    if (len < start || memcmp(r, "HSH5\1\1\0", 8) || v5f_r32(r + 8) != f->np || v5f_r32(r + 12)) return sf_no(err, errlen, "vcol.hashes: bad head");
+    if (len < start || memcmp(r, f->ver > 5 ? "HSH5\2\1\0" : "HSH5\1\1\0", 8) || v5f_r32(r + 8) != f->np || v5f_r32(r + 12)) return sf_no(err, errlen, "vcol.hashes: bad head");
     for (uint32_t i = 0; i < f->np; i++) {
         const uint8_t *q = r + 48 + 16ull * i;
-        uint64_t n = 1 + (q[12] > 16 ? 0 : hsh_groups(f->parts[i].nchunks, q[12]));
-        if (q[12] > 16 || q[13] || q[14] || q[15] || r64(q) != next || v5f_r32(q + 8) != n) return sf_no(err, errlen, "vcol.hashes: bad number of hashes");
+        uint64_t n = 1 + (q[12] > 16 ? 0 : dig_groups(f->parts[i].nchunks, q[12]));
+        if (q[12] > 16 || (f->ver > 5 && q[12] != f->parts[i].group) || q[13] || q[14] || q[15] || r64(q) != next || v5f_r32(q + 8) != n) return sf_no(err, errlen, "vcol.hashes: bad number of hashes");
         next += n;
     }
     if (len != start + 32 * next) return sf_no(err, errlen, "vcol.hashes: bad length");
     if (SUMS_OFF) return 0;
+    if (f->ver > 5) {
+        sha_tag(SHA_LEAF, f->mem + r64(mt + 16), r64(mt + 24), dg);
+        if (memcmp(dg, r + 16, 32)) return sf_no(err, errlen, "vcol.hashes: the programs");
+        for (uint32_t i = 0; i < f->np; i++) {                              /* the leaves themselves are compared through the digest of the partition */
+            sha_tag(SHA_PART, r + start + 32 * r64(r + 48 + 16ull * i), 32 * (uint64_t)v5f_r32(r + 48 + 16ull * i + 8), dg);
+            if (memcmp(dg, mt + 32 + 80ull * i + 48, 32)) return sf_no(err, errlen, "vcol.hashes: a partition");
+        }
+        return 0;
+    }
     v9_sha256(f->mem + r64(mt + 16), r64(mt + 24), dg);
     if (memcmp(dg, r + 16, 32)) return sf_no(err, errlen, "vcol.hashes: the programs");
     for (uint32_t i = 0; i < f->np; i++) {
         const v5f_Part *p = &f->parts[i];
         const uint8_t *b = f->mem + p->off, *h = r + start + 32 * r64(r + 48 + 16ull * i);
         int s = r[48 + 16ull * i + 12];
-        uint64_t groups = hsh_groups(p->nchunks, s), at = p->blobs, x0, x1;
+        uint64_t groups = dig_groups(p->nchunks, (unsigned)s), at = p->blobs, x0, x1;
         v9_sha256(b, p->blobs, dg);
         if (memcmp(dg, h, 32)) return sf_no(err, errlen, "vcol.hashes: a partition");
         for (uint64_t g = 0; g < groups; g++) {
@@ -1026,7 +1035,7 @@ W5Many *w5set_open_sealed(const char *path, const uint8_t secret[32], int profil
 }
 
 /* ---- the reader in Rust sees the bytes before any code here does. Only SHA-256 and CRC-32 come from here, for their speed: they read the bytes as numbers and nothing else */
-static void sf_hash(const uint8_t *p, size_t n, uint8_t out[32]) { v9_sha256(p, n, out); }
+static void sf_hash(int tag, const uint8_t *p, size_t n, uint8_t out[32]) { if (tag < 0) v9_sha256(p, n, out); else sha_tag((uint8_t)tag, p, n, out); }
 static uint32_t sf_crc(uint32_t start, const uint8_t *p, size_t n) { return v5_crc(start, p, n); }
 #ifndef VCOL_SAFE_RUST
 static int sf_none(char *err, size_t errlen) { return box_fail(err, errlen, "this library was built without the safe reader in Rust, so it opens no files from others"); }

@@ -8,6 +8,8 @@ use crate::limits::Limits;
 /// Where the parts of an image lie, from its last 72 bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct Footer {
+    /// 5 or 6.
+    pub version: u8,
     pub hlen: u64,
     pub dstart: u64,
     pub master: u64,
@@ -20,8 +22,8 @@ impl Footer {
         need!(f.len() as u64 == FOOTER_LEN && size >= FOOTER_LEN, Error::Truncated { needed: FOOTER_LEN, available: size });
         need!(&f[64..] == FOOTER_TAIL && &f[..4] == b"VCLF", Error::BadMagic { expected: "a footer" });
         need!(crc32(0, &f[..60]) == u32_at(f, 60)?, Error::CrcMismatch { region: "footer" });
-        need!(f[4..8] == [5, 0, 0, 0], Error::BadVersion { found: format!("{}", u16_at(f, 4)?) });
-        let r = Footer { hlen: u64_at(f, 16)?, dstart: u64_at(f, 24)?, master: u64_at(f, 40)?, master_len: u64_at(f, 48)?, master_crc: u32_at(f, 56)? };
+        need!(matches!(f[4..8], [5 | 6, 0, 0, 0]), Error::BadVersion { found: format!("{}", u16_at(f, 4)?) });
+        let r = Footer { version: f[4], hlen: u64_at(f, 16)?, dstart: u64_at(f, 24)?, master: u64_at(f, 40)?, master_len: u64_at(f, 48)?, master_crc: u32_at(f, 56)? };
         let end = size - FOOTER_LEN;
         need!(u64_at(f, 8)? == size && u64_at(f, 32)? == r.master, Error::FooterMismatch);
         need!(r.hlen >= MIN_HLEN && r.hlen % 8 == 0 && r.dstart % 64 == 0 && r.master % 8 == 0 && r.master_len >= 40 && r.master_len % 8 == 0, Error::FooterMismatch);
@@ -80,6 +82,8 @@ pub struct Part {
     pub table_end: u64,
     pub blobs: u64,
     pub sha: [u8; 32],
+    /// Version 6: a leaf of the digest is `2^group` chunks.
+    pub group: u8,
     /// From the program: bytes of a stream length.
     pub lw: u64,
     /// Bytes of a row before each column, and of all at the end.
@@ -103,6 +107,13 @@ impl Part {
     pub fn chunk_at(&self, q: u64) -> u64 {
         self.blobs + q * self.chunk_head() + (q << self.shift).min(self.rows) * self.row_bytes()
     }
+    pub fn leaves(&self, s: u8) -> u64 {
+        1 + self.chunks.div_ceil(1 << s)
+    }
+    /// The bytes of a leaf in the block: 0 is what lies before the chunks, `1 + g` group `g`.
+    pub fn leaf(&self, k: u64, s: u8) -> (u64, u64) {
+        if k == 0 { (0, self.blobs) } else { self.group(k - 1, s) }
+    }
     /// The bytes of group `g` of `2^s` chunks in the block; the last one goes on to its end.
     pub fn group(&self, g: u64, s: u8) -> (u64, u64) {
         let next = (g + 1) << s;
@@ -113,6 +124,8 @@ impl Part {
 /// Everything that is known about a file before its values.
 #[derive(Debug, Clone)]
 pub struct Layout {
+    /// That of the footer: 5 or 6.
+    pub version: u8,
     pub rows: u64,
     pub content: u8,
     pub cols: Vec<Column>,
@@ -124,10 +137,18 @@ pub struct Layout {
     pub odd_parts: bool,
     pub extensions: Option<Vec<u8>>,
     pub data_sha: [u8; 32],
+    pub master_sha: [u8; 32],
     pub dstart: u64,
     pub area: u64,
     pub area_len: u64,
     pub area_crc: u32,
+}
+
+impl Layout {
+    /// The digests are a tree (SPEC 19.2.1).
+    pub fn tree(&self) -> bool {
+        self.version > 5
+    }
 }
 
 /// The number of level tables that `chunks` need.
@@ -152,11 +173,11 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     need!(&h[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&h[34..50])) });
     zero(&h[50..56], "S16: header")?;
     need!(u64_at(h, 176)? == size && u64_at(h, 184)? == hlen, extent("the header has another length"));
-    need!(sha(&h[192..])[..] == h[56..88], Error::DigestMismatch { region: "S5: header" });
+    need!(sha(None, &h[192..])[..] == h[56..88], Error::DigestMismatch { region: "S5: header" });
     for at in [88, 128, 168] {
         zero(slice(h, at, 8)?, "S3: pointers to error correction")?;
     }
-    need!(sha(master)[..] == h[312..344], Error::DigestMismatch { region: "S5: master table" });
+    need!(sha(None, master)[..] == h[312..344], Error::DigestMismatch { region: "S5: master table" });
     need!(crc32(0, master) == ft.master_crc, Error::CrcMismatch { region: "S5: master table" });
 
     // ---- the fixed part of the header
@@ -183,7 +204,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
 
     // ---- metadata
     let md = slice(head, hlen + FOOTER_LEN, ft.dstart - hlen - FOOTER_LEN)?;
-    need!(sha(md)[..] == h[280..312], Error::DigestMismatch { region: "S5: metadata" });
+    need!(sha(None, md)[..] == h[280..312], Error::DigestMismatch { region: "S5: metadata" });
     need!(h[96..128] == h[280..312], Error::DigestMismatch { region: "S6: metadata" });
     let odd = |d: &str| bad("metadata", d);
     need!(slice(md, 0, 4)? == b"META" && u16_at(md, 4)? == 2 && u32_at(md, 12)? == 0, odd("bad head"));
@@ -299,6 +320,8 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
         let r = slice(master, 32 + 80 * i, 80)?;
         let (off, len, chunks) = (u64_at(r, 0)?, u64_at(r, 8)?, u64::from(u32_at(r, 16)?));
         let (ow, su, flags, nprog) = (u64::from(r[20] & 15), r[20] >> 4, r[21], u16_at(r, 22)?);
+        let (group, flags) = if ft.version > 5 { (flags >> 3, flags & 7) } else { (0, flags) };
+        need!(group == 0 || chunks > 1 << (group - 1), odd("leaves of more chunks than there are"));
         need!(prows > 0 && prows < 1 << 32 && shift < 32 && (1..=4).contains(&ow), odd("a field out of range"));
         need!(grain == 0 && flags & !4 == 0 && nprog == 1 && su == 0, unsupported(format!("S13: partition {i} is not plain")));
         need!(off == pos && len % 64 == 0 && len <= ft.master.saturating_sub(pos), extent(format!("partition {i}")));
@@ -327,7 +350,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
         }
         parts.push(Part {
             first, rows: prows, shift, levels, cols: list, off, len, chunks, ow, level_table: flags & 4 != 0, list: u32_at(r, 24)?.into(),
-            table, table_end, blobs, sha: hash_at(r, 48)?, lw: 0, before,
+            table, table_end, blobs, sha: hash_at(r, 48)?, group, lw: 0, before,
         });
     }
     need!(o == pt.len() as u64 - 4 && deepest == h[211], bad("partitions", "bad table"));
@@ -337,7 +360,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     let mut special = [0; 36];
     special.copy_from_slice(&h[224..260]);
     Ok(Layout {
-        rows, content: h[210], cols, spaces, parts, special, odd_parts: part[4].is_some() || part[5].is_some(), extensions: part[6].map(<[u8]>::to_vec),
-        data_sha: hash_at(h, 136)?, dstart: ft.dstart, area, area_len, area_crc: u32_at(master, 12)?,
+        version: ft.version, rows, content: h[210], cols, spaces, parts, special, odd_parts: part[4].is_some() || part[5].is_some(), extensions: part[6].map(<[u8]>::to_vec),
+        data_sha: hash_at(h, 136)?, master_sha: hash_at(h, 312)?, dstart: ft.dstart, area, area_len, area_crc: u32_at(master, 12)?,
     })
 }

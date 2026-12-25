@@ -1,4 +1,4 @@
-/* check.h: the independent checking reader of version 5 files; the code is check.c. It is not part of the library: compile check.c beside it (make -f vcol/Makefile check). */
+/* check.h: the independent checking reader of files of version 5 and 6; the code is check.c. It is not part of the library: compile check.c beside it (make -f vcol/Makefile check). */
 #ifndef VCOL_CHECK_H
 #define VCOL_CHECK_H
 #include <stddef.h>
@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* A second, independent reader of version 5 files (SPEC.md section 19), ported from the Python reader vcol/v5py.py and vcol/gsrvqpy.py.
+/* A second, independent reader of files of version 5 and 6 (SPEC.md section 19), ported from the Python reader vcol/v5py.py and vcol/gsrvqpy.py.
  * It shares no code with the main reader (src/vcol/vcol.c). Its purpose is checking: src/tests/cross.c
  * reads every file with both and requires the same verdict and the same bytes. It is slow and keeps little in memory.
  * The interface mirrors src/vcol/vcol.h (v5_open .. v5_verify). A V5cFile is not safe for use by two threads at once. */
