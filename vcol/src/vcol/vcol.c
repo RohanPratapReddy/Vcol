@@ -46,6 +46,8 @@
 #include "logging/hooks.h"                       /* how the modules below use it */
 #include "logging/checks.h"                      /* test builds: locks, leaks and owners of the modules below are watched */
 #include "core/model.c"
+/* ---- the busiest loops, for each kind of processor */
+#include "kernels/kernel.c"
 /* ---- codecs: how values are stored */
 #include "codec/tensor.c"
 #include "codec/patch.c"

@@ -57,7 +57,7 @@ all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core codec parse write read table safe utils utils/sys utils/os utils/replication utils/graphs utils/statemachine logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/graphs utils/statemachine logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
@@ -120,6 +120,11 @@ rust-check: $(B)/safe $(B)/safe_rust
 	cd $(REPO) && $(B)/safe $(B)/safe_files && $(B)/safe_rust $(B)/safe_files_rust
 	VCOL_SAFE_FILES=$(B)/safe_files cargo test --release --locked --all-features --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
+# every version of the busiest loops against plain C; the test includes them itself
+$(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
+
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
 $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
@@ -128,9 +133,10 @@ vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/kernels $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
+	$(B)/kernels
 	cd $(B) && TMPDIR=$(B) $(B)/trees
 	cd $(B) && TMPDIR=$(B) $(B)/graphs
 	cd $(B) && TMPDIR=$(B) $(B)/machines

@@ -1,0 +1,36 @@
+/* kernels/kernel.h: the loops that Vcol spends its time in, once in plain C and again for processors that can do many values at a time. Part of vcol.c.
+ *
+ * Every version gives the same bytes; plain C is the judge (tests/kernels.c). The rules:
+ * - the caller has checked everything. Files from strangers reach these functions, so each comment says how far it reads and writes, and no version goes further
+ * - no memory is taken, nothing is locked, no error comes back
+ * - data may lie at any address */
+#ifndef VCOL_KERNELS_KERNEL_H
+#define VCOL_KERNELS_KERNEL_H
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    const char *name;
+    /* the rows first + i with lo <= x[i] <= lo + span, rising -> how many. Signed and unsigned are the same here: the difference to lo wraps around. x: n numbers. out: room for n + 8 */
+    uint64_t (*range8)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, uint8_t lo, uint8_t span);
+    uint64_t (*range16)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, uint16_t lo, uint16_t span);
+    uint64_t (*range32)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, uint32_t lo, uint32_t span);
+    uint64_t (*range64)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, uint64_t lo, uint64_t span);
+    /* the same with lo <= x[i] <= hi; NaN is never inside */
+    uint64_t (*rangef4)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, float lo, float hi);
+    uint64_t (*rangef8)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, double lo, double hi);
+    /* the rows whose number of w bytes (1, 2, 4) is below nyes and has yes[number] = 1; yes holds 0 and 1 */
+    uint64_t (*mark)(uint64_t *out, const uint8_t *x, uint64_t n, uint64_t first, unsigned w, const uint8_t *yes, uint64_t nyes);
+    /* out[j * w + k] = plane[k][j]. Bit k of same: plane[k] is one byte for all j. w: 1 to 255. out: n * w bytes, planes: n bytes */
+    void (*planes)(uint8_t *out, const uint8_t *const *plane, uint32_t same, uint64_t n, uint32_t w);
+    /* n numbers (a multiple of 8) of `bits` bits (1 to 8 * w) as numbers of w bytes (1, 2, 4, 8). Reads up to 9 bytes behind the last number */
+    void (*bits)(uint8_t *out, const uint8_t *in, uint64_t n, unsigned bits, unsigned w);
+    /* out[0] = first, out[i + 1] = out[i] + d[i], in numbers of w bytes. d: n differences of dw bytes, zig: 0, -1, 1, -2 ... as 0, 1, 2, 3. out: n + 1 numbers */
+    void (*sums)(uint8_t *out, const uint8_t *d, uint64_t n, uint64_t first, unsigned w, unsigned dw, int zig);
+    /* 1: these bytes are UTF-8 */
+    int (*utf8)(const uint8_t *s, uint64_t n);
+} VKernels;
+
+static inline const VKernels *vk(void);                                    /* the versions for this processor, chosen once. VCOL_KERNELS=plain, sse2, avx2, neon: these, if it has them */
+static inline const VKernels *vk_named(const char *name);                  /* NULL: not known, or the processor does not have them */
+#endif

@@ -12,27 +12,6 @@
 /* ------------------------------------------------------------------ CRC-32 of zlib, 64 bytes at a time with carry-less products where the processor has them */
 
 #ifdef X86
-/* what this processor can do. Clang for MSVC links without the library that __builtin_cpu_supports asks (__cpu_model): there cpuid itself is asked, once */
-#ifdef _MSC_VER
-#include <intrin.h>
-static int cpu_can(int what) {                                       /* 1: carry-less multiplication and SSE 4.1, 2: BMI2 */
-    static volatile long known;                                      /* 4: it was asked */
-    long k = known;
-    if (!k) {
-        int r[4];
-        k = 4;
-        __cpuid(r, 0);
-        int most = r[0];
-        __cpuid(r, 1);
-        if ((r[2] >> 1 & 1) && (r[2] >> 19 & 1)) k |= 1;
-        if (most >= 7) { __cpuidex(r, 7, 0); if (r[1] >> 8 & 1) k |= 2; }
-        known = k;
-    }
-    return (k & what) != 0;
-}
-#else
-static inline int cpu_can(int what) { return what == 1 ? __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1") : __builtin_cpu_supports("bmi2") != 0; }
-#endif
 __attribute__((target("pclmul,sse4.1"))) static uint32_t crc_fold(uint32_t c, const uint8_t *p, size_t n) {      /* n >= 64, a multiple of 16; c: the inverted state */
     const __m128i k12 = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4), k34 = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0), k5 = _mm_set_epi64x(0, 0x0163cd6124), pm = _mm_set_epi64x(0x01f7011641, 0x01db710641);
 #define AT(k) _mm_loadu_si128((const __m128i *)(const void *)(p + 16 * (k)))
@@ -53,7 +32,7 @@ __attribute__((target("pclmul,sse4.1"))) static uint32_t crc_fold(uint32_t c, co
 #endif
 uint32_t v5_crc(uint32_t c, const uint8_t *p, uint64_t n) {
 #ifdef X86
-    if (n >= 64 && cpu_can(1)) { uint64_t k = n & ~15ull; c = ~crc_fold(~c, p, (size_t)k); p += k; n -= k; }
+    if (n >= 64 && cpu_can(CPU_CLMUL)) { uint64_t k = n & ~15ull; c = ~crc_fold(~c, p, (size_t)k); p += k; n -= k; }
 #endif
     while (n) { uInt k = n > (1u << 30) ? 1u << 30 : (uInt)n; c = (uint32_t)crc32(c, p, k); p += k; n -= k; }
     return c;
@@ -108,7 +87,7 @@ __attribute__((target("bmi2"))) static void huff_bmi2(const uint32_t *two, Parts
 #endif
 static inline void huff_fast(const uint32_t *two, Parts *s) {
 #ifdef X86
-    if (cpu_can(2)) { huff_bmi2(two, s); return; }
+    if (cpu_can(CPU_BMI2)) { huff_bmi2(two, s); return; }
 #endif
     huff_body(two, s);
 }

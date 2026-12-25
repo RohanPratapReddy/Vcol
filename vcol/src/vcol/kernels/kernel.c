@@ -1,0 +1,31 @@
+/* kernels/kernel.c: the table of kernels and which version is in it. Part of vcol.c, which includes it before the codecs. */
+#include "kernel.h"
+#include "router/router.h"
+#include "router/chip.c"
+#include "cpu/cpu.h"
+#include "cpu/cpu.c"
+#include "cpu/intel/intel.h"
+#include "cpu/intel/intel.c"
+
+enum { VK_PLAIN, VK_SSE2, VK_AVX2, VK_KINDS };
+static VKernels vk_all[VK_KINDS];
+static const VKernels *vk_best;
+static pthread_once_t vk_once = PTHREAD_ONCE_INIT;
+static void vk_fill(void) {
+    for (int b = 0; b < 256; b++) for (int k = 0, m = 0; k < 8; k++) if (b >> k & 1) vk_places[b][m++] = (uint8_t)k;
+    vk_plain(&vk_all[VK_PLAIN]);
+    vk_best = &vk_all[VK_PLAIN];
+#ifdef VK_X86
+    vk_all[VK_SSE2] = vk_all[VK_PLAIN]; vk_sse2(&vk_all[VK_SSE2]);
+    vk_best = &vk_all[VK_SSE2];
+    if (cpu_can(CPU_AVX2)) { vk_all[VK_AVX2] = vk_all[VK_SSE2]; vk_avx2(&vk_all[VK_AVX2]); vk_best = &vk_all[VK_AVX2]; }
+#endif
+    const char *want = getenv("VCOL_KERNELS");
+    if (want && *want) for (int k = 0; k < VK_KINDS; k++) if (vk_all[k].name && !strcmp(vk_all[k].name, want)) vk_best = &vk_all[k];
+}
+static inline const VKernels *vk(void) { pthread_once(&vk_once, vk_fill); return vk_best; }
+static inline const VKernels *vk_named(const char *name) {
+    pthread_once(&vk_once, vk_fill);
+    for (int k = 0; k < VK_KINDS; k++) if (vk_all[k].name && !strcmp(vk_all[k].name, name)) return &vk_all[k];
+    return NULL;
+}
