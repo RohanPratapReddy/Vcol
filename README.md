@@ -60,6 +60,7 @@ Every v5 file starts with a self-identifying 56-byte prefix followed by a 3-sect
   - **Sparse gather & compound filter:** `w5set_take` and `w5set_filter` (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `BETWEEN`, `IS_NULL`, `IS_NOT_NULL`, `PREFIX` with `AND`/`OR`).
   - **Arrow C Data Interface:** zero-copy `w5set_export_arrow` and `w5_write_arrow` (ABI-stable structs, zero external dependency).
   - **Arrow streams:** `w5_arrow_stream` and `w5sw_push_arrow_stream`; in Python a table can be handed to any library that reads `__arrow_c_stream__` (pyarrow, polars), and `writer().write_arrow(...)` takes theirs.
+  - **Trees and graphs in Arrow:** lists of structs with the extension names `vcol.tree` and `vcol.graph`, so pyarrow, pandas and Parquet files hold typed nodes and edges and bring the same table back; programs that do not know the names see ordinary lists.
   - **JPEG files:** with `optimize = 1` image files are stored about a fifth smaller and come back byte for byte; reading them is slower (about 1 MB/s per core).
   - **Documents as typed Arrow columns:** `w5set_export_arrow_docs(..., paths = 1, ...)` (Python: `table.arrow(paths=True)`) gives a struct with one column per path, straight from the shredded columns.
   - **Virtual I/O (`W5IO`):** callback vtable (`pread`, `pwrite`, `size`, `close`) via `w5r_open_io` for S3, GCS, HTTP range requests, or encrypted/in-memory streams.

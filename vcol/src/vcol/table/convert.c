@@ -1771,7 +1771,7 @@ typedef struct { void *mem[3]; const void *buf[3]; } AwHold;
 static void aw_schema_release(struct ArrowSchema *c) {
     for (int64_t i = 0; i < c->n_children; i++) { if (c->children[i]->release) c->children[i]->release(c->children[i]); free(c->children[i]); }
     if (c->dictionary) { if (c->dictionary->release) c->dictionary->release(c->dictionary); free(c->dictionary); }
-    free(c->children); free((void *)c->name); free((void *)c->format);
+    free(c->children); free((void *)c->name); free((void *)c->format); free((void *)(uintptr_t)c->metadata);
     c->release = NULL;
 }
 static void aw_array_release(struct ArrowArray *c) {
@@ -2249,6 +2249,15 @@ static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
 int w5set_export_arrow_docs(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, int paths, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
     return export_rows(s, cols, nc, start, count, NULL, paths, schema_out, array_out, err, errlen);
 }
+/* table/arrow.c: trees, graphs and lists of numbers */
+typedef struct { const W5In *kind, *key, *f; uint32_t n; uint8_t *ragged; } NestSide;      /* like: rows do not matter */
+typedef struct { int tree, slot, mixed, way, wide, many, bfs, form, find[2]; NestSide side[3]; } NestPlan;     /* nodes, edges, members */
+static int nest_plan(W5Many *s, uint32_t col, NestPlan *p, W5Keep *k, char *err, size_t errlen);
+static void nest_note(const struct ArrowSchema *sc, W5In *c, W5Keep *k);
+static int nest_out(W5Many *s, uint32_t col, const uint64_t *rows, uint64_t start, uint64_t n, const uint8_t *nm, uint64_t nl, struct ArrowSchema *sc, struct ArrowArray *ar, char *err, size_t errlen);
+static int nest_ext(const struct ArrowSchema *sc);
+static int nest_arrow_in(const struct ArrowSchema *sc, const struct ArrowArray *a, int64_t from, uint64_t rows, W5In *in, W5Keep *k, char *err, size_t errlen);
+static int arrow_list(const struct ArrowSchema *sc, const struct ArrowArray *a, int64_t from, uint64_t rows, W5In *in, W5Keep *k, char *err, size_t errlen);
 /* rows start .. start + count, or the count rows ids */
 static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t count, const uint64_t *ids, int paths, struct ArrowSchema *schema_out, struct ArrowArray *array_out, char *err, size_t errlen) {
     if (!s || !schema_out || !array_out) return edit_fail(err, errlen, "invalid argument");
@@ -2264,7 +2273,13 @@ static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
         uint32_t c = cols ? cols[i] : i;
         if (c >= s->ncols) { rc = edit_fail(err, errlen, "no such column"); break; }
         uint32_t d = w5set_col_dtype(s, c);
-        if (paths && (d == 0xEA || d == 0xEB)) doc[i] = 1; else plain[np++] = c;
+        if (paths && (d == 0xEA || d == 0xEB)) doc[i] = 1;
+        else if (d == W5T_TREE || d == W5T_GRAPH) {
+            W5Keep keep = {0}; NestPlan p;
+            const int no = nest_plan(s, c, &p, &keep, err, errlen);     /* 1: with values that Arrow has no form for: JSON */
+            w5b_keep_free(&keep);
+            if (no < 0) rc = -1; else if (no) plain[np++] = c; else doc[i] = 2;
+        } else plain[np++] = c;
     }
     if (!rc && np) rc = ids ? w5set_take(s, plain, np, ids, count, v, err, errlen) : w5set_read_columns(s, plain, np, start, count, 0, v, err, errlen);
     if (rc) { free(plain); free(doc); free(v); return -1; }
@@ -2274,7 +2289,7 @@ static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
     for (uint32_t i = 0; i < nc && !rc; i++) {
         uint32_t c = cols ? cols[i] : i, nl;
         const uint8_t *nm = w5set_col_name(s, c, &nl);
-        rc = doc[i] ? aw_documents(s, c, start, count, nm, nl, schema_out->children[i], array_out->children[i], err, errlen) : aw_column(&v[at++], nm, nl, schema_out->children[i], array_out->children[i], err, errlen);
+        rc = doc[i] == 2 ? nest_out(s, c, ids, start, count, nm, nl, schema_out->children[i], array_out->children[i], err, errlen) : doc[i] ? aw_documents(s, c, start, count, nm, nl, schema_out->children[i], array_out->children[i], err, errlen) : aw_column(&v[at++], nm, nl, schema_out->children[i], array_out->children[i], err, errlen);
     }
     for (uint32_t k = 0; k < np; k++) w5v_free(&v[k]);
     free(plain); free(doc); free(v);
@@ -2282,110 +2297,112 @@ static int export_rows(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t st
     return 0;
 }
 
+/* rows from .. from + rows of an Arrow array as a column */
+static int arrow_col(const struct ArrowSchema *cs, const struct ArrowArray *ca, int64_t from, uint64_t rows, W5In *in, W5Keep *keep, char *err, size_t errlen) {
+    memset(in, 0, sizeof *in);
+    const char *nm = cs->name ? cs->name : "";
+    in->name = (const uint8_t *)nm;
+    in->name_len = (uint32_t)strlen(nm);
+    in->rows = rows;
+    if (ca->null_count != 0 && ca->buffers[0]) {
+        const uint8_t *bm = (const uint8_t *)ca->buffers[0];
+        uint8_t *v = (uint8_t *)kalloc(keep, rows + 1);
+        for (uint64_t r = 0; r < rows; r++) {
+            uint64_t idx = r + (uint64_t)from;
+            v[r] = (uint8_t)((bm[idx >> 3] >> (idx & 7)) & 1u);
+        }
+        in->valid = v;
+    }
+    const char *fmt = cs->format ? cs->format : "";
+    if (nest_ext(cs)) return nest_arrow_in(cs, ca, from, rows, in, keep, err, errlen);
+    if (!strncmp(fmt, "+w:", 3) || !strcmp(fmt, "+l") || !strcmp(fmt, "+L")) return arrow_list(cs, ca, from, rows, in, keep, err, errlen);
+    if (!strcmp(fmt, "U") || !strcmp(fmt, "Z")) {
+        in->kind = W5I_TEXT;
+        const int64_t *off = (const int64_t *)ca->buffers[1] + from;
+        const uint8_t *data = (const uint8_t *)ca->buffers[2];
+        uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
+        for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
+        in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
+        in->ends = e;
+    } else if (!strcmp(fmt, "u") || !strcmp(fmt, "z")) {
+        in->kind = W5I_TEXT;
+        const int32_t *off = (const int32_t *)ca->buffers[1] + from;
+        const uint8_t *data = (const uint8_t *)ca->buffers[2];
+        uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
+        for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
+        in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
+        in->ends = e;
+    } else if (!strcmp(fmt, "vu") || !strcmp(fmt, "vz")) {       /* 16 bytes a row: length, then the text or its first 4 bytes, buffer and place */
+        in->kind = W5I_TEXT;
+        const uint8_t *view = (const uint8_t *)ca->buffers[1] + 16 * from;
+        uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8), all = 0;
+        for (uint64_t r = 0; r < rows; r++) { int32_t len; memcpy(&len, view + 16 * r, 4); if (!in->valid || in->valid[r]) all += (uint64_t)len; e[r] = all; }
+        uint8_t *q = (uint8_t *)kalloc(keep, all + 1);
+        for (uint64_t r = 0; r < rows; r++) {
+            uint64_t a = r ? e[r - 1] : 0, len = e[r] - a; int32_t w[4];
+            memcpy(w, view + 16 * r, 16);
+            memcpy(q + a, len > 12 ? (const uint8_t *)ca->buffers[2 + w[2]] + w[3] : view + 16 * r + 4, len);
+        }
+        in->bytes = q; in->ends = e;
+    } else if (!strncmp(fmt, "ts", 2)) {
+        in->kind = W5I_DATETIME;
+        in->unit = fmt[2] == 's' ? 6 : fmt[2] == 'm' ? 7 : fmt[2] == 'u' ? 8 : 9;
+        const int64_t *x = (const int64_t *)ca->buffers[1] + from;
+        int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
+        for (uint64_t r = 0; r < rows; r++) d[r] = in->valid && !in->valid[r] ? INT64_MIN : x[r];
+        in->values = d; in->valid = NULL;
+    } else if (!strncmp(fmt, "d:", 2) && !strchr(strchr(fmt, ',') ? strchr(fmt, ',') + 1 : fmt, ',')) {      /* decimal128 whose values fit 64 bits */
+        in->kind = W5I_DECIMAL; in->places = strchr(fmt, ',') ? atoi(strchr(fmt, ',') + 1) : 0;
+        const int64_t *x = (const int64_t *)ca->buffers[1] + 2 * from;
+        int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
+        in->values = d;
+        for (uint64_t r = 0; r < rows; r++) {
+            d[r] = in->valid && !in->valid[r] ? 0 : x[2 * r];
+            if ((!in->valid || in->valid[r]) && x[2 * r + 1] != (x[2 * r] < 0 ? -1 : 0)) {
+                return edit_fail(err, errlen, "column '%s': a decimal of more than 64 bits", nm);
+            }
+        }
+    } else if (!strcmp(fmt, "b")) {
+        in->kind = W5I_NUMBERS; in->nk = 'b'; in->nw = 1;
+        const uint8_t *x = (const uint8_t *)ca->buffers[1];
+        uint8_t *d = (uint8_t *)kalloc(keep, rows + 8);
+        for (uint64_t r = 0; r < rows; r++) { uint64_t k = r + (uint64_t)from; d[r] = (uint8_t)(x[k >> 3] >> (k & 7) & 1); }
+        in->values = d;
+    } else if (cs->dictionary && ca->dictionary && !strcmp(fmt, "I") && !strcmp(cs->dictionary->format, "U") && ca->dictionary->length > 0 && ca->dictionary->offset == 0) {
+        in->kind = W5I_LABELS; in->ordered = (cs->flags & 1) != 0;
+        in->codes = (const uint32_t *)ca->buffers[1] + from; in->nlevels = (uint32_t)ca->dictionary->length;
+        in->lends = (const uint64_t *)ca->dictionary->buffers[1] + 1; in->lbytes = (const uint8_t *)ca->dictionary->buffers[2];
+    } else {
+        in->kind = W5I_NUMBERS;
+        if (cs->dictionary) fmt = "dictionary";
+        if (!strcmp(fmt, "e")) { in->nk = 'f'; in->nw = 2; }
+        else if (!strcmp(fmt, "c")) { in->nk = 'i'; in->nw = 1; }
+        else if (!strcmp(fmt, "s")) { in->nk = 'i'; in->nw = 2; }
+        else if (!strcmp(fmt, "i")) { in->nk = 'i'; in->nw = 4; }
+        else if (!strcmp(fmt, "l")) { in->nk = 'i'; in->nw = 8; }
+        else if (!strcmp(fmt, "C")) { in->nk = 'u'; in->nw = 1; }
+        else if (!strcmp(fmt, "S")) { in->nk = 'u'; in->nw = 2; }
+        else if (!strcmp(fmt, "I")) { in->nk = 'u'; in->nw = 4; }
+        else if (!strcmp(fmt, "L")) { in->nk = 'u'; in->nw = 8; }
+        else if (!strcmp(fmt, "f")) { in->nk = 'f'; in->nw = 4; }
+        else if (!strcmp(fmt, "g")) { in->nk = 'f'; in->nw = 8; }
+        else {
+            if (err && errlen) snprintf(err, errlen, "unsupported Arrow format '%s'", fmt);
+            return -1;
+        }
+        in->values = (const uint8_t *)ca->buffers[1] + (size_t)from * (size_t)in->nw;
+    }
+    return 0;
+}
 /* an Arrow struct array as columns; what is made for them stays in keep, the rest belongs to the array */
 static int arrow_in(const struct ArrowSchema *schema, const struct ArrowArray *array, W5In **out, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
     if (!schema || !array || !schema->format || strcmp(schema->format, "+s") != 0 || schema->n_children != array->n_children || schema->n_children <= 0)
         return edit_fail(err, errlen, "expected non-empty Arrow struct (+s) schema/array");
     uint32_t nc = (uint32_t)schema->n_children;
-    uint64_t rows = (uint64_t)array->length;
     W5In *ins = (W5In *)kalloc(keep, nc * sizeof *ins);
-    memset(ins, 0, nc * sizeof *ins);
-
-    for (uint32_t c = 0; c < nc; c++) {
-        const struct ArrowSchema *cs = schema->children[c];
-        const struct ArrowArray *ca = array->children[c];
-        const int64_t from = ca->offset + array->offset;             /* a slice of the rows moves every column */
-        W5In *in = &ins[c];
-        const char *nm = cs->name ? cs->name : "";
-        in->name = (const uint8_t *)nm;
-        in->name_len = (uint32_t)strlen(nm);
-        in->rows = rows;
-        if (ca->null_count != 0 && ca->buffers[0]) {
-            const uint8_t *bm = (const uint8_t *)ca->buffers[0];
-            uint8_t *v = (uint8_t *)kalloc(keep, rows + 1);
-            for (uint64_t r = 0; r < rows; r++) {
-                uint64_t idx = r + (uint64_t)from;
-                v[r] = (uint8_t)((bm[idx >> 3] >> (idx & 7)) & 1u);
-            }
-            in->valid = v;
-        }
-        const char *fmt = cs->format ? cs->format : "";
-        if (!strcmp(fmt, "U") || !strcmp(fmt, "Z")) {
-            in->kind = W5I_TEXT;
-            const int64_t *off = (const int64_t *)ca->buffers[1] + from;
-            const uint8_t *data = (const uint8_t *)ca->buffers[2];
-            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
-            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
-            in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
-            in->ends = e;
-        } else if (!strcmp(fmt, "u") || !strcmp(fmt, "z")) {
-            in->kind = W5I_TEXT;
-            const int32_t *off = (const int32_t *)ca->buffers[1] + from;
-            const uint8_t *data = (const uint8_t *)ca->buffers[2];
-            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8);
-            for (uint64_t r = 0; r < rows; r++) e[r] = (uint64_t)(off[r + 1] - off[0]);      /* a slice starts in the middle of the bytes */
-            in->bytes = rows && data ? data + off[0] : (const uint8_t *)"";
-            in->ends = e;
-        } else if (!strcmp(fmt, "vu") || !strcmp(fmt, "vz")) {       /* 16 bytes a row: length, then the text or its first 4 bytes, buffer and place */
-            in->kind = W5I_TEXT;
-            const uint8_t *view = (const uint8_t *)ca->buffers[1] + 16 * from;
-            uint64_t *e = (uint64_t *)kalloc(keep, rows * 8 + 8), all = 0;
-            for (uint64_t r = 0; r < rows; r++) { int32_t len; memcpy(&len, view + 16 * r, 4); if (!in->valid || in->valid[r]) all += (uint64_t)len; e[r] = all; }
-            uint8_t *q = (uint8_t *)kalloc(keep, all + 1);
-            for (uint64_t r = 0; r < rows; r++) {
-                uint64_t a = r ? e[r - 1] : 0, len = e[r] - a; int32_t w[4];
-                memcpy(w, view + 16 * r, 16);
-                memcpy(q + a, len > 12 ? (const uint8_t *)ca->buffers[2 + w[2]] + w[3] : view + 16 * r + 4, len);
-            }
-            in->bytes = q; in->ends = e;
-        } else if (!strncmp(fmt, "ts", 2)) {
-            in->kind = W5I_DATETIME;
-            in->unit = fmt[2] == 's' ? 6 : fmt[2] == 'm' ? 7 : fmt[2] == 'u' ? 8 : 9;
-            const int64_t *x = (const int64_t *)ca->buffers[1] + from;
-            int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
-            for (uint64_t r = 0; r < rows; r++) d[r] = in->valid && !in->valid[r] ? INT64_MIN : x[r];
-            in->values = d; in->valid = NULL;
-        } else if (!strncmp(fmt, "d:", 2) && !strchr(strchr(fmt, ',') ? strchr(fmt, ',') + 1 : fmt, ',')) {      /* decimal128 whose values fit 64 bits */
-            in->kind = W5I_DECIMAL; in->places = strchr(fmt, ',') ? atoi(strchr(fmt, ',') + 1) : 0;
-            const int64_t *x = (const int64_t *)ca->buffers[1] + 2 * from;
-            int64_t *d = (int64_t *)kalloc(keep, rows * 8 + 8);
-            in->values = d;
-            for (uint64_t r = 0; r < rows; r++) {
-                d[r] = in->valid && !in->valid[r] ? 0 : x[2 * r];
-                if ((!in->valid || in->valid[r]) && x[2 * r + 1] != (x[2 * r] < 0 ? -1 : 0)) {
-                    return edit_fail(err, errlen, "column '%s': a decimal of more than 64 bits", nm);
-                }
-            }
-        } else if (!strcmp(fmt, "b")) {
-            in->kind = W5I_NUMBERS; in->nk = 'b'; in->nw = 1;
-            const uint8_t *x = (const uint8_t *)ca->buffers[1];
-            uint8_t *d = (uint8_t *)kalloc(keep, rows + 8);
-            for (uint64_t r = 0; r < rows; r++) { uint64_t k = r + (uint64_t)from; d[r] = (uint8_t)(x[k >> 3] >> (k & 7) & 1); }
-            in->values = d;
-        } else if (cs->dictionary && ca->dictionary && !strcmp(fmt, "I") && !strcmp(cs->dictionary->format, "U") && ca->dictionary->length > 0 && ca->dictionary->offset == 0) {
-            in->kind = W5I_LABELS; in->ordered = (cs->flags & 1) != 0;
-            in->codes = (const uint32_t *)ca->buffers[1] + from; in->nlevels = (uint32_t)ca->dictionary->length;
-            in->lends = (const uint64_t *)ca->dictionary->buffers[1] + 1; in->lbytes = (const uint8_t *)ca->dictionary->buffers[2];
-        } else {
-            in->kind = W5I_NUMBERS;
-            if (cs->dictionary) fmt = "dictionary";
-            if (!strcmp(fmt, "e")) { in->nk = 'f'; in->nw = 2; }
-            else if (!strcmp(fmt, "c")) { in->nk = 'i'; in->nw = 1; }
-            else if (!strcmp(fmt, "s")) { in->nk = 'i'; in->nw = 2; }
-            else if (!strcmp(fmt, "i")) { in->nk = 'i'; in->nw = 4; }
-            else if (!strcmp(fmt, "l")) { in->nk = 'i'; in->nw = 8; }
-            else if (!strcmp(fmt, "C")) { in->nk = 'u'; in->nw = 1; }
-            else if (!strcmp(fmt, "S")) { in->nk = 'u'; in->nw = 2; }
-            else if (!strcmp(fmt, "I")) { in->nk = 'u'; in->nw = 4; }
-            else if (!strcmp(fmt, "L")) { in->nk = 'u'; in->nw = 8; }
-            else if (!strcmp(fmt, "f")) { in->nk = 'f'; in->nw = 4; }
-            else if (!strcmp(fmt, "g")) { in->nk = 'f'; in->nw = 8; }
-            else {
-                if (err && errlen) snprintf(err, errlen, "unsupported Arrow format '%s'", fmt);
-                return -1;
-            }
-            in->values = (const uint8_t *)ca->buffers[1] + (size_t)from * (size_t)in->nw;
-        }
+    for (uint32_t c = 0; c < nc; c++) {                                  /* a slice of the rows moves every column */
+        if (arrow_col(schema->children[c], array->children[c], array->children[c]->offset + array->offset, (uint64_t)array->length, &ins[c], keep, err, errlen)) return -1;
+        if (!nest_ext(schema->children[c])) nest_note(schema->children[c], &ins[c], keep);
     }
     *out = ins; *n = nc;
     return 0;

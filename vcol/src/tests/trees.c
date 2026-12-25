@@ -64,6 +64,29 @@ static const char *const OTHER[] = {"validity value is not 0 or 1", "a label tha
     "bad validity column", "bad patch column", "two children of one kind", "an index needs unique values", "bad format column", "an index is out of range", "bad shape column", "bad index column", "bad document column"};
 static uint64_t others;
 /* both readers on a file. -> 1 both accept, 0 both refuse, -1 they differ */
+/* the file at path through Arrow and written again: all rows at once, or as a stream of batches. ways: 1 whole, else rows of a batch */
+static int through_arrow(uint64_t batch) {
+    char q[600]; W5Write w = {.level = 1, .threads = 1, .read_speed = 100, .partition_rows = 1u << 20};
+    int rc = -1;
+    snprintf(q, sizeof q, "%s.arrow", path); remove(q); er[0] = 0;
+    if (batch == 1) {
+        struct ArrowSchema sc; struct ArrowArray a;
+        W5Many *s = w5set_open(path, 2, er, sizeof er);
+        if (!s) return -1;
+        rc = w5set_export_arrow(s, NULL, 0, 0, w5set_rows(s), &sc, &a, er, sizeof er);
+        w5set_close(s);
+        if (rc) return -1;
+        rc = w5_write_arrow(q, &sc, &a, &w, er, sizeof er);
+        sc.release(&sc); a.release(&a);
+    } else {
+        W5ScanOpt o = {.batch_rows = batch}; W5StreamOpt so = {.mode = W5SW_NEW}; struct ArrowArrayStream st;
+        if (w5_arrow_stream(path, 2, 0, &o, 0, &st, er, sizeof er)) return -1;
+        W5StreamWriter *sw = w5sw_open_opt(q, &w, &so, er, sizeof er);
+        if (sw) { rc = w5sw_push_arrow_stream(sw, &st, er, sizeof er); if (!rc) rc = w5sw_finish(sw, NULL, er, sizeof er); else w5sw_abort(sw); }
+        st.release(&st);
+    }
+    return rc ? -1 : rename(q, path);
+}
 static int both(const char *what, char *why) {
     char a[400] = "", b[400] = "";
     W5R *r = w5r_open(path, 0, 0, 2, a, sizeof a);
@@ -366,6 +389,9 @@ int main(int n, char **a) {
         same(what, &s, 0, s.rows);
         uint64_t at = rng() % s.rows;
         same(what, &s, at, 1 + rng() % (s.rows - at));
+        CHECK(!through_arrow(1 + k % 5 * 7), "%s, through Arrow: %s", what, er);
+        CHECK(both(what, NULL) == 1, "%s, through Arrow", what);
+        same(what, &s, 0, s.rows);
         set_free(&s);
     }
     if (strchr(of, 'l')) {

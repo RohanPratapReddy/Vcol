@@ -3025,11 +3025,57 @@ static PyObject *py_from_xlsx(PyObject *Py_UNUSED(self), PyObject *args, PyObjec
 
 /* ---- Parquet & Apache Arrow IPC (via pyarrow CPython module) */
 
+static int has_nested(const char *path) {
+    char err[256]; int yes = 0;
+    W5Many *s = w5set_open(path, 0, err, sizeof err);
+    for (uint32_t c = 0; s && c < w5set_ncols(s); c++) { const uint32_t d = w5set_dtype(s, c); yes |= d == W5T_TREE || d == W5T_GRAPH; }
+    if (s) w5set_close(s);
+    return yes;
+}
+/* 1: the schema of a pyarrow object has a column that is one of our trees or graphs */
+static int pa_nested(PyObject *of) {
+    PyObject *schema = PyObject_GetAttrString(of, "schema"), *all = schema ? PySequence_List(schema) : NULL;
+    int yes = all ? 0 : -1;
+    for (Py_ssize_t k = 0; all && !yes && k < PyList_GET_SIZE(all); k++) {
+        PyObject *meta = PyObject_GetAttrString(PyList_GET_ITEM(all, k), "metadata"), *v = NULL;
+        if (!meta) yes = -1;
+        PyObject *key = meta && meta != Py_None ? PyBytes_FromString("ARROW:extension:name") : NULL;
+        v = key ? PyObject_GetItem(meta, key) : NULL;
+        if (key && !v) PyErr_Clear();
+        if (v && PyBytes_Check(v) && (!strcmp(PyBytes_AS_STRING(v), "vcol.tree") || !strcmp(PyBytes_AS_STRING(v), "vcol.graph"))) yes = 1;
+        Py_XDECREF(v); Py_XDECREF(key); Py_XDECREF(meta);
+    }
+    Py_XDECREF(all); Py_XDECREF(schema);
+    return yes;
+}
+static PyObject *py_arrow_stream(PyObject *self, PyObject *args, PyObject *kw);
+/* a table with trees or graphs as a pyarrow table with their Arrow types; None: it has none */
+static PyObject *pa_nested_table(PyObject *pa, const char *src, PyObject *cols_obj, long long limit) {
+    PyObject *args = Py_BuildValue("(s)", src), *kw = Py_BuildValue("{s:O}", "cols", cols_obj ? cols_obj : Py_None), *n = limit >= 0 ? PyLong_FromLongLong(limit) : NULL;
+    if (n) { PyDict_SetItemString(kw, "count", n); Py_DECREF(n); }
+    PyObject *capsule = args && kw ? py_arrow_stream(NULL, args, kw) : NULL, *rd = NULL, *out = NULL;
+    Py_XDECREF(args); Py_XDECREF(kw);
+    if (capsule) {
+        PyObject *cls = PyObject_GetAttrString(pa, "RecordBatchReader");
+        rd = cls ? PyObject_CallMethod(cls, "_import_from_c_capsule", "O", capsule) : NULL;
+        Py_XDECREF(cls); Py_DECREF(capsule);
+    }
+    const int yes = rd ? pa_nested(rd) : -1;
+    if (yes == 1) out = PyObject_CallMethod(rd, "read_all", NULL);
+    else if (!yes) out = Py_NewRef(Py_None);
+    Py_XDECREF(rd);
+    return out;
+}
 static PyObject *py_to_pyarrow_table(const char *src, PyObject *cols_obj, long long limit) {
     PyObject *pa = PyImport_ImportModule("pyarrow");
     if (!pa) {
         PyErr_SetString(VcolError ? VcolError : PyExc_RuntimeError, "pyarrow is required for Parquet/Arrow conversion");
         return NULL;
+    }
+    if (has_nested(src)) {
+        PyObject *t = pa_nested_table(pa, src, cols_obj, limit);
+        if (t != Py_None) { Py_DECREF(pa); return t; }
+        Py_DECREF(t);
     }
     PyObject *ld_args = Py_BuildValue("(s)", src);
     PyObject *ld_kw = Py_BuildValue("{s:O,s:L}", "cols", cols_obj ? cols_obj : Py_None, "count", limit >= 0 ? limit : -1LL);
@@ -3043,7 +3089,17 @@ static PyObject *py_to_pyarrow_table(const char *src, PyObject *cols_obj, long l
     return tbl;
 }
 
+static PyTypeObject PyWriterType;
 static PyObject *py_write_from_pyarrow_table(PyObject *tbl, const char *dst, PyObject *opts_obj) {
+    const int nested = pa_nested(tbl);
+    if (nested < 0) return NULL;
+    if (nested) {
+        PyObject *args = Py_BuildValue("(s)", dst), *kw = Py_BuildValue("{s:O}", "options", opts_obj ? opts_obj : Py_None);
+        PyObject *w = args && kw ? PyObject_Call((PyObject *)&PyWriterType, args, kw) : NULL;
+        PyObject *r = w ? PyObject_CallMethod(w, "write_arrow", "O", tbl) : NULL, *done = r ? PyObject_CallMethod(w, "finish", NULL) : NULL;
+        Py_XDECREF(args); Py_XDECREF(kw); Py_XDECREF(r); Py_XDECREF(w);
+        return done;
+    }
     PyObject *data = PyObject_CallMethod(tbl, "to_pydict", NULL);
     if (!data) return NULL;
     PyObject *w_args = Py_BuildValue("(sO)", dst, data);

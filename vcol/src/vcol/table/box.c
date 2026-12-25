@@ -797,6 +797,7 @@ uint32_t w5set_nfiles(const W5Many *s) { return s->n; }
 W5R *w5set_file(W5Many *s, uint32_t k, uint64_t *first) { if (first) *first = s->first[k]; return s->f[k]; }
 uint64_t w5set_rows(const W5Many *s) { return s->rows; }
 uint32_t w5set_ncols(const W5Many *s) { return s->ncols; }
+uint32_t w5set_dtype(const W5Many *s, uint32_t col) { uint32_t lc; W5R *r = s && col < s->ncols ? w5set_home(s, col, &lc) : NULL; return r ? w5r_dtype(r, lc) : 0; }
 const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len) {
     if (col >= s->ncols) { if (len) *len = 0; return NULL; }
     uint32_t lc;

@@ -8,6 +8,7 @@ from __future__ import annotations
 import array
 import io
 import os
+import struct
 import sys
 import tempfile
 
@@ -189,6 +190,84 @@ def nested(vcol, VColio, path):
 
 
 
+def _arrow(path, pa, pq):
+    """trees and graphs as Arrow types: in memory, in batches, through Parquet and Arrow files, and what is refused"""
+    import json
+    import pyarrow.ipc
+    pick = {"kind": "labels", "values": [1, 2, 1], "levels": ["c", "b", "a"], "ordered": True}
+    tree = {"kind": "tree", "ends": [2, 2, 3], "parent": [-1, 0, -1], "node_key": [1, 2, 1], "nodes": {"parent": [1.5, None, 2.5], "j": {"kind": "json", "values": ['{"a":[1,2]}', None, "[]"]}, "l": pick, "when": {"kind": "datetime", "unit": 7, "values": [0, None, 86400000]}, "day": {"kind": "datetime", "unit": 3, "values": [-1, None, 20000]}, "month": {"kind": "datetime", "unit": 1, "values": [-5, None, 600]}, "second": {"kind": "datetime", "unit": 6, "values": [-5, None, 600]},
+            "m": {"kind": "matrix", "element": "f32", "shape": [2, 3], "values": struct.pack("18f", *range(18)), "valid": b"\1\0\1"}, "r": {"kind": "vector", "element": "u8", "ndim": 1, "shapes": memoryview(struct.pack("3I", 2, 0, 3)).cast("I"), "values": b"abcde"}}}
+    graph = {"kind": "graph", "node_ends": [2, 2, 3], "edge_ends": [2, 2, 3], "source": [0, 1, 0], "target": [1, 1, 0], "form": "both", "directed": [True, False, True], "edges": {"w": [1.0, None, 3.0], "source": ["x", "y", None]}}
+    cols = {"id": [1, 2, 3], "t": tree, "g": graph, "w": {"kind": "graph", "values": [{"nodes": [{"id": "a"}, {"id": "b"}], "edges": [{"members": [{"node": "b", "side": "target", "n": 2}, {"node": "a", "n": None}]}, {"members": []}], "directed": True, "hyper": True}, None, None]}}
+    v = VColio.create(path, cols)
+    names = list(cols)
+    def same(a, b, what):
+        _eq((len(a), [a.read_column(c) for c in names]), (len(b), [b.read_column(c) for c in names]), what)
+    t = pa.table(v)
+    _eq([t.schema.field(c).metadata[b"ARROW:extension:name"] for c in names[1:]], [b"vcol.tree", b"vcol.graph", b"vcol.graph"], "Arrow names")
+    _eq([[(n["parent"], n["key"], n["parent_"], n["l"], n["r"]) for n in x] for x in t["t"].to_pylist()], [[(-1, 1, 1.5, "b", [97, 98]), (0, 2, None, "a", [])], [], [(-1, 1, 2.5, "b", [99, 100, 101])]], "a tree in Arrow")
+    _eq(t["g"].to_pylist()[0]["edges"], [{"source": 0, "target": 1, "directed": True, "w": 1.0, "source_": "x"}, {"source": 1, "target": 1, "directed": False, "w": None, "source_": "y"}], "a graph in Arrow")
+    _eq((t["w"].to_pylist()[0]["edges"], t["w"].to_pylist()[1]), ([{"members": [{"node": 1, "side": "target", "n": 2}, {"node": 0, "side": None, "n": None}]}, {"members": []}], None), "members in Arrow")
+    def back(table, what, against=v):
+        if os.path.exists(path + "2"):
+            os.unlink(path + "2")
+        with VColio(path + "2").writer() as w:
+            w.write_arrow(table)
+        same(VColio(path + "2"), against, what)
+    back(v.arrow(), "Arrow at once")
+    back(t, "pyarrow")
+    back(pa.concat_tables([t.slice(0, 1), t.slice(1)]), "slices")
+    back(pa.table(t.to_pandas(), schema=t.schema), "pandas")
+    v.to_parquet(path + ".parquet")
+    same(VColio.from_parquet(path + ".parquet", path + "2"), v, "Parquet")
+    _eq(pq.read_schema(path + ".parquet").field("g").type, t.schema.field("g").type, "types in Parquet")
+    v.to_arrow(path + ".arrow")
+    same(VColio.from_arrow(path + ".arrow", path + "2"), v, "an Arrow file")
+    v.to_parquet(path + ".parquet", columns=["g"], limit=1)
+    _eq((pq.read_table(path + ".parquet").num_rows, pq.read_table(path + ".parquet").column_names), (1, ["g"]), "some columns and rows")
+    # a table whose parts have other fields, another direction and other labels: one schema for all batches
+    v.append(dict(cols, t={"kind": "tree", "ends": [1, 1, 1], "parent": [-1], "node_key": [9], "nodes": {"l": dict(pick, values=[1], levels=["a", "z"]), "late": [7]}},
+                  g={"kind": "graph", "node_ends": [1, 1, 1], "edge_ends": [1, 1, 1], "source": [0], "target": [0], "directed": True, "edges": {"new": ["n"]}}))
+    v.delete(1, 1)
+    batches = pa.table(v.arrow_stream(batch_size=1)).to_batches()
+    _eq(len(batches), 5, "a batch for each row")
+    back(pa.Table.from_batches(batches), "a changed table in batches")
+    back(v.arrow_stream(batch_size=2, filter=[("id", ">", 0)]), "a filter")
+    v.compact()
+    back(v.arrow(), "compacted")
+    # what Arrow has no form for leaves as JSON
+    v = VColio.create(path + "3", {"g": {"kind": "graph", "node_ends": [2], "edge_ends": [0], "source": [], "target": [], "nodes": {"m": {"kind": "matrix", "element": "u8", "ndim": 2, "shapes": memoryview(struct.pack("4I", 1, 2, 2, 2)).cast("I"), "values": b"abcdef"}}}})
+    _eq([json.loads(x) for x in pa.table(v)["g"].to_pylist()], [json.loads(x) for x in v.read_column("g")], "matrices of many shapes")
+    # other programs may write what is not right: an error, never a file that cannot be read
+    good = pa.table(VColio.create(path + "3", {"t": {"kind": "tree", "ends": [2], "parent": [-1, 0]}, "g": {"kind": "graph", "node_ends": [2], "edge_ends": [1], "source": [0], "target": [1]}}))
+    def told(name, type_, rows):
+        f = pa.field("x", type_, metadata={"ARROW:extension:name": name})
+        return pa.table([pa.array(rows, type_)], schema=pa.schema([f]))
+    item = pa.struct([("parent", pa.int32())])
+    node, edge = pa.struct([("name", pa.string())]), [("source", pa.int8()), ("target", pa.uint64())]
+    g = lambda *fields: pa.struct([("nodes", pa.list_(node)), ("edges", pa.list_(pa.struct(edge + list(fields))))])
+    m = pa.struct([("nodes", pa.list_(node)), ("edges", pa.list_(pa.struct([("members", pa.list_(pa.struct([("node", pa.int64()), ("side", pa.string())])))])))])
+    two = [{"name": "a"}, {"name": None}]
+    for t, ok in ((told("vcol.tree", pa.list_(item), [[{"parent": -1}, {"parent": 0}], None, []]), 3), (told("vcol.tree", pa.list_(item), [[{"parent": None}, {"parent": 0}]]), 1), (told("vcol.graph", g(), [{"nodes": two, "edges": [{"source": 1, "target": 0}]}]), 1),
+                  (told("vcol.graph", m, [{"nodes": two, "edges": [{"members": [{"node": 1, "side": None}]}]}]), 1), (good, 1),
+                  (told("vcol.tree", pa.list_(item), [[{"parent": 5}]]), 0), (told("vcol.tree", pa.list_(item), [[None]]), 0), (told("vcol.tree", pa.list_(pa.struct([("a", pa.int8())])), [[{"a": 1}]]), 0), (told("vcol.tree", pa.list_(pa.int64()), [[1]]), 0),
+                  (told("vcol.tree", pa.int64(), [1]), 0), (told("vcol.tree", pa.list_(pa.struct([("parent", pa.string())])), [[{"parent": "a"}]]), 0), (told("vcol.graph", pa.list_(item), [[]]), 0), (told("vcol.graph", g(), [{"nodes": two, "edges": [{"source": 2, "target": 0}]}]), 0),
+                  (told("vcol.graph", g(), [{"nodes": two, "edges": [{"source": None, "target": 0}]}]), 0), (told("vcol.graph", g(), [{"nodes": two, "edges": [{"source": 0, "target": 2**63}]}]), 0), (told("vcol.graph", g(("directed", pa.bool_())), [{"nodes": two, "edges": [{"source": 0, "target": 0, "directed": None}]}]), 0),
+                  (told("vcol.graph", m, [{"nodes": two, "edges": [{"members": [{"node": 7, "side": None}]}]}]), 0), (told("vcol.graph", m, [{"nodes": two, "edges": [{"members": [{"node": 0, "side": "up"}]}]}]), 0),
+                  (told("vcol.tree", pa.list_(pa.struct([("parent", pa.int64()), ("x", pa.list_(pa.string()))])), [[{"parent": -1, "x": ["a"]}]]), 0), (told("vcol.tree", pa.list_(pa.struct([("parent", pa.int64()), ("x", pa.list_(pa.int8()))])), [[{"parent": -1, "x": [None]}]]), 0)):
+        if os.path.exists(path + "3"):
+            os.unlink(path + "3")
+        w = VColio(path + "3").writer()
+        try:
+            w.write_arrow(t)
+            w.finish()
+        except (ValueError, vcol.VcolError) as e:
+            _eq(ok, 0, "refused: %s: %s" % (t.schema, e))
+            w.abort()
+        else:
+            _eq(len(VColio(path + "3")), ok, "taken: %s" % t.schema)
+
+
 def graph_files(path):
     """trees and graphs of other programs: files, arrays, NetworkX and SciPy (these two when they are installed)"""
     import json
@@ -283,6 +362,13 @@ def graph_files(path):
         wide = {"nodes": [{"id": 1}, {"id": 2}, {"id": 3}], "edges": [{"w": 5, "members": [{"node": 1, "side": "source"}, {"node": 2}, {"node": 3, "side": "target"}]}], "directed": True, "hyper": True}
         v = VColio.create(path + "2", {"graph": {"kind": "graph", "values": [wide]}})
         _eq([json.loads(x) for x in VColio.from_networkx(v.to_networkx(), path + "3").read_column("graph")], [wide], "edges with members through NetworkX")
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        print("  no pyarrow here: trees and graphs in Arrow are not tested")
+    else:
+        _arrow(path + "4", pa, pq)
     try:
         import torch
         from torch_geometric.data import Data, HeteroData

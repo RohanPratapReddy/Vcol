@@ -482,6 +482,9 @@ int main(int n, char **a) {
         CHECK(both(what, NULL) == 1, "%s", what);
         h_same(what, &g, 0, g.rows);
         uint64_t at = rng() % g.rows; h_same(what, &g, at, 1 + rng() % (g.rows - at));
+        CHECK(!through_arrow(1 + k % 5 * 7), "%s, through Arrow: %s", what, er);
+        CHECK(both(what, NULL) == 1, "%s, through Arrow", what);
+        h_same(what, &g, 0, g.rows);
         g_free(&g);
     }
     for (uint64_t k = 0; strchr(of, 't') && k < many / 4; k++) {
@@ -492,6 +495,9 @@ int main(int n, char **a) {
         CHECK(both(what, NULL) == 1, "%s", what);
         g_same(what, &g, 0, g.rows);
         uint64_t at = rng() % g.rows; g_same(what, &g, at, 1 + rng() % (g.rows - at));
+        CHECK(!through_arrow(1 + k % 5 * 7), "%s, through Arrow: %s", what, er);
+        CHECK(both(what, NULL) == 1, "%s, through Arrow", what);
+        g_same(what, &g, 0, g.rows);
         g_free(&g);
     }
     if (strchr(of, 'l')) for (int f = 1; f < 5; f++) { GSet g; g_make(&g, 1, 100000, 400000, W5G_PAIRS, f, f == 1, 0); CHECK(!put(&g.in, 1, 1), "large: %s", er); CHECK(both("large", NULL) == 1, "large"); g_same("large", &g, 0, 1); g_free(&g); }

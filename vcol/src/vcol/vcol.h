@@ -2001,6 +2001,7 @@ uint32_t w5set_nfiles(const W5Many *s);
 W5R *w5set_file(W5Many *s, uint32_t k, uint64_t *first_row);
 uint64_t w5set_rows(const W5Many *s);
 uint32_t w5set_ncols(const W5Many *s);
+uint32_t w5set_dtype(const W5Many *s, uint32_t col);                                    /* the type of the column, 0: no such column */
 const uint8_t *w5set_col_name(const W5Many *s, uint32_t col, uint32_t *len);
 uint32_t w5set_col_dtype(const W5Many *s, uint32_t col);
 int64_t w5set_find_name(const W5Many *s, const uint8_t *name, uint32_t len);
