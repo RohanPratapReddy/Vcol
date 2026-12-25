@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int g_pass = 0, g_fail = 0;
 static char g_dir[256];
@@ -2597,6 +2601,78 @@ static void test_reading_beside_writers(void) {
     }
     free(x); free(y);
 }
+/* batches that are read ahead: the same rows, sizes and errors as with one thread; jumps, an early end, another use of the table in between, a child process */
+static void test_read_ahead(void) {
+    enum { N = 400000 };
+    char p[512], e[512] = ""; tpath(p, sizeof p, "ahead.vcol"); int64_t *x = (int64_t *)malloc(N * 8); uint64_t *te = (uint64_t *)malloc(N * 8), tn = 0; uint8_t *tb = (uint8_t *)malloc(N * 24ull), *ok = (uint8_t *)malloc(N);
+    for (int i = 0; i < N; i++) { x[i] = (int64_t)(rng() >> 20); ok[i] = rng() % 9 != 0; tn += (uint64_t)snprintf((char *)tb + tn, 24, "t%llu", (unsigned long long)(rng() % 100000000)); te[i] = tn; }
+    W5In in[2] = {mk_num("x", 'i', 8, x, N, ok), {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .bytes = tb, .ends = te, .rows = N}}; W5Write w; w5_write_defaults(&w); CHECKF(w5_write(p, in, 2, &w, e, sizeof e) == 0, "%s", e);
+    for (int k = 0; k < 12; k++) {
+        W5Many *s[2]; W5Scan *sc[2];
+        W5ScanOpt o = {.batch_rows = k % 3 == 2 ? 0 : 50000 + rng() % 30000, .batch_bytes = k % 3 == 1 ? 700000 : 0, .start = k % 4 == 3 ? 12345 : 0, .count = k % 4 == 3 ? 300000 : 0};
+        for (int z = 0; z < 2; z++) { o.threads = z ? 2 + k % 7 : 1; CHECKF((s[z] = w5set_open(p, 2, e, sizeof e)) && (sc[z] = w5scan_open_opt(s[z], &o, e, sizeof e)), "%s", e); }
+        for (int turn = 0;; turn++) {
+            W5Val a[2], b[2], one; uint64_t n, m; int r = w5scan_next(sc[0], a, &n, e, sizeof e), q = w5scan_next(sc[1], b, &m, e, sizeof e);
+            CHECKF(r == q && n == m && r >= 0, "round %d batch %d: %d rows, not %d: %s", k, turn, (int)m, (int)n, e); if (!r) break;
+            CHECK(!memcmp(a[0].data, b[0].data, n * 8) && !memcmp(a[0].valid, b[0].valid, n) && a[1].ends[n - 1] == b[1].ends[n - 1] && !memcmp(a[1].bytes, b[1].bytes, a[1].ends[n - 1]) && !memcmp(a[1].ends, b[1].ends, n * 8), "the values of a batch");
+            uint64_t *i0 = (uint64_t *)malloc(n * 8), *i1 = (uint64_t *)malloc(n * 8); CHECK(w5scan_rows(sc[0], i0) == n && w5scan_rows(sc[1], i1) == n && !memcmp(i0, i1, n * 8), "the numbers of the rows"); free(i0); free(i1);
+            uint64_t at = rng() % N; CHECKF(!w5set_values(s[1], 0, at, 1, &one, e, sizeof e) && (!ok[at] || !memcmp(one.data, &x[at], 8)), "the table beside its scan: %s", e); w5v_free(&one);
+            for (int c = 0; c < 2; c++) { w5v_free(&a[c]); w5v_free(&b[c]); }
+            if (turn == 3 && k % 3 != 1) { uint64_t to = rng() % N; w5scan_seek(sc[0], to); w5scan_seek(sc[1], to); }
+            if (turn == 5 && k % 5 == 4) break;                      /* the end comes while the next batch is under way */
+        }
+        for (int z = 0; z < 2; z++) { w5scan_close(sc[z]); w5set_close(s[z]); }
+    }
+#ifndef _WIN32
+    { /* a child: the thread that reads ahead is not in it */
+        W5Many *s = w5set_open(p, 2, e, sizeof e); W5ScanOpt o = {.batch_rows = 40000, .threads = 4}; W5Scan *sc = w5scan_open_opt(s, &o, e, sizeof e); W5Val v[2]; uint64_t n, at = 0; int good = 1, st = 0;
+        for (int k = 0; k < 4; k++) { CHECK(w5scan_next(sc, v, &n, e, sizeof e) == 1, "next"); at += n; w5v_free(&v[0]); w5v_free(&v[1]); }
+        pid_t c = fork(); if (!c) alarm(60);
+        while (w5scan_next(sc, v, &n, e, sizeof e) == 1) { for (uint64_t r = 0; r < n; r++) good &= !ok[at + r] || ((int64_t *)(void *)v[0].data)[r] == x[at + r]; at += n; w5v_free(&v[0]); w5v_free(&v[1]); }
+        good &= at == N;
+        if (!c) { w5scan_close(sc); w5set_close(s); _exit(good ? 0 : 1); }
+        w5scan_close(sc); w5set_close(s); CHECK(waitpid(c, &st, 0) == c && st == 0 && good, "a scan that goes on in a parent and its child");
+    }
+#endif
+    { /* damage in the middle: the batches before it come, then the error, every time */
+        FILE *f = fopen(p, "r+b"); fseek(f, 0, SEEK_END); long size = ftell(f); uint8_t z[64]; memset(z, 0x5A, sizeof z); fseek(f, size / 4, SEEK_SET); fwrite(z, 1, sizeof z, f); fclose(f);
+        int got[2] = {0, 0}, end[2]; char why[2][512] = {"", ""};
+        for (int q = 0; q < 2; q++) { W5Many *s = w5set_open(p, 2, e, sizeof e); if (!s) { end[q] = -2; continue; } W5ScanOpt o = {.batch_rows = 40000, .threads = q ? 4 : 1}; W5Scan *sc = w5scan_open_opt(s, &o, e, sizeof e); W5Val v[2]; uint64_t n; while ((end[q] = w5scan_next(sc, v, &n, why[q], 512)) == 1) { got[q]++; w5v_free(&v[0]); w5v_free(&v[1]); } w5scan_close(sc); w5set_close(s); }
+        CHECKF(end[0] < 0 && end[0] == end[1] && got[0] == got[1] && !strcmp(why[0], why[1]), "damage: %d batches and '%s', with threads %d and '%s'", got[0], why[0], got[1], why[1]);
+    }
+    free(x); free(te); free(tb); free(ok);
+}
+/* a new table in many batches, written behind: the same bytes as with one thread; what is wrong is said by the end, and an end before the end leaves nothing */
+static uint8_t *whole_file(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); *n = 0; if (!f) return NULL; fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); rewind(f); uint8_t *b = (uint8_t *)malloc(*n + 1); if (fread(b, 1, *n, f) != *n) *n = 0; fclose(f); return b; }
+static void test_write_behind(void) {
+    enum { N = 600000, M = 7000 };
+    char p[2][512], e[512] = ""; int64_t *x = (int64_t *)malloc(N * 8); uint64_t *te = (uint64_t *)malloc(M * 8); uint8_t *tb = (uint8_t *)malloc(M * 24), *ok = (uint8_t *)malloc(N); uint32_t *codes = (uint32_t *)malloc(N * 4);
+    for (int i = 0; i < N; i++) { x[i] = (int64_t)(rng() >> 30); ok[i] = rng() % 5 != 0; codes[i] = (uint32_t)(rng() % 3); }
+    uint64_t le[3] = {1, 3, 6};
+    for (int k = 0; k < 8; k++) {
+        W5StreamOpt so = {.batch_rows = k % 2 ? 0 : 60000 + rng() % 50000, .batch_bytes = k % 2 ? 1500000 : 0}; uint64_t seed = rng(), total[2] = {0, 0}, sum = 0;
+        for (int z = 0; z < 2; z++) {
+            snprintf(p[z], 512, "%s/behind%d.vcol", g_dir, z); remove(p[z]); W5Write w; w5_write_defaults(&w); w.threads = z ? 2 + k : 1; W5StreamWriter *sw = w5sw_open_opt(p[z], &w, &so, e, sizeof e); CHECKF(sw != NULL, "%s", e);
+            sum = 0;
+            for (int at = 0, t = 0; at + M <= N; t++) {
+                int n = 1 + (int)((seed >> (t % 40)) % M); uint64_t tn = 0; for (int i = 0; i < n; i++) { tn += (uint64_t)snprintf((char *)tb + tn, 24, "%lld", (long long)(x[at + i] % 9999)); te[i] = tn; }
+                W5In in[3] = {mk_num("x", 'i', 8, x + at, (uint64_t)n, t % 3 ? ok + at : NULL), {.name = (const uint8_t *)"t", .name_len = 1, .kind = W5I_TEXT, .bytes = tb, .ends = te, .rows = (uint64_t)n},
+                              {.name = (const uint8_t *)"l", .name_len = 1, .kind = W5I_LABELS, .codes = codes + at, .lbytes = (const uint8_t *)"abbccc", .lends = le, .nlevels = 3, .rows = (uint64_t)n, .ordered = 0}};
+                CHECKF(w5sw_push(sw, in, 3, e, sizeof e) == 0, "push: %s", e); memset(tb, 'z', (size_t)tn); at += n; sum += (uint64_t)n;      /* the caller's memory is his again */
+                CHECKF(w5sw_rows(sw, NULL) == sum, "%d rows", (int)w5sw_rows(sw, NULL)); if (t == 20) CHECKF(w5sw_flush(sw, e, sizeof e) == 0, "flush: %s", e);
+            }
+            CHECKF(w5sw_finish(sw, &total[z], e, sizeof e) == 0 && total[z] == sum, "finish: %s", e);
+        }
+        size_t a, b; uint8_t *f = whole_file(p[0], &a), *g = whole_file(p[1], &b); CHECKF(a > 100000 && a == b && !memcmp(f, g, a), "round %d: %d and %d bytes, not the same", k, (int)a, (int)b); free(f); free(g);
+    }
+    for (int k = 0; k < 3; k++) {                                    /* a code without a name: found when the batch is written */
+        snprintf(p[0], 512, "%s/never%d.vcol", g_dir, k); W5Write w; w5_write_defaults(&w); w.threads = 4; W5StreamOpt so = {.batch_rows = 200000}; W5StreamWriter *sw = w5sw_open_opt(p[0], &w, &so, e, sizeof e); int bad = 0;
+        for (int at = 0; at < N && !bad; at += 100000) { codes[250000] = k < 2 ? 77 : 1; W5In in[2] = {mk_num("x", 'i', 8, x + at, 100000, NULL), {.name = (const uint8_t *)"l", .name_len = 1, .kind = W5I_LABELS, .codes = codes + at, .lbytes = (const uint8_t *)"abbccc", .lends = le, .nlevels = 3, .rows = 100000}}; bad = w5sw_push(sw, in, 2, e, sizeof e) != 0; if (k == 1 && at == 200000) break; }
+        if (k < 2) { CHECK(w5sw_finish(sw, NULL, e, sizeof e) < 0, "a bad batch was taken"); } else w5sw_abort(sw);
+        size_t a; uint8_t *f = whole_file(p[0], &a); CHECK(!f, "a table that never came to its end has a file");
+    }
+    free(x); free(te); free(tb); free(ok); free(codes);
+}
 static void test_streams_arrow(void) {
     char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "sa.vcol"); tpath(q, sizeof q, "sa2.vcol");
     MTab t = st_table(500, 7); W5Write w; w5_write_defaults(&w);
@@ -2860,6 +2936,8 @@ int main(int argc, char **argv) {
     run_test("streams_model", test_streams_model);
     run_test("many_changes", test_many_changes);
     run_test("reading_beside_writers", test_reading_beside_writers);
+    run_test("read_ahead", test_read_ahead);
+    run_test("write_behind", test_write_behind);
     run_test("streams_arrow", test_streams_arrow);
     run_test("streams_pieces", test_streams_pieces);
     run_test("streams_edges", test_streams_edges);

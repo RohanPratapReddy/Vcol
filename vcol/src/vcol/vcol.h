@@ -2272,6 +2272,8 @@ uint64_t w5blob_size(const W5Blob *b);
 void w5blob_close(W5Blob *b);
 
 /* Writing in batches of any size: rows are gathered and written once batch_rows or batch_bytes are waiting. What the options point to must live until the end.
+ * NEW: with 2 threads or more a full batch is written while the caller gathers the next one, so up to two batches are in memory, and what goes wrong is said by a later call,
+ *   w5sw_flush or w5sw_finish at the latest. The bytes are the same.
  * NEW: the table appears under its name at w5sw_finish, all at once; until then, and after w5sw_abort or a failure, a file of that name stays as it was.
  * APPEND, UPSERT, UPDATE: what has been written out stays, each time as one change (with versioned = 1: one version). Append to a path without a file makes a new table.
  *   Of rows with one key (upsert) or number (update) the last one pushed counts. DELETE: all numbers mean the table as it is at the start; the rows go at w5sw_finish, together */

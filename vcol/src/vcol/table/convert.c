@@ -337,6 +337,9 @@ struct W5Scan {
     int threads;
     uint64_t *sum, wstart, wend;                /* with batch_bytes: bytes of the rows wstart .. of the window, added up */
     uint64_t *seen, *seen_rows;                 /* of every column: bytes and rows read so far, for types whose size is not known before reading */
+    /* reading ahead: from the third batch in a row on, the next one is read while the caller works on the last. Until later_end only that work touches use, sum, wstart, wend and seen */
+    W5Many *use, *own;                          /* use: the handle that reads. own: one more on the same state, because the caller may use s in the meantime */
+    Later *later; W5Val *next; uint64_t next_rows; int next_rc, calls; char why[400];
 };
 static inline void csv_cell(WJBuf *o, const uint8_t *p, uint64_t n, int escape) {
     int q = n && (p[0] == ' ' || p[n - 1] == ' ' || memchr(p, ',', n) || memchr(p, '"', n) || memchr(p, '\n', n) || memchr(p, '\r', n));
@@ -1224,8 +1227,17 @@ static uint64_t val_bytes(const W5Val *v) {
     free(x);
     return n * (uint64_t)v->w;
 }
+/* the batch that was read ahead goes: the scan ends, or goes on somewhere else */
+static void scan_forget(W5Scan *sc) {
+    if (!sc->later) return;
+    if (later_end(sc->later)) { if (sc->next_rc == 1) for (uint32_t k = 0; k < sc->nc; k++) w5v_free(&sc->next[k]); }
+    else { sc->own = NULL; sc->next = NULL; sc->sum = NULL; }        /* after a fork: who knows how far it was */
+    sc->later = NULL; sc->calls = 0;
+}
 void w5scan_close(W5Scan *sc) {
     if (!sc) return;
+    scan_forget(sc);
+    w5set_close(sc->own); free(sc->next);
     if (!--sc->s->scans) while (sc->s->ntwin) w5set_close(sc->s->twin[--sc->s->ntwin]);
     free(sc->cols); free(sc->ids); free(sc->sum); free(sc->seen); free(sc->seen_rows);
     free(sc);
@@ -1237,7 +1249,7 @@ W5Scan *w5scan_open_opt(W5Many *s, const W5ScanOpt *o, char *err, size_t errlen)
     W5Scan *sc = (W5Scan *)edit_xcalloc(sizeof *sc);
     sc->cols = (uint32_t *)edit_xcalloc((nc + 1) * 4ull);
     sc->seen = (uint64_t *)edit_xcalloc((nc + 1) * 8ull); sc->seen_rows = (uint64_t *)edit_xcalloc((nc + 1) * 8ull);
-    sc->s = s; sc->nc = nc; sc->threads = o->threads; s->scans++;
+    sc->s = sc->use = s; sc->nc = nc; sc->threads = o->threads; s->scans++;
     sc->batch_rows = o->batch_rows ? o->batch_rows : 65536; sc->batch_bytes = o->batch_bytes;
     for (uint32_t i = 0; i < nc; i++) {
         sc->cols[i] = o->nc && o->cols ? o->cols[i] : i;
@@ -1260,7 +1272,7 @@ W5Scan *w5scan_open(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t batch
 }
 /* adds the bytes of column k in rows pos .. pos + n: from the ends of texts and files, else what a row took so far */
 static int scan_sizes(W5Scan *sc, uint32_t k, uint64_t n, uint64_t *add, char *err, size_t errlen) {
-    W5Many *s = sc->s;
+    W5Many *s = sc->use;
     uint32_t col = sc->cols[k], d = w5set_col_dtype(s, col);
     if (!sc->seen_rows[k]) {
         W5Val v;
@@ -1321,18 +1333,47 @@ static int scan_cut(W5Scan *sc, uint64_t *rows, char *err, size_t errlen) {
     return 1;
 }
 static void scan_done(W5Scan *sc, uint64_t rows) { sc->first = sc->pos; sc->got = rows; sc->pos += rows; }
-int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen) {
-    if (!sc || !outs || !got_rows) return edit_fail(err, errlen, "invalid argument");
-    uint64_t n;
-    *got_rows = 0;
-    int more = scan_cut(sc, &n, err, errlen);
+static int scan_read(W5Scan *sc, W5Val *outs, uint64_t *n, char *err, size_t errlen) {
+    int more = scan_cut(sc, n, err, errlen);
     if (more <= 0) return more;
     memset(outs, 0, sc->nc * sizeof *outs);
-    if (sc->ids ? picked_rows(sc->s, sc->cols, sc->nc, sc->ids + sc->pos, n, sc->threads, outs, err, errlen)
-                : w5set_read_columns(sc->s, sc->cols, sc->nc, sc->pos, n, sc->threads, outs, err, errlen)) return -1;
+    return (sc->ids ? picked_rows(sc->use, sc->cols, sc->nc, sc->ids + sc->pos, *n, sc->threads, outs, err, errlen)
+                    : w5set_read_columns(sc->use, sc->cols, sc->nc, sc->pos, *n, sc->threads, outs, err, errlen)) ? -1 : 1;
+}
+static void scan_ahead(void *p) { W5Scan *sc = (W5Scan *)p; sc->why[0] = 0; sc->next_rc = scan_read(sc, sc->next, &sc->next_rows, sc->why, sizeof sc->why); }
+#define AHEAD_LEAST (256u << 10)                                     /* bytes of a batch: below it another thread takes longer to wake up than to read */
+static void scan_begin(W5Scan *sc, const W5Val *last) {
+    const int threads = threads_for(sc->threads);
+    if (threads < 2 || ++sc->calls < 2 || sc->pos >= sc->end || !sc->s->path || sc->s->rfd == -2) return;
+    if (!sc->own) {
+        uint64_t bytes = 0;
+        for (uint32_t k = 0; k < sc->nc; k++) bytes += val_bytes(&last[k]);
+        if (bytes < AHEAD_LEAST) return;
+        if (!(sc->own = box_again(sc->s))) { sc->calls = INT_MIN; return; }      /* the file is another one by now: s goes on alone */
+        sc->own->scans++;                                            /* it keeps its handles from batch to batch */
+        sc->next = (W5Val *)edit_xcalloc((sc->nc + 1) * sizeof *sc->next);
+    }
+    sc->use = sc->own;
+    sc->later = later_begin(threads, scan_ahead, sc);
+}
+int w5scan_next(W5Scan *sc, W5Val *outs, uint64_t *got_rows, char *err, size_t errlen) {
+    if (!sc || !outs || !got_rows) return edit_fail(err, errlen, "invalid argument");
+    uint64_t n = 0;
+    int more;
+    *got_rows = 0;
+    if (sc->later && later_end(sc->later)) {
+        n = sc->next_rows; more = sc->next_rc;
+        if (more == 1) memcpy(outs, sc->next, sc->nc * sizeof *outs); else if (more < 0) edit_fail(err, errlen, "%s", sc->why);
+        sc->later = NULL; sc->use = sc->s;
+    } else {
+        if (sc->later) { sc->own = NULL; sc->next = NULL; sc->sum = NULL; sc->later = NULL; sc->use = sc->s; sc->calls = 0; }      /* after a fork: see scan_forget */
+        more = scan_read(sc, outs, &n, err, errlen);
+    }
+    if (more <= 0) return more;
     for (uint32_t k = 0; k < sc->nc && sc->batch_bytes; k++) { sc->seen[k] += val_bytes(&outs[k]); sc->seen_rows[k] += n; }
     scan_done(sc, n);
     *got_rows = n;
+    scan_begin(sc, outs);
     return 1;
 }
 uint64_t w5scan_rows(const W5Scan *sc, uint64_t *out) {
@@ -1340,6 +1381,8 @@ uint64_t w5scan_rows(const W5Scan *sc, uint64_t *out) {
     return sc->got;
 }
 void w5scan_seek(W5Scan *sc, uint64_t row) {
+    scan_forget(sc);
+    sc->use = sc->s; sc->calls = 0;
     if (sc->ids) { uint64_t lo = 0, hi = sc->end; while (lo < hi) { uint64_t mid = lo + (hi - lo) / 2; if (sc->ids[mid] < row) lo = mid + 1; else hi = mid; } row = lo; }
     sc->pos = row < sc->end ? row : sc->end;
     sc->first = sc->pos; sc->got = 0;
@@ -1440,8 +1483,12 @@ struct W5StreamWriter {
     SwCol *c; uint32_t nc; uint64_t rows;       /* waiting rows */
     box_Buf ids;                                /* their numbers (update), all numbers (delete) */
     uint64_t written; int started, failed, open;
+    /* writing behind, for a new table only (nobody sees it before the end): a full batch is written while the caller gathers the next one */
+    Later *later; struct W5StreamWriter *back;  /* back: a writer with the batch that is on its way; without one its c is spare */
+    int back_rc; uint64_t back_rows; char why[400];
 };
 static void sw_drop(W5StreamWriter *sw) {
+    if (sw->back) { sw_drop(sw->back); free(sw->back); sw->back = NULL; }      /* the batch on its way was waited for */
     for (uint32_t k = 0; k < sw->nc; k++) {
         SwCol *c = &sw->c[k];
         free(c->text.p); free(c->valid.p); free(c->data.p); free(c->ends.p); free(c->shapes.p); free(c->data2.p); free(c->shapes2.p); free(c->names.p); free(c->lends.p); free(c->part);
@@ -1482,6 +1529,8 @@ W5StreamWriter *w5sw_open_opt(const char *path, const W5Write *opts, const W5Str
 }
 W5StreamWriter *w5sw_open(const char *path, const W5Write *opts, char *err, size_t errlen) { return w5sw_open_opt(path, opts, NULL, err, errlen); }
 static void sw_free(W5StreamWriter *sw) {
+    if (sw->later && !later_end(sw->later)) sw->back = NULL;         /* 0: a child after fork, what the thread of the parent had is lost */
+    sw->later = NULL;
     sw_drop(sw);
     if (sw->tmp) {
         char *l = (char *)edit_xmalloc(strlen(sw->tmp) + 8);
@@ -1555,7 +1604,7 @@ static int sw_ready(W5StreamWriter *sw, char *err, size_t errlen) {
     if (sw->open) return edit_fail(err, errlen, "a row is still open: w5sw_end first");
     return 0;
 }
-static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
+static int sw_write(W5StreamWriter *sw, char *err, size_t errlen) {
     static const uint8_t none[8];
     if (!sw->rows) return 0;
 #define OR(x) ((x).p ? (x).p : none)
@@ -1578,7 +1627,38 @@ static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
     sw_empty(sw);
     return rc;
 }
-int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen) { return sw_ready(sw, err, errlen) ? -1 : sw_out(sw, err, errlen); }
+static void sw_head(SwCol *c, const W5In *b);
+static void sw_behind(void *p) { W5StreamWriter *sw = (W5StreamWriter *)p; sw->why[0] = 0; sw->back_rc = sw_write(sw, sw->why, sizeof sw->why); }
+/* waits for the batch that is on its way */
+static int sw_wait(W5StreamWriter *sw, char *err, size_t errlen) {
+    if (!sw->later) return 0;
+    W5StreamWriter *b = sw->back;
+    const int here = later_end(sw->later);
+    sw->later = NULL; sw->back_rows = 0;
+    if (!here) { sw->back = NULL; sw->failed = 1; return edit_fail(err, errlen, "this process is a child of the one that was writing"); }
+    sw->started = b->started; sw->written = b->written;
+    if (b->back_rc) { sw->failed = 1; return edit_fail(err, errlen, "%s", b->why); }
+    return 0;
+}
+#define BEHIND_LEAST (1u << 20)                                      /* bytes of a batch: a smaller one is written here and now */
+static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
+    if (sw_wait(sw, err, errlen)) return -1;
+    const int threads = threads_for(sw->opts.threads);
+    if (sw->o.mode != W5SW_NEW || threads < 2 || w5_sink || !sw->rows || sw_bytes(sw) < BEHIND_LEAST) return sw_write(sw, err, errlen);
+    W5StreamWriter *b = sw->back;
+    if (!b) {
+        b = sw->back = (W5StreamWriter *)edit_xcalloc(sizeof *b);
+        b->c = (SwCol *)edit_xcalloc(sw->nc * sizeof *b->c); b->nc = sw->nc;
+        for (uint32_t k = 0; k < sw->nc; k++) { sw_head(&b->c[k], &sw->c[k].h); b->c[k].vary = sw->c[k].vary; b->c[k].vary2 = sw->c[k].vary2; }
+    }
+    SwCol *mine = b->c;                                              /* the rows change hands, not their bytes */
+    b->path = sw->path; b->tmp = sw->tmp; b->key = sw->key; b->opts = sw->opts; b->o = sw->o; b->started = sw->started; b->written = sw->written; b->failed = 0;
+    b->c = sw->c; b->rows = sw->back_rows = sw->rows;
+    sw->c = mine; sw->rows = 0;
+    sw->later = later_begin(threads, sw_behind, b);
+    return 0;
+}
+int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen) { return sw_ready(sw, err, errlen) || sw_out(sw, err, errlen) ? -1 : sw_wait(sw, err, errlen); }
 
 static int same_bytes(const void *a, uint64_t an, const void *b, uint64_t bn) { return an == bn && (!an || !memcmp(a, b, an)); }
 static int same_arr(const W5Arr *a, const W5Arr *b, int vary) {
@@ -1685,14 +1765,14 @@ static int sw_push(W5StreamWriter *sw, const uint64_t *ids, uint64_t nids, const
     }
     if (!same && sw->nc && sw->o.mode != W5SW_UPDATE) return edit_fail(err, errlen, "%u columns, the rows before had %u", nc, sw->nc);
     if (same < 2) {
-        if (sw_out(sw, err, errlen)) return -1;
+        if (sw_out(sw, err, errlen) || sw_wait(sw, err, errlen)) return -1;
         sw_drop(sw);
         sw->c = (SwCol *)edit_xcalloc(nc * sizeof *sw->c); sw->nc = nc;
         for (uint32_t k = 0; k < nc; k++) sw_head(&sw->c[k], &in[k]);
     }
     uint64_t bytes = 0;
     for (uint32_t k = 0; k < nc; k++) bytes += sw_size(&in[k]);
-    if (!sw->rows && !hold && (n >= sw->o.batch_rows || bytes >= sw->o.batch_bytes)) return sw_emit(sw, in, nc, ids, err, errlen);      /* large enough as it is: no copy */
+    if (!sw->rows && !hold && (n >= sw->o.batch_rows || bytes >= sw->o.batch_bytes)) return sw_wait(sw, err, errlen) ? -1 : sw_emit(sw, in, nc, ids, err, errlen);      /* large enough as it is: no copy */
     for (uint32_t k = 0; k < nc; k++) if (sw_rows(&sw->c[k], &in[k], sw->rows, err, errlen)) { sw->failed = 1; return -1; }
     if (ids) box_put(&sw->ids, ids, n * 8);
     sw->rows += n;
@@ -1746,7 +1826,7 @@ int w5sw_push_scan(W5StreamWriter *sw, W5Scan *sc, char *err, size_t errlen) {
     free(v); free(in);
     return more;
 }
-uint64_t w5sw_rows(const W5StreamWriter *sw, uint64_t *waiting) { if (waiting) *waiting = sw->rows; return sw->written + sw->rows; }
+uint64_t w5sw_rows(const W5StreamWriter *sw, uint64_t *waiting) { if (waiting) *waiting = sw->rows; return sw->written + sw->back_rows + sw->rows; }
 int w5sw_finish(W5StreamWriter *sw, uint64_t *total_rows, char *err, size_t errlen) {
     if (total_rows) *total_rows = 0;
     if (!sw) return edit_fail(err, errlen, "invalid argument");

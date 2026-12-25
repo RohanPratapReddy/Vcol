@@ -188,7 +188,7 @@ static int c_replica(CArgs *a) {
     if (a->n > 1 && a->n - 2 != sub[k].args) return c_usage("vcol replica FILE %s %s", what, sub[k].use);
     if (k == 2) return c_rep_serve(file, a->pos[2]);
     if (k == 3) return c_rep_follow(file, a->pos[2], a->pos[3]);
-    if (k != 3 && vu_exists(c_path(file)) <= 0) return c_say(VU_E_NOTFOUND, "%s: there is no such file", file);
+    if (k != 3 && k != 6 && vu_exists(c_path(file)) <= 0) return c_say(VU_E_NOTFOUND, "%s: there is no such file", file);
     if (k == 0) {
         WJBuf b = {NULL, 0, 0};
         if (!(r = vrep_status(c_path(file), &b, err, sizeof err))) c_json_line(&b);

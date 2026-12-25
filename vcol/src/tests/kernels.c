@@ -213,7 +213,7 @@ static void deep_piece(uint64_t k, void *p) {
     if (d->seen && ++d->seen[k] != 1) v9_atomic_fetch_add_u64(d->sum, 1ull << 40);
     if (d->depth) { Deep e = *d; e.depth--; e.seen = NULL; w5_map(5, 7, deep_piece, &e); return; }
     const uint64_t now_in = v9_atomic_fetch_add_u64(d->in, 1) + 1;
-    for (uint64_t t = v9_atomic_load_u64(d->top); now_in > t; t = v9_atomic_load_u64(d->top)) v9_atomic_fetch_add_u64(d->top, now_in - t);      /* at least the largest */
+    for (uint64_t t = v9_atomic_load_u64(d->top); now_in > t && !__atomic_compare_exchange_n(d->top, &t, now_in, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);) {}      /* the largest */
     volatile uint64_t x = k; for (int q = 0; q < 300; q++) x = x * 7 + 1;
     v9_atomic_fetch_add_u64(d->in, (uint64_t)-1);
     v9_atomic_fetch_add_u64(d->sum, 1);
@@ -233,6 +233,7 @@ static void *pool_caller(void *p) {
 }
 static void hand_part(void *p, uint32_t k, int me) { uint64_t (*own)[2] = (uint64_t (*)[2])p; own[me][0] += k; own[me][1]++; }      /* no lock: a hand is never used twice at a time */
 static int let_seen[64]; static void let_piece(uint64_t k, void *p) { (void)p; let_seen[k] = threads_for(0); }
+static void later_piece(void *p) { w5_map(threads_for(0), 50, deep_piece, p); }
 static void t_pool(void) {
     pthread_t t[6]; int up = 0;
     for (; up < 6; up++) if (pthread_create(&t[up], NULL, pool_caller, (void *)(uintptr_t)(up + 1))) break;
@@ -241,12 +242,20 @@ static void t_pool(void) {
     checks += 1050; OK(!pool_bad, "%llu jobs with a piece missing or done twice", (unsigned long long)pool_bad);
     for (int r = 0; r < 200; r++) { uint64_t own[8][2] = {{0}}, a = 0, b = 0; spread_work(8, 500, hand_part, own); for (int k = 0; k < 8; k++) { a += own[k][0]; b += own[k][1]; } OK(a == 500 * 499 / 2 && b == 500, "parts by hand"); }
     uint64_t in = 0, top = 0, sum = 0; Deep d = {NULL, 2, &in, &top, &sum};
-    w5_map(3, 40, deep_piece, &d); OK(sum == 40 * 49 && top <= 6, "3 threads became %llu", (unsigned long long)top);
+    w5_map(3, 40, deep_piece, &d); OK(sum == 40 * 49 && top <= 3, "3 threads became %llu", (unsigned long long)top);
     const int was = threads_let(3); w5_map(4, 64, let_piece, NULL); threads_let(was);
     int same = 1; for (int k = 0; k < 64; k++) same &= let_seen[k] == 3;
     OK(same, "a limit does not reach the helpers");
     OK(threads_for(5) == 5 && threads_for(1000) == THREADS_MOST, "the number of the call");
     v9_set_thread_limit(2); OK(threads_for(0) == 2, "v9_set_thread_limit"); v9_set_thread_limit(0);
+    for (int r = 0; r < 400; r++) {                                  /* work that goes on while its owner does something else, and what is inside it */
+        uint64_t x[3] = {0}, y[3] = {0}, z[3] = {0}, own = 0; Deep w[3]; Later *l[3]; const int n = 1 + r % 3, t = 1 + r % 5;
+        for (int k = 0; k < n; k++) { w[k] = (Deep){NULL, 1, &x[k], &y[k], &z[k]}; l[k] = later_begin(t, later_piece, &w[k]); }
+        if (r % 4 == 1) sched_yield();
+        if (r % 4 == 2) usleep(200);
+        if (r % 4 == 3) { uint64_t p = 0, q = 0; Deep d2 = {NULL, 1, &p, &q, &own}; w5_map(3, 50, deep_piece, &d2); OK(own == 350, "a job beside work for later"); }
+        for (int k = 0; k < n; k++) OK(later_end(l[k]) == 1 && z[k] == 350 && y[k] <= (uint64_t)t, "work for later: %llu, on %llu of %d threads", (unsigned long long)z[k], (unsigned long long)y[k], t);
+    }
 #ifndef _WIN32
     for (int r = 0; r < 20; r++) {                                   /* a child has no threads of its parent and starts its own */
         const pid_t c = fork();
@@ -260,7 +269,7 @@ static void t_pool(void) {
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 static void bench(const VKernels *k) {
     enum { N = 32768 };
-    static uint8_t in[N * 8 + 64], o[N * 8 + 128]; static uint64_t rows[N + 8]; const uint8_t *pl[8]; volatile uint64_t keep = 0;
+    static uint8_t in[N * 8 + 64], o[N * 8 + 128]; static uint64_t rows[N + 8]; const uint8_t *pl[8]; volatile uint64_t keep = 0; (void)keep;
     printf("-- %s, %d values in cache, GB/s of numbers\n", k->name, N);
 #define T(what, bytes, call) do { double best = 1e9; for (int r = 0; r < 300; r++) { const double t = now(); call; const double e = now() - t; if (e < best) best = e; } printf("  %-22s %6.1f\n", what, (double)(bytes) / best / 1e9); } while (0)
     char nm[40];

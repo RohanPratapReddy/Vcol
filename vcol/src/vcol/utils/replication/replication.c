@@ -1076,6 +1076,14 @@ int vrep_wait(const char *path, const VrepPos *to, uint32_t ms, char *err, size_
     int rc;
     memset(&s, 0, sizeof s); s.fd = s.walfd = -1;
     if (!path || !to) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (!vu_exists(path)) {                                          /* a replica that is new belongs to its group before its copy has come */
+        RpState st;
+        while (!(rc = rp_state_get(path, &st, err, errlen)) && !vu_exists(path)) {
+            if (rp_now() >= end) return vu_fail(err, errlen, VU_E_BUSY, "%s: the copy has not arrived here yet", path);
+            v9_sleep_ms(5);
+        }
+        if (rc) return vu_fail(err, errlen, VU_E_NOTFOUND, "%s: there is no such file", path);
+    }
     while (!(rc = rp_where(path, &s, &at, err, errlen)) && rp_cmp(&at, to) < 0) {
         if (rp_now() >= end) { rc = vu_fail(err, errlen, VU_E_BUSY, "%s: the commit has not arrived here yet", path); break; }
         v9_sleep_ms(5);

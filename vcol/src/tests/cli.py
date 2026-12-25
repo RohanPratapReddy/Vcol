@@ -505,6 +505,9 @@ def replicas(v):
         v("sql", "two.vcol", "INSERT INTO t VALUES (9)", code=PERM)
         v("replica", "two.vcol", "wait", "1.999999.0", "--seconds", "0", code=BUSY)
         v("replica", "two.vcol", "wait", "1.2", code=USAGE)
+        v("replica", "none.vcol", "wait", "1.2.0", "--seconds", "60", code=4)
+        shutil.copy(v.path("two.vcol.repl"), v.path("late.vcol.repl"))
+        v("replica", "late.vcol", "wait", "1.2.0", "--seconds", "0", code=BUSY)
         v("replica", "one.vcol", "serve", os.path.join(v.dir, "s2"), code=BUSY)
     finally:
         for p in run: p.send_signal(signal.SIGTERM)                  # on Windows this ends it at once

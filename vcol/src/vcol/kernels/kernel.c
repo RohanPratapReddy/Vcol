@@ -10,6 +10,8 @@
 #include "threads/threads.c"
 #include "threads/parallel/parallel.h"
 #include "threads/parallel/parallel.c"
+#include "threads/concurrent/concurrent.h"
+#include "threads/concurrent/concurrent.c"
 #include "cpu/cpu.h"
 #include "cpu/cpu.c"
 #include "cpu/intel/intel.h"

@@ -922,6 +922,16 @@ static int ranges_col(W5Many *s, uint32_t col, const W5Range *g, uint64_t ng, W5
 static uint64_t col_weight(W5R *r, uint32_t i) { uint64_t n = r->c[i].rows * r->c[i].width; for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) n += col_weight(r, r->kids[q]); return n; }
 typedef struct { uint64_t weight; uint32_t k; } ColTurn;
 static int col_turn_cmp(const void *a, const void *b) { const ColTurn *x = (const ColTurn *)a, *y = (const ColTurn *)b; return x->weight != y->weight ? (x->weight < y->weight ? 1 : -1) : (x->k > y->k) - (x->k < y->k); }
+/* another handle on the state that s has, or NULL: the file may have been changed or replaced since s was opened, and only the same state will do */
+static W5Many *box_again(const W5Many *s) {
+    V9Stat sb;
+    char e[256];
+    box_verified = 1;
+    W5Many *ls = w5set_open_when(s->path, s->profile, 1, s->ov ? s->ov->version : 0, -1, e, sizeof e);
+    box_verified = 0;
+    if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || path_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
+    return ls;
+}
 typedef struct { const ColTurn *turn; W5Many *s; const uint32_t *cols; const W5Range *g; uint64_t ng; W5Val *outs; uint8_t *done; pthread_mutex_t lock; int rc; char err[256]; } ParColJob;
 static void par_col_job(uint64_t idx, void *p) {
     ParColJob *j = (ParColJob *)p;
@@ -933,14 +943,7 @@ static void par_col_job(uint64_t idx, void *p) {
     int stop = j->rc;
     VCOL_UNLOCK(&j->lock);
     if (stop) { if (ls) w5set_close(ls); return; }
-    if (!ls) {                                                       /* the file may have been changed or replaced since s was opened: only the same state will do */
-        V9Stat sb;
-        box_verified = 1;
-        ls = w5set_open_when(s->path, s->profile, 1, s->ov ? s->ov->version : 0, -1, e, sizeof e);
-        box_verified = 0;
-        if (ls && (ls->ino != s->ino || ls->gen != s->gen || ls->rows != s->rows || ls->ncols != s->ncols || path_stat(s->path, &sb) || (uint64_t)sb.st_ino != s->ino)) { w5set_close(ls); ls = NULL; }
-        if (!ls) return;                                             /* s reads this column itself */
-    }
+    if (!ls && !(ls = box_again(s))) return;                         /* s reads this column itself */
     int r = ranges_col(ls, j->cols[idx], j->g, j->ng, &j->outs[idx], e, sizeof e);
     VCOL_LOCK(&j->lock, "range jobs");
     j->done[idx] = 1;

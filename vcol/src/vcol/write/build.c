@@ -2319,6 +2319,8 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
             if (len > longest) longest = len;
             for (uint32_t q = 0; q < j; q++) { uint64_t qa = q ? in->lends[q - 1] : 0; if (in->lends[q] - qa == len && !memcmp(in->lbytes + qa, in->lbytes + a, len)) return bld_fail(b, "column '%.*s': duplicate level", (int)nl, nm); }
         }
+        for (uint64_t r = 0; r < n; r++) if ((!in->valid || in->valid[r]) && in->codes[r] >= m) return bld_fail(b, "column '%.*s': a code is not one of the levels", (int)nl, nm);
+        if (count(b, at->space, n, nm, nl)) return -1;
         int lw = m <= 256 ? 1 : 2, nlw = longest < 256 ? 1 : longest < 65536 ? 2 : 4;
         WJBuf t = {0};
         wjb_put(&t, "CLB4", 4);
@@ -2326,8 +2328,6 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         wjb_put(&t, hd, 4);
         for (uint32_t j = 0; j < m; j++) { uint64_t a = j ? in->lends[j - 1] : 0, len = in->lends[j] - a; wjb_put(&t, &j, (uint64_t)lw); wjb_put(&t, &len, (uint64_t)nlw); wjb_put(&t, in->lbytes + a, len); }
         wjb_put(&t, "clb4", 4);
-        for (uint64_t r = 0; r < n; r++) if ((!in->valid || in->valid[r]) && in->codes[r] >= m) return bld_fail(b, "column '%.*s': a code is not one of the levels", (int)nl, nm);
-        if (count(b, at->space, n, nm, nl)) { free(t.p); return -1; }
         W5A x = owned(b, n, lw, 'u');
         for (uint64_t r = 0; r < n; r++) w5a_set(x, r, in->valid && !in->valid[r] ? 0 : in->codes[r]);
         Kw kw = {0}; kw.elem = lw == 1 ? 0x50 : 0x51; kw.has_elem = 1; kw.tail = (const uint8_t *)bld_keep(b, t.p); kw.tail_len = (uint32_t)t.n;
