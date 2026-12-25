@@ -203,6 +203,21 @@ AVX2 static uint64_t rangef8_avx2(uint64_t *out, const uint8_t *x, uint64_t n, u
     return m + rangef8_c(out + m, x + 8 * i, n - i, first + i, lo, hi);
 }
 
+/* ---- where texts end */
+AVX2 static int ends_avx2(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus) {
+    uint64_t i = 0;
+    __m256i bad = _mm256_setzero_si256(), last = _mm256_set1_epi64x((long long)before);
+    const __m256i m = _mm256_set1_epi64x((long long)minus);
+    for (; i + 4 <= n; i += 4) {
+        const __m256i v = LOAD4(x + i), p = _mm256_blend_epi32(_mm256_permute4x64_epi64(v, 0x90), _mm256_permute4x64_epi64(last, 0xFF), 3);      /* the value before each */
+        bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_cmpgt_epi64(p, v), v));
+        SAVE4(x + i, _mm256_sub_epi64(v, m));
+        last = v;
+    }
+    if (_mm256_movemask_pd(_mm256_castsi256_pd(bad)) || before >> 63) return 0;
+    return ends_c(x + i, n - i, i ? x[i - 1] + minus : before, minus);
+}
+
 /* ---- UTF-8: the first two bytes of a character decide nearly everything; three tables of 16 name the mistakes that are possible after the high half, the low half
    and before the next high half, and what all three name is one (the method of Keiser and Lemire, "Validating UTF-8 in less than one instruction per byte") */
 enum { U_SHORT = 1, U_LONG = 2, U_OVER3 = 4, U_LARGE = 8, U_SURR = 16, U_OVER2 = 32, U_LARGE8 = 64, U_OVER4 = 64, U_CONTS = 128, U_ANY = U_SHORT | U_LONG | U_CONTS };
@@ -238,7 +253,7 @@ AVX2 static int utf8_avx2(const uint8_t *s, uint64_t n) {
 
 static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; }
 static void vk_avx2(VKernels *k) {
-    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2;
+    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2;
     k->range8 = range8_avx2; k->range16 = range16_avx2; k->range32 = range32_avx2; k->range64 = range64_avx2; k->rangef4 = rangef4_avx2; k->rangef8 = rangef8_avx2;
 }
 #undef AVX2

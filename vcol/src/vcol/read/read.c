@@ -317,7 +317,8 @@ static inline uint8_t *raw(W5R *r, uint32_t i, const uint64_t *start, const uint
     }
     if (rows && c->width > (UINT64_MAX >> 1) / rows) { rd_fail(err, errlen, "too many values"); return NULL; }
     uint64_t len = rows * c->width;
-    uint8_t *out = (uint8_t *)xmalloc(len + 8);
+    uint8_t *out = (uint8_t *)big_alloc(len + 8);
+    if (!out) { rd_fail(err, errlen, "out of memory"); return NULL; }
     if (len && v5_read(r->f, i, start, count, n, out, len, err, errlen)) { free(out); return NULL; }
     if (got) *got = rows;
     return out;
@@ -478,17 +479,7 @@ void w5v_free(W5Val *v) {
 
 /* byte strings (texts, files, skeletons) of rows, with the validity of the column */
 static inline int rd_strings(W5R *r, uint32_t i, uint64_t start, uint64_t count, int utf8, W5Val *o, char *err, size_t errlen) {
-    V5Text t;
-    if (v5_text(r->f, i, start, count, utf8, &t, err, errlen)) return -1;
-    uint64_t size = v5_text_size(t.offsets, t.ids, t.valid, count);
-    o->bytes = (uint8_t *)xmalloc(size + 8);
-    uint64_t *off = (uint64_t *)xmalloc((count + 1) * 8);
-    v5_text_flat(t.offsets, t.data, t.ids, t.valid, count, off, o->bytes);
-    o->ends = (uint64_t *)xmalloc(count * 8 + 8);
-    memcpy(o->ends, off + 1, count * 8);
-    free(off);
-    if (t.valid) { o->valid = (uint8_t *)xmalloc(count + 1); memcpy(o->valid, t.valid, count); }
-    v5_text_free(&t);
+    if (text_rows(r->f, i, start, count, utf8, &o->bytes, &o->ends, &o->valid, err, errlen)) return -1;
     o->kind = W5V_BYTES; o->rows = count;
     return 0;
 }

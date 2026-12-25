@@ -95,6 +95,27 @@ static void t_sums(const VKernels *c, const VKernels *k) {
     c->sums(a, p, n, first, w, dw, zig); k->sums(b, p, n, first, w, dw, zig);
     OK(!memcmp(a, b, (n + 1) * w) && before_ok(a) && before_ok(b), "sums w %u dw %u zig %d n %llu", w, dw, zig, (unsigned long long)n);
 }
+static void t_texts(const VKernels *c, const VKernels *k) {
+    static uint64_t off[302]; static uint8_t valid[25100];
+    const unsigned w = 1u << (rnd() % 3); const uint64_t vals = 1 + rnd() % (w == 1 ? 256 : 300), n = some(), most = rnd() % 4 ? 20 : 200, first = rnd() % 9; uint64_t want = 0;
+    off[0] = first; for (uint64_t i = 0; i < vals; i++) off[i + 1] = off[i] + rnd() % most;
+    uint8_t *d = in_ - off[vals] - 32, *x = in2 - n * w; fill(d, off[vals] + 32);
+    for (uint64_t i = 0; i < n; i++) { const uint32_t v = (uint32_t)(rnd() % vals); memcpy(x + i * w, &v, w); valid[i] = rnd() % 5 != 0; }
+    const uint8_t *ok = rnd() & 1 ? valid : NULL;
+    for (uint64_t i = 0; i < n; i++) { uint32_t v = 0; memcpy(&v, x + i * w, w); if (!ok || ok[i]) want += off[v + 1] - off[v]; }
+    if (want + 32 + 8 * n > ROOM - 64) return;
+    uint8_t *a = place(a_, want + 32, 0), *b = place(b_, want + 32, 0); static uint64_t ea[25100], eb[25100];
+    OK(c->texts(a, ea, off, d, x, w, ok, n) == want && k->texts(b, eb, off, d, x, w, ok, n) == want && !memcmp(a, b, want) && !memcmp(ea, eb, 8 * n) && before_ok(a) && before_ok(b), "texts w %u n %llu", w, (unsigned long long)n);
+    for (int z = 0; n && z < 4; z++) { const uint64_t i = rnd() % n, s = i ? ea[i - 1] : 0; uint32_t v = 0; memcpy(&v, x + i * w, w); OK(ok && !ok[i] ? ea[i] == s : ea[i] - s == off[v + 1] - off[v] && !memcmp(a + s, d + off[v], ea[i] - s), "texts plain"); }
+}
+static void t_ends(const VKernels *c, const VKernels *k) {
+    const uint64_t n = some(), before = rnd() % 1000, minus = rnd() & 1 ? before : 0; uint64_t *a = (uint64_t *)(void *)a_ - n, *b = (uint64_t *)(void *)b_ - n, v = before; int good = 1;
+    for (uint64_t i = 0; i < n; i++) a[i] = v += rnd() % 3 ? rnd() % 100 : 0;
+    if (n && rnd() & 1) { const uint64_t i = rnd() % n; const uint64_t was = a[i], p = i ? a[i - 1] : before; a[i] = rnd() & 1 ? was | 1ull << 63 : p ? p - 1 : 0; good = a[i] >= p && !(a[i] >> 63) && (i + 1 == n || a[i + 1] >= a[i]); }
+    memcpy(b, a, 8 * n);
+    const int x = c->ends(a, n, before, minus), y = k->ends(b, n, before, minus);
+    OK(x == good && y == good && (!good || !memcmp(a, b, 8 * n)), "ends n %llu: %d %d %d", (unsigned long long)n, good, x, y);
+}
 static size_t letter(uint8_t *o, uint32_t v) {
     if (v < 0x80) { o[0] = (uint8_t)v; return 1; }
     if (v < 0x800) { o[0] = (uint8_t)(0xC0 | v >> 6); o[1] = (uint8_t)(0x80 | (v & 63)); return 2; }
@@ -153,6 +174,7 @@ static void bench(const VKernels *k) {
     }
     for (int i = 0; i < 8 * N; i++) in[i] = (uint8_t)(32 + rnd() % 90);
     T("utf8, ASCII", 8 * N, keep += (uint64_t)k->utf8(in, 8 * N));
+    { static uint64_t e[N + 1]; T("ends", 8 * N, keep += (uint64_t)k->ends(e, N, 0, 0)); }
     uint64_t n = 0; while (n < 8 * N) n += letter(in + n, rnd() % 4 ? 97 : 0x4E00 + (uint32_t)(rnd() % 2000));
     T("utf8, mixed", n, keep += (uint64_t)k->utf8(in, n));
 }
@@ -169,7 +191,7 @@ int main(int argc, char **argv) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

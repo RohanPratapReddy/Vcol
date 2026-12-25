@@ -7,21 +7,7 @@ enum { R_VALID = 1, R_ENDS = 2, R_UNITS = 3, R_INDEX = 4, R_UNIQUE = 5 };
 #define TRY(x) do { if (x) goto bad; } while (0)
 
 int v5_utf8(const uint8_t *s, uint64_t n) {
-    for (uint64_t i = 0; i < n;) {
-        if (s[i] < 0x80) {
-            uint64_t w;
-            for (; n - i >= 8; i += 8) { memcpy(&w, s + i, 8); if (w & 0x8080808080808080ull) break; }
-            while (i < n && s[i] < 0x80) i++;
-            continue;
-        }
-        unsigned c = s[i], k = c >= 0xC2 && c <= 0xDF ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
-        if (!k || k >= n - i) return 0;
-        uint32_t v = c & (0x3Fu >> k);
-        for (unsigned j = 1; j <= k; j++) { if ((s[i + j] & 0xC0) != 0x80) return 0; v = v << 6 | (s[i + j] & 0x3F); }
-        if ((k == 2 && (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF))) || (k == 3 && (v < 0x10000 || v > 0x10FFFF))) return 0;
-        i += k + 1;
-    }
-    return 1;
+    return vk()->utf8(s, n);
 }
 
 static inline uint32_t child(V5File *f, uint32_t col, unsigned role) {
@@ -42,7 +28,7 @@ static inline int values(V5File *f, uint32_t col, const uint64_t *start, const u
     if (n >> 40) TFAIL("rows out of range");
     o->values = n;
     from = (uint64_t *)malloc((m + 1) * 8); len = (uint64_t *)malloc((m + 1) * 8);
-    if (!from || !len || !(o->offsets = (uint64_t *)malloc((n + 1) * 8))) TFAIL("out of memory");
+    if (!from || !len || !(o->offsets = (uint64_t *)big_alloc((n + 1) * 8))) TFAIL("out of memory");
     o->offsets[0] = 0;
     for (uint64_t k = 0; k < m; k++) {                                       /* ends in the file -> offsets in the output, run by run */
         uint64_t a = 0, one = 1, before = start[k] - 1, c = count[k], *x = o->offsets + at;
@@ -50,13 +36,13 @@ static inline int values(V5File *f, uint32_t col, const uint64_t *start, const u
         if (!c) continue;
         if (start[k]) TRY(v5_read(f, ends, &before, &one, 1, (uint8_t *)&a, 8, err, errlen));
         TRY(v5_read(f, ends, &start[k], &c, 1, (uint8_t *)x, 8 * c, err, errlen));
-        uint64_t last = a; int bad = 0;
-        for (uint64_t j = 0; j < c; j++) { bad |= x[j] < last; last = x[j]; x[j] = x[j] - a + total; }
-        if (bad || last > u.rows) TFAIL("bad ends column");
+        if (!vk()->ends(x, c, a, a - total)) TFAIL("bad ends column");
+        const uint64_t last = x[c - 1] + (a - total);
+        if (last > u.rows) TFAIL("bad ends column");
         from[k] = a; len[k] = last - a; total += last - a; at += c;
         if (total >> 40) TFAIL("rows out of range");
     }
-    if (!(o->data = (uint8_t *)malloc(total ? total : 1))) TFAIL("out of memory");
+    if (!(o->data = (uint8_t *)big_alloc(total + 32))) TFAIL("out of memory");
     if (total) TRY(v5_read(f, units, from, len, m, o->data, total, err, errlen));
     o->bytes = total;
     free(from); free(len);
@@ -84,7 +70,7 @@ static inline int labels(const uint8_t *b, uint64_t n, const uint8_t *codes, uns
         }
         if (pass) break;
         count = k; bytes = d;
-        o->offsets = (uint64_t *)malloc((count + 1) * 8); o->data = (uint8_t *)malloc(bytes ? bytes : 1);
+        o->offsets = (uint64_t *)malloc((count + 1) * 8); o->data = (uint8_t *)malloc(bytes + 32);
         if (!o->offsets || !o->data) TFAIL("out of memory");
         o->offsets[0] = 0;
     }
@@ -164,6 +150,67 @@ int v5_text(V5File *f, uint32_t col, uint64_t start, uint64_t count, int utf8, V
 bad:
     free(raw); free(ids); free(runs);
     v5_text_free(o);
+    return -1;
+}
+
+/* the same with one value for every row, one after another: bytes, where each row ends, and valid. *ends and *bytes have room for 8 and 32 bytes more */
+static inline int text_rows(V5File *f, uint32_t col, uint64_t start, uint64_t count, int utf8, uint8_t **bytes, uint64_t **ends, uint8_t **valid, char *err, size_t errlen) {
+    V5Text t; V5Col c, x, u; uint8_t *raw = NULL, *out = NULL; uint64_t *e = NULL, size = 0;
+    const uint32_t index = child(f, col, R_INDEX), unique = child(f, col, R_UNIQUE), ok = child(f, col, R_VALID);
+    memset(&t, 0, sizeof t);
+    if (!v5_col(f, col, &c) && c.dtype != 0xE8 && c.dtype != 0xE9 && index != V5_NONE && unique != V5_NONE && !v5_col(f, index, &x) && !v5_col(f, unique, &u) && !x.rank &&
+        (x.width == 1 || x.width == 2 || x.width == 4) && start <= c.rows && count <= c.rows - start && !(count >> 40) && count && count >= u.rows / 4) {
+        /* numbers of a table: they are used as they lie in the file, and the table is read as a whole */
+        const uint64_t zero = 0, all = u.rows; uint8_t any = 0; uint32_t top = 0; V5Col b;
+        if (ok != V5_NONE) {
+            if (v5_col(f, ok, &b) || b.width != 1) TFAIL("bad validity column");
+            if (!(t.valid = (uint8_t *)malloc(count + 1))) TFAIL("out of memory");
+            TRY(v5_read(f, ok, &start, &count, 1, t.valid, count, err, errlen));
+            for (uint64_t r = 0; r < count; r++) any |= t.valid[r];
+            if (any > 1) TFAIL("validity value is not 0 or 1");
+        }
+        if (!(raw = (uint8_t *)malloc(count * x.width))) TFAIL("out of memory");
+        TRY(v5_read(f, index, &start, &count, 1, raw, count * x.width, err, errlen));
+        if (x.width == 1) { uint8_t m = 0; for (uint64_t r = 0; r < count; r++) m = raw[r] > m ? raw[r] : m; top = m; }
+        else if (x.width == 2) for (uint64_t r = 0; r < count; r++) { uint16_t v; memcpy(&v, raw + 2 * r, 2); top = v > top ? v : top; }
+        else for (uint64_t r = 0; r < count; r++) { uint32_t v; memcpy(&v, raw + 4 * r, 4); top = v > top ? v : top; }
+        if (top >= u.rows) TFAIL("an index is out of range");
+        TRY(values(f, unique, &zero, &all, 1, &t, err, errlen));
+        for (uint64_t r = 0; r < count;) {                                   /* a value is shorter than 2^40: 65,536 of them do not wrap around */
+            const uint64_t to = count - r < 65536 ? count : r + 65536;
+            for (; r < to; r++) { const uint32_t k = widen(raw, r, (unsigned)x.width); const uint64_t n = t.offsets[k + 1] - t.offsets[k]; size += t.valid && !t.valid[r] ? 0 : n; }
+            if (size >> 46) TFAIL("too much text");
+        }
+        out = (uint8_t *)big_alloc(size + 32); e = (uint64_t *)big_alloc(count * 8 + 8);
+        if (!out || !e) TFAIL("out of memory");
+        if (utf8) {
+            int bad_start = 0;
+            for (uint64_t k = 0; k < t.values; k++) if (t.offsets[k] < t.bytes) bad_start |= (t.data[t.offsets[k]] & 0xC0) == 0x80;
+            if (bad_start || !v5_utf8(t.data, t.bytes)) TFAIL("text is not UTF-8");
+        }
+        vk()->texts(out, e, t.offsets, t.data, raw, (unsigned)x.width, t.valid, count);
+        *valid = t.valid; t.valid = NULL;
+    } else {
+        int same = 1;
+        if (v5_text(f, col, start, count, utf8, &t, err, errlen)) return -1;
+        if (!t.ids && t.valid) for (uint64_t r = 0; r < count; r++) same &= t.valid[r] || t.offsets[r + 1] == t.offsets[r];
+        if (!t.ids && same) {                                                /* a value for every row already */
+            memmove(t.offsets, t.offsets + 1, count * 8);
+            out = t.data; e = t.offsets; t.data = NULL; t.offsets = NULL;
+        } else {
+            size = v5_text_size(t.offsets, t.ids, t.valid, count);
+            out = (uint8_t *)big_alloc(size + 32); e = (uint64_t *)big_alloc(count * 8 + 8);
+            if (!out || !e) TFAIL("out of memory");
+            v5_text_flat(t.offsets, t.data, t.ids, t.valid, count, e, out);
+            memmove(e, e + 1, count * 8);
+        }
+        *valid = t.valid; t.valid = NULL;
+    }
+    *bytes = out; *ends = e;
+    free(raw); v5_text_free(&t);
+    return 0;
+bad:
+    free(raw); free(out); free(e); v5_text_free(&t);
     return -1;
 }
 

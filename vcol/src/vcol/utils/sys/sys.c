@@ -602,6 +602,16 @@ static inline uint32_t cpu_threads(void) {
     return cpus > 8 ? 8 : (uint32_t)cpus;
 }
 
+/* memory for a large result: one page of 2 MiB costs the system far less than 512 small ones. free() as always */
+static inline void *big_alloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const uintptr_t page = (uintptr_t)2 << 20;
+    if (p && n >= 2 * page) { const uintptr_t a = ((uintptr_t)p + page - 1) & ~(page - 1), b = ((uintptr_t)p + n) & ~(page - 1); if (b > a) { const int e = errno; (void)madvise((void *)a, b - a, MADV_HUGEPAGE); errno = e; } }
+#endif
+    return p;
+}
+
 /* ---- threads */
 typedef struct { void (*f)(uint64_t, void *); void *ctx; uint64_t n; uint64_t next; } Job;
 static inline void *worker(void *p) {

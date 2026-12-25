@@ -72,7 +72,27 @@ static int utf8_c(const uint8_t *s, uint64_t n) {
     }
     return 1;
 }
+/* short values are copied as 32 bytes whatever their length is: that needs no branch that depends on it. The compiler has instructions for copies of 16 */
+static inline uint8_t *text_put(uint8_t *o, const uint8_t *s, uint64_t n) {
+    uint8_t t[32];
+    memcpy(t, s, 32); memcpy(o, t, 32);
+    if (n > 32) memcpy(o + 32, s + 32, n - 32);
+    return o + n;
+}
+static uint64_t texts_c(uint8_t *out, uint64_t *ends, const uint64_t *offsets, const uint8_t *data, const uint8_t *x, unsigned w, const uint8_t *valid, uint64_t n) {
+    uint8_t *o = out;
+#define VK_TEXTS(T) { if (valid) for (uint64_t i = 0; i < n; i++) { T k; memcpy(&k, x + i * sizeof k, sizeof k); if (valid[i]) o = text_put(o, data + offsets[k], offsets[k + 1] - offsets[k]); ends[i] = (uint64_t)(o - out); } \
+                      else for (uint64_t i = 0; i < n; i++) { T k; memcpy(&k, x + i * sizeof k, sizeof k); o = text_put(o, data + offsets[k], offsets[k + 1] - offsets[k]); ends[i] = (uint64_t)(o - out); } }
+    if (w == 1) VK_TEXTS(uint8_t) else if (w == 2) VK_TEXTS(uint16_t) else VK_TEXTS(uint32_t)
+#undef VK_TEXTS
+    return (uint64_t)(o - out);
+}
+static int ends_c(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus) {
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < n; i++) { const uint64_t v = x[i]; bad |= (uint64_t)(v < before) | v >> 63; before = v; x[i] = v - minus; }
+    return !bad;
+}
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
-                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .utf8 = utf8_c};
+                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .utf8 = utf8_c};
 }

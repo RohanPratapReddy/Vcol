@@ -13,6 +13,7 @@
 #endif
 
 enum { FOOT = 72, FIXED_HDR = 344, MAX_STEPS = 255 };
+enum { SPARES = 6, SPARE_MOST = 1 << 21 };           /* this many blocks of memory of at most so many bytes wait for the next chunk */
 enum { KEEP = 63, KEEP_BYTES = 1 << 17, KEEP_ALL = 7 << 17, STRAIGHT = 1 << 15 };
 #define MAX_HEAD (64u << 20)
 #define MAX_META (1u << 30)
@@ -84,6 +85,7 @@ struct V5File {
     uint8_t *ra_buf; uint64_t ra_off, ra_len, ra_cap, ra_win, ra_last_end, ra_advised_end; uint32_t ra_seq, ra_ops;  /* auto-scaling streaming read-ahead */
     ZSTD_DCtx *dctx;
     W5IO io; int has_io;
+    struct { uint8_t *p; uint64_t cap; } spare[SPARES]; uint64_t blob_cap;      /* memory of decoding steps, used again by the next chunk; bytes of blob_own */
     struct V5File **kin; uint32_t nkin;                    /* more handles on the same bytes, one per thread, for large reads */
 };
 
@@ -120,6 +122,7 @@ void v5_close(V5File *f) {
     if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].run); free(f->cols[i].ref); free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
     if (f->parts) for (uint32_t i = 0; i < f->np; i++) { free(f->parts[i].tables); free(f->parts[i].cut); }
     if (f->models) for (uint32_t i = 0; i < f->nm; i++) { free(f->models[i].data); free(f->models[i].cum); free(f->models[i].slot); ZSTD_freeDDict(f->models[i].dd); gsrvt_close(f->models[i].tensor); free(f->models[i].atoms.table); v5o_wave_close(&f->models[i].wave); v5o_sizes_close(&f->models[i].sizes); v5w_close(&f->models[i].words); }
+    for (int k = 0; k < SPARES; k++) free(f->spare[k].p);
     free(f->blob_own); free(f->ra_buf); free(f->owned); free(f->head); free(f->master); free(f->cols); free(f->parts); free(f->models); free(f->clist); free(f->plists);
     free(f->progs); free(f->plens); free(f->pa); ZSTD_freeDCtx(f->dctx); free(f);
 }
@@ -436,7 +439,29 @@ int v5_unpredict(uint8_t *out, const uint8_t *src, uint64_t n, int mode, uint32_
 
 /* ------------------------------------------------------------------ running a program */
 
-typedef struct { const uint8_t *p; uint8_t *own; uint64_t n; uint8_t rep, one, lent; } Reg;      /* rep: these bytes repeat for the whole chunk. lent: own is the output */
+/* memory for one step: the smallest block that waits and is large enough, or a new one. Builds that look for reads and writes behind a block get a new one always */
+static inline uint8_t *step_take(V5File *f, uint64_t n, uint64_t *cap) {
+#if !defined(__SANITIZE_ADDRESS__) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && !defined(VCOL_LOG_LEAKS)
+    int best = -1;
+    for (int k = 0; k < SPARES; k++) if (f->spare[k].p && f->spare[k].cap >= n && (best < 0 || f->spare[k].cap < f->spare[best].cap)) best = k;
+    if (best >= 0) { uint8_t *p = f->spare[best].p; *cap = f->spare[best].cap; f->spare[best].p = NULL; f->spare[best].cap = 0; return p; }
+#else
+    (void)f;
+#endif
+    *cap = n ? n : 1;
+    return (uint8_t *)malloc(*cap);
+}
+static inline void step_give(V5File *f, uint8_t *p, uint64_t cap) {      /* a larger block takes the place of the smallest */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && !defined(VCOL_LOG_LEAKS)
+    int least = 0;
+    for (int k = 1; k < SPARES; k++) if (f->spare[k].cap < f->spare[least].cap) least = k;
+    if (p && cap <= SPARE_MOST && cap > f->spare[least].cap) { free(f->spare[least].p); f->spare[least].p = p; f->spare[least].cap = cap; return; }
+#else
+    (void)f; (void)cap;
+#endif
+    free(p);
+}
+typedef struct { const uint8_t *p; uint8_t *own; uint64_t n, cap; uint8_t rep, one, lent; } Reg;      /* rep: these bytes repeat for the whole chunk. lent: own is the output */
 
 /* loops over numbers of one width */
 #define NUM_LOOPS(T, S, W) \
@@ -546,7 +571,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             size = (bytes); \
             if (size > MAX_REG || (work += size) > MAX_WORK) FAIL("a chunk is larger than the size limit"); \
             o->lent = direct[x.out] && uses[x.out] == 1 && size == rows * width; \
-            if (!(o->own = o->lent ? out : (uint8_t *)malloc(size ? size : 1))) FAIL("out of memory"); \
+            if (!(o->own = o->lent ? out : step_take(f, size, &o->cap))) FAIL("out of memory"); \
             o->p = o->own; o->n = size; \
         } while (0)
 #define PLAIN(q) if ((q)->rep) FAIL("a decoder instruction needs a full register")
@@ -854,7 +879,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
     }
     fail(err, errlen, "a chunk does not give its column");
 bad:
-    for (unsigned k = 0; k < 256; k++) if (!r[k].lent) free(r[k].own);
+    for (unsigned k = 0; k < 256; k++) if (!r[k].lent && r[k].own) step_give(f, r[k].own, r[k].cap);
     return rc;
 #undef ROOM
 #undef PLAIN
@@ -1024,8 +1049,11 @@ static inline int load_chunk(V5File *f, uint32_t col, uint64_t row, uint8_t *to,
             f->reads++; f->read_bytes += clen;
             f->blob = f->mem + where;
         } else {
-            free(f->blob_own);
-            if (!(f->blob_own = (uint8_t *)malloc(clen ? clen : 1))) RFAIL("out of memory");
+            if (!f->blob_own || f->blob_cap < clen) {
+                free(f->blob_own); f->blob_cap = 0;
+                if (!(f->blob_own = (uint8_t *)malloc(clen ? clen : 1))) RFAIL("out of memory");
+                f->blob_cap = clen;
+            }
             if (v5_stream_read(f, where, clen, f->blob_own)) RFAIL("%s", cannot(f));
             f->blob = f->blob_own;
         }

@@ -27,6 +27,11 @@ typedef struct {
     void (*bits)(uint8_t *out, const uint8_t *in, uint64_t n, unsigned bits, unsigned w);
     /* out[0] = first, out[i + 1] = out[i] + d[i], in numbers of w bytes. d: n differences of dw bytes, zig: 0, -1, 1, -2 ... as 0, 1, 2, 3. out: n + 1 numbers */
     void (*sums)(uint8_t *out, const uint8_t *d, uint64_t n, uint64_t first, unsigned w, unsigned dw, int zig);
+    /* n rows of texts, one after another: row i is value x[i] (a number of w bytes: 1, 2, 4) of a table, value k is data[offsets[k] .. offsets[k + 1]); a row with valid 0 is empty (valid
+     * NULL: none). ends[i]: where row i ends -> bytes. Reads up to 32 bytes behind the last value of the table, writes up to 32 behind the last byte of the rows */
+    uint64_t (*texts)(uint8_t *out, uint64_t *ends, const uint64_t *offsets, const uint8_t *data, const uint8_t *x, unsigned w, const uint8_t *valid, uint64_t n);
+    /* 1: before <= x[0] <= x[1] ... Then every x[i] becomes x[i] - minus. 0: they do not rise, or one is 2^63 or more, and x holds nothing of use */
+    int (*ends)(uint64_t *x, uint64_t n, uint64_t before, uint64_t minus);
     /* 1: these bytes are UTF-8 */
     int (*utf8)(const uint8_t *s, uint64_t n);
 } VKernels;
