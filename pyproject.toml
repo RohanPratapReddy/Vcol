@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vcol"
+version = "0.0.0"
+description = "Thin Python bindings for the vcol v5 C columnar storage library"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.24"]
+pandas = ["pandas>=2.0", "numpy>=1.24"]
+arrow = ["pyarrow>=14.0"]
+torch = ["torch>=2.0"]
+duckdb = ["duckdb>=1.0"]
+all = ["numpy>=1.24", "pandas>=2.0", "pyarrow>=14.0", "torch>=2.0", "duckdb>=1.0"]
+
+[tool.setuptools]
+packages = ["vcol"]
+
+[tool.setuptools.package-dir]
+vcol = "vcol/src/py"

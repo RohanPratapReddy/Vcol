@@ -30,6 +30,7 @@ MANIFEST
 #   Usually these files are written by a python script from a template
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
+!vcol/src/vcol/cmd.manifest
 *.spec
 
 # Installer logs
@@ -224,3 +225,24 @@ __marimo__/
 
 # DMP
 .dmp/
+# fuzz / build outputs
+vcol/fuzz/fuzz_vcol9
+vcol/fuzz/replay9
+vcol/fuzz/crash-*
+vcol/fuzz/leak-*
+vcol/fuzz/timeout-*
+vcol/fuzz/oom-*
+vcol/tests/threads_check
+vcol/tests/threads_check_asan
+vcol/dist/
+vcol/tests/engine_check
+vcol/tests/engine_check_asan
+vcol/tests/writer_check
+vcol/tests/writer_check_asan
+vcol/tests/table_check
+vcol/tests/table_check_asan
+vcol/tests/filter_check
+vcol/tests/filter_check_asan
+
+# Root C build directory
+/.dmp/build/

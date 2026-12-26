@@ -1,0 +1,386 @@
+name: release
+
+# Runs only when a tag v* is pushed (for example v0.0.0).
+# The tag must equal the version in pyproject.toml and vcol.__version__.
+# There is no vcol_version() in the C library, so that check is not done here.
+# Publishing uses PyPI Trusted Publishing (OpenID Connect): there is no API token anywhere.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      test_only:
+        description: "Run sdist, wheels, c-archives, and TestPyPI only (skip PyPI, GitHub Release, crates.io)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read          # least privilege: jobs that need more (the publish jobs: id-token) say so themselves
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"     # run the JavaScript actions on Node.js 24 (they default to 20)
+
+jobs:
+  version-check:
+    name: tag equals package version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout cannot fetch from this repository (SHA-256 git object format).
+      # .github/actions/checkout-sha256 documents the same steps; a local action is not
+      # on disk until this checkout finishes, so the first step stays inline.
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0 (node24)
+        with:
+          python-version: "3.12"
+      - name: tag must equal the package version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=$(python - <<'PY'
+          import tomllib
+          print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])
+          PY
+          )
+          i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' vcol/src/py/__init__.py)
+          echo "event=$EVENT tag=$TAG pyproject=$v __version__=$i"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            [ "$v" = "$i" ]
+          else
+            [ "$TAG" = "v$v" ] && [ "$v" = "$i" ]
+          fi
+
+  sdist:
+    name: source distribution
+    needs: version-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0 (node24)
+        with:
+          python-version: "3.12"
+      - name: build the sdist
+        run: |
+          python -m pip install -U build twine
+          test -f vcol/src/py/setup.py
+          python -m build --sdist --outdir dist
+          python -m twine check dist/*
+          tar -tzf dist/*.tar.gz | grep -F 'vcol/src/py/setup.py'
+      - name: the sdist builds and works on its own
+        run: |
+          # The sdist compiles the C extension via vcol/src/py/setup.py, so the runner needs zlib and OpenSSL development files plus a static zstd prefix.
+          sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev
+          python vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          python -m venv /tmp/sdist-venv
+          VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" /tmp/sdist-venv/bin/pip install dist/*.tar.gz
+          /tmp/sdist-venv/bin/python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
+          cp vcol/src/tests/smoke.py /tmp/smoke.py
+          cd /tmp && /tmp/sdist-venv/bin/python /tmp/smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 (node24)
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  wheels:
+    name: wheels (${{ matrix.os }})
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0 (composite)
+        with:
+          # project root: pyproject.toml lives here; the extension is built by vcol/src/py/setup.py
+          package-dir: .
+          output-dir: wheelhouse
+        env:
+          # pyproject.toml requires-python >= 3.9. cp314 is left out until this cibuildwheel pin is bumped
+          # to a release that ships CPython 3.14.
+          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_SKIP: "*-musllinux_*  *-win32  *_i686"
+          CIBW_ARCHS_MACOS: "arm64"
+          CIBW_ARCHS_WINDOWS: "AMD64"
+          # release wheels link libzstd statically (pinned, checksum-verified source built by vcol/src/py/libzstd.py)
+          CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 vcol/src/py/libzstd.py /opt/zstd-static && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+          CIBW_ENVIRONMENT_LINUX: "VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static PATH=$HOME/.cargo/bin:$PATH"
+          CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/vcol/src/py/libzstd.py" "$HOME/zstd-static"'
+          CIBW_ENVIRONMENT_MACOS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static" VCOL_OPENSSL_PREFIX="/opt/homebrew/opt/openssl@3"'
+          CIBW_BEFORE_ALL_WINDOWS: 'vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root=C:\vcpkg_deps && python vcol\src\py\libzstd.py C:\zstd-static'
+          CIBW_ENVIRONMENT_WINDOWS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=C:/zstd-static VCOL_ZLIB_PREFIX=C:/vcpkg_deps/x64-windows-static-md VCOL_OPENSSL_PREFIX=C:/vcpkg_deps/x64-windows-static-md PATH=C:\Program Files\LLVM\bin;%PATH%'
+          CIBW_TEST_COMMAND: "python {project}/vcol/src/tests/smoke.py"
+          CIBW_TEST_ENVIRONMENT: "VCOL_ZSTD_LIBRARY=/nonexistent"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 (node24)
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  testpypi:
+    name: publish to TestPyPI
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: testpypi        # protected in the repository settings; must match the pending publisher on test.pypi.org
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2 (node24)
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  testpypi-install:
+    name: install from TestPyPI
+    needs: testpypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0 (node24)
+        with:
+          python-version: "3.12"
+      - name: install the uploaded version and use it
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            v=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          else
+            v=${TAG#v}
+          fi
+          python -m venv /tmp/tp
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            if /tmp/tp/bin/pip install --only-binary=:all: -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple "vcol==$v"; then
+              ok=1
+              break
+            fi
+            echo "not visible yet, waiting"; sleep 20
+          done
+          [ "$ok" = 1 ]
+          /tmp/tp/bin/python -c "import vcol; assert vcol.__version__ == '$v'"
+          cp vcol/src/tests/smoke.py /tmp/smoke.py
+          cd /tmp && /tmp/tp/bin/python /tmp/smoke.py
+
+  publish:
+    name: publish to PyPI
+    needs: testpypi-install      # only after the TestPyPI upload installs and works
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: pypi            # protected in the repository settings; must match the pending publisher on PyPI
+    permissions:
+      id-token: write            # lets PyPI verify this run through OpenID Connect
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2 (node24)
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+
+  c-archives:
+    name: C/C++ release archives (${{ matrix.target }})
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15
+            target: macos-arm64
+          - os: windows-latest
+            target: windows-x64
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - name: install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake zlib1g-dev libssl-dev pkg-config
+      - name: install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake openssl@3
+      - name: install dependencies (Windows MSYS2)
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2.35.0 (node24)
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-openssl
+      - name: build static zstd
+        shell: bash
+        env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
+            CC=gcc python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          else
+            python3 vcol/src/py/libzstd.py "$RUNNER_TEMP/zstd-static"
+          fi
+      - name: configure, build, and package
+        shell: bash
+        env:
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
+            export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
+            export CC=gcc
+          fi
+          CMAKE_ARGS=(-DVCOL_ZSTD_PREFIX="$RUNNER_TEMP/zstd-static" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/pkg/libvcol-${TAG}-${TARGET}" -DCMAKE_BUILD_TYPE=Release)
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            CMAKE_ARGS+=(-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)")
+          fi
+          cmake -S . -B "$RUNNER_TEMP/cmake-build" "${CMAKE_ARGS[@]}"
+          cmake --build "$RUNNER_TEMP/cmake-build" --parallel
+          cmake --install "$RUNNER_TEMP/cmake-build"
+          mkdir -p archives
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd "$RUNNER_TEMP/pkg" && 7z a -tzip "$GITHUB_WORKSPACE/archives/libvcol-${TAG}-${TARGET}.zip" "libvcol-${TAG}-${TARGET}")
+          else
+            tar -C "$RUNNER_TEMP/pkg" -czf "archives/libvcol-${TAG}-${TARGET}.tar.gz" "libvcol-${TAG}-${TARGET}"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2 (node24)
+        with:
+          name: c-archive-${{ matrix.target }}
+          path: archives/*
+
+  github-release:
+    name: create GitHub Release
+    needs: [c-archives]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2 (node24)
+        with:
+          path: archives
+          merge-multiple: true
+      - name: publish GitHub Release with C/C++ archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "vcol $TAG" --generate-notes
+          gh release upload "$TAG" -R "$REPO" --clobber archives/*
+
+  crates-publish:
+    name: publish Rust crates to crates.io
+    needs: version-check
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout (SHA-256 repository)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          git init --object-format=sha256 -q .
+          git -c http.extraheader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch --depth=1 -q "https://github.com/$REPO" "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+      - name: vendor C sources and publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
+          mkdir -p crates/vcol-sys/csrc
+          # vcol.c and everything it includes; not the checker and the Python module
+          (cd vcol/src/vcol && find . -type f -name '*.[ch]' -not -path './_safe/*' -not -path './utils/checks/*' -not -path './porting/python/*' -print0 | tar --null -T - -cf -) | tar -xf - -C crates/vcol-sys/csrc
+          cargo publish -p vcol-safe --allow-dirty --manifest-path vcol/src/vcol/_safe/Cargo.toml
+          cargo publish -p vcol-safe-ffi --allow-dirty --manifest-path vcol/src/vcol/_safe/Cargo.toml
+          cargo publish -p vcol-sys --allow-dirty
+          cargo publish -p vcol --allow-dirty

@@ -1,0 +1,5 @@
+include README.md LICENSE NOTICE requirements.txt pyproject.toml setup.py
+include vcol/src/py/setup.py
+recursive-include vcol/src *.c *.h *.py
+recursive-include vcol/src/tests *.py
+recursive-include vcol/src/vcol/_safe *.rs Cargo.toml Cargo.lock

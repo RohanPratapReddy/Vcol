@@ -1,0 +1,317 @@
+//! The workers of the library: whole tasks in its own threads. The names of all tasks, of their options and results stand in `workers/workport.h`; both are JSON texts here, for
+//! the JSON crate of your choice. When `main` returns, or
+//! `std::process::exit` is called, everything that was started is done first; `abort` does not wait.
+//!
+//! [`spawn`] runs any closure as a task, so every call of this crate can be one, with its columns moved into it: nothing goes through JSON.
+//!
+//! ```no_run
+//! let t = vcol::workers::start(r#"{"op":"append","path":"sales.vcol","rows":[{"id":7}]}"#)?;
+//! println!("{}", t.wait()?); // or, in an async function: t.await?
+//! # Ok::<(), vcol::db::DbError>(())
+//! ```
+
+use crate::db::{call, text, Buf, DbError, Result, NONE};
+use std::any::Any;
+use std::collections::HashMap;
+use std::future::Future;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+use vcol_sys as sys;
+
+/// The code of a task that was cancelled.
+pub const CANCELLED: i32 = -1004;
+
+struct Place<T = Result<String>> {
+    now: Mutex<(Option<T>, Option<Waker>)>,
+    there: Condvar,
+}
+impl<T> Default for Place<T> {
+    fn default() -> Self {
+        Place { now: Mutex::new((None, None)), there: Condvar::new() }
+    }
+}
+impl<T> Place<T> {
+    fn wait(&self) -> T {
+        let mut now = lock(&self.now);
+        loop {
+            if let Some(r) = now.0.take() {
+                return r;
+            }
+            now = self.there.wait(now).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
+        let mut now = lock(&self.now);
+        match now.0.take() {
+            Some(r) => Poll::Ready(r),
+            None => {
+                now.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Open {
+    tasks: HashMap<u64, Arc<Place>>,
+    running: bool,
+}
+static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn run(what: i32, options: &str) -> Result<String> {
+    let mut o = Buf::new();
+    let t = if options.is_empty() { NONE } else { text(options) };
+    call(|e| i64::from(unsafe { sys::vrs_work(what, t, &mut o.0, e) }))?;
+    Ok(o.json())
+}
+/// The number behind a name that stands in front of all texts of a user.
+fn number(j: &str, name: &str) -> Option<i64> {
+    let at = j.find(name)? + name.len();
+    let end = j[at..].find([',', '}']).map_or(j.len(), |n| at + n);
+    j[at..end].trim().parse().ok()
+}
+/// A JSON text without its quotes -> what it says.
+fn plain(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut c = s.chars();
+    while let Some(x) = c.next() {
+        if x != '\\' {
+            o.push(x);
+            continue;
+        }
+        match c.next() {
+            Some('n') => o.push('\n'),
+            Some('t') => o.push('\t'),
+            Some('r') => o.push('\r'),
+            Some('b') => o.push('\u{8}'),
+            Some('f') => o.push('\u{c}'),
+            Some('u') => {
+                let mut hex = |skip: usize| u32::from_str_radix(&c.by_ref().take(skip + 4).skip(skip).collect::<String>(), 16);
+                let mut v = hex(0).unwrap_or(0xfffd);
+                if (0xd800..0xdc00).contains(&v) {
+                    let low = hex(2).unwrap_or(0xdc00); // the second half, with \u before it
+                    v = 0x10000 + ((v - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff);
+                }
+                o.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+            }
+            Some(x) => o.push(x),
+            None => {}
+        }
+    }
+    o
+}
+/// `{"task":1,"op":"read","over":true,"ok":true,"result":..}`, or `"ok":false,"code":-2,"name":"not_found","error":".."}`
+fn result(j: &str) -> Result<String> {
+    const GOOD: &str = "\"ok\":true,\"result\":";
+    const SAID: &str = "\"error\":\"";
+    if let Some(at) = j.find("\"ok\":") {
+        if j[at..].starts_with(GOOD) {
+            return Ok(j[at + GOOD.len()..j.len() - 1].to_string());
+        }
+    }
+    let code = number(j, "\"code\":").unwrap_or(-15) as i32;
+    let message = j.find(SAID).map(|at| plain(j[at + SAID.len()..].trim_end_matches('}').strip_suffix('"').unwrap_or("")));
+    Err(DbError { code, message: message.unwrap_or_else(|| "vcol error".to_string()) })
+}
+
+/// One thread takes the results of all tasks; it ends when there is none left.
+fn results() {
+    loop {
+        let r = run(sys::VCOL_WORK_NEXT, "");
+        let mut open = lock(&OPEN);
+        let o = open.get_or_insert_with(Open::default);
+        let j = match r {
+            Ok(j) => j,
+            Err(e) => {
+                o.running = false;
+                for (_, p) in o.tasks.drain() {
+                    give(&p, Err(e.clone()));
+                }
+                return;
+            }
+        };
+        let task = number(&j, "{\"task\":");
+        let place = task.and_then(|t| o.tasks.remove(&(t as u64)));
+        if task.is_none() && o.tasks.is_empty() {
+            o.running = false;
+            return;
+        }
+        drop(open);
+        if let Some(p) = place {
+            give(&p, result(&j));
+        }
+    }
+}
+fn give<T>(p: &Place<T>, r: T) {
+    let mut now = lock(&p.now);
+    now.0 = Some(r);
+    let waker = now.1.take();
+    drop(now);
+    p.there.notify_all();
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+/// A task. Its result, a JSON text, comes from [`wait`](Task::wait) or `.await`. One that is dropped goes on.
+pub struct Task {
+    id: u64,
+    place: Arc<Place>,
+}
+/// Starts a task and returns at once. `options`: a JSON object with `"op"`. Changes of one file are done in the order in which they were started.
+/// An error for which `is_busy()` is true: too much is waiting; try again later.
+pub fn start(options: &str) -> Result<Task> {
+    let inside = options.trim().strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    let inside = inside.ok_or_else(|| DbError { code: -1, message: "the options have to be a JSON object".to_string() })?;
+    let comma = if inside.trim().is_empty() { "" } else { "," };
+    let mut open = lock(&OPEN); // its result cannot be looked for before it is in the map
+    let o = open.get_or_insert_with(Open::default);
+    let j = run(sys::VCOL_WORK_START, &format!("{{{inside}{comma}\"next\":true}}"))?;
+    let id = number(&j, "{\"task\":").unwrap_or(0) as u64;
+    let place = Arc::new(Place::default());
+    o.tasks.insert(id, place.clone());
+    if !o.running {
+        if let Err(e) = std::thread::Builder::new().name("vcol work".to_string()).spawn(results) {
+            o.tasks.remove(&id);
+            let _ = run(sys::VCOL_WORK_FORGET, &format!("{{\"task\":{id}}}"));
+            return Err(DbError { code: -7, message: format!("the task goes on, but no thread can wait for it: {e}") });
+        }
+        o.running = true;
+    }
+    Ok(Task { id, place })
+}
+impl Task {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// Until it is done.
+    pub fn wait(self) -> Result<String> {
+        self.place.wait()
+    }
+    pub fn is_done(&self) -> bool {
+        lock(&self.place.now).0.is_some()
+    }
+    /// `true`: it had not begun, and will not. A change that has begun is never broken off.
+    pub fn cancel(&self) -> bool {
+        run(sys::VCOL_WORK_CANCEL, &format!("{{\"task\":{}}}", self.id)).is_ok_and(|j| j.contains("\"cancelled\":true"))
+    }
+}
+impl Future for Task {
+    type Output = Result<String>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.place.poll(cx)
+    }
+}
+
+enum End<T> {
+    Done(T),
+    Panic(Box<dyn Any + Send>),
+    Cancelled,
+}
+fn ended<T>(e: End<T>) -> Result<T> {
+    match e {
+        End::Done(v) => Ok(v),
+        End::Panic(p) => resume_unwind(p), // as with a thread: it goes on where the result is asked for
+        End::Cancelled => Err(DbError { code: CANCELLED, message: "cancelled".to_string() }),
+    }
+}
+struct Work<F, T> {
+    f: Option<F>,
+    end: End<T>,
+    place: Arc<Place<End<T>>>,
+}
+unsafe extern "C" fn work_run<F: FnOnce() -> T, T>(ctx: usize) -> i64 {
+    let w = &mut *(ctx as *mut Work<F, T>); // the library calls this once, and work_over after it
+    if let Some(f) = w.f.take() {
+        w.end = match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(v) => End::Done(v),
+            Err(p) => End::Panic(p),
+        };
+    }
+    0
+}
+unsafe extern "C" fn work_over<F, T>(ctx: usize, _rc: i64) {
+    let Work { f, end, place } = *Box::from_raw(ctx as *mut Work<F, T>);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(f))); // of a cancelled one: nothing may unwind into C
+    give(&place, end);
+}
+
+/// A closure that runs on a thread of the library. One that is dropped goes on.
+pub struct Job<T> {
+    id: u64,
+    place: Arc<Place<End<T>>>,
+}
+/// Runs `f` on a thread of the library and returns at once: `spawn(Some("sales.vcol"), move || vcol::apply("sales.vcol", &ops, &change))`. Tasks with the same path run one after
+/// the other; `None`: no order. What `f` needs is moved into it, so nobody else can change it meanwhile.
+///
+/// How much memory `f` holds is not known here, so the free memory of the computer decides: an error for which `is_busy()` is true means that little is left.
+pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(path: Option<&str>, f: F) -> Result<Job<T>> {
+    spawn_sized(path, 0, f)
+}
+/// [`spawn`] with the number of bytes that `f` holds while it waits ([`Column::bytes`](crate::Column::bytes)); 0: not known. All tasks together may hold a quarter of the free memory.
+pub fn spawn_sized<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(path: Option<&str>, bytes: u64, f: F) -> Result<Job<T>> {
+    let options = match path {
+        Some(p) => format!("{{\"path\":{},\"bytes\":{bytes}}}", quoted(p)),
+        None => format!("{{\"bytes\":{bytes}}}"),
+    };
+    let place = Arc::new(Place::default());
+    let ctx = Box::into_raw(Box::new(Work { f: Some(f), end: End::Cancelled, place: place.clone() }));
+    let mut o = Buf::new();
+    let rc = call(|e| i64::from(unsafe { sys::vrs_submit(text(&options), Some(work_run::<F, T>), Some(work_over::<F, T>), ctx as usize, &mut o.0, e) }));
+    if let Err(e) = rc {
+        drop(unsafe { Box::from_raw(ctx) }); // neither of the two was called, or will be
+        return Err(e);
+    }
+    Ok(Job { id: number(&o.json(), "{\"task\":").unwrap_or(0) as u64, place })
+}
+fn quoted(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => o.extend(['\\', c]),
+            c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+impl<T> Job<T> {
+    /// Until it is done -> what the closure returned. A panic of the closure goes on here.
+    pub fn wait(self) -> Result<T> {
+        ended(self.place.wait())
+    }
+    pub fn is_done(&self) -> bool {
+        lock(&self.place.now).0.is_some()
+    }
+    /// `true`: it had not begun, and will not.
+    pub fn cancel(&self) -> bool {
+        run(sys::VCOL_WORK_CANCEL, &format!("{{\"task\":{}}}", self.id)).is_ok_and(|j| j.contains("\"cancelled\":true"))
+    }
+}
+impl<T> Future for Job<T> {
+    type Output = Result<T>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.place.poll(cx).map(ended)
+    }
+}
+
+/// How many threads and tasks there are, and how many may run now, as JSON: that follows what others leave free.
+pub fn state() -> Result<String> {
+    run(sys::VCOL_WORK_STATE, "")
+}
+/// The most that is taken, whatever is free: threads that calculate, tasks that may wait for the disk, bytes held for tasks that wait. 0: as measured.
+pub fn limits(calculate: u32, wait: u32, bytes: u64) -> Result<()> {
+    run(sys::VCOL_WORK_LIMITS, &format!("{{\"calculate\":{calculate},\"wait\":{wait},\"bytes\":{bytes}}}")).map(drop)
+}
+/// Until everything that was started is done (`None`: as long as it takes) -> how many tasks are left when the time is over.
+pub fn drain(most: Option<Duration>) -> Result<u64> {
+    let ms = most.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i64);
+    Ok(number(&run(sys::VCOL_WORK_DRAIN, &format!("{{\"ms\":{ms}}}"))?, "\"left\":").unwrap_or(0) as u64)
+}
