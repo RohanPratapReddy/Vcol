@@ -11,6 +11,7 @@
  *   doc.c      the text of document commands -> JSON, and answers                     history.c  log restore fold versions
  *   query.c    query sql doc key                                                      safety.c   verify repair keygen sign check seal unseal audit
  *   more.c     paste get sum rules note scope dataset
+ *   work.c     work: many tasks at once                                               archive.c  archive: a folder as one file
  *   shell.c    shell: the same, line by line                                          cmd.c      the list of commands, help, completion, main
  *
  * Text from files can hold bytes that change a terminal. Everything that goes to one passes c_clean first. */
@@ -33,11 +34,16 @@
 #include <signal.h>
 #include <time.h>
 #include "../vcol.h"
+#include "../utils/archive/archive.h"
 #include "../utils/graphs/graph.h"
 #include "../utils/graphs/code.h"
 #include "../utils/statemachine/statemachine.h"
 #include "../utils/replication/replication.h"
 #include "../utils/sys/sys.h"
+#include "../utils/recovery/recovery.h"
+#include "../utils/cleanup/cleanup.h"
+#include "../workers/workers.h"
+#include "../workers/workport.h"
 #include "../logging/logging.h"
 #include "../logging/audit/audit.h"
 #ifdef _WIN32
@@ -126,4 +132,8 @@ static W5Many *c_open(const CArgs *a, const char *address, int *rc);
 static Vdb *c_db(const char *file, int read_only, int *rc);
 static int c_db_close(Vdb *d, int rc);
 static W5Write c_write(const CArgs *a, uint64_t *made);
+
+/* ---- archives (archive.c) */
+static int c_arc_ls(const CArgs *a, const char *file);
+static int c_arc_verify(const char *file);                                         /* every byte of every file in it */
 #endif

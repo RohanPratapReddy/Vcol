@@ -206,6 +206,7 @@ install(FILES vcol/src/vcol/logging/audit/audit.h DESTINATION ${CMAKE_INSTALL_IN
 install(FILES vcol/src/vcol/logging/crash/crash.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/logging/crash)
 # what the Go and Rust packages call; vcol.h does not include them
 install(FILES vcol/src/vcol/porting/logport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting)
+install(FILES vcol/src/vcol/workers/workport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/workers)
 install(FILES vcol/src/vcol/porting/golang/goport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/golang)
 install(FILES vcol/src/vcol/porting/rust/rsport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/rust)
 

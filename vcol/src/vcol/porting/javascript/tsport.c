@@ -24,6 +24,8 @@ static const VtsMember vts_do[] = {{"Use", VDB_DO_USE}, {"Begin", VDB_DO_BEGIN},
 static const VtsMember vts_log[] = {{"Start", VCOL_LOG_START}, {"Stop", VCOL_LOG_STOP}, {"Flush", VCOL_LOG_FLUSH}, {"Levels", VCOL_LOG_LEVELS}, {"Limits", VCOL_LOG_LIMITS},
     {"Output", VCOL_LOG_OUTPUT}, {"Remove", VCOL_LOG_REMOVE}, {"Metrics", VCOL_LOG_METRICS}, {"End", VCOL_LOG_END}, {"AuditStart", VCOL_LOG_AUDIT_START},
     {"AuditStop", VCOL_LOG_AUDIT_STOP}, {"AuditEvent", VCOL_LOG_AUDIT_EVENT}, {"AuditSign", VCOL_LOG_AUDIT_SIGN}, {"AuditVerify", VCOL_LOG_AUDIT_VERIFY}, {NULL, 0}};
+static const VtsMember vts_work[] = {{"Start", VCOL_WORK_START}, {"Wait", VCOL_WORK_WAIT}, {"Next", VCOL_WORK_NEXT}, {"Cancel", VCOL_WORK_CANCEL}, {"Forget", VCOL_WORK_FORGET},
+    {"State", VCOL_WORK_STATE}, {"Limits", VCOL_WORK_LIMITS}, {"Drain", VCOL_WORK_DRAIN}, {"End", VCOL_WORK_END}, {NULL, 0}};
 static const VtsMember vts_error[] = {{"Argument", VU_E_ARG}, {"NotFound", VU_E_NOTFOUND}, {"Exists", VU_E_EXISTS}, {"Permission", VU_E_PERM}, {"IO", VU_E_IO}, {"Busy", VU_E_BUSY},
     {"Full", VU_E_FULL}, {"Corrupt", VU_E_CORRUPT}, {"Schema", VU_E_SCHEMA}, {"Data", VU_E_DATA}, {"Limit", VU_E_LIMIT}, {"Conflict", VU_E_CONFLICT}, {"Fenced", VU_E_FENCED},
     {"Unsupported", VU_E_UNSUPPORTED}, {"Other", VU_E_OTHER}, {NULL, 0}};
@@ -33,7 +35,7 @@ static const VtsMember vts_cap[] = {{"Zstd", (int)W5_CAP_ZSTD}, {"Lzma", (int)W5
 
 /* the second half is for index.js alone and not in index.d.ts */
 static const VtsEnum vts_all[] = {{"Op", vts_op}, {"WriteMode", vts_mode}, {"SqlStyle", vts_style}, {"RedisSync", vts_sync}, {"ErrorCode", vts_error}, {"Capability", vts_cap},
-    {"ChangeOp", vts_change}, {"CellType", vts_cell}, {"OpenFlag", vts_open}, {"DbCall", vts_do}, {"LogCall", vts_log}};
+    {"ChangeOp", vts_change}, {"CellType", vts_cell}, {"OpenFlag", vts_open}, {"DbCall", vts_do}, {"LogCall", vts_log}, {"WorkCall", vts_work}};
 
 int vts_enums(napi_env env, napi_value exports) {
     for (size_t k = 0; k < sizeof vts_all / sizeof *vts_all; k++) {

@@ -329,6 +329,8 @@ static int c_q_open(CQuery *q, const CArgs *a, const char *file, int lang) {
     memset(q, 0, sizeof *q);
     q->a = a; q->file = file; q->lang = lang; q->form = c_form(a); q->go_on = c_has(a, "keep-going"); q->types = c_has(a, "types"); q->pretty = c_has(a, "pretty"); q->timing = c_has(a, "time");
     if ((rc = c_q_style(c_opt(a, "style"), &q->style)) || (rc = c_q_params(a, q))) { free(q->par); return rc; }
+    if (lang == QL_KEY && c_has(a, "keep-days")) { free(q->par); return c_usage("--keep-days is for SQL and documents; for keys there is --keep"); }
+    if (lang != QL_KEY) c_days = (uint32_t)c_num(a, "keep-days", 0);
     if (!(q->d = c_db(file, c_has(a, "read-only"), &rc))) { free(q->par); return rc; }
     vdb_limits(q->d, c_num(a, "memory", 0), &c_stop);
     if (c_opt(a, "db") && lang == QL_KEY) {

@@ -550,6 +550,14 @@ static inline int box_stale(const uint8_t *buf, uint64_t size, uint64_t end, uin
     w5box_trailer_free(&tr);
     return 1;
 }
+/* mends with the repair bytes; the checkpoint says so meanwhile. Without one (the end of the file is damaged too, or an older one is there) it is mended all the same */
+static int fec_mend(const char *path, uint32_t *n, char *err, size_t errlen) {
+    char no[300];
+    const int noted = !vck_begin(path, VCK_MEND, NULL, NULL, 0, no, sizeof no);
+    const int rc = fec_repair_held(path, 1, n, err, errlen);
+    if (noted) vck_done(path, no, sizeof no);
+    return rc;
+}
 static int repair_held(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *truncate_to, char *err, size_t errlen) {
     *truncate_to = 0;
     char e[300];
@@ -576,7 +584,7 @@ static int repair_held(const char *path, int fix, const char *backup, char *stat
                 if (bbad) return box_fail(err, errlen, "%s: %s", backup, strerror(errno));
             }
             uint32_t fixed_sh = 0;
-            if (fix && sure && !fec_repair_held(path, 1, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
+            if (fix && sure && !fec_mend(path, &fixed_sh, fe, sizeof fe) && fixed_sh > 0) {
                 int bx2 = w5box_is(path);
                 if (bx2 >= 0 && !(bx2 ? w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : plain_ok(path, 0, e, sizeof e))) {
                     snprintf(status, slen, "repaired (fec)");
@@ -622,6 +630,12 @@ static int repair_held(const char *path, int fix, const char *backup, char *stat
     }
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return box_fail(err, errlen, "%s: %s", path, strerror(errno));
+    if (!v9_fstat(fd, &sb) && (uint64_t)sb.st_size > (uint64_t)found && !mark_fec(fd, (uint64_t)found, (uint64_t)sb.st_size)) {      /* nothing is thrown away, with a backup or without */
+        char *part = NULL;
+        const int bad = vrc_save(path, fd, (uint64_t)found, (uint64_t)sb.st_size, 0, VRC_FROM_FILE, &part, err, errlen);
+        free(part);
+        if (bad) { v9_close_fd(fd); return -1; }
+    }
     if ((has_fix && wall(fd, fixed, W5BOX_TRAILER, (uint64_t)found - W5BOX_TRAILER)) || v9_ftruncate(fd, (uint64_t)found) || v9_fsync(fd)) { v9_close_fd(fd); return box_fail(err, errlen, "%s: %s", path, strerror(errno)); }
     v9_close_fd(fd);
     box = w5box_is(path);
@@ -1004,7 +1018,11 @@ W5Many *w5set_open(const char *path, int profile, char *err, size_t errlen) {
     return s_;
 }
 static W5Many *w5set_open_at_go(const char *path, int profile, uint64_t version, char *err, size_t errlen) {
-    return w5set_open_when(path, profile, 1, version, -1, err, errlen);
+    W5Many *s = w5set_open_when(path, profile, 1, version, -1, err, errlen);
+    if (!s || !version || version >= ov_ended(s)) return s;
+    w5set_close(s);
+    box_fail(err, errlen, "version %llu was kept for some days, and they are over", (unsigned long long)version);
+    return NULL;
 }
 W5Many *w5set_open_at(const char *path, int profile, uint64_t version, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_OPEN, VCOL_SUB_READER, err, errlen);

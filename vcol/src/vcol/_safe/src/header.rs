@@ -171,7 +171,20 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     need!(slice(head, hlen, FOOTER_LEN)? == footer, Error::FooterMismatch);
     need!(&h[..34] == HDR_MAGIC, Error::BadMagic { expected: "the first line of a vcol file" });
     need!(&h[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&h[34..50])) });
-    zero(&h[50..56], "S16: header")?;
+    zero(&h[51..56], "S16: header")?;
+    let more = match h[50] {
+        0 => 0,
+        1 => STAMP_LEN,
+        _ => return Err(bad("header", "byte 50")),
+    };
+    need!(hlen >= MIN_HLEN + more as u64, extent("the header has another length"));
+    if more > 0 {
+        let id = &h[88..120];
+        need!(id[24..26] == [1, 1], bad("header", "bad partition id"));
+        need!(crc32(0, &id[..28]) == u32_at(id, 28)?, Error::CrcMismatch { region: "S5: partition id" });
+    }
+    // from here on every field is where it is in other files; `hlen` counts from the start of the file
+    let h = &h[more..];
     need!(u64_at(h, 176)? == size && u64_at(h, 184)? == hlen, extent("the header has another length"));
     need!(sha(None, &h[192..])[..] == h[56..88], Error::DigestMismatch { region: "S5: header" });
     for at in [88, 128, 168] {
@@ -199,7 +212,7 @@ pub fn parse(head: &[u8], master: &[u8], footer: &[u8], ft: &Footer, size: u64, 
     let framed = |b: &[u8], open: &[u8; 4], close: &[u8; 4]| b.len() >= 8 && b.starts_with(open) && b.ends_with(close);
     need!(framed(ct, b"CTB5", b"ctb5") && framed(pt, b"PTB5", b"ptb5"), odd("bad tables"));
     let used = FIXED_HEADER_LEN + cb + nc + pb;
-    need!(hlen == up(used, 8)?, odd("bad length"));
+    need!(h.len() as u64 == up(used, 8)?, odd("bad length"));
     zero(&h[used as usize..], "S16: header")?;
 
     // ---- metadata

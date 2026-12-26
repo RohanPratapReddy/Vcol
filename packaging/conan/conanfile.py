@@ -1,3 +1,5 @@
+import os
+
 from conan import ConanFile
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import copy
@@ -9,11 +11,11 @@ class VcolConan(ConanFile):
     description = "Volumetric columnar storage format (.vcol v5) C11/C99/Go/Rust library for high-performance time-series and log data"
     homepage = "https://github.com/RohanPratapReddy/Vcol"
     url = "https://github.com/RohanPratapReddy/Vcol"
-    license = "MIT"
+    license = "Apache-2.0"
     settings = "os", "compiler", "build_type", "arch"
     options = {"shared": [True, False], "fPIC": [True, False]}
     default_options = {"shared": False, "fPIC": True}
-    exports_sources = "CMakeLists.txt", "cmake/*", "vcol/src/vcol/vcol.c", "vcol/src/vcol/vcol.h", "vcol/src/vcol/internal.h", "vcol/src/vcol/core/*", "vcol/src/vcol/codec/*", "vcol/src/vcol/parse/*", "vcol/src/vcol/write/*", "vcol/src/vcol/read/*", "vcol/src/vcol/table/*", "vcol/src/vcol/safe/*", "vcol/src/vcol/logging/*", "vcol/src/vcol/utils/*", "vcol/src/vcol/db/*", "vcol/src/vcol/porting/*", "vcol/src/vcol/_safe/*"
+    exports_sources = "CMakeLists.txt", "LICENSE", "NOTICE", "cmake/*", "vcol/src/vcol/vcol.c", "vcol/src/vcol/vcol.h", "vcol/src/vcol/internal.h", "vcol/src/vcol/cmd.manifest", "vcol/src/vcol/cmd.rc", "vcol/src/vcol/cmd/*", "vcol/src/vcol/kernels/*", "vcol/src/vcol/core/*", "vcol/src/vcol/codec/*", "vcol/src/vcol/parse/*", "vcol/src/vcol/write/*", "vcol/src/vcol/read/*", "vcol/src/vcol/table/*", "vcol/src/vcol/safe/*", "vcol/src/vcol/logging/*", "vcol/src/vcol/utils/*", "vcol/src/vcol/workers/*", "vcol/src/vcol/db/*", "vcol/src/vcol/porting/*", "vcol/src/vcol/_safe/*"
 
     def config_options(self):
         if self.settings.os == "Windows":
@@ -49,6 +51,8 @@ class VcolConan(ConanFile):
     def package(self):
         cmake = CMake(self)
         cmake.install()
+        copy(self, "LICENSE", self.source_folder, os.path.join(self.package_folder, "licenses"))
+        copy(self, "NOTICE", self.source_folder, os.path.join(self.package_folder, "licenses"))
 
     def package_info(self):
         self.cpp_info.libs = ["vcol"]

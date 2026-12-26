@@ -1,7 +1,7 @@
 //! Ed25519 signatures: detached files (`vcol-signature 1`, as `w5_sign` writes them) and the block `SIG5` behind an image (SPEC-SAFE 6).
 //! Both name a key by the SHA-256 of its 32 bytes only, so the caller must have the key itself.
 use crate::error::{need, Error, Result};
-use crate::format::{slice, u16_at, u32_at, u64_at, up, zero};
+use crate::format::{slice, u16_at, u32_at, u64_at, up, zero, SALT_AT, STAMP_LEN};
 use crate::integrity::{crc32, sha256, Sha256Fn};
 use ed25519_dalek::{Signature, VerifyingKey};
 
@@ -135,10 +135,14 @@ pub(crate) fn split(file: &[u8]) -> Result<Option<usize>> {
     }
     Ok(Some(file.len() - block_len(&file[file.len() - 24..], file.len() as u64)? as usize))
 }
-/// What is signed: the header without its pointers to error correction, the length, the attributes, the key, the footer.
+/// What is signed: the header without its pointers to error correction and without the salt of a partition file, the length, the attributes, the key, the footer.
 pub fn message(header: &[u8], footer: &[u8], size: u64, attributes: &[u8], identity: &[u8; 32]) -> Result<Vec<u8>> {
     let mut h = header.to_vec();
-    for at in [88usize, 128, 168] {
+    let more = if h.get(50) == Some(&1) { STAMP_LEN } else { 0 };
+    if more > 0 {
+        h.get_mut(SALT_AT..SALT_AT + 32).ok_or_else(|| no("no header"))?.fill(0);
+    }
+    for at in [more + 88, more + 128, more + 168] {
         h.get_mut(at..at + 8).ok_or_else(|| no("no header"))?.fill(0);
     }
     let mut m = b"vcol-sig-v2\0\x01\0\0\0".to_vec();

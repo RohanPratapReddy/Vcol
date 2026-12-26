@@ -49,7 +49,7 @@ fn bad(message: &str) -> DbError {
 pub(crate) fn text(s: &str) -> VrsStr {
     bytes(s.as_bytes())
 }
-fn bytes(b: &[u8]) -> VrsStr {
+pub(crate) fn bytes(b: &[u8]) -> VrsStr {
     VrsStr { p: b.as_ptr(), n: b.len() }
 }
 pub(crate) const NONE: VrsStr = VrsStr { p: ptr::null(), n: 0 };
@@ -69,7 +69,7 @@ impl Buf {
     pub(crate) fn new() -> Self {
         Buf(WJBuf { p: ptr::null_mut(), n: 0, cap: 0 })
     }
-    fn get(&self) -> &[u8] {
+    pub(crate) fn get(&self) -> &[u8] {
         if self.0.p.is_null() {
             return &[];
         }
@@ -227,6 +227,8 @@ pub struct DbOptions {
     pub normal: bool,
     /// Old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed. Slow on large tables.
     pub purge_now: bool,
+    /// For so many days what a change deletes or replaces can be got back, as with `Change::keep_days`; at most 3,650,000. 0: off.
+    pub keep_days: u32,
     /// For the writers' lock, 0: ten seconds.
     pub wait_ms: u32,
     /// For one command, 0: 256 MiB.
@@ -260,7 +262,7 @@ impl Drop for Db {
 
 impl Db {
     pub fn open(path: &str, o: &DbOptions) -> Result<Db> {
-        let flags = [(o.create, sys::VRS_CREATE), (o.read_only, sys::VRS_READ_ONLY), (o.no_companion, sys::VRS_NO_COMPANION), (o.normal, sys::VRS_NORMAL), (o.purge_now, sys::VRS_PURGE_NOW)].iter().filter(|f| f.0).map(|f| f.1).sum();
+        let flags: i32 = [(o.create, sys::VRS_CREATE), (o.read_only, sys::VRS_READ_ONLY), (o.no_companion, sys::VRS_NO_COMPANION), (o.normal, sys::VRS_NORMAL), (o.purge_now, sys::VRS_PURGE_NOW)].iter().filter(|f| f.0).map(|f| f.1).sum::<i32>() | (o.keep_days.min(3_650_000) as i32) << sys::VRS_KEEP_DAYS;
         let mut p = ptr::null_mut();
         call(|e| i64::from(unsafe { sys::vrs_open(text(path), o.wait_ms, flags, &mut p, e) }))?;
         let mut d = Db { p, stop: Arc::new(AtomicI32::new(0)) };

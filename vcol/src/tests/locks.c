@@ -8,7 +8,6 @@
 #include "../vcol/logging/logging.h"
 #include <signal.h>
 #include <sys/file.h>
-#include <utime.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -555,22 +554,27 @@ static void part_plain_norm(void) {
     free(many); unlink(db);
 }
 static long bytes_left(const void *what, size_t w) { FILE *f = fopen(db, "rb"); if (!f) return -1; fseek(f, 0, SEEK_END); long n = ftell(f), seen = 0; rewind(f); char *b = malloc((size_t)n + 1); n = (long)fread(b, 1, (size_t)n, f); fclose(f); for (const char *q = b; (q = memmem(q, (size_t)(b + n - q), what, w)); q++) seen++; free(b); return seen; }
+/* W5_PURGE_AUTO: hidden when the call returns, out of the bytes when the file was left alone for a while. NOW: at once. A copy never has them */
+static int goes(const void *what) { for (int k = 0; k < 300; k++) { if (!bytes_left(what, 7)) return 1; usleep(100000); } return 0; }
 static void part_purge_auto(void) {
     char e[300]; W5Write w; w5_write_defaults(&w); w.level = 1; w.threads = 4; snprintf(db, sizeof db, "%s/purge.vcol", dir);
     for (int big = 0; big < 2; big++) {
-        const uint64_t n = big ? 9000000 : 1000; int64_t *a = malloc(n * 8), nine = 9; uint64_t x = 1234567890123ull; for (uint64_t k = 0; k < n; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; a[k] = (int64_t)x; }
+        const uint64_t n = big ? 9000000 : 100000; int64_t *a = malloc(n * 8), nine = 9; uint64_t x = 1234567890123ull; for (uint64_t k = 0; k < n; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; a[k] = (int64_t)x; }
         W5In all = ints(a, n), one = ints(&nine, 1);
         CHECK(!w5_write(db, &all, 1, &w, e, sizeof e), "%s", e);
         const long was = bytes_left(&a[17], 7);
         CHECK(!w5_update(db, 17, &one, 1, &w, e, sizeof e), "%s", e);
         const long after = bytes_left(&a[17], 7); W5Val v; W5Many *s = w5set_open(db, 2, e, sizeof e);
         CHECK(s && !w5set_values(s, 0, 17, 1, &v, e, sizeof e) && *(int64_t *)(void *)v.data == 9, "the new value"); w5set_close(s);
-        CHECK(was == 1 && after == big, "%s file: the old value was there %ld times, then %ld", big ? "large" : "small", was, after);
-        if (big) {
-            struct utimbuf u = {time(NULL) - 100, time(NULL) - 100}; utime(db, &u);      /* nobody changed it for a while: the next change clears up */
-            CHECK(!w5_append(db, &one, 1, &w, NULL, e, sizeof e) && !bytes_left(&a[17], 7), "still there after a change that came later: %s", e);
-            w.purge = W5_PURGE_NOW; CHECK(!w5_update(db, 18, &one, 1, &w, e, sizeof e) && !bytes_left(&a[18], 7), "purge now left it"); w.purge = W5_PURGE_AUTO;
-        }
+        CHECK(was == 1 && after == 1, "%s file: the old value was there %ld times, then %ld", big ? "large" : "small", was, after);
+        CHECK(goes(&a[17]), "%s file: the old value is still there after 30 s", big ? "large" : "small");
+        s = w5set_open(db, 2, e, sizeof e);
+        CHECK(s && w5set_rows(s) == n && !w5set_values(s, 0, 17, 1, &v, e, sizeof e) && *(int64_t *)(void *)v.data == 9 && !w5set_values(s, 0, 18, 1, &v, e, sizeof e) && *(int64_t *)(void *)v.data == a[18], "after the rewrite: %s", e); w5set_close(s);
+        w.purge = W5_PURGE_NOW; CHECK(!w5_update(db, 18, &one, 1, &w, e, sizeof e) && !bytes_left(&a[18], 7), "purge now left it: %s", e); w.purge = W5_PURGE_AUTO;
+        char orig[sizeof db], copy[sizeof db]; memcpy(orig, db, sizeof db); snprintf(copy, sizeof copy, "%s/copy.vcol", dir);
+        CHECK(!w5_update(db, 19, &one, 1, &w, e, sizeof e) && !vu_copy(db, copy, VU_CREATE, e, sizeof e), "%s", e);
+        memcpy(db, copy, sizeof db); CHECK(!bytes_left(&a[19], 7), "the copy has the old value"); unlink(db);
+        memcpy(db, orig, sizeof db); CHECK(goes(&a[19]), "the old value is still there after the copy");
         free(a); unlink(db);
     }
 }

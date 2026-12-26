@@ -2,6 +2,9 @@
 #ifndef VCOL_INTERNAL_H
 #define VCOL_INTERNAL_H
 #include "vcol.h"
+#include "utils/checkpoints/checkpoints.h"                            /* these three are included after db/db.c, and called from everywhere before it */
+#include "utils/recovery/recovery.h"
+#include "utils/cleanup/cleanup.h"
 
 static inline int box_fail(char *err, size_t errlen, const char *f, ...) {
     va_list a;
@@ -85,7 +88,7 @@ typedef struct {
     OvCell *all; uint64_t nall;                                      /* with cells of OV_OLD: every cell there was, by phys, the newest value first */
 } OvCol;
 typedef struct {
-    uint8_t kind, hist; uint64_t ver, n, phys; int64_t time; uint32_t xr, grp;         /* xr OV_BASE: a data segment */
+    uint8_t kind, hist; uint64_t ver, n, phys; int64_t time, until; uint32_t xr, grp;         /* xr OV_BASE: a data segment */
     uint64_t at, rows, bytes;                                        /* its rows in the image (a packed image holds several changes); its share of the file */
     uint8_t *rec; uint64_t reclen;                                   /* packed: its own record */
 } OvLog;
@@ -106,8 +109,27 @@ typedef struct { OvPiece *p; uint64_t n, cap; } OvPieces;
 
 typedef int (*OvSearch)(W5R *r, uint32_t lc, void *ctx, uint64_t **rows, uint64_t *n, char *err, size_t errlen);
 
+/* ---- old values and unfinished changes: utils/recovery/recovery.c, utils/cleanup/cleanup.c */
+static int ov_waits(const W5Many *s);                                 /* 1: changes without a version hide values that are still in the file */
+static uint64_t ov_over(const W5Many *s, uint64_t from);              /* the same when those below from are gone */
+static uint64_t ov_ended(const W5Many *s);                            /* the versions below this number were kept for some days (W5Write.keep_days), and these are over. 0: none */
+static int cln_plain(const char *file, const W5Write *given, char *err, size_t errlen);      /* the caller has the lock. given NULL: the usual settings */
+static int cln_stage(const char *tmp, char *err, size_t errlen);      /* a copy that nobody else knows yet: old values go out of it */
+static int cln_tables(char *err, size_t errlen);                      /* inside a change of a database that has done nothing else */
+
 /* ---- table/box.c */
 static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen);
+
+/* ---- the 64 bytes of a partition file (vcol.h, VCOL_STAMP_LEN) and its extension record "vcol.part" (part NULL: none). For utils/partitions, not installed */
+typedef struct { uint8_t salt[32], id[32]; const uint8_t *part; uint64_t part_len; } W5Stamp;
+/* a new partition file, or a whole new one in the place of path. The id must be whole and of kind 1. Changes, folds and joins keep salt and id; w5_write on that path does not */
+int w5_write_stamped(const char *path, const W5In *in, uint32_t n, const W5Write *w, const W5Stamp *stamp, char *err, size_t errlen);
+/* rows behind the others of a partition file; the new image gets this "vcol.part" */
+int w5_append_stamped(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint8_t *part, uint64_t part_len, uint64_t *gen, char *err, size_t errlen);
+/* vdb_init for a new partition file: an id of kind 2; part is not used. -> VU_OK or a VU_E_ code */
+int vdb_init_stamped(const char *path, const char *database, const W5Stamp *stamp, char *err, size_t errlen);
+/* the 64 bytes of a file: 1, 0: it is no partition file, -1: it cannot be read */
+static int stamp_of(const char *path, uint8_t out[VCOL_STAMP_LEN]);
 
 /* ---- table/edit.c, table/convert.c */
 static inline int edit_fail(char *err, size_t errlen, const char *f, ...);

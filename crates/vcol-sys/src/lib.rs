@@ -105,6 +105,7 @@ pub struct W5VersionInfo {
     pub what: *mut c_char,
     pub label: *mut c_char,
     pub scope: *mut c_char,
+    pub until: i64,
 }
 
 #[repr(C)]
@@ -462,6 +463,7 @@ extern "C" {
 
     // Changes and versions
     pub fn w5_change_options(versioned: c_int, scope: *const c_char, label: *const c_char, purge: c_int, version_made: *mut u64) -> *mut W5Write;
+    pub fn w5_change_days(w: *mut W5Write, days: u32);
     pub fn w5_delete(path: *const c_char, start: u64, count: u64, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_drop_columns(path: *const c_char, names: *const *const c_char, n: u32, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_compact(path: *const c_char, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
@@ -686,6 +688,7 @@ pub const VRS_READ_ONLY: i32 = 2;
 pub const VRS_NO_COMPANION: i32 = 4;
 pub const VRS_NORMAL: i32 = 8;
 pub const VRS_PURGE_NOW: i32 = 16;
+pub const VRS_KEEP_DAYS: i32 = 8;
 
 pub const VDB_DO_USE: i32 = 1;
 pub const VDB_DO_BEGIN: i32 = 2;
@@ -710,6 +713,16 @@ pub const VDB_DO_DROP: i32 = 20;
 pub const VDB_DO_FOLD: i32 = 21;
 pub const VDB_DO_BLOCK: i32 = 22;
 pub const VDB_DO_TO_PLAIN: i32 = 23;
+
+pub const VCOL_WORK_START: i32 = 1;
+pub const VCOL_WORK_WAIT: i32 = 2;
+pub const VCOL_WORK_NEXT: i32 = 3;
+pub const VCOL_WORK_CANCEL: i32 = 4;
+pub const VCOL_WORK_FORGET: i32 = 5;
+pub const VCOL_WORK_STATE: i32 = 6;
+pub const VCOL_WORK_LIMITS: i32 = 7;
+pub const VCOL_WORK_DRAIN: i32 = 8;
+pub const VCOL_WORK_END: i32 = 9;
 
 pub const VCOL_LOG_START: i32 = 1;
 pub const VCOL_LOG_STOP: i32 = 2;
@@ -763,6 +776,9 @@ pub type VrsLogDone = unsafe extern "C" fn(ctx: *mut c_void);
 
 extern "C" {
     pub fn vrs_log(what: i32, options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_work(what: i32, options: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_archive(options: VrsStr, data: VrsStr, out: *mut WJBuf, e: *mut VrsErr) -> i32;
+    pub fn vrs_submit(options: VrsStr, run: Option<unsafe extern "C" fn(usize) -> i64>, over: Option<unsafe extern "C" fn(usize, i64)>, ctx: usize, out: *mut WJBuf, e: *mut VrsErr) -> i32;
     pub fn vrs_log_field(raw: *const c_void, at: *mut u32, out: *mut VrsLogField) -> i32;
     pub fn vrs_log_to(levels: VrsStr, f: Option<VrsLogFn>, done: Option<VrsLogDone>, ctx: *mut c_void, e: *mut VrsErr) -> i32;
 }

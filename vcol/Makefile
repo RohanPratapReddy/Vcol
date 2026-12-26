@@ -57,7 +57,7 @@ all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/graphs utils/statemachine logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/vcol/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/partitions/lookups utils/archive utils/archive/algo utils/graphs utils/statemachine logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting porting/golang porting/rust,$(TOP)/src/vcol/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
@@ -129,6 +129,13 @@ $(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# the workers on this machine: the end of a program, the limit of memory, how busy its graphics cards are; also on Windows and macOS
+$(B)/workers: $(TOP)/src/tests/workers.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+# partition files (SPEC 19.2), checkpoints and sets; not part of check yet
+$(B)/partset: $(TOP)/src/tests/partset.c $(MODULES) $(B)/check.o $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/check.o -o $@ $(LIBS)
 # what AVX-512 gives beside AVX2 on this processor
 $(B)/wide: $(TOP)/src/tests/wide.c $(MODULES) $(RUST)
 	mkdir -p $(B)
@@ -152,11 +159,12 @@ vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/kernels $(B)/card $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/kernels $(B)/card $(B)/workers $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
 	cd $(B) && TMPDIR=$(B) $(B)/card
+	cd $(B) && TMPDIR=$(B) $(B)/workers
 	if [ "$$(uname)" = Linux ]; then $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/qat && cd $(B) && TMPDIR=$(B) $(B)/qat $(B)/qat_made.so; fi
 	cd $(B) && TMPDIR=$(B) $(B)/trees
 	cd $(B) && TMPDIR=$(B) $(B)/graphs
@@ -251,7 +259,7 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers
 	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
@@ -266,6 +274,7 @@ install: all
 	install -m 644 $(TOP)/src/vcol/logging/audit/audit.h $(DESTDIR)$(PREFIX)/include/logging/audit/audit.h
 	install -m 644 $(TOP)/src/vcol/logging/crash/crash.h $(DESTDIR)$(PREFIX)/include/logging/crash/crash.h
 	install -m 644 $(TOP)/src/vcol/porting/logport.h $(DESTDIR)$(PREFIX)/include/porting/logport.h
+	install -m 644 $(TOP)/src/vcol/workers/workport.h $(DESTDIR)$(PREFIX)/include/workers/workport.h
 	install -m 644 $(TOP)/src/vcol/porting/golang/goport.h $(DESTDIR)$(PREFIX)/include/porting/golang/goport.h
 	install -m 644 $(TOP)/src/vcol/porting/rust/rsport.h $(DESTDIR)$(PREFIX)/include/porting/rust/rsport.h
 

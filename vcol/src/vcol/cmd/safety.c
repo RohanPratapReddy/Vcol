@@ -49,15 +49,68 @@ static int c_verify(CArgs *a) {
             if (e) rc = c_say(e, "%s", err);
             else { if (!r.ok) { rc = CX_CORRUPT; c_list(c_form(a), &r.json, NULL, keys); } vu_report_free(&r); }
         }
-        if (!rc && !bad) c_note("%s: good", f);
+        if (!rc && !bad && db && !t && !use && vac_is(c_path(f))) rc = c_arc_verify(f);      /* its tables are in order: now the files in it. It says "good" itself */
+        else if (!rc && !bad) c_note("%s: good", f);
+        if (!rc) c_waits(f);
     }
     free(own);
     return rc ? rc : bad ? CX_NONE : CX_OK;
+}
+/* the rescue files of f, one after the other; *n: 0 at the first call. NULL: no more. Some may have been deleted in between */
+static char *c_rescue_next(const char *f, uint32_t *n) {
+    const size_t l = strlen(f) + 40;
+    char *p = (char *)c_get(l);
+    for (uint32_t gap = 0; gap < 1000; gap++) {
+        V9Stat st;
+        snprintf(p, l, "%s.rescue-%u.vcol.part", f, ++*n);
+        if (!v9_stat(p, &st)) return p;
+    }
+    free(p);
+    return NULL;
+}
+static uint32_t c_rescue_count(const char *f) { uint32_t n = 0, k = 0; for (char *p; (p = c_rescue_next(f, &n)); k++) free(p); return k; }
+static int c_rescue(CArgs *a, const char *f) {                        /* the list, or --add: the rows of one entry */
+    static const char *const names[] = {"number", "part", "rows", "columns", "bytes", "what"};
+    const int add = c_has(a, "add");
+    const uint64_t want = c_num(a, "add", 0);
+    char err[512] = "";
+    uint64_t at = 0;
+    uint32_t n = 0;
+    int rc = CX_OK, done = 0, broken = 0;
+    COut o;
+    memset(&o, 0, sizeof o);
+    if (add && !want) return c_usage("--add takes a number of the list that --rescue prints");
+    if (!add) c_out_open(&o, c_form(a), 6, names);
+    for (char *p; !rc && !done && (p = c_rescue_next(f, &n)); free(p)) {
+        VrcImage *im = NULL;
+        uint32_t k = 0;
+        const int r = vrc_images(p, &im, &k, err, sizeof err);
+        if (r) { c_say(r, "%s", err); broken = 1; continue; }      /* a damaged one does not hide the others */
+        if (!k && !add) c_note("%s: nothing whole in it", p);
+        for (uint32_t q = 0; q < k && !rc && !done; q++) {
+            at++;
+            if (!add) {
+                const char *what = im[q].change ? "an update or a delete" : "rows";
+                c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)at); c_out(&o, CT_TEXT, p, strlen(p)); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)im[q].rows);
+                c_outf(&o, CT_NUMBER, "%u", im[q].cols); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)im[q].len); c_out(&o, CT_TEXT, what, strlen(what));
+            } else if (at == want) {
+                done = 1;
+                const int w = vrc_add_rows(p, q, f, err, sizeof err);
+                if (w) rc = c_say(w, "%s", err); else c_note("%s added", c_n(im[q].rows, "row"));
+            }
+        }
+        free(im);
+    }
+    if (!add) { if (at) c_out_close(&o); else c_out_drop(&o); }
+    if (!rc && add && !done) return c_say(VU_E_NOTFOUND, "there is no number %llu in the list of --rescue", (unsigned long long)want);
+    return rc ? rc : broken && !add ? CX_CORRUPT : at ? CX_OK : CX_NONE;
 }
 static int c_repair(CArgs *a) {
     char err[512] = "", status[200] = "";
     const char *f = c_path(a->pos[0]), *backup = c_opt(a, "backup");
     int fix = c_has(a, "fix");
+    if (c_has(a, "rescue")) return fix || backup || c_has(a, "protect") ? c_usage("--rescue goes with --add only") : c_rescue(a, f);
+    if (c_has(a, "add")) return c_usage("--add belongs to --rescue");
     if (c_has(a, "protect")) {
         uint64_t p = c_num(a, "protect", 0);
         if (!p || p > 50) return c_usage("--protect takes 1 to 50 percent");
@@ -66,6 +119,7 @@ static int c_repair(CArgs *a) {
     if (vdb_is(f) == 1) return c_say(VU_E_UNSUPPORTED, "%s: a database file mends an interrupted commit itself when it is opened. For more there are its backups", a->pos[0]);
     if (fix && !backup && !c_sure("%s is changed without a copy of it (--backup FILE makes one)", a->pos[0])) return CX_USAGE;
     uint32_t bad = 0;
+    const uint32_t saved = c_rescue_count(f);
     if (w5_fec_pct(f)) {                                               /* with correction data: first what was overwritten */
         if (fix && backup) { int r = vu_copy(f, c_path(backup), VU_CREATE, err, sizeof err); if (r) return c_say(r, "%s", err); backup = NULL; }
         if (w5_fec_repair(f, fix, &bad, err, sizeof err)) return c_w5(err);
@@ -74,6 +128,7 @@ static int c_repair(CArgs *a) {
     uint64_t cut = 0;
     if (w5box_repair(f, fix, backup ? c_path(backup) : NULL, status, sizeof status, &cut, err, sizeof err)) return c_w5(err);
     fprintf(c_file ? c_file : stdout, "%s\n", status);
+    if (c_rescue_count(f) > saved) c_note("what was cut off is saved: vcol repair %s --rescue shows it", a->pos[0]);
     if (!strcmp(status, "repairable")) c_note("it ends in the middle of a change; whole up to byte %llu. --fix cuts the rest off", (unsigned long long)cut);
     return !strcmp(status, "ok") || !strncmp(status, "repaired", 8) ? bad && !fix ? CX_NONE : CX_OK : !strncmp(status, "repairable", 10) ? CX_NONE : CX_CORRUPT;
 }

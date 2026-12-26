@@ -9,7 +9,7 @@ public final class Vcol {
     private Vcol() { }
 
     /** The table as it was right before change `version`; rows: touched by it. */
-    public record Version(long version, long rows, long bytes, Instant time, boolean pending, String what, String label, String scope) { }
+    public record Version(long version, long rows, long bytes, Instant time, boolean pending, String what, String label, String scope, Instant until) { }
     public record Pending(long changes, long bytes) { }
 
     public static void write(String path, WriteOptions options, Column... columns) { Native.write(0, Native.must(path), Column.raw(columns), WriteOptions.raw(options)); }
@@ -42,7 +42,7 @@ public final class Vcol {
         List<Version> l = new ArrayList<>();
         for (int k = 0; k + 3 < a.length; k += 4) {
             long[] x = (long[]) a[k];
-            l.add(new Version(x[0], x[1], x[2], time(x[3]), x[4] != 0, Native.text((byte[]) a[k + 1]), Native.text((byte[]) a[k + 2]), Native.text((byte[]) a[k + 3])));
+            l.add(new Version(x[0], x[1], x[2], time(x[3]), x[4] != 0, Native.text((byte[]) a[k + 1]), Native.text((byte[]) a[k + 2]), Native.text((byte[]) a[k + 3]), x[5] == 0 ? null : time(x[5])));
         }
         return l;
     }

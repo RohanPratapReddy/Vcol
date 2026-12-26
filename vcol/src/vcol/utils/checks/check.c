@@ -68,7 +68,8 @@ static void v5c_close_fd(int fd) { close(fd); }
 /* Independent of vcol.c: header prefix is 56 bytes:
  *   0..33   "volumetric columnar storage format" (34 bytes)
  *   34..49  vDDDD.DDDD.DDDDD (16 bytes)
- *   50..55  6 zero bytes */
+ *   50      1 in a partition file, else 0; 51..55 zero bytes
+ * In a partition file 64 bytes follow, a salt (32) and the partition id (32), and everything else stands 64 bytes further */
 static int v5c_hdr_prefix_ok(const uint8_t *p) {
     static const uint8_t magic[34] = {
         0x76, 0x6F, 0x6C, 0x75, 0x6D, 0x65, 0x74, 0x72, 0x69, 0x63, 0x20,
@@ -78,7 +79,8 @@ static int v5c_hdr_prefix_ok(const uint8_t *p) {
     };
     if (memcmp(p, magic, 34) != 0) return 0;
     if (memcmp(p + 34, "v0000.0000.00000", 16) != 0) return 0;
-    for (int i = 50; i < 56; i++) {
+    if (p[50] > 1) return 0;
+    for (int i = 51; i < 56; i++) {
         if (p[i] != 0) return 0;
     }
     return 1;
@@ -652,9 +654,17 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     f->ver = (int)ver;
     NEED(c, total == size && !(hlen % 8) && hlen >= 368 && hlen <= 64 * MB && hlen + 72 <= dstart && dstart <= dend && dend == moff && !(dstart % 64) && !(moff % 8) && moff <= size - 72 &&
          mlen == size - 72 - moff && mlen >= 40 && !(mlen % 8), "bad extents");
+    const uint64_t whole = hlen;
     V5cBuf h = at(c, f, 0, hlen), lft = at(c, f, hlen, 72), m = at(c, f, moff, mlen);
     NEED(c, !memcmp(lft.p, ft.p, 72), "leading footer mismatch");
-    NEED(c, v5c_hdr_prefix_ok(h.p) && v5c_le(h.p + 176, 8) == size && v5c_le(h.p + 184, 8) == hlen, "bad header");
+    NEED(c, v5c_hdr_prefix_ok(h.p), "bad header");
+    if (h.p[50]) {                                                   /* a partition file. Below, h and hlen are the header without the 64 bytes, whole is its length in the file */
+        const uint8_t *id = h.p + 88;
+        NEED(c, !f->base && hlen >= 368 + 64, "bad header");
+        NEED(c, id[24] == 1 && id[25] == 1 && (V5C_NOSUMS || v5c_crc32(0, id, 28) == v5c_le(id + 28, 4)), "damaged partition id");
+        h.p += 64; h.n -= 64; hlen -= 64;
+    }
+    NEED(c, v5c_le(h.p + 176, 8) == size && v5c_le(h.p + 184, 8) == whole, "bad header");
     NEED(c, digest_is(h.p + 192, hlen - 192, h.p + 56), "header digest mismatch");
     NEED(c, digest_is(m.p, mlen, h.p + 312) && (V5C_NOSUMS || v5c_crc32(0, m.p, mlen) == mcrc), "master digest mismatch");
     f->dstart = dstart;
@@ -664,14 +674,14 @@ static void open_file(V5cCtx *c, V5cFile *f) {
     uint64_t cb = v5c_le(h.p + 212, 4), pb = v5c_le(h.p + 216, 4), np_ = v5c_le(h.p + 220, 4);
     unsigned iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6 & 3), pw = 1u << (pm & 3);
     NEED(c, nc && nc <= MB && (magic & 3) == 2 && pm < 4 && f->content < 4 && most >= 1 && most <= 9 && h.p[224] == 0 && h.p[225] == 0x5C && v5c_zero(h.p + 261, 3), "bad header");
-    NEED(c, v5c_le(h.p + 264, 8) == hlen && v5c_le(h.p + 272, 8) == dstart - hlen - 72, "bad header");
+    NEED(c, v5c_le(h.p + 264, 8) == whole && v5c_le(h.p + 272, 8) == dstart - whole - 72, "bad header");
     uint64_t e = iw + nw + dw;
     V5cBuf ct = sub(h, 344, 344 + cb), stages = sub(h, 344 + cb, 344 + cb + nc), pt = sub(h, 344 + cb + nc, 344 + cb + nc + pb);
     NEED(c, cb == nc * e + 8 && pt.n == pb && pb >= 8 && ct.n >= 8 && !memcmp(ct.p, "CTB5", 4) && !memcmp(ct.p + ct.n - 4, "ctb5", 4) && !memcmp(pt.p, "PTB5", 4) &&
          !memcmp(pt.p + pb - 4, "ptb5", 4), "bad table markers");
     NEED(c, hlen == v5c_up(344 + cb + nc + pb, 8) && v5c_zero(h.p + 344 + cb + nc + pb, hlen - (344 + cb + nc + pb)), "bad header length");
 
-    V5cBuf md = at(c, f, hlen + 72, dstart - hlen - 72);
+    V5cBuf md = at(c, f, whole + 72, dstart - whole - 72);
     NEED(c, digest_is(md.p, md.n, h.p + 280) && digest_is(md.p, md.n, h.p + 96), "metadata digest mismatch");
     NEED(c, md.n >= 16 && !memcmp(md.p, "META", 4) && v5c_le(md.p + 4, 2) == 2 && !v5c_le(md.p + 12, 4), "bad metadata");
     uint64_t k = v5c_le(md.p + 6, 2), pos = 16 + 32 * k, last = 0;
@@ -871,11 +881,12 @@ static uint64_t v5c_fec_end_fd(int fd, uint64_t size) {
     if (ver != 1 || flags != 0 || fs % 8 || de > fs || fs > size || fl != size - fs || fl < 104) return size;
     return de;
 }
-/* with a correction block behind the file, header fields 88, 128 and 168 say how many bits before the end of everything the parity of the first stripe,
+/* with a correction block behind the file, header fields 88, 128 and 168 (64 bytes further in a partition file) say how many bits before the end of everything the parity of the first stripe,
    of the stripe with the metadata and of the stripe with the data starts */
 static int v5c_fec_fields(int fd, uint64_t size, uint64_t end) {
-    uint8_t f[72], b[176], h[192], t[72];
-    if (end < 264 || v5c_pread(fd, f, 72, size - 72) != 72 || v5c_pread(fd, h, 192, 0) != 192 || v5c_pread(fd, t, 72, end - 72) != 72) return 0;
+    uint8_t f[72], b[176], all[256], t[72];
+    if (end < 328 || v5c_pread(fd, f, 72, size - 72) != 72 || v5c_pread(fd, all, 256, 0) != 256 || v5c_pread(fd, t, 72, end - 72) != 72) return 0;
+    const uint8_t *h = all + (all[50] == 1 ? 64 : 0);
     uint64_t start = v5c_le(f + 8, 8);
     if (start > size - 176 || v5c_pread(fd, b, 176, start) != 176 || memcmp(b, "FEC5", 4)) return 0;
     uint64_t data = v5c_le(b + 6, 2), par = v5c_le(b + 8, 2), shard = v5c_le(b + 12, 4), left = end, dir = 0, count = 0;
@@ -1667,12 +1678,33 @@ static int safe_array(uint32_t dtype, unsigned rank) {
     static const unsigned char most[] = {3, 4, 2, 1, 2, 8}, least[] = {2, 4, 1, 1, 2, 1};
     return dtype >= 0xE1 && dtype <= 0xE6 && rank >= least[dtype - 0xE1] && rank <= most[dtype - 0xE1];
 }
+/* S8: the extension records of a safe file. vcol.hashes first, if at all; then what a partition file says about itself, each once: "vcol.part" (version 1, table, columns, tiles, the
+ * column ids and zeros to 8, per tile 72 bytes or 136) and "vcol.part.table" (version 1, how it is cut, two lengths, two texts) */
+static void safe_records(V5cCtx *c, V5cFile *f) {
+    const uint8_t *p = f->part[6].p;
+    const uint64_t n = v5c_le(p + 4, 4);
+    int part = 0, table = 0;
+    NEED(c, n <= 3, "safe S8");
+    for (uint64_t i = 0; i < n; i++) {
+        const uint8_t *x = p + 16 + 24 * i, *name = p + 16 + 24 * n + v5c_le(x + 8, 4), *d = p + 16 + 24 * n + v5c_le(x + 16, 4);
+        const uint64_t flags = v5c_le(x + 4, 4), nl = v5c_le(x + 12, 4), len = v5c_le(x + 20, 4);
+        NEED(c, v5c_le(x, 4) == NONE, "safe S8");
+        if (nl == 11 && !memcmp(name, "vcol.hashes", 11)) { NEED(c, !i && flags == 2, "safe S8"); continue; }
+        NEED(c, !flags && len >= 16 && v5c_le(d, 4) == 1, "safe S8");
+        const uint64_t a = v5c_le(d + 8, 4), b = v5c_le(d + 12, 4);
+        if (nl == 9 && !memcmp(name, "vcol.part", 9)) {
+            const uint64_t head = 16 + v5c_up(4 * a, 8);
+            NEED(c, !part++ && len >= head && (len == head + 72 * b || len == head + 136 * b) && v5c_zero(d + 16 + 4 * a, head - 16 - 4 * a), "safe S8");
+        } else NEED(c, nl == 15 && !memcmp(name, "vcol.part.table", 15) && !table++ && len == 16 + a + b, "safe S8");
+    }
+}
 /* vcol.hashes: section 4.1 */
 static void safe_hashes(V5cCtx *c, V5cFile *f) {
     const uint8_t *x = f->part[6].p;
     uint64_t have = v5c_le(x + 36, 4), at_hash = 48 + 16ull * f->np, used = 0;
     uint8_t d[32];
-    x += 51;
+    if (v5c_le(x + 28, 4) != 11) return;                               /* S8: it is the first record, or not there */
+    x += 16 + 24 * v5c_le(x + 4, 4) + 11;
     NEED(c, have >= at_hash && !memcmp(x, "HSH5", 4) && x[4] == f->ver - 4 && x[5] == 1 && v5c_zero(x + 6, 2) && v5c_le(x + 8, 4) == f->np && v5c_zero(x + 12, 4), "safe 4.1: head");
     uint64_t foot = v5c_le(at(c, f, 0, 344).p + 176, 8) - 72, master = v5c_le(at(c, f, foot, 72).p + 40, 8);
     V5cBuf m = at(c, f, master, 32);
@@ -2476,10 +2508,7 @@ int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
     NEED(&c, v5c_zero(h.p + 88, 8) && v5c_zero(h.p + 128, 8) && v5c_zero(h.p + 168, 8), "safe S3");
     NEED(&c, f->nc <= 65536 && f->np <= 65536, "safe: limit");
     NEED(&c, !f->content && !f->have[4] && !f->have[5], "safe S7");
-    if (f->have[6]) {
-        const uint8_t *x = f->part[6].p;
-        NEED(&c, v5c_le(x + 4, 4) == 1 && v5c_le(x + 16, 4) == NONE && v5c_le(x + 20, 4) == 2 && v5c_le(x + 28, 4) == 11 && !memcmp(x + 40, "vcol.hashes", 11), "safe S8");
-    }
+    if (f->have[6]) safe_records(&c, f);
     uint64_t next = 40ull * f->nc;
     for (uint32_t i = 0; i < f->nc; i++) {
         const uint8_t *x = f->part[2].p + 40ull * i;

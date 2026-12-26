@@ -74,6 +74,7 @@ struct V5File {
     int fd, profile; const uint8_t *mem; uint8_t *owned; void *map; uint64_t map_len;      /* mem: the bytes of the file. map: they are the file itself, mapped */
     uint64_t base, len, hlen, dstart, mlen, moff, rows;
     uint8_t *head, *master;
+    const uint8_t *fixed;                                  /* head, or 64 bytes behind it in a partition file: the fields of the header are at fixed + VCOL_OFF_* */
     uint32_t nc, np, ns, nm; uint8_t content, ver;       /* ver: of the footer, 5 or 6 */
     v5f_Col *cols; v5f_Part *parts; v5f_Model *models; const uint8_t *spaces;
     uint32_t *clist, *plists; const uint8_t **progs; uint16_t *plens;
@@ -1312,6 +1313,9 @@ static inline int check_records(V5File *f, const uint8_t *p, uint64_t len, int k
     return 0;
 }
 
+/* a partition id that is whole and of this kind (vcol.h) */
+static int hdr_id_ok(const uint8_t id[VCOL_PART_ID_LEN], int kind) { return id[24] == kind && id[25] == 1 && (SUMS_OFF || crc_of(0, id, 28) == v5f_r32(id + 28)); }
+
 static inline V5File *open_common(V5File *f, int profile, char *err, size_t errlen) {
     uint8_t ft[FOOT], dg[32];
     int knows = profile > 0 && profile & V5_KNOWS;
@@ -1331,28 +1335,35 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     f->head = (uint8_t *)malloc(dstart); f->master = (uint8_t *)malloc(mlen); f->dctx = dctx_take();
     if (!f->head || !f->master || !f->dctx) FAIL("out of memory");
     if (src_read(f, 0, dstart, f->head) || src_read(f, moff, mlen, f->master)) FAIL("%s", cannot(f));
-    const uint8_t *h = f->head, *m = f->master;
-    if (!vcol_hdr_prefix_ok(h) || r64(h + VCOL_OFF_TOTAL) != len || r64(h + VCOL_OFF_HLEN) != hlen) FAIL("bad header");
-    if (memcmp(h + hlen, ft, FOOT) != 0) FAIL("leading footer mismatch");
+    const uint8_t *all = f->head, *m = f->master;
+    if (!vcol_hdr_prefix_ok(all)) FAIL("bad header");
+    const uint32_t more = vcol_hdr_more(all);
+    if (more && (f->base || hlen < FIXED_HDR + 24 + more)) FAIL("bad header");      /* only the image at the start of a file is that of a partition file */
+    if (more && !hdr_id_ok(all + VCOL_OFF_PART_ID, VCOL_KIND_IMAGE)) FAIL("damaged partition id");
+    const uint8_t *h = all + more;                                /* from here on every field is where it is in other files; hlen counts from the start of the file */
+    const uint64_t hl = hlen - more;
+    f->fixed = h;
+    if (r64(h + VCOL_OFF_TOTAL) != len || r64(h + VCOL_OFF_HLEN) != hlen) FAIL("bad header");
+    if (memcmp(h + hl, ft, FOOT) != 0) FAIL("leading footer mismatch");
     if (!SUMS_OFF) {
-        v9_sha256(h + VCOL_OFF_BODY, hlen - VCOL_OFF_BODY, dg); if (memcmp(dg, h + VCOL_OFF_HDR_SHA, 32)) FAIL("header digest mismatch");
+        v9_sha256(h + VCOL_OFF_BODY, hl - VCOL_OFF_BODY, dg); if (memcmp(dg, h + VCOL_OFF_HDR_SHA, 32)) FAIL("header digest mismatch");
         v9_sha256(m, mlen, dg); if (memcmp(dg, h + 312, 32) || crc_of(0, m, mlen) != v5f_r32(ft + 56)) FAIL("master digest mismatch");
-        v9_sha256(h + hlen + FOOT, dstart - hlen - FOOT, dg); if (memcmp(dg, h + 280, 32) || memcmp(dg, h + VCOL_OFF_META_SHA, 32)) FAIL("metadata digest mismatch");
+        v9_sha256(h + hl + FOOT, dstart - hlen - FOOT, dg); if (memcmp(dg, h + 280, 32) || memcmp(dg, h + VCOL_OFF_META_SHA, 32)) FAIL("metadata digest mismatch");
     }
     uint64_t nc = r64(h + 192);
     f->rows = r64(h + 200); f->content = h[210];
     unsigned magic = h[208], iw = 1u << (magic >> 2 & 3), nw = 1u << (magic >> 4 & 3), dw = 1u << (magic >> 6), pw = 1u << (h[209] & 3), e = iw + nw + dw;
     uint64_t cb = v5f_r32(h + 212), pb = v5f_r32(h + 216), np = v5f_r32(h + 220);
     if (!nc || nc > (1u << 20) || (magic & 3) != 2 || h[209] >> 2 || h[210] > 3 || h[211] < 1 || h[211] > 9 || h[225] != 0x5C || h[224] || !zero(h + 261, 3) ||
-        r64(h + 264) != hlen || r64(h + 272) != dstart - hlen - FOOT || cb != nc * e + 8 || np > nc * 65536 || cb > hlen - FIXED_HDR || nc > hlen - FIXED_HDR - cb || pb < 8 || pb > hlen - FIXED_HDR - cb - nc) FAIL("bad header");
+        r64(h + 264) != hlen || r64(h + 272) != dstart - hlen - FOOT || cb != nc * e + 8 || np > nc * 65536 || cb > hl - FIXED_HDR || nc > hl - FIXED_HDR - cb || pb < 8 || pb > hl - FIXED_HDR - cb - nc) FAIL("bad header");
     const uint8_t *ct = h + FIXED_HDR, *stg = ct + cb, *pt = stg + nc, *pend = pt + pb;
     if (memcmp(ct, "CTB5", 4) || memcmp(ct + cb - 4, "ctb5", 4) || memcmp(pt, "PTB5", 4) || memcmp(pend - 4, "ptb5", 4)) FAIL("bad table markers");
-    if (hlen != up((uint64_t)(pend - h), 8) || !zero(pend, (uint64_t)(h + hlen - pend))) FAIL("bad header length");
+    if (hl != up((uint64_t)(pend - h), 8) || !zero(pend, (uint64_t)(h + hl - pend))) FAIL("bad header length");
     f->nc = (uint32_t)nc;
     if (!(f->cols = (v5f_Col *)calloc(nc, sizeof *f->cols))) FAIL("out of memory");
 
     /* metadata (immediately after the leading footer at hlen) */
-    const uint8_t *md = h + hlen + FOOT; uint64_t ml = dstart - hlen - FOOT, pos;
+    const uint8_t *md = h + hl + FOOT; uint64_t ml = dstart - hlen - FOOT, pos;
     if (ml < 16 || memcmp(md, "META", 4) || v5f_r16(md + 4) != 2 || v5f_r32(md + 12)) FAIL("bad metadata");
     uint32_t nparts = v5f_r16(md + 6), last = 0; const uint8_t *part[7] = {0}; uint64_t plen[7] = {0};
     if (nparts < 3 || nparts > 6 || (pos = 16 + 32ull * nparts) > ml) FAIL("bad metadata");
@@ -1631,10 +1642,11 @@ static inline uint64_t w5_fec_logical_end_fd(int fd, uint64_t size) {
 }
 /* the three pointers in the header of a file that ends with a correction block (they are covered by no digest). Every stripe has the same number of parity shards */
 static int fec_points_ok(int fd, uint64_t size) {
-    uint8_t ft[FEC5_FOOTER], hd[32], h[VCOL_OFF_BODY], lf[72];
+    uint8_t ft[FEC5_FOOTER], hd[32], all[VCOL_OFF_BODY + VCOL_STAMP_LEN], lf[72];
     uint64_t fs, de, fl;
     if (size < FEC5_FOOTER || v9_pread(fd, ft, sizeof ft, size - sizeof ft) != (int64_t)sizeof ft || !fec_parse_footer(ft, size, &fs, &de, &fl)) return 1;
-    if (de < VCOL_OFF_BODY + 72 || v9_pread(fd, hd, sizeof hd, fs) != (int64_t)sizeof hd || v9_pread(fd, h, sizeof h, 0) != (int64_t)sizeof h || v9_pread(fd, lf, 72, de - 72) != 72) return 0;
+    if (de < sizeof all + 72 || v9_pread(fd, hd, sizeof hd, fs) != (int64_t)sizeof hd || v9_pread(fd, all, sizeof all, 0) != (int64_t)sizeof all || v9_pread(fd, lf, 72, de - 72) != 72) return 0;
+    const uint8_t *h = all + vcol_hdr_more(all);
     uint64_t k = fec_r16(hd + 6), m = fec_r16(hd + 8), shard = fec_r32(hd + 12), n = fec_r32(hd + 24), cap = k * shard;
     if (memcmp(hd, "FEC5", 4) || !cap || !m || k + m > 255 || fec_r64(hd + 16) != de || n != (de - 1) / cap + 1 || n > fl / (m * shard)) return 0;
     uint64_t at[3] = {0, fec_r64(h + VCOL_OFF_HLEN) + 72, fec_r64(lf + 24)};
@@ -1649,9 +1661,10 @@ static int fec_points_ok(int fd, uint64_t size) {
 int w5_fec_stale(const char *path) {
     int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), stale = 0;
     V9Stat sb;
-    uint8_t h[VCOL_OFF_BODY];
+    uint8_t all[VCOL_OFF_BODY + VCOL_STAMP_LEN];
+    const uint8_t *h = all;
     if (fd < 0) return 0;
-    if (!v9_fstat(fd, &sb) && v9_pread(fd, h, sizeof h, 0) == (int64_t)sizeof h && vcol_hdr_prefix_ok(h) && w5_fec_logical_end_fd(fd, (uint64_t)sb.st_size) == (uint64_t)sb.st_size)
+    if (!v9_fstat(fd, &sb) && v9_pread(fd, all, sizeof all, 0) == (int64_t)sizeof all && vcol_hdr_prefix_ok(all) && w5_fec_logical_end_fd(fd, (uint64_t)sb.st_size) == (uint64_t)sb.st_size && (h += vcol_hdr_more(all)))
         stale = (fec_r64(h + VCOL_OFF_HDR_ECC) | fec_r64(h + VCOL_OFF_META_ECC) | fec_r64(h + VCOL_OFF_DATA_ECC)) != 0;
     v9_close_fd(fd);
     return stale;
@@ -1680,7 +1693,8 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
 /* FEC5 Header layout (32 + 64 + 72 + 8 = 176 bytes):
  *   0..3   "FEC5"
  *   4      ver = 1
- *   5      flags = 0
+ *   5      flags: 1 = the file is a partition file and its salt (bytes 56..87) counts as zero in the digests, the parity and hdr_copy below, so that
+ *          a new salt does not make the block wrong. A repair leaves the salt of the file as it is
  *   6..7   k_max (u16)
  *   8..9   m_per_stripe (u16)
  *  10..11  the percentage asked for (u16; 0 in older files)
@@ -1694,6 +1708,16 @@ static inline int fec_read_all(int fd, void *buf, uint64_t len, uint64_t off) {
  * 172..175 ftr_len (u32)
  */
 #define FEC5_HDR 176
+#define FEC5_NO_SALT 1
+/* the salt of a stripe that starts at byte 0, n bytes of it, as zero */
+static inline void fec_no_salt(uint8_t *p, uint64_t n) { if (n > VCOL_OFF_SALT) memset(p + VCOL_OFF_SALT, 0, n - VCOL_OFF_SALT < VCOL_SALT_LEN ? n - VCOL_OFF_SALT : VCOL_SALT_LEN); }
+/* writes a repaired piece, but nothing over the salt */
+static int fec_write_beside_salt(int fd, const uint8_t *p, uint64_t n, uint64_t off) {
+    const uint64_t a = VCOL_OFF_SALT, z = VCOL_OFF_SALT + VCOL_SALT_LEN, end = off + n;
+    if (off < a && fec_write_all(fd, p, (end < a ? end : a) - off, off)) return -1;
+    const uint64_t from = off > z ? off : z;
+    return end > from ? fec_write_all(fd, p + (from - off), end - from, from) : 0;
+}
 
 /* the redundancy a file was given, 0: none */
 uint8_t w5_fec_pct(const char *path) {
@@ -1762,6 +1786,8 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
     if (fec_read_all(fd, hdr + 32, hlen, 0) || fec_read_all(fd, hdr + 96, flen, data_end - flen)) {
         v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "read error"); return -1;
     }
+    const int salted = data_end >= FIXED_HDR + VCOL_STAMP_LEN && vcol_hdr_prefix_ok(hdr + 32) && vcol_hdr_more(hdr + 32);
+    if (salted) { hdr[5] = FEC5_NO_SALT; fec_no_salt(hdr + 32, hlen); }
 
     W5Buf fec_buf = {0};
     w5buf_put(&fec_buf, hdr, FEC5_HDR);
@@ -1789,10 +1815,11 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
 
     /* Populate header, metadata, and data/blobs ECC bit offsets (from EOF) BEFORE hashing & encoding stripes */
     if (data_end >= FIXED_HDR) {
-        uint8_t pfx[VCOL_OFF_BODY];
+        uint8_t pfx[VCOL_OFF_BODY + VCOL_STAMP_LEN];                 /* no image is smaller than this and its footer */
         uint8_t fcopy[FOOT];
         if (!fec_read_all(fd, pfx, sizeof pfx, 0) && !fec_read_all(fd, fcopy, FOOT, data_end - FOOT) && vcol_hdr_prefix_ok(pfx)) {
-            uint64_t v_hlen = fec_r64(pfx + VCOL_OFF_HLEN);
+            const uint32_t more = vcol_hdr_more(pfx);
+            uint64_t v_hlen = fec_r64(pfx + more + VCOL_OFF_HLEN);
             uint64_t v_dstart = fec_r64(fcopy + 24);
             uint64_t fec_eof = fec_start + FEC5_HDR + total_dir + total_parity + FEC5_FOOTER;
             uint64_t par_base = fec_start + FEC5_HDR + total_dir;
@@ -1806,9 +1833,9 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
             uint64_t ecc_data_bit = (fec_eof - (par_base + (uint64_t)s_data * m_per * shard_size)) * 8ull;
             uint8_t eb[8];
             int wrc = 0;
-            fec_w64(eb, ecc_hdr_bit);  wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_HDR_ECC);
-            fec_w64(eb, ecc_meta_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_META_ECC);
-            fec_w64(eb, ecc_data_bit); wrc |= fec_write_all(fd, eb, 8, VCOL_OFF_DATA_ECC);
+            fec_w64(eb, ecc_hdr_bit);  wrc |= fec_write_all(fd, eb, 8, more + VCOL_OFF_HDR_ECC);
+            fec_w64(eb, ecc_meta_bit); wrc |= fec_write_all(fd, eb, 8, more + VCOL_OFF_META_ECC);
+            fec_w64(eb, ecc_data_bit); wrc |= fec_write_all(fd, eb, 8, more + VCOL_OFF_DATA_ECC);
             if (wrc) {
                 free(d_buf); free(dir); free(par_all); free(fec_buf.p); v9_close_fd(fd);
                 if (err && errlen) snprintf(err, errlen, "write error");
@@ -1830,6 +1857,7 @@ static int fec_add_held(const char *path, uint8_t fec_pct, char *err, size_t err
             if (err && errlen) snprintf(err, errlen, "read error");
             return -1;
         }
+        if (salted && !s) fec_no_salt(d_buf, sbytes);
         fec_w16(dir + dpos, (uint16_t)k);
         fec_w16(dir + dpos + 2, (uint16_t)m);
         fec_w32(dir + dpos + 4, (uint32_t)sbytes);
@@ -1893,16 +1921,22 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
     uint32_t k_max = fec_r16(fec + 6), m_per = fec_r16(fec + 8), shard_size = fec_r32(fec + 12);
     uint64_t h_data_end = fec_r64(fec + 16);
     uint32_t n_stripes = fec_r32(fec + 24);
+    const int salted = fec[5] & FEC5_NO_SALT;
     if (h_data_end != data_end || !k_max || !m_per || !shard_size || !n_stripes) {
         free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 parameters"); return -1;
     }
 
+    /* the block may be forged, with a right checksum: the stripes must be exactly those of data_end bytes, or the buffers below are too small for them */
     uint64_t stripe_cap = (uint64_t)k_max * (uint64_t)shard_size;
+    if (!data_end || k_max + m_per > 255 || shard_size > body_len || n_stripes != (data_end - 1) / stripe_cap + 1) {
+        free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 parameters"); return -1;
+    }
     uint64_t dpos = FEC5_HDR, total_parity = 0;
     for (uint32_t s = 0; s < n_stripes; s++) {
         if (dpos + 8 > body_len) { free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "truncated FEC5 dir"); return -1; }
         uint32_t k = fec_r16(fec + dpos), m = fec_r16(fec + dpos + 2);
-        if (!k || k + m > 255 || dpos + 8 + (uint64_t)(k + m) * 32 > body_len) {
+        const uint64_t left = data_end - (uint64_t)s * stripe_cap, sb_ = left < stripe_cap ? left : stripe_cap;
+        if (k != (sb_ + shard_size - 1) / shard_size || fec_r32(fec + dpos + 4) != sb_ || k + m > 255 || dpos + 8 + (uint64_t)(k + m) * 32 > body_len) {
             free(fec); v9_close_fd(fd); if (err && errlen) snprintf(err, errlen, "bad FEC5 stripe entry"); return -1;
         }
         dpos += 8 + (uint64_t)(k + m) * 32;
@@ -1916,8 +1950,9 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
     uint64_t ppos = 0;
     uint32_t bad_total = 0, fixed_total = 0;
 
-    uint8_t *d_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
-    uint8_t *rec_buf = (uint8_t *)w5_alloc((uint64_t)k_max * shard_size);
+    const uint64_t most = fec_r16(fec + FEC5_HDR);                    /* shards of the first stripe: no other has more. A small file needs no room for k_max of them */
+    uint8_t *d_buf = (uint8_t *)w5_alloc(most * shard_size);
+    uint8_t *rec_buf = (uint8_t *)w5_alloc(most * shard_size);
     uint8_t *mat = (uint8_t *)w5_alloc((uint64_t)k_max * k_max);
     uint8_t *inv = (uint8_t *)w5_alloc((uint64_t)k_max * k_max);
 
@@ -1935,6 +1970,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
         if (fec_read_all(fd, d_buf, sbytes, off)) {
             free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd); return -1;
         }
+        if (salted && !s) fec_no_salt(d_buf, sbytes);
         uint8_t bad_d[256] = {0}, bad_p[256] = {0};
         uint32_t nbad_d = 0, ngood = 0;
         uint32_t pick_idx[256];
@@ -1990,7 +2026,7 @@ static inline int fec_process(const char *path, int fix, uint32_t *out_count, ch
             }
             uint64_t woff = off + (uint64_t)j * shard_size;
             uint64_t wlen = (woff + shard_size <= off + sbytes) ? shard_size : (off + sbytes - woff);
-            if (fec_write_all(fd, dst, wlen, woff)) {
+            if (salted ? fec_write_beside_salt(fd, dst, wlen, woff) : fec_write_all(fd, dst, wlen, woff)) {
                 free(d_buf); free(rec_buf); free(mat); free(inv); free(fec); v9_close_fd(fd);
                 if (err && errlen) snprintf(err, errlen, "write error");
                 return -1;
@@ -2134,13 +2170,13 @@ static inline int check_levels(V5File *f, v5f_Part *p, char *err, size_t errlen)
     return 0;
 }
 int v5_integrity(const V5File *f, W5Integrity *out) {
-    if (!f || !out || !f->head || f->hlen < VCOL_OFF_BODY) return -1;
-    memcpy(out->hdr_sha256,  f->head + VCOL_OFF_HDR_SHA,  32);
-    memcpy(out->meta_sha256, f->head + VCOL_OFF_META_SHA, 32);
-    memcpy(out->data_sha256, f->head + VCOL_OFF_DATA_SHA, 32);
-    out->hdr_ecc_bit  = r64(f->head + VCOL_OFF_HDR_ECC);
-    out->meta_ecc_bit = r64(f->head + VCOL_OFF_META_ECC);
-    out->data_ecc_bit = r64(f->head + VCOL_OFF_DATA_ECC);
+    if (!f || !out || !f->fixed || f->hlen < VCOL_OFF_BODY) return -1;
+    memcpy(out->hdr_sha256,  f->fixed + VCOL_OFF_HDR_SHA,  32);
+    memcpy(out->meta_sha256, f->fixed + VCOL_OFF_META_SHA, 32);
+    memcpy(out->data_sha256, f->fixed + VCOL_OFF_DATA_SHA, 32);
+    out->hdr_ecc_bit  = r64(f->fixed + VCOL_OFF_HDR_ECC);
+    out->meta_ecc_bit = r64(f->fixed + VCOL_OFF_META_ECC);
+    out->data_ecc_bit = r64(f->fixed + VCOL_OFF_DATA_ECC);
     return 0;
 }
 
@@ -2163,7 +2199,7 @@ int v5_verify(V5File *f, char *err, size_t errlen) {
             pos += step;
         }
         sha_final(&ds, dg);
-        if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) FAIL("data digest mismatch");
+        if (memcmp(dg, f->fixed + VCOL_OFF_DATA_SHA, 32)) FAIL("data digest mismatch");
     }
     for (uint32_t i = 0; i < f->np; i++) {
         v5f_Part *p = &f->parts[i];

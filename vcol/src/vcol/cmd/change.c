@@ -209,7 +209,7 @@ static int c_append(CArgs *a) {
             continue;
         }
         if ((rc = c_load(src[k], c_opt(a, "from"), &b, a))) break;
-        if (db && !c_has(a, "keep")) {                                 /* through the rules: what is left out gets its default */
+        if (db && !c_keeps(a)) {                                 /* through the rules: what is left out gets its default */
             char *use, *name = c_table_of(a->pos[0], at, &use);
             VuSchema said;
             int declared = !c_norows || (!vu_schema_read(at, &said, err, sizeof err) && said.n);      /* a table that nobody described takes the types of its first rows */
@@ -304,9 +304,9 @@ static int c_change_rows(CArgs *a, const char *const *pairs, uint32_t np) {
         }
         if (rc || (rc = c_fit(at, &b, 0))) goto out;
     }
-    if ((!pairs || n > 1) && !c_has(a, "keep") && !c_sure("%s: %s will be %s, and the old values are gone for good (--keep keeps them)", a->pos[0], c_n(n, "row"), pairs ? "changed" : "deleted")) { rc = CX_USAGE; goto out; }
+    if ((!pairs || n > 1) && !c_keeps(a) && !c_sure("%s: %s will be %s, and the old values are gone for good (--keep keeps them)", a->pos[0], c_n(n, "row"), pairs ? "changed" : "deleted")) { rc = CX_USAGE; goto out; }
     W5Write opt = c_write(a, &made);
-    if (db && !c_has(a, "keep")) {
+    if (db && !c_keeps(a)) {
         char *name, *use;
         Vdb *d = c_db(a->pos[0], 0, &rc);
         if (!d) goto out;
@@ -363,7 +363,7 @@ static int c_rm(CArgs *a) {
         uint64_t made;
         W5Write w = c_write(a, &made);
         if (!n.n) rc = c_usage("which columns? -c a,b");
-        else if (!c_has(a, "keep") && !c_sure("%s: %s will be gone for good (--keep keeps the values)", a->pos[0], c_n(n.n, "column"))) rc = CX_USAGE;
+        else if (!c_keeps(a) && !c_sure("%s: %s will be gone for good (--keep keeps the values)", a->pos[0], c_n(n.n, "column"))) rc = CX_USAGE;
         else if (w5_drop_columns(at, (const char *const *)n.p, n.n, &w, err, sizeof err)) rc = c_w5(err);
         else c_made(made);
         c_names_free(&n);

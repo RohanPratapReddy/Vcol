@@ -5,8 +5,10 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 
+pub mod archive;
 pub mod db;
 pub mod log;
+pub mod workers;
 pub use log::log_to;
 
 pub use vcol_sys::{
@@ -510,9 +512,11 @@ pub struct Change {
     pub scope: Option<String>,
     /// A text stored with the version.
     pub label: Option<String>,
-    /// Old values that no version keeps may stay in the bytes until the next fold.
+    /// For so many days what the change deletes or replaces can be got back: a version that ends by itself. 0: off.
+    pub keep_days: u32,
+    /// Old values that no version keeps can never be read, but their bytes may stay until the file is left alone, the program ends or the next fold.
     pub purge_later: bool,
-    /// They are gone from the file when the call returns. With neither of the two: at once from files below 64 MiB, later from larger ones.
+    /// They are gone from the file when the call returns. With neither of the two: when the file was left alone for a while or the program ends.
     pub purge_now: bool,
 }
 impl Change {
@@ -528,6 +532,7 @@ fn with_options(c: &Change, f: impl FnOnce(*const vcol_sys::W5Write, *mut c_char
     let mut err = [0 as c_char; 512];
     let rc = unsafe {
         let w = vcol_sys::w5_change_options(c.versioned as c_int, opt_ptr(&scope), opt_ptr(&label), c.purge(), &mut made);
+        vcol_sys::w5_change_days(w, c.keep_days);
         let rc = f(w, err.as_mut_ptr(), err.len());
         vcol_sys::free(w as *mut _);
         rc
@@ -580,6 +585,8 @@ pub struct VersionInfo {
     pub what: String,
     pub label: Option<String>,
     pub scope: Option<String>,
+    /// When it ends (`Change::keep_days`), in milliseconds since 1970; 0: never.
+    pub until: i64,
 }
 
 pub fn versions(path: impl AsRef<Path>) -> Result<Vec<VersionInfo>> {
@@ -592,7 +599,7 @@ pub fn versions(path: impl AsRef<Path>) -> Result<Vec<VersionInfo>> {
     let out = (0..n as usize)
         .map(|k| {
             let v = unsafe { &*p.add(k) };
-            VersionInfo { version: v.version, rows: v.rows, bytes: v.bytes, time: v.time, pending: v.pending != 0, what: text(v.what).unwrap_or_default(), label: text(v.label), scope: text(v.scope) }
+            VersionInfo { version: v.version, rows: v.rows, bytes: v.bytes, time: v.time, pending: v.pending != 0, what: text(v.what).unwrap_or_default(), label: text(v.label), scope: text(v.scope), until: v.until }
         })
         .collect();
     unsafe { vcol_sys::w5_versions_free(p, n) };
@@ -731,6 +738,15 @@ impl Column {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// What it holds in memory, for [`workers::spawn_sized`].
+    pub fn bytes(&self) -> u64 {
+        let values = match &self.values {
+            Values::Ints(v) => v.len() * 8,
+            Values::Floats(v) => v.len() * 8,
+            Values::Bytes(v) => v.iter().map(|b| b.len() + std::mem::size_of::<Vec<u8>>()).sum(),
+        };
+        (values + self.valid.as_ref().map_or(0, Vec::len) + self.name.len()) as u64
     }
 }
 
@@ -1120,6 +1136,7 @@ impl Writer {
         let mut err = [0 as c_char; 512];
         let ptr = unsafe {
             let w = vcol_sys::w5_change_options(o.change.versioned as c_int, opt_ptr(&texts[0]), opt_ptr(&texts[1]), o.change.purge(), &mut *made);
+            vcol_sys::w5_change_days(w, o.change.keep_days);
             let p = vcol_sys::w5sw_open_opt(cp.as_ptr(), w, &so, err.as_mut_ptr(), err.len());
             vcol_sys::free(w as *mut _);
             p

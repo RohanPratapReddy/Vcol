@@ -76,6 +76,7 @@ type DbOptions struct {
 	Create, ReadOnly, NoCompanion bool
 	Normal                        bool // with a WAL: a power cut may take the last commits
 	PurgeNow                      bool // old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed; slow on large tables
+	KeepDays                      uint32 // for so many days what a change deletes or replaces can be got back, as with Change.KeepDays; at most 3650000
 	Wait                          time.Duration
 	Memory                        uint64 // for one command, 0: 256 MiB
 	Database                      string
@@ -102,6 +103,7 @@ func OpenDb(path string, o DbOptions) (*Db, error) {
 			flags |= f.bit
 		}
 	}
+	flags |= C.int(min(o.KeepDays, 3650000)) << C.VGO_KEEP_DAYS
 	d := &Db{}
 	var e dbErr
 	p, n := dbText(path)

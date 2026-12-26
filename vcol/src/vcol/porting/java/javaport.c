@@ -13,7 +13,7 @@ _Static_assert(W5SW_NEW == 0 && W5SW_APPEND == 1 && W5SW_UPSERT == 2 && W5SW_UPD
 _Static_assert(W5OP_APPEND == 1 && W5OP_UPDATE == 2 && W5OP_DELETE == 3 && W5OP_UPSERT == 4, "Change");
 _Static_assert(VDB_POSTGRES == 1 && VDB_MYSQL == 2 && VDB_SQLITE == 3, "Database.Style");
 _Static_assert(VDB_T_NULL == 0 && VDB_T_BOOL == 1 && VDB_T_INT == 2 && VDB_T_FLOAT == 3 && VDB_T_DECIMAL == 4 && VDB_T_DATE == 5 && VDB_T_TEXT == 6 && VDB_T_BYTES == 7 && VDB_T_JSON == 8, "Cells");
-_Static_assert(VGO_CREATE == 1 && VGO_READ_ONLY == 2 && VGO_NO_COMPANION == 4 && VGO_NORMAL == 8 && VGO_PURGE_NOW == 16, "Database.Options");
+_Static_assert(VGO_CREATE == 1 && VGO_READ_ONLY == 2 && VGO_NO_COMPANION == 4 && VGO_NORMAL == 8 && VGO_PURGE_NOW == 16 && VGO_KEEP_DAYS == 8, "Database.Options");
 _Static_assert(VDB_DO_USE == 1 && VDB_DO_BEGIN == 2 && VDB_DO_BEGIN_NOW == 3 && VDB_DO_COMMIT == 4 && VDB_DO_ROLLBACK == 5 && VDB_DO_SAVEPOINT == 6 && VDB_DO_RELEASE == 7 && VDB_DO_WAL_ON == 8
     && VDB_DO_WAL_OFF == 9 && VDB_DO_CHECKPOINT == 10 && VDB_DO_VACUUM == 11 && VDB_DO_VERIFY == 12 && VDB_DO_STATE == 13 && VDB_DO_DATABASES == 14 && VDB_DO_TABLES == 15 && VDB_DO_CREATE_DB == 16
     && VDB_DO_RENAME_DB == 17 && VDB_DO_DROP_DB == 18 && VDB_DO_RENAME == 19 && VDB_DO_DROP == 20 && VDB_DO_FOLD == 21 && VDB_DO_BLOCK == 22 && VDB_DO_TO_PLAIN == 23, "Database");
@@ -22,9 +22,11 @@ _Static_assert(VU_E_ARG == -1 && VU_E_NOTFOUND == -2 && VU_E_EXISTS == -3 && VU_
     && VU_E_DATA == -10 && VU_E_LIMIT == -11 && VU_E_CONFLICT == -12 && VU_E_FENCED == -13 && VU_E_UNSUPPORTED == -14 && VU_E_OTHER == -15, "VcolException.Code");
 _Static_assert(VCOL_LOG_START == 1 && VCOL_LOG_STOP == 2 && VCOL_LOG_FLUSH == 3 && VCOL_LOG_LEVELS == 4 && VCOL_LOG_LIMITS == 5 && VCOL_LOG_OUTPUT == 6 && VCOL_LOG_REMOVE == 7 && VCOL_LOG_METRICS == 8
     && VCOL_LOG_END == 9 && VCOL_LOG_AUDIT_START == 20 && VCOL_LOG_AUDIT_STOP == 21 && VCOL_LOG_AUDIT_EVENT == 22 && VCOL_LOG_AUDIT_SIGN == 23 && VCOL_LOG_AUDIT_VERIFY == 24, "VcolLog");
+_Static_assert(VCOL_WORK_START == 1 && VCOL_WORK_WAIT == 2 && VCOL_WORK_NEXT == 3 && VCOL_WORK_CANCEL == 4 && VCOL_WORK_STATE == 6 && VCOL_WORK_LIMITS == 7 && VCOL_WORK_DRAIN == 8 && VCOL_WORK_END == 9, "Workers");
 
 static JavaVM *jp_vm;
 static jclass jp_object, jp_error;               /* Object, VcolException; global */
+static jmethodID jp_job_run, jp_job_over;        /* Workers.Job.run(), .over(long) */
 static jmethodID jp_error_new, jp_batch;         /* VcolException(byte[], int, byte[]); VcolLog.Sink.batch(byte[]) */
 
 /* ---------------------------------------------------------------- one call: its memory and its error */
@@ -385,7 +387,7 @@ static W5Write *jp_options(Jp *j, jobjectArray o, uint64_t *made) {
     JP_W(level, JP_W_LEVEL, int); JP_W(optimize, JP_W_OPTIMIZE, int); JP_W(read_speed, JP_W_READ_SPEED, double); JP_W(chunk_bytes, JP_W_CHUNK_BYTES, uint64_t);
     JP_W(partition_rows, JP_W_PARTITION_ROWS, uint64_t); JP_W(threads, JP_W_THREADS, int); JP_W(vocabulary, JP_W_VOCABULARY, int); JP_W(filters, JP_W_FILTERS, int);
     JP_W(max_changes, JP_W_MAX_CHANGES, uint32_t); JP_W(safe, JP_W_SAFE, int); JP_W(hashes, JP_W_HASHES, int); JP_W(versioned, JP_W_VERSIONED, int);
-    JP_W(forget_order, JP_W_FORGET_ORDER, int); JP_W(qat, JP_W_QAT, int);
+    JP_W(forget_order, JP_W_FORGET_ORDER, int); JP_W(qat, JP_W_QAT, int); JP_W(keep_days, JP_W_KEEP_DAYS, uint32_t);
 #undef JP_W
     if (x[JP_W_BUDGET_MS] != INT64_MIN) w->budget = (double)x[JP_W_BUDGET_MS] / 1000;
     if (x[JP_W_FEC] != INT64_MIN) { if (x[JP_W_FEC] < 0 || x[JP_W_FEC] > 50) jp_fail(j, VU_E_ARG, "fecPercent is 0 to 50"); w->fec_pct = (uint8_t)x[JP_W_FEC]; }
@@ -680,13 +682,13 @@ FN(jlong) jn_maintain(ARGS, jint what, jbyteArray path, jlong n, jbyteArray scop
     jp_end(j);
     return (jlong)made;
 }
-FN(jobjectArray) jn_versions(ARGS, jbyteArray path) {                /* for each: long[]{version, rows, bytes, time, pending}, byte[] what, label, scope */
+FN(jobjectArray) jn_versions(ARGS, jbyteArray path) {                /* for each: long[]{version, rows, bytes, time, pending, until}, byte[] what, label, scope */
     JP; W5VersionInfo *v = NULL; uint32_t n = 0; const char *p = jp_must(j, path); jobjectArray a = NULL;
     if (OK) jp_w5(j, w5_versions(p, &v, &n, E));
     if (OK && n < INT32_MAX / 4 && !(a = (*env)->NewObjectArray(env, (jsize)(4 * n), jp_object, NULL))) jp_thrown(j);
     for (uint32_t k = 0; k < n && OK; k++) {
-        uint64_t x[5] = {v[k].version, v[k].rows, v[k].bytes, (uint64_t)v[k].time, v[k].pending != 0};
-        jp_put(j, a, (int)(4 * k), jp_values_out(j, 'i', 8, x, 5));
+        uint64_t x[6] = {v[k].version, v[k].rows, v[k].bytes, (uint64_t)v[k].time, v[k].pending != 0, (uint64_t)v[k].until};
+        jp_put(j, a, (int)(4 * k), jp_values_out(j, 'i', 8, x, 6));
         jp_put(j, a, (int)(4 * k + 1), jp_str(j, v[k].what)); jp_put(j, a, (int)(4 * k + 2), jp_str(j, v[k].label)); jp_put(j, a, (int)(4 * k + 3), jp_str(j, v[k].scope));
     }
     if (v) w5_versions_free(v, n);
@@ -851,6 +853,20 @@ FN(jbyteArray) jn_log(ARGS, jint what, jbyteArray options) {
     jp_end(j);
     return a;
 }
+FN(jbyteArray) jn_work(ARGS, jint what, jbyteArray options) {             /* ../../workers/workport.h */
+    JP; VgoOut o = {0}; const char *s = jp_text(j, options);
+    if (OK) j->rc = vgo_work(what, s, s ? strlen(s) : 0, &o, E);
+    jbyteArray a = jp_out(j, &o);
+    jp_end(j);
+    return a;
+}
+FN(jbyteArray) jn_archive(ARGS, jbyteArray options, jbyteArray data) {      /* ../archiveport.h. data: null, or the bytes for "put" */
+    JP; VgoOut o = {0}; uint64_t n = 0; const char *s = jp_text(j, options); const uint8_t *d = jp_in(j, data, &n);
+    if (OK) j->rc = vgo_archive(s, s ? strlen(s) : 0, d, d ? n : 0, &o, E);
+    jbyteArray a = jp_out(j, &o);
+    jp_end(j);
+    return a;
+}
 /* The thread of the log is one of C. It joins the JVM as a daemon, which does not keep a program alive, for each batch, and leaves it again: a thread that ends while it is
  * joined is an error of JNI. */
 static int jp_join(JNIEnv **env, int *leave) {
@@ -886,6 +902,30 @@ FN(void) jn_log_to(ARGS, jobject sink, jbyteArray levels) {
     jp_end(j);
 }
 
+/* a function of Java as a task: ctx is a Workers.Job. It keeps errors by itself */
+static int64_t jp_job(uintptr_t ctx, int over, int64_t rc) {
+    JNIEnv *env; int leave;
+    if (jp_join(&env, &leave)) return VU_E_OTHER;                      /* the JVM goes */
+    if (over) (*env)->CallVoidMethod(env, (jobject)ctx, jp_job_over, (jlong)rc); else (*env)->CallVoidMethod(env, (jobject)ctx, jp_job_run);
+    const int bad = (*env)->ExceptionCheck(env);
+    if (bad) (*env)->ExceptionClear(env);
+    if (over) (*env)->DeleteGlobalRef(env, (jobject)ctx);
+    if (leave) (*jp_vm)->DetachCurrentThread(jp_vm);
+    return bad ? VU_E_OTHER : 0;
+}
+static int64_t jp_work_run(uintptr_t ctx) { return jp_job(ctx, 0, 0); }
+static void jp_work_over(uintptr_t ctx, int64_t rc) { (void)jp_job(ctx, 1, rc); }
+FN(jbyteArray) jn_submit(ARGS, jobject job, jbyteArray options) {
+    JP; WJBuf b = {0}; jbyteArray a = NULL;
+    const char *s = jp_text(j, options); jobject g = OK ? (*env)->NewGlobalRef(env, job) : NULL;
+    if (OK && !g) jp_fail(j, VU_E_FULL, "out of memory");
+    if (OK && (j->rc = vcol_port_call(s, s ? strlen(s) : 0, 0, jp_work_run, jp_work_over, (uintptr_t)g, &b, E)) < 0) (*env)->DeleteGlobalRef(env, g);
+    if (OK) a = jp_give(env, b.p, b.n);
+    free(b.p);
+    jp_end(j);
+    return a;
+}
+
 /* ---------------------------------------------------------------- the table of class Native */
 
 #define B "[B"
@@ -910,7 +950,7 @@ static const JNINativeMethod jp_methods[] = {
     M("dbMongo", "(J" B ")" B, jn_db_mongo), M("convert", "(Z" B B B ")" B, jn_convert), M("backup", "(" B B ")V", jn_backup),
     M("redisOpen", "(JIJ)J", jn_redis_open), M("redisFlush", "(J)V", jn_redis_flush), M("redisTick", "(J)V", jn_redis_tick), M("redisClose", "(J)V", jn_redis_close),
     M("connOpen", "(J)J", jn_conn_open), M("connClose", "(J)V", jn_conn_close), M("connRun", "(J" B ")" B, jn_conn_run), M("connMail", "(J)" B, jn_conn_mail),
-    M("log", "(I" B ")" B, jn_log), M("logTo", "(Lvcol/VcolLog$Sink;" B ")V", jn_log_to),
+    M("work", "(I" B ")" B, jn_work), M("archive", "(" B B ")" B, jn_archive), M("submit", "(Lvcol/Workers$Job;" B ")" B, jn_submit), M("log", "(I" B ")" B, jn_log), M("logTo", "(Lvcol/VcolLog$Sink;" B ")V", jn_log_to),
 };
 
 static jclass jp_class(JNIEnv *env, const char *name) {
@@ -923,10 +963,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     jp_vm = vm;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_8) != JNI_OK) return JNI_ERR;
     vgo_start();
-    jclass n = NULL, s = NULL;
+    jclass n = NULL, s = NULL, w = NULL;
     if (!(jp_object = jp_class(env, "java/lang/Object")) || !(jp_error = jp_class(env, "vcol/VcolException")) || !(n = (*env)->FindClass(env, "vcol/Native"))
-        || !(s = (*env)->FindClass(env, "vcol/VcolLog$Sink"))) return JNI_ERR;
+        || !(s = (*env)->FindClass(env, "vcol/VcolLog$Sink")) || !(w = (*env)->FindClass(env, "vcol/Workers$Job"))) return JNI_ERR;
     if (!(jp_error_new = (*env)->GetMethodID(env, jp_error, "<init>", "([BI[B)V")) || !(jp_batch = (*env)->GetMethodID(env, s, "batch", "([B)V"))) return JNI_ERR;
+    if (!(jp_job_run = (*env)->GetMethodID(env, w, "run", "()V")) || !(jp_job_over = (*env)->GetMethodID(env, w, "over", "(J)V"))) return JNI_ERR;
     if ((*env)->RegisterNatives(env, n, jp_methods, (jint)(sizeof jp_methods / sizeof *jp_methods)) != JNI_OK) return JNI_ERR;
     return JNI_VERSION_1_8;
 }

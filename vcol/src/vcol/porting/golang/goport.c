@@ -58,7 +58,7 @@ int vgo_open(const char *path, uint64_t pathlen, uint32_t wait_ms, int flags, Vg
     int rc = port_text(path, pathlen, &p, err, errlen);
     if (rc) return rc;
     if (!p) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    o.wait_ms = wait_ms; o.create = (flags & VGO_CREATE) != 0; o.read_only = (flags & VGO_READ_ONLY) != 0; o.no_companion = (flags & VGO_NO_COMPANION) != 0; o.durability = flags & VGO_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VGO_PURGE_NOW) != 0;
+    o.wait_ms = wait_ms; o.create = (flags & VGO_CREATE) != 0; o.read_only = (flags & VGO_READ_ONLY) != 0; o.no_companion = (flags & VGO_NO_COMPANION) != 0; o.durability = flags & VGO_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VGO_PURGE_NOW) != 0; o.keep_days = (uint32_t)flags >> VGO_KEEP_DAYS;
     rc = vdb_open(p, &o, &d, err, errlen); free(p);
     if (rc) return rc;
     VgoDb *g = (VgoDb *)edit_xcalloc(sizeof *g); g->d = d; vdb_limits(d, 0, &g->stop); *out = g;
@@ -129,3 +129,11 @@ void vgo_redis_mail(VdbRedisConn *c, VgoOut *out) { WJBuf b = {0}; vgo_none(out)
 
 void vgo_start(void) { __atomic_store_n(&vlog_crash_never, 1, __ATOMIC_RELAXED); }
 int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_log(what, options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
+int vgo_work(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_work(what, options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
+int vgo_archive(const char *options, uint64_t n, const uint8_t *data, uint64_t nd, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_archive(options, n, data, nd, &b, err, errlen); vgo_give(out, &b); return rc; }
+int vgo_submit(const char *options, uint64_t n, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, VgoOut *out, char *err, size_t errlen) {
+    WJBuf b = {0};
+    int rc = vcol_port_call(options, n, 0, run, over, ctx, &b, err, errlen);
+    vgo_give(out, &b);
+    return rc;
+}

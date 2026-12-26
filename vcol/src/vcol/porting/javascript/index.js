@@ -4,8 +4,12 @@
  * Every call that works on a file is there twice: read() gives a promise and leaves the thread free, readSync() waits. Promises on one table, writer or database take turns by
  * themselves; a ..Sync call while one of them runs is refused with ErrorCode.Busy. */
 
+const { isMainThread } = require('node:worker_threads');
 const native = require('./build/Release/vcol.node');
-const { Op, WriteMode, SqlStyle, RedisSync, ErrorCode, Capability, ChangeOp, CellType, OpenFlag, DbCall, LogCall } = native;
+const { Op, WriteMode, SqlStyle, RedisSync, ErrorCode, Capability, ChangeOp, CellType, OpenFlag, DbCall, LogCall, WorkCall } = native;
+
+// Everything that was started is done before the program ends, also after process.exit(): node.exe itself tells a library nothing
+if (isMainThread) process.on('exit', () => { try { native.work(WorkCall.End); } catch { /* nobody is left to tell */ } });
 
 /** An error of the library. code: ErrorCode; kind: its name in C, such as "corrupt"; reply: the answer of MongoDB, which is there after an error too. */
 class VcolError extends Error {
@@ -449,7 +453,7 @@ const [updateRows, updateRowsSync] = pair('apply', (path, rows, columns, options
 const [deleteRows, deleteRowsSync] = pair('apply', (path, rows, options) => [path, changesIn([{ delete: rows }]), options]);
 const [dropColumns, dropColumnsSync] = pair('dropColumns', (path, names, options) => [path, names, options]);
 const [compact, compactSync] = pair('compact', (path, options) => [path, options]);
-const [versions, versionsSync] = pair('versions', (path) => [path], (list) => list.map((v) => ({ ...v, time: new Date(v.time) })));
+const [versions, versionsSync] = pair('versions', (path) => [path], (list) => list.map((v) => ({ ...v, time: new Date(v.time), until: v.until ? new Date(v.until) : null })));
 const [dropVersions, dropVersionsSync] = pair('versionsDrop', (path, before) => [path, before]);
 const [packVersions, packVersionsSync] = pair('versionsPack', (path, deep = 0) => [path, deep]);
 const [changesPending, changesPendingSync] = pair('changesPending', (path) => [path]);
@@ -552,8 +556,8 @@ class Database {
     this.handle = handle;
     this.turns = new Turns();
   }
-  static #args(path, { create, readOnly, noCompanion, normal, purgeNow, wait = 0, memory = 0 } = {}) {
-    return [path, wait, (create ? OpenFlag.Create : 0) | (readOnly ? OpenFlag.ReadOnly : 0) | (noCompanion ? OpenFlag.NoCompanion : 0) | (normal ? OpenFlag.Normal : 0) | (purgeNow ? OpenFlag.PurgeNow : 0), memory];
+  static #args(path, { create, readOnly, noCompanion, normal, purgeNow, keepDays = 0, wait = 0, memory = 0 } = {}) {
+    return [path, wait, (create ? OpenFlag.Create : 0) | (readOnly ? OpenFlag.ReadOnly : 0) | (noCompanion ? OpenFlag.NoCompanion : 0) | (normal ? OpenFlag.Normal : 0) | (purgeNow ? OpenFlag.PurgeNow : 0) | (Math.min(Math.max(Math.trunc(keepDays), 0), 3650000) << 8), memory];
   }
   static async open(path, options) {
     const d = new Database(KEY, await native.dbOpenAsync(...Database.#args(path, options)));
@@ -799,6 +803,104 @@ const audit = {
   async verify(path, keys) { return parsed(await logCall(LogCall.AuditVerify, { path, keys })); },
 };
 
+/* ---- the workers of the library: whole tasks in its own threads. Options and results: workers/workport.h */
+
+const box = 2 + Math.floor(Math.random() * 2 ** 50);                                  // every thread of Node has a module of its own: its results come to it alone
+const works = new Map();
+let working = false;
+const workNext = async () => {                                                        // one call waits for all tasks; it keeps the program alive until the last one is done
+  if (working) return;
+  working = true;
+  try {
+    while (works.size) {
+      const r = parsed(await native.workAsync(WorkCall.Next, json({ next: box })));
+      const w = works.get(r.task);
+      if (!w) continue;
+      works.delete(r.task);
+      if (r.ok) w.resolve(r.result); else w.reject(new VcolError(r.error, r.code, r.name));
+    }
+  } catch (e) {
+    for (const w of works.values()) w.reject(e);
+    works.clear();
+  } finally { working = false; }
+};
+/** Starts a task: await work('append', { path: 'sales.vcol', rows: [{ id: 7 }] }). The promise also has .task, its number, and .cancel(): true when it had not begun, and will not. */
+function work(op, o) {
+  const { task } = parsed(native.work(WorkCall.Start, json({ ...options(o), op, next: box })));
+  const p = new Promise((resolve, reject) => { works.set(task, { resolve, reject }); });
+  p.task = task;
+  p.cancel = () => {
+    try { return works.has(task) && parsed(native.work(WorkCall.Cancel, json({ task }))).cancelled; }
+    catch { return false; }                                                           // its result is on the way
+  };
+  workNext();
+  return p;
+}
+/** How many threads and tasks there are, and how many may run now: that follows what others leave free. */
+work.state = () => parsed(native.work(WorkCall.State));
+/** The most that is taken, whatever is free. */
+work.limits = (o) => { native.work(WorkCall.Limits, json(options(o))); };
+/** Until everything that was started is done -> how many tasks are left when the time is over. */
+work.drain = async (ms = -1) => parsed(await native.workAsync(WorkCall.Drain, json({ ms }))).left;
+
+/* ---- a whole folder as one file, read and changed while it stays packed. Options and results: porting/archiveport.h */
+
+const archiveArgs = (what, o, data) => [json({ ...options(o), ...(o?.items && { items: o.items.map(options) }), do: what }), data];
+const archiveJson = (b) => (b?.length ? JSON.parse(utf8.decode(b)) : null);
+const archiveNow = (what, o, data) => archiveJson(native.archive(...archiveArgs(what, o, data)));
+const archiveLater = async (what, o, data) => archiveJson(await native.archiveAsync(...archiveArgs(what, o, data)));
+class Archive {
+  constructor(key, handle) {
+    if (key !== KEY) throw new TypeError('use Archive.open');
+    this.handle = handle;
+    this.turns = new Turns();
+  }
+  /** Packs the folder dir into a new file -> what was done; its notes name files that could not be read. */
+  static pack(dir, path, o) { return archiveLater('pack', { ...o, from: dir, path }); }
+  static packSync(dir, path, o) { return archiveNow('pack', { ...o, from: dir, path }); }
+  /** As small as a new one, in its place or into the file `to`. Nobody may have it open. */
+  static async repack(path, to, o) { await archiveLater('repack', { ...o, path, to }); }
+  static repackSync(path, to, o) { archiveNow('repack', { ...o, path, to }); }
+  static isArchive(path) { return archiveLater('is', { path }); }
+  static isArchiveSync(path) { return archiveNow('is', { path }); }
+  static async open(path, o) { return new Archive(KEY, (await archiveLater('open', { ...o, path })).handle); }
+  static openSync(path, o) { return new Archive(KEY, archiveNow('open', { ...o, path }).handle); }
+  /** All changes of f are one: all or nothing. An error in f takes them back. ErrorCode.Conflict: somebody changed the same files: begin again. */
+  async change(f) {
+    await this.begin();
+    try { const r = await f(this); await this.commit(); return r; } catch (e) { await this.rollback().catch(() => {}); throw e; }
+  }
+  async [asyncDispose]() { if (this.handle) await this.close(); }
+  [dispose]() { if (this.handle) this.closeSync(); }
+}
+/* name: [options from the arguments, what becomes of the bytes, the bytes to put] */
+const nothing = () => ({}), whole64 = (b) => b ?? new Uint8Array(0);
+for (const [name, [args, done = archiveJson, data = () => undefined]] of Object.entries({
+  list: [(name = '', o) => ({ ...o, name })],
+  stat: [(name) => ({ name })],
+  find: [(pattern, o) => ({ ...o, pattern })],
+  grep: [(text, o) => ({ ...o, text })],
+  read: [(name, o) => ({ ...o, name }), whole64],
+  put: [(name, bytes, o) => ({ ...o, name }), archiveJson, (name, bytes) => { if (bytes == null) throw bad('put needs bytes or a text'); return bytes; }],
+  putFrom: [(name, from, o) => ({ ...o, name, from })],
+  putAll: [(items, o) => ({ ...o, items })],
+  remove: [(names) => ({ names })],
+  move: [(from, to) => ({ from, to })],
+  unpack: [(dir, o) => ({ ...o, to: dir })],
+  info: [nothing], test: [nothing], clean: [nothing], refresh: [nothing], begin: [nothing], commit: [nothing], rollback: [nothing],
+})) {
+  const what = name.startsWith('put') ? 'put' : name;
+  const call = (self, a) => {
+    if (!self.handle) throw bad('the archive is closed');
+    return archiveArgs(what, { ...args(...a), handle: self.handle }, data(...a));
+  };
+  Archive.prototype[name] = async function (...a) { const c = call(this, a); return done(await this.turns.next(() => native.archiveAsync(...c))); };
+  Archive.prototype[name + 'Sync'] = function (...a) { return done(native.archive(...call(this, a))); };
+}
+/** Removed bytes leave the file now at the latest. */
+Archive.prototype.close = async function () { const handle = this.handle; if (!handle) return; this.handle = 0; await this.turns.next(() => archiveLater('close', { handle })); };
+Archive.prototype.closeSync = function () { const handle = this.handle; if (!handle) return; this.handle = 0; archiveNow('close', { handle }); };
+
 const version = () => native.version();
 const capabilities = () => native.capabilities();
 /** The name of a format in Column.formats, such as "png". */
@@ -808,12 +910,12 @@ const tableAddress = (path, database, table) => native.tableAddress(path, databa
 
 module.exports = {
   VcolError, RedisError, Op, WriteMode, SqlStyle, RedisSync, ErrorCode, Capability,
-  Table, Column, Scan, Value, Writer, Database, Redis, RedisSession, Decimal, SqlDate, Json,
+  Table, Column, Scan, Value, Writer, Database, Archive, Redis, RedisSession, Decimal, SqlDate, Json,
   write, writeSync, append, appendSync, appendColumns, appendColumnsSync, apply, applySync, upsert, upsertSync, updateRows, updateRowsSync, deleteRows, deleteRowsSync,
   dropColumns, dropColumnsSync, compact, compactSync, versions, versionsSync, dropVersions, dropVersionsSync, packVersions, packVersionsSync, changesPending, changesPendingSync,
   diff, diffSync, restore, restoreSync, scopes, scopesSync, fromCsv, fromCsvSync, fromJsonLines, fromJsonLinesSync,
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, version, capabilities, formatName, tableAddress,
+  log, audit, work, version, capabilities, formatName, tableAddress,
 };

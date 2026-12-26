@@ -469,7 +469,7 @@ static int c_ls(CArgs *a) {
         V9Stat st;
         if (n > 1) c_note("%s%s:", k ? "\n" : "", p);
         if (v9_stat(c_path(p), &st)) { rc = c_say(vu_classify(errno, NULL), "%s: %s", p, strerror(errno)); break; }
-        if (!V9_ISDIR(st.st_mode)) { rc = vdb_is(c_path(p)) == 1 && !c_has(a, "table") ? c_db_tables(a, p) : c_schema_out(a, p); continue; }
+        if (!V9_ISDIR(st.st_mode)) { rc = c_has(a, "table") || vdb_is(c_path(p)) != 1 ? c_schema_out(a, p) : !c_has(a, "db") && vac_is(c_path(p)) ? c_arc_ls(a, p) : c_db_tables(a, p); continue; }
         static const char *const names[] = {"file", "size", "changed", "kind"};
         char err[512] = "", s[32];
         VuFile *f = NULL;
@@ -542,6 +542,10 @@ static void c_facts(const CArgs *a, const WJBuf *j) {                   /* the s
     c_out_close(&o);
     free(k); free(v); wj_free(&d);
 }
+static void c_waits(const char *f) {                                  /* for stat and verify: nobody can read them with Vcol, but the bytes are still there */
+    char err[512] = "";
+    if (cln_waits(c_path(f), err, sizeof err) == 1) c_note("%s: deleted or replaced values are still in its bytes. They go with vcol fold, or when it is changed next", f);
+}
 static int c_stat(CArgs *a) {
     int rc = CX_OK;
     for (uint32_t k = 0; !rc && k < a->n; k++) {
@@ -567,6 +571,7 @@ static int c_stat(CArgs *a) {
             free(at);
         }
         free(b.p);
+        if (!rc) c_waits(f);
     }
     return rc;
 }

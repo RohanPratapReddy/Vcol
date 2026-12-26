@@ -49,7 +49,7 @@ Every file starts with a self-identifying 56-byte prefix followed by a 3-section
   - Atomic mutations: `w5_update`, `w5_delete`, `w5_delete_rows` (sparse IDs), `w5_upsert` (key-based merge/dedup), `w5_compact`, and crash recovery (`w5box_repair`).
 - **Changes & versions**
   - Every change is appended as a small segment under one trailer: it happens at once or not at all. A fold (`w5_compact`, or by itself) writes the table again without them.
-  - Changes are permanent by default. From files below 64 MiB, overwritten and deleted values are gone when the call returns. Larger files are not written again for every change: nobody reads the old values any more, but they stay in the bytes until a change comes after a minute without one, until many changes wait, or until `w5_compact`. `purge = W5_PURGE_NOW` removes them at once from files of any size, `W5_PURGE_LATER` leaves it to the last two for small files too.
+  - Changes are permanent by default. Overwritten and deleted values cannot be read any more when the call returns. Their bytes leave the file in one rewrite, which is compared with the file before it takes its place: when the file was left alone for a while, when the program ends, before it is signed or sealed, when many changes wait, or with `w5_compact`. Copies and backups never contain them. A program that was killed leaves them in the file until it is changed again; `vcol stat` and `vcol verify` say so. `purge = W5_PURGE_NOW` removes them before the call returns. `keep_days = n` (off by default) is a net for mistakes: what the change deletes or replaces can be got back for n days.
   - Readers and writers do not wait for each other: whoever opens a file while it is changed reads its last finished state. Writers take turns, first come, first served.
   - `versioned = 1` keeps the table as it was before the change, whole or only a scope of it (rows x columns, by row id or by tests): `w5_versions`, `w5set_open_at`, `w5_diff`, `w5_restore`, `w5_versions_drop`, `w5_scope_save`. A scope may name a place inside documents (`doc.orders[].sku`).
   - Old values are stored as differences where that is smaller; `w5_versions_pack` rewrites all history as small as possible.
@@ -204,6 +204,55 @@ vcol help            # every command; vcol help COMMAND: its options
 ```
 
 ---
+
+## Workers: many tasks at once
+
+A task is started and the call returns at once; the library does it in its own threads, as many as the computer has room for at that moment. Changes of one file are done in the order in which they were started, and a program that ends normally finishes what it started. Tasks take and give JSON; all of them stand in `vcol/src/vcol/workers/workport.h`.
+
+```python
+t = vcol.work("append", "sales.vcol", rows=[{"id": 7, "price": 9.5}])
+t.result()                                             # or: await t
+```
+
+```bash
+echo '{"op":"count","path":"sales.vcol"}' | vcol work   # one task a line, one result a line
+```
+
+Go: `vcol.Work`, Rust: `vcol::workers::start`, Java: `Workers.start`, JavaScript: `await work(..)`.
+
+DataFrames and arrays go in as they are, without JSON; every call of a package can be a task:
+
+```python
+await table.later.append(df)                           # any method; df is copied, so it may be changed at once
+vcol.submit(table.read_columns, ["price"]).result()    # any function; work={"copy": False} for large data that stays as it is
+```
+
+Java: `Workers.append(path, null, columns)`, `Workers.submit(() -> table.read("price"), null)`. Rust: `vcol::workers::spawn(Some(path), move || ..)`. Go: `vcol.WorkWith(path, data, func(d Data) error { .. })`. JavaScript: every call that gives a promise is a task already.
+
+A program in Go starts with `func main() { vcol.Main(run) }` and ends early with `vcol.Exit(code)`: Go does not tell a library that the program ends. The other languages need nothing.
+
+## Archives: a folder as one file
+
+A whole folder becomes one small `.vcol` file. Single files are read, searched, added, replaced and removed while it stays packed, and every file comes back byte for byte.
+
+```bash
+vcol archive docs.vcol pack docs
+vcol archive docs.vcol cat notes/plan.md        # only what it needs is unpacked
+vcol archive docs.vcol grep "to do" notes
+vcol archive docs.vcol put plan.md notes/plan.md
+vcol archive docs.vcol unpack out               # vcol help archive: the rest
+```
+
+```python
+vcol.Archive.pack("docs", "docs.vcol")
+with vcol.Archive("docs.vcol", write=True) as a:
+    a.read("notes/plan.md")
+    a.put("notes/new.md", b"text")
+```
+
+Go: `vcol.PackArchive`, `vcol.OpenArchive`. Rust: `vcol::archive`. Java: `Archive.pack`, `Archive.open`. JavaScript: `Archive.pack`, `await Archive.open(..)`. As a task: `vcol.work("archive", "docs.vcol", do="list")`.
+
+Reports have a list `notes`: single files that could not be read or written while the rest was done. The program ends with an error code then.
 
 ## Log, audit trail, crash reports
 

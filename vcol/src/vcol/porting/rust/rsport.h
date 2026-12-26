@@ -10,6 +10,7 @@
 #define VCOL_RSPORT_H
 #include "../../vcol.h"
 #include "../logport.h"
+#include "../../workers/workport.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,7 +20,7 @@ typedef struct { int32_t code; char message[508]; } VrsErr;           /* code: V
 void vrs_bytes_free(WJBuf *b);
 size_t vrs_sizes(size_t *out, size_t n);                              /* sizes of the structures that crates/vcol-sys writes down again, in the order of its test; -> how many there are */
 
-enum { VRS_CREATE = 1, VRS_READ_ONLY = 2, VRS_NO_COMPANION = 4, VRS_NORMAL = 8, VRS_PURGE_NOW = 16 };
+enum { VRS_CREATE = 1, VRS_READ_ONLY = 2, VRS_NO_COMPANION = 4, VRS_NORMAL = 8, VRS_PURGE_NOW = 16, VRS_KEEP_DAYS = 8 /* VdbOpt.keep_days stands in the bits from this one on */ };
 int32_t vrs_open(VrsStr path, uint32_t wait_ms, int32_t flags, Vdb **out, VrsErr *e);
 int32_t vrs_close(Vdb *d, VrsErr *e);                                 /* d is gone also after an error */
 void vrs_limits(Vdb *d, uint64_t memory, const int32_t *stop);        /* for one command; stop: NULL, or a flag that lives as long as d */
@@ -38,6 +39,12 @@ int32_t vrs_redis(VdbRedisConn *c, const VrsStr *words, uint32_t n, WJBuf *out, 
 
 /* log, audit trail, crash reports. options: JSON as in logport.h */
 int32_t vrs_log(int32_t what, VrsStr options, WJBuf *out, VrsErr *e);
+/* the workers. options: JSON as in workers/workport.h */
+int32_t vrs_work(int32_t what, VrsStr options, WJBuf *out, VrsErr *e);
+/* vcol_port_archive (../archiveport.h). data.p NULL: none */
+int32_t vrs_archive(VrsStr options, VrsStr data, WJBuf *out, VrsErr *e);
+/* vcol_port_call */
+int32_t vrs_submit(VrsStr options, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, WJBuf *out, VrsErr *e);
 /* a record for a function of the program; all of it is only there during the call. raw: for vrs_log_field */
 typedef struct {
     uint64_t wall_ns, seq, trace_id, span_id;

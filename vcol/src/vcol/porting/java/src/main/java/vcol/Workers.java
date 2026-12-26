@@ -1,0 +1,156 @@
+package vcol;
+
+import java.lang.reflect.Array;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+
+/** The workers of the library: whole tasks in its own threads. The names of all tasks, of their options and results stand in workers/workport.h. */
+public final class Workers {
+    private Workers() { }
+
+    private static final int START = 1, NEXT = 3, CANCEL = 4, STATE = 6, LIMITS = 7, DRAIN = 8, END = 9;
+    private static final Map<Long, Task> open = new HashMap<>();
+    private static boolean working;
+    static {                                                                // everything that was started is done before the JVM ends
+        try { Runtime.getRuntime().addShutdownHook(new Thread(() -> call(END, null), "vcol end")); }
+        catch (IllegalStateException e) { /* it ends already */ }
+    }
+
+    private static String call(int what, Map<String, ?> options) { return Native.text(Native.work(what, options == null ? null : Native.utf8(Json.write(options)))); }
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> ask(int what, Map<String, ?> options) { return (Map<String, Object>) Json.parse(call(what, options)); }
+
+    /** Its result, as Json.parse gives it. A failed one ends with a VcolException, a cancelled one with a CancellationException. */
+    public static final class Task extends CompletableFuture<Object> {
+        private long number;
+        public long number() { return number; }
+
+        /** true: it had not begun, and will not. One that has begun goes on: a change is never broken off. */
+        @Override public boolean cancel(boolean mayInterruptIfRunning) {
+            if (isDone()) return isCancelled();
+            try { return Boolean.TRUE.equals(ask(CANCEL, Map.of("task", number)).get("cancelled")) && super.cancel(false); }
+            catch (VcolException e) { return false; }                       // its result is on the way
+        }
+    }
+
+    /** Starts a task and returns at once: start("append", Map.of("path", "sales.vcol", "rows", List.of(Map.of("id", 7)))).get(). Changes of one file are done in the order in which
+     *  they were started. VcolException.Code.BUSY: too much is waiting; try again later. */
+    public static Task start(String op, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>(options);
+        o.put("op", op);
+        o.put("next", true);
+        Task t = new Task();
+        synchronized (open) {                                               // its result cannot be looked for before it is in the map
+            t.number = ((Number) ask(START, o).get("task")).longValue();
+            open.put(t.number, t);
+            if (!working) {
+                Thread w = new Thread(Workers::results, "vcol work");
+                w.setDaemon(true);
+                w.start();
+                working = true;
+            }
+        }
+        return t;
+    }
+
+    private static void results() {                                         // one thread takes all results; it ends when there is no task left
+        try {
+            while (true) {
+                Map<String, Object> r = ask(NEXT, null);
+                Task t;
+                synchronized (open) {
+                    t = r.containsKey("task") ? open.remove(((Number) r.get("task")).longValue()) : null;
+                    if (!r.containsKey("task") && open.isEmpty()) { working = false; return; }
+                }
+                if (t == null) continue;
+                if (Boolean.TRUE.equals(r.get("ok"))) t.complete(r.get("result"));
+                else if ("cancelled".equals(r.get("name"))) t.completeExceptionally(new CancellationException("cancelled"));
+                else t.completeExceptionally(new VcolException(Native.utf8((String) r.get("error")), ((Number) r.get("code")).intValue(), null));
+            }
+        } catch (RuntimeException e) {
+            synchronized (open) {
+                working = false;
+                for (Task t : open.values()) t.completeExceptionally(e);
+                open.clear();
+            }
+        }
+    }
+
+    /* ---- any call as a task */
+
+    /** What the threads of the library call. */
+    interface Job { void run(); void over(long code); }
+
+    /** Its result, or what the function threw. */
+    public static final class Call<T> extends CompletableFuture<T> implements Job {
+        private final Callable<T> f;
+        private volatile long number;
+        private T value;
+        private Throwable error;
+        private boolean ran;
+        private Call(Callable<T> f) { this.f = f; }
+        @Override public void run() {
+            ran = true;
+            try { value = f.call(); } catch (Throwable e) { error = e; }
+        }
+        @Override public void over(long code) {
+            if (!ran) super.cancel(false); else if (error != null) completeExceptionally(error); else complete(value);
+        }
+        /** true: it had not begun, and will not. */
+        @Override public boolean cancel(boolean mayInterruptIfRunning) {
+            if (isDone()) return isCancelled();
+            try { return Boolean.TRUE.equals(ask(CANCEL, Map.of("task", number)).get("cancelled")); }
+            catch (VcolException e) { return false; }
+        }
+    }
+
+    /** Any call of this package on a thread of the library, with its arrays as they are: submit(() -> table.read("price"), null).get(). What f uses is not copied: do not change it
+     *  before the end; the calls below copy it. options, or null: "path" (tasks of one path run one after the other), "order", "priority", "first", "bytes": held for it; without it the free memory of the
+     *  computer decides. VcolException.Code.BUSY: too much is waiting; try again when some are done. */
+    public static <T> Call<T> submit(Callable<T> f, Map<String, ?> options) {
+        Call<T> c = new Call<>(f);
+        c.number = ((Number) ((Map<?, ?>) Json.parse(Native.text(Native.submit(c, options == null ? null : Native.utf8(Json.write(options)))))).get("task")).longValue();
+        return c;
+    }
+
+    private static Object own(Object x) {                                   // arrays, and arrays of arrays, as they are now
+        if (x == null || !x.getClass().isArray()) return x;
+        int n = Array.getLength(x);
+        Object y = Array.newInstance(x.getClass().getComponentType(), n);
+        if (x instanceof Object[] from) for (int k = 0; k < n; k++) ((Object[]) y)[k] = own(from[k]);
+        else System.arraycopy(x, 0, y, 0, n);
+        return y;
+    }
+    private static long size(Object x) {
+        if (x == null || !x.getClass().isArray()) return 0;
+        long n = Array.getLength(x);
+        if (x instanceof Object[] a) { for (Object y : a) n += size(y); return n; }
+        return x instanceof byte[] || x instanceof boolean[] ? n : x instanceof short[] || x instanceof char[] ? 2 * n : x instanceof int[] || x instanceof float[] ? 4 * n : 8 * n;
+    }
+    private static Call<Long> write(int how, String path, WriteOptions options, Column... columns) {
+        byte[] p = Native.must(path);
+        Object[] c = (Object[]) own(Column.raw(columns)), o = (Object[]) own(WriteOptions.raw(options));
+        return submit(() -> Native.write(how, p, c, o), Map.of("path", path, "bytes", size(c)));
+    }
+    /** As in Vcol, but they return at once: the columns are copied before and may be changed, and changes of one file are done in the order in which they were started. */
+    public static Call<Long> write(String path, WriteOptions options, Column... columns) { return write(0, path, options, columns); }
+    public static Call<Long> append(String path, WriteOptions options, Column... columns) { return write(1, path, options, columns); }
+    public static Call<Long> appendColumns(String path, WriteOptions options, Column... columns) { return write(2, path, options, columns); }
+    public static Call<Long> apply(String path, WriteOptions options, Change... changes) {
+        byte[] p = Native.must(path);
+        Object[] c = new Object[changes.length], o = (Object[]) own(WriteOptions.raw(options));
+        for (int k = 0; k < c.length; k++) c[k] = own(changes[k].raw);
+        return submit(() -> Native.apply(p, c, o), Map.of("path", path, "bytes", size(c)));
+    }
+
+    /** How many threads and tasks there are, and how many may run now: that follows what others leave free. */
+    public static Map<String, Object> state() { return ask(STATE, null); }
+    /** The most that is taken, whatever is free. 0: as measured. */
+    public static void limits(int calculate, int wait, long bytes) { call(LIMITS, Map.of("calculate", calculate, "wait", wait, "bytes", bytes)); }
+    /** Until everything that was started is done, -1: as long as it takes -> how many tasks are left when the time is over. */
+    public static long drain(long millis) { return ((Number) ask(DRAIN, Map.of("ms", millis)).get("left")).longValue(); }
+}

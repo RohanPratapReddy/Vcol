@@ -494,13 +494,12 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
 }
 /* ---------------------------------------------------------------- changes (SPEC section 15.4)
  * Every change is appended: small images that say what is deleted, updated or dropped, and data segments with new rows or columns, under one trailer, so it
- * happens at once or not at all. A fold (w5_compact, purge now, or too many changes waiting) writes the table again without them; old values of changes made
+ * happens at once or not at all. A fold (w5_compact, purge now, or too many changes waiting) writes the table again without them; else utils/cleanup does it, when the file was left
+ * alone for a while or the program ends. Old values of changes made
  * with versioned = 1 go into history images, all others are gone from the file. */
 
 #define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
 static __thread int segs_join;                                       /* the same for the file in which a transaction reads its own changes */
-#define PURGE_SMALL (64ull << 20)                                    /* W5_PURGE_AUTO: a plain file below this is written again at once */
-#define PURGE_IDLE_S 60                                              /* and a larger one by the first change after this many seconds without one */
 #define SEGS_FREE 64                                                 /* a table of a database with more segments than this, and more than one for 4 KiB, is written again as one: every reader opens all of them */
 #define SEGS_LOG 256                                                 /* a table whose changes go into the write-ahead log: joining its segments empties the log, so not at every eighth */
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
@@ -564,6 +563,7 @@ static void meta_open(WJBuf *b, const char *kind, const char *what, uint64_t ver
     js_num(b, "time", (uint64_t)wall_ms());
     if (!ver) return;
     js_num(b, "version", ver);
+    if (w->keep_days) js_num(b, "until", (uint64_t)wall_ms() + (uint64_t)w->keep_days * 86400000u);
     if (w->version_label) js_str(b, "label", w->version_label, strlen(w->version_label));
     if (w->scope_name && !w->scope) js_str(b, "scope", w->scope_name, strlen(w->scope_name));
 }
@@ -643,6 +643,23 @@ static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t fo
 static int join_small(const char *path, const W5Trailer *t, const W5Write *w, uint8_t pct, int *did, char *err, size_t errlen);      /* table/join.c */
 static uint64_t next_version(const W5Many *s) { uint64_t v = 0; if (s->ov) for (uint32_t k = 0; k < s->ov->nlog; k++) if (s->ov->log[k].ver > v) v = s->ov->log[k].ver; return v + 1; }
 
+static int stamp_of_fd(int fd, uint8_t out[VCOL_STAMP_LEN]) {
+    uint8_t h[VCOL_HDR_PREFIX_LEN + VCOL_STAMP_LEN];
+    V9Stat st;
+    if (v9_fstat(fd, &st)) return -1;
+    if ((uint64_t)st.st_size < sizeof h) return 0;
+    if (fec_read_all(fd, h, sizeof h, 0)) return -1;
+    if (!vcol_hdr_prefix_ok(h) || !vcol_hdr_more(h)) return 0;
+    memcpy(out, h + VCOL_OFF_SALT, VCOL_STAMP_LEN);
+    return 1;
+}
+static int stamp_of(const char *path, uint8_t out[VCOL_STAMP_LEN]) {
+    int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return -1;
+    int rc = stamp_of_fd(fd, out), e = errno;
+    v9_close_fd(fd); errno = e;
+    return rc;
+}
 static int w5_write_go(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     V9Stat st;
     if (vt_is(path) && w->safe) return edit_fail(err, errlen, "a table in a database file cannot be a safe file");
@@ -653,7 +670,7 @@ static int w5_write_go(const char *path, const W5In *in, uint32_t n, const W5Wri
     W5Lock l;
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
     int rc = write_in(tmp, in, n, w, err, errlen);
-    if (!rc && !(rc = lock_name(path, &l, err, errlen))) { if (v9_rename_replace(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno)); w5box_unlock(&l); }
+    if (!rc && !(rc = lock_name(path, &l, err, errlen))) { if (v9_rename_replace(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno)); else { char no[300]; vck_done(path, no, sizeof no); } w5box_unlock(&l); }      /* the checkpoint spoke of the file before */
     if (rc) v9_unlink(tmp);
     free(tmp);
     return rc;
@@ -664,9 +681,35 @@ int w5_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, cha
     VLOG_DONE(c_, rc_, path, in && n ? in[0].rows : 0);
     return rc_;
 }
-int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); if (lock_wait(path, &l, err, errlen)) return -1; int rc = mark_begin(path) < 0 ? edit_fail(err, errlen, "%s: %s", path, strerror(errno)) : fec_add_held(path, p, err, errlen); mark_end(); w5box_unlock(&l); return rc; }
-int w5_fec_repair(const char *path, int fix, uint32_t *n, char *err, size_t errlen) { if (fix != 1) return fec_repair_held(path, fix, n, err, errlen); W5Lock l; if (lock_wait(path, &l, err, errlen)) return -1; int rc = fec_repair_held(path, fix, n, err, errlen); w5box_unlock(&l); return rc; }
-int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_wait(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
+/* the caller's settings and "vcol.part" behind his records; free() *hold */
+static W5Write with_part(const W5Write *w, const uint8_t *part, uint64_t len, W5Ext **hold) {
+    W5Write o = *w;
+    *hold = NULL;
+    if (!part || !len) return o;
+    W5Ext *x = (W5Ext *)edit_xmalloc(((size_t)w->next + 1) * sizeof *x);
+    if (w->next) memcpy(x, w->ext, (size_t)w->next * sizeof *x);
+    x[w->next] = (W5Ext){(const uint8_t *)"vcol.part", 9, -1, 0, 0, part, len};
+    o.ext = *hold = x; o.next = w->next + 1;
+    return o;
+}
+int w5_write_stamped(const char *path, const W5In *in, uint32_t n, const W5Write *w, const W5Stamp *stamp, char *err, size_t errlen) {
+    if (!path || !w || !stamp) return edit_fail(err, errlen, "invalid argument");
+    if (vt_is(path)) return edit_fail(err, errlen, "a table in a database file is no partition file of its own");
+    if (!hdr_id_ok(stamp->id, VCOL_KIND_IMAGE)) return edit_fail(err, errlen, "%s: a damaged partition id, or not that of a plain file", path);
+    uint8_t s[VCOL_STAMP_LEN];
+    memcpy(s, stamp->salt, VCOL_SALT_LEN); memcpy(s + VCOL_SALT_LEN, stamp->id, VCOL_PART_ID_LEN);
+    W5Ext *hold;
+    const W5Write o = with_part(w, stamp->part, stamp->part_len, &hold);
+    const uint8_t *was = w5_stamp;
+    w5_stamp = s;
+    int rc = w5_write(path, in, n, &o, err, errlen);
+    w5_stamp = was;
+    free(hold);
+    return rc;
+}
+int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); if (lock_wait(path, &l, err, errlen)) return -1; int rc = mark_begin_as(path, VCK_PROTECT) < 0 ? edit_fail(err, errlen, "%s: %s", path, strerror(errno)) : fec_add_held(path, p, err, errlen); mark_end(); w5box_unlock(&l); return rc; }
+int w5_fec_repair(const char *path, int fix, uint32_t *n, char *err, size_t errlen) { if (fix != 1) return fec_repair_held(path, fix, n, err, errlen); W5Lock l; if (lock_as_is(path, &l, err, errlen)) return -1; int rc = fec_mend(path, n, err, errlen); w5box_unlock(&l); return rc; }
+int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_as_is(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
 /* makes a change to the table *sp shows; the caller holds the lock. *sp is closed */
 /* late: the caller has no lock yet; it is taken here once everything is encoded. A file that moved meanwhile is fine for rows at the end as long as its columns are
    the same; otherwise 2 is returned, nothing is done and the caller starts again with the lock */
@@ -680,11 +723,29 @@ static int same_columns(const W5Many *a, const W5Many *b) {
     for (uint32_t c = 0; c < a->ncols; c++) if (a->col_group[c] != b->col_group[c] || a->col_local[c] != b->col_local[c]) return 0;
     return 1;
 }
+static int ov_waits(const W5Many *s) {
+    int yes = 0;
+    for (uint32_t k = 0; s && s->ov && k < s->ov->nlog && !yes; k++) { const OvLog *g = &s->ov->log[k]; yes = !g->ver && !g->hist && g->xr != OV_BASE && (g->kind == OV_UPDATE || g->kind == OV_DELETE || g->kind == OV_DROP); }
+    return yes || ov_ended(s);
+}
+static __thread int64_t ov_now;                                      /* 0: the clock. Else the time that counts here: during one clean-up nothing more may end */
+static uint64_t ov_over(const W5Many *s, uint64_t from) {
+    uint64_t f = from;
+    const int64_t now = ov_now ? ov_now : wall_ms();
+    for (uint32_t k = 0; s && s->ov && k < s->ov->nlog; k++) {       /* the oldest come first. Older ones are read through newer ones, so they can only go from that end */
+        const OvLog *e = &s->ov->log[k];
+        if (!e->ver || e->ver < from) continue;
+        if (e->xr == OV_BASE ? e->ver + 1 != f : !e->until || e->until > now) { if (f > e->ver) f = e->ver; break; }      /* all pieces of a version have to be over */
+        f = e->ver + 1;
+    }
+    return f;
+}
+static uint64_t ov_ended(const W5Many *s) { return ov_over(s, 0); }
 static __thread int old_left;                                        /* a change of a database left old values in the file */
 static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     if (w->safe) { w5set_close(*sp); *sp = NULL; return edit_fail(err, errlen, "a safe file is not changed in place: write it again"); }
     W5Many *s = *sp;
-    int rc = -1, partly = 0, held = 0, waits = 0, left = 1, mark = 0;
+    int rc = -1, partly = 0, held = 0, waits = 0, left = 1, mark = 0, stay = 0;
     Files f = {0};
     InList l = {0};
     W5Keep keep = {0};
@@ -696,9 +757,12 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     int table = vt_is(path);
     W5Write own = *w;
     if (table) { if (vt_opts(path, &own, err, errlen) || vt_before(path, s, c, err, errlen)) goto out; w = &own; }
+    if (w->keep_days && !w->versioned && (c->nset || c->ndel || c->ndrop)) { own.versioned = 1; own.scope = NULL; own.scope_name = NULL; w = &own; }
+    const int ended = ov_ended(s) != 0;                              /* there is something to clean up, whatever this change does */
     uint8_t pct = w->fec_pct ? w->fec_pct : w5_fec_pct(path);
     W5Write fw = *w;
     fw.fec_pct = pct;                                                /* an append cuts the error correction off: the fold is told what there was */
+    if (c->nrows_cols) { fw.ext = NULL; fw.next = 0; }               /* records given with new rows stand in their segment, where a fold finds them beside those of the others */
     if (c->cols && s->ov && s->ov->nghost) {                         /* rows that are only in an image have no place for a new column */
         if (fold(path, sp, &fw, 0, 0, err, errlen)) goto out;
         if (!(s = *sp = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
@@ -850,11 +914,9 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     w5set_close(s); *sp = s = NULL;
     if (table) { vt_hold(path, 1); waits = 1; }                      /* a fold below is part of this change: nothing of it counts before the rules are tested */
     W5Trailer t;
-    int idle = 0;                                                    /* old values of earlier calls wait, and nobody has changed the file for a while */
     if (!table) {
-        V9Stat was_st;
-        for (uint32_t k = 0; k < st.nseg && !idle; k++) idle = st.seg[k].flags == 1;
-        idle = idle && !v9_stat(path, &was_st) && (int64_t)time(NULL) - (int64_t)was_st.st_mtime >= PURGE_IDLE_S;
+        stay = ended;
+        for (uint32_t k = 0; k < st.nseg && !stay; k++) stay = st.seg[k].flags == 1;      /* perhaps old values of a program that was killed: whoever writes next sees to them */
         if ((mark = mark_begin(path)) < 0) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }      /* readers go on with the state before this change */
     }
     if (append_to(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, &st, &t, err, errlen)) goto undo;
@@ -876,14 +938,15 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (bad) goto undo;
         small &= !joined;
         int destroys = partly && (c->nset || c->ndel || c->ndrop);
-        /* W5_PURGE_AUTO: a small file is written again at once; a large one after it has rested, so that many changes one after the other do not each pay for all of it */
-        const int now = w->purge == W5_PURGE_NOW || (w->purge == W5_PURGE_AUTO && (table || end < PURGE_SMALL));
-        if ((destroys && now) || (idle && w->purge == W5_PURGE_AUTO) || waiting > (w->max_changes ? w->max_changes : CHANGES_MAX) || (bytes > CHANGES_FREE && bytes > end / 5) || small) {
+        /* W5_PURGE_AUTO: a plain file is written again when it was left alone for a while (cln_note below), so many changes one after the other do not each pay for all of it */
+        const int now = w->purge == W5_PURGE_NOW || (w->purge == W5_PURGE_AUTO && table), never = w->max_changes == UINT32_MAX && !now;      /* never: a file of a set, which is only written again together with its lookup file */
+        stay |= destroys;
+        if ((destroys && now) || (!never && waiting > (w->max_changes ? w->max_changes : CHANGES_MAX)) || (!never && bytes > CHANGES_FREE && bytes > end / 5) || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
             left = 0;
         } else if (pct && !(joined && !table) && fec_add_held(path, pct, err, errlen)) goto undo;
     }
-    if (table && partly && !ver && (c->nset || c->ndel || c->ndrop) && left) old_left = 1;
+    if (table && left && (ended || (partly && !ver && (c->nset || c->ndel || c->ndrop)))) old_left = 1;
     if (table && vt_after(path, c, was, err, errlen)) goto undo;
     if (waits) { vt_hold(path, -1); waits = 0; }
     if (table && vt_publish(path, err, errlen)) goto undo;
@@ -894,6 +957,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         vcol_count_add(VCOL_COUNT_ROWS_WRITTEN, came);
         if (!table) vcol_count_add(VCOL_COUNT_COMMITS, 1);           /* those of a database file are counted where they are published */
     }
+    if (!table && stay && left) cln_note(path);
     rc = 0;
     goto out;
 undo:                                                                /* the file as it was: a change is made whole or not at all */
@@ -965,6 +1029,18 @@ int w5_append(const char *path, const W5In *in, uint32_t n, const W5Write *w, ui
     int rc_ = w5_append_go(path, in, n, w, gen, err, errlen);
     VLOG_DONE(c_, rc_, path, in && n ? in[0].rows : 0);
     return rc_;
+}
+int w5_append_stamped(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint8_t *part, uint64_t part_len, uint64_t *gen, char *err, size_t errlen) {
+    if (!path || !w) return edit_fail(err, errlen, "invalid argument");
+    uint8_t s[VCOL_STAMP_LEN];
+    const int is = vt_is(path) ? 0 : stamp_of(path, s);
+    if (is < 0) return edit_fail(err, errlen, "%s: %s", path, strerror(errno));
+    if (!is) return edit_fail(err, errlen, "%s: no partition file", path);
+    W5Ext *hold;
+    const W5Write o = with_part(w, part, part_len, &hold);
+    int rc = w5_append(path, in, n, &o, gen, err, errlen);
+    free(hold);
+    return rc;
 }
 static int w5_append_columns_go(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
     if (!in || n == 0) return edit_fail(err, errlen, "no columns to append");
@@ -1153,7 +1229,11 @@ static int w5_compact_go(const char *path, const W5Write *w, char *err, size_t e
     W5Lock l;
     W5Many *s = begin(path, &l, err, errlen);
     if (!s) return -1;
-    int rc = fold(path, &s, w, 0, 0, err, errlen);
+    int rc;
+    if (!vt_is(path) && !w5_name_from && !w->cluster_by && ov_waits(s)) {      /* values go for good: what is written is read again and compared before it takes the place of the file */
+        w5set_close(s); s = NULL;
+        rc = cln_plain(path, w, err, errlen) ? -1 : 0;
+    } else rc = fold(path, &s, w, 0, 0, err, errlen);
     w5set_close(s);
     w5box_unlock(&l);
     return rc;

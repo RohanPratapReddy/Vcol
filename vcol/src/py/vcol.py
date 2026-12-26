@@ -1,6 +1,12 @@
 """Thin Python wrapper over the compiled `_vcol` C extension (pyport.c + vcol.c)."""
+import atexit
+import concurrent.futures
+import contextlib
 import io
 import json
+import os
+import threading
+import types
 import warnings
 
 try:
@@ -560,6 +566,11 @@ class VColio:
         self.close()
         return False
 
+    @property
+    def later(self):
+        """Every method as a task on the threads of the library: await table.later.append(df). See submit()."""
+        return _Later(self)
+
     def __len__(self):
         return len(self._ensure_open())
 
@@ -847,7 +858,8 @@ class VColio:
         self.close()
         return _vcol.upsert(self._require_path(), key_col, columns, options or None)
 
-    # ---- changes and versions. Every change takes versioned=True, label=, scope= (a saved name or parts), purge="auto" | "now" | "later"
+    # ---- changes and versions. Every change takes versioned=True, label=, scope= (a saved name or parts), purge="auto" | "now" | "later",
+    # keep_days=n (what it deletes or replaces can be got back for n days)
     def update_rows(self, rows, columns, **options):
         self.close()
         return _vcol.update_rows(self._require_path(), rows, columns, options or None)
@@ -1753,6 +1765,12 @@ def open_sealed(path, secret):
 
 
 __all__ = [
+    "Work",
+    "work",
+    "submit",
+    "work_state",
+    "work_limits",
+    "work_drain",
     "VColio",
     "VcolError",
     "Table",
@@ -1889,3 +1907,326 @@ def crash_to(path=None):
 
 def crash_off():
     _log(_vcol.LOG_CRASH_OFF)
+
+
+# ---- the workers of the library: whole tasks in its own threads, without the lock of the interpreter. Options and results: vcol/src/vcol/workers/workport.h
+
+class Work(concurrent.futures.Future):
+    """A task that work() started: result(), done(), add_done_callback() as every Future, and `await task`. cancel(): only one that has not begun is never done."""
+
+    task = 0
+
+    def cancel(self):
+        if self.done():
+            return self.cancelled()
+        try:
+            return json.loads(_vcol.work(_vcol.WORK_CANCEL, json.dumps({"task": self.task})))["cancelled"]
+        except VcolError:  # its result is on the way
+            return False
+
+    def __await__(self):
+        import asyncio
+        return asyncio.wrap_future(self).__await__()
+
+
+_works, _works_lock, _works_thread, _works_end = {}, threading.Lock(), None, False
+
+
+def _works_begin():
+    """Tasks are done before the interpreter ends: they may need it."""
+    global _works_end
+    if not _works_end:
+        _works_end = True
+        atexit.register(_vcol.work_end)
+
+
+def _works_forked():
+    global _works, _works_lock, _works_thread
+    _works, _works_lock, _works_thread = {}, threading.Lock(), None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_works_forked)
+
+
+def _works_next():
+    """One thread takes the results of all tasks and gives each to its Future. It ends when there is none left."""
+    global _works_thread
+    while True:
+        r = json.loads(_vcol.work(_vcol.WORK_NEXT, None))
+        with _works_lock:
+            f = _works.pop(r["task"], None) if "task" in r else None
+            if "task" not in r and not _works:
+                _works_thread = None
+                return
+        if f is None:
+            continue
+        if r["ok"]:
+            f.set_result(r["result"])
+        elif r["name"] == "cancelled":
+            concurrent.futures.Future.cancel(f)
+            f.set_running_or_notify_cancel()
+        else:
+            e = VcolError(r["error"])
+            e.code = r["code"]
+            f.set_exception(e)
+
+
+def work(op, path=None, **options):
+    """Starts a task and returns at once with a Work: work("append", "sales.vcol", rows=[{"id": 7}]).result(), or `await work("sql", "shop.vcol", sql="SELECT ..")`.
+
+    op: sql, mongo, read, count, stat, versions, check, verify, digest, write, append, upsert, delete, drop_columns, rename_column, compact, clean, restore, drop_versions,
+    fec_add, fec_repair, sign, check_sign, copy, backup, import, export, archive (do="pack", .. as in archiveport.h). A word that Python keeps for itself takes a _ behind it: from_="new.csv".
+    order="stack": the newest first; priority=-8 .. 7; first=True: before all others. Changes of one file are done in the order in which they were started.
+    VcolError with the code of "busy": too much is waiting; try again later."""
+    global _works_thread
+    o = {k.rstrip("_"): v for k, v in options.items() if v is not None}
+    o.update(op=op, next=True)
+    if path is not None:
+        o["path"] = os.fspath(path)
+    f = Work()
+    text = json.dumps(o)
+    _works_begin()
+    with _works_lock:
+        f.task = json.loads(_vcol.work(_vcol.WORK_START, text))["task"]
+        _works[f.task] = f
+        if _works_thread is None:
+            _works_thread = threading.Thread(target=_works_next, name="vcol work", daemon=True)
+            _works_thread.start()
+    return f
+
+
+def _own(x):
+    """x as it is now: a copy of what the program could change while the task waits. Other objects than these are passed as they are."""
+    if type(x) is dict:
+        return {k: _own(v) for k, v in x.items()}
+    if type(x) in (list, tuple):
+        return type(x)(_own(v) for v in x)
+    if isinstance(x, (bytearray, memoryview)):
+        return bytes(x)
+    of = type(x).__module__.partition(".")[0]
+    if of in ("numpy", "pandas") and hasattr(x, "copy"):
+        return x.copy()
+    if of == "torch" and hasattr(x, "clone"):
+        return x.detach().clone()
+    if of == "polars" and hasattr(x, "clone"):
+        return x.clone()
+    return x
+
+
+def _size(x):
+    """About how many bytes x holds, for the limit of what may wait in memory."""
+    if isinstance(x, dict):
+        return sum(_size(v) for v in x.values())
+    if isinstance(x, (list, tuple)):
+        return 8 * len(x) + sum(_size(v) for v in x[:1000]) * max(len(x), 1) // max(min(len(x), 1000), 1)
+    if isinstance(x, (bytes, bytearray, str)):
+        return len(x)
+    if hasattr(x, "estimated_size"):  # polars
+        return int(x.estimated_size())
+    n = getattr(x, "nbytes", None)
+    if n is None and callable(getattr(x, "memory_usage", None)):  # pandas
+        n = x.memory_usage()
+        n = n.sum() if hasattr(n, "sum") else n
+    return int(n) if isinstance(n, int) or hasattr(n, "__int__") else 0
+
+
+def submit(fn, /, *args, work=None, **kwargs):
+    """Any call as a task, with DataFrames and arrays as they are: submit(table.append, df).result(), or `await submit(..)`. It returns at once with a Work.
+
+    The arguments are copied before (dicts, lists, bytearray, numpy, pandas, polars, torch), so they may be changed at once. Calls on one object are done in the order in which they
+    were started; use the object itself again when they are done. work: {"copy": False} for large data that stays as it is, "path" for the order of all tasks of one file,
+    "order", "priority", "first" as in work(). VcolError "busy": too much is waiting; try again later. fn runs with the lock of the interpreter, which the calls of this library give up while they work."""
+    o = dict(work or {})
+    if o.pop("copy", True):
+        args, kwargs = _own(args), _own(kwargs)
+        o["bytes"] = _size(args) + _size(kwargs)
+    of = getattr(fn, "__self__", None)
+    if "path" in o:
+        o["path"] = os.fspath(o["path"])
+    elif of is not None and not isinstance(of, (type, types.ModuleType)):
+        o["handle"] = id(of)
+    f, got = Work(), []
+
+    def run():
+        try:
+            got.append((fn(*args, **kwargs), None))
+        except BaseException as e:  # it belongs to whoever asks for the result
+            got.append((None, e))
+
+    def over(code):
+        if not got:
+            concurrent.futures.Future.cancel(f)
+            f.set_running_or_notify_cancel()
+        elif got[0][1] is not None:
+            f.set_exception(got[0][1])
+        else:
+            f.set_result(got[0][0])
+
+    _works_begin()
+    f.task = json.loads(_vcol.work_submit(json.dumps(o), run, over))["task"]
+    return f
+
+
+class _Later:
+    """The methods of an object as tasks: table.later.append(df) is submit(table.append, df)."""
+
+    def __init__(self, of):
+        self._of = of
+
+    def __getattr__(self, name):
+        fn = getattr(self._of, name)
+        return lambda *args, **kwargs: submit(fn, *args, **kwargs)
+
+
+def work_state():
+    """How many threads and tasks there are, and how many may run now: that follows the processors, the memory and the graphics card that others leave free."""
+    return json.loads(_vcol.work(_vcol.WORK_STATE, None))
+
+
+def work_limits(calculate=0, wait=0, bytes=0, end_ms=-1):
+    """The most that is taken, whatever is free. 0: as measured. end_ms: how long the end of the program waits for tasks, -1: as long as it takes."""
+    _vcol.work(_vcol.WORK_LIMITS, json.dumps({"calculate": calculate, "wait": wait, "bytes": bytes, "end_ms": end_ms}))
+
+
+def work_drain(timeout=None):
+    """Waits until everything that was started is done -> how many tasks are left when the time is over."""
+    return json.loads(_vcol.work(_vcol.WORK_DRAIN, json.dumps({"ms": -1 if timeout is None else int(timeout * 1000)})))["left"]
+
+
+# ---- a whole folder as one file, read and changed while it stays packed. Options and results: vcol/src/vcol/porting/archiveport.h
+
+def _archive(do, data=None, **options):
+    o = {k.rstrip("_"): v for k, v in options.items() if v is not None}
+    o["do"] = do
+    return _vcol.archive(json.dumps(o), data)
+
+
+def _archive_json(do, data=None, **options):
+    out = _archive(do, data, **options)
+    return json.loads(out) if out else None
+
+
+class Archive:
+    """An archive: a folder as one file.
+
+        Archive.pack("docs", "docs.vcol")
+        with Archive("docs.vcol", write=True) as a:
+            a.read("notes/plan.md")                       # only what it needs is unpacked
+            a.put("notes/new.md", b"text")
+
+    Reports are dicts; report["notes"] names files with which something went wrong while the rest was done. Calls of several threads on one Archive wait for each other."""
+
+    _handle = 0
+
+    def __init__(self, path, write=False, **options):
+        self.path = os.fspath(path)
+        self._handle = _archive_json("open", path=self.path, write=bool(write), **options)["handle"]
+
+    @staticmethod
+    def pack(folder, path, **options):
+        """Packs a folder into a new file. options: owners, xattr, sha256, keep_packed, cores, group, threads. Every file comes back byte for byte; that is proved before the file is there."""
+        return _archive_json("pack", from_=os.fspath(folder), path=os.fspath(path), **options)
+
+    @staticmethod
+    def repack(path, to=None, **options):
+        """As small as a new one, in its place or into the file `to`. Nobody may have it open."""
+        _archive("repack", path=os.fspath(path), to=None if to is None else os.fspath(to), **options)
+
+    @staticmethod
+    def is_archive(path):
+        return _archive_json("is", path=os.fspath(path))
+
+    def _call(self, do, data=None, **options):
+        if not self._handle:
+            raise ValueError("the archive is closed")
+        return _archive_json(do, data, handle=self._handle, **options)
+
+    def list(self, name="", depth=0, most=None):
+        """What is in the folder name. depth 0: everything below it, 1: only what is right in it."""
+        return self._call("list", name=name, depth=depth, most=most)
+
+    def stat(self, name):
+        return self._call("stat", name=name)
+
+    def find(self, pattern, most=None):
+        """Names that fit: * stays in one folder, ** does not."""
+        return self._call("find", pattern=pattern, most=most)
+
+    def grep(self, text, name=None, nocase=False, binary=False, most=None):
+        """The lines that hold text, in all files below name."""
+        return self._call("grep", text=text, name=name, nocase=nocase, binary=binary, most=most)
+
+    def read(self, name, start=0, count=None):
+        """The bytes of a file, or some of them."""
+        if not self._handle:
+            raise ValueError("the archive is closed")
+        return _archive("read", handle=self._handle, name=name, start=start, count=count)
+
+    def put(self, name, data=None, from_=None, **options):
+        """Adds or replaces a file: data (bytes or str), or from_: a file or folder on the disk. options: mode, mtime_ms, only_if (the "content" it must have now, 0: it must not be there)."""
+        if (data is None) == (from_ is None):
+            raise ValueError("data or from_, one of them")
+        if isinstance(data, str):
+            data = data.encode()
+        return self._call("put", data, name=name, from_=None if from_ is None else os.fspath(from_), **options)
+
+    def put_all(self, items, **options):
+        """Several at once, all or nothing: dicts with name, and from, text or data64."""
+        return self._call("put", items=[{k.rstrip("_"): v for k, v in x.items()} for x in items], **options)
+
+    def remove(self, *names):
+        """Files, and folders with all in them."""
+        return self._call("remove", names=[*names])
+
+    def move(self, old, new):
+        self._call("move", from_=old, to=new)
+
+    def unpack(self, folder, names=None, **options):
+        """names, or everything, into a folder. options: replace, links_out, restore, setuid, flat."""
+        return self._call("unpack", to=os.fspath(folder), names=[names] if isinstance(names, str) else names if names is None else [*names], **options)
+
+    def info(self):
+        return self._call("info")
+
+    def test(self):
+        """Every byte; damaged files are in the notes."""
+        return self._call("test")
+
+    def clean(self):
+        """The bytes of removed files leave the archive now."""
+        return self._call("clean")
+
+    def refresh(self):
+        """The newest state from now on -> True: it is another one."""
+        return self._call("refresh")
+
+    @contextlib.contextmanager
+    def change(self):
+        """with a.change(): all changes inside are one, all or nothing. VcolError "conflict": somebody changed the same files: begin again."""
+        self._call("begin")
+        try:
+            yield self
+            self._call("commit")
+        except BaseException:
+            with contextlib.suppress(VcolError):
+                self._call("rollback")
+            raise
+
+    def close(self):
+        """Removed bytes leave the file now at the latest."""
+        h, self._handle = self._handle, 0
+        if h:
+            _archive("close", handle=h)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # the interpreter may be ending
+            pass

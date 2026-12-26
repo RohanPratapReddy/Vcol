@@ -607,6 +607,53 @@ def safety(v):
     assert logs and os.path.getsize(os.path.join(v.path("logs"), logs[0])), logs
 
 
+def rescue(v):
+    """old values, unfinished writes, changes taken back, values kept for some days"""
+    v.write("p.csv", CSV)
+    v("import", "p.csv", "p.vcol")
+    v("append", "p.vcol", "p.csv")
+    good = open(v.path("p.vcol"), "rb").read()
+    v("append", "p.vcol", "p.csv")
+    more = open(v.path("p.vcol"), "rb").read()
+    assert more[: len(good)] == good and len(v.rows("cat", "p.vcol")) == 12
+    v("repair", "p.vcol", "--rescue", code=NONE)
+    # a program was killed while it wrote
+    v.write("p.vcol", more[:-40])
+    v("repair", "p.vcol", code=NONE)
+    assert "--fix" in v.err
+    v("repair", "p.vcol", "--fix", "-y")
+    assert "--rescue" in v.err and open(v.path("p.vcol"), "rb").read() == good
+    r = v.rows("repair", "p.vcol", "--rescue")
+    assert len(r) == 1 and int(r[0]["number"]) == 1 and int(r[0]["rows"]) == 4 and r[0]["what"] == "rows", r
+    v("repair", "p.vcol", "--rescue", "--add", "2", code=NOTFOUND)
+    v("repair", "p.vcol", "--rescue", "--add", "1")
+    assert [x["id"] for x in v.rows("cat", "p.vcol")] == [1, 2, 3, 4] * 3
+    v("repair", "p.vcol", "--add", "1", code=USAGE)
+    v("repair", "p.vcol", "--rescue", "--fix", code=USAGE)
+    # the last change is taken back, while its old values are there
+    v("append", "p.vcol", "p.csv")
+    v("restore", "p.vcol", code=USAGE)
+    v("restore", "p.vcol", "--undo", code=USAGE)
+    v("restore", "p.vcol", "--undo", "-y")
+    assert len(v.rows("cat", "p.vcol")) == 12
+    v("rm", "p.vcol", "-w", "id = 2", "-y")
+    v("restore", "p.vcol", "--undo", "-y", code=NOTFOUND)
+    v("stat", "p.vcol")
+    assert "still in its bytes" not in v.err
+    # kept for some days
+    v("set", "p.vcol", "price=1.5", "-w", "id = 1", "--keep-days", "5")
+    log = v.rows("log", "p.vcol")
+    assert len(log) == 1 and log[0]["until"] > log[0]["time"], log
+    assert v.rows("cat", "p.vcol", "--at", "1")[0]["price"] == 9.5
+    v("restore", "p.vcol", "1", "--keep")
+    assert v.rows("cat", "p.vcol")[0]["price"] == 9.5 and v.rows("log", "p.vcol")[0]["until"] is None
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE c (id int, w int); INSERT INTO c VALUES (1, 5), (2, 6)")
+    v("sql", "s.vcol", "UPDATE c SET w = 7 WHERE id = 1", "--keep-days", "3")
+    assert v.rows("log", "s.vcol", "-t", "c")[0]["until"]
+    v("key", "s.vcol", "SET a 1", "--keep-days", "3", code=USAGE)
+
+
 def together(v):
     """several programs change one table at the same time: nothing is lost, nothing hangs"""
     v("init", "s.vcol")
@@ -710,10 +757,94 @@ def terminal(v):
     assert os.stat(v.path("hist")).st_mode & 0o777 == 0o600
 
 
+def work(v):
+    """many tasks at once, by the workers of the library"""
+    v.write("w.csv", CSV)
+    v("import", "w.csv", "w.vcol")
+    lines = [{"op": "append", "path": "w.vcol", "from": "w.csv"} for _ in range(8)] + [{"op": "compact", "path": "w.vcol"}, {"op": "copy", "path": "w.csv", "to": "x.csv"}]
+    v.write("tasks", "# a remark\n\n" + "".join(json.dumps(x) + "\n" for x in lines))
+    out = [json.loads(x) for x in v("work", "tasks", "--jobs", "4").splitlines()]
+    assert sorted(x["task"] for x in out) == list(range(1, 11)) and all(x["ok"] for x in out), out
+    assert [x["task"] for x in out if x["op"] in ("append", "compact")] == list(range(1, 10)), "changes of one file in their order"
+    assert len(v.rows("cat", "w.vcol")) == 36
+    v.write("tasks", json.dumps({"op": "read", "path": "w.vcol", "columns": ["id"], "start": 2, "count": 3, "order": "stack"}) + "\n" + json.dumps({"op": "count", "path": "w.vcol", "priority": 7}))
+    out = {x["op"]: x for x in map(json.loads, v("work", "tasks").splitlines())}
+    assert out["read"]["result"] == {"rows": 36, "data": [{"id": 3}, {"id": 4}, {"id": 1}]} and out["count"]["result"] == 36, out
+    v.write("tasks", 'no task\n{"op":"nothing"}\n{"op":"count","path":"w.vcol"}\n')
+    out = [json.loads(x) for x in v("work", "tasks", code=USAGE).splitlines()]
+    assert [x["ok"] for x in out] == [True] and "line 1" in v.err and "line 2" in v.err, (out, v.err)
+    v.write("tasks", '{"op":"count","path":"none.vcol"}\n')
+    out = json.loads(v("work", "tasks", code=NOTFOUND))
+    assert not out["ok"] and out["name"] and "none.vcol" in out["error"], out
+    state = json.loads(v("work", "--state"))
+    assert -1 <= state["card_use"] <= 100, state
+    may = state["may"]
+    assert may["calculate"] >= 2 and may["wait"] >= 4 and may["bytes"] >= 16 << 20, may
+
+
+def archive(v):
+    """a folder as one file"""
+    src = v.path("docs")
+    os.makedirs(os.path.join(src, "notes", "old"))
+    text = "".join("line %d of the plan\n" % k for k in range(3000)).encode()
+    files = {"plan.md": text, "notes/a.md": b"alpha\nBeta\n", "notes/old/b.bin": bytes(range(256)) * 40, "empty": b"", "same.md": text}
+    for name, data in files.items():
+        with open(os.path.join(src, *name.split("/")), "wb") as f:
+            f.write(data)
+
+    def bytes_of(folder):
+        out = {}
+        for root, _, names in os.walk(folder):
+            for n in names:
+                p = os.path.join(root, n)
+                out[os.path.relpath(p, folder).replace(os.sep, "/")] = open(p, "rb").read()
+        return out
+
+    v("archive", "d.vcol", "pack", "docs")
+    v("archive", "d.vcol", "pack", "docs", code=DATA)  # it is there already
+    assert os.path.getsize(v.path("d.vcol")) < sum(map(len, files.values()))
+    assert {r["path"] for r in v.rows("archive", "d.vcol", "list") if r["kind"] == "file"} == set(files)
+    assert {r["path"] for r in v.rows("ls", "d.vcol")} == {"plan.md", "same.md", "empty", "notes"}
+    assert "archive" in v("file", "d.vcol")
+    v("verify", "d.vcol")
+    v("archive", "d.vcol", "test")
+    v("archive", "d.vcol", "unpack", "out")
+    assert bytes_of(v.path("out")) == files
+    v("archive", "d.vcol", "unpack", "out", code=DATA)  # nothing is replaced
+    v("archive", "d.vcol", "unpack", "out", "--force")
+    v("archive", "d.vcol", "unpack", "some", "notes/old")
+    assert set(bytes_of(v.path("some"))) == {"notes/old/b.bin"}
+    assert v("archive", "d.vcol", "cat", "notes/a.md").replace("\r", "") == "alpha\nBeta\n"
+    assert {r["path"] for r in v.rows("archive", "d.vcol", "find", "**/*.md")} >= {"notes/a.md"}
+    v("archive", "d.vcol", "find", "*.zip", code=NONE)
+    hits = v.rows("archive", "d.vcol", "grep", "-i", "beta")
+    assert [(r["path"], r["line"], r["text"]) for r in hits] == [("notes/a.md", 2, "Beta")], hits
+    v.write("new.md", "a new text\n")
+    v("archive", "d.vcol", "put", "new.md", "notes/new.md")
+    v("archive", "d.vcol", "mv", "notes/new.md", "new.md")
+    assert v("archive", "d.vcol", "cat", "new.md").strip() == "a new text"
+    v("archive", "d.vcol", "rm", "new.md", code=USAGE)
+    v("archive", "d.vcol", "rm", "new.md", "notes", "--yes")
+    v("archive", "d.vcol", "cat", "new.md", code=NOTFOUND)
+    v("archive", "d.vcol", "clean")
+    v("archive", "d.vcol", "repack")
+    v("archive", "d.vcol", "repack", "e.vcol")
+    info = {r["what"]: r["value"] for r in v.rows("archive", "e.vcol", "info")}
+    assert info["files"] == 3 and info["bytes"] == 2 * len(text), info
+    v("archive", "d.vcol", "nix", code=USAGE)
+    v("archive", "none.vcol", code=NOTFOUND)
+    lines = [{"op": "archive", "do": "list", "path": "d.vcol", "depth": 1}, {"op": "archive", "do": "put", "path": "d.vcol", "name": "x/y.md", "text": "from a task"}]
+    v.write("tasks", "".join(json.dumps(x) + "\n" for x in lines))
+    out = [json.loads(x) for x in v("work", "tasks").splitlines()]
+    assert len(out) == 2 and all(x["ok"] for x in out), out
+    v.write("tasks", json.dumps({"op": "archive", "do": "read", "path": "d.vcol", "name": "x/y.md"}) + "\n")
+    assert json.loads(v("work", "tasks"))["result"] == {"bytes": 11, "text": "from a task"}
+
+
 def main():
     base = tempfile.mkdtemp(prefix="vcol_cli_")
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, convert, options, documents, machines, replicas, trees_graphs, safety, together, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, convert, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

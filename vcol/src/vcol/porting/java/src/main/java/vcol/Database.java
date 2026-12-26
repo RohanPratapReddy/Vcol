@@ -33,6 +33,8 @@ public final class Database implements AutoCloseable {
         public Options normal() { return flag(8); }
         /** Old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed; slow on large tables. */
         public Options purgeNow() { return flag(16); }
+        /** For so many days what a change deletes or replaces can be got back, as with WriteOptions.keepDays. */
+        public Options keepDays(int days) { flags = flags & 255 | Math.min(Math.max(days, 0), 3650000) << 8; return this; }
         /** For the lock of writers, 0: ten seconds. */
         public Options waitMillis(int ms) { wait = ms; return this; }
         /** For one command, 0: 256 MiB. */

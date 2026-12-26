@@ -5,21 +5,24 @@ typedef struct { WJDoc d; int64_t x; W5Keep keep; int rc; char *err; size_t errl
 
 static int lp_bad(LpOpt *o, const char *key, const char *what) { if (!o->rc) o->rc = vu_fail(o->err, o->errlen, VU_E_ARG, "'%s' is not %s", key, what); return o->rc; }
 /* names: all that may be there, each with a blank before and behind it */
+static int lp_known(LpOpt *o, int64_t x, const char *names) {         /* x: an object */
+    uint64_t *k = NULL, *v = NULL;
+    uint32_t m = wj_items(&o->d, (uint64_t)x, &k, &v);
+    for (uint32_t i = 0; i < m && !o->rc; i++) {
+        const WJNode *a = &o->d.node[k[i]];
+        char w[40] = " ";
+        if (a->v.s.b && a->v.s.b < 32) { memcpy(w + 1, o->d.text + a->v.s.a, (size_t)a->v.s.b); w[a->v.s.b + 1] = ' '; }
+        if (!w[1] || strchr(w + 1, ' ') != w + strlen(w) - 1 || !strstr(names, w)) o->rc = vu_fail(o->err, o->errlen, VU_E_ARG, "unknown option '%.*s'", (int)(a->v.s.b > 60 ? 60 : a->v.s.b), (const char *)o->d.text + a->v.s.a);
+    }
+    free(k); free(v);
+    return o->rc;
+}
 static int lp_open(LpOpt *o, const char *js, uint64_t n, const char *names, char *err, size_t errlen) {
     memset(o, 0, sizeof *o); wj_init(&o->d); o->x = -1; o->err = err; o->errlen = errlen;
     if (!js || !n || n == UINT64_MAX) return 0;
     if ((o->x = wj_parse(&o->d, (const uint8_t *)js, n)) < 0 || (o->d.node[o->x].t != WJ_OBJ && o->d.node[o->x].t != WJ_NULL)) return o->rc = vu_fail(err, errlen, VU_E_ARG, "the options have to be a JSON object");
     if (o->d.node[o->x].t == WJ_NULL) { o->x = -1; return 0; }
-    uint64_t *k = NULL, *v = NULL;
-    uint32_t m = wj_items(&o->d, (uint64_t)o->x, &k, &v);
-    for (uint32_t i = 0; i < m && !o->rc; i++) {
-        const WJNode *a = &o->d.node[k[i]];
-        char w[40] = " ";
-        if (a->v.s.b && a->v.s.b < 32) { memcpy(w + 1, o->d.text + a->v.s.a, (size_t)a->v.s.b); w[a->v.s.b + 1] = ' '; }
-        if (!w[1] || strchr(w + 1, ' ') != w + strlen(w) - 1 || !strstr(names, w)) o->rc = vu_fail(err, errlen, VU_E_ARG, "unknown option '%.*s'", (int)(a->v.s.b > 60 ? 60 : a->v.s.b), (const char *)o->d.text + a->v.s.a);
-    }
-    free(k); free(v);
-    return o->rc;
+    return lp_known(o, o->x, names);
 }
 static void lp_close(LpOpt *o) {                                       /* a password may have been in it */
     if (o->d.text && o->d.ntext) OPENSSL_cleanse(o->d.text, (size_t)o->d.ntext);
@@ -39,6 +42,21 @@ static int64_t lp_in(LpOpt *o, int64_t obj, const char *key, int64_t none, int64
     if (!b) return none;
     if (b->t != WJ_INT || b->v.i < least || b->v.i > most) { lp_bad(o, key, "a number in its range"); return none; }
     return b->v.i;
+}
+static const char *const *lp_texts(LpOpt *o, const char *key, uint32_t *n) {      /* a list of texts, or one text. free() the list */
+    const int64_t x = ov_get(&o->d, o->x, key);
+    *n = 0;
+    if (x < 0 || o->d.node[x].t == WJ_NULL) return NULL;
+    const WJNode *l = &o->d.node[x];
+    const int one = l->t == WJ_STR;
+    if (!one && l->t != WJ_ARR) { lp_bad(o, key, "a list of names"); return NULL; }
+    const uint32_t m = one ? 1 : l->n;
+    const char **t = (const char **)edit_xcalloc((m + 1ull) * sizeof *t);
+    uint64_t at = one ? (uint64_t)x : (uint64_t)x + 1;
+    for (uint32_t k = 0; k < m && !o->rc; k++, at = wj_next(&o->d, at)) t[k] = lp_node_text(o, &o->d.node[at], key);
+    if (o->rc || !m) { if (!m) lp_bad(o, key, "a list with a name in it"); free(t); return NULL; }
+    *n = m;
+    return t;
 }
 static int lp_flag(LpOpt *o, const char *key) {
     const WJNode *b = lp_get(o, o->x, key);
@@ -186,7 +204,7 @@ int vcol_port_log(int what, const char *options, uint64_t n, WJBuf *out, char *e
         if (!(rc = o.rc) && (rc = vcol_log_remove(t))) vu_fail(err, errlen, rc, rc == VU_E_NOTFOUND ? "the log has no output of this name" : "the output cannot be removed here");
         break;
     case VCOL_LOG_METRICS: { int text = lp_flag(&o, "text"); rc = o.rc ? o.rc : out ? vcol_log_metrics(text, out) : 0; break; }
-    case VCOL_LOG_END: vcol_log_shutdown(); rc = vcol_audit_stop(err, errlen); break;
+    case VCOL_LOG_END: wk_end(); cln_end(); vcol_log_shutdown();       /* old values go before the log ends. On Windows nothing else does it */ rc = vcol_audit_stop(err, errlen); break;
     case VCOL_LOG_AUDIT_START: {
         const char *path = lp_text(&o, "path"), *key = lp_text(&o, "key"), *pw = lp_text(&o, "password"), *actor = lp_text(&o, "actor");
         rc = o.rc ? o.rc : vcol_audit_start(path, key, pw, actor, err, errlen);

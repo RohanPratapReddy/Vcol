@@ -19,7 +19,7 @@ int32_t vrs_open(VrsStr path, uint32_t wait_ms, int32_t flags, Vdb **out, VrsErr
     *out = NULL;
     int rc = vrs_text(path, &p, e);
     if (!rc && !p) rc = vu_fail(VRS_M(e), VU_E_ARG, "invalid argument");
-    o.wait_ms = wait_ms; o.create = (flags & VRS_CREATE) != 0; o.read_only = (flags & VRS_READ_ONLY) != 0; o.no_companion = (flags & VRS_NO_COMPANION) != 0; o.durability = flags & VRS_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VRS_PURGE_NOW) != 0;
+    o.wait_ms = wait_ms; o.create = (flags & VRS_CREATE) != 0; o.read_only = (flags & VRS_READ_ONLY) != 0; o.no_companion = (flags & VRS_NO_COMPANION) != 0; o.durability = flags & VRS_NORMAL ? VDB_NORMAL : VDB_FULL; o.purge_now = (flags & VRS_PURGE_NOW) != 0; o.keep_days = (uint32_t)flags >> VRS_KEEP_DAYS;
     if (!rc) rc = vdb_open(p, &o, out, VRS_M(e));
     free(p);
     return vrs_end(rc, e);
@@ -67,6 +67,12 @@ int32_t vrs_redis(VdbRedisConn *c, const VrsStr *w, uint32_t n, WJBuf *out, VrsE
 }
 
 int32_t vrs_log(int32_t what, VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_log(what, (const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
+int32_t vrs_work(int32_t what, VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_work(what, (const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
+int32_t vrs_archive(VrsStr o, VrsStr d, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_archive((const char *)o.p, o.p ? o.n : 0, d.p, d.p ? d.n : 0, out, VRS_M(e)), e); }
+int32_t vrs_submit(VrsStr o, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, WJBuf *out, VrsErr *e) {
+    VRS_E(e);
+    return vrs_end(vcol_port_call((const char *)o.p, o.p ? o.n : 0, 0, run, over, ctx, out, VRS_M(e)), e);
+}
 static VrsStr vrs_str(const char *s) { VrsStr r = {(const uint8_t *)s, s ? strlen(s) : 0}; return r; }
 int32_t vrs_log_field(const void *raw, uint32_t *at, VrsLogField *o) {
     vcol_field f;

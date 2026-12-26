@@ -51,6 +51,7 @@ typedef struct VReg {
     uint64_t freed;                                                  /* bytes that became dead since the last commit */
     int wal_new;                                                     /* 1: the WAL is still called .wal.new */
     uint64_t wal_end, wal_txn, wal_first; uint32_t wal_crc;
+    const uint8_t *stamp; int other;                                 /* for vr_build. stamp: the file it makes is this partition file; other: it makes a database of its own, no partition file */
 } VReg;
 /* one state to look at instead of the newest: that of the begin of a transaction */
 typedef struct { const char *file; uint64_t ino, end, salt, wal_end; int wal; } VSnap;      /* wal: its WAL is still open as wal - 1, whoever has begun a new one since; 0: not */
@@ -99,6 +100,15 @@ static int vr_is_fd(int fd) {
 #define VR_NOTE 32
 /* -> 1: read, 0: there is none, -1: not whole, somebody may just be writing it */
 static int vr_note_get(const char *file, uint64_t *size, uint64_t *gen) {
+#ifdef _WIN32
+    Vck k; char no[300];
+    const int have = vck_read(file, &k, no, sizeof no);
+    if (have != VCK_GOOD) return have == VCK_NONE || have == VCK_BROKEN ? 0 : -1;
+    const int db = k.was.db;
+    *size = k.was.end; *gen = k.was.gen;
+    vck_free(&k);
+    return db;
+#else
     char *lp = vu_join(file, ".lock");
     int fd = v9_open(lp, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     uint8_t b[VR_NOTE];
@@ -108,11 +118,16 @@ static int vr_note_get(const char *file, uint64_t *size, uint64_t *gen) {
     v9_close_fd(fd);
     if (ok > 0) { *size = box_g64(b + 8); *gen = box_g64(b + 16); }
     return ok;
+#endif
 }
 static int vr_note_put(const char *file, uint64_t size, uint64_t gen) {
-#ifdef _WIN32                                                        /* the lock on that file is mandatory there: such a file is mended by repair */
-    (void)file; (void)size; (void)gen;
-    return 0;
+#ifdef _WIN32                                                        /* the lock on that file is mandatory there: the checkpoint <file>.ckpt says it instead (utils/checkpoints) */
+    char no[300];
+    (void)size; (void)gen;                                           /* it reads them from the file, which ends there now */
+    errno = 0;
+    if (!vck_done(file, no, sizeof no) && !vck_begin(file, VCK_APPEND, NULL, NULL, 0, no, sizeof no)) return 0;      /* an older one was dealt with when the lock was taken */
+    if (!errno) errno = EIO;
+    return -1;
 #else
     char *lp = vu_join(file, ".lock");
     int fd = v9_open(lp, (O_WRONLY | O_CREAT | O_CLOEXEC) | O_BINARY, 0644);
@@ -124,6 +139,14 @@ static int vr_note_put(const char *file, uint64_t size, uint64_t gen) {
     int rc = wall(fd, b, VR_NOTE, 0) || v9_fsync(fd) ? -1 : 0;
     int e = errno; v9_close_fd(fd); errno = e;
     return rc;
+#endif
+}
+static void vr_note_done(const char *file) {                         /* the commit is on the disk, or taken back. A note in the lock file may stay: it counts only while the file does not end as it should */
+#ifdef _WIN32
+    char no[300];
+    vck_done(file, no, sizeof no);
+#else
+    (void)file;
 #endif
 }
 static int vr_ends(const uint8_t t[72], uint64_t end) { return !memcmp(t, "VCLT", 4) && !memcmp(t + 64, "TRLCVCLV", 8) && box_g16(t + 4) == 5 && box_crc(t, 60) == box_g32(t + 60) && box_g64(t + 8) == end; }
@@ -876,6 +899,7 @@ typedef struct VTx {
     VPend *pend; uint32_t npend;
     int left;                                                        /* old bytes are still there: somebody reads */
     int purge;                                                       /* W5_PURGE_: what a change does with the old values */
+    uint32_t keep_days;                                              /* of the handle (VdbOpt) */
     int moves;                                                       /* a checkpoint that was asked for: nothing is new */
     int later; uint64_t flush;                                       /* later: who began this flushes the WAL up to flush after the lock is gone */
 } VTx;
@@ -1006,12 +1030,25 @@ static int vt_clean(VTx *x, char *err, size_t errlen) {
     if (v9_fstat(x->r->fd, &st)) return VU_SYS(x->file);
     if ((uint64_t)st.st_size > x->r->end && VCOL_LOG_ON(VCOL_SUB_WAL, VCOL_LVL_WARN)) {
         const vcol_kv kv[2] = {{"path", VCOL_KV_NAME, {.s = x->file}}, {"bytes", VCOL_KV_U64, {.u = (uint64_t)st.st_size - x->r->end}}};
-        vcol_log_fields_at(VCOL_LVL_WARN, VCOL_SUB_WAL, __FILE__, __LINE__, __func__, "a writer did not finish; what it left behind the last commit is cut off", kv, 2);
+        vcol_log_fields_at(VCOL_LVL_WARN, VCOL_SUB_WAL, __FILE__, __LINE__, __func__, "a writer did not finish; what it left behind the last commit is saved in a rescue file and cut off", kv, 2);
     }
-    if ((uint64_t)st.st_size > x->r->end && (v9_ftruncate(x->r->fd, x->r->end) || v9_fsync(x->r->fd))) return VU_SYS(x->file);
+    if ((uint64_t)st.st_size > x->r->end) {                          /* saved first: nobody can say what was in it once it is gone */
+        char *part = NULL;
+        const int rc = vrc_save(x->file, x->r->fd, x->r->end, (uint64_t)st.st_size, x->r->gen, VRC_FROM_DB, &part, err, errlen);
+        free(part);
+        if (rc) return rc;
+        if (v9_ftruncate(x->r->fd, x->r->end) || v9_fsync(x->r->fd)) return VU_SYS(x->file);
+    }
+    vr_note_done(x->file);
     if (x->r->walfd >= 0) {
         if (x->r->wal_new) { char *a = vu_join(x->file, ".wal.new"), *b = vu_join(x->file, ".wal"); int bad = v9_rename_replace(a, b); free(a); free(b); if (bad) return VU_SYS(x->file); x->r->wal_new = 0; }
-        if (!v9_fstat(x->r->walfd, &st) && (uint64_t)st.st_size > x->r->wal_end && v9_ftruncate(x->r->walfd, x->r->wal_end)) return VU_SYS(x->file);
+        if (!v9_fstat(x->r->walfd, &st) && (uint64_t)st.st_size > x->r->wal_end) {
+            char *part = NULL;
+            const int rc = vrc_save(x->file, x->r->walfd, x->r->wal_end, (uint64_t)st.st_size, x->r->gen, VRC_FROM_WAL, &part, err, errlen);
+            free(part);
+            if (rc) return rc;
+            if (v9_ftruncate(x->r->walfd, x->r->wal_end)) return VU_SYS(x->file);
+        }
     }
     return VU_OK;
 }
@@ -1026,7 +1063,7 @@ static int vt_open(const char *file, W5Lock *l, int own, VTx **out, char *err, s
 }
 static void vt_cut(VTx *x) {                                         /* back to the last finished state */
     if (!x->r) return;
-    if (x->pos != x->base || x->noted) { if (!v9_ftruncate(x->r->fd, x->base)) v9_fsync(x->r->fd); }
+    if (x->pos != x->base || x->noted) { if (!v9_ftruncate(x->r->fd, x->base) && !v9_fsync(x->r->fd) && x->noted) vr_note_done(x->file); }
     if (x->r->walfd >= 0 && x->wal_pos != x->r->wal_end) { if (v9_ftruncate(x->r->walfd, x->r->wal_end)) {} }
 }
 static void vt_close(VTx *x) {                                       /* without publish: nothing happened */
@@ -1264,6 +1301,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     } else if (was) v9_unlink(w);
     free(w); free(wn);
     x->wal_pos = r->wal_end; x->wal_crc = r->wal_crc;
+    if (x->noted) vr_note_done(x->file);
     x->to_file = x->touched = x->noted = 0;
     vt_erase(x, old);
     if (old >= 0) {
@@ -1392,6 +1430,7 @@ static void vj_storage(const WJDoc *d, int64_t s, W5Write *w) {
     if (cb > 0 && w->chunk_bytes == z.chunk_bytes) w->chunk_bytes = (uint64_t)cb;
     if (pr > 0 && w->partition_rows == z.partition_rows) w->partition_rows = (uint64_t)pr;
 }
+static int vt_is_redis(const char *db, const char *table);
 static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen) {
     if (w->fec_pct) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "a database file cannot have error correction yet");
     int own; VrDb *d; VrTab *t;
@@ -1406,6 +1445,7 @@ static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen) {
             wj_free(&j);
         }
     }
+    if (!rc && vt_tx && !w->versioned && !w->keep_days && !vt_is_redis(d->name, t->name)) w->keep_days = vt_tx->keep_days;      /* a version somebody asked for does not end */
     if (own) vr_free(r);
     return rc ? -1 : 0;
 }
@@ -2570,7 +2610,9 @@ static int vt_adopt(const char *path, const char *tmp, char *err, size_t errlen)
 }
 static int vt_clear(const char *path, W5Many *s, const W5Write *w, char *err, size_t errlen) {
     VrDb *d; VrTab *t; VRules *r;
-    if (w->versioned) { VT_NO(VU_E_UNSUPPORTED, "a table that loses all its rows cannot keep a version of them"); return -1; }
+    W5Write o = *w;
+    if (vt_opts(path, &o, err, errlen)) return -1;
+    if (o.versioned || o.keep_days) { VT_NO(VU_E_UNSUPPORTED, "a table that loses all its rows cannot keep them, neither as a version nor for some days"); return -1; }
     if (vt_need_tx(path, &d, &t, err, errlen) || vt_may_write(vt_tx->r, path, t, &r, err, errlen)) return -1;
     VuSchema c;
     int rc = vt_schema(s, &c);
@@ -2780,7 +2822,10 @@ static int vr_repair(const char *path, int fix, const char *backup, char *status
     if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) { rc = -1; goto out; }
     {
         int w = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-        if (w < 0 || v9_ftruncate(w, found) || v9_fsync(w)) rc = VU_SYS(path);
+        char *part = NULL;
+        if (w >= 0 && (uint64_t)st.st_size > found) rc = vrc_save(path, w, found, (uint64_t)st.st_size, 0, VRC_FROM_DB, &part, err, errlen);
+        free(part);
+        if (!rc && (w < 0 || v9_ftruncate(w, found) || v9_fsync(w))) rc = VU_SYS(path);
         if (w >= 0) v9_close_fd(w);
     }
     if (!rc) snprintf(status, slen, "repaired");
@@ -2809,7 +2854,6 @@ struct Vdb {
     VCOL_OWNER_FIELD
 };
 static int td_any(VReg *r);
-static int td_fold(char *err, size_t errlen);
 static void td_note(Vdb *d, int old, uint64_t size);
 static void td_want(Vdb *d, int on);
 static void td_drop(Vdb *d);
@@ -2829,11 +2873,12 @@ static uint8_t *vd_slurp(const char *path, uint64_t most, uint64_t *n, char *err
 static void vd_hex(const uint8_t *p, char out[33]) { for (int k = 0; k < 16; k++) sprintf(out + 2 * k, "%02x", p[k]); }
 
 /* ---- a new file, and one made of another */
-static int vd_head64(int fd, uint64_t *pos) {
-    uint8_t h[64] = {0};
+static int vd_head64(int fd, const uint8_t *stamp, uint64_t *pos) {   /* stamp: salt and partition id (vcol.h), or NULL */
+    uint8_t h[64 + VCOL_STAMP_LEN] = {0};
     memcpy(h, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN); memcpy(h + VCOL_HDR_MAGIC_LEN, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
-    *pos = 64;
-    return wall(fd, h, 64, 0);
+    if (stamp) { h[VCOL_OFF_STAMPED] = 1; memcpy(h + VCOL_OFF_SALT, stamp, VCOL_STAMP_LEN); }
+    *pos = stamp ? sizeof h : 64;
+    return wall(fd, h, *pos, 0);
 }
 /* the whole registry with all live segments into fd, one table after another. only: this database alone */
 static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, char *err, size_t errlen) {
@@ -2861,12 +2906,19 @@ static int vr_rebuild(VReg *r, VrDb *only, int fd, uint64_t *pos, char *err, siz
     r->ngone = 0; r->salt = 0;
     return VU_OK;
 }
-/* r as a file of its own at the name of the stage */
+/* r as a file of its own at the name of the stage. Made of a partition file it is that partition file again, unless r->other says it is another database */
 static int vr_build(VReg *r, VrDb *only, const char *tmp, char *err, size_t errlen) {
     uint64_t pos = 0;
+    uint8_t own[VCOL_STAMP_LEN];
+    const uint8_t *stamp = r->stamp;
+    if (!stamp && !r->other && r->fd >= 0) {
+        const int is = stamp_of_fd(r->fd, own);
+        if (is < 0) return VU_SYS(tmp);
+        if (is) stamp = own;
+    }
     int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
     if (fd < 0) return VU_SYS(tmp);
-    int rc = vd_head64(fd, &pos) ? VU_SYS(tmp) : r->ndb ? vr_rebuild(r, only, fd, &pos, err, errlen) : VU_OK;
+    int rc = vd_head64(fd, stamp, &pos) ? VU_SYS(tmp) : r->ndb ? vr_rebuild(r, only, fd, &pos, err, errlen) : VU_OK;
     if (!rc) rc = vr_write(r, fd, &pos, 0, err, errlen);
     v9_close_fd(fd);
     return rc;
@@ -2892,7 +2944,7 @@ static char *vd_stem(const char *path) {                             /* shop.sal
     size_t n = e && e > a ? (size_t)(e - a) : strlen(a);
     return n ? vu_dup(a, n) : v9_strdup("table");
 }
-static int vdb_init_go(const char *path, const char *database, char *err, size_t errlen) {
+static int vdb_init_go(const char *path, const char *database, const W5Stamp *stamp, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
     if (!path || !*path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
@@ -2902,6 +2954,8 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
     V9Stat st;
     VReg *r = vr_none();
     if (v9_random_bytes(r->id, 16)) { vr_free(r); return vu_fail(err, errlen, VU_E_IO, "no random bytes"); }
+    uint8_t s64[VCOL_STAMP_LEN];
+    if (stamp) { memcpy(s64, stamp->salt, VCOL_SALT_LEN); memcpy(s64 + VCOL_SALT_LEN, stamp->id, VCOL_PART_ID_LEN); r->stamp = s64; }
     if (v9_stat(path, &st)) {
         VuStage g;
         if (!(rc = vu_stage_open(path, &g, err, errlen))) {
@@ -2914,7 +2968,9 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
     }
     W5Lock l;
     W5State s = {0};
-    if (vr_is(path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this is a database file already", path);
+    if (stamp) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: the file is there already", path);
+    else if (vr_is(path)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this is a database file already", path);
+    else if (stamp_of(path, s64) == 1) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a partition file of a set cannot become a database file", path);
     else if (w5box_lock(path, &l, err, errlen)) rc = vu_classify(0, err);
     else {
         char *stem = vd_stem(path);
@@ -2958,7 +3014,14 @@ static int vdb_init_go(const char *path, const char *database, char *err, size_t
 }
 int vdb_init(const char *path, const char *database, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
-    int rc_ = vdb_init_go(path, database, err, errlen);
+    int rc_ = vdb_init_go(path, database, NULL, err, errlen);
+    VLOG_DONE(c_, rc_, path, 0);
+    return rc_;
+}
+int vdb_init_stamped(const char *path, const char *database, const W5Stamp *stamp, char *err, size_t errlen) {
+    if (!stamp || !hdr_id_ok(stamp->id, VCOL_KIND_DB)) return vu_fail(err, errlen, VU_E_ARG, "a damaged partition id, or not that of a database file");
+    VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
+    int rc_ = vdb_init_go(path, database, stamp, err, errlen);
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }
@@ -3027,7 +3090,7 @@ static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
     old_left = 0;
     if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
     if (rc) { d->now = 0; vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }      /* the lock of an immediate transaction is gone: from here on it is one like others */
-    vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1; vt_tx->purge = d->o.purge_now ? W5_PURGE_NOW : W5_PURGE_LATER;
+    vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1; vt_tx->purge = d->o.purge_now ? W5_PURGE_NOW : W5_PURGE_LATER; vt_tx->keep_days = d->o.keep_days;
     if (ddl && (rc = vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; }
     return rc;
 }
@@ -3102,7 +3165,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
         const int alone = vt_alone(d->file);
         uint32_t was = d->o.wait_ms;
         d->o.wait_ms = 1;
-        if (old && !vd_enter(d, 0, &l, e, sizeof e)) vd_leave(d, &l, td_fold(e, sizeof e), e, sizeof e);      /* somebody else writes, or the disk is full: the next one who closes. Nothing is lost */
+        if (old && !vd_enter(d, 0, &l, e, sizeof e)) vd_leave(d, &l, cln_tables(e, sizeof e), e, sizeof e);      /* somebody else writes, or the disk is full: the next one who closes. Nothing is lost */
         if (alone && !vd_enter(d, 0, &l, e, sizeof e)) {
             rc = vt_publish_now(vt_tx, 1, err, errlen);
             if (!rc && (wait || old)) vt_erase(vt_tx, -1);
@@ -3334,7 +3397,7 @@ static int vdb_db_detach_go(Vdb *d, const char *name, const char *path, int keep
         if (!r) rc = vu_classify(0, err);
         if (!rc && !(rc = vr_need(r, name, NULL, &one, NULL, err, errlen))) {
             if (v9_random_bytes(r->id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
-            r->flags = 0; r->gen = 0;
+            r->flags = 0; r->gen = 0; r->other = 1;
             if (!rc) rc = vr_build(r, one, g.tmp, err, errlen);
         }
         vr_free(r);
@@ -4697,7 +4760,7 @@ static int vdb_vacuum_go(Vdb *d, const char *into, char *err, size_t errlen) {
         VReg *r = vr_look(d->file, err, errlen);
         int old = r && td_any(r);
         vr_free(r);
-        if (old && !vrep_may_write(d->file, NULL, 0)) { if ((rc = vd_enter(d, 0, &l, err, errlen)) || (rc = vd_leave(d, &l, td_fold(err, errlen), err, errlen))) return rc; }
+        if (old && !vrep_may_write(d->file, NULL, 0)) { if ((rc = vd_enter(d, 0, &l, err, errlen)) || (rc = vd_leave(d, &l, cln_tables(err, errlen), err, errlen))) return rc; }
     }
     if (into) {
         int rfd = vt_readers(d->file);
@@ -4705,6 +4768,7 @@ static int vdb_vacuum_go(Vdb *d, const char *into, char *err, size_t errlen) {
         rc = r ? vu_stage_open(into, &g, err, errlen) : vu_classify(0, err);
         if (!rc) {
             if (v9_random_bytes(r->id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+            r->other = 1;
             if (!rc) rc = vr_build(r, NULL, g.tmp, err, errlen);
             if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
         }
@@ -4757,6 +4821,7 @@ static int vdb_backup_go(const char *path, const char *dst, char *err, size_t er
     int rc = r ? vu_stage_open(dst, &g, err, errlen) : vu_classify(0, err);
     if (!rc) {
         rc = vr_build(r, NULL, g.tmp, err, errlen);
+        if (!rc) rc = cln_stage(g.tmp, err, errlen);                 /* deleted and replaced values do not leave with a backup, whatever others do with the file meanwhile */
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
     }
     vr_free(r);

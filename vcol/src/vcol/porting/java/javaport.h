@@ -16,6 +16,7 @@
 #include <jni.h>
 #include <vcol.h>
 #include <porting/logport.h>
+#include <workers/workport.h>
 #include <porting/golang/goport.h>               /* its functions take lengths and give packed answers, which is what Java needs too */
 
 /* a column: Object[JP_COL_SIZE], in both directions. Class Column has the same numbers */
@@ -38,7 +39,7 @@ enum { JP_X_MAX_RMSE, JP_X_SIMILARITY, JP_X_FPS, JP_X_RATE, JP_X_SIZE };
 enum { JP_NUMBER, JP_DATETIME, JP_DECIMAL, JP_CHAR, JP_LABELS, JP_TEXT, JP_JSON, JP_YAML, JP_TABLE, JP_FILE, JP_URL, JP_EMAIL, JP_PHONE, JP_ARRAY, JP_CLIPS };
 /* WriteOptions: Object[]{long[JP_W_SIZE], byte[] clusterBy, byte[] scope, byte[] label, byte[][] hashDirectory}. INT64_MIN: as the library has it */
 enum { JP_W_LEVEL, JP_W_OPTIMIZE, JP_W_READ_SPEED, JP_W_BUDGET_MS, JP_W_CHUNK_BYTES, JP_W_PARTITION_ROWS, JP_W_THREADS, JP_W_VOCABULARY, JP_W_FILTERS, JP_W_FEC, JP_W_MAX_CHANGES, JP_W_SAFE,
-    JP_W_HASHES, JP_W_VERSIONED, JP_W_PURGE_LATER, JP_W_FORGET_ORDER, JP_W_QAT, JP_W_SIZE };
+    JP_W_HASHES, JP_W_VERSIONED, JP_W_PURGE_LATER, JP_W_FORGET_ORDER, JP_W_QAT, JP_W_KEEP_DAYS, JP_W_SIZE };
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved);
 

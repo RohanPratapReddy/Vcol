@@ -9,14 +9,29 @@
 /* File header prefix (56 bytes, 8-byte aligned):
  *   0..33   34-byte magic: "volumetric columnar storage format"
  *   34..49  16-byte ASCII version: vDDDD.DDDD.DDDDD (this release writes v0000.0000.00000)
- *   50..55   6 reserved zero bytes */
+ *   50       0, or 1 in a partition file: 64 bytes follow at 56, see VCOL_STAMP_LEN
+ *   51..55   5 reserved zero bytes */
 #define VCOL_HDR_MAGIC "volumetric columnar storage format"
 #define VCOL_HDR_MAGIC_LEN 34
 #define VCOL_HDR_VERSION "v0000.0000.00000"
 #define VCOL_HDR_VERSION_LEN 16
 #define VCOL_HDR_PAD_LEN 6
 #define VCOL_HDR_PREFIX_LEN (VCOL_HDR_MAGIC_LEN + VCOL_HDR_VERSION_LEN + VCOL_HDR_PAD_LEN)
-/* Integrity preamble immediately following the 56-byte prefix:
+/* The 64 bytes of a partition file (byte 50 = 1), one of the files that a table is cut into. Every other file has none and is as it was before there were any:
+ *   56..87    salt         32 bytes, random: two files with the same content differ. It can be changed without touching the data, so no digest in the file covers it, and
+ *                          signatures and correction blocks take it as zero
+ *   88..119   partition id 256 bits: number u64 | set id 16 | kind u8 (1 one image or container, 2 database file) | version u8 = 1 | flags u16 | CRC-32 of the 28 bytes before
+ * Everything below then stands 64 bytes further (vcol_hdr_more): what is at x in other files is at x + 64. A length counted from the start of the file (total, hlen, the offsets
+ * in the footer) counts them too. Only the image at byte 0 of a file has them; a database file has 128 fixed bytes with them instead of 64, the last 8 zero. */
+#define VCOL_OFF_STAMPED   50
+#define VCOL_OFF_SALT      56
+#define VCOL_SALT_LEN      32
+#define VCOL_OFF_PART_ID   88
+#define VCOL_PART_ID_LEN   32
+#define VCOL_STAMP_LEN     (VCOL_SALT_LEN + VCOL_PART_ID_LEN)
+#define VCOL_KIND_IMAGE    1
+#define VCOL_KIND_DB       2
+/* Integrity preamble immediately following the 56-byte prefix (in a partition file 64 bytes further, all of it):
  *   56..87    hdr_sha256       SHA-256 of [192 .. hlen)
  *   88..95    hdr_ecc_bit_eof  u64 LE bit distance from EOF to header ECC parity (0 if none)
  *   96..127   meta_sha256      SHA-256 of [hlen + 72 .. dstart)
@@ -58,11 +73,14 @@ static inline int vcol_hdr_magic_ok(const uint8_t *p) {
 static inline int vcol_hdr_version_ok(const uint8_t *p) { return !memcmp(p, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN); }
 static inline int vcol_hdr_prefix_ok(const uint8_t *p) {
     if (!vcol_hdr_magic_ok(p) || !vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN)) return 0;
-    for (int i = VCOL_HDR_MAGIC_LEN + VCOL_HDR_VERSION_LEN; i < VCOL_HDR_PREFIX_LEN; i++) {
+    if (p[VCOL_OFF_STAMPED] > 1) return 0;
+    for (int i = VCOL_OFF_STAMPED + 1; i < VCOL_HDR_PREFIX_LEN; i++) {
         if (p[i] != 0) return 0;
     }
     return 1;
 }
+/* p: a prefix that is right. By how much everything from byte 56 on stands further than in a file that is no partition file: 0 or 64 */
+static inline uint32_t vcol_hdr_more(const uint8_t *p) { return p[VCOL_OFF_STAMPED] == 1 ? VCOL_STAMP_LEN : 0; }
 
 /* v9os.h: the operating-system layer of the C sources (readers, engine, writer, libvcol, the Python module).
  * On POSIX systems the system headers are used as they are and the v9_* helpers are thin inlines. On Windows (MinGW-w64, 64-bit) the helpers are built from the
@@ -1870,9 +1888,14 @@ typedef struct {
     const struct W5Scope *scope;  /* with versioned = 1: which of the touched cells to keep (NULL: all) */
     const char *scope_name;       /* or a scope saved in the file */
     const char *version_label;    /* a text stored with the version */
-    int purge;                    /* when old values that no version keeps leave the file. W5_PURGE_AUTO (what w5_write_defaults sets): a plain file below 64 MiB, and a table of a database, is
-                                     rid of them when the call returns; a larger one when a change comes after a minute without one, when many changes wait, or with w5_compact.
-                                     W5_PURGE_NOW: always when the call returns. W5_PURGE_LATER: when many changes wait, or with w5_compact */
+    int purge;                    /* when old values that no version keeps leave the file. Nobody can read them from the moment the call returns. W5_PURGE_AUTO (what w5_write_defaults
+                                     sets): the bytes go in one rewrite when the file was left alone for a while, when the program ends, before the file is signed or sealed, when many
+                                     changes wait, or with w5_compact; a copy never has them. A program that was killed leaves them until the file is changed again; `vcol stat` says so.
+                                     A table of a database, named by its address: when the call returns. W5_PURGE_NOW: always when the call returns. W5_PURGE_LATER: as AUTO, for a
+                                     table of a database too */
+    uint32_t keep_days;           /* 0: off. n: what a change deletes or replaces can be got back for n days: it makes a version that ends by itself (versioned = 1 beside it: that
+                                     version ends too). Afterwards nobody can open it, and the next clean-up takes its values out of the file; while an older version that
+                                     does not end is still there, it stays with it. New rows alone make no version. The clock of the computer counts */
     uint32_t max_changes;         /* change segments that may wait before a change folds them in (0: 64) */
     uint64_t *version_made;       /* out: the number of the new version */
     int safe;                     /* 1: a safe file (SPEC-SAFE.md) for w5set_open_safe and the Rust reader: nothing compressed, the same bytes for the same input. Column kinds
@@ -2109,9 +2132,11 @@ int w5_compact(const char *path, const W5Write *w, char *err, size_t errlen);
 
 /* options for a change without the struct above, for callers in other languages; free() it. The texts must live as long as it is used */
 W5Write *w5_change_options(int versioned, const char *scope, const char *label, int purge, uint64_t *version_made);
+void w5_change_days(W5Write *w, uint32_t days);                                                            /* sets keep_days in it */
 int w5set_fields(W5Many *s, uint32_t col, WJBuf *out, char *err, size_t errlen);                          /* the paths of a document column, as JSON */
 /* Versions. Version v is the table as it was before change v; w5set_open_at reads it */
-typedef struct { uint64_t version, rows, bytes; int64_t time; int pending; char *what, *label, *scope; } W5VersionInfo;   /* rows: touched; time: ms since 1970; pending: not folded yet */
+typedef struct { uint64_t version, rows, bytes; int64_t time; int pending; char *what, *label, *scope; int64_t until; } W5VersionInfo;   /* rows: touched; time: ms since 1970; pending: not folded yet;
+                                     until: when it ends (keep_days), 0: never */
 int w5_versions(const char *path, W5VersionInfo **out, uint32_t *n, char *err, size_t errlen);
 void w5_versions_free(W5VersionInfo *v, uint32_t n);
 int w5_versions_drop(const char *path, uint64_t before, const W5Write *w, char *err, size_t errlen);     /* versions below `before` go, from the bytes too */

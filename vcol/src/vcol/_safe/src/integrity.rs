@@ -209,17 +209,52 @@ pub fn leaves(blocks: &[Block], programs: &[u8], record: bool) -> (Leaves, Optio
     (all, rec)
 }
 
-/// The record in part 6 of the metadata (S8), if there is one.
+/// Whether `d` is a well formed `vcol.part`, what a partition file says about itself: version 1, table, columns, tiles, the column ids and zeros up to 8 bytes,
+/// then 72 bytes for every tile, or 136 with its group.
+fn is_part(d: &[u8]) -> Result<bool> {
+    if d.len() < 16 || u32_at(d, 0)? != 1 {
+        return Ok(false);
+    }
+    let (ids, tiles) = (4 * u64::from(u32_at(d, 8)?), u64::from(u32_at(d, 12)?));
+    let head = 16 + ids.next_multiple_of(8);
+    let Some(left) = (d.len() as u64).checked_sub(head) else { return Ok(false) };
+    Ok((left == 72 * tiles || left == 136 * tiles) && slice(d, 16 + ids, head - 16 - ids)?.iter().all(|&x| x == 0))
+}
+/// The same for `vcol.part.table`: version 1, how the table is cut, the lengths of its name and its rule, and these two.
+fn is_part_table(d: &[u8]) -> Result<bool> {
+    Ok(d.len() >= 16 && u32_at(d, 0)? == 1 && d.len() as u64 == 16 + u64::from(u32_at(d, 8)?) + u64::from(u32_at(d, 12)?))
+}
+/// The bytes of `vcol.hashes`, if part 6 of the metadata has it. It comes first; behind it only the two records of a partition file are allowed, each once (S8).
 pub fn record(layout: &Layout) -> Result<Option<&[u8]>> {
     let Some(x) = layout.extensions.as_deref() else { return Ok(None) };
-    let heap = u64::from(u32_at(x, 8)?);
-    need!(slice(x, 0, 4)? == b"XTN5" && u32_at(x, 4)? == 1 && u32_at(x, 12)? == 0 && x.len() as u64 == 40 + heap, bad("S8", "bad extension records"));
-    let (col, flags, name_at, name_len) = (u32_at(x, 16)?, u32_at(x, 20)?, u32_at(x, 24)?, u32_at(x, 28)?);
-    let (at, len) = (u32_at(x, 32)?, u64::from(u32_at(x, 36)?));
-    let fits = col == u32::MAX && flags == 2 && name_at == 0 && name_len == 11 && at == 11 && slice(x, 40, 11)? == b"vcol.hashes";
-    need!(fits, crate::error::unsupported("S8: an extension that is not allowed"));
-    need!(heap == 11 + len, bad("S8", "bad extension records"));
-    slice(x, 51, len).map(Some)
+    let (n, heap) = (u64::from(u32_at(x, 4)?), u64::from(u32_at(x, 8)?));
+    let start = 16 + 24 * n;
+    need!(slice(x, 0, 4)? == b"XTN5" && n > 0 && u32_at(x, 12)? == 0 && x.len() as u64 == start + heap, bad("S8", "bad extension records"));
+    let no = || crate::error::unsupported("S8: an extension that is not allowed");
+    need!(n <= 3, no());
+    let (mut hashes, mut part, mut table, mut next) = (None, false, false, 0u64);
+    for k in 0..n {
+        let r = slice(x, 16 + 24 * k, 24)?;
+        let (col, flags) = (u32_at(r, 0)?, u32_at(r, 4)?);
+        let (name_at, name_len) = (u64::from(u32_at(r, 8)?), u64::from(u32_at(r, 12)?));
+        let (at, len) = (u64::from(u32_at(r, 16)?), u64::from(u32_at(r, 20)?));
+        need!(name_at == next && at == next + name_len && at + len <= heap, bad("S8", "bad extension records"));
+        next = at + len;
+        let (name, data) = (slice(x, start + name_at, name_len)?, slice(x, start + at, len)?);
+        need!(col == u32::MAX, no());
+        if name == b"vcol.hashes" {
+            need!(k == 0 && flags == 2, no());
+            hashes = Some(data);
+        } else if name == b"vcol.part" {
+            need!(flags == 0 && !part && is_part(data)?, no());
+            part = true;
+        } else {
+            need!(name == b"vcol.part.table" && flags == 0 && !table && is_part_table(data)?, no());
+            table = true;
+        }
+    }
+    need!(next == heap, bad("S8", "bad extension records"));
+    Ok(hashes)
 }
 
 /// Zeros up to a multiple of 8 bytes.

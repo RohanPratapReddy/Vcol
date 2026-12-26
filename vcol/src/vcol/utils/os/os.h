@@ -21,6 +21,9 @@ int vos_dir(int kind, int make, char **out, char *err, size_t errlen);
 int vos_mark_put(const char *file, uint64_t size, uint64_t generation);      /* on the disk when it returns 0; -1 with errno */
 int vos_mark_get(const char *file, uint64_t *size, uint64_t *generation);    /* 1, or 0: none that is whole */
 
+/* f is called when the program ends with exit() or the end of main, while its threads are still there; the last one first. Also from a DLL on Windows */
+void vos_at_end(void (*f)(void));
+
 /* 1: a temporary name of this library, with its .lock, .wal and .readers. All kinds that tmp_name is called with: a name that is missing here is never cleaned up */
 int vos_is_temp(const char *path);
 

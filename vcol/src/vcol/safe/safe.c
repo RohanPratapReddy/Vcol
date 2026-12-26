@@ -119,7 +119,7 @@ out:
 }
 int w5_sign(const char *path, const char *key, const char *sig_path, const char *password, char *out_path, size_t outlen, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(-1, VCOL_SUB_SIGN, err, errlen);
-    int rc_ = w5_sign_go(path, key, sig_path, password, out_path, outlen, err, errlen);
+    int rc_ = cln_before(path, err, errlen) ? -1 : w5_sign_go(path, key, sig_path, password, out_path, outlen, err, errlen);      /* old values go first: afterwards the signature would not fit any more */
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }
@@ -250,7 +250,7 @@ enum { SF_VALID = 0, SF_ENDS = 1, SF_BYTES = 2 };
 
 /* structure only: header, metadata, programs. kids: 3 numbers per column, its validity, ends and bytes (V5_NONE) */
 static int sf_rules(const V5File *f, const VuLimits *lim, uint32_t **kids, char *err, size_t errlen) {
-    const uint8_t *h = f->head, *md = h + f->hlen + 72;
+    const uint8_t *h = f->fixed, *md = f->head + f->hlen + 72;
     *kids = NULL;
     SF_NEED(!r64(h + VCOL_OFF_HDR_ECC) && !r64(h + VCOL_OFF_META_ECC) && !r64(h + VCOL_OFF_DATA_ECC), "S3: the pointers to error correction are not zero");
     SF_NEED(f->nc <= (lim && lim->max_columns ? lim->max_columns : SF_COLS), "limit: %u columns", f->nc);
@@ -261,8 +261,18 @@ static int sf_rules(const V5File *f, const VuLimits *lim, uint32_t **kids, char 
     SF_NEED(nmeta == 3 || (nmeta == 4 && id == 6), "S7: a metadata part that is not allowed");
     if (nmeta == 4) {
         const uint8_t *x = f->extra[1];
-        SF_NEED(v5f_r32(x + 4) == 1 && v5f_r32(x + 16) == V5_NONE && v5f_r32(x + 20) == 2 && !v5f_r32(x + 24) && v5f_r32(x + 28) == 11 && v5f_r32(x + 32) == 11 &&
-                !memcmp(x + 40, "vcol.hashes", 11), "S8: an extension that is not allowed");
+        const uint32_t n = v5f_r32(x + 4);                            /* check_records was here: every record lies in the part */
+        int seen[2] = {0, 0};
+        SF_NEED(n <= 3, "S8: an extension that is not allowed");
+        for (uint32_t k = 0; k < n; k++) {                            /* vcol.hashes first, then what a partition file says about itself */
+            const uint8_t *q = x + 16 + 24 * k, *heap = x + 16 + 24 * n, *nm = heap + v5f_r32(q + 8);
+            const uint32_t flags = v5f_r32(q + 4), nl = v5f_r32(q + 12);
+            const int table = nl == 15;
+            SF_NEED(v5f_r32(q) == V5_NONE, "S8: an extension that is not allowed");
+            if (!k && nl == 11 && flags == 2 && !memcmp(nm, "vcol.hashes", 11)) continue;
+            SF_NEED(!flags && part_ext(nm, nl, heap + v5f_r32(q + 16), v5f_r32(q + 20)) && !seen[table], "S8: an extension that is not allowed");
+            seen[table] = 1;
+        }
     }
     const uint8_t *cm = md + r64(md + 16 + 32 + 8);
     uint64_t cml = r64(md + 16 + 32 + 16), run = 40ull * f->nc;
@@ -543,7 +553,7 @@ static void sf_job(uint64_t k, void *ctx) {                             /* 0: th
     int rc = 0;
     uint8_t dg[32];
     if (!k) {                                                             /* version 6: open_common compared it */
-        if (!SUMS_OFF && f->ver < 6) { v9_sha256(f->mem + f->dstart, f->len - 72 - f->dstart, dg); if (memcmp(dg, f->head + VCOL_OFF_DATA_SHA, 32)) rc = sf_no(e, sizeof e, "data digest mismatch"); }
+        if (!SUMS_OFF && f->ver < 6) { v9_sha256(f->mem + f->dstart, f->len - 72 - f->dstart, dg); if (memcmp(dg, f->fixed + VCOL_OFF_DATA_SHA, 32)) rc = sf_no(e, sizeof e, "data digest mismatch"); }
     } else if (k <= f->np) {
         const v5f_Part *p = &f->parts[k - 1];
         const uint8_t *b = f->mem + p->off;
@@ -563,8 +573,9 @@ static void sf_col_job(uint64_t k, void *ctx) {
 }
 /* vcol.hashes, when it is there: every hash is that of its bytes. In version 6 they are the leaves of the partitions, so those of a partition also give its digest */
 static int sf_hashes(V5File *f, char *err, size_t errlen) {
-    const uint8_t *md = f->head + f->hlen + 72, *x = f->extra[1], *r = x + 51, *mt = f->master;
-    if (v5f_r16(md + 6) != 4) return 0;
+    const uint8_t *md = f->head + f->hlen + 72, *x = f->extra[1], *r, *mt = f->master;
+    if (v5f_r16(md + 6) != 4 || v5f_r32(x + 28) != 11) return 0;      /* sf_rules: it is the first record, or not there */
+    r = x + 16 + 24ull * v5f_r32(x + 4) + 11;
     uint64_t len = v5f_r32(x + 36), next = 0, start = 48 + 16ull * f->np;
     uint8_t dg[32];
     if (len < start || memcmp(r, f->ver > 5 ? "HSH5\2\1\0" : "HSH5\1\1\0", 8) || v5f_r32(r + 8) != f->np || v5f_r32(r + 12)) return sf_no(err, errlen, "vcol.hashes: bad head");
@@ -691,12 +702,14 @@ static int sig5_names(const uint8_t *a, uint64_t n) {                  /* lines 
     return 1;
 }
 static void sig5_message(const uint8_t *b, uint64_t image, const uint8_t *at, uint64_t an, const uint8_t id[32], uint8_t m[152]) {
-    uint64_t hlen = r64(b + VCOL_OFF_HLEN);
-    static const uint8_t z[8], one[4] = {1};
+    const uint32_t more = vcol_hdr_more(b);
+    uint64_t hlen = r64(b + more + VCOL_OFF_HLEN);
+    static const uint8_t z[VCOL_SALT_LEN], one[4] = {1};
     static const uint32_t ecc[3] = {VCOL_OFF_HDR_ECC, VCOL_OFF_META_ECC, VCOL_OFF_DATA_ECC};
     Sha s; sha_init_big(&s);
     uint64_t from = 0;
-    for (int k = 0; k < 3; k++) { sha_update(&s, b + from, ecc[k] - from); sha_update(&s, z, 8); from = ecc[k] + 8; }
+    if (more) { sha_update(&s, b, VCOL_OFF_SALT); sha_update(&s, z, VCOL_SALT_LEN); from = VCOL_OFF_SALT + VCOL_SALT_LEN; }      /* a new salt does not end a signature */
+    for (int k = 0; k < 3; k++) { const uint64_t at_ = more + ecc[k]; sha_update(&s, b + from, at_ - from); sha_update(&s, z, 8); from = at_ + 8; }
     sha_update(&s, b + from, hlen - from);
     memcpy(m, "vcol-sig-v2", 12); memcpy(m + 12, one, 4); memcpy(m + 16, &image, 8);
     sha_final(&s, m + 24);
@@ -711,7 +724,7 @@ static int sig5_check(const uint8_t *b, uint64_t len, const char *const *keys, u
     const uint8_t *s = b + image;
     n = v5f_r16(s + 6); an = v5f_r32(s + 16);
     if (memcmp(s, "SIG5\1\0", 6) || !n || n > 8 || r64(s + 8) != image || an > 4096 || v5f_r32(s + 20) || (uint64_t)bl != 24 + up8(an) + 104 * n + 24 || v5f_r32(s + bl - 12) ||
-        v5_crc(0, s, (uint64_t)bl - 16) != v5f_r32(s + bl - 16) || !zero(s + 24 + an, up8(an) - an) || !sig5_names(s + 24, an) || image < FIXED_HDR + FOOT || r64(b + VCOL_OFF_HLEN) > image - FOOT || r64(b + VCOL_OFF_HLEN) < FIXED_HDR)
+        v5_crc(0, s, (uint64_t)bl - 16) != v5f_r32(s + bl - 16) || !zero(s + 24 + an, up8(an) - an) || !sig5_names(s + 24, an) || image < FIXED_HDR + VCOL_STAMP_LEN + FOOT || r64(b + vcol_hdr_more(b) + VCOL_OFF_HLEN) > image - FOOT || r64(b + vcol_hdr_more(b) + VCOL_OFF_HLEN) < FIXED_HDR + vcol_hdr_more(b))
         return box_fail(err, errlen, "signature: a malformed block");
     int found = 0;
     for (uint64_t k = 0; k < n; k++) {
@@ -851,7 +864,7 @@ out:
 }
 int w5_sign_inside(const char *path, const char *key, const char *password, const char *file, const char *when, int64_t version, char fp[65], char *err, size_t errlen) {
     VlogHook c_ = vlog_in(-1, VCOL_SUB_SIGN, err, errlen);
-    int rc_ = w5_sign_inside_go(path, key, password, file, when, version, fp, err, errlen);
+    int rc_ = cln_before(path, err, errlen) ? -1 : w5_sign_inside_go(path, key, password, file, when, version, fp, err, errlen);
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }
@@ -996,7 +1009,7 @@ out:
 }
 int w5_seal(const char *path, const char *out, const uint8_t secret[32], char *err, size_t errlen) {
     VlogHook c_ = vlog_in(-1, VCOL_SUB_SEAL, err, errlen);
-    int rc_ = w5_seal_go(path, out, secret, err, errlen);
+    int rc_ = cln_before(path, err, errlen) ? -1 : w5_seal_go(path, out, secret, err, errlen);
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }

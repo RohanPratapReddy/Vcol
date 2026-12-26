@@ -9,11 +9,11 @@
 /* ---------------------------------------------------------------- memory of one call: goes all at once */
 
 typedef struct JsBlock { struct JsBlock *next; } JsBlock;
-typedef struct { JsBlock *b; } JsMem;
+typedef struct { JsBlock *b; uint64_t n; } JsMem;
 static void *js_get(JsMem *m, uint64_t n, uint64_t each) {           /* zeroed, never NULL, with 8 bytes to spare */
     JsBlock *b = each && n > (SIZE_MAX - 64) / each ? NULL : (JsBlock *)calloc(1, (size_t)(n * each) + 24);
     if (!b) napi_fatal_error("vcol", NAPI_AUTO_LENGTH, "out of memory", NAPI_AUTO_LENGTH);      /* as the library does itself */
-    b->next = m->b; m->b = b;
+    b->next = m->b; m->b = b; m->n += n * each + 24;
     return (uint8_t *)b + 16;
 }
 static void js_mem_free(JsMem *m) { for (JsBlock *b = m->b, *n; b; b = n) { n = b->next; free(b); } m->b = NULL; }
@@ -100,6 +100,7 @@ struct JsJob {
     W5Write *w; uint64_t *made;
     W5SafeOpt *safe;
     const char **names; uint32_t nnames;
+    void *works; int ran;                        /* a task of the workers: its JsWork; run was called */
     /* out */
     int64_t rc; char err[512];                   /* rc < 0: a VU_E_ code */
     int reopen;                                  /* closing failed and h is still open */
@@ -417,6 +418,7 @@ static void js_options(napi_env env, JsJob *j, napi_value o) {
     w->safe = js_flag(env, js_prop(env, o, "safe")); w->hashes = js_flag(env, js_prop(env, o, "hashes"));
     w->forget_order = js_flag(env, js_prop(env, o, "forgetOrder")); w->qat = js_flag(env, js_prop(env, o, "qat"));
     w->versioned = js_flag(env, js_prop(env, o, "versioned"));
+    w->keep_days = js_u32(env, j, js_prop(env, o, "keepDays"), 0);
     if ((v = js_prop(env, o, "purgeLater"))) w->purge = js_flag(env, v) ? W5_PURGE_LATER : W5_PURGE_NOW;
     w->scope_name = js_text(env, j, js_prop(env, o, "scope"), NULL); w->version_label = js_text(env, j, js_prop(env, o, "label"), NULL);
 }
@@ -585,6 +587,57 @@ static JsHandle *js_take(napi_env env, JsJob *j, napi_value v, int kind) {
     h->refs++; l->busy++;
     return h;
 }
+/* Every nameAsync() is a task of the workers. When it is done its thread puts the job into a queue of Node, whose thread gives the answer. One of these for each thread of JavaScript.
+ * Commands of Redis may wait for hours (BLPOP): they stay in the pool of Node, and so do "work" and "log", which wait for tasks. */
+typedef struct { pthread_mutex_t lock; pthread_cond_t none; napi_threadsafe_function f; uint64_t runs; uint32_t open; } JsWork;      /* runs: not done by the workers; open: without an answer */
+static V9_THREAD_LOCAL JsWork *js_works;
+static int64_t js_task_run(uintptr_t ctx) { JsJob *j = (JsJob *)ctx; j->ran = 1; j->call->run(j); return 0; }
+static void js_task_over(uintptr_t ctx, int64_t rc) {
+    JsJob *j = (JsJob *)ctx; JsWork *w = j->works; (void)rc;
+    pthread_mutex_lock(&w->lock);
+    if (w->f) (void)napi_call_threadsafe_function(w->f, j, napi_tsfn_nonblocking);      /* it fails when Node ends: then nobody wants the answer */
+    if (!--w->runs) pthread_cond_broadcast(&w->none);
+    pthread_mutex_unlock(&w->lock);
+}
+static void js_task_end(napi_env env, napi_value fn, void *ctx, void *data) {
+    JsJob *j = (JsJob *)data; JsWork *w = (JsWork *)ctx; napi_value e = NULL; (void)fn;
+    if (!env) return;
+    napi_deferred d = j->deferred;
+    if (!j->ran) js_fail(j, VU_E_OTHER, "the call was given up");
+    if (!--w->open) napi_unref_threadsafe_function(env, w->f);         /* nothing keeps the program alive any more */
+    napi_value v = js_end(env, j, &e);
+    if (v) napi_resolve_deferred(env, d, v); else napi_reject_deferred(env, d, e);
+}
+static void js_works_over(void *data) {                                /* this thread of JavaScript ends: what was started uses memory that goes with it */
+    JsWork *w = (JsWork *)data;
+    pthread_mutex_lock(&w->lock);
+    while (w->runs) pthread_cond_wait(&w->none, &w->lock);
+    napi_release_threadsafe_function(w->f, napi_tsfn_abort);
+    w->f = NULL;
+    pthread_mutex_unlock(&w->lock);
+    js_works = NULL;                                                   /* w stays: 100 bytes, once in the life of a thread */
+}
+static int js_is_task(const JsCall *c) { return c->kind != JS_CONN && strcmp(c->name, "work") && strcmp(c->name, "log"); }
+static int js_task(napi_env env, JsJob *j) {
+    JsWork *w = js_works; napi_value name;
+    if (!w) {
+        if (!(w = (JsWork *)calloc(1, sizeof *w))) return -1;
+        pthread_mutex_init(&w->lock, NULL); pthread_cond_init(&w->none, NULL);
+        if (napi_create_string_utf8(env, "vcol work", NAPI_AUTO_LENGTH, &name) != napi_ok
+            || napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, NULL, w, js_task_end, &w->f) != napi_ok) { free(w); return -1; }
+        napi_unref_threadsafe_function(env, w->f);
+        if (napi_add_env_cleanup_hook(env, js_works_over, w) != napi_ok) { napi_release_threadsafe_function(w->f, napi_tsfn_abort); return -1; }
+        js_works = w;
+    }
+    j->works = w;
+    pthread_mutex_lock(&w->lock); w->runs++; pthread_mutex_unlock(&w->lock);
+    if (!w->open++) napi_ref_threadsafe_function(env, w->f);
+    const int rc = vcol_port_call(NULL, 0, j->mem.n + sizeof *j, js_task_run, js_task_over, (uintptr_t)j, NULL, E);
+    if (!rc) return 0;
+    pthread_mutex_lock(&w->lock); w->runs--; pthread_mutex_unlock(&w->lock);
+    if (!--w->open) napi_unref_threadsafe_function(env, w->f);
+    return rc;
+}
 static void js_work_run(napi_env env, void *data) { (void)env; JsJob *j = (JsJob *)data; j->call->run(j); }
 static void js_work_end(napi_env env, napi_status status, void *data) {
     JsJob *j = (JsJob *)data; napi_value e = NULL; napi_deferred d = j->deferred;
@@ -603,7 +656,12 @@ static napi_value js_enter(napi_env env, napi_callback_info info, int async) {
     if (j->rc >= 0 && j->call->read) j->call->read(env, j, a);
     if (napi_is_exception_pending(env, &is) == napi_ok && is) { napi_get_and_clear_last_exception(env, &e); js_fail(j, VU_E_ARG, "an argument could not be read"); }
     if (async && napi_create_promise(env, &j->deferred, &promise) != napi_ok) { js_fail(j, VU_E_OTHER, "no promise could be made"); async = 0; }
-    if (async && j->rc >= 0) {
+    if (async && j->rc >= 0 && js_is_task(j->call)) {
+        const int rc = js_task(env, j);
+        if (!rc) return promise;
+        if (!j->err[0]) snprintf(E, "no task could be started");
+        j->rc = rc < -1 ? rc : VU_E_OTHER;                              /* the library wrote its message into the job */
+    } else if (async && j->rc >= 0) {
         if (napi_create_string_utf8(env, j->call->name, NAPI_AUTO_LENGTH, &name) == napi_ok && napi_create_async_work(env, NULL, name, js_work_run, js_work_end, j, &j->work) == napi_ok) {
             if (napi_queue_async_work(env, j->work) == napi_ok) return promise;
             napi_delete_async_work(env, j->work);
@@ -902,7 +960,7 @@ static napi_value give_versions(napi_env env, JsJob *j) {
         const W5VersionInfo *v = &j->ver[k]; napi_value o = js_object(env);
         js_set(env, o, "version", js_num(env, (double)v->version)); js_set(env, o, "rows", js_num(env, (double)v->rows)); js_set(env, o, "bytes", js_num(env, (double)v->bytes));
         js_set(env, o, "time", js_num(env, (double)v->time)); js_set(env, o, "pending", js_bool(env, v->pending));
-        js_set(env, o, "what", js_cstr(env, v->what)); js_set(env, o, "label", js_cstr(env, v->label)); js_set(env, o, "scope", js_cstr(env, v->scope));
+        js_set(env, o, "what", js_cstr(env, v->what)); js_set(env, o, "label", js_cstr(env, v->label)); js_set(env, o, "scope", js_cstr(env, v->scope)); js_set(env, o, "until", js_num(env, (double)v->until));
         napi_set_element(env, l, k, o);
     }
     return l;
@@ -1029,6 +1087,10 @@ static void run_conn_mail(JsJob *j) { vgo_redis_mail((VdbRedisConn *)j->p, &j->v
 /* ---------------------------------------------------------------- log and audit trail (../logport.h). No crash reports: V8 uses the signals itself, see vgo_start */
 
 static void read_log(napi_env env, JsJob *j, napi_value *a) { j->i[0] = js_int(env, j, a[0], 0); js_s(env, j, 0, a[1]); }
+static void run_work(JsJob *j) { j->rc = vgo_work(j->i[0], j->s[0], j->s[0] ? j->sn[0] : 0, &j->vout, E); }      /* ../../workers/workport.h; read as the log is */
+/* ../archiveport.h: options as JSON, and the bytes for "put" */
+static void read_archive(napi_env env, JsJob *j, napi_value *a) { js_s(env, j, 0, a[0]); j->s[1] = (const char *)js_bytes(env, j, a[1], &j->sn[1]); }
+static void run_archive(JsJob *j) { j->rc = vgo_archive(j->s[0], j->s[0] ? j->sn[0] : 0, (const uint8_t *)j->s[1], j->s[1] ? j->sn[1] : 0, &j->vout, E); }
 static void run_log(JsJob *j) { j->rc = vgo_log(j->i[0], j->s[0], j->s[0] ? j->sn[0] : 0, &j->vout, E); }
 
 /* The thread of the log hands a batch over and goes on; JavaScript gets it when its thread has time. The function may be gone before the log is: js_log_over, which Node calls
@@ -1131,6 +1193,8 @@ static const JsCall js_calls[] = {
     {"connRun", JS_CONN, read_conn_run, run_conn_run, give_vbytes}, {"connMail", JS_CONN, NULL, run_conn_mail, give_vbytes},
     /* the log */
     {"log", 0, read_log, run_log, give_vtext},
+    {"work", 0, read_log, run_work, give_vtext},
+    {"archive", 0, read_archive, run_archive, give_vbytes},
 };
 
 static napi_value js_set_error(napi_env env, napi_callback_info info) {         /* setError(class): new class(message, code, kind, reply) is what a call throws */

@@ -226,9 +226,8 @@ static inline int64_t col_of(JCol **cs, uint32_t *n, uint32_t *cap, W5Map *names
     for (uint64_t r = 0; r < rows_before; r++) cell(&c->c, NULL, 0, 1);         /* rows before it had no such key */
     return (*n)++;
 }
-static int w5_read_jsonl_go(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
-    conv_Map m = {0};
-    if (map(path, &m, err, errlen)) return -1;
+/* path: how errors call it */
+static int jsonl_rows(const char *path, const uint8_t *src, uint64_t size, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
     WJDoc d;
     wj_init(&d);
     JCol *cs = NULL;
@@ -237,11 +236,11 @@ static int w5_read_jsonl_go(const char *path, W5In **cols, uint32_t *ncols, W5Ke
     uint64_t rows = 0, line = 0;
     WJBuf t = {0};
     int rc = -1;
-    for (uint64_t at = 0; at < m.n;) {
-        const uint8_t *e = memchr(m.p + at, '\n', m.n - at);
-        uint64_t len = e ? (uint64_t)(e - (m.p + at)) : m.n - at;
+    for (uint64_t at = 0; at < size;) {
+        const uint8_t *e = memchr(src + at, '\n', size - at);
+        uint64_t len = e ? (uint64_t)(e - (src + at)) : size - at;
         line++;
-        const uint8_t *s = m.p + at;
+        const uint8_t *s = src + at;
         at += len + 1;
         uint64_t z = 0;
         while (z < len && (s[z] == ' ' || s[z] == '\t' || s[z] == '\r')) z++;
@@ -316,6 +315,12 @@ out:
     free(cs); free(t.p);
     w5map_free(&names);
     wj_free(&d);
+    return rc;
+}
+static int w5_read_jsonl_go(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
+    conv_Map m = {0};
+    if (map(path, &m, err, errlen)) return -1;
+    const int rc = jsonl_rows(path, m.p, m.n, cols, ncols, keep, err, errlen);
     conv_unmap(&m);
     return rc;
 }

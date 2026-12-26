@@ -9,6 +9,7 @@
 #define VCOL_GOPORT_H
 #include "../../vcol.h"
 #include "../logport.h"
+#include "../../workers/workport.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -18,7 +19,7 @@ typedef struct VgoRows VgoRows;                                       /* rows of
 typedef struct { uint8_t *p; uint64_t n; } VgoOut;
 void vgo_free(void *p);
 
-enum { VGO_CREATE = 1, VGO_READ_ONLY = 2, VGO_NO_COMPANION = 4, VGO_NORMAL = 8 /* VDB_NORMAL */, VGO_PURGE_NOW = 16 };
+enum { VGO_CREATE = 1, VGO_READ_ONLY = 2, VGO_NO_COMPANION = 4, VGO_NORMAL = 8 /* VDB_NORMAL */, VGO_PURGE_NOW = 16, VGO_KEEP_DAYS = 8 /* VdbOpt.keep_days stands in the bits from this one on */ };
 int vgo_open(const char *path, uint64_t pathlen, uint32_t wait_ms, int flags, VgoDb **out, char *err, size_t errlen);
 int vgo_close(VgoDb *d, char *err, size_t errlen);                    /* d is gone also after an error */
 void vgo_stop(VgoDb *d, int on);                                      /* on: the command that runs ends with an error; 0 before the next one */
@@ -45,6 +46,11 @@ void vgo_redis_mail(VdbRedisConn *c, VgoOut *out);                    /* message
  * vgo_start: once, before anything else (init of the package): from then on neither a call nor VCOL_CRASH installs signal handlers in this process */
 void vgo_start(void);
 int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);
+int vgo_work(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);      /* vcol_port_work */
+/* vcol_port_archive (../archiveport.h). data: NULL, or bytes for "put" */
+int vgo_archive(const char *options, uint64_t n, const uint8_t *data, uint64_t ndata, VgoOut *out, char *err, size_t errlen);
+/* vcol_port_call with the two functions of the package, which it gives here once */
+int vgo_submit(const char *options, uint64_t n, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, VgoOut *out, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

@@ -19,7 +19,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", src_c.display());
     // vcol.c includes all the others; of a folder cargo looks at everything inside
-    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "safe", "utils", "logging", "db", "porting"] {
+    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "safe", "utils", "workers", "logging", "db", "porting"] {
         println!("cargo:rerun-if-changed={}", inc_dir.join(f).display());
     }
     for var in [

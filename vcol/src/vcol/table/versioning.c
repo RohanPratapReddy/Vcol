@@ -411,7 +411,7 @@ static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entr
             int64_t r = pack ? (int64_t)c : m, kd = ov_get(&d, r, "kind");
             e = &o->log[o->nlog];
             for (uint32_t q = 1; q < sizeof ov_names / sizeof *ov_names; q++) if (ov_is(&d, kd, ov_names[q])) e->kind = (uint8_t)q;
-            e->xr = xi; e->hist = g->flags == 2; e->ver = ov_int(&d, r, "version"); e->time = (int64_t)ov_int(&d, r, "time"); e->n = ov_int(&d, r, "rows");
+            e->xr = xi; e->hist = g->flags == 2; e->ver = ov_int(&d, r, "version"); e->time = (int64_t)ov_int(&d, r, "time"); e->until = (int64_t)ov_int(&d, r, "until"); e->n = ov_int(&d, r, "rows");
             e->at = at; e->rows = pack ? ov_int(&d, r, "n") : w5r_rows(x);
             e->bytes = pack ? (uint64_t)((double)g->len * (double)(e->rows + 1) / (double)(w5r_rows(x) + np)) : g->len;
             if (e->rows > w5r_rows(x) - at) { bad = 1; break; }
@@ -1133,8 +1133,8 @@ static int scope_of(W5Many *s, const W5Scope *given, const char *name, W5Scope *
 static void meta_copy(WJBuf *b, const char *kind, const WJDoc *d, int64_t m, uint64_t ver) {
     js(b, "{\"kind\":\""); js(b, kind); js(b, "\"");
     if (ver) js_num(b, "version", ver);
-    static const char *const keys[] = {"what", "time", "label", "scope"};
-    for (int k = 0; k < 4; k++) { int64_t x = ov_get(d, m, keys[k]); if (x < 0 || (!ver && k > 1)) continue; js(b, ",\""); js(b, keys[k]); js(b, "\":"); wj_dump(d, (uint64_t)x, 0, b); }
+    static const char *const keys[] = {"what", "time", "label", "scope", "until"};
+    for (int k = 0; k < 5; k++) { int64_t x = ov_get(d, m, keys[k]); if (x < 0 || (!ver && k > 1)) continue; js(b, ",\""); js(b, keys[k]); js(b, "\":"); wj_dump(d, (uint64_t)x, 0, b); }
 }
 /* old values of column k in these rows, as an input column */
 static int old_values(W5Many *s, uint32_t k, const uint64_t *pos, uint64_t n, InList *l, char *err, size_t errlen) {
@@ -1682,7 +1682,10 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     uint8_t *idrec = NULL;
     WJBuf sc = {0};
     int rc = -1, scopes = 0, tail;
-    uint8_t pct = given->fec_pct ? given->fec_pct : w5_fec_pct(path);
+    uint8_t pct = given->fec_pct ? given->fec_pct : w5_fec_pct(path), stamp[VCOL_STAMP_LEN];
+    const int stamped = vt_is(path) ? 0 : stamp_of(path, stamp);     /* a partition file: it keeps its salt and its id, and its rows keep their ids, by which its set finds them */
+    if (stamped < 0) return edit_fail(err, errlen, "%s: %s", path, strerror(errno));
+    forget = ov_over(s, forget);                  /* versions that were kept for some days go with every rewrite */
     for (uint32_t i = 0; o && i < o->nlog; i++) if (o->log[i].ver && o->log[i].ver >= forget) { first = i; break; }
     if (o) scopes = scopes_text(s, &sc);
     tail = scopes || (o && first < o->nlog);
@@ -1703,8 +1706,8 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     W5Write w;
     with_kept(&w, given, &k, n, NULL);
     w.fec_pct = tail ? 0 : pct;
-    if (tail && !given->cluster_by && !k.order) w.cluster_by = NULL;
-    if (tail || (vt_is(path) && (!w.cluster_by || (k.order && !given->cluster_by)))) {      /* in a database file always: other writers find their rows by these ids */
+    if ((tail || stamped) && !given->cluster_by && !k.order) w.cluster_by = NULL;
+    if (tail || stamped || (vt_is(path) && (!w.cluster_by || (k.order && !given->cluster_by)))) {      /* in a database file always: other writers find their rows by these ids */
         /* history counts rows as they stand: the table is not sorted again */
         uint64_t next, runs = 0;
         if (!(ids = ids_all(s, &next, err, errlen))) goto out;
@@ -1724,8 +1727,15 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
         w.ext = x; w.next++;
     }
     if (given->cluster_by && tail) { edit_fail(err, errlen, "a file with versions or scopes cannot be sorted again: drop them first"); goto out; }
+    if (given->cluster_by && stamped) { edit_fail(err, errlen, "a file of a set cannot be sorted again"); goto out; }
     if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
-    if (write_in(tmp, cols, n, &w, err, errlen)) goto out;
+    {
+        const uint8_t *was = w5_stamp;
+        w5_stamp = stamped ? stamp : NULL;
+        const int bad = write_in(tmp, cols, n, &w, err, errlen);
+        w5_stamp = was;
+        if (bad) goto out;
+    }
     if (tail) {
         if (keep_history(&f, tmp, path, o, first, deep, given, err, errlen)) goto out;
         if (scopes) {
@@ -1784,6 +1794,7 @@ W5Write *w5_change_options(int versioned, const char *scope, const char *label, 
     w->versioned = versioned; w->scope_name = scope; w->version_label = label; w->purge = purge; w->version_made = version_made;
     return w;
 }
+void w5_change_days(W5Write *w, uint32_t days) { if (w) w->keep_days = days; }
 int w5set_fields(W5Many *s, uint32_t col, WJBuf *out, char *err, size_t errlen) {
     if (col >= s->ncols) return edit_fail(err, errlen, "no such column");
     uint32_t lc; W5R *r = w5set_home(s, col, &lc);
@@ -1803,9 +1814,10 @@ int w5_versions(const char *path, W5VersionInfo **out, uint32_t *n, char *err, s
     W5Many *s = w5set_open(path, 2, err, errlen);
     if (!s) return -1;
     const W5Over *o = s->ov;
+    const uint64_t ended = ov_ended(s);
     for (uint32_t i = 0; o && i < o->nlog; i++) {
         const OvLog *e = &o->log[i];
-        if (!e->ver) continue;
+        if (!e->ver || e->ver < ended) continue;
         if (!*n || (*out)[*n - 1].version != e->ver) {
             *out = (W5VersionInfo *)realloc(*out, (*n + 1) * sizeof **out);
             if (!*out) abort();
@@ -1821,7 +1833,8 @@ int w5_versions(const char *path, W5VersionInfo **out, uint32_t *n, char *err, s
         if (!v->what && (t = sc_str(&k, &d, ov_get(&d, m, "what"), NULL))) v->what = v9_strdup(t);
         if (!v->label && (t = sc_str(&k, &d, ov_get(&d, m, "label"), NULL))) v->label = v9_strdup(t);
         if (!v->scope && (t = sc_str(&k, &d, ov_get(&d, m, "scope"), NULL))) v->scope = v9_strdup(t);
-        v->time = e->time; v->bytes += e->bytes; v->pending |= !e->hist;
+        v->time = e->time; if (e->until > v->until) v->until = e->until;
+        v->bytes += e->bytes; v->pending |= !e->hist;
         v->rows += e->kind == OV_APPEND ? e->n : ov_get(&d, m, "dummy") >= 0 ? 0 : e->rows;
         w5b_keep_free(&k); wj_free(&d);
     }
@@ -2043,6 +2056,7 @@ static int w5_restore_go(const char *path, uint64_t version, const char *scope_n
     char **drop = NULL; uint32_t nd = 0, np = 0;
     SetPart *parts = (SetPart *)edit_xcalloc((s->ncols + 1) * sizeof *parts);
     W5In *sets = (W5In *)edit_xcalloc((s->ncols + 1) * sizeof *sets);
+    if (version < ov_ended(s)) { edit_fail(err, errlen, "version %llu was kept for some days, and they are over", (unsigned long long)version); goto out; }
     if (!(old = w5set_open_when(path, 2, 0, version, -1, err, errlen)) || match_rows(s, old, &m, err, errlen) || scope_of(s, NULL, scope_name, &hold, &sc, &keep, err, errlen)) goto out;
     drop = (char **)edit_xcalloc((s->ncols + 1) * sizeof *drop);
     for (uint32_t c = 0; c < s->ncols; c++) {

@@ -166,6 +166,7 @@ int vos_mark_get(const char *file, uint64_t *size, uint64_t *gen) {
 typedef struct { uint64_t end, seq; int live; } PlainEnd;            /* live: a writer is at work, the state ends before the file does */
 static __thread char *mark_own;                                      /* the plain file this thread is changing: it sees all of it */
 static __thread uint64_t mark_seq, mark_size;                        /* mark_size: where its state before the change ends */
+static __thread int mark_noted;                                      /* the file has repair bytes: <file>.ckpt keeps them while the change runs */
 static uint32_t mark_boot(void) {
     static uint32_t known; static int asked;
     if (!__atomic_load_n(&asked, __ATOMIC_ACQUIRE)) {
@@ -239,44 +240,68 @@ static void plain_end(int fd, const char *path, PlainEnd *e) {
         if (mark_no(path) == e->seq) return;
     }
 }
-/* before the first byte of a plain file is changed; the caller has the writers' lock. -> 1: mark_end has to follow, 0: nothing to do, -1: errno */
-static int mark_begin(const char *path) {
+/* before the first byte of a plain file is changed; the caller has the writers' lock. -> 1: mark_end has to follow, 0: nothing to do, -1: errno. op: VCK_*, for the checkpoint.
+ * The mark tells readers and the next writer where the state ends, which is all that a file without repair bytes needs. Those of a file that has some are cut off or written over by
+ * every change: they go into a checkpoint first, on the disk, and stand there until there are new ones */
+static int mark_begin_as(const char *path, int op) {
     if (mark_own || vt_is(path) || vos_is_temp(path)) return 0;
     int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
     if (fd < 0) return -1;
-    V9Stat st; uint64_t end = 0; uint32_t c = 0;
+    V9Stat st; uint64_t end = 0, raw = 0; uint32_t c = 0;
     int rc = v9_fstat(fd, &st);
-    if (!rc) { end = w5_fec_logical_end_fd(fd, (uint64_t)st.st_size); rc = mark_tail(fd, end, &c); }
-    const int e = errno;
+    if (!rc) { raw = (uint64_t)st.st_size; end = w5_fec_logical_end_fd(fd, raw); rc = mark_tail(fd, end, &c); }
+    int e = errno;
     v9_close_fd(fd);
     errno = e;
     if (rc) return -1;
+    char no[300];
+    const int noted = raw != end && w5_fec_pct(path);
+    if (noted) { errno = 0; if (vck_begin(path, op, NULL, NULL, 0, no, sizeof no)) { if (!errno) errno = EIO; return -1; } }
     const uint64_t was = mark_no(path);
     mark_seq = was + (was & 1 ? 2 : 1);
     mark_size = end;
-    if (mark_put(path, mark_seq, end, c)) return -1;
-    mark_own = v9_strdup(path);
+    if (mark_put(path, mark_seq, end, c)) { e = errno; if (noted) vck_done(path, no, sizeof no); errno = e; return -1; }
+    mark_own = v9_strdup(path); mark_noted = noted;
     return 1;
 }
+static int mark_begin(const char *path) { return mark_begin_as(path, VCK_APPEND); }
 /* the change is made, or taken back: what the file says now counts */
 static void mark_end(void) {
     if (!mark_own) return;
     if (mark_put(mark_own, mark_seq + 1, 0, 0)) { int fd = vos_mark_open(mark_own, O_WRONLY); if (fd >= 0) { if (v9_ftruncate(fd, 0)) {} v9_close_fd(fd); } }
+    if (mark_noted && (w5_fec_pct(mark_own) || vr_is(mark_own))) { char no[300]; vck_done(mark_own, no, sizeof no); }      /* after the mark. Without new repair bytes it stays: the next writer makes them */
+    mark_noted = 0;
     free(mark_own); mark_own = NULL;
 }
-/* a writer that was killed left the file in the middle of a change: back to the state before it. The caller has the writers' lock */
-static void mark_mend(const char *path) {
+static int mark_fec(int fd, uint64_t end, uint64_t raw) {            /* 1: what stands at end are repair bytes, whole or not: nothing of anybody is in them */
+    uint8_t t[5]; const uint64_t at = (end + 7) / 8 * 8;
+    return at + sizeof t <= raw && !fec_read_all(fd, t, sizeof t, at) && !memcmp(t, "FEC5", 4) && t[4] == 1;
+}
+/* a writer that was killed left the file in the middle of a change: back to the state before it. What it wrote is saved in a rescue file first (utils/recovery). The caller has the
+ * writers' lock. -> 0, or -1 and err: it could not be saved, and nothing was cut off */
+static int mark_mend(const char *path, char *err, size_t errlen) {
     uint8_t b[VOS_MARK]; uint64_t size, seq; V9Stat st;
-    free(mark_own); mark_own = NULL;
-    if (mark_get(path, b) <= 0) return;
+    free(mark_own); mark_own = NULL; mark_noted = 0;
+    if (mark_get(path, b) <= 0) return 0;
     memcpy(&seq, b + 16, 8);
-    if (!(seq & 1)) return;
+    if (!(seq & 1)) return 0;
     int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
-    if (fd < 0) return;
+    if (fd < 0) return 0;                                            /* whoever wants to write says so */
     int bad = 0;
-    if (!v9_fstat(fd, &st) && mark_counts(fd, b, (uint64_t)st.st_size, &size) && size < (uint64_t)st.st_size) bad = v9_ftruncate(fd, size) || v9_fsync(fd);
+    char *part = NULL;
+    const uint64_t raw = v9_fstat(fd, &st) ? 0 : (uint64_t)st.st_size;
+    if (raw && mark_counts(fd, b, raw, &size) && size < raw && w5_fec_logical_end_fd(fd, raw) != size) {      /* else only its own repair bytes stand there, whole */
+        if (!mark_fec(fd, size, raw)) bad = vrc_save(path, fd, size, raw, 0, VRC_FROM_FILE, &part, err, errlen) != VU_OK;
+        if (!bad && (v9_ftruncate(fd, size) || v9_fsync(fd))) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); bad = 1; }
+        if (!bad && VCOL_LOG_ON(VCOL_SUB_WRITER, VCOL_LVL_WARN)) {
+            const vcol_kv kv[3] = {{"path", VCOL_KV_NAME, {.s = path}}, {"bytes", VCOL_KV_U64, {.u = raw - size}}, {"rescue", VCOL_KV_NAME, {.s = part}}};
+            vcol_log_fields_at(VCOL_LVL_WARN, VCOL_SUB_WRITER, __FILE__, __LINE__, __func__, "a writer did not finish; what it left was cut off", kv, part ? 3 : 2);
+        }
+    }
+    free(part);
     v9_close_fd(fd);
     if (!bad) mark_put(path, seq + 1, 0, 0);
+    return bad ? -1 : 0;
 }
 
 /* ================================================================ temporary names */
@@ -284,7 +309,7 @@ static void mark_mend(const char *path) {
 /* <name>.(vcol|json).<kind>-<12 or 16 hex digits>, perhaps several times, perhaps with what lies beside a file */
 int vos_is_temp(const char *path) {
     static const char *const kinds[] = {"stage", "stream", "new", "history", "segment", "colgrp", "tmp", "pass0", "pass1", "pass2", "whole", "first", "read", "change"};
-    static const char *const ends[] = {".lock", ".readers", ".readers.next", ".wal", ".wal.new", ".commit"};
+    static const char *const ends[] = {".lock", ".readers", ".readers.next", ".wal", ".wal.new", ".commit", ".ckpt", ".ckpt.new"};
     const char *b = path;
     for (const char *p = path; *p; p++) {
 #ifdef _WIN32
@@ -474,14 +499,40 @@ static int lock_said(int rc, const char *path, char *err, size_t errlen) {      
     if (rc == LK_STOP) return box_fail(err, errlen, "%s: waiting for a lock was cancelled", path);
     return box_fail(err, errlen, "another writer is changing this file");
 }
-static int lock_both(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {      /* of a plain file */
+/* of a plain file, back in its last finished state, as far as the mark of a dead writer says it. For the clean-up and for repairs; writers take lock_both */
+static int lock_mended(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {
     l->fd = -1;
     const int rc = lock_writers(path, most, &l->mutex);
     if (rc) { l->mutex = -1; return lock_said(rc, path, err, errlen); }
     V9Stat st;
     if (v9_stat(path, &st)) { const int e = errno; w5box_unlock(l); errno = e; return lock_said(LK_SYS, path, err, errlen); }
-    mark_mend(path);
+    if (mark_mend(path, err, errlen)) { w5box_unlock(l); return -1; }
     return 0;
+}
+/* under the lock: what else a crash can leave: a checkpoint, or an end that is none. Mostly two looks at the file. A file that stays damaged is no error here: who opens it says so */
+static int lock_whole(const char *path, char *err, size_t errlen) {
+    char *k = lock_path(path, ".ckpt");
+    V9Stat st;
+    int off = !v9_stat(k, &st);
+    free(k);
+    if (!off) {
+        int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+        if (fd < 0) return 0;
+        if (!v9_fstat(fd, &st)) off = !mark_ends(fd, w5_fec_logical_end_fd(fd, (uint64_t)st.st_size));
+        v9_close_fd(fd);
+    }
+    if (!off) return 0;
+    VrcReport r;
+    const int rc = vrc_held(path, 1, 0, &r, err, errlen);
+    vrc_free(&r);
+    return rc ? -1 : 0;
+}
+static int lock_both(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {      /* of a plain file, for a writer */
+    void *want = cln_want(path);                                     /* the clean-up of this program is no other writer that a caller has to be told of */
+    int rc = lock_mended(path, l, most, err, errlen);
+    cln_want_end(want);
+    if (!rc && (rc = lock_whole(path, err, errlen))) w5box_unlock(l);
+    return rc;
 }
 static int box_lock_ms(const char *path, W5Lock *l, uint32_t most, char *err, size_t errlen) {
     l->fd = l->mutex = -1;
@@ -514,6 +565,15 @@ static inline char *tmp_name(const char *path, const char *kind) {
 
 /* the writers' lock, waiting up to ten seconds for writers that only have their last step to do */
 static int lock_wait(const char *path, W5Lock *l, char *err, size_t errlen) { return box_lock_ms(path, l, LOCK_MS, err, errlen); }
+/* the same for a repair: what is damaged is still as it was found */
+static int lock_as_is(const char *path, W5Lock *l, char *err, size_t errlen) {
+    l->fd = l->mutex = -1;
+    if (vt_is(path) || vr_is(path)) return lock_wait(path, l, err, errlen);
+    void *want = cln_want(path);
+    const int rc = lock_mended(path, l, LOCK_MS, err, errlen);
+    cln_want_end(want);
+    return rc;
+}
 /* only the writers' lock: the table may not exist yet */
 static int lock_name(const char *path, W5Lock *l, char *err, size_t errlen) {
     l->fd = -1;
@@ -541,4 +601,39 @@ static inline int map(const char *path, conv_Map *m, char *err, size_t errlen) {
     return 0;
 }
 static inline void conv_unmap(conv_Map *m) { if (m->n) v9_munmap((void *)m->p, m->n); v9_close_fd(m->fd); }
+#endif
+
+/* ================================================================ the end of the program */
+
+#ifdef _WIN32
+/* atexit of a DLL runs when the DLL is taken down: then all other threads are gone, and a task that is not done never will be. So the runtime of the program itself is asked, which is
+ * one of two DLLs. A program that has its runtime inside (built with /MT, as node.exe is) runs nothing of this when Vcol is a DLL beside it: there the packages call VCOL_WORK_END */
+static void (*volatile vos_ends[16])(void);
+static volatile LONG vos_nends;
+static void __cdecl vos_run_ends(void) {
+    FARPROC f = GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlDllShutdownInProgress");
+    unsigned char (NTAPI *late)(void);
+    memcpy(&late, &f, sizeof f);
+    if (f && late()) return;                                         /* too late: nobody is left to wait for */
+    for (LONG k = InterlockedExchange(&vos_nends, 0); k-- > 0;) if (k < 16 && vos_ends[k]) vos_ends[k]();
+}
+static int __cdecl vos_run_ends_too(void) { vos_run_ends(); return 0; }
+static void vos_register(void) {
+    HMODULE me = NULL, h;
+    FARPROC f;
+    int (__cdecl *put)(void (__cdecl *)(void));
+    int (__cdecl *(__cdecl *old)(int (__cdecl *)(void)))(void);
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCSTR)(void *)vos_register, &me)) return;      /* it stays until the end */
+    if (me == GetModuleHandleA(NULL)) { atexit(vos_run_ends); return; }
+    if ((h = GetModuleHandleA("ucrtbase.dll")) && (f = GetProcAddress(h, "_crt_atexit"))) { memcpy(&put, &f, sizeof f); (void)put(vos_run_ends); }
+    if ((h = GetModuleHandleA("msvcrt.dll")) && (f = GetProcAddress(h, "_onexit"))) { memcpy(&old, &f, sizeof f); (void)old(vos_run_ends_too); }      /* whichever of the two it is: the second finds nothing */
+}
+void vos_at_end(void (*f)(void)) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, vos_register);
+    const LONG k = InterlockedIncrement(&vos_nends) - 1;
+    if (k < 16) vos_ends[k] = f;
+}
+#else
+void vos_at_end(void (*f)(void)) { atexit(f); }
 #endif

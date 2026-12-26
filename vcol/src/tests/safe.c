@@ -102,8 +102,10 @@ static void rehash(uint8_t *b, uint64_t n) {                            /* the r
     uint64_t md = g64(b + 184) + 72, m = g64(b + n - 32), x = 0;
     if (!INSIDE(md, 16) || !INSIDE(m, 32)) return;
     for (uint32_t i = 0, k = b[md + 6]; i < k && INSIDE(md + 16 + 32ull * i, 32); i++) if (g32(b + md + 16 + 32 * i) == 6) x = md + g64(b + md + 16 + 32 * i + 8);
-    if (!x || !INSIDE(x, 51 + 48) || memcmp(b + x + 51, "HSH5", 4)) return;
-    uint64_t r = x + 51, np = g32(b + m + 4), pa = g64(b + m + 16), pl = g64(b + m + 24), list = r + 48 + 16 * np;
+    if (!x || !INSIDE(x, 16)) return;
+    const uint64_t r = x + 16 + 24ull * g32(b + x + 4) + 11;               /* the first record; those of a partition file may follow it */
+    if (!INSIDE(r, 48) || memcmp(b + r, "HSH5", 4)) return;
+    uint64_t np = g32(b + m + 4), pa = g64(b + m + 16), pl = g64(b + m + 24), list = r + 48 + 16 * np;
     if (INSIDE(pa, pl)) tagged(is6(b, n) ? 0 : -1, b + pa, pl, b + r + 16);
     for (uint64_t i = 0; i < np; i++) {
         uint64_t e = m + 32 + 80 * i, d = r + 48 + 16 * i;
@@ -185,7 +187,7 @@ static void as5(uint8_t *b, uint64_t n) {
     uint64_t m = g64(b + n - 32), md = g64(b + 184) + 72;
     b[n - 68] = 5;
     for (uint32_t i = 0; i < g32(b + m + 4); i++) b[m + 32 + 80ull * i + 21] &= 7;
-    for (uint32_t i = 0; i < b[md + 6]; i++) { uint8_t *d = b + md + 16 + 32 * i, *x = b + md + g64(d + 8); if (g32(d) == 6 && !memcmp(x + 51, "HSH5", 4)) x[55] = 1; }
+    for (uint32_t i = 0; i < b[md + 6]; i++) { uint8_t *d = b + md + 16 + 32 * i, *x = b + md + g64(d + 8); if (g32(d) == 6 && !memcmp(x + 27 + 24 * g32(x + 4), "HSH5", 4)) x[31 + 24 * g32(x + 4)] = 1; }
     rehash(b, n); reseal(b, n);
 }
 /* the bytes of column c in chunk q of partition i */
@@ -376,6 +378,87 @@ static void value(const char *name, const W5In *in, uint32_t cols, uint32_t col,
     snprintf(nm, sizeof nm, "bad-3-%s", name);
     both(nm, b, n, 0, says); free(b);
 }
+/* S8 and 4.2: what a partition file says about itself, alone, together and behind vcol.hashes */
+static const uint8_t *part_rec(uint32_t nc, uint32_t nt, int group, uint64_t *len) {
+    static uint8_t r[400];
+    memset(r, 0, sizeof r);
+    p32(r, 1); p32(r + 4, 7); p32(r + 8, nc); p32(r + 12, nt);
+    for (uint32_t k = 0; k < nc; k++) p32(r + 16 + 4 * k, 3 + k);
+    const uint64_t head = 16 + (4ull * nc + 7) / 8 * 8;
+    *len = head + (uint64_t)nt * (group ? 136 : 72);
+    memset(r + head, 0xAB, *len - head);
+    return r;
+}
+static W5Ext ext_(const char *name, const uint8_t *d, uint64_t n) { return (W5Ext){(const uint8_t *)name, (uint32_t)strlen(name), -1, 0, 0, d, n}; }
+static void with_ext(const char *name, const Tab *t, const W5Ext *x, uint32_t nx, int want) {
+    uint64_t n; char nm[80];
+    uint8_t *b = built(t, NULL, NULL, x, nx, 0, &n);
+    snprintf(nm, sizeof nm, "%s-S8-%s", want ? "good" : "bad", name); both(nm, b, n, want, "S8"); free(b);
+}
+static void partition_records(const Tab *t) {
+    static const uint8_t table[19] = {1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 't', 'a', 'b'};      /* cut 2, name "t", rule "ab" */
+    uint8_t bad[400], bt[20]; char e[300] = ""; uint64_t l, n;
+    const uint8_t *r = part_rec(1, 1, 0, &l);
+    W5Ext p = ext_("vcol.part", r, l), q = ext_("vcol.part.table", table, sizeof table), x[4];
+    with_ext("part", t, &p, 1, 1); with_ext("table", t, &q, 1, 1);
+    x[0] = p; x[1] = q; with_ext("both", t, x, 2, 1);
+    x[0] = q; x[1] = p; with_ext("both-turned", t, x, 2, 1);
+#define OTHER(name, rec, ...) do { x[0] = rec; __VA_ARGS__; with_ext(name, t, x, 1, 0); } while (0)
+    OTHER("part-column", p, x[0].column = 0); OTHER("part-critical", p, x[0].critical = 1); OTHER("part-flag", p, x[0].follows = 1); OTHER("table-flag", q, x[0].follows = 1);
+    OTHER("part-short", p, x[0].len--); OTHER("part-head", p, x[0].len = 15); OTHER("part-empty", p, x[0].len = 0); OTHER("table-short", q, x[0].len--); OTHER("table-head", q, x[0].len = 12);
+    OTHER("part-name", p, x[0].name = (const uint8_t *)"vcol.parx");
+    memset(bad, 0, sizeof bad); memcpy(bad, r, l); memset(bt, 0, sizeof bt); memcpy(bt, table, sizeof table);
+#define PART(name, k, v) do { const uint8_t was = bad[k]; bad[k] = (v); OTHER(name, p, x[0].data = bad); bad[k] = was; } while (0)
+    PART("part-version", 0, 2); PART("part-columns", 8, 3); PART("part-tiles", 12, 2); PART("part-huge", 15, 0xFF); PART("part-huge-columns", 11, 0xFF); PART("part-zeros", 20, 1);
+    OTHER("part-long", p, x[0].data = bad; x[0].len++);
+#undef PART
+    bt[0] = 2; OTHER("table-version", q, x[0].data = bt); bt[0] = 1;
+    bt[15] = 0xFF; OTHER("table-huge", q, x[0].data = bt); bt[15] = 0;
+    OTHER("table-long", q, x[0].data = bt; x[0].len++);
+#undef OTHER
+    x[0] = p; x[1] = q; x[2] = ext_("my.thing", table, 4); with_ext("third", t, x, 3, 0);
+    x[3] = ext_("my.other", table, 4); with_ext("four", t, x, 4, 0);
+    x[0] = p; x[1] = ext_("vcol.hashes", table, sizeof table); x[1].follows = 1; with_ext("hashes-second", t, x, 2, 0);
+    x[0] = p; x[1] = ext_("vcol.parx", r, l);                              /* the writer does not write one twice: the second gets its name afterwards */
+    uint8_t *b = built(t, NULL, NULL, x, 2, 0, &n), *at = b ? (uint8_t *)v9_memmem(b, n, "vcol.parx", 9) : NULL;
+    CHECK(at != NULL, "no second record");
+    if (at) { at[8] = 't'; reseal(b, n); both("bad-S8-part-twice", b, n, 0, "S8"); }
+    free(b);
+    r = part_rec(2, 2, 1, &l); p = ext_("vcol.part", r, l); with_ext("part-group", t, &p, 1, 1);
+    r = part_rec(0, 0, 0, &l); p = ext_("vcol.part", r, l); with_ext("part-none", t, &p, 1, 1);      /* the file of a map */
+    /* the writer: with and without vcol.hashes; and what it refuses */
+    r = part_rec(3, 1, 0, &l); x[0] = ext_("vcol.part", r, l); x[1] = q;
+    for (int h = 0; h < 2; h++) {
+        W5Write w; w5_write_defaults(&w); w.safe = 1; w.hashes = h; w.partition_rows = 100; w.chunk_bytes = 64; w.ext = x; w.next = 2;
+        if (w5_write(tmp, t->in, t->n, &w, e, sizeof e)) { CHECK(0, "write: %s", e); continue; }
+        W5Many *s = w5set_open(tmp, 2, e, sizeof e);
+        W5R *f = s ? w5set_file(s, 0, NULL) : NULL;
+        CHECK(f && w5r_next(f) == 2u + (uint32_t)h, "%u records: %s", f ? w5r_next(f) : 0, e);
+        for (uint32_t k = 0; f && k < w5r_next(f); k++) {
+            const uint8_t *nm, *d; uint32_t nl; int64_t col; int crit, foll; uint64_t dl;
+            w5r_ext(f, k, &nm, &nl, &col, &crit, &foll, &d, &dl);
+            if (h && !k) { CHECK(nl == 11 && !memcmp(nm, "vcol.hashes", 11) && foll, "vcol.hashes is not the first"); continue; }
+            const W5Ext *y = &x[k - (uint32_t)h];
+            CHECK(nl == y->name_len && !memcmp(nm, y->name, nl) && dl == y->len && !memcmp(d, y->data, dl) && col < 0 && !crit && !foll, "record %u is not what was given", k);
+        }
+        w5set_close(s);
+        b = slurp(tmp, &n);
+        if (old_) as5(b, n);
+        both(h ? "good-partition-hashes" : "good-partition", b, n, 1, NULL);
+        if (h) {                                                        /* the hashes count behind other records too */
+            uint8_t *md = b + g64(b + 184) + 72, *z = md + g64(md + 16 + 96 + 8), *g = z + 16 + 24 * g32(z + 4) + 11;
+            CHECK(!memcmp(g, "HSH5", 4), "no vcol.hashes");
+            g[g32(z + 36) - 1] ^= 1; reseal(b, n); both("bad-4.1-partition", b, n, 0, "vcol.hashes");
+        }
+        free(b);
+    }
+    for (int k = 0; k < 4; k++) {
+        W5Write w; w5_write_defaults(&w); w.safe = 1; w.next = 1;
+        W5Ext y = x[0]; w.ext = &y;
+        if (k == 0) y = ext_("my.thing", table, 4); else if (k == 1) y.column = 0; else if (k == 2) y.len--; else y.critical = 1;
+        e[0] = 0; CHECK(w5_write(tmp, t->in, t->n, &w, e, sizeof e) && strstr(e, "extension records"), "record %d: %s", k, e);
+    }
+}
 static void bad(void) {
     char e[300] = ""; uint64_t n, l;
     static int32_t x[900]; static uint8_t v[900], bo[900]; static uint32_t cp[900]; static float fl[900]; static double dd[900];
@@ -435,6 +518,7 @@ static void bad(void) {
         W5Ext q = {(const uint8_t *)xs[k].name, (uint32_t)strlen(xs[k].name), xs[k].col, xs[k].crit, xs[k].foll, (const uint8_t *)"abcd", 4}; char nm[80];
         b = built(&one, NULL, NULL, &q, 1, 0, &n); snprintf(nm, sizeof nm, "bad-S8-%s", xs[k].what); both(nm, b, n, 0, "S8"); free(b);
     }
+    partition_records(&one);
     /* 4.1: vcol.hashes, everything else right */
     hashes_ = 1;
     b = image(one.in, 1, 100, 64, &n); hashes_ = 0; both("good-hashes", b, n, 1, NULL); c = malloc(n);

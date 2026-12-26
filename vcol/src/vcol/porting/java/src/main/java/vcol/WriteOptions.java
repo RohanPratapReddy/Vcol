@@ -5,7 +5,7 @@ import java.util.Arrays;
 /** How a table is written or changed. What is not set is as the library has it. Every method gives this object back. */
 public final class WriteOptions {
     /* the places of JP_W_ in javaport.h */
-    private final long[] n = new long[17];
+    private final long[] n = new long[18];
     private String clusterBy, scope, label;
     private String[] hashDirectory;
 
@@ -37,12 +37,14 @@ public final class WriteOptions {
     public WriteOptions hashes(boolean x) { return set(12, x); }
     /** Keeps a version of the table as it was before. */
     public WriteOptions versioned(boolean x) { return set(13, x); }
-    /** Old values that no version keeps: true: they may stay in the bytes until the next fold; false: gone when the call returns; not given: gone at once from files below 64 MiB. */
+    /** Old values that no version keeps: they can never be read. Their bytes: false: gone when the call returns; true or not given: gone when the file was left alone for a while or the program ends. */
     public WriteOptions purgeLater(boolean x) { return set(14, x); }
     /** With clusterBy: the order in which the rows were given is not stored, so the file is smaller and that order is gone. */
     public WriteOptions forgetOrder(boolean x) { return set(15, x); }
     /** Intel QAT finds the repetitions for zstd (levels 1 to 12); the write fails where there is no such device. */
     public WriteOptions qat(boolean x) { return set(16, x); }
+    /** For so many days what a change deletes or replaces can be got back: a version that ends by itself. */
+    public WriteOptions keepDays(int x) { return set(17, Math.max(x, 0)); }
     /** Sorts the rows by this column. */
     public WriteOptions clusterBy(String column) { clusterBy = column; return this; }
     /** Columns that get a directory for fast finding of equal values. */

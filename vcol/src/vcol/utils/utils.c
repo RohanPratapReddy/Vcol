@@ -621,13 +621,15 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
     VU_ERR;
     l->mutex = l->fd = -1;
     if (vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed, not a table inside one");
+    void *want = cln_want(path);
     int rc = lock_writers(path, wait_ms, &l->mutex);
+    cln_want_end(want);
     if (rc) {
         l->mutex = -1;
         if (rc == LK_SYS) return VU_SYS(path);
         return rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s: another writer is changing this file", path) : vu_fail(err, errlen, VU_E_OTHER, "%s: waiting for a lock was cancelled", path);
     }
-    if (!vr_is(path)) mark_mend(path);                               /* readers are not kept out: a file of this name is replaced, not written over */
+    if (!vr_is(path) && mark_mend(path, err, errlen)) { vu_unlock(l); return vu_classify(0, err); }      /* readers are not kept out: a file of this name is replaced, not written over */
     return VU_OK;
 }
 void vu_unlock(W5Lock *l) {                                          /* unlocked by name: a child that was forked meanwhile has the descriptor too */
@@ -691,6 +693,7 @@ static int vu_commit(VuStage *s, int mode, const char *if_match, int held, char 
             if (rc == VU_E_NOTFOUND || (!rc && strcmp(now, if_match))) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s: somebody else changed it", s->path);
         }
         if (!rc && v9_rename_replace(s->tmp, s->path)) rc = VU_SYS(s->path);
+        if (!rc) { char no[300]; vck_done(s->path, no, sizeof no); }      /* it spoke of the file before */
         if (locked) vu_unlock(&l);
     }
     if (!rc) { char *d = vu_dir_of(s->path); v9_fsync_dir(d); free(d); }
@@ -768,6 +771,7 @@ static int vu_copy_as(const char *src, const char *dst, int mode, int held, char
     VuStage s;
     int rc = vu_stage_open(dst, &s, err, errlen);
     if (!rc) rc = !held && vr_is(src) ? vr_copy(src, s.tmp, err, errlen) : vu_copy_bytes(src, s.tmp, !held, err, errlen);      /* a database file: with what is in its WAL */
+    if (!rc && !held) rc = cln_stage(s.tmp, err, errlen);             /* deleted and replaced values do not leave with a copy */
     if (rc) { vu_stage_abort(&s); return rc; }
     return vu_commit(&s, mode, NULL, held, err, errlen);
 }
@@ -781,6 +785,7 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
     int there = !v9_stat(dst, &b);
     if (!strcmp(src, dst) || (there && a.st_ino && a.st_ino == b.st_ino && a.st_dev == b.st_dev)) return vu_fail(err, errlen, VU_E_ARG, "%s and %s are one file", src, dst);
     if (there && mode == VU_CREATE) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", dst);
+    { char no[300]; cln_before(src, no, sizeof no); }                 /* old values go now when they can. It stays in the same hands: no reason to refuse */
     int swap = strcmp(src, dst) > 0;                                 /* always the same order: two moves in opposite directions do not wait for each other */
     W5Lock one, two;
     int rc = vu_lock(swap ? dst : src, 10000, &one, err, errlen);
@@ -832,6 +837,7 @@ int vu_remove(const char *path, int missing_ok, char *err, size_t errlen) {
     int rc = vu_lock(path, 10000, &l, err, errlen);
     if (rc) return rc;
     if (v9_unlink(path) && !(missing_ok && errno == ENOENT)) rc = VU_SYS(path);
+    else { char no[300]; vck_done(path, no, sizeof no); }
     vu_unlock(&l);
     if (!rc) { char *d = vu_dir_of(path); v9_fsync_dir(d); free(d); }
     return rc;

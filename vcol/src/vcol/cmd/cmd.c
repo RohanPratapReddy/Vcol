@@ -5,6 +5,7 @@
 #include "print.c"
 #include "open.c"
 #include "look.c"
+#include "archive.c"
 #include "change.c"
 #include "convert.c"
 #include "doc.c"
@@ -15,6 +16,7 @@
 #include "history.c"
 #include "live.c"
 #include "safety.c"
+#include "work.c"
 
 #define C_VERSION "0.0.0"
 #define O_END {0, NULL, 0, NULL, NULL}
@@ -22,12 +24,21 @@
 #define O_FORCE {0, "force", CO_FLAG, NULL, "replace the file when it exists"}
 #define O_PICK O_WHERE, {0, "row", CO_TEXT, "0,5,10-19", "these rows; the first one is 0"}, {0, "all", CO_FLAG, NULL, "all rows"}, {0, "dry-run", CO_FLAG, NULL, "only say how many rows it would be"}
 #define O_SCOPE {0, "scope", CO_TEXT, "NAME", "only the versions of this scope"}
+#define O_DAYS {0, "keep-days", CO_NUM, "N", "what the commands delete or replace can be got back for N days (vcol log, vcol restore)"}
 #define O_LANGUAGE {0, "db", CO_TEXT, "NAME", "the database to begin with"}, {0, "keep-going", CO_FLAG, NULL, "go on with the next command behind an error"}, {0, "time", CO_FLAG, NULL, "how long each command took"}, \
     {0, "read-only", CO_FLAG, NULL, "nothing can be changed"}, {0, "memory", CO_NUM, "SIZE", "what a command may take, like 1G (256M)"}
 #define O_FROM_FILE {'f', "file", CO_TEXT, "FILE", "the commands are in FILE, - is standard input"}, {0, "tx", CO_FLAG, NULL, "all of the commands, or none of them"}
 #define O_STYLE {'s', "style", CO_TEXT, "STYLE", "how the SQL is written: postgres, mysql or sqlite"}, {'p', "param", CO_TEXT, "VALUE", "a value for $1 or ?; again for the next one. text:42 is a text, null: is null"}
 #define O_DOCS {0, "types", CO_FLAG, NULL, "documents with the types of their numbers"}, {0, "pretty", CO_FLAG, NULL, "documents over several lines"}
 
+static const COpt co_archive[] = {{0, "depth", CO_NUM, "N", "list: only N folders deep"}, O_LIMIT('m'), {'i', "ignore-case", CO_FLAG, NULL, "grep: a is A (letters of ASCII)"}, {0, "binary", CO_FLAG, NULL, "grep: also in files that are no text"},
+        {0, "force", CO_FLAG, NULL, "unpack: replace what is there already"}, {0, "flat", CO_FLAG, NULL, "unpack: without the folders above each PATH"}, {0, "restore", CO_FLAG, NULL, "unpack: owners and attributes too, when they were kept"},
+        {0, "links-out", CO_FLAG, NULL, "unpack: links may lead out of the folder"}, {0, "setuid", CO_FLAG, NULL, "unpack: keep the bits setuid, setgid and sticky"},
+        {0, "owners", CO_FLAG, NULL, "pack, put, repack: keep owner and group"}, {0, "xattr", CO_FLAG, NULL, "the same: keep extended attributes"}, {0, "sha256", CO_FLAG, NULL, "the same: a SHA-256 for every file"},
+        {0, "keep-packed", CO_FLAG, NULL, "the same: do not open zip, docx, pdf, png, jpeg to pack them better"}, {0, "cores", CO_NUM, "N", "the same: unpacking has to be fast with N cores (8)"},
+        {0, "group", CO_NUM, "SIZE", "the same: at most so much together. Smaller: single files are read faster, the file is larger (16M)"},
+        {'j', "threads", CO_NUM, "N", "at most N threads (all)"}, {0, "memory", CO_NUM, "SIZE", "at most so much memory, like 2G (a quarter of the RAM)"}, O_END};
+static const COpt co_work[] = {{'j', "jobs", CO_NUM, "N", "at most N at once; else as many as this computer has room for now"}, {0, "state", CO_FLAG, NULL, "only how many that is, as JSON"}, O_END};
 static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG, NULL, "with the number of every row"}, O_LIMIT('m'), {0, "skip", CO_NUM, "N", "not the first N rows"}, O_READ, O_END},
     co_head[] = {O_TABLE, O_COLS, O_WHERE, O_LIMIT('n'), {0, "number", CO_FLAG, NULL, "with the number of every row"}, {0, "skip", CO_NUM, "N", "not the first N rows"}, {0, "sample", CO_FLAG, NULL, "rows from all over the table"},
         {0, "seed", CO_NUM, "N", "another choice of --sample"}, O_READ, O_END},
@@ -55,19 +66,20 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
         {0, "escape", CO_FLAG, NULL, "texts that a spreadsheet would run get a ' in front"}, O_READ, O_FORCE, O_END},
     co_init[] = {{0, "db", CO_TEXT, "NAME", "the name of its first database (main)"}, O_END},
     co_db[] = {{0, "db", CO_TEXT, "NAME", "attach: the database of the other file; to-plain: that of the table"}, {0, "as", CO_TEXT, "NAME", "attach: under this name"}, {0, "copy", CO_FLAG, NULL, "detach: it stays here as well"}, O_END},
-    co_log[] = {O_TABLE, O_LIMIT('n'), O_END}, co_restore[] = {O_TABLE, O_SCOPE, O_CHANGE, O_END},
+    co_log[] = {O_TABLE, O_LIMIT('n'), O_END}, co_restore[] = {O_TABLE, O_SCOPE, O_CHANGE, {0, "undo", CO_FLAG, NULL, "take back the last change of a plain file, also one that kept no version, while its old values are still there"}, O_END},
     co_fold[] = {O_TABLE, {0, "if-changes", CO_NUM, "N", "only when it has N changes or more"}, {0, "storage", CO_TEXT, "JSON", "how a table of a database file is stored from now on: {\"layout\":\"chunked\",\"level\":9}"}, O_END},
     co_versions[] = {O_TABLE, O_LIMIT('n'), {0, "drop-before", CO_NUM, "VERSION", "delete the versions below it"}, {0, "pack", CO_FLAG, NULL, "store them smaller"}, {0, "scopes", CO_FLAG, NULL, "their scopes"}, O_END},
 #define O_KEY(help) {'k', "key", CO_TEXT, "FILE", help}
 #define O_SECRET {0, "secret-file", CO_TEXT, "FILE", "the secret: 32 bytes, or 64 hex digits"}
     co_verify[] = {O_TABLE, {0, "untrusted", CO_FLAG, NULL, "as a file from somebody else"}, {0, "key", CO_TEXT, "FILE", "it must be signed with this public key"}, O_SECRET, O_END},
-    co_repair[] = {{0, "fix", CO_FLAG, NULL, "change the file; without it only what is wrong is said"}, {0, "backup", CO_TEXT, "FILE", "a copy before the change"}, {0, "protect", CO_NUM, "PERCENT", "add correction data, 1 to 50 percent"}, O_END},
+    co_repair[] = {{0, "fix", CO_FLAG, NULL, "change the file; without it only what is wrong is said"}, {0, "backup", CO_TEXT, "FILE", "a copy before the change"}, {0, "protect", CO_NUM, "PERCENT", "add correction data, 1 to 50 percent"},
+        {0, "rescue", CO_FLAG, NULL, "list what unfinished writes left, saved in FILE.rescue-N.vcol.part"}, {0, "add", CO_NUM, "N", "with --rescue: append the rows of number N of that list to FILE"}, O_END},
     co_keygen[] = {{0, "secret", CO_FLAG, NULL, "a secret for seal, not a pair of keys"}, O_PASSWORD, O_END},
 #define O_SIGNED {0, "sig", CO_TEXT, "FILE", "the file of the signature (FILE.sig)"}, {0, "inside", CO_FLAG, NULL, "the signature is in the file itself (safe files)"}, {0, "name", CO_TEXT, "NAME", "--inside: the name it is signed for"}, \
     {0, "version", CO_NUM, "N", "--inside: its version, or the lowest one that is good"}
     co_sign[] = {O_KEY("the private key"), O_SIGNED, {0, "time", CO_TEXT, "TIME", "--inside: when"}, {0, "remove", CO_FLAG, NULL, "take the signature inside away"}, O_PASSWORD, O_END}, co_check[] = {O_KEY("the public key"), O_SIGNED, O_END},
     co_seal[] = {O_SECRET, O_FORCE, O_END}, co_audit[] = {O_KEY("a public key; again for more"), O_END},
-    co_query[] = {O_FROM_FILE, O_STYLE, O_DOCS, O_LANGUAGE, O_END}, co_sql[] = {O_FROM_FILE, O_STYLE, O_LANGUAGE, O_END}, co_doc[] = {O_FROM_FILE, O_DOCS, O_LANGUAGE, O_END},
+    co_query[] = {O_FROM_FILE, O_STYLE, O_DOCS, O_DAYS, O_LANGUAGE, O_END}, co_sql[] = {O_FROM_FILE, O_STYLE, O_DAYS, O_LANGUAGE, O_END}, co_doc[] = {O_FROM_FILE, O_DOCS, O_DAYS, O_LANGUAGE, O_END},
     co_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_CHANGE, O_LANGUAGE, O_END},
     co_shell[] = {{0, "doc", CO_FLAG, NULL, "begin with documents"}, {0, "key", CO_FLAG, NULL, "begin with keys"}, O_STYLE, O_DOCS, O_LANGUAGE, {0, "history", CO_TEXT, "FILE", "keep what is typed in FILE"}, O_END};
 static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or jsonl, when the name does not say it"}, O_CHANGE, O_END}, co_get[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "its column"}, {0, "row", CO_TEXT, "N", "its row; the first one is 0"}, O_READ, O_END},
@@ -121,12 +133,13 @@ static const CCmd c_cmds[] = {
     {"db", "Databases", "FILE [WHAT ...]", "the databases of a file", "list, create NAME, drop NAME, rename NAME NEW, attach OTHER.vcol, detach NAME NEW.vcol, wal on|off, to-plain TABLE NEW.vcol", co_db, 1, 4, 0, c_db_cmd},
     {"backup", "Databases", "FILE NEW", "a copy while others work with it", NULL, co_none, 2, 2, 0, c_backup},
     {"vacuum", "Databases", "FILE [NEW]", "give free space back", NULL, co_none, 1, 2, 0, c_vacuum},
+    {"work", "Databases", "[FILE]", "many tasks at once, each line one as JSON", "A line: {\"op\":\"append\",\"path\":\"sales.vcol\",\"rows\":[{\"id\":7}]}. Without FILE they come from standard input. Every result is a line as soon as it is there.\nChanges of one file are done in the order of the lines. The tasks and their options stand in workers/workport.h.", co_work, 0, 1, 0, c_work},
     {"checkpoint", "Databases", "FILE", "what is in the WAL goes into the file", NULL, co_none, 1, 1, 0, c_checkpoint},
     {"rules", "Databases", "FILE [JSON]", "show or replace the rules of a table: keys, checks, defaults", NULL, co_rules, 1, 2, 0, c_rules},
     {"note", "Databases", "FILE [JSON]", "what is kept beside the file about a table or the database", NULL, co_note, 1, 2, 0, c_note_cmd},
     {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.", co_dataset, 1, ANY, 0, c_dataset},
     {"log", "Versions", "FILE", "the versions that were kept (--keep)", NULL, co_log, 1, 1, 0, c_log},
-    {"restore", "Versions", "FILE VERSION", "back to what it was before a change", NULL, co_restore, 2, 2, 0, c_restore},
+    {"restore", "Versions", "FILE VERSION | FILE --undo", "back to what it was before a change", NULL, co_restore, 1, 2, 0, c_restore},
     {"fold", "Versions", "FILE", "write changes into the columns, for faster reading", NULL, co_fold, 1, 1, 0, c_fold},
     {"versions", "Versions", "FILE", "list, delete or pack versions", NULL, co_versions, 1, 1, 0, c_versions},
     {"scope", "Versions", "FILE [NAME]", "name some rows and columns, for versions of their own", NULL, co_scope, 1, 2, 0, c_scope},
@@ -139,6 +152,15 @@ static const CCmd c_cmds[] = {
     {"seal", "Safety", "FILE NEW --secret-file FILE", "encrypt", NULL, co_seal, 2, 2, 0, c_seal},
     {"unseal", "Safety", "FILE NEW --secret-file FILE", "decrypt", NULL, co_seal, 2, 2, 0, c_unseal},
     {"audit", "Safety", "verify FILE", "is an audit trail whole and unchanged?", NULL, co_audit, 2, 2, 0, c_audit},
+    {"archive", "Archives", "FILE [WHAT ...]", "a whole folder as one small file, read and changed while it stays packed", "pack FOLDER, unpack FOLDER [PATH...], list [PATH], find PATTERN, grep TEXT [PATH], cat PATH...,\n"
+        "put FROM [PATH], rm PATH..., mv OLD NEW, info, test, clean, repack [NEW]\n\n"
+        "  vcol archive docs.vcol pack docs                    every file comes back byte for byte; that is proved before the file is there\n"
+        "  vcol archive docs.vcol cat notes/plan.md            only what it needs is unpacked\n"
+        "  vcol archive docs.vcol find \"**/*.md\"              * stays in one folder, ** does not\n"
+        "  vcol archive docs.vcol put plan.md notes/plan.md    adds or replaces; put - PATH reads standard input\n"
+        "  vcol archive docs.vcol unpack out notes             the folder out gets notes and all in it\n\n"
+        "PATH is a path inside the archive, with / between its parts. What rm and put take away has left the file when the command ends;\n"
+        "copies and backups still have it. repack: no other program may have the file open.", co_archive, 1, ANY, 0, c_archive},
     {"replica", "Databases", "FILE [WHAT ...]", "exact copies of a database file that follow it", "status, init NODE, serve SOCKET, follow NODE SOCKET, promote, leave, wait TERM.GENERATION.TRANSACTION\n\n"
         "  vcol replica shop.vcol init one                     once: this file is the one that is written to\n"
         "  vcol replica shop.vcol serve /run/me/shop.sock      sends it to every replica that comes, until Ctrl+C\n"
@@ -318,6 +340,8 @@ int main(int argc, char **argv) {
         }
     }
     free(a.v); free((void *)a.pos);
+    wk_end();                                                        /* tasks that go on */
+    cln_end();                                                       /* old values leave the files this command changed */
     if (fflush(stdout) || ferror(stdout)) { if (errno != EPIPE) fprintf(stderr, "vcol: the output cannot be written: %s\n", strerror(errno)); if (rc <= CX_NONE) rc = CX_FAIL; }
     char err[256] = "";
     if (vcol_audit_stop(err, sizeof err)) { fprintf(stderr, "vcol: the audit trail: %s\n", err); if (rc <= CX_NONE) rc = CX_FAIL; }

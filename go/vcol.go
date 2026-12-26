@@ -375,8 +375,9 @@ type Change struct {
 	Versioned  bool   // keep a version of the table as it was before this change
 	Scope      string // a scope saved in the file: which of the touched cells the version keeps
 	Label      string // a text stored with the version
-	PurgeLater bool   // old values that no version keeps may stay in the bytes until the next fold
-	PurgeNow   bool   // they are gone from the file when the call returns. With neither: at once from files below 64 MiB, later from larger ones
+	KeepDays   uint32 // for so many days what the change deletes or replaces can be got back: a version that ends by itself
+	PurgeLater bool   // old values that no version keeps can never be read, but their bytes may stay until the file is left alone, the program ends or the next fold
+	PurgeNow   bool   // they are gone from the file when the call returns. With neither: when the file was left alone for a while. os.Exit does not wait for that: the next change does it
 }
 
 func (c Change) purge() C.int {
@@ -412,6 +413,7 @@ func withOptions(path string, c Change, f func(cp *C.char, w *C.W5Write, err *C.
 		versioned = 1
 	}
 	w := C.w5_change_options(versioned, scope, label, purge, made)
+	C.w5_change_days(w, C.uint32_t(c.KeepDays))
 	defer C.free(unsafe.Pointer(w))
 	var errBuf [256]C.char
 	if f(cp, w, &errBuf[0], C.size_t(len(errBuf))) != 0 {
@@ -481,6 +483,7 @@ type VersionInfo struct {
 	Time                 int64  // milliseconds since 1970
 	Pending              bool   // not folded yet
 	What, Label, Scope   string
+	Until                int64 // when it ends (Change.KeepDays), in milliseconds since 1970; 0: never
 }
 
 // Versions lists the versions of a file.
@@ -496,7 +499,7 @@ func Versions(path string) ([]VersionInfo, error) {
 	defer C.w5_versions_free(p, n)
 	out := make([]VersionInfo, 0, int(n))
 	for _, v := range unsafe.Slice(p, int(n)) {
-		out = append(out, VersionInfo{uint64(v.version), uint64(v.rows), uint64(v.bytes), int64(v.time), v.pending != 0, C.GoString(v.what), C.GoString(v.label), C.GoString(v.scope)})
+		out = append(out, VersionInfo{uint64(v.version), uint64(v.rows), uint64(v.bytes), int64(v.time), v.pending != 0, C.GoString(v.what), C.GoString(v.label), C.GoString(v.scope), int64(v.until)})
 	}
 	return out, nil
 }
@@ -1055,6 +1058,7 @@ func NewWriter(path string, o WriterOptions) (*Writer, error) {
 		versioned = 1
 	}
 	opts := C.w5_change_options(versioned, text(o.Change.Scope), text(o.Change.Label), purge, w.made)
+	C.w5_change_days(opts, C.uint32_t(o.Change.KeepDays))
 	defer C.free(unsafe.Pointer(opts))
 	so := (*C.W5StreamOpt)(w.keep.alloc(int(unsafe.Sizeof(C.W5StreamOpt{}))))
 	so.mode, so.key, so.batch_rows, so.batch_bytes = C.int(o.Mode), text(o.Key), C.uint64_t(o.BatchRows), C.uint64_t(o.BatchBytes)
@@ -1395,6 +1399,7 @@ func Apply(path string, ops []Op, ch Change) (uint64, error) {
 	}
 	made := (*C.uint64_t)(a.alloc(8))
 	opts := C.w5_change_options(versioned, text(ch.Scope), text(ch.Label), purge, made)
+	C.w5_change_days(opts, C.uint32_t(ch.KeepDays))
 	defer C.free(unsafe.Pointer(opts))
 	var e [512]C.char
 	if C.w5_apply(text(path), (*C.W5Op)(p), C.uint32_t(len(ops)), opts, &e[0], C.size_t(len(e))) != 0 {

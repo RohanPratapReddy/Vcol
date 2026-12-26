@@ -5,7 +5,7 @@
     {0, "key", CO_TEXT, "FILE", "a public key: the file must be signed with it (with --untrusted)"}, {0, "secret-file", CO_TEXT, "FILE", "the file is encrypted with the secret in FILE"}
 #define O_WHERE {'w', "where", CO_TEXT, "CONDITION", "only these rows: \"price >= 10 and state = 'new'\""}
 #define O_COLS {'c', "columns", CO_TEXT, "A,B", "only these columns"}
-#define O_CHANGE {0, "keep", CO_FLAG, NULL, "keep the old values as a version (vcol log, vcol restore)"}, {0, "label", CO_TEXT, "TEXT", "a text for the version"}
+#define O_CHANGE {0, "keep", CO_FLAG, NULL, "keep the old values as a version (vcol log, vcol restore)"}, {0, "keep-days", CO_NUM, "N", "the same, but only for N days"}, {0, "label", CO_TEXT, "TEXT", "a text for the version"}
 #define O_PASSWORD {0, "password", CO_FLAG, NULL, "ask for the password of the key"}, {0, "password-file", CO_TEXT, "FILE", "read the password from FILE, - is standard input"}
 
 /* ---- JSON that the library gives */
@@ -56,12 +56,13 @@ static void c_json_line(const WJBuf *b) {                              /* one JS
 }
 
 /* ---- database files */
+static uint32_t c_days;                                               /* --keep-days of a command with SQL or documents: for the handle */
 static Vdb *c_db(const char *file, int read_only, int *rc) {
     char err[512] = "";
     Vdb *d = NULL;
     VdbOpt o;
     memset(&o, 0, sizeof o);
-    o.read_only = read_only;
+    o.read_only = read_only; o.keep_days = c_days;
     const char *p = c_path(file);
     int e = vu_exists(p);
     if (e <= 0) { *rc = c_say(e ? e : VU_E_NOTFOUND, "%s: %s", file, e ? "it cannot be read" : "there is no such file"); return NULL; }
@@ -155,7 +156,7 @@ static int c_tables(const CArgs *a, const char *file, CTabs *t) {
 static const char *c_kind(const char *p) {
     int v;
     uint8_t m[8] = {0};
-    if (vdb_is(p) == 1) return "database";
+    if (vdb_is(p) == 1) return vac_is(p) ? "archive" : "database";
     if (w5box_is(p) == 1) return "table in several segments";
     if ((v = vu_is_vcol(p)) == 1) return "table";
     FILE *f = v9_fopen(p, "rb");
@@ -216,10 +217,11 @@ static W5Many *c_open(const CArgs *a, const char *address, int *rc) {
     }
     return s;
 }
+static int c_keeps(const CArgs *a) { return c_has(a, "keep") | (c_num(a, "keep-days", 0) != 0); }      /* |: both count as asked for */
 static W5Write c_write(const CArgs *a, uint64_t *made) {
     W5Write w;
     w5_write_defaults(&w);
-    w.versioned = c_has(a, "keep"); w.version_label = c_opt(a, "label");
+    w.versioned = c_keeps(a); w.keep_days = (uint32_t)c_num(a, "keep-days", 0); w.version_label = c_opt(a, "label");
     if (made) { *made = 0; w.version_made = made; }
     return w;
 }

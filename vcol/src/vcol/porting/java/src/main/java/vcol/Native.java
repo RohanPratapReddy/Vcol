@@ -131,5 +131,8 @@ final class Native {
     static native byte[] connMail(long conn);
 
     static native byte[] log(int what, byte[] options);
+    static native byte[] work(int what, byte[] options);
+    static native byte[] archive(byte[] options, byte[] data);
+    static native byte[] submit(Workers.Job job, byte[] options);
     static native void logTo(VcolLog.Sink sink, byte[] levels);
 }

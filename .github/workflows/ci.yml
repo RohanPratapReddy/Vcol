@@ -292,6 +292,7 @@ jobs:
           python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
           python vcol/src/tests/smoke.py
           python vcol/src/tests/smoke_db.py
+          python vcol/src/tests/smoke_work.py
       - name: optional numpy / pandas / pyarrow adapters
         shell: bash
         run: |

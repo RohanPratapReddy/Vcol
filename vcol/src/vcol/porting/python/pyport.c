@@ -6,6 +6,8 @@
 #include <limits.h>
 #include <zlib.h>
 #include "../logport.h"
+#include "../archiveport.h"
+#include "../../workers/workport.h"
 #include "../../utils/graphs/graph.h"
 #include "../../logging/checks.h"                /* only in test builds: what the library made is given back through the same names */
 
@@ -195,6 +197,7 @@ static int parse_write_opts(PyObject *opts_dict, PyWriteOpts *wo) {
     wo->w.version_made = &wo->made;
     if ((v = PyDict_GetItemString(opts_dict, "versioned"))) wo->w.versioned = PyObject_IsTrue(v);
     if ((v = PyDict_GetItemString(opts_dict, "max_changes"))) wo->w.max_changes = (uint32_t)PyLong_AsUnsignedLong(v);
+    if ((v = PyDict_GetItemString(opts_dict, "keep_days")) && v != Py_None) { wo->w.keep_days = (uint32_t)PyLong_AsUnsignedLong(v); if (PyErr_Occurred()) { free_write_opts(wo); return -1; } }
     if ((v = PyDict_GetItemString(opts_dict, "label")) && v != Py_None && !(wo->w.version_label = keep_text(&wo->keep, v, NULL))) { free_write_opts(wo); return -1; }
     if ((v = PyDict_GetItemString(opts_dict, "purge")) && v != Py_None) {
         const char *p = PyUnicode_Check(v) ? PyUnicode_AsUTF8(v) : "";
@@ -5227,7 +5230,7 @@ static PyObject *py_versions(PyObject *Py_UNUSED(self), PyObject *args) {
     if (NOGIL(w5_versions(path, &v, &n, err, sizeof err))) { set_vcol_err(err); return NULL; }
     PyObject *l = PyList_New(0);
     for (uint32_t k = 0; l && k < n; k++) {
-        PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:L,s:O,s:z,s:z,s:z}", "version", (unsigned long long)v[k].version, "rows", (unsigned long long)v[k].rows, "bytes", (unsigned long long)v[k].bytes, "time", (long long)v[k].time, "pending", v[k].pending ? Py_True : Py_False, "what", v[k].what, "label", v[k].label, "scope", v[k].scope);
+        PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:L,s:O,s:z,s:z,s:z,s:L}", "version", (unsigned long long)v[k].version, "rows", (unsigned long long)v[k].rows, "bytes", (unsigned long long)v[k].bytes, "time", (long long)v[k].time, "pending", v[k].pending ? Py_True : Py_False, "what", v[k].what, "label", v[k].label, "scope", v[k].scope, "until", (long long)v[k].until);
         if (!d || PyList_Append(l, d)) { Py_XDECREF(d); Py_CLEAR(l); break; }
         Py_DECREF(d);
     }
@@ -5723,11 +5726,11 @@ static PyObject *db_rc(int rc, const char *err) { if (rc) return db_err(rc, err)
 
 static void db_dealloc(PyDb *self) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); Py_TYPE(self)->tp_free((PyObject *)self); }
 static int db_init(PyDb *self, PyObject *args, PyObject *kw) {
-    static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", "purge_now", NULL};
-    const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, purge = 0, rc; unsigned int wait = 0; char err[512] = "";
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zppIppp", words, &path, &use, &create, &ro, &wait, &normal, &nc, &purge)) return -1;
+    static char *words[] = {"path", "database", "create", "read_only", "wait_ms", "normal", "no_companion", "purge_now", "keep_days", NULL};
+    const char *path, *use = NULL; int create = 0, ro = 0, normal = 0, nc = 0, purge = 0, rc; unsigned int wait = 0, days = 0; char err[512] = "";
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|zppIpppI", words, &path, &use, &create, &ro, &wait, &normal, &nc, &purge, &days)) return -1;
     if (self->busy || self->d) { PyErr_SetString(PyExc_RuntimeError, "this handle is in use"); return -1; }
-    VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc, .purge_now = purge};
+    VdbOpt o = {.wait_ms = wait, .durability = normal ? VDB_NORMAL : VDB_FULL, .read_only = ro, .create = create, .no_companion = nc, .purge_now = purge, .keep_days = days};
     RUN(self, rc = vdb_open(path, &o, &self->d, err, sizeof err); if (!rc && use) rc = vdb_use(self->d, use, err, sizeof err));
     if (rc) { char e[200]; if (self->d) NOGIL(vdb_close(self->d, e, sizeof e)); self->d = NULL; db_err(rc, err); return -1; }
     return 0;
@@ -6264,6 +6267,70 @@ static PyObject *py_log_call(PyObject *Py_UNUSED(self), PyObject *args) {
     free(out.p);
     return r;
 }
+/* archives (../archiveport.h): bytes come back, JSON or those of a file */
+static PyObject *py_archive_call(PyObject *Py_UNUSED(self), PyObject *args) {
+    int rc; const char *o = NULL; Py_ssize_t n = 0; Py_buffer d; char err[512] = ""; WJBuf out = {0};
+    if (!PyArg_ParseTuple(args, "s#z*", &o, &n, &d)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_archive(o, (uint64_t)n, d.buf, d.buf ? (uint64_t)d.len : 0, &out, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&d);
+    PyObject *r = rc ? db_err(rc, err) : PyBytes_FromStringAndSize(out.p ? (const char *)out.p : "", (Py_ssize_t)out.n);
+    free(out.p);
+    return r;
+}
+/* the workers (../../workers/workport.h) */
+static PyObject *py_work_call(PyObject *Py_UNUSED(self), PyObject *args) {
+    int what, rc; const char *o = NULL; Py_ssize_t n = 0; char err[512] = ""; WJBuf out = {0};
+    if (!PyArg_ParseTuple(args, "i|z#", &what, &o, &n)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_work(what, o, o ? (uint64_t)n : 0, &out, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    PyObject *r = rc ? db_err(rc, err) : out.p ? PyUnicode_DecodeUTF8((const char *)out.p, (Py_ssize_t)out.n, "replace") : Py_NewRef(Py_None);
+    free(out.p);
+    return r;
+}
+/* a function of Python as a task: ctx is (run, over). work_end comes before the interpreter goes and waits for all of them; from then on no thread asks for its lock */
+static int py_work_gone;
+static int64_t py_work_run(uintptr_t ctx) {
+    if (__atomic_load_n(&py_work_gone, __ATOMIC_ACQUIRE)) return VU_E_OTHER;
+    PyGILState_STATE g = PyGILState_Ensure();
+    PyObject *f = PyTuple_GET_ITEM((PyObject *)ctx, 0), *r = PyObject_CallNoArgs(f);
+    const int bad = !r;
+    if (bad) PyErr_WriteUnraisable(f);                                 /* vcol.py keeps errors by itself */
+    Py_XDECREF(r);
+    PyGILState_Release(g);
+    return bad ? VU_E_OTHER : 0;
+}
+static void py_work_over(uintptr_t ctx, int64_t rc) {
+    if (__atomic_load_n(&py_work_gone, __ATOMIC_ACQUIRE)) return;
+    PyGILState_STATE g = PyGILState_Ensure();
+    PyObject *f = PyTuple_GET_ITEM((PyObject *)ctx, 1), *r = PyObject_CallFunction(f, "L", (long long)rc);
+    if (!r) PyErr_WriteUnraisable(f);
+    Py_XDECREF(r); Py_DECREF((PyObject *)ctx);
+    PyGILState_Release(g);
+}
+static PyObject *py_work_submit(PyObject *Py_UNUSED(self), PyObject *args) {
+    const char *o = NULL; Py_ssize_t n = 0; PyObject *run, *over, *ctx; char err[512] = ""; WJBuf out = {0}; int rc;
+    if (!PyArg_ParseTuple(args, "z#OO", &o, &n, &run, &over)) return NULL;
+    if (__atomic_load_n(&py_work_gone, __ATOMIC_ACQUIRE)) { PyErr_SetString(PyExc_RuntimeError, "the interpreter is ending"); return NULL; }
+    if (!(ctx = PyTuple_Pack(2, run, over))) return NULL;              /* py_work_over gives it back */
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_call(o, o ? (uint64_t)n : 0, 0, py_work_run, py_work_over, (uintptr_t)ctx, &out, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    if (rc) Py_DECREF(ctx);
+    PyObject *r = rc ? db_err(rc, err) : PyUnicode_DecodeUTF8((const char *)out.p, (Py_ssize_t)out.n, "replace");
+    free(out.p);
+    return r;
+}
+static PyObject *py_work_end(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(none)) {
+    char err[512] = ""; int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_work(VCOL_WORK_END, NULL, 0, NULL, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    __atomic_store_n(&py_work_gone, 1, __ATOMIC_RELEASE);
+    return db_rc(rc, err);
+}
 static PyObject *py_log_to(PyObject *self, PyObject *args) {
     PyObject *fn; const char *levels = NULL, *name = "python"; Py_ssize_t n = 0; char err[512] = ""; int rc;
     if (!PyArg_ParseTuple(args, "O|z#s", &fn, &levels, &n, &name)) return NULL;
@@ -6290,6 +6357,10 @@ static PyObject *py_log_end(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(none)
 
 static PyMethodDef module_methods[] = {
     {"log", (PyCFunction)py_log_call, METH_VARARGS, "log(what, options as JSON) -> text or None: the LOG_ calls."},
+    {"archive", (PyCFunction)py_archive_call, METH_VARARGS, "archive(options as JSON, bytes or None) -> bytes: a folder as one file."},
+    {"work", (PyCFunction)py_work_call, METH_VARARGS, "work(what, options as JSON) -> text or None: the WORK_ calls."},
+    {"work_submit", (PyCFunction)py_work_submit, METH_VARARGS, "work_submit(options as JSON, run, over) -> text: run() on a thread of the library, then over(code)."},
+    {"work_end", (PyCFunction)py_work_end, METH_NOARGS, "Until all tasks are done; runs by itself when the interpreter ends."},
     {"log_to", (PyCFunction)py_log_to, METH_VARARGS, "log_to(function, levels=None, name='python'): batches of records as JSON arrays, called by the thread of the log."},
     {"log_end", (PyCFunction)py_log_end, METH_NOARGS, "Ends log and audit trail for good; runs by itself when the interpreter ends."},
     {"db_init", (PyCFunction)py_db_init, METH_VARARGS, "db_init(path, database='main'): a new database file, or a plain .vcol file made into one."},
@@ -6489,6 +6560,9 @@ PyMODINIT_FUNC PyInit__vcol(void) {
     PyModule_AddIntConstant(m, "W5_OP_PREFIX", W5_OP_PREFIX);
 
     /* calls of log() */
+    PyModule_AddIntConstant(m, "WORK_START", VCOL_WORK_START); PyModule_AddIntConstant(m, "WORK_WAIT", VCOL_WORK_WAIT); PyModule_AddIntConstant(m, "WORK_NEXT", VCOL_WORK_NEXT);
+    PyModule_AddIntConstant(m, "WORK_CANCEL", VCOL_WORK_CANCEL); PyModule_AddIntConstant(m, "WORK_FORGET", VCOL_WORK_FORGET); PyModule_AddIntConstant(m, "WORK_STATE", VCOL_WORK_STATE);
+    PyModule_AddIntConstant(m, "WORK_LIMITS", VCOL_WORK_LIMITS); PyModule_AddIntConstant(m, "WORK_DRAIN", VCOL_WORK_DRAIN);
     PyModule_AddIntConstant(m, "LOG_START", VCOL_LOG_START);
     PyModule_AddIntConstant(m, "LOG_STOP", VCOL_LOG_STOP);
     PyModule_AddIntConstant(m, "LOG_FLUSH", VCOL_LOG_FLUSH);

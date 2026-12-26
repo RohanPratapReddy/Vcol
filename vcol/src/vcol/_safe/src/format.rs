@@ -5,6 +5,9 @@ pub const HDR_MAGIC: &[u8; 34] = b"volumetric columnar storage format";
 pub const HDR_VERSION: &[u8; 16] = b"v0000.0000.00000";
 pub const FIXED_HEADER_LEN: u64 = 344;
 pub const MIN_HLEN: u64 = 368;
+/// A partition file (byte 50 is 1) has a salt and a partition id, 32 bytes each, at 56, and everything else of the header stands so much further.
+pub const STAMP_LEN: usize = 64;
+pub const SALT_AT: usize = 56;
 pub const FOOTER_LEN: u64 = 72;
 pub const FOOTER_TAIL: &[u8; 8] = b"FLCVFCLV";
 pub const CONTAINER_TAIL: &[u8; 8] = b"TRLCVCLV";

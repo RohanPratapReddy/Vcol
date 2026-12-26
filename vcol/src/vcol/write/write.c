@@ -26,6 +26,7 @@ static inline void pair_job(uint64_t k, void *p) {
 typedef struct { uint8_t *p; uint64_t n, cap; } W5Sink;
 static __thread W5Sink *w5_sink;
 static __thread int w5_scratch;                                      /* in a change of a database file: images are copied into it and flushed there, their own files need no flush */
+static __thread const uint8_t *w5_stamp;                             /* 64 bytes, salt and partition id: the image that is written next to a file is that of a partition file (vcol.h, VCOL_STAMP_LEN) */
 static __thread const char *w5_name_from, *w5_name_to;               /* fold() gives this column another name */
 static __thread int w5_emptied;                                      /* 1: asks w5_apply to say with 2 that no row is left of a scratch file, instead of refusing */
 static inline int put_all(int fd, uint64_t at, const uint8_t *p, uint64_t n) {
@@ -118,6 +119,26 @@ static int hash_parts(const W5Enc *e, W5Buf *out) {
     return j.bad ? -1 : 0;
 }
 
+/* the record vcol.hashes (hash_parts) and the records of the caller behind it: there is one part 6 */
+static void join_records(W5Buf *h, const uint8_t *more, uint64_t len) {
+    uint32_t n, heap, own;
+    memcpy(&n, more + 4, 4); memcpy(&heap, more + 8, 4); memcpy(&own, h->p + 8, 4);
+    const uint32_t head[3] = {1 + n, own + heap, 0};
+    W5Buf o = {0};
+    w5buf_put(&o, "XTN5", 4); w5buf_put(&o, head, sizeof head);
+    w5buf_put(&o, h->p + 16, 24);
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t v[6];
+        memcpy(v, more + 16 + 24ull * k, 24);
+        v[2] += own; v[4] += own;                                     /* where its name and its data stand */
+        w5buf_put(&o, v, 24);
+    }
+    w5buf_put(&o, h->p + 40, own);
+    w5buf_put(&o, more + 16 + 24ull * n, len - 16 - 24ull * n);
+    w5buf_free(h);
+    *h = o;
+}
+
 int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, const uint32_t *more_kind, const uint8_t *const *more, const uint64_t *more_len, uint32_t nmore,
                 const char *path, char *err, size_t errlen) {
     W5Col *cols = e->cols;
@@ -153,7 +174,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
         else { num(&ptab, p->ncols, IW); for (uint32_t k = 0; k < p->ncols; k++) num(&ptab, p->cols[k], IW); }
     }
     w5buf_put(&ptab, "ptb5", 4);
-    uint64_t hlen = up8(344 + ctab.n + nc + ptab.n);
+    const uint8_t *stamp = w5_sink ? NULL : w5_stamp;                 /* an image in memory is a part of something else */
+    const uint32_t further = stamp ? VCOL_STAMP_LEN : 0;
+    uint64_t hlen = further + up8(344 + ctab.n + nc + ptab.n);
 
     /* ---- metadata */
     W5Buf names = {0}, rowsof = {0}, extra = {0}, sp = {0};
@@ -177,7 +200,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     for (uint32_t i = 0; i < e->nspaces; i++) { num(&sp, i, 4); num(&sp, e->spaces[i].parent, 4); num(&sp, e->spaces[i].rows, 8); num(&sp, e->spaces[i].ends, 4); num(&sp, 0, 4); }
     W5Buf hashes = {0};
     if (hash_parts(e, e->opt.safe && e->opt.hashes ? &hashes : NULL)) { snprintf(err, errlen, "a block whose chunks do not follow each other"); goto none; }
-    uint32_t nmeta = 3 + (cluster ? 1 : 0) + nmore + (hashes.n ? 1 : 0);
+    int joined = 0;
+    for (uint32_t k = 0; k < nmore && hashes.n; k++) if (more_kind[k] == 6) { join_records(&hashes, more[k], more_len[k]); joined = 1; break; }
+    uint32_t nmeta = 3 + (cluster ? 1 : 0) + nmore + (hashes.n && !joined ? 1 : 0);
     const uint8_t **mp = (const uint8_t **)w5_alloc(nmeta * sizeof *mp);
     uint64_t *ml = (uint64_t *)w5_alloc(nmeta * 8);
     uint32_t *mk = (uint32_t *)w5_alloc(nmeta * 4);
@@ -187,7 +212,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     mk[q] = 2; mp[q] = rowsof.p; ml[q++] = rowsof.n;
     mk[q] = 3; mp[q] = sp.p; ml[q++] = sp.n;
     if (cluster) { mk[q] = 4; mp[q] = (const uint8_t *)cl; ml[q++] = 8; }
-    for (uint32_t k = 0; k < nmore; k++) { mk[q] = more_kind[k]; mp[q] = more[k]; ml[q++] = more_len[k]; }
+    for (uint32_t k = 0; k < nmore; k++) { if (joined && more_kind[k] == 6) continue; mk[q] = more_kind[k]; mp[q] = more[k]; ml[q++] = more_len[k]; }
     if (hashes.n) { mk[q] = 6; mp[q] = hashes.p; ml[q++] = hashes.n; }
     W5Buf dirs = {0}, mbody = {0}, meta = {0};
     uint64_t pos = 16 + 32ull * nmeta;
@@ -340,12 +365,13 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const uint32_t *cluster, c
     w5buf_put(&body, ctab.p, ctab.n);
     w5buf_put(&body, stages.p, stages.n);
     w5buf_put(&body, ptab.p, ptab.n);
-    { static const uint8_t z[64]; while (body.n < hlen - VCOL_OFF_BODY) w5buf_put(&body, z, hlen - VCOL_OFF_BODY - body.n > 64 ? 64 : hlen - VCOL_OFF_BODY - body.n); }
+    { static const uint8_t z[64]; const uint64_t bl = hlen - further - VCOL_OFF_BODY; while (body.n < bl) w5buf_put(&body, z, bl - body.n > 64 ? 64 : bl - body.n); }
     v9_sha256(body.p, body.n, hdr_dg);
     W5Buf hd = {0};
     w5buf_put(&hd, VCOL_HDR_MAGIC, VCOL_HDR_MAGIC_LEN);
     w5buf_put(&hd, VCOL_HDR_VERSION, VCOL_HDR_VERSION_LEN);
-    { static const uint8_t zp[VCOL_HDR_PAD_LEN] = {0}; w5buf_put(&hd, zp, VCOL_HDR_PAD_LEN); }
+    { const uint8_t zp[VCOL_HDR_PAD_LEN] = {stamp != NULL}; w5buf_put(&hd, zp, VCOL_HDR_PAD_LEN); }
+    if (stamp) w5buf_put(&hd, stamp, VCOL_STAMP_LEN);
     w5buf_put(&hd, hdr_dg, 32);  num(&hd, 0, 8);  /* header SHA-256 + ECC bit offset from EOF */
     w5buf_put(&hd, meta_dg, 32); num(&hd, 0, 8);  /* metadata SHA-256 + ECC bit offset from EOF */
     w5buf_put(&hd, data_dg, 32); num(&hd, 0, 8);  /* digest of all data + ECC bit offset from EOF */
@@ -413,12 +439,28 @@ static int write_in(const char *path, const W5In *in, uint32_t n, const W5Write 
     if (!rc && !w5_sink && vlog_on()) { int e = errno; if (!v9_stat(path, &st)) vcol_count_add(VCOL_COUNT_BYTES_WRITTEN, (uint64_t)st.st_size); errno = e; }
     return rc;
 }
+/* Of extension records a safe file holds only what a partition file says about itself (utils/partitions, layout section 17), for the file, flags 0, each once, and vcol.hashes.
+ * 1: one of these two, and its lengths are right */
+static int part_ext(const uint8_t *name, uint32_t nl, const uint8_t *d, uint64_t len) {
+    uint32_t v[4];
+    const int part = nl == 9 && !memcmp(name, "vcol.part", 9), table = nl == 15 && !memcmp(name, "vcol.part.table", 15);
+    if (!(part || table) || len < 16) return 0;
+    memcpy(v, d, 16);
+    if (v[0] != 1) return 0;
+    if (table) return len == 16 + (uint64_t)v[2] + v[3];
+    const uint64_t ids = 16 + 4ull * v[2], head = 16 + up8(4ull * v[2]);      /* version | table | columns | tiles | column ids, to 8 | per tile 72, with a group 136 */
+    if (len < head || (len - head != 72ull * v[3] && len - head != 136ull * v[3])) return 0;
+    for (uint64_t k = ids; k < head; k++) if (d[k]) return 0;
+    return 1;
+}
 /* what a safe file cannot hold is refused by name, before anything is written */
 static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (w->hashes && !w->safe) { snprintf(err, errlen, "hashes: only a safe file can have them"); return -1; }
     if (w->qat && !w->safe && accel_start(err, errlen)) return -1;
     if (!w->safe) return 0;
-    const char *no = w->cluster_by ? "cluster_by" : w->next ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir" : w->fec_pct ? "error correction"
+    int other = 0;
+    for (uint32_t k = 0; k < w->next; k++) { const W5Ext *x = &w->ext[k]; other |= x->column >= 0 || x->critical || x->follows || !part_ext(x->name, x->name_len, x->data, x->len); }
+    const char *no = w->cluster_by ? "cluster_by" : other ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir" : w->fec_pct ? "error correction"
                      : w->versioned ? "versions" : w->budget > 0 ? "budget" : w->qat ? "qat" : NULL;
     if (no) { snprintf(err, errlen, "a safe file cannot be written with this option: %s", no); return -1; }
     for (uint32_t k = 0; k < n; k++) {

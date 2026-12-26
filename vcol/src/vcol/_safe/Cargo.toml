@@ -6,7 +6,7 @@ exclude = ["fuzz"]
 name = "vcol-safe"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Reads and verifies safe .vcol files from anyone, without unsafe code"
 
 [features]

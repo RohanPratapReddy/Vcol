@@ -103,12 +103,32 @@
 #include "safe/safe.c"
 /* ---- the utils (utils/utils.h) */
 #include "utils/utils.c"
+#include "workers/workers.h"                       /* tasks: the clean-up below runs as such */
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
 #include "db/db.c"
 #include "db/tidy.c"                               /* old values of UPDATE and DELETE go when a file is left alone or closed */
+/* ---- what a crash or a deleted value leaves in a file (internal; the locks, changes and copies above call it) */
+#include "utils/checkpoints/checkpoints.c"          /* the last whole state, written down before a change */
+#include "utils/recovery/recovery.c"                /* mends, finishes or takes back, after checkpoints */
+#include "utils/cleanup/cleanup.c"                  /* old values go by a compared rewrite, after recovery */
+/* ---- one table as a set of files (internal, no caller yet), after recovery */
+#include "utils/partitions/lookups/gen.c"           /* ids, salts, header hashes, shuffles */
+#include "utils/partitions/lookups/parser.c"        /* the lookup file */
+#include "utils/partitions/lookups/lookups.c"       /* searches in it */
+#include "utils/partitions/partitions.c"            /* the files of the set, with the rotation of a salt */
+/* ---- a whole folder as one database file (internal; porting/archiveport.h for the packages and the program vcol) */
+#include "utils/archive/parser.c"                   /* its index */
+#include "utils/archive/algo/dedup.c"               /* equal stretches once */
+#include "utils/archive/algo/lines.c"               /* logs: line patterns and columns */
+#include "utils/archive/algo/deflate.c"             /* packed streams, opened and packed again to the same bytes; parts of zlib, see NOTICE */
+#include "utils/archive/archive.c"
+/* ---- the workers: tasks like goroutines, for all of the above (internal; workers/workport.h for the packages) */
+#include "workers/workers.c"
 #include "utils/replication/replication.c"          /* reads the registry and the WAL that db/db.c has inside. db/db.c does not call it yet */
 #include "logging/db/db.c"                       /* records as rows or documents of a database file */
 /* ---- what the packages for Go and Rust call (porting/). Python has a module of its own, porting/python/pyport.c */
 #include "porting/golang/goport.c"
 #include "porting/logport.c"                     /* log, audit and crash reports for all three */
+#include "porting/archiveport.c"                 /* folders as archives, for the same */
+#include "workers/workport.c"                    /* tasks for all languages and for the program vcol */
 #include "porting/rust/rsport.c"

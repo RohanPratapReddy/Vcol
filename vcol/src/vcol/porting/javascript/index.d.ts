@@ -18,7 +18,7 @@ export class VcolError extends Error {
   readonly kind: string;
   /** The answer of MongoDB, which is there after an error too. */
   readonly reply?: string;
-  /** Another program holds the lock: the same call may work later. */
+  /** Another program holds the lock, or too much data of other calls is waiting in memory: the same call may work later. */
   readonly busy: boolean;
   /** Another writer changed the same rows: begin again. */
   readonly conflict: boolean;
@@ -229,7 +229,8 @@ export interface ChangeOptions {
   /** Keeps a version of the table as it was before. */ versioned?: boolean;
   /** A scope saved in the file: which of the touched cells the version keeps. */ scope?: string;
   /** A text stored with the version. */ label?: string;
-  /** Old values that no version keeps: true: they may stay in the bytes until the next fold; false: gone when the call returns; not given: gone at once from files below 64 MiB. */ purgeLater?: boolean;
+  /** For so many days what the change deletes or replaces can be got back: a version that ends by itself. */ keepDays?: number;
+  /** Old values that no version keeps can never be read. Their bytes: false: gone when the call returns; true or not given: gone when the file was left alone for a while or the program ends. */ purgeLater?: boolean;
   /** Changes that may wait before one folds them in. */ maxChanges?: number;
 }
 export interface WriteOptions extends ChangeOptions {
@@ -299,7 +300,7 @@ export function dropColumnsSync(path: string, names: string[], options?: WriteOp
 export function compact(path: string, options?: WriteOptions): Promise<void>;
 export function compactSync(path: string, options?: WriteOptions): void;
 /** The table as it was right before change `version`; rows: touched by it. */
-export interface VersionInfo { version: number; rows: number; bytes: number; time: Date; pending: boolean; what: string; label: string; scope: string }
+export interface VersionInfo { version: number; rows: number; bytes: number; time: Date; pending: boolean; what: string; label: string; scope: string; /** when it ends (keepDays); null: never */ until: Date | null }
 export function versions(path: string): Promise<VersionInfo[]>;
 export function versionsSync(path: string): VersionInfo[];
 /** Removes the versions below `before`, from the bytes too. */
@@ -375,6 +376,7 @@ export interface DatabaseOptions {
   create?: boolean; readOnly?: boolean; noCompanion?: boolean;
   /** With a write-ahead log: a power cut may take the last commits. */ normal?: boolean;
   /** Old values of UPDATE and DELETE leave the file with every change, not once when it is idle or closed; slow on large tables. */ purgeNow?: boolean;
+  /** For so many days what a change deletes or replaces can be got back, as with ChangeOptions.keepDays. */ keepDays?: number;
   /** Milliseconds for the lock of writers, 0: ten seconds. */ wait?: number;
   /** For one command, 0: 256 MiB. */ memory?: number;
   database?: string;
@@ -510,6 +512,35 @@ export const log: {
   to(f: (record: LogRecord) => void, levels?: string): void;
 };
 export interface AuditReport { good: boolean; events: number; marks: number; unknown_marks: number; marked: number; torn_bytes: number; bad_line: number; file: string; why: string }
+/** Options of a task: those of workers/workport.h, also written as keepDays for keep_days. Whole numbers above 2 ** 53 in a result lose their last places. */
+export interface WorkOptions {
+  path?: string; database?: string; table?: string; sql?: string; style?: 'postgres' | 'mysql' | 'sqlite'; params?: unknown[]; command?: object;
+  columns?: string[]; start?: number; count?: number; version?: number; deep?: boolean; rows?: object[] | number[]; from?: string; to?: string; key?: string; password?: string;
+  percent?: number; fix?: boolean; replace?: boolean; kind?: string; target?: string; tables?: string[]; strict?: boolean;
+  level?: number; versioned?: boolean; label?: string; keepDays?: number; scope?: string;
+  /** Of the task "archive": pack, unpack, list, .. Its other options stand in porting/archiveport.h. */
+  do?: string; [option: string]: unknown;
+  /** Which of the waiting ones is next: the one that came first, or the one that came last. */
+  order?: 'queue' | 'stack';
+  /** -8 to 7. */
+  priority?: number;
+  /** Before all others. */
+  first?: boolean;
+}
+export interface WorkTask<T = any> extends Promise<T> {
+  readonly task: number;
+  /** true: it had not begun, and will not: the promise is rejected with the kind "cancelled". */
+  cancel(): boolean;
+}
+/** A task in the threads of the library: await work('sql', { path, sql: 'SELECT ..' }). Changes of one file are done in the order in which they were started. */
+export const work: {
+  <T = any>(op: string, options?: WorkOptions): WorkTask<T>;
+  /** card_use: percent of the busiest graphics card, -1: not known. */
+  state(): { threads: number; idle: number; running: number; ready: number; tasks: number; lines: number; done: number; failed: number; held_bytes: number; card_use: number;
+    may: { calculate: number; wait: number; card: number; bytes: number } };
+  limits(options: { calculate?: number; wait?: number; bytes?: number; endMs?: number }): void;
+  drain(ms?: number): Promise<number>;
+};
 export const audit: {
   /** Every change, signature, encryption and export of this process goes to a file from now on, on the disk before the call returns. key: a private key for signed marks. */
   start(path: string, options?: { key?: string; password?: string; actor?: string }): Promise<void>;
@@ -520,6 +551,84 @@ export const audit: {
   sign(): Promise<JsonValue>;
   verify(path: string, keys?: string[]): Promise<AuditReport>;
 };
+
+/* ---- a whole folder as one file, read and changed while it stays packed */
+
+export interface ArchiveReport { files: number; bytes: number; packed: number; /** Files with which something went wrong while the rest was done. */ notes: { path: string | null; path64?: string; code: number; name: string; error: string }[] }
+/** A path that is no UTF-8 is null, and its bytes are in path64 (base64). content: the same number, the same bytes. */
+export interface ArchiveEntry { path: string | null; path64?: string; kind: 'file' | 'folder' | 'symlink' | 'hardlink'; size: number; mode: number; mtime_ms: number; content: number; target: string | null; target64?: string; uid?: number; gid?: number }
+export interface ArchiveHit { path: string | null; path64?: string; line: number; at: number; text: string | null; text64?: string }
+export interface ArchiveInfo { files: number; folders: number; contents: number; groups: number; bytes: number; size: number; index: number; dead: number; above: number; encrypted: boolean }
+/** 0: the limits of the library, -1: none. */
+export interface ArchiveLimits { threads?: number; maxTotal?: number; maxFile?: number; maxFiles?: number; maxMemory?: number }
+export interface ArchivePack extends ArchiveLimits { owners?: boolean; xattr?: boolean; sha256?: boolean; /** Packed files inside, such as zip and png, are not opened. */ keepPacked?: boolean; cores?: number; group?: number }
+export interface ArchiveOpen extends ArchiveLimits { /** For changes too. */ write?: boolean; purgeNow?: boolean; idleMs?: number; waitMs?: number; cache?: number }
+/** onlyIf: the content that the file must have now, 0: it must not be there. */
+export interface ArchivePut extends ArchivePack { mode?: number; mtimeMs?: number; onlyIf?: number }
+export interface ArchiveItem { name: string; from?: string; text?: string; data64?: string; kind?: 'file' | 'folder' | 'symlink'; mode?: number; mtimeMs?: number; onlyIf?: number }
+export interface ArchiveOut extends ArchiveLimits { /** Nothing: everything. */ names?: string[]; replace?: boolean; linksOut?: boolean; restore?: boolean; setuid?: boolean; flat?: boolean }
+export interface ArchiveGrep { name?: string; nocase?: boolean; binary?: boolean; most?: number }
+type ArchiveBytes = string | ArrayBuffer | ArrayBufferView;
+export class Archive {
+  private constructor();
+  static pack(dir: string, path: string, options?: ArchivePack): Promise<ArchiveReport>;
+  static packSync(dir: string, path: string, options?: ArchivePack): ArchiveReport;
+  /** As small as a new one, in its place or into the file `to`. Nobody may have it open. */
+  static repack(path: string, to?: string, options?: ArchivePack): Promise<void>;
+  static repackSync(path: string, to?: string, options?: ArchivePack): void;
+  static isArchive(path: string): Promise<boolean>;
+  static isArchiveSync(path: string): boolean;
+  static open(path: string, options?: ArchiveOpen): Promise<Archive>;
+  static openSync(path: string, options?: ArchiveOpen): Archive;
+  /** depth 0: everything below the folder, 1: only what is right in it. */
+  list(name?: string, options?: { depth?: number; most?: number }): Promise<ArchiveEntry[]>;
+  listSync(name?: string, options?: { depth?: number; most?: number }): ArchiveEntry[];
+  stat(name: string): Promise<ArchiveEntry>;
+  statSync(name: string): ArchiveEntry;
+  /** Names that fit: * stays in one folder, ** does not. */
+  find(pattern: string, options?: { most?: number }): Promise<ArchiveEntry[]>;
+  findSync(pattern: string, options?: { most?: number }): ArchiveEntry[];
+  grep(text: string, options?: ArchiveGrep): Promise<ArchiveHit[]>;
+  grepSync(text: string, options?: ArchiveGrep): ArchiveHit[];
+  /** Only what it needs is unpacked. */
+  read(name: string, options?: { start?: number; count?: number }): Promise<Uint8Array>;
+  readSync(name: string, options?: { start?: number; count?: number }): Uint8Array;
+  put(name: string, bytes: ArchiveBytes, options?: ArchivePut): Promise<ArchiveReport>;
+  putSync(name: string, bytes: ArchiveBytes, options?: ArchivePut): ArchiveReport;
+  /** A file, or a folder with all in it, from the disk. */
+  putFrom(name: string, from: string, options?: ArchivePack): Promise<ArchiveReport>;
+  putFromSync(name: string, from: string, options?: ArchivePack): ArchiveReport;
+  /** All of them, or none. */
+  putAll(items: ArchiveItem[], options?: ArchivePack): Promise<ArchiveReport>;
+  putAllSync(items: ArchiveItem[], options?: ArchivePack): ArchiveReport;
+  remove(names: string | string[]): Promise<ArchiveReport>;
+  removeSync(names: string | string[]): ArchiveReport;
+  move(from: string, to: string): Promise<null>;
+  moveSync(from: string, to: string): null;
+  unpack(dir: string, options?: ArchiveOut): Promise<ArchiveReport>;
+  unpackSync(dir: string, options?: ArchiveOut): ArchiveReport;
+  info(): Promise<ArchiveInfo>;
+  infoSync(): ArchiveInfo;
+  /** Every byte; damaged files are in the notes. */
+  test(): Promise<ArchiveReport>;
+  testSync(): ArchiveReport;
+  /** The bytes of removed files leave the archive now. */
+  clean(): Promise<{ groups_gone: number; groups_new: number; bytes_gone: number }>;
+  cleanSync(): { groups_gone: number; groups_new: number; bytes_gone: number };
+  /** The newest state from now on -> true: it is another one. */
+  refresh(): Promise<boolean>;
+  refreshSync(): boolean;
+  begin(): Promise<null>;
+  beginSync(): null;
+  commit(): Promise<ArchiveReport>;
+  commitSync(): ArchiveReport;
+  rollback(): Promise<null>;
+  rollbackSync(): null;
+  /** All changes of f are one: all or nothing. */
+  change<T>(f: (archive: this) => T | Promise<T>): Promise<T>;
+  close(): Promise<void>;
+  closeSync(): void;
+}
 
 export function version(): string;
 /** Bits of Capability. */
