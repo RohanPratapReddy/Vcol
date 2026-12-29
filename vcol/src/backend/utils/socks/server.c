@@ -4,7 +4,7 @@
 
 /* ================================================================ 1. the list */
 
-typedef struct { int r, w, u, f; char *root; char folder[1025]; } VsoMay;
+typedef struct { int r, w, u, f, p; char *root; char folder[1025]; } VsoMay;
 typedef struct VsoCopy { struct VsoCopy *next; char *path; Vrep *v; } VsoCopy;
 /* a file that a client sends. It outlives the connection for ten minutes: the next one goes on with it, or hears that all was done */
 typedef struct VsoPart { struct VsoPart *next; char fp[65]; uint8_t id[16]; char *path; VsoTake take; VsoLink *l; int busy, done; uint64_t last; } VsoPart;
@@ -51,12 +51,12 @@ static int vso_may(const VsoServer *s, const char *fp, VsoMay *m, char *err, siz
         p[strcspn(p, "#\r")] = 0;
         while (n < 4 && *(p += strspn(p, " \t"))) { w[n++] = p; p += strcspn(p, " \t"); if (*p) *p++ = 0; }
         if (!n) continue;
-        if (n < 2 || n > 3 || strlen(w[0]) != 64 || strspn(w[0], "0123456789abcdef") != 64 || (strspn(w[1], "rwuf") != strlen(w[1]) && strcmp(w[1], "-")) || (n == 3 && strlen(w[2]) > 1024)) {
-            rc = vu_fail(err, errlen, VU_E_DATA, "%s, line %d: FINGERPRINT RIGHTS [FOLDER] is wanted, with rights of the letters r w u f, or -", s->o->list, line);
+        if (n < 2 || n > 3 || strlen(w[0]) != 64 || strspn(w[0], "0123456789abcdef") != 64 || (strspn(w[1], "rwufp") != strlen(w[1]) && strcmp(w[1], "-")) || (n == 3 && strlen(w[2]) > 1024)) {
+            rc = vu_fail(err, errlen, VU_E_DATA, "%s, line %d: FINGERPRINT RIGHTS [FOLDER] is wanted, with rights of the letters r w u f p, or -", s->o->list, line);
             break;
         }
         if (rc != VU_E_PERM || strcmp(w[0], fp)) continue;           /* the first line of a key counts; the others are still looked at for mistakes */
-        m->r = strchr(w[1], 'r') != NULL; m->w = strchr(w[1], 'w') != NULL; m->u = strchr(w[1], 'u') != NULL; m->f = strchr(w[1], 'f') != NULL;
+        m->r = strchr(w[1], 'r') != NULL; m->w = strchr(w[1], 'w') != NULL; m->u = strchr(w[1], 'u') != NULL; m->f = strchr(w[1], 'f') != NULL; m->p = m->w && strchr(w[1], 'p');      /* programs change rows, so p means nothing without w */
         const char *f = n == 3 && strcmp(w[2], "/") && strcmp(w[2], ".") ? w[2] : "";
         size_t k = strlen(f);
         while (k && f[k - 1] == '/') k--;
@@ -423,13 +423,14 @@ static int vso_on_follow(VsoTalk *t, char *err, size_t errlen) {     /* the conn
 static int wap_host(VsoTalk *t, uint64_t version, char *err, size_t errlen);
 static void wap_host_clean(struct Wap *a);
 static void wap_host_stop(struct Wap *a);
+static void wap_notes_settle(void);
 static void wap_host_end(struct Wap *a);
 
 /* ================================================================ 3. connections */
 
 static void vso_greet(VsoTalk *t, char *err, size_t errlen) {
     WJBuf o = {NULL, 0, 0};
-    vu_f(&o, "{\"rights\":\"%s%s%s%s\",\"folder\":", t->may.r ? "r" : "", t->may.w ? "w" : "", t->may.u ? "u" : "", t->may.f ? "f" : "");
+    vu_f(&o, "{\"rights\":\"%s%s%s%s%s\",\"folder\":", t->may.r ? "r" : "", t->may.w ? "w" : "", t->may.u ? "u" : "", t->may.f ? "f" : "", t->may.p ? "p" : "");
     wj_quote((const uint8_t *)t->may.folder, strlen(t->may.folder), 0, &o); vu_s(&o, "}");
     (void)vso_say(t->l, VSO_M_YES, 0, o.p, o.n, err, errlen);
     free(o.p);
@@ -542,6 +543,7 @@ int vso_serve(const VsoServe *o, char *err, size_t errlen) {
     err[0] = 0;
     if ((rc = vso_tcp_listen(o->address ? o->address : VSO_HERE, fd, &n, err, errlen))) return rc;
     pthread_mutex_init(&s.mu, NULL); pthread_cond_init(&s.gone, NULL);
+    wap_notes_settle();                                              /* before anybody opens a file: what was being done when it ended the last time? */
     vso_tell(&s, "ready at %s, key %s", o->address ? o->address : VSO_HERE, o->key->hex);
     while (!__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
         VsoPoll p[VSO_LISTENS];

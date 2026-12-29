@@ -157,6 +157,7 @@ static void c_tell(const char *before, const char *format, va_list ap) {
     for (uint64_t k = 0, from = 0; k <= raw.n; k++) if (k == raw.n || raw.p[k] == '\n') { if (from) c_put(&b, "\n"); c_clean(raw.p + from, k - from, 0, &b); from = k + 1; }      /* line ends of our own stay */
     fflush(stdout);
     fprintf(stderr, "%s%.*s\n", before, (int)b.n, b.n ? (const char *)b.p : "");
+    fflush(stderr);                                                   /* Windows keeps it back when it is a pipe */
     free(raw.p); free(b.p);
 }
 static int c_exit(int code) {

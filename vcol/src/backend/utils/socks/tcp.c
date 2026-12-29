@@ -54,15 +54,24 @@ static int vso_poll(VsoPoll *p, uint32_t n, int ms) { return poll(p, (nfds_t)n, 
 static int vso_unblock(VsoFd fd) { const int f = fcntl(fd, F_GETFL, 0); return f < 0 ? -1 : fcntl(fd, F_SETFL, f | O_NONBLOCK); }
 #endif
 
+/* Windows does not wake who waits for a socket when another thread shuts it down (vso_fd_stop): so it looks now and then */
+#ifdef _WIN32
+#define VSO_LOOKS 200
+static int vso_stopped(VsoFd fd, short what) { char c = 0; return (what & POLLOUT ? send(fd, &c, 0, 0) : recv(fd, &c, 1, MSG_PEEK)) == SOCKET_ERROR && WSAGetLastError() == WSAESHUTDOWN; }
+#else
+#define VSO_LOOKS 1000000
+static int vso_stopped(VsoFd fd, short what) { (void)fd; (void)what; return 0; }
+#endif
+
 /* 1, 0: not in this time, -1. An error of the socket counts as ready: the next call says which */
 static int vso_ready(VsoFd fd, short what, uint64_t until) {
     for (;;) {
         VsoPoll p;
         memset(&p, 0, sizeof p);
         p.fd = fd; p.events = what;
-        const uint64_t left = vso_left(until);
-        const int r = vso_poll(&p, 1, left > 1000000 ? 1000000 : (int)left);
-        if (r > 0) return 1;
+        const uint64_t left = vso_left(until), most = VSO_LOOKS;
+        const int r = vso_poll(&p, 1, left > most ? (int)most : (int)left);
+        if (r > 0 || (!r && vso_stopped(fd, what))) return 1;
         if (r < 0 && !vso_again()) return -1;
         if (!vso_left(until)) return 0;
     }
@@ -107,6 +116,11 @@ static int vso_look_up(const char *address, int listens, struct addrinfo **out, 
     if (g || !*out) return vu_fail(err, errlen, VU_E_NOTFOUND, "%s: %s", address, g ? gai_strerror(g) : "no address");
     return VU_OK;
 }
+static int vso_here(const struct sockaddr *a) {
+    static const uint8_t one[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    if (a->sa_family == AF_INET6) return !memcmp(&((const struct sockaddr_in6 *)(const void *)a)->sin6_addr, one, 16);
+    return a->sa_family == AF_INET && ntohl(((const struct sockaddr_in *)(const void *)a)->sin_addr.s_addr) >> 24 == 127;
+}
 /* every address that the name stands for is tried, one after the other; the time is shared between those that are left */
 static int vso_tcp_connect(const char *address, uint64_t until, VsoFd *out, char *err, size_t errlen) {
     struct addrinfo *list = NULL;
@@ -118,6 +132,7 @@ static int vso_tcp_connect(const char *address, uint64_t until, VsoFd *out, char
     for (struct addrinfo *a = list; a; a = a->ai_next) n++;
     for (struct addrinfo *a = list; a && *out == VSO_NOFD && vso_left(until); a = a->ai_next, n--) {
         const VsoFd fd = vso_socket(a);
+        const uint64_t most = n > 1 && vso_here(a->ai_addr) ? 300 : UINT64_MAX;      /* localhost is two addresses: this computer answers at once, but Windows asks for 2 seconds where nobody listens */
         if (fd == VSO_NOFD) { vso_reason(vso_errno(), why); continue; }
         int e = connect(fd, a->ai_addr, (socklen_t)a->ai_addrlen) ? vso_errno() : 0;
 #ifdef _WIN32
@@ -127,7 +142,7 @@ static int vso_tcp_connect(const char *address, uint64_t until, VsoFd *out, char
 #endif
         if (begun) {
             socklen_t l = sizeof e;
-            if (vso_ready(fd, POLLOUT, sys_mono_ms() + vso_left(until) / n) != 1) { snprintf(why, sizeof why, "no answer"); vso_fd_close(fd); continue; }
+            if (vso_ready(fd, POLLOUT, sys_mono_ms() + (vso_left(until) / n < most ? vso_left(until) / n : most)) != 1) { snprintf(why, sizeof why, "no answer"); vso_fd_close(fd); continue; }
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&e, &l)) e = vso_errno();
         }
         if (e) { vso_reason(e, why); vso_fd_close(fd); continue; }

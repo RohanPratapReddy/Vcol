@@ -2,10 +2,10 @@
  * `vcol net` that is kept, with a thread that hears. Questions go there as they are and answers come back as they are, so a file there can do what a file here can, at the price of one way there and back.
  *
  * WHEN A LINE BREAKS it is made again, by itself, until somebody ends it. The files on it are closed then: the page hears of both and opens them again. A question that only reads fails at once and can be asked
- * again. A change that was on its way is never sent twice: its answer waits until the server has said what became of it (host.c, Ended).
+ * again. A change that was on its way is never sent twice: its answer waits until the server has said what became of it (host.c, Ended), also when the server itself was started anew meanwhile.
  *
- * LONG WORK runs in the thread of its file as always, with a connection of its own, so it goes on without its page and outlives a break: files to be read are taken in here first and then sent, exports and
- * copies are made there and written here.
+ * LONG WORK runs in the thread of its file as always, with a connection of its own, so it goes on without its page and outlives a break: files to be read are taken in here first and then sent, and go on where they were after a break; exports and
+ * copies are made there and written here, or into the folder there when that was chosen.
  *
  * WHAT THE PAGE HEARS of a server: its name, its address when that is a name, its state and the rights. Keys and passwords stay here. The list is the file "servers" among the settings of this account, own keys
  * lie in "keys" beside it; keys in the folders that vcol app was started with can be used as well. A password is never stored: it is asked for once in every run. */
@@ -13,11 +13,13 @@
 enum { WAP_OFF, WAP_COMES, WAP_READY, WAP_LOST, WAP_REFUSED, WAP_LOCKED };      /* the states of a line. LOST: it is tried again; REFUSED, LOCKED (the key has a password): it is not */
 #define WAP_OWN (1ull << 62)                                          /* numbers of questions that the page has not asked: above all of its own */
 typedef struct WapServer { uint32_t no; char *name, *address, *key, server[65]; int64_t used; VslKey *k; } WapServer;      /* key: whole path; k: read already */
+/* what a server says of itself. run: which start of it; boot: of its machine, 0: it can write no notes; version: what both sides know */
+typedef struct { uint8_t run[16]; uint64_t boot; uint32_t version; char rights[8]; } WapThere;
 /* a question that waits for its answer. sent: it has gone out; unsure: the line broke behind it, and token is the one of that line */
-typedef struct WapOn { struct WapOn *next; uint64_t id; int kind, change, sent, unsure; uint8_t token[16], run[16]; WapFile *opens; uint8_t *p; uint64_t n; } WapOn;
+typedef struct WapOn { struct WapOn *next; uint64_t id; int kind, change, sent, unsure; uint8_t token[16]; WapThere there; WapFile *opens; uint8_t *p; uint64_t n; } WapOn;
 typedef struct WapLine {
     WapConn *c; uint32_t no; pthread_t t; pthread_mutex_t mu, wm; pthread_cond_t some;      /* mu: all but l; wm: who writes to l, and l itself changes only with both */
-    int state, want, quit, hurry, was; uint32_t session, pause; uint64_t retry_at, sent; char text[400], rights[8]; uint8_t token[16], run[16];
+    int state, want, quit, hurry, was; uint32_t session, pause; uint64_t retry_at, sent; char text[400]; uint8_t token[16]; WapThere there;
     VsoLink *l; WapOn *on;
 } WapLine;
 
@@ -74,9 +76,22 @@ static void wap_plain(char *text, const char *address, size_t room) {      /* a 
     char *t = vu_dup(text, strlen(text)); const size_t from = (size_t)(at - text); snprintf(text, room, "%.*sthe server%s", (int)from, t, t + from + strlen(address)); free(t);
 }
 static int wap_file_name(const char *s) { const size_t n = strlen(s); return n <= 100 && !strchr(s, '/') && vso_part_ok(s, n) && vk()->utf8((const uint8_t *)s, n); }      /* one name, that leads nowhere else */
-/* own keys. id: "own:NAME", or "2:NAME.key" for one in folder 2 */
+/* own keys. id: "own:NAME", "2:NAME.key" for one in folder 2, or "path:" and the whole path of one elsewhere, as the person has typed it. Such a path is never told to the page again */
 static char *wap_key_path(const Wap *a, const char *id, char *err, size_t errlen) {
     const char *c = strchr(id, ':'), *name = c ? c + 1 : ""; char *dir = NULL, *p = NULL;
+    if (!strncmp(id, "path:", 5)) {
+        const size_t n = strlen(name); const char *home = getenv("HOME"); char *t = NULL; int ok = n > 4 && n < 1024 && !strcasecmp(name + n - 4, ".key"); for (size_t k = 0; k < n; k++) ok &= (unsigned char)name[k] >= 32 && name[k] != 127;
+#ifdef _WIN32
+        if (!home) home = getenv("USERPROFILE");
+        const char *start = "C:\\"; const int whole = isalpha((unsigned char)*name) && name[1] == ':' && (name[2] == '/' || name[2] == '\\');
+#else
+        const char *start = "/"; const int whole = *name == '/';
+#endif
+        if (ok && whole) t = vu_dup(name, n); else if (ok && !strncmp(name, "~/", 2) && home && *home) t = vu_path(home, name + 2);
+        for (char *q = t; q && *q; q++) if (sizeof(void *) && *q == '\\' && whole && *name != '/') *q = '/';
+        if (!t) vu_fail(err, errlen, VU_E_ARG, "Give the whole path of the key: it begins with %s or ~/ and ends with .key.", start);
+        return t;
+    }
     if (wap_file_name(name)) {
         if (!strncmp(id, "own:", 4)) { char *f = vu_join(name, ".key"); if ((dir = wap_settings("keys", 0))) p = vu_path(dir, f); free(f); }
         else if (isdigit((unsigned char)*id) && strtoul(id, NULL, 10) < a->nfolder && vso_ends(name, strlen(name), ".key")) p = vu_path(a->folder[strtoul(id, NULL, 10)].root, name);
@@ -120,7 +135,8 @@ static void wap_server_put(WapConn *c, WJBuf *o, const WapServer *s) {      /* w
     for (uint32_t k = 0; k < c->nline; k++) if (c->line[k]->no == s->no) {
         WapLine *n = c->line[k]; pthread_mutex_lock(&n->mu); const uint64_t now = sys_mono_ms();
         if (n->state) pb_num(o, 6, (uint64_t)n->state);
-        if (*n->rights) pb_str(o, 7, n->rights);
+        if (*n->there.rights) pb_str(o, 7, n->there.rights);
+        if (n->state == WAP_READY && n->there.version >= 2) pb_num(o, 14, n->there.version);
         if (*n->text && vk()->utf8((const uint8_t *)n->text, strlen(n->text))) pb_str(o, 8, n->text);
         if (n->state == WAP_LOST && n->retry_at > now) pb_num(o, 10, n->retry_at - now);
         pthread_mutex_unlock(&n->mu);
@@ -165,16 +181,20 @@ static int wap_way(Wap *a, uint32_t no, WapWay *w, char *err, size_t errlen) {  
     if (rc) wap_way_free(w);
     return rc;
 }
-static int wap_dial(const WapWay *w, const uint8_t token[16], VsoLink **out, uint8_t run[16], char rights[8], char *err, size_t errlen) {
+static int wap_dial(const WapWay *w, const uint8_t token[16], VsoLink **out, WapThere *h, char *err, size_t errlen) {
+    memset(h, 0, sizeof *h);
     VsoLink *l = NULL; VsoMsg m; WJBuf in = {NULL, 0, 0}; int rc = vso_link_open(w->address, w->k, w->server, 0, &l, err, errlen); *out = NULL;
     for (int k = 0; k < 2 && !rc; k++) {                              /* the greeting, then the app */
-        if (k) rc = vso_say(l, VSO_M_APP, 1, token, 16, err, errlen);
-        if (!rc) { do rc = vso_hear(l, &m, &in, 65536, 15000, NULL, err, errlen); while (!rc && m.kind == VSO_M_WAIT); }
-        if (rc > 0 || (!rc && (m.kind != VSO_M_YES || (k && in.n != 16)))) rc = vu_fail(err, errlen, VU_E_IO, "the server has ended the connection");
-        else if (k && rc == VU_E_UNSUPPORTED) vu_fail(err, errlen, rc, "The server has an older Vcol, which does not know this app. It has to be renewed there.");
-        if (!rc && k) memcpy(run, in.p, 16);
-        else if (!rc) { WJDoc j; wj_init(&j); const int64_t top = wj_parse(&j, in.p, in.n); char *r = top >= 0 && j.node[top].t == WJ_OBJ ? vj_dup(&j, ov_get(&j, top, "rights")) : NULL; snprintf(rights, 8, "%s", r ? r : ""); free(r); wj_free(&j); }
-        if (!rc && !k && !strchr(rights, 'r')) rc = vu_fail(err, errlen, VU_E_PERM, "Your key may not read on this server.");
+        for (uint32_t v = WAP_VERSION, more = 1; more && !rc; v = 1) {      /* the highest one that is known here. A server from before there was a choice knows only 1 */
+            if (k) rc = vso_say(l, VSO_M_APP, v, token, 16, err, errlen);
+            if (!rc) { do rc = vso_hear(l, &m, &in, 65536, 15000, NULL, err, errlen); while (!rc && m.kind == VSO_M_WAIT); }
+            more = k && rc == VU_E_UNSUPPORTED && v > 1; if (more) rc = 0;
+        }
+        if (rc > 0 || (!rc && (m.kind != VSO_M_YES || (k && in.n != 16 && in.n < 24)))) rc = vu_fail(err, errlen, VU_E_IO, "the server has ended the connection");
+        else if (k && rc == VU_E_UNSUPPORTED) vu_fail(err, errlen, rc, "The Vcol on the server is from before this app, so it does not know its questions. It has to be renewed there.");
+        if (!rc && k) { memcpy(h->run, in.p, 16); if (in.n >= 24) { memcpy(&h->boot, in.p + 16, 8); h->version = m.a && m.a < WAP_VERSION ? (uint32_t)m.a : WAP_VERSION; } else h->version = 1; }
+        else if (!rc) { WJDoc j; wj_init(&j); const int64_t top = wj_parse(&j, in.p, in.n); char *r = top >= 0 && j.node[top].t == WJ_OBJ ? vj_dup(&j, ov_get(&j, top, "rights")) : NULL; snprintf(h->rights, 8, "%s", r ? r : ""); free(r); wj_free(&j); }
+        if (!rc && !k && !strchr(h->rights, 'r')) rc = vu_fail(err, errlen, VU_E_PERM, "Your key may not read on this server.");
     }
     free(in.p);
     if (rc) { if (l) vso_link_close(l); wap_plain(err, w->address, errlen); } else *out = l;
@@ -233,15 +253,15 @@ static void wap_line_fail(WapLine *n, int all, int64_t code, const char *text) {
     free(o.p);
 }
 static int wap_line_ended(WapLine *n, const WapOn *x) {               /* asks what became of it */
-    WJBuf q = {NULL, 0, 0}; wap_ask_new(&q, WAP_OWN | x->id); const uint64_t at = pb_open(&q, 28); pb_raw(&q, 1, x->token, 16); pb_num(&q, 2, x->id); pb_shut(&q, at);
+    WJBuf q = {NULL, 0, 0}; wap_ask_new(&q, WAP_OWN | x->id); const uint64_t at = pb_open(&q, 28); pb_raw(&q, 1, x->token, 16); pb_num(&q, 2, x->id); if (n->there.version >= 2) { pb_raw(&q, 3, x->there.run, 16); pb_num(&q, 4, x->there.boot); } pb_shut(&q, at);
     const int bad = wap_line_write(n, q.p, q.n); free(q.p); return bad;
 }
 static int wap_line_begins(WapLine *n) {                              /* the connection is there: what waits goes out. Only this thread takes something from the list, so x stays */
     WapConn *c = n->c; int bad = 0; WJBuf o = {NULL, 0, 0};
     pthread_mutex_lock(&n->mu); WapOn *x = n->on; pthread_mutex_unlock(&n->mu);
     while (x && !bad) {
-        pthread_mutex_lock(&n->mu); WapOn *const next = x->next; const int late = x->unsure && memcmp(x->run, n->run, 16), first = !x->sent;
-        if (first) { x->sent = 1; memcpy(x->token, n->token, 16); memcpy(x->run, n->run, 16); }
+        pthread_mutex_lock(&n->mu); WapOn *const next = x->next; const int late = x->unsure && memcmp(x->there.run, n->there.run, 16) && (n->there.version < 2 || x->there.version < 2), first = !x->sent;
+        if (first) { x->sent = 1; memcpy(x->token, n->token, 16); x->there = n->there; }
         if (late) for (WapOn **p = &n->on; *p; p = &(*p)->next) if (*p == x) { *p = next; break; }
         pthread_mutex_unlock(&n->mu);
         if (late) { (void)wap_cut(c, &o, x->id, 1, "The server was started anew while this was on its way. Whether it was done is not known: look before you do it again"); wap_on_free(x); }
@@ -252,17 +272,18 @@ static int wap_line_begins(WapLine *n) {                              /* the con
     free(o.p); return bad;
 }
 static void wap_line_became(WapLine *n, uint64_t id, PbIn r, WJBuf *o) {      /* the answer of Ended */
-    uint64_t state = 0, m = 0; const uint8_t *p = NULL; int rows = 0;
-    while (pb_next(&r)) { if (r.f == 1 && !r.w) state = r.v; else if (r.f == 2 && r.w == 2) { p = r.s; m = r.v; } else if (r.f == 3) rows = r.v != 0; }
+    uint64_t state = 0, m = 0; const uint8_t *p = NULL; int rows = 0; char *known = NULL, t[400];
+    while (pb_next(&r)) { if (r.f == 1 && !r.w) state = r.v; else if (r.f == 2 && r.w == 2) { p = r.s; m = r.v; } else if (r.f == 3) rows = r.v != 0; else if (r.f == 4) { free(known); known = wap_text(&r); } }
     pthread_mutex_lock(&n->mu); WapOn **q = &n->on, *x; while ((x = *q) && x->id != id) q = &x->next;
     if (x && state != 1) *q = x->next;
     pthread_mutex_unlock(&n->mu);
-    if (!x) return;
-    if (state == 1) { v9_sleep_ms(200); (void)wap_line_ended(n, x); return; }
+    if (!x) { free(known); return; }
+    if (state == 1) { v9_sleep_ms(200); (void)wap_line_ended(n, x); free(known); return; }
     if (state == 2 && p && !rows) { static const uint8_t z[WSK_ROOM]; o->n = 0; wjb_put(o, z, sizeof z); wjb_put(o, p, m); (void)wap_out(n->c, o, 0); }      /* it is the answer, late */
     else if (state == 2) (void)wap_cut(n->c, o, id, 1, "The connection to the server broke. It was done, only its answer is lost");
+    else if (state >= 4) { snprintf(t, sizeof t, "The server was started anew while this was on its way. %s", known ? known : "Whether it was done is not known: look before you do it again"); (void)wap_cut(n->c, o, id, 1, t); }
     else (void)wap_cut(n->c, o, id, 2, "The connection to the server broke before this was done");
-    wap_on_free(x);
+    free(known); wap_on_free(x);
 }
 static void wap_line_heard(WapLine *n, const WJBuf *in, WJBuf *o) {   /* one Say */
     PbIn r = pb_in(in->p, in->n); uint64_t id = 0; int end = 0, fail = 0, foreign = 0, notice = 1; const uint8_t *b = NULL; uint64_t nb = 0;
@@ -296,9 +317,9 @@ static void *wap_line_run(void *own) {
         }
         n->hurry = 0; const int was = n->was; pthread_mutex_unlock(&n->mu);
         if (!was) wap_line_state(n, WAP_COMES, NULL);
-        WapWay w; VsoLink *l = NULL; uint8_t token[16], run[16]; char rights[8] = ""; *err = 0;
+        WapWay w; VsoLink *l = NULL; uint8_t token[16]; WapThere there; *err = 0;
         int rc = v9_random_bytes(token, 16) ? vu_fail(err, sizeof err, VU_E_OTHER, "no random numbers") : wap_way(a, n->no, &w, err, sizeof err);
-        if (!rc) { rc = wap_dial(&w, token, &l, run, rights, err, sizeof err); wap_way_free(&w); }
+        if (!rc) { rc = wap_dial(&w, token, &l, &there, err, sizeof err); wap_way_free(&w); }
         if (rc) {
             const int again = was && rc != VU_E_PERM && rc != VU_E_BUSY && rc != VU_E_ARG && rc != VU_E_UNSUPPORTED && !(rc == VU_E_NOTFOUND && strstr(err, "in the list"));
             pthread_mutex_lock(&n->mu);
@@ -309,7 +330,7 @@ static void *wap_line_run(void *own) {
             pthread_mutex_lock(&n->mu); continue;
         }
         pthread_mutex_lock(&n->wm); pthread_mutex_lock(&n->mu);
-        n->l = l; memcpy(n->token, token, 16); memcpy(n->run, run, 16); memcpy(n->rights, rights, 8); n->was = 1; n->pause = 0; n->state = WAP_READY; *n->text = 0;
+        n->l = l; memcpy(n->token, token, 16); n->there = there; n->was = 1; n->pause = 0; n->state = WAP_READY; *n->text = 0;
         const int over = n->quit || !n->want;
         pthread_mutex_unlock(&n->mu); pthread_mutex_unlock(&n->wm);
         pthread_mutex_lock(&a->sm); { WapServer *s = wap_server_of(a, n->no); const int64_t now = vu_now_ms(); if (s && now - s->used > 60000) { char e[300]; wap_servers_load(a); if ((s = wap_server_of(a, n->no))) { s->used = now; (void)wap_servers_save(a, e, sizeof e); } } } pthread_mutex_unlock(&a->sm);
@@ -354,7 +375,7 @@ static int wap_line_ask(WapLine *n, uint64_t id, int kind, int change, WapFile *
     pthread_mutex_lock(&n->mu);
     go = n->state == WAP_READY; lost = n->state == WAP_LOST;
     if (!lost) {
-        if (go) { x->sent = 1; memcpy(x->token, n->token, 16); memcpy(x->run, n->run, 16); }
+        if (go) { x->sent = 1; memcpy(x->token, n->token, 16); x->there = n->there; }
         else { x->p = (uint8_t *)edit_xmalloc((size_t)m + 1); memcpy(x->p, p, (size_t)m); x->n = m; n->want = 1; pthread_cond_signal(&n->some); }
         WapOn **q = &n->on; while (*q) q = &(*q)->next;
         *q = x;
@@ -397,14 +418,14 @@ static int wap_far(WapConn *c, const WJBuf *q, uint64_t id, uint32_t kind, PbIn 
     if (kind == 26) { *rc = wap_desk(c, id, r, err, errlen); return 1; }
     if (kind == 9) { uint64_t of = 0; while (pb_next(&r)) if (r.f == 1) of = r.v; if (of) wap_far_cancel(c, of); return 0; }
     if (kind == 3 || kind == 4) {
-        uint64_t folder = 0; char *rel = NULL; int bad = 0, create = 0;
+        uint64_t folder = 0; char *rel = NULL; int bad = 0, create = 0;      /* create: field 3; of a list: also other files */
         while (pb_next(&r)) { if (r.f == 1) folder = r.v; else if (r.f == 2) { free(rel); bad |= !(rel = wap_text(&r)); } else if (r.f == 3) create = r.v != 0; }
         if (folder < WAP_FAR || folder >= UINT32_MAX) { free(rel); return 0; }
         WapLine *n = bad || r.bad ? NULL : wap_line(c, (uint32_t)folder - WAP_FAR, err, errlen);
         if (bad || r.bad) *rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
         else if (!n) *rc = VU_E_LIMIT;
         else if (kind == 4) *rc = wap_far_open(c, n, id, rel ? rel : "", create, o, err, errlen);
-        else { WJBuf b = {NULL, 0, 0}; wap_ask_new(&b, id); const uint64_t at = pb_open(&b, 3); if (rel) pb_str(&b, 2, rel); pb_shut(&b, at); (void)wap_line_ask(n, id, 3, 0, NULL, b.p, b.n, o); free(b.p); *rc = 0; }
+        else { WJBuf b = {NULL, 0, 0}; wap_ask_new(&b, id); const uint64_t at = pb_open(&b, 3); if (rel) pb_str(&b, 2, rel); if (create) pb_num(&b, 3, 1); pb_shut(&b, at); (void)wap_line_ask(n, id, 3, 0, NULL, b.p, b.n, o); free(b.p); *rc = 0; }
         if (*rc > 0) *rc = 0;
         free(rel); return 1;
     }
@@ -442,18 +463,19 @@ static int wap_peer(const char *text, char fp[65], char *err, size_t errlen) {  
 static int wap_desk_key(Wap *a, const WapDesk *d, const char *path, VslKey **k, char *err, size_t errlen) {
     (void)a; const int rc = vsl_key_read(k, path, d->password && *d->password ? d->password : NULL, err, errlen);
     if (rc == VU_E_PERM) return vu_fail(err, errlen, VU_E_PERM, d->password && *d->password ? "This is not the password of the key." : "This key has a password.");
+    if (rc && d->key && !strncmp(d->key, "path:", 5)) return vu_fail(err, errlen, VU_E_NOTFOUND, "At this path there is no private key of Vcol that this account can read.");      /* the same for all: this is no way to look around */
     if (rc) { char *dir = vu_dir_of(path); vso_hide(err, dir); free(dir); return rc; }
     return (*k)->kind == VSL_PRIVATE ? VU_OK : vu_fail(err, errlen, VU_E_ARG, "This is not a private key.");
 }
 static int wap_try(const WapWay *w, WJBuf *out, char *err, size_t errlen) {      /* -> {"rights","files"} */
-    uint8_t token[16], run[16]; char rights[8]; VsoLink *l; VsoMsg m; WJBuf in = {NULL, 0, 0}, q = {NULL, 0, 0}; uint64_t files = 0;
-    int rc = v9_random_bytes(token, 16) ? vu_fail(err, errlen, VU_E_OTHER, "no random numbers") : wap_dial(w, token, &l, run, rights, err, errlen); if (rc) return rc;
+    uint8_t token[16]; WapThere there; VsoLink *l; VsoMsg m; WJBuf in = {NULL, 0, 0}, q = {NULL, 0, 0}; uint64_t files = 0;
+    int rc = v9_random_bytes(token, 16) ? vu_fail(err, errlen, VU_E_OTHER, "no random numbers") : wap_dial(w, token, &l, &there, err, errlen); if (rc) return rc;
     wap_ask_new(&q, 1); pb_shut(&q, pb_open(&q, 3));
     if (!(rc = vso_say(l, VSO_M_APP, 0, q.p, q.n, err, errlen)) && !(rc = vso_hear(l, &m, &in, VSO_ANSWER_MOST, 15000, NULL, err, errlen)) && m.kind == VSO_M_SAID) {
         PbIn r = pb_in(in.p, in.n); while (pb_next(&r)) if (r.f == 4 && r.w == 2) { PbIn e = pb_in(r.s, r.v); while (pb_next(&e)) if (e.f == 1 && e.w == 2) { PbIn x = pb_in(e.s, e.v); int dir = 0; while (pb_next(&x)) dir |= x.f == 2 && x.v; files += !dir; } }
     }
     vso_link_close(l); free(in.p); free(q.p); if (rc) return rc > 0 ? vu_fail(err, errlen, VU_E_IO, "the server has ended the connection") : rc;
-    vu_f(out, "{\"rights\":\"%s\",\"files\":%llu}", rights, VU_U(files)); return VU_OK;
+    vu_f(out, "{\"rights\":\"%s\",\"files\":%llu}", there.rights, VU_U(files)); return VU_OK;
 }
 static int wap_name_ok(const char *s) { size_t n = strlen(s); if (!n || n > 100) return 0; for (; *s; s++) if ((unsigned char)*s < 32 || *s == 127 || *s == '/' || *s == '\\') return 0; return 1; }
 static int wap_desk_does(WapDesk *d, WJBuf *out, char *err, size_t errlen) {
@@ -539,13 +561,13 @@ static int wap_desk(WapConn *c, uint64_t id, PbIn r, char *err, size_t errlen) {
 
 /* ---- long work with a file on a server: in the third thread of that file, on a connection of its own */
 typedef struct {
-    WapTell *t; WapWay w; VsoLink *l; uint8_t token[16], run[16]; WJBuf in, q; uint64_t id, heard, sent; uint32_t file;
+    WapTell *t; WapWay w; VsoLink *l; uint8_t token[16]; WapThere there; WJBuf in, q; uint64_t id, heard, sent; uint32_t file;
     char *dir, *base; FILE *f; uint64_t left, got, size;              /* what comes: into dir, under base and names below it */
 } WapTrip;
 static void wap_trip_shut(WapTrip *s) { if (s->l) vso_link_close(s->l); s->l = NULL; if (s->f) fclose(s->f); s->f = NULL; }
 static int wap_trip_dial(WapTrip *s, char *err, size_t errlen) {
-    char rights[8]; if (v9_random_bytes(s->token, 16)) return vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
-    const int rc = wap_dial(&s->w, s->token, &s->l, s->run, rights, err, errlen); s->id = 0; s->heard = s->sent = sys_mono_ms(); return rc;
+    if (v9_random_bytes(s->token, 16)) return vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
+    const int rc = wap_dial(&s->w, s->token, &s->l, &s->there, err, errlen); s->id = 0; s->heard = s->sent = sys_mono_ms(); return rc;
 }
 static uint64_t wap_trip_ask(WapTrip *s, uint32_t kind) { wap_ask_new(&s->q, ++s->id); return pb_open(&s->q, kind); }
 static int wap_trip_send(WapTrip *s, uint64_t at, char *err, size_t errlen) { pb_shut(&s->q, at); s->sent = sys_mono_ms(); return vso_say(s->l, VSO_M_APP, 0, s->q.p, s->q.n, err, errlen); }
@@ -567,11 +589,11 @@ static int wap_trip_bytes(WapTrip *s, PbIn r, char *err, size_t errlen) {
     if (!rc && sys_mono_ms() - s->t->at >= 100) { s->t->phase = "fetch"; wap_say(s->t, s->got, s->size); }
     return rc;
 }
-/* the end of question id -> VU_OK, *value and out, or the Fail. cut: it was the connection. stop: 1: a stop goes there as well, and the end is waited for */
+/* the end of question id -> VU_OK, *value and out, or the Fail. cut: it was the connection. stop: 1: a stop goes there as well, and the end is waited for; 2: it is waited for in any case */
 static int64_t wap_trip_end(WapTrip *s, uint64_t id, int stop, uint64_t *value, WJBuf *out, WJBuf *faults, int *cut, char *err, size_t errlen) {
     VsoMsg m; int told = 0; volatile int *const flag = &s->t->l->stop; *cut = 0;
     for (;;) {
-        if (v9_told(flag) && !told) {
+        if (v9_told(flag) && !told && stop < 2) {
             if (!stop) return vu_fail(err, errlen, VU_E_OTHER, "stopped");
             WJBuf q = {NULL, 0, 0}; wap_ask_new(&q, WAP_OWN); const uint64_t at = pb_open(&q, 9); pb_num(&q, 1, id); pb_shut(&q, at); told = 1;
             const int rc = vso_say(s->l, VSO_M_APP, 0, q.p, q.n, err, errlen); free(q.p); if (rc) { *cut = 1; return rc; }
@@ -595,20 +617,34 @@ static int64_t wap_trip_end(WapTrip *s, uint64_t id, int stop, uint64_t *value, 
         else if (kind == 5) { while (pb_next(&y)) if (y.f == 1) *value = y.v; }
         else if (kind == 10) { while (pb_next(&y)) { if (y.f == 1 && !y.w) *value = (uint64_t)pb_zag(y.v); else if (y.f == 2 && y.w == 2 && out) { out->n = 0; wjb_put(out, y.s, y.v); } } }
         else if (kind == 21) { if (out) { out->n = 0; wjb_put(out, b, nb); } }
-        else if (kind == 24) { *value = 0; while (pb_next(&y)) if (y.f == 1) *value = y.v; }
+        else if (kind == 24) { if (out) { out->n = 0; wjb_put(out, b, nb); } *value = 0; while (pb_next(&y)) if (y.f == 1) *value = y.v; }
         if (end) return VU_OK;
     }
 }
-/* the file that is to be read there -> its number there */
-static int64_t wap_trip_upload(WapTrip *s, const WapTake *k, uint64_t *no, int *cut, char *err, size_t errlen) {
+/* first the old connection has to be gone, with all that it had begun. id, was: what became of that question, *state (host.c, Ended) and all of the answer; 0: that is not asked */
+static int64_t wap_trip_ended(WapTrip *s, const uint8_t old[16], uint64_t id, const WapThere *was, uint64_t *state, WJBuf *out, int *cut, char *err, size_t errlen) {
+    int64_t rc = VU_OK; *state = 1; *cut = 0;
+    while (!rc && *state == 1) {
+        const uint64_t at = wap_trip_ask(s, 28); pb_raw(&s->q, 1, old, 16); pb_num(&s->q, 2, id); if (s->there.version >= 2) { pb_raw(&s->q, 3, was->run, 16); pb_num(&s->q, 4, was->boot); }
+        if ((rc = wap_trip_send(s, at, err, errlen))) *cut = 1; else rc = wap_trip_end(s, s->id, 1, state, out, NULL, cut, err, errlen);
+    }
+    return rc;
+}
+/* the file that is to be read there -> its number there. mark: what has come of it before a break is still there; have: so much of it */
+static int64_t wap_trip_upload(WapTrip *s, const WapTake *k, const uint8_t mark[16], uint64_t *have, uint64_t *no, int *cut, char *err, size_t errlen) {
     const char *name = v9_base(k->path); const size_t cut_at = strlen(k->path) + 1; int64_t rc; uint64_t none; uint8_t *b = (uint8_t *)edit_xmalloc(1 << 20); uint64_t at = wap_trip_ask(s, 20), got = 0, way[8]; uint32_t w = 0;
     pb_num(&s->q, 1, s->file); pb_str(&s->q, 2, name); pb_num(&s->q, 3, k->size);
     for (uint32_t z = 0; k->folder && z < k->npiece; z++) { const uint64_t x = pb_open(&s->q, 4); pb_str(&s->q, 1, k->piece[z].path + cut_at); pb_num(&s->q, 2, k->piece[z].size); pb_shut(&s->q, x); }
-    if ((rc = wap_trip_send(s, at, err, errlen))) *cut = 1; else rc = wap_trip_end(s, s->id, 0, no, NULL, NULL, cut, err, errlen);
-    s->t->phase = "send"; if (!rc) wap_say(s->t, 0, k->size);
+    pb_raw(&s->q, 5, mark, 16); WJBuf had = {NULL, 0, 0}; *have = 0;
+    if ((rc = wap_trip_send(s, at, err, errlen))) *cut = 1; else rc = wap_trip_end(s, s->id, 0, no, &had, NULL, cut, err, errlen);
+    if (!rc && had.n) { WJDoc j; wj_init(&j); const int64_t top = wj_parse(&j, had.p, had.n); if (top >= 0 && j.node[top].t == WJ_OBJ) *have = ov_int(&j, top, "have"); wj_free(&j); if (*have > k->size) rc = vu_fail(err, errlen, VU_E_DATA, "the server sent something else than was asked for"); }
+    free(had.p); uint64_t skip = *have; got = *have;
+    s->t->phase = "send"; if (!rc) wap_say(s->t, got, k->size);
     for (uint32_t z = 0; z < k->npiece && !rc; z++) {
+        if (skip && skip >= k->piece[z].size) { skip -= k->piece[z].size; continue; }
         const int fd = v9_open(k->piece[z].path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (fd < 0) { rc = VU_SYS(name); break; }
-        for (uint64_t from = 0; from < k->piece[z].size && !rc;) {
+        const uint64_t first = skip; skip = 0;
+        for (uint64_t from = first; from < k->piece[z].size && !rc;) {
             const uint64_t left = k->piece[z].size - from, n = left < 1 << 20 ? left : 1 << 20;
             if (read_full(fd, b, (size_t)n, from) != (int64_t)n) { rc = VU_SYS(name); break; }
             if (w == 8) { rc = wap_trip_end(s, way[0], 0, &none, NULL, NULL, cut, err, errlen); memmove(way, way + 1, 7 * sizeof *way); w--; if (rc) break; }      /* eight are on their way at once */
@@ -619,30 +655,36 @@ static int64_t wap_trip_upload(WapTrip *s, const WapTake *k, uint64_t *no, int *
         v9_close_fd(fd);
     }
     if (!rc && w) rc = wap_trip_end(s, way[w - 1], 0, &none, NULL, NULL, cut, err, errlen);
+    if (rc && !*cut && *no && s->there.version >= 2) {                /* stopped: nothing has to wait there for more */
+        char e[300]; int c; at = wap_trip_ask(s, 21); pb_num(&s->q, 1, s->file); pb_num(&s->q, 2, *no); pb_num(&s->q, 4, 1);
+        if (!wap_trip_send(s, at, e, sizeof e)) (void)wap_trip_end(s, s->id, 2, &none, NULL, NULL, &c, e, sizeof e);
+    }
     free(b); return rc;
 }
 static int wap_far_work(WapLane *l, const WapJob *job, WapTell *t, WapTake *k, const char *what, const char *json, const char *rel, uint64_t folder, WJBuf *out, WJBuf *faults, char *err, size_t errlen) {
-    WapFile *f = l->f; Wap *a = f->a; WapTrip s; int64_t rc = VU_OK; char *path = NULL, mark[40]; uint8_t r16[16], old[16], run[16]; uint64_t value = 0; int began = 0, cut = 0, over = 0, tries = 0; uint64_t since = 0;
-    const int brings = !strcmp(what, "export") || !strcmp(what, "backup"), looks = brings || !strcmp(what, "verify"); (void)job;
+    WapFile *f = l->f; Wap *a = f->a; WapTrip s; int64_t rc = VU_OK; char *path = NULL, mark[40]; uint8_t r16[16], old[16], last[16]; WapThere was; uint64_t value = 0, asked = 0, have = 0, most = 0; int began = 0, sent = 0, settled = 1, cut = 0, over = 0, tries = 0; uint64_t since = 0;
+    const int makes = !strcmp(what, "export") || !strcmp(what, "backup"), stays = makes && folder == WAP_FAR + (uint64_t)f->server, brings = makes && !stays, looks = brings || !strcmp(what, "verify"); (void)job;
     memset(&s, 0, sizeof s); s.t = t; WJDoc j; wj_init(&j); const int64_t top = json ? wj_parse(&j, (const uint8_t *)json, strlen(json)) : -1; V9Stat st;
-    if (strcmp(what, "import") && strcmp(what, "vacuum") && !looks) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "there is no such work");
+    memset(&was, 0, sizeof was); memset(old, 0, sizeof old); memset(last, 0, sizeof last);      /* old: the connection on which the work began, last: the one that broke */
+    if (strcmp(what, "import") && strcmp(what, "vacuum") && !looks && !stays) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "there is no such work");
     else if (v9_random_bytes(r16, 16)) rc = vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
     else if ((rc = wap_way(a, f->server, &s.w, err, errlen)) == VU_E_BUSY) rc = VU_E_PERM;
     for (int z = 0; z < 16; z++) sprintf(mark + 2 * z, "%02x", r16[z]);
     if (!rc && brings) {
         const int again = top >= 0 && j.node[top].t == WJ_OBJ && wap_flag(&j, top, "replace");
-        if (folder >= a->nfolder || !rel || !*rel) rc = vu_fail(err, errlen, VU_E_ARG, "Choose a folder on this computer.");
+        if (folder >= a->nfolder || !rel || !*rel) rc = vu_fail(err, errlen, VU_E_ARG, folder >= WAP_FAR ? "It can be saved on this computer or on the server where the file is, not on another one." : "Choose a folder.");
         else if (!(rc = vso_path(a->folder[folder].root, rel, strlen(rel), 1, &path, err, errlen)) && !v9_stat(path, &st) && (!again || !V9_ISREG(st.st_mode) || wap_ends(path, ".vcol")))
             rc = vu_fail(err, errlen, !again && V9_ISREG(st.st_mode) ? VU_E_EXISTS : VU_E_PERM, wap_ends(path, ".vcol") ? "%s: it exists already, and a .vcol file is never replaced here" : "%s: it exists already", rel);
         if (!rc) s.base = vu_dup(v9_base(path), strlen(v9_base(path)));
     }
+    if (!rc && stays && (!rel || !*rel)) rc = vu_fail(err, errlen, VU_E_ARG, "under which name?");
     while (!rc && !over) {
         if (v9_told(&l->stop) && (!began || looks)) { rc = vu_fail(err, errlen, VU_E_OTHER, "stopped"); break; }
         if (!s.l) {
             char e[600]; const int d = wap_trip_dial(&s, e, sizeof e);
             if (d) {
                 const uint64_t now = sys_mono_ms(); if (!since) since = now;
-                if (d != VU_E_IO || (!tries && !began) || now - since > (began ? WAP_KEEP_MS : 120000) || (began && v9_told(&l->stop))) {
+                if (d != VU_E_IO || now - since > (began ? WAP_KEEP_MS : tries ? 120000 : 5000) || (began && v9_told(&l->stop))) {
                     if (began && !looks) rc = vu_fail(err, errlen, VU_E_IO, "The connection to %s broke. Whether it was done is not known: look there before you do it again", s.w.name); else rc = vu_fail(err, errlen, d, "%s", e);
                     break;
                 }
@@ -650,35 +692,55 @@ static int wap_far_work(WapLane *l, const WapJob *job, WapTell *t, WapTake *k, c
                 continue;
             }
             since = 0;
+            if (stays && s.there.version < 2) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "The Vcol on %s is older and cannot save files there. Save it on this computer.", s.w.name); break; }
         }
         cut = 0;
         if (began && !looks) {                                        /* it goes on there, or is over: what became of it? */
-            if (memcmp(run, s.run, 16)) { rc = vu_fail(err, errlen, VU_E_IO, "%s was started anew during the work. Whether it was done is not known: look there before you do it again", s.w.name); break; }
-            uint64_t job_no = 0; WJBuf list = {NULL, 0, 0}; int found = 0; value = 1;
-            for (int z = 0; !rc && !cut && value == 1; z++) {         /* first the old connection has to be gone */
-                const uint64_t at = wap_trip_ask(&s, 28); pb_raw(&s.q, 1, old, 16); pb_num(&s.q, 2, 0);
-                if ((rc = wap_trip_send(&s, at, err, errlen))) cut = 1; else rc = wap_trip_end(&s, s.id, 1, &value, NULL, NULL, &cut, err, errlen);
+            const int anew = memcmp(was.run, s.there.run, 16) != 0; WJBuf end = {NULL, 0, 0};
+            if (anew && (s.there.version < 2 || was.version < 2)) { rc = vu_fail(err, errlen, VU_E_IO, "%s was started anew during the work. Whether it was done is not known: look there before you do it again", s.w.name); break; }
+            uint64_t job_no = 0; WJBuf list = {NULL, 0, 0}; int found = 0;
+            settled = 0; rc = wap_trip_ended(&s, last, 0, &was, &value, NULL, &cut, err, errlen); settled = !rc;
+            if (!rc && anew) rc = wap_trip_ended(&s, old, asked, &was, &value, &end, &cut, err, errlen);
+            if (!rc && anew) {                                        /* its notes tell */
+                PbIn x = pb_in(end.p, end.n); const uint8_t *say = NULL; uint64_t m = 0; int refused = 0; while (pb_next(&x)) if (x.f == 2 && x.w == 2) { say = x.s; m = x.v; } else if (x.f == 3) refused = x.v != 0;
+                if (value == 0 || value == 3) { free(end.p); began = 0; tries++; continue; }
+                if (value == 2 && say) {
+                    PbIn y = pb_in(say, m); value = 0;
+                    while (pb_next(&y)) {
+                        if ((y.f != 9 && y.f != 10) || y.w != 2) continue;
+                        PbIn q = pb_in(y.s, y.v); if (y.f == 9) { rc = VU_E_OTHER; snprintf(err, errlen, "failed"); }
+                        while (pb_next(&q)) { if (q.f == 1 && !q.w) { if (y.f == 9) rc = pb_zag(q.v) < 0 && pb_zag(q.v) >= VU_E_OTHER ? pb_zag(q.v) : VU_E_OTHER; else value = (uint64_t)pb_zag(q.v); } else if (q.f == 2 && q.w == 2) { if (y.f == 9) snprintf(err, errlen, "%.*s", (int)(q.v < errlen ? q.v : errlen - 1), (const char *)q.s); else { out->n = 0; wjb_put(out, q.s, q.v); } } }
+                    }
+                    if (rc && refused) { const size_t z = strlen(err); snprintf(err + z, errlen - z, " (which rows, is lost)"); }
+                } else if (value == 2) rc = vu_fail(err, errlen, VU_E_IO, "%s was started anew. The work was done, only its answer is lost", s.w.name);
+                else rc = vu_fail(err, errlen, VU_E_IO, "%s was started anew during the work. Whether it was done is not known: look there before you do it again", s.w.name);
+                free(end.p); break;
             }
+            free(end.p);
             if (!rc) { const uint64_t at = wap_trip_ask(&s, 23); if ((rc = wap_trip_send(&s, at, err, errlen))) cut = 1; else rc = wap_trip_end(&s, s.id, 1, &value, &list, NULL, &cut, err, errlen); }
             if (!rc) { PbIn x = pb_in(list.p, list.n); while (pb_next(&x)) if (x.f == 1 && x.w == 2) { PbIn y = pb_in(x.s, x.v); uint64_t no = 0; int mine = 0; while (pb_next(&y)) { if (y.f == 1 && !y.w) no = y.v; else if (y.f == 2 && y.w == 2) mine = y.v > 32 && v9_memmem(y.s, (size_t)y.v, mark, 32) != NULL; } if (mine) { found = 1; job_no = no; } } }
             free(list.p);
             if (!rc && !found) { began = 0; tries++; continue; }      /* it never came there */
             if (!rc) { const uint64_t at = wap_trip_ask(&s, 24); pb_num(&s.q, 1, job_no); if ((rc = wap_trip_send(&s, at, err, errlen))) cut = 1; else rc = wap_trip_end(&s, s.id, 1, &value, out, faults, &cut, err, errlen); }
         } else {
-            uint64_t at = wap_trip_ask(&s, 4), no = 0; pb_str(&s.q, 2, f->there); value = 0; began = 0;
+            began = 0;
+            if (sent) { settled = 0; if (!(rc = wap_trip_ended(&s, last, 0, &was, &value, NULL, &cut, err, errlen))) { sent = 0; settled = 1; } }
+            uint64_t at = 0, no = 0; value = 0; if (rc) goto broke;
+            at = wap_trip_ask(&s, 4); pb_str(&s.q, 2, f->there);
             if ((rc = wap_trip_send(&s, at, err, errlen))) cut = 1; else rc = wap_trip_end(&s, s.id, 0, &value, NULL, NULL, &cut, err, errlen);
             s.file = (uint32_t)value;
-            if (!rc && k) rc = wap_trip_upload(&s, k, &no, &cut, err, errlen);
+            if (!rc && k) { sent = 1; was = s.there; rc = wap_trip_upload(&s, k, r16, &have, &no, &cut, err, errlen); if (have > most) { most = have; tries = 0; } }      /* as long as more comes there each time, it is worth it */
             if (!rc && brings) { if (s.dir) { wap_sweep(s.dir, 6); free(s.dir); } s.left = s.got = s.size = 0; if (!(s.dir = tmp_name(path, "take")) || v9_mkdir_own(s.dir)) rc = VU_SYS(rel); }
             if (!rc) {
                 char note[80]; snprintf(note, sizeof note, "{\"name\":\"%s\",\"mark\":\"%s\"}", what, mark);
-                at = wap_trip_ask(&s, 22); pb_num(&s.q, 1, s.file); pb_str(&s.q, 2, what); if (no) pb_num(&s.q, 3, no); if (json) pb_str(&s.q, 4, json); if (brings) pb_str(&s.q, 6, s.base); pb_str(&s.q, 7, note);
-                began = 1; memcpy(old, s.token, 16); memcpy(run, s.run, 16);
+                at = wap_trip_ask(&s, 22); pb_num(&s.q, 1, s.file); pb_str(&s.q, 2, what); if (no) pb_num(&s.q, 3, no); if (json) pb_str(&s.q, 4, json); if (stays) pb_num(&s.q, 5, 1); if (makes) pb_str(&s.q, 6, stays ? rel : s.base); pb_str(&s.q, 7, note);
+                began = 1; sent = 0; asked = s.id; memcpy(old, s.token, 16); was = s.there;
                 if ((rc = wap_trip_send(&s, at, err, errlen))) cut = 1; else rc = wap_trip_end(&s, s.id, 1, &value, out, faults, &cut, err, errlen);
             }
         }
+    broke:
         if (cut) {                                                    /* once more, from the beginning or from where it is */
-            wap_trip_shut(&s); if (began && !looks) memcpy(old, s.token, 16);
+            wap_trip_shut(&s); if (settled) memcpy(last, s.token, 16);      /* else the one before still has to be ended: this one has done nothing yet */
             if (++tries > 20 || (looks && tries > 5)) rc = vu_fail(err, errlen, VU_E_IO, began && !looks ? "The connection to %s breaks again and again. Whether it was done is not known: look there before you do it again" : "The connection to %s breaks again and again", s.w.name);
             else rc = VU_OK;
         } else over = 1;

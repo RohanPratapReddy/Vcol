@@ -1,5 +1,5 @@
 """Servers in the database app: app_net.py PROGRAM [NAME ...]. A real `vcol net serve`, the service of the app, a page written in Python (app.py), and between the two a wire that can be cut."""
-import json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 import app
 from app import *
 
@@ -28,6 +28,8 @@ def until(f, most=20):
 class Wire:                              # what comes in goes to the server, until it is cut. rate: bytes in a second, 0: as fast as it can. hold: nothing comes back any more, as if the answer were lost
     def __init__(self, to):
         self.to, self.open, self.hold, self.pairs, self.rate = to, True, False, [], 0
+        self.sent = 0                    # bytes to the server
+        self.most = None                 # after so many bytes to the page the connection breaks
         self.s = socket.create_server(("127.0.0.1", 0), backlog=64)
         self.port = self.s.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -54,16 +56,23 @@ class Wire:                              # what comes in goes to the server, unt
             threading.Thread(target=self.pump, args=(b, a, True), daemon=True).start()
 
     def pump(self, a, b, back):
+        left = self.most if back else None
         try:
             while True:
                 k = a.recv(1 << 16)
                 if not k:
                     break
+                if not back:
+                    self.sent += len(k)
                 if self.rate:
                     time.sleep(len(k) / self.rate)
                 if back and self.hold:
                     continue
+                if left is not None and len(k) >= left:
+                    b.sendall(k[:left])
+                    break
                 b.sendall(k)
+                left = left and left - len(k)
         except OSError:
             pass
         for x in (a, b):
@@ -99,18 +108,19 @@ class Store:                             # net serve with a folder of its own
         os.replace(self.clients + "~", self.clients)
 
     def start(self):
-        self.p = subprocess.Popen(self.args, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(self.args, stderr=subprocess.PIPE, text=True, env={**os.environ, "VCOL_STATE_DIR": os.path.join(self.d, "state")}, **GROUP)
+        begun.append(self.p)
         self.said = [self.p.stderr.readline()]
         assert "ready" in self.said[0], self.said[0] + self.p.stderr.read()
         self.t = threading.Thread(target=lambda: self.said.extend(self.p.stderr), daemon=True)
         self.t.start()
 
     def end(self, how=signal.SIGINT):
-        self.p.send_signal(how)
+        stop(self.p, how)
         self.p.wait(60)
         self.t.join(10)
         said = "".join(self.said)
-        assert "Sanitizer" not in said and (how == signal.SIGKILL or self.p.returncode in (0, 9, 130)), "%d %s" % (self.p.returncode, said[-3000:])
+        assert "Sanitizer" not in said and (how == KILL or self.p.returncode in (0, 9, 130)), "%d %s" % (self.p.returncode, said[-3000:])
 
 
 def keygen(d, *names):
@@ -220,7 +230,7 @@ def servers(d):                          # the list, keys, and what is never tol
     assert r.list() == ["a.vcol"]
     # nothing about the password or a path anywhere in what is kept or said
     kept = open(os.path.join(d, "conf", "servers")).read()
-    assert "a password" not in kept and oct(os.stat(os.path.join(d, "conf", "servers")).st_mode & 0o777) == "0o600"
+    assert "a password" not in kept and (WIN or oct(os.stat(os.path.join(d, "conf", "servers")).st_mode & 0o777) == "0o600")
     assert d not in repr(r.ask(SERVERS)[0]) and b"a password" not in r.ask(SERVERS)[0]
     # changed, with names that are taken, and removed. An address that is a number is not shown, not in messages either
     fails(-3, lambda: r.server(ALTER, r.at, name="Store"))
@@ -255,6 +265,7 @@ def rights(d):                           # reading only, a folder of its own, wh
             p.ask(DO, (1, p.file), (2, what), (3, "x"), (5, 1))
         except Fail as e:
             assert e.code < 0 and d not in str(e), e
+    assert "p" not in p.state()["rights"]
     e = fails(-4, p.sql, "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET id = id; END", CHANGE)
     t.allow("%s r sales\n" % fp["me"])
     until(lambda: refusing(lambda: p.sql("INSERT INTO t VALUES (77)", CHANGE)) or time.sleep(0.3))
@@ -346,18 +357,18 @@ def once(d):                             # a change is never made twice, whateve
     w.open = True
     p.server(CONNECT, p.at)
     until(lambda: p.state()["state"] == READY, 5)
-    # the server dies with a change on its way: nobody can know
+    # the server dies with a change on its way: its notes tell
     p.open("a.vcol")
     w.hold = True
     no = p.send(QUERY, (1, p.file), (2, "INSERT INTO t VALUES (200)"), CHANGE)
-    time.sleep(0.05)
-    t.end(signal.SIGKILL)
+    time.sleep(0.5)
+    t.end(KILL)
     t.start()
     w.hold = False
-    assert "not known" in cut(p.wait, no)
+    p.wait(no)                           # it was done, and this is its answer
     until(lambda: p.state()["state"] == READY)
     p.open("a.vcol")
-    assert p.sql("SELECT count(*) FROM t WHERE n = 200")[0][0] in (0, 1)
+    assert p.sql("SELECT count(*) FROM t WHERE n = 200") == [(1,)]
     # told without being asked
     assert [far(one(one(m, 22), 1))["state"] for m in p.told if one(m, 22)].count(READY) > 5
     # ended by the person: nothing is tried
@@ -383,8 +394,8 @@ class Work:
             self.p.ask(21, (1, self.p.file), (2, k), (3, data[z:z + cut]))
         return k
 
-    def begin(self, what, take=0, path=None, note=None, **j):
-        return self.p.send(22, (1, self.p.file), (2, what), (3, take), (4, json.dumps(j)), *([(5, 0), (6, path)] if path else []), *([(7, json.dumps(note))] if note else []))
+    def begin(self, what, take=0, path=None, note=None, folder=0, **j):
+        return self.p.send(22, (1, self.p.file), (2, what), (3, take), (4, json.dumps(j)), *([(5, folder), (6, path)] if path is not None else []), *([(7, json.dumps(note))] if note else []))
 
     def go(self, *a, **k):
         return json.loads(one(one(self.p.wait(self.begin(*a, **k))[-1], 10, b""), 2, b"null") or b"null")
@@ -474,6 +485,326 @@ def jobs(d):                             # files to and from a server, through b
     t.end()
 
 
+def said(p, no):                         # how a change ended for the page: True: done, False: not done, a number: so many of its commands; None: not known
+    try:
+        p.wait(no)
+        return True
+    except Fail as e:
+        x = re.search(r"the first (\d+) (was|were) done", str(e))
+        return int(x[1]) if x else None if "not known" in str(e) else True if "It was done" in str(e) else False
+
+
+def anew_wal(d):                         # and with a log beside the file
+    anew(d, True)
+
+
+def anew(d, wal=False):                             # the server is killed in the middle of changes, again and again: what the page hears is what is in the file
+    t, w, s, p, fp, pub = world(d)
+    app.check_all = False
+    seed = int(os.environ.get("SEED", time.time()))
+    r = random.Random(seed)
+    print("    seed", seed, flush=True)
+    count = {}
+    p.open("a.vcol", create=True)
+    p.sql("CREATE TABLE t (n INT, x TEXT)", CHANGE)
+    if wal:
+        subprocess.run([VCOL, "db", os.path.join(t.root, "a.vcol"), "wal", "on"], check=True, capture_output=True)
+    end = time.monotonic() + float(os.environ.get("LONG", 30))
+    k = 0
+    while time.monotonic() < end:
+        k += 1
+        kind = ("one", "big", "three", "database", "transaction")[k % 5] if "KIND" not in os.environ else os.environ["KIND"]
+        w.hold = True
+        if kind == "transaction":
+            w.hold = False
+            p.ask(DO, (1, p.file), (2, 2), (5, 1))
+            p.sql("INSERT INTO t VALUES (%d, 'a'), (%d, 'b')" % (k, k), CHANGE)
+            w.hold = True
+            no = p.send(DO, (1, p.file), (2, 4), (5, 1))
+        elif kind == "database":
+            no = p.send(DO, (1, p.file), (2, 16), (3, "d%d" % k), (5, 1))
+        else:
+            sql = {"one": "INSERT INTO t VALUES (%d, 'x')" % k, "big": "INSERT INTO t SELECT %d, 'row ' || i FROM generate_series(1, 30000) AS g(i)" % k,
+                   "three": "; ".join("INSERT INTO t VALUES (%d, '%d')" % (k, z) for z in range(3))}[kind]
+            no = p.send(QUERY, (1, p.file), (2, sql), CHANGE)
+        time.sleep(r.random() ** 2 * (0.12 if kind == "big" else 0.05))
+        t.end(KILL)
+        w.cut()
+        t.start()
+        got = said(p, no)
+        until(lambda: p.state()["state"] == READY)
+        p.open("a.vcol")
+        n = p.sql("SELECT count(*) FROM t WHERE n = %d" % k)[0][0]
+        if kind == "database":
+            n = int('"d%d"' % k in json.dumps(json.loads(one(one(p.ask(DO, (1, p.file), (2, 14))[-1], 10), 2))))
+        whole = {"one": 1, "big": 30000, "three": 3, "database": 1, "transaction": 2}[kind]
+        name = "%s %s" % (kind, {True: "done", False: "not done", None: "not known"}.get(got, "part") if got is None or got is True or got is False else "part")
+        count[name] = count.get(name, 0) + 1
+        assert got is not None, (k, kind, "not known", n, seed)
+        assert n == (whole if got is True else 0 if got is False else got), (k, kind, got, n, seed)
+    print("   ", k, "times:", ", ".join("%s %d" % x for x in sorted(count.items())), flush=True)
+    s.end()
+    t.end()
+
+
+def anew_work(d):                        # the same with long work: a table comes once or not at all
+    app.check_all = False
+    t, w, s, p, fp, pub = world(d)
+    seed = int(os.environ.get("SEED", time.time()))
+    r = random.Random(seed)
+    p.open("a.vcol", create=True)
+    n, v = 200000, Work(p)
+    csv = ("id,name\n" + "".join("%d,row %d\n" % (x, x * 7919 % n) for x in range(n))).encode()
+    p.sql("CREATE TABLE t (id INT, name TEXT, k INT DEFAULT 0)", CHANGE)
+    all = 0
+    for k in range(int(os.environ.get("TURNS", 8))):
+        no = v.begin("import", v.send("x.csv", csv), database="main", table="t", columns=same("id", "name"))
+        if k % 4:
+            when(p, no, "there", 0)
+        time.sleep(r.random() * 0.25)
+        t.end(KILL)
+        w.cut()
+        t.start()
+        x = json.loads(one(one(p.wait(no)[-1], 10), 2))      # done before, or once more from the beginning: nobody has to do anything
+        all += n
+        assert x["rows"] == n, (x, seed)
+        until(lambda: p.state()["state"] == READY)
+        p.open("a.vcol")
+        assert p.sql("SELECT count(*) FROM t") == [(all,)], (k, all, seed)
+    no = v.begin("export", folder=1000 + p.at, path="t.csv", format="csv", database="main", table="t")
+    time.sleep(0.1)
+    t.end(KILL)
+    w.cut()
+    t.start()
+    assert json.loads(one(one(p.wait(no)[-1], 10), 2))["rows"] == all
+    assert open(os.path.join(t.root, "t.csv"), "rb").read().count(b"\n") == all + 1
+    s.end()
+    t.end()
+
+
+def on(d):                               # a file that is sent goes on where it was, whatever breaks
+    app.check_all = False
+    t, w, s, p, fp, pub = world(d)
+    p.open("a.vcol", create=True)
+    v, n = Work(p), 600000
+    csv = ("id,name\n" + "".join("%d,row %d of many\n" % (x, x * 7919 % n) for x in range(n))).encode()
+    k = v.send("x.csv", csv)
+    w.rate, w.sent = 12 << 20, 0
+    no = v.begin("import", k, database="main", table="t", new=True, columns=same("id", "name"))
+    for z in range(1, 9):
+        when(p, no, "send", z / 10)
+        w.cut()
+    assert json.loads(one(one(p.wait(no)[-1], 10), 2))["rows"] == n
+    print("    %.1f MB went over the line for a file of %.1f MB, with 8 breaks" % (w.sent / 1e6, len(csv) / 1e6), flush=True)
+    assert w.sent < len(csv) + 8 * (9 << 20) and w.sent < 3 * len(csv)
+    until(lambda: p.state()["state"] == READY)
+    p.open("a.vcol")
+    assert p.sql("SELECT count(*), count(DISTINCT id), min(name), max(id) FROM t") == [(n, n, "row 0 of many", n - 1)]
+    until(lambda: not [x for x in os.listdir(t.root) if ".take-" in x])
+    # nobody comes back: what has come waits, and goes with the server
+    k = v.send("x.csv", csv)
+    no = v.begin("import", k, database="main", table="u", new=True, columns=same("id", "name"))
+    when(p, no, "send", 0.3)
+    p.ask(CANCEL, (1, no))
+    assert "stopped" in str(refused(p.wait, no))
+    until(lambda: not [x for x in os.listdir(t.root) if ".take-" in x])
+    no = v.begin("import", v.send("x.csv", csv), database="main", table="u", new=True, columns=same("id", "name"))
+    when(p, no, "send", 0.3)
+    s.p.kill()
+    s.p.communicate()
+    time.sleep(1)
+    assert [x for x in os.listdir(t.root) if ".take-" in x]
+    t.end()
+    assert not [x for x in os.listdir(t.root) if ".take-" in x], os.listdir(t.root)
+    # and when it is killed, the next one clears away what it left
+    t.start()
+    s = Service(os.path.join(d, "mine"), env={"VCOL_CONFIG_DIR": os.path.join(d, "conf"), "VCOL_RUN_DIR": os.path.join(d, "run")})
+    q = Far(s)
+    q.at = p.at
+    q.open("a.vcol")
+    v = Work(q)
+    no = v.begin("import", v.send("x.csv", csv), database="main", table="u", new=True, columns=same("id", "name"))
+    when(q, no, "send", 0.3)
+    t.end(KILL)
+    assert [x for x in os.listdir(t.root) if ".take-" in x]
+    w.cut(stay=True)
+    t.start()
+    assert not [x for x in os.listdir(t.root) if ".take-" in x], os.listdir(t.root)
+    w.open = True
+    assert json.loads(one(one(q.wait(no)[-1], 10), 2))["rows"] == n      # and the work is done nevertheless
+    s.end()
+    t.end()
+
+
+def shake(d):                            # the connection breaks while both sides prove who they are: that is no wrong proof, and the server is not given up
+    t, w, s, p, fp, pub = world(d)
+    p.open("a.vcol", create=True)
+    for n in [1, 7, 100, 1167, 1168, 1169, 1171, 1172, 1173, 2000, 4000, 6000] + [random.randrange(1, 7000) for k in range(12)]:
+        w.most = n
+        e = refused(lambda: p.server(TRY, p.at))
+        assert e.code == -5, (n, e)
+        w.cut(stay=True)
+        w.open = True
+        time.sleep(0.02)
+        assert p.state()["state"] != REFUSED, n
+    w.most = None
+    p.server(CONNECT, p.at)
+    until(lambda: p.state()["state"] == READY)
+    s.end()
+    t.end()
+
+
+def programs(d):                         # with the letter p: made, changed, approved and run on the server, by the person's own doing. Without it: nothing of that
+    t, w, s, p, fp, pub = world(d, rights="rwp")
+    p.open("a.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT); CREATE TABLE log (id INT)", CHANGE)
+    assert p.state()["rights"] == "rwp"
+    trig = "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END"
+    p.sql(trig, CHANGE)
+    p.sql("INSERT INTO t VALUES (1)", CHANGE)
+    assert p.sql("SELECT * FROM log") == [(1,)]
+    do = lambda what, *a: json.loads(one(one(p.ask(DO, (1, p.file), (2, what), *a, (5, 1))[-1], 10, b""), 2, b"null") or b"null")
+    l = do(24, (3, "texts"))
+    assert l["approved"] and [x["name"] for x in l["objects"]] == ["g"], l
+    # programs that somebody else has put beside the file do not run before they are approved, not even for this key
+    p.open("b.vcol", create=True)
+    r = subprocess.run([VCOL, "sql", os.path.join(t.root, "b.vcol"), "CREATE TABLE t (id INT); CREATE TABLE log (id INT); INSERT INTO log VALUES (1); " + trig], capture_output=True, text=True, env={**os.environ, "VCOL_CONFIG_DIR": os.path.join(d, "else"), "VCOL_STATE_DIR": os.path.join(d, "else")})
+    assert not r.returncode, r
+    p.open("b.vcol")
+    l = do(24, (3, "texts"))
+    if not l["approved"]:
+        refused(p.sql, "INSERT INTO t VALUES (2)", CHANGE)
+        assert p.sql("SELECT count(*) FROM log") == [(1,)]
+        do(25, (3, l["hash"]))
+        p.sql("INSERT INTO t VALUES (2)", CHANGE)
+        assert p.sql("SELECT count(*) FROM log") == [(2,)]
+    else:
+        raise AssertionError("approved without anybody")
+    # no files of the server through a program or a command
+    for sql in ("COPY t TO '%s'" % os.path.join(d, "out.csv"), "COPY t FROM '/etc/passwd'"):
+        refused(p.sql, sql, CHANGE)
+    assert not os.path.exists(os.path.join(d, "out.csv"))
+    # the letter is taken away: at once, without anybody asking for something
+    t.allow("%s rw\n" % fp["me"])
+    b = time.monotonic()
+    until(lambda: p.state()["rights"] == "rw", 5)
+    print("    other rights after %.1f s" % (time.monotonic() - b), flush=True)
+    assert time.monotonic() - b < 3
+    until(lambda: p.state()["state"] == READY)
+    p.open("a.vcol")
+    for f in (lambda: p.sql("DROP TRIGGER g", CHANGE), lambda: do(26, (3, trig.replace("g ", "k ", 1))), lambda: do(27, (3, "trigger"), (4, "g")), lambda: do(25, (3, l["hash"]))):
+        fails(-4, f)
+    # p without w is nothing
+    t.allow("%s rp\n" % fp["me"])
+    until(lambda: p.state()["rights"] == "r", 5)
+    until(lambda: p.state()["state"] == READY)
+    p.open("a.vcol")
+    fails(-4, lambda: do(25, (3, l["hash"])))
+    t.allow("# nobody\n")
+    b = time.monotonic()
+    until(lambda: p.state()["state"] == REFUSED, 5)
+    assert time.monotonic() - b < 4
+    s.end()
+    t.end()
+
+
+def there(d):                            # exports and copies into the folder of the server
+    app.check_all = False
+    t, w, s, p, fp, pub = world(d)
+    os.makedirs(os.path.join(t.root, "out"))
+    os.makedirs(os.path.join(d, "mine", "away"))
+    p.open("a.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT, x TEXT); INSERT INTO t SELECT i, 'row ' || i FROM generate_series(1, 200000) AS g(i)", CHANGE)
+    v, far_no = Work(p), 1000 + p.at
+    csv = dict(format="csv", database="main", table="t")
+    assert v.go("export", folder=far_no, path="out/t.csv", **csv)["rows"] == 200000
+    assert open(os.path.join(t.root, "out", "t.csv"), "rb").read().count(b"\n") == 200001 and not os.listdir(os.path.join(d, "mine", "away"))
+    assert refused(lambda: v.go("export", folder=far_no, path="out/t.csv", **csv)).code == -3
+    assert v.go("export", folder=far_no, path="out/t.csv", replace=True, **csv)["rows"] == 200000
+    v.go("backup", folder=far_no, path="out/copy.vcol")
+    assert refused(lambda: v.go("backup", folder=far_no, path="out/copy.vcol")).code == -3
+    assert "out/copy.vcol" in p.list("out") and "out/t.csv" not in p.list("out")
+    more = [one(x, 1).decode() for f, x in read(one(p.ask(LIST, (1, far_no), (2, "out"), (3, 1))[0], 4)) if f == 1]
+    assert "out/t.csv" in more, more
+    for bad in ("../x.csv", "/etc/x.csv", "out/../../x.csv", ".x.csv", "none/x.csv", "", "out/x.exe"):
+        e = refused(lambda: v.go("export", folder=far_no, path=bad, **csv))
+        assert d not in str(e), e
+    if not WIN:
+        os.symlink(d, os.path.join(t.root, "link"))
+        refused(lambda: v.go("export", folder=far_no, path="link/x.csv", **csv))
+    assert not os.path.exists(os.path.join(d, "x.csv"))
+    assert "not on another" in str(refused(lambda: v.go("export", folder=far_no + 7, path="x.csv", **csv)))
+    # a break: it goes on there
+    no = v.begin("export", folder=far_no, path="out/again.csv", **csv)
+    time.sleep(0.05)
+    w.cut()
+    assert json.loads(one(one(p.wait(no)[-1], 10), 2))["rows"] == 200000
+    # reading only
+    t.allow("%s r\n" % fp["me"])
+    until(lambda: p.state()["rights"] == "r" and p.state()["state"] == READY)
+    p.open("a.vcol")
+    fails(-4, lambda: v.go("export", folder=far_no, path="out/no.csv", **csv))
+    assert v.go("export", path="here.csv", **csv)["rows"] == 200000
+    assert sorted(os.listdir(os.path.join(t.root, "out"))) == ["again.csv", "copy.vcol", "t.csv"], os.listdir(os.path.join(t.root, "out"))
+    assert not [one(x, 1) for f, x in read(one(p.ask(LIST, (1, far_no), (2, "out"), (3, 1))[0], 4)) if f == 1 and one(x, 1).endswith(b".csv")]
+    s.end()
+    t.end()
+
+
+def key(d):                              # a key that lies anywhere, by its path
+    t, w, s, p, fp, pub = world(d)
+    away = os.path.join(d, "away")
+    os.makedirs(away)
+    fp.update(keygen(away, "far away"))
+    t.allow("%s rw\n" % fp["far away"])
+    at = dict(address="localhost:%d" % w.port, peer=pub)
+    path = os.path.join(away, "far away.key")
+    assert p.server(TRY, key="path:" + path, **at)["rights"] == "rw"
+    q = Far(s, secret=p.secret)
+    q.at = p.server(ADD, name="Away", key="path:" + path, **at)["no"]
+    assert q.list() == [] and q.state()["rights"] == "rw"
+    x = b"".join(q.ask(SERVERS)) + b"".join(q.told)
+    assert away.encode() not in x and b"far away" in x                # its name is shown, the path is not
+    same_words = set()
+    with open(os.path.join(away, "no.key"), "w") as f:
+        f.write("something else that is secret")
+    for bad in (os.path.join(away, "nothing.key"), os.path.join(away, "no.key"), away + "/x/y.key"):
+        e = str(refused(lambda: p.server(TRY, key="path:" + bad, **at)))
+        assert d not in e and "secret" not in e
+        same_words.add(e)
+    assert len(same_words) == 1, same_words
+    for bad in ("", "/etc/passwd", "far away.key", "~", "/etc/shadow", path + "\n", "../x.key"):
+        assert "whole path" in str(refused(lambda: p.server(TRY, key="path:" + bad, **at))), bad
+    s.end()
+    t.end()
+
+
+def first(d):                            # a server that speaks version 1 only
+    global VCOL
+    now, VCOL = VCOL, os.environ["OLD1"]
+    t, w, s, p, fp, pub = world(d)
+    s.end()
+    VCOL = now
+    app.VCOL = now
+    s = Service(os.path.join(d, "mine"), env={"VCOL_CONFIG_DIR": os.path.join(d, "conf"), "VCOL_RUN_DIR": os.path.join(d, "run")})
+    at = p.at
+    p = Far(s)
+    p.at = at
+    p.open("a.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)", CHANGE)
+    v = Work(p)
+    assert v.go("import", v.send("x.csv", b"id\n2\n"), database="main", table="t", columns=same("id"))["rows"] == 1
+    assert p.sql("SELECT count(*) FROM t") == [(2,)]
+    assert "older" in str(refused(lambda: v.go("export", folder=1000 + p.at, path="x.csv", format="csv", database="main", table="t")))
+    w.hold = True
+    no = p.send(QUERY, (1, p.file), (2, "INSERT INTO t VALUES (3)"), CHANGE)
+    time.sleep(0.05)
+    w.cut()
+    p.wait(no)
+    s.end()
+    t.end()
+
+
 def through(name):                       # a test of app.py once more, with its files on a server that has the same folder
     def run(d):
         base = d
@@ -513,7 +844,7 @@ def old(d):                              # a server that does not know the app
     VCOL = now
     s = Service(os.path.join(d, "mine"), env={"VCOL_CONFIG_DIR": os.path.join(d, "conf")})
     p = Far(s)
-    assert "older" in str(refused(lambda: p.server(TRY, address="localhost:%d" % t.port, key="0:me.key", peer=fp["server"])))
+    assert "before this app" in str(refused(lambda: p.server(TRY, address="localhost:%d" % t.port, key="0:me.key", peer=fp["server"])))
     s.end()
     t.end()
 
@@ -537,21 +868,23 @@ def speed(d):                            # not a test: one way there and back
     t.end()
 
 
-NET = {f.__name__: f for f in (servers, rights, once, jobs)}
+NET = {f.__name__: f for f in (servers, rights, once, jobs, anew, anew_wal, anew_work, on, shake, programs, there, key)}
 NET.update({"far_" + x: through(x) for x in ("values", "pages", "together", "ends", "works", "types")})
 if __name__ == "__main__":
     bad = 0
-    for name in sys.argv[2:] or list(NET) + (["old"] if "OLD" in os.environ else []):
-        with tempfile.TemporaryDirectory(prefix="vcol_net_") as d:
+    for name in sys.argv[2:] or list(NET) + [x for x, e in (("old", "OLD"), ("first", "OLD1")) if e in os.environ]:
+        with tempfile.TemporaryDirectory(prefix="vcol_net_", ignore_cleanup_errors=WIN) as d:
             t = time.monotonic()
             d = os.path.realpath(d)
             try:
-                {**NET, "old": old, "speed": speed}[name](d)
+                {**NET, "old": old, "first": first, "speed": speed}[name](d)
                 print("  PASS  %s (%.1f s)" % (name, time.monotonic() - t), flush=True)
             except Exception:
                 import traceback
                 traceback.print_exc()
                 print("  FAIL  %s" % name, flush=True)
                 bad += 1
-                subprocess.run(["pkill", "-INT", "-P", str(os.getpid())])
+                for p in begun:
+                    if p.poll() is None:
+                        stop(p, KILL)
     sys.exit(bad != 0)

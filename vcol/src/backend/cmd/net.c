@@ -17,7 +17,7 @@ static int c_net_serve(CArgs *a) {
     VslKey *k = NULL;
     VsoServe s;
     if (a->n != 2) return c_usage("vcol net serve FOLDER --key FILE.key --clients FILE");
-    if (!c_opt(a, "clients")) return c_usage("--clients FILE says who is let in: a line for each, FINGERPRINT RIGHTS [FOLDER]");
+    if (!c_opt(a, "clients")) return c_usage("--clients FILE says who is let in: a line for each, FINGERPRINT RIGHTS [FOLDER]. RIGHTS: r read, w change, u send files, f follow a database as a copy, p change and run programs from the app (with w)");
     int rc = c_net_key(a, &k);
     if (rc) return rc;
     memset(&s, 0, sizeof s);

@@ -24,7 +24,7 @@ struct VsoLink {
     uint8_t *buf; size_t at, end;                                     /* what has come and is not decrypted yet */
     const uint8_t *p; size_t left;                                    /* the record that is being handed out; it stands in buf */
     uint8_t *obuf;
-    int rbroken, wbroken;                                             /* reading, writing: each belongs to the thread that does it */
+    int rbroken, ended, wbroken;                                             /* reading, writing: each belongs to the thread that does it */
 };
 
 static int vso_label(const uint8_t key[32], const char *label, const uint8_t th[32], uint8_t out[32]) {
@@ -112,7 +112,7 @@ static int vso_link_next(VsoLink *l, uint64_t until) {
         if (!have) l->at = l->end = 0;
         const int64_t k = vso_tcp_read(l->fd, l->buf + l->end, VSO_BATCH * VSO_REC_ALL - l->end, until);
         if (k == VSO_AGAIN || (k == VSO_CLOSED && !have)) return (int)k;
-        if (k <= 0) break;
+        if (k <= 0) { l->ended = 1; break; }
         l->end += (size_t)k;
     }
     l->rbroken = 1;
@@ -198,12 +198,12 @@ static int vso_id_send(VsoLink *l, const VslKey *k, char role, const uint8_t hs[
     free(m);
     return bad ? -1 : 0;
 }
-static int vso_id_get(VsoLink *l, char role, const uint8_t hs[32], const uint8_t t1[32], uint8_t th[32], uint64_t until) {      /* l->peer is proven when it returns 0. -2: he went instead */
+static int vso_id_get(VsoLink *l, char role, const uint8_t hs[32], const uint8_t t1[32], uint8_t th[32], uint64_t until) {      /* l->peer is proven when it returns 0. -2: he went instead; -3: the connection broke, or it took too long */
     uint8_t mac[32], fk[32];
     uint32_t w[2];
     unsigned n = 32;
     const int r = vso_link_next(l, until);
-    if (r != 1) return r == VSO_CLOSED ? -2 : -1;
+    if (r != 1) return r == VSO_CLOSED ? -2 : r == VSO_AGAIN || l->ended ? -3 : -1;
     const uint8_t *m = l->p;
     const size_t got = l->left;
     l->left = 0;
@@ -275,11 +275,14 @@ static int vso_begin(VsoLink *l, const VslKey *key, const char *want, uint64_t u
     if (server) {
         if (vso_id_send(l, key, 's', t->hs, t1, th)) { rc = vu_fail(err, errlen, VU_E_IO, "it has gone"); goto out; }
         if ((r = vso_id_get(l, 'c', t->hs, t1, th, until))) {
-            if (r == -2) rc = vu_fail(err, errlen, VU_E_PERM, "it went when it saw the key of this server"); else goto wrong;
+            if (r == -2) rc = vu_fail(err, errlen, VU_E_PERM, "it went when it saw the key of this server"); else if (r == -3) rc = vu_fail(err, errlen, VU_E_IO, "it has gone"); else goto wrong;
             goto out;
         }
     } else {
-        if (vso_id_get(l, 's', t->hs, t1, th, until)) goto wrong;
+        if ((r = vso_id_get(l, 's', t->hs, t1, th, until))) {
+            if (r > -2) goto wrong;
+            rc = vu_fail(err, errlen, VU_E_IO, "the connection broke before the server had said who it is"); goto out;      /* no proof was wrong: it can be tried again */
+        }
         if (strcmp(l->peer, want)) { rc = vu_fail(err, errlen, VU_E_PERM, "ANOTHER SERVER answers there: its key is %s, not the one that was named. Nothing was sent", l->peer); goto out; }
         if (vso_id_send(l, key, 'c', t->hs, t1, th)) { rc = vu_fail(err, errlen, VU_E_IO, "the server has gone"); goto out; }
     }

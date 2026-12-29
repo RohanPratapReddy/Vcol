@@ -913,6 +913,7 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
         memcpy(t + 56, &rc32, 4);
         uint32_t tc = box_crc(t, 60);
         memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
+        if (v9_heed.f && v9_heed.file && !vr_tail) { const V9Commit m = {gen, r->salt, 0, 0, r->ino, tc, v9_heed.again}; v9_heed.f(v9_heed.ctx, v9_heed.file, &m); }
         /* everything the trailer names is on the disk before the trailer is */
         if (vr_tail ? (gap && wall(fd, pad, gap, *pos)) || wall(fd, pad, VT_TAIL, end) || wall(fd, t, 72, end - 72) : (gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || wall(fd, t, 72, end - 72) || v9_fsync(fd)) goto io;
         *pos = end; r->end = end; r->gen = gen; r->ver = 2;
@@ -1395,7 +1396,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     vt_pend_free(x);
     if (rc || (!x->touched && !(close_wal && r->salt))) return rc;
     vt_saved++;
-    if (r->plain) return pt_publish(x, err, errlen);
+    if (r->plain) { if (v9_heed.f) v9_heed.f(v9_heed.ctx, x->file, NULL); return pt_publish(x, err, errlen); }
     if (x->live && !x->live->last) return vt_publish_live(x, err, errlen);
     if ((rc = vrep_may_write(x->file, err, errlen))) return rc;       /* a replica changes only by what the primary sends */
     int news = x->touched;
@@ -1414,6 +1415,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
         h[0] = 5; memcpy(h + 8, &r->wal_txn, 8); memcpy(h + 16, &p.n, 8);
         uint32_t c = vwl_crc(r->salt, x->wal_crc, h, p.p, p.n, NULL, 0);
         memcpy(h + 4, &c, 4);
+        if (v9_heed.f) { const V9Commit m = {r->gen, r->salt, r->wal_txn, x->wal_pos, r->ino, c, 0}; v9_heed.f(v9_heed.ctx, x->file, &m); }
         if (wall(r->walfd, h, VWL_REC, x->wal_pos) || wall(r->walfd, p.p, p.n, x->wal_pos + VWL_REC) || (!x->normal && !x->later && vf_sync(r->walfd))) rc = VU_SYS(x->file);
         x->wal_pos += VWL_REC + p.n;
         if (!rc && !x->normal && x->later) x->flush = x->wal_pos;
@@ -1440,7 +1442,10 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     if ((r->flags & 1) && !close_wal) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
     r->salt = salt;
     if (x->live && x->live->wal >= 0) { was = 1; if (r->walfd < 0) { r->walfd = x->live->wal; x->live->wal = -1; } }      /* the log of the state before goes now */
-    if ((rc = vr_write(r, r->fd, &x->pos, x->live ? x->live->first : x->base, err, errlen))) goto bad;
+    v9_heed.file = news || done ? x->file : NULL; v9_heed.again = done;      /* without news only bytes are moved */
+    rc = vr_write(r, r->fd, &x->pos, x->live ? x->live->first : x->base, err, errlen);
+    v9_heed.file = NULL;
+    if (rc) goto bad;
     if (x->live) x->live->at.end = 0;                                /* it is the state for all: nothing is cut off any more */
     VLOG_COUNT(VCOL_COUNT_BYTES_WRITTEN, x->pos - x->base);
     vt_counted(x, news && !done);
@@ -1480,6 +1485,24 @@ bad:
     return VU_OK;
 }
 static int vt_plain(const char *path) { return vt_inside(path) && vt_tx->r && vt_tx->r->plain; }
+/* is this commit in the file? 1; 0: certainly not; -1: nobody can tell any more */
+static int vd_became(const char *file, const V9Commit *c) {
+    char e[300]; VReg *r = vr_load(file, 0, e, sizeof e); uint8_t b[72]; int is = -1;
+    if (!r) return -1;
+    if (r->plain || r->ino != c->ino) {}
+    else if (c->at) {                                                /* a WAL has one line of commits; a new salt means that it was moved into the file */
+        if (r->salt != c->salt || r->walfd < 0) {}
+        else if (r->wal_txn <= c->txn) is = 0;
+        else if (!fec_read_all(r->walfd, b, VWL_REC, c->at)) is = box_g32(b + 4) == c->crc && box_g64(b + 8) == c->txn;
+    } else for (uint64_t end = r->end, k = 0; end >= 72 && k < 100000 && is < 0; k++) {      /* every trailer names the state before it */
+        if (fec_read_all(r->fd, b, 72, end - 72) || memcmp(b, "VCLT", 4) || memcmp(b + 64, "TRLCVCLV", 8) || box_g64(b + 8) != end || box_crc(b, 60) != box_g32(b + 60)) break;
+        const uint64_t gen = box_g64(b + 16), prev = box_g64(b + 24);
+        if (gen < c->gen) is = 0; else if (gen == c->gen) is = box_g32(b + 60) == c->crc;
+        if (prev >= end) break;
+        end = prev;
+    }
+    vr_free(r); return is;
+}
 static int vt_publish(const char *path, char *err, size_t errlen) {
     if (!vt_inside(path)) return edit_fail(err, errlen, "no change is open");
     return vt_tx->hold ? 0 : vt_publish_now(vt_tx, 0, err, errlen) ? -1 : 0;

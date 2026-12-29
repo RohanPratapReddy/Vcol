@@ -94,6 +94,19 @@ def column(b, n):
     return [None if nulls and nulls[k >> 3] >> (k & 7) & 1 else v for k, v in enumerate(out)]
 
 
+WIN = os.name == "nt"
+KILL = 9
+GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WIN else {}      # Windows tells Ctrl-Break only to a group
+begun = []                               # what was started and may have to be ended when a test fails
+
+
+def stop(p, how=signal.SIGINT):
+    if how == KILL:
+        p.kill()
+    else:
+        p.send_signal(signal.CTRL_BREAK_EVENT if WIN else how)
+
+
 class Fail(Exception):
     def __init__(self, code, text, rows=None):
         super().__init__("%d %s" % (code, text))
@@ -103,7 +116,8 @@ class Fail(Exception):
 
 class Service:
     def __init__(self, *folders, idle=30, env=None):
-        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(env or {})})
+        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(env or {})}, **GROUP)
+        begun.append(self.p)
         a = self.p.stdout.readline().strip()
         assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#[0-9a-f]{32}", a), a + self.p.stderr.read()
         self.code = a.split("#")[1]
@@ -129,7 +143,7 @@ class Service:
         return self.raw(("GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (path, host or self.host, extra)).encode())
 
     def end(self):
-        self.p.send_signal(signal.SIGINT)
+        stop(self.p)
         said = self.p.communicate(timeout=60)[1]
         assert self.p.returncode in (0, 9, 130) and "Sanitizer" not in said, "%d %s" % (self.p.returncode, said[:4000])
 
@@ -359,8 +373,9 @@ def rights(d):
         except Fail:
             continue
         raise AssertionError(name)
-    os.symlink("/etc", os.path.join(d, "link"))
-    fails(-4, p.open, "link/x.vcol")
+    if not WIN:
+        os.symlink("/etc", os.path.join(d, "link"))
+        fails(-4, p.open, "link/x.vcol")
     q.open("r.vcol")
     assert d not in fails(-2, q.open, "none.vcol")
     fails(-4, q.sql, "INSERT INTO t VALUES (1)")                       # a question that is not said to be a change changes nothing
@@ -1194,7 +1209,7 @@ TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts,
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:
-        with tempfile.TemporaryDirectory(prefix="vcol_app_") as d:
+        with tempfile.TemporaryDirectory(prefix="vcol_app_", ignore_cleanup_errors=WIN) as d:
             t = time.monotonic()
             d = os.path.realpath(d)
             try:
@@ -1205,7 +1220,9 @@ if __name__ == "__main__":
                 traceback.print_exc()
                 print("  FAIL  %s" % name, flush=True)
                 bad += 1
-                subprocess.run(["pkill", "-INT", "-P", str(os.getpid())])
+                for p in begun:
+                    if p.poll() is None:
+                        stop(p, KILL)
     if not sys.argv[2:]:                 # servers: a file of its own
         bad += subprocess.run([sys.executable, os.path.join(HERE, "app_net.py"), VCOL]).returncode
     sys.exit(bad != 0)

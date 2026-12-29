@@ -28,20 +28,22 @@ message Look   { uint32 file = 1; bool on = 2; }         // the page shows this 
 
 // Long work. A file that is to be read is sent by the page, piece by piece: Take gives it a number (Done.value), Part brings the bytes in their order.
 // piece: name is a folder (of mongodump) with these files, their names with / between them; their bytes follow one another, and size is the sum
-message Take   { uint32 file = 1; string name = 2; uint64 size = 3; repeated Piece piece = 4; }
+// mark: 16 random bytes, between two computers only: after a break a Take with the same ones goes on where it was; Done.json is then {"have": so many bytes are there}
+message Take   { uint32 file = 1; string name = 2; uint64 size = 3; repeated Piece piece = 4; bytes mark = 5; }
 message Piece  { string path = 1; uint64 size = 2; }
-message Part   { uint32 file = 1; uint64 take = 2; bytes data = 3; }
-// what: look, import, leave (of a take), export, backup (to folder and path), verify, vacuum. json: its settings, see work.c. One after the other in a thread of its own; answers: Progress, then Done or Fail. Cancel stops it, and then nothing has changed.
+message Part   { uint32 file = 1; uint64 take = 2; bytes data = 3; bool off = 4; }      // off: between two computers only: the rest will not come
+// what: look, import, leave (of a take), export, backup (to folder and path; the folder can be that of the server where the file is; between two computers: 1: into the folder there, 0: it comes as Bytes), verify, vacuum. json: its settings, see work.c. One after the other in a thread of its own; answers: Progress, then Done or Fail. Cancel stops it, and then nothing has changed.
 // It goes on when the page goes, except look. Jobs lists what the service still has to say something about; note is what the page wrote there for itself, JSON with "name" for the terminal, at most 4 KB.
 // Follow: from now on this question gets what the work with this number says, up to its Done or Fail; heard once, that is forgotten
 message Work   { uint32 file = 1; string what = 2; uint64 take = 3; string json = 4; uint32 folder = 5; string path = 6; string note = 7; }
 message Jobs   {}
 // Servers: all of them, and from now on Servers with id 0 whenever one is in another state. Server, do: 1 try, 2 add, 3 change (what is not given stays), 4 remove, 5 connect, 6 end the connection, 7 make a key (name, password).
-// key: Key.id; peer: the key of the server, the text of its file NAME.pub or its fingerprint. Done.json: 1: {"rights","files"}, 2 and 3: {"no"}, 7: {"key","fingerprint"}
+// key: Key.id, or "path:" and the whole path of a file NAME.key on this computer; peer: the key of the server, the text of its file NAME.pub or its fingerprint. Done.json: 1: {"rights","files"}, 2 and 3: {"no"}, 7: {"key","fingerprint"}
 message Servers {}
 message Server { uint32 do = 1; uint32 no = 2; string name = 3; string address = 4; string key = 5; string password = 6; string peer = 7; }
-// between two computers only (host.c): what became of question id of the connection with this token, which goes now if it is still there
-message Ended  { bytes token = 1; uint64 id = 2; }
+// between two computers only (host.c): what became of question id of the connection with this token, which goes now if it is still there. run, boot: what the server said when that
+// one began (24 bytes: which start of the server it was, and of its machine), so that it can look into its notes when it was started anew since
+message Ended  { bytes token = 1; uint64 id = 2; bytes run = 3; uint64 boot = 4; }
 message Follow { uint64 job = 1; }
 
 message Say {
@@ -68,8 +70,9 @@ message Table   { string database = 1; string table = 2; }
 message Changed { uint32 file = 1; repeated Table table = 2; bool other = 3; }
 // all: these are all of them; else only what is different. state: 0 off, 1 is being connected, 2 connected, 3 broken and tried again (retry_ms: when), 4 refused, 5 the key needs its password. hidden: the address is a number, which is not shown
 message Farther { repeated Far server = 1; repeated Key key = 2; bool all = 3; }
-message Far     { uint32 no = 1; string name = 2; string address = 3; bool hidden = 4; string key = 5; uint32 state = 6; string rights = 7; string text = 8; sint64 used_ms = 9; uint64 retry_ms = 10; string key_id = 12; string fingerprint = 13; }
+// rights: letters: r read, w change, p programs as well. version: what both sides know, 2: files can be saved there; key_id is not there when the key lies elsewhere
+message Far     { uint32 no = 1; string name = 2; string address = 3; bool hidden = 4; string key = 5; uint32 state = 6; string rights = 7; string text = 8; sint64 used_ms = 9; uint64 retry_ms = 10; string key_id = 12; string fingerprint = 13; uint32 version = 14; }
 message Key     { string id = 1; string name = 2; string fingerprint = 3; bool locked = 4; string folder = 5; }
-// between two computers only. Bytes: a file that was asked for, with its name first; Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished; say: its last Say; rows: it had more than that
+// between two computers only. Bytes: a file that was asked for, with its name first; Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished, 4 nobody can know, 5 a part of its commands was done; known: that in words; say: its last Say; rows: it had more than that
 message Bytes   { string path = 1; uint64 size = 2; bytes data = 3; }
-message Became  { uint32 state = 1; bytes say = 2; bool rows = 3; }
+message Became  { uint32 state = 1; bytes say = 2; bool rows = 3; string known = 4; }

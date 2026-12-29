@@ -17,9 +17,9 @@ static void wap_work_drop(Wap *a, WapWork *w) {
     wap_work_free(w);
 }
 static WapWork *wap_work_new(WapFile *f, uint64_t id, PbIn r) {
-    WapWork *w = (WapWork *)edit_xcalloc(sizeof *w); Wap *a = f->a; char *what = NULL;
-    while (pb_next(&r)) { if (r.f == 2) { free(what); what = wap_text(&r); } else if (r.f == 7 && r.v <= 4096) { free(w->note); w->note = wap_text(&r); } }
-    pthread_mutex_init(&w->mu, NULL); w->c = f->c; w->id = id; w->f = f; w->phase = ""; w->brief = !what || !strcmp(what, "look") || !strcmp(what, "leave") || (*f->who && (!strcmp(what, "export") || !strcmp(what, "backup") || !strcmp(what, "verify"))); free(what);      /* over the network files go to who asked, and to nobody else */
+    WapWork *w = (WapWork *)edit_xcalloc(sizeof *w); Wap *a = f->a; char *what = NULL; int there = 0;
+    while (pb_next(&r)) { if (r.f == 2) { free(what); what = wap_text(&r); } else if (r.f == 7 && r.v <= 4096) { free(w->note); w->note = wap_text(&r); } else if (r.f == 5) there = r.v != 0; }
+    pthread_mutex_init(&w->mu, NULL); w->c = f->c; w->id = id; w->f = f; w->phase = ""; w->brief = !what || !strcmp(what, "look") || !strcmp(what, "leave") || (*f->who && ((!there && (!strcmp(what, "export") || !strcmp(what, "backup"))) || !strcmp(what, "verify"))); free(what);      /* over the network files go to who asked, and to nobody else */
     memcpy(w->who, f->who, sizeof w->who);
     pthread_mutex_lock(&a->wm);
     w->no = ++a->works; WapWork **p = &a->work; while (*p) p = &(*p)->next;
@@ -54,6 +54,11 @@ static char *wap_work_words(const WapWork *w) {                       /* with w-
 static void wap_work_over(WapWork *w, int64_t rc, char *text, WJBuf *out, WJBuf *faults) {
     Wap *a = w->f->a; int heard; char *words = NULL;
     wap_mute(a, text);
+    if (w->f->note && !w->brief) {
+        WJBuf o = {NULL, 0, 0}; pb_num(&o, 1, w->id); const uint64_t at = pb_open(&o, rc < 0 ? 9 : 10);
+        if (rc < 0) { pb_int(&o, 1, rc); if (vk()->utf8((const uint8_t *)text, strlen(text))) pb_str(&o, 2, text); } else { if (rc) pb_int(&o, 1, rc); if (out && out->n) pb_raw(&o, 2, out->p, out->n); }
+        pb_shut(&o, at); pb_num(&o, 2, 1); wap_note_end(w->f->note, w->id, 0, faults && faults->n, o.p, o.n); free(o.p);
+    }
     pthread_mutex_lock(&w->mu);
     w->rc = rc; w->text = vu_dup(text, strlen(text)); if (out) { w->out = *out; memset(out, 0, sizeof *out); } if (faults) { w->faults = *faults; memset(faults, 0, sizeof *faults); }
     w->state = 2; w->f = NULL; w->over_at = sys_mono_ms(); heard = wap_work_tell(w); heard = w->told = (heard && !a->host_side) || w->brief;      /* over the network nobody knows what has arrived: it is kept for a while */
@@ -134,10 +139,10 @@ static int wap_take_name(const char *s) {                             /* of a fi
     for (const char *p = s;; p++) { const char *e = strchr(p, '/'); const size_t n = e ? (size_t)(e - p) : strlen(p); if (!vso_part_ok(p, n) || ++deep > 4) return 0; if (!e) return 1; p = e; }
 }
 /* a new one -> its number */
-static int64_t wap_take(WapFile *f, PbIn r, char *err, size_t errlen) {
-    char *name = NULL; uint64_t size = 0, sum = 0; int bad = 0; int64_t rc = VU_OK; WapTake *t = NULL; WapPiece *piece = NULL; uint32_t n = 0, room = 0;
+static int64_t wap_take(WapFile *f, PbIn r, WJBuf *had, char *err, size_t errlen) {      /* had: {"have"}, the bytes of it that are here from before a break */
+    const uint8_t *mark = NULL; char *name = NULL; uint64_t size = 0, sum = 0; int bad = 0; int64_t rc = VU_OK; WapTake *t = NULL; WapPiece *piece = NULL; uint32_t n = 0, room = 0;
     while (pb_next(&r)) {
-        if (r.f == 2) { free(name); bad |= !(name = wap_text(&r)); } else if (r.f == 3) size = r.v;
+        if (r.f == 2) { free(name); bad |= !(name = wap_text(&r)); } else if (r.f == 3) size = r.v; else if (r.f == 5 && r.w == 2 && r.v == 16 && *f->who) mark = r.s;
         else if (r.f == 4 && r.w == 2) {
             PbIn q = pb_in(r.s, r.v); WapPiece x = {NULL, 0};
             while (pb_next(&q)) { if (q.f == 1) { free(x.path); bad |= !(x.path = wap_text(&q)); } else if (q.f == 2) x.size = q.v; }
@@ -160,9 +165,10 @@ static int64_t wap_take(WapFile *f, PbIn r, char *err, size_t errlen) {
     for (uint32_t k = 0; k < WAP_TAKES && !t && !rc; k++) if (!f->take[k].no) t = &f->take[k];
     if (rc) {}
     else if (!t) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many files at once");
+    else if (mark && wap_take_again(f, mark, name, size, t)) { vu_f(had, "{\"have\":%llu}", VU_U(t->got)); rc = (int64_t)(t->no = ++f->taken); }
     else if (!(t->dir = tmp_name(f->path, "take")) || v9_mkdir_own(t->dir)) rc = t->dir ? VU_SYS(t->dir) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
     else {
-        t->path = vu_path(t->dir, name); t->size = size; t->folder = n != 0;
+        wap_note_take(f->note, t->dir); t->path = vu_path(t->dir, name); t->size = size; t->folder = n != 0; if (mark) { memcpy(t->mark, mark, 16); t->marked = 1; }
         if (n && v9_mkdir_own(t->path)) rc = VU_SYS(t->path);
         if (!n) { piece = (WapPiece *)edit_xcalloc(sizeof *piece); piece->path = vu_dup(t->path, strlen(t->path)); piece->size = size; n = 1; }
         else for (uint32_t k = 0; k < n; k++) { char *q = vu_path(t->path, piece[k].path); free(piece[k].path); piece[k].path = q; }
@@ -177,19 +183,20 @@ static int64_t wap_take(WapFile *f, PbIn r, char *err, size_t errlen) {
     free(piece); free(name); return rc;
 }
 static int wap_part(WapFile *f, PbIn r, char *err, size_t errlen) {
-    uint64_t no = 0, n = 0; const uint8_t *p = NULL; int rc = VU_OK;
-    while (pb_next(&r)) { if (r.f == 2 && !r.w) no = r.v; else if (r.f == 3 && r.w == 2) { p = r.s; n = r.v; } }
+    uint64_t no = 0, n = 0; const uint8_t *p = NULL; int rc = VU_OK, off = 0;
+    while (pb_next(&r)) { if (r.f == 2 && !r.w) no = r.v; else if (r.f == 4 && !r.w) off = r.v != 0; else if (r.f == 3 && r.w == 2) { p = r.s; n = r.v; } }
     if (r.bad) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
     pthread_mutex_lock(&f->mu);
     WapTake *t = wap_take_of(f, no);
     if (!t) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "this file is not being sent");
+    else if (off && *f->who) { wap_take_free(t); n = 0; }              /* the rest will not come */
     else if (n > t->size - t->got) rc = vu_fail(err, errlen, VU_E_ARG, "more than was said");
     while (!rc && n) {                                                /* one piece may hold the end of a file and the beginning of the next */
         if (!t->f) { rc = vu_fail(err, errlen, VU_E_IO, "the file could not be written"); break; }
         const uint64_t m = n < t->left ? n : t->left;
-        if (fwrite(p, 1, (size_t)m, t->f) != m) { rc = VU_SYS(t->path); break; }
+        if (fwrite(p, 1, (size_t)m, t->f) != m) { rc = VU_SYS(t->path); t->marked = 0; break; }
         p += m; n -= m; t->got += m;
-        if (!(t->left -= m)) { FILE *q = t->f; t->f = NULL; if (fclose(q)) rc = VU_SYS(t->path); else rc = wap_take_on(t, err, errlen); }
+        if (!(t->left -= m)) { FILE *q = t->f; t->f = NULL; if (fclose(q)) rc = VU_SYS(t->path); else rc = wap_take_on(t, err, errlen); if (rc) t->marked = 0; }
     }
     pthread_mutex_unlock(&f->mu);
     return rc;
@@ -613,8 +620,9 @@ static void wap_work(WapLane *l, const WapJob *job) {
     else if (!strcmp(what, "leave")) { if (k) { pthread_mutex_lock(&l->f->mu); wap_take_free(k); pthread_mutex_unlock(&l->f->mu); } }
     else if (!l->f->line && (rc = wap_open(l, err, sizeof err))) {}
     else {
-        v9_work = &w;
-        const int in = !strcmp(what, "look") || !strcmp(what, "import"), to = !strcmp(what, "export") || !strcmp(what, "backup"), far = l->f->line && strcmp(what, "look"), host = *l->f->who != 0;
+        v9_work = &w; if (l->f->note && (!strcmp(what, "import") || !strcmp(what, "vacuum"))) wap_note_begin(l->f->note, job->id, 1, 1, l->f->path, NULL);
+        if (k && !strcmp(what, "import")) k->marked = 0;              /* it is needed only once */
+        const int in = !strcmp(what, "look") || !strcmp(what, "import"), to = !strcmp(what, "export") || !strcmp(what, "backup"), far = l->f->line && strcmp(what, "look"), whose = *l->f->who != 0, stays = whose && to && folder == 1, host = whose && !stays;      /* stays: into the folder here, though it was asked from afar */
         if (in && !whole) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, k ? "the file has not come in whole" : "this file is not here any more: choose it again");
         else if (far) rc = wap_far_work(l, job, &t, k, what, json, rel, folder, &out, &faults, err, sizeof err);
         else if (in) {
@@ -625,10 +633,12 @@ static void wap_work(WapLane *l, const WapJob *job) {
             { char *p = vu_join(k->dir, "/"); vso_hide(err, p); free(p); }
         } else if (to) {
             char *aside = NULL; const int whole = *what == 'b' || (wap_flag(&j, top, "all") && ov_get(&j, top, "format") >= 0 && ov_is(&j, ov_get(&j, top, "format"), "vcol"));
-            if (!rel || !*rel || (host ? !vso_part_ok(rel, strlen(rel)) : folder >= a->nfolder)) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
-            else if (host && whole && (rc = vdb_whole_file(l->f->path, l->f->who, err, sizeof err))) {}      /* it would be all of the file, byte by byte */
+            if (!rel || !*rel || (host ? !vso_part_ok(rel, strlen(rel)) : !stays && folder >= a->nfolder)) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
+            else if (whose && whole && (rc = vdb_whole_file(l->f->path, l->f->who, err, sizeof err))) {}      /* it would be all of the file, byte by byte */
             else if (host && !(aside = wap_aside(l->f->path, err, sizeof err))) rc = VU_E_IO;
-            else if (!(rc = vso_path(host ? aside : a->folder[folder].root, rel, strlen(rel), 1, &path, err, sizeof err))) {
+            else if (aside && (wap_note_take(l->f->note, aside), 0)) {}
+            else if (!(rc = vso_path(stays ? l->f->root : host ? aside : a->folder[folder].root, rel, strlen(rel), 1, &path, err, sizeof err))) {
+                if (stays && l->f->note) wap_note_begin(l->f->note, job->id, 1, 1, l->f->path, path);
                 if (*what == 'e') rc = wap_export(&t, path, rel, &j, top, &out, err, sizeof err);
                 else if (!wap_ends(path, ".vcol")) rc = vu_fail(err, sizeof err, VU_E_ARG, "the name has to end with .vcol");
                 else if (vu_exists(path)) rc = vu_fail(err, sizeof err, VU_E_EXISTS, "%s: it exists already", rel);
@@ -638,7 +648,7 @@ static void wap_work(WapLane *l, const WapJob *job) {
                 if (!rc && host) { WapGive g = {job->w, &l->stop, {NULL, 0, 0}, (uint8_t *)edit_xmalloc(256 << 10)}; rc = wap_give_files(&g, path, rel, 5, err, sizeof err); free(g.b); free(g.o.p); }
             }
             if (aside) { if (rc < 0) { char *p = vu_join(aside, "/"); vso_hide(err, p); free(p); } wap_sweep(aside, 5); free(aside); }
-        } else if (!strcmp(what, "verify")) { if (!(rc = host ? vdb_whole_file(l->f->path, l->f->who, err, sizeof err) : VU_OK) && !(rc = wap_next(&t, "read", 0, err, sizeof err))) rc = vdb_verify(l->d, NULL, &out, err, sizeof err); }
+        } else if (!strcmp(what, "verify")) { if (!(rc = whose ? vdb_whole_file(l->f->path, l->f->who, err, sizeof err) : VU_OK) && !(rc = wap_next(&t, "read", 0, err, sizeof err))) rc = vdb_verify(l->d, NULL, &out, err, sizeof err); }
         else if (!strcmp(what, "vacuum")) { if (!(rc = wap_next(&t, "write", 0, err, sizeof err))) rc = vdb_vacuum(l->d, NULL, err, sizeof err); }
         else rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "there is no such work");
         v9_work = NULL;

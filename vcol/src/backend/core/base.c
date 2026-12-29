@@ -392,6 +392,11 @@ typedef struct { const volatile int *stop; void (*tell)(void *ctx, uint64_t done
 static V9_THREAD_LOCAL V9Work *v9_work;
 static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w) return 0; if (w->tell) w->tell(w->ctx, done, total); return v9_told(w->stop); }      /* 1: end it */
 
+/* ---- which commit this will be: told on the thread that commits, right before the bytes are written that make it count (db/db.c), so that it can be looked up after a crash (vd_became).
+ * at: its record in the WAL; 0: a trailer of the file. again: the one before it once more, moved from the WAL into the file. c NULL: something else was written that cannot be looked up */
+typedef struct { uint64_t gen, salt, txn, at, ino; uint32_t crc; int again; } V9Commit;
+static V9_THREAD_LOCAL struct { void (*f)(void *ctx, const char *file, const V9Commit *c); void *ctx; const char *file; int again; } v9_heed;      /* file, again: for vr_write */
+
 /* ---- options */
 const double W5_NS[256] = {[V5_ZSTD] = 1.0, [V5_ANS] = 5.5, [V5_MARKOV] = 6.5, [V5_PLANES] = .4, [V5_DELTA] = .5, [V5_ADD] = .1, [V5_DICT] = .3, [V5_BITS] = .25,
                            [V5_RUNS] = .4, [V5_PREDICT] = 1.0, [V5_SCALE] = .3, [V5_GSRVQ] = 10.0, [V5_HUFFMAN] = 1.3, [V5_RANGE] = 31.0, [V5_COPY] = .5,

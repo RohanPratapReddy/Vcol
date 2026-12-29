@@ -50,8 +50,11 @@ void vso_link_close(void *link);
 
 /* the list, one client a line; what stands behind # is a remark:
  *     FINGERPRINT RIGHTS [FOLDER]        3f..e1 rw sales        only the folder sales of the one that is served
- * RIGHTS: r read (list, get, tasks that change nothing), w change (tasks), u send files, f follow a database as a live copy; - none.
- * On POSIX nobody else may be able to write to the file. It is looked at again every two seconds: who is taken out can ask for nothing more; a copy that follows ends with its connection */
+ * RIGHTS: r read (list, get, tasks that change nothing), w change (tasks), u send files, f follow a database as a live copy,
+ *     p programs: from the database app also change, approve and run the programs and commands that stand in the files (only together with w). What is approved is approved for this account of the server,
+ *     so for all who use these files there: give p only to those who may decide what runs on this computer; - none.
+ * With w the database app can also save exports and copies in the folder.
+ * On POSIX nobody else may be able to write to the file. It is looked at again every second or two: who is taken out can ask for nothing more; a copy that follows ends with its connection */
 typedef struct {
     const char *address;                                              /* NULL: VSO_HERE, this machine only */
     const char *folder;                                               /* only names .vcol .vcolx .lku .sig in it are seen; no links, no hidden names */
