@@ -1612,6 +1612,11 @@ static XCtx qx_ctx(QRun *r, const QFrame *f, XMem *m) {
     c.mem = m; c.now_us = r->now; c.call = qx_call; c.own = (void *)(uintptr_t)f; c.run = r; c.err = r->err; c.errlen = r->errlen; c.lam = r->lam; c.stop = qx_stopped; c.why = &r->none;
     return c;
 }
+/* for add-ons (utils/addons/media.c): the file that a command reads, for whom, and whether it came over the network */
+static void x_where(const XCtx *c, const char **file, const char **account, int *far) {
+    const QRun *r = (const QRun *)c->run; *file = *account = NULL; *far = 0; if (!r || !r->d) return;
+    *file = r->d->file; *account = r->d->user ? r->d->user : r->d->ident; *far = r->d->no_files;
+}
 /* a value as bytes that are the same for equal values. near: also for numbers that are only equal as floats; then the hits are tested again */
 static void qk_put(WJBuf *b, const XVal *a, int near) {
     uint8_t t = a->t;

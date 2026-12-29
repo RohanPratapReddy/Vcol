@@ -16,6 +16,8 @@
  *
  *   net.c      net: files on another machine                                         sets.c     partitions: tables cut into many files
  *
+ * addon, decoders that users bring along, is in ../utils/cmd/addon.c.
+ *
  * query, sql, doc, key and shell are a program of their own, db/cli. It is linked in, and db/cli/cli.h is all that this one knows of it.
  *
  * Text from files can hold bytes that change a terminal. Everything that goes to one passes c_clean first. */

@@ -841,7 +841,7 @@ static double xvi_mix(int way, double a, double b) {
 /* q (one place of p, 4 numbers r g b a in 0 .. 1) laid over d of the picture g */
 static void xvi_over(const XGim *g, double *d, const double q[3], double alpha) {
     const uint32_t ch = xi_colours(g); const double under = ch != g->ch ? d[ch] / g->top : 1, sum = alpha + under * (1 - alpha); if (alpha <= 0) return;
-    for (uint32_t k = 0; k < ch; k++) { const double x = ch == 1 ? 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2] : q[k]; d[k] = (x * g->top * alpha + d[k] * under * (1 - alpha)) / sum; }
+    for (uint32_t k = 0; k < ch; k++) { const double x = ch == 1 ? q[0] == q[1] && q[1] == q[2] ? q[0] : 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2] : q[k]; d[k] = (x * g->top * alpha + d[k] * under * (1 - alpha)) / sum; }
     if (ch != g->ch) d[ch] = sum * g->top;
 }
 static void xvi_unit(const XGim *g, const double *p, double q[4]) { for (uint32_t k = 0; k < 3; k++) q[k] = p[g->ch < 3 ? 0 : k] / g->top; q[3] = g->ch == 2 || g->ch == 4 ? p[g->ch - 1] / g->top : 1; }

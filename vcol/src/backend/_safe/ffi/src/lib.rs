@@ -10,6 +10,9 @@ use std::sync::{Arc, OnceLock};
 use vcol_safe::aead::{version, Sealed, START_LEN};
 use vcol_safe::{boxes, reader, Error, Limits, OpenOptions, PartsFile, Password, ProvenFile, PublicKey, SafeBox, SafeFile, Seal, SealKey, SealedFile, SetSeal, Signed};
 
+/// The port for add-ons, so that its functions are in this library too. utils/addons/addons.h declares them for C.
+pub use vcol_addons::ffi as addons;
+
 /// SHA-256 of the byte `tag`, unless it is negative, and `n` bytes at `p` behind it into 32 bytes at `out`.
 pub type Hasher = unsafe extern "C" fn(tag: c_int, p: *const u8, n: usize, out: *mut u8);
 

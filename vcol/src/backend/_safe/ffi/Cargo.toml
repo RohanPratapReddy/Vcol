@@ -11,3 +11,4 @@ crate-type = ["staticlib", "rlib"]             # rlib: for crates/vcol-sys
 
 [dependencies]
 vcol-safe = { version = "0.1.0", path = "..", default-features = false, features = ["aead"] }
+vcol-addons = { version = "0.1.0", path = "../addons" }                  # decoders that users bring along

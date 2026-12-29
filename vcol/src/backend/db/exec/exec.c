@@ -623,6 +623,7 @@ static int xf_now(XCtx *c, const XVal *a, uint32_t n, int unit, XVal *o) {     /
 #include "codecs/mp3.c"
 #include "codecs/vorbis.c"
 #include "codecs/feed.c"
+#include "../../utils/addons/media.c"      /* what is not read here may be read by an add-on */
 #include "codecs/entry.c"
 #include "codecs/raw.c"
 #include "vision.c"

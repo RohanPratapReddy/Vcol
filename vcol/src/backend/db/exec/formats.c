@@ -431,6 +431,7 @@ static int xfo_chunk(const uint8_t *p, uint64_t n, uint64_t *at, const uint8_t *
 /* codecs/entry.c: films */
 static int xk_film(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *f, int64_t from, int64_t to, int64_t step, XGim *o);
 static int xk_raw(XCtx *c, const uint8_t *p, uint64_t n, XGim *o);
+static int xad_picture(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *i, XGim *o);      /* utils/addons/media.c: -3 when there is no add-on for it */
 static int xfo_webp(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *f, XGim *o) {
     const int film = f->kind == XG_VIDEO; const uint32_t many = film ? (uint32_t)f->frames : 1; uint64_t at = 12, b, len; const uint8_t *name; uint32_t k = 0;
     if (!f->w || !f->h || f->frames > n / 16 + 1) return -1;
@@ -444,7 +445,7 @@ static int xfo_webp(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *f, XGim
             while (!have && xfo_chunk(p, b + len, &in, &name, &from, &size)) have = !memcmp(name, "VP8L", 4) || !memcmp(name, "VP8 ", 4);
             if (!have) return -1;
         } else if (memcmp(name, "VP8L", 4) && memcmp(name, "VP8 ", 4)) continue;
-        if (name[3] != 'L') { x_no(c, VU_E_UNSUPPORTED, "this WebP picture is packed with loss (VP8), which is not read here; its size can be asked for"); return -2; }
+        if (name[3] != 'L') { const int rc = f->frames > 1 ? -3 : xad_picture(c, p, n, f, o); if (rc != -3) return rc; x_no(c, VU_E_UNSUPPORTED, "this WebP picture is packed with loss (VP8), which is not read here; its size can be asked for"); return -2; }
         uint32_t *px = xfo_vp8l(p + from, size, &w, &h, &alpha); if (!px) return -1;
         if (x + w > f->w || y + h > f->h) { free(px); return -1; }
         for (uint32_t i = 0; i < h; i++) for (uint32_t j = 0; j < w; j++) {
@@ -1009,7 +1010,7 @@ static void xfo_webp_film(const uint8_t *p, uint64_t n, XgInfo *o) {
 static int xfo_picture(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *f, XGim *o) {
     const char *t = f->format;
     if (!strcmp(t, "avi")) return xfo_avi(c, p, n, f, o);
-    if (!strcmp(t, "heic") || !strcmp(t, "avif")) return -3;         /* no decoder for them is part of Vcol */
+    if (!strcmp(t, "heic") || !strcmp(t, "avif")) return xad_picture(c, p, n, f, o);      /* no decoder for them is part of Vcol */
     if (!f->w || !f->h) return -1;
     if (f->codec && !strcmp(f->codec, "sensor")) return xk_raw(c, p, n, o);
     return !strcmp(t, "tiff") ? xfo_tiff(c, p, n, o) : !strcmp(t, "webp") ? xfo_webp(c, p, n, f, o) : !strcmp(t, "qoi") ? xfo_qoi(c, p, n, f, o) : !strcmp(t, "tga") ? xfo_tga(c, p, n, f, o) : f->kind == XG_VIDEO ? xk_film(c, p, n, f, 0, INT64_MAX, 1, o) : -3;

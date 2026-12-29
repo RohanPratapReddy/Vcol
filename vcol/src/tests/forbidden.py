@@ -21,7 +21,10 @@ OTHER = {".rs": re.compile(r"\bprocess::Command\b|\bCommand::new\b|\blibc::(?:ex
 MAY = {("backend", "docker.c"): "a program of its own, no part of the library: starts the program vcol in a container", ("crates", "build.rs"): "compiles the library when the crate is built", ("py", "setup.py"): "builds the package", ("py", "libzstd.py"): "builds zstd for wheels"}
 # exact names in exact files: the locked process that unpacks files from others (SPEC-SAFE) is the program vcol itself, which the caller names; the other is what its filter forbids
 # and vcol app opens the browser with the address it has just made (the user, 2026-12-28: the ban is on running what is stored in a file). That is in the program, not in the library
-MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteW")}
+# add-ons (the user, 2026-12-29): decoders that the owner of the account has registered by hand, never anything that a file names. The port in Rust starts only the program vcol; that one sets the locks
+# and becomes the add-on. launch.c is in the program too, not in the library
+MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteW"),
+            ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW")}
 MAY_ASK = {"posix_spawn"}                                               # so the library asks the system for it; the sources above say that nobody else does
 SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",
            "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"}

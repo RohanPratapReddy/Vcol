@@ -379,7 +379,7 @@ static int xnn_norm(Xnn *N, const XnnNode *q, int kind, XnnT *o) {    /* 0 batch
 static int xnn_softmax(Xnn *N, const XnnNode *q, int logs, XnnT *o) {
     const XnnT *x = xnn_in(N, q, 0); uint32_t axis; if (!x || x->kind != 1 || xnn_axis(N, xnn_whole(q, "axis", N->opset >= 13 ? -1 : 1), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network needs fractions", N->at);
     if (xnn_make(N, o, 1, x->nd, x->s)) return -1;
-    const uint64_t n = N->opset >= 13 ? (uint64_t)(x->nd ? x->s[axis] : 1) : xnn_prod(x->s, axis, x->nd), in = N->opset >= 13 ? xnn_prod(x->s, axis + 1, x->nd) : 1, out = n * in ? x->n / (n * in) : 0;
+    const uint64_t n = N->opset >= 13 ? (uint64_t)(x->nd ? x->s[axis] : 1) : xnn_prod(x->s, axis, x->nd), in = N->opset >= 13 ? xnn_prod(x->s, axis + 1, x->nd) : 1, out = n && in ? x->n / (n * in) : 0;
     for (uint64_t i = 0; i < out; i++) for (uint64_t j = 0; j < in; j++) {
         const float *p = x->f + i * n * in + j; float *r = o->f + i * n * in + j, top = -INFINITY; double s = 0; for (uint64_t k = 0; k < n; k++) if (p[k * in] > top) top = p[k * in];
         for (uint64_t k = 0; k < n; k++) s += exp((double)(p[k * in] - top));
@@ -429,7 +429,7 @@ static int xnn_best(Xnn *N, const XnnNode *q, int least, XnnT *o) {    /* ArgMax
     const XnnT *x = xnn_in(N, q, 0); uint32_t axis, nd = 0; int64_t s[XNN_DIMS] = {0}; if (!x || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
     const int keep = xnn_whole(q, "keepdims", 1) != 0, late = xnn_whole(q, "select_last_index", 0) != 0; for (uint32_t k = 0; k < x->nd; k++) if (k != axis || keep) s[nd++] = k == axis ? 1 : x->s[k];
     if (xnn_make(N, o, 2, nd, s)) return -1;
-    const uint64_t in = xnn_prod(x->s, axis + 1, x->nd), n = x->nd ? (uint64_t)x->s[axis] : 1, out = n * in ? x->n / (n * in) : 0;
+    const uint64_t in = xnn_prod(x->s, axis + 1, x->nd), n = x->nd ? (uint64_t)x->s[axis] : 1, out = n && in ? x->n / (n * in) : 0;
     for (uint64_t i = 0; i < out; i++) for (uint64_t j = 0; j < in; j++) { uint64_t b = 0; double t = xnn_num(x, i * n * in + j); for (uint64_t k = 1; k < n; k++) { const double u = xnn_num(x, (i * n + k) * in + j); if (least ? u < t || (late && u == t) : u > t || (late && u == t)) { t = u; b = k; } } o->i[i * in + j] = (int64_t)b; }
     return 0;
 }
@@ -807,6 +807,12 @@ static int xnn_detect(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {   
     XGim g = {0}; Xnn N; XnnWish w; WJBuf found = {0}, b = {0}; double f[2], off[2]; int64_t side[2]; int raw = 1; (void)how; XEA_NULL(o)
     if (a[1].t != XV_BYTES) return x_no(c, VU_E_DATA, "a network as an ONNX file was expected");
     if (xg_picture(c, a, &g)) return -1;
+    const char *other = xad_model(a[1].v.p, a[1].n);                 /* a network that is no ONNX file: for an add-on, if there is one */
+    char no[200] = "";
+    if (other && !vcol_addons_ready(no, sizeof no) && vcol_addon_here(VCOL_ADDON_DETECT, other)) {
+        if (n > 2 && a[2].t != XV_NULL) return x_no(c, VU_E_UNSUPPORTED, "wishes are for ONNX files: an add-on finds things in this network, and it takes none");
+        const int rc = xad_detect(c, &g, a[1].v.p, a[1].n, other, o); if (rc != -3) return rc ? -1 : 0;
+    }
     memset(&N, 0, sizeof N); int rc = xnn_wish(c, n > 2 ? &a[2] : NULL, &w); if (!rc) rc = xnn_load(c, a[1].v.p, a[1].n, &N);
     if (!rc && !N.nask) rc = x_no(c, VU_E_DATA, "the network takes no input");
     if (!rc) rc = xnn_picture(&N, &g, &w, f, off, side);

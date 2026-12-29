@@ -4,6 +4,8 @@ use std::os::raw::{c_char, c_int, c_void};
 
 // vcol.c calls them
 pub use vcol_safe_ffi::{vcol_safe_check, vcol_safe_parts_close, vcol_safe_parts_open, vcol_safe_parts_read, vcol_safe_reveal, vcol_safe_unseal, vcol_safe_unseal_with};
+#[doc(hidden)]
+pub use vcol_safe_ffi::addons;
 
 #[repr(C)]
 pub struct VuLimits {

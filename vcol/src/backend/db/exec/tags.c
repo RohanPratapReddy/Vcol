@@ -222,7 +222,7 @@ static const uint8_t *xta_inside(const uint8_t *p, uint64_t n, const char *want,
 static const char *const xta_atoms[][2] = {{"\251nam", "title"}, {"\251ART", "artist"}, {"\251alb", "album"}, {"aART", "album_artist"}, {"\251gen", "genre"}, {"\251day", "date"}, {"\251wrt", "composer"}, {"\251cmt", "comment"}, {"cprt", "copyright"}, {"\251too", "encoder"}, {"\251lyr", "lyrics"}, {"desc", "description"}, {"\251grp", "grouping"}, {"tvsh", "show"}};
 /* the name of an item with a name of its own whose value is a text; NULL: it is something else, and stays as it is */
 static const uint8_t *xta_mp4_own(const uint8_t *b, uint64_t m, uint64_t *len) {
-    uint64_t k, z; const uint8_t *d = xta_inside(b, m, "data", &k), *own = xta_inside(b, m, "name", &z);
+    uint64_t k = 0, z = 0; const uint8_t *d = xta_inside(b, m, "data", &k), *own = xta_inside(b, m, "name", &z);
     if (!d || k < 8 || xg_b32(d) != 1 || !own || z < 5 || z > 67) return NULL;
     *len = z - 4; return own + 4;
 }
@@ -275,6 +275,7 @@ static void xta_read_png(const uint8_t *p, uint64_t n, XtaTags *t) {
         xta_add(t, name, nn, w.p, w.n); free(w.p); free(room);
     }
 }
+static int xad_tags(XCtx *c, const uint8_t *p, uint64_t n, XVal *o);      /* utils/addons/media.c: -3 when there is no add-on for it */
 static XtaTags *xta_read(XCtx *c, const uint8_t *p, uint64_t n) {    /* free with xta_free */
     XtaTags *t = (XtaTags *)calloc(1, sizeof *t); if (!t) { x_big(c); return NULL; }
     if (xg_is(p, n, 0, "fLaC")) xta_read_flac(p, n, t);
@@ -626,7 +627,7 @@ static int xta_write(XCtx *c, const uint8_t *p, uint64_t n, const XtaTags *t, XV
 
 /* ---------------------------------------------------------------- streams and packets */
 
-typedef struct { uint32_t id, type, w, h, ch, bits; double rate, unit, length, fps; const char *codec; char lang[4]; const uint8_t *stts, *ctts, *stsc, *stsz, *stco, *stss; uint64_t nstts, nctts, nstsc, nstsz, nstco, nstss; int wide; const uint8_t *entry, *conf; uint64_t nentry, nconf; } XtaTrack;      /* type 1 pictures, 2 sound, 3 something else; unit: ticks in a second; entry: how MP4 describes the packing; conf: what the decoder has to know first */
+typedef struct { uint32_t id, type, w, h, ch, bits; double rate, unit, length, fps; const char *codec; char lang[4]; const uint8_t *stts, *ctts, *stsc, *stsz, *stco, *stss; uint64_t nstts, nctts, nstsc, nstsz, nstco, nstss; int wide; const uint8_t *entry, *conf; uint64_t nentry, nconf; double start, lasts; } XtaTrack;      /* start: the second of the track at which it begins to count (edit list, codec delay); lasts: for how long, 0 unknown;  type 1 pictures, 2 sound, 3 something else; unit: ticks in a second; entry: how MP4 describes the packing; conf: what the decoder has to know first */
 enum { XTA_TRACKS = 64 };
 /* one entry of MP4's list of descriptions: the box with the settings of the decoder. For sound in the way of ES descriptors: what is inside */
 static void xta_settings(XtaTrack *r) {
@@ -647,15 +648,24 @@ static void xta_settings(XtaTrack *r) {
 }
 static uint32_t xta_mp4_tracks(const uint8_t *p, uint64_t n, XtaTrack *t) {
     uint64_t m = 0, at = 0, k, q, z; const uint8_t *moov = xta_inside(p, n, "moov", &m), *name, *b, *d; uint32_t many = 0; if (!moov) return 0;
-    const uint64_t all = m;
+    const uint64_t all = m; const uint8_t *mv = xta_inside(moov, all, "mvhd", &k); const double ticks = mv && k >= 24 ? xg_b32(mv + (mv[0] == 1 ? 20 : 12)) : 0;
     while (many < XTA_TRACKS && xta_box(moov, all, &at, &name, &b, &m)) {
         if (memcmp(name, "trak", 4)) continue;
         XtaTrack *r = &t[many]; memset(r, 0, sizeof *r); r->type = 3; r->codec = "other"; r->unit = 1; r->id = many;
+        const uint8_t *el = xta_inside(b, m, "edts", &k); if (el) el = xta_inside(el, k, "elst", &k); int64_t begins = 0; double shown = 0;
+        if (el && k >= 8) {                                          /* what of the track is shown: the first part that is no gap. Films in several parts are read from there to their end */
+            const int wide = el[0] == 1; const uint64_t w = wide ? 20 : 12, parts = xg_b32(el + 4) < (k - 8) / w ? xg_b32(el + 4) : (k - 8) / w; uint64_t e = 0;
+            #define XTA_FROM(e) (wide ? (int64_t)xg_b64(el + 16 + w * (e)) : (int64_t)(int32_t)xg_b32(el + 12 + w * (e)))
+            while (e < parts && XTA_FROM(e) < 0) e++;
+            if (e < parts) { begins = XTA_FROM(e); if (e + 1 == parts && ticks > 0) shown = (wide ? (double)xg_b64(el + 8 + w * e) : (double)xg_b32(el + 8 + w * e)) / ticks; }
+            #undef XTA_FROM
+        }
         if (!(b = xta_inside(b, m, "mdia", &m))) continue;
         if ((d = xta_inside(b, m, "mdhd", &k)) && k >= 24) {
             const int wide = d[0] == 1; if (wide && k < 36) continue;
             r->unit = xg_b32(d + (wide ? 20 : 12)); r->length = wide ? (double)xg_b64(d + 24) : (double)xg_b32(d + 16); const uint32_t l = xg_b16(d + (wide ? 32 : 20));
             if (!(r->unit > 0)) r->unit = 1;
+            r->start = (double)begins / r->unit; r->lasts = shown;
             for (int i = 0; i < 3; i++) r->lang[i] = (char)(96 + (l >> (10 - 5 * i) & 31));
             for (int i = 0; i < 3; i++) if (r->lang[i] < 'a' || r->lang[i] > 'z') r->lang[0] = 0;
         }
@@ -682,7 +692,7 @@ static uint32_t xta_mp4_tracks(const uint8_t *p, uint64_t n, XtaTrack *t) {
     return many;
 }
 typedef struct { double pts, dts, len; uint64_t at, size; int key; } XtaPacket;
-typedef struct { XtaPacket *v; uint64_t n, cap, most; } XtaPackets;
+typedef struct { XtaPacket *v; uint64_t n, cap, most; double surplus; } XtaPackets;      /* surplus: seconds that the encoder has added at the end */
 static int xta_packet(XtaPackets *k, const XtaPacket *q) {           /* 1: enough */
     if (k->n == k->most) return 1;
     if (k->n == k->cap) { const uint64_t cap = k->cap * 2 + 1024; XtaPacket *v = (XtaPacket *)realloc(k->v, (size_t)cap * sizeof *v); if (!v) return 1; k->v = v; k->cap = cap; }
@@ -722,16 +732,18 @@ static uint32_t xta_mkv(const uint8_t *p, uint64_t n, XtaTrack *t, uint32_t want
         case 0x2AD7B1: unit = xg_ebml_number(b, len, 0); break;
         case 0xD7: r->id = (uint32_t)xg_ebml_number(b, len, 0); break;
         case 0x83: { const double v = xg_ebml_number(b, len, 0); r->type = v == 1 ? 1 : v == 2 ? 2 : 3; break; }
-        case 0x86: { static const char *const w[][2] = {{"V_VP8", "vp8"}, {"V_VP9", "vp9"}, {"V_AV1", "av1"}, {"V_MPEG4/ISO/AVC", "h264"}, {"V_MPEGH/ISO/HEVC", "hevc"}, {"V_MJPEG", "mjpeg"}, {"A_OPUS", "opus"}, {"A_VORBIS", "vorbis"}, {"A_AAC", "aac"}, {"A_FLAC", "flac"}, {"A_PCM", "pcm"}, {"A_AC3", "ac3"}, {"A_MPEG/L3", "mp3"}, {"S_TEXT", "text"}}; for (size_t i = 0; i < sizeof w / sizeof *w; i++) if (xg_is(b, len, 0, w[i][0])) r->codec = w[i][1]; break; }
+        case 0x86: { static const char *const w[][2] = {{"V_VP8", "vp8"}, {"V_VP9", "vp9"}, {"V_AV1", "av1"}, {"V_MPEG4/ISO/AVC", "h264"}, {"V_MPEGH/ISO/HEVC", "hevc"}, {"V_MJPEG", "mjpeg"}, {"V_UNCOMPRESSED", "raw"}, {"A_OPUS", "opus"}, {"A_VORBIS", "vorbis"}, {"A_AAC", "aac"}, {"A_FLAC", "flac"}, {"A_PCM", "pcm"}, {"A_AC3", "ac3"}, {"A_MPEG/L3", "mp3"}, {"S_TEXT", "text"}}; for (size_t i = 0; i < sizeof w / sizeof *w; i++) if (xg_is(b, len, 0, w[i][0])) r->codec = w[i][1]; break; }
         case 0x22B59C: memcpy(r->lang, b, (size_t)(len < 3 ? len : 3)); break;
         case 0x23E383: { const double ns = xg_ebml_number(b, len, 0); if (ns > 0 && r->type == 1) r->fps = 1e9 / ns; break; }
         case 0x63A2: r->conf = b; r->nconf = len; break;
+        case 0x56AA: r->start = xg_ebml_number(b, len, 0) / 1e9; break;      /* what the decoder gives before the sound begins */
         case 0xB0: r->w = (uint32_t)xg_ebml_number(b, len, 0); break;
         case 0xBA: r->h = (uint32_t)xg_ebml_number(b, len, 0); break;
         case 0xB5: r->rate = xg_ebml_number(b, len, 1); break;
         case 0x9F: r->ch = (uint32_t)xg_ebml_number(b, len, 0); break;
         case 0xE7: cluster = xg_ebml_number(b, len, 0); break;
         case 0xFB: if (group && k && k->n >= group) k->v[k->n - 1].key = 0; break;      /* it needs another picture */
+        case 0x75A2: if (group && k && k->n >= group && len && len <= 8) { int64_t v = b[0] & 128 ? -1 : 0; for (uint64_t z = 0; z < len; z++) v = (int64_t)((uint64_t)v << 8 | b[z]); k->surplus = v > 0 ? (double)v / 1e9 : 0; } break;
         case 0x9B: if (group && k && k->n >= group) k->v[k->n - 1].len = xg_ebml_number(b, len, 0) * unit / 1e9; break;
         case 0xA3: case 0xA1: {
             uint64_t z = 0; const uint64_t no = xg_vint(b, len, &z, 0); if (!k || no != want || len - z < 3) break;
@@ -802,6 +814,7 @@ static int xta_ask(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {
     }
     case XTA_TAGS: case XTA_COVER: {
         XtaTags *t = xta_read(c, p, N); if (!t) return -1;
+        if (how == XTA_TAGS && !t->n) { const int rc = xad_tags(c, p, N, o); if (rc != -3) { xta_free(t); return rc ? -1 : 0; } }
         if (how == XTA_COVER) { const int rc = t->cover ? xv_copy(c, XV_BYTES, t->cover, t->ncover, o) : 0; xta_free(t); return rc; }
         vu_s(&b, "{"); for (uint32_t q = 0; q < t->n; q++) { if (q) vu_s(&b, ","); xta_quote(&b, (const uint8_t *)t->t[q].name, strlen(t->t[q].name)); vu_s(&b, ":"); xta_quote(&b, t->t[q].v.p, t->t[q].v.n); }
         vu_s(&b, "}"); xta_free(t); return xv_buf(c, XV_JSON, &b, o);

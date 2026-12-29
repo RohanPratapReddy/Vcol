@@ -52,7 +52,7 @@ if(MSVC)
 else()
     set(VCOL_SAFE_LIB "${VCOL_SAFE_LIB}/libvcol_safe_ffi.a")
 endif()
-file(GLOB VCOL_SAFE_SOURCES CONFIGURE_DEPENDS "${VCOL_SAFE_DIR}/src/*.rs" "${VCOL_SAFE_DIR}/ffi/src/*.rs" "${VCOL_SAFE_DIR}/Cargo.*" "${VCOL_SAFE_DIR}/ffi/Cargo.toml")
+file(GLOB VCOL_SAFE_SOURCES CONFIGURE_DEPENDS "${VCOL_SAFE_DIR}/src/*.rs" "${VCOL_SAFE_DIR}/ffi/src/*.rs" "${VCOL_SAFE_DIR}/addons/src/*.rs" "${VCOL_SAFE_DIR}/addons/Cargo.toml" "${VCOL_SAFE_DIR}/Cargo.*" "${VCOL_SAFE_DIR}/ffi/Cargo.toml")
 add_custom_command(OUTPUT "${VCOL_SAFE_LIB}" COMMAND ${CARGO} ${VCOL_SAFE_ARGS} DEPENDS ${VCOL_SAFE_SOURCES} VERBATIM)
 # not named vcol_safe_ffi: the installed package would take the name of the library for this target
 add_custom_target(vcol_safe_build DEPENDS "${VCOL_SAFE_LIB}")

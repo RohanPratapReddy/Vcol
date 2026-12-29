@@ -1,0 +1,19 @@
+[package]
+name = "vcol-addons"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"                                   # File::lock
+license = "Apache-2.0"
+description = "The port of Vcol for add-ons: registry, conditions, translation table and messages. Add-ons are programs of their own, in any language"
+
+[lib]
+name = "vcol_addons"
+
+[dependencies]
+sha2 = "0.10.9"
+
+[[example]]
+name = "plain"
+
+[[example]]
+name = "trespasser"

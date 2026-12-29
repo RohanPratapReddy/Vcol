@@ -134,6 +134,7 @@
 /* ---- seals (internal; utils/seal/seal.h, the program vcol), after everything that can be sealed */
 #include "utils/seal/seal.c"                        /* keys, proofs, the seal behind a file, .vcolx version 2 */
 #include "safe/box.c"                               /* packed files from others, unpacked by a process that can do nothing else; safe/safe.c calls it */
+#include "utils/addons/addons.c"                    /* decoders that users bring along: where they lie, and what the port in Rust needs */
 /* ---- versions and branches of a dataset, beside its file (internal; porting/tools/version/version.h for the packages, utils/versioning/cli.c for the terminal), after the sets it also keeps */
 #include "utils/versioning/lookups/parser.c"        /* the lookup file *.ver.lku */
 #include "utils/versioning/diff.c"                  /* two states compared, the diff file, a version read through its diffs */

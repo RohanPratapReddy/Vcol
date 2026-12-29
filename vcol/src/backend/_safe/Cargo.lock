@@ -724,6 +724,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcol-addons"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "vcol-safe"
 version = "0.1.0"
 dependencies = [
@@ -743,6 +750,7 @@ dependencies = [
 name = "vcol-safe-ffi"
 version = "0.1.0"
 dependencies = [
+ "vcol-addons",
  "vcol-safe",
 ]
 

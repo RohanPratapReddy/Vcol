@@ -18,7 +18,7 @@ static int xk_vorbis(const XkFeed *f, const uint8_t *p, uint64_t n, XkOut *o) {
 static int xk_sound(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *i, XSnd *o) {
     XkOut w = {0}; XkFeed f; int rc = 0;
     if (!strcmp(i->format, "mp3")) { rc = xkm_read(p, n, &w); if (rc && !w.full) { free(w.v); return -1; } return xk_out(c, &w, o); }
-    if (!strcmp(i->format, "aac")) return -3;                        /* no decoder for it is part of Vcol */
+    if (!strcmp(i->format, "aac")) return xad_sound(c, p, n, i, NULL, "aac", o);      /* no decoder for it is part of Vcol */
     if (!strcmp(i->format, "avi")) {                            /* MP3 in AVI: its pieces, one behind the other */
         memset(&f, 0, sizeof f); uint64_t b, len; if (!i->sound || strcmp(i->sound, "mp3")) return -3;
         for (uint64_t at = 12; xfo_avi_next(p, n, &at, 'w', &b, &len);) wjb_put(&f.room, p + b, len);
@@ -48,7 +48,7 @@ static int xk_sound(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *i, XSnd
             }
             const uint64_t all = b.n / each; if (!all) rc = -1; else if (xg_wave(c, all, f.t.ch, &as, o)) rc = -2; else { o->rate = f.t.rate; xfo_samples(b.p, all * f.t.ch, bits, (int)kind, memcmp(e, "sowt", 4) != 0, o->v); }
             free(b.p); xk_feed_free(&f); return rc;
-        } else rc = -3;
+        } else { rc = xad_sound(c, p, n, i, &f, codec, o); xk_feed_free(&f); return rc; }
     }
     xk_feed_free(&f); if (rc) { free(w.v); if (rc == -2 || w.full) { x_big(c); return -2; } return rc; }
     return xk_out(c, &w, o);
@@ -56,29 +56,31 @@ static int xk_sound(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *i, XSnd
 
 /* ---------------------------------------------------------------- films */
 
-/* Only films whose pictures are JPEG files are read. Everything else (H.264, H.265, VP8, VP9, AV1) has no decoder in Vcol: others claim patents on them */
+/* Only films whose pictures are JPEG files are read here. Everything else (H.264, H.265, VP8, VP9, AV1) has no decoder in Vcol, because others claim patents on them: it goes to an add-on, if the user has one */
 static int xk_by_time(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 /* the times of all pictures that are seen, in order; free(). NULL: none, or no memory */
 static double *xk_times(const XkFeed *f, uint64_t *many) {
     double *t = (double *)malloc((size_t)(f->k.n + 1) * sizeof *t); *many = 0; if (!t) return NULL;
-    for (uint64_t k = 0; k < f->k.n; k++) t[(*many)++] = f->k.v[k].pts;
+    for (uint64_t k = 0; k < f->k.n; k++) if (f->k.v[k].pts > -1e-4) t[(*many)++] = f->k.v[k].pts;      /* what lies before the beginning is only there for the decoder */
+    if (!*many) for (uint64_t k = 0; k < f->k.n; k++) t[(*many)++] = f->k.v[k].pts;
     if (!*many) { free(t); return NULL; }
     qsort(t, (size_t)*many, sizeof *t, xk_by_time); return t;
 }
 /* pictures from, from + step ... below to. 0 fine, -1 damaged, -2 said already, -3 not read here */
 static int xk_film(XCtx *c, const uint8_t *p, uint64_t n, const XgInfo *i, int64_t from, int64_t to, int64_t step, XGim *o) {
     XkFeed f; int rc = xk_feed(p, n, i, 1, &f); uint64_t all = 0; double *t = NULL; uint8_t *have; const XGim as = {.film = 1, .file = 1, .top = 255, .whole = 1};
-    if (rc || strcmp(f.t.codec, "mjpeg")) { xk_feed_free(&f); if (rc == -2) x_big(c); return rc ? rc : -3; }
+    if (rc) { xk_feed_free(&f); if (rc == -2) x_big(c); return rc; }
     if (!(t = xk_times(&f, &all))) { xk_feed_free(&f); x_big(c); return -2; }
     if (to > (int64_t)all) to = (int64_t)all;
     const uint32_t w = f.t.w ? f.t.w : i->w, h = f.t.h ? f.t.h : i->h; if (from < 0 || from >= to || step < 1) { free(t); xk_feed_free(&f); x_no(c, VU_E_DATA, "no picture of the film would be left"); return -2; }
+    if (strcmp(f.t.codec, "mjpeg")) { rc = xad_film(c, p, n, i, &f, t, all, from, to, step, o); free(t); xk_feed_free(&f); return rc; }
     const uint64_t many = (uint64_t)((to - from + step - 1) / step); uint64_t k = 0, got = 0;
     if (many > UINT32_MAX || xg_new(c, &as, w, h, 3, (uint32_t)many, o)) { free(t); xk_feed_free(&f); if (!c->code) x_big(c); return -2; }
     o->fps = i->fps > 0 ? i->fps : all > 1 && t[all - 1] > t[0] ? (double)(all - 1) / (t[all - 1] - t[0]) : 0; const uint64_t each = (uint64_t)w * h * 3;
     if (!(have = (uint8_t *)xm_get(c->mem, many))) { free(t); xk_feed_free(&f); x_big(c); return -2; }
     memset(have, 0, (size_t)many);
     int bad = 0; for (; k < f.k.n && got < many && !rc; k++) {
-        uint64_t len; const uint8_t *q = xk_packet(&f, k, p, n, &len); const double pts = f.k.v[k].pts;
+        uint64_t len; const uint8_t *q = xk_packet(&f, k, p, n, &len); const double pts = f.k.v[k].pts; if (pts < t[0]) continue;
         uint64_t at = 0; while (at < all && t[at] < pts) at++;
         const int64_t d = (int64_t)at - from; if (d < 0 || d % step || d / step >= (int64_t)many || have[d / step]) continue;
         XgInfo in; XGim one = {0}; if (xg_info(q, len, &in) || strcmp(in.format, "jpeg")) { bad = 1; continue; }

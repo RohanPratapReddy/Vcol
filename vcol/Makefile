@@ -51,14 +51,14 @@ SAFE = $(TOP)/src/backend/_safe
 RUST = $(B)/rust/$(if $(RUST_TARGET),$(RUST_TARGET)/)release/libvcol_safe_ffi.a
 SYSLIBS := $(LIBS)
 override LIBS := $(RUST) $(LIBS)
-$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs) $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
+$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs $(SAFE)/addons/src/*.rs) $(SAFE)/addons/Cargo.toml $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
 	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
 all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $(B)/vcol-query asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
@@ -77,7 +77,7 @@ $(B)/lib/libvcol.so: $(B)/vcol.o
 cli: $(B)/vcol $(B)/vcol-query
 $(B)/cli.o: $(wildcard $(TOP)/src/backend/db/cli/*) $(wildcard $(TOP)/src/backend/cmd/*) $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/db/cli/cli.c -o $@
-$(B)/vcol: $(wildcard $(TOP)/src/backend/cmd/*) $(TOP)/src/backend/utils/versioning/cli.c $(B)/cli.o $(B)/vcol.o
+$(B)/vcol: $(wildcard $(TOP)/src/backend/cmd/* $(TOP)/src/backend/utils/cmd/* $(TOP)/src/backend/utils/addons/*) $(TOP)/src/backend/utils/versioning/cli.c $(B)/cli.o $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/backend/cmd/cmd.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
 $(B)/vcol-query: $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
@@ -127,6 +127,7 @@ check-system: $(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vco
 	mkdir -p $(B)/cluster.tmp && $(B)/cluster $(B)/cluster.tmp 5 20
 	mkdir -p $(B)/programs.tmp && $(B)/programs $(B)/programs.tmp
 	cd $(REPO) && python3 $(TOP)/src/tests/cli.py $(B)/vcol
+	$(MAKE) -f $(TOP)/Makefile --no-print-directory check-addons
 	cd $(REPO) && python3 $(TOP)/src/tests/app.py $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/leftovers.py $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/forbidden.py $(B)/vcol.o
@@ -146,6 +147,17 @@ rust-check: $(B)/safe $(B)/safe_rust
 $(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
+
+# the loops between an add-on and the media functions, in the same way
+$(B)/addons: $(TOP)/src/tests/addons.c $(MODULES)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
+# add-ons from the command line to the locks, with one that tries what it must not do
+check-addons: $(B)/addons $(B)/vcol
+	$(B)/addons
+	cargo test --release --locked -p vcol-addons --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
+	cargo build --release --locked -p vcol-addons --examples --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
+	cd $(REPO) && python3 $(TOP)/src/tests/addons.py $(B)/vcol $(B)/rust/release/examples
 
 # columns in the memory of a graphics card: a made one, and the real one if there is one
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
@@ -335,4 +347,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system rust-check asan races watch fuzz fuzz-safe replay install clean
+.PHONY: ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system check-addons rust-check asan races watch fuzz fuzz-safe replay install clean

@@ -81,7 +81,7 @@ static void xg_ebml(const uint8_t *p, uint64_t n, int deep, double *unit, int *t
         case 0x2AD7B1: *unit = xg_ebml_number(b, len, 0); break;
         case 0x4489: o->seconds = xg_ebml_number(b, len, 1); break;
         case 0x83: *type = len == 1 ? b[0] : 0; if (*type == 1) o->kind = XG_VIDEO; else if (*type == 2 && !o->kind) o->kind = XG_SOUND; break;
-        case 0x86: { static const char *const w[][2] = {{"V_VP8", "vp8"}, {"V_VP9", "vp9"}, {"V_AV1", "av1"}, {"V_MPEG4/ISO/AVC", "h264"}, {"V_MPEGH/ISO/HEVC", "hevc"}, {"A_OPUS", "opus"}, {"A_VORBIS", "vorbis"}, {"A_AAC", "aac"}, {"A_FLAC", "flac"}, {"A_PCM", "pcm"}, {"A_MPEG/L3", "mp3"}};
+        case 0x86: { static const char *const w[][2] = {{"V_VP8", "vp8"}, {"V_VP9", "vp9"}, {"V_AV1", "av1"}, {"V_MPEG4/ISO/AVC", "h264"}, {"V_MPEGH/ISO/HEVC", "hevc"}, {"V_MJPEG", "mjpeg"}, {"V_UNCOMPRESSED", "raw"}, {"A_OPUS", "opus"}, {"A_VORBIS", "vorbis"}, {"A_AAC", "aac"}, {"A_FLAC", "flac"}, {"A_PCM", "pcm"}, {"A_MPEG/L3", "mp3"}};
             const char *c = "other"; for (size_t k = 0; k < sizeof w / sizeof *w; k++) if (xg_is(b, len, 0, w[k][0])) c = w[k][1];
             if (len && b[0] == 'V') o->codec = c; else o->sound = c;
             break; }
