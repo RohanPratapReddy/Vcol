@@ -8,12 +8,14 @@ message Ask {
   uint64 id = 1;
   oneof is {
     Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
-    Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;      // 12 to 19 and 30 are kept for signing in
+    Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
+    Servers servers = 25; Server server = 26; Ended ended = 28;            // 12 to 19 and 30 are kept for signing in
   }
 }
 message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
 message List   { uint32 folder = 1; string path = 2; bool all = 3; }      // the .vcol files; all: also those that exports make: .csv, .jsonl, .xlsx, .sql, .redis
-message Open   { uint32 folder = 1; string path = 2; bool create = 3; }
+// folder 1000 and more: a server, its number and 1000. as: only between two computers, the number that the file gets
+message Open   { uint32 folder = 1; string path = 2; bool create = 3; uint32 as = 4; }
 message Close  { uint32 file = 1; }                      // what is being changed is finished
 // change: it goes to the thread that changes, where BEGIN .. COMMIT and the login are kept; without it only reading is possible. Several commands may stand in sql.
 // first: so many rows come at once (0: 200; a change: all). keep: Page asks for more of them, with the id of this question as result
@@ -34,6 +36,12 @@ message Part   { uint32 file = 1; uint64 take = 2; bytes data = 3; }
 // Follow: from now on this question gets what the work with this number says, up to its Done or Fail; heard once, that is forgotten
 message Work   { uint32 file = 1; string what = 2; uint64 take = 3; string json = 4; uint32 folder = 5; string path = 6; string note = 7; }
 message Jobs   {}
+// Servers: all of them, and from now on Servers with id 0 whenever one is in another state. Server, do: 1 try, 2 add, 3 change (what is not given stays), 4 remove, 5 connect, 6 end the connection, 7 make a key (name, password).
+// key: Key.id; peer: the key of the server, the text of its file NAME.pub or its fingerprint. Done.json: 1: {"rights","files"}, 2 and 3: {"no"}, 7: {"key","fingerprint"}
+message Servers {}
+message Server { uint32 do = 1; uint32 no = 2; string name = 3; string address = 4; string key = 5; string password = 6; string peer = 7; }
+// between two computers only (host.c): what became of question id of the connection with this token, which goes now if it is still there
+message Ended  { bytes token = 1; uint64 id = 2; }
 message Follow { uint64 job = 1; }
 
 message Say {
@@ -41,7 +49,7 @@ message Say {
   bool end = 2;
   oneof is {
     Welcome welcome = 3; Entries entries = 4; Opened opened = 5; vcol.net.v1.Head head = 6; vcol.net.v1.Batch batch = 7; vcol.net.v1.Tail tail = 8; Fail fail = 9; Done done = 10; Changed changed = 11;
-    Progress progress = 20; Works works = 21;                              // 12 to 14 are kept for signing in
+    Progress progress = 20; Works works = 21; Farther farther = 22; Bytes bytes = 23; Became became = 24;      // 12 to 14 are kept for signing in
   }
 }
 message Welcome { string secret = 1; string version = 2; repeated string folder = 3; }   // folder: names only; the first one is folder 0
@@ -49,11 +57,19 @@ message Entry   { string path = 1; bool folder = 2; uint64 size = 3; sint64 mtim
 message Entries { repeated Entry entry = 1; }
 message Opened  { uint32 file = 1; }
 // rows: the rows that were refused, JSON as vdb_faults gives it (db/db.h); not there when it was something else
-message Fail    { sint64 code = 1; string text = 2; bytes rows = 3; }    // VU_E_.. (utils/utils.h). What came before it in this answer counts, command by command
-message Progress { string phase = 1; uint64 done = 2; uint64 total = 3; }   // phase: look (in bytes), read, add, write (in rows); total 0: not known
+// cut: the connection to a server broke; 1: whether it was done is not known, 2: it was not
+message Fail    { sint64 code = 1; string text = 2; bytes rows = 3; uint32 cut = 4; }    // VU_E_.. (utils/utils.h). What came before it in this answer counts, command by command
+message Progress { string phase = 1; uint64 done = 2; uint64 total = 3; }   // phase: look, send (to a server), fetch (from one; in bytes), read, add, write (in rows), wait (for the connection); total 0: not known
 message Works    { repeated One one = 1; }
 message One      { uint64 job = 1; string note = 2; bool heard = 3; uint32 state = 4; }   // heard: a page listens to it already; state: 0 waits, 1 runs, 2 is over
 message Done    { sint64 value = 1; bytes json = 2; }
 // table: which ones differ since the last notice; one that is gone or got another name is there under its old name too. other: something that belongs to no table, such as a view: ask everything again
 message Table   { string database = 1; string table = 2; }
 message Changed { uint32 file = 1; repeated Table table = 2; bool other = 3; }
+// all: these are all of them; else only what is different. state: 0 off, 1 is being connected, 2 connected, 3 broken and tried again (retry_ms: when), 4 refused, 5 the key needs its password. hidden: the address is a number, which is not shown
+message Farther { repeated Far server = 1; repeated Key key = 2; bool all = 3; }
+message Far     { uint32 no = 1; string name = 2; string address = 3; bool hidden = 4; string key = 5; uint32 state = 6; string rights = 7; string text = 8; sint64 used_ms = 9; uint64 retry_ms = 10; string key_id = 12; string fingerprint = 13; }
+message Key     { string id = 1; string name = 2; string fingerprint = 3; bool locked = 4; string folder = 5; }
+// between two computers only. Bytes: a file that was asked for, with its name first; Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished; say: its last Say; rows: it had more than that
+message Bytes   { string path = 1; uint64 size = 2; bytes data = 3; }
+message Became  { uint32 state = 1; bytes say = 2; bool rows = 3; }

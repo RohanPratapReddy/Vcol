@@ -6,6 +6,7 @@
 #define WAP_PIECES 100000                                             /* files of one folder that comes in */
 #define WAP_MEM (4ull << 30)                                          /* for the answer of one query that is written to a file */
 typedef struct { WapLane *l; WapWork *w; uint64_t at; const char *phase; int hush; } WapTell;      /* hush: the engine counts something else right now */
+static int wap_far_work(WapLane *l, const WapJob *job, WapTell *t, WapTake *k, const char *what, const char *json, const char *rel, uint64_t folder, WJBuf *out, WJBuf *faults, char *err, size_t errlen);
 
 /* ---- the list of work */
 static void wap_work_free(WapWork *w) { pthread_mutex_destroy(&w->mu); free(w->note); free(w->text); free(w->out.p); free(w->faults.p); free(w->o.p); free(w); }
@@ -18,7 +19,8 @@ static void wap_work_drop(Wap *a, WapWork *w) {
 static WapWork *wap_work_new(WapFile *f, uint64_t id, PbIn r) {
     WapWork *w = (WapWork *)edit_xcalloc(sizeof *w); Wap *a = f->a; char *what = NULL;
     while (pb_next(&r)) { if (r.f == 2) { free(what); what = wap_text(&r); } else if (r.f == 7 && r.v <= 4096) { free(w->note); w->note = wap_text(&r); } }
-    pthread_mutex_init(&w->mu, NULL); w->c = f->c; w->id = id; w->f = f; w->phase = ""; w->brief = !what || !strcmp(what, "look") || !strcmp(what, "leave"); free(what);
+    pthread_mutex_init(&w->mu, NULL); w->c = f->c; w->id = id; w->f = f; w->phase = ""; w->brief = !what || !strcmp(what, "look") || !strcmp(what, "leave") || (*f->who && (!strcmp(what, "export") || !strcmp(what, "backup") || !strcmp(what, "verify"))); free(what);      /* over the network files go to who asked, and to nobody else */
+    memcpy(w->who, f->who, sizeof w->who);
     pthread_mutex_lock(&a->wm);
     w->no = ++a->works; WapWork **p = &a->work; while (*p) p = &(*p)->next;
     *p = w;
@@ -54,7 +56,7 @@ static void wap_work_over(WapWork *w, int64_t rc, char *text, WJBuf *out, WJBuf 
     wap_mute(a, text);
     pthread_mutex_lock(&w->mu);
     w->rc = rc; w->text = vu_dup(text, strlen(text)); if (out) { w->out = *out; memset(out, 0, sizeof *out); } if (faults) { w->faults = *faults; memset(faults, 0, sizeof *faults); }
-    w->state = 2; w->f = NULL; heard = w->told = wap_work_tell(w) || w->brief;
+    w->state = 2; w->f = NULL; w->over_at = sys_mono_ms(); heard = wap_work_tell(w); heard = w->told = (heard && !a->host_side) || w->brief;      /* over the network nobody knows what has arrived: it is kept for a while */
     if (!heard) w->c = NULL;
     pthread_mutex_unlock(&w->mu);
     if (heard) wap_work_drop(a, w); else if (a->o->said) wap_work_said(a, w);      /* whoever follows it now takes it from the list: the text stays until then */
@@ -79,7 +81,7 @@ static int wap_works(WapConn *c, WJBuf *o, uint64_t id) {
     pthread_mutex_lock(&c->a->wm);
     for (WapWork *w = c->a->work; w; w = w->next) {
         pthread_mutex_lock(&w->mu);
-        if (!w->brief && !w->told) { const uint64_t at = pb_open(o, 1); pb_num(o, 1, w->no); if (w->note) pb_str(o, 2, w->note); if (w->c) pb_num(o, 3, 1); if (w->state) pb_num(o, 4, (uint64_t)w->state); pb_shut(o, at); }
+        if (!w->brief && !w->told && !strcmp(w->who, c->who)) { const uint64_t at = pb_open(o, 1); pb_num(o, 1, w->no); if (w->note) pb_str(o, 2, w->note); if (w->c) pb_num(o, 3, 1); if (w->state) pb_num(o, 4, (uint64_t)w->state); pb_shut(o, at); }
         pthread_mutex_unlock(&w->mu);
     }
     pthread_mutex_unlock(&c->a->wm);
@@ -89,10 +91,10 @@ static int wap_works(WapConn *c, WJBuf *o, uint64_t id) {
 static int wap_follow(WapConn *c, uint64_t no, uint64_t id, char *err, size_t errlen) {
     int rc = vu_fail(err, errlen, VU_E_NOTFOUND, "this work is not there any more"), heard = 0; WapWork *w;
     pthread_mutex_lock(&c->a->wm);
-    for (w = c->a->work; w && (w->no != no || w->brief); w = w->next) {}
+    for (w = c->a->work; w && (w->no != no || w->brief || strcmp(w->who, c->who)); w = w->next) {}
     if (w) {
         pthread_mutex_lock(&w->mu);
-        if (w->told) {} else if (w->c) rc = vu_fail(err, errlen, VU_E_BUSY, "another page listens to this work"); else { w->c = c; w->id = id; rc = VU_OK; heard = w->told = wap_work_tell(w); if (w->state == 2 && !heard) w->c = NULL; }
+        if (w->told) {} else if (w->c) rc = vu_fail(err, errlen, VU_E_BUSY, "another page listens to this work"); else { w->c = c; w->id = id; rc = VU_OK; heard = w->told = wap_work_tell(w) && !c->a->host_side; if (w->state == 2 && !heard) w->c = NULL; }
         pthread_mutex_unlock(&w->mu);
     }
     pthread_mutex_unlock(&c->a->wm);
@@ -549,6 +551,53 @@ static int wap_export(WapTell *t, const char *path, const char *shown, const WJD
     free(lock); return rc;
 }
 
+/* ---- files that go to who asked for them: exports and copies. One after the other, each with its name first */
+typedef struct { WapWork *w; volatile int *stop; WJBuf o; uint8_t *b; } WapGive;
+static int wap_give_bytes(WapGive *g, const char *name, uint64_t size, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
+    int rc = VU_OK;
+    if (v9_told(g->stop)) return vu_fail(err, errlen, VU_E_OTHER, "stopped");
+    pthread_mutex_lock(&g->w->mu);
+    if (!g->w->c) rc = vu_fail(err, errlen, VU_E_IO, "nobody listens any more");
+    else {
+        wap_new(&g->o, g->w->id); const uint64_t at = pb_open(&g->o, 23);
+        if (name) { pb_str(&g->o, 1, name); pb_num(&g->o, 2, size); }
+        if (n) pb_raw(&g->o, 3, p, n);
+        pb_shut(&g->o, at);
+        if (wap_out(g->w->c, &g->o, 0)) rc = vu_fail(err, errlen, VU_E_IO, "the connection broke");
+    }
+    pthread_mutex_unlock(&g->w->mu); return rc;
+}
+static int wap_give_files(WapGive *g, const char *path, const char *name, int deep, char *err, size_t errlen) {
+    V9Stat st; int rc = VU_OK;
+    if (sys_is_link(path) || v9_stat(path, &st)) return VU_SYS(path);
+    if (V9_ISDIR(st.st_mode)) {
+        char **in = NULL; const int64_t n = deep ? sys_names(path, &in) : 0;
+        for (int64_t k = 0; k < n; k++) {
+            if (!rc) { char *p = vu_path(path, in[k]), *q = vu_path(name, in[k]); rc = wap_give_files(g, p, q, deep - 1, err, errlen); free(p); free(q); }
+            free(in[k]);
+        }
+        free(in); return rc;
+    }
+    if (!V9_ISREG(st.st_mode)) return VU_OK;
+    const int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY); if (fd < 0) return VU_SYS(path);
+    const uint64_t size = (uint64_t)st.st_size;
+    rc = wap_give_bytes(g, name, size, NULL, 0, err, errlen);
+    for (uint64_t at = 0; at < size && !rc;) {
+        const uint64_t n = size - at < 256 << 10 ? size - at : 256 << 10;
+        if (read_full(fd, g->b, (size_t)n, at) != (int64_t)n) rc = VU_SYS(path); else rc = wap_give_bytes(g, NULL, 0, g->b, n, err, errlen);
+        at += n;
+    }
+    v9_close_fd(fd); return rc;
+}
+/* a folder for what is made only to be given away: beside the file, where there is room, or among those for such things when that folder cannot be written */
+static char *wap_aside(const char *beside, char *err, size_t errlen) {
+    char *d = tmp_name(beside, "take"), *t; if (d && !v9_mkdir_own(d)) return d;
+    free(d); if (vos_dir(VOS_TMP, 1, &t, err, errlen)) return NULL;
+    char *p = vu_path(t, "vcol"); free(t); d = tmp_name(p, "take"); free(p);
+    if (d && !v9_mkdir_own(d)) return d;
+    vu_fail(err, errlen, VU_E_IO, "there is no place for a file on the way"); free(d); return NULL;
+}
+
 /* ---- one work */
 static void wap_work(WapLane *l, const WapJob *job) {
     PbIn r = pb_in(job->p, job->n); char *what = NULL, *json = NULL, *rel = NULL, *path = NULL, err[1024] = ""; uint64_t no = 0, folder = 0; int bad = 0; int64_t rc = VU_OK; WJBuf out = {NULL, 0, 0}, faults = {NULL, 0, 0};
@@ -561,11 +610,12 @@ static void wap_work(WapLane *l, const WapJob *job) {
     const Wap *a = l->f->a;
     if (bad || r.bad || !what || (json && (top < 0 || j.node[top].t != WJ_OBJ))) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question");
     else if (!strcmp(what, "leave")) { if (k) { pthread_mutex_lock(&l->f->mu); wap_take_free(k); pthread_mutex_unlock(&l->f->mu); } }
-    else if ((rc = wap_open(l, err, sizeof err))) {}
+    else if (!l->f->line && (rc = wap_open(l, err, sizeof err))) {}
     else {
         v9_work = &w;
-        const int in = !strcmp(what, "look") || !strcmp(what, "import"), to = !strcmp(what, "export") || !strcmp(what, "backup");
+        const int in = !strcmp(what, "look") || !strcmp(what, "import"), to = !strcmp(what, "export") || !strcmp(what, "backup"), far = l->f->line && strcmp(what, "look"), host = *l->f->who != 0;
         if (in && !whole) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, k ? "the file has not come in whole" : "this file is not here any more: choose it again");
+        else if (far) rc = wap_far_work(l, job, &t, k, what, json, rel, folder, &out, &faults, err, sizeof err);
         else if (in) {
             char *f = vj_dup(&j, ov_get(&j, top, "format")), *sheet = vj_dup(&j, ov_get(&j, top, "sheet")); const char *as = f && *f ? f : k->folder ? "mongo" : wap_guess(k->path); const int nn = wap_flag(&j, top, "no_names");
             if (wap_dump_kind(as) < 0 && strcmp(as, "csv") && strcmp(as, "jsonl") && strcmp(as, "xlsx")) rc = vu_fail(err, sizeof err, VU_E_ARG, "there is no format '%s'", as);
@@ -573,21 +623,26 @@ static void wap_work(WapLane *l, const WapJob *job) {
             free(f); free(sheet);
             { char *p = vu_join(k->dir, "/"); vso_hide(err, p); free(p); }
         } else if (to) {
-            if (!rel || !*rel || folder >= a->nfolder) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
-            else if (!(rc = vso_path(a->folder[folder].root, rel, strlen(rel), 1, &path, err, sizeof err))) {
+            char *aside = NULL; const int whole = *what == 'b' || (wap_flag(&j, top, "all") && ov_get(&j, top, "format") >= 0 && ov_is(&j, ov_get(&j, top, "format"), "vcol"));
+            if (!rel || !*rel || (host ? !vso_part_ok(rel, strlen(rel)) : folder >= a->nfolder)) rc = vu_fail(err, sizeof err, VU_E_ARG, "under which name?");
+            else if (host && whole && (rc = vdb_whole_file(l->f->path, l->f->who, err, sizeof err))) {}      /* it would be all of the file, byte by byte */
+            else if (host && !(aside = wap_aside(l->f->path, err, sizeof err))) rc = VU_E_IO;
+            else if (!(rc = vso_path(host ? aside : a->folder[folder].root, rel, strlen(rel), 1, &path, err, sizeof err))) {
                 if (*what == 'e') rc = wap_export(&t, path, rel, &j, top, &out, err, sizeof err);
                 else if (!wap_ends(path, ".vcol")) rc = vu_fail(err, sizeof err, VU_E_ARG, "the name has to end with .vcol");
                 else if (vu_exists(path)) rc = vu_fail(err, sizeof err, VU_E_EXISTS, "%s: it exists already", rel);
                 else if (!(rc = rg_need(l->d, NULL, NULL, RG_SELECT, err, sizeof err)) && !(rc = wap_next(&t, "write", 0, err, sizeof err))) rc = vdb_backup(l->d->file, path, err, sizeof err);
                 V9Stat st;
                 if (!rc && !v9_stat(path, &st) && V9_ISREG(st.st_mode)) { if (out.n) out.n--; else vu_s(&out, "{"); vu_f(&out, "%s\"bytes\":%llu}", out.n > 1 ? "," : "", (unsigned long long)st.st_size); }
+                if (!rc && host) { WapGive g = {job->w, &l->stop, {NULL, 0, 0}, (uint8_t *)edit_xmalloc(256 << 10)}; rc = wap_give_files(&g, path, rel, 5, err, sizeof err); free(g.b); free(g.o.p); }
             }
-        } else if (!strcmp(what, "verify")) { if (!(rc = wap_next(&t, "read", 0, err, sizeof err))) rc = vdb_verify(l->d, NULL, &out, err, sizeof err); }
+            if (aside) { if (rc < 0) { char *p = vu_join(aside, "/"); vso_hide(err, p); free(p); } wap_sweep(aside, 5); free(aside); }
+        } else if (!strcmp(what, "verify")) { if (!(rc = host ? vdb_whole_file(l->f->path, l->f->who, err, sizeof err) : VU_OK) && !(rc = wap_next(&t, "read", 0, err, sizeof err))) rc = vdb_verify(l->d, NULL, &out, err, sizeof err); }
         else if (!strcmp(what, "vacuum")) { if (!(rc = wap_next(&t, "write", 0, err, sizeof err))) rc = vdb_vacuum(l->d, NULL, err, sizeof err); }
         else rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "there is no such work");
         v9_work = NULL;
     }
-    if (rc < 0 && v9_told(&l->stop)) { snprintf(err, sizeof err, "stopped"); rc = VU_E_OTHER; faults.n = 0; }
+    if (rc < 0 && v9_told(&l->stop) && !(l->f->line && rc == VU_E_IO)) { snprintf(err, sizeof err, "stopped"); rc = VU_E_OTHER; faults.n = 0; }
     wap_work_over(job->w, rc, err, &out, &faults);
     wj_free(&j); free(what); free(json); free(rel); free(path); free(out.p); free(faults.p);
 }

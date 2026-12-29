@@ -11,6 +11,8 @@
  *     WANT    a: first 8 bytes of the plan's id; list      DATA .. END             pieces of the plan that was sent last on this connection
  *     SEND    a: size; id 16, '0' or '1' (replace),
  *             length of the name u16, name, plan           YES  a = 0: a list; the client sends DATA .. END, then comes one more YES when the file is on the disk. a = 1: it is there already
+ *     APP     a: 1; 16 bytes made by chance               YES  16 bytes, others when the server was started anew. From then on the connection carries the messages of utils/app/app.proto: APP with an Ask, SAID
+ *                                                               with a Say, in any order, and PING, which is answered as always (utils/app/host.c)
  *   Instead of any answer: NO, a: the code, a text. Before any answer: WAIT, any number of them: still working.
  *   DATA    a: where in the file; at most 1 MiB. A piece may come in several of them, and one of them may hold several pieces.
  *   A list: pairs of u32 (first piece, how many), rising, none twice.
@@ -33,7 +35,7 @@
 
 /* ================================================================ 1. messages */
 
-enum { VSO_M_PING = 1, VSO_M_LIST, VSO_M_STAT, VSO_M_READ, VSO_M_WORK, VSO_M_FOLLOW, VSO_M_PLAN, VSO_M_WANT, VSO_M_SEND, VSO_M_YES = 64, VSO_M_DATA, VSO_M_END, VSO_M_NO, VSO_M_WAIT };
+enum { VSO_M_PING = 1, VSO_M_LIST, VSO_M_STAT, VSO_M_READ, VSO_M_WORK, VSO_M_FOLLOW, VSO_M_PLAN, VSO_M_WANT, VSO_M_SEND, VSO_M_APP = 11, VSO_M_YES = 64, VSO_M_DATA, VSO_M_END, VSO_M_NO, VSO_M_WAIT, VSO_M_SAID = 70 };      /* 10 and 69 are kept for browsers */
 #define VSO_CHUNK (1u << 20)                                          /* a VSO_M_DATA at most */
 #define VSO_READ_MOST (4u << 20)                                      /* the answer to a VSO_M_READ */
 #define VSO_TEXT_MOST (64u << 20)                                     /* a task */

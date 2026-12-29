@@ -10,6 +10,7 @@ typedef struct VsoCopy { struct VsoCopy *next; char *path; Vrep *v; } VsoCopy;
 typedef struct VsoPart { struct VsoPart *next; char fp[65]; uint8_t id[16]; char *path; VsoTake take; VsoLink *l; int busy, done; uint64_t last; } VsoPart;
 #define VSO_PARTS 256
 #define VSO_KEEP_MS 600000
+struct Wap;                                                           /* the database app over the network: utils/app/host.c */
 #define VSO_HANDS 32                                                  /* strangers at once: each one costs a signature */
 typedef struct {
     const VsoServe *o;
@@ -18,7 +19,7 @@ typedef struct {
     pthread_mutex_t mu; pthread_cond_t gone;
     uint32_t n, hands;                                                /* connections; those that have not proven who they are */
     struct { VsoFd fd; uint64_t since; int on, told; } hand[VSO_HANDS];      /* these: their sockets, open as long as the lock is held and on is 1 */
-    VsoCopy *copies; VsoPart *parts;
+    VsoCopy *copies; VsoPart *parts; struct Wap *app;                 /* app: made for the first one who asks */
 } VsoServer;
 
 static void vso_tell(const VsoServer *s, const char *form, ...) {
@@ -419,6 +420,11 @@ static int vso_on_follow(VsoTalk *t, char *err, size_t errlen) {     /* the conn
     return -1;
 }
 
+static int wap_host(VsoTalk *t, uint64_t version, char *err, size_t errlen);
+static void wap_host_clean(struct Wap *a);
+static void wap_host_stop(struct Wap *a);
+static void wap_host_end(struct Wap *a);
+
 /* ================================================================ 3. connections */
 
 static void vso_greet(VsoTalk *t, char *err, size_t errlen) {
@@ -462,6 +468,7 @@ static void vso_talk(VsoTalk *t) {
         case VSO_M_SEND: rc = vso_on_send(t, m.a, err, sizeof err); break;
         case VSO_M_WORK: rc = vso_on_work(t, err, sizeof err); break;
         case VSO_M_FOLLOW: rc = vso_on_follow(t, err, sizeof err); break;
+        case VSO_M_APP: rc = wap_host(t, m.a, err, sizeof err); break;
         default: rc = vso_say_no(t->l, VU_E_UNSUPPORTED, "this server does not know that");
         }
         if (rc) break;
@@ -541,6 +548,8 @@ int vso_serve(const VsoServe *o, char *err, size_t errlen) {
         memset(p, 0, sizeof p);
         for (uint32_t k = 0; k < n; k++) { p[k].fd = fd[k]; p[k].events = POLLIN; }
         vso_part_clean(&s, 0);
+        pthread_mutex_lock(&s.mu); struct Wap *const app = s.app; pthread_mutex_unlock(&s.mu);
+        wap_host_clean(app);
         if (vso_poll(p, n, 500) <= 0) continue;
         for (uint32_t k = 0; k < n; k++) {
             char who[80];
@@ -569,11 +578,13 @@ int vso_serve(const VsoServe *o, char *err, size_t errlen) {
     for (uint32_t k = 0; k < n; k++) vso_fd_close(fd[k]);
     __atomic_store_n(&s.closing, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&s.mu);
+    wap_host_stop(s.app);
     for (int k = 0; k < VSO_HANDS; k++) if (s.hand[k].on && !s.hand[k].told) { s.hand[k].told = 1; vso_fd_stop(s.hand[k].fd); }      /* nobody waits for a stranger */
     while (s.n) pthread_cond_wait(&s.gone, &s.mu);                   /* also those that follow: vso_copy_read ends them within a second */
     pthread_mutex_unlock(&s.mu);
     for (VsoCopy *c = s.copies, *next; c; c = next) { next = c->next; vrep_close(c->v); free(c->path); free(c); }      /* nobody uses them any more */
     vso_part_clean(&s, 1);
+    wap_host_end(s.app);
     pthread_cond_destroy(&s.gone); pthread_mutex_destroy(&s.mu);
     return VU_OK;
 }

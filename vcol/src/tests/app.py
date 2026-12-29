@@ -850,7 +850,7 @@ def works(d):                            # long work: files in and out, and stop
     bad(-2, "look", k)
     fails(e_code(p, None), p.ask, PART, (1, p.file), (2, k), (3, b"y" * 200))
     fails(-7, p.ask, TAKE, (1, p.file), (2, "x.csv"), (3, 1 << 60))      # more than the disk has
-    assert left(), "the files that came in lie beside the database"
+    assert left() or hasattr(p, "at"), "the files that came in lie beside the database"      # at: app_net.py, where they are not
     p.ask(CLOSE, (1, p.file))
     t = time.monotonic()
     while left() and time.monotonic() - t < 10:
@@ -1206,4 +1206,6 @@ if __name__ == "__main__":
                 print("  FAIL  %s" % name, flush=True)
                 bad += 1
                 subprocess.run(["pkill", "-INT", "-P", str(os.getpid())])
+    if not sys.argv[2:]:                 # servers: a file of its own
+        bad += subprocess.run([sys.executable, os.path.join(HERE, "app_net.py"), VCOL]).returncode
     sys.exit(bad != 0)
