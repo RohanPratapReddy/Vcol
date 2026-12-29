@@ -84,7 +84,7 @@ export class NewFile {
     this.problem.set(null);
     try {
       await this.work.files.create(Number(this.place().slice(0, at)), `${below ? `${below}/` : ''}${this.stem()}.vcol`, this.database().trim());
-      this.work.tab.set(null);
+      this.work.now.set(null);
       if (this.work.area() === 'new-file') this.work.area.set('new-table');
     } catch (e) {
       this.problem.set(e instanceof VcolError && e.code === CODE.EXISTS ? `${this.stem()}.vcol is there already. Choose another name.` : messageOf(e));

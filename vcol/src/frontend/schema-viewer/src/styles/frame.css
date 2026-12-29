@@ -446,7 +446,7 @@
   }
 
   .splitter,
-  .toggles > :not([aria-label='List'], [aria-label='Value']) {
+  .toggles > :not([aria-label='List'], [aria-label='Value'], [aria-label='Details'], [aria-label='Results']) {
     display: none;
   }
 

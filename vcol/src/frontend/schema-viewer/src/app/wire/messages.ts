@@ -84,7 +84,12 @@ export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DR
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
-export const DO = { USE: 1, VACUUM: 11, VERIFY: 12, STATE: 13, DATABASES: 14, TABLES: 15, RENAME_DB: 17, CODE_LIST: 24 } as const;
+export const DO = {
+  USE: 1, VACUUM: 11, VERIFY: 12, STATE: 13, DATABASES: 14, TABLES: 15, RENAME_DB: 17, CODE_LIST: 24, CODE_APPROVE: 25, CODE_PUT: 26, CODE_DROP: 27,
+  CODE_LOOK: 30, CODE_SET: 31, CODE_CHANGES: 32, CODE_USES: 33, CODE_ALTER: 34, CODE_IMPORT: 35, CODE_STEP: 37, CODE_TEXT: 40,
+} as const;
+
+export type DoNumber = (typeof DO)[keyof typeof DO];
 
 export function encodeAsk(id: number, kind: AskKind, body: PbWriter): Uint8Array<ArrayBuffer> {
   return new PbWriter().uint(1, id).message(kind, body).done();

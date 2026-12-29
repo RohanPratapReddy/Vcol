@@ -1,12 +1,14 @@
-import { Component, computed, inject } from '@angular/core';
+import { Component, computed, inject, signal } from '@angular/core';
 import { dropColumn, dropRule } from '../data/ddl';
 import { plural } from '../data/format';
 import { RuleLine, ruleLines } from '../data/schema';
+import { Code, How } from '../state/code';
+import { Queries } from '../state/queries';
 import { TableTab, Workspace } from '../state/workspace';
 import { Connection } from '../wire/connection';
 import { Icon } from '../ui/icon';
 import type { IconName } from '../ui/icons';
-import { LATER } from '../ui/menu';
+import { LATER, Menu, MenuItem } from '../ui/menu';
 import { FilterPanel } from '../views/filter-panel';
 import { refusal } from '../views/build-forms';
 import { SortPanel } from '../views/sort-panel';
@@ -19,15 +21,50 @@ interface Later {
 /** The commands of what is open: symbols only, their names on hover and focus. */
 @Component({
   selector: 'v-run-bar',
-  imports: [Icon, FilterPanel, SortPanel],
+  imports: [Icon, FilterPanel, Menu, SortPanel],
   host: { class: 'run-bar', role: 'toolbar', 'aria-label': 'Commands' },
   template: `
     <button type="button" class="boxed" title="Open (Ctrl+O)" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
-    <button type="button" class="boxed" title="Save (Ctrl+S)" aria-label="Save" [disabled]="work.area() !== 'work' || !work.tab()?.edits?.count()" (click)="work.tab()?.edits?.save()"><v-icon name="save" /></button>
+    <button type="button" class="boxed" title="Save (Ctrl+S)" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
     @for (b of file; track b.name) {
       <button type="button" class="boxed" [title]="b.name + ': ' + later" [attr.aria-label]="b.name" disabled><v-icon [name]="b.icon" /></button>
     }
-    @if (work.area() === 'work') {
+    @if (code.tab()) {
+      <span class="bar-line"></span>
+      <div class="anchor split">
+        <button type="button" class="boxed mode" [class.real]="code.real()" [title]="code.real() ? 'Real run: what changes is saved' : 'Test run: nothing is saved'" aria-haspopup="menu" [attr.aria-expanded]="modes()" (click)="modes.set(!modes())">
+          @if (code.real()) {
+            <span class="mode-word">Real run</span>
+          } @else {
+            <v-icon name="test-run" /><span class="unseen">Test run</span>
+          }
+          <v-icon name="fold" />
+        </button>
+        @if (modes()) {
+          <v-menu [items]="modeItems()" (closed)="modes.set(false)" />
+        }
+      </div>
+      <span class="bar-line"></span>
+      @for (b of runs; track b.how) {
+        <button type="button" class="boxed" [title]="tip(b)" [attr.aria-label]="b.name" [attr.aria-disabled]="code.refusal(b.how) ? true : null" (click)="code.run(b.how)"><v-icon [name]="b.icon" /></button>
+      }
+      @if (code.runner.going()) {
+        <span class="bar-line"></span>
+        @for (b of steps; track b.name) {
+          <button type="button" class="boxed" [title]="b.name + ' (' + b.key + ')'" [attr.aria-label]="b.name" [disabled]="!code.runner.paused()" (click)="b.run()"><v-icon [name]="b.icon" /></button>
+        }
+        <span class="bar-line"></span>
+        @if (code.runner.paused()) {
+          <button type="button" class="boxed strong" title="Continue (F8)" aria-label="Continue" (click)="code.step('go')"><v-icon name="continue" /></button>
+        } @else {
+          <button type="button" class="boxed" title="Pause" aria-label="Pause" (click)="code.runner.hold()"><v-icon name="pause" /></button>
+        }
+        <button type="button" class="boxed" title="Stop (Shift+F8)" aria-label="Stop" (click)="code.runner.stop()"><v-icon name="stop" /></button>
+      }
+      @if (code.runner.now()) {
+        <button type="button" class="boxed" title="Reset: forget this run" aria-label="Reset" (click)="code.runner.reset()"><v-icon name="reset" /></button>
+      }
+    } @else if (work.area() === 'work') {
       <span class="bar-line"></span>
       <button type="button" class="boxed" title="Refresh" aria-label="Refresh" [disabled]="!work.files.active()" (click)="work.refresh()"><v-icon name="refresh" /></button>
       @for (b of build(); track b.name) {
@@ -76,9 +113,8 @@ interface Later {
           }
         }
       </div>
-      @for (b of last; track b.name) {
-        <button type="button" class="boxed" [title]="b.name + ': ' + later" [attr.aria-label]="b.name" disabled><v-icon [name]="b.icon" /></button>
-      }
+      <button type="button" class="boxed" [title]="'Import: ' + later" aria-label="Import" disabled><v-icon name="import" /></button>
+      <button type="button" class="boxed" title="Query" aria-label="Query" [disabled]="!work.files.active()" (click)="query()"><v-icon name="query" /></button>
     }
   `,
 })
@@ -118,10 +154,45 @@ export class RunBar {
       { icon: 'delete-row', name: at && t?.edits.markOf(at.row) === 'gone' ? 'Keep row' : 'Delete row', run: at ? () => t?.edits.remove(at.row) : undefined },
     ];
   });
-  protected readonly last: readonly Later[] = [
-    { icon: 'import', name: 'Import' },
-    { icon: 'query', name: 'Query' },
+  protected readonly code = inject(Code);
+  private readonly queries = inject(Queries);
+  protected readonly modes = signal(false);
+  protected readonly runs: readonly (Later & { how: How; key: string })[] = [
+    { icon: 'run-all', name: 'Run all', how: 'all', key: 'Ctrl+Shift+Enter' },
+    { icon: 'run-selected', name: 'Run selected', how: 'selected', key: 'Alt+Enter' },
+    { icon: 'run-next', name: 'Run next', how: 'next', key: 'Ctrl+Enter' },
+    { icon: 'debug', name: 'Debug', how: 'debug', key: 'F9' },
   ];
+  protected readonly steps: readonly (Later & { key: string; run: () => void })[] = [
+    { icon: 'into', name: 'Into', key: 'F11', run: () => this.code.step('into') },
+    { icon: 'over', name: 'Over', key: 'F10', run: () => this.code.step('over') },
+    { icon: 'out', name: 'Out', key: 'Shift+F11', run: () => this.code.step('out') },
+    { icon: 'to-here', name: 'To here', key: 'Ctrl+F10', run: () => this.code.toHere() },
+  ];
+  protected readonly modeItems = computed<readonly MenuItem[]>(() => [
+    { label: 'Test run', note: 'not saved', ...(this.code.real() ? {} : { icon: 'check' as const }), run: () => this.code.real.set(false) },
+    { label: 'Real run', note: 'saved', ...(this.code.real() ? { icon: 'check' as const } : {}), run: () => this.code.real.set(true) },
+  ]);
+
+  protected tip(b: Later & { how: How; key: string }): string {
+    const no = this.code.refusal(b.how);
+    return `${b.name} (${b.key})${no ? `: ${no}` : ''}`;
+  }
+
+  protected readonly canSave = computed(() => (this.work.area() === 'work' ? !!this.code.tab()?.dirty() || !!this.work.tab()?.edits.count() : false));
+
+  protected save(): void {
+    const t = this.code.tab();
+    if (t) void this.code.save(t);
+    else void this.work.tab()?.edits.save();
+  }
+
+  /** Below the table that is open, else as a tab of its own. */
+  protected query(): void {
+    const f = this.work.files.active();
+    if (this.work.tab()) this.queries.dock(this.work.tab()!.file);
+    else if (f) this.queries.open(f);
+  }
   protected readonly tab = computed(() => {
     const t = this.work.tab();
     return t && t.page() === 'rows' && !t.gone() ? t : null;

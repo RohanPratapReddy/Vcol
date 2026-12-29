@@ -4,6 +4,7 @@ import { RowSource } from '../data/rows';
 import { gridColumns } from '../data/schema';
 import type { Filter, SortKey } from '../data/sql';
 import { Connection, VcolError, messageOf } from '../wire/connection';
+import { CodeTab } from './code-tab';
 import { Edits } from './edits';
 import { Files, OpenFile } from './files';
 
@@ -44,7 +45,8 @@ export class TableTab {
 
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
-export type Area = 'work' | 'files' | 'new-file' | 'new-table';
+export type Tab = TableTab | CodeTab;
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval';
 
 export interface Question {
   readonly title: string;
@@ -62,8 +64,23 @@ export interface Question {
 export class Workspace {
   private readonly link = inject(Connection);
   readonly files = inject(Files);
-  readonly tabs = signal<readonly TableTab[]>([]);
-  readonly tab = signal<TableTab | null>(null);
+  readonly tabs = signal<readonly Tab[]>([]);
+  readonly now = signal<Tab | null>(null);
+  readonly tables = computed(() => this.tabs().filter((t) => t instanceof TableTab));
+  /** The open tab when it is a table. */
+  readonly tab = computed(() => {
+    const t = this.now();
+    return t instanceof TableTab ? t : null;
+  });
+  /** The open tab when it is text. */
+  readonly code = computed(() => {
+    const t = this.now();
+    return t instanceof CodeTab ? t : null;
+  });
+  /** What the left pane lists. */
+  readonly side = signal<'databases' | 'programs'>('databases');
+  readonly resultsOpen = signal(false);
+  readonly detailsOpen = signal(false);
   readonly area = signal<Area>('work');
   readonly panel = signal<'filter' | 'sort' | null>(null);
   readonly valueOpen = signal(false);
@@ -81,6 +98,7 @@ export class Workspace {
     if (this.link.state() !== 'ready') return 'no connection';
     if (this.files.busy()) return 'opening';
     const t = this.tab();
+    if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
     if (this.area() === 'new-table') return 'new table: not created yet';
     if (this.area() !== 'work' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
     if (t.gone()) return `${t.name}: not there any more`;
@@ -96,7 +114,7 @@ export class Workspace {
 
   constructor() {
     this.files.listen((f, changed) => {
-      for (const t of this.tabs()) {
+      for (const t of this.tables()) {
         if (t.file !== f) continue;
         // a notice that names nothing means that anything may be different
         const mine = !changed || (!changed.tables.length && !changed.other) || changed.tables.some((x) => x.database === t.database && x.table === t.name);
@@ -107,7 +125,7 @@ export class Workspace {
     effect(() => {
       if (this.link.epoch() < 2) return;
       untracked(() => {
-        for (const t of this.tabs()) t.rows.pause();
+        for (const t of this.tables()) t.rows.pause();
         void this.files.reopen();
       });
     });
@@ -150,23 +168,23 @@ export class Workspace {
     }
   }
 
-  readonly unsaved = computed(() => this.tabs().filter((t) => !t.gone() && (t.edits.count() > 0 || t.edits.saving())));
+  readonly unsaved = computed(() => this.tabs().filter((t) => (t instanceof TableTab ? !t.gone() && (t.edits.count() > 0 || t.edits.saving()) : t.dirty() || t.keeping())));
 
   /** Goes on only when nothing of these tabs would be lost. */
-  private leave(tabs: readonly TableTab[], then: () => void): void {
+  private leave(tabs: readonly Tab[], then: () => void): void {
     const open = tabs.filter((t) => this.unsaved().includes(t));
     if (!open.length) {
       then();
       return;
     }
-    const names = open.map((t) => `${t.name}: ${t.edits.words() || 'being saved'}`).join('; ');
+    const names = open.map((t) => (t instanceof TableTab ? `${t.name}: ${t.edits.words() || 'being saved'}` : `${t.name()}: the text`)).join('; ');
     this.asking.set({
       title: 'There are changes that are not saved',
       text: `${names}. Closing without saving drops them.`,
       yes: 'Save and close',
       run: async () => {
-        for (const t of open) await t.edits.save();
-        const left = open.find((t) => t.edits.count());
+        for (const t of open) await (t instanceof TableTab ? t.edits.save() : t.keep());
+        const left = open.find((t) => (t instanceof TableTab ? t.edits.count() : t.dirty()));
         if (!left) then();
         else this.show(left); // the reason stands there
         return null;
@@ -206,7 +224,7 @@ export class Workspace {
 
   openTable(file: OpenFile, database: string, name: string, isView: boolean): void {
     const id = idOf(file, database, name);
-    let t = this.tabs().find((x) => x.id === id);
+    let t = this.tables().find((x) => x.id === id);
     if (!t) {
       t = new TableTab(file, database, name, isView, new RowSource(this.link, { database, table: name }, isView), this.link, this.files);
       this.fill(t);
@@ -216,29 +234,36 @@ export class Workspace {
     this.show(t);
   }
 
-  show(t: TableTab): void {
+  add(t: CodeTab): void {
+    this.tabs.update((all) => [...all, t]);
+    this.show(t);
+  }
+
+  show(t: Tab): void {
     this.panel.set(null);
-    if (this.tab() !== t) this.form.set(null);
-    this.tab.set(t);
+    if (this.now() !== t) this.form.set(null);
+    this.now.set(t);
     this.files.active.set(t.file);
     this.area.set('work');
   }
 
-  closeTab(t: TableTab): void {
+  closeTab(t: Tab): void {
     this.leave([t], () => this.drop(t));
   }
 
-  drop(t: TableTab): void {
+  drop(t: Tab): void {
     const all = this.tabs();
     const at = all.indexOf(t);
     if (at < 0) return;
-    t.rows.end();
-    t.edits.end();
+    if (t instanceof TableTab) {
+      t.rows.end();
+      t.edits.end();
+    } else t.end();
     const rest = all.filter((x) => x !== t);
     this.tabs.set(rest);
-    if (this.tab() === t) {
+    if (this.now() === t) {
       this.panel.set(null);
-      this.tab.set(rest[Math.min(at, rest.length - 1)] ?? null);
+      this.now.set(rest[Math.min(at, rest.length - 1)] ?? null);
     }
   }
 
@@ -249,7 +274,7 @@ export class Workspace {
   }
 
   refresh(): void {
-    const f = this.tab()?.file ?? this.files.active();
+    const f = this.now()?.file ?? this.files.active();
     if (f) void this.files.refresh(f, null);
   }
 

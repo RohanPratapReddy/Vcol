@@ -1,7 +1,10 @@
 import { Component, computed, inject, signal, viewChild } from '@angular/core';
 import { Prefs, Theme } from '../state/prefs';
 import { dropTable } from '../data/ddl';
+import { KINDS } from '../data/code';
 import { plural } from '../data/format';
+import { Code, How } from '../state/code';
+import { Queries } from '../state/queries';
 import { TableTab, Workspace } from '../state/workspace';
 import { messageOf } from '../wire/connection';
 import { Icon } from '../ui/icon';
@@ -69,8 +72,8 @@ interface Title {
       <button type="button" title="List (Ctrl+B)" aria-label="List" [attr.aria-pressed]="prefs.side()" (click)="prefs.side.set(!prefs.side())">
         <v-icon name="pane-left" />
       </button>
-      <button type="button" [title]="'Results: ' + later" aria-label="Results" disabled><v-icon name="pane-bottom" /></button>
-      <button type="button" title="Value" aria-label="Value" [attr.aria-pressed]="work.valueOpen()" (click)="work.valueOpen.set(!work.valueOpen())">
+      <button type="button" [title]="bottom().word" [attr.aria-label]="bottom().word" [attr.aria-pressed]="bottom().open" [disabled]="!bottom().turn" (click)="bottom().turn?.()"><v-icon name="pane-bottom" /></button>
+      <button type="button" [title]="right().word" [attr.aria-label]="right().word" [attr.aria-pressed]="right().state()" (click)="right().state.set(!right().state())">
         <v-icon name="pane-right" />
       </button>
       <span class="bar-line"></span>
@@ -84,13 +87,27 @@ interface Title {
 export class TopBar {
   protected readonly work = inject(Workspace);
   protected readonly prefs = inject(Prefs);
+  private readonly code = inject(Code);
+  private readonly queries = inject(Queries);
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
   protected readonly opened = signal<string | null>(null);
   protected readonly themeWord = computed(() => (this.prefs.dark() ? 'Switch to light' : 'Switch to dark'));
   private readonly search = viewChild.required(Search);
-  private before = { side: true, value: false };
+  private before = { side: true, value: false, results: false, details: false };
+
+  /** What the lower part and the right part are depends on what is open. */
+  protected readonly bottom = computed<{ word: string; open: boolean; turn?: () => void }>(() => {
+    const t = this.work.area() === 'work' ? this.work.now() : null;
+    if (t instanceof TableTab) {
+      const open = this.queries.docked().length > 0;
+      return { word: 'Query', open, turn: () => (open ? this.queries.docked().forEach((q) => this.queries.close(q)) : this.queries.dock(t.file)) };
+    }
+    if (t && t.kind !== 'query') return { word: 'Results', open: this.work.resultsOpen(), turn: () => this.work.resultsOpen.set(!this.work.resultsOpen()) };
+    return { word: 'Results', open: false };
+  });
+  protected readonly right = computed(() => (this.work.code() && this.work.area() === 'work' ? { word: 'Details', state: this.work.detailsOpen } : { word: 'Value', state: this.work.valueOpen }));
 
   protected readonly fileItems = computed<MenuItem[]>(() => {
     const now = this.work.files.active();
@@ -114,6 +131,7 @@ export class TopBar {
     const may = !!t && !!e && !e.table();
     const at = may && t.page() === 'rows' ? t.chosen() : null;
     const some = !!e?.count();
+    const code = this.code.tab();
     const item = (label: string, on: boolean, run: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, ...more, ...(on ? { run } : {}) });
     const newFile = { label: 'New file', run: () => this.work.area.set('new-file') };
     const theme = (label: string, t: Theme): MenuItem => ({
@@ -122,7 +140,7 @@ export class TopBar {
       run: () => this.prefs.theme.set(t),
     });
     return [
-      { name: 'File', items: [newFile, open, item('Save', some, () => void e?.save(), { note: 'Ctrl+S' }), { label: 'Import' }, { label: 'Export' }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
+      { name: 'File', items: [newFile, open, item('Save', some || !!code?.dirty(), () => (code ? void this.code.save(code) : void e?.save()), { note: 'Ctrl+S' }), { label: 'Import' }, { label: 'Export' }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
       {
         name: 'Edit',
         items: [
@@ -134,7 +152,7 @@ export class TopBar {
           item('Delete table', may, () => t && this.dropTable(t)),
         ],
       },
-      { name: 'Run', items: [] },
+      { name: 'Run', items: this.runItems() },
       { name: 'Overview', items: [], line: true },
       {
         name: 'Databases',
@@ -146,12 +164,20 @@ export class TopBar {
           item('New table', !!now, () => this.work.area.set('new-table'), { line: true }),
           { label: 'Import' },
           { label: 'Export' },
-          { label: 'Run commands', line: true },
+          item('Run commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           { label: 'History' },
         ],
       },
-      { name: 'Programs', items: [] },
-      { name: 'Approval', items: [] },
+      {
+        name: 'Programs',
+        items: [
+          item('Show', !!now, () => this.showPrograms()),
+          ...KINDS.map((k, n) => item(`New ${k}`, !!now && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
+          item('Commands', !!now, () => now && this.code.openCommands(now), { line: true }),
+          item('Overview', false, () => undefined),
+        ],
+      },
+      { name: 'Approval', items: now ? [{ label: now.programs()?.approved === false ? 'Look at the programs and approve' : 'Show what is approved', run: () => this.work.area.set('approval') }] : [] },
       { name: 'Users', items: [] },
       { name: 'Cluster', items: [] },
       {
@@ -167,6 +193,35 @@ export class TopBar {
       { name: 'Help', items: [] },
     ];
   });
+
+  private runItems(): MenuItem[] {
+    const c = this.code;
+    const f = this.work.files.active();
+    const run = (label: string, how: How, note: string): MenuItem => ({ label, note, ...(c.refusal(how) ? {} : { run: () => void c.run(how) }) });
+    const step = (label: string, note: string, go: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, note, ...more, ...(c.runner.paused() ? { run: go } : {}) });
+    return [
+      run('Run all', 'all', 'Ctrl+Shift+Enter'),
+      run('Run selected', 'selected', 'Alt+Enter'),
+      run('Run next', 'next', 'Ctrl+Enter'),
+      run('Debug', 'debug', 'F9'),
+      step('Into', 'F11', () => c.step('into'), { line: true }),
+      step('Over', 'F10', () => c.step('over')),
+      step('Out', 'Shift+F11', () => c.step('out')),
+      step('To here', 'Ctrl+F10', () => c.toHere()),
+      step('Continue', 'F8', () => c.step('go'), { line: true }),
+      { label: 'Pause', ...(c.runner.now()?.state === 'running' ? { run: () => void c.runner.hold() } : {}) },
+      { label: 'Stop', note: 'Shift+F8', ...(c.runner.going() ? { run: () => void c.runner.stop() } : {}) },
+      { label: 'Reset', ...(c.runner.now() ? { run: () => void c.runner.reset() } : {}) },
+      { label: 'Breakpoint in this line', note: 'Ctrl+F9', line: true, ...(c.tab() ? { run: () => c.toggleBreak() } : {}) },
+      { label: 'New query', line: true, ...(f ? { run: () => void this.queries.open(f) } : {}) },
+    ];
+  }
+
+  private showPrograms(): void {
+    this.prefs.side.set(true);
+    this.work.side.set('programs');
+    this.work.home();
+  }
 
   private dropTable(t: TableTab): void {
     const sql = dropTable(t.name);
@@ -208,19 +263,24 @@ export class TopBar {
 
   private showDatabases(): void {
     this.prefs.side.set(true);
+    this.work.side.set('databases');
     this.work.home();
   }
 
   /** Hides all, and the next click brings back those that were open. */
   protected hideAll(): void {
-    const now = { side: this.prefs.side(), value: this.work.valueOpen() };
-    if (now.side || now.value) {
+    const now = { side: this.prefs.side(), value: this.work.valueOpen(), results: this.work.resultsOpen(), details: this.work.detailsOpen() };
+    if (now.side || now.value || now.results || now.details) {
       this.before = now;
       this.prefs.side.set(false);
       this.work.valueOpen.set(false);
+      this.work.resultsOpen.set(false);
+      this.work.detailsOpen.set(false);
     } else {
       this.prefs.side.set(this.before.side);
       this.work.valueOpen.set(this.before.value);
+      this.work.resultsOpen.set(this.before.results);
+      this.work.detailsOpen.set(this.before.details);
     }
   }
 }

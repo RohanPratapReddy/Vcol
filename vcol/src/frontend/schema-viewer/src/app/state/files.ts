@@ -1,6 +1,7 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { Answer, CODE, Connection, VcolError, messageOf } from '../wire/connection';
-import { Changed, DO, Param, T } from '../wire/messages';
+import { Changed, DO, DoNumber, Param, T } from '../wire/messages';
+import type { ProgramInfo } from '../data/code';
 import type { DatabaseInfo, TableInfo } from '../data/schema';
 
 export interface FileState {
@@ -8,16 +9,14 @@ export interface FileState {
   readonly dead: number;
 }
 
+/** What lies in the .qvcol beside the file. */
 export interface Programs {
   readonly revision: number;
+  /** Approved on this computer. Nothing of it runs before. */
   readonly approved: boolean;
-  readonly count: number;
-}
-
-interface CodeList {
-  readonly revision: number;
-  readonly approved: boolean;
-  readonly objects: readonly unknown[];
+  /** Of the state that was read; an approval names it. */
+  readonly hash: string;
+  readonly objects: readonly ProgramInfo[];
 }
 
 /** One database as far as it was opened in the list. */
@@ -79,6 +78,8 @@ export class Files {
       const f = this.open().find((x) => x.no() === c.file);
       if (f) void this.refresh(f, c);
     });
+    const again = (): void => void this.lookAtPrograms().finally(() => setTimeout(again, 2000));
+    setTimeout(again, 2000);
     // a page that nobody sees asks for nothing; when it is seen again, everything may be different
     document.addEventListener('visibilitychange', () => {
       const on = document.visibilityState === 'visible';
@@ -213,16 +214,55 @@ export class Files {
     f.state.set(state);
     f.problem.set(null);
     // programs are beside the data: a file without them, or one whose programs this person may not see, still opens
-    void this.link.do<CodeList>(no, DO.CODE_LIST).then(
-      (c) => f.programs.set(c && { revision: c.revision, approved: c.approved, count: c.objects.length }),
-      () => f.programs.set(null),
-    );
+    const programs = this.loadPrograms(f, no);
     const names = new Set((databases ?? []).map((d) => d.name));
     const seen = [...f.contents().keys()].filter((name) => names.has(name));
     if (seen.length !== f.contents().size) f.contents.update((m) => new Map([...m].filter(([name]) => names.has(name))));
     const first = databases?.[0];
     if (!seen.length && first) seen.push(first.name);
-    await Promise.all(seen.map((name) => this.loadDatabase(f, name)));
+    await Promise.all([programs, ...seen.map((name) => this.loadDatabase(f, name))]);
+  }
+
+  /** The texts come along only when something is different: this is asked after every change of the file. */
+  private async loadPrograms(f: OpenFile, no: number): Promise<boolean> {
+    try {
+      const was = f.programs();
+      let now = await this.link.do<Programs>(no, DO.CODE_LIST);
+      const same = was && now && was.hash === now.hash && was.revision === now.revision && was.approved === now.approved;
+      if (!same && now?.objects.length) now = await this.link.do<Programs>(no, DO.CODE_LIST, 'texts');
+      if (f.no() !== no || same) return false;
+      f.programs.set(now);
+      return true;
+    } catch (e) {
+      if (!(e instanceof VcolError && e.quiet) && f.no() === no) f.programs.set(null);
+      return false;
+    }
+  }
+
+  /** Called when the programs of a file are at another state, without a change of its data. */
+  programsMoved: (f: OpenFile) => void = () => undefined;
+
+  /** The service tells of changes of the data only. Who changes nothing but a program is found by asking, now and then and for no texts. */
+  private async lookAtPrograms(): Promise<void> {
+    if (!this.link.ready() || document.visibilityState !== 'visible') return;
+    for (const f of this.open()) if (f.no() && (await this.loadPrograms(f, f.no()))) this.programsMoved(f);
+  }
+
+  /** A question about commands or programs, asked in one of the databases. The two are sent together, so nothing comes between them. */
+  async within<R>(f: OpenFile, database: string, what: DoNumber, a?: string, b?: string): Promise<R | null> {
+    const no = f.no();
+    if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.');
+    const [, said] = await Promise.all([database ? this.link.do(no, DO.USE, database) : null, this.link.do<R>(no, what, a, b === undefined ? {} : { b })]);
+    return said;
+  }
+
+  /** The same on the thread that changes, in the line of the other changes. */
+  async alter<R>(f: OpenFile, database: string, what: DoNumber, a: string, b?: string): Promise<R | null> {
+    return this.change(f, database, async () => {
+      const no = f.no();
+      if (database) await this.link.do(no, DO.USE, database, { change: true });
+      return this.link.do<R>(no, what, a, b === undefined ? { change: true } : { b, change: true });
+    });
   }
 
   async loadDatabase(f: OpenFile, name: string): Promise<void> {

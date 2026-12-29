@@ -1,5 +1,7 @@
 import { Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
+import type { ProgramInfo } from '../data/code';
 import { count } from '../data/format';
+import { Code } from '../state/code';
 import { OpenFile } from '../state/files';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
@@ -9,6 +11,7 @@ interface Found {
   readonly database: string;
   readonly name: string;
   readonly view: boolean;
+  readonly program?: ProgramInfo;
   readonly note: string;
 }
 
@@ -25,9 +28,9 @@ const MOST = 12;
       #field
       type="search"
       role="combobox"
-      placeholder="Find tables"
-      title="Find tables (Ctrl+K)"
-      aria-label="Find tables"
+      placeholder="Find tables and programs"
+      title="Find tables and programs (Ctrl+K)"
+      aria-label="Find tables and programs"
       aria-autocomplete="list"
       aria-controls="search-list"
       [attr.aria-expanded]="open()"
@@ -39,7 +42,7 @@ const MOST = 12;
       (keydown)="key($event)"
     />
     @if (open()) {
-      <div class="menu search-list" id="search-list" role="listbox" aria-label="Tables found">
+      <div class="menu search-list" id="search-list" role="listbox" aria-label="Found">
         @for (f of found(); track f; let k = $index) {
           <div
             role="option"
@@ -50,8 +53,8 @@ const MOST = 12;
             (pointerdown)="$event.preventDefault()"
             (click)="pick(f)"
           >
-            <v-icon name="table" />
-            <span class="table-name">{{ f.name }}</span>
+            <v-icon [name]="f.program ? 'file' : 'table'" />
+            <span [class]="f.program ? 'sql-program' : 'table-name'">{{ f.name }}</span>
             <span class="menu-note">{{ f.note }}</span>
           </div>
         } @empty {
@@ -63,6 +66,7 @@ const MOST = 12;
 })
 export class Search {
   private readonly work = inject(Workspace);
+  private readonly code = inject(Code);
   private readonly field = viewChild.required<ElementRef<HTMLInputElement>>('field');
   protected readonly text = signal('');
   protected readonly shown = signal(false);
@@ -75,6 +79,10 @@ export class Search {
     const files = this.work.files.open();
     const out: (Found & { rank: number })[] = [];
     for (const file of files) {
+      for (const p of file.programs()?.objects ?? []) {
+        const k = p.name.toLowerCase().indexOf(s);
+        if (k >= 0) out.push({ file, database: p.database, name: p.name, view: false, program: p, note: files.length > 1 ? `${file.name}, ${p.kind}` : p.kind, rank: k ? 1 : 0 });
+      }
       for (const [database, c] of file.contents()) {
         const where = files.length > 1 ? `${file.name}, ${database}` : database;
         const add = (name: string, view: boolean, note: string): void => {
@@ -112,7 +120,8 @@ export class Search {
     this.text.set('');
     this.shown.set(false);
     this.field().nativeElement.blur();
-    this.work.openTable(f.file, f.database, f.name, f.view);
+    if (f.program) this.code.openProgram(f.file, f.program);
+    else this.work.openTable(f.file, f.database, f.name, f.view);
   }
 
   protected key(e: KeyboardEvent): void {

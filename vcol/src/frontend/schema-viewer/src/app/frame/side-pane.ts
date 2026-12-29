@@ -5,8 +5,8 @@ import { Prefs } from '../state/prefs';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 import type { IconName } from '../ui/icons';
-import { LATER } from '../ui/menu';
 import { VcolError, messageOf } from '../wire/connection';
+import { ProgramsList } from './programs-list';
 
 interface Line {
   readonly id: string;
@@ -25,14 +25,17 @@ interface Line {
 /** The left pane: files, databases, tables. */
 @Component({
   selector: 'v-side-pane',
-  imports: [Icon],
-  host: { class: 'side-pane', role: 'navigation', 'aria-label': 'Databases' },
+  imports: [Icon, ProgramsList],
+  host: { class: 'side-pane', role: 'navigation', '[attr.aria-label]': "work.side() === 'programs' ? 'Programs' : 'Databases'" },
   template: `
     <div class="side-head">
-      <span class="side-tab chosen">Databases</span>
-      <button type="button" class="side-tab" disabled [title]="later">Programs</button>
+      <button type="button" class="side-tab" [class.chosen]="work.side() === 'databases'" [attr.aria-pressed]="work.side() === 'databases'" (click)="work.side.set('databases')">Databases</button>
+      <button type="button" class="side-tab" [class.chosen]="work.side() === 'programs'" [attr.aria-pressed]="work.side() === 'programs'" (click)="work.side.set('programs')">Programs</button>
       <button type="button" class="plain small" title="Hide (Ctrl+B)" aria-label="Hide the list" (click)="prefs.side.set(false)"><v-icon name="close" /></button>
     </div>
+    @if (work.side() === 'programs') {
+      <v-programs />
+    } @else {
     <input #filter class="field side-filter" type="search" placeholder="Filter by name" aria-label="Filter by name" [value]="text()" (input)="text.set(filter.value)" />
     <div class="side-list">
       @if (work.files.open().length) {
@@ -72,6 +75,7 @@ interface Line {
         <p class="side-none">No file is open yet.</p>
       }
     </div>
+    }
     <div class="side-foot">
       <span>{{ foot() }}</span>
       @if (approved()) {
@@ -83,7 +87,6 @@ interface Line {
 export class SidePane {
   protected readonly work = inject(Workspace);
   protected readonly prefs = inject(Prefs);
-  protected readonly later = LATER;
   protected readonly text = signal('');
   protected readonly focused = signal('');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
@@ -151,7 +154,7 @@ export class SidePane {
   });
   protected readonly approved = computed(() => {
     const p = this.work.files.active()?.programs();
-    return !!p && p.approved && p.count > 0;
+    return !!p && p.approved && p.objects.length > 0;
   });
 
   private fold(id: string, open: boolean): void {

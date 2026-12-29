@@ -14,17 +14,24 @@ import { QuestionWindow } from './views/question';
 import { RenameWindow } from './views/rename';
 import { StartPage } from './views/start-page';
 import { TablePage } from './views/table-page';
+import { ApprovalPage } from './views/approval-page';
+import { CodePage } from './views/code-page';
+import { CallingWindow, RenameProgram } from './views/program-windows';
+import { LiveList, QueryDock, QueryPage } from './views/query-page';
+import { Bottom } from './ui/bottom';
+import { Code } from './state/code';
+import { Queries } from './state/queries';
 import { Connection } from './wire/connection';
 
 @Component({
   selector: 'v-app',
-  imports: [RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, NewFile, NewTable, QuestionWindow, RenameWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, NewFile, NewTable, QuestionWindow, RenameWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
     <v-run-bar />
     <div class="middle">
-      @if (prefs.side()) {
+      @if (prefs.side() && work.area() !== 'approval') {
         <v-side-pane [style.width.px]="prefs.width()" />
         <div
           class="splitter"
@@ -64,12 +71,28 @@ import { Connection } from './wire/connection';
           <v-files-page />
         } @else if (work.area() === 'new-file') {
           <v-new-file />
+        } @else if (work.area() === 'approval' && work.files.active()) {
+          <v-approval />
         } @else if (work.area() === 'new-table' && work.files.active()) {
           <v-new-table />
         } @else {
           <v-tab-bar />
           @if (work.tab(); as t) {
             <v-table-page [tab]="t" />
+            @if (queries.docked().length) {
+              <v-bottom name="the query" [first]="360"><v-query-dock /></v-bottom>
+            }
+          } @else if (work.code(); as t) {
+            @if (t.kind === 'query') {
+              <div class="query-and-live">
+                <v-query-page [tab]="t" />
+                @if (queries.liveOnes().length) {
+                  <v-live-list />
+                }
+              </div>
+            } @else {
+              <v-code-page [tab]="t" />
+            }
           } @else if (work.files.open().length) {
             <div class="empty-work">
               <p>Choose a table in the list. {{ filesWord() }} open.</p>
@@ -85,12 +108,16 @@ import { Connection } from './wire/connection';
     <v-status-bar />
     <v-question />
     <v-rename />
+    <v-rename-program />
+    <v-calling />
   `,
 })
 export class App {
   protected readonly work = inject(Workspace);
   protected readonly link = inject(Connection);
   protected readonly prefs = inject(Prefs);
+  protected readonly code = inject(Code);
+  protected readonly queries = inject(Queries);
   protected readonly side = SIDE;
   private readonly top = viewChild.required(TopBar);
   private readonly now = signal(Date.now());
@@ -120,7 +147,33 @@ export class App {
     if (this.work.unsaved().length) e.preventDefault(); // the browser asks
   }
 
+  /** The keys of the programs: true when it was one of them. */
+  private runKey(e: KeyboardEvent): boolean {
+    const c = this.code;
+    if (!c.tab()) return false;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const name = `${ctrl ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.shiftKey ? 'Shift+' : ''}${e.key}`;
+    switch (name) {
+      case 'Ctrl+Shift+Enter': void c.run('all'); return true;
+      case 'Alt+Enter': void c.run('selected'); return true;
+      case 'Ctrl+Enter': void c.run('next'); return true;
+      case 'F9': void c.run('debug'); return true;
+      case 'Ctrl+F9': c.toggleBreak(); return true;
+      case 'F11': c.step('into'); return true;
+      case 'F10': c.step('over'); return true;
+      case 'Shift+F11': c.step('out'); return true;
+      case 'Ctrl+F10': c.toHere(); return true;
+      case 'F8': c.step('go'); return true;
+      case 'Shift+F8': void c.runner.stop(); return true;
+      default: return false;
+    }
+  }
+
   protected key(e: KeyboardEvent): void {
+    if (this.runKey(e)) {
+      e.preventDefault();
+      return;
+    }
     if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
     switch (e.key.toLowerCase()) {
       case 'k':
@@ -130,7 +183,11 @@ export class App {
         this.work.area.set('files');
         break;
       case 's':
-        if (this.work.area() === 'work') void this.work.tab()?.edits.save();
+        if (this.work.area() === 'work') {
+          const t = this.code.tab();
+          if (t) void this.code.save(t);
+          else void this.work.tab()?.edits.save();
+        }
         break;
       case 'b':
         this.prefs.side.set(!this.prefs.side());

@@ -1,8 +1,8 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { Draft, NEXT, changed, createTable, newDraft, targets } from '../data/ddl';
+import { Code } from '../state/code';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
-import { LATER } from '../ui/menu';
 import { Sql } from '../ui/sql';
 import { Connection, messageOf } from '../wire/connection';
 import { DraftRow } from './draft-row';
@@ -47,7 +47,7 @@ import { DraftRow } from './draft-row';
     }
     <div class="form-foot">
       <button type="button" class="button main" [disabled]="!command().sql || busy() || !link.ready()" (click)="create()">Create</button>
-      <button type="button" class="button" disabled [title]="later">Add to commands</button>
+      <button type="button" class="button" [disabled]="!command().sql || busy() || !link.ready()" title="Writes the command at the end of the commands of the file; it runs later" (click)="put()">Add to commands</button>
       <button type="button" class="button" (click)="work.home()">Cancel</button>
     </div>
   `,
@@ -55,7 +55,7 @@ import { DraftRow } from './draft-row';
 export class NewTable {
   protected readonly work = inject(Workspace);
   protected readonly link = inject(Connection);
-  protected readonly later = LATER;
+  private readonly code = inject(Code);
   protected readonly draft = newDraft;
   protected readonly table = signal('');
   protected readonly drafts = signal<readonly Draft[]>([newDraft({ name: 'id', type: 'INT', key: true, empty: false, start: NEXT }), newDraft()]);
@@ -92,6 +92,21 @@ export class NewTable {
     const f = this.file();
     // its tables are needed for the links
     if (f && !f.contents().has(database)) this.work.files.loadDatabase(f, database).catch((e: unknown) => this.problem.set(messageOf(e)));
+  }
+
+  protected async put(): Promise<void> {
+    const f = this.file();
+    const sql = this.command().sql;
+    if (!f || !sql || this.busy()) return;
+    this.busy.set(true);
+    this.problem.set(null);
+    try {
+      await this.code.addCommand(f, sql);
+    } catch (e) {
+      this.problem.set(`Nothing was added: ${messageOf(e)}`);
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   protected async create(): Promise<void> {

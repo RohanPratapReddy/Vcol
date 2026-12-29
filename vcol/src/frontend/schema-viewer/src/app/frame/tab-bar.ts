@@ -1,5 +1,5 @@
 import { Component, inject } from '@angular/core';
-import { TableTab, Workspace } from '../state/workspace';
+import { Tab, TableTab, Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 
 @Component({
@@ -7,22 +7,22 @@ import { Icon } from '../ui/icon';
   imports: [Icon],
   host: { class: 'tab-bar' },
   template: `
-    <div class="tab-list" role="tablist" aria-label="Open tables" (keydown)="key($event)">
+    <div class="tab-list" role="tablist" aria-label="Open tabs" (keydown)="key($event)">
       @for (t of work.tabs(); track t.id) {
-        <div class="tab" role="presentation" [class.chosen]="t === work.tab()" (auxclick)="$event.button === 1 && work.closeTab(t)">
+        <div class="tab" role="presentation" [class.chosen]="t === work.now()" (auxclick)="$event.button === 1 && work.closeTab(t)">
           <button
             type="button"
             role="tab"
-            class="table-name"
+            [class]="look(t)"
             [id]="'tab-' + $index"
-            [attr.aria-selected]="t === work.tab()"
-            [tabindex]="t === work.tab() ? 0 : -1"
-            [title]="t.file.name + ', ' + t.database + ', ' + t.name"
+            [attr.aria-selected]="t === work.now()"
+            [tabindex]="t === work.now() ? 0 : -1"
+            [title]="where(t)"
             (click)="work.show(t)"
           >
-            {{ t.name }}
+            {{ name(t) }}@if (dirty(t)) {<span class="tab-dirty" title="not saved">●</span>}
           </button>
-          <button type="button" class="plain small" [attr.aria-label]="'Close ' + t.name" title="Close" (click)="work.closeTab(t)"><v-icon name="close" /></button>
+          <button type="button" class="plain small" [attr.aria-label]="'Close ' + name(t)" title="Close" (click)="work.closeTab(t)"><v-icon name="close" /></button>
         </div>
       }
     </div>
@@ -31,12 +31,17 @@ import { Icon } from '../ui/icon';
 export class TabBar {
   protected readonly work = inject(Workspace);
 
+  protected readonly name = (t: Tab): string => (t instanceof TableTab ? t.name : t.name());
+  protected readonly look = (t: Tab): string => (t instanceof TableTab ? 'table-name' : t.kind === 'program' ? 'sql-program' : '');
+  protected readonly dirty = (t: Tab): boolean => !(t instanceof TableTab) && t.dirty();
+  protected readonly where = (t: Tab): string => `${t.file.name}, ${t instanceof TableTab ? t.database : t.database()}, ${this.name(t)}`;
+
   protected key(e: KeyboardEvent): void {
     const all = this.work.tabs();
-    const now = this.work.tab();
+    const now = this.work.now();
     if (!now || !all.length) return;
     const at = all.indexOf(now);
-    let next: TableTab | undefined;
+    let next: Tab | undefined;
     if (e.key === 'ArrowRight') next = all[(at + 1) % all.length];
     else if (e.key === 'ArrowLeft') next = all[(at + all.length - 1) % all.length];
     else if (e.key === 'Delete') this.work.closeTab(now);

@@ -33,6 +33,8 @@ export class RowSource {
   readonly columns = signal<readonly GridColumn[]>([], { equal: sameColumns });
   readonly problem = signal<string | null>(null);
   readonly busy = signal(false);
+  /** How long the first answer took, with the way there and back. */
+  readonly ms = signal<number | null>(null);
   readonly filter = signal<Filter>(NO_FILTER);
   readonly sort = signal<readonly SortKey[]>([]);
 
@@ -52,6 +54,8 @@ export class RowSource {
     private readonly link: Connection,
     readonly place: Place,
     private readonly isView: boolean,
+    /** A command of a person instead of a table; it only reads. */
+    private readonly own: string | null = null,
   ) {}
 
   /** The table as the list of tables knows it. A view has no known columns and rows before its first answer. */
@@ -71,6 +75,11 @@ export class RowSource {
     this.keptId = 0;
     this.begin(true);
     this.file = 0;
+  }
+
+  /** Was it asked over a connection that is gone? */
+  lostBefore(file: number): boolean {
+    return file !== 0 && file !== this.file;
   }
 
   choose(filter: Filter, sort: readonly SortKey[], rows: number | null): void {
@@ -236,11 +245,13 @@ export class RowSource {
   }
 
   private select(rest: string): string {
+    if (this.own !== null) return rest ? `SELECT * FROM (${this.own}\n) AS "result"${rest}` : this.own;
     return `SELECT ${selectList(this.isView ? [] : this.columns())} FROM ${quote(this.place.table)}${rest}`;
   }
 
   private async sortOnce(round: number): Promise<number> {
     const w = where(this.filter(), this.columns());
+    const began = performance.now();
     const a = await this.link.query(this.file, this.select(w.sql + this.order), {
       params: w.params,
       database: this.place.database,
@@ -250,6 +261,7 @@ export class RowSource {
     });
     if (round !== this.round) return a.id;
     this.keptId = a.id;
+    this.ms.set(performance.now() - began);
     if (a.head) {
       this.name(a);
       this.total.set(a.head.rows);
@@ -276,10 +288,27 @@ export class RowSource {
     return a.batches;
   }
 
+  /** The first rows, each as a list of cells. */
+  async firstRows(most: number, stop: AbortSignal): Promise<{ rows: Cell[][]; types: ValueType[][] }> {
+    const rows: Cell[][] = [];
+    const types: ValueType[][] = [];
+    const n = Math.min(most, this.total() ?? 0);
+    for (let at = 0; rows.length < n; at++) {
+      const batches = this.blocks.get(at) ? null : await this.ask(at, stop, this.round);
+      const b = this.blocks.get(at) ?? (batches && joined(batches));
+      if (!b?.rows) break;
+      for (let k = 0; k < b.rows && rows.length < n; k++) {
+        rows.push(b.columns.map((c) => c.values[k] ?? null));
+        types.push(b.columns.map((c) => c.types?.[k] ?? c.type));
+      }
+    }
+    return { rows, types };
+  }
+
   /** How many rows a filter lets through. */
   async fits(filter: Filter, stop?: AbortSignal): Promise<number> {
     const w = where(filter, this.columns());
-    const a = await this.link.query(this.file, `SELECT count(*) FROM ${quote(this.place.table)}${w.sql}`, {
+    const a = await this.link.query(this.file, `SELECT count(*) FROM ${this.own === null ? quote(this.place.table) : `(${this.own}\n) AS "result"`}${w.sql}`, {
       params: w.params,
       database: this.place.database,
       ...(stop ? { stop } : {}),
@@ -292,7 +321,7 @@ export class RowSource {
     const c = this.columns()[column];
     if (!c) return { value: null, type: T.NONE };
     const here = this.cell(row, column);
-    if (here !== undefined && !this.isCut(row, column)) return { value: here, type: this.typeAt(row, column) };
+    if (here !== undefined && (this.own !== null || !this.isCut(row, column))) return { value: here, type: this.typeAt(row, column) };
     const w = where(this.filter(), this.columns());
     const sql = `SELECT ${quote(c.name)} FROM ${quote(this.place.table)}${w.sql}${this.order} LIMIT 1 OFFSET ${row}`;
     const a = await this.link.query(this.file, sql, { params: w.params, database: this.place.database, first: 1, stop });

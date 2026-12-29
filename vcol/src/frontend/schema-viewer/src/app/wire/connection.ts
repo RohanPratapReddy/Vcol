@@ -1,11 +1,11 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
-  ASK, AskKind, Batch, Body, Changed, DO, Entry, Fault, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
+  ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
 } from './messages';
 import { PbWriter } from './pb';
 
 /** Codes below 0 are those of the service (`VU_E_..` in backend/utils/utils.h); above 0 they are this page's own. */
-export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, BUSY: -6, LIMIT: -11, LOST: 1, STOPPED: 2 } as const;
+export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, BUSY: -6, LIMIT: -11, CONFLICT: -12, LOST: 1, STOPPED: 2 } as const;
 
 export class VcolError extends Error {
   constructor(
@@ -266,7 +266,7 @@ export class Connection {
   }
 
   /** `vdb_do`; the JSON it gives, or null. */
-  async do<R = unknown>(file: number, what: (typeof DO)[keyof typeof DO], a?: string, o: { b?: string; change?: boolean } = {}): Promise<R | null> {
+  async do<R = unknown>(file: number, what: DoNumber, a?: string, o: { b?: string; change?: boolean } = {}): Promise<R | null> {
     const w = new PbWriter().uint(1, file).uint(2, what);
     if (a !== undefined) w.text(3, a);
     if (o.b !== undefined) w.text(4, o.b);
