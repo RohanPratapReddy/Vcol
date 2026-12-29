@@ -89,6 +89,8 @@ export class Workspace {
   readonly panel = signal<'filter' | 'sort' | null>(null);
   readonly valueOpen = signal(false);
   readonly note = signal<string | null>(null);
+  /** What "Files" shows when it is opened for one file: its folder, and the file marked. */
+  readonly marked = signal<{ readonly folder: number; readonly path: string } | null>(null);
   /** The question that stands over everything else. */
   readonly asking = signal<Question | null>(null);
   /** The table that gets another name. */
@@ -214,7 +216,7 @@ export class Workspace {
     }
     this.asking.set({
       title: `${plural(going.length, 'job')} of ${f.name} ${going.length === 1 ? 'is' : 'are'} not finished`,
-      text: `${going.map((j) => j.plan.name).join('; ')}. Closing the file stops ${going.length === 1 ? 'it' : 'them'}, and nothing half done stays.`,
+      text: `${going.map((j) => j.note.name).join('; ')}. Closing the file stops ${going.length === 1 ? 'it' : 'them'}, and nothing half done stays.`,
       yes: 'Stop and close',
       run: async () => {
         for (const j of going) j.halt();
@@ -304,6 +306,11 @@ export class Workspace {
 
   /** Opens the list at the left when it is hidden; the app sets this. */
   showSide: () => void = () => undefined;
+
+  showFile(folder: number, path: string): void {
+    this.marked.set({ folder, path });
+    this.area.set('files');
+  }
 
   home(): void {
     this.panel.set(null);

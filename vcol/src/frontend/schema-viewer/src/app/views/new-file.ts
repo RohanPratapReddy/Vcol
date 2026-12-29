@@ -13,14 +13,13 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
     <form class="form-column" (submit)="$event.preventDefault(); create()">
       <label>Name<input #name class="field" type="text" spellcheck="false" autocomplete="off" [value]="text()" (input)="text.set(name.value)" /></label>
       <small>{{ makes() }}</small>
-      <label>
-        Folder
-        <select #folder class="field" (change)="place.set(folder.value)">
-          @for (p of places.all(); track p.key) {
-            <option [value]="p.key" [selected]="p.key === place()">{{ p.name }}</option>
-          }
-        </select>
-      </label>
+      <div class="file-field">
+        <span>Folder</span>
+        <span class="file-row">
+          <span class="field file-name" [title]="places.nameOf(place())">{{ places.nameOf(place()) }}</span>
+          <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(place(), place.set.bind(place))">Choose</button>
+        </span>
+      </div>
       <small>A file that is already there is never replaced.</small>
       <label>First database<input #db class="field" type="text" spellcheck="false" autocomplete="off" [value]="database()" (input)="database.set(db.value)" /></label>
       <small>One file can hold several databases.</small>

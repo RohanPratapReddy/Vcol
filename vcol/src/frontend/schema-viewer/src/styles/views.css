@@ -693,6 +693,38 @@
   width: 200px;
 }
 
+.ways .type-field {
+  width: 150px;
+}
+
+.files .marked td {
+  background: var(--sel);
+  font-weight: 600;
+}
+
+.plain-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.folder-list {
+  height: 240px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  list-style: none;
+}
+
+.folder-list li {
+  padding: 7px 12px;
+}
+
+.dialog .crumbs {
+  margin: 0 0 10px;
+}
+
 .way input[type='checkbox'],
 .choice input[type='checkbox'] {
   width: 16px;

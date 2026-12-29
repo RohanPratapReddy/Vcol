@@ -1,4 +1,4 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { count, plural, size } from '../data/format';
 import { CODE, Connection, VcolError, WorkName, WorkOptions, messageOf } from '../wire/connection';
 import type { Fault, Progress } from '../wire/messages';
@@ -12,18 +12,38 @@ export interface JobAction {
   readonly run: () => void;
 }
 
-export interface JobPlan {
+/** What the service keeps of a job, so that every page can go on with it. Plain data only. */
+export interface JobNote<D = unknown> {
+  readonly id: string;
+  readonly kind: string;
   readonly name: string;
   /** Behind the numbers: "into orders", "to orders.csv". */
   readonly where?: string;
-  /** Gives the words for the end. */
-  readonly work: (job: Job) => Promise<string>;
-  readonly after?: (job: Job) => JobAction | null;
   /** What is true when it was stopped or has failed. */
   readonly nothing: string;
+  /** The open file it belongs to. */
+  readonly folder: number;
+  readonly path: string;
+  readonly data: D;
+  /** What "Start again" needs. It is left out when the service would not keep so much. */
+  readonly again?: unknown;
 }
 
-const PHASES: Readonly<Record<Progress['phase'] | 'send', string>> = { send: 'sending', read: 'reading', add: 'adding', write: 'writing' };
+export interface JobPlan<D = unknown> extends Pick<JobNote<D>, 'kind' | 'name' | 'where' | 'nothing' | 'data' | 'again'> {
+  /** Asks the service; gives what that has answered. */
+  readonly work: (job: Job) => Promise<unknown>;
+}
+
+/** What all jobs of one kind have in common, also those that began in another page. */
+export interface JobKind {
+  /** The words for the end. */
+  readonly said: (note: JobNote, answer: unknown) => string;
+  readonly after: (job: Job) => JobAction | null;
+  /** It is done. */
+  readonly done?: (job: Job) => void;
+}
+
+const PHASES: Readonly<Record<Progress['phase'] | 'send', string>> = { send: 'sending', look: 'looking at', read: 'reading', add: 'adding', write: 'writing' };
 
 /** One refused row in words, counted from 1 as a person counts. */
 export const rowOf = (f: Fault): string => (f.given === undefined ? '' : `Row ${count(f.given + 1)}`);
@@ -53,13 +73,14 @@ export class Job {
   readonly seen = signal(false);
   readonly over = computed(() => !['waiting', 'running'].includes(this.state()));
   readonly stop = new AbortController();
+  /** The service has all it needs: from here on the page may go. */
+  readonly handed = signal(false);
   private began = 0;
   private readonly left = signal(0);
 
   constructor(
     readonly id: number,
-    readonly file: OpenFile,
-    readonly plan: JobPlan,
+    public note: JobNote,
     private readonly link: Connection,
   ) {}
 
@@ -70,11 +91,12 @@ export class Job {
     if (this.stopping()) return 'stopping';
     const phase = this.phase();
     if (!phase) return 'waits until the work before it is done';
-    const n = (k: number): string => (phase === 'send' ? size(k) : count(k));
-    const rows = phase === 'send' ? '' : ' rows';
+    const bytes = phase === 'send' || phase === 'look';
+    const n = (k: number): string => (bytes ? size(k) : count(k));
+    const rows = bytes ? '' : ' rows';
     const how = this.done() && this.total() ? `${n(this.done())} of ${n(this.total())}${rows}` : this.done() ? `${n(this.done())}${rows}` : this.total() ? `${n(this.total())}${rows}` : '';
     const left = this.left();
-    return [this.plan.where, how ? `${PHASES[phase]} ${how}` : PHASES[phase], left > 1 ? `about ${left < 90 ? plural(left, 'second') : plural(Math.round(left / 60), 'minute')} left` : ''].filter(Boolean).join(', ');
+    return [this.note.where, how ? `${PHASES[phase]} ${how}` : PHASES[phase], left > 1 ? `about ${left < 90 ? plural(left, 'second') : plural(Math.round(left / 60), 'minute')} left` : ''].filter(Boolean).join(', ');
   });
 
   step(phase: Progress['phase'] | 'send', done: number, total: number): void {
@@ -96,9 +118,60 @@ export class Job {
     this.stop.abort();
   }
 
-  /** One question of this job to the service. */
-  ask<R>(what: WorkName, o: Omit<WorkOptions, 'stop' | 'on'> = {}): Promise<R | null> {
-    return this.link.work<R>(this.file.no(), what, { ...o, stop: this.stop.signal, on: (p) => this.step(p.phase, p.done, p.total) });
+  /** One question of this job to the service. When the connection breaks, the work goes on there, and this waits until it can hear of it again. */
+  async ask<R>(file: OpenFile, what: WorkName, o: Omit<WorkOptions, 'stop' | 'on' | 'note'> = {}): Promise<R | null> {
+    this.handed.set(true);
+    try {
+      return await this.link.work<R>(file.no(), what, { ...o, note: noteText(this.note), ...this.ears() });
+    } catch (e) {
+      return this.lost<R>(e);
+    }
+  }
+
+  /** The same for work that began elsewhere. */
+  async follow<R>(job: number): Promise<R | null> {
+    this.handed.set(true);
+    try {
+      return await this.link.follow<R>(job, this.ears());
+    } catch (e) {
+      return this.lost<R>(e);
+    }
+  }
+
+  private ears(): Pick<WorkOptions, 'stop' | 'on'> {
+    return { stop: this.stop.signal, on: (p) => this.step(p.phase, p.done, p.total) };
+  }
+
+  private async lost<R>(e: unknown): Promise<R | null> {
+    if (!(e instanceof VcolError && e.code === CODE.LOST) || !(await this.link.again())) throw e;
+    // the service may need a moment to see that the old connection is gone
+    for (let k = 0; k < 20; k++) {
+      const mine = (await this.link.jobs().catch(() => [])).find((x) => noteOf(x.note)?.id === this.note.id);
+      if (mine && !mine.heard) return this.follow<R>(mine.job);
+      if (!mine && this.link.ready()) break;
+      await pause(250);
+    }
+    throw e;
+  }
+}
+
+/** The service keeps at most 4096 bytes of it. */
+function noteText(n: JobNote): string {
+  const fits = (s: string): boolean => new TextEncoder().encode(s).length <= 4096;
+  const all = JSON.stringify(n);
+  if (fits(all) || n.again === undefined) return all;
+  const { again: _, ...rest } = n;
+  return JSON.stringify(rest);
+}
+
+const pause = (ms: number): Promise<void> => new Promise((ok) => setTimeout(ok, ms));
+
+function noteOf(text: string): JobNote | null {
+  try {
+    const n = JSON.parse(text) as JobNote | null;
+    return n && typeof n.id === 'string' && typeof n.kind === 'string' && typeof n.name === 'string' && typeof n.nothing === 'string' && typeof n.path === 'string' ? n : null;
+  } catch {
+    return null; // work without a name, such as a check, or of another version
   }
 }
 
@@ -120,31 +193,72 @@ export class Jobs {
     return failed ? `${plural(failed, 'job')} failed` : this.finished().length ? `${plural(this.finished().length, 'job')} finished` : '';
   });
 
+  /** Closing the page would end them: their file is still on its way. */
+  readonly bound = computed(() => this.going().some((j) => !j.handed()));
+  readonly kinds = new Map<string, JobKind>();
+
+  constructor() {
+    effect(() => {
+      if (this.link.epoch()) untracked(() => void this.adopt());
+    });
+  }
+
   of(f: OpenFile): readonly Job[] {
-    return this.going().filter((j) => j.file === f);
+    return this.going().filter((j) => j.note.folder === f.folder && j.note.path === f.path);
   }
 
   /** The promise never fails: what became of it stands in the job. */
   start(file: OpenFile, plan: JobPlan): { readonly job: Job; readonly end: Promise<Job> } {
-    const job = new Job(++this.last, file, plan, this.link);
-    this.all.update((all) => [...all, job]);
-    return { job, end: this.run(job) };
+    const { work, ...note } = plan;
+    const job = this.add({ ...note, id: crypto.randomUUID(), folder: file.folder, path: file.path });
+    return { job, end: this.run(job, () => work(job)) };
   }
 
-  private async run(job: Job): Promise<Job> {
+  private add(note: JobNote): Job {
+    const job = new Job(++this.last, note, this.link);
+    this.all.update((all) => [...all, job]);
+    return job;
+  }
+
+  /** Work of a page that was closed or loaded again. */
+  async adopt(): Promise<void> {
+    const epoch = this.link.epoch();
+    // of the page that was here a moment ago the service may not know yet that it is gone
+    for (let k = 0; k < 12 && this.link.epoch() === epoch; k++) {
+      const left = await this.link.jobs().catch(() => []);
+      for (const x of left) {
+        const note = noteOf(x.note);
+        if (x.heard || (note && this.all().some((j) => j.note.id === note.id))) continue; // its own waits for it itself
+        if (!note) {
+          this.link.follow(x.job).catch(() => undefined); // nobody asks for the end of it any more
+          continue;
+        }
+        const job = this.add(note);
+        void this.run(job, () => job.follow(x.job));
+      }
+      if (!left.some((x) => x.heard)) return;
+      await pause(250);
+    }
+  }
+
+  private async run(job: Job, work: () => Promise<unknown>): Promise<Job> {
+    const kind = (): JobKind | undefined => this.kinds.get(job.note.kind);
     try {
-      job.said.set(await job.plan.work(job));
+      const answer = await work();
+      job.said.set(kind()?.said(job.note, answer) ?? '');
       job.state.set('done');
+      kind()?.done?.(job);
     } catch (e) {
       const error = e instanceof VcolError ? e : new VcolError(0, messageOf(e));
       job.error.set(error);
       job.faults.set(error.faults);
+      const phase = job.phase();
       if (error.code === CODE.STOPPED) {
-        const at = job.done() ? ` at ${job.phase() === 'send' ? size(job.done()) : plural(job.done(), 'row')}` : '';
-        job.said.set(`stopped by you${at}. ${job.plan.nothing}`);
+        const at = job.done() ? ` at ${phase === 'send' || phase === 'look' ? size(job.done()) : plural(job.done(), 'row')}` : '';
+        job.said.set(`stopped by you${at}. ${job.note.nothing}`);
         job.state.set('stopped');
       } else {
-        job.said.set(error.code === CODE.LOST ? 'The connection was lost. Look whether it was finished before that.' : `${reason(error)}. ${job.plan.nothing}`);
+        job.said.set(error.code === CODE.LOST ? `The connection was lost. ${job.handed() ? 'Look whether it was finished before that.' : job.note.nothing}` : `${reason(error)}. ${job.note.nothing}`);
         job.state.set('failed');
       }
     }

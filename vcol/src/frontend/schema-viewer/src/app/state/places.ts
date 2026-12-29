@@ -2,6 +2,12 @@ import { Injectable, computed, effect, inject, signal, untracked } from '@angula
 import { Connection } from '../wire/connection';
 import type { OpenFile } from './files';
 
+/** Somebody chooses a folder. */
+export interface Choosing {
+  readonly place: string;
+  readonly done: (place: string) => void;
+}
+
 export interface Place {
   /** `0:` or `0:folder/below`. */
   readonly key: string;
@@ -12,6 +18,7 @@ export interface Place {
 @Injectable({ providedIn: 'root' })
 export class Places {
   private readonly link = inject(Connection);
+  readonly choosing = signal<Choosing | null>(null);
   private readonly inside = signal<readonly Place[]>([]);
   private readonly more = signal<readonly Place[]>([]);
   readonly all = computed(() => {
@@ -42,6 +49,17 @@ export class Places {
     const key = `${f.folder}:${at < 0 ? '' : f.path.slice(0, at)}`;
     if (!untracked(this.all).some((p) => p.key === key)) this.more.update((all) => [...all, { key, name: f.place }]);
     return key;
+  }
+
+  /** Asks for a folder, also for one far below. */
+  choose(place: string, done: (place: string) => void): void {
+    this.choosing.set({ place, done });
+  }
+
+  nameOf(key: string): string {
+    const at = key.indexOf(':');
+    const name = this.link.folders()[Number(key.slice(0, at))] ?? '';
+    return at + 1 < key.length ? `${name}/${key.slice(at + 1)}` : name;
   }
 
   static target(place: string, name: string): { folder: number; path: string } {

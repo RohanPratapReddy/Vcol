@@ -1,6 +1,7 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
   ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Progress, Tail, decodeSay, encodeAsk, encodeValue,
+  Left,
 } from './messages';
 import { PbWriter } from './pb';
 
@@ -68,12 +69,24 @@ export interface WorkOptions {
   readonly take?: number;
   readonly settings?: Readonly<Record<string, unknown>>;
   readonly to?: { readonly folder: number; readonly path: string };
+  /** What a page that comes back has to know of it. */
+  readonly note?: string;
   readonly stop?: AbortSignal;
   readonly on?: (p: Progress) => void;
 }
 
-/** A file goes to the service in pieces of this size. */
+/** What is sent: one file, or a folder with several. */
+export interface Source {
+  readonly name: string;
+  readonly size: number;
+  /** Their names have / between them. */
+  readonly files: readonly { readonly path: string; readonly data: Blob }[];
+  readonly folder: boolean;
+}
+
+/** A file goes to the service in pieces of this size, and so many are on their way at once. */
 const PIECE = 1 << 20;
+const AHEAD = 4;
 
 interface Waiting {
   readonly on: (body: Body) => void;
@@ -262,9 +275,12 @@ export class Connection {
     this.send(kind, body, () => undefined).promise.catch(() => undefined);
   }
 
-  async list(folder: number, path: string): Promise<readonly Entry[]> {
+  /** `all`: also the files that exports make, not only .vcol. */
+  async list(folder: number, path: string, all = false): Promise<readonly Entry[]> {
     let found: readonly Entry[] = [];
-    await this.send(ASK.LIST, new PbWriter().uint(1, folder).text(2, path), (b) => {
+    const w = new PbWriter().uint(1, folder).text(2, path);
+    if (all) w.bool(3, true);
+    await this.send(ASK.LIST, w, (b) => {
       if (b.is === 'entries') found = b.entries;
     }).promise;
     return found;
@@ -341,18 +357,27 @@ export class Connection {
     return batches;
   }
 
-  /** Sends a file to the service, for one work with it; its number there. */
-  async take(file: number, data: File, stop: AbortSignal, on: (done: number) => void): Promise<number> {
+  /** Sends a file or a folder to the service, for one work with it; its number there. */
+  async take(file: number, source: Source, stop: AbortSignal, on: (done: number) => void): Promise<number> {
     let take = 0;
-    await this.send(ASK.TAKE, new PbWriter().uint(1, file).text(2, data.name).uint(3, data.size), (b) => {
+    const w = new PbWriter().uint(1, file).text(2, source.name).uint(3, source.size);
+    if (source.folder) for (const f of source.files) w.message(4, new PbWriter().text(1, f.path).uint(2, f.data.size));
+    await this.send(ASK.TAKE, w, (b) => {
       if (b.is === 'done') take = b.value;
     }).promise;
+    let done = 0;
+    const way: Promise<void>[] = [];
     try {
-      for (let at = 0; at < data.size; at += PIECE) {
-        const piece = new Uint8Array(await data.slice(at, at + PIECE).arrayBuffer());
-        await this.send(ASK.PART, new PbWriter().uint(1, file).uint(2, take).bytes(3, piece), () => undefined, stop).promise;
-        on(Math.min(at + PIECE, data.size));
+      for (const f of source.files) {
+        for (let at = 0; at < f.data.size; at += PIECE) {
+          const piece = new Uint8Array(await f.data.slice(at, at + PIECE).arrayBuffer());
+          if (way.length >= AHEAD) await way.shift();
+          const p = this.send(ASK.PART, new PbWriter().uint(1, file).uint(2, take).bytes(3, piece), () => undefined, stop).promise.then(() => on((done += piece.length)));
+          p.catch(() => undefined); // it is heard below, in its turn
+          way.push(p);
+        }
       }
+      await Promise.all(way);
     } catch (e) {
       this.leave(file, take);
       throw e;
@@ -371,10 +396,42 @@ export class Connection {
     if (o.take) w.uint(3, o.take);
     if (o.settings) w.text(4, JSON.stringify(o.settings));
     if (o.to) w.uint(5, o.to.folder).text(6, o.to.path);
+    if (o.note) w.text(7, o.note);
+    return this.long<R>(ASK.WORK, w, o);
+  }
+
+  /** Long work that began in a page, or a connection, that is gone. */
+  async jobs(): Promise<readonly Left[]> {
+    let left: readonly Left[] = [];
+    await this.send(ASK.JOBS, new PbWriter(), (b) => {
+      if (b.is === 'works') left = b.works;
+    }).promise;
+    return left;
+  }
+
+  /** From now on this page hears what becomes of it, as if it had begun it. */
+  follow<R = unknown>(job: number, o: Pick<WorkOptions, 'stop' | 'on'> = {}): Promise<R | null> {
+    return this.long<R>(ASK.FOLLOW, new PbWriter().uint(1, job), o);
+  }
+
+  /** Settles when there is a connection again: true, or when there will be none: false. */
+  again(): Promise<boolean> {
+    return new Promise((ok) => {
+      const look = (): void => {
+        const s = this.state();
+        if (s === 'ready') ok(true);
+        else if (s === 'refused') ok(false);
+        else setTimeout(look, 100);
+      };
+      look();
+    });
+  }
+
+  private async long<R>(kind: AskKind, w: PbWriter, o: Pick<WorkOptions, 'stop' | 'on'>): Promise<R | null> {
     let json = '';
     try {
       await this.send(
-        ASK.WORK,
+        kind,
         w,
         (b) => {
           if (b.is === 'progress') o.on?.(b.progress);

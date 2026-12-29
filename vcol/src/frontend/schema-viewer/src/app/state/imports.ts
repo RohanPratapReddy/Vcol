@@ -1,10 +1,10 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { plural } from '../data/format';
 import type { TableInfo } from '../data/schema';
-import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
+import { CODE, Connection, Source, VcolError, messageOf } from '../wire/connection';
 import type { Fault } from '../wire/messages';
 import type { OpenFile } from './files';
-import { Job, Jobs, soon } from './jobs';
+import { Job, JobNote, Jobs, soon } from './jobs';
 import { Workspace } from './workspace';
 
 export const FORMATS = [
@@ -15,6 +15,8 @@ export interface FoundColumn {
   readonly name: string;
   readonly type: string;
   readonly first: unknown;
+  /** How it stands in the file, when that may be different: 01234. */
+  readonly text?: string;
 }
 
 /** A table of a dump, as the service lists tables. */
@@ -40,11 +42,46 @@ export interface Found {
 export interface Way {
   readonly from: string;
   readonly to: string;
+  /** The type of a new column; empty: the one that was found. */
+  readonly type?: string;
+}
+
+/** What has to be known of an import when it is over. */
+interface ImportData {
+  readonly dump: boolean;
+  /** Of a dump: all of its databases. */
+  readonly databases: readonly string[];
+  readonly table: string;
+  readonly tables: number;
+  readonly rows: number;
+  readonly add: boolean;
+}
+
+/** One file that was chosen. */
+export const oneFile = (f: File): Source => ({ name: f.name, size: f.size, files: [{ path: f.name, data: f }], folder: false });
+
+/** The folder that mongodump makes: a folder for each database, with a file for each collection. What else lies there is not sent. */
+export function dumpFolder(name: string, files: readonly { readonly path: string; readonly data: File }[]): Source {
+  const mine = files.flatMap(({ path, data }) => {
+    const parts = path.split('/').filter(Boolean);
+    const file = parts.at(-1) ?? '';
+    if (!/\.(bson|metadata\.json)(\.gz)?$/i.test(file) || file.startsWith('.')) return [];
+    const above = parts.at(-2) ?? name;
+    return /^oplog\.bson/i.test(file) ? [] : [{ path: `${above}/${file}`, data }];
+  });
+  if (!mine.some((f) => /\.bson(\.gz)?$/i.test(f.path))) throw new Error('There is no MongoDB dump in this folder: it has no .bson files.');
+  const seen = new Set<string>();
+  for (const f of mine) {
+    if (seen.has(f.path)) throw new Error(`There is more than one dump in this folder: ${f.path} is there twice. Choose the folder of one of them.`);
+    seen.add(f.path);
+  }
+  mine.sort((a, b) => (a.path < b.path ? -1 : 1));
+  return { name, size: mine.reduce((n, f) => n + f.data.size, 0), files: mine, folder: true };
 }
 
 /** One import from the choice of the file to its end. It stays while other pages are shown. */
 export class ImportDraft {
-  readonly source = signal<File | null>(null);
+  readonly source = signal<Source | null>(null);
   readonly format = signal('');
   readonly sheet = signal('');
   readonly names = signal(true);
@@ -68,10 +105,12 @@ export class ImportDraft {
   stop = new AbortController();
   readonly dump = computed(() => this.found()?.format === 'dump');
   readonly target = computed(() => this.file.table(this.database(), this.table()) ?? null);
-  /** The column that tells the rows of the table apart, when it is one alone and the file has it. */
-  readonly key = computed(() => {
+  /** The databases of a dump. Only when it is one alone it can get another name. */
+  readonly databases = computed(() => this.found()?.databases?.map((x) => x.name) ?? []);
+  /** The columns that tell the rows of the table apart, when the file has all of them. */
+  readonly key = computed<readonly string[] | null>(() => {
     const key = this.target()?.rules?.key;
-    return key?.length === 1 && this.ways().some((w) => w.to === key[0]) ? key[0]! : null;
+    return key?.length && key.every((k) => this.ways().some((w) => w.to === k)) ? key : null;
   });
 
   constructor(readonly file: OpenFile) {}
@@ -85,6 +124,58 @@ export class Imports {
   private readonly jobs = inject(Jobs);
   private readonly work = inject(Workspace);
   readonly now = signal<ImportDraft | null>(null);
+  /** Those of this page, by the id of their job. */
+  private readonly drafts = new Map<string, ImportDraft>();
+
+  constructor() {
+    this.jobs.kinds.set('import', {
+      said: (n, answer) => {
+        const d = n.data as ImportData;
+        const rows = (answer as { rows?: number } | null)?.rows ?? d.rows;
+        if (!d.dump) return `${plural(rows, 'row')} into ${d.table}`;
+        return `${plural(d.tables, 'table')} in ${d.databases.length === 1 ? `the database ${d.databases[0]}` : plural(d.databases.length, 'database')}`;
+      },
+      after: (j) => {
+        const d = j.note.data as ImportData;
+        if (j.state() === 'done') return { word: d.dump ? 'Show databases' : 'Show table', run: () => void this.show(j.note) };
+        return { word: j.faults().length ? 'Show row' : 'Start again', run: () => void this.back(j) };
+      },
+    });
+  }
+
+  /** The page of an import that did not work. Of one that began in another page the file has to be chosen again. */
+  private async back(j: Job): Promise<void> {
+    let d = this.drafts.get(j.note.id);
+    if (!d) {
+      const f = await this.fileOf(j.note);
+      if (!f) return;
+      const { dump, databases, table, add } = j.note.data as ImportData;
+      d = new ImportDraft(f);
+      d.database.set(dump ? (f.databases()?.[0]?.name ?? '') : (databases[0] ?? ''));
+      if (add) {
+        d.into.set('add');
+        d.table.set(table);
+        await this.work.files.loadDatabase(f, d.database()).catch(() => undefined);
+      }
+      this.blame(d, j);
+    }
+    const other = this.now();
+    if (other && other !== d) this.forget(other);
+    this.now.set(d);
+    this.work.area.set('import');
+  }
+
+  private blame(d: ImportDraft, j: Job): void {
+    const f = j.faults();
+    d.problem.set(j.state() === 'stopped' ? null : f[0]?.given === undefined ? j.said() : `${f.length === 1 ? 'A row does' : 'Some rows do'} not fit. Nothing was added.`);
+    d.faults.set(f);
+  }
+
+  /** The file of a job; after a reload of the page it may not be open. */
+  private async fileOf(n: JobNote): Promise<OpenFile | null> {
+    if (!(await this.work.openFile(n.folder, n.path))) return null;
+    return this.work.files.open().find((f) => f.folder === n.folder && f.path === n.path) ?? null;
+  }
 
   /** The page for it, into this table when one is named. */
   open(table = ''): void {
@@ -122,13 +213,28 @@ export class Imports {
     this.work.home();
   }
 
-  async choose(d: ImportDraft, source: File): Promise<void> {
+  /** A folder that was chosen or dropped. */
+  async folder(d: ImportDraft, name: string, files: readonly { readonly path: string; readonly data: File }[]): Promise<void> {
+    try {
+      await this.choose(d, dumpFolder(name, files));
+    } catch (e) {
+      this.forget(d);
+      d.source.set(null);
+      d.found.set(null);
+      d.busy.set(null);
+      d.format.set('');
+      d.faults.set([]);
+      d.problem.set(messageOf(e));
+    }
+  }
+
+  async choose(d: ImportDraft, source: Source): Promise<void> {
     this.forget(d);
     d.source.set(source);
     d.format.set('');
     d.sheet.set('');
     d.names.set(true);
-    const stem = source.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N}_]+/gu, '_').replace(/^_+|_+$/g, '');
+    const stem = (source.folder ? source.name : source.name.replace(/\.[^.]*$/, '')).replace(/[^\p{L}\p{N}_]+/gu, '_').replace(/^_+|_+$/g, '');
     d.name.set(stem || 'data');
     await this.look(d);
   }
@@ -143,7 +249,14 @@ export class Imports {
     try {
       await this.send(d, stop.signal, (n, all) => d.busy.set(`Sending the file, ${Math.floor((100 * n) / (all || 1))} %`));
       d.busy.set('Looking at the file');
-      const found = await this.link.work<Found>(d.file.no(), 'look', { take: d.take, settings: this.how(d), stop: stop.signal });
+      const found = await this.link.work<Found>(d.file.no(), 'look', {
+        take: d.take,
+        settings: this.how(d),
+        stop: stop.signal,
+        on: (p) => {
+          if (d.stop === stop && p.total) d.busy.set(`Looking at the file, ${Math.floor((100 * p.done) / p.total)} %`);
+        },
+      });
       if (stop.signal.aborted) return;
       d.found.set(found);
       if (found && found.format !== 'dump') d.format.set(found.format);
@@ -200,49 +313,42 @@ export class Imports {
     const source = d.source();
     if (!found || !source || d.running()) return;
     const dump = d.dump();
-    const table = d.into() === 'new' ? d.name().trim() : d.table();
-    const rows = found.rows ?? 0;
-    const key = d.replace() && d.into() === 'add' ? d.key() : null;
+    const fresh = d.into() === 'new';
+    const table = fresh ? d.name().trim() : d.table();
+    // several databases keep their names
+    const databases = !dump ? [d.database()] : d.databases().length > 1 ? d.databases() : [d.name().trim()];
+    const where = !dump ? `into ${table}` : databases.length > 1 ? `into ${plural(databases.length, 'database')}` : `into ${databases[0]}`;
+    const columns = d.ways().filter((w) => w.to).map((w) => ({ from: w.from, to: w.to, ...(fresh && w.type ? { type: w.type } : {}) }));
+    const key = d.replace() && !fresh ? d.key() : null;
     d.problem.set(null);
     d.faults.set([]);
     const settings = dump
-      ? { ...this.how(d), database: d.name().trim(), strict: d.strict() }
-      : { ...this.how(d), database: d.database(), table, new: d.into() === 'new', columns: d.ways().filter((w) => w.to), ...(key ? { key } : {}) };
+      ? { ...this.how(d), ...(databases.length > 1 ? {} : { database: databases[0] }), strict: d.strict() }
+      : { ...this.how(d), database: d.database(), table, new: fresh, columns, ...(key ? { key } : {}) };
     const { job, end } = this.jobs.start(d.file, {
+      kind: 'import',
       name: `Import ${source.name}`,
-      where: dump ? `into ${d.name().trim()}` : `into ${table}`,
+      where,
       nothing: 'Nothing was added.',
       work: async (j) => {
         await this.send(d, j.stop.signal, (n, all) => j.step('send', n, all));
         j.phase.set(null);
         j.state.set('waiting');
-        await j.ask('import', { take: d.take, settings });
-        return dump ? `${plural(found.databases?.reduce((n, x) => n + x.tables.length, 0) ?? 0, 'table')} in the database ${d.name().trim()}` : `${plural(rows, 'row')} into ${table}`;
+        return j.ask(d.file, 'import', { take: d.take, settings });
       },
-      after: (j) => {
-        if (j.state() === 'done') return dump ? { word: 'Show databases', run: () => this.showList() } : { word: 'Show table', run: () => this.show(d, table) };
-        const run = (): void => {
-          if (this.now() !== d) {
-            const other = this.now();
-            if (other) this.forget(other);
-          }
-          this.now.set(d);
-          this.work.area.set('import');
-        };
-        return { word: j.faults().length ? 'Show row' : 'Start again', run };
-      },
+      data: { dump, databases, table: dump ? '' : table, tables: found.databases?.reduce((n, x) => n + x.tables.length, 0) ?? 0, rows: found.rows ?? 0, add: !fresh } satisfies ImportData,
     });
+    this.drafts.set(job.note.id, d);
     d.job.set(job);
     void end.then(async () => {
       if (job.state() === 'done') {
+        this.drafts.delete(job.note.id);
         this.forget(d);
         if (this.now() === d) this.now.set(null);
         await this.work.files.refresh(d.file, null);
-        if (dump) await this.work.files.loadDatabase(d.file, d.name().trim()).catch(() => undefined);
+        if (dump && databases[0]) await this.work.files.loadDatabase(d.file, databases[0]).catch(() => undefined);
       } else if (job.state() === 'failed') {
-        const f = job.faults();
-        d.problem.set(f[0]?.given === undefined ? job.said() : `${f.length === 1 ? 'A row does' : 'Some rows do'} not fit. Nothing was added.`);
-        d.faults.set(f);
+        this.blame(d, job);
         if (this.now() === d && this.work.area() === 'import') job.seen.set(true);
       }
     });
@@ -252,12 +358,20 @@ export class Imports {
     }
     if (job.state() !== 'done' || this.work.area() !== 'import') return;
     await this.work.files.refresh(d.file, null);
-    if (dump) this.showList();
-    else this.show(d, table);
+    if (this.work.files.open().includes(d.file)) await this.show(job.note);
   }
 
-  private show(d: ImportDraft, table: string): void {
-    if (this.work.files.open().includes(d.file)) this.work.openTable(d.file, d.database(), table, false);
+  private async show(n: JobNote): Promise<void> {
+    const { dump, databases, table } = n.data as ImportData;
+    const f = await this.fileOf(n);
+    if (!f) return;
+    if (dump) {
+      this.showList();
+      return;
+    }
+    const database = databases[0] ?? '';
+    if (!f.contents().has(database)) await this.work.files.loadDatabase(f, database).catch(() => undefined);
+    this.work.openTable(f, database, table, false);
   }
 
   private showList(): void {

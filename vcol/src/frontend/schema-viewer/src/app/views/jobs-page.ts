@@ -8,21 +8,21 @@ import { Job, JobAction, Jobs } from '../state/jobs';
   template: `
     <div class="jobs-head">
       <h1>Jobs</h1>
-      <p class="mid">They go on while you work. This tab has to stay open.</p>
+      <p class="mid">They go on while you work, also when you close this tab. Only a file that is still being sent needs it open.</p>
       <button type="button" class="button" [disabled]="!jobs.finished().length" (click)="jobs.clear()">Clear finished</button>
     </div>
     @for (j of jobs.going(); track j.id) {
-      <section class="job" [attr.aria-label]="j.plan.name">
+      <section class="job" [attr.aria-label]="j.note.name">
         <div class="job-words">
-          <b>{{ j.plan.name }}</b>
+          <b>{{ j.note.name }}</b>
           <span>{{ j.detail() }}</span>
           <span class="job-bar">
             @if (j.percent() !== null) {
-              <progress max="100" [value]="j.percent()" [attr.aria-label]="j.plan.name"></progress><span>{{ j.percent() }} %</span>
+              <progress max="100" [value]="j.percent()" [attr.aria-label]="j.note.name"></progress><span>{{ j.percent() }} %</span>
             } @else if (j.state() === 'running') {
-              <progress [attr.aria-label]="j.plan.name"></progress><span></span>
+              <progress [attr.aria-label]="j.note.name"></progress><span></span>
             } @else {
-              <progress max="100" value="0" [attr.aria-label]="j.plan.name"></progress><span>waiting</span>
+              <progress max="100" value="0" [attr.aria-label]="j.note.name"></progress><span>waiting</span>
             }
           </span>
         </div>
@@ -37,7 +37,7 @@ import { Job, JobAction, Jobs } from '../state/jobs';
         @for (j of jobs.finished(); track j.id) {
           <li>
             <span [class]="looks[j.state()]">{{ words[j.state()] }}</span>
-            <b>{{ j.plan.name }}</b>
+            <b>{{ j.note.name }}</b>
             <span class="job-said">{{ j.said() }}</span>
             @if (action(j); as a) {
               <button type="button" class="link" (click)="a.run()">{{ a.word }}</button>
@@ -54,10 +54,11 @@ export class JobsPage {
   protected readonly words = { waiting: '', running: '', done: 'Done', stopped: 'Stopped', failed: 'Failed' } as const;
   protected readonly looks = { waiting: '', running: '', done: 'good-text', stopped: 'warn-text', failed: 'bad-text' } as const;
   constructor() {
+    void this.jobs.adopt(); // also those of a tab that was closed a moment ago
     effect(() => {
       for (const j of this.jobs.finished()) j.seen.set(true);
     });
   }
 
-  protected readonly action = (j: Job): JobAction | null => (j.file.no() ? (j.plan.after?.(j) ?? null) : null);
+  protected readonly action = (j: Job): JobAction | null => this.jobs.kinds.get(j.note.kind)?.after(j) ?? null;
 }

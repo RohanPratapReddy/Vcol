@@ -28,7 +28,7 @@ const KINDS: readonly (readonly [ExportFormat, string, string])[] = [
         <fieldset class="into">
           <legend>What</legend>
           <label class="choice"><input type="radio" name="what" [checked]="d.what() === 'table'" [disabled]="!tables().length" (change)="d.what.set('table')" />One table</label>
-          <label class="choice"><input type="radio" name="what" [checked]="d.what() === 'all'" (change)="whole(d)" />Everything</label>
+          <label class="choice"><input type="radio" name="what" [checked]="d.what() === 'all'" (change)="whole(d)" />{{ databases().length > 1 && d.what() === 'all' && d.format() !== 'vcol' ? 'A whole database' : 'The whole file' }}</label>
         </fieldset>
         <div class="form-line">
           @if (d.what() === 'table') {
@@ -91,14 +91,13 @@ const KINDS: readonly (readonly [ExportFormat, string, string])[] = [
       }
       <div class="form-line">
         <label>Save as<input #name class="field" type="text" spellcheck="false" autocomplete="off" [value]="d.called()" (input)="d.stem.set(name.value)" /></label>
-        <label>
-          Folder
-          <select #folder class="field" (change)="d.place.set(folder.value)">
-            @for (p of places.all(); track p.key) {
-              <option [value]="p.key" [selected]="p.key === d.place()">{{ p.name }}</option>
-            }
-          </select>
-        </label>
+        <div class="file-field">
+          <span>Folder</span>
+          <span class="file-row">
+            <span class="field file-name" [title]="places.nameOf(d.place())">{{ places.nameOf(d.place()) }}</span>
+            <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(d.place(), d.place.set.bind(d.place))">Choose</button>
+          </span>
+        </div>
       </div>
       <small>{{ badName() ?? 'Makes ' + d.path() + '. ' + (d.format() === 'vcol' ? 'A .vcol file that is there already is never replaced.' : 'If the file is there already, you are asked first.') }}</small>
       @if (d.problem(); as p) {

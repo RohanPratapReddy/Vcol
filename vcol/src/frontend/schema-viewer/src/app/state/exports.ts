@@ -3,7 +3,7 @@ import { plural, size } from '../data/format';
 import { quote } from '../data/sql';
 import { CODE, Connection, VcolError } from '../wire/connection';
 import type { OpenFile } from './files';
-import { Jobs, soon } from './jobs';
+import { Job, JobNote, Jobs, soon } from './jobs';
 import { Places } from './places';
 import { Workspace } from './workspace';
 
@@ -48,6 +48,44 @@ export class ExportDraft {
   });
 }
 
+interface ExportData {
+  readonly to: { readonly folder: number; readonly path: string };
+}
+
+/** An `ExportDraft` as plain values. */
+interface ExportAgain {
+  readonly what: 'table' | 'all' | 'query';
+  readonly sql: string;
+  readonly database: string;
+  readonly table: string;
+  readonly without: readonly string[];
+  readonly where: string;
+  readonly format: ExportFormat;
+  readonly dump: string;
+  readonly escape: boolean;
+  readonly place: string;
+  readonly stem: string | null;
+}
+
+const plain = (d: ExportDraft): ExportAgain => ({
+  what: d.what(), sql: d.sql, database: d.database(), table: d.table(), without: [...d.without()], where: d.where(), format: d.format(), dump: d.dump(), escape: d.escape(), place: d.place(), stem: d.stem(),
+});
+
+function draftFrom(file: OpenFile, a: ExportAgain): ExportDraft {
+  const d = new ExportDraft(file, a.sql);
+  d.what.set(a.what);
+  d.database.set(a.database);
+  d.table.set(a.table);
+  d.without.set(new Set(a.without));
+  d.where.set(a.where);
+  d.format.set(a.format);
+  d.dump.set(a.dump);
+  d.escape.set(a.escape);
+  d.place.set(a.place);
+  d.stem.set(a.stem);
+  return d;
+}
+
 @Injectable({ providedIn: 'root' })
 export class Exports {
   private readonly link = inject(Connection);
@@ -57,6 +95,50 @@ export class Exports {
   readonly now = signal<ExportDraft | null>(null);
   /** What was exported last, for each table: "Export" does the same again. */
   private readonly before = new Map<string, ExportDraft>();
+
+  constructor() {
+    const show = (n: JobNote): { word: string; run: () => void } => {
+      const { to } = n.data as ExportData;
+      return { word: 'Show file', run: () => this.work.showFile(to.folder, to.path) };
+    };
+    const words = (n: JobNote, answer: unknown): string => {
+      const said = answer as { rows?: number; bytes?: number } | null;
+      return `${[said?.rows === undefined ? '' : plural(said.rows, 'row'), said?.bytes === undefined ? '' : size(said.bytes)].filter(Boolean).join(', ') || 'done'}, to ${(n.data as ExportData).to.path}`;
+    };
+    this.jobs.kinds.set('export', {
+      said: words,
+      after: (j) => (j.state() === 'done' ? show(j.note) : { word: 'Start again', run: () => void this.repeat(j) }),
+      done: (j) => {
+        if ((j.note.data as ExportData).to.path.endsWith('.vcol')) void this.places.look();
+      },
+    });
+    this.jobs.kinds.set('backup', {
+      said: words,
+      after: (j) => (j.state() === 'done' ? show(j.note) : { word: 'Start again', run: () => void this.fileOf(j).then((f) => f && this.backUp(f)) }),
+      done: () => void this.places.look(),
+    });
+  }
+
+  /** The file of a job; after a reload of the page it may not be open. */
+  private async fileOf(j: Job): Promise<OpenFile | null> {
+    const { folder, path } = j.note;
+    if (!(await this.work.openFile(folder, path))) return null;
+    return this.work.files.open().find((f) => f.folder === folder && f.path === path) ?? null;
+  }
+
+  private async repeat(j: Job): Promise<void> {
+    const f = await this.fileOf(j);
+    if (!f) return;
+    const a = j.note.again as ExportAgain | undefined;
+    if (!a) {
+      this.open();
+      return;
+    }
+    const d = draftFrom(f, a);
+    if (!f.contents().has(a.database)) await this.work.files.loadDatabase(f, a.database).catch(() => undefined);
+    this.now.set(d);
+    this.work.area.set('export');
+  }
 
   /** The page for it. */
   open(sql?: string, database?: string): void {
@@ -99,11 +181,12 @@ export class Exports {
     const columns = d.columns();
     d.problem.set(null);
     const { job, end } = this.jobs.start(d.file, {
+      kind: 'export',
       name: `Export ${what === 'query' ? 'a result' : what === 'table' ? d.table() : d.format() === 'vcol' ? d.file.name : d.database()}`,
       where: `to ${d.path()}`,
       nothing: replace ? 'The file is as it was.' : 'No file was made.',
       work: async (j) => {
-        const said = await j.ask<{ rows?: number; bytes?: number }>('export', {
+        return j.ask(d.file, 'export', {
           to,
           settings: {
             format: d.format() === 'dump' ? d.dump() : d.format(), database: d.database(), replace,
@@ -111,15 +194,14 @@ export class Exports {
             ...(d.format() === 'csv' && d.escape() ? { escape: true } : {}),
           },
         });
-        return `${[said?.rows === undefined ? '' : plural(said.rows, 'row'), said?.bytes === undefined ? '' : size(said.bytes)].filter(Boolean).join(', ') || 'done'}, to ${d.path()}`;
       },
-      after: (j) => (j.state() === 'done' ? null : { word: 'Start again', run: () => (this.now.set(d), this.work.area.set('export')) }),
+      data: { to } satisfies ExportData,
+      again: plain(d),
     });
     const quick = await soon(end);
     void end.then(() => {
       if (job.state() === 'done') {
         if (what === 'table') this.before.set(JSON.stringify([d.file.key, d.database(), d.table()]), d);
-        if (d.format() === 'vcol') void this.places.look();
         return;
       }
       if (job.state() !== 'failed') return;
@@ -152,20 +234,22 @@ export class Exports {
     const stem = `${f.name.replace(/\.vcol$/i, '')}-${date}`;
     const place = this.places.beside(f);
     this.jobs.start(f, {
+      kind: 'backup',
       name: `Back up ${f.name}`,
       nothing: 'No copy was made.',
       work: async (j) => {
         for (let k = 1; ; k++) {
           const name = `${stem}${k > 1 ? `-${k}` : ''}.vcol`;
+          const to = Places.target(place, name);
+          j.note = { ...j.note, data: { to } satisfies ExportData };
           try {
-            const said = await j.ask<{ bytes?: number }>('backup', { to: Places.target(place, name) });
-            return `${size(said?.bytes ?? 0)}, to ${name}`;
+            return await j.ask(f, 'backup', { to });
           } catch (e) {
             if (!(e instanceof VcolError && e.code === CODE.EXISTS) || k > 98) throw e;
           }
         }
       },
-      after: (j) => (j.state() === 'done' ? null : { word: 'Start again', run: () => this.backUp(f) }),
+      data: { to: Places.target(place, `${stem}.vcol`) } satisfies ExportData,
     });
     this.work.area.set('jobs');
   }

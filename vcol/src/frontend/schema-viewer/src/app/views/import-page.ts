@@ -1,13 +1,30 @@
 import { Component, computed, inject } from '@angular/core';
 import { count, plural, size } from '../data/format';
+import { TYPES } from '../data/ddl';
 import { typeOf } from '../data/schema';
-import { FORMATS, Found, FoundColumn, FoundTable, ImportDraft, Imports } from '../state/imports';
+import { FORMATS, Found, FoundColumn, FoundTable, ImportDraft, Imports, oneFile } from '../state/imports';
 import { rowOf, whyOf } from '../state/jobs';
 import { Workspace } from '../state/workspace';
 import { Sql } from '../ui/sql';
-import { Connection } from '../wire/connection';
+import { Connection, messageOf } from '../wire/connection';
 
 const word = (v: unknown): string => (v === null || v === undefined ? '' : typeof v === 'string' ? v : JSON.stringify(v));
+
+/** All files of a folder that was dropped, their names from this folder on. */
+async function below(dir: FileSystemDirectoryEntry, at = dir.name): Promise<{ path: string; data: File }[]> {
+  const reader = dir.createReader();
+  const out: { path: string; data: File }[] = [];
+  for (;;) {
+    // it gives them in portions, and an empty one at the end
+    const some = await new Promise<FileSystemEntry[]>((ok, no) => reader.readEntries(ok, no));
+    if (!some.length) return out;
+    for (const e of some) {
+      const path = `${at}/${e.name}`;
+      if (e.isDirectory) out.push(...(await below(e as FileSystemDirectoryEntry, path)));
+      else out.push({ path, data: await new Promise<File>((ok, no) => (e as FileSystemFileEntry).file(ok, no)) });
+    }
+  }
+}
 
 /** What a dump has that a table here cannot have, one line each. */
 function lost(report: Found['report']): string[] {
@@ -29,12 +46,14 @@ function lost(report: Found['report']): string[] {
           <span class="file-row">
             <span class="field file-name" [class.mid]="!d.source()">{{ d.source()?.name ?? 'Choose a file, or drop it here' }}</span>
             <button type="button" class="button" [disabled]="d.running() || !link.ready()" (click)="pick.click()">Choose</button>
+            <button type="button" class="button" title="A folder of mongodump" [disabled]="d.running() || !link.ready()" (click)="folder.click()">Folder</button>
           </span>
           <input #pick class="unseen" type="file" tabindex="-1" aria-labelledby="import-file" (change)="chosen(d, pick)" />
         </div>
+        <input #folder class="unseen" type="file" webkitdirectory tabindex="-1" aria-label="Folder of mongodump" (change)="chosenFolder(d, folder)" />
         <label class="narrow">
           Format
-          <select #format class="field" [disabled]="!d.source() || d.running()" (change)="d.format.set(format.value); again(d)">
+          <select #format class="field" [disabled]="!d.source() || d.source()!.folder || d.running()" (change)="d.format.set(format.value); again(d)">
             @if (!d.format()) {
               <option value="" selected></option>
             }
@@ -64,17 +83,22 @@ function lost(report: Found['report']): string[] {
 
       @if (d.found(); as found) {
         @if (d.dump()) {
-          <div class="form-line">
-            <label>New tables in the database<input #db class="field" type="text" spellcheck="false" autocomplete="off" [value]="d.name()" (input)="d.name.set(db.value)" /></label>
-          </div>
-          <small>A dump brings its own tables, so they go into a database of their own.</small>
+          @if (d.databases().length > 1) {
+            <p>New databases: <b class="code">{{ d.databases().join(', ') }}</b></p>
+            <small>This dump has several databases. They keep their names.</small>
+          } @else {
+            <div class="form-line">
+              <label>New tables in the database<input #db class="field" type="text" spellcheck="false" autocomplete="off" [value]="d.name()" (input)="d.name.set(db.value)" /></label>
+            </div>
+            <small>A dump brings its own tables, so they go into a database of their own.</small>
+          }
           <h2>Tables</h2>
           <div class="wide-lines">
             <table class="lines">
               <thead><tr><th>Table</th><th>Rows</th><th>Columns</th><th>Links</th></tr></thead>
               <tbody>
                 @for (t of dumped(); track $index) {
-                  <tr><td class="code">{{ t.name }}</td><td class="code">{{ rows(t.rows) }}</td><td class="code mid">{{ columnsOf(t) }}</td><td>{{ linksOf(t) }}</td></tr>
+                  <tr><td class="code">{{ d.databases().length > 1 ? t.database + '.' : '' }}{{ t.name }}</td><td class="code">{{ rows(t.rows) }}</td><td class="code mid">{{ columnsOf(t) }}</td><td>{{ linksOf(t) }}</td></tr>
                 }
               </tbody>
             </table>
@@ -126,7 +150,7 @@ function lost(report: Found['report']): string[] {
             }
           </div>
           @if (d.into() === 'add' && d.key(); as key) {
-            <p><label class="choice"><input #replace type="checkbox" [checked]="d.replace()" (change)="d.replace.set(replace.checked)" />Rows with the same {{ key }} replace the old ones</label></p>
+            <p><label class="choice"><input #replace type="checkbox" [checked]="d.replace()" (change)="d.replace.set(replace.checked)" />Rows with the same {{ listed(key) }} replace the old ones</label></p>
           }
           <h2>Columns</h2>
           <div class="wide-lines">
@@ -137,7 +161,18 @@ function lost(report: Found['report']): string[] {
                   <tr>
                     <td class="code">{{ c.name }}</td>
                     <td class="code first-value" [class.num]="isNumber(c)">{{ first(c) }}</td>
-                    <td class="code mid">{{ type(c) }}</td>
+                    @if (d.into() === 'new' && d.ways()[k]?.to) {
+                      <td>
+                        <select #kind class="field code type-field" [attr.aria-label]="'Type of ' + c.name" (change)="retype(d, k, kind.value)">
+                          <option value="" [selected]="!d.ways()[k]?.type">{{ type(c) }}</option>
+                          @for (t of typesBut(type(c)); track t) {
+                            <option [value]="t" [selected]="t === d.ways()[k]?.type">{{ t }}</option>
+                          }
+                        </select>
+                      </td>
+                    } @else {
+                      <td class="code mid">{{ type(c) }}</td>
+                    }
                     <td>
                       <span class="way">
                         @if (d.into() === 'new') {
@@ -201,13 +236,13 @@ export class ImportPage {
   protected readonly databases = computed(() => (this.d()?.file.databases() ?? []).map((x) => x.name));
   protected readonly tables = computed(() => (this.d()?.file.contents().get(this.d()!.database())?.tables ?? []).filter((t) => !t.read_only).map((t) => t.name));
   protected readonly columns = computed(() => this.d()?.target()?.columns.map((c) => c.name) ?? []);
-  protected readonly dumped = computed<readonly FoundTable[]>(() => this.d()?.found()?.databases?.flatMap((x) => x.tables) ?? []);
+  protected readonly dumped = computed<readonly (FoundTable & { readonly database: string })[]>(() => this.d()?.found()?.databases?.flatMap((x) => x.tables.map((t) => ({ ...t, database: x.name }))) ?? []);
   protected readonly left = computed(() => lost(this.d()?.found()?.report));
   protected readonly sheets = computed(() => (this.d()?.found()?.sheets ?? []).map((s) => (typeof s === 'string' ? s : s.name)));
   protected readonly foundWords = computed(() => {
     const d = this.d();
     const f = d?.found();
-    if (!f) return 'CSV, JSON lines, Excel, or a dump of another database.';
+    if (!f) return 'CSV, JSON lines, Excel, or a dump of another database. A folder of mongodump is chosen with Folder.';
     const from = d?.source() ? `${size(d.source()!.size)}. ` : '';
     if (f.format === 'dump') return `${from}${plural(this.dumped().length, 'table')} found.`;
     return `${from}${plural(f.rows ?? 0, 'row')} found.${f.errors ? ` ${plural(f.errors, 'cell')} with an error in it ${f.errors === 1 ? 'is' : 'are'} empty.` : ''}`;
@@ -219,7 +254,7 @@ export class ImportPage {
   protected readonly ready = computed(() => {
     const d = this.d();
     if (!d?.found() || d.busy() || d.running() || !this.link.ready() || this.twice()) return false;
-    if (d.dump()) return !!d.name().trim() && this.dumped().length > 0;
+    if (d.dump()) return (d.databases().length > 1 || !!d.name().trim()) && this.dumped().length > 0;
     return d.ways().some((w) => w.to) && (d.into() === 'new' ? !!d.name().trim() : !!d.target());
   });
   protected readonly button = computed(() => {
@@ -230,10 +265,13 @@ export class ImportPage {
 
   protected readonly type = (c: FoundColumn): string => typeOf(c);
   protected readonly isNumber = (c: FoundColumn): boolean => typeof c.first === 'number';
-  protected readonly first = (c: FoundColumn): string => word(c.first);
+  protected readonly first = (c: FoundColumn): string => c.text ?? word(c.first);
   protected readonly columnsOf = (t: FoundTable): string => t.columns.map((c) => c.name).join(', ');
   protected readonly linksOf = (t: FoundTable): string =>
     (t.rules?.foreign ?? []).map((f) => `${f.columns.join(', ')} to ${typeof f.table === 'string' ? f.table : (this.dumped().find((x) => (x as { number?: number }).number === f.table)?.name ?? 'another table')}`).join('; ');
+
+  protected readonly typesBut = (found: string): readonly string[] => TYPES.filter((t) => t !== found);
+  protected readonly listed = (names: readonly string[]): string => (names.length < 2 ? names.join() : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
 
   protected readonly rowOf = rowOf;
   protected readonly why = whyOf;
@@ -241,7 +279,17 @@ export class ImportPage {
   protected chosen(d: ImportDraft, pick: HTMLInputElement): void {
     const f = pick.files?.[0];
     pick.value = ''; // the same file again is a new choice
-    if (f) void this.imports.choose(d, f);
+    if (f) void this.imports.choose(d, oneFile(f));
+  }
+
+  protected chosenFolder(d: ImportDraft, pick: HTMLInputElement): void {
+    const files = [...(pick.files ?? [])].map((data) => ({ path: data.webkitRelativePath, data }));
+    pick.value = '';
+    if (files.length) void this.imports.folder(d, files[0]!.path.split('/')[0]!, files);
+  }
+
+  protected retype(d: ImportDraft, k: number, type: string): void {
+    d.ways.update((all) => all.map((w, n) => (n === k ? { ...w, type } : w)));
   }
 
   protected again(d: ImportDraft): void {
@@ -275,9 +323,12 @@ export class ImportPage {
 
   protected drop(e: DragEvent): void {
     const f = e.dataTransfer?.files[0];
+    const entry = e.dataTransfer?.items[0]?.webkitGetAsEntry();
     if (!f) return;
     e.preventDefault();
     const d = this.d();
-    if (d && !d.running() && this.link.ready()) void this.imports.choose(d, f);
+    if (!d || d.running() || !this.link.ready()) return;
+    if (entry?.isDirectory) void below(entry as FileSystemDirectoryEntry).then((files) => this.imports.folder(d, entry.name, files), (x: unknown) => d.problem.set(`This folder cannot be read: ${messageOf(x)}`));
+    else void this.imports.choose(d, oneFile(f));
   }
 }

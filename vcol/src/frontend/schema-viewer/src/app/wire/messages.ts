@@ -59,9 +59,18 @@ export interface Fault {
   readonly values?: Readonly<Record<string, string | null>>;
 }
 
-/** How far a long work is, in rows. */
+/** Long work that the service still has something to say about. */
+export interface Left {
+  readonly job: number;
+  /** What the page wrote there for itself. */
+  readonly note: string;
+  /** Another page listens to it. */
+  readonly heard: boolean;
+}
+
+/** How far a long work is: `look` in bytes, the others in rows. */
 export interface Progress {
-  readonly phase: 'read' | 'add' | 'write';
+  readonly phase: 'look' | 'read' | 'add' | 'write';
   readonly done: number;
   /** 0: not known. */
   readonly total: number;
@@ -82,7 +91,8 @@ export type Body =
   | { readonly is: 'fail'; readonly code: number; readonly text: string; readonly rows: string }
   | { readonly is: 'done'; readonly value: number; readonly json: string }
   | { readonly is: 'changed'; readonly changed: Changed }
-  | { readonly is: 'progress'; readonly progress: Progress };
+  | { readonly is: 'progress'; readonly progress: Progress }
+  | { readonly is: 'works'; readonly works: readonly Left[] };
 
 export interface Say {
   readonly id: number;
@@ -91,7 +101,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
@@ -229,6 +239,23 @@ function decodeBody(field: number, r: PbReader): Body | null {
         else if (r.field === 3) total = r.number;
       }
       return { is: 'progress', progress: { phase: phase as Progress['phase'], done, total } };
+    }
+    case 21: {
+      const works: Left[] = [];
+      while (r.next()) {
+        if (r.field !== 1) continue;
+        let job = 0;
+        let note = '';
+        let heard = false;
+        const m = r.message;
+        while (m.next()) {
+          if (m.field === 1) job = m.number;
+          else if (m.field === 2) note = m.text;
+          else if (m.field === 3) heard = m.bool;
+        }
+        works.push({ job, note, heard });
+      }
+      return { is: 'works', works };
     }
     default:
       return null; // a newer service may say more than this page knows

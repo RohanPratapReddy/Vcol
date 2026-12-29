@@ -8,6 +8,7 @@ import { plural } from './data/format';
 import { Prefs, SIDE } from './state/prefs';
 import { Tab, TableTab, Workspace } from './state/workspace';
 import { FilesPage } from './views/files-page';
+import { FolderWindow } from './views/folder';
 import { ExportPage } from './views/export-page';
 import { ImportPage } from './views/import-page';
 import { JobsPage } from './views/jobs-page';
@@ -24,13 +25,15 @@ import { CallingWindow, RenameProgram } from './views/program-windows';
 import { LiveList, QueryDock, QueryPage } from './views/query-page';
 import { Bottom } from './ui/bottom';
 import { Code } from './state/code';
+import { Exports } from './state/exports';
+import { Imports } from './state/imports';
 import { Jobs } from './state/jobs';
 import { Queries } from './state/queries';
 import { Connection } from './wire/connection';
 
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
@@ -126,6 +129,7 @@ import { Connection } from './wire/connection';
     <v-rename />
     <v-rename-program />
     <v-calling />
+    <v-folder />
   `,
 })
 export class App {
@@ -154,6 +158,9 @@ export class App {
   });
 
   constructor() {
+    // they know what to do with jobs that began in another page
+    inject(Imports);
+    inject(Exports);
     this.link.start();
     this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {
@@ -167,7 +174,7 @@ export class App {
   }
 
   protected leaving(e: Event): void {
-    if (this.work.unsaved().length || this.jobs.going().length) e.preventDefault(); // the browser asks
+    if (this.work.unsaved().length || this.jobs.bound()) e.preventDefault(); // the browser asks
   }
 
   /** The keys of the programs: true when it was one of them. */
