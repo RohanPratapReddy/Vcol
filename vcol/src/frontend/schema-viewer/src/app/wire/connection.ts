@@ -346,6 +346,20 @@ export class Connection {
     return parse(json) as R;
   }
 
+  /** A cluster of files: another file is named by its folder and path, as everywhere. */
+  async node<R>(file: number, what: number, o: { folder?: number; path?: string; node?: string; name?: string } = {}): Promise<R | null> {
+    const w = new PbWriter().uint(1, file).uint(2, what);
+    if (o.folder) w.uint(3, o.folder);
+    if (o.path !== undefined) w.text(4, o.path);
+    if (o.node !== undefined) w.text(5, o.node);
+    if (o.name) w.text(6, o.name);
+    let json = '';
+    await this.send(ASK.NODE, w, (b) => {
+      if (b.is === 'done') json = b.json;
+    }).promise;
+    return json ? (parse(json) as R) : null;
+  }
+
   /** Without `change` it goes to the thread of the service that cannot change anything. */
   async query(file: number, sql: string, o: QueryOptions = {}): Promise<Answer> {
     const w = new PbWriter().uint(1, file).text(2, sql);

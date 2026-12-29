@@ -1,5 +1,9 @@
 import { Component, computed, inject, signal, viewChild } from '@angular/core';
-import { Prefs, Theme } from '../state/prefs';
+import { Prefs, SIZES, Theme } from '../state/prefs';
+import type { ActionId } from '../state/keys';
+import { Cluster } from '../state/cluster';
+import { Rights } from '../state/rights';
+import { FileSettings } from '../state/file-settings';
 import { dropTable } from '../data/ddl';
 import { KINDS } from '../data/code';
 import { plural } from '../data/format';
@@ -72,7 +76,7 @@ interface Title {
     <v-search />
 
     <div class="toggles" role="group" aria-label="Panels">
-      <button type="button" title="List (Ctrl+B)" aria-label="List" [attr.aria-pressed]="prefs.side()" (click)="prefs.side.set(!prefs.side())">
+      <button type="button" [title]="'List (' + prefs.key('list') + ')'" aria-label="List" [attr.aria-pressed]="prefs.side()" (click)="prefs.side.set(!prefs.side())">
         <v-icon name="pane-left" />
       </button>
       <button type="button" [title]="bottom().word" [attr.aria-label]="bottom().word" [attr.aria-pressed]="bottom().open" [disabled]="!bottom().turn" (click)="bottom().turn?.()"><v-icon name="pane-bottom" /></button>
@@ -95,6 +99,9 @@ export class TopBar {
   private readonly imports = inject(Imports);
   private readonly exports = inject(Exports);
   private readonly servers = inject(Servers);
+  private readonly rights = inject(Rights);
+  private readonly cluster = inject(Cluster);
+  private readonly settings = inject(FileSettings);
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
@@ -123,7 +130,7 @@ export class TopBar {
         ...(f === now ? { icon: 'check' as const } : {}),
         run: () => this.work.files.active.set(f),
       })),
-      { label: 'Open', icon: 'open', note: 'Ctrl+O', line: this.work.files.open().length > 0, run: () => this.work.area.set('files') },
+      { label: 'Open', icon: 'open', note: this.prefs.key('open'), line: this.work.files.open().length > 0, run: () => this.work.area.set('files') },
       { label: 'New file', icon: 'plus', run: () => this.work.area.set('new-file') },
       ...(now ? [{ label: 'Close file', run: () => this.work.closeFile(now) }] : []),
     ];
@@ -131,7 +138,8 @@ export class TopBar {
 
   protected readonly titles = computed<Title[]>(() => {
     const now = this.work.files.active();
-    const open = { label: 'Open file', note: 'Ctrl+O', run: () => this.work.area.set('files') };
+    const k = (id: ActionId): { note: string } => ({ note: this.prefs.key(id) });
+    const open = { label: 'Open file', ...k('open'), run: () => this.work.area.set('files') };
     const t = this.work.tab();
     const e = t && this.work.area() === 'work' && !t.gone() ? t.edits : null;
     const may = !!t && !!e && !e.table();
@@ -146,11 +154,11 @@ export class TopBar {
       run: () => this.prefs.theme.set(t),
     });
     return [
-      { name: 'File', items: [newFile, open, item('Save', some || !!code?.dirty(), () => (code ? void this.code.save(code) : void e?.save()), { note: 'Ctrl+S' }), item('Import', !!now, () => this.imports.open()), item('Export', !!now, () => this.exports.open()), { label: 'Jobs', run: () => this.work.area.set('jobs') }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
+      { name: 'File', items: [newFile, open, item('Save', some || !!code?.dirty(), () => (code ? void this.code.save(code) : void e?.save()), k('save')), item('Import', !!now, () => this.imports.open()), item('Export', !!now, () => this.exports.open(), k('export-as')), { label: 'Jobs', run: () => this.work.area.set('jobs') }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
       {
         name: 'Edit',
         items: [
-          item('Undo', !!e?.canUndo(), () => e?.undo(), { note: 'Ctrl+Z' }),
+          item('Undo', !!e?.canUndo(), () => e?.undo(), k('undo')),
           item('Discard all changes', some, () => e?.discard()),
           item('Add row', may, () => t && this.work.addRow(t), { line: true }),
           item('Delete row', !!at, () => at && e?.remove(at.row)),
@@ -159,7 +167,7 @@ export class TopBar {
         ],
       },
       { name: 'Run', items: this.runItems() },
-      { name: 'Overview', items: [item('Show', !!now, () => this.work.area.set('overview')), item('What is approved', !!now, () => this.work.area.set('approval'))], line: true },
+      { name: 'Overview', items: [item('Show', !!now, () => this.work.area.set('overview'), k('overview')), item('What is approved', !!now, () => this.work.area.set('approval'), k('approval'))], line: true },
       {
         name: 'Databases',
         items: [
@@ -179,21 +187,26 @@ export class TopBar {
       {
         name: 'Programs',
         items: [
-          item('Show', !!now, () => this.showPrograms()),
+          item('Show', !!now, () => this.showPrograms(), k('programs')),
           ...KINDS.map((k, n) => item(`New ${k}`, !!now && !this.work.files.fixed(now) && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
           item('Commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           item('Overview', !!now, () => this.work.area.set('overview')),
         ],
       },
       { name: 'Approval', items: now ? [{ label: now.programs()?.approved === false ? 'Look at the programs and approve' : 'Show what is approved', run: () => this.work.area.set('approval') }] : [] },
-      { name: 'Users', items: [] },
-      { name: 'Cluster', items: [] },
+      { name: 'Users', items: this.userItems() },
+      { name: 'Cluster', items: this.clusterItems() },
       {
         name: 'Settings',
         items: [
-          theme('Light', 'light'),
+          { label: 'Show', ...k('settings'), run: () => this.work.area.set('settings') },
+          { label: 'Shortcuts', run: () => this.work.area.set('shortcuts') },
+          ...this.settings.menu(),
+          { ...theme('Light', 'light'), line: true },
           theme('Dark', 'dark'),
           theme('Like the system', 'system'),
+          { label: 'Larger text', line: true, ...(this.prefs.size() === 'largest' ? {} : { run: () => this.prefs.size.set(SIZES[SIZES.indexOf(this.prefs.size()) + 1]!) }) },
+          { label: 'Smaller text', ...(this.prefs.size() === 'small' ? {} : { run: () => this.prefs.size.set(SIZES[SIZES.indexOf(this.prefs.size()) - 1]!) }) },
           { label: 'Pin menu', line: true, ...(this.prefs.pinMenu() ? { icon: 'check' as const } : {}), run: () => this.prefs.pinMenu.set(!this.prefs.pinMenu()) },
           { label: 'Reset layout', run: () => this.prefs.reset() },
         ],
@@ -202,30 +215,68 @@ export class TopBar {
     ];
   });
 
+  private userItems(): MenuItem[] {
+    const f = this.work.files.active();
+    const r = this.rights;
+    if (!f) return [];
+    const may = this.work.files.up(f) && !f.locked();
+    const item = (label: string, on: boolean, run: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, ...more, ...(on ? { run } : {}) });
+    const show = (by: 'person' | 'object'): void => (r.by.set(by), this.work.area.set('users'));
+    const person = this.work.area() === 'users' && r.by() === 'person' ? (r.of(f)?.persons.find((p) => p.name === r.who() && !p.role) ?? null) : null;
+    return [
+      item('Show', may, () => this.work.area.set('users'), { note: this.prefs.key('users') }),
+      item('By person', may, () => show('person'), r.by() === 'person' ? { icon: 'check' } : {}),
+      item('By object', may, () => show('object'), r.by() === 'object' ? { icon: 'check' } : {}),
+      item('New user', may && !this.work.files.fixed(f), () => r.window.set({ file: f, what: 'user', person: null }), { line: true }),
+      item('New role', may && !this.work.files.fixed(f), () => r.window.set({ file: f, what: 'role', person: null })),
+      item(person ? `Password of ${person.name}` : 'Password', !!person, () => person && r.window.set({ file: f, what: 'password', person })),
+      item(f.login() ? 'Log out' : 'Log in', this.work.files.up(f) && f.whose()?.mode === 'passwords', () => r.entering.set(f), { line: true }),
+    ];
+  }
+
+  private clusterItems(): MenuItem[] {
+    const f = this.work.files.active();
+    if (!f) return [];
+    const c = this.cluster;
+    const map = c.of(f)?.map;
+    const may = this.work.files.up(f) && !f.locked() && !this.work.files.fixed(f) && !c.busy() && !(map?.mode === 'files' && f.far);
+    const on = !!map && map.mode !== 'off';
+    const item = (label: string, able: boolean, run: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, ...more, ...(able ? { run } : {}) });
+    const open = (what: 'files' | 'net' | 'add' | 'move' | 'failover'): (() => void) => () => (this.work.area.set('cluster'), c.window.set({ file: f, what, node: null }));
+    return [
+      item('Show', this.work.files.up(f) && !f.locked(), () => this.work.area.set('cluster'), { note: this.prefs.key('cluster') }),
+      item('Turn on over the network', may && !!map && !on, open('net'), { line: true }),
+      item('Turn on with several files', may && !!map && !on && !f.far, open('files')),
+      item('Add node', may && on, open('add'), { line: true }),
+      item('Move slots', may && on && map.nodes.length > 1, open('move')),
+      item('Failover', may && on, open('failover')),
+    ];
+  }
+
   private runItems(): MenuItem[] {
     const c = this.code;
     const f = this.work.files.active();
-    const run = (label: string, how: How, note: string): MenuItem => ({ label, note, ...(c.refusal(how) ? {} : { run: () => void c.run(how) }) });
-    const step = (label: string, note: string, go: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, note, ...more, ...(c.runner.paused() ? { run: go } : {}) });
+    const run = (label: string, how: How, key: ActionId): MenuItem => ({ label, note: this.prefs.key(key), ...(c.refusal(how) ? {} : { run: () => void c.run(how) }) });
+    const step = (label: string, key: ActionId, go: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, note: this.prefs.key(key), ...more, ...(c.runner.paused() ? { run: go } : {}) });
     return [
-      run('Run all', 'all', 'Ctrl+Shift+Enter'),
-      run('Run selected', 'selected', 'Alt+Enter'),
-      run('Run next', 'next', 'Ctrl+Enter'),
-      run('Debug', 'debug', 'F9'),
-      step('Into', 'F11', () => c.step('into'), { line: true }),
-      step('Over', 'F10', () => c.step('over')),
-      step('Out', 'Shift+F11', () => c.step('out')),
-      step('To here', 'Ctrl+F10', () => c.toHere()),
-      step('Continue', 'F8', () => c.step('go'), { line: true }),
+      run('Run all', 'all', 'all'),
+      run('Run selected', 'selected', 'marked'),
+      run('Run next', 'next', 'next'),
+      run('Debug', 'debug', 'debug'),
+      step('Into', 'into', () => c.step('into'), { line: true }),
+      step('Over', 'over', () => c.step('over')),
+      step('Out', 'out', () => c.step('out')),
+      step('To here', 'here', () => c.toHere()),
+      step('Continue', 'go', () => c.step('go'), { line: true }),
       { label: 'Pause', ...(c.runner.now()?.state === 'running' ? { run: () => void c.runner.hold() } : {}) },
-      { label: 'Stop', note: 'Shift+F8', ...(c.runner.going() ? { run: () => void c.runner.stop() } : {}) },
+      { label: 'Stop', note: this.prefs.key('stop'), ...(c.runner.going() ? { run: () => void c.runner.stop() } : {}) },
       { label: 'Reset', ...(c.runner.now() ? { run: () => void c.runner.reset() } : {}) },
-      { label: 'Breakpoint in this line', note: 'Ctrl+F9', line: true, ...(c.tab() ? { run: () => c.toggleBreak() } : {}) },
+      { label: 'Breakpoint in this line', note: this.prefs.key('break'), line: true, ...(c.tab() ? { run: () => c.toggleBreak() } : {}) },
       { label: 'New query', line: true, ...(f ? { run: () => void this.queries.open(f) } : {}) },
     ];
   }
 
-  private showPrograms(): void {
+  showPrograms(): void {
     this.prefs.side.set(true);
     this.work.side.set('programs');
     this.work.home();

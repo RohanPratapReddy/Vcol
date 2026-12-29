@@ -6,7 +6,9 @@ import { TabBar } from './frame/tab-bar';
 import { TopBar } from './frame/top-bar';
 import { plural } from './data/format';
 import { Prefs, SIDE } from './state/prefs';
-import { Tab, TableTab, Workspace } from './state/workspace';
+import { ActionId, actionOf } from './state/keys';
+import { Rights } from './state/rights';
+import { Area, TableTab, Workspace } from './state/workspace';
 import { FilesPage } from './views/files-page';
 import { HistoryPage } from './views/history-page';
 import { FolderWindow } from './views/folder';
@@ -24,6 +26,12 @@ import { TablePage } from './views/table-page';
 import { ApprovalPage } from './views/approval-page';
 import { CodePage } from './views/code-page';
 import { CallingWindow, RenameProgram } from './views/program-windows';
+import { ClusterPage, ClusterWindows } from './views/cluster-page';
+import { LoginWindow } from './views/login';
+import { PersonWindow } from './views/person';
+import { SettingsPage } from './views/settings-page';
+import { ShortcutsPage } from './views/shortcuts-page';
+import { UsersPage } from './views/users-page';
 import { LiveList, QueryDock, QueryPage } from './views/query-page';
 import { Bottom } from './ui/bottom';
 import { Code } from './state/code';
@@ -35,30 +43,37 @@ import { Servers } from './state/servers';
 import { Connection } from './wire/connection';
 import { SERVER } from './wire/messages';
 
+/** Pages that need the whole width. */
+const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users', 'settings', 'shortcuts']);
+
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
-    <v-run-bar />
+    <section class="bare" aria-label="Commands">
+      <v-run-bar />
+    </section>
     <div class="middle">
-      @if (prefs.side() && work.area() !== 'approval' && work.area() !== 'overview') {
+      @if (prefs.side() && !WHOLE.has(work.area())) {
         <v-side-pane [style.width.px]="prefs.width()" />
-        <div
-          class="splitter"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Width of the list"
-          tabindex="0"
-          [attr.aria-valuenow]="prefs.width()"
-          [attr.aria-valuemin]="side.least"
-          [attr.aria-valuemax]="side.most"
-          (pointerdown)="drag($event)"
-          (dblclick)="prefs.resize(side.first)"
-          (keydown.arrowLeft)="prefs.resize(prefs.width() - 16)"
-          (keydown.arrowRight)="prefs.resize(prefs.width() + 16)"
-        ></div>
+        <section class="bare" aria-label="Width of the list">
+          <div
+            class="splitter"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Width of the list"
+            tabindex="0"
+            [attr.aria-valuenow]="prefs.width()"
+            [attr.aria-valuemin]="side.least"
+            [attr.aria-valuemax]="side.most"
+            (pointerdown)="drag($event)"
+            (dblclick)="prefs.resize(side.first)"
+            (keydown.arrowLeft)="prefs.resize(prefs.width() - 16)"
+            (keydown.arrowRight)="prefs.resize(prefs.width() + 16)"
+          ></div>
+        </section>
       }
       <main class="work">
         @if (link.state() === 'lost') {
@@ -101,13 +116,49 @@ import { SERVER } from './wire/messages';
         } @else if (work.area() === 'overview' && work.files.active()) {
           <v-overview />
         } @else if (work.area() === 'history' && work.files.active(); as f) {
-          <v-history-page [file]="f" />
+          @defer (on immediate) {
+            <v-history-page [file]="f" />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
+        } @else if (work.area() === 'settings') {
+          @defer (on immediate) {
+            <v-settings-page />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
+        } @else if (work.area() === 'shortcuts') {
+          @defer (on immediate) {
+            <v-shortcuts-page />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
+        } @else if (work.area() === 'users' && work.files.active(); as f) {
+          @defer (on immediate) {
+            <v-users-page [file]="f" />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
+        } @else if (work.area() === 'cluster' && work.files.active(); as f) {
+          @defer (on immediate) {
+            <v-cluster-page [file]="f" />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
         } @else if (work.area() === 'jobs') {
           <v-jobs-page />
         } @else if (work.area() === 'import' && work.files.active()) {
-          <v-import-page />
+          @defer (on immediate) {
+            <v-import-page />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
         } @else if (work.area() === 'export' && work.files.active()) {
-          <v-export-page />
+          @defer (on immediate) {
+            <v-export-page />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
         } @else if (work.area() === 'new-table' && work.files.active()) {
           <v-new-table />
         } @else {
@@ -150,6 +201,11 @@ import { SERVER } from './wire/messages';
     <v-calling />
     <v-folder />
     <v-password />
+    <v-login />
+    @defer (on idle) {
+      <v-person />
+      <v-cluster-window />
+    }
   `,
 })
 export class App {
@@ -159,8 +215,11 @@ export class App {
   protected readonly code = inject(Code);
   protected readonly queries = inject(Queries);
   private readonly jobs = inject(Jobs);
+  private readonly exports = inject(Exports);
+  private readonly rights = inject(Rights);
   protected readonly servers = inject(Servers);
   protected readonly S = SERVER;
+  protected readonly WHOLE = WHOLE;
   /** The server of what is shown, when there is no connection to it. */
   protected readonly cut = computed(() => {
     const f = this.work.area() === 'work' ? (this.work.now()?.file ?? this.work.files.active()) : this.work.files.active();
@@ -199,7 +258,6 @@ export class App {
   constructor() {
     // they know what to do with jobs that began in another page
     inject(Imports);
-    inject(Exports);
     this.link.start();
     this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {
@@ -214,58 +272,62 @@ export class App {
   }
 
   protected leaving(e: Event): void {
-    if (this.work.unsaved().length || this.jobs.bound()) e.preventDefault(); // the browser asks
+    if (this.work.unsaved().length || this.rights.open() || this.jobs.bound()) e.preventDefault(); // the browser asks
   }
 
-  /** The keys of the programs: true when it was one of them. */
-  private runKey(e: KeyboardEvent): boolean {
+  /** What a key of this place does; null: nothing now. */
+  private doing(id: ActionId): (() => void) | null {
     const c = this.code;
-    if (!c.tab()) return false;
-    const ctrl = e.ctrlKey || e.metaKey;
-    const name = `${ctrl ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.shiftKey ? 'Shift+' : ''}${e.key}`;
-    switch (name) {
-      case 'Ctrl+Shift+Enter': void c.run('all'); return true;
-      case 'Alt+Enter': void c.run('selected'); return true;
-      case 'Ctrl+Enter': void c.run('next'); return true;
-      case 'F9': void c.run('debug'); return true;
-      case 'Ctrl+F9': c.toggleBreak(); return true;
-      case 'F11': c.step('into'); return true;
-      case 'F10': c.step('over'); return true;
-      case 'Shift+F11': c.step('out'); return true;
-      case 'Ctrl+F10': c.toHere(); return true;
-      case 'F8': c.step('go'); return true;
-      case 'Shift+F8': void c.runner.stop(); return true;
-      default: return false;
+    const w = this.work;
+    const f = w.files.active();
+    const go = (area: Area): (() => void) | null => (f ? (): void => w.area.set(area) : null);
+    switch (id) {
+      case 'all': return () => void c.run('all');
+      case 'marked': return () => void c.run('selected');
+      case 'next': return () => void c.run('next');
+      case 'debug': return () => void c.run('debug');
+      case 'break': return () => c.toggleBreak();
+      case 'into': return () => c.step('into');
+      case 'over': return () => c.step('over');
+      case 'out': return () => c.step('out');
+      case 'here': return () => c.toHere();
+      case 'go': return () => c.step('go');
+      case 'stop': return () => void c.runner.stop();
+      case 'overview': return go('overview');
+      case 'approval': return go('approval');
+      case 'users': return go('users');
+      case 'cluster': return go('cluster');
+      case 'settings': return () => w.area.set('settings');
+      case 'programs': return f ? () => this.top().showPrograms() : null;
+      case 'find': return () => this.top().focusSearch();
+      case 'list': return () => this.prefs.side.set(!this.prefs.side());
+      case 'open': return () => w.area.set('files');
+      case 'export': return w.files.up(f) ? () => this.exports.again() : null;
+      case 'export-as': return w.files.up(f) ? () => this.exports.open() : null;
+      case 'save': return () => this.save();
+      default: return null; // of the table: the grid does it
     }
+  }
+
+  private save(): void {
+    if (this.work.area() === 'users') {
+      const f = this.work.files.active();
+      if (f) void this.rights.save(f);
+    }
+    if (this.work.area() !== 'work') return;
+    const t = this.code.tab();
+    if (t) void this.code.save(t);
+    else void this.work.tab()?.edits.save();
   }
 
   protected key(e: KeyboardEvent): void {
-    if (this.runKey(e)) {
-      e.preventDefault();
-      return;
-    }
-    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
-    switch (e.key.toLowerCase()) {
-      case 'k':
-        this.top().focusSearch();
-        break;
-      case 'o':
-        this.work.area.set('files');
-        break;
-      case 's':
-        if (this.work.area() === 'work') {
-          const t = this.code.tab();
-          if (t) void this.code.save(t);
-          else void this.work.tab()?.edits.save();
-        }
-        break;
-      case 'b':
-        this.prefs.side.set(!this.prefs.side());
-        break;
-      default:
-        return;
-    }
+    if (e.defaultPrevented) return;
+    const keys = this.prefs.keys();
+    const id = (this.code.tab() ? actionOf(keys, e, 'code') : null) ?? actionOf(keys, e, 'app');
+    if (!id) return;
+    // also when it does nothing now: the browser shall not do something else
     e.preventDefault();
+    this.doing(id)?.();
   }
 
   protected drag(e: PointerEvent): void {

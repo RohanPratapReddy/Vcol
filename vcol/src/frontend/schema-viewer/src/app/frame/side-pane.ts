@@ -35,7 +35,7 @@ interface Line {
     <div class="side-head">
       <button type="button" class="side-tab" [class.chosen]="work.side() === 'databases'" [attr.aria-pressed]="work.side() === 'databases'" (click)="work.side.set('databases')">Databases</button>
       <button type="button" class="side-tab" [class.chosen]="work.side() === 'programs'" [attr.aria-pressed]="work.side() === 'programs'" (click)="work.side.set('programs')">Programs</button>
-      <button type="button" class="plain small" title="Hide (Ctrl+B)" aria-label="Hide the list" (click)="prefs.side.set(false)"><v-icon name="close" /></button>
+      <button type="button" class="plain small" [title]="'Hide (' + prefs.key('list') + ')'" aria-label="Hide the list" (click)="prefs.side.set(false)"><v-icon name="close" /></button>
     </div>
     @if (work.side() === 'programs') {
       <v-programs />

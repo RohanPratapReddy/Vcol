@@ -1,6 +1,7 @@
 import { Component, computed, inject, input, signal } from '@angular/core';
 import { count, plural } from '../data/format';
 import { Conflict, Refused, textOf } from '../state/edits';
+import { Prefs } from '../state/prefs';
 import { TableTab, Workspace } from '../state/workspace';
 import { Connection } from '../wire/connection';
 import { Dialog } from '../ui/dialog';
@@ -156,13 +157,14 @@ export class ConflictWindow {
     }
     @if (e.count()) {
       <button type="button" class="button" [disabled]="e.saving() || !!e.unsure().length" (click)="e.discard()">Discard</button>
-      <button type="button" class="button main" title="Ctrl+S" [disabled]="e.saving() || !work.files.up(tab().file)" (click)="e.save()">Save {{ changes() }}</button>
+      <button type="button" class="button main" [title]="prefs.key('save')" [disabled]="e.saving() || !work.files.up(tab().file)" (click)="e.save()">Save {{ changes() }}</button>
     }
   `,
 })
 export class SaveBar {
   readonly tab = input.required<TableTab>();
   protected readonly link = inject(Connection);
+  protected readonly prefs = inject(Prefs);
   protected readonly work = inject(Workspace);
   protected readonly changes = computed(() => plural(this.tab().edits.count(), 'change'));
   protected readonly words = computed(() => {

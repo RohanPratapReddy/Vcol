@@ -18,7 +18,7 @@ body {
 body {
   background: var(--bg);
   color: var(--ink);
-  font: 500 14px/1.4 var(--sans);
+  font: 500 calc(14px * var(--text-size))/1.4 var(--sans);
 }
 
 h1,
@@ -31,12 +31,12 @@ pre {
 }
 
 h1 {
-  font-size: 20px;
+  font-size: calc(20px * var(--text-size));
   font-weight: 700;
 }
 
 h2 {
-  font-size: 15px;
+  font-size: calc(15px * var(--text-size));
   font-weight: 700;
 }
 
@@ -62,7 +62,7 @@ button:disabled,
 }
 
 :focus-visible {
-  outline: 2px solid var(--command);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
@@ -162,7 +162,7 @@ button:disabled,
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .field::placeholder,
@@ -182,7 +182,7 @@ textarea.field {
 .code,
 code {
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
   font-weight: 600;
   font-variant-ligatures: none;
 }
@@ -203,7 +203,7 @@ code {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: var(--command);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -240,4 +240,9 @@ code {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
+}
+
+/* only says where one is, and takes no room of its own */
+.bare {
+  display: contents;
 }

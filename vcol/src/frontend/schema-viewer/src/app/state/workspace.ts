@@ -8,6 +8,7 @@ import { CodeTab } from './code-tab';
 import { Edits } from './edits';
 import { Files, OpenFile } from './files';
 import { Jobs } from './jobs';
+import { Rights } from './rights';
 import { FAR, Servers } from './servers';
 
 export type PageName = 'rows' | 'columns' | 'rules' | 'storage';
@@ -48,7 +49,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts';
 
 export interface Question {
   readonly title: string;
@@ -68,6 +69,7 @@ export class Workspace {
   readonly files = inject(Files);
   private readonly jobs = inject(Jobs);
   private readonly servers = inject(Servers);
+  private readonly rights = inject(Rights);
   readonly tabs = signal<readonly Tab[]>([]);
   readonly now = signal<Tab | null>(null);
   readonly tables = computed(() => this.tabs().filter((t) => t instanceof TableTab));
@@ -111,6 +113,14 @@ export class Workspace {
     if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
     if (this.area() === 'overview') return this.files.active()?.name ?? 'no file';
     if (this.area() === 'history') return `history of ${this.files.active()?.name ?? 'no file'}`;
+    if (this.area() === 'users') {
+      const f = this.files.active();
+      const n = this.rights.changes(f).size;
+      return `rights of ${f?.name ?? 'no file'}${n ? `: ${plural(n, 'change')} not saved` : ''}`;
+    }
+    if (this.area() === 'cluster') return `cluster of ${this.files.active()?.name ?? 'no file'}`;
+    if (this.area() === 'settings' || this.area() === 'shortcuts') return this.area();
+    if (this.files.active()?.locked()) return `${this.files.active()!.name}: not logged in`;
     if (this.area() === 'import') return 'import';
     if (this.area() === 'export') return 'export';
     if (this.area() === 'server') return this.servers.editing() ? 'change a server' : 'add a server: not added yet';
@@ -216,8 +226,23 @@ export class Workspace {
     const close = (): void => {
       for (const t of mine) this.drop(t);
       this.files.close(f);
-      if (this.area() === 'import' || this.area() === 'export' || this.area() === 'history') this.home();
+      if (this.area() === 'import' || this.area() === 'export' || this.area() === 'history' || this.area() === 'users' || this.area() === 'cluster') this.home();
+      this.rights.forget(f);
     };
+    const open = this.rights.changes(f).size;
+    if (open) {
+      this.asking.set({
+        title: `${plural(open, 'change')} of the rights in ${f.name} ${open === 1 ? 'is' : 'are'} not saved`,
+        text: 'Closing the file drops them.',
+        yes: 'Close without saving',
+        run: () => {
+          this.rights.forget(f);
+          setTimeout(() => this.closeFile(f)); // there may be another question
+          return Promise.resolve(null);
+        },
+      });
+      return;
+    }
     const going = this.jobs.of(f);
     if (!going.length) {
       this.leave(mine, close);

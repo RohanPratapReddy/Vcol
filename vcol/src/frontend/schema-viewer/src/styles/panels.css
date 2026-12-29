@@ -24,7 +24,7 @@
   height: 26px;
   padding: 0 8px 0 5px;
   border-radius: 5px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   text-align: left;
   white-space: nowrap;
 }
@@ -48,7 +48,7 @@
   margin-left: auto;
   padding-left: 20px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
   white-space: nowrap;
 }
 
@@ -90,7 +90,7 @@
   align-items: center;
   gap: 10px;
   width: 150px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .radio input {
@@ -139,7 +139,7 @@
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 /* ---- the value at the right */
@@ -180,7 +180,7 @@
 
 .value-body p {
   color: var(--mid);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .value-body p.wrong {

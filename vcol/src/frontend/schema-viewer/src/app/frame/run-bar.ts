@@ -5,6 +5,8 @@ import { RuleLine, ruleLines } from '../data/schema';
 import { Code, How } from '../state/code';
 import { Exports } from '../state/exports';
 import { Imports } from '../state/imports';
+import type { ActionId } from '../state/keys';
+import { Prefs } from '../state/prefs';
 import { Queries } from '../state/queries';
 import { TableTab, Workspace } from '../state/workspace';
 import { Connection } from '../wire/connection';
@@ -26,11 +28,11 @@ interface Later {
   imports: [Icon, FilterPanel, Menu, SortPanel],
   host: { class: 'run-bar', role: 'toolbar', 'aria-label': 'Commands' },
   template: `
-    <button type="button" class="boxed" title="Open (Ctrl+O)" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
-    <button type="button" class="boxed" title="Save (Ctrl+S)" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
+    <button type="button" class="boxed" [title]="'Open (' + prefs.key('open') + ')'" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
+    <button type="button" class="boxed" [title]="'Save (' + prefs.key('save') + ')'" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
     <button type="button" class="boxed" [title]="'Save as: ' + later" aria-label="Save as" disabled><v-icon name="save-as" /></button>
-    <button type="button" class="boxed" title="Export (same place and format as last time)" aria-label="Export" [disabled]="!work.files.up(work.files.active())" (click)="exports.again()"><v-icon name="export" /></button>
-    <button type="button" class="boxed" title="Export as" aria-label="Export as" [disabled]="!work.files.up(work.files.active())" (click)="exports.open()"><v-icon name="export-as" /></button>
+    <button type="button" class="boxed" [title]="'Export (' + prefs.key('export') + '), same place and format as last time'" aria-label="Export" [disabled]="!work.files.up(work.files.active())" (click)="exports.again()"><v-icon name="export" /></button>
+    <button type="button" class="boxed" [title]="'Export as (' + prefs.key('export-as') + ')'" aria-label="Export as" [disabled]="!work.files.up(work.files.active())" (click)="exports.open()"><v-icon name="export-as" /></button>
     @if (code.tab()) {
       <span class="bar-line"></span>
       <div class="anchor split">
@@ -53,15 +55,15 @@ interface Later {
       @if (code.runner.going()) {
         <span class="bar-line"></span>
         @for (b of steps; track b.name) {
-          <button type="button" class="boxed" [title]="b.name + ' (' + b.key + ')'" [attr.aria-label]="b.name" [disabled]="!code.runner.paused()" (click)="b.run()"><v-icon [name]="b.icon" /></button>
+          <button type="button" class="boxed" [title]="b.name + ' (' + prefs.key(b.key) + ')'" [attr.aria-label]="b.name" [disabled]="!code.runner.paused()" (click)="b.run()"><v-icon [name]="b.icon" /></button>
         }
         <span class="bar-line"></span>
         @if (code.runner.paused()) {
-          <button type="button" class="boxed strong" title="Continue (F8)" aria-label="Continue" (click)="code.step('go')"><v-icon name="continue" /></button>
+          <button type="button" class="boxed strong" [title]="'Continue (' + prefs.key('go') + ')'" aria-label="Continue" (click)="code.step('go')"><v-icon name="continue" /></button>
         } @else {
           <button type="button" class="boxed" title="Pause" aria-label="Pause" (click)="code.runner.hold()"><v-icon name="pause" /></button>
         }
-        <button type="button" class="boxed" title="Stop (Shift+F8)" aria-label="Stop" (click)="code.runner.stop()"><v-icon name="stop" /></button>
+        <button type="button" class="boxed" [title]="'Stop (' + prefs.key('stop') + ')'" aria-label="Stop" (click)="code.runner.stop()"><v-icon name="stop" /></button>
       }
       @if (code.runner.now()) {
         <button type="button" class="boxed" title="Reset: forget this run" aria-label="Reset" (click)="code.runner.reset()"><v-icon name="reset" /></button>
@@ -122,6 +124,7 @@ interface Later {
 })
 export class RunBar {
   protected readonly work = inject(Workspace);
+  protected readonly prefs = inject(Prefs);
   protected readonly link = inject(Connection);
   protected readonly later = LATER;
   protected readonly imports = inject(Imports);
@@ -156,26 +159,26 @@ export class RunBar {
   protected readonly code = inject(Code);
   private readonly queries = inject(Queries);
   protected readonly modes = signal(false);
-  protected readonly runs: readonly (Later & { how: How; key: string })[] = [
-    { icon: 'run-all', name: 'Run all', how: 'all', key: 'Ctrl+Shift+Enter' },
-    { icon: 'run-selected', name: 'Run selected', how: 'selected', key: 'Alt+Enter' },
-    { icon: 'run-next', name: 'Run next', how: 'next', key: 'Ctrl+Enter' },
-    { icon: 'debug', name: 'Debug', how: 'debug', key: 'F9' },
+  protected readonly runs: readonly (Later & { how: How; key: ActionId })[] = [
+    { icon: 'run-all', name: 'Run all', how: 'all', key: 'all' },
+    { icon: 'run-selected', name: 'Run selected', how: 'selected', key: 'marked' },
+    { icon: 'run-next', name: 'Run next', how: 'next', key: 'next' },
+    { icon: 'debug', name: 'Debug', how: 'debug', key: 'debug' },
   ];
-  protected readonly steps: readonly (Later & { key: string; run: () => void })[] = [
-    { icon: 'into', name: 'Into', key: 'F11', run: () => this.code.step('into') },
-    { icon: 'over', name: 'Over', key: 'F10', run: () => this.code.step('over') },
-    { icon: 'out', name: 'Out', key: 'Shift+F11', run: () => this.code.step('out') },
-    { icon: 'to-here', name: 'To here', key: 'Ctrl+F10', run: () => this.code.toHere() },
+  protected readonly steps: readonly (Later & { key: ActionId; run: () => void })[] = [
+    { icon: 'into', name: 'Into', key: 'into', run: () => this.code.step('into') },
+    { icon: 'over', name: 'Over', key: 'over', run: () => this.code.step('over') },
+    { icon: 'out', name: 'Out', key: 'out', run: () => this.code.step('out') },
+    { icon: 'to-here', name: 'To here', key: 'here', run: () => this.code.toHere() },
   ];
   protected readonly modeItems = computed<readonly MenuItem[]>(() => [
     { label: 'Test run', note: 'not saved', ...(this.code.real() ? {} : { icon: 'check' as const }), run: () => this.code.real.set(false) },
     { label: 'Real run', note: 'saved', ...(this.code.real() ? { icon: 'check' as const } : {}), run: () => this.code.real.set(true) },
   ]);
 
-  protected tip(b: Later & { how: How; key: string }): string {
+  protected tip(b: Later & { how: How; key: ActionId }): string {
     const no = this.code.refusal(b.how);
-    return `${b.name} (${b.key})${no ? `: ${no}` : ''}`;
+    return `${b.name} (${this.prefs.key(b.key)})${no ? `: ${no}` : ''}`;
   }
 
   protected readonly canSave = computed(() => (this.work.area() === 'work' ? !!this.code.tab()?.dirty() || !!this.work.tab()?.edits.count() : false));

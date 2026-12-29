@@ -152,6 +152,7 @@ export class ResultGrid {
           begin: () => null,
           take: () => null,
           undo: () => undefined,
+          action: () => null,
           typing: () => undefined,
           say: () => undefined,
           seen: (first, n) => {

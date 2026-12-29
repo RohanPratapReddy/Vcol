@@ -1,6 +1,8 @@
 import { Component, ElementRef, effect, inject, input, untracked } from '@angular/core';
 import { show, whole } from '../data/format';
 import { NOTHING, parseCell } from '../data/input';
+import { actionOf } from '../state/keys';
+import { Prefs } from '../state/prefs';
 import { TableTab, Workspace } from '../state/workspace';
 import { messageOf } from '../wire/connection';
 import { GridView } from './grid-view';
@@ -17,6 +19,7 @@ export class Grid {
   readonly tab = input.required<TableTab>();
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   private readonly work = inject(Workspace);
+  private readonly prefs = inject(Prefs);
   private view: GridView | null = null;
 
   constructor() {
@@ -81,6 +84,10 @@ export class Grid {
             }
           },
           undo: () => t.edits.undo(),
+          action: (e) => {
+            const id = actionOf(this.prefs.keys(), e, 'table') ?? actionOf(this.prefs.keys(), e, 'app');
+            return id === 'undo' || id === 'cell' || id === 'save' ? id : null;
+          },
           typing: (p) => t.edits.typing.set(p),
           say: (p) => t.edits.note.set(p),
           seen: (first, n) => {

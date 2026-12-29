@@ -26,6 +26,12 @@ export interface Contents {
   readonly views: readonly string[];
 }
 
+/** What the rights in a file go by, and who one is there as the engine says it. */
+export interface Whose {
+  readonly mode: string;
+  readonly user: string;
+}
+
 /** An open file. Its number changes with every connection, its key never. */
 export class OpenFile {
   readonly key: string;
@@ -36,6 +42,11 @@ export class OpenFile {
   readonly state = signal<FileState | null>(null);
   readonly programs = signal<Programs | null>(null);
   readonly problem = signal<string | null>(null);
+  readonly whose = signal<Whose | null>(null);
+  /** The name one has logged in with. The service forgets it with every connection, and no password is kept here. */
+  readonly login = signal<string | null>(null);
+  /** Nothing of it is shown before a login. */
+  readonly locked = signal(false);
 
   constructor(
     readonly folder: number,
@@ -149,7 +160,7 @@ export class Files {
     const turn = (this.changing.get(f.key) ?? Promise.resolve()).then(() => {
       const no = f.no();
       if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.', [], true);
-      return work((sql, params = []) => this.link.query(no, sql, { params, database, change: true }));
+      return work((sql, params = []) => this.link.query(no, sql, { params, change: true, ...(database ? { database } : {}) }));
     });
     this.changing.set(f.key, turn.catch(() => undefined));
     return turn;
@@ -231,7 +242,7 @@ export class Files {
         f.no.set(0);
         try {
           await this.connect(f);
-          this.tell(f, null);
+          if (!f.locked()) this.tell(f, null);
         } catch (e) {
           if (!(e instanceof VcolError && e.quiet)) f.problem.set(messageOf(e));
         } finally {
@@ -244,6 +255,7 @@ export class Files {
   private async connect(f: OpenFile, create = false): Promise<void> {
     const no = await this.link.open(f.folder, f.path, create);
     f.no.set(no);
+    f.login.set(null);
     try {
       await this.load(f);
     } catch (e) {
@@ -256,11 +268,25 @@ export class Files {
 
   private async load(f: OpenFile): Promise<void> {
     const no = f.no();
-    const [databases, state] = await Promise.all([
-      this.link.do<DatabaseInfo[]>(no, DO.DATABASES),
-      this.link.do<FileState>(no, DO.STATE),
-    ]);
+    const whose = this.askWhose(no);
+    let found: [DatabaseInfo[] | null, FileState | null];
+    try {
+      found = await Promise.all([this.link.do<DatabaseInfo[]>(no, DO.DATABASES), this.link.do<FileState>(no, DO.STATE)]);
+    } catch (e) {
+      const w = await whose;
+      if (f.no() !== no || f.login() || w?.mode !== 'passwords' || !(e instanceof VcolError) || e.code !== CODE.PERM) throw e;
+      // what was on the screen before a break of the connection stays, with the changes that are not saved
+      f.whose.set(w);
+      f.databases.update((d) => d ?? []);
+      f.locked.set(true);
+      this.wantsLogin(f);
+      return;
+    }
+    const [databases, state] = found;
+    const w = await whose;
     if (f.no() !== no) return;
+    f.whose.set(w);
+    f.locked.set(false);
     f.databases.set(databases ?? []);
     f.state.set(state);
     f.problem.set(null);
@@ -272,6 +298,44 @@ export class Files {
     const first = databases?.[0];
     if (!seen.length && first) seen.push(first.name);
     await Promise.all([programs, ...seen.map((name) => this.loadDatabase(f, name))]);
+  }
+
+  private async askWhose(no: number): Promise<Whose | null> {
+    try {
+      const [mode, user] = (await this.link.query(no, 'SHOW RIGHTS')).batches[0]?.columns.map((c) => String(c.values[0] ?? '')) ?? [];
+      return mode ? { mode, user: user ?? '' } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Called when a file shows nothing before somebody logs in. */
+  wantsLogin: (f: OpenFile) => void = () => undefined;
+
+  /** The password goes to the service and is kept nowhere. Both threads of a file have a user of their own. */
+  async login(f: OpenFile, name: string, password: string): Promise<void> {
+    const no = f.no();
+    if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.', [], true);
+    await this.link.do(no, DO.LOGIN, name, { b: password });
+    try {
+      await this.change(f, '', () => this.link.do(no, DO.LOGIN, name, { b: password, change: true }));
+    } catch (e) {
+      await this.link.do(no, DO.LOGIN).catch(() => undefined);
+      throw e;
+    }
+    if (f.no() === no) f.login.set(name);
+    await this.refresh(f, null);
+  }
+
+  async logout(f: OpenFile): Promise<void> {
+    const no = f.no();
+    await this.change(f, '', () => this.link.do(no, DO.LOGIN, undefined, { change: true }));
+    await this.link.do(no, DO.LOGIN);
+    f.login.set(null);
+    // nothing of what the user could see stays
+    f.contents.set(new Map());
+    f.programs.set(null);
+    await this.refresh(f, null);
   }
 
   /** The texts come along only when something is different: this is asked after every change of the file. */
@@ -296,7 +360,16 @@ export class Files {
   /** The service tells of changes of the data only. Who changes nothing but a program is found by asking, now and then and for no texts. */
   private async lookAtPrograms(): Promise<void> {
     if (!this.link.ready() || document.visibilityState !== 'visible') return;
-    for (const f of this.open()) if (f.no() && (await this.loadPrograms(f, f.no()))) this.programsMoved(f);
+    for (const f of this.open()) {
+      const no = f.no();
+      if (!no) continue;
+      const had = !!f.programs();
+      if (!f.locked() && (await this.loadPrograms(f, no))) this.programsMoved(f);
+      // who may do what stands beside the programs. When these are not to be seen, somebody may have switched the rights on, or off again
+      if (f.programs() || this.opening.has(f)) continue;
+      const w = await this.askWhose(no);
+      if (f.no() === no && w && (had || w.mode !== f.whose()?.mode)) await this.refresh(f, null);
+    }
   }
 
   /** A question about commands or programs, asked in one of the databases. The two are sent together, so nothing comes between them. */
@@ -341,7 +414,7 @@ export class Files {
         if (f.no()) await this.load(f);
         else if (this.opening.has(f) || (f.far && this.servers.of(f.folder)?.state !== SERVER.READY)) return;
         else await this.connect(f); // it could not be opened again before
-        this.tell(f, changed);
+        if (!f.locked()) this.tell(f, changed);
       } catch (e) {
         if (!(e instanceof VcolError && e.quiet)) f.problem.set(messageOf(e));
       }

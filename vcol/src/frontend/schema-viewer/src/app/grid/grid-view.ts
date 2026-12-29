@@ -33,6 +33,8 @@ export interface GridHooks {
   /** Something was not done. */
   say(problem: string): void;
   copy(row: number, column: number): void;
+  /** Undo, changing the cell, saving: which keys these are is chosen by the person. */
+  action(e: KeyboardEvent): 'undo' | 'cell' | 'save' | null;
 }
 
 interface Slot {
@@ -504,7 +506,7 @@ export class GridView {
   }
 
   private onEditKey(e: KeyboardEvent, editor: Editor): void {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    if (this.hooks.action(e) === 'save') {
       if (!this.finish()) e.stopPropagation(); // else the page saves
       return;
     }
@@ -541,7 +543,16 @@ export class GridView {
   }
 
   private readonly onKey = (e: KeyboardEvent): void => {
-    if (!this.rows || !this.columns.length || e.altKey) return;
+    if (!this.rows || !this.columns.length) return;
+    const action = this.hooks.action(e);
+    if (action === 'save') return; // the page does it
+    if (action) {
+      e.preventDefault();
+      if (action === 'undo') this.hooks.undo();
+      else if (this.at) this.edit(this.at.row, this.at.column, null);
+      return;
+    }
+    if (e.altKey) return;
     const all = e.ctrlKey || e.metaKey;
     let { row, column } = this.at ?? { row: Math.floor(this.top / ROW), column: 0 };
     const screen = Math.max(1, Math.floor(this.room / ROW) - 1);
@@ -579,21 +590,9 @@ export class GridView {
         this.edit(row, column, null);
         e.preventDefault();
         return;
-      case 'F2':
-        if (this.at) this.edit(row, column, null);
-        e.preventDefault();
-        return;
       case 'Delete':
         if (this.at) this.put(null);
         e.preventDefault();
-        return;
-      case 'z':
-        if (all) {
-          if (!e.shiftKey) this.hooks.undo();
-          e.preventDefault();
-          return;
-        }
-        this.type(e, row, column);
         return;
       case 'Dead':
       case 'Process':

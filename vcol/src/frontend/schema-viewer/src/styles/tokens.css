@@ -19,6 +19,8 @@
   --on-status: #ffffff;
 
   --command: light-dark(#1d4ed8, #8ab8ff);
+  /* links, and what is chosen: not --command, which a person may set to any colour */
+  --accent: light-dark(#1d4ed8, #8ab8ff);
   --table: light-dark(#0a5f5a, #56d6c9);
   --number: light-dark(#a8154f, #ff9fc4);
   --text: light-dark(#2b611c, #a3db87);
@@ -39,6 +41,18 @@
   --on-gone: light-dark(#5c2600, #fff0dc);
   --gone-edge: light-dark(#b35000, #ffa63d);
 
+  /* the slots of a cluster: quiet, and each node also has its name */
+  --node-0: light-dark(#cde7f0, #1f4a5c);
+  --node-1: light-dark(#dde3c9, #444d26);
+  --node-2: light-dark(#e8d9ee, #503a5c);
+  --node-3: light-dark(#f3dfc4, #5a4224);
+  --node-4: light-dark(#d3e0f5, #2c4468);
+  --node-5: light-dark(#f0d5da, #5e3640);
+
+  /* how large letters are, chosen in Settings */
+  --text-size: 1;
+  --code-size: 1;
+
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --mono: 'Azeret Mono', ui-monospace, monospace;
 }
@@ -49,4 +63,45 @@
 
 :root[data-theme='dark'] {
   color-scheme: dark;
+}
+
+:root[data-size='small'] {
+  --text-size: 0.92;
+}
+
+:root[data-size='large'] {
+  --text-size: 1.12;
+}
+
+:root[data-size='largest'] {
+  --text-size: 1.24;
+}
+
+:root[data-code='small'] {
+  --code-size: 0.92;
+}
+
+:root[data-code='large'] {
+  --code-size: 1.12;
+}
+
+:root[data-code='largest'] {
+  --code-size: 1.24;
+}
+
+/* blue and orange in place of green and red; the lightness differs, too */
+:root[data-colours='blind'] {
+  --command: light-dark(#0b4fa8, #86bdff);
+  --accent: light-dark(#0b4fa8, #86bdff);
+  --table: light-dark(#00614a, #5ad9b4);
+  --number: light-dark(#a33c00, #ffab70);
+  --text: light-dark(#5a4d00, #ecdc55);
+  --program: light-dark(#8a2464, #f0a3cf);
+  --variable: light-dark(#6b4000, #e3b566);
+  --bad: light-dark(#8f3100, #ffb27a);
+  --bad-bg: light-dark(#fdebdc, #3f2410);
+  --new-bg: light-dark(#e3effc, #14283f);
+  --added: light-dark(#abd1f7, #15497d);
+  --on-added: light-dark(#062b52, #e3f1ff);
+  --added-edge: light-dark(#0b5cad, #5ba8f5);
 }

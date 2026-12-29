@@ -12,7 +12,7 @@
   height: 39px;
   padding: 0 16px;
   border-bottom: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .page-tabs > .tabs {
@@ -53,7 +53,7 @@
   padding: 0 16px;
   border-top: 1px solid var(--line);
   background: var(--pale);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-variant-numeric: tabular-nums;
 }
 
@@ -70,7 +70,7 @@
 }
 
 .message h2 {
-  font-size: 18px;
+  font-size: calc(18px * var(--text-size));
 }
 
 .message p {
@@ -92,7 +92,7 @@
   padding: 7px 16px;
   border-bottom: 1px solid var(--warn);
   background: var(--warn-bg);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .notice p {
@@ -112,7 +112,7 @@
 .lines {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .lines th,
@@ -129,14 +129,14 @@
 }
 
 .lines td.code {
-  font-size: 12px;
+  font-size: calc(12px * var(--code-size));
 }
 
 .lines-note,
 .files-note {
   padding: 16px;
   color: var(--mid);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .facts-title {
@@ -176,7 +176,7 @@
 }
 
 .crumbs button {
-  color: var(--command);
+  color: var(--accent);
   font-weight: 700;
 }
 
@@ -225,7 +225,7 @@
   gap: 6px;
   margin: 0 0 14px;
   color: var(--mid);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--text-size));
 }
 
 .key-line code {
@@ -234,7 +234,7 @@
   border-radius: 6px;
   background: var(--pale);
   color: var(--ink);
-  font-size: 12px;
+  font-size: calc(12px * var(--code-size));
   overflow-wrap: anywhere;
   user-select: all;
 }
@@ -247,12 +247,12 @@
   border: 1px solid var(--added-edge);
   border-radius: 6px;
   background: var(--new-bg);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--text-size));
 }
 
 .test-good b {
   color: var(--text);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .form-gap {
@@ -280,7 +280,7 @@
 }
 
 .start-page h1 {
-  font-size: 22px;
+  font-size: calc(22px * var(--text-size));
 }
 
 .start-page > p {
@@ -311,7 +311,7 @@
 .start-choice > span {
   flex: 1;
   color: var(--mid);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .start-choice:disabled > span {
@@ -375,7 +375,7 @@
   max-height: 45%;
   overflow: auto;
   border-top: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
 }
 
 .refused-list h2 {
@@ -384,7 +384,7 @@
   padding: 8px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--pale);
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
 }
 
 .refused-list ul {
@@ -408,7 +408,7 @@
 .refused-list small {
   display: block;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--code-size));
 }
 
 .refused-words {
@@ -432,7 +432,7 @@
   background: var(--bg);
   color: var(--ink);
   box-shadow: var(--shadow);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .dialog::backdrop {
@@ -440,13 +440,13 @@
 }
 
 .dialog h2 {
-  font-size: 16px;
+  font-size: calc(16px * var(--text-size));
   overflow-wrap: anywhere;
 }
 
 .dialog h3 {
   margin: 16px 0 4px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .dialog p {
@@ -500,7 +500,7 @@
   min-height: 0;
   overflow: auto;
   padding: 26px 32px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .form-page h2,
@@ -512,7 +512,7 @@
   display: block;
   padding: 0 16px 20px;
   border-bottom: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .form-line {
@@ -553,7 +553,7 @@
   display: block;
   margin: 4px 0 16px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
   font-weight: 500;
 }
 
@@ -622,7 +622,7 @@
 .draft-names {
   padding-bottom: 6px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
 }
 
 .draft-start,
@@ -728,7 +728,7 @@
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 500;
   line-height: 32px;
   text-overflow: ellipsis;
@@ -887,7 +887,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
   font-variant-numeric: tabular-nums;
 }
 
@@ -902,7 +902,7 @@
   border: 0;
   border-radius: 3px;
   background: var(--sel);
-  accent-color: var(--command);
+  accent-color: var(--accent);
 }
 
 .job-bar progress[value] {
@@ -916,12 +916,12 @@
 
 .job-bar progress::-webkit-progress-value {
   border-radius: 3px;
-  background: var(--command);
+  background: var(--accent);
 }
 
 .job-bar progress::-moz-progress-bar {
   border-radius: 3px;
-  background: var(--command);
+  background: var(--accent);
 }
 
 .job-list {
@@ -953,7 +953,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .history-off {
@@ -985,7 +985,7 @@
   display: block;
   margin-top: 6px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
 }
 
 .history-off small.bad-text {

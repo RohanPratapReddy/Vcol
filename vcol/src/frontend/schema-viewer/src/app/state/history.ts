@@ -111,7 +111,8 @@ export class History {
           return null;
         } catch (e) {
           if (e instanceof VcolError && e.code === CODE.LOST) return messageOf(e);
-          return `Nothing was changed: ${messageOf(e)}`;
+          const why = messageOf(e);
+          return `Nothing was changed: ${/ has triggers: /.test(why) ? `${table} has triggers, and a table with triggers cannot be taken back as a whole.` : why}`;
         }
       },
     });

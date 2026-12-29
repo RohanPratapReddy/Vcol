@@ -133,13 +133,16 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29, NODE: 31 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
+
+/** What a cluster of files is told about another file (app.proto, Node). */
+export const NODE = { JOIN: 1, COPY: 2, NO_COPY: 3, MOVED: 4, PLACES: 5 } as const;
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
 export const DO = {
-  USE: 1, VACUUM: 11, VERIFY: 12, STATE: 13, DATABASES: 14, TABLES: 15, RENAME_DB: 17, CODE_LIST: 24, CODE_APPROVE: 25, CODE_PUT: 26, CODE_DROP: 27,
-  CODE_LOOK: 30, CODE_SET: 31, CODE_CHANGES: 32, CODE_USES: 33, CODE_ALTER: 34, CODE_IMPORT: 35, CODE_STEP: 37, CODE_TEXT: 40,
+  USE: 1, VACUUM: 11, VERIFY: 12, STATE: 13, DATABASES: 14, TABLES: 15, RENAME_DB: 17, CODE_LIST: 24, CODE_APPROVE: 25, CODE_PUT: 26, CODE_DROP: 27, LOGIN: 29,
+  CODE_LOOK: 30, CODE_SET: 31, CODE_CHANGES: 32, CODE_USES: 33, CODE_ALTER: 34, CODE_IMPORT: 35, CODE_STEP: 37, CODE_RIGHTS: 38, CODE_TEXT: 40,
 } as const;
 
 export type DoNumber = (typeof DO)[keyof typeof DO];

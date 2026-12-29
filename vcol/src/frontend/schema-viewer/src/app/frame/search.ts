@@ -3,6 +3,7 @@ import type { ProgramInfo } from '../data/code';
 import { count } from '../data/format';
 import { Code } from '../state/code';
 import { OpenFile } from '../state/files';
+import { Prefs } from '../state/prefs';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 
@@ -29,7 +30,7 @@ const MOST = 12;
       type="search"
       role="combobox"
       placeholder="Find tables and programs"
-      title="Find tables and programs (Ctrl+K)"
+      [title]="'Find tables and programs (' + prefs.key('find') + ')'"
       aria-label="Find tables and programs"
       aria-autocomplete="list"
       aria-controls="search-list"
@@ -66,6 +67,7 @@ const MOST = 12;
 })
 export class Search {
   private readonly work = inject(Workspace);
+  protected readonly prefs = inject(Prefs);
   private readonly code = inject(Code);
   private readonly field = viewChild.required<ElementRef<HTMLInputElement>>('field');
   protected readonly text = signal('');

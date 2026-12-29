@@ -48,13 +48,13 @@
 }
 
 .grid-name b {
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 600;
 }
 
 .grid-name span {
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
 }
 
 .grid-grip {
@@ -101,7 +101,7 @@
   padding-left: 18px;
   background: var(--bg);
   color: var(--mid);
-  font: 600 12px/32px var(--mono);
+  font: 600 calc(12px * var(--code-size))/32px var(--mono);
   white-space: nowrap;
 }
 
@@ -116,7 +116,7 @@
   height: 32px;
   padding: 0 16px;
   overflow: hidden;
-  font: 600 12px/32px var(--mono);
+  font: 600 calc(12px * var(--code-size))/32px var(--mono);
   text-overflow: ellipsis;
   white-space: pre;
   cursor: default;
@@ -141,7 +141,7 @@
 }
 
 .grid:focus-visible .grid-cell.at {
-  box-shadow: inset 0 0 0 2px var(--command);
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .grid-row.changed,
@@ -179,7 +179,7 @@
 
 .grid-cell.edited.at,
 .grid-cell.refused.at {
-  outline: 2px solid var(--command);
+  outline: 2px solid var(--accent);
   outline-offset: -4px;
 }
 
@@ -188,11 +188,11 @@
   z-index: 1;
   height: 34px;
   padding: 0 14px;
-  border: 2px solid var(--command);
+  border: 2px solid var(--accent);
   border-radius: 4px;
   outline: none;
   background: var(--bg);
-  font: 600 12px/28px var(--mono);
+  font: 600 calc(12px * var(--code-size))/28px var(--mono);
   user-select: text;
 }
 
@@ -218,7 +218,7 @@
   left: 0;
   width: 30%;
   height: 3px;
-  background: var(--command);
+  background: var(--accent);
   content: '';
 }
 

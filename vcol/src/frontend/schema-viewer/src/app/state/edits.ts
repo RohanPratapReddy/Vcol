@@ -418,11 +418,16 @@ export class Edits {
   private async send(list: readonly RowEdit[], again = true): Promise<void> {
     let missed: RowEdit[] = [];
     const saved = await this.files.change(this.t.file, this.t.database, async (run) => {
+      // a setting of the file (state/file-settings.ts). An older Vcol on a server does not know it
+      const keep = await run('SHOW VERSIONS KEEP').then((a) => a.batches[0]?.columns[0]?.values[0] === 'on').catch((e: unknown) => {
+        if (e instanceof VcolError && e.quiet) throw e;
+        return false;
+      });
       await run('BEGIN IMMEDIATE');
       const answers = await Promise.allSettled(
         list.map((e) => {
           const c = this.command(e);
-          return run(c.sql, c.params);
+          return run(keep ? `${c.sql} KEEP VERSION` : c.sql, c.params);
         }),
       );
       const bad = answers.findIndex((a) => a.status === 'rejected');

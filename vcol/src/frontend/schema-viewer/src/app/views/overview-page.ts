@@ -1,6 +1,7 @@
 import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { Look, ProgramInfo, ProgramKind, bare } from '../data/code';
 import { plural, count, size, when } from '../data/format';
+import { Cluster } from '../state/cluster';
 import { Code, qvcol } from '../state/code';
 import type { OpenFile } from '../state/files';
 import type { StoredText } from '../state/code-tab';
@@ -67,6 +68,7 @@ const GROUPS: readonly { readonly kind: string; readonly word: string }[] = [
 export class OverviewPage {
   private readonly work = inject(Workspace);
   private readonly code = inject(Code);
+  private readonly cluster = inject(Cluster);
   private readonly link = inject(Connection);
   private readonly found = signal<Found | null>(null);
   protected readonly looking = signal(false);
@@ -149,8 +151,8 @@ export class OverviewPage {
     const kinds = GROUPS.map(({ kind, word }): Line => {
       const some = all.filter((o) => o.kind === kind);
       const off = some.filter((o) => o.off).length;
-      const show = kind === 'user' || kind === 'role' ? undefined : (): void => this.show(kind as ProgramKind);
-      return { name: word, value: count(some.length), ...(off ? { note: `${off} switched off` } : {}), ...(show ? { go: show } : {}) };
+      const show = kind === 'user' || kind === 'role' ? (): void => this.work.area.set('users') : (): void => this.show(kind as ProgramKind);
+      return { name: word, value: count(some.length), ...(off ? { note: `${off} switched off` } : {}), go: show };
     });
     const commands: Line = { name: 'Commands', value: count((c?.done ?? 0) + (c?.waiting ?? 0)), ...(c?.waiting ? { note: `${plural(c.waiting, 'waits', 'wait')}` } : {}), go: () => this.code.openCommands(f) };
     const rights = all.find((o) => o.kind === 'setting' && o.name === 'rights')?.text;
@@ -161,8 +163,8 @@ export class OverviewPage {
         title: 'Settings',
         lines: [
           { name: 'Approval', note: !p || !all.length ? 'there is nothing to approve' : p.approved ? 'everything is approved on this computer' : 'not approved on this computer', ...(all.length ? { go: () => this.work.area.set('approval') } : {}) },
-          { name: 'Rights', value: rights ?? 'off' },
-          { name: 'Cluster', value: all.some((o) => o.kind === 'slots') ? 'on' : 'off' },
+          { name: 'Rights', value: f.whose()?.mode ?? rights ?? 'off', go: () => this.work.area.set('settings') },
+          { name: 'Cluster', value: this.cluster.of(f)?.map.mode ?? (all.some((o) => o.kind === 'slots') ? 'on' : 'off'), go: () => this.work.area.set('cluster') },
         ],
       },
       { title: 'In this file', lines: [...kinds.slice(0, 4), commands, ...kinds.slice(4)] },

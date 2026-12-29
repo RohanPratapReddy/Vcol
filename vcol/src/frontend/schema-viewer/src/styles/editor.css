@@ -39,7 +39,7 @@
   height: var(--row);
   padding-right: 12px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--code-size));
 }
 
 .ed-side.wrong {
@@ -92,7 +92,7 @@
 
 .ed-number {
   margin-left: auto;
-  font: 600 12px/22px var(--mono);
+  font: 600 calc(12px * var(--code-size))/22px var(--mono);
 }
 
 .mark-good {
@@ -140,7 +140,7 @@
 }
 
 .ed-line.aim {
-  box-shadow: inset 2px 0 var(--command);
+  box-shadow: inset 2px 0 var(--accent);
   background: var(--pale);
 }
 
@@ -168,12 +168,12 @@
 }
 
 .ed-field::selection {
-  background: color-mix(in srgb, var(--command) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
   color: transparent;
 }
 
 .ed-room:focus-within {
-  box-shadow: inset 2px 0 var(--command);
+  box-shadow: inset 2px 0 var(--accent);
 }
 
 .sql-program {
@@ -229,12 +229,12 @@
   align-items: center;
   height: 40px;
   background: linear-gradient(to right, var(--pale) 252px, var(--bg) 252px);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--code-size));
 }
 
 .code-names h2 {
   overflow: hidden;
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -255,14 +255,14 @@
   flex: none;
   padding: 10px 16px;
   border-top: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
 }
 
 .code-done {
   flex: none;
   padding: 12px 16px;
   border-top: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--code-size));
 }
 
 .code-done > div {
@@ -288,7 +288,7 @@
   padding: 12px 16px;
   border-bottom: 1px solid var(--warn);
   background: var(--warn-bg);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .conflict-text {
@@ -346,7 +346,7 @@
   flex-direction: column;
   min-height: 0;
   overflow: auto;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .results-body > p {
@@ -374,7 +374,7 @@
   margin: 0;
   padding: 10px 16px;
   list-style: none;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .results-list li {
@@ -385,7 +385,7 @@
 .run-lines {
   margin: 0 16px;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .run-lines th,
@@ -401,7 +401,7 @@
   z-index: 1;
   top: 0;
   background: var(--bg);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
   font-weight: 500;
 }
 
@@ -429,13 +429,13 @@
   min-height: 0;
   overflow: auto;
   padding: 4px 9px 16px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .details-body h3 {
   margin: 12px 0 2px;
   padding: 0 8px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 600;
 }
 
@@ -466,7 +466,7 @@
   flex-basis: 100%;
   padding-bottom: 5px;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
 }
 
 .detail.chosen,
@@ -486,7 +486,7 @@ button.detail:hover {
 }
 
 .details-body .detail-row {
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--text-size));
 }
 
 .live-one {
@@ -527,7 +527,7 @@ button.detail:hover {
   gap: 8px;
   padding: 6px 16px;
   border-bottom: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .query-note {
@@ -567,7 +567,7 @@ button.detail:hover {
 .query-said {
   flex: none;
   padding: 12px 16px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   overflow-wrap: anywhere;
 }
 
@@ -634,7 +634,7 @@ button.detail:hover {
 }
 
 .switch input:focus-visible + span {
-  outline: 2px solid var(--command);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
@@ -672,7 +672,7 @@ button.detail:hover {
 
 .mode-word {
   color: var(--warn);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 700;
 }
 
@@ -687,7 +687,7 @@ button.detail:hover {
 
 .tab-dirty {
   margin-left: 6px;
-  font-size: 9px;
+  font-size: calc(9px * var(--text-size));
 }
 
 /* ---- the list of programs */
@@ -717,7 +717,7 @@ button.detail:hover {
   min-height: 27px;
   padding: 0 10px 0 19px;
   border-radius: 5px;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--text-size));
   text-align: left;
 }
 
@@ -752,12 +752,12 @@ button.detail:hover {
 .trigger-line {
   display: block;
   padding: 2px 10px 8px 19px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   line-height: 1.6;
 }
 
 .trigger-line > button {
-  color: var(--command);
+  color: var(--accent);
   text-decoration: underline;
 }
 
@@ -809,11 +809,11 @@ button.detail:hover {
   min-height: 52px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--line);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .approval-bar h1 {
-  font-size: 16px;
+  font-size: calc(16px * var(--text-size));
 }
 
 .approval-bar p {
@@ -844,7 +844,7 @@ button.detail:hover {
   justify-content: space-between;
   margin: 14px 0 4px;
   padding: 0 9px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 600;
 }
 
@@ -886,12 +886,12 @@ button.detail:hover {
   padding: 6px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--pale);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
   font-weight: 500;
 }
 
 .approval-texts section > h2 > .sql-program {
-  font-size: 14px;
+  font-size: calc(14px * var(--code-size));
   font-weight: 600;
 }
 
@@ -904,7 +904,7 @@ button.detail:hover {
   width: max-content;
   min-width: 100%;
   padding: 10px 0;
-  font: 600 13px/22px var(--mono);
+  font: 600 calc(13px * var(--code-size))/22px var(--mono);
   font-variant-ligatures: none;
 }
 
@@ -947,8 +947,8 @@ button.detail:hover {
 
 .diff-fold {
   padding-left: 118px;
-  color: var(--command);
-  font: 500 13px/22px var(--sans);
+  color: var(--accent);
+  font: 500 calc(13px * var(--text-size))/22px var(--sans);
 }
 
 .diff-fold:hover {
@@ -1004,7 +1004,7 @@ button.detail:hover {
   align-items: center;
   gap: 4px 12px;
   padding: 4px 9px 6px 19px;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .tick-bar > label {
@@ -1038,7 +1038,7 @@ button.detail:hover {
 
 .overview-head > h1 {
   margin: 0;
-  font-size: 17px;
+  font-size: calc(17px * var(--text-size));
 }
 
 .overview-head > p {
@@ -1056,7 +1056,7 @@ button.detail:hover {
 .overview-lists h2 {
   margin: 0;
   padding-bottom: 10px;
-  font-size: 14px;
+  font-size: calc(14px * var(--text-size));
 }
 
 .overview-lists ul {

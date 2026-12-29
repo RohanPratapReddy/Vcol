@@ -28,7 +28,7 @@
   height: 32px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 15px;
+  font-size: calc(15px * var(--text-size));
   font-weight: 700;
 }
 
@@ -92,7 +92,7 @@
   border: 0;
   border-radius: 6px;
   background: none;
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .search .search-list {
@@ -263,7 +263,7 @@
   justify-content: space-between;
   height: 30px;
   padding: 0 0 0 9px;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--text-size));
   font-weight: 600;
 }
 
@@ -274,7 +274,7 @@
   height: 27px;
   padding-right: 10px;
   border-radius: 5px;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--text-size));
   cursor: pointer;
 }
 
@@ -330,13 +330,13 @@
 .side-note {
   flex: none;
   color: var(--mid);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-size));
 }
 
 .side-none {
   padding: 8px 9px;
   color: var(--mid);
-  font-size: 13px;
+  font-size: calc(13px * var(--text-size));
 }
 
 .side-foot {
@@ -349,7 +349,7 @@
   padding: 0 16px;
   border-top: 1px solid var(--line);
   background: var(--pale);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--text-size));
 }
 
 .side-foot > span:first-child {
@@ -426,8 +426,15 @@
   padding: 0 16px;
   background: var(--status);
   color: var(--on-status);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--text-size));
   font-weight: 600;
+}
+
+.status-bar > * {
+  overflow: hidden;
+  flex: 0 1 auto;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-end {
@@ -454,6 +461,15 @@
 /* ---- narrow windows: the list covers the work area instead of pressing it together */
 
 @media (max-width: 700px) {
+  .status-bar {
+    gap: 14px;
+  }
+
+  /* what is off can be found in the menu */
+  .status-bar .is-off {
+    display: none;
+  }
+
   .middle {
     position: relative;
   }

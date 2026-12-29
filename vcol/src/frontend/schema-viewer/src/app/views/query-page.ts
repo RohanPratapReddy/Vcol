@@ -5,6 +5,8 @@ import { Editor } from '../editor/editor';
 import { ResultGrid, SentRows, TriedRows } from '../grid/result-grid';
 import type { CodeTab } from '../state/code-tab';
 import { Exports } from '../state/exports';
+import { actionOf } from '../state/keys';
+import { Prefs } from '../state/prefs';
 import { Queries } from '../state/queries';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
@@ -20,8 +22,8 @@ const COPY = 10_000;
   host: { class: 'query-page', '(keydown)': 'key($event)' },
   template: `
     <div class="query-bar">
-      <button type="button" class="button main" title="Run (Ctrl+Enter)" [disabled]="q().busy() || !tab().text().trim()" (click)="queries.run(q())">Run</button>
-      <button type="button" class="button" title="Run marked (Alt+Enter)" [disabled]="q().busy() || !marked()" (click)="queries.run(q(), { marked: true })">Run marked</button>
+      <button type="button" class="button main" [title]="'Run (' + prefs.key('next') + ')'" [disabled]="q().busy() || !tab().text().trim()" (click)="queries.run(q())">Run</button>
+      <button type="button" class="button" [title]="'Run marked (' + prefs.key('marked') + ')'" [disabled]="q().busy() || !marked()" (click)="queries.run(q(), { marked: true })">Run marked</button>
       <button type="button" class="button" title="Run it, show what would change, and undo everything" [disabled]="q().busy() || !tab().text().trim()" (click)="queries.run(q(), { trial: true })">Try</button>
       @if (q().runner.going() || q().second.going()) {
         <button type="button" class="button" (click)="queries.stop(q())">Stop</button>
@@ -118,6 +120,7 @@ export class QueryPage {
   protected readonly work = inject(Workspace);
   protected readonly queries = inject(Queries);
   protected readonly exports = inject(Exports);
+  protected readonly prefs = inject(Prefs);
   protected readonly old = signal(false);
   protected readonly copied = signal('');
   private readonly grid = viewChild(ResultGrid);
@@ -236,9 +239,9 @@ export class QueryPage {
   }
 
   protected key(e: KeyboardEvent): void {
-    if (e.key !== 'Enter' || e.shiftKey) return;
-    if (e.ctrlKey || e.metaKey) void this.queries.run(this.q());
-    else if (e.altKey) void this.queries.run(this.q(), { marked: true });
+    const id = actionOf(this.prefs.keys(), e, 'code');
+    if (id === 'next') void this.queries.run(this.q());
+    else if (id === 'marked') void this.queries.run(this.q(), { marked: true });
     else return;
     e.preventDefault();
     e.stopPropagation();

@@ -1,16 +1,32 @@
 import { Injectable, effect, signal } from '@angular/core';
+import { ACTIONS, ActionId, keyOf, problemOf } from './keys';
 
 export type Theme = 'system' | 'light' | 'dark';
+export const SIZES = ['small', 'normal', 'large', 'largest'] as const;
+export type Size = (typeof SIZES)[number];
+export type Colours = 'standard' | 'blind' | 'own';
+/** The colours of code that a person can choose. */
+export const OWN_COLOURS = [['command', 'Commands'], ['table', 'Tables'], ['number', 'Numbers'], ['text', 'Text'], ['program', 'Programs'], ['variable', 'Variables']] as const;
+export type ColourName = (typeof OWN_COLOURS)[number][0];
 
 interface Stored {
   readonly theme: Theme;
   readonly side: boolean;
   readonly width: number;
   readonly pin: boolean;
+  readonly size: Size;
+  readonly code: Size;
+  readonly colours: Colours;
+  readonly own: Readonly<Partial<Record<ColourName, string>>>;
+  /** The results open by themselves when something runs. */
+  readonly panels: boolean;
+  readonly bars: boolean;
+  /** Only those that differ from the delivered ones. */
+  readonly keys: Readonly<Partial<Record<ActionId, string>>>;
 }
 
 const NAME = 'vcol-app';
-const FIRST: Stored = { theme: 'system', side: true, width: 240, pin: false };
+const FIRST: Stored = { theme: 'system', side: true, width: 240, pin: false, size: 'normal', code: 'normal', colours: 'standard', own: {}, panels: true, bars: false, keys: {} };
 export const SIDE = { least: 180, most: 520, first: FIRST.width } as const;
 
 /**
@@ -26,6 +42,13 @@ export class Prefs {
   readonly side = signal(this.stored.side);
   readonly width = signal(this.stored.width);
   readonly pinMenu = signal(this.stored.pin);
+  readonly size = signal(this.stored.size);
+  readonly code = signal(this.stored.code);
+  readonly colours = signal(this.stored.colours);
+  readonly own = signal(this.stored.own);
+  readonly panels = signal(this.stored.panels);
+  readonly bars = signal(this.stored.bars);
+  readonly keys = signal(this.stored.keys);
   private readonly system = matchMedia('(prefers-color-scheme: dark)');
   private readonly systemDark = signal(this.system.matches);
 
@@ -38,7 +61,20 @@ export class Prefs {
       else root.dataset['theme'] = theme;
     });
     effect(() => {
-      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), pin: this.pinMenu() };
+      const d = document.documentElement.dataset;
+      d['size'] = this.size();
+      d['code'] = this.code();
+      d['colours'] = this.colours();
+      d['bars'] = this.bars() ? 'on' : 'off';
+      const style = document.documentElement.style;
+      for (const [name] of OWN_COLOURS) {
+        const c = this.colours() === 'own' ? this.own()[name] : undefined;
+        if (c) style.setProperty(`--${name}`, c);
+        else style.removeProperty(`--${name}`);
+      }
+    });
+    effect(() => {
+      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), pin: this.pinMenu(), size: this.size(), code: this.code(), colours: this.colours(), own: this.own(), panels: this.panels(), bars: this.bars(), keys: this.keys() };
       document.cookie = `${NAME}=${encodeURIComponent(JSON.stringify(all))}; path=/; max-age=31536000; samesite=strict`;
     });
   }
@@ -46,6 +82,11 @@ export class Prefs {
   dark(): boolean {
     const t = this.theme();
     return t === 'dark' || (t === 'system' && this.systemDark());
+  }
+
+  /** The key of an action, as it stands behind its name. */
+  key(id: ActionId): string {
+    return keyOf(this.keys(), id);
   }
 
   turn(): void {
@@ -73,6 +114,13 @@ function read(): Stored {
       side: x.side !== false,
       width: typeof x.width === 'number' && x.width >= SIDE.least && x.width <= SIDE.most ? x.width : FIRST.width,
       pin: x.pin === true,
+      size: SIZES.includes(x.size!) ? x.size! : 'normal',
+      code: SIZES.includes(x.code!) ? x.code! : 'normal',
+      colours: x.colours === 'blind' || x.colours === 'own' ? x.colours : 'standard',
+      own: Object.fromEntries(OWN_COLOURS.flatMap(([n]) => (/^#[0-9a-f]{6}$/.test(x.own?.[n] ?? '') ? [[n, x.own![n]!]] : []))),
+      panels: x.panels !== false,
+      bars: x.bars === true,
+      keys: Object.fromEntries(ACTIONS.flatMap((a) => (typeof x.keys?.[a.id] === 'string' && !problemOf(x.keys[a.id]!) ? [[a.id, x.keys[a.id]!]] : []))),
     };
   } catch {
     return FIRST;

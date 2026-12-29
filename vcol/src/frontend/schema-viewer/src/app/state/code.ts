@@ -5,6 +5,7 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
 import { DO } from '../wire/messages';
 import { CodeTab, Row, StoredText } from './code-tab';
 import type { OpenFile } from './files';
+import { Prefs } from './prefs';
 import { Break, RunCommand, RunState, Runner, Start, StepWord } from './runner';
 import { Workspace } from './workspace';
 
@@ -41,6 +42,7 @@ const notApproved = (f: OpenFile): string => `The programs of this file are not 
 export class Code {
   private readonly link = inject(Connection);
   private readonly work = inject(Workspace);
+  private readonly prefs = inject(Prefs);
   private readonly files = this.work.files;
 
   readonly runner = new Runner(this.link, this.files);
@@ -591,7 +593,7 @@ export class Code {
 
   private go(t: CodeTab, title: string, text: string, how: How, stored?: Start['stored']): Promise<void> {
     this.origin.set(t);
-    this.work.resultsOpen.set(true);
+    if (this.prefs.panels()) this.work.resultsOpen.set(true);
     const breaks = how === 'debug' ? this.breaks() : [];
     return this.runner.begin(t.file, { title, text, of: t.text(), database: t.database(), trial: !this.real() && !stored, pause: how === 'next' || (how === 'debug' && !breaks.length), breaks, ...(stored ? { stored } : {}) }).then(() =>
       how === 'next' && !this.runner.now()?.calls.length && (t.kind === 'commands' || t.programKind === 'script') ? this.runner.step('over') : undefined,
@@ -652,7 +654,7 @@ export class Code {
     if (this.busy()) return;
     this.running.set(true);
     this.origin.set(t);
-    this.work.resultsOpen.set(true);
+    if (this.prefs.panels()) this.work.resultsOpen.set(true);
     const began = Date.now();
     const title = `${t.name()}, command ${ask.command} again`;
     try {

@@ -195,7 +195,7 @@ export class HistoryPage {
     if (why) return why;
     return this.entries().some((h) => this.mayBack(h))
       ? `"Go back to before this" is there only while the version is still kept in ${this.file().name}.`
-      : 'Nobody can go back here: no change in this list kept a version. A command does that when it ends with KEEP VERSION.';
+      : 'Nobody can go back here: no change in this list kept a version. A command does that when it ends with KEEP VERSION; saving rows in this app does it when Settings, "This file", says so.';
   });
 
   constructor() {
