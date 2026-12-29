@@ -71,6 +71,8 @@ export interface GridColumn {
   readonly kind: Kind;
   readonly type: string;
   readonly key: boolean;
+  /** How wide it begins; without it that follows from its kind. */
+  readonly width?: number;
   /** Only columns of a table: what a new value must look like, because the engine rounds and cuts without a word. */
   readonly input?: ColumnInput;
 }

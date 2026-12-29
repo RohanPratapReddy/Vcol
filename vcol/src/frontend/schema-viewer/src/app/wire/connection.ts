@@ -23,6 +23,13 @@ export class VcolError extends Error {
   }
 }
 
+/** Like JSON.parse, but a whole number that JavaScript would round stays as it was written, as a text. */
+function parse(json: string): unknown {
+  if (!/\d{16}/.test(json)) return JSON.parse(json);
+  const keep = (_: string, v: unknown, at?: { readonly source?: string }): unknown => (typeof v === 'number' && !Number.isSafeInteger(v) && at?.source && /^-?\d+$/.test(at.source) ? at.source : v);
+  return JSON.parse(json, keep as (this: unknown, key: string, value: unknown) => unknown);
+}
+
 function faultsOf(json: string): readonly Fault[] {
   if (!json) return [];
   try {
@@ -275,7 +282,7 @@ export class Connection {
     await this.send(ASK.DO, w, (b) => {
       if (b.is === 'done') json = b.json;
     }).promise;
-    return json ? (JSON.parse(json) as R) : null;
+    return json ? (parse(json) as R) : null;
   }
 
   /** Without `change` it goes to the thread of the service that cannot change anything. */

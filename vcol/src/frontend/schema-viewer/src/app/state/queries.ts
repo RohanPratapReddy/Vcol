@@ -1,5 +1,6 @@
 import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { Look, spanOf, lineStarts } from '../data/code';
+import { Effect, Part, SHOWN, before, effectOf, own, targetOf, usedBy, withRows } from '../data/effects';
 import { plural } from '../data/format';
 import { RowSource } from '../data/rows';
 import { Connection, VcolError, messageOf } from '../wire/connection';
@@ -25,6 +26,10 @@ const REST = 500;
 export class Query {
   readonly readings = signal<readonly Reading[]>([]);
   readonly runner: Runner;
+  /** Looks, in a second test run, how the rows were before each command. */
+  readonly second: Runner;
+  /** Of a query that was tried: the rows of each command, before and after. */
+  readonly effects = signal<readonly (Effect | null)[]>([]);
   /** Which of the two is shown; null: nothing was run yet. */
   readonly shows = signal<'readings' | 'run' | null>(null);
   readonly page = signal<number | 'messages' | 'plan'>(0);
@@ -43,12 +48,13 @@ export class Query {
     files: Workspace['files'],
   ) {
     this.runner = new Runner(link, files);
+    this.second = new Runner(link, files);
   }
 
   readonly commands = computed<readonly RunCommand[]>(() => (this.shows() === 'run' ? (this.runner.now()?.commands ?? []) : []));
   readonly count = computed(() => (this.shows() === 'readings' ? this.readings().length : this.commands().filter((c) => c.state !== 'waiting').length));
   readonly messages = computed(() => this.commands().flatMap((c) => (c.notice ? [{ line: c.line, text: c.notice }] : [])));
-  readonly busy = computed(() => this.asking() || this.runner.going());
+  readonly busy = computed(() => this.asking() || this.runner.going() || this.second.going());
   /** Only reading can be live. */
   readonly canLive = computed(() => this.shows() === 'readings' && this.readings().length > 0);
 
@@ -146,6 +152,7 @@ export class Queries {
     q.live.set(false);
     q.forget();
     void q.runner.reset();
+    void q.second.reset();
     this.told.update((n) => n + 1);
   }
 
@@ -169,6 +176,7 @@ export class Queries {
       q.forget();
       q.page.set(0);
       q.changed.set(null);
+      q.effects.set([]);
       if (!o.trial && parts.length && parts.every((c) => READS.test(c.kind) || (c.kind === 'with' && !CHANGES.test(c.sql)))) {
         q.readings.set(parts.map((c) => ({ sql: c.sql, rows: new RowSource(this.link, { database: t.database(), table: '' }, true, c.sql) })));
         q.shows.set('readings');
@@ -180,7 +188,8 @@ export class Queries {
         const go = async (trial: boolean): Promise<void> => {
           q.shows.set('run');
           this.work.asking.set(null);
-          await q.runner.begin(t.file, { title: t.name(), text, database: t.database(), trial, pause: false, breaks: [], rows: 1000 });
+          if (trial) await this.tryOut(q, text, parts);
+          else await q.runner.begin(t.file, { title: t.name(), text, database: t.database(), trial, pause: false, breaks: [], rows: 1000 });
         };
         if (o.trial) await go(true);
         else {
@@ -205,6 +214,53 @@ export class Queries {
     } finally {
       q.asking.set(false);
     }
+  }
+
+  /**
+   * A test run with RETURNING behind each command that changes rows, so it says how they would be. Then a second one that asks for the same rows right before each command.
+   * Nothing of either stays. When the first one fails for whatever reason, the text runs as it was written: its own answer is what counts.
+   */
+  private async tryOut(q: Query, text: string, parts: readonly Part[]): Promise<void> {
+    const t = q.tab;
+    const start = { title: t.name(), text, database: t.database(), trial: true, pause: false, breaks: [], rows: 1000 };
+    let database = t.database();
+    const targets = parts.map((p) => {
+      database = usedBy(p) ?? database;
+      const at = targetOf(p);
+      const tables = at && t.file.contents().get(at.database ?? database)?.tables;
+      const info = tables?.find((x) => x.name.toLowerCase() === at!.table.toLowerCase());
+      return at && info ? { at: { ...at, table: info.name }, info } : null;
+    });
+    if (!targets.some(Boolean)) return q.runner.begin(t.file, start);
+    await q.runner.begin(t.file, { ...start, text: parts.map((p, k) => (targets[k] ? withRows(p) : p.sql)).join(';\n') });
+    const s = await q.runner.ended();
+    if (!s || s.reason === 'stopped') return;
+    if (s.reason !== 'end' || s.commands.length !== parts.length) return q.runner.begin(t.file, start);
+    const now = s.commands.map((c, k) => (targets[k] && c.state === 'ok' && c.columns && c.rows ? own(targets[k]!.info, c.columns, c.rows) : null));
+    const asks = parts.map((p, k) => (now[k] && !p.kind.startsWith('delete') ? before(targets[k]!.at, targets[k]!.info, now[k]!) : null));
+    let was: readonly (RunCommand | undefined)[] = [];
+    if (asks.some(Boolean)) {
+      await q.second.begin(t.file, { ...start, rows: SHOWN, text: parts.flatMap((p, k) => (asks[k] ? [asks[k]!, p.sql] : [p.sql])).join(';\n') });
+      const said = (await q.second.ended())?.commands ?? [];
+      let at = 0;
+      was = asks.map((a) => {
+        const mine = a ? said[at++] : undefined;
+        at++;
+        return mine;
+      });
+    }
+    q.effects.set(
+      now.map((rows, k) => {
+        if (!rows?.length) return null;
+        const old = was[k]?.state === 'ok' ? (was[k]!.rows ?? null) : null;
+        return effectOf(parts[k]!.kind, targets[k]!.info, rows, old, s.commands[k]!.count ?? rows.length);
+      }),
+    );
+  }
+
+  stop(q: Query): void {
+    void q.runner.stop();
+    void q.second.stop();
   }
 
   setLive(q: Query, on: boolean): void {

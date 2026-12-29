@@ -5,7 +5,7 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
 import { DO } from '../wire/messages';
 import { CodeTab, Row, StoredText } from './code-tab';
 import type { OpenFile } from './files';
-import { Break, RunCommand, RunState, Runner, StepWord } from './runner';
+import { Break, RunCommand, RunState, Runner, Start, StepWord } from './runner';
 import { Workspace } from './workspace';
 
 /** What a run button was meant for. `next` begins as all of them and stands still after the first. */
@@ -50,7 +50,7 @@ export class Code {
   readonly origin = signal<CodeTab | null>(null);
   readonly calling = signal<Calling | null>(null);
   readonly renaming = signal<{ readonly file: OpenFile; readonly program: ProgramInfo } | null>(null);
-  /** The texts of the .qvcol are being run for real: that is one question, and it cannot be looked into. */
+  /** A done command runs once more: that is one question, and it cannot be looked into. */
   readonly running = signal(false);
   private readonly clock = signal(Date.now());
   private readonly seen = new Set<string>();
@@ -389,6 +389,47 @@ export class Code {
     if (wrong) this.work.note.set(`${p.name} stays as it is. ${wrong}`);
   }
 
+  /** One after the other: each is a change of its own. What did not work is named, the rest is done. */
+  async switchMany(file: OpenFile, all: readonly ProgramInfo[], off: boolean): Promise<void> {
+    const bad: string[] = [];
+    for (const p of all) {
+      if (p.off === off) continue;
+      const wrong = await this.alter(file, p, { off });
+      if (wrong) bad.push(`${p.name}: ${wrong}`);
+    }
+    if (bad.length) this.work.note.set(`${plural(bad.length, 'trigger')} could not be switched ${off ? 'off' : 'on'}. ${bad.join('. ')}`);
+  }
+
+  removeMany(file: OpenFile, all: readonly ProgramInfo[], then: () => void): void {
+    const first = all[0];
+    if (!first) return;
+    if (all.length === 1) return void this.remove(file, first);
+    this.work.asking.set({
+      title: `Delete ${plural(all.length, first.kind)}?`,
+      text: `${all.map((p) => p.name).join(', ')}. ${first.kind === 'trigger' ? 'From then on nothing happens by itself when their tables change.' : 'Their texts go with them.'} This cannot be undone.`,
+      yes: 'Delete',
+      run: async () => {
+        const bad: string[] = [];
+        for (const p of all) {
+          try {
+            await this.files.alter(file, p.database, DO.CODE_DROP, p.kind, p.name);
+            const t = this.tabFor(file, p);
+            if (t) this.work.drop(t);
+          } catch (e) {
+            bad.push(`${p.name}: ${messageOf(e)}`);
+          }
+        }
+        await this.files.refresh(file, null);
+        then();
+        return bad.length ? `${all.length - bad.length} of ${all.length} were deleted. ${bad.join('. ')}` : null;
+      },
+    });
+  }
+
+  private tabFor(file: OpenFile, p: ProgramInfo): CodeTab | undefined {
+    return this.work.tabs().find((x): x is CodeTab => x instanceof CodeTab && x.file === file && x.programKind === p.kind && x.stored() === p.name && x.database() === p.database);
+  }
+
   duplicate(file: OpenFile, p: ProgramInfo): void {
     const t = this.newProgram(file, p.kind, '');
     t.database.set(p.database);
@@ -469,7 +510,6 @@ export class Code {
     const t = this.tab()!;
     if (this.runner.paused()) return how === 'next' ? null : 'A run stands still: go on with it or stop it';
     if (this.busy()) return 'A run is going on';
-    if (t.kind === 'commands' && this.real() && how !== 'all') return 'A real run takes the waiting commands in their order, up to the end or the first mistake. In a test run this button works';
     if ((t.kind === 'commands' || t.programKind === 'script') && !t.known()) return null; // `run` waits for it
     if (t.kind === 'commands' || t.programKind === 'script') {
       if (!this.rowsFor(t, how).length) return how === 'selected' ? 'Mark the commands first' : 'No command waits';
@@ -485,7 +525,7 @@ export class Code {
       await this.look(t);
       if (!t.known() || this.tab() !== t || this.refusal(how)) return;
     }
-    if (t.kind === 'commands' && this.real()) return this.askText(t);
+    if (t.kind === 'commands' && this.real()) return this.askText(t, how);
     const many = t.kind === 'commands' || t.programKind === 'script';
     if (many) {
       const rows = this.rowsFor(t, how);
@@ -541,11 +581,11 @@ export class Code {
     });
   }
 
-  private go(t: CodeTab, title: string, text: string, how: How): Promise<void> {
+  private go(t: CodeTab, title: string, text: string, how: How, stored?: Start['stored']): Promise<void> {
     this.origin.set(t);
     this.work.resultsOpen.set(true);
     const breaks = how === 'debug' ? this.breaks() : [];
-    return this.runner.begin(t.file, { title, text, database: t.database(), trial: !this.real(), pause: how === 'next' || (how === 'debug' && !breaks.length), breaks }).then(() =>
+    return this.runner.begin(t.file, { title, text, of: t.text(), database: t.database(), trial: !this.real() && !stored, pause: how === 'next' || (how === 'debug' && !breaks.length), breaks, ...(stored ? { stored } : {}) }).then(() =>
       how === 'next' && !this.runner.now()?.calls.length && (t.kind === 'commands' || t.programKind === 'script') ? this.runner.step('over') : undefined,
     );
   }
@@ -559,18 +599,28 @@ export class Code {
     });
   });
 
-  private askText(t: CodeTab): void {
-    const rows = this.waiting(t);
+  private askText(t: CodeTab, how: How): void {
+    const rows = this.rowsFor(t, how);
     const open = rows.filter((r) => r.state === 'waiting');
-    const first = open[0];
+    const first = open[0] ?? rows[0];
+    const n = plural(rows.length, 'command');
+    const words = {
+      all: `${plural(open.length || rows.length, 'command')} of ${qvcol(t.file)}, one after the other, up to the end or the first mistake.`,
+      selected: `The marked ${rows.length === 1 ? 'command' : n} of ${qvcol(t.file)}. Those before and between them that still wait are not run.`,
+      next: `The next command of ${qvcol(t.file)}. Then the run stands still: each "Run next" carries out one more, for at most a minute between two.`,
+      debug: `${n} of ${qvcol(t.file)}, up to the first breakpoint${this.breaks().length ? '' : ', or before the first command when there is none'}.`,
+    }[how];
     this.work.asking.set({
-      title: 'Run the file for real?',
-      text: `${plural(open.length, 'command')} of ${qvcol(t.file)}, one after the other, up to the end or the first mistake.${t.dirty() ? ' The text is saved first.' : ''} What they change stays, and what is done is not run again.`,
-      ...(first ? { sql: `${t.text().slice(first.from, Math.min(first.to, first.from + 400))}${open.length > 1 ? '\n..' : ''}` } : {}),
+      title: how === 'all' ? 'Run the file for real?' : 'Run this for real?',
+      text: `${words}${t.dirty() ? ' The text is saved first.' : ''} What they change stays, and what is done is not run again.`,
+      ...(first ? { sql: `${t.text().slice(first.from, Math.min(first.to, first.from + 400))}${rows.length > 1 && how !== 'next' ? '\n..' : ''}` } : {}),
       yes: 'Run',
       run: async () => {
+        const text = t.text();
         if (t.dirty() && !(await this.save(t))) return `Nothing ran. ${t.problem() ?? 'Somebody else has changed the commands meanwhile.'}`;
-        void this.runText(t, { do: 'run' });
+        if (t.text() !== text) return 'Nothing ran. The text is another one now: look at it first.';
+        const title = how === 'all' ? t.name() : `${t.name()}: ${how === 'next' ? 'one after the other' : n}`;
+        void this.go(t, title, text, how, { name: 'main', revision: t.revision() ?? 0, commands: rows.map((r) => r.number) });
         return null;
       },
     });
@@ -590,13 +640,13 @@ export class Code {
     });
   }
 
-  private async runText(t: CodeTab, ask: { do: string; command?: number }): Promise<void> {
+  private async runText(t: CodeTab, ask: { do: 'again'; command: number }): Promise<void> {
     if (this.busy()) return;
     this.running.set(true);
     this.origin.set(t);
     this.work.resultsOpen.set(true);
     const began = Date.now();
-    const title = `${t.name()}${ask.command ? `, command ${ask.command} again` : ''}`;
+    const title = `${t.name()}, command ${ask.command} again`;
     try {
       await this.runner.reset();
       interface Said {
@@ -619,23 +669,36 @@ export class Code {
     }
   }
 
-  removeDone(t: CodeTab): void {
-    const n = t.commands()?.done ?? 0;
-    this.work.asking.set({
-      title: `Remove ${plural(n, 'done command')}?`,
-      text: `${n === 1 ? 'Its text goes' : 'Their texts go'} out of ${qvcol(t.file)}, and cannot be brought back. What ${n === 1 ? 'it has' : 'they have'} changed in ${t.file.name} stays.`,
-      yes: 'Remove',
-      run: async () => {
-        if (t.dirty() && !(await this.save(t))) return `Nothing was removed. ${t.problem() ?? 'Somebody else has changed the commands meanwhile.'}`;
-        try {
-          await this.files.alter(t.file, '', DO.CODE_TEXT, JSON.stringify({ do: 'clear', revision: t.revision() ?? 0 }));
-          await this.files.refresh(t.file, null);
-          return null;
-        } catch (e) {
-          return `Nothing was removed: ${messageOf(e)}`;
-        }
-      },
-    });
+  /** At once and without a question, since it can be taken back. */
+  async removeDone(t: CodeTab): Promise<void> {
+    if (t.dirty() && !(await this.save(t))) {
+      t.problem.set(`Nothing was removed. ${t.problem() ?? 'Somebody else has changed the commands meanwhile.'}`);
+      return;
+    }
+    const was = t.commands();
+    if (!was || was.text !== t.text()) return;
+    const done = was.commands.filter((c) => c.state === 'done').map((c) => c.number);
+    try {
+      await this.files.alter(t.file, '', DO.CODE_TEXT, JSON.stringify({ do: 'clear', revision: t.revision() ?? 0 }));
+      await this.files.refresh(t.file, null);
+      await this.loadCommands(t);
+      t.removed.set({ before: was.text, after: t.saved(), done });
+    } catch (e) {
+      t.problem.set(`Nothing was removed: ${messageOf(e)}`);
+    }
+  }
+
+  /** The done commands stand there again, and still count as done: the engine is told so. */
+  async takeBack(t: CodeTab): Promise<void> {
+    const r = t.removed();
+    if (!r || !t.canTakeBack()) return;
+    try {
+      await this.files.alter(t.file, '', DO.CODE_TEXT, JSON.stringify({ do: 'save', text: r.before, done: r.done, revision: t.revision() ?? 0 }));
+      t.removed.set(null);
+      await this.files.refresh(t.file, null);
+    } catch (e) {
+      t.problem.set(`They could not be put back: ${messageOf(e)}`);
+    }
   }
 
   /* ---- while it stands still or goes on */
@@ -677,10 +740,11 @@ export class Code {
         if (r.state === 'waiting') next = false;
       }
     }
-    if (s && mine && s.run && this.runner.start()?.text !== undefined && (t.kind === 'commands' || t.programKind === 'script')) {
+    if (s && mine && s.run && (s.state !== 'done' || this.runner.start()?.of === undefined || this.runner.start()!.of === t.text()) && (t.kind === 'commands' || t.programKind === 'script')) {
       const trial = s.trial && s.state === 'done';
+      const looks = new Set(t.kind === 'commands' ? t.shown().filter((r) => r.state === 'always').map((r) => r.line) : []);
       for (const [k, c] of s.commands.entries()) {
-        if (c.state === 'ok') out.set(c.line, { word: trial ? 'Tried' : 'Done', look: 'good' });
+        if (c.state === 'ok') out.set(c.line, !s.trial && s.state === 'done' && looks.has(c.line) ? { word: 'Every run', look: 'mid' } : { word: trial ? 'Tried' : 'Done', look: 'good' });
         else if (c.state === 'error') out.set(c.line, { word: 'Failed', look: 'bad' });
         else if (s.state === 'paused' && k === this.pausedAt(s)) out.set(c.line, { word: s.calls.length ? 'Inside' : 'Paused', look: 'warn' });
         else if (c.state === 'running') out.set(c.line, { word: 'Running', look: 'warn' });

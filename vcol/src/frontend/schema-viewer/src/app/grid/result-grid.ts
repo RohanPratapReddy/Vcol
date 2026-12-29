@@ -1,5 +1,6 @@
 import { Component, ElementRef, effect, inject, input, signal, untracked } from '@angular/core';
 import { Shown, show, whole } from '../data/format';
+import type { Effect } from '../data/effects';
 import type { GridColumn, Kind } from '../data/schema';
 import type { JsonValue } from '../state/runner';
 import { Cell, T, ValueType } from '../wire/messages';
@@ -14,7 +15,60 @@ export interface Rows {
   cell(row: number, column: number): Cell | undefined;
   typeAt(row: number, column: number): ValueType;
   want(first: number, count: number): void;
+  /** What stood there before, when that is known and different. */
+  was?(row: number, column: number): string | undefined;
 }
+
+/** Rows that would be changed, each with what would happen to it. */
+export class TriedRows implements Rows {
+  private readonly names: readonly GridColumn[];
+
+  constructor(private readonly effect: Effect) {
+    // both values of a cell shall be seen at once
+    const first: GridColumn = { name: 'What', kind: 'text', type: '', key: false, width: 120 };
+    this.names = [first, ...effect.columns];
+    this.names = [
+      first,
+      ...effect.columns.map((c, k) => {
+        const longest = effect.rows.reduce((n, _, row) => Math.max(n, show(this.cell(row, k + 1) ?? null, this.typeAt(row, k + 1), c).text.length + (this.was(row, k + 1)?.length ?? -7) + 7), 0);
+        return { ...c, width: Math.min(420, Math.max(44 + 8 * (c.name.length + c.type.length + (c.key ? 5 : 0)), 32 + 8.5 * longest)) };
+      }),
+    ];
+  }
+  columns(): readonly GridColumn[] {
+    return this.names;
+  }
+  total(): number {
+    return this.effect.rows.length;
+  }
+  drawn(): number {
+    return 0;
+  }
+  busy(): boolean {
+    return false;
+  }
+  cell(row: number, column: number): Cell | undefined {
+    const r = this.effect.rows[row];
+    return r && (column ? cellOf(r.now[column - 1]) : r.what === 'same' ? 'as before' : r.what);
+  }
+  typeAt(row: number, column: number): ValueType {
+    return column ? typeOfJson(this.effect.rows[row]?.now[column - 1]) : T.TEXT;
+  }
+  want(): void {
+    // all of them are here
+  }
+  was(row: number, column: number): string | undefined {
+    const r = this.effect.rows[row];
+    const c = this.names[column];
+    if (!r?.was || !column || !c) return undefined;
+    const old = r.was[column - 1];
+    if (JSON.stringify(old) === JSON.stringify(r.now[column - 1])) return undefined;
+    return show(cellOf(old) ?? null, typeOfJson(old), c).text;
+  }
+}
+
+const cellOf = (v: JsonValue | undefined): Cell | undefined => (v === undefined ? undefined : v !== null && typeof v === 'object' ? JSON.stringify(v) : v);
+const typeOfJson = (v: JsonValue | undefined): ValueType => (v === null || v === undefined ? T.NONE : typeof v === 'object' ? T.JSON : typeof v === 'boolean' ? T.BOOL : typeof v === 'number' ? T.FLOAT : T.TEXT);
 
 /** The rows that a run has sent along with its answer. */
 export class SentRows implements Rows {
@@ -39,13 +93,10 @@ export class SentRows implements Rows {
     return false;
   }
   cell(row: number, column: number): Cell | undefined {
-    const v = this.rows[row]?.[column];
-    return v === undefined ? undefined : v !== null && typeof v === 'object' ? JSON.stringify(v) : v;
+    return cellOf(this.rows[row]?.[column]);
   }
   typeAt(row: number, column: number): ValueType {
-    const v = this.rows[row]?.[column];
-    if (v === null || v === undefined) return T.NONE;
-    return typeof v === 'object' ? T.JSON : typeof v === 'boolean' ? T.BOOL : typeof v === 'number' ? T.FLOAT : T.TEXT;
+    return typeOfJson(this.rows[row]?.[column]);
   }
   want(): void {
     // all of them are here
@@ -93,7 +144,9 @@ export class ResultGrid {
             const c = r.columns()[column];
             const v = c && r.cell(row, column);
             if (!c || v === undefined) return undefined;
-            return this.fresh(`${row} ${column}`, show(v, r.typeAt(row, column), c));
+            const s = show(v, r.typeAt(row, column), c);
+            const was = r.was?.(row, column);
+            return was === undefined ? this.fresh(`${row} ${column}`, s) : { text: `${s.text}  was ${was}`, look: `${s.look} fresh` };
           },
           mark: () => null,
           begin: () => null,

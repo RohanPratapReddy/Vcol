@@ -7,9 +7,10 @@ import { Icon } from '../ui/icon';
   imports: [Icon],
   host: { class: 'tab-bar' },
   template: `
-    <div class="tab-list" role="tablist" aria-label="Open tabs" (keydown)="key($event)">
+    <div class="tab-list" (keydown)="key($event)">
+      <span class="unseen" role="tablist" aria-label="Open tabs" [attr.aria-owns]="owns()"></span>
       @for (t of work.tabs(); track t.id) {
-        <div class="tab" role="presentation" [class.chosen]="t === work.now()" (auxclick)="$event.button === 1 && work.closeTab(t)">
+        <div class="tab" [class.chosen]="t === work.now()" (auxclick)="$event.button === 1 && work.closeTab(t)">
           <button
             type="button"
             role="tab"
@@ -31,6 +32,8 @@ import { Icon } from '../ui/icon';
 export class TabBar {
   protected readonly work = inject(Workspace);
 
+  /** The close buttons lie between the tabs, and a list of tabs may hold nothing but tabs. */
+  protected readonly owns = (): string => this.work.tabs().map((_, k) => `tab-${k}`).join(' ');
   protected readonly name = (t: Tab): string => (t instanceof TableTab ? t.name : t.name());
   protected readonly look = (t: Tab): string => (t instanceof TableTab ? 'table-name' : t.kind === 'program' ? 'sql-program' : '');
   protected readonly dirty = (t: Tab): boolean => !(t instanceof TableTab) && t.dirty();

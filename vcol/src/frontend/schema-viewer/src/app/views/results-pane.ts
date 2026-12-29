@@ -25,7 +25,7 @@ export function didWords(c: RunCommand): string {
 
 /** How it ended, in one sentence. A BEGIN that nobody has ended is undone by the engine, and that must not be found out later. */
 export function endWords(commands: readonly RunCommand[], trial: boolean, over: boolean): string {
-  if (trial) return over ? 'Test run: nothing was saved. Everything was undone.' : 'Test run: nothing is saved. Everything is undone when the run ends.';
+  if (trial) return over ? `Test run: nothing was saved. Everything was undone.${commands.some((c) => c.state === 'ok' && /^(insert|update|merge|replace)/.test(c.kind)) ? ' Keys and rules are checked only in a real run.' : ''}` : 'Test run: nothing is saved. Everything is undone when the run ends.';
   const last = commands.filter((c) => c.state === 'ok' && /^(begin|start|commit|rollback|end)/.test(c.kind)).at(-1);
   if (over && last && /^(begin|start)/.test(last.kind)) return 'BEGIN without COMMIT: everything since then was undone.';
   return over ? '' : 'Real run: what is done stays.';
@@ -37,10 +37,12 @@ export function endWords(commands: readonly RunCommand[], trial: boolean, over: 
   imports: [CodeLine, Icon, ResultGrid],
   host: { class: 'results' },
   template: `
-    <div class="page-tabs" role="tablist" aria-label="Results">
+    <div class="page-tabs">
+      <div class="tabs" role="tablist" aria-label="Results">
       @for (p of pages(); track p.name) {
         <button type="button" role="tab" [id]="'results-' + p.name" [attr.aria-selected]="page() === p.name" [tabindex]="page() === p.name ? 0 : -1" [class.chosen]="page() === p.name" (click)="page.set(p.name)" (keydown)="key($event)">{{ p.word }}</button>
       }
+      </div>
       <button type="button" class="plain small" title="Close" aria-label="Close the results" (click)="work.resultsOpen.set(false)"><v-icon name="close" /></button>
     </div>
     <div class="results-body">

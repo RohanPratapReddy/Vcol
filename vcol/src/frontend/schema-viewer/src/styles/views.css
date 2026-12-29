@@ -15,11 +15,17 @@
   font-size: 13px;
 }
 
-.page-tabs > button {
+.page-tabs > .tabs {
+  display: contents;
+}
+
+.page-tabs > button,
+.page-tabs > .tabs > button {
   border-bottom: 2px solid transparent;
 }
 
-.page-tabs > .chosen {
+.page-tabs > .chosen,
+.page-tabs > .tabs > .chosen {
   border-bottom-color: var(--ink);
   font-weight: 700;
 }

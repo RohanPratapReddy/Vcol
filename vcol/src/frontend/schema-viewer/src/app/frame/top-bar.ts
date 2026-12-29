@@ -153,7 +153,7 @@ export class TopBar {
         ],
       },
       { name: 'Run', items: this.runItems() },
-      { name: 'Overview', items: [], line: true },
+      { name: 'Overview', items: [item('Show', !!now, () => this.work.area.set('overview')), item('What is approved', !!now, () => this.work.area.set('approval'))], line: true },
       {
         name: 'Databases',
         items: [
@@ -174,7 +174,7 @@ export class TopBar {
           item('Show', !!now, () => this.showPrograms()),
           ...KINDS.map((k, n) => item(`New ${k}`, !!now && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
           item('Commands', !!now, () => now && this.code.openCommands(now), { line: true }),
-          item('Overview', false, () => undefined),
+          item('Overview', !!now, () => this.work.area.set('overview')),
         ],
       },
       { name: 'Approval', items: now ? [{ label: now.programs()?.approved === false ? 'Look at the programs and approve' : 'Show what is approved', run: () => this.work.area.set('approval') }] : [] },

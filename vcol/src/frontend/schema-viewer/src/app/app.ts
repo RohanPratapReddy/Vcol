@@ -6,9 +6,10 @@ import { TabBar } from './frame/tab-bar';
 import { TopBar } from './frame/top-bar';
 import { plural } from './data/format';
 import { Prefs, SIDE } from './state/prefs';
-import { Workspace } from './state/workspace';
+import { Tab, TableTab, Workspace } from './state/workspace';
 import { FilesPage } from './views/files-page';
 import { NewFile } from './views/new-file';
+import { OverviewPage } from './views/overview-page';
 import { NewTable } from './views/new-table';
 import { QuestionWindow } from './views/question';
 import { RenameWindow } from './views/rename';
@@ -25,13 +26,13 @@ import { Connection } from './wire/connection';
 
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, NewFile, NewTable, QuestionWindow, RenameWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
     <v-run-bar />
     <div class="middle">
-      @if (prefs.side() && work.area() !== 'approval') {
+      @if (prefs.side() && work.area() !== 'approval' && work.area() !== 'overview') {
         <v-side-pane [style.width.px]="prefs.width()" />
         <div
           class="splitter"
@@ -73,9 +74,14 @@ import { Connection } from './wire/connection';
           <v-new-file />
         } @else if (work.area() === 'approval' && work.files.active()) {
           <v-approval />
+        } @else if (work.area() === 'overview' && work.files.active()) {
+          <v-overview />
         } @else if (work.area() === 'new-table' && work.files.active()) {
           <v-new-table />
         } @else {
+          @if (work.files.open().length) {
+            <h1 class="unseen">{{ heading() }}</h1>
+          }
           <v-tab-bar />
           @if (work.tab(); as t) {
             <v-table-page [tab]="t" />
@@ -121,6 +127,11 @@ export class App {
   protected readonly side = SIDE;
   private readonly top = viewChild.required(TopBar);
   private readonly now = signal(Date.now());
+  /** The page as a heading, for screen readers. */
+  protected readonly heading = computed(() => {
+    const t = this.work.now();
+    return t ? (t instanceof TableTab ? t.name : t.name()) : 'Tables and programs';
+  });
   protected readonly filesWord = computed(() => {
     const n = this.work.files.open().length;
     return `${plural(n, 'file')} ${n === 1 ? 'is' : 'are'}`;
@@ -133,6 +144,7 @@ export class App {
 
   constructor() {
     this.link.start();
+    this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {
       this.link.retryAt();
       this.now.set(Date.now());

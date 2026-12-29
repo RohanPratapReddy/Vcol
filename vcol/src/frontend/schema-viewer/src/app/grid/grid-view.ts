@@ -78,7 +78,7 @@ export class GridView {
   private readonly space = div('grid-space');
   private readonly sheet = div('grid-sheet');
   private readonly head = div('grid-head', 'row');
-  private readonly body = div('grid-body', 'rowgroup');
+  private readonly body = div('grid-body', 'presentation');
   private readonly stack = div('grid-rows', 'presentation');
   private readonly lines: Line[] = [];
   private readonly size: ResizeObserver;
@@ -106,7 +106,7 @@ export class GridView {
     host.setAttribute('role', 'grid');
     host.tabIndex = 0;
     this.scroller.tabIndex = -1;
-    this.scroller.setAttribute('role', 'presentation');
+    this.scroller.setAttribute('role', 'rowgroup'); // what can take the focus is never 'presentation'
     this.space.setAttribute('role', 'presentation');
     this.sheet.setAttribute('role', 'presentation');
     this.body.append(this.stack);
@@ -145,7 +145,7 @@ export class GridView {
     const known = new Map(this.columns.map((c, k) => [c.name, this.widths[k]!]));
     this.columns = columns;
     // the name and its type stand beside each other in the heading: about 8 pixels a letter
-    this.widths = columns.map((c) => known.get(c.name) ?? Math.min(360, Math.max(WIDTHS[c.kind], 44 + 8 * (c.name.length + c.type.length + (c.key ? 5 : 0)))));
+    this.widths = columns.map((c) => known.get(c.name) ?? c.width ?? Math.min(360, Math.max(WIDTHS[c.kind], 44 + 8 * (c.name.length + c.type.length + (c.key ? 5 : 0)))));
     this.host.setAttribute('aria-colcount', String(columns.length + 1));
     this.lay();
   }
@@ -362,7 +362,10 @@ export class GridView {
     if (this.headLayout === key) return;
     this.headLayout = key;
     const corner = div('grid-number', 'columnheader');
-    corner.setAttribute('aria-label', 'Row');
+    const word = document.createElement('span');
+    word.className = 'unseen';
+    word.textContent = 'Row';
+    corner.append(word);
     const cells = [corner];
     for (let k = c0; k < c1; k++) {
       const c = this.columns[k]!;

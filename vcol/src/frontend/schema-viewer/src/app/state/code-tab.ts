@@ -55,6 +55,10 @@ export class CodeTab {
   readonly theirs = signal<{ readonly text: string | null; readonly revision: number } | null>(null);
   readonly commands = signal<StoredText | null>(null);
 
+  /** What "Remove done" has taken out, as long as nobody has changed the text since. */
+  readonly removed = signal<{ readonly before: string; readonly after: string; readonly done: readonly number[] } | null>(null);
+  readonly canTakeBack = computed(() => this.removed() !== null && !this.dirty() && this.saved() === this.removed()!.after);
+
   readonly caret = signal<readonly [from: number, to: number]>([0, 0]);
   /** A line, from 1, that the editor shall show. */
   readonly jump = signal<number | null>(null);

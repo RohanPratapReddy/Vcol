@@ -2,6 +2,7 @@ import { Component, ElementRef, computed, inject, input, signal } from '@angular
 import { ProgramHead, ProgramInfo, ProgramKind, eventWords, sideWords } from '../data/code';
 import { Code, qvcol } from '../state/code';
 import type { CodeTab } from '../state/code-tab';
+import type { OpenFile } from '../state/files';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 import { Menu, MenuItem } from '../ui/menu';
@@ -105,11 +106,25 @@ export class TriggerLine {
         @for (g of groups(); track g.kind) {
           <div class="side-group">
             <button type="button" class="program-fold" [attr.aria-expanded]="!shut().has(g.kind)" (click)="fold(g.kind)"><v-icon [name]="shut().has(g.kind) ? 'unfold' : 'fold'" />{{ titles[g.kind] }}</button>
+            @if (g.kind === 'trigger' && g.programs.length > 1) {
+              <button type="button" class="plain small" title="Select several" aria-label="Select several triggers" [attr.aria-pressed]="ticking()" [disabled]="f.programs()?.approved === false" (click)="tickingOn(!ticking())"><v-icon name="ticked" /></button>
+            }
             <button type="button" class="plain small" [title]="'New ' + g.kind" [attr.aria-label]="'New ' + g.kind" [disabled]="f.programs()?.approved === false" (click)="code.newProgram(f, g.kind)"><v-icon name="plus" /></button>
           </div>
           @if (!shut().has(g.kind)) {
+            @if (g.kind === 'trigger' && ticking()) {
+              <div class="tick-bar" role="group" aria-label="The triggers that are ticked">
+                <label><input type="checkbox" [checked]="picked().length === g.programs.length" [indeterminate]="picked().length > 0 && picked().length < g.programs.length" (change)="tickAll(g.programs)" />{{ picked().length ? picked().length + ' of ' + g.programs.length : 'All' }}</label>
+                <button type="button" class="link" [disabled]="working() || !offOnes().length" (click)="turn(f, false)">Switch on</button>
+                <button type="button" class="link" [disabled]="working() || offOnes().length === picked().length" (click)="turn(f, true)">Switch off</button>
+                <button type="button" class="link" [disabled]="working() || !picked().length" (click)="code.removeMany(f, picked(), done)">Delete</button>
+              </div>
+            }
             @for (p of g.programs; track p.database + p.name) {
               <div class="program-place anchor" [class.chosen]="chosen() === p">
+                @if (ticking() && p.kind === 'trigger') {
+                  <input type="checkbox" class="tick" [attr.aria-label]="p.name" [checked]="ticks().has(idOf(p))" (change)="tick(p)" />
+                }
                 <button type="button" class="program" [title]="p.name + ', ' + p.database" (click)="code.openProgram(f, p)"><span class="side-label" [class.sql-program]="chosen() === p">{{ p.name }}</span>
                   @if (chosen() !== p) {
                     <span class="side-note">{{ side(p) }}</span>
@@ -159,6 +174,38 @@ export class ProgramsList {
     const t = this.work.area() === 'work' ? this.work.code() : null;
     return t?.kind === 'program' ? this.code.find(t) : null;
   });
+
+  protected readonly ticking = signal(false);
+  protected readonly working = signal(false);
+  protected readonly ticks = signal<ReadonlySet<string>>(new Set());
+  protected readonly idOf = (p: ProgramInfo): string => `${p.database} ${p.name}`;
+  /** Those that are ticked and still in the list: a filter takes the others out. */
+  protected readonly picked = computed(() => (this.ticking() ? (this.groups().find((g) => g.kind === 'trigger')?.programs ?? []).filter((p) => this.ticks().has(this.idOf(p))) : []));
+  protected readonly offOnes = computed(() => this.picked().filter((p) => p.off));
+  protected readonly done = (): void => this.tickingOn(false);
+
+  protected tickingOn(on: boolean): void {
+    this.ticks.set(new Set());
+    this.ticking.set(on);
+  }
+
+  protected tick(p: ProgramInfo): void {
+    this.ticks.update((s) => {
+      const next = new Set(s);
+      if (!next.delete(this.idOf(p))) next.add(this.idOf(p));
+      return next;
+    });
+  }
+
+  protected tickAll(all: readonly ProgramInfo[]): void {
+    this.ticks.set(this.picked().length === all.length ? new Set() : new Set(all.map(this.idOf)));
+  }
+
+  protected async turn(f: OpenFile, off: boolean): Promise<void> {
+    this.working.set(true);
+    await this.code.switchMany(f, this.picked(), off);
+    this.working.set(false);
+  }
 
   protected fold(k: ProgramKind): void {
     this.shut.update((s) => {

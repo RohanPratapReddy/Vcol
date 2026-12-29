@@ -41,6 +41,8 @@ export interface RunState {
   readonly commands: readonly RunCommand[];
   /** The innermost first. */
   readonly calls: readonly Call[];
+  /** Why it could not run at all. */
+  readonly error?: string;
   readonly not_done: readonly { readonly what: string; readonly name?: string; readonly table?: string; readonly times?: number }[];
 }
 
@@ -60,6 +62,10 @@ export interface Start {
   readonly pause: boolean;
   readonly breaks: readonly Break[];
   readonly rows?: number;
+  /** The commands of the .qvcol with these numbers, for real: the engine marks each as done in the same moment. `text` is then only for showing them. */
+  readonly stored?: { readonly name: string; readonly revision: number; readonly commands: readonly number[] };
+  /** The text of the tab as it was then: the lines of the run are lines of it. */
+  readonly of?: string;
 }
 
 /** A step of a program that was seen while the run stood still. */
@@ -120,7 +126,8 @@ export class Runner {
     this.starting.set(true);
     this.began = Date.now();
     try {
-      const ask = { do: 'start', text: s.text, trial: s.trial, pause: s.pause, breaks: s.breaks, rows: s.rows ?? 100, ...(s.database ? { database: s.database } : {}) };
+      const what = s.stored ? { name: s.stored.name, revision: s.stored.revision, commands: s.stored.commands } : { text: s.text };
+      const ask = { do: 'start', ...what, trial: s.trial, pause: s.pause, breaks: s.breaks, rows: s.rows ?? 100, ...(s.database ? { database: s.database } : {}) };
       // on the thread that changes: the run opens the file as that one has it open
       const first = await this.files.change(file, '', () => this.link.do<RunState>(file.no(), DO.CODE_STEP, JSON.stringify(ask), { change: true }));
       if (round !== this.round || !first) return;
@@ -133,6 +140,13 @@ export class Runner {
     } finally {
       if (round === this.round) this.starting.set(false);
     }
+  }
+
+  /** Until the run is over, or another one has taken its place. */
+  async ended(): Promise<RunState | null> {
+    const round = this.round;
+    while (round === this.round && this.going()) await pause(20);
+    return round === this.round ? this.now() : null;
   }
 
   step(word: StepWord, until?: { readonly line: number; readonly kind?: string; readonly name?: string }): Promise<void> {
@@ -246,7 +260,8 @@ export class Runner {
     if (s.state === 'done') {
       const bad = commands.find((c) => c.state === 'error');
       const ran = commands.filter((c) => c.state === 'ok').length;
-      this.finish(bad?.error ?? (s.reason === 'end' ? `${ran} of ${commands.length} commands ran` : s.reason === 'time' ? 'stopped after 60 seconds of standing still' : 'stopped'), !!bad);
+      if (s.error) this.problem.set(s.error);
+      this.finish(bad?.error ?? s.error ?? (s.reason === 'end' ? `${ran} of ${commands.length} commands ran` : s.reason === 'time' ? 'stopped after 60 seconds of standing still' : 'stopped'), !!bad || !!s.error);
     }
   }
 

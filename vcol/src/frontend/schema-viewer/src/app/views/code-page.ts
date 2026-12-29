@@ -1,5 +1,6 @@
 import { Component, computed, inject, input } from '@angular/core';
 import { diff } from '../data/code';
+import { plural } from '../data/format';
 import { Editor } from '../editor/editor';
 import { Code, qvcol } from '../state/code';
 import type { CodeTab, Row } from '../state/code-tab';
@@ -55,6 +56,9 @@ import { ResultsPane } from './results-pane';
           </div>
         </div>
       }
+      @if (commands() && tab().canTakeBack()) {
+        <div class="code-done taken" role="status"><div><span>{{ taken() }}</span><button type="button" class="button" [disabled]="code.busy() || code.closed() !== null" (click)="code.takeBack(tab())">Take back</button></div></div>
+      }
       @if (work.resultsOpen()) {
         <v-bottom name="the results"><v-results /></v-bottom>
       }
@@ -74,6 +78,7 @@ export class CodePage {
   protected readonly marks = computed(() => this.code.marks(this.tab()));
   protected readonly here = computed(() => this.code.here(this.tab()));
   protected readonly done = computed(() => this.tab().rows().filter((r) => r.state === 'done'));
+  protected readonly taken = computed(() => `${plural(this.tab().removed()?.done.length ?? 0, 'done command')} removed. Until the text is changed or closed they can be put back, and still count as done.`);
   /** The done command where the cursor stands. */
   protected readonly again = computed<Row | null>(() => this.tab().marked().find((r) => r.state === 'done') ?? null);
   protected readonly goes = computed<ReadonlyMap<number, string> | null>(() => {

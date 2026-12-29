@@ -46,7 +46,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview';
 
 export interface Question {
   readonly title: string;
@@ -99,6 +99,7 @@ export class Workspace {
     if (this.files.busy()) return 'opening';
     const t = this.tab();
     if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
+    if (this.area() === 'overview') return this.files.active()?.name ?? 'no file';
     if (this.area() === 'new-table') return 'new table: not created yet';
     if (this.area() !== 'work' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
     if (t.gone()) return `${t.name}: not there any more`;
@@ -277,6 +278,9 @@ export class Workspace {
     const f = this.now()?.file ?? this.files.active();
     if (f) void this.files.refresh(f, null);
   }
+
+  /** Opens the list at the left when it is hidden; the app sets this. */
+  showSide: () => void = () => undefined;
 
   home(): void {
     this.panel.set(null);

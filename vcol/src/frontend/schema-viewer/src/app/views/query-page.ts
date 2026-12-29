@@ -1,7 +1,8 @@
 import { Component, computed, inject, input, signal, viewChild } from '@angular/core';
+import type { Effect } from '../data/effects';
 import { count, plural, whole } from '../data/format';
 import { Editor } from '../editor/editor';
-import { ResultGrid, SentRows } from '../grid/result-grid';
+import { ResultGrid, SentRows, TriedRows } from '../grid/result-grid';
 import type { CodeTab } from '../state/code-tab';
 import { Queries } from '../state/queries';
 import { Workspace } from '../state/workspace';
@@ -21,8 +22,8 @@ const COPY = 10_000;
       <button type="button" class="button main" title="Run (Ctrl+Enter)" [disabled]="q().busy() || !tab().text().trim()" (click)="queries.run(q())">Run</button>
       <button type="button" class="button" title="Run marked (Alt+Enter)" [disabled]="q().busy() || !marked()" (click)="queries.run(q(), { marked: true })">Run marked</button>
       <button type="button" class="button" title="Run it, show what would change, and undo everything" [disabled]="q().busy() || !tab().text().trim()" (click)="queries.run(q(), { trial: true })">Try</button>
-      @if (q().runner.going()) {
-        <button type="button" class="button" (click)="q().runner.stop()">Stop</button>
+      @if (q().runner.going() || q().second.going()) {
+        <button type="button" class="button" (click)="queries.stop(q())">Stop</button>
       }
       <label class="switch" [title]="q().canLive() ? 'Shows every change of the file' : 'Only for queries that read, once they were run'"><input type="checkbox" role="switch" [checked]="q().live()" [disabled]="!q().canLive()" (change)="queries.setLive(q(), !q().live())" /><span></span>Live</label>
       <select #db class="field" aria-label="Database" (change)="tab().database.set(db.value)">
@@ -48,10 +49,12 @@ const COPY = 10_000;
       <p class="query-said bad-text" role="alert">{{ p }}</p>
     }
     @if (q().shows()) {
-      <div class="page-tabs" role="tablist" aria-label="What the query gave">
+      <div class="page-tabs">
+        <div class="tabs" role="tablist" aria-label="What the query gave">
         @for (p of pages(); track p.name) {
           <button type="button" role="tab" [attr.aria-selected]="q().page() === p.name" [class.chosen]="q().page() === p.name" (click)="turn(p.name)">{{ p.word }}</button>
         }
+        </div>
         <span class="query-count" role="status">{{ said() }}</span>
       </div>
       @switch (q().page()) {
@@ -80,6 +83,9 @@ const COPY = 10_000;
             } @else if (s.total() === 0) {
               <p class="query-said">No rows.</p>
             } @else {
+              @if (effect(); as e) {
+                <p class="query-said">{{ effectWords(e) }}</p>
+              }
               <v-result-grid [rows]="s" [live]="q().live()" />
             }
           } @else if (command(); as c) {
@@ -145,8 +151,15 @@ export class QueryPage {
     const p = this.q().page();
     return typeof p === 'number' && this.q().shows() === 'run' ? (this.q().commands()[p] ?? null) : null;
   });
+  protected readonly effect = computed(() => {
+    const p = this.q().page();
+    return typeof p === 'number' && this.q().shows() === 'run' ? (this.q().effects()[p] ?? null) : null;
+  });
   private readonly sent = computed(() => {
     const c = this.command();
+    const e = this.effect();
+    if (e) return new TriedRows(e);
+    if (c && this.q().runner.start()?.trial && /^(insert|update|delete|replace)/.test(c.kind) && !/\breturning\b/i.test(this.q().tab.text())) return null; // its rows are still being compared
     return c?.columns?.length ? new SentRows(c.columns, c.rows ?? []) : null;
   });
   protected readonly source = computed(() => this.reading()?.rows ?? this.sent());
@@ -156,6 +169,14 @@ export class QueryPage {
     if (c.state !== 'ok') return c.state;
     const n = c.changed ?? 0;
     return this.q().runner.start()?.trial && n ? `Trial: ${plural(n, 'row')} would change. Nothing is changed yet.` : didWords(c);
+  };
+
+  protected readonly effectWords = (e: Effect): string => {
+    const n = (what: string): number => e.rows.filter((r) => r.what === what).length;
+    const same = n('same');
+    const noOld = e.rows.some((r) => r.what === 'changed' && !r.was);
+    const word = n('deleted') ? 'be deleted' : n('added') === e.rows.length ? 'be added' : n('added') ? 'be added or changed' : 'change';
+    return `Trial: ${plural(e.all, 'row')} would ${word}. Nothing is changed yet.${e.all > e.rows.length ? ` The first ${count(e.rows.length)} are shown.` : ''}${same ? ` ${plural(same, 'row')} of them would get the values that ${same === 1 ? 'it has' : 'they have'} already.` : ''}${noOld ? ' Where no old value stands, the row cannot be found by its key.' : ''}`;
   };
 
   protected readonly said = computed(() => {
@@ -178,7 +199,7 @@ export class QueryPage {
     const g = this.grid();
     if (!n || !g) return '';
     const [a, b] = g.range();
-    const all = this.command()?.count ?? n;
+    const all = this.effect()?.all ?? this.command()?.count ?? n;
     return `Rows ${count(Math.min(a + 1, n))} to ${count(Math.min(b, n))} of ${count(all)}${all > n ? `, the first ${count(n)} are here` : ''}`;
   });
 
@@ -224,9 +245,10 @@ export class QueryPage {
   imports: [Icon, QueryPage],
   host: { class: 'query-dock' },
   template: `
-    <div class="page-tabs" role="tablist" aria-label="Queries">
+    <div class="page-tabs">
+      <span class="unseen" role="tablist" aria-label="Queries" [attr.aria-owns]="owns()"></span>
       @for (t of queries.docked(); track t.id) {
-        <span class="dock-tab" [class.chosen]="t === queries.at()"><button type="button" role="tab" [attr.aria-selected]="t === queries.at()" (click)="queries.at.set(t)">{{ t.name() }}</button><button type="button" class="plain small" title="Close" [attr.aria-label]="'Close ' + t.name()" (click)="queries.close(t)"><v-icon name="close" /></button></span>
+        <span class="dock-tab" [class.chosen]="t === queries.at()"><button type="button" role="tab" [id]="'dock-' + $index" [attr.aria-selected]="t === queries.at()" (click)="queries.at.set(t)">{{ t.name() }}</button><button type="button" class="plain small" title="Close" [attr.aria-label]="'Close ' + t.name()" (click)="queries.close(t)"><v-icon name="close" /></button></span>
       }
       @if (work.tab(); as t) {
         <button type="button" class="plain small" title="New query" aria-label="New query" (click)="queries.dock(t.file)"><v-icon name="plus" /></button>
@@ -240,6 +262,7 @@ export class QueryPage {
 export class QueryDock {
   protected readonly queries = inject(Queries);
   protected readonly work = inject(Workspace);
+  protected readonly owns = (): string => this.queries.docked().map((_, k) => `dock-${k}`).join(' ');
 }
 
 /** At the right of a query: everything that is live now. */
