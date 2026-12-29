@@ -1,5 +1,5 @@
 /* letters.c: capitals and small letters of all scripts, for the functions of a sheet. (lower() and upper() of SQL know the English letters only: indexes of files are built with them.)
- * The tables hold the letters of Unicode that have exactly one partner. Part of exec.c, which includes it before cells.c */
+ * The tables hold the letters of Unicode that have exactly one partner; made from the data of Unicode, Copyright (c) 1991-2026 Unicode, Inc., Unicode License V3 (file NOTICE). Part of exec.c, which includes it before cells.c */
 #ifndef VCOL_H
 typedef int vcol_letters_part_of_vcol_c;
 #else
