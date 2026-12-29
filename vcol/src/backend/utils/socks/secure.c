@@ -24,7 +24,7 @@ struct VsoLink {
     uint8_t *buf; size_t at, end;                                     /* what has come and is not decrypted yet */
     const uint8_t *p; size_t left;                                    /* the record that is being handed out; it stands in buf */
     uint8_t *obuf;
-    int broken;                                                       /* bit 0: reading, 1: writing */
+    int rbroken, wbroken;                                             /* reading, writing: each belongs to the thread that does it */
 };
 
 static int vso_label(const uint8_t key[32], const char *label, const uint8_t th[32], uint8_t out[32]) {
@@ -70,7 +70,7 @@ static int vso_way_run(VsoWay *w, const uint8_t len[4], uint8_t *p, size_t n, ui
 /* a and b one after the other, in as few records as possible */
 static int vso_link_send(VsoLink *l, const void *a, size_t na, const void *b, size_t nb) {
     const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;
-    if (l->broken & 2) return -1;
+    if (l->wbroken) return -1;
     while (na || nb) {
         size_t at = 0;
         for (int k = 0; k < VSO_BATCH && (na || nb); k++) {
@@ -83,16 +83,16 @@ static int vso_link_send(VsoLink *l, const void *a, size_t na, const void *b, si
             p += x; na -= x;
             if (y) q += y;
             nb -= y;
-            if (vso_way_run(&l->out, r, r + 4, x + y, r + 4 + x + y)) { l->broken |= 2; return -1; }
+            if (vso_way_run(&l->out, r, r + 4, x + y, r + 4 + x + y)) { l->wbroken = 1; return -1; }
             at += 4 + n;
         }
-        if (vso_tcp_write(l->fd, l->obuf, at, VSO_WRITE_MS)) { l->broken |= 2; return -1; }
+        if (vso_tcp_write(l->fd, l->obuf, at, VSO_WRITE_MS)) { l->wbroken = 1; return -1; }
     }
     return 0;
 }
 /* the next record -> 1 with p and left; VSO_CLOSED, VSO_AGAIN, VSO_FAILED. Only when left is 0 */
 static int vso_link_next(VsoLink *l, uint64_t until) {
-    if (l->broken & 1) return VSO_FAILED;
+    if (l->rbroken) return VSO_FAILED;
     for (;;) {
         const size_t have = l->end - l->at;
         size_t want = 4;
@@ -115,7 +115,7 @@ static int vso_link_next(VsoLink *l, uint64_t until) {
         if (k <= 0) break;
         l->end += (size_t)k;
     }
-    l->broken |= 1;
+    l->rbroken = 1;
     return VSO_FAILED;
 }
 int64_t vso_link_read(void *link, void *p, size_t n) {

@@ -43,23 +43,24 @@ static int wap_work_begins(WapWork *w, volatile int *stop, int no) {
     pthread_mutex_unlock(&w->mu); return off;
 }
 static void wap_work_off(WapWork *w) { w->off = 1; if (w->state == 1) __atomic_store_n(&w->f->lane[2].stop, 1, __ATOMIC_RELEASE); }      /* with w->mu */
-static void wap_work_said(const Wap *a, const WapWork *w) {           /* the person at the terminal hears what no page hears */
+static char *wap_work_words(const WapWork *w) {                       /* with w->mu. What the person at the terminal hears when no page does */
     WJDoc j; WJBuf t = {NULL, 0, 0}; wj_init(&j); const int64_t top = w->note ? wj_parse(&j, (const uint8_t *)w->note, strlen(w->note)) : -1;
     char *name = top >= 0 && j.node[top].t == WJ_OBJ ? vj_dup(&j, ov_get(&j, top, "name")) : NULL;
     vu_s(&t, name && *name ? name : "work"); vu_s(&t, w->rc < 0 ? ": " : ": done"); if (w->rc < 0) vu_s(&t, w->text ? w->text : "failed");
     for (uint64_t k = 0; k < t.n; k++) if (t.p[k] < 32 || t.p[k] == 127 || (t.p[k] == 0xC2 && k + 1 < t.n && t.p[k + 1] < 0xA0)) t.p[k] = '?';      /* nothing that a terminal obeys */
-    wjb_put(&t, "", 1); a->o->said(a->o->ctx, (const char *)t.p); free(t.p); free(name); wj_free(&j);
+    wjb_put(&t, "", 1); free(name); wj_free(&j); return (char *)t.p;
 }
 /* it is over. out, faults: taken over; NULL: none */
 static void wap_work_over(WapWork *w, int64_t rc, char *text, WJBuf *out, WJBuf *faults) {
-    Wap *a = w->f->a; int heard;
+    Wap *a = w->f->a; int heard; char *words = NULL;
     wap_mute(a, text);
     pthread_mutex_lock(&w->mu);
     w->rc = rc; w->text = vu_dup(text, strlen(text)); if (out) { w->out = *out; memset(out, 0, sizeof *out); } if (faults) { w->faults = *faults; memset(faults, 0, sizeof *faults); }
     w->state = 2; w->f = NULL; w->over_at = sys_mono_ms(); heard = wap_work_tell(w); heard = w->told = (heard && !a->host_side) || w->brief;      /* over the network nobody knows what has arrived: it is kept for a while */
-    if (!heard) w->c = NULL;
-    pthread_mutex_unlock(&w->mu);
-    if (heard) wap_work_drop(a, w); else if (a->o->said) wap_work_said(a, w);      /* whoever follows it now takes it from the list: the text stays until then */
+    if (!heard) { w->c = NULL; if (a->o->said) words = wap_work_words(w); }
+    pthread_mutex_unlock(&w->mu);                                     /* not heard: whoever follows it now takes it from the list and frees it, so w is not touched any more */
+    if (heard) wap_work_drop(a, w); else if (words) a->o->said(a->o->ctx, words);
+    free(words);
 }
 static void wap_work_cancel(WapConn *c, uint64_t id) {
     pthread_mutex_lock(&c->a->wm);

@@ -321,7 +321,7 @@ static void *wap_line_run(void *own) {
             if (in.cap > 4u << 20) { free(in.p); memset(&in, 0, sizeof in); }
         }
         pthread_mutex_lock(&n->wm); pthread_mutex_lock(&n->mu);
-        n->l = NULL; __atomic_add_fetch(&n->session, 1, __ATOMIC_RELEASE); __atomic_store_n(&n->c->cuts, 1, __ATOMIC_RELAXED); const int want = n->want && !n->quit; n->pause = 1; n->retry_at = sys_mono_ms() + pauses[0];
+        n->l = NULL; __atomic_store_n(&n->c->cuts, 1, __ATOMIC_RELEASE); __atomic_add_fetch(&n->session, 1, __ATOMIC_RELEASE); const int want = n->want && !n->quit; n->pause = 1; n->retry_at = sys_mono_ms() + pauses[0];
         pthread_mutex_unlock(&n->mu); pthread_mutex_unlock(&n->wm);
         vso_link_close(l);
         wap_line_state(n, want ? WAP_LOST : WAP_OFF, want ? "The connection broke." : NULL);

@@ -312,7 +312,7 @@ def once(d):                             # a change is never made twice, whateve
             p.wait(no)
             done.append(k)
         except Fail as e:
-            assert "not done" in str(e) or "before this was done" in str(e) or "no connection" in str(e), e
+            assert "not done" in str(e) or "before this was done" in str(e) or "no connection" in str(e) or str(e).endswith("the connection to the server broke"), e      # the last one: it never left this computer; what is in the table proves it
         until(lambda: p.state()["state"] == READY)
         p.open("a.vcol")
         got = [x[0] for x in p.sql("SELECT n FROM t ORDER BY n")]

@@ -395,7 +395,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     else if (kind == 23) return wap_works(c, o, id);
     else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
     else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24))) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
-    else if (!f && c->cuts && no && no <= c->last) return wap_cut(c, o, id, 2, "the connection to the server broke");
+    else if (!f && __atomic_load_n(&c->cuts, __ATOMIC_ACQUIRE) && no && no <= c->last) return wap_cut(c, o, id, 2, "the connection to the server broke");
     else if (!f) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, "this file is not open");
     else if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_end(f); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 11) {
