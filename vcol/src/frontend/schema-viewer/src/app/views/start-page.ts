@@ -1,0 +1,31 @@
+import { Component, inject } from '@angular/core';
+import { Workspace } from '../state/workspace';
+import { Icon } from '../ui/icon';
+import { LATER } from '../ui/menu';
+
+@Component({
+  selector: 'v-start-page',
+  imports: [Icon],
+  host: { class: 'start-page' },
+  template: `
+    <h1>Start with a file</h1>
+    <p>Your data stay on this computer, in one file.</p>
+    <button type="button" class="start-choice" (click)="work.area.set('files')">
+      <b>Open a file</b><span>.vcol, from the folders that were named at the start</span><v-icon name="after" />
+    </button>
+    @for (c of others; track c[0]) {
+      <button type="button" class="start-choice" disabled [title]="later">
+        <b>{{ c[0] }}</b><span>{{ c[1] }}</span><v-icon name="after" />
+      </button>
+    }
+  `,
+})
+export class StartPage {
+  protected readonly work = inject(Workspace);
+  protected readonly later = LATER;
+  protected readonly others = [
+    ['New file', 'an empty database'],
+    ['Import', 'CSV, JSON, Excel, or a dump of another database'],
+    ['Add a server', 'work with files on another computer'],
+  ] as const;
+}

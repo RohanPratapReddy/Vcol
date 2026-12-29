@@ -1,0 +1,267 @@
+/** The messages of `backend/utils/app/app.proto` and `backend/utils/socks/vcolnet.proto`. Numbers of fields are never used twice there. */
+import { PbReader, PbWriter } from './pb';
+
+/** `Type` of vcolnet.proto; the same numbers are the fields of `Value`. */
+export const T = { NONE: 0, BOOL: 1, INT: 2, FLOAT: 3, DECIMAL: 4, DATE: 5, TEXT: 6, BYTES: 7, JSON: 8, MIXED: 9 } as const;
+export type ValueType = (typeof T)[keyof typeof T];
+
+export type Cell = null | boolean | number | bigint | string | Uint8Array;
+
+export interface Column {
+  readonly type: ValueType;
+  readonly values: readonly Cell[];
+  /** Only of a column with values of several types: the type of each. */
+  readonly types: readonly ValueType[] | null;
+}
+
+export interface Batch {
+  readonly from: number;
+  readonly rows: number;
+  readonly columns: readonly Column[];
+}
+
+export interface Head {
+  readonly names: readonly string[];
+  readonly rows: number;
+}
+
+export interface Tail {
+  readonly changed: number;
+  readonly notice: string;
+}
+
+export interface Entry {
+  readonly path: string;
+  readonly folder: boolean;
+  readonly size: number;
+  readonly mtime: number;
+}
+
+export interface Changed {
+  readonly file: number;
+  readonly tables: readonly { readonly database: string; readonly table: string }[];
+  readonly other: boolean;
+}
+
+export interface Param {
+  readonly type: ValueType;
+  readonly value: Cell;
+}
+
+export type Body =
+  | { readonly is: 'welcome'; readonly secret: string; readonly version: string; readonly folders: readonly string[] }
+  | { readonly is: 'entries'; readonly entries: readonly Entry[] }
+  | { readonly is: 'opened'; readonly file: number }
+  | { readonly is: 'head'; readonly head: Head }
+  | { readonly is: 'batch'; readonly batch: Batch }
+  | { readonly is: 'tail'; readonly tail: Tail }
+  | { readonly is: 'fail'; readonly code: number; readonly text: string }
+  | { readonly is: 'done'; readonly value: number; readonly json: string }
+  | { readonly is: 'changed'; readonly changed: Changed };
+
+export interface Say {
+  readonly id: number;
+  readonly end: boolean;
+  readonly body: Body | null;
+}
+
+/** The fields of `Ask`. */
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11 } as const;
+export type AskKind = (typeof ASK)[keyof typeof ASK];
+
+/** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
+export const DO = { USE: 1, STATE: 13, DATABASES: 14, TABLES: 15, CODE_LIST: 24 } as const;
+
+export function encodeAsk(id: number, kind: AskKind, body: PbWriter): Uint8Array<ArrayBuffer> {
+  return new PbWriter().uint(1, id).message(kind, body).done();
+}
+
+export function encodeValue(p: Param): PbWriter {
+  const w = new PbWriter();
+  const v = p.value;
+  if (v === null) return w;
+  switch (typeof v) {
+    case 'boolean':
+      return w.bool(T.BOOL, v);
+    case 'bigint':
+      return w.sint(T.INT, v);
+    case 'number':
+      return p.type === T.INT ? w.sint(T.INT, BigInt(v)) : w.double(T.FLOAT, v);
+    case 'string':
+      return w.text(p.type, v);
+    default:
+      return w.bytes(T.BYTES, v);
+  }
+}
+
+export function decodeSay(bytes: Uint8Array): Say {
+  const r = new PbReader(bytes);
+  let id = 0;
+  let end = false;
+  let body: Body | null = null;
+  while (r.next()) {
+    if (r.field === 1) id = r.number;
+    else if (r.field === 2) end = r.bool;
+    else if (r.wire === 2) body = decodeBody(r.field, r.message) ?? body;
+  }
+  return { id, end, body };
+}
+
+function decodeBody(field: number, r: PbReader): Body | null {
+  switch (field) {
+    case 3: {
+      let secret = '';
+      let version = '';
+      const folders: string[] = [];
+      while (r.next()) {
+        if (r.field === 1) secret = r.text;
+        else if (r.field === 2) version = r.text;
+        else if (r.field === 3) folders.push(r.text);
+      }
+      return { is: 'welcome', secret, version, folders };
+    }
+    case 4: {
+      const entries: Entry[] = [];
+      while (r.next()) if (r.field === 1) entries.push(decodeEntry(r.message));
+      return { is: 'entries', entries };
+    }
+    case 5: {
+      let file = 0;
+      while (r.next()) if (r.field === 1) file = r.number;
+      return { is: 'opened', file };
+    }
+    case 6: {
+      const names: string[] = [];
+      let rows = 0;
+      while (r.next()) {
+        if (r.field === 1) names.push(r.text);
+        else if (r.field === 2) rows = r.number;
+      }
+      return { is: 'head', head: { names, rows } };
+    }
+    case 7:
+      return { is: 'batch', batch: decodeBatch(r) };
+    case 8: {
+      let changed = 0;
+      let notice = '';
+      while (r.next()) {
+        if (r.field === 1) changed = r.number;
+        else if (r.field === 3) notice = r.text;
+      }
+      return { is: 'tail', tail: { changed, notice } };
+    }
+    case 9: {
+      let code = 0;
+      let text = '';
+      while (r.next()) {
+        if (r.field === 1) code = Number(r.signed);
+        else if (r.field === 2) text = r.text;
+      }
+      return { is: 'fail', code, text };
+    }
+    case 10: {
+      let value = 0;
+      let json = '';
+      while (r.next()) {
+        if (r.field === 1) value = Number(r.signed);
+        else if (r.field === 2) json = r.text;
+      }
+      return { is: 'done', value, json };
+    }
+    case 11: {
+      let file = 0;
+      let other = false;
+      const tables: { database: string; table: string }[] = [];
+      while (r.next()) {
+        if (r.field === 1) file = r.number;
+        else if (r.field === 3) other = r.bool;
+        else if (r.field === 2) {
+          const t = { database: '', table: '' };
+          const m = r.message;
+          while (m.next()) {
+            if (m.field === 1) t.database = m.text;
+            else if (m.field === 2) t.table = m.text;
+          }
+          tables.push(t);
+        }
+      }
+      return { is: 'changed', changed: { file, tables, other } };
+    }
+    default:
+      return null; // a newer service may say more than this page knows
+  }
+}
+
+function decodeEntry(r: PbReader): Entry {
+  let path = '';
+  let folder = false;
+  let size = 0;
+  let mtime = 0;
+  while (r.next()) {
+    if (r.field === 1) path = r.text;
+    else if (r.field === 2) folder = r.bool;
+    else if (r.field === 3) size = r.number;
+    else if (r.field === 4) mtime = Number(r.signed);
+  }
+  return { path, folder, size, mtime };
+}
+
+function decodeBatch(r: PbReader): Batch {
+  let rows = 0;
+  let from = 0;
+  const parts: PbReader[] = [];
+  while (r.next()) {
+    if (r.field === 1) rows = r.number;
+    else if (r.field === 2) parts.push(r.message);
+    else if (r.field === 3) from = r.number;
+  }
+  return { rows, from, columns: parts.map((c) => decodeColumn(c, rows)) };
+}
+
+function decodeColumn(r: PbReader, rows: number): Column {
+  let type: ValueType = T.NONE;
+  let nulls: Uint8Array | null = null;
+  let types: ValueType[] | null = null;
+  const values: Cell[] = [];
+  while (r.next()) {
+    if (r.field === 1) type = r.number as ValueType;
+    else if (r.field === 2) nulls = r.bytes;
+    else if (r.field >= 3 && r.field <= 8) {
+      const kind = r.field;
+      const list = r.message;
+      if (kind === 8) types = [];
+      while (list.next()) {
+        if (kind === 3 || kind === 4) {
+          if (list.wire === 0) values.push(kind === 3 ? list.bool : list.signed);
+          else for (const packed = list.message; packed.more; ) {
+            packed.packed();
+            values.push(kind === 3 ? packed.bool : packed.signed);
+          }
+        } else if (kind === 5) {
+          if (list.wire === 1) values.push(list.double);
+          else list.doubles(values as number[]);
+        } else if (kind === 6) values.push(list.text);
+        else if (kind === 7) values.push(list.bytes);
+        else {
+          const one = decodeValue(list.message);
+          values.push(one.value);
+          types!.push(one.type);
+        }
+      }
+    }
+  }
+  while (values.length < rows) values.push(null); // a column of nulls only comes without values
+  if (nulls) for (let k = 0; k < rows; k++) if ((nulls[k >> 3]! >> (k & 7)) & 1) values[k] = null;
+  return { type, values, types };
+}
+
+function decodeValue(r: PbReader): Param {
+  let type: ValueType = T.NONE;
+  let value: Cell = null;
+  while (r.next()) {
+    if (r.field > 8) continue;
+    type = r.field as ValueType;
+    value = type === T.BOOL ? r.bool : type === T.INT ? r.signed : type === T.FLOAT ? r.double : type === T.BYTES ? r.bytes : r.text;
+  }
+  return { type, value };
+}

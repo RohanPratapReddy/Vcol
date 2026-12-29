@@ -1,0 +1,299 @@
+import { Injectable, computed, signal } from '@angular/core';
+import {
+  ASK, AskKind, Batch, Body, Changed, DO, Entry, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
+} from './messages';
+import { PbWriter } from './pb';
+
+/** Codes below 0 are those of the service (`VU_E_..` in backend/utils/utils.h); above 0 they are this page's own. */
+export const CODE = { NOTFOUND: -2, PERM: -4, LIMIT: -11, LOST: 1, STOPPED: 2 } as const;
+
+export class VcolError extends Error {
+  constructor(readonly code: number, text: string) {
+    super(text);
+    this.name = 'VcolError';
+  }
+  /** It says nothing new to the person: they stopped it, or the notice about the connection is there already. */
+  get quiet(): boolean {
+    return this.code === CODE.LOST || this.code === CODE.STOPPED;
+  }
+}
+
+export const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export type LinkState = 'connecting' | 'ready' | 'lost' | 'refused';
+
+export interface Answer {
+  /** The number of the question: with `keep`, the name of the result that stays in the service. */
+  readonly id: number;
+  readonly head: Head | null;
+  readonly batches: readonly Batch[];
+  readonly tail: Tail | null;
+}
+
+export interface QueryOptions {
+  readonly params?: readonly Param[];
+  readonly database?: string;
+  readonly first?: number;
+  readonly keep?: boolean;
+  readonly stop?: AbortSignal;
+}
+
+interface Waiting {
+  readonly on: (body: Body) => void;
+  readonly ok: () => void;
+  readonly bad: (e: VcolError) => void;
+}
+
+/**
+ * The secret is kept for this tab, so that a reload connects again. It ends with the tab, belongs to this port only, and is worth nothing once
+ * the service has ended. Never localStorage, and never a cookie: every program on 127.0.0.1 would get that.
+ */
+const KEY = 'vcol-secret';
+
+function stored(): string {
+  try {
+    return sessionStorage.getItem(KEY) ?? '';
+  } catch {
+    return ''; // storage is switched off: then only a reload does not work
+  }
+}
+
+function store(secret: string): void {
+  try {
+    if (secret) sessionStorage.setItem(KEY, secret);
+    else sessionStorage.removeItem(KEY);
+  } catch {
+    // as above
+  }
+}
+
+const PAUSES = [500, 1000, 2000, 5000];
+
+/** The one WebSocket to `vcol app`. Questions have numbers, answers come in any order. */
+@Injectable({ providedIn: 'root' })
+export class Connection {
+  readonly state = signal<LinkState>('connecting');
+  readonly folders = signal<readonly string[]>([]);
+  readonly version = signal('');
+  /** One more with every connection: numbers of files and results of an older one mean nothing any more. */
+  readonly epoch = signal(0);
+  readonly attempt = signal(0);
+  readonly retryAt = signal(0);
+  readonly ready = computed(() => this.state() === 'ready');
+
+  private socket: WebSocket | null = null;
+  private secret = '';
+  private last = 0;
+  private timer = 0;
+  private readonly waiting = new Map<number, Waiting>();
+  private readonly listeners = new Set<(c: Changed) => void>();
+
+  start(): void {
+    const code = location.hash.slice(1);
+    // the code counts once; it does not stay in the address bar or the history
+    if (code) history.replaceState(null, '', location.pathname);
+    if (/^[0-9a-f]{32}$/.test(code)) this.connect(code);
+    else if ((this.secret = stored())) this.connect();
+    else this.state.set('refused');
+  }
+
+  retry(): void {
+    if (this.state() === 'lost') this.connect();
+  }
+
+  onChanged(f: (c: Changed) => void): () => void {
+    this.listeners.add(f);
+    return () => this.listeners.delete(f);
+  }
+
+  private connect(code = ''): void {
+    clearTimeout(this.timer);
+    this.drop();
+    const s = new WebSocket(`ws://${location.host}/ws`, 'vcol-app-1');
+    s.binaryType = 'arraybuffer';
+    this.socket = s;
+    s.onopen = () => {
+      const hello = code ? new PbWriter().text(1, code) : new PbWriter().text(2, this.secret);
+      this.send(ASK.HELLO, hello, (b) => {
+        if (b.is !== 'welcome') return;
+        this.secret = b.secret;
+        store(b.secret);
+        this.version.set(b.version);
+        this.folders.set(b.folders);
+      }).promise.then(
+        () => {
+          this.attempt.set(0);
+          this.epoch.update((n) => n + 1);
+          this.state.set('ready');
+        },
+        (e: VcolError) => {
+          if (e.code === CODE.LOST) return;
+          this.secret = '';
+          store('');
+          this.state.set('refused');
+          this.drop();
+        },
+      );
+    };
+    s.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+      if (s === this.socket) this.hear(new Uint8Array(e.data));
+    };
+    s.onclose = () => {
+      if (s === this.socket) this.lost();
+    };
+  }
+
+  private drop(): void {
+    const s = this.socket;
+    this.socket = null;
+    s?.close();
+  }
+
+  private lost(): void {
+    this.socket = null;
+    if (this.state() === 'refused') return;
+    this.failAll();
+    if (!this.secret) {
+      this.state.set('refused');
+      return;
+    }
+    const n = this.attempt();
+    const pause = PAUSES[Math.min(n, PAUSES.length - 1)]!;
+    this.attempt.set(n + 1);
+    this.retryAt.set(Date.now() + pause);
+    this.state.set('lost');
+    this.timer = window.setTimeout(() => this.connect(), pause);
+  }
+
+  private failAll(): void {
+    const all = [...this.waiting.values()];
+    this.waiting.clear();
+    for (const w of all) w.bad(new VcolError(CODE.LOST, 'No connection to the service.'));
+  }
+
+  private hear(bytes: Uint8Array): void {
+    let say;
+    try {
+      say = decodeSay(bytes);
+    } catch {
+      this.socket?.close(); // nothing after a broken message can be trusted
+      return;
+    }
+    if (!say.id) {
+      if (say.body?.is === 'changed') for (const f of this.listeners) f(say.body.changed);
+      return;
+    }
+    const w = this.waiting.get(say.id);
+    if (!w) return; // stopped meanwhile
+    if (say.body?.is === 'fail') {
+      this.waiting.delete(say.id);
+      w.bad(new VcolError(say.body.code, say.body.text));
+      return;
+    }
+    if (say.body) w.on(say.body);
+    if (say.end) {
+      this.waiting.delete(say.id);
+      w.ok();
+    }
+  }
+
+  private send(kind: AskKind, body: PbWriter, on: (b: Body) => void, stop?: AbortSignal): { id: number; promise: Promise<void> } {
+    const id = ++this.last;
+    const promise = new Promise<void>((ok, bad) => {
+      const s = this.socket;
+      if (stop?.aborted) return bad(new VcolError(CODE.STOPPED, 'Stopped.'));
+      if (!s || s.readyState !== WebSocket.OPEN) return bad(new VcolError(CODE.LOST, 'No connection to the service.'));
+      const abort = (): void => {
+        if (!this.waiting.delete(id)) return;
+        this.tell(ASK.CANCEL, new PbWriter().uint(1, id));
+        bad(new VcolError(CODE.STOPPED, 'Stopped.'));
+      };
+      const over = (): void => stop?.removeEventListener('abort', abort);
+      this.waiting.set(id, { on, ok: () => (over(), ok()), bad: (e) => (over(), bad(e)) });
+      stop?.addEventListener('abort', abort, { once: true });
+      s.send(encodeAsk(id, kind, body));
+    });
+    return { id, promise };
+  }
+
+  /** Asks something whose answer interests nobody. */
+  private tell(kind: AskKind, body: PbWriter): void {
+    this.send(kind, body, () => undefined).promise.catch(() => undefined);
+  }
+
+  async list(folder: number, path: string): Promise<readonly Entry[]> {
+    let found: readonly Entry[] = [];
+    await this.send(ASK.LIST, new PbWriter().uint(1, folder).text(2, path), (b) => {
+      if (b.is === 'entries') found = b.entries;
+    }).promise;
+    return found;
+  }
+
+  async open(folder: number, path: string): Promise<number> {
+    let file = 0;
+    await this.send(ASK.OPEN, new PbWriter().uint(1, folder).text(2, path), (b) => {
+      if (b.is === 'opened') file = b.file;
+    }).promise;
+    return file;
+  }
+
+  close(file: number): void {
+    this.tell(ASK.CLOSE, new PbWriter().uint(1, file));
+  }
+
+  look(file: number, on: boolean): void {
+    this.tell(ASK.LOOK, new PbWriter().uint(1, file).bool(2, on));
+  }
+
+  forget(file: number, result: number): void {
+    this.tell(ASK.DROP, new PbWriter().uint(1, file).uint(2, result));
+  }
+
+  /** `vdb_do`; the JSON it gives, or null. */
+  async do<R = unknown>(file: number, what: (typeof DO)[keyof typeof DO], a?: string): Promise<R | null> {
+    const w = new PbWriter().uint(1, file).uint(2, what);
+    if (a !== undefined) w.text(3, a);
+    let json = '';
+    await this.send(ASK.DO, w, (b) => {
+      if (b.is === 'done') json = b.json;
+    }).promise;
+    return json ? (JSON.parse(json) as R) : null;
+  }
+
+  /** Reading commands only: they go to the thread of the service that cannot change anything. */
+  async query(file: number, sql: string, o: QueryOptions = {}): Promise<Answer> {
+    const w = new PbWriter().uint(1, file).text(2, sql);
+    for (const p of o.params ?? []) w.message(3, encodeValue(p));
+    if (o.first) w.uint(5, o.first);
+    if (o.keep) w.bool(6, true);
+    if (o.database !== undefined) w.text(7, o.database);
+    let head: Head | null = null;
+    let tail: Tail | null = null;
+    const batches: Batch[] = [];
+    const q = this.send(
+      ASK.QUERY,
+      w,
+      (b) => {
+        if (b.is === 'head') head = b.head;
+        else if (b.is === 'batch') batches.push(b.batch);
+        else if (b.is === 'tail') tail = b.tail;
+      },
+      o.stop,
+    );
+    await q.promise;
+    return { id: q.id, head, batches, tail };
+  }
+
+  async page(file: number, result: number, from: number, count: number, stop?: AbortSignal): Promise<readonly Batch[]> {
+    const batches: Batch[] = [];
+    await this.send(
+      ASK.PAGE,
+      new PbWriter().uint(1, file).uint(2, result).uint(3, from).uint(4, count),
+      (b) => {
+        if (b.is === 'batch') batches.push(b.batch);
+      },
+      stop,
+    ).promise;
+    return batches;
+  }
+}

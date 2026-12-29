@@ -1,0 +1,178 @@
+/* The drawing is in grid/grid-view.ts; the heights here and ROW and HEAD there must stay the same. */
+.grid {
+  position: relative;
+  display: block;
+  flex: 1;
+  min-height: 0;
+  outline: none;
+  contain: strict;
+  user-select: none;
+}
+
+.grid-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overflow-anchor: none;
+}
+
+.grid-space {
+  min-width: 100%;
+}
+
+.grid-sheet {
+  position: sticky;
+  top: 0;
+  overflow: clip;
+}
+
+.grid-head {
+  position: relative;
+  z-index: 2;
+  height: 34px;
+  border-bottom: 1px solid var(--line);
+  background: var(--pale);
+}
+
+.grid-name {
+  position: absolute;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 33px;
+  padding: 0 16px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.grid-name b {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.grid-name span {
+  color: var(--mid);
+  font-size: 12px;
+}
+
+.grid-grip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.grid-grip:hover {
+  border-right: 2px solid var(--border);
+}
+
+.grid-body {
+  height: calc(100% - 34px);
+  overflow: clip;
+}
+
+.grid-rows {
+  will-change: transform;
+}
+
+.grid-row {
+  position: relative;
+  height: 33px;
+  border-bottom: 1px solid var(--line);
+}
+
+.grid-row.chosen,
+.grid-row.chosen .grid-number {
+  background: var(--pale);
+}
+
+/* stays at the left while the columns move */
+.grid-number {
+  position: sticky;
+  z-index: 1;
+  left: 0;
+  width: var(--gutter, 48px);
+  height: 32px;
+  padding-left: 18px;
+  background: var(--bg);
+  color: var(--mid);
+  font: 600 12px/32px var(--mono);
+  white-space: nowrap;
+}
+
+.grid-head .grid-number {
+  height: 33px;
+  background: var(--pale);
+}
+
+.grid-cell {
+  position: absolute;
+  top: 0;
+  height: 32px;
+  padding: 0 16px;
+  overflow: hidden;
+  font: 600 12px/32px var(--mono);
+  text-overflow: ellipsis;
+  white-space: pre;
+  cursor: default;
+}
+
+.grid-cell.num {
+  color: var(--number);
+}
+
+.grid-cell.text {
+  color: var(--text);
+}
+
+.grid-cell.mid,
+.grid-cell.null {
+  color: var(--mid);
+}
+
+.grid-cell.at {
+  box-shadow: inset 0 0 0 2px var(--border);
+  border-radius: 4px;
+}
+
+.grid:focus-visible .grid-cell.at {
+  box-shadow: inset 0 0 0 2px var(--command);
+}
+
+.grid.slow .grid-cell.wait::before {
+  display: block;
+  width: 60%;
+  height: 14px;
+  margin-top: 9px;
+  border-radius: 4px;
+  background: var(--sel);
+  content: '';
+}
+
+/* rows that come slowly: a line below the heading, still for those who do not want movement */
+.grid.slow::after {
+  position: absolute;
+  z-index: 3;
+  top: 33px;
+  left: 0;
+  width: 30%;
+  height: 3px;
+  background: var(--command);
+  content: '';
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .grid.slow::after {
+    animation: grid-wait 1.2s ease-in-out infinite alternate;
+  }
+
+  @keyframes grid-wait {
+    to {
+      transform: translateX(233%);
+    }
+  }
+}

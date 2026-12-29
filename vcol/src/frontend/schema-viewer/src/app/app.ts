@@ -1,0 +1,140 @@
+import { Component, DestroyRef, computed, effect, inject, signal, viewChild } from '@angular/core';
+import { RunBar } from './frame/run-bar';
+import { SidePane } from './frame/side-pane';
+import { StatusBar } from './frame/status-bar';
+import { TabBar } from './frame/tab-bar';
+import { TopBar } from './frame/top-bar';
+import { plural } from './data/format';
+import { Prefs, SIDE } from './state/prefs';
+import { Workspace } from './state/workspace';
+import { FilesPage } from './views/files-page';
+import { StartPage } from './views/start-page';
+import { TablePage } from './views/table-page';
+import { Connection } from './wire/connection';
+
+@Component({
+  selector: 'v-app',
+  imports: [RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, StartPage, TablePage],
+  host: { class: 'app', '(document:keydown)': 'key($event)' },
+  template: `
+    <v-top-bar />
+    <v-run-bar />
+    <div class="middle">
+      @if (prefs.side()) {
+        <v-side-pane [style.width.px]="prefs.width()" />
+        <div
+          class="splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Width of the list"
+          tabindex="0"
+          [attr.aria-valuenow]="prefs.width()"
+          [attr.aria-valuemin]="side.least"
+          [attr.aria-valuemax]="side.most"
+          (pointerdown)="drag($event)"
+          (dblclick)="prefs.resize(side.first)"
+          (keydown.arrowLeft)="prefs.resize(prefs.width() - 16)"
+          (keydown.arrowRight)="prefs.resize(prefs.width() + 16)"
+        ></div>
+      }
+      <main class="work">
+        @if (link.state() === 'lost') {
+          <div class="notice" role="alert">
+            <p><b>No connection to the service.</b> {{ waiting() }}</p>
+            <button type="button" class="button" (click)="link.retry()">Try now</button>
+          </div>
+        }
+        @if (work.note(); as n) {
+          <div class="notice" role="alert">
+            <p>{{ n }}</p>
+            <button type="button" class="button" (click)="work.note.set(null)">Close</button>
+          </div>
+        }
+        @if (link.state() === 'refused') {
+          <div class="message">
+            <h1>This page has no connection</h1>
+            <p>The address of the app works once and for 30 seconds, and only in the tab that opened it.</p>
+            <p>Start <code>vcol app</code> again: it opens a new page.</p>
+          </div>
+        } @else if (work.area() === 'files') {
+          <v-files-page />
+        } @else {
+          <v-tab-bar />
+          @if (work.tab(); as t) {
+            <v-table-page [tab]="t" />
+          } @else if (work.files.open().length) {
+            <div class="empty-work">
+              <p>Choose a table in the list. {{ filesWord() }} open.</p>
+              <div class="watermark" aria-hidden="true"></div>
+            </div>
+          } @else {
+            <v-start-page />
+          }
+        }
+      </main>
+    </div>
+    <v-status-bar />
+  `,
+})
+export class App {
+  protected readonly work = inject(Workspace);
+  protected readonly link = inject(Connection);
+  protected readonly prefs = inject(Prefs);
+  protected readonly side = SIDE;
+  private readonly top = viewChild.required(TopBar);
+  private readonly now = signal(Date.now());
+  protected readonly filesWord = computed(() => {
+    const n = this.work.files.open().length;
+    return `${plural(n, 'file')} ${n === 1 ? 'is' : 'are'}`;
+  });
+  protected readonly waiting = computed(() => {
+    const s = Math.ceil((this.link.retryAt() - this.now()) / 1000);
+    const next = s > 0 ? `Trying again in ${plural(s, 'second')}, attempt ${this.link.attempt()}.` : `Trying again, attempt ${this.link.attempt()}.`;
+    return `${next} What you see may be out of date. When vcol app has ended, start it again.`;
+  });
+
+  constructor() {
+    this.link.start();
+    effect(() => {
+      this.link.retryAt();
+      this.now.set(Date.now());
+    });
+    const clock = setInterval(() => {
+      if (this.link.state() === 'lost') this.now.set(Date.now());
+    }, 500);
+    inject(DestroyRef).onDestroy(() => clearInterval(clock));
+  }
+
+  protected key(e: KeyboardEvent): void {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+    switch (e.key.toLowerCase()) {
+      case 'k':
+        this.top().focusSearch();
+        break;
+      case 'o':
+        this.work.area.set('files');
+        break;
+      case 'b':
+        this.prefs.side.set(!this.prefs.side());
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
+
+  protected drag(e: PointerEvent): void {
+    if (e.button) return;
+    e.preventDefault();
+    const bar = e.currentTarget as HTMLElement;
+    const from = e.clientX - this.prefs.width();
+    bar.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent): void => this.prefs.resize(m.clientX - from);
+    const up = (): void => {
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('lostpointercapture', up);
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('lostpointercapture', up);
+  }
+}

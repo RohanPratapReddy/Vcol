@@ -1,0 +1,10 @@
+@import '@fontsource/ibm-plex-sans/500.css';
+@import '@fontsource/ibm-plex-sans/600.css';
+@import '@fontsource/ibm-plex-sans/700.css';
+@import '@fontsource/azeret-mono/600.css';
+@import './styles/tokens.css';
+@import './styles/base.css';
+@import './styles/frame.css';
+@import './styles/grid.css';
+@import './styles/panels.css';
+@import './styles/views.css';

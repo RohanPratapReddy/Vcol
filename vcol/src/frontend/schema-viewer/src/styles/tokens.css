@@ -1,0 +1,38 @@
+/* All colours of the app, each once for light and once for dark. Nothing else names a colour. */
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#ffffff, #15181b);
+  --pale: light-dark(#f8f9fa, #1d2125);
+  --line: light-dark(#ced4da, #3b4148);
+  --sel: light-dark(#dee2e6, #343a40);
+  --ink: light-dark(#0f1215, #f8f9fa);
+  --mid: light-dark(#3d444b, #c6cdd4);
+  --border: light-dark(#6c757d, #8b949d);
+  --faint: light-dark(#adb5bd, #5c636a);
+  --panel-line: light-dark(#ced4da, #5c636a);
+  --shadow: 0 6px 18px rgb(15 18 21 / 18%);
+
+  --main: light-dark(#343a40, #e9ecef);
+  --on-main: light-dark(#ffffff, #15181b);
+  --status: light-dark(#343a40, #0c0e10);
+  --on-status: #ffffff;
+
+  --command: light-dark(#1d4ed8, #8ab8ff);
+  --table: light-dark(#0a5f5a, #56d6c9);
+  --number: light-dark(#a8154f, #ff9fc4);
+  --text: light-dark(#2b611c, #a3db87);
+  --warn: light-dark(#7a4b00, #ffcf5c);
+  --warn-bg: light-dark(#fff7e0, #33290f);
+
+  --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --mono: 'Azeret Mono', ui-monospace, monospace;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}

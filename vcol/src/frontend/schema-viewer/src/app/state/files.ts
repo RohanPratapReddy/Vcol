@@ -1,0 +1,211 @@
+import { Injectable, inject, signal } from '@angular/core';
+import { Connection, VcolError, messageOf } from '../wire/connection';
+import { Changed, DO, T } from '../wire/messages';
+import type { DatabaseInfo, TableInfo } from '../data/schema';
+
+export interface FileState {
+  readonly bytes: number;
+  readonly dead: number;
+}
+
+export interface Programs {
+  readonly revision: number;
+  readonly approved: boolean;
+  readonly count: number;
+}
+
+interface CodeList {
+  readonly revision: number;
+  readonly approved: boolean;
+  readonly objects: readonly unknown[];
+}
+
+/** One database as far as it was opened in the list. */
+export interface Contents {
+  readonly tables: readonly TableInfo[];
+  readonly views: readonly string[];
+}
+
+/** An open file. Its number changes with every connection, its key never. */
+export class OpenFile {
+  readonly key: string;
+  readonly name: string;
+  readonly no = signal(0);
+  readonly databases = signal<readonly DatabaseInfo[] | null>(null);
+  readonly contents = signal<ReadonlyMap<string, Contents>>(new Map());
+  readonly state = signal<FileState | null>(null);
+  readonly programs = signal<Programs | null>(null);
+  readonly problem = signal<string | null>(null);
+
+  constructor(
+    readonly folder: number,
+    readonly path: string,
+    readonly folderName: string,
+  ) {
+    this.key = `${folder}:${path}`;
+    this.name = path.slice(path.lastIndexOf('/') + 1);
+  }
+
+  /** The folder as the person knows it; the service never gives whole paths. */
+  get place(): string {
+    const at = this.path.lastIndexOf('/');
+    return at < 0 ? this.folderName : `${this.folderName}/${this.path.slice(0, at)}`;
+  }
+
+  table(database: string, name: string): TableInfo | undefined {
+    return this.contents().get(database)?.tables.find((t) => t.name === name);
+  }
+}
+
+/** What has changed in a file; null: everything may have. */
+export type Listener = (file: OpenFile, changed: Changed | null) => void;
+
+@Injectable({ providedIn: 'root' })
+export class Files {
+  private readonly link = inject(Connection);
+  readonly open = signal<readonly OpenFile[]>([]);
+  readonly active = signal<OpenFile | null>(null);
+  readonly busy = signal(false);
+
+  private readonly listeners = new Set<Listener>();
+  private readonly turns = new Map<string, Promise<void>>();
+
+  constructor() {
+    this.link.onChanged((c) => {
+      const f = this.open().find((x) => x.no() === c.file);
+      if (f) void this.refresh(f, c);
+    });
+    // a page that nobody sees asks for nothing; when it is seen again, everything may be different
+    document.addEventListener('visibilitychange', () => {
+      const on = document.visibilityState === 'visible';
+      for (const f of this.open()) {
+        if (!f.no()) continue;
+        this.link.look(f.no(), on);
+        if (on) void this.refresh(f, null);
+      }
+    });
+  }
+
+  listen(f: Listener): void {
+    this.listeners.add(f);
+  }
+
+  async openFile(folder: number, path: string): Promise<OpenFile> {
+    const there = this.open().find((f) => f.folder === folder && f.path === path);
+    if (there) {
+      this.active.set(there);
+      return there;
+    }
+    const f = new OpenFile(folder, path, this.link.folders()[folder] ?? '');
+    this.busy.set(true);
+    try {
+      await this.connect(f);
+      const twice = this.open().find((x) => x.key === f.key); // two quick clicks
+      if (twice) {
+        this.link.close(f.no());
+        this.active.set(twice);
+        return twice;
+      }
+      this.open.update((all) => [...all, f]);
+      this.active.set(f);
+      return f;
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  close(f: OpenFile): void {
+    this.open.update((all) => all.filter((x) => x !== f));
+    if (this.active() === f) this.active.set(this.open()[0] ?? null);
+    if (f.no()) this.link.close(f.no());
+    f.no.set(0);
+  }
+
+  /** After a new connection the service knows none of the files any more. */
+  async reopen(): Promise<void> {
+    await Promise.all(
+      this.open().map(async (f) => {
+        f.no.set(0);
+        try {
+          await this.connect(f);
+          this.tell(f, null);
+        } catch (e) {
+          if (!(e instanceof VcolError && e.quiet)) f.problem.set(messageOf(e));
+        }
+      }),
+    );
+  }
+
+  private async connect(f: OpenFile): Promise<void> {
+    const no = await this.link.open(f.folder, f.path);
+    f.no.set(no);
+    try {
+      await this.load(f);
+    } catch (e) {
+      this.link.close(no);
+      f.no.set(0);
+      throw e;
+    }
+    this.link.look(no, document.visibilityState === 'visible');
+  }
+
+  private async load(f: OpenFile): Promise<void> {
+    const no = f.no();
+    const [databases, state] = await Promise.all([
+      this.link.do<DatabaseInfo[]>(no, DO.DATABASES),
+      this.link.do<FileState>(no, DO.STATE),
+    ]);
+    if (f.no() !== no) return;
+    f.databases.set(databases ?? []);
+    f.state.set(state);
+    f.problem.set(null);
+    // programs are beside the data: a file without them, or one whose programs this person may not see, still opens
+    void this.link.do<CodeList>(no, DO.CODE_LIST).then(
+      (c) => f.programs.set(c && { revision: c.revision, approved: c.approved, count: c.objects.length }),
+      () => f.programs.set(null),
+    );
+    const names = new Set((databases ?? []).map((d) => d.name));
+    const seen = [...f.contents().keys()].filter((name) => names.has(name));
+    if (seen.length !== f.contents().size) f.contents.update((m) => new Map([...m].filter(([name]) => names.has(name))));
+    const first = databases?.[0];
+    if (!seen.length && first) seen.push(first.name);
+    await Promise.all(seen.map((name) => this.loadDatabase(f, name)));
+  }
+
+  async loadDatabase(f: OpenFile, name: string): Promise<void> {
+    const no = f.no();
+    if (!no) return;
+    // the questions of a file are answered in their order: nothing comes between USE and TABLES when they are sent together
+    const [, tables, views] = await Promise.all([
+      this.link.do(no, DO.USE, name),
+      this.link.do<TableInfo[]>(no, DO.TABLES),
+      this.link.query(no, 'SELECT table_name FROM information_schema.views WHERE table_schema = $1', {
+        params: [{ type: T.TEXT, value: name }],
+        first: 10_000,
+      }),
+    ]);
+    if (f.no() !== no) return;
+    const names = views.batches.flatMap((b) => b.columns[0]?.values ?? []).map(String);
+    f.contents.update((m) => new Map(m).set(name, { tables: tables ?? [], views: names }));
+  }
+
+  async refresh(f: OpenFile, changed: Changed | null): Promise<void> {
+    // one after the other: an older answer must not come last
+    const turn = (this.turns.get(f.key) ?? Promise.resolve()).then(async () => {
+      if (!this.open().includes(f)) return; // closed meanwhile
+      try {
+        if (f.no()) await this.load(f);
+        else await this.connect(f); // it could not be opened again before
+        this.tell(f, changed);
+      } catch (e) {
+        if (!(e instanceof VcolError && e.quiet)) f.problem.set(messageOf(e));
+      }
+    });
+    this.turns.set(f.key, turn);
+    await turn;
+  }
+
+  private tell(f: OpenFile, c: Changed | null): void {
+    for (const l of this.listeners) l(f, c);
+  }
+}
