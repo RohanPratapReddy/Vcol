@@ -1358,6 +1358,37 @@ static int vt_publish_live(VTx *x, char *err, size_t errlen) {       /* a state 
     x->base = x->pos; x->touched = 0; x->wal_pos = 0;
     return VU_OK;
 }
+/* Before a checkpoint: the small segments of a table become larger ones, read from the WAL (table/join.c). Without this every appended row would go into the file as an image of
+ * its own, some KB each. -> 0, or an error: then the state in memory is not to be used any more */
+#define VT_TIDY_AT 8u                                                /* loose segments of a table, as without a WAL (table/edit.c) */
+static int join_small(const char *path, const W5Trailer *t, const W5Write *w, uint8_t pct, int *did, char *err, size_t errlen);      /* table/join.c */
+static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen);
+static __thread int vt_tidies;                                       /* 1: vt_join is called from here */
+static int vt_tidy(VTx *x, char *err, size_t errlen) {
+    VReg *r = x->r;
+    int rc = VU_OK;
+    if (vt_tx != x || x->to_file || x->live || r->plain || r->walfd < 0) return VU_OK;
+    for (uint32_t k = 0; k < r->ndb && !rc; k++) for (uint32_t q = 0; q < r->db[k].nt && !rc; q++) {
+        VrTab *t = &r->db[k].t[q];
+        uint32_t in_log = 0, loose = 0; int other = 0;
+        for (uint32_t z = 0; t->segs_in && z < t->nseg; z++) { in_log += t->seg[z].reserved != 0; other |= t->seg[z].flags != 0; loose += t->seg[z].row_start != 0; }
+        if (!in_log || other || loose < VT_TIDY_AT * (t->ngroups ? t->ngroups : 1)) continue;
+        char e[256] = "";
+        if (vr_db_in(r, &r->db[k], e, sizeof e) || vr_head(r, t, e, sizeof e)) continue;      /* names are read when somebody asks for them */
+        char *a = vdb_address(x->file, r->db[k].name, t->name);
+        W5Trailer now; W5Write w; int did = 0;
+        w5_write_defaults(&w);
+        /* what goes wrong before the list of the table is touched is no error: the images go into the file one by one */
+        if (a && !vt_opts(a, &w, e, sizeof e) && !vt_trailer(a, &now, e, sizeof e)) {
+            vt_tidies = 1;
+            if (join_small(a, &now, &w, 0, &did, err, errlen)) rc = VU_E_OTHER;
+            vt_tidies = 0;
+            w5box_trailer_free(&now);
+        }
+        free(a);
+    }
+    return rc;
+}
 static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     VReg *r = x->r;
     int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
@@ -1397,7 +1428,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     }
     vcol_timer clock = {0, VCOL_OP_CHECKPOINT};
     if (r->walfd >= 0) clock = vlog_clock(VCOL_OP_CHECKPOINT);
-    if ((rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
+    if ((rc = vt_tidy(x, err, errlen)) || (rc = vt_to_file(x, err, errlen)) || (rc = vt_ready(x, err, errlen))) goto bad;
     int wiped = 0;                                                   /* a reader can keep thousands of them back: a few of them show whether some are done */
     for (uint32_t k = 0, step = r->ngone > 16 ? r->ngone / 16 : 1; k < r->ngone && !wiped; k += step) wiped = vt_wiped(r->fd, &r->gone[k]);
     if (wiped) {
@@ -1670,15 +1701,19 @@ static int vt_replace(const char *path, const char *tmp, char *err, size_t errle
 }
 static int vt_join(const char *path, const uint8_t *gone, uint32_t nseg, const uint32_t *at, const char *const *files, const uint64_t *first, const uint64_t *rows, const uint32_t *groups, uint32_t n, char *err, size_t errlen) {
     VrDb *d; VrTab *t;
-    if (vt_need_tx(path, &d, &t, err, errlen) || vt_to_file(vt_tx, err, errlen)) return -1;
+    if (vt_need_tx(path, &d, &t, err, errlen)) return -1;
     if (nseg != t->nseg) return edit_fail(err, errlen, "the segments of the table are not those that were joined");
+    /* with a WAL the new images are written first: what was joined straight from the WAL never gets into the file, and leaves nothing dead behind there */
+    const int log = !vt_tx->to_file && !vt_tx->r->plain && vt_tx->r->walfd >= 0;
+    if (!log && vt_to_file(vt_tx, err, errlen)) return -1;
     W5Seg *was = (W5Seg *)edit_xmalloc((size_t)nseg * sizeof *was);
     memcpy(was, t->seg, (size_t)nseg * sizeof *was);
     int rc = 0;
     t->nseg = 0;
     for (uint32_t k = 0; k < nseg && !rc; k++) {
         if (!gone[k]) { t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 2) * sizeof *t->seg); t->seg[t->nseg++] = was[k]; continue; }
-        vr_gone(vt_tx->r, was[k].off, was[k].len); t->live -= was[k].len;
+        if (!was[k].reserved) vr_gone(vt_tx->r, was[k].off, was[k].len);
+        t->live -= was[k].len;
         for (uint32_t q = 0; q < n && !rc; q++) {
             if (at[q] != k) continue;
             W5Seg s = {0};
@@ -1688,11 +1723,11 @@ static int vt_join(const char *path, const uint8_t *gone, uint32_t nseg, const u
     }
     free(was);
     if (rc) return -1;
-    vt_touch(vt_tx, d, t);
+    if (vt_tidies) { t->dirty = d->dirty = 1; d->pg[t->page].dirty = 1; vt_tx->r->pg[d->page].dirty = 1; vt_tx->touched = 1; }      /* the same rows in other places: no new generation, as in vt_to_file, which follows */
+    else { vt_touch(vt_tx, d, t); if (log && vt_to_file(vt_tx, err, errlen)) return -1; }
     return vr_segs_ok(vt_tx->r, t, err, errlen) ? -1 : 0;
 }
 static int vt_logged(const char *path) { return vt_inside(path) && !vt_tx->to_file && vt_tx->r->walfd >= 0; }
-static int vt_unlog(const char *path, char *err, size_t errlen) { return vt_inside(path) ? vt_to_file(vt_tx, err, errlen) : edit_fail(err, errlen, "no change is open"); }
 static int vt_settle(const char *path, W5Many **sp, char *err, size_t errlen) {
     if (!vt_inside(path)) return edit_fail(err, errlen, "no change is open");
     if (vt_tx->to_file || vt_tx->r->walfd < 0) return 0;

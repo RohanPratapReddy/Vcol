@@ -1,11 +1,16 @@
 /* Tables that grow by many small appends: their segments are joined in steps (table/join.c) and opened when they are first used. After every few steps each value is compared with a copy in
  * memory, the ids of old rows must be what they were, the file must verify, and there must be few segments.
- *   join [HOW_MANY [SEED [ONLY]]]       ONLY: 0..23, one kind of table; 24: the rest */
+ *   join [HOW_MANY [SEED [ONLY]]]       ONLY: 0..23, one kind of table; 24: the rest, 25: single rows with a log */
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static char er[600];
 static uint64_t checks, failed, seed;
@@ -206,6 +211,68 @@ static void sorted(const char *p) {
     CHECK(size[1] < size[0] && size[2] < size[0], "the file is not smaller: %llu, %llu, %llu", (unsigned long long)size[0], (unsigned long long)size[1], (unsigned long long)size[2]);
     unmake(&c);
 }
+/* Single rows with a write-ahead log. Before every checkpoint they are joined in the log (vt_tidy in db/db.c): each used to go into the file as an image of its own, 3.5 KB for one row */
+static int64_t ask(Vdb *d, const char *q) {
+    VdbResult *r = NULL; int64_t v = INT64_MIN;
+    if (vdb_exec(d, q, NULL, 0, NULL, &r, er, sizeof er) >= 0 && r && vdb_result_rows(r) == 1) { const VdbCell *c = vdb_result_cell(r, 0, 0); v = c->type == VDB_T_INT ? c->i : c->type == VDB_T_FLOAT ? (int64_t)c->f : INT64_MIN; }
+    vdb_result_free(r);
+    return v;
+}
+static int tell(Vdb *d, const char *q) { VdbResult *r = NULL; const int rc = vdb_exec(d, q, NULL, 0, NULL, &r, er, sizeof er) < 0; vdb_result_free(r); return rc; }
+static Vdb *small_open(const char *p, int create) { VdbOpt o; memset(&o, 0, sizeof o); o.create = create; o.wait_ms = 20000; Vdb *d = NULL; return vdb_open(p, &o, &d, er, sizeof er) < 0 ? NULL : d; }
+static void small_rows(const char *p) {
+    char q[600]; int64_t sum[2] = {0, 0}, rows[2] = {0, 0};
+    remove(p);
+    Vdb *d = small_open(p, 1);
+    CHECK(d && !tell(d, "CREATE TABLE a (x bigint, s text)") && !tell(d, "CREATE TABLE b (x bigint, f double precision)") && vdb_wal(d, 1, er, sizeof er) >= 0, "a database with a log");
+    if (!d) return;
+    tell(d, "INSERT INTO a VALUES (0, 'first')"); tell(d, "INSERT INTO b VALUES (0, 0)"); rows[0] = rows[1] = 1;
+    vdb_close(d, er, sizeof er);
+    const uint64_t was = bytes_of(p);
+    if (!(d = small_open(p, 0))) { CHECK(0, "open again"); return; }
+    Vdb *other = small_open(p, 0);                                   /* reads all the time, also what is joined below */
+    for (int k = 1; k <= 330; k++) {
+        const int back = k % 50 == 0;
+        if (k % 10 == 0) tell(d, "BEGIN");
+        snprintf(q, sizeof q, "INSERT INTO a VALUES (%d, 'text %d')", k, k % 7); CHECK(!tell(d, q), "a row");
+        if (k % 5 == 0) { snprintf(q, sizeof q, "INSERT INTO b VALUES (%d, 0.5)", k * 3); CHECK(!tell(d, q), "a row"); }
+        if (k % 10 == 0) CHECK(!tell(d, back ? "ROLLBACK" : "COMMIT"), "the end of a transaction");
+        if (!back) { rows[0]++; sum[0] += k; if (k % 5 == 0) { rows[1]++; sum[1] += k * 3; } }
+        if (other && k % 40 == 0) CHECK(ask(other, "SELECT COUNT(*) FROM a") == rows[0], "another handle sees %lld rows", (long long)rows[0]);
+    }
+    for (int z = 0; z < 2; z++) {
+        CHECK(ask(d, "SELECT COUNT(*) FROM a") == rows[0] && ask(d, "SELECT SUM(x) FROM a") == sum[0] && ask(d, "SELECT COUNT(*) FROM b") == rows[1] && ask(d, "SELECT SUM(x) FROM b") == sum[1], "%s", z ? "after closing" : "the rows");
+        CHECK(ask(d, "SELECT COUNT(*) FROM a WHERE s = 'text 3' AND x % 7 <> 3") == 0, "each text is with its number");
+        if (z) break;
+        if (other) vdb_close(other, er, sizeof er);
+        CHECK(!vdb_close(d, er, sizeof er), "close");
+        CHECK(bytes_of(p) < was + (100u << 10), "330 single rows made the file %llu bytes larger", (unsigned long long)(bytes_of(p) - was));
+        if (!(d = small_open(p, 0))) { CHECK(0, "open again"); return; }
+    }
+    WJBuf rep = {0}; CHECK(!vdb_verify(d, NULL, &rep, er, sizeof er), "verify: %.*s", (int)rep.n, rep.p ? (const char *)rep.p : ""); free(rep.p); memset(&rep, 0, sizeof rep);
+    vdb_close(d, er, sizeof er);
+#ifndef _WIN32
+    for (int z = 0; z < 12; z++) {                                   /* killed at any place, most often in a checkpoint: every row that was promised is there */
+        int pp[2]; if (pipe(pp)) return;
+        fflush(stdout);
+        const pid_t c = fork();
+        if (!c) {
+            close(pp[0]);
+            for (int at = 0;;) { Vdb *h = small_open(p, 0); if (!h) _exit(1); for (int k = 0; k < 20; k++, at++) { if (tell(h, "INSERT INTO a VALUES (1000000, 'killed')") || write(pp[1], "x", 1) != 1) _exit(1); } vdb_close(h, er, sizeof er); }
+        }
+        close(pp[1]); usleep(60000 + (useconds_t)(rng() % 200000)); kill(c, SIGKILL); waitpid(c, NULL, 0);
+        int64_t told = 0; char b[4096]; ssize_t g; while ((g = read(pp[0], b, sizeof b)) > 0) told += g; close(pp[0]);
+        if (!(d = small_open(p, 0))) { CHECK(0, "open after a kill"); return; }
+        const int64_t now = ask(d, "SELECT COUNT(*) FROM a");
+        CHECK(now == rows[0] + told || now == rows[0] + told + 1, "killed: %lld rows, promised %lld", (long long)now, (long long)(rows[0] + told));
+        CHECK(told > 0, "the child wrote something"); rows[0] = now;
+        CHECK(!vdb_verify(d, NULL, &rep, er, sizeof er), "verify after a kill"); free(rep.p); memset(&rep, 0, sizeof rep);
+        vdb_close(d, er, sizeof er);
+    }
+#endif
+    static const char *const more[] = {"", ".wal", ".wal.new", ".lock", ".readers", ".readers.next", ".rows", ".db"};
+    for (size_t k = 0; k < sizeof more / sizeof *more; k++) { snprintf(q, sizeof q, "%s%s", p, more[k]); remove(q); }
+}
 int main(int argc, char **argv) {
     const int many = argc > 1 ? atoi(argv[1]) : 260; const uint64_t first = argc > 2 ? strtoull(argv[2], NULL, 10) : 1;
     const int only = argc > 3 ? atoi(argv[3]) : -1; const char *dir = getenv("TMPDIR"); char p[500], wal[520];
@@ -236,7 +303,9 @@ int main(int argc, char **argv) {
     remove(p); remove(wal);
     snprintf(p, sizeof p, "%s/join_test0.vcol", dir ? dir : "."); remove(p);
     if (only < 0 || only == 24) { groups(p); damage(p); sorted(p); }
-    remove(p); free(all);
+    remove(p);
+    if (only < 0 || only == 25) { seed = first * 1000003 + 25; snprintf(p, sizeof p, "%s/join_small.vcol", dir ? dir : "."); small_rows(p); }
+    free(all);
     printf("join: %llu checks, %llu failed\n", (unsigned long long)checks, (unsigned long long)failed);
     return failed != 0;
 }

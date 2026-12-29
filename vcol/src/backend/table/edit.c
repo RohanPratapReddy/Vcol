@@ -517,7 +517,7 @@ static inline int64_t w5set_dt_mismatch(W5Many *s, const W5In *in, uint32_t n) {
 #define CHANGES_MAX 64                                               /* change segments waiting before a change folds them in */
 static __thread int segs_join;                                       /* the same for the file in which a transaction reads its own changes */
 #define SEGS_FREE 64                                                 /* a table of a database with more segments than this, and more than one for 4 KiB, is written again as one: every reader opens all of them */
-#define SEGS_LOG 256                                                 /* a table whose changes go into the write-ahead log: joining its segments empties the log, so not at every eighth */
+#define SEGS_LOG 256                                                 /* a table whose changes go into the write-ahead log: joining its segments empties the log, so not at every eighth. Every checkpoint joins them, too (vt_tidy) */
 #define CHANGES_FREE (1ull << 20)                                    /* below this many bytes their size does not matter; above, a fifth of the file */
 
 typedef struct { const uint64_t *pos; uint64_t n; const W5In *set; uint32_t nset; } SetPart;      /* new values of these columns in these rows */
@@ -1008,12 +1008,11 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         uint64_t end = t.end;
         if (table && !lists) { end = 0; for (uint32_t k = 0; k < t.nseg; k++) end += t.seg[k].len; }       /* its share of the file */
         uint32_t each = t.ngroups ? t.nseg / t.ngroups : 0;
-        int small = ((table && !lists) || segs_join) && more && !ver && each > SEGS_FREE + end / 4096, joined = 0, bad = 0;
-        const int logged = table && vt_logged(path);
+        const int logged = table && vt_logged(path);                 /* then joining empties the log for all tables, however small this one is */
+        int small = ((table && !lists) || segs_join) && more && !ver && each > SEGS_FREE + end / 4096 && (!logged || each > SEGS_LOG), joined = 0, bad = 0;
         /* a plain file is copied for it: once in so many appends that this is at most 1 MiB for each */
         if (more && !ver && (small || (!table || lists ? each > SEGS_FREE + (end >> 20) : logged ? each > SEGS_LOG : each % 8 == 0))) {
-            if (logged) { w5box_trailer_free(&t); bad = vt_unlog(path, err, errlen) || w5box_trailer(path, &t, err, errlen); }
-            if (!bad) bad = join_small(path, &t, w, pct, &joined, err, errlen);
+            bad = join_small(path, &t, w, pct, &joined, err, errlen);
         }
         w5box_trailer_free(&t);
         if (bad) goto undo;
