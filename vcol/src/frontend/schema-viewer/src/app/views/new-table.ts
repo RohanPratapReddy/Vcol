@@ -47,7 +47,7 @@ import { DraftRow } from './draft-row';
     }
     <div class="form-foot">
       <button type="button" class="button main" [disabled]="!command().sql || busy() || !work.files.up(work.files.active())" (click)="create()">Create</button>
-      <button type="button" class="button" [disabled]="!command().sql || busy() || !work.files.up(work.files.active()) || !!work.files.active()?.far" title="Writes the command at the end of the commands of the file; it runs later" (click)="put()">Add to commands</button>
+      <button type="button" class="button" [disabled]="!command().sql || busy() || !work.files.up(work.files.active()) || !!work.files.fixed(work.files.active()!)" title="Writes the command at the end of the commands of the file; it runs later" (click)="put()">Add to commands</button>
       <button type="button" class="button" (click)="work.home()">Cancel</button>
     </div>
   `,

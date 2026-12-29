@@ -2,6 +2,7 @@ import { Component, computed, effect, inject, signal, untracked } from '@angular
 import { count, plural } from '../data/format';
 import { DUMPS, ExportDraft, ExportFormat, Exports } from '../state/exports';
 import { Places, nameProblem } from '../state/places';
+import { FAR } from '../state/servers';
 import { Workspace } from '../state/workspace';
 import { Connection, VcolError, messageOf } from '../wire/connection';
 
@@ -95,11 +96,11 @@ const KINDS: readonly (readonly [ExportFormat, string, string])[] = [
           <span>Folder</span>
           <span class="file-row">
             <span class="field file-name" [title]="places.nameOf(d.place())">{{ places.nameOf(d.place()) }}</span>
-            <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(d.place(), d.place.set.bind(d.place))">Choose</button>
+            <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(d.place(), d.place.set.bind(d.place), d.file.far ? d.file.folder - FAR : false)">Choose</button>
           </span>
         </div>
       </div>
-      <small>{{ badName() ?? 'Makes ' + d.path() + '. ' + (d.format() === 'vcol' ? 'A .vcol file that is there already is never replaced.' : 'If the file is there already, you are asked first.') }}</small>
+      <small>{{ badName() ?? 'Makes ' + d.path() + (d.file.far ? (d.place().startsWith(d.file.folder + ':') ? ' on ' + d.file.folderName : ' on this computer') : '') + '. ' + (d.format() === 'vcol' ? 'A .vcol file that is there already is never replaced.' : 'If the file is there already, you are asked first.') }}</small>
       @if (d.problem(); as p) {
         <p class="bad-text" role="alert">{{ p }}</p>
       }
@@ -115,6 +116,7 @@ export class ExportPage {
   protected readonly work = inject(Workspace);
   protected readonly places = inject(Places);
   protected readonly link = inject(Connection);
+  protected readonly FAR = FAR;
   protected readonly kinds = KINDS;
   protected readonly dumps = DUMPS;
   protected readonly d = this.exports.now;

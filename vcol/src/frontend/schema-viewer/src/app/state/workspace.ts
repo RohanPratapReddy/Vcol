@@ -8,7 +8,7 @@ import { CodeTab } from './code-tab';
 import { Edits } from './edits';
 import { Files, OpenFile } from './files';
 import { Jobs } from './jobs';
-import { Servers } from './servers';
+import { FAR, Servers } from './servers';
 
 export type PageName = 'rows' | 'columns' | 'rules' | 'storage';
 
@@ -316,6 +316,7 @@ export class Workspace {
   showSide: () => void = () => undefined;
 
   showFile(folder: number, path: string): void {
+    if (folder >= FAR) this.far.set(folder - FAR);
     this.marked.set({ folder, path });
     this.area.set('files');
   }

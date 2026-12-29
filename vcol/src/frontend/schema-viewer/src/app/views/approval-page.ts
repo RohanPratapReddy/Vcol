@@ -46,7 +46,7 @@ const GROUPS = { changed: 'Changed', new: 'New', gone: 'Gone', same: 'No change'
         <span class="mid">{{ viewedCount() }} of {{ all().length }} viewed</span>
       }
       <button type="button" class="button" (click)="work.home()">{{ approved() ? 'Close' : 'Not now' }}</button>
-      @if (!approved() && !state()?.file?.far) {
+      @if (!approved() && !fixed()) {
         <button type="button" class="button main" [disabled]="!state() || busy() || !link.ready()" (click)="approve()">{{ known() ? 'Approve this state' : 'Approve all ' + all().length }}</button>
       }
     </div>
@@ -137,15 +137,23 @@ export class ApprovalPage {
       : KINDS.map((k) => ({ name: `${k[0]!.toUpperCase()}${k.slice(1)}s`, items: this.all().filter((s) => s.program.kind === k) })).filter((g) => g.items.length),
   );
 
+  /** Why this person cannot approve them. */
+  protected readonly fixed = computed(() => {
+    const f = this.state()?.file;
+    return f ? this.work.files.fixed(f) : null;
+  });
+
   protected readonly sentence = computed(() => {
     const s = this.state();
     if (!s) return '';
-    if (s.file.far) return `These programs belong to ${s.file.folderName}. They are changed and approved on that computer; here they can only be read.`;
+    const fixed = this.fixed();
+    if (fixed) return fixed;
+    const where = s.file.far ? `on ${s.file.folderName}, for everybody who uses it` : 'on this computer';
     const n = (k: Shown['state']): number => this.all().filter((x) => x.state === k).length;
-    if (s.changes.approved) return `The programs of ${qvcol(s.file)} are approved on this computer.`;
-    if (!s.changes.known) return `${qvcol(s.file)} was made elsewhere. Read what its programs do. Until you approve, none runs, and tables with triggers cannot be changed.`;
+    if (s.changes.approved) return `The programs of ${qvcol(s.file)} are approved ${where}.`;
+    if (!s.changes.known) return `${qvcol(s.file)} was made elsewhere. Read what its programs do. Until you approve, none runs, and tables with triggers cannot be changed.${s.file.far ? ` You approve them ${where}.` : ''}`;
     const words = [[n('changed'), 'changed'], [n('new'), 'new'], [n('gone'), 'gone']].filter(([k]) => k).map(([k, w]) => `${k} ${w}`).join(', ');
-    return `${words || 'Something else than a program changed'} since you last approved. Until then none runs, and tables with triggers cannot be changed.`;
+    return `${words || 'Something else than a program changed'} since ${s.file.far ? 'they were' : 'you'} last approved. Until then none runs, and tables with triggers cannot be changed.`;
   });
 
   constructor() {

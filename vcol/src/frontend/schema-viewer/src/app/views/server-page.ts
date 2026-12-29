@@ -24,22 +24,29 @@ const reasonOf = (e: unknown): string => (e instanceof VcolError && e.quiet && !
         <label for="own-key">Your key</label>
         <span class="file-row">
           <select #k id="own-key" class="field" (change)="key.set(k.value); fresh()">
-            <option value="" [selected]="!key()">{{ servers.keys().length ? 'Choose a key' : 'There is no key yet' }}</option>
+            <option value="" [selected]="!key()">{{ was ? was.key + '.key, as it is' : servers.keys().length ? 'Choose a key' : 'There is no key yet' }}</option>
             @for (x of servers.keys(); track x.id) {
               <option [value]="x.id" [selected]="x.id === key()">{{ x.name }}.key{{ x.folder ? ', in ' + x.folder : '' }}{{ x.locked ? ', with a password' : '' }}</option>
             }
+            <option value="path:" [selected]="key() === 'path:'">Another file</option>
           </select>
           <button type="button" class="button" (click)="making.set(true)">New key</button>
         </span>
       </div>
       <small>Stays on this computer. Keys (NAME.key) in the folders that vcol app was started with are listed too.</small>
+      @if (key() === 'path:') {
+        <label>Path of the key<input #kp class="field code" type="text" spellcheck="false" autocomplete="off" placeholder="~/keys/me.key" [value]="path()" (input)="path.set(kp.value); fresh()" /></label>
+        <small>The whole path on this computer. The page never reads the key itself; only vcol app does.</small>
+        <label>Password of the key<input #kw class="field" type="password" autocomplete="off" [value]="password()" (input)="password.set(kw.value); fresh()" /></label>
+        <small>Empty when it has none. Asked for once every time vcol app is started. It is not stored.</small>
+      }
       @if (chosen(); as x) {
         @if (x.locked) {
           <label>Password of the key<input #w class="field" type="password" autocomplete="off" [value]="password()" (input)="password.set(w.value); fresh()" /></label>
           <small>Asked for once every time vcol app is started. It is not stored.</small>
         } @else {
           <p class="key-line">
-            <span>Whoever runs the server puts this line into its list of clients. With rw at the end you may also write.</span>
+            <span>Whoever runs the server puts this line into its list of clients. With rw at the end you may also write, with rwp also change, approve and run programs.</span>
             <code tabindex="0">{{ x.fingerprint }} r</code>
           </p>
         }
@@ -94,6 +101,8 @@ export class ServerPage {
   protected readonly address = signal(this.was?.address ?? '');
   protected readonly key = signal(this.was?.keyId ?? '');
   protected readonly password = signal('');
+  /** Of a key that is not in the list. */
+  protected readonly path = signal('');
   protected readonly peer = signal('');
   protected readonly peerName = signal('');
   protected readonly problem = signal<string | null>(null);
@@ -104,7 +113,7 @@ export class ServerPage {
     const made = this.made();
     return k && made?.key === k.id ? { ...k, locked: false, fingerprint: made.fingerprint } : k;
   });
-  protected readonly ready = computed(() => this.link.ready() && !this.busy() && (!!this.was || (!!this.address().trim() && !!this.key() && !!this.peer().trim())));
+  protected readonly ready = computed(() => this.link.ready() && !this.busy() && (!!this.was || (!!this.address().trim() && !!this.key() && !!this.peer().trim())) && (this.key() !== 'path:' || !!this.path().trim()));
 
   protected readonly making = signal(false);
   protected readonly keyName = signal('');
@@ -139,7 +148,7 @@ export class ServerPage {
   }
 
   private fields(): { name: string; address: string; key: string; password: string; peer: string } {
-    return { name: this.name().trim(), address: this.address().trim(), key: this.key(), password: this.password(), peer: this.peerName() ? this.peer() : this.peer().trim() };
+    return { name: this.name().trim(), address: this.address().trim(), key: this.key() === 'path:' ? `path:${this.path().trim()}` : this.key(), password: this.password(), peer: this.peerName() ? this.peer() : this.peer().trim() };
   }
 
   protected async test(): Promise<void> {
@@ -147,7 +156,7 @@ export class ServerPage {
     this.busy.set('test');
     try {
       const said = await this.link.server<{ rights: string; files: number }>('test', this.was?.no ?? 0, this.fields());
-      const may = [said?.rights.includes('r') ? 'read' : '', said?.rights.includes('w') ? 'write' : ''].filter(Boolean).join(' and ');
+      const may = [['r', 'read'], ['w', 'write'], ['p', 'change programs']].filter(([k]) => said?.rights.includes(k!)).map(([, w]) => w).join(' and ');
       this.good.set(`You may ${may} there. ${plural(said?.files ?? 0, 'file')} found.`);
     } catch (e) {
       this.problem.set(reasonOf(e));

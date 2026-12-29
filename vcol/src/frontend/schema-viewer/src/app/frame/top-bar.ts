@@ -7,6 +7,7 @@ import { Code, How } from '../state/code';
 import { Exports } from '../state/exports';
 import { Imports } from '../state/imports';
 import { Queries } from '../state/queries';
+import { Servers, savesThere } from '../state/servers';
 import { TableTab, Workspace } from '../state/workspace';
 import { messageOf } from '../wire/connection';
 import { Icon } from '../ui/icon';
@@ -93,6 +94,7 @@ export class TopBar {
   private readonly queries = inject(Queries);
   private readonly imports = inject(Imports);
   private readonly exports = inject(Exports);
+  private readonly servers = inject(Servers);
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
@@ -169,6 +171,7 @@ export class TopBar {
           item('Import', !!now, () => this.imports.open()),
           item('Export', !!now, () => this.exports.open()),
           item('Back up', !!now, () => now && this.exports.backUp(now)),
+          ...(now && savesThere(this.servers.of(now.folder)) ? [item(`Back up on ${now.folderName}`, true, () => this.exports.backUp(now, true))] : []),
           item('Run commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           { label: 'History' },
         ],
@@ -177,7 +180,7 @@ export class TopBar {
         name: 'Programs',
         items: [
           item('Show', !!now, () => this.showPrograms()),
-          ...KINDS.map((k, n) => item(`New ${k}`, !!now && !now.far && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
+          ...KINDS.map((k, n) => item(`New ${k}`, !!now && !this.work.files.fixed(now) && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
           item('Commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           item('Overview', !!now, () => this.work.area.set('overview')),
         ],

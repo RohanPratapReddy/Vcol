@@ -46,7 +46,7 @@ export class OpenFile {
     this.name = path.slice(path.lastIndexOf('/') + 1);
   }
 
-  /** It lies on a server, so its programs belong to that computer, and what is exported comes to this one. */
+  /** It lies on a server. */
   get far(): boolean {
     return this.folder >= FAR;
   }
@@ -130,6 +130,12 @@ export class Files {
   reading(f: OpenFile): string | null {
     const s = this.servers.of(f.folder);
     return s?.rights && !s.rights.includes('w') ? `Your key may only read on ${s.name}.` : null;
+  }
+
+  /** Why programs and commands of it cannot be changed, approved or run by this person; null: they can. */
+  fixed(f: OpenFile): string | null {
+    if (!f.far || this.servers.of(f.folder)?.rights.includes('p')) return null;
+    return `Your key may only read programs and commands on ${f.folderName}. Whoever runs the server can allow more, with the letter p in its list of clients.`;
   }
 
   listen(f: Listener): void {

@@ -80,6 +80,8 @@ export interface FarServer {
   /** The name of the own key, and what the service calls it. */
   readonly key: string;
   readonly keyId: string;
+  /** What both sides know, while there is a connection. 2: files can be saved there. */
+  readonly version: number;
   readonly state: number;
   readonly rights: string;
   readonly text: string;
@@ -306,7 +308,7 @@ function decodeBody(field: number, r: PbReader): Body | null {
 }
 
 function decodeServer(r: PbReader): FarServer {
-  const s = { no: 0, name: '', address: '', hidden: false, key: '', keyId: '', state: 0, rights: '', text: '', used: 0, retry: 0 };
+  const s = { no: 0, name: '', address: '', hidden: false, key: '', keyId: '', state: 0, rights: '', text: '', used: 0, retry: 0, version: 0 };
   while (r.next()) {
     if (r.field === 1) s.no = r.number;
     else if (r.field === 2) s.name = r.text;
@@ -319,6 +321,7 @@ function decodeServer(r: PbReader): FarServer {
     else if (r.field === 9) s.used = Number(r.signed);
     else if (r.field === 10) s.retry = r.number;
     else if (r.field === 12) s.keyId = r.text;
+    else if (r.field === 14) s.version = r.number;
   }
   return s;
 }

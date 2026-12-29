@@ -12,7 +12,9 @@ export interface Server extends FarServer {
 }
 
 export const stateWords = (s: Server): string => ['off', 'connecting', 'connected', 'trying', 'refused', 'needs a password'][s.state] ?? '';
-export const rightWords = (s: Server): string => [s.rights.includes('r') ? 'read' : '', s.rights.includes('w') ? 'write' : ''].filter(Boolean).join(', ');
+export const rightWords = (s: Server): string => [s.rights.includes('r') ? 'read' : '', s.rights.includes('w') ? 'write' : '', s.rights.includes('p') ? 'programs' : ''].filter(Boolean).join(', ');
+/** Exports and copies can be made in its folders. */
+export const savesThere = (s: Server | null): boolean => !!s && s.state === SERVER.READY && s.version >= 2 && s.rights.includes('w');
 
 /** The servers of this person. Their keys and passwords stay in the service. */
 @Injectable({ providedIn: 'root' })

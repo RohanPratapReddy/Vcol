@@ -7,8 +7,8 @@ import { Servers } from './servers';
 export interface Choosing {
   readonly place: string;
   readonly done: (place: string) => void;
-  /** Also folders of servers. */
-  readonly far: boolean;
+  /** Also folders of servers; a number: only those of this one. */
+  readonly far: boolean | number;
 }
 
 export interface Place {
@@ -47,17 +47,17 @@ export class Places {
     this.inside.set(found.flat());
   }
 
-  /** The folder of an open file; from then on it is in the list. What comes from a server goes to this computer. */
-  beside(f: OpenFile): string {
-    if (f.far) return '0:';
+  /** The folder of an open file; from then on it is in the list. What comes from a server goes to this computer, unless `there`. */
+  beside(f: OpenFile, there = false): string {
+    if (f.far && !there) return '0:';
     const at = f.path.lastIndexOf('/');
     const key = `${f.folder}:${at < 0 ? '' : f.path.slice(0, at)}`;
-    if (!untracked(this.all).some((p) => p.key === key)) this.more.update((all) => [...all, { key, name: f.place }]);
+    if (!f.far && !untracked(this.all).some((p) => p.key === key)) this.more.update((all) => [...all, { key, name: f.place }]);
     return key;
   }
 
   /** Asks for a folder, also for one far below. */
-  choose(place: string, done: (place: string) => void, far = false): void {
+  choose(place: string, done: (place: string) => void, far: boolean | number = false): void {
     this.choosing.set({ place, done, far });
   }
 

@@ -139,7 +139,9 @@ export class FilesPage {
         this.shelves.update((all) => all.filter((x) => x.folder < FAR || (s && x.folder === FAR + s.no)));
         if (!s || !name) return;
         const here = this.shelves().find((x) => x.folder === FAR + s.no);
-        if (state === SERVER.READY || (!here && state === SERVER.OFF)) void this.go(FAR + s.no, here?.path ?? '');
+        const m = this.work.marked();
+        const at = m?.folder === FAR + s.no ? m.path.slice(0, Math.max(0, m.path.lastIndexOf('/'))) : null;
+        if (state === SERVER.READY || (!here && state === SERVER.OFF)) void this.go(FAR + s.no, at ?? here?.path ?? '', at !== null || !!here?.all);
         else this.put({ folder: FAR + s.no, name, path: here?.path ?? '', entries: here?.entries ?? [], problem: state === SERVER.COMES ? 'Connecting.' : (s.text || `Not connected to ${name}.`), all: false });
       });
     });

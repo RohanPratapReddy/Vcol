@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { Places } from '../state/places';
-import { FAR, Servers } from '../state/servers';
+import { FAR, Servers, savesThere } from '../state/servers';
 import { Dialog } from '../ui/dialog';
 import { Icon } from '../ui/icon';
 import { Connection, VcolError, messageOf } from '../wire/connection';
@@ -53,7 +53,7 @@ export class FolderWindow {
   protected readonly problem = signal<string | null>(null);
   protected readonly roots = computed(() => [
     ...this.link.folders().map((name, k) => ({ key: `${k}:`, name })),
-    ...(this.places.choosing()?.far ? this.servers.all().filter((s) => s.state !== SERVER.READY || s.rights.includes('w')).map((s) => ({ key: `${FAR + s.no}:`, name: s.name, far: true })) : []),
+    ...(this.places.choosing()?.far ? this.servers.all().filter((s) => (this.places.choosing()?.far === s.no ? savesThere(s) : this.places.choosing()?.far === true && (s.state !== SERVER.READY || s.rights.includes('w')))).map((s) => ({ key: `${FAR + s.no}:`, name: s.name, far: true })) : []),
   ]);
   protected readonly crumbs = computed(() => {
     const key = this.at();

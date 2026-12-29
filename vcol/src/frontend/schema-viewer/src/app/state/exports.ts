@@ -5,6 +5,7 @@ import { CODE, Connection, VcolError } from '../wire/connection';
 import type { OpenFile } from './files';
 import { Job, JobNote, Jobs, soon } from './jobs';
 import { Places } from './places';
+import { FAR } from './servers';
 import { Workspace } from './workspace';
 
 export type ExportFormat = 'csv' | 'jsonl' | 'xlsx' | 'vcol' | 'dump';
@@ -114,7 +115,7 @@ export class Exports {
     });
     this.jobs.kinds.set('backup', {
       said: words,
-      after: (j) => (j.state() === 'done' ? show(j.note) : { word: 'Start again', run: () => void this.fileOf(j).then((f) => f && this.backUp(f)) }),
+      after: (j) => (j.state() === 'done' ? show(j.note) : { word: 'Start again', run: () => void this.fileOf(j).then((f) => f && this.backUp(f, (j.note.data as ExportData).to.folder >= FAR)) }),
       done: () => void this.places.look(),
     });
   }
@@ -227,15 +228,15 @@ export class Exports {
     if (!quick || job.state() === 'done') this.work.area.set('jobs');
   }
 
-  /** The whole file as another .vcol beside it. */
-  backUp(f: OpenFile): void {
+  /** The whole file as another .vcol: beside it, or from a server to this computer. `there`: beside it on the server. */
+  backUp(f: OpenFile, there = false): void {
     const day = new Date();
     const date = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
     const stem = `${f.name.replace(/\.vcol$/i, '')}-${date}`;
-    const place = this.places.beside(f);
+    const place = this.places.beside(f, there);
     this.jobs.start(f, {
       kind: 'backup',
-      name: `Back up ${f.name}`,
+      name: `Back up ${f.name}${there ? ` on ${f.folderName}` : ''}`,
       nothing: 'No copy was made.',
       work: async (j) => {
         for (let k = 1; ; k++) {
