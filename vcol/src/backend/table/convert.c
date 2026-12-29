@@ -455,7 +455,7 @@ static int w5_dump_go(W5Many *s, const char *const *columns, uint32_t k, const u
         sc->end = total;
         if (rows) { sc->ids = (uint64_t *)box_xmalloc(total * 8); memcpy(sc->ids, rows, total * 8); }
     }
-    uint64_t n;
+    uint64_t n, did = 0;
     while (sc && (more = w5scan_next(sc, v, &n, err, errlen)) == 1) {
         for (uint64_t at = 0; at < n; at++) {
             if (jsonl) wjb_put(&o, "{", 1);
@@ -485,6 +485,7 @@ static int w5_dump_go(W5Many *s, const char *const *columns, uint32_t k, const u
         }
         for (uint32_t c = 0; c < nc; c++) w5v_free(&v[c]);
         if (ferror(out)) break;
+        if (v9_step(did += n, total)) { more = 0; rc = conv_fail(err, errlen, "stopped"); break; }
     }
     if (more < 0) rc = -1;
     if (o.n) fwrite(o.p, 1, o.n, out);

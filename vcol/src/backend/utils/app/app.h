@@ -2,9 +2,10 @@
  * It has no logic of its own: questions go to vdb_exec and vdb_do, and nothing is stored.
  *
  * WHO MAY. Only 127.0.0.1. Host and Origin have to be exactly this service, so no other website reaches it, also not by tricks with names. The first page needs the code from the address, which counts once
- * and for 30 seconds; it then gets a secret for this run. Files: only .vcol and .vcolx below the folders that were named at the start, without links and hidden names; commands cannot name files.
+ * and for 30 seconds; it then gets a secret for this run. Files: only .vcol and .vcolx below the folders that were named at the start, without links and hidden names; commands cannot name files. Exports (work.c) make only
+ * .csv, .jsonl, .xlsx, .vcol, .sql and .redis there, and replace one only when the page says so; a .vcol never.
  *
- * THREADS. One for each page. Each open file has two more, made when they are first needed: one reads, one changes, each with a handle of its own, so reading never waits for a change. Everybody sleeps
+ * THREADS. One for each page. Each open file has three more, made when they are first needed: one reads, one changes, one does long work, each with a handle of its own, so reading never waits for a change. Everybody sleeps
  * when nothing is asked; only a file that is being looked at is asked twice a second whether somebody has changed it. */
 #ifndef VCOL_APP_H
 #define VCOL_APP_H

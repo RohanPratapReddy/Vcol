@@ -655,7 +655,277 @@ def texts(d):
     s.end()
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends)}
+def works(d):                            # long work: files in and out, and stopped
+    global check_all
+    TAKE, PART, WORK = 20, 21, 22
+    s = Service(d)
+    p = Page(s)
+    p.open("w.vcol", create=True)
+    left = lambda: sorted(x for x in os.listdir(d) if ".take-" in x or ".tmp" in x)
+
+    def done(answer):
+        v = one(answer[-1], 10, b"")
+        return zag(one(v, 1, 0)), json.loads(one(v, 2, b"null") or b"null")
+
+    def send(name, data, cut=1 << 20):
+        k = done(p.ask(TAKE, (1, p.file), (2, name), (3, len(data))))[0]
+        for z in range(0, len(data), cut):
+            p.ask(PART, (1, p.file), (2, k), (3, data[z:z + cut]))
+        return k
+
+    def work(what, take=0, path=None, wait=True, **j):
+        no = p.send(WORK, (1, p.file), (2, what), (3, take), (4, json.dumps(j)), *([(5, 0), (6, path)] if path else []))
+        return done(p.wait(no))[1] if wait else no
+
+    def bad(code, *a, **k):
+        try:
+            work(*a, **k)
+        except Fail as e:
+            assert e.code == code and d not in str(e), e
+            return e
+        raise AssertionError("it went through")
+    text = lambda name: open(os.path.join(d, name), encoding="utf-8").read()
+    ids = lambda t="t": [x[0] for x in p.sql("SELECT id FROM %s ORDER BY id" % t)]
+    # looked at, and into a new table under other names
+    csv = "id,name,price,day\n1,Ann,1.5,2026-01-02\n2,\"B, ob\",,2026-01-03\n3,=1+1,2.25,2026-01-04\n".encode()
+    k = send("people.csv", csv, 7)
+    r = work("look", k)
+    assert r["format"] == "csv" and r["rows"] == 3 and [c["name"] for c in r["columns"]] == ["id", "name", "price", "day"] and r["columns"][1]["first"] == "Ann" and r["columns"][0]["type"][0] == "i", r
+    cols = [{"from": "id", "to": "id"}, {"from": "name", "to": "who"}, {"from": "price", "to": "price"}]
+    assert work("import", k, database="main", table="t", new=True, columns=cols)["rows"] == 3
+    assert p.sql("SELECT * FROM t ORDER BY id")[1] == (2, "B, ob", None), p.sql("SELECT * FROM t")
+    assert bad(-3, "import", k, database="main", table="t", new=True, columns=cols)
+    # added, replaced by the key, and one bad row adds nothing
+    p.sql("CREATE TABLE k (id INT PRIMARY KEY, v INT CHECK (v > 0), more TEXT DEFAULT 'x')", CHANGE)
+    both = [{"from": "id", "to": "id"}, {"from": "v", "to": "v"}]
+    work("import", send("a.csv", b"id,v\n1,1\n2,2\n"), database="main", table="k", columns=both)
+    k = send("b.jsonl", b'{"id":2,"v":20}\n{"id":3,"v":30}\n')
+    e = bad(e_code(p, "INSERT INTO k VALUES (2, 1, 'x')"), "import", k, database="main", table="k", columns=both)
+    assert e.rows and e.rows["faults"][0]["given"] == 0 and ids("k") == [1, 2], (e, e.rows)
+    work("import", k, database="main", table="k", columns=both, key="id")
+    assert p.sql("SELECT id, v FROM k ORDER BY id") == [(1, 1), (2, 20), (3, 30)]
+    e = bad(e_code(p, "INSERT INTO k VALUES (9, -1, 'x')"), "import", send("c.csv", b"id,v\n8,1\n9,-5\n"), database="main", table="k", columns=both)
+    assert e.rows["faults"][0]["given"] == 1 and ids("k") == [1, 2, 3], e.rows
+    try:
+        work("import", send("d.csv", b"id,v\n8,1\n9,many\n"), database="main", table="k", columns=both)
+        raise AssertionError("it went through")
+    except Fail as e:
+        assert e.rows["faults"][0]["given"] == 1 and e.rows["faults"][0]["values"] == {"v": "many"} and ids("k") == [1, 2, 3], (e, e.rows)
+    # out
+    out = dict(database="main", table="t")
+    assert work("export", path="t.csv", format="csv", **out)["rows"] == 3 and text("t.csv").splitlines()[0] == "id,who,price" and "\n3,=1+1," in text("t.csv")
+    assert bad(-3, "export", path="t.csv", format="csv", **out)
+    work("export", path="t.csv", format="csv", replace=True, escape=True, columns=["who", "id"], where="id > 1", **out)
+    assert not os.path.exists(os.path.join(d, "t.csv.lock"))
+    assert text("t.csv").splitlines() == ["who,id", '"B, ob",2', "'=1+1,3"], text("t.csv")
+    work("export", path="t.jsonl", format="jsonl", **out)
+    assert [json.loads(x)["id"] for x in text("t.jsonl").splitlines()] == [1, 2, 3]
+    assert work("export", path="q.jsonl", format="jsonl", database="main", sql="SELECT id * 2 AS two FROM t WHERE id < 3 ORDER BY id")["rows"] == 2
+    assert [json.loads(x) for x in text("q.jsonl").splitlines()] == [{"two": 2}, {"two": 4}], text("q.jsonl")
+    work("export", path="none.csv", format="csv", where="id > 100", **out)
+    assert text("none.csv").splitlines() == ["id,who,price"], text("none.csv")
+    work("export", path="t.xlsx", format="xlsx", **out)
+    k = send("t.xlsx", open(os.path.join(d, "t.xlsx"), "rb").read())
+    r = work("look", k)
+    assert r["format"] == "xlsx" and r["rows"] == 3 and len(r["sheets"]) == 1, r
+    work("export", path="t.vcol", format="vcol", **out)
+    work("backup", path="copy.vcol")
+    bad(-3, "backup", path="copy.vcol")
+    size = os.path.getsize(os.path.join(d, "w.vcol"))
+    for path in ("w.vcol", "t.vcol"):    # never a .vcol, also when it is asked for
+        bad(-4, "export", path=path, format="vcol", replace=True, **out)
+    assert os.path.getsize(os.path.join(d, "w.vcol")) == size
+    for path in ("../x.csv", ".x.csv", "/x.csv", "x.sh", "x.vcol"):
+        try:
+            work("export", path=path, format="csv", **out)
+            raise AssertionError(path)
+        except Fail:
+            pass
+    # a dump: out, looked at, and in under another name
+    work("export", path="d.sql", format="postgres", database="main", all=True)
+    k = send("d.sql", open(os.path.join(d, "d.sql"), "rb").read())
+    r = work("look", k)
+    assert r["format"] == "dump" and sorted(t["name"] for t in r["databases"][0]["tables"]) == ["k", "t"], r
+    assert len(p.sql("SELECT table_name FROM information_schema.tables WHERE table_schema = 'old'")) == 0
+    work("import", k, format="postgres", database="old")
+    assert ids("old.k") == [1, 2, 3] and ids("old.t") == [1, 2, 3]
+    assert work("verify") is not None
+    work("vacuum")
+    # a view, a table in partitions, every type, and a sheet that comes back
+    p.sql("CREATE VIEW few AS SELECT id, who FROM t WHERE id < 3; CREATE TABLE parts (id INT, y INT) PARTITION BY RANGE (y) STEP 10; INSERT INTO parts SELECT x, x FROM generate_series(1, 50) AS g(x)", CHANGE)
+    for f in ("csv", "jsonl", "xlsx", "vcol", "postgres", "sqlite", "mysql"):
+        end = "sql" if f in ("postgres", "sqlite", "mysql") else f
+        assert work("export", path="few_%s.%s" % (f, end), format=f, database="main", table="few")["rows"] == 2, f
+        assert work("export", path="parts_%s.%s" % (f, end), format=f, database="main", table="parts")["rows"] == 50, f
+    redis = b"".join(b"*3\r\n$3\r\nSET\r\n$2\r\nk%d\r\n$1\r\nv\r\n" % x for x in range(2))
+    mongo = b'{"_id": 1, "who": "Ann"}\n{"_id": 2, "who": "Bo"}\n'
+    for f, data in [(f, open(os.path.join(d, "few_%s.sql" % f), "rb").read()) for f in ("postgres", "sqlite", "mysql")] + [("redis", redis), ("mongo", mongo)]:      # and in again
+        k = send("people.json" if f == "mongo" else "back", data)
+        x = work("look", k, format=f)["databases"][0]["tables"]
+        assert [t["rows"] for t in x] == [2], (f, x)
+        work("import", k, format=f, database="back_" + f)
+        assert len(p.sql('SELECT * FROM back_%s."%s"' % (f, x[0]["name"]))) == 2, f
+        work("leave", k)
+    work("export", path="folder", format="mongo", database="main", table="t")
+    assert os.path.isdir(os.path.join(d, "folder")), os.listdir(d)
+    p.sql("CREATE TABLE bare (\"a b\" INT, c TEXT); CREATE TABLE bareparts (id INT, y INT) PARTITION BY RANGE (y) STEP 10", CHANGE)      # no rows yet
+    work("export", path="all.xlsx", format="xlsx", database="main", all=True)
+    k = send("all.xlsx", open(os.path.join(d, "all.xlsx"), "rb").read())
+    sheets = work("look", k)["sheets"]
+    names = [x if isinstance(x, str) else x["name"] for x in sheets]
+    assert {"k", "t", "bare", "bareparts"} <= set(names), sheets
+    assert [x["name"] for x in work("look", k, sheet="bare")["columns"]] == ["a b", "c"]
+    assert work("look", k, sheet="k")["rows"] == 3
+    work("import", k, database="main", table="again", new=True, sheet="k", columns=both)
+    assert ids("again") == [1, 2, 3]
+    work("leave", k)
+    # stopped: nothing is there. What waits can be taken out
+    check_all = False
+    n = 1500000
+    big = ("id,v,name\n" + "".join("%d,%d,row %d of many\n" % (x, x % 977, x * 7919 % n) for x in range(n))).encode()
+    all3 = both + [{"from": "name", "to": "name"}]
+    k = send("big.csv", big)
+    before = p.sql("SELECT count(*) FROM k")
+    t = time.monotonic()
+    a = work("import", k, wait=False, database="main", table="big", new=True, columns=all3)
+    b = work("verify", wait=False)
+    p.ask(CANCEL, (1, b))
+    time.sleep(0.1)
+    p.ask(CANCEL, (1, a))
+    for no in (a, b):
+        try:
+            p.wait(no)
+            raise AssertionError("it was not stopped")
+        except Fail as e:
+            assert "stopped" in str(e), e
+    print("        stopped after %.2f s" % (time.monotonic() - t))
+    assert not p.sql("SELECT table_name FROM information_schema.tables WHERE table_name = 'big'") and p.sql("SELECT count(*) FROM k") == before
+    ends = {}
+    for k10 in range(0, 60, 6):          # at any moment: what is said is what is there
+        a = work("import", k, wait=False, database="main", table="cut%d" % k10, new=True, columns=all3)
+        time.sleep(k10 / 100)
+        p.ask(CANCEL, (1, a))
+        t = time.monotonic()
+        try:
+            p.wait(a)
+            there = 1
+        except Fail as e:
+            assert "stopped" in str(e), e
+            there = 0
+            ends[k10 * 10] = round(1000 * (time.monotonic() - t))
+        assert len(p.sql("SELECT table_name FROM information_schema.tables WHERE table_name = 'cut%d'" % k10)) == there
+        if there:
+            p.sql("DROP TABLE cut%d" % k10, CHANGE)
+    print("        ms from the stop to the end, by the moment of the stop:", ends)
+    assert len(ends) > 2 and max(ends.values()) < 1500, ends
+    # a reader is not held up, and it is told how far it is
+    t = time.monotonic()
+    a = work("import", k, wait=False, database="main", table="big", new=True, columns=all3)
+    p.sql("SELECT count(*) FROM k")
+    quick = time.monotonic() - t
+    p.wait(a)
+    print("        %d rows in %.2f s, a question meanwhile %.3f s" % (n, time.monotonic() - t, quick))
+    assert p.sql("SELECT count(*) FROM big") == [(n,)]
+    no = work("export", path="big.csv", wait=False, format="csv", database="main", table="big")
+    said = [one(m, 20) for m in p.wait(no)]
+    at = [one(x, 2, 0) for x in said if x is not None and one(x, 1) == b"write"]
+    assert at == sorted(at) and any(0 < x < n for x in at), at
+    assert open(os.path.join(d, "big.csv"), "rb").read() == big
+    no = work("export", path="half.csv", wait=False, format="csv", database="main", table="big")
+    time.sleep(0.2)
+    p.ask(CANCEL, (1, no))
+    try:
+        p.wait(no)
+        raise AssertionError("it was not stopped")
+    except Fail as e:
+        assert "stopped" in str(e), e
+    assert not os.path.exists(os.path.join(d, "half.csv"))
+    check_all = True
+    # what is not whole is not read, and nothing is left behind
+    fails(-11, p.ask, TAKE, (1, p.file), (2, "x.csv"), (3, 100))      # so many at once, no more
+    work("leave", k)
+    bad(-2, "look", k)
+    k = done(p.ask(TAKE, (1, p.file), (2, "x.csv"), (3, 100)))[0]
+    p.ask(PART, (1, p.file), (2, k), (3, b"id\n1\n"))
+    bad(-2, "look", k)
+    fails(e_code(p, None), p.ask, PART, (1, p.file), (2, k), (3, b"y" * 200))
+    fails(-11, p.ask, TAKE, (1, p.file), (2, "x.csv"), (3, 5 << 30))
+    assert left(), "the files that came in lie beside the database"
+    p.ask(CLOSE, (1, p.file))
+    t = time.monotonic()
+    while left() and time.monotonic() - t < 10:
+        time.sleep(0.05)
+    assert not left(), left()
+    s.end()
+
+
+def limits(d):                           # long work has the rights of who is signed in
+    WORK = 22
+    s = Service(d)
+    p = Page(s)
+    p.open("g.vcol", create=True)
+    p.sql("CREATE TABLE open (id INT); INSERT INTO open VALUES (1), (2); CREATE TABLE secret (id INT); INSERT INTO secret VALUES (7); CREATE DATABASE other; CREATE TABLE other.o (id INT)", CHANGE)
+    p.sql("CREATE USER boss PASSWORD 'long enough 1'; GRANT ALL, GRANT ON * TO boss", CHANGE)
+    p.sql("CREATE USER ann PASSWORD 'long enough 2'; GRANT SELECT ON open TO ann", CHANGE)
+    r = subprocess.run([VCOL, "sql", os.path.join(d, "g.vcol"), "SET RIGHTS passwords"], capture_output=True, text=True)
+    assert not r.returncode, r.stderr
+    p.close()
+
+    def page(user, word):
+        q = Page(s, secret=p.secret)
+        q.open("g.vcol")
+        for change in (0, 1):
+            q.ask(DO, (1, q.file), (2, 29), (3, user), (4, word), (5, change))
+        return q
+
+    def work(q, what, path=None, take=0, **j):
+        v = one(q.wait(q.send(WORK, (1, q.file), (2, what), (3, take), (4, json.dumps(j)), *([(5, 0), (6, path)] if path else [])))[-1], 10, b"")
+        return json.loads(one(v, 2, b"null") or b"null")
+
+    def send(q, name, data):
+        k = zag(one(one(q.ask(20, (1, q.file), (2, name), (3, len(data)))[-1], 10), 1))
+        q.ask(21, (1, q.file), (2, k), (3, data))
+        return k
+    csv, both = b"id\n9\n", [{"from": "id", "to": "id"}]
+    q = page("ann", "long enough 2")
+    assert work(q, "export", "ann.csv", format="csv", database="main", table="open")["rows"] == 2
+    assert work(q, "export", "ann.sql", format="postgres", database="main", table="open")["rows"] == 2
+    assert b"secret" not in open(os.path.join(d, "ann.sql"), "rb").read()
+    no = [dict(format=f, database="main", table="secret") for f in ("csv", "vcol", "postgres", "xlsx")] + [dict(format=f, database="main", all=True) for f in ("vcol", "postgres", "xlsx")]
+    no += [dict(format="csv", database="main", table="secret", where="id > 0"), dict(format="csv", database="main", sql="SELECT * FROM secret"), dict(format="csv", database="main", table="open", where="id IN (SELECT id FROM secret)")]
+    for j in no:
+        path = "no." + {"postgres": "sql"}.get(j["format"], j["format"])
+        fails(-4, lambda: work(q, "export", path, **j))
+        assert not os.path.exists(os.path.join(d, path)), j
+    fails(-4, work, q, "backup", "no.vcol")
+    fails(-4, lambda: work(q, "import", take=send(q, "a.csv", csv), database="main", table="open", columns=both))
+    fails(-4, lambda: work(q, "import", take=send(q, "a.csv", csv), database="main", table="mine", new=True, columns=both))
+    fails(-4, lambda: work(q, "import", take=send(q, "a.sql", b"CREATE TABLE z (id INT);\nINSERT INTO z VALUES (1);\n"), database="z"))
+    q.close()
+    q = Page(s, secret=p.secret)         # nobody is signed in
+    q.open("g.vcol")
+    fails(-4, lambda: work(q, "export", "no.csv", format="csv", database="main", table="open"))
+    fails(-4, work, q, "backup", "no.vcol")
+    q.close()
+    q = page("boss", "long enough 1")
+    work(q, "import", take=send(q, "a.csv", csv), database="main", table="open", columns=both)
+    work(q, "backup", "all.vcol")
+    assert q.sql("SELECT id FROM open ORDER BY id") == [(1,), (2,), (9,)]
+    print("        in the folder:", sorted(os.listdir(d)))
+    s.end()
+
+
+def e_code(p, sql):                      # what the engine itself says of it
+    if sql is None:
+        return -1
+    try:
+        p.sql(sql, CHANGE)
+    except Fail as e:
+        return e.code
+    raise AssertionError("it went through")
+
+
+TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

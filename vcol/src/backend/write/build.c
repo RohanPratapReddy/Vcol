@@ -2505,6 +2505,7 @@ static int w5b_table(W5B *b, const W5In *in, uint32_t n, int collection, uint32_
         if (!added) { w5map_free(&names); return bld_fail(b, "column '%.*s' is given twice", (int)c->name_len, c->name); }
         At at = {c->name, c->name_len, W5_NONE, b->root, W5R_VALUES};
         int i = column_in(b, c, &at);
+        if (i >= 0 && v9_step(0, 0)) i = bld_fail(b, "stopped");
         if (i < 0) { w5map_free(&names); return -1; }
         b->number[b->nnumber++] = (uint32_t)i;
     }

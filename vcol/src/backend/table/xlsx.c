@@ -635,7 +635,7 @@ static int w5_xlsx_sheet_go(W5Xlsx *x, const char *name, W5Many *s, const char *
                 if (j[q].bad == 2) { uint32_t l; const uint8_t *nm = w5set_col_name(s, col[j[q].n], &l); rc = conv_fail(err, errlen, "row %llu of column '%.*s' has a text of more than 32767 characters, the most that a cell of Excel holds", (unsigned long long)(x->done + j[q].first), (int)l, (const char *)nm); }
                 else rc = xw_job(x, &j[q], err, errlen);
             }
-            at += now; x->on += now;
+            at += now; x->on += now; if (!rc && v9_step(x->done + at, total)) rc = conv_fail(err, errlen, "stopped");
         }
         x->done += n; for (uint32_t c = 0; c < nc; c++) w5v_free(&v[c]);
         if (!rc && (more = w5scan_next(sc, v, &n, err, errlen)) < 0) rc = -1;

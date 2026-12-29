@@ -53,6 +53,21 @@ int vdb_excel_in(const char *book, const char *dst, const VdbExcel *o, WJBuf *re
     if (report) vu_s(report, "]}");
     free(l.p); wj_free(&j); return rc;
 }
+static int ve_none(void *arg, uint64_t row, uint32_t col, W5XlCell *o) { (void)arg; (void)row; (void)col; (void)o; return 0; }
+/* a table without rows: a sheet with the names of its columns. *n: how many */
+static int ve_empty(Vdb *d, W5Xlsx *x, const char *table, const char *const *columns, uint32_t ncolumns, uint32_t *n, char *err, size_t errlen) {
+    WJBuf q = {0}; VdbResult *s = NULL; const char *t;
+    vu_s(&q, "SELECT "); if (!ncolumns) vu_s(&q, "*");
+    for (uint32_t k = 0; k <= ncolumns; k++) {
+        if (k == ncolumns) vu_s(&q, " FROM "); else if (k) vu_s(&q, ",");
+        vu_s(&q, "\""); for (t = k < ncolumns ? columns[k] : table; *t; t++) { if (*t == '"') vu_s(&q, "\""); wjb_put(&q, t, 1); } vu_s(&q, "\"");
+    }
+    vu_s(&q, " LIMIT 0"); wjb_put(&q, "", 1);
+    int rc = vdb_query(d, (const char *)q.p, NULL, 0, &s, err, errlen); free(q.p); if (rc) return rc;
+    *n = vdb_result_cols(s); const char **name = (const char **)edit_xcalloc((*n + 1ull) * sizeof *name); for (uint32_t c = 0; c < *n; c++) name[c] = vdb_result_name(s, c);
+    if (w5_xlsx_cells(x, table, name, *n, 0, ve_none, NULL, err, errlen)) rc = vu_classify(0, err);
+    free(name); vdb_result_free(s); return rc;
+}
 int vdb_excel_out(const char *src, const char *book, const VdbExcel *o, WJBuf *report, char *err, size_t errlen) {
     VdbOpt p; Vdb *d = NULL; VuStage g; W5Xlsx *x = NULL; WJBuf l = {0}, q = {0}; WJDoc j, y; int staged = 0; memset(&p, 0, sizeof p); p.read_only = 1; wj_init(&j); wj_init(&y);
     const int plain = vdb_is(src) != 1 && !pt_named(src); int rc = 0; char *stem = NULL;
@@ -78,7 +93,7 @@ int vdb_excel_out(const char *src, const char *book, const VdbExcel *o, WJBuf *r
         for (uint64_t z = 0; !rc && z < m; z++) {
             char *part = NULL; if (parts) { (void)ve_member(&y, c, "name", &part, NULL); c = wj_next(&y, c); }
             char *path = plain ? v9_strdup(src) : vdb_address(src, vdb_using(d), part ? part : name); int64_t left = o->limit ? (int64_t)(o->limit > rows ? o->limit - rows : 0) : -1;
-            if ((m > 1 || !plain) && vdb_rows(d, part ? part : name, err, errlen) == 0 && (z + 1 < m || !first)) { free(path); free(part); continue; }      /* an empty partition */
+            if ((m > 1 || !plain) && vdb_rows(d, part ? part : name, err, errlen) == 0) { if (z + 1 == m && first) rc = ve_empty(d, x, name, o->columns, o->ncolumns, &cols, err, errlen); free(path); free(part); continue; }      /* an empty partition, or nothing at all */
             W5Many *s = w5set_open(path, 2, err, errlen);
             if (!s || w5_xlsx_sheet(x, first ? name : NULL, s, o->ncolumns ? o->columns : NULL, o->ncolumns, NULL, 0, left, err, errlen)) rc = vu_classify(0, err);
             else { const uint64_t have = w5set_rows(s); rows += left >= 0 && have > (uint64_t)left ? (uint64_t)left : have; cols = o->ncolumns ? o->ncolumns : w5set_ncols(s); first = 0; }

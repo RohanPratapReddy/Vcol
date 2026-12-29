@@ -387,6 +387,11 @@ void w5_blake2b(uint8_t *out, size_t outlen, const uint8_t *key, size_t keylen, 
     memcpy(out, full, outlen);
 }
 
+/* ---- long work: whoever started it can be told how far it is and can have it ended. It belongs to the thread that does the work; without it nothing is told */
+typedef struct { const volatile int *stop; void (*tell)(void *ctx, uint64_t done, uint64_t total); void *ctx; } V9Work;      /* rows; total 0: not known */
+static V9_THREAD_LOCAL V9Work *v9_work;
+static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w) return 0; if (w->tell) w->tell(w->ctx, done, total); return v9_told(w->stop); }      /* 1: end it */
+
 /* ---- options */
 const double W5_NS[256] = {[V5_ZSTD] = 1.0, [V5_ANS] = 5.5, [V5_MARKOV] = 6.5, [V5_PLANES] = .4, [V5_DELTA] = .5, [V5_ADD] = .1, [V5_DICT] = .3, [V5_BITS] = .25,
                            [V5_RUNS] = .4, [V5_PREDICT] = 1.0, [V5_SCALE] = .3, [V5_GSRVQ] = 10.0, [V5_HUFFMAN] = 1.3, [V5_RANGE] = 31.0, [V5_COPY] = .5,

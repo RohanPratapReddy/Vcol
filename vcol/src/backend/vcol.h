@@ -470,6 +470,7 @@ static inline int v9_funlock(int fd) {
 static inline int v9_fsync(int fd) { return _commit(fd); }
 static inline void v9_fsync_dir(const char *dir) { (void)dir; }              /* NTFS journals the directory entry */
 static inline int v9_mkdir(const char *dir) { if (dir[0] && dir[1] == ':' && !dir[2]) { errno = EEXIST; return -1; } return _mkdir(dir); }      /* "C:" is there, whatever Windows says */
+static inline int v9_mkdir_own(const char *dir) { return v9_mkdir(dir); }
 static inline int v9_link(const char *from, const char *to) {
     if (CreateHardLinkA(to, from, NULL)) return 0;
     DWORD e = GetLastError();
@@ -665,6 +666,7 @@ static inline void v9_fsync_dir(const char *dir) {
     if (fd >= 0) { fsync(fd); close(fd); }
 }
 static inline int v9_mkdir(const char *dir) { return mkdir(dir, 0777); }
+static inline int v9_mkdir_own(const char *dir) { return mkdir(dir, 0700); }      /* for nobody else */
 static inline int v9_link(const char *from, const char *to) { return link(from, to); }
 static inline char *v9_realpath(const char *path, char *out) { return realpath(path, out); }
 static inline int v9_pid_gone(long pid) { return kill((pid_t)pid, 0) != 0 && errno == ESRCH; }

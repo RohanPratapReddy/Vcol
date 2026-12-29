@@ -3527,6 +3527,7 @@ static int vd_fresh(Vdb *d, char *err, size_t errlen) {
     return 0;
 }
 static int vd_leave(Vdb *d, W5Lock *l, int rc, char *err, size_t errlen) {
+    if (!rc && v9_step(0, 0)) rc = vu_fail(err, errlen, VU_E_OTHER, "stopped");      /* the last moment: from here on it is there for everybody */
     int m = -1;
     if (d->in && d->now) { m = l->mutex; l->mutex = -1; }            /* the transaction keeps it */
     uint64_t size = vt_tx->r ? vt_tx->r->end : 0;
@@ -5905,6 +5906,7 @@ out:
 static int cv_row_done(Cv *c, CvTab *t) {
     if (c->pass == 1) { t->rows++; return VU_OK; }
     t->again++;
+    if (!(t->again & 16383) && v9_step(t->again, t->rows)) return CV_NO(VU_E_OTHER, "stopped");
     return t->again - t->first >= c->batch || t->bytes >= (64ull << 20) ? cv_flush(c, t) : VU_OK;
 }
 static void cv_in(CvCol *k, uint64_t rows, W5In *o, W5Keep *keep) {
@@ -6071,6 +6073,7 @@ static int cv_rows(CvOut *c, VrTab *t, CvRows fn, void *ctx) {       /* of the t
             if (vt_rows_get(s, all, n, NULL, at, s->rows - at < step ? s->rows - at : step, &v, err, errlen)) { rc = vu_classify(0, err); break; }
             rc = fn(ctx, v.in, v.n, v.rows);
             vt_rows_free(&v);
+            if (!rc && v9_step(at + step < s->rows ? at + step : s->rows, s->rows)) rc = vu_fail(err, errlen, VU_E_OTHER, "stopped");
         }
         free(all);
         w5set_close(s);
