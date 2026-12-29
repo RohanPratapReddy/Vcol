@@ -2599,6 +2599,7 @@ static int vt_structured(const char *type) {
 static int qz_ok(const VRules *r, const VuSchema *s, char *err, size_t errlen);      /* computed columns: db/sql/calc.c */
 static int qz_fill(const VRules *r, const VuSchema *s, W5In *in, W5Keep *keep, char *err, size_t errlen);
 static __thread int vt_calc_ok;                                      /* the computed columns of the change under way were filled by vd_run */
+static __thread int vt_back;                                         /* a command takes a table back to a version (vt_restore). 1: triggers are left out on purpose; 2: the programs of the file are not approved */
 static int vt_inner(const VRules *r, const VuField *f, char *err, size_t errlen) {
     if (r->inner == VDB_BOTH) return VU_OK;
     for (uint32_t k = 0; r->has_key && k < r->uniq[0].n; k++) if (strlen(r->uniq[0].c[k]) == f->name_len && !memcmp(r->uniq[0].c[k], f->name, f->name_len)) return VU_OK;
@@ -2719,7 +2720,7 @@ static int vt_strict(const char *path) {
     return r;
 }
 /* a table whose changes go into the log (db/flow.c) is changed by vd_run alone, which writes them there */
-static int vt_logs(const VRules *r, const VrTab *t, char *err, size_t errlen) { return (r->flags & VDB_F_PROGRAMS) && !vt_calc_ok ? VT_NO(VU_E_UNSUPPORTED, "table '%s' has triggers: it is changed by vdb_change and by commands, not by a write to the address of the table", t->name) : r->flow && !vt_calc_ok ? VT_NO(VU_E_UNSUPPORTED, "collection '%s' keeps its changes: it is changed by vdb_change and by commands, not by a write to the address of the table", t->name) : VU_OK; }
+static int vt_logs(const VRules *r, const VrTab *t, char *err, size_t errlen) { return (r->flags & VDB_F_PROGRAMS) && vt_back == 2 ? VT_NO(VU_E_PERM, "table '%s' has triggers, and the programs of this file are not approved here: it cannot be changed", t->name) : (r->flags & VDB_F_PROGRAMS) && !vt_calc_ok && !vt_back ? VT_NO(VU_E_UNSUPPORTED, "table '%s' has triggers: it is changed by vdb_change and by commands, not by a write to the address of the table", t->name) : r->flow && !vt_calc_ok ? VT_NO(VU_E_UNSUPPORTED, "collection '%s' keeps its changes: it is changed by vdb_change and by commands, not by a write to the address of the table", t->name) : VU_OK; }
 static int vt_before(const char *path, W5Many *s, const struct Change_ *c, char *err, size_t errlen) {
     int own; VrDb *d; VrTab *t; VRules *r;
     vt_code = 0;
@@ -2731,7 +2732,7 @@ static int vt_before(const char *path, W5Many *s, const struct Change_ *c, char 
     if (!rc && t->parent != VR_NONE) rc = vt_part_ok(g, d, t, c, err, errlen);
     if (!rc && c->rows) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, d->name, t->name, err, errlen);
     if (!rc && (c->rows || c->nset || c->ndel || c->nins)) rc = vt_logs(r, t, err, errlen);
-    if (!rc && r->calc && !vt_calc_ok) {                             /* somebody writes to the address of the table */
+    if (!rc && r->calc && !vt_calc_ok && !vt_back) {                 /* somebody writes to the address of the table */
         int hit = c->rows != NULL;
         for (uint32_t z = 0; z < c->nset && !hit; z++) for (uint32_t q = 0; q < c->set[z].nset && !hit; q++) for (uint32_t k = 0; k < r->ncol && !hit; k++) { const VrCol *o = &r->col[k]; const W5In *i = &c->set[z].set[q]; if (!o->calc) continue; hit = strlen(o->name) == i->name_len && !memcmp(o->name, i->name, i->name_len); for (uint32_t f = 0; f < o->from.n && !hit; f++) hit = strlen(o->from.c[f]) == i->name_len && !memcmp(o->from.c[f], i->name, i->name_len); }
         if (hit) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' has computed columns: they are filled by vdb_change and by commands, not by a write to the address of the table", t->name);
@@ -2893,6 +2894,38 @@ static int vt_unique(W5Many *s, const VRules *r, const char *db, const char *tab
     }
     return rc;
 }
+/* a table that went back to a version has the computed values of then: are they what its rules make of its rows now? */
+static int vt_calc_same(VTx *x, VrDb *d, VrTab *t, const VRules *r, char *err, size_t errlen) {
+    W5Many *s = vt_open_tab(x->file, x->r, d, t, err, errlen); VuSchema f = {0}; VNames need = {0}; int rc = VU_OK;
+    if (!s) return -1;
+    if (vt_schema(s, &f)) { w5set_close(s); return -1; }
+    for (uint32_t k = 0; k < r->ncol; k++) if (r->col[k].calc) { if (!vn_has(&need, r->col[k].name)) vn_add(&need, r->col[k].name); for (uint32_t q = 0; q < r->col[k].from.n; q++) if (!vn_has(&need, r->col[k].from.c[q])) vn_add(&need, r->col[k].from.c[q]); }
+    uint32_t *cols = vt_cols(s, &need, err, errlen); if (!cols) rc = -1;
+    W5In *in = (W5In *)edit_xcalloc(((size_t)f.n + 1) * sizeof *in);
+    for (uint64_t at = 0; at < s->rows && !rc; at += 65536) {
+        VRows v; W5Keep keep = {0};
+        if (vt_rows_get(s, cols, need.n, NULL, at, s->rows - at < 65536 ? s->rows - at : 65536, &v, err, errlen)) { rc = -1; break; }
+        memset(in, 0, f.n * sizeof *in);
+        for (uint32_t k = 0; k < need.n; k++) { in[cols[k]] = v.in[k]; in[cols[k]].name = (const uint8_t *)need.c[k]; in[cols[k]].name_len = (uint32_t)strlen(need.c[k]); }
+        rc = qz_fill(r, &f, in, &keep, err, errlen);
+        for (uint32_t k = 0; k < r->ncol && !rc; k++) {
+            if (!r->col[k].calc) continue;
+            uint32_t z = 0; while (strcmp(need.c[z], r->col[k].name)) z++;
+            for (uint64_t q = 0; q < v.rows && !rc; q++) {
+                WJBuf a = {0}, b = {0}; VCell m, n; int same;
+                if (vc_cell(&v.in[z], q, &a, &m) || vc_cell(&in[cols[z]], q, &b, &n)) rc = VT_NO(VU_E_UNSUPPORTED, "computed column '%s' cannot be read here", r->col[k].name);
+                else {
+                    same = m.t == n.t && (m.t == VC_NULL || (m.t == VC_FLOAT ? m.f == n.f || (m.f != m.f && n.f != n.f) : m.t >= VC_TEXT ? m.n == n.n && (!m.n || !memcmp(m.p, n.p, (size_t)m.n)) : m.i == n.i && m.sc == n.sc));
+                    if (!same) rc = VT_NO(VU_E_DATA, "table '%s', row %llu: with the values of that version, computed column '%s' would not be what its rule says", t->name, VU_U(at + q), r->col[k].name);
+                }
+                free(a.p); free(b.p);
+            }
+        }
+        w5b_keep_free(&keep); vt_rows_free(&v);
+    }
+    free(in); free(cols); vnames_free(&need); vu_schema_free(&f); w5set_close(s);
+    return rc;
+}
 static int vt_after(const char *path, const struct Change_ *c, uint64_t was, char *err, size_t errlen) {
     VrDb *d; VrTab *t; VRules *r;
     (void)was;
@@ -2900,6 +2933,7 @@ static int vt_after(const char *path, const struct Change_ *c, uint64_t was, cha
     VTx *x = vt_tx;
     int rc = VU_OK;
     if (c->rows && r->version != vt_seen) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, d->name, t->name, err, errlen);      /* the rules changed while the rows were encoded */
+    if (!rc && vt_back && r->calc && (c->nset || c->nins)) rc = vt_calc_same(x, d, t, r, err, errlen);
     if (rc || !(vt_row_rules(r) || r->nuniq || r->nfk)) return rc ? -1 : 0;
     if (c->nins) return vt_all_ok(x, d, t, r, 0, err, errlen) ? -1 : 0;
     if (c->rows && (rc = vt_values_come(x, d, t, r, c->rows, c->nrows_cols, NULL, 0, err, errlen))) return -1;

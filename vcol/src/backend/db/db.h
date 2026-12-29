@@ -267,7 +267,7 @@ int vdb_code_text(Vdb *d, const char *ask, WJBuf *out, char *err, size_t errlen)
 /* ================================================================ 7. rights */
 
 /* Users, roles and what they may do lie in <name>.qvcol as well and are made with commands: CREATE USER ann ACCOUNT '1000' KEY 'FINGERPRINT' PASSWORD '..', CREATE ROLE, GRANT select ON t TO ann,
- * REVOKE, SHOW GRANTS. SET RIGHTS says whom they go by: accounts (of the computer, and keys of the network), network (keys only; whoever works here has all rights), passwords (LOGIN), off.
+ * REVOKE, SHOW GRANTS. SET RIGHTS says whom they go by: accounts (of the computer, and keys of the network), network (keys only; whoever works here has all rights), passwords (LOGIN), off. From a server: SET RIGHTS passwords AS name PASSWORD '..', a user who may grant.
  * The account that owns the file has all rights until it logs in as somebody. Rights hold for everything that goes through a Vdb. Whoever may read a file that is not sealed can read it
  * with another program as well: against that the file has to be sealed, or to lie behind the network. Triggers, functions and procedures run with all rights, so only who may grant makes them.
  * vdb_as: who is at the other end, for a server, before anything else: "key:FINGERPRINT" or "account:NUMBER"; NULL: this program itself. vdb_login: name NULL logs out.

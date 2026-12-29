@@ -52,9 +52,9 @@ static int rg_name(const QvFile *f, int mode, const RgWho *w, const char **name)
     else { rg_account(own, sizeof own); *name = rg_by(f, "account", own); }
     return 0;
 }
-/* the rights of a name, with its roles and PUBLIC, on a table (tab), a database (tab: none) or everything (db: none), or on a function (fn; how: 'f' or 'p'). RG_ANY: it has some right somewhere */
-static uint32_t rg_have(const QvFile *f, const char *name, uint32_t db, uint32_t tab, const char *fn, int how) {
-    const char **set = (const char **)edit_xmalloc(((size_t)f->n + 2) * sizeof *set); uint32_t n = 0, all = 0; const char *s; size_t w;
+/* PUBLIC, the name (or NULL), its roles and their roles */
+static const char **rg_circle(const QvFile *f, const char *name, uint32_t *many) {
+    const char **set = (const char **)edit_xmalloc(((size_t)f->n + 2) * sizeof *set); uint32_t n = 0; const char *s; size_t w;
     set[n++] = "public"; if (name) set[n++] = name;
     for (uint32_t k = 1; k < n; k++) {
         const QvObj *x = rg_grantee(f, set[k]); if (!x) continue;
@@ -63,9 +63,16 @@ static uint32_t rg_have(const QvFile *f, const char *name, uint32_t db, uint32_t
             for (uint32_t z = 0; z < f->n; z++) if (f->o[z].kind == QV_ROLE && f->o[z].nname == w - 5 && !strncasecmp(f->o[z].name, s + 5, w - 5)) { int in = 0; for (uint32_t y = 0; y < n; y++) in |= !strcasecmp(set[y], f->o[z].name); if (!in && n < f->n + 2) set[n++] = f->o[z].name; }
         }
     }
+    *many = n;
+    return set;
+}
+static int rg_among(const char *const *set, uint32_t n, const char *name) { for (uint32_t y = 0; y < n; y++) if (!strcasecmp(set[y], name)) return 1; return 0; }
+/* the rights of a name, with its roles and PUBLIC, on a table (tab), a database (tab: none) or everything (db: none), or on a function (fn; how: 'f' or 'p'). RG_ANY: it has some right somewhere */
+static uint32_t rg_have(const QvFile *f, const char *name, uint32_t db, uint32_t tab, const char *fn, int how) {
+    uint32_t n, all = 0; const char **set = rg_circle(f, name, &n), *s; size_t w;
     for (uint32_t k = 0; k < f->n; k++) {
-        const QvObj *x = &f->o[k]; int mine = 0; if (x->kind != QV_GRANT) continue;
-        for (uint32_t y = 0; y < n; y++) mine |= !strcasecmp(set[y], x->name);
+        const QvObj *x = &f->o[k]; if (x->kind != QV_GRANT) continue;
+        const int mine = rg_among(set, n, x->name);
         for (const char *p = x->text; mine && rg_next(&p, &s, &w);) {
             char a[16], b[16]; unsigned bits; int at = 0; if (sscanf(s, "%15s %15s %u%n", a, b, &bits, &at) != 3 || (size_t)at > w) continue;
             all |= RG_ANY; const int odd = *b == 'f' || *b == 'p';
@@ -218,11 +225,13 @@ static int rg_show(QRun *r, int what, const char *only, VdbResult *s) {      /* 
     const int mode = c->have ? rg_mode(&c->f) : RG_OFF;
     if (what == 'r') { WJBuf o = {0}; rg_me(d, &o); wjb_put(&o, "", 1); const XVal v[] = {pg_txt(mode == RG_ODD ? "not known here" : rg_modes[mode]), pg_txt((const char *)o.p)}; rc = pg_cells(r, s, 2, nr, v); free(o.p); return rc; }
     const RgWho w = rg_who(d, NULL); const char *me; char e[300]; const int all = rg_name(&c->f, mode, &w, &me) || !rg_need(d, NULL, NULL, RG_GRANT, e, sizeof e); vt_code = 0;
-    if (!all) { if (what != 'g' || !me || (only && strcasecmp(only, me))) return QR_NO(VU_E_PERM, "only who has the right to grant sees this; SHOW GRANTS shows the own rights"); only = me; }
+    const char **own = NULL; uint32_t nown = 0;                      /* without the right to grant: what counts for oneself, also through roles and PUBLIC */
+    if (!all && what == 'g' && c->have) { const char **set = rg_circle(&c->f, me, &nown); own = (const char **)xm_get(r->mem, nown * sizeof *own); if (own) for (uint32_t k = 0; k < nown; k++) if (!(own[k] = qp_dup_mem(r->mem, set[k]))) own = NULL; free(set); if (!own) return QR_BIG(); }
+    if (!all && (what != 'g' || (only && !rg_among(own, nown, only)))) return QR_NO(VU_E_PERM, "only who has the right to grant sees this; SHOW GRANTS shows the own rights");
     if (only && strcasecmp(only, "public") && (!c->have || !rg_grantee(&c->f, only))) return QR_NO(VU_E_NOTFOUND, "there is no user or role '%s'", only);
     const char *t; size_t n; if (only) only = qp_dup_mem(r->mem, only);
     for (uint32_t k = 0; c->have && k < c->f.n && !rc; k++) {
-        const QvObj *x = &c->f.o[k]; const char *p = x->text; if (only && strcasecmp(only, x->name)) continue;
+        const QvObj *x = &c->f.o[k]; const char *p = x->text; if ((only && strcasecmp(only, x->name)) || (own && !rg_among(own, nown, x->name))) continue;
         if (what == 'g' && x->kind == QV_GRANT) while (!rc && rg_next(&p, &t, &n)) {
             char a[16], b[16], *z = NULL, *y = NULL; unsigned bits; int at = 0; WJBuf o = {0}, ob = {0}; if (sscanf(t, "%15s %15s %u%n", a, b, &bits, &at) != 3) continue;
             const uint32_t no = (uint32_t)strtoul(a, NULL, 10); const int odd = *b == 'f' || *b == 'p', tab = !odd && *b != '-';
@@ -281,6 +290,7 @@ static int rg_command(QRun *r, const char *text, uint64_t n, int alone, uint64_t
         sq_next(q); if (!sq_take(q, "=")) sq_take(q, "to");
         sq_next(q); for (int k = 0; k < 4; k++) if (q->t != SQ_END && !strcasecmp((const char *)q->s.p, rg_modes[k])) mode = k;
         if (mode < 0) QP_NO("SET RIGHTS off, accounts, network or passwords, not '%.60s'", qp_here(p));
+        if (mode == RG_PASSWORDS && sq_take(q, "as") && (name = qp_name(p)) && !qp_want(p, "password")) pw = qp_text(p);
     } else if (what == SHOW) { sq_next(q); show = sq_is(q, "rights") ? 'r' : sq_is(q, "grants") ? 'g' : sq_is(q, "users") ? 'u' : 'o'; if (show == 'g' && sq_take(q, "for")) name = qp_name(p); }
     else if (what == LOGIN) { if ((name = qp_name(p)) && !qp_want(p, "password")) pw = qp_text(p); }
     if (!q->bad) *used = pg_end(p, alone);
@@ -294,7 +304,16 @@ static int rg_command(QRun *r, const char *text, uint64_t n, int alone, uint64_t
     if (what == SET) {
         if ((rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen)) || (rc = qv_look(d, &c, err, errlen))) return rc;
         const RgWho w = rg_who(d, NULL); const char *me; QvFile none; memset(&none, 0, sizeof none); const QvFile *f = c->have ? &c->f : &none;
-        if (!rg_name(f, mode, &w, &me) && !(rg_have(f, me, VR_NONE, VR_NONE, NULL, 0) & RG_GRANT)) return QR_NO(VU_E_ARG, "then you could not switch it off again: first GRANT grant ON * TO a user that stands for you");
+        if (name) {                                                  /* over the network nobody is logged in yet: whoever switches it on says here who they will be, and is that from then on */
+            const QvObj *x = qv_find(f, QV_USER, VR_NONE, name);
+            if (!rg_right(x ? x->text : NULL, pw)) return QR_NO(VU_E_PERM, "wrong name or password");
+            if (!(rg_have(f, x->name, VR_NONE, VR_NONE, NULL, 0) & RG_GRANT)) return QR_NO(VU_E_ARG, "'%s' could not switch it off again: first GRANT grant ON * TO that user", name);
+            char *who = v9_strdup(x->name);
+            if ((rc = rg_save(d, QV_SETTING, "rights", rg_modes[mode], 1, err, errlen))) { free(who); return rc; }
+            free(d->user); d->user = who;
+            return VU_OK;
+        }
+        if (!rg_name(f, mode, &w, &me) && !(rg_have(f, me, VR_NONE, VR_NONE, NULL, 0) & RG_GRANT)) return QR_NO(VU_E_ARG, mode == RG_PASSWORDS ? "then you could not switch it off again: SET RIGHTS passwords AS name PASSWORD '..' names a user who has the right to grant on *, or first GRANT grant ON * TO a user that stands for you" : "then you could not switch it off again: first GRANT grant ON * TO a user that stands for you");
         return rg_save(d, QV_SETTING, "rights", rg_modes[mode], 1, err, errlen);
     }
     if (what <= DROP) {

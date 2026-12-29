@@ -4572,6 +4572,13 @@ static int qp_pred(Qp *p, QTab *t, QRun *r, W5ScopeTest **v, uint32_t *n) {     
     } while (sq_take(&p->q, "and"));
     return p->q.bad ? -1 : 0;
 }
+/* w5_restore by a command of a person. Triggers do not run: what they wrote elsewhere stays, and the rows they made in this table are part of the version. All rules of the table are checked */
+static int vt_restore(Vdb *d, const char *at, uint64_t version, const char *scope, const W5Write *w, char *err, size_t errlen) {
+    QvCache *c; char e[300]; vt_back = qv_may_run(d, &c, e, sizeof e) ? 2 : 1; vt_code = 0;
+    const int bad = w5_restore(at, version, scope, w, err, errlen);
+    vt_back = 0;
+    return bad;
+}
 static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW VERSIONS FROM, 2 DIFF TABLE, 3 RESTORE TABLE, 4 DROP VERSIONS OF, 5 CREATE SCOPE, 6 DROP SCOPE, 7 SHOW SCOPES FROM */
     const char *scope = NULL, *tab; int64_t a = 0, b = 0; int rc = VU_OK; Vdb *d = r->d;
     W5ScopePart part; memset(&part, 0, sizeof part); W5ScopeTest *test = NULL;
@@ -4614,7 +4621,7 @@ static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW 
             w5_versions_free(v, n);
         }
     } else if (what == 2) { static const char *const h[] = {"diff"}; if (!(bad = w5_diff(at, (uint64_t)a, (uint64_t)b, scope, &o, r->err, r->errlen)) && !(rc = qs_head(r, s, 1, h))) { XVal *x = qs_row(r, s); XCtx c; memset(&c, 0, sizeof c); c.mem = r->mem; c.err = r->err; c.errlen = r->errlen; if (!x || xv_copy(&c, XV_JSON, o.p, o.n, x)) rc = VU_E_LIMIT; } }
-    else if (what == 3) { w.versioned = kept.keep; w.version_label = kept.label; bad = w5_restore(at, (uint64_t)a, scope, &w, r->err, r->errlen); }
+    else if (what == 3) { w.versioned = kept.keep; w.version_label = kept.label; bad = vt_restore(d, at, (uint64_t)a, scope, &w, r->err, r->errlen); }
     else if (what == 4) bad = w5_versions_drop(at, (uint64_t)a, &w, r->err, r->errlen);
     else if (what == 5) { W5Scope sc = {&part, 1}; bad = w5_scope_save(at, scope, &sc, r->err, r->errlen); }
     else if (what == 6) bad = w5_scope_drop(at, scope, r->err, r->errlen);

@@ -60,6 +60,7 @@ def owner(d):                            # a page on this computer is the accoun
     for q in ("INSERT INTO t VALUES (3)", "SET RIGHTS off", "GRANT insert ON t TO ann", "DROP TABLE t", "SET VERSIONS KEEP ON"):
         no(-4, p.sql, q, CHANGE)
     no(-4, p.sql, "SHOW USERS")
+    assert sorted(p.sql("SHOW GRANTS")) == [("ann", "function", "main.f", "execute"), ("clerk", "table", "main.t", "select")]      # also what comes through a role
     q = Page(s, secret=p.secret)         # another page has not logged in
     q.open("a.vcol")
     q.sql("INSERT INTO t VALUES (4)", CHANGE)
@@ -88,6 +89,10 @@ def keep(d):                             # a version with every save: the file s
     assert len(v) > n, v
     p.sql("RESTORE TABLE t TO VERSION %s KEEP VERSION" % min(int(x[0]) for x in v), CHANGE)
     assert p.sql("SELECT * FROM t") == [(1, 1)], p.sql("SELECT * FROM t")
+    p.sql("CREATE TABLE seen (n INT); CREATE TRIGGER x AFTER INSERT OR UPDATE OR DELETE ON t BEGIN INSERT INTO seen VALUES (1); END;", CHANGE)
+    p.sql("UPDATE t SET a = 9 WHERE id = 1 KEEP VERSION", CHANGE)      # a table with triggers goes back too, and they do not run for it
+    p.sql("RESTORE TABLE t TO VERSION %s KEEP VERSION" % max(int(x[0]) for x in p.sql("SHOW VERSIONS FROM t")), CHANGE)
+    assert p.sql("SELECT * FROM t") == [(1, 1)] and p.sql("SELECT count(*) FROM seen") == [(1,)]
     p.sql("SET VERSIONS KEEP OFF", CHANGE)
     assert cell(q, "SHOW VERSIONS KEEP") == "off"
     for bad in ("SET VERSIONS KEEP", "SET VERSIONS KEEP 3", "SET VERSIONS ON", "SHOW VERSIONS KEEP t"):
@@ -165,10 +170,18 @@ def from_afar(d):                        # the same over a server: nobody is the
     do(p, GRANTS, "GRANT all, grant ON * TO boss;\nGRANT select ON t TO ann;")
     refused(p.ask, NODE, (1, p.file), (2, WHERE))
     refused(p.ask, NODE, (1, p.file), (2, JOINS), (4, "b.vcol"))
-    no(-1, p.sql, "SET RIGHTS passwords", CHANGE)      # nobody could switch it off again from there
-    r = subprocess.run([VCOL, "sql", t.root + "/a.vcol", "SET RIGHTS passwords"], capture_output=True, text=True)
-    assert not r.returncode, r
+    no(-1, p.sql, "SET RIGHTS passwords", CHANGE)      # nobody could switch it off again from there: one who can has to be named
+    turn = "SET RIGHTS passwords AS %s PASSWORD '%s'"
+    no(-4, p.sql, turn % ("boss", "another password"), CHANGE)
+    no(-1, p.sql, turn % ("ann", PW), CHANGE)
+    assert p.sql("SHOW RIGHTS")[0][0] == "off"
+    p.sql(turn % ("boss", PW), CHANGE)
     assert p.sql("SHOW RIGHTS")[0][0] == "passwords"
+    enter(p, "boss", PW)
+    p.sql("SET RIGHTS off", CHANGE)
+    p.sql("SET RIGHTS passwords AS boss PASSWORD '%s'" % PW, CHANGE)
+    enter(p)
+    assert PW.encode() not in b"".join(open(os.path.join(w, f), "rb").read() for w, _, fs in os.walk(t.root) for f in fs)      # it stands nowhere
     no(-4, p.sql, "SELECT * FROM t")
     no(-4, enter, p, "ann", "another password")
     enter(p, "ann", PW)
