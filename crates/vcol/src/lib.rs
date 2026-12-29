@@ -583,6 +583,8 @@ pub struct Change {
     pub permissions: Option<String>,
     /// Of a new file: it never keeps versions of its own.
     pub no_versions_inside: bool,
+    /// JPEG files in columns of images are stored a fifth smaller and come back byte for byte, but reading takes longer.
+    pub lepton: bool,
 }
 impl Change {
     fn purge(&self) -> c_int {
@@ -591,6 +593,7 @@ impl Change {
     /// What w5_change_options does not take. Not 0: a message in err.
     unsafe fn more(&self, w: *mut vcol_sys::W5Write, permissions: &Option<CString>, err: &mut [c_char]) -> c_int {
         vcol_sys::w5_change_days(w, self.keep_days);
+        vcol_sys::w5_change_lepton(w, self.lepton as c_int);
         vcol_sys::w5_change_more(w, self.new_names as c_int, opt_ptr(permissions), self.no_versions_inside as c_int, err.as_mut_ptr(), err.len())
     }
 }

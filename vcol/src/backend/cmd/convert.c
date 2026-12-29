@@ -16,6 +16,7 @@ static int c_import(CArgs *a) {
     if (dump > 0 || (!from && kind == CI_AUTO && strcmp(src, "-"))) {
         if (!strcmp(src, "-")) return c_usage("a dump has to be a file or a folder");
         if (c_has(a, "table")) return c_usage("--table is for CSV and JSON lines: a dump names its tables itself");
+        if (c_has(a, "lepton")) return c_usage("--lepton is for a plain file, not for the tables of a database file");
         VdbConvert o;
         WJBuf b = {NULL, 0, 0};
         memset(&o, 0, sizeof o);
@@ -31,7 +32,7 @@ static int c_import(CArgs *a) {
     if (c_has(a, "db") && there == 1 && !db) return c_say(VU_E_ARG, "%s is no database file: leave --db out", dst);
     if (kind == CI_EXCEL && c_has(a, "sheet") && !strcmp(c_opt(a, "sheet"), "*")) {      /* every sheet is a table */
         VdbExcel o; WJBuf j = {NULL, 0, 0}; memset(&o, 0, sizeof o); o.every = 1; o.no_names = c_has(a, "no-names"); o.plain = c_has(a, "plain"); o.database = c_opt(a, "db");
-        if (c_has(a, "table") || c_has(a, "types") || c_has(a, "optimize") || c_has(a, "permissions") || c_has(a, "no-versions-inside")) return c_usage("--sheet '*' takes only --db, --plain and --no-names");
+        if (c_has(a, "table") || c_has(a, "types") || c_has(a, "optimize") || c_has(a, "lepton") || c_has(a, "permissions") || c_has(a, "no-versions-inside")) return c_usage("--sheet '*' takes only --db, --plain and --no-names");
         r = vdb_excel_in(c_path(src), c_path(dst), &o, &j, err, sizeof err); if (!r && !c_quiet) c_json_line(&j); free(j.p); return r ? c_say(r, "%s", err) : CX_OK;
     }
     VuBatch b;
@@ -55,6 +56,8 @@ static int c_import(CArgs *a) {
         W5Write opt = c_write(a, NULL);
         if (c_has(a, "optimize")) opt.optimize = (int)c_num(a, "optimize", 1);
         if ((r = w5file_table_add(c_path(dst), c_opt(a, "table"), b.in, b.n, &opt, err, sizeof err))) rc = c_say(r, "%s", err);
+    } else if (c_has(a, "lepton")) {
+        rc = c_usage("--lepton is for a plain file, not for a table of a database file");
     } else {                                                           /* a table of a database file, which is made when it is not there */
         const char *t = c_opt(a, "table"), *use = c_opt(a, "db"), *dot = t && !use ? strchr(t, '.') : NULL;
         char *own = dot ? c_dup(t, (size_t)(dot - t)) : NULL, *name = t ? c_dup(dot ? dot + 1 : t, strlen(dot ? dot + 1 : t)) : c_stem(src);

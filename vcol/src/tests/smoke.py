@@ -723,6 +723,8 @@ def main():
     VColio.create(jp, {"img": {"kind": "files", "media": "image", "values": [jpg, None, jpg[:300]]}}, optimize=1)
     _eq(VColio(jp).read_column("img"), [jpg, None, jpg[:300]], "jpeg files")
     _eq(b"vcol.jpeg" in open(jp, "rb").read(), False, "jpeg files are not packed")
+    VColio.create(jp, {"img": {"kind": "files", "media": "image", "values": [jpg, None, jpg[:300]]}}, lepton=True)
+    _eq(VColio(jp).read_column("img"), [jpg, None, jpg[:300]], "jpeg files as Lepton files")
     _eq(v.versions(), [], "versions dropped")
 
     # arrays, files, clips

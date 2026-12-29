@@ -36,6 +36,7 @@ struct W5R {
     uint32_t *xmap;                /* the numbers of the records of tab, or NULL: all */
     uint8_t *bytes;                /* its image, when it is not read from a file */
     int judge;                     /* a safe file that is read in parts: what one piece of it cannot show is checked on the values */
+    uint8_t *lepton;               /* columns whose JPEG files may be Lepton files (extension vcol.lepton), or NULL */
     uint8_t *jpeg;                 /* columns in which an older Vcol may have packed JPEG files (extension vcol.jpeg), or NULL */
 };
 
@@ -294,6 +295,13 @@ static inline W5R *opened(V5File *f, int64_t want, char *err, size_t errlen) {
                 r->jpeg[col] = 1;
                 continue;
             }
+            if (nl == 11 && !memcmp(base + no, "vcol.lepton", 11)) {
+                if (col >= r->ncol || r->c[col].dtype != 0xE1 || r->c[col].elem || rd_kid(r, col, FORMAT) < 0 || len != 1 || base[at] != 1) { rd_fail(err, errlen, "bad or newer vcol.lepton extension"); goto bad; }
+                if (!vcol_lepton_here()) { rd_fail(err, errlen, "the file has JPEG files packed with Lepton, and this library was built without it"); goto bad; }
+                if (!r->lepton) r->lepton = (uint8_t *)xcalloc(r->ncol);
+                r->lepton[col] = 1;
+                continue;
+            }
             if (flags & 1) {                                        /* this program knows no other critical extension */
                 rd_fail(err, errlen, "the file needs the extension '%.*s', which this program does not know", (int)nl, r->xtn + 16 + 24 * n + no);
                 goto bad;
@@ -336,7 +344,7 @@ void w5r_close(W5R *r) {
     find_forget(r);
     v5_close(r->f);
     for (uint32_t i = 0; i < r->ncol; i++) { free(r->lv[i].lb); free(r->lv[i].le); free(r->lv[i].ok); free(r->lv[i].state); free(r->lv[i].number); }
-    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); w5map_free(&r->names); free(r->jpeg); free(r->bytes); free(r->xmap);
+    free(r->lv); free(r->c); free(r->sp); free(r->rd_kid); free(r->kids); free(r->kstart); free(r->named); w5map_free(&r->names); free(r->lepton); free(r->jpeg); free(r->bytes); free(r->xmap);
     free(r);
 }
 V5File *w5r_core(W5R *r) { return r->f; }
@@ -733,6 +741,37 @@ static inline int levels(W5R *r, uint32_t i, char *err, size_t errlen) {
 int w5_documents(W5R *r, uint32_t i, uint64_t start, uint64_t count, const uint8_t *valid, W5Val *o, char *err, size_t errlen);
 int w5_tables(W5R *r, uint32_t i, uint64_t start, uint64_t count, W5Val *o, char *err, size_t errlen);
 
+/* the JPEG files of o that are stored as Lepton files, as they were */
+typedef struct { const W5Val *o; const uint64_t *ends; uint8_t *out; int bad; } JpegBack;
+static inline int jpeg_small(const W5Val *o, uint64_t r) { const uint64_t a = r ? o->ends[r - 1] : 0; return o->formats[r] == 2 && (!o->valid || o->valid[r]) && w5_lepton_is(o->bytes + a, o->ends[r] - a); }
+static void jpeg_back_job(uint64_t r, void *ctx) {
+    JpegBack *j = (JpegBack *)ctx;
+    const uint64_t a = r ? j->o->ends[r - 1] : 0, len = j->o->ends[r] - a, b = r ? j->ends[r - 1] : 0;
+    if (!jpeg_small(j->o, r)) { if (len) memcpy(j->out + b, j->o->bytes + a, len); }
+    else if (w5_lepton_unpack(j->o->bytes + a, len, j->out + b, j->ends[r] - b)) v9_atomic_store_i32(&j->bad, 1);
+}
+static int jpeg_back(W5R *r, W5Val *o, char *err, size_t errlen) {
+    const uint64_t n = o->rows, limit = default_limit();
+    uint64_t at = 0, some = 0;
+    uint64_t *e = (uint64_t *)xmalloc(n * 8 + 8);
+    for (uint64_t k = 0; k < n; k++) {
+        const uint64_t a = k ? o->ends[k - 1] : 0;
+        uint64_t len = o->ends[k] - a;
+        if (jpeg_small(o, k)) { some++; if (w5_lepton_size(o->bytes + a, len, &len)) { free(e); return rd_fail(err, errlen, "a damaged JPEG file"); } }
+        if (len > limit - at) { free(e); return rd_fail(err, errlen, "the files are larger than the limit"); }
+        e[k] = at += len;
+    }
+    if (!some) { free(e); return 0; }
+    if (r->f->profile < 2) { free(e); return rd_fail(err, errlen, "the file uses decoders above this profile"); }
+    uint8_t *out = (uint8_t *)malloc(at + 1);
+    if (!out) { free(e); return rd_fail(err, errlen, "out of memory"); }
+    JpegBack j = {o, e, out, 0};
+    w5_map(some < 2 ? 1 : threads_for(0), n, jpeg_back_job, &j);
+    if (j.bad) { free(e); free(out); return rd_fail(err, errlen, "a damaged JPEG file"); }
+    free(o->bytes); free(o->ends);
+    o->bytes = out; o->ends = e;
+    return 0;
+}
 /* until 2026-12-28 JPEG files could be stored in a smaller form. This version cannot unpack them: it says so, and reads everything else in the file */
 static int jpeg_stays(const W5Val *o, char *err, size_t errlen) {
     for (uint64_t r = 0; r < o->rows; r++) {
@@ -805,6 +844,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
             uint8_t *x = raw1(r, (uint32_t)f, start, count, err, errlen);
             if (!x) return -1;
             memcpy(o->formats, x, count); free(x);
+            if (r->lepton && r->lepton[i]) return jpeg_back(r, o, err, errlen);
             if (r->jpeg && r->jpeg[i]) return jpeg_stays(o, err, errlen);
         } else
             for (uint64_t k = 0; k < count; k++) o->formats[k] = o->valid && !o->valid[k] ? 0 : w5_format_of(o->bytes + (k ? o->ends[k - 1] : 0), o->ends[k] - (k ? o->ends[k - 1] : 0));

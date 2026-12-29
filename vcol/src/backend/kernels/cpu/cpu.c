@@ -196,8 +196,22 @@ static void mix_c(int32_t *out, const int16_t *pairs, const int16_t *c, uint64_t
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
+#define RADIX_C(T, S) static uint64_t radix_c##S(uint8_t *o, const uint8_t *in, uint64_t words, const Radix *q) { \
+    const uint64_t base = q->base, mul = q->mul, top = q->top, mask = (1ull << q->bits) - 1; const unsigned each = q->each, bits = q->bits, shift = q->shift; uint64_t bad = 0, at = 0; \
+    for (uint64_t j = 0; j < words; j++, at += bits) { \
+        const uint8_t *b = in + at / 8; const unsigned sh = at % 8; uint64_t v; memcpy(&v, b, 8); v = (v >> sh | (uint64_t)b[8] << 1 << (63 - sh)) & mask; bad |= v >= top; \
+        for (unsigned k = 0; k < each; k++, o += sizeof(T)) { const uint64_t d = (uint64_t)((unsigned __int128)v * mul >> 64) >> shift; const T x = (T)(v - d * base); memcpy(o, &x, sizeof x); v = d; } } \
+    return bad; }
+RADIX_C(uint8_t, 1)
+RADIX_C(uint16_t, 2)
+RADIX_C(uint32_t, 4)
+RADIX_C(uint64_t, 8)
+#undef RADIX_C
+static uint64_t radix_c(uint8_t *out, const uint8_t *in, uint64_t words, const Radix *q, unsigned w) {
+    return w == 1 ? radix_c1(out, in, words, q) : w == 2 ? radix_c2(out, in, words, q) : w == 4 ? radix_c4(out, in, words, q) : radix_c8(out, in, words, q);
+}
 static void vk_plain(VKernels *k) {
     *k = (VKernels){.name = "plain", .range8 = range8_c, .range16 = range16_c, .range32 = range32_c, .range64 = range64_c, .rangef4 = rangef4_c, .rangef8 = rangef8_c,
-                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .runs = runs_c, .unscale = unscale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
+                    .mark = mark_c, .planes = planes_c, .bits = bits_c, .radix = radix_c, .sums = sums_c, .texts = texts_c, .ends = ends_c, .scale = scale_c, .runs = runs_c, .unscale = unscale_c, .minmaxf = minmaxf_c, .pick = pick_c, .count = count_c, .pack = pack_c, .utf8 = utf8_c};
     loops_c(k); k->pixels = pixels_c; k->correct = correct_c; k->dots = dots_c; k->nearest = nearest_c; waves_c(k);
 }

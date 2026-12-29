@@ -976,7 +976,7 @@ int v9_get_untrusted(void);
 
 enum { V5_LOAD = 0, V5_ZSTD = 1, V5_PLANES = 2, V5_ADD = 3, V5_DELTA = 4, V5_DICT = 5, V5_CONST = 6, V5_SPLAT = 7, V5_RUNS = 8, V5_BITS = 9,
        V5_SPARSE = 0x0A, V5_COPY = 0x0B, V5_HUFFMAN = 0x0C, V5_ANS = 0x0D, V5_MARKOV = 0x0E, V5_RANGE = 0x0F,
-       V5_PREDICT = 0x10, V5_GSRVQ = 0x11, V5_ATOMS = 0x12, V5_PATCH = 0x13, V5_WAVE = 0x14, V5_PATCHIN = 0x15, V5_SCALE = 0x16, V5_JOIN = 0x17, V5_MOTION = 0x18, V5_TOKENS = 0x19, V5_SYMBOLS = 0x1A, V5_SIZES = 0x1B, V5_FILTER = 0x1C, V5_GREEN = 0x1D, V5_TIMES = 0x1E, V5_LZMA = 0x20, V5_TEXT = 0x21, V5_EMIT = 0xFF };
+       V5_PREDICT = 0x10, V5_GSRVQ = 0x11, V5_ATOMS = 0x12, V5_PATCH = 0x13, V5_WAVE = 0x14, V5_PATCHIN = 0x15, V5_SCALE = 0x16, V5_JOIN = 0x17, V5_MOTION = 0x18, V5_TOKENS = 0x19, V5_SYMBOLS = 0x1A, V5_SIZES = 0x1B, V5_FILTER = 0x1C, V5_GREEN = 0x1D, V5_TIMES = 0x1E, V5_FIRST = 0x1F, V5_LZMA = 0x20, V5_TEXT = 0x21, V5_RADIX = 0x22, V5_EMIT = 0xFF };
 enum { V5M_VALUES = 1, V5M_ZDICT = 3, V5M_MARKOV = 4, V5M_TENSOR = 7, V5M_ATOMS = 8, V5M_WAVE = 9, V5M_WORDS = 10, V5M_SIZES = 11 };
 #define V5_NONE 0xFFFFFFFFu
 
@@ -1090,6 +1090,16 @@ uint32_t v5_text_arg(size_t n);
 uint32_t v5_lzma_arg(size_t n);
 /* n bytes -> 4 byte size + raw LZMA2 at preset 9 extreme; *arg: the argument of the instruction. -1: no room or an error */
 int64_t v5_lzma(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, uint32_t *arg);
+/* JPEG files as Lepton files, about a fifth smaller and back byte for byte (SPEC 19.14): by the crate lepton_jpeg in _safe/ffi, whose functions vcol_lepton_* lib.rs declares the same by hand.
+ * No C code looks into such a file but for its size */
+#define W5_LEPTON_MOST (64ull << 20)                                 /* bytes of a JPEG file at most */
+int vcol_lepton_here(void);                                          /* 0: this library was built without it */
+uint64_t vcol_lepton_pack(const uint8_t *p, uint64_t n, uint8_t *out);
+int vcol_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size);
+int64_t w5_lepton_pack(const uint8_t *p, uint64_t n, uint8_t **out); /* -> size of *out (malloc), or -1: not a JPEG file of the kinds done, damaged, too large or not smaller */
+int w5_lepton_is(const uint8_t *p, uint64_t n);
+int w5_lepton_size(const uint8_t *p, uint64_t n, uint64_t *size);    /* the size of the file it came from */
+int w5_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size);
 /* literals, literal lengths, match lengths, distance codes; m sequences. size: what it gives, or -1 */
 int64_t v5o_copy_size(const uint8_t *const r[4], const uint64_t n[4], const unsigned w[3], uint64_t max);
 int v5o_copy(const uint8_t *const r[4], const uint64_t n[4], const unsigned w[3], uint8_t *out, uint64_t size);
@@ -1128,7 +1138,6 @@ int64_t v5_huffman(uint8_t *dst, size_t cap, const uint8_t *src, size_t n);
 int64_t v5_range(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, unsigned back);
 /* out: 4 x u32 arrays / bytes of room n; counts[0] literals, counts[1] sequences */
 uint64_t v5_repeats(const uint8_t *src, uint64_t n);
-int v5_lz(const uint8_t *src, uint32_t n, uint8_t *lit, uint32_t *ll, uint32_t *ml, uint32_t *dc, uint32_t counts[2]);
 int v5_wave(const uint8_t *model, uint64_t mlen, const uint8_t *coefs, uint64_t rows, uint8_t *out, uint64_t cap);
 int v5_atoms(const uint8_t *model, uint64_t mlen, const uint8_t *ids, const uint8_t *weights, uint64_t rows, uint8_t *out, uint64_t cap);
 
@@ -1627,7 +1636,7 @@ int64_t wy_parse(WJDoc *d, const uint8_t *p, uint64_t n);
 /* The version 5 writer, inside the library: stored columns -> a file (SPEC.md section 19, 19.8).
  * w5plan.c   programs under construction (Asm), plans, the steps that turn an array into simpler arrays, the search for the cheapest plan
  * w5enc.c    the encoder: models, vocabularies, chunks, partitions, codecs with loss, level tables, blocks
- * w5rel.c    related columns (trees, nearly, joint numbers, formulas)
+ * w5rel.c    related columns (one number per combination, formulas)
  * w5file.c   the file: header, metadata, partitions, models, master table, footer
  * Not safe to share one W5Enc between two writes; one write uses many threads inside. */
 
@@ -1649,8 +1658,8 @@ double w5a_f(W5A x, uint64_t k);                                    /* value k a
 void w5a_set(W5A x, uint64_t k, uint64_t bits);
 
 /* ---- step names and plans. A plan is a step name with one plan per array the step gives; plans are made once per write (equal plans are one pointer). */
-enum { P_LEAF, P_PACK, P_RAW, P_MODEL, P_RANGE, P_TOKENS, P_LONG, P_PLANES, P_BASE, P_STEP, P_DELTA, P_ZIGZAG, P_RUNS, P_SPARSE, P_OUTLIERS, P_BITS, P_SCALE, P_COPY,
-       P_FRAMES, P_MOTION, P_PREDICT, P_GREEN, P_FILTER };
+enum { P_LEAF, P_PACK, P_RAW, P_MODEL, P_RANGE, P_TOKENS, P_LONG, P_PLANES, P_BASE, P_STEP, P_DELTA, P_ZIGZAG, P_RUNS, P_SPARSE, P_OUTLIERS, P_BITS, P_SCALE,
+       P_FRAMES, P_MOTION, P_PREDICT, P_GREEN, P_FILTER, P_FIRST, P_RADIX };
 typedef struct { uint8_t id, in; uint16_t pad; int32_t a[3]; } W5Name;          /* in: for green, the step inside (always predict), with its numbers in a */
 typedef struct W5Plan { W5Name name; uint32_t nsub; const struct W5Plan *sub[8]; uint64_t hash; struct W5Plan *next; } W5Plan;
 #define W5_PLAN_SLOTS 4096
@@ -1684,7 +1693,7 @@ typedef struct { uint32_t parent; uint64_t rows; uint32_t ends; } W5Space;
 /* ---- options (vcol.v5.write) */
 typedef struct {
     int level, optimize, exact, words, cut, threads, lw, depth;   /* optimize: 0, 1 size */
-    double ns_byte;               /* what a byte in the file may cost: 1e6 when size is optimized */
+    double ns_byte;               /* what a byte in the file may cost: 2000 or more when size is optimized */
     double read_ns;               /* what fetching a byte takes at the asked read speed */
     uint64_t chunk_bytes, sample;
     double deadline;              /* CLOCK_MONOTONIC seconds, 0: none. After it the search takes leaf coders only and lossy codecs are not tried */
@@ -1692,6 +1701,7 @@ typedef struct {
     int no_runs;                  /* equal stretches inside trees, graphs and state machines are not looked for */
     int hashes;                   /* the record vcol.hashes: SHA-256 of every group of chunks: the leaves of the partitions' digests */
     int qat;                      /* chunks go to the accelerator */
+    int lepton;                   /* JPEG files are packed */
 } W5Opt;
 int w5_late(const W5Opt *o);
 void w5_options(W5Opt *o, int level, double read_speed, int optimize /* 0, 1 size, 2 best */, uint64_t chunk_bytes, int threads, int vocabulary /* -1: with optimize */);
@@ -1727,9 +1737,15 @@ struct W5Enc;
 typedef struct { const W5Opt *opt; W5PlanTab *plans; W5Col *col; int deep, full; } W5Env;
 int w5_digits(uint64_t n, int most);                               /* the smallest of 1, 2, 4 (, 8 when most is 8) bytes that holds n */
 
-/* a step on x: arrays it gives, and how to write it */
+/* Ways of the writer that a build can leave out: -DW5_WITHOUT=(sum of these). A reader knows them all */
+#ifndef W5_WITHOUT
+#define W5_WITHOUT 0
+#endif
+enum { W5_NO_RUNS = 1, W5_NO_SPARSE = 2, W5_NO_PLANES = 4, W5_NO_JOINT = 8, W5_NO_DIFFERENCE = 16 };
+
+/* a step on x: arrays it gives, and how to write it. list[k]: array k only says how the step is undone (places, lengths, weights). It is stored as it is: no step and no coder works on it */
 typedef struct {
-    int nsub; W5A sub[8]; int full[8]; double ns;
+    int nsub; W5A sub[8]; int full[8]; uint8_t list[8]; double ns;
     W5Name name; int64_t v[6];                                     /* numbers that the emit needs; v[4]: bytes of x */
     W5A keep;                                                      /* an array the emit needs that is not one of the plan's */
     uint8_t *own[2];                                               /* bytes the emit needs */
@@ -1741,7 +1757,7 @@ int w5_choices(W5Env *e, W5A x, int top, W5Name *out);             /* -> number 
 /* adds the program of a plan for x -> register; -1: the plan does not fit x */
 int64_t w5_build(W5Asm *s, const W5Plan *plan, W5A x, W5Env *e, int full);
 
-/* the four lists of a parse with copies (literals u8, then u32 literal runs, lengths, distance codes); least > 0: only copies that long. 0: none */
+/* the four lists of a parse with copies of at least `least` bytes (literals u8, then u32 literal runs, lengths, distance codes). 0: none */
 int w5_lz(const uint8_t *b, uint64_t n, uint32_t least, W5A out[4]);
 W5Asm *w5_attempt(struct W5Enc *e, const W5Plan *plan, W5A x, W5Col *c, double share, const W5Opt *opt);
 
@@ -1810,7 +1826,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
 void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx);
 
 /* ---- hashes */
-double w5_np_sum(const double *a, uint64_t n);                     /* numpy's pairwise sum */
+double w5_sum_of(const double *a, uint64_t n);                     /* what each addition rounds away is kept and added at the end */
 void w5_hash128(const uint8_t *p, uint64_t n, uint64_t out[2]);
 void w5_blake2b(uint8_t *out, size_t outlen, const uint8_t *key, size_t keylen, const uint8_t *in, size_t inlen);
 
@@ -1980,6 +1996,8 @@ typedef struct {
     uint32_t permissions;         /* of a new file: 256 + the bits VCOL_MAY_*, so that it is never open to more, not even for a moment; + 512: no versions inside it. 0: all are allowed,
                                      and a file that takes the place of another keeps those of the other. Later: vcol_perms_change (utils/perms/perms.h) */
     int new_names;                /* 1: new rows or values of an enum may bring names behind those the column has, and withdraw names (W5In.states). 0: such a change is refused */
+    int lepton;                   /* 1: JPEG files in columns of images are stored as Lepton files where that is smaller: about a fifth less, back byte for byte, but every read makes the file again.
+                                     A table that has such files keeps this when it is folded or compacted. Not together with safe */
 } W5Write;
 /* One of several tables of a plain file. name: 1 to 1000 bytes of UTF-8 without control characters, compared byte for byte. w: how this table is written, of which only cluster_by, order,
  * forget_order, collection, max_shred_cols, ext, events and hash_dir count; NULL: nothing of these. id: 0 when a file is written whole */
@@ -2235,6 +2253,7 @@ W5Write *w5_change_options(int versioned, const char *scope, const char *label, 
 void w5_change_days(W5Write *w, uint32_t days);                                                            /* sets keep_days in it */
 /* new_names; and permissions of a new file: a name or letters (utils/perms/perms.h), NULL: all. no_inner 1: it never keeps versions of its own */
 int w5_change_more(W5Write *w, int new_names, const char *permissions, int no_inner, char *err, size_t errlen);
+void w5_change_lepton(W5Write *w, int on);                                                                 /* sets lepton in it */
 int w5set_fields(W5Many *s, uint32_t col, WJBuf *out, char *err, size_t errlen);                          /* the paths of a document column, as JSON */
 /* Versions. Version v is the table as it was before change v; w5set_open_at reads it */
 typedef struct { uint64_t version, rows, bytes; int64_t time; int pending; char *what, *label, *scope; int64_t until; } W5VersionInfo;   /* rows: touched; time: ms since 1970; pending: not folded yet;
@@ -2361,7 +2380,7 @@ int w5tt_reverse(const W5TimeTree *t, uint32_t leaf_id, W5DateTime *out);
 #define W5_CAP_VIRTUAL_IO  (1ull << 9)
 #define W5_CAP_SIMD_X86    (1ull << 10)
 #define W5_CAP_TEXT        (1ull << 11)
-#define W5_CAP_JPEG        (1ull << 12)                               /* never set since 2026-12-28: JPEG files are stored as they are */
+#define W5_CAP_JPEG        (1ull << 12)                               /* JPEG files can be packed as Lepton files (W5Write.lepton) */
 
 const char *w5_version(void);
 uint64_t w5_capabilities(void);

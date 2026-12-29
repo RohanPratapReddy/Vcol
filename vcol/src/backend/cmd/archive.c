@@ -32,7 +32,7 @@ static int c_arc_notes(VacReport *r, int rc) {
 static VacPack c_arc_pack(const CArgs *a, double *last) {
     VacPack p;
     memset(&p, 0, sizeof p);
-    p.flags = (c_has(a, "owners") ? VAC_OWNERS : 0) | (c_has(a, "xattr") ? VAC_XATTR : 0) | (c_has(a, "keep-packed") ? VAC_NO_OPEN : 0) | (c_has(a, "sha256") ? VAC_SHA256 : 0);
+    p.flags = (c_has(a, "owners") ? VAC_OWNERS : 0) | (c_has(a, "xattr") ? VAC_XATTR : 0) | (c_has(a, "keep-packed") ? VAC_NO_OPEN : 0) | (c_has(a, "sha256") ? VAC_SHA256 : 0) | (c_has(a, "lepton") ? VAC_LEPTON : 0);
     p.threads = (uint32_t)c_num(a, "threads", 0); p.cores = (uint32_t)c_num(a, "cores", 0); p.group = (uint32_t)c_num(a, "group", 0); p.limits.memory = c_num(a, "memory", 0);
     p.go = c_arc_go; p.who = last;
     return p;

@@ -491,7 +491,7 @@ static int c_cp(CArgs *a) {
     char err[512] = "";
     const char *src = a->pos[0], *dst = a->pos[1];
     int r;
-    static const char *const part[] = {"table", "db", "columns", "where", "at", "optimize", "level", "safe", "hashes", "mask", "mask-key", "untrusted", "key", "secret-file"};      /* with any of them it is written again, and what it is read with counts */
+    static const char *const part[] = {"table", "db", "columns", "where", "at", "optimize", "level", "safe", "hashes", "lepton", "mask", "mask-key", "untrusted", "key", "secret-file"};      /* with any of them it is written again, and what it is read with counts */
     for (size_t k = 0; k < sizeof part / sizeof *part; k++) if (c_has(a, part[k])) {
         CTabs t;
         int rc = c_tables(a, src, &t);

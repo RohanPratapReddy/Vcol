@@ -9,6 +9,14 @@ description = "The functions of vcol-safe that vcol.c calls"
 name = "vcol_safe_ffi"
 crate-type = ["staticlib", "rlib"]             # rlib: for crates/vcol-sys
 
+[features]
+default = ["lepton"]
+lepton = ["dep:lepton_jpeg", "dep:flate2"]    # JPEG files about a fifth smaller (SPEC 19.14)
+
 [dependencies]
+# one version: it decides what the files hold. 0.5.9 needs Rust 1.99
+lepton_jpeg = { version = "=0.5.8", optional = true }
+# only a limit for lepton_jpeg: 1.2 brings a new deflate that is a few weeks old
+flate2 = { version = ">=1.0.25, <1.2", optional = true }
 vcol-safe = { version = "0.1.0", path = "..", default-features = false, features = ["aead"] }
 vcol-addons = { version = "0.1.0", path = "../addons" }                  # decoders that users bring along

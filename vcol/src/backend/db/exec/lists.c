@@ -359,7 +359,7 @@ static int xy_group(XLam *l, XVal *slot, const XVal *a, uint32_t n, XVal *o) {
     if (xy_resort(c, arg[4], &body)) return -1;
     const int subs = fabs(depth) >= 2 && key.cols > 1, top = depth < 0; uint64_t at_ = 0;
     if (xa_room(c, &r, ng * (subs ? 2 : 1) + 2, w)) return -1;
-    #define XE_TOTAL(text, rows_, many_, first) do { XVal *t_ = &r.v[at_++ * w]; for (uint64_t q_ = 0; q_ < key.cols; q_++) t_[q_] = xv_bytes(XV_TEXT, "", 0); t_[0] = (first) ? *(first) : xv_bytes(XV_TEXT, text, strlen(text)); for (uint64_t q_ = 0; q_ < val.cols; q_++) if (xy_put(l, slot, &val, q_, rows_, many_, at, m, &t_[key.cols + q_])) return -1; } while (0)
+    #define XE_TOTAL(text, rows_, many_, first) do { const XVal *const first_ = first; XVal *t_ = &r.v[at_++ * w]; for (uint64_t q_ = 0; q_ < key.cols; q_++) t_[q_] = xv_bytes(XV_TEXT, "", 0); t_[0] = first_ ? *first_ : xv_bytes(XV_TEXT, text, strlen(text)); for (uint64_t q_ = 0; q_ < val.cols; q_++) if (xy_put(l, slot, &val, q_, rows_, many_, at, m, &t_[key.cols + q_])) return -1; } while (0)
     if (head >= 2) { for (uint64_t q = 0; q < w; q++) { if (head == 3) { r.v[q] = q < key.cols ? h1[q] : h2[q - key.cols]; continue; } char t[40]; snprintf(t, sizeof t, q < key.cols ? "Row Field %llu" : "Value %llu", (unsigned long long)(q < key.cols ? q : q - key.cols) + 1); if (xv_copy(c, XV_TEXT, t, strlen(t), &r.v[q])) return -1; } at_ = 1; }
     if (depth != 0 && top) XE_TOTAL(subs ? "Grand Total" : "Total", at, m, (const XVal *)NULL);
     for (uint64_t k = 0, j; k < ng; k = j) {                         /* the groups that share the first key stand together, unless the order says otherwise */

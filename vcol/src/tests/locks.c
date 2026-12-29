@@ -19,7 +19,7 @@ static double seconds = 3;
 static char dir[600], db[700];
 static int failed;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
-static void bad(int k, const char *f, const char *e) { sh->bad[k]++; if (!sh->why[0]) snprintf(sh->why, sizeof sh->why, "%s: %s", f, e); }
+static void bad(int k, const char *f, const char *e) { sh->bad[k]++; if (!sh->why[0]) snprintf(sh->why, sizeof sh->why, "%.50s: %.240s", f, e); }
 #define CHECK(x, ...) do { if (!(x)) { printf("    FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); failed++; } } while (0)
 
 static Vdb *open_db(uint32_t wait) {

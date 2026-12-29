@@ -246,6 +246,7 @@ int vcol_may(const char *path, uint32_t need, char *err, size_t errlen) {
     prm_files_free(&f);
     return rc;
 }
+void w5_change_lepton(W5Write *w, int on) { if (w) w->lepton = on != 0; }
 int w5_change_more(W5Write *w, int new_names, const char *permissions, int no_inner, char *err, size_t errlen) {
     uint8_t bits = 255;
     w->new_names = new_names != 0;

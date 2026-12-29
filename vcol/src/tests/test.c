@@ -2335,35 +2335,37 @@ static void test_text_model(void) {
     w5v_free(&v); w5r_close(r);
     free(a); free(z); free(o);
 }
-/* JPEG files come back byte for byte, and are stored as they are at every setting */
-static void test_jpeg_files(void) {
+/* JPEG files come back byte for byte: stored as they are at every setting, and with the option lepton as Lepton files, also after a change, a fold and an append */
+static void jpeg_files_as(int pack) {
     enum { N = 60 };
     char p[512], q[512], e[512] = ""; tpath(p, sizeof p, "jpegs.vcol"); tpath(q, sizeof q, "jpegs_fast.vcol");
-    uint8_t *b = (uint8_t *)malloc(N * 4000), valid[N]; uint64_t ends[N], at = 0;
+    uint8_t *b = (uint8_t *)malloc(N * 4000 + sizeof jpg_photo), valid[N]; uint64_t ends[N], at = 0;
     for (int i = 0; i < N; i++) {
         valid[i] = i % 11 != 10;
         if (valid[i]) {
-            const uint8_t *x = jpg_samples[i % 5].p; uint64_t n = jpg_samples[i % 5].n;
-            if (i % 13 == 5) { memcpy(b + at, "J\001 is no picture", 16); at += 16; }
+            const uint8_t *x = jpg_samples[i % 5].p; uint64_t n = jpg_samples[i % 5].n;      /* the small ones share their headers: with them alone the column stays plain */
+            if (i == 2) { x = jpg_photo; n = sizeof jpg_photo; }
+            if (i % 13 == 5 || (i > 14 && i % 5 != 3)) { memcpy(b + at, "J\001 is no picture", 16); at += 16; }
             else if (i % 13 == 7) { memcpy(b + at, x, n / 2); at += n / 2; }
             else { memcpy(b + at, x, n); at += n; if (i % 4 == 1) b[at++] = (uint8_t)i; }
         }
         ends[i] = at;
     }
     W5In c = {0}; c.kind = W5I_FILES; c.name = (const uint8_t *)"img"; c.name_len = 3; c.rows = N; c.valid = valid; c.bytes = b; c.ends = ends; c.arr.code = 0xE1;
-    W5Write w; w5_write_defaults(&w);
-    CHECKF(w5_write(q, &c, 1, &w, e, sizeof e) == 0 && file_has(q, "vcol.jpeg") == 0, "write: %s", e);
+    W5Write w; w5_write_defaults(&w); w.lepton = pack;
+    CHECKF(w5_write(q, &c, 1, &w, e, sizeof e) == 0 && file_has(q, "vcol.jpeg") == 0 && file_has(q, "vcol.lepton") == pack, "write: %s", e);
     w.optimize = 1;
-    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0 && file_has(p, "vcol.jpeg") == 0, "write: %s", e);
-    W5R *r = w5r_open(p, 0, 0, 1, e, sizeof e); W5Val v = {0};
-    CHECKF(r && w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0, "profile 1 reads plain files: %s", e); w5v_free(&v);
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) == 0 && file_has(p, "vcol.jpeg") == 0 && file_has(p, "vcol.lepton") == pack, "write: %s", e);
+    w.lepton = 0;                                                    /* the file itself says from now on that it goes on like that */
+    W5R *r = w5r_open(q, 0, 0, 1, e, sizeof e); W5Val v = {0};
+    CHECKF(r && (w5r_values(r, 0, 0, N, &v, e, sizeof e) == 0) == !pack, "profile 1 reads plain files and no others: %s", e); w5v_free(&v);
     w5r_close(r);
     uint64_t g, row = 3; w.versioned = 1;
     W5In u = c; u.rows = 1; u.valid = NULL; u.bytes = jpg_samples[0].p; uint64_t one = jpg_samples[0].n; u.ends = &one;
     CHECKF(w5_update_rows(p, &row, 1, &u, 1, &w, e, sizeof e) == 0, "update: %s", e);
     w.versioned = 0;
     for (int step = 0; step < 3; step++) {                               /* a waiting change; folded; with rows appended */
-        if (step == 1) CHECKF(w5_compact(p, &w, e, sizeof e) == 0, "fold: %s", e);
+        if (step == 1) CHECKF(w5_compact(p, &w, e, sizeof e) == 0 && file_has(p, "vcol.lepton") == pack, "fold: %s", e);
         if (step == 2) CHECKF(w5_append(p, &c, 1, &w, &g, e, sizeof e) == 0, "append: %s", e);
         for (uint64_t ver = 0; ver < 2; ver++) {
             W5Many *s = w5set_open_at(p, 2, ver, e, sizeof e);
@@ -2380,6 +2382,29 @@ static void test_jpeg_files(void) {
         }
     }
     free(b);
+}
+static void test_jpeg_files(void) {
+    char e[512] = "";
+    jpeg_files_as(0);
+    CHECK(((w5_capabilities() & W5_CAP_JPEG) != 0) == vcol_lepton_here(), "what the library says it can do");
+    if (!vcol_lepton_here()) return;
+    jpeg_files_as(1);
+    int some = 0;
+    for (int k = 0; k < 5; k++) {
+        const uint8_t *x = jpg_samples[k].p; const uint64_t n = jpg_samples[k].n;
+        uint8_t *z = NULL, *back = (uint8_t *)malloc((size_t)n + 1); uint64_t size = 0; const int64_t m = w5_lepton_pack(x, n, &z);
+        if (m > 0) {
+            some++;
+            CHECK((uint64_t)m < n && w5_lepton_is(z, (uint64_t)m) && w5_lepton_size(z, (uint64_t)m, &size) == 0 && size == n, "size");
+            CHECK(w5_lepton_unpack(z, (uint64_t)m, back, n) == 0 && !memcmp(back, x, (size_t)n), "the same file");
+            CHECK(w5_lepton_unpack(z, (uint64_t)m, back, n - 1) != 0 && w5_lepton_unpack(z, (uint64_t)m / 2, back, n) != 0 && w5_lepton_unpack(z, 27, back, n) != 0, "another size, half of it, only the start");
+            for (int64_t at = 0; at < m; at += 1 + m / 40) { z[at] ^= 0x55; w5_lepton_unpack(z, (uint64_t)m, back, n); z[at] ^= 0x55; }       /* damaged: any answer, but no crash */
+        }
+        free(z); free(back);
+    }
+    CHECK(some > 0, "some are packed");
+    char p[512]; tpath(p, sizeof p, "jpeg_safe.vcol"); W5Write w; w5_write_defaults(&w); w.safe = w.lepton = 1; int64_t one = 1; W5In c = mk_num("a", 'i', 8, &one, 1, NULL);
+    CHECKF(w5_write(p, &c, 1, &w, e, sizeof e) != 0 && strstr(e, "lepton"), "a safe file with lepton: %s", e);
 }
 /* ---- streams: every kind of column pushed in batches of any size, read back against the model */
 static int st_same(const W5Val *a, uint64_t ra, const W5Val *b, uint64_t rb) {

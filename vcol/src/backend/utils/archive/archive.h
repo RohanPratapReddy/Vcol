@@ -72,6 +72,7 @@ enum {                                                                /* VacPack
     VAC_XATTR = 2,                                                    /* extended attributes too */
     VAC_NO_OPEN = 4,                                                  /* packed files (zip, docx, pdf, gz, png) stay as they are (section 6). Files above 256 MiB always do */
     VAC_SHA256 = 8,                                                   /* a SHA-256 for every file of up to 256 MiB, 32 bytes each, beside the 8 bytes of the check */
+    VAC_LEPTON = 32,                                                  /* JPEG files are packed as Lepton files: about a fifth smaller, and slower to unpack. The time for that is not counted (section 4.2) */
     VAC_FEC = 16                                                      /* repair bytes. An archive is a database file, and those cannot have them yet: VU_E_UNSUPPORTED */
 };
 /* All zero, or NULL in its place: the defaults. There is one mode and no level: the smallest result that keeps the limit for unpacking (section 4.2) */
@@ -271,6 +272,7 @@ enum {                                                                /* what a 
     VAX_P_JPEG = 4,                                                   /* the content a, a JPEG that an older Vcol packed: known, but not unpacked any more */
     VAX_P_PATCH = 5,                                                  /* the content a, changed by the patch in the content b */
     VAX_P_COLUMNS = 6,                                                /* the contents a, a + 1, .., as many as the recipe b says, written out as text */
+    VAX_P_LEPTON = 8,                                                 /* the content a, a Lepton file: the JPEG file it was made of */
     VAX_P_CHOICES = 7                                                 /* the content a, deflated again with the choices in the content b: no search, and for the streams of all packers */
 };
 typedef struct { int kind; uint64_t a, b, off, len; } VaxPart;        /* len: always the bytes this part gives. A content names only contents with a smaller id */

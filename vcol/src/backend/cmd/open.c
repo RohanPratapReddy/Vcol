@@ -231,7 +231,7 @@ static int c_keeps(const CArgs *a) { return c_has(a, "keep") | (c_num(a, "keep-d
 static W5Write c_write(const CArgs *a, uint64_t *made) {
     W5Write w;
     w5_write_defaults(&w);
-    w.versioned = c_keeps(a); w.keep_days = (uint32_t)c_num(a, "keep-days", 0); w.version_label = c_opt(a, "label");
+    w.versioned = c_keeps(a); w.keep_days = (uint32_t)c_num(a, "keep-days", 0); w.version_label = c_opt(a, "label"); w.lepton = c_has(a, "lepton");
     if (made) { *made = 0; w.version_made = made; }
     return w;
 }

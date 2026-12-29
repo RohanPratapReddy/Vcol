@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 
+/* numbers as the digits of words in a base (codec/program.c, RADIX): n numbers below base, each of them in a word of bits bits (at most 63), top = base^each; x / base = (x * mul >> 64) >> shift */
+typedef struct { uint64_t base, n, words, top, mul; unsigned each, bits, shift; } Radix;
 typedef struct {
     const char *name;
     /* the rows first + i with lo <= x[i] <= lo + span, rising -> how many. Signed and unsigned are the same here: the difference to lo wraps around. x: n numbers. out: room for n + 8 */
@@ -25,6 +27,9 @@ typedef struct {
     void (*planes)(uint8_t *out, const uint8_t *const *plane, uint32_t same, uint64_t n, uint32_t w);
     /* n numbers (a multiple of 8) of `bits` bits (1 to 8 * w) as numbers of w bytes (1, 2, 4, 8). Reads up to 9 bytes behind the last number */
     void (*bits)(uint8_t *out, const uint8_t *in, uint64_t n, unsigned bits, unsigned w);
+    /* q->each numbers of w bytes from each of `words` words that begin with the first bit of in -> not 0: a word is not below q->top. Every number fits w bytes. Reads up to 9 bytes behind the last
+     * word, writes up to 3 numbers behind the last one */
+    uint64_t (*radix)(uint8_t *out, const uint8_t *in, uint64_t words, const Radix *q, unsigned w);
     /* out[0] = first, out[i + 1] = out[i] + d[i], in numbers of w bytes. d: n differences of dw bytes, zig: 0, -1, 1, -2 ... as 0, 1, 2, 3. out: n + 1 numbers */
     void (*sums)(uint8_t *out, const uint8_t *d, uint64_t n, uint64_t first, unsigned w, unsigned dw, int zig);
     /* n rows of texts, one after another: row i is value x[i] (a number of w bytes: 1, 2, 4) of a table, value k is data[offsets[k] .. offsets[k + 1]); a row with valid 0 is empty (valid

@@ -89,6 +89,36 @@ static void t_bits(const VKernels *c, const VKernels *k, unsigned bits, unsigned
         memcpy(&got, a + i * w, w); OK(got == v, "bits plain");
     }
 }
+static void t_radix(const VKernels *c, const VKernels *k) {           /* digits against plain division, with words that are too large, too */
+    static uint8_t in[9 * 400 + 64], a[63 * 8 * 400 + 64], b[63 * 8 * 400 + 64];
+    Radix q = {0};
+    for (;;) {
+        const unsigned long long most = 1ull << (1 + rnd() % 31);
+        q.base = 2 + rnd() % (rnd() % 4 ? most : 1ull << 31); if (q.base > 1ull << 31) q.base = 1ull << 31;
+        unsigned can = 0; q.top = 1;
+        while (can < 63 && q.top <= (1ull << 63) / q.base) { q.top *= q.base; can++; }
+        if (can < 2) continue;
+        q.each = 2 + (unsigned)(rnd() % (can - 1)); q.top = 1;
+        for (unsigned i = 0; i < q.each; i++) q.top *= q.base;
+        q.bits = 64 - (unsigned)__builtin_clzll(q.top - 1);
+        break;
+    }
+    const unsigned l = 64 - (unsigned)__builtin_clzll(q.base - 1);
+    q.mul = (uint64_t)((((unsigned __int128)1 << (63 + l)) + q.base - 1) / q.base); q.shift = l - 1;
+    unsigned w = 8; if (rnd() % 2) for (w = 1; (q.base - 1) >> 8 * w; w *= 2) {}
+    const uint64_t words = rnd() % 400; int over = 0;
+    memset(in, 0, sizeof in); memset(a, 1, sizeof a); memset(b, 2, sizeof b);
+    for (uint64_t j = 0; j < words; j++) {
+        uint64_t v = rnd() % 8 ? rnd() % q.top : rnd() % 2 ? q.top - 1 - rnd() % 3 % q.top : (rnd() % (q.top / q.base)) * q.base;
+        if (rnd() % 20000 == 0) v = rnd() & ((1ull << q.bits) - 1);
+        over |= v >= q.top;
+        for (unsigned i = 0; i < q.bits; i++) if (v >> i & 1) in[(j * q.bits + i) / 8] |= (uint8_t)(1u << (j * q.bits + i) % 8);
+        for (unsigned i = 0; i < q.each; i++) { const uint64_t x = v % q.base; memcpy(a + (j * q.each + i) * w, &x, w); v /= q.base; }
+    }
+    static uint8_t e[sizeof b];
+    const uint64_t r = k->radix(b, in, words, &q, w), t = c->radix(e, in, words, &q, w);
+    OK((r != 0) == over && (t != 0) == over && (over || (!memcmp(a, b, words * q.each * w) && !memcmp(a, e, words * q.each * w))), "digits base %llu each %u bits %u w %u words %llu", (unsigned long long)q.base, q.each, q.bits, w, (unsigned long long)words);
+}
 static void t_sums(const VKernels *c, const VKernels *k) {
     const unsigned w = 1u << (rnd() % 4), dw = 1u << (rnd() % 4); const int zig = (int)(rnd() & 1); const uint64_t n = some(), first = rnd(); const size_t sh = rnd() % 64;
     uint8_t *p = in_ - n * dw - (rnd() & 1 ? sh : 0);
@@ -431,7 +461,7 @@ int main(int argc, char **argv) {
         const VKernels *k = vk_named(names[q]);
         if (!k) continue;
         const uint64_t was = checks;
-        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_unscale(c, k); t_runs(c, k); t_waves(c, k); t_fractions(c, k); t_correct(c, k); t_pixels(k); t_loops(c, k); t_utf8(c, k); }
+        for (uint64_t r = 0; r < rounds; r++) { t_range(c, k); t_range(c, k); t_planes(c, k); t_radix(c, k); t_radix(c, k); t_sums(c, k); t_texts(c, k); t_ends(c, k); t_scale(c, k); t_unscale(c, k); t_runs(c, k); t_waves(c, k); t_fractions(c, k); t_correct(c, k); t_pixels(k); t_loops(c, k); t_utf8(c, k); }
         for (unsigned w = 1; w <= 8; w *= 2) for (unsigned b = 1; b <= 8 * w; b++) for (uint64_t r = 0; r < 2 + rounds / 200; r++) t_bits(c, k, b, w);
         t_utf8_all(c, k);
         printf("  %-6s %llu checks%s\n", names[q], (unsigned long long)(checks - was), k == vk() ? ", used on this processor" : "");

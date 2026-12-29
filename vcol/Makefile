@@ -177,6 +177,10 @@ $(B)/workers: $(TOP)/src/tests/workers.c $(B)/vcol.o $(RUST)
 $(B)/partset $(B)/tables: $(B)/%: $(TOP)/src/tests/%.c $(MODULES) $(B)/check.o $(RUST)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/check.o -o $@ $(LIBS)
+# new numbers and digits (SPEC 19.5) in both readers, with changed bytes: checksums are off in this program alone
+$(B)/first: $(TOP)/src/tests/first.c $(TOP)/src/tests/cross.c $(MODULES) $(TOP)/src/backend/utils/checks/check.c $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -Wno-unused-function -DVCOL_FUZZ_SKIP_CRC -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION $< $(TOP)/src/backend/utils/checks/check.c -o $@ $(LIBS)
 # the libraries of others in utils/seal against the official values of NIST and RFC 9106
 $(B)/seal_libs: $(TOP)/src/tests/seal_libs.c $(MODULES) $(wildcard $(TOP)/src/backend/utils/seal/*/src/*.inc)
 	mkdir -p $(B)
@@ -204,13 +208,14 @@ vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/tables $(B)/history $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
 	cd $(B) && TMPDIR=$(B) $(B)/card
 	cd $(B) && TMPDIR=$(B) $(B)/workers
 	cd $(B) && TMPDIR=$(B) $(B)/partset
+	cd $(B) && TMPDIR=$(B) $(B)/first
 	cd $(B) && TMPDIR=$(B) $(B)/history
 	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
 	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp

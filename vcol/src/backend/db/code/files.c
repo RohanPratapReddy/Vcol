@@ -36,7 +36,7 @@ static const struct { const char *w, *key; char how; int port; } fl_opts[] = {
     {"rows", "rows", '+', FL_VER}, {"limit", "most", '#', FL_VER}, {"all", "all", '+', FL_VER}, {"days", "days", '#', FL_VER}, {"deep", "deep", '+', FL_VER}, {"off", "on", '-', FL_VER}, {"complete", "complete", '+', FL_VER}, {"checkpoint", "checkpoint", '+', FL_VER},
     {"table", "", '@', FL_VER}, {"column", "column", '=', FL_VER}, {"row", "row", '#', FL_VER}, {"work", "work", '=', FL_VER}, {"diffs", "most_diffs", '#', FL_VER}, {"percent", "most_percent", '#', FL_VER},
     {"replace", "replace", '+', 0}, {"files", "names", 'L', FL_ARC}, {"flat", "flat", '+', FL_ARC}, {"restore", "restore", '+', FL_ARC}, {"owners", "owners", '+', FL_ARC}, {"attributes", "xattr", '+', FL_ARC}, {"sha256", "sha256", '+', FL_ARC},
-    {"keep_packed", "keep_packed", '+', FL_ARC}, {"threads", "threads", '#', FL_ARC},
+    {"keep_packed", "keep_packed", '+', FL_ARC}, {"lepton", "lepton", '+', FL_ARC}, {"threads", "threads", '#', FL_ARC},
     {"count", "count", '#', FL_SET}, {"limit_rows", "limit_rows", '#', FL_SET}, {"limit_bytes", "limit_bytes", '#', FL_SET}, {"ecc", "ecc", '#', FL_SET}, {"file", "file", '$', FL_SET}, {"columns", "columns", 'L', FL_SET}, {"folders", "folders", '#', FL_SET}, {"level", "level", '#', FL_SET}};
 
 static int cv_rmdir(const char *p);

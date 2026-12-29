@@ -315,7 +315,7 @@ typedef struct {
     uint64_t *order;
     const uint8_t *cluster; uint32_t cluster_len;
     const char **hash_dir; uint32_t nhash_dir;
-    int words, collection;
+    int words, collection, lepton;
 } Kept;
 static inline void kept_free(Kept *k) { w5b_keep_free(&k->keep); free(k->ext); free(k->ev); free(k->order); free(k->hash_dir); }
 
@@ -374,6 +374,7 @@ static inline int edit_gather(W5Many *s, Kept *k, char *err, size_t errlen) {
             if ((x.name_len == 11 || x.name_len == 15) && !memcmp(x.name, "vcol.rowids.raw", x.name_len)) continue;       /* the fold makes a new one */
             if (x.name_len == 11 && !memcmp(x.name, "vcol.hashes", 11)) continue;       /* and the writer this one, when it is asked for */
             if (x.name_len == 12 && !memcmp(x.name, "vcol.rawyaml", 12)) continue;      /* made again from the documents */
+            if (x.name_len == 11 && !memcmp(x.name, "vcol.lepton", 11)) { k->lepton = 1; continue; }     /* the writer packs again */
             if (x.name_len == 9 && !memcmp(x.name, "vcol.jpeg", 9)) continue;            /* values that were read are plain files */
             if (x.follows && (s->ov || nf > 1) && !(x.name_len == 12 && !memcmp(x.name, "vcol.hashdir", 12))) continue;   /* true only while the values stay */
             if (col >= 0) {                                          /* the column's number in the table, by its name: columns may have gone */
@@ -464,6 +465,7 @@ static inline void with_kept(W5Write *w, const W5Write *given, const Kept *k, ui
     if (!w->cluster_by && k->cluster) { w->cluster_by = k->cluster; w->cluster_len = k->cluster_len; w->order = k->order; }
     if (w->vocabulary < 0 && k->words) w->vocabulary = 1;
     w->collection |= k->collection;
+    if (k->lepton && !w->safe) w->lepton = 1;
     if (!w->events) { w->events = k->ev; w->nevents = k->nev; }
     if (!w->ext) {
         w->ext = k->ext; w->next = k->next;

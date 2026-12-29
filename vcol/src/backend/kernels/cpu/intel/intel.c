@@ -251,6 +251,79 @@ AVX2 static uint64_t unscale_avx2(uint8_t *out, const uint8_t *x, uint64_t n, do
     return bad + unscale_c(out + 8 * i, x + i * w, n - i, by, w);
 }
 
+/* ---- digits: four words at a time as doubles, for words of at most 50 bits; for longer ones plain C is as fast. The factor is a little more than 1 / base, by less than 2^-51 of it with the rounding of
+ * the product: v / base is never made smaller than a whole number that it is, and it stays below the next one as long as v x 2^-51 < 1. So the quotient is exact, and so is what is left */
+AVX2 static inline __m256d radix_as_double(__m256i v) { const __m256d two52 = _mm256_set1_pd(4503599627370496.0); return _mm256_sub_pd(_mm256_or_pd(_mm256_castsi256_pd(v), two52), two52); }
+AVX2 static inline __m256d radix_digit(__m256d v, __m256d inv, __m256d base, __m128i *digit) {
+    const __m256d q = _mm256_floor_pd(_mm256_mul_pd(v, inv));
+    *digit = _mm256_cvttpd_epi32(_mm256_sub_pd(v, _mm256_mul_pd(q, base)));
+    return q;
+}
+enum { RADIX_AT = 32 };                                                    /* words at a time: every step runs over all of them, so that none waits for the one before */
+AVX2 static inline void radix_digits(__m256d v[RADIX_AT / 4], __m256d inv, __m256d base, __m128i (*d)[RADIX_AT / 4], unsigned n) {
+    for (unsigned k = 0; k + 1 < n; k++) for (unsigned i = 0; i < RADIX_AT / 4; i++) v[i] = radix_digit(v[i], inv, base, &d[k][i]);
+    for (unsigned i = 0; i < RADIX_AT / 4; i++) d[n - 1][i] = _mm256_cvttpd_epi32(v[i]);
+}
+AVX2 static uint64_t radix_avx2(uint8_t *out, const uint8_t *in, uint64_t words, const Radix *q, unsigned w) {
+    if (q->bits > 50) return radix_c(out, in, words, q, w);
+    const unsigned each = q->each, bits = q->bits;
+    const double more = nextafter(1.0 / (double)q->base, 1);
+    const __m256d inv = _mm256_set1_pd(more), base = _mm256_set1_pd((double)q->base), top = _mm256_set1_pd((double)q->top);
+    const uint64_t few = words / RADIX_AT * RADIX_AT, step = (uint64_t)each * w, cut = (1ull << bits) - 1;
+    const __m256i mask = _mm256_set1_epi64x((long long)cut), seven = _mm256_set1_epi64x(7), on = _mm256_set1_epi64x(4ll * bits);
+    const __m128i two = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1), one = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    uint64_t at = 0, bad = 0;
+    __m256d wrong = _mm256_setzero_pd();
+    __m128i d[56][RADIX_AT / 4];
+    for (unsigned k = each; k % 4; k++) memset(d[k], 0, sizeof d[k]);
+    for (uint64_t j = 0; j < few; j += RADIX_AT, out += RADIX_AT * step) {
+        __m256d v[RADIX_AT / 4];
+        __m256i place = _mm256_set_epi64x((long long)(at % 8 + 3 * bits), (long long)(at % 8 + 2 * bits), (long long)(at % 8 + bits), (long long)(at % 8));
+        for (unsigned i = 0; i < RADIX_AT / 4; i++, place = _mm256_add_epi64(place, on)) {
+            const uint64_t t = at + 4ull * i * bits;                 /* four reads of 8 bytes: on some processors faster than one gather */
+#define TWO(a, b) _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(const void *)(in + (a) / 8)), _mm_loadl_epi64((const __m128i *)(const void *)(in + (b) / 8)))
+            const __m256i x = _mm256_inserti128_si256(_mm256_castsi128_si256(TWO(t, t + bits)), TWO(t + 2 * bits, t + 3 * bits), 1);
+#undef TWO
+            v[i] = radix_as_double(_mm256_and_si256(_mm256_srlv_epi64(x, _mm256_and_si256(place, seven)), mask));
+            wrong = _mm256_or_pd(wrong, _mm256_cmp_pd(v[i], top, _CMP_GE_OQ));
+        }
+        at += RADIX_AT * bits;
+        radix_digits(v, inv, base, d, each);
+        /* digits k .. k + 3 of four words -> four digits of one word. What is written too much, up to 3 numbers, belongs to the next word: that one is written later, so the words go one after another */
+        for (unsigned i = 0; i < RADIX_AT; i += 4) {
+            __m128i z[56];
+            if (each <= 4 && w >= 2) {                                   /* the usual case without the loops below */
+                const __m128i a = _mm_unpacklo_epi32(d[0][i / 4], d[1][i / 4]), b = _mm_unpackhi_epi32(d[0][i / 4], d[1][i / 4]), c = _mm_unpacklo_epi32(d[2][i / 4], d[3][i / 4]), e = _mm_unpackhi_epi32(d[2][i / 4], d[3][i / 4]);
+                const __m128i y0 = _mm_unpacklo_epi64(a, c), y1 = _mm_unpackhi_epi64(a, c), y2 = _mm_unpacklo_epi64(b, e), y3 = _mm_unpackhi_epi64(b, e);
+                uint8_t *o = out + i * step;
+                if (w == 4) { SAVE2(o, y0); SAVE2(o + step, y1); SAVE2(o + 2 * step, y2); SAVE2(o + 3 * step, y3); }
+                else if (w == 2) {
+                    const __m128i m = _mm_shuffle_epi8(y0, two), n = _mm_shuffle_epi8(y1, two), g = _mm_shuffle_epi8(y2, two), h = _mm_shuffle_epi8(y3, two);
+                    _mm_storel_epi64((__m128i *)(void *)o, m); _mm_storel_epi64((__m128i *)(void *)(o + step), n); _mm_storel_epi64((__m128i *)(void *)(o + 2 * step), g); _mm_storel_epi64((__m128i *)(void *)(o + 3 * step), h);
+                } else { SAVE4(o, _mm256_cvtepu32_epi64(y0)); SAVE4(o + step, _mm256_cvtepu32_epi64(y1)); SAVE4(o + 2 * step, _mm256_cvtepu32_epi64(y2)); SAVE4(o + 3 * step, _mm256_cvtepu32_epi64(y3)); }
+                continue;
+            }
+            for (unsigned k = 0; k < each; k += 4) {
+                const __m128i d0 = d[k][i / 4], d1 = d[k + 1][i / 4], d2 = d[k + 2][i / 4], d3 = d[k + 3][i / 4];
+                const __m128i a = _mm_unpacklo_epi32(d0, d1), b = _mm_unpackhi_epi32(d0, d1), c = _mm_unpacklo_epi32(d2, d3), e = _mm_unpackhi_epi32(d2, d3);
+                z[k] = _mm_unpacklo_epi64(a, c); z[k + 1] = _mm_unpackhi_epi64(a, c); z[k + 2] = _mm_unpacklo_epi64(b, e); z[k + 3] = _mm_unpackhi_epi64(b, e);
+            }
+#define PUT(how) for (unsigned g = 0; g < 4; g++) for (unsigned k = 0; k < each; k += 4) { uint8_t *o = out + (i + g) * step + k * w; const __m128i y = z[k + g]; how; }
+            if (w == 4) { PUT(SAVE2(o, y)) } else if (w == 8) { PUT(SAVE4(o, _mm256_cvtepu32_epi64(y))) }
+            else if (w == 2) { PUT(_mm_storel_epi64((__m128i *)(void *)o, _mm_shuffle_epi8(y, two))) } else { PUT(const int f = _mm_cvtsi128_si32(_mm_shuffle_epi8(y, one)); memcpy(o, &f, 4)) }
+#undef PUT
+        }
+    }
+    bad |= (uint64_t)_mm256_movemask_pd(wrong);
+    for (uint64_t j = few; j < words; j++, at += bits) {
+        const uint8_t *b = in + at / 8; const unsigned sh = at % 8; uint64_t x; memcpy(&x, b, 8);
+        x = (x >> sh | (uint64_t)b[8] << 1 << (63 - sh)) & cut;
+        bad |= x >= q->top;
+        for (unsigned k = 0; k < each; k++, out += w) { const uint64_t y = x % q->base; memcpy(out, &y, w); x /= q->base; }
+    }
+    return bad;
+}
+
 /* ---- runs: always whole registers, the next run overwrites what was too much. The last ones, where that would be behind the end, by plain C */
 AVX2 static void runs_avx2(uint8_t *out, const uint8_t *end, const uint8_t *x, const uint8_t *len, uint64_t m, unsigned w, unsigned l) {
     uint64_t j = 0;
@@ -490,7 +563,7 @@ AVX2 static int wave8_avx2(int32_t *z, const int32_t *q, const int16_t *pairs, c
 
 static void vk_sse2(VKernels *k) { k->name = "sse2"; k->planes = planes_sse2; k->pick = pick_sse2; }
 static void vk_avx2(VKernels *k) {
-    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2; k->runs = runs_avx2; k->unscale = unscale_avx2; k->minmaxf = minmaxf_avx2; loops_avx2(k); waves_avx2(k); k->wave = wave8_avx2; k->pixels = pixels_avx2; k->correct = correct_avx2; k->dots = dots_avx2; k->nearest = nearest_avx2; k->colors = colors_c;      /* AVX2 was slower there */
+    k->name = "avx2"; k->planes = planes_avx2; k->bits = bits_avx2; k->radix = radix_avx2; k->sums = sums_avx2; k->utf8 = utf8_avx2; k->ends = ends_avx2; k->scale = scale_avx2; k->runs = runs_avx2; k->unscale = unscale_avx2; k->minmaxf = minmaxf_avx2; loops_avx2(k); waves_avx2(k); k->wave = wave8_avx2; k->pixels = pixels_avx2; k->correct = correct_avx2; k->dots = dots_avx2; k->nearest = nearest_avx2; k->colors = colors_c;      /* AVX2 was slower there */
     k->range8 = range8_avx2; k->range16 = range16_avx2; k->range32 = range32_avx2; k->range64 = range64_avx2; k->rangef4 = rangef4_avx2; k->rangef8 = rangef8_avx2;
 }
 #undef AVX2

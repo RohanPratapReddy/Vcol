@@ -39,3 +39,7 @@ zeroize = { version = "1.9.1", optional = true }
 overflow-checks = true
 lto = true
 codegen-units = 1
+
+# as its authors build and measure it
+[profile.release.package.lepton_jpeg]
+overflow-checks = false

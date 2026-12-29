@@ -258,7 +258,7 @@ static inline Trained train_sizes(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_
                     int64_t g = v5_sizes(z, cap, y.p, y.n, raw, (uint64_t)rn);
                     free(z);
                     size += g > 0 ? (uint64_t)g : w5a_bytes(y);
-                } else size += (uint64_t)zlen(y.p, w5a_bytes(y), 3, NULL, 0);
+                } else size += st[q].list[k] ? w5a_bytes(y) : (uint64_t)zlen(y.p, w5a_bytes(y), 3, NULL, 0);
             }
         }
         for (uint64_t q = 0; q < nsome; q++) w5_step_free(&st[q]);
@@ -796,6 +796,13 @@ static inline Cuts cuts_of(W5Enc *e, W5Col *c, W5A data, uint64_t first, uint64_
                 free(whole);
             }
             out.a = 0; out.g = g; out.cuts = found; out.n = ne;
+            /* all of one length that is a power of two, the last one at most as long: no row map is needed */
+            const uint64_t len = ne > 1 ? found[0].b - found[0].a : rows;
+            int by = 0;
+            while (1ull << by < len) by++;
+            int even = by <= 20 && (ne == 1 || 1ull << by == len);
+            for (uint64_t t = 0; t < ne && even; t++) even = found[t].a == first + (t << by) && (t + 1 == ne || found[t].b == found[t].a + len);
+            if (even && found[ne - 1].b - found[ne - 1].a <= 1ull << by) { out.a = by; out.g = 0; }
             return out;
         }
     }
@@ -1029,6 +1036,11 @@ static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, doub
         for (int t = 0; t < nc; t++) got[t] = keep_(&made, w5_attempt(e, close[t], x, c, share, o));
         for (int t = 0; t < nc; t++) if (got[t] && (!top || w5cost(got[t]) < w5cost(top))) top = got[t];
     }
+    if (top && best && x.k == 'u' && best->name.id != P_FIRST && (o->level > 1 || o->optimize)) {      /* numbers by first appearance: only the first chunks have new ones, and the samples may have missed them */
+        const W5Plan *sub[2] = {best, w5_plan0(&e->plans, P_RAW)};
+        W5Asm *a = keep_(&made, w5_attempt(e, w5_plan(&e->plans, w5_name(P_FIRST, 1, 0, 0), 2, sub), x, c, share, o));
+        if (a && w5cost(a) + 8 * (1 - share) * (double)a->nins * o->ns_byte < w5cost(top)) top = a;      /* a program for these chunks alone */
+    }
     if (o->exact && o->level >= 0) {
         W5Search *s = w5_search(&e->plans, o, c, share, 1);
         W5Way ways[40];
@@ -1055,7 +1067,7 @@ static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, doub
 
 static inline int is_two(int c) {
     return c == V5_ADD || c == V5_DELTA || c == V5_RUNS || c == V5_SPARSE || c == V5_ATOMS || c == V5_PATCH || c == V5_PATCHIN || c == V5_JOIN || c == V5_MOTION ||
-           c == V5_FILTER || c == V5_TIMES;
+           c == V5_FILTER || c == V5_TIMES || c == V5_FIRST;
 }
 /* one program from the finished Asms of one chunk -> bytes (malloc), first stream of every group; -1: too large */
 static inline int64_t program(W5Asm **parts, uint32_t np, int lw, uint8_t **out, uint32_t **first_out, uint32_t *nfirst) {

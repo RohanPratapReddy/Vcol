@@ -2,6 +2,8 @@
 
 /* Programs under construction, plans, the steps that turn an array into simpler arrays, and the search for the cheapest plan (SPEC.md 19.8).
  * A plan is a tree: a step name and one plan for every array the step gives; its leaves are "leaf" (bytes) and "pack" (wider numbers as one byte string).
+ * What a step needs to be undone (places, lengths, weights, moved blocks) is stored as it is and counted at that size: no coder and no other step works on it.
+ * The coder is the last stage of every plan, also of the one without a step. While steps are compared its result is only estimated (left_over).
  * Cost of a program = (stored bytes + 2 per stream + the program's share) x ns per byte + decode time. */
 
 /* ================================================================================================ programs */
@@ -98,7 +100,7 @@ uint32_t w5beside(W5Asm *s, const uint32_t *regs, uint32_t n) {
 }
 static inline int two(int c) {
     return c == V5_ADD || c == V5_DELTA || c == V5_RUNS || c == V5_SPARSE || c == V5_ATOMS || c == V5_PATCH || c == V5_PATCHIN || c == V5_JOIN || c == V5_MOTION ||
-           c == V5_FILTER || c == V5_TIMES;
+           c == V5_FILTER || c == V5_TIMES || c == V5_FIRST;
 }
 void w5tidy(W5Asm *s) {
     uint32_t most = 0;
@@ -223,6 +225,7 @@ static inline uint64_t as_bits(double v, int w) {                            /* 
 /* ================================================================================================ steps */
 
 static inline void sub_add(W5Step *o, W5A a, int full) { o->sub[o->nsub] = a; o->full[o->nsub] = full; o->nsub++; }
+static inline void list_add(W5Step *o, W5A a) { o->list[o->nsub] = 1; sub_add(o, a, 1); }      /* what undoes the step: stored as it is */
 void w5_step_free(W5Step *s) {
     for (int k = 0; k < s->nsub; k++) w5a_free(&s->sub[k]);
     for (int k = 0; k < 2; k++) { free(s->own[k]); s->own[k] = NULL; }
@@ -268,6 +271,23 @@ static inline int s_bits(W5Env *e, W5A x, int full, W5Step *o) {
     o->v[0] = (int64_t)plan_mask_of(lo, w); o->v[1] = lo != 0; o->v[2] = bits;
     double nb = (double)w5a_bytes(x);
     o->ns = W5_NS[V5_BITS] * slow * nb + (lo ? W5_NS[V5_ADD] * nb : 0) + e->opt->ns_byte * ((double)((uint64_t)bits * x.n) / 8 + 1);
+    o->keep = minus(x, lo);
+    return 1;
+}
+
+static inline double radix_slow(int w) { return w == 1 ? 1.05 : w == 2 ? .775 : w == 4 ? .525 : .2875; }      /* packed bits and .3 ns a number */
+/* the same for numbers whose range is no power of 2: digits (codec/program.c, RADIX) */
+static inline int s_radix(W5Env *e, W5A x, int full, W5Step *o) {
+    (void)full;
+    const int w = x.w;
+    i128 lo, hi;
+    Radix q;
+    range_of(x, &lo, &hi);
+    if (lo > 0 && (double)lo < .01 * (double)hi) lo = 0;
+    if (x.n < 64 || hi - lo >= (i128)1 << 31 || radix_best(&q, (uint64_t)(hi - lo) + 1, x.n, e->opt->optimize ? 63 : 50)) return 0;
+    const double nb = (double)w5a_bytes(x);
+    o->v[0] = (int64_t)plan_mask_of(lo, w); o->v[1] = lo != 0; o->v[2] = (int64_t)q.base; o->v[3] = q.each;
+    o->ns = W5_NS[V5_RADIX] * radix_slow(w) * nb + (lo ? W5_NS[V5_ADD] * nb : 0) + e->opt->ns_byte * (double)radix_len(&q);
     o->keep = minus(x, lo);
     return 1;
 }
@@ -324,20 +344,42 @@ static inline int s_step(W5Env *e, W5A x, int full, W5Step *o) {
     return 1;
 }
 
+/* the width of the lengths: a stretch longer than a narrow length holds is cut into several. add: entries more than m. each: bytes an entry more costs beside its length.
+ * gap: a cut gap takes a zero as its value, which stands for one place itself */
+static inline int list_width(const uint64_t *len, uint64_t m, int most, int each, int gap, uint64_t *add) {
+    int best = most;
+    uint64_t least = 0, extra = 0;
+    for (int w = most; w >= 1; w /= 2) {
+        const uint64_t cap = (1ull << 8 * w) - 1;
+        uint64_t more_ = 0;
+        for (uint64_t k = 0; k < m; k++) if (len[k] > cap) more_ += gap ? len[k] / (cap + 1) : (len[k] - 1) / cap;
+        const uint64_t bytes = (m + more_) * (uint64_t)w + more_ * (uint64_t)each;
+        if (w == most || bytes < least) { least = bytes; best = w; extra = more_; }
+    }
+    *add = extra;
+    return best;
+}
 static inline int s_runs(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e; (void)full;
     const uint64_t n = x.n, turns = vk()->turns(x.p, n, x.w);
     if (turns >= n / 4 || !turns) return 0;
-    uint64_t *at = (uint64_t *)w5_alloc((turns + 1) * 8), m = 0;
+    uint64_t *at = (uint64_t *)w5_alloc((turns + 1) * 16), *len = at + turns + 1, m = 0, top = 0, add = 0;
     at[m++] = 0;
     for (uint64_t k = 1; k < n; k++) if (memcmp(x.p + k * x.w, x.p + (k - 1) * x.w, x.w)) at[m++] = k;
-    uint64_t top = 0;
-    for (uint64_t k = 0; k < m; k++) { uint64_t l = (k + 1 < m ? at[k + 1] : n) - at[k]; if (l > top) top = l; }
-    int lw = w5_digits(top, 4);
-    W5A ln = w5a_new(m, lw, 'u');
-    for (uint64_t k = 0; k < m; k++) w5a_set(ln, k, (k + 1 < m ? at[k + 1] : n) - at[k]);
-    sub_add(o, take(x, at, m), 1);
-    sub_add(o, ln, 1);
+    for (uint64_t k = 0; k < m; k++) { len[k] = (k + 1 < m ? at[k + 1] : n) - at[k]; if (len[k] > top) top = len[k]; }
+    const int lw = list_width(len, m, w5_digits(top, 4), x.w, 0, &add);
+    const uint64_t cap = (1ull << 8 * lw) - 1;
+    W5A v = w5a_new(m + add, x.w, x.k), ln = w5a_new(m + add, lw, 'u');
+    uint64_t j = 0;
+    for (uint64_t k = 0; k < m; k++)
+        for (uint64_t left = len[k]; left; j++) {
+            const uint64_t part = left < cap ? left : cap;
+            memcpy(v.p + j * x.w, x.p + at[k] * x.w, x.w);
+            w5a_set(ln, j, part);
+            left -= part;
+        }
+    sub_add(o, v, 1);
+    list_add(o, ln);
     free(at);
     o->v[0] = x.w | lw << 8;
     o->ns = W5_NS[V5_RUNS] * (double)w5a_bytes(x);
@@ -348,17 +390,63 @@ static inline int s_sparse(W5Env *e, W5A x, int full, W5Step *o) {
     (void)e; (void)full;
     const uint64_t n = x.n, m = vk()->nonzero(x.p, n, x.w);
     if (m > n / 4 || !m) return 0;
-    uint64_t *at = (uint64_t *)w5_alloc(m * 8), j = 0, top = 0;
+    uint64_t *at = (uint64_t *)w5_alloc((2 * m + 1) * 8), *gap = at + m, j = 0, top = 0, add = 0;
     for (uint64_t k = 0; k < n; k++) if (w5a_u(x, k)) at[j++] = k;
-    for (uint64_t k = 0; k <= m; k++) { uint64_t g = (k < m ? at[k] : n) - (k ? at[k - 1] + 1 : 0); if (g > top) top = g; }
-    int gw = w5_digits(top, 4);
-    W5A gaps = w5a_new(m + 1, gw, 'u');
-    for (uint64_t k = 0; k <= m; k++) w5a_set(gaps, k, (k < m ? at[k] : n) - (k ? at[k - 1] + 1 : 0));
-    sub_add(o, take(x, at, m), 1);
-    sub_add(o, gaps, 1);
+    for (uint64_t k = 0; k <= m; k++) { gap[k] = (k < m ? at[k] : n) - (k ? at[k - 1] + 1 : 0); if (gap[k] > top) top = gap[k]; }
+    const int gw = list_width(gap, m + 1, w5_digits(top, 4), x.w, 1, &add);
+    const uint64_t cap = (1ull << 8 * gw) - 1;
+    W5A v = w5a_new(m + add, x.w, x.k), gaps = w5a_new(m + add + 1, gw, 'u');
+    j = 0;
+    for (uint64_t k = 0; k <= m; k++) {
+        uint64_t left = gap[k];
+        for (; left > cap; left -= cap + 1) w5a_set(gaps, j++, cap);      /* then a zero, which v has already */
+        w5a_set(gaps, j, left);
+        if (k < m) memcpy(v.p + j * x.w, x.p + at[k] * x.w, x.w);
+        j++;
+    }
+    sub_add(o, v, 1);
+    list_add(o, gaps);
     free(at);
     o->v[0] = x.w | gw << 8;
     o->ns = W5_NS[V5_SPARSE] * (double)w5a_bytes(x);
+    return 1;
+}
+
+/* Numbers in the order in which they first appear: a new one is always the next, so only that it is new has to be written. A chunk starts where the ones before it ended.
+ * apart 0: 0 for a new one, else the number + 1. apart 1: the others alone, and a bit for every row up to the last new one.
+ * Any array comes back unchanged, whatever is taken as the first new number; only what may follow from it is asked for here */
+static inline int s_first(W5Env *e, W5A x, int full, W5Step *o, int apart) {
+    (void)full;
+    const uint64_t n = x.n;
+    if (n < 256 || x.k != 'u') return 0;
+    uint64_t start = 0, news = 0, back = 0, top = 0, last = 0, stop = 0, left = 0;
+#define LOOP(T, S) { T most; memcpy(&most, x.p, sizeof most); start = most; news = 1; \
+        for (uint64_t k = 1; k < n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); back += v < most; if (v <= most) continue; if (v != (T)(most + 1)) { start = v; news = 0; } news++; most = v; last = k; } top = most; }
+    W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+    if (news < 32 || (!apart && news < n / 256) || back < n / 16 || (!apart && top == (x.w == 8 ? UINT64_MAX : (1ull << 8 * x.w) - 1))) return 0;
+    if (apart) {                                                  /* the bits end where new ones are rare: from there on they stand among the others, as they are */
+        const double each = (double)(64 - __builtin_clzll(top | 1));
+        double best = 64;
+        uint64_t some = 0;
+#define LOOP(T, S) { T next = (T)start; for (uint64_t k = 0; k <= last; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); if (v != next) continue; \
+            next = (T)(next + 1); some++; const double won = (double)some * each - (double)k; if (won > best) { best = won; stop = k; left = some; } } }
+        W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+        if (!left) return 0;
+        news = left; last = stop;
+    }
+    W5A y = w5a_new(apart ? n - news : n, x.w, 'u'), bits = {0};
+    if (apart) { bits = w5a_new(x.w + last / 8 + 1, 1, 'u'); memset(bits.p, 0, bits.n); memcpy(bits.p, &start, (size_t)x.w); }
+#define LOOP(T, S) { T next = (T)start; uint64_t q = 0; for (uint64_t k = 0; k < n; k++) { T v; memcpy(&v, x.p + k * sizeof v, sizeof v); const T is = v == next && k <= last; next = (T)(next + is); \
+        if (apart) { if (is) bits.p[sizeof v + k / 8] |= (uint8_t)(1u << k % 8); else memcpy(y.p + q++ * sizeof v, &v, sizeof v); continue; } \
+        v = is ? 0 : (T)(v + 1); memcpy(y.p + k * sizeof v, &v, sizeof v); } }
+    W5_BY_WIDTH(x.w, LOOP)
+#undef LOOP
+    sub_add(o, y, 1);
+    if (apart) list_add(o, bits);
+    o->v[0] = (int64_t)start; o->v[1] = apart;
+    o->ns = W5_NS[V5_FIRST] * (double)w5a_bytes(x) + (apart ? 0 : x.w * e->opt->ns_byte);
     return 1;
 }
 
@@ -367,10 +455,10 @@ static inline void patched(W5Step *o, W5A x, W5A y, const uint64_t *at, uint64_t
     sub_add(o, y, 1);
     W5A a = w5a_new(m, 4, 'u');
     for (uint64_t k = 0; k < m; k++) w5a_set(a, k, at[k]);
-    sub_add(o, a, 1);
+    list_add(o, a);
     W5A v = take(as_u(x), at, m);
     v.k = 'u';
-    sub_add(o, v, 1);
+    list_add(o, v);
 }
 
 /* the number that would be v[k] if v were sorted; v is changed. By the highest byte in which they differ, then only among those that share it: never more than 8 times over the numbers */
@@ -459,34 +547,15 @@ static inline int s_scale(W5Env *e, W5A x, int full, W5Step *o) {
     return 1;
 }
 
-/* the four lists of a parse with copies, or 0 */
+/* the four lists of a parse with long copies, or 0 */
 int w5_lz(const uint8_t *b, uint64_t n, uint32_t least, W5A out[4]) {
     if (n >= 1ull << 32) return 0;
     uint8_t *lit = (uint8_t *)w5_alloc(n + 1);
     uint32_t *seq[3], count[2] = {0, 0};
     for (int k = 0; k < 3; k++) seq[k] = (uint32_t *)w5_alloc(4 * n + 4);
-    int bad = least ? v5_long(b, (uint32_t)n, least, lit, seq[0], seq[1], seq[2], count) : v5_lz(b, (uint32_t)n, lit, seq[0], seq[1], seq[2], count);
-    if (bad) { free(lit); for (int k = 0; k < 3; k++) free(seq[k]); return 0; }
+    if (v5_long(b, (uint32_t)n, least, lit, seq[0], seq[1], seq[2], count)) { free(lit); for (int k = 0; k < 3; k++) free(seq[k]); return 0; }
     out[0] = w5a(lit, count[0], 1, 'u'); out[0].own = lit;
     for (int k = 0; k < 3; k++) { out[k + 1] = w5a(seq[k], count[1], 4, 'u'); out[k + 1].own = (uint8_t *)seq[k]; }
-    return 1;
-}
-
-static inline int s_copy(W5Env *e, W5A x, int full, W5Step *o) {
-    (void)e; (void)full;
-    if (x.n * x.w < 64 || w5a_bytes(x) > 1u << 20) return 0;
-    W5A q[4];
-    if (!w5_lz(x.p, w5a_bytes(x), 0, q)) return 0;
-    if (!q[1].n) { for (int k = 0; k < 4; k++) w5a_free(&q[k]); return 0; }
-    int w[3];
-    sub_add(o, q[0], 1);
-    for (int k = 0; k < 3; k++) {
-        w[k] = w5_digits(umax(q[k + 1]), 4);
-        sub_add(o, narrowed(q[k + 1], w[k]), 1);
-        w5a_free(&q[k + 1]);
-    }
-    o->v[0] = w[0] | w[1] << 8 | w[2] << 16;
-    o->ns = W5_NS[V5_COPY] * (double)w5a_bytes(x);
     return 1;
 }
 
@@ -536,7 +605,7 @@ static inline int s_motion(W5Env *e, W5A x, int full, W5Step *o, int block) {
     memcpy(rest.p, d.p + f * x.w, (x.n - f) * x.w);
     w5a_free(&d);
     sub_add(o, rest, 1);
-    sub_add(o, vec, 1);
+    list_add(o, vec);
     o->v[0] = near; o->v[1] = near * w; o->v[2] = f; o->v[3] = arg;
     double nb = (double)w5a_bytes(x);
     o->ns = (W5_NS[V5_JOIN] + W5_NS[V5_MOTION]) * nb + 3 * W5_NS[V5_PREDICT] * (double)f * x.w;
@@ -565,7 +634,7 @@ static inline int s_filter(W5Env *e, W5A x, int full, W5Step *o, int order) {
     W5A d = w5a_new(x.n, 2, 'u'), coefs = w5a_new(n * order * blocks, 2, 'i');
     if (v5_filter(x.p, w5a_bytes(x), arg, coefs.p, d.p)) { w5a_free(&d); w5a_free(&coefs); return 0; }
     sub_add(o, d, 1);
-    sub_add(o, coefs, 1);
+    list_add(o, coefs);
     o->v[0] = arg;
     o->ns = W5_NS[V5_FILTER] * (double)w5a_bytes(x);
     return 1;
@@ -585,7 +654,7 @@ static inline int s_green(W5Env *e, W5A x, int full, W5Step *o) {
     int ok = w5_step(e, in, g, full, &inner);
     w5a_free(&g);
     if (!ok) return 0;
-    for (int k = 0; k < inner.nsub; k++) { o->sub[k] = inner.sub[k]; o->full[k] = inner.full[k]; }
+    for (int k = 0; k < inner.nsub; k++) { o->sub[k] = inner.sub[k]; o->full[k] = inner.full[k]; o->list[k] = inner.list[k]; }
     o->nsub = inner.nsub;
     memcpy(o->v, inner.v, sizeof o->v);
     o->v[5] = x.w | ch << 8;
@@ -607,14 +676,15 @@ static inline int step1(W5Env *e, W5Name name, W5A x, int full, W5Step *o) {
     case P_PLANES: return s_planes(e, x, full, o);
     case P_BASE: return s_base(e, x, full, o);
     case P_BITS: return s_bits(e, x, full, o);
+    case P_RADIX: return s_radix(e, x, full, o);
     case P_DELTA: return s_delta(e, x, full, o, 0);
     case P_ZIGZAG: return s_delta(e, x, full, o, 1);
     case P_STEP: return s_step(e, x, full, o);
     case P_RUNS: return s_runs(e, x, full, o);
     case P_SPARSE: return s_sparse(e, x, full, o);
     case P_OUTLIERS: return s_outliers(e, x, full, o);
+    case P_FIRST: return s_first(e, x, full, o, name.a[0]);
     case P_SCALE: return s_scale(e, x, full, o);
-    case P_COPY: return s_copy(e, x, full, o);
     case P_FRAMES: return s_frames(e, x, full, o);
     case P_MOTION: return s_motion(e, x, full, o, name.a[0]);
     case P_PREDICT: return s_predict(e, x, full, o, name.a[0], name.a[1], name.a[2]);
@@ -645,6 +715,11 @@ static inline uint32_t emit_named(W5Asm *s, const W5Step *t, int id, const uint3
         return w5op(s, V5_PATCH, q, r[0], (uint32_t)v[1], nb);
     }
     case P_RUNS: case P_SPARSE: return w5op(s, id == P_RUNS ? V5_RUNS : V5_SPARSE, r[0], r[1], (uint32_t)v[0], (double)v[4]);
+    case P_FIRST: {
+        const uint64_t next = (uint64_t)v[0];
+        const uint32_t w = (uint32_t)t->sub[0].w, b = v[1] ? r[1] : w5load(s, (const uint8_t *)&next, w);
+        return w5op(s, V5_FIRST, r[0], b, w, (double)v[4]);
+    }
     case P_OUTLIERS: {
         uint32_t b = w5beside(s, r + 1, 2);
         return w5op(s, V5_PATCHIN, r[0], b, t->sub[2].w, (double)v[4]);
@@ -657,7 +732,6 @@ static inline uint32_t emit_named(W5Asm *s, const W5Step *t, int id, const uint3
         uint32_t b = w5beside(s, r + 1, 2);
         return w5op(s, V5_PATCHIN, a, b, w, nb);
     }
-    case P_COPY: { uint32_t b = w5beside(s, r, 4); return w5op(s, V5_COPY, b, 0, (uint32_t)v[0], (double)v[4]); }
     case P_FRAMES: {
         int64_t near = v[0], line = v[1], f = v[2];
         int w = t->sub[0].w;
@@ -684,7 +758,7 @@ uint32_t w5_step_emit(W5Asm *s, const W5Step *t, const uint32_t *r) {
         uint32_t a = emit_named(s, t, t->name.in, r);
         return w5op(s, V5_GREEN, a, 0, (uint32_t)t->v[5], (double)t->v[4]);
     }
-    if (t->name.id == P_BITS) return 0;                            /* see emit_bits */
+    if (t->name.id == P_BITS || t->name.id == P_RADIX) return 0;                            /* see emit_bits */
     return emit_named(s, t, t->name.id, r);
 }
 /* bits has no arrays of its own: the packed bits are made when it is written */
@@ -692,6 +766,15 @@ static inline uint32_t emit_bits(W5Asm *s, const W5Step *t, W5A x) {
     int w = x.w, bits = (int)t->v[2];
     double slow = w == 1 ? 3 : w == 2 ? 2.5 : w == 4 ? 1.8 : 1;
     W5A off = t->keep;
+    if (t->name.id == P_RADIX) {
+        Radix r;
+        if (radix_shape(&r, (uint64_t)t->v[2], x.n, (unsigned)t->v[3])) return 0;
+        uint8_t *z = (uint8_t *)w5_alloc(radix_len(&r));
+        radix_write(&r, off.p, (unsigned)off.w, z);
+        uint32_t g = w5op(s, V5_RADIX, w5load_own(s, z, radix_len(&r)), 0, w, (double)w5a_bytes(x) * radix_slow(w));
+        if (t->v[1]) { uint64_t lo = (uint64_t)t->v[0]; uint32_t c = w5load(s, (const uint8_t *)&lo, w); return w5op(s, V5_ADD, g, c, w, (double)w5a_bytes(x)); }
+        return g;
+    }
     uint64_t nbits = (uint64_t)bits * x.n, len = 1 + (nbits + 7) / 8;
     uint8_t *b = (uint8_t *)w5_zalloc(len);
     b[0] = (uint8_t)((8 - nbits % 8) % 8);
@@ -707,7 +790,7 @@ int w5_choices(W5Env *e, W5A x, int top, W5Name *out) {
     int n = 0;
     W5Col *c = e->col;
     char kind = x.k;
-    if (x.w > 1) out[n++] = w5_name(P_PLANES, 0, 0, 0);
+    if (x.w > 1 && !(W5_WITHOUT & W5_NO_PLANES)) out[n++] = w5_name(P_PLANES, 0, 0, 0);
     if (top && c && c->nshape) {
         const uint32_t *s = c->shape;
         uint32_t ns = c->nshape;
@@ -740,19 +823,22 @@ int w5_choices(W5Env *e, W5A x, int top, W5Name *out) {
         out[n++] = w5_name(P_PREDICT, 1, 1, 1);
         if (kind == 'i' && x.w == 2) out[n++] = w5_name(P_FILTER, 16, 0, 0);
     }
-    int copy = e->deep && (top || x.w == 1);
+    const int runs = !(W5_WITHOUT & W5_NO_RUNS), sparse = !(W5_WITHOUT & W5_NO_SPARSE);
     if (e->opt->level <= 1 && !e->opt->optimize) {
-        if (kind == 'f') { out[n++] = w5_name(P_RUNS, 0, 0, 0); }
-        else { out[n++] = w5_name(P_DELTA, 0, 0, 0); out[n++] = w5_name(P_RUNS, 0, 0, 0); out[n++] = w5_name(P_BITS, 0, 0, 0); }
+        if (kind != 'f') out[n++] = w5_name(P_DELTA, 0, 0, 0);
+        if (runs) out[n++] = w5_name(P_RUNS, 0, 0, 0);
+        if (kind != 'f') { out[n++] = w5_name(P_BITS, 0, 0, 0); out[n++] = w5_name(P_RADIX, 0, 0, 0); }
         return n;
     }
     if (kind == 'f') {
-        out[n++] = w5_name(P_SCALE, 0, 0, 0); out[n++] = w5_name(P_RUNS, 0, 0, 0); out[n++] = w5_name(P_SPARSE, 0, 0, 0);
+        out[n++] = w5_name(P_SCALE, 0, 0, 0);
+        if (runs) out[n++] = w5_name(P_RUNS, 0, 0, 0);
+        if (sparse) out[n++] = w5_name(P_SPARSE, 0, 0, 0);
     } else {
-        static const int ids[] = {P_BASE, P_STEP, P_DELTA, P_ZIGZAG, P_RUNS, P_SPARSE, P_OUTLIERS, P_BITS};
-        for (int k = 0; k < 8; k++) out[n++] = w5_name(ids[k], 0, 0, 0);
+        static const int ids[] = {P_BASE, P_STEP, P_DELTA, P_ZIGZAG, P_RUNS, P_SPARSE, P_OUTLIERS, P_BITS, P_RADIX};
+        for (int k = 0; k < 9; k++) if ((ids[k] != P_RUNS || runs) && (ids[k] != P_SPARSE || sparse)) out[n++] = w5_name(ids[k], 0, 0, 0);
+        for (int apart = 0; apart < 2; apart++) out[n++] = w5_name(P_FIRST, apart, 0, 0);
     }
-    if (copy) out[n++] = w5_name(P_COPY, 0, 0, 0);
     return n;
 }
 
@@ -765,6 +851,7 @@ int64_t w5_build(W5Asm *s, const W5Plan *plan, W5A x, W5Env *e, int full) {
     if (id == P_LEAF || id == P_PACK) return w5leaf(s, x, full, 1, 0);
     if (id == P_RAW) return w5load(s, x.p, w5a_bytes(x));
     if (id == P_MODEL || id == P_RANGE || id == P_TOKENS || id == P_LONG) return build_coder(s, plan, x, e, full);
+    if (id == P_PLANES && (W5_WITHOUT & W5_NO_PLANES)) return -1;
     if (id == P_PLANES && plan->nsub == 0) {
         int w = x.w;
         if (w == 1) return w5leaf(s, x, full, 1, 0);
@@ -779,7 +866,7 @@ int64_t w5_build(W5Asm *s, const W5Plan *plan, W5A x, W5Env *e, int full) {
     int ok = w5_step(e, plan->name, x, full, &t);
     e->deep = deep;
     if (!ok) { w5_step_free(&t); return -1; }
-    if (id == P_BITS) {
+    if (id == P_BITS || id == P_RADIX) {
         if (plan->nsub != 0) { w5_step_free(&t); return -1; }
         uint32_t r = emit_bits(s, &t, x);
         w5_step_free(&t);
@@ -788,6 +875,7 @@ int64_t w5_build(W5Asm *s, const W5Plan *plan, W5A x, W5Env *e, int full) {
     uint32_t regs[8];
     uint32_t n = plan->nsub < (uint32_t)t.nsub ? plan->nsub : (uint32_t)t.nsub;
     for (uint32_t k = 0; k < n; k++) {
+        if (t.list[k]) { regs[k] = w5load(s, t.sub[k].p, w5a_bytes(t.sub[k])); continue; }      /* whatever the plan says */
         int64_t r = w5_build(s, plan->sub[k], t.sub[k], e, t.full[k]);
         if (r < 0) { w5_step_free(&t); return -1; }
         regs[k] = (uint32_t)r;
@@ -842,7 +930,7 @@ static inline int64_t build_coder(W5Asm *s, const W5Plan *plan, W5A x, W5Env *e,
         for (int k = 0; k < 3; k++) {
             w[k] = w5_digits(umax(q[k + 1]), 4);
             W5A v = narrowed(q[k + 1], w[k]);
-            regs[k + 1] = w5leaf(s, v, 1, 1, 0);
+            regs[k + 1] = w5load(s, v.p, w5a_bytes(v));             /* where the copies are: as they are */
             w5a_free(&v);
         }
         for (int k = 0; k < 4; k++) w5a_free(&q[k]);
@@ -913,11 +1001,50 @@ static inline void sort_ways(W5Way *w, int n) {                            /* st
 
 static W5Way best_of(W5Search *s, W5A x, int depth, int full);
 
+/* what n bytes that lie `step` apart take after the last stage: an estimate from their counts and one quick pass of zstd, the same for every plan. As w5leaf counts: with its instructions */
+static inline double left_over(const W5Search *s, const uint8_t *p, uint64_t n, int step, int full) {
+    const W5Opt *o = &s->opt;
+    const double nb = o->ns_byte, ins = 8 * s->share * nb, stream = o->lw * nb;
+    if (!n) return stream + ins;
+    uint8_t *own = NULL;
+    if (step > 1) { own = (uint8_t *)w5_alloc(n + 1); vk()->pick(own, p, n, (uint32_t)step); p = own; }
+    uint32_t cnt[256] = {0}, used = 0;
+    vk()->count(cnt, p, n);
+    double bits = 0;
+    for (int k = 0; k < 256; k++) if (cnt[k]) { used++; bits += cnt[k] * log2((double)n / cnt[k]); }
+    if (used == 1 && !full) { free(own); return ins; }
+    double best = (double)n * nb;
+    if (o->level >= 0 && n > 16) {
+        const uint64_t cap = n + n / 128 + 1024;
+        const double size = bits / 8, len = (double)n;
+        uint8_t *z = (uint8_t *)w5_alloc(cap);
+        const int64_t k = v5_zstd(z, cap, p, n, o->optimize || o->level < 3 ? o->level : 3, NULL, 0);
+        free(z);
+        double v = (double)k * nb + W5_NS[V5_ZSTD] * len + ins;
+        if (k > 0 && v < best) best = v;
+        if (o->level >= 2 && n >= 512 && used > 1) {
+            v = (size + 144) * nb + W5_NS[V5_HUFFMAN] * len + ins;
+            if (v < best) best = v;
+            v = (size + 52 + 2 * used) * nb + W5_NS[V5_ANS] * len + ins;
+            if (v < best) best = v;
+        }
+    }
+    free(own);
+    return best + ins + stream;
+}
+/* the slow text model may pay for itself: only w5leaf knows */
+static inline int slow_text(const W5Search *s, W5A x) { return w5a_bytes(x) >= 4096 && .3 * s->opt.read_ns > W5_NS[V5_TEXT] - W5_NS[V5_ZSTD]; }
+static inline double list_cost(const W5Search *s, W5A x) { return ((double)w5a_bytes(x) + s->opt.lw + 8 * s->share) * s->opt.ns_byte; }
+
 static inline W5Way leaf_way(W5Search *s, W5A x, int full) {
-    W5Asm *a = w5asm_new(&s->opt, s->share);
-    w5leaf(a, x, full, 1, 0);
-    W5Way best = {w5cost(a), w5_plan0(s->plans, x.w == 1 ? P_LEAF : P_PACK)};
-    w5asm_free(a);
+    W5Asm *a;
+    W5Way best = {0, w5_plan0(s->plans, x.w == 1 ? P_LEAF : P_PACK)};
+    if (s->exact || slow_text(s, x)) {
+        a = w5asm_new(&s->opt, s->share);
+        w5leaf(a, x, full, 1, 0);
+        best.cost = w5cost(a);
+        w5asm_free(a);
+    } else best.cost = left_over(s, x.p, w5a_bytes(x), 1, full);
     W5Col *c = s->e.col;
     if (s->e.deep && x.w == 1 && x.n >= 64 && s->opt.level >= 0 && !w5_late(&s->opt)) {
         int backs[3] = {0, 1, 0}, nb = 2;
@@ -927,7 +1054,7 @@ static inline W5Way leaf_way(W5Search *s, W5A x, int full) {
             const W5Plan *p = w5_plan(s->plans, w5_name(P_RANGE, backs[k], 0, 0), 0, NULL);
             if (w5_build(a, p, x, &s->e, 0) >= 0) {
                 double cost = w5cost(a);
-                if (cost < best.cost) { best.cost = cost; best.plan = p; }
+                if (cost < .98 * best.cost) { best.cost = cost; best.plan = p; }      /* the slowest coder of all to read: not for less than 2 % */
             }
             w5asm_free(a);
         }
@@ -936,6 +1063,12 @@ static inline W5Way leaf_way(W5Search *s, W5A x, int full) {
 }
 
 static inline double planes_cost(W5Search *s, W5A x, int full) {
+    if (!s->exact) {
+        if (x.w == 1) return left_over(s, x.p, x.n, 1, full);
+        double v = W5_NS[V5_PLANES] * (double)w5a_bytes(x) + 8 * s->share * s->opt.ns_byte;
+        for (int k = 0; k < x.w; k++) v += left_over(s, x.p + k, x.n, x.w, full && !k);
+        return v;
+    }
     W5Asm *a = w5asm_new(&s->opt, s->share);
     w5_build(a, w5_plan0(s->plans, P_PLANES), x, &s->e, full);
     double c = w5cost(a);
@@ -950,6 +1083,7 @@ static inline int all_search(W5Search *s, W5A x, int depth, int full, int top, W
     double least = out[0].cost;
     const W5Plan *planes = w5_plan0(s->plans, P_PLANES);
     if (s->opt.level < 0) {
+        if (W5_WITHOUT & W5_NO_PLANES) return n;
         out[n].cost = planes_cost(s, x, full); out[n].plan = planes; n++;
         sort_ways(out, n);
         return n;
@@ -964,13 +1098,15 @@ static inline int all_search(W5Search *s, W5A x, int depth, int full, int top, W
             n++;
             continue;
         }
-        if (depth < 1) continue;
+        if (depth < 1 && ((names[i].id != P_BITS && names[i].id != P_RADIX) || x.w == 1)) continue;      /* packed bits need no stage of their own */
         W5Step t;
         if (!w5_step(&s->e, names[i], x, full, &t)) { w5_step_free(&t); continue; }
         double cost = t.ns + (s->opt.lw + 16 * s->share) * s->opt.ns_byte;
         const W5Plan *sub[8];
         int done = 1, ns = t.nsub;
+        for (int k = 0; k < ns; k++) if (t.list[k]) { cost += list_cost(s, t.sub[k]); sub[k] = w5_plan0(s->plans, P_RAW); }
         for (int k = 0; k < ns; k++) {
+            if (t.list[k]) continue;
             if (cost >= least * 1.3) { done = 0; break; }
             W5Way w = best_of(s, t.sub[k], depth - 1, t.full[k]);
             cost += w.cost;
@@ -1004,13 +1140,15 @@ static inline int all_exact(W5Search *s, W5A x, int depth, int full, int top, W5
         int ns = t.nsub;
         a->regs = (uint32_t)ns;
         if (names[i].id == P_PLANES) w5op(a, V5_PLANES, 0, x.w, x.w, (double)w5a_bytes(x));
-        else if (names[i].id == P_BITS) emit_bits(a, &t, x);
+        else if (names[i].id == P_BITS || names[i].id == P_RADIX) emit_bits(a, &t, x);
         else { uint32_t r[8] = {0, 1, 2, 3, 4, 5, 6, 7}; w5_step_emit(a, &t, r); }
         double cost = w5cost(a);
         w5asm_free(a);
         const W5Plan *sub[8];
         int done = 1;
+        for (int k = 0; k < ns; k++) if (t.list[k]) { cost += list_cost(s, t.sub[k]); sub[k] = w5_plan0(s->plans, P_RAW); }
         for (int k = 0; k < ns; k++) {
+            if (t.list[k]) continue;
             if (cost >= least) { done = 0; break; }
             W5Way w = best_of(s, t.sub[k], depth - 1, t.full[k]);
             cost += w.cost;

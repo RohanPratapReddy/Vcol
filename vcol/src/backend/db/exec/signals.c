@@ -407,7 +407,7 @@ static int xsg_sides(XCtx *c, const XTen *t, int one, uint64_t *N, uint64_t *C, 
 }
 enum { XSG_CONV1, XSG_CONV2, XSG_DECONV1, XSG_DECONV2, XSG_MAX1, XSG_MAX2, XSG_AVG1, XSG_AVG2 };
 static int xsg_conv(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {      /* list, weights, step, padding, dilation, groups. The weights: out x in x size; without channels only the size */
-    XTen t = {0}, u = {0}, r = {0}; XsgPatch p; const int one = !(how & 1), back = how >= XSG_DECONV1; uint64_t N, C, H, W; int64_t G = 1; XEA_NULL(o)
+    XTen t = {0}, u = {0}, r = {0}; XsgPatch p; const int one = !(how & 1), back = how >= XSG_DECONV1; uint64_t N = 0, C = 0, H = 0, W = 0; int64_t G = 1; XEA_NULL(o)
     if (xq_real(c, a, &t) || xq_real(c, &a[1], &u) || xsg_sides(c, &t, one, &N, &C, &H, &W) || xsg_pair(c, a, n, 2, one, 1, 1, p.step) || xsg_pair(c, a, n, 3, one, 0, 0, p.pad) || xsg_pair(c, a, n, 4, one, 1, 1, p.wide) || (!back && xea_whole(c, a, n, 5, 1, 1, 65536, &G))) return -1;
     const uint32_t s = one ? 1 : 2; if (one) { p.step[0] = p.wide[0] = 1; p.pad[0] = 0; }
     if (!u.n || (u.nd != s && u.nd != s + 2) || (u.nd == s && C != 1)) return x_no(c, VU_E_DATA, "the weights are out x in x size, or only a size when there is one channel");
@@ -430,7 +430,7 @@ static int xsg_conv(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {     
     return xq_out(c, &r, o);
 }
 static int xsg_pool(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {      /* list, size, step (as the size), padding */
-    XTen t = {0}, r = {0}; XsgPatch p; const int one = !(how & 1), top = how < XSG_AVG1; uint64_t N, C, H, W; XEA_NULL(o)
+    XTen t = {0}, r = {0}; XsgPatch p; const int one = !(how & 1), top = how < XSG_AVG1; uint64_t N = 0, C = 0, H = 0, W = 0; XEA_NULL(o)
     if (xq_real(c, a, &t) || xsg_sides(c, &t, one, &N, &C, &H, &W) || xsg_pair(c, a, n, 1, one, 2, 1, p.size) || xsg_pair(c, a, n, 2, one, 0, 1, p.step) || xsg_pair(c, a, n, 3, one, 0, 0, p.pad)) return -1;
     if (one) { p.size[0] = 1; p.pad[0] = 0; p.step[0] = 1; } for (int k = 0; k < 2; k++) { if (!p.step[k]) p.step[k] = p.size[k]; if (2 * p.pad[k] > p.size[k]) return x_no(c, VU_E_DATA, "the padding is at most half of the size"); }
     if ((int64_t)H + 2 * p.pad[0] < p.size[0] || (int64_t)W + 2 * p.pad[1] < p.size[1]) return x_no(c, VU_E_DATA, "the window is larger than what it goes over");

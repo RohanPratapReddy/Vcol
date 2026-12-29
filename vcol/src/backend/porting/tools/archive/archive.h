@@ -35,7 +35,7 @@
  * find grep read info test; what changes an archive is refused. seal_keys: files NAME.pub, one of which must have sealed it, or seal_password; need_seal: a seal has to be there; min_seal: the
  * lowest number that is taken. The seal is looked at in every call. "open" and "info" also give sealed_by: the fingerprint of the key, "password", or "".
  *
- * PACK: owners, xattr, sha256, keep_packed (packed files inside are not opened), cores, group. OUT: replace, links_out, restore (owners and attributes), setuid, flat.
+ * PACK: owners, xattr, sha256, keep_packed (packed files inside are not opened), lepton (JPEG files a fifth smaller, slower to unpack), cores, group. OUT: replace, links_out, restore (owners and attributes), setuid, flat.
  * All: threads, max_total, max_file, max_files, max_memory (0 or nothing: the limits of archive.h, -1: none). Changes and open: purge_now, idle_ms (-1: never), wait_ms. open: cache.
  * REPORT: {"files","bytes","packed","notes":[{"path","code","name","error"}]}. Notes are single files with which something went wrong while the rest was done: look at them.
  * ENTRY: {"path","kind","size","mode","mtime_ms","content","target","uid","gid"}. A path that is no UTF-8 is null, and its bytes are in "path64"; the same for text and target. */

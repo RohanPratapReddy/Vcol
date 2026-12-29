@@ -487,3 +487,122 @@ pub unsafe extern "C" fn vcol_safe_parts_close(f: *mut VcolSafeParts) {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(f) })));
     }
 }
+
+// ---- JPEG files as Lepton files (SPEC 19.14); vcol.h declares the same by hand. The crate has no unsafe code; what is here only borrows the memory of the caller
+#[cfg(feature = "lepton")]
+mod lepton {
+    use lepton_jpeg::{catch_unwind_result, decode_lepton, encode_lepton, EnabledFeatures, SingleThreadPool};
+    use std::io::Cursor;
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    /// Bytes of a JPEG file at most (W5_LEPTON_MOST in vcol.h), and pixels of a side.
+    const MOST: u32 = 64 << 20;
+    const SIDE: u32 = 16386;
+    /// For the pictures that are worked on at once: about 32 bytes for a byte of the file. A single one always gets its turn.
+    const MEMORY: u64 = 2 << 30;
+    static USED: Mutex<u64> = Mutex::new(0);
+    static FREED: Condvar = Condvar::new();
+
+    struct Room(u64);
+    impl Room {
+        fn take(file: usize) -> Room {
+            let want = (file as u64).saturating_mul(32).min(MEMORY);
+            let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
+            while *used > 0 && *used + want > MEMORY {
+                used = FREED.wait(used).unwrap_or_else(PoisonError::into_inner);
+            }
+            *used += want;
+            Room(want)
+        }
+    }
+    impl Drop for Room {
+        fn drop(&mut self) {
+            *USED.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
+            FREED.notify_all();
+        }
+    }
+
+    /// One thread for a file, because the caller works on many files at once.
+    fn limits(f: EnabledFeatures) -> EnabledFeatures {
+        EnabledFeatures { max_jpeg_width: SIDE, max_jpeg_height: SIDE, max_partitions: 1, max_processor_threads: 1, max_jpeg_file_size: MOST, ..f }
+    }
+    fn back(p: &[u8], out: &mut [u8]) -> bool {
+        let features = limits(EnabledFeatures::compat_lepton_vector_read());
+        let mut from = p;
+        let mut to = out;
+        let done = catch_unwind_result(|| decode_lepton(&mut from, &mut to, &features, &SingleThreadPool::default()));
+        done.is_ok() && to.is_empty()
+    }
+    /// The file whose bytes fill `out` exactly.
+    pub fn unpack(p: &[u8], out: &mut [u8]) -> bool {
+        if out.len() > MOST as usize {
+            return false;
+        }
+        let _room = Room::take(out.len());
+        back(p, out)
+    }
+    /// The smaller form, once the reader has made the same file of it again. None: the file stays as it is.
+    pub fn pack(p: &[u8]) -> Option<Vec<u8>> {
+        if p.len() < 128 || p.len() > MOST as usize {
+            return None;
+        }
+        let _room = Room::take(p.len());
+        let features = limits(EnabledFeatures::compat_lepton_vector_write());
+        let mut small = Vec::new();
+        catch_unwind_result(|| encode_lepton(&mut Cursor::new(p), &mut Cursor::new(&mut small), &features, &SingleThreadPool::default())).ok()?;
+        if small.len() >= p.len() {
+            return None;
+        }
+        let mut again = vec![0u8; p.len()];
+        (back(&small, &mut again) && again == p).then_some(small)
+    }
+}
+#[cfg(not(feature = "lepton"))]
+mod lepton {
+    pub fn unpack(_: &[u8], _: &mut [u8]) -> bool {
+        false
+    }
+    pub fn pack(_: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// 1: this library packs JPEG files and reads packed ones.
+#[no_mangle]
+pub extern "C" fn vcol_lepton_here() -> c_int {
+    cfg!(feature = "lepton") as c_int
+}
+/// A JPEG file of `n` bytes as a Lepton file: its size, which is below `n`; 0: the file stays as it is.
+///
+/// # Safety
+/// `p` points at `n` bytes, `out` at `n` bytes that can be written; the two do not meet.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lepton_pack(p: *const u8, n: u64, out: *mut u8) -> u64 {
+    let run = || -> Answer<u64> {
+        // SAFETY: the promises of the caller
+        let Some(small) = lepton::pack(unsafe { bytes(p, n) }?) else { return Ok(0) };
+        // SAFETY: the file has fewer than n bytes
+        unsafe { std::ptr::copy_nonoverlapping(small.as_ptr(), out, small.len()) };
+        Ok(small.len() as u64)
+    };
+    // SAFETY: no text is asked for
+    unsafe { guarded(std::ptr::null_mut(), 0, run) }.unwrap_or(0)
+}
+/// The JPEG file of `size` bytes again: 0, or -1: damaged, or it has another size.
+///
+/// # Safety
+/// `p` points at `n` bytes, `out` at `size` bytes that were written before and can be written; the two do not meet.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lepton_unpack(p: *const u8, n: u64, out: *mut u8, size: u64) -> c_int {
+    let run = || -> Answer<bool> {
+        let size = usize::try_from(size).map_err(|_| "too large".to_string())?;
+        if out.is_null() || size == 0 {
+            return Ok(false);
+        }
+        // SAFETY: the promises of the caller, here and below
+        let to = unsafe { std::slice::from_raw_parts_mut(out, size) };
+        Ok(lepton::unpack(unsafe { bytes(p, n) }?, to))
+    };
+    // SAFETY: no text is asked for
+    if unsafe { guarded(std::ptr::null_mut(), 0, run) } == Some(true) { 0 } else { -1 }
+}

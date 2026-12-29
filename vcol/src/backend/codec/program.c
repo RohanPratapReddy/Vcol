@@ -199,6 +199,8 @@ static inline int check_program(V5File *f, const v5f_Part *p, const uint8_t *g, 
         case V5_FILTER: if (!set[x.b]) goto args; one = 1; level |= 1; break;      /* the numbers in arg are checked with the length */
         case V5_GREEN: if (x.b || ((x.arg & 255) != 1 && (x.arg & 255) != 2) || (x.arg >> 8 != 3 && x.arg >> 8 != 4)) goto args; one = 1; level |= 1; break;
         case V5_TIMES: if (!width_ok(x.arg & 255) || !width_ok(x.arg >> 8) || (x.arg >> 8) > (x.arg & 255) || !set[x.b]) goto args; one = 1; level |= 1; break;
+        case V5_FIRST: if (!width_ok(x.arg) || !set[x.b]) goto args; one = 1; level |= 1; break;
+        case V5_RADIX: if (x.b || !width_ok(x.arg)) goto args; one = 1; level |= 1; break;
         case V5_JOIN: if (x.arg || !set[x.b]) goto args; one = 1; break;
         case V5_SCALE: if (x.b > 18 || (x.arg != 4 && x.arg != 8)) goto args; one = 1; level |= 1; break;
         case V5_EMIT: {
@@ -228,6 +230,64 @@ static inline int check_program(V5File *f, const v5f_Part *p, const uint8_t *g, 
     return 0;
 }
 
+/* Numbers below a base that is no power of 2, several in one word: the digits of one large number in that base (as in RADIX-50 of 1965, three characters of 40 in 16 bits). 100000 different values take
+ * 16.67 bits each and not 17. base u32 (2 .. 2^31), how many numbers u32, how many in a word u8, then the words, each as wide as base^each - 1, one behind the other, the first number the lowest digit.
+ * A word has at most 63 bits: then the division is a multiplication with a 64 bit number and a shift, exact for every word (Granlund, Montgomery 1994) */
+static inline int radix_shape(Radix *q, uint64_t base, uint64_t n, unsigned each) {
+    if (base < 2 || base > 1ull << 31 || each < 2 || each > 63) return -1;
+    q->base = base; q->n = n; q->each = each; q->top = 1;
+    for (unsigned k = 0; k < each; k++) { if (q->top > (1ull << 63) / base) return -1; q->top *= base; }
+    q->bits = 64 - (unsigned)__builtin_clzll(q->top - 1);
+    if (q->bits > 63) return -1;
+    q->words = (n + each - 1) / each;
+    const unsigned l = 64 - (unsigned)__builtin_clzll(base - 1);
+    q->mul = (uint64_t)((((unsigned __int128)1 << (63 + l)) + base - 1) / base); q->shift = l - 1;
+    return 0;
+}
+static inline uint64_t radix_len(const Radix *q) { return 9 + (q->words * q->bits + 7) / 8; }
+static inline int radix_open(Radix *q, const uint8_t *p, uint64_t len) { return len < 9 || radix_shape(q, v5f_r32(p), v5f_r32(p + 4), p[8]) || radix_len(q) != len ? -1 : 0; }
+/* -1: a word that is too large, a number that does not fit w bytes, or bits behind the last word. The kernel takes all words but the last few, which could end too near to the end of p or o */
+static inline int radix_read(const Radix *q, const uint8_t *p, uint64_t len, uint8_t *o, unsigned w) {
+    if (w < 8 && (q->base - 1) >> 8 * w) return -1;
+    const uint8_t *s = p + 9, *end = p + len;
+    const uint64_t spare = 4 + 72 / q->bits, fast = q->words > spare + 8 ? (q->words - spare) / 8 * 8 : 0;
+    uint64_t bad = fast ? vk()->radix(o, s, fast, q, w) : 0, at = fast * q->bits;
+    o += fast * q->each * w;
+    for (uint64_t j = fast; j < q->words; j++, at += q->bits) {
+        const uint8_t *b = s + at / 8; const unsigned sh = at % 8, have = (unsigned)(end - b < 9 ? end - b : 9);
+        uint64_t v = rn(b, have < 8 ? have : 8) >> sh;
+        if (have == 9) v |= (uint64_t)b[8] << 1 << (63 - sh);
+        v &= (1ull << q->bits) - 1;
+        bad |= v >= q->top;
+        const uint64_t left = q->n - j * q->each;
+        for (unsigned k = 0; k < q->each && k < left; k++, o += w) { wn(o, v % q->base, w); v /= q->base; }
+        bad |= v != 0;
+    }
+    if (at % 8) bad |= s[at / 8] >> at % 8;
+    return bad ? -1 : 0;
+}
+/* the best number of digits for numbers below base, in words of at most `most` bits (50: the fast ones, 63: all); -1: whole bits are as good (less than 1 % more) */
+static inline int radix_best(Radix *q, uint64_t base, uint64_t n, unsigned most) {
+    Radix t; double best = base > 1 ? .99 * (64 - __builtin_clzll(base - 1)) : 0; int found = -1;
+    if (base < 3 || n > UINT32_MAX) return -1;
+    for (unsigned k = 2; k <= 63 && !radix_shape(&t, base, n, k) && t.bits <= most; k++) if ((double)t.bits / k < best * (found ? 1 : .9999)) { best = (double)t.bits / k; *q = t; found = 0; }
+    return found;
+}
+/* x: numbers below q->base. o: radix_len bytes */
+static inline void radix_write(const Radix *q, const uint8_t *x, unsigned w, uint8_t *o) {
+    memset(o, 0, radix_len(q));
+    wn(o, q->base, 4); wn(o + 4, q->n, 4); o[8] = (uint8_t)q->each;
+    uint64_t at = 0;
+    for (uint64_t j = 0; j < q->words; j++, at += q->bits) {
+        const uint64_t from = j * q->each, to = from + q->each < q->n ? from + q->each : q->n;
+        uint64_t v = 0;
+        for (uint64_t k = to; k-- > from;) v = v * q->base + rn(x + k * w, w);
+        const unsigned sh = at % 8, bytes = (sh + q->bits + 7) / 8; uint8_t *b = o + 9 + at / 8;
+        const unsigned __int128 z = (unsigned __int128)v << sh;
+        for (unsigned k = 0; k < bytes; k++) b[k] |= (uint8_t)(z >> 8 * k);
+    }
+}
+
 static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) {       /* an earlier model has a smaller number, at most 4 steps back */
     v5f_Model *m = &f->models[i];
     if (m->data) return m;
@@ -237,7 +297,14 @@ static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) 
     if (src_read(f, m->off, m->stored, z)) FAIL("%s", cannot(f));
     if (f->ver > 5) sha_tag(SHA_LEAF, z, m->stored, dg); else v9_sha256(z, m->stored, dg);
     if (!SUMS_OFF && memcmp(dg, m->sha, 32)) FAIL("model digest mismatch");
-    if (m->packing) {
+    if (m->packing == 2) {                                       /* a value table: its first 8 bytes, then the values as digits */
+        Radix q; const uint32_t w = m->stored > 8 && m->raw > 8 ? v5f_r32(z) : 0;
+        if (!width_ok(w) || radix_open(&q, z + 8, m->stored - 8) || q.n != (m->raw - 8) / w || (m->raw - 8) % w) FAIL("bad compressed model");
+        if (!(d = (uint8_t *)malloc(m->raw))) FAIL("out of memory");
+        memcpy(d, z, 8);
+        if (radix_read(&q, z + 8, m->stored - 8, d + 8, w)) FAIL("bad compressed model");
+        free(z); z = NULL;
+    } else if (m->packing) {
         if (!(d = (uint8_t *)malloc(m->raw ? m->raw : 1))) FAIL("out of memory");
         v5f_Model *e = m->earlier ? model(f, m->earlier - 1, err, errlen) : NULL;
         if (m->earlier && !e) goto bad;
@@ -550,7 +617,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
 #define NEED(q) do { need[q] = 1; if (uses[q] < 2) uses[q]++; } while (0)
         if (x.op == V5_PLANES || x.op == V5_COPY) for (unsigned k = 0; k < (x.op == V5_COPY ? 4u : x.b); k++) NEED(x.a + k);
         else if (x.op != V5_CONST) NEED(x.a);
-        if (x.op == V5_ADD || x.op == V5_DELTA || x.op == V5_RUNS || x.op == V5_SPARSE || x.op == V5_ATOMS || x.op == V5_PATCH || x.op == V5_PATCHIN || x.op == V5_JOIN || x.op == V5_MOTION || x.op == V5_FILTER || x.op == V5_TIMES) NEED(x.b);
+        if (x.op == V5_ADD || x.op == V5_DELTA || x.op == V5_RUNS || x.op == V5_SPARSE || x.op == V5_ATOMS || x.op == V5_PATCH || x.op == V5_PATCHIN || x.op == V5_JOIN || x.op == V5_MOTION || x.op == V5_FILTER || x.op == V5_TIMES || x.op == V5_FIRST) NEED(x.b);
         if (x.op == V5_PATCHIN) NEED(x.b + 1);
 #undef NEED
         if (x.op == V5_EMIT) direct[x.a] = 1;                    /* only EMIT reads it: it is made in the output itself, and so is what a prediction starts from */
@@ -759,6 +826,43 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             if (m == UINT64_MAX || b->n != m * bw) FAIL("bad product");
             ROOM(a->n);
             vk()->times(o->own, a->p, b->p, m, w, bw);
+            break;
+        }
+        case V5_RADIX: {
+            Radix q;
+            PLAIN(a);
+            if (radix_open(&q, a->p, a->n)) FAIL("bad digits");
+            ROOM(q.n * x.arg);
+            if (radix_read(&q, a->p, a->n, o->own, x.arg)) FAIL("bad digits");
+            break;
+        }
+        case V5_FIRST: {                                         /* numbers given in the order of first appearance. b: the next new one; then a bit for every row, set where it is new, and a has the others alone */
+            const uint32_t w = x.arg; const uint64_t old = count_of(a->n, w);
+            PLAIN(a); PLAIN(b);
+            if (old == UINT64_MAX || b->n < w) FAIL("bad new numbers");
+            const uint64_t next = rn(b->p, w), nf = b->n - w; const uint8_t *f1 = b->p + w, *x1 = a->p;
+            if (!nf) {                                           /* no bits: 0 is a new one, else a number + 1 */
+                ROOM(a->n);
+                uint8_t *o1 = o->own;
+#define FIRST(T) { T now = (T)next; for (uint64_t j = 0; j < old; j++) { T v; memcpy(&v, x1 + j * sizeof v, sizeof v); const T is = v == 0; v = (T)(v - 1 + is * (T)(now + 1)); now = (T)(now + is); memcpy(o1 + j * sizeof v, &v, sizeof v); } }
+                if (w == 1) FIRST(uint8_t) else if (w == 2) FIRST(uint16_t) else if (w == 4) FIRST(uint32_t) else FIRST(uint64_t)
+#undef FIRST
+                break;
+            }
+            uint64_t news = 0;
+            if (nf > MAX_REG) FAIL("bad new numbers");
+            for (uint64_t j = 0; j < nf; j++) news += (uint64_t)__builtin_popcount(f1[j]);
+            const uint64_t m = old + news;
+            if (!f1[nf - 1] || 8 * nf - (uint64_t)(__builtin_clz(f1[nf - 1]) - 24) > m) FAIL("bad new numbers");      /* the last bit set belongs to a row */
+            ROOM(m * w);
+            uint8_t *o1 = o->own;                                /* names of their own: a write of bytes could change what a pointer in memory points to */
+#define FIRST(T) { T now = (T)next; uint64_t j = 0, q = 0; \
+                for (; j < nf && q + 8 <= old; j++) for (unsigned k = 0, bits = f1[j]; k < 8; k++, bits >>= 1) { \
+                    T v; memcpy(&v, x1 + q * sizeof v, sizeof v); const T is = (T)(bits & 1); v = (T)(v ^ ((v ^ now) & (T)-is)); now = (T)(now + is); q += !is; memcpy(o1 + (8 * j + k) * sizeof v, &v, sizeof v); } \
+                for (j *= 8; j < m && j < 8 * nf; j++) { T v; if (f1[j / 8] >> (j % 8) & 1) { v = now; now = (T)(now + 1); } else memcpy(&v, x1 + q++ * sizeof v, sizeof v); memcpy(o1 + j * sizeof v, &v, sizeof v); } \
+                if (j < m) memcpy(o1 + j * sizeof(T), x1 + q * sizeof(T), (m - j) * sizeof(T)); }
+            if (w == 1) FIRST(uint8_t) else if (w == 2) FIRST(uint16_t) else if (w == 4) FIRST(uint32_t) else FIRST(uint64_t)
+#undef FIRST
             break;
         }
         case V5_WAVE: {
@@ -1611,7 +1715,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
     for (uint32_t i = 0; i < nmod; i++) {
         const uint8_t *x = m + 32 + 80 * np + 64ull * i; v5f_Model *q = &f->models[i];
         q->off = r64(x); q->stored = r64(x + 8); q->raw = r64(x + 16); q->kind = x[24]; q->packing = x[25]; q->sha = x + 32;
-        if (q->off != at || q->stored > dend - at || q->raw > MAX_MODEL || !q->raw || (q->kind != V5M_VALUES && q->kind != V5M_ZDICT && q->kind != V5M_MARKOV && q->kind != V5M_TENSOR && q->kind != V5M_ATOMS && q->kind != V5M_WAVE && q->kind != V5M_WORDS && q->kind != V5M_SIZES) || q->packing > 1 || (!q->packing && q->raw != q->stored) || v5f_r16(x + 26) || v5f_r32(x + 28) > i || (v5f_r32(x + 28) && !q->packing)) FAIL("bad model record");
+        if (q->off != at || q->stored > dend - at || q->raw > MAX_MODEL || !q->raw || (q->kind != V5M_VALUES && q->kind != V5M_ZDICT && q->kind != V5M_MARKOV && q->kind != V5M_TENSOR && q->kind != V5M_ATOMS && q->kind != V5M_WAVE && q->kind != V5M_WORDS && q->kind != V5M_SIZES) || q->packing > 2 || (q->packing == 2 && (q->kind != V5M_VALUES || v5f_r32(x + 28))) || (!q->packing && q->raw != q->stored) || v5f_r16(x + 26) || v5f_r32(x + 28) > i || (v5f_r32(x + 28) && !q->packing)) FAIL("bad model record");
         if ((q->earlier = v5f_r32(x + 28)) && (q->depth = (uint8_t)(f->models[q->earlier - 1].depth + 1)) > 4) FAIL("bad model record");
         if (q->packing && !profile) FAIL("the file uses decoders above this profile");
         at += up(q->stored, 8);
@@ -2588,11 +2692,31 @@ bad:
 
 /* ------------------------------------------------------------------ writer helpers */
 
+/* A new context for every few KiB takes longer than packing them: those given back wait here. Only from zstd 1.5 on, where a used one gives the same bytes as a new one,
+ * and none that holds more than 4 MiB */
+enum { CCTX_SPARES = 32, CCTX_MOST = 4 << 20 };
+static ZSTD_CCtx *cctx_spare[CCTX_SPARES];
+static inline ZSTD_CCtx *cctx_take(void) {
+    for (int k = 0; k < CCTX_SPARES; k++) {
+        if (!__atomic_load_n(&cctx_spare[k], __ATOMIC_RELAXED)) continue;
+        ZSTD_CCtx *c = __atomic_exchange_n(&cctx_spare[k], (ZSTD_CCtx *)NULL, __ATOMIC_ACQ_REL);
+        if (c) return c;
+    }
+    return ZSTD_createCCtx();
+}
+static inline void cctx_give(ZSTD_CCtx *c) {
+    if (ZSTD_versionNumber() >= 10500 && ZSTD_sizeof_CCtx(c) <= CCTX_MOST && !ZSTD_isError(ZSTD_CCtx_reset(c, ZSTD_reset_session_and_parameters)))
+        for (int k = 0; k < CCTX_SPARES; k++) {
+            ZSTD_CCtx *none = NULL;
+            if (__atomic_compare_exchange_n(&cctx_spare[k], &none, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+        }
+    ZSTD_freeCCtx(c);
+}
 int64_t v5_zstd(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, int level, const uint8_t *dict, size_t dl) {
-    ZSTD_CCtx *c = ZSTD_createCCtx();
+    ZSTD_CCtx *c = cctx_take();
     if (!c) return -1;
     size_t got = dl ? ZSTD_compress_usingDict(c, dst, cap, src, n, dict, dl, level) : ZSTD_compressCCtx(c, dst, cap, src, n, level);
-    ZSTD_freeCCtx(c);
+    cctx_give(c);
     return ZSTD_isError(got) ? -1 : (int64_t)got;
 }
 int64_t v5_train(uint8_t *dict, size_t cap, const uint8_t *samples, const uint64_t *sizes, uint32_t n) {

@@ -415,10 +415,14 @@ type Change struct {
 	// Of a new file: what may be done with it, a name such as "readonly" or "append-only", or letters of rwacduvp; and that it never keeps versions of its own.
 	Permissions      string
 	NoVersionsInside bool
+	Lepton           bool // JPEG files in columns of images are stored a fifth smaller and come back byte for byte, but reading takes longer
 }
 
 func (c Change) more(w *C.W5Write) error {
 	C.w5_change_days(w, C.uint32_t(c.KeepDays))
+	if c.Lepton {
+		C.w5_change_lepton(w, 1)
+	}
 	var names, inner C.int
 	if c.NewNames {
 		names = 1

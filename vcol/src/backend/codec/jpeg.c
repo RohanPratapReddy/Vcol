@@ -312,14 +312,6 @@ int v5o_copy(const uint8_t *const r[4], const uint64_t n[4], const unsigned w[3]
 
 /* The parse: the cheapest way through the text, forward over all positions, over the matches that hash chains find and the three recent distances.
  * Prices are bits from the byte statistics of the pass before, because the four outputs are entropy coded byte plane by byte plane. */
-typedef struct { float cost; uint32_t from, len, code, run, last[3]; } ops_Node;
-typedef struct { float lit[256], ll[2][256], ml[2][256], d[4][256]; } ops_Price;
-static inline void bits_of(const uint32_t *c, float *out) {
-    double t = 0; for (int k = 0; k < 256; k++) t += c[k] + .05;
-    for (int k = 0; k < 256; k++) out[k] = (float)(log2(t) - log2(c[k] + .05)) * 1.0f + .02f;
-}
-static inline float p2(const float t[2][256], uint32_t v) { if (v > 65535) v = 65535; return t[0][v & 255] + t[1][v >> 8]; }
-static inline float p4(const float t[4][256], uint32_t v) { return t[0][v & 255] + t[1][v >> 8 & 255] + t[2][v >> 16 & 255] + t[3][v >> 24]; }
 /* how many places repeat 4 bytes seen before (the last place with the same hash). Without repeats no search for copies can win */
 uint64_t v5_repeats(const uint8_t *s, uint64_t n) {
     enum { LOG = 16 };
@@ -330,76 +322,6 @@ uint64_t v5_repeats(const uint8_t *s, uint64_t n) {
     for (uint64_t i = 0; i + 4 <= n; i++) { uint32_t v = r32(s + i), h = v * 2654435761u >> (32 - LOG); hits += tab[h] == v; tab[h] = v; }
     free(tab);
     return hits;
-}
-int v5_lz(const uint8_t *s, uint32_t n, uint8_t *lit, uint32_t *ll, uint32_t *ml, uint32_t *dc, uint32_t counts[2]) {
-    enum { LOG = 16, DEPTH = 24, MIN = 4, LONG = 96 };
-    if (!n || n > 16u << 20 || v5_repeats(s, n) < n / 512 + 1) return -1;
-    ops_Node *v = (ops_Node *)malloc((n + 1ull) * sizeof *v); int32_t *head = (int32_t *)malloc((1u << LOG) * 4), *prev = (int32_t *)malloc(n * 4ull); ops_Price *p = (ops_Price *)malloc(sizeof *p);
-    uint32_t *c = (uint32_t *)malloc(9 * 256 * 4);
-    if (!v || !head || !prev || !p || !c) { free(v); free(head); free(prev); free(p); free(c); return -1; }
-    memset(c, 0, 9 * 256 * 4);
-    for (uint32_t i = 0; i < n; i++) c[s[i]]++;
-    bits_of(c, p->lit);
-    for (int k = 0; k < 256; k++) {                                       /* a first guess: short is cheap */
-        p->ll[0][k] = p->ml[0][k] = 2 + .5f * log2f(k + 1.f); p->ll[1][k] = p->ml[1][k] = k ? 8 : .1f;
-        p->d[0][k] = k < 3 ? 2 : 7; p->d[1][k] = 5; p->d[2][k] = k ? 6 : 1; p->d[3][k] = k ? 8 : .1f;
-    }
-    for (int pass = 0; pass < (n > 65536 ? 2 : 3); pass++) {
-        memset(head, 0xFF, (1u << LOG) * 4);
-        for (uint32_t i = 0; i <= n; i++) v[i].cost = 1e30f;
-        memset(&v[0], 0, sizeof v[0]); v[0].last[0] = 1; v[0].last[1] = 4; v[0].last[2] = 8;
-        for (uint32_t i = 0; i < n; i++) {
-            const ops_Node a = v[i];
-            float t = a.cost + p->lit[s[i]];
-            if (t < v[i + 1].cost) { v[i + 1] = a; v[i + 1].cost = t; v[i + 1].from = i; v[i + 1].len = 0; v[i + 1].run = a.run + 1; }
-            uint32_t most = n - i, best = MIN - 1; float base = a.cost + p2(p->ll, a.run);
-            int32_t at = -1; unsigned tries = DEPTH; float least = 1e30f; uint32_t reach = 0;      /* every length up to reach is already served for least or less */
-            if (most >= 4) { uint32_t h = r32(s + i) * 2654435761u >> (32 - LOG); at = head[h]; prev[i] = head[h]; head[h] = (int32_t)i; }
-            for (int k = -3; k < 0 || (at >= 0 && tries--); k++) {
-                uint32_t d = k < 0 ? a.last[k + 3] : i - (uint32_t)at, m = 0, code = k < 0 ? (uint32_t)(k + 3) : d + 2;
-                if (k >= 0) at = prev[at];
-                if (d > i || (k >= 0 && (best >= most || s[i + best] != s[i - d + best]))) continue;
-                while (m < most && s[i + m] == s[i - d + m]) m++;
-                if (m < (k < 0 ? 2u : best + 1)) continue;
-                float q = base + p4(p->d, code);
-                uint32_t l = 2;
-                if (q >= least && l <= reach) l = reach + 1;
-                if (m > reach && m <= LONG) { least = q; reach = m; }
-                if (m > LONG) l = m;                                      /* a long match is taken whole */
-                for (; l <= m; l++) {
-                    float w = q + p2(p->ml, l); ops_Node *b = &v[i + l];
-                    if (w < b->cost) {
-                        b->cost = w; b->from = i; b->len = l; b->code = code; b->run = 0;
-                        memcpy(b->last, a.last, sizeof a.last);
-                        if (code) { if (code != 1) b->last[2] = b->last[1]; b->last[1] = b->last[0]; b->last[0] = d; }
-                    }
-                }
-                if (m > best) best = m;
-            }
-            if (best > LONG) {                                            /* long enough: take it and go on behind it */
-                uint32_t to = i + best;
-                for (uint32_t k = i + 1; k < to && n - k >= 4; k++) { uint32_t h = r32(s + k) * 2654435761u >> (32 - LOG); prev[k] = head[h]; head[h] = (int32_t)k; }
-                i = to - 1;
-            }
-        }
-        uint32_t m = 0, lits = 0;                                         /* walk back, then turn round */
-        for (uint32_t i = n; i; i = v[i].from) if (v[i].len) m++; else lits++;
-        counts[0] = lits; counts[1] = m;
-        uint32_t i = n, j = m, o = lits;
-        for (uint32_t k = 0; k < m; k++) ll[k] = 0;
-        while (i) { const ops_Node *b = &v[i]; if (b->len) { j--; ml[j] = b->len; dc[j] = b->code; ll[j] = v[b->from].run; } else lit[--o] = s[i - 1]; i = b->from; }
-        memset(c, 0, 9 * 256 * 4);
-        for (uint32_t k = 0; k < lits; k++) c[lit[k]]++;
-        for (uint32_t k = 0; k < m; k++) {
-            uint32_t a = ll[k] > 65535 ? 65535 : ll[k], b = ml[k] > 65535 ? 65535 : ml[k];
-            c[256 + (a & 255)]++; c[512 + (a >> 8)]++; c[768 + (b & 255)]++; c[1024 + (b >> 8)]++;
-            for (int q = 0; q < 4; q++) c[1280 + 256 * q + (dc[k] >> (8 * q) & 255)]++;
-        }
-        bits_of(c, p->lit); bits_of(c + 256, p->ll[0]); bits_of(c + 512, p->ll[1]); bits_of(c + 768, p->ml[0]); bits_of(c + 1024, p->ml[1]);
-        for (int q = 0; q < 4; q++) bits_of(c + 1280 + 256 * q, p->d[q]);
-    }
-    free(v); free(head); free(prev); free(p); free(c);
-    return 0;
 }
 
 /* ------------------------------------------------------------------ atoms: rows = sums of weighted atoms */
@@ -1137,3 +1059,27 @@ int v5_green(const uint8_t *src, uint64_t n, uint32_t arg, uint8_t *out) { retur
 #undef SOUND
 #undef GAP
 #undef GREEN
+
+/* ---- JPEG files as Lepton files: the work is done in Rust (_safe/ffi) */
+int64_t w5_lepton_pack(const uint8_t *p, uint64_t n, uint8_t **out) {
+    *out = NULL;
+    if (n < 128 || n > W5_LEPTON_MOST || p[0] != 0xFF || p[1] != 0xD8) return -1;
+    uint8_t *z = (uint8_t *)malloc((size_t)n);
+    const uint64_t m = z ? vcol_lepton_pack(p, n, z) : 0;
+    if (!m || m >= n) { free(z); return -1; }
+    uint8_t *less = (uint8_t *)realloc(z, (size_t)m);
+    *out = less ? less : z;
+    return (int64_t)m;
+}
+int w5_lepton_is(const uint8_t *p, uint64_t n) { return n >= 2 && p[0] == 0xCF && p[1] == 0x84; }
+int w5_lepton_size(const uint8_t *p, uint64_t n, uint64_t *size) {
+    if (n < 28 || !w5_lepton_is(p, n) || p[2] != 1) return -1;
+    *size = (uint64_t)p[20] | (uint64_t)p[21] << 8 | (uint64_t)p[22] << 16 | (uint64_t)p[23] << 24;
+    return *size && *size <= W5_LEPTON_MOST ? 0 : -1;
+}
+int w5_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size) {
+    uint64_t is;
+    if (w5_lepton_size(p, n, &is) || is != size) return -1;
+    memset(out, 0, (size_t)size);                                    /* Rust may only borrow bytes that were written once */
+    return vcol_lepton_unpack(p, n, out, size);
+}

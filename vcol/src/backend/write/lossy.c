@@ -24,7 +24,7 @@ static inline int within(W5A x, W5A y, const W5Col *c) {
     if (x.n != y.n) return 0;
     double *d = (double *)w5_alloc(x.n * 8 + 8);
     for (uint64_t k = 0; k < x.n; k++) { double t = fval(x, k) - fval(y, k); if (!isfinite(t)) { free(d); return 0; } d[k] = t * t; }
-    double m = x.n ? w5_np_sum(d, x.n) / (double)x.n : 0.0;
+    double m = x.n ? w5_sum_of(d, x.n) / (double)x.n : 0.0;
     free(d);
     return m <= c->target * c->target;
 }
@@ -224,7 +224,7 @@ static inline int near_(const float *atoms, const double *y, uint32_t n, uint64_
     for (uint32_t i = 0; i < n; i++) {
         double *d = (double *)w5_alloc(size * 8);
         for (uint64_t k = 0; k < size; k++) { double t = y[i * size + k] - atoms[i * size + k]; d[k] = t * t; }
-        double e = sqrt(w5_np_sum(d, size) / (double)size);
+        double e = sqrt(w5_sum_of(d, size) / (double)size);
         free(d);
         if (!(e <= room * .2)) return 0;
     }
@@ -690,7 +690,7 @@ static inline int sums(loss_Ctx *x, Found *fd) {
                 for (int i = 0; i < t; i++) s += w[r * t + i] * atoms[ids[r * t + i] * size + k];
                 d[r * size + k] = (s - X[r * size + k]) * (s - X[r * size + k]);
             }
-        if (sqrt(w5_np_sum(d, m * size) / (double)(m * size)) <= limit * .95) terms = t;
+        if (sqrt(w5_sum_of(d, m * size) / (double)(m * size)) <= limit * .95) terms = t;
         free(d);
     }
     free(A); free(B);

@@ -447,7 +447,7 @@ static int lz_decode(const uint8_t *p, uint64_t len, uint32_t arg, uint8_t *out,
 }
 
 
-enum { MOTION = 0x18, TOKENS = 0x19, SYMBOLS = 0x1A, SIZES = 0x1B, FILTER = 0x1C, GREEN = 0x1D, TIMES = 0x1E };
+enum { MOTION = 0x18, TOKENS = 0x19, SYMBOLS = 0x1A, SIZES = 0x1B, FILTER = 0x1C, GREEN = 0x1D, TIMES = 0x1E, FIRST = 0x1F, RADIX = 0x22 };
 
 typedef struct { uint8_t op, out, a, x; uint32_t arg; } Ins;
 typedef struct { Ins *ins; uint32_t n, ns, ng, lw; uint8_t groups[256]; } Prog;
@@ -661,6 +661,8 @@ static void program(V5cCtx *c, V5cFile *f, Part *p, V5cBuf b, Prog *g) {
         case SIZES: ok = !xx; kind = 11; break;
         case FILTER: ok = 1; reads[1] = xx; nr = 2; break;
         case TIMES: ok = is_w(arg & 255) && is_w(arg >> 8) && (arg >> 8) <= (arg & 255); reads[1] = xx; nr = 2; break;
+        case RADIX: ok = !xx && is_w(arg); break;
+        case FIRST: ok = is_w(arg); reads[1] = xx; nr = 2; break;
         case GREEN: ok = !xx && ((arg & 255) == 1 || (arg & 255) == 2) && (arg >> 8 == 3 || arg >> 8 == 4); break;
         case 0x0E: ok = !xx; kind = 4; break;
         case 0x10: ok = (xx & 15) >= 1 && (xx & 15) <= 4 && (xx >> 4) && is_w(arg & 255) && (arg >> 8); break;
@@ -927,7 +929,7 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         q->off = v5c_le(r, 8); q->stored = v5c_le(r + 8, 8); q->raw = v5c_le(r + 16, 8); q->kind = r[24]; q->packing = r[25]; q->earlier = (uint32_t)v5c_le(r + 28, 4); q->sha = r + 32;
         uint32_t kd = q->kind;
         NEED(c, q->off == pos && q->off <= dend && q->stored <= dend - q->off && q->raw > 0 && q->raw <= 64 * MB &&
-             (kd == 1 || kd == 3 || kd == 4 || kd == 7 || kd == 8 || kd == 9 || kd == 10 || kd == 11) && q->packing < 2 && (q->packing || q->raw == q->stored) && !v5c_le(r + 26, 2) &&
+             (kd == 1 || kd == 3 || kd == 4 || kd == 7 || kd == 8 || kd == 9 || kd == 10 || kd == 11) && q->packing < 3 && (q->packing != 2 || (kd == 1 && !q->earlier)) && (q->packing || q->raw == q->stored) && !v5c_le(r + 26, 2) &&
              q->earlier <= i && (q->packing || !q->earlier), "bad model record");
         q->depth = q->earlier ? f->models[q->earlier - 1].depth + 1 : 0;
         NEED(c, q->depth <= 4, "bad model record");
@@ -1221,6 +1223,30 @@ const uint8_t *v5c_extra(const V5cFile *f, uint32_t k, uint64_t *len) {
 
 /* ------------------------------------------------------------------ models */
 
+static uint8_t *reg_alloc(V5cCtx *c, uint64_t n);
+static void put(uint8_t *p, uint64_t i, unsigned w, uint64_t v);
+/* numbers as digits of words in a base: base, how many, how many in a word; each word as wide as the largest */
+static V5cBuf in_base(V5cCtx *c, V5cBuf v, unsigned w) {
+    NEED(c, v.n >= 9, "bad digits");
+    uint64_t base = v5c_le(v.p, 4), n = v5c_le(v.p + 4, 4), each = v.p[8], most = 1, bits = 0;
+    NEED(c, base >= 2 && base <= 1ull << 31 && each >= 2 && each <= 63 && (w == 8 || (base - 1) >> (8 * w) == 0), "bad digits");
+    for (uint64_t k = 0; k < each; k++) { NEED(c, most <= (1ull << 63) / base, "bad digits"); most *= base; }
+    while (bits < 64 && (most - 1) >> bits) bits++;
+    uint64_t words = n / each + (n % each != 0);
+    NEED(c, bits < 64 && v.n == 9 + (words * bits + 7) / 8 && mul_sat(n, w) <= V5C_REG_MAX, "bad digits");
+    uint8_t *o = reg_alloc(c, n * w);
+    uint64_t at = 0, bit = 0;
+    for (uint64_t j = 0; j < words; j++) {
+        uint64_t x = 0;
+        for (uint64_t z = 0; z < bits; z++, bit++) x |= (uint64_t)(v.p[9 + bit / 8] >> (bit % 8) & 1) << z;
+        NEED(c, x < most, "bad digits");
+        for (uint64_t k = 0; k < each && at < n; k++, at++) { put(o, at, w, x % base); x /= base; }
+        NEED(c, x == 0, "bad digits");
+    }
+    for (; bit % 8; bit++) NEED(c, !(v.p[9 + bit / 8] >> (bit % 8) & 1), "bad digits");
+    V5cBuf r = {o, n * w};
+    return r;
+}
 static Model *model(V5cCtx *c, V5cFile *f, uint32_t i) {
     Model *m = &f->models[i];
     if (m->loaded) return m;
@@ -1228,7 +1254,15 @@ static Model *model(V5cCtx *c, V5cFile *f, uint32_t i) {
     V5cBuf b = at(c, f, m->off, m->stored);
     if (f->ver == 6) { uint8_t d[32]; sha_after(0, b.p, b.n, d); NEED(c, V5C_NOSUMS || !memcmp(d, m->sha, 32), "model digest mismatch"); }
     else NEED(c, digest_is(b.p, b.n, m->sha), "model digest mismatch");
-    if (m->packing) {
+    if (m->packing == 2) {
+        uint64_t w = b.n > 8 ? v5c_le(b.p, 4) : 0;
+        NEED(c, is_w((uint32_t)w) && w < 9 && m->raw > 8, "bad compressed model");
+        V5cBuf in = {b.p + 8, b.n - 8}, v = in_base(c, in, (unsigned)w);
+        NEED(c, v.n + 8 == m->raw, "bad compressed model");
+        uint8_t *o = reg_alloc(c, v.n + 8);
+        memcpy(o, b.p, 8); memcpy(o + 8, v.p, v.n);
+        b.p = o; b.n = v.n + 8;
+    } else if (m->packing) {
         V5cBuf old = {NULL, 0};
         if (m->earlier) old = model(c, f, m->earlier - 1)->bytes;
         b = v5c_unzstd(c, f->dctx, b, old, m->earlier ? 2 : 0, (int64_t)m->raw);
@@ -1367,7 +1401,7 @@ static V5cBuf decode(V5cCtx *c, V5cFile *f, uint32_t k, uint64_t q, uint32_t col
             case 2: for (unsigned j = 0; j < x->x && x->a + j < 256; j++) wanted[x->a + j] = 1; break;
             case 0x0B: for (unsigned j = 0; j < 4 && x->a + j < 256; j++) wanted[x->a + j] = 1; break;
             case 0x15: wanted[x->a] = wanted[x->x] = 1; if (x->x < 255) wanted[x->x + 1] = 1; break;
-            case 3: case 4: case 8: case 0x0A: case 0x12: case 0x13: case 0x17: case MOTION: case FILTER: case TIMES: wanted[x->a] = wanted[x->x] = 1; break;
+            case 3: case 4: case 8: case 0x0A: case 0x12: case 0x13: case 0x17: case MOTION: case FILTER: case TIMES: case FIRST: wanted[x->a] = wanted[x->x] = 1; break;
             case 0: case 6: break;
             default: wanted[x->a] = 1;
             }
@@ -1578,6 +1612,27 @@ static V5cBuf decode(V5cCtx *c, V5cFile *f, uint32_t k, uint64_t q, uint32_t col
                 }
             }
             out.p = o; out.n = rws * D * 4; break;
+        }
+        case RADIX: {
+            const Reg *v = full(c, &r[a]);
+            V5cBuf in = {v->p, v->n}, z = in_base(c, in, arg);
+            out.p = z.p; out.n = z.n; break;
+        }
+        case FIRST: {
+            const Reg *seen = full(c, &r[a]), *from = full(c, &r[xx]);
+            uint64_t n = arr(c, seen, arg), mk = wmask(arg), ones = 0, last = 0;
+            NEED(c, from->n >= arg, "bad new numbers");
+            uint64_t next = get(from->p, 0, arg), bits = (from->n - arg) * 8, at = 0;
+            for (uint64_t j = 0; j < bits; j++) if (from->p[arg + j / 8] >> (j % 8) & 1) { ones++; last = j; }
+            NEED(c, !bits || (ones && last < n + ones && last / 8 == from->n - arg - 1), "bad new numbers");
+            uint64_t rows_ = n + ones;
+            o = reg_alloc(c, rows_ * arg);
+            for (uint64_t j = 0; j < rows_; j++) {
+                int fresh = bits ? j < bits && (from->p[arg + j / 8] >> (j % 8) & 1) : get(seen->p, j, arg) == 0;
+                if (fresh) { put(o, j, arg, next); next = (next + 1) & mk; if (!bits) at++; }
+                else { put(o, j, arg, (get(seen->p, at, arg) - (bits ? 0 : 1)) & mk); at++; }
+            }
+            out.p = o; out.n = rows_ * arg; break;
         }
         case 0x13: case TIMES: {
             unsigned w = arg & 255, dw = x->op == TIMES ? arg >> 8 : arg >> 8 & 255;

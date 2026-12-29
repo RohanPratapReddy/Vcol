@@ -581,6 +581,7 @@ uint64_t w5_capabilities(void) {
 #ifdef X86
     caps |= W5_CAP_SIMD_X86;
 #endif
+    if (vcol_lepton_here()) caps |= W5_CAP_JPEG;
     return caps;
 }
 
@@ -1693,6 +1694,7 @@ int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *s
         free(from); free(len);
         uint8_t one = 0;
         if (r->jpeg && r->jpeg[i] && b->size) { if (blob_get(b, 0, 1, &one, err, errlen)) { free(b); return -1; } whole = one == 'J'; }       /* packed by an older Vcol: reading it whole says what is the matter */
+        if (r->lepton && r->lepton[i] && b->size) { if (blob_get(b, 0, 1, &one, err, errlen)) { free(b); return -1; } whole = one == 0xCF; }     /* a Lepton file, perhaps: it is unpacked whole */
     }
     if (whole) {
         W5Val w;

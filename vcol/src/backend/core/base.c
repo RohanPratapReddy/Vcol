@@ -396,7 +396,7 @@ static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w)
 const double W5_NS[256] = {[V5_ZSTD] = 1.0, [V5_ANS] = 5.5, [V5_MARKOV] = 6.5, [V5_PLANES] = .4, [V5_DELTA] = .5, [V5_ADD] = .1, [V5_DICT] = .3, [V5_BITS] = .25,
                            [V5_RUNS] = .4, [V5_PREDICT] = 1.0, [V5_SCALE] = .3, [V5_GSRVQ] = 10.0, [V5_HUFFMAN] = 1.3, [V5_RANGE] = 31.0, [V5_COPY] = .5,
                            [V5_SPARSE] = .3, [V5_PATCH] = .15, [V5_PATCHIN] = .2, [V5_JOIN] = .1, [V5_MOTION] = .5, [V5_TOKENS] = 1.0, [V5_ATOMS] = 2.0,
-                           [V5_WAVE] = 8.0, [V5_SIZES] = 14.0, [V5_FILTER] = 5.5, [V5_GREEN] = .4, [V5_TIMES] = .2, [V5_LZMA] = 8.0, [V5_TEXT] = 2000.0};
+                           [V5_WAVE] = 8.0, [V5_SIZES] = 14.0, [V5_FILTER] = 5.5, [V5_GREEN] = .4, [V5_TIMES] = .2, [V5_FIRST] = .5, [V5_RADIX] = 1.0, [V5_LZMA] = 8.0, [V5_TEXT] = 2000.0};
 
 int w5_late(const W5Opt *o) { return o->deadline > 0 && mono_now() >= o->deadline; }
 void w5_options(W5Opt *o, int level, double read_speed, int optimize, uint64_t chunk_bytes, int threads, int vocabulary) {
@@ -406,7 +406,7 @@ void w5_options(W5Opt *o, int level, double read_speed, int optimize, uint64_t c
     o->optimize = optimize ? 1 : 0;
     o->level = level;
     o->read_ns = 1000.0 / read_speed;
-    o->ns_byte = o->optimize ? 1e6 : o->read_ns;
+    o->ns_byte = o->optimize ? 2000 > 10 * o->read_ns ? 2000 : 10 * o->read_ns : o->read_ns;      /* for the smallest size a byte less may cost 2 us of reading, but not any time at all */
     o->cut = chunk_bytes != 0;
     o->chunk_bytes = chunk_bytes ? chunk_bytes : (o->optimize ? 1u << 20 : 1u << 18);
     o->threads = threads_for(threads);

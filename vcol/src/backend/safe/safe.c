@@ -1078,6 +1078,9 @@ VcolSafeParts *vcol_safe_parts_open(const char *path, const VcolSafeOpt *o, Vcol
 int vcol_safe_parts_table(const VcolSafeParts *f, uint64_t k, uint64_t *rows, uint64_t *columns, char *name, size_t room) { (void)f; (void)k; (void)rows; (void)columns; (void)name; (void)room; return 1; }
 int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen) { (void)f; (void)out; (void)n; (void)off; return sf_none(err, errlen); }
 void vcol_safe_parts_close(VcolSafeParts *f) { (void)f; }
+int vcol_lepton_here(void) { return 0; }
+uint64_t vcol_lepton_pack(const uint8_t *p, uint64_t n, uint8_t *out) { (void)p; (void)n; (void)out; return 0; }
+int vcol_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size) { (void)p; (void)n; (void)out; (void)size; return -1; }
 int vcol_safe_programs(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen) { (void)p; (void)n; (void)digest; return sf_none(err, errlen); }
 #endif
 static void sf_opt(VcolSafeOpt *q, const W5SafeOpt *o, uint64_t len) {

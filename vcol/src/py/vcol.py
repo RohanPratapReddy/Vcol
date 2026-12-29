@@ -2261,7 +2261,7 @@ class Archive:
 
     @staticmethod
     def pack(folder, path, **options):
-        """Packs a folder into a new file. options: owners, xattr, sha256, keep_packed, cores, group, threads. Every file comes back byte for byte; that is proved before the file is there."""
+        """Packs a folder into a new file. options: owners, xattr, sha256, keep_packed, lepton (JPEG files a fifth smaller, slower to unpack), cores, group, threads. Every file comes back byte for byte; that is proved before the file is there."""
         return _archive_json("pack", from_=os.fspath(folder), path=os.fspath(path), **options)
 
     @staticmethod

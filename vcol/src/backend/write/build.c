@@ -580,6 +580,50 @@ static inline void strings(W5B *b, uint32_t i, uint32_t space, const uint8_t *da
 
 /* ---------------------------------------------------------------- rows */
 
+/* JPEG files of a column as Lepton files, each only where that is smaller. 0: none is, and nothing was stored */
+typedef struct { const W5In *in; const W5Opt *o; uint8_t **z; int64_t *n; } JpegJob;
+static void jpeg_job(uint64_t r, void *ctx) {
+    JpegJob *j = (JpegJob *)ctx;
+    const uint64_t a = r ? j->in->ends[r - 1] : 0, len = j->in->ends[r] - a;
+    if ((j->in->valid && !j->in->valid[r]) || w5_format_of(j->in->bytes + a, len) != 2 || w5_late(j->o)) return;
+    j->n[r] = w5_lepton_pack(j->in->bytes + a, len, &j->z[r]);
+}
+/* what zstd leaves of n bytes, quickly. No room: as if nothing were left out */
+static uint64_t jpeg_left(const uint8_t *p, uint64_t n) {
+    const size_t cap = ZSTD_compressBound((size_t)n);
+    uint8_t *z = (uint8_t *)malloc(cap + 1);
+    const size_t m = z ? ZSTD_compress(z, cap, p, (size_t)n, 1) : (size_t)n;
+    free(z);
+    return ZSTD_isError(m) || m > n ? n : m;
+}
+static int jpeg_files(W5B *b, uint32_t i, uint32_t space, const W5In *in, uint64_t n) {
+    const W5Opt *o = b->opt;
+    if (!n || in->arr.code != 0xE1 || !o->lepton) return 0;
+    JpegJob j = {in, o, (uint8_t **)w5_zalloc(n * sizeof *j.z), (int64_t *)w5_zalloc(n * 8)};
+    w5_map(o->threads, n, jpeg_job, &j);
+    uint64_t total = 0, some = 0, at = 0;
+    for (uint64_t r = 0; r < n; r++) { some += j.z[r] != NULL; total += j.z[r] ? (uint64_t)j.n[r] : in->valid && !in->valid[r] ? 0 : in->ends[r] - (r ? in->ends[r - 1] : 0); }
+    if (some) {
+        uint8_t *d = (uint8_t *)bld_keep(b, w5_alloc(total + 1)); uint64_t *e = (uint64_t *)bld_keep(b, w5_alloc(n * 8 + 8));
+        for (uint64_t r = 0; r < n; r++) {
+            const uint64_t a = r ? in->ends[r - 1] : 0, len = j.z[r] ? (uint64_t)j.n[r] : in->valid && !in->valid[r] ? 0 : in->ends[r] - a;
+            if (len) memcpy(d + at, j.z[r] ? j.z[r] : in->bytes + a, len);
+            e[r] = at += len;
+            free(j.z[r]); j.z[r] = NULL;
+        }
+        /* small pictures share their headers, which the common compression takes out of plain files but cannot see in packed ones: the first 16 MiB decide for the column */
+        uint64_t k = 0;
+        while (k < n && in->ends[k] <= 16u << 20) k++;
+        if (k && jpeg_left(d, e[k - 1]) >= jpeg_left(in->bytes, in->ends[k - 1])) { free(j.z); free(j.n); return 0; }
+        strings(b, i, space, d, e, n, in->valid);
+        uint8_t *one = (uint8_t *)w5_alloc(1); one[0] = 1;
+        w5b_add_ext(b, i, "vcol.lepton", one, 1);
+        b->doc_exts[b->ndoc_exts - 1].critical = 1;
+    }
+    free(j.z); free(j.n);
+    return some != 0;
+}
+
 static inline int count(W5B *b, uint32_t space, uint64_t n, const uint8_t *name, uint32_t nl) {
     if (space == b->root && !b->has_rows) { b->spaces[space].rows = n; b->has_rows = 1; }
     if (b->spaces[space].rows != n) return bld_fail(b, "column '%.*s' has %llu rows, expected %llu", (int)(nl > 200 ? 200 : nl), name, (unsigned long long)n, (unsigned long long)b->spaces[space].rows);
@@ -2441,7 +2485,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         uint32_t i = add_at(b, at, (uint32_t)in->arr.code, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
         if (b->opt->safe) { strings(b, i, at->space, in->bytes, in->ends, n, in->valid); return (int)i; }
-        strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
+        if (!jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
         W5A f = owned(b, n, 1, 'u');
         for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : w5_format_of(in->bytes + a, in->ends[r] - a); }
         uint32_t fl;

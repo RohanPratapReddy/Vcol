@@ -10,7 +10,7 @@ static const ApOp ap_ops[] = {
     {"is", AP_IS, "P"}, {"open", AP_OPEN, "P"}, {"refresh", AP_REFRESH, "H"}, {"begin", AP_BEGIN, "H"}, {"commit", AP_COMMIT, "H"}, {"rollback", AP_ROLLBACK, "H"}, {"close", AP_CLOSE, "H"}
 };
 #define AP_ITEM " name from text data64 kind mode mtime_ms only_if "
-#define AP_NAMES " do path handle to names items pattern write threads cores group owners xattr sha256 keep_packed max_total max_file max_files max_memory purge_now idle_ms wait_ms cache " \
+#define AP_NAMES " do path handle to names items pattern write threads cores group owners xattr sha256 keep_packed lepton max_total max_file max_files max_memory purge_now idle_ms wait_ms cache " \
     "depth start count nocase binary most replace links_out restore setuid flat untrusted seal_keys seal_password need_seal min_seal" AP_ITEM
 
 /* ================================================================ open archives, by number: one that was closed is an error and no crash */
@@ -169,7 +169,7 @@ static uint32_t ap_threads(LpOpt *o) { return (uint32_t)lp_in(o, o->x, "threads"
 static VacPack ap_pack(LpOpt *o, const volatile int *stop) {
     VacPack p;
     memset(&p, 0, sizeof p);
-    p.flags = (lp_flag(o, "owners") ? VAC_OWNERS : 0) | (lp_flag(o, "xattr") ? VAC_XATTR : 0) | (lp_flag(o, "keep_packed") ? VAC_NO_OPEN : 0) | (lp_flag(o, "sha256") ? VAC_SHA256 : 0);
+    p.flags = (lp_flag(o, "owners") ? VAC_OWNERS : 0) | (lp_flag(o, "xattr") ? VAC_XATTR : 0) | (lp_flag(o, "keep_packed") ? VAC_NO_OPEN : 0) | (lp_flag(o, "sha256") ? VAC_SHA256 : 0) | (lp_flag(o, "lepton") ? VAC_LEPTON : 0);
     p.threads = ap_threads(o); p.cores = (uint32_t)lp_in(o, o->x, "cores", 0, 0, 4096); p.group = (uint32_t)lp_in(o, o->x, "group", 0, 0, VAC_GROUP_MOST);
     p.limits = ap_limits(o); p.go = ap_go; p.who = (void *)(uintptr_t)stop;
     return p;

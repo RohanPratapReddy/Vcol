@@ -267,6 +267,7 @@ export interface WriteOptions extends ChangeOptions {
   /** Sorts the rows by this column. */ clusterBy?: string;
   /** With it: the order in which the rows were given is not stored, so the file is smaller and that order is gone. */ forgetOrder?: boolean;
   /** Intel QAT finds the repetitions for zstd (levels 1 to 12); the write fails where there is no such device. */ qat?: boolean;
+  /** JPEG files in columns of images are stored a fifth smaller and come back byte for byte, but reading takes longer. */ lepton?: boolean;
   /** Columns that get a directory for fast finding of equal values. */ hashDirectory?: string[];
   /** 0 to 50 percent of redundancy for repairs. */ fecPercent?: number;
   /** New rows may bring names behind those an enum has. */ newNames?: boolean;
@@ -669,7 +670,7 @@ export interface ArchiveHit { path: string | null; path64?: string; line: number
 export interface ArchiveInfo { files: number; folders: number; contents: number; groups: number; bytes: number; size: number; index: number; dead: number; above: number; encrypted: boolean; /** With untrusted: the fingerprint of the key, "password" or "". */ sealed_by?: string }
 /** 0: the limits of the library, -1: none. */
 export interface ArchiveLimits { threads?: number; maxTotal?: number; maxFile?: number; maxFiles?: number; maxMemory?: number }
-export interface ArchivePack extends ArchiveLimits { owners?: boolean; xattr?: boolean; sha256?: boolean; /** Packed files inside, such as zip and png, are not opened. */ keepPacked?: boolean; cores?: number; group?: number }
+export interface ArchivePack extends ArchiveLimits { owners?: boolean; xattr?: boolean; sha256?: boolean; /** Packed files inside, such as zip and png, are not opened. */ keepPacked?: boolean; /** JPEG files a fifth smaller, but slower to unpack. */ lepton?: boolean; cores?: number; group?: number }
 export interface ArchiveOpen extends ArchiveLimits { /** For changes too. */ write?: boolean; /** From somebody else: read by a process that is locked in (boxProgram), and never changed. */ untrusted?: boolean; /** Files NAME.pub: one of them must have sealed it. With untrusted. */ sealKeys?: string[]; sealPassword?: string; needSeal?: boolean; minSeal?: number; purgeNow?: boolean; idleMs?: number; waitMs?: number; cache?: number }
 /** onlyIf: the content that the file must have now, 0: it must not be there. */
 export interface ArchivePut extends ArchivePack { mode?: number; mtimeMs?: number; onlyIf?: number }

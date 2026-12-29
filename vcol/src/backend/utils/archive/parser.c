@@ -419,7 +419,7 @@ static int vax_load_contents(Vdb *d, const VacLimits *l, VaxIndex *ix, uint64_t 
             VaxPartRow *p = &t[n++];
             p->content = vax_u(&r, VAX_PA_CONTENT, i); p->pos = vax_u(&r, VAX_PA_POS, i);
             p->p = (VaxPart){(int)kind, vax_u(&r, VAX_PA_A, i), vax_u(&r, VAX_PA_B, i), vax_u(&r, VAX_PA_OFF, i), vax_u(&r, VAX_PA_LEN, i)};
-            if (kind > VAX_P_CHOICES) rc = VAX_ROW(VAX_PA_KIND);
+            if (kind > VAX_P_LEPTON) rc = VAX_ROW(VAX_PA_KIND);
             twice |= n > 1 && vax_cmp_part(&t[n - 2], p) > 0;
         }
     }
@@ -676,6 +676,10 @@ static int vax_check_part(const VaxIndex *ix, const VaxContent *c, const VaxPart
     case VAX_P_DEFLATE:
         if (a->size / VAC_GROW_MOST > p->len) VAX_PART("a stream that grows more than %u times", VU_U(c->id), VAC_GROW_MOST);
         if (ix->have & VAX_HELPERS) { const VaxRecipe *r = vax_recipe(ix, p->b); if (!r || r->kind == VAX_R_LINES) VAX_PART("recipe %llu is not there or is another kind", VU_U(c->id), VU_U(p->b)); }
+        break;
+    case VAX_P_LEPTON:
+        if (p->len > W5_LEPTON_MOST) VAX_PART("a JPEG that is too large", VU_U(c->id));
+        if (p->b) VAX_PART("a JPEG with a number that means nothing", VU_U(c->id));
         break;
     case VAX_P_JPEG:
         if (p->b) VAX_PART("a JPEG with a number that means nothing", VU_U(c->id));

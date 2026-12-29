@@ -336,6 +336,22 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
             }
         }
         int packing = zn < mo->len;
+        if (real && mo->kind == W5M_VALUES && mo->len > 8 + 64) {        /* numbers of one range: as digits, where that is smaller */
+            const uint64_t w = v5f_r32(mo->raw), n = v5f_r32(mo->raw + 4);
+            uint64_t lo = 0, top = 0;
+            Radix q;
+            if (width_ok((uint32_t)w) && n * w == mo->len - 8) {
+                vk()->minmax(mo->raw + 8, n, (unsigned)w, 0, &lo, &top);
+                if (top < 1ull << 31 && !radix_best(&q, top + 1, n, 63) && 8 + radix_len(&q) < (packing ? zn : mo->len)) {
+                    if (before) free((void *)z);
+                    zn = 8 + radix_len(&q); before = 0; packing = 2;
+                    uint8_t *own = (uint8_t *)w5_alloc(zn);
+                    memcpy(own, mo->raw, 8);
+                    radix_write(&q, mo->raw + 8, (unsigned)w, own + 8);
+                    z = own;
+                }
+            }
+        }
         if (!packing) { if (before) free((void *)z); z = mo->raw; zn = mo->len; before = 0; }
         depth[m] = before ? depth[before - 1] + 1 : 0;
         uint8_t h[32];
@@ -348,7 +364,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
         bad |= put_all(fd, at, z, zn);
         if (zn % 8) { static const uint8_t zz[8]; bad |= put_all(fd, at + zn, zz, 8 - zn % 8); }
         at += up8(zn);
-        if (before) free((void *)z);
+        if (before || packing == 2) free((void *)z);
     }
     for (uint64_t k = 0; k < npair; k++) free(pr.z[k]);
     free(pr.m); free(pr.b); free(pr.z); free(pr.n); free(pr.try_); free(depth);
@@ -531,11 +547,12 @@ static const char *safe_kind(const W5In *in) {                       /* what a s
 static int safe_fits(const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (w->hashes && !w->safe) { snprintf(err, errlen, "hashes: only a safe file can have them"); return -1; }
     if (w->qat && !w->safe && accel_start(err, errlen)) return -1;
+    if (w->lepton && !w->safe && !vcol_lepton_here()) { snprintf(err, errlen, "lepton: this library was built without it"); return -1; }
     if (!w->safe) return 0;
     int other = 0;
     for (uint32_t k = 0; k < w->next; k++) other |= !safe_ext(&w->ext[k]);
     const char *no = w->cluster_by ? "cluster_by" : other ? "extension records" : w->nevents ? "events" : w->collection ? "collection" : w->nhash_dir ? "hash_dir"
-                     : w->versioned ? "versions" : w->budget > 0 ? "budget" : w->qat ? "qat" : NULL;
+                     : w->versioned ? "versions" : w->budget > 0 ? "budget" : w->qat ? "qat" : w->lepton ? "lepton" : NULL;
     if (no) { snprintf(err, errlen, "a safe file cannot be written with this option: %s", no); return -1; }
     for (uint32_t k = 0; k < n; k++) {
         const char *what = safe_kind(&in[k]);
@@ -689,6 +706,7 @@ static int write_once(const char *path, const WrTabs *a, const W5Write *w, doubl
     w5_options(&o, w->optimize ? 19 : w->level, w->read_speed, w->optimize, w->chunk_bytes, w->threads, w->vocabulary);
     o.deadline = deadline;
     o.no_runs = w->no_sharing;
+    o.lepton = w->lepton != 0;
     o.qat = w->qat && o.level >= 1 && o.level <= 12;      /* the device knows these; optimize searches longer than it can */
     if (w->safe) { o.safe = 1; o.hashes = w->hashes != 0; o.level = -1; o.words = 0; if (!w->chunk_bytes) o.chunk_bytes = 1u << 18; }
     b = w5b_new(&o, w->seed, err, errlen);

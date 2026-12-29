@@ -216,7 +216,7 @@ done:
 /* ---- how long it takes: ps for a byte (measured 2026-12-26). Ours: a core of eight that are all at work, which takes nearly twice as long as one alone; xz: alone, as it works. Whole numbers,
  * never a clock: the same files give the same archive */
 enum { VAG_T_LZMA_RAW = 1000, VAG_T_LZMA_PACKED = 50000, VAG_T_XZ_RAW = 1000, VAG_T_XZ_PACKED = 27000, VAG_T_XZ_STORED = 7000, VAG_T_RANGE = 45000, VAG_T_ZSTD = 2500, VAG_T_PREDICT = 1500,
-       VAG_T_PLANES = 600, VAG_T_SUM = 1500, VAG_T_CHOICES = 40000, VAG_T_COPY = 200 };
+       VAG_T_PLANES = 600, VAG_T_SUM = 1500, VAG_T_CHOICES = 40000, VAG_T_LEPTON = 100000, VAG_T_COPY = 200 };
 /* of the time that xz needs: all work may take VAG_WORK % (spread over the cores), and one group VAG_LONG %, because nothing can be done sooner than its longest piece; VAG_LONG_OPEN % when files were opened, which are put together after it. A piece of less than
  * VAG_SHORT ps is never cut: nobody notices it */
 enum { VAG_WORK = 100, VAG_LONG = 80, VAG_LONG_OPEN = 40 };
@@ -543,7 +543,7 @@ static int vag_whole(const Vac *a, const VaxIndex *ix, const VaxContent *c, uint
     for (uint32_t k = 0; threads > 1 && k < c->nparts; k++) {
         const VaxPart *p = &ix->part[c->first + k];
         at += p->len;
-        if ((p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE) && at - from[n - 1] >= 16384) { VAC_PUSH(from, n, cap, at); slow++; }
+        if ((p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE || p->kind == VAX_P_LEPTON) && at - from[n - 1] >= 16384) { VAC_PUSH(from, n, cap, at); slow++; }
     }
     int rc;
     if (slow < 2) rc = vag_range(a, ix, c, 0, c->size, out, threads, err, errlen);
@@ -598,6 +598,7 @@ static int vag_range(const Vac *a, const VaxIndex *ix, const VaxContent *c, uint
             rc = vag_range(a, ix, x, 0, x->size, t, threads, err, errlen);
             if (!rc && y) rc = vag_range(a, ix, y, 0, y->size, b, threads, err, errlen);
             if (rc) {}
+            else if (p->kind == VAX_P_LEPTON) rc = w5_lepton_unpack(t, x->size, all, p->len) ? vu_fail(err, errlen, vcol_lepton_here() ? VU_E_CORRUPT : VU_E_UNSUPPORTED, vcol_lepton_here() ? "archive: a JPEG cannot be made again" : "archive: a JPEG was packed with Lepton, and this library was built without it") : VU_OK;
             else if (p->kind == VAX_P_JPEG) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "archive: a JPEG was packed by an older Vcol, and this version cannot unpack it: take it out with the version that wrote it");
             else rc = vaz_again(t, x->size, p->kind, y ? b : r->p, y ? y->size : r->n, threads, all, p->len, err, errlen);
             free(t); free(b);
@@ -618,7 +619,7 @@ static int vag_cmp_late(const void *x, const void *y) {              /* those th
 }
 static uint64_t vag_cost(const VaxIndex *ix, const VaxContent *c) {
     uint64_t s = c->size * VAG_T_SUM;
-    for (uint32_t k = 0; k < c->nparts; k++) { const VaxPart *p = &ix->part[c->first + k]; if (p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE) s += p->len * VAG_T_CHOICES; }
+    for (uint32_t k = 0; k < c->nparts; k++) { const VaxPart *p = &ix->part[c->first + k]; if (p->kind == VAX_P_LEPTON) s += p->len * VAG_T_LEPTON; else if (p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE) s += p->len * VAG_T_CHOICES; }
     return s;
 }
 /* the groups and the contents are the pieces of one job: a content waits until its groups are ready. No standstill: the groups come first, so each is done or a running thread has it */
@@ -763,14 +764,15 @@ typedef struct {                                                      /* bytes t
     VapLoc *loc; uint64_t nloc, caploc;
     int used;                                                         /* others take stretches from it, or it takes some */
 } VapItem;
-enum { VAP_PLAIN, VAP_OPEN, VAP_LINES };
+enum { VAP_PLAIN, VAP_OPEN, VAP_LEPTON, VAP_LINES };
 struct VapNode {                                                      /* a content that is to be made */
     const uint8_t *p; uint64_t n; uint8_t *own;
     const char *name;
     int way, level, shape; uint32_t width, near_, far_;
-    VapNode **kid; uint32_t nkid;                                     /* OPEN: raw bytes and choices of each stream; LINES: the columns */
+    VapNode **kid; uint32_t nkid;                                     /* OPEN: raw bytes and choices of each stream; LEPTON: one; LINES: the columns */
     VazStream *st; uint64_t nst;
     uint8_t *recipe; uint64_t nrecipe;
+    uint8_t *lep; uint64_t nlep;                                      /* a JPEG file as a Lepton file */
     uint64_t guess, saved, cost;                                      /* bytes it takes as it is; opened: bytes less, and ps more to unpack */
     VapItem *item;
     uint64_t id;
@@ -872,7 +874,7 @@ static uint64_t vap_guess(const uint8_t *p, uint64_t n) {             /* about: 
     return (uint64_t)((double)g / (double)most * (double)n);
 }
 
-/* ---- opening: zip, docx, pdf, gz, png, level after level */
+/* ---- opening: zip, docx, pdf, gz, png, and jpeg when it is asked for, level after level */
 static VapNode *vap_node(const uint8_t *p, uint64_t n, uint8_t *own, const char *name, int level) {
     VapNode *x = (VapNode *)box_xcalloc(sizeof *x);
     x->p = p; x->n = n; x->own = own; x->name = name; x->level = level;
@@ -881,7 +883,7 @@ static VapNode *vap_node(const uint8_t *p, uint64_t n, uint8_t *own, const char 
 static void vap_node_free(VapNode *x) {
     if (!x) return;
     for (uint32_t k = 0; k < x->nkid; k++) vap_node_free(x->kid[k]);
-    free(x->kid); vaz_free(x->st, x->nst); free(x->recipe); free(x->own); free(x);
+    free(x->kid); vaz_free(x->st, x->nst); free(x->recipe); free(x->lep); free(x->own); free(x);
 }
 typedef struct { VapNode **x; const VapJob *j; } VapOpenCtx;
 static void vap_try_open(uint64_t k, void *ctx) {
@@ -891,7 +893,11 @@ static void vap_try_open(uint64_t k, void *ctx) {
     vap_look(x);
     x->guess = x->level ? 0 : vap_guess(x->p, x->n);                  /* only files count for the time xz takes */
     if (c->j->flags & VAC_NO_OPEN || x->n < 128 || x->n > VAC_PIECE || x->level > (int)VAC_NEST_MOST) return;
-    if (x->p[0] == 0xFF && x->p[1] == 0xD8 && x->p[2] == 0xFF) return;                /* JPEG files stay as they are */
+    if (x->p[0] == 0xFF && x->p[1] == 0xD8 && x->p[2] == 0xFF) {
+        const int64_t m = c->j->flags & VAC_LEPTON ? w5_lepton_pack(x->p, x->n, &x->lep) : -1;
+        if (m > 0) { x->nlep = (uint64_t)m; x->saved = x->n - x->nlep; }              /* cost 0: whoever asks for it has the time */
+        return;
+    }
     if (x->shape == VAX_S_TEXT && memcmp(x->p, "%PDF", 4)) return;
     if (x->level == (int)VAC_NEST_MOST) return;
     const uint64_t grow = x->n > VAC_OPENED / 100 ? VAC_OPENED : 100 * x->n + (1u << 20);
@@ -993,6 +999,11 @@ static void vap_open(VapJob *j, VapNode **x, uint64_t n, int64_t *left) {
             VapNode *y = s[k];
             if ((int64_t)y->cost > *left) continue;
             *left -= (int64_t)y->cost;
+            if (y->lep) {
+                y->way = VAP_LEPTON; y->nkid = 1; y->kid = (VapNode **)box_xcalloc(sizeof *y->kid);
+                y->kid[0] = vap_node(y->lep, y->nlep, y->lep, y->name, 99); y->kid[0]->shape = VAX_S_PACKED; y->lep = NULL;
+                continue;
+            }
             j->longest = wall / 100 * VAG_LONG_OPEN;
             y->way = VAP_OPEN; y->nkid = (uint32_t)(2 * y->nst); y->kid = (VapNode **)box_xcalloc((size_t)y->nkid * sizeof *y->kid);
             for (uint64_t z = 0; z < y->nst; z++) {
@@ -1007,6 +1018,7 @@ static void vap_open(VapJob *j, VapNode **x, uint64_t n, int64_t *left) {
         free(s);
         for (uint64_t k = 0; k < n; k++) {                            /* what stays as it is */
             if (now[k]->way != VAP_OPEN) { vaz_free(now[k]->st, now[k]->nst); now[k]->st = NULL; now[k]->nst = 0; }
+            free(now[k]->lep); now[k]->lep = NULL;
         }
         free(now); now = next; n = nn;
     }
@@ -1286,7 +1298,7 @@ static void vap_refs(VapJob *j, VapItems *l, uint64_t id) {
     if (!c || !c->size || c->size > VAC_PIECE || vac_steps(ix, c) > 4) return;
     for (uint64_t k = 0; k < l->n; k++) if (l->i[k]->ref == id) return;
     int open = 0;
-    for (uint32_t k = 0; k < c->nparts; k++) { const VaxPart *p = &ix->part[c->first + k]; if (p->kind == VAX_P_JPEG) return; if (p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE) { open = 1; vap_refs(j, l, p->a); } }
+    for (uint32_t k = 0; k < c->nparts; k++) { const VaxPart *p = &ix->part[c->first + k]; if (p->kind == VAX_P_JPEG || p->kind == VAX_P_LEPTON) return; if (p->kind == VAX_P_CHOICES || p->kind == VAX_P_DEFLATE) { open = 1; vap_refs(j, l, p->a); } }
     if (open) return;
     char e[200];
     uint8_t *p = vac_whole(j->old, c, e, sizeof e);                   /* damaged: then it is no help */
@@ -1348,6 +1360,7 @@ static uint64_t vap_emit(VapJob *j, VapNode *x, const uint8_t *sum, const uint8_
     for (uint32_t k = 0; k < x->nkid; k++) x->kid[k]->id = vap_emit(j, x->kid[k], NULL, NULL);
     const uint64_t first = j->npart;
     if (x->way == VAP_PLAIN) vap_parts(j, first, x->item, 0, x->n);
+    else if (x->way == VAP_LEPTON) vap_part(j, first, (VaxPart){VAX_P_LEPTON, x->kid[0]->id, 0, 0, x->n});
     else if (x->way == VAP_LINES) {
         const VaxRecipe r = {VAC_NEW + j->nrecipe, VAX_R_LINES, vap_hold(j, x->recipe, x->nrecipe), x->nrecipe};
         VAC_PUSH(j->recipe, j->nrecipe, j->caprecipe, r);

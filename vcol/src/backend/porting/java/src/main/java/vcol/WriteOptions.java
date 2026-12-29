@@ -5,7 +5,7 @@ import java.util.Arrays;
 /** How a table is written or changed. What is not set is as the library has it. Every method gives this object back. */
 public final class WriteOptions {
     /* the places of JP_W_ in javaport.h */
-    private final long[] n = new long[20];
+    private final long[] n = new long[21];
     private String clusterBy, scope, label, permissions;
     private String[] hashDirectory;
 
@@ -49,6 +49,8 @@ public final class WriteOptions {
     public WriteOptions newNames(boolean x) { return set(18, x); }
     /** false: a new file never keeps versions of its own. */
     public WriteOptions versionsInside(boolean x) { return set(19, x); }
+    /** JPEG files in columns of images are stored a fifth smaller and come back byte for byte, but reading takes longer. */
+    public WriteOptions lepton(boolean x) { return set(20, x); }
     /** What may be done with a new file: a name such as "readonly" or "append-only", or letters of rwacduvp. */
     public WriteOptions permissions(String x) { permissions = x; return this; }
     /** Sorts the rows by this column. */

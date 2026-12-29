@@ -1,36 +1,30 @@
 /* write/related.c: related columns: which are stored together, and how one follows from another. Part of vcol.c, which includes it. */
 
-/* Which columns of a version 5 file are stored together, and how one follows from another (SPEC.md 19.8, *Related columns*). A reader needs none of it.
- * A table is split into small tables of unique rows that the main table points to, wherever that costs less than the columns alone:
- *   tree     column A determines column B (customer -> city -> state): B is a table over the numbers of A
- *   rest     A nearly determines B: the table gives the most frequent B for every A, the few that differ are stored apart
- *   joint    neither determines the other, but few combinations occur: one number per combination
- *   formula  a number is the sum of other columns, or the product of two, plus a rest that is stored
+/* Which columns of a version 5 file are stored together (SPEC.md 19.8, *Related columns*). A reader needs none of it.
+ * Every column stands alone: its unique values and a number per row, or the values as they are. No column is ever looked up through the numbers of another one.
+ * Beside that, where it costs less:
+ *   joint    few combinations of some columns occur: one number per combination, in the order in which they first appear in the table. Every column of it has a list of its own
+ *   formula  a number is the sum of other columns, or the product of two: nothing is stored for it, or the difference as an array of its own
+ * Both start from the values of the rows, before anything is compressed.
  * Cost = what a full read takes + what reading one column takes, every column as likely as any other; optimize counts only the bytes. */
 
 #define MOST_IDS (1u << 20)
-#define JOINT 4096
+#define JOINT 65536                                                /* different values of a column, and combinations */
 #define LEAVES 10
 typedef __int128 i128;
 
 static inline int32_t uf_find(int32_t *home, int32_t v) { while (home[v] != v) v = home[v] = home[home[v]]; return v; }      /* each one on the way then stands closer to the end */
 
-static inline double pairwise(const double *a, uint64_t n) {
-    if (n < 8) { double r = 0.; for (uint64_t i = 0; i < n; i++) r += a[i]; return r; }
-    if (n <= 128) {
-        double r[8];
-        for (int j = 0; j < 8; j++) r[j] = a[j];
-        uint64_t i;
-        for (i = 8; i < n - (n % 8); i += 8) for (int j = 0; j < 8; j++) r[j] += a[i + j];
-        double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        for (; i < n; i++) res += a[i];
-        return res;
+/* a sum that keeps what each addition rounds away (Neumaier 1974) */
+double w5_sum_of(const double *a, uint64_t n) {
+    double sum = 0, lost = 0;
+    for (uint64_t k = 0; k < n; k++) {
+        const double t = sum + a[k];
+        lost += fabs(sum) >= fabs(a[k]) ? (sum - t) + a[k] : (a[k] - t) + sum;
+        sum = t;
     }
-    uint64_t n2 = n / 2;
-    n2 -= n2 % 8;
-    return pairwise(a, n2) + pairwise(a + n2, n - n2);
+    return isfinite(sum) ? sum + lost : sum;
 }
-double w5_np_sum(const double *a, uint64_t n) { return 0. + (n ? pairwise(a, n) : 0.); }
 
 typedef struct { uint64_t *u; uint64_t nu; uint32_t *inv; uint64_t n; } Distinct;      /* sorted distinct values, the number of each row */
 static inline void distinct_free(Distinct *d) { free(d->u); free(d->inv); d->u = NULL; d->inv = NULL; }
@@ -183,7 +177,7 @@ void w5_fam_free(W5Fam *f) {
 }
 static inline int rel_is_two(int c) {
     return c == V5_ADD || c == V5_DELTA || c == V5_RUNS || c == V5_SPARSE || c == V5_ATOMS || c == V5_PATCH || c == V5_PATCHIN || c == V5_JOIN || c == V5_MOTION ||
-           c == V5_FILTER || c == V5_TIMES;
+           c == V5_FILTER || c == V5_TIMES || c == V5_FIRST;
 }
 static inline uint32_t ref(const uint32_t *regs, uint32_t nparts, int32_t r) { return r & W5_OP ? regs[nparts + (r & ~W5_OP)] : regs[r]; }
 
@@ -250,11 +244,19 @@ static inline int holds(const W5Fam *f, W5Col *cols, const int32_t *ids, uint32_
             uint32_t w, m;
             memcpy(&w, q->m->raw, 4); memcpy(&m, q->m->raw + 4, 4);
             y = w5a_new(x.n, (int)w, 'u');
-            for (uint64_t i = 0; i < x.n; i++) {
-                uint64_t at = w5a_u(x, i);
-                if (at >= m) { at = 0; }
-                memcpy(y.p + i * w, q->m->raw + 8 + at * w, w);
+            uint32_t at[1024];
+            for (uint64_t i = 0; i < x.n; i += 1024) {              /* the numbers by the thousand in one width, then a loop for each width of the values */
+                const uint64_t k = x.n - i < 1024 ? x.n - i : 1024;
+                vk()->resize((uint8_t *)at, 4, x.p + i * x.w, k, (unsigned)x.w);
+                for (uint64_t t = 0; t < k; t++) if (at[t] >= m) at[t] = 0;
+#define EACH(W) for (uint64_t t = 0; t < k; t++) memcpy(y.p + (i + t) * W, q->m->raw + 8 + (uint64_t)at[t] * W, W);
+                switch (w) { case 1: EACH(1) break; case 2: EACH(2) break; case 4: EACH(4) break; case 8: EACH(8) break; default: EACH(w) }
+#undef EACH
             }
+        } else if (q->code == V5_PLANES) {
+            const W5A hi = REG(q->a + 1);
+            y = w5a_new(x.n, 2, 'u');
+            for (uint64_t i = 0; i < x.n; i++) { y.p[2 * i] = x.p[i]; y.p[2 * i + 1] = hi.p[i]; }
         } else if (q->code == V5_SCALE) {
             int fw = (int)q->arg, kk = q->b;
             y = w5a_new(x.n, fw, 'f');
@@ -298,19 +300,13 @@ static inline int holds(const W5Fam *f, W5Col *cols, const int32_t *ids, uint32_
 
 /* ================================================================================================ the groups of one row space */
 
-typedef struct { double cost; uint32_t *t; uint64_t nt; int has_rest; W5A rest; int ok; } Link;      /* t: the number of B for every number of A */
-typedef struct { int32_t b; Link *l; } Down;
 typedef struct {
     W5Enc *enc; W5Col *cols; int32_t *ids; uint32_t nids; uint64_t rows; double fetch;
     W5Opt opt; double ns;
     uint64_t *pick; uint64_t npick;
     Distinct *found; uint8_t *has;                                 /* by column */
-    double *plain, *coded, *alone, *saved;
-    Down **down; uint32_t *ndown;                                  /* per parent: what follows from it, only until the parents are known */
-    Link ***links;                                                /* per child: the links to its parents, in their order */
+    double *plain, *coded, *alone, *told;                                 /* as it is, as numbers with a list of values, the cheaper of the two; told: the price of the numbers of combinations that this column tells, for 1, 2 and 4 bytes */
     uint32_t ncols;
-    int32_t *child_order; uint32_t nchild;                         /* the children in the order they were found (Python's dict) */
-    int32_t **parents; uint32_t *nparents;                         /* per child: the parents in order */
 } Rel;
 
 static inline W5A take_rows(W5A x, const uint64_t *pick, uint64_t n) {
@@ -337,14 +333,23 @@ static inline int64_t zlen3(const uint8_t *p, uint64_t n) {
     free(z);
     return k;
 }
-static inline double table_cost(Rel *r, const uint8_t *b, uint64_t n) {
-    int64_t z = zlen3(b, n);
+/* what the values take as digits (codec/program.c, RADIX), if that is less than z */
+static inline int64_t digits_or(int64_t z, W5A x) {
+    Radix q;
+    const uint64_t top = (x.w == 1 || x.w == 2 || x.w == 4 || x.w == 8) && x.n > 64 ? umax(as_u(x)) : 0;
+    return top && top < 1ull << 31 && !radix_best(&q, top + 1, x.n, 63) && (int64_t)radix_len(&q) < z ? (int64_t)radix_len(&q) : z;
+}
+static inline double table_cost(Rel *r, const uint8_t *b, uint64_t n, int w) {
+    const int64_t z = digits_or(zlen3(b, n), w5a(b, n / (uint64_t)w, w, 'u'));
     return (double)(((uint64_t)z < n ? (uint64_t)z : n) + 72) * r->ns;
 }
 static inline double more(Rel *r, double after, double before) { return r->fetch * (after - before > 0 ? after - before : 0.0); }
 
 static inline int width(Rel *r, int32_t i) { return w5_digits(r->found[i].nu - 1, 4); }
 static inline int dense(Rel *r, int32_t i) { W5Col *c = &r->cols[i]; return c->data.w == width(r, i) && r->found[i].u[r->found[i].nu - 1] == r->found[i].nu - 1; }
+
+/* the time to look the values of column i up in its list: half of the usual, such a list lies in the cache */
+static inline double look_ns(const Rel *r, int32_t i) { return .5 * W5_NS[V5_DICT] * (double)r->rows * (double)r->cols[i].data.w; }
 
 typedef struct { Rel *r; } NumJob;
 static inline void numbers_job(uint64_t k, void *p) {
@@ -384,206 +389,325 @@ static inline void coded_job(uint64_t k, void *p) {
     if (!r->has[i]) return;
     if (dense(r, i)) { r->coded[i] = r->plain[i]; return; }
     W5A x = numbers_as(r, i, width(r, i)), v = values_bytes(r, i);
-    r->coded[i] = price(r, x, NULL) + table_cost(r, v.p, w5a_bytes(v));
+    r->coded[i] = price(r, x, NULL) + table_cost(r, v.p, w5a_bytes(v), v.w) + look_ns(r, i);
     w5a_free(&x); w5a_free(&v);
-}
-
-/* ---- the tree */
-
-/* Does b follow from a? t: the last b for every a. One pass from the end: what comes first is the last one. seen[a] == mark: a has its b.
-   It ends as soon as the least share cannot be reached any more, so columns that have nothing to do with each other cost a few hundred rows */
-typedef struct { uint32_t *t, *seen, mark; } Follow;
-static inline uint64_t follows(const uint32_t *a, const uint32_t *b, const uint64_t *pick, uint64_t n, uint64_t na, double least, Follow *f, int *ok) {
-    if (!++f->mark) { memset(f->seen, 0, na * 4); f->mark = 1; }
-    uint32_t *t = f->t, *seen = f->seen; const uint32_t mark = f->mark;
-    uint64_t may = n;                                                /* so many may differ */
-    { double x = (double)n - least * (double)n; may = x < 0 ? 0 : (uint64_t)x; while (may < n && (double)(n - may - 1) >= least * (double)n) may++; while (may && !((double)(n - may) >= least * (double)n)) may--; }
-    uint64_t miss = 0;
-    for (uint64_t k = n; k-- > 0;) {
-        const uint64_t row = pick ? pick[k] : k;
-        const uint32_t x = a[row], y = b[row];
-        if (seen[x] != mark) { seen[x] = mark; t[x] = y; } else if (t[x] != y && ++miss > may) { *ok = 0; return 0; }
-    }
-    *ok = (double)(n - miss) >= least * (double)n;
-    return n - miss;
-}
-static inline uint32_t *rel_gather(const uint32_t *x, const uint64_t *pick, uint64_t n) {
-    uint32_t *o = (uint32_t *)w5_alloc(n * 4 + 4);
-    for (uint64_t k = 0; k < n; k++) o[k] = x[pick ? pick[k] : k];
-    return o;
-}
-/* t[a]: the b that stands most often with a, of equal ones the largest. The rows are put in order of a by counting, then the bs of each a are counted */
-static inline void most_of(const uint32_t *x, const uint32_t *y, uint64_t rows, uint64_t na, uint64_t nb, uint32_t *t) {
-    uint64_t *at = (uint64_t *)w5_zalloc((na + 1) * 8);
-    uint32_t *by = (uint32_t *)w5_alloc(rows * 4 + 4), *many = (uint32_t *)w5_zalloc(nb * 4 + 4);
-    for (uint64_t k = 0; k < rows; k++) at[x[k] + 1]++;
-    for (uint64_t a = 0; a < na; a++) at[a + 1] += at[a];
-    for (uint64_t k = 0; k < rows; k++) by[at[x[k]]++] = y[k];       /* now at[a] is the end of a */
-    for (uint64_t a = 0, k = 0; a < na; a++) {
-        const uint64_t from = k;
-        uint32_t best = 0, top = 0;
-        for (; k < at[a]; k++) { const uint32_t c = ++many[by[k]]; if (c > top || (c == top && by[k] > best)) { top = c; best = by[k]; } }
-        if (top) t[a] = best;
-        for (uint64_t q = from; q < k; q++) many[by[q]] = 0;
-    }
-    free(at); free(by); free(many);
-}
-typedef struct { Rel *r; int32_t *order; uint32_t norder; uint32_t **small; uint64_t nsmall; uint64_t *first; uint64_t *some; uint64_t nsome; } LinkJob;
-static inline void link_job(uint64_t q, void *p) {
-    LinkJob *j = (LinkJob *)p;
-    Rel *r = j->r;
-    int32_t a = j->order[q];
-    uint64_t n = r->found[a].nu;
-    Follow fo = {(uint32_t *)w5_alloc(n * 4 + 4), (uint32_t *)w5_zalloc(n * 4 + 4), 0};
-    uint32_t *t = fo.t, nl = 0, cap = 0;
-    for (uint32_t ob = q + 1; ob < j->norder; ob++) {
-        int32_t b = j->order[ob];
-        int ok;
-        (void)follows(j->small[q], j->small[ob], NULL, j->nsmall, n, .85, &fo, &ok);
-        if (!ok) continue;
-        const uint32_t *x = r->found[a].inv, *y = r->found[b].inv;
-        if (r->rows > 1u << 16) { (void)follows(x, y, j->some, j->nsome, n, .85, &fo, &ok); if (!ok) continue; }
-        uint64_t same = follows(x, y, NULL, r->rows, n, .8, &fo, &ok);
-        if (!ok) continue;
-        int w = width(r, b);
-        Link *l = (Link *)w5_zalloc(sizeof *l);
-        uint64_t nb = r->found[b].nu;
-        if (same < r->rows) {                                     /* the most frequent one instead of the last one */
-            most_of(x, y, r->rows, n, nb, t);
-            int64_t *rest = (int64_t *)w5_alloc(r->rows * 8);
-            uint64_t nz = 0;
-            for (uint64_t k = 0; k < r->rows; k++) {
-                uint64_t d = (uint64_t)y[k] - t[x[k]];
-                if (w < 8) d &= (1ull << 8 * w) - 1;
-                int64_t s = w == 1 ? (int8_t)d : w == 2 ? (int16_t)d : (int32_t)d;
-                rest[k] = s;
-                nz += s != 0;
-            }
-            if ((double)nz > .1 * (double)r->rows) { free(rest); free(l); continue; }
-            l->rest = narrow(rest, r->rows, w);
-            l->has_rest = 1;
-            free(rest);
-        }
-        W5A tw = w5a_new(n, w, 'u');
-        for (uint64_t k = 0; k < n; k++) w5a_set(tw, k, t[k]);
-        l->cost = table_cost(r, tw.p, w5a_bytes(tw)) + (l->has_rest ? price(r, l->rest, NULL) : 0) + (double)((uint64_t)w * r->rows) * W5_NS[V5_DICT];
-        w5a_free(&tw);
-        l->t = (uint32_t *)w5_alloc(n * 4);
-        memcpy(l->t, t, n * 4);
-        l->nt = n;
-        l->ok = 1;
-        if (nl == cap) { cap = cap ? 2 * cap : 8; r->down[a] = (Down *)w5_realloc(r->down[a], cap * sizeof(Down)); }
-        r->down[a][nl++] = (Down){b, l};
-    }
-    r->ndown[a] = nl;
-    free(fo.t); free(fo.seen);
-}
-static inline int cmp_order(const void *x, const void *y, void *rp) {
-    Rel *r = (Rel *)rp;
-    int32_t a = *(const int32_t *)x, b = *(const int32_t *)y;
-    uint64_t na = r->found[a].nu, nb = r->found[b].nu;
-    if (na != nb) return na > nb ? -1 : 1;
-    return a < b ? -1 : a > b;
-}
-static inline void links(Rel *r) {
-    int32_t *order = (int32_t *)w5_alloc(r->nids * 4);
-    uint32_t no = 0;
-    for (uint32_t k = 0; k < r->nids; k++) if (r->has[r->ids[k]]) order[no++] = r->ids[k];
-    v9_qsort_r(order, no, 4, cmp_order, r);
-    uint64_t nfirst, nsome;
-    uint64_t *first = blocks(r->rows, 4096, &nfirst), *some = blocks(r->rows, 1u << 16, &nsome);
-    LinkJob j = {r, order, no, (uint32_t **)w5_alloc((no + 1) * sizeof(uint32_t *)), nfirst, first, some, nsome};
-    for (uint32_t k = 0; k < no; k++) j.small[k] = rel_gather(r->found[order[k]].inv, first, nfirst);
-    w5_map(r->opt.threads, no, link_job, &j);
-    /* the children and parents in the order Python's dict has them: by parent in `order`, then child */
-    for (uint32_t qa = 0; qa < no; qa++) {
-        int32_t a = order[qa];
-        for (uint32_t qb = 0; qb < r->ndown[a]; qb++) {
-            int32_t b = r->down[a][qb].b;
-            if (!r->nparents[b]) r->child_order[r->nchild++] = b;
-            r->parents[b] = (int32_t *)w5_realloc(r->parents[b], (r->nparents[b] + 1) * 4);
-            r->links[b] = (Link **)w5_realloc(r->links[b], (r->nparents[b] + 1) * sizeof(Link *));
-            r->links[b][r->nparents[b]] = r->down[a][qb].l;
-            r->parents[b][r->nparents[b]++] = a;
-        }
-    }
-    for (uint32_t k = 0; k < no; k++) free(j.small[k]);
-    free(j.small); free(first); free(some); free(order);
-}
-static inline Link *link_of(Rel *r, int32_t b, int32_t a) { for (uint32_t t = 0; t < r->nparents[b]; t++) if (r->parents[b][t] == a) return r->links[b][t]; return NULL; }
-
-/* the cheapest parent of every column -> parent[b] (-1: none). out: columns that a formula gives: they neither hang nor carry */
-static inline void rel_grow(Rel *r, const uint8_t *out, int32_t *parent) {
-    uint8_t *banned = (uint8_t *)w5_zalloc(r->ncols + 1);
-    for (uint32_t k = 0; k < r->ncols; k++) banned[k] = out[k];
-    double *gain = (double *)w5_alloc((r->ncols + 1) * sizeof *gain);
-    uint8_t *hasgain = (uint8_t *)w5_alloc(r->ncols + 1);
-    for (;;) {
-        for (uint32_t k = 0; k < r->ncols; k++) { parent[k] = -1; gain[k] = 0; hasgain[k] = 0; r->saved[k] = 0; }
-        for (uint32_t q = 0; q < r->nchild; q++) {
-            int32_t b = r->child_order[q];
-            double best = 0.0;
-            if (out[b]) continue;
-            for (uint32_t t = 0; t < r->nparents[b]; t++) {
-                int32_t a = r->parents[b][t];
-                double cost = r->links[b][t]->cost;
-                double g = r->alone[b] - cost - more(r, r->coded[a] + cost, r->alone[b]);
-                double lim = .02 * r->alone[b] + 64 * r->ns;
-                if (!banned[a] && g > (best > lim ? best : lim)) { best = g; parent[b] = a; }
-            }
-            if (parent[b] >= 0) { gain[parent[b]] += best; hasgain[parent[b]] = 1; r->saved[b] = best; }
-        }
-        int bad = 0;
-        for (uint32_t a = 0; a < r->ncols; a++) if (hasgain[a] && parent[a] < 0 && gain[a] <= r->coded[a] - r->alone[a]) { banned[a] = 1; bad = 1; }
-        if (!bad) break;
-    }
-    free(banned); free(gain); free(hasgain);
 }
 
 /* ---- joint numbers */
 
-static inline Distinct joint(Rel *r, const int32_t *sub, uint32_t n, const uint64_t *take, uint64_t ntake) {
-    uint64_t m = take ? ntake : r->rows;
-    uint64_t *t = (uint64_t *)w5_zalloc(m * 8 + 8);
-    for (uint32_t k = 0; k < n; k++) {
-        uint64_t len = r->found[sub[k]].nu;
-        const uint32_t *x = r->found[sub[k]].inv;
-        for (uint64_t j = 0; j < m; j++) t[j] = t[j] * len + x[take ? take[j] : j];
+/* numbers for keys in the order in which they first appear: m keys below top -> the number of each, u = the keys by number. One look per key into a table, or into a hash table where the keys are too far apart */
+typedef struct { uint64_t *u; uint32_t *at; uint64_t nu, cap, mask; } FirstSeen;
+static inline void seen_grow(FirstSeen *h) {
+    h->mask = h->mask * 2 + 1;
+    free(h->at);
+    h->at = (uint32_t *)w5_zalloc((h->mask + 1) * 4);
+    for (uint64_t k = 0; k < h->nu; k++) {
+        uint64_t p = h->u[k] * 0x9E3779B97F4A7C15ull >> 20 & h->mask;
+        while (h->at[p]) p = (p + 1) & h->mask;
+        h->at[p] = (uint32_t)k + 1;
     }
-    Distinct d = distinct(t, m);
+}
+static inline uint32_t seen_new(FirstSeen *h, uint64_t key) {
+    if (h->nu == h->cap) { h->cap *= 2; h->u = (uint64_t *)w5_realloc(h->u, h->cap * 8); }
+    h->u[h->nu] = key;
+    return (uint32_t)++h->nu;
+}
+static inline Distinct first_seen(const uint64_t *t, uint64_t m, i128 top) {
+    Distinct d = {NULL, 0, (uint32_t *)w5_alloc(m * 4 + 4), m};
+    FirstSeen h = {(uint64_t *)w5_alloc(1024 * 8), NULL, 0, 1024, 0};
+    if (top <= (i128)(2 * m + 65536)) {
+        h.at = (uint32_t *)w5_zalloc((uint64_t)top * 4 + 4);
+        for (uint64_t j = 0; j < m; j++) {
+            uint32_t *q = &h.at[t[j]];
+            if (!*q) *q = seen_new(&h, t[j]);
+            d.inv[j] = *q - 1;
+        }
+    } else {
+        h.mask = 4095;
+        h.at = (uint32_t *)w5_zalloc((h.mask + 1) * 4);
+        for (uint64_t j = 0; j < m; j++) {
+            uint64_t p = t[j] * 0x9E3779B97F4A7C15ull >> 20 & h.mask;
+            while (h.at[p] && h.u[h.at[p] - 1] != t[j]) p = (p + 1) & h.mask;
+            if (h.at[p]) { d.inv[j] = h.at[p] - 1; continue; }
+            d.inv[j] = seen_new(&h, t[j]) - 1;
+            h.at[p] = (uint32_t)h.nu;
+            if (2 * h.nu > h.mask) seen_grow(&h);
+        }
+    }
+    free(h.at);
+    d.u = h.u; d.nu = h.nu;
+    return d;
+}
+typedef struct { uint64_t u; uint32_t was; int rare; } Combo;
+static inline int combo_cmp(const void *a, const void *b) {
+    const Combo *x = (const Combo *)a, *y = (const Combo *)b;
+    return x->rare != y->rare ? x->rare - y->rare : x->u < y->u ? -1 : x->u > y->u;
+}
+/* The combinations of the rows from .. to into h, one hash table for each part of the table; inv: the number of every row in this part. Ends early where there are more than most */
+static inline void joint_part(const Rel *r, const int32_t *sub, uint32_t n, uint64_t from, uint64_t to, uint64_t most, FirstSeen *h, uint32_t *inv) {
+    uint64_t t[2048];
+    *h = (FirstSeen){(uint64_t *)w5_alloc(4096 * 8), (uint32_t *)w5_zalloc(65536 * 4), 0, 4096, 65535};
+    for (uint64_t i = from; i < to && h->nu <= most; i += 2048) {
+        const uint64_t m = to - i < 2048 ? to - i : 2048;
+        memset(t, 0, sizeof t);
+        for (uint32_t k = 0; k < n; k++) {
+            const uint64_t len = r->found[sub[k]].nu;
+            const uint32_t *x = r->found[sub[k]].inv + i;
+            for (uint64_t j = 0; j < m; j++) t[j] = t[j] * len + x[j];
+        }
+        for (uint64_t j = 0; j < m; j++) {
+            uint64_t p = t[j] * 0x9E3779B97F4A7C15ull >> 20 & h->mask;
+            while (h->at[p] && h->u[h->at[p] - 1] != t[j]) p = (p + 1) & h->mask;
+            if (inv) inv[i + j] = h->at[p] ? h->at[p] - 1 : (uint32_t)h->nu;
+            if (h->at[p]) continue;
+            h->at[p] = seen_new(h, t[j]);
+            if (2 * h->nu > h->mask) seen_grow(h);
+        }
+    }
+}
+enum { JOINT_PART = 1 << 17 };                                      /* rows of a part. The parts are put together in their order, so the numbers are the same for any number of threads */
+typedef struct { const Rel *r; const int32_t *sub; uint32_t n; uint64_t most; uint32_t *inv; FirstSeen *part; uint32_t **to; } PartsJob;
+static inline void joint_part_job(uint64_t k, void *p) {
+    const PartsJob *j = (const PartsJob *)p;
+    const uint64_t from = k * JOINT_PART, to = from + JOINT_PART < j->r->rows ? from + JOINT_PART : j->r->rows;
+    joint_part(j->r, j->sub, j->n, from, to, j->most, &j->part[k], j->inv);
+}
+static inline void joint_renumber_job(uint64_t k, void *p) {
+    const PartsJob *j = (const PartsJob *)p;
+    const uint64_t from = k * JOINT_PART, to = from + JOINT_PART < j->r->rows ? from + JOINT_PART : j->r->rows;
+    const uint32_t *now = j->to[k];
+    for (uint64_t i = from; i < to; i++) j->inv[i] = now[j->inv[i]];
+}
+/* all rows: the combinations by first appearance, and with inv the number of every row. More than most: only that there are too many */
+static inline FirstSeen joint_rows(const Rel *r, const int32_t *sub, uint32_t n, uint64_t most, uint32_t *inv) {
+    const uint64_t np = (r->rows + JOINT_PART - 1) / JOINT_PART;
+    if (np < 2) { FirstSeen h; joint_part(r, sub, n, 0, r->rows, most, &h, inv); return h; }
+    PartsJob j = {r, sub, n, most, inv, (FirstSeen *)w5_zalloc(np * sizeof *j.part), (uint32_t **)w5_zalloc(np * sizeof *j.to)};
+    w5_map(r->opt.threads, np, joint_part_job, &j);
+    FirstSeen all = j.part[0];                                       /* the first part has its numbers already */
+    for (uint64_t k = 1; k < np; k++) {
+        const FirstSeen *h = &j.part[k];
+        if (all.nu <= most && h->nu > most) all.nu = h->nu;
+        if (all.nu <= most && inv) j.to[k] = (uint32_t *)w5_alloc(h->nu * 4 + 4);
+        for (uint64_t q = 0; q < h->nu && all.nu <= most; q++) {
+            uint64_t p = h->u[q] * 0x9E3779B97F4A7C15ull >> 20 & all.mask;
+            while (all.at[p] && all.u[all.at[p] - 1] != h->u[q]) p = (p + 1) & all.mask;
+            const int old = all.at[p] != 0;
+            if (!old) all.at[p] = seen_new(&all, h->u[q]);
+            if (inv) j.to[k][q] = all.at[p] - 1;
+            if (!old && 2 * all.nu > all.mask) seen_grow(&all);
+        }
+        free(h->u); free(h->at);
+    }
+    if (inv && all.nu <= most) {
+        j.to[0] = (uint32_t *)w5_alloc(all.nu * 4 + 4);
+        for (uint64_t q = 0; q < all.nu; q++) j.to[0][q] = (uint32_t)q;
+        w5_map(r->opt.threads, np, joint_renumber_job, &j);
+    }
+    for (uint64_t k = 0; k < np; k++) free(j.to[k]);
+    free(j.part); free(j.to);
+    return all;
+}
+/* Does the last column alone tell the combination in every row? Then there are as many combinations as it has values, and no hash table is needed to count or to number them. -> for every value of it what
+ * the others hold, or NULL; order: its values as they first appear */
+typedef struct { const Rel *r; const int32_t *sub; uint32_t n; const uint64_t *with; uint64_t from; int other; uint32_t *inv; const uint32_t *to; } ToldJob;
+static inline void told_job(uint64_t k, void *p) {
+    ToldJob *j = (ToldJob *)p;
+    const uint32_t last = j->n - 1, *a = j->r->found[j->sub[last]].inv;
+    uint64_t i = k * JOINT_PART, t[2048];
+    const uint64_t to = i + JOINT_PART < j->r->rows ? i + JOINT_PART : j->r->rows;
+    if (j->inv) { for (; i < to; i++) j->inv[i] = j->to[a[i]]; return; }
+    if (i < j->from) i = j->from;
+    for (; i < to && !__atomic_load_n(&j->other, __ATOMIC_RELAXED); i += 2048) {
+        const uint64_t m = to - i < 2048 ? to - i : 2048;
+        uint64_t bad = 0;
+        memset(t, 0, sizeof t);
+        for (uint32_t c = 0; c < last; c++) {
+            const uint64_t len = j->r->found[j->sub[c]].nu;
+            const uint32_t *x = j->r->found[j->sub[c]].inv + i;
+            for (uint64_t q = 0; q < m; q++) t[q] = t[q] * len + x[q];
+        }
+        for (uint64_t q = 0; q < m; q++) bad |= t[q] ^ j->with[a[i + q]];
+        if (bad) __atomic_store_n(&j->other, 1, __ATOMIC_RELAXED);
+    }
+}
+static inline uint64_t *told_by_last(const Rel *r, const int32_t *sub, uint32_t n, uint32_t *order) {
+    const uint64_t nu = r->found[sub[n - 1]].nu;
+    const uint32_t *a = r->found[sub[n - 1]].inv;
+    uint64_t *with = (uint64_t *)w5_alloc(nu * 8 + 8), some = 0, i = 0;
+    memset(with, 255, nu * 8);
+    for (; i < r->rows && some < nu; i++) {                          /* up to the row where the last of its values appears */
+        uint64_t t = 0;
+        for (uint32_t c = 0; c + 1 < n; c++) t = t * r->found[sub[c]].nu + r->found[sub[c]].inv[i];
+        if (with[a[i]] == UINT64_MAX) { with[a[i]] = t; if (order) order[some] = a[i]; some++; }
+        else if (with[a[i]] != t) { free(with); return NULL; }
+    }
+    ToldJob j = {r, sub, n, with, i, 0, NULL, NULL};
+    w5_map(r->opt.threads, (r->rows + JOINT_PART - 1) / JOINT_PART, told_job, &j);
+    if (j.other) { free(with); return NULL; }
+    return with;
+}
+/* One number per combination of the columns sub, as they first appear in the table: no column gives the number */
+static inline Distinct joint(Rel *r, const int32_t *sub, uint32_t n, const uint64_t *take, uint64_t ntake) {
+    const uint64_t m = take ? ntake : r->rows;
+    if (!take) {
+        const uint64_t nu = r->found[sub[n - 1]].nu;
+        uint32_t *order = (uint32_t *)w5_alloc(nu * 4 + 4);
+        uint64_t *with = told_by_last(r, sub, n, order);
+        if (with) {
+            Distinct d = {(uint64_t *)w5_alloc(nu * 8 + 8), nu, (uint32_t *)w5_alloc(m * 4 + 4), m};
+            uint32_t *now = (uint32_t *)w5_alloc(nu * 4 + 4);
+            for (uint64_t q = 0; q < nu; q++) { d.u[q] = with[order[q]] * nu + order[q]; now[order[q]] = (uint32_t)q; }
+            ToldJob j = {r, sub, n, with, 0, 0, d.inv, now};
+            w5_map(r->opt.threads, (m + JOINT_PART - 1) / JOINT_PART, told_job, &j);
+            free(now); free(with); free(order);
+            return d;
+        }
+        free(order);
+    }
+    if (!take && m > JOINT_PART) {
+        Distinct d = {NULL, 0, (uint32_t *)w5_alloc(m * 4 + 4), m};
+        FirstSeen h = joint_rows(r, sub, n, m, d.inv);
+        free(h.at);
+        d.u = h.u; d.nu = h.nu;
+        return d;
+    }
+    uint64_t *t = (uint64_t *)w5_zalloc(m * 8 + 8);
+    i128 top = 1;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint64_t len = r->found[sub[k]].nu;
+        const uint32_t *x = r->found[sub[k]].inv;
+        top *= len;
+        if (take) for (uint64_t j = 0; j < m; j++) t[j] = t[j] * len + x[take[j]];
+        else for (uint64_t j = 0; j < m; j++) t[j] = t[j] * len + x[j];
+    }
+    Distinct d = first_seen(t, m, top);
     free(t);
     return d;
 }
+/* the same combinations by value: first those that are not rare, then the rare ones (less than half as often as the mean), both in the order of the values, that of the first column first */
+static inline Distinct joint_by_value(const Distinct *d) {
+    Distinct o = {(uint64_t *)w5_alloc(d->nu * 8 + 8), d->nu, (uint32_t *)w5_alloc(d->n * 4 + 4), d->n};
+    uint32_t *now = (uint32_t *)w5_zalloc(d->nu * 4 + 4);
+    Combo *c = (Combo *)w5_alloc(d->nu * sizeof *c + 1);
+    for (uint64_t j = 0; j < d->n; j++) now[d->inv[j]]++;
+    for (uint64_t q = 0; q < d->nu; q++) { c[q].u = d->u[q]; c[q].was = (uint32_t)q; c[q].rare = 2 * (uint64_t)now[q] * d->nu < d->n; }
+    qsort(c, d->nu, sizeof *c, combo_cmp);
+    for (uint64_t q = 0; q < d->nu; q++) { o.u[q] = c[q].u; now[c[q].was] = (uint32_t)q; }
+    for (uint64_t j = 0; j < d->n; j++) o.inv[j] = now[d->inv[j]];
+    free(now); free(c);
+    return o;
+}
+/* how many combinations all rows have, from those in the sample: as many more as the column with the most values has more values in all rows. A first guess, which can be far too low */
+static inline double all_of_them(const Rel *r, const int32_t *sub, uint32_t n, uint64_t in_sample, int *told) {
+    double most = (double)in_sample;
+    *told = r->found[sub[n - 1]].nu == in_sample;                    /* in the sample the last column tells the combination */
+    if (!r->pick) return most;
+    for (uint32_t k = 0; k < n; k++) {
+        const Distinct *f = &r->found[sub[k]];
+        uint8_t *seen = (uint8_t *)w5_zalloc(f->nu + 1);
+        uint64_t some = 0;
+        for (uint64_t j = 0; j < r->npick; j++) { uint8_t *s = &seen[f->inv[r->pick[j]]]; some += !*s; *s = 1; }
+        free(seen);
+        if (k == n - 1) *told = some == in_sample;
+        const double v = (double)in_sample * (double)f->nu / (double)(some ? some : 1);
+        if (v > most) most = v;
+    }
+    return most;
+}
+/* and counted: one pass that ends where there are too many */
+static inline uint64_t joint_count(const Rel *r, const int32_t *sub, uint32_t n) {
+    uint64_t *with = told_by_last(r, sub, n, NULL);
+    if (with) { free(with); return r->found[sub[n - 1]].nu; }
+    FirstSeen h = joint_rows(r, sub, n, JOINT, NULL);
+    free(h.u); free(h.at);
+    return h.nu;
+}
 
-typedef struct { uint32_t n; int32_t ids[LEAVES + 1]; } Unit;
+/* the values of column sub[k] in every combination, as the file holds them: what the lists take, together */
+static inline W5A joint_list(Rel *r, const Distinct *d, const int32_t *sub, uint32_t n, uint32_t k) {
+    const Distinct *f = &r->found[sub[k]];
+    const W5Col *c = &r->cols[sub[k]];
+    uint64_t below = 1;
+    for (uint32_t q = k + 1; q < n; q++) below *= r->found[sub[q]].nu;
+    W5A v = w5a_new(d->nu, c->data.w, c->data.k);
+    for (uint64_t q = 0; q < d->nu; q++) w5a_set(v, q, f->u[d->u[q] / below % f->nu]);
+    return v;
+}
+static inline double joint_lists(Rel *r, const Distinct *d, const int32_t *sub, uint32_t n, double *each) {
+    double v = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        W5A x = joint_list(r, d, sub, n, k);
+        const uint64_t len = w5a_bytes(x);
+        const int64_t z = digits_or(zlen3(x.p, len), x);
+        const double one = ((double)((uint64_t)z < len ? (uint64_t)z : len) + 72) * r->ns;
+        if (each) each[k] = one;
+        v += one;
+        w5a_free(&x);
+    }
+    return v;
+}
+/* The combinations may stand in the order of their values, the column with the fewest first, so that their lists become runs and rising numbers. Only where no column alone tells the combination:
+ * there this number would be that column's own number under another name (.dmp/design/related-columns.md) */
+static inline int may_sort(const Rel *r, const int32_t *sub, uint32_t n, double many) {
+    for (uint32_t k = 0; k < n; k++) if (many < 2 * (double)r->found[sub[k]].nu) return 0;
+    return 1;
+}
+static inline void fewest_first(const Rel *r, int32_t *sub, uint32_t n) {
+    for (uint32_t a = 1; a < n; a++) {
+        const int32_t t = sub[a];
+        uint32_t b = a;
+        while (b && r->found[sub[b - 1]].nu > r->found[t].nu) { sub[b] = sub[b - 1]; b--; }
+        sub[b] = t;
+    }
+}
+
+typedef struct { uint32_t n; int32_t ids[LEAVES + 1]; Distinct d; } Unit;      /* d: the combinations of all rows, once they are made */
 typedef struct { Rel *r; uint64_t n; Unit *subs; double *out; uint8_t *ok; } PriceJob;
-static inline int price_sub(Rel *r, const int32_t *sub, uint32_t n, double *out) {
-    uint64_t npick = r->pick ? r->npick : r->rows;
-    double total = 1;
-    for (uint32_t k = 0; k < n; k++) total *= (double)r->found[sub[k]].nu;
+static inline double price_numbers(Rel *r, const Distinct *d, double many, uint64_t rows) {
+    const int w = w5_digits((uint64_t)many - 1, 4);
+    const uint64_t n = r->pick && d->n > r->npick ? r->npick : d->n;
+    W5A x = w5a_new(n, w, 'u');
+    if (n == d->n) vk()->resize(x.p, (unsigned)w, (const uint8_t *)d->inv, n, 4);
+    else for (uint64_t k = 0; k < n; k++) w5a_set(x, k, d->inv[r->pick[k]]);
+    W5Search *s = w5_search(&r->enc->plans, &r->opt, NULL, 0, 0);
+    W5Way ways[40];
+    w5_all(s, x, 1, 0, 1, ways, 40);
+    w5_search_free(s);
+    w5a_free(&x);
+    return ways[0].cost * (double)rows / (double)(n ? n : 1);
+}
+static inline int price_sub(Rel *r, const int32_t *of, uint32_t n, double *out) {
     i128 tot = 1;
+    int32_t sub[LEAVES + 1];
+    memcpy(sub, of, n * 4);
+    fewest_first(r, sub, n);
     for (uint32_t k = 0; k < n; k++) tot *= r->found[sub[k]].nu;
-    (void)total;
     if (tot >= (i128)1 << 62) return 0;
     Distinct d = joint(r, sub, n, r->pick, r->npick);
-    int ok = 0;
-    if (d.nu <= 65536 && d.nu * 8 < npick) {
-        int w = w5_digits(d.nu - 1, 4);
-        W5A x = w5a_new(d.n, w, 'u');
-        for (uint64_t k = 0; k < d.n; k++) w5a_set(x, k, d.inv[k]);
-        W5Search *s = w5_search(&r->enc->plans, &r->opt, NULL, 0, 0);
-        W5Way ways[40];
-        w5_all(s, x, 1, 0, 1, ways, 40);
-        w5_search_free(s);
-        w5a_free(&x);
-        double v = ways[0].cost * (double)r->rows / (double)npick;
-        uint64_t items = 0;
-        for (uint32_t k = 0; k < n; k++) items += r->cols[sub[k]].data.w;
-        v += ((double)(d.nu * items) / 2 + 72.0 * n) * r->ns;
-        double m = 0;
-        for (uint32_t k = 0; k < n; k++) m += more(r, v, r->alone[sub[k]]);
-        *out = v + m;
-        ok = 1;
+    int ok = 0, told;
+    double many = all_of_them(r, sub, n, d.nu, &told), alone = 0, each[LEAVES + 1], v = 0;
+    for (uint32_t k = 0; k < n; k++) alone += r->alone[sub[k]];
+    int wide = 0;
+    for (int counted = !r->pick; many <= JOINT && many * 2 < (double)r->rows; counted = 1) {
+        const int w = w5_digits((uint64_t)many - 1, 4);
+        if (!wide) joint_lists(r, &d, sub, n, each);
+        if (w != wide) {                                             /* where the last column tells the combination, the numbers are the same with any others: priced once */
+            double *known = &r->told[3 * (size_t)sub[n - 1] + (w > 1) + (w > 2)];
+            if (told) __atomic_load(known, &v, __ATOMIC_RELAXED); else v = 0;
+            if (v <= 0) { v = price_numbers(r, &d, many, r->rows); if (told) __atomic_store(known, &v, __ATOMIC_RELAXED); }
+        }
+        wide = w;
+        double m = 0, lists = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            const double list = (each[k] - 72 * r->ns) * many / (double)d.nu + 72 * r->ns;
+            lists += list;
+            m += more(r, v + list, r->alone[sub[k]]);              /* one column alone: the numbers and its own list */
+        }
+        *out = v + lists + m;
+        ok = counted;
+        if (counted || *out >= 1.02 * alone) break;
+        many = (double)joint_count(r, sub, n);                     /* it would pay: now for certain */
     }
     distinct_free(&d);
     return ok;
@@ -596,7 +720,7 @@ static inline double entropy(const uint32_t *x, uint64_t n, uint64_t top) {
     double *f = (double *)w5_alloc((top + 1) * sizeof *f);
     uint64_t m = 0;
     for (uint64_t v = 0; v <= top; v++) if (c[v]) { double q = (double)c[v] / (double)n; f[m++] = q * log2(q); }
-    double h = -w5_np_sum(f, m);
+    double h = -w5_sum_of(f, m);
     free(c); free(f);
     return h;
 }
@@ -609,53 +733,56 @@ static inline int cmp_gain_desc(const void *a, const void *b) {
     return x->j > y->j ? -1 : x->j < y->j;
 }
 
+/* which pairs of columns go together more often than by chance */
+typedef struct { Rel *r; const int32_t *ids; uint32_t nids, **x; const double *h; const uint64_t *seen; uint64_t nx; uint8_t *ok; } PairJob;
+static inline void rel_pair_job(uint64_t a, void *p) {
+    PairJob *j = (PairJob *)p;
+    const uint64_t nx = j->nx;
+    uint64_t *key = (uint64_t *)w5_alloc(nx * 8 + 8);
+    double *f = (double *)w5_alloc(nx * sizeof *f + 8);
+    for (uint32_t b = (uint32_t)a + 1; b < j->nids; b++) {
+        const uint64_t lb = j->r->found[j->ids[b]].nu;
+        const double hm = j->h[a] < j->h[b] ? j->h[a] : j->h[b];
+        if (hm * (double)j->r->rows < 512) continue;
+        for (uint64_t k = 0; k < nx; k++) key[k] = (uint64_t)j->x[a][k] * lb + j->x[b][k];
+        Distinct d = first_seen(key, nx, (i128)j->r->found[j->ids[a]].nu * lb);
+        const uint64_t m = d.nu;
+        for (uint64_t k = 0; k < m; k++) d.u[k] = 0;
+        for (uint64_t k = 0; k < nx; k++) d.u[d.inv[k]]++;
+        for (uint64_t k = 0; k < m; k++) { const double q = (double)d.u[k] / (double)nx; f[k] = q * log2(q); }
+        distinct_free(&d);
+        const double fr = (double)((j->seen[a] - 1) * (j->seen[b] - 1)) / (1.39 * (double)nx), half = .5 * hm;
+        const double mi = j->h[a] + j->h[b] + w5_sum_of(f, m) - (fr < half ? fr : half);
+        j->ok[a * j->nids + b] = mi * (double)j->r->rows / 8 > 64 && mi > .02 * (j->h[a] + j->h[b]);
+    }
+    free(key); free(f);
+}
+
 /* splits columns with few values into sets with one number per combination -> units */
 static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint32_t *nout) {
-    uint64_t n = r->pick ? r->npick : r->rows, step = n / 8192 > 1 ? n / 8192 : 1;
+    uint64_t n = r->pick ? r->npick : r->rows, look = nids > 128 ? 2048 : 8192, step = n / look > 1 ? n / look : 1;
     uint64_t nx = (n + step - 1) / step;
     uint32_t **x = (uint32_t **)w5_alloc(nids * sizeof *x);
     double *h = (double *)w5_alloc(nids * sizeof *h);
-    uint64_t *top = (uint64_t *)w5_alloc(nids * 8);
+    uint64_t *seen = (uint64_t *)w5_zalloc(nids * 8);
     for (uint32_t k = 0; k < nids; k++) {
         x[k] = (uint32_t *)w5_alloc(nx * 4 + 4);
         uint64_t m = 0, tp = 0;
         for (uint64_t j = 0; j < n; j += step) { uint32_t v = r->found[ids[k]].inv[r->pick ? r->pick[j] : j]; x[k][m++] = v; if (v > tp) tp = v; }
-        top[k] = tp;
         h[k] = entropy(x[k], nx, tp);
+        uint8_t *is = (uint8_t *)w5_zalloc(tp + 1);
+        for (uint64_t j = 0; j < nx; j++) { seen[k] += !is[x[k][j]]; is[x[k][j]] = 1; }
+        free(is);
     }
-    Gain *pairs = (Gain *)w5_alloc((uint64_t)nids * nids * sizeof *pairs + sizeof *pairs);
+    uint8_t *go = (uint8_t *)w5_zalloc((uint64_t)nids * nids + 1);
+    PairJob look_at = {r, ids, nids, x, h, seen, nx, go};
+    w5_map(r->opt.threads, nids, rel_pair_job, &look_at);
     uint64_t np = 0;
-    for (uint32_t a = 0; a < nids; a++)
-        for (uint32_t b = a + 1; b < nids; b++) {
-            int32_t i = ids[a], j = ids[b];
-            uint64_t la = r->found[i].nu, lb = r->found[j].nu;
-            double hm = h[a] < h[b] ? h[a] : h[b];
-            if (hm * (double)r->rows < 512) continue;
-            uint64_t *key = (uint64_t *)w5_alloc(nx * 8);
-            for (uint64_t k = 0; k < nx; k++) key[k] = (uint64_t)x[a][k] * lb + x[b][k];
-            qsort(key, nx, 8, rel_cmp_u64);
-            double *f = (double *)w5_alloc(nx * sizeof *f);
-            uint64_t m = 0, run = 0;
-            for (uint64_t k = 0; k < nx; k++) {
-                run++;
-                if (k + 1 == nx || key[k + 1] != key[k]) { double q = (double)run / (double)nx; f[m++] = q * log2(q); run = 0; }
-            }
-            free(key);
-            uint64_t ca = 0, cb = 0;
-            {
-                uint8_t *s1 = (uint8_t *)w5_zalloc(top[a] + 1), *s2 = (uint8_t *)w5_zalloc(top[b] + 1);
-                for (uint64_t k = 0; k < nx; k++) { s1[x[a][k]] = 1; s2[x[b][k]] = 1; }
-                for (uint64_t v = 0; v <= top[a]; v++) ca += s1[v];
-                for (uint64_t v = 0; v <= top[b]; v++) cb += s2[v];
-                free(s1); free(s2);
-            }
-            double fr = (double)((ca - 1) * (cb - 1)) / (1.39 * (double)nx);
-            double half = .5 * hm;
-            double mi = h[a] + h[b] + w5_np_sum(f, m) - (fr < half ? fr : half);
-            free(f);
-            (void)la;
-            if (mi * (double)r->rows / 8 > 64 && mi > .02 * (h[a] + h[b])) { pairs[np].i = i; pairs[np].j = j; np++; }
-        }
+    for (uint64_t k = 0; k < (uint64_t)nids * nids; k++) np += go[k];
+    Gain *pairs = (Gain *)w5_alloc((np + 1) * sizeof *pairs);
+    np = 0;
+    for (uint32_t a = 0; a < nids; a++) for (uint32_t b = a + 1; b < nids; b++) if (go[(uint64_t)a * nids + b]) { pairs[np].gain = 0; pairs[np].i = ids[a]; pairs[np].j = ids[b]; np++; }
+    free(go);
     PriceJob pj = {r, np, (Unit *)w5_alloc((np + 1) * sizeof(Unit)), (double *)w5_alloc((np + 1) * 8), (uint8_t *)w5_zalloc(np + 1)};
     for (uint64_t k = 0; k < np; k++) { pj.subs[k].n = 2; pj.subs[k].ids[0] = pairs[k].i; pj.subs[k].ids[1] = pairs[k].j; }
     w5_map(r->opt.threads, np, price_job, &pj);
@@ -724,7 +851,9 @@ static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint
             }
             PriceJob q = {r, nn, (Unit *)w5_alloc((nn + 1) * sizeof(Unit)), (double *)w5_alloc((nn + 1) * 8), (uint8_t *)w5_zalloc(nn + 1)};
             for (uint32_t t = 0; t < nn; t++) { q.subs[t].n = 0; for (uint32_t b = 0; b < pn; b++) if (now[t] >> b & 1) q.subs[t].ids[q.subs[t].n++] = pt[b]; }
-            w5_map(r->opt.threads, nn, price_job, &q);
+            if (size > 2) w5_map(r->opt.threads, nn, price_job, &q);
+            else for (uint32_t t = 0; t < nn; t++) for (uint64_t g = 0; g < np && !q.ok[t]; g++)      /* the pairs have their price already */
+                if (pj.ok[g] && ((pairs[g].i == q.subs[t].ids[0] && pairs[g].j == q.subs[t].ids[1]) || (pairs[g].i == q.subs[t].ids[1] && pairs[g].j == q.subs[t].ids[0]))) { q.out[t] = pj.out[g]; q.ok[t] = 1; }
             for (uint32_t t = 0; t < nn; t++) {
                 double s = 0;
                 for (uint32_t b = 0; b < q.subs[t].n; b++) s += r->alone[q.subs[t].ids[b]];
@@ -755,7 +884,7 @@ static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint
         free(linked); free(cost); free(has); free(corder); free(best); free(bm);
     }
     for (uint32_t k = 0; k < nids; k++) free(x[k]);
-    free(x); free(h); free(top); free(pairs); free(pj.subs); free(pj.out); free(pj.ok); free(gains); free(of); free(part); free(plen); free(done);
+    free(x); free(h); free(seen); free(pairs); free(pj.subs); free(pj.out); free(pj.ok); free(gains); free(of); free(part); free(plen); free(done);
     *nout = no;
     return out;
 }
@@ -763,7 +892,7 @@ static inline Unit *rel_together(Rel *r, const int32_t *ids, uint32_t nids, uint
 /* ---- formulas */
 
 typedef struct { int kind; int32_t y, terms[LEAVES]; uint32_t nterms; int k[LEAVES + 1]; int32_t kcol[LEAVES + 1]; uint32_t nk; W5A rest; double cost; } Way;     /* kind 0 sum, 1 product */
-typedef struct { int key_kind; int32_t key; double v; } ReadItem;      /* 0: the set whose first column is key, 1: "rest %d" key, 2: ("rest", key) */
+typedef struct { int key_kind; int32_t key; double v; } ReadItem;      /* 0: what column key is stored as, 2: the difference of the formula of key */
 typedef struct { ReadItem *it; uint32_t n; } Reads;
 static inline void reads_put(Reads *r, int kind, int32_t key, double v) {
     for (uint32_t k = 0; k < r->n; k++) if (r->it[k].key_kind == kind && r->it[k].key == key) { r->it[k].v = v; return; }
@@ -784,7 +913,7 @@ static inline double rel_spread(const int64_t *r, uint64_t n) {                /
     free(s);
     double *f = (double *)w5_alloc(n * 8 + 8);
     for (uint64_t i = 0; i < n; i++) f[i] = log2(1.0 + fabs((double)r[i] - med));
-    double m = w5_np_sum(f, n) / (double)n;
+    double m = w5_sum_of(f, n) / (double)n;
     free(f);
     return m;
 }
@@ -960,6 +1089,7 @@ static inline void solve_job(uint64_t q, void *p) {
     int any = 0;
     for (uint64_t s = 0; s < n && !any; s++) any = res[s] != 0;
     free(res);
+    if (any && (W5_WITHOUT & W5_NO_DIFFERENCE)) return;
     w->cost = any ? price(r, w->rest, NULL) : 0.0;
     j->ok[q] = 1;
 }
@@ -976,7 +1106,7 @@ static inline int rel_above(Formulas *fs, int32_t i, int32_t y) {              /
     return 0;
 }
 
-static inline Formulas formulas(Rel *r, const int32_t *parent, Reads *needs) {
+static inline Formulas formulas(Rel *r, Reads *needs) {
     Formulas fs = {NULL, 0, (int *)w5_zalloc(r->ncols * sizeof(int) + 4), (uint8_t *)w5_zalloc(r->ncols + 1), (W5A *)w5_zalloc((r->ncols + 1) * sizeof(W5A))};
     W5Col *cols = r->cols;
     int32_t *ids = (int32_t *)w5_alloc(r->nids * 4 + 4);
@@ -988,16 +1118,7 @@ static inline Formulas formulas(Rel *r, const int32_t *parent, Reads *needs) {
     }
     if (ni < 2 || ni > 200) { free(ids); return fs; }
     double *now = (double *)w5_alloc(r->ncols * sizeof *now + 8);
-    for (uint32_t k = 0; k < ni; k++) { int32_t i = ids[k]; now[i] = parent[i] >= 0 ? link_of(r, i, parent[i])->cost : r->alone[i]; }
-    for (uint32_t q = 0; q < r->nchild; q++) {
-        int32_t b = r->child_order[q];
-        if (parent[b] < 0) continue;
-        int32_t a = parent[b];
-        int in = 0;
-        for (uint32_t k = 0; k < ni; k++) in |= ids[k] == a;
-        if (in) now[a] -= r->saved[b];
-    }
-    /* Python's parent dict is in the order of the children */
+    for (uint32_t k = 0; k < ni; k++) now[ids[k]] = r->alone[ids[k]];
     int32_t *freec = (int32_t *)w5_alloc(ni * 4 + 4);
     uint32_t nf = 0;
     for (uint32_t k = 0; k < ni; k++) if (now[ids[k]] > 256 * r->ns) freec[nf++] = ids[k];
@@ -1126,18 +1247,26 @@ static inline Formulas formulas(Rel *r, const int32_t *parent, Reads *needs) {
 
 /* ---- families */
 
-typedef struct { Rel *r; W5Fam *f; int32_t *kids_of; uint32_t *nkids; const uint32_t *kidat; Formulas *fs; int32_t *value; } Fb;
-static inline int32_t *kids(Fb *b, int32_t i, uint32_t *n) { *n = b->nkids[i]; return b->kids_of + b->kidat[i]; }
-/* the children of every column: kids_of[kidat[i] .. + nkids[i]), in the order they were found */
-static inline void rel_hang(const Rel *r, const int32_t *parent, int32_t *kids_of, uint32_t *nkids, uint32_t *kidat) {
-    memset(nkids, 0, (r->ncols + 1) * 4);
-    for (uint32_t q = 0; q < r->nchild; q++) { const int32_t b = r->child_order[q]; if (parent[b] >= 0) nkids[parent[b]]++; }
-    for (uint32_t i = 0, at = 0; i < r->ncols; i++) { kidat[i] = at; at += nkids[i]; nkids[i] = 0; }
-    for (uint32_t q = 0; q < r->nchild; q++) { const int32_t b = r->child_order[q]; if (parent[b] >= 0) kids_of[kidat[parent[b]] + nkids[parent[b]]++] = b; }
-}
+typedef struct { Rel *r; W5Fam *f; Formulas *fs; int32_t *value; } Fb;
 static inline int formula_of(Formulas *fs, int32_t i) { for (uint32_t t = 0; t < fs->n; t++) if (fs->f[t].y == i) return (int)t; return -1; }
 
 static inline int32_t look_up(Fb *b, int32_t reg, int w, W5A values) {
+    if (b->r->enc->opt.optimize && values.w == 2 && values.n >= 512) {      /* only bytes count: the low and the high bytes as two lists, where these are smaller */
+        W5A half[2];
+        double apart = 0;
+        for (int k = 0; k < 2; k++) {
+            half[k] = w5a_new(values.n, 1, 'u');
+            vk()->pick(half[k].p, values.p + k, values.n, 2);
+            apart += table_cost(b->r, half[k].p, values.n, 1);
+        }
+        int32_t out = -1;
+        if (apart < .97 * table_cost(b->r, values.p, w5a_bytes(values), values.w) - 256 * b->r->ns) {
+            const int32_t low = look_up(b, reg, w, half[0]), high = look_up(b, reg, w, half[1]);
+            if (high == low + 1) out = fam_op(b->f, V5_PLANES, low, 2, 0, NULL, 2);
+        }
+        w5a_free(&half[0]); w5a_free(&half[1]);
+        if (out >= 0) return out;
+    }
     uint32_t len = (uint32_t)values.n, iw = values.w;
     uint8_t *raw = (uint8_t *)w5_alloc(8 + w5a_bytes(values));
     memcpy(raw, &iw, 4); memcpy(raw + 4, &len, 4);
@@ -1166,32 +1295,6 @@ static inline W5A pick_values(W5A v, const uint32_t *at, uint64_t n) {
     for (uint64_t k = 0; k < n; k++) memcpy(o.p + k * v.w, v.p + (uint64_t)at[k] * v.w, v.w);
     return o;
 }
-static inline void hang(Fb *b, int32_t i, int32_t reg) {
-    Rel *r = b->r;
-    uint32_t nk;
-    int32_t *ks = kids(b, i, &nk);
-    for (uint32_t q = 0; q < nk; q++) {
-        int32_t c = ks[q];
-        Link *l = link_of(r, c, i);
-        int w = width(r, c), wi = width(r, i);
-        uint32_t ncc;
-        kids(b, c, &ncc);
-        if (!l->has_rest && !ncc && !dense(r, c)) {
-            W5A v = values_of(b, c), pv = pick_values(v, l->t, l->nt);
-            give(b, c, look_up(b, reg, wi, pv));
-            w5a_free(&v); w5a_free(&pv);
-            continue;
-        }
-        W5A tw = w5a_new(l->nt, w, 'u');
-        for (uint64_t k = 0; k < l->nt; k++) w5a_set(tw, k, l->t[k]);
-        int32_t rr = look_up(b, reg, wi, tw);
-        w5a_free(&tw);
-        if (l->has_rest) rr = fam_op(b->f, V5_PATCH, rr, (int32_t)fam_leaf(b->f, w5a_copy(l->rest)), (uint32_t)(w | l->rest.w << 8 | 1 << 16), NULL, w);
-        if (dense(r, c) && !b->fs->scaled[c]) give(b, c, rr);
-        else { W5A v = values_of(b, c); give(b, c, look_up(b, rr, w, v)); w5a_free(&v); }
-        hang(b, c, rr);
-    }
-}
 static inline int32_t single(Fb *b, int32_t i) {
     if (b->value[i] != -1) return b->value[i];
     W5Col *c = &b->r->cols[i];
@@ -1219,17 +1322,18 @@ static inline int32_t single(Fb *b, int32_t i) {
     return b->value[i];
 }
 
-static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *units, uint32_t nunits, int32_t *kids_of, uint32_t *nkids, const uint32_t *kidat, Formulas *fs) {
+/* the price of two orders of the same combinations: of the numbers, and of the lists */
+typedef struct { Rel *r; const Unit *of; const Distinct *d[2]; double cost[4]; } OrderJob;
+static inline void order_job(uint64_t k, void *p) {
+    OrderJob *j = (OrderJob *)p;
+    const Distinct *d = j->d[k / 2];
+    j->cost[k] = k % 2 ? joint_lists(j->r, d, j->of->ids, j->of->n, NULL) : price_numbers(j->r, d, (double)d->nu, j->r->rows);
+}
+static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *units, uint32_t nunits, Formulas *fs) {
     W5Fam *f = (W5Fam *)w5_zalloc(sizeof *f);
-    Fb b = {r, f, kids_of, nkids, kidat, fs, (int32_t *)w5_alloc((r->ncols + 1) * 4)};
+    Fb b = {r, f, fs, (int32_t *)w5_alloc((r->ncols + 1) * 4)};
     for (uint32_t k = 0; k < r->ncols; k++) b.value[k] = -1;
-    for (uint32_t k = 0; k < nids; k++) {
-        int32_t i = ids[k];
-        if (formula_of(fs, i) >= 0) f->full = 1;
-        uint32_t nk;
-        int32_t *ks = kids(&b, i, &nk);
-        for (uint32_t q = 0; q < nk; q++) if (link_of(r, ks[q], i)->has_rest) f->full = 1;
-    }
+    for (uint32_t k = 0; k < nids; k++) if (formula_of(fs, ids[k]) >= 0) f->full = 1;
     for (uint32_t u = 0; u < nunits; u++) {
         Unit *m = &units[u];
         if (m->n == 1) {
@@ -1238,13 +1342,19 @@ static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *uni
             int32_t rr = (int32_t)fam_leaf(f, numbers_as(r, i, w));
             if (dense(r, i) && !fs->scaled[i]) give(&b, i, rr);
             else { W5A v = values_of(&b, i); give(&b, i, look_up(&b, rr, w, v)); w5a_free(&v); }
-            hang(&b, i, rr);
             continue;
         }
-        Distinct d = joint(r, m->ids, m->n, NULL, 0);
+        Distinct d = m->d;
+        if (may_sort(r, m->ids, m->n, (double)d.nu)) {
+            Distinct s = joint_by_value(&d);
+            OrderJob o = {r, m, {&d, &s}, {0}};
+            w5_map(r->opt.threads, 4, order_job, &o);
+            const double a = o.cost[0] + o.cost[1], v = o.cost[2] + o.cost[3];
+            if (v < a) { distinct_free(&d); d = s; } else distinct_free(&s);
+        }
         int w = w5_digits(d.nu - 1, 4);
         W5A inv = w5a_new(d.n, w, 'u');
-        for (uint64_t k = 0; k < d.n; k++) w5a_set(inv, k, d.inv[k]);
+        vk()->resize(inv.p, (unsigned)w, (const uint8_t *)d.inv, d.n, 4);
         int32_t rr = (int32_t)fam_leaf(f, inv);
         uint32_t **at = (uint32_t **)w5_alloc(m->n * sizeof *at);
         uint64_t *t = (uint64_t *)w5_alloc(d.nu * 8 + 8);
@@ -1257,21 +1367,9 @@ static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *uni
         free(t);
         for (uint32_t k = 0; k < m->n; k++) {
             int32_t i = m->ids[k];
-            int wi = width(r, i);
-            uint32_t nk;
-            kids(&b, i, &nk);
-            if (!nk || !dense(r, i)) { W5A v = values_of(&b, i), pv = pick_values(v, at[k], d.nu); give(&b, i, look_up(&b, rr, w, pv)); w5a_free(&v); w5a_free(&pv); }
-            if (nk) {
-                W5A aw = w5a_new(d.nu, wi, 'u');
-                for (uint64_t q = 0; q < d.nu; q++) w5a_set(aw, q, at[k][q]);
-                int32_t n = look_up(&b, rr, w, aw);
-                w5a_free(&aw);
-                if (dense(r, i)) {
-                    if (!fs->scaled[i]) give(&b, i, n);
-                    else { W5A v = values_of(&b, i); give(&b, i, look_up(&b, n, wi, v)); w5a_free(&v); }
-                }
-                hang(&b, i, n);
-            }
+            W5A v = values_of(&b, i), pv = pick_values(v, at[k], d.nu);
+            give(&b, i, look_up(&b, rr, w, pv));
+            w5a_free(&v); w5a_free(&pv);
         }
         for (uint32_t k = 0; k < m->n; k++) free(at[k]);
         free(at);
@@ -1280,6 +1378,79 @@ static inline W5Fam *family(Rel *r, const int32_t *ids, uint32_t nids, Unit *uni
     for (uint32_t k = 0; k < nids; k++) single(&b, ids[k]);
     free(b.value);
     return f;
+}
+
+/* With `optimize` the steps go deeper than the quick prices above can tell. So what joint would save is computed once more with these steps, on many rows: of(k) = the numbers of set k, or a column alone */
+typedef struct { Rel *r; const Unit *set; int32_t col; const uint64_t *pick; uint64_t npick; double cost; } Deep;
+static inline double deep_price(const Deep *j, W5A x) {
+    Rel *r = j->r;
+    W5A part = take_rows(x, j->pick, j->npick);
+    W5Search *s = w5_search(&r->enc->plans, &r->enc->opt, NULL, 0, 0);
+    W5Way w[40];
+    w5_all(s, part, r->enc->opt.depth, 0, 1, w, 40);
+    w5_search_free(s);
+    const double v = w[0].cost * (double)r->rows / (double)part.n;
+    w5a_free(&part);
+    return v;
+}
+static inline void deep_job(uint64_t k, void *p) {
+    Deep *j = &((Deep *)p)[k];
+    Rel *r = j->r;
+    if (j->set) {
+        Unit u = *j->set;
+        fewest_first(r, u.ids, u.n);
+        Distinct d = joint(r, u.ids, u.n, NULL, 0);
+        W5A x = w5a_new(d.n, w5_digits(d.nu - 1, 4), 'u');
+        vk()->resize(x.p, x.w, (const uint8_t *)d.inv, d.n, 4);
+        j->cost = deep_price(j, x) + joint_lists(r, &d, u.ids, u.n, NULL);
+        w5a_free(&x);
+        distinct_free(&d);
+        return;
+    }
+    const int32_t i = j->col;
+    j->cost = deep_price(j, r->cols[i].data);
+    if (r->cols[i].data.w == 1 || dense(r, i)) return;
+    W5A x = numbers_as(r, i, width(r, i)), v = values_bytes(r, i);
+    const double c = deep_price(j, x) + table_cost(r, v.p, w5a_bytes(v), v.w);
+    if (c < j->cost) j->cost = c;
+    w5a_free(&x); w5a_free(&v);
+}
+/* sets that columns alone beat come apart */
+static inline void look_deeper(Rel *r, Unit *sets, uint32_t n) {
+    uint32_t nj = 0;
+    for (uint32_t k = 0; k < n; k++) if (sets[k].n > 1) nj += 1 + sets[k].n;
+    if (!nj || w5_late(&r->enc->opt)) return;
+    Deep *j = (Deep *)w5_zalloc(nj * sizeof *j);
+    uint64_t np = 0, *pick = blocks(r->rows, 1u << 17, &np);
+    nj = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (sets[k].n < 2) continue;
+        j[nj].set = &sets[k]; nj++;
+        for (uint32_t t = 0; t < sets[k].n; t++) j[nj++].col = sets[k].ids[t];
+    }
+    for (uint32_t k = 0; k < nj; k++) { j[k].r = r; j[k].pick = pick; j[k].npick = np; }
+    w5_map(r->opt.threads, nj, deep_job, j);
+    nj = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (sets[k].n < 2) continue;
+        const double one = j[nj++].cost;
+        double all = 0;
+        for (uint32_t t = 0; t < sets[k].n; t++) all += j[nj++].cost;
+        if (all < one) sets[k].n = 1;
+    }
+    free(pick); free(j);
+}
+
+/* the combinations of all rows. The sample may have promised too few: then the columns stay alone */
+typedef struct { Rel *r; Unit *sets; } JoinedJob;
+static inline void joined_job(uint64_t k, void *p) {
+    JoinedJob *j = (JoinedJob *)p;
+    Unit *u = &j->sets[k];
+    memset(&u->d, 0, sizeof u->d);
+    if (u->n < 2) return;
+    fewest_first(j->r, u->ids, u->n);
+    u->d = joint(j->r, u->ids, u->n, NULL, 0);
+    if (u->d.nu > JOINT || u->d.nu * 2 >= j->r->rows) { distinct_free(&u->d); u->n = 1; }
 }
 
 static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
@@ -1291,88 +1462,43 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     r->plain = (double *)w5_zalloc((r->ncols + 1) * 8);
     r->coded = (double *)w5_zalloc((r->ncols + 1) * 8);
     r->alone = (double *)w5_zalloc((r->ncols + 1) * 8);
-    r->saved = (double *)w5_zalloc((r->ncols + 1) * 8);
-    r->links = (Link ***)w5_zalloc((r->ncols + 1) * sizeof *r->links);
-    r->down = (Down **)w5_zalloc((r->ncols + 1) * sizeof *r->down);
-    r->ndown = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
-    r->child_order = (int32_t *)w5_alloc((r->ncols + 1) * 4);
-    r->parents = (int32_t **)w5_zalloc((r->ncols + 1) * sizeof *r->parents);
-    r->nparents = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
+    r->told = (double *)w5_zalloc((r->ncols + 1) * 24);
     w5_map(r->opt.threads, r->nids, numbers_job, r);
     w5_map(r->opt.threads, r->nids, plain_job, r);
     w5_map(r->opt.threads, r->nids, coded_job, r);
-    uint32_t nfound = 0;
+    Reads *needs = (Reads *)w5_zalloc((r->ncols + 1) * sizeof *needs);      /* which stored arrays a column is read from */
+    uint8_t *out_f = (uint8_t *)w5_zalloc(r->ncols + 1);                    /* a formula gives this column */
     for (uint32_t k = 0; k < r->nids; k++) {
         int32_t i = r->ids[k];
-        nfound += r->has[i];
         r->alone[i] = r->has[i] && cols[i].data.w > 1 ? (r->plain[i] < r->coded[i] ? r->plain[i] : r->coded[i]) : r->plain[i];
+        reads_put(&needs[i], 0, i, r->alone[i]);
     }
-    if (nfound > 1) links(r);
-    int32_t *kids_of = (int32_t *)w5_alloc((r->ncols + 1) * 4);
-    uint32_t *kidat = (uint32_t *)w5_alloc((r->ncols + 1) * 4);
-    uint32_t *nkids = (uint32_t *)w5_zalloc((r->ncols + 1) * 4);
-    int32_t *parent = (int32_t *)w5_alloc((r->ncols + 1) * 4);
-    uint8_t *out_f = (uint8_t *)w5_zalloc(r->ncols + 1);
-    rel_grow(r, out_f, parent);
-    rel_hang(r, parent, kids_of, nkids, kidat);
-    /* needs: which stored arrays a column is read from */
-    Reads *needs = (Reads *)w5_zalloc((r->ncols + 1) * sizeof *needs);
-    {
-        for (uint32_t k = 0; k < r->nids; k++) {
-            int32_t i = r->ids[k];
-            if (parent[i] >= 0) continue;
-            double cost = nkids[i] ? r->coded[i] : r->alone[i];
-            /* walk: (column, reads) as a stack */
-            typedef struct { int32_t i; Reads n; } T;
-            T *todo = (T *)w5_alloc((r->ncols + 1) * sizeof *todo);
-            uint32_t nt = 0;
-            todo[nt].i = i; todo[nt].n.it = NULL; todo[nt].n.n = 0;
-            reads_put(&todo[nt].n, 0, i, cost);
-            nt++;
-            while (nt) {
-                T t = todo[--nt];
-                free(needs[t.i].it);
-                needs[t.i] = t.n;
-                for (uint32_t q = 0; q < nkids[t.i]; q++) {
-                    int32_t b = kids_of[kidat[t.i] + q];
-                    Link *l = link_of(r, b, t.i);
-                    Reads n2 = {NULL, 0};
-                    for (uint32_t u = 0; u < t.n.n; u++) reads_put(&n2, t.n.it[u].key_kind, t.n.it[u].key, t.n.it[u].v);
-                    if (l->has_rest) reads_put(&n2, 1, b, price(r, l->rest, NULL));
-                    todo[nt].i = b; todo[nt].n = n2; nt++;
-                }
-            }
-            free(todo);
-        }
-    }
-    Formulas fs = formulas(r, parent, needs);
-    if (fs.n) {
-        for (uint32_t t = 0; t < fs.n; t++) out_f[fs.f[t].y] = 1;
-        rel_grow(r, out_f, parent);
-        rel_hang(r, parent, kids_of, nkids, kidat);
-    }
+    Formulas fs = formulas(r, needs);
+    for (uint32_t t = 0; t < fs.n; t++) out_f[fs.f[t].y] = 1;
     int32_t *roots = (int32_t *)w5_alloc(r->nids * 4 + 4), *few = (int32_t *)w5_alloc(r->nids * 4 + 4);
     uint32_t nroots = 0, nfew = 0;
-    for (uint32_t k = 0; k < r->nids; k++) { int32_t i = r->ids[k]; if (parent[i] < 0 && !out_f[i]) roots[nroots++] = i; }
+    for (uint32_t k = 0; k < r->nids; k++) { int32_t i = r->ids[k]; if (!out_f[i]) roots[nroots++] = i; }
     for (uint32_t k = 0; k < nroots; k++) if (r->has[roots[k]] && r->found[roots[k]].nu <= JOINT) few[nfew++] = roots[k];
     uint32_t nsets = 0;
     Unit *sets;
-    if (nfew > 1) sets = rel_together(r, few, nfew, &nsets);
+    if (nfew > 1 && !(W5_WITHOUT & W5_NO_JOINT)) sets = rel_together(r, few, nfew, &nsets);
     else { sets = (Unit *)w5_alloc((nfew + 1) * sizeof *sets); for (uint32_t k = 0; k < nfew; k++) { sets[k].n = 1; sets[k].ids[0] = few[k]; } nsets = nfew; }
+    if (r->enc->opt.optimize) look_deeper(r, sets, nsets);
+    JoinedJob joined_of = {r, sets};
+    w5_map(r->opt.threads, nsets, joined_job, &joined_of);
     Unit *units = (Unit *)w5_alloc((nsets + nroots + 1) * sizeof *units);
     uint32_t nu = 0;
     uint8_t *taken = (uint8_t *)w5_zalloc(r->ncols + 1);
     for (uint32_t k = 0; k < nsets; k++) if (sets[k].n > 1) { units[nu++] = sets[k]; for (uint32_t t = 0; t < sets[k].n; t++) taken[sets[k].ids[t]] = 1; }
     for (uint32_t k = 0; k < nroots; k++) {
         int32_t i = roots[k];
-        if (!taken[i] && r->has[i] && (nkids[i] || (r->coded[i] < .98 * r->plain[i] && cols[i].data.w > 1 && !dense(r, i)))) { units[nu].n = 1; units[nu].ids[0] = i; nu++; }
+        if (!taken[i] && r->has[i] && r->coded[i] < .98 * r->plain[i] && cols[i].data.w > 1 && !dense(r, i)) { units[nu].n = 1; units[nu].ids[0] = i; nu++; }
     }
     /* what hangs together is one family */
     int32_t *home = (int32_t *)w5_alloc((r->ncols + 1) * 4);
     for (uint32_t k = 0; k < r->ncols; k++) home[k] = (int32_t)k;
 #define FIND(x) uf_find(home, (x))
     for (uint32_t u = 0; u < nu; u++) for (uint32_t t = 1; t < units[u].n; t++) home[FIND(units[u].ids[t])] = FIND(units[u].ids[0]);
-    for (uint32_t q = 0; q < r->nchild; q++) { int32_t b = r->child_order[q]; if (parent[b] >= 0) home[FIND(b)] = FIND(parent[b]); }
     for (uint32_t t = 0; t < fs.n; t++) for (uint32_t k = 0; k < fs.f[t].n; k++) home[FIND(fs.f[t].terms[k])] = FIND(fs.f[t].y);
     /* members in the order of their first column */
     int32_t *rootof = (int32_t *)w5_alloc(r->nids * 4 + 4), *rootorder = (int32_t *)w5_alloc(r->nids * 4 + 4);
@@ -1403,7 +1529,7 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
             free(mine);
             continue;
         }
-        W5Fam *f = family(r, mem, nm, mine, nmine, kids_of, nkids, kidat, &fs);
+        W5Fam *f = family(r, mem, nm, mine, nmine, &fs);
         free(mine);
         int fits;                                                    /* a program has 250 steps: hundreds of columns that hang on one are more than that */
         { W5Asm *s = w5_fam_plain(f, 0, 1, &r->opt, 1.0); fits = w5fits(s); w5asm_free(s); }
@@ -1424,16 +1550,13 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     /* free */
     for (uint32_t i = 0; i < r->ncols; i++) {
         distinct_free(&r->found[i]);
-        for (uint32_t t = 0; t < r->nparents[i]; t++) { Link *l = r->links[i][t]; free(l->t); w5a_free(&l->rest); free(l); }
-        free(r->links[i]); free(r->down[i]);
-        free(r->parents[i]);
         free(needs[i].it);
         if (fs.scaled[i]) w5a_free(&fs.scale_v[i]);
     }
     for (uint32_t t = 0; t < fs.n; t++) w5a_free(&fs.f[t].rest);
     free(fs.f); free(fs.scale_k); free(fs.scaled); free(fs.scale_v);
-    free(r->found); free(r->has); free(r->plain); free(r->coded); free(r->alone); free(r->saved); free(r->links); free(r->down); free(r->ndown); free(r->child_order); free(r->parents); free(r->nparents);
-    free(kids_of); free(kidat); free(nkids); free(parent); free(out_f); free(needs); free(roots); free(few); free(sets); free(units); free(taken); free(home); free(rootof); free(rootorder);
+    free(r->found); free(r->has); free(r->plain); free(r->coded); free(r->alone); free(r->told);
+    free(out_f); free(needs); free(roots); free(few); free(sets); free(units); free(taken); free(home); free(rootof); free(rootorder);
     *nout = no;
     return out;
 }

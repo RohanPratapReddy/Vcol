@@ -508,6 +508,7 @@ extern "C" {
     // Changes and versions
     pub fn w5_change_options(versioned: c_int, scope: *const c_char, label: *const c_char, purge: c_int, version_made: *mut u64) -> *mut W5Write;
     pub fn w5_change_days(w: *mut W5Write, days: u32);
+    pub fn w5_change_lepton(w: *mut W5Write, on: c_int);
     pub fn w5_delete(path: *const c_char, start: u64, count: u64, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_drop_columns(path: *const c_char, names: *const *const c_char, n: u32, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
     pub fn w5_compact(path: *const c_char, w: *const W5Write, err: *mut c_char, errlen: usize) -> c_int;
