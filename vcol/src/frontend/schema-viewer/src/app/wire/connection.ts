@@ -336,6 +336,16 @@ export class Connection {
     return json ? (parse(json) as R) : null;
   }
 
+  /** What was done to a file (utils/history). It is switched only on the computer where the file is. */
+  async history<R>(file: number, what: 'state' | 'on' | 'off' | 'list', o: object = {}): Promise<R> {
+    const w = new PbWriter().uint(1, file).uint(2, { state: 1, on: 2, off: 3, list: 4 }[what]).text(3, JSON.stringify(o));
+    let json = '';
+    await this.send(ASK.HISTORY, w, (b) => {
+      if (b.is === 'done') json = b.json;
+    }).promise;
+    return parse(json) as R;
+  }
+
   /** Without `change` it goes to the thread of the service that cannot change anything. */
   async query(file: number, sql: string, o: QueryOptions = {}): Promise<Answer> {
     const w = new PbWriter().uint(1, file).text(2, sql);

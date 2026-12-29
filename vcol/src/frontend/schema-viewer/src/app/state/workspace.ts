@@ -48,7 +48,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'import' | 'export' | 'jobs' | 'server';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server';
 
 export interface Question {
   readonly title: string;
@@ -110,6 +110,7 @@ export class Workspace {
     const t = this.tab();
     if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
     if (this.area() === 'overview') return this.files.active()?.name ?? 'no file';
+    if (this.area() === 'history') return `history of ${this.files.active()?.name ?? 'no file'}`;
     if (this.area() === 'import') return 'import';
     if (this.area() === 'export') return 'export';
     if (this.area() === 'server') return this.servers.editing() ? 'change a server' : 'add a server: not added yet';
@@ -215,7 +216,7 @@ export class Workspace {
     const close = (): void => {
       for (const t of mine) this.drop(t);
       this.files.close(f);
-      if (this.area() === 'import' || this.area() === 'export') this.home();
+      if (this.area() === 'import' || this.area() === 'export' || this.area() === 'history') this.home();
     };
     const going = this.jobs.of(f);
     if (!going.length) {

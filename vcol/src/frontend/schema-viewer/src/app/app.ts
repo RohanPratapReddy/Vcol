@@ -8,6 +8,7 @@ import { plural } from './data/format';
 import { Prefs, SIDE } from './state/prefs';
 import { Tab, TableTab, Workspace } from './state/workspace';
 import { FilesPage } from './views/files-page';
+import { HistoryPage } from './views/history-page';
 import { FolderWindow } from './views/folder';
 import { ExportPage } from './views/export-page';
 import { ImportPage } from './views/import-page';
@@ -36,7 +37,7 @@ import { SERVER } from './wire/messages';
 
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
@@ -99,6 +100,8 @@ import { SERVER } from './wire/messages';
           <v-approval />
         } @else if (work.area() === 'overview' && work.files.active()) {
           <v-overview />
+        } @else if (work.area() === 'history' && work.files.active(); as f) {
+          <v-history-page [file]="f" />
         } @else if (work.area() === 'jobs') {
           <v-jobs-page />
         } @else if (work.area() === 'import' && work.files.active()) {

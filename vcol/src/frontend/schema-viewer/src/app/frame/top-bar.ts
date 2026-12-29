@@ -173,7 +173,7 @@ export class TopBar {
           item('Back up', !!now, () => now && this.exports.backUp(now)),
           ...(now && savesThere(this.servers.of(now.folder)) ? [item(`Back up on ${now.folderName}`, true, () => this.exports.backUp(now, true))] : []),
           item('Run commands', !!now, () => now && this.code.openCommands(now), { line: true }),
-          { label: 'History' },
+          item('History', !!now, () => this.work.area.set('history')),
         ],
       },
       {

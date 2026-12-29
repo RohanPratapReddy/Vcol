@@ -80,7 +80,7 @@ export interface FarServer {
   /** The name of the own key, and what the service calls it. */
   readonly key: string;
   readonly keyId: string;
-  /** What both sides know, while there is a connection. 2: files can be saved there. */
+  /** What both sides know, while there is a connection. 2: files can be saved there; 3: the history can be seen. */
   readonly version: number;
   readonly state: number;
   readonly rights: string;
@@ -133,7 +133,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */

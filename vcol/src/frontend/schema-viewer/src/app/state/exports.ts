@@ -3,6 +3,7 @@ import { plural, size } from '../data/format';
 import { quote } from '../data/sql';
 import { CODE, Connection, VcolError } from '../wire/connection';
 import type { OpenFile } from './files';
+import { History } from './history';
 import { Job, JobNote, Jobs, soon } from './jobs';
 import { Places } from './places';
 import { FAR } from './servers';
@@ -93,6 +94,7 @@ export class Exports {
   private readonly jobs = inject(Jobs);
   private readonly work = inject(Workspace);
   private readonly places = inject(Places);
+  private readonly history = inject(History);
   readonly now = signal<ExportDraft | null>(null);
   /** What was exported last, for each table: "Export" does the same again. */
   private readonly before = new Map<string, ExportDraft>();
@@ -116,7 +118,12 @@ export class Exports {
     this.jobs.kinds.set('backup', {
       said: words,
       after: (j) => (j.state() === 'done' ? show(j.note) : { word: 'Start again', run: () => void this.fileOf(j).then((f) => f && this.backUp(f, (j.note.data as ExportData).to.folder >= FAR)) }),
-      done: () => void this.places.look(),
+      done: (j) => {
+        void this.places.look();
+        // a copy changes nothing in the file, so nobody tells that its history has a new line
+        const f = this.work.files.open().find((x) => x.folder === j.note.folder && x.path === j.note.path);
+        if (f) void this.history.look(f);
+      },
     });
   }
 

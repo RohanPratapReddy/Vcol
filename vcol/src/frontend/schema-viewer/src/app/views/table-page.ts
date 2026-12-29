@@ -1,12 +1,12 @@
 import { Component, computed, inject, input, signal, viewChild } from '@angular/core';
-import { count, plural, size } from '../data/format';
+import { count, plural, size, when } from '../data/format';
 import { columnLines, ruleLines } from '../data/schema';
 import { NO_FILTER } from '../data/sql';
 import { Grid } from '../grid/grid';
 import { Exports } from '../state/exports';
+import { History } from '../state/history';
 import { PageName, TableTab, Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
-import { LATER } from '../ui/menu';
 import { Connection, messageOf } from '../wire/connection';
 import { ColumnForm, RuleForm } from './build-forms';
 import { ConflictWindow, RefusedList, SaveBar } from './changes';
@@ -148,7 +148,7 @@ import { ValuePane } from './value-pane';
               <button type="button" class="button" [disabled]="!work.files.up(tab().file)" (click)="exports.backUp(tab().file)">Back up</button>
               <button type="button" class="button" [disabled]="busy() !== null || !work.files.up(tab().file)" (click)="give()">Give space back</button>
               <button type="button" class="button" [disabled]="busy() !== null || !work.files.up(tab().file)" (click)="verify()">Check every byte</button>
-              <button type="button" class="button" disabled [title]="later">History</button>
+              <button type="button" class="button" (click)="work.area.set('history')">History</button>
             </div>
             @if (busy() ?? said(); as s) {
               <p class="lines-note" role="status">{{ s }}</p>
@@ -164,7 +164,7 @@ export class TablePage {
   protected readonly work = inject(Workspace);
   protected readonly link = inject(Connection);
   protected readonly exports = inject(Exports);
-  protected readonly later = LATER;
+  private readonly history = inject(History);
   protected readonly grid = viewChild(Grid);
   protected readonly busy = signal<string | null>(null);
   protected readonly said = signal<string | null>(null);
@@ -190,6 +190,9 @@ export class TablePage {
     const f = this.tab().file;
     const s = f.state();
     if (!t) return [];
+    // only a file with a history knows when it was backed up
+    const h = this.history.of(f)?.state;
+    const backup: (readonly [string, string])[] = h?.on ? [['Last backup', h.backup ? `${when(h.backup)}${h.changed_since_backup ? ', changed since then' : ', nothing has changed since then'}` : 'none since the history was turned on']] : [];
     const by = t.storage?.by ? ` by ${t.storage.by}` : '';
     return [
       {
@@ -201,7 +204,7 @@ export class TablePage {
           ['Partitions', t.partitions ? `${count(t.partitions)}${by}` : 'none'],
         ] as const,
       },
-      ...(s ? [{ title: `File ${f.name}`, facts: [['Size', size(s.bytes)], ['Space to give back', size(s.dead)]] as const }] : []),
+      ...(s ? [{ title: `File ${f.name}`, facts: [['Size', size(s.bytes)], ['Space to give back', size(s.dead)], ...backup] as const }] : []),
     ];
   });
 

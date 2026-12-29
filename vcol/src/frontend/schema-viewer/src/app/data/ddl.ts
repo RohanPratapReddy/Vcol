@@ -177,4 +177,6 @@ export function addRule(t: TableInfo, r: NewRule): string {
 export const dropRule = (t: TableInfo, constraint: string): string => `ALTER TABLE ${name(t.name)} DROP CONSTRAINT ${name(constraint)}`;
 export const dropColumn = (t: TableInfo, column: string): string => `ALTER TABLE ${name(t.name)} DROP COLUMN ${name(column)}`;
 export const renameTable = (from: string, to: string): string => `ALTER TABLE ${name(from)} RENAME TO ${name(to)}`;
+/** What the table is now stays as a version. */
+export const restoreTable = (table: string, version: number): string => `RESTORE TABLE ${name(table)} TO VERSION ${version} KEEP VERSION`;
 export const dropTable = (table: string): string => `DROP TABLE ${name(table)}`;
