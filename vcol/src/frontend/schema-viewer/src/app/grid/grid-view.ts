@@ -21,6 +21,17 @@ export interface GridHooks {
   seen(first: number, count: number): void;
   choose(row: number, column: number): void;
   open(row: number, column: number): void;
+  /** changed, new, gone or bad: how the whole row looks. A new one always begins with "new". */
+  mark(row: number): string | null;
+  /** The text to begin with; null: this cell is not changed here. */
+  begin(row: number, column: number, typed: boolean): string | null;
+  /** null: taken; else why this is no value. `null` as text means that there shall be no value. */
+  take(row: number, column: number, text: string | null): string | null;
+  undo(): void;
+  /** What is wrong with the text in the open field. */
+  typing(problem: string | null): void;
+  /** Something was not done. */
+  say(problem: string): void;
   copy(row: number, column: number): void;
 }
 
@@ -36,8 +47,17 @@ interface Line {
   readonly number: HTMLElement;
   readonly slots: Slot[];
   row: number;
+  mark: string | null;
   layout: number;
   used: number;
+}
+
+interface Editor {
+  readonly el: HTMLInputElement;
+  readonly row: number;
+  readonly column: number;
+  readonly from: string;
+  touched: boolean;
 }
 
 const div = (name: string, role?: string): HTMLElement => {
@@ -74,6 +94,7 @@ export class GridView {
   private layout = 0;
   private headLayout = -1;
   private at: { row: number; column: number } | null = null;
+  private editor: Editor | null = null;
 
   constructor(
     private readonly host: HTMLElement,
@@ -83,7 +104,6 @@ export class GridView {
     private begin = 0,
   ) {
     host.setAttribute('role', 'grid');
-    host.setAttribute('aria-readonly', 'true');
     host.tabIndex = 0;
     this.scroller.tabIndex = -1;
     this.scroller.setAttribute('role', 'presentation');
@@ -101,6 +121,7 @@ export class GridView {
     this.body.addEventListener('dblclick', this.onDouble);
     this.head.addEventListener('pointerdown', this.onGrip);
     host.addEventListener('keydown', this.onKey);
+    host.addEventListener('paste', this.onPaste);
     this.size = new ResizeObserver(() => {
       this.measure();
       this.soon();
@@ -109,15 +130,18 @@ export class GridView {
   }
 
   end(): void {
+    this.finish(true);
     this.size.disconnect();
     cancelAnimationFrame(this.frame);
     this.host.removeEventListener('keydown', this.onKey);
+    this.host.removeEventListener('paste', this.onPaste);
     this.scroller.remove();
   }
 
   setColumns(columns: readonly GridColumn[]): void {
     const same = columns.length === this.columns.length && columns.every((c, k) => c.name === this.columns[k]!.name && c.type === this.columns[k]!.type);
     if (same) return;
+    this.close();
     const known = new Map(this.columns.map((c, k) => [c.name, this.widths[k]!]));
     this.columns = columns;
     // the name and its type stand beside each other in the heading: about 8 pixels a letter
@@ -268,9 +292,12 @@ export class GridView {
       }
       const row = first + k;
       if (line.el.hidden) line.el.hidden = false;
-      if (line.row !== row) {
+      const mark = this.hooks.mark(row);
+      if (line.row !== row || line.mark !== mark) {
         line.row = row;
-        line.number.textContent = String(row + 1); // rows count from 0 in the engine and from 1 on the screen: only here
+        line.mark = mark;
+        line.el.className = mark ? `grid-row ${mark}` : 'grid-row';
+        line.number.textContent = mark?.startsWith('new') ? '+' : String(row + 1); // rows count from 0 in the engine and from 1 on the screen: only here
         line.el.setAttribute('aria-rowindex', String(row + 2));
       }
       const mine = this.at?.row === row;
@@ -281,6 +308,7 @@ export class GridView {
         if (slot && this.at!.column < c1) active = slot.el.id;
       }
     }
+    if (this.editor) this.place(this.editor, first);
     if (active) this.host.setAttribute('aria-activedescendant', active);
     else this.host.removeAttribute('aria-activedescendant');
     this.hooks.seen(first, Math.max(0, n));
@@ -326,7 +354,7 @@ export class GridView {
     number.setAttribute('aria-colindex', '1');
     el.append(number);
     this.stack.append(el);
-    return { no: this.lines.length, el, number, slots: [], row: -1, layout: -1, used: -1 };
+    return { no: this.lines.length, el, number, slots: [], row: -1, mark: null, layout: -1, used: -1 };
   }
 
   private drawHead(c0: number, c1: number, layout: number): void {
@@ -366,15 +394,23 @@ export class GridView {
     return column < this.columns.length ? { row, column } : null;
   }
 
+  private pick(row: number, column: number): void {
+    this.at = { row, column }; // at once: the next key may come before the signal does
+    this.soon();
+    this.hooks.choose(row, column);
+  }
+
   private readonly onClick = (e: MouseEvent): void => {
+    if (e.target === this.editor?.el) return;
     const p = this.placeOf(e);
     this.host.focus({ preventScroll: true });
-    if (p) this.hooks.choose(p.row, p.column);
+    if (p) this.pick(p.row, p.column);
   };
 
   private readonly onDouble = (e: MouseEvent): void => {
+    if (e.target === this.editor?.el) return;
     const p = this.placeOf(e);
-    if (p) this.hooks.open(p.row, p.column);
+    if (p) this.edit(p.row, p.column, null);
   };
 
   private readonly onGrip = (e: PointerEvent): void => {
@@ -398,6 +434,108 @@ export class GridView {
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', up);
   };
+
+  /* ---- changing a cell */
+
+  /** `typed`: the letter that began it. */
+  edit(row: number, column: number, typed: string | null): void {
+    if (!this.finish()) return;
+    const from = this.hooks.begin(row, column, typed !== null);
+    if (from === null) return;
+    const el = document.createElement('input');
+    el.className = 'grid-edit';
+    el.value = typed ?? from;
+    el.setAttribute('aria-label', `${this.columns[column]!.name}, row ${row + 1}`);
+    el.spellcheck = false;
+    el.autocomplete = 'off';
+    const editor: Editor = { el, row, column, from, touched: typed !== null };
+    this.editor = editor;
+    el.addEventListener('input', () => {
+      editor.touched = true;
+      el.classList.remove('bad');
+      this.hooks.typing(null);
+    });
+    el.addEventListener('keydown', (e) => this.onEditKey(e, editor));
+    el.addEventListener('paste', (e) => e.stopPropagation());
+    el.addEventListener('blur', () => {
+      if (this.editor === editor) this.finish();
+    });
+    this.show(row, column);
+    this.place(editor, Math.floor(this.top / ROW));
+    this.stack.append(el);
+    el.focus({ preventScroll: true });
+    if (typed === null) el.select();
+  }
+
+  private place(e: Editor, first: number): void {
+    e.el.style.top = `${(e.row - first) * ROW - 1}px`;
+    e.el.style.left = `${this.gutter + this.lefts[e.column]!}px`;
+    e.el.style.width = `${Math.max(120, this.widths[e.column]!)}px`;
+  }
+
+  /** Takes what was typed. false: it is no value, and the field stays open. */
+  private finish(leaving = false): boolean {
+    const e = this.editor;
+    if (!e) return true;
+    const wrong = e.touched ? this.hooks.take(e.row, e.column, e.el.value) : null;
+    if (wrong && !leaving) {
+      e.el.classList.add('bad');
+      e.el.setAttribute('aria-invalid', 'true');
+      this.hooks.typing(wrong);
+      return false;
+    }
+    if (wrong) this.hooks.say(`What was typed is gone, because it was no value. ${wrong}`);
+    this.close();
+    return true;
+  }
+
+  private close(): void {
+    const e = this.editor;
+    if (!e) return;
+    this.editor = null; // before it goes: removing it takes the focus away, and that would come back here
+    const focus = document.activeElement === e.el;
+    e.el.remove();
+    this.hooks.typing(null);
+    if (focus) this.host.focus({ preventScroll: true });
+    this.soon();
+  }
+
+  private onEditKey(e: KeyboardEvent, editor: Editor): void {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (!this.finish()) e.stopPropagation(); // else the page saves
+      return;
+    }
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+      return;
+    }
+    if (e.key !== 'Enter' && e.key !== 'Tab') return;
+    e.preventDefault();
+    if (!this.finish()) return;
+    const step = e.shiftKey ? -1 : 1;
+    const row = Math.max(0, Math.min(this.rows - 1, editor.row + (e.key === 'Enter' ? step : 0)));
+    const column = Math.max(0, Math.min(this.columns.length - 1, editor.column + (e.key === 'Tab' ? step : 0)));
+    this.show(row, column);
+    this.pick(row, column);
+  }
+
+  private readonly onPaste = (e: ClipboardEvent): void => {
+    const text = e.clipboardData?.getData('text/plain');
+    if (!this.at || text === undefined) return;
+    e.preventDefault();
+    // from another table program a cell comes with the end of its line
+    this.put(text.replace(/\r?\n$/, ''));
+  };
+
+  private put(text: string | null): void {
+    const { row, column } = this.at!;
+    if (!this.finish() || this.hooks.begin(row, column, true) === null) return;
+    const wrong = this.hooks.take(row, column, text);
+    if (wrong) this.hooks.say(`Nothing was changed. ${wrong}`);
+  }
 
   private readonly onKey = (e: KeyboardEvent): void => {
     if (!this.rows || !this.columns.length || e.altKey) return;
@@ -435,26 +573,56 @@ export class GridView {
         break;
       case 'Enter':
         if (!this.at) return;
-        this.hooks.open(row, column);
+        this.edit(row, column, null);
         e.preventDefault();
+        return;
+      case 'F2':
+        if (this.at) this.edit(row, column, null);
+        e.preventDefault();
+        return;
+      case 'Delete':
+        if (this.at) this.put(null);
+        e.preventDefault();
+        return;
+      case 'z':
+        if (all) {
+          if (!e.shiftKey) this.hooks.undo();
+          e.preventDefault();
+          return;
+        }
+        this.type(e, row, column);
+        return;
+      case 'Dead':
+      case 'Process':
+        if (this.at) this.edit(row, column, ''); // the letter is still being made: it goes on in the field
         return;
       case 'c':
-        if (!all || !this.at) return;
-        this.hooks.copy(row, column);
-        e.preventDefault();
+        if (all) {
+          if (this.at) this.hooks.copy(row, column);
+          e.preventDefault();
+          return;
+        }
+        this.type(e, row, column);
         return;
       default:
+        this.type(e, row, column);
         return;
     }
     e.preventDefault();
     row = Math.max(0, Math.min(last, row));
     column = Math.max(0, Math.min(end, column));
     this.show(row, column);
-    this.hooks.choose(row, column);
+    this.pick(row, column);
   };
 
+  private type(e: KeyboardEvent, row: number, column: number): void {
+    if (!this.at || e.ctrlKey || e.metaKey || e.key.length !== 1) return;
+    e.preventDefault();
+    this.edit(row, column, e.key);
+  }
+
   /** Scrolls only as far as it must. */
-  private show(row: number, column: number): void {
+  show(row: number, column: number): void {
     const y = row * ROW;
     if (y < this.top) this.go(y);
     else if (y + ROW > this.top + this.room) this.go(y + ROW - this.room);

@@ -6,6 +6,7 @@
   min-height: 0;
   outline: none;
   contain: strict;
+  font-variant-ligatures: none; /* data are shown letter by letter */
   user-select: none;
 }
 
@@ -141,6 +142,62 @@
 
 .grid:focus-visible .grid-cell.at {
   box-shadow: inset 0 0 0 2px var(--command);
+}
+
+.grid-row.changed,
+.grid-row.changed .grid-number {
+  background: var(--warn-bg);
+}
+
+.grid-row.new,
+.grid-row.new .grid-number {
+  background: var(--new-bg);
+}
+
+.grid-row.bad,
+.grid-row.bad .grid-number {
+  background: var(--bad-bg);
+}
+
+.grid-row.gone > * {
+  color: var(--mid);
+  text-decoration: line-through;
+}
+
+.grid-row.chosen .grid-number {
+  box-shadow: inset 3px 0 var(--border);
+}
+
+.grid-cell.edited {
+  box-shadow: inset 0 0 0 2px var(--warn);
+  border-radius: 4px;
+}
+
+.grid-cell.refused {
+  box-shadow: inset 0 0 0 2px var(--bad);
+}
+
+.grid-cell.edited.at,
+.grid-cell.refused.at {
+  outline: 2px solid var(--command);
+  outline-offset: -4px;
+}
+
+.grid-edit {
+  position: absolute;
+  z-index: 1;
+  height: 34px;
+  padding: 0 14px;
+  border: 2px solid var(--command);
+  border-radius: 4px;
+  outline: none;
+  background: var(--bg);
+  font: 600 12px/28px var(--mono);
+  user-select: text;
+}
+
+.grid-edit.bad {
+  border-color: var(--bad);
 }
 
 .grid.slow .grid-cell.wait::before {

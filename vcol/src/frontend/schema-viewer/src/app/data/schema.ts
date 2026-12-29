@@ -71,6 +71,22 @@ export interface GridColumn {
   readonly kind: Kind;
   readonly type: string;
   readonly key: boolean;
+  /** Only columns of a table: what a new value must look like, because the engine rounds and cuts without a word. */
+  readonly input?: ColumnInput;
+}
+
+export interface ColumnInput {
+  /** Digits behind the point; undefined: any number. */
+  readonly places?: number;
+  /** A date without a time. */
+  readonly day?: boolean;
+  readonly as?: string;
+  /** null may not stand in it. */
+  readonly need: boolean;
+  /** What a new row gets without a value; null: nothing. */
+  readonly start: string | null;
+  /** Why nobody can write into it. */
+  readonly locked?: string;
 }
 
 const KINDS: Readonly<Record<string, Kind>> = {
@@ -105,7 +121,16 @@ export function gridColumns(t: TableInfo): GridColumn[] {
   const key = new Set(t.rules?.key ?? []);
   return t.columns.map((f) => {
     const c = t.rules?.columns?.[f.name];
-    return { name: f.name, kind: kindOf(f, c), type: typeOf(f, c), key: key.has(f.name) };
+    const kind = kindOf(f, c);
+    const input: ColumnInput = {
+      ...(f.type === 'decimal' && f.places !== undefined ? { places: f.places } : {}),
+      ...(kind === 'date' && f.unit === 'D' ? { day: true } : {}),
+      ...(c?.as ? { as: c.as } : {}),
+      need: !!c?.not_null || key.has(f.name),
+      start: c?.identity !== undefined ? 'next number' : c?.default !== undefined ? String(typeof c.default === 'object' ? JSON.stringify(c.default) : c.default) : null,
+      ...(c?.computed ? { locked: 'It is calculated from other columns.' } : kind === 'bytes' || kind === 'other' ? { locked: `${typeOf(f, c)} cannot be typed.` } : {}),
+    };
+    return { name: f.name, kind, type: typeOf(f, c), key: key.has(f.name), input };
   });
 }
 
@@ -151,6 +176,8 @@ export function testText(t: Test, inside = false): string {
 
 export interface RuleLine {
   readonly kind: 'Key' | 'Unique' | 'Link' | 'Check' | 'Default' | 'Calculated';
+  /** The name for DROP CONSTRAINT; missing: it cannot be removed as a rule. */
+  readonly constraint?: string;
   readonly columns: string;
   readonly rule: string;
 }
@@ -159,22 +186,22 @@ export function ruleLines(t: TableInfo, tables: readonly TableInfo[]): RuleLine[
   const r = t.rules;
   if (!r) return [];
   const out: RuleLine[] = [];
-  if (r.key?.length) out.push({ kind: 'Key', columns: r.key.join(', '), rule: `each ${r.key.join(' and ')} only once` });
+  if (r.key?.length) out.push({ kind: 'Key', constraint: `${t.name}_pkey`, columns: r.key.join(', '), rule: `each ${r.key.join(' and ')} only once` });
   for (const u of r.unique ?? []) {
     const plain = Array.isArray(u);
     const columns = (plain ? u : (u as { columns: readonly string[] }).columns) as readonly string[];
     const test = plain ? undefined : (u as { test?: Test }).test;
-    out.push({ kind: 'Unique', columns: columns.join(', '), rule: 'each value only once' + (test === undefined ? '' : ` where ${testText(test)}`) });
+    out.push({ kind: 'Unique', constraint: `${t.name}_${columns.join('_')}_key`, columns: columns.join(', '), rule: 'each value only once' + (test === undefined ? '' : ` where ${testText(test)}`) });
   }
   for (const f of r.foreign ?? []) {
-    out.push({ kind: 'Link', columns: f.columns.join(', '), rule: `must be ${linkWords(f)} ${linkedTable(f, tables)}` });
+    out.push({ kind: 'Link', constraint: `${t.name}_${f.columns.join('_')}_fkey`, columns: f.columns.join(', '), rule: `must be ${linkWords(f)} ${linkedTable(f, tables)}` });
   }
   const columns = Object.entries(r.columns ?? {});
   for (const [name, c] of columns) {
     if (c.values) out.push({ kind: 'Check', columns: name, rule: `${name} IN (${c.values.map(value).join(', ')})` });
     if (c.shape) out.push({ kind: 'Check', columns: name, rule: `shape ${c.shape.join(' x ')}` });
   }
-  for (const c of r.checks ?? []) out.push({ kind: 'Check', columns: testColumns(c.test).join(', '), rule: testText(c.test) });
+  for (const c of r.checks ?? []) out.push({ kind: 'Check', ...(c.name ? { constraint: c.name } : {}), columns: testColumns(c.test).join(', '), rule: testText(c.test) });
   for (const [name, c] of columns) {
     if (c.identity !== undefined) out.push({ kind: 'Default', columns: name, rule: 'next number' });
     else if (c.default !== undefined) out.push({ kind: 'Default', columns: name, rule: value(c.default) });

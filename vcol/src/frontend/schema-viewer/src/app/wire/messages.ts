@@ -43,6 +43,20 @@ export interface Changed {
   readonly other: boolean;
 }
 
+/** One row that was refused, of `vdb_faults` (db/db.h). */
+export interface Fault {
+  readonly table: string;
+  readonly kind: 'not_null' | 'values' | 'shape' | 'check' | 'key' | 'unique' | 'foreign' | 'referenced';
+  readonly text: string;
+  readonly columns?: readonly string[];
+  /** The text of the CHECK. */
+  readonly test?: string;
+  /** The other table of a link. */
+  readonly other?: string;
+  /** Of the columns of the rule and of the key, as text. */
+  readonly values?: Readonly<Record<string, string | null>>;
+}
+
 export interface Param {
   readonly type: ValueType;
   readonly value: Cell;
@@ -55,7 +69,7 @@ export type Body =
   | { readonly is: 'head'; readonly head: Head }
   | { readonly is: 'batch'; readonly batch: Batch }
   | { readonly is: 'tail'; readonly tail: Tail }
-  | { readonly is: 'fail'; readonly code: number; readonly text: string }
+  | { readonly is: 'fail'; readonly code: number; readonly text: string; readonly rows: string }
   | { readonly is: 'done'; readonly value: number; readonly json: string }
   | { readonly is: 'changed'; readonly changed: Changed };
 
@@ -70,7 +84,7 @@ export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DR
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
-export const DO = { USE: 1, STATE: 13, DATABASES: 14, TABLES: 15, CODE_LIST: 24 } as const;
+export const DO = { USE: 1, VACUUM: 11, VERIFY: 12, STATE: 13, DATABASES: 14, TABLES: 15, RENAME_DB: 17, CODE_LIST: 24 } as const;
 
 export function encodeAsk(id: number, kind: AskKind, body: PbWriter): Uint8Array<ArrayBuffer> {
   return new PbWriter().uint(1, id).message(kind, body).done();
@@ -153,11 +167,13 @@ function decodeBody(field: number, r: PbReader): Body | null {
     case 9: {
       let code = 0;
       let text = '';
+      let rows = '';
       while (r.next()) {
         if (r.field === 1) code = Number(r.signed);
         else if (r.field === 2) text = r.text;
+        else if (r.field === 3) rows = r.text;
       }
-      return { is: 'fail', code, text };
+      return { is: 'fail', code, text, rows };
     }
     case 10: {
       let value = 0;

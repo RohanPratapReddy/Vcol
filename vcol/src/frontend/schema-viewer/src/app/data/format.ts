@@ -32,12 +32,10 @@ export function when(ms: number, now = Date.now()): string {
 /** So many characters of a text come with the rows; the whole value is loaded when it is opened. */
 export const CUT = 200;
 
-/** Colours by meaning; the names are classes in grid.css. */
-export type Look = 'num' | 'text' | 'mid' | 'null';
-
 export interface Shown {
   readonly text: string;
-  readonly look: Look;
+  /** Classes of grid.css: num, text, mid or null for the colour, behind it how it was changed. */
+  readonly look: string;
 }
 
 const NULL: Shown = { text: 'null', look: 'null' };

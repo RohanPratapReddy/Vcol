@@ -39,6 +39,11 @@ const shapes = {
   search: { size: 14, line: 'M2 6a4 4 0 1 0 8 0a4 4 0 1 0 -8 0zM9 9L12.5 12.5' },
   check: { size: 14, line: 'M2.5 7.5L5.5 10.5L11.5 3.5' },
   move: { size: 14, line: 'M3 5L11 5M3 9L11 9' },
+  'add-column': { size: 14, line: 'M3 1.5h3a1 1 0 0 1 1 1v9a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-9a1 1 0 0 1 1 -1zM9 7L13 7M11 5L11 9' },
+  'delete-column': { size: 14, line: 'M3 1.5h3a1 1 0 0 1 1 1v9a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-9a1 1 0 0 1 1 -1zM9 7L13 7' },
+  edit: { size: 14, line: 'M2 12L2.6 9.2L9.8 2L12 4.2L4.8 11.4L2 12' },
+  'add-rule': { size: 14, line: 'M1.5 3L9 3M1.5 7L6.5 7M1.5 11L6.5 11M11 7L11 12M8.5 9.5L13.5 9.5' },
+  'delete-rule': { size: 14, line: 'M1.5 3L9 3M1.5 7L6.5 7M1.5 11L6.5 11M8.5 9.5L13.5 9.5' },
 } satisfies Record<string, IconShape>;
 
 export type IconName = keyof typeof shapes;

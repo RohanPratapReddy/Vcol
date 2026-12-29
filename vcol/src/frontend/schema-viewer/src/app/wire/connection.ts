@@ -1,20 +1,34 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
-  ASK, AskKind, Batch, Body, Changed, DO, Entry, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
+  ASK, AskKind, Batch, Body, Changed, DO, Entry, Fault, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
 } from './messages';
 import { PbWriter } from './pb';
 
 /** Codes below 0 are those of the service (`VU_E_..` in backend/utils/utils.h); above 0 they are this page's own. */
-export const CODE = { NOTFOUND: -2, PERM: -4, LIMIT: -11, LOST: 1, STOPPED: 2 } as const;
+export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, BUSY: -6, LIMIT: -11, LOST: 1, STOPPED: 2 } as const;
 
 export class VcolError extends Error {
-  constructor(readonly code: number, text: string) {
+  constructor(
+    readonly code: number,
+    text: string,
+    /** The rows that were refused, when it was about rows. */
+    readonly faults: readonly Fault[] = [],
+  ) {
     super(text);
     this.name = 'VcolError';
   }
   /** It says nothing new to the person: they stopped it, or the notice about the connection is there already. */
   get quiet(): boolean {
     return this.code === CODE.LOST || this.code === CODE.STOPPED;
+  }
+}
+
+function faultsOf(json: string): readonly Fault[] {
+  if (!json) return [];
+  try {
+    return (JSON.parse(json) as { faults?: readonly Fault[] }).faults ?? [];
+  } catch {
+    return []; // the message itself says what is wrong
   }
 }
 
@@ -33,6 +47,8 @@ export interface Answer {
 export interface QueryOptions {
   readonly params?: readonly Param[];
   readonly database?: string;
+  /** On the thread that changes: BEGIN .. COMMIT belong together there. Only through `Files.change`, which lets one after the other in. */
+  readonly change?: boolean;
   readonly first?: number;
   readonly keep?: boolean;
   readonly stop?: AbortSignal;
@@ -187,7 +203,7 @@ export class Connection {
     if (!w) return; // stopped meanwhile
     if (say.body?.is === 'fail') {
       this.waiting.delete(say.id);
-      w.bad(new VcolError(say.body.code, say.body.text));
+      w.bad(new VcolError(say.body.code, say.body.text, faultsOf(say.body.rows)));
       return;
     }
     if (say.body) w.on(say.body);
@@ -229,9 +245,9 @@ export class Connection {
     return found;
   }
 
-  async open(folder: number, path: string): Promise<number> {
+  async open(folder: number, path: string, create = false): Promise<number> {
     let file = 0;
-    await this.send(ASK.OPEN, new PbWriter().uint(1, folder).text(2, path), (b) => {
+    await this.send(ASK.OPEN, (create ? new PbWriter().uint(1, folder).text(2, path).bool(3, true) : new PbWriter().uint(1, folder).text(2, path)), (b) => {
       if (b.is === 'opened') file = b.file;
     }).promise;
     return file;
@@ -250,9 +266,11 @@ export class Connection {
   }
 
   /** `vdb_do`; the JSON it gives, or null. */
-  async do<R = unknown>(file: number, what: (typeof DO)[keyof typeof DO], a?: string): Promise<R | null> {
+  async do<R = unknown>(file: number, what: (typeof DO)[keyof typeof DO], a?: string, o: { b?: string; change?: boolean } = {}): Promise<R | null> {
     const w = new PbWriter().uint(1, file).uint(2, what);
     if (a !== undefined) w.text(3, a);
+    if (o.b !== undefined) w.text(4, o.b);
+    if (o.change) w.bool(5, true);
     let json = '';
     await this.send(ASK.DO, w, (b) => {
       if (b.is === 'done') json = b.json;
@@ -260,10 +278,11 @@ export class Connection {
     return json ? (JSON.parse(json) as R) : null;
   }
 
-  /** Reading commands only: they go to the thread of the service that cannot change anything. */
+  /** Without `change` it goes to the thread of the service that cannot change anything. */
   async query(file: number, sql: string, o: QueryOptions = {}): Promise<Answer> {
     const w = new PbWriter().uint(1, file).text(2, sql);
     for (const p of o.params ?? []) w.message(3, encodeValue(p));
+    if (o.change) w.bool(4, true);
     if (o.first) w.uint(5, o.first);
     if (o.keep) w.bool(6, true);
     if (o.database !== undefined) w.text(7, o.database);

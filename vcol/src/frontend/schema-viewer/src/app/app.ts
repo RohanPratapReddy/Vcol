@@ -8,14 +8,18 @@ import { plural } from './data/format';
 import { Prefs, SIDE } from './state/prefs';
 import { Workspace } from './state/workspace';
 import { FilesPage } from './views/files-page';
+import { NewFile } from './views/new-file';
+import { NewTable } from './views/new-table';
+import { QuestionWindow } from './views/question';
+import { RenameWindow } from './views/rename';
 import { StartPage } from './views/start-page';
 import { TablePage } from './views/table-page';
 import { Connection } from './wire/connection';
 
 @Component({
   selector: 'v-app',
-  imports: [RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, StartPage, TablePage],
-  host: { class: 'app', '(document:keydown)': 'key($event)' },
+  imports: [RunBar, SidePane, StatusBar, TabBar, TopBar, FilesPage, NewFile, NewTable, QuestionWindow, RenameWindow, StartPage, TablePage],
+  host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
     <v-run-bar />
@@ -58,6 +62,10 @@ import { Connection } from './wire/connection';
           </div>
         } @else if (work.area() === 'files') {
           <v-files-page />
+        } @else if (work.area() === 'new-file') {
+          <v-new-file />
+        } @else if (work.area() === 'new-table' && work.files.active()) {
+          <v-new-table />
         } @else {
           <v-tab-bar />
           @if (work.tab(); as t) {
@@ -65,6 +73,7 @@ import { Connection } from './wire/connection';
           } @else if (work.files.open().length) {
             <div class="empty-work">
               <p>Choose a table in the list. {{ filesWord() }} open.</p>
+              <button type="button" class="button" (click)="work.area.set('new-table')">New table</button>
               <div class="watermark" aria-hidden="true"></div>
             </div>
           } @else {
@@ -74,6 +83,8 @@ import { Connection } from './wire/connection';
       </main>
     </div>
     <v-status-bar />
+    <v-question />
+    <v-rename />
   `,
 })
 export class App {
@@ -105,6 +116,10 @@ export class App {
     inject(DestroyRef).onDestroy(() => clearInterval(clock));
   }
 
+  protected leaving(e: Event): void {
+    if (this.work.unsaved().length) e.preventDefault(); // the browser asks
+  }
+
   protected key(e: KeyboardEvent): void {
     if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
     switch (e.key.toLowerCase()) {
@@ -113,6 +128,9 @@ export class App {
         break;
       case 'o':
         this.work.area.set('files');
+        break;
+      case 's':
+        if (this.work.area() === 'work') void this.work.tab()?.edits.save();
         break;
       case 'b':
         this.prefs.side.set(!this.prefs.side());

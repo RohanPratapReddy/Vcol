@@ -1,6 +1,6 @@
 import { Injectable, inject, signal } from '@angular/core';
-import { Connection, VcolError, messageOf } from '../wire/connection';
-import { Changed, DO, T } from '../wire/messages';
+import { Answer, CODE, Connection, VcolError, messageOf } from '../wire/connection';
+import { Changed, DO, Param, T } from '../wire/messages';
 import type { DatabaseInfo, TableInfo } from '../data/schema';
 
 export interface FileState {
@@ -57,6 +57,9 @@ export class OpenFile {
   }
 }
 
+/** Asks on the thread that changes. */
+export type Run = (sql: string, params?: readonly Param[]) => Promise<Answer>;
+
 /** What has changed in a file; null: everything may have. */
 export type Listener = (file: OpenFile, changed: Changed | null) => void;
 
@@ -69,6 +72,7 @@ export class Files {
 
   private readonly listeners = new Set<Listener>();
   private readonly turns = new Map<string, Promise<void>>();
+  private readonly changing = new Map<string, Promise<unknown>>();
 
   constructor() {
     this.link.onChanged((c) => {
@@ -90,16 +94,65 @@ export class Files {
     this.listeners.add(f);
   }
 
-  async openFile(folder: number, path: string): Promise<OpenFile> {
+  /**
+   * One change of a file after the other: they share one thread of the service, so a second BEGIN would fall into the transaction of the first.
+   */
+  change<R>(f: OpenFile, database: string, work: (run: Run) => Promise<R>): Promise<R> {
+    const turn = (this.changing.get(f.key) ?? Promise.resolve()).then(() => {
+      const no = f.no();
+      if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.');
+      return work((sql, params = []) => this.link.query(no, sql, { params, database, change: true }));
+    });
+    this.changing.set(f.key, turn.catch(() => undefined));
+    return turn;
+  }
+
+  /** Something for the whole file, in the same line as the other changes. */
+  async tidy(f: OpenFile): Promise<void> {
+    await this.change(f, '', () => this.link.do(f.no(), DO.VACUUM, undefined, { change: true }));
+    await this.refresh(f, null);
+  }
+
+  /** Reads every byte; gives what is wrong. */
+  verify(f: OpenFile): Promise<unknown> {
+    return this.link.do(f.no(), DO.VERIFY);
+  }
+
+  /** A new file with one empty database. A file that is there already is refused by the service. */
+  async create(folder: number, path: string, database: string): Promise<OpenFile> {
+    const f = await this.openFile(folder, path, true);
+    if (database !== 'main') {
+      await this.change(f, '', () => this.link.do(f.no(), DO.RENAME_DB, 'main', { b: database, change: true }));
+      await this.refresh(f, null);
+    }
+    return f;
+  }
+
+  /** Commands that belong together: all of them, or none. */
+  async build(f: OpenFile, database: string, commands: readonly string[]): Promise<void> {
+    await this.change(f, database, async (run) => {
+      await run('BEGIN IMMEDIATE');
+      try {
+        for (const c of commands) await run(c);
+        await run('COMMIT');
+      } catch (e) {
+        await run('ROLLBACK').catch(() => undefined); // after a refused COMMIT nothing is open any more
+        throw e;
+      }
+    });
+    await this.refresh(f, null);
+  }
+
+  async openFile(folder: number, path: string, create = false): Promise<OpenFile> {
     const there = this.open().find((f) => f.folder === folder && f.path === path);
-    if (there) {
+    if (there && !create) {
       this.active.set(there);
       return there;
     }
     const f = new OpenFile(folder, path, this.link.folders()[folder] ?? '');
     this.busy.set(true);
     try {
-      await this.connect(f);
+      await this.connect(f, create);
       const twice = this.open().find((x) => x.key === f.key); // two quick clicks
       if (twice) {
         this.link.close(f.no());
@@ -136,8 +189,8 @@ export class Files {
     );
   }
 
-  private async connect(f: OpenFile): Promise<void> {
-    const no = await this.link.open(f.folder, f.path);
+  private async connect(f: OpenFile, create = false): Promise<void> {
+    const no = await this.link.open(f.folder, f.path, create);
     f.no.set(no);
     try {
       await this.load(f);

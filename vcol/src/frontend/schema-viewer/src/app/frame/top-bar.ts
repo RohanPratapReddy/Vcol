@@ -1,6 +1,9 @@
 import { Component, computed, inject, signal, viewChild } from '@angular/core';
 import { Prefs, Theme } from '../state/prefs';
-import { Workspace } from '../state/workspace';
+import { dropTable } from '../data/ddl';
+import { plural } from '../data/format';
+import { TableTab, Workspace } from '../state/workspace';
+import { messageOf } from '../wire/connection';
 import { Icon } from '../ui/icon';
 import { LATER, Menu, MenuItem } from '../ui/menu';
 import { Search } from './search';
@@ -98,6 +101,7 @@ export class TopBar {
         run: () => this.work.files.active.set(f),
       })),
       { label: 'Open', icon: 'open', note: 'Ctrl+O', line: this.work.files.open().length > 0, run: () => this.work.area.set('files') },
+      { label: 'New file', icon: 'plus', run: () => this.work.area.set('new-file') },
       ...(now ? [{ label: 'Close file', run: () => this.work.closeFile(now) }] : []),
     ];
   });
@@ -105,14 +109,31 @@ export class TopBar {
   protected readonly titles = computed<Title[]>(() => {
     const now = this.work.files.active();
     const open = { label: 'Open file', note: 'Ctrl+O', run: () => this.work.area.set('files') };
+    const t = this.work.tab();
+    const e = t && this.work.area() === 'work' && !t.gone() ? t.edits : null;
+    const may = !!t && !!e && !e.table();
+    const at = may && t.page() === 'rows' ? t.chosen() : null;
+    const some = !!e?.count();
+    const item = (label: string, on: boolean, run: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, ...more, ...(on ? { run } : {}) });
+    const newFile = { label: 'New file', run: () => this.work.area.set('new-file') };
     const theme = (label: string, t: Theme): MenuItem => ({
       label,
       ...(this.prefs.theme() === t ? { icon: 'check' as const } : {}),
       run: () => this.prefs.theme.set(t),
     });
     return [
-      { name: 'File', items: [open, { label: 'Save' }, { label: 'Import' }, { label: 'Export' }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
-      { name: 'Edit', items: [] },
+      { name: 'File', items: [newFile, open, item('Save', some, () => void e?.save(), { note: 'Ctrl+S' }), { label: 'Import' }, { label: 'Export' }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
+      {
+        name: 'Edit',
+        items: [
+          item('Undo', !!e?.canUndo(), () => e?.undo(), { note: 'Ctrl+Z' }),
+          item('Discard all changes', some, () => e?.discard()),
+          item('Add row', may, () => t && this.work.addRow(t), { line: true }),
+          item('Delete row', !!at, () => at && e?.remove(at.row)),
+          item('Rename table', may, () => t && this.work.renaming.set(t), { line: true }),
+          item('Delete table', may, () => t && this.dropTable(t)),
+        ],
+      },
       { name: 'Run', items: [] },
       { name: 'Overview', items: [], line: true },
       {
@@ -120,9 +141,9 @@ export class TopBar {
         items: [
           { label: 'Show', run: () => this.showDatabases() },
           { ...open, line: true },
-          { label: 'New file' },
+          newFile,
           { label: 'Add server' },
-          { label: 'New table', line: true },
+          item('New table', !!now, () => this.work.area.set('new-table'), { line: true }),
           { label: 'Import' },
           { label: 'Export' },
           { label: 'Run commands', line: true },
@@ -146,6 +167,25 @@ export class TopBar {
       { name: 'Help', items: [] },
     ];
   });
+
+  private dropTable(t: TableTab): void {
+    const sql = dropTable(t.name);
+    this.work.asking.set({
+      title: `Delete the table ${t.name}?`,
+      text: `It goes with ${plural(t.info()?.rows ?? 0, 'row')} and all its rules. This cannot be undone.`,
+      sql,
+      yes: 'Delete',
+      run: async () => {
+        try {
+          await this.work.build(t, [sql]);
+          this.work.drop(t);
+          return null;
+        } catch (e) {
+          return `Nothing was deleted: ${messageOf(e)}`;
+        }
+      },
+    });
+  }
 
   focusSearch(): void {
     this.search().focus();

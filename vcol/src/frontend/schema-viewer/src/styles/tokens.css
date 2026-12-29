@@ -24,6 +24,9 @@
   --text: light-dark(#2b611c, #a3db87);
   --warn: light-dark(#7a4b00, #ffcf5c);
   --warn-bg: light-dark(#fff7e0, #33290f);
+  --bad: light-dark(#b42318, #ff9c94);
+  --bad-bg: light-dark(#fce8e8, #3a1d1d);
+  --new-bg: light-dark(#e9f6e4, #1b2f18);
 
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --mono: 'Azeret Mono', ui-monospace, monospace;

@@ -4,6 +4,7 @@ import { RowSource } from '../data/rows';
 import { gridColumns } from '../data/schema';
 import type { Filter, SortKey } from '../data/sql';
 import { Connection, VcolError, messageOf } from '../wire/connection';
+import { Edits } from './edits';
 import { Files, OpenFile } from './files';
 
 export type PageName = 'rows' | 'columns' | 'rules' | 'storage';
@@ -21,6 +22,11 @@ export class TableTab {
   readonly range = signal<readonly [first: number, last: number]>([0, 0], { equal: (a, b) => a[0] === b[0] && a[1] === b[1] });
   readonly gone = signal(false);
   readonly info = computed(() => this.file.table(this.database, this.name));
+  readonly edits: Edits;
+  /** A place that the grid shall show. */
+  readonly jump = signal<Chosen | null>(null);
+  /** The chosen line in "Columns" or "Rules". */
+  readonly line = signal(-1);
 
   constructor(
     readonly file: OpenFile,
@@ -28,14 +34,28 @@ export class TableTab {
     readonly name: string,
     readonly isView: boolean,
     readonly rows: RowSource,
+    link: Connection,
+    files: Files,
   ) {
     this.id = idOf(file, database, name);
+    this.edits = new Edits(link, files, this);
   }
 }
 
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
-export type Area = 'work' | 'files';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table';
+
+export interface Question {
+  readonly title: string;
+  readonly text: string;
+  /** The command that will run. */
+  readonly sql?: string;
+  readonly yes: string;
+  /** false: it did not work, the question stays. */
+  readonly run: () => Promise<string | null>;
+  readonly other?: { readonly word: string; readonly run: () => void };
+}
 
 /** What is open and what is shown. */
 @Injectable({ providedIn: 'root' })
@@ -48,6 +68,12 @@ export class Workspace {
   readonly panel = signal<'filter' | 'sort' | null>(null);
   readonly valueOpen = signal(false);
   readonly note = signal<string | null>(null);
+  /** The question that stands over everything else. */
+  readonly asking = signal<Question | null>(null);
+  /** The table that gets another name. */
+  readonly renaming = signal<TableTab | null>(null);
+  /** The form that stands above the lines of "Columns" or "Rules". */
+  readonly form = signal<'add' | 'change' | null>(null);
 
   /** The right end of the status bar. */
   readonly status = computed(() => {
@@ -55,9 +81,15 @@ export class Workspace {
     if (this.link.state() !== 'ready') return 'no connection';
     if (this.files.busy()) return 'opening';
     const t = this.tab();
-    if (this.area() === 'files' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
+    if (this.area() === 'new-table') return 'new table: not created yet';
+    if (this.area() !== 'work' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
     if (t.gone()) return `${t.name}: not there any more`;
     if (t.rows.problem()) return `${t.name}: error`;
+    if (t.edits.saving()) return `${t.name}: saving`;
+    if (t.edits.refused().length) return `${t.name}: ${plural(t.edits.refused().length, 'value')} refused`;
+    if (t.edits.count()) return `${t.name}: ${plural(t.edits.count(), 'change')} not saved`;
+    if (t.edits.justSaved()) return `${t.name}: saved`;
+    if (t.page() === 'columns') return `${t.name}: ${plural(t.info()?.columns.length ?? 0, 'column')}`;
     const n = t.rows.total();
     return n === null ? `${t.name}: loading` : n ? `${t.name}: ${plural(n, 'row')}` : `${t.name}: empty`;
   });
@@ -102,8 +134,9 @@ export class Workspace {
       this.note.set(`${t.name}: a column of the filter or the order is gone, so that part was taken out.`);
     }
     t.rows.set(t.file.no(), columns, info.rows);
+    void t.edits.settle();
     const at = t.chosen();
-    if (at && (at.column >= columns.length || (!t.rows.keeps && at.row >= info.rows))) t.chosen.set(null);
+    if (at && (at.column >= columns.length || (!t.rows.keeps && at.row >= info.rows + t.edits.added().length))) t.chosen.set(null);
   }
 
   async openFile(folder: number, path: string): Promise<boolean> {
@@ -117,16 +150,65 @@ export class Workspace {
     }
   }
 
+  readonly unsaved = computed(() => this.tabs().filter((t) => !t.gone() && (t.edits.count() > 0 || t.edits.saving())));
+
+  /** Goes on only when nothing of these tabs would be lost. */
+  private leave(tabs: readonly TableTab[], then: () => void): void {
+    const open = tabs.filter((t) => this.unsaved().includes(t));
+    if (!open.length) {
+      then();
+      return;
+    }
+    const names = open.map((t) => `${t.name}: ${t.edits.words() || 'being saved'}`).join('; ');
+    this.asking.set({
+      title: 'There are changes that are not saved',
+      text: `${names}. Closing without saving drops them.`,
+      yes: 'Save and close',
+      run: async () => {
+        for (const t of open) await t.edits.save();
+        const left = open.find((t) => t.edits.count());
+        if (!left) then();
+        else this.show(left); // the reason stands there
+        return null;
+      },
+      other: { word: 'Close without saving', run: then },
+    });
+  }
+
   closeFile(f: OpenFile): void {
-    for (const t of this.tabs()) if (t.file === f) this.closeTab(t);
-    this.files.close(f);
+    const mine = this.tabs().filter((t) => t.file === f);
+    this.leave(mine, () => {
+      for (const t of mine) this.drop(t);
+      this.files.close(f);
+    });
+  }
+
+  /** The table is built differently from now on, so changes of its rows must not be waiting. */
+  build(t: TableTab, commands: readonly string[]): Promise<void> {
+    if (t.edits.count() || t.edits.saving()) return Promise.reject(new Error('Some rows of this table are changed and not saved. Save or discard them first.'));
+    return this.files.build(t.file, t.database, commands);
+  }
+
+  addRow(t: TableTab): void {
+    if (t.edits.table() || t.rows.total() === null) return;
+    const row = t.edits.add();
+    const columns = t.rows.columns();
+    const column = Math.max(0, columns.findIndex((c) => !c.input?.locked && c.input?.start === null));
+    t.page.set('rows');
+    t.chosen.set({ row, column });
+    t.jump.set({ row, column });
+  }
+
+  renamed(t: TableTab, name: string): void {
+    this.drop(t);
+    this.openTable(t.file, t.database, name, false);
   }
 
   openTable(file: OpenFile, database: string, name: string, isView: boolean): void {
     const id = idOf(file, database, name);
     let t = this.tabs().find((x) => x.id === id);
     if (!t) {
-      t = new TableTab(file, database, name, isView, new RowSource(this.link, { database, table: name }, isView));
+      t = new TableTab(file, database, name, isView, new RowSource(this.link, { database, table: name }, isView), this.link, this.files);
       this.fill(t);
       const made = t;
       this.tabs.update((all) => [...all, made]);
@@ -136,16 +218,22 @@ export class Workspace {
 
   show(t: TableTab): void {
     this.panel.set(null);
+    if (this.tab() !== t) this.form.set(null);
     this.tab.set(t);
     this.files.active.set(t.file);
     this.area.set('work');
   }
 
   closeTab(t: TableTab): void {
+    this.leave([t], () => this.drop(t));
+  }
+
+  drop(t: TableTab): void {
     const all = this.tabs();
     const at = all.indexOf(t);
     if (at < 0) return;
     t.rows.end();
+    t.edits.end();
     const rest = all.filter((x) => x !== t);
     this.tabs.set(rest);
     if (this.tab() === t) {
@@ -177,6 +265,6 @@ export class Workspace {
     const [first, last] = t.range();
     const all = t.info()?.rows;
     const from = t.rows.keeps && all !== undefined && all !== n ? `, chosen from ${count(all)}` : '';
-    return `Rows ${count(first + 1)} to ${count(Math.min(last, n))} of ${count(n)}${from}`;
+    return `Rows ${count(Math.min(first + 1, n))} to ${count(Math.min(last, n))} of ${count(n)}${from}`;
   }
 }

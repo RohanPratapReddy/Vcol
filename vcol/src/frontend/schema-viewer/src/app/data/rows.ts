@@ -104,6 +104,11 @@ export class RowSource {
     this.draw();
   }
 
+  /** Everything on the screen is of the newest state. */
+  get calm(): boolean {
+    return this.file !== 0 && !this.busy();
+  }
+
   end(): void {
     this.begin(false);
     this.file = 0;
@@ -125,6 +130,12 @@ export class RowSource {
     const at = Math.floor(row / BLOCK);
     const c = (this.blocks.get(at) ?? this.older.get(at))?.columns[column];
     return c ? (c.types?.[row - at * BLOCK] ?? c.type) : T.NONE;
+  }
+
+  /** Is only the beginning of this value here, or only its length? */
+  isCut(row: number, column: number): boolean {
+    const v = this.cell(row, column);
+    return this.columns()[column]?.kind === 'bytes' ? v !== null : typeof v === 'string' && v.length > CUT;
   }
 
   /** These rows are on the screen: they and one screen on each side are wanted, nothing else. */
@@ -281,8 +292,7 @@ export class RowSource {
     const c = this.columns()[column];
     if (!c) return { value: null, type: T.NONE };
     const here = this.cell(row, column);
-    const cut = c.kind === 'bytes' || (typeof here === 'string' && here.length > CUT);
-    if (here === null || (here !== undefined && !cut)) return { value: here, type: this.typeAt(row, column) };
+    if (here !== undefined && !this.isCut(row, column)) return { value: here, type: this.typeAt(row, column) };
     const w = where(this.filter(), this.columns());
     const sql = `SELECT ${quote(c.name)} FROM ${quote(this.place.table)}${w.sql}${this.order} LIMIT 1 OFFSET ${row}`;
     const a = await this.link.query(this.file, sql, { params: w.params, database: this.place.database, first: 1, stop });
@@ -299,7 +309,7 @@ export class RowSource {
 }
 
 function sameColumns(a: readonly GridColumn[], b: readonly GridColumn[]): boolean {
-  return a.length === b.length && a.every((c, k) => c.name === b[k]!.name && c.type === b[k]!.type && c.kind === b[k]!.kind && c.key === b[k]!.key);
+  return a.length === b.length && a.every((c, k) => c.name === b[k]!.name && c.type === b[k]!.type && c.kind === b[k]!.kind && c.key === b[k]!.key && JSON.stringify(c.input) === JSON.stringify(b[k]!.input));
 }
 
 /** Large rows come in several parts; the type of a column may differ from part to part. */

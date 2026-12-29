@@ -13,6 +13,7 @@ import { LATER } from '../ui/menu';
     <button type="button" class="start-choice" (click)="work.area.set('files')">
       <b>Open a file</b><span>.vcol, from the folders that were named at the start</span><v-icon name="after" />
     </button>
+    <button type="button" class="start-choice" (click)="work.area.set('new-file')"><b>New file</b><span>an empty database</span><v-icon name="after" /></button>
     @for (c of others; track c[0]) {
       <button type="button" class="start-choice" disabled [title]="later">
         <b>{{ c[0] }}</b><span>{{ c[1] }}</span><v-icon name="after" />
@@ -24,7 +25,6 @@ export class StartPage {
   protected readonly work = inject(Workspace);
   protected readonly later = LATER;
   protected readonly others = [
-    ['New file', 'an empty database'],
     ['Import', 'CSV, JSON, Excel, or a dump of another database'],
     ['Add a server', 'work with files on another computer'],
   ] as const;
