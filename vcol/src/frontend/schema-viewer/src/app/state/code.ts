@@ -34,6 +34,7 @@ const NAMES: Readonly<Record<ProgramKind, string>> = { trigger: 'new_trigger', f
 const plain = (s: string): string => s.replace(/[\s;]+$/, '');
 /** The file with the programs, beside the one with the data. */
 export const qvcol = (f: OpenFile): string => f.name.replace(/\.vcol$/, '.qvcol');
+export const FAR_AWAY = 'Programs and commands of a file on a server are changed, approved and run on that computer. Here they can only be read.';
 export const NOT_APPROVED = 'The programs of this file are not approved on this computer, so nothing of them runs.';
 
 /** Programs and commands: opening, saving, running. */
@@ -112,7 +113,7 @@ export class Code {
         const p = f.programs();
         if (!p || this.seen.has(f.key)) continue;
         this.seen.add(f.key);
-        if (p.approved) continue;
+        if (p.approved || f.far) continue;
         untracked(() => {
           // only when the file has just been opened: nobody is taken away from their work
           this.files.active.set(f);
@@ -281,6 +282,10 @@ export class Code {
   async save(t: CodeTab, over = false): Promise<boolean> {
     if (t.keeping() || t.kind === 'query') return true;
     if (!t.dirty() && t.stored() !== null) return true;
+    if (t.file.far) {
+      t.problem.set(FAR_AWAY);
+      return false;
+    }
     const text = t.text();
     t.keeping.set(true);
     t.problem.set(null);
@@ -487,6 +492,7 @@ export class Code {
   readonly closed = computed<string | null>(() => {
     const t = this.tab();
     if (!t) return 'Open a program or the commands of the file first';
+    if (t.file.far) return FAR_AWAY;
     if (!this.link.ready()) return 'No connection to the service';
     if (t.file.programs() && !t.file.programs()!.approved) return NOT_APPROVED;
     if (t.problem() && t.kind === 'commands' && !t.commands()) return t.problem();

@@ -11,7 +11,7 @@ import { Connection } from '../wire/connection';
   template: `
     <span>{{ word() }}</span>
     @if (work.files.active()?.programs(); as p) {
-      @if (!p.approved) {
+      @if (!p.approved && !work.files.active()?.far) {
         <button type="button" (click)="work.area.set('approval')">Programs not approved</button>
       }
     }

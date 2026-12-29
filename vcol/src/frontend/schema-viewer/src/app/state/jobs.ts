@@ -43,7 +43,8 @@ export interface JobKind {
   readonly done?: (job: Job) => void;
 }
 
-const PHASES: Readonly<Record<Progress['phase'] | 'send', string>> = { send: 'sending', look: 'looking at', read: 'reading', add: 'adding', write: 'writing' };
+const PHASES: Readonly<Record<Progress['phase'], string>> = { send: 'sending', fetch: 'fetching', wait: 'waiting for the connection to the server', look: 'looking at', read: 'reading', add: 'adding', write: 'writing' };
+const inBytes = (p: Progress['phase'] | null): boolean => p === 'send' || p === 'fetch' || p === 'look';
 
 /** One refused row in words, counted from 1 as a person counts. */
 export const rowOf = (f: Fault): string => (f.given === undefined ? '' : `Row ${count(f.given + 1)}`);
@@ -91,7 +92,7 @@ export class Job {
     if (this.stopping()) return 'stopping';
     const phase = this.phase();
     if (!phase) return 'waits until the work before it is done';
-    const bytes = phase === 'send' || phase === 'look';
+    const bytes = inBytes(phase);
     const n = (k: number): string => (bytes ? size(k) : count(k));
     const rows = bytes ? '' : ' rows';
     const how = this.done() && this.total() ? `${n(this.done())} of ${n(this.total())}${rows}` : this.done() ? `${n(this.done())}${rows}` : this.total() ? `${n(this.total())}${rows}` : '';
@@ -99,7 +100,7 @@ export class Job {
     return [this.note.where, how ? `${PHASES[phase]} ${how}` : PHASES[phase], left > 1 ? `about ${left < 90 ? plural(left, 'second') : plural(Math.round(left / 60), 'minute')} left` : ''].filter(Boolean).join(', ');
   });
 
-  step(phase: Progress['phase'] | 'send', done: number, total: number): void {
+  step(phase: Progress['phase'], done: number, total: number): void {
     this.state.set('running');
     if (phase !== this.phase()) {
       this.phase.set(phase);
@@ -120,6 +121,7 @@ export class Job {
 
   /** One question of this job to the service. When the connection breaks, the work goes on there, and this waits until it can hear of it again. */
   async ask<R>(file: OpenFile, what: WorkName, o: Omit<WorkOptions, 'stop' | 'on' | 'note'> = {}): Promise<R | null> {
+    if (!file.no()) throw new VcolError(CODE.LOST, 'No connection.', [], true);
     this.handed.set(true);
     try {
       return await this.link.work<R>(file.no(), what, { ...o, note: noteText(this.note), ...this.ears() });
@@ -143,7 +145,7 @@ export class Job {
   }
 
   private async lost<R>(e: unknown): Promise<R | null> {
-    if (!(e instanceof VcolError && e.code === CODE.LOST) || !(await this.link.again())) throw e;
+    if (!(e instanceof VcolError && e.code === CODE.LOST) || e.sure || !(await this.link.again())) throw e;
     // the service may need a moment to see that the old connection is gone
     for (let k = 0; k < 20; k++) {
       const mine = (await this.link.jobs().catch(() => [])).find((x) => noteOf(x.note)?.id === this.note.id);
@@ -254,11 +256,11 @@ export class Jobs {
       job.faults.set(error.faults);
       const phase = job.phase();
       if (error.code === CODE.STOPPED) {
-        const at = job.done() ? ` at ${phase === 'send' || phase === 'look' ? size(job.done()) : plural(job.done(), 'row')}` : '';
+        const at = job.done() ? ` at ${inBytes(phase) ? size(job.done()) : plural(job.done(), 'row')}` : '';
         job.said.set(`stopped by you${at}. ${job.note.nothing}`);
         job.state.set('stopped');
       } else {
-        job.said.set(error.code === CODE.LOST ? `The connection was lost. ${job.handed() ? 'Look whether it was finished before that.' : job.note.nothing}` : `${reason(error)}. ${job.note.nothing}`);
+        job.said.set(error.code === CODE.LOST ? `The connection was lost. ${job.handed() && !error.sure ? 'Look whether it was finished before that.' : job.note.nothing}` : `${reason(error)}. ${job.note.nothing}`);
         job.state.set('failed');
       }
     }

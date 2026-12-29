@@ -1,11 +1,14 @@
 import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { Connection } from '../wire/connection';
 import type { OpenFile } from './files';
+import { Servers } from './servers';
 
 /** Somebody chooses a folder. */
 export interface Choosing {
   readonly place: string;
   readonly done: (place: string) => void;
+  /** Also folders of servers. */
+  readonly far: boolean;
 }
 
 export interface Place {
@@ -18,6 +21,7 @@ export interface Place {
 @Injectable({ providedIn: 'root' })
 export class Places {
   private readonly link = inject(Connection);
+  private readonly servers = inject(Servers);
   readonly choosing = signal<Choosing | null>(null);
   private readonly inside = signal<readonly Place[]>([]);
   private readonly more = signal<readonly Place[]>([]);
@@ -43,8 +47,9 @@ export class Places {
     this.inside.set(found.flat());
   }
 
-  /** The folder of an open file; from then on it is in the list. */
+  /** The folder of an open file; from then on it is in the list. What comes from a server goes to this computer. */
   beside(f: OpenFile): string {
+    if (f.far) return '0:';
     const at = f.path.lastIndexOf('/');
     const key = `${f.folder}:${at < 0 ? '' : f.path.slice(0, at)}`;
     if (!untracked(this.all).some((p) => p.key === key)) this.more.update((all) => [...all, { key, name: f.place }]);
@@ -52,13 +57,13 @@ export class Places {
   }
 
   /** Asks for a folder, also for one far below. */
-  choose(place: string, done: (place: string) => void): void {
-    this.choosing.set({ place, done });
+  choose(place: string, done: (place: string) => void, far = false): void {
+    this.choosing.set({ place, done, far });
   }
 
   nameOf(key: string): string {
     const at = key.indexOf(':');
-    const name = this.link.folders()[Number(key.slice(0, at))] ?? '';
+    const name = this.servers.nameOf(Number(key.slice(0, at)));
     return at + 1 < key.length ? `${name}/${key.slice(at + 1)}` : name;
   }
 

@@ -8,6 +8,7 @@ import { CodeTab } from './code-tab';
 import { Edits } from './edits';
 import { Files, OpenFile } from './files';
 import { Jobs } from './jobs';
+import { Servers } from './servers';
 
 export type PageName = 'rows' | 'columns' | 'rules' | 'storage';
 
@@ -47,7 +48,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'import' | 'export' | 'jobs';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'import' | 'export' | 'jobs' | 'server';
 
 export interface Question {
   readonly title: string;
@@ -66,6 +67,7 @@ export class Workspace {
   private readonly link = inject(Connection);
   readonly files = inject(Files);
   private readonly jobs = inject(Jobs);
+  private readonly servers = inject(Servers);
   readonly tabs = signal<readonly Tab[]>([]);
   readonly now = signal<Tab | null>(null);
   readonly tables = computed(() => this.tabs().filter((t) => t instanceof TableTab));
@@ -103,11 +105,14 @@ export class Workspace {
     if (this.link.state() === 'connecting') return 'connecting';
     if (this.link.state() !== 'ready') return 'no connection';
     if (this.files.busy()) return 'opening';
+    const lost = this.now()?.file ?? this.files.active();
+    if (lost?.far && !lost.no()) return `no connection to ${lost.folderName}`;
     const t = this.tab();
     if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
     if (this.area() === 'overview') return this.files.active()?.name ?? 'no file';
     if (this.area() === 'import') return 'import';
     if (this.area() === 'export') return 'export';
+    if (this.area() === 'server') return this.servers.editing() ? 'change a server' : 'add a server: not added yet';
     if (this.area() === 'new-table') return 'new table: not created yet';
     if (this.area() !== 'work' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
     if (t.gone()) return `${t.name}: not there any more`;
@@ -135,9 +140,12 @@ export class Workspace {
       if (this.link.epoch() < 2) return;
       untracked(() => {
         for (const t of this.tables()) t.rows.pause();
-        void this.files.reopen();
+        void this.files.reopen(this.files.open());
       });
     });
+    this.files.lost = (f) => {
+      for (const t of this.tables()) if (t.file === f) t.rows.pause();
+    };
   }
 
   private fill(t: TableTab): void {
@@ -310,6 +318,18 @@ export class Workspace {
   showFile(folder: number, path: string): void {
     this.marked.set({ folder, path });
     this.area.set('files');
+  }
+
+  /** The files of a server, on the page "Files and servers". */
+  readonly far = signal(0);
+  showServer(no: number): void {
+    this.far.set(no);
+    this.area.set('files');
+  }
+
+  addServer(): void {
+    this.servers.editing.set(null);
+    this.area.set('server');
   }
 
   home(): void {

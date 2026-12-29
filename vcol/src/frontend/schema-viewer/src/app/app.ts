@@ -17,6 +17,7 @@ import { OverviewPage } from './views/overview-page';
 import { NewTable } from './views/new-table';
 import { QuestionWindow } from './views/question';
 import { RenameWindow } from './views/rename';
+import { PasswordWindow, ServerPage } from './views/server-page';
 import { StartPage } from './views/start-page';
 import { TablePage } from './views/table-page';
 import { ApprovalPage } from './views/approval-page';
@@ -29,11 +30,13 @@ import { Exports } from './state/exports';
 import { Imports } from './state/imports';
 import { Jobs } from './state/jobs';
 import { Queries } from './state/queries';
+import { Servers } from './state/servers';
 import { Connection } from './wire/connection';
+import { SERVER } from './wire/messages';
 
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, StartPage, TablePage],
+  imports: [ApprovalPage, Bottom, CallingWindow, CodePage, LiveList, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
     <v-top-bar />
@@ -63,6 +66,17 @@ import { Connection } from './wire/connection';
             <button type="button" class="button" (click)="link.retry()">Try now</button>
           </div>
         }
+        @if (cut(); as s) {
+          <div class="notice" role="alert">
+            <p><b>No connection to {{ s.name }}.</b> {{ cutWords() }}</p>
+            @if (s.state === S.LOST) {
+              <button type="button" class="button" (click)="servers.connect(s)">Try now</button>
+              <button type="button" class="button" (click)="servers.leave(s)">Disconnect</button>
+            } @else if (s.state !== S.COMES) {
+              <button type="button" class="button" (click)="servers.connect(s)">{{ s.state === S.LOCKED ? 'Password' : 'Connect' }}</button>
+            }
+          </div>
+        }
         @if (work.note(); as n) {
           <div class="notice" role="alert">
             <p>{{ n }}</p>
@@ -77,6 +91,8 @@ import { Connection } from './wire/connection';
           </div>
         } @else if (work.area() === 'files') {
           <v-files-page />
+        } @else if (work.area() === 'server') {
+          <v-server-page />
         } @else if (work.area() === 'new-file') {
           <v-new-file />
         } @else if (work.area() === 'approval' && work.files.active()) {
@@ -130,6 +146,7 @@ import { Connection } from './wire/connection';
     <v-rename-program />
     <v-calling />
     <v-folder />
+    <v-password />
   `,
 })
 export class App {
@@ -139,6 +156,25 @@ export class App {
   protected readonly code = inject(Code);
   protected readonly queries = inject(Queries);
   private readonly jobs = inject(Jobs);
+  protected readonly servers = inject(Servers);
+  protected readonly S = SERVER;
+  /** The server of what is shown, when there is no connection to it. */
+  protected readonly cut = computed(() => {
+    const f = this.work.area() === 'work' ? (this.work.now()?.file ?? this.work.files.active()) : this.work.files.active();
+    if (!f?.far || !this.link.ready() || this.work.area() === 'server' || this.work.area() === 'files') return null;
+    const s = this.servers.of(f.folder);
+    return s && s.state !== SERVER.READY ? s : null;
+  });
+  protected readonly cutWords = computed(() => {
+    const s = this.cut();
+    if (!s) return '';
+    const t = this.work.tab();
+    const n = t?.edits.count() ?? 0;
+    const kept = n ? ` Your ${plural(n, 'change')} ${n === 1 ? 'is' : 'are'} kept here.` : '';
+    const wait = Math.ceil((s.retryAt - this.now()) / 1000);
+    const next = s.state === SERVER.COMES ? 'Connecting.' : s.state !== SERVER.LOST ? s.text : `Trying again${wait > 0 ? ` in ${plural(wait, 'second')}` : ''}, attempt ${s.attempt}.`;
+    return `${next}${t ? ' You see the rows as they were.' : ''}${kept}`;
+  });
   protected readonly side = SIDE;
   private readonly top = viewChild.required(TopBar);
   private readonly now = signal(Date.now());
@@ -165,10 +201,11 @@ export class App {
     this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {
       this.link.retryAt();
+      this.cut();
       this.now.set(Date.now());
     });
     const clock = setInterval(() => {
-      if (this.link.state() === 'lost') this.now.set(Date.now());
+      if (this.link.state() === 'lost' || this.cut()) this.now.set(Date.now());
     }, 500);
     inject(DestroyRef).onDestroy(() => clearInterval(clock));
   }

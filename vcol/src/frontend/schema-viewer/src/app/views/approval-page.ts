@@ -46,7 +46,7 @@ const GROUPS = { changed: 'Changed', new: 'New', gone: 'Gone', same: 'No change'
         <span class="mid">{{ viewedCount() }} of {{ all().length }} viewed</span>
       }
       <button type="button" class="button" (click)="work.home()">{{ approved() ? 'Close' : 'Not now' }}</button>
-      @if (!approved()) {
+      @if (!approved() && !state()?.file?.far) {
         <button type="button" class="button main" [disabled]="!state() || busy() || !link.ready()" (click)="approve()">{{ known() ? 'Approve this state' : 'Approve all ' + all().length }}</button>
       }
     </div>
@@ -140,6 +140,7 @@ export class ApprovalPage {
   protected readonly sentence = computed(() => {
     const s = this.state();
     if (!s) return '';
+    if (s.file.far) return `These programs belong to ${s.file.folderName}. They are changed and approved on that computer; here they can only be read.`;
     const n = (k: Shown['state']): number => this.all().filter((x) => x.state === k).length;
     if (s.changes.approved) return `The programs of ${qvcol(s.file)} are approved on this computer.`;
     if (!s.changes.known) return `${qvcol(s.file)} was made elsewhere. Read what its programs do. Until you approve, none runs, and tables with triggers cannot be changed.`;

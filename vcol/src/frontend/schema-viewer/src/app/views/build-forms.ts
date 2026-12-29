@@ -48,7 +48,7 @@ const same = (a: Draft | null, b: Draft | null): boolean => JSON.stringify(a) ==
       <p class="bad-text" role="alert">{{ p }}</p>
     }
     <div class="form-foot">
-      <button type="button" class="button main" [disabled]="!command().sql.length || busy() || !link.ready()" (click)="run()">{{ now() ? 'Change' : 'Add' }}</button>
+      <button type="button" class="button main" [disabled]="!command().sql.length || busy() || !work.files.up(tab().file)" (click)="run()">{{ now() ? 'Change' : 'Add' }}</button>
       <button type="button" class="button" (click)="work.form.set(null)">Cancel</button>
     </div>
   `,
@@ -158,7 +158,7 @@ export class ColumnForm {
       <p class="bad-text" role="alert">{{ p }}</p>
     }
     <div class="form-foot">
-      <button type="button" class="button main" [disabled]="!command().sql || busy() || !link.ready()" (click)="run()">Add</button>
+      <button type="button" class="button main" [disabled]="!command().sql || busy() || !work.files.up(tab().file)" (click)="run()">Add</button>
       <button type="button" class="button" (click)="work.form.set(null)">Cancel</button>
     </div>
   `,

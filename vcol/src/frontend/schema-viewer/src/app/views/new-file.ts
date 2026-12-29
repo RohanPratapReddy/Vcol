@@ -17,7 +17,7 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
         <span>Folder</span>
         <span class="file-row">
           <span class="field file-name" [title]="places.nameOf(place())">{{ places.nameOf(place()) }}</span>
-          <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(place(), place.set.bind(place))">Choose</button>
+          <button type="button" class="button" aria-label="Choose a folder" [disabled]="!link.ready()" (click)="places.choose(place(), place.set.bind(place), true)">Choose</button>
         </span>
       </div>
       <small>A file that is already there is never replaced.</small>

@@ -145,9 +145,9 @@ import { ValuePane } from './value-pane';
               </dl>
             }
             <div class="storage-foot">
-              <button type="button" class="button" [disabled]="!link.ready()" (click)="exports.backUp(tab().file)">Back up</button>
-              <button type="button" class="button" [disabled]="busy() !== null || !link.ready()" (click)="give()">Give space back</button>
-              <button type="button" class="button" [disabled]="busy() !== null || !link.ready()" (click)="verify()">Check every byte</button>
+              <button type="button" class="button" [disabled]="!work.files.up(tab().file)" (click)="exports.backUp(tab().file)">Back up</button>
+              <button type="button" class="button" [disabled]="busy() !== null || !work.files.up(tab().file)" (click)="give()">Give space back</button>
+              <button type="button" class="button" [disabled]="busy() !== null || !work.files.up(tab().file)" (click)="verify()">Check every byte</button>
               <button type="button" class="button" disabled [title]="later">History</button>
             </div>
             @if (busy() ?? said(); as s) {

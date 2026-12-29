@@ -1,10 +1,12 @@
 import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { Places } from '../state/places';
+import { FAR, Servers } from '../state/servers';
 import { Dialog } from '../ui/dialog';
 import { Icon } from '../ui/icon';
 import { Connection, VcolError, messageOf } from '../wire/connection';
+import { SERVER } from '../wire/messages';
 
-/** Chooses a folder. Only those that `vcol app` was started with can be reached, and what lies below them. */
+/** Chooses a folder. Only those that `vcol app` was started with can be reached, those of servers, and what lies below them. */
 @Component({
   selector: 'v-folder',
   imports: [Dialog, Icon],
@@ -27,7 +29,7 @@ import { Connection, VcolError, messageOf } from '../wire/connection';
         }
         <ul class="folder-list" [attr.aria-busy]="busy()">
           @for (f of inside(); track f.key) {
-            <li><button type="button" class="link" (click)="go(f.key)"><v-icon name="open" />{{ f.name }}</button></li>
+            <li><button type="button" class="link" (click)="go(f.key)"><v-icon [name]="f.far ? 'server' : 'open'" />{{ f.name }}</button></li>
           } @empty {
             <li class="mid">{{ busy() ? 'Looking' : 'No folders in here.' }}</li>
           }
@@ -43,12 +45,16 @@ import { Connection, VcolError, messageOf } from '../wire/connection';
 export class FolderWindow {
   protected readonly places = inject(Places);
   private readonly link = inject(Connection);
+  private readonly servers = inject(Servers);
   /** null: above the folders of the service. */
   protected readonly at = signal<string | null>(null);
-  protected readonly inside = signal<readonly { readonly key: string; readonly name: string }[]>([]);
+  protected readonly inside = signal<readonly { readonly key: string; readonly name: string; readonly far?: boolean }[]>([]);
   protected readonly busy = signal(false);
   protected readonly problem = signal<string | null>(null);
-  protected readonly roots = computed(() => this.link.folders().map((name, k) => ({ key: `${k}:`, name })));
+  protected readonly roots = computed(() => [
+    ...this.link.folders().map((name, k) => ({ key: `${k}:`, name })),
+    ...(this.places.choosing()?.far ? this.servers.all().filter((s) => s.state !== SERVER.READY || s.rights.includes('w')).map((s) => ({ key: `${FAR + s.no}:`, name: s.name, far: true })) : []),
+  ]);
   protected readonly crumbs = computed(() => {
     const key = this.at();
     if (key === null) return [];
@@ -78,7 +84,7 @@ export class FolderWindow {
       if (turn !== this.turn) return;
       this.inside.set(found.filter((e) => e.folder).map((e) => ({ key: `${to.folder}:${e.path}`, name: e.path.slice(e.path.lastIndexOf('/') + 1) })).sort((a, b) => a.name.localeCompare(b.name)));
     } catch (e) {
-      if (turn === this.turn) this.problem.set(e instanceof VcolError && e.quiet ? 'No connection to the service.' : messageOf(e));
+      if (turn === this.turn) this.problem.set(e instanceof VcolError && e.quiet && !e.sure ? 'No connection to the service.' : messageOf(e));
     } finally {
       if (turn === this.turn) this.busy.set(false);
     }

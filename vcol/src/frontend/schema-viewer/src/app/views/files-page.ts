@@ -1,9 +1,12 @@
 import { Component, DestroyRef, ElementRef, Injector, afterNextRender, computed, effect, inject, signal, untracked } from '@angular/core';
-import { size, when } from '../data/format';
+import { NgTemplateOutlet } from '@angular/common';
+import { plural, size, when } from '../data/format';
+import { FAR, Server, Servers, rightWords, stateWords } from '../state/servers';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
+import { Menu, MenuItem } from '../ui/menu';
 import { Connection, VcolError, messageOf } from '../wire/connection';
-import type { Entry } from '../wire/messages';
+import { Entry, SERVER } from '../wire/messages';
 
 interface Shelf {
   readonly folder: number;
@@ -20,11 +23,18 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 /** The files below the folders that `vcol app` was started with. Others cannot be reached from a page. */
 @Component({
   selector: 'v-files-page',
-  imports: [Icon],
+  imports: [Icon, Menu, NgTemplateOutlet],
   host: { class: 'files-page' },
   template: `
-    <h1>Files</h1>
+    <h1>Files and servers</h1>
+    <div class="files-head">
+      <button type="button" class="button" (click)="work.area.set('new-file')">New file</button>
+      <button type="button" class="button" (click)="work.addServer()">Add server</button>
+    </div>
     @for (s of shelves(); track s.folder) {
+      @if (s.folder >= FAR && $first === false && shelves()[$index - 1]!.folder < FAR) {
+        <ng-container *ngTemplateOutlet="table" />
+      }
       <h2 class="crumbs">
         <button type="button" [disabled]="!s.path" (click)="go(s.folder, '')">{{ s.name }}</button>
         @for (c of crumbs(s); track c.path) {
@@ -59,11 +69,48 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
         <p>There is no {{ s.all ? '' : '.vcol ' }}file here.</p>
       }
     }
+    @if (!far()) {
+      <ng-container *ngTemplateOutlet="table" />
+    }
+    <ng-template #table>
+      @if (servers.all().length) {
+        <h2 class="servers-title">Servers</h2>
+        <table class="lines files">
+          <thead><tr><th>Name</th><th>Address</th><th>State</th><th>You may</th><th>Last used</th><th><span class="unseen">Commands</span></th></tr></thead>
+          <tbody>
+            @for (s of servers.all(); track s.no) {
+              <tr [attr.aria-current]="s.no === far() ? 'true' : null">
+                <td><button type="button" class="link" [attr.aria-expanded]="s.no === far()" (click)="show(s)"><v-icon name="server" />{{ s.name }}</button></td>
+                <td>{{ s.hidden ? 'IP address hidden' : s.address }}</td>
+                <td [class.good-text]="s.state === S.READY" [class.warn-text]="s.state >= S.LOST" [title]="s.text">{{ words(s) }}</td>
+                <td>{{ rights(s) }}</td>
+                <td>{{ s.used ? timeOf(s.used) : 'never' }}</td>
+                <td class="row-end">
+                  <span class="anchor">
+                    <button type="button" class="plain small" [title]="'Commands of ' + s.name" [attr.aria-label]="'Commands of ' + s.name" aria-haspopup="menu" [attr.aria-expanded]="menu() === s.no" (click)="menu.set(menu() === s.no ? 0 : s.no)"><v-icon name="more" /></button>
+                    @if (menu() === s.no) {
+                      <v-menu [items]="items(s)" (closed)="menu.set(0)" />
+                    }
+                  </span>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      }
+    </ng-template>
     <p class="files-note">Only the folders that vcol app was started with are shown. For others: vcol app FOLDER</p>
   `,
 })
 export class FilesPage {
-  private readonly work = inject(Workspace);
+  protected readonly work = inject(Workspace);
+  protected readonly servers = inject(Servers);
+  protected readonly S = SERVER;
+  protected readonly FAR = FAR;
+  protected readonly far = this.work.far;
+  protected readonly menu = signal(0);
+  protected readonly words = stateWords;
+  protected readonly rights = rightWords;
   private readonly link = inject(Connection);
   protected readonly shelves = signal<readonly Shelf[]>([]);
   protected readonly opened = computed(() => new Set(this.work.files.open().map((f) => f.key)));
@@ -82,6 +129,20 @@ export class FilesPage {
       const m = this.work.marked();
       if (m && this.link.ready()) untracked(() => void this.find(m.folder, m.path));
     });
+    // the files of one server; asking for them connects it
+    effect(() => {
+      const s = this.servers.all().find((x) => x.no === this.far());
+      const state = s?.state;
+      const name = s?.name;
+      if (!this.link.ready() || !this.servers.loaded()) return;
+      untracked(() => {
+        this.shelves.update((all) => all.filter((x) => x.folder < FAR || (s && x.folder === FAR + s.no)));
+        if (!s || !name) return;
+        const here = this.shelves().find((x) => x.folder === FAR + s.no);
+        if (state === SERVER.READY || (!here && state === SERVER.OFF)) void this.go(FAR + s.no, here?.path ?? '');
+        else this.put({ folder: FAR + s.no, name, path: here?.path ?? '', entries: here?.entries ?? [], problem: state === SERVER.COMES ? 'Connecting.' : (s.text || `Not connected to ${name}.`), all: false });
+      });
+    });
     effect(() => {
       this.link.epoch();
       if (!this.link.ready()) return;
@@ -91,6 +152,46 @@ export class FilesPage {
         for (const [k] of this.link.folders().entries()) if (k !== marked) void this.go(k, before.find((s) => s.folder === k)?.path ?? '');
       });
     });
+  }
+
+  protected items(s: Server): readonly MenuItem[] {
+    const on = s.state === SERVER.READY || s.state === SERVER.COMES || s.state === SERVER.LOST;
+    return [
+      on ? { label: 'Disconnect', run: () => this.servers.leave(s) } : { label: 'Connect', run: () => this.servers.connect(s) },
+      { label: 'Change', line: true, run: () => {
+        this.servers.editing.set(s);
+        this.work.area.set('server');
+      } },
+      { label: 'Remove', run: () => this.remove(s) },
+    ];
+  }
+
+  private remove(s: Server): void {
+    const open = this.work.files.open().filter((f) => f.folder === FAR + s.no);
+    if (open.length) {
+      this.work.note.set(`${plural(open.length, 'file')} of ${s.name} ${open.length === 1 ? 'is' : 'are'} open. Close ${open.length === 1 ? 'it' : 'them'} first.`);
+      return;
+    }
+    this.work.asking.set({
+      title: `Remove ${s.name} from the list?`,
+      text: 'Its files stay as they are, and so does your key. To connect again, you add it once more.',
+      yes: 'Remove',
+      run: async () => {
+        try {
+          await this.link.server('remove', s.no);
+          if (this.far() === s.no) this.far.set(0);
+          await this.servers.load();
+          return null;
+        } catch (e) {
+          return messageOf(e);
+        }
+      },
+    });
+  }
+
+  protected show(s: Server): void {
+    if (s.state === SERVER.LOCKED) this.servers.asking.set(s);
+    this.far.set(this.far() === s.no ? 0 : s.no);
   }
 
   protected crumbs(s: Shelf): { name: string; path: string }[] {
@@ -111,10 +212,15 @@ export class FilesPage {
       entries = [...(await this.link.list(folder, path, all))].sort((a, b) => Number(b.folder) - Number(a.folder) || a.path.localeCompare(b.path));
     } catch (e) {
       if (e instanceof VcolError && e.quiet) return;
+      if (folder >= FAR && this.servers.of(folder)?.state !== SERVER.READY) return; // its state says why
       problem = messageOf(e);
     }
-    const shelf: Shelf = { folder, name: this.link.folders()[folder] ?? '', path, entries, problem, all };
-    this.shelves.update((all) => [...all.filter((s) => s.folder !== folder), shelf].sort((a, b) => a.folder - b.folder));
+    if (folder >= FAR && folder !== FAR + this.far()) return;
+    this.put({ folder, name: this.servers.nameOf(folder), path, entries, problem, all });
+  }
+
+  private put(shelf: Shelf): void {
+    this.shelves.update((all) => [...all.filter((s) => s.folder !== shelf.folder), shelf].sort((a, b) => a.folder - b.folder));
   }
 
   protected async open(folder: number, path: string): Promise<void> {

@@ -1,6 +1,7 @@
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, effect, inject, signal, untracked } from '@angular/core';
 import { Answer, CODE, Connection, VcolError, messageOf } from '../wire/connection';
-import { Changed, DO, DoNumber, Param, T } from '../wire/messages';
+import { Changed, DO, DoNumber, Param, SERVER, T } from '../wire/messages';
+import { FAR, Servers } from './servers';
 import type { ProgramInfo } from '../data/code';
 import type { DatabaseInfo, TableInfo } from '../data/schema';
 
@@ -39,10 +40,19 @@ export class OpenFile {
   constructor(
     readonly folder: number,
     readonly path: string,
-    readonly folderName: string,
+    private readonly naming: () => string,
   ) {
     this.key = `${folder}:${path}`;
     this.name = path.slice(path.lastIndexOf('/') + 1);
+  }
+
+  /** It lies on a server, so its programs belong to that computer, and what is exported comes to this one. */
+  get far(): boolean {
+    return this.folder >= FAR;
+  }
+
+  get folderName(): string {
+    return this.naming();
   }
 
   /** The folder as the person knows it; the service never gives whole paths. */
@@ -65,6 +75,7 @@ export type Listener = (file: OpenFile, changed: Changed | null) => void;
 @Injectable({ providedIn: 'root' })
 export class Files {
   private readonly link = inject(Connection);
+  private readonly servers = inject(Servers);
   readonly open = signal<readonly OpenFile[]>([]);
   readonly active = signal<OpenFile | null>(null);
   readonly busy = signal(false);
@@ -77,6 +88,16 @@ export class Files {
     this.link.onChanged((c) => {
       const f = this.open().find((x) => x.no() === c.file);
       if (f) void this.refresh(f, c);
+    });
+    // a server that is gone takes the numbers of its files with it; when it is back they are opened again
+    effect(() => {
+      for (const s of this.servers.all()) {
+        const mine = this.open().filter((f) => f.folder === FAR + s.no);
+        untracked(() => {
+          if (s.state === SERVER.READY) void this.reopen(mine.filter((f) => !f.no()));
+          else for (const f of mine) if (f.no() && !this.opening.has(f)) this.lose(f);
+        });
+      }
     });
     const again = (): void => void this.lookAtPrograms().finally(() => setTimeout(again, 2000));
     setTimeout(again, 2000);
@@ -91,6 +112,26 @@ export class Files {
     });
   }
 
+  /** Called when the connection to the server of a file is gone. */
+  lost: (f: OpenFile) => void = () => undefined;
+  private readonly opening = new Set<OpenFile>();
+
+  private lose(f: OpenFile): void {
+    f.no.set(0);
+    this.lost(f);
+  }
+
+  /** Whether something can be asked there now: there is a connection, and to its server as well. */
+  up(f: OpenFile | null | undefined): boolean {
+    return this.link.ready() && !!f?.no();
+  }
+
+  /** Why its rows cannot be changed by this person; null: they can. */
+  reading(f: OpenFile): string | null {
+    const s = this.servers.of(f.folder);
+    return s?.rights && !s.rights.includes('w') ? `Your key may only read on ${s.name}.` : null;
+  }
+
   listen(f: Listener): void {
     this.listeners.add(f);
   }
@@ -101,7 +142,7 @@ export class Files {
   change<R>(f: OpenFile, database: string, work: (run: Run) => Promise<R>): Promise<R> {
     const turn = (this.changing.get(f.key) ?? Promise.resolve()).then(() => {
       const no = f.no();
-      if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.');
+      if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.', [], true);
       return work((sql, params = []) => this.link.query(no, sql, { params, database, change: true }));
     });
     this.changing.set(f.key, turn.catch(() => undefined));
@@ -150,7 +191,7 @@ export class Files {
       this.active.set(there);
       return there;
     }
-    const f = new OpenFile(folder, path, this.link.folders()[folder] ?? '');
+    const f = new OpenFile(folder, path, () => this.servers.nameOf(folder));
     this.busy.set(true);
     try {
       await this.connect(f, create);
@@ -175,16 +216,20 @@ export class Files {
     f.no.set(0);
   }
 
-  /** After a new connection the service knows none of the files any more. */
-  async reopen(): Promise<void> {
+  /** After a new connection the other side knows none of these files any more. */
+  async reopen(files: readonly OpenFile[]): Promise<void> {
     await Promise.all(
-      this.open().map(async (f) => {
+      files.map(async (f) => {
+        if (this.opening.has(f)) return;
+        this.opening.add(f);
         f.no.set(0);
         try {
           await this.connect(f);
           this.tell(f, null);
         } catch (e) {
           if (!(e instanceof VcolError && e.quiet)) f.problem.set(messageOf(e));
+        } finally {
+          this.opening.delete(f);
         }
       }),
     );
@@ -251,7 +296,7 @@ export class Files {
   /** A question about commands or programs, asked in one of the databases. The two are sent together, so nothing comes between them. */
   async within<R>(f: OpenFile, database: string, what: DoNumber, a?: string, b?: string): Promise<R | null> {
     const no = f.no();
-    if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.');
+    if (!no) throw new VcolError(CODE.LOST, 'No connection to the service.', [], true);
     const [, said] = await Promise.all([database ? this.link.do(no, DO.USE, database) : null, this.link.do<R>(no, what, a, b === undefined ? {} : { b })]);
     return said;
   }
@@ -288,6 +333,7 @@ export class Files {
       if (!this.open().includes(f)) return; // closed meanwhile
       try {
         if (f.no()) await this.load(f);
+        else if (this.opening.has(f) || (f.far && this.servers.of(f.folder)?.state !== SERVER.READY)) return;
         else await this.connect(f); // it could not be opened again before
         this.tell(f, changed);
       } catch (e) {

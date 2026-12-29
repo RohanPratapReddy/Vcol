@@ -302,6 +302,18 @@
   padding-left: 38px;
 }
 
+.level-4 {
+  padding-left: 48px;
+}
+
+.side-note.good-text {
+  color: var(--text);
+}
+
+.side-note.warn-text {
+  color: var(--warn);
+}
+
 .side-fold {
   display: inline-flex;
   flex: none;

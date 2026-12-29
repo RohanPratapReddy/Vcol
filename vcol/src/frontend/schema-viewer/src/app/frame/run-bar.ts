@@ -29,8 +29,8 @@ interface Later {
     <button type="button" class="boxed" title="Open (Ctrl+O)" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
     <button type="button" class="boxed" title="Save (Ctrl+S)" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
     <button type="button" class="boxed" [title]="'Save as: ' + later" aria-label="Save as" disabled><v-icon name="save-as" /></button>
-    <button type="button" class="boxed" title="Export (same place and format as last time)" aria-label="Export" [disabled]="!work.files.active() || !link.ready()" (click)="exports.again()"><v-icon name="export" /></button>
-    <button type="button" class="boxed" title="Export as" aria-label="Export as" [disabled]="!work.files.active() || !link.ready()" (click)="exports.open()"><v-icon name="export-as" /></button>
+    <button type="button" class="boxed" title="Export (same place and format as last time)" aria-label="Export" [disabled]="!work.files.up(work.files.active())" (click)="exports.again()"><v-icon name="export" /></button>
+    <button type="button" class="boxed" title="Export as" aria-label="Export as" [disabled]="!work.files.up(work.files.active())" (click)="exports.open()"><v-icon name="export-as" /></button>
     @if (code.tab()) {
       <span class="bar-line"></span>
       <div class="anchor split">
@@ -115,7 +115,7 @@ interface Later {
           }
         }
       </div>
-      <button type="button" class="boxed" title="Import" aria-label="Import" [disabled]="!work.files.active() || !link.ready()" (click)="imports.open(into())"><v-icon name="import" /></button>
+      <button type="button" class="boxed" title="Import" aria-label="Import" [disabled]="!work.files.up(work.files.active())" (click)="imports.open(into())"><v-icon name="import" /></button>
       <button type="button" class="boxed" title="Query" aria-label="Query" [disabled]="!work.files.active()" (click)="query()"><v-icon name="query" /></button>
     }
   `,
@@ -129,7 +129,7 @@ export class RunBar {
   /** What can be added and taken away on the page that is shown. */
   protected readonly build = computed<readonly (Later & { run?: (() => void) | undefined })[]>(() => {
     const t = this.work.tab();
-    const no = !t || t.gone() || !!t.edits.table() || !this.link.ready();
+    const no = !t || t.gone() || !!t.edits.table() || !this.work.files.up(t.file);
     const line = t && !no ? t.line() : -1;
     if (t?.page() === 'columns') {
       const c = t.info()?.columns[line]?.name;

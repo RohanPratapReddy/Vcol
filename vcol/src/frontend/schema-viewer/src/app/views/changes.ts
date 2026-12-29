@@ -156,7 +156,7 @@ export class ConflictWindow {
     }
     @if (e.count()) {
       <button type="button" class="button" [disabled]="e.saving() || !!e.unsure().length" (click)="e.discard()">Discard</button>
-      <button type="button" class="button main" title="Ctrl+S" [disabled]="e.saving() || !link.ready()" (click)="e.save()">Save {{ changes() }}</button>
+      <button type="button" class="button main" title="Ctrl+S" [disabled]="e.saving() || !work.files.up(tab().file)" (click)="e.save()">Save {{ changes() }}</button>
     }
   `,
 })
@@ -167,7 +167,7 @@ export class SaveBar {
   protected readonly changes = computed(() => plural(this.tab().edits.count(), 'change'));
   protected readonly words = computed(() => {
     const e = this.tab().edits;
-    if (!this.link.ready()) return `${this.changes()} ${e.count() === 1 ? 'waits' : 'wait'} for the connection`;
+    if (!this.work.files.up(this.tab().file)) return `${this.changes()} ${e.count() === 1 ? 'waits' : 'wait'} for the connection`;
     return e.refused().length ? `${this.changes()} not saved, ${count(e.refused().length)} refused` : e.words();
   });
 }

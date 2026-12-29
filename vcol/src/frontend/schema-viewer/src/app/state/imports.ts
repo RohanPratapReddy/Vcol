@@ -102,6 +102,8 @@ export class ImportDraft {
   /** Its number in the service, and in which connection. */
   take = 0;
   epoch = 0;
+  /** The file had this number then; it gets another one when the connection to its server was broken. */
+  no = 0;
   stop = new AbortController();
   readonly dump = computed(() => this.found()?.format === 'dump');
   readonly target = computed(() => this.file.table(this.database(), this.table()) ?? null);
@@ -202,7 +204,7 @@ export class Imports {
   private forget(d: ImportDraft): void {
     if (d.running()) return; // its job needs the file
     d.stop.abort();
-    if (d.take && d.epoch === this.link.epoch() && d.file.no()) this.link.leave(d.file.no(), d.take);
+    if (d.take && d.epoch === this.link.epoch() && d.no === d.file.no()) this.link.leave(d.file.no(), d.take);
     d.take = 0;
   }
 
@@ -280,13 +282,15 @@ export class Imports {
   /** The service has it only for one connection. */
   private async send(d: ImportDraft, stop: AbortSignal, on: (done: number, all: number) => void): Promise<void> {
     const source = d.source();
-    if (!source || !d.file.no()) throw new VcolError(CODE.LOST, 'No connection to the service.');
-    if (d.take && d.epoch === this.link.epoch()) return;
+    if (!source || !d.file.no()) throw new VcolError(CODE.LOST, 'No connection.', [], true);
+    const no = d.file.no();
+    if (d.take && d.epoch === this.link.epoch() && d.no === no) return;
     const epoch = this.link.epoch();
     on(0, source.size);
     const take = await this.link.take(d.file.no(), source, stop, (n) => on(n, source.size));
     d.take = take;
     d.epoch = epoch;
+    d.no = no;
   }
 
   /** The columns of the file to those of the same name. */

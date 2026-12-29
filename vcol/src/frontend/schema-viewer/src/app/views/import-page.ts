@@ -45,8 +45,8 @@ function lost(report: Found['report']): string[] {
           <span id="import-file">File</span>
           <span class="file-row">
             <span class="field file-name" [class.mid]="!d.source()">{{ d.source()?.name ?? 'Choose a file, or drop it here' }}</span>
-            <button type="button" class="button" [disabled]="d.running() || !link.ready()" (click)="pick.click()">Choose</button>
-            <button type="button" class="button" title="A folder of mongodump" [disabled]="d.running() || !link.ready()" (click)="folder.click()">Folder</button>
+            <button type="button" class="button" [disabled]="d.running() || !work.files.up(d.file)" (click)="pick.click()">Choose</button>
+            <button type="button" class="button" title="A folder of mongodump" [disabled]="d.running() || !work.files.up(d.file)" (click)="folder.click()">Folder</button>
           </span>
           <input #pick class="unseen" type="file" tabindex="-1" aria-labelledby="import-file" (change)="chosen(d, pick)" />
         </div>
@@ -253,7 +253,7 @@ export class ImportPage {
   });
   protected readonly ready = computed(() => {
     const d = this.d();
-    if (!d?.found() || d.busy() || d.running() || !this.link.ready() || this.twice()) return false;
+    if (!d?.found() || d.busy() || d.running() || !this.work.files.up(d.file) || this.twice()) return false;
     if (d.dump()) return (d.databases().length > 1 || !!d.name().trim()) && this.dumped().length > 0;
     return d.ways().some((w) => w.to) && (d.into() === 'new' ? !!d.name().trim() : !!d.target());
   });
@@ -327,7 +327,7 @@ export class ImportPage {
     if (!f) return;
     e.preventDefault();
     const d = this.d();
-    if (!d || d.running() || !this.link.ready()) return;
+    if (!d || d.running() || !this.work.files.up(d.file)) return;
     if (entry?.isDirectory) void below(entry as FileSystemDirectoryEntry).then((files) => this.imports.folder(d, entry.name, files), (x: unknown) => d.problem.set(`This folder cannot be read: ${messageOf(x)}`));
     else void this.imports.choose(d, oneFile(f));
   }

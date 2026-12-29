@@ -197,6 +197,8 @@ export class Edits {
     if (this.t.isView) return 'A view shows rows of other tables. Change them there.';
     const info = this.t.info();
     if (!info) return 'The table is not there any more.';
+    const reading = this.files.reading(this.t.file);
+    if (reading) return reading;
     if (info.read_only) return `This table can only be read here: ${info.read_only}`;
     if (this.unsure().length) return UNSURE;
     return this.saving() ? 'The changes are being saved.' : null;
@@ -359,7 +361,7 @@ export class Edits {
       this.note.set(`Nothing was saved: ${this.typing()}`);
       return;
     }
-    if (!this.link.ready()) {
+    if (!this.files.up(this.t.file)) {
       this.note.set('Without a connection nothing can be saved. The changes are kept here.');
       return;
     }
@@ -448,6 +450,7 @@ export class Edits {
         return true;
       } catch (e) {
         if (!(e instanceof VcolError)) throw e;
+        if (e.sure) throw e; // the other side knows that it was not done
         if (e.quiet) {
           this.unsure.set(list);
           this.note.set('The connection was lost while saving. As soon as it is back, the rows show whether the changes arrived.');

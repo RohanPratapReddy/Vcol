@@ -1,11 +1,14 @@
 import { Component, ElementRef, computed, inject, signal } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { count, plural } from '../data/format';
 import { OpenFile } from '../state/files';
 import { Prefs } from '../state/prefs';
+import { FAR, Servers, stateWords } from '../state/servers';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 import type { IconName } from '../ui/icons';
 import { VcolError, messageOf } from '../wire/connection';
+import { SERVER } from '../wire/messages';
 import { ProgramsList } from './programs-list';
 
 interface Line {
@@ -19,13 +22,14 @@ interface Line {
   readonly open: boolean | null;
   readonly table: boolean;
   readonly chosen: boolean;
+  readonly look?: 'good' | 'warn' | '';
   readonly pick: () => void;
 }
 
 /** The left pane: files, databases, tables. */
 @Component({
   selector: 'v-side-pane',
-  imports: [Icon, ProgramsList],
+  imports: [Icon, NgTemplateOutlet, ProgramsList],
   host: { class: 'side-pane', role: 'navigation', '[attr.aria-label]': "work.side() === 'programs' ? 'Programs' : 'Databases'" },
   template: `
     <div class="side-head">
@@ -38,13 +42,8 @@ interface Line {
     } @else {
     <input #filter class="field side-filter" type="search" placeholder="Filter by name" aria-label="Filter by name" [value]="text()" (input)="text.set(filter.value)" />
     <div class="side-list">
-      @if (work.files.open().length) {
-        <div class="side-group">
-          <span>This computer</span>
-          <button type="button" class="plain small" title="Open a file" aria-label="Open a file" (click)="work.area.set('files')"><v-icon name="plus" /></button>
-        </div>
-        <div role="tree" aria-label="Files and tables" (keydown)="key($event)">
-          @for (l of lines(); track l.id; let k = $index) {
+      <ng-template #list let-from="from" let-to="to">
+          @for (l of lines().slice(from, to); track l.id; let k = $index) {
             <div
               role="treeitem"
               class="side-line"
@@ -53,7 +52,7 @@ interface Line {
               [attr.aria-selected]="l.chosen"
               [class.chosen]="l.chosen"
               [class]="'level-' + l.level"
-              [tabindex]="k === at() ? 0 : -1"
+              [tabindex]="from + k === at() ? 0 : -1"
               [title]="l.title ?? l.label"
               (focus)="focused.set(l.id)"
               (click)="l.pick()"
@@ -65,14 +64,27 @@ interface Line {
               </span>
               <v-icon [name]="l.icon" />
               <span class="side-label" [class.table-name]="l.table">{{ l.label }}</span>
-              <span class="side-note">{{ l.note }}</span>
+              <span class="side-note" [class.good-text]="l.look === 'good'" [class.warn-text]="l.look === 'warn'">{{ l.note }}</span>
             </div>
           } @empty {
             <p class="side-none">Nothing has this name.</p>
           }
+      </ng-template>
+      @if (near()) {
+        <div class="side-group">
+          <span>This computer</span>
+          <button type="button" class="plain small" title="Open a file" aria-label="Open a file" (click)="work.area.set('files')"><v-icon name="plus" /></button>
         </div>
+        <div role="tree" aria-label="Files and tables" (keydown)="key($event)"><ng-container *ngTemplateOutlet="list; context: { from: 0, to: border() }" /></div>
       } @else {
         <p class="side-none">No file is open yet.</p>
+      }
+      <div class="side-group">
+        <span>Servers</span>
+        <button type="button" class="plain small" title="Add a server" aria-label="Add a server" (click)="work.addServer()"><v-icon name="plus" /></button>
+      </div>
+      @if (servers.all().length) {
+        <div role="tree" aria-label="Servers" (keydown)="key($event)"><ng-container *ngTemplateOutlet="list; context: { from: border(), to: lines().length }" /></div>
       }
     </div>
     }
@@ -87,18 +99,45 @@ interface Line {
 export class SidePane {
   protected readonly work = inject(Workspace);
   protected readonly prefs = inject(Prefs);
+  protected readonly servers = inject(Servers);
+  protected readonly near = computed(() => this.work.files.open().some((f) => !f.far));
   protected readonly text = signal('');
   protected readonly focused = signal('');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   /** What somebody has folded or unfolded; everything else follows the rule in `lines`. */
   private readonly folds = signal<ReadonlyMap<string, boolean>>(new Map());
 
+  protected readonly border = computed(() => {
+    const k = this.lines().findIndex((l) => l.id.startsWith('s '));
+    return k < 0 ? this.lines().length : k;
+  });
+
+  /** First the files of this computer, then every server with its own. */
   protected readonly lines = computed<readonly Line[]>(() => {
+    const open = this.work.files.open();
     const wanted = this.text().trim().toLowerCase();
+    const out = this.below(open.filter((f) => !f.far), 1, wanted);
+    for (const s of this.servers.all()) {
+      const mine = open.filter((f) => f.folder === FAR + s.no);
+      const id = `s ${s.no}`;
+      const unfolded = mine.length > 0 && (wanted !== '' || (this.folds().get(id) ?? true));
+      const inside = this.below(mine, 2, wanted);
+      if (wanted && !inside.length && !s.name.toLowerCase().includes(wanted)) continue;
+      out.push({
+        id, level: 1, icon: 'server', label: s.name, title: s.text || s.name, note: stateWords(s), open: mine.length ? unfolded : null, table: false, chosen: false,
+        look: s.state === SERVER.READY ? 'good' : s.state >= SERVER.LOST ? 'warn' : '',
+        pick: () => (mine.length ? this.fold(id, !unfolded) : this.work.showServer(s.no)),
+      });
+      if (unfolded) out.push(...inside);
+    }
+    return out;
+  });
+
+  private below(files: readonly OpenFile[], level: number, wanted: string): Line[] {
     const folds = this.folds();
     const now = this.work.area() === 'work' ? this.work.tab() : null;
     const out: Line[] = [];
-    for (const f of this.work.files.open()) {
+    for (const f of files) {
       const fold = `f ${f.key}`;
       const open = wanted !== '' || (folds.get(fold) ?? true);
       const inside: Line[] = [];
@@ -112,14 +151,14 @@ export class SidePane {
         ].filter((t) => !wanted || t.name.toLowerCase().includes(wanted));
         if (wanted && !names.length && !d.name.toLowerCase().includes(wanted)) continue;
         inside.push({
-          id, level: 2, icon: 'database', label: d.name, open: unfolded, table: false, chosen: false,
+          id, level: level + 1, icon: 'database', label: d.name, open: unfolded, table: false, chosen: false,
           note: unfolded ? 'database' : plural(d.tables, 'table'),
           pick: () => this.foldDatabase(f, d.name, id, !unfolded),
         });
         if (!unfolded) continue;
         for (const t of names) {
           inside.push({
-            id: `t ${f.key} ${d.name} ${t.name}`, level: 3, icon: 'table', label: t.name, note: t.note, open: null, table: true,
+            id: `t ${f.key} ${d.name} ${t.name}`, level: level + 2, icon: 'table', label: t.name, note: t.note, open: null, table: true,
             chosen: now?.file === f && now.database === d.name && now.name === t.name,
             pick: () => this.work.openTable(f, d.name, t.name, t.view),
           });
@@ -127,7 +166,7 @@ export class SidePane {
       }
       if (wanted && !inside.length && !f.name.toLowerCase().includes(wanted)) continue;
       out.push({
-        id: fold, level: 1, icon: 'file', label: f.name, title: f.problem() ?? `${f.place}/${f.name}`, note: f.problem() ? 'error' : '',
+        id: fold, level, icon: 'file', label: f.name, title: f.problem() ?? `${f.place}/${f.name}`, note: f.problem() ? 'error' : '',
         open, table: false, chosen: false,
         pick: () => {
           this.work.files.active.set(f);
@@ -137,7 +176,7 @@ export class SidePane {
       if (open) out.push(...inside);
     }
     return out;
-  });
+  }
 
   /** The one line that Tab reaches: the last one that had the focus, else the chosen one. */
   protected readonly at = computed(() => {

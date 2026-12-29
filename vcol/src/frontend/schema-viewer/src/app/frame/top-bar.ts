@@ -164,7 +164,7 @@ export class TopBar {
           { label: 'Show', run: () => this.showDatabases() },
           { ...open, line: true },
           newFile,
-          { label: 'Add server' },
+          { label: 'Add server', run: () => this.work.addServer() },
           item('New table', !!now, () => this.work.area.set('new-table'), { line: true }),
           item('Import', !!now, () => this.imports.open()),
           item('Export', !!now, () => this.exports.open()),
@@ -177,7 +177,7 @@ export class TopBar {
         name: 'Programs',
         items: [
           item('Show', !!now, () => this.showPrograms()),
-          ...KINDS.map((k, n) => item(`New ${k}`, !!now && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
+          ...KINDS.map((k, n) => item(`New ${k}`, !!now && !now.far && now.programs()?.approved !== false, () => now && this.code.newProgram(now, k), { line: !n })),
           item('Commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           item('Overview', !!now, () => this.work.area.set('overview')),
         ],

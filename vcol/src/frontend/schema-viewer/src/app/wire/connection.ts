@@ -1,7 +1,7 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
   ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Progress, Tail, decodeSay, encodeAsk, encodeValue,
-  Left,
+  FarServer, Left, OwnKey,
 } from './messages';
 import { PbWriter } from './pb';
 
@@ -14,6 +14,8 @@ export class VcolError extends Error {
     text: string,
     /** The rows that were refused, when it was about rows. */
     readonly faults: readonly Fault[] = [],
+    /** The connection broke, and it is certain that nothing was done. */
+    readonly sure = false,
   ) {
     super(text);
     this.name = 'VcolError';
@@ -84,6 +86,18 @@ export interface Source {
   readonly folder: boolean;
 }
 
+const SERVER_STEPS = { test: 1, add: 2, change: 3, remove: 4, connect: 5, leave: 6, key: 7 } as const;
+export type ServerStep = keyof typeof SERVER_STEPS;
+export interface ServerFields {
+  readonly name?: string;
+  readonly address?: string;
+  /** What the service calls an own key. */
+  readonly key?: string;
+  readonly password?: string;
+  /** The key of the server: the text of its .pub file, or its fingerprint. */
+  readonly peer?: string;
+}
+
 /** A file goes to the service in pieces of this size, and so many are on their way at once. */
 const PIECE = 1 << 20;
 const AHEAD = 4;
@@ -137,6 +151,8 @@ export class Connection {
   private timer = 0;
   private readonly waiting = new Map<number, Waiting>();
   private readonly listeners = new Set<(c: Changed) => void>();
+  /** Told by the service whenever one of them is in another state. */
+  serverMoved: (s: FarServer) => void = () => undefined;
 
   start(): void {
     const code = location.hash.slice(1);
@@ -231,13 +247,14 @@ export class Connection {
     }
     if (!say.id) {
       if (say.body?.is === 'changed') for (const f of this.listeners) f(say.body.changed);
+      if (say.body?.is === 'servers') for (const x of say.body.servers) this.serverMoved(x);
       return;
     }
     const w = this.waiting.get(say.id);
     if (!w) return; // stopped meanwhile
     if (say.body?.is === 'fail') {
       this.waiting.delete(say.id);
-      w.bad(new VcolError(say.body.code, say.body.text, faultsOf(say.body.rows)));
+      w.bad(new VcolError(say.body.cut ? CODE.LOST : say.body.code, say.body.text, faultsOf(say.body.rows), say.body.cut === 2));
       return;
     }
     if (say.body) w.on(say.body);
@@ -398,6 +415,31 @@ export class Connection {
     if (o.to) w.uint(5, o.to.folder).text(6, o.to.path);
     if (o.note) w.text(7, o.note);
     return this.long<R>(ASK.WORK, w, o);
+  }
+
+  /** The servers and the own keys. From then on the service tells of every change. */
+  async servers(): Promise<{ readonly servers: readonly FarServer[]; readonly keys: readonly OwnKey[] }> {
+    let found: { servers: readonly FarServer[]; keys: readonly OwnKey[] } = { servers: [], keys: [] };
+    await this.send(ASK.SERVERS, new PbWriter(), (b) => {
+      if (b.is === 'servers') found = b;
+    }).promise;
+    return found;
+  }
+
+  /** One step with a server. A password goes to the service and is kept nowhere here. */
+  async server<R = unknown>(what: ServerStep, no: number, o: ServerFields = {}): Promise<R | null> {
+    const w = new PbWriter().uint(1, SERVER_STEPS[what]);
+    if (no) w.uint(2, no);
+    if (o.name !== undefined) w.text(3, o.name);
+    if (o.address) w.text(4, o.address);
+    if (o.key) w.text(5, o.key);
+    if (o.password) w.text(6, o.password);
+    if (o.peer) w.text(7, o.peer);
+    let json = '';
+    await this.send(ASK.SERVER, w, (b) => {
+      if (b.is === 'done') json = b.json;
+    }).promise;
+    return json ? (parse(json) as R) : null;
   }
 
   /** Long work that began in a page, or a connection, that is gone. */

@@ -68,9 +68,38 @@ export interface Left {
   readonly heard: boolean;
 }
 
-/** How far a long work is: `look` in bytes, the others in rows. */
+/** 0 off, 1 is being connected, 2 connected, 3 broken and tried again, 4 refused, 5 its key needs the password. */
+export const SERVER = { OFF: 0, COMES: 1, READY: 2, LOST: 3, REFUSED: 4, LOCKED: 5 } as const;
+
+/** A server as the service tells of it: never a path of a key, and no address that is a number. */
+export interface FarServer {
+  readonly no: number;
+  readonly name: string;
+  readonly address: string;
+  readonly hidden: boolean;
+  /** The name of the own key, and what the service calls it. */
+  readonly key: string;
+  readonly keyId: string;
+  readonly state: number;
+  readonly rights: string;
+  readonly text: string;
+  readonly used: number;
+  /** Milliseconds until the next attempt. */
+  readonly retry: number;
+}
+
+/** An own key. Without its password the service cannot tell the fingerprint. */
+export interface OwnKey {
+  readonly id: string;
+  readonly name: string;
+  readonly fingerprint: string;
+  readonly locked: boolean;
+  readonly folder: string;
+}
+
+/** How far a long work is: `look`, `send` and `fetch` in bytes, the others in rows; `wait`: for a connection. */
 export interface Progress {
-  readonly phase: 'look' | 'read' | 'add' | 'write';
+  readonly phase: 'look' | 'send' | 'fetch' | 'read' | 'add' | 'write' | 'wait';
   readonly done: number;
   /** 0: not known. */
   readonly total: number;
@@ -88,11 +117,12 @@ export type Body =
   | { readonly is: 'head'; readonly head: Head }
   | { readonly is: 'batch'; readonly batch: Batch }
   | { readonly is: 'tail'; readonly tail: Tail }
-  | { readonly is: 'fail'; readonly code: number; readonly text: string; readonly rows: string }
+  | { readonly is: 'fail'; readonly code: number; readonly text: string; readonly rows: string; readonly cut: number }
   | { readonly is: 'done'; readonly value: number; readonly json: string }
   | { readonly is: 'changed'; readonly changed: Changed }
   | { readonly is: 'progress'; readonly progress: Progress }
-  | { readonly is: 'works'; readonly works: readonly Left[] };
+  | { readonly is: 'works'; readonly works: readonly Left[] }
+  | { readonly is: 'servers'; readonly servers: readonly FarServer[]; readonly keys: readonly OwnKey[]; readonly all: boolean };
 
 export interface Say {
   readonly id: number;
@@ -101,7 +131,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
@@ -194,12 +224,14 @@ function decodeBody(field: number, r: PbReader): Body | null {
       let code = 0;
       let text = '';
       let rows = '';
+      let cut = 0;
       while (r.next()) {
         if (r.field === 1) code = Number(r.signed);
         else if (r.field === 2) text = r.text;
         else if (r.field === 3) rows = r.text;
+        else if (r.field === 4) cut = r.number;
       }
-      return { is: 'fail', code, text, rows };
+      return { is: 'fail', code, text, rows, cut };
     }
     case 10: {
       let value = 0;
@@ -257,9 +289,50 @@ function decodeBody(field: number, r: PbReader): Body | null {
       }
       return { is: 'works', works };
     }
+    case 22: {
+      const servers: FarServer[] = [];
+      const keys: OwnKey[] = [];
+      let all = false;
+      while (r.next()) {
+        if (r.field === 1) servers.push(decodeServer(r.message));
+        else if (r.field === 2) keys.push(decodeKey(r.message));
+        else if (r.field === 3) all = r.bool;
+      }
+      return { is: 'servers', servers, keys, all };
+    }
     default:
       return null; // a newer service may say more than this page knows
   }
+}
+
+function decodeServer(r: PbReader): FarServer {
+  const s = { no: 0, name: '', address: '', hidden: false, key: '', keyId: '', state: 0, rights: '', text: '', used: 0, retry: 0 };
+  while (r.next()) {
+    if (r.field === 1) s.no = r.number;
+    else if (r.field === 2) s.name = r.text;
+    else if (r.field === 3) s.address = r.text;
+    else if (r.field === 4) s.hidden = r.bool;
+    else if (r.field === 5) s.key = r.text;
+    else if (r.field === 6) s.state = r.number;
+    else if (r.field === 7) s.rights = r.text;
+    else if (r.field === 8) s.text = r.text;
+    else if (r.field === 9) s.used = Number(r.signed);
+    else if (r.field === 10) s.retry = r.number;
+    else if (r.field === 12) s.keyId = r.text;
+  }
+  return s;
+}
+
+function decodeKey(r: PbReader): OwnKey {
+  const k = { id: '', name: '', fingerprint: '', locked: false, folder: '' };
+  while (r.next()) {
+    if (r.field === 1) k.id = r.text;
+    else if (r.field === 2) k.name = r.text;
+    else if (r.field === 3) k.fingerprint = r.text;
+    else if (r.field === 4) k.locked = r.bool;
+    else if (r.field === 5) k.folder = r.text;
+  }
+  return k;
 }
 
 function decodeEntry(r: PbReader): Entry {

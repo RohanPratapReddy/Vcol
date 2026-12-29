@@ -135,7 +135,7 @@ export class ExportPage {
   });
   protected readonly ready = computed(() => {
     const d = this.d();
-    return !!d && this.link.ready() && !!d.called().trim() && !this.badName() && !this.wrong() && (d.what() !== 'table' || (!!d.table() && d.columns()?.length !== 0));
+    return !!d && this.work.files.up(d.file) && !!d.called().trim() && !this.badName() && !this.wrong() && (d.what() !== 'table' || (!!d.table() && d.columns()?.length !== 0));
   });
   protected readonly button = computed(() => {
     const d = this.d();
@@ -147,7 +147,7 @@ export class ExportPage {
     // counted a moment after the last key
     effect((over) => {
       const d = this.d();
-      if (!d || d.what() === 'all' || !this.link.ready()) return;
+      if (!d || d.what() === 'all' || !this.work.files.up(d.file)) return;
       const typed = d.where().trim();
       d.table();
       d.database();

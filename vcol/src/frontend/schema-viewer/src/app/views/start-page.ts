@@ -1,7 +1,6 @@
 import { Component, inject } from '@angular/core';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
-import { LATER } from '../ui/menu';
 
 @Component({
   selector: 'v-start-page',
@@ -17,10 +16,9 @@ import { LATER } from '../ui/menu';
     <button type="button" class="start-choice" (click)="work.startWith.set('data'); work.area.set('new-file')">
       <b>Import</b><span>CSV, JSON, Excel, or a dump of another database</span><v-icon name="after" />
     </button>
-    <button type="button" class="start-choice" disabled [title]="later"><b>Add a server</b><span>work with files on another computer</span><v-icon name="after" /></button>
+    <button type="button" class="start-choice" (click)="work.addServer()"><b>Add a server</b><span>work with files on another computer</span><v-icon name="after" /></button>
   `,
 })
 export class StartPage {
   protected readonly work = inject(Workspace);
-  protected readonly later = LATER;
 }
