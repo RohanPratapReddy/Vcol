@@ -27,29 +27,36 @@ static const WapPage wap_pages[WAP_NPAGES] = {WAP_IN("/", "text/html; charset=ut
 #define WAP_LOOK_MS 500
 #define WAP_REST_MS 2000                                              /* after so long without a question memory that nobody uses goes back to the system */
 
-typedef struct WapJob { struct WapJob *next; uint64_t id; int kind, off; uint8_t *p; uint64_t n; } WapJob;      /* kind: field in Ask; p: its bytes; off: nobody wants it any more */
+struct WapFile; struct WapConn; struct Wap;
+/* long work. It belongs to the service: the page that began it may go, and one that comes back hears of it. mu: all but next. c: who listens, NULL: nobody; id: the question that is answered there.
+ * state: 0 waits, 1 runs, 2 is over; brief: nobody wants it without its page; told: the end has been heard */
+typedef struct WapWork { struct WapWork *next; uint64_t no; pthread_mutex_t mu; struct WapConn *c; uint64_t id; struct WapFile *f; char *note; int brief, state, off, told; const char *phase; uint64_t done, total; int64_t rc; char *text; WJBuf out, faults, o; } WapWork;
+typedef struct WapJob { struct WapJob *next; uint64_t id; int kind, off; uint8_t *p; uint64_t n; WapWork *w; } WapJob;      /* kind: field in Ask; p: its bytes; off: nobody wants it any more; w: of long work */
 typedef struct { uint64_t id; VdbResult *r; } WapKept;
-struct WapFile;
 #define WAP_TAKES 8                                                   /* files that come in at the same time, of one open file */
-typedef struct { uint64_t no, size, got, errors; char *dir, *path, *as; FILE *f; VuBatch b; } WapTake;      /* f: it is not whole yet; as: how b was read from it, NULL: b is empty */
+typedef struct { char *path; uint64_t size; } WapPiece;
+/* one file, or a folder with several. path: of that file or folder; piece: the files, of which at have come; f: the one that is coming, left: what it lacks. as: how b (a sheet) or p was read from it, NULL: neither */
+typedef struct { uint64_t no, size, got, errors, left; char *dir, *path, *as; FILE *f; WapPiece *piece; uint32_t npiece, at; int folder; VuBatch b; W5Pieces *p; } WapTake;
 typedef struct {
     struct WapFile *f; int change, on, quit; pthread_t t; pthread_cond_t some;
     WapJob *first, *last; uint32_t njob; uint64_t now; volatile int stop;      /* now: the question that is being answered; stop: end it */
     Vdb *d; WapKept kept[WAP_KEPT]; uint32_t nkept; uint64_t version; VdbMark *mark; uint32_t nmark; uint64_t notes; int seen, used; uint64_t used_at;
 } WapLane;
-typedef struct WapFile { struct WapConn *c; uint32_t no, folder; char *path; pthread_mutex_t mu; WapLane lane[WAP_LANES]; int look; WapTake take[WAP_TAKES]; uint64_t taken; } WapFile;
+typedef struct WapFile { struct WapConn *c; uint32_t no, folder; char *path; pthread_mutex_t mu; WapLane lane[WAP_LANES]; int look; WapTake take[WAP_TAKES]; uint64_t taken; struct Wap *a; struct WapFile *next; uint32_t works; int left; } WapFile;      /* works: long work that is not over; left: its page has gone, the thread for long work ends that and then this */
 typedef struct { char *root, *name; } WapFolder;
 typedef struct Wap {
     const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; VsoFd fd[WAP_CONNS]; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
     char code[33], secret[65], host[32], origin[48]; uint64_t code_until; WapFolder *folder; uint32_t nfolder;
+    pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
 } Wap;
 typedef struct WapConn { Wap *a; VsoFd fd; uint32_t slot; Wsk w; WapFile *file[WAP_FILES]; uint32_t last; } WapConn;
 
 /* ---- answers. o: WSK_ROOM free bytes, then one Say */
 static void wap_new(WJBuf *o, uint64_t id) { static const uint8_t z[WSK_ROOM]; o->n = 0; wjb_put(o, z, sizeof z); if (id) pb_num(o, 1, id); }
 static int wap_out(WapConn *c, WJBuf *o, int end) { if (end) pb_num(o, 2, 1); return wsk_send(&c->w, 2, o->p, o->n - WSK_ROOM); }
+static void wap_mute(const Wap *a, char *text) { for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
 static int wap_fail_for(WapConn *c, WJBuf *o, uint64_t id, int64_t rc, char *text, const WJBuf *rows) {
-    for (uint32_t k = 0; k < c->a->nfolder; k++) vso_hide(text, c->a->folder[k].root);
+    wap_mute(c->a, text);
     wap_new(o, id); const uint64_t at = pb_open(o, 9); pb_int(o, 1, rc); if (vk()->utf8((const uint8_t *)text, strlen(text))) pb_str(o, 2, text); if (rows && rows->n) pb_raw(o, 3, rows->p, rows->n); pb_shut(o, at);
     return wap_out(c, o, 1);
 }
@@ -169,6 +176,20 @@ static void wap_rest(void) {
     malloc_trim(0);
 #endif
 }
+static void wap_file_free(WapFile *f) {
+    for (uint32_t k = 0; k < WAP_TAKES; k++) if (f->take[k].no) wap_take_free(&f->take[k]);
+    for (int k = 0; k < WAP_LANES; k++) pthread_cond_destroy(&f->lane[k].some);
+    pthread_mutex_destroy(&f->mu); free(f->path); free(f);
+}
+static void wap_file_gone(WapFile *f) {                               /* the last work of a file without a page is over */
+    Wap *a = f->a;
+    pthread_mutex_lock(&a->mu);
+    for (WapFile **p = &a->left; *p; p = &(*p)->next) if (*p == f) { *p = f->next; break; }
+    wap_file_free(f);
+    a->alone = sys_mono_ms();
+    pthread_cond_signal(&a->gone);
+    pthread_mutex_unlock(&a->mu);
+}
 static void *wap_lane(void *own) {
     WapLane *l = (WapLane *)own; WapFile *f = l->f; WJBuf o = {NULL, 0, 0}; uint64_t looked = 0; char e[300];
     pthread_mutex_lock(&f->mu);
@@ -185,19 +206,23 @@ static void *wap_lane(void *own) {
             continue;
         }
         if (!(l->first = j->next)) l->last = NULL;
-        l->njob--; l->now = j->id;
-        if (!l->quit || l->change == 1) __atomic_store_n(&l->stop, 0, __ATOMIC_RELEASE);
-        const int off = j->off || (l->quit && l->change != 1);            /* what was to be changed is changed, also when the page has gone */
+        l->njob--; l->now = j->w ? 0 : j->id;
+        const int ends = l->quit && l->change != 1 && f->left != 1;       /* what was to be changed is changed, also when the page has gone, and so is long work */
+        int off = j->off || ends;
+        if (j->w) off = wap_work_begins(j->w, &l->stop, ends); else if (!ends) __atomic_store_n(&l->stop, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&f->mu);
-        if (off && !j->id) {}
+        if (off && j->w) { snprintf(e, sizeof e, "stopped"); wap_work_over(j->w, VU_E_OTHER, e, NULL, NULL); }
+        else if (off && !j->id) {}
         else if (off) { snprintf(e, sizeof e, "stopped"); wap_fail(f->c, &o, j->id, VU_E_OTHER, e); }
         else if (j->kind == 6) wap_query(l, j, &o);
         else if (j->kind == 10) wap_do(l, j, &o);
-        else if (j->kind == 22) wap_work(l, j, &o);
+        else if (j->w) wap_work(l, j);
         else wap_page(l, j, &o);
         if (o.cap > 1u << 20) { free(o.p); memset(&o, 0, sizeof o); }
+        const int was = j->w && !j->off;                              /* here off says: not counted */
         OPENSSL_cleanse(j->p, (size_t)j->n); free(j->p); free(j);                   /* a password may stand in it */
         pthread_mutex_lock(&f->mu);
+        if (was) f->works--;
         l->now = 0; l->used = 1; l->used_at = sys_mono_ms();
     }
     pthread_mutex_unlock(&f->mu);
@@ -205,39 +230,52 @@ static void *wap_lane(void *own) {
     vdb_marks_free(l->mark, l->nmark); l->mark = NULL; l->nmark = 0;
     if (l->d) { vdb_limits(l->d, 0, NULL); vdb_close(l->d, e, sizeof e); }
     free(o.p);
+    if (f->left && l->change == 2) wap_file_gone(f);
     return NULL;
 }
-static void wap_file_end(WapFile *f) {                                /* waits until everything of it has ended */
+static void wap_file_quit(WapFile *f, int most) {                      /* waits until its threads below most have ended */
     pthread_mutex_lock(&f->mu);
-    for (int k = 0; k < WAP_LANES; k++) { f->lane[k].quit = 1; if (k != 1) __atomic_store_n(&f->lane[k].stop, 1, __ATOMIC_RELEASE); pthread_cond_signal(&f->lane[k].some); }
+    for (int k = 0; k < most; k++) { f->lane[k].quit = 1; if (k != 1) __atomic_store_n(&f->lane[k].stop, 1, __ATOMIC_RELEASE); pthread_cond_signal(&f->lane[k].some); }
     pthread_mutex_unlock(&f->mu);
-    for (int k = 0; k < WAP_LANES; k++) {
+    for (int k = 0; k < most; k++) {
         if (f->lane[k].on) pthread_join(f->lane[k].t, NULL);
         else if (f->lane[k].d) { vdb_limits(f->lane[k].d, 0, NULL); vdb_close(f->lane[k].d, NULL, 0); }      /* nobody ever asked: its thread never began */
-        pthread_cond_destroy(&f->lane[k].some);
+        f->lane[k].on = 0; f->lane[k].d = NULL;
     }
-    for (uint32_t k = 0; k < WAP_TAKES; k++) if (f->take[k].no) wap_take_free(&f->take[k]);
-    pthread_mutex_destroy(&f->mu); free(f->path); free(f);
+}
+static void wap_file_end(WapFile *f) { wap_file_quit(f, WAP_LANES); wap_file_free(f); }
+/* its page has gone. Long work goes on: the thread that does it takes the file over */
+static void wap_file_leave(WapFile *f) {
+    Wap *a = f->a; int some;
+    wap_file_quit(f, 2);
+    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&f->mu);
+    const pthread_t t = f->lane[2].t;
+    if ((some = f->works && f->lane[2].on && !__atomic_load_n(&a->closing, __ATOMIC_RELAXED))) { f->next = a->left; a->left = f; f->left = f->lane[2].quit = 1; pthread_cond_signal(&f->lane[2].some); }
+    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&a->mu);
+    if (some) pthread_detach(t); else wap_file_end(f);                /* f may be gone by now */
 }
 
 /* ---- questions */
 static WapFile *wap_of(WapConn *c, uint64_t no) { for (uint32_t k = 0; k < WAP_FILES && no; k++) if (c->file[k] && c->file[k]->no == no) return c->file[k]; return NULL; }
-static int wap_give(WapFile *f, int change, uint64_t id, int kind, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
+static int wap_give(WapFile *f, int change, uint64_t id, int kind, const uint8_t *p, uint64_t n, WapWork *w, char *err, size_t errlen) {      /* w stays with who gave it when this fails */
     WapLane *l = &f->lane[change]; int rc = VU_OK;
-    WapJob *j = (WapJob *)edit_xcalloc(sizeof *j); j->id = id; j->kind = kind; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n);
+    WapJob *j = (WapJob *)edit_xcalloc(sizeof *j); j->id = id; j->kind = kind; j->n = n; j->w = w; j->off = w && w->brief; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n);
     pthread_mutex_lock(&f->mu);
     if (l->njob >= WAP_JOBS) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many questions wait already");
     else if (!l->on && pthread_create(&l->t, NULL, wap_lane, l)) rc = vu_fail(err, errlen, VU_E_FULL, "no more threads");
-    else { l->on = 1; if (l->last) l->last->next = j; else l->first = j; l->last = j; l->njob++; pthread_cond_signal(&l->some); }
+    else { l->on = 1; if (l->last) l->last->next = j; else l->first = j; l->last = j; l->njob++; f->works += w && !w->brief; pthread_cond_signal(&l->some); }
     pthread_mutex_unlock(&f->mu);
     if (rc) { free(j->p); free(j); }
     return rc;
 }
 static void wap_cancel(WapConn *c, uint64_t id) {
+    wap_work_cancel(c, id);
     for (uint32_t k = 0; k < WAP_FILES && id; k++) {
         WapFile *f = c->file[k]; if (!f) continue;
         pthread_mutex_lock(&f->mu);
-        for (int z = 0; z < WAP_LANES; z++) { if (f->lane[z].now == id) __atomic_store_n(&f->lane[z].stop, 1, __ATOMIC_RELEASE); for (WapJob *j = f->lane[z].first; j; j = j->next) if (j->id == id) j->off = 1; }
+        for (int z = 0; z < WAP_LANES; z++) { if (f->lane[z].now == id && id) __atomic_store_n(&f->lane[z].stop, 1, __ATOMIC_RELEASE); for (WapJob *j = f->lane[z].first; j; j = j->next) if (j->id == id && !j->w) j->off = 1; }
         pthread_mutex_unlock(&f->mu);
     }
 }
@@ -249,15 +287,21 @@ static int wap_place(const WapConn *c, PbIn r, int folder, uint32_t *no, char **
     *no = (uint32_t)at;
     return vso_path(c->a->folder[at].root, *rel, strlen(*rel), folder, out, err, errlen);
 }
+static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make */
+    static const char *const end[] = {".vcol", ".vcolx", ".csv", ".jsonl", ".xlsx", ".sql", ".redis"};
+    for (size_t k = 0; k < (all ? sizeof end / sizeof *end : 2); k++) { const size_t e = strlen(end[k]); if (m > e && !strcmp(name + m - e, end[k])) return 1; }
+    return 0;
+}
 static int wap_list(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t errlen) {
-    char *dir, *rel, **name = NULL; uint32_t no;
+    char *dir, *rel, **name = NULL; uint32_t no; int more = 0;
+    { PbIn q = r; while (pb_next(&q)) if (q.f == 3) more = q.v != 0; }
     int rc = wap_place(c, r, 1, &no, &dir, &rel, err, errlen); int64_t n = 0;
     if (!rc && (n = sys_names(dir, &name)) < 0) rc = VU_SYS(dir);
     if (!rc) {
         wap_new(o, id); const uint64_t all = pb_open(o, 4);
         for (int64_t k = 0; k < n; k++) {
             char *in = vu_join(dir, "/"), *p = vu_join(in, name[k]); const size_t m = strlen(name[k]); V9Stat st;
-            if (vso_part_ok(name[k], m) && !strstr(name[k], ".take-") && vk()->utf8((const uint8_t *)name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && (V9_ISDIR(st.st_mode) || (V9_ISREG(st.st_mode) && ((m > 5 && !strcmp(name[k] + m - 5, ".vcol")) || (m > 6 && !strcmp(name[k] + m - 6, ".vcolx")))))) {
+            if (vso_part_ok(name[k], m) && !strstr(name[k], ".take-") && vk()->utf8((const uint8_t *)name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && (V9_ISDIR(st.st_mode) || (V9_ISREG(st.st_mode) && wap_shown(name[k], m, more)))) {
                 const uint64_t at = pb_open(o, 1);
                 char *as = *rel ? vu_join(rel, "/") : vu_dup("", 0), *whole = vu_join(as, name[k]);
                 pb_str(o, 1, whole); if (V9_ISDIR(st.st_mode)) pb_num(o, 2, 1); else { pb_num(o, 3, (uint64_t)st.st_size); pb_int(o, 4, (int64_t)st.st_mtime * 1000); }
@@ -281,7 +325,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
         if (create && vu_exists(path) > 0) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", rel);
         else if (!(rc = vdb_open(path, &opt, &d, err, errlen))) {
             WapFile *f = (WapFile *)edit_xcalloc(sizeof *f);
-            f->c = c; f->no = ++c->last; f->folder = no; f->path = path; path = NULL; pthread_mutex_init(&f->mu, NULL);
+            f->c = c; f->a = c->a; f->no = ++c->last; f->folder = no; f->path = path; path = NULL; pthread_mutex_init(&f->mu, NULL);
             for (int z = 0; z < WAP_LANES; z++) { f->lane[z].f = f; f->lane[z].change = z; pthread_cond_init(&f->lane[z].some, NULL); }
             if (!create) { f->lane[0].d = d; d->no_files = d->page = 1; vdb_limits(d, 0, &f->lane[0].stop); d = NULL; }      /* the reading thread goes on with this handle */
             c->file[k] = f;
@@ -315,12 +359,14 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); if (!*known) wsk_close(&c->w, 1008); return *known ? 0 : -1; }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (kind != 3 && kind != 4) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
-    WapFile *f = kind == 9 ? NULL : wap_of(c, no);
+    WapFile *f = kind == 9 || kind == 24 ? NULL : wap_of(c, no);
     if (rc) {}
     else if (kind == 3) rc = wap_list(c, o, id, pb_in(p, n), err, sizeof err);
     else if (kind == 4) rc = wap_begin(c, o, id, pb_in(p, n), err, sizeof err);
     else if (kind == 9) { wap_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
-    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 22))) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
+    else if (kind == 23) return wap_works(c, o, id);
+    else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
+    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24))) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
     else if (!f) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, "this file is not open");
     else if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_end(f); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 11) {
@@ -333,13 +379,14 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
         if (!rc) return wap_done(c, o, id, 0, NULL);
     } else if (kind == 20) { const int64_t k = wap_take(f, pb_in(p, n), err, sizeof err); if (k >= 0) return wap_done(c, o, id, k, NULL); rc = (int)k; }
     else if (kind == 21) { if (!(rc = wap_part(f, pb_in(p, n), err, sizeof err))) return wap_done(c, o, id, 0, NULL); }
-    else if (kind == 22) rc = wap_give(f, 2, id, 22, p, n, err, sizeof err);
-    else if (kind == 10 && change && one == VDB_DO_LOGIN && (rc = wap_give(f, 2, 0, 10, p, n, err, sizeof err))) {}      /* the long work has the same rights */
-    else rc = wap_give(f, change != 0, id, (int)kind, p, n, err, sizeof err);
+    else if (kind == 22) { WapWork *w = wap_work_new(f, id, pb_in(p, n)); if ((rc = wap_give(f, 2, id, 22, p, n, w, err, sizeof err))) wap_work_drop(c->a, w); }
+    else if (kind == 10 && change && one == VDB_DO_LOGIN && (rc = wap_give(f, 2, 0, 10, p, n, NULL, err, sizeof err))) {}      /* the long work has the same rights */
+    else rc = wap_give(f, change != 0, id, (int)kind, p, n, NULL, err, sizeof err);
     return rc ? wap_fail(c, o, id, rc, err) : 0;
 }
 
 /* ---- pages */
+static void wap_hex(char *to, size_t n) { uint8_t r[32]; if (v9_random_bytes(r, n)) memset(r, 0, sizeof r), *to = 0; else for (size_t k = 0; k < n; k++) sprintf(to + 2 * k, "%02x", r[k]); }
 int wap_real(void) { return WAP_REAL; }
 static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const void *body, size_t n, int gz) {
     char h[1000];
@@ -355,6 +402,13 @@ static void wap_talk(WapConn *c) {
     if (wsk_hear_head(c->fd, &q, sys_mono_ms() + 10000)) { wap_no(c->fd, a, 400, "no request\n"); return; }
     if (strcmp(q.host, a->host)) { wap_no(c->fd, a, 403, "not under this name\n"); return; }
     if (strcmp(q.method, "GET")) { wap_no(c->fd, a, 400, "only GET\n"); return; }
+    if (!strncmp(q.path, "/again/", 7) && !*q.origin) {               /* vcol app was started once more: a new code for the page that it opens */
+        char code[33]; pthread_mutex_lock(&a->mu); const int ok = a->door && wap_same(a->again, (const uint8_t *)q.path + 7, strlen(q.path + 7));
+        if (ok) { wap_hex(a->code, 16); a->code_until = *a->code ? sys_mono_ms() + 30000 : 0; }
+        memcpy(code, a->code, sizeof code); pthread_mutex_unlock(&a->mu);
+        if (ok && *code) wap_http(c->fd, a, 200, "text/plain; charset=utf-8", code, strlen(code), 0); else wap_no(c->fd, a, 403, "no\n");
+        return;
+    }
     if (strcmp(q.path, "/ws")) {
         for (size_t k = 0; k < WAP_NPAGES; k++) if (!strcmp(q.path, wap_pages[k].path)) { const WapPage *p = &wap_pages[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
         wap_no(c->fd, a, 404, "nothing here\n");
@@ -375,7 +429,8 @@ static void wap_talk(WapConn *c) {
         if (in.cap > 1u << 20) { free(in.p); memset(&in, 0, sizeof in); }
     }
     pthread_mutex_lock(&c->w.w); c->w.gone = 1; pthread_mutex_unlock(&c->w.w);      /* nobody writes there any more */
-    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) wap_file_end(c->file[k]);
+    wap_work_let_go(c);
+    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) wap_file_leave(c->file[k]);
     if (known) { pthread_mutex_lock(&a->mu); if (!--a->pages) a->alone = sys_mono_ms(); pthread_mutex_unlock(&a->mu); }
     wsk_end(&c->w); free(in.p); free(o.p);
 }
@@ -389,7 +444,42 @@ static void *wap_thread(void *own) {
     free(c);
     return NULL;
 }
-static void wap_hex(char *to, size_t n) { uint8_t r[32]; if (v9_random_bytes(r, n)) memset(r, 0, sizeof r), *to = 0; else for (size_t k = 0; k < n; k++) sprintf(to + 2 * k, "%02x", r[k]); }
+/* A service that still has work, or an end that nobody has heard, can be found again by the same person: vcol app for the same folders opens a page of that one. The file lies in a folder that only
+ * this account can read, and only as long as no page is there */
+static char *wap_door(const Wap *a) {
+    char *dir, e[300]; uint8_t h[32]; WJBuf b = {NULL, 0, 0};
+    if (vos_dir(VOS_RUN, 1, &dir, e, sizeof e)) return NULL;
+    for (uint32_t k = 0; k < a->nfolder; k++) wjb_put(&b, a->folder[k].root, strlen(a->folder[k].root) + 1);
+    SHA256(b.p, (size_t)b.n, h); free(b.p);
+    char name[60]; int m = snprintf(name, sizeof name, "app-"); for (int k = 0; k < 16; k++) m += snprintf(name + m, sizeof name - (size_t)m, "%02x", h[k]);
+    char *p = vu_path(dir, name); free(dir); return p;
+}
+static void wap_door_open(Wap *a) {
+    char *p = wap_door(a); if (!p) return;
+    v9_unlink(p); const int fd = v9_open(p, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600);
+    char t[128]; const int n = snprintf(t, sizeof t, "%s\n%s\n", a->host, a->again);
+    if (fd < 0) { free(p); return; }
+    const int bad = wall(fd, t, (uint64_t)n, 0); v9_close_fd(fd);
+    if (bad) { v9_unlink(p); free(p); } else a->door = p;
+}
+static void wap_door_shut(Wap *a) { if (a->door) { v9_unlink(a->door); free(a->door); a->door = NULL; } }
+/* 1: a service for these folders is there still, at: the address of a new page of it */
+static int wap_knock(const Wap *a, char *at, size_t room) {
+    char *p = wap_door(a), t[200] = "", host[40], again[70], e[300], q[300]; int ok = 0; VsoFd fd;
+    FILE *f = p ? v9_fopen(p, "rb") : NULL;
+    if (f) { const size_t n = fread(t, 1, sizeof t - 1, f); t[n] = 0; fclose(f); }
+    if (f && sscanf(t, "%39s %69s", host, again) == 2 && strlen(again) == 64 && !strncmp(host, "127.0.0.1:", 10)) {
+        if (!vso_tcp_connect(host, sys_mono_ms() + 3000, &fd, e, sizeof e)) {
+            const int n = snprintf(q, sizeof q, "GET /again/%s HTTP/1.1\r\nHost: %s\r\n\r\n", again, host); size_t got = 0; char b[2000]; int64_t k;
+            if (!vso_tcp_write(fd, q, (size_t)n, 3000)) while (got < sizeof b - 1 && (k = vso_tcp_read(fd, b + got, sizeof b - 1 - got, sys_mono_ms() + 3000)) > 0) got += (size_t)k;
+            b[got] = 0; const char *c = strstr(b, "\r\n\r\n");
+            if (!strncmp(b, "HTTP/1.1 200", 12) && c && strlen(c + 4) == 32 && strspn(c + 4, "0123456789abcdef") == 32) { snprintf(at, room, "http://%s/#%s", host, c + 4); ok = 1; }
+            vso_fd_close(fd);
+        }
+        if (!ok) v9_unlink(p);                                        /* of one that was killed */
+    }
+    free(p); return ok;
+}
 int wap_serve(const WapServe *o, char *err, size_t errlen) {
     VU_ERR; Wap a; VsoFd l[VSO_LISTENS]; uint32_t nl = 0; int rc = VU_OK; char at[128];
     if (!o || !o->nfolder || !o->stop || !o->ready) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -405,8 +495,14 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         else if (!strcmp(full, "/")) rc = vu_fail(err, errlen, VU_E_ARG, "not the whole disk: name a folder");
         else { const char *s = strrchr(full, '/'); a.folder[a.nfolder].root = vu_dup(full, strlen(full)); s = s ? s + 1 : full; a.folder[a.nfolder++].name = vk()->utf8((const uint8_t *)s, strlen(s)) ? vu_dup(s, strlen(s)) : vu_dup("folder", 6); }
     }
-    wap_hex(a.code, 16); wap_hex(a.secret, 32);
-    if (!rc && (!*a.code || !*a.secret)) rc = vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
+    if (!rc && wap_knock(&a, at, sizeof at)) {
+        if (o->said) o->said(o->ctx, "vcol app is still there for these folders and has work: this is a new page of it");
+        o->ready(o->ctx, at);
+        for (uint32_t k = 0; k < a.nfolder; k++) { free(a.folder[k].root); free(a.folder[k].name); }
+        free(a.folder); return VU_OK;
+    }
+    wap_hex(a.code, 16); wap_hex(a.secret, 32); wap_hex(a.again, 32);
+    if (!rc && (!*a.code || !*a.secret || !*a.again)) rc = vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
     if (!rc) rc = vso_tcp_listen("127.0.0.1:0", l, &nl, err, errlen);
     if (!rc) {
         struct sockaddr_in s; socklen_t n = sizeof s;
@@ -415,14 +511,17 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
     }
     if (!rc) {
         snprintf(a.origin, sizeof a.origin, "http://%s", a.host); snprintf(at, sizeof at, "%s/#%s", a.origin, a.code);
-        pthread_mutex_init(&a.mu, NULL); pthread_cond_init(&a.gone, NULL);
+        pthread_mutex_init(&a.mu, NULL); pthread_mutex_init(&a.wm, NULL); pthread_cond_init(&a.gone, NULL);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
         o->ready(o->ctx, at);
         while (!__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
             VsoPoll p; char who[80]; memset(&p, 0, sizeof p); p.fd = l[0]; p.events = POLLIN;
             const int r = vso_poll(&p, 1, 1000);
-            pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !a.pages && now > a.alone + idle && now > a.code_until; pthread_mutex_unlock(&a.mu);
+            const int news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
+            pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;
+            if (news && !a.pages && !a.door) wap_door_open(&a); else if (a.door && (!news || a.pages)) wap_door_shut(&a);
+            pthread_mutex_unlock(&a.mu);
             if (nobody) break;
             if (r <= 0) continue;
             const VsoFd fd = vso_tcp_accept(l[0], who);
@@ -441,9 +540,12 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         vso_fd_close(l[0]);
         pthread_mutex_lock(&a.mu);
         for (int k = 0; k < WAP_CONNS; k++) if (a.on[k]) vso_fd_stop(a.fd[k]);
-        while (a.n) pthread_cond_wait(&a.gone, &a.mu);                /* a change that has begun is finished */
+        for (WapFile *f = a.left; f; f = f->next) { pthread_mutex_lock(&f->mu); f->left = 2; __atomic_store_n(&f->lane[2].stop, 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&f->mu); }
+        while (a.n || a.left) pthread_cond_wait(&a.gone, &a.mu);      /* a change that has begun is finished; long work ends */
+        wap_door_shut(&a);
         pthread_mutex_unlock(&a.mu);
-        pthread_cond_destroy(&a.gone); pthread_mutex_destroy(&a.mu);
+        while (a.work) wap_work_drop(&a, a.work);
+        pthread_mutex_destroy(&a.wm); pthread_cond_destroy(&a.gone); pthread_mutex_destroy(&a.mu);
     } else if (nl) vso_fd_close(l[0]);
     for (uint32_t k = 0; k < a.nfolder; k++) { free(a.folder[k].root); free(a.folder[k].name); }
     free(a.folder);

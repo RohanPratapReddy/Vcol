@@ -102,8 +102,8 @@ class Fail(Exception):
 
 
 class Service:
-    def __init__(self, *folders, idle=30):
-        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def __init__(self, *folders, idle=30, env=None):
+        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(env or {})})
         a = self.p.stdout.readline().strip()
         assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#[0-9a-f]{32}", a), a + self.p.stderr.read()
         self.code = a.split("#")[1]
@@ -849,13 +849,278 @@ def works(d):                            # long work: files in and out, and stop
     p.ask(PART, (1, p.file), (2, k), (3, b"id\n1\n"))
     bad(-2, "look", k)
     fails(e_code(p, None), p.ask, PART, (1, p.file), (2, k), (3, b"y" * 200))
-    fails(-11, p.ask, TAKE, (1, p.file), (2, "x.csv"), (3, 5 << 30))
+    fails(-7, p.ask, TAKE, (1, p.file), (2, "x.csv"), (3, 1 << 60))      # more than the disk has
     assert left(), "the files that came in lie beside the database"
     p.ask(CLOSE, (1, p.file))
     t = time.monotonic()
     while left() and time.monotonic() - t < 10:
         time.sleep(0.05)
     assert not left(), left()
+    s.end()
+
+
+class Work:                              # long work of one page, also what a page asks that comes back
+    def __init__(self, p):
+        self.p = p
+
+    def done(self, answer):
+        v = one(answer[-1], 10, b"")
+        return zag(one(v, 1, 0)), json.loads(one(v, 2, b"null") or b"null")
+
+    def send(self, name, *files, cut=1 << 20):      # files: (path, bytes) of a folder, or the bytes of one file
+        folder = isinstance(files[0], tuple)
+        data = b"".join(x[1] for x in files) if folder else files[0]
+        k = self.done(self.p.ask(20, (1, self.p.file), (2, name), (3, len(data)), *([(4, msg((1, a), (2, len(b)))) for a, b in files] if folder else [])))[0]
+        for z in range(0, len(data), cut):
+            self.p.ask(21, (1, self.p.file), (2, k), (3, data[z:z + cut]))
+        return k
+
+    def begin(self, what, take=0, path=None, note=None, **j):
+        return self.p.send(22, (1, self.p.file), (2, what), (3, take), (4, json.dumps(j)), *([(5, 0), (6, path)] if path else []), *([(7, json.dumps(note))] if note else []))
+
+    def do(self, *a, **k):
+        return self.done(self.p.wait(self.begin(*a, **k)))[1]
+
+    def list(self):
+        return [(one(x, 1), json.loads(one(x, 2, b"null")), one(x, 3, 0), one(x, 4, 0)) for f, x in read(one(self.p.ask(23)[-1], 21, b"")) if f == 1]
+
+
+def refused(f, *a, **k):
+    try:
+        f(*a, **k)
+    except Fail as e:
+        return e
+    raise AssertionError("it went through")
+
+
+def same(*names):
+    return [{"from": x, "to": x} for x in names]
+
+
+def types(d):                            # what the columns of a new table become, and values that keep all of their digits
+    s = Service(d)
+    p = Page(s)
+    p.open("y.vcol", create=True)
+    w = Work(p)
+    kinds = lambda t: {r[0]: r[1] for r in p.sql("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '%s'" % t)}
+    csv = b"zip,price,day,ok,big,n\n01234,1.10,2026-01-02,true,12345678901234567.89,1\n00007,2.255,2026-01-03,false,0.01,2\n,,,,,3\n"
+    k = w.send("a.csv", csv)
+    look = w.do("look", k)["columns"]
+    assert look[0]["type"][0] == "i" and look[0]["first"] == 1234 and look[0]["text"] == "01234" and look[1]["text"] == "1.10", look
+    cols = [{"from": "zip", "to": "zip", "type": "TEXT"}, {"from": "price", "to": "price", "type": "DECIMAL(10,3)"}, {"from": "day", "to": "day"}, {"from": "ok", "to": "fine", "type": "BOOLEAN"}, {"from": "big", "to": "big", "type": "DECIMAL(18,2)"}, {"from": "n", "to": "n", "type": "SMALLINT"}]
+    refused(w.do, "import", k, database="main", table="bad", new=True, columns=[{"from": "zip", "to": "zip", "type": "INT, x INT"}])
+    refused(w.do, "import", k, database="main", table="bad", new=True, columns=[{"from": "zip", "to": "zip", "type": "nothing"}])
+    e = refused(w.do, "import", k, database="main", table="bad", new=True, columns=[{"from": "price", "to": "price", "type": "INT"}])
+    assert e.rows["faults"][0]["given"] == 0 and e.rows["faults"][0]["values"] == {"price": "1.10"}, (e, e.rows)
+    assert not kinds("bad")
+    assert w.do("import", k, database="main", table="a", new=True, columns=cols)["rows"] == 3
+    r = p.sql("SELECT zip, CAST(price AS TEXT), CAST(day AS TEXT), fine, CAST(big AS TEXT), n FROM a ORDER BY n")
+    assert r[0][0] == "01234" and r[1][0] == "00007" and r[2] == (None,) * 5 + (3,), r
+    assert r[0][1:3] == ("1.100", "2026-01-02") and r[1][1] == "2.255" and r[0][3] is True and r[1][4] == "0.01", (r, kinds("a"))
+    # a table that is there: the text of the file counts, not what it looks like
+    p.sql("CREATE TABLE z (zip TEXT, n INT)", CHANGE)
+    w.do("import", k, database="main", table="z", columns=same("zip", "n"))
+    assert p.sql("SELECT zip FROM z ORDER BY n") == [("01234",), ("00007",), (None,)], p.sql("SELECT * FROM z")
+    refused(w.do, "import", k, database="main", table="z", columns=[{"from": "zip", "to": "zip", "type": "TEXT"}])
+    # JSON lines: a string is a string, a number may become one, and what is mixed stays JSON
+    k = w.send("a.jsonl", b'{"a":"01","b":1,"c":{"x":1}}\n{"a":"2","b":2.5,"c":"s","d":"zero \\u0000 inside"}\n\n{"b":null,"e":7}\n')
+    assert [c["type"] for c in w.do("look", k)["columns"]] == ["text", "f8", "json", "text", "i8"], w.do("look", k)
+    w.do("import", k, database="main", table="j", new=True, columns=same("a", "b", "c", "d", "e"))
+    assert p.sql("SELECT a, b, d, e FROM j") == [("01", 1.0, None, None), ("2", 2.5, "zero \0 inside", None), (None, None, None, 7)], p.sql("SELECT a, b, d, e FROM j")
+    w.do("import", k, database="main", table="j2", new=True, columns=[{"from": "a", "to": "a", "type": "INT"}, {"from": "b", "to": "b", "type": "TEXT"}, {"from": "c", "to": "c", "type": "TEXT"}, {"from": "e", "to": "e", "type": "JSON"}])
+    assert p.sql("SELECT a, b, c FROM j2") == [(1, "1", '{"x":1}'), (2, "2.5", "s"), (None, None, None)], p.sql("SELECT * FROM j2")
+    # a sheet
+    w.do("export", path="z.xlsx", format="xlsx", database="main", table="z")
+    k = w.send("z.xlsx", open(os.path.join(d, "z.xlsx"), "rb").read())
+    w.do("import", k, database="main", table="x", new=True, columns=[{"from": "n", "to": "n", "type": "TEXT"}, {"from": "zip", "to": "zip"}])
+    assert p.sql("SELECT n, zip FROM x ORDER BY n") == [("1", "01234"), ("2", "00007"), ("3", None)], p.sql("SELECT * FROM x")
+    # names only, and a file with nothing in it
+    w.do("import", w.send("e.csv", b"id,v\n"), database="main", table="none", new=True, columns=[{"from": "id", "to": "id", "type": "INT"}, {"from": "v", "to": "v"}])
+    assert p.sql("SELECT * FROM none") == [] and set(kinds("none")) == {"id", "v"}
+    refused(w.do, "look", w.send("e.jsonl", b"\n\n"), format="jsonl")
+    s.end()
+
+
+def keys(d):                             # rows with the same key replace the old ones, also when the key has several columns
+    s = Service(d)
+    p = Page(s)
+    p.open("k.vcol", create=True)
+    w = Work(p)
+    p.sql("CREATE TABLE o (shop TEXT, no INT, v TEXT DEFAULT 'none', PRIMARY KEY (shop, no)); INSERT INTO o VALUES ('a', 1, 'old'), ('a', 2, 'old'), ('b', 1, 'old')", CHANGE)
+    rows_ = lambda t="o": p.sql("SELECT shop, no, v FROM %s ORDER BY shop, no" % t)
+    k = w.send("o.csv", b"shop,no,v\na,2,new\nb,2,first\nb,2,last\n")
+    refused(w.do, "import", k, database="main", table="o", columns=same("shop", "no", "v"))
+    assert len(rows_()) == 3
+    w.do("import", k, database="main", table="o", columns=same("shop", "no", "v"), key=["shop", "no"])
+    assert rows_() == [("a", 1, "old"), ("a", 2, "new"), ("b", 1, "old"), ("b", 2, "last")], rows_()
+    # other rows may point to a row that is replaced; one that does not fit names its row of the file, also behind rows that were left out
+    p.sql("CREATE TABLE c (s TEXT, n INT CHECK (n > 0), FOREIGN KEY (s, n) REFERENCES o (shop, no)); INSERT INTO c VALUES ('a', 2)", CHANGE)
+    w.do("import", w.send("p.csv", b"shop,no,v\na,2,again\n"), database="main", table="o", columns=same("shop", "no", "v"), key=["shop", "no"])
+    assert rows_()[1] == ("a", 2, "again")
+    p.sql("CREATE TABLE q (shop TEXT, no INT, v INT CHECK (v > 0), PRIMARY KEY (shop, no))", CHANGE)
+    e = refused(w.do, "import", w.send("q.csv", b"shop,no,v\na,1,1\na,1,2\nb,1,3\nb,2,-4\n"), database="main", table="q", columns=same("shop", "no", "v"), key=["shop", "no"])
+    assert e.rows["faults"][0]["given"] == 3 and rows_("q") == [], (e, e.rows)
+    # a table in partitions, by a key that does not divide it alone
+    p.sql("CREATE TABLE r (shop TEXT, no INT, v TEXT, PRIMARY KEY (shop, no)) PARTITION BY RANGE (no) STEP 10; INSERT INTO r SELECT 'a', x, 'old' FROM generate_series(1, 40) AS g(x)", CHANGE)
+    w.do("import", w.send("r.csv", b"shop,no,v\na,5,new\na,35,new\na,95,new\n"), database="main", table="r", columns=same("shop", "no", "v"), key=["shop", "no"])
+    assert [x[1] for x in rows_("r") if x[2] == "new"] == [5, 35, 95] and len(rows_("r")) == 41, rows_("r")
+    # triggers run for it
+    p.sql("CREATE TABLE seen (n INT); CREATE TRIGGER t AFTER INSERT ON q FOR EACH ROW BEGIN INSERT INTO seen VALUES (NEW.no); END", CHANGE)
+    w.do("import", w.send("q.csv", b"shop,no,v\nz,7,1\nz,8,1\n"), database="main", table="q", columns=same("shop", "no", "v"), key=["shop", "no"])
+    assert p.sql("SELECT n FROM seen ORDER BY n") == [(7,), (8,)]
+    s.end()
+
+
+def folder(d):                           # a folder of mongodump
+    import struct as st
+    doc = lambda n: (lambda b: st.pack("<i", len(b) + 5) + b + b"\0")(b"\x10_id\0" + st.pack("<i", n) + b"\x02who\0" + st.pack("<i", 4) + b"Ann\0")
+    s = Service(d)
+    p = Page(s)
+    p.open("m.vcol", create=True)
+    w = Work(p)
+    files = [("shop/orders.bson", b"".join(doc(x) for x in range(500))), ("shop/orders.metadata.json", b'{"indexes":[]}'), ("shop/empty.bson", b""), ("shop/people.bson", doc(1) + doc(2))]
+    k = w.send("dump", *files, cut=1000)
+    r = w.do("look", k)
+    t = {x["name"]: x["rows"] for x in r["databases"][0]["tables"]}
+    assert r["databases"][0]["name"] == "shop" and t["orders"] == 500 and t["people"] == 2, r
+    w.do("import", k, database="taken")
+    assert p.sql("SELECT count(*) FROM taken.orders") == [(500,)]
+    k = w.send("dump", *files, ("more/things.bson", doc(3)))
+    assert {x["name"] for x in w.do("look", k)["databases"]} == {"shop", "more"}
+    w.do("import", k)
+    assert p.sql("SELECT count(*) FROM shop.orders") == [(500,)] and p.sql("SELECT count(*) FROM more.things") == [(1,)]
+    refused(w.do, "look", k, format="csv")
+    for path in ("../x.bson", "/x.bson", "a//b.bson", "a/../../b.bson", ".x", "a/b/c/d/e.bson", "", "a\\b.bson"):
+        refused(w.send, "dump", (path, b"x"))
+    refused(w.send, "dump", ("a.bson", b"x"), ("a.bson", b"y"))       # twice
+    refused(p.ask, 20, (1, p.file), (2, "dump"), (3, 5), (4, msg((1, "a.bson"), (2, 4))))
+    s.end()
+    assert not [x for x in os.listdir(d) if ".take-" in x], os.listdir(d)
+
+
+def pieces(d):                           # a file larger than one piece: the same table as when it is read at once, and nothing when its end is bad
+    s = Service(d)
+    p = Page(s)
+    p.open("p.vcol", create=True)
+    w = Work(p)
+    n = 1200000
+    lines = ["%d,%s,%s,name %d of many people\n" % (x, "" if x % 5 == 0 else x / 4, "2026-01-%02d" % (x % 28 + 1), x) for x in range(n)]
+    lines[-1] = "%d,x1,2026-01-01,\"the, last\"\n" % (n - 1)      # only the last row says that v is a text
+    csv = ("id,v,day,name\n" + "".join(lines)).encode()
+    assert len(csv) > 40 << 20
+    k = w.send("p.csv", csv)
+    r = w.do("look", k)
+    assert r["rows"] == n and [c["type"] for c in r["columns"]] == ["i8", "text", "datetime", "text"], r
+    t = time.monotonic()
+    assert w.do("import", k, database="main", table="p", new=True, columns=same("id", "v", "day", "name"))["rows"] == n
+    print("        %d MB in pieces: %.2f s" % (len(csv) >> 20, time.monotonic() - t))
+    assert p.sql("SELECT count(*), count(DISTINCT id), count(v), min(id), max(id) FROM p") == [(n, n, n - (n + 4) // 5, 0, n - 1)]
+    assert p.sql("SELECT v, name FROM p WHERE id IN (1, %d) ORDER BY id" % (n - 1)) == [("0.25", "name 1 of many people"), ("x1", "the, last")]
+    p.sql("CREATE TABLE q (id INT PRIMARY KEY, v FLOAT, day DATE); INSERT INTO q VALUES (-1, 1, NULL)", CHANGE)
+    e = refused(w.do, "import", k, database="main", table="q", columns=same("id", "v", "day"))
+    assert e.rows["faults"][0]["given"] == n - 1 and e.rows["faults"][0]["values"] == {"v": "x1"} and p.sql("SELECT count(*) FROM q") == [(1,)], (e, e.rows)
+    csv = csv.replace(b",x1,", b",9,").replace(b"%d,9," % (n - 1), b"0,9,")      # the key of the first row once more, a piece later
+    k = w.send("p.csv", csv)
+    e = refused(w.do, "import", k, database="main", table="q", columns=same("id", "v", "day"))
+    assert e.rows["faults"][0]["given"] == n - 1 and p.sql("SELECT count(*) FROM q") == [(1,)], (e, e.rows)
+    w.do("import", k, database="main", table="q", columns=same("id", "v", "day"), key="id")
+    assert p.sql("SELECT count(*) FROM q") == [(n,)] and p.sql("SELECT v FROM q WHERE id = 0") == [(9.0,)]
+    e = refused(w.do, "look", w.send("p.csv", csv + b"1,2\n"))
+    assert "row %d has 2 fields" % (n + 2) in str(e), e
+    e = refused(w.do, "look", w.send("p.csv", csv + b"1,2,3,\"open\n"))
+    assert "unclosed quote in row %d" % (n + 2) in str(e), e
+    s.end()
+
+
+def stay(d):                             # work goes on without its page, and is found again
+    run = {"VCOL_RUN_DIR": os.path.join(d, "run")}
+    files = os.path.join(d, "files")
+    os.mkdir(files)
+    s = Service(files, idle=2, env=run)
+    p = Page(s)
+    p.open("s.vcol", create=True)
+    w = Work(p)
+    n = 2500000
+    csv = ("id,v,name\n" + "".join("%d,%d,row %d of many\n" % (x, x % 977, x * 7919 % n) for x in range(n))).encode()
+    k = w.send("big.csv", csv)
+    cols = same("id", "v", "name")
+    w.begin("import", k, database="main", table="one", new=True, columns=cols, note={"id": "a", "name": "Import one"})
+    w.begin("import", k, database="main", table="two", new=True, columns=cols, note={"id": "b", "name": "Import two \x1b[31m"})
+    w.begin("export", path="none.csv", format="csv", database="main", table="missing", note={"id": "c", "name": "Export"})
+    w.begin("look", k, format="jsonl")
+    assert [(x[1]["id"], x[2]) for x in w.list()] == [("a", 1), ("b", 1), ("c", 1)], w.list()
+    p.close()
+    time.sleep(0.2)
+    q = Page(s, secret=p.secret)         # it comes back
+    v = Work(q)
+    t = time.monotonic()
+    while any(x[2] for x in v.list()) and time.monotonic() - t < 5:
+        time.sleep(0.02)
+    l = v.list()
+    assert [x[1]["id"] for x in l] == ["a", "b", "c"], l
+    a = q.send(24, (1, l[0][0]))
+    fails(-6, Page(s, secret=p.secret).ask, 24, (1, l[0][0]))
+    assert v.done(q.wait(a))[1]["rows"] == n
+    fails(-2, q.ask, 24, (1, l[0][0]))   # it was heard
+    b = q.send(24, (1, l[1][0]))
+    q.ask(CANCEL, (1, b))
+    assert "stopped" in str(refused(q.wait, b))
+    e = refused(q.ask, 24, (1, l[2][0]))
+    assert "missing" in str(e), e
+    assert v.list() == []
+    q.open("s.vcol")
+    assert q.sql("SELECT count(*) FROM one") == [(n,)] and not q.sql("SELECT table_name FROM information_schema.tables WHERE table_name = 'two'")
+    # nobody is there: the service stays until it is done and for a while longer, and vcol app finds it
+    w = Work(q)
+    k = w.send("big.csv", csv)
+    w.begin("import", k, database="main", table="three", new=True, columns=cols, note={"id": "d", "name": "Import three"})
+    q.close()
+    door = lambda: [x for x in os.listdir(run["VCOL_RUN_DIR"]) if x.startswith("app-")] if os.path.isdir(run["VCOL_RUN_DIR"]) else []
+    t = time.monotonic()
+    while not door() and time.monotonic() - t < 5:
+        time.sleep(0.05)
+    f = os.path.join(run["VCOL_RUN_DIR"], door()[0])
+    assert os.stat(f).st_mode & 0o77 == 0
+    word = open(f).read().split()[1]
+    for a in (s.get("/again/" + "0" * 64), s.get("/again/" + word, extra="Origin: http://%s\r\n" % s.host), s.get("/again/" + word, host="localhost:%d" % s.port), s.get("/again/")):
+        assert re.match(rb"HTTP/1.1 40[34] ", a) and not re.search(rb"[0-9a-f]{32}", a), a
+    t, line = time.monotonic(), ""
+    while "Import three" not in line:    # the end is told at the terminal, as nobody else is there
+        line = s.p.stderr.readline()
+        assert line, "it has ended"
+    assert line.endswith("Import three: done\n"), line
+    time.sleep(max(2.5, 4 - time.monotonic() + t))      # longer than it waits for a page when nothing is open
+    assert s.p.poll() is None
+    r = subprocess.run([VCOL, "app", files], capture_output=True, text=True, timeout=20, env={**os.environ, **run})
+    assert not r.returncode and r.stdout.startswith("http://%s/#" % s.host) and "still there" in r.stderr, r
+    z = Page(s, code=r.stdout.strip().split("#")[1])
+    v = Work(z)
+    l = v.list()
+    assert len(l) == 1 and l[0][1] == {"id": "d", "name": "Import three"}, l
+    assert v.done(z.wait(z.send(24, (1, l[0][0]))))[1]["rows"] == n
+    t = time.monotonic()
+    while door() and time.monotonic() - t < 5:
+        time.sleep(0.05)
+    assert not door()
+    z.close()
+    said = s.p.communicate(timeout=20)[1]      # nothing is left to hear: it ends as always
+    assert s.p.returncode == 0 and "\x1b" not in said, (s.p.returncode, said)
+    assert not [x for x in os.listdir(files) if ".take-" in x], os.listdir(files)
+    # the end of the service ends the work, and nothing of it is there
+    s = Service(files, env=run)
+    p = Page(s)
+    p.open("s.vcol")
+    w = Work(p)
+    w.begin("import", w.send("big.csv", csv), database="main", table="four", new=True, columns=cols, note={"id": "e", "name": "Import four"})
+    p.close()
+    time.sleep(0.3)
+    s.end()
+    assert not [x for x in os.listdir(files) if ".take-" in x], os.listdir(files)
+    s = Service(files, env=run)
+    p = Page(s)
+    p.open("s.vcol")
+    assert not p.sql("SELECT table_name FROM information_schema.tables WHERE table_name = 'four'")
+    assert p.sql("SELECT count(*) FROM three") == [(n,)]
     s.end()
 
 
@@ -925,7 +1190,7 @@ def e_code(p, sql):                      # what the engine itself says of it
     raise AssertionError("it went through")
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits)}
+TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

@@ -8,11 +8,11 @@ message Ask {
   uint64 id = 1;
   oneof is {
     Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
-    Take take = 20; Part part = 21; Work work = 22;      // 12 to 19 and 30 are kept for signing in
+    Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;      // 12 to 19 and 30 are kept for signing in
   }
 }
 message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
-message List   { uint32 folder = 1; string path = 2; }
+message List   { uint32 folder = 1; string path = 2; bool all = 3; }      // the .vcol files; all: also those that exports make: .csv, .jsonl, .xlsx, .sql, .redis
 message Open   { uint32 folder = 1; string path = 2; bool create = 3; }
 message Close  { uint32 file = 1; }                      // what is being changed is finished
 // change: it goes to the thread that changes, where BEGIN .. COMMIT and the login are kept; without it only reading is possible. Several commands may stand in sql.
@@ -24,18 +24,24 @@ message Cancel { uint64 id = 1; }                        // the answer to that q
 message Do     { uint32 file = 1; uint32 what = 2; optional string a = 3; optional string b = 4; bool change = 5; }   // vdb_do (db/db.h), what: VDB_DO_..
 message Look   { uint32 file = 1; bool on = 2; }         // the page shows this file: Changed (with id 0) comes when anybody has changed it
 
-// Long work. A file that is to be read is sent by the page, piece by piece: Take gives it a number (Done.value), Part brings the bytes in their order, at most 4 GB in all
-message Take   { uint32 file = 1; string name = 2; uint64 size = 3; }
+// Long work. A file that is to be read is sent by the page, piece by piece: Take gives it a number (Done.value), Part brings the bytes in their order.
+// piece: name is a folder (of mongodump) with these files, their names with / between them; their bytes follow one another, and size is the sum
+message Take   { uint32 file = 1; string name = 2; uint64 size = 3; repeated Piece piece = 4; }
+message Piece  { string path = 1; uint64 size = 2; }
 message Part   { uint32 file = 1; uint64 take = 2; bytes data = 3; }
-// what: look, import, leave (of a take), export, backup (to folder and path), verify, vacuum. json: its settings, see work.c. One after the other in a thread of its own; answers: Progress, then Done or Fail. Cancel stops it, and then nothing has changed
-message Work   { uint32 file = 1; string what = 2; uint64 take = 3; string json = 4; uint32 folder = 5; string path = 6; }
+// what: look, import, leave (of a take), export, backup (to folder and path), verify, vacuum. json: its settings, see work.c. One after the other in a thread of its own; answers: Progress, then Done or Fail. Cancel stops it, and then nothing has changed.
+// It goes on when the page goes, except look. Jobs lists what the service still has to say something about; note is what the page wrote there for itself, JSON with "name" for the terminal, at most 4 KB.
+// Follow: from now on this question gets what the work with this number says, up to its Done or Fail; heard once, that is forgotten
+message Work   { uint32 file = 1; string what = 2; uint64 take = 3; string json = 4; uint32 folder = 5; string path = 6; string note = 7; }
+message Jobs   {}
+message Follow { uint64 job = 1; }
 
 message Say {
   uint64 id = 1;                                         // 0: nobody asked
   bool end = 2;
   oneof is {
     Welcome welcome = 3; Entries entries = 4; Opened opened = 5; vcol.net.v1.Head head = 6; vcol.net.v1.Batch batch = 7; vcol.net.v1.Tail tail = 8; Fail fail = 9; Done done = 10; Changed changed = 11;
-    Progress progress = 20;                              // 12 to 14 are kept for signing in
+    Progress progress = 20; Works works = 21;                              // 12 to 14 are kept for signing in
   }
 }
 message Welcome { string secret = 1; string version = 2; repeated string folder = 3; }   // folder: names only; the first one is folder 0
@@ -44,7 +50,9 @@ message Entries { repeated Entry entry = 1; }
 message Opened  { uint32 file = 1; }
 // rows: the rows that were refused, JSON as vdb_faults gives it (db/db.h); not there when it was something else
 message Fail    { sint64 code = 1; string text = 2; bytes rows = 3; }    // VU_E_.. (utils/utils.h). What came before it in this answer counts, command by command
-message Progress { string phase = 1; uint64 done = 2; uint64 total = 3; }   // phase: read, add, write. Rows; total 0: not known
+message Progress { string phase = 1; uint64 done = 2; uint64 total = 3; }   // phase: look (in bytes), read, add, write (in rows); total 0: not known
+message Works    { repeated One one = 1; }
+message One      { uint64 job = 1; string note = 2; bool heard = 3; uint32 state = 4; }   // heard: a page listens to it already; state: 0 waits, 1 runs, 2 is over
 message Done    { sint64 value = 1; bytes json = 2; }
 // table: which ones differ since the last notice; one that is gone or got another name is there under its old name too. other: something that belongs to no table, such as a view: ask everything again
 message Table   { string database = 1; string table = 2; }

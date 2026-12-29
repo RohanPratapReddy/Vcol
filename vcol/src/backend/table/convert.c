@@ -81,14 +81,15 @@ static inline int date_unit(const uint8_t *p, uint64_t n) {
     int fd = dot ? (int)(n - (uint64_t)(dot - p) - 1) : 0;
     return fd == 0 ? 6 : fd <= 3 ? 7 : fd <= 6 ? 8 : 9;
 }
-static inline int conv_typed(Cells *c, int text, const uint8_t *name, uint32_t nl, W5In *o, W5Keep *k, char *err, size_t errlen) {
-    memset(o, 0, sizeof *o);
-    o->name = name; o->name_len = nl; o->rows = c->rows;
+/* what all cells of a column have in common; more cells can only take something away, so it can be found piece by piece. unit: -2: no cell yet, -1: no dates */
+typedef struct { int any, isb, isi, isf, unit; } CType;
+static const CType conv_open_type = {0, 1, 1, 1, -2};
+static inline void conv_guess(const Cells *c, CType *t) {
     const uint8_t *b = c->bytes.p ? c->bytes.p : (const uint8_t *)"";
-    const uint64_t *e = (const uint64_t *)c->ends.p;
+    const uint64_t *e = (const uint64_t *)(const void *)c->ends.p;
     const uint8_t *valid = c->valid.p;
-    int isb = !text, isi = !text, isf = !text, unit = text ? -1 : -2, any = 0;      /* text: JSON says that it is one, also "2.5" */
-    for (uint64_t r = 0; r < c->rows && !text; r++) {
+    int isb = t->isb, isi = t->isi, isf = t->isf, unit = t->unit, any = t->any;
+    for (uint64_t r = 0; r < c->rows && (!any || isb || isi || isf || unit != -1); r++) {
         if (!valid[r]) continue;
         any = 1;
         const uint8_t *p = b + (r ? e[r - 1] : 0);
@@ -103,9 +104,22 @@ static inline int conv_typed(Cells *c, int text, const uint8_t *name, uint32_t n
             if (u < 0 || !ok) unit = -1;
             else if (u > unit) unit = u;
         }
-        if (!isb && !isi && !isf && unit == -1) break;
     }
-    uint64_t rows = c->rows;
+    *t = (CType){any, isb, isi, isf, unit};
+}
+static inline void conv_both(CType *t, const CType *o) {              /* the cells of both */
+    t->any |= o->any; t->isb &= o->isb; t->isi &= o->isi; t->isf &= o->isf;
+    t->unit = t->unit == -1 || o->unit == -1 ? -1 : t->unit > o->unit ? t->unit : o->unit;
+}
+/* t NULL: a text, whatever it looks like. The cells are used up */
+static inline void conv_make(Cells *c, const CType *t, const uint8_t *name, uint32_t nl, W5In *o, W5Keep *k) {
+    memset(o, 0, sizeof *o);
+    o->name = name; o->name_len = nl; o->rows = c->rows;
+    const uint8_t *b = c->bytes.p ? c->bytes.p : (const uint8_t *)"";
+    const uint64_t *e = (const uint64_t *)(const void *)c->ends.p;
+    const uint8_t *valid = c->valid.p;
+    const int any = t && t->any, isb = t && t->isb, isi = t && t->isi, isf = t && t->isf, unit = t ? t->unit : -1;
+    const uint64_t rows = c->rows;
     conv_kept(k, c->valid.p);                                        /* freed with the rest: the cells below still read it */
     o->valid = c->nulls ? valid : NULL;
     if (any && (isb || isi || isf)) {
@@ -122,7 +136,7 @@ static inline int conv_typed(Cells *c, int text, const uint8_t *name, uint32_t n
         }
         o->values = d;
         free(c->bytes.p); free(c->ends.p);
-        return 0;
+        return;
     }
     if (any && unit >= 0) {
         o->kind = W5I_DATETIME; o->unit = unit; o->valid = NULL;
@@ -133,13 +147,16 @@ static inline int conv_typed(Cells *c, int text, const uint8_t *name, uint32_t n
         }
         o->values = d;
         free(c->bytes.p); free(c->ends.p);
-        return 0;
+        return;
     }
-    (void)err; (void)errlen;
     o->kind = W5I_TEXT;
     o->bytes = (const uint8_t *)conv_kept(k, c->bytes.p ? c->bytes.p : calloc(1, 1));
     o->ends = (const uint64_t *)conv_kept(k, c->ends.p ? c->ends.p : calloc(1, 8));
-    return 0;
+}
+static inline void conv_typed(Cells *c, int text, const uint8_t *name, uint32_t nl, W5In *o, W5Keep *k) {      /* text: JSON says that it is one, also "2.5" */
+    CType t = conv_open_type;
+    if (!text) conv_guess(c, &t);
+    conv_make(c, text ? NULL : &t, name, nl, o, k);
 }
 
 /* ---------------------------------------------------------------- CSV */
@@ -154,8 +171,11 @@ static inline int field(const uint8_t *p, uint64_t n, uint64_t *at, conv_Buf *f,
         i++;
         for (;;) {
             if (i >= n) return -1;
-            if (p[i] == '"') { if (i + 1 < n && p[i + 1] == '"') { putc_(f, '"'); i += 2; continue; } i++; break; }
-            putc_(f, p[i++]);
+            const uint8_t *q = (const uint8_t *)memchr(p + i, '"', (size_t)(n - i));
+            if (!q) return -1;
+            conv_put(f, p + i, (uint64_t)(q - p) - i); i = (uint64_t)(q - p);
+            if (i + 1 < n && p[i + 1] == '"') { putc_(f, '"'); i += 2; continue; }
+            i++; break;
         }
     } else {
         uint64_t s = i;
@@ -168,8 +188,9 @@ static inline int field(const uint8_t *p, uint64_t n, uint64_t *at, conv_Buf *f,
     *at = i;
     return 1;
 }
+enum { CONV_OWN, CONV_TEXT, CONV_DOCS, CONV_SKIP };                   /* what becomes of a column: the type of its cells, the text as it stands in the file, JSON, nothing */
 /* A file without quotes ends its rows at every line end, so its parts can be read at once. Whatever is wrong with a row is said by the way for all files, which knows its number */
-typedef struct { const uint8_t *p; uint64_t *cut; uint32_t parts, n; Cells *c; int bad; uint8_t **names; const uint32_t *nlen; W5In *out; W5Keep *keep; } CsvParts;
+typedef struct { const uint8_t *p; uint64_t *cut; uint32_t parts, n; Cells *c; int bad; uint8_t **names; const uint32_t *nlen; W5In *out; W5Keep *keep; CType *types; Cells *first; const uint8_t *as; } CsvParts;      /* types: they are only looked for, or (as) known already */
 static void csv_part(uint64_t x, void *arg) {
     CsvParts *s = (CsvParts *)arg;
     Cells *c = s->c + x * s->n;
@@ -183,9 +204,21 @@ static void csv_part(uint64_t x, void *arg) {
     }
     free(f.p);
 }
+static void cells_free(Cells *c) { free(c->bytes.p); free(c->ends.p); free(c->valid.p); memset(c, 0, sizeof *c); }
+static void cells_first(const Cells *c, Cells *first) {               /* the first one that is not empty */
+    const uint64_t *e = (const uint64_t *)(const void *)c->ends.p;
+    for (uint64_t r = 0; r < c->rows && !first->rows; r++) if (c->valid.p[r]) cell(first, c->bytes.p + (r ? e[r - 1] : 0), e[r] - (r ? e[r - 1] : 0), 0);
+}
+static void csv_look(uint64_t x, void *arg) {                         /* one part of one column */
+    CsvParts *s = (CsvParts *)arg;
+    CType t = conv_open_type;
+    conv_guess(&s->c[x], &t);
+    s->types[s->n + x] = t;
+}
 static void csv_column(uint64_t k, void *arg) {                       /* the parts of a column become one, and get their type */
     CsvParts *s = (CsvParts *)arg;
     Cells all = {0};
+    if (s->as && s->as[k] == CONV_SKIP) { for (uint32_t x = 0; x < s->parts; x++) cells_free(&s->c[x * (uint64_t)s->n + k]); return; }
     for (uint32_t x = 0; x < s->parts; x++) { const Cells *c = &s->c[x * (uint64_t)s->n + k]; all.bytes.cap += c->bytes.n; all.rows += c->rows; all.nulls |= c->nulls; }
     all.bytes.p = (uint8_t *)conv_xrealloc(NULL, (size_t)all.bytes.cap);
     all.ends.p = (uint8_t *)conv_xrealloc(NULL, (size_t)all.rows * 8); all.valid.p = (uint8_t *)conv_xrealloc(NULL, (size_t)all.rows);
@@ -200,17 +233,20 @@ static void csv_column(uint64_t k, void *arg) {                       /* the par
         free(c->bytes.p); free(c->ends.p); free(c->valid.p);
         memset(c, 0, sizeof *c);
     }
-    char no[8];
-    conv_typed(&all, 0, s->names[k], s->nlen[k], &s->out[k], &s->keep[k], no, sizeof no);
+    if (s->as) conv_make(&all, s->as[k] == CONV_TEXT ? NULL : &s->types[k], s->names[k], s->nlen[k], &s->out[k], &s->keep[k]);
+    else conv_typed(&all, 0, s->names[k], s->nlen[k], &s->out[k], &s->keep[k]);
 }
-static int csv_parts(const uint8_t *p, uint64_t at, uint64_t size, uint32_t n, uint8_t **names, const uint32_t *nlen, W5In *out, W5Keep *keep) {      /* 1: done, 0: not this way */
+/* types and first: nothing is made, they learn from these rows, and rows is how many there are. types and as: made as it says */
+static int csv_parts(const uint8_t *p, uint64_t at, uint64_t size, uint32_t n, uint8_t **names, const uint32_t *nlen, W5In *out, W5Keep *keep, CType *types, Cells *first, const uint8_t *as, uint64_t *rows) {      /* 1: done, 0: not this way */
     const int threads = threads_for(0);
     if (threads < 2 || size - at < 1u << 20 || (uint64_t)n * 64 > (size - at) / (uint64_t)threads || memchr(p + at, '"', (size_t)(size - at))) return 0;
-    CsvParts s = {.p = p, .n = n, .parts = (uint32_t)threads, .names = names, .nlen = nlen, .out = out};
+    CsvParts s = {.p = p, .n = n, .parts = (uint32_t)threads, .names = names, .nlen = nlen, .out = out, .first = first, .as = as};
+    CType *own = first ? (CType *)calloc(((size_t)threads + 1) * n, sizeof *own) : NULL;      /* n free places, then those of the parts */
+    s.types = first ? own : types;
     s.cut = (uint64_t *)calloc((size_t)threads + 1, 8);
     s.c = (Cells *)calloc((size_t)threads * n, sizeof *s.c);
     s.keep = (W5Keep *)calloc(n, sizeof *s.keep);
-    if (!s.cut || !s.c || !s.keep) s.bad = 1;
+    if (!s.cut || !s.c || !s.keep || (first && !own)) s.bad = 1;
     else {
         s.cut[0] = at; s.cut[threads] = size;
         for (int k = 1; k < threads; k++) {
@@ -220,57 +256,69 @@ static int csv_parts(const uint8_t *p, uint64_t at, uint64_t size, uint32_t n, u
             s.cut[k] = e ? (uint64_t)(e - p) + 1 : size;
         }
         w5_map(threads, s.parts, csv_part, &s);
-        if (!s.bad) w5_map(threads, n, csv_column, &s);
+        if (!s.bad && first) {
+            w5_map(threads, (uint64_t)threads * n, csv_look, &s);
+            for (uint64_t x = 0; x < (uint64_t)threads; x++) for (uint32_t k = 0; k < n; k++) { conv_both(&types[k], &own[n + x * n + k]); cells_first(&s.c[x * n + k], &first[k]); }
+            *rows = 0; for (uint64_t x = 0; x < (uint64_t)threads; x++) *rows += s.c[x * n].rows;
+        } else if (!s.bad) { if (rows) { *rows = 0; for (uint64_t x = 0; x < (uint64_t)threads; x++) *rows += s.c[x * n].rows; } w5_map(threads, n, csv_column, &s); }
         for (uint32_t k = 0; !s.bad && k < n; k++) { for (uint32_t q = 0; q < s.keep[k].n; q++) conv_kept(keep, s.keep[k].p[q]); free(s.keep[k].p); }
-        for (uint64_t k = 0; s.bad && k < (uint64_t)threads * n; k++) { free(s.c[k].bytes.p); free(s.c[k].ends.p); free(s.c[k].valid.p); }
+        for (uint64_t k = 0; (s.bad || first) && k < (uint64_t)threads * n; k++) cells_free(&s.c[k]);
     }
-    free(s.cut); free(s.c); free(s.keep);
+    free(s.cut); free(s.c); free(s.keep); free(own);
     return !s.bad;
+}
+/* the names in the first row; *at: behind it */
+static int csv_names(const char *path, const uint8_t *p, uint64_t size, uint64_t *at, uint8_t ***names, uint32_t **nlen, uint32_t *n, W5Keep *keep, char *err, size_t errlen) {
+    conv_Buf f = {0};
+    int q, end, rc;
+    *at = size >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    *names = NULL; *nlen = NULL; *n = 0;
+    while ((rc = field(p, size, at, &f, &q, &end)) == 1) {
+        *names = (uint8_t **)conv_xrealloc(*names, (*n + 1) * sizeof **names); *nlen = (uint32_t *)conv_xrealloc(*nlen, (*n + 1) * 4);
+        (*names)[*n] = (uint8_t *)conv_kalloc(keep, f.n + 1); if (f.n) memcpy((*names)[*n], f.p, f.n);
+        (*nlen)[*n] = (uint32_t)f.n; ++*n;
+        if (end) break;
+    }
+    free(f.p);
+    if (rc >= 0 && *n) return 0;
+    free(*names); free(*nlen); *names = NULL; *nlen = NULL; *n = 0;
+    return conv_fail(err, errlen, "%s: %s", path, rc < 0 ? "an unclosed quote" : "no header row");
+}
+/* rows from *at on into c, until one ends at or behind until. line: of the row before, counted from 1; NULL: only looked at, 1: it is well-formed so far */
+static int csv_cells(const char *path, const uint8_t *p, uint64_t size, uint64_t *at, uint64_t until, uint32_t n, Cells *c, uint64_t *line, char *err, size_t errlen) {
+    conv_Buf f = {0};
+    int q, end, rc = 0;
+    while (*at < until && !rc) {
+        uint32_t k = 0;
+        ++*line;
+        if (p[*at] == '\n' || p[*at] == '\r') { *at += p[*at] == '\r' && *at + 1 < size && p[*at + 1] == '\n' ? 2 : 1; continue; }   /* empty lines */
+        for (;;) {
+            if (field(p, size, at, &f, &q, &end) < 0) { rc = conv_fail(err, errlen, "%s: an unclosed quote in row %llu", path, (unsigned long long)*line); break; }
+            if (k >= n) { rc = conv_fail(err, errlen, "%s: row %llu has more than %u fields", path, (unsigned long long)*line, n); break; }
+            cell(&c[k++], f.p, f.n, !q && !f.n);
+            if (end) break;
+        }
+        if (!rc && k != n) rc = conv_fail(err, errlen, "%s: row %llu has %u fields, not %u", path, (unsigned long long)*line, k, n);
+    }
+    free(f.p);
+    return rc;
 }
 static int w5_read_csv_go(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
     conv_Map m = {0};
     if (map(path, &m, err, errlen)) return -1;
-    uint64_t at = 0;
-    if (m.n >= 3 && !memcmp(m.p, "\xEF\xBB\xBF", 3)) at = 3;
-    conv_Buf f = {0};
-    int q, end, rc;
-    uint32_t n = 0;
-    uint8_t **names = NULL;
-    uint32_t *nlen = NULL;
-    while ((rc = field(m.p, m.n, &at, &f, &q, &end)) == 1) {
-        names = (uint8_t **)conv_xrealloc(names, (n + 1) * sizeof *names); nlen = (uint32_t *)conv_xrealloc(nlen, (n + 1) * 4);
-        names[n] = (uint8_t *)conv_kalloc(keep, f.n + 1); memcpy(names[n], f.p, f.n); nlen[n] = (uint32_t)f.n; n++;
-        if (end) break;
-    }
-    if (rc < 0 || !n) { free(f.p); free(names); free(nlen); conv_unmap(&m); return conv_fail(err, errlen, "%s: %s", path, rc < 0 ? "an unclosed quote" : "no header row"); }
+    uint64_t at, line = 1; uint32_t n; uint8_t **names; uint32_t *nlen; int rc = 0;
+    if (csv_names(path, m.p, m.n, &at, &names, &nlen, &n, keep, err, errlen)) { conv_unmap(&m); return -1; }
     *cols = (W5In *)conv_kalloc(keep, n * sizeof **cols);
-    if (csv_parts(m.p, at, m.n, n, names, nlen, *cols, keep)) { free(f.p); free(names); free(nlen); conv_unmap(&m); *ncols = n; return (int)n; }
-    Cells *c = (Cells *)calloc(n, sizeof *c);
-    uint64_t line = 1;
-    while (at < m.n) {
-        uint32_t k = 0;
-        line++;
-        if (m.p[at] == '\n' || m.p[at] == '\r') { at += m.p[at] == '\r' && at + 1 < m.n && m.p[at + 1] == '\n' ? 2 : 1; continue; }   /* empty lines */
-        for (;;) {
-            rc = field(m.p, m.n, &at, &f, &q, &end);
-            if (rc < 0) { conv_fail(err, errlen, "%s: an unclosed quote in row %llu", path, (unsigned long long)line); goto bad; }
-            if (k >= n) { conv_fail(err, errlen, "%s: row %llu has more than %u fields", path, (unsigned long long)line, n); goto bad; }
-            cell(&c[k++], f.p, f.n, !q && !f.n);
-            if (end) break;
-        }
-        if (k != n) { conv_fail(err, errlen, "%s: row %llu has %u fields, not %u", path, (unsigned long long)line, k, n); goto bad; }
+    if (!csv_parts(m.p, at, m.n, n, names, nlen, *cols, keep, NULL, NULL, NULL, NULL)) {
+        Cells *c = (Cells *)calloc(n, sizeof *c);
+        rc = csv_cells(path, m.p, m.n, &at, m.n, n, c, &line, err, errlen);
+        for (uint32_t k = 0; k < n; k++) if (rc) cells_free(&c[k]); else conv_typed(&c[k], 0, names[k], nlen[k], &(*cols)[k], keep);
+        free(c);
     }
-    free(f.p);
-    conv_unmap(&m);
-    for (uint32_t k = 0; k < n; k++) conv_typed(&c[k], 0, names[k], nlen[k], &(*cols)[k], keep, err, errlen);
-    free(c); free(names); free(nlen);
+    conv_unmap(&m); free(names); free(nlen);
+    if (rc) return -1;
     *ncols = n;
     return (int)n;
-bad:
-    for (uint32_t k = 0; k < n; k++) { free(c[k].bytes.p); free(c[k].ends.p); free(c[k].valid.p); }
-    free(c); free(f.p); free(names); free(nlen);
-    conv_unmap(&m);
-    return -1;
 }
 int w5_read_csv(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_IMPORT, VCOL_SUB_IMPORT, err, errlen);
@@ -295,36 +343,35 @@ static inline int64_t col_of(JCol **cs, uint32_t *n, uint32_t *cap, W5Map *names
     for (uint64_t r = 0; r < rows_before; r++) cell(&c->c, NULL, 0, 1);         /* rows before it had no such key */
     return (*n)++;
 }
-/* path: how errors call it */
-static int jsonl_rows(const char *path, const uint8_t *src, uint64_t size, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
-    WJDoc d;
-    wj_init(&d);
-    JCol *cs = NULL;
-    uint32_t n = 0, cap = 0;
-    W5Map names; w5map_init(&names);
-    uint64_t rows = 0, line = 0;
-    WJBuf t = {0};
-    int rc = -1;
-    for (uint64_t at = 0; at < size;) {
-        const uint8_t *e = memchr(src + at, '\n', size - at);
-        uint64_t len = e ? (uint64_t)(e - (src + at)) : size - at;
-        line++;
-        const uint8_t *s = src + at;
-        at += len + 1;
+typedef struct { JCol *cs; uint32_t n, cap; W5Map names; WJDoc d; WJBuf t; uint64_t line; } JRows;
+static void jsonl_begin(JRows *j) { memset(j, 0, sizeof *j); wj_init(&j->d); w5map_init(&j->names); }
+static void jsonl_end(JRows *j) {
+    for (uint32_t k = 0; k < j->n; k++) { free(j->cs[k].name); cells_free(&j->cs[k].c); }
+    free(j->cs); free(j->t.p); w5map_free(&j->names); wj_free(&j->d);
+}
+/* rows from *at on, until one ends at or behind until; a column that is new gets its place here. path: how errors call it */
+static int jsonl_cells(JRows *j, const char *path, const uint8_t *src, uint64_t size, uint64_t *at, uint64_t until, uint64_t *got, char *err, size_t errlen) {
+    WJDoc *const d = &j->d;
+    uint64_t rows = 0;
+    while (*at < until) {
+        const uint8_t *s = src + *at, *e = (const uint8_t *)memchr(s, '\n', (size_t)(size - *at));
+        const uint64_t len = e ? (uint64_t)(e - s) : size - *at;
         uint64_t z = 0;
+        j->line++;
+        *at += len + 1 > size - *at ? size - *at : len + 1;
         while (z < len && (s[z] == ' ' || s[z] == '\t' || s[z] == '\r')) z++;
         if (z == len) continue;
-        wj_clear(&d);
-        int64_t root = wj_parse(&d, s, len);
-        if (root < 0) { conv_fail(err, errlen, "%s: line %llu: %s", path, (unsigned long long)line, d.err); goto out; }
-        if (d.node[root].t != WJ_OBJ) { conv_fail(err, errlen, "%s: line %llu is not a JSON object", path, (unsigned long long)line); goto out; }
+        wj_clear(d);
+        int64_t root = wj_parse(d, s, len);
+        if (root < 0) return conv_fail(err, errlen, "%s: line %llu: %s", path, (unsigned long long)j->line, d->err);
+        if (d->node[root].t != WJ_OBJ) return conv_fail(err, errlen, "%s: line %llu is not a JSON object", path, (unsigned long long)j->line);
         uint64_t *ks, *vs;
-        uint32_t ni = wj_items(&d, (uint64_t)root, &ks, &vs);
+        uint32_t ni = wj_items(d, (uint64_t)root, &ks, &vs);
         for (uint32_t q = 0; q < ni; q++) {
-            int64_t k = col_of(&cs, &n, &cap, &names, d.text + d.node[ks[q]].v.s.a, d.node[ks[q]].v.s.b, rows);
-            JCol *c = &cs[k];
-            if (c->c.rows > rows) { free(ks); free(vs); conv_fail(err, errlen, "%s: line %llu has the key '%.*s' twice", path, (unsigned long long)line, (int)c->nl, c->name); goto out; }
-            const WJNode *v = &d.node[vs[q]];
+            int64_t k = col_of(&j->cs, &j->n, &j->cap, &j->names, d->text + d->node[ks[q]].v.s.a, d->node[ks[q]].v.s.b, rows);
+            JCol *c = &j->cs[k];
+            if (c->c.rows > rows) { free(ks); free(vs); return conv_fail(err, errlen, "%s: line %llu has the key '%.*s' twice", path, (unsigned long long)j->line, (int)c->nl, c->name); }
+            const WJNode *v = &d->node[vs[q]];
             switch (v->t) {
             case WJ_NULL: cell(&c->c, NULL, 0, 1); continue;
             case WJ_TRUE: case WJ_FALSE: c->kinds |= J_BOOL; break;
@@ -333,57 +380,67 @@ static int jsonl_rows(const char *path, const uint8_t *src, uint64_t size, W5In 
             case WJ_STR: c->kinds |= J_STR; break;
             default: c->kinds |= J_OTHER;
             }
-            t.n = 0;
+            j->t.n = 0;
             if (v->t == WJ_STR) { /* text as it is, and as JSON for a mixed column: both kept, the JSON after a zero byte */
-                wjb_put(&t, d.text + v->v.s.a, v->v.s.b);
-                uint8_t zero = 0; wjb_put(&t, &zero, 1);
+                wjb_put(&j->t, d->text + v->v.s.a, v->v.s.b);
+                uint8_t zero = 0; wjb_put(&j->t, &zero, 1);
             }
-            wj_dump(&d, vs[q], 0, &t);
-            cell(&c->c, t.p, t.n, 0);
+            wj_dump(d, vs[q], 0, &j->t);
+            cell(&c->c, j->t.p, j->t.n, 0);
         }
         free(ks); free(vs);
         rows++;
-        for (uint32_t k = 0; k < n; k++) if (cs[k].c.rows < rows) cell(&cs[k].c, NULL, 0, 1);
+        for (uint32_t k = 0; k < j->n; k++) if (j->cs[k].c.rows < rows) cell(&j->cs[k].c, NULL, 0, 1);
     }
-    if (!n) { conv_fail(err, errlen, "%s: no rows", path); goto out; }
-    *cols = (W5In *)conv_kalloc(keep, n * sizeof **cols);
-    for (uint32_t k = 0; k < n; k++) {
-        JCol *c = &cs[k];
-        uint8_t *name = (uint8_t *)conv_kalloc(keep, c->nl + 1);
-        memcpy(name, c->name, c->nl);
-        int kinds = c->kinds, text = kinds == J_STR, simple = kinds && !(kinds & (J_STR | J_OTHER)) && (kinds == J_BOOL || !(kinds & J_BOOL));
-        Cells o = {0};
-        const uint64_t *e = (const uint64_t *)c->c.ends.p;
-        for (uint64_t r = 0; r < c->c.rows; r++) {                   /* the cells as text (strings) or JSON (the rest) */
-            const uint8_t *p = c->c.bytes.p + (r ? e[r - 1] : 0);
-            uint64_t len = e[r] - (r ? e[r - 1] : 0);
-            int null = !c->c.valid.p[r];
-            const uint8_t *zero = null ? NULL : memchr(p, 0, len);
-            int is_str = zero && len && p[len - 1] == '"';
-            if (null) cell(&o, NULL, 0, 1);
-            else if (text) cell(&o, p, (uint64_t)(zero - p), 0);
-            else if (is_str) cell(&o, zero + 1, len - (uint64_t)(zero + 1 - p), 0);
-            else cell(&o, p, len, 0);
-        }
-        free(c->c.bytes.p); free(c->c.ends.p); free(c->c.valid.p);
-        W5In *in = &(*cols)[k];
-        if (simple || text || !kinds) { if (conv_typed(&o, text, name, c->nl, in, keep, err, errlen)) goto out; }
-        else {
-            memset(in, 0, sizeof *in);
-            in->kind = W5I_DOCS; in->name = name; in->name_len = c->nl; in->rows = o.rows;
-            in->bytes = (const uint8_t *)conv_kept(keep, o.bytes.p ? o.bytes.p : calloc(1, 1)); in->ends = (const uint64_t *)conv_kept(keep, o.ends.p);
-            in->valid = o.nulls ? (const uint8_t *)conv_kept(keep, o.valid.p) : NULL;
-            if (!o.nulls) free(o.valid.p);
-        }
+    *got = rows;
+    return 0;
+}
+/* what a column becomes when nobody says it: CONV_OWN: numbers or booleans, as CType says; CONV_TEXT: strings; CONV_DOCS: anything */
+static int jsonl_as(int kinds) { return kinds == J_STR ? CONV_TEXT : !kinds || (!(kinds & (J_STR | J_OTHER)) && (kinds == J_BOOL || !(kinds & J_BOOL))) ? CONV_OWN : CONV_DOCS; }
+/* from: cells of jsonl_cells, they are used up. as CONV_TEXT: strings as they are, all else as JSON. t: for CONV_OWN; NULL: found here */
+static void jsonl_make(Cells *from, int as, const CType *t, const uint8_t *name, uint32_t nl, W5In *in, W5Keep *keep) {
+    Cells o = {0};
+    const uint64_t *e = (const uint64_t *)(const void *)from->ends.p;
+    for (uint64_t r = 0; r < from->rows; r++) {                      /* the cells as text (strings) or JSON (the rest) */
+        const uint8_t *p = from->bytes.p + (r ? e[r - 1] : 0);
+        uint64_t len = e[r] - (r ? e[r - 1] : 0);
+        int null = !from->valid.p[r];
+        uint64_t z = null ? 0 : len;
+        while (z && p[z - 1]) z--;                                   /* the last zero byte: in JSON there is none, in a text there may be some */
+        const uint8_t *zero = z ? p + z - 1 : NULL;
+        int is_str = zero && p[len - 1] == '"';
+        if (null) cell(&o, NULL, 0, 1);
+        else if (is_str && as == CONV_TEXT) cell(&o, p, (uint64_t)(zero - p), 0);
+        else if (is_str) cell(&o, zero + 1, len - (uint64_t)(zero + 1 - p), 0);
+        else cell(&o, p, len, 0);
     }
-    *ncols = n;
-    rc = (int)n;
-out:
-    for (uint32_t k = 0; k < n; k++) free(cs[k].name);
-    if (rc < 0) for (uint32_t k = 0; k < n; k++) { free(cs[k].c.bytes.p); free(cs[k].c.ends.p); free(cs[k].c.valid.p); }
-    free(cs); free(t.p);
-    w5map_free(&names);
-    wj_free(&d);
+    cells_free(from);
+    if (as == CONV_OWN && !t) conv_typed(&o, 0, name, nl, in, keep);
+    else if (as != CONV_DOCS) conv_make(&o, as == CONV_TEXT ? NULL : t, name, nl, in, keep);
+    else {
+        memset(in, 0, sizeof *in);
+        in->kind = W5I_DOCS; in->name = name; in->name_len = nl; in->rows = o.rows;
+        in->bytes = (const uint8_t *)conv_kept(keep, o.bytes.p ? o.bytes.p : calloc(1, 1)); in->ends = (const uint64_t *)conv_kept(keep, o.ends.p ? o.ends.p : calloc(1, 8));
+        in->valid = o.nulls ? (const uint8_t *)conv_kept(keep, o.valid.p) : NULL;
+        if (!o.nulls) free(o.valid.p);
+    }
+}
+static int jsonl_rows(const char *path, const uint8_t *src, uint64_t size, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
+    JRows j; uint64_t at = 0, rows = 0;
+    jsonl_begin(&j);
+    int rc = jsonl_cells(&j, path, src, size, &at, size, &rows, err, errlen);
+    if (!rc && !j.n) rc = conv_fail(err, errlen, "%s: no rows", path);
+    if (!rc) {
+        *cols = (W5In *)conv_kalloc(keep, j.n * sizeof **cols);
+        for (uint32_t k = 0; k < j.n; k++) {
+            JCol *c = &j.cs[k];
+            uint8_t *name = (uint8_t *)conv_kalloc(keep, c->nl + 1);
+            memcpy(name, c->name, c->nl);
+            jsonl_make(&c->c, jsonl_as(c->kinds), NULL, name, c->nl, &(*cols)[k], keep);
+        }
+        *ncols = j.n; rc = (int)j.n;
+    }
+    jsonl_end(&j);
     return rc;
 }
 static int w5_read_jsonl_go(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, char *err, size_t errlen) {
@@ -399,6 +456,8 @@ int w5_read_jsonl(const char *path, W5In **cols, uint32_t *ncols, W5Keep *keep, 
     VLOG_DONE(c_, rc_, path, *ncols ? (*cols)[0].rows : 0);
     return rc_;
 }
+
+#include "pieces.c"
 
 /* ---------------------------------------------------------------- dump */
 
