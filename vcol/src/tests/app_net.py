@@ -779,6 +779,40 @@ def key(d):                              # a key that lies anywhere, by its path
     t.end()
 
 
+def past(d):                             # the history of a file on a server: seen from here, switched only there
+    t, w, s, p, fp, pub = world(d)
+    p.open("h.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT PRIMARY KEY, a TEXT)", CHANGE)
+    assert story(p, 1) == {"on": False, "exists": False}
+    for do in (2, 3):
+        fails(-4, story, p, do)
+    assert not os.path.exists(os.path.join(t.root, "h.vcol.hist"))
+    r = subprocess.run([VCOL, "history", os.path.join(t.root, "h.vcol"), "on"], capture_output=True, text=True)
+    assert not r.returncode, r.stderr
+    p.sql("INSERT INTO t VALUES (1, 'x'), (2, 'y')", CHANGE)
+    p.sql("UPDATE t SET a = 'z' WHERE id = 2 KEEP VERSION", CHANGE)
+    p.ask(DO, (1, p.file), (2, 19), (3, "t"), (4, "u"), (5, 1))
+    v = Work(p)
+    v.go("import", v.send("x.csv", b"id\n50\n"), database="main", table="u", columns=same("id"))
+    e = story(p, without_cleanup=True)["entries"]
+    assert [x["how"] for x in e] == ["import", "app", "SQL UPDATE", "SQL INSERT", "switched on"], e
+    assert all(x["who"] == "key:" + fp["me"] and x["host"] == "network" for x in e[:4]), e
+    assert "path" not in story(p, 1) and t.root not in json.dumps(story(p, 1))
+    assert "rename" in e[1]["ops"] and story(p, 1)["on"] and not any(x in json.dumps(e) for x in (d, "127.0.0.1"))
+    w.cut()
+    assert until(lambda: p.state()["state"] == READY)
+    p.open("h.vcol")
+    assert len(story(p, without_cleanup=True)["entries"]) == 5
+    # only reading: the history too, but nothing else
+    t.allow("%s r\n" % fp["me"])
+    until(lambda: (time.sleep(0.1), refusing(p.list), p.state()["state"] == READY and p.state()["rights"] == "r")[2])
+    p.open("h.vcol")
+    assert story(p)["entries"]
+    fails(-4, p.sql, "RESTORE TABLE u TO VERSION 1", CHANGE)
+    s.end()
+    t.end()
+
+
 def first(d):                            # a server that speaks version 1 only
     global VCOL
     now, VCOL = VCOL, os.environ["OLD1"]
@@ -868,7 +902,7 @@ def speed(d):                            # not a test: one way there and back
     t.end()
 
 
-NET = {f.__name__: f for f in (servers, rights, once, jobs, anew, anew_wal, anew_work, on, shake, programs, there, key)}
+NET = {f.__name__: f for f in (servers, rights, once, jobs, anew, anew_wal, anew_work, on, shake, programs, there, key, past)}
 NET.update({"far_" + x: through(x) for x in ("values", "pages", "together", "ends", "works", "types")})
 if __name__ == "__main__":
     bad = 0

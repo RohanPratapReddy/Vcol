@@ -620,6 +620,7 @@ static void wap_work(WapLane *l, const WapJob *job) {
     else if (!strcmp(what, "leave")) { if (k) { pthread_mutex_lock(&l->f->mu); wap_take_free(k); pthread_mutex_unlock(&l->f->mu); } }
     else if (!l->f->line && (rc = wap_open(l, err, sizeof err))) {}
     else {
+        HST_ENTER(l->d, NULL, !strcmp(what, "import") ? 'I' : !strcmp(what, "vacuum") ? 'C' : 'B');
         v9_work = &w; if (l->f->note && (!strcmp(what, "import") || !strcmp(what, "vacuum"))) wap_note_begin(l->f->note, job->id, 1, 1, l->f->path, NULL);
         if (k && !strcmp(what, "import")) k->marked = 0;              /* it is needed only once */
         const int in = !strcmp(what, "look") || !strcmp(what, "import"), to = !strcmp(what, "export") || !strcmp(what, "backup"), far = l->f->line && strcmp(what, "look"), whose = *l->f->who != 0, stays = whose && to && folder == 1, host = whose && !stays;      /* stays: into the folder here, though it was asked from afar */
@@ -651,7 +652,7 @@ static void wap_work(WapLane *l, const WapJob *job) {
         } else if (!strcmp(what, "verify")) { if (!(rc = whose ? vdb_whole_file(l->f->path, l->f->who, err, sizeof err) : VU_OK) && !(rc = wap_next(&t, "read", 0, err, sizeof err))) rc = vdb_verify(l->d, NULL, &out, err, sizeof err); }
         else if (!strcmp(what, "vacuum")) { if (!(rc = wap_next(&t, "write", 0, err, sizeof err))) rc = vdb_vacuum(l->d, NULL, err, sizeof err); }
         else rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "there is no such work");
-        v9_work = NULL;
+        v9_work = NULL; HST_LEAVE();
     }
     if (rc < 0 && v9_told(&l->stop) && !(l->f->line && rc == VU_E_IO)) { snprintf(err, sizeof err, "stopped"); rc = VU_E_OTHER; faults.n = 0; }
     wap_work_over(job->w, rc, err, &out, &faults);

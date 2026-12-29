@@ -7,7 +7,7 @@
  * the question, and the next connection of the same key can ask for it (Ended); before that is answered, the old connection is ended for good. Long work goes on without its connection, as with pages. When the server itself has ended meanwhile, its notes tell (note.c). A file that was
  * being sent, and was given a mark for this, waits ten minutes for the connection that goes on with it. */
 
-#define WAP_VERSION 2                                                 /* what is said over the network. Both sides use the lower one of the two; 2: notes, marks, exports into the folder there, p */
+#define WAP_VERSION 3                                                 /* what is said over the network. Both sides use the lower one of the two; 2: notes, marks, exports into the folder there, p; 3: the history of a file */
 #define WAP_WAITING 64                                                /* files that wait for the rest of them */
 
 #define WAP_KEEP_MS 600000
@@ -86,6 +86,7 @@ static int wap_host_may(const WapConn *c, uint32_t kind, int change, uint64_t wh
         VDB_DO_CODE_STEP, VDB_DO_CODE_TEXT, VDB_DO_LOGIN, VDB_DO_FAULTS},
         alter[] = {VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_CREATE_DB, VDB_DO_RENAME_DB, VDB_DO_DROP_DB, VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD},
         prog[] = {VDB_DO_CODE_APPROVE, VDB_DO_CODE_PUT, VDB_DO_CODE_DROP, VDB_DO_CODE_ALTER, VDB_DO_CODE_IMPORT, VDB_DO_CODE_RIGHTS, VDB_DO_CODE_SHEET, VDB_DO_TRIAL};
+    if (kind == 29 && change) return vu_fail(err, errlen, VU_E_PERM, "the history of a file is switched on and off only on the computer where the file is");
     int need = change || kind == 20 || kind == 21;
     if (kind == 4) while (pb_next(&r)) need |= r.f == 3 && r.v;
     if (kind == 22) while (pb_next(&r)) { if (r.f == 5) need |= r.v != 0; else if (r.f == 2 && r.w == 2) need |= !(r.v == 6 && (!memcmp(r.s, "export", 6) || !memcmp(r.s, "backup", 6) || !memcmp(r.s, "verify", 6))); }

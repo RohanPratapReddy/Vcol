@@ -9,7 +9,7 @@ message Ask {
   oneof is {
     Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
-    Servers servers = 25; Server server = 26; Ended ended = 28;            // 12 to 19 and 30 are kept for signing in
+    Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29;            // 12 to 19 and 30 are kept for signing in
   }
 }
 message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
@@ -45,6 +45,9 @@ message Server { uint32 do = 1; uint32 no = 2; string name = 3; string address =
 // one began (24 bytes: which start of the server it was, and of its machine), so that it can look into its notes when it was started anew since
 message Ended  { bytes token = 1; uint64 id = 2; bytes run = 3; uint64 boot = 4; }
 message Follow { uint64 job = 1; }
+// what was done to a file (utils/history/history.h), do: 1 its state, 2 on, 3 off, 4 the list. json: of 2 {"most"}, of 4 {"table","kind","who","from","to","skip","limit","without_cleanup"}. Done.json is what vcol_history answers.
+// 2 and 3 only on the computer where the file is; 1 and 4 only for who may read the whole file
+message History { uint32 file = 1; uint32 do = 2; string json = 3; }
 
 message Say {
   uint64 id = 1;                                         // 0: nobody asked
@@ -70,7 +73,7 @@ message Table   { string database = 1; string table = 2; }
 message Changed { uint32 file = 1; repeated Table table = 2; bool other = 3; }
 // all: these are all of them; else only what is different. state: 0 off, 1 is being connected, 2 connected, 3 broken and tried again (retry_ms: when), 4 refused, 5 the key needs its password. hidden: the address is a number, which is not shown
 message Farther { repeated Far server = 1; repeated Key key = 2; bool all = 3; }
-// rights: letters: r read, w change, p programs as well. version: what both sides know, 2: files can be saved there; key_id is not there when the key lies elsewhere
+// rights: letters: r read, w change, p programs as well. version: what both sides know, 2: files can be saved there, 3: the history can be seen; key_id is not there when the key lies elsewhere
 message Far     { uint32 no = 1; string name = 2; string address = 3; bool hidden = 4; string key = 5; uint32 state = 6; string rights = 7; string text = 8; sint64 used_ms = 9; uint64 retry_ms = 10; string key_id = 12; string fingerprint = 13; uint32 version = 14; }
 message Key     { string id = 1; string name = 2; string fingerprint = 3; bool locked = 4; string folder = 5; }
 // between two computers only. Bytes: a file that was asked for, with its name first; Became, state: 0 it never came, 1 still at it, 2 over, 3 it stood in a transaction that was not finished, 4 nobody can know, 5 a part of its commands was done; known: that in words; say: its last Say; rows: it had more than that

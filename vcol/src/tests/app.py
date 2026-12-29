@@ -1195,6 +1195,104 @@ def limits(d):                           # long work has the rights of who is si
     s.end()
 
 
+HISTORY = 29
+
+
+def story(p, do=4, **j):                 # 1 state, 2 on, 3 off, 4 the list
+    return json.loads(one(one(p.ask(HISTORY, (1, p.file), (2, do), *([(3, json.dumps(j))] if j else []))[-1], 10), 2, b"null"))
+
+
+def history(d):                          # on, off, the list, going back and forth, and who may see it
+    s = Service(d)
+    p = Page(s)
+    p.open("h.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT PRIMARY KEY, a TEXT)", CHANGE)
+    assert story(p, 1) == {"on": False, "exists": False}
+    refused(story, p)                    # there is none
+    x = story(p, 2, most=300)
+    assert x["on"] and x["most"] == 300 and x["index_bytes"] == 2 and os.path.exists(os.path.join(d, "h.vcol.hist")), x
+    assert "path" not in x and d not in json.dumps(x), x
+    refused(story, p, 2, most=1)
+    refused(lambda: story(p, 1, path="/etc/passwd"))
+    refused(lambda: story(p, 4, path="/etc/passwd"))
+    refused(lambda: story(p, 9))
+    p.sql("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')", CHANGE)
+    p.sql("UPDATE t SET a = 'secret text' WHERE id = 2 KEEP VERSION", CHANGE)
+    p.sql("DELETE FROM t WHERE id = 1 KEEP VERSION", CHANGE)
+    e = story(p, without_cleanup=True)["entries"]
+    assert [x["how"] for x in e] == ["SQL DELETE", "SQL UPDATE", "SQL INSERT", "switched on"], e
+    assert e[0]["host"] and e[0]["host"] != "network" and e[0]["who"], e[0]
+    c = e[1]["changes"][0]
+    assert c["ops"] == ["update"] and c["table"] == "t" and c["database"] == "main" and c["rows"] == "1" and c["columns"] == "a" and c["count"] == 1 and c["version"] == 1, c
+    assert "secret text" not in json.dumps(e) and d not in json.dumps(e)
+    assert len(story(p, kind="delete")["entries"]) == 1 and len(story(p, table="none")["entries"]) == 0
+    x = story(p, limit=2, without_cleanup=True)
+    assert len(x["entries"]) == 2 and x["more"] and story(p, limit=2, skip=2, without_cleanup=True)["entries"] == e[2:4]
+    assert story(p, **{"from": e[1]["at"], "to": e[1]["at"]})["entries"] == [e[1]]
+    # back, and what was there before that is kept too
+    for do in (1, 2):
+        assert d not in json.dumps(story(p, do))
+    v = [x[0] for x in p.sql("SHOW VERSIONS FROM t")]
+    assert v == [1, 2]
+    now = p.sql("SELECT * FROM t ORDER BY id")
+    p.sql("RESTORE TABLE t TO VERSION 1 KEEP VERSION 'before going back'", CHANGE)
+    assert p.sql("SELECT * FROM t ORDER BY id") == [(1, "x"), (2, "y"), (3, "z")]
+    v = p.sql("SHOW VERSIONS FROM t")
+    assert v[-1][0] == 3 and v[-1][5] == "before going back", v
+    p.sql("RESTORE TABLE t TO VERSION 3 KEEP VERSION", CHANGE)
+    assert p.sql("SELECT * FROM t ORDER BY id") == now
+    fails(-1, p.sql, "RESTORE TABLE t TO VERSION 1 KEEP VERSION SCOPE q", CHANGE)
+    refused(p.sql, "RESTORE TABLE t TO VERSION 1 KEEP", CHANGE)
+    p.sql("RESTORE TABLE t TO VERSION 1", CHANGE)
+    assert [x[0] for x in p.sql("SHOW VERSIONS FROM t")] == [1, 2, 3, 4]
+    # a change that kept nothing lies between: refused, and nothing is different
+    p.sql("UPDATE t SET a = 'q' WHERE id = 3", CHANGE)
+    now = p.sql("SELECT * FROM t ORDER BY id")
+    refused(p.sql, "RESTORE TABLE t TO VERSION 1 KEEP VERSION", CHANGE)
+    assert p.sql("SELECT * FROM t ORDER BY id") == now
+    # imports and backups say what they are
+    k = zag(one(one(p.ask(20, (1, p.file), (2, "a.csv"), (3, 7))[-1], 10), 1))
+    p.ask(21, (1, p.file), (2, k), (3, b"id\n9\n8\n"[:7]))
+    p.ask(22, (1, p.file), (2, "import"), (3, k), (4, json.dumps(dict(format="csv", database="main", table="t", columns=[{"from": "id", "to": "id"}]))))
+    e = story(p, without_cleanup=True)["entries"][0]
+    assert e["how"] == "import" and "import" in e["ops"] and "append" in e["ops"], e
+    p.ask(22, (1, p.file), (2, "backup"), (5, 0), (6, "copy.vcol"))
+    e = story(p, kind="backup")["entries"]
+    assert len(e) == 1 and e[0]["how"] == "backup", e
+    x = story(p, 1)
+    assert x["backup"] and not x["changed_since_backup"], x
+    p.sql("INSERT INTO t VALUES (10, 'n')", CHANGE)
+    assert story(p, 1)["changed_since_backup"]
+    # in a transaction it is not switched; off keeps the entries
+    p.sql("BEGIN; INSERT INTO t VALUES (11, 'n')", CHANGE)
+    refused(story, p, 3)
+    p.sql("COMMIT", CHANGE)
+    n = story(p, 1)["held"]
+    x = story(p, 3)
+    assert not x["on"] and x["exists"] and x["held"] >= n, x
+    p.sql("INSERT INTO t VALUES (12, 'n')", CHANGE)
+    assert story(p, 1)["held"] == x["held"]
+    assert story(p, 2)["on"] and "unknown" in story(p)["entries"][0]["ops"]
+    # with rights: only who may read all of it
+    p.sql("CREATE USER boss PASSWORD 'long enough 1'; GRANT ALL, GRANT ON * TO boss; CREATE USER ann PASSWORD 'long enough 2'; GRANT SELECT ON t TO ann", CHANGE)
+    r = subprocess.run([VCOL, "sql", os.path.join(d, "h.vcol"), "SET RIGHTS passwords"], capture_output=True, text=True)
+    assert not r.returncode, r.stderr
+    p.close()
+    for user, word, may in ((None, None, False), ("ann", "long enough 2", False), ("boss", "long enough 1", True)):
+        q = Page(s, secret=p.secret)
+        q.open("h.vcol")
+        for change in (0, 1) if user else ():
+            q.ask(DO, (1, q.file), (2, 29), (3, user), (4, word), (5, change))
+        if may:
+            q.sql("INSERT INTO t VALUES (20, 'n')", CHANGE)
+            assert story(q)["entries"][0]["who"] == "boss" and story(q, 3)["on"] is False
+        else:
+            for do in (1, 2, 3, 4):
+                fails(-4, story, q, do)
+        q.close()
+    s.end()
+
+
 def e_code(p, sql):                      # what the engine itself says of it
     if sql is None:
         return -1
@@ -1205,7 +1303,7 @@ def e_code(p, sql):                      # what the engine itself says of it
     raise AssertionError("it went through")
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay)}
+TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, history)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

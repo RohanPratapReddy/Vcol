@@ -180,10 +180,10 @@ static void hst_who(char who[200], char host[200], char how[64]) {
     char name[200] = ""; if (gethostname(name, sizeof name - 1)) name[0] = 0;
     const char *a = getenv("USER"); snprintf(who, 200, "%s", u ? u : a ? a : "");
 #endif
-    snprintf(host, 200, "%s", d && d->no_files ? "network" : name);
+    snprintf(host, 200, "%s", d && d->no_files && !(d->page && !d->ident) ? "network" : name);      /* page without ident: the database app of this computer */
     how[0] = 0;
     if (hst_cmd.kind == 'S' && hst_cmd.text) { char s[48]; int k = 0; const char *p = hst_cmd.text; while (*p && !isalpha((uint8_t)*p)) p++; while (k < 40 && isalpha((uint8_t)*p)) s[k++] = (char)toupper((uint8_t)*p++); s[k] = 0; snprintf(how, 64, "SQL %s", s); }
-    else snprintf(how, 64, "%s", hst_cmd.kind == 'D' ? "documents" : hst_cmd.kind == 'K' ? "keys" : hst_cmd.kind == 'C' ? "clean-up" : hst_cmd.kind == 'O' ? "switched on" : "library");
+    else snprintf(how, 64, "%s", hst_cmd.kind == 'D' ? "documents" : hst_cmd.kind == 'K' ? "keys" : hst_cmd.kind == 'C' ? "clean-up" : hst_cmd.kind == 'O' ? "switched on" : hst_cmd.kind == 'I' ? "import" : hst_cmd.kind == 'B' ? "backup" : hst_cmd.kind == 'A' ? "app" : "library");
 }
 
 /* ---- the file of the history */
@@ -286,7 +286,7 @@ static int hst_note_in(const char *path, uint32_t ops, char *err, size_t errlen)
         const uint64_t txn = r && r->walfd >= 0 ? r->wal_txn : 0, wal = r ? r->wal_end : 0;
         if (!rc && (ops || !l.held || l.gen != r->gen || l.salt != r->salt || l.wal != wal)) {
             const uint64_t idx = hst_mod(l.ever, most); char who[200], host[200], how[64], t[40]; hst_time(now, t);
-            h.rc = 0; hst_trim(&h, most, &l); hst_compare(&h, path, r, &l, idx, &sum); hst_who(who, host, how);
+            h.rc = 0; hst_trim(&h, most, &l); hst_compare(&h, path, r, &l, idx, &sum); if (hst_cmd.kind == 'I' && sum.n) sum.ops |= VHS_IMPORT; hst_who(who, host, how);
             const int none = (ops & VHS_UNKNOWN) != 0;               /* nobody knows whose it is */
             const VdbCell c[13] = {hc_u(idx), hc_s(t), hc_u(l.end), hc_u(end), hc_u(r->gen), hc_u(txn), hc_u(r->salt), hc_u(wal), hc_u(sum.ops | ops), hc_s(none ? NULL : who), hc_s(none ? NULL : host), hc_s(none ? NULL : how), sum.version ? hc_u(sum.version) : hc_s(NULL)};
             hst_run(&h, "INSERT INTO files VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)", c, 13);
@@ -457,24 +457,26 @@ static int hst_list(LpOpt *p, const char *path, WJBuf *out, char *err, size_t er
     if (tab) { c[n++] = hc_s(tab); vu_f(&q, " AND idx IN (SELECT idx FROM changes WHERE tab = $%u)", n); }
     if (op) { c[n++] = hc_u(1ull << bit); c[n++] = hc_u(2ull << bit); vu_f(&q, " AND op %% $%u >= $%u", n, n - 1); }
     if (who) { c[n++] = hc_s(who); vu_f(&q, " AND who = $%u", n); }
+    if (lp_flag(p, "without_cleanup")) vu_s(&q, " AND (how IS NULL OR how <> 'clean-up')");
+    if (p->rc) { vdb_rollback(h.d, NULL, err, 0); free(q.p); return hst_shut(&h, p->rc); }
     if (from) { c[n++] = hc_s(from); vu_f(&q, " AND at >= $%u::timestamp", n); }
     if (to) { c[n++] = hc_s(to); vu_f(&q, " AND at <= $%u::timestamp", n); }
     vu_f(&q, " ORDER BY at DESC, gen DESC, wal DESC LIMIT %lld OFFSET %lld", (long long)limit + 1, (long long)skip); wjb_put(&q, "", 1);
     VdbResult *r = hst_do(&h, (const char *)q.p, c, n); const uint64_t all = h.rc ? 0 : vdb_result_rows(r);
     vu_s(out, "{\"entries\":[");
     for (uint64_t k = 0; k < all && k < (uint64_t)limit && !h.rc; k++) {
-        static const char *const key[] = {NULL, "at", "before", "after", NULL, "who", "host", "how", "version"}, *const ck[] = {NULL, "database", "table", "part", "rows", "columns", "version", "place", "bits"};
+        static const char *const key[] = {NULL, "at", "before", "after", NULL, "who", "host", "how", "version"}, *const ck[] = {NULL, "database", "table", "part", "rows", "columns", "version", "place", "bits", "count"};
         const uint64_t idx = hc_get(vdb_result_cell(r, k, 0)); vu_f(out, "%s{\"idx\":%llu", k ? "," : "", VU_U(idx));
         for (uint32_t z = 1; z < 9; z++) if (key[z]) hst_put(out, key[z], vdb_result_cell(r, k, z)); else { vu_s(out, ",\"ops\":"); hst_ops_put(out, hc_get(vdb_result_cell(r, k, z))); }
-        const VdbCell i = hc_u(idx); VdbResult *s = hst_do(&h, "SELECT op, db, tab, part, rows, cols, version, place, bits FROM changes WHERE idx = $1", &i, 1);
+        const VdbCell i = hc_u(idx); VdbResult *s = hst_do(&h, "SELECT op, db, tab, part, rows, cols, version, place, bits, n FROM changes WHERE idx = $1", &i, 1);
         vu_s(out, ",\"changes\":[");
-        for (uint64_t y = 0; !h.rc && y < vdb_result_rows(s); y++) { vu_s(out, y ? ",{\"ops\":" : "{\"ops\":"); hst_ops_put(out, hc_get(vdb_result_cell(s, y, 0))); for (uint32_t z = 1; z < 9; z++) hst_put(out, ck[z], vdb_result_cell(s, y, z)); vu_s(out, "}"); }
+        for (uint64_t y = 0; !h.rc && y < vdb_result_rows(s); y++) { vu_s(out, y ? ",{\"ops\":" : "{\"ops\":"); hst_ops_put(out, hc_get(vdb_result_cell(s, y, 0))); for (uint32_t z = 1; z < 10; z++) hst_put(out, ck[z], vdb_result_cell(s, y, z)); vu_s(out, "}"); }
         vu_s(out, "]}"); vdb_result_free(s);
     }
     vu_f(out, "],\"more\":%s}", all > (uint64_t)limit ? "true" : "false");
     vdb_result_free(r); free(q.p); return hst_shut(&h, h.rc ? h.rc : rc);
 }
-#define VHQ_NAMES " do path most table kind who from to skip limit "
+#define VHQ_NAMES " do path most table kind who from to skip limit without_cleanup "
 static int vhq_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
     const char *what = lp_text(o, "do"), *path = lp_text(o, "path"); const uint64_t at = out->n; int rc = o->rc;
     if (rc) return rc;

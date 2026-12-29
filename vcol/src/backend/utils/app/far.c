@@ -429,6 +429,11 @@ static int wap_far(WapConn *c, const WJBuf *q, uint64_t id, uint32_t kind, PbIn 
         if (*rc > 0) *rc = 0;
         free(rel); return 1;
     }
+    if (f && f->line && kind == 29) {
+        pthread_mutex_lock(&f->line->mu); const int old = f->line->state == WAP_READY && f->line->there.version < 3; pthread_mutex_unlock(&f->line->mu);
+        if (old) { *rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "The Vcol on this server is older and cannot show the history here"); return 1; }
+        *rc = 0; (void)wap_line_ask(f->line, id, 29, 0, NULL, q->p, q->n, o); return 1;
+    }
     if (!f || !f->line || kind >= 20) return 0;                       /* files on their way and long work are taken in here (wap_far_work) */
     *rc = 0; WapLine *const n = f->line;
     if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_leave_as(f, 2); }

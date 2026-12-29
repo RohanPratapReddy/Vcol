@@ -19,8 +19,9 @@ int vhs_state(const char *path, WJBuf *out, char *err, size_t errlen);
  *   state                                                   {"on": false, "exists": false}, or {"on", "exists", ..} with what vhs_state says
  *   on     [most]                                           the state
  *   off                                                     the state
- *   list   [table kind who from to skip limit]                {"entries": [{"idx","at","before","after","ops":[..],"who","host","how","version","changes":[{"ops","database","table","part","rows","columns","version",
- *                                                           "place","bits"}]}], "more": true when older ones follow}: the newest first. from, to: times like 2026-12-28 17:00:00, UTC. limit: 100, at most 1000 */
+ *   list   [table kind who from to skip limit without_cleanup]  {"entries": [{"idx","at","before","after","ops":[..],"who","host","how","version","changes":[{"ops","database","table","part","rows","columns","version",
+ *                                                           "place","bits","count"}]}], "more": true when older ones follow}: the newest first. from, to: times like 2026-12-28 17:00:00, UTC. limit: 100, at most 1000. count: rows that
+ *                                                           this piece touched. without_cleanup: not what only moved in the file */
 int vcol_history(const char *options, uint64_t n, WJBuf *out, char *err, size_t errlen);
 /* what is new in the file becomes an entry. ops: said beside what is seen (VHS_BACKUP), else 0 */
 int vhs_note(const char *path, uint32_t ops, char *err, size_t errlen);

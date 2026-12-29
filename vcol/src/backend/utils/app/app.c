@@ -159,12 +159,38 @@ static void wap_do(WapLane *l, const WapJob *j, WJBuf *o) {
     else if (!(rc = wap_open(l, err, sizeof err))) {
         static const uint8_t plain[] = {VDB_DO_USE, VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_CREATE_DB, VDB_DO_RENAME_DB, VDB_DO_DROP_DB, VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD};      /* these change the file with a commit, or nothing */
         if (l->f->note && l->change == 1 && j->id) wap_note_begin(l->f->note, j->id, what < 256 && memchr(plain, (int)what, sizeof plain), 1, l->f->path, NULL);
-        rc = vdb_do(l->d, (int)what, a, b, &json, err, sizeof err);
+        HST_ENTER(l->d, NULL, 'A'); rc = vdb_do(l->d, (int)what, a, b, &json, err, sizeof err); HST_LEAVE();
     }
     if (!j->id) {}                                                    /* a login, which the page has asked of another thread */
     else if (rc < 0) wap_fail(l->f->c, o, j->id, rc, err); else wap_done(l->f->c, o, j->id, rc, &json);
     if (b) OPENSSL_cleanse(b, strlen(b));
     free(a); free(b); free(json.p);
+}
+/* the history of the file (utils/history). It tells of all tables, so it is for who may read all of them; it is switched only on the computer where the file is */
+static void wap_history(WapLane *l, const WapJob *j, WJBuf *o) {
+    PbIn r = pb_in(j->p, j->n); char *json = NULL, err[600] = ""; uint64_t what = 0; int bad = 0, rc; WJBuf out = {NULL, 0, 0}; const int whose = *l->f->who != 0;
+    while (pb_next(&r)) { if (r.f == 2) what = r.v; else if (r.f == 3) { free(json); bad |= !(json = wap_text(&r)); } }
+    if (bad || r.bad || !what || what > 4) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question");
+    else if (!(rc = wap_open(l, err, sizeof err)) && !(rc = rg_need(l->d, NULL, NULL, what == 2 || what == 3 ? RG_ALL : RG_SELECT, err, sizeof err)) && !(whose && (rc = vdb_whole_file(l->f->path, l->f->who, err, sizeof err)))) {
+        LpOpt p; const char *q = json ? json : "{}";
+        if (!(rc = lp_open(&p, q, strlen(q), what == 2 ? " most " : what == 4 ? " table kind who from to skip limit without_cleanup " : " ", err, sizeof err))) {
+            if (what == 4) rc = hst_list(&p, l->d->file, &out, err, sizeof err);
+            else if (l->d->in && what != 1) rc = vu_fail(err, sizeof err, VU_E_BUSY, "a transaction is open in this file: finish it first");
+            else {
+                const int64_t most = what == 2 ? lp_in(&p, p.x, "most", -1, 0, INT64_MAX) : -1; rc = p.rc;
+                if (!rc && what == 2) rc = vhs_on(l->d->file, most < 0 ? VHS_SAME : (uint64_t)most, err, sizeof err);
+                if (!rc && what == 3) { HST_ENTER(l->d, NULL, 'A'); rc = vhs_off(l->d->file, err, sizeof err); HST_LEAVE(); }
+                if (rc) {} else if (vhs_is(l->d->file)) {
+                    wjb_put(&out, "{", 1); WJBuf all = {NULL, 0, 0}; rc = vhs_state(l->d->file, &all, err, sizeof err); if (!rc) wjb_put(&all, "", 1);
+                    const char *from = rc ? NULL : strstr((const char *)all.p, ",\"on\":"); if (from) vu_s(&out, from + 1); else out.n = 0;      /* without its path, which stands first: nobody there is told where the file lies */
+                    free(all.p);
+                } else vu_s(&out, "{\"on\":false,\"exists\":false}");
+            }
+        }
+        lp_close(&p);
+    }
+    if (rc) wap_fail(l->f->c, o, j->id, rc, err); else wap_done(l->f->c, o, j->id, 0, &out);
+    free(json); free(out.p);
 }
 static void wap_take_waits(WapFile *f, WapTake *t);
 static int wap_take_again(WapFile *f, const uint8_t mark[16], const char *name, uint64_t size, WapTake *t);
@@ -248,6 +274,7 @@ static void *wap_lane(void *own) {
         else if (off) { snprintf(e, sizeof e, "stopped"); wap_fail(f->c, &o, j->id, VU_E_OTHER, e); }
         else if (j->kind == 6) wap_query(l, j, &o);
         else if (j->kind == 10) wap_do(l, j, &o);
+        else if (j->kind == 29) wap_history(l, j, &o);
         else if (j->w) wap_work(l, j);
         else wap_page(l, j, &o);
         if (*f->who && l->change == 1 && j->id) { wap_note_end(f->note, j->id, l->d && l->d->in, l->rows, o.p + WSK_ROOM, o.n > WSK_ROOM ? o.n - WSK_ROOM : 0); wap_end_is(f, j->id, &o, l->d && l->d->in, l->rows); }
@@ -396,8 +423,8 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); if (!*known) wsk_close(&c->w, 1008); return *known ? 0 : -1; }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
-    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
-    WapFile *f = kind == 9 || kind == 24 || kind > 24 ? NULL : wap_of(c, no);
+    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
+    WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29) ? NULL : wap_of(c, no);
     if (!rc && c->l) rc = wap_host_may(c, kind, change != 0, one, pb_in(p, n), err, sizeof err);
     if (!rc && !c->l && wap_far(c, q, id, kind, pb_in(p, n), f, change != 0, &rc, o, err, sizeof err)) {}
     else if (rc) {}
@@ -407,7 +434,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     else if (kind == 9) { wap_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 23) return wap_works(c, o, id);
     else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
-    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24))) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
+    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
     else if (!f && __atomic_load_n(&c->cuts, __ATOMIC_ACQUIRE) && no && no <= c->last) return wap_cut(c, o, id, 2, "the connection to the server broke");
     else if (!f) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, "this file is not open");
     else if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_end(f); return wap_done(c, o, id, 0, NULL); }

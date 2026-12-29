@@ -4581,6 +4581,8 @@ static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW 
     if (what == 3) { if (qp_want(p, "to") || qp_want(p, "version") || (a = qp_whole(p)) < 0) return p->q.bad; }
     if (what == 4) { a = INT64_MAX; if (sq_take(&p->q, "before") && (a = qp_whole(p)) < 0) return p->q.bad; }
     if ((what == 2 || what == 3) && sq_take(&p->q, "scope") && !(scope = qp_name(p))) return p->q.bad;
+    QCmd kept; memset(&kept, 0, sizeof kept); if (what == 3 && qp_look(p, "keep") && qp_tail(p, &kept)) return p->q.bad;      /* KEEP VERSION 'label': what the table is now can be had back too */
+    if (kept.scope) return QR_NO(VU_E_ARG, "RESTORE TABLE takes SCOPE before KEEP VERSION");
     if (d->in) return QR_NO(VU_E_ARG, "this cannot be done inside a transaction");
     char *was = qd_enter(r, &tab);
     if ((rc = rg_need(d, d->use, tab, what == 1 || what == 2 || what == 7 ? RG_SELECT : RG_SELECT | RG_ALTER, r->err, r->errlen))) { d->use = was; return rc; }
@@ -4612,7 +4614,7 @@ static int qd_versions(QRun *r, Qp *p, int what, VdbResult *s) {      /* 1 SHOW 
             w5_versions_free(v, n);
         }
     } else if (what == 2) { static const char *const h[] = {"diff"}; if (!(bad = w5_diff(at, (uint64_t)a, (uint64_t)b, scope, &o, r->err, r->errlen)) && !(rc = qs_head(r, s, 1, h))) { XVal *x = qs_row(r, s); XCtx c; memset(&c, 0, sizeof c); c.mem = r->mem; c.err = r->err; c.errlen = r->errlen; if (!x || xv_copy(&c, XV_JSON, o.p, o.n, x)) rc = VU_E_LIMIT; } }
-    else if (what == 3) bad = w5_restore(at, (uint64_t)a, scope, &w, r->err, r->errlen);
+    else if (what == 3) { w.versioned = kept.keep; w.version_label = kept.label; bad = w5_restore(at, (uint64_t)a, scope, &w, r->err, r->errlen); }
     else if (what == 4) bad = w5_versions_drop(at, (uint64_t)a, &w, r->err, r->errlen);
     else if (what == 5) { W5Scope sc = {&part, 1}; bad = w5_scope_save(at, scope, &sc, r->err, r->errlen); }
     else if (what == 6) bad = w5_scope_drop(at, scope, r->err, r->errlen);

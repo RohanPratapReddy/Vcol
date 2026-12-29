@@ -76,7 +76,7 @@ static uint64_t vd_at(const Vdb *d);
 static int vd_anew(const Vdb *d, uint64_t *at, int rc);
 int vhs_note(const char *path, uint32_t ops, char *err, size_t errlen);      /* utils/history */
 /* who runs what, for the history: the outermost command counts. S: SQL, D: documents, K: keys */
-static __thread struct { const struct Vdb *by; const char *text; char kind; } hst_cmd;
+static __thread struct { const struct Vdb *by; const char *text; char kind; } hst_cmd;      /* kind: S SQL, D documents, K keys, C clean-up, O switched on, I import, B backup, A the database app */
 #define HST_ENTER(d, t, k) const int hst_mine_ = !hst_cmd.kind; if (hst_mine_) { hst_cmd.by = (d); hst_cmd.text = (t); hst_cmd.kind = (k); }
 #define HST_LEAVE() do { if (hst_mine_) memset(&hst_cmd, 0, sizeof hst_cmd); } while (0)
 static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
