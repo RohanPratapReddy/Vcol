@@ -3,6 +3,8 @@ import { dropColumn, dropRule } from '../data/ddl';
 import { plural } from '../data/format';
 import { RuleLine, ruleLines } from '../data/schema';
 import { Code, How } from '../state/code';
+import { Exports } from '../state/exports';
+import { Imports } from '../state/imports';
 import { Queries } from '../state/queries';
 import { TableTab, Workspace } from '../state/workspace';
 import { Connection } from '../wire/connection';
@@ -26,9 +28,9 @@ interface Later {
   template: `
     <button type="button" class="boxed" title="Open (Ctrl+O)" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
     <button type="button" class="boxed" title="Save (Ctrl+S)" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
-    @for (b of file; track b.name) {
-      <button type="button" class="boxed" [title]="b.name + ': ' + later" [attr.aria-label]="b.name" disabled><v-icon [name]="b.icon" /></button>
-    }
+    <button type="button" class="boxed" [title]="'Save as: ' + later" aria-label="Save as" disabled><v-icon name="save-as" /></button>
+    <button type="button" class="boxed" title="Export (same place and format as last time)" aria-label="Export" [disabled]="!work.files.active() || !link.ready()" (click)="exports.again()"><v-icon name="export" /></button>
+    <button type="button" class="boxed" title="Export as" aria-label="Export as" [disabled]="!work.files.active() || !link.ready()" (click)="exports.open()"><v-icon name="export-as" /></button>
     @if (code.tab()) {
       <span class="bar-line"></span>
       <div class="anchor split">
@@ -113,20 +115,17 @@ interface Later {
           }
         }
       </div>
-      <button type="button" class="boxed" [title]="'Import: ' + later" aria-label="Import" disabled><v-icon name="import" /></button>
+      <button type="button" class="boxed" title="Import" aria-label="Import" [disabled]="!work.files.active() || !link.ready()" (click)="imports.open(into())"><v-icon name="import" /></button>
       <button type="button" class="boxed" title="Query" aria-label="Query" [disabled]="!work.files.active()" (click)="query()"><v-icon name="query" /></button>
     }
   `,
 })
 export class RunBar {
   protected readonly work = inject(Workspace);
-  private readonly link = inject(Connection);
+  protected readonly link = inject(Connection);
   protected readonly later = LATER;
-  protected readonly file: readonly Later[] = [
-    { icon: 'save-as', name: 'Save as' },
-    { icon: 'export', name: 'Export' },
-    { icon: 'export-as', name: 'Export as' },
-  ];
+  protected readonly imports = inject(Imports);
+  protected readonly exports = inject(Exports);
   /** What can be added and taken away on the page that is shown. */
   protected readonly build = computed<readonly (Later & { run?: (() => void) | undefined })[]>(() => {
     const t = this.work.tab();
@@ -227,6 +226,12 @@ export class RunBar {
   private dropRule(t: TableTab, r: RuleLine): void {
     const info = t.info();
     if (info && r.constraint) this.ask(t, 'Delete this rule?', `${r.kind}, ${r.columns}: ${r.rule}. From then on every value is taken.`, dropRule(info, r.constraint));
+  }
+
+  /** The table that is open, when rows can go into it. */
+  protected into(): string {
+    const t = this.work.tab();
+    return t && !t.isView && !t.gone() && !t.info()?.read_only ? t.name : '';
   }
 
   protected toggle(p: 'filter' | 'sort'): void {

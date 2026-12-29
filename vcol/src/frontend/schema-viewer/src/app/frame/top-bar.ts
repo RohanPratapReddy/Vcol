@@ -4,6 +4,8 @@ import { dropTable } from '../data/ddl';
 import { KINDS } from '../data/code';
 import { plural } from '../data/format';
 import { Code, How } from '../state/code';
+import { Exports } from '../state/exports';
+import { Imports } from '../state/imports';
 import { Queries } from '../state/queries';
 import { TableTab, Workspace } from '../state/workspace';
 import { messageOf } from '../wire/connection';
@@ -89,6 +91,8 @@ export class TopBar {
   protected readonly prefs = inject(Prefs);
   private readonly code = inject(Code);
   private readonly queries = inject(Queries);
+  private readonly imports = inject(Imports);
+  private readonly exports = inject(Exports);
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
@@ -140,7 +144,7 @@ export class TopBar {
       run: () => this.prefs.theme.set(t),
     });
     return [
-      { name: 'File', items: [newFile, open, item('Save', some || !!code?.dirty(), () => (code ? void this.code.save(code) : void e?.save()), { note: 'Ctrl+S' }), { label: 'Import' }, { label: 'Export' }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
+      { name: 'File', items: [newFile, open, item('Save', some || !!code?.dirty(), () => (code ? void this.code.save(code) : void e?.save()), { note: 'Ctrl+S' }), item('Import', !!now, () => this.imports.open()), item('Export', !!now, () => this.exports.open()), { label: 'Jobs', run: () => this.work.area.set('jobs') }, { label: 'Close file', line: true, ...(now ? { run: () => this.work.closeFile(now) } : {}) }] },
       {
         name: 'Edit',
         items: [
@@ -162,8 +166,9 @@ export class TopBar {
           newFile,
           { label: 'Add server' },
           item('New table', !!now, () => this.work.area.set('new-table'), { line: true }),
-          { label: 'Import' },
-          { label: 'Export' },
+          item('Import', !!now, () => this.imports.open()),
+          item('Export', !!now, () => this.exports.open()),
+          item('Back up', !!now, () => now && this.exports.backUp(now)),
           item('Run commands', !!now, () => now && this.code.openCommands(now), { line: true }),
           { label: 'History' },
         ],

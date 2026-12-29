@@ -4,10 +4,11 @@ import { count, plural, whole } from '../data/format';
 import { Editor } from '../editor/editor';
 import { ResultGrid, SentRows, TriedRows } from '../grid/result-grid';
 import type { CodeTab } from '../state/code-tab';
+import { Exports } from '../state/exports';
 import { Queries } from '../state/queries';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
-import { LATER, Menu, MenuItem } from '../ui/menu';
+import { Menu, MenuItem } from '../ui/menu';
 import { didWords, endWords, msWords } from './results-pane';
 
 const COPY = 10_000;
@@ -104,7 +105,7 @@ const COPY = 10_000;
         <span>{{ range() }}</span>
         <span class="mid">{{ copied() }}</span>
         <button type="button" class="button" [disabled]="!source()?.total()" (click)="copy()">Copy result</button>
-        <button type="button" class="button" disabled [title]="later">Export result</button>
+        <button type="button" class="button" [disabled]="!outgoing()" [title]="outgoing() ? '' : 'Only the result of a command that reads can be exported'" (click)="exports.open(outgoing()!, tab().database())">Export result</button>
       </div>
     } @else if (!q().problem()) {
       <p class="query-said mid">{{ q().busy() ? 'Running' : 'Nothing was run yet. Closing the tab throws the query and its results away. The data stay.' }}</p>
@@ -116,7 +117,7 @@ export class QueryPage {
   readonly docked = input(false);
   protected readonly work = inject(Workspace);
   protected readonly queries = inject(Queries);
-  protected readonly later = LATER;
+  protected readonly exports = inject(Exports);
   protected readonly old = signal(false);
   protected readonly copied = signal('');
   private readonly grid = viewChild(ResultGrid);
@@ -146,6 +147,11 @@ export class QueryPage {
   protected readonly reading = computed(() => {
     const p = this.q().page();
     return typeof p === 'number' && this.q().shows() === 'readings' ? (this.q().readings()[p] ?? null) : null;
+  });
+  /** The command whose result can go to a file. */
+  protected readonly outgoing = computed(() => {
+    const sql = this.reading()?.sql;
+    return sql && !this.wrong() && !/^\s*(explain|show|describe|desc)\b/i.test(sql) ? sql : null;
   });
   protected readonly command = computed(() => {
     const p = this.q().page();

@@ -110,13 +110,13 @@ export class Files {
 
   /** Something for the whole file, in the same line as the other changes. */
   async tidy(f: OpenFile): Promise<void> {
-    await this.change(f, '', () => this.link.do(f.no(), DO.VACUUM, undefined, { change: true }));
+    await this.change(f, '', () => this.link.work(f.no(), 'vacuum'));
     await this.refresh(f, null);
   }
 
-  /** Reads every byte; gives what is wrong. */
+  /** Reads every byte, beside all other questions; gives what is wrong. */
   verify(f: OpenFile): Promise<unknown> {
-    return this.link.do(f.no(), DO.VERIFY);
+    return this.link.work(f.no(), 'verify');
   }
 
   /** A new file with one empty database. A file that is there already is refused by the service. */

@@ -611,7 +611,243 @@
   padding: 24px 16px 8px;
 }
 
+/* ---- import, export, jobs */
+
+.form-page > p {
+  margin-top: 12px;
+}
+
+.form-page > h1 + p {
+  margin-top: 0;
+}
+
+.form-page .choice input[type='radio'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--main);
+}
+
+.file-field {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  width: min(460px, 100%);
+  font-weight: 600;
+}
+
+.file-row {
+  display: flex;
+  gap: 10px;
+}
+
+.file-name {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 32px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-page fieldset:is(.into, .kinds, .picks) {
+  margin-top: 20px;
+}
+
+.into .choice {
+  margin-right: 24px;
+}
+
+.wide-lines {
+  max-width: 1000px;
+  overflow-x: auto;
+}
+
+.first-value {
+  max-width: 260px;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.first-value.num {
+  color: var(--number);
+}
+
+.ways td {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+.way {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.way .field {
+  width: 200px;
+}
+
+.way input[type='checkbox'],
+.choice input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--main);
+}
+
+.left-list {
+  max-height: 160px;
+  margin: 0 0 8px;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.import-problem ul {
+  max-width: 1000px;
+  max-height: 220px;
+  margin: 8px 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.import-problem li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.form-page fieldset.kinds .radio {
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.kinds .radio input {
+  flex: none;
+}
+
+.kinds .radio b {
+  flex: none;
+  width: 86px;
+  font-weight: 600;
+}
+
+.jobs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 16px;
+  margin-bottom: 16px;
+}
+
+.jobs-head .button {
+  margin-left: auto;
+}
+
+.job {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  margin-bottom: 12px;
+  padding: 12px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.job-words {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.job-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.job-bar > span {
+  width: 48px;
+}
+
+.job-bar progress {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--sel);
+  accent-color: var(--command);
+}
+
+.job-bar progress[value] {
+  appearance: none;
+}
+
+.job-bar progress::-webkit-progress-bar {
+  border-radius: 3px;
+  background: var(--sel);
+}
+
+.job-bar progress::-webkit-progress-value {
+  border-radius: 3px;
+  background: var(--command);
+}
+
+.job-bar progress::-moz-progress-bar {
+  border-radius: 3px;
+  background: var(--command);
+}
+
+.job-list {
+  margin: 0 0 20px;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.job-list li {
+  display: grid;
+  grid-template-columns: 80px 254px 1fr auto;
+  gap: 4px 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.good-text {
+  color: var(--text);
+  font-weight: 600;
+}
+
 @media (max-width: 700px) {
+  .job-list li {
+    grid-template-columns: 80px 1fr;
+  }
+
+  .job-list .job-said {
+    grid-column: 1 / -1;
+  }
+
+  .job {
+    flex-wrap: wrap;
+  }
+
+  .job-words {
+    flex-basis: 100%;
+  }
+
   .refused-list li {
     grid-template-columns: auto 1fr auto;
   }

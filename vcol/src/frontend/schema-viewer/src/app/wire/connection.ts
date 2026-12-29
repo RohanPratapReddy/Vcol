@@ -1,6 +1,6 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
-  ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Tail, decodeSay, encodeAsk, encodeValue,
+  ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Progress, Tail, decodeSay, encodeAsk, encodeValue,
 } from './messages';
 import { PbWriter } from './pb';
 
@@ -60,6 +60,20 @@ export interface QueryOptions {
   readonly keep?: boolean;
   readonly stop?: AbortSignal;
 }
+
+export type WorkName = 'look' | 'import' | 'leave' | 'export' | 'backup' | 'verify' | 'vacuum';
+
+export interface WorkOptions {
+  /** The number of a file that was sent. */
+  readonly take?: number;
+  readonly settings?: Readonly<Record<string, unknown>>;
+  readonly to?: { readonly folder: number; readonly path: string };
+  readonly stop?: AbortSignal;
+  readonly on?: (p: Progress) => void;
+}
+
+/** A file goes to the service in pieces of this size. */
+const PIECE = 1 << 20;
 
 interface Waiting {
   readonly on: (body: Body) => void;
@@ -220,13 +234,17 @@ export class Connection {
     }
   }
 
-  private send(kind: AskKind, body: PbWriter, on: (b: Body) => void, stop?: AbortSignal): { id: number; promise: Promise<void> } {
+  private send(kind: AskKind, body: PbWriter, on: (b: Body) => void, stop?: AbortSignal, waits = false): { id: number; promise: Promise<void> } {
     const id = ++this.last;
     const promise = new Promise<void>((ok, bad) => {
       const s = this.socket;
       if (stop?.aborted) return bad(new VcolError(CODE.STOPPED, 'Stopped.'));
       if (!s || s.readyState !== WebSocket.OPEN) return bad(new VcolError(CODE.LOST, 'No connection to the service.'));
       const abort = (): void => {
+        if (waits) {
+          if (this.waiting.has(id)) this.tell(ASK.CANCEL, new PbWriter().uint(1, id));
+          return; // what became of it, the service says: it may have been finished already
+        }
         if (!this.waiting.delete(id)) return;
         this.tell(ASK.CANCEL, new PbWriter().uint(1, id));
         bad(new VcolError(CODE.STOPPED, 'Stopped.'));
@@ -321,5 +339,53 @@ export class Connection {
       stop,
     ).promise;
     return batches;
+  }
+
+  /** Sends a file to the service, for one work with it; its number there. */
+  async take(file: number, data: File, stop: AbortSignal, on: (done: number) => void): Promise<number> {
+    let take = 0;
+    await this.send(ASK.TAKE, new PbWriter().uint(1, file).text(2, data.name).uint(3, data.size), (b) => {
+      if (b.is === 'done') take = b.value;
+    }).promise;
+    try {
+      for (let at = 0; at < data.size; at += PIECE) {
+        const piece = new Uint8Array(await data.slice(at, at + PIECE).arrayBuffer());
+        await this.send(ASK.PART, new PbWriter().uint(1, file).uint(2, take).bytes(3, piece), () => undefined, stop).promise;
+        on(Math.min(at + PIECE, data.size));
+      }
+    } catch (e) {
+      this.leave(file, take);
+      throw e;
+    }
+    return take;
+  }
+
+  /** The service forgets a file that was sent. */
+  leave(file: number, take: number): void {
+    this.tell(ASK.WORK, new PbWriter().uint(1, file).text(2, 'leave').uint(3, take));
+  }
+
+  /** Long work, one after the other in a thread of its own. Also when it is stopped this waits for the service: only that one knows whether it was finished before. */
+  async work<R = unknown>(file: number, what: WorkName, o: WorkOptions = {}): Promise<R | null> {
+    const w = new PbWriter().uint(1, file).text(2, what);
+    if (o.take) w.uint(3, o.take);
+    if (o.settings) w.text(4, JSON.stringify(o.settings));
+    if (o.to) w.uint(5, o.to.folder).text(6, o.to.path);
+    let json = '';
+    try {
+      await this.send(
+        ASK.WORK,
+        w,
+        (b) => {
+          if (b.is === 'progress') o.on?.(b.progress);
+          else if (b.is === 'done') json = b.json;
+        },
+        o.stop,
+        true,
+      ).promise;
+    } catch (e) {
+      throw o.stop?.aborted && e instanceof VcolError && e.message === 'stopped' ? new VcolError(CODE.STOPPED, 'Stopped.') : e;
+    }
+    return json ? (parse(json) as R) : null;
   }
 }

@@ -7,6 +7,7 @@ import { Connection, VcolError, messageOf } from '../wire/connection';
 import { CodeTab } from './code-tab';
 import { Edits } from './edits';
 import { Files, OpenFile } from './files';
+import { Jobs } from './jobs';
 
 export type PageName = 'rows' | 'columns' | 'rules' | 'storage';
 
@@ -46,7 +47,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'import' | 'export' | 'jobs';
 
 export interface Question {
   readonly title: string;
@@ -64,6 +65,7 @@ export interface Question {
 export class Workspace {
   private readonly link = inject(Connection);
   readonly files = inject(Files);
+  private readonly jobs = inject(Jobs);
   readonly tabs = signal<readonly Tab[]>([]);
   readonly now = signal<Tab | null>(null);
   readonly tables = computed(() => this.tabs().filter((t) => t instanceof TableTab));
@@ -82,6 +84,8 @@ export class Workspace {
   readonly resultsOpen = signal(false);
   readonly detailsOpen = signal(false);
   readonly area = signal<Area>('work');
+  /** What a new file begins with. */
+  readonly startWith = signal<'nothing' | 'data'>('nothing');
   readonly panel = signal<'filter' | 'sort' | null>(null);
   readonly valueOpen = signal(false);
   readonly note = signal<string | null>(null);
@@ -100,6 +104,8 @@ export class Workspace {
     const t = this.tab();
     if (this.area() === 'approval') return this.files.active()?.programs()?.approved ? 'Approved' : 'Not approved. Nothing runs.';
     if (this.area() === 'overview') return this.files.active()?.name ?? 'no file';
+    if (this.area() === 'import') return 'import';
+    if (this.area() === 'export') return 'export';
     if (this.area() === 'new-table') return 'new table: not created yet';
     if (this.area() !== 'work' || !t) return this.files.open().length ? `${plural(this.files.open().length, 'file')} open` : 'ready';
     if (t.gone()) return `${t.name}: not there any more`;
@@ -196,9 +202,26 @@ export class Workspace {
 
   closeFile(f: OpenFile): void {
     const mine = this.tabs().filter((t) => t.file === f);
-    this.leave(mine, () => {
+    const close = (): void => {
       for (const t of mine) this.drop(t);
       this.files.close(f);
+      if (this.area() === 'import' || this.area() === 'export') this.home();
+    };
+    const going = this.jobs.of(f);
+    if (!going.length) {
+      this.leave(mine, close);
+      return;
+    }
+    this.asking.set({
+      title: `${plural(going.length, 'job')} of ${f.name} ${going.length === 1 ? 'is' : 'are'} not finished`,
+      text: `${going.map((j) => j.plan.name).join('; ')}. Closing the file stops ${going.length === 1 ? 'it' : 'them'}, and nothing half done stays.`,
+      yes: 'Stop and close',
+      run: async () => {
+        for (const j of going) j.halt();
+        // the question goes first: there may be another one, about changes that are not saved
+        setTimeout(() => this.leave(mine, close));
+        return null;
+      },
     });
   }
 

@@ -46,15 +46,25 @@ export interface Changed {
 /** One row that was refused, of `vdb_faults` (db/db.h). */
 export interface Fault {
   readonly table: string;
-  readonly kind: 'not_null' | 'values' | 'shape' | 'check' | 'key' | 'unique' | 'foreign' | 'referenced';
+  readonly kind: 'not_null' | 'values' | 'shape' | 'check' | 'key' | 'unique' | 'foreign' | 'referenced' | 'type';
   readonly text: string;
   readonly columns?: readonly string[];
   /** The text of the CHECK. */
   readonly test?: string;
   /** The other table of a link. */
   readonly other?: string;
+  /** Which of the rows that were brought, from 0. */
+  readonly given?: number;
   /** Of the columns of the rule and of the key, as text. */
   readonly values?: Readonly<Record<string, string | null>>;
+}
+
+/** How far a long work is, in rows. */
+export interface Progress {
+  readonly phase: 'read' | 'add' | 'write';
+  readonly done: number;
+  /** 0: not known. */
+  readonly total: number;
 }
 
 export interface Param {
@@ -71,7 +81,8 @@ export type Body =
   | { readonly is: 'tail'; readonly tail: Tail }
   | { readonly is: 'fail'; readonly code: number; readonly text: string; readonly rows: string }
   | { readonly is: 'done'; readonly value: number; readonly json: string }
-  | { readonly is: 'changed'; readonly changed: Changed };
+  | { readonly is: 'changed'; readonly changed: Changed }
+  | { readonly is: 'progress'; readonly progress: Progress };
 
 export interface Say {
   readonly id: number;
@@ -80,7 +91,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** `VDB_DO_..` of backend/db/db.h, as far as the page uses them. */
@@ -207,6 +218,17 @@ function decodeBody(field: number, r: PbReader): Body | null {
         }
       }
       return { is: 'changed', changed: { file, tables, other } };
+    }
+    case 20: {
+      let phase = '';
+      let done = 0;
+      let total = 0;
+      while (r.next()) {
+        if (r.field === 1) phase = r.text;
+        else if (r.field === 2) done = r.number;
+        else if (r.field === 3) total = r.number;
+      }
+      return { is: 'progress', progress: { phase: phase as Progress['phase'], done, total } };
     }
     default:
       return null; // a newer service may say more than this page knows

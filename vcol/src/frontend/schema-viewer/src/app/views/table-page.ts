@@ -3,6 +3,7 @@ import { count, plural, size } from '../data/format';
 import { columnLines, ruleLines } from '../data/schema';
 import { NO_FILTER } from '../data/sql';
 import { Grid } from '../grid/grid';
+import { Exports } from '../state/exports';
 import { PageName, TableTab, Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 import { LATER } from '../ui/menu';
@@ -144,7 +145,7 @@ import { ValuePane } from './value-pane';
               </dl>
             }
             <div class="storage-foot">
-              <button type="button" class="button" disabled [title]="later">Back up</button>
+              <button type="button" class="button" [disabled]="!link.ready()" (click)="exports.backUp(tab().file)">Back up</button>
               <button type="button" class="button" [disabled]="busy() !== null || !link.ready()" (click)="give()">Give space back</button>
               <button type="button" class="button" [disabled]="busy() !== null || !link.ready()" (click)="verify()">Check every byte</button>
               <button type="button" class="button" disabled [title]="later">History</button>
@@ -162,6 +163,7 @@ export class TablePage {
   readonly tab = input.required<TableTab>();
   protected readonly work = inject(Workspace);
   protected readonly link = inject(Connection);
+  protected readonly exports = inject(Exports);
   protected readonly later = LATER;
   protected readonly grid = viewChild(Grid);
   protected readonly busy = signal<string | null>(null);
