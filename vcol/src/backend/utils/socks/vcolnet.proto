@@ -1,0 +1,34 @@
+// Results of Vcol for pages in a browser. Written and read by pb.c, by hand. A number of a field is never used twice.
+syntax = "proto3";
+package vcol.net.v1;
+
+enum Type {
+  TYPE_UNSPECIFIED = 0;  // every value of the column is null here
+  BOOL = 1; INT = 2; FLOAT = 3; DECIMAL = 4; DATE = 5; TEXT = 6; BYTES = 7; JSON = 8;
+  MIXED = 9;             // values of several types
+}
+message Head  { repeated string name = 1; optional uint64 rows = 2; }        // rows: of the whole result
+message Tail  { uint64 changed = 1; sint64 last_id = 2; string notice = 3; }
+
+message Batch { uint32 rows = 1; repeated Column column = 2; uint64 from = 3; }
+message Column {
+  Type type = 1;         // may differ from one batch to the next
+  bytes nulls = 2;       // one bit a row, lowest first, 1 = null; not there: none
+  oneof values {         // one entry for every row, also for a null: 0 or empty
+    Bools bools = 3; Ints ints = 4; Floats floats = 5;
+    Texts texts = 6;     // DECIMAL, DATE, TEXT, JSON
+    Blobs blobs = 7; Mixed mixed = 8;
+  }
+}
+message Bools  { repeated bool v = 1; }
+message Ints   { repeated sint64 v = 1; }
+message Floats { repeated double v = 1; }
+message Texts  { repeated string v = 1; }
+message Blobs  { repeated bytes v = 1; }
+message Mixed  { repeated Value v = 1; }
+message Value {          // none: null
+  oneof is {
+    bool b = 1; sint64 i = 2; double f = 3; string decimal = 4;
+    string date = 5; string text = 6; bytes bytes = 7; string json = 8;
+  }
+}

@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- mvn install: compiles javaport.c with cc against an installed libvcol (pkg-config vcol) and puts it into the jar, which therefore fits this system and processor only. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.rohanpratapreddy</groupId>
+  <artifactId>vcol</artifactId>
+  <version>0.0.0</version>
+  <packaging>jar</packaging>
+  <name>vcol</name>
+  <description>Thin Java bindings for the vcol v5 C columnar storage library</description>
+  <url>https://github.com/RohanPratapReddy/Vcol</url>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <vcol.cc>cc</vcol.cc>
+    <vcol.jni.os>linux</vcol.jni.os>
+    <vcol.jni.file>libvcoljni.so</vcol.jni.file>
+    <vcol.jni.flags>-shared</vcol.jni.flags>
+  </properties>
+
+  <profiles>
+    <profile>
+      <id>mac</id>
+      <activation><os><family>mac</family></os></activation>
+      <properties>
+        <vcol.jni.os>darwin</vcol.jni.os>
+        <vcol.jni.file>libvcoljni.dylib</vcol.jni.file>
+        <vcol.jni.flags>-dynamiclib</vcol.jni.flags>
+      </properties>
+    </profile>
+  </profiles>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <execution>
+            <id>javaport</id>
+            <phase>process-classes</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>sh</executable>
+              <workingDirectory>${project.basedir}</workingDirectory>
+              <arguments>
+                <argument>-c</argument>
+                <argument><![CDATA[set -e; flags=$(pkg-config --cflags vcol); libs=$(pkg-config --libs vcol); mkdir -p "$1"; "$2" -std=gnu11 -O2 -fPIC -fvisibility=hidden $3 -I"$4/include" -I"$4/include/$5" $flags javaport.c -o "$1/$6" $libs]]></argument>
+                <argument>javaport</argument>
+                <argument>${project.build.outputDirectory}/native/${os.name}-${os.arch}</argument>
+                <argument>${vcol.cc}</argument>
+                <argument>${vcol.jni.flags}</argument>
+                <argument>${java.home}</argument>
+                <argument>${vcol.jni.os}</argument>
+                <argument>${vcol.jni.file}</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

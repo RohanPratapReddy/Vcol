@@ -13,12 +13,15 @@ fn main() {
     let (src_c, inc_dir) = if vendored_c.exists() {
         (vendored_c, manifest_dir.join("csrc"))
     } else {
-        let dir = manifest_dir.join("..").join("..").join("vcol").join("src").join("vcol");
+        let dir = manifest_dir.join("..").join("..").join("vcol").join("src").join("backend");
         (dir.join("vcol.c"), dir)
     };
 
     println!("cargo:rerun-if-changed={}", src_c.display());
-    println!("cargo:rerun-if-changed={}", inc_dir.join("vcol.h").display());
+    // vcol.c includes all the others; of a folder cargo looks at everything inside
+    for f in ["vcol.h", "internal.h", "core", "codec", "parse", "write", "read", "table", "kernels", "safe", "utils", "workers", "logging", "db", "porting"] {
+        println!("cargo:rerun-if-changed={}", inc_dir.join(f).display());
+    }
     for var in [
         "CC",
         "VCOL_ZSTD_PREFIX",
@@ -74,14 +77,29 @@ fn main() {
 
     let mut cmd = Command::new(&cc);
     if is_msvc {
-        cmd.arg("/nologo").arg("/c").arg("/O2").arg("/std:c11").arg("/fp:precise");
+        cmd.arg("/nologo").arg("/c").arg("/O2").arg("/std:c11").arg("/fp:precise").arg("/DVCOL_SAFE_RUST");
         for d in &include_dirs {
             cmd.arg(format!("/I{}", d.display()));
         }
         cmd.arg(&src_c).arg(format!("/Fo{}", obj.display()));
     } else {
-        cmd.arg("-O2").arg("-std=gnu11").arg("-fPIC").arg("-ffp-contract=off");
+        cmd.arg("-O2").arg("-std=gnu11").arg("-fPIC").arg("-ffp-contract=off").arg("-DVCOL_SAFE_RUST");
         cmd.arg("-Wno-missing-field-initializers");
+        // against overwritten stacks and changed return addresses; _FORTIFY_SOURCE is set in vcol.c
+        if target_os != "windows" {
+            cmd.arg("-fstack-protector-strong");
+        }
+        if target_os == "linux" {
+            match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+                Ok("x86_64") => {
+                    cmd.arg("-fstack-clash-protection").arg("-fcf-protection=full");
+                }
+                Ok("aarch64") => {
+                    cmd.arg("-fstack-clash-protection").arg("-mbranch-protection=standard");
+                }
+                _ => {}
+            }
+        }
         for d in &include_dirs {
             cmd.arg(format!("-I{}", d.display()));
         }

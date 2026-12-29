@@ -1,0 +1,36 @@
+The logo of Vcol
+================
+
+These terms are for the logo of Vcol: a round orange frame around a room of grid lines, in
+it five standing blocks in the form of a V that carry fifteen signs, and above them a
+magenta circle with two more signs. They are also for its simpler forms without the signs
+for small sizes, its pale forms for watermarks, and every copy of them in this repository:
+
+  packaging/logo/vcol.svg, vcol-medium.svg, vcol-small.svg, vcol-256.png, vcol.icns
+  packaging/logo/vcol-watermark-light.svg, vcol-watermark-dark.svg
+  vcol/src/backend/cmd.ico
+  the text c_logo in vcol/src/backend/cmd/icon.c
+
+  Copyright 2026 The Vcol authors
+
+The Apache License 2.0 (file LICENSE at the top) gives no permission to use trade names,
+trademarks, service marks or product names of the licensor (section 6). In addition to
+the use that section 6 allows, everybody may, without asking and without paying:
+
+  1. show the logo as the icon of files in the formats of Vcol (.vcol);
+  2. show it to say that a program, a service or a text reads, writes or is about Vcol;
+  3. pass it on with copies of Vcol, changed or not, as part of the source and of the
+     programs built from it;
+  4. change its size and file format for these uses, and show it in one colour or paler,
+     for example as a watermark, also without the grid lines or the signs.
+
+Not allowed without written permission of the Vcol authors:
+
+  1. to use the logo, or one that can be mistaken for it, as the logo of another product,
+     project, company or file format;
+  2. to use it so that it seems that the Vcol authors made, checked or recommend
+     something when they did not;
+  3. to change its shape or its arrangement and still pass it off as the logo of Vcol.
+
+Whoever publishes a changed Vcol under another name must give it another logo; the icon
+of .vcol files may stay. The logo is provided "as is", without warranty of any kind.

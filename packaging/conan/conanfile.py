@@ -1,3 +1,5 @@
+import os
+
 from conan import ConanFile
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import copy
@@ -9,11 +11,11 @@ class VcolConan(ConanFile):
     description = "Volumetric columnar storage format (.vcol v5) C11/C99/Go/Rust library for high-performance time-series and log data"
     homepage = "https://github.com/RohanPratapReddy/Vcol"
     url = "https://github.com/RohanPratapReddy/Vcol"
-    license = "MIT"
+    license = "Apache-2.0"
     settings = "os", "compiler", "build_type", "arch"
     options = {"shared": [True, False], "fPIC": [True, False]}
     default_options = {"shared": False, "fPIC": True}
-    exports_sources = "CMakeLists.txt", "cmake/*", "vcol/src/vcol/vcol.c", "vcol/src/vcol/vcol.h"
+    exports_sources = "CMakeLists.txt", "LICENSE", "NOTICE", "cmake/*", "vcol/src/backend/vcol.c", "vcol/src/backend/vcol.h", "vcol/src/backend/internal.h", "vcol/src/backend/cmd.manifest", "vcol/src/backend/cmd.ico", "vcol/src/backend/cmd.rc", "vcol/src/backend/cmd/*", "vcol/src/backend/kernels/*", "vcol/src/backend/core/*", "vcol/src/backend/codec/*", "vcol/src/backend/parse/*", "vcol/src/backend/write/*", "vcol/src/backend/read/*", "vcol/src/backend/table/*", "vcol/src/backend/safe/*", "vcol/src/backend/logging/*", "vcol/src/backend/utils/*", "vcol/src/backend/workers/*", "vcol/src/backend/db/*", "vcol/src/backend/porting/*", "vcol/src/backend/_safe/*"
 
     def config_options(self):
         if self.settings.os == "Windows":
@@ -49,6 +51,8 @@ class VcolConan(ConanFile):
     def package(self):
         cmake = CMake(self)
         cmake.install()
+        copy(self, "LICENSE", self.source_folder, os.path.join(self.package_folder, "licenses"))
+        copy(self, "NOTICE", self.source_folder, os.path.join(self.package_folder, "licenses"))
 
     def package_info(self):
         self.cpp_info.libs = ["vcol"]

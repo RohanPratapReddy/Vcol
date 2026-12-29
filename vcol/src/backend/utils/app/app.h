@@ -1,0 +1,20 @@
+/* app.h: the local service of the database app (`vcol app`). Internal, not installed. Pages in a browser on this computer talk to it over a WebSocket (utils/socks/ws.c) with the messages of app.proto.
+ * It has no logic of its own: questions go to vdb_exec and vdb_do, and nothing is stored.
+ *
+ * WHO MAY. Only 127.0.0.1. Host and Origin have to be exactly this service, so no other website reaches it, also not by tricks with names. The first page needs the code from the address, which counts once
+ * and for 30 seconds; it then gets a secret for this run. Files: only .vcol and .vcolx below the folders that were named at the start, without links and hidden names; commands cannot name files.
+ *
+ * THREADS. One for each page. Each open file has two more, made when they are first needed: one reads, one changes, each with a handle of its own, so reading never waits for a change. Everybody sleeps
+ * when nothing is asked; only a file that is being looked at is asked twice a second whether somebody has changed it. */
+#ifndef VCOL_APP_H
+#define VCOL_APP_H
+#include "../../vcol.h"
+typedef struct {
+    const char *const *folder; uint32_t nfolder;
+    uint32_t idle_ms;                                                 /* it ends so long after the last page has gone, 0: 30000 */
+    const volatile int *stop;
+    void (*ready)(void *ctx, const char *address);                    /* http://127.0.0.1:PORT/#CODE, once */
+    void *ctx;
+} WapServe;
+int wap_serve(const WapServe *o, char *err, size_t errlen);           /* until *stop, or nobody is there any more */
+#endif

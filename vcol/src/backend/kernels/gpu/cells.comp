@@ -1,0 +1,105 @@
+#version 460
+/* kernels/gpu/cells.comp: the steps of nvidia/cells_device.h for Vulkan, so for cards of AMD and Intel: the same jobs (CardCell in gpu.h), the same bytes.
+ * `make -f vcol/Makefile spirv` compiles it into cells_spv.h, which is in the repository. Nothing is checked here, the processor has done it.
+ * Quotients are made with whole numbers: a card may have no double, and Vulkan does not promise a correctly rounded division. */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256) in;
+struct CardCell { uint64_t to, src[8], fixed_, base, add, table, by; uint n, group, kind, bits, sw, w, sums, zig; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer B1 { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer B2 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer B4 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer B8 { uint64_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Cells { CardCell c[]; };
+layout(push_constant, scalar) uniform Push { uint64_t cells, which; uint first; };
+shared uint64_t sum[2][256];
+
+uint64_t number(uint64_t p, uint64_t i, uint w) {
+    if (w == 8) return B8(p).v[uint(i)];
+    if (w == 4) return uint64_t(B4(p).v[uint(i)]);
+    if (w == 2) return uint64_t(uint(B2(p).v[uint(i)]));
+    return uint64_t(uint(B1(p).v[uint(i)]));
+}
+uint64_t source(Cells l, uint k, uint i, uint g) {
+#define C l.c[k]
+    if (C.kind == 0) {
+        uint64_t v = C.fixed_;
+        const uint n = C.sw;
+        for (uint b = 0; b < n; b++) { const uint64_t p = C.src[b]; if (p != 0) v |= uint64_t(uint(B1(p).v[i])) << (8 * b); }
+        return v;
+    }
+    if (C.kind == 1) {
+        const uint bits = C.bits;
+        const uint64_t at = uint64_t(i) * bits, p = C.src[0] + (at >> 3);
+        const uint sh = uint(at) & 7, bytes = (sh + bits + 7) / 8;
+        uint64_t v = 0;
+        for (uint b = 0; b < min(bytes, 8); b++) v |= uint64_t(uint(B1(p).v[b])) << (8 * b);
+        v >>= sh;
+        if (bytes == 9) v |= uint64_t(uint(B1(p).v[8])) << (64 - sh);
+        return bits == 64 ? v : v & ((uint64_t(1) << bits) - 1);
+    }
+    if (C.kind == 3) {
+        uint lo = uint(B8(C.base).v[g]), hi = uint(B8(C.base).v[g + 1]);
+        B4 ends = B4(C.src[1]);
+        while (lo < hi) { const uint mid = (lo + hi) / 2; if (ends.v[mid] > i) hi = mid; else lo = mid + 1; }
+        return number(C.src[0], lo, C.sw);
+    }
+    return number(C.src[0], i, C.sw);
+}
+int top(uint64_t x) { const uint h = uint(x >> 32); return h != 0 ? 32 + findMSB(h) : findMSB(uint(x)); }
+/* m * 2^-drop, rounded to the nearest, half to even; more: something lies below m */
+uint64_t near(uint64_t m, uint drop, bool more) {
+    const uint64_t low = m & ((uint64_t(1) << drop) - 1), one = uint64_t(1) << (drop - 1);
+    const uint64_t q = m >> drop;
+    return q + ((low > one || (low == one && (more || (q & 1) != 0))) ? 1 : 0);
+}
+/* double(v) / by as C computes it; by: a whole number from 1 to 10^18, as the bits of a double. w 4: that as float */
+uint64_t quotient(uint64_t v, uint64_t by, uint w) {
+    if (v == 0) return 0;
+    const bool minus = (v >> 63) != 0;
+    if (minus) v = 0 - v;
+    int e = top(v);
+    uint64_t a = e <= 52 ? v << (52 - e) : near(v, uint(e - 52), false);
+    if ((a >> 53) != 0) { a >>= 1; e++; }
+    const uint64_t one = uint64_t(1) << 52, b = (by & (one - 1)) | one;
+    const int eb = int(uint(by >> 52) & 2047) - 1023;
+    uint64_t q = a >= b ? 1 : 0, r = a - (a >= b ? b : 0);
+    for (int k = 0; k < 5; k++) { r <<= 11; const uint64_t d = r / b; r -= d * b; q = (q << 11) | d; }       /* 55 bits behind the point */
+    int x = e - eb;
+    uint cut = 3;
+    if ((q >> 55) == 0) { cut = 2; x--; }
+    uint64_t m = near(q, cut, r != 0);
+    if ((m >> 53) != 0) { m >>= 1; x++; }
+    if (w == 8) return (minus ? uint64_t(1) << 63 : 0) | (uint64_t(x + 1023) << 52) | (m & (one - 1));
+    uint64_t f = near(m, 29, false);
+    if ((f >> 24) != 0) { f >>= 1; x++; }
+    return (minus ? uint64_t(1) << 31 : 0) | (uint64_t(x + 127) << 23) | (f & 0x7fffff);
+}
+void main() {
+    const uint group = gl_WorkGroupID.x + first, t = gl_LocalInvocationID.x, k = B4(which).v[group];
+    Cells l = Cells(cells);
+    const uint g = group - C.group, i = g * 256 + t, n = C.n;
+    const bool sums = C.sums != 0;
+    uint64_t v = 0;
+    if (!sums) { if (i < n) v = source(l, k, i, g); }
+    else {
+        if (t == 0) v = B8(C.base).v[g];
+        else if (i < n) { v = source(l, k, i - 1, g); if (C.zig != 0) v = (v >> 1) ^ (0 - (v & 1)); }
+        sum[0][t] = v;
+        for (uint d = 1, from = 0; d < 256; d *= 2, from ^= 1) { barrier(); sum[from ^ 1][t] = sum[from][t] + (t >= d ? sum[from][t - d] : 0); }
+        barrier();
+        v = sum[0][t];
+    }
+    if (i >= n) return;
+    const uint w = C.w;
+    v += C.add;
+    if (C.table != 0) v = number(C.table, v, w);
+    else if (C.by != 0) v = quotient(v, C.by, w);
+    if (w == 8) B8(C.to).v[i] = v;
+    else if (w == 4) B4(C.to).v[i] = uint(v);
+    else if (w == 2) B2(C.to).v[i] = uint16_t(uint(v));
+    else B1(C.to).v[i] = uint8_t(uint(v));
+}

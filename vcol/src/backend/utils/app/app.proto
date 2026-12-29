@@ -1,0 +1,42 @@
+// What the page of `vcol app` and its service say to each other: one message in one binary WebSocket message. Every question has a number of its own (id, not 0); every answer carries the number of its
+// question and may come in several parts, the last one with end. Answers to different questions come in any order. The numbers of fields are never used twice.
+syntax = "proto3";
+package vcol.app.v1;
+import "vcolnet.proto";
+
+message Ask {
+  uint64 id = 1;
+  oneof is {
+    Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
+  }
+}
+message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
+message List   { uint32 folder = 1; string path = 2; }
+message Open   { uint32 folder = 1; string path = 2; bool create = 3; }
+message Close  { uint32 file = 1; }                      // what is being changed is finished
+// change: it goes to the thread that changes, where BEGIN .. COMMIT and the login are kept; without it only reading is possible. Several commands may stand in sql.
+// first: so many rows come at once (0: 200; a change: all). keep: Page asks for more of them, with the id of this question as result
+message Query  { uint32 file = 1; string sql = 2; repeated vcol.net.v1.Value param = 3; bool change = 4; uint64 first = 5; bool keep = 6; string database = 7; }
+message Page   { uint32 file = 1; uint64 result = 2; uint64 from = 3; uint64 count = 4; }
+message Drop   { uint32 file = 1; uint64 result = 2; }
+message Cancel { uint64 id = 1; }                        // the answer to that question is then a Fail, or it was faster
+message Do     { uint32 file = 1; uint32 what = 2; optional string a = 3; optional string b = 4; bool change = 5; }   // vdb_do (db/db.h), what: VDB_DO_..
+message Look   { uint32 file = 1; bool on = 2; }         // the page shows this file: Changed (with id 0) comes when anybody has changed it
+
+message Say {
+  uint64 id = 1;                                         // 0: nobody asked
+  bool end = 2;
+  oneof is {
+    Welcome welcome = 3; Entries entries = 4; Opened opened = 5; vcol.net.v1.Head head = 6; vcol.net.v1.Batch batch = 7; vcol.net.v1.Tail tail = 8; Fail fail = 9; Done done = 10; Changed changed = 11;
+  }
+}
+message Welcome { string secret = 1; string version = 2; repeated string folder = 3; }   // folder: names only; the first one is folder 0
+message Entry   { string path = 1; bool folder = 2; uint64 size = 3; sint64 mtime_ms = 4; }
+message Entries { repeated Entry entry = 1; }
+message Opened  { uint32 file = 1; }
+// rows: the rows that were refused, JSON as vdb_faults gives it (db/db.h); not there when it was something else
+message Fail    { sint64 code = 1; string text = 2; bytes rows = 3; }    // VU_E_.. (utils/utils.h). What came before it in this answer counts, command by command
+message Done    { sint64 value = 1; bytes json = 2; }
+// table: which ones differ since the last notice; one that is gone or got another name is there under its old name too. other: something that belongs to no table, such as a view: ask everything again
+message Table   { string database = 1; string table = 2; }
+message Changed { uint32 file = 1; repeated Table table = 2; bool other = 3; }

@@ -1,0 +1,11 @@
+# only what the Dockerfile copies goes to the builder: nothing of .dmp, .git or anybody's data
+*
+!LICENSE
+!NOTICE
+!vcol/Makefile
+!vcol/src/backend
+**/target
+**/node_modules
+**/__pycache__
+**/*.o
+**/*.vcol

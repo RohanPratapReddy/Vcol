@@ -20,7 +20,7 @@ jobs:
     name: C library (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +77,7 @@ jobs:
             MSYS2_ROOT="$(cygpath -u "$MSYS2_LOC")"
             export PATH="$MSYS2_ROOT/ucrt64/bin:$MSYS2_ROOT/usr/bin:$PATH"
             export CC=gcc
+            rustup target add x86_64-pc-windows-gnu      # libraries that this gcc can link
           fi
           export ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include"
           export ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
@@ -87,9 +88,26 @@ jobs:
           fi
           make -f vcol/Makefile all ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           make -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            make -f vcol/Makefile check-system ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          fi
           if [ "$RUNNER_OS" != "Windows" ]; then
             make -f vcol/Makefile install PREFIX="${{ runner.temp }}/vcol-inst" ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           fi
+      - name: speed of the kernels (emulators cannot tell it)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          grep -m1 'model name' /proc/cpuinfo 2>/dev/null && { grep -o -w -m1 -E 'avx512[a-z0-9_]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo; } || true
+          .dmp/build/kernels bench
+          if [ "$RUNNER_OS" = "Linux" ]; then make -f vcol/Makefile "$PWD/.dmp/build/wide" ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a" && TMPDIR=$PWD/.dmp/build .dmp/build/wide; fi
+      - name: a trial of Metal (tests/metal)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
+        run: |
+          clang -O2 -fobjc-arc -I"$RUNNER_TEMP/zstd-static/include" vcol/src/tests/metal/metal.m -framework Foundation -framework Metal -o .dmp/build/metal
+          .dmp/build/metal vcol/src/tests/metal/cells.metal
       - name: installed library works (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -111,11 +129,26 @@ jobs:
           EOF
           cc -std=gnu11 /tmp/vcol-install-check.c $(pkg-config --cflags --libs vcol) -Wl,-rpath,"$PREFIX/lib" -o /tmp/vcol-install-check
           LD_LIBRARY_PATH="$PREFIX/lib" /tmp/vcol-install-check
+      - name: Go and Rust packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          PREFIX="${{ runner.temp }}/vcol-inst"
+          (cd go && PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" LD_LIBRARY_PATH="$PREFIX/lib" go test ./...) & g=$!
+          VCOL_ZSTD_PREFIX="${{ runner.temp }}/zstd-static" cargo test --workspace & r=$!
+          wait $g; wait $r
+      - name: Node.js and Java packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          export PKG_CONFIG_PATH="${{ runner.temp }}/vcol-inst/lib/pkgconfig" LD_LIBRARY_PATH="${{ runner.temp }}/vcol-inst/lib"
+          cp -r vcol/src/backend/porting/javascript "$RUNNER_TEMP/js"
+          (cd "$RUNNER_TEMP/js" && npm install --no-audit --no-fund && node "$GITHUB_WORKSPACE/vcol/src/tests/smoke_js.js" .)
+          cp -r vcol/src/backend/porting/java "$RUNNER_TEMP/java"
+          (cd "$RUNNER_TEMP/java" && mvn -q -B package && java -cp target/classes "$GITHUB_WORKSPACE/vcol/src/tests/SmokeJava.java")
 
   sanitizers-and-fuzz:
     name: sanitizers and fuzz
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: checkout (SHA-256 repository)
         shell: bash
@@ -137,6 +170,11 @@ jobs:
           make -f vcol/Makefile asan \
             ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
             ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+      - name: threads against each other (ThreadSanitizer)
+        run: |
+          make -f vcol/Makefile races CC=clang \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
       - name: replay harnesses
         run: |
           make -f vcol/Makefile vectors \
@@ -147,6 +185,13 @@ jobs:
             ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
           ./.dmp/build/replay_read .dmp/conformance/*.vcol
           ./.dmp/build/replay_cross .dmp/conformance/*.vcol
+      - name: Vulkan on the processor, with the validation layer
+        run: |
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          make -f vcol/Makefile "$PWD/.dmp/build/card" \
+            ZSTD_CFLAGS="-I$RUNNER_TEMP/zstd-static/include" \
+            ZSTD_LIBS="$RUNNER_TEMP/zstd-static/lib/libzstd.a"
+          VCOL_CHECK=1 TMPDIR=/dev/shm ./.dmp/build/card 6
       - name: libFuzzer smoke runs (30 s each)
         run: |
           make -f vcol/Makefile fuzz \
@@ -158,6 +203,16 @@ jobs:
           ./.dmp/build/fuzz_read -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_read
           ./.dmp/build/fuzz_cross -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_cross
           ./.dmp/build/fuzz_patch -max_total_time=30 -rss_limit_mb=2048 -timeout=30 .dmp/build/corpus_patch
+          C=$PWD/.dmp/build/corpus; W=/dev/shm/vcol-fuzz; mkdir -p "$C/db" "$W"
+          python3 -I vcol/src/tests/fuzz/seeds.py "$C" .dmp/build/asan/safe_files
+          TMPDIR=$W FUZZ_DB_SEED=$C/db/seed ./.dmp/build/fuzz_cmd -runs=1 "$(ls -d "$C"/cmd/* | head -1)"
+          printf 1 >> "$C/db/seed"
+          mkdir -p "$C/card"; TMPDIR=$W ./.dmp/build/asan/card seeds "$C/card"
+          ./.dmp/build/fuzz_card -max_total_time=30 -rss_limit_mb=2048 -timeout=30 -max_len=320000 "$C/card"
+          mkdir -p "$C/lookup"; TMPDIR=$W FUZZ_LOOKUP_SEEDS=$C/lookup ./.dmp/build/fuzz_lookup -runs=1
+          for t in safe db cmd dump lookup; do
+            TMPDIR=$W ./.dmp/build/fuzz_$t -max_total_time=30 -rss_limit_mb=2048 -timeout=30 -max_len=20000 "$C/$t"
+          done
 
   python:
     name: python (${{ matrix.os }}, ${{ matrix.python }})
@@ -221,11 +276,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          vcpkg install zlib:x64-windows openssl:x64-windows --x-install-root="$RUNNER_TEMP/vcpkg"
-          ls -la "$RUNNER_TEMP/vcpkg/x64-windows/lib"
-          echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
-          echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/vcpkg/x64-windows/bin" >> "$GITHUB_PATH"
+          vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root="$RUNNER_TEMP/vcpkg"
+          ls -la "$RUNNER_TEMP/vcpkg/x64-windows-static-md/lib"
+          echo "VCOL_ZLIB_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows-static-md" >> "$GITHUB_ENV"
+          echo "VCOL_OPENSSL_PREFIX=$RUNNER_TEMP/vcpkg/x64-windows-static-md" >> "$GITHUB_ENV"
           if [ -d "/c/Program Files/LLVM/bin" ]; then
             echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           fi
@@ -246,6 +300,9 @@ jobs:
           python -m pip install .
           python -c "import vcol, vcol._vcol; import importlib.util; assert importlib.util.find_spec('vcol.setup') is None"
           python vcol/src/tests/smoke.py
+          python vcol/src/tests/smoke_db.py
+          python vcol/src/tests/smoke_work.py
+          python vcol/src/tests/smoke_forms.py
       - name: optional numpy / pandas / pyarrow adapters
         shell: bash
         run: |

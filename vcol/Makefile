@@ -1,9 +1,13 @@
-# vcol, version 5 (v0.0.0): the C library (vcol/src/vcol/vcol.c, vcol/src/vcol/vcol.h)
-# and the independent checking reader (vcol/src/vcol/check.c). Needs zstd (with ZDICT), zlib and OpenSSL's libcrypto (signatures).
+# vcol, version 5 (v0.0.0): the C library (vcol/src/backend/vcol.c, vcol/src/backend/vcol.h)
+# and the independent checking reader (vcol/src/backend/utils/checks/check.c). Needs zstd (with ZDICT), zlib and OpenSSL's libcrypto (signatures).
 #   make -f vcol/Makefile                 .dmp/build/lib/libvcol.a, libvcol.so and vcol.pc
+#   make -f vcol/Makefile cli             the programs .dmp/build/vcol (src/backend/cmd) and vcol-query (src/backend/db/cli)
+#   make -f vcol/Makefile vcol-docker     the main process of a container (src/backend/porting/docker)
 #   make -f vcol/Makefile check           run test suite and cross-check both readers on CHECK_FILES
 #   make -f vcol/Makefile asan            the test suite and cross-check with AddressSanitizer and UBSan
-#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_read, fuzz_patch, fuzz_cross (clang)
+#   make -f vcol/Makefile races           threads against each other under ThreadSanitizer
+#   make -f vcol/Makefile watch           the test suite with the library's own checks of locks, memory and handles
+#   make -f vcol/Makefile fuzz            libFuzzer targets .dmp/build/fuzz_{read,patch,cross,trees,files,safe,rows,db,cmd,dump,lookup,card,web} (clang; see src/tests/fuzz/fuzz.c)
 #   make -f vcol/Makefile replay          the same without libFuzzer
 #   make -f vcol/Makefile install PREFIX=/usr/local
 TOP         := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -11,13 +15,16 @@ REPO        := $(abspath $(TOP)/..)
 VERSION      = 0.0.0
 CC          ?= gcc
 CFLAGS      ?= -O2
-WARN         = -Wall -Wextra -Werror -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off
+WARN         = -DVCOL_SAFE_RUST -Wall -Wextra -Werror -std=gnu11 -Wno-missing-field-initializers -ffp-contract=off
 ZSTD_CFLAGS ?=
 ZSTD_LIBS   ?= -lzstd
 UNAME_S     := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32
+    LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -ladvapi32 -lws2_32 -luserenv -lntdll -ldbghelp -lsynchronization -lbcrypt
+    RUST_TARGET ?= x86_64-pc-windows-gnu
     PICFLAG  =
+    CLI_LIBS = -lshell32
+    CLI_RES  = $(B)/cmd.res.o
 else ifneq (,$(filter Darwin FreeBSD OpenBSD NetBSD DragonFly,$(UNAME_S)))
     LIBS     = $(ZSTD_LIBS) -lcrypto -lz -lm -lpthread
     PICFLAG  = -fPIC
@@ -26,14 +33,35 @@ else
     PICFLAG  = -fPIC
 endif
 PREFIX      ?= /usr/local
+# what the compiler has against overwritten stacks and changed return addresses; _FORTIFY_SOURCE is set in vcol.c. HARD= : without
+ifeq ($(origin HARD),undefined)
+HARD        := $(shell for f in -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -mbranch-protection=standard; do echo 'int x;' | $(CC) -Werror $$f -x c -c -o /dev/null - 2>/dev/null && printf '%s ' $$f; done)
+endif
+override CFLAGS += $(HARD)
+ifeq ($(UNAME_S),Linux)
+    HARD_LINK = -Wl,-z,relro,-z,now,-z,noexecstack
+endif
 B            = $(REPO)/.dmp/build
+# small files of which every byte is changed in turn
+BYTE_FILES  ?= $(REPO)/.dmp/conformance/arrays_media.vcol $(REPO)/.dmp/conformance/lzma_optimize.vcol
 CHECK_FILES ?= $(REPO)/.dmp/conformance/*.vcol
 
-all: lib
+# the reader in Rust that every file from others goes through first (w5set_open_safe). Needs cargo
+SAFE = $(TOP)/src/backend/_safe
+RUST = $(B)/rust/$(if $(RUST_TARGET),$(RUST_TARGET)/)release/libvcol_safe_ffi.a
+SYSLIBS := $(LIBS)
+override LIBS := $(RUST) $(LIBS)
+$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs) $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
+	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
-$(B)/vcol.o: $(TOP)/src/vcol/vcol.c $(TOP)/src/vcol/vcol.h
+all: lib cli
+$(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $(B)/vcol-query asan fuzz replay install: $(RUST)
+
+# vcol.c includes all the others: one unit for the compiler
+MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/sql db/nosql porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
+$(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/vcol/vcol.c -o $@
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
 
 lib: $(B)/lib/libvcol.a $(B)/lib/libvcol.so $(B)/lib/vcol.pc
 
@@ -43,16 +71,42 @@ $(B)/lib/libvcol.a: $(B)/vcol.o
 
 $(B)/lib/libvcol.so: $(B)/vcol.o
 	mkdir -p $(B)/lib
-	$(CC) -shared $(B)/vcol.o -o $@ $(LIBS)
+	$(CC) -shared $(HARD_LINK) $(B)/vcol.o -o $@ $(LIBS)
+
+# the programs for a terminal, with the library inside. db/cli is the program for queries: vcol-query, and a part of vcol
+cli: $(B)/vcol $(B)/vcol-query
+$(B)/cli.o: $(wildcard $(TOP)/src/backend/db/cli/*) $(wildcard $(TOP)/src/backend/cmd/*) $(B)/vcol.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/db/cli/cli.c -o $@
+$(B)/vcol: $(wildcard $(TOP)/src/backend/cmd/*) $(TOP)/src/backend/utils/versioning/cli.c $(B)/cli.o $(B)/vcol.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/backend/cmd/cmd.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
+$(B)/vcol-query: $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o
+	$(CC) $(CFLAGS) $(WARN) $(TOP)/src/backend/db/cli/main.c $(B)/cli.o $(B)/vcol.o $(CLI_RES) -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
+
+# only the versions beside a file, the same as "vcol ver": not part of all
+vcol-ver: $(B)/vcol-ver
+$(B)/vcol-ver: $(TOP)/src/backend/utils/versioning/cli.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/backend/utils/versioning/cli.c $(B)/vcol.o -o $@ $(HARD_LINK) $(LIBS) $(CLI_LIBS)
+
+# the main process of a container (src/backend/porting/docker/docker.h); Linux only, not part of all. Its Dockerfile makes it
+vcol-docker: $(B)/vcol-docker
+$(B)/vcol-docker: $(TOP)/src/backend/porting/docker/docker.c $(TOP)/src/backend/porting/docker/docker.h $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/backend/porting/docker/docker.c $(B)/vcol.o -o $@ $(HARD_LINK) $(LIBS)
+check-docker: $(B)/vcol-docker $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/smoke_docker.py $(B)/vcol-docker
 
 $(B)/lib/vcol.pc: $(TOP)/Makefile
 	mkdir -p $(B)/lib
-	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: $(LIBS)\nCflags: -I$${includedir}\n' > $@
+	printf 'prefix=$(PREFIX)\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: vcol\nDescription: reader and writer for .vcol columnar files\nVersion: $(VERSION)\nLibs: -L$${libdir} -lvcol\nLibs.private: -lvcol_safe_ffi $(SYSLIBS)\nCflags: -I$${includedir}\n' > $@
+
+$(B)/cmd.res.o: $(TOP)/src/backend/cmd.rc $(TOP)/src/backend/cmd.manifest $(TOP)/src/backend/cmd.ico
+	mkdir -p $(B)
+	cd $(TOP)/src/backend && windres cmd.rc -O coff -o $@
+$(B)/vcol $(B)/vcol-query: $(CLI_RES)
 
 # the independent checker and the program that compares both readers
-$(B)/check.o: $(TOP)/src/vcol/check.c
+$(B)/check.o: $(TOP)/src/backend/utils/checks/check.c $(TOP)/src/backend/utils/checks/check.h
 	mkdir -p $(B)
-	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/check.c -o $@
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/utils/checks/check.c -o $@
 
 $(B)/cross: $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
@@ -63,53 +117,222 @@ $(B)/make_vectors: $(TOP)/src/tests/make_vectors.c $(B)/vcol.o
 $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
+# processes and threads against each other; log, audit trail, crash reports, replication. Not on Windows (fork). cli.py runs the program vcol as a user would
+$(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+check-system: $(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vcol $(B)/vcol-query
+	cd $(REPO) && $(B)/sys
+	cd $(REPO) && $(B)/locks 2
+	mkdir -p $(B)/apart.tmp && $(B)/apart $(B)/apart.tmp 25
+	mkdir -p $(B)/cluster.tmp && $(B)/cluster $(B)/cluster.tmp 5 20
+	mkdir -p $(B)/programs.tmp && $(B)/programs $(B)/programs.tmp
+	cd $(REPO) && python3 $(TOP)/src/tests/cli.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/app.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/leftovers.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/forbidden.py $(B)/vcol.o
+
+# safe files (.dmp/SPEC-SAFE.md); the samples and their verdicts stay in $(B)/safe_files for the Rust reader
+$(B)/safe: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DC_ALONE $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+
+# the same tests with the reader in Rust in front, as it always is outside of $(B)/safe; then that reader's own tests
+$(B)/safe_rust: $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+rust-check: $(B)/safe $(B)/safe_rust
+	cd $(REPO) && $(B)/safe $(B)/safe_files && $(B)/safe_rust $(B)/safe_files_rust
+	VCOL_SAFE_FILES=$(B)/safe_files cargo test --release --locked --all-features --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
+
+# every version of the busiest loops against plain C; the test includes them itself
+$(B)/kernels: $(TOP)/src/tests/kernels.c $(MODULES)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
+
+# columns in the memory of a graphics card: a made one, and the real one if there is one
+$(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# the workers on this machine: the end of a program, the limit of memory, how busy its graphics cards are; also on Windows and macOS
+# every command of SQL, documents and keys with the answer it must give
+$(B)/commands: $(TOP)/src/tests/commands.c $(wildcard $(TOP)/src/tests/*_list.h) $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+# SQL, documents and keys from many threads at once on one file: nothing may be lost
+$(B)/threads: $(TOP)/src/tests/threads.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+$(B)/workers: $(TOP)/src/tests/workers.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+# partition files (SPEC 19.2), checkpoints, sets, the clean-up
+# several tables in one plain file
+$(B)/partset $(B)/tables: $(B)/%: $(TOP)/src/tests/%.c $(MODULES) $(B)/check.o $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/check.o -o $@ $(LIBS)
+# the libraries of others in utils/seal against the official values of NIST and RFC 9106
+$(B)/seal_libs: $(TOP)/src/tests/seal_libs.c $(MODULES) $(wildcard $(TOP)/src/backend/utils/seal/*/src/*.inc)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
+# what AVX-512 gives beside AVX2 on this processor
+$(B)/wide: $(TOP)/src/tests/wide.c $(MODULES) $(RUST)
+	mkdir -p $(B)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(LIBS)
+# writing with Intel QAT: a made plugin with and without faults, and the real one if there is one (Linux)
+$(B)/qat: $(TOP)/src/tests/qat.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) -DPLUGIN -fPIC -shared $< -o $(B)/qat_made.so
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+# the kernel for NVIDIA cards, after a change of cells_device.h: CLANG=clang-21
+ptx:
+	sh $(TOP)/src/backend/kernels/gpu/nvidia/ptx.sh
+# the kernel for Vulkan devices, after a change of cells.comp
+spirv:
+	sh $(TOP)/src/backend/kernels/gpu/spirv.sh
+
+# trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
+$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/blocks $(B)/excel $(B)/history: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
+	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
+
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/tables $(B)/history $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
+	$(B)/kernels
+	cd $(B) && TMPDIR=$(B) $(B)/card
+	cd $(B) && TMPDIR=$(B) $(B)/workers
+	cd $(B) && TMPDIR=$(B) $(B)/partset
+	cd $(B) && TMPDIR=$(B) $(B)/history
+	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
+	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp
+	$(B)/threads $(B)/commands.tmp
+	$(B)/seal_libs $(TOP)/src/tests/seal_values.txt
+	if [ "$$(uname)" = Linux ]; then $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/qat && cd $(B) && TMPDIR=$(B) $(B)/qat $(B)/qat_made.so; fi
+	cd $(B) && TMPDIR=$(B) $(B)/trees
+	cd $(B) && TMPDIR=$(B) $(B)/graphs
+	cd $(B) && TMPDIR=$(B) $(B)/machines
+	cd $(B) && TMPDIR=$(B) $(B)/changes
+	cd $(B) && TMPDIR=$(B) $(B)/runs
+	cd $(B) && TMPDIR=$(B) $(B)/join
+	cd $(B) && TMPDIR=$(B) $(B)/blocks
+	cd $(B) && $(B)/excel .
+	cd $(B) && TMPDIR=$(B) $(B)/lists
+	cd $(B) && TMPDIR=$(B) $(B)/ids
+	cd $(B) && TMPDIR=$(B) $(B)/files
+	cd $(B) && TMPDIR=$(B) $(B)/code
 	cd $(REPO) && $(B)/cross $(CHECK_FILES)
 	cd $(REPO) && $(B)/cross --fuzz $(CHECK_FILES)
+	cd $(REPO) && $(B)/cross --bytes $(B)/bytes.tmp $(BYTE_FILES)
+	$(MAKE) -f $(TOP)/Makefile --no-print-directory rust-check
 
-SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+SAN = -O1 -g -Wno-maybe-uninitialized -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 asan: $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	mkdir -p $(B)/asan
-	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/vcol/vcol.c -o $(B)/asan/vcol.o
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/vcol.c -o $(B)/asan/vcol.o
 	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/asan/vcol.o -o $(B)/asan/test $(LIBS)
-	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/vcol/check.c -o $(B)/asan/cross $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/cross.c $(B)/asan/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/asan/cross $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/safe.c $(B)/asan/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/asan/safe $(LIBS)
+	$(CC) $(SAN) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/card.c -o $(B)/asan/card $(LIBS)
+	cd $(B)/asan && TMPDIR=$(B)/asan ASAN_OPTIONS=protect_shadow_gap=0 $(B)/asan/card 6
 	cd $(REPO) && $(B)/asan/test
 	cd $(REPO) && $(B)/asan/cross $(CHECK_FILES)
+	cd $(REPO) && $(B)/asan/safe $(B)/asan/safe_files
+
+# threads of one program against each other under ThreadSanitizer. OpenSSL is not built for it: what is seen inside of it is left out. fork and cancelled processes are not for it: only these parts
+RACE = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
+# newer GCC says of every fence that this check does not know it (logging/queue); the queue is checked through its other steps
+RACE       += $(if $(findstring clang,$(shell $(CC) --version)),,-Wno-tsan)
+RACE_PARTS = everything clearing old_values counted create cancel_join
+races: $(RUST)
+	mkdir -p $(B)/races
+	$(CC) $(RACE) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/vcol.c -o $(B)/races/vcol.o
+	$(CC) $(RACE) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/locks.c $(B)/races/vcol.o -o $(B)/races/locks $(LIBS)
+	echo 'called_from_lib:libcrypto.so' > $(B)/races/ignored
+	cd $(REPO) && for p in $(RACE_PARTS); do TSAN_OPTIONS="die_after_fork=0 exitcode=66 suppressions=$(B)/races/ignored" $(B)/races/locks 10 $$p || exit 1; done
+	$(CC) $(RACE) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/threads.c $(B)/races/vcol.o -o $(B)/races/threads $(LIBS)
+	TSAN_OPTIONS="exitcode=66 suppressions=$(B)/races/ignored" $(B)/races/threads $(B)/races 5
+
+# the test suite with the library watching its own locks, memory and handles (logging/checks.h). The tests give memory back through the same names (-include).
+# Fails when two locks were taken in both orders or two threads were in one handle; what was not freed is only listed: asan and valgrind judge that
+WATCH = -O1 -g -DVCOL_LOG_LOCKS -DVCOL_LOG_LEAKS -DVCOL_LOG_RACE
+WATCH_TEST = $(WATCH) -D_GNU_SOURCE= -include $(TOP)/src/backend/logging/checks.h
+watch: $(RUST)
+	mkdir -p $(B)/watch
+	$(CC) $(WATCH) $(WARN) $(ZSTD_CFLAGS) -c $(TOP)/src/backend/vcol.c -o $(B)/watch/vcol.o
+	$(CC) $(WATCH_TEST) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/watch/vcol.o -o $(B)/watch/test $(LIBS)
+	rm -f $(B)/watch/report.json
+	cd $(REPO) && VCOL_CHECKS=$(B)/watch/report.json $(B)/watch/test
+	test -s $(B)/watch/report.json
+	! grep -qE '"both_orders":\[\[|"mistakes":[1-9]' $(B)/watch/report.json
+	@echo "locks and open memory: $(B)/watch/report.json"
 
 # fuzzing: checksums are off in these builds so that changed bytes reach the decoders
 FUZZ_C = -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION $(WARN) $(ZSTD_CFLAGS)
 FUZZ   = -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION $(WARN) $(ZSTD_CFLAGS)
 fuzz:
 	mkdir -p $(B)/fuzz
-	clang $(FUZZ_C) -c $(TOP)/src/vcol/vcol.c -o $(B)/fuzz/vcol.o
+	clang $(FUZZ_C) -c $(TOP)/src/backend/vcol.c -o $(B)/fuzz/vcol.o
 	clang $(FUZZ) -DFUZZ_READ $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_read $(LIBS)
 	clang $(FUZZ) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_patch $(LIBS)
-	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/vcol/check.c -o $(B)/fuzz_cross $(LIBS)
+	clang $(FUZZ) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_cross $(LIBS)
+	clang $(FUZZ) -DFUZZ_ROWS $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o -o $(B)/fuzz_rows $(LIBS)
+	clang $(FUZZ) -DFUZZ_TREES $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_trees $(LIBS)
+	clang $(FUZZ) -DFUZZ_FILES $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_files $(LIBS)
+	clang $(FUZZ) -DFUZZ_DB $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_db $(LIBS)
+	clang $(FUZZ) -DFUZZ_CMD $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_cmd $(LIBS)
+	clang $(FUZZ) -DFUZZ_DUMP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_dump $(LIBS)
+	clang $(FUZZ) -DFUZZ_LOOKUP $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_lookup $(LIBS)
+	clang $(FUZZ) -DFUZZ_CARD $(TOP)/src/tests/fuzz/fuzz.c -o $(B)/fuzz_card $(LIBS)
+	clang $(FUZZ) -DFUZZ_WEB $(TOP)/src/tests/fuzz/fuzz.c -o $(B)/fuzz_web $(LIBS)
+
+# files from others: all checksums stay on (the target makes them right), and the reader in Rust counts its own branches, so that the fuzzer sees them too
+RUST_COV = -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares -Cdebug-assertions=on
+FUZZ_S   = -g -O1 -fno-sanitize-recover=undefined $(WARN) $(ZSTD_CFLAGS)
+RUST_HOST = $(shell rustc -vV | sed -n 's/^host: //p')
+fuzz: fuzz-safe
+fuzz-safe:
+	mkdir -p $(B)/fuzz
+	RUSTFLAGS="$(RUST_COV)" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 cargo build --release --locked -p vcol-safe-ffi --target $(RUST_HOST) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/fuzz/rust
+	clang $(FUZZ_S) -fsanitize=fuzzer-no-link,address,undefined -c $(TOP)/src/backend/vcol.c -o $(B)/fuzz/vcol_safe.o
+	clang $(FUZZ_S) -fsanitize=fuzzer,address,undefined -DFUZZ_SAFE $(TOP)/src/tests/fuzz/fuzz.c $(B)/fuzz/vcol_safe.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/fuzz_safe $(B)/fuzz/rust/$(RUST_HOST)/release/libvcol_safe_ffi.a $(SYSLIBS)
 
 REPLAY = $(SAN) -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -DFUZZ_REPLAY $(WARN) $(ZSTD_CFLAGS)
 replay:
 	mkdir -p $(B)/replay
-	$(CC) $(REPLAY) -c $(TOP)/src/vcol/vcol.c -o $(B)/replay/vcol.o
+	$(CC) $(REPLAY) -c $(TOP)/src/backend/vcol.c -o $(B)/replay/vcol.o
 	$(CC) $(REPLAY) -DFUZZ_READ $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o -o $(B)/replay_read $(LIBS)
 	$(CC) $(REPLAY) -DFUZZ_PATCH $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o -o $(B)/replay_patch $(LIBS)
-	$(CC) $(REPLAY) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o $(TOP)/src/vcol/check.c -o $(B)/replay_cross $(LIBS)
+	$(CC) $(REPLAY) -DFUZZ_CROSS $(TOP)/src/tests/fuzz/fuzz.c $(B)/replay/vcol.o $(TOP)/src/backend/utils/checks/check.c -o $(B)/replay_cross $(LIBS)
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/partitions
+	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
+	install -m 755 $(B)/vcol-query $(DESTDIR)$(PREFIX)/bin/vcol-query
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
 	install -m 644 $(B)/lib/libvcol.a $(DESTDIR)$(PREFIX)/lib/libvcol.a
+	install -m 644 $(RUST) $(DESTDIR)$(PREFIX)/lib/libvcol_safe_ffi.a
 	install -m 644 $(B)/lib/vcol.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/vcol.pc
-	install -m 644 $(TOP)/src/vcol/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
+	install -m 644 $(TOP)/src/backend/vcol.h $(DESTDIR)$(PREFIX)/include/vcol.h
+	install -m 644 $(TOP)/src/backend/utils/utils.h $(DESTDIR)$(PREFIX)/include/utils/utils.h
+	install -m 644 $(TOP)/src/backend/db/db.h $(DESTDIR)$(PREFIX)/include/db/db.h
+	install -m 644 $(TOP)/src/backend/db/sql/sql.h $(DESTDIR)$(PREFIX)/include/db/sql/sql.h
+	install -m 644 $(TOP)/src/backend/db/nosql/nosql.h $(DESTDIR)$(PREFIX)/include/db/nosql/nosql.h
+	install -m 644 $(TOP)/src/backend/logging/logging.h $(DESTDIR)$(PREFIX)/include/logging/logging.h
+	install -m 644 $(TOP)/src/backend/logging/audit/audit.h $(DESTDIR)$(PREFIX)/include/logging/audit/audit.h
+	install -m 644 $(TOP)/src/backend/logging/crash/crash.h $(DESTDIR)$(PREFIX)/include/logging/crash/crash.h
+	install -m 644 $(TOP)/src/backend/porting/tools/archive/archive.h $(DESTDIR)$(PREFIX)/include/porting/tools/archive/archive.h
+	install -m 644 $(TOP)/src/backend/porting/tools/logs/logs.h $(DESTDIR)$(PREFIX)/include/porting/tools/logs/logs.h
+	install -m 644 $(TOP)/src/backend/porting/tools/version/version.h $(DESTDIR)$(PREFIX)/include/porting/tools/version/version.h
+	install -m 644 $(TOP)/src/backend/utils/blocks/blocks.h $(DESTDIR)$(PREFIX)/include/utils/blocks/blocks.h
+	install -m 644 $(TOP)/src/backend/utils/partitions/sets.h $(DESTDIR)$(PREFIX)/include/utils/partitions/sets.h
+	install -m 644 $(TOP)/src/backend/db/tables.h $(DESTDIR)$(PREFIX)/include/db/tables.h
+	install -m 644 $(TOP)/src/backend/workers/workport.h $(DESTDIR)$(PREFIX)/include/workers/workport.h
+	install -m 644 $(TOP)/src/backend/porting/golang/goport.h $(DESTDIR)$(PREFIX)/include/porting/golang/goport.h
+	install -m 644 $(TOP)/src/backend/porting/rust/rsport.h $(DESTDIR)$(PREFIX)/include/porting/rust/rsport.h
+	mkdir -p $(DESTDIR)$(PREFIX)/share/doc/vcol
+	install -m 644 $(TOP)/../LICENSE $(TOP)/../NOTICE $(DESTDIR)$(PREFIX)/share/doc/vcol/
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib vectors check asan fuzz replay install clean
+
+.PHONY: ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system rust-check asan races watch fuzz fuzz-safe replay install clean

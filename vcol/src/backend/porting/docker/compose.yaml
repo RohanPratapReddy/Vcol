@@ -1,0 +1,35 @@
+# The workers as a service for other containers; from the folder of the repository:
+#   docker compose -f vcol/src/backend/porting/docker/compose.yaml up --build
+# Another container gets the volume "socket" and the user 10001, and sends its tasks to /run/vcol/vcol.sock. Over the network: the lines that are switched off below
+services:
+  vcol:
+    build:
+      context: ../../../../..
+      dockerfile: vcol/src/backend/porting/docker/Dockerfile
+    image: vcol
+    command: ["serve"]
+    volumes:
+      - data:/data
+      - socket:/run/vcol
+    environment:
+      TMPDIR: /tmp
+      VCOL_GRACE: "50"
+      # VCOL_LISTEN: ":8265"
+      # VCOL_TOKEN_FILE: /run/secrets/vcol_token
+    # secrets: [vcol_token]
+    # expose: ["8265"]            # for containers of the same network; "ports" would open it to the outside, without TLS
+    healthcheck: {test: ["CMD", "vcol-docker", "health"], interval: 30s, timeout: 6s, start_period: 5s}
+    stop_grace_period: 60s
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # mem_limit: 2g               # vcol plans with these two
+    # cpus: 2
+volumes:
+  data:
+  socket:
+# secrets:
+#   vcol_token:
+#     file: ./vcol_token          # openssl rand -hex 32 > vcol_token; user 10001 has to be able to read it

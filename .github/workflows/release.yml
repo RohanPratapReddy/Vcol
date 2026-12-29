@@ -147,8 +147,8 @@ jobs:
           CIBW_ARCHS_MACOS: "arm64"
           CIBW_ARCHS_WINDOWS: "AMD64"
           # release wheels link libzstd statically (pinned, checksum-verified source built by vcol/src/py/libzstd.py)
-          CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 vcol/src/py/libzstd.py /opt/zstd-static"
-          CIBW_ENVIRONMENT_LINUX: "VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static"
+          CIBW_BEFORE_ALL_LINUX: "(dnf install -y zlib-devel openssl-devel || yum install -y zlib-devel openssl-devel) && python3 vcol/src/py/libzstd.py /opt/zstd-static && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+          CIBW_ENVIRONMENT_LINUX: "VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX=/opt/zstd-static PATH=$HOME/.cargo/bin:$PATH"
           CIBW_BEFORE_ALL_MACOS: 'brew install openssl@3 && python3 "$GITHUB_WORKSPACE/vcol/src/py/libzstd.py" "$HOME/zstd-static"'
           CIBW_ENVIRONMENT_MACOS: 'VCOL_STATIC_ZSTD=1 VCOL_ZSTD_PREFIX="$HOME/zstd-static" VCOL_OPENSSL_PREFIX="/opt/homebrew/opt/openssl@3"'
           CIBW_BEFORE_ALL_WINDOWS: 'vcpkg install zlib:x64-windows-static-md openssl:x64-windows-static-md --x-install-root=C:\vcpkg_deps && python vcol\src\py\libzstd.py C:\zstd-static'
@@ -378,6 +378,10 @@ jobs:
           fi
           sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev libzstd-dev pkg-config
           mkdir -p crates/vcol-sys/csrc
-          cp vcol/src/vcol/vcol.c vcol/src/vcol/vcol.h crates/vcol-sys/csrc/
+          cp LICENSE NOTICE crates/vcol-sys/csrc/
+          # vcol.c and everything it includes; not the checker and the Python module
+          (cd vcol/src/backend && find . -type f \( -name '*.[ch]' -o -name '*.inc' -o -path './utils/seal/*/LICENSE' \) -not -path './_safe/*' -not -path './utils/checks/*' -not -path './porting/python/*' -print0 | tar --null -T - -cf -) | tar -xf - -C crates/vcol-sys/csrc
+          cargo publish -p vcol-safe --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
+          cargo publish -p vcol-safe-ffi --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty
