@@ -429,6 +429,7 @@ static int wap_far(WapConn *c, const WJBuf *q, uint64_t id, uint32_t kind, PbIn 
         if (*rc > 0) *rc = 0;
         free(rel); return 1;
     }
+    if (f && f->line && kind == 31) { *rc = vu_fail(err, errlen, VU_E_PERM, "a cluster of files is changed on its computer"); return 1; }
     if (f && f->line && kind == 29) {
         pthread_mutex_lock(&f->line->mu); const int old = f->line->state == WAP_READY && f->line->there.version < 3; pthread_mutex_unlock(&f->line->mu);
         if (old) { *rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "The Vcol on this server is older and cannot show the history here"); return 1; }

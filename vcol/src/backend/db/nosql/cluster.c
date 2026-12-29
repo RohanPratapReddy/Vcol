@@ -126,7 +126,10 @@ static ClMap *cl_parse(const char *t, char *err, size_t errlen) {    /* everythi
 static int cl_node_key(VslKey **key, char *err, size_t errlen) {
     const char *own = getenv("VCOL_NODE_KEY"); char *dir = NULL, *file = NULL; int rc = VU_OK; *key = NULL;
     if (own && *own) file = v9_strdup(own); else if (!(rc = vos_dir(VOS_CONFIG, 0, &dir, err, errlen))) file = vu_path(dir, "node.key");
-    if (!rc && (rc = vsl_key_read(key, file, NULL, err, errlen))) { char x[300]; snprintf(x, sizeof x, "%s", err); vu_fail(err, errlen, rc, "the key by which other nodes know this computer (node.key in the settings folder, or VCOL_NODE_KEY): %s", x); }
+    if (!rc && (rc = vsl_key_read(key, file, NULL, err, errlen))) {       /* whoever asks may sit elsewhere: where the key lies is not said */
+        char x[300]; const size_t n = strlen(file); snprintf(x, sizeof x, "%s", !strncmp(err, file, n) && !strncmp(err + n, ": ", 2) ? err + n + 2 : strstr(err, file) ? "it cannot be read" : err);
+        vu_fail(err, errlen, rc, "the key by which other nodes know this computer (node.key in the settings folder, or VCOL_NODE_KEY; vcol keygen node --pq makes one): %s", x);
+    }
     if (!rc && !vsl_key_private(*key)) { vsl_key_free(*key); *key = NULL; rc = vu_fail(err, errlen, VU_E_ARG, "node.key (in the settings folder, or VCOL_NODE_KEY) is no private key: vcol keygen node --pq"); }
     free(dir); free(file);
     return rc;
@@ -231,14 +234,17 @@ static int cl_dial(ClLink *l, char *err, size_t errlen) {
     free(t);
     return rc;
 }
+/* may the files of a cluster on this computer be changed from here? Yes where commands may name files, and for the page of the person who works here, as far as its service lets it reach */
+static int cl_files(const Vdb *d) { return !d->no_files || (d->reach && !d->frame && rg_page(d)); }
 static ClLink *cl_link(VdbKeys *s, int net, const char *at, char *err, size_t errlen) {
+    if (!net && s->d->no_files) { if (!cl_files(s->d)) { (void)vu_fail(err, errlen, VU_E_PERM, "a cluster of files is changed on its computer"); return NULL; } if (s->d->reach(s->d->reach_ctx, at, err, errlen)) return NULL; }
     for (ClLink *l = s->link; l; l = l->next) if (!strcmp(l->at, at) && !l->net == !net) return l;
     ClLink *l = (ClLink *)edit_xcalloc(sizeof *l); int rc; l->at = v9_strdup(at);
     if (net) rc = cl_dial(l, err, errlen);
     else {
         VdbOpt o = s->d->o; o.create = 0;
         if (!(rc = vdb_open(at, &o, &l->d, err, errlen))) {
-            l->d->no_files = s->d->no_files; l->d->stop = s->d->stop; if (s->d->ident) l->d->ident = v9_strdup(s->d->ident);
+            l->d->no_files = s->d->no_files; l->d->page = s->d->page; l->d->stop = s->d->stop; if (s->d->ident) l->d->ident = v9_strdup(s->d->ident);
             rc = vdb_key_open(l->d, NULL, &l->s, err, errlen);
         }
     }
@@ -701,7 +707,7 @@ static void rc_cluster(RQ *q) {
         free(b.p); return;
     }
     /* from here on the map changes: the newest one, wherever it is */
-    if (s->d->no_files && m->net == 0) { ro_err(q, "ERR a cluster of files is changed on its computer"); return; }
+    if (m->net == 0 && !cl_files(s->d)) { ro_err(q, "ERR a cluster of files is changed on its computer"); return; }
     if (!s->map_ok) { ro_err(q, "ERR the map of the cluster was made elsewhere: approve it first, vcol-query programs FILE --approve"); return; }
     { uint32_t silent = 0; x = cl_newest(q, m, &silent); }
     cl_open(x);

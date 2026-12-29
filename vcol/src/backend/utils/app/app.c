@@ -97,12 +97,13 @@ static int wap_rows(WapLane *l, WJBuf *o, uint64_t id, VdbResult *r, uint64_t fr
 #include "note.c"
 static char *wap_text(const PbIn *r) { return r->w == 2 && !memchr(r->s, 0, (size_t)r->v) && vk()->utf8(r->s, r->v) ? vu_dup((const char *)r->s, (size_t)r->v) : NULL; }
 /* who: NULL or "": the person at this computer; from another one programs of a file are changed only with prog */
-static int wap_whose(Vdb *d, const char *who, int prog, char *err, size_t errlen) { const int far = who && *who; d->no_files = 1; d->page = !far || prog; return far ? vdb_as(d, who, err, errlen) : VU_OK; }
+static int wap_reach(void *ctx, const char *path, char *err, size_t errlen);
+static int wap_whose(struct Wap *a, Vdb *d, const char *who, int prog, char *err, size_t errlen) { const int far = who && *who; d->no_files = 1; d->page = !far || prog; if (!far) { d->reach = wap_reach; d->reach_ctx = a; } return far ? vdb_as(d, who, err, errlen) : VU_OK; }
 static int wap_open(WapLane *l, char *err, size_t errlen) {
     if (l->d) return VU_OK;
     VdbOpt o; memset(&o, 0, sizeof o); o.read_only = !l->change || (*l->f->who && !l->f->may);
     int rc = vdb_open(l->f->path, &o, &l->d, err, errlen);
-    if (!rc && (rc = wap_whose(l->d, l->f->who, l->f->prog, err, errlen))) { char e[300]; vdb_close(l->d, e, sizeof e); l->d = NULL; }
+    if (!rc && (rc = wap_whose(l->f->a, l->d, l->f->who, l->f->prog, err, errlen))) { char e[300]; vdb_close(l->d, e, sizeof e); l->d = NULL; }
     if (!rc) vdb_limits(l->d, 0, &l->stop);
     return rc;
 }
@@ -167,6 +168,56 @@ static void wap_do(WapLane *l, const WapJob *j, WJBuf *o) {
     free(a); free(b); free(json.p);
 }
 /* the history of the file (utils/history). It tells of all tables, so it is for who may read all of them; it is switched only on the computer where the file is */
+/* the folder of this service in which a whole path is, and what stands behind it; < 0: in none */
+static int wap_inside(const struct Wap *a, const char *path, const char **rel) {
+    int at = -1; size_t most = 0;
+    for (uint32_t k = 0; k < a->nfolder; k++) { const char *root = a->folder[k].root; const size_t n = strlen(root); if (n >= most && !strncmp(path, root, n) && (path[n] == '/' || path[n] == '\\')) { at = (int)k; most = n; *rel = path + n + 1; } }
+    return at;
+}
+static int wap_reach(void *ctx, const char *path, char *err, size_t errlen) {      /* Vdb.reach: only files that the page could open, too */
+    const struct Wap *a = (const struct Wap *)ctx; const char *rel = ""; const int k = wap_inside(a, path, &rel); char *t, *full; int rc;
+    if (k < 0) return vu_fail(err, errlen, VU_E_PERM, "a node of this cluster is in none of the folders that vcol app was started with");
+    t = vu_dup(rel, strlen(rel)); for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
+    rc = vso_path(a->folder[k].root, t, strlen(t), 0, &full, err, errlen); free(t); free(full);
+    return rc;
+}
+/* [["name","id","node"|"copy","encrypted"|"readable",address]..] -> without whole paths */
+static int wap_nodes(const struct Wap *a, const VdbCell *c, WJBuf *out, char *err, size_t errlen) {
+    WJDoc j; wj_init(&j); const int64_t x = wj_parse(&j, (const uint8_t *)c->p, c->n);
+    if (x < 0 || j.node[x].t != WJ_ARR) { wj_free(&j); return vu_fail(err, errlen, VU_E_CORRUPT, "an answer that cannot be read"); }
+    uint64_t k = (uint64_t)x + 1; vu_s(out, "[");
+    for (uint64_t z = 0; z < j.node[x].n; z++) {
+        const uint64_t next = wj_next(&j, k); const uint8_t *t[5] = {NULL}; uint64_t n[5] = {0}, w = k + 1; const char *rel = ""; int at = -1; char *p;
+        for (uint32_t q = 0; q < 5 && q < j.node[k].n; q++, w = wj_next(&j, w)) if (j.node[w].t == WJ_STR) { t[q] = j.text + j.node[w].v.s.a; n[q] = j.node[w].v.s.b; }
+        p = vu_dup(t[4] ? (const char *)t[4] : "", t[4] ? n[4] : 0); if (t[4]) at = wap_inside(a, p, &rel);
+        vu_s(out, z ? ",{\"name\":" : "{\"name\":"); wj_quote(t[0], n[0], 0, out); vu_s(out, ",\"id\":"); wj_quote(t[1], n[1], 0, out);
+        vu_f(out, ",\"copy\":%s,\"folder\":%d,\"path\":", n[2] == 4 && !memcmp(t[2], "copy", 4) ? "true" : "false", at); wj_quote((const uint8_t *)rel, at < 0 ? 0 : strlen(rel), 0, out); vu_s(out, "}");
+        free(p); k = next;
+    }
+    vu_s(out, "]"); wj_free(&j); return VU_OK;
+}
+static void wap_node(WapLane *l, const WapJob *j, WJBuf *o) {
+    static const char *const word[] = {"", "meet", "replicate", "replicate", "address", "addresses"};
+    PbIn r = pb_in(j->p, j->n); char *rel = NULL, *node = NULL, *name = NULL, *path = NULL, err[900] = ""; uint64_t what = 0, folder = 0; int bad = 0, rc = VU_OK; WJBuf out = {NULL, 0, 0};
+    while (pb_next(&r)) { char **t = r.f == 4 ? &rel : r.f == 5 ? &node : r.f == 6 ? &name : NULL; if (t) { free(*t); bad |= !(*t = wap_text(&r)); } else if (r.f == 2) what = r.v; else if (r.f == 3) folder = r.v; }
+    if (bad || r.bad || !what || what > 5 || (what < 5 && (!rel || folder >= l->f->a->nfolder)) || (what > 1 && what < 5 && !node)) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question");
+    if (!rc && what < 5) rc = vso_path(l->f->a->folder[folder].root, rel, strlen(rel), 0, &path, err, sizeof err);
+    if (!rc) rc = wap_open(l, err, sizeof err);
+    if (!rc) {
+        const char *v[3]; uint32_t k = 0; WJBuf t = {NULL, 0, 0}; VdbResult *q = NULL; const VdbCell *c;
+        if (what == 1) { v[k++] = path; if (name && *name) v[k++] = name; } else if (what < 5) { v[k++] = node; v[k++] = path; if (what == 3) v[k++] = "drop"; }
+        vu_f(&t, "CLUSTER %s", word[what]);
+        for (uint32_t z = 0; z < k; z++) { vu_s(&t, " '"); for (const char *p = v[z]; *p; p++) wjb_put(&t, *p == '\'' ? "''" : p, *p == '\'' ? 2 : 1); vu_s(&t, "'"); }
+        wjb_put(&t, "", 1);
+        if (!(rc = vdb_exec(l->d, (const char *)t.p, NULL, 0, NULL, &q, err, sizeof err)) && vdb_result_rows(q) && (c = vdb_result_cell(q, 0, 0)) != NULL) {
+            if (what == 5) rc = wap_nodes(l->f->a, c, &out, err, sizeof err);
+            else { vu_s(&out, "{\"said\":"); wj_quote((const uint8_t *)c->p, c->n, 0, &out); vu_s(&out, "}"); }
+        }
+        vdb_result_free(q); free(t.p);
+    }
+    if (rc) wap_fail(l->f->c, o, j->id, rc, err); else wap_done(l->f->c, o, j->id, 0, &out);
+    free(rel); free(node); free(name); free(path); free(out.p);
+}
 static void wap_history(WapLane *l, const WapJob *j, WJBuf *o) {
     PbIn r = pb_in(j->p, j->n); char *json = NULL, err[600] = ""; uint64_t what = 0; int bad = 0, rc; WJBuf out = {NULL, 0, 0}; const int whose = *l->f->who != 0;
     while (pb_next(&r)) { if (r.f == 2) what = r.v; else if (r.f == 3) { free(json); bad |= !(json = wap_text(&r)); } }
@@ -275,6 +326,7 @@ static void *wap_lane(void *own) {
         else if (j->kind == 6) wap_query(l, j, &o);
         else if (j->kind == 10) wap_do(l, j, &o);
         else if (j->kind == 29) wap_history(l, j, &o);
+        else if (j->kind == 31) wap_node(l, j, &o);
         else if (j->w) wap_work(l, j);
         else wap_page(l, j, &o);
         if (*f->who && l->change == 1 && j->id) { wap_note_end(f->note, j->id, l->d && l->d->in, l->rows, o.p + WSK_ROOM, o.n > WSK_ROOM ? o.n - WSK_ROOM : 0); wap_end_is(f, j->id, &o, l->d && l->d->in, l->rows); }
@@ -385,7 +437,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
     if (!rc) {
         VdbOpt opt; memset(&opt, 0, sizeof opt); opt.create = create; opt.read_only = !create;
         if (create && vu_exists(path) > 0) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", rel);
-        else if (!(rc = vdb_open(path, &opt, &d, err, errlen)) && !(rc = wap_whose(d, c->who, c->prog, err, errlen))) {
+        else if (!(rc = vdb_open(path, &opt, &d, err, errlen)) && !(rc = wap_whose(c->a, d, c->who, c->prog, err, errlen))) {
             WapFile *f = (WapFile *)edit_xcalloc(sizeof *f);
             f->c = c; f->a = c->a; f->no = as ? (uint32_t)as : ++c->last; memcpy(f->who, c->who, sizeof f->who); f->may = c->may; f->prog = c->prog; f->note = wap_note_more(c->note); if (c->root) f->root = vu_dup(c->root, strlen(c->root)); f->folder = no; f->path = path; path = NULL; pthread_mutex_init(&f->mu, NULL);
             for (int z = 0; z < WAP_LANES; z++) { f->lane[z].f = f; f->lane[z].change = z; pthread_cond_init(&f->lane[z].some, NULL); }
@@ -423,8 +475,8 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); if (!*known) wsk_close(&c->w, 1008); return *known ? 0 : -1; }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
-    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
-    WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29) ? NULL : wap_of(c, no);
+    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
+    WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31) ? NULL : wap_of(c, no);
     if (!rc && c->l) rc = wap_host_may(c, kind, change != 0, one, pb_in(p, n), err, sizeof err);
     if (!rc && !c->l && wap_far(c, q, id, kind, pb_in(p, n), f, change != 0, &rc, o, err, sizeof err)) {}
     else if (rc) {}
@@ -434,7 +486,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     else if (kind == 9) { wap_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 23) return wap_works(c, o, id);
     else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
-    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
+    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29 && kind != 31)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
     else if (!f && __atomic_load_n(&c->cuts, __ATOMIC_ACQUIRE) && no && no <= c->last) return wap_cut(c, o, id, 2, "the connection to the server broke");
     else if (!f) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, "this file is not open");
     else if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_end(f); return wap_done(c, o, id, 0, NULL); }

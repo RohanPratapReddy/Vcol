@@ -9,7 +9,7 @@ message Ask {
   oneof is {
     Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
-    Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29;            // 12 to 19 and 30 are kept for signing in
+    Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31;            // 12 to 19 and 30 are kept for signing in
   }
 }
 message Hello  { string code = 1; string secret = 2; }   // the first one of a connection: the code from the address, once, or the secret that Welcome gave
@@ -47,6 +47,9 @@ message Ended  { bytes token = 1; uint64 id = 2; bytes run = 3; uint64 boot = 4;
 message Follow { uint64 job = 1; }
 // what was done to a file (utils/history/history.h), do: 1 its state, 2 on, 3 off, 4 the list. json: of 2 {"most"}, of 4 {"table","kind","who","from","to","skip","limit","without_cleanup"}. Done.json is what vcol_history answers.
 // 2 and 3 only on the computer where the file is; 1 and 4 only for who may read the whole file
+// what a cluster of files is told about another file, which the page can only name by folder and path. do: 1 it joins, name: how it is called (or ""); 2 it is a live copy of the node; 3 it is one no more;
+// 4 this is where the node or live copy called node is now; 5 where all of them are: Done, json: [{"name","id","copy": bool,"folder": -1 when it is in none of them,"path"}]
+message Node { uint32 file = 1; uint32 do = 2; uint32 folder = 3; string path = 4; string node = 5; string name = 6; }
 message History { uint32 file = 1; uint32 do = 2; string json = 3; }
 
 message Say {

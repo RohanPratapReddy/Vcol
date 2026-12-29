@@ -1182,10 +1182,9 @@ def limits(d):                           # long work has the rights of who is si
     fails(-4, lambda: work(q, "import", take=send(q, "a.csv", csv), database="main", table="mine", new=True, columns=both))
     fails(-4, lambda: work(q, "import", take=send(q, "a.sql", b"CREATE TABLE z (id INT);\nINSERT INTO z VALUES (1);\n"), database="z"))
     q.close()
-    q = Page(s, secret=p.secret)         # nobody is signed in
+    q = Page(s, secret=p.secret)         # nobody is signed in: on this computer that is the account the file belongs to. Over a server: from_afar in app_file.py
     q.open("g.vcol")
-    fails(-4, lambda: work(q, "export", "no.csv", format="csv", database="main", table="open"))
-    fails(-4, work, q, "backup", "no.vcol")
+    assert work(q, "export", "own.csv", format="csv", database="main", table="secret")["rows"] == 1
     q.close()
     q = page("boss", "long enough 1")
     work(q, "import", take=send(q, "a.csv", csv), database="main", table="open", columns=both)
@@ -1278,14 +1277,18 @@ def history(d):                          # on, off, the list, going back and for
     r = subprocess.run([VCOL, "sql", os.path.join(d, "h.vcol"), "SET RIGHTS passwords"], capture_output=True, text=True)
     assert not r.returncode, r.stderr
     p.close()
-    for user, word, may in ((None, None, False), ("ann", "long enough 2", False), ("boss", "long enough 1", True)):
+    for user, word, may in (("ann", "long enough 2", False), ("boss", "long enough 1", True)):
         q = Page(s, secret=p.secret)
         q.open("h.vcol")
         for change in (0, 1) if user else ():
             q.ask(DO, (1, q.file), (2, 29), (3, user), (4, word), (5, change))
         if may:
             q.sql("INSERT INTO t VALUES (20, 'n')", CHANGE)
-            assert story(q)["entries"][0]["who"] == "boss" and story(q, 3)["on"] is False
+            assert next(e for e in story(q)["entries"] if e["how"] == "SQL INSERT")["who"] == "boss" and story(q, 3)["on"] is False
+            q.close()
+            q = Page(s, secret=p.secret)     # nobody is signed in: the account the file belongs to
+            q.open("h.vcol")
+            assert story(q, 1)["on"] is False
         else:
             for do in (1, 2, 3, 4):
                 fails(-4, story, q, do)

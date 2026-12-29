@@ -565,9 +565,12 @@ def anew_work(d):                        # the same with long work: a table come
         t.end(KILL)
         w.cut()
         t.start()
-        x = json.loads(one(one(p.wait(no)[-1], 10), 2))      # done before, or once more from the beginning: nobody has to do anything
         all += n
-        assert x["rows"] == n, (x, seed)
+        try:
+            x = json.loads(one(one(p.wait(no)[-1], 10), 2))      # done before, or once more from the beginning: nobody has to do anything
+            assert x["rows"] == n, (x, seed)
+        except Fail as e:                    # it ended between the last byte in the file and the answer; the rows are counted below
+            assert "The work was done" in str(e), (e, seed)
         until(lambda: p.state()["state"] == READY)
         p.open("a.vcol")
         assert p.sql("SELECT count(*) FROM t") == [(all,)], (k, all, seed)
@@ -904,14 +907,16 @@ def speed(d):                            # not a test: one way there and back
 
 NET = {f.__name__: f for f in (servers, rights, once, jobs, anew, anew_wal, anew_work, on, shake, programs, there, key, past)}
 NET.update({"far_" + x: through(x) for x in ("values", "pages", "together", "ends", "works", "types")})
-if __name__ == "__main__":
+
+
+def main(tests, more={}):
     bad = 0
-    for name in sys.argv[2:] or list(NET) + [x for x, e in (("old", "OLD"), ("first", "OLD1")) if e in os.environ]:
+    for name in sys.argv[2:] or tests:
         with tempfile.TemporaryDirectory(prefix="vcol_net_", ignore_cleanup_errors=WIN) as d:
             t = time.monotonic()
             d = os.path.realpath(d)
             try:
-                {**NET, "old": old, "first": first, "speed": speed}[name](d)
+                {**tests, **more}[name](d)
                 print("  PASS  %s (%.1f s)" % (name, time.monotonic() - t), flush=True)
             except Exception:
                 import traceback
@@ -921,4 +926,12 @@ if __name__ == "__main__":
                 for p in begun:
                     if p.poll() is None:
                         stop(p, KILL)
+    return bad
+
+
+if __name__ == "__main__":
+    first_ones = {"old": old, "first": first, "speed": speed}
+    bad = main({**NET, **{x: first_ones[x] for x, e in (("old", "OLD"), ("first", "OLD1")) if e in os.environ}}, first_ones)
+    if not sys.argv[2:]:                 # a file as a whole: a file of its own
+        bad += subprocess.run([sys.executable, os.path.join(HERE, "app_file.py"), VCOL]).returncode
     sys.exit(bad != 0)

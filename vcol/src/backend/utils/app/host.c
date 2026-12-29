@@ -86,6 +86,7 @@ static int wap_host_may(const WapConn *c, uint32_t kind, int change, uint64_t wh
         VDB_DO_CODE_STEP, VDB_DO_CODE_TEXT, VDB_DO_LOGIN, VDB_DO_FAULTS},
         alter[] = {VDB_DO_BEGIN, VDB_DO_BEGIN_NOW, VDB_DO_COMMIT, VDB_DO_ROLLBACK, VDB_DO_SAVEPOINT, VDB_DO_RELEASE, VDB_DO_CREATE_DB, VDB_DO_RENAME_DB, VDB_DO_DROP_DB, VDB_DO_RENAME, VDB_DO_DROP, VDB_DO_FOLD},
         prog[] = {VDB_DO_CODE_APPROVE, VDB_DO_CODE_PUT, VDB_DO_CODE_DROP, VDB_DO_CODE_ALTER, VDB_DO_CODE_IMPORT, VDB_DO_CODE_RIGHTS, VDB_DO_CODE_SHEET, VDB_DO_TRIAL};
+    if (kind == 31) return vu_fail(err, errlen, VU_E_PERM, "a cluster of files is changed on its computer");
     if (kind == 29 && change) return vu_fail(err, errlen, VU_E_PERM, "the history of a file is switched on and off only on the computer where the file is");
     int need = change || kind == 20 || kind == 21;
     if (kind == 4) while (pb_next(&r)) need |= r.f == 3 && r.v;

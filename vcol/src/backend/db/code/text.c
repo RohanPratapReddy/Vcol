@@ -344,14 +344,22 @@ static int tx_again(TxRun *r, uint32_t k) {
 
 /* ---- commands with a formula (CALC) that were carried out are taken from the text, with a comment right before them, to save room. Not those that say KEEP, and none after SET CALC KEEP ON.
  * It is done behind the run: until then they are marked as done like all others, so that nothing runs twice; what a power cut leaves goes with the next run */
-static int cq_set(QRun *r, const char *text, uint64_t n, int alone, uint64_t *used) {
-    Qp own, *p = &own; int on = -1; memset(p, 0, sizeof own); cv_mem(&p->in, text, n); p->q.in = &p->in; p->q.kind = SQ_VCOL; p->q.max = n + 1; p->q.err = r->err; p->q.errlen = r->errlen; p->mem = r->mem;
+static int cq_versions(QvCache *q) { const QvObj *x = q->have ? qv_find(&q->f, QV_SETTING, VR_NONE, "versions keep") : NULL; return x && !strcmp(x->text, "on"); }
+/* SET CALC KEEP, SET VERSIONS KEEP. The second is for programs with which people change rows (vcol app): on, they end every change with KEEP VERSION. The engine only keeps the wish; SHOW VERSIONS KEEP
+ * says it to everybody who may do anything in the file */
+static int cq_set(QRun *r, const char *text, uint64_t n, int alone, uint64_t *used, VdbResult *s) {
+    Qp own, *p = &own; int on = -1, show, vers = 0; memset(p, 0, sizeof own); cv_mem(&p->in, text, n); p->q.in = &p->in; p->q.kind = SQ_VCOL; p->q.max = n + 1; p->q.err = r->err; p->q.errlen = r->errlen; p->mem = r->mem;
     do sq_next(&p->q); while (sq_is(&p->q, ";"));
-    qp_want(p, "calc"); qp_want(p, "keep"); if (sq_take(&p->q, "on")) on = 1; else if (sq_take(&p->q, "off")) on = 0; else if (!p->q.bad) QP_NO("SET CALC KEEP ON or OFF was expected");
+    show = sq_is(&p->q, "show"); vers = sq_take(&p->q, "versions"); if (!vers) qp_want(p, "calc");
+    qp_want(p, "keep"); if (show) {} else if (sq_take(&p->q, "on")) on = 1; else if (sq_take(&p->q, "off")) on = 0; else if (!p->q.bad) QP_NO("SET %s KEEP ON or OFF was expected", vers ? "VERSIONS" : "CALC");
     if (!p->q.bad) *used = pg_end(p, alone);
     int rc = p->q.bad; free(p->q.s.p); cv_close(&p->in); if (rc) return rc;
+    if (show) {
+        static const char *const head[] = {"keep"}; QvCache *q; if ((rc = rg_need(r->d, NULL, NULL, RG_ANY, r->err, r->errlen)) || (rc = qv_look(r->d, &q, r->err, r->errlen))) return rc;
+        const XVal v[] = {pg_txt(cq_versions(q) ? "on" : "off")}; return pg_cells(r, s, 1, head, v);
+    }
     if (r->d->in || r->d->frame) return QR_NO(VU_E_UNSUPPORTED, "this setting is not changed inside a transaction or a program");
-    return (rc = rg_need(r->d, NULL, NULL, RG_GRANT, r->err, r->errlen)) ? rc : rg_save(r->d, QV_SETTING, "calc keep", on ? "on" : "off", 1, r->err, r->errlen);
+    return (rc = rg_need(r->d, NULL, NULL, RG_GRANT, r->err, r->errlen)) ? rc : rg_save(r->d, QV_SETTING, vers ? "versions keep" : "calc keep", on ? "on" : "off", 1, r->err, r->errlen);
 }
 static uint32_t tx_sweep(Vdb *d, const char *name, TxObj *t) {
     QvCache *q; char e[600]; if (!t->ndid || qv_look(d, &q, e, sizeof e)) { vt_code = 0; return 0; }

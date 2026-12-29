@@ -35,7 +35,9 @@ static void rg_account(char *o, size_t cap) { snprintf(o, cap, "%lu", (unsigned 
 static int rg_owns(const char *file) { V9Stat st; return !geteuid() || (!v9_stat(file, &st) && st.st_uid == geteuid()); }
 #endif
 static int rg_owner(Vdb *d) { if (!d->owner) d->owner = rg_owns(d->file) ? 1 : 2; return d->owner == 1; }
-static RgWho rg_who(Vdb *d, const char *user) { const RgWho w = {d->ident, user ? user : d->user, d->no_files, rg_owner(d)}; return w; }
+/* the page of vcol app on this computer (page, and nobody at the other end) is the account itself. If the service ever knows users of its own, whoever is signed in there must be left out here */
+static int rg_page(const Vdb *d) { return d->no_files && d->page && !d->ident; }
+static RgWho rg_who(Vdb *d, const char *user) { const RgWho w = {d->ident, user ? user : d->user, d->no_files && !rg_page(d), rg_owner(d)}; return w; }
 /* 1: all rights. 0: those of *name, NULL: of nobody in particular */
 static int rg_name(const QvFile *f, int mode, const RgWho *w, const char **name) {
     char own[300]; *name = NULL;
@@ -208,7 +210,7 @@ static void rg_me(Vdb *d, WJBuf *o) {
     vt_code = 0;
     if (name) vu_s(o, name);
     else if (d->ident) { const char *k = strchr(d->ident, ':'); wjb_put(o, d->ident, (uint64_t)(k - d->ident)); vu_f(o, " %s", k + 1); }
-    else if (d->no_files) vu_s(o, "unknown");
+    else if (d->no_files && !rg_page(d)) vu_s(o, "unknown");
     else { rg_account(a, sizeof a); vu_f(o, "account %s", a); }
 }
 static int rg_show(QRun *r, int what, const char *only, VdbResult *s) {      /* what: 'r' rights, 'g' grants, 'u' users, 'o' roles */

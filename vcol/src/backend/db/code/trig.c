@@ -184,8 +184,8 @@ out:
 }
 
 /* ---- commands */
-enum { PGC_NONE, PGC_MAKE, PGC_SCRIPT, PGC_DROP, PGC_ALTER, PGC_SHOW, PGC_TEXT, PGC_CALL, PGC_RUN, PGC_RIGHTS, PGC_KEY, PGC_CLUSTER, PGC_DOC, PGC_FILES, PGC_SHEET, PGC_CALC, PGC_CALCSET };      /* CALC: a formula as in Excel (utils/blocks/calc.c) */
-static int cq_set(QRun *r, const char *text, uint64_t n, int alone, uint64_t *used);      /* text.c */
+enum { PGC_NONE, PGC_MAKE, PGC_SCRIPT, PGC_DROP, PGC_ALTER, PGC_SHOW, PGC_TEXT, PGC_CALL, PGC_RUN, PGC_RIGHTS, PGC_KEY, PGC_CLUSTER, PGC_DOC, PGC_FILES, PGC_SHEET, PGC_CALC, PGC_CALCSET };      /* CALC: a formula as in Excel (utils/blocks/calc.c). CALCSET: the settings SET CALC KEEP, SET and SHOW VERSIONS KEEP */
+static int cq_set(QRun *r, const char *text, uint64_t n, int alone, uint64_t *used, VdbResult *s);      /* text.c */
 static int rt_command(QRun *r, const char *text, uint64_t n, int what, int alone, uint64_t *used, VdbResult *s);      /* route.c */
 static int rg_about(Sq *q);
 static int rg_command(QRun *r, const char *text, uint64_t n, int alone, uint64_t *used, VdbResult *s);
@@ -196,13 +196,13 @@ static int fl_about(Sq *q); static int fl_command(QRun *r, const char *text, uin
 static int pg_about(const char *sql, uint64_t n) {
     char e[8]; CvIn in; Sq q; int what = PGC_NONE; memset(&q, 0, sizeof q); cv_mem(&in, sql, n); q.in = &in; q.kind = SQ_VCOL; q.max = n + 1; q.err = e; q.errlen = sizeof e;
     do sq_next(&q); while (sq_is(&q, ";"));
-    if (sq_is(&q, "calc")) what = PGC_CALC; else if (sq_is(&q, "set")) { sq_next(&q); if (sq_is(&q, "calc")) what = PGC_CALCSET; }
+    if (sq_is(&q, "calc")) what = PGC_CALC; else if (sq_is(&q, "set")) { sq_next(&q); if (sq_is(&q, "calc") || sq_is(&q, "versions")) what = PGC_CALCSET; }
     else if (sq_is(&q, "call")) what = PGC_CALL; else if (sq_is(&q, "run")) what = PGC_RUN;
     else if (sq_is(&q, "key")) what = PGC_KEY; else if (sq_is(&q, "cluster")) what = PGC_CLUSTER; else if (sq_is(&q, "document") || sq_is(&q, "{")) what = PGC_DOC;
     else if (sq_is(&q, "create")) { sq_next(&q); if (sq_is(&q, "or")) { sq_next(&q); sq_next(&q); } const int k = pg_word(&q); what = !k ? PGC_NONE : k == QV_SCRIPT ? PGC_SCRIPT : PGC_MAKE; }
     else if (sq_is(&q, "drop")) { sq_next(&q); if (pg_word(&q)) what = PGC_DROP; }
     else if (sq_is(&q, "alter")) { sq_next(&q); if (pg_word(&q)) what = PGC_ALTER; }
-    else if (sq_is(&q, "show")) { sq_next(&q); if (sq_is(&q, "programs") || sq_is(&q, "triggers") || sq_is(&q, "functions") || sq_is(&q, "procedures") || sq_is(&q, "scripts")) what = PGC_SHOW; else if (sq_is(&q, "create")) { sq_next(&q); if (pg_word(&q)) what = PGC_TEXT; } }
+    else if (sq_is(&q, "show")) { sq_next(&q); if (sq_is(&q, "programs") || sq_is(&q, "triggers") || sq_is(&q, "functions") || sq_is(&q, "procedures") || sq_is(&q, "scripts")) what = PGC_SHOW; else if (sq_is(&q, "versions")) { sq_next(&q); if (sq_is(&q, "keep")) what = PGC_CALCSET; } else if (sq_is(&q, "create")) { sq_next(&q); if (pg_word(&q)) what = PGC_TEXT; } }
     free(q.s.p); cv_close(&in);
     if (!what) { e[0] = 0; memset(&q, 0, sizeof q); cv_mem(&in, sql, n); q.in = &in; q.kind = SQ_VCOL; q.max = n + 1; q.err = e; q.errlen = sizeof e; do sq_next(&q); while (sq_is(&q, ";")); if (rg_about(&q)) what = PGC_RIGHTS; free(q.s.p); cv_close(&in); }
     if (!what) { e[0] = 0; memset(&q, 0, sizeof q); cv_mem(&in, sql, n); q.in = &in; q.kind = SQ_VCOL; q.max = n + 1; q.err = e; q.errlen = sizeof e; do sq_next(&q); while (sq_is(&q, ";")); if (fl_about(&q)) what = PGC_FILES; free(q.s.p); cv_close(&in); }
@@ -338,7 +338,7 @@ static int pg_command(QRun *r, const char *text, uint64_t n, int what, int alone
     if (what == PGC_FILES) return fl_command(r, text, n, alone, used, s);
     if (what == PGC_SHEET) return sh_command(r, text, n, alone, used, s);
     if (what == PGC_CALC) return QR_NO(VU_E_UNSUPPORTED, "CALC with a formula is a command of the .qvcol, not of SQL: write it there and run it (vcol-query write, vcol-query run)");
-    if (what == PGC_CALCSET) return cq_set(r, text, n, alone, used);
+    if (what == PGC_CALCSET) return cq_set(r, text, n, alone, used, s);
     if (what >= PGC_KEY) return rt_command(r, text, n, what, alone, used, s);
     if ((what <= PGC_ALTER || what == PGC_TEXT) && (rc = rg_need(d, NULL, NULL, RG_GRANT, r->err, r->errlen))) return rc;      /* programs run with all rights */
     if (d->in && what <= PGC_ALTER) return QR_NO(VU_E_UNSUPPORTED, "programs are not made, changed or dropped inside a transaction");
