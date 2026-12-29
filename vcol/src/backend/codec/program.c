@@ -68,7 +68,7 @@ typedef struct {
     uint8_t *tables; uint32_t *cut;                      /* loaded on first use; cut: first row of each variable chunk, and the end */
     uint64_t rowmap, table;
 } v5f_Part;
-typedef struct { uint64_t off, stored, raw; const uint8_t *sha; uint8_t kind, packing, depth; uint32_t earlier; GSRVTReader *tensor; V5Atoms atoms; V5Wave wave; V5Words words; V5Sizes sizes; uint8_t *data; uint16_t *cum; uint8_t *slot; ZSTD_DDict *dd; } v5f_Model;
+typedef struct { uint64_t off, stored, raw; const uint8_t *sha; uint8_t kind, packing, depth; uint32_t earlier; GSRVTReader *tensor; V5Atoms atoms; V5Wave wave; V5Words words; V5Sizes sizes; uint8_t *data; uint32_t *pair; uint8_t *slot; ZSTD_DDict *dd; } v5f_Model;
 
 /* added to the profile, for who compares two files (utils/cleanup): the text of trees, graphs and state machines says the same for the same content, however the rows were divided into segments.
  * It is no JSON for anybody else: names that have a meaning begin with the byte 1 and those of fields with the byte 2, fields without a value are left out, a tree is always a list, and every
@@ -135,7 +135,7 @@ void v5_close(V5File *f) {
     if (f->map) v9_munmap(f->map, (size_t)f->map_len);
     if (f->cols) for (uint32_t i = 0; i < f->nc; i++) { free(f->cols[i].run); free(f->cols[i].ref); free(f->cols[i].data); if (f->cols[i].old) for (int k = 0; k < KEEP; k++) free(f->cols[i].old[k].data); free(f->cols[i].old); }
     if (f->parts) for (uint32_t i = 0; i < f->np; i++) { free(f->parts[i].tables); free(f->parts[i].cut); }
-    if (f->models) for (uint32_t i = 0; i < f->nm; i++) { free(f->models[i].data); free(f->models[i].cum); free(f->models[i].slot); ZSTD_freeDDict(f->models[i].dd); gsrvt_close(f->models[i].tensor); free(f->models[i].atoms.table); v5o_wave_close(&f->models[i].wave); v5o_sizes_close(&f->models[i].sizes); v5w_close(&f->models[i].words); }
+    if (f->models) for (uint32_t i = 0; i < f->nm; i++) { free(f->models[i].data); free(f->models[i].pair); free(f->models[i].slot); ZSTD_freeDDict(f->models[i].dd); gsrvt_close(f->models[i].tensor); free(f->models[i].atoms.table); v5o_wave_close(&f->models[i].wave); v5o_sizes_close(&f->models[i].sizes); v5w_close(&f->models[i].words); }
     for (int k = 0; k < SPARES; k++) free(f->spare[k].p);
     free(f->blob_own); free(f->ra_buf); free(f->owned); free(f->head); free(f->master); free(f->cols); free(f->parts); free(f->models); free(f->clist); free(f->plists);
     free(f->progs); free(f->plens); free(f->pa); free(f->tabs); free(f->tab_of); dctx_give(f->dctx); free(f);
@@ -232,7 +232,7 @@ static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) 
     v5f_Model *m = &f->models[i];
     if (m->data) return m;
     uint8_t *z = (uint8_t *)malloc(m->stored ? m->stored : 1), *d = NULL, dg[32];
-    uint16_t *cum = NULL; uint8_t *slot = NULL;
+    uint32_t *pair = NULL; uint8_t *slot = NULL;
     if (!z) FAIL("out of memory");
     if (src_read(f, m->off, m->stored, z)) FAIL("%s", cannot(f));
     if (f->ver > 5) sha_tag(SHA_LEAF, z, m->stored, dg); else v9_sha256(z, m->stored, dg);
@@ -264,50 +264,69 @@ static inline v5f_Model *model(V5File *f, uint32_t i, char *err, size_t errlen) 
         if (v5o_sizes_open(d, m->raw, &m->sizes)) FAIL("bad size table");
     } else {                                                     /* 256 rows of 256 frequencies, each row sums to 4096 or 0 */
         if (m->raw != 131072) FAIL("bad context table");
-        cum = (uint16_t *)malloc(65536 * 2); slot = (uint8_t *)calloc(256, 4096);
-        if (!cum || !slot) FAIL("out of memory");
+        pair = (uint32_t *)malloc(65536 * 4); slot = (uint8_t *)calloc(256, 4096);
+        if (!pair || !slot) FAIL("out of memory");
         for (uint32_t c = 0; c < 256; c++) {
             uint32_t s = 0;
             for (uint32_t k = 0; k < 256; k++) {
                 uint32_t q = v5f_r16(d + 2 * (256 * c + k));
                 if (q > 4096 - s) FAIL("bad context table");
-                cum[256 * c + k] = (uint16_t)s;
+                pair[256 * c + k] = q | s << 16;
                 if (q) memset(slot + 4096 * c + s, (int)k, q);
                 s += q;
             }
             if (s && s != 4096) FAIL("bad context table");
         }
-        m->cum = cum; m->slot = slot; cum = NULL; slot = NULL;
+        m->pair = pair; m->slot = slot; pair = NULL; slot = NULL;
     }
     m->data = d;
     return m;
 bad:
-    free(z); free(d); free(cum); free(slot);
+    free(z); free(d); free(pair); free(slot);
     return NULL;
 }
 
 /* ------------------------------------------------------------------ entropy coders: static rANS, 12 bit frequencies, 4 states in turn, 16 bit words */
 
+/* The method is that of J. Duda, with the states in turn. A value and the new state come out of the same look into the table, in one step: every step makes a value and changes its state, always.
+ * No step asks whether the one before made a value, none waits for a state to be full enough, and no value is kept for a later step. Only the words read depend on the state. Keep it so. */
 #define ANS_LOW (1u << 16)
-static inline int ans_run(const uint8_t *p, uint64_t len, const uint8_t *freq, const uint16_t *cum, const uint8_t *slot, int ctx, uint8_t *out, uint64_t n) {
+#define ANS_WORD(s) { const uint32_t few_ = (s) < ANS_LOW; (s) = (s) << (16 * few_) | (v5f_r16(w) & (0u - few_)); w += 2 * few_; }
+#define ANS_LAST(s) if ((s) < ANS_LOW) { if (w == end) return -1; (s) = (s) << 16 | v5f_r16(w); w += 2; }
+static inline int ans_open(const uint8_t *p, uint64_t len, uint32_t x[4]) {
     if (len < 16 || len % 2) return -1;
-    uint32_t x[4], prev = 0;
     for (int k = 0; k < 4; k++) if ((x[k] = v5f_r32(p + 4 * k)) < ANS_LOW) return -1;
-    const uint8_t *w = p + 16, *end = p + len;
-    for (uint64_t i = 0; i < n; i++) {
-        uint32_t s = x[i & 3], lo = s & 4095, sym = slot[4096 * prev + lo], q = v5f_r16(freq + 2 * (256 * prev + sym));
-        if (!q) return -1;                                       /* only a context that the table does not have */
-        uint32_t c = cum[256 * prev + sym];
-        if (lo < c || lo - c >= q) return -1;
-        s = q * (s >> 12) + lo - c;
-        if (s < ANS_LOW) { if (w == end) return -1; s = s << 16 | v5f_r16(w); w += 2; }
-        x[i & 3] = s;
-        out[i] = (uint8_t)sym;
-        if (ctx) prev = sym;
-    }
-    for (int k = 0; k < 4; k++) if (x[k] != ANS_LOW) return -1;
-    return w == end ? 0 : -1;
+    return 0;
 }
+/* the same chances everywhere. slot, 4096 entries: value | (frequency - 1) << 8 | how far into its range << 20 */
+static inline int ans_run(const uint8_t *p, uint64_t len, const uint32_t *slot, uint8_t *out, uint64_t n) {
+    uint32_t x[4];
+    if (ans_open(p, len, x)) return -1;
+    const uint8_t *w = p + 16, *end = p + len; uint32_t x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3]; uint64_t i = 0;
+#define ANS_TAKE(s, k) { const uint32_t e_ = slot[(s) & 4095]; out[i + (k)] = (uint8_t)e_; (s) = ((e_ >> 8 & 4095) + 1) * ((s) >> 12) + (e_ >> 20); }
+    for (; n - i >= 4 && end - w >= 8; i += 4) {                     /* four values at once, then the words for all four */
+        ANS_TAKE(x0, 0) ANS_TAKE(x1, 1) ANS_TAKE(x2, 2) ANS_TAKE(x3, 3)
+        ANS_WORD(x0) ANS_WORD(x1) ANS_WORD(x2) ANS_WORD(x3)
+    }
+    x[0] = x0; x[1] = x1; x[2] = x2; x[3] = x3;
+    for (; i < n; i++) { ANS_TAKE(x[i & 3], 0) ANS_LAST(x[i & 3]) }
+#undef ANS_TAKE
+    return w == end && x[0] == ANS_LOW && x[1] == ANS_LOW && x[2] == ANS_LOW && x[3] == ANS_LOW ? 0 : -1;
+}
+/* the chances of a value depend on the byte before it. slot: 4096 values per byte before; pair, 256 per byte before: frequency | start of its range << 16. A byte that the table does not have
+ * has frequency 0: the steps go on, and the stream is refused at the end */
+static inline int ans_run_after(const uint8_t *p, uint64_t len, const uint32_t *pair, const uint8_t *slot, uint8_t *out, uint64_t n) {
+    uint32_t x[4], prev = 0, bad = 0;
+    if (ans_open(p, len, x)) return -1;
+    const uint8_t *w = p + 16, *end = p + len; uint64_t i = 0;
+#define ANS_TAKE(s) { const uint32_t low_ = (s) & 4095, v_ = slot[4096 * prev + low_], e_ = pair[256 * prev + v_]; (s) = (e_ & 65535) * ((s) >> 12) + low_ - (e_ >> 16); bad |= (e_ & 65535) == 0; out[i] = (uint8_t)v_; prev = v_; }
+    for (; i < n && end - w >= 2; i++) { ANS_TAKE(x[i & 3]) ANS_WORD(x[i & 3]) }
+    for (; i < n; i++) { ANS_TAKE(x[i & 3]) ANS_LAST(x[i & 3]) }
+#undef ANS_TAKE
+    return !bad && w == end && x[0] == ANS_LOW && x[1] == ANS_LOW && x[2] == ANS_LOW && x[3] == ANS_LOW ? 0 : -1;
+}
+#undef ANS_WORD
+#undef ANS_LAST
 static inline int64_t ans_make(uint8_t *dst, size_t cap, const uint8_t *src, size_t n, const uint8_t *freq, int ctx) {
     uint32_t x[4] = {ANS_LOW, ANS_LOW, ANS_LOW, ANS_LOW};
     uint16_t *cum = (uint16_t *)malloc(65536 * 2);
@@ -644,19 +663,19 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
         }
         case V5_ANS: {
             PLAIN(a);
-            uint8_t freq[512] = {0}, slot[4096]; uint16_t cum[256]; uint32_t s = 0; uint64_t at = 36;
+            uint32_t slot[4096], s = 0; uint64_t at = 36;
             if (a->n < 36) FAIL("bad ANS stream");
             for (unsigned k = 0; k < 256; k++) {
-                cum[k] = (uint16_t)s;
                 if (!(a->p[4 + k / 8] >> (k % 8) & 1)) continue;
                 if (at + 2 > a->n) FAIL("bad ANS stream");
                 uint32_t q = v5f_r16(a->p + at); at += 2;
                 if (!q || q > 4096 - s) FAIL("bad ANS table");
-                wn(freq + 2 * k, q, 2); memset(slot + s, (int)k, q); s += q;
+                for (uint32_t j = 0; j < q; j++) slot[s + j] = k | (q - 1) << 8 | j << 20;
+                s += q;
             }
             if (s != 4096) FAIL("bad ANS table");
             ROOM(v5f_r32(a->p));
-            if (ans_run(a->p + at, a->n - at, freq, cum, slot, 0, o->own, size)) FAIL("bad ANS stream");
+            if (ans_run(a->p + at, a->n - at, slot, o->own, size)) FAIL("bad ANS stream");
             break;
         }
         case V5_MARKOV: {
@@ -665,7 +684,7 @@ static int run(V5File *f, const uint8_t *g, uint32_t col, const uint8_t *body, u
             if (!m) goto bad;
             if (a->n < 4) FAIL("bad Markov stream");
             ROOM(v5f_r32(a->p));
-            if (ans_run(a->p + 4, a->n - 4, m->data, m->cum, m->slot, 1, o->own, size)) FAIL("bad Markov stream");
+            if (ans_run_after(a->p + 4, a->n - 4, m->pair, m->slot, o->own, size)) FAIL("bad Markov stream");
             break;
         }
         case V5_PREDICT: {

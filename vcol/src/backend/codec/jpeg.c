@@ -799,7 +799,8 @@ int v5o_sizes_open(const uint8_t *m, uint64_t len, V5Sizes *t) {
 }
 void v5o_sizes_close(V5Sizes *t) { free(t->slot); t->slot = NULL; }
 
-/* Four lanes: lane j holds the values from j * quarter on, the last one also the rest, and has a state of its own. What stands around a value counts only inside of its lane, so the lanes run side by side */
+/* Four lanes: lane j holds the values from j * quarter on, the last one also the rest, and has a state of its own. What stands around a value counts only inside of its lane, so the lanes run side by side.
+ * Every step makes a value and changes its state, always; nothing is left for a later step (see ans_run in program.c: keep it so) */
 static inline uint64_t quarter(uint64_t n, uint32_t near) { return n / 4 / near * near; }
 typedef struct { uint32_t x[4], mean[4], last[4]; uint64_t i; const uint8_t *w; } Quick;
 typedef struct { uint32_t x, ch, mean[15], last[15]; uint16_t *u; uint8_t *out; } Lane;

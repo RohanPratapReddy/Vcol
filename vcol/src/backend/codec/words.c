@@ -79,7 +79,7 @@ void v5w_close(V5Words *w) { free(w->at); free(w->near); free(w->slot); free(w->
 
 /* Four states, each with a quarter of the entries (the last one also has the rest), in turn. An entry is two steps: its class, with the chances after the class before (class 0 at the
  * start of a quarter), then the entry within its class; both together take at most 30 bits, so one look at the next word is enough. No state waits for another one: a processor works on
- * all four at once. */
+ * all four at once. Every step makes an entry and changes its state, always; nothing is left for a later step (see ans_run in program.c: keep it so). */
 int v5w_symbols(const V5Words *w, const uint8_t *p, uint64_t len, uint8_t *out, uint64_t n) {
     if (len < 32 || len % 4) return -1;
     const uint8_t *e = p + len; uint32_t cb = w->bits, mask = (1u << cb) - 1, K = w->classes; const V5Slot *slot = w->slot; const uint8_t *next = w->next; const uint32_t *row = w->row; const V5Class *in = w->in;
