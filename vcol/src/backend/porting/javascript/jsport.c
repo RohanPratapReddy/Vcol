@@ -1134,6 +1134,7 @@ static void run_work(JsJob *j) { j->rc = vgo_work(j->i[0], j->s[0], j->s[0] ? j-
 /* ../tools/archive/archive.h: options as JSON, and the bytes for "put" */
 static void read_archive(napi_env env, JsJob *j, napi_value *a) { js_s(env, j, 0, a[0]); j->s[1] = (const char *)js_bytes(env, j, a[1], &j->sn[1]); }
 static void run_archive(JsJob *j) { j->rc = vgo_archive(j->s[0], j->s[0] ? j->sn[0] : 0, (const uint8_t *)j->s[1], j->s[1] ? j->sn[1] : 0, &j->vout, E); }
+static void run_fs(JsJob *j) { j->rc = vgo_fs(j->s[0], j->s[0] ? j->sn[0] : 0, (const uint8_t *)j->s[1], j->s[1] ? j->sn[1] : 0, &j->vout, E); }      /* ../tools/fs/fs.h */
 static void read_versions(napi_env env, JsJob *j, napi_value *a) { js_s_must(env, j, 0, a[0]); }      /* ../tools/version/version.h: options as JSON */
 static void run_family(JsJob *j) { j->rc = vgo_versions(j->s[0], j->sn[0], &j->vout, E); }
 static void run_perms(JsJob *j) { j->rc = vgo_perms(j->s[0], j->sn[0], &j->vout, E); }
@@ -1242,6 +1243,7 @@ static const JsCall js_calls[] = {
     {"log", 0, read_log, run_log, give_vtext},
     {"work", 0, read_log, run_work, give_vtext},
     {"archive", 0, read_archive, run_archive, give_vbytes},
+    {"fs", 0, read_archive, run_fs, give_vbytes},
     {"family", 0, read_versions, run_family, give_vtext}, {"perms", 0, read_versions, run_perms, give_vtext},
 };
 

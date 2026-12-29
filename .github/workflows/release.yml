@@ -383,6 +383,7 @@ jobs:
           (cd vcol/src/backend && find . -type f \( -name '*.[ch]' -o -name '*.inc' -o -path './utils/seal/*/LICENSE' \) -not -path './_safe/*' -not -path './utils/checks/*' -not -path './porting/python/*' -print0 | tar --null -T - -cf -) | tar -xf - -C crates/vcol-sys/csrc
           cargo publish -p vcol-safe --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-addons --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
+          cargo publish -p vcol-safe-fs --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-safe-ffi --allow-dirty --manifest-path vcol/src/backend/_safe/Cargo.toml
           cargo publish -p vcol-sys --allow-dirty
           cargo publish -p vcol --allow-dirty

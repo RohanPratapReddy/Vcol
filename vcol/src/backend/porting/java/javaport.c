@@ -911,6 +911,13 @@ FN(jbyteArray) jn_family(ARGS, jboolean perms, jbyteArray options) {      /* ../
     jp_end(j);
     return a;
 }
+FN(jbyteArray) jn_fs(ARGS, jbyteArray options, jbyteArray data) {      /* ../tools/fs/fs.h. data: null, or the bytes to be written */
+    JP; VgoOut o = {0}; uint64_t n = 0; const char *s = jp_text(j, options); const uint8_t *d = jp_in(j, data, &n);
+    if (OK) j->rc = vgo_fs(s, s ? strlen(s) : 0, d, d ? n : 0, &o, E);
+    jbyteArray a = jp_out(j, &o);
+    jp_end(j);
+    return a;
+}
 FN(jbyteArray) jn_archive(ARGS, jbyteArray options, jbyteArray data) {      /* ../tools/archive/archive.h. data: null, or the bytes for "put" */
     JP; VgoOut o = {0}; uint64_t n = 0; const char *s = jp_text(j, options); const uint8_t *d = jp_in(j, data, &n);
     if (OK) j->rc = vgo_archive(s, s ? strlen(s) : 0, d, d ? n : 0, &o, E);
@@ -1002,7 +1009,7 @@ static const JNINativeMethod jp_methods[] = {
     M("dbDoc", "(J" B ")" B, jn_db_doc), M("convert", "(Z" B B B ")" B, jn_convert), M("backup", "(" B B ")V", jn_backup),
     M("keysOpen", "(JIJ)J", jn_key_open), M("keysFlush", "(J)V", jn_key_flush), M("keysTick", "(J)V", jn_key_tick), M("keysClose", "(J)V", jn_key_close),
     M("connOpen", "(J)J", jn_conn_open), M("connClose", "(J)V", jn_conn_close), M("connRun", "(J" B ")" B, jn_conn_run), M("connMail", "(J)" B, jn_conn_mail),
-    M("work", "(I" B ")" B, jn_work), M("archive", "(" B B ")" B, jn_archive), M("submit", "(Lvcol/Workers$Job;" B ")" B, jn_submit), M("log", "(I" B ")" B, jn_log), M("logTo", "(Lvcol/VcolLog$Sink;" B ")V", jn_log_to),
+    M("work", "(I" B ")" B, jn_work), M("archive", "(" B B ")" B, jn_archive), M("fs", "(" B B ")" B, jn_fs), M("submit", "(Lvcol/Workers$Job;" B ")" B, jn_submit), M("log", "(I" B ")" B, jn_log), M("logTo", "(Lvcol/VcolLog$Sink;" B ")V", jn_log_to),
 };
 
 static jclass jp_class(JNIEnv *env, const char *name) {

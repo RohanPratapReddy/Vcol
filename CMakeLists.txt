@@ -218,6 +218,7 @@ install(FILES vcol/src/backend/logging/audit/audit.h DESTINATION ${CMAKE_INSTALL
 install(FILES vcol/src/backend/logging/crash/crash.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/logging/crash)
 # what the Go and Rust packages call; vcol.h does not include them
 install(FILES vcol/src/backend/porting/tools/archive/archive.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/archive)
+install(FILES vcol/src/backend/porting/tools/fs/fs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/fs)
 install(FILES vcol/src/backend/porting/tools/logs/logs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/logs)
 install(FILES vcol/src/backend/porting/tools/version/version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/version)
 install(FILES vcol/src/backend/workers/workport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/workers)

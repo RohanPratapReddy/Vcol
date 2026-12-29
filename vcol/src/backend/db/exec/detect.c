@@ -804,7 +804,7 @@ static int xnn_boxes(Xnn *N, const XnnWish *w, const int64_t *side, WJBuf *out, 
     return 0;
 }
 static int xnn_detect(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {        /* picture, network, wishes */
-    XGim g = {0}; Xnn N; XnnWish w; WJBuf found = {0}, b = {0}; double f[2], off[2]; int64_t side[2]; int raw = 1; (void)how; XEA_NULL(o)
+    XGim g = {0}; Xnn N; XnnWish w; WJBuf found = {0}, b = {0}; double f[2] = {1, 1}, off[2] = {0}; int64_t side[2] = {0}; int raw = 1; (void)how; XEA_NULL(o)
     if (a[1].t != XV_BYTES) return x_no(c, VU_E_DATA, "a network as an ONNX file was expected");
     if (xg_picture(c, a, &g)) return -1;
     const char *other = xad_model(a[1].v.p, a[1].n);                 /* a network that is no ONNX file: for an add-on, if there is one */

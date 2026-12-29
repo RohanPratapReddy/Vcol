@@ -28,6 +28,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "ver.c"
 #include "net.c"
 #include "../utils/cmd/addon.c"
+#include "../utils/cmd/fs.c"
 #include "app.c"
 #include "icon.c"
 
@@ -106,7 +107,7 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
     co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
         {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
-    co_addon[] = {O_ADDON, O_END},
+    co_addon[] = {O_ADDON, O_END}, co_fs[] = {O_FS, O_END}, co_mount[] = {O_MOUNT, O_END},
     co_net[] = {{0, "key", CO_TEXT, "FILE", "your private key, NAME.key"}, {0, "server", CO_TEXT, "FILE", "whom you expect there: its NAME.pub, or its fingerprint"},
         {0, "listen", CO_TEXT, "ADDRESS", "serve: host:port; :8266 is every address of this machine (127.0.0.1:8266)"}, {0, "clients", CO_TEXT, "FILE", "serve: who is let in, and what they may do"},
         {0, "connections", CO_NUM, "N", "serve: at most so many (256)"}, {0, "file-size", CO_NUM, "SIZE", "serve: files that are sent here are at most so large (1T)"},
@@ -228,6 +229,10 @@ static const CCmd c_cmds[] = {
         "else unpacks it (Linux); names that lead out of the folder are refused as always.", co_archive, 1, ANY, CF_CHANGES, c_archive},
     {"app", "Databases", "[FOLDER|FILE ...]", "the files of these folders in a browser on this computer",
         "It opens the browser and shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).", co_app, 0, 16, CF_CHANGES, c_app},
+    {"fs", "Databases", "FILE WHAT ...", "folders and files inside one file, with rights and versions", c_fs_help, co_fs, 2, 66, 0, c_fs},
+    {"mount", "Databases", "FILE FOLDER", "such a file as a folder or drive of this computer", NULL, co_mount, 2, 2, 0, c_mount},
+    {"unmount", "Databases", "FOLDER", "ends that", NULL, co_none, 1, 1, 0, c_unmount},
+    {"mounts", "Databases", "", "what is mounted", NULL, co_none, 0, 0, 0, c_mounts_all},
     {"addon", "Safety", "WHAT ...", "decoders and finders that you bring along", c_addon_help, co_addon, 1, 4, 0, c_addon},
     {"net", "Databases", "WHAT ...", "Vcol files on another machine, encrypted",
         "Both sides have keys: vcol keygen NAME --pq. The server lists the fingerprints it lets in, a line for each: FINGERPRINT RIGHTS [FOLDER].\n"

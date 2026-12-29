@@ -69,6 +69,7 @@ int32_t vrs_key(VdbKeyConn *c, const VrsStr *w, uint32_t n, WJBuf *out, VrsErr *
 int32_t vrs_log(int32_t what, VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_log(what, (const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
 int32_t vrs_work(int32_t what, VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_work(what, (const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
 int32_t vrs_archive(VrsStr o, VrsStr d, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_archive((const char *)o.p, o.p ? o.n : 0, d.p, d.p ? d.n : 0, out, VRS_M(e)), e); }
+int32_t vrs_fs(VrsStr o, VrsStr d, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_fs((const char *)o.p, o.p ? o.n : 0, d.p, d.p ? d.n : 0, out, VRS_M(e)), e); }
 int32_t vrs_versions(VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_versions((const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
 int32_t vrs_perms(VrsStr o, WJBuf *out, VrsErr *e) { VRS_E(e); return vrs_end(vcol_port_perms((const char *)o.p, o.p ? o.n : 0, out, VRS_M(e)), e); }
 int32_t vrs_submit(VrsStr o, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, WJBuf *out, VrsErr *e) {

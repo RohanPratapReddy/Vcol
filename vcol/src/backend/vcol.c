@@ -159,6 +159,22 @@
 #include "db/tables.c"                            /* the tables of one plain file, as commands */
 #include "workers/workport.c"                    /* tasks for all languages and for the program vcol */
 #include "porting/rust/rsport.c"
+/* ---- a file system inside a database file (fs/fs.h), after archives, permissions, the log and the workers */
+#include "fs/permissions/permissions.c"
+#include "fs/kernels.c"
+#include "fs/store.c"
+#include "fs/files.c"
+#include "fs/branch.c"
+#include "fs/content.c"
+#include "fs/side.c"
+#include "fs/people.c"
+#include "fs/fs.c"
+#include "fs/jobs.c"
+#include "fs/mount/mount.c"
+#include "fs/mount/fuse.c"
+#include "fs/mount/nfs.c"
+#include "fs/mount/projfs.c"
+#include "porting/tools/fs/fs.c"                  /* the same for the packages */
 /* ---- the network (internal; utils/socks/socks.h, the program vcol, the task "net" of the workers), after seals, copies and tasks, which it carries */
 #include "utils/socks/tcp.c"                         /* addresses, bytes in and out */
 #include "utils/socks/secure.c"                      /* who is there, and encryption */

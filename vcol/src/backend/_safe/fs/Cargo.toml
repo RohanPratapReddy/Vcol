@@ -1,0 +1,12 @@
+[package]
+name = "vcol-safe-fs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "The second look at a file system inside a Vcol file: branches, pieces of files, users and rights. Needs nothing but the standard library"
+
+[lib]
+name = "vcol_safe_fs"
+
+[dependencies]

@@ -12,6 +12,8 @@ use vcol_safe::{boxes, reader, Error, Limits, OpenOptions, PartsFile, Password, 
 
 /// The port for add-ons, so that its functions are in this library too. utils/addons/addons.h declares them for C.
 pub use vcol_addons::ffi as addons;
+/// The second look at a file system inside a file. fs/check.h declares it for C.
+pub use vcol_safe_fs::ffi as fs;
 
 /// SHA-256 of the byte `tag`, unless it is negative, and `n` bytes at `p` behind it into 32 bytes at `out`.
 pub type Hasher = unsafe extern "C" fn(tag: c_int, p: *const u8, n: usize, out: *mut u8);

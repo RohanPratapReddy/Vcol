@@ -23,8 +23,10 @@ MAY = {("backend", "docker.c"): "a program of its own, no part of the library: s
 # and vcol app opens the browser with the address it has just made (the user, 2026-12-28: the ban is on running what is stored in a file). That is in the program, not in the library
 # add-ons (the user, 2026-12-29): decoders that the owner of the account has registered by hand, never anything that a file names. The port in Rust starts only the program vcol; that one sets the locks
 # and becomes the add-on. launch.c is in the program too, not in the library
+# mounting (the user, 2026-12-29): fuse.c starts fusermount3, nfs.c starts mount_nfs and umount of macOS. Always from fixed paths of the system, never what a file names
 MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteW"),
-            ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW")}
+            ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW"),
+            ("fuse.c", "posix_spawn"), ("nfs.c", "posix_spawn")}
 MAY_ASK = {"posix_spawn"}                                               # so the library asks the system for it; the sources above say that nobody else does
 SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",
            "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"}

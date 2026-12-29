@@ -1,5 +1,5 @@
 [workspace]
-members = ["ffi", "addons"]
+members = ["ffi", "addons", "fs"]
 exclude = ["fuzz"]
 
 [package]

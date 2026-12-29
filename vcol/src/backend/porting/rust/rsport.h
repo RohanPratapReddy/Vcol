@@ -43,6 +43,8 @@ int32_t vrs_log(int32_t what, VrsStr options, WJBuf *out, VrsErr *e);
 int32_t vrs_work(int32_t what, VrsStr options, WJBuf *out, VrsErr *e);
 /* vcol_port_archive (../tools/archive/archive.h). data.p NULL: none */
 int32_t vrs_archive(VrsStr options, VrsStr data, WJBuf *out, VrsErr *e);
+/* vcol_port_fs (../tools/fs/fs.h). data.p NULL: none */
+int32_t vrs_fs(VrsStr options, VrsStr data, WJBuf *out, VrsErr *e);
 int32_t vrs_versions(VrsStr options, WJBuf *out, VrsErr *e);          /* vcol_port_versions (../tools/version/version.h) */
 int32_t vrs_perms(VrsStr options, WJBuf *out, VrsErr *e);             /* vcol_port_perms */
 /* vcol_port_call */

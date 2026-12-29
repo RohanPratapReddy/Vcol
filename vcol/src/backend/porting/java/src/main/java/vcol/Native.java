@@ -134,6 +134,7 @@ final class Native {
     static native byte[] log(int what, byte[] options);
     static native byte[] work(int what, byte[] options);
     static native byte[] archive(byte[] options, byte[] data);
+    static native byte[] fs(byte[] options, byte[] data);
     static native byte[] family(boolean perms, byte[] options);
     static native int tableColumn(long table, byte[] name);
     static native byte[] tableForm(long table, int column);

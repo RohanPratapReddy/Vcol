@@ -20,3 +20,4 @@ lepton_jpeg = { version = "=0.5.8", optional = true }
 flate2 = { version = ">=1.0.25, <1.2", optional = true }
 vcol-safe = { version = "0.1.0", path = "..", default-features = false, features = ["aead"] }
 vcol-addons = { version = "0.1.0", path = "../addons" }                  # decoders that users bring along
+vcol-safe-fs = { version = "0.1.0", path = "../fs" }                     # file systems inside a file

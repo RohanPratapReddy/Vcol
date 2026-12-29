@@ -11,6 +11,7 @@
 #include "../tools/logs/logs.h"
 #include "../../workers/workport.h"
 #include "../tools/archive/archive.h"
+#include "../tools/fs/fs.h"
 #include "../tools/version/version.h"
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,8 @@ int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, s
 int vgo_work(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);      /* vcol_port_work */
 /* vcol_port_archive (../tools/archive/archive.h). data: NULL, or bytes for "put" */
 int vgo_archive(const char *options, uint64_t n, const uint8_t *data, uint64_t ndata, VgoOut *out, char *err, size_t errlen);
+/* vcol_port_fs (../tools/fs/fs.h). data: NULL, or bytes to be written */
+int vgo_fs(const char *options, uint64_t n, const uint8_t *data, uint64_t ndata, VgoOut *out, char *err, size_t errlen);
 int vgo_versions(const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);      /* vcol_port_versions (../tools/version/version.h) */
 int vgo_perms(const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen);         /* vcol_port_perms */
 /* vcol_port_call with the two functions of the package, which it gives here once */

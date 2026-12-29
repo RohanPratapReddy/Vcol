@@ -933,7 +933,12 @@ dependencies = [
  "lepton_jpeg",
  "vcol-addons",
  "vcol-safe",
+ "vcol-safe-fs",
 ]
+
+[[package]]
+name = "vcol-safe-fs"
+version = "0.1.0"
 
 [[package]]
 name = "vcol-sys"

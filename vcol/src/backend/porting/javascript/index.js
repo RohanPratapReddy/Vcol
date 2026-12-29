@@ -1058,7 +1058,11 @@ const formatName = (id) => native.formatName(id);
 /** The path under which Table.open and all functions on files find a table of a database file. */
 const tableAddress = (path, database, table) => native.tableAddress(path, database, table);
 
+/* ---- folders and files inside one file. Options and results: porting/tools/fs/fs.h */
+const { FileSystem } = require('./fs.js')({ native, json, options, Turns, bad, dispose, asyncDispose });
+
 module.exports = {
+  FileSystem,
   VcolError, KeyError, Op, WriteMode, KeySync, ErrorCode, Capability,
   Table, Column, Scan, Value, Writer, Database, Archive, Versions, Keys, KeySession, Decimal, SqlDate, Json,
   write, writeSync, append, appendSync, appendColumns, appendColumnsSync, apply, applySync, upsert, upsertSync, updateRows, updateRowsSync, deleteRows, deleteRowsSync,

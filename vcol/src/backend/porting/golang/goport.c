@@ -131,6 +131,7 @@ void vgo_start(void) { __atomic_store_n(&vlog_crash_never, 1, __ATOMIC_RELAXED);
 int vgo_log(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_log(what, options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
 int vgo_work(int what, const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_work(what, options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
 int vgo_archive(const char *options, uint64_t n, const uint8_t *data, uint64_t nd, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_archive(options, n, data, nd, &b, err, errlen); vgo_give(out, &b); return rc; }
+int vgo_fs(const char *options, uint64_t n, const uint8_t *data, uint64_t nd, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_fs(options, n, data, nd, &b, err, errlen); vgo_give(out, &b); return rc; }
 int vgo_versions(const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_versions(options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
 int vgo_perms(const char *options, uint64_t n, VgoOut *out, char *err, size_t errlen) { WJBuf b = {0}; int rc = vcol_port_perms(options, n, &b, err, errlen); vgo_give(out, &b); return rc; }
 int vgo_submit(const char *options, uint64_t n, int64_t (*run)(uintptr_t), void (*over)(uintptr_t, int64_t), uintptr_t ctx, VgoOut *out, char *err, size_t errlen) {

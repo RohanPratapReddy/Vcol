@@ -51,14 +51,14 @@ SAFE = $(TOP)/src/backend/_safe
 RUST = $(B)/rust/$(if $(RUST_TARGET),$(RUST_TARGET)/)release/libvcol_safe_ffi.a
 SYSLIBS := $(LIBS)
 override LIBS := $(RUST) $(LIBS)
-$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs $(SAFE)/addons/src/*.rs) $(SAFE)/addons/Cargo.toml $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
+$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs $(SAFE)/addons/src/*.rs $(SAFE)/fs/src/*.rs) $(SAFE)/addons/Cargo.toml $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
 	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
 all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $(B)/vcol-query asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
@@ -169,6 +169,9 @@ $(B)/commands: $(TOP)/src/tests/commands.c $(wildcard $(TOP)/src/tests/*_list.h)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
 # SQL, documents and keys from many threads at once on one file: nothing may be lost
 $(B)/threads: $(TOP)/src/tests/threads.c $(B)/vcol.o $(RUST)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
+# file systems inside a file: against a model, damaged files, the core of a mount, writers at the same time, the server for macOS
+$(B)/fs: $(TOP)/src/tests/fs.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
 $(B)/workers: $(TOP)/src/tests/workers.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
@@ -321,7 +324,7 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/partitions
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/fs $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/partitions
 	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
 	install -m 755 $(B)/vcol-query $(DESTDIR)$(PREFIX)/bin/vcol-query
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
@@ -337,6 +340,7 @@ install: all
 	install -m 644 $(TOP)/src/backend/logging/audit/audit.h $(DESTDIR)$(PREFIX)/include/logging/audit/audit.h
 	install -m 644 $(TOP)/src/backend/logging/crash/crash.h $(DESTDIR)$(PREFIX)/include/logging/crash/crash.h
 	install -m 644 $(TOP)/src/backend/porting/tools/archive/archive.h $(DESTDIR)$(PREFIX)/include/porting/tools/archive/archive.h
+	install -m 644 $(TOP)/src/backend/porting/tools/fs/fs.h $(DESTDIR)$(PREFIX)/include/porting/tools/fs/fs.h
 	install -m 644 $(TOP)/src/backend/porting/tools/logs/logs.h $(DESTDIR)$(PREFIX)/include/porting/tools/logs/logs.h
 	install -m 644 $(TOP)/src/backend/porting/tools/version/version.h $(DESTDIR)$(PREFIX)/include/porting/tools/version/version.h
 	install -m 644 $(TOP)/src/backend/utils/blocks/blocks.h $(DESTDIR)$(PREFIX)/include/utils/blocks/blocks.h

@@ -7,6 +7,7 @@
 #include <zlib.h>
 #include "../tools/logs/logs.h"
 #include "../tools/archive/archive.h"
+#include "../tools/fs/fs.h"
 #include "../tools/version/version.h"
 #include "../../workers/workport.h"
 #include "../../utils/graphs/graph.h"
@@ -6402,6 +6403,18 @@ static PyObject *py_archive_call(PyObject *Py_UNUSED(self), PyObject *args) {
     free(out.p);
     return r;
 }
+/* a file system inside a file (../tools/fs/fs.h) */
+static PyObject *py_fs_call(PyObject *Py_UNUSED(self), PyObject *args) {
+    int rc; const char *o = NULL; Py_ssize_t n = 0; Py_buffer d; char err[512] = ""; WJBuf out = {0};
+    if (!PyArg_ParseTuple(args, "s#z*", &o, &n, &d)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = vcol_port_fs(o, (uint64_t)n, d.buf, d.buf ? (uint64_t)d.len : 0, &out, err, sizeof err);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&d);
+    PyObject *r = rc ? db_err(rc, err) : PyBytes_FromStringAndSize(out.p ? (const char *)out.p : "", (Py_ssize_t)out.n);
+    free(out.p);
+    return r;
+}
 /* versions beside a file, and what may be done with it (../tools/version/version.h) */
 static PyObject *ver_call(PyObject *args, int (*f)(const char *, uint64_t, WJBuf *, char *, size_t)) {
     int rc; const char *o = NULL; Py_ssize_t n = 0; char err[512] = ""; WJBuf out = {0};
@@ -6494,6 +6507,7 @@ static PyObject *py_log_end(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(none)
 static PyMethodDef module_methods[] = {
     {"log", (PyCFunction)py_log_call, METH_VARARGS, "log(what, options as JSON) -> text or None: the LOG_ calls."},
     {"archive", (PyCFunction)py_archive_call, METH_VARARGS, "archive(options as JSON, bytes or None) -> bytes: a folder as one file."},
+    {"fs", (PyCFunction)py_fs_call, METH_VARARGS, "fs(options as JSON, bytes or None) -> bytes: folders and files inside one file."},
     {"family", (PyCFunction)py_versions_call, METH_VARARGS, "family(options as JSON) -> text or None: versions and branches beside a file."},
     {"perms", (PyCFunction)py_perms_call, METH_VARARGS, "perms(options as JSON) -> text: what may be done with a file."},
     {"work", (PyCFunction)py_work_call, METH_VARARGS, "work(what, options as JSON) -> text or None: the WORK_ calls."},
