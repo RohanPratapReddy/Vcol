@@ -342,7 +342,7 @@ static int pg_command(QRun *r, const char *text, uint64_t n, int what, int alone
     if (what >= PGC_KEY) return rt_command(r, text, n, what, alone, used, s);
     if ((what <= PGC_ALTER || what == PGC_TEXT) && (rc = rg_need(d, NULL, NULL, RG_GRANT, r->err, r->errlen))) return rc;      /* programs run with all rights */
     if (d->in && what <= PGC_ALTER) return QR_NO(VU_E_UNSUPPORTED, "programs are not made, changed or dropped inside a transaction");
-    if (what <= PGC_ALTER && d->no_files) return QR_NO(VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
+    if (what <= PGC_ALTER && qv_shut(d)) return QR_NO(VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
     if (what == PGC_MAKE) { while (isspace((uint8_t)*text) || *text == ';') { text++; n--; ++*used; } uint64_t u = 0; rc = pg_create(r, text, n, -1, alone, &u); *used += u; return rc; }
     Qp own, *p = &own; memset(p, 0, sizeof own); cv_mem(&p->in, text, n); p->q.in = &p->in; p->q.kind = SQ_VCOL; p->q.max = n + 1; p->q.err = r->err; p->q.errlen = r->errlen; p->mem = r->mem;
     do sq_next(&p->q); while (sq_is(&p->q, ";"));

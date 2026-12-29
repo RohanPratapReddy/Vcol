@@ -19,7 +19,7 @@ static int cq_keeps(const char *t, uint64_t n);                       /* utils/b
 enum { TX_STAYS, TX_ROWS, TX_CODE, TX_ALONE, TX_BEGIN };
 typedef struct { char *text; uint64_t n, from, to; char mark[33]; int have; uint64_t *did; uint64_t ndid, room; char *why; uint64_t wfrom, wto; } TxObj;      /* why: the last run stopped at the command wfrom .. wto with this mistake; from, to: what the mark speaks about; did: ndid pairs, what is done */
 typedef struct { uint64_t from, own, end, next; uint32_t line, col, len; int what, how, state, done, open; char *kind; WJBuf said; double ms; } TxCmd;      /* in the text as it was when the run began. from: with the comments before it, own: without; next: behind its semicolon and the end of its line */
-typedef struct { Vdb *d; const char *name, *all; TxCmd *c; uint32_t n, rows; TxObj now; uint32_t bad; char *err; size_t errlen; } TxRun;      /* n: commands up to there are run */
+typedef struct { Vdb *d; const char *name, *all; TxCmd *c; uint32_t n, rows; const uint8_t *pick; TxObj now; uint32_t bad; char *err; size_t errlen; } TxRun;      /* n: commands up to there are run. pick: of them only these, NULL: all */
 
 static int vk_reads(const char *w, uint64_t n);                       /* keys.c: a command that changes no key */
 static int vk_writes(const char *w, uint64_t n);
@@ -213,6 +213,21 @@ static int tx_keep(const TxObj *was, TxObj *now, char *err, size_t errlen) {
 }
 
 /* ---- the run */
+static int tx_skip(const TxRun *r, uint32_t k) { return r->c[k].done || (r->pick && !r->pick[k]); }
+static int tx_sets(const TxCmd *c) { return c->how == TX_STAYS && !c->what && (!strncmp(c->kind, "use", 3) || !strncmp(c->kind, "set", 3)); }      /* what stands behind it depends on it */
+static void tx_tell(TxRun *r, uint32_t a, uint32_t b) { if (r->d->lookers) for (; a < b && a < r->n; a++) st_after(r->d, a, r->c[a].state, &r->c[a].said, r->c[a].ms, r->err); }      /* whoever looks at the run */
+/* which commands are meant: list, a JSON list of their numbers, none: all. BEGIN .. COMMIT is one thing: a part of it means the whole */
+static int tx_pick(const WJDoc *j, int64_t list, const char *all, const TxCmd *c, uint32_t n, uint8_t **out, char *err, size_t errlen) {
+    *out = NULL; if (list < 0 || j->node[list].t == WJ_NULL) return VU_OK;
+    if (j->node[list].t != WJ_ARR || !j->node[list].n) return vu_fail(err, errlen, VU_E_ARG, "'commands' is a list of numbers of commands, from 1");
+    uint8_t *p = (uint8_t *)edit_xcalloc((size_t)n + 1); uint64_t at = (uint64_t)list + 1;
+    for (uint64_t k = 0; k < j->node[list].n; k++, at = wj_next(j, at)) {
+        if (j->node[at].t != WJ_INT || j->node[at].v.i < 1 || j->node[at].v.i > (int64_t)n) { free(p); return vu_fail(err, errlen, VU_E_NOTFOUND, "the text has %u commands: one that was named is not there", n); }
+        p[j->node[at].v.i - 1] = 1;
+    }
+    for (uint32_t a = 0, b; a < n; a = b) { int any = 0; b = tx_unit(all, c, n, a); for (uint32_t z = a; z < b; z++) any |= p[z]; for (uint32_t z = a; z < b; z++) p[z] = (uint8_t)any; }
+    *out = p; return VU_OK;
+}
 static int tx_one(TxRun *r, uint32_t k) {                            /* one command. Its answer is kept; a mistake: r->bad */
     TxCmd *c = &r->c[k]; char *s = vu_dup(r->all + c->from, c->end - c->from); VdbResult *a = NULL; const double t = mono_now(); r->err[0] = 0;
     const int rc = c->what == PGC_CALC ? cq_run(r->d, r->all + c->own, c->end - c->own, &a, r->err, r->errlen) : vdb_exec_go(r->d, s, NULL, 0, NULL, &a, r->err, r->errlen); c->ms = (mono_now() - t) * 1000; c->said.n = 0;
@@ -231,16 +246,18 @@ static void tx_back(Vdb *d) { char e[300]; if (d->in) vdb_rollback(d, NULL, e, s
 static int tx_alone(TxRun *r, uint32_t k) {
     int rc = tx_mark(r, k, k + 1); if (rc) return rc;
     vt_mark = r->now.mark; rc = tx_one(r, k); vt_mark = NULL;
-    if (rc) { r->bad = k + 1; if (r->d->in) tx_back(r->d); tx_unmark(r); return rc; }
-    return tx_done(r, k, k + 1);
+    if (rc) { r->bad = k + 1; if (r->d->in) tx_back(r->d); tx_unmark(r); tx_tell(r, k, k + 1); return rc; }
+    rc = tx_done(r, k, k + 1); tx_tell(r, k, k + 1);
+    return rc;
 }
 /* rows and keys from command k on, as one commit. *to: behind the last one that was carried out */
 static int tx_rows(TxRun *r, uint32_t k, uint32_t *to) {
     Vdb *d = r->d; char e[600]; uint32_t at = k, most = k; const double t = mono_now(); int rc;
-    while (most < r->n && most - k < TX_MANY && r->c[most].how == TX_ROWS && !r->c[most].done) most++;
+    const int slow = st_slow(d);
+    while (most < r->n && most - k < (slow ? 1 : TX_MANY) && r->c[most].how == TX_ROWS && !tx_skip(r, most)) most++;
     if (most - k > 1) {
         if ((rc = vdb_begin(d, 1, r->err, r->errlen))) return rc;
-        for (; at < most && mono_now() - t < TX_LONG && !(d->stop && v9_told(d->stop)); at++) {
+        for (; at < most && mono_now() - t < TX_LONG && !(d->stop && v9_told(d->stop)) && !(at > k && st_slow(d)); at++) {
             if (vdb_savepoint(d, " one", e, sizeof e)) break;
             if (tx_one(r, at)) { vdb_rollback(d, " one", e, sizeof e); d->broken = 0; break; }
             vdb_release(d, " one", e, sizeof e);
@@ -249,7 +266,7 @@ static int tx_rows(TxRun *r, uint32_t k, uint32_t *to) {
         if (at > k) {
             if ((rc = tx_mark(r, k, at))) { tx_back(d); return rc; }
             vt_mark = r->now.mark; rc = vdb_commit(d, r->err, r->errlen); vt_mark = NULL;
-            if (!rc) { *to = at; return tx_done(r, k, at); }
+            if (!rc) { *to = at; rc = tx_done(r, k, at); tx_tell(r, k, at); return rc; }
         }
         tx_back(d); tx_unmark(r); r->err[0] = 0;                     /* one after the other: whose mistake it is */
         for (uint32_t z = k; z <= at && z < r->n; z++) r->c[z].state = SC_WAIT;
@@ -260,15 +277,17 @@ static int tx_rows(TxRun *r, uint32_t k, uint32_t *to) {
 /* BEGIN .. COMMIT of the text: one commit, all or nothing */
 static int tx_block(TxRun *r, uint32_t k, uint32_t *to) {
     Vdb *d = r->d; int rc = tx_one(r, k); uint32_t at = k;
-    if (rc) { r->bad = k + 1; return rc; }
+    tx_tell(r, k, k + 1); if (rc) { r->bad = k + 1; return rc; }
     while (d->in && ++at < r->n) {
+        st_before(d, at);
         if (d->stop && v9_told(d->stop)) { rc = vu_fail(r->err, r->errlen, VU_E_OTHER, "stopped"); break; }
         const int end = tx_ends(&r->c[at]); if (end && (rc = tx_mark(r, k, at + 1))) break;
         if (end) vt_mark = r->now.mark;
         rc = tx_one(r, at); vt_mark = NULL; if (rc) break;
+        tx_tell(r, at, at + 1);
     }
     if (!rc && d->in) { at = k; rc = vu_fail(r->err, r->errlen, VU_E_ARG, "this transaction has no COMMIT and no ROLLBACK"); r->c[k].state = SC_ERROR; }
-    if (rc) { r->bad = at + 1; tx_back(d); tx_unmark(r); for (uint32_t z = k; z < r->n; z++) if (z != at) { r->c[z].state = SC_WAIT; r->c[z].said.n = 0; } return rc; }
+    if (rc) { r->bad = at + 1; tx_back(d); tx_unmark(r); for (uint32_t z = k; z < r->n; z++) if (z != at) { r->c[z].state = SC_WAIT; r->c[z].said.n = 0; } tx_tell(r, k, tx_unit(r->all, r->c, r->n, k)); return rc; }
     *to = at + 1;
     return tx_done(r, k, at + 1);
 }
@@ -279,26 +298,28 @@ static int tx_code(TxRun *r, uint32_t k, uint32_t *to) {
     if (!rc) {
         had = c->have; rev = had ? c->f.rev : 0; if (had) memcpy(was, c->f.hash, 32);
         c->held = 1;
-        while (at < r->n && r->c[at].how == TX_CODE && !r->c[at].done && !(rc = tx_one(r, at))) at++;
+        while (at < r->n && r->c[at].how == TX_CODE && !tx_skip(r, at) && !(at > k && st_slow(d)) && !(rc = tx_one(r, at))) at++;
         if (rc) r->bad = at + 1;
         if (at > k) {
             char e[1000] = "", *err = r->err; const size_t errlen = r->errlen; r->err = e; r->errlen = sizeof e; tx_did(&r->now, r->c[k].from, r->c[at - 1].next);      /* the mistake of the command counts more */
             int no = tx_put(d, r->name, &r->now, -1, e, sizeof e); if (!no && c->held == 2) { c->f.rev = rev; no = qv_save(p, &c->f, had ? was : NULL, e, sizeof e); }
             r->err = err; r->errlen = errlen;
-            if (no) { snprintf(err, errlen, "%s", e); rc = no; r->bad = 0; }
+            if (no) { snprintf(err, errlen, "%s", e); rc = no; r->bad = 0; for (uint32_t z = k; z <= at && z < r->n; z++) { r->c[z].state = SC_WAIT; r->c[z].said.n = 0; } }      /* none of it is in the file */
         }
         c->held = 0; qv_free(&c->f); c->have = 0;                    /* read again, from the file */
+        tx_tell(r, k, r->bad ? at + 1 : at);
     }
     w5box_unlock(&l); free(p); vt_code = 0; *to = at;
     return rc;
 }
 static int tx_run(TxRun *r, uint32_t k) {
-    Vdb *d = r->d; int rc = VU_OK;
-    for (uint32_t to; k < r->n && !rc; k = to) {
-        to = k + 1; if (r->c[k].done) continue;
+    Vdb *d = r->d; int rc = VU_OK; uint32_t last = r->n; if (r->pick) while (last && !r->pick[last - 1]) last--;
+    for (uint32_t to; k < last && !rc; k = to) {
+        to = k + 1; if (tx_skip(r, k) && !(r->pick && tx_sets(&r->c[k]))) continue;      /* USE and SET count for what stands behind them */
+        st_before(d, k);
         if (d->stop && v9_told(d->stop)) { rc = vu_fail(r->err, r->errlen, VU_E_OTHER, "stopped"); break; }
         switch (r->c[k].how) {
-        case TX_STAYS: if ((rc = tx_one(r, k))) r->bad = k + 1; break;
+        case TX_STAYS: if ((rc = tx_one(r, k))) r->bad = k + 1; tx_tell(r, k, k + 1); break;
         case TX_ROWS: rc = tx_rows(r, k, &to); break;
         case TX_CODE: rc = tx_code(r, k, &to); break;
         case TX_BEGIN: rc = tx_block(r, k, &to); break;
@@ -313,7 +334,7 @@ static int tx_again(TxRun *r, uint32_t k) {
     const uint32_t all = r->n; uint32_t a = 0, b = 0; int rc = VU_OK;
     for (; b <= k; ) { a = b; b = tx_unit(r->all, r->c, all, a); }
     if (!r->c[a].done && r->c[a].how != TX_STAYS) return vu_fail(r->err, r->errlen, VU_E_ARG, "command %u was not carried out yet: a run does that", k + 1);
-    for (uint32_t z = 0; z < a && !rc; z = tx_unit(r->all, r->c, all, z)) if (r->c[z].how == TX_STAYS && !r->c[z].what && (!strncmp(r->c[z].kind, "use", 3) || !strncmp(r->c[z].kind, "set", 3)) && (rc = tx_one(r, z))) r->bad = z + 1;
+    for (uint32_t z = 0; z < a && !rc; z = tx_unit(r->all, r->c, all, z)) if (tx_sets(&r->c[z]) && (rc = tx_one(r, z))) r->bad = z + 1;
     if (rc) return rc;
     for (uint32_t z = a; z < b; z++) r->c[z].done = 0;
     r->n = b; rc = tx_run(r, a); r->n = all;
@@ -381,7 +402,7 @@ static int tx_settle(Vdb *d, char *err, size_t errlen) {
     free(name); return rc;
 }
 static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t errlen) {
-    static const char *const doing[] = {"save", "add", "get", "list", "drop", "clear", "run", "again"}, *const known[] = {"do", "name", "text", "rows", "revision", "command"}; enum { SAVE, ADD, GET, LIST, DROP, CLEAR, RUN, AGAIN };
+    static const char *const doing[] = {"save", "add", "get", "list", "drop", "clear", "run", "again"}, *const known[] = {"do", "name", "text", "rows", "revision", "command", "commands", "done"}; enum { SAVE, ADD, GET, LIST, DROP, CLEAR, RUN, AGAIN };
     int what = -1, rc = VU_OK, odd = 0; int64_t rev = -1; char *w = NULL, *name = NULL, *text = NULL; TxObj t; memset(&t, 0, sizeof t); uint32_t rows = 100;
     if (x < 0 || j->node[x].t != WJ_OBJ) return vu_fail(err, errlen, VU_E_ARG, "a JSON object with 'do' was expected");
     uint64_t at = (uint64_t)x + 1;
@@ -396,7 +417,7 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
     if (d->plain) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "commands are kept beside a database file: this is a plain file");
     if (what != GET && what != LIST && (d->in || d->frame || d->script)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "texts are not saved or run inside a transaction or a program");
     if (what != GET && what != LIST && d->o.read_only) return vd_only_read(d, err, errlen);
-    if (what != GET && what != LIST && d->no_files) return vu_fail(err, errlen, VU_E_PERM, "texts of commands cannot be saved or run over this connection");
+    if (what != GET && what != LIST && qv_shut(d)) return vu_fail(err, errlen, VU_E_PERM, "texts of commands cannot be saved or run over this connection");
     const int64_t a = ov_get(j, x, "name"), b = ov_get(j, x, "text"), m = ov_get(j, x, "rows"), v = ov_get(j, x, "revision"), y1 = ov_get(j, x, "command");
     if (a < 0 || j->node[a].t == WJ_NULL) name = v9_strdup("main"); else if (!(name = vj_dup(j, a)) || strlen(name) != j->node[a].v.s.b || !*name || strlen(name) > 200) rc = vu_fail(err, errlen, VU_E_ARG, "a name has 1 to 200 bytes");
     if (!rc && m >= 0 && j->node[m].t != WJ_NULL && (j->node[m].t != WJ_INT || j->node[m].v.i < 0 || j->node[m].v.i > 100000)) rc = vu_fail(err, errlen, VU_E_ARG, "'rows' is a number up to 100000"); else if (!rc && m >= 0 && j->node[m].t == WJ_INT) rows = (uint32_t)j->node[m].v.i;
@@ -405,6 +426,9 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
     if (!rc && what > ADD && b >= 0) rc = vu_fail(err, errlen, VU_E_ARG, "'text' goes with save and add");
     if (!rc && (what == AGAIN) != (y1 >= 0)) rc = vu_fail(err, errlen, VU_E_ARG, "'command', the number of a command, goes with again");
     if (!rc && y1 >= 0 && (j->node[y1].t != WJ_INT || j->node[y1].v.i < 1)) rc = vu_fail(err, errlen, VU_E_ARG, "'command' is the number of a command, from 1");
+    const int64_t some = ov_get(j, x, "commands"), over = ov_get(j, x, "done");
+    if (!rc && some >= 0 && what != RUN) rc = vu_fail(err, errlen, VU_E_ARG, "'commands', the numbers of those that shall run, goes with run");
+    if (!rc && over >= 0 && what != SAVE) rc = vu_fail(err, errlen, VU_E_ARG, "'done', the numbers of commands that were carried out already, goes with save");
     QvCache *c = NULL;
     if (!rc && what == LIST && !(rc = qv_look(d, &c, err, errlen))) {
         const int have = c->have; uint32_t n = 0; char **all = (char **)edit_xcalloc(((size_t)(have ? c->f.n : 0) + 1) * sizeof *all);
@@ -443,6 +467,12 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
                 }
                 t.n = strlen(t.text);
                 if (what == SAVE || what == ADD) rc = tx_keep(&old, &t, err, errlen);
+                if (!rc && over >= 0) {                              /* who puts back what "clear" took out knows what of it was done */
+                    TxCmd *v; uint32_t m; uint8_t *p = NULL; rc = tx_cmds(t.text, NULL, &v, &m, err, errlen); if (!rc && tx_open(v, m, err, errlen)) rc = VU_E_ARG;
+                    if (!rc) rc = tx_pick(j, over, t.text, v, m, &p, err, errlen);
+                    for (uint32_t k = 0; !rc && p && k < m; k++) if (p[k] && v[k].how != TX_STAYS) tx_did(&t, v[k].from, v[k].next);
+                    free(p); tx_cmds_free(v, m); vt_code = 0;
+                }
                 if (old.why && !rc) {                                 /* the command that failed is still there as it was */
                     const uint64_t n1 = old.wto - old.wfrom; const char *at1 = t.n >= old.wto && !memcmp(t.text + old.wfrom, old.text + old.wfrom, (size_t)n1) ? t.text + old.wfrom : NULL; char *part = vu_dup(old.text + old.wfrom, n1);
                     if (!at1) at1 = strstr(t.text, part);
@@ -453,8 +483,9 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
                 if (!rc) rc = tx_put(d, name, &t, -1, err, errlen);
                 if (!rc && !(rc = qv_look(d, &c, err, errlen))) vu_f(o, "{\"revision\":%llu}", VU_U(c->have ? c->f.rev : 0));
             } else if (!rc) {
-                char *all = v9_strdup(t.text), *use = d->use ? v9_strdup(d->use) : NULL; TxRun r = {d, name, all, NULL, 0, rows, t, 0, err, errlen}; uint32_t done = 0, waits = 0, was = 0;
+                char *all = v9_strdup(t.text), *use = d->use ? v9_strdup(d->use) : NULL; TxRun r = {d, name, all, NULL, 0, rows, NULL, t, 0, err, errlen}; uint32_t done = 0, waits = 0, was = 0; uint8_t *pick = NULL;
                 rc = tx_cmds(all, &r.now, &r.c, &r.n, err, errlen);
+                if (!rc && what == RUN && !(rc = tx_pick(j, some, all, r.c, r.n, &pick, err, errlen))) r.pick = pick;
                 if (!rc && what == AGAIN && j->node[y1].v.i > (int64_t)r.n) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "the text '%s' has %u commands", name, r.n);
                 if (!rc) {
                     uint32_t taken = 0; const int had = r.now.why != NULL; free(r.now.why); r.now.why = NULL;
@@ -463,13 +494,13 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
                     if (rc && r.bad && !r.c[r.bad - 1].done) { r.now.why = v9_strdup(err); r.now.wfrom = r.c[r.bad - 1].own; r.now.wto = r.c[r.bad - 1].end; }
                     { char e2[600]; if ((had || r.now.why) && !refused) (void)tx_put(d, name, &r.now, -1, e2, sizeof e2); vt_code = 0; if (!refused) taken = tx_sweep(d, name, &r.now); }
                     if (!refused) {
-                    for (uint32_t k = 0; k < r.n; k++) { const TxCmd *y = &r.c[k]; if (y->state == SC_OK) done++; else if (y->state != SC_ERROR && y->done) was++; else if (what == RUN || y->state == SC_ERROR || y->how != TX_STAYS) waits++; }
+                    for (uint32_t k = 0; k < r.n; k++) { const TxCmd *y = &r.c[k]; if (y->state == SC_OK) done++; else if (y->state != SC_ERROR && y->done) was++; else if ((what == RUN && !pick) || y->state == SC_ERROR || y->how != TX_STAYS) waits++; }
                     vu_f(o, "{\"ok\":%s,\"done\":%u,\"before\":%u,\"waiting\":%u,\"error\":", rc ? "false" : "true", done, was, waits);
                     if (rc) { const TxCmd *b1 = r.bad ? &r.c[r.bad - 1] : NULL; vu_s(o, "{\"message\":"); vu_q(o, err); if (b1) { vu_s(o, ","); tl_at(o, b1->line, b1->col, b1->len); } vu_f(o, ",\"code\":%d}", rc); if (errlen) *err = 0; rc = VU_OK; } else vu_s(o, "null");
                     vu_s(o, ","); tx_list(o, r.c, r.n, what == RUN, NULL); vu_f(o, ",\"taken\":%u}", taken);
                     }
                 }
-                t = r.now; tx_cmds_free(r.c, r.n); free(all); free(d->use); d->use = use;
+                t = r.now; tx_cmds_free(r.c, r.n); free(pick); free(all); free(d->use); d->use = use;
             }
             v9_unlink(lp); W5Lock l = {fd, -1}; w5box_unlock(&l);     /* who waits for it sees that it is another file now */
         }
@@ -477,6 +508,24 @@ static int tx_do(Vdb *d, const WJDoc *j, int64_t x, WJBuf *o, char *err, size_t 
     }
     tx_let(&t); free(name); free(text); vt_code = 0;
     return rc > 0 ? VU_E_OTHER : rc;
+}
+/* for a run that is looked at (step.c): the commands of the text that wait, or that look, of those that were named. The run itself reads the text once more, at the same revision */
+static int tx_plan(Vdb *d, const WJDoc *j, int64_t x, StRun *s, char *err, size_t errlen) {
+    QvCache *c; TxObj t; TxCmd *v = NULL; uint32_t n = 0, m = 0; int odd, rc; uint8_t *p = NULL; memset(&t, 0, sizeof t);
+    if (!(s->stored = vj_dup(j, ov_get(j, x, "name")))) return vu_fail(err, errlen, VU_E_ARG, "'name' is the name of a text");
+    if ((rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen)) || (rc = qv_look(d, &c, err, errlen))) return rc;
+    s->rev = c->have ? c->f.rev : 0; const int64_t rev = st_num(j, x, "revision", -1);
+    if (rev >= 0 && (uint64_t)rev != s->rev) return vu_fail(err, errlen, VU_E_CONFLICT, "the file was changed meanwhile: it is at revision %llu, not %lld", VU_U(s->rev), (long long)rev);
+    if (!(rc = tx_get(d, s->stored, &t, &odd, err, errlen)) && !t.have) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "there is no text '%s'", s->stored);
+    if (!rc) rc = tx_cmds(t.text, &t, &v, &n, err, errlen);
+    if (!rc) rc = tx_pick(j, ov_get(j, x, "commands"), t.text, v, n, &p, err, errlen);
+    if (!rc) {
+        free(s->cmd); s->cmd = (StCmd *)edit_xcalloc(((size_t)n + 1) * sizeof *s->cmd);
+        for (uint32_t k = 0; k < n; k++) if (!v[k].done && (!p || p[k])) { StCmd *y = &s->cmd[m++]; y->no = k; y->from = v[k].own; y->end = v[k].end; y->what = v[k].what; y->line = v[k].line; y->col = v[k].col; y->len = v[k].len; y->kind = v9_strdup(v[k].kind); }
+        s->n = m; if (!m) rc = vu_fail(err, errlen, VU_E_ARG, "no command waits");
+    }
+    free(p); tx_cmds_free(v, n); tx_let(&t); vt_code = 0;
+    return rc;
 }
 int vdb_code_text(Vdb *d, const char *ask, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d); if (!ask || !o) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");

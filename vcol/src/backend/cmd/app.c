@@ -16,6 +16,7 @@ static int c_app(CArgs *a) {
         own[n++] = !v9_stat(p, &st) && V9_ISDIR(st.st_mode) ? c_dup(p, strlen(p)) : cut ? c_dup(p, (size_t)(cut - p) + (cut == p)) : c_dup(".", 1);
     }
     s.folder = (const char *const *)own; s.nfolder = n; s.stop = &c_stop; s.ready = c_app_ready; s.ctx = &open; s.idle_ms = (uint32_t)c_num(a, "idle", 0) * 1000;
+    if (!wap_real()) c_note("this program was built without the pages of the app: only a bare page to try the service is there");
     c_until_stopped();
     const int r = wap_serve(&s, err, sizeof err);
     c_stoppable = 0;

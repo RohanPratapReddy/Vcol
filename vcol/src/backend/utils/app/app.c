@@ -2,6 +2,19 @@
 #include "app.h"
 #ifdef VCOL_UTILS_INSIDE
 #include "page.h"
+typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; } WapPage;
+#if defined(__has_include)
+#if __has_include("pages.h")
+#include "pages.h"                                                    /* written by `npm run build` in vcol/src/frontend/schema-viewer: static const WapPage wap_pages[], NPAGES */
+#define WAP_REAL 1
+#endif
+#endif
+#ifndef WAP_REAL
+#define WAP_REAL 0
+#define WAP_NPAGES 3
+#define WAP_IN(path, type, s) {path, type, (const uint8_t *)s, sizeof s - 1, 0}
+static const WapPage wap_pages[WAP_NPAGES] = {WAP_IN("/", "text/html; charset=utf-8", wap_html), WAP_IN("/app.js", "text/javascript; charset=utf-8", wap_js), WAP_IN("/app.css", "text/css; charset=utf-8", wap_css)};
+#endif
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -60,7 +73,7 @@ static int wap_open(WapLane *l, char *err, size_t errlen) {
     if (l->d) return VU_OK;
     VdbOpt o; memset(&o, 0, sizeof o); o.read_only = !l->change;
     const int rc = vdb_open(l->f->path, &o, &l->d, err, errlen);
-    if (!rc) { l->d->no_files = 1; vdb_limits(l->d, 0, &l->stop); }
+    if (!rc) { l->d->no_files = l->d->page = 1; vdb_limits(l->d, 0, &l->stop); }
     return rc;
 }
 static void wap_keep(WapLane *l, uint64_t id, VdbResult *r) {
@@ -258,7 +271,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
             WapFile *f = (WapFile *)edit_xcalloc(sizeof *f);
             f->c = c; f->no = ++c->last; f->folder = no; f->path = path; path = NULL; pthread_mutex_init(&f->mu, NULL);
             for (int z = 0; z < 2; z++) { f->lane[z].f = f; f->lane[z].change = z; pthread_cond_init(&f->lane[z].some, NULL); }
-            if (!create) { f->lane[0].d = d; d->no_files = 1; vdb_limits(d, 0, &f->lane[0].stop); d = NULL; }      /* the reading thread goes on with this handle */
+            if (!create) { f->lane[0].d = d; d->no_files = d->page = 1; vdb_limits(d, 0, &f->lane[0].stop); d = NULL; }      /* the reading thread goes on with this handle */
             c->file[k] = f;
             wap_new(o, id); const uint64_t at = pb_open(o, 5); pb_num(o, 1, f->no); pb_shut(o, at); (void)wap_out(c, o, 1);
         }
@@ -311,26 +324,28 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
 }
 
 /* ---- pages */
-static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const char *body) {
-    char h[900]; const size_t n = strlen(body);
-    const int m = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %llu\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+int wap_real(void) { return WAP_REAL; }
+static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const void *body, size_t n, int gz) {
+    char h[1000];
+    const int m = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n%sContent-Length: %llu\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n"
         "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src ws://%s; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
-        code, code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : "Bad Request", type, (unsigned long long)n, a->host);
+        code, code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : "Bad Request", type, gz ? "Content-Encoding: gzip\r\n" : "", (unsigned long long)n, a->host);
     if (!vso_tcp_write(fd, h, (size_t)m, 5000)) (void)vso_tcp_write(fd, body, n, 5000);
 }
+static void wap_no(VsoFd fd, const Wap *a, int code, const char *why) { wap_http(fd, a, code, "text/plain; charset=utf-8", why, strlen(why), 0); }
 static void wap_talk(WapConn *c) {
     Wap *a = c->a; WskAsk q; int known = 0;
-    if (wsk_hear_head(c->fd, &q, sys_mono_ms() + 10000)) { wap_http(c->fd, a, 400, "text/plain", "no request\n"); return; }
-    if (strcmp(q.host, a->host)) { wap_http(c->fd, a, 403, "text/plain", "not under this name\n"); return; }
-    if (strcmp(q.method, "GET")) { wap_http(c->fd, a, 400, "text/plain", "only GET\n"); return; }
+    if (wsk_hear_head(c->fd, &q, sys_mono_ms() + 10000)) { wap_no(c->fd, a, 400, "no request\n"); return; }
+    if (strcmp(q.host, a->host)) { wap_no(c->fd, a, 403, "not under this name\n"); return; }
+    if (strcmp(q.method, "GET")) { wap_no(c->fd, a, 400, "only GET\n"); return; }
     if (strcmp(q.path, "/ws")) {
-        const char *page = !strcmp(q.path, "/") ? wap_html : !strcmp(q.path, "/app.js") ? wap_js : !strcmp(q.path, "/app.css") ? wap_css : NULL;
-        wap_http(c->fd, a, page ? 200 : 404, !page ? "text/plain" : page == wap_html ? "text/html" : page == wap_js ? "text/javascript" : "text/css", page ? page : "nothing here\n");
+        for (size_t k = 0; k < WAP_NPAGES; k++) if (!strcmp(q.path, wap_pages[k].path)) { const WapPage *p = &wap_pages[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
+        wap_no(c->fd, a, 404, "nothing here\n");
         return;
     }
-    if (strcmp(q.origin, a->origin)) { wap_http(c->fd, a, 403, "text/plain", "not from this page\n"); return; }
-    if (wsk_begin(&c->w, c->fd, &q, "vcol-app-1")) { wap_http(c->fd, a, 400, "text/plain", "no WebSocket\n"); return; }
+    if (strcmp(q.origin, a->origin)) { wap_no(c->fd, a, 403, "not from this page\n"); return; }
+    if (wsk_begin(&c->w, c->fd, &q, "vcol-app-1")) { wap_no(c->fd, a, 400, "no WebSocket\n"); return; }
     WJBuf in = {NULL, 0, 0}, o = {NULL, 0, 0}; const uint64_t late = sys_mono_ms() + 10000;
     while (!__atomic_load_n(&a->closing, __ATOMIC_RELAXED)) {
         const int64_t k = wsk_message(&c->w, &in, known ? WAP_ASK : 4096, known ? sys_mono_ms() + 30000 : late);

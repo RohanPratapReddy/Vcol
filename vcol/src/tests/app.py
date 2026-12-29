@@ -1,5 +1,5 @@
 """The service of the database app: app.py PROGRAM [NAME ...]. A page that is written here in Python asks it, also as nobody should. With protoc at hand every answer is also read by it."""
-import base64, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import base64, gzip, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 VCOL = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -329,8 +329,11 @@ def pages(d):
 
 def rights(d):
     s = Service(d)
-    page = s.get("/").decode()
-    assert " 200 OK" in page and "Content-Security-Policy: default-src 'none'" in page and " 200 " in s.get("/app.js").decode() and " 404 " in s.get("/../x").decode()
+    head, _, page = s.get("/").partition(b"\r\n\r\n")
+    page = (head + b"\r\n\r\n" + (gzip.decompress(page) if b"Content-Encoding: gzip" in head else page)).decode()
+    assert " 200 OK" in page and "Content-Security-Policy: default-src 'none'" in page and " 404 " in s.get("/../x").decode()
+    own = re.findall(r'(?:src|href)="?/?([^" >]+\.(?:js|css|svg))', page)      # a bare page, or the real ones when they were built
+    assert len(own) >= 2 and all(b" 200 OK" in s.get("/" + x) for x in own), own
     for bad in ("localhost:%d" % s.port, "127.0.0.1", "evil.example", "127.0.0.1:%d." % s.port):
         assert b" 403 " in s.get("/", host=bad), bad
         assert " 403 " in Page(s, hello=False, Host=bad).answer
@@ -555,7 +558,104 @@ def times(d):
     s.end()
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, ends)}
+def texts(d):
+    """the commands of a file: chosen ones, step by step, stopped, and none of them twice"""
+    s = Service(d)
+    p = Page(s)
+    p.open("q.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)", CHANGE)
+
+    def do(what, ask):
+        x = p.ask(DO, (1, p.file), (2, what), (3, json.dumps(ask)), (5, 1))
+        return json.loads(one(one(x[-1], 10), 2).decode())
+
+    def text(**ask):
+        return do(40, ask)
+
+    def step(**ask):
+        return do(37, ask)
+
+    def states():
+        return "".join(c["state"][0] for c in text(do="get")["commands"])
+
+    def ids():
+        return [int(r[0]) for r in p.sql("SELECT id FROM t ORDER BY id", CHANGE)]
+
+    def ends(r):
+        while r["state"] == "running":
+            r = step(do="look", run=r["run"], seq=r["seq"], ms=5000)
+        return r
+    line = "INSERT INTO t VALUES (%d, 0);\n"
+    rev = text(do="save", text="".join(line % k for k in range(1, 6)) + "SELECT count(*) FROM t;\n")["revision"]
+    # chosen ones, at once and as a run that is looked at
+    r = text(do="run", commands=[4, 2], revision=rev)
+    assert r["ok"] and ids() == [2, 4] and states() == "wdwdwa", (r, states())
+    fails(-2, lambda: text(do="run", commands=[7]))
+    fails(-1, lambda: text(do="run", commands=[]))
+    fails(-1, lambda: text(do="save", text="x", commands=[1]))
+    fails(-1, lambda: step(do="start", name="main"))                          # a test run takes a text
+    fails(-12, lambda: step(do="start", name="main", trial=False, revision=rev))
+    r = ends(step(do="start", name="main", trial=False, commands=[1, 2]))
+    assert r["reason"] == "end" and [c["line"] for c in r["commands"]] == [1] and ids() == [1, 2, 4] and states() == "ddwdwa", r
+    fails(-1, lambda: step(do="start", name="main", trial=False, commands=[1]))
+    # one at a time: what was done before it stands still is saved, the rest is not
+    r = step(do="start", name="main", trial=False, pause=True)
+    assert r["state"] == "paused" and [c["state"] for c in r["commands"]] == ["waiting"] * 3 and ids() == [1, 2, 4], r
+    fails(-6, lambda: text(do="run"))
+    r = step(do="over", run=r["run"], ms=5000)
+    assert r["state"] == "paused" and [c["state"] for c in r["commands"]] == ["ok", "waiting", "waiting"] and ids() == [1, 2, 3, 4], r
+    r = step(do="stop", run=r["run"])
+    assert r["state"] == "done" and r["reason"] == "stopped" and ids() == [1, 2, 3, 4] and states() == "ddddwa", (r, states())
+    r = ends(step(do="start", name="main", trial=False))
+    assert r["reason"] == "end" and r["commands"][-1]["rows"] == [[5]] and states() == "ddddda", r
+    # "clear" and back again: nothing is carried out a second time
+    was = text(do="get")
+    rev = text(do="clear", revision=was["revision"])["revision"]
+    assert states() == "a"
+    text(do="save", text=was["text"], revision=rev, done=[c["number"] for c in was["commands"] if c["state"] == "done"])
+    assert text(do="get")["text"] == was["text"] and states() == "ddddda" and text(do="run")["ok"] and ids() == [1, 2, 3, 4, 5]
+    # a mistake, in rows that go together: those before it are saved, those behind it wait
+    text(do="save", text="".join(line % k for k in (6, 7, 7, 8)))
+    r = ends(step(do="start", name="main", trial=False))
+    assert r["reason"] == "error" and [c["state"] for c in r["commands"]] == ["ok", "ok", "error", "waiting"] and "error" in step(do="look", run=r["run"], seq=0)["commands"][2], r
+    assert states() == "ddww" and ids()[-1] == 7
+    # BEGIN .. COMMIT is one thing: chosen by a part of it, and gone when it is stopped inside
+    text(do="save", text="SELECT 1;\nBEGIN;\n" + line % 20 + line % 21 + "COMMIT;\n" + line % 22)
+    r = step(do="start", name="main", trial=False, commands=[3], breaks=[{"line": 4}], ms=5000)
+    assert r["state"] == "paused" and r["reason"] == "breakpoint" and [c["state"] for c in r["commands"]] == ["ok", "ok", "waiting", "waiting"], r
+    r = step(do="stop", run=r["run"])
+    assert [c["state"] for c in r["commands"]].count("ok") == 0 and ids()[-1] == 7 and states() == "awwwww", (r, states())
+    r = ends(step(do="start", name="main", trial=False, commands=[3]))
+    assert r["reason"] == "end" and ids()[-2:] == [20, 21] and states() == "addddw", (r, states())
+    # USE counts for a chosen command behind it
+    p.sql("CREATE DATABASE other; CREATE TABLE other.o (id INT)", CHANGE)
+    text(do="save", text="INSERT INTO t VALUES (99, 0);\nUSE other;\nINSERT INTO o VALUES (1);\n")
+    r = ends(step(do="start", name="main", trial=False, commands=[3]))
+    assert r["reason"] == "end" and len(p.sql("SELECT * FROM other.o", CHANGE)) == 1 and states() == "wad", (r, states())
+    # into a program, for real
+    p.sql("CREATE PROCEDURE add_two(a INT) BEGIN INSERT INTO t VALUES (a, 1); INSERT INTO t VALUES (a + 1, 1); END;", CHANGE)
+    text(do="save", text="CALL add_two(200);\nCREATE FUNCTION f(a INT) RETURNS INT BEGIN RETURN a; END;\n" + line % 300)
+    r = step(do="start", name="main", trial=False, pause=True)
+    r = step(do="into", run=r["run"], ms=5000)
+    assert r["state"] == "paused" and r["calls"][0]["name"] == "add_two", r
+    r = ends(step(do="go", run=r["run"], ms=5000))
+    assert r["reason"] == "end" and ids()[-3:] == [200, 201, 300] and states() == "ddd", (r, states())
+    # many, and stopped in the middle: what is marked as done is exactly what is there
+    n = 500
+    p.sql("DELETE FROM t", CHANGE)
+    text(do="save", text="".join(line % (1000 + k) for k in range(n)))      # none of them was in a text before: those would stay done
+    r = step(do="start", name="main", trial=False, rows=0)
+    time.sleep(0.4)
+    r = step(do="stop", run=r["run"])
+    k = states().count("d")
+    assert ids() == list(range(1000, 1000 + k)), (k, len(ids()))
+    print("        stopped after %d of %d" % (k, n))
+    r = ends(step(do="start", name="main", trial=False, rows=0))
+    assert r["reason"] == "end" and ids() == list(range(1000, 1000 + n)), r["reason"]
+    s.end()
+
+
+TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

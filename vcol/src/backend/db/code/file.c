@@ -154,6 +154,8 @@ static int qv_only(const char *path, uint8_t id[16], char *err, size_t errlen) {
     memcpy(id, f.id, 16); qv_free(&f);
     return rc;
 }
+/* may this handle not change the .qvcol? A connection may not, but the page of the person who works here may; no program may over either of them */
+static int qv_shut(const Vdb *d) { return d->no_files && (!d->page || d->frame); }
 /* the programs of this file. have = 0: it has none */
 static int qv_look(Vdb *d, QvCache **out, char *err, size_t errlen) {
     QvCache *c = (QvCache *)d->prog; if (!c) d->prog = c = (QvCache *)edit_xcalloc(sizeof *c);

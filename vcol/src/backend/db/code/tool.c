@@ -250,7 +250,7 @@ int vdb_code_set(const char *text, const char *settings, WJBuf *o, char *err, si
 static int tl_alter(Vdb *d, int kind, const char *name, const char *to, int off, int64_t rev, char *err, size_t errlen) {
     QvCache *c; int rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;
     if (d->in) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "programs are not made, changed or dropped inside a transaction");
-    if (d->no_files) return vu_fail(err, errlen, VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
+    if (qv_shut(d)) return vu_fail(err, errlen, VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
     const QvObj *x = c->have ? qv_find(&c->f, kind, pg_db(d), name) : NULL; int known;
     if (!x) return vu_fail(err, errlen, VU_E_NOTFOUND, "there is no %s '%s'", qv_kind[kind], name);
     if (off >= 0 && kind != QV_TRIGGER) return vu_fail(err, errlen, VU_E_ARG, "only triggers are switched on and off");
@@ -277,7 +277,7 @@ int vdb_code_alter(Vdb *d, const char *spec, int64_t revision, char *err, size_t
 /* CREATE FUNCTION | PROCEDURE | TRIGGER | SCRIPT commands, one after the other: all of them, or none */
 int vdb_code_import(Vdb *d, const char *text, int64_t revision, char *err, size_t errlen) {
     VD_BEGIN(d); if (!text) return vu_fail(err, errlen, VU_E_ARG, "invalid argument"); if (d->in) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "programs are not made, changed or dropped inside a transaction");
-    if (d->no_files) return vu_fail(err, errlen, VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
+    if (qv_shut(d)) return vu_fail(err, errlen, VU_E_PERM, "programs cannot be made, changed or dropped over this connection");
     int rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen); const uint64_t n = strnlen(text, QV_MAX + 1); if (rc) return rc; if (n > QV_MAX) return vu_fail(err, errlen, VU_E_LIMIT, "a text of programs can have 64 MiB");
     TlCmds a; if ((rc = tl_split(text, n, 0, &a, err, errlen))) return rc;
     XMem m = {0}; QRun r = tg_begin(d, &m, err, errlen); PgMade *v = (PgMade *)edit_xcalloc(((size_t)a.n + 1) * sizeof *v); QvEdit *e = (QvEdit *)edit_xcalloc(((size_t)a.n + 1) * sizeof *e); uint32_t k, set = 0;

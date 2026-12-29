@@ -7,11 +7,11 @@
 #define ST_MOST 32
 enum { SM_GO, SM_INTO, SM_OVER, SM_OUT };
 enum { SC_WAIT, SC_RUN, SC_OK, SC_ERROR };
-typedef struct { uint64_t from, end; int what; uint32_t line, col, len; char *kind; int state; uint64_t seq; WJBuf said; double ms; } StCmd;      /* said: the rest of its JSON object */
+typedef struct { uint64_t from, end; int what; uint32_t no, line, col, len; char *kind; int state; uint64_t seq; WJBuf said; double ms; } StCmd;      /* said: the rest of its JSON object. no: which command of the stored text it is */
 typedef struct { char *kind, *name; uint32_t line; } StBreak;         /* name NULL: a line of the text itself */
 typedef struct StRun {
     struct StRun *next; char id[33], *file, *ident, *user, *text; pthread_cond_t c; Vdb *d; StCmd *cmd; uint32_t n, at, rows; StBreak *brk; uint32_t nbrk;
-    int refs, over, paused, go, trial, mode, deep, wait, once; volatile int stop, hold; const char *why; uint64_t seq; double until, ended; WJBuf calls, left;      /* mode, deep: how far it goes; wait: it stands still before the first command; once: the last of brk is only for this time; hold: somebody wants it to stand still */
+    int refs, over, paused, go, trial, mode, deep, wait, once; volatile int stop, hold; const char *why; char *stored, *bad; uint64_t rev, seq; double until, ended; WJBuf calls, left;      /* stored: the commands of this text of the .qvcol, for real (text.c), as it was at rev; bad: why it could not run at all. mode, deep: how far it goes; wait: it stands still before the first command; once: the last of brk is only for this time; hold: somebody wants it to stand still */
     const void *lf; uint32_t lpc;                                     /* of its thread: the last step */
 } StRun;
 static struct { pthread_mutex_t mu; StRun *v; uint32_t n; } st = {PTHREAD_MUTEX_INITIALIZER, NULL, 0};
@@ -19,7 +19,7 @@ static struct { pthread_mutex_t mu; StRun *v; uint32_t n; } st = {PTHREAD_MUTEX_
 static void st_brk_free(StBreak *b, uint32_t n) { for (uint32_t k = 0; k < n; k++) { free(b[k].kind); free(b[k].name); } free(b); }
 static void st_free(StRun *s) {
     for (uint32_t k = 0; k < s->n; k++) { free(s->cmd[k].kind); free(s->cmd[k].said.p); }
-    st_brk_free(s->brk, s->nbrk); free(s->cmd); free(s->file); free(s->ident); free(s->user); free(s->text); free(s->calls.p); free(s->left.p); pthread_cond_destroy(&s->c); free(s);
+    st_brk_free(s->brk, s->nbrk); free(s->cmd); free(s->file); free(s->ident); free(s->user); free(s->text); free(s->stored); free(s->bad); free(s->calls.p); free(s->left.p); pthread_cond_destroy(&s->c); free(s);
 }
 static void st_drop(StRun *s) { if (!--s->refs) st_free(s); }         /* with the lock */
 static void st_out(StRun *s) { for (StRun **p = &st.v; *p; p = &(*p)->next) if (*p == s) { *p = s->next; st.n--; st_drop(s); return; } }
@@ -63,8 +63,38 @@ static void st_said(const VdbResult *a, uint32_t most, WJBuf *o) {
     vu_f(o, "],\"count\":%llu,\"notice\":", VU_U(a->rows.n)); tl_str(o, a->notice[0] ? a->notice : NULL); xm_free(&m);
 }
 static int cq_run(Vdb *d, const char *text, uint64_t n, VdbResult **out, char *err, size_t errlen);      /* utils/blocks/calc.c */
+/* ---- a run of what is stored: tx_run (text.c) carries it out and marks it as done, and asks here before each command. Whether it goes in small steps: then every command is a commit of its own */
+static StRun *st_of(const Vdb *d) { return (StRun *)d->lookers; }
+static int st_slow(const Vdb *d) { StRun *s = st_of(d); return s && (__atomic_load_n(&s->mode, __ATOMIC_ACQUIRE) != SM_GO || __atomic_load_n(&s->nbrk, __ATOMIC_ACQUIRE) || v9_told(&s->hold)); }
+static uint32_t st_find(const StRun *s, uint32_t no) { uint32_t lo = 0, hi = s->n; while (lo < hi) { const uint32_t m = lo + (hi - lo) / 2; if (s->cmd[m].no < no) lo = m + 1; else hi = m; } return lo < s->n && s->cmd[lo].no == no ? lo : UINT32_MAX; }
+static void st_before(Vdb *d, uint32_t no) {                         /* it may stand still here. Whoever is told to stop finds that in d->stop */
+    StRun *s = st_of(d); const uint32_t k = s ? st_find(s, no) : UINT32_MAX; if (k == UINT32_MAX) return;
+    StCmd *c = &s->cmd[k]; pthread_mutex_lock(&st.mu); s->at = k; st_ring(s); pthread_mutex_unlock(&st.mu);
+    const int m = __atomic_load_n(&s->mode, __ATOMIC_ACQUIRE), first = !k && s->wait, held = v9_told(&s->hold);
+    if ((held || first || (k && m != SM_GO) || st_broken(s, NULL, NULL, c->line)) && st_pause(s, NULL, held ? "pause" : first || (k && m != SM_GO) ? "step" : "breakpoint")) return;
+    pthread_mutex_lock(&st.mu); c->state = SC_RUN; c->seq = s->seq + 1; if (s->mode != SM_GO && s->mode != SM_INTO) { s->mode = SM_OVER; s->deep = 0; } st_ring(s); pthread_mutex_unlock(&st.mu); s->lf = NULL;
+}
+static void st_after(Vdb *d, uint32_t no, int state, const WJBuf *said, double ms, const char *err) {      /* how a command stands now; it may be waiting again, when it was undone */
+    StRun *s = st_of(d); const uint32_t k = s ? st_find(s, no) : UINT32_MAX; if (k == UINT32_MAX) return;
+    StCmd *c = &s->cmd[k]; WJBuf b = {0}; if (state == SC_OK && said->n) wjb_put(&b, said->p, said->n);
+    if (state == SC_ERROR) { vu_s(&b, ",\"error\":"); vu_q(&b, err); if (d->faults && d->faults->n) { vu_s(&b, ",\"refused\":"); vdb_faults(d, &b); } }
+    pthread_mutex_lock(&st.mu); free(c->said.p); c->said = b; c->ms = state >= SC_OK ? ms : 0; c->state = state; c->seq = s->seq + 1; if (state == SC_ERROR && !s->why) s->why = s->stop ? "stopped" : "error"; st_ring(s); pthread_mutex_unlock(&st.mu);
+}
+static int tx_plan(Vdb *d, const WJDoc *j, int64_t x, StRun *s, char *err, size_t errlen);      /* text.c: the commands of the text that a run would carry out */
+static void st_stored(StRun *s) {
+    Vdb *d = s->d; char err[1000] = "", no[300]; WJBuf ask = {0}, o = {0}; vdb_limits(d, d->mem_max, &s->stop); vdb_code_watch(d, st_step, s); d->lookers = s;
+    vu_s(&ask, "{\"do\":\"run\",\"name\":"); vu_q(&ask, s->stored); vu_f(&ask, ",\"revision\":%llu,\"rows\":%u,\"commands\":[", VU_U(s->rev), s->rows);
+    for (uint32_t k = 0; k < s->n; k++) vu_f(&ask, "%s%u", k ? "," : "", s->cmd[k].no + 1);
+    vu_s(&ask, "]}"); wjb_put(&ask, "", 1);
+    const int rc = vdb_code_text(d, (const char *)ask.p, &o, err, sizeof err); d->lookers = NULL; vdb_code_watch(d, NULL, NULL); vdb_limits(d, d->mem_max, NULL); vdb_close(d, no, sizeof no);
+    free(ask.p); free(o.p);
+    pthread_mutex_lock(&st.mu); s->d = NULL; if (rc) { s->bad = v9_strdup(err); if (!s->why) s->why = "error"; }
+    for (uint32_t k = 0; k < s->n; k++) if (s->cmd[k].state == SC_RUN) { s->cmd[k].state = SC_WAIT; s->cmd[k].seq = s->seq + 1; }
+    s->over = 1; s->ended = mono_now(); if (!s->why) s->why = s->stop ? "stopped" : "end"; st_ring(s); st_drop(s); pthread_mutex_unlock(&st.mu);
+}
 static void *st_run(void *who) {
-    StRun *s = (StRun *)who; Vdb *d = s->d; char err[1000] = "", no[300]; int rc = VU_OK; WJBuf left = {0}; const char *next = s->text;
+    StRun *s = (StRun *)who; if (s->stored) { st_stored(s); return NULL; }
+    Vdb *d = s->d; char err[1000] = "", no[300]; int rc = VU_OK; WJBuf left = {0}; const char *next = s->text;
     if (s->trial) rc = vdb_trial(d, 1, NULL, err, sizeof err);
     vdb_limits(d, d->mem_max, &s->stop); vdb_code_watch(d, st_step, s);
     for (uint32_t k = 0; k < s->n && !v9_told(&s->stop); k++) {
@@ -92,7 +122,7 @@ static void *st_run(void *who) {
  * What a command gave is only there when it is newer than seen */
 static void st_say(const StRun *s, uint64_t seen, WJBuf *o) {
     static const char *const w[] = {"waiting", "running", "ok", "error"};
-    vu_f(o, "{\"run\":\"%s\",\"seq\":%llu,\"state\":\"%s\",\"reason\":", s->id, VU_U(s->seq), s->over ? "done" : s->paused ? "paused" : "running"); tl_str(o, s->why);
+    vu_f(o, "{\"run\":\"%s\",\"seq\":%llu,\"state\":\"%s\",\"reason\":", s->id, VU_U(s->seq), s->over ? "done" : s->paused ? "paused" : "running"); tl_str(o, s->why); if (s->bad) { vu_s(o, ",\"error\":"); vu_q(o, s->bad); }
     const double left = s->paused ? s->until - mono_now() : 0; vu_f(o, ",\"pausing\":%s,\"left\":%d,\"at\":%u,\"trial\":%s,\"commands\":[", s->hold && !s->over ? "true" : "false", s->paused ? (int)(left > 0 ? left + 0.999 : 0) : 0, s->at, s->trial ? "true" : "false");
     for (uint32_t k = 0; k < s->n; k++) { const StCmd *c = &s->cmd[k]; vu_s(o, k ? ",{\"kind\":" : "{\"kind\":"); vu_q(o, c->kind); vu_s(o, ","); tl_at(o, c->line, c->col, c->len); vu_f(o, ",\"state\":\"%s\",\"ms\":%.3f", w[c->state], c->ms); if (c->state >= SC_OK && c->seq > seen) wjb_put(o, c->said.p, c->said.n); vu_s(o, "}"); }
     vu_s(o, "],\"calls\":"); if (s->calls.n) wjb_put(o, s->calls.p, s->calls.n); else vu_s(o, "[]");
@@ -110,17 +140,21 @@ static int st_breaks(const WJDoc *j, int64_t x, StBreak **v, uint32_t *n, char *
 }
 static int st_same(const char *a, const char *b) { return a && b ? !strcmp(a, b) : !a && !b; }
 static int st_start(Vdb *d, const WJDoc *j, int64_t x, StRun **out, char *err, size_t errlen) {
-    char *text = vj_dup(j, ov_get(j, x, "text")), *use = vj_dup(j, ov_get(j, x, "database")); TlCmds a; int rc; if (!text) { free(use); return vu_fail(err, errlen, VU_E_ARG, "'text' is not given: the commands to run"); }
+    char *text = vj_dup(j, ov_get(j, x, "text")), *use = vj_dup(j, ov_get(j, x, "database")); TlCmds a; int rc; const int stored = ov_get(j, x, "name") >= 0; memset(&a, 0, sizeof a);
+    if (stored && (text || st_flag(j, x, "trial", 1))) { free(text); free(use); return vu_fail(err, errlen, VU_E_ARG, "'name', a text of the .qvcol, is for a run that counts, without 'text' and with \"trial\":false: a test run takes the commands as 'text'"); }
+    if (stored) text = v9_strdup("");
+    if (!text) { free(use); return vu_fail(err, errlen, VU_E_ARG, "'text' is not given: the commands to run"); }
     if (d->in || d->frame) { free(text); free(use); return vu_fail(err, errlen, VU_E_ARG, "a run does not begin inside a transaction"); }
     if ((rc = tl_split(text, strlen(text), 0, &a, err, errlen))) { free(text); free(use); return rc; }
     StRun *s = (StRun *)edit_xcalloc(sizeof *s); uint8_t id[16]; const double now = mono_now(); const int64_t most = st_num(j, x, "rows", 100); VdbOpt o = d->o; TlPlace p = {text, 0, 1, 1};
     pthread_cond_init(&s->c, NULL); s->refs = 1; s->text = text; s->rows = (uint32_t)(most < 0 ? 0 : most > 100000 ? 100000 : most); s->trial = st_flag(j, x, "trial", 1); s->wait = st_flag(j, x, "pause", 0); s->mode = SM_GO; s->n = a.n; s->cmd = (StCmd *)edit_xcalloc(((size_t)a.n + 1) * sizeof *s->cmd);
     for (uint32_t k = 0; k < a.n; k++) { StCmd *c = &s->cmd[k]; tl_goto(&p, a.c[k].from); c->from = a.c[k].from; c->end = a.c[k].end; c->what = a.c[k].what; c->line = p.line; c->col = p.col; c->len = tl_chars(text, a.c[k].from, a.c[k].end); c->kind = v9_strdup(a.c[k].kind); }
-    tl_cmds_free(&a); s->file = v9_strdup(d->file); s->ident = d->ident ? v9_strdup(d->ident) : NULL; s->user = d->user ? v9_strdup(d->user) : NULL;
-    if (v9_random_bytes(id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes"); else qv_hex(id, 16, s->id);
+    tl_cmds_free(&a); if (stored) rc = tx_plan(d, j, x, s, err, errlen);
+    s->file = v9_strdup(d->file); s->ident = d->ident ? v9_strdup(d->ident) : NULL; s->user = d->user ? v9_strdup(d->user) : NULL;
+    if (!rc && v9_random_bytes(id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes"); else if (!rc) qv_hex(id, 16, s->id);
     if (!rc) rc = st_breaks(j, ov_get(j, x, "breaks"), &s->brk, &s->nbrk, err, errlen);
     if (!rc && !(rc = vdb_open(d->file, &o, &s->d, err, errlen))) {
-        s->d->no_files = d->no_files; s->d->mem_max = d->mem_max; if (d->ident) s->d->ident = v9_strdup(d->ident); if (d->user) s->d->user = v9_strdup(d->user);
+        s->d->no_files = d->no_files; s->d->page = d->page; s->d->mem_max = d->mem_max; if (d->ident) s->d->ident = v9_strdup(d->ident); if (d->user) s->d->user = v9_strdup(d->user);
         if (use || d->use) rc = vdb_use(s->d, use ? use : d->use, err, errlen);
         if (rc) { char e[300]; vdb_close(s->d, e, sizeof e); s->d = NULL; }
     }
@@ -137,7 +171,7 @@ static int st_start(Vdb *d, const WJDoc *j, int64_t x, StRun **out, char *err, s
     *out = s;                                                         /* one part for the list, one for its thread, one for the caller */
     return VU_OK;
 }
-/* {"do":"start","text","database","trial":true,"pause":false,"breaks":[{"kind","name","line"}],"rows":100}; then with "run": "look" ("seq": what was seen, "ms": wait up to 10000 for something newer), "go", "into", "over",
+/* {"do":"start","text" (or "name", a text of the .qvcol, with "trial":false, "commands": numbers of those that shall run, all without it, and "revision"),"database","trial":true,"pause":false,"breaks":[{"kind","name","line"}],"rows":100}; then with "run": "look" ("seq": what was seen, "ms": wait up to 10000 for something newer), "go", "into", "over",
  * "out", each with "until": a place, "pause" (a run that is going stands still before its next step, after a command that cannot be interrupted; until then "pausing" is true), "more" (the pause begins anew), "breaks", "stop", "end" (stop, and forget it). The answer is always how it stands, st_say */
 int vdb_code_step(Vdb *d, const char *ask, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d); if (!ask || !o) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");

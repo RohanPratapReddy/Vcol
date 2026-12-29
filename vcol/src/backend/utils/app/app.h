@@ -16,5 +16,6 @@ typedef struct {
     void (*ready)(void *ctx, const char *address);                    /* http://127.0.0.1:PORT/#CODE, once */
     void *ctx;
 } WapServe;
+int wap_real(void);                                                    /* 0: built without the pages of the app (vcol/src/frontend/schema-viewer: npm run build), so a bare page to try the service is there */
 int wap_serve(const WapServe *o, char *err, size_t errlen);           /* until *stop, or nobody is there any more */
 #endif

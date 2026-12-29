@@ -3181,7 +3181,8 @@ struct Vdb {
     VChg *chg; uint32_t nchg; VSave *save; uint32_t nsave;
     struct { char *name, *path, *tmp; Vdb *d; } *link; uint32_t nlink;      /* vdb_link; tmp: goes with it. A name that begins with a sign below ' ' is one that only a FROM named (code/files.c) */
     void *arc; char *arcf;                                           /* the archive that archive_read has open during a command, and its path */
-    int keep, broken, no_files, still, plain; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. no_files: commands may not name files */
+    int keep, broken, no_files, page, still, plain; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. page: with no_files, but what lies in the .qvcol may be changed (the page of the person who works here). no_files: commands may not name files */
+    void *lookers;                                                   /* the run (code/step.c) that looks at a text while it is carried out */
     uint64_t mem_max; const volatile int *stop;                      /* for commands: memory for one (0: 256 MiB), and a flag that ends it */
     struct { char db[24]; uint64_t gen; } *did; uint32_t ndid; int leased;      /* did: generations of the tables of keys that the last commit changed. leased: they are held by this handle */
     char **tmp; uint32_t ntmp;                                       /* files made for reading: they go when the transaction ends */
