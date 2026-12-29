@@ -112,8 +112,21 @@ export interface Param {
   readonly value: Cell;
 }
 
+/** Who has signed in to the service, when it has users of its own. */
+export interface Me {
+  readonly user: number;
+  readonly name: string;
+  /** Nothing else is answered before the password is another one. */
+  readonly mustChange: boolean;
+  /** May change the users, which is all power there is. */
+  readonly manage: boolean;
+}
+
 export type Body =
-  | { readonly is: 'welcome'; readonly secret: string; readonly version: string; readonly folders: readonly string[] }
+  | { readonly is: 'welcome'; readonly secret: string; readonly version: string; readonly folders: readonly string[]; readonly signIn: boolean; readonly providers: readonly string[] }
+  | { readonly is: 'signed-in'; readonly me: Me }
+  | { readonly is: 'signed-out'; readonly text: string }
+  | { readonly is: 'provider'; readonly url: string }
   | { readonly is: 'entries'; readonly entries: readonly Entry[] }
   | { readonly is: 'opened'; readonly file: number }
   | { readonly is: 'head'; readonly head: Head }
@@ -133,7 +146,7 @@ export interface Say {
 }
 
 /** The fields of `Ask`. */
-export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29, NODE: 31 } as const;
+export const ASK = { HELLO: 2, LIST: 3, OPEN: 4, CLOSE: 5, QUERY: 6, PAGE: 7, DROP: 8, CANCEL: 9, DO: 10, LOOK: 11, LOGIN: 12, PASSWORD: 13, LOGOUT: 14, OAUTH_START: 15, OAUTH_WAIT: 16, USERS: 17, USER_SET: 18, USER_REMOVE: 19, TAKE: 20, PART: 21, WORK: 22, JOBS: 23, FOLLOW: 24, SERVERS: 25, SERVER: 26, HISTORY: 29, NODE: 31 } as const;
 export type AskKind = (typeof ASK)[keyof typeof ASK];
 
 /** What a cluster of files is told about another file (app.proto, Node). */
@@ -147,8 +160,10 @@ export const DO = {
 
 export type DoNumber = (typeof DO)[keyof typeof DO];
 
-export function encodeAsk(id: number, kind: AskKind, body: PbWriter): Uint8Array<ArrayBuffer> {
-  return new PbWriter().uint(1, id).message(kind, body).done();
+/** quiet: the page asks by itself, nobody did anything. */
+export function encodeAsk(id: number, kind: AskKind, body: PbWriter, quiet = false): Uint8Array<ArrayBuffer> {
+  const w = new PbWriter().uint(1, id).message(kind, body);
+  return (quiet ? w.bool(30, true) : w).done();
 }
 
 export function encodeValue(p: Param): PbWriter {
@@ -188,12 +203,16 @@ function decodeBody(field: number, r: PbReader): Body | null {
       let secret = '';
       let version = '';
       const folders: string[] = [];
+      let signIn = false;
+      const providers: string[] = [];
       while (r.next()) {
         if (r.field === 1) secret = r.text;
         else if (r.field === 2) version = r.text;
         else if (r.field === 3) folders.push(r.text);
+        else if (r.field === 4) signIn = r.bool;
+        else if (r.field === 5) providers.push(r.text);
       }
-      return { is: 'welcome', secret, version, folders };
+      return { is: 'welcome', secret, version, folders, signIn, providers };
     }
     case 4: {
       const entries: Entry[] = [];
@@ -265,6 +284,22 @@ function decodeBody(field: number, r: PbReader): Body | null {
         }
       }
       return { is: 'changed', changed: { file, tables, other } };
+    }
+    case 12: {
+      const me = { user: 0, name: '', mustChange: false, manage: false };
+      while (r.next()) {
+        if (r.field === 1) me.user = r.number;
+        else if (r.field === 2) me.name = r.text;
+        else if (r.field === 4) me.mustChange = r.bool;
+        else if (r.field === 5) me.manage = r.bool;
+      }
+      return { is: 'signed-in', me };
+    }
+    case 13:
+    case 14: {
+      let text = '';
+      while (r.next()) if (r.field === 1) text = r.text;
+      return field === 13 ? { is: 'signed-out', text } : { is: 'provider', url: text };
     }
     case 20: {
       let phase = '';

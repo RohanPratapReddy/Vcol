@@ -601,3 +601,72 @@
     padding: 18px 16px;
   }
 }
+
+/* ---- signing in to the service, and its users */
+
+.sign-in {
+  grid-row: 1 / -1;
+  min-height: 0;
+  overflow: auto;
+  padding: min(14vh, 120px) max(16px, calc(50% - 200px)) 24px;
+}
+
+.sign-in h1 {
+  font-size: calc(22px * var(--text-size));
+}
+
+.sign-in p,
+.sign-in-others {
+  margin-top: 12px;
+}
+
+.sign-in-others {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sign-in .form-column {
+  display: grid;
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.sign-in label:not(.choice) {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+
+/* a window is narrow: long commands and paths go on in the next line */
+.dialog .command,
+.dialog .command .sql {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* a box or a dot with its words beside it, also where other labels stand over their fields */
+.dialog form label.choice,
+.sign-in label.choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.people-table {
+  overflow-x: auto;
+}
+
+.people-may {
+  max-width: 360px;
+  overflow-wrap: anywhere;
+}
+
+.people-do {
+  white-space: nowrap;
+}
+
+.people-do .link + .link {
+  margin-left: 12px;
+}

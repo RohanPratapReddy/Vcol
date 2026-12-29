@@ -1,12 +1,12 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
   ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Progress, Tail, decodeSay, encodeAsk, encodeValue,
-  FarServer, Left, OwnKey,
+  FarServer, Left, Me, OwnKey,
 } from './messages';
 import { PbWriter } from './pb';
 
 /** Codes below 0 are those of the service (`VU_E_..` in backend/utils/utils.h); above 0 they are this page's own. */
-export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, BUSY: -6, LIMIT: -11, CONFLICT: -12, LOST: 1, STOPPED: 2 } as const;
+export const CODE = { NOTFOUND: -2, EXISTS: -3, PERM: -4, ARG: -1, BUSY: -6, LIMIT: -11, CONFLICT: -12, LOST: 1, STOPPED: 2 } as const;
 
 export class VcolError extends Error {
   constructor(
@@ -44,7 +44,8 @@ function faultsOf(json: string): readonly Fault[] {
 
 export const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-export type LinkState = 'connecting' | 'ready' | 'lost' | 'refused';
+/** `signing`: the service has users of its own and waits for one of them. */
+export type LinkState = 'connecting' | 'signing' | 'ready' | 'lost' | 'refused';
 
 export interface Answer {
   /** The number of the question: with `keep`, the name of the result that stays in the service. */
@@ -75,6 +76,17 @@ export interface WorkOptions {
   readonly note?: string;
   readonly stop?: AbortSignal;
   readonly on?: (p: Progress) => void;
+}
+
+/** What is not given stays as it is. */
+export interface UserFields {
+  readonly name?: string;
+  /** '': none. */
+  readonly email?: string;
+  readonly password?: string;
+  readonly permissions?: string;
+  readonly active?: boolean;
+  readonly mustChange?: boolean;
 }
 
 /** What is sent: one file, or a folder with several. */
@@ -131,6 +143,9 @@ function store(secret: string): void {
   }
 }
 
+/** What a person does with the page. */
+const DOINGS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+
 const PAUSES = [500, 1000, 2000, 5000];
 
 /** The one WebSocket to `vcol app`. Questions have numbers, answers come in any order. */
@@ -144,6 +159,23 @@ export class Connection {
   readonly attempt = signal(0);
   readonly retryAt = signal(0);
   readonly ready = computed(() => this.state() === 'ready');
+  /** The service has users of its own: nothing goes before one of them has signed in, with every connection anew. */
+  readonly signIn = signal(false);
+  /** Who else can say who somebody is. */
+  readonly providers = signal<readonly string[]>([]);
+  readonly me = signal<Me | null>(null);
+  /** The window about the own account is open. */
+  readonly account = signal(false);
+  /** Whose work is on this page. It stays when the service signs them out, and nobody else gets to see it. */
+  readonly owner = signal<Me | null>(null);
+  /** Nothing of the files may be seen now. A connection that only broke does not cover them. */
+  readonly covered = signal(false);
+  /** Why the service has signed somebody out. */
+  readonly put = signal('');
+  /** The page is about to load anew, and nobody has to be asked. */
+  going = false;
+  private touched = 0;
+  private told = 0;
 
   private socket: WebSocket | null = null;
   private secret = '';
@@ -172,6 +204,14 @@ export class Connection {
     return () => this.listeners.delete(f);
   }
 
+  constructor() {
+    for (const d of DOINGS) document.addEventListener(d, () => (this.touched = performance.now()), { capture: true, passive: true });
+    // whoever types for a long time asks for nothing, and is there all the same
+    setInterval(() => {
+      if (this.me() && this.state() === 'ready' && this.touched > this.told) this.tell(ASK.JOBS, new PbWriter());
+    }, 60_000);
+  }
+
   private connect(code = ''): void {
     clearTimeout(this.timer);
     this.drop();
@@ -186,11 +226,14 @@ export class Connection {
         store(b.secret);
         this.version.set(b.version);
         this.folders.set(b.folders);
+        this.signIn.set(b.signIn);
+        this.providers.set(b.providers);
       }).promise.then(
         () => {
           this.attempt.set(0);
-          this.epoch.update((n) => n + 1);
-          this.state.set('ready');
+          this.me.set(null);
+          if (this.signIn()) this.cover();
+          else this.begin();
         },
         (e: VcolError) => {
           if (e.code === CODE.LOST) return;
@@ -209,6 +252,93 @@ export class Connection {
     };
   }
 
+  private cover(): void {
+    this.covered.set(true);
+    this.state.set('signing');
+  }
+
+  private begin(): void {
+    this.covered.set(false);
+    this.epoch.update((n) => n + 1);
+    this.state.set('ready');
+  }
+
+  /** The page begins anew, so that nothing of this user is left in it. */
+  anew(): void {
+    this.going = true;
+    location.reload();
+  }
+
+  private seat(me: Me): void {
+    const was = this.owner();
+    // somebody else than the one whose work is here, through a provider
+    if (was && was.user !== me.user) return this.anew();
+    this.me.set(me);
+    if (me.mustChange) return;
+    this.put.set('');
+    this.owner.set(me);
+    if (this.state() === 'signing') this.begin();
+  }
+
+  private async sign(kind: AskKind, w: PbWriter): Promise<Body | null> {
+    let said: Body | null = null;
+    await this.send(kind, w, (b) => (said = b)).promise;
+    const b = said as Body | null;
+    if (b?.is === 'signed-in') this.seat(b.me);
+    return b;
+  }
+
+  /** Name, or e-mail address, and password of a user of the service. It is kept nowhere here. */
+  async enter(name: string, password: string): Promise<void> {
+    await this.sign(ASK.LOGIN, new PbWriter().text(1, name).text(2, password));
+  }
+
+  async password(was: string, now: string): Promise<void> {
+    await this.sign(ASK.PASSWORD, new PbWriter().text(1, was).text(2, now));
+  }
+
+  /** Where the browser has to go. link: whoever has signed in wants to come this way from now on. */
+  async provider(name: string, link: boolean): Promise<string> {
+    const w = new PbWriter().text(1, name);
+    const b = await this.sign(ASK.OAUTH_START, link ? w.bool(2, true) : w);
+    return b?.is === 'provider' ? b.url : '';
+  }
+
+  /** false: nobody has come back from there yet. */
+  async back(): Promise<boolean> {
+    return (await this.sign(ASK.OAUTH_WAIT, new PbWriter()))?.is === 'signed-in';
+  }
+
+  /** The page begins anew after it. */
+  async signOut(): Promise<void> {
+    await this.sign(ASK.LOGOUT, new PbWriter());
+    this.anew();
+  }
+
+  /** The users of the service; `UserSet` of app.proto. */
+  async users<R>(): Promise<R> {
+    const b = await this.sign(ASK.USERS, new PbWriter());
+    return parse(b?.is === 'done' ? b.json : '{}') as R;
+  }
+
+  async setUser(user: number, o: UserFields): Promise<void> {
+    const w = new PbWriter();
+    if (user) w.uint(1, user);
+    if (o.name !== undefined) w.text(2, o.name);
+    if (o.email !== undefined) w.text(3, o.email);
+    if (o.password !== undefined) w.text(4, o.password);
+    if (o.permissions !== undefined) w.text(5, o.permissions);
+    if (o.active !== undefined) w.uint(7, o.active ? 1 : 2);
+    if (o.mustChange !== undefined) w.bool(8, o.mustChange);
+    await this.sign(ASK.USER_SET, w);
+    const me = this.me();
+    if (me?.user === user && o.name !== undefined) this.me.set({ ...me, name: o.name });
+  }
+
+  async removeUser(user: number): Promise<void> {
+    await this.sign(ASK.USER_REMOVE, new PbWriter().uint(1, user));
+  }
+
   private drop(): void {
     const s = this.socket;
     this.socket = null;
@@ -219,6 +349,7 @@ export class Connection {
     this.socket = null;
     if (this.state() === 'refused') return;
     this.failAll();
+    this.me.set(null);
     if (!this.secret) {
       this.state.set('refused');
       return;
@@ -247,6 +378,12 @@ export class Connection {
     }
     if (!say.id) {
       if (say.body?.is === 'changed') for (const f of this.listeners) f(say.body.changed);
+      if (say.body?.is === 'signed-out') {
+        this.me.set(null);
+        this.put.set(say.body.text);
+        this.cover();
+        this.failAll();
+      }
       if (say.body?.is === 'servers') for (const x of say.body.servers) this.serverMoved(x);
       return;
     }
@@ -282,7 +419,9 @@ export class Connection {
       const over = (): void => stop?.removeEventListener('abort', abort);
       this.waiting.set(id, { on, ok: () => (over(), ok()), bad: (e) => (over(), bad(e)) });
       stop?.addEventListener('abort', abort, { once: true });
-      s.send(encodeAsk(id, kind, body));
+      const loud = this.touched > this.told;
+      if (loud) this.told = performance.now();
+      s.send(encodeAsk(id, kind, body, this.signIn() && !loud));
     });
     return { id, promise };
   }
@@ -303,9 +442,13 @@ export class Connection {
     return found;
   }
 
-  async open(folder: number, path: string, create = false): Promise<number> {
+  /** `protect`: a new file that only this service can read. */
+  async open(folder: number, path: string, create = false, protect = false): Promise<number> {
     let file = 0;
-    await this.send(ASK.OPEN, (create ? new PbWriter().uint(1, folder).text(2, path).bool(3, true) : new PbWriter().uint(1, folder).text(2, path)), (b) => {
+    const w = new PbWriter().uint(1, folder).text(2, path);
+    if (create) w.bool(3, true);
+    if (create && protect) w.bool(5, true);
+    await this.send(ASK.OPEN, w, (b) => {
       if (b.is === 'opened') file = b.file;
     }).promise;
     return file;

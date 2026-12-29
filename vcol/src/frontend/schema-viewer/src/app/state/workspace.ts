@@ -49,7 +49,7 @@ export class TableTab {
 const idOf = (f: OpenFile, database: string, name: string): string => JSON.stringify([f.key, database, name]);
 
 export type Tab = TableTab | CodeTab;
-export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts';
+export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts' | 'people';
 
 export interface Question {
   readonly title: string;
@@ -119,6 +119,7 @@ export class Workspace {
       return `rights of ${f?.name ?? 'no file'}${n ? `: ${plural(n, 'change')} not saved` : ''}`;
     }
     if (this.area() === 'cluster') return `cluster of ${this.files.active()?.name ?? 'no file'}`;
+    if (this.area() === 'people') return 'users of this app';
     if (this.area() === 'settings' || this.area() === 'shortcuts') return this.area();
     if (this.files.active()?.locked()) return `${this.files.active()!.name}: not logged in`;
     if (this.area() === 'import') return 'import';
@@ -355,8 +356,31 @@ export class Workspace {
   }
 
   addServer(): void {
+    const no = this.servers.closed();
+    if (no) {
+      this.note.set(no);
+      return;
+    }
     this.servers.editing.set(null);
     this.area.set('server');
+  }
+
+  /** Out of the service. The page begins anew, so that nothing of this user stays in it. */
+  signOut(): void {
+    const n = this.unsaved().length + this.rights.open() + Number(this.jobs.bound());
+    const out = async (): Promise<string | null> => {
+      try {
+        await this.link.signOut();
+        return null;
+      } catch (e) {
+        return messageOf(e);
+      }
+    };
+    if (!n) {
+      void out().then((e) => e && this.note.set(e));
+      return;
+    }
+    this.asking.set({ title: 'Sign out?', text: 'There are changes that are not saved, or jobs that need this page. Signing out drops them.', yes: 'Sign out', run: out });
   }
 
   home(): void {

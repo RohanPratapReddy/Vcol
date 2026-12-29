@@ -37,6 +37,10 @@ import { Bottom } from './ui/bottom';
 import { Code } from './state/code';
 import { Exports } from './state/exports';
 import { Imports } from './state/imports';
+import { AccountWindow } from './views/account';
+import { PeoplePage } from './views/people-page';
+import { SignIn } from './views/sign-in';
+import { TurnOnWindow } from './views/turn-on';
 import { Jobs } from './state/jobs';
 import { Queries } from './state/queries';
 import { Servers } from './state/servers';
@@ -44,13 +48,20 @@ import { Connection } from './wire/connection';
 import { SERVER } from './wire/messages';
 
 /** Pages that need the whole width. */
-const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users', 'settings', 'shortcuts']);
+const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users', 'settings', 'shortcuts', 'people']);
 
 @Component({
   selector: 'v-app',
-  imports: [ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
+  imports: [AccountWindow, PeoplePage, SignIn, TurnOnWindow, ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
+    @if (link.covered()) {
+      @defer (on immediate) {
+        <v-sign-in />
+      } @error {
+        <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+      }
+    } @else {
     <v-top-bar />
     <section class="bare" aria-label="Commands">
       <v-run-bar />
@@ -124,6 +135,12 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
         } @else if (work.area() === 'settings') {
           @defer (on immediate) {
             <v-settings-page />
+          } @error {
+            <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
+          }
+        } @else if (work.area() === 'people') {
+          @defer (on immediate) {
+            <v-people-page />
           } @error {
             <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
           }
@@ -205,6 +222,9 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
     @defer (on idle) {
       <v-person />
       <v-cluster-window />
+      <v-turn-on />
+      <v-account />
+    }
     }
   `,
 })
@@ -238,7 +258,7 @@ export class App {
     return `${next}${t ? ' You see the rows as they were.' : ''}${kept}`;
   });
   protected readonly side = SIDE;
-  private readonly top = viewChild.required(TopBar);
+  private readonly top = viewChild(TopBar);
   private readonly now = signal(Date.now());
   /** The page as a heading, for screen readers. */
   protected readonly heading = computed(() => {
@@ -272,6 +292,7 @@ export class App {
   }
 
   protected leaving(e: Event): void {
+    if (this.link.going) return; // it was asked already
     if (this.work.unsaved().length || this.rights.open() || this.jobs.bound()) e.preventDefault(); // the browser asks
   }
 
@@ -298,8 +319,8 @@ export class App {
       case 'users': return go('users');
       case 'cluster': return go('cluster');
       case 'settings': return () => w.area.set('settings');
-      case 'programs': return f ? () => this.top().showPrograms() : null;
-      case 'find': return () => this.top().focusSearch();
+      case 'programs': return f ? () => this.top()?.showPrograms() : null;
+      case 'find': return () => this.top()?.focusSearch();
       case 'list': return () => this.prefs.side.set(!this.prefs.side());
       case 'open': return () => w.area.set('files');
       case 'export': return w.files.up(f) ? () => this.exports.again() : null;
@@ -321,7 +342,7 @@ export class App {
   }
 
   protected key(e: KeyboardEvent): void {
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || this.link.covered()) return;
     const keys = this.prefs.keys();
     const id = (this.code.tab() ? actionOf(keys, e, 'code') : null) ?? actionOf(keys, e, 'app');
     if (!id) return;

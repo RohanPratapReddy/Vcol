@@ -29,6 +29,9 @@ export class Servers {
   readonly editing = signal<Server | null>(null);
   readonly byNumber = computed(() => new Map(this.all().map((s) => [s.no, s])));
 
+  /** Why this person cannot use servers; null: they can. */
+  readonly closed = computed(() => (this.link.me()?.manage === false ? 'Servers are only for who may manage the users of this app: the keys to them belong to its account.' : null));
+
   constructor() {
     this.link.serverMoved = (s) => {
       const was = this.byNumber().get(s.no);

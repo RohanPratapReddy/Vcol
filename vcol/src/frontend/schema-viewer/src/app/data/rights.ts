@@ -28,6 +28,17 @@ export interface Grant {
   readonly rights: readonly Right[];
 }
 
+/** Users who may give rights on everything, by themselves or through a role. */
+export function whoCanGrant(persons: readonly Person[], grants: readonly Grant[]): readonly Person[] {
+  const able = new Set(grants.filter((g) => g.place.kind === 'all' && g.rights.includes('grant')).map((g) => g.who.toLowerCase()));
+  const has = (name: string, seen: ReadonlySet<string>): boolean => {
+    const n = name.toLowerCase();
+    if (seen.has(n)) return false;
+    return able.has(n) || (persons.find((p) => p.name.toLowerCase() === n)?.roles ?? []).some((r) => has(r, new Set([...seen, n])));
+  };
+  return persons.filter((p) => !p.role && (able.has('public') || has(p.name, new Set())));
+}
+
 export const EVERYBODY = 'public';
 export const EVERYTHING: Place = { kind: 'all', database: '', name: '' };
 
@@ -171,13 +182,13 @@ export interface Knowing {
 const text = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 
 /** `shown`: with dots for the password. */
-export function userCommand(verb: 'CREATE' | 'ALTER', name: string, by: Knowing, shown = false): string {
+export function userCommand(verb: 'CREATE' | 'ALTER' | 'AS', name: string, by: Knowing, shown = false): string {
   const parts = [
     by.account ? ` ACCOUNT ${text(by.account)}` : '',
     by.key ? ` KEY ${text(by.key)}` : '',
     by.password ? ` PASSWORD ${shown ? "'••••••••'" : text(by.password)}` : '',
   ];
-  return `${verb} USER ${nameWord(name)}${parts.join('')}`;
+  return `${verb === 'AS' ? 'SET RIGHTS passwords AS' : `${verb} USER`} ${nameWord(name)}${parts.join('')}`;
 }
 
 export const roleCommand = (name: string): string => `CREATE ROLE ${nameWord(name)}`;

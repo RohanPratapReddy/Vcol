@@ -98,9 +98,10 @@ export class History {
     const sql = restoreTable(table, version);
     const at = when(timeOf(h));
     const open = this.work.tables().find((t) => t.file === f && t.database === database && t.name === table);
+    const hasTriggers = (f.programs()?.objects ?? []).some((o) => o.kind === 'trigger' && o.table === table && (o.database ?? database) === database);
     this.work.asking.set({
       title: `Take ${table} back to before this change?`,
-      text: `${table} becomes what it was before the change of ${at}: what was done to it since then is undone too. What it is now is kept as a version, so you can come back.`,
+      text: `${table} becomes what it was before the change of ${at}: what was done to it since then is undone too. What it is now is kept as a version, so you can come back.${hasTriggers ? ` Its triggers do not run for this: what they have written into other tables stays.` : ''}`,
       sql,
       yes: 'Go back',
       run: async () => {
@@ -111,8 +112,7 @@ export class History {
           return null;
         } catch (e) {
           if (e instanceof VcolError && e.code === CODE.LOST) return messageOf(e);
-          const why = messageOf(e);
-          return `Nothing was changed: ${/ has triggers: /.test(why) ? `${table} has triggers, and a table with triggers cannot be taken back as a whole.` : why}`;
+          return `Nothing was changed: ${messageOf(e)}`;
         }
       },
     });

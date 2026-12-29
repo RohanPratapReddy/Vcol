@@ -178,8 +178,8 @@ export class Files {
   }
 
   /** A new file with one empty database. A file that is there already is refused by the service. */
-  async create(folder: number, path: string, database: string): Promise<OpenFile> {
-    const f = await this.openFile(folder, path, true);
+  async create(folder: number, path: string, database: string, protect = false): Promise<OpenFile> {
+    const f = await this.openFile(folder, path, true, protect);
     if (database !== 'main') {
       await this.change(f, '', () => this.link.do(f.no(), DO.RENAME_DB, 'main', { b: database, change: true }));
       await this.refresh(f, null);
@@ -202,7 +202,7 @@ export class Files {
     await this.refresh(f, null);
   }
 
-  async openFile(folder: number, path: string, create = false): Promise<OpenFile> {
+  async openFile(folder: number, path: string, create = false, protect = false): Promise<OpenFile> {
     const there = this.open().find((f) => f.folder === folder && f.path === path);
     if (there && !create) {
       this.active.set(there);
@@ -211,7 +211,7 @@ export class Files {
     const f = new OpenFile(folder, path, () => this.servers.nameOf(folder));
     this.busy.set(true);
     try {
-      await this.connect(f, create);
+      await this.connect(f, create, protect);
       const twice = this.open().find((x) => x.key === f.key); // two quick clicks
       if (twice) {
         this.link.close(f.no());
@@ -252,8 +252,8 @@ export class Files {
     );
   }
 
-  private async connect(f: OpenFile, create = false): Promise<void> {
-    const no = await this.link.open(f.folder, f.path, create);
+  private async connect(f: OpenFile, create = false, protect = false): Promise<void> {
+    const no = await this.link.open(f.folder, f.path, create, protect);
     f.no.set(no);
     f.login.set(null);
     try {
@@ -287,6 +287,8 @@ export class Files {
     if (f.no() !== no) return;
     f.whose.set(w);
     f.locked.set(false);
+    // logins count only while rights go by passwords. When these are switched on again, everybody is asked again
+    if (f.login() && w && w.mode !== 'passwords') void this.forgetLogin(f, no);
     f.databases.set(databases ?? []);
     f.state.set(state);
     f.problem.set(null);
@@ -336,6 +338,12 @@ export class Files {
     f.contents.set(new Map());
     f.programs.set(null);
     await this.refresh(f, null);
+  }
+
+  private async forgetLogin(f: OpenFile, no: number): Promise<void> {
+    f.login.set(null);
+    const out = [this.link.do(no, DO.LOGIN), this.change(f, '', () => this.link.do(no, DO.LOGIN, undefined, { change: true }))];
+    await Promise.allSettled(out); // when the file is closed meanwhile there is nothing to forget
   }
 
   /** The texts come along only when something is different: this is asked after every change of the file. */

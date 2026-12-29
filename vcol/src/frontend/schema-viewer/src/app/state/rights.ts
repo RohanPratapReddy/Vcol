@@ -1,5 +1,5 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
-import { EVERYTHING, Grant, Pending, Person, Place, PlaceKind, RightsTable, RightsText, placeKey, placeOf, rightsOf, rightsTexts, stillOpen } from '../data/rights';
+import { EVERYBODY, EVERYTHING, Grant, Pending, Person, Place, PlaceKind, RightsTable, RightsText, placeKey, placeOf, rightsOf, rightsTexts, stillOpen } from '../data/rights';
 import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
 import { DO } from '../wire/messages';
 import { Files, OpenFile, Programs } from './files';
@@ -113,10 +113,14 @@ export class Rights {
         .then((all) => all.flatMap((rows, role) => rows.map(([name, by, roles]): Person => ({ name: name!, role: !!role, knownBy: by ?? '', roles: (roles ?? '').split(/,\s*/).filter(Boolean) }))))
         .catch((e: unknown): Person[] => {
           if (!(e instanceof VcolError) || e.code !== CODE.PERM) throw e;
-          only = 'Only what was given to you by name is shown, not what comes through a role. Seeing and changing the rights of others needs the right grant.';
-          const me = f.login() ?? f.whose()?.user ?? '';
-          this.who.set(me);
-          return me ? [{ name: me, role: false, knownBy: '', roles: [] }] : [];
+          only = 'Only what counts for you is shown: what was given to you, to your roles and to everybody. Seeing and changing the rights of others needs the right grant.';
+          const said = f.login() ?? f.whose()?.user ?? '';
+          const like = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+          const me = grants.find((g) => like(g.who, said))?.who ?? said;
+          // names that are neither the own one nor everybody are those of the roles one has
+          const roles = [...new Set(grants.map((g) => g.who))].filter((w) => !like(w, me) && !like(w, EVERYBODY));
+          if (!roles.includes(this.who())) this.who.set(me);
+          return [...(me ? [{ name: me, role: false, knownBy: '', roles }] : []), ...roles.map((name): Person => ({ name, role: true, knownBy: '', roles: [] }))];
         });
       if (f.no() !== no || this.rounds.get(f.key) !== round) return;
       this.known.update((m) => new Map(m).set(f.key, { persons, grants, revision, only }));

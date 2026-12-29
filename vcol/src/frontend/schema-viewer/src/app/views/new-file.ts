@@ -1,6 +1,7 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { Imports } from '../state/imports';
 import { Places, nameProblem } from '../state/places';
+import { FAR } from '../state/servers';
 import { Workspace } from '../state/workspace';
 import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
 
@@ -23,6 +24,12 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
       <small>A file that is already there is never replaced.</small>
       <label>First database<input #db class="field" type="text" spellcheck="false" autocomplete="off" [value]="database()" (input)="database.set(db.value)" /></label>
       <small>One file can hold several databases.</small>
+      @if (guards()) {
+        <fieldset>
+          <legend>Protection</legend>
+          <label class="radio"><input type="checkbox" [checked]="protect()" (change)="protect.set(!protect())" /><span>Encrypt it for this app<small>Only this app opens it from then on, for its users: no other program and no other command does.</small></span></label>
+        </fieldset>
+      }
       <fieldset>
         <legend>Start with</legend>
         <label class="radio"><input type="radio" name="start" [checked]="work.startWith() === 'nothing'" (change)="work.startWith.set('nothing')" /><span>An empty database<small>You add the tables yourself.</small></span></label>
@@ -48,6 +55,9 @@ export class NewFile {
   protected readonly problem = signal<string | null>(null);
   protected readonly busy = signal(false);
   protected readonly place = signal('0:');
+  protected readonly protect = signal(false);
+  /** With the users of the service; not on a server. */
+  protected readonly guards = computed(() => this.link.signIn() && Places.target(this.place(), '').folder < FAR);
 
   protected readonly stem = computed(() => this.text().trim().replace(/\.vcol$/i, ''));
   protected readonly wrong = computed(() => nameProblem(this.stem()));
@@ -61,7 +71,7 @@ export class NewFile {
     this.busy.set(true);
     this.problem.set(null);
     try {
-      await this.work.files.create(to.folder, to.path, this.database().trim());
+      await this.work.files.create(to.folder, to.path, this.database().trim(), this.protect() && this.guards());
       this.work.now.set(null);
       if (this.work.area() !== 'new-file') return;
       if (this.work.startWith() === 'data') this.imports.open();

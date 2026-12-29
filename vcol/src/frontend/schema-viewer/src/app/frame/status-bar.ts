@@ -13,6 +13,9 @@ import { Connection } from '../wire/connection';
   host: { class: 'status-bar', role: 'contentinfo' },
   template: `
     <span>{{ word() }}</span>
+    @if (link.me(); as m) {
+      <button type="button" title="Your account in this app" (click)="link.account.set(true)">{{ m.name }}</button>
+    }
     @if (work.files.active()?.programs(); as p) {
       @if (!p.approved && !work.files.fixed(work.files.active()!)) {
         <button type="button" (click)="work.area.set('approval')">Programs not approved</button>
@@ -49,7 +52,7 @@ export class StatusBar {
   protected readonly rights = inject(Rights);
   protected readonly cluster = inject(Cluster);
   private readonly queries = inject(Queries);
-  private readonly link = inject(Connection);
+  protected readonly link = inject(Connection);
   protected readonly said = computed(() => (this.link.ready() ? (this.code.status() ?? this.queries.status()) : null) ?? this.work.status());
-  protected readonly word = computed(() => ({ connecting: 'Connecting', ready: 'Connected', lost: 'Offline', refused: 'Offline' })[this.link.state()]);
+  protected readonly word = computed(() => ({ connecting: 'Connecting', signing: 'Not signed in', ready: 'Connected', lost: 'Offline', refused: 'Offline' })[this.link.state()]);
 }

@@ -1,14 +1,18 @@
-import { Injectable, computed, inject } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { RIGHTS_MODES } from '../data/rights';
 import type { MenuItem } from '../ui/menu';
-import { messageOf } from '../wire/connection';
+import { CODE, VcolError, messageOf } from '../wire/connection';
 import type { OpenFile } from './files';
 import { Workspace } from './workspace';
+
+const PASSWORDS = 'SET RIGHTS passwords';
 
 /** Settings that lie in the file, for everybody who uses it. Each is saved only after a question that shows its command. */
 @Injectable({ providedIn: 'root' })
 export class FileSettings {
   private readonly work = inject(Workspace);
+  /** The file in which passwords are turned on by naming a user. */
+  readonly turning = signal<OpenFile | null>(null);
 
   /** null: not known, because this person may not see it. */
   readonly calc = computed(() => this.setting('calc keep'));
@@ -36,6 +40,11 @@ export class FileSettings {
         try {
           await this.work.files.change(f, '', (run) => run(sql));
         } catch (e) {
+          // nobody here is the owner of the file
+          if (sql === PASSWORDS && e instanceof VcolError && e.code === CODE.ARG) {
+            setTimeout(() => this.turning.set(f));
+            return null;
+          }
           return `Nothing was changed: ${messageOf(e)}`;
         }
         await this.work.files.refresh(f, null);
@@ -44,7 +53,22 @@ export class FileSettings {
     });
   }
 
+  /** The commands one after the other, and then this page is logged in. */
+  async turnOn(f: OpenFile, commands: readonly string[], name: string, password: string, did: () => void): Promise<void> {
+    await this.work.files.change(f, '', async (run) => {
+      for (const c of commands) {
+        await run(c);
+        did();
+      }
+    });
+    await this.work.files.login(f, name, password);
+  }
+
   rights(f: OpenFile, mode: string): void {
+    if (mode === 'passwords' && f.far) {
+      this.turning.set(f);
+      return;
+    }
     const m = RIGHTS_MODES.find((x) => x[0] === mode)!;
     const more = {
       off: 'The users and what they were given stay in the file, but nobody asks for them.',

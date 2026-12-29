@@ -13,7 +13,7 @@ import { Imports } from '../state/imports';
 import { Queries } from '../state/queries';
 import { Servers, savesThere } from '../state/servers';
 import { TableTab, Workspace } from '../state/workspace';
-import { messageOf } from '../wire/connection';
+import { Connection, messageOf } from '../wire/connection';
 import { Icon } from '../ui/icon';
 import { LATER, Menu, MenuItem } from '../ui/menu';
 import { Search } from './search';
@@ -102,6 +102,7 @@ export class TopBar {
   private readonly rights = inject(Rights);
   private readonly cluster = inject(Cluster);
   private readonly settings = inject(FileSettings);
+  private readonly link = inject(Connection);
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
@@ -218,7 +219,7 @@ export class TopBar {
   private userItems(): MenuItem[] {
     const f = this.work.files.active();
     const r = this.rights;
-    if (!f) return [];
+    if (!f) return this.appItems(false);
     const may = this.work.files.up(f) && !f.locked();
     const item = (label: string, on: boolean, run: () => void, more: Partial<MenuItem> = {}): MenuItem => ({ label, ...more, ...(on ? { run } : {}) });
     const show = (by: 'person' | 'object'): void => (r.by.set(by), this.work.area.set('users'));
@@ -231,6 +232,18 @@ export class TopBar {
       item('New role', may && !this.work.files.fixed(f), () => r.window.set({ file: f, what: 'role', person: null })),
       item(person ? `Password of ${person.name}` : 'Password', !!person, () => person && r.window.set({ file: f, what: 'password', person })),
       item(f.login() ? 'Log out' : 'Log in', this.work.files.up(f) && f.whose()?.mode === 'passwords', () => r.entering.set(f), { line: true }),
+      ...this.appItems(true),
+    ];
+  }
+
+  /** Of the service, when it has users of its own. */
+  private appItems(line: boolean): MenuItem[] {
+    const me = this.link.me();
+    if (!me) return [];
+    return [
+      { label: `Your account: ${me.name}`, line, run: () => this.link.account.set(true) },
+      ...(me.manage ? [{ label: 'Users of this app', run: () => this.work.area.set('people') }] : []),
+      { label: 'Sign out of this app', run: () => this.work.signOut() },
     ];
   }
 
