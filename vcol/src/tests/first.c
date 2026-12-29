@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
         const uint64_t n = any() % 8 ? 300 + any() % 20000 : 60000 + any() % (MOST - 60000);
         for (unsigned k = 0; k < 3; k++) column(k, n);
         if (any() % 3 == 0) related(n);
-        W5Write w; w5_write_defaults(&w); w.level = 3; w.optimize = n < 30000 && any() % 4 == 0; w.threads = 2;
+        W5Write w; w5_write_defaults(&w); w.level = 3; w.optimize = n < 30000 && any() % 4 == 0; w.threads = 2; w.partition_rows = 1ull << 31;
         const int bad = w5_write(p, col, 3, &w, e, sizeof e);
         OK(!bad, "write: %s", e);
         if (bad) continue;

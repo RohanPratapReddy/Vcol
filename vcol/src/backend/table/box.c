@@ -568,6 +568,8 @@ int w5box_append_fl(const char *path, const char *const *files, const uint64_t *
 }
 /* known: the state of the file, read by a caller that has held its lock ever since; after: the state it is in then. Both may be NULL */
 static int append_to(const char *path, const char *const *files, const uint64_t *row_start, const uint64_t *nrows, const uint32_t *groups, const uint32_t *flags, uint32_t n, uint32_t new_ngroups, uint64_t rows, uint64_t expect, uint64_t *gen, const W5State *known, W5Trailer *after, char *err, size_t errlen) {
+    for (uint32_t k = 0; k < n; k++) if (w5box_is(files[k]) == 1)     /* a list inside a segment: nobody could read it */
+        return box_fail(err, errlen, "%s has several segments: only a file with one can be added as it is (written with partition_rows of 2^31 or more it has one)", files[k]);
     if (vt_is(path)) return vt_append(path, files, row_start, nrows, groups, flags, n, new_ngroups, rows, gen, err, errlen) || (after && w5box_trailer(path, after, err, errlen)) ? -1 : 0;
     W5State st;
     if (known) { st = *known; st.seg = (W5Seg *)box_xmalloc((st.nseg + 1ull) * sizeof *st.seg); memcpy(st.seg, known->seg, st.nseg * sizeof *st.seg); }
@@ -634,15 +636,31 @@ static int seg_true(W5R *r, const W5Seg *s, int bytes, char *err, size_t errlen)
     }
     return 0;
 }
+typedef struct { const char *path; const W5Seg *s; uint32_t bad; char why[300]; pthread_mutex_t mu; } RangesJob;
+static void verify_range(uint64_t k, void *p) {
+    RangesJob *j = (RangesJob *)p;
+    const W5Seg *s = j->s + k;
+    char e[300] = "";
+    pthread_mutex_lock(&j->mu);
+    const int over = j->bad <= k;                                    /* one before it is broken: that is the one to name */
+    pthread_mutex_unlock(&j->mu);
+    if (over) return;
+    W5R *r = w5r_open_seg(j->path, s->off, s->len, s->table, 2, e, sizeof e);
+    const int rc = !r || seg_true(r, s, !k || s->off != s[-1].off, e, sizeof e);
+    w5r_close(r);
+    if (!rc) return;
+    pthread_mutex_lock(&j->mu);
+    if (k < j->bad) { j->bad = (uint32_t)k; memcpy(j->why, e, sizeof e); }
+    pthread_mutex_unlock(&j->mu);
+}
+#define VERIFY_SIDE 8                                                /* so many segments are looked at at the same time at most */
 static inline int verify_ranges(const char *path, const W5Seg *s, uint32_t n, char *err, size_t errlen) {
-    for (uint32_t k = 0; k < n; k++) {
-        W5R *r = w5r_open_seg(path, s[k].off, s[k].len, s[k].table, 2, err, errlen);
-        if (!r) return -1;
-        int rc = seg_true(r, &s[k], !k || s[k].off != s[k - 1].off, err, errlen);
-        w5r_close(r);
-        if (rc) return -1;
-    }
-    return 0;
+    RangesJob j = {.path = path, .s = s, .bad = UINT32_MAX};
+    const int threads = threads_for(0);
+    pthread_mutex_init(&j.mu, NULL);
+    w5_map_room(threads < VERIFY_SIDE ? threads : VERIFY_SIDE, threads, n, verify_range, &j);
+    pthread_mutex_destroy(&j.mu);
+    return j.bad == UINT32_MAX ? 0 : box_fail(err, errlen, "%s", j.why);
 }
 /* where the list of a generation begins in the file. Its new pages stand one after the other before the root, the others are those the generation before has (older NULL: there is none) */
 static int list_start(const W5Trailer *t, const W5Trailer *older, uint64_t *start) {
@@ -1436,6 +1454,44 @@ int w5set_values(W5Many *s, uint32_t col, uint64_t start, uint64_t count, W5Val 
     VLOG_LEAVE(s);
     return rc_;
 }
+/* numbers out of several segments, each read straight to its place in the result: no second copy of all of them. -> 1: done, 0: not plain numbers, -1 */
+typedef struct { W5R **f; const uint32_t *hit; uint32_t col; const uint64_t *starts, *counts; uint64_t *at; W5Val like; uint8_t *data, **valid; int *how; char (*errs)[256]; } SegToJob;
+static void seg_to_job(uint64_t q, void *p) {
+    SegToJob *j = (SegToJob *)p;
+    const uint32_t k = j->hit[q];
+    W5Val v;
+    if ((j->how[q] = w5r_values(j->f[k], j->col, 0, 0, &v, j->errs[q], sizeof j->errs[q]))) return;
+    const W5Val *l = &j->like;
+    const int same = v.kind == l->kind && v.w == l->w && v.k == l->k && v.unit == l->unit && v.places == l->places;
+    w5v_free(&v);
+    if (same) j->how[q] = w5r_values_to(j->f[k], j->col, j->starts[k], j->counts[k], l, j->data + j->at[q] * (uint64_t)l->w, &j->valid[q], j->errs[q], sizeof j->errs[q]);
+}
+static int seg_to(W5R **f, const uint32_t *hit, uint32_t m, uint32_t col, const uint64_t *starts, const uint64_t *counts, uint64_t rows, W5Val *out, char *err, size_t errlen) {
+    SegToJob j = {.f = f, .hit = hit, .col = col, .starts = starts, .counts = counts};
+    if (w5r_values(f[hit[0]], col, 0, 0, &j.like, err, errlen)) return -1;
+    W5Val like = j.like;
+    w5v_free(&j.like);
+    if (like.kind != W5V_NUMBERS && like.kind != W5V_DATETIME && like.kind != W5V_DECIMAL) return 0;
+    like.valid = like.data = like.bytes = like.formats = NULL; like.ends = NULL; like.shapes = NULL; like.video = like.audio = NULL;
+    j.like = like;
+    if (!(j.data = (uint8_t *)big_alloc(rows * (uint64_t)like.w + 8))) return box_fail(err, errlen, "out of memory");
+    j.at = (uint64_t *)box_xcalloc(m * 8ull); j.valid = (uint8_t **)box_xcalloc(m * sizeof *j.valid); j.how = (int *)box_xcalloc(m * sizeof *j.how); j.errs = (char (*)[256])box_xcalloc(m * sizeof *j.errs);
+    for (uint32_t q = 1; q < m; q++) j.at[q] = j.at[q - 1] + counts[hit[q - 1]];
+    int nthr = threads_for(0), rc = 1, nulls = 0;
+    if (nthr > (int)m) nthr = (int)m;
+    w5_map(nthr, m, seg_to_job, &j);
+    for (uint32_t q = 0; q < m; q++) { nulls |= j.valid[q] != NULL; if (j.how[q] < 0 && rc >= 0) { rc = -1; if (err && errlen) snprintf(err, errlen, "%s", j.errs[q]); } else if (!j.how[q] && rc > 0) rc = 0; }
+    if (rc > 0) {
+        *out = like; out->rows = rows; out->data = j.data; j.data = NULL;
+        if (nulls) {
+            out->valid = (uint8_t *)box_xmalloc(rows + 1);
+            for (uint32_t q = 0; q < m; q++) { const uint64_t n = counts[hit[q]]; if (j.valid[q]) memcpy(out->valid + j.at[q], j.valid[q], n); else memset(out->valid + j.at[q], 1, n); }
+        }
+    }
+    for (uint32_t q = 0; q < m; q++) free(j.valid[q]);
+    free(j.data); free(j.at); free(j.valid); free(j.how); free(j.errs);
+    return rc;
+}
 /* rows of the data segments */
 static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, const SubCol *u, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
@@ -1459,6 +1515,10 @@ static int base_rows(W5Many *s, uint32_t grp, uint32_t lcol, const SubCol *u, ui
         uint64_t a = starts[k], c = counts[k];
         free(hit); free(starts); free(counts);
         return seg_values(gf[k], lcol, u, a, c, out, err, errlen);
+    }
+    if (!u && count >= 65536) {
+        const int how = seg_to(gf, hit, m, lcol, starts, counts, count, out, err, errlen);
+        if (how) { free(hit); free(starts); free(counts); return how < 0 ? -1 : 0; }
     }
     W5Val *all_parts = (W5Val *)box_xcalloc((gn + 1) * sizeof *all_parts);
     W5Val *parts = (W5Val *)box_xcalloc((m + 1) * sizeof *parts);

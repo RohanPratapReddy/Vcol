@@ -9,21 +9,27 @@
  * - Segments that differ in their history (a field that came later) stay apart: the file says at which row it came.
  * - In a database file the segment is new and the old ones are dead space. A plain file only grows, so there the file is written again: what stays is copied byte for byte. */
 #define JOIN_AT 8
-#define JOIN_MOST (64ull << 20)                                      /* stored bytes that become one segment: an append does not stand still for longer */
+#define JOIN_MOST (16ull << 20)                                      /* stored bytes that become one segment: an append does not stand still for longer, and no piece of table/parts.c gets larger */
+#ifndef PART_ROWS
+#define JOIN_ROWS 250000u                                            /* the same for its rows */
+#else
+#define JOIN_ROWS PART_ROWS
+#endif
 
 typedef struct { uint32_t a, b; uint64_t rows, bytes; } JoinRun;    /* segments a..b of a group, by row */
-static int join_size(uint64_t rows) { int n = 0; while (rows >= JOIN_AT) { rows /= JOIN_AT; n++; } return n; }
+#define JOIN_DONE 99                                                 /* half a piece: it stays as it is */
+static int join_size(uint64_t rows, uint64_t bytes, uint64_t full, uint64_t most) { int n = 0; if (rows >= full / 2 || bytes >= most / 2) return JOIN_DONE; while (rows >= JOIN_AT) { rows /= JOIN_AT; n++; } return n; }
 /* what the segments of one group would be: runs of more than one are to be written. The same answer for the list that comes out: nothing more to do */
-static JoinRun *join_plan(const W5Seg *g, uint32_t n, const W5Trailer *t, uint32_t *out) {
+static JoinRun *join_plan(const W5Seg *g, uint32_t n, const W5Trailer *t, uint64_t full, uint64_t most, uint32_t *out) {      /* full, most: rows and bytes of the largest that is made */
     JoinRun *r = (JoinRun *)edit_xmalloc(((size_t)n + 1) * sizeof *r);
     uint32_t m = 0, from = 0;                                        /* from: only runs from here on can grow */
     for (uint32_t k = 1; k < n; k++) {
         for (uint32_t z = 0; t->ngroups > 1 && z < t->nseg; z++) if (t->seg[z].group && !t->seg[z].row_start && t->seg[z].nrows == g[k].row_start) from = m;
         r[m++] = (JoinRun){k, k + 1, g[k].nrows, g[k].len};
-        for (int z = join_size(r[m - 1].rows); z < 24; z++) {
+        for (int z = join_size(r[m - 1].rows, r[m - 1].bytes, full, most); z < 24; z++) {
             uint32_t q = m; uint64_t rows = 0, bytes = 0;
-            while (q > from && join_size(r[q - 1].rows) <= z && bytes + r[q - 1].bytes <= JOIN_MOST) { q--; rows += r[q].rows; bytes += r[q].bytes; }
-            if (m - q < 2 || join_size(rows) <= z) continue;
+            while (q > from && join_size(r[q - 1].rows, r[q - 1].bytes, full, most) <= z && bytes + r[q - 1].bytes <= most && rows + r[q - 1].rows <= full) { q--; rows += r[q].rows; bytes += r[q].bytes; }
+            if (m - q < 2 || join_size(rows, bytes, full, most) <= z) continue;
             r[q] = (JoinRun){r[q].a, r[m - 1].b, rows, bytes}; m = q + 1;
         }
     }
@@ -45,6 +51,15 @@ static W5Many *join_view(const char *path, const W5Seg *g, uint32_t n, char *err
     w5set_build_colmap(s);
     return s;
 }
+/* 1: one of them says which ids its rows have (a piece that was cleaned): the others count theirs from it */
+static int join_ids(const W5Many *s) {
+    for (uint32_t f = 0; f < s->gn[0]; f++) for (uint32_t q = 0; q < w5r_next(s->gf[0][f]); q++) {
+        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fo; uint64_t dl;
+        w5r_ext(s->gf[0][f], q, &nm, &nl, &c, &cr, &fo, &dt, &dl);
+        if (nl == 11 && !memcmp(nm, "vcol.rowids", 11)) return 1;
+    }
+    return 0;
+}
 /* writes them as one image. -> 0, 1: they stay as they are, -1 */
 static int join_one(const char *path, const W5Seg *g, uint32_t n, uint32_t group, const W5Write *given, Files *f, char *err, size_t errlen) {
     W5Many *s = join_view(path, g, n, err, errlen);
@@ -53,7 +68,7 @@ static int join_one(const char *path, const W5Seg *g, uint32_t n, uint32_t group
     int rc = -1;
     memset(&k, 0, sizeof k);
     if (edit_gather(s, &k, err, errlen)) goto out;
-    if (k.nev) { rc = 1; goto out; }
+    if (k.nev || join_ids(s)) { rc = 1; goto out; }
     if (all_specs(s, &in, &nc, &keep, err, errlen)) goto out;
     W5Write own = *given, w;
     own.cluster_by = NULL; own.order = NULL; own.fec_pct = 0; own.ext = NULL; own.next = 0; own.events = NULL; own.nevents = 0; own.hash_dir = NULL; own.nhash_dir = 0;
@@ -107,7 +122,7 @@ static int join_file(const char *path, const W5Trailer *t, const uint8_t *gone, 
         s.off = pos; pos += s.len; memset(&s.page, 0, sizeof s.page); seg[n++] = s;      /* a new file: no page of its list is there yet */
     }
     uint64_t end = 0;
-    if (!rc) rc = box_list(to, pos, seg, n, NULL, t->ngroups, t->rows, 1, seg[0].len, NULL, &end);
+    if (!rc) rc = box_list(to, pos, seg, n, NULL, t->ngroups, t->rows, 2, seg[0].len, NULL, &end);      /* 2: no state before this one, see parts_file */
     const int e = errno;
     if (from >= 0) v9_close_fd(from);
     if (to >= 0) v9_close_fd(to);
@@ -129,12 +144,17 @@ static int join_small(const char *path, const W5Trailer *t, const W5Write *w, ui
     Files f = {0};
     uint8_t *gone = (uint8_t *)edit_xcalloc(t->nseg);
     W5Seg *g = (W5Seg *)edit_xmalloc((size_t)t->nseg * sizeof *g); uint32_t *at = (uint32_t *)edit_xmalloc((size_t)t->nseg * 4);
-    int rc = 0;
+    int rc = 0; int64_t unit = -1;
     for (uint32_t gr = 0; gr < t->ngroups && rc >= 0; gr++) {
         uint32_t n = 0, m;
         for (uint32_t k = 0; k < t->nseg; k++) if (t->seg[k].group == gr) g[n++] = t->seg[k];
         qsort(g, n, sizeof *g, cmp_row);
-        JoinRun *r = join_plan(g, n, t, &m);
+        JoinRun *r = join_plan(g, n, t, JOIN_ROWS, JOIN_MOST, &m);
+        if (m < n - (n > 0) && unit < 0) {                           /* something to join: does the table stand in small blobs? The first image says it */
+            unit = 0;
+            for (uint32_t k = 0; k < t->nseg; k++) if (!t->seg[k].group && !t->seg[k].row_start) { W5Many *x = join_view(path, &t->seg[k], 1, e, sizeof e); if (x) unit = (int64_t)parts_blobs(x); w5set_close(x); break; }
+        }
+        if (unit > 0) { free(r); r = join_plan(g, n, t, (uint64_t)unit, JOIN_MOST / 16, &m); }
         for (uint32_t k = 0; k < m && rc >= 0; k++) {
             if (r[k].b - r[k].a < 2) continue;
             const uint32_t had = f.n;

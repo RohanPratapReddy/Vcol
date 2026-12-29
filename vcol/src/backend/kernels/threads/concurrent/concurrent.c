@@ -9,7 +9,7 @@ static Later *later_begin(int threads, void (*f)(void *ctx), void *ctx) {
     if (threads > THREADS_MOST) threads = THREADS_MOST;
     l->f = f; l->ctx = ctx; l->pid = v9_getpid();
     /* the owner goes on: he is one of the threads until he waits. let: what is inside may count on all of them, and gets those that are there */
-    l->j = (Job){.f = later_do, .ctx = l, .n = 1, .most = threads > 1 ? threads - 1 : 1, .let = threads};
+    l->j = (Job){.f = later_do, .ctx = l, .n = 1, .most = threads > 1 ? threads - 1 : 1, .room = threads > 1 ? threads - 1 : 1, .let = threads};
     l->j.outer = &l->j;
     pthread_cond_init(&l->j.left, NULL);
     pthread_mutex_lock(&pool.lock);
@@ -26,8 +26,8 @@ static int later_end(Later *l) {
     Job *const j = &l->j;
     pthread_mutex_lock(&pool.lock);
     const int mine = v9_atomic_fetch_add_u64(&j->next, 1) == 0;      /* nobody has it yet */
-    if (mine) j->most = j->let > 1 ? j->let - 1 : 0;                 /* helpers beside this thread */
-    else { j->most = j->let; if (pool.jobs) pthread_cond_signal(&pool.work); }      /* this thread sleeps: one more for the others */
+    if (mine) j->most = j->room = j->let > 1 ? j->let - 1 : 0;       /* helpers beside this thread */
+    else { j->most = j->room = j->let; if (pool.jobs) pthread_cond_signal(&pool.work); }      /* this thread sleeps: one more for the others */
     if (mine) {
         pthread_mutex_unlock(&pool.lock);
         Job *const around = job_around;

@@ -328,6 +328,11 @@ static inline int has_path(const Schema *s, const uint8_t *p, uint32_t n) {
 static inline void add_path(Schema *s, const uint8_t *p, uint32_t n) { if (has_path(s, p, n)) return; edit_put(&s->paths, &n, 4); edit_put(&s->paths, p, n); s->np++; }
 typedef struct { const uint8_t *p; uint32_t n; } Str;
 static inline int cmp_str(const void *a, const void *b) { const Str *x = a, *y = b; int c = memcmp(x->p, y->p, x->n < y->n ? x->n : y->n); return c ? c : (x->n > y->n) - (x->n < y->n); }
+/* the table says already that this field was added: the pieces of a table that was written again have it from some row on, and that is no new change */
+static int event_there(const Kept *k, const uint8_t *col, uint32_t cl, const uint8_t *path, uint32_t pl) {
+    for (uint32_t q = 0; q < k->nev; q++) { const W5Event *e = &k->ev[q]; if (e->kind == W5E_PATH_ADDED && e->name_len == cl + 1 + pl && !memcmp(e->name, col, cl) && !e->name[cl] && !memcmp(e->name + cl + 1, path, pl)) return 1; }
+    return 0;
+}
 static inline void event(Kept *k, uint32_t no, uint8_t kind, uint32_t was, uint32_t now, uint64_t rows, const uint8_t *col, uint32_t cl, const uint8_t *path, uint32_t pl) {
     k->ev = (W5Event *)realloc(k->ev, (k->nev + 1) * sizeof *k->ev);
     if (!k->ev) abort();
@@ -443,7 +448,7 @@ static inline int edit_gather(W5Many *s, Kept *k, char *err, size_t errlen) {
                 uint64_t at = 0;
                 for (uint32_t q = 0; q < now.np; q++) { uint32_t l; memcpy(&l, now.paths.p + at, 4); if (!has_path(&seen[c], now.paths.p + at + 4, l)) add[na++] = (Str){now.paths.p + at + 4, l}; at += 4 + l; }
                 qsort(add, na, sizeof *add, cmp_str);
-                for (uint32_t q = 0; q < na; q++) { event(k, last + 1, W5E_PATH_ADDED, d, d, rows, nm, nl, add[q].p, add[q].n); made = 1; }
+                for (uint32_t q = 0; q < na; q++) { if (event_there(k, nm, nl, add[q].p, add[q].n)) continue; event(k, last + 1, W5E_PATH_ADDED, d, d, rows, nm, nl, add[q].p, add[q].n); made = 1; }
                 free(add);
             }
             /* merged: the new type, the paths of both */
@@ -547,6 +552,12 @@ static inline char *files_new(Files *f, const char *path, const char *kind, uint
     f->p[f->n] = t; f->flags[f->n] = flags; f->groups[f->n] = group; f->first[f->n] = first; f->rows[f->n] = rows; f->n = n;
     return t;
 }
+static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint64_t *ids, uint64_t next, uint64_t first, const VHead *head, uint64_t unit, Files *f, char *err, size_t errlen);      /* table/parts.c */
+static int parts_new(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint64_t *ids, uint64_t next, const VHead *head, char *err, size_t errlen);
+static uint64_t parts_may(const W5In *in, uint32_t n, const W5Write *w, uint64_t unit);
+static uint64_t parts_blobs(W5Many *s);
+static uint64_t parts_unit(const W5Write *w);
+static int parts_fold(const char *path, W5Many **sp, const W5Write *given, uint32_t first, int tail, const WJBuf *scopes, const VHead *head, uint8_t pct, char *err, size_t errlen);
 static inline void js(WJBuf *b, const char *t) { wjb_put(b, t, strlen(t)); }
 static inline void js_num(WJBuf *b, const char *key, uint64_t v) { char t[64]; snprintf(t, sizeof t, ",\"%s\":%llu", key, (unsigned long long)v); js(b, t); }
 static inline void js_str(WJBuf *b, const char *key, const void *p, uint64_t n) { js(b, ",\""); js(b, key); js(b, "\":"); wj_quote((const uint8_t *)p, n, 0, b); }
@@ -659,6 +670,7 @@ static int filler(W5Many *s, uint32_t g, uint32_t lc, uint64_t n, W5In *o, W5Kee
     return rc;
 }
 static int fold(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen);
+static int lists_of(const char *path) { char *f = vt_is(path) ? vt_file(path) : NULL; const int yes = f && !vr_is(f); free(f); return yes; }      /* a table of a plain file with several */
 static int join_small(const char *path, const W5Trailer *t, const W5Write *w, uint8_t pct, int *did, char *err, size_t errlen);      /* table/join.c */
 static uint64_t next_version(const W5Many *s) { uint64_t v = 0; if (s->ov) for (uint32_t k = 0; k < s->ov->nlog; k++) if (s->ov->log[k].ver > v) v = s->ov->log[k].ver; return v + 1; }
 
@@ -683,16 +695,21 @@ static int in_place_of(const char *path, W5Write *w, char *err, size_t errlen) {
     if (!w->permissions && hdr_head(path, &k) > 0) w->permissions = 256u + k.may + (k.state & VCOL_S_NO_INNER ? 512u : 0);
     return 0;
 }
+/* a file with one table can be cut (table/parts.c) */
+static int write_whole(const char *path, const WrTabs *a, const W5Write *w, char *err, size_t errlen) {
+    if (a->n != 1 || a->next || !parts_may(a->t[0].in, a->t[0].n, w, parts_unit(w))) return write_tabs(path, a, w, err, errlen);
+    return parts_new(path, a->t[0].in, a->t[0].n, w, NULL, 0, NULL, err, errlen);
+}
 static int write_file(const char *path, const WrTabs *a, const W5Write *w, char *err, size_t errlen) {
     V9Stat st;
     if (vr_is(path)) return edit_fail(err, errlen, "%s: this is a database file: name a table, or remove the file first", path);
-    if (v9_stat(path, &st)) return write_tabs(path, a, w, err, errlen);
+    if (v9_stat(path, &st)) return write_whole(path, a, w, err, errlen);
     W5Write own = *w;
     if (in_place_of(path, &own, err, errlen)) return -1;
     char *tmp = tmp_name(path, "whole");
     W5Lock l;
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
-    int rc = write_tabs(tmp, a, &own, err, errlen);
+    int rc = write_whole(tmp, a, &own, err, errlen);
     if (!rc && !(rc = lock_name(path, &l, err, errlen))) { if (may_go(path, VCOL_MAY_WRITE | VCOL_MAY_APPEND | VCOL_MAY_DELETE, err, errlen)) rc = -1; else if (v9_rename_replace(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno)); else { char no[300]; vck_done(path, no, sizeof no); } w5box_unlock(&l); }      /* the checkpoint spoke of the file before */
     if (rc) v9_unlink(tmp);
     free(tmp);
@@ -915,8 +932,6 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
                 } else { if (filler(s, g, lc, more, &one, &l.keep, err, errlen)) goto out; one.name = nm; one.name_len = nl; }
                 *in_add(&l) = one;
             }
-            char *t = files_new(&f, path, "segment", 0, g, prows, more);
-            if (!t) { edit_fail(err, errlen, "no random bytes"); goto out; }
             W5Write ww = *w;
             ww.cluster_by = NULL; ww.order = NULL; ww.fec_pct = 0;
             const char **hd = NULL;                                  /* the new segment is searched like the others: the same hash directories */
@@ -935,9 +950,13 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
                 for (uint32_t q = 0; q < ww.nhash_dir; q++) if (ww.hash_dir[q] && is_named(l.c, l.n, (const uint8_t *)ww.hash_dir[q], (uint32_t)strlen(ww.hash_dir[q])) >= 0) hd[m++] = ww.hash_dir[q];
                 ww.hash_dir = hd; ww.nhash_dir = m;
             }
-            int bad = write_in(t, l.c, l.n, &ww, err, errlen);
+            const uint32_t had = f.n;
+            int bad;
+            if (s->ngroups == 1 && !lists_of(path)) bad = parts_write(path, l.c, l.n, &ww, NULL, 0, prows, NULL, parts_blobs(s), &f, err, errlen);      /* many rows at once: in pieces */
+            else { char *t = files_new(&f, path, "segment", 0, g, prows, more); bad = t ? write_in(t, l.c, l.n, &ww, err, errlen) : edit_fail(err, errlen, "no random bytes"); }
             free(hd);
             if (bad) goto out;
+            const char *t = f.p[had];                                /* all pieces have the same columns */
             W5R *nw = w5r_open(t, 0, 0, 2, err, errlen);
             if (!nw) goto out;
             int same = w5r_ncols(nw) == gnc;

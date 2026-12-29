@@ -350,6 +350,13 @@ static void *pool_caller(void *p) {
 static void hand_part(void *p, uint32_t k, int me) { uint64_t (*own)[2] = (uint64_t (*)[2])p; own[me][0] += k; own[me][1]++; }      /* no lock: a hand is never used twice at a time */
 static int let_seen[64]; static void let_piece(uint64_t k, void *p) { (void)p; let_seen[k] = threads_for(0); }
 static void later_piece(void *p) { w5_map(threads_for(0), 50, deep_piece, p); }
+/* two pieces that wait for each other, at most 20 s: they only meet when a second thread really helps */
+static void meet_piece(uint64_t k, void *p) {
+    (void)k; uint64_t *in = (uint64_t *)p; v9_atomic_fetch_add_u64(in, 1);
+    for (int q = 0; q < 20000 && v9_atomic_load_u64(in) < 2; q++) { const struct timespec ms = {0, 1000000}; nanosleep(&ms, NULL); }
+    if (v9_atomic_load_u64(in) >= 2) v9_atomic_fetch_add_u64(&in[1], 1);
+}
+static void meet_later(void *p) { w5_map(threads_for(0), 2, meet_piece, p); }
 static void t_pool(void) {
     pthread_t t[6]; int up = 0;
     for (; up < 6; up++) if (pthread_create(&t[up], NULL, pool_caller, (void *)(uintptr_t)(up + 1))) break;
@@ -371,6 +378,11 @@ static void t_pool(void) {
         if (r % 4 == 2) { const struct timespec z200 = {0, 200000}; nanosleep(&z200, NULL); }
         if (r % 4 == 3) { uint64_t p = 0, q = 0; Deep d2 = {NULL, 1, &p, &q, &own}; w5_map(3, 50, deep_piece, &d2); OK(own == 350, "a job beside work for later"); }
         for (int k = 0; k < n; k++) OK(later_end(l[k]) == 1 && z[k] == 350 && y[k] <= (uint64_t)t, "work for later: %llu, on %llu of %d threads", (unsigned long long)z[k], (unsigned long long)y[k], t);
+    }
+    for (int r = 0; r < 4; r++) {                                    /* work for later gets helpers, whoever does it */
+        uint64_t met[2] = {0}; Later *l = later_begin(4, meet_later, met);
+        if (r % 2) { const struct timespec z2 = {0, 2000000}; nanosleep(&z2, NULL); }
+        OK(later_end(l) == 1 && met[1] == 2, "nobody helps with work for later (round %d)", r);
     }
 #ifndef _WIN32
     for (int r = 0; r < 20; r++) {                                   /* a child has no threads of its parent and starts its own */

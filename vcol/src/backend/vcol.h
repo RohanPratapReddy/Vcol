@@ -1669,7 +1669,7 @@ void w5_plans_free(W5PlanTab *t);
 
 /* ---- models: a table that a program names by number (SPEC 19.6) */
 enum { W5M_VALUES = 1, W5M_ZDICT = 3, W5M_MARKOV = 4, W5M_TENSOR = 7, W5M_ATOMS = 8, W5M_WAVE = 9, W5M_WORDS = 10, W5M_SIZES = 11 };
-typedef struct W5Model { uint32_t kind; int32_t no; uint8_t *raw; uint64_t len; void *words; pthread_mutex_t lock; uint8_t *z19; int64_t z19len; } W5Model;
+typedef struct W5Model { uint32_t kind; int32_t no; uint8_t *raw; uint64_t len; void *words; pthread_mutex_t lock; uint8_t *z19; int64_t z19len; int level; } W5Model;      /* z19: at the highest level, or at this one */
 W5Model *w5_model_new(uint32_t kind, const uint8_t *raw, uint64_t len, int32_t no);
 void w5_model_free(W5Model *m);
 
@@ -1806,6 +1806,7 @@ typedef struct W5Enc {
     uint8_t **known; uint64_t *known_len; uint32_t nknown;     /* vocabularies a changed file had */
     W5Col **other;                                             /* other[i]: column i without its vocabulary, or NULL */
     W5PlanTab plans;
+    struct EncSame *same; int lead;                            /* blobs of a cluster (table/parts.c): the first one searches (lead), the others do what it found */
     char err[256];
 } W5Enc;
 W5Enc *w5_enc_new(W5Col *cols, uint32_t ncols, W5Space *spaces, uint32_t nspaces, const W5Opt *o, int levels, uint64_t partition_rows);
@@ -2059,6 +2060,7 @@ int64_t w5r_cluster(const W5R *r);                               /* the named co
 int w5r_shape(W5R *r, uint32_t k, int64_t row, uint32_t shape[8], char *err, size_t errlen);
 
 int w5r_values(W5R *r, uint32_t k, uint64_t start, uint64_t count, W5Val *out, char *err, size_t errlen);
+int w5r_values_to(W5R *r, uint32_t k, uint64_t start, uint64_t count, const W5Val *like, uint8_t *to, uint8_t **valid, char *err, size_t errlen);
 /* one value of row `row` as JSON text (ascii: \u escapes) into out */
 int w5r_json(W5R *r, uint32_t k, uint64_t row, int ascii, WJBuf *out, char *err, size_t errlen);
 /* row r of values as JSON text */

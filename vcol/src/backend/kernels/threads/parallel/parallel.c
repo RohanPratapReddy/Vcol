@@ -6,7 +6,7 @@ typedef struct Job {
     int most, in, let;                                               /* helpers it may have, helpers inside it now, what they may use (threads_let) */
     uint64_t change;                                                 /* change_here of its owner */
     struct Job *outer, *link;                                        /* the job around all of these (itself, when there is none); the job before it in the list */
-    int all;                                                         /* outer only: helpers in it and in all jobs inside it */
+    int all, room;                                                   /* outer only: helpers in it and in all jobs inside it, and how many that may be */
     pthread_cond_t left;
 } Job;
 
@@ -15,7 +15,7 @@ static V9_THREAD_LOCAL Job *job_around;                              /* the oute
 
 static inline void job_do(Job *j) { for (uint64_t k; (k = v9_atomic_fetch_add_u64(&j->next, 1)) < j->n;) j->f(k, j->ctx); }
 static inline Job *job_open(void) {                                  /* one that has pieces left and room for a helper; the lock is held */
-    for (Job *j = pool.jobs; j; j = j->link) if (j->in < j->most && j->outer->all < j->outer->most && v9_atomic_load_u64(&j->next) < j->n) return j;
+    for (Job *j = pool.jobs; j; j = j->link) if (j->in < j->most && j->outer->all < j->outer->room && v9_atomic_load_u64(&j->next) < j->n) return j;
     return NULL;
 }
 static void *pool_thread(void *unused) {
@@ -67,11 +67,13 @@ static inline void pool_grow(int n) {                                /* the lock
     pthread_sigmask(SIG_SETMASK, &was, NULL);
 #endif
 }
-void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
+void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) { w5_map_room(threads, 0, n, f, ctx); }
+static void w5_map_room(int threads, int room, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
     if (threads > THREADS_MOST) threads = THREADS_MOST;
+    if (room > THREADS_MOST) room = THREADS_MOST;
     if ((uint64_t)(threads > 0 ? threads : 1) > n) threads = (int)n;
     if (threads <= 1) { for (uint64_t k = 0; k < n; k++) f(k, ctx); return; }
-    Job j = {.f = f, .ctx = ctx, .n = n, .most = threads - 1, .let = threads_here, .change = change_here};
+    Job j = {.f = f, .ctx = ctx, .n = n, .most = threads - 1, .room = (room > threads ? room : threads) - 1, .let = threads_here, .change = change_here};
     Job *const around = job_around;
     j.outer = around ? around : &j;
 #if !defined(_WIN32) && !defined(__ANDROID__)
@@ -79,7 +81,7 @@ void w5_map(int threads, uint64_t n, void (*f)(uint64_t, void *), void *ctx) {
 #endif
     pthread_cond_init(&j.left, NULL);
     pthread_mutex_lock(&pool.lock);
-    pool_grow(j.outer->most);
+    pool_grow(j.outer->room);
     j.link = pool.jobs; pool.jobs = &j;
     if (threads == 2) pthread_cond_signal(&pool.work); else pthread_cond_broadcast(&pool.work);
     pthread_mutex_unlock(&pool.lock);

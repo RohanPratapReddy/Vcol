@@ -12,14 +12,14 @@ static inline int file_code_of(uint64_t n) { return n < 256 ? 0 : n < 65536 ? 1 
 static inline uint32_t crc(const uint8_t *p, uint64_t n) { return v5_crc(0, p, n); }
 
 /* ---- the smallest form of every model: alone, or after one of the three models of its kind before it */
-typedef struct { W5Enc *e; int32_t *m, *b; uint8_t **z; int64_t *n; uint8_t *try_; } file_Pair;
+typedef struct { W5Enc *e; int32_t *m, *b; uint8_t **z; int64_t *n; uint8_t *try_; uint64_t large; } file_Pair;
 static inline void whole_job(uint64_t k, void *p) { W5Enc *e = (W5Enc *)p; w5_small(e->models[k]); }
 /* Of a large model the best of its three partners is found by a quick look, and only with that one the slow way is gone: n = the quick size */
-#define PAIR_LARGE (64ull << 10)
+#define PAIR_LARGE (64ull << 10)                                     /* in a small blob (table/parts.c) all of them: there are many blobs */
 static void pair_look(uint64_t k, void *p) {
     file_Pair *q = (file_Pair *)p;
     W5Model *m = q->e->models[q->m[k]], *b = q->e->models[q->b[k]];
-    if (m->len < PAIR_LARGE) return;
+    if (m->len < q->large) return;
     const uint64_t cap = m->len + m->len / 128 + 1024;
     uint8_t *z = (uint8_t *)w5_alloc(cap);
     q->n[k] = v5_zstd_prefix(z, cap, m->raw, m->len, 3, b->raw, b->len);
@@ -31,7 +31,7 @@ static inline void pair_job(uint64_t k, void *p) {
     W5Model *m = q->e->models[q->m[k]], *b = q->e->models[q->b[k]];
     uint64_t cap = m->len + m->len / 128 + 1024;
     q->z[k] = (uint8_t *)w5_alloc(cap);
-    q->n[k] = v5_zstd_prefix(q->z[k], cap, m->raw, m->len, 19, b->raw, b->len);
+    q->n[k] = v5_zstd_prefix(q->z[k], cap, m->raw, m->len, m->level ? m->level : 19, b->raw, b->len);
 }
 
 /* set: w5_write puts the file here instead of on disk (this thread only) */
@@ -288,7 +288,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
 
     int real = e->opt.level >= 0;
     if (real) w5_map(e->opt.threads, nm, whole_job, e);
-    file_Pair pr = {e, (int32_t *)w5_alloc((3ull * nm + 1) * 4), (int32_t *)w5_alloc((3ull * nm + 1) * 4), NULL, NULL, NULL};
+    file_Pair pr = {e, (int32_t *)w5_alloc((3ull * nm + 1) * 4), (int32_t *)w5_alloc((3ull * nm + 1) * 4), NULL, NULL, NULL, e->same ? 0 : PAIR_LARGE};
     uint64_t npair = 0;
     if (real)
         for (uint32_t m = 0; m < nm; m++) {
@@ -304,7 +304,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
     for (uint64_t k = 0, z; k < npair; k = z) {                      /* the pairs of one model lie together, the nearest first */
         uint64_t best = k;
         for (z = k; z < npair && pr.m[z] == pr.m[k]; z++) if (pr.n[z] > 0 && (pr.n[best] <= 0 || pr.n[z] < pr.n[best])) best = z;
-        if (e->models[pr.m[k]]->len >= PAIR_LARGE) for (uint64_t q = k; q < z; q++) pr.try_[q] = q == best;
+        if (e->models[pr.m[k]]->len >= pr.large) for (uint64_t q = k; q < z; q++) pr.try_[q] = q == best;
     }
     w5_map(e->opt.threads, npair, pair_job, &pr);
     int *depth = (int *)w5_zalloc((nm + 1) * sizeof *depth);
@@ -323,7 +323,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
                 if (!y && !tried) {
                     uint64_t cap = mo->len + mo->len / 128 + 1024;
                     own = (uint8_t *)w5_alloc(cap);
-                    yn = v5_zstd_prefix(own, cap, mo->raw, mo->len, 19, e->models[b]->raw, e->models[b]->len);
+                    yn = v5_zstd_prefix(own, cap, mo->raw, mo->len, mo->level ? mo->level : 19, e->models[b]->raw, e->models[b]->len);
                     y = own;
                 }
                 if (yn > 0 && (double)yn < .95 * (double)zn) {
@@ -339,7 +339,7 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
         if (real && mo->kind == W5M_VALUES && mo->len > 8 + 64) {        /* numbers of one range: as digits, where that is smaller */
             const uint64_t w = v5f_r32(mo->raw), n = v5f_r32(mo->raw + 4);
             uint64_t lo = 0, top = 0;
-            Radix q;
+            Radix q = {0};
             if (width_ok((uint32_t)w) && n * w == mo->len - 8) {
                 vk()->minmax(mo->raw + 8, n, (unsigned)w, 0, &lo, &top);
                 if (top < 1ull << 31 && !radix_best(&q, top + 1, n, 63) && 8 + radix_len(&q) < (packing ? zn : mo->len)) {

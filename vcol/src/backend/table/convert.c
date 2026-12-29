@@ -1289,7 +1289,7 @@ static int w5_upsert_go(const char *path, const char *key_col, const W5In *in, u
         if (opts) w = *opts; else w5_write_defaults(&w);
         W5Lock n;
         if (lock_name(path, &n, err, errlen)) return -1;
-        int gone = v9_stat(path, &st) != 0, rc = gone ? write_in(path, in, ncols, &w, err, errlen) : 0;
+        int gone = v9_stat(path, &st) != 0, rc = gone ? parts_new(path, in, ncols, &w, NULL, 0, NULL, err, errlen) : 0;
         w5box_unlock(&n);
         if (gone) { if (!rc) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows); return rc; }
     }
@@ -1811,7 +1811,7 @@ static int sw_emit(W5StreamWriter *sw, const W5In *in, uint32_t nc, const uint64
     uint64_t n = in[0].rows, m = 0;
     int rc = 0;
     if (sw->o.mode == W5SW_NEW && sw->started) rc = w5_append(sw->tmp, in, nc, &sw->opts, NULL, err, errlen);
-    else if (sw->o.mode == W5SW_NEW) { rc = write_in(sw->tmp, in, nc, &sw->opts, err, errlen); if (!rc) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, n); }
+    else if (sw->o.mode == W5SW_NEW) { rc = parts_new(sw->tmp, in, nc, &sw->opts, NULL, 0, NULL, err, errlen); if (!rc) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, n); }
     else if (sw->o.mode == W5SW_APPEND) rc = w5_append(sw->path, in, nc, &sw->opts, NULL, err, errlen);
     else {
         uint64_t *pick = (uint64_t *)edit_xmalloc(n * 8 + 8), *rows = (uint64_t *)edit_xmalloc(n * 8 + 8);

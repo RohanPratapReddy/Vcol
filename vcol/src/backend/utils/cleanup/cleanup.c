@@ -181,6 +181,41 @@ static int cln_sorted(W5Many *s, char *err, size_t errlen) {          /* 1: its 
     kept_free(&k);
     return rc;
 }
+/* rows a..b need no look: both tables show them out of one and the same segment, and no change lies over it in either. The same: the same place of the same file, or byte for byte.
+ * This is found out from the two tables alone, not from what the clean-up says it did */
+typedef struct { uint64_t a, b; } ClnRun;
+static int cln_bytes_same(const W5Many *a, const W5Seg *x, const W5Many *b, const W5Seg *y) {
+    if (x->len != y->len || x->nrows != y->nrows || x->footer_crc != y->footer_crc || a->fd < 0 || b->fd < 0) return 0;
+    V9Stat s, t;
+    if (x->off == y->off && !v9_fstat(a->fd, &s) && !v9_fstat(b->fd, &t) && s.st_ino == t.st_ino && s.st_dev == t.st_dev) return 1;
+    uint8_t *p = (uint8_t *)edit_xmalloc(2 << 20);
+    int same = 1;
+    for (uint64_t q = 0; q < x->len && same; q += 1 << 20) {
+        const uint64_t n = x->len - q < 1 << 20 ? x->len - q : 1 << 20;
+        same = !fec_read_all(a->fd, p, n, x->off + q) && !fec_read_all(b->fd, p + (1 << 20), n, y->off + q) && !memcmp(p, p + (1 << 20), n);
+    }
+    free(p);
+    return same;
+}
+static ClnRun *cln_shared(W5Many *a, W5Many *b, uint32_t *out) {
+    uint8_t *oa = NULL, *ob = NULL; uint64_t *va = NULL, *vb = NULL, *la = NULL, *lb = NULL;
+    ClnRun *r = NULL;
+    uint32_t m = 0;
+    if (parts_state(a, &oa, &va, &la) && parts_state(b, &ob, &vb, &lb)) {
+        r = (ClnRun *)edit_xmalloc((b->gn[0] + 1ull) * sizeof *r);
+        uint32_t z = 0;
+        for (uint32_t k = 0; k < b->gn[0]; k++) {
+            if (!ob[k] || !lb[k]) continue;
+            while (z < a->gn[0] && (va[z] < vb[k] || !la[z])) z++;
+            if (z == a->gn[0]) break;
+            if (va[z] != vb[k] || !oa[z] || !cln_bytes_same(a, &a->gseg[0][z], b, &b->gseg[0][k])) continue;
+            if (m && r[m - 1].b == vb[k]) r[m - 1].b += lb[k]; else r[m++] = (ClnRun){vb[k], vb[k] + lb[k]};
+        }
+    }
+    free(oa); free(ob); free(va); free(vb); free(la); free(lb);
+    *out = m;
+    return r;
+}
 /* -> 0: they show the same, 1: they do not (err says where), -1: one could not be read. bytes: about how large the file is */
 static int cln_tables_same(W5Many *a, W5Many *b, int version, uint64_t bytes, char *err, size_t errlen) {
     const uint32_t nc = w5set_ncols(a);
@@ -199,8 +234,12 @@ static int cln_tables_same(W5Many *a, W5Many *b, int version, uint64_t bytes, ch
     uint8_t *kept = (uint8_t *)edit_xmalloc(step);
     uint64_t moved = UINT64_MAX;                                      /* the first row that is another one now */
     int rc = 0;
-    for (uint64_t at = 0; at < rows && !rc; at += step) {
-        const uint64_t n = rows - at < step ? rows - at : step;
+    uint32_t nskip, sk = 0;
+    ClnRun *skip = cln_shared(a, b, &nskip);
+    for (uint64_t at = 0, n; at < rows && !rc; at += n) {
+        if (sk < nskip && skip[sk].a == at) { n = skip[sk].b - at; sk++; continue; }
+        n = rows - at < step ? rows - at : step;
+        if (sk < nskip && skip[sk].a - at < n) n = skip[sk].a - at;
         memset(h, 0, 2 * step * sizeof *h);
         for (uint32_t c = 0; c < nc && !rc; c++) {
             const uint32_t t = w5set_col_dtype(a, c);
@@ -214,7 +253,7 @@ static int cln_tables_same(W5Many *a, W5Many *b, int version, uint64_t bytes, ch
         }
         if (moved != UINT64_MAX && version) break;                    /* rows of a table with versions never move */
     }
-    free(h); free(kept);
+    free(h); free(kept); free(skip);
     if (rc || moved == UINT64_MAX) return rc;
     /* a table that is kept in order: rows that were appended have gone to their places. Then it must be the same rows, in any order */
     if (!version && sa.a == sb.a && sa.b == sb.b && (rc = cln_sorted(b, err, errlen))) return rc < 0 ? -1 : 0;

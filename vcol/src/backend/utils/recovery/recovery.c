@@ -496,6 +496,7 @@ static int vrc_undo_held(const char *file, char **rescue, char *err, size_t errl
     if (w5box_trailer(file, &t, err, errlen)) return vu_classify(0, err);
     const uint64_t prev = t.prev, end = t.end, gen = t.gen;
     int cleaned = 0;
+    for (uint32_t k = 0; k < t.nseg; k++) cleaned |= !t.seg[k].off && t.seg[k].len == prev && gen > 1;      /* a file that was written with several segments at once: what ends there is only its first piece */
     for (uint32_t k = 0; k < t.nseg; k++) cleaned |= t.seg[k].flags == 2 && t.seg[k].off >= prev;      /* the last step wrote history: a rewrite. Without it the versions would be gone */
     w5box_trailer_free(&t);
     if (cleaned || prev < 72 || prev >= end) return vu_fail(err, errlen, VU_E_NOTFOUND, "%s: there is no change that could be taken back", file);

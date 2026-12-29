@@ -38,7 +38,7 @@ static int image(const char *p, uint64_t m) {                        /* m new ro
         r->id = id[k] = (int64_t)n * 3 - 100; r->t = t[k] = rng() % 50 ? clock_at : INT64_MIN; r->few = few[k] = clock_at / 5000000 * 5000000;
         r->f = f[k] = rng() % 20 ? (double)n / 7 - (double)(rng() % 100) : NAN; r->u = u[k] = (uint16_t)(n / 50); r->w = w[k] = (int32_t)rng();
     }
-    W5In in[NCOL]; W5Write o; w5_write_defaults(&o); o.level = 1; o.threads = 1;
+    W5In in[NCOL]; W5Write o; w5_write_defaults(&o); o.level = 1; o.threads = 1; o.partition_rows = 1ull << 31;      /* it is added as a segment: one image */
     memset(in, 0, sizeof in);
     const void *const v[NCOL] = {id, t, few, f, u, w}; static const uint8_t size[NCOL] = {8, 8, 8, 8, 2, 4};
     for (int c = 0; c < NCOL; c++) {

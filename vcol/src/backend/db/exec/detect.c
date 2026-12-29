@@ -360,7 +360,7 @@ static int xnn_norm(Xnn *N, const XnnNode *q, int kind, XnnT *o) {    /* 0 batch
     const XnnT *x = xnn_in(N, q, 0), *a = xnn_in(N, q, 1), *b = xnn_in(N, q, 2), *mean = xnn_in(N, q, 3), *var = xnn_in(N, q, 4); const float eps = xnn_part(q, "epsilon", 1e-5f);
     if (!x || !a || x->kind != 1 || a->kind != 1 || (b && b->kind != 1) || x->nd < (kind == 2 ? 1u : 2u) || (kind != 2 && !b)) return x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
     if (kind == 2) {
-        uint32_t axis; if (xnn_axis(N, xnn_whole(q, "axis", -1), x->nd, &axis)) return -1;
+        uint32_t axis = 0; if (xnn_axis(N, xnn_whole(q, "axis", -1), x->nd, &axis)) return -1;
         const uint64_t in = xnn_prod(x->s, axis, x->nd), out = in ? x->n / in : 0; if (a->n != in || (b && b->n != in)) return x_no(N->c, VU_E_DATA, "step %u of the network: the weights do not fit", N->at);
         if (xnn_make(N, o, 1, x->nd, x->s)) return -1;
         for (uint64_t k = 0; k < out; k++) { const float *p = x->f + k * in; float *r = o->f + k * in; double s = 0, t = 0; for (uint64_t i = 0; i < in; i++) s += p[i]; s /= (double)in; for (uint64_t i = 0; i < in; i++) t += (p[i] - s) * (p[i] - s); const float m = (float)s, d = (float)(1 / sqrt(t / (double)in + eps)); for (uint64_t i = 0; i < in; i++) r[i] = (p[i] - m) * d * a->f[i] + (b ? b->f[i] : 0); }
@@ -377,7 +377,7 @@ static int xnn_norm(Xnn *N, const XnnNode *q, int kind, XnnT *o) {    /* 0 batch
 
 /* ---------------------------------------------------------------- steps: along one dimension */
 static int xnn_softmax(Xnn *N, const XnnNode *q, int logs, XnnT *o) {
-    const XnnT *x = xnn_in(N, q, 0); uint32_t axis; if (!x || x->kind != 1 || xnn_axis(N, xnn_whole(q, "axis", N->opset >= 13 ? -1 : 1), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network needs fractions", N->at);
+    const XnnT *x = xnn_in(N, q, 0); uint32_t axis = 0; if (!x || x->kind != 1 || xnn_axis(N, xnn_whole(q, "axis", N->opset >= 13 ? -1 : 1), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network needs fractions", N->at);
     if (xnn_make(N, o, 1, x->nd, x->s)) return -1;
     const uint64_t n = N->opset >= 13 ? (uint64_t)(x->nd ? x->s[axis] : 1) : xnn_prod(x->s, axis, x->nd), in = N->opset >= 13 ? xnn_prod(x->s, axis + 1, x->nd) : 1, out = n && in ? x->n / (n * in) : 0;
     for (uint64_t i = 0; i < out; i++) for (uint64_t j = 0; j < in; j++) {
@@ -398,7 +398,7 @@ static int xnn_concat(Xnn *N, const XnnNode *q, XnnT *o) {
     return 0;
 }
 static int xnn_split(Xnn *N, const XnnNode *q) {
-    const XnnT *x = xnn_in(N, q, 0); uint32_t axis; int64_t v[XNN_LIST], at = 0; if (!x || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis) || q->nout > XNN_LIST) return N->c->code ? -1 : x_no(N->c, VU_E_UNSUPPORTED, "step %u of the network cuts into too many pieces", N->at);
+    const XnnT *x = xnn_in(N, q, 0); uint32_t axis = 0; int64_t v[XNN_LIST], at = 0; if (!x || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis) || q->nout > XNN_LIST) return N->c->code ? -1 : x_no(N->c, VU_E_UNSUPPORTED, "step %u of the network cuts into too many pieces", N->at);
     const int64_t all = x->nd ? x->s[axis] : 1, each = (all + q->nout - 1) / q->nout; if (xnn_list(N, q, 1, "split", v) != (int)q->nout) for (uint32_t k = 0; k < q->nout; k++) { v[k] = all - at < each ? all - at : each; at += v[k]; }
     const uint64_t in = xnn_prod(x->s, axis + 1, x->nd), out = xnn_prod(x->s, 0, axis); at = 0;
     for (uint32_t k = 0; k < q->nout; k++) {
@@ -414,7 +414,7 @@ static const char *const xnn_folds[XNN_FOLDS] = {"ReduceMean", "ReduceSum", "Red
 static int xnn_fold(Xnn *N, const XnnNode *q, int how, const XnnT *x, int all, XnnT *o) {      /* all: over height and width (GlobalAveragePool ..) */
     int64_t v[XNN_LIST], s[XNN_DIMS] = {0}, w[XNN_DIMS] = {0}, st[XNN_DIMS], at[XNN_DIMS] = {0}; uint8_t gone[XNN_DIMS] = {0}; int n = all ? 0 : xnn_list(N, q, 1, "axes", v); const int keep = all || xnn_whole(q, "keepdims", 1) != 0; uint32_t nd = 0;
     if (all) for (uint32_t k = 2; k < x->nd; k++) gone[k] = 1; else if (n <= 0 && !xnn_whole(q, "noop_with_empty_axes", 0)) memset(gone, 1, sizeof gone);
-    for (int k = 0; k < n; k++) { uint32_t a; if (xnn_axis(N, v[k], x->nd, &a)) return -1; gone[a] = 1; }
+    for (int k = 0; k < n; k++) { uint32_t a = 0; if (xnn_axis(N, v[k], x->nd, &a)) return -1; gone[a] = 1; }
     for (uint32_t k = 0; k < x->nd; k++) { w[k] = gone[k] ? 1 : x->s[k]; if (!gone[k] || keep) s[nd++] = w[k]; }
     if (xnn_make(N, o, x->kind, nd, s)) return -1;
     if (!x->n) return x_no(N->c, VU_E_DATA, "step %u of the network has nothing to sum up", N->at);
@@ -426,7 +426,7 @@ static int xnn_fold(Xnn *N, const XnnNode *q, int how, const XnnT *x, int all, X
     free(r); return 0;
 }
 static int xnn_best(Xnn *N, const XnnNode *q, int least, XnnT *o) {    /* ArgMax, ArgMin */
-    const XnnT *x = xnn_in(N, q, 0); uint32_t axis, nd = 0; int64_t s[XNN_DIMS] = {0}; if (!x || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
+    const XnnT *x = xnn_in(N, q, 0); uint32_t axis = 0, nd = 0; int64_t s[XNN_DIMS] = {0}; if (!x || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
     const int keep = xnn_whole(q, "keepdims", 1) != 0, late = xnn_whole(q, "select_last_index", 0) != 0; for (uint32_t k = 0; k < x->nd; k++) if (k != axis || keep) s[nd++] = k == axis ? 1 : x->s[k];
     if (xnn_make(N, o, 2, nd, s)) return -1;
     const uint64_t in = xnn_prod(x->s, axis + 1, x->nd), n = x->nd ? (uint64_t)x->s[axis] : 1, out = n && in ? x->n / (n * in) : 0;
@@ -434,7 +434,7 @@ static int xnn_best(Xnn *N, const XnnNode *q, int least, XnnT *o) {    /* ArgMax
     return 0;
 }
 static int xnn_top(Xnn *N, const XnnNode *q) {                       /* TopK: values and places */
-    const XnnT *x = xnn_in(N, q, 0), *kt = xnn_in(N, q, 1); uint32_t axis; if (!x || xnn_axis(N, xnn_whole(q, "axis", -1), x->nd, &axis) || q->nout < 2) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
+    const XnnT *x = xnn_in(N, q, 0), *kt = xnn_in(N, q, 1); uint32_t axis = 0; if (!x || xnn_axis(N, xnn_whole(q, "axis", -1), x->nd, &axis) || q->nout < 2) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
     const int64_t many = kt && kt->n ? xnn_int(kt, 0) : xnn_whole(q, "k", 1), n = x->nd ? x->s[axis] : 1; const int up = !xnn_whole(q, "largest", 1); if (many < 0 || many > n) return x_no(N->c, VU_E_DATA, "step %u of the network wants more numbers than there are", N->at);
     int64_t s[XNN_DIMS]; memcpy(s, x->s, sizeof s); s[axis] = many; XnnT v, p; if (xnn_make(N, &v, x->kind, x->nd, s)) return -1; if (xnn_make(N, &p, 2, x->nd, s)) { xnn_drop(N, &v); return -1; }
     const uint64_t in = xnn_prod(s, axis + 1, x->nd), out = xnn_prod(s, 0, axis); XeaKey *w = (XeaKey *)malloc(((size_t)n + 1) * sizeof *w); if (!w) { xnn_drop(N, &v); xnn_drop(N, &p); return x_big(N->c); }
@@ -453,7 +453,7 @@ static int xnn_slice(Xnn *N, const XnnNode *q, XnnT *o) {
     const int n = xnn_list(N, q, 1, "starts", a), n2 = xnn_list(N, q, 2, "ends", b), n3 = xnn_list(N, q, 3, "axes", ax), n4 = xnn_list(N, q, 4, "steps", st); if (n < 0 || n2 != n || (n3 >= 0 && n3 != n) || (n4 >= 0 && n4 != n)) return x_no(N->c, VU_E_DATA, "step %u of the network cuts something that makes no sense", N->at);
     for (uint32_t k = x->nd; k-- > 0;) { by[k] = 1; s[k] = x->s[k]; m[k] = z; z *= x->s[k]; }
     for (int k = 0; k < n; k++) {
-        uint32_t d; if (xnn_axis(N, n3 >= 0 ? ax[k] : k, x->nd, &d)) return -1;
+        uint32_t d = 0; if (xnn_axis(N, n3 >= 0 ? ax[k] : k, x->nd, &d)) return -1;
         const int64_t w = x->s[d], t = n4 >= 0 ? st[k] : 1; if (!t || t < -(1 << 30) || t > 1 << 30) return x_no(N->c, VU_E_DATA, "step %u of the network cuts something that makes no sense", N->at);
         int64_t lo = a[k] < 0 ? (a[k] < -w ? 0 : a[k] + w) : a[k], hi = b[k] < 0 ? (b[k] < -w ? -1 : b[k] + w) : b[k];
         if (t > 0) { if (lo < 0) lo = 0; if (lo > w) lo = w; if (hi < 0) hi = 0; if (hi > w) hi = w; s[d] = hi > lo ? (hi - lo + t - 1) / t : 0; } else { if (lo < 0) lo = 0; if (lo > w - 1) lo = w - 1; if (hi > w - 1) hi = w - 1; s[d] = lo > hi ? (lo - hi - t - 1) / -t : 0; }
@@ -472,7 +472,7 @@ static int xnn_expand(Xnn *N, const XnnT *x, uint32_t nd, const int64_t *s, XnnT
     return 0;
 }
 static int xnn_gather(Xnn *N, const XnnNode *q, int each, XnnT *o) { /* Gather; each: GatherElements */
-    const XnnT *x = xnn_in(N, q, 0), *w = xnn_in(N, q, 1); uint32_t axis, nd = 0; int64_t s[2 * XNN_DIMS] = {0}; if (!x || !w || w->kind != 2 || !x->nd || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
+    const XnnT *x = xnn_in(N, q, 0), *w = xnn_in(N, q, 1); uint32_t axis = 0, nd = 0; int64_t s[2 * XNN_DIMS] = {0}; if (!x || !w || w->kind != 2 || !x->nd || xnn_axis(N, xnn_whole(q, "axis", 0), x->nd, &axis)) return N->c->code ? -1 : x_no(N->c, VU_E_DATA, "step %u of the network has nothing to work with", N->at);
     const int64_t size = x->s[axis]; for (uint64_t k = 0; k < w->n; k++) if (w->i[k] < -size || w->i[k] >= size) return x_no(N->c, VU_E_DATA, "step %u of the network looks for a place that is not there", N->at);
     if (each) {
         int64_t st[XNN_DIMS], at[XNN_DIMS] = {0}, m = 1; if (w->nd != x->nd) return x_no(N->c, VU_E_DATA, "step %u of the network: the places do not fit", N->at);
@@ -503,7 +503,7 @@ static int xnn_pad(Xnn *N, const XnnNode *q, XnnT *o) {
     int n = xnn_list(N, q, 1, "pads", p); const int n3 = N->opset >= 18 ? xnn_list(N, q, 3, "axes", ax) : -1; if (n < 0 && N->opset < 2) n = xnn_list(N, q, 9, "paddings", p);
     const int many = n3 >= 0 ? n3 : (int)x->nd; if (n != 2 * many) return x_no(N->c, VU_E_DATA, "step %u of the network: the borders do not fit", N->at);
     xnn_attr(q, "mode", &a); const int way = !a.have || xnn_is(a.s, "constant") ? 0 : xnn_is(a.s, "edge") ? 1 : xnn_is(a.s, "reflect") ? 2 : 3; if (way == 3) return x_no(N->c, VU_E_UNSUPPORTED, "step %u of the network has a border that is not known here", N->at);
-    memcpy(s, x->s, sizeof s); for (int k = 0; k < many; k++) { uint32_t d; if (xnn_axis(N, n3 >= 0 ? ax[k] : k, x->nd, &d)) return -1; if (llabs(p[k]) > 1 << 24 || llabs(p[k + many]) > 1 << 24) return x_no(N->c, VU_E_DATA, "step %u of the network: the borders do not fit", N->at); lo[d] = p[k]; s[d] += p[k] + p[k + many]; }
+    memcpy(s, x->s, sizeof s); for (int k = 0; k < many; k++) { uint32_t d = 0; if (xnn_axis(N, n3 >= 0 ? ax[k] : k, x->nd, &d)) return -1; if (llabs(p[k]) > 1 << 24 || llabs(p[k + many]) > 1 << 24) return x_no(N->c, VU_E_DATA, "step %u of the network: the borders do not fit", N->at); lo[d] = p[k]; s[d] += p[k] + p[k + many]; }
     for (uint32_t k = x->nd; k-- > 0;) { st[k] = m; m *= x->s[k]; if (way && !x->s[k]) return x_no(N->c, VU_E_DATA, "step %u of the network: the borders do not fit", N->at); }
     if (xnn_make(N, o, x->kind, x->nd, s)) return -1;
     const double nil = v && v->n ? xnn_num(v, 0) : (double)xnn_part(q, "value", 0); uint64_t k = 0;
@@ -600,7 +600,7 @@ static int xnn_known(XnnName op) {
     return 0;
 }
 static int xnn_shapes(Xnn *N, const XnnNode *q, const XnnT *x, XnnT *o) {     /* the same numbers with other dimensions */
-    int64_t v[XNN_LIST], s[XNN_LIST] = {0}; uint32_t nd = 0, axis;
+    int64_t v[XNN_LIST], s[XNN_LIST] = {0}; uint32_t nd = 0, axis = 0;
     if (xnn_is(q->op, "Reshape")) {
         const int n = xnn_list(N, q, 1, "shape", v), nil = xnn_whole(q, "allowzero", 0) != 0; int left = -1; uint64_t have = 1; if (n < 0 || n > XNN_DIMS) return x_no(N->c, VU_E_DATA, "step %u of the network has no shape", N->at);
         for (int k = 0; k < n; k++) { if (v[k] == -1 && left < 0) { left = k; s[k] = 1; continue; } s[k] = v[k] || nil ? v[k] : k < (int)x->nd ? x->s[k] : -1; if (s[k] < 0) return x_no(N->c, VU_E_DATA, "step %u of the network has no shape", N->at); have *= (uint64_t)s[k]; }

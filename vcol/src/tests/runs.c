@@ -20,6 +20,7 @@ static void again_make(Again *a, uint64_t rows, uint64_t different, int near) {
 }
 static void again_free(Again *a) { w5b_keep_free(&a->keep); part_free_(&a->p); }
 static uint64_t size_of(void) { FILE *f = fopen(path, "rb"); if (!f) return 0; fseek(f, 0, SEEK_END); const long n = ftell(f); fclose(f); return (uint64_t)n; }
+static W5Write one_image(void) { W5Write w = how(); w.partition_rows = 1ull << 31; return w; }      /* what is counted here are the columns of one image */
 static uint32_t shared(void) {                                         /* how many columns are in runs */
     V5cFile *f = v5c_open(path, 0, 0, 2 | V5C_KNOWS, er, sizeof er);
     V5cCol c; uint32_t n = 0;
@@ -36,7 +37,7 @@ static void one(uint64_t round) {
     const uint64_t rows = 600 + rng() % 600;
     again_make(&a, rows, 100 + rng() % 200, (int)(round % 2));
     W5In in[4] = {a.in[0], a.in[1], a.in[2], ints("id", a.p.id, rows)};
-    W5Write w = how();
+    W5Write w = one_image();
     snprintf(what, sizeof what, "round %llu", (unsigned long long)round);
     w.no_sharing = 1; remove(path);
     CHECK(!w5_write(path, in, 4, &w, er, sizeof er), "%s: %s", what, er);
@@ -66,7 +67,7 @@ static void one(uint64_t round) {
     }
     CHECK(both(what, NULL) == 1, "%s", what);
     /* changed and written again, it is still the same */
-    w = how(); w.no_sharing = -1;
+    w = one_image(); w.no_sharing = -1;
     CHECK(!w5_delete(path, 7, 5, &w, er, sizeof er) && !w5_compact(path, &w, er, sizeof er), "%s: %s", what, er);
     for (uint64_t k = 7; k < 12; k++) for (int c = 0; c < 3; c++) free(want.r[k].text[c]);
     memmove(want.r + 7, want.r + 12, (want.n - 12) * sizeof(Row)); want.n -= 5;
@@ -105,7 +106,7 @@ static void broken(uint64_t many) {
 }
 /* versions of one big tree: the writer itself finds that sharing pays, and the file is smaller */
 static void versions(void) {
-    Set s; W5Keep keep = {0}; W5In in; W5Write w = how();
+    Set s; W5Keep keep = {0}; W5In in; W5Write w = one_image();
     uint64_t at[12], size[3];
     set_make(&s, 12, 30000, 0, 0, 0, 0);
     for (int r = 0; r < 12; r++) { at[r] = 0; while (s.ends[at[r]] - (at[r] ? s.ends[at[r] - 1] : 0) < 5000 && at[r] < 11) at[r]++; }

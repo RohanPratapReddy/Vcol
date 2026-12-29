@@ -98,6 +98,7 @@
 #include "utils/graphs/text.c"                       /* trees, graphs and state machines from JSON */
 #include "utils/graphs/disasm.c"                     /* code from JSON and from what dis lists; its listing */
 #include "table/convert.c"
+#include "table/parts.c"                              /* large tables in pieces, and cleaning only some of them */
 #include "table/card.c"                               /* columns into the memory of a graphics card */
 #include "table/arrow.c"                              /* trees and graphs as Arrow arrays */
 #include "utils/graphs/files.c"                      /* trees and graphs from the files of other programs, and back */

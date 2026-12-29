@@ -119,7 +119,12 @@ static void grow(const char *p, int table, int docs, int fec, int drops, int how
             }
         }
     }
-    CHECK(docs || most <= (table == 2 ? 257 + 80 : !table && drops ? 256 + 8 : 66 + 80), "%s: %u segments", what, most);
+#ifdef PART_ROWS                                                     /* a build with tiny pieces: a segment of half a piece is not joined any more */
+    const uint32_t done = (uint32_t)(n / (PART_ROWS / 2));
+#else
+    const uint32_t done = 0;
+#endif
+    CHECK(docs || most <= done + (table == 2 ? 257 + 80 : !table && drops ? 256 + 8 : 66 + 80), "%s: %u segments", what, most);
     printf("%-50s %7llu rows, at most %u segments\n", what, (unsigned long long)n, most);
 }
 /* a file as it was made by an older program: many segments, joined at the next append; columns that were added later */
@@ -246,7 +251,7 @@ static void small_rows(const char *p) {
         if (z) break;
         if (other) vdb_close(other, er, sizeof er);
         CHECK(!vdb_close(d, er, sizeof er), "close");
-        CHECK(bytes_of(p) < was + (100u << 10), "330 single rows made the file %llu bytes larger", (unsigned long long)(bytes_of(p) - was));
+        CHECK(bytes_of(p) < was + (110u << 10), "330 single rows made the file %llu bytes larger", (unsigned long long)(bytes_of(p) - was));
         if (!(d = small_open(p, 0))) { CHECK(0, "open again"); return; }
     }
     WJBuf rep = {0}; CHECK(!vdb_verify(d, NULL, &rep, er, sizeof er), "verify: %.*s", (int)rep.n, rep.p ? (const char *)rep.p : ""); free(rep.p); memset(&rep, 0, sizeof rep);

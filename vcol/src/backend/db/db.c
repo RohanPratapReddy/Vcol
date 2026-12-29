@@ -30,6 +30,7 @@ typedef int vdb_part_of_vcol_c;
 #define VWL_SMALL (1ull << 20)                                       /* larger changes go straight to the file */
 
 typedef struct { uint64_t off; uint32_t n, crc; int dirty; } VrPage;
+#define VT_PLACE 4096u                                               /* a wiped range of so many bytes is used again */
 #define VR_SPANS 256                                                 /* dead ranges in a page */
 typedef struct { uint64_t off, len; W5Page page; } VrSpan;
 struct VRules;
@@ -750,6 +751,7 @@ static void vr_head_member(VrTab *t, const char *key, const char *val, uint64_t 
     free(o.p);
 }
 static int vt_wiped(int fd, const VrSpan *g);
+static int vt_repl(const char *file);
 static void vr_gone(VReg *r, uint64_t off, uint64_t len) {
     r->freed += len;
     if (!len) return;
@@ -1298,7 +1300,7 @@ static void vt_erase(VTx *x, int old_wal) {
     }
     for (uint32_t k = 0; k < r->ngone && !bad; k++) {
         VrSpan g;
-        if (r->gone[k].off < keep) x->left = 1;
+        if (r->gone[k].off < keep && !vt_wiped(r->fd, &r->gone[k])) x->left = 1;
         if (vt_free_part(&r->gone[k], keep, &g) && !vt_part_wiped(r->fd, &g, r->gone[k].off >= keep)) { bad = vt_wipe(r->fd, g.off, g.len); did = 1; }
     }
     if ((did && v9_fsync(r->fd)) || bad) x->left = 1;
@@ -1435,7 +1437,14 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     for (uint32_t k = 0, step = r->ngone > 16 ? r->ngone / 16 : 1; k < r->ngone && !wiped; k += step) wiped = vt_wiped(r->fd, &r->gone[k]);
     if (wiped) {
         uint32_t m = 0;
-        for (uint32_t k = 0; k < r->ngone; k++) if (!vt_wiped(r->fd, &r->gone[k])) r->gone[m++] = r->gone[k];
+        const int copied = vt_repl(x->file);
+        int free_ = 0;                                               /* the one before is wiped */
+        for (uint32_t k = 0; k < r->ngone; k++) {                    /* a wiped place of some size stays in the list: vt_place uses it again. Neighbours become one */
+            const int w = vt_wiped(r->fd, &r->gone[k]);
+            if (w && (copied || r->gone[k].len < VT_PLACE)) continue;
+            if (w && free_ && r->gone[m - 1].off + r->gone[m - 1].len == r->gone[k].off) { r->gone[m - 1].len += r->gone[k].len; memset(&r->gone[m - 1].page, 0, sizeof r->gone->page); continue; }
+            r->gone[m++] = r->gone[k]; free_ = w;
+        }
         r->ngone = m;
     }
     uint64_t salt = 0, was = r->salt;
@@ -1635,6 +1644,52 @@ static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen) {
 }
 
 /* ---- staging */
+static int vt_repl(const char *file) { V9Stat st; char *p = vu_join(file, ".repl"); const int yes = !v9_stat(p, &st); free(p); return yes; }      /* replicas get what is appended, and nothing else */
+/* A place for len bytes in a dead range that is wiped: no state on the disk names it, and nobody reads it (vt_erase). -> 1: it is at *off, and the range is not in the list any more. A crash leaves
+ * the state on the disk, which still calls it dead: its first bytes are on the disk before the others, so that it does not pass for wiped */
+static int vt_place(VTx *x, const uint8_t *p, uint64_t len, uint64_t *off, char *err, size_t errlen) {
+    VReg *r = x->r;
+    if (x->live || r->plain || len < 4096 || !r->ngone || vt_repl(x->file)) return 0;
+    const uint64_t to = len >= PART_ALIGN ? PART_PAGE : 8;
+    uint32_t best = r->ngone;
+    for (uint32_t k = 0; k < r->ngone; k++) {
+        const VrSpan *g = &r->gone[k]; const uint64_t pad = (to - g->off % to) % to;
+        if (g->off % 8 || g->len < pad + len || (best < r->ngone && r->gone[best].len <= g->len) || !vt_wiped(r->fd, g)) continue;
+        best = k;
+    }
+    if (best == r->ngone) return 0;
+    const VrSpan g = r->gone[best];
+    const uint64_t pad = (to - g.off % to) % to, at = g.off + pad, end = at + len + (8 - len % 8) % 8;
+    {                                                                /* only zeros: else something is wrong with it, and it stays dead */
+        uint8_t *b = (uint8_t *)edit_xmalloc(1 << 20);
+        int bad = 0;
+        for (uint64_t q = g.off; q < g.off + g.len && !bad; q += 1 << 20) {
+            const uint64_t n = g.off + g.len - q < 1 << 20 ? g.off + g.len - q : 1 << 20;
+            bad = fec_read_all(r->fd, b, n, q) != 0 || b[0] || (n > 1 && memcmp(b, b + 1, n - 1));
+        }
+        free(b);
+        if (bad) return 0;
+    }
+    static const uint8_t mark[8] = {255, 255, 255, 255, 255, 255, 255, 255};
+    if ((pad ? wall(r->fd, mark, 8, g.off) : wall(r->fd, p, 4096, at)) || v9_fsync(r->fd) || wall(r->fd, p, len, at)) { VU_SYS(x->file); return -1; }
+    const int tail = end < g.off + g.len;
+    if (pad && tail) { r->gone = (VrSpan *)conv_xrealloc(r->gone, ((size_t)r->ngone + 1) * sizeof *r->gone); memmove(&r->gone[best + 1], &r->gone[best], (size_t)(r->ngone++ - best) * sizeof *r->gone); }
+    else if (!pad && !tail) memmove(&r->gone[best], &r->gone[best + 1], (size_t)(--r->ngone - best) * sizeof *r->gone);
+    if (pad) r->gone[best++] = (VrSpan){.off = g.off, .len = pad};
+    if (tail) r->gone[best] = (VrSpan){.off = end, .len = g.off + g.len - end};
+    *off = at;
+    return 1;
+}
+/* the bytes of a segment: in a wiped place, or at the end. Large ones begin at a page */
+static int vt_put(VTx *x, const uint8_t *p, uint64_t len, uint64_t *off, char *err, size_t errlen) {
+    static const uint8_t zero[PART_PAGE] = {0};
+    const int in = vt_place(x, p, len, off, err, errlen);
+    if (in) return in < 0 ? VU_E_IO : VU_OK;
+    const uint64_t pad = len >= PART_ALIGN ? (PART_PAGE - x->pos % PART_PAGE) % PART_PAGE : 0;
+    if ((pad && wall(x->r->fd, zero, pad, x->pos)) || vr_put(x->r->fd, &(uint64_t){x->pos + pad}, p, len, off)) return VU_SYS(x->file);
+    x->pos = *off + len;
+    return VU_OK;
+}
 static void vt_listed(VReg *r, const W5Seg *s) {                     /* a plain file has one list for all tables */
     if (!r->plain) return;
     r->all = (W5Seg *)conv_xrealloc(r->all, ((size_t)r->nall + 1) * sizeof *r->all);
@@ -1658,7 +1713,7 @@ static int vt_put_file(VTx *x, VrDb *d, VrTab *t, const char *file, W5Seg s, int
             memcpy(h + 4, &c, 4);
             if (wall(x->r->walfd, h, VWL_REC, x->wal_pos) || wall(x->r->walfd, g, VWL_SEG, x->wal_pos + VWL_REC) || wall(x->r->walfd, m.p, len, x->wal_pos + VWL_REC + VWL_SEG) || wall(x->r->walfd, z, pad, x->wal_pos + VWL_REC + n)) rc = VU_SYS(x->file);
             else { s.off = x->wal_pos + VWL_REC + VWL_SEG; s.reserved = 1; x->wal_pos += VWL_REC + n + pad; x->wal_crc = c; t->staged++; }
-        } else if (!(rc = vt_ready(x, err, errlen))) { if (vr_put(x->r->fd, &x->pos, m.p, len, &s.off)) rc = VU_SYS(x->file); s.reserved = 0; }
+        } else if (!(rc = vt_ready(x, err, errlen))) { rc = vt_put(x, m.p, len, &s.off, err, errlen); s.reserved = 0; }
     }
     unmap(&m);
     if (!rc) { s.table = t->in_file; t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 2) * sizeof *t->seg); t->seg[t->nseg++] = s; t->live += len; vt_listed(x->r, &s); }
@@ -1708,7 +1763,9 @@ static int vt_replace(const char *path, const char *tmp, char *err, size_t errle
         t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)st.nseg + 2) * sizeof *t->seg);
         for (uint32_t k = 0; k < st.nseg && !rc; k++) {
             W5Seg s = st.seg[k];
-            if (vr_put(x->r->fd, &x->pos, m.p + s.off, s.len, &s.off)) rc = VU_SYS(x->file);
+            uint64_t at = 0;
+            rc = vt_put(x, m.p + s.off, s.len, &at, err, errlen);
+            s.off = at;
             s.reserved = 0; memset(&s.page, 0, sizeof s.page);
             s.table = t->in_file; vt_listed(x->r, &s);
             t->seg[t->nseg++] = s; t->live += s.len;
@@ -1749,6 +1806,38 @@ static int vt_join(const char *path, const uint8_t *gone, uint32_t nseg, const u
     if (vt_tidies) { t->dirty = d->dirty = 1; d->pg[t->page].dirty = 1; vt_tx->r->pg[d->page].dirty = 1; vt_tx->touched = 1; }      /* the same rows in other places: no new generation, as in vt_to_file, which follows */
     else { vt_touch(vt_tx, d, t); if (log && vt_to_file(vt_tx, err, errlen)) return -1; }
     return vr_segs_ok(vt_tx->r, t, err, errlen) ? -1 : 0;
+}
+/* the table is made of these: old segments, which stay where they are, and new images (table/parts.c). The caller has settled the table: nothing of it is in the WAL */
+static int vt_parts(const char *path, const PartAt *p, uint32_t n, const Files *f, uint64_t rows, char *err, size_t errlen) {
+    VrDb *d; VrTab *t;
+    if (vt_need_tx(path, &d, &t, err, errlen) || vt_to_file(vt_tx, err, errlen)) return -1;
+    VTx *x = vt_tx;
+    const uint32_t nwas = t->nseg;
+    W5Seg *was = (W5Seg *)edit_xmalloc(((size_t)nwas + 1) * sizeof *was);
+    uint8_t *stays = (uint8_t *)edit_xcalloc((size_t)nwas + 1);
+    memcpy(was, t->seg, (size_t)nwas * sizeof *was);
+    int rc = 0;
+    for (uint32_t k = 0; k < n && !rc; k++) {
+        if (p[k].file >= 0) continue;
+        uint32_t q = 0;
+        while (q < nwas && (was[q].off != p[k].s.off || was[q].reserved || was[q].flags)) q++;
+        if (q == nwas || stays[q]) rc = edit_fail(err, errlen, "the segments of the table are not those that were read"); else stays[q] = 1;
+    }
+    if (!rc) {
+        for (uint32_t q = 0; q < nwas; q++) if (!stays[q]) { if (!was[q].reserved) vr_gone(x->r, was[q].off, was[q].len); t->live -= was[q].len; }
+        t->nseg = 0;
+    }
+    for (uint32_t k = 0; k < n && !rc; k++) {
+        if (p[k].file >= 0) { rc = vt_put_file(x, d, t, f->p[p[k].file], p[k].s, 0, err, errlen); continue; }
+        uint32_t q = 0;
+        while (was[q].off != p[k].s.off || !stays[q]) q++;
+        was[q].row_start = p[k].s.row_start;                         /* its page of the list is written again where this is another number (segs_save) */
+        t->seg = (W5Seg *)conv_xrealloc(t->seg, ((size_t)t->nseg + 2) * sizeof *t->seg); t->seg[t->nseg++] = was[q];
+    }
+    if (!rc) { t->rows = rows; t->ngroups = 1; vt_touch(x, d, t); rc = vr_segs_ok(x->r, t, err, errlen); }
+    free(was); free(stays);
+    if (rc) { vt_undo(path); return -1; }
+    return 0;
 }
 static int vt_logged(const char *path) { return vt_inside(path) && !vt_tx->to_file && vt_tx->r->walfd >= 0; }
 static int vt_settle(const char *path, W5Many **sp, char *err, size_t errlen) {
@@ -2964,7 +3053,7 @@ static int vt_write(const char *path, const W5In *in, uint32_t n, const W5Write 
     char *tmp = tmp_name(path, "whole");
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
     w.versioned = 0;
-    int rc = write_in(tmp, in, n, &w, err, errlen);
+    int rc = lists_of(path) ? write_in(tmp, in, n, &w, err, errlen) : parts_new(tmp, in, n, &w, NULL, 0, NULL, err, errlen);
     if (!rc) rc = vt_adopt(path, tmp, err, errlen);
     v9_unlink(tmp);                                                  /* gone already when all went well */
     free(tmp);
@@ -2981,10 +3070,11 @@ static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write 
     W5Write w = *given;
     if (vt_opts(path, &w, err, errlen)) return -1;
     w.versioned = 0;                                                 /* there is nothing before the first rows */
-    char *tmp = tmp_name(path, "first");
-    if (!tmp) return edit_fail(err, errlen, "no random bytes");
+    Files f = {0};
     W5Lock l;
-    int rc = write_in(tmp, in, n, &w, err, errlen), late = 0;
+    int rc = 0, late = 0;
+    if (!lists_of(path)) rc = parts_write(path, in, n, &w, NULL, 0, 0, NULL, PART_DECIDE, &f, err, errlen);
+    else { char *one = files_new(&f, path, "first", 0, 0, 0, in[0].rows); rc = one ? write_in(one, in, n, &w, err, errlen) : edit_fail(err, errlen, "no random bytes"); }
     if (!rc && !(rc = vt_enter(path, &l, err, errlen))) {
         VrDb *d; VrTab *t;
         rc = vt_need_tx(path, &d, &t, err, errlen);
@@ -3001,16 +3091,14 @@ static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write 
             for (uint32_t k = 0; k < cp->n && !rc; k++) { VuField f; vu_in_field(&in[k], &f); if (f.name_len != c.f[k].name_len || memcmp(f.name, c.f[k].name, f.name_len) || !vu_same_type(&f, &c.f[k])) rc = VT_NO(VU_E_SCHEMA, "column %u of table '%s' is '%s' of type %s, not '%.*s' of type %s", k, t->name, c.f[k].name, c.f[k].type, (int)f.name_len, f.name, f.type); vu_field_done(&f); }
             vu_schema_free(&c);
             if (!rc) { vt_schema_in(in, n, &c); rc = vt_fit(r, &c, err, errlen); vu_schema_free(&c); }
-            uint64_t zero = 0, rows = in[0].rows;
-            const char *f = tmp;
-            if (!rc) rc = vt_append(path, &f, &zero, &rows, NULL, NULL, 1, 1, rows, NULL, err, errlen);
+            if (!rc) rc = vt_append(path, (const char *const *)f.p, f.first, f.rows, NULL, NULL, f.n, 1, in[0].rows, NULL, err, errlen);
             if (!rc && t->parent == VR_NONE) { WJDoc j; int64_t o = vt_json(t, &j), has = ov_get(&j, o, "columns"); wj_free(&j); if (has >= 0) { if (!(rc = vt_to_file(x, err, errlen))) vt_declare(t, NULL); } }
             if (!rc) rc = vt_rules(x->r, t, &r, err, errlen);
             if (!rc) rc = vt_all_ok(x, d, t, r, 1, err, errlen);
         }
         rc = vt_leave(&l, rc, err, errlen);
     }
-    v9_unlink(tmp); free(tmp);
+    files_free(&f);
     if (!rc && !late) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows);
     return rc ? -1 : late;
 }
@@ -5052,8 +5140,8 @@ static int vg_saw(Vdb *d, const char *db, const char *table, VMerge *g, char *er
 }
 static int vg_kept_ids(const W5Many *s) {                             /* a fold that kept the ids says so in the first segment */
     IdMap m; char e[8];
-    int yes = !ids_open(s, &m, e, sizeof e) && m.runs;
-    if (m.first) ids_free(&m);
+    int yes = !ids_open(s, &m, e, sizeof e) && m.said;
+    ids_free(&m);
     return yes;
 }
 /* the changes of this transaction to that table, with the row numbers of the table as it is now. now[k]: the operations of change k. Under the lock, before anything is written */

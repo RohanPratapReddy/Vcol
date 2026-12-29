@@ -33,7 +33,7 @@ static int rows_read(W5Many *s, Rows *o, int orders) {
         }
         w5v_free(&v);
     }
-    if (!orders) return 0;
+    if (!orders || w5set_nfiles(s) > 1) return 0;                    /* the orders are read from the one image a small table has */
     W5R *r = w5set_file(s, 0, NULL);
     W5Tree t; W5Graph g; W5Machine m;
     const uint8_t *nm; uint32_t nl;
@@ -77,6 +77,9 @@ static int rows_same(const Rows *a, const Rows *b, int orders, char *why, size_t
         for (int c = 0; c < 3; c++) {
             const char *x = a->r[k].text[c], *y = b->r[k].text[c];
             if (!x != !y || (x && strcmp(x, y))) { snprintf(why, n, "row %llu, column %d:\n  %.300s\n  %.300s", (unsigned long long)k, c, x ? x : "null", y ? y : "null"); return 0; }
+#ifdef PART_ROWS                                                     /* a build with tiny pieces: 0 is a row of a table in several, where the order was not read */
+            if (!a->r[k].order[c] || !b->r[k].order[c]) continue;
+#endif
             if (orders && a->r[k].order[c] != b->r[k].order[c]) { snprintf(why, n, "row %llu, column %d: the order", (unsigned long long)k, c); return 0; }
         }
     }

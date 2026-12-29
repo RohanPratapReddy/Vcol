@@ -478,7 +478,8 @@ static void t_types(char **files, int n) {
             W5Many *m = w5set_open_table(p, "main", t[from + k].name, 2, e, sizeof e);
             OK(m, "open %s", t[from + k].name);
             /* what a file of its own holds: a form that a type takes only when it is written is the same there */
-            const int bo = w5_write(one, t[from + k].in, t[from + k].n, &w, e, sizeof e);
+            W5Write alone = w; alone.partition_rows = 1ull << 31;      /* the checker reads one image */
+            const int bo = w5_write(one, t[from + k].in, t[from + k].n, &alone, e, sizeof e);
             if (!bo) OK(!t_checker(one), "the checker, %s alone", t[from + k].name);
             W5Many *o = bo ? NULL : w5set_open(one, 2, e, sizeof e);
             OK(o && t_same(m, o), "the values of %s", t[from + k].name);

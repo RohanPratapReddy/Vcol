@@ -379,6 +379,8 @@ static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entr
     uint64_t room = (uint64_t)t->nseg + 1;
     o->log = (OvLog *)box_xcalloc(room * sizeof *o->log);
     o->prows = o->nphys = s->prows;
+    uint32_t base = 0;                                               /* the segments before the first history image are the table that the history leads back from: one, or its pieces */
+    for (uint32_t k = 0; k < t->nseg && !base; k++) if (t->seg[k].flags == 2) base = k;
     uint8_t *seen = (uint8_t *)box_xcalloc(t->ngroups + 1);
     uint64_t noted = 0, first_rows = 0, last_ver = 0;
     for (uint32_t k = 0; k < t->nseg; k++) {
@@ -388,6 +390,7 @@ static int ov_open(W5Many *s, const W5Trailer *t, uint64_t version, int64_t entr
             int fresh = !seen[g->group];
             seen[g->group] = 1;
             if (!k) { if (g->group || g->row_start) { free(seen); return box_fail(err, errlen, "bad order of segments"); } first_rows = g->nrows; continue; }
+            if (k < base && !g->group) { if (g->row_start != first_rows) { free(seen); return box_fail(err, errlen, "bad order of segments"); } first_rows += g->nrows; continue; }      /* another piece of the same table */
             if (g->group && !fresh) continue;                        /* rows of another group: the segment of group 0 stands for them */
             if (g->group && g->row_start) { free(seen); return box_fail(err, errlen, "bad order of segments"); }
             e->kind = g->group ? OV_ADD : OV_APPEND; e->xr = OV_BASE; e->grp = g->group; e->n = g->nrows; e->phys = g->row_start; e->ver = noted;
@@ -851,49 +854,65 @@ int w5set_kept(W5Many *s, uint32_t col, uint64_t start, uint64_t count, uint8_t 
     return 0;
 }
 
-/* ---- row ids: given once, never used again. Without a record row k of the first data segment has id k */
-typedef struct { uint64_t *first, *n, runs, next; } IdMap;
+/* ---- row ids: given once, never used again */
+typedef struct { uint64_t *first, *n, runs, next, *after; int said; } IdMap;      /* the runs of ids of all stored rows. said: the first segment has a record */
+/* Every segment can have a record of its own: {the next id, runs of ids}. Without one its rows have the next ids there are. after[k]: the first id that is not given out behind segment k */
+static void ids_run(IdMap *m, uint64_t *cap, uint64_t first, uint64_t n) {
+    if (!n) return;
+    if (m->runs && m->first[m->runs - 1] + m->n[m->runs - 1] == first) { m->n[m->runs - 1] += n; return; }
+    if (m->runs == *cap) { *cap = *cap * 2 + 16; m->first = (uint64_t *)realloc(m->first, *cap * 8); m->n = (uint64_t *)realloc(m->n, *cap * 8); if (!m->first || !m->n) abort(); }
+    m->first[m->runs] = first; m->n[m->runs++] = n;
+}
+static inline void ids_free(IdMap *m) { free(m->first); free(m->n); free(m->after); memset(m, 0, sizeof *m); }
 static int ids_open(const W5Many *s, IdMap *m, char *err, size_t errlen) {
+    uint64_t cap = 0;
     memset(m, 0, sizeof *m);
-    const W5R *r = s->gf[0][0];
-    m->next = w5r_rows(r);
-    for (uint32_t q = 0; q < w5r_next(r); q++) {
-        const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fo; uint64_t dl;
-        w5r_ext(r, q, &nm, &nl, &c, &cr, &fo, &dt, &dl);
-        const int plain = rowids_raw(nm, nl, dl);
-        if (!plain && (nl != 11 || memcmp(nm, "vcol.rowids", 11))) continue;
-        uint64_t raw = plain ? dl : dl >= 16 ? box_g64(dt) : 0, total = 0;
-        if (raw < 24 || raw % 16 != 8 || raw > (1ull << 34) || (!plain && (dl - 8) < raw / 4096)) return edit_fail(err, errlen, "bad row id record");
-        uint64_t *b = (uint64_t *)edit_xmalloc(raw);
-        if (plain) memcpy(b, dt, raw);
-        else if (ZSTD_decompress(b, raw, dt + 8, dl - 8) != raw) { free(b); return edit_fail(err, errlen, "bad row id record"); }
-        m->next = b[0]; m->runs = (raw - 8) / 16;
-        m->first = (uint64_t *)edit_xmalloc(m->runs * 8); m->n = (uint64_t *)edit_xmalloc(m->runs * 8);
-        for (uint64_t k = 0; k < m->runs && total != UINT64_MAX; k++) {      /* a sum that runs over would fit again: UINT64_MAX is never the number of rows */
-            m->first[k] = b[1 + 2 * k]; m->n[k] = b[2 + 2 * k];
-            total = m->n[k] > w5r_rows(r) - total ? UINT64_MAX : total + m->n[k];
+    m->after = (uint64_t *)edit_xcalloc((s->gn[0] + 1ull) * 8);
+    for (uint32_t f = 0; f < s->gn[0]; f++) {
+        const W5R *r = w5set_at(s, 0, f, err, errlen);
+        if (!r) { ids_free(m); return -1; }
+        const uint64_t rows = w5r_rows(r);
+        int said = 0;
+        for (uint32_t q = 0; q < w5r_next(r) && !said; q++) {
+            const uint8_t *nm, *dt; uint32_t nl; int64_t c; int cr, fo; uint64_t dl;
+            w5r_ext(r, q, &nm, &nl, &c, &cr, &fo, &dt, &dl);
+            const int plain = rowids_raw(nm, nl, dl);
+            if (!plain && (nl != 11 || memcmp(nm, "vcol.rowids", 11))) continue;
+            uint64_t raw = plain ? dl : dl >= 16 ? box_g64(dt) : 0, total = 0;
+            if (raw < 24 || raw % 16 != 8 || raw > (1ull << 34) || (!plain && (dl - 8) < raw / 4096)) { ids_free(m); return edit_fail(err, errlen, "bad row id record"); }
+            uint64_t *b = (uint64_t *)edit_xmalloc(raw);
+            if (plain) memcpy(b, dt, raw);
+            else if (ZSTD_decompress(b, raw, dt + 8, dl - 8) != raw) { free(b); ids_free(m); return edit_fail(err, errlen, "bad row id record"); }
+            for (uint64_t k = 0; k < (raw - 8) / 16 && total != UINT64_MAX; k++) {      /* a sum that runs over would fit again: UINT64_MAX is never the number of rows */
+                const uint64_t n = b[2 + 2 * k];
+                total = n > rows - total ? UINT64_MAX : total + n;
+                if (total != UINT64_MAX) ids_run(m, &cap, b[1 + 2 * k], n);
+            }
+            if (b[0] > m->next) m->next = b[0];
+            free(b);
+            if (total != rows) { ids_free(m); return edit_fail(err, errlen, "bad row id record"); }
+            said = 1;
         }
-        free(b);
-        if (total != w5r_rows(r)) { free(m->first); free(m->n); memset(m, 0, sizeof *m); return edit_fail(err, errlen, "bad row id record"); }
-        return 0;
+        if (!said) { ids_run(m, &cap, m->next, rows); m->next += rows; }
+        if (!f) m->said = said;
+        m->after[f] = m->next;
     }
     return 0;
 }
-static inline void ids_free(IdMap *m) { free(m->first); free(m->n); }
 /* the ids of all rows a reader sees (malloc'ed); *next: the first id not given out */
 static uint64_t *ids_all(W5Many *s, uint64_t *next, char *err, size_t errlen) {
     IdMap m;
     if (ids_open(s, &m, err, errlen)) return NULL;
-    uint64_t n0 = w5r_rows(s->gf[0][0]), *base = NULL, *out = (uint64_t *)edit_xmalloc(s->rows * 8 + 8), at = 0;
-    if (m.runs) { base = (uint64_t *)edit_xmalloc(n0 * 8 + 8); for (uint64_t k = 0; k < m.runs; k++) for (uint64_t q = 0; q < m.n[k]; q++) base[at++] = m.first[k] + q; }
-    if (next) *next = m.next + (s->prows - n0);
+    uint64_t *base = (uint64_t *)edit_xmalloc(s->prows * 8 + 8), *out = (uint64_t *)edit_xmalloc(s->rows * 8 + 8), at = 0;
+    for (uint64_t k = 0; k < m.runs; k++) for (uint64_t q = 0; q < m.n[k] && at < s->prows; q++) base[at++] = m.first[k] + q;
+    if (at != s->prows) { free(base); free(out); ids_free(&m); edit_fail(err, errlen, "bad row id record"); return NULL; }
+    if (next) *next = m.next;
     const W5Over *o = s->ov;
     OvRun whole = {0, s->rows, 0};
     const OvRun *run = o ? o->run : &whole;
     for (uint64_t k = 0; k < (o ? o->nrun : 1); k++) {
         uint64_t p = run[k].phys, e = p + run[k].n, v = run[k].view;
-        for (; p < e && p < n0; p++) out[v++] = base ? base[p] : p;
-        for (; p < e && p < s->prows; p++) out[v++] = m.next + (p - n0);
+        for (; p < e && p < s->prows; p++) out[v++] = base[p];
         while (p < e) {                                              /* rows that are only in an image, which holds their ids */
             uint32_t g = 0;
             while (g < o->nghost && !(p >= o->ghost[g].phys && p < o->ghost[g].phys + o->ghost[g].n)) g++;
@@ -1677,7 +1696,7 @@ out:
     free(want); free(again); free(rf.p); free(runs.p); w5b_keep_free(&runs.keep); in_free(&l); free(meta.p); pack_free(&pk); w5set_close(h);
     return rc;
 }
-/* writes the table *sp shows again as one segment, with the history that is still wanted after it. forget: versions below it are dropped (0: none).
+/* writes the table *sp shows again as one segment (a large one as pieces, table/parts.c), with the history that is still wanted after it. forget: versions below it are dropped (0: none).
    deep: 0, or write all history again, packed, with at most this many differences in a row. The caller holds the lock; *sp is closed */
 static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen) {
     W5Write own = *given;
@@ -1692,7 +1711,8 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     Files f = {0};
     uint64_t *order = NULL, *ids = NULL;
     char *tmp = NULL;
-    uint8_t *idrec = NULL;
+    uint64_t next = 0;
+    int need = 0;
     WJBuf sc = {0};
     int rc = -1, scopes = 0, tail;
     uint8_t pct = given->fec_pct ? given->fec_pct : w5_fec_pct(path);
@@ -1704,6 +1724,9 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     if (o) scopes = scopes_text(s, &sc);
     tail = scopes || (o && first < o->nlog);
     if (w5_name_from && tail) { edit_fail(err, errlen, "a table with versions or scopes keeps the names of its columns: drop them first"); goto out; }
+    if (!scopes) sc.n = 0;                                           /* "{}" is not worth an image */
+    if (!deep && (rc = parts_fold(path, sp, given, first, tail, &sc, &head, pct, err, errlen)) != 1) goto out;      /* only the pieces that have old values */
+    rc = -1;
     if (all_specs(s, &cols, &n, &keep, err, errlen) || edit_gather(s, &k, err, errlen)) goto out;
     for (uint32_t i = 0; w5_name_from && i < n; i++) if (cols[i].name_len == strlen(w5_name_from) && !memcmp(cols[i].name, w5_name_from, cols[i].name_len)) { cols[i].name = (const uint8_t *)w5_name_to; cols[i].name_len = (uint32_t)strlen(w5_name_to); break; }
     if (o && k.order && w5set_nfiles(s) == 1) {                      /* a sorted table without some rows: the order of the others, numbered again */
@@ -1723,35 +1746,14 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     if ((tail || stamped) && !given->cluster_by && !k.order) w.cluster_by = NULL;
     if (tail || stamped || (vt_is(path) && (!w.cluster_by || (k.order && !given->cluster_by)))) {      /* in a database file always: other writers find their rows by these ids */
         /* history counts rows as they stand: the table is not sorted again */
-        uint64_t next, runs = 0;
         if (!(ids = ids_all(s, &next, err, errlen))) goto out;
-        uint64_t *b = (uint64_t *)edit_xmalloc(s->rows * 16 + 8);
-        b[0] = next;
-        for (uint64_t q = 0; q < s->rows; q++) { if (runs && b[2 * runs - 1] + b[2 * runs] == ids[q]) b[2 * runs]++; else { runs++; b[2 * runs - 1] = ids[q]; b[2 * runs] = 1; } }
-        uint64_t raw = 8 + 16 * runs;
-        size_t cap = ZSTD_compressBound(raw), z = 0;
-        if (w.safe) idrec = (uint8_t *)b;                            /* the safe class: nothing is compressed */
-        else {
-            idrec = (uint8_t *)edit_xmalloc(cap + 8);
-            memcpy(idrec, &raw, 8);
-            z = ZSTD_compress(idrec + 8, cap, b, raw, 3);
-            free(b);
-        }
-        if (ZSTD_isError(z)) { edit_fail(err, errlen, "zstd: %s", ZSTD_getErrorName(z)); goto out; }
-        W5Ext *x = (W5Ext *)kalloc(&keep, (w.next + 1) * sizeof *x);
-        if (w.next) memcpy(x, w.ext, w.next * sizeof *x);
-        x[w.next] = w.safe ? (W5Ext){(const uint8_t *)"vcol.rowids.raw", 15, -1, 0, 1, idrec, raw} : (W5Ext){(const uint8_t *)"vcol.rowids", 11, -1, 0, 1, idrec, z + 8};
-        w.ext = x; w.next++;
+        need = 1;
     }
     if (given->cluster_by && tail) { edit_fail(err, errlen, "a file with versions or scopes cannot be sorted again: drop them first"); goto out; }
     if (given->cluster_by && stamped) { edit_fail(err, errlen, "a file of a set cannot be sorted again"); goto out; }
     if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
     {
-        const VHead *was = w5_head;
-        w5_head = &head;
-        const int bad = write_in(tmp, cols, n, &w, err, errlen);
-        w5_head = was;
-        if (bad) goto out;
+        if (parts_new(tmp, cols, n, &w, need ? ids : NULL, next, &head, err, errlen)) goto out;
     }
     if (tail) {
         if (keep_history(&f, tmp, path, o, first, deep, given, err, errlen)) goto out;
@@ -1774,7 +1776,7 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
 out:
     if (tmp) { if (rc) v9_unlink(tmp); free(tmp); }
     w5set_close(*sp); *sp = NULL;
-    files_free(&f); kept_free(&k); free(cols); free(order); free(ids); free(idrec); free(sc.p);
+    files_free(&f); kept_free(&k); free(cols); free(order); free(ids); free(sc.p);
     w5b_keep_free(&keep);
     return rc;
 }

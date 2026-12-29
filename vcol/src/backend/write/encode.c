@@ -38,7 +38,7 @@ static inline void small_make(W5Model *m) {
     if (m->z19len < 0) {
         uint64_t cap = m->len + m->len / 128 + 1024;
         m->z19 = (uint8_t *)w5_alloc(cap);
-        m->z19len = v5_zstd(m->z19, cap, m->raw, m->len, 19, NULL, 0);
+        m->z19len = v5_zstd(m->z19, cap, m->raw, m->len, m->level ? m->level : 19, NULL, 0);
         if (m->z19len < 0) { fputs("vcol writer: compression failed\n", stderr); abort(); }
     }
     VCOL_UNLOCK(&m->lock);
@@ -46,6 +46,9 @@ static inline void small_make(W5Model *m) {
 uint64_t w5_small(W5Model *m) { small_make(m); return (uint64_t)m->z19len; }
 const uint8_t *w5_small_bytes(W5Model *m) { small_make(m); return m->z19; }
 
+#ifndef SAME_LEVEL
+#define SAME_LEVEL 7                                                 /* zstd level of the lists and dictionaries of a small blob (table/parts.c). They are few bytes of it, and 19 took most of the time */
+#endif
 W5Model *w5_model(W5Enc *e, uint32_t kind, const uint8_t *raw, uint64_t len) {
     VCOL_LOCK(&e->mlock, "models");
     for (uint32_t k = 0; k < e->nmodels; k++) {
@@ -54,6 +57,7 @@ W5Model *w5_model(W5Enc *e, uint32_t kind, const uint8_t *raw, uint64_t len) {
     }
     if (e->nmodels == e->capmodels) { e->capmodels = e->capmodels * 2 + 8; e->models = (W5Model **)w5_realloc(e->models, e->capmodels * sizeof *e->models); }
     W5Model *m = w5_model_new(kind, raw, len, (int32_t)e->nmodels);
+    if (e->same) m->level = SAME_LEVEL;
     e->models[e->nmodels++] = m;
     VCOL_UNLOCK(&e->mlock);
     return m;
@@ -116,6 +120,21 @@ typedef struct { int has; uint32_t kind; uint8_t *raw; uint64_t len; double size
 
 static Trained train_sizes(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_t ncuts);
 
+/* stored bytes of some chunks, with a dictionary or without: every chunk by itself, so the sum is the same with any number of threads */
+typedef struct { const uint8_t *p; const W5Cut *some; int level; const uint8_t *d; uint64_t dn; uint64_t *z; } SomeLen;
+static void some_len(uint64_t k, void *ctx) {
+    SomeLen *j = (SomeLen *)ctx;
+    const uint64_t n = j->some[k].b - j->some[k].a, z = (uint64_t)zlen(j->p + j->some[k].a, n, j->level, j->d, j->dn);
+    j->z[k] = n < z ? n : z;
+}
+static uint64_t some_sum(const W5Opt *o, const uint8_t *p, const W5Cut *some, uint64_t n, const uint8_t *d, uint64_t dn) {
+    SomeLen j = {p, some, o->level, d, dn, (uint64_t *)w5_alloc((n + 1) * 8)};
+    uint64_t sum = 0;
+    w5_map(threads_for(o->threads), n, some_len, &j);
+    for (uint64_t k = 0; k < n; k++) sum += j.z[k];
+    free(j.z);
+    return sum;
+}
 static inline Trained train(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_t ncuts) {
     Trained t = {0, 0, NULL, 0, 0};
     const W5Opt *o = &e->opt;
@@ -123,12 +142,12 @@ static inline Trained train(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_t ncut
         c->data.w <= 2 && w5a_bytes(c->data) >= 1u << 14)
         return train_sizes(e, c, cuts, ncuts);
     if (o->level < 0 || c->data.w != 1 || c->ndims != 0 || c->quality || c->rows < 1u << 15) return t;
-    uint64_t many = 24, step = ncuts / many > 1 ? ncuts / many : 1, nsome = (ncuts + step - 1) / step;
+    uint64_t many = ncuts / 4 < 6 ? 6 : ncuts / 4 < 24 ? ncuts / 4 : 24;      /* a look at a part: for a small image 24 would be all of it, and the look would take longer than the work */
+    uint64_t step = ncuts / many > 1 ? ncuts / many : 1, nsome = (ncuts + step - 1) / step;
     W5Cut *some = (W5Cut *)w5_alloc(nsome * sizeof *some);
     for (uint64_t k = 0; k < nsome; k++) some[k] = cuts[k * step];
     double parts = (double)ncuts / (double)nsome;
-    uint64_t sum = 0;
-    for (uint64_t k = 0; k < nsome; k++) { uint64_t n = some[k].b - some[k].a, z = (uint64_t)zlen(c->data.p + some[k].a, n, o->level, NULL, 0); sum += n < z ? n : z; }
+    const uint64_t sum = some_sum(o, c->data.p, some, nsome, NULL, 0);
     double now = (double)sum * parts;
     t.size = now;
     if (c->rows < 1u << 17) { free(some); return t; }
@@ -154,8 +173,7 @@ static inline Trained train(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_t ncut
         int64_t dn = v5_train(d, 1u << 15, all, psz, (uint32_t)npieces);
         free(all); free(psz);
         if (dn > 0) {
-            uint64_t s2 = 0;
-            for (uint64_t k = 0; k < nsome; k++) { uint64_t n = some[k].b - some[k].a, z = (uint64_t)zlen(c->data.p + some[k].a, n, o->level, d, (uint64_t)dn); s2 += n < z ? n : z; }
+            const uint64_t s2 = some_sum(o, c->data.p, some, nsome, d, (uint64_t)dn);
             kinds[nf] = W5M_ZDICT; raws[nf] = d; lens[nf] = (uint64_t)dn; sizes[nf] = (double)s2 * parts; nf++;
         } else free(d);
     }
@@ -816,6 +834,58 @@ static inline Cuts cuts_of(W5Enc *e, W5Col *c, W5A data, uint64_t first, uint64_
 /* ================================================================================================ plans of a column, programs of a chunk */
 
 typedef struct { const W5Plan **plans; uint32_t nplans; int has_usual; double usual; int done; } Ranking;
+
+/* What the first blob of a cluster found, for the blobs behind it. Only the choice is handed on: which columns are related, which have a table of their own, and the plans that won. No value, table
+ * or dictionary goes from one blob to another: each is a whole image, and what does not suit it is searched again (chunk_of, "unlike the samples"). Written by one encoder, then only read. */
+#define SAME_PLANS 4
+typedef struct { uint32_t dtype, parent; uint8_t role, k, ndims, related, trained; uint8_t w; uint32_t n; const W5Plan *plan[SAME_PLANS]; double usual; } SameCol;
+typedef struct { int kind; int32_t y; uint32_t n; int32_t ids[12]; } SameRel;      /* 0 sum, 1 product: y from ids; 2: ids stand together, or one of them has a list of values */
+typedef struct EncSame { int made; uint32_t ncols, nrel; SameCol *c; SameRel *rel; W5PlanTab plans; } EncSame;
+static _Thread_local EncSame *enc_same;                              /* of the encoder that this thread runs next */
+static void same_init(EncSame *s) { memset(s, 0, sizeof *s); w5_plans_init(&s->plans); }
+static void same_free(EncSame *s) { free(s->c); free(s->rel); w5_plans_free(&s->plans); }
+static const W5Plan *plan_copy(W5PlanTab *t, const W5Plan *p) {
+    const W5Plan *sub[8];
+    for (uint32_t k = 0; k < p->nsub; k++) sub[k] = plan_copy(t, p->sub[k]);
+    return w5_plan(t, p->name, p->nsub, sub);
+}
+static void same_begin(W5Enc *e) {
+    EncSame *s = enc_same;
+    e->same = NULL; e->lead = 0;
+    if (!s || e->opt.optimize || e->opt.level < 0) return;           /* who asks for the smallest file gets the whole search in every blob */
+    if (!s->made) {
+        s->ncols = e->ncols; s->c = (SameCol *)w5_zalloc((e->ncols + 1ull) * sizeof *s->c);
+        for (uint32_t i = 0; i < e->ncols; i++) { const W5Col *c = &e->cols[i]; s->c[i] = (SameCol){.dtype = c->dtype, .parent = c->parent, .role = c->role, .k = (uint8_t)c->data.k, .w = (uint8_t)c->data.w, .ndims = (uint8_t)c->ndims}; }
+        e->same = s; e->lead = 1;
+        return;
+    }
+    if (s->ncols != e->ncols) return;
+    for (uint32_t i = 0; i < e->ncols; i++) if (s->c[i].dtype != e->cols[i].dtype || s->c[i].parent != e->cols[i].parent || s->c[i].role != e->cols[i].role) return;      /* other arrays (nulls only here, ..): all of it is searched */
+    e->same = s;
+}
+static void same_put(W5Enc *e, int kind, int32_t y, const int32_t *ids, uint32_t n) {
+    EncSame *s = e->same;
+    if (n > 12) return;
+    s->rel = (SameRel *)w5_realloc(s->rel, (s->nrel + 1ull) * sizeof *s->rel);
+    SameRel *r = &s->rel[s->nrel++];
+    *r = (SameRel){.kind = kind, .y = y, .n = n}; memcpy(r->ids, ids, n * sizeof *ids);
+}
+static int same_look(const W5Enc *e, uint32_t i) { return !e->same || e->lead || e->same->c[i].related; }
+static int same_train(const W5Enc *e, uint64_t i) { return !e->same || e->lead || e->same->c[i].trained; }
+static void same_take(W5Enc *e, int32_t i, const W5Col *c, const Ranking *rk) {
+    SameCol *s = &e->same->c[i];
+    if (c->model || c->quality || !rk->has_usual) return;
+    for (uint32_t k = 0; k < rk->nplans && k < SAME_PLANS; k++) s->plan[s->n++] = plan_copy(&e->same->plans, rk->plans[k]);
+    s->usual = rk->usual;
+}
+static int same_give(W5Enc *e, int32_t i, const W5Col *c, Ranking *rk) {
+    const SameCol *s = &e->same->c[i];
+    if (!s->n || c->model || c->quality || s->k != (uint8_t)c->data.k || s->w != (uint8_t)c->data.w) return 0;
+    rk->plans = (const W5Plan **)w5_alloc(SAME_PLANS * sizeof *rk->plans);
+    for (uint32_t k = 0; k < s->n; k++) rk->plans[k] = plan_copy(&e->plans, s->plan[k]);
+    rk->nplans = s->n; rk->has_usual = 1; rk->usual = s->usual; rk->done = 1;
+    return 1;
+}
 typedef struct { const W5Plan *p; uint64_t k; W5Asm *s; } Done;
 typedef struct { Done *d; uint64_t n; } DoneSet;
 
@@ -985,7 +1055,8 @@ static inline W5Asm *raw_asm(const W5Opt *o, double share, W5A x) {
 /* the cheapest program of one chunk. Every program made here goes into made[]; all but the winner are freed at the end */
 typedef struct { W5Asm **a; uint32_t n, cap; } Made2;
 static inline W5Asm *keep_(Made2 *m, W5Asm *s) { if (!s) return NULL; if (m->n == m->cap) { m->cap = m->cap * 2 + 8; m->a = (W5Asm **)w5_realloc(m->a, m->cap * sizeof *m->a); } m->a[m->n++] = s; return s; }
-static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, double share, DoneSet *done, uint64_t k) {
+/* won: for the blobs behind this one, what was best here and what came near */
+static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, double share, DoneSet *done, uint64_t k, Ranking *won) {
     const W5Opt *o = &e->opt;
     if (!x.n) { W5Asm *s = w5asm_new(o, share); s->out = w5load(s, NULL, 0); return s; }
     if (w5_late(o)) {                                                 /* out of time: the leaf coders, or the bytes as they are */
@@ -1008,6 +1079,12 @@ static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, doub
     W5Asm *top = NULL; const W5Plan *best = NULL;
     if (nt) { uint32_t b = 0; for (uint32_t t = 1; t < nt; t++) if (w5cost(tries[t]) < w5cost(tries[b])) b = t; top = tries[b]; best = tp[b]; }
     else best = rk->nplans == 1 ? rk->plans[0] : NULL;
+    if (won && top) {
+        won->plans[won->nplans++] = best; won->usual = w5cost(top) / (double)w5a_bytes(x); won->has_usual = 1;
+        int32_t b = -1;
+        for (uint32_t t = 0; t < nt; t++) if (tp[t] != best && w5cost(tries[t]) < 1.05 * w5cost(top) && (b < 0 || w5cost(tries[t]) < w5cost(tries[b]))) b = (int32_t)t;
+        if (b >= 0) won->plans[won->nplans++] = tp[b];
+    }
     if (!top && best && rk->has_usual) top = keep_(&made, w5_attempt(e, best, x, c, share, NULL));
     if (rk->has_usual && o->level >= 0 && (!top || w5cost(top) > 1.25 * rk->usual * (double)w5a_bytes(x) + 2000 * o->ns_byte / 10)) {     /* unlike the samples */
         uint64_t row = c && c->ndims ? row_items(c) : 1;
@@ -1056,6 +1133,7 @@ static inline W5Asm *chunk_of(W5Enc *e, W5A x, W5Col *c, const Ranking *rk, doub
             break;
         }
     }
+    if (won && !won->nplans && best && top) { won->plans[won->nplans++] = best; won->usual = w5cost(top) / (double)w5a_bytes(x); won->has_usual = 1; }
     double rawcost = (double)(w5a_bytes(x) + o->lw) * o->ns_byte;
     if (!top || rawcost < w5cost(top) - 16 * share * o->ns_byte) top = keep_(&made, raw_asm(o, share, x));
     for (uint32_t t = 0; t < made.n; t++) if (made.a[t] != top) w5asm_free(made.a[t]);
@@ -1118,10 +1196,10 @@ static inline W5Asm *filled(const W5Opt *o, W5A x, W5Asm *s, double share) {
     return s;
 }
 
-typedef struct { W5Enc *e; W5Col *c; W5A leaf; int shared; const W5Cut *cuts; const Ranking *rk; double share; DoneSet *done; W5Asm **out; } ChunkJob;
+typedef struct { W5Enc *e; W5Col *c; W5A leaf; int shared; const W5Cut *cuts; const Ranking *rk; double share; DoneSet *done; W5Asm **out; Ranking *won; } ChunkJob;
 static inline void chunk_job(uint64_t k, void *p) {
     ChunkJob *j = (ChunkJob *)p;
-    j->out[k] = chunk_of(j->e, fetch(j->c, j->leaf, j->shared, j->cuts[k]), j->shared ? NULL : j->c, j->rk, j->share, j->done, k);
+    j->out[k] = chunk_of(j->e, fetch(j->c, j->leaf, j->shared, j->cuts[k]), j->shared ? NULL : j->c, j->rk, j->share, j->done, k, j->won);
 }
 
 typedef struct { const uint8_t *p; uint64_t n; uint32_t count; uint32_t first; } ProgKey;
@@ -1211,12 +1289,16 @@ static inline void partition(W5Enc *e, W5Set *set, uint64_t first, uint64_t rows
         W5Asm **lossy = NULL;
         if (c && c->quality) { lossy = (W5Asm **)w5_zalloc(nc * sizeof *lossy); w5_lossy(e, c, c->data, cu.cuts, nc, share, lossy); }
         DoneSet done = {NULL, 0};
-        if (!ranking[j].done) plans_of(e, c, leaf, fam != NULL, cu.cuts, nc, share, &ranking[j], &done);
+        const int mine = e->same && c && set->ids[j] >= 0;
+        if (!ranking[j].done && !(mine && !e->lead && same_give(e, set->ids[j], c, &ranking[j]))) plans_of(e, c, leaf, fam != NULL, cu.cuts, nc, share, &ranking[j], &done);
         Ranking rk = ranking[j];
         if (fam && fam->nleaves > 2 && rk.has_usual && rk.nplans > 1) rk.nplans = 1;      /* the programs of the arrays multiply: few kinds of each */
         W5Asm **got = (W5Asm **)w5_zalloc(nc * sizeof *got);
-        ChunkJob cj = {e, c, leaf, fam != NULL, cu.cuts, &rk, share, &done, got};
+        const W5Plan *best[2]; Ranking won = {best, 0, 0, 0, 0};
+        const int tell = mine && e->lead && !e->same->c[set->ids[j]].n;
+        ChunkJob cj = {e, c, leaf, fam != NULL, cu.cuts, &rk, share, &done, got, tell && !rk.has_usual && nc == 1 ? &won : NULL};
         w5_map(e->opt.threads, nc, chunk_job, &cj);
+        if (tell) same_take(e, set->ids[j], c, cj.won ? &won : &rk);
         for (uint64_t q = 0; q < done.n; q++) w5asm_free(done.d[q].s);
         free(done.d);
         for (uint64_t k = 0; k < nc; k++) {
@@ -1514,7 +1596,7 @@ typedef struct { W5Enc *e; Trained *t; } TrainJob;
 static inline void train_job(uint64_t i, void *p) {
     TrainJob *j = (TrainJob *)p;
     W5Col *c = &j->e->cols[i];
-    if (!c->has_data || !c->rows) return;
+    if (!c->has_data || !c->rows || !same_train(j->e, i)) return;
     uint64_t n = j->e->opt.chunk_bytes > 1 ? j->e->opt.chunk_bytes : 1, nc = (c->rows + n - 1) / n;
     W5Cut *cuts = (W5Cut *)w5_alloc((nc + 1) * sizeof *cuts);
     for (uint64_t k = 0; k < nc; k++) { cuts[k].a = k * n; cuts[k].b = (k + 1) * n < c->rows ? (k + 1) * n : c->rows; }
@@ -1611,11 +1693,16 @@ static int enc_run_safe(W5Enc *e) {
 }
 int w5_enc_run(W5Enc *e) {
     if (e->opt.safe) return enc_run_safe(e);
+    same_begin(e);
     Trained *trained = (Trained *)w5_zalloc((e->ncols + 1) * sizeof *trained);
     TrainJob tj = {e, trained};
     w5_map(e->opt.threads, e->ncols, train_job, &tj);
     uint32_t before = e->nmodels, nsets = 0;
     W5Set *sets = w5_related(e, &nsets);
+    if (e->lead) {
+        for (uint32_t i = 0; i < e->ncols; i++) e->same->c[i].trained = (uint8_t)(trained[i].has != 0);
+        for (uint32_t s = 0; s < nsets; s++) if (sets[s].fam) for (uint32_t k = 0; k < sets[s].nids; k++) if (sets[s].ids[k] >= 0) e->same->c[sets[s].ids[k]].related = 1;
+    }
     uint32_t nwords = 0;
     Word *words = vocabularies(e, trained, &nwords);
     uint32_t nother = 0;
@@ -1758,6 +1845,7 @@ int w5_enc_run(W5Enc *e) {
         if (sets[s].fam) { w5_fam_free(sets[s].fam); free(sets[s].fam); }
     }
     free(rankings); free(sets); free(first); free(rest); free(all); free(works); free(others);
+    if (e->lead) e->same->made = 1;
     return 0;
 }
 #undef LONG

@@ -1002,6 +1002,23 @@ int w5r_values(W5R *r, uint32_t k, uint64_t start, uint64_t count, W5Val *out, c
     return w5r_col_values(r, r->named[k], start, count, out, err, errlen);
 }
 
+/* the same for a column of plain numbers, straight to their place in a larger result; like: what w5r_values says of the column. -> 1, 0: not such a column, nothing was read, -1.
+ * *valid is malloc'ed, NULL: no nulls */
+int w5r_values_to(W5R *r, uint32_t k, uint64_t start, uint64_t count, const W5Val *like, uint8_t *to, uint8_t **valid, char *err, size_t errlen) {
+    *valid = NULL;
+    if (k >= r->nnamed || r->judge || start > r->rows || count > r->rows - start) return 0;
+    const uint32_t i = r->named[k];
+    const V5Col *c = &r->c[i];
+    const uint32_t d = c->dtype;
+    int bad, w; char e;
+    if (!((d >= 0x40 && d <= 0x43) || (d >= 0x50 && d <= 0x53) || (d >= 0x61 && d <= 0x63) || d >= T_DEC) || rd_kid(r, i, INDEX) >= 0) return 0;
+    if (!elem_info(c->elem, &w, &e) || c->width != (uint64_t)w || like->w != w || start > c->rows || count > c->rows - start) return 0;
+    *valid = valid_of(r, i, start, count, err, errlen, &bad);
+    if (!bad && count && v5_read(r->f, i, &start, &count, 1, to, count * (uint64_t)w, err, errlen)) bad = 1;
+    if (bad) { free(*valid); *valid = NULL; return -1; }
+    return 1;
+}
+
 int w5r_shape(W5R *r, uint32_t k, int64_t row, uint32_t shape[8], char *err, size_t errlen) {
     uint32_t i = r->named[k];
     const V5Col *c = &r->c[i];

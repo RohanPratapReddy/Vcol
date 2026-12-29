@@ -1116,7 +1116,10 @@ static inline Formulas formulas(Rel *r, Reads *needs) {
         uint32_t e = c->elem;
         if ((e == 0x42 || e == 0x43 || e == 0x52 || e == 0x53 || e == 0x62 || e == 0x63) && (c->role == 0 || c->role == 6)) ids[ni++] = r->ids[k];
     }
-    if (ni < 2 || ni > 200) { free(ids); return fs; }
+    const EncSame *given = r->enc->same && !r->enc->lead ? r->enc->same : NULL;      /* the first blob of the cluster found them: they are only tried */
+    uint32_t mine = 0;
+    for (uint32_t t = 0; given && t < given->nrel; t++) for (uint32_t k = 0; k < ni; k++) mine += given->rel[t].kind < 2 && given->rel[t].y == ids[k];
+    if (ni < 2 || ni > 200 || (given && !mine)) { free(ids); return fs; }
     double *now = (double *)w5_alloc(r->ncols * sizeof *now + 8);
     for (uint32_t k = 0; k < ni; k++) now[ids[k]] = r->alone[ids[k]];
     int32_t *freec = (int32_t *)w5_alloc(ni * 4 + 4);
@@ -1148,7 +1151,20 @@ static inline Formulas formulas(Rel *r, Reads *needs) {
     free(at);
     /* products: y = x_i * x_j nearly everywhere */
     Way *ways = NULL; uint32_t nw = 0;
-    {
+    for (uint32_t t = 0; given && t < given->nrel; t++) {
+        const SameRel *g = &given->rel[t];
+        if (g->kind > 1 || !F.isgot[g->y]) continue;
+        const Whole *y = &F.got[g->y]; int fits = g->n > 0 && g->n < LEAVES, k = 0;
+        for (uint32_t u = 0; u < g->n && fits; u++) { const Whole *x = &F.got[g->ids[u]]; fits = F.isgot[g->ids[u]] && x->v.w == y->v.w && (g->kind || x->k <= y->k + 2); k += x->k; }
+        if (fits && g->kind) fits = g->n == 2 && k >= y->k && imax_abs(F.small[g->ids[0]], nat) < 1ll << 31 && imax_abs(F.small[g->ids[1]], nat) < 1ll << 31 && (double)imax_abs(F.small[g->y], nat) * pow(10.0, k - y->k) < 9007199254740992.0;
+        else if (fits) { fits = imax_abs(F.small[g->y], nat) < 1ll << 62; for (uint32_t u = 0; u < g->n && fits; u++) fits = imax_abs(F.small[g->ids[u]], nat) < 1ll << 53; }
+        if (!fits) continue;
+        ways = (Way *)w5_realloc(ways, (nw + 1) * sizeof *ways);
+        memset(&ways[nw], 0, sizeof *ways);
+        ways[nw].kind = g->kind; ways[nw].y = g->y; ways[nw].nterms = g->n; memcpy(ways[nw].terms, g->ids, g->n * sizeof *g->ids);
+        nw++;
+    }
+    if (!given) {
         int32_t js[60]; uint32_t nj = 0;
         for (uint32_t t = 0; t < ng && nj < 60; t++) {
             int32_t j = gids[t];
@@ -1189,7 +1205,7 @@ static inline Formulas formulas(Rel *r, Reads *needs) {
         }
         free(prod_of); free(in_out); free(outorder); free(pv); free(vv);
     }
-    {   /* sums, for every free column that has whole numbers */
+    if (!given) {   /* sums, for every free column that has whole numbers */
         int32_t *fy = (int32_t *)w5_alloc(nf * 4 + 4);
         uint32_t nfy = 0;
         for (uint32_t t = 0; t < nf; t++) if (F.isgot[freec[t]]) fy[nfy++] = freec[t];
@@ -1464,13 +1480,14 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     r->alone = (double *)w5_zalloc((r->ncols + 1) * 8);
     r->told = (double *)w5_zalloc((r->ncols + 1) * 24);
     w5_map(r->opt.threads, r->nids, numbers_job, r);
-    w5_map(r->opt.threads, r->nids, plain_job, r);
-    w5_map(r->opt.threads, r->nids, coded_job, r);
+    const EncSame *given = r->enc->same && !r->enc->lead ? r->enc->same : NULL;
+    if (!given) { w5_map(r->opt.threads, r->nids, plain_job, r); w5_map(r->opt.threads, r->nids, coded_job, r); }
+    for (uint32_t t = 0; given && t < given->nrel; t++) for (uint32_t k = 0; k < r->nids; k++) if (given->rel[t].kind < 2 && given->rel[t].y == r->ids[k]) plain_job(k, r);      /* is the formula still worth it? */
     Reads *needs = (Reads *)w5_zalloc((r->ncols + 1) * sizeof *needs);      /* which stored arrays a column is read from */
     uint8_t *out_f = (uint8_t *)w5_zalloc(r->ncols + 1);                    /* a formula gives this column */
     for (uint32_t k = 0; k < r->nids; k++) {
         int32_t i = r->ids[k];
-        r->alone[i] = r->has[i] && cols[i].data.w > 1 ? (r->plain[i] < r->coded[i] ? r->plain[i] : r->coded[i]) : r->plain[i];
+        r->alone[i] = !given && r->has[i] && cols[i].data.w > 1 ? (r->plain[i] < r->coded[i] ? r->plain[i] : r->coded[i]) : r->plain[i];
         reads_put(&needs[i], 0, i, r->alone[i]);
     }
     Formulas fs = formulas(r, needs);
@@ -1481,18 +1498,42 @@ static inline W5Set *rel_groups(Rel *r, uint32_t *nout) {
     for (uint32_t k = 0; k < nroots; k++) if (r->has[roots[k]] && r->found[roots[k]].nu <= JOINT) few[nfew++] = roots[k];
     uint32_t nsets = 0;
     Unit *sets;
-    if (nfew > 1 && !(W5_WITHOUT & W5_NO_JOINT)) sets = rel_together(r, few, nfew, &nsets);
+    if (given) {
+        sets = (Unit *)w5_alloc((given->nrel + 1ull) * sizeof *sets);
+        for (uint32_t t = 0; t < given->nrel; t++) {
+            Unit *u = &sets[nsets]; u->n = 0;
+            for (uint32_t q = 0; given->rel[t].kind == 2 && given->rel[t].n > 1 && q < given->rel[t].n; q++) for (uint32_t k = 0; k < nfew; k++) if (few[k] == given->rel[t].ids[q]) u->ids[u->n++] = few[k];
+            nsets += u->n > 1;
+        }
+    } else if (nfew > 1 && !(W5_WITHOUT & W5_NO_JOINT)) sets = rel_together(r, few, nfew, &nsets);
     else { sets = (Unit *)w5_alloc((nfew + 1) * sizeof *sets); for (uint32_t k = 0; k < nfew; k++) { sets[k].n = 1; sets[k].ids[0] = few[k]; } nsets = nfew; }
     if (r->enc->opt.optimize) look_deeper(r, sets, nsets);
     JoinedJob joined_of = {r, sets};
     w5_map(r->opt.threads, nsets, joined_job, &joined_of);
+    int fits = 1;
+    for (uint32_t k = 0; given && k < nsets; k++) fits &= sets[k].n > 1;
+    if (!fits) {                                                     /* columns that stood together in the first blob do not here: this one looks for itself */
+        for (uint32_t k = 0; k < nsets; k++) distinct_free(&sets[k].d);
+        free(sets); nsets = 0; given = NULL;
+        w5_map(r->opt.threads, r->nids, plain_job, r); w5_map(r->opt.threads, r->nids, coded_job, r);
+        for (uint32_t k = 0; k < r->nids; k++) { const int32_t i = r->ids[k]; r->alone[i] = r->has[i] && cols[i].data.w > 1 && r->coded[i] < r->plain[i] ? r->coded[i] : r->plain[i]; }
+        sets = nfew > 1 && !(W5_WITHOUT & W5_NO_JOINT) ? rel_together(r, few, nfew, &nsets) : (Unit *)w5_zalloc(sizeof *sets);
+        joined_of.sets = sets;
+        w5_map(r->opt.threads, nsets, joined_job, &joined_of);
+    }
     Unit *units = (Unit *)w5_alloc((nsets + nroots + 1) * sizeof *units);
     uint32_t nu = 0;
     uint8_t *taken = (uint8_t *)w5_zalloc(r->ncols + 1);
     for (uint32_t k = 0; k < nsets; k++) if (sets[k].n > 1) { units[nu++] = sets[k]; for (uint32_t t = 0; t < sets[k].n; t++) taken[sets[k].ids[t]] = 1; }
     for (uint32_t k = 0; k < nroots; k++) {
         int32_t i = roots[k];
-        if (!taken[i] && r->has[i] && r->coded[i] < .98 * r->plain[i] && cols[i].data.w > 1 && !dense(r, i)) { units[nu].n = 1; units[nu].ids[0] = i; nu++; }
+        int listed = !given && r->coded[i] < .98 * r->plain[i];
+        for (uint32_t t = 0; given && t < given->nrel; t++) listed |= given->rel[t].kind == 2 && given->rel[t].n == 1 && given->rel[t].ids[0] == i;
+        if (!taken[i] && r->has[i] && listed && cols[i].data.w > 1 && !dense(r, i)) { units[nu].n = 1; units[nu].ids[0] = i; nu++; }
+    }
+    if (r->enc->same && r->enc->lead) {
+        for (uint32_t t = 0; t < fs.n; t++) same_put(r->enc, fs.f[t].kind, fs.f[t].y, fs.f[t].terms, fs.f[t].n);
+        for (uint32_t u = 0; u < nu; u++) same_put(r->enc, 2, -1, units[u].ids, units[u].n);
     }
     /* what hangs together is one family */
     int32_t *home = (int32_t *)w5_alloc((r->ncols + 1) * 4);
@@ -1577,7 +1618,7 @@ W5Set *w5_related(W5Enc *e, uint32_t *nsets) {
             taken[c->beside] = 1;
             out = (W5Set *)w5_realloc(out, (no + 1) * sizeof *out);
             out[no].ids = (int32_t *)w5_alloc(8); out[no].ids[0] = (int32_t)i; out[no].ids[1] = c->beside; out[no].nids = 2; out[no].fam = NULL; no++;
-        } else if (!c->ndims && c->rows >= 2048 && e->opt.level >= 2 && !c->quality && c->role != 2 && c->role != 3 && (c->data.k == 'i' || c->data.k == 'u' || c->data.k == 'f') &&
+        } else if (same_look(e, i) && !c->ndims && c->rows >= 2048 && e->opt.level >= 2 && !c->quality && c->role != 2 && c->role != 3 && (c->data.k == 'i' || c->data.k == 'u' || c->data.k == 'f') &&
                    (c->data.w > 1 || small[c->space] > 1)) {
             if (!nby[c->space]) sorder[ns++] = c->space;
             by[c->space] = (int32_t *)w5_realloc(by[c->space], (nby[c->space] + 1) * 4);
