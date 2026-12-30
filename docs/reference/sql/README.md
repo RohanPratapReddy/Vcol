@@ -10,6 +10,7 @@ The SQL of Vcol.
 | [Definitions](definitions.md) | Tables, views, indexes and rules. |
 | [Programs and rights](programs.md) | Triggers, procedures and grants. |
 | [Functions](functions.md) | Every function, by group. |
+| [Functions of formulas](formulas.md) | Every function of sheets, `vcol blocks` and `CALC`. |
 
 ---
 

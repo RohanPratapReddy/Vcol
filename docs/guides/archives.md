@@ -2,27 +2,52 @@
 
 A folder as one small file that stays packed while it is used.
 
-> **Status:** outline. This page is not written yet.
+> **Status:** draft for version 0.0.0. The commands on this page were run on Linux.
+
+An archive is a whole folder as one small file that can be read, searched and changed while it stays packed.
 
 ## Packing
 
-_To be written._
+```text
+$ vcol archive docs.vcol pack docs
+2 files, 10 bytes -> 10
+```
+
+Every file comes back byte for byte; that is tried before the archive gets its name. Similar files are packed together, and packed files such as `.zip`, `.docx` and `.png` are opened and packed better where that can be undone exactly. Owners and other attributes are kept with `--owners` and `--xattr`.
 
 ## Reading single files
 
-_To be written._
+```bash
+vcol archive docs.vcol list
+vcol archive docs.vcol cat notes/plan.md
+vcol archive docs.vcol find "**/*.md"      # * stays in one folder, ** does not
+vcol archive docs.vcol grep plan
+```
+
+Only what is needed is unpacked. In SQL: `SELECT * FROM archive_find('docs.vcol', '**/*.md')`.
 
 ## Changing
 
-_To be written._
+```bash
+vcol archive docs.vcol put plan.md notes/plan.md
+vcol archive docs.vcol mv notes/plan.md old/plan.md
+vcol archive docs.vcol rm old/plan.md
+```
+
+What `put` and `rm` take away has left the file when the command ends. After many changes `repack` makes it as small as a new one.
 
 ## Unpacking
 
-_To be written._
+```bash
+vcol archive docs.vcol unpack out
+vcol archive docs.vcol unpack out notes    # only this folder
+```
+
+Names that would lead out of the folder are refused, and nothing is replaced without `--force`. For archives from strangers take `--untrusted`: on Linux a process that can do nothing else unpacks them.
 
 ## Encryption
 
-_To be written._
+An archive is encrypted like every other file: `vcol seal docs.vcol docs.vcolx --hide`. See [Security](security.md#seals).
 
 ---
 

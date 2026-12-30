@@ -24,7 +24,7 @@ Every public function, by header.
 | [Logging: `logging/logging.h`](logging.md) | Logs, audit and measurements. |
 | [Functions for formulas: `utils/blocks/blocks.h`](functions.md) | The functions of formulas and queries. |
 | [Add-ons: `utils/addons/addons.h`](add-ons.md) | Your own decoders. _In development._ |
-| [Viewers: `utils/viewing/viewing.h`](viewers.md) | Files that are no tables. _In development._ |
+| [Viewers: `utils/viewers`](viewers.md) | Files that are no tables. _In development._ |
 
 ---
 

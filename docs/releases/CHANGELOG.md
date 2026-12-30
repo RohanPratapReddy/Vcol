@@ -2,15 +2,15 @@
 
 Every release, the newest first.
 
-> **Status:** outline. This page is not written yet.
+> **Status:** draft. There has been no release.
 
 ## Unreleased
 
-_To be written._
+Everything that Vcol can do today is unreleased. The state is under [Status](../notes/status.md).
 
 ## 0.0.0
 
-_To be written._
+The number that the source carries now. No release was made under it. When the first one is made, its changes begin here, under these headings: added, changed, repaired, removed, security.
 
 ---
 

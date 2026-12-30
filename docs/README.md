@@ -2,7 +2,7 @@
 
 The official documentation of Vcol: the library, the program `vcol`, the SDKs and the file formats.
 
-> **Status:** outline. The structure is complete; the pages are being written.
+> **Status:** draft for version 0.0.0, which has not been released. Every page is written; the line under each title says what was checked and what was not.
 
 ## Start here
 
