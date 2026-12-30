@@ -117,6 +117,25 @@ def _pyg(path, torch, Data, HeteroData):
         _raises(lambda: VColio.from_pyg(bad, path), what)
 
 
+def kept_names(path):
+    """Config.vcol and *.pkg.vcol are no names for a file that is written, whatever writes it; the same call with another name works"""
+    here = os.path.dirname(path)
+    calls = [(f, a) for f in ("to_csv", "to_jsonl", "to_json", "to_tsv", "dump", "copy_to") for a in [()] if hasattr(_vcol, f)]
+    for f, more in calls:
+        for name in ("Config.vcol", "a.pkg.vcol"):
+            to = os.path.join(here, name)
+            try:
+                getattr(_vcol, f)(path, to, *more)
+            except Exception as e:
+                _eq("Take another name" in str(e), True, "%s to %s says why: %s" % (f, name, e))
+            else:
+                _fail("%s wrote %s" % (f, name))
+            _eq(os.path.exists(to), False, "%s made no %s" % (f, name))
+        to = os.path.join(here, "names.out")
+        getattr(_vcol, f)(path, to, *more)
+        os.remove(to)
+
+
 def leftovers(d):
     return [x for x in os.listdir(d) if ".stream-" in x]
 
@@ -872,6 +891,9 @@ def main():
     nested(vcol, VColio, os.path.join(tmp, "nested.vcol"))
     graph_files(os.path.join(tmp, "nested_files.vcol"))
     _code(os.path.join(tmp, "code.vcol"))
+    plain = os.path.join(tmp, "names.vcol")
+    VColio.create(plain, {"a": [1, 2]})
+    kept_names(plain)
     _eq(leftovers(tmp), [], "no temporary files stay")
 
     print("smoke ok", vcol.__version__, sys.version.split()[0])

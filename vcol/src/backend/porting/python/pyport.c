@@ -2351,7 +2351,7 @@ static int dump_vcol_to_file(const char *src, const char *dst, PyObject *cols_ob
     W5Many *s = w5set_open(src, 2, err, errlen);
     if (s) {
         FILE *fp = vcol_name_free(dst, err, errlen) ? NULL : v9_fopen(dst, "wb");
-        if (!fp && !*err) snprintf(err, errlen, "cannot open '%s' for writing", dst);
+        if (!fp) { if (!*err) snprintf(err, errlen, "cannot open '%s' for writing", dst); }
         else {
             rc = w5_dump(s, (const char *const *)cnames, nc, NULL, 0, (int64_t)limit, jsonl, row_id, escape, fp, err, errlen);
             if (fclose(fp) != 0 && !rc) { snprintf(err, errlen, "error closing '%s'", dst); rc = -1; }
