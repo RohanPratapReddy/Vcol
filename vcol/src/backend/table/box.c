@@ -1338,7 +1338,7 @@ void w5set_close(W5Many *s) {
     if (s->map) v9_munmap(s->map, (size_t)s->size);                  /* after everything that looks into it */
     if (s->gseg && s->fd >= 0) v9_close_fd(s->fd);
     free(s->gseg);
-    if (s->rfd > 0) v9_close_fd(s->rfd);
+    if (s->rfd > 0) { v9_close_fd(s->rfd); if (s->path) { char *f = vt_file(s->path); beside_sweep(f); free(f); } }
     free(s->col_group); free(s->col_local);
     w5map_free(&s->names); free(s->name_col);
     for (uint32_t k = 0; k < s->nsub; k++) { w5v_free(&s->sub[k]->like); free(s->sub[k]->name); free(s->sub[k]); }

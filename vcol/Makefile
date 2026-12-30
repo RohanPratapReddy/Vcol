@@ -118,11 +118,12 @@ $(B)/test: $(TOP)/src/tests/test.c $(B)/vcol.o
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(TOP)/src/tests/test.c $(B)/vcol.o -o $@ $(LIBS)
 
 # processes and threads against each other; log, audit trail, crash reports, replication. Not on Windows (fork). cli.py runs the program vcol as a user would
-$(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
+$(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/programs: $(B)/%: $(TOP)/src/tests/%.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
-check-system: $(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vcol $(B)/vcol-query
+check-system: $(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vcol $(B)/vcol-query
 	cd $(REPO) && $(B)/sys
 	cd $(REPO) && $(B)/locks 2
+	cd $(REPO) && TMPDIR=$(B) $(B)/beside 3
 	mkdir -p $(B)/apart.tmp && $(B)/apart $(B)/apart.tmp 25
 	mkdir -p $(B)/cluster.tmp && $(B)/cluster $(B)/cluster.tmp 5 20
 	mkdir -p $(B)/programs.tmp && $(B)/programs $(B)/programs.tmp

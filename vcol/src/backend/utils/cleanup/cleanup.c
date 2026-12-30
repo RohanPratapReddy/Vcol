@@ -697,6 +697,7 @@ void cln_want_end(void *want) {
     if (cln_state == 1) wk_kick(cln_task);
     VCOL_UNLOCK(&cln_mu);
 }
+static void hst_close(const char *path);
 void cln_end(void) {
     VCOL_LOCK(&cln_mu, "clean-up");
     if (cln_state == 1) {                                             /* not in the middle of a rewrite */
@@ -724,6 +725,8 @@ void cln_end(void) {
         pthread_cond_broadcast(&cln_cv);
     }
     VCOL_UNLOCK(&cln_mu);
+    hst_close(NULL);                                                  /* histories stay open for the next entry */
+    beside_end();
 }
 
 #undef CLN_ROWS

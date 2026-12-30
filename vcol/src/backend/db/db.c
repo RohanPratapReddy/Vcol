@@ -189,7 +189,11 @@ static uint64_t vr_end(int fd, const char *file) {
         uint64_t n = w5_seal_start_fd(fd, (uint64_t)st.st_size);
         if (n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n)) return n;
         int note = vr_note_get(file, &size, &gen);
-        if (!note) return 0;
+        if (!note) {                                                 /* none any more, perhaps: the change ended between the two looks, and its lock file is gone */
+            V9Stat now;
+            if (v9_fstat(fd, &now) || now.st_size == st.st_size) return 0;
+            continue;
+        }
         if (note > 0 && size < n) size = w5_seal_start_fd(fd, size);
         if (note > 0 && size >= 72 && size < n && v9_pread(fd, t, 72, size - 72) == 72 && vr_ends(t, size) && box_g64(t + 16) == gen) return size;
         v9_sleep_ms(k < 5 ? 0 : 1);
@@ -988,7 +992,8 @@ static int vt_readers(const char *path) {
         if (fd < 0 && k) continue;                                   /* only the first one, then */
         if (fd < 0) { rc = errno != ENOENT && !v9_stat(l[k], &st) ? LK_STOP : LK_SYS; e = EACCES; break; }      /* LK_SYS: no such file can be made: a folder nobody writes to, so nobody overwrites anything either */
         rc = lock_shared(fd, READERS_MS);
-        if (rc) v9_close_fd(fd); else got = fd;
+        if (!rc && !same_file(fd, l[k])) { rc = LK_BUSY; k ^= 1; }   /* it was taken away in between: the same name again */
+        if (rc) v9_close_fd(fd); else { got = fd; beside_note(f, 0); }
     }
     free(f); free(l[0]); free(l[1]);
     if (rc && rc != LK_SYS) { errno = e; return -2; }
@@ -1017,8 +1022,9 @@ static int vt_reader_at(const char *file, uint64_t *ino, uint64_t *end) {
         for (int k = 0; k < 5 && !ok; k++) {
             if (!(*end = vr_end(fd, file)) || *end >= READ_AT - 1) break;
             if ((l = v9_open(f, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644)) < 0 && (l = v9_open(f, (O_RDONLY | O_CLOEXEC) | O_BINARY)) < 0) break;
-            if (line_lock(l, READ_AT + *end, 1, 0)) { v9_close_fd(l); l = -1; break; }
-            ok = vr_end(fd, file) == *end;                           /* still the state: a writer that ends it from here on finds this lock */
+            if (line_lock(l, READ_AT + *end, 1, 0)) { v9_close_fd(l); l = -1; if (!lock_would() && errno != EACCES) break; v9_sleep_ms(0); continue; }      /* it is just being taken away */
+            beside_note(file, 0);
+            ok = same_file(l, f) && vr_end(fd, file) == *end;                           /* still the state: a writer that ends it from here on finds this lock */
             if (!ok) { v9_close_fd(l); l = -1; }
         }
         free(f);
@@ -1037,8 +1043,8 @@ static int vt_keep(const char *file, uint64_t cur, int wal, uint64_t *keep, int 
     *keep = 0; *other = 0;
     for (int k = 0; k < 2 && known; k++) {
         char *l = vu_join(file, vt_reader_file[k]);
-        int fd = v9_open(l, (O_RDWR | (k ? 0 : O_CREAT) | O_CLOEXEC) | O_BINARY, 0644);
-        known = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : k && errno == ENOENT;
+        int fd = v9_open(l, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        known = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : errno == ENOENT;
         if (fd >= 0) {
             if (known) VCOL_FUNLOCK(fd);
             uint64_t e, to = cur + (wal != 0);
@@ -1055,12 +1061,33 @@ static int vt_alone(const char *file) {
     int alone = 1;
     for (int k = 0; k < 2 && alone; k++) {
         char *l = vu_join(file, vt_reader_file[k]);
-        int fd = v9_open(l, (O_RDWR | (k ? 0 : O_CREAT) | O_CLOEXEC) | O_BINARY, 0644);
-        alone = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : k && errno == ENOENT;
+        int fd = v9_open(l, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        alone = fd >= 0 ? !VCOL_FLOCK(fd, 1, "readers") : errno == ENOENT;
         if (fd >= 0) { uint64_t e; if (alone) { VCOL_FUNLOCK(fd); alone = !read_held(fd, 0, 0, &e); } v9_close_fd(fd); }
         free(l);
     }
     return alone;
+}
+static int vr_note_waits(const char *file) {
+    uint64_t size, gen; V9Stat st; uint8_t t[72];
+    if (!vr_note_get(file, &size, &gen)) return 0;
+    const int fd = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) return errno != ENOENT;
+    const uint64_t n = v9_fstat(fd, &st) ? 0 : w5_seal_start_fd(fd, (uint64_t)st.st_size);
+    const int whole = n >= 72 && v9_pread(fd, t, 72, n - 72) == 72 && vr_ends(t, n);
+    v9_close_fd(fd);
+    return !whole;
+}
+/* the caller has the writers' lock. 1: <file>.wal is of no state any more, and no commit stands in it */
+static int vt_wal_idle(const char *file) {
+    char *w = vu_join(file, ".wal"), e[200]; V9Stat st; int idle = !v9_stat(w, &st) && st.st_size <= VWL_HEAD;
+    free(w);
+    if (!idle) return 0;
+    const int code = vt_code; const VSnap *snap = vt_snap; vt_snap = NULL;
+    VReg *r = vr_is(file) ? vr_load(file, 0, e, sizeof e) : NULL;
+    idle = r && !r->salt;
+    vr_free(r); vt_snap = snap; vt_code = code;
+    return idle;
 }
 /* a state to read from without a change: nothing it names is overwritten before vr_free */
 static VReg *vr_look(const char *file, char *err, size_t errlen) {
@@ -3628,6 +3655,7 @@ static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, 
     for (uint32_t k = 0; k < r->ndb && !rc; k++) if (!(rc = vr_db_in(r, &r->db[k], err, errlen)) && (r->ndb == 1 || !strcmp(r->db[k].name, "main"))) d->use = v9_strdup(r->db[k].name);
     vr_free(r);
     if (rc) { free(d->use); free(d->file); free(d); return rc; }
+    beside_note(d->file, 1);
     *out = d;
     return VU_OK;
 }
@@ -3670,7 +3698,7 @@ static void vd_end(Vdb *d) {                                         /* the tran
     free(d->chg); free(d->save); free(d->tmp);
     d->chg = NULL; d->save = NULL; d->tmp = NULL; d->nchg = d->nsave = d->ntmp = 0;
     vr_free(d->was); d->was = NULL;
-    if (d->mutex >= 0) { if (mine) VCOL_FUNLOCK(d->mutex); v9_close_fd(d->mutex); }
+    if (d->mutex >= 0) { if (mine) lock_drop(d->mutex); else v9_close_fd(d->mutex); }
     d->mutex = -1; d->in = d->now = d->broken = d->still = d->only = 0;
 }
 /* the start and the end of a change of the file. ddl: the file itself, not the WAL */
@@ -3808,6 +3836,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     vr_free(r);
     HST_LEAVE();
     if (mine) hst_close(d->file);
+    if (d->pid == v9_getpid()) { beside_note(d->file, -1); beside_sweep(d->file); }
     free(d->file); free(d->use); free(d->did); free(d->sweep); free(d);
     return rc;
 }

@@ -64,16 +64,23 @@ static void rl_free(Vdb *d) {
 static double rl_until(const Vdb *d) { return mono_now() + (d->o.wait_ms ? d->o.wait_ms : LOCK_MS) / 1000.0; }
 /* waits a little longer each time. 1: time is over, or somebody wants it to end */
 static int rl_pause(const Vdb *d, uint32_t *k, double until) { if (mono_now() >= until || v9_told(d->stop)) return 1; v9_sleep_ms(*k < 4 ? 1 : *k < 20 ? 5 : 20); ++*k; return 0; }
+static int rl_open(const Vdb *d, int flags) { char *p = vu_join(d->file, ".rows"); const int fd = v9_open(p, (O_RDWR | flags | O_CLOEXEC) | O_BINARY, 0644), e = errno; free(p); errno = e; return fd; }
+/* fd is the file in which others look for locks. As long as this handle has a lock in it nobody takes it away */
+static int rl_named(const Vdb *d, int fd) { if (d->nrl) return 1; char *p = vu_join(d->file, ".rows"); const int is = same_file(fd, p); free(p); return is; }
 /* how: 2 alone, 1 with others who only read. wait: 0 as long as VdbOpt.wait_ms, 1 not at all: an error, 2 not at all. -> 0: it has the lock, 1: somebody else has it (wait 2), < 0: error. fresh: a new one */
 static int rl_take(Vdb *d, uint64_t at, uint64_t n, int how, int wait, int *fresh, const char *table, char *err, size_t errlen) {
     if (rl_held(d, at) >= how && (n == 1 || rl_whole(d, at))) return 0;
-    if (d->rowfd < 0) { char *p = vu_join(d->file, ".rows"); d->rowfd = v9_open(p, (O_RDWR | O_CREAT | O_CLOEXEC) | O_BINARY, 0644); if (d->rowfd < 0) { const int rc = VU_SYS(p); free(p); return rc; } free(p); }
     const double until = rl_until(d);
 #ifdef _WIN32                                                        /* there a handle stands in its own way */
     if (n == 1 && rl_held(d, at)) line_lock(d->rowfd, at, n, -1);
 #endif
-    for (uint32_t k = 0; line_lock(d->rowfd, at, n, how == 2);) {
-        if (errno != EAGAIN && errno != EACCES && errno != EWOULDBLOCK) return VU_SYS(d->file);
+    for (uint32_t k = 0;;) {
+        if (d->rowfd < 0 && (d->rowfd = rl_open(d, O_CREAT)) < 0) return VU_SYS(d->file);
+        const int no = line_lock(d->rowfd, at, n, how == 2);
+        if (no && errno != EAGAIN && errno != EACCES && errno != EWOULDBLOCK) return VU_SYS(d->file);
+        if (!rl_named(d, d->rowfd)) { v9_close_fd(d->rowfd); d->rowfd = -1; continue; }      /* the last one before took it away */
+        if (!no) break;
+        if (!d->nrl && !line_free(d->rowfd, LINE_AT + 1, 1)) { v9_sleep_ms(0); continue; }      /* or is just taking it away (beside_whole): that is no lock on a row, their places end before this one */
         if (wait == 2) return 1;
         if (wait == 1 || rl_pause(d, &k, until)) return vu_fail(err, errlen, VU_E_BUSY, "a row of table '%s' is locked by another transaction", table);
     }
@@ -82,10 +89,10 @@ static int rl_take(Vdb *d, uint64_t at, uint64_t n, int how, int wait, int *fres
 }
 /* the caller has the writers' lock: does another transaction hold a row that these operations change? */
 static int rl_check(const Vdb *d, VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
-    VrDb *b; VrTab *t; VRules *r; VuSchema c = {0}; int rc = VU_OK, fd = d->rowfd; W5Many *s = NULL;
+    VrDb *b; VrTab *t; VRules *r; VuSchema c = {0}; int rc = VU_OK, fd = d->rowfd >= 0 && rl_named(d, d->rowfd) ? d->rowfd : -1; W5Many *s = NULL;
     rl_hit = 0;
     if (!LINE_THERE) return VU_OK;
-    if (fd < 0) { char *p = vu_join(d->file, ".rows"); fd = v9_open(p, (O_RDWR | O_CLOEXEC) | O_BINARY); free(p); if (fd < 0) return VU_OK; }      /* nobody has ever locked a row */
+    if (fd < 0 && (fd = rl_open(d, 0)) < 0) return VU_OK;            /* nobody has locked a row */
     if (vr_need(x->r, db, table, &b, &t, err, errlen)) goto out;     /* vd_run says it */
     const uint64_t base = rl_table(b, t);
     if (line_free(fd, base, RL_TABLE) || (rc = vt_rules(x->r, t, &r, err, errlen)) || (rc = vt_fields(x->file, x->r, b, t, &c, err, errlen))) goto out;
@@ -124,8 +131,7 @@ out:
 }
 /* until that lock is gone. 1: it is still there */
 static int rl_wait(const Vdb *d, double until) {
-    char *p = vu_join(d->file, ".rows"); const int fd = d->rowfd >= 0 ? d->rowfd : v9_open(p, (O_RDWR | O_CLOEXEC) | O_BINARY); uint32_t k = 0; int late = 0;      /* its own locks are not in its way */
-    free(p);
+    const int fd = d->rowfd >= 0 && rl_named(d, d->rowfd) ? d->rowfd : rl_open(d, 0); uint32_t k = 0; int late = 0;      /* its own locks are not in its way */
     while (fd >= 0 && !line_free(fd, rl_hit - 1, 1) && !(late = rl_pause(d, &k, until))) {}
     if (fd >= 0 && fd != d->rowfd) v9_close_fd(fd);
     return late || mono_now() >= until;

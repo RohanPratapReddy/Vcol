@@ -693,7 +693,7 @@ int vu_lock(const char *path, uint32_t wait_ms, W5Lock *l, char *err, size_t err
 }
 void vu_unlock(W5Lock *l) {                                          /* unlocked by name: a child that was forked meanwhile has the descriptor too */
     if (l->fd >= 0) { VCOL_FUNLOCK(l->fd); v9_close_fd(l->fd); }
-    if (l->mutex >= 0) { VCOL_FUNLOCK(l->mutex); v9_close_fd(l->mutex); }
+    if (l->mutex >= 0) lock_drop(l->mutex);
     l->fd = l->mutex = -1;
 }
 int vu_etag(const char *path, int strong, char out[80], char *err, size_t errlen) {

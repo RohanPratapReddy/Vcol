@@ -185,11 +185,28 @@ static int mark_put(const char *path, uint64_t seq, uint64_t size, uint32_t tail
     errno = e;
     return k == VOS_MARK ? 0 : -1;
 }
-static uint64_t mark_no(const char *path) {                          /* the number in it, 0: no mark */
+/* Without a mark the file itself gives the number: even, and another one after every change. The last writer takes path.lock away, so a number that began at 0 again would say "nothing happened" to
+ * a reader who looks before and after a change. A change that leaves file, size and time as they were (one that was taken back at once) does not let the lock file go (mark_same) */
+static int64_t vu_mtime_ns(const V9Stat *st);
+static uint64_t mark_bare(const char *path) {
+    V9Stat st; if (v9_stat(path, &st)) return 0;
+    const uint64_t w[4] = {(uint64_t)st.st_ino, (uint64_t)st.st_dev, (uint64_t)st.st_size, (uint64_t)vu_mtime_ns(&st)};
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int k = 0; k < 4; k++) { h ^= w[k]; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 29; }
+    return h & (UINT64_MAX >> 2) & ~1ull;
+}
+static uint64_t mark_no(const char *path) {                          /* the number in it, or that of a file without a mark */
     uint8_t b[VOS_MARK]; uint64_t no = 0; int k;
     for (int q = 0; (k = mark_get(path, b)) < 0 && q < 200; q++) v9_sleep_ms(q < 5 ? 0 : 1);
-    if (k > 0) memcpy(&no, b + 16, 8);
+    if (k > 0) memcpy(&no, b + 16, 8); else no = mark_bare(path);
     return no;
+}
+static __thread V9Stat mark_was;                                     /* the file before the change under way */
+static void lock_stays(const char *path);
+/* after a change: could a reader take the file for the one before it? Then the mark stays, with its number */
+static void mark_same(const char *path) {
+    V9Stat st;
+    if (v9_stat(path, &st) || (st.st_ino == mark_was.st_ino && st.st_dev == mark_was.st_dev && st.st_size <= mark_was.st_size && vu_mtime_ns(&st) - vu_mtime_ns(&mark_was) < 10000000)) lock_stays(path);
 }
 static int mark_tail(int fd, uint64_t size, uint32_t *c) {           /* the CRC of the last bytes of the state */
     uint8_t t[72]; const uint64_t n = size < sizeof t ? size : sizeof t;
@@ -215,8 +232,7 @@ static void plain_end(int fd, const char *path, PlainEnd *e) {
         uint8_t b[VOS_MARK]; V9Stat st;
         const int m = mark_get(path, b);
         if (m < 0) { v9_sleep_ms(k < 5 ? 0 : 1); continue; }
-        e->seq = 0;
-        if (m) memcpy(&e->seq, b + 16, 8);
+        if (m) memcpy(&e->seq, b + 16, 8); else e->seq = mark_bare(path);
         e->open = e->seq & 1;
         if (v9_fstat(fd, &st)) return;
         if (m && mark_counts(fd, b, (uint64_t)st.st_size, &e->end)) { e->end = w5_seal_start_fd(fd, e->end); e->live = 1; return; }
@@ -233,7 +249,7 @@ static int mark_begin_as(const char *path, int op) {
     if (fd < 0) return -1;
     V9Stat st; uint64_t end = 0, raw = 0; uint32_t c = 0;
     int rc = v9_fstat(fd, &st);
-    if (!rc) { raw = (uint64_t)st.st_size; end = w5_fec_logical_end_fd(fd, raw); rc = mark_tail(fd, end, &c); }
+    if (!rc) { mark_was = st; raw = (uint64_t)st.st_size; end = w5_fec_logical_end_fd(fd, raw); rc = mark_tail(fd, end, &c); }
     int e = errno;
     v9_close_fd(fd);
     errno = e;
@@ -253,6 +269,7 @@ static int mark_begin(const char *path) { return mark_begin_as(path, VCK_APPEND)
 static void mark_end(void) {
     if (!mark_own) return;
     if (mark_put(mark_own, mark_seq + 1, 0, 0)) { int fd = vos_mark_open(mark_own, O_WRONLY); if (fd >= 0) { if (v9_ftruncate(fd, 0)) {} v9_close_fd(fd); } }
+    mark_same(mark_own);
     if (mark_noted && (w5_fec_pct(mark_own) || vr_is(mark_own))) { char no[300]; vck_done(mark_own, no, sizeof no); }      /* after the mark. Without new repair bytes it stays: the next writer makes them */
     mark_noted = 0; mark_trails = 0;
     free(mark_own); mark_own = NULL;
@@ -283,6 +300,7 @@ static int mark_mend(const char *path, char *err, size_t errlen) {
     int bad = 0;
     char *part = NULL;
     const uint64_t raw = v9_fstat(fd, &st) ? 0 : (uint64_t)st.st_size;
+    mark_was = st;
     if (raw && mark_counts(fd, b, raw, &size) && size < raw && w5_fec_logical_end_fd(fd, raw) != size) {      /* else only its own repair bytes stand there, whole */
         if (!mark_fec(fd, size, raw)) bad = vrc_save(path, fd, size, raw, 0, VRC_FROM_FILE, &part, err, errlen) != VU_OK;
         if (!bad && (v9_ftruncate(fd, size) || v9_fsync(fd))) { box_fail(err, errlen, "%s: %s", path, strerror(errno)); bad = 1; }
@@ -293,7 +311,7 @@ static int mark_mend(const char *path, char *err, size_t errlen) {
     }
     free(part);
     v9_close_fd(fd);
-    if (!bad) mark_put(path, seq + 1, 0, 0);
+    if (!bad) { mark_put(path, seq + 1, 0, 0); mark_same(path); }
     return bad ? -1 : 0;
 }
 
@@ -473,10 +491,150 @@ static void line_leave(const char *np, Line *l) {
     line_lock(l->fd, LINE_AT + l->no, 1, -1);
     v9_close_fd(l->fd); l->fd = -1;
 }
-/* the writers' lock -> LK_. most 0: one try. LK_SYS: errno. First come, first served */
+/* ---- WHAT A FILE LEAVES BESIDE ITSELF. The last one who is done with a file takes away <file>.lock, .readers, .readers.next, .rows and a .wal in which nothing stands. Always in this order: the lock on
+ * it alone, without waiting; is it still the file of that name; away with it; the lock back. And whoever gets a lock on one of them looks afterwards whether it still has that name, and opens again
+ * if not. So nobody guards a file with a lock that others do not see. The writers' lock is held for all of it, so no writer looks at readers or rows meanwhile, and .lock itself goes last.
+ * What stays: a lock file with the mark or the note of a change that did not end; one that another user owns or that others may write, for somebody put it there; and all of them after a crash,
+ * until somebody closes the file again */
+typedef struct { int fd, stays; char *path; } LockOf;
+static LockOf *lock_all; static uint32_t lock_nall;                  /* the writers' locks this program has. By their number: a transaction gives its lock from thread to thread */
+typedef struct { char *path; uint32_t open; int seen; } Beside;      /* open: handles of a database here, seen: readers' files may be there */
+static Beside *beside_all; static uint32_t beside_n;
+static pthread_mutex_t lock_mu = PTHREAD_MUTEX_INITIALIZER;          /* never held while a file is touched */
+static void *lock_more(void *p, size_t n) { void *q = realloc(p, n); if (!q) { fputs("vcol: out of memory\n", stderr); abort(); } return q; }
+#ifndef _WIN32
+static void lock_forked(void) { pthread_mutex_init(&lock_mu, NULL); lock_nall = beside_n = 0; }      /* locks and handles belong to the parent, and so does the clearing away */
+static void lock_watch(void) { pthread_atfork(NULL, NULL, lock_forked); }
+static pthread_once_t lock_once = PTHREAD_ONCE_INIT;
+#define LOCK_WATCH() pthread_once(&lock_once, lock_watch)
+#else
+#define LOCK_WATCH() (void)0
+#endif
+static void lock_is(int fd, const char *path) {
+    LOCK_WATCH();
+    pthread_mutex_lock(&lock_mu);
+    uint32_t k = 0; while (k < lock_nall && lock_all[k].fd != fd) k++;
+    if (k == lock_nall) { lock_all = (LockOf *)lock_more(lock_all, ((size_t)lock_nall + 1) * sizeof *lock_all); lock_nall++; } else free(lock_all[k].path);      /* one that was closed without a word */
+    lock_all[k] = (LockOf){fd, 0, v9_strdup(path)};
+    pthread_mutex_unlock(&lock_mu);
+}
+static char *lock_take(int fd, int *stays) {
+    char *p = NULL;
+    pthread_mutex_lock(&lock_mu);
+    for (uint32_t k = 0; k < lock_nall; k++) if (lock_all[k].fd == fd) { p = lock_all[k].path; *stays = lock_all[k].stays; lock_all[k] = lock_all[--lock_nall]; break; }
+    pthread_mutex_unlock(&lock_mu);
+    return p;
+}
+static void lock_stays(const char *path) {
+    pthread_mutex_lock(&lock_mu);
+    for (uint32_t k = 0; k < lock_nall; k++) if (!strcmp(lock_all[k].path, path)) lock_all[k].stays = 1;
+    pthread_mutex_unlock(&lock_mu);
+}
+/* open: +1 a handle of this database, -1 it is closed, 0 a reader only. -> how many handles are open now */
+static uint32_t beside_note(const char *path, int open) {
+    LOCK_WATCH();
+    pthread_mutex_lock(&lock_mu);
+    uint32_t k = 0, n = 0; while (k < beside_n && strcmp(beside_all[k].path, path)) k++;
+    if (k == beside_n && open >= 0) { beside_all = (Beside *)lock_more(beside_all, ((size_t)beside_n + 1) * sizeof *beside_all); beside_all[beside_n++] = (Beside){v9_strdup(path), 0, 0}; }
+    if (k < beside_n) { Beside *b = &beside_all[k]; if (open > 0) b->open++; else if (open < 0 && b->open) b->open--; b->seen = 1; n = b->open; }
+    pthread_mutex_unlock(&lock_mu);
+    return n;
+}
+static int beside_open(const char *path) {
+    pthread_mutex_lock(&lock_mu);
+    uint32_t k = 0; while (k < beside_n && strcmp(beside_all[k].path, path)) k++;
+    const int n = k < beside_n && beside_all[k].open;
+    pthread_mutex_unlock(&lock_mu);
+    return n;
+}
+static void beside_forget(const char *path) {
+    pthread_mutex_lock(&lock_mu);
+    for (uint32_t k = 0; k < beside_n; k++) if (!strcmp(beside_all[k].path, path) && !beside_all[k].open) { free(beside_all[k].path); beside_all[k] = beside_all[--beside_n]; break; }
+    pthread_mutex_unlock(&lock_mu);
+}
+static int beside_ours(const char *p) {                              /* made by this library for this user, not put there by hand */
+#ifdef _WIN32
+    (void)p; return 1;
+#else
+    struct stat st;
+    return !lstat(p, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022);
+#endif
+}
+/* 1: the whole of fd is locked for the moment in which its file is taken away, and by nobody else */
+static int beside_whole(int fd) {
+#ifdef _WIN32
+    return !line_lock(fd, 0, UINT64_MAX >> 1, 1);
+#else
+    return !VCOL_FLOCK(fd, 1, "away") && (!LINE_THERE || !line_lock(fd, 0, INT64_MAX, 1));
+#endif
+}
+static int vr_note_waits(const char *file);                          /* db/db.c: path.lock says where a commit began that did not end */
+static int vt_wal_idle(const char *file);                            /* db/db.c: the log is not named by the state, and nothing stands in it */
+/* the caller has the writers' lock */
+static void beside_away(const char *path) {
+    static const char *const more[] = {".readers", ".readers.next", ".rows"};
+    for (size_t k = 0; k < sizeof more / sizeof *more; k++) {
+        char *p = lock_path(path, more[k]);
+        const int fd = v9_open(p, (O_RDWR | O_CLOEXEC) | O_BINARY);
+        if (fd >= 0) { if (beside_whole(fd) && same_file(fd, p) && beside_ours(p)) v9_unlink(p); v9_close_fd(fd); }
+        free(p);
+    }
+    char *w = lock_path(path, ".wal"); V9Stat st;
+    if (!v9_stat(w, &st) && vt_wal_idle(path) && beside_ours(w)) v9_unlink(w);
+    free(w);
+}
+/* the writers' lock is given back; if nobody here has the file open, with all that lies beside it */
+static void lock_drop(int fd) {
+    const int e = errno; int stays = 0; char *path = lock_take(fd, &stays);
+    if (path && !beside_open(path)) {
+        beside_away(path);
+        char *lp = lock_path(path, ".lock"); uint8_t b[VOS_MARK]; uint64_t no = 0; const int m = mark_get(path, b);
+        if (m > 0) memcpy(&no, b + 16, 8);
+        if (!stays && m >= 0 && !(no & 1) && !vr_note_waits(path) && same_file(fd, lp) && beside_ours(lp)) {
+#ifdef _WIN32
+            char *c = lock_path(path, ".commit"); v9_unlink(c); free(c);
+#endif
+            v9_unlink(lp);
+        }
+        free(lp); beside_forget(path);
+    }
+    free(path);
+    VCOL_FUNLOCK(fd); v9_close_fd(fd);
+    errno = e;
+}
+/* somebody is done with the file and has no lock on it: is something left to take away? Whoever writes it now does it afterwards */
+static void beside_sweep(const char *path) {
+    static const char *const any[] = {".readers", ".lock", ".rows", ".readers.next"};
+    const int e = errno; int some = 0; V9Stat st;
+    if (beside_open(path)) return;
+    for (size_t k = 0; k < sizeof any / sizeof *any && !some; k++) { char *p = lock_path(path, any[k]); some = !v9_stat(p, &st); free(p); }
+    if (!some) beside_forget(path);
+    else {
+        char *lp = lock_path(path, ".lock"); const int there = !v9_stat(lp, &st);
+        if (!there || beside_ours(lp)) {                             /* a lock file of somebody else is no reason to make them wait */
+            const int fd = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
+            if (fd >= 0 && !VCOL_FLOCK(fd, 1, "writers")) { if (same_file(fd, lp)) { lock_is(fd, path); lock_drop(fd); } else { VCOL_FUNLOCK(fd); v9_close_fd(fd); } }
+            else if (fd >= 0) v9_close_fd(fd);
+        }
+        free(lp);
+    }
+    errno = e;
+}
+/* the program ends: files that were only read */
+static void beside_end(void) {
+    for (;;) {
+        char *p = NULL;
+        pthread_mutex_lock(&lock_mu);
+        for (uint32_t k = 0; k < beside_n && !p; k++) if (!beside_all[k].open) { p = beside_all[k].path; beside_all[k] = beside_all[--beside_n]; }
+        pthread_mutex_unlock(&lock_mu);
+        if (!p) return;
+        beside_sweep(p); free(p);
+    }
+}
+/* the writers' lock -> LK_. most 0: as good as one try; whoever only takes away a lock file is gone within that. LK_SYS: errno. First come, first served */
 static int lock_writers(const char *path, uint32_t most, int *out) {
     char *lp = lock_path(path, ".lock"), *np = lock_path(path, ".lock.next");
-    const double end = mono_now() + most / 1000.0;
+    const double end = mono_now() + (most ? most : 2) / 1000.0;
     Line l;
     int fd = -1, rc = line_join(np, 0, end, &l);
     for (uint32_t k = 0; !rc; k++) {
@@ -496,6 +654,7 @@ static int lock_writers(const char *path, uint32_t most, int *out) {
     }
     const int e = errno;
     line_leave(np, &l);
+    if (!rc) lock_is(fd, path);
     free(lp); free(np);
     errno = e; *out = fd;
     return rc;
@@ -668,12 +827,12 @@ void w5box_unlock(W5Lock *l) {
     for (uint32_t k = 0; k < hst_nlock; k++) if (l->mutex >= 0 && hst_lock[k].mutex == l->mutex) { mine = hst_lock[k].path; hst_lock[k] = hst_lock[--hst_nlock]; break; }
     vt_unlock(l);
     if (l->fd >= 0) { VCOL_FUNLOCK(l->fd); v9_close_fd(l->fd); }
-    if (l->mutex >= 0) { VCOL_FUNLOCK(l->mutex); v9_close_fd(l->mutex); }
+    if (l->mutex >= 0) lock_drop(l->mutex);
     l->fd = l->mutex = -1;
     vt_tell_log();
     const int due = hst_due != NULL;
     if (due) { free(mine); mine = hst_due; hst_due = NULL; }
-    if (mine) { hst_self = (uint32_t)due; hst_after(mine); hst_self = 0; if (due) hst_due_count(mine, 0); free(mine); }
+    if (mine) { hst_self = (uint32_t)due; hst_after(mine); hst_self = 0; if (due) hst_due_count(mine, 0); beside_sweep(mine); free(mine); }      /* the history has read it once more */
     errno = e;
 }
 
