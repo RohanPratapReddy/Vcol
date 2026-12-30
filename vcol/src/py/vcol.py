@@ -630,6 +630,7 @@ class VColio:
         return self._ensure_open().read_dict(cols, start, count, threads)
 
     def find(self, col, low, high=None):
+        """The numbers of the rows with this value, or with one from low to high. A value may be given as it is or as text."""
         return self._ensure_open().find(col, low, high)
 
     def doc_find(self, col, path, low, high=None):

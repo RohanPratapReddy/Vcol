@@ -516,6 +516,16 @@ def main():
         _eq(got_cols[0], [1, 2, 3, None, 5], "read_columns id")
         found = t.find("id", "2")
         _eq(found, [1], "find id=2")
+        _eq(t.find("id", 2), [1], "find id=2, a number")
+        _eq(t.find("score", 1.5, 3), [1, 2], "find score from 1.5 to 3, numbers")
+        _eq(t.find("name", "b"), [1], "find a text")
+        for wrong in (None, b"b"):
+            try:
+                t.find("name", wrong)
+            except TypeError:
+                pass
+            else:
+                _fail(f"find took {wrong!r}")
         if t.verify() is not True:
             _fail("verify did not return True")
 
@@ -528,6 +538,7 @@ def main():
     with VColio(path) as t:
         _eq(t.columns(), ["id", "name", "score", "flag"], "columns after append_columns")
         _eq(t.read_column("flag"), [True, False, True, False, True, False], "flag")
+        _eq(t.find("flag", True), [0, 2, 4], "find flag=True")
         t.verify()
 
     vc.fec_add(10)

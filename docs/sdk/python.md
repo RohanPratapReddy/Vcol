@@ -40,14 +40,14 @@ Reading:
 with VColio("sales.vcol") as t:
     t.read_dict(["price"], start=1, count=2)       # {'price': [5.25, 4.0]}
     t.take([0, 2], ["id"])                         # single rows by number: {'id': [1, 3]}
-    t.find("id", "2")                              # [1]: the rows with this value, given as text
-    t.find("price", "4", "6")                      # [1, 2]: from .. to
+    t.find("id", 2)                                # [1]: the rows with this value
+    t.find("price", 4, 6)                          # [1, 2]: from .. to
     t.filter([("price", ">", 3.9), ("product", "IS_NOT_NULL")])     # [1]: all tests; match_all=False: one is enough
     for batch in t.scan(["id", "price"], batch_size=2):             # a table larger than the memory
         print(batch["id"])
 ```
 
-`find` takes its values as text, whatever the type of the column is.
+`find` takes a value as it is, or as text: `t.find("id", "2")` gives the same.
 
 Changing. Every call is one change, whole or not at all:
 

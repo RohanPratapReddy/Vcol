@@ -33,7 +33,7 @@ What does not work, or not yet.
 
 - No package is in a registry; all are built from source.
 - With `-std=c11` the header does not compile; take `-std=gnu11`.
-- Python has no type hints, and `find` takes its values as text.
+- Python has no type hints.
 - JavaScript has no types for `FileSystem`; Rust and Go have no file systems.
 - Seals are made only with the program.
 

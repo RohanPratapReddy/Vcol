@@ -1650,24 +1650,33 @@ static PyObject *table_read_dict(PyVcolTable *self, PyObject *args, PyObject *kw
     return table_read_columns_impl(self, args, kw, 1);
 }
 
+/* what is searched for, as the text that w5set_find takes: a text itself, or a number, truth, date .. written out. A new reference */
+static PyObject *find_text(PyObject *v) {
+    if (PyUnicode_Check(v)) return Py_NewRef(v);
+    if (PyBool_Check(v)) return PyUnicode_FromString(v == Py_True ? "true" : "false");
+    if (v == Py_None || PyBytes_Check(v) || PyByteArray_Check(v)) return PyErr_Format(PyExc_TypeError, "find takes a text, a number, a truth or a date, not %.100s", Py_TYPE(v)->tp_name);
+    return PyObject_Str(v);
+}
 static PyObject *table_find(PyVcolTable *self, PyObject *args, PyObject *kw) {
-    if (ensure_open(self)) return NULL;
     static char *kwlist[] = {"col", "low", "high", NULL};
     PyObject *col_obj = NULL, *low_obj = NULL, *high_obj = Py_None;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|O", kwlist, &col_obj, &low_obj, &high_obj)) return NULL;
     uint32_t col = 0;
-    if (resolve_col(self->set, col_obj, &col)) return NULL;
     if (high_obj == Py_None) high_obj = low_obj;
     Py_ssize_t ll = 0, hl = 0;
-    const char *lp = PyUnicode_AsUTF8AndSize(low_obj, &ll);
-    const char *hp = PyUnicode_AsUTF8AndSize(high_obj, &hl);
-    if (!lp || !hp) return NULL;
+    PyObject *lt = find_text(low_obj), *ht = lt ? find_text(high_obj) : NULL;
+    const char *lp = ht ? PyUnicode_AsUTF8AndSize(lt, &ll) : NULL, *hp = lp ? PyUnicode_AsUTF8AndSize(ht, &hl) : NULL;
+    if (!hp || ensure_open(self) || resolve_col(self->set, col_obj, &col)) {      /* opened last: a value may bring code of its own that closes the table */
+        Py_XDECREF(lt); Py_XDECREF(ht);
+        return NULL;
+    }
     uint64_t *rows = NULL, n = 0;
     char err[512] = "";
     int rc;
     TABLE_BEGIN
     rc = w5set_find(self->set, col, (const uint8_t *)lp, (uint64_t)ll, (const uint8_t *)hp, (uint64_t)hl, &rows, &n, err, sizeof err);
     TABLE_END
+    Py_DECREF(lt); Py_DECREF(ht);
     if (rc) { set_vcol_err(err); return NULL; }
     PyObject *res = u64_arr_to_py(rows, n);
     free(rows);
