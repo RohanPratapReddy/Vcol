@@ -1,5 +1,5 @@
 """The service of the database app: app.py PROGRAM [NAME ...]. A page that is written here in Python asks it, also as nobody should. With protoc at hand every answer is also read by it."""
-import base64, gzip, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, base64, gzip, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 VCOL = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -107,6 +107,10 @@ def stop(p, how=signal.SIGINT):
         p.send_signal(signal.CTRL_BREAK_EVENT if WIN else how)
 
 
+NOBODY = tempfile.mkdtemp(prefix="vcol_app_none_")
+atexit.register(shutil.rmtree, NOBODY, True)
+
+
 class Fail(Exception):
     def __init__(self, code, text, rows=None):
         super().__init__("%d %s" % (code, text))
@@ -114,9 +118,14 @@ class Fail(Exception):
         self.rows = json.loads(rows) if rows else None
 
 
+class SignedOut(Exception):
+    pass
+
+
 class Service:
-    def __init__(self, *folders, idle=30, env=None):
-        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(env or {})}, **GROUP)
+    def __init__(self, *folders, idle=30, more=(), data=None, env=None):      # data: where the file of users and the settings are; never the users of whoever runs the tests
+        own = {"VCOL_DATA_DIR": data, "VCOL_CONFIG_DIR": data} if data else {"VCOL_DATA_DIR": NOBODY}
+        self.p = subprocess.Popen([VCOL, "app", *folders, "--idle", str(idle), *more], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **own, **(env or {})}, **GROUP)
         begun.append(self.p)
         a = self.p.stdout.readline().strip()
         assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#[0-9a-f]{32}", a), a + self.p.stderr.read()
@@ -230,6 +239,8 @@ class Page:
                 self.got[i].append(m[1])
             else:
                 self.told.append(m[1])
+                if one(m[1], 13) is not None:
+                    raise SignedOut
 
     def ask(self, kind, *fields):
         return self.wait(self.send(kind, *fields))
@@ -1306,7 +1317,498 @@ def e_code(p, sql):                      # what the engine itself says of it
     raise AssertionError("it went through")
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, history)}
+
+def signin(d):
+    """with a file of users nothing goes without signing in, and then only what the user may"""
+    data, files = os.path.join(d, "data"), os.path.join(d, "files")
+    os.mkdir(data)
+    os.mkdir(files)
+
+    def put(name, text):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text + "\n")
+        return os.path.join(d, name)
+    master = put("master", "the password of the file")
+    env = dict(os.environ, VCOL_DATA_DIR=data, VCOL_CONFIG_DIR=data)
+
+    def users(*a):
+        subprocess.run([VCOL, "users", *a, "--master-file", master], env=env, check=True, capture_output=True)
+    users("init")
+    for name, may, more in (("boss", "all", ()), ("ann", "select", ()), ("writer", "select, insert", ()), ("none", "", ()), ("new", "select", ("--must-change",))):
+        users("add", name, "--password-file", put(name, name + " password"), "--permissions", may, *more)
+    r = subprocess.run([VCOL, "app", files, "--master-file", put("wrong", "not the password at all")], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 7 and "http" not in r.stdout, r            # without the key there is no service
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    LOGIN, PASSWORD, LOGOUT = 12, 13, 14
+
+    def login(q, name, pw=None):
+        w = one(q.ask(LOGIN, (1, name), (2, pw or name + " password"))[0], 12)
+        return one(w, 2).decode(), one(w, 3, b"").decode(), one(w, 4, 0)
+    fails(-4, p.ask, LIST)
+    fails(-4, p.open, "s.vcol")
+    a = fails(-4, login, p, "boss", "wrong password")
+    assert a == fails(-4, login, p, "nobody")
+    assert login(p, "BOSS", "boss password")[0] == "boss"
+    fails(-4, login, Page(s, secret=p.secret), "ann", "x" * 9)
+    p.open("s.vcol", create=True)
+    p.sql("CREATE TABLE t (id INT PRIMARY KEY, x TEXT); INSERT INTO t VALUES (1, 'one')", CHANGE)
+    fails(-4, p.sql, "CREATE USER u PASSWORD 'long enough'", CHANGE)  # all: without grant
+    # another connection has the secret and is nobody yet
+    q = Page(s, secret=p.secret)
+    fails(-4, q.open, "s.vcol")
+    assert login(q, "ann")[1] == "select"
+    q.open("s.vcol")
+    assert q.sql("SELECT x FROM t") == [("one",)]
+    for text in ("INSERT INTO t VALUES (2, 'two')", "UPDATE t SET x = 'no'", "DELETE FROM t", "DROP TABLE t", "ALTER TABLE t ADD COLUMN y INT", "CREATE TABLE z (a INT)", "GRANT all ON * TO public", "SET RIGHTS passwords", "BEGIN IMMEDIATE; SELECT 1"):
+        for more in ((), (CHANGE,)):
+            try:
+                q.sql(text, *more)
+            except Fail:
+                continue
+            assert text.startswith("BEGIN"), text
+    for what, a, b in ((20, "t", None), (18, "main", None), (11, None, None)):      # DROP, DROP_DB, VACUUM
+        fails(-4, q.ask, DO, (1, q.file), (2, what), *([(3, a)] if a else []), (5, 1))
+    try:
+        q.open("made.vcol", create=True)
+        raise AssertionError("made")
+    except Fail as e:
+        assert e.code == -4 and not os.path.exists(os.path.join(files, "made.vcol"))
+    p.sql("INSERT INTO t VALUES (3, 'three')", CHANGE)                 # the reader holds no lock
+    # out: the files are closed, and the next one has the own rights
+    q.ask(LOGOUT)
+    fails(-4, q.sql, "SELECT 1")
+    login(q, "writer")
+    fails(-2, q.sql, "SELECT 1")                                       # this file belonged to ann
+    q.open("s.vcol")
+    q.sql("INSERT INTO t VALUES (4, 'four')", CHANGE)
+    fails(-4, q.sql, "DELETE FROM t", CHANGE)
+    # the history names who was signed in, not the account of the computer; only who may do everything switches it
+    refused(story, q, 2)
+    assert story(p, 2)["on"]
+    q.sql("INSERT INTO t VALUES (5, 'five')", CHANGE)
+    p.sql("INSERT INTO t VALUES (6, 'six')", CHANGE)
+    assert [(e["who"], e["how"]) for e in story(p, limit=2, without_cleanup=True)["entries"]] == [("boss", "SQL INSERT"), ("writer", "SQL INSERT")], story(p)
+    refused(story, q, 3)
+    q.ask(LOGOUT)
+    login(q, "none")
+    fails(-4, q.ask, LIST)
+    q.ask(LOGOUT)
+    # a password that has to be changed
+    assert login(q, "new")[2] == 1
+    fails(-4, q.ask, LIST)
+    fails(-4, q.ask, PASSWORD, (1, "wrong password"), (2, "another password"))
+    w = one(q.ask(PASSWORD, (1, "new password"), (2, "another password"))[0], 12)
+    assert one(w, 4, 0) == 0
+    q.ask(LIST)
+    q.ask(LOGOUT)
+    fails(-4, login, q, "new")
+    login(q, "new", "another password")
+    assert p.sql("SELECT count(*) FROM t") == [(5,)]
+    s.end()
+
+
+USERS, USER_SET, USER_REMOVE = 17, 18, 19
+
+
+def with_users(d, *people):
+    """a file of users, a folder, and a service; people: name, permissions, more options"""
+    data, files = os.path.join(d, "data"), os.path.join(d, "files")
+    os.mkdir(data)
+    os.mkdir(files)
+
+    def put(name, text):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text + "\n")
+        return os.path.join(d, name)
+    master = put("master", "the password of the file")
+    env = dict(os.environ, VCOL_DATA_DIR=data, VCOL_CONFIG_DIR=data)
+
+    def users(*a, ok=True):
+        r = subprocess.run([VCOL, "users", *a, "--master-file", master], env=env, capture_output=True, text=True, timeout=120)
+        assert (r.returncode == 0) == ok, r
+        return r.stdout
+    users("init")
+    for name, may, *more in people:
+        users("add", name, "--password-file", put(name, name + " password"), "--permissions", may.replace("FILES", files), *more)
+    return data, files, master, users
+
+
+def login(q, name, pw=None):
+    return one(q.ask(12, (1, name), (2, pw or name + " password"))[0], 12)
+
+
+def nodes(d):
+    """a file whose cluster has another file: who has fewer rights there does not get its keys by moving them here"""
+    data, files, master, users = with_users(d, ("boss", "all, grant, users"), ("one", 'all, grant on "FILES/a.vcol"'), ("less", 'all, grant on "FILES/a.vcol"; select on "FILES/b.vcol"'), ("both", 'all, grant on "FILES/*"'))
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    for name in ("b.vcol", "a.vcol"):
+        p.open(name, create=True)
+        p.sql("CREATE TABLE t (id INT)", CHANGE)
+    p.sql("CLUSTER MODE files", CHANGE)
+    p.sql("CLUSTER MEET '%s/b.vcol' 'second'" % files, CHANGE)
+    p.sql("CLUSTER MOVESLOTS '0-16383' 'second'", CHANGE)
+    b = Page(s, secret=p.secret)
+    login(b, "boss")
+    b.open("b.vcol")
+    b.sql("KEY SET k 'the secret'", CHANGE)
+    for name in ("one", "less", "both"):
+        q = Page(s, secret=p.secret)
+        login(q, name)
+        q.open("a.vcol")
+        if name == "both":
+            q.sql("CLUSTER MOVESLOTS '0-16383' 'node-a'", CHANGE)
+            assert "the secret" in str(q.sql("KEY GET k"))
+            break
+        for sql in ("CLUSTER MOVESLOTS '0-16383' 'node-a'", "CLUSTER SYNC", "CLUSTER NAME 'second' 'third'"):
+            try:
+                e = str(q.sql(sql, CHANGE))
+            except Fail as x:
+                e = str(x)
+            assert "the secret" not in e and files not in e, e
+        try:
+            assert "the secret" not in str(q.sql("KEY GET k"))
+        except Fail:
+            pass
+        assert "the secret" in str(b.sql("KEY GET k"))
+
+
+def permitted(d):
+    """rights on single tables, programs that do no more than who calls them, hidden names, and changes while the service runs"""
+    data, files, master, users = with_users(d, ("boss", "all, grant, users"), ("one", 'select, insert on "FILES/s.vcol#main.a"; select on "FILES/other/*"'), ("runs", 'execute, select on "FILES/s.vcol#main.a"; execute on "FILES/s.vcol"'))
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    w = login(p, "boss")
+    assert one(w, 5) == 1 and one(w, 6) == 30 * 60000
+    p.open("s.vcol", create=True)
+    p.sql("CREATE TABLE a (id INT PRIMARY KEY, x TEXT); CREATE TABLE secret_b (id INT PRIMARY KEY, hidden_col TEXT); INSERT INTO a VALUES (1, 'one'); INSERT INTO secret_b VALUES (1, 'b')", CHANGE)
+    r = subprocess.run([VCOL, "sql", files + "/s.vcol", "CREATE PROCEDURE wipe() BEGIN DELETE FROM secret_b; END"], capture_output=True, text=True, timeout=60)      # never over a connection
+    assert r.returncode == 0, r
+    p.open("t.vcol", create=True)
+    q = Page(s, secret=p.secret)
+    w = login(q, "one")
+    assert files not in one(w, 3).decode() and "{0}/s.vcol#main.a" in one(w, 3).decode() and not one(w, 5)
+    names = q.ask(LIST)[0]
+    assert b"s.vcol" in names and b"t.vcol" not in names
+    assert fails(-4, q.open, "t.vcol") == fails(-4, q.open, "not_there.vcol")      # whether it is there is not told
+    q.open("s.vcol")
+    assert q.sql("SELECT x FROM a") == [("one",)]
+    q.sql("INSERT INTO a VALUES (2, 'two')", CHANGE)
+    fails(-4, q.sql, "DELETE FROM a", CHANGE)
+    x, y = fails(-2, q.sql, "SELECT * FROM secret_b"), fails(-2, q.sql, "SELECT * FROM secret_c")
+    assert x.replace("secret_b", "secret_c") == y and "hidden_col" not in x
+    for what in range(1, 60):                                          # nothing that vdb_do knows tells the name
+        try:
+            o = b"".join(q.ask(DO, (1, q.file), (2, what)))
+        except Fail as e:
+            o = str(e).encode()
+        assert b"secret_b" not in o and b"hidden_col" not in o, (what, o[:300])
+    # a program with the rights of its maker, called by somebody with fewer
+    r = Page(s, secret=p.secret)
+    login(r, "runs")
+    r.open("s.vcol")
+    fails(-4, r.sql, "CALL wipe()", CHANGE)
+    p.open("s.vcol")
+    assert p.sql("SELECT count(*) FROM secret_b") == [(1,)]
+    # from outside and from inside, while it runs
+    users("set", "one", "--permissions", 'select on "%s/s.vcol"' % files)
+    assert q.sql("SELECT hidden_col FROM secret_b") == [("b",)]
+    fails(-4, q.sql, "INSERT INTO a VALUES (3, 'no')", CHANGE)
+    fails(-4, q.ask, USERS)
+    j = json.loads(one(one(p.ask(USERS)[0], 10), 2))
+    assert j["folders"] == [files] and [u["name"] for u in j["users"]] == ["boss", "one", "runs"]
+    no = {u["name"]: u["idx"] for u in j["users"]}
+    p.ask(USER_SET, (1, no["one"]), (7, 2))
+    try:
+        fails(-4, q.sql, "SELECT 1")
+    except SignedOut:                                                  # the service looks by itself too, every 30 seconds
+        pass
+    for bad in ((USER_SET, (1, no["boss"]), (7, 2)), (USER_SET, (1, no["boss"]), (5, "all")), (USER_REMOVE, (1, no["boss"]))):
+        fails(-4, p.ask, *bad)
+    fails(-1, p.ask, USER_SET, (1, no["runs"]), (5, "select on relative.vcol"))
+    p.ask(USER_SET, (2, "late"), (4, "late password"), (5, "select"))
+    login(Page(s, secret=p.secret), "late")
+    p.ask(USER_REMOVE, (1, no["runs"]))
+    assert '"late"' in users("list", "--json") and '"runs"' not in users("list", "--json")
+    s.end()
+
+
+def protected(d):
+    """a database that only the service can read, made there and made of an ordinary one"""
+    data, files, master, users = with_users(d, ("boss", "all"))
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    word = "a word to look for"
+
+    def fill(q):
+        q.sql("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", CHANGE)
+        for k in range(40):
+            q.sql("INSERT INTO t SELECT g + %d, '%s ' || g FROM generate_series(0, 99) AS s(g)" % (k * 100, word), CHANGE)
+        q.sql("UPDATE t SET x = 'changed' WHERE id < 10; DELETE FROM t WHERE id >= 3990", CHANGE)
+
+    def clean(name):
+        for f in os.listdir(files):
+            if f.startswith(name) and ".lock" not in f:
+                b = open(os.path.join(files, f), "rb").read()
+                assert not b or b.startswith(b"VCOLPROT"), (f, b[:16])
+                assert word.encode() not in b and b"VCLF" not in b
+    p.file = one(one(p.ask(OPEN, (2, "new.vcol"), (3, 1), (5, 1))[0], 5), 1)
+    fill(p)
+    clean("new")
+    p.open("plain.vcol", create=True)
+    fill(p)
+    want = p.sql("SELECT * FROM t ORDER BY id")
+    s.end()
+    clean("new")
+    plain = os.path.join(files, "plain.vcol")
+    other = lambda f: subprocess.run([VCOL, "sql", f, "SELECT count(*) FROM t"], capture_output=True, text=True, timeout=60)
+    assert "3990" in other(plain).stdout and other(os.path.join(files, "new.vcol")).returncode
+    users("protect", plain)
+    users("protect", plain, ok=False)
+    clean("plain")
+    assert other(plain).returncode and not [f for f in os.listdir(files) if "protect" in f]
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    for name in "new.vcol", "plain.vcol":
+        p.open(name)
+        assert p.sql("SELECT * FROM t ORDER BY id") == want, name
+        p.sql("INSERT INTO t VALUES (9999, 'late')", CHANGE)
+        clean(name[:-5])
+    s.end()
+    users("unprotect", plain)
+    assert "3991" in other(plain).stdout
+    assert open(plain, "rb").read(8) != b"VCOLPROT"
+
+
+def idle(d):
+    """who does nothing is signed out; what the page asks by itself does not count"""
+    data, files, master, users = with_users(d, ("ann", "all", "--policies", '{"idle_minutes":1}'))
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "ann")
+    p.open("s.vcol", create=True)
+    t = time.monotonic()
+    try:
+        while time.monotonic() - t < 150:
+            p.no += 1
+            p.got[p.no] = []
+            p.s.sendall(p.frame(2, msg((1, p.no), (QUERY, msg((1, p.file), (2, "SELECT 1"))), (30, 1))))
+            p.wait(p.no)
+            time.sleep(1)
+        raise AssertionError("still signed in")
+    except SignedOut:
+        assert 55 < time.monotonic() - t < 100
+    s.end()
+
+
+def oauth(d):
+    """a provider signs somebody in: only with its own proof, for this program and this attempt"""
+    import http.server
+    import ssl
+    import threading
+    import urllib.parse
+    key, pem = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", pem, "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    change, asked = {}, {}
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def say(self, o):
+            b = json.dumps(o).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            self.say({"issuer": change.get("issuer", issuer), "authorization_endpoint": issuer + "/in", "token_endpoint": issuer + "/token"})
+
+        def do_POST(self):
+            q = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+            good = q["code"] == "the code" and q["client_secret"] == "s3cret/+" and b64(hashlib.sha256(q["code_verifier"].encode()).digest()) == asked["code_challenge"]
+            now = int(time.time())
+            t = dict({"iss": issuer, "aud": "vcol", "sub": "4711", "nonce": asked["nonce"], "iat": now, "exp": now + 60}, **change)
+            self.say({"id_token": ".".join((b64(b"{}"), b64(json.dumps(t).encode()), "x"))} if good else {"error": "invalid_grant"})
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(pem, key)
+    web.socket = tls.wrap_socket(web.socket, server_side=True)
+    issuer = "https://localhost:%d" % web.server_port
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    data, files, master, users = with_users(d, ("ann", "select"))
+    with open(os.path.join(d, "secret"), "w") as f:
+        f.write("s3cret/+\n")
+    users("provider", "Test", "--oauth-issuer", issuer, "--client-id", "vcol", "--client-secret-file", os.path.join(d, "secret"))
+    assert "s3cret" not in users("provider")
+
+    def begin(p, link=0):
+        u = one(one(p.ask(15, (1, "Test"), (2, link))[0], 14), 1).decode()
+        assert u.startswith(issuer + "/in?")
+        asked.clear()
+        asked.update(urllib.parse.parse_qsl(u.split("?", 1)[1]))
+        return asked["state"]
+
+    def back(s, state, code="the code", more=""):
+        return s.get("/oauth?" + urllib.parse.urlencode({"code": code, "state": state}) + more)
+
+    def finish(p):
+        return one(p.ask(16)[0], 12)
+    s = Service(files, more=("--master-file", master), data=data)       # this certificate is not trusted
+    p = Page(s)
+    fails(-5, begin, p)
+    s.end()
+    s = Service(files, more=("--master-file", master), data=data, env={"SSL_CERT_FILE": pem})
+    p = Page(s)
+    state = begin(p)
+    assert finish(p) is None
+    assert b" 404 " in back(s, "0" * 64) and b" 200 " in back(s, state) and b" 404 " in back(s, state)
+    fails(-4, finish, p)                                               # nobody has this account yet
+    fails(-4, begin, p, 1)
+    login(p, "ann")
+    back(s, begin(p, 1))
+    assert one(finish(p), 2) == b"ann"
+    p.ask(14)
+    for bad in ({"sub": "4712"}, {"aud": "other"}, {"aud": ["vcol", "other"]}, {"iss": "https://localhost"}, {"nonce": "x"}, {"exp": 1}):
+        change.update(bad)
+        back(s, begin(p))
+        fails(-4, finish, p)
+        change.clear()
+    back(s, begin(p), "another code")
+    fails(-4, finish, p)
+    back(s, begin(p), more="&iss=https%3A%2F%2Fevil.example")
+    fails(-4, finish, p)
+    back(s, begin(p))
+    assert one(finish(p), 2) == b"ann"
+    p.ask(LIST)
+    s.end()
+    web.shutdown()
+
+
+def workers(d):
+    """long work of people who sign in: whose it is, where it may write, what of it is encrypted, and that it ends with the rights"""
+    data, files, master, users = with_users(d, ("boss", "all, grant, users"), ("reads", 'select on "FILES/s.vcol"; select, create on "FILES/out/*"'), ("writes", 'select, insert, create on "FILES/s.vcol"'))
+    os.mkdir(files + "/out")
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    p.file = one(one(p.ask(OPEN, (2, "s.vcol"), (3, 1), (5, 1))[0], 5), 1)      # protected
+    p.sql("CREATE TABLE a (id INT PRIMARY KEY, x TEXT); INSERT INTO a VALUES (1, 'one'), (2, 'two')", CHANGE)
+    w = Work(p)
+    cols = same("id", "x")
+    rows = lambda n, at=0: ("id,x\n" + "".join("%d,word %d\n" % (k + at, k) for k in range(n))).encode()
+    assert w.done(p.wait(w.begin("import", w.send("a.csv", rows(5, 10)), database="main", table="a", columns=cols)))[1]["rows"] == 5      # into a file that is encrypted
+    k = w.send("d.sql", b"CREATE TABLE z (id INT PRIMARY KEY); INSERT INTO z VALUES (7);")
+    p.wait(w.begin("look", k, format="postgres"))
+    p.wait(w.begin("import", k, format="postgres", database="old"))
+    assert p.sql("SELECT id FROM old.z") == [(7,)] and p.sql("SELECT count(*) FROM a") == [(7,)]
+    # copies of an encrypted file are encrypted, and can be read here; tables for other programs are not
+    p.wait(w.begin("backup", path="copy.vcol"))
+    p.wait(w.begin("export", path="part.vcol", format="vcol", database="main", table="a"))
+    p.wait(w.begin("export", path="a.csv", format="csv", database="main", table="a"))
+    for name in ("s.vcol", "copy.vcol", "part.vcol"):
+        assert open(os.path.join(files, name), "rb").read(8) == b"VCOLPROT", name
+    assert open(files + "/a.csv").read().startswith("id,x\n1,one\n")
+    c = Page(s, secret=p.secret)
+    login(c, "boss")
+    c.open("copy.vcol")
+    assert c.sql("SELECT count(*) FROM a") == [(7,)] and c.sql("SELECT id FROM old.z") == [(7,)]
+    c.open("part.vcol")
+    # who only reads
+    q = Page(s, secret=p.secret)
+    login(q, "reads")
+    q.open("s.vcol")
+    v = Work(q)
+    fails(-4, v.send, "b.csv", rows(3, 50))
+    fails(-4, lambda: q.wait(v.begin("export", path="b.csv", format="csv", database="main", table="a")))
+    fails(-4, lambda: q.wait(v.begin("backup", path="b.vcol")))
+    fails(-4, lambda: q.wait(v.begin("vacuum")))
+    assert not os.path.exists(files + "/b.csv")
+    q.wait(v.begin("export", path="out/b.csv", format="csv", database="main", table="a", where="id < 3"))
+    assert len(open(files + "/out/b.csv").read().splitlines()) == 3
+    fails(-4, lambda: q.wait(v.begin("export", path="out/b.csv", format="csv", database="main", table="a", replace=True)))      # there is something, and nothing says that it may go
+    # servers belong to who has all power
+    for ask in ((25,), (26, (1, 7), (3, "mine")), (LIST, (1, 1001)), (OPEN, (1, 1001), (2, "x.vcol"))):
+        fails(-4, q.ask, *ask)
+    assert p.ask(25)
+    # the work of one is not told to another; it is there again after signing out and in
+    r = Page(s, secret=p.secret)
+    login(r, "writes")
+    r.open("s.vcol")
+    x = Work(r)
+    n = 1500000
+    fails(-4, lambda: r.wait(x.begin("import", x.send("d.sql", b"CREATE TABLE y (id INT);"), format="postgres", database="more")))
+    big = x.send("big.csv", rows(n, 100))
+    x.begin("import", big, database="main", table="a", columns=cols, note={"id": "mine", "name": "Import"})
+    x.begin("import", big, database="main", table="b", new=True, columns=cols, note={"id": "next", "name": "Import"})
+    assert [y[1]["id"] for y in x.list()] == ["mine", "next"] and w.list() == [] and v.list() == []
+    no = x.list()[0][0]
+    fails(-2, p.ask, 24, (1, no))
+    r.ask(14)
+    fails(-4, r.ask, 23)
+    login(r, "writes")
+    assert [y[1]["id"] for y in x.list()] == ["mine", "next"]
+    assert x.done(r.wait(r.send(24, (1, no))))[1]["rows"] == n
+    # other rights: what goes on ends, with its page and without
+    r.open("s.vcol")
+    at = p.sql("SELECT count(*) FROM a")
+    again = x.begin("import", x.send("big.csv", rows(n, 5000000)), database="main", table="a", columns=cols, note={"id": "third", "name": "Import"})
+    who = {u["name"]: u["idx"] for u in json.loads(one(one(p.ask(USERS)[0], 10), 2))["users"]}["writes"]
+    p.ask(USER_SET, (1, who), (5, 'select on "%s/s.vcol"' % files))
+    r.ask(LIST)
+    assert "stopped" in str(refused(r.wait, again))
+    assert p.sql("SELECT count(*) FROM a") == at
+    p.ask(USER_SET, (1, who), (7, 2))
+    assert b"writes" in b"".join(p.ask(USERS))
+    s.end()
+    assert not [y for y in os.listdir(files) if ".take-" in y], os.listdir(files)
+
+
+def left(d):
+    """long work goes on when its page has gone, but not when its user may not go on: the service looks every 30 seconds"""
+    data, files, master, users = with_users(d, ("boss", "all, grant, users"), ("ann", 'select on "FILES/s.vcol"; create, drop on "FILES/out/*"'))
+    os.mkdir(files + "/out")
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    p.open("s.vcol", create=True)
+    w = Work(p)
+    n = 300000
+    w.do("import", w.send("a.csv", ("id\n" + "".join("%d\n" % k for k in range(n))).encode()), database="main", table="a", new=True, columns=same("id"))
+    q = Page(s, secret=p.secret)
+    login(q, "ann")
+    q.open("s.vcol")
+    v = Work(q)
+    v.begin("export", path="out/x.csv", format="csv", database="main", sql="SELECT count(*) FROM a x, a y WHERE x.id + y.id = -5", note={"id": "long", "name": "Export"})
+    time.sleep(1)
+    q.close()
+    who = {u["name"]: u["idx"] for u in json.loads(one(one(p.ask(USERS)[0], 10), 2))["users"]}["ann"]
+    q = Page(s, secret=p.secret)
+    login(q, "ann")
+    v = Work(q)
+    print("        while it goes on:", v.list())
+    assert [(y[1]["id"], y[3]) for y in v.list()] == [("long", 1)], v.list()      # it goes on
+    q.close()
+    p.ask(USER_SET, (1, who), (7, 2))
+    time.sleep(34)                       # nobody asks for it: the service finds out by itself
+    p.ask(USER_SET, (1, who), (7, 1))
+    q = Page(s, secret=p.secret)
+    login(q, "ann")
+    v = Work(q)
+    assert [(y[1]["id"], y[3]) for y in v.list()] != [("long", 1)], "it still runs"
+    e = str(refused(q.ask, 24, (1, v.list()[0][0])))
+    assert "stopped" in e, e
+    assert os.listdir(files + "/out") == []
+    s.end()
+
+
+TESTS = {f.__name__: f for f in (values, pages, rights, signin, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

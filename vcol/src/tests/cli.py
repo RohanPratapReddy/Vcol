@@ -1119,6 +1119,72 @@ def branches(v):
     assert v("cat", "one.vcol") == before
 
 
+def version_bytes(v):
+    """what changed inside of long values is kept byte by byte: removals, additions, updates; all versions come back exactly"""
+    import random
+    r = random.Random(7)
+    rows = 60
+    text = lambda n: "".join(r.choice("abcdefghijklmnopqrstuvwxyz ,.") for _ in range(n))
+    now = [text(r.randrange(4000, 9000)) for _ in range(rows)]
+    v.write("t.jsonl", "".join(json.dumps({"id": k, "body": x, "n": k * 3}) + "\n" for k, x in enumerate(now)))
+    v("import", "t.jsonl", "t.vcol")
+    v("ver", "t.vcol", "init")
+    v("ver", "t.vcol", "limits", "--diffs", "100", "--percent", "100")
+    states = [list(now)]
+
+    def change(x, what):
+        a = r.randrange(0, len(x) - 200)
+        n = r.randrange(1, 90)
+        return x[:a] + x[a + n:] if what == 0 else x[:a] + text(n) + x[a:] if what == 1 else x[:a] + text(r.randrange(1, 90)) + x[a + n:]
+    for step in range(5):
+        for k in r.sample(range(rows), 25):
+            for _ in range(r.randrange(1, 4)):
+                now[k] = change(now[k], r.randrange(3))
+            if step == 2 and k % 9 == 0:
+                now[k] = ""
+            if len(now[k]) < 400:
+                now[k] = now[k] + text(900)
+            v("set", "t.vcol", "body=" + now[k], "-w", "id = %d" % k)
+        v("ver", "t.vcol", "commit", "-m", "step %d" % step)
+        states.append(list(now))
+    for k in range(2, len(states) + 1):      # what changed, and where, is never compressed (SPEC 19.8)
+        b = open(v.path("t.versions/%d.vcol" % k), "rb").read()
+        assert b"DIF5" in b, k
+    for k, want in enumerate(states):
+        got = {x["id"]: x["body"] for x in v.rows("cat", "t.vcol@%d" % (k + 1))}
+        assert [got[i] for i in range(rows)] == want, k
+    sizes = {f: os.path.getsize(os.path.join(v.path("t.versions"), f)) for f in os.listdir(v.path("t.versions")) if f.endswith(".vcol")}
+    assert sizes["1.vcol"] > 4 * max(n for f, n in sizes.items() if f != "1.vcol"), sizes
+    one = json.loads(v("ver", "t.vcol", "compare", "1", "2", "--rows", "--json", code=NONE))["rows"][0]["places"]
+    assert one and all(c["sign"] == "~" and c["edits"] for c in one)
+    for c in one:                                                      # the list alone says how the lengths differ, and what stays stands where it says
+        a, b, at, to = states[0][c["row"]].encode(), states[1][c["row"]].encode(), 0, 0
+        for e in c["edits"]:
+            assert (e["kind"] == "remove") == (e["added"] == 0) and (e["kind"] == "add") == (e["removed"] == 0)
+            assert a[at:e["at"]] == b[to:to + e["at"] - at]
+            to += e["at"] - at + e["added"]
+            at = e["at"] + e["removed"]
+        assert a[at:] == b[to:]
+    assert "at byte" in v("ver", "t.vcol", "compare", "1", "2", "--rows", code=NONE)
+    # a small change in most of many long values, and one in all numbers beside them: the texts are stored as the bytes that come in
+    many = ["%d %s" % (k, text(700)) for k in range(1500)]
+    v.write("m.jsonl", "".join(json.dumps({"body": x, "n": k}) + "\n" for k, x in enumerate(many)))
+    v("import", "m.jsonl", "m.vcol")
+    v("init", "m.vcol")
+    v("ver", "m.vcol", "init")
+    v("sql", "m.vcol", "UPDATE m SET body = 'new ' || body || ' end', n = n + 1 WHERE n < 1300")
+    v("ver", "m.vcol", "commit", "-m", "most")
+    assert os.path.getsize(v.path("m.versions/2.vcol")) * 20 < os.path.getsize(v.path("m.versions/1.vcol"))
+    got = v.rows("cat", "m.vcol@2")
+    assert [x["body"] for x in got] == ["new " + x + " end" if k < 1300 else x for k, x in enumerate(many)]
+    assert [x["n"] for x in got] == [k + (k < 1300) for k in range(1500)] and [x["body"] for x in v.rows("cat", "m.vcol@1")] == many
+    for k in (0, 777, 1299, 1300):
+        assert v("get", "m.vcol@2", "-c", "body", "--row", str(k)).rstrip("\n") == ("new " + many[k] + " end" if k < 1300 else many[k])
+    v("ver", "t.vcol", "verify")
+    v("ver", "t.vcol", "export", "6", "six.vcol")
+    assert {x["id"]: x["body"] for x in v.rows("cat", "six.vcol")} == dict(enumerate(states[5]))
+
+
 def permissions(v):
     v.write("s.csv", CSV)
     v("import", "s.csv", "s.vcol", "--permissions", "append-only")
@@ -1188,6 +1254,91 @@ def sealed(v):
         v.write("two%d.txt" % k, "two")
         v("archive", "a.vcol", "put", "two%d.txt" % k, "--seal-key", "me.key", "--seal-change")
         v("check", "a.vcol", "--key", "me.pub")
+
+
+def users(v):
+    """vcol users: one encrypted file in the data folder; nothing readable in it, no way in without the key"""
+    v.write("master", "the password of the file\n")
+    v.write("master2", "another password of it\n")
+    v.write("short", "elevenbytes\n")
+    v.write("ann", "correct horse\n")
+    v.write("ann2", "battery staple\n")
+    v.write("no", "not this one\n")
+    e = {"VCOL_DATA_DIR": v.path("data"), "VCOL_CONFIG_DIR": v.path("conf")}
+    file = v.path("data/ucred.vcol")
+
+    def u(*args, key=("--master-file", "master"), **kw):
+        return v("users", *args, *key, env=e, **kw)
+
+    def one(name, **kw):
+        return json.loads(u("list", name, "--json", **kw))
+    assert v("users", "path", env=e).strip() == file
+    u("list", code=NOTFOUND)
+    u("init", key=("--master-file", "short"), code=(DATA, USAGE, FAIL))
+    assert not os.path.exists(file)
+    u("init")
+    u("init", code=(FAIL, DATA, USAGE))
+    assert WINDOWS or os.stat(file).st_mode & 0o777 == 0o600
+    assert u("list", "--json") == ""
+    assert u("add", "Ann", "--email", "ann@example.org", "--permissions", "insert select", "--password-file", "ann", "--policies", '{"max_failed":2,"lock_minutes":1}') == "1\n"
+    assert u("add", "bob", "--oauth-issuer", "https://id.example.com", "--oauth-subject", "4711") == "2\n"
+    a = one("ANN")
+    assert a["password"] is True and a["permissions"] == "select, insert" and a["status"] == "active" and "argon2" not in json.dumps(a)
+    b = one("bob")
+    assert b["password"] is False and b["oauth_subject"] == "4711"
+    raw = open(file, "rb").read()
+    for word in b"Ann", b"example", b"4711", b"argon2", b"user_name", b"password_hash", b"VCLF":
+        assert word not in raw, word
+    assert sorted(os.listdir(v.path("data"))) in (["ucred.vcol"], ["ucred.vcol", "ucred.vcol.open.lock"])      # no decrypted copy beside it
+    # what is refused changes nothing
+    was = u("list", "--json")
+    for bad in (["add", "ann", "--password-file", "ann"], ["add", "x@y", "--password-file", "ann"], ["add", "carl", "--oauth-issuer", "https://id.example.com", "--oauth-subject", "4711"],
+                ["add", "carl", "--no-password"], ["set", "bob", "--email", "ANN@example.org"], ["set", "bob", "--permissions", "fly"], ["set", "bob", "--policies", '{"nonsense":1}'],
+                ["set", "bob", "--policies", '{"sign_in":"password"}'], ["set", "bob", "--permissions", "select on x.vcol"], ["set", "bob", "--permissions", 'users on "/x.vcol"'], ["set", "bob", "--permissions", 'select on "/a/../x.vcol"'], ["set", "bob", "--net-key", "12"], ["set", "Ann", "--no-password"]):
+        u(*bad, code=(FAIL, DATA, USAGE, NOTFOUND))
+    assert u("list", "--json") == was
+    # signing in: by name and by address; two wrong ones lock it, then the right one does not help either, also in a new program
+    assert u("check", "ann", "--password-file", "ann") == "1\n" == u("check", "Ann@Example.org", "--password-file", "ann")
+    u("check", "bob", "--password-file", "ann", code=PERM)
+    nobody = v.err
+    u("check", "nobody", "--password-file", "ann", code=PERM)
+    assert v.err == nobody
+    for word in "no", "no", "ann":
+        u("check", "ann", "--password-file", word, code=PERM)
+        assert v.err == nobody
+    assert one("ann")["locked_until_ms"] > 0
+    u("set", "ann", "--password-file", "ann2")                         # a new password opens it again
+    u("check", "ann", "--password-file", "ann", code=PERM)
+    u("check", "ann", "--password-file", "ann2")
+    u("set", "ann", "--off")
+    u("check", "ann", "--password-file", "ann2", code=PERM)
+    assert "switched off" in v.err
+    u("set", "ann", "--on", "--must-change")
+    u("check", "ann", "--password-file", "ann2")
+    assert "has to be changed" in v.err
+    u("set", "bob", "--permissions", 'INSERT,select on "/data/*" ; all on /data/shop.vcol; delete on "/data/a ""b"".vcol#main.t"; users')
+    assert one("bob")["permissions"] == 'select, insert on "/data/*"; select, insert, update, delete, create, alter, drop, execute on "/data/shop.vcol"; delete on "/data/a ""b"".vcol#main.t"; users', one("bob")["permissions"]
+    # an older copy, a changed byte, another key
+    old = open(file, "rb").read()
+    u("remove", "bob", "-y")
+    now = open(file, "rb").read()
+    open(file, "wb").write(old)
+    u("list", code=CORRUPT)
+    for at in 300, len(now) // 2, len(now) - 5:
+        open(file, "wb").write(now[:at] + bytes([now[at] ^ 1]) + now[at + 1:])
+        u("list", code=(CORRUPT, PERM))
+    open(file, "wb").write(now)
+    assert u("add", "eve", "--password-file", "ann") == "3\n"          # the number of bob is not given again
+    u("rekey", "--new-master-file", "master2")
+    u("list", code=PERM)
+    assert len(u("list", "--json", key=("--master-file", "master2")).splitlines()) == 2
+    # a pair of keys in place of the password
+    v("keygen", "me", "--pq")
+    v("keygen", "other", "--pq")
+    u("rekey", "--new-key", "me.key", key=("--master-file", "master2"))
+    assert len(u("list", "--json", key=("--key", "me.key")).splitlines()) == 2
+    u("list", key=("--key", "other.key"), code=PERM)
+    u("list", key=("--key", "me.pub"), code=USAGE)
 
 
 def network(v):
@@ -1332,12 +1483,60 @@ def network(v):
         v("net", "serve", "data", "--key", "server.key", "--clients", "clients.txt", "--listen", at, code=PERM)
 
 
+def network_users(v):
+    """net serve --users: the permissions of each user, up to single tables"""
+    fp = {n: v("keygen", n, "--pq").strip().split()[-1] for n in ("server", "boss", "table", "none", "nobody")}
+    e = {"VCOL_DATA_DIR": v.path("users"), "VCOL_CONFIG_DIR": v.path("conf")}
+    v.write("master", "the password of the file\n")
+    os.makedirs(v.path("data/own"))
+    v("init", "data/shop.vcol")
+    v("init", "data/own/o.vcol")
+    v("sql", "data/shop.vcol", "CREATE TABLE a (id int PRIMARY KEY, x text); CREATE TABLE secret_b (id int PRIMARY KEY); INSERT INTO a VALUES (1, 'one')")
+    v("sql", "data/own/o.vcol", "CREATE TABLE a (id int PRIMARY KEY)")
+    u = lambda *a, **kw: v("users", *a, "--master-file", "master", env=e, **kw)
+    u("init")
+    root = os.path.realpath(v.path("data")).replace(os.sep, "/")
+    u("add", "boss", "--net-key", "boss.pub", "--permissions", "all")
+    u("add", "table", "--net-key", fp["table"], "--permissions", 'select on "%s/shop.vcol#main.a"' % root)
+    u("add", "none", "--net-key", "none.pub")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        at = "127.0.0.1:%d" % s.getsockname()[1]
+    p = subprocess.Popen(WRAP + [VCOL, "net", "serve", "data", "--key", "server.key", "--users", "--users-master-file", "master", "--listen", at], cwd=v.dir, stderr=subprocess.PIPE, env=dict(os.environ, **e))
+    net = lambda what, *a, who="table", **kw: v("net", what, at, *a, "--key", who + ".key", "--server", "server.pub", **kw)
+    try:
+        assert b"ready" in p.stderr.readline()
+        threading.Thread(target=p.stderr.read, daemon=True).start()
+        for who in "none", "nobody":
+            net("ping", who=who, code=PERM)
+        assert json.loads(net("ping", who="boss"))["rights"] == "rwuf"
+        assert [json.loads(x)["path"] for x in net("ls", "--json").splitlines()] == ["shop.vcol"]
+        assert "one" in net("sql", "shop.vcol", "SELECT * FROM a")
+        for bad in ("INSERT INTO a VALUES (2, 'x')", "DELETE FROM a", "DROP TABLE a"):
+            net("sql", "shop.vcol", bad, code=PERM)
+        net("sql", "shop.vcol", "SELECT * FROM secret_b", code=NOTFOUND)
+        net("get", "shop.vcol", code=PERM)
+        net("put", "data/own/o.vcol", "shop.vcol", "--force", code=PERM)
+        net("sql", "own/o.vcol", "SELECT * FROM a", code=PERM)
+        net("work", json.dumps({"op": "sql", "path": "shop.vcol", "sql": "DELETE FROM a", "cap": "all"}), code=PERM)
+        net("work", json.dumps({"op": "read", "path": "shop.vcol", "table": "a"}), code=PERM)
+        net("get", "shop.vcol", "copy.vcol", who="boss")
+        u("set", "table", "--permissions", "all")                      # it runs on
+        time.sleep(2.5)
+        net("sql", "shop.vcol", "INSERT INTO a VALUES (2, 'two')")
+        u("set", "table", "--off")
+        net("ping", code=PERM)
+    finally:
+        p.send_signal(signal.SIGINT)
+        p.wait(30)
+
+
 def main():
     base = tempfile.mkdtemp(prefix="vcol_cli_")
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, history, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, permissions, network, sealed, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, history, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

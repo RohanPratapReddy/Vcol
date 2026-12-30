@@ -1663,6 +1663,22 @@ int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *s
     if (!s || !out) return edit_fail(err, errlen, "invalid argument");
     *out = NULL;
     if (size) *size = 0;
+    const uint32_t ct = col < s->ncols ? w5set_col_dtype(s, col) : 0;
+    if (ct == 0x90 || ct == W5T_BYTES || (ct >= 0xE1 && ct <= 0xE6)) {      /* an old value that is kept as a difference */
+        W5Val w = {0};
+        const int one = ov_single(s, col, row, &w, err, errlen);
+        if (one < 0) return -1;
+        if (!one) {
+            if (w.valid && !w.valid[0]) { w5v_free(&w); return 1; }
+            if (w.kind != W5V_BYTES || w.rows != 1) { w5v_free(&w); return edit_fail(err, errlen, "only texts, documents and files can be read in pieces"); }
+            W5Blob *b = (W5Blob *)edit_xcalloc(sizeof *b);
+            b->own = w.bytes; w.bytes = NULL; b->size = w.ends[0];
+            w5v_free(&w);
+            if (size) *size = b->size;
+            *out = b;
+            return 0;
+        }
+    }
     if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -1;
     uint32_t i = r->named[lc], d = r->c[i].dtype;
     if (r->c[i].elem || !(d == 0x90 || d == W5T_BYTES || d == 0xEA || d == 0xEB || d == 0xEC || (d >= 0xE1 && d <= 0xE6))) return edit_fail(err, errlen, "only texts, documents and files can be read in pieces");

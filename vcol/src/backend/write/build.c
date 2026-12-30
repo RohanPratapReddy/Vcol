@@ -411,6 +411,7 @@ struct W5B {
     WJDoc doc;
     WJDoc pool[64]; uint32_t depth;                  /* one parse buffer per level of nesting */
     const uint8_t *hide; uint32_t hide_space;        /* inside a struct: where it is null, for the columns in its rows. table/structs.c */
+    int plain;                                       /* the column that is being written is a list as it is (W5In.plain): equal cells stand there as often as they come */
     int once;                                        /* the different structs of a column are being written: no index below an index */
 };
 static inline void w5b_add_ext(W5B *b, uint32_t col, const char *name, uint8_t *data, uint64_t len) {
@@ -524,7 +525,7 @@ static inline int digits3(uint64_t n) { return n < 256 ? 1 : n < 65536 ? 2 : 4; 
 static inline void packed(W5B *b, uint32_t i, uint32_t space, const uint8_t *data, const uint64_t *ends, uint64_t n, uint32_t *number, const uint32_t *first, uint64_t m) {
     uint32_t *num = number, *fst = (uint32_t *)first;
     int own = 0;
-    if (!num && n > 1 && !b->opt->safe) {
+    if (!num && n > 1 && !b->opt->safe && !b->plain) {
         uint64_t most = (uint64_t)(.6 * (double)n);
         num = (uint32_t *)w5_alloc(n * 4 + 4);
         fst = (uint32_t *)w5_alloc((most + 1) * 4 + 4);
@@ -2485,7 +2486,7 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
         uint32_t i = add_at(b, at, (uint32_t)in->arr.code, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
         if (b->opt->safe) { strings(b, i, at->space, in->bytes, in->ends, n, in->valid); return (int)i; }
-        if (!jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
+        if (b->plain || !jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
         W5A f = owned(b, n, 1, 'u');
         for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : w5_format_of(in->bytes + a, in->ends[r] - a); }
         uint32_t fl;
@@ -2548,7 +2549,11 @@ static int w5b_table(W5B *b, const W5In *in, uint32_t n, int collection, uint32_
         else for (uint32_t j = 0; j < k && added; j++) added = in[j].name_len != c->name_len || memcmp(in[j].name, c->name, c->name_len);
         if (!added) { w5map_free(&names); return bld_fail(b, "column '%.*s' is given twice", (int)c->name_len, c->name); }
         At at = {c->name, c->name_len, W5_NONE, b->root, W5R_VALUES};
+        const uint32_t was = b->ncols;
+        b->plain = c->plain || (c->kind == W5I_FILES && c->name_len > 9 && !memcmp(c->name, "vcol.old.", 9));      /* differences of old values, also those of older files */
         int i = column_in(b, c, &at);
+        if (b->plain) for (uint32_t j = was; j < b->ncols; j++) b->cols[j].plain = b->cols[j].role != W5R_FORMAT && b->cols[j].role != W5R_VALID;      /* these two undo nothing */
+        b->plain = 0;
         if (i >= 0 && v9_step(0, 0)) i = bld_fail(b, "stopped");
         if (i < 0) { w5map_free(&names); return -1; }
         b->number[b->nnumber++] = (uint32_t)i;

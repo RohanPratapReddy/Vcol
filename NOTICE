@@ -170,6 +170,54 @@ vcol/src/backend/db/exec/codecs/raw.c reads DNG files:
 This product includes DNG technology under license by Adobe Systems Incorporated.
 
 
+YAML
+----
+vcol/src/backend/parse/yaml.c was written in C for Vcol after the scanner,
+parser, composer and constructor of PyYAML 6 (https://github.com/yaml/pyyaml)
+and has texts of its messages. The licence of PyYAML:
+
+Copyright (c) 2017-2021 Ingy döt Net
+Copyright (c) 2006-2016 Kirill Simonov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Statistics
+----------
+The incomplete gamma and beta functions in vcol/src/backend/db/exec/stats.c
+(xs_gam, xs_beta) use series and continued fractions as textbooks describe
+them: Abramowitz and Stegun, "Handbook of Mathematical Functions" (1964), and
+Press, Teukolsky, Vetterling and Flannery, "Numerical Recipes". The programs
+printed in "Numerical Recipes" have a licence of their own that does not allow
+their distribution; this notice names the book as a source of the mathematics
+and gives no permission for those programs.
+
+
+Example numbers in the tests
+----------------------------
+Some tests of formulas (vcol/src/tests/block_formulas.h and block_list.h: LINEST,
+TREND, LOGEST, GROWTH, IRR, DDB, DB, YIELD and DISC) calculate with the example
+numbers of the help pages of Microsoft Excel, to compare the results. No text of
+those pages is used. Microsoft and Excel are trademarks of the Microsoft group of
+companies; Vcol is not connected with Microsoft.
+
+
 Libraries inside ready-built packages
 -------------------------------------
 Their sources are not in this repository. Ready-built packages may contain them.

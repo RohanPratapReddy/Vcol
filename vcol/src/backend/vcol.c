@@ -134,6 +134,7 @@
 #include "utils/archive/archive.c"
 /* ---- seals (internal; utils/seal/seal.h, the program vcol), after everything that can be sealed */
 #include "utils/seal/seal.c"                        /* keys, proofs, the seal behind a file, .vcolx version 2 */
+#include "utils/users/ucred.c"                      /* the users and what they sign in with, one encrypted file */
 #include "safe/box.c"                               /* packed files from others, unpacked by a process that can do nothing else; safe/safe.c calls it */
 #include "utils/addons/addons.c"                    /* decoders that users bring along: where they lie, and what the port in Rust needs */
 /* ---- versions and branches of a dataset, beside its file (internal; porting/tools/version/version.h for the packages, utils/versioning/cli.c for the terminal), after the sets it also keeps */
@@ -184,4 +185,5 @@
 #include "utils/socks/client.c"
 #include "utils/socks/ws.c"                          /* a WebSocket, for pages in a browser */
 #include "utils/socks/pb.c"                          /* results as Protocol Buffers */
+#include "utils/users/oauth.c"                       /* signing in at a provider, for vcol app */
 #include "utils/app/app.c"                          /* the local service of the database app (vcol app) */

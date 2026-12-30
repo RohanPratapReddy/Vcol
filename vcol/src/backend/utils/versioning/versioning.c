@@ -1293,6 +1293,28 @@ static int vvr_cell(W5Many *s, uint32_t col, uint64_t row, WJBuf *out, char *err
     in_free(&l);
     return rc;
 }
+/* what changed inside of a cell of bytes (texts, documents, files), when it is long: ,"edits":[{"kind":"remove"|"add"|"update","at","removed","added"}]; at: the byte in the value before */
+#define VVR_LONG 64
+static int vvr_edits(W5Many *a, uint32_t ca, uint64_t ra, W5Many *b, uint32_t cb, uint64_t rb, WJBuf *out, char *err, size_t errlen) {
+    W5Val x = {0}, y = {0};
+    if (nested_type(w5set_col_dtype(a, ca)) || nested_type(w5set_col_dtype(b, cb))) return VU_OK;
+    int rc = w5set_take(a, &ca, 1, &ra, 1, &x, err, errlen) || w5set_take(b, &cb, 1, &rb, 1, &y, err, errlen) ? vpt_w5(err, VU_E_CORRUPT) : VU_OK;
+    if (!rc && x.kind == W5V_BYTES && y.kind == W5V_BYTES && !(x.valid && !x.valid[0]) && !(y.valid && !y.valid[0]) && (x.ends[0] > VVR_LONG || y.ends[0] > VVR_LONG)) {
+        box_Buf e = {0};
+        OldWalk w;
+        uint64_t at, gone, come, k = 0;
+        const uint8_t *d;
+        old_edits(y.bytes, y.ends[0], x.bytes, x.ends[0], &e);
+        if (!old_walk(&w, e.p, e.n, x.ends[0])) {
+            vu_s(out, ",\"edits\":[");
+            while (old_walk_next(&w, &at, &gone, &come, &d)) vu_f(out, "%s{\"kind\":\"%s\",\"at\":%llu,\"removed\":%llu,\"added\":%llu}", k++ ? "," : "", !come ? "remove" : !gone ? "add" : "update", VVD_U(at), VVD_U(gone), VVD_U(come));
+            vu_s(out, "]");
+        }
+        free(e.p);
+    }
+    w5v_free(&x); w5v_free(&y);
+    return rc;
+}
 /* the places where a and b differ, at most `most` */
 static int vvr_places(W5Many *a, W5Many *b, const char *key, const char *pa, const char *pb, uint64_t most, WJBuf *out, char *err, size_t errlen) {
     VvdDelta d;
@@ -1318,7 +1340,7 @@ static int vvr_places(W5Many *a, W5Many *b, const char *key, const char *pa, con
         for (uint64_t k = 0; k < x->n && (!most || put < most) && !rc; k++) {
             vu_f(out, "%s{\"sign\":\"~\",\"row\":%llu,\"row_before\":%llu,\"column\":", put++ ? "," : "", VVD_U(x->pb[k]), VVD_U(x->pa[k])); vvr_qn(out, (const char *)nm, nl);
             vu_s(out, ",\"before\":"); if ((rc = vvr_cell(a, x->ca, x->pa[k], out, err, errlen))) break;
-            vu_s(out, ",\"after\":"); if ((rc = vvr_cell(b, x->cb, x->pb[k], out, err, errlen))) break;
+            vu_s(out, ",\"after\":"); if ((rc = vvr_cell(b, x->cb, x->pb[k], out, err, errlen)) || (rc = vvr_edits(a, x->ca, x->pa[k], b, x->cb, x->pb[k], out, err, errlen))) break;
             vu_s(out, "}");
         }
     }

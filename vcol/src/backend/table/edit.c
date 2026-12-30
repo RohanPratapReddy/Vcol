@@ -567,6 +567,7 @@ static inline void js_names(WJBuf *b, const char *key, Names *l) { if (l->n) { j
 
 static inline W5In in_u64(const char *name, const uint64_t *v, uint64_t n) { W5In c; memset(&c, 0, sizeof c); c.kind = W5I_NUMBERS; c.name = (const uint8_t *)name; c.name_len = (uint32_t)strlen(name); c.rows = n; c.nk = 'u'; c.nw = 8; c.values = v; return c; }
 /* an image: ordinary columns and the record that says what they mean */
+static uint64_t old_blocks(const W5In *c, uint32_t n);
 static int put_image(Files *f, const char *path, uint32_t flags, const W5In *cols, uint32_t n, const WJBuf *meta, const W5Write *w, char *err, size_t errlen) {
     uint64_t zero = 0;
     W5In one = in_u64("vcol.c.row", &zero, 1);
@@ -576,7 +577,7 @@ static int put_image(Files *f, const char *path, uint32_t flags, const W5In *col
     W5Write ww; w5_write_defaults(&ww);
     ww.level = w->level; ww.optimize = w->optimize; ww.threads = w->threads; ww.vocabulary = 0; ww.read_speed = w->read_speed; ww.qat = w->qat; ww.safe = w->safe; ww.hashes = w->hashes;
     W5Ext x = {(const uint8_t *)"vcol.change", 11, -1, 0, 0, meta->p, meta->n};
-    ww.ext = &x; ww.next = 1;
+    ww.ext = &x; ww.next = 1; if (flags == 2) ww.chunk_bytes = old_blocks(cols, n);
     W5In *c = (W5In *)edit_xmalloc(n * sizeof *c);
     memcpy(c, cols, n * sizeof *c);
     for (uint32_t k = 0; k < n; k++) if (c[k].kind == W5I_DOCS && c[k].mode) { c[k].mode = 0; c[k].key = NULL; c[k].key_len = 0; c[k].types = NULL; c[k].types_len = 0; }
@@ -646,7 +647,7 @@ static int check_image(W5Many *s, const char *file, char *err, size_t errlen) {
     return rc;
 }
 static int own_name(const W5In *c, uint32_t n, char *err, size_t errlen) {
-    for (uint32_t k = 0; k < n; k++) if ((c[k].name_len >= 7 && !memcmp(c[k].name, "vcol.c.", 7)) || (c[k].name_len >= 9 && (!memcmp(c[k].name, "vcol.set.", 9) || !memcmp(c[k].name, "vcol.old.", 9)))) return edit_fail(err, errlen, "a column named '%.*s' cannot be changed", (int)c[k].name_len, c[k].name);
+    for (uint32_t k = 0; k < n; k++) if ((c[k].name_len >= 7 && !memcmp(c[k].name, "vcol.c.", 7)) || (c[k].name_len >= 9 && (!memcmp(c[k].name, "vcol.set.", 9) || !memcmp(c[k].name, "vcol.old.", 9) || !memcmp(c[k].name, "vcol.add.", 9)))) return edit_fail(err, errlen, "a column named '%.*s' cannot be changed", (int)c[k].name_len, c[k].name);
     return 0;
 }
 /* `n` copies of the first stored row of a column: rows of a dropped column, which nobody sees */

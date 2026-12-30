@@ -344,11 +344,32 @@ static void streamed(uint64_t round) {
     rows_free(&want);
 }
 #ifndef CHANGES_NO_MAIN
+/* a list that says how something is undone is never compressed: its bytes stand in the file one behind the other, whatever could be saved, and its numbers take only the bytes they need */
+static void plain_lists(void) {
+    enum { N = 20000, L = 40 };
+    static uint8_t b[N * L]; static uint64_t ends[N];
+    memset(b, 'a', sizeof b); for (uint64_t k = 0; k < N; k++) ends[k] = (k + 1) * L;
+    for (int how = 0; how < 6; how++) {                               /* 0, 1: marked; 2, 3: by the name of old differences; 4, 5: an ordinary column. Odd: with optimize */
+        W5In c; memset(&c, 0, sizeof c);
+        c.kind = W5I_FILES; c.arr.code = 0xE1; c.rows = N; c.bytes = b; c.ends = ends; c.plain = how < 2;
+        c.name = (const uint8_t *)(how == 2 || how == 3 ? "vcol.old.x" : "x"); c.name_len = how == 2 || how == 3 ? 10 : 1;
+        W5Write w; w5_write_defaults(&w); w.optimize = how & 1;
+        CHECK(!w5_write(path, &c, 1, &w, er, sizeof er), "plain list %d: %s", how, er);
+        FILE *f = fopen(path, "rb"); static uint8_t all[4 * N * L]; const size_t n = f ? fread(all, 1, sizeof all, f) : 0; if (f) fclose(f);
+        uint64_t most = 0, run = 0;                                   /* the bytes of the list that stand there as they are */
+        for (size_t k = 0; k < n; k++) if (all[k] == 'a') most += ++run == 64 ? 64 : run > 64; else run = 0;
+        if (how < 4) CHECK(most >= N * L && n < N * L + N * 3 + 20000, "plain list %d: %llu of %d bytes as they are, file %llu", how, (unsigned long long)most, N * L, (unsigned long long)n);
+        else CHECK(n < N * L / 20, "ordinary column %d: %llu bytes", how, (unsigned long long)n);
+        W5Many *m = w5set_open(path, 2, er, sizeof er); W5Val v; memset(&v, 0, sizeof v);
+        CHECK(m && !w5set_values(m, 0, 0, N, &v, er, sizeof er) && v.ends && !memcmp(v.ends, ends, sizeof ends) && !memcmp(v.bytes, b, sizeof b), "plain list %d comes back: %s", how, er);
+        w5v_free(&v); if (m) w5set_close(m);
+    }
+}
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 60;
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
     snprintf(path, sizeof path - 40, "%s/changes_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
-    refusals(); inside(); hand_written();
+    refusals(); inside(); hand_written(); plain_lists();
     for (uint64_t k = 0; k < many * 3; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = W5G_LIST; c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0; texts(k); }
     damaged_texts(many * 20);
     for (uint64_t k = 0; k < many; k++) { c_shape = (int)(rng() % 4); c_many = (int)(rng() % 2); c_bfs = 0; c_form = 1 + (int)(rng() % 4); c_way = (int)(rng() % 3); c_given = (int)(rng() % 5); c_plain = rng() % 4 == 0; streamed(k); }

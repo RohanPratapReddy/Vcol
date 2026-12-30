@@ -1,4 +1,5 @@
 /* net.c: Vcol files on another machine (utils/socks/socks.h). Part of cmd.c */
+#include "../utils/users/ucred.h"
 
 static void c_net_say(void *ctx, const char *text) { (void)ctx; c_note("%s", text); }
 static int c_net_key(const CArgs *a, VslKey **k) {
@@ -12,22 +13,31 @@ static int c_net_key(const CArgs *a, VslKey **k) {
     c_forget(pw);
     return rc;
 }
+static int c_users_key(const CArgs *a, const char *key, const char *from, const char *ask, int again, VslKey **k);      /* users.c */
 static int c_net_serve(CArgs *a) {
     char err[512] = "";
-    VslKey *k = NULL;
+    VslKey *k = NULL, *uk = NULL;
+    const int users = c_has(a, "users");
     VsoServe s;
     if (a->n != 2) return c_usage("vcol net serve FOLDER --key FILE.key --clients FILE");
-    if (!c_opt(a, "clients")) return c_usage("--clients FILE says who is let in: a line for each, FINGERPRINT RIGHTS [FOLDER]. RIGHTS: r read, w change, u send files, f follow a database as a copy, p change and run programs from the app (with w)");
+    if (users && c_opt(a, "clients")) return c_usage("--clients or --users");
+    if (!users && !c_opt(a, "clients")) return c_usage("--clients FILE says who is let in: a line for each, FINGERPRINT RIGHTS [FOLDER]; or --users: those of vcol users with a --net-key. RIGHTS: r read, w change, u send files, f follow a database as a copy, p change and run programs from the app (with w)");
     int rc = c_net_key(a, &k);
     if (rc) return rc;
     memset(&s, 0, sizeof s);
     s.address = c_opt(a, "listen"); s.folder = c_path(a->pos[1]); s.key = k; s.list = c_opt(a, "clients"); s.stop = &c_stop; s.say = c_net_say;
     s.most = (uint32_t)c_num(a, "connections", 0); s.file_most = c_num(a, "file-size", 0);
-    char *folder = c_dup(s.folder, strlen(s.folder)), *list = c_dup(c_path(s.list), strlen(c_path(s.list)));      /* c_path may use one place for all */
+    char *folder = c_dup(s.folder, strlen(s.folder)), *list = s.list ? c_dup(c_path(s.list), strlen(c_path(s.list))) : NULL;      /* c_path may use one place for all */
     s.folder = folder; s.list = list;
-    c_until_stopped();
-    if ((rc = vso_serve(&s, err, sizeof err))) { c_stoppable = 0; rc = c_say(rc, "%s", err); }
-    c_stoppable = 0;
+    if (users && !(rc = c_users_key(a, "users-key", "users-master-file", "Password of the file of users: ", 0, &uk)) && (rc = vuc_open(&s.users, uk, VUC_OPEN, err, sizeof err))) rc = c_say(rc, "%s", err);
+    if (!rc) {
+        c_until_stopped();
+        if ((rc = vso_serve(&s, err, sizeof err))) { c_stoppable = 0; rc = c_say(rc, "%s", err); }
+        c_stoppable = 0;
+    }
+    const int r = s.users ? vuc_close(s.users, err, sizeof err) : 0;
+    if (r && !rc) rc = c_say(r, "%s", err);
+    vsl_key_free(uk);
     free(folder); free(list);
     vsl_key_free(k);
     return rc;

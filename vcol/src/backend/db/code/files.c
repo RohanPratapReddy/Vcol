@@ -152,7 +152,7 @@ static int fl_link(QRun *r, const char *name, const char *path, char *tmp, uint3
     Vdb *d = r->d, *x = NULL; VdbOpt o = d->o; o.read_only = 1; o.create = 0; int rc = VU_OK; char e[8];
     if (d->nlink >= 200) rc = QR_NO(VU_E_LIMIT, "at most 200 other files");
     if (!rc && !(rc = vdb_open(path, &o, &x, r->err, r->errlen))) {
-        x->no_files = d->no_files; x->ident = d->ident ? v9_strdup(d->ident) : NULL; x->user = d->user ? v9_strdup(d->user) : NULL;
+        x->no_files = d->no_files; x->ident = d->ident ? v9_strdup(d->ident) : NULL; x->user = d->user ? v9_strdup(d->user) : NULL; x->cap = rg_cap_hold(d->cap); x->capu = d->capu;
         if (d->in && (rc = vdb_begin(x, 0, r->err, r->errlen))) vdb_close(x, e, sizeof e);
     }
     if (rc) { if (tmp) { cv_sweep(tmp); v9_unlink(tmp); free(tmp); } return rc; }

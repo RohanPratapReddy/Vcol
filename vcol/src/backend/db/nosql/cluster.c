@@ -244,7 +244,7 @@ static ClLink *cl_link(VdbKeys *s, int net, const char *at, char *err, size_t er
     else {
         VdbOpt o = s->d->o; o.create = 0;
         if (!(rc = vdb_open(at, &o, &l->d, err, errlen))) {
-            l->d->no_files = s->d->no_files; l->d->page = s->d->page; l->d->stop = s->d->stop; if (s->d->ident) l->d->ident = v9_strdup(s->d->ident);
+            l->d->no_files = s->d->no_files; l->d->page = s->d->page; l->d->stop = s->d->stop; l->d->cap = rg_cap_hold(s->d->cap); l->d->capu = s->d->capu; if (s->d->ident) l->d->ident = v9_strdup(s->d->ident);
             rc = vdb_key_open(l->d, NULL, &l->s, err, errlen);
         }
     }

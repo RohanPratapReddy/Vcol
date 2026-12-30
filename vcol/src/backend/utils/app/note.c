@@ -103,8 +103,9 @@ static void wap_note_begin(WapNote *n, uint64_t id, int sure, uint32_t of, const
     wap_heed = (WapHeed){n, id, 0, file}; v9_heed.f = wap_note_commit; v9_heed.ctx = &wap_heed;
 }
 static void wap_note_end(WapNote *n, uint64_t id, int open, int rows, const uint8_t *say, uint64_t m) {
+    const int shut = v9_heed.f && wap_heed.file && vfi_guarded(wap_heed.file);      /* a message about a protected database can name a value of it */
     v9_heed.f = NULL; v9_heed.ctx = NULL; if (!n) return;
-    WJBuf o = {NULL, 0, 0}; vu_f(&o, "e %llu %d %d ", VU_U(id), open, rows); wap_hexed(&o, say, m < 8192 ? m : 0); vu_s(&o, "\n"); wap_note_put(n, &o); free(o.p);
+    WJBuf o = {NULL, 0, 0}; vu_f(&o, "e %llu %d %d ", VU_U(id), open, rows); wap_hexed(&o, say, m < 8192 && !shut ? m : 0); vu_s(&o, "\n"); wap_note_put(n, &o); free(o.p);
 }
 
 /* ---- afterwards */

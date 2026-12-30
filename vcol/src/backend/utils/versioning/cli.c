@@ -473,7 +473,13 @@ static int vv_compare(Vv *a) {
             if (vv_len(&j, p) && !vv_empty(&j, t, "table")) { vv_p(a, "\n"); if (!vv_empty(&j, t, "database")) { vv_text(a, &j, t, "database"); vv_p(a, "."); } vv_text(a, &j, t, "table"); vv_p(a, "\n"); }
             for (uint64_t q = 0; q < vv_len(&j, p); q++, c = (int64_t)wj_next(&j.d, (uint64_t)c)) {
                 vv_text(a, &j, c, "sign"); vv_p(a, " row %lld ", (long long)vv_num(&j, c, "row"));
-                if (vv_at(&j, c, "values") >= 0) vv_text(a, &j, c, "values"); else { vv_text(a, &j, c, "column"); vv_p(a, ": "); vv_text(a, &j, c, "before"); vv_p(a, " -> "); vv_text(a, &j, c, "after"); }
+                const int64_t e = vv_at(&j, c, "edits");
+                if (vv_at(&j, c, "values") >= 0) vv_text(a, &j, c, "values");
+                else if (e >= 0) {                                   /* a long text: only where it changed, byte by byte */
+                    vv_text(a, &j, c, "column"); vv_p(a, ":");
+                    int64_t z = e + 1;
+                    for (uint64_t i = 0; i < vv_len(&j, e); i++, z = (int64_t)wj_next(&j.d, (uint64_t)z)) { vv_p(a, i ? ", " : " "); vv_text(a, &j, z, "kind"); vv_p(a, " at byte %lld", (long long)vv_num(&j, z, "at")); if (vv_num(&j, z, "removed")) vv_p(a, " -%lld", (long long)vv_num(&j, z, "removed")); if (vv_num(&j, z, "added")) vv_p(a, " +%lld", (long long)vv_num(&j, z, "added")); }
+                } else { vv_text(a, &j, c, "column"); vv_p(a, ": "); vv_text(a, &j, c, "before"); vv_p(a, " -> "); vv_text(a, &j, c, "after"); }
                 vv_p(a, "\n");
             }
             if (vv_len(&j, p) == most) vv_note(a, "only the first %llu places of this table are shown: -n takes another number, 0 all", (unsigned long long)most);

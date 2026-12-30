@@ -7,6 +7,8 @@
  *     vcol.diff      one column "bytes" (u8, a row per byte): the record VER5 | length of the note u64 | the note, JSON: the state it leads to | the list, DIF5
  *     t<k>.rows      new rows of table k of the note: every column that the version below has too
  *     t<k>.c<j>      new values of column j of table k: of the changed cells, or (when the column is new or mostly new) of all rows
+ *     t<k>.e<j>      in place of t<k>.c<j>, when that is smaller: what changed inside of each cell, byte by byte (removals, additions, updates: table/versioning.c, form 2)
+ *                    Two columns: "changes", where and how much, stored as it is, and "added", all bytes that come in as one group, compressed (numbers and arrays: only "changes")
  *     t<k>.new       all rows of a table that is new
  *   What is taken away is a place and a number of rows, never a value.
  *
@@ -267,7 +269,7 @@ static int vvd_ver_get(const uint8_t *p, uint64_t n, VvdVer *v, uint64_t *used, 
 typedef struct { uint64_t part, chunk, row, n; } VvdEnt;
 typedef struct { uint8_t sign, what, pw, levels, rw, nw; uint16_t file; uint32_t table, col; VvdEnt *e; uint64_t n, cap; } VvdGroup;
 typedef struct { VvdGroup *g; uint32_t n; } VvdList;
-enum { VVD_ROWS = 1, VVD_CELLS, VVD_COLUMN, VVD_TABLE };
+enum { VVD_ROWS = 1, VVD_CELLS, VVD_COLUMN, VVD_TABLE, VVD_EDITS };      /* EDITS: as CELLS, only with sign 0: the values are changes of those below */
 static void vvd_list_free(VvdList *l) { for (uint32_t k = 0; k < l->n; k++) free(l->g[k].e); free(l->g); memset(l, 0, sizeof *l); }
 static VvdGroup *vvd_group(VvdList *l, int sign, int what, uint32_t file, uint32_t table, uint32_t col) {      /* that group, made when it is not there */
     for (uint32_t k = l->n; k-- > 0;) { VvdGroup *g = &l->g[k]; if (g->sign == sign && g->what == what && g->file == file && g->table == table && g->col == col) return g; if (g->table != table) break; }
@@ -340,7 +342,7 @@ static int vvd_list_get(const uint8_t *p, uint64_t n, uint32_t files, const VvdS
         const uint32_t file = (uint32_t)h[6] | (uint32_t)h[7] << 8, table = plk_g32(h + 8), col = plk_g32(h + 12);
         const uint64_t m = pgen_get64(h + 16), w[4] = {h[2], h[3], h[4], h[5]};
         at += 24;
-        if (h[0] > 1 || !h[1] || h[1] > 4 || (h[2] & (h[2] - 1)) || h[2] > 8 || h[3] > 4 || !h[4] || (h[4] & (h[4] - 1)) || h[4] > 8 || !h[5] || (h[5] & (h[5] - 1)) || h[5] > 8) goto bad;
+        if (h[0] > 1 || !h[1] || h[1] > VVD_EDITS || (h[0] && h[1] == VVD_EDITS) || (h[2] & (h[2] - 1)) || h[2] > 8 || h[3] > 4 || !h[4] || (h[4] & (h[4] - 1)) || h[4] > 8 || !h[5] || (h[5] & (h[5] - 1)) || h[5] > 8) goto bad;
         if (h[0] ? added : (added = 1, h[2] || h[3])) goto bad;       /* taken away first; a place in the new version has no partition and no levels */
         if ((!h[0] || h[1] != VVD_TABLE) && table >= st->n) goto bad;
         if (h[0] && file >= files) goto bad;
@@ -578,6 +580,7 @@ static int vvd_own(W5Over *o, W5Many *m, uint32_t *first, uint32_t *n, int image
 }
 /* cells of column c for rows numbered phys[..], from rows 0 .. of the images first .. */
 typedef struct { uint32_t seg, last; uint64_t at; } VvdWalk;          /* the next row of a table of a diff */
+/* lc with OV_OLD: a change of the value that the cell had before, which is the one laid over before it, or the stored one: exactly what ov_newer finds here, where the older cell comes first */
 static void vvd_cell(W5Over *o, OvCol *c, uint64_t phys, uint32_t lc, VvdWalk *w) {
     while (w->seg <= w->last && w->at >= w5r_rows(o->xr[w->seg])) { w->seg++; w->at = 0; }
     ov_cell(c, phys, w->seg, lc, w->at++);
@@ -615,7 +618,7 @@ static int vvd_lay_over(W5Many *s, const VvdDiff *f, uint32_t ti, uint32_t k, Vv
     for (uint32_t g = 0; g < f->list.n && !rc; g++) {
         const VvdGroup *x = &f->list.g[g];
         if (x->table != ti || x->what == VVD_TABLE) continue;
-        if (x->what == VVD_CELLS) { for (uint64_t q = 0; q < x->n; q++) if (x->sign) cut_cells += x->e[q].n; else put_cells += x->e[q].n; continue; }
+        if (x->what == VVD_CELLS || x->what == VVD_EDITS) { for (uint64_t q = 0; q < x->n; q++) if (x->sign) cut_cells += x->e[q].n; else put_cells += x->e[q].n; continue; }
         if (x->what != VVD_ROWS) continue;
         if (!x->sign) { in = x; continue; }
         VvdPiece *p = NULL;
@@ -686,7 +689,14 @@ static int vvd_lay_over(W5Many *s, const VvdDiff *f, uint32_t ti, uint32_t k, Vv
     /* changed cells, new columns */
     for (uint32_t c = 0; c < t->ncol && !rc; c++) {
         const VvdGroup *g = NULL;
-        for (uint32_t q = 0; q < f->list.n; q++) if (!f->list.g[q].sign && f->list.g[q].table == ti && f->list.g[q].what == VVD_CELLS && f->list.g[q].col == c) g = &f->list.g[q];
+        for (uint32_t q = 0; q < f->list.n && !rc; q++) {
+            const VvdGroup *x = &f->list.g[q];
+            if (x->sign || x->table != ti || (x->what != VVD_CELLS && x->what != VVD_EDITS) || x->col != c) continue;
+            if (g) rc = VVD_BAD("%s: it changes column '%s' twice", f->path, t->col[c].name);
+            g = x;
+        }
+        if (rc) break;
+        const int edits = g && g->what == VVD_EDITS;
         const int whole = nw[c] == VVL_NONE32;
         if (!g && !whole) continue;
         if (g && whole) { rc = VVD_BAD("%s: column '%s' is new and changed", f->path, t->col[c].name); break; }
@@ -696,8 +706,8 @@ static int vvd_lay_over(W5Many *s, const VvdDiff *f, uint32_t ti, uint32_t k, Vv
         for (uint64_t q = 0; q < ne; q++) { if (e[q].row > t->rows || e[q].n > t->rows - e[q].row || (q && e[q].row < e[q - 1].row + e[q - 1].n)) rc = VVD_BAD("%s: it changes cells that are not there", f->path); want += e[q].n; }
         if (!rc && want > VVD_CELLS_READ - vvd_cells_of(s)) rc = vu_fail(err, errlen, VU_E_LIMIT, "%s: too many changed cells for one diff", f->path);
         if (rc) break;
-        if (!(m = vvd_table_of(f->path, ti, "c", c, err, errlen))) { rc = vpt_w5(err, VU_E_CORRUPT); break; }
-        if (w5set_rows(m) != want || w5set_ncols(m) != 1) { w5set_close(m); rc = VVD_BAD("%s: column '%s' has values for other rows", f->path, t->col[c].name); break; }
+        if (!(m = vvd_table_of(f->path, ti, edits ? "e" : "c", c, err, errlen))) { rc = vpt_w5(err, VU_E_CORRUPT); break; }
+        if (w5set_rows(m) != want || (w5set_ncols(m) != 1 && !(edits && w5set_ncols(m) == 2))) { w5set_close(m); rc = VVD_BAD("%s: column '%s' has values for other rows", f->path, t->col[c].name); break; }
         if ((rc = vvd_own(o, m, &first, &nseg, 1, NULL, err, errlen))) break;
         if (whole) {
             uint32_t nl; const uint8_t *nm = w5r_name(o->xr[first], 0, &nl);
@@ -711,7 +721,7 @@ static int vvd_lay_over(W5Many *s, const VvdDiff *f, uint32_t ti, uint32_t k, Vv
             uint64_t row = e[q].row, left = e[q].n;
             for (uint64_t r = ov_run_of(o, row); left; r++) {
                 const uint64_t off = row - o->run[r].view, n = o->run[r].n - off < left ? o->run[r].n - off : left;
-                for (uint64_t z = 0; z < n; z++) vvd_cell(o, &o->col[nw[c]], o->run[r].phys + off + z, 0, &w);
+                for (uint64_t z = 0; z < n; z++) vvd_cell(o, &o->col[nw[c]], o->run[r].phys + off + z, edits ? OV_OLD : 0, &w);
                 row += n; left -= n;
             }
         }
@@ -1146,6 +1156,60 @@ static uint64_t vvd_batch(W5Many *s) {
     const uint64_t each = st.logical_bytes / rows + 1, n = (64ull << 20) / each;
     return n < 1 ? 1 : n > (1ull << 20) ? 1ull << 20 : n;
 }
+/* the next rows of a new table in an open database file */
+static int vvd_push(Vdb *d, const char *addr, const char *name, int first, uint64_t blocks, W5StreamWriter **w, const InList *l, char *err, size_t errlen) {
+    char how[48];
+    snprintf(how, sizeof how, "{\"chunk_bytes\":%llu}", (unsigned long long)blocks);
+    if (first) { VdbTable t = {.name = name, .cols = l->c, .ncols = l->n, .storage = blocks ? how : NULL}; return vdb_create(d, &t, err, errlen); }      /* the first rows say what its columns are */
+    if (!*w) { W5Write o; w5_write_defaults(&o); o.chunk_bytes = blocks; W5StreamOpt so = {.mode = W5SW_APPEND}; if (!(*w = w5sw_open_opt(addr, &o, &so, err, errlen))) return vpt_w5(err, VU_E_IO); }
+    return w5sw_push(*w, l->c, l->n, err, errlen) ? vpt_w5(err, VU_E_IO) : VU_OK;
+}
+static int vvd_push_end(W5StreamWriter *w, int rc, char *err, size_t errlen) {
+    if (w) { if (rc) w5sw_abort(w); else if (w5sw_finish(w, NULL, err, errlen)) rc = vpt_w5(err, VU_E_IO); }
+    return rc;
+}
+/* the changed cells of a column as changes of the bytes that stand below. *put 0: whole values are as small, or this type has no such form. All of it is tried first and each cell is made back
+ * and compared (old_diff), so nothing has to be taken out of the file again */
+enum { VVD_BOTH, VVD_TRY, VVD_WRITE, VVD_LONG = 64 };                    /* how: try and write; only try, for cells of at least 64 bytes on average (d, path, name: not used); only write, it was tried */
+static int vvd_put_edits(Vdb *d, const char *path, const char *name, W5Many *a, W5Many *b, const VvdDCol *q, int how, int *put, char *err, size_t errlen) {
+    const uint64_t step = vvd_batch(b);
+    char *addr = how == VVD_TRY ? NULL : vdb_address(path, "main", name);
+    W5StreamWriter *w = NULL;
+    double whole = 0, small = 0;
+    uint64_t bytes = 0, blocks = 0;
+    int rc = VU_OK, ok = 1;
+    *put = 0;
+    for (int go = how == VVD_WRITE; go < (how == VVD_TRY ? 1 : 2) && ok && !rc; go++) {
+        for (uint64_t at = 0; at < q->n && ok && !rc;) {
+            const uint64_t m = q->n - at < step ? q->n - at : step;
+            InList l = {0};
+            W5Val va = {0}, vb = {0};
+            W5In e;
+            if (!(rc = vvd_input(b, &q->cb, 1, q->pb + at, 0, m, &l, err, errlen))) {
+                const W5In *c = &l.c[0];
+                ok = c->kind != W5I_LABELS && !c->lossless_yaml && !nested_kind(c->kind);
+                if (ok && (w5set_take(a, &q->ca, 1, q->pa + at, m, &va, err, errlen) || w5set_take(b, &q->cb, 1, q->pb + at, m, &vb, err, errlen))) rc = vpt_w5(err, VU_E_CORRUPT);
+                if (ok && !rc) ok = old_diff(c, &vb, &va, &e, &l.keep);
+                if (ok && !rc && !go) { const double x = form_size(c), y = diff_size(&e); ok = x >= 0 && y >= 0; whole += x; small += y; bytes += in_bytes(c); if (how == VVD_TRY && !at) ok = ok && bytes / m >= VVD_LONG; }
+                if (ok && !rc && go) {
+                    W5In add;
+                    e.name = (const uint8_t *)"changes"; e.name_len = 7;
+                    const int two = old_split(&e, &add, "added", 5, &l.keep);
+                    l.c[0] = e; if (two) *in_add(&l) = add;
+                    if (!at) blocks = old_blocks(l.c, l.n);
+                    rc = vvd_push(d, addr, name, !at, blocks, &w, &l, err, errlen); }
+            }
+            w5v_free(&va); w5v_free(&vb); in_free(&l);
+            at += m;
+        }
+        if (!go) ok = ok && bytes > OLD_SMALL && small < whole;
+        else if (!ok && !rc) rc = vu_fail(err, errlen, VU_E_DATA, "%s: a change could not be told a second time", name);
+    }
+    rc = vvd_push_end(w, rc, err, errlen);
+    *put = ok && !rc;
+    free(addr);
+    return rc;
+}
 /* a new table in an open database file, its rows from s in batches. pos NULL: all rows */
 static int vvd_put(Vdb *d, const char *path, const char *db, const char *name, W5Many *s, const uint32_t *cols, uint32_t nc, const uint64_t *pos, uint64_t n, char *err, size_t errlen) {
     const uint64_t step = vvd_batch(s);
@@ -1155,17 +1219,11 @@ static int vvd_put(Vdb *d, const char *path, const char *db, const char *name, W
     for (uint64_t at = 0; at < n && !rc;) {
         const uint64_t m = n - at < step ? n - at : step;
         InList l = {0};
-        if (!(rc = vvd_input(s, cols, nc, pos ? pos + at : NULL, at, m, &l, err, errlen))) {
-            if (!at) { VdbTable t = {.name = name, .cols = l.c, .ncols = l.n}; rc = vdb_create(d, &t, err, errlen); }      /* the first rows say what its columns are */
-            else {
-                if (!w) { W5Write o; w5_write_defaults(&o); W5StreamOpt so = {.mode = W5SW_APPEND}; if (!(w = w5sw_open_opt(addr, &o, &so, err, errlen))) rc = vpt_w5(err, VU_E_IO); }
-                if (!rc && w5sw_push(w, l.c, l.n, err, errlen)) rc = vpt_w5(err, VU_E_IO);
-            }
-        }
+        if (!(rc = vvd_input(s, cols, nc, pos ? pos + at : NULL, at, m, &l, err, errlen))) rc = vvd_push(d, addr, name, !at, 0, &w, &l, err, errlen);
         in_free(&l);
         at += m;
     }
-    if (w) { if (rc) w5sw_abort(w); else if (w5sw_finish(w, NULL, err, errlen)) rc = vpt_w5(err, VU_E_IO); }
+    rc = vvd_push_end(w, rc, err, errlen);
     free(addr);
     return rc;
 }
@@ -1260,11 +1318,14 @@ static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, cons
             const int differs = vvd_delta_any(&d);
             uint64_t *p = NULL, n = 0, cells = vvd_cells_of(ma);
             uint32_t *old = (uint32_t *)box_xmalloc(((size_t)d.ncol + 1) * 4), nold = 0;
+            uint8_t *known = (uint8_t *)box_xcalloc((size_t)d.ncol + 1);      /* 1: the bytes that changed are smaller, found already */
             t->how = differs ? VVD_CHANGED : VVD_SAME;
             t->rows_in = d.in; t->rows_out = d.out; t->cols_out = d.ngone;
             for (uint32_t c = 0; c < d.ncol; c++) {
                 VvdDCol *q = &d.col[c];
-                if (q->ca != VVL_NONE32 && q->n > d.rows_b / 2 && q->n > 1024) { t->cells += q->n; q->ca = VVL_NONE32; q->n = 0; }      /* mostly new: kept whole, without a place for every cell */
+                const int most = q->ca != VVL_NONE32 && q->n > d.rows_b / 2 && q->n > 1024;
+                if (most && out && !rc) { int yes = 0; rc = vvd_put_edits(NULL, NULL, NULL, ma, mb, q, VVD_TRY, &yes, err, errlen); known[c] = (uint8_t)yes; }      /* a few bytes in most of the long values */
+                if (most && !known[c]) { t->cells += q->n; q->ca = VVL_NONE32; q->n = 0; }      /* mostly new: kept whole, without a place for every cell */
                 else if (q->ca == VVL_NONE32) t->cols_in++;
                 t->cells += q->n;
                 cells += q->ca == VVL_NONE32 ? d.rows_b : q->n;
@@ -1290,11 +1351,13 @@ static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, cons
                 if (q->ca == VVL_NONE32) { (void)vvd_group(&list, 0, VVD_COLUMN, 0, k, c); if (out) rc = vvd_put(out, path, "main", nm, mb, &c, 1, NULL, d.rows_b, err, errlen); }
                 else if (q->n) {
                     rc = vvd_away(ma, &lay, &list, VVD_CELLS, k, q->ca, q->pa, q->n, err, errlen);
-                    vvd_come(&list, VVD_CELLS, k, c, q->pb, q->n);
-                    if (!rc && out) rc = vvd_put(out, path, "main", nm, mb, &c, 1, q->pb, q->n, err, errlen);
+                    int edits = 0;
+                    if (!rc && out) { char ne[48]; snprintf(ne, sizeof ne, "t%u.e%u", k, c); rc = vvd_put_edits(out, path, ne, ma, mb, q, known[c] ? VVD_WRITE : VVD_BOTH, &edits, err, errlen); }
+                    vvd_come(&list, edits ? VVD_EDITS : VVD_CELLS, k, c, q->pb, q->n);
+                    if (!rc && out && !edits) rc = vvd_put(out, path, "main", nm, mb, &c, 1, q->pb, q->n, err, errlen);
                 }
             }
-            free(old);
+            free(old); free(known);
         }
         if (x && t->how == VVD_EMPTY && !x->rows && x->ncol == y->ncol) { int s = 1; for (uint32_t c = 0; c < y->ncol; c++) s &= !strcmp(x->col[c].name, y->col[c].name); if (!s) any = 1; }
         any |= t->flags || t->how == VVD_CHANGED || t->how == VVD_NEW || t->rows_out;
@@ -1314,7 +1377,7 @@ static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, cons
         else {
             W5In c;
             memset(&c, 0, sizeof c);
-            c.name = (const uint8_t *)"bytes"; c.name_len = 5; c.kind = W5I_NUMBERS; c.rows = h.n; c.nk = 'u'; c.nw = 1; c.values = h.p;
+            c.name = (const uint8_t *)"bytes"; c.name_len = 5; c.kind = W5I_NUMBERS; c.rows = h.n; c.nk = 'u'; c.nw = 1; c.values = h.p; c.plain = 1;
             VdbTable t = {.name = VVD_NAME, .cols = &c, .ncols = 1};
             rc = vdb_create(out, &t, err, errlen);
         }

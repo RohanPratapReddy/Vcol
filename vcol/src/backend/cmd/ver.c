@@ -43,8 +43,8 @@ static void c_ver_done(void) {
     }
 }
 static int c_ver_names(const CArgs *a) {
-    if (a->cmd->run == c_ver) return CX_OK;
     const char *cmd = a->cmd->name;
+    if (a->cmd->run == c_ver || !strcmp(cmd, "users")) return CX_OK;      /* users: an @ belongs to an e-mail address there */
     const int raw = (a->cmd->flags & CF_RAW) != 0;                    /* behind the file there are words of a language */
     const int perms = !strcmp(cmd, "perms") && (c_has(a, "allow") || c_has(a, "deny") || c_has(a, "set") || c_has(a, "internal"));      /* of all its files */
     const uint32_t made = !strcmp(cmd, "cp") || !strcmp(cmd, "export") || !strcmp(cmd, "backup") ? 1 : UINT32_MAX;      /* what it writes is a new file */

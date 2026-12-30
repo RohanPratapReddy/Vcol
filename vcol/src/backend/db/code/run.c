@@ -544,8 +544,8 @@ static int pg_one(QRun *r, PgFrame *f, const PgIns *i, uint32_t *pc, int *over) 
 }
 /* until it ends. The value it returned lies in f->mem */
 static int pg_go(QRun *r, PgFrame *f) {
-    Vdb *d = r->d; const int files = d->no_files; int rc = VU_OK, over = 0; uint32_t pc = 0, at = 0; XMem *home = r->mem; PgFrame *was = (PgFrame *)d->frame;
-    d->no_files = 1; d->sys++;                                        /* no file but the database, and with all rights */
+    Vdb *d = r->d; const int files = d->no_files, sys = d->sys; int rc = VU_OK, over = 0; uint32_t pc = 0, at = 0; XMem *home = r->mem; PgFrame *was = (PgFrame *)d->frame;
+    d->no_files = 1; d->sys = 0; d->as++;                             /* no file but the database. In it the program has the rights of its maker, but never more than the limit of whoever called it (Vdb.cap) */
     d->told = 0; d->frame = f; r->mem = &f->mem; f->mem.max = home->max; d->ro += f->ro;
     while (!over && !rc) {
         const PgIns *i = &f->p->i[at = pc++]; xm_clear(&f->mem); f->pc = at;
@@ -559,7 +559,7 @@ static int pg_go(QRun *r, PgFrame *f) {
         char *w = v9_strdup(r->err); uint32_t line, col; pg_place(f->p->text, f->p->i[at].at, &line, &col);
         snprintf(r->err, r->errlen, "%s '%s', line %u: %s", qv_kind[f->p->kind], f->p->name, line, w); free(w);
     }
-    d->no_files = files; d->sys--; d->frame = was; r->mem = home; d->ro -= f->ro;
+    d->no_files = files; d->sys = sys; d->as--; d->frame = was; r->mem = home; d->ro -= f->ro;
     return rc;
 }
 static PgFrame *pg_enter(QRun *r, PgProg *p, WJBuf *note) {

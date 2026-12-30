@@ -20,7 +20,7 @@ static WapWork *wap_work_new(WapFile *f, uint64_t id, PbIn r) {
     WapWork *w = (WapWork *)edit_xcalloc(sizeof *w); Wap *a = f->a; char *what = NULL; int there = 0;
     while (pb_next(&r)) { if (r.f == 2) { free(what); what = wap_text(&r); } else if (r.f == 7 && r.v <= 4096) { free(w->note); w->note = wap_text(&r); } else if (r.f == 5) there = r.v != 0; }
     pthread_mutex_init(&w->mu, NULL); w->c = f->c; w->id = id; w->f = f; w->phase = ""; w->brief = !what || !strcmp(what, "look") || !strcmp(what, "leave") || (*f->who && ((!there && (!strcmp(what, "export") || !strcmp(what, "backup"))) || !strcmp(what, "verify"))); free(what);      /* over the network files go to who asked, and to nobody else */
-    memcpy(w->who, f->who, sizeof w->who);
+    memcpy(w->who, f->who, sizeof w->who); w->user = f->user;
     pthread_mutex_lock(&a->wm);
     w->no = ++a->works; WapWork **p = &a->work; while (*p) p = &(*p)->next;
     *p = w;
@@ -87,7 +87,7 @@ static int wap_works(WapConn *c, WJBuf *o, uint64_t id) {
     pthread_mutex_lock(&c->a->wm);
     for (WapWork *w = c->a->work; w; w = w->next) {
         pthread_mutex_lock(&w->mu);
-        if (!w->brief && !w->told && !strcmp(w->who, c->who)) { const uint64_t at = pb_open(o, 1); pb_num(o, 1, w->no); if (w->note) pb_str(o, 2, w->note); if (w->c) pb_num(o, 3, 1); if (w->state) pb_num(o, 4, (uint64_t)w->state); pb_shut(o, at); }
+        if (!w->brief && !w->told && w->user == c->user && !strcmp(w->who, c->who)) { const uint64_t at = pb_open(o, 1); pb_num(o, 1, w->no); if (w->note) pb_str(o, 2, w->note); if (w->c) pb_num(o, 3, 1); if (w->state) pb_num(o, 4, (uint64_t)w->state); pb_shut(o, at); }
         pthread_mutex_unlock(&w->mu);
     }
     pthread_mutex_unlock(&c->a->wm);
@@ -97,7 +97,7 @@ static int wap_works(WapConn *c, WJBuf *o, uint64_t id) {
 static int wap_follow(WapConn *c, uint64_t no, uint64_t id, char *err, size_t errlen) {
     int rc = vu_fail(err, errlen, VU_E_NOTFOUND, "this work is not there any more"), heard = 0; WapWork *w;
     pthread_mutex_lock(&c->a->wm);
-    for (w = c->a->work; w && (w->no != no || w->brief || strcmp(w->who, c->who)); w = w->next) {}
+    for (w = c->a->work; w && (w->no != no || w->brief || w->user != c->user || strcmp(w->who, c->who)); w = w->next) {}
     if (w) {
         pthread_mutex_lock(&w->mu);
         if (w->told) {} else if (w->c) rc = vu_fail(err, errlen, VU_E_BUSY, "another page listens to this work"); else { w->c = c; w->id = id; rc = VU_OK; heard = w->told = wap_work_tell(w) && !c->a->host_side; if (w->state == 2 && !heard) w->c = NULL; }
@@ -138,6 +138,11 @@ static int wap_take_name(const char *s) {                             /* of a fi
     int deep = 0;
     for (const char *p = s;; p++) { const char *e = strchr(p, '/'); const size_t n = e ? (size_t)(e - p) : strlen(p); if (!vso_part_ok(p, n) || ++deep > 4) return 0; if (!e) return 1; p = e; }
 }
+/* beside the database, where there is room. What is written under the name of a protected one would be encrypted, and the programs that read such files do not know of that: then under another name */
+static char *wap_take_dir(const char *path) {
+    if (!vfi_guarded(path)) return tmp_name(path, "take");
+    char *d = vu_dir_of(path), *p = vu_path(d, "vcol"), *t = tmp_name(p, "take"); free(d); free(p); return t;
+}
 /* a new one -> its number */
 static int64_t wap_take(WapFile *f, PbIn r, WJBuf *had, char *err, size_t errlen) {      /* had: {"have"}, the bytes of it that are here from before a break */
     const uint8_t *mark = NULL; char *name = NULL; uint64_t size = 0, sum = 0; int bad = 0; int64_t rc = VU_OK; WapTake *t = NULL; WapPiece *piece = NULL; uint32_t n = 0, room = 0;
@@ -166,7 +171,7 @@ static int64_t wap_take(WapFile *f, PbIn r, WJBuf *had, char *err, size_t errlen
     if (rc) {}
     else if (!t) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many files at once");
     else if (mark && wap_take_again(f, mark, name, size, t)) { vu_f(had, "{\"have\":%llu}", VU_U(t->got)); rc = (int64_t)(t->no = ++f->taken); }
-    else if (!(t->dir = tmp_name(f->path, "take")) || v9_mkdir_own(t->dir)) rc = t->dir ? VU_SYS(t->dir) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
+    else if (!(t->dir = wap_take_dir(f->path)) || v9_mkdir_own(t->dir)) rc = t->dir ? VU_SYS(t->dir) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
     else {
         wap_note_take(f->note, t->dir); t->path = vu_path(t->dir, name); t->size = size; t->folder = n != 0; if (mark) { memcpy(t->mark, mark, 16); t->marked = 1; }
         if (n && v9_mkdir_own(t->path)) rc = VU_SYS(t->path);

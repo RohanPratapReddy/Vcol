@@ -17,13 +17,13 @@ static const WpOp wp_ops[] = {
 };
 static const WpOp wp_op_fn = {"call", WP_FN, 0, "w"};               /* vcol_port_call; not among those of VCOL_WORK_START */
 #define WP_NAMES " op path database table sql params command columns start count version deep rows from to key password percent fix replace kind target tables strict " \
-    "level versioned label keep_days scope order priority first next guard as address server task how late proto sheet every no_names tables cut plain files append most who limit skip" AP_NAMES VP_NAMES VPQ_NAMES
+    "level versioned label keep_days scope order priority first next guard as cap address server task how late proto sheet every no_names tables cut plain files append most who limit skip" AP_NAMES VP_NAMES VPQ_NAMES
 
 typedef struct WpTask {
     uint64_t id; struct WpTask *next;                                /* all of them, the newest first */
     const WpOp *op; WkTask *t;
     LpOpt o;                                                         /* the options: all texts below belong to it */
-    const char *path, *database, *table, *sql, *from, *key, *as;
+    const char *path, *database, *table, *sql, *from, *key, *as, *cap;
     char *at;                                                        /* path, or the address of the table */
     VdbExcel x; int excel;
     int deep, guard;                                          /* guard: 1: commands may not name files, 2: they may not change anything */
@@ -113,7 +113,8 @@ static int wp_open(const WpTask *e, Vdb **d, char *err, size_t errlen) {
     if (rc) return rc;
     (*d)->no_files = e->guard & 1;
     vdb_limits(*d, 0, wk_stop_flag());
-    if (e->as) rc = vdb_as(*d, e->as, err, errlen);
+    if (e->cap) rc = rg_cap_make(e->cap, e->path, &(*d)->cap, err, errlen);      /* first of all: the permissions of a user of vcol net */
+    if (!rc && e->as) rc = vdb_as(*d, e->as, err, errlen);
     if (!rc && e->database) rc = vdb_use(*d, e->database, err, errlen);
     if (rc) { char x[200]; (void)vdb_close(*d, x, sizeof x); *d = NULL; }
     return rc;
@@ -480,7 +481,7 @@ static int wp_options(WpTask *e, WkJob *j) {
         j->file = e->path = lp_text(o, "path"); j->flags |= WK_WAITS; e->mail = wp_box(o);
         return wp_order(o, j);
     }
-    e->path = lp_text(o, "path"); e->database = lp_text(o, "database"); e->table = lp_text(o, "table"); e->sql = lp_text(o, "sql"); e->from = lp_text(o, "from"); e->key = lp_text(o, "key"); e->as = lp_text(o, "as");
+    e->path = lp_text(o, "path"); e->database = lp_text(o, "database"); e->table = lp_text(o, "table"); e->sql = lp_text(o, "sql"); e->from = lp_text(o, "from"); e->key = lp_text(o, "key"); e->as = lp_text(o, "as"); e->cap = lp_text(o, "cap");
     const char *to = lp_text(o, "to"), *pass = lp_text(o, "password"), *scope = lp_text(o, "scope");
     e->deep = lp_flag(o, "deep"); e->mail = wp_box(o); e->guard = (int)lp_in(o, o->x, "guard", 0, 0, 3);
     e->columns = lp_texts(o, "columns", &e->ncolumns);

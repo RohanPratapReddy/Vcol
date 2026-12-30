@@ -272,7 +272,7 @@ static void qv_say(const QvObj *o, const char *db, const char *tab, int text, WJ
 }
 /* {"revision","approved","hash","objects":[{"kind","name","database","table","off","text"}]} */
 int vdb_code_list(Vdb *d, int text, WJBuf *o, char *err, size_t errlen) {
-    VD_BEGIN(d); QvCache *c; int rc = rg_need(d, NULL, NULL, text ? RG_GRANT : RG_ANY, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;
+    VD_BEGIN(d); QvCache *c; int rc = rg_need(d, NULL, NULL, text || !rg_sees_all(d) ? RG_GRANT : RG_ANY, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;      /* names of programs and of their tables: only for who may see all tables */
     VReg *r = vd_look(d, err, errlen); if (!r) return vu_classify(0, err);
     char h[65] = ""; if (c->have) qv_hex(c->f.hash, 32, h);
     vu_f(o, "{\"revision\":%llu,\"approved\":%s,\"hash\":\"%s\",\"objects\":[", VU_U(c->have ? c->f.rev : 0), !c->have || c->trusted ? "true" : "false", h);

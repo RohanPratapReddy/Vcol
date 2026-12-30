@@ -400,7 +400,7 @@ static int c_rm(CArgs *a) {
 /* mv file old new: a column; with --rename-table a table, with --rename-db a database */
 static int c_mv(CArgs *a) {
     char err[512] = "";
-    const char *f = a->pos[0], *from = a->pos[1], *to = a->pos[2], *db = c_opt(a, "db");
+    const char *f = a->pos[0], *from = a->pos[1], *to = a->n > 2 ? a->pos[2] : NULL, *db = c_opt(a, "db");
     int rc, r;
     if (a->n == 2) {                                                   /* the file itself */
         if (c_has(a, "rename-table") || c_has(a, "rename-db") || db || c_opt(a, "table")) return c_usage("the old name and the new one are needed");

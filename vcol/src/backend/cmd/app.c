@@ -17,11 +17,25 @@ static int c_app(CArgs *a) {
         own[n++] = !v9_stat(p, &st) && V9_ISDIR(st.st_mode) ? c_dup(p, strlen(p)) : cut ? c_dup(p, (size_t)(cut - p) + (cut == p)) : c_dup(".", 1);
     }
     s.folder = (const char *const *)own; s.nfolder = n; s.stop = &c_stop; s.ready = c_app_ready; s.said = c_app_said; s.ctx = &open; s.idle_ms = (uint32_t)c_num(a, "idle", 0) * 1000;
+    if (c_num(a, "port", 0) > 65535) { while (n) free(own[--n]); return c_usage("--port: 1 to 65535"); }
+    s.port = (uint16_t)c_num(a, "port", 0);
+    /* when there is a file of users, nobody gets past it: without its key the service does not start */
+    VslKey *key = NULL; char *users = NULL;
+    int r = vuc_place(&users, err, sizeof err);
+    const int is = r ? 0 : vu_exists(users);
+    if (is < 0) rc = c_say(is, "%s: it cannot be told whether there are users", users);
+    else if (is) { if (!(rc = c_users_key(a, "key", "master-file", "Password of the file of users: ", 0, &key)) && (r = vuc_open(&s.users, key, VUC_OPEN, err, sizeof err))) rc = c_say(r, "%s", err); }
+    else if (c_has(a, "key") || c_has(a, "master-file")) rc = c_usage("there is no file of users yet (vcol users init)");
+    free(users);
+    if (rc) { vsl_key_free(key); while (n) free(own[--n]); return rc; }
     if (!wap_real()) c_note("this program was built without the pages of the app: only a bare page to try the service is there");
+    else if (s.users) c_note("the pages of the app have no form to sign in yet: until then nobody gets further with them while there is a file of users");
     c_until_stopped();
-    const int r = wap_serve(&s, err, sizeof err);
+    r = wap_serve(&s, err, sizeof err);
     c_stoppable = 0;
     if (r) rc = c_say(r, "%s", err);
+    if (s.users && (r = vuc_close(s.users, err, sizeof err)) && !rc) rc = c_say(r, "%s", err);      /* the times of the last sign-ins */
+    vsl_key_free(key);
     while (n) free(own[--n]);
     return rc;
 }

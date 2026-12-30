@@ -287,6 +287,7 @@ pub struct W5In {
     pub states: *const u8,
     pub numbers: *const i64,
     pub old_names: c_int,
+    pub plain: c_int,
     pub text: *const u8,
     pub text_ends: *const u64,
 }

@@ -18,7 +18,7 @@ int vdb_faults(Vdb *d, WJBuf *o) {
     vu_s(o, "{\"faults\":[");
     for (uint32_t k = 0; k < n; k++) {
         const VFault *v = &f->v[k];
-        if (!k || strcmp(v->db, f->v[k - 1].db) || strcmp(v->table, f->v[k - 1].table)) { const int sys = d->sys; d->sys = 0; yes = !rg_need(d, v->db, v->table, RG_SELECT, e, sizeof e); d->sys = sys; vt_code = 0; }
+        if (!k || strcmp(v->db, f->v[k - 1].db) || strcmp(v->table, f->v[k - 1].table)) { const int sys = d->sys, as = d->as; d->sys = d->as = 0; yes = !rg_need(d, v->db, v->table, RG_SELECT, e, sizeof e); d->sys = sys; d->as = as; vt_code = 0; }
         if (k) vu_s(o, ",");
         wjb_put(o, v->head.p, v->head.n); if (yes && v->vals.n) { vu_s(o, ",\"values\":{"); wjb_put(o, v->vals.p, v->vals.n); vu_s(o, "}"); } vu_s(o, "}");
     }

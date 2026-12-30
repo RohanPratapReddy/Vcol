@@ -1687,6 +1687,7 @@ typedef struct W5Col {
     int32_t beside;                             /* a column whose rows are read together with this one, or -1 */
     W5Model *model; const W5Plan *recipe; int channels;
     uint8_t form;                               /* what kind of text it is: VCOL_T_URL, _EMAIL, _PHONE, or 0 */
+    uint8_t plain;                              /* no step, no coder and no other column works on it (W5In.plain) */
 } W5Col;
 typedef struct { uint32_t parent; uint64_t rows; uint32_t ends; } W5Space;
 
@@ -1924,6 +1925,7 @@ typedef struct W5In {
        were there before) */
     const uint8_t *states; const int64_t *numbers;     /* per name: 1 = withdrawn (NULL: none is); its own number (NULL: they have none) */
     int old_names;
+    int plain;                                         /* 1: a list that only says how something is undone (what changed, and where): it is stored as it is, as the lists of a step are (W5Step.list) */
     const uint8_t *text; const uint64_t *text_ends;    /* of trees, graphs, machines, code and those with parts, when they were read from a file: the values as JSON, to look at. The writer does not need them */
 } W5In;
 

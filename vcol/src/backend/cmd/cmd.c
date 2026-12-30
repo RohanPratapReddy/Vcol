@@ -28,6 +28,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "ver.c"
 #include "net.c"
 #include "../utils/cmd/addon.c"
+#include "users.c"
 #include "../utils/cmd/fs.c"
 #include "app.c"
 #include "icon.c"
@@ -63,7 +64,17 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
 #define O_GRAPHS O_NAMES, {0, "nodes", CO_TEXT, "FILE", "--from edges: the table of the nodes"}, {0, "directed", CO_FLAG, NULL, "a graph, when its file does not say it"}, {0, "undirected", CO_FLAG, NULL, "the same: edges without a direction"}
     co_append[] = {O_TABLE, {0, "sheet", CO_TEXT, "NAME", "a file of Excel: this sheet, or its number (the first one)"}, {0, "no-names", CO_FLAG, NULL, "a file of Excel: the first row is data, the columns are called A, B, .."}, {0, "from", CO_TEXT, "FORMAT", "csv, jsonl, xlsx or a format of trees and graphs, when the name does not say it"}, O_GRAPHS, {0, "strict", CO_FLAG, NULL, "trees and graphs: stop at what has no place here"}, {'k', "key", CO_TEXT, "COLUMN", "rows with a value that is there already replace the old ones"}, O_CHANGE, O_END},
     co_set[] = {O_TABLE, O_PICK, O_CHANGE, O_END}, co_rm[] = {O_TABLE, O_PICK, O_COLS, {0, "drop", CO_FLAG, NULL, "the whole table of a database file"}, O_CHANGE, O_END},
-    co_app[] = {{0, "idle", CO_NUM, "N", "seconds without a page until it ends (30)"}, {0, "no-browser", CO_FLAG, NULL, "only show the address, do not open the browser"}, {0, "browser", CO_FLAG, NULL, "open the browser also when the output is no terminal"}, O_END},
+    co_users[] = {{'k', "key", CO_TEXT, "FILE", "NAME.key opens the file, in place of a password"}, {0, "master-file", CO_TEXT, "FILE", "read the password of the file (or of --key) from FILE"},
+        {0, "new-key", CO_TEXT, "FILE", "rekey: this key from now on"}, {0, "new-master-file", CO_TEXT, "FILE", "rekey: read the new password (or that of --new-key) from FILE"},
+        {0, "name", CO_TEXT, "NAME", "set: another name"}, {0, "email", CO_TEXT, "ADDRESS", "e-mail address"}, {0, "oauth-issuer", CO_TEXT, "URL", "who signs the user in, https://.."},
+        {0, "oauth-subject", CO_TEXT, "ID", "the number of the user there"}, {0, "permissions", CO_TEXT, "RIGHTS", "select, insert, update, delete, create, alter, drop, execute, grant, all; users; see below"},
+        {0, "net-key", CO_TEXT, "FILE", "NAME.pub or its fingerprint: with this key the user comes over vcol net (serve --users)"}, {0, "client-id", CO_TEXT, "ID", "provider: what it calls this program"},
+        {0, "client-secret-file", CO_TEXT, "FILE", "provider: read the secret that it gave to this program from FILE"},
+        {0, "policies", CO_TEXT, "JSON", "max_failed, lock_minutes, password_days, expires_ms, idle_minutes, sign_in"}, {0, "password", CO_FLAG, NULL, "set: ask for a new password of the user"},
+        {0, "password-file", CO_TEXT, "FILE", "read the password of the user from FILE"}, {0, "no-password", CO_FLAG, NULL, "none: only OAuth"}, {0, "must-change", CO_FLAG, NULL, "to be changed at the next sign-in"},
+        {0, "on", CO_FLAG, NULL, "set: the account works"}, {0, "off", CO_FLAG, NULL, "it does not; provider: take it away"}, O_END},
+    co_app[] = {{'k', "key", CO_TEXT, "FILE", "NAME.key opens the file of users (vcol users), in place of its password"}, {0, "master-file", CO_TEXT, "FILE", "read the password of the file of users (or of --key) from FILE"},
+        {0, "idle", CO_NUM, "N", "seconds without a page until it ends (30)"}, {0, "port", CO_NUM, "N", "always this port, not any free one: for a provider that has to know http://127.0.0.1:N/oauth"}, {0, "no-browser", CO_FLAG, NULL, "only show the address, do not open the browser"}, {0, "browser", CO_FLAG, NULL, "open the browser also when the output is no terminal"}, O_END},
     co_mv[] = {O_TABLE, {0, "rename-table", CO_FLAG, NULL, "a table, not a column"}, {0, "rename-db", CO_FLAG, NULL, "a database"}, O_END},
 #define O_MAKE {0, "optimize", CO_NUM, "N", "0 to 3: a smaller file, for more time"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "safe", CO_FLAG, NULL, "a file that --untrusted can check"}, {0, "hashes", CO_FLAG, NULL, "with SHA-256 of its parts (safe files)"}, {0, "lepton", CO_FLAG, NULL, "JPEG files in columns of images a fifth smaller, but slower to read"}, \
     {0, "mask", CO_TEXT, "COL=HOW,..", "hide values: null, fixed (***), last4, hash"}, {0, "mask-key", CO_TEXT, "FILE", "the secret of hash: the same value and key, the same hash"}, O_FORCE
@@ -109,7 +120,8 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
         {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
     co_addon[] = {O_ADDON, O_END}, co_fs[] = {O_FS, O_END}, co_mount[] = {O_MOUNT, O_END},
     co_net[] = {{0, "key", CO_TEXT, "FILE", "your private key, NAME.key"}, {0, "server", CO_TEXT, "FILE", "whom you expect there: its NAME.pub, or its fingerprint"},
-        {0, "listen", CO_TEXT, "ADDRESS", "serve: host:port; :8266 is every address of this machine (127.0.0.1:8266)"}, {0, "clients", CO_TEXT, "FILE", "serve: who is let in, and what they may do"},
+        {0, "listen", CO_TEXT, "ADDRESS", "serve: host:port; :8266 is every address of this machine (127.0.0.1:8266)"}, {0, "clients", CO_TEXT, "FILE", "serve: who is let in, and what they may do"}, {0, "users", CO_FLAG, NULL, "serve: in place of --clients the users of vcol users that have a --net-key, with their permissions"},
+        {0, "users-key", CO_TEXT, "FILE", "serve --users: NAME.key opens the file of users"}, {0, "users-master-file", CO_TEXT, "FILE", "serve --users: read its password (or that of --users-key) from FILE"},
         {0, "connections", CO_NUM, "N", "serve: at most so many (256)"}, {0, "file-size", CO_NUM, "SIZE", "serve: files that are sent here are at most so large (1T)"},
         {0, "force", CO_FLAG, NULL, "get, put: replace the file when it exists"}, O_PASSWORD, O_END},
     co_replica[] = {{0, "force", CO_FLAG, NULL, "promote: also a copy that was shut out because another one took over"}, {0, "seconds", CO_NUM, "N", "wait: at most so long (30)"}, O_END},
@@ -228,7 +240,21 @@ static const CCmd c_cmds[] = {
         "--untrusted: for list, find, grep, cat, unpack, info and test of an archive from somebody else. A process that can do nothing\n"
         "else unpacks it (Linux); names that lead out of the folder are refused as always.", co_archive, 1, ANY, CF_CHANGES, c_archive},
     {"app", "Databases", "[FOLDER|FILE ...]", "the files of these folders in a browser on this computer",
-        "It opens the browser and shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).", co_app, 0, 16, CF_CHANGES, c_app},
+        "It opens the browser and shows the address, which works once, for 30 seconds, and only here. The variable BROWSER names another program.\nNobody else on the network can reach it. It ends 30 seconds after the last\npage was closed (--idle N: N seconds).\n"
+        "When there is a file of users (vcol users), it asks for the password of that file here, and everybody who opens the page has to sign in and can do only what their permissions allow.\n"
+        "vcol users may change them while it runs; that counts at the next question. Who does nothing for 30 minutes is signed out (policy idle_minutes).", co_app, 0, 16, CF_CHANGES, c_app},
+    {"users", "Safety", "WHAT [NAME]", "who may sign in, in one encrypted file",
+        "  vcol users init                        makes ucred.vcol in the data folder of Vcol and asks for its password (12 bytes or more), or --key NAME.key\n"
+        "  vcol users add ann --email ann@example.org --permissions \"select, insert\"      asks for the password of Ann; prints the number\n"
+        "  vcol users add bob --oauth-issuer https://accounts.example.com --oauth-subject 1234      no password\n"
+        "  vcol users set ann --off               also --password, --permissions, --policies, --name ..\n"
+        "  vcol users list [NAME], remove NAME, check NAME (is the password right?), rekey, path\n"
+        "  vcol users provider NAME --oauth-issuer https://.. --client-id ID      who has an account there can sign in to vcol app with it, once it is linked\n"
+        "  vcol users protect shop.vcol          encrypts the database where it stands: only vcol app opens it from then on, no other program and no other command (unprotect FILE)\n\n"
+        "--permissions: rights for all files, or on some, by whole paths, with ; between them:\n"
+        "  \"select on \\\"/data/*\\\"; all on \\\"/data/shop.vcol\\\"; insert on \\\"/data/log.vcol#main.events\\\"\"      a folder with all in it, a file, a table (#DATABASE or #DATABASE.TABLE)\n"
+        "Names of tables that a user has no rights on are not shown. A program in the database never does more than the user who calls it may do. users: may change the users, also in vcol app: that is all power.\n\n"
+        "The file is decrypted only in memory. Whoever loses its password or key loses the file: there is no other way in, and no way into the databases that were protected with it. Keep a copy.", co_users, 1, 2, 0, c_users},
     {"fs", "Databases", "FILE WHAT ...", "folders and files inside one file, with rights and versions", c_fs_help, co_fs, 2, 66, 0, c_fs},
     {"mount", "Databases", "FILE FOLDER", "such a file as a folder or drive of this computer", NULL, co_mount, 2, 2, 0, c_mount},
     {"unmount", "Databases", "FOLDER", "ends that", NULL, co_none, 1, 1, 0, c_unmount},
@@ -238,6 +264,7 @@ static const CCmd c_cmds[] = {
         "Both sides have keys: vcol keygen NAME --pq. The server lists the fingerprints it lets in, a line for each: FINGERPRINT RIGHTS [FOLDER].\n"
         "RIGHTS: r read, w change, u send files, f follow a database as a copy.\n\n"
         "  vcol net serve data --key server.key --clients clients.txt --listen :8266\n"
+        "  vcol net serve data --key server.key --users          those of vcol users; protected databases cannot be served\n"
         "  vcol net ls     host --key me.key --server server.pub\n"
         "  vcol net get    host sales.vcol                     the file comes here, or to -o FILE (net put host sales.vcol sends it)\n"
         "  vcol net sql    host shop.vcol \"select count(*) from orders\"      runs there\n"

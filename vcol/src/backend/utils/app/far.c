@@ -443,6 +443,7 @@ static int wap_far(WapConn *c, const WJBuf *q, uint64_t id, uint32_t kind, PbIn 
 }
 static void wap_far_end(WapConn *c) {                                 /* the page has gone */
     if (c->desk_on) pthread_join(c->desk, NULL);
+    c->desk_on = c->wants = 0;
     for (uint32_t k = 0; k < c->nline; k++) { WapLine *n = c->line[k]; pthread_mutex_lock(&n->wm); pthread_mutex_lock(&n->mu); n->quit = 1; n->want = 0; if (n->l) vso_fd_stop(n->l->fd); pthread_cond_signal(&n->some); pthread_mutex_unlock(&n->mu); pthread_mutex_unlock(&n->wm); }
     for (uint32_t k = 0; k < c->nline; k++) pthread_join(c->line[k]->t, NULL);
     for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] && c->file[k]->line) { WapFile *f = c->file[k]; c->file[k] = NULL; wap_file_leave(f); }

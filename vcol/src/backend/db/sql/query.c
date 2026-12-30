@@ -1302,7 +1302,10 @@ static int qn_table(QRun *r, const QFrom *f, QItem *t, const QUsed *u) {
     int rc = qn_where(r, f->name, &t->db, &b, &x);
     if (rc) return rc;
     d = qd_of(r, t->db);
-    if ((rc = rg_need(d, qd_real(t->db), x->name ? x->name : f->name, RG_SELECT, r->err, r->errlen))) return rc;
+    if ((rc = rg_need(d, qd_real(t->db), x->name ? x->name : f->name, RG_SELECT, r->err, r->errlen))) {
+        if (x->name && !rg_sees(d, qd_real(t->db), x->name)) { vt_code = 0; return QR_NO(VU_E_NOTFOUND, "no table '%s' in database '%s'", f->name, qd_real(t->db)); }      /* the words of vr_need: nothing says that it is there */
+        return rc;
+    }
     const VSnap *was = vt_snap;
     vt_snap = &d->snap;
     if (!(rc = vr_head(d->was, x, r->err, r->errlen)) && !(rc = vt_rules(d->was, x, &ru, r->err, r->errlen))) rc = vt_fields(d->file, d->was, b, x, &c, r->err, r->errlen);

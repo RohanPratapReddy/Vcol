@@ -138,6 +138,7 @@ static uint64_t some_sum(const W5Opt *o, const uint8_t *p, const W5Cut *some, ui
 static inline Trained train(W5Enc *e, W5Col *c, const W5Cut *cuts, uint64_t ncuts) {
     Trained t = {0, 0, NULL, 0, 0};
     const W5Opt *o = &e->opt;
+    if (c->plain) return t;
     if ((c->dtype == 0xE1 || c->dtype == 0xE2 || c->dtype == 0xE3 || c->dtype == 0xE5) && o->optimize && o->level >= 0 && !c->quality && (c->data.k == 'i' || c->data.k == 'u') &&
         c->data.w <= 2 && w5a_bytes(c->data) >= 1u << 14)
         return train_sizes(e, c, cuts, ncuts);
@@ -564,7 +565,7 @@ static inline Word *vocabularies(W5Enc *e, const Trained *trained, uint32_t *nwo
     double *now = (double *)w5_alloc(e->ncols * sizeof *now);
     for (uint32_t i = 0; i < e->ncols; i++) {
         W5Col *c = &e->cols[i];
-        if (c->role != 3 || !c->has_data || c->data.w != 1 || c->data.k != 'u' || c->ndims || c->quality || e->opt.level < 0 || !c->rows) continue;
+        if (c->plain || c->role != 3 || !c->has_data || c->data.w != 1 || c->data.k != 'u' || c->ndims || c->quality || e->opt.level < 0 || !c->rows) continue;
         uint64_t step = c->rows / 4096 > 1 ? c->rows / 4096 : 1, n = 0, good = 0;
         for (uint64_t k = 0; k < c->rows; k += step) { uint8_t b = c->data.p[k]; n++; good += (b >= 32 && b != 127) || (b >= 9 && b <= 13); }
         if ((double)good / (double)n < .95) continue;
@@ -1197,8 +1198,29 @@ static inline W5Asm *filled(const W5Opt *o, W5A x, W5Asm *s, double share) {
 }
 
 typedef struct { W5Enc *e; W5Col *c; W5A leaf; int shared; const W5Cut *cuts; const Ranking *rk; double share; DoneSet *done; W5Asm **out; Ranking *won; } ChunkJob;
+/* a chunk of a list that says how something is undone: its bytes as they are; of whole numbers the front bytes that are 0 in every one are left out. Nothing is tried, and no coder runs */
+static inline W5Asm *plain_of(W5Enc *e, W5A x, double share) {
+    uint64_t top = 0;
+    if (x.k != 'u' || x.w < 2 || x.n < 2) return raw_asm(&e->opt, share, x);
+    for (uint64_t k = 0; k < x.n; k++) top |= w5a_u(x, k);
+    int need = 1;
+    while (need < x.w && top >> 8 * need) need++;
+    if (need == x.w) return raw_asm(&e->opt, share, x);
+    W5Asm *s = w5asm_new(&e->opt, share);
+    uint32_t r[8];
+    uint8_t *b = (uint8_t *)w5_alloc(x.n);
+    for (int k = 0; k < x.w; k++) {
+        if (k >= need) { r[k] = w5op(s, V5_CONST, 0, 0, 0, 0); continue; }
+        vk()->pick(b, x.p + k, x.n, (uint32_t)x.w);
+        r[k] = w5load(s, b, x.n);
+    }
+    free(b);
+    s->out = w5op(s, V5_PLANES, w5beside(s, r, (uint32_t)x.w), (uint32_t)x.w, 0, (double)w5a_bytes(x));
+    return s;
+}
 static inline void chunk_job(uint64_t k, void *p) {
     ChunkJob *j = (ChunkJob *)p;
+    if (j->c && j->c->plain) { j->out[k] = plain_of(j->e, fetch(j->c, j->leaf, j->shared, j->cuts[k]), j->share); return; }
     j->out[k] = chunk_of(j->e, fetch(j->c, j->leaf, j->shared, j->cuts[k]), j->shared ? NULL : j->c, j->rk, j->share, j->done, k, j->won);
 }
 
@@ -1290,7 +1312,7 @@ static inline void partition(W5Enc *e, W5Set *set, uint64_t first, uint64_t rows
         if (c && c->quality) { lossy = (W5Asm **)w5_zalloc(nc * sizeof *lossy); w5_lossy(e, c, c->data, cu.cuts, nc, share, lossy); }
         DoneSet done = {NULL, 0};
         const int mine = e->same && c && set->ids[j] >= 0;
-        if (!ranking[j].done && !(mine && !e->lead && same_give(e, set->ids[j], c, &ranking[j]))) plans_of(e, c, leaf, fam != NULL, cu.cuts, nc, share, &ranking[j], &done);
+        if (!ranking[j].done && !(c && c->plain) && !(mine && !e->lead && same_give(e, set->ids[j], c, &ranking[j]))) plans_of(e, c, leaf, fam != NULL, cu.cuts, nc, share, &ranking[j], &done);
         Ranking rk = ranking[j];
         if (fam && fam->nleaves > 2 && rk.has_usual && rk.nplans > 1) rk.nplans = 1;      /* the programs of the arrays multiply: few kinds of each */
         W5Asm **got = (W5Asm **)w5_zalloc(nc * sizeof *got);

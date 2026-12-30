@@ -2,6 +2,7 @@
 #include "app.h"
 #ifdef VCOL_UTILS_INSIDE
 #include "page.h"
+#include "../users/oauth.h"
 typedef struct { const char *path, *type; const uint8_t *p; uint32_t n; int gz; } WapPage;
 #if defined(__has_include)
 #if __has_include("pages.h")
@@ -27,12 +28,14 @@ static const WapPage wap_pages[WAP_NPAGES] = {WAP_IN("/", "text/html; charset=ut
 #define WAP_LOOK_MS 500
 #define WAP_LINES 32                                                  /* servers that one page is connected with */
 #define WAP_FAR 1000                                                  /* folders from this number on are servers: 1000 and the number of the server */
+#define WAP_SEE_MS 30000                                              /* so often it is looked whether who has signed in may stay */
+#define WAP_AWAY_MS 600000                                            /* so long a page of a provider may take */
 #define WAP_REST_MS 2000                                              /* after so long without a question memory that nobody uses goes back to the system */
 
 struct WapFile; struct WapConn; struct Wap; struct WapLine; struct WapServer; struct WapEnd; struct WapNote;
 /* long work. It belongs to the service: the page that began it may go, and one that comes back hears of it. mu: all but next. c: who listens, NULL: nobody; id: the question that is answered there.
  * state: 0 waits, 1 runs, 2 is over; brief: nobody wants it without its page; told: the end has been heard */
-typedef struct WapWork { struct WapWork *next; uint64_t no, over_at; char who[72]; pthread_mutex_t mu; struct WapConn *c; uint64_t id; struct WapFile *f; char *note; int brief, state, off, told; const char *phase; uint64_t done, total; int64_t rc; char *text; WJBuf out, faults, o; } WapWork;
+typedef struct WapWork { struct WapWork *next; uint64_t no, over_at; char who[72]; int64_t user; pthread_mutex_t mu; struct WapConn *c; uint64_t id; struct WapFile *f; char *note; int brief, state, off, told; const char *phase; uint64_t done, total; int64_t rc; char *text; WJBuf out, faults, o; } WapWork;
 typedef struct WapJob { struct WapJob *next; uint64_t id; int kind, off; uint8_t *p; uint64_t n; WapWork *w; } WapJob;      /* kind: field in Ask; p: its bytes; off: nobody wants it any more; w: of long work */
 typedef struct { uint64_t id; VdbResult *r; } WapKept;
 #define WAP_TAKES 8                                                   /* files that come in at the same time, of one open file */
@@ -44,9 +47,11 @@ typedef struct {
     struct WapFile *f; int change, on, quit; pthread_t t; pthread_cond_t some;
     WapJob *first, *last; uint32_t njob; uint64_t now; volatile int stop;      /* now: the question that is being answered; stop: end it */
     Vdb *d; WapKept kept[WAP_KEPT]; uint32_t nkept; uint64_t version; VdbMark *mark; uint32_t nmark; uint64_t notes; int seen, used, rows; uint64_t used_at;      /* rows: the answer had some, besides its last message */
+    RgCap *cap; uint32_t turn; int ro;                                /* cap: Vdb.cap, the one of the file when its turn was this; ro: d was opened for reading only */
 } WapLane;
 typedef struct WapFile { struct WapConn *c; uint32_t no, folder; char *path; pthread_mutex_t mu; WapLane lane[WAP_LANES]; int look; WapTake take[WAP_TAKES]; uint64_t taken; struct Wap *a; struct WapFile *next; uint32_t works; int left;
-    char who[72]; int may; struct WapLine *line; uint32_t born, server; int dead; char *there; int prog; char *root; struct WapNote *note; } WapFile;      /* works: long work that is not over; left: its page has gone, the thread for long work ends that and then this. who, may: it is asked from another computer (host.c), by whom, and whether that one may change something. line, born, server, dead, there: it lies on a server (far.c), and path is only a place for files on their way there. prog: programs can be changed as well; root: the folder of who asks from afar; note: note.c */
+    char who[72]; int may; struct WapLine *line; uint32_t born, server; int dead; char *there; int prog; char *root; struct WapNote *note;
+    RgCap *cap; uint32_t turn; int64_t user; char *given; } WapFile;      /* works: long work that is not over; left: its page has gone, the thread for long work ends that and then this. who, may: it is asked from another computer (host.c), by whom, and whether that one may change something. line, born, server, dead, there: it lies on a server (far.c), and path is only a place for files on their way there. cap: what the user may do in this file, NULL: there are no users; turn: counts the changes of it; user: its number; given: the permissions as a text, from which cap was made. prog: programs can be changed as well; root: the folder of who asks from afar; note: note.c */
 typedef struct { char *root, *name; } WapFolder;
 typedef struct Wap {
     const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; VsoFd fd[WAP_CONNS]; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
@@ -54,10 +59,12 @@ typedef struct Wap {
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
     int host_side; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
+    struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
 } Wap;
 typedef struct WapConn { Wap *a; VsoFd fd; uint32_t slot; Wsk w; WapFile *file[WAP_FILES]; uint32_t last;
     VsoLink *l; pthread_mutex_t lm; int broken, may, prog; struct WapNote *note; char who[72]; const char *root; uint8_t token[16]; struct WapConn *next;      /* host.c: it comes over the network instead of w; lm: who writes there */
     struct WapLine *line[WAP_LINES]; uint32_t nline; int cuts, wants, desk_on, desk_busy; pthread_t desk;      /* far.c. cuts: a connection to a server broke; wants: it hears how the servers are; desk: a thread for what takes long */
+    int64_t user; int must; VucNow now; uint64_t asked, stayed; VoaFlow flow; int link; uint64_t flow_until; const char *text;      /* user: who has signed in, the same as long as files are open. must: first another password. now: the user as of the last question; asked: when a person did something. flow: a sign-in at a provider that has begun; link: for who is signed in already. text: the permissions of the user of a key (host.c) */
 } WapConn;
 
 /* ---- answers. o: WSK_ROOM free bytes, then one Say */
@@ -98,11 +105,24 @@ static int wap_rows(WapLane *l, WJBuf *o, uint64_t id, VdbResult *r, uint64_t fr
 static char *wap_text(const PbIn *r) { return r->w == 2 && !memchr(r->s, 0, (size_t)r->v) && vk()->utf8(r->s, r->v) ? vu_dup((const char *)r->s, (size_t)r->v) : NULL; }
 /* who: NULL or "": the person at this computer; from another one programs of a file are changed only with prog */
 static int wap_reach(void *ctx, const char *path, char *err, size_t errlen);
-static int wap_whose(struct Wap *a, Vdb *d, const char *who, int prog, char *err, size_t errlen) { const int far = who && *who; d->no_files = 1; d->page = !far || prog; if (!far) { d->reach = wap_reach; d->reach_ctx = a; } return far ? vdb_as(d, who, err, errlen) : VU_OK; }
+static int wap_reach_own(void *ctx, const char *path, char *err, size_t errlen);
+static int wap_whose(struct Wap *a, Vdb *d, const char *who, int prog, char *err, size_t errlen) { const int far = who && *who; d->no_files = 1; d->page = !far || prog; if (!far && !d->cap) { d->reach = wap_reach; d->reach_ctx = a; } return far ? vdb_as(d, who, err, errlen) : VU_OK; }      /* with users: wap_bound */
+/* the permissions of who asks, NULL: there are no users, and the rights are those of the account or of the key */
+static const char *wap_text_of(const WapConn *c) { return c->l ? c->text : c->a->o->users ? c->now.permissions : NULL; }
+static void wap_bound(WapLane *l) { rg_cap_drop(l->d->cap); l->d->cap = rg_cap_hold(l->cap); l->d->capu = l->f->user; if (l->cap && !*l->f->who) { l->d->reach = wap_reach_own; l->d->reach_ctx = l->f; } }
+/* the rights in this file are others now: cap is taken over. Results of before are not shown any more, and a handle that only reads is opened again when it is needed */
+static void wap_turn(WapLane *l, RgCap *cap, uint32_t turn) {
+    char e[300];
+    while (l->nkept) vdb_result_free(l->kept[--l->nkept].r);
+    if (l->d && l->ro && l->change) { vdb_close(l->d, e, sizeof e); l->d = NULL; }
+    rg_cap_drop(l->cap); l->cap = cap; l->turn = turn;
+    if (l->d) wap_bound(l);
+}
 static int wap_open(WapLane *l, char *err, size_t errlen) {
     if (l->d) return VU_OK;
-    VdbOpt o; memset(&o, 0, sizeof o); o.read_only = !l->change || (*l->f->who && !l->f->may);
+    VdbOpt o; memset(&o, 0, sizeof o); o.read_only = l->ro = !l->change || (*l->f->who && !l->f->may) || (l->cap && !(l->cap->any & ~(uint32_t)RG_SELECT));      /* who can only read must not hold the lock of the writers either */
     int rc = vdb_open(l->f->path, &o, &l->d, err, errlen);
+    if (!rc) wap_bound(l);                                            /* first of all */
     if (!rc && (rc = wap_whose(l->f->a, l->d, l->f->who, l->f->prog, err, errlen))) { char e[300]; vdb_close(l->d, e, sizeof e); l->d = NULL; }
     if (!rc) vdb_limits(l->d, 0, &l->stop);
     return rc;
@@ -180,6 +200,15 @@ static int wap_reach(void *ctx, const char *path, char *err, size_t errlen) {   
     t = vu_dup(rel, strlen(rel)); for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
     rc = vso_path(a->folder[k].root, t, strlen(t), 0, &full, err, errlen); free(t); free(full);
     return rc;
+}
+/* the same for who has signed in. The rights of a file count for its whole cluster (cl_link), so each node has to give this user all that this file does: else a cluster would open what is closed */
+static int wap_reach_own(void *ctx, const char *path, char *err, size_t errlen) {
+    WapFile *f = (WapFile *)ctx; uint32_t whole = 0; const int rc = wap_reach(f->a, path, err, errlen); if (rc) return rc;
+    pthread_mutex_lock(&f->mu);
+    if (f->given) (void)rg_text_on(f->given, path, 0, &whole);
+    const int ok = f->cap && !(f->cap->any & ~whole);
+    pthread_mutex_unlock(&f->mu);
+    return ok ? VU_OK : vu_fail(err, errlen, VU_E_PERM, "this user has fewer rights on a node of this cluster than on this file");
 }
 /* [["name","id","node"|"copy","encrypted"|"readable",address]..] -> without whole paths */
 static int wap_nodes(const struct Wap *a, const VdbCell *c, WJBuf *out, char *err, size_t errlen) {
@@ -288,7 +317,8 @@ static void wap_file_free(WapFile *f) {
     for (uint32_t k = 0; k < WAP_TAKES; k++) if (f->take[k].no) { WapTake *t = &f->take[k]; if (t->marked && !t->errors && !(t->left && !t->f) && !__atomic_load_n(&f->a->closing, __ATOMIC_RELAXED)) wap_take_waits(f, t); else wap_take_free(t); }
     wap_note_drop(f->note); free(f->root);
     for (int k = 0; k < WAP_LANES; k++) pthread_cond_destroy(&f->lane[k].some);
-    pthread_mutex_destroy(&f->mu); free(f->path); free(f->there); free(f);
+    for (int k = 0; k < WAP_LANES; k++) rg_cap_drop(f->lane[k].cap);
+    rg_cap_drop(f->cap); free(f->given); pthread_mutex_destroy(&f->mu); free(f->path); free(f->there); free(f);
 }
 static void wap_file_gone(WapFile *f) {                               /* the last work of a file without a page is over */
     Wap *a = f->a;
@@ -303,6 +333,7 @@ static void *wap_lane(void *own) {
     WapLane *l = (WapLane *)own; WapFile *f = l->f; WJBuf o = {NULL, 0, 0}; uint64_t looked = 0; char e[300];
     pthread_mutex_lock(&f->mu);
     for (;;) {
+        if (l->turn != f->turn) { RgCap *cap = rg_cap_hold(f->cap); const uint32_t turn = f->turn; pthread_mutex_unlock(&f->mu); wap_turn(l, cap, turn); pthread_mutex_lock(&f->mu); continue; }
         WapJob *j = l->first;
         if (!j) {
             if (l->quit) break;
@@ -340,7 +371,8 @@ static void *wap_lane(void *own) {
     pthread_mutex_unlock(&f->mu);
     for (uint32_t k = 0; k < l->nkept; k++) vdb_result_free(l->kept[k].r);
     vdb_marks_free(l->mark, l->nmark); l->mark = NULL; l->nmark = 0;
-    if (l->d) { vdb_limits(l->d, 0, NULL); vdb_close(l->d, e, sizeof e); }
+    if (l->d) { vdb_limits(l->d, 0, NULL); vdb_close(l->d, e, sizeof e); l->d = NULL; }
+    rg_cap_drop(l->cap); l->cap = NULL;
     free(o.p);
     if (f->left && l->change == 2) wap_file_gone(f);
     return NULL;
@@ -409,12 +441,15 @@ static int wap_list(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t
     char *dir, *rel, **name = NULL; uint32_t no; int more = 0;
     { PbIn q = r; while (pb_next(&q)) if (q.f == 3) more = q.v != 0 && (!c->l || c->may); }      /* over the network only files of Vcol are seen, unless this key can make others */
     int rc = wap_place(c, r, 1, &no, &dir, &rel, err, errlen); int64_t n = 0;
+    const char *own = wap_text_of(c);
+    if (!rc && own && *rel && !rg_text_on(own, dir, 1, NULL)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");
     if (!rc && (n = sys_names(dir, &name)) < 0) rc = VU_SYS(dir);
     if (!rc) {
         wap_new(o, id); const uint64_t all = pb_open(o, 4);
         for (int64_t k = 0; k < n; k++) {
             char *in = vu_join(dir, "/"), *p = vu_join(in, name[k]); const size_t m = strlen(name[k]); V9Stat st;
-            if (vso_part_ok(name[k], m) && !strstr(name[k], ".take-") && vk()->utf8((const uint8_t *)name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && (V9_ISDIR(st.st_mode) || (V9_ISREG(st.st_mode) && wap_shown(name[k], m, more)))) {
+            if (!(own && !v9_stat(p, &st) && !rg_text_on(own, p, V9_ISDIR(st.st_mode), NULL)) &&      /* what the user has no rights on is not told */
+                vso_part_ok(name[k], m) && !strstr(name[k], ".take-") && vk()->utf8((const uint8_t *)name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && (V9_ISDIR(st.st_mode) || (V9_ISREG(st.st_mode) && wap_shown(name[k], m, more)))) {
                 const uint64_t at = pb_open(o, 1);
                 char *as = *rel ? vu_join(rel, "/") : vu_dup("", 0), *whole = vu_join(as, name[k]);
                 pb_str(o, 1, whole); if (V9_ISDIR(st.st_mode)) pb_num(o, 2, 1); else { pb_num(o, 3, (uint64_t)st.st_size); pb_int(o, 4, (int64_t)st.st_mtime * 1000); }
@@ -428,10 +463,15 @@ static int wap_list(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t
     free(name); free(dir); free(rel); return rc;
 }
 static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t errlen) {
-    char *path, *rel; uint32_t no, k = 0; uint64_t as = 0; int create = 0; Vdb *d = NULL;
+    char *path, *rel; uint32_t no, k = 0, whole = 0; uint64_t as = 0; int create = 0, protect = 0; Vdb *d = NULL; VucStore *u = c->a->o->users; RgCap *cap = NULL; const char *own = wap_text_of(c);
     int rc = wap_place(c, r, 0, &no, &path, &rel, err, errlen);
-    while (pb_next(&r)) if (r.f == 3) create = r.v != 0; else if (r.f == 4 && c->l) as = r.v;
+    while (pb_next(&r)) if (r.f == 3) create = r.v != 0; else if (r.f == 4 && c->l) as = r.v; else if (r.f == 5) protect = r.v != 0;
     while (k < WAP_FILES && c->file[k]) k++;
+    if (!rc && own && !rg_text_on(own, path, 0, &whole)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");      /* before it is looked whether it is there */
+    if (!rc && own && create && !(whole & RG_CREATE)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no right to create");
+    if (!rc && protect && (!create || !u)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "only a new file is made protected here, and only with a file of users");
+    if (!rc && own && !(rc = rg_cap_make(own, path, &cap, err, errlen)) && cap) rg_cap_name(cap, c->now.name);
+    if (!rc && u && !(create && vu_exists(path) > 0)) rc = vuc_guard(u, path, protect, err, errlen);
     if (!rc && k == WAP_FILES) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many files are open");
     if (!rc && as && (as > UINT32_MAX || wap_of(c, as))) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
     if (!rc) {
@@ -439,15 +479,17 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
         if (create && vu_exists(path) > 0) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", rel);
         else if (!(rc = vdb_open(path, &opt, &d, err, errlen)) && !(rc = wap_whose(c->a, d, c->who, c->prog, err, errlen))) {
             WapFile *f = (WapFile *)edit_xcalloc(sizeof *f);
-            f->c = c; f->a = c->a; f->no = as ? (uint32_t)as : ++c->last; memcpy(f->who, c->who, sizeof f->who); f->may = c->may; f->prog = c->prog; f->note = wap_note_more(c->note); if (c->root) f->root = vu_dup(c->root, strlen(c->root)); f->folder = no; f->path = path; path = NULL; pthread_mutex_init(&f->mu, NULL);
-            for (int z = 0; z < WAP_LANES; z++) { f->lane[z].f = f; f->lane[z].change = z; pthread_cond_init(&f->lane[z].some, NULL); }
+            f->c = c; f->a = c->a; f->no = as ? (uint32_t)as : ++c->last; memcpy(f->who, c->who, sizeof f->who); f->may = c->may; f->prog = c->prog; f->note = wap_note_more(c->note); if (c->root) f->root = vu_dup(c->root, strlen(c->root)); f->folder = no; f->path = path; path = NULL; f->cap = cap; cap = NULL; f->user = c->user; if (own) f->given = vu_dup(own, strlen(own)); pthread_mutex_init(&f->mu, NULL);
+            for (int z = 0; z < WAP_LANES; z++) { f->lane[z].f = f; f->lane[z].change = z; f->lane[z].cap = rg_cap_hold(f->cap); f->lane[z].ro = !z; pthread_cond_init(&f->lane[z].some, NULL); }
             if (!create) { f->lane[0].d = d; vdb_limits(d, 0, &f->lane[0].stop); d = NULL; }      /* the reading thread goes on with this handle */
+            if (f->lane[0].d) wap_bound(&f->lane[0]);
             c->file[k] = f;
             wap_new(o, id); const uint64_t at = pb_open(o, 5); pb_num(o, 1, f->no); pb_shut(o, at); (void)wap_out(c, o, 1);
         }
         if (d) vdb_close(d, NULL, 0);
     }
-    free(path); free(rel); return rc;
+    if (rc && protect && path && vu_exists(path) == 0) vfi_guard_off(path);
+    rg_cap_drop(cap); free(path); free(rel); return rc;
 }
 #include "host.c"
 #include "far.c"
@@ -464,17 +506,243 @@ static int wap_hello(WapConn *c, WJBuf *o, uint64_t id, PbIn r) {
     if (!ok || r.bad) { char e[] = "this code does not count, or not any more: start vcol app again"; wap_fail(c, o, id, VU_E_PERM, e); return 0; }
     wap_new(o, id); const uint64_t at = pb_open(o, 3);
     pb_str(o, 1, a->secret); pb_str(o, 2, w5_version()); for (uint32_t k = 0; k < a->nfolder; k++) pb_str(o, 3, a->folder[k].name);
+    if (a->o->users) {
+        VucProvider v; char e[300];
+        pb_num(o, 4, 1);
+        for (uint32_t k = 0; !vuc_provider(a->o->users, NULL, k, &v, e, sizeof e); k++) pb_str(o, 5, v.name);
+        OPENSSL_cleanse(&v, sizeof v);
+    }
     pb_shut(o, at);
     return !wap_out(c, o, 1);
 }
+/* ---- who sits there */
+static void wap_wipe(char *s) { if (s) { OPENSSL_cleanse(s, strlen(s)); free(s); } }
+/* the own rights, for the page: a folder is {0}, {1} .. in place of its whole path, and what is elsewhere is left out */
+static void wap_rights(const WapConn *c, WJBuf *o) {
+    const char *t = c->now.permissions; RgRule r; char e[300]; int k;
+    while ((k = rg_rule(&t, &r, e, sizeof e)) > 0) {
+        int here = !r.file || !strcmp(r.file, "*");
+        for (uint32_t z = 0; z < c->a->nfolder && !here; z++) {
+            const char *root = c->a->folder[z].root; const size_t n = strlen(root);
+            if (!strncmp(r.file, root, n) && r.file[n] == '/') { char *was = r.file; r.file = (char *)edit_xmalloc(strlen(was) + 16); sprintf(r.file, "{%u}%s", z, was + n); free(was); here = 1; }
+            else if (rg_rule_is(&r, root, 1)) { free(r.file); r.file = (char *)edit_xmalloc(20); sprintf(r.file, "{%u}/*", z); here = 1; }      /* of a folder above this one */
+        }
+        if (here) rg_rule_say(&r, o);
+        rg_rule_free(&r);
+    }
+    rg_rule_free(&r); wjb_put(o, "", 1);
+}
+/* what the user may do now. The files that are open get it too */
+static int wap_renew(WapConn *c, char *err, size_t errlen) {
+    VucNow *n = (VucNow *)edit_xcalloc(sizeof *n);
+    int rc = vuc_now(c->a->o->users, c->user, n, err, errlen);
+    if (!rc && strcmp(n->permissions, c->now.permissions)) {
+        for (uint32_t k = 0; k < WAP_FILES && !rc; k++) {
+            WapFile *f = c->file[k]; RgCap *cap;
+            if (!f || f->line || (rc = rg_cap_make(n->permissions, f->path, &cap, err, errlen))) continue;
+            pthread_mutex_lock(&f->mu);
+            if (cap) rg_cap_name(cap, n->name);
+            rg_cap_drop(f->cap); f->cap = cap; f->turn++; free(f->given); f->given = vu_dup(n->permissions, strlen(n->permissions));
+            if (f->works) __atomic_store_n(&f->lane[2].stop, 1, __ATOMIC_RELEASE);      /* long work asked for its rights when it began: it ends, and may be begun again */
+            for (int z = 0; z < WAP_LANES; z++) pthread_cond_signal(&f->lane[z].some);
+            pthread_mutex_unlock(&f->mu);
+        }
+    }
+    if (!rc) c->now = *n;
+    free(n);
+    return rc;
+}
+static void wap_away_end(WapConn *c) {                                /* of a sign-in at a provider nothing stays */
+    Wap *a = c->a;
+    pthread_mutex_lock(&a->mu);
+    wap_wipe(a->away[c->slot].code); free(a->away[c->slot].iss); memset(&a->away[c->slot], 0, sizeof a->away[c->slot]);
+    pthread_mutex_unlock(&a->mu);
+    voa_end(&c->flow); c->link = 0; c->flow_until = 0;
+}
+/* the page has gone, or its user: open files, kept results, a transaction, a login inside a file end. works: long work goes on, and this user hears of it when it is over */
+static void wap_leave(WapConn *c, int works) {
+    wap_far_end(c);
+    wap_work_let_go(c);
+    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) { WapFile *f = c->file[k]; c->file[k] = NULL; wap_file_leave_as(f, works ? 1 : 2); }
+    wap_away_end(c);
+    c->user = 0; c->must = 0; memset(&c->now, 0, sizeof c->now);
+}
+static void wap_put_out(WapConn *c, WJBuf *o, int works, const char *why) {      /* the service signs somebody out by itself */
+    wap_leave(c, works); wap_new(o, 0); const uint64_t at = pb_open(o, 13); pb_str(o, 1, why); pb_shut(o, at); (void)wap_out(c, o, 1);
+}
+static int wap_busy(WapConn *c) {
+    int yes = 0;
+    for (uint32_t k = 0; k < WAP_FILES && !yes; k++) if (c->file[k]) { pthread_mutex_lock(&c->file[k]->mu); for (int z = 0; z < WAP_LANES; z++) yes |= c->file[k]->lane[z].njob || c->file[k]->lane[z].now; yes |= c->file[k]->works != 0; pthread_mutex_unlock(&c->file[k]->mu); }
+    for (uint32_t k = 0; k < c->nline && !yes; k++) { pthread_mutex_lock(&c->line[k]->mu); yes = c->line[k]->on != NULL; pthread_mutex_unlock(&c->line[k]->mu); }
+    return yes;
+}
+/* may who has signed in stay? Every 30 seconds, also when nobody asks */
+static void wap_stay(WapConn *c, WJBuf *o) {
+    char e[300]; const uint64_t now = sys_mono_ms();
+    if (!c->user || now - c->stayed < WAP_SEE_MS) return;
+    c->stayed = now;
+    const int rc = wap_renew(c, e, sizeof e);
+    if (rc && rc != VU_E_BUSY) { wap_put_out(c, o, 0, "this account does not count any more: ask whoever manages the users"); return; }
+    if (wap_busy(c)) { c->asked = now; return; }                      /* a long answer is waited for */
+    if (c->now.idle_ms && now - c->asked >= (uint64_t)c->now.idle_ms) wap_put_out(c, o, 1, "nothing was done for a long time");
+}
+static int wap_me(WapConn *c, WJBuf *o, uint64_t id, char *err, size_t errlen) {
+    WJBuf r = {NULL, 0, 0};
+    const int rc = wap_renew(c, err, errlen); if (rc) { wap_leave(c, 0); return rc; }
+    wap_rights(c, &r);
+    wap_new(o, id); const uint64_t at = pb_open(o, 12); pb_num(o, 1, (uint64_t)c->user); pb_str(o, 2, c->now.name); pb_str(o, 3, (const char *)r.p); if (c->must) pb_num(o, 4, 1); if (c->now.manage) pb_num(o, 5, 1); if (c->now.idle_ms) pb_num(o, 6, (uint64_t)c->now.idle_ms); pb_shut(o, at);
+    (void)wap_out(c, o, 1); free(r.p); return VU_OK;
+}
+/* kind 12: name and password, 13: the old and the new password, 14: out */
+static int wap_sign(WapConn *c, WJBuf *o, uint64_t id, int kind, PbIn r, char *err, size_t errlen) {
+    VucStore *u = c->a->o->users; char *a = NULL, *b = NULL; int bad = 0, rc = VU_OK;
+    if (!u) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "nobody signs in here: there is no file of users");
+    if (kind == 14) { wap_leave(c, 1); (void)wap_done(c, o, id, 0, NULL); return VU_OK; }
+    while (pb_next(&r)) { if (r.f == 1) { wap_wipe(a); bad |= !(a = wap_text(&r)); } else if (r.f == 2) { wap_wipe(b); bad |= !(b = wap_text(&r)); } }
+    if (bad || r.bad || !a || !b) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    else if (kind == 12 && c->user) rc = vu_fail(err, errlen, VU_E_ARG, "somebody is signed in: sign out first");
+    else if (kind == 13 && !c->user) rc = vu_fail(err, errlen, VU_E_PERM, "sign in first");
+    else {
+        int64_t who = 0; int how = VUC_IN;
+        rc = kind == 12 ? vuc_login(u, a, b, &who, &how, err, errlen) : vuc_change(u, c->user, a, b, err, errlen);
+        if (rc == VU_E_PERM) v9_sleep_ms(500);                        /* only this connection waits */
+        if (!rc) { if (kind == 12) { c->user = who; c->must = how == VUC_IN_CHANGE; } else c->must = 0; }
+    }
+    wap_wipe(a); wap_wipe(b);
+    return rc ? rc : wap_me(c, o, id, err, errlen);
+}
+/* kind 15: where the browser has to go to sign in at a provider, 16: has it come back? Nobody can finish it but the connection that began it */
+static int wap_oauth(WapConn *c, WJBuf *o, uint64_t id, int kind, PbIn r, char *err, size_t errlen) {
+    Wap *a = c->a; VucStore *u = a->o->users; VucProvider v; char *name = NULL, *url = NULL, back[80]; int bad = 0, link = 0, rc;
+    if (!u) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "nobody signs in here: there is no file of users");
+    memset(&v, 0, sizeof v);
+    if (kind == 15) {
+        while (pb_next(&r)) { if (r.f == 1) { free(name); bad |= !(name = wap_text(&r)); } else if (r.f == 2) link = r.v != 0; }
+        if (bad || r.bad || !name) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
+        else if (link && (!c->user || c->must)) rc = vu_fail(err, errlen, VU_E_PERM, "sign in first");
+        else if (!link && c->user) rc = vu_fail(err, errlen, VU_E_ARG, "somebody is signed in: sign out first");
+        else {
+            wap_away_end(c); snprintf(back, sizeof back, "%s/oauth", a->origin);
+            if (!(rc = vuc_provider(u, name, 0, &v, err, errlen))) rc = voa_begin(&v, back, &c->flow, &url, err, errlen);
+        }
+        if (rc) voa_end(&c->flow);
+        else {
+            c->link = link; c->flow_until = sys_mono_ms() + WAP_AWAY_MS;
+            pthread_mutex_lock(&a->mu); memcpy(a->away[c->slot].state, c->flow.state, 65); pthread_mutex_unlock(&a->mu);
+            wap_new(o, id); const uint64_t at = pb_open(o, 14); pb_str(o, 1, url); pb_shut(o, at); (void)wap_out(c, o, 1);
+        }
+        OPENSSL_cleanse(&v, sizeof v); wap_wipe(url); free(name);
+        return rc;
+    }
+    if (!c->flow_until) return vu_fail(err, errlen, VU_E_NOTFOUND, "no sign-in at a provider has begun");
+    char *code, *iss, subject[256]; int no;
+    pthread_mutex_lock(&a->mu);
+    code = a->away[c->slot].code; iss = a->away[c->slot].iss; no = a->away[c->slot].no; a->away[c->slot].code = a->away[c->slot].iss = NULL;
+    pthread_mutex_unlock(&a->mu);
+    if (!code && !no) {
+        if (sys_mono_ms() < c->flow_until) { (void)wap_done(c, o, id, 0, NULL); return VU_OK; }
+        wap_away_end(c); return vu_fail(err, errlen, VU_E_IO, "the provider was not answered in time: start again");
+    }
+    if (no) rc = vu_fail(err, errlen, VU_E_PERM, "the provider did not sign you in");
+    else if (!(rc = vuc_provider(u, c->flow.provider, 0, &v, err, errlen))) {
+        if (iss && strcmp(iss, v.issuer)) rc = vu_fail(err, errlen, VU_E_PERM, "the answer is of another provider");
+        else rc = voa_finish(&v, &c->flow, code, subject, err, errlen);
+    }
+    link = c->link;
+    wap_wipe(code); free(iss); wap_away_end(c);                     /* a code counts once */
+    if (!rc && link) {
+        VucSet s = {.status = -1, .must_change = -1}; s.oauth_issuer = v.issuer; s.oauth_subject = subject;
+        rc = !c->user || wap_renew(c, err, errlen) ? vu_fail(err, errlen, VU_E_PERM, "sign in first") : vuc_set(u, c->user, &s, NULL, err, errlen);
+    } else if (!rc) { int64_t who = 0; if (!(rc = vuc_login_oauth(u, v.issuer, subject, &who, err, errlen))) { c->user = who; c->must = 0; } }
+    if (rc == VU_E_PERM) v9_sleep_ms(500);
+    OPENSSL_cleanse(&v, sizeof v);
+    return rc ? rc : wap_me(c, o, id, err, errlen);
+}
+/* before every other question. The rights are asked for anew each time */
+static int wap_allowed(WapConn *c, int manage, char *err, size_t errlen) {
+    int rc;
+    if (!c->a->o->users) return manage ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "there is no file of users") : VU_OK;
+    if (!c->user) return vu_fail(err, errlen, VU_E_PERM, "sign in first");
+    if ((rc = wap_renew(c, err, errlen))) return rc;
+    if (c->must) return vu_fail(err, errlen, VU_E_PERM, "the password has to be changed first");
+    if (manage ? !c->now.manage : !c->now.some) return vu_fail(err, errlen, VU_E_PERM, manage ? "this user may not manage the users" : "this user has no rights yet");
+    return VU_OK;
+}
+/* kind 17: all users, 18: one is made or changed, 19: one goes. Who does it has the right users. It cannot be taken from oneself, so somebody always has it */
+static int wap_users(WapConn *c, WJBuf *o, uint64_t id, int kind, PbIn r, char *err, size_t errlen) {
+    VucStore *u = c->a->o->users; int rc = VU_OK;
+    if (kind == 17) {
+        WJBuf j = {NULL, 0, 0};
+        vu_s(&j, "{\"folders\":["); for (uint32_t k = 0; k < c->a->nfolder; k++) { if (k) vu_s(&j, ","); vu_q(&j, c->a->folder[k].root); }      /* permissions name whole paths, so who gives them has to know these */
+        vu_s(&j, "],\"users\":");
+        if (!(rc = vuc_list(u, 0, &j, err, errlen))) { vu_s(&j, "}"); (void)wap_done(c, o, id, 0, &j); }
+        free(j.p); return rc;
+    }
+    VucSet s = {.status = -1, .must_change = -1}; char *t[12] = {NULL}; int64_t idx = 0, made = 0; int bad = 0; uint32_t bits = 0;
+    while (pb_next(&r)) {
+        if (r.f == 1 && r.w == 0) idx = (int64_t)r.v;
+        else if (kind != 18) continue;
+        else if (r.f == 7 && r.w == 0) s.status = r.v == 1 ? VUC_ACTIVE : VUC_OFF;
+        else if (r.f == 8 && r.w == 0) s.must_change = r.v != 0;
+        else if (r.f >= 2 && r.f <= 11 && r.f != 7 && r.f != 8) { wap_wipe(t[r.f]); bad |= !(t[r.f] = wap_text(&r)); }
+    }
+    s.name = t[2]; s.email = t[3]; s.password = t[4]; s.permissions = t[5]; s.policies = t[6]; s.oauth_issuer = t[9]; s.oauth_subject = t[10]; s.net_key = t[11];
+    if (bad || r.bad || idx < 0 || (kind == 19 && !idx)) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    else if (idx == c->user && (kind == 19 || s.status == VUC_OFF || (s.permissions && !vuc_rights(s.permissions, &bits, NULL, err, errlen) && !(bits & RG_USERS)))) rc = vu_fail(err, errlen, VU_E_PERM, "not the own account: another user who may manage users can do that");
+    else rc = kind == 19 ? vuc_remove(u, idx, err, errlen) : vuc_set(u, idx, &s, &made, err, errlen);
+    for (int k = 0; k < 12; k++) wap_wipe(t[k]);
+    if (!rc) (void)wap_done(c, o, id, idx ? idx : made, NULL);
+    return rc;
+}
+/* is this question about a server? */
+static int wap_is_far(WapConn *c, uint32_t kind, PbIn r) {
+    if (kind == 25 || kind == 26) return 1;
+    if (kind == 5 || kind == 9 || kind == 23 || kind == 24) return 0;
+    uint64_t no = 0; while (pb_next(&r)) if (r.f == 1 && !r.w) no = r.v;
+    if (kind == 3 || kind == 4) return no >= WAP_FAR;
+    const WapFile *f = wap_of(c, no); return f && f->line;
+}
+/* may this user have such long work? What is done in the database is asked by the engine; here: files that it writes, and which of them are encrypted */
+static int wap_work_may(WapConn *c, WapFile *f, PbIn r, char *err, size_t errlen) {
+    VucStore *u = c->a->o->users; char *what = NULL, *rel = NULL, *path = NULL; uint64_t folder = 0; int bad = 0, rc = VU_OK; uint32_t whole = 0; if (!u) return VU_OK;
+    while (pb_next(&r)) { if (r.f == 2) { free(what); bad |= !(what = wap_text(&r)); } else if (r.f == 5) folder = r.v; else if (r.f == 6) { free(rel); bad |= !(rel = wap_text(&r)); } }
+    if (bad || r.bad || !what) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    else if (strcmp(what, "export") && strcmp(what, "backup")) {}
+    else if (!rel || !*rel || folder >= c->a->nfolder) rc = vu_fail(err, errlen, VU_E_ARG, "under which name?");
+    else if (!(rc = vso_path(c->a->folder[folder].root, rel, strlen(rel), 1, &path, err, errlen))) {
+        const int there = vu_exists(path); (void)rg_text_on(c->now.permissions, path, 0, &whole);
+        if (!(whole & RG_CREATE)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no right to create files there");
+        else if (there && !(whole & RG_DROP)) rc = vu_fail(err, errlen, VU_E_PERM, "%s: it exists already, and this user has no right to drop it", rel);
+        else if (!there && !f->line && vso_ends(path, strlen(path), ".vcol")) rc = vuc_guard(u, path, vfi_guarded(f->path), err, errlen);
+    }
+    free(what); free(rel); free(path); return rc;
+}
+/* long work whose page has gone: may its user still? With other rights, or none, it ends */
+static void wap_left_see(Wap *a) {
+    VucNow *n = (VucNow *)edit_xcalloc(sizeof *n); char e[300];
+    pthread_mutex_lock(&a->mu);
+    for (WapFile *f = a->left; f; f = f->next) {
+        if (!f->given || f->left == 2) continue;
+        const int rc = vuc_now(a->o->users, f->user, n, e, sizeof e);
+        if (rc == VU_E_BUSY || (!rc && !strcmp(n->permissions, f->given))) continue;
+        pthread_mutex_lock(&f->mu); f->left = 2; __atomic_store_n(&f->lane[2].stop, 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&f->mu);
+    }
+    pthread_mutex_unlock(&a->mu); free(n);
+}
 /* 0: go on */
 static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
-    PbIn r = pb_in(q->p, q->n); uint64_t id = 0; uint32_t kind = 0; const uint8_t *p = NULL; uint64_t n = 0; char err[600] = ""; int rc = VU_OK;
-    while (pb_next(&r)) { if (r.f == 1 && r.w == 0) id = r.v; else if (r.w == 2 && r.f > 1) { kind = r.f; p = r.s; n = r.v; } }
+    PbIn r = pb_in(q->p, q->n); uint64_t id = 0; uint32_t kind = 0; const uint8_t *p = NULL; uint64_t n = 0; char err[600] = ""; int rc = VU_OK, quiet = 0;
+    while (pb_next(&r)) { if (r.f == 1 && r.w == 0) id = r.v; else if (r.f == 30 && r.w == 0) quiet = r.v != 0; else if (r.w == 2 && r.f > 1) { kind = r.f; p = r.s; n = r.v; } }
     if (r.bad || !id || (!*known && kind != 2)) { if (!c->l) wsk_close(&c->w, 1008); return -1; }
     if (!*known) { *known = wap_hello(c, o, id, pb_in(p, n)); if (!*known) wsk_close(&c->w, 1008); return *known ? 0 : -1; }
+    if (!quiet) c->asked = sys_mono_ms();                             /* the page did not ask by itself: somebody is there */
+    if (kind >= 12 && kind <= 14) { rc = wap_sign(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
+    if (kind == 15 || kind == 16) { rc = wap_oauth(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
+    if (kind != 5 && kind != 9 && (rc = wap_allowed(c, kind >= 17 && kind <= 19, err, sizeof err))) return wap_fail(c, o, id, rc, err);      /* closing and stopping are always right */
+    if (kind >= 17 && kind <= 19) { rc = wap_users(c, o, id, (int)kind, pb_in(p, n), err, sizeof err); return rc ? wap_fail(c, o, id, rc, err) : 0; }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
+    if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
     if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
     WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31) ? NULL : wap_of(c, no);
     if (!rc && c->l) rc = wap_host_may(c, kind, change != 0, one, pb_in(p, n), err, sizeof err);
@@ -498,7 +766,10 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
         pthread_cond_signal(&l->some);
         pthread_mutex_unlock(&f->mu);
         if (!rc) return wap_done(c, o, id, 0, NULL);
-    } else if (kind == 20) { WJBuf had = {NULL, 0, 0}; const int64_t k = wap_take(f, pb_in(p, n), &had, err, sizeof err); if (k >= 0) { const int gone = wap_done(c, o, id, k, &had); free(had.p); return gone; } rc = (int)k; }
+    } else if (c->a->o->users && !f->line && (rc = vuc_guard(c->a->o->users, f->path, 0, err, sizeof err))) {}
+    else if (kind == 22 && (rc = wap_work_may(c, f, pb_in(p, n), err, sizeof err))) {}
+    else if ((kind == 20 || kind == 21) && f->cap && !(f->cap->any & ~(uint32_t)RG_SELECT)) rc = vu_fail(err, sizeof err, VU_E_PERM, "this user may only read in this file");
+    else if (kind == 20) { WJBuf had = {NULL, 0, 0}; const int64_t k = wap_take(f, pb_in(p, n), &had, err, sizeof err); if (k >= 0) { const int gone = wap_done(c, o, id, k, &had); free(had.p); return gone; } rc = (int)k; }
     else if (kind == 21) { if (!(rc = wap_part(f, pb_in(p, n), err, sizeof err))) return wap_done(c, o, id, 0, NULL); }
     else if (kind == 22) { WapWork *w = wap_work_new(f, id, pb_in(p, n)); if ((rc = wap_give(f, 2, id, 22, p, n, w, err, sizeof err))) wap_work_drop(c->a, w); }
     else if (kind == 10 && change && one == VDB_DO_LOGIN && (rc = wap_give(f, 2, 0, 10, p, n, NULL, err, sizeof err))) {}      /* the long work has the same rights */
@@ -507,6 +778,33 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
 }
 
 /* ---- pages */
+static const char wap_back[] = "<!doctype html><html lang=en><meta charset=utf-8><title>Vcol</title><link rel=stylesheet href=/app.css><p>You can close this window and go back to Vcol.</p></html>";
+static char *wap_param(const char *q, const char *name) {             /* of an address; NULL: not there, twice, or no text */
+    const size_t n = strlen(name); char *out = NULL;
+    for (; *q; q += strcspn(q, "&"), q += *q == '&') {
+        if (strncmp(q, name, n) || q[n] != '=') continue;
+        if (out) { wap_wipe(out); return NULL; }
+        const char *p = q + n + 1; const size_t m = strcspn(p, "&"); char *t = out = (char *)edit_xmalloc(m + 1);
+        for (size_t k = 0; k < m; k++) {
+            unsigned v = (uint8_t)p[k];
+            if (p[k] == '+') v = ' '; else if (p[k] == '%') { if (m - k < 3 || !isxdigit((unsigned char)p[k + 1]) || !isxdigit((unsigned char)p[k + 2]) || sscanf(p + k + 1, "%2x", &v) != 1 || !v) { free(out); return NULL; } k += 2; }
+            *t++ = (char)v;
+        }
+        *t = 0;
+    }
+    return out;
+}
+/* the browser comes back from a provider. What it brings counts only for the page that has begun with this state */
+static int wap_came_back(Wap *a, const char *q) {
+    char *state = wap_param(q, "state"), *code = wap_param(q, "code"), *iss = wap_param(q, "iss"); int ok = 0;
+    pthread_mutex_lock(&a->mu);
+    for (int k = 0; k < WAP_CONNS && state; k++) if (!ok && wap_same(a->away[k].state, (const uint8_t *)state, strlen(state)) && !a->away[k].code && !a->away[k].no) {
+        ok = 1; if (code && *code) { a->away[k].code = code; a->away[k].iss = iss; code = iss = NULL; } else a->away[k].no = 1;
+    }
+    pthread_mutex_unlock(&a->mu);
+    wap_wipe(state); wap_wipe(code); free(iss);
+    return ok;
+}
 static void wap_hex(char *to, size_t n) { uint8_t r[32]; if (v9_random_bytes(r, n)) memset(r, 0, sizeof r), *to = 0; else for (size_t k = 0; k < n; k++) sprintf(to + 2 * k, "%02x", r[k]); }
 int wap_real(void) { return WAP_REAL; }
 static void wap_http(VsoFd fd, const Wap *a, int code, const char *type, const void *body, size_t n, int gz) {
@@ -530,6 +828,11 @@ static void wap_talk(WapConn *c) {
         if (ok && *code) wap_http(c->fd, a, 200, "text/plain; charset=utf-8", code, strlen(code), 0); else wap_no(c->fd, a, 403, "no\n");
         return;
     }
+    if (!strncmp(q.path, "/oauth?", 7)) {
+        const int ok = wap_came_back(a, q.path + 7); OPENSSL_cleanse(q.path, sizeof q.path);
+        if (ok) wap_http(c->fd, a, 200, "text/html; charset=utf-8", wap_back, sizeof wap_back - 1, 0); else wap_no(c->fd, a, 404, "nobody waits for this here\n");
+        return;
+    }
     if (strcmp(q.path, "/ws")) {
         for (size_t k = 0; k < WAP_NPAGES; k++) if (!strcmp(q.path, wap_pages[k].path)) { const WapPage *p = &wap_pages[k]; wap_http(c->fd, a, 200, p->type, p->p, p->n, p->gz); return; }
         wap_no(c->fd, a, 404, "nothing here\n");
@@ -540,6 +843,7 @@ static void wap_talk(WapConn *c) {
     WJBuf in = {NULL, 0, 0}, o = {NULL, 0, 0}; const uint64_t late = sys_mono_ms() + 10000;
     while (!__atomic_load_n(&a->closing, __ATOMIC_RELAXED)) {
         const int64_t k = wsk_message(&c->w, &in, known ? WAP_ASK : 4096, known ? sys_mono_ms() + 30000 : late);
+        if (known && (k > 0 || k == VSO_AGAIN)) wap_stay(c, &o);
         if (k == VSO_AGAIN && known) { if (sys_mono_ms() - c->w.heard > 90000 || wsk_ping(&c->w)) break; continue; }      /* a browser answers a ping by itself */
         if (k <= 0) break;
         const int was = known;
@@ -550,15 +854,15 @@ static void wap_talk(WapConn *c) {
         if (in.cap > 1u << 20) { free(in.p); memset(&in, 0, sizeof in); }
     }
     pthread_mutex_lock(&c->w.w); c->w.gone = 1; pthread_mutex_unlock(&c->w.w);      /* nobody writes there any more */
-    wap_far_end(c);
-    wap_work_let_go(c);
-    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) wap_file_leave(c->file[k]);
+    wap_leave(c, 1);
     if (known) { pthread_mutex_lock(&a->mu); if (!--a->pages) a->alone = sys_mono_ms(); pthread_mutex_unlock(&a->mu); }
+    if (in.p) OPENSSL_cleanse(in.p, (size_t)in.n);
     wsk_end(&c->w); free(in.p); free(o.p);
 }
 static void *wap_thread(void *own) {
     WapConn *c = (WapConn *)own; Wap *a = c->a;
     wap_talk(c);
+    OPENSSL_thread_stop();                                           /* what it keeps for this thread: once the last one has said that it is gone, the program may end */
     pthread_mutex_lock(&a->mu);
     a->on[c->slot] = 0; vso_fd_stop(c->fd); vso_fd_close(c->fd); a->n--;
     pthread_cond_signal(&a->gone);
@@ -572,6 +876,7 @@ static char *wap_door(const Wap *a) {
     char *dir, e[300]; uint8_t h[32]; WJBuf b = {NULL, 0, 0};
     if (vos_dir(VOS_RUN, 1, &dir, e, sizeof e)) return NULL;
     for (uint32_t k = 0; k < a->nfolder; k++) wjb_put(&b, a->folder[k].root, strlen(a->folder[k].root) + 1);
+    if (a->o->users) wjb_put(&b, "users", 6);                          /* where people sign in and where not are two services */
     SHA256(b.p, (size_t)b.n, h); free(b.p);
     char name[60]; int m = snprintf(name, sizeof name, "app-"); for (int k = 0; k < 16; k++) m += snprintf(name + m, sizeof name - (size_t)m, "%02x", h[k]);
     char *p = vu_path(dir, name); free(dir); return p;
@@ -625,7 +930,8 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
     }
     wap_hex(a.code, 16); wap_hex(a.secret, 32); wap_hex(a.again, 32);
     if (!rc && (!*a.code || !*a.secret || !*a.again)) rc = vu_fail(err, errlen, VU_E_OTHER, "no random numbers");
-    if (!rc) rc = vso_tcp_listen("127.0.0.1:0", l, &nl, err, errlen);
+    snprintf(at, sizeof at, "127.0.0.1:%u", (unsigned)o->port);
+    if (!rc) rc = vso_tcp_listen(at, l, &nl, err, errlen);
     if (!rc) {
         struct sockaddr_in s; socklen_t n = sizeof s;
         if (getsockname(l[0], (struct sockaddr *)&s, &n)) rc = vu_fail(err, errlen, VU_E_IO, "no port");
@@ -636,10 +942,12 @@ int wap_serve(const WapServe *o, char *err, size_t errlen) {
         pthread_mutex_init(&a.mu, NULL); pthread_mutex_init(&a.wm, NULL); pthread_mutex_init(&a.em, NULL); pthread_mutex_init(&a.sm, NULL); pthread_cond_init(&a.gone, NULL);
         const uint32_t idle = o->idle_ms ? o->idle_ms : 30000;
         a.alone = sys_mono_ms(); a.code_until = a.alone + 30000;
+        uint64_t saw = a.alone;
         o->ready(o->ctx, at);
         while (!__atomic_load_n(o->stop, __ATOMIC_RELAXED)) {
             VsoPoll p; char who[80]; memset(&p, 0, sizeof p); p.fd = l[0]; p.events = POLLIN;
             const int r = vso_poll(&p, 1, 1000);
+            if (o->users && sys_mono_ms() - saw >= WAP_SEE_MS) { saw = sys_mono_ms(); wap_left_see(&a); }
             const int news = wap_work_any(&a);                       /* work that no page listens to, or an end that nobody has heard: that one is kept for longer */
             pthread_mutex_lock(&a.mu); const uint64_t now = sys_mono_ms(); const int nobody = !a.pages && !a.left && now > a.alone + (uint64_t)idle * (news ? 20 : 1) && now > a.code_until;
             if (news && !a.pages && !a.door) wap_door_open(&a); else if (a.door && (!news || a.pages)) wap_door_shut(&a);

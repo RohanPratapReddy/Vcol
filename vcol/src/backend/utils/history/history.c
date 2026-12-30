@@ -172,7 +172,7 @@ static void hst_trim(Hst *h, uint64_t most, HstLast *l) {
 
 /* ---- who, where, how. An address of the network is never written: who came over it is the name of a key */
 static void hst_who(char who[200], char host[200], char how[64]) {
-    const Vdb *d = hst_cmd.by; const char *u = d && d->user ? d->user : d && d->ident ? d->ident : NULL;
+    const Vdb *d = hst_cmd.by; const char *u = d && d->user ? d->user : d && d->ident ? d->ident : d ? rg_cap_who(d) : NULL;
 #ifdef _WIN32
     DWORD n = 199; char name[200] = ""; DWORD m = 199; if (!GetComputerNameA(name, &n)) name[0] = 0;
     if (u) snprintf(who, 200, "%s", u); else if (!GetUserNameA(who, &m)) who[0] = 0;

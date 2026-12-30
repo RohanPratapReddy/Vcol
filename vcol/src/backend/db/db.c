@@ -3372,7 +3372,8 @@ struct Vdb {
     MSweep *sweep; uint32_t nsweep; MCapped capped;
     uint64_t seq; void *keys;                                         /* seq: grows with every change of what this handle sees; keys: those that programs use */
     void *prog, *frame, *busy, *back, **ev, **late, *pauser; uint32_t nev, nlate; uint64_t steps; int tg_in, script, ro, told, held; char *said; int (*pause)(void *who, struct Vdb *d);      /* db/code: the programs of the file, the one that runs, what triggers are still to see */
-    char *ident, *user; int sys, owner;                              /* db/code/rights.c. ident: who the network says it is; user: who has logged in; sys: a program runs, or the library itself: all rights; owner: 1 the file belongs to this account, 2 not */
+    char *ident, *user; int sys, owner;                              /* db/code/rights.c. ident: who the network says it is; user: who has logged in; sys: the library itself is at work: all rights; owner: 1 the file belongs to this account, 2 not */
+    struct RgCap *cap; int64_t capu; int as;                          /* cap: NULL, or the most that this handle may do, whoever owns the file (db/code/rights.c). capu: the number of the user it is of. as: a program runs, with the rights of its maker in this file, but never above cap */
     void *trial;                                                      /* db/code/tool.c: a test run, nothing of it is saved */
     VFaults *faults;                                                  /* the rows that the last command was refused for */
     void *idle, *wants; int wrote;                                   /* of db/tidy.c. wrote: closing looks for old values */
@@ -3381,10 +3382,17 @@ struct Vdb {
 static void qv_close(Vdb *d);
 static int qv_only(const char *path, uint8_t id[16], char *err, size_t errlen);
 static void pg_let_go(Vdb *d);
-enum { RG_SELECT = 1, RG_INSERT = 2, RG_UPDATE = 4, RG_DELETE = 8, RG_CREATE = 16, RG_ALTER = 32, RG_DROP = 64, RG_EXECUTE = 128, RG_GRANT = 256, RG_ALL = 255, RG_ANY = 1 << 20 };
+enum { RG_SELECT = 1, RG_INSERT = 2, RG_UPDATE = 4, RG_DELETE = 8, RG_CREATE = 16, RG_ALTER = 32, RG_DROP = 64, RG_EXECUTE = 128, RG_GRANT = 256, RG_ALL = 255, RG_ANY = 1 << 20,
+    RG_SEES = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 256 };                    /* any of these: it is told that a table is there */
 #include "faulty.c"
 static int rg_need(Vdb *d, const char *db, const char *tab, uint32_t need, char *err, size_t errlen);      /* may it? tab NULL: in all of the database; db NULL: in all of the file */
 static uint32_t rg_ops(const W5Op *ops, uint32_t n);
+static int rg_sees_all(Vdb *d);                                       /* all names of this file may be told */
+static int rg_sees(Vdb *d, const char *db, const char *tab);          /* there is some right on this table (tab NULL: on all of the database), so its name may be told */
+static int rg_shown(Vdb *d, const char *tab, char *err, size_t errlen);      /* the same for a table of the database in use; VU_E_NOTFOUND: as if it were not there */
+static struct RgCap *rg_cap_hold(struct RgCap *c);
+static void rg_cap_drop(struct RgCap *c);
+static const char *rg_cap_who(const struct Vdb *d);
 static int rg_there(Vdb *d, const char *db);
 static int qv_bring(Vdb *d, const char *from, const char *name, const char *to, int what, char *err, size_t errlen);
 static int qv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
@@ -3769,7 +3777,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
     const int mine = d->pid == v9_getpid() && !d->o.read_only;
     if (mine) hst_after(d->file);                                    /* what others left; after this it is the clean-up */
     HST_ENTER(NULL, NULL, 'C');
-    vd_end(d); tr_drop(d); tg_forget(d); qm_close(d); vd_temp_close(d); qv_close(d); if (d->faults) { vf_clear(d->faults); free(d->faults); d->faults = NULL; } free(d->said); free(d->ident); free(d->user);
+    vd_end(d); tr_drop(d); tg_forget(d); qm_close(d); vd_temp_close(d); qv_close(d); if (d->faults) { vf_clear(d->faults); free(d->faults); d->faults = NULL; } free(d->said); free(d->ident); free(d->user); rg_cap_drop(d->cap); d->cap = NULL;
     for (uint32_t k = 0; k < d->nlink; k++) { char e[8]; char *t = d->link[k].tmp; free(d->link[k].name); free(d->link[k].path); vdb_close(d->link[k].d, e, sizeof e); if (t) { cv_sweep(t); v9_unlink(t); free(t); } }
     free(d->link);
     if (d->pid == v9_getpid()) td_drop(d);
@@ -3812,7 +3820,7 @@ int vdb_link(Vdb *d, const char *name, const char *path, char *err, size_t errle
     const int rc = vdb_open(path, &o, &x, err, errlen);
     if (rc) return rc;
     d->link = conv_xrealloc(d->link, ((size_t)d->nlink + 1) * sizeof *d->link);
-    x->no_files = d->no_files; x->ident = d->ident ? v9_strdup(d->ident) : NULL; x->user = d->user ? v9_strdup(d->user) : NULL;      /* the same rights as here */
+    x->no_files = d->no_files; x->ident = d->ident ? v9_strdup(d->ident) : NULL; x->user = d->user ? v9_strdup(d->user) : NULL; x->cap = rg_cap_hold(d->cap); x->capu = d->capu;      /* the same rights as here */
     memset(&d->link[d->nlink], 0, sizeof *d->link); d->link[d->nlink].name = v9_strdup(name); d->link[d->nlink].path = v9_strdup(path); d->link[d->nlink++].d = x;
     return VU_OK;
 }
@@ -3931,7 +3939,8 @@ int vdb_db_drop(Vdb *d, const char *name, char *err, size_t errlen) {
 static int vdb_db_list_go(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (rg_need(d, NULL, NULL, RG_ANY, err, errlen)) return VU_E_PERM;
-    int rfd = vt_readers(d->file);
+    int rfd = vt_readers(d->file), told = 0;
+    const int all = rg_sees_all(d);
     VReg *r = vd_look(d, err, errlen);
     int rc = r ? VU_OK : vu_classify(0, err);
     if (!rc) vu_s(o, "[");
@@ -3939,10 +3948,18 @@ static int vdb_db_list_go(Vdb *d, WJBuf *o, char *err, size_t errlen) {
         VrDb *b = &r->db[k];
         if ((rc = vr_db_in(r, b, err, errlen))) break;
         uint64_t rows = 0, live = 0; uint32_t n = 0; char id[33];
-        for (uint32_t q = 0; q < b->nt && !rc; q++) { int64_t m = vd_shown(d, r, b, &b->t[q], err, errlen); if (m < 0) rc = (int)m; else rows += (uint64_t)m; live += b->t[q].live; n += b->t[q].parent == VR_NONE; }
+        uint8_t *see = (uint8_t *)edit_xcalloc((size_t)b->nt + 1); int some = all || rg_sees(d, b->name, NULL);      /* a partition is seen with its table */
+        if (some) memset(see, 1, b->nt);
+        else {
+            for (uint32_t q = 0; q < b->nt && !rc; q++) if (b->t[q].parent == VR_NONE && !(rc = vr_head(r, &b->t[q], err, errlen))) some |= see[q] = (uint8_t)rg_sees(d, b->name, b->t[q].name);
+            for (uint32_t q = 0; q < b->nt; q++) if (b->t[q].parent != VR_NONE) for (uint32_t z = 0; z < b->nt; z++) if (b->t[z].parent == VR_NONE && b->t[z].no == vt_root(&b->t[q])) see[q] = see[z];
+        }
+        for (uint32_t q = 0; q < b->nt && !rc; q++) if (see[q]) { int64_t m = vd_shown(d, r, b, &b->t[q], err, errlen); if (m < 0) rc = (int)m; else rows += (uint64_t)m; live += b->t[q].live; n += b->t[q].parent == VR_NONE; }
+        free(see);
         if (rc) break;
+        if (!some) continue;
         vd_hex(b->id, id);
-        vu_s(o, k ? ",{\"name\":" : "{\"name\":"); vu_q(o, b->name);
+        vu_s(o, told++ ? ",{\"name\":" : "{\"name\":"); vu_q(o, b->name);
         vu_f(o, ",\"number\":%u,\"id\":\"%s\",\"tables\":%u,\"rows\":%llu,\"bytes\":%llu,\"generation\":%llu}", b->no, id, n, VU_U(rows), VU_U(live), VU_U(b->gen));
     }
     if (!rc) vu_s(o, "]");
@@ -4381,10 +4398,12 @@ static int vdb_tables_go(Vdb *d, WJBuf *o, char *err, size_t errlen) {
     if (!r) rc = vu_classify(0, err);
     if (!rc) rc = vd_use(d, r, &b, err, errlen);
     if (!rc) vu_s(o, "[");
+    const int all = rg_sees_all(d);
     for (uint32_t k = 0; !rc && k < b->nt; k++) {
         VrTab *t = &b->t[k]; VRules *u;
         if (t->parent != VR_NONE) continue;
         if ((rc = vt_rules(r, t, &u, err, errlen))) break;
+        if (!all && !rg_sees(d, b->name, t->name)) continue;
         uint64_t rows = 0, live = 0; uint32_t segs = 0, parts = 0; char id[33];
         for (uint32_t q = 0; q < b->nt && !rc; q++) if (vt_root(&b->t[q]) == t->no) { int64_t m = vd_shown(d, r, b, &b->t[q], err, errlen); if (m < 0) rc = (int)m; else rows += (uint64_t)m; live += b->t[q].live; segs += b->t[q].nseg; parts += b->t[q].parent == t->no; }
         if (rc) break;
@@ -4426,6 +4445,7 @@ int vdb_block(Vdb *d, const char *table, VdbBlock *out, char *err, size_t errlen
     if (rg_need(d, NULL, NULL, RG_ANY, err, errlen)) return VU_E_PERM;
     if (!out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     memset(out, 0, sizeof *out);
+    if (rg_shown(d, table, err, errlen)) return VU_E_NOTFOUND;
     VrDb *b = NULL; VrTab *t = NULL;
     VReg *r = vd_look(d, err, errlen);
     int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : vu_classify(0, err);
@@ -4564,6 +4584,7 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
 static int vdb_parts_go(Vdb *d, const char *table, WJBuf *o, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (rg_need(d, NULL, NULL, RG_ANY, err, errlen)) return VU_E_PERM;
+    if (rg_shown(d, table, err, errlen)) return VU_E_NOTFOUND;
     VrDb *b; VrTab *t;
     int rfd = vt_readers(d->file);
     VReg *r = vd_look(d, err, errlen);
@@ -5425,13 +5446,14 @@ static int vdb_marks_go(Vdb *d, VdbMark **out, uint32_t *n, uint64_t *notes, cha
     VD_BEGIN(d);
     if (rg_need(d, NULL, NULL, RG_ANY, err, errlen)) return VU_E_PERM;
     char *beside = vu_join(d->file, ".db"); V9Stat st; *notes = v9_stat(beside, &st) ? 0 : ((uint64_t)vu_mtime_ns(&st) * 31 + (uint64_t)st.st_size) * 31 + (uint64_t)st.st_ino; free(beside);
-    const int rfd = vt_readers(d->file); VReg *r = vd_look(d, err, errlen); int rc = r ? VU_OK : vu_classify(0, err);
+    const int rfd = vt_readers(d->file), all = rg_sees_all(d); VReg *r = vd_look(d, err, errlen); int rc = r ? VU_OK : vu_classify(0, err);
     for (uint32_t k = 0; !rc && k < r->ndb; k++) {
         VrDb *b = &r->db[k];
         if ((rc = vr_db_in(r, b, err, errlen))) break;
         for (uint32_t q = 0; q < b->nt && !rc; q++) {
             const VrTab *t = &b->t[q]; if (t->parent != VR_NONE) continue;
             if ((rc = vr_head(r, &b->t[q], err, errlen))) break;
+            if (!all && !rg_sees(d, b->name, t->name)) continue;
             uint64_t s = 0; for (uint32_t z = 0; z < b->nt; z++) if (vt_root(&b->t[z]) == t->no) s = (s ^ (b->t[z].gen + ((uint64_t)b->t[z].no << 40))) * 0x100000001B3ull + b->t[z].rows;      /* with its partitions */
             if (!(*n & 63)) *out = (VdbMark *)conv_xrealloc(*out, (*n + 64ull) * sizeof **out);
             VdbMark *m = &(*out)[(*n)++]; m->database = v9_strdup(b->name); m->table = v9_strdup(t->name); m->state = s; memcpy(m->id, t->id, 16);
@@ -5735,6 +5757,7 @@ int vdb_note_get(Vdb *d, const char *table, WJBuf *out, int *stale, char *err, s
     VD_BEGIN(d);
     if (rg_need(d, NULL, NULL, RG_ANY, err, errlen)) return VU_E_PERM;
     if (stale) *stale = 0;
+    if (table && rg_shown(d, table, err, errlen)) return VU_E_NOTFOUND;
     char file[33], db[33], tab[33], *dn, *p;
     uint64_t v, n = 0;
     int rc = vn_where(d, table, file, db, tab, &dn, &v, err, errlen);

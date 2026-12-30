@@ -572,18 +572,155 @@ static inline int old_take(const uint8_t **p, const uint8_t *e, uint64_t *v) {
     for (int s = 0; s < 63; s += 7) { if (*p >= e) return -1; uint8_t c = *(*p)++; *v |= (uint64_t)(c & 127) << s; if (!(c & 128)) return 0; }
     return -1;
 }
-/* old bytes from new ones: nothing (they are the same), 0 and the old bytes, or 1, their number, the bytes at the front and at the end that both have, and for the middle:
+/* old bytes from new ones: nothing (they are the same), 0 and the old bytes, 2 and a list of changes (below), or 1, their number, the bytes at the front and at the end that both have, and for the middle:
    a number of new bytes, these bytes, a number of bytes to copy, where from (from the end of the last copy on, zigzag), and so on */
 #define OLD_BLOCK 16
 static inline uint32_t old_hash(const uint8_t *p, int bits) { uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, p + 8, 8); return (uint32_t)(((a ^ (b * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull) >> (64 - bits)); }
+/* Form 2: the bytes `val` told as changes of the bytes `ref`, compared byte by byte. 2, the number of changes, for each: how many bytes stay the same before it, how many of ref go, how many come;
+ * then all bytes that come, back to back. Only bytes that go: a removal; only bytes that come: an addition; both: an update. What stays the same is not stored at all */
+/* where nothing is found for long the search takes larger steps, all odd, so that a common piece of 528 bytes is found in any case: two files without anything in common cost little */
+#define OLD_STEP(none) (1 + 2 * ((none) >> 12 < 16 ? (none) >> 12 : 16))
+#define OLD_NEAR 4                                                   /* so few equal bytes between two changes: one change is shorter than two */
+typedef struct { box_Buf h, d; uint64_t n, end; } OldEdits;          /* end: behind the last change, in ref */
+static void old_edit(OldEdits *e, uint64_t at, uint64_t gone, const uint8_t *come, uint64_t n) {
+    if (!gone && !n) return;
+    old_num(&e->h, at - e->end); old_num(&e->h, gone); old_num(&e->h, n);
+    box_put(&e->d, come, n); e->end = at + gone; e->n++;
+}
+/* ref[a .. a + an) became val[b .. b + bn): of the same length: only the runs of bytes that differ */
+static void old_edit_split(OldEdits *e, const uint8_t *ref, uint64_t a, uint64_t an, const uint8_t *val, uint64_t b, uint64_t bn) {
+    while (an && bn && ref[a] == val[b]) { a++; b++; an--; bn--; }
+    while (an && bn && ref[a + an - 1] == val[b + bn - 1]) { an--; bn--; }
+    if (an != bn) { old_edit(e, a, an, val + b, bn); return; }
+    for (uint64_t k = 0; k < an;) {
+        if (ref[a + k] == val[b + k]) { k++; continue; }
+        uint64_t to = k + 1, same = 0;
+        for (uint64_t z = to; z < an && same < OLD_NEAR; z++) if (ref[a + z] == val[b + z]) same++; else { same = 0; to = z + 1; }
+        old_edit(e, a + k, to - k, val + b + k, to - k);
+        k = to;
+    }
+}
+/* the changes in rising order: pieces of 16 bytes of ref that come again in val, each made as long as it goes to both sides; between them is what changed */
+static void old_edit_find(OldEdits *e, const uint8_t *ref, uint64_t rn, const uint8_t *val, uint64_t vn) {
+    uint64_t pre = 0, suf = 0, least = rn < vn ? rn : vn;
+    while (pre < least && ref[pre] == val[pre]) pre++;
+    while (suf < least - pre && ref[rn - 1 - suf] == val[vn - 1 - suf]) suf++;
+    const uint64_t ae = rn - suf, be = vn - suf, na = (ae - pre) / OLD_BLOCK;
+    uint64_t a = pre, b = pre;                                       /* up to here both are told */
+    if (na && be - pre >= OLD_BLOCK && na < 0xFFFFFFFFu) {
+        int bits = 8;
+        while (bits < 22 && (1ull << bits) < na * 2) bits++;
+        uint32_t *head = (uint32_t *)box_xcalloc((1ull << bits) * 4), *next = (uint32_t *)box_xmalloc((na + 1) * 4);      /* number of a piece + 1, those of one slot rising */
+        for (uint64_t k = na; k-- > 0;) { const uint32_t h = old_hash(ref + pre + k * OLD_BLOCK, bits); next[k] = head[h]; head[h] = (uint32_t)(k + 1); }
+        for (uint64_t at = pre, none = 0; at + OLD_BLOCK <= be;) {
+            const uint32_t h = old_hash(val + at, bits);
+            while (head[h] && pre + (head[h] - 1ull) * OLD_BLOCK < a) head[h] = next[head[h] - 1];      /* these lie before what is told: never needed again */
+            uint64_t from = 0, len = 0;
+            int tries = 32;
+            for (uint32_t k = head[h]; k && tries--; k = next[k - 1]) if (!memcmp(ref + pre + (k - 1ull) * OLD_BLOCK, val + at, OLD_BLOCK)) { from = pre + (k - 1ull) * OLD_BLOCK; len = OLD_BLOCK; break; }
+            if (!len) { at += OLD_STEP(none); none++; continue; }
+            uint64_t to = at;
+            while (to > b && from > a && val[to - 1] == ref[from - 1]) { to--; from--; len++; }
+            while (from + len < ae && to + len < be && ref[from + len] == val[to + len]) len++;
+            if (len < (from - a) >> 6) { at++; continue; }           /* a short piece far away: everything before it would count as gone */
+            old_edit_split(e, ref, a, from - a, val, b, to - b);
+            a = from + len; b = at = to + len; none = 0;
+        }
+        free(head); free(next);
+    }
+    old_edit_split(e, ref, a, ae - a, val, b, be - b);
+}
+static void old_edits(const uint8_t *val, uint64_t vn, const uint8_t *ref, uint64_t rn, box_Buf *b) {
+    OldEdits e = {{0}, {0}, 0, 0}, f = {{0}, {0}, 0, 0};
+    if (rn == vn) old_edit_split(&e, ref, 0, rn, val, 0, vn);        /* bytes that were replaced in their places: pictures, numbers, fields of one width */
+    if (rn != vn || e.d.n > rn / 4) old_edit_find(&f, ref, rn, val, vn);
+    OldEdits *x = rn != vn || (f.n && f.h.n + f.d.n < e.h.n + e.d.n) ? &f : &e;
+    const uint8_t two = 2;
+    box_put(b, &two, 1); old_num(b, x->n); box_put(b, x->h.p, x->h.n); box_put(b, x->d.p, x->d.n);
+    free(e.h.p); free(e.d.p); free(f.h.p); free(f.d.p);
+}
+/* the changes of such a list one after the other. begin: 0, or -1: it is damaged or does not fit rn bytes */
+typedef struct { const uint8_t *p, *d, *e; uint64_t left, at, rn, vn; } OldWalk;      /* vn: length of the value that comes out */
+static int old_walk(OldWalk *w, const uint8_t *p, uint64_t pn, uint64_t rn) {
+    memset(w, 0, sizeof *w);
+    if (!pn || *p != 2) return -1;
+    w->p = p + 1; w->e = p + pn; w->rn = rn; w->vn = rn;
+    if (old_take(&w->p, w->e, &w->left) || w->left > (uint64_t)(w->e - w->p) / 3) return -1;
+    const uint8_t *q = w->p;
+    uint64_t at = 0, sum = 0;
+    for (uint64_t k = 0; k < w->left; k++) {
+        uint64_t same, gone, come;
+        if (old_take(&q, w->e, &same) || old_take(&q, w->e, &gone) || old_take(&q, w->e, &come) || same > rn - at || gone > rn - at - same || come > (uint64_t)(w->e - q) || sum > (uint64_t)(w->e - q) - come || (!gone && !come)) return -1;
+        at += same + gone; sum += come; w->vn = w->vn - gone + come;
+    }
+    if (sum != (uint64_t)(w->e - q)) return -1;
+    w->d = q;
+    return 0;
+}
+static int old_walk_next(OldWalk *w, uint64_t *at, uint64_t *gone, uint64_t *come, const uint8_t **bytes) {      /* 1, 0: that was all. at: in ref */
+    uint64_t same = 0;
+    if (!w->left--) { w->left = 0; return 0; }
+    (void)old_take(&w->p, w->e, &same); (void)old_take(&w->p, w->e, gone); (void)old_take(&w->p, w->e, come);
+    *at = w->at + same; *bytes = w->d; w->d += *come; w->at = *at + *gone;
+    return 1;
+}
+static int old_unedit(const uint8_t *p, uint64_t pn, const uint8_t *ref, uint64_t rn, box_Buf *b) {
+    OldWalk w;
+    uint64_t last = 0, at, gone, come;
+    const uint8_t *d;
+    if (old_walk(&w, p, pn, rn)) return -1;
+    while (old_walk_next(&w, &at, &gone, &come, &d)) { box_put(b, ref + last, at - last); box_put(b, d, come); last = at + gone; }
+    box_put(b, ref + last, rn - last);
+    return 0;
+}
+/* TWO GROUPS. Places and numbers of all cells stand in the column "vcol.old.NAME" (in a diff file: "changes"), and all bytes that come in one behind the other in "vcol.add.NAME" ("added"):
+ * like stands beside like, so zstd makes the second one smaller, and only the blocks with the wanted cells are unpacked. The first says how a value is made back: it is stored as it is, never
+ * compressed, and counts with all its bytes when the smaller form is chosen (W5In.plain). A difference is the bytes of the first and then those of the second.
+ * How many bytes of a difference belong to the first: of form 1 all, it mixes both */
+static uint64_t old_head(const uint8_t *p, uint64_t n) {
+    if (!n || *p == 0) return n != 0;
+    if (*p != 2) return n;
+    const uint8_t *q = p + 1, *e = p + n;
+    uint64_t left, x;
+    if (old_take(&q, e, &left)) return n;
+    for (; left; left--) for (int z = 0; z < 3; z++) if (old_take(&q, e, &x)) return n;
+    return (uint64_t)(q - p);
+}
+/* the column of image r with the second group of column lc; -1: it has none */
+static int64_t old_added(const W5R *r, uint32_t lc) {
+    uint32_t nl, al; const uint8_t *nm = w5r_name(r, lc, &nl);
+    if (nl > 9 && !memcmp(nm, "vcol.old.", 9)) {
+        char *t = (char *)box_xmalloc(nl);
+        memcpy(t, "vcol.add.", 9); memcpy(t + 9, nm + 9, nl - 9);
+        const int64_t c = w5r_find_name(r, (const uint8_t *)t, nl);
+        free(t);
+        return c;
+    }
+    if (lc || w5r_ncols(r) != 2 || nl != 7 || memcmp(nm, "changes", 7)) return -1;
+    nm = w5r_name(r, 1, &al);
+    return al == 5 && !memcmp(nm, "added", 5) ? 1 : -1;
+}
+/* the smaller of both: form 1 also finds pieces that stand in another order now, form 2 is shorter for all else */
+static void old_patch1(const uint8_t *old, uint64_t on, const uint8_t *new, uint64_t nn, box_Buf *b);
 static void old_patch(const uint8_t *old, uint64_t on, const uint8_t *new, uint64_t nn, box_Buf *b) {
+    if (on == nn && (!on || !memcmp(old, new, on))) return;
+    const uint64_t first = b->n;
+    box_Buf one = {0};
+    old_edits(old, on, new, nn, b);
+    if (b->n - first < on / 8) return;                               /* small already */
+    /* form 1 keeps bytes that come in between its places, where the group of them all does not see them: only when it is far smaller, as with parts that changed places */
+    old_patch1(old, on, new, nn, &one);
+    if (one.n < (b->n - first) / 2) { b->n = first; box_put(b, one.p, one.n); }
+    free(one.p);
+}
+static void old_patch1(const uint8_t *old, uint64_t on, const uint8_t *new, uint64_t nn, box_Buf *b) {
     uint64_t pre = 0, suf = 0, least = on < nn ? on : nn, first = b->n;
     if (on == nn && (!on || !memcmp(old, new, on))) return;
     while (pre < least && old[pre] == new[pre]) pre++;
     while (suf < least - pre && old[on - 1 - suf] == new[nn - 1 - suf]) suf++;
     uint8_t one = 1, zero = 0;
     box_put(b, &one, 1); old_num(b, on); old_num(b, pre); old_num(b, suf);
-    uint64_t at = pre, end = on - suf, lit = pre, last = pre;
+    uint64_t at = pre, end = on - suf, lit = pre, last = pre, none = 0;
     if (end - pre >= OLD_BLOCK && nn >= OLD_BLOCK && nn < 1ull << 40) {
         int bits = 8;
         while (bits < 22 && (1ull << bits) < nn / OLD_BLOCK * 2) bits++;
@@ -591,14 +728,14 @@ static void old_patch(const uint8_t *old, uint64_t on, const uint8_t *new, uint6
         for (uint64_t k = 0; k + OLD_BLOCK <= nn; k += OLD_BLOCK) { uint32_t h = old_hash(new + k, bits); if (!t[h]) t[h] = k + 1; }
         while (at + OLD_BLOCK <= end) {
             uint64_t j = t[old_hash(old + at, bits)];
-            if (!j || memcmp(old + at, new + j - 1, OLD_BLOCK)) { at++; continue; }
+            if (!j || memcmp(old + at, new + j - 1, OLD_BLOCK)) { at += OLD_STEP(none); none++; continue; }
             uint64_t from = j - 1, len = OLD_BLOCK;
             while (at > lit && from && old[at - 1] == new[from - 1]) { at--; from--; len++; }
             while (at + len < end && from + len < nn && old[at + len] == new[from + len]) len++;
             old_num(b, at - lit); box_put(b, old + lit, at - lit); old_num(b, len);
             int64_t d = (int64_t)from - (int64_t)last;
             old_num(b, (uint64_t)d << 1 ^ (uint64_t)(d >> 63));
-            at += len; lit = at; last = from + len;
+            at += len; lit = at; last = from + len; none = 0;
             if (b->n - first > on) break;
         }
         free(t);
@@ -610,6 +747,7 @@ static int old_unpatch(const uint8_t *p, uint64_t pn, const uint8_t *new, uint64
     if (!pn) { box_put(b, new, nn); return 0; }
     const uint8_t *e = p + pn;
     if (*p == 0) { box_put(b, p + 1, pn - 1); return 0; }
+    if (*p == 2) return old_unedit(p, pn, new, nn, b);
     if (*p++ != 1) return -1;
     uint64_t on, pre, suf, left, last;
     if (old_take(&p, e, &on) || old_take(&p, e, &pre) || old_take(&p, e, &suf) || pre > nn || suf > nn - pre || pre > on || suf > on - pre) return -1;
@@ -702,6 +840,40 @@ static int ov_gather(W5Many *s, const OvCol *c, uint32_t grp, uint32_t lcol, con
     free(src);
     return rc;
 }
+/* the second group behind the first, for the cells whose image has one */
+static int ov_add_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, W5Val *out, char *err, size_t errlen) {
+    OvPieces q = {0};
+    uint8_t *has = (uint8_t *)box_xcalloc(n + 1);
+    uint64_t m = 0;
+    uint32_t seg = OV_BASE, lc = 0;
+    int64_t add = -1;
+    for (uint64_t k = 0; k < n; k++) {
+        const OvCell *x = &c->all[idx[k]];
+        if (x->seg != seg || (x->lc & ~OV_OLD) != lc) { seg = x->seg; lc = x->lc & ~OV_OLD; add = old_added(s->ov->xr[seg], lc); }
+        if (add >= 0) { has[k] = 1; ov_piece(&q, seg, (uint32_t)add, x->at, 1, m++); }
+    }
+    W5Val v = {0};
+    int rc = 0;
+    if (m) {
+        if (out->kind != W5V_BYTES || out->rows != n) rc = box_fail(err, errlen, "bad difference of an old value");
+        else rc = ov_gather(s, c, c->grp, c->lc, NULL, 0, &q, &v, err, errlen);
+        if (!rc && (v.kind != W5V_BYTES || v.rows != m || v.valid)) rc = box_fail(err, errlen, "bad difference of an old value");
+    }
+    if (m && !rc) {
+        box_Buf b = {0};
+        uint64_t *ends = (uint64_t *)box_xmalloc(n * 8 + 8), z = 0;
+        for (uint64_t k = 0; k < n; k++) {
+            const uint64_t a = k ? out->ends[k - 1] : 0;
+            box_put(&b, out->bytes + a, out->ends[k] - a);
+            if (has[k]) { const uint64_t f = z ? v.ends[z - 1] : 0; box_put(&b, v.bytes + f, v.ends[z] - f); z++; }
+            ends[k] = b.n;
+        }
+        free(out->bytes); free(out->ends); free(out->formats);
+        out->bytes = b.p ? b.p : (uint8_t *)box_xmalloc(1); out->ends = ends; out->formats = NULL;
+    }
+    w5v_free(&v); free(q.p); free(has);
+    return rc;
+}
 /* the values of cells idx of c->all that are kept as differences: the newer values first, which may be differences too */
 static int ov_old_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t n, int depth, W5Val *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
@@ -710,10 +882,11 @@ static int ov_old_read(W5Many *s, const OvCol *c, const uint64_t *idx, uint64_t 
     W5Val v = {0};
     int rc = -1;
     for (uint64_t q = 0; q < n; q++) { const OvCell *x = &c->all[idx[q]]; ov_piece(&df, x->seg, x->lc & ~OV_OLD, x->at, 1, q); }
-    if (ov_newer_read(s, c, idx, n, depth, &v, err, errlen) || ov_gather(s, c, c->grp, c->lc, NULL, depth, &df, out, err, errlen)) goto out;
-    if (old_undo(out, &v)) { w5v_free(out); memset(out, 0, sizeof *out); box_fail(err, errlen, "bad difference of an old value"); goto out; }
+    if (ov_newer_read(s, c, idx, n, depth, &v, err, errlen) || ov_gather(s, c, c->grp, c->lc, NULL, depth, &df, out, err, errlen) || ov_add_read(s, c, idx, n, out, err, errlen)) goto out;
+    if (old_undo(out, &v)) { box_fail(err, errlen, "bad difference of an old value"); goto out; }
     rc = 0;
 out:
+    if (rc) { w5v_free(out); memset(out, 0, sizeof *out); }
     free(df.p); w5v_free(&v);
     return rc;
 }
@@ -800,6 +973,20 @@ static int ov_one(W5Many *s, uint32_t col, uint64_t row, W5R **r, uint32_t *lc, 
     if (!(*r = w5set_at(s, g, k, err, errlen))) return -1;
     *lc = s->col_local[col]; *at = p.at - s->gfirst[g][k];
     return 0;
+}
+/* one row whose value is a difference, read by itself: only the blocks with this cell and the ones above it. 1: it is no difference, or so many were asked for one by one that
+   all of the column is made whole at once (ov_one does it) */
+enum { OV_ONES = 16 };
+static int ov_single(W5Many *s, uint32_t col, uint64_t row, W5Val *out, char *err, size_t errlen) {
+    if (!s->ov || col >= s->ncols || row >= s->rows) return 1;
+    OvPieces q = {0};
+    int rc = ov_pieces(s, col, row, 1, 0, &q, err, errlen) ? -1 : 1;
+    if (rc > 0 && q.n == 1 && q.p[0].seg == OV_DIFF) {
+        OvCol *c = &s->ov->col[s->ov_col[col]];
+        if (c->ones < OV_ONES) { c->ones++; rc = ov_fetch(s, col, &q, out, err, errlen) ? -1 : 0; }
+    }
+    free(q.p);
+    return rc;
 }
 static int cmp_u64s(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 /* a search over a column: the data segments and every image it takes cells from are searched as they are, and rows whose cell is no longer
@@ -1203,18 +1390,30 @@ static uint64_t in_bytes(const W5In *c) {
     default: return c->ends[n - 1];
     }
 }
-/* about how many bytes a column takes: its first rows are written, in memory. < 0: it cannot be written */
-static double form_size(const W5In *c) {
-    uint64_t n = c->rows, m = n < 16384 ? n : 16384, b = in_bytes(c);
+/* about how many bytes n columns with the same rows take: their first rows are written, in memory. < 0: they cannot be written */
+static double forms_size(const W5In *c, uint32_t k) {
+    uint64_t n = c->rows, m = n < 16384 ? n : 16384, b = 0;
+    for (uint32_t z = 0; z < k; z++) b += in_bytes(&c[z]);
     if (b > 8u << 20) { m = (uint64_t)((double)m * (double)(8u << 20) / (double)b); if (!m) m = 1; }
-    W5In one = *c;
+    W5In some[2] = {c[0], c[k - 1]};
     W5Keep keep = {0};
     char e[200];
     uint8_t *p = NULL; uint64_t len = 0;
-    edit_Piece pc = {c, 0, m};
-    int bad = (m < n && join_in(&pc, 1, &one, &keep, e, sizeof e)) || mem_image(&one, 1, 3, &p, &len, e, sizeof e);
+    int bad = 0;
+    for (uint32_t z = 0; z < k && m < n && !bad; z++) { edit_Piece pc = {&c[z], 0, m}; bad = join_in(&pc, 1, &some[z], &keep, e, sizeof e); some[z].plain = c[z].plain; }
+    bad = bad || mem_image(some, k, 3, &p, &len, e, sizeof e);
     free(p); w5b_keep_free(&keep);
     return bad ? -1 : (double)len * (double)n / (double)m;
+}
+static double form_size(const W5In *c) { return forms_size(c, 1); }
+static int old_split(W5In *c, W5In *add, const char *name, uint32_t nl, W5Keep *keep);
+/* the same of a column of differences, as its two groups: what changed counts with all its bytes, since it is stored as it is */
+static double diff_size(const W5In *d) {
+    W5Keep keep = {0};
+    W5In two[2] = {*d, *d};
+    const double x = forms_size(two, old_split(&two[0], &two[1], "vcol.add.", 9, &keep) ? 2 : 1);
+    w5b_keep_free(&keep);
+    return x;
 }
 /* the difference between old values (which are used up) and the newer ones as a column "vcol.old.NAME". 0: no such form for them */
 static int old_diff(const W5In *whole, W5Val *old, const W5Val *new, W5In *d, W5Keep *keep) {
@@ -1250,6 +1449,33 @@ static int old_diff(const W5In *whole, W5Val *old, const W5Val *new, W5In *d, W5
     if (old->kind != W5V_NUMBERS) d->nk = 'i';
     return 1;
 }
+/* the blocks of an image or a table with such a group: 1 MiB, since like bytes are found again only within a block, and one of them is unpacked in well under a millisecond. 0: as usual */
+static uint64_t old_blocks(const W5In *c, uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) {
+        const int add = (c[k].name_len > 9 && !memcmp(c[k].name, "vcol.add.", 9)) || (c[k].name_len == 5 && !memcmp(c[k].name, "added", 5));
+        if (add && c[k].kind == W5I_FILES && c[k].rows && c[k].ends[c[k].rows - 1] >= 1u << 18) return 1u << 20;
+    }
+    return 0;
+}
+/* a column of differences becomes two: c the first group, *add the second, named so. 0: these differences are numbers or arrays, and stay one column */
+static int old_split(W5In *c, W5In *add, const char *name, uint32_t nl, W5Keep *keep) {
+    if (c->kind != W5I_FILES) return 0;
+    const uint64_t n = c->rows, all = n ? c->ends[n - 1] : 0;
+    uint8_t *a = (uint8_t *)kalloc(keep, all + 1), *b = (uint8_t *)kalloc(keep, all + 1);
+    uint64_t *ae = (uint64_t *)kalloc(keep, n * 8 + 8), *be = (uint64_t *)kalloc(keep, n * 8 + 8), at = 0, bt = 0;
+    for (uint64_t r = 0; r < n; r++) {
+        const uint64_t from = r ? c->ends[r - 1] : 0, len = c->ends[r] - from, h = c->valid && !c->valid[r] ? 0 : old_head(c->bytes + from, len), t = c->valid && !c->valid[r] ? 0 : len - h;
+        if (h) memcpy(a + at, c->bytes + from, h);
+        if (t) memcpy(b + bt, c->bytes + from + h, t);
+        ae[r] = at += h; be[r] = bt += t;
+    }
+    *add = *c;
+    add->name = (const uint8_t *)kdup(keep, name, nl); add->name_len = nl;
+    add->valid = NULL; add->bytes = b; add->ends = be;
+    add->plain = 0;
+    c->bytes = a; c->ends = ae; c->plain = 1;
+    return 1;
+}
 /* how many differences in a row every column has at the newer end of its history */
 typedef struct { uint8_t *nm; uint32_t nl, n; } Run;
 typedef struct { Run *p; uint32_t n; W5Keep keep; } Runs;
@@ -1281,7 +1507,7 @@ static int history_form(const char *path, uint32_t i, W5Many *s, W5Many **after,
     if (w5set_take(*after, &ac, 1, pos, n, &new, err, errlen)) { w5v_free(&old); return -1; }
     W5In d;
     if (old_diff(c, &old, &new, &d, &l->keep)) {
-        double x = form_size(c), y = form_size(&d);
+        double x = form_size(c), y = diff_size(&d);
         if (y >= 0 && y < x) { l->c[l->n - 1] = d; run_of(runs, nm, nl)->n = was + 1; }
     }
     w5v_free(&old); w5v_free(&new);
@@ -1421,6 +1647,25 @@ static uint64_t *part_cells(const W5Over *o, const OldRefs *rf, const OvLog *e, 
     for (uint64_t q = 0; q < e->rows; q++) { if (idx[q] == UINT64_MAX) idx[q] = with; else with = idx[q]; }
     return idx;
 }
+/* a column of an image as it is, both groups of a difference together again */
+static int image_whole(W5R *x, uint32_t lc, uint64_t at, uint64_t n, W5In *o, W5Keep *keep, char *err, size_t errlen) {
+    const int64_t add = old_added(x, lc);
+    W5In b;
+    if (image_in(x, lc, at, n, o, keep, err, errlen)) return -1;
+    if (add < 0) return 0;
+    if (image_in(x, (uint32_t)add, at, n, &b, keep, err, errlen)) return -1;
+    if (o->kind != W5I_FILES || b.kind != W5I_FILES || b.valid) return edit_fail(err, errlen, "bad difference of an old value");
+    uint8_t *p = (uint8_t *)kalloc(keep, (n ? o->ends[n - 1] + b.ends[n - 1] : 0) + 1);
+    uint64_t *ends = (uint64_t *)kalloc(keep, n * 8 + 8), to = 0;
+    for (uint64_t r = 0; r < n; r++) {
+        const uint64_t f = r ? o->ends[r - 1] : 0, g = r ? b.ends[r - 1] : 0;
+        memcpy(p + to, o->bytes + f, o->ends[r] - f); to += o->ends[r] - f;
+        memcpy(p + to, b.bytes + g, b.ends[r] - g); to += b.ends[r] - g;
+        ends[r] = to;
+    }
+    o->bytes = p; o->ends = ends;
+    return 0;
+}
 enum { AS_IT_IS, WHOLE, ONLY_DIFFERENCE };
 /* old values of a part's column (stored as column lc | OV_OLD?) in the wanted form. *ws, *ds (or NULL): the sizes of both forms, ds < 0: there is no difference */
 static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, int want, W5In *out, W5Keep *keep, double *ws, double *ds, char *err, size_t errlen) {
@@ -1433,9 +1678,9 @@ static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, i
     W5Val v = {0}, nv = {0};
     if (ws) { *ws = 0; *ds = -1; }
     if (e->kind == OV_UPDATE && (is_old || want != AS_IT_IS || ws)) idx = part_cells(o, rf, e, is_old ? lc | OV_OLD : lc, &c);
-    if (!idx) return image_in(x, lc, e->at, e->rows, out, keep, err, errlen);
+    if (!idx) return image_whole(x, lc, e->at, e->rows, out, keep, err, errlen);
     for (uint64_t q = 0; q < e->rows; q++) goes |= newer_goes(c, idx[q]);
-    if (is_old && want == AS_IT_IS && !goes) { rc = image_in(x, lc, e->at, e->rows, out, keep, err, errlen); goto out; }
+    if (is_old && want == AS_IT_IS && !goes) { rc = image_whole(x, lc, e->at, e->rows, out, keep, err, errlen); goto out; }
     if (!is_old) { if (image_in(x, lc, e->at, e->rows, out, keep, err, errlen)) goto out; }
     else {
         W5R *home = c->grp != OV_NOGROUP ? h->gf[c->grp][0] : o->xr[c->hseg];
@@ -1452,7 +1697,7 @@ static int part_col(W5Many *h, const OldRefs *rf, const OvLog *e, uint32_t lc, i
     {
         W5In d;
         int ok = old_diff(out, &v, &nv, &d, keep);
-        if (ws) { *ws = form_size(out); if (ok) *ds = form_size(&d); }
+        if (ws) { *ws = form_size(out); if (ok) *ds = diff_size(&d); }
         else if (ok) *out = d;
     }
     rc = 0;
@@ -1461,7 +1706,8 @@ out:
     return rc;
 }
 static inline int part_has(const W5Over *o, const OvLog *e, const WJDoc *d, int64_t m, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(o->xr[e->xr], lc, &nl); return !e->rec || ov_in_list(d, ov_get(d, m, "cols"), nm, nl); }
-static inline int plain_col(const W5R *x, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl); return !(nl > 7 && !memcmp(nm, "vcol.c.", 7)) && !(nl > 9 && !memcmp(nm, "vcol.set.", 9)); }
+static inline int plain_col(const W5R *x, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl); return !(nl > 7 && !memcmp(nm, "vcol.c.", 7)) && !(nl > 9 && (!memcmp(nm, "vcol.set.", 9) || !memcmp(nm, "vcol.add.", 9))); }
+static inline int added_col(const W5R *x, uint32_t lc) { uint32_t nl; const uint8_t *nm = w5r_name(x, lc, &nl); return nl > 9 && !memcmp(nm, "vcol.add.", 9); }      /* it goes with its vcol.old */
 /* entry i of history as columns and record. want: the form of each column of its image, or NULL */
 static int part_again(W5Many *h, const OldRefs *rf, uint32_t i, const uint8_t *want, InList *l, WJBuf *meta, char *err, size_t errlen) {
     const W5Over *o = h->ov; const OvLog *e = &o->log[i];
@@ -1480,7 +1726,7 @@ static int part_again(W5Many *h, const OldRefs *rf, uint32_t i, const uint8_t *w
     free(k); free(v);
     if (ov_get(&d, m, "dummy") < 0) for (uint32_t c = 0; c < w5r_ncols(o->xr[e->xr]); c++) {
         W5In one;
-        if (!part_has(o, e, &d, m, c)) continue;
+        if (!part_has(o, e, &d, m, c) || added_col(o->xr[e->xr], c)) continue;
         if (plain_col(o->xr[e->xr], c) ? part_col(h, rf, e, c, want ? want[c] : AS_IT_IS, &one, &l->keep, NULL, NULL, err, errlen) : image_in(o->xr[e->xr], c, e->at, e->rows, &one, &l->keep, err, errlen)) goto out;
         *in_add(l) = one;
     }
@@ -1551,6 +1797,13 @@ out:
 }
 /* one more change, whose memory k takes over; what does not fit goes into the next image */
 static int pack_add(HPack *k, InList *l, WJBuf *meta, Files *f, const char *tmp, const W5Write *w, char *err, size_t errlen) {
+    for (uint32_t c = 0, had = l->n; c < had; c++) {                  /* every difference goes into the file as its two groups */
+        W5In one = l->c[c], add;
+        if (one.name_len <= 9 || memcmp(one.name, "vcol.old.", 9)) continue;
+        char *nm = (char *)kdup(&l->keep, one.name, one.name_len);
+        memcpy(nm, "vcol.add.", 9);
+        if (old_split(&one, &add, nm, one.name_len, &l->keep)) { l->c[c] = one; *in_add(l) = add; }
+    }
     int fits = k->rows + (l->n ? l->c[0].rows : 0) <= 1u << 20;
     for (uint32_t c = 0; c < l->n && fits; c++) for (uint32_t q = 0; q < k->n && fits; q++) { int at = is_named(k->p[q].l.c, k->p[q].l.n, l->c[c].name, l->c[c].name_len); if (at >= 0) fits = same_input(&k->p[q].l.c[at], &l->c[c]); }
     if (!fits && pack_flush(k, f, tmp, w, err, errlen)) return -1;

@@ -579,6 +579,7 @@ static int vsl_src_open(VslSrc *s, const char *path, char *err, size_t errlen) {
 }
 static int vsl_read(const VslSrc *s, uint64_t off, uint64_t n, uint8_t *out) {      /* all of it, or -1. Never from the mapping: what is hashed and then used has to be a copy */
     if (off > s->size || n > s->size - off) return -1;
+    if (!s->x && s->fd < 0) { if (!s->map) return -1; memcpy(out, s->map + off, (size_t)n); return 0; }      /* an image in memory (vsl_shut): nobody else can change it */
     if (!s->x) return read_full(s->fd, out, n, off) == (int64_t)n ? 0 : -1;
     while (n) {
         const int64_t k = vsl_x_pread(s->x, out, n, off);
@@ -1604,6 +1605,35 @@ out:
     EVP_CIPHER_CTX_free(c);
     OPENSSL_cleanse(in, SEAL_FRAME);
     free(head); free(in); free(out);
+    return rc;
+}
+
+static void vsl_now(const WJBuf *b, uint32_t kib, int level, VslInfo *now);
+/* an image that was never on the disk, into a .vcolx. Only encrypted bytes are written, and `to` is the old file or the whole new one */
+int vsl_shut(const uint8_t *image, uint64_t n, const VslSeal *o, uint64_t number, const uint8_t id[16], const char *to, char *err, size_t errlen) {
+    VU_ERR;
+    VslSrc s = {-1, image, NULL, n};
+    VslMake m;
+    VslWhat w;
+    WJBuf b = {NULL, 0, 0};
+    uint32_t kib = 0;
+    if (!image || !o || !to || !number || !o->nkeys) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    memset(&m, 0, sizeof m);
+    m.number = number; memcpy(m.id, id, 16);
+    uint8_t *S = (uint8_t *)vsl_secret(32);
+    int rc = !S || v9_random_bytes(S, 32) ? vu_fail(err, errlen, VU_E_OTHER, "no memory or no random numbers") : vsl_what(&s, n, 0, &w, err, errlen);
+    if (!rc) rc = vsl_area(&s, &w, n, &m, S, o, &b, &kib, err, errlen);
+    if (!rc) rc = vsl_x_write(&s, n, &b, b.p + b.n - v5f_r32(b.p + b.n - 12), S, o, to, 0600, err, errlen);
+    if (!rc) {
+        VslInfo now;
+        char e[300];
+        memset(&now, 0, sizeof now);
+        vsl_now(&b, kib, 3, &now);
+        (void)vsl_known(to, &now, VSL_PUT, e, sizeof e);              /* an older copy of the file is then refused on this computer. The file is written: that this list cannot be is no error of it */
+        if (o->now) *o->now = now;
+    }
+    vsl_secret_free(S, 32);
+    free(b.p);
     return rc;
 }
 

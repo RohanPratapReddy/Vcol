@@ -1618,7 +1618,7 @@ W5Set *w5_related(W5Enc *e, uint32_t *nsets) {
             taken[c->beside] = 1;
             out = (W5Set *)w5_realloc(out, (no + 1) * sizeof *out);
             out[no].ids = (int32_t *)w5_alloc(8); out[no].ids[0] = (int32_t)i; out[no].ids[1] = c->beside; out[no].nids = 2; out[no].fam = NULL; no++;
-        } else if (same_look(e, i) && !c->ndims && c->rows >= 2048 && e->opt.level >= 2 && !c->quality && c->role != 2 && c->role != 3 && (c->data.k == 'i' || c->data.k == 'u' || c->data.k == 'f') &&
+        } else if (!c->plain && same_look(e, i) && !c->ndims && c->rows >= 2048 && e->opt.level >= 2 && !c->quality && c->role != 2 && c->role != 3 && (c->data.k == 'i' || c->data.k == 'u' || c->data.k == 'f') &&
                    (c->data.w > 1 || small[c->space] > 1)) {
             if (!nby[c->space]) sorder[ns++] = c->space;
             by[c->space] = (int32_t *)w5_realloc(by[c->space], (nby[c->space] + 1) * 4);

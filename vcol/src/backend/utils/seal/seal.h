@@ -72,6 +72,9 @@ typedef struct {
  * of the keys fits the old one; the proofs of others go with the old seal. Repair bytes stay: they are made again and cover the seal. A set is sealed as a whole or not at all, also when the
  * system dies */
 int vsl_seal(const char *path, const VslSeal *o, char *err, size_t errlen);
+/* level 3 of a plain table that is only in memory (utils/users/ucred.c): image, n: a whole file. number, id: of the seal; the caller counts, and holds the lock. Of o: keys, to, cipher, note, file,
+ * now. `to` is replaced in one step; the image itself is never written anywhere */
+int vsl_shut(const uint8_t *image, uint64_t n, const VslSeal *o, uint64_t number, const uint8_t id[16], const char *to, char *err, size_t errlen);
 
 /* ================================================================ 3. checking, opening */
 

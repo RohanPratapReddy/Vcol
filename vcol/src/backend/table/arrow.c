@@ -53,6 +53,7 @@ static NestSeg *nest_segs(W5Many *s, uint32_t col, uint32_t *n, char *err, size_
     const uint32_t g = s->col_group[col];
     if (g != OV_NOGROUP) for (uint32_t k = 0; k < s->gn[g]; k++) { if (!w5set_at(s, g, k, err, errlen)) { free(o); return NULL; } SEG(s->gf[g][k], s->col_local[col]); }
     if (s->ov) {
+        if (ov_solid(s, col, err, errlen)) { free(o); return NULL; }      /* a cell that is kept as a difference has the type of the difference */
         const OvCol *c = &s->ov->col[s->ov_col[col]];
         for (uint64_t q = 0; q < c->n; q++) if (c->c[q].seg != OV_BASE && c->c[q].seg != OV_LOST && c->c[q].seg != OV_DIFF && (!q || c->c[q].seg != c->c[q - 1].seg)) SEG(s->ov->xr[c->c[q].seg], c->c[q].lc);
     }

@@ -92,6 +92,7 @@ typedef struct {
     int hidden;
     OvCell *c; uint64_t n, cap;                                      /* sorted by phys once the log is played */
     OvCell *all; uint64_t nall;                                      /* with cells of OV_OLD: every cell there was, by phys, the newest value first */
+    uint32_t ones;                                                   /* values read one by one that were differences (ov_single) */
 } OvCol;
 typedef struct {
     uint8_t kind, hist; uint64_t ver, n, phys; int64_t time, until; uint32_t xr, grp;         /* xr OV_BASE: a data segment */

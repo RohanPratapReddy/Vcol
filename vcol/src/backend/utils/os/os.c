@@ -354,7 +354,7 @@ static int path_stat(const char *path, V9Stat *st) {                  /* of a ta
 
 /* a file that is only handed out in pieces (vfile.h) cannot be mapped: here is a copy of all of it */
 static void *map_copy(int fd, uint64_t n) {
-    uint8_t *p = (fd >= VFI_FD0 || vun_watched(fd)) && n < SIZE_MAX ? (uint8_t *)malloc((size_t)n + 1) : NULL;
+    uint8_t *p = (fd >= VFI_FD0 || vgd_of(fd) || vun_watched(fd)) && n < SIZE_MAX ? (uint8_t *)malloc((size_t)n + 1) : NULL;
     if (p && v9_pread(fd, p, (size_t)n, 0) != (int64_t)n) { free(p); p = NULL; errno = EIO; }
     return p;
 }

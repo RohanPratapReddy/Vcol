@@ -1,10 +1,12 @@
 /* server.c: a folder of Vcol files for those on the list (socks.h). What is said and how files are sent: protocol.c. Every connection has a thread; what it may do is looked up in the list again and again. No name that comes from outside reaches the
  * file system before vso_path has taken it apart, and no text that goes out names the folder. */
 #ifdef VCOL_UTILS_INSIDE
+#include "../users/ucred.h"
 
 /* ================================================================ 1. the list */
 
-typedef struct { int r, w, u, f, p; char *root; char folder[1025]; } VsoMay;
+typedef struct { int r, w, u, f, p; char *root; char folder[1025]; char *text; } VsoMay;      /* text: the permissions, when it is a user: r w u f then say what there is at all, and each file is asked for */
+static void vso_may_free(VsoMay *m) { free(m->root); free(m->text); m->root = m->text = NULL; }
 typedef struct VsoCopy { struct VsoCopy *next; char *path; Vrep *v; } VsoCopy;
 /* a file that a client sends. It outlives the connection for ten minutes: the next one goes on with it, or hears that all was done */
 typedef struct VsoPart { struct VsoPart *next; char fp[65]; uint8_t id[16]; char *path; VsoTake take; VsoLink *l; int busy, done; uint64_t last; } VsoPart;
@@ -33,6 +35,19 @@ static void vso_tell(const VsoServer *s, const char *form, ...) {
 static int vso_may(const VsoServer *s, const char *fp, VsoMay *m, char *err, size_t errlen) {
     uint64_t len = 0;
     memset(m, 0, sizeof *m);
+    if (s->o->users) {
+        VucNow *u = (VucNow *)edit_xcalloc(sizeof *u);
+        uint32_t b = 0;
+        int rc = vuc_login_key(s->o->users, fp, u, err, errlen);
+        if (!rc) rc = vuc_rights(u->permissions, &b, NULL, err, errlen);
+        if (!rc && !(b & (RG_ALL | RG_GRANT))) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights yet");
+        if (!rc) {
+            m->r = m->f = (b & RG_SELECT) != 0; m->w = (b & (RG_ALL | RG_GRANT) & ~(uint32_t)RG_SELECT) != 0; m->u = (b & RG_ALL) == RG_ALL;
+            m->text = vu_dup(u->permissions, strlen(u->permissions)); m->root = vu_dup(s->root, strlen(s->root));
+        }
+        free(u);
+        return rc;
+    }
 #ifndef _WIN32
     V9Stat st;
     if (v9_stat(s->o->list, &st)) return VU_SYS(s->o->list);
@@ -65,7 +80,7 @@ static int vso_may(const VsoServer *s, const char *fp, VsoMay *m, char *err, siz
     }
     if (rc == VU_E_PERM && !err[0]) vu_fail(err, errlen, rc, "this key is not on the list");
     free(t);
-    if (rc) { free(m->root); m->root = NULL; }
+    if (rc) vso_may_free(m);
     return rc;
 }
 
@@ -89,6 +104,23 @@ static void vso_entry(WJBuf *o, const char *rel, size_t nrel, const char *name, 
     vu_s(o, "}");
     free(p.p);
 }
+/* the database of a file that stands beside one (its log, its programs); NULL: it is none of those. free it */
+static char *vso_base(const char *path) {
+    const size_t n = strlen(path);
+    char *p = vu_dup(path, n);
+    if (n > 6 && !strcmp(p + n - 6, ".qvcol")) { memcpy(p + n - 6, ".vcol", 6); return p; }
+    for (char *q = strstr(p, ".vcol"); q; q = strstr(q + 1, ".vcol")) if (q[5] == '.' && !strchr(q, '/') && !strchr(q, '\\')) { q[5] = 0; return p; }
+    free(p);
+    return NULL;
+}
+/* the rights of a user on this file, or on anything in this folder. whole (or NULL): on all of it */
+static uint32_t vso_rights(const VsoTalk *t, const char *path, int folder, uint32_t *whole) {
+    char *at = folder ? NULL : vso_base(path);
+    const uint32_t any = rg_text_on(t->may.text, at ? at : path, folder, whole);
+    free(at);
+    return any;
+}
+static int vso_sees(const VsoTalk *t, const char *path, int folder) { return !t->may.text || vso_rights(t, path, folder, NULL); }      /* a name that nobody has rights on is not told */
 static int vso_on_list(VsoTalk *t, char *err, size_t errlen) {
     char *dir, **name = NULL;
     const char *rel = (const char *)t->in.p;
@@ -96,6 +128,7 @@ static int vso_on_list(VsoTalk *t, char *err, size_t errlen) {
     WJBuf o = {NULL, 0, 0};
     while (nrel && rel[nrel - 1] == '/') nrel--;
     int rc = vso_path(t->may.root, rel, nrel, 1, &dir, err, errlen), some = 0;
+    if (!rc && nrel && !vso_sees(t, dir, 1)) { free(dir); rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there"); }
     if (rc) return VSO_TOLD(rc);
     const int64_t n = sys_names(dir, &name);
     if (n < 0) { rc = VU_SYS(dir); free(dir); return VSO_TOLD(rc); }
@@ -104,7 +137,7 @@ static int vso_on_list(VsoTalk *t, char *err, size_t errlen) {
         char *in = vu_join(dir, "/"), *p = vu_join(in, name[k]);
         const size_t m = strlen(name[k]);
         V9Stat st;
-        if (vso_part_ok(name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && ((V9_ISREG(st.st_mode) && vso_kind_ok(name[k], m)) || V9_ISDIR(st.st_mode))) {
+        if (vso_part_ok(name[k], m) && !sys_is_link(p) && !v9_stat(p, &st) && ((V9_ISREG(st.st_mode) && vso_kind_ok(name[k], m)) || V9_ISDIR(st.st_mode)) && vso_sees(t, p, V9_ISDIR(st.st_mode))) {
             if (some++) vu_s(&o, ",");
             vso_entry(&o, rel, nrel, name[k], V9_ISDIR(st.st_mode) ? "folder" : "file", V9_ISDIR(st.st_mode) ? NULL : &st);
         }
@@ -122,6 +155,7 @@ static int vso_on_stat(VsoTalk *t, char *err, size_t errlen) {
     WJBuf o = {NULL, 0, 0};
     uint8_t h[HDR_READ];
     int rc = vso_path(t->may.root, (const char *)t->in.p, (size_t)t->in.n, 0, &path, err, errlen);
+    if (!rc && !vso_sees(t, path, 0)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");
     if (!rc) rc = vso_file_open(&f, path, 0, err, errlen);
     if (rc) { free(path); return VSO_TOLD(rc); }
     const int base = vdb_is(path), waits = base ? vr_waits(path, err, errlen) : 0;
@@ -141,16 +175,15 @@ static int vso_on_stat(VsoTalk *t, char *err, size_t errlen) {
 static void vso_out_close(VsoTalk *t) { if (t->has) { vso_file_close(&t->out); vso_plan_free(&t->plan); t->has = 0; } }
 /* May this client have or replace a file as it is, byte by byte? Not one with rights of its own (db.h, 7), unless it has all of them: a few rights would be all of them otherwise. The files
  * beside a database count as the database: its programs hold the rights, its log has the last changes */
-static int vso_whole(const VsoTalk *t, const char *path, char *err, size_t errlen) {
+static int vso_whole(const VsoTalk *t, const char *path, uint32_t need, char *err, size_t errlen) {      /* need: of the permissions of a user, on all of the file */
     char who[72];
+    uint32_t whole = 0;
+    if (t->may.text && ((void)vso_rights(t, path, 0, &whole), need & ~whole)) return vu_fail(err, errlen, VU_E_PERM, need == RG_SELECT ? "this user may not read all of this file" : "this user may not change all of this file");
     snprintf(who, sizeof who, "key:%.64s", vso_link_peer(t->l));
     int rc = vdb_whole_file(path, who, err, errlen);
-    const size_t n = strlen(path);
-    char *p = vu_dup(path, n), *at = NULL;
-    if (n > 6 && !strcmp(p + n - 6, ".qvcol")) { memcpy(p + n - 6, ".vcol", 6); at = p; }
-    else for (char *q = strstr(p, ".vcol"); q; q = strstr(q + 1, ".vcol")) if (q[5] == '.' && !strchr(q, '/') && !strchr(q, '\\')) { q[5] = 0; at = p; break; }
+    char *at = vso_base(path);
     if (!rc && at) rc = vdb_whole_file(at, who, err, errlen);
-    free(p);
+    free(at);
     return rc;
 }
 static int vso_on_give(VsoTalk *t, const uint8_t *want, uint64_t n, char *err, size_t errlen) {
@@ -166,7 +199,7 @@ static int vso_on_plan(VsoTalk *t, int at_once, char *err, size_t errlen) {
     WJBuf o = {NULL, 0, 0};
     vso_out_close(t);
     int rc = vso_path(t->may.root, (const char *)t->in.p, (size_t)t->in.n, 0, &path, err, errlen);
-    if (!rc) rc = vso_whole(t, path, err, errlen);
+    if (!rc) rc = vso_whole(t, path, RG_SELECT, err, errlen);
     if (!rc) {
         vso_tick_begin(&tick, t->l, v9_stat(path, &st) ? 0 : (uint64_t)st.st_size);
         for (int k = 0; k < 5; k++) {                                 /* its first change alters the prefix of a file: then the plan is made once more, of the new state */
@@ -254,7 +287,7 @@ static int vso_on_send(VsoTalk *t, uint64_t size, char *err, size_t errlen) {
     const uint64_t ntext = t->in.n - 19 - n;
     int rc = vso_path(t->may.root, (const char *)q + 19, n, 0, &path, err, errlen);
     if (!rc && size > most) rc = vu_fail(err, errlen, VU_E_LIMIT, "files of more than %llu bytes are not taken here", VU_U(most));
-    if (!rc) rc = vso_whole(t, path, err, errlen);
+    if (!rc) rc = vso_whole(t, path, RG_ALL, err, errlen);
     if (!rc) rc = vso_part_take(t, q, path, &p, err, errlen);
     if (rc) { free(path); return VSO_TOLD(rc); }
     sha256(text, ntext, id);
@@ -282,7 +315,7 @@ static int vso_on_send(VsoTalk *t, uint64_t size, char *err, size_t errlen) {
     }
     const uint64_t moved = p->take.moved - before;
     vso_tick_begin(&tick, t->l, size);
-    if (!(rc = vso_target_ok(path, mode, err, errlen)) && !(rc = vso_whole(t, path, err, errlen))) rc = vso_take_end(&p->take, mode, 1, err, errlen);
+    if (!(rc = vso_target_ok(path, mode, err, errlen)) && !(rc = vso_whole(t, path, RG_ALL, err, errlen))) rc = vso_take_end(&p->take, mode, 1, err, errlen);
     vso_tick_end(&tick);
     free(path);
     if (rc) { vso_part_free(t->s, p); return VSO_TOLD(rc); }
@@ -298,7 +331,7 @@ static int vso_on_read(VsoTalk *t, uint64_t off, char *err, size_t errlen) {
     if (t->in.n < 37) return vso_say_no(t->l, VU_E_ARG, "invalid question");
     memcpy(&n, t->in.p, 4);
     int rc = n > VSO_READ_MOST ? vu_fail(err, errlen, VU_E_LIMIT, "too much at once") : vso_path(t->may.root, (const char *)t->in.p + 36, (size_t)t->in.n - 36, 0, &path, err, errlen);
-    if (!rc) rc = vso_whole(t, path, err, errlen);
+    if (!rc) rc = vso_whole(t, path, RG_SELECT, err, errlen);
     if (!rc) rc = vso_file_open(&f, path, 0, err, errlen);
     if (!rc && strcmp(f.etag, t->clean)) {                            /* asked once for every state of the file */
         char no[300];
@@ -325,21 +358,25 @@ static const struct { const char *op; int w, to; } vso_ops[] = {
 static int vso_task(const VsoTalk *t, WJBuf *o, char *err, size_t errlen) {
     WJDoc d;
     char *path = NULL, *to = NULL;
-    int rc = VU_OK, k = 0;
+    int rc = VU_OK, k = 0, own;
     const int nops = (int)(sizeof vso_ops / sizeof *vso_ops);
     wj_init(&d);
     const int64_t x = wj_parse(&d, t->in.p, t->in.n), op = x < 0 ? -1 : ov_get(&d, x, "op"), p = x < 0 ? -1 : ov_get(&d, x, "path"), q = x < 0 ? -1 : ov_get(&d, x, "to");
     while (k < nops && !(op >= 0 && ov_is(&d, op, vso_ops[k].op))) k++;
+    own = k < nops && (!strcmp(vso_ops[k].op, "sql") || !strcmp(vso_ops[k].op, "doc") || !strcmp(vso_ops[k].op, "blocks") || !strcmp(vso_ops[k].op, "key") || !strcmp(vso_ops[k].op, "step"));      /* those five ask for the rights themselves */
     if (x < 0 || d.node[x].t != WJ_OBJ) rc = vu_fail(err, errlen, VU_E_ARG, "a task is a JSON object");
     else if (k == nops) rc = vu_fail(err, errlen, VU_E_PERM, "this is no task that can be asked for over the network");
+    else if (own && t->may.text) {}
     else if (vso_ops[k].w && !t->may.w) rc = vu_fail(err, errlen, VU_E_PERM, "this key may not change anything here");
     else if (!vso_ops[k].w && !t->may.r) rc = vu_fail(err, errlen, VU_E_PERM, "this key may not read here");
+    if (rc) {}
     else if (p < 0 || d.node[p].t != WJ_STR) rc = vu_fail(err, errlen, VU_E_ARG, "'path' is not given");
     else if (vso_ops[k].to && (q < 0 || d.node[q].t != WJ_STR)) rc = vu_fail(err, errlen, VU_E_ARG, "'to' is not given");
     if (!rc) rc = vso_path(t->may.root, (const char *)d.text + d.node[p].v.s.a, (size_t)d.node[p].v.s.b, 0, &path, err, errlen);
     if (!rc && vso_ops[k].to) rc = vso_path(t->may.root, (const char *)d.text + d.node[q].v.s.a, (size_t)d.node[q].v.s.b, 0, &to, err, errlen);
-    if (!rc && strcmp(vso_ops[k].op, "sql") && strcmp(vso_ops[k].op, "doc") && strcmp(vso_ops[k].op, "blocks") && strcmp(vso_ops[k].op, "key") && strcmp(vso_ops[k].op, "step")) rc = vso_whole(t, path, err, errlen);      /* those five ask for the rights themselves */
-    if (!rc && to) rc = vso_whole(t, to, err, errlen);
+    if (!rc && !own) rc = vso_whole(t, path, vso_ops[k].w && !vso_ops[k].to ? RG_ALL : RG_SELECT, err, errlen);
+    if (!rc && own && !vso_sees(t, path, 0)) rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there");
+    if (!rc && to) rc = vso_whole(t, to, RG_ALL, err, errlen);
     if (!rc && to && vu_exists(to) > 0) rc = vso_target_ok(to, VU_REPLACE, err, errlen);      /* whether it may be replaced at all is for the task to say */
     if (!rc) {
         WJBuf all = {NULL, 0, 0};
@@ -348,7 +385,9 @@ static int vso_task(const VsoTalk *t, WJBuf *o, char *err, size_t errlen) {
         vu_s(o, ",\"path\":"); wj_quote((const uint8_t *)path, strlen(path), 0, o);
         if (to) { vu_s(o, ",\"to\":"); wj_quote((const uint8_t *)to, strlen(to), 0, o); }
         if (strcmp(vso_ops[k].op, "rename_column")) vu_s(o, ",\"from\":null");
-        vu_f(o, ",\"password\":null,\"next\":false,\"first\":false,\"priority\":0,\"as\":\"key:%.64s\",\"guard\":%d}", vso_link_peer(t->l), t->may.w ? 1 : 3);
+        vu_f(o, ",\"password\":null,\"next\":false,\"first\":false,\"priority\":0,\"as\":\"key:%.64s\",\"guard\":%d", vso_link_peer(t->l), t->may.w ? 1 : 3);
+        if (own && t->may.text) { vu_s(o, ",\"cap\":"); vu_q(o, t->may.text); }
+        vu_s(o, "}");
         free(all.p);
     }
     free(path); free(to);
@@ -407,7 +446,7 @@ static int64_t vso_copy_write(void *ctx, const void *p, size_t n) { return vso_l
 static int vso_on_follow(VsoTalk *t, char *err, size_t errlen) {     /* the connection belongs to the copy from here on */
     char *path = NULL;
     int rc = vso_path(t->may.root, (const char *)t->in.p, (size_t)t->in.n, 0, &path, err, errlen);
-    if (!rc) rc = vso_whole(t, path, err, errlen);
+    if (!rc) rc = vso_whole(t, path, RG_SELECT, err, errlen);
     Vrep *v = rc ? NULL : vso_copy_of(t->s, path, err, errlen, &rc);
     free(path);
     if (!v) return VSO_TOLD(rc);
@@ -454,7 +493,7 @@ static void vso_talk(VsoTalk *t) {
         if (sys_mono_ms() - t->looked >= 2000) {
             VsoMay now;
             if (vso_may(t->s, vso_link_peer(t->l), &now, err, sizeof err)) { (void)vso_say_no(t->l, VU_E_PERM, "this server does not let this key in any more"); break; }
-            free(t->may.root);
+            vso_may_free(&t->may);
             t->may = now; t->looked = sys_mono_ms();
         }
         const int needs = m.kind == VSO_M_PING || m.kind == VSO_M_WORK ? 1 : m.kind == VSO_M_SEND ? t->may.u : m.kind == VSO_M_FOLLOW ? t->may.f : t->may.r;
@@ -511,7 +550,8 @@ static void *vso_thread(void *x) {
     else if (bad) vso_tell(s, "%s was turned away: %s", t.who, *err ? err : "no memory"); else vso_talk(&t);
     vso_out_close(&t);
     vso_link_close(t.l);
-    free(t.may.root); free(t.in.p);
+    vso_may_free(&t.may); free(t.in.p);
+    OPENSSL_thread_stop();
     pthread_mutex_lock(&s->mu);
     s->n--;
     pthread_cond_broadcast(&s->gone);
@@ -528,7 +568,7 @@ int vso_serve(const VsoServe *o, char *err, size_t errlen) {
     uint32_t n = 0;
     int rc;
     memset(&s, 0, sizeof s);
-    if (!o || !o->folder || !o->key || !o->list || !o->stop) return vu_fail(err, errlen, VU_E_ARG, "a server needs a folder, a private key, the list of those it lets in, and a way to stop it");
+    if (!o || !o->folder || !o->key || (!o->list && !o->users) || !o->stop) return vu_fail(err, errlen, VU_E_ARG, "a server needs a folder, a private key, the list of those it lets in, and a way to stop it");
     if (o->key->kind != VSL_PRIVATE) return vu_fail(err, errlen, VU_E_ARG, "a server needs a private key (vcol keygen NAME --pq)");
     if (!v9_realpath(o->folder, full) || v9_stat(full, &st)) return VU_SYS(o->folder);
     if (!V9_ISDIR(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a folder", o->folder);
@@ -538,8 +578,10 @@ int vso_serve(const VsoServe *o, char *err, size_t errlen) {
     for (size_t k = strlen(full); k > 1 && full[k - 1] == '/'; k--) full[k - 1] = 0;
     if (!strcmp(full, "/")) return vu_fail(err, errlen, VU_E_ARG, "the whole disk is not served: name a folder");
     s.o = o; s.root = full;
-    rc = vso_may(&s, "", &m, err, errlen);                           /* mistakes in the list are told now, not when somebody comes */
-    if (rc != VU_E_PERM || strcmp(err, "this key is not on the list")) return rc ? rc : VU_E_DATA;
+    if (!o->users) {
+        rc = vso_may(&s, "", &m, err, errlen);                       /* mistakes in the list are told now, not when somebody comes */
+        if (rc != VU_E_PERM || strcmp(err, "this key is not on the list")) return rc ? rc : VU_E_DATA;
+    }
     err[0] = 0;
     if ((rc = vso_tcp_listen(o->address ? o->address : VSO_HERE, fd, &n, err, errlen))) return rc;
     pthread_mutex_init(&s.mu, NULL); pthread_cond_init(&s.gone, NULL);

@@ -48,7 +48,7 @@ void vso_link_close(void *link);
 
 /* ================================================================ 2. the server */
 
-/* the list, one client a line; what stands behind # is a remark:
+/* the list, one client a line (or the file of users: VsoServe.users); what stands behind # is a remark:
  *     FINGERPRINT RIGHTS [FOLDER]        3f..e1 rw sales        only the folder sales of the one that is served
  * RIGHTS: r read (list, get, tasks that change nothing), w change (tasks), u send files, f follow a database as a live copy,
  *     p programs: from the database app also change, approve and run the programs and commands that stand in the files (only together with w). What is approved is approved for this account of the server,
@@ -59,7 +59,9 @@ typedef struct {
     const char *address;                                              /* NULL: VSO_HERE, this machine only */
     const char *folder;                                               /* only names .vcol .vcolx .lku .sig in it are seen; no links, no hidden names */
     const VslKey *key;
-    const char *list;
+    const char *list;                                                 /* or NULL, when there are users */
+    struct VucStore *users;                                           /* utils/users/ucred.h: who has the key of a user (net_key) comes in, and may do what the permissions of the user say, up to single tables. Without a
+                                                                         right on all of a file no whole file goes out or in, only commands: sql, doc, key, step, blocks. Stays the caller's */
     uint32_t most;                                                    /* connections, 0: 256 */
     uint64_t file_most;                                               /* of a file that is sent here, 0: 1 TiB */
     const volatile int *stop;                                         /* not 0: it ends; what has begun is finished */

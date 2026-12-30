@@ -12,6 +12,13 @@
  *    threads of the program that makes the change: only the one that called vun_begin and those that work for it (w5_map, tasks that it starts) see the file as it is, and only they may write to it
  *    (EBUSY for all others). So a change ends in the thread in which it began. Versions of Vcol that know no journals refuse the file as long as the change is open: its last bytes are no end.
  *
+ * 4. FILES THAT ARE ENCRYPTED WHERE THEY STAND (protected). After vfi_guard(path, key) this process reads and writes the database file `path`, and everything whose name begins with its name and a dot
+ *    (WAL, log, comments, temporary files) or that holds its programs (.qvcol), through AES-256-XTS in pieces of 512 bytes. In front of each file stand 512 bytes that say so ("VCOLPROT") and hold
+ *    a random number from which, with the key, the keys of this file are made; sizes and places are given without them. Behind them stand as many bytes as before in the same order, so that locks, appending and the order of writes stay as they are. It is what encryption of a whole disk does, for single files, and it promises the same: who reads the disk learns nothing
+ *    but sizes and which places changed. It does not find changes by somebody else; for that there are seals. A file without this head is read as it is, also when its name is guarded. Other programs, also of the same account, see no Vcol file.
+ *    The last bytes of a file, when it does not end at a multiple of 16, are covered by a key stream of their place. Two processes with the key may use such a file at once, but one that reads just those
+ *    last bytes while another one appends can get wrong ones; the checksums of Vcol find that, and the read fails.
+ *
  * Internal, not installed. */
 #ifndef VCOL_VFILE_H
 #define VCOL_VFILE_H
@@ -37,6 +44,14 @@ void vfi_clean(char *text);                                            /* a mess
 int vfi_stat(const char *path, V9Stat *st);                            /* v9_stat for both kinds. The modules of vcol.c say v9_stat */
 const char *vfi_why(void);                                             /* why the last read of this thread failed, "": as errno says */
 void vfi_why_set(const char *text);
+
+#define VFI_KEY 96                                                    /* two keys of XTS and one for the last bytes, all of them random */
+int vfi_guard(const char *path, const uint8_t key[VFI_KEY]);           /* from now on, until the process ends. 0, or -1 with errno */
+void vfi_guard_off(const char *path);                                  /* it is an ordinary file (again) */
+int vfi_guarded(const char *path);                                     /* 1: this name is read and written that way */
+int vfi_protected(const char *path, const uint8_t *key);               /* 1: encrypted with this key (NULL: with any); 0: an ordinary Vcol file; 2: neither, or another key; -1: errno */
+/* `to`, which must not exist, becomes path encrypted (on) or decrypted, and is on the disk. 0, or -1 with errno */
+int vfi_recode(const char *path, const char *to, const uint8_t key[VFI_KEY], int on);
 
 typedef struct VunChange VunChange;
 /* master: the file by whose name the change is found again. One change at a time in a process. VU_E_BUSY: another program is changing it so. What a dead one left is taken back first */

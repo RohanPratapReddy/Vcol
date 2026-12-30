@@ -13,6 +13,7 @@ typedef struct StRun {
     struct StRun *next; char id[33], *file, *ident, *user, *text; pthread_cond_t c; Vdb *d; StCmd *cmd; uint32_t n, at, rows; StBreak *brk; uint32_t nbrk;
     int refs, over, paused, go, trial, mode, deep, wait, once; volatile int stop, hold; const char *why; char *stored, *bad; uint64_t rev, seq; double until, ended; WJBuf calls, left;      /* stored: the commands of this text of the .qvcol, for real (text.c), as it was at rev; bad: why it could not run at all. mode, deep: how far it goes; wait: it stands still before the first command; once: the last of brk is only for this time; hold: somebody wants it to stand still */
     const void *lf; uint32_t lpc;                                     /* of its thread: the last step */
+    int64_t capu;                                                     /* Vdb.capu of who began it: nobody else finds it */
 } StRun;
 static struct { pthread_mutex_t mu; StRun *v; uint32_t n; } st = {PTHREAD_MUTEX_INITIALIZER, NULL, 0};
 
@@ -150,11 +151,11 @@ static int st_start(Vdb *d, const WJDoc *j, int64_t x, StRun **out, char *err, s
     pthread_cond_init(&s->c, NULL); s->refs = 1; s->text = text; s->rows = (uint32_t)(most < 0 ? 0 : most > 100000 ? 100000 : most); s->trial = st_flag(j, x, "trial", 1); s->wait = st_flag(j, x, "pause", 0); s->mode = SM_GO; s->n = a.n; s->cmd = (StCmd *)edit_xcalloc(((size_t)a.n + 1) * sizeof *s->cmd);
     for (uint32_t k = 0; k < a.n; k++) { StCmd *c = &s->cmd[k]; tl_goto(&p, a.c[k].from); c->from = a.c[k].from; c->end = a.c[k].end; c->what = a.c[k].what; c->line = p.line; c->col = p.col; c->len = tl_chars(text, a.c[k].from, a.c[k].end); c->kind = v9_strdup(a.c[k].kind); }
     tl_cmds_free(&a); if (stored) rc = tx_plan(d, j, x, s, err, errlen);
-    s->file = v9_strdup(d->file); s->ident = d->ident ? v9_strdup(d->ident) : NULL; s->user = d->user ? v9_strdup(d->user) : NULL;
+    s->file = v9_strdup(d->file); s->ident = d->ident ? v9_strdup(d->ident) : NULL; s->user = d->user ? v9_strdup(d->user) : NULL; s->capu = d->capu;
     if (!rc && v9_random_bytes(id, 16)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes"); else if (!rc) qv_hex(id, 16, s->id);
     if (!rc) rc = st_breaks(j, ov_get(j, x, "breaks"), &s->brk, &s->nbrk, err, errlen);
     if (!rc && !(rc = vdb_open(d->file, &o, &s->d, err, errlen))) {
-        s->d->no_files = d->no_files; s->d->page = d->page; s->d->mem_max = d->mem_max; if (d->ident) s->d->ident = v9_strdup(d->ident); if (d->user) s->d->user = v9_strdup(d->user);
+        s->d->no_files = d->no_files; s->d->page = d->page; s->d->mem_max = d->mem_max; s->d->cap = rg_cap_hold(d->cap); s->d->capu = d->capu; if (d->ident) s->d->ident = v9_strdup(d->ident); if (d->user) s->d->user = v9_strdup(d->user);
         if (use || d->use) rc = vdb_use(s->d, use ? use : d->use, err, errlen);
         if (rc) { char e[300]; vdb_close(s->d, e, sizeof e); s->d = NULL; }
     }
@@ -185,7 +186,7 @@ int vdb_code_step(Vdb *d, const char *ask, WJBuf *o, char *err, size_t errlen) {
     if (!what) { rc = st_start(d, &j, x, &s, err, errlen); if (!rc) pthread_mutex_lock(&st.mu); }
     else {
         char *id = vj_dup(&j, ov_get(&j, x, "run")); pthread_mutex_lock(&st.mu);
-        for (StRun *v = st.v; v && id; v = v->next) if (!strcmp(v->id, id) && !strcmp(v->file, d->file) && st_same(v->ident, d->ident) && st_same(v->user, d->user)) s = v;
+        for (StRun *v = st.v; v && id; v = v->next) if (!strcmp(v->id, id) && !strcmp(v->file, d->file) && st_same(v->ident, d->ident) && st_same(v->user, d->user) && v->capu == d->capu) s = v;
         free(id); if (s) s->refs++; else { pthread_mutex_unlock(&st.mu); rc = vu_fail(err, errlen, VU_E_NOTFOUND, "there is no such run: it was ended, or its results are too old"); }
     }
     if (rc) { wj_free(&j); vt_code = 0; return rc; }

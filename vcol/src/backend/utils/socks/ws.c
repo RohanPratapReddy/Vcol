@@ -5,7 +5,7 @@
 #define WSK_ROOM 10                                                   /* so many bytes stand free before a message, for the head of its frame: it goes out without a copy */
 
 /* ---- the head of a request */
-typedef struct { char method[8], path[256], host[128], origin[256], key[32], protocol[64]; int upgrade, version; } WskAsk;
+typedef struct { char method[8], path[4096], host[128], origin[256], key[32], protocol[64]; int upgrade, version; } WskAsk;
 static int wsk_has(const char *v, size_t n, const char *word) {       /* one of the words between commas */
     const size_t m = strlen(word);
     for (size_t k = 0; k < n;) {

@@ -116,12 +116,12 @@ static Wap *wap_host_new(const char *root) {
     return a;
 }
 static int wap_host(VsoTalk *t, uint64_t version, char *err, size_t errlen) {      /* the connection belongs to the app from here on */
-    VsoServer *s = t->s; VsoMsg m; WJBuf in = {NULL, 0, 0}, o = {NULL, 0, 0}; int known = 1; uint64_t looked = sys_mono_ms();
+    VsoServer *s = t->s; VsoMsg m; WJBuf in = {NULL, 0, 0}, o = {NULL, 0, 0}; int known = 1, works = 1; uint64_t looked = sys_mono_ms();
     if (!version) return vso_say_no(t->l, VU_E_UNSUPPORTED, "this server has another version of Vcol");
     if (t->in.n != 16) return vso_say_no(t->l, VU_E_ARG, "invalid question");
     pthread_mutex_lock(&s->mu); if (!s->app) s->app = wap_host_new(s->root); Wap *const a = s->app; pthread_mutex_unlock(&s->mu);
     if (!a) return vso_say_no(t->l, VU_E_OTHER, "no random numbers");
-    WapConn *c = (WapConn *)edit_xcalloc(sizeof *c); c->a = a; c->l = t->l; c->fd = t->l->fd; c->may = t->may.w; c->prog = t->may.p; c->root = t->may.root;
+    WapConn *c = (WapConn *)edit_xcalloc(sizeof *c); c->a = a; c->l = t->l; c->fd = t->l->fd; c->may = t->may.w; c->prog = t->may.p; c->root = t->may.root; c->text = t->may.text;
     snprintf(c->who, sizeof c->who, "key:%.64s", vso_link_peer(t->l)); memcpy(c->token, t->in.p, 16); pthread_mutex_init(&c->lm, NULL);
     pthread_mutex_lock(&a->em); c->next = a->conn; a->conn = c; pthread_mutex_unlock(&a->em);
     vso_tell(s, "%s: the app", t->who);
@@ -132,9 +132,9 @@ static int wap_host(VsoTalk *t, uint64_t version, char *err, size_t errlen) {   
     while (!rc && !vso_is_stop(s)) {
         const uint64_t at = sys_mono_ms();
         if (at - looked >= 1000) {                                    /* with other rights it has to come again */
-            VsoMay now; const int gone = vso_may(s, vso_link_peer(t->l), &now, err, errlen), other = gone || now.w != t->may.w || now.r != t->may.r || now.p != t->may.p || strcmp(now.root, t->may.root);
-            if (!gone) free(now.root);
-            looked = at; if (other) break;
+            VsoMay now; const int gone = vso_may(s, vso_link_peer(t->l), &now, err, errlen), other = gone || now.w != t->may.w || now.r != t->may.r || now.p != t->may.p || strcmp(now.root, t->may.root) || strcmp(now.text ? now.text : "", t->may.text ? t->may.text : "");
+            if (!gone) vso_may_free(&now);
+            looked = at; if (other) { works = !t->may.text; break; }      /* the long work of a user asked for its rights when it began */
         }
         if (!t->l->left) {
             const int r = vso_link_next(t->l, at + 1000);
@@ -151,7 +151,7 @@ static int wap_host(VsoTalk *t, uint64_t version, char *err, size_t errlen) {   
     }
     pthread_mutex_lock(&c->lm); c->broken = 1; pthread_mutex_unlock(&c->lm);
     wap_work_let_go(c);
-    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) wap_file_leave(c->file[k]);
+    for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k]) wap_file_leave_as(c->file[k], works ? 1 : 2);
     pthread_mutex_lock(&a->em); for (WapConn **p = &a->conn; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; } pthread_mutex_unlock(&a->em);
     wap_note_drop(c->note); pthread_mutex_destroy(&c->lm); free(c); free(in.p); free(o.p);
     return -1;
