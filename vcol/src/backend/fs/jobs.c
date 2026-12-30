@@ -127,7 +127,7 @@ static int fsj_fill(Vfs *v, FsPlan *p, const FsFill *f, VfsReport *o, char *err,
         memset(&r, 0, sizeof r);
         r.id = r.file = l[0].blob; r.size = all; r.p = list.p; r.n = list.n;      /* a file that only stands here, to read them one after the other */
         buf = (uint8_t *)box_xmalloc((size_t)all);
-        if (!(rc = fsc_read(v, &r, 0, buf, all, err, errlen)) && !(rc = fsc_blob_new(v, buf, (uint32_t)all, &b, err, errlen))) {
+        if (!(rc = fsc_read(v, &r, 0, buf, all, err, errlen)) && !(rc = fsc_blob_new(v, 0, buf, (uint32_t)all, &b, err, errlen))) {
             for (uint64_t k = 0; k < rows.n && !rc; k++) {
                 FsRow *z;
                 FsList w = {0};

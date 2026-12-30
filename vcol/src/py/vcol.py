@@ -1837,6 +1837,7 @@ __all__ = [
     "config",
     "package",
     "nested",
+    "autosave",
     "excel",
     "partitions",
     "tables",
@@ -2153,6 +2154,16 @@ def nested(do, path=None, place=None, **options):
     until ("close", name=..). Places can stand behind each other: "2026/sales.vcol::notes.file[3]". Answers: vcol/src/backend/utils/nested/nested.h. It waits."""
     ask = {"do": do, "path": path, "place": place, **options}
     return work("nested", command={k: v for k, v in ask.items() if v is not None}).result()
+
+
+def autosave(path=None, do=None, after=None, every=None):
+    """When changes that wait in memory are saved: where a file system is mounted, and in the app. path: a file; without it the default for all that have no times of their own.
+
+    autosave("shop.vcol"): how it is; autosave("shop.vcol", "on"), "off", "reset" (the default again); autosave("shop.vcol", after=5, every=120): seconds, 0 switches this one off, one second is the least.
+    -> {"on", "after_ms", "every_ms", "own", "kept": "file" (they go with the file), "account" or "default", "path"}. An open transaction is never committed by it. See vcol/src/backend/utils/autosave/autosave.h. It waits."""
+    ms = {k: int(round(v * 1000)) for k, v in (("after_ms", after), ("every_ms", every)) if v is not None}
+    ask = {"do": do or ("set" if ms else "show"), **({} if path is None else {"path": os.fspath(path)}), **ms}
+    return work("autosave", command=ask).result()
 
 
 def excel(do, path=None, **options):

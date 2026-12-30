@@ -58,7 +58,9 @@ int vmt_entry(Vmt *m, VmtHandle *h, uint64_t k, VmtEntry *out, char *err, size_t
 int vmt_attr_get(Vmt *m, uint64_t no, const char *name, uint8_t *out, uint64_t cap, uint64_t *n, char *err, size_t errlen);
 int vmt_attr_set(Vmt *m, uint64_t no, const char *name, const uint8_t *p, uint64_t n, int must, char *err, size_t errlen);      /* p NULL: it goes. must 1: only a new one, 2: only one that is there */
 int vmt_attr_list(Vmt *m, uint64_t no, int (*each)(void *who, const char *name, const uint8_t *p, uint64_t n), void *who, char *err, size_t errlen);
-void vmt_tick(Vmt *m, uint64_t older_ms);                             /* writes what has waited so long */
+void vmt_tick(Vmt *m, uint64_t older_ms);                             /* writes what has waited so long, all in one flush */
+void vmt_autosave(Vmt *m);                                            /* to be called about twice in a second: writes what is due by the times of this file (utils/autosave), which may change meanwhile */
+int vmt_times(Vmt *m, uint64_t *after, uint64_t *every);              /* those times in ms, UINT64_MAX: never. 0: none of them. Only on the thread that calls vmt_autosave */
 
 /* ---- nfs.c: the core as an NFS server (version 3) for this computer, which macOS mounts. It is there on Linux as well, so that it can be tested. seen: the path that is mounted, with a secret in it */
 typedef struct Vmn Vmn;

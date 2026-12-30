@@ -19,6 +19,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "sets.c"
 #include "tables.c"
 #include "hist.c"
+#include "autosave.c"
 #include "pages.c"
 #include "config.c"
 #include "pkg.c"
@@ -132,6 +133,7 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
     co_version[] = {{0, "all", CO_FLAG, NULL, "also what this build can do"}, O_END};
 static const COpt co_hist[] = {{0, "most", CO_NUM, "N", "with on: keep at most N entries, the oldest go (0: no limit; without it 65536)"}, {'t', "table", CO_TEXT, "NAME", "only what touched this table"}, {0, "kind", CO_TEXT, "WORD", "only this kind of change: append, update, delete, create, drop, backup .."}, {0, "who", CO_TEXT, "NAME", "only of this person"},
     {0, "from", CO_TEXT, "TIME", "not older than this (UTC)"}, {0, "to", CO_TEXT, "TIME", "not newer than this (UTC)"}, {0, "limit", CO_NUM, "N", "so many entries (100)"}, {0, "skip", CO_NUM, "N", "without the newest N"}, O_END};
+static const COpt co_autosave[] = {{0, "after", CO_TEXT, "TIME", "so long after the last change: 5s, 2m, 1h (a second at least), or off"}, {0, "every", CO_TEXT, "TIME", "so often also while the work goes on, or off"}, O_END};
 static const COpt co_pkg[] = {{0, "part", CO_TEXT, "SIZE", "in parts of this size: 100M, 4G. NAME-1-of-n.pkg.vcol"}, {0, "logs", CO_FLAG, NULL, "also the logs of this account, whole; they say who did what"}, {0, "log", CO_TEXT, "FILE", "this log or audit trail; may be given more than once"},
     {0, "all-logs", CO_FLAG, NULL, "logs and crash reports"}, {0, "no-history", CO_FLAG, NULL, "without the histories"}, {0, "no-versions", CO_FLAG, NULL, "without the versions"}, {0, "repair", CO_NUM, "PCT", "repair bytes, 0 to 50 percent (5)"},
     {0, "as", CO_TEXT, "NAME", "unpack: the file and all that belongs to it get this name"}, O_STRANGER, O_END};
@@ -286,6 +288,13 @@ static const CCmd c_cmds[] = {
         "All but serve need --key and --server. Send files (u) only to and from people whose files you would open: they are read there as your own are.\n"
         "The way the two sides meet is our own and was not examined by others yet: keep it behind a VPN or a firewall when it matters.", co_net, 1, 5, CF_CHANGES, c_net},
     {"history", "Look", "FILE [on|off|state|list]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.", co_hist, 1, 2, 0, c_hist},
+    {"autosave", "Look", "[FILE] [on|off|reset|show]", "when changes that wait are saved", "Changes wait in memory where a file system is mounted, and in the app until they are saved. Without FILE: the default for all files that have no times of their own.\n"
+        "The times of a file go with it, into copies, backups and packages; the default is one of this account.\n\n"
+        "  vcol autosave shop.vcol                 how it is\n"
+        "  vcol autosave shop.vcol --after 5s --every 2m\n"
+        "  vcol autosave shop.vcol off             only when somebody saves, closes or ends it\n"
+        "  vcol autosave shop.vcol reset           the default again\n\n"
+        "What a commit or fsync has confirmed is on the disk in any case. An open transaction is never committed by it.", co_autosave, 0, 2, 0, c_autosave},
     {"config", "Look", "[WHAT] [FOLDER|NAME] [FILE]", "what lies in the Config.vcol of a folder", "Config.vcol holds what belongs to the data beside it: programs, pages, histories, lookup files, signatures and notes. Vcol reads and writes it by itself.\n\n"
         "  vcol config                             what is in it, and which data each file belongs to\n"
         "  vcol config check data                  the checks of each kind; 1 when something is wrong\n"

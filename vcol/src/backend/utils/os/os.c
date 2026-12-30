@@ -215,6 +215,25 @@ static int mark_tail(int fd, uint64_t size, uint32_t *c) {           /* the CRC 
     return 0;
 }
 static int mark_ends(int fd, uint64_t end, int trails) { uint8_t t[8]; return end >= 8 && !fec_read_all(fd, t, 8, end - 8) && (!memcmp(t, "TRLCVCLV", 8) || (!trails && !memcmp(t, "FLCVFCLV", 8)) || !memcmp(t, "5LES5LES", 8)); }
+/* the newest whole trailer behind `size`, 0: none. A mark is never flushed: after a crash of the system the one on the disk can be older than changes that were confirmed since, and the last writer may
+ * have been in the middle of the next one. A trailer is written when all before it is on the disk, so one that is whole is a finished state */
+static uint64_t mark_newer(int fd, uint64_t size, uint64_t raw) {
+    enum { PIECE = 1 << 20 };
+    uint8_t *b = (uint8_t *)edit_xmalloc(PIECE + 72); uint64_t found = 0;
+    for (uint64_t z = raw; !found && z >= size + 72;) {              /* from the end; pieces overlap by one byte less than a trailer */
+        const uint64_t a = z - size > PIECE ? z - PIECE : size; const size_t n = (size_t)(z - a);
+        if (fec_read_all(fd, b, n, a)) break;
+        for (size_t k = n; k >= 72 && !found; k--) {
+            const uint8_t *t = b + k - 72; uint64_t end; uint32_t c;
+            if (t[71] != 'V' || memcmp(t + 64, "TRLCVCLV", 8) || memcmp(t, "VCLT", 4)) continue;
+            memcpy(&end, t + 8, 8); memcpy(&c, t + 60, 4);
+            if (end == a + k && c == (uint32_t)crc32(crc32(0, Z_NULL, 0), t, 60)) found = end;
+        }
+        if (a == size) break;
+        z = a + 71;
+    }
+    free(b); return found;
+}
 /* 1: b names a state of this file, and it is the one to read */
 static int mark_counts(int fd, const uint8_t b[VOS_MARK], uint64_t raw, uint64_t *size) {
     uint64_t seq; uint32_t boot, want, got;
@@ -223,7 +242,10 @@ static int mark_counts(int fd, const uint8_t b[VOS_MARK], uint64_t raw, uint64_t
     const int trails = boot & 1; boot &= ~1u;
     if (boot && boot == mark_boot()) return 1;
     const uint64_t end = w5_fec_logical_end_fd(fd, raw);
-    return end != *size && !mark_ends(fd, end, trails);              /* end: nothing stands behind the state, or only its own repair bytes */
+    if (end == *size || mark_ends(fd, end, trails)) return 0;        /* end: nothing stands behind the state, or only its own repair bytes */
+    const uint64_t newer = mark_newer(fd, *size, end);
+    if (newer) *size = newer;
+    return 1;
 }
 /* where the last finished state of a plain file ends. Nothing waits: a writer that begins meanwhile is seen by the number, and then the mark says where */
 static void plain_end(int fd, const char *path, PlainEnd *e) {
@@ -327,7 +349,7 @@ static void tmp_beside(const char *tmp) {
     errno = e;
 }
 int vos_is_temp(const char *path) {
-    static const char *const kinds[] = {"stage", "stream", "new", "history", "segment", "colgrp", "tmp", "pass0", "pass1", "pass2", "whole", "first", "read", "change"};
+    static const char *const kinds[] = {"stage", "stream", "new", "history", "segment", "colgrp", "tmp", "pass0", "pass1", "pass2", "whole", "first", "read", "change", "part", "tx", "next", "piece"};
     const char *b = path;
     for (const char *p = path; *p; p++) {
 #ifdef _WIN32
@@ -405,10 +427,46 @@ static __thread const volatile int *lock_stop;                       /* a flag o
  * which stays with those who have it open.
  * The extra file is taken away by the last one in line; one that a killed process left is without a lock, and the next one uses it */
 enum { LK_OK, LK_SYS, LK_BUSY, LK_STOP };
+/* A writer that is done can give the lock straight to a thread of the same program that waits for it, together with something (db.c: a state that is not published yet). Such a thread stands in the
+ * line like all others; the lock it gets this way was never free in between */
+typedef struct LockTurn { const char *path; int fd; void *with; pthread_cond_t cond; struct LockTurn *next; } LockTurn;      /* fd >= 0: it has it */
+static LockTurn *turn_all; static pthread_mutex_t turn_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread LockTurn *lock_turn;
+static void turn_in(LockTurn *t, const char *path) {
+    memset(t, 0, sizeof *t); t->path = path; t->fd = -1; pthread_cond_init(&t->cond, NULL);
+    pthread_mutex_lock(&turn_mu); LockTurn **p = &turn_all; while (*p) p = &(*p)->next; *p = t; pthread_mutex_unlock(&turn_mu);
+    lock_turn = t;
+}
+static int turn_out(LockTurn *t) {                                    /* -> the lock, or -1: nobody gave it */
+    pthread_mutex_lock(&turn_mu); LockTurn **p = &turn_all; while (*p && *p != t) p = &(*p)->next; if (*p) *p = t->next; pthread_mutex_unlock(&turn_mu);
+    pthread_cond_destroy(&t->cond); lock_turn = NULL;
+    return t->fd;
+}
+static int turn_waits(const char *path) {
+    int n = 0; pthread_mutex_lock(&turn_mu); for (LockTurn *t = turn_all; t; t = t->next) n += t->fd < 0 && !strcmp(t->path, path); pthread_mutex_unlock(&turn_mu); return n;
+}
+static int turn_give(const char *path, int fd, void *with) {          /* 1: the first one that waits has the lock now */
+    int yes = 0; pthread_mutex_lock(&turn_mu);
+    for (LockTurn *t = turn_all; t && !yes; t = t->next) if (t->fd < 0 && !strcmp(t->path, path)) { t->fd = fd; t->with = with; yes = 1; pthread_cond_signal(&t->cond); }
+    pthread_mutex_unlock(&turn_mu); return yes;
+}
+static int turn_come(void) { if (!lock_turn) return 0; pthread_mutex_lock(&turn_mu); const int yes = lock_turn->fd >= 0; pthread_mutex_unlock(&turn_mu); return yes; }
+static void lock_nap(uint64_t ns) {                                  /* sleeps, or until the lock is given */
+    if (lock_turn) {
+        struct timespec t; clock_gettime(CLOCK_REALTIME, &t); ns += (uint64_t)t.tv_nsec; t.tv_sec += (time_t)(ns / 1000000000u); t.tv_nsec = (long)(ns % 1000000000u);
+        pthread_mutex_lock(&turn_mu); if (lock_turn->fd < 0) pthread_cond_timedwait(&lock_turn->cond, &turn_mu, &t); pthread_mutex_unlock(&turn_mu);
+        return;
+    }
+#ifndef _WIN32
+    const struct timespec t = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)}; nanosleep(&t, NULL);
+#else
+    v9_sleep_ms((uint32_t)(ns / 1000000u ? ns / 1000000u : 1));
+#endif
+}
 static int lock_pause(uint32_t tries, double end) {
     if (lock_stop && __atomic_load_n(lock_stop, __ATOMIC_RELAXED)) return LK_STOP;
     if (mono_now() >= end) return LK_BUSY;
-    v9_sleep_ms(tries < 4 ? 1 : 3);
+    lock_nap(tries < 4 ? 1000000u : 3000000u);
     return LK_OK;
 }
 static int lock_soon(uint32_t tries, double end) {                   /* for the first one in line: short steps for the first 20 ms or so, or the lock would lie idle between two writers */
@@ -416,8 +474,7 @@ static int lock_soon(uint32_t tries, double end) {                   /* for the 
     if (tries < 100) {
         if (lock_stop && __atomic_load_n(lock_stop, __ATOMIC_RELAXED)) return LK_STOP;
         if (mono_now() >= end) return LK_BUSY;
-        const struct timespec t = {0, 100000};
-        nanosleep(&t, NULL);
+        lock_nap(100000);
         return LK_OK;
     }
 #endif
@@ -503,7 +560,7 @@ static Beside *beside_all; static uint32_t beside_n;
 static pthread_mutex_t lock_mu = PTHREAD_MUTEX_INITIALIZER;          /* never held while a file is touched */
 static void *lock_more(void *p, size_t n) { void *q = realloc(p, n); if (!q) { fputs("vcol: out of memory\n", stderr); abort(); } return q; }
 #ifndef _WIN32
-static void lock_forked(void) { pthread_mutex_init(&lock_mu, NULL); lock_nall = beside_n = 0; }      /* locks and handles belong to the parent, and so does the clearing away */
+static void lock_forked(void) { pthread_mutex_init(&lock_mu, NULL); lock_nall = beside_n = 0; pthread_mutex_init(&turn_mu, NULL); turn_all = NULL; lock_turn = NULL; }      /* locks and handles belong to the parent, and so does the clearing away */
 static void lock_watch(void) { pthread_atfork(NULL, NULL, lock_forked); }
 static pthread_once_t lock_once = PTHREAD_ONCE_INIT;
 #define LOCK_WATCH() pthread_once(&lock_once, lock_watch)
@@ -638,6 +695,7 @@ static int lock_writers(const char *path, uint32_t most, int *out) {
     Line l;
     int fd = -1, rc = line_join(np, 0, end, &l);
     for (uint32_t k = 0; !rc; k++) {
+        if (turn_come()) break;                                       /* the caller takes it out of the turn */
         const int first = l.fd >= 0 && line_free(l.fd, LINE_AT, l.no);
         if (l.fd < 0 || first) {
             fd = v9_open(lp, (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) | O_BINARY, 0644);
@@ -654,6 +712,7 @@ static int lock_writers(const char *path, uint32_t most, int *out) {
     }
     const int e = errno;
     line_leave(np, &l);
+    if (lock_turn) { const int own = fd; fd = turn_out(lock_turn); if (fd >= 0) rc = LK_OK; else fd = own; }      /* also when the time was up in the same moment */
     if (!rc) lock_is(fd, path);
     free(lp); free(np);
     errno = e; *out = fd;
@@ -844,6 +903,20 @@ static inline int wall(int fd, const void *p, uint64_t n, uint64_t at) {
     return 0;
 }
 
+/* the rights of a new file: those of the file that it is a temporary one of, 0644 for all others (the umask counts as ever) */
+int tmp_rights(const char *path) {
+    int m = 0644;
+#ifndef _WIN32
+    if (!vos_is_temp(path)) return m;
+    char *p = lock_path(path, ""); V9Stat st;
+    while (vos_is_temp(p)) { char *q = strrchr(p, '-'); while (q && q > p && *q != '.') q--; if (!q || q == p) break; *q = 0; }      /* perhaps several times */
+    if (!v9_stat(p, &st) && V9_ISREG(st.st_mode)) m = (int)(st.st_mode & 0666) | 0600;
+    free(p);
+#else
+    (void)path;
+#endif
+    return m;
+}
 static inline char *tmp_name(const char *path, const char *kind) {
     uint8_t r[8];
     if (v9_random_bytes(r, 8)) return NULL;

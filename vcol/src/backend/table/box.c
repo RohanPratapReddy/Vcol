@@ -517,6 +517,7 @@ int w5file_tables(const char *path, W5FileTables *out, char *err, size_t errlen)
 }
 void w5file_tables_free(W5FileTables *t) { for (uint32_t k = 0; k < t->n; k++) free(t->t[k].name); free(t->t); memset(t, 0, sizeof *t); }
 
+static __thread int *box_later;                                      /* where box_list leaves the file instead of flushing the trailer. A state that a power cut can still take away: nobody is told of it before */
 /* the list of the segments at pos and the trailer behind it. tabs: of a file with several tables; every segment says its table then. -> 0, or -1 and errno */
 static int box_list(int fd, uint64_t pos, W5Seg *segs, uint32_t ns, const PtList *tabs, uint32_t ng, uint64_t rows, uint64_t gen, uint64_t prev, uint64_t *list, uint64_t *fin) {
     static const uint8_t zero[8] = {0};
@@ -546,7 +547,9 @@ static int box_list(int fd, uint64_t pos, W5Seg *segs, uint32_t ns, const PtList
     const uint32_t tc = box_crc(t, 60);
     memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
     if (v9_fsync(fd)) return -1;                                         /* the data and the list are on disk before the trailer that makes them visible */
-    if (wall(fd, t, W5BOX_TRAILER, pos) || v9_fsync(fd)) return -1;
+    if (wall(fd, t, W5BOX_TRAILER, pos)) return -1;
+    if (box_later) *box_later = v9_dup(fd);                          /* the caller flushes it when it has given back the lock */
+    if ((!box_later || *box_later < 0) && v9_fsync(fd)) return -1;
     if (list) *list = eoff;
     *fin = end;
     return 0;

@@ -17,6 +17,8 @@
  *   list       path [after most]                        by name, those behind "after". result: [ENTRY]
  *   folder     path [mode perm]                         a new folder
  *   put        path, and text, data64 or the bytes that the call was given                a whole file
+ *   many       entries, and the bytes of all its files one after the other      many in few steps, up to 1,000 or 16 MiB in one commit. entries: [{"path","kind","size","target","letters"}], kind: "file" (as it
+ *                                                       is without), "folder", "link", "" (only the letters of what is there); letters: rwx of Linux as a number. result: {"done"}; an error says how many are in
  *   write      path start, and the same                 a part of a file that is there
  *   read       path [start count]                       result: the bytes themselves
  *   cut        path size

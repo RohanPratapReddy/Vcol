@@ -10,7 +10,12 @@
 #include <fcntl.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 #define U(x) ((unsigned long long)(x))
 #define ROWS 1100000ull
 static uint64_t checks, failed, state = 88172645463325252ull;
@@ -63,20 +68,21 @@ typedef struct { uint64_t n, off[4096], len[4096], hash[4096]; } Pieces;
 static void look(Pieces *p) {                                        /* the pieces of the file and a hash of the bytes of each */
     W5State st; memset(p, 0, sizeof *p);
     if (w5box_state(path, &st, er, sizeof er)) { CHECK(0, "%s", er); return; }
-    const int fd = open(path, O_RDONLY);
+    const int fd = open(path, O_RDONLY | O_BINARY);
     for (uint32_t k = 0; k < st.nseg && k < 4096; k++) if (!st.seg[k].flags) {
         uint8_t *b = malloc(st.seg[k].len); uint64_t h = 1469598103934665603ull;
-        if (pread(fd, b, st.seg[k].len, (off_t)st.seg[k].off) != (ssize_t)st.seg[k].len) CHECK(0, "piece %u cannot be read", k);
+        if (lseek(fd, (off_t)st.seg[k].off, SEEK_SET) < 0 || read(fd, b, st.seg[k].len) != (ssize_t)st.seg[k].len) CHECK(0, "piece %u cannot be read", k);
         for (uint64_t q = 256; q < st.seg[k].len; q++) h = (h ^ b[q]) * 1099511628211ull;      /* not the prefix: the first one carries the generation of the file */
         free(b); p->off[p->n] = st.seg[k].off; p->len[p->n] = st.seg[k].len; p->hash[p->n++] = h;
     }
     close(fd); free(st.seg);
 }
 static uint64_t kept(const Pieces *a, const Pieces *b) { uint64_t n = 0; for (uint64_t k = 0; k < a->n; k++) for (uint64_t q = 0; q < b->n; q++) if (a->hash[k] == b->hash[q] && a->len[k] == b->len[q]) { n++; break; } return n; }
+static int has(const uint8_t *b, size_t n, const void *v) { for (size_t k = 0; k + 8 <= n; k++) if (!memcmp(b + k, v, 8)) return 1; return 0; }
 static int holds(int64_t v) {                                        /* do the bytes of the file have this value? */
-    const int fd = open(path, O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) return -1;
+    const int fd = open(path, O_RDONLY | O_BINARY); struct stat st; if (fd < 0 || fstat(fd, &st)) return -1;
     uint8_t *b = malloc((size_t)st.st_size); const int bad = read(fd, b, (size_t)st.st_size) != (ssize_t)st.st_size; close(fd);
-    const int got = bad ? -1 : memmem(b, (size_t)st.st_size, &v, 8) != NULL; free(b); return got;
+    const int got = bad ? -1 : has(b, (size_t)st.st_size, &v); free(b); return got;
 }
 static Pieces before, after;
 static void basics(void) {
@@ -141,6 +147,7 @@ static void many(uint64_t round) {
     CHECK(!w.fec_pct || w5_fec_pct(path) == w.fec_pct, "round %llu: the error correction is gone", U(round));
     drop(&t);
 }
+#ifndef _WIN32
 /* a child deletes and cleans up without end and is killed: the file is as before or as after one of its steps */
 static void killed(void) {
     unit = unit ? 0 : 16000;
@@ -159,6 +166,9 @@ static void killed(void) {
     }
     printf("killed 14 times, %llu rows deleted before\n", U(moved)); drop(&t);
 }
+#else
+static void killed(void) { puts("  no fork here: nothing is killed"); }
+#endif
 /* nobody says which: random numbers do as well in small blobs. Related columns and long text keep their values, appended rows and joined ones the kind of the table */
 static void decides(void) {
     enum { N = 1000000 }; T t = {0}; W5In in[4]; W5Write w; w5_write_defaults(&w); w.level = 1; w.purge = W5_PURGE_NOW; more(&t, N); in_of(&t, 0, N, in);

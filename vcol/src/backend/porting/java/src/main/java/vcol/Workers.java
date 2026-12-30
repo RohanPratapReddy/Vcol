@@ -53,6 +53,8 @@ public final class Workers {
     /** A Vcol file that lies in another one. what: "info", "verify", "open" (a name that everything that reads takes in this process) or "close"; options: path, place ("files.data[7]"), name:
      *  utils/nested/nested.h. It waits. */
     public static Object nested(String what, Map<String, ?> options) { return asked("nested", what, null, options); }
+    /** When waiting changes are saved, for a file ("path" in options) or as the default. what: "show", "on", "off", "set" or "reset"; "after_ms", "every_ms". See utils/autosave/autosave.h. */
+    public static Object autosave(String what, Map<String, ?> options) { return asked("autosave", what, null, options); }
     private static Object asked(String op, String what, String path, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);
         o.put("do", what);

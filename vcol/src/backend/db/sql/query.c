@@ -3893,6 +3893,12 @@ static int qi_numbers(QRun *r, const QTab *t, uint32_t at, XVal *full, uint64_t 
         const W5Op *o = &d->chg[k].op[q];
         if (strcmp(d->chg[k].db, t->db) || strcmp(d->chg[k].table, t->name) || !o->in) continue;
         int x = is_named(o->in, o->ncols, (const uint8_t *)t->c.f[at].name, t->c.f[at].name_len);
+        if (d->chg[k].gone) {                                        /* its values lie in a file, the largest ones are known */
+            uint32_t z = 0;
+            for (uint32_t y = 0; y < q; y++) if (d->chg[k].op[y].op != W5OP_DELETE) z += d->chg[k].op[y].ncols;
+            if (x >= 0 && d->chg[k].top[z + (uint32_t)x] > top) top = d->chg[k].top[z + (uint32_t)x];
+            continue;
+        }
         if (x < 0 || o->in[x].kind != W5I_NUMBERS) continue;
         W5A a = w5a(o->in[x].values, o->in[x].rows, o->in[x].nw, o->in[x].nk);
         for (uint64_t z = 0; z < o->in[x].rows; z++) { if (o->in[x].valid && !o->in[x].valid[z]) continue; int64_t v = o->in[x].nk == 'u' ? (int64_t)w5a_u(a, z) : w5a_i(a, z); if (v > top) top = v; }
@@ -5108,7 +5114,9 @@ static int qx_one(Vdb *d, const char *sql, const VdbCell *params, uint32_t npara
         if (prog) { uint64_t used = 0; rc = pg_command(r, sql + at, n - at, prog, !rest, &used, s); p.in.at = at + used; }
         else if (!rc && plain) { if (rest || !(rc = qp_alone(sql + at, n - at, err, errlen))) rc = qd_command(r, &p, sql, n, s); if (!rc) rc = tg_flush(d, mark, err, errlen); }
         else if (!rc) {
-            uint32_t had = d->nchg;
+            vd_pack(d);
+            const uint32_t had = d->nchg, floor = d->floor;
+            d->floor = had;
             rc = qr_param(r, params, nparams);
             if (!rc && own && !d->in) rc = vdb_begin(d, change && hard && !p.locks, err, errlen);      /* hard 2: it has begun already, and has its locks on rows */
             int begun = own && d->in;
@@ -5127,6 +5135,7 @@ static int qx_one(Vdb *d, const char *sql, const VdbCell *params, uint32_t npara
                 if (!rc && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT ? 1 : rc == VU_E_EXISTS && qm_ready(&c, with, nwith) ? 2 : 0; }
                 if (d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
             } else if (rc) { vd_cut(d, had); }      /* the command is undone, what was before it stays */
+            d->floor = floor;
         }
     }
     if (rc > 0) rc = VU_E_OTHER;

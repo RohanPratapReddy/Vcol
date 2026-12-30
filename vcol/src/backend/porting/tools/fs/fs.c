@@ -4,7 +4,7 @@
 enum { PFS_MAKE = 1, PFS_OPEN, PFS_CLOSE, PFS_STAT, PFS_LIST, PFS_FOLDER, PFS_PUT, PFS_WRITE, PFS_READ, PFS_CUT, PFS_REMOVE, PFS_MOVE, PFS_LINK, PFS_NAME, PFS_TIME, PFS_ATTRS, PFS_ATTR, PFS_ATTR_SET, PFS_ATTR_REMOVE,
        PFS_VERSIONS, PFS_VERSION_SAVE, PFS_VERSION_READ, PFS_VERSION_RESTORE, PFS_VERSION_DROP, PFS_VERSIONS_KEEP, PFS_PERM, PFS_OWNER, PFS_POLICY, PFS_RULES, PFS_RULE_ADD, PFS_RULE_REMOVE, PFS_WHY,
        PFS_USERS, PFS_USER_ADD, PFS_USER_SUSPEND, PFS_MEMBERS, PFS_MEMBER_ADD, PFS_MEMBER_REMOVE, PFS_TENANTS, PFS_TENANT_ADD, PFS_TENANT_LIMITS, PFS_TENANT_SUSPEND, PFS_TENANT_REMOVE,
-       PFS_LOG, PFS_DATA_FILES, PFS_CHECK, PFS_CLEAN, PFS_JOIN, PFS_ALIKE, PFS_CARE, PFS_CARE_STATE, PFS_CARE_STOP };
+       PFS_LOG, PFS_DATA_FILES, PFS_CHECK, PFS_CLEAN, PFS_JOIN, PFS_ALIKE, PFS_CARE, PFS_CARE_STATE, PFS_CARE_STOP, PFS_MANY };
 typedef struct { const char *name; int what, change, bytes; const char *need; } PfOp;      /* change: the file is opened for writing. bytes: it takes some. need: what has to be there; "file" and "handle" alone are special */
 static const PfOp pf_ops[] = {
     {"make", PFS_MAKE, 1, 0, "file"}, {"open", PFS_OPEN, 1, 0, "file"}, {"close", PFS_CLOSE, 0, 0, "handle"},
@@ -18,10 +18,10 @@ static const PfOp pf_ops[] = {
     {"member_add", PFS_MEMBER_ADD, 1, 0, "member of"}, {"member_remove", PFS_MEMBER_REMOVE, 1, 0, "member of"}, {"tenants", PFS_TENANTS, 0, 0, ""}, {"tenant_add", PFS_TENANT_ADD, 1, 0, "name"},
     {"tenant_limits", PFS_TENANT_LIMITS, 1, 0, "id bytes_most entries_most"}, {"tenant_suspend", PFS_TENANT_SUSPEND, 1, 0, "id suspended"}, {"tenant_remove", PFS_TENANT_REMOVE, 1, 0, "id"},
     {"log", PFS_LOG, 1, 0, ""}, {"data_files", PFS_DATA_FILES, 1, 0, "most"}, {"check", PFS_CHECK, 0, 0, ""}, {"clean", PFS_CLEAN, 1, 0, ""}, {"join", PFS_JOIN, 1, 0, ""}, {"alike", PFS_ALIKE, 1, 0, ""},
-    {"care", PFS_CARE, 0, 0, "file"}, {"care_state", PFS_CARE_STATE, 0, 0, "care"}, {"care_stop", PFS_CARE_STOP, 0, 0, "care"}
+    {"many", PFS_MANY, 1, 1, "entries"}, {"care", PFS_CARE, 0, 0, "file"}, {"care_state", PFS_CARE_STATE, 0, 0, "care"}, {"care_stop", PFS_CARE_STOP, 0, 0, "care"}
 };
 #define PFS_NAMES " do file handle path user read_only wait_ms idle_ms level mode perm after most text data64 start count size all to replace target name mtime_ms no gap_ms owner group policy own_grants" \
-    " principal effect rights reach from_ms to_ms id who kind tenant signin suspended member of bytes_most entries_most what quick care every_s alike join clean check "
+    " principal effect rights reach from_ms to_ms id who kind tenant signin suspended member of bytes_most entries_most what quick care every_s alike join clean check entries "
 
 /* ================================================================ what is open, by number: one that was closed is an error and no crash */
 
@@ -260,6 +260,38 @@ static int pf_remove(Vfs *v, const char *path, uint32_t deep, char *err, size_t 
     }
     return rc ? rc : vfs_remove(v, path, err, errlen);
 }
+/* {"path","kind","size","target","letters"} of each, and the bytes of all files one after the other */
+static int pf_many(LpOpt *o, Vfs *v, const uint8_t *data, uint64_t nd, WJBuf *b, char *err, size_t errlen) {
+    const int64_t x = ov_get(&o->d, o->x, "entries");
+    if (o->d.node[x].t != WJ_ARR) return lp_bad(o, "entries", "a list");
+    const uint32_t n = o->d.node[x].n;
+    VfsItem *it = (VfsItem *)box_xcalloc(((size_t)n + 1) * sizeof *it);
+    uint64_t at = (uint64_t)x + 1, used = 0;
+    uint32_t done = 0;
+    for (uint32_t k = 0; k < n && !o->rc; k++, at = wj_next(&o->d, at)) {
+        if (o->d.node[at].t != WJ_OBJ) { lp_bad(o, "entries", "a list of objects"); break; }
+        if (lp_known(o, (int64_t)at, " path kind size target letters ")) break;
+        const WJNode *path = lp_get(o, (int64_t)at, "path"), *kind = lp_get(o, (int64_t)at, "kind"), *to = lp_get(o, (int64_t)at, "target");
+        const char *w = kind ? lp_node_text(o, kind, "kind") : "file";
+        const uint64_t size = (uint64_t)lp_in(o, (int64_t)at, "size", 0, 0, INT64_MAX);
+        it[k].path = path ? lp_node_text(o, path, "path") : NULL;
+        it[k].letters = (int)lp_in(o, (int64_t)at, "letters", -1, 0, 0777);
+        if (o->rc) break;
+        if (!it[k].path) { lp_bad(o, "path", "in every entry"); break; }
+        while (it[k].kind < 4 && strcmp(w, pf_kind[it[k].kind])) it[k].kind++;
+        if (it[k].kind == 4) { lp_bad(o, "kind", "\"file\", \"folder\", \"link\" or \"\""); break; }
+        if (it[k].kind == VFS_LINK) { const char *t = to ? lp_node_text(o, to, "target") : NULL; if (!t) { lp_bad(o, "target", "there, and a link needs one"); break; } it[k].p = (const uint8_t *)t; it[k].n = strlen(t); }
+        else if (to || (size && it[k].kind != VFS_FILE)) lp_bad(o, to ? "target" : "size", "for this kind");
+        else if (size > nd - used) lp_bad(o, "size", "within the bytes that were given");
+        else if (it[k].kind == VFS_FILE) { it[k].p = data ? data + used : (const uint8_t *)""; it[k].n = size; used += size; }
+    }
+    if (!o->rc && used != nd) lp_bad(o, "size", "all of the bytes that were given: some belong to no file");
+    int rc = o->rc;
+    if (!rc && (rc = vfs_many(v, it, n, &done, err, errlen)) && err && errlen) { char e[600]; snprintf(e, sizeof e, "%s", err); vu_fail(err, errlen, rc, "%u of %u entries are in: %s", done, n, e); }
+    if (!rc) { vu_s(b, "{\"done\":"); vu_f(b, "%u", done); vu_s(b, "}"); }
+    free(it);
+    return rc;
+}
 static int pf_with(LpOpt *o, const PfOp *op, Vfs *v, const void *data, uint64_t nd, WJBuf *b, char *err, size_t errlen) {
     const char *path = lp_text(o, "path"), *to = lp_text(o, "to"), *name = lp_text(o, "name");
     const uint64_t no = pf_n(o, "no"), id = pf_n(o, "id"), most = pf_n(o, "most");
@@ -286,6 +318,7 @@ static int pf_with(LpOpt *o, const PfOp *op, Vfs *v, const void *data, uint64_t 
         free(own);
         return rc;
     }
+    case PFS_MANY: return pf_many(o, v, (const uint8_t *)data, nd, b, err, errlen);
     case PFS_READ: return pf_read(o, v, path, 0, b, err, errlen);
     case PFS_VERSION_READ: return no ? pf_read(o, v, path, no, b, err, errlen) : lp_bad(o, "no", "the number of a version");
     case PFS_CUT: { const uint64_t size = pf_n(o, "size"); return o->rc ? o->rc : vfs_cut(v, path, size, err, errlen); }

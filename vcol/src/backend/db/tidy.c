@@ -26,20 +26,37 @@ static int td_any(VReg *r) {
     return 0;
 }
 /* ---- the task. All of it is under td_mu, which is never held while a file is touched */
-typedef struct TdFile { char *file; uint32_t refs, tries; int waits, running, wanted, no_companion, leased; double due; struct TdFile *next; } TdFile;
+typedef struct TdFile { char *file; uint32_t refs, tries; int waits, running, busy, soon, wanted, no_companion, leased; double due; struct TdFile *next; } TdFile;
 static TdFile *td_all;
 static pthread_mutex_t td_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t td_cv = PTHREAD_COND_INITIALIZER;
 static WkTask *td_task;
+static __thread int cln_small;                                       /* cln_tables: only what is quickly done (utils/cleanup) */
 static int td_state;                                                 /* 0: no task, 1: it is there, 2: it was told to end and somebody waits for that */
 #define TD_SET(v) __atomic_store_n(&td_state, v, __ATOMIC_RELAXED)   /* td_want looks at it without the lock */
 
-static int td_run(const char *file, int no_companion, int leased) {  /* -> 0: nothing waits any more */
+/* busy: the task has the writers' lock, or takes it now: the writers of this program wait for that, and only for that. Not 0: somebody wants to write */
+static int td_gate(void *ctx, int on) {
+    TdFile *f = (TdFile *)ctx; int no = 0;
+    VCOL_LOCK(&td_mu, "old values");
+    if (on && f->wanted) no = 1; else { f->busy = on; if (!on) pthread_cond_broadcast(&td_cv); }
+    VCOL_UNLOCK(&td_mu);
+    return no;
+}
+static int td_run(TdFile *f, const char *file, int no_companion, int leased) {      /* -> 0: nothing waits any more */
     char e[300]; W5Lock l; V9Stat st;
     if (v9_stat(file, &st) || vrep_may_write(file, NULL, 0)) return 0;      /* it was removed: no lock file for it */
     vt_code = 0; vt_wait_ms = 1; vt_no_companion = no_companion; vt_leased = leased;
-    int rc = vt_enter(file, &l, e, sizeof e);
-    if (!rc) rc = vt_leave(&l, cln_tables(e, sizeof e), e, sizeof e);
+    int rc = cln_apart(file, 1, td_gate, f, e, sizeof e);
+    vt_wait_ms = 1;
+    if (!rc) rc = td_gate(f, 1);
+    if (!rc) {
+        cln_small = 1;
+        rc = vt_enter(file, &l, e, sizeof e);
+        if (!rc) rc = vt_leave(&l, cln_tables(e, sizeof e), e, sizeof e);
+        cln_small = 0;
+        td_gate(f, 0);
+    }
     vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; vt_code = 0;
     return rc;
 }
@@ -57,10 +74,10 @@ static int64_t td_step(void *none, char *err, size_t errlen) {       /* one look
         VCOL_UNLOCK(&td_mu);
         return rc;
     }
-    f->running = 1; f->waits = 0;                                    /* f stays while it is running: td_drop waits */
+    f->running = 1; f->waits = f->soon = 0;                          /* f stays while it is running: td_drop waits */
     int no_companion = f->no_companion, leased = f->leased;          /* others may set them as soon as the lock is gone; the name never changes */
     VCOL_UNLOCK(&td_mu);
-    int rc = td_run(f->file, no_companion, leased);
+    int rc = td_run(f, f->file, no_companion, leased);
     VCOL_LOCK(&td_mu, "old values");
     f->running = 0;
     if (!rc) f->tries = 0;
@@ -115,7 +132,9 @@ static void td_note(Vdb *d, int old, uint64_t size) {
         f->refs++; d->idle = f;
     }
     f->no_companion = d->o.no_companion; f->leased = d->leased;
-    f->waits |= old; f->due = mono_now() + wait;
+    f->waits |= old;
+    if (old_many) { f->soon = 1; f->due = mono_now(); } else if (!f->soon) f->due = mono_now() + wait;      /* a file that is never quiet has its turn too */
+    old_many = 0;
     while (td_state == 2) VCOL_COND_WAIT(&td_cv, &td_mu);
     if (td_state) wk_kick(td_task);
     else { TD_SET(1); if (td_start()) TD_SET(0); }                   /* no thread to be had, or the program ends: closing does it */
@@ -128,7 +147,7 @@ static void td_want(Vdb *d, int on) {
     VCOL_LOCK(&td_mu, "old values");
     if (on) {
         for (f = td_all; f && strcmp(f->file, d->file); f = f->next) {}
-        if (f) { f->wanted++; f->refs++; d->wants = f; while (f->running) VCOL_COND_WAIT(&td_cv, &td_mu); }
+        if (f) { f->wanted++; f->refs++; d->wants = f; while (f->busy) VCOL_COND_WAIT(&td_cv, &td_mu); }
     } else { f->wanted--; d->wants = NULL; td_let(f); }
     VCOL_UNLOCK(&td_mu);
 }

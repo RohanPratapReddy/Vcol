@@ -6,7 +6,7 @@ enum { WP_SQL = 1, WP_DOC, WP_READ, WP_COUNT, WP_STAT, WP_VERSIONS, WP_ROWS, WP_
 /* how: who does it. WP_CALL: wk_do_call with op, a WK_. need: P path, L its line, 2 to, f from, k key, q sql, m command, c columns, v version, d rows or from, r rows or start and count; w: it may wait */
 typedef struct { const char *name; int how, op; const char *need; } WpOp;
 static const WpOp wp_ops[] = {
-    {"sql", WP_SQL, 0, "Pqw"}, {"doc", WP_DOC, 0, "Pmw"}, {"key", WP_KEY, 0, "PLw"}, {"step", WP_STEP, 0, "Pw"}, {"blocks", WP_BLOCKS, 0, ""}, {"excel", WP_EXCEL, 0, "w"}, {"partitions", WP_SETS, 0, "Pw"}, {"tables", WP_TABLES, 0, "Pw"}, {"history", WP_HISTORY, 0, "Pw"}, {"dataset", WP_DATASET, 0, "Pw"}, {"config", WP_ASK, 0, "Pw"}, {"package", WP_ASK, 1, "w"}, {"nested", WP_ASK, 2, "w"}, {"read", WP_READ, 0, "P"}, {"count", WP_COUNT, 0, "P"}, {"stat", WP_STAT, 0, "P"}, {"versions", WP_VERSIONS, 0, "P"},
+    {"sql", WP_SQL, 0, "Pqw"}, {"doc", WP_DOC, 0, "Pmw"}, {"key", WP_KEY, 0, "PLw"}, {"step", WP_STEP, 0, "Pw"}, {"blocks", WP_BLOCKS, 0, ""}, {"excel", WP_EXCEL, 0, "w"}, {"partitions", WP_SETS, 0, "Pw"}, {"tables", WP_TABLES, 0, "Pw"}, {"history", WP_HISTORY, 0, "Pw"}, {"dataset", WP_DATASET, 0, "Pw"}, {"config", WP_ASK, 0, "Pw"}, {"package", WP_ASK, 1, "w"}, {"nested", WP_ASK, 2, "w"}, {"autosave", WP_ASK, 3, ""}, {"read", WP_READ, 0, "P"}, {"count", WP_COUNT, 0, "P"}, {"stat", WP_STAT, 0, "P"}, {"versions", WP_VERSIONS, 0, "P"},
     {"check", WP_CALL, WK_CHECK, "P"}, {"verify", WP_CALL, WK_VERIFY, "P"}, {"digest", WP_CALL, WK_DIGEST, "P"},
     {"write", WP_ROWS, WK_WRITE, "PLdw"}, {"append", WP_ROWS, WK_APPEND, "PLdw"}, {"upsert", WP_ROWS, WK_UPSERT, "PLdkw"}, {"delete", WP_CALL, WK_DELETE, "PLrw"},
     {"drop_columns", WP_CALL, WK_DROP_COLUMNS, "PLcw"}, {"rename_column", WP_CALL, WK_RENAME_COLUMN, "PLf2w"}, {"compact", WP_CALL, WK_COMPACT, "PLw"}, {"clean", WP_CALL, WK_CLEAN, "PLw"},
@@ -362,7 +362,7 @@ static int64_t wp_ask(WpTask *e, char *err, size_t errlen) {
     if (!e->data.n) return vu_fail(err, errlen, VU_E_ARG, "'command' is not given: {\"do\": ..}");
     if (e->guard || e->cap) return vu_fail(err, errlen, VU_E_PERM, "this task names files, which is not allowed here");
     wjb_put(&e->data, "", 1); e->data.n--; const char *ask = (const char *)e->data.p;
-    return !e->op->op ? vcol_config(e->path, ask, e->data.n, &e->out, err, errlen) : e->op->op == 1 ? vcol_package(ask, e->data.n, &e->out, err, errlen) : vcol_nested(ask, e->data.n, &e->out, err, errlen);
+    return !e->op->op ? vcol_config(e->path, ask, e->data.n, &e->out, err, errlen) : e->op->op == 3 ? vcol_autosave(ask, e->data.n, &e->out, err, errlen) : e->op->op == 1 ? vcol_package(ask, e->data.n, &e->out, err, errlen) : vcol_nested(ask, e->data.n, &e->out, err, errlen);
 }
 static int64_t wp_excel(WpTask *e, char *err, size_t errlen) {
     if (e->excel == 1) return w5_xlsx_sheets(e->from, &e->out, err, errlen) ? vu_classify(0, err) : 0;

@@ -31,15 +31,17 @@ typedef struct {
 typedef struct { int bits; PCWSTR root; } VmjMapping;
 typedef struct { int flags; UINT32 pool, at_once; VmjMapping *mapping; UINT32 nmapping; } VmjOptions;
 _Static_assert(sizeof(VmjBasic) == 56 && sizeof(VmjInfo) == 344, "layout of ProjFS");
-enum { VMJ_NEW = 4, VMJ_OVER = 8, VMJ_PRE_DELETE = 0x10, VMJ_PRE_RENAME = 0x20, VMJ_PRE_LINK = 0x40, VMJ_RENAMED = 0x80, VMJ_CHANGED = 0x400, VMJ_DELETED = 0x800, VMJ_PRE_FULL = 0x1000 };
+enum { VMJ_OPENED = 2, VMJ_SHUT = 0x200 /* closed as it was */, VMJ_NEW = 4, VMJ_OVER = 8, VMJ_PRE_DELETE = 0x10, VMJ_PRE_RENAME = 0x20, VMJ_PRE_LINK = 0x40, VMJ_RENAMED = 0x80, VMJ_CHANGED = 0x400, VMJ_DELETED = 0x800, VMJ_PRE_FULL = 0x1000 };
 enum { VMJ_RESTART = 1, VMJ_DIRTY = 4, VMJ_FULL = 8, VMJ_TOMB = 0x10 /* Windows remembers that something of ours was deleted */ };
 enum { VMJ_ALLOW = 0x20 /* also files with the mark "read-only" */, VMJ_ALLOW_ALL = 0x27 /* also changed ones and tombs */ };
 #define VMJ_ONCE (32u << 20)                                          /* a changed file of up to so many bytes is one step */
 
 typedef struct VmjList { struct VmjList *next; GUID id; uint64_t folder; wchar_t **name; uint32_t n, cap, at; wchar_t *pattern; } VmjList;
 typedef struct VmjTask { struct VmjTask *next; int what; wchar_t *path, *to; } VmjTask;      /* something that a program has done. what: VMJ_NEW .. */
+typedef struct VmjOpen { struct VmjOpen *next; wchar_t *path; uint32_t n; uint64_t size; int64_t mtime; uint64_t last, since; } VmjOpen;      /* a file that programs have open. size, mtime: as it was taken in or seen last; since: when what waits began, 0: nothing */
 typedef struct {
     int write; wchar_t *root;
+    VmjOpen *open; uint32_t nopen;                                    /* with todo_mu; what the times in it say is only of the thread that takes files in */
     pthread_mutex_t todo_mu; VmjTask *todo, **last; HANDLE more; volatile LONG done;      /* in the order in which it was done; one thread takes it in */
     uint64_t *known; uint32_t nknown, cknown;                         /* pairs of a number and the time of the file as Windows has it. With mu */
     VmjTask *tomb; uint32_t bad; char why[400];                       /* only the thread, and then the end. why: the first thing that went wrong */
@@ -209,6 +211,20 @@ static void vmj_task(Vmj *j, int what, PCWSTR path, PCWSTR to) {
     SetEvent(j->more);
 }
 static void vmj_task_free(VmjTask *t) { free(t->path); free(t->to); free(t); }
+/* Windows tells of a changed file when it is closed. A program that keeps it open for hours would have nothing saved until then, so open files are looked at as well (vmj_saves) */
+#define VMJ_OPEN 4096u                                                /* more of them at once: the rest is taken in when it is closed */
+static void vmj_opened(Vmj *j, PCWSTR path, int more) {              /* more 1: opened once more, -1: closed, 0: it has gone or has another name */
+    pthread_mutex_lock(&j->todo_mu);
+    VmjOpen **p = &j->open; while (*p && _wcsicmp((*p)->path, path)) p = &(*p)->next;
+    if (*p) {
+        VmjOpen *o = *p;
+        if (more > 0) o->n++; else if (!more || !--o->n) { *p = o->next; j->nopen--; free(o->path); free(o); }
+    } else if (more > 0 && j->nopen < VMJ_OPEN) {
+        VmjOpen *o = (VmjOpen *)box_xcalloc(sizeof *o);
+        o->path = (wchar_t *)box_xmalloc((wcslen(path) + 1) * sizeof *o->path); wcscpy(o->path, path); o->n = 1; o->next = j->open; j->open = o; j->nopen++;
+    }
+    pthread_mutex_unlock(&j->todo_mu);
+}
 /* before a change Windows asks, and after it Windows tells. Nothing is read or written here: the program would wait for itself */
 static HRESULT CALLBACK vmj_notify(const VmjCall *c, BOOLEAN folder, int what, PCWSTR to, void *more) {
     Vmj *j = (Vmj *)c->own;
@@ -219,6 +235,12 @@ static HRESULT CALLBACK vmj_notify(const VmjCall *c, BOOLEAN folder, int what, P
     (void)more;
     if (j->closing) return !before || c->pid == GetCurrentProcessId() ? S_OK : no;      /* our own sweep */
     if (!j->write || what == VMJ_PRE_LINK) return before ? no : S_OK;
+    if (from && !folder && c->pid != GetCurrentProcessId()) {
+        if (what & (VMJ_OPENED | VMJ_NEW | VMJ_OVER)) vmj_opened(j, c->path, 1);
+        else if (what & (VMJ_SHUT | VMJ_CHANGED)) vmj_opened(j, c->path, -1);
+        else if (what & (VMJ_DELETED | VMJ_RENAMED)) vmj_opened(j, c->path, 0);
+    }
+    if (what & (VMJ_OPENED | VMJ_SHUT)) return S_OK;
     if (before) {                                                     /* what is not found is new, and has not been taken in yet: it belongs to who made it */
         int rc = VU_OK;
         if (!from) return S_OK;
@@ -430,10 +452,44 @@ static int vmj_moved(Vmj *j, const wchar_t *rel, const wchar_t *to, char *err, s
     free(full);
     return VU_OK;
 }
+/* what programs have written into files that are still open, by the times of autosave. Whether something was written, the file itself says: its entry in the folder is only brought up to date when it is closed */
+static void vmj_saves(Vmj *j) {
+    uint64_t after, every; if (!vmt_times(j->m, &after, &every)) return;
+    pthread_mutex_lock(&j->todo_mu);
+    uint32_t n = 0; wchar_t **all = (wchar_t **)box_xmalloc(((size_t)j->nopen + 1) * sizeof *all);
+    for (VmjOpen *o = j->open; o; o = o->next) { all[n] = (wchar_t *)box_xmalloc((wcslen(o->path) + 1) * sizeof **all); wcscpy(all[n++], o->path); }
+    pthread_mutex_unlock(&j->todo_mu);
+    for (uint32_t k = 0; k < n; k++) {
+        wchar_t *full = vmj_on_disk(j, all[k]); BY_HANDLE_FILE_INFORMATION i; int due = 0, state = 0, is = 0;
+        if (SUCCEEDED(j->State(full, &state)) && state & (VMJ_DIRTY | VMJ_FULL)) {      /* else nobody has written into it, and looking would fetch it */
+            HANDLE f = CreateFileW(full, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) { is = GetFileInformationByHandle(f, &i) != 0; CloseHandle(f); }
+        }
+        free(full);
+        if (is) {
+            const uint64_t size = (uint64_t)i.nFileSizeHigh << 32 | i.nFileSizeLow, now = sys_mono_ms(); const int64_t mtime = vmj_ns(i.ftLastWriteTime);
+            pthread_mutex_lock(&j->todo_mu);
+            VmjOpen *o = j->open; while (o && _wcsicmp(o->path, all[k])) o = o->next;
+            if (o && (o->size != size || o->mtime != mtime)) { o->size = size; o->mtime = mtime; o->last = now; if (!o->since) o->since = now ? now : 1; }
+            if (o && o->since && (now - o->last >= after || now - o->since >= every)) { due = 1; o->since = 0; }
+            pthread_mutex_unlock(&j->todo_mu);
+        }
+        if (due) {
+            char e[400] = ""; const int rc = vmj_take(j, all[k], 1, e, sizeof e);      /* unchanged since it was taken in: nothing is written */
+            if (rc) {                                                 /* a program that lets nobody read it meanwhile: later, or when it is closed */
+                pthread_mutex_lock(&j->todo_mu); for (VmjOpen *o = j->open; o; o = o->next) if (!_wcsicmp(o->path, all[k]) && !o->since) o->since = o->last = sys_mono_ms(); pthread_mutex_unlock(&j->todo_mu);
+            }
+        }
+        free(all[k]);
+    }
+    free(all);
+}
 static void *vmj_works(void *who) {
     Vmj *j = (Vmj *)who;
+    uint64_t looked = sys_mono_ms();
     for (;;) {
         char e[400] = "";
+        if (!j->closing && sys_mono_ms() - looked >= 500) { vmj_saves(j); vmt_autosave(j->m); looked = sys_mono_ms(); }
         int rc = VU_OK;
         const LONG done = j->done;                                    /* before looking: what came before the end is still done */
         pthread_mutex_lock(&j->todo_mu);
@@ -601,7 +657,7 @@ int vfs_mount(const char *file, const char *folder, const VmtOpt *o, const volat
     memset(&j, 0, sizeof j);
     pthread_mutex_init(&j.mu, NULL); pthread_mutex_init(&j.todo_mu, NULL);
     j.last = &j.todo; j.write = !o || !o->read_only;
-    if (j.write) map.bits |= VMJ_NEW | VMJ_OVER | VMJ_RENAMED | VMJ_CHANGED | VMJ_DELETED;
+    if (j.write) map.bits |= VMJ_OPENED | VMJ_SHUT | VMJ_NEW | VMJ_OVER | VMJ_RENAMED | VMJ_CHANGED | VMJ_DELETED;
     wchar_t *root = j.root = vmj_full(folder);
     int rc = root ? vmj_load(&j, err, errlen) : FST_ARG("%s is no path", folder);
     if (rc) goto out;
@@ -631,6 +687,7 @@ out:
     if (made) RemoveDirectoryW(root);
     while (j.tomb) { VmjTask *x = j.tomb; j.tomb = x->next; vmj_task_free(x); }
     while (j.todo) { VmjTask *x = j.todo; j.todo = x->next; vmj_task_free(x); }
+    while (j.open) { VmjOpen *x = j.open; j.open = x->next; free(x->path); free(x); }
     if (j.more) CloseHandle(j.more);
     free(j.known);
     while (j.list) { VmjList *l = j.list; j.list = l->next; vmj_list_free(l); }

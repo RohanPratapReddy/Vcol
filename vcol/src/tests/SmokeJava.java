@@ -110,6 +110,7 @@ public final class SmokeJava {
         must(String.valueOf(Workers.config("check", at("many.vcol"), Map.of())).contains("wrong=0"), "what belongs to the data");
         Workers.pack("pack", Map.of("what", List.of(at("many.vcol")), "to", at("many.pkg.vcol")));
         must(String.valueOf(Workers.pack("check", Map.of("path", at("many.pkg.vcol")))).contains("wrong=0"), "a package");
+        must(String.valueOf(Workers.autosave("set", Map.of("path", at("many.vcol"), "after_ms", 4000))).contains("after_ms=4000") && String.valueOf(Workers.autosave("reset", Map.of("path", at("many.vcol")))).contains("own=false"), "when changes are saved");
         must(String.valueOf(Workers.nested("info", Map.of("path", at("many.pkg.vcol")))).contains("use=package"), "a file with files in it");
         Workers.partitions("write", at("s.ptn.lku"), Map.of("table", "t", "rows", List.of(Map.of("id", 1), Map.of("id", 2), Map.of("id", 3)), "split", Map.of("rows", 2)));
         must(String.valueOf(((Map<?, ?>) Workers.partitions("read", at("s.ptn.lku"), Map.of("table", "t", "ids", List.of(2, 0)))).get("data")).equals("[{id=3}, {id=1}]"), "a table in many files");

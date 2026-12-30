@@ -105,7 +105,9 @@ static int fsc_data(Vfs *v, const FsBlob *b, char *err, size_t errlen) {      /*
     if (b->file) { FsData *f; const int rc = fsd_open(v, b->file, &f, err, errlen); if (rc) return rc; d = f->d; }
     snprintf(name, sizeof name, "%s#%llu", fst_tab[FST_DATA].name, VU_U(b->id));
     err[0] = 0;
+    vt_as_begun = b->id < v->was.s[FSS_BLOB];                         /* it was there before this transaction, and a blob never changes */
     v->data = vdb_table(d, name, err, errlen);
+    vt_as_begun = 0;
     if (!v->data) { const int rc = err[0] ? vu_classify(0, err) : VU_E_NOTFOUND; return rc == VU_E_NOTFOUND ? FST_BAD("file system: the bytes of blob %llu are not there", VU_U(b->id)) : rc; }
     const uint64_t rows = w5set_rows(v->data);                        /* in a data file there can be older ones before it: files.c */
     int rc = rows == 1 || (rows && b->file) ? fst_col(v->data, FST_DATA, FST_DA_BYTES, &col, err, errlen) : FST_BAD("file system: the table of blob %llu is damaged", VU_U(b->id));
@@ -193,10 +195,19 @@ static void fsc_hold(Vfs *v, uint64_t more) {
         free(old->own); old->own = NULL; v->held -= old->packed;
     }
 }
-static int fsc_blob_new(Vfs *v, const uint8_t *p, uint32_t raw, FsBlob **out, char *err, size_t errlen) {
+static int fsc_number(Vfs *v, uint64_t *id, char *err, size_t errlen) {
     if (v->st.s[FSS_BLOB] >= VFS_ID_MOST) return vu_fail(err, errlen, VU_E_FULL, "file system: no free numbers for blobs are left");
+    *id = v->st.s[FSS_BLOB]++;
+    return VU_OK;
+}
+static int fsc_blob_new(Vfs *v, uint64_t id, const uint8_t *p, uint32_t raw, FsBlob **out, char *err, size_t errlen) {      /* id 0: the next number */
+    if (!id) {                                                        /* the rows of "blobs" and "data" come in the order of their numbers */
+        int r = fsc_beside_out(v, err, errlen);
+        if (!r) r = fsc_number(v, &id, err, errlen);
+        if (r) return r;
+    }
     FsBlob *b = (FsBlob *)box_xcalloc(sizeof *b);
-    b->id = v->st.s[FSS_BLOB]++; b->raw = raw; b->n = fsc_frames(raw);
+    b->id = id; b->raw = raw; b->n = fsc_frames(raw);
     b->len = (uint32_t *)box_xmalloc((size_t)b->n * 4); b->crc = (uint32_t *)box_xmalloc((size_t)b->n * 4); b->at = (uint64_t *)box_xmalloc((size_t)b->n * 8);
     int threads = b->n > 1 ? threads_for(0) : 1, rc = VU_OK;
     if (threads < 1) threads = 1;
@@ -273,7 +284,7 @@ static int fsc_store(Vfs *v, const uint8_t *p, uint64_t n, FsList *out, char *er
         const uint32_t m = n - at < VFS_FRAME ? (uint32_t)(n - at) : VFS_FRAME;
         if (have && (!m || have + m > cap)) {
             FsBlob *b;
-            if ((rc = fsc_blob_new(v, buf, have, &b, err, errlen))) break;
+            if ((rc = fsc_blob_new(v, 0, buf, have, &b, err, errlen))) break;
             for (uint32_t k = 0; k < wait.n; k++) { FsPiece x = wait.p[k]; if (x.kind == FS_BYTES) { x.where = b->id; x.raw = b->raw; } fsc_push(out, x); }
             wait.n = 0; have = 0;
         }
@@ -285,6 +296,54 @@ static int fsc_store(Vfs *v, const uint8_t *p, uint64_t n, FsList *out, char *er
     for (uint32_t k = 0; k < wait.n && !rc; k++) fsc_push(out, wait.p[k]);      /* zeros behind the last blob */
     free(buf); free(wait.p);
     return rc;
+}
+
+/* ---- small files side by side in one blob: only within vfs_many. The pieces name a blob that has its number already and is made later. Each blob holds bytes of one tenant only */
+#define FSC_BESIDE_MOST (256u << 10)                                  /* bytes of a file that goes in there */
+typedef struct FsBeside { uint8_t check[32]; uint32_t off, len; } FsBeside;
+static void fsc_beside_drop(Vfs *v) { free(v->beside.p); free(v->beside.seen); memset(&v->beside, 0, sizeof v->beside); }
+static int fsc_beside_out(Vfs *v, char *err, size_t errlen) {         /* now it is full: the blob, and its length into the pieces */
+    if (!v->beside.n) return VU_OK;
+    const uint64_t id = v->beside.id;
+    const uint32_t raw = v->beside.n;
+    FsBlob *b;
+    v->beside.n = v->beside.nseen = 0;
+    const int rc = fsc_blob_new(v, id, v->beside.p, raw, &b, err, errlen);
+    for (uint32_t k = 0; k < v->row.n && !rc; k++) {
+        FsRow *r = (FsRow *)v->row.p[k];
+        if (r->dirty && !r->level) for (uint32_t q = 0; q < r->n; q++) if (r->p[q].kind == FS_BYTES && r->p[q].where == id) r->p[q].raw = raw;
+    }
+    return rc;
+}
+static int fsc_beside(Vfs *v, uint64_t tenant, const uint8_t check[32], const uint8_t *p, uint32_t n, FsList *out, char *err, size_t errlen) {
+    int rc = VU_OK;
+    if (fk()->zeros(p, n) == n) { fsc_push(out, (FsPiece){FS_ZEROS, 0, 0, 0, n}); return VU_OK; }
+    if (v->beside.n && (v->beside.tenant != tenant || n > VFS_BLOB_MOST - v->beside.n)) rc = fsc_beside_out(v, err, errlen);
+    if (!rc && !v->beside.n) { rc = fsc_number(v, &v->beside.id, err, errlen); v->beside.tenant = tenant; }
+    if (rc) return rc;
+    for (uint32_t k = 0; k < v->beside.nseen; k++) {                  /* the same file once more */
+        const FsBeside *x = &v->beside.seen[k];
+        if (x->len == n && !memcmp(x->check, check, 32) && !memcmp(v->beside.p + x->off, p, n)) { fsc_push(out, (FsPiece){FS_BYTES, VFS_BLOB_MOST, v->beside.id, x->off, n}); return VU_OK; }
+    }
+    if (v->beside.cap - v->beside.n < n) {
+        uint32_t cap = v->beside.cap ? v->beside.cap : 1u << 20;
+        while (cap - v->beside.n < n) cap *= 2;                       /* VFS_BLOB_MOST is a power of two */
+        uint8_t *q = (uint8_t *)box_xmalloc(cap);
+        if (v->beside.n) memcpy(q, v->beside.p, v->beside.n);
+        free(v->beside.p); v->beside.p = q; v->beside.cap = cap;
+    }
+    if (v->beside.nseen == v->beside.cseen) {
+        const uint32_t cap = v->beside.cseen ? 2 * v->beside.cseen : 256;
+        FsBeside *q = (FsBeside *)box_xmalloc((size_t)cap * sizeof *q);
+        if (v->beside.nseen) memcpy(q, v->beside.seen, (size_t)v->beside.nseen * sizeof *q);
+        free(v->beside.seen); v->beside.seen = q; v->beside.cseen = cap;
+    }
+    FsBeside *x = &v->beside.seen[v->beside.nseen++];
+    memcpy(x->check, check, 32); x->off = v->beside.n; x->len = n;
+    memcpy(v->beside.p + v->beside.n, p, n);
+    v->beside.n += n;
+    fsc_push(out, (FsPiece){FS_BYTES, VFS_BLOB_MOST, v->beside.id, x->off, n});
+    return VU_OK;
 }
 
 /* ================================================================ the tree of pieces */
@@ -562,6 +621,7 @@ static int fsc_put(Vfs *v, uint64_t *file, uint64_t size, uint64_t tenant, const
     uint8_t check[32];
     int rc = VU_OK;
     if (*file) rc = fsc_top(v, *file, size, &top, err, errlen);
+    if (!rc && top && top->dirty) rc = fsc_beside_out(v, err, errlen);      /* its bytes may be read below */
     if (rc) return rc;
     if (!n) { if (top) rc = fsc_drop(v, top, err, errlen); *file = 0; return rc; }
     v9_sha256(p, n, check);
@@ -572,7 +632,7 @@ static int fsc_put(Vfs *v, uint64_t *file, uint64_t size, uint64_t tenant, const
     else {
         if (top) rc = fsc_diff(v, top, p, n, &l, err, errlen);
         other = l.n != 0;
-        if (!rc && !l.n) rc = fsc_store(v, p, n, &l, err, errlen);
+        if (!rc && !l.n) rc = v->beside.on && n <= FSC_BESIDE_MOST ? fsc_beside(v, tenant, check, p, (uint32_t)n, &l, err, errlen) : fsc_store(v, p, n, &l, err, errlen);
     }
     if (!rc && !top && !(rc = fst_row_new(v, 0, 0, tenant, &top, err, errlen))) *file = top->id;
     if (!rc) rc = fsc_edit(v, top, 0, top->size, &l, err, errlen);

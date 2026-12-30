@@ -1,5 +1,6 @@
 import { Component, inject } from '@angular/core';
 import { RIGHTS_MODES } from '../data/rights';
+import { Autosave, timeWords } from '../state/autosave';
 import { Cluster } from '../state/cluster';
 import { FileSettings } from '../state/file-settings';
 import { Colours, OWN_COLOURS, Prefs, SIZES, Theme } from '../state/prefs';
@@ -49,6 +50,29 @@ import { Workspace } from '../state/workspace';
             <legend>Versions</legend>
             <label class="setting-switch"><input type="checkbox" role="switch" [checked]="file.versions() === true" (click)="$event.preventDefault(); file.keepVersions(f, !file.versions())" /><span>Keep a version with every save in this app</span></label>
             <small>Then every save can be taken back on the page History. The file grows with every save.</small>
+          </fieldset>
+          <fieldset [disabled]="!!file.closed() || !saves.times()">
+            <legend>Autosave</legend>
+            <label class="setting-switch"><input type="checkbox" role="switch" [checked]="saves.on()" (click)="$event.preventDefault(); saves.change(f, { on: !saves.on() })" /><span>Save changed rows by themselves</span></label>
+            @if (saves.on() && saves.times(); as t) {
+              <p class="save-times">
+                <label>After the last change
+                  <select #after class="field" (change)="saves.change(f, { after: +after.value }); after.value = '' + t.after_ms">
+                    @for (ms of choices([1000, 2000, 5000, 30000, 60000, 0], t.after_ms); track ms) {
+                      <option [value]="ms" [selected]="ms === t.after_ms">{{ timeWords(ms) }}</option>
+                    }
+                  </select>
+                </label>
+                <label>At the latest every
+                  <select #every class="field" (change)="saves.change(f, { every: +every.value }); every.value = '' + t.every_ms">
+                    @for (ms of choices([5000, 60000, 300000, 600000, 0], t.every_ms); track ms) {
+                      <option [value]="ms" [selected]="ms === t.every_ms">{{ timeWords(ms) }}</option>
+                    }
+                  </select>
+                </label>
+              </p>
+            }
+            <small>{{ saves.times() === null ? 'A file on another computer is saved only with "Save".' : file.versions() ? 'This file keeps a version with every save, so changed rows wait for "Save".' : 'A row is saved when you have left it and nothing in it is missing.' }}</small>
           </fieldset>
         }
       </section>
@@ -113,6 +137,9 @@ export class SettingsPage {
   protected readonly prefs = inject(Prefs);
   protected readonly file = inject(FileSettings);
   protected readonly cluster = inject(Cluster);
+  protected readonly saves = inject(Autosave);
+  protected readonly timeWords = timeWords;
+  protected readonly choices = (all: readonly number[], now: number): readonly number[] => (all.includes(now) ? all : [now, ...all]);
   protected readonly modes = RIGHTS_MODES;
   protected readonly SIZES = SIZES;
   protected readonly own = OWN_COLOURS;

@@ -80,6 +80,7 @@ def main():
         with vcol.VColio(name) as inner:
             assert inner.load()["x"] == [1, 2, 3, 4]
         assert vcol.nested("close", name=name) is not None
+        assert vcol.autosave(many)["on"] and vcol.autosave(many, after=5, every=0) == {**vcol.autosave(many), "after_ms": 5000, "every_ms": 0, "own": True, "kept": "file"} and vcol.autosave(many, "reset")["kept"] == "default"
         vcol.package("unpack", path=box, to=os.path.join(d, "out of it"))
         assert open(os.path.join(d, "out of it", "many.vcol"), "rb").read() == open(many, "rb").read()
         assert len(vcol.tables(many, "unpack", to=os.path.join(d, "apart"))["tables"]) == 3

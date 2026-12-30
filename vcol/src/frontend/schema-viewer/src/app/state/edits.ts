@@ -71,6 +71,12 @@ export class Edits {
   private pending: Promise<unknown> = Promise.resolve();
   private settling = false;
   private ended = false;
+  // of saveWhen: the changes that it saw last and since when, since when something waits, and what it tried to save last
+  private last: Step = EMPTY;
+  private lastAt = 0;
+  private since: number | null = null;
+  private tried: Step | null = null;
+  private triedAt = 0;
 
   readonly saving = signal(false);
   /** Sent, but the connection broke before the answer. Until that is known nothing can be changed. */
@@ -381,6 +387,38 @@ export class Edits {
     } finally {
       this.saving.set(false);
     }
+  }
+
+  /**
+   * Saves without being asked, once the times are over. What cannot be saved yet waits without a word: a row without its needed values, a refused
+   * value, a question that is open. The same changes are tried again only after half a minute. still: asked right before, may it be saved?
+   */
+  saveWhen(after: number, every: number, still: () => Promise<boolean>): void {
+    const s = this.step();
+    const now = performance.now();
+    if (!this.count()) {
+      this.since = null;
+      this.last = s;
+      return;
+    }
+    if (s !== this.last) {
+      this.last = s;
+      this.lastAt = now;
+      this.since ??= now;
+    }
+    if (!(after && now - this.lastAt >= after) && !(every && this.since !== null && now - this.since >= every)) return;
+    if (this.tried === s && now - this.triedAt < 30_000) return;
+    if (this.stuck()) return;
+    this.tried = s;
+    this.triedAt = now;
+    void still().then((yes) => {
+      if (this.step() === s && yes && !this.stuck()) void this.save();
+      else if (this.tried === s) this.tried = null;
+    });
+  }
+
+  private stuck(): boolean {
+    return !!this.table() || !!this.typing() || !!this.refused().length || !!this.conflicts().length || !this.files.up(this.t.file) || !!this.missing(this.inOrder()).length;
   }
 
   private inOrder(): RowEdit[] {

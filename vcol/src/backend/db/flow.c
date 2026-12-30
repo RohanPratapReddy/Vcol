@@ -73,7 +73,7 @@ static int fl_put(VFlow *l, VTx *x, const char *db, char *err, size_t errlen) { 
         for (int k = 0; k < 2; k++) vu_build_done(&l->b[k], &l->f[k], &in[k], &keep);
         const W5Op op = {.op = W5OP_APPEND, .in = in, .ncols = 2}; VrDb *b; VrTab *t;
         if (vr_need(x->r, db, FL_LOG, &b, &t, err, errlen)) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "the log of changes '%s' is gone: switch changeStreamPreAndPostImages on again with collMod, or off", FL_LOG);
-        else rc = vd_run(x, db, FL_LOG, &op, 1, (VKeep){0, NULL, NULL, 0}, err, errlen);
+        else rc = vd_run(x, db, FL_LOG, &op, 1, (VKeep){0, NULL, NULL, 0, 0}, NULL, err, errlen);
         w5b_keep_free(&keep);
     }
     fl_free(l);

@@ -31,7 +31,7 @@ static const char c_fs_help[] =
     "chmod takes the letters of Linux (640), or three masks of 8 or 16 bits: 8:3F3131, 16:FFFF11311131.\n"
     "Rights: read write append delete execute export write-acl audit read-meta write-meta lock rename discover delegate read-acl own all.";
 
-typedef struct { const CArgs *a; Vfs *v; char err[512]; uint64_t files, bytes; int rc; } CFs;
+typedef struct { const CArgs *a; Vfs *v; char err[512]; uint64_t files, bytes; int rc; VfsItem *item; uint32_t nitem; uint64_t waits; uint8_t *buf; } CFs;      /* item: what c_fs_put has read and not stored yet */
 static int c_fs_bad(CFs *f, int r) { return r ? c_say(r, "%s", *f->err ? f->err : "it failed") : CX_OK; }
 #define FS_CALL(call) c_fs_bad(f, (call))
 #define FS_ERR f->err, sizeof f->err
@@ -133,24 +133,49 @@ static int c_fs_rm(CFs *f, const char *path, int all, int deep) {
     return FS_CALL(vfs_remove(f->v, path, FS_ERR));
 }
 
-/* ---- into the file system. Pieces of 16 MiB: a file that is larger comes under another name first, so nobody sees half of it */
+/* ---- into the file system. Small files are gathered and go in together, up to VFS_MANY entries or 16 MiB in one step. A larger one goes in pieces of 16 MiB, under another name first, so nobody
+ * sees half of it */
 #define C_FS_PIECE (16u << 20)
-static int c_fs_put_file(CFs *f, const char *from, const char *path) {
+#define C_FS_ALONE (4u << 20)                                         /* from this size on a file goes by itself */
+static void c_fs_drop(CFs *f) { for (uint32_t k = 0; k < f->nitem; k++) { free((void *)(uintptr_t)f->item[k].path); free((void *)(uintptr_t)f->item[k].p); } f->nitem = 0; f->waits = 0; }
+static int c_fs_store(CFs *f) {
+    uint32_t done = 0;
+    if (!f->nitem) return CX_OK;
+    const int rc = FS_CALL(vfs_many(f->v, f->item, f->nitem, &done, FS_ERR));
+    for (uint32_t k = 0; k < done; k++) if (f->item[k].kind == VFS_FILE) { f->files++; f->bytes += f->item[k].n; }
+    c_fs_drop(f);
+    return rc;
+}
+static int c_fs_item(CFs *f, int kind, const char *path, const void *p, uint64_t n, int letters) {
+    if (!f->item) f->item = (VfsItem *)c_get(VFS_MANY * sizeof *f->item);
+    f->item[f->nitem++] = (VfsItem){kind, c_dup(path, strlen(path)), (const uint8_t *)c_dup(n ? (const char *)p : "", (size_t)n), n, letters};
+    f->waits += n;
+    return f->nitem == VFS_MANY || f->waits >= C_FS_PIECE ? c_fs_store(f) : CX_OK;
+}
+static int c_fs_put_file(CFs *f, const char *from, const char *path, int letters) {
     FILE *in = strcmp(from, "-") ? v9_fopen(c_path(from), "rb") : stdin;
     VfsEntry e;
     char *tmp = NULL;
     const char *to = path;
     uint64_t at = 0;
     if (!in) return c_say(vu_classify(errno, NULL), "%s: %s", from, strerror(errno));
-    uint8_t *b = (uint8_t *)c_get(C_FS_PIECE);
+    if (!f->buf) f->buf = (uint8_t *)c_get(C_FS_PIECE);
+    uint8_t *b = f->buf;
     size_t n = fread(b, 1, C_FS_PIECE, in);
-    int rc = CX_OK, keep = 0;
-    if (n == C_FS_PIECE) {
-        const int r = vfs_stat(f->v, path, &e, FS_ERR);
-        if (r && r != VU_E_NOTFOUND) rc = c_fs_bad(f, r);
-        keep = !r && (e.names > 1 || e.versions || e.attributes);     /* then it has to stay the same file, and is written in steps */
-        if (!keep) { char t[64]; const char *s = strrchr(path, '/'); snprintf(t, sizeof t, ".vcol-part-%ld", (long)getpid()); char *up = c_dup(path, s ? (size_t)(s - path) : 0); to = tmp = c_fs_join(up, t); free(up); }
+    int rc = CX_OK, keep = 0, isnew = 0;
+    if (n < C_FS_ALONE) {
+        rc = ferror(in) ? c_say(VU_E_IO, "%s: it could not be read to its end", from) : c_fs_item(f, VFS_FILE, path, b, n, letters);
+        if (in != stdin) fclose(in);
+        return rc;
     }
+    if (!(rc = c_fs_store(f))) {                                      /* its folder may be among them */
+        const int r = vfs_stat(f->v, path, &e, FS_ERR);
+        isnew = r == VU_E_NOTFOUND;
+        if (r && !isnew) rc = c_fs_bad(f, r);
+        keep = !r && (e.names > 1 || e.versions || e.attributes);     /* then it has to stay the same file, and is written in steps */
+        if (n == C_FS_PIECE && !keep) { char t[64]; const char *s = strrchr(path, '/'); snprintf(t, sizeof t, ".vcol-part-%ld", (long)getpid()); char *up = c_dup(path, s ? (size_t)(s - path) : 0); to = tmp = c_fs_join(up, t); free(up); }
+    }
+    keep = keep && n == C_FS_PIECE;
     if (!rc) rc = keep ? FS_CALL(vfs_write(f->v, to, 0, b, n, FS_ERR)) : FS_CALL(vfs_put(f->v, to, b, n, FS_ERR));
     const int begun = !rc;
     for (at = n; !rc && n == C_FS_PIECE; at += n) {
@@ -162,23 +187,16 @@ static int c_fs_put_file(CFs *f, const char *from, const char *path) {
     if (!rc && tmp) rc = FS_CALL(vfs_move(f->v, tmp, path, 1, FS_ERR));
     if (rc && tmp && begun) { char e2[8]; vfs_remove(f->v, tmp, e2, sizeof e2); }
     if (in != stdin) fclose(in);
-    free(b); free(tmp);
-    if (!rc) { f->files++; f->bytes += at; }
+    free(tmp);
+    if (!rc) { f->files++; f->bytes += at; if (isnew && letters >= 0) rc = c_fs_item(f, 0, path, NULL, 0, letters); }
     return rc;
 }
-#ifndef _WIN32
 /* a new entry gets the nine letters rwx of what it came from; one that was there keeps its own, and masks stay what they are */
-static int c_fs_mode(CFs *f, const char *path, int isnew, mode_t mode) {
-    VfsEntry e;
-    const int rc = isnew ? FS_CALL(vfs_stat(f->v, path, &e, FS_ERR)) : CX_OK;
-    return rc || !isnew || e.mode != VFS_LINUX || (e.perm & 0777) == (uint64_t)(mode & 0777) ? rc : FS_CALL(vfs_perm(f->v, path, VFS_LINUX, (e.perm & 07000) | (mode & 0777), FS_ERR));
-}
-#endif
 static int c_fs_put(CFs *f, const char *from, const char *path, int deep) {
     char **name = NULL;
-    int rc = CX_OK;
+    int rc = CX_OK, letters = -1, isnew = 0;
     if (c_stop) return c_say(VU_E_OTHER, "%s", "stopped");
-    if (!strcmp(from, "-")) return c_fs_put_file(f, from, path);
+    if (!strcmp(from, "-")) return c_fs_put_file(f, from, path, -1);
     if (deep && sys_is_link(from) == 1) {                             /* the one that was named is followed, those below it are not */
 #ifdef _WIN32
         c_note("%s is a link and was left out", from);
@@ -187,29 +205,26 @@ static int c_fs_put(CFs *f, const char *from, const char *path, int deep) {
         char to[4096];
         const ssize_t n = readlink(from, to, sizeof to);
         if (n <= 0 || n == (ssize_t)sizeof to) return c_say(VU_E_IO, "%s: its target cannot be read", from);
-        return FS_CALL(vfs_link(f->v, path, (const uint8_t *)to, (uint64_t)n, FS_ERR));
+        return c_fs_item(f, VFS_LINK, path, to, (uint64_t)n, -1);
 #endif
     }
 #ifndef _WIN32
     struct stat s;
     if (stat(from, &s)) return c_say(vu_classify(errno, NULL), "%s: %s", from, strerror(errno));
     if (!S_ISREG(s.st_mode) && !S_ISDIR(s.st_mode)) { c_note("%s is neither a file nor a folder and was left out", from); return CX_OK; }
-    VfsEntry was;
-    const int isnew = vfs_stat(f->v, path, &was, FS_ERR) == VU_E_NOTFOUND;
-    if (S_ISREG(s.st_mode)) { const int r = c_fs_put_file(f, from, path); return r ? r : c_fs_mode(f, path, isnew, s.st_mode); }
+    letters = (int)(s.st_mode & 0777);
+    if (S_ISREG(s.st_mode)) return c_fs_put_file(f, from, path, letters);
 #endif
     const int64_t n = sys_names(from, &name);
-    if (n < 0) return c_fs_put_file(f, from, path);
+    if (n < 0) return c_fs_put_file(f, from, path, letters);
     if (deep > (int)VFS_DEEP_MOST) rc = c_say(VU_E_LIMIT, "%s", "too many folders in each other");
-    if (!rc) { VfsEntry e; const int r = vfs_stat(f->v, path, &e, FS_ERR); rc = !r ? (e.kind == VFS_FOLDER ? CX_OK : c_say(VU_E_EXISTS, "%s is there and is no folder", path)) : r == VU_E_NOTFOUND ? FS_CALL(vfs_folder(f->v, path, -1, 0, FS_ERR)) : c_fs_bad(f, r); }
+    if (!rc) { VfsEntry e; isnew = vfs_stat(f->v, path, &e, FS_ERR) == VU_E_NOTFOUND; rc = c_fs_item(f, VFS_FOLDER, path, NULL, 0, -1); }
     for (int64_t k = 0; k < n; k++) {
-        if (!rc) { char *x = c_fs_join(from, name[k]), *y = c_fs_join(path, name[k]); rc = c_fs_put(f, x, y, deep + 1); free(x); free(y); }
+        if (!rc && !vos_is_temp(name[k])) { char *x = c_fs_join(from, name[k]), *y = c_fs_join(path, name[k]); rc = c_fs_put(f, x, y, deep + 1); free(x); free(y); }
         free(name[k]);
     }
     free(name);
-#ifndef _WIN32
-    if (!rc) rc = c_fs_mode(f, path, isnew, s.st_mode);               /* last: a folder that nobody may write in could not be filled */
-#endif
+    if (!rc && isnew && letters >= 0) rc = c_fs_item(f, 0, path, NULL, 0, letters);      /* last: a folder that nobody may write in could not be filled */
     return rc;
 }
 
@@ -223,6 +238,7 @@ static int c_fs_bytes(CFs *f, const char *path, uint64_t no, FILE *out) {
         if (rc || !got) break;
         if (fwrite(b, 1, (size_t)got, out) != got) rc = c_say(VU_E_IO, "%s: %s", path, strerror(errno));
         f->bytes += got;
+        if (got < 4u << 20) break;                                    /* its end */
     }
     free(b);
     return rc;
@@ -254,11 +270,14 @@ static int c_fs_get(CFs *f, const char *path, const char *to, int deep) {
     }
     if (e.kind == VFS_FILE) {
         VuStage g;
-        if ((rc = FS_CALL(vu_stage_open(to, &g, FS_ERR)))) return rc;
-        FILE *o = v9_fopen(g.tmp, "wb");
-        rc = o ? c_fs_bytes(f, path, 0, o) : c_say(vu_classify(errno, NULL), "%s: %s", g.tmp, strerror(errno));
+        const int staged = !deep;                                     /* below the first folder all is new: no other file can be lost, and nobody waits for the disk after each one */
+        if (staged && (rc = FS_CALL(vu_stage_open(to, &g, FS_ERR)))) return rc;
+        const char *name = staged ? g.tmp : to;
+        FILE *o = v9_fopen(name, staged ? "wb" : "wbx");
+        rc = o ? c_fs_bytes(f, path, 0, o) : c_say(vu_classify(errno, NULL), "%s: %s", name, strerror(errno));
         if (o && fclose(o) && !rc) rc = c_say(VU_E_IO, "%s: %s", to, strerror(errno));
-        if (rc) vu_stage_abort(&g); else rc = FS_CALL(vu_stage_commit(&g, c_has(f->a, "force") ? VU_REPLACE : VU_CREATE, NULL, FS_ERR));
+        if (!staged) { if (rc && o) v9_unlink(to); }
+        else if (rc) vu_stage_abort(&g); else rc = FS_CALL(vu_stage_commit(&g, c_has(f->a, "force") ? VU_REPLACE : VU_CREATE, NULL, FS_ERR));
         if (rc) return rc;
         f->files++;
     } else {
@@ -403,6 +422,8 @@ static int c_fs_do(CFs *f, int what, const char *const *p, uint32_t n) {
             to = own;
         }
         rc = what == FS_PUT ? c_fs_put(f, p[0], to, 0) : c_fs_get(f, p[0], to, 0);
+        if (what == FS_PUT && !rc) rc = c_fs_store(f);
+        c_fs_drop(f); free(f->item); f->item = NULL; free(f->buf); f->buf = NULL;      /* after an error: what was not stored yet */
         free(own);
         c_note("%llu files, %llu bytes", (unsigned long long)f->files, (unsigned long long)f->bytes);
         return rc;

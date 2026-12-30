@@ -177,6 +177,11 @@ func Nested(ctx context.Context, command map[string]any) (json.RawMessage, error
 	return asked(ctx, "nested", map[string]any{"command": command})
 }
 
+// Autosave says when waiting changes are saved, for a file or as the default: {"do":"show|on|off|set|reset","path","after_ms","every_ms"}, see utils/autosave/autosave.h.
+func Autosave(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "autosave", map[string]any{"command": command})
+}
+
 func asked(ctx context.Context, op string, options map[string]any) (json.RawMessage, error) {
 	t, err := Work(op, options)
 	if err != nil {

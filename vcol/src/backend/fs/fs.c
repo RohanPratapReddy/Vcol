@@ -109,13 +109,17 @@ static int fsk_walk(Vfs *v, FsWalk *w, const char *path, int how, uint64_t user,
     return VU_OK;
 }
 static uint64_t fsk_id(const FsNode *x) { return x->key ? x->key : FST_ROOT; }      /* as programs see it, and for its attributes */
+static int fsk_must(const Vfs *v, int write, char *err, size_t errlen) {
+    return v->st.s[FSS_LOG] & VFS_LOG_MUST && v->st.s[FSS_LOG] & (write ? VFS_LOG_CHANGE : VFS_LOG_READ | VFS_LOG_LOOK) && vcol_audit_running(NULL, NULL) != 1
+        ? vu_fail(err, errlen, VU_E_PERM, "every access has to be written down here, and no audit trail is running") : VU_OK;
+}
 static int fsk_begin(Vfs *v, FsWalk *w, const char *path, int how, char *err, size_t errlen) {
     memset(w, 0, sizeof *w);
     const int rc = fst_begin(v, (how & FSK_WRITE) != 0, err, errlen);
     if (rc) return rc;
-    if (v->st.s[FSS_LOG] & VFS_LOG_MUST && v->st.s[FSS_LOG] & (how & FSK_WRITE ? VFS_LOG_CHANGE : VFS_LOG_READ | VFS_LOG_LOOK) && vcol_audit_running(NULL, NULL) != 1)
-        return vu_fail(err, errlen, VU_E_PERM, "every access has to be written down here, and no audit trail is running");
-    const int r = fsk_walk(v, w, path, how, v->user, err, errlen);
+    int r = fsk_must(v, how & FSK_WRITE, err, errlen);
+    if (r) return r;
+    r = fsk_walk(v, w, path, how, v->user, err, errlen);
     return !r && v->want && (!w->found || fsk_id(&w->x) != v->want) ? vu_fail(err, errlen, VU_E_NOTFOUND, "something else is at '%s' now", path) : r;
 }
 static int fsk_audit(const Vfs *v, const char *what, const char *path, uint64_t id, uint64_t tenant, int rc) {      /* 0: it is written down */
@@ -370,6 +374,7 @@ static int fsk_kind_of(FsNode *x, char *err, size_t errlen) {         /* rights 
     else if (x->mode == VFS_LINUX && !(x->perm & FSP_IFMT)) x->perm |= fsp_format((int)x->kind);
     return vfs_perm_ok((int)x->mode, x->perm, (int)x->kind) ? VU_OK : FST_ARG("these rights make no sense for this kind of entry");
 }
+static uint64_t fsk_letters(const FsWalk *w, int kind, int letters) { return letters >= 0 && w->x.mode == VFS_LINUX ? fsp_format(kind) | (uint64_t)letters : 0; }      /* w->x: the folder */
 static int fsk_new_ok(const FsWalk *w, const char *path, char *err, size_t errlen) {
     if (w->found) return vu_fail(err, errlen, VU_E_EXISTS, "'%s' is there already", path);
     return (w->why.right & (VFS_WRITE | VFS_EXECUTE)) == (VFS_WRITE | VFS_EXECUTE) ? VU_OK : fsk_no(err, errlen, "to put something into this folder");
@@ -624,27 +629,104 @@ static int fsk_old(Vfs *v, FsWalk *w, uint64_t size, char *err, size_t errlen) {
     rc = fsx_version_save(v, &w->x, w->tenant, 0, &no, err, errlen);
     return rc ? rc : fsx_use(v, w->tenant, w->x.size, size, 0, err, errlen);
 }
+/* the bytes of a file where the walk has ended. letters: of a new one in a folder with the rights of Linux its nine letters rwx, -1: the usual ones */
+static int fsk_put(Vfs *v, FsWalk *w, const char *path, const uint8_t *p, uint64_t n, int letters, char *err, size_t errlen) {
+    int rc;
+    if (w->found) {
+        rc = fsk_file(w, path, err, errlen);
+        if (!rc && !(w->why.right & VFS_WRITE)) rc = fsk_no(err, errlen, "to write into this file");
+        if (!rc) rc = fsk_old(v, w, n, err, errlen);
+        uint64_t file = w->x.link;
+        const int small = !rc && n && fsk_small_ok(w, n);
+        if (!rc) rc = fsc_put(v, &file, w->x.size, w->tenant, p, small ? 0 : n, err, errlen);      /* small: the pieces go */
+        if (!rc && !w->s) fsk_small_set(w, p, small ? n : 0);
+        if (!rc) fsk_touch(w, file, n);
+    } else if (!(rc = fsk_new_ok(w, path, err, errlen))) {
+        FsNode x = {.kind = VFS_FILE, .size = n, .perm = fsk_letters(w, VFS_FILE, letters)};
+        if (n && fsk_small_ok(w, n)) { x.target = (uint8_t *)fst_dup(p, n); x.target_len = (uint32_t)n; }
+        else rc = fsc_put(v, &x.link, 0, w->tenant, p, n, err, errlen);
+        if (!rc) rc = fsk_add(v, w, &x, -1, err, errlen);
+        free(x.target);                                               /* NULL when the branch has taken it */
+    }
+    return rc;
+}
 int vfs_put(Vfs *v, const char *path, const uint8_t *p, uint64_t n, char *err, size_t errlen) {
     FSK_ARGS(path && (p || !n));
     if (n > VFS_SIZE_MOST) return vu_fail(err, errlen, VU_E_LIMIT, "a file cannot have more than %llu bytes", VU_U(VFS_SIZE_MOST));
     rc = fsk_begin(v, &w, path, FSK_WRITE | FSK_NEW, err, errlen);
-    if (!rc && w.found) {
-        rc = fsk_file(&w, path, err, errlen);
-        if (!rc && !(w.why.right & VFS_WRITE)) rc = fsk_no(err, errlen, "to write into this file");
-        if (!rc) rc = fsk_old(v, &w, n, err, errlen);
-        uint64_t file = w.x.link;
-        const int small = !rc && n && fsk_small_ok(&w, n);
-        if (!rc) rc = fsc_put(v, &file, w.x.size, w.tenant, p, small ? 0 : n, err, errlen);      /* small: the pieces go */
-        if (!rc && !w.s) fsk_small_set(&w, p, small ? n : 0);
-        if (!rc) fsk_touch(&w, file, n);
-    } else if (!rc && !(rc = fsk_new_ok(&w, path, err, errlen))) {
-        FsNode x = {.kind = VFS_FILE, .size = n};
-        if (n && fsk_small_ok(&w, n)) { x.target = (uint8_t *)fst_dup(p, n); x.target_len = (uint32_t)n; }
-        else rc = fsc_put(v, &x.link, 0, w.tenant, p, n, err, errlen);
-        if (!rc) rc = fsk_add(v, &w, &x, -1, err, errlen);
-        free(x.target);                                               /* NULL when the branch has taken it */
-    }
+    if (!rc) rc = fsk_put(v, &w, path, p, n, -1, err, errlen);
     return fsk_end(v, &w, "fs.put", path, 0, rc, err, errlen);
+}
+/* ---- many entries in one step */
+static int fsk_item(Vfs *v, FsWalk *w, const VfsItem *it, char *err, size_t errlen) {
+    int rc = fsk_walk(v, w, it->path, FSK_WRITE | (it->kind ? FSK_NEW : FSK_ACL), v->user, err, errlen);
+    if (rc) return rc;
+    if (it->kind == VFS_FILE) return fsk_put(v, w, it->path, it->p, it->n, it->letters, err, errlen);
+    if (!it->kind) {                                                  /* only the letters of what is there */
+        if (w->x.mode != VFS_LINUX || (w->x.perm & 0777) == (uint64_t)it->letters) return VU_OK;
+        if (!fsk_acl(w)) return fsk_no(err, errlen, "to change the rights of this entry");
+        FsNode x = w->x;
+        x.perm = (x.perm & ~(uint64_t)0777) | (uint64_t)it->letters;
+        fsk_set(v, w, &x);
+        return VU_OK;
+    }
+    if (it->kind == VFS_FOLDER && w->found) return w->x.kind == VFS_FOLDER ? VU_OK : vu_fail(err, errlen, VU_E_EXISTS, "'%s' is there and is no folder", it->path);
+    if ((rc = fsk_new_ok(w, it->path, err, errlen))) return rc;
+    FsNode x = {.kind = (uint32_t)it->kind, .perm = it->kind == VFS_FOLDER ? fsk_letters(w, VFS_FOLDER, it->letters) : 0};
+    if (it->kind == VFS_LINK) { x.target = (uint8_t *)fst_dup(it->p, it->n); x.target_len = (uint32_t)it->n; }
+    rc = fsk_add(v, w, &x, -1, err, errlen);
+    free(x.target);
+    return rc;
+}
+/* all of them or none. *bad: the one that failed; n: it was none of them */
+static int fsk_items(Vfs *v, const VfsItem *it, uint32_t n, uint32_t *bad, char *err, size_t errlen) {
+    static const char *const what[] = {"fs.perm", "fs.folder", "fs.put", "fs.link"};
+    uint64_t *id = (uint64_t *)box_xcalloc((size_t)n * 16);           /* and the tenant */
+    int rc = fst_begin(v, 1, err, errlen);
+    if (!rc) rc = fsk_must(v, 1, err, errlen);
+    *bad = n;
+    v->beside.on = !rc && n > 1;                                      /* one alone is stored as by vfs_put */
+    for (uint32_t k = 0; k < n && !rc; k++) {
+        FsWalk w;
+        if ((rc = fsk_item(v, &w, &it[k], err, errlen))) *bad = k;
+        else { id[2 * k] = w.found ? fsk_id(&w.x) : 0; id[2 * k + 1] = w.tenant; }
+        fsk_free(&w);
+    }
+    const int log = v->in ? (int)v->st.s[FSS_LOG] : 0;
+    rc = fst_end(v, rc, err, errlen);
+    if (rc == VU_E_PERM && *bad < n) fsk_audit(v, what[it[*bad].kind], it[*bad].path, 0, 0, rc);
+    for (uint32_t k = 0; k < n && !rc; k++)
+        if (!it[k].kind || (log & VFS_LOG_CHANGE && (!id[2 * k] || fsk_log_new(v, what[it[k].kind], id[2 * k])))) fsk_audit(v, what[it[k].kind], it[k].path, id[2 * k], id[2 * k + 1], VU_OK);
+    free(id);
+    return rc;
+}
+int vfs_many(Vfs *v, const VfsItem *it, uint32_t n, uint32_t *done, char *err, size_t errlen) {
+    VU_ERR;
+    uint32_t at = 0, bad;
+    int rc = VU_OK;
+    if (done) *done = 0;
+    if (!v) return FST_ARG("no file system is open");
+    for (uint32_t k = 0; k < n; k++) {
+        const VfsItem *x = it ? &it[k] : NULL;
+        if (!x || !x->path || x->kind < 0 || x->kind > VFS_LINK || (x->n && !x->p) || x->letters < -1 || x->letters > 0777 || (!x->kind && x->letters < 0)
+            || (x->kind == VFS_LINK && (!x->n || x->n > VFS_TARGET_MOST || memchr(x->p, 0, (size_t)x->n)))) return FST_ARG("entry %u: invalid argument", k);
+        if (x->n > VFS_SIZE_MOST) return vu_fail(err, errlen, VU_E_LIMIT, "a file cannot have more than %llu bytes", VU_U(VFS_SIZE_MOST));
+    }
+    while (at < n && !rc) {
+        uint32_t m = 0;
+        for (uint64_t bytes = 0; at + m < n && m < VFS_MANY && (!m || bytes + it[at + m].n <= VFS_BLOB_MOST); m++) bytes += it[at + m].n;
+        rc = fsk_items(v, it + at, m, &bad, err, errlen);
+        if (rc && bad < m && m > 1) {                                 /* nothing of it is there: those before the bad one once more, then that one alone, as if each had been a call */
+            rc = bad ? fsk_items(v, it + at, bad, &m, err, errlen) : VU_OK;
+            if (rc) break;
+            at += bad;
+            rc = fsk_items(v, it + at, 1, &bad, err, errlen);
+            m = 1;
+        }
+        if (!rc) at += m;
+    }
+    if (done) *done = at;
+    return rc;
 }
 /* how FSK_ANY: the right was looked at before, when the file was opened (mount/) */
 static int fsk_writes(Vfs *v, const char *path, const VfsPart *part, uint32_t n, int how, char *err, size_t errlen) {

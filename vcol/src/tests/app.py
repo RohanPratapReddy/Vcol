@@ -866,14 +866,19 @@ def works(d):                            # long work: files in and out, and stop
     at = [one(x, 2, 0) for x in said if x is not None and one(x, 1) == b"write"]
     assert at == sorted(at) and any(0 < x < n for x in at), at
     assert open(os.path.join(d, "big.csv"), "rb").read() == big
-    no = work("export", path="half.csv", wait=False, format="csv", database="main", table="big")
-    time.sleep(0.2)
-    p.ask(CANCEL, (1, no))
-    try:
-        p.wait(no)
+    for pause in (0.2, 0.1, 0.05, 0.02, 0.01, 0, 0, 0):      # a quick computer has written all of it before the stop comes: then sooner
+        no = work("export", path="half.csv", wait=False, format="csv", database="main", table="big")
+        time.sleep(pause)
+        p.ask(CANCEL, (1, no))
+        try:
+            p.wait(no)
+        except Fail as e:
+            assert "stopped" in str(e), e
+            break
+        assert open(os.path.join(d, "half.csv"), "rb").read() == big      # not stopped: then it is whole
+        os.remove(os.path.join(d, "half.csv"))
+    else:
         raise AssertionError("it was not stopped")
-    except Fail as e:
-        assert "stopped" in str(e), e
     assert not os.path.exists(os.path.join(d, "half.csv"))
     check_all = True
     # what is not whole is not read, and nothing is left behind
@@ -1219,6 +1224,21 @@ HISTORY = 29
 
 def story(p, do=4, **j):                 # 1 state, 2 on, 3 off, 4 the list
     return json.loads(one(one(p.ask(HISTORY, (1, p.file), (2, do), *([(3, json.dumps(j))] if j else []))[-1], 10), 2, b"null"))
+
+
+def autosave(d):                         # when waiting changes are saved: the page passes it on
+    p = Page(Service(d))
+    p.open("s.vcol", create=True)
+
+    def times(**j):
+        return json.loads(one(one(p.ask(32, (1, p.file), *([(2, json.dumps(j))] if j else []))[-1], 10), 2, b"null"))
+    first = times()
+    assert first["on"] and first["after_ms"] == 1000 and first["own"] is False and first["kept"] == "default" and "path" not in first, first
+    x = times(do="set", after_ms=3000, every_ms=0)
+    assert x == {"on": True, "after_ms": 3000, "every_ms": 0, "own": True, "kept": "file"} and times() == x, x
+    assert times(do="off")["on"] is False and times(do="reset") == first
+    refused(lambda: times(do="set", after_ms=5))
+    refused(lambda: times(do="show", path="/etc/passwd"))
 
 
 def history(d):                          # on, off, the list, going back and forth, and who may see it
@@ -1826,7 +1846,7 @@ def left(d):
     s.end()
 
 
-TESTS = {f.__name__: f for f in (values, pages, rights, signin, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history)}
+TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

@@ -29,7 +29,7 @@ int cln_beside(const char *file, const char *next, char *err, size_t errlen);
 int cln_waits(const char *file, char *err, size_t errlen);            /* 1: old values are in it that have to go, 0: none; else a VU_E_ code */
 
 /* the plain files this program has changed */
-void cln_note(const char *file);                                      /* a change is done and left old values. Not for files of a set */
+void cln_note(const char *file, int soon);                            /* a change is done and left old values. soon: so many that it does not wait until nobody writes. Not for files of a set */
 void *cln_want(const char *file);                                     /* a writer of this program comes, before it takes the lock: what the clean-up has begun is waited for, and it begins nothing new */
 void cln_want_end(void *want);                                        /* it is done. NULL: nothing */
 void cln_end(void);                                                   /* the program ends: the task of the workers stops, and what still waits is done now, where nobody else is using the file */

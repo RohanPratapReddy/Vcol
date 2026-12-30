@@ -93,6 +93,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
 #include "utils/config/config.h"
+#include "utils/autosave/autosave.h"
 #include "utils/package/package.h"
 #include "utils/nested/nested.h"
 #include "utils/os/os.c"
@@ -167,6 +168,7 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/dataset/dataset.c"                /* descriptions, summaries, inputs, sheets and pages of a file */
 #include "utils/partitions/sets.c"               /* tables cut into many files, as commands */
 #include "utils/history/history.c"                    /* what was done to a file, beside it */
+#include "utils/autosave/autosave.c"                  /* when waiting changes are saved */
 #include "utils/config/ask.c"                         /* what is in Config.vcol, in and out of it */
 #include "utils/package/package.c"                    /* NAME.pkg.vcol: data and what belongs to them, to send or keep */
 #include "db/move.c"                                  /* another name for a file */

@@ -288,6 +288,19 @@
   display: inline;
 }
 
+.save-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 0;
+}
+
+.save-times label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .setting-way,
 .setting-switch {
   display: flex;

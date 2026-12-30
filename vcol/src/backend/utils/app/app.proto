@@ -10,7 +10,7 @@ message Ask {
     Hello hello = 2; List list = 3; Open open = 4; Close close = 5; Query query = 6; Page page = 7; Drop drop = 8; Cancel cancel = 9; Do do = 10; Look look = 11;
     Login login = 12; Password password = 13; Logout logout = 14; OauthStart oauth_start = 15; OauthWait oauth_wait = 16; Users users = 17; UserSet user_set = 18; UserRemove user_remove = 19;
     Take take = 20; Part part = 21; Work work = 22; Jobs jobs = 23; Follow follow = 24;
-    Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31;
+    Servers servers = 25; Server server = 26; Ended ended = 28; History history = 29; Node node = 31; Autosave autosave = 32;
   }
   bool quiet = 30;                                       // the page asks by itself, nobody did anything: it does not keep a user signed in
 }
@@ -67,6 +67,8 @@ message Follow { uint64 job = 1; }
 // what a cluster of files is told about another file, which the page can only name by folder and path. do: 1 it joins, name: how it is called (or ""); 2 it is a live copy of the node; 3 it is one no more;
 // 4 this is where the node or live copy called node is now; 5 where all of them are: Done, json: [{"name","id","copy": bool,"folder": -1 when it is in none of them,"path"}]
 message Node { uint32 file = 1; uint32 do = 2; uint32 folder = 3; string path = 4; string node = 5; string name = 6; }
+// when changes that only wait are saved (utils/autosave/autosave.h): json as there, without path. Done.json is the answer. Only for files on this computer
+message Autosave { uint32 file = 1; string json = 2; }
 message History { uint32 file = 1; uint32 do = 2; string json = 3; }
 
 message Say {

@@ -57,6 +57,7 @@ enum {
  *   config         path command                        what lies in the Config.vcol of a folder: list, check, out, take, drop, tidy: "command" as in utils/config/config.h
  *   package        command                             NAME.pkg.vcol, data and what belongs to them as one file: pack, list, check, unpack, join: "command" as in utils/package/package.h
  *   nested         command                             a Vcol file that lies in another one: info, verify, open, close: "command" as in utils/nested/nested.h
+ *   autosave       command                             when waiting changes are saved: show, on, off, set, reset: "command" as in utils/autosave/autosave.h
  *   partitions     path do ..                          tables cut into many files: "do" and its options as in utils/partitions/sets.h
  *   archive        path do ..                          a folder as one file: "do" and its options as in porting/tools/archive/archive.h
  *   family         path do ..                          versions and branches beside a file: "do" and its options as in porting/tools/version/version.h

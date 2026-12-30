@@ -16,7 +16,6 @@ typedef int vfs_fuse_part_of_vcol_c;
 #define VMF_WRITE (256u << 10)                                        /* bytes of one read or write */
 #define VMF_BUFFER (VMF_WRITE + 8192)                                 /* a request with its head */
 #define VMF_XATTR (64u << 10)
-#define VMF_TICK 5000u                                                /* ms that a write waits at most */
 #define VMF_SECONDS 1u
 
 typedef struct {
@@ -324,7 +323,7 @@ static void *vmf_loop(void *who) {
 }
 static void *vmf_ticks(void *who) {
     Vmf *f = (Vmf *)who;
-    for (uint32_t k = 1; !f->end; k++) { poll(NULL, 0, 250); if (k % 4 == 0) vmt_tick(f->m, VMF_TICK); }
+    for (uint32_t k = 1; !f->end; k++) { poll(NULL, 0, 250); if (k % 2 == 0) vmt_autosave(f->m); }
     return NULL;
 }
 

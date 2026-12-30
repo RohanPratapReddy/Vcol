@@ -115,7 +115,7 @@ static VcfState *pk_conf(Pkg *p, const PkEnt *e, uint8_t **b, char *err, size_t 
 static int pk_inside(void *ctx, const char *rel, VfiIo *io, V9Stat *st) {
     Pkg *p = (Pkg *)ctx; const PkEnt *e = pk_find(p, rel); char no[300];
     if (e) { pw_io(p, e->at, e->len, NULL, (uint64_t)(e - p->e) + 1, 0, io, st); return 1; }
-    const char *last = strrchr(rel, '/'); last = last ? last + 1 : rel; if (vcf_kind(last, NULL) == VCF_OTHER) return 0;
+    const char *last = strrchr(rel, '/'); last = last ? last + 1 : rel; if (vcf_kind(last, NULL) == VCF_OTHER && !vcf_save(last)) return 0;
     char *dir = vu_dup(rel, (size_t)(last - rel)), *c = lock_path(dir, VCF_NAME); e = pk_find(p, c); free(dir); free(c); if (!e) return 0;
     uint8_t *b = NULL; VcfState *s = pk_conf(p, e, &b, no, sizeof no); if (!s) return 0;
     const VcfEnt *x = vcf_find(s, last); uint8_t sha[32]; int yes = 0;
@@ -213,8 +213,8 @@ static int pk_data(PkPack *k, PkOwns *o, const char *path, const char *in, int b
     char *log = lock_path(path, ".wal"); V9Stat ws; i->db = !vcol_hdr_more(h) || !v9_stat(log, &ws); free(log);      /* versions and files of a set are packed with the bytes that they have: others know their digest */
     if (vfi_protected(path, NULL) == 1) { free(dir); return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it is encrypted with the users file of this computer: nobody else could open it (vcol users unprotect)", path); }
     if (beside) {
-        const size_t n = strlen(base), cut = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n; char *stem = vu_dup(base, cut); static const char *const ends[] = {".qvcol", ".dvcol", ".ver.lku", ".hist", ".sig", ".db"};
-        for (int z = 0; z < 6; z++) { if ((z == 3 && !k->history) || (z == 2 && !k->versions)) continue; char *nm = lock_path(z < 3 ? stem : base, ends[z]), *src = lock_path(dir, nm); pk_own(o, nm, src); free(nm); free(src); }
+        const size_t n = strlen(base), cut = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n; char *stem = vu_dup(base, cut); static const char *const ends[] = {".qvcol", ".dvcol", ".ver.lku", ".hist", ".sig", ".db", ".save"};
+        for (int z = 0; z < 7; z++) { if ((z == 3 && !k->history) || (z == 2 && !k->versions)) continue; char *nm = lock_path(z < 3 ? stem : base, ends[z]), *src = lock_path(dir, nm); pk_own(o, nm, src); free(nm); free(src); }
         char *vd = lock_path(stem, ".versions"), *vp = lock_path(dir, vd), **list = NULL, *vin = lock_path(in, vd); V9Stat st;
         if (k->versions && !v9_stat(vp, &st) && V9_ISDIR(st.st_mode)) {
             const int64_t m = sys_names(vp, &list); char *deeper = lock_path(vin, "/"); if (m > 0) pk_tell(k, "versions");
@@ -236,7 +236,7 @@ static int pk_folder(PkPack *k, const char *dir, const char *in, int deep, int *
     const int64_t n = sys_names(dir, &name); if (n < 0) return VU_SYS(dir);
     for (int64_t z = 0; z < n; z++) {
         char *q = vu_path(dir, name[z]), *rel = lock_path(in, name[z]); V9Stat st; const size_t w = strlen(name[z]); uint8_t h[HDR_READ];
-        if (!rc && !v9_stat(q, &st)) {
+        if (!rc && !vos_is_temp(name[z]) && !v9_stat(q, &st)) {      /* files of a writer hold what is not committed yet */
             if (V9_ISDIR(st.st_mode)) { if (!(w > 9 && !strcmp(name[z] + w - 9, ".versions")) && strcmp(name[z], ".") && strcmp(name[z], "..")) { char *deeper = lock_path(rel, "/"); rc = pk_folder(k, q, deeper, deep + 1, some); free(deeper); } }
             else if (V9_ISREG(st.st_mode)) {
                 const int own = vcf_is(q), fd = own ? -1 : v9_open(q, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd >= 0 && hdr_get(fd, h) == 1 && !vcol_hdr_history(h); if (fd >= 0) v9_close_fd(fd);

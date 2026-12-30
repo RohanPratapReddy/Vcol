@@ -66,6 +66,7 @@ static __thread const VSnap *vt_snap;
 typedef struct { VSnap at; uint64_t first; int wal, last, lost; } VLive;      /* at: its newest state, end 0: none yet. wal: that of the state before. last: publish for all. lost: the lock is gone */
 static __thread VLive *vt_live;                                      /* the change that is opened next belongs to this one */
 static __thread int vr_tail;                                         /* vr_write: such a state */
+static __thread void (*vr_team)(uint64_t gen, uint64_t ino, uint32_t crc);      /* vr_write tells it of the commit just before it is one */
 static int vt_old_state(void) { return vt_snap != NULL; }
 static VReg *vr_plain_load(const char *file, const VSnap *sn, int rw, char *err, size_t errlen);
 struct VTx;
@@ -588,7 +589,7 @@ static VReg *vr_load_once(const char *file, int rw, char *err, size_t errlen) {
     uint32_t ndb = box_g32(t + 40), at = 0;
     r->npg = box_g32(t + 44); r->gen = box_g64(t + 16);
     uint64_t root = box_g64(t + 32), rlen = 64 + 16ull * ((uint64_t)r->npg + box_g32(t + 48));      /* behind the pages of databases those of dead ranges */
-    if (memcmp(t, "VCLT", 4) || box_g16(t + 4) != 5 || box_crc(t, 60) != box_g32(t + 60) || box_g16(t + 6) || box_g64(t + 8) != r->end || box_g32(t + 52) || !ndb || ndb > (uint64_t)r->npg * VR_PAGE) { VR_BAD("bad trailer of a database file"); goto bad; }
+    if (memcmp(t, sn && !memcmp(t, "VCLL", 4) ? "VCLL" : "VCLT", 4) || box_g16(t + 4) != 5 || box_crc(t, 60) != box_g32(t + 60) || box_g16(t + 6) || box_g64(t + 8) != r->end || box_g32(t + 52) || !ndb || ndb > (uint64_t)r->npg * VR_PAGE) { VR_BAD("bad trailer of a database file"); goto bad; }
     if (!(b = vr_get(r, root, rlen, box_g32(t + 56), "the file root", err, errlen))) goto bad;
     memcpy(r->id, b + 8, 16);
     r->ver = box_g32(b + 4);
@@ -914,11 +915,13 @@ static int vr_write(VReg *r, int fd, uint64_t *pos, uint64_t prev, char *err, si
         uint8_t t[72] = {0}, pad[8] = {0};
         uint16_t ver = 5;
         uint64_t gap = (8 - *pos % 8) % 8, end = *pos + gap + 72, gen = r->gen + 1;
-        memcpy(t, "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &off, 8); memcpy(t + 40, &r->ndb, 4); memcpy(t + 44, &r->npg, 4); memcpy(t + 48, &ndead, 4);
+        /* a state that only its writer sees is not flushed: after a power cut its trailer can be there without the rest, so it must not look like one to anybody else */
+        memcpy(t, vr_tail ? "VCLL" : "VCLT", 4); memcpy(t + 4, &ver, 2); memcpy(t + 8, &end, 8); memcpy(t + 16, &gen, 8); memcpy(t + 24, &prev, 8); memcpy(t + 32, &off, 8); memcpy(t + 40, &r->ndb, 4); memcpy(t + 44, &r->npg, 4); memcpy(t + 48, &ndead, 4);
         memcpy(t + 56, &rc32, 4);
         uint32_t tc = box_crc(t, 60);
-        memcpy(t + 60, &tc, 4); memcpy(t + 64, "TRLCVCLV", 8);
+        memcpy(t + 60, &tc, 4); memcpy(t + 64, vr_tail ? "TRLCVCLL" : "TRLCVCLV", 8);
         if (v9_heed.f && v9_heed.file && !vr_tail) { const V9Commit m = {gen, r->salt, 0, 0, r->ino, tc, v9_heed.again}; v9_heed.f(v9_heed.ctx, v9_heed.file, &m); }
+        if (vr_team && !vr_tail) vr_team(gen, r->ino, tc);
         /* everything the trailer names is on the disk before the trailer is */
         if (vr_tail ? (gap && wall(fd, pad, gap, *pos)) || wall(fd, pad, VT_TAIL, end) || wall(fd, t, 72, end - 72) : (gap && wall(fd, pad, gap, *pos)) || v9_fsync(fd) || wall(fd, t, 72, end - 72) || v9_fsync(fd)) goto io;
         *pos = end; r->end = end; r->gen = gen; r->ver = 2;
@@ -967,7 +970,38 @@ typedef struct VTx {
     VLive *live;                                                     /* a transaction that changes tables */
     FecKept *fec; uint8_t fec_pct;                                   /* the repair bytes of a plain file, which go off while it is changed */
     int later; uint64_t flush;                                       /* later: who began this flushes the WAL up to flush after the lock is gone */
+    int team;                                                        /* it may share its flushes with others (VTeam): who began it waits for them */
+    struct VTeam *with, *mine;                                       /* with: the states of others are below this one and not published yet. mine: the commit of this change is one of those */
 } VTx;
+/* ---- ONE SET OF FLUSHES FOR MANY COMMITS, without a WAL. A commit has to flush what it wrote, then the trailer, and all of that under the writers' lock. So when threads of the same program wait for
+ * the lock already, a commit only writes its state in the way of a transaction that changes tables (VLive): nobody sees it, and the note in path.lock names the state before the first of them. The lock
+ * goes to the next thread together with it. The last one publishes for all, and only then is anybody told that the commit is made. If that fails, none of them is made; a crash leaves the state before */
+#define TEAM_MOST 64u                                                /* so many, so many bytes and so many ms: other programs wait as well */
+#define TEAM_BYTES (16u << 20)
+#define TEAM_ROWS 100000u                                            /* a larger change commits on its own */
+#define TEAM_MS 50.0
+typedef struct VTeam {
+    VLive live; char *file; uint32_t refs, n; double since; int done, rc; char why[300];
+    struct { void (*f)(void *ctx, const char *file, const V9Commit *c); void *ctx; } heed[TEAM_MOST]; uint32_t nheed;      /* who wants to hear which commit it is. They wait, so ctx is there */
+    pthread_cond_t cond;
+} VTeam;
+static pthread_mutex_t team_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread VTeam *team_out;                                      /* vt_publish_now: it publishes for these */
+static __thread int vt_team;                                          /* the change that is opened next may share its flushes */
+static void team_let(VTeam *t) {
+    pthread_mutex_lock(&team_mu); const int last = !--t->refs; pthread_mutex_unlock(&team_mu);
+    if (last) { pthread_cond_destroy(&t->cond); free(t->file); free(t); }
+}
+static void team_done(VTeam *t, int rc, const char *why) {            /* whoever had the state gives it up */
+    pthread_mutex_lock(&team_mu); t->done = 1; t->rc = rc; snprintf(t->why, sizeof t->why, "%s", why ? why : ""); pthread_cond_broadcast(&t->cond); pthread_mutex_unlock(&team_mu);
+    team_let(t);
+}
+static int team_wait(VTeam *t, char *err, size_t errlen) {
+    pthread_mutex_lock(&team_mu); while (!t->done) pthread_cond_wait(&t->cond, &team_mu); const int rc = t->rc; pthread_mutex_unlock(&team_mu);
+    if (rc) vu_fail(err, errlen, rc, "this commit and those that were to be written with it are not made: %s", t->why);
+    team_let(t); return rc;
+}
+static void team_settle(VTx *x, W5Lock *l);
 static __thread VTx *vt_tx;
 
 static int vt_inside(const char *path) { size_t n = strcspn(path, "\x1f"); return vt_tx && strlen(vt_tx->file) == n && !memcmp(vt_tx->file, path, n); }
@@ -1202,10 +1236,20 @@ static int vt_lock(const char *path, W5Lock *l, char *err, size_t errlen) {
     char *f = vt_file(path);
     VTx *x;
     const int plain = !vr_is(f) && vr_plain(f);
+    LockTurn turn; turn.with = NULL; const int team = vt_team && !plain && !vt_live && lock_given < 0;
+    if (team) turn_in(&turn, f);
     int rc = plain ? lock_both(f, l, vt_wait_ms ? vt_wait_ms : LOCK_MS, err, errlen) ? vu_classify(0, err) : VU_OK : vt_take_lock(f, l, err, errlen);
+    if (lock_turn) turn_out(&turn);                                  /* it did not come as far as waiting */
+    VTeam *with = (VTeam *)turn.with;
+    if (with) {                                                      /* the states of others come along: whatever becomes of this change, they are published or taken back */
+        char e[300] = "";
+        if (!rc) { vt_live = &with->live; if (vt_open(f, l, 0, &x, e, sizeof e)) { w5box_unlock(l); rc = vu_fail(err, errlen, VU_E_IO, "%s", e); } else x->with = with; vt_live = NULL; }
+        if (rc) { team_done(with, VU_E_IO, err && *err ? err : "the lock was lost"); with = NULL; }
+    }
     if (!rc && may_go(f, VCOL_MAY_WRITE, err, errlen)) { w5box_unlock(l); rc = VU_E_PERM; }
     if (rc) vt_code = rc;
-    if (!rc && vt_open(f, l, 0, &x, err, errlen)) { w5box_unlock(l); rc = -1; }
+    if (!rc && !with && vt_open(f, l, 0, &x, err, errlen)) { w5box_unlock(l); rc = -1; }
+    if (!rc) x->team = team;
     if (!rc && x->r->plain && !x->r->named && !vt_unnamed) {
         w5box_unlock(l);                                             /* closes x too */
         rc = vt_code = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s holds one table and no list of tables: change it by the path of the file alone", f);
@@ -1218,6 +1262,7 @@ static __thread struct { char *file; uint64_t gen, txn; int asked; } vt_sent;
 static void vt_unlock(W5Lock *l) {
     VTx *x = vt_tx;
     if (!x || x->lock != l) return;
+    if (x->with) team_settle(x, l);
     if (x->told && x->r) {
         hst_due_set(x->file);
         free(vt_sent.file); vt_sent.file = v9_strdup(x->file); vt_sent.gen = x->r->gen;
@@ -1297,7 +1342,7 @@ static int vwl_make(const char *file, const VReg *r, uint64_t salt, char *err, s
 /* overwrites with zeros, the start of the range last: a range whose first bytes are zero is done */
 static int vt_wipe(int fd, uint64_t off, uint64_t len) {
     static const uint8_t z[1 << 16];
-    for (uint64_t n = len; n;) { uint64_t k = n % sizeof z ? n % sizeof z : sizeof z; n -= k; if (!n && v9_fsync(fd)) return -1; if (wall(fd, z, k, off + n)) return -1; }
+    for (uint64_t n = len; n;) { uint64_t k = n % sizeof z ? n % sizeof z : sizeof z; n -= k; if (!n && k < len && v9_fsync(fd)) return -1; if (wall(fd, z, k, off + n)) return -1; }
     return 0;
 }
 static int vt_wiped(int fd, const VrSpan *g) { uint8_t b[32]; uint64_t n = g->len < 32 ? g->len : 32; if (fec_read_all(fd, b, n, g->off)) return 0; for (uint64_t k = 0; k < n; k++) if (b[k]) return 0; return 1; }
@@ -1419,7 +1464,10 @@ static int vt_tidy(VTx *x, char *err, size_t errlen) {
     }
     return rc;
 }
-static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
+int vhs_is(const char *path);                                         /* utils/history/history.c */
+static int team_joins(VTx *x);
+static int team_join(VTx *x, char *err, size_t errlen);
+static int vt_publish_as(VTx *x, int close_wal, char *err, size_t errlen) {
     VReg *r = x->r;
     int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
     vt_pend_free(x);
@@ -1427,6 +1475,8 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     vt_saved++;
     if (x->touched && !x->moves) hst_due_set(x->file);               /* before anybody can see it: others wait for its entry */
     if (r->plain) { if (v9_heed.f) v9_heed.f(v9_heed.ctx, x->file, NULL); return pt_publish(x, err, errlen); }
+    if (!close_wal && team_joins(x)) return team_join(x, err, errlen);
+    if (x->with) x->with->live.last = 1;                             /* nobody else waits: this one publishes for all */
     if (x->live && !x->live->last) return vt_publish_live(x, err, errlen);
     if ((rc = vrep_may_write(x->file, err, errlen))) return rc;       /* a replica changes only by what the primary sends */
     int news = x->touched;
@@ -1519,6 +1569,58 @@ bad:
     if (!done) return rc;
     vt_cut(x);                                                       /* only the clean-up failed: the commit is in the WAL and stays there; the next writer tries again */
     if (vt_reload(x, err, errlen)) x->failed = 1;
+    return VU_OK;
+}
+static void team_heed(uint64_t gen, uint64_t ino, uint32_t crc) {
+    const V9Commit m = {gen, 0, 0, 0, ino, crc, 0};
+    for (uint32_t k = 0; team_out && k < team_out->nheed; k++) team_out->heed[k].f(team_out->heed[k].ctx, team_out->file, &m);
+}
+static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
+    VTeam *t = x->with;
+    if (!t) return vt_publish_as(x, close_wal, err, errlen);
+    team_out = t; vr_team = team_heed;
+    const int rc = vt_publish_as(x, close_wal, err, errlen);
+    vr_team = NULL; team_out = NULL;
+    if (!t->live.last) return rc;                                    /* it went to the others, or did not come that far */
+    t->live.last = 0;
+    if (rc) { x->base = t->live.first; t->live.at.end = 0; }         /* nothing of it stays: vt_undo cuts it off */
+    x->live = NULL; x->with = NULL;
+    team_done(t, rc, rc ? err : NULL);
+    return rc;
+}
+/* The lock is given back, and the states of others are not published: they go to the next one who waits, or are published now */
+static void team_settle(VTx *x, W5Lock *l) {
+    VTeam *t = x->with; char e[300] = "";
+    x->hold = 0;
+    if (x->touched || x->failed || !x->r) { x->failed = 0; vt_undo(x->file); }      /* left half done by a caller that gave up */
+    if (l->mutex >= 0 && x->r && !x->failed && t->n < TEAM_MOST && x->base - t->live.first < TEAM_BYTES && mono_now() * 1000 - t->since < TEAM_MS) {
+        x->live = NULL; x->with = NULL; x->pos = x->base; x->noted = 0;      /* vt_close has nothing to cut off */
+        if (turn_give(x->file, l->mutex, t)) { l->mutex = -1; return; }
+        x->live = &t->live; x->with = t; x->noted = 1;
+    }
+    if (x->r && !x->failed) {
+        x->touched = 1; t->live.last = 1;
+        if (vt_publish_now(x, 0, e, sizeof e)) { VCOL_LOG_WARN(VCOL_SUB_DB, "%s", e); vt_undo(x->file); }
+    }
+    if (x->with) { x->live = NULL; x->with = NULL; team_done(t, VU_E_IO, "the state could not be read"); }
+}
+static int team_joins(VTx *x) {
+    const VReg *r = x->r; const VTeam *t = x->with;
+    if (!x->team || r->walfd >= 0 || r->salt || (r->flags & 1) || vt_mark || x->moves || (x->live && !t)) return 0;
+    if (t && (t->live.last || t->n + 1 >= TEAM_MOST || x->pos - t->live.first >= TEAM_BYTES || mono_now() * 1000 - t->since >= TEAM_MS)) return 0;
+    return turn_waits(x->file) && !vt_repl(x->file) && !vhs_is(x->file);
+}
+static int team_join(VTx *x, char *err, size_t errlen) {
+    VTeam *t = x->with; const int first = !t;
+    if (first) {
+        t = (VTeam *)edit_xcalloc(sizeof *t); t->file = v9_strdup(x->file); t->live.at.file = t->file; t->live.wal = -1; t->refs = 1; t->since = mono_now() * 1000; pthread_cond_init(&t->cond, NULL);
+        x->live = &t->live;
+    }
+    const int rc = vt_publish_live(x, err, errlen);
+    if (rc) { if (first) { x->live = NULL; team_let(t); } return rc; }
+    if (v9_heed.f && t->nheed < TEAM_MOST) { t->heed[t->nheed].f = v9_heed.f; t->heed[t->nheed++].ctx = v9_heed.ctx; }
+    pthread_mutex_lock(&team_mu); t->refs++; pthread_mutex_unlock(&team_mu);
+    t->n++; x->with = x->mine = t; vt_counted(x, 1);
     return VU_OK;
 }
 static int vt_plain(const char *path) { return vt_inside(path) && vt_tx->r && vt_tx->r->plain; }
@@ -2758,7 +2860,7 @@ static int vt_before(const char *path, W5Many *s, const struct Change_ *c, char 
     if (!rc) rc = vt_may_write(g, path, t, &r, err, errlen);
     if (!rc) vt_seen = r->version;
     if (!rc && t->parent != VR_NONE) rc = vt_part_ok(g, d, t, c, err, errlen);
-    if (!rc && c->rows) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, d->name, t->name, err, errlen);
+    if (!rc && c->rows && !enc_checked) rc = vt_rows_ok(r, c->rows, c->nrows_cols, 0, d->name, t->name, err, errlen);
     if (!rc && (c->rows || c->nset || c->ndel || c->nins)) rc = vt_logs(r, t, err, errlen);
     if (!rc && r->calc && !vt_calc_ok && !vt_back) {                 /* somebody writes to the address of the table */
         int hit = c->rows != NULL;
@@ -3017,10 +3119,12 @@ static int vt_leave(W5Lock *l, int rc, char *err, size_t errlen) {
     int fd = !rc && x->flush && x->lock == l ? v9_dup(x->r->walfd) : -1; uint64_t salt = x->r ? x->r->salt : 0, to = x->flush; char *f = NULL;
     if (!rc && x->flush && fd < 0 && vf_sync(x->r->walfd)) rc = VU_SYS(x->file);
     if (fd >= 0) f = v9_strdup(x->file);
+    VTeam *mine = x->mine;
     vt_sent.asked = 1;
     if (x->lock == l) w5box_unlock(l);
     vt_sent.asked = 0;
     if (fd >= 0) { if (vf_flush(fd, salt, to)) rc = vu_fail(err, errlen, VU_E_IO, "%s.wal: the flush failed, nobody can say if this change will survive a power cut", f); v9_close_fd(fd); free(f); }
+    if (mine) { const int no = team_wait(mine, err, errlen); if (no) rc = vt_code = no; }      /* it counts when the last one of them has published it */
     if (rc) { free(vt_sent.file); vt_sent.file = NULL; }
     else if ((rc = vt_tell(err, errlen))) vt_code = rc;              /* the commit is made and stays */
     return rc ? -1 : 0;
@@ -3134,10 +3238,13 @@ static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write 
     w.versioned = 0;                                                 /* there is nothing before the first rows */
     Files f = {0};
     W5Lock l;
-    int rc = 0, late = 0;
-    if (!lists_of(path)) rc = parts_write(path, in, n, &w, NULL, 0, 0, NULL, PART_DECIDE, &f, err, errlen);
+    uint64_t then; int rc = 0, late = 0, partly;
+    if (enc_take(path, 0, in[0].rows, 1, 1, &f, &then, &partly)) {}
+    else if (enc_ghost) { enc_ghost = 2; return edit_fail(err, errlen, "the rows have to be read again"); }
+    else if (!lists_of(path)) rc = parts_write(path, in, n, &w, NULL, 0, 0, NULL, PART_DECIDE, &f, err, errlen);
     else { char *one = files_new(&f, path, "first", 0, 0, 0, in[0].rows); rc = one ? write_in(one, in, n, &w, err, errlen) : edit_fail(err, errlen, "no random bytes"); }
-    if (!rc && !(rc = vt_enter(path, &l, err, errlen))) {
+    if (!rc && enc_ahead) enc_keep(path, &f, 0, 0, in[0].rows, 1, 1, 0);
+    else if (!rc && !(rc = vt_enter(path, &l, err, errlen))) {
         VrDb *d; VrTab *t;
         rc = vt_need_tx(path, &d, &t, err, errlen);
         late = !rc && t->nseg;                                       /* somebody else was first */
@@ -3161,7 +3268,7 @@ static int vt_first(const char *path, const W5In *in, uint32_t n, const W5Write 
         rc = vt_leave(&l, rc, err, errlen);
     }
     files_free(&f);
-    if (!rc && !late) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows);
+    if (!rc && !late && !enc_ahead) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows);
     return rc ? -1 : late;
 }
 static int vt_first_ops(const char *path, const struct W5Op_ *ops, uint32_t nops, const W5Write *w, char *err, size_t errlen) {
@@ -3370,7 +3477,10 @@ out:
 
 /* ================================================================ 5. the functions of db.h */
 
-typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; } VChg;      /* a waiting change: deep copies */
+typedef struct VAhead { EncMade *made; W5Op *op; uint32_t n; int adds; uint64_t gen; W5Keep keep; WJBuf head; } VAhead;      /* db/ahead.c. op: the operations as they were encoded, NULL: as they are given */
+/* a waiting change: deep copies. gone: its values lie in files, those of a (new rows, as they will stand in the database) or of val (one plain table for every operation with values); then top has the
+ * largest number of every column of whole numbers */
+typedef struct { char *db, *table; W5Op *op; uint32_t n; int adds; W5Keep keep; int kept; char *label, *scope; int gone; VAhead *a; Files val; int64_t *top; } VChg;
 typedef struct { char file[33], db[33], tab[33], *dn, *table, *json; uint64_t v; } VNoted;      /* what a transaction that changes tables wants the companion file to say. table NULL: about the database */
 typedef struct { char *name; uint32_t n, notes, late; uint64_t end; } VSave;      /* end: of the state of a transaction that changes tables, 0: it did not yet */
 typedef struct { char *db, *table, *tmp; uint32_t at; int there; } VMine;      /* a table with the changes [0, at) of this transaction as a file of its own; there: it has rows, so the file exists */
@@ -3387,6 +3497,7 @@ struct Vdb {
     Vdb *temp; VNames gone, emptied;                                 /* temp: the file of the temporary tables (db/sql/temp.c). In that one, gone and emptied: which go, or lose their rows, with the commit */
     VReg **old; uint32_t nold; int run, nest;                        /* old: states that a running command (run) may still look at. nest: a command brings its own begin and end, which mean nothing inside a transaction */
     VChg *chg; uint32_t nchg; VSave *save; uint32_t nsave;
+    uint64_t weight, weight_next; uint32_t floor;                    /* db/ahead.c. weight: bytes of the waiting changes in memory; floor: a running command counts from this change on */
     struct { char *name, *path, *tmp; Vdb *d; } *link; uint32_t nlink;      /* vdb_link; tmp: goes with it. A name that begins with a sign below ' ' is one that only a FROM named (code/files.c) */
     void *arc; char *arcf;                                           /* the archive that archive_read has open during a command, and its path */
     int keep, broken, no_files, page, still, plain; const char *label, *scope;           /* keep: the next change keeps a version. broken: a command of this transaction failed. page: with no_files, but what lies in the .qvcol may be changed (the page of the person who works here). no_files: commands may not name files */
@@ -3434,6 +3545,7 @@ static void tg_after(Vdb *d);
 static int tg_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen);
 static int td_any(VReg *r);
 static void td_note(Vdb *d, int old, uint64_t size);
+static int cln_apart(const char *file, uint32_t wait, int (*gate)(void *ctx, int on), void *ctx, char *err, size_t errlen);      /* utils/cleanup: the large tables with old values are written again, with a short lock */
 static void td_want(Vdb *d, int on);
 static void td_drop(Vdb *d);
 static void qm_close(Vdb *d);
@@ -3665,7 +3777,8 @@ int vdb_open(const char *path, const VdbOpt *o, Vdb **out, char *err, size_t err
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }
-static void vd_chg_free(VChg *c) { w5b_keep_free(&c->keep); free(c->label); free(c->scope); free(c->op); free(c->db); free(c->table); }
+static void va_free(VAhead *h);
+static void vd_chg_free(VChg *c) { va_free(c->a); free(c->a); files_free(&c->val); free(c->top); w5b_keep_free(&c->keep); free(c->label); free(c->scope); free(c->op); free(c->db); free(c->table); }
 static void vd_mine_drop(Vdb *d, uint32_t k) { free(d->mine[k].db); free(d->mine[k].table); d->mine[k] = d->mine[--d->nmine]; }      /* the file itself is in d->tmp */
 static void vd_mine_back(Vdb *d, uint32_t n) { for (uint32_t k = d->nmine; k-- > 0;) if (!n || d->mine[k].at > n) vd_mine_drop(d, k); }      /* only the first n changes are left */
 static void vd_cut(Vdb *d, uint32_t n) { while (d->nchg > n) vd_chg_free(&d->chg[--d->nchg]); vd_mine_back(d, n); }      /* later changes are taken back */
@@ -3689,9 +3802,10 @@ static void vd_end(Vdb *d) {                                         /* the tran
     d->seq++; pg_keys_close(d);
     vd_unlive(d); vd_old_free(d); d->nest = 0;
     if (!d->rlkeep) rl_free(d);
-    for (uint32_t k = 0; k < d->nchg; k++) vd_chg_free(&d->chg[k]);
-    for (uint32_t k = 0; k < d->nsave; k++) free(d->save[k].name);
     int mine = d->pid == v9_getpid();                                /* after a fork the files and the lock are those of the parent */
+    for (uint32_t k = 0; k < d->nchg; k++) { VChg *c = &d->chg[k]; if (!mine) { c->val.lent = 1; if (c->a) for (EncMade *m = c->a->made; m; m = m->next) m->f.lent = 1; } vd_chg_free(c); }
+    for (uint32_t k = 0; k < d->nsave; k++) free(d->save[k].name);
+    d->weight = d->weight_next = 0;
     for (uint32_t k = 0; k < d->ntmp; k++) { if (mine) { cv_sweep(d->tmp[k]); v9_unlink(d->tmp[k]); } free(d->tmp[k]); }      /* w5_apply on it made a lock file */
     vd_mine_back(d, 0);
     free(d->mine); d->mine = NULL;
@@ -3727,7 +3841,7 @@ static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
     td_want(d, 0);
     if (rc && d->live) d->live->lost = 1;
     lock_stop = NULL;
-    old_left = 0;
+    old_left = old_many = 0;
     if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
     if (rc) { d->now = 0; vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }      /* the lock of an immediate transaction is gone: from here on it is one like others */
     vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1; vt_tx->purge = d->o.purge_now ? W5_PURGE_NOW : W5_PURGE_LATER; vt_tx->keep_days = d->o.keep_days;
@@ -3824,6 +3938,7 @@ int vdb_close(Vdb *d, char *err, size_t errlen) {
         const int alone = vt_alone(d->file);
         uint32_t was = d->o.wait_ms;
         d->o.wait_ms = 1;
+        if (old) cln_apart(d->file, 1, NULL, NULL, e, sizeof e);
         if (old && !vd_enter(d, 0, &l, e, sizeof e)) vd_leave(d, &l, cln_tables(e, sizeof e), e, sizeof e);      /* somebody else writes, or the disk is full: the next one who closes. Nothing is lost */
         if (alone && !vd_enter(d, 0, &l, e, sizeof e)) {
             rc = vt_publish_now(vt_tx, 1, err, errlen);
@@ -4223,8 +4338,8 @@ static int vd_foreign_ok(VTx *x, VrDb *b, VrTab *t, const VRules *r, const VuSch
     }
     return rc;
 }
-typedef struct { int keep; const char *label, *scope; int calc; } VKeep;       /* keep: the old values stay as a version. calc: computed columns are filled already */
-static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, char *err, size_t errlen);
+typedef struct { int keep; const char *label, *scope; int calc, ghost; } VKeep;       /* keep: the old values stay as a version. calc: computed columns are filled already. ghost: see vd_run */
+static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, VAhead *h, char *err, size_t errlen);
 
 static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
     VD_BEGIN(d);
@@ -4262,7 +4377,7 @@ static int vdb_create_go(Vdb *d, const VdbTable *t, char *err, size_t errlen) {
         if (!rc) rc = vp_of(n, &p, err, errlen);
         if (!rc) rc = vp_key_ok(r, &p, err, errlen);
         for (uint32_t k = 0; k < p.by.n && !rc; k++) { int64_t at = vu_schema_find(&c, p.by.c[k], strlen(p.by.c[k])); if (at < 0 || !vt_structured(c.f[at].type)) rc = vu_fail(err, errlen, VU_E_SCHEMA, "storage: '%s' is no column that can divide the rows", p.by.c[k]); }
-        if (!rc && t->ncols && t->cols[0].rows) { W5Op op = {.op = W5OP_APPEND, .in = t->cols, .ncols = t->ncols}; char *dn = v9_strdup(b->name); rc = vd_run(x, dn, t->name, &op, 1, (VKeep){0, NULL, NULL, 0}, err, errlen); free(dn); }
+        if (!rc && t->ncols && t->cols[0].rows) { W5Op op = {.op = W5OP_APPEND, .in = t->cols, .ncols = t->ncols}; char *dn = v9_strdup(b->name); rc = vd_run(x, dn, t->name, &op, 1, (VKeep){0, NULL, NULL, 0}, NULL, err, errlen); free(dn); }
         vnames_free(&p.by); vu_schema_free(&c); free(j.p); free(blk.p); free(s.p);
     }
     return vd_leave(d, &l, rc, err, errlen);
@@ -4553,6 +4668,12 @@ int vdb_to_plain(Vdb *d, const char *table, const char *path, char *err, size_t 
     VLOG_LEAVE(d);
     return rc_;
 }
+typedef struct { W5Op *op; W5Keep keep; } VLoad;                       /* db/ahead.c: operations with the values that lie in files */
+static void vo_done(VLoad *l);
+static int vo_load(const VChg *c, const W5Op *ops, VLoad *l, char *err, size_t errlen);
+static int va_fits(const VAhead *h, const VrTab *t);
+#define VD_LOAD 1                                                     /* vd_run: the values are needed after all, and nothing was done yet */
+static _Thread_local int vt_as_begun;                                 /* 1: vdb_table gives a table as the transaction found it, whatever it has changed since. For fs/content.c: a partition of an old blob gets no rows */
 W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
     VU_ERR;
     vt_code = 0;
@@ -4567,7 +4688,7 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
     int rc = r ? vd_tab(d, r, table, &b, &t, err, errlen) : -1;
     if (!rc && t->parent == VR_NONE && vt_parted(t)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "table '%s' is partitioned: vdb_parts names its partitions, each can be read", table);
     int mine = 0;
-    for (uint32_t k = 0; !rc && k < d->nchg; k++) {
+    for (uint32_t k = 0; !rc && !vt_as_begun && k < d->nchg; k++) {
         if (strcmp(d->chg[k].db, d->use)) continue;
         mine |= !strcmp(d->chg[k].table, table);
         size_t n = strlen(d->chg[k].table);
@@ -4592,14 +4713,16 @@ W5Many *vdb_table(Vdb *d, const char *table, char *err, size_t errlen) {
             segs_join = 1;
             W5Write w; w5_write_defaults(&w); w.purge = W5_PURGE_LATER;      /* a file of this transaction alone, it goes with it */
             for (uint32_t k = m->at; !rc && k < d->nchg; k++) {
-                const VChg *c = &d->chg[k];
+                const VChg *c = &d->chg[k]; VLoad ld = {0};
                 if (strcmp(c->db, d->use) || strcmp(c->table, table)) continue;
+                if (c->gone) rc = vo_load(c, c->op, &ld, err, errlen);
                 for (uint32_t q = 0; q < c->n && !rc; q++) {
-                    const W5Op *o = &c->op[q];
+                    const W5Op *o = c->gone ? &ld.op[q] : &c->op[q];
                     if (there) { w5_emptied = 1; rc = w5_apply(tmp, o, c->n - q, &w, err, errlen); if (!rc && w5_emptied == 2) { there = 0; if (v9_unlink(tmp)) rc = VU_SYS(tmp); } w5_emptied = 0; break; }      /* the rest in one step */
                     if (o->op != W5OP_APPEND && o->op != W5OP_UPSERT) { if (o->nrows) rc = vu_fail(err, errlen, VU_E_ARG, "the table has no rows to change"); continue; }
                     if (o->in[0].rows) { rc = w5_write(tmp, o->in, o->ncols, &w, err, errlen); there = !rc; }
                 }
+                vo_done(&ld);
             }
             segs_join = 0;
             m->at = d->nchg; m->there = there;
@@ -4870,7 +4993,8 @@ static int vp_child(VTx *x, VrDb *b, uint32_t up, const char *name, const WJBuf 
     return VU_OK;
 }
 /* rows for a partitioned table go to their partitions */
-static int vd_route(VTx *x, VrDb *b, VrTab *t, const VPart *p, const char *db, const W5Op *o, const W5In *in, uint32_t n, char *err, size_t errlen) {
+/* x NULL: ahead of the lock, for the partitions that g has already */
+static int vd_route(VTx *x, const VReg *g, const char *file, VrDb *b, VrTab *t, const VPart *p, const char *db, const W5Op *o, const W5In *in, uint32_t n, char *err, size_t errlen) {
     const W5In *by[64];
     int rc = vt_in_cols(in, n, &p->by, by, err, errlen);
     uint64_t rows = in[0].rows;
@@ -4887,7 +5011,7 @@ static int vd_route(VTx *x, VrDb *b, VrTab *t, const VPart *p, const char *db, c
         if (!added) continue;
         wjb_put(&name, "", 1);
         char *a = vu_join(table, "#"), *full = vu_join(a, (const char *)name.p);
-        rc = m.n > 65536 ? VT_NO(VU_E_LIMIT, "these rows would make more than 65536 partitions") : vp_child(x, b, up, full, &bounds, err, errlen);
+        rc = m.n > 65536 ? VT_NO(VU_E_LIMIT, "these rows would make more than 65536 partitions") : x ? vp_child(x, b, up, full, &bounds, err, errlen) : VU_OK;
         free(a); free(full);
     }
     uint64_t *at = (uint64_t *)edit_xcalloc(((size_t)m.n + 2) * 8), *pick = (uint64_t *)edit_xmalloc((size_t)rows * 8 + 8);
@@ -4909,10 +5033,12 @@ static int vd_route(VTx *x, VrDb *b, VrTab *t, const VPart *p, const char *db, c
         W5In *some = (W5In *)kalloc(&keep, ((size_t)n + 1) * sizeof *some);
         for (uint32_t c = 0; c < n && !rc; c++) rc = in_pick(&in[c], pick + at[k], at[k + 1] - at[k], &some[c], &keep, err, errlen);
         W5Op one = {.op = o->op, .in = some, .ncols = n, .key = o->key};
-        char *a = vdb_address(x->file, db, names[k]);
-        W5Write w; w5_write_defaults(&w); w.purge = x->purge;
+        VrTab *there;
+        if (!x && !rc && vr_find_tab(g, b, names[k], &there, err, errlen) != 1) { w5b_keep_free(&keep); continue; }
+        char *a = vdb_address(file, db, names[k]);
+        W5Write w; w5_write_defaults(&w); if (x) w.purge = x->purge;
         vt_routing++;
-        if (!rc) rc = w5_apply(a, &one, 1, &w, err, errlen);
+        if (!rc) rc = x ? w5_apply(a, &one, 1, &w, err, errlen) : w5_apply_go(a, &one, 1, &w, err, errlen);
         vt_routing--;
         free(a);
         w5b_keep_free(&keep);
@@ -4923,13 +5049,14 @@ static int vd_route(VTx *x, VrDb *b, VrTab *t, const VPart *p, const char *db, c
 }
 /* the operations on one table, inside a change that is open */
 #include "flow.c"
-static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, char *err, size_t errlen) {
+/* h: NULL, or what was made of them before the lock (ahead.c). v.ghost: the values are nowhere else; -> VD_LOAD when they are needed: then nothing was done yet */
+static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, uint32_t n, VKeep v, VAhead *h, char *err, size_t errlen) {
     VFlow log = {0};
     VrDb *b; VrTab *t; VRules *r; VPart p = {0}; VuSchema c = {0};
     char *a = vdb_address(x->file, db, table);
     W5Keep keep = {0};
     W5Op *own = (W5Op *)edit_xmalloc(((size_t)n + 1) * sizeof *own);
-    W5Many *now = NULL; const int calc = vt_calc_ok;
+    W5Many *now = NULL; const int calc = vt_calc_ok; int use = 0;
     vt_calc_ok = 1;
     int rc = vr_need(x->r, db, table, &b, &t, err, errlen);
     if (!rc) rc = vt_may_write(x->r, a, t, &r, err, errlen);
@@ -4944,8 +5071,14 @@ static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, ui
         }
         vnames_free(&q.by);
     }
+    use = !rc && h && t->parent == VR_NONE && va_fits(h, t);
+    if (!rc && v.ghost && (!use || p.parted || r->nfk || r->flow || h->made->next || h->made->first != (vt_there(a) <= 0))) { rc = VD_LOAD; use = 0; }
+    if (use && h->op) { ops = h->op; n = h->n; }                     /* never more of them */
+    if (use) { enc_checked = !p.parted && !strcmp(h->made->path, a); enc_made = h->made; h->made = NULL; enc_ghost = v.ghost; }
     for (uint32_t k = 0; k < n && !rc; k++) {
         own[k] = ops[k];
+        if (v.ghost) break;
+        if (use && h->op && !p.parted) continue;
         if (ops[k].op != W5OP_APPEND && ops[k].op != W5OP_UPSERT) {
             if (p.parted && ops[k].nrows) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: a row is named by its partition (vdb_parts) and its number there", table);
             if (!rc && r->calc && !v.calc && ops[k].op == W5OP_UPDATE && ops[k].nrows && c.n) {
@@ -4955,9 +5088,9 @@ static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, ui
             continue;
         }
         if (!ops[k].in || !ops[k].ncols) { rc = VT_NO(VU_E_ARG, "operation %u: no columns", k); break; }
-        if (c.n) { W5In *in; if (!(rc = vd_full(r, &c, &ops[k], &in, &keep, err, errlen))) { own[k].in = in; own[k].ncols = c.n; } }
+        if (c.n && !(use && h->op)) { W5In *in; if (!(rc = vd_full(r, &c, &ops[k], &in, &keep, err, errlen))) { own[k].in = in; own[k].ncols = c.n; } }
         if (!rc && p.parted && own[k].in[0].rows) {
-            rc = vd_route(x, b, t, &p, db, &own[k], own[k].in, own[k].ncols, err, errlen);
+            rc = vd_route(x, x->r, x->file, b, t, &p, db, &own[k], own[k].in, own[k].ncols, err, errlen);
             if (!rc && (rc = vr_need(x->r, db, table, &b, &t, err, errlen)) == 0) rc = vt_rules(x->r, t, &r, err, errlen);      /* new partitions move the list of tables */
         }
     }
@@ -4965,6 +5098,9 @@ static int vd_run(VTx *x, const char *db, const char *table, const W5Op *ops, ui
     if (!rc && p.parted && v.keep) rc = VT_NO(VU_E_UNSUPPORTED, "table '%s' is partitioned: versions belong to its partitions", table);
     if (!rc && !p.parted) rc = fl_look(&log, x, b, t, r, own, n, err, errlen);
     if (!rc && !p.parted) { W5Write w; w5_write_defaults(&w); w.versioned = v.keep; w.version_label = v.label; w.scope_name = v.scope; w.purge = x->purge; if (now) { w5set_close(now); now = NULL; } rc = w5_apply(a, own, n, &w, err, errlen); }
+    if (rc && v.ghost && enc_ghost == 2) { rc = VD_LOAD; if (err && errlen) err[0] = 0; vt_code = 0; }      /* other columns than those of the table */
+    if (use) { h->made = enc_made; enc_made = NULL; }
+    enc_ghost = enc_checked = 0;
     if (!rc) rc = fl_put(&log, x, db, err, errlen); else fl_free(&log);
     if (now) w5set_close(now);
     vt_calc_ok = calc;
@@ -4990,6 +5126,8 @@ static int vd_deep(const W5Op *ops, uint32_t n, VChg *c, char *err, size_t errle
     return VU_OK;
 }
 #include "sql/rows.c"
+static int vg_sums(W5Many *s, const uint64_t *pos, uint64_t n, uint8_t *out, char *err, size_t errlen);
+#include "ahead.c"
 static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err, size_t errlen) {
     VD_BEGIN(d);
     if (!table || (!ops && n)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
@@ -4998,13 +5136,17 @@ static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n,
     if (d->o.read_only) return vd_only_read(d, err, errlen);
     if (!n) return VU_OK;
     if (!d->in || d->live) {
-        W5Lock l; const double until = rl_until(d);
+        W5Lock l; const double until = rl_until(d); VAhead h;
+        vd_ahead_now(d, table, ops, n, (VKeep){d->keep, NULL, NULL, 0, 0}, &h);
         for (;;) {
+            uint64_t many = 0; for (uint32_t k = 0; k < n; k++) many += ops[k].in && ops[k].ncols ? ops[k].in[0].rows : ops[k].nrows;
+            vt_team = !d->in && !d->live && many <= TEAM_ROWS;
             int rc = vd_enter(d, 0, &l, err, errlen);
-            if (rc) return rc;
-            if (!(rc = rl_check(d, vt_tx, d->use, table, ops, n, err, errlen))) rc = vd_run(vt_tx, d->use, table, ops, n, (VKeep){d->keep, d->label, d->scope, 0}, err, errlen);
+            vt_team = 0;
+            if (rc) { va_free(&h); return rc; }
+            if (!(rc = rl_check(d, vt_tx, d->use, table, ops, n, err, errlen))) rc = vd_run(vt_tx, d->use, table, ops, n, (VKeep){d->keep, d->label, d->scope, 0, 0}, &h, err, errlen);
             rc = vd_leave(d, &l, rc, err, errlen);
-            if (rc != VU_E_BUSY || !rl_hit || d->in || rl_wait(d, until)) return rc;      /* another transaction holds one of these rows: when it is through */
+            if (rc != VU_E_BUSY || !rl_hit || d->in || rl_wait(d, until)) { va_free(&h); return rc; }      /* another transaction holds one of these rows: when it is through */
         }
     }
     VrDb *b; VrTab *t; VRules *r; VuSchema c; W5Many *now = NULL;
@@ -5032,7 +5174,7 @@ static int vdb_change_go(Vdb *d, const char *table, const W5Op *ops, uint32_t n,
         if (now) w5set_close(now);
         if (!rc || c.n) vu_schema_free(&c);
     }
-    if (rc) vd_chg_free(g); else d->nchg++;
+    if (rc) vd_chg_free(g); else { d->weight += vo_held(g); d->nchg++; vd_pack(d); }
     vt_code = 0;
     return rc;
 }
@@ -5304,19 +5446,59 @@ static int vdb_commit_go(Vdb *d, char *err, size_t errlen) {
     if (!d->nchg) { vd_end(d); return VU_OK; }
     for (const double until = rl_until(d);;) { const int rc = vd_put(d, 0, err, errlen); if (rc != VU_E_BUSY || !rl_hit || !d->in || rl_wait(d, until)) return rc; }
 }
+/* changes that go in together, from k on: rows added again and again to one table */
+static uint32_t vd_group(const Vdb *d, uint32_t k, W5Op *const *now, W5Op **all, uint32_t *n) {
+    const VChg *c = &d->chg[k];
+    uint32_t to = k + 1, at = 0;
+    *n = c->n;
+    while (c->adds && !c->kept && !c->gone && to < d->nchg && d->chg[to].adds && !d->chg[to].kept && !d->chg[to].gone && vg_same_table(&d->chg[to], c->db, c->table)) *n += d->chg[to++].n;
+    *all = (W5Op *)edit_xmalloc(((size_t)*n + 1) * sizeof **all);
+    for (uint32_t q = k; q < to; q++) { memcpy(*all + at, now[q] ? now[q] : d->chg[q].op, (size_t)d->chg[q].n * sizeof **all); at += d->chg[q].n; }
+    return to;
+}
+/* the images of all changes, without the lock. r, s: the state that now (NULL: the operations as they were noted) is meant for. Those of new rows stay good when it moves on */
+static void vd_prepare(Vdb *d, const VReg *r, const VSnap *s, W5Op *const *now, VAhead *h) {
+    for (uint32_t k = 0, to; k < d->nchg; k = to) {
+        const VChg *c = &d->chg[k]; W5Op *all; uint32_t n, q = 0; char e[200]; VLoad ld = {0};
+        to = vd_group(d, k, now, &all, &n);
+        if (!c->adds) while (q < k && !vg_same_table(&d->chg[q], c->db, c->table)) q++;
+        if (c->kept || c->a || (c->adds ? h[k].made != NULL : q < k)) { free(all); continue; }      /* the row numbers of a second change are those after the first one */
+        va_free(&h[k]);
+        if (!c->gone || !vo_load(c, all, &ld, e, sizeof e)) vd_ahead(d, r, s, c->db, c->table, c->gone ? ld.op : all, n, (VKeep){0, NULL, NULL, 1, 0}, &h[k]);
+        if (c->gone) { free(h[k].op); h[k].op = NULL; w5b_keep_free(&h[k].keep); memset(&h[k].keep, 0, sizeof h[k].keep); vo_done(&ld); }      /* they are read again when it is their turn */
+        free(all);
+    }
+}
+/* the changes of table t, with the row numbers that they have in the state of x. g: what vg_saw found */
+static int vd_moved(Vdb *d, VTx *x, const VMerge *g, uint32_t ng, W5Op **now, W5Keep *keep, char *err, size_t errlen) {
+    int rc = VU_OK;
+    for (uint32_t q = 0; q < ng && !rc; q++) {
+        VrDb *b0, *b1; VrTab *t0, *t1;
+        if ((rc = vr_need(d->was, g[q].db, g[q].table, &b0, &t0, err, errlen)) || (rc = vr_need(x->r, g[q].db, g[q].table, &b1, &t1, err, errlen))) break;
+        if (memcmp(t1->id, t0->id, 16)) rc = VU_E_CONFLICT;
+        else if (t1->gen != t0->gen) rc = vg_move(d, x, &g[q], b1, t1, now, keep, err, errlen);
+    }
+    return rc;
+}
 /* what the transaction has noted goes into the file. live: as a state that only it sees, and it goes on */
 static int vd_put(Vdb *d, int live, char *err, size_t errlen) {
     W5Lock l;
     rl_hit = 0;
-    W5Keep keep = {0};
-    W5Op **now = (W5Op **)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *now);
+    W5Keep keep = {0}, keep1 = {0};
+    W5Op **now = (W5Op **)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *now), **now1 = (W5Op **)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *now1);      /* now1: moved without the lock, for the state gen1 */
+    uint64_t *gen1 = (uint64_t *)edit_xcalloc(((size_t)d->nchg + 1) * 8);
+    VAhead *h = (VAhead *)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *h);
     VMerge *g = NULL; uint32_t ng = 0;
-    int rc, known = 0;
+    int rc, known = 0, tries = 0, heavy = 0;
+    vd_prepare(d, d->was, &d->snap, now, h);
+    for (uint32_t k = 0; k < d->nchg; k++) heavy |= !d->chg[k].adds && h[k].made;
 again:
-    if ((rc = vd_enter(d, 0, &l, err, errlen))) {                    /* busy: the transaction is still open, commit again */
-        vg_free(g, ng); free(now); w5b_keep_free(&keep);
-        if (rc != VU_E_BUSY && !live) vd_end(d);
-        return rc;
+    vt_team = !live && !d->now && !d->live && d->weight < (1u << 20);      /* a large one would keep the others waiting */
+    rc = vd_enter(d, 0, &l, err, errlen);
+    vt_team = 0;
+    if (rc) {                                                        /* busy: the transaction is still open, commit again */
+        if (rc != VU_E_BUSY && !live) goto over;
+        goto out;
     }
     VTx *x = vt_tx;
     int look = 0;
@@ -5330,47 +5512,69 @@ again:
         else if (!rc && !c->adds && t1->gen != t0->gen && !now[k]) {
             uint32_t q = 0;
             while (q < ng && (strcmp(g[q].db, c->db) || strcmp(g[q].table, c->table))) q++;
-            if (q < ng) rc = vg_move(d, x, &g[q], b1, t1, now, &keep, err, errlen); else look = 1;
+            if (q == ng) look = 1;
+            else if (now1[k] && gen1[k] == t1->gen) { for (uint32_t z = 0; z < d->nchg; z++) if (vg_same_table(&d->chg[z], c->db, c->table)) now[z] = now1[z]; }
+            else if (heavy && tries < VA_TRIES) look = 1;            /* others were faster once more: encoding is not done under the lock yet */
+            else rc = vg_move(d, x, &g[q], b1, t1, now, &keep, err, errlen);
         }
         if (!rc && !look && !c->adds && vt_has_parts(b1, t1)) for (uint32_t q = 0; q < b1->nt && !rc; q++) if (b1->t[q].parent == t1->no) { VrTab *o = vr_find_no(b0, b1->t[q].no); if (!o || o->gen != b1->t[q].gen) rc = vu_fail(err, errlen, VU_E_CONFLICT, "somebody else changed table '%s' since the transaction began: begin again", c->table); }
     }
-    if (!rc && look && !known) {                                     /* the reading is done without the lock; once, for every table, so the second time is the last */
+    if (!rc && look && (!known || (heavy && tries < VA_TRIES))) {    /* the reading is done without the lock; what was seen once, for every table */
         memset(now, 0, (size_t)d->nchg * sizeof *now);
         w5b_keep_free(&keep); memset(&keep, 0, sizeof keep);
         rc = vd_leave(d, &l, VU_OK, err, errlen);
-        g = (VMerge *)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *g);
-        for (uint32_t k = 0; k < d->nchg && !rc; k++) {
+        if (!known) g = (VMerge *)edit_xcalloc(((size_t)d->nchg + 1) * sizeof *g);
+        for (uint32_t k = 0; k < d->nchg && !rc && !known; k++) {
             uint32_t q = 0;
             if (d->chg[k].adds) continue;
             while (q < ng && !vg_same_table(&d->chg[k], g[q].db, g[q].table)) q++;
             if (q == ng) rc = vg_saw(d, d->chg[k].db, d->chg[k].table, &g[ng++], err, errlen);
         }
         known = 1;
+        if (!rc && heavy) {                                          /* moved to the state of now, and encoded for it */
+            tries++;
+            memset(now1, 0, (size_t)d->nchg * sizeof *now1); memset(gen1, 0, (size_t)d->nchg * 8);
+            for (uint32_t k = 0; k < d->nchg; k++) if (!d->chg[k].adds) va_free(&h[k]);      /* they point to the old ones */
+            w5b_keep_free(&keep1); memset(&keep1, 0, sizeof keep1);
+            VReg *r = vr_look(d->file, err, errlen);
+            if (!r) rc = vu_classify(0, err);
+            else {
+                const VSnap s = {d->file, r->ino, r->end, r->salt, r->wal_end, r->walfd + 1}, *was = vt_snap; VTx y = {.file = d->file, .r = r};
+                vt_snap = &s;
+                rc = vd_moved(d, &y, g, ng, now1, &keep1, err, errlen);
+                vt_snap = was;
+                for (uint32_t k = 0; k < d->nchg && !rc; k++) { VrDb *b; VrTab *t; if (now1[k] && !(rc = vr_need(r, d->chg[k].db, d->chg[k].table, &b, &t, err, errlen))) gen1[k] = t->gen; }
+                if (!rc) vd_prepare(d, r, &s, now1, h);
+                vr_free(r);
+                if (rc == VU_E_CONFLICT || rc == VU_E_NOTFOUND) { rc = VU_OK; if (err && errlen) err[0] = 0; tries = VA_TRIES; memset(now1, 0, (size_t)d->nchg * sizeof *now1); }      /* the lock decides, and says it */
+            }
+        }
         if (!rc) goto again;
-        vg_free(g, ng); free(now); w5b_keep_free(&keep);
-        if (!live) vd_end(d);
         vt_code = 0;
-        return rc;
+        goto over;
     }
     if (!rc && look) rc = vu_fail(err, errlen, VU_E_OTHER, "a change was not looked at");
-    for (uint32_t k = 0; k < d->nchg && !rc; k++) rc = rl_check(d, x, d->chg[k].db, d->chg[k].table, now[k] ? now[k] : d->chg[k].op, d->chg[k].n, err, errlen);
+    for (uint32_t k = 0; k < d->nchg && !rc; k++) {
+        const VChg *c = &d->chg[k]; const W5Op *op = now[k] ? now[k] : c->op; VLoad ld = {0}; int up = 0;
+        for (uint32_t q = 0; q < c->n; q++) up |= op[q].op == W5OP_UPSERT;
+        if (c->gone && up) { if ((rc = vo_load(c, op, &ld, err, errlen))) break; op = ld.op; }
+        rc = rl_check(d, x, c->db, c->table, op, c->n, err, errlen);
+        vo_done(&ld);
+    }
     if (rc == VU_E_BUSY && rl_hit) {                                 /* the transaction stays open: vdb_commit_go waits and comes back */
         rc = vd_leave(d, &l, rc, err, errlen);
-        vg_free(g, ng); free(now); w5b_keep_free(&keep);
-        return rc;
+        goto out;
     }
     if (!live && d->was->rfd >= 0) { v9_close_fd(d->was->rfd); d->was->rfd = -1; }           /* the old state is not read any more: deleted values may be overwritten */
-    for (uint32_t k = 0; k < d->nchg && !rc;) {
-        const VChg *c = &d->chg[k];
-        uint32_t to = k + 1, n = c->n;
-        while (c->adds && !c->kept && to < d->nchg && d->chg[to].adds && !d->chg[to].kept && !strcmp(d->chg[to].db, c->db) && !strcmp(d->chg[to].table, c->table)) n += d->chg[to++].n;      /* rows added again and again are one change */
-        W5Op *all = (W5Op *)edit_xmalloc(((size_t)n + 1) * sizeof *all);
-        uint32_t at = 0;
-        for (uint32_t q = k; q < to; q++) { memcpy(all + at, now[q] ? now[q] : d->chg[q].op, (size_t)d->chg[q].n * sizeof *all); at += d->chg[q].n; }
-        rc = vd_run(x, c->db, c->table, all, n, (VKeep){c->kept, c->label, c->scope, 1}, err, errlen);
-        free(all);
+    for (uint32_t k = 0, to; k < d->nchg && !rc; k = to) {
+        const VChg *c = &d->chg[k]; W5Op *all; uint32_t n; VLoad ld = {0};
+        to = vd_group(d, k, now, &all, &n);
+        VKeep v = {c->kept, c->label, c->scope, 1, c->gone && c->a};
+        if (c->gone && !c->a) rc = vo_load(c, all, &ld, err, errlen);
+        if (!rc) rc = vd_run(x, c->db, c->table, c->gone && !c->a ? ld.op : all, n, v, c->a ? c->a : &h[k], err, errlen);
+        if (rc == VD_LOAD && !(rc = vo_load(c, all, &ld, err, errlen))) { v.ghost = 0; rc = vd_run(x, c->db, c->table, ld.op, n, v, NULL, err, errlen); }
+        vo_done(&ld); free(all); va_free(&h[k]);
         if (!rc && vt_is_keys(c->db, c->table)) vd_did(d, x->r, c->db);
-        k = to;
     }
     if (live && !rc) {                                               /* from here on every step is written at once */
         VLive *v = (VLive *)edit_xcalloc(sizeof *v);
@@ -5381,8 +5585,14 @@ again:
         d->run++; rc = vd_leave(d, &l, rc, err, errlen); d->run--;
         if (rc) vd_unlive(d);
     } else rc = vd_leave(d, &l, rc, err, errlen);
-    vg_free(g, ng); free(now); w5b_keep_free(&keep);
+    if (live) goto out;
+over:
+    for (uint32_t k = 0; h && k < d->nchg; k++) va_free(&h[k]);
+    free(h); h = NULL;
     if (!live) vd_end(d);
+out:
+    for (uint32_t k = 0; h && k < d->nchg; k++) va_free(&h[k]);
+    free(h); vg_free(g, ng); free(now); free(now1); free(gen1); w5b_keep_free(&keep); w5b_keep_free(&keep1);
     return rc;
 }
 static int vd_go_live(Vdb *d, char *err, size_t errlen) {
@@ -5662,7 +5872,7 @@ static int vdb_vacuum_go(Vdb *d, const char *into, char *err, size_t errlen) {
         VReg *r = vr_look(d->file, err, errlen);
         int old = r && td_any(r);
         vr_free(r);
-        if (old && !vrep_may_write(d->file, NULL, 0)) { if ((rc = vd_enter(d, 0, &l, err, errlen)) || (rc = vd_leave(d, &l, cln_tables(err, errlen), err, errlen))) return rc; }
+        if (old && !vrep_may_write(d->file, NULL, 0)) { char e[200]; cln_apart(d->file, d->o.wait_ms, NULL, NULL, e, sizeof e); if ((rc = vd_enter(d, 0, &l, err, errlen)) || (rc = vd_leave(d, &l, cln_tables(err, errlen), err, errlen))) return rc; }
     }
     if (into) {
         if (may_go(d->file, VCOL_MAY_READ, err, errlen)) return VU_E_PERM;
@@ -5729,7 +5939,7 @@ static int vdb_backup_go(const char *path, const char *dst, int with, char *err,
         rc = vr_build(r, NULL, g.tmp, err, errlen);
         if (!rc) rc = cln_stage(g.tmp, err, errlen);                 /* deleted and replaced values do not leave with a backup, whatever others do with the file meanwhile */
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
-        if (!rc && with && !(rc = qv_copy(path, dst, 1, err, errlen))) rc = dv_copy(path, dst, 1, err, errlen);
+        if (!rc && with && !(rc = qv_copy(path, dst, 1, err, errlen)) && !(rc = dv_copy(path, dst, 1, err, errlen))) asv_along(path, dst, 0);
     }
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);

@@ -730,6 +730,23 @@ static void wap_left_see(Wap *a) {
     }
     pthread_mutex_unlock(&a->mu); free(n);
 }
+/* they count for everybody who has the file open, so whoever only signs in to this service looks and does not change them, unless they may manage it */
+static int wap_autosave(WapConn *c, WapFile *f, PbIn r, WJBuf *out, char *err, size_t errlen) {
+    char *json = NULL; int bad = 0, rc = VU_OK; WJBuf q = {NULL, 0, 0};
+    while (pb_next(&r)) if (r.f == 2 && r.w == 2) { free(json); bad |= !(json = wap_text(&r)); }
+    LpOpt p; const char *s = json ? json : "{\"do\":\"show\"}";
+    if (bad || r.bad) rc = vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    else if (!(rc = lp_open(&p, s, strlen(s), " do after_ms every_ms ", err, errlen))) {
+        const char *what = lp_text(&p, "do");
+        if (p.rc) rc = p.rc;
+        else if (c->a->o->users && !c->now.manage && (!what || strcmp(what, "show"))) rc = vu_fail(err, errlen, VU_E_PERM, "these times count for everybody who has the file open: only who may manage the users changes them");
+        else { size_t n = strlen(s); while (n && s[n - 1] != '}') n--; wjb_put(&q, s, n ? n - 1 : 0); vu_s(&q, p.d.node[p.x].n ? ",\"path\":" : "\"path\":"); wj_quote((const uint8_t *)f->path, strlen(f->path), 0, &q); vu_s(&q, "}"); rc = vcol_autosave((const char *)q.p, q.n, out, err, errlen);
+            uint64_t at = 0; while (!rc && at + 8 < out->n && memcmp(out->p + at, ",\"path\":", 8)) at++;      /* where the file lies here is no business of the page */
+            if (!rc && at + 8 < out->n) { out->n = at; vu_s(out, "}"); } }
+    }
+    if (!(bad || r.bad)) lp_close(&p);
+    free(q.p); free(json); return rc;
+}
 /* 0: go on */
 static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     PbIn r = pb_in(q->p, q->n); uint64_t id = 0; uint32_t kind = 0; const uint8_t *p = NULL; uint64_t n = 0; char err[600] = ""; int rc = VU_OK, quiet = 0;
@@ -744,8 +761,8 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
-    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
-    WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31) ? NULL : wap_of(c, no);
+    if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (kind == 32) change = 0; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
+    WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31 && kind != 32) ? NULL : wap_of(c, no);
     if (!rc && c->l) rc = wap_host_may(c, kind, change != 0, one, pb_in(p, n), err, sizeof err);
     if (!rc && !c->l && wap_far(c, q, id, kind, pb_in(p, n), f, change != 0, &rc, o, err, sizeof err)) {}
     else if (rc) {}
@@ -755,7 +772,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     else if (kind == 9) { wap_cancel(c, no); return wap_done(c, o, id, 0, NULL); }
     else if (kind == 23) return wap_works(c, o, id);
     else if (kind == 24) rc = wap_follow(c, no, id, err, sizeof err);
-    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29 && kind != 31)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
+    else if (kind < 5 || (kind > 11 && (kind < 20 || kind > 24) && kind != 29 && kind != 31 && kind != 32)) rc = vu_fail(err, sizeof err, VU_E_UNSUPPORTED, "this service does not know such a question");
     else if (!f && __atomic_load_n(&c->cuts, __ATOMIC_ACQUIRE) && no && no <= c->last) return wap_cut(c, o, id, 2, "the connection to the server broke");
     else if (!f) rc = vu_fail(err, sizeof err, VU_E_NOTFOUND, "this file is not open");
     else if (kind == 5) { for (uint32_t k = 0; k < WAP_FILES; k++) if (c->file[k] == f) c->file[k] = NULL; wap_file_end(f); return wap_done(c, o, id, 0, NULL); }
@@ -768,6 +785,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
         pthread_mutex_unlock(&f->mu);
         if (!rc) return wap_done(c, o, id, 0, NULL);
     } else if (c->a->o->users && !f->line && (rc = vuc_guard(c->a->o->users, f->path, 0, err, sizeof err))) {}
+    else if (kind == 32) { WJBuf said = {NULL, 0, 0}; if (!(rc = wap_autosave(c, f, pb_in(p, n), &said, err, sizeof err))) { const int gone = wap_done(c, o, id, 0, &said); free(said.p); return gone; } free(said.p); }
     else if (kind == 22 && (rc = wap_work_may(c, f, pb_in(p, n), err, sizeof err))) {}
     else if ((kind == 20 || kind == 21) && f->cap && !(f->cap->any & ~(uint32_t)RG_SELECT)) rc = vu_fail(err, sizeof err, VU_E_PERM, "this user may only read in this file");
     else if (kind == 20) { WJBuf had = {NULL, 0, 0}; const int64_t k = wap_take(f, pb_in(p, n), &had, err, sizeof err); if (k >= 0) { const int gone = wap_done(c, o, id, k, &had); free(had.p); return gone; } rc = (int)k; }

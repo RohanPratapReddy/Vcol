@@ -6,7 +6,7 @@ static char *vca_data(const char *dir, const VcfEnt *e, int *there) {
     static const char *const other[] = {".vcol", ".ptn.lku", ".vcolx", ""};
     size_t cut = strlen(e->name); char *p = NULL; *there = 0;
     if (e->kind == VCF_PLK) { *there = 1; return NULL; }              /* a set says itself where its files are */
-    if (e->kind == VCF_OTHER) { *there = 1; return NULL; }
+    if (e->kind == VCF_OTHER && !vcf_save(e->name)) { *there = 1; return NULL; }
     if (e->kind >= VCF_HIST) { cut -= strlen(strrchr(e->name, '.')); char *n = vu_dup(e->name, cut); p = vu_join(dir, n); free(n); *there = vu_exists(p) != 0; return p; }
     cut -= e->kind == VCF_VVL ? 8 : 6;
     char *stem = vu_dup(e->name, cut), *at = vu_join(dir, stem);
@@ -101,7 +101,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
         vu_s(out, "{\"path\":"); vu_q(out, cfg); vu_f(out, ",\"exists\":%s,\"bytes\":%llu,\"generation\":%llu,\"files\":[", is ? "true" : "false", VU_U(is ? st.st_size : 0), VU_U(s ? s->gen : 0));
         for (uint32_t k = 0; s && k < s->n; k++) {
             const VcfEnt *x = &s->e[k]; int there; char *of = vca_data(dir, x, &there);
-            vu_s(out, k ? ",{\"name\":" : "{\"name\":"); vu_q(out, x->name); vu_f(out, ",\"kind\":\"%s\",\"bytes\":%llu,\"changed\":%llu,\"alone\":%s,\"of\":", vca_kind(x->kind), VU_U(x->len), VU_U(x->ms), there ? "false" : "true");
+            vu_s(out, k ? ",{\"name\":" : "{\"name\":"); vu_q(out, x->name); vu_f(out, ",\"kind\":\"%s\",\"bytes\":%llu,\"changed\":%llu,\"alone\":%s,\"of\":", vcf_save(x->name) ? "autosave" : vca_kind(x->kind), VU_U(x->len), VU_U(x->ms), there ? "false" : "true");
             if (of) vu_q(out, vcf_last(of)); else vu_s(out, "null");
             vu_s(out, "}"); free(of);
         }

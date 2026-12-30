@@ -539,9 +539,9 @@ typedef struct Change_ {
     int swaps;                                                                         /* 1: the rows in del go only because new ones with their keys come: an update */
 } Change;
 
-typedef struct { char **p; uint32_t n; uint32_t *flags, *groups; uint64_t *first, *rows; } Files;
+typedef struct { char **p; uint32_t n; uint32_t *flags, *groups; uint64_t *first, *rows; int lent; } Files;      /* lent: the files stay when this list goes */
 
-static inline void files_free(Files *f) { for (uint32_t k = 0; k < f->n; k++) { v9_unlink(f->p[k]); free(f->p[k]); } free(f->p); free(f->flags); free(f->groups); free(f->first); free(f->rows); memset(f, 0, sizeof *f); }
+static inline void files_free(Files *f) { for (uint32_t k = 0; k < f->n; k++) { if (!f->lent) v9_unlink(f->p[k]); free(f->p[k]); } free(f->p); free(f->flags); free(f->groups); free(f->first); free(f->rows); memset(f, 0, sizeof *f); }
 static inline char *files_new(Files *f, const char *path, const char *kind, uint32_t flags, uint32_t group, uint64_t first, uint64_t rows) {
     char *t = tmp_name(path, kind);
     if (!t) return NULL;
@@ -551,6 +551,43 @@ static inline char *files_new(Files *f, const char *path, const char *kind, uint
     if (!f->p || !f->flags || !f->groups || !f->first || !f->rows) abort();
     f->p[f->n] = t; f->flags[f->n] = flags; f->groups[f->n] = group; f->first[f->n] = first; f->rows[f->n] = rows; f->n = n;
     return t;
+}
+/* THE IMAGES OF A CHANGE OF A TABLE, MADE BEFORE THE WRITERS' LOCK. With enc_ahead commit_go ends when they are made and puts them into enc_made; nothing is locked and nothing is written into the
+ * file. The same change made again under the lock finds them there: new rows if their columns still are those of the table, everything else only if the table is in the same state (gen) */
+typedef struct EncMade {
+    struct EncMade *next; char *path;
+    Files f;
+    uint64_t gen, was, rows;                                         /* the state it was made from, its stored rows, and how many come */
+    int adds, first, partly, stays;                                  /* adds: only new rows. first: those of an empty table. stays: whoever takes it leaves the files */
+} EncMade;
+static __thread int enc_ahead;
+static __thread EncMade *enc_made;
+static __thread int enc_checked;                                     /* 1: the rules were tested with these values when enc_made was made, and they are still the same */
+static __thread int enc_ghost;                                       /* 1: the values of the new rows are only in enc_made; 2: and they could not be taken from there */
+static void enc_free(EncMade *m) { while (m) { EncMade *n = m->next; m->f.lent = 0; files_free(&m->f); free(m->path); free(m); m = n; } }
+static void enc_keep(const char *path, Files *f, uint64_t gen, uint64_t was, uint64_t rows, int adds, int first, int partly) {
+    EncMade *m = (EncMade *)edit_xcalloc(sizeof *m), **to = &enc_made;
+    m->path = (char *)edit_xmalloc(strlen(path) + 1); strcpy(m->path, path);
+    m->f = *f; memset(f, 0, sizeof *f);
+    m->gen = gen; m->was = was; m->rows = rows; m->adds = adds; m->first = first; m->partly = partly;
+    while (*to) to = &(*to)->next;                                   /* in the order in which they are asked for */
+    *to = m;
+}
+static int enc_take(const char *path, uint64_t gen, uint64_t rows, int adds, int first, Files *f, uint64_t *was, int *partly) {
+    if (enc_ahead) return 0;
+    for (EncMade **at = &enc_made; *at; at = &(*at)->next) {
+        EncMade *m = *at;
+        if (m->first != first || m->adds != adds || m->rows != rows || strcmp(m->path, path) || (!adds && m->gen != gen)) continue;
+        *was = m->was; *partly = m->partly;
+        if (!m->stays) { *f = m->f; *at = m->next; free(m->path); free(m); return 1; }
+        memset(f, 0, sizeof *f);
+        const uint32_t n = f->n = m->f.n;
+        f->p = (char **)edit_xcalloc((n + 1) * sizeof *f->p); f->flags = (uint32_t *)edit_xcalloc((n + 1) * 4ull); f->groups = (uint32_t *)edit_xcalloc((n + 1) * 4ull);
+        f->first = (uint64_t *)edit_xcalloc((n + 1) * 8ull); f->rows = (uint64_t *)edit_xcalloc((n + 1) * 8ull); f->lent = 1;
+        for (uint32_t k = 0; k < n; k++) { f->p[k] = (char *)edit_xmalloc(strlen(m->f.p[k]) + 1); strcpy(f->p[k], m->f.p[k]); f->flags[k] = m->f.flags[k]; f->groups[k] = m->f.groups[k]; f->first[k] = m->f.first[k]; f->rows[k] = m->f.rows[k]; }
+        return 1;
+    }
+    return 0;
 }
 static int parts_write(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint64_t *ids, uint64_t next, uint64_t first, const VHead *head, uint64_t unit, Files *f, char *err, size_t errlen);      /* table/parts.c */
 static int parts_new(const char *path, const W5In *in, uint32_t n, const W5Write *w, const uint64_t *ids, uint64_t next, const VHead *head, char *err, size_t errlen);
@@ -819,6 +856,9 @@ static uint64_t ov_over(const W5Many *s, uint64_t from) {
 }
 static uint64_t ov_ended(const W5Many *s) { return ov_over(s, 0); }
 static __thread int old_left;                                        /* a change of a database left old values in the file */
+static __thread int old_many;                                        /* and so many that nobody waits for a quiet moment: they go beside the work (cln_apart) */
+#define CHANGES_LARGE (64ull << 20)                                  /* a table of this size is not written again under the lock, .. */
+#define CHANGES_WAIT 4                                               /* .. unless so many times more changes wait than in a small one: then the other way does not get through */
 static int sf_is(W5Many *s);                                         /* safe/safe.c */
 static int struct_lift(W5Many *s, const Change *c, Change *o, W5Keep *k, char *err, size_t errlen);      /* table/structs.c */
 static int enums_new(W5Many *s, const W5In *in, uint32_t n, int grow, char *err, size_t errlen);
@@ -827,9 +867,45 @@ static uint32_t change_needs(const Change *c, const W5Write *w) {
     return (c->nset || c->swaps ? VCOL_MAY_UPDATE : 0) | ((c->ndel && !c->swaps) || c->ndrop ? VCOL_MAY_DELETE : 0) | (c->nins || c->nrows_cols ? VCOL_MAY_APPEND : 0) |
            (c->ncols ? VCOL_MAY_CREATE : 0) | (w->versioned ? VCOL_MAY_VERSION | MAY_INNER : 0) | VCOL_MAY_WRITE;
 }
+/* CHANGES OF A PLAIN FILE, WITH THE LOCK ONLY FOR THE LAST STEP. Everything is read and encoded without it (free_go, below). If another writer was faster, commit_go says 2: then the rows that were
+ * meant are looked for by their ids in the new state, and it is all done once more. The same rows changed by the other: a conflict, as in a database */
+static __thread struct { int on, bad; W5Lock lock; W5Op *op; uint32_t n; uint64_t **rows; W5Many *last; int later; } plf;      /* on 1: no lock yet, 2: free_go has it. op, n: what is done; rows: their row numbers, ours. last: the state they are meant for, NULL: the first one */
+static int free_moved(W5Many *a, W5Many *b, const char *path, char *err, size_t errlen);      /* db/ahead.c */
+/* do the images at `from` and behind have the columns that the table has now? names: compared too (rows encoded here have them from the table) */
+static int rows_fit(W5Many *s, const Files *f, uint32_t from, int names, char *err, size_t errlen) {
+    for (uint32_t g = 0; g < s->ngroups; g++) {
+        uint32_t at = from, gnc = w5r_ncols(s->gf[g][0]);
+        while (at < f->n && f->groups[at] != g) at++;
+        if (at == f->n) { if (names) return edit_fail(err, errlen, "a group of columns is missing"); continue; }      /* all pieces have the same columns */
+        W5R *nw = w5r_open(f->p[at], 0, 0, 2, err, errlen);
+        if (!nw) return -1;
+        int same = w5r_ncols(nw) == gnc, fits = 1;
+        for (uint32_t lc = 0; lc < gnc && same; lc++) {
+            same = w5r_dtype(nw, lc) == w5r_dtype(s->gf[g][0], lc);
+            if (names && same) { uint32_t a, b; const uint8_t *x = w5r_name(nw, lc, &a), *y = w5r_name(s->gf[g][0], lc, &b); same = a == b && !memcmp(x, y, a); }
+        }
+        for (uint32_t q = 0; q < s->ncols && same && fits; q++) if (s->col_group[q] == g) fits = !nested_fits(s, q, nw, s->col_local[q], err, errlen);
+        w5r_close(nw);
+        if (!fits) return -1;
+        if (!same) return edit_fail(err, errlen, "appended columns must have the same names and types, in the same order");
+    }
+    return 0;
+}
+/* The last flush of a change is made when the lock is given back already, so that the next writer goes on beside it: what it adds is flushed after this one or together with it, and a power cut leaves
+ * a finished state in either case. Whoever made the change is told only afterwards. Not where others take the file as it stands: a history, a sealed file */
+int vhs_is(const char *path);
+static int flush_after(const char *path) {
+    char *u = lock_path(path, ".undo"); V9Stat st; const int is = !v9_stat(u, &st); free(u);
+    return !is && !vhs_is(path);
+}
+static int flushed(const char *path, int fd, char *err, size_t errlen) {
+    const int bad = v9_fsync(fd), e = errno;
+    v9_close_fd(fd);
+    return bad ? edit_fail(err, errlen, "%s: the flush failed, nobody can say if this change will survive a power cut: %s", path, strerror(e)) : 0;
+}
 static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     W5Many *s = *sp;
-    int rc = -1, partly = 0, held = 0, waits = 0, left = 1, mark = 0, stay = 0;
+    int rc = -1, partly = 0, held = 0, waits = 0, left = 1, mark = 0, stay = 0, later = -1; const int scratch = w5_scratch;
     Files f = {0};
     InList l = {0};
     W5Keep keep = {0};
@@ -871,6 +947,15 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     if (w->versioned && w->version_label && !wj_utf8((const uint8_t *)w->version_label, strlen(w->version_label))) { edit_fail(err, errlen, "the label of a version has to be UTF-8"); goto out; }      /* it goes into JSON: other bytes would make the image unreadable */
     if (w->versioned) { ver = next_version(s); if (scope_of(s, w->scope, w->scope_name, &hold, &sc, &keep, err, errlen)) goto out; }
     for (uint32_t z = 0; z < c->nset; z++) if (own_name(c->set[z].set, c->set[z].nset, err, errlen)) goto out;
+    const int adds = c->rows && !c->nset && !c->ndel && !c->nins && !c->ncols && !c->ndrop && !ver;
+    uint64_t prows = st.rows, more = c->rows ? c->rows[0].rows : 0, then = 0;
+    uint32_t ng = st.ngroups;
+    int made = table && enc_take(path, st.gen, more, adds, 0, &f, &then, &partly);
+    if (made && c->rows && rows_fit(s, &f, c->nset + (c->ndel != 0) + (c->nins != 0) + (ver != 0), 1, err, errlen)) { made = partly = 0; files_free(&f); if (err && errlen) err[0] = 0; }      /* another program has changed the columns: anew */
+    if (made && c->rows) for (uint32_t k = 0; k < f.n; k++) if (!f.flags[k]) f.first[k] += st.rows - then;
+    if (!made && enc_ghost) { enc_ghost = 2; edit_fail(err, errlen, "the rows have to be read again"); goto out; }
+    if (made) goto ready;
+    w5_scratch = 1;                                                  /* these images are copied into the file, which is flushed */
     for (uint32_t z = 0; z < c->nset; z++) {
         const SetPart *u = &c->set[z];
         lost.b.n = 0; lost.n = 0;
@@ -915,10 +1000,8 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if (put_image(&f, path, 1, l.c, l.n, &meta, w, err, errlen) || check_image(s, f.p[f.n - 1], err, errlen)) goto out;
         in_free(&l); meta.n = 0;
     }
-    uint64_t prows = st.rows, more = 0;
-    uint32_t ng = st.ngroups;
     if (c->rows) {
-        more = c->rows[0].rows;
+        const uint32_t from = f.n + (ver != 0);
         if (ver) { meta_open(&meta, "append", c->what, ver, w); js(&meta, ",\"with\":1,\"dummy\":1}"); if (put_image(&f, path, 1, NULL, 0, &meta, w, err, errlen)) goto out; meta.n = 0; }
         for (uint32_t g = 0; g < s->ngroups; g++) {
             uint32_t gnc = w5r_ncols(s->gf[g][0]);
@@ -952,24 +1035,14 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
                 for (uint32_t q = 0; q < ww.nhash_dir; q++) if (ww.hash_dir[q] && is_named(l.c, l.n, (const uint8_t *)ww.hash_dir[q], (uint32_t)strlen(ww.hash_dir[q])) >= 0) hd[m++] = ww.hash_dir[q];
                 ww.hash_dir = hd; ww.nhash_dir = m;
             }
-            const uint32_t had = f.n;
             int bad;
             if (s->ngroups == 1 && !lists_of(path)) bad = parts_write(path, l.c, l.n, &ww, NULL, 0, prows, NULL, parts_blobs(s), &f, err, errlen);      /* many rows at once: in pieces */
             else { char *t = files_new(&f, path, "segment", 0, g, prows, more); bad = t ? write_in(t, l.c, l.n, &ww, err, errlen) : edit_fail(err, errlen, "no random bytes"); }
             free(hd);
             if (bad) goto out;
-            const char *t = f.p[had];                                /* all pieces have the same columns */
-            W5R *nw = w5r_open(t, 0, 0, 2, err, errlen);
-            if (!nw) goto out;
-            int same = w5r_ncols(nw) == gnc;
-            for (uint32_t lc = 0; lc < gnc && same; lc++) same = w5r_dtype(nw, lc) == w5r_dtype(s->gf[g][0], lc);
-            int fits = 1;
-            for (uint32_t q = 0; q < s->ncols && same && fits; q++) if (s->col_group[q] == g) fits = !nested_fits(s, q, nw, s->col_local[q], err, errlen);
-            w5r_close(nw);
-            if (!fits) goto out;
-            if (!same) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
             in_free(&l);
         }
+        if (rows_fit(s, &f, from, 0, err, errlen)) goto out;
     }
     if (c->ncols) {
         if (ver) { meta_open(&meta, "add", c->what, ver, w); js(&meta, ",\"with\":1,\"dummy\":1}"); if (put_image(&f, path, 1, NULL, 0, &meta, w, err, errlen)) goto out; meta.n = 0; }
@@ -997,11 +1070,24 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         in_free(&l); ng++;
     }
     if (!f.n) { rc = 0; goto out; }
+    if (enc_ahead) { enc_keep(path, &f, st.gen, st.rows, more, adds, 0, partly); rc = 0; goto out; }
+ready:
+    w5_scratch = scratch;
     if (late) {
         if (lock_wait(path, late, err, errlen)) goto out;             /* others hold it only while they write what they have encoded */
         W5State now = {0};
         if (may_go(path, change_needs(c, w), err, errlen) || w5box_state(path, &now, err, errlen)) { w5box_unlock(late); goto out; }
         int moved = now.size != st.size || now.gen != st.gen || now.nseg != st.nseg || (st.nseg && memcmp(now.seg, st.seg, st.nseg * sizeof *st.seg));
+        if (moved && !adds) {                                        /* others only added rows: those that are meant here are where they were */
+            moved = 2;
+            if (!c->swaps && now.nseg > st.nseg && now.ngroups == st.ngroups && !memcmp(now.seg, st.seg, st.nseg * sizeof *st.seg)) { moved = 1; for (uint32_t k = st.nseg; k < now.nseg; k++) if (now.seg[k].flags) moved = 2; }
+        }
+        if (moved == 2) {
+            W5Many *n = w5set_open_ex(path, 2, 0, err, errlen);
+            w5box_unlock(late); free(now.seg);
+            if (plf.on == 1 && n) { rc = free_moved(s, n, path, err, errlen) ? -1 : 2; plf.bad = rc < 0; w5set_close(plf.last); plf.last = n; } else w5set_close(n);
+            goto out;
+        }
         if (moved) {
             W5Many *n = w5set_open_ex(path, 2, 0, err, errlen);
             int ok = n && now.nseg && st.nseg && same_columns(s, n);
@@ -1023,7 +1109,10 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         if ((mark = mark_begin(path)) < 0) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); goto out; }      /* readers go on with the state before this change */
     }
     if (pct && !table) had = fec_keep(path);                         /* the repair bytes go off now. Everything is appended: those of what stands there stay right */
-    if (append_to(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, &st, &t, err, errlen)) goto undo;
+    box_later = !table && !pct && (held || plf.on == 2) && flush_after(path) ? &later : NULL;
+    const int no = append_to(path, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, ng, prows + more, st.size, gen, &st, &t, err, errlen);
+    box_later = NULL;
+    if (no) goto undo;
     files_free(&f);
     {
         uint32_t waiting = 0; uint64_t bytes = 0;
@@ -1044,7 +1133,10 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         /* W5_PURGE_AUTO: a plain file is written again when it was left alone for a while (cln_note below), so many changes one after the other do not each pay for all of it */
         const int now = w->purge == W5_PURGE_NOW || (w->purge == W5_PURGE_AUTO && table && !lists), never = w->max_changes == UINT32_MAX && !now;      /* never: a file of a set, which is only written again together with its lookup file */
         stay |= destroys;
-        if ((destroys && now) || (!never && waiting > (w->max_changes ? w->max_changes : CHANGES_MAX)) || (!never && bytes > CHANGES_FREE && bytes > end / 5) || small) {
+        const uint32_t most = w->max_changes ? w->max_changes : CHANGES_MAX;
+        int many = !never && (waiting > most || (bytes > CHANGES_FREE && bytes > end / 5));
+        if (many && !now && !small && destroys && !ver && end > CHANGES_LARGE && waiting <= CHANGES_WAIT * most && bytes <= CHANGES_WAIT * CHANGES_LARGE) { many = 0; old_many = 1; }
+        if ((destroys && now) || many || small) {
             if (!(*sp = w5set_open_ex(path, 2, 0, err, errlen)) || fold(path, sp, &fw, 0, 0, err, errlen)) goto undo;
             left = 0;
         } else if (pct && !(joined && !table) && fec_again(path, pct, had, st.size, err, errlen)) goto undo;
@@ -1060,10 +1152,11 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
         vcol_count_add(VCOL_COUNT_ROWS_WRITTEN, came);
         if (!table) vcol_count_add(VCOL_COUNT_COMMITS, 1);           /* those of a database file are counted where they are published */
     }
-    if ((!table || lists) && stay && left) { char *f = vt_file(path); cln_note(f); free(f); }
+    if ((!table || lists) && stay && left) { char *f = vt_file(path); cln_note(f, old_many); free(f); old_many = 0; }
     rc = 0;
     goto out;
 undo:                                                                /* the file as it was: a change is made whole or not at all */
+    if (later >= 0) { v9_close_fd(later); later = -1; }
     {
         w5set_close(*sp); *sp = NULL;
         if (waits) vt_hold(path, -1);
@@ -1074,31 +1167,79 @@ undo:                                                                /* the file
         if (pct && (!mark || mark_own)) fec_again(path, pct, had, st.size, e, sizeof e);
     }
 out:
+    w5_scratch = scratch;
     if (mark > 0) mark_end();
     fec_keep_free(had);
     if (held) w5box_unlock(late);
+    if (later >= 0 && !held) { plf.later = later; later = -1; }      /* free_go has the lock */
+    if (later >= 0 && flushed(path, later, err, errlen)) { rc = 3; plf.bad = 1; }
     in_free(&l); files_free(&f); w5b_keep_free(&keep); free(st.seg); free(meta.p); free(lost.b.p); free(names.b.p);
     return rc;
 }
+/* 3: the change is made and can be seen, but its flush failed: it is not to be made once more */
 static int commit(const char *path, W5Many **sp, const Change *c, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
+    if (enc_ahead) return commit_go(path, sp, c, w, late, gen, err, errlen);      /* nothing is written: nothing to tell */
+    if (plf.on == 1 && !late) late = &plf.lock;
     VlogHook c_ = vlog_in(VCOL_OP_COMMIT, VCOL_SUB_WRITER, err, errlen);
     int rc_ = commit_go(path, sp, c, w, late, gen, err, errlen);
-    VLOG_DONE(c_, rc_, path, 0);
+    VLOG_DONE(c_, rc_ == 2 ? 0 : rc_, path, 0);
     return rc_;
 }
 
 /* ---- the changes a caller can make */
 static W5Many *begin(const char *path, W5Lock *l, char *err, size_t errlen) {
+    if (enc_ahead || plf.on == 2) { l->fd = l->mutex = -1; return w5set_open_ex(path, 2, 0, err, errlen); }
+    if (plf.on) { l->fd = l->mutex = -1; return w5set_open_few(path, 1, err, errlen); }
     if (w5box_lock(path, l, err, errlen)) return NULL;
     W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) w5box_unlock(l);
     return s;
 }
 static W5Many *begin_few(const char *path, W5Lock *l, char *err, size_t errlen) {      /* to append only */
+    if (enc_ahead || plf.on) return begin(path, l, err, errlen);
     if (w5box_lock(path, l, err, errlen)) return NULL;
     W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) w5box_unlock(l);
     return s;
+}
+typedef int (*FreeDo)(const char *path, const W5Op *op, uint32_t n, const W5Write *w, char *err, size_t errlen);
+/* Others were faster: what was prepared is worth nothing, so the lock comes first now, and also for the next changes of this program, 1 to 8 seconds long: on a file that many change
+ * at once everybody gets through and nobody works twice (measured: 4 programs 122 changes a second, with three tries each time 63). Only a hint, so one for all files will do */
+static uint64_t free_lost, free_calm;                                /* when, and for how many ms */
+static int free_busy(void) { const uint64_t at = __atomic_load_n(&free_lost, __ATOMIC_RELAXED); return at && sys_mono_ms() - at < __atomic_load_n(&free_calm, __ATOMIC_RELAXED); }
+static void free_beaten(void) {
+    const uint64_t now = sys_mono_ms(), at = __atomic_load_n(&free_lost, __ATOMIC_RELAXED), was = __atomic_load_n(&free_calm, __ATOMIC_RELAXED);
+    __atomic_store_n(&free_calm, !at || now - at > 2 * was ? 1000 : was < 8000 ? was * 2 : 8000, __ATOMIC_RELAXED);      /* again soon after the last time: longer */
+    __atomic_store_n(&free_lost, now, __ATOMIC_RELAXED);
+}
+/* -> 0, -1, or 1: not this way (a table, or a change that is part of another one) */
+static int free_go(const char *path, const W5Op *op, uint32_t n, const W5Write *w, FreeDo fn, char *err, size_t errlen) {
+    if (vt_is(path) || enc_ahead || plf.on || pt_named(path)) return 1;
+    int rc = 2;
+    W5Op *own = (W5Op *)edit_xmalloc((n + 1ull) * sizeof *own);
+    memcpy(own, op, n * sizeof *own);
+    memset(&plf, 0, sizeof plf);
+    plf.op = own; plf.n = n; plf.rows = (uint64_t **)edit_xcalloc((n + 1ull) * sizeof *plf.rows); plf.lock.fd = plf.lock.mutex = plf.later = -1;
+    if (!free_busy()) { plf.on = 1; rc = fn(path, own, n, w, err, errlen); if (rc == 2) free_beaten(); }
+    if (rc && !plf.bad) {                                            /* too many others, or a mistake: it may come from another change under way, so once more with the lock */
+        W5Lock l;
+        plf.on = 0;
+        if (err && errlen) err[0] = 0;
+        if (lock_wait(path, &l, err, errlen)) rc = -1;
+        else {
+            rc = 0;
+            if (plf.last) { W5Many *s = w5set_open_ex(path, 2, 0, err, errlen); rc = !s || free_moved(plf.last, s, path, err, errlen) ? -1 : 0; w5set_close(s); }
+            plf.on = 2;
+            if (!rc) rc = fn(path, own, n, w, err, errlen);
+            w5box_unlock(&l);
+            if (plf.later >= 0 && flushed(path, plf.later, err, errlen)) rc = -1;
+        }
+    }
+    w5set_close(plf.last);
+    for (uint32_t k = 0; k < n; k++) free(plf.rows[k]);
+    free(plf.rows); free(own);
+    memset(&plf, 0, sizeof plf);
+    return rc ? -1 : 0;
 }
 static int append_once(const char *path, W5Many **sp, const W5In *in, uint32_t n, const W5Write *w, W5Lock *late, uint64_t *gen, char *err, size_t errlen) {
     W5Many *s = *sp;
@@ -1117,7 +1258,7 @@ static int w5_append_go(const char *path, const W5In *in, uint32_t n, const W5Wr
         if ((s = w5set_open_few(path, 1, err, errlen))) {             /* else: read in the middle of another append, or no table at all */
             int rc = append_once(path, &s, in, n, w, &l, gen, err, errlen);
             w5set_close(s);
-            if (!rc) return 0;                                        /* anything else may come from another append under way: again, with the lock */
+            if (!rc || rc == 3) return rc ? -1 : 0;                   /* anything else may come from another append under way: again, with the lock */
         }
         if (err && errlen) err[0] = 0;
         if (lock_wait(path, &l, err, errlen)) return -1;
@@ -1178,9 +1319,12 @@ static int64_t sorted_by(W5Many *s, const W5In *in, uint32_t n) {    /* the colu
 }
 /* rows in any order, each once: sorted, with the rows of the new values in the same order */
 static int cmp_idx(const void *a, const void *b) { const uint64_t *x = a, *y = b; return x[0] < y[0] ? -1 : x[0] > y[0]; }
+static int w5_update_rows_go(const char *path, const uint64_t *rows, uint64_t m, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen);
+static int free_update(const char *path, const W5Op *o, uint32_t n, const W5Write *w, char *err, size_t errlen) { (void)n; return w5_update_rows_go(path, o->rows, o->nrows, o->in, o->ncols, w, err, errlen); }
 static int w5_update_rows_go(const char *path, const uint64_t *rows, uint64_t m, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
     if (!n) return edit_fail(err, errlen, "no columns to change");
     for (uint32_t k = 0; k < n; k++) if (in[k].rows != m) return edit_fail(err, errlen, "the new values of all columns must have one length");
+    if (!plf.on) { const W5Op o = {.op = W5OP_UPDATE, .rows = rows, .nrows = m, .in = in, .ncols = n}; const int done = free_go(path, &o, 1, w, free_update, err, errlen); if (done <= 0) return done; }
     W5Lock l;
     W5Many *s = begin(path, &l, err, errlen);
     if (!s) return -1;
@@ -1231,9 +1375,12 @@ int w5_update(const char *path, uint64_t start, const W5In *in, uint32_t n, cons
     VLOG_DONE(c_, rc_, path, in && n ? in[0].rows : 0);
     return rc_;
 }
+static int w5_delete_rows_go(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen);
+static int free_delete(const char *path, const W5Op *o, uint32_t n, const W5Write *w, char *err, size_t errlen) { (void)n; return w5_delete_rows_go(path, o->rows, o->nrows, w, err, errlen); }
 static int w5_delete_rows_go(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen) {
     if (!path || (!row_ids && n)) return edit_fail(err, errlen, "invalid argument");
     if (!n) return 0;
+    if (!plf.on) { const W5Op o = {.op = W5OP_DELETE, .rows = row_ids, .nrows = n}; const int done = free_go(path, &o, 1, opts, free_delete, err, errlen); if (done <= 0) return done; }
     W5Write w;
     if (opts) w = *opts; else w5_write_defaults(&w);
     W5Lock l;
@@ -1258,6 +1405,17 @@ int w5_delete_rows(const char *path, const uint64_t *row_ids, uint64_t n, const 
     return rc_;
 }
 static int w5_delete_go(const char *path, uint64_t start, uint64_t count, const W5Write *w, char *err, size_t errlen) {
+    if (count && !vt_is(path) && count < UINT64_MAX / 32 && start < UINT64_MAX / 2) {      /* as rows with numbers, which can move */
+        W5Many *t = w5set_open_few(path, 1, err, errlen);
+        if (!t) return -1;
+        const int bad = start > t->rows || count > t->rows - start;
+        w5set_close(t);
+        if (bad) return edit_fail(err, errlen, "rows out of range");
+        uint64_t *p = row_range(start, count);
+        const int rc = w5_delete_rows_go(path, p, count, w, err, errlen);
+        free(p);
+        return rc;
+    }
     W5Lock l;
     W5Many *s = begin(path, &l, err, errlen);
     if (!s) return -1;

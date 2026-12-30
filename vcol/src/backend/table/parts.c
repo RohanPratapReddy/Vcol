@@ -261,7 +261,7 @@ static int parts_file(const char *path, const char *from, const PartAt *p, uint3
     static const uint8_t zero[PART_PAGE] = {0};
     uint8_t bits[VCOL_TYPES_LEN] = {0}, h[HDR_READ];
     W5Seg *seg = (W5Seg *)edit_xcalloc(((size_t)n + 1) * sizeof *seg);
-    int in = from ? v9_open(from, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1, to = v9_open(path, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644), rc = (from && in < 0) || to < 0;
+    int in = from ? v9_open(from, (O_RDONLY | O_CLOEXEC) | O_BINARY) : -1, to = v9_open(path, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(path)), rc = (from && in < 0) || to < 0;
     uint64_t pos = 0;
     if (!rc && f->n) rc = hdr_types_of((const char *const *)f->p, f->n, bits);
     if (!rc && in >= 0) { rc = hdr_get(in, h) <= 0; for (int q = 0; q < VCOL_TYPES_LEN && !rc; q++) bits[q] |= h[VCOL_OFF_TYPES + q]; }

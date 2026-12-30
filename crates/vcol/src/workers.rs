@@ -211,6 +211,10 @@ pub fn package(command: &str) -> Result<String> {
 pub fn nested(command: &str) -> Result<String> {
     start(&format!("{{\"op\":\"nested\",\"command\":{command}}}"))?.wait()
 }
+/// When waiting changes are saved, for a file or as the default: `{"do":"show|on|off|set|reset","path","after_ms","every_ms"}`, see `utils/autosave/autosave.h`.
+pub fn autosave(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"autosave\",\"command\":{command}}}"))?.wait()
+}
 /// Workbooks of Excel. `options`: a JSON object with `"do"`: `"sheets"` (from), `"import"` (from, path; sheet, table, database, every, no_names) or `"export"` (path, to; tables, columns, count,
 /// database, cut, replace).
 pub fn excel(options: &str) -> Result<String> {

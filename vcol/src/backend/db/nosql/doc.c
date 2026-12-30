@@ -2379,7 +2379,9 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
                 }
                 vt_code = 0;
             }
-            uint32_t had = d->nchg;
+            vd_pack(d);
+            const uint32_t had = d->nchg, floor = d->floor;
+            d->floor = had;
             if (!rc && own) rc = vdb_begin(d, change && hard, err, errlen);
             if (!rc) {
                 int redo = own ? 0 : -1;
@@ -2392,6 +2394,7 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
             }
             if (own && d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
             else if (!own && rc) { vd_cut(d, had); if (d->in) d->broken = 1; }
+            d->floor = floor;
         } else {
             int hit;
             const int makes = MC("create") || MC("drop") || MC("collMod") || MC("convertToCapped") || MC("renameCollection") || MC("createIndexes") || MC("dropIndexes"), looks = MC("listCollections") || MC("listIndexes") || MC("collStats") || MC("dbStats");

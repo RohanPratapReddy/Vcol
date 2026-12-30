@@ -258,8 +258,9 @@ int w5_assemble(W5Enc *e, uint64_t rows, int content, const W5TableOut *tabs, ui
     uint8_t rnd[8];
     if (v9_random_bytes(rnd, 8) != 0) { snprintf(err, errlen, "no random bytes for a temporary name"); goto none; }
     snprintf(tmp, sizeof tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
-    if (!w5_sink) { extern void vos_made(const char *path); vos_made(tmp); }      /* utils/os/made.c */
-    int fd = w5_sink ? -1 : v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+    if (!w5_sink) { extern void vos_made(const char *path); vos_made(tmp); }
+    extern int tmp_rights(const char *path);                         /* utils/os/os.c */      /* utils/os/made.c */
+    int fd = w5_sink ? -1 : v9_open(tmp, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(path));
     if (fd < 0 && !w5_sink) { snprintf(err, errlen, "%s: %s", tmp, strerror(errno)); goto none; }
     int bad = 0;
     uint64_t start = hlen + FOOT + meta.n, at = start;

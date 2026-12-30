@@ -544,7 +544,7 @@ static void vmn_mount(Vmn *s, VmnConn *c, uint32_t proc, VmnIn *i, VmnOut *o) {
         if (!p) return;
         pthread_mutex_lock(&s->mu);
         const int ok = s->open && (!s->first || s->first == c) && strlen(p) == strlen(s->path) && !CRYPTO_memcmp(p, s->path, strlen(p));
-        if (ok) { s->first = c; c->fits = 1; }
+        if (ok) { s->first = c; __atomic_store_n(&c->fits, 1, __ATOMIC_RELEASE); }
         pthread_mutex_unlock(&s->mu);
         free(p);
         vmn_w32(o, ok ? 0 : 13);
@@ -586,8 +586,8 @@ static int vmn_call(Vmn *s, VmnConn *c, VmnIn *i, VmnOut *o) {
 static int vmn_get(Vmn *s, VmnConn *c, uint8_t *p, uint32_t n) {      /* all n bytes. 0: it ends */
     while (n) {
         struct pollfd w = {c->fd, POLLIN, 0};
-        if (s->end || c->gone) return 0;
-        if (!c->fits && sys_mono_ms() - c->began > 30000) return 0;   /* who has not shown the secret by now only takes the place of others */
+        if (__atomic_load_n(&s->end, __ATOMIC_ACQUIRE) || __atomic_load_n(&c->gone, __ATOMIC_ACQUIRE)) return 0;
+        if (!__atomic_load_n(&c->fits, __ATOMIC_ACQUIRE) && sys_mono_ms() - c->began > 30000) return 0;   /* who has not shown the secret by now only takes the place of others */
         const int r = poll(&w, 1, 250);
         if (r < 0 && errno != EINTR) return 0;
         if (r <= 0) continue;
@@ -601,7 +601,7 @@ static int vmn_get(Vmn *s, VmnConn *c, uint8_t *p, uint32_t n) {      /* all n b
 static int vmn_send(Vmn *s, VmnConn *c, const uint8_t *p, uint32_t n) {
     while (n) {
         struct pollfd w = {c->fd, POLLOUT, 0};
-        if (s->end || c->gone) return 0;
+        if (__atomic_load_n(&s->end, __ATOMIC_ACQUIRE) || __atomic_load_n(&c->gone, __ATOMIC_ACQUIRE)) return 0;
         const int r = poll(&w, 1, 250);
         if (r < 0 && errno != EINTR) return 0;
         if (r <= 0) continue;
@@ -636,15 +636,15 @@ static void *vmn_works(void *who) {
         uint32_t n = 0;
         pthread_mutex_lock(&c->in);
         const int ok = vmn_record(s, c, in, &n);
-        if (!ok) c->gone = 1;
+        if (!ok) __atomic_store_n(&c->gone, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&c->in);
         if (!ok) break;
         VmnIn i = {in, in + n, 0};
         VmnOut o = {out + 4, 0, VMN_BUFFER, 0};
-        if (!vmn_call(s, c, &i, &o)) { c->gone = 1; break; }
+        if (!vmn_call(s, c, &i, &o)) { __atomic_store_n(&c->gone, 1, __ATOMIC_RELEASE); break; }
         vmn_set(out, 0x80000000u | o.n);
         pthread_mutex_lock(&c->out);
-        if (!vmn_send(s, c, out, o.n + 4)) c->gone = 1;
+        if (!vmn_send(s, c, out, o.n + 4)) __atomic_store_n(&c->gone, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&c->out);
     }
     free(in); free(out);
@@ -689,7 +689,7 @@ static void vmn_welcome(Vmn *s, int fd) {
 }
 static void *vmn_listens(void *who) {
     Vmn *s = (Vmn *)who;
-    while (!s->end) {
+    while (!__atomic_load_n(&s->end, __ATOMIC_ACQUIRE)) {
         struct pollfd w = {s->fd, POLLIN, 0};
         if (poll(&w, 1, 250) <= 0) continue;
         const int fd = accept(s->fd, NULL, NULL);
@@ -700,13 +700,13 @@ static void *vmn_listens(void *who) {
 }
 static void *vmn_ticks(void *who) {
     Vmn *s = (Vmn *)who;
-    for (uint32_t k = 1; !s->end; k++) { poll(NULL, 0, 250); if (k % 4 == 0) { vmn_shut(s, 0, 0); vmt_tick(s->m, 5000); } }
+    for (uint32_t k = 1; !__atomic_load_n(&s->end, __ATOMIC_ACQUIRE); k++) { poll(NULL, 0, 250); if (k % 2 == 0) vmt_autosave(s->m); if (k % 4 == 0) vmn_shut(s, 0, 0); }
     return NULL;
 }
 void vmn_mounted(Vmn *s) { pthread_mutex_lock(&s->mu); s->open = 0; pthread_mutex_unlock(&s->mu); }
 void vmn_close(Vmn *s) {
     if (!s) return;
-    s->end = 1;
+    __atomic_store_n(&s->end, 1, __ATOMIC_RELEASE);
     if (s->nstart > 0) pthread_join(s->listen, NULL);
     if (s->nstart > 1) pthread_join(s->tick, NULL);
     pthread_mutex_lock(&s->mu);

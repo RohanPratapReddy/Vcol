@@ -58,7 +58,7 @@ all: lib cli
 $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $(B)/vcol-query asan fuzz replay install: $(RUST)
 
 # vcol.c includes all the others: one unit for the compiler
-MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/dataset utils/config utils/package utils/nested utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/users utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
+MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/dataset utils/config utils/autosave utils/package utils/nested utils/graphs utils/statemachine utils/versioning utils/versioning/lookups utils/perms utils/socks utils/app utils/users utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch]))
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
@@ -206,14 +206,16 @@ spirv:
 	sh $(TOP)/src/backend/kernels/gpu/spirv.sh
 
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
-$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/dataset $(B)/config: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
+$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history $(B)/dataset $(B)/config $(B)/late: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(B)/dataset $(B)/config $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
+# these three let processes work against each other and kill them: not on Windows (fork)
+FORKS = $(if $(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)),,$(B)/dataset $(B)/config $(B)/late)
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(FORKS) $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
@@ -222,8 +224,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && TMPDIR=$(B) $(B)/partset
 	cd $(B) && TMPDIR=$(B) $(B)/first
 	cd $(B) && TMPDIR=$(B) $(B)/history
-	mkdir -p $(B)/dataset.tmp && cd $(B) && TMPDIR=$(B) $(B)/dataset $(B)/dataset.tmp
-	mkdir -p $(B)/config.tmp && cd $(B) && TMPDIR=$(B) $(B)/config $(B)/config.tmp
+	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; fi
 	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
 	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp
 	$(B)/threads $(B)/commands.tmp
@@ -330,7 +331,7 @@ replay:
 
 install: all
 	rm -f $(B)/lib/vcol.pc && $(MAKE) -f $(TOP)/Makefile --no-print-directory $(B)/lib/vcol.pc PREFIX=$(PREFIX)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/fs $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/dataset $(DESTDIR)$(PREFIX)/include/utils/config $(DESTDIR)$(PREFIX)/include/utils/package $(DESTDIR)$(PREFIX)/include/utils/nested $(DESTDIR)$(PREFIX)/include/utils/partitions
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/utils $(DESTDIR)$(PREFIX)/include/db/sql $(DESTDIR)$(PREFIX)/include/db/nosql $(DESTDIR)$(PREFIX)/include/porting/golang $(DESTDIR)$(PREFIX)/include/porting/rust $(DESTDIR)$(PREFIX)/include/porting/tools/archive $(DESTDIR)$(PREFIX)/include/porting/tools/fs $(DESTDIR)$(PREFIX)/include/porting/tools/logs $(DESTDIR)$(PREFIX)/include/porting/tools/version $(DESTDIR)$(PREFIX)/include/logging/audit $(DESTDIR)$(PREFIX)/include/logging/crash $(DESTDIR)$(PREFIX)/include/workers $(DESTDIR)$(PREFIX)/include/utils/blocks $(DESTDIR)$(PREFIX)/include/utils/dataset $(DESTDIR)$(PREFIX)/include/utils/config $(DESTDIR)$(PREFIX)/include/utils/autosave $(DESTDIR)$(PREFIX)/include/utils/package $(DESTDIR)$(PREFIX)/include/utils/nested $(DESTDIR)$(PREFIX)/include/utils/partitions
 	install -m 755 $(B)/vcol $(DESTDIR)$(PREFIX)/bin/vcol
 	install -m 755 $(B)/vcol-query $(DESTDIR)$(PREFIX)/bin/vcol-query
 	install -m 755 $(B)/lib/libvcol.so $(DESTDIR)$(PREFIX)/lib/libvcol.so
@@ -352,6 +353,7 @@ install: all
 	install -m 644 $(TOP)/src/backend/utils/blocks/blocks.h $(DESTDIR)$(PREFIX)/include/utils/blocks/blocks.h
 	install -m 644 $(TOP)/src/backend/utils/dataset/dataset.h $(DESTDIR)$(PREFIX)/include/utils/dataset/dataset.h
 	install -m 644 $(TOP)/src/backend/utils/config/config.h $(DESTDIR)$(PREFIX)/include/utils/config/config.h
+	install -m 644 $(TOP)/src/backend/utils/autosave/autosave.h $(DESTDIR)$(PREFIX)/include/utils/autosave/autosave.h
 	install -m 644 $(TOP)/src/backend/utils/package/package.h $(DESTDIR)$(PREFIX)/include/utils/package/package.h
 	install -m 644 $(TOP)/src/backend/utils/nested/nested.h $(DESTDIR)$(PREFIX)/include/utils/nested/nested.h
 	install -m 644 $(TOP)/src/backend/utils/partitions/sets.h $(DESTDIR)$(PREFIX)/include/utils/partitions/sets.h

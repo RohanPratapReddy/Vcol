@@ -923,6 +923,8 @@ const config = (what, path, o) => work('config', { path, command: { ...o, do: wh
 const pack = (what, o) => work('package', { command: { ...o, do: what } });
 /** A Vcol file that lies in another one. what: 'info', 'verify', 'open' (a name that everything that reads takes in this process) or 'close'; path, place ('files.data[7]'). See utils/nested/nested.h */
 const nested = (what, o) => work('nested', { command: { ...o, do: what } });
+/** When waiting changes are saved, for a file (path) or as the default. what: 'show', 'on', 'off', 'set' or 'reset'; o: path, after_ms, every_ms. See utils/autosave/autosave.h */
+const autosave = (what, o) => work('autosave', { command: { ...o, do: what } });
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 const excel = (what, o) => work('excel', { ...o, do: what });
 /** The tables of one plain file. what: 'list', 'add' (table; rows or from), 'drop' (table), 'rename' (table, to), 'pack' (files; append, replace) or 'unpack' (to; tables, replace).
@@ -1080,5 +1082,5 @@ module.exports = {
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, work, blocks, dataset, config, pack, nested, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
+  log, audit, work, blocks, dataset, config, pack, nested, autosave, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
 };

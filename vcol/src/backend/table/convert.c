@@ -1277,6 +1277,8 @@ int w5set_find_many(W5Many *s, uint32_t col, const W5In *keys, uint64_t **rows, 
     w5map_free(&m); free(hit.p); free(ent.p); free(which);
     return rc;
 }
+static int w5_upsert_go(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen);
+static int free_upsert(const char *path, const W5Op *o, uint32_t n, const W5Write *w, char *err, size_t errlen) { (void)n; return w5_upsert_go(path, o->key, o->in, o->ncols, w, err, errlen); }
 static int w5_upsert_go(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen) {
     if (!path || !key_col || !in || ncols == 0) {
         if (err && errlen) snprintf(err, errlen, "invalid argument");
@@ -1293,9 +1295,11 @@ static int w5_upsert_go(const char *path, const char *key_col, const W5In *in, u
         w5box_unlock(&n);
         if (gone) { if (!rc) VLOG_COUNT(VCOL_COUNT_ROWS_WRITTEN, in[0].rows); return rc; }
     }
+    if (!plf.on) { const W5Op o = {.op = W5OP_UPSERT, .in = in, .ncols = ncols, .key = key_col}; const int done = free_go(path, &o, 1, opts, free_upsert, err, errlen); if (done <= 0) return done; }
     W5Lock l;
-    if (lock_wait(path, &l, err, errlen)) return -1;
-    W5Many *s = w5set_open_ex(path, 2, 0, err, errlen);
+    if (!plf.on && lock_wait(path, &l, err, errlen)) return -1;
+    if (plf.on) l.fd = l.mutex = -1;
+    W5Many *s = plf.on == 1 ? w5set_open_few(path, 1, err, errlen) : w5set_open_ex(path, 2, 0, err, errlen);
     if (!s) { w5box_unlock(&l); return -1; }
     if (w5_schema_compatible(s, in, ncols, err, errlen) != 0) { w5set_close(s); w5box_unlock(&l); return -1; }
     int64_t kidx = w5set_find_name(s, (const uint8_t *)key_col, (uint32_t)strlen(key_col));
@@ -1323,7 +1327,7 @@ static int w5_upsert_go(const char *path, const char *key_col, const W5In *in, u
     if (!rc) rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen);
     free(del);
     w5set_close(s); w5box_unlock(&l);
-    return rc < 0 ? -1 : 0;
+    return rc < 0 ? -1 : rc == 2 ? 2 : 0;                             /* 2: others were faster (free_go) */
 }
 int w5_upsert(const char *path, const char *key_col, const W5In *in, uint32_t ncols, const W5Write *opts, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_UPDATE, VCOL_SUB_WRITER, err, errlen);
@@ -1342,9 +1346,11 @@ static int op_uses(const W5Op *ops, uint32_t nops, const W5In *c, uint8_t *uses)
 static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W5Write *opts, char *err, size_t errlen) {
     if (!path || (!ops && nops)) return edit_fail(err, errlen, "invalid argument");
     if (!nops) return 0;
+    if (!plf.on) { const int done = free_go(path, ops, nops, opts, w5_apply_go, err, errlen); if (done <= 0) return done; }
     W5Write w;
     if (opts) w = *opts; else w5_write_defaults(&w);
-    if (vt_is(path)) { int first = vt_first_ops(path, ops, nops, &w, err, errlen); if (first <= 0) return first; }
+    if (vt_is(path) && enc_ahead) { const int there = vt_there(path); if (there <= 0) return there < 0 || nops != 1 || ops->op != W5OP_APPEND || !ops->in || !ops->ncols ? 0 : vt_first(path, ops->in, ops->ncols, &w, err, errlen); }
+    else if (vt_is(path)) { int first = vt_first_ops(path, ops, nops, &w, err, errlen); if (first <= 0) return first; }
     W5Lock l;
     int only = !w.versioned, swaps = 0, deletes = 0;                 /* only: new rows and nothing else */
     for (uint32_t k = 0; k < nops; k++) { swaps |= ops[k].op == W5OP_UPSERT; deletes |= ops[k].op == W5OP_DELETE && ops[k].nrows; }
@@ -1379,7 +1385,7 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
         if (bad >= 0) { edit_fail(err, errlen, "the rows are sorted by '%.*s'; write the file again to change that column", (int)o->in[bad].name_len, o->in[bad].name); goto out; }
         if (o->op == W5OP_UPDATE) { nset += o->ncols; if ((bad = w5set_dt_mismatch(s, o->in, o->ncols)) >= 0) { edit_fail(err, errlen, "column '%.*s': the new values must have the type of the column", (int)o->in[bad].name_len, o->in[bad].name); goto out; } continue; }
         if (o->op != W5OP_APPEND && o->op != W5OP_UPSERT) { edit_fail(err, errlen, "operation %u: unknown kind %d", k, o->op); goto out; }
-        if (w5_schema_compatible(s, o->in, o->ncols, err, errlen)) goto out;
+        if (!enc_ghost && w5_schema_compatible(s, o->in, o->ncols, err, errlen)) goto out;
         if (o->op == W5OP_UPSERT) {
             if (!o->key || (key && strcmp(key, o->key))) { edit_fail(err, errlen, key ? "all upserts of one call need the same key column" : "an upsert needs a key column"); goto out; }
             key = o->key;
@@ -1413,12 +1419,13 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
             if (np == 1) add[c] = *p[0].c; else if (join_in(p, np, &add[c], &keep, err, errlen)) goto out;
             if (kc >= 0 && at) { W5In all = add[c]; if (in_pick(&all, pick + at, nnew - at, &add[c], &keep, err, errlen)) goto out; }
         }
-        int64_t dt = w5set_dt_mismatch(s, add, s->ncols);
+        int64_t dt = enc_ghost ? -1 : w5set_dt_mismatch(s, add, s->ncols);
         if (dt >= 0) { edit_fail(err, errlen, "column '%.*s': appended datetimes must have the unit of the stored ones", (int)add[dt].name_len, add[dt].name); goto out; }
     }
     uint64_t *d = (uint64_t *)(void *)del.p, nd = 0;
     if (del.n > 8) qsort(d, del.n / 8, 8, cmp_u64s);
     for (uint64_t q = 0; q < del.n / 8; q++) if (!q || d[q] != d[nd - 1]) d[nd++] = d[q];
+    if (nd == s->rows && !np && enc_ahead) { rc = 0; goto out; }
     if (nd == s->rows && !np && vt_is(path)) { rc = vt_clear(path, &s, &w, err, errlen); goto out; }
     if (nd == s->rows && !np && w5_emptied) { w5_emptied = 2; rc = 0; goto out; }
     if (nd == s->rows && !np) { edit_fail(err, errlen, "a file keeps at least one row: delete the file instead"); goto out; }
@@ -1459,12 +1466,12 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
     }
     if (!nparts && !nd && !np) { rc = 0; goto out; }
     Change c = {.what = "apply", .set = parts, .nset = nparts, .del = nd ? d : NULL, .ndel = nd, .rows = np ? add : NULL, .nrows_cols = np ? s->ncols : 0, .swaps = swaps && !deletes};
-    rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen) ? -1 : 0;
+    rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen);          /* 2: others were faster (free_go) */
 out:
     w5map_free(&keys); free(del.p); free(p); free(from); free(uses); free(other);
     w5b_keep_free(&keep);
     w5set_close(s);
-    w5box_unlock(&l);
+    if (!enc_ahead) w5box_unlock(&l);
     return rc;
 }
 int w5_apply(const char *path, const W5Op *ops, uint32_t nops, const W5Write *opts, char *err, size_t errlen) {

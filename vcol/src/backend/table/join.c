@@ -100,7 +100,7 @@ static int join_file(const char *path, const W5Trailer *t, const uint8_t *gone, 
     char *tmp = tmp_name(path, "new");
     if (!tmp) return edit_fail(err, errlen, "no random bytes");
     W5Seg *seg = (W5Seg *)edit_xcalloc(((size_t)t->nseg + f->n) * sizeof *seg);
-    int from = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), to = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644), rc = from < 0 || to < 0;
+    int from = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), to = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(tmp)), rc = from < 0 || to < 0;
     uint64_t pos = 0; uint32_t n = 0;
     for (uint32_t k = 0; k < t->nseg && !rc; k++) {
         uint32_t q = 0;

@@ -3,6 +3,7 @@
 
 enum { VCF_PLK = 1, VCF_VVL, VCF_QV, VCF_DV, VCF_HIST, VCF_SIG, VCF_DB, VCF_OTHER = 255 };
 static const struct { const char *end; uint8_t kind, own; } vcf_ends[] = {{".ptn.lku", VCF_PLK, 1}, {".ver.lku", VCF_VVL, 1}, {".qvcol", VCF_QV, 0}, {".dvcol", VCF_DV, 0}, {".vcol.hist", VCF_HIST, 1}, {".vcol.sig", VCF_SIG, 0}, {".vcol.db", VCF_DB, 0}};
+#define VCF_SAVE ".vcol.save"                                         /* when a file is saved by itself (utils/autosave). In the list it is of the kind "other": every version keeps such a file as it is */
 #define VCF_NAME "Config.vcol"
 #define VCF_PAGE 4096ull
 #define VCF_FIRST (3 * VCF_PAGE)
@@ -43,12 +44,13 @@ static uint8_t vcf_kind(const char *name, int *own) {
     if (own) *own = 0;
     return VCF_OTHER;
 }
+static int vcf_save(const char *name) { const size_t n = strlen(name), m = sizeof VCF_SAVE - 1; return n > m && !memcmp(name + n - m, VCF_SAVE, m); }
 static int vcf_is(const char *path) {
     if (!path || vfi_locked) return 0;
     const size_t n = strlen(path);
-    if (n < 6 || (path[n - 1] != 'u' && path[n - 1] != 'l' && path[n - 1] != 't' && path[n - 1] != 'g' && path[n - 1] != 'b')) return 0;      /* most names end here */
+    if (n < 6 || (path[n - 1] != 'u' && path[n - 1] != 'l' && path[n - 1] != 't' && path[n - 1] != 'g' && path[n - 1] != 'b' && path[n - 1] != 'e')) return 0;      /* most names end here */
     const char *name = vcf_last(path);
-    if (vcf_kind(name, NULL) == VCF_OTHER || strpbrk(path, "\x1f\x1e") || strlen(name) > 1000 || !strncmp(name, "ucred.vcol", 10) || (!strncmp(name, "approved-", 9) && strlen(name) == 47)) return 0;      /* 47: what is approved on this computer never goes in (qv_seen_path) */
+    if ((vcf_kind(name, NULL) == VCF_OTHER && !vcf_save(name)) || strpbrk(path, "\x1f\x1e") || strlen(name) > 1000 || !strncmp(name, "ucred.vcol", 10) || (!strncmp(name, "approved-", 9) && strlen(name) == 47)) return 0;      /* 47: what is approved on this computer never goes in (qv_seen_path) */
 #ifdef _WIN32
     if (strchr(name, ':') || strstr(path, ".versions\\")) return 0;
 #endif

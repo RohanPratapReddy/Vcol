@@ -3,9 +3,10 @@
  * program is gone, however it went: so a list that can be locked belongs to a dead program, and only the files that are in it are deleted, never one because of its name or its age.
  * The first line says on which computer, and since which start of it. A list from another computer (a home folder in the network) is left alone: its lock may not be seen here.
  * All of this is a help, no duty: without a state folder, or with one of somebody else, nothing is written and nothing deleted, and no error comes of it */
+#define VMD_AGAIN 60000u                                              /* ms */
 #define VMD_MOST (64u << 10)                                          /* then the list is written anew, without what is gone */
 static pthread_mutex_t vmd_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { int fd, off; long pid; uint64_t at; char *path; } vmd = {-1, 0, 0, 0, NULL};
+static struct { int fd, off; long pid; uint64_t at; char *path; uint64_t swept; } vmd = {-1, 0, 0, 0, NULL, 0};      /* swept: when it last looked for the lists of dead programs */
 
 /* .KIND-<12 or 16 hex digits> at the end, as tmp_name and the writers make them, or vcol-<16>.in, what vcol read from standard input */
 static int vmd_name(const char *p) {
@@ -131,7 +132,7 @@ static void vmd_start(void) {
     static int once; char here[200], *dir = vmd_dir();
     vmd.fd = -1; vmd.at = 0; vmd.path = NULL; vmd.off = 1; vmd.pid = (long)v9_getpid();
     if (!dir) return;
-    vmd_here(here); vmd_sweep(dir, here);
+    vmd_here(here); vmd_sweep(dir, here); vmd.swept = sys_mono_ms();
     for (int t = 0; t < 3 && vmd.off; t++) {
         uint8_t r[8]; char nm[20]; V9Stat st; if (v9_random_bytes(r, 8)) break;
         nm[0] = '/'; for (int k = 0; k < 8; k++) sprintf(nm + 1 + 2 * k, "%02x", r[k]);
@@ -177,6 +178,7 @@ void vos_made(const char *path) {
         const size_t fl = strlen(full); const int n = sprintf(line, "%s%s%s\n", full, fl && full[fl - 1] == '/' ? "" : "/", b);
         pthread_mutex_lock(&vmd_mu);
         if (vmd.pid != (long)v9_getpid()) vmd_start();                /* first use, or the child of a fork: a list of its own. That of the mother stays locked by the child as well, it may read those files */
+        else if (!vmd.off && sys_mono_ms() - vmd.swept >= VMD_AGAIN) { char here[200], *d = vmd_dir(); if (d) { vmd_here(here); vmd_sweep(d, here); free(d); } vmd.swept = sys_mono_ms(); }      /* a program that runs for months: others die meanwhile. Its own list is locked */
         if (!vmd.off) {
             if (vmd.at + (uint64_t)n > VMD_MOST) vmd_short();
             if (!vmd.off) { if (wall(vmd.fd, line, (uint64_t)n, vmd.at)) vmd.off = 1; else vmd.at += (uint64_t)n; }

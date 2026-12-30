@@ -789,6 +789,7 @@ def past(d):                             # the history of a file on a server: se
     assert story(p, 1) == {"on": False, "exists": False}
     for do in (2, 3):
         fails(-4, story, p, do)
+    fails(-4, lambda: p.ask(32, (1, p.file)))
     assert not os.path.exists(os.path.join(t.root, "h.vcol.hist"))
     r = subprocess.run([VCOL, "history", os.path.join(t.root, "h.vcol"), "on"], capture_output=True, text=True)
     assert not r.returncode, r.stderr
@@ -803,7 +804,7 @@ def past(d):                             # the history of a file on a server: se
     assert "path" not in story(p, 1) and t.root not in json.dumps(story(p, 1))
     assert "rename" in e[1]["ops"] and story(p, 1)["on"] and not any(x in json.dumps(e) for x in (d, "127.0.0.1"))
     w.cut()
-    assert until(lambda: p.state()["state"] == READY)
+    assert until(lambda: p.state()["state"] == READY and not refusing(p.list))      # a list as well: right after the cut the state can still be that of the old connection
     p.open("h.vcol")
     assert len(story(p, without_cleanup=True)["entries"]) == 5
     # only reading: the history too, but nothing else

@@ -128,6 +128,7 @@ async function tasks() {
   assert.equal((await v.history('off', at('many.vcol'))).on, false);
   assert.ok((await v.config('list', at('many.vcol'))).files.length >= 2); assert.equal((await v.config('check', at('many.vcol'))).wrong, 0);
   await v.pack('pack', { what: [at('many.vcol')], to: at('many.pkg.vcol') }); assert.equal((await v.pack('check', { path: at('many.pkg.vcol') })).wrong, 0);
+  assert.equal((await v.autosave('set', { path: at('many.vcol'), after_ms: 4000 })).after_ms, 4000); assert.equal((await v.autosave('reset', { path: at('many.vcol') })).own, false);
   assert.equal((await v.nested('info', { path: at('many.pkg.vcol') })).use, 'package'); assert.equal((await v.nested('verify', { path: at('many.pkg.vcol') })).wrong.length, 0);
   await v.partitions('write', at('s.ptn.lku'), { table: 't', rows: [{ id: 1, x: 'a' }, { id: 2, x: 'b' }, { id: 3, x: 'c' }], split: { rows: 2 }, columnSets: [['id']] });
   assert.deepEqual((await v.partitions('read', at('s.ptn.lku'), { table: 't', ids: [2, 0] })).data, [{ id: 3, x: 'c' }, { id: 1, x: 'a' }]);

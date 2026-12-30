@@ -124,13 +124,14 @@ def kept_names(path):
     for f, more in calls:
         for name in ("Config.vcol", "a.pkg.vcol"):
             to = os.path.join(here, name)
+            before = open(to, "rb").read() if os.path.exists(to) else None      # Vcol's own Config.vcol may be there for other files
             try:
                 getattr(_vcol, f)(path, to, *more)
             except Exception as e:
                 _eq("Take another name" in str(e), True, "%s to %s says why: %s" % (f, name, e))
             else:
                 _fail("%s wrote %s" % (f, name))
-            _eq(os.path.exists(to), False, "%s made no %s" % (f, name))
+            _eq(open(to, "rb").read() if os.path.exists(to) else None, before, "%s left %s alone" % (f, name))
         to = os.path.join(here, "names.out")
         getattr(_vcol, f)(path, to, *more)
         os.remove(to)

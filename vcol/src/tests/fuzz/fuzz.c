@@ -481,6 +481,7 @@ out:
 #include "../../backend/utils/versioning/lookups/lookups.h"
 #include "../../backend/utils/seal/seal.h"
 #include "../../backend/utils/archive/archive.h"
+#include "../companion.h"
 #define MUST(x) do { if (x) { fprintf(stderr, "line %d: %s\n", __LINE__, e); abort(); } } while (0)
 static void table_at(const char *p, uint64_t rows) {
     static int64_t id[300], x[300]; char e[300]; W5Write w;
@@ -489,11 +490,10 @@ static void table_at(const char *p, uint64_t rows) {
     w5_write_defaults(&w); MUST(w5_write(p, in, 2, &w, e, sizeof e));
 }
 static void seed(const char *dir, const char *from, const char *as, char kind) {
-    char to[900]; FILE *f = fopen(from, "rb"), *o; int c;
+    char to[900]; FILE *o; size_t n; uint8_t *b = co_slurp(from, &n);      /* beside the data or in the Config.vcol of the folder */
     snprintf(to, sizeof to, "%s/%s", dir, as);
-    if (!f || !(o = fopen(to, "wb"))) { perror(from); abort(); }
-    while ((c = getc(f)) != EOF) putc(c, o);
-    putc(kind, o); fclose(f); if (fclose(o)) abort();
+    if (!b || !(o = fopen(to, "wb"))) { perror(from); abort(); }
+    fwrite(b, 1, n, o); free(b); putc(kind, o); if (fclose(o)) abort();
 }
 static void seeds(const char *dir) {
     char w[640], p[900], q[900], e[300]; uint32_t t; uint64_t ver;

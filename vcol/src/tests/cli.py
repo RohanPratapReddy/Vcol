@@ -300,6 +300,71 @@ def queries(v):
     v("sql", "x.txt", "SELECT 1", code=FAIL)
 
 
+
+def autosave(v):
+    """when waiting changes are saved: the default, a file of its own, what is refused, and another name for the file"""
+    def now(*a, **k):
+        return dict((r["what"], r["value"]) for r in v.rows("autosave", *a, **k))
+
+    v("init", "a.vcol")
+    assert now() == {"autosave": "on", "after the last change": "1s", "every": "5s", "set for": "default"}, now()
+    assert now("a.vcol") == now()
+    assert now("a.vcol", "--after", "5s", "--every", "2m") == {"autosave": "on", "after the last change": "5s", "every": "2m", "set for": "this file"}
+    assert now("--every", "off")["every"] == "off" and now("a.vcol")["every"] == "2m"
+    assert now("a.vcol", "off")["autosave"] == "off" and now("a.vcol")["after the last change"] == "5s"
+    assert now("a.vcol", "on", "--after", "90")["after the last change"] == "90s"
+    v("mv", "a.vcol", "b.vcol")
+    assert now("b.vcol")["set for"] == "this file" and now("b.vcol")["after the last change"] == "90s", now("b.vcol")
+    assert now("b.vcol", "--after", "1500ms")["after the last change"] == "1500ms"
+    v("autosave", "a.vcol", code=NOTFOUND)
+    v("autosave", "b.vcol", "--after", "10ms", code=USAGE)
+    assert "one second" in v.err, v.err
+    v("autosave", "b.vcol", "--after", "soon", code=USAGE)
+    v("autosave", "b.vcol", "off", "--after", "5s", code=USAGE)
+    # they go with the file: in the Config.vcol of its folder, into copies, backups and packages
+    kept = lambda: {r["name"] for r in v.rows("config")}
+    assert kept() == {"b.vcol.save"} and {r["kind"] for r in v.rows("config")} == {"autosave"}, v.rows("config")
+    assert sorted(os.listdir(v.dir)) == ["Config.vcol", "b.vcol"], os.listdir(v.dir)
+    v("cp", "b.vcol", "c.vcol")
+    v("backup", "b.vcol", "d.vcol")
+    v("pkg", "b.vcol")
+    v("pkg", "unpack", "b.pkg.vcol", "out")
+    for f in ("c.vcol", "d.vcol", "out/b.vcol"):
+        assert now(f) == now("b.vcol") and now(f)["set for"] == "this file", (f, now(f))
+    assert now("c.vcol", "off")["autosave"] == "off" and now("b.vcol")["autosave"] == "on" and kept() == {"b.vcol.save", "c.vcol.save", "d.vcol.save"}
+    v("config", "check")
+    assert now("c.vcol", "reset")["set for"] == "default" and "c.vcol.save" not in kept()
+    # a file that cannot hold them (another ending): only for this account, and that is said
+    v.write("n.txt", "x")
+    assert now("n.txt", "--after", "7s")["set for"] == "this file, here only" and "n.txt.save" not in kept()
+    assert now("n.txt", "reset")["set for"] == "default"
+    if os.name != "nt" and os.geteuid():
+        os.chmod(v.path("out"), 0o555)
+        assert now("out/b.vcol", "--after", "7s")["set for"] == "this file, here only" and now("out/b.vcol")["after the last change"] == "7s"
+        os.chmod(v.path("out"), 0o755)
+        assert now("out/b.vcol", "--after", "8s")["set for"] == "this file" and now("out/b.vcol")["after the last change"] == "8s"
+    assert now("b.vcol", "reset") == {"autosave": "on", "after the last change": "1s", "every": "off", "set for": "default"} and "b.vcol.save" not in kept()
+    assert now("reset")["every"] == "5s"
+
+
+def unfinished(v):
+    """files that a writer is working at are in no package, archive and file system"""
+    os.mkdir(v.path("u"))
+    v("init", "u/s.vcol")
+    v("sql", "u/s.vcol", "CREATE TABLE t (a int)")
+    v("sql", "u/s.vcol", "INSERT INTO t VALUES (1)")
+    data = open(v.path("u/s.vcol"), "rb").read()
+    for kind in ("tx", "part", "next", "stage", "piece"):
+        open(v.path("u/s.vcol.%s-0123456789abcdef" % kind), "wb").write(data)
+    v("pkg", "u", "-o", "all.pkg.vcol")
+    assert "s.vcol" in v("pkg", "list", "all.pkg.vcol") and "0123456789abcdef" not in v("pkg", "list", "all.pkg.vcol")
+    v("archive", "a.vcola", "pack", "u")
+    assert "s.vcol" in v("archive", "a.vcola", "list") and "0123456789abcdef" not in v("archive", "a.vcola", "list")
+    v("fs", "f.vcol", "make")
+    v("fs", "f.vcol", "put", "u", "/u")
+    assert "s.vcol" in v("fs", "f.vcol", "ls", "/u") and "0123456789abcdef" not in v("fs", "f.vcol", "ls", "/u")
+
+
 def history(v):
     """what was done to a file: off until it is switched on, limits, filters"""
     v.write("p.csv", "id,name\n1,Ann\n2,Bo\n3,Cy\n")
@@ -1710,7 +1775,7 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, autosave, unfinished, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

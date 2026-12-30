@@ -1933,7 +1933,7 @@ static int keep_history(Files *f, const char *tmp, const char *path, const W5Ove
             free(whole);
             if (none) goto out;
             mapped = 1;
-            int fd = v9_open(t, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0644);
+            int fd = v9_open(t, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(t));
             int bad = fd < 0 || wall(fd, map.p + o->xoff[last], o->xlen[last], 0);
             if (fd >= 0) v9_close_fd(fd);
             if (bad) { edit_fail(err, errlen, "%s: %s", t, strerror(errno)); goto out; }

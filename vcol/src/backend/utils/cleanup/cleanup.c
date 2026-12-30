@@ -12,7 +12,13 @@ typedef int cln_part_of_vcol_c;
 #define CLN_ROWS 65536u                                               /* rows compared at once, at most */
 #define CLN_BYTES (64ull << 20)                                       /* and about so many bytes of the file */
 #define CLN_TRIES 12u
+#define CLN_APART (1ull << 20)                                        /* from this size on a table is written again beside its file, and the lock is only held to put it there */
+#define CLN_AGAIN 3                                                   /* so often, when others write meanwhile */
+#define CLN_COME (16ull << 20)                                        /* what came meanwhile is added under the lock, up to so many bytes */
 
+struct ClnFile;
+static _Thread_local struct ClnFile *cln_mine;                        /* the file that this thread cleans: its own locks do not wait for that */
+static int cln_gate(void *ctx, int on);
 static void cln_say(int level, const char *file, const char *text, const char *why) {
     if (!VCOL_LOG_ON(VCOL_SUB_WRITER, level)) return;
     const vcol_kv kv[2] = {{"path", VCOL_KV_NAME, {.s = file}}, {"reason", VCOL_KV_STR, {.s = why}}};
@@ -411,8 +417,151 @@ static int cln_plain(const char *file, const W5Write *given, char *err, size_t e
     return rc;
 }
 
+/* The same with a short lock: from a copy of the state that is there now, which is written again and compared while others go on. Then the lock: is it still that state, the new file takes its place;
+ * did others only add something, their pieces are put behind it as they are (the rows they mean are the same ones: both show the same table). Something else, or too much: once more.
+ * -> VU_OK: nothing waits, VU_E_BUSY: others were faster, 1: this file is not for this way */
+static int cln_state_is(const W5State *a, const W5State *b) { return a->size == b->size && a->gen == b->gen && a->nseg == b->nseg && !memcmp(a->seg, b->seg, a->nseg * sizeof *a->seg); }
+static int cln_piece(const char *file, uint64_t size, const char *to, char *err, size_t errlen) {      /* the first size bytes of it */
+    int a = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY), b = a < 0 ? -1 : v9_open(to, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(to));
+    const int rc = b < 0 || join_copy(a, 0, size, b, 0) ? VU_SYS(file) : VU_OK;
+    if (a >= 0) v9_close_fd(a);
+    if (b >= 0) v9_close_fd(b);
+    return rc;
+}
+/* the pieces that file has behind those of the state was go into next */
+static int cln_add(const char *file, const W5State *was, const W5State *now, const char *next, char *err, size_t errlen) {
+    W5State n; Files f = {0}; int rc = VU_OK;
+    if (w5box_state(next, &n, err, errlen)) return vu_classify(0, err);
+    const int fd = v9_open(file, (O_RDONLY | O_CLOEXEC) | O_BINARY);
+    if (fd < 0) rc = VU_SYS(file);
+    for (uint32_t k = was->nseg; k < now->nseg && !rc; k++) {
+        const W5Seg *s = &now->seg[k];
+        const char *t = files_new(&f, file, "tx", s->flags, s->group, s->flags ? s->row_start : s->row_start - was->rows + n.rows, s->nrows);
+        const int to = t ? v9_open(t, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, tmp_rights(t)) : -1;
+        if (to < 0 || join_copy(fd, s->off, s->len, to, 0) || hdr_fit(to)) rc = VU_SYS(file);
+        if (to >= 0) v9_close_fd(to);
+    }
+    if (fd >= 0) v9_close_fd(fd);
+    if (!rc && w5box_append_fl(next, (const char *const *)f.p, f.first, f.rows, f.groups, f.flags, f.n, now->ngroups, n.rows + now->rows - was->rows, n.size, NULL, err, errlen)) rc = vu_classify(0, err);
+    files_free(&f); free(n.seg);
+    if (!rc) {                                                       /* it opens, and has as many rows */
+        W5Many *a = w5set_open_ex(file, 2, 0, err, errlen), *b = a ? w5set_open_ex(next, 2, 0, err, errlen) : NULL;
+        if (!b) rc = vu_classify(0, err); else if (w5set_rows(a) != w5set_rows(b) || w5set_ncols(a) != w5set_ncols(b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "%s: written again it does not show the same, so nothing was changed", file);
+        w5set_close(a); w5set_close(b);
+    }
+    return rc ? rc : vu_sync(next, err, errlen);
+}
+static int cln_plain_apart(const char *file, uint32_t most, int (*gate)(void *ctx, int on), void *ctx, char *err, size_t errlen) {
+    int rc = VU_OK;
+    if (w5_fec_pct(file) || vt_inside(file)) return 1;
+    for (int go = 0; go < CLN_AGAIN && !rc; go++) {
+        W5State was = {0}, now = {0}; W5Lock l;
+        if (gate && gate(ctx, 1)) return vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+        if (lock_mended(file, &l, most, err, errlen)) rc = vu_classify(0, err);
+        else {                                                       /* a state that is whole */
+            if (!(rc = cln_sound(file, 0, err, errlen)) && w5box_state(file, &was, err, errlen)) rc = vu_classify(0, err);
+            w5box_unlock(&l);
+        }
+        if (gate) gate(ctx, 0);
+        if (rc) { free(was.seg); return rc; }
+        if (!td_waits(file)) { free(was.seg); return VU_OK; }
+        if (was.size < CLN_APART) { free(was.seg); return 1; }
+        char *old = tmp_name(file, "tx"), *next = tmp_name(file, "new"); int done = 0;
+        if (!old || !next) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        if (!rc) rc = cln_room(file, err, errlen);
+        if (!rc) rc = cln_piece(file, was.size, old, err, errlen);
+        if (!rc) rc = cln_sound(old, 1, err, errlen);                /* what was copied is what was written once: every checksum */
+        if (!rc) rc = cln_make(old, next, NULL, err, errlen);
+        if (old) { tmp_beside(old); v9_unlink(old); }
+        if (!rc && gate && gate(ctx, 1)) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+        else if (!rc) {
+            if (lock_mended(file, &l, most, err, errlen)) rc = vu_classify(0, err);
+            else {
+                if (w5box_state(file, &now, err, errlen)) rc = vu_classify(0, err);
+                else if (cln_state_is(&was, &now)) done = 1;
+                else if (now.nseg > was.nseg && now.size > was.size && now.size - was.size <= CLN_COME && now.rows >= was.rows && now.ngroups == was.ngroups && !memcmp(now.seg, was.seg, was.nseg * sizeof *was.seg) && !w5_fec_pct(file)) done = !(rc = cln_add(file, &was, &now, next, err, errlen));
+                if (done && !(rc = vck_begin(file, VCK_REWRITE, next, NULL, 0, err, errlen))) {
+                    if (rename_held(next, file)) rc = VU_SYS(file);
+                    if (!rc) { vck_sync_dir(file); rc = vck_done(file, err, errlen); }
+                    else { char no[200]; v9_unlink(next); vck_done(file, no, sizeof no); }
+                }
+                if (done && !rc && now.nseg != was.nseg && td_waits(file)) cln_note(file, 0);      /* what came has old values of its own */
+                w5box_unlock(&l);
+            }
+            if (gate) gate(ctx, 0);
+        }
+        if (next && (!done || rc)) { tmp_beside(next); v9_unlink(next); }
+        free(old); free(next); free(was.seg); free(now.seg);
+        if (done) return rc;
+    }
+    return rc ? rc : vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+}
+
 /* ================================================================ databases */
 
+static int cln_large(const VrTab *t) { uint64_t n = 0; for (uint32_t z = 0; z < t->nseg; z++) n += t->seg[z].len; return n >= CLN_APART; }
+/* THE SHORT WAY, for every large table with old values: from the state that is there now it is copied into a file of its own, written again and compared there, and nobody has to wait for that.
+ * Then, with the lock, the result takes its place if nobody has changed this table meanwhile; else once more. gate: NULL, or asked before the lock is taken (on 1; not 0: not now) and told when it
+ * is free (on 0). VU_E_BUSY: others were faster, or have the lock. Readers keep the state they have; a transaction finds its rows by their ids */
+static int cln_apart(const char *file, uint32_t wait, int (*gate)(void *ctx, int on), void *ctx, char *err, size_t errlen) {
+    int rc = VU_OK, left = 1;
+    if (vt_tx) return VU_OK;
+    const uint32_t waited = vt_wait_ms; const int64_t clock = ov_now;
+    for (int go = 0; go < CLN_AGAIN && left && !rc; go++) {
+        VReg *g = vr_look(file, err, errlen);
+        if (!g) return vu_classify(0, err);
+        const VSnap s = {file, g->ino, g->end, g->salt, g->wal_end, g->walfd + 1}, *was = vt_snap;
+        left = 0;
+        for (uint32_t k = 0; k < g->ndb && !rc; k++) {
+            VrDb *b = &g->db[k];
+            if ((rc = vr_db_in(g, b, err, errlen))) break;
+            for (uint32_t q = 0; q < b->nt && !rc; q++) {
+                VrTab *t = &b->t[q]; int some = 0;
+                if (!t->nseg) continue;
+                if ((rc = vr_segs(g, t, err, errlen))) break;
+                for (uint32_t z = 0; z < t->nseg && !some; z++) some = t->seg[z].flags != 0;
+                if (!some || !cln_large(t) || (rc = vr_head(g, t, err, errlen))) continue;
+                char *a = vdb_address(file, b->name, t->name), *old = NULL, *next = NULL;
+                ov_now = clock ? clock : wall_ms();
+                vt_snap = &s;
+                const int waits = td_waits(a);
+                W5Write w; w5_write_defaults(&w);
+                int like = 0;
+                if (waits) { char e[200]; W5Many *m = w5set_open_ex(a, 2, 0, e, sizeof e); like = m ? sf_is(m) : 0; if (vt_opts(a, &w, e, sizeof e)) w5_write_defaults(&w); w5set_close(m); }
+                vt_snap = was;
+                if (like) { w.safe = 1; w.hashes = like > 1; } else w.safe = w.hashes = 0;
+                if (waits && !(rc = cln_room(file, err, errlen))) {
+                    old = tmp_name(file, "tx"); next = tmp_name(file, "next");
+                    if (!old || !next) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+                    if (!rc) rc = vd_plain(g, t, old, err, errlen);
+                    if (!rc) rc = cln_make(old, next, &w, err, errlen);
+                    if (rc == VU_E_CONFLICT) cln_say(VCOL_LVL_ERROR, file, "old values were not removed", err);
+                    if (old) v9_unlink(old);                         /* its bytes are not needed under the lock */
+                    if (!rc && gate && gate(ctx, 1)) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+                    else if (!rc) {
+                        W5Lock l; vt_code = 0; vt_wait_ms = wait;
+                        if (vt_enter(file, &l, err, errlen)) rc = vt_code ? vt_code : vu_classify(0, err);
+                        else {
+                            VTx *x = vt_tx;
+                            VrDb *b1 = vr_find_db_no(x->r, b->no); int bad = b1 ? vr_db_in(x->r, b1, err, errlen) : 0;
+                            VrTab *t1 = b1 && !bad ? vr_find_no(b1, t->no) : NULL;
+                            if (!bad && t1 && !memcmp(t1->id, t->id, 16) && t1->gen == t->gen && !(bad = vr_head(x->r, t1, err, errlen)) && !strcmp(t1->name, t->name) && !strcmp(b1->name, b->name)) bad = vt_replace(a, next, err, errlen);
+                            else if (!bad) left = 1;                 /* it was changed: once more */
+                            if (vt_leave(&l, bad, err, errlen)) rc = vt_code ? vt_code : vu_classify(0, err);
+                        }
+                        vt_code = 0; vt_wait_ms = waited;
+                        if (gate) gate(ctx, 0);
+                    }
+                    if (next) v9_unlink(next);
+                }
+                free(a); free(old); free(next);
+            }
+        }
+        ov_now = clock;
+        vr_free(g);
+    }
+    return rc ? rc : left ? vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file) : VU_OK;
+}
 /* inside a change of the file that has done nothing else: every table with old values is written again, and compared with what others still see. An error:
  * vt_leave takes everything back. The old places are filled with zeros by the commit, not before */
 static int cln_tables(char *err, size_t errlen) {
@@ -430,7 +579,7 @@ static int cln_tables(char *err, size_t errlen) {
             if (!t->nseg) continue;
             if ((rc = vr_segs(x->r, t, err, errlen))) break;
             for (uint32_t z = 0; z < t->nseg && !some; z++) some = t->seg[z].flags != 0;      /* 2: a version in it may be over */
-            if (!some || (rc = vr_head(x->r, t, err, errlen))) continue;
+            if (!some || (cln_small && cln_large(t)) || (rc = vr_head(x->r, t, err, errlen))) continue;
             char *a = vdb_address(x->file, b->name, t->name);
             if (td_waits(a)) {
                 W5Write w; w5_write_defaults(&w);
@@ -460,7 +609,8 @@ static int cln_db(const char *file, char *err, size_t errlen) {
     vrc_free(&r);
     if (rc || (rc = vrep_may_write(file, err, errlen))) return rc;
     W5Lock l;
-    vt_code = 0;
+    if (!cln_whole && (rc = cln_apart(file, vt_wait_ms, NULL, NULL, err, errlen)) && rc != VU_E_BUSY) return rc;      /* others are too quick: then as ever, they wait */
+    vt_code = 0; rc = VU_OK;
     if (vt_enter(file, &l, err, errlen)) rc = vt_code ? vt_code : vu_classify(0, err);
     else {
         if (cln_whole) vt_tx->moves = 1;                              /* as a checkpoint */
@@ -474,11 +624,14 @@ static int cln_db(const char *file, char *err, size_t errlen) {
 /* a plain file with several tables: all of them with one rewrite */
 static int cln_lists(const char *file, uint32_t most, char *err, size_t errlen) {
     W5Lock l;
-    if (lock_mended(file, &l, most, err, errlen)) return vu_classify(0, err);
-    int rc = cln_sound(file, 0, err, errlen);
-    w5box_unlock(&l);
+    if (cln_mine && cln_gate(cln_mine, 1)) return vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+    int rc = lock_mended(file, &l, most, err, errlen) ? vu_classify(0, err) : VU_OK;
+    if (!rc) { rc = cln_sound(file, 0, err, errlen); w5box_unlock(&l); }
+    if (cln_mine) cln_gate(cln_mine, 0);
     if (rc || (rc = cln_waits(file, err, errlen)) <= 0) return rc;
+    if ((rc = cln_apart(file, most, cln_mine ? cln_gate : NULL, cln_mine, err, errlen)) && rc != VU_E_BUSY) return rc;
     const uint32_t was = vt_wait_ms;
+    if (cln_mine && cln_gate(cln_mine, 1)) return vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
     vt_code = 0; vt_wait_ms = most;
     if (vt_enter(file, &l, err, errlen)) rc = vt_code ? vt_code : vu_classify(0, err);
     else {
@@ -486,6 +639,7 @@ static int cln_lists(const char *file, uint32_t most, char *err, size_t errlen) 
         rc = vt_leave(&l, bad, err, errlen) ? bad ? bad : vt_code ? vt_code : vu_classify(0, err) : VU_OK;
     }
     vt_code = 0; vt_wait_ms = was;
+    if (cln_mine) cln_gate(cln_mine, 0);
     return rc;
 }
 
@@ -508,9 +662,13 @@ static int cln_go(const char *file, uint32_t most, char *err, size_t errlen) {
     else if (pt_named(file)) rc = cln_lists(file, most, err, errlen);
     else {
         W5Lock l;
-        if (lock_mended(file, &l, most, err, errlen)) return vu_classify(0, err);      /* not lock_both: that waits for the thread this may be */
-        rc = cln_plain(file, NULL, err, errlen);
-        w5box_unlock(&l);
+        rc = cln_plain_apart(file, most, cln_mine ? cln_gate : NULL, cln_mine, err, errlen);
+        if (rc == 1 || (rc == VU_E_BUSY && !cln_mine)) {              /* small, or somebody has asked for it: then the others wait */
+            if (cln_mine && cln_gate(cln_mine, 1)) return vu_fail(err, errlen, VU_E_BUSY, "%s: others write", file);
+            if (lock_mended(file, &l, most, err, errlen)) rc = vu_classify(0, err);      /* not lock_both: that waits for the thread this may be */
+            else { rc = cln_plain(file, NULL, err, errlen); w5box_unlock(&l); }
+            if (cln_mine) cln_gate(cln_mine, 0);
+        }
     }
     if (rc && rc != VU_E_BUSY) cln_say(VCOL_LVL_ERROR, file, "old values were not removed", err);
     return rc;
@@ -596,7 +754,7 @@ static int cln_stage(const char *tmp, char *err, size_t errlen) {
 
 /* ================================================================ the plain files of this program. As in db/tidy.c: all of it is under cln_mu, which is never held while a file is touched */
 
-typedef struct ClnFile { char *file; uint32_t wanted, tries; int waits, running; double due; struct ClnFile *next; } ClnFile;
+typedef struct ClnFile { char *file; uint32_t wanted, tries; int waits, running, busy, soon; double due; struct ClnFile *next; } ClnFile;      /* busy: as in db/tidy.c */
 static ClnFile *cln_all;
 static pthread_mutex_t cln_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cln_cv = PTHREAD_COND_INITIALIZER;
@@ -605,7 +763,6 @@ static int cln_state;                                                 /* read wi
 
 #define CLN_SET(v) __atomic_store_n(&cln_state, v, __ATOMIC_RELAXED)
 
-static _Thread_local ClnFile *cln_mine;                               /* the file that this thread cleans: its own locks do not wait for that */
 static ClnFile *cln_find(const char *full) { ClnFile *f = cln_all; while (f && strcmp(f->file, full)) f = f->next; return f; }
 static void cln_let(ClnFile *f) {                                     /* nobody needs it any more */
     if (f->waits || f->running || f->wanted) return;
@@ -628,7 +785,7 @@ static int64_t cln_step(void *none, char *err, size_t errlen) {       /* one loo
         VCOL_UNLOCK(&cln_mu);
         return rc;
     }
-    f->running = 1; f->waits = 0;                                     /* f stays while it is running */
+    f->running = 1; f->waits = f->soon = 0;                           /* f stays while it is running */
     VCOL_UNLOCK(&cln_mu);
     char e[400] = "";
     cln_mine = f;
@@ -659,7 +816,7 @@ static void cln_watch(void) {
 /* a path that stays right when the program changes its folder; NULL: no such file */
 static char *cln_full(const char *file) { char full[PATH_MAX]; return file && !vt_is(file) && v9_realpath(file, full) ? v9_strdup(full) : NULL; }
 
-void cln_note(const char *file) {
+void cln_note(const char *file, int soon) {
     if (vos_is_temp(file)) return;                                    /* a file on its way to somewhere else: whoever made it sees to it */
     char *full = cln_full(file);
     V9Stat st;
@@ -670,7 +827,8 @@ void cln_note(const char *file) {
     ClnFile *f = cln_find(full);
     if (!f) { f = (ClnFile *)edit_xcalloc(sizeof *f); f->file = full; full = NULL; f->next = cln_all; cln_all = f; }
     f->waits = 1; f->tries = 0;
-    f->due = mono_now() + 2 + (double)((uint64_t)st.st_size >> 12) / 1000;      /* as for databases: the larger the file, the longer nobody must have written */
+    if (soon) { f->soon = 1; f->due = mono_now(); }                   /* a file that is never quiet has its turn too */
+    else if (!f->soon) f->due = mono_now() + 2 + (double)((uint64_t)st.st_size >> 12) / 1000;      /* as for databases: the larger the file, the longer nobody must have written */
     while (cln_state == 2) VCOL_COND_WAIT(&cln_cv, &cln_mu);
     if (cln_state) wk_kick(cln_task);
     else { CLN_SET(1); if (cln_start()) CLN_SET(0); }           /* no thread to be had, or the program ends: the end of the program does it */
@@ -684,7 +842,7 @@ void *cln_want(const char *file) {
     VCOL_LOCK(&cln_mu, "clean-up");
     ClnFile *f = cln_find(full);
     if (f && f == cln_mine) f = NULL;
-    if (f) { f->wanted++; while (f->running) VCOL_COND_WAIT(&cln_cv, &cln_mu); }
+    if (f) { f->wanted++; while (f->busy) VCOL_COND_WAIT(&cln_cv, &cln_mu); }
     VCOL_UNLOCK(&cln_mu);
     free(full);
     return f;
@@ -697,6 +855,13 @@ void cln_want_end(void *want) {
     cln_let(f);
     if (cln_state == 1) wk_kick(cln_task);
     VCOL_UNLOCK(&cln_mu);
+}
+static int cln_gate(void *ctx, int on) {                              /* see td_gate */
+    ClnFile *f = (ClnFile *)ctx; int no = 0;
+    VCOL_LOCK(&cln_mu, "clean-up");
+    if (on && f->wanted) no = 1; else { f->busy = on; if (!on) pthread_cond_broadcast(&cln_cv); }
+    VCOL_UNLOCK(&cln_mu);
+    return no;
 }
 static void hst_close(const char *path);
 void cln_end(void) {

@@ -120,6 +120,15 @@ int vfs_time(Vfs *v, const char *path, int64_t mtime, char *err, size_t errlen);
 
 /* ---- bytes */
 int vfs_put(Vfs *v, const char *path, const uint8_t *p, uint64_t n, char *err, size_t errlen);      /* a whole file, new or in the place of the old bytes */
+/* many entries, one after the other, as if each had been a call of its own, but in few steps: up to VFS_MANY entries or 16 MiB become one commit, and small files stand side by side in one blob. After a crash
+ * the first ones are there, each whole. *done (may be NULL): so many are in; the next one is that which failed, if it was not the disk */
+#define VFS_MANY 1000u
+typedef struct {
+    int kind;                                                         /* VFS_FOLDER: one that is there is fine; VFS_FILE: as vfs_put; VFS_LINK: p is its target; 0: only the letters of an entry */
+    const char *path; const uint8_t *p; uint64_t n;
+    int letters;                                                      /* the nine letters rwx of Linux for a new entry, 0 to 0777; -1: the usual ones. An entry with masks keeps those */
+} VfsItem;
+int vfs_many(Vfs *v, const VfsItem *item, uint32_t n, uint32_t *done, char *err, size_t errlen);
 int vfs_write(Vfs *v, const char *path, uint64_t at, const uint8_t *p, uint64_t n, char *err, size_t errlen);      /* the file must be there. Behind its end: zeros in between */
 /* several places in one step: rising, none on another. All of it or nothing */
 typedef struct { uint64_t at; const uint8_t *p; uint64_t n; } VfsPart;

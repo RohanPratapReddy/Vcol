@@ -90,10 +90,10 @@ static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
     if (h.flags & VCOL_F_PARTITION || h.state & (VCOL_S_VERSION | VCOL_S_DIFF) || vvl_is_name(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: other files know it by this name: it belongs to a set or to versions", path);
     if (mv_there(path, ".repl")) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it has replicas, or is one", path);
     if (may_go(path, VCOL_MAY_WRITE, err, errlen)) return VU_E_PERM;
-    int rc;
+    int rc; char *const was_real = asv_real(path);                    /* asv_along: by its whole old name, which nobody can look up any more */
     if (vdb_is(path) == 1) {
         VdbOpt o; Vdb *d = NULL; W5Lock l; int ready = 0; memset(&o, 0, sizeof o); o.wait_ms = 10000;
-        if ((rc = vdb_open(path, &o, &d, err, errlen))) return rc;
+        if ((rc = vdb_open(path, &o, &d, err, errlen))) { free(was_real); return rc; }
         for (int k = 0; !rc && !ready; k++) {                        /* the lock of a writer, without a look of our own at the file: that would count as a reader */
             if ((rc = vdb_wal(d, 0, err, errlen)) || (rc = vd_enter(d, 0, &l, err, errlen))) break;
             ready = !vt_tx->r->salt;
@@ -104,11 +104,13 @@ static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
         vdb_close(d, e, sizeof e);
     } else {
         W5Lock l;
-        if (lock_wait(path, &l, err, errlen)) return vu_classify(0, err);
+        if (lock_wait(path, &l, err, errlen)) { free(was_real); return vu_classify(0, err); }
         rc = mv_held(path, to, err, errlen);
         w5box_unlock(&l);
     }
     if (!rc && vhs_is(to)) (void)vhs_note(to, VHS_RENAME, e, sizeof e);
+    if (!rc) asv_along(was_real, to, 1);
+    free(was_real);
     return rc;
 }
 int vdb_move(const char *path, const char *to, char *err, size_t errlen) {

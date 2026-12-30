@@ -79,6 +79,7 @@ struct Vfs {
     FsState st, was;                                                  /* was: at the begin of this transaction */
     W5Many *set[FST_TABS]; int asked[FST_TABS];                       /* open for this transaction */
     uint64_t held;                                                    /* so many bytes of new blobs are in memory: FsBlob.own */
+    struct { int on; uint64_t id, tenant; uint8_t *p; uint32_t n, cap; struct FsBeside *seen; uint32_t nseen, cseen; } beside;      /* vfs_many: the blob that small files share; it is made when it is full, or at the end: content.c */
     W5Many *data; W5Blob *piece; uint64_t data_id;                    /* the blob that was read last, open */
     FsCache branch, row, blob, shared, attrs, versions, tenant;
     FsData file_of[FST_FILES]; uint64_t file_used;                    /* the data files */
@@ -93,6 +94,8 @@ static int fsb_check(const FsBranch *b, uint64_t next, char *err, size_t errlen)
 static void fsn_free(FsNode *n);
 static int fsc_check(const FsRow *r, uint64_t next, uint64_t blob, char *err, size_t errlen);      /* content.c */
 static int fsc_blob(Vfs *v, uint64_t id, FsBlob **out, char *err, size_t errlen);
+static int fsc_beside_out(Vfs *v, char *err, size_t errlen);
+static void fsc_beside_drop(Vfs *v);
 static int fsx_check(int table, uint64_t id, const uint8_t *p, uint64_t n, uint64_t next, char *err, size_t errlen);      /* side.c */
 static int fsx_shared_check(const FsShared *s, uint64_t next, char *err, size_t errlen);
 static int fsd_commit(Vfs *v, char *err, size_t errlen);              /* files.c */
@@ -852,7 +855,9 @@ static int fst_end(Vfs *v, int rc, char *err, size_t errlen) {
             fst_sets_close(v); fsr_forget(v);
             if ((rc = fsr_load(v, err, errlen)) == VU_E_CORRUPT) rc = VU_E_ARG;
         }
+        if (v->write && !rc) rc = fsc_beside_out(v, err, errlen);
         if (v->write && !rc) rc = fst_flush(v, err, errlen);
+        fsc_beside_drop(v);
         fst_sets_close(v);
         if (v->write && !rc) rc = fsd_commit(v, err, errlen);         /* first the bytes in the data files, then what names them. A crash in between leaves blobs that nobody names */
         if (v->write && !rc && !(rc = vdb_commit(v->d, err, errlen)) && v->o.durability != VDB_NORMAL) to = v->st.s[FSS_COMMITS];

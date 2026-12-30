@@ -5,6 +5,7 @@ import { StatusBar } from './frame/status-bar';
 import { TabBar } from './frame/tab-bar';
 import { TopBar } from './frame/top-bar';
 import { plural } from './data/format';
+import { Autosave } from './state/autosave';
 import { Prefs, SIDE } from './state/prefs';
 import { ActionId, actionOf } from './state/keys';
 import { Rights } from './state/rights';
@@ -278,6 +279,7 @@ export class App {
   constructor() {
     // they know what to do with jobs that began in another page
     inject(Imports);
+    inject(Autosave); // it looks after what waits in all tables
     this.link.start();
     this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {

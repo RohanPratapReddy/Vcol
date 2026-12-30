@@ -883,6 +883,12 @@ static int vvr_hold(Vvr *v, const char *path, VvrHold *h, char *err, size_t errl
     if (rc) vvr_let_go(h);
     return rc;
 }
+/* a version is pushed: a good moment to write the working file anew without its deleted and replaced values. Before the version, so that both stand at the same state; when it is busy or cannot be done, later as ever */
+static int vvr_fresh(const Vvr *v, const char *path) {
+    char e[300] = "";
+    if (v->kind == VVR_TABLE || v->kind == VVR_DATABASE) (void)cln_before(path, e, sizeof e);
+    return 0;
+}
 int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t errlen) {
     VVR_BEGIN(v);
     static const VvrCommit none;
@@ -899,7 +905,7 @@ int vvr_commit(Vvr *v, const VvrCommit *o, uint64_t *version, char *err, size_t 
     const uint64_t w = vvl_branches(v->p, NULL)[b].work;
     if (vvm_waits(v, (uint32_t)b)) rc = vu_fail(err, errlen, VU_E_CONFLICT, "a merge into this branch waits for decisions: finish or stop it first");
     else if (w == VVL_NONE) rc = 1;                                   /* nobody has changed anything */
-    else if (!(rc = vvr_file(v, w, &path, err, errlen)) && !(rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen)) && !(rc = vvr_hold(v, path, &h, err, errlen))) {
+    else if (!(rc = vvr_file(v, w, &path, err, errlen)) && !(rc = vcol_may(path, VCOL_MAY_VERSION, err, errlen)) && !vvr_fresh(v, path) && !(rc = vvr_hold(v, path, &h, err, errlen))) {
         if (vvr_same_state(&h.f, &vvl_files(v->p, NULL)[w]) && !(o->flags & VVR_FULL)) rc = 1;
         else {
             const VvrSave s = {.branch = (uint32_t)b, .content = path, .d = h.d, .parent = VVL_NONE, .second = VVL_NONE, .again = VVL_NONE, .note = o->note, .author = o->author, .flags = o->flags, .work = &h.f};

@@ -24,7 +24,7 @@ struct VmtNode {
     uint16_t first;                                                   /* rights that who made the file has when it is opened for the first time, whatever its letters say: open(O_CREAT, 0444) */
     VmtName *name; uint32_t nname; int hidden;                        /* the last one that was seen first. hidden: it was deleted and is still open */
     pthread_mutex_t mu;                                               /* for the rest */
-    VmtPart *part; uint32_t npart, cpart; uint64_t bytes, since; int64_t mtime; int bad;      /* rising, none touches another. bad: what went wrong while nobody was waiting for it */
+    VmtPart *part; uint32_t npart, cpart; uint64_t bytes, since, last; int64_t mtime; int bad;      /* rising, none touches another. bad: what went wrong while nobody was waiting for it */
 };
 struct VmtHandle {
     VmtNode *node; int how;
@@ -36,6 +36,7 @@ struct Vmt {
     VmtSlot r[VMT_READERS], w; uint32_t turn;
     pthread_rwlock_t names;
     pthread_mutex_t mu; VmtNode **bucket; uint64_t nbucket, nnode; uint64_t *late; uint32_t nlate, clate; uint64_t waits;
+    char *file; VcolAutosave save; uint64_t asked;                     /* by the thread that calls vmt_autosave */
 };
 
 /* ================================================================ nodes. All with m->mu */
@@ -236,7 +237,8 @@ static void vmt_parts_free(Vmt *m, VmtNode *n) {
     n->npart = 0; n->bytes = 0;
 }
 /* they go into the file, as one change. VU_E_BUSY: they still wait. After any other error they are gone: the program is told, as with every file system */
-static int vmt_flush(Vmt *m, VmtNode *n, char *err, size_t errlen) {
+typedef struct { const Vfs *v; uint64_t owes, a, b; } VmtOwes;        /* commits that are not flushed yet */
+static int vmt_flush_as(Vmt *m, VmtNode *n, VmtOwes *all, char *err, size_t errlen) {      /* all: the caller flushes, for many files at once */
     VmtSlot *s = NULL;
     if (!n->npart) return VU_OK;
     char *p = vmt_path(m, n, NULL);
@@ -251,13 +253,17 @@ static int vmt_flush(Vmt *m, VmtNode *n, char *err, size_t errlen) {
         const Vfs *v = s->v;
         s->v->later = 0;
         vmt_done(s);
-        if (!rc && owes) rc = fsg_wait(v, a, b, owes, err, errlen);    /* other files are written meanwhile, and share the flush */
+        if (!rc && owes && all) {
+            if (all->owes && (all->a != a || all->b != b)) rc = fsg_wait(all->v, all->a, all->b, all->owes, err, errlen);      /* a file of another place: hardly ever */
+            *all = (VmtOwes){v, owes, a, b};
+        } else if (!rc && owes) rc = fsg_wait(v, a, b, owes, err, errlen);      /* other files are written meanwhile, and share the flush */
         free(q);
     }
     free(p);
     if (rc != VU_E_BUSY) vmt_parts_free(m, n);
     return rc;
 }
+static int vmt_flush(Vmt *m, VmtNode *n, char *err, size_t errlen) { return vmt_flush_as(m, n, NULL, err, errlen); }
 static void vmt_wait(Vmt *m, VmtNode *n, uint64_t at, const uint8_t *p, uint64_t len) {
     uint32_t a = 0, b;
     uint64_t was = 0;
@@ -298,10 +304,11 @@ static void vmt_wait(Vmt *m, VmtNode *n, uint64_t at, const uint8_t *p, uint64_t
         m->late[m->nlate++] = n->no; n->since = sys_mono_ms();
     }
     pthread_mutex_unlock(&m->mu);
-    n->bytes += more; n->mtime = fst_now_ns();
+    n->bytes += more; n->mtime = fst_now_ns(); n->last = sys_mono_ms();
 }
 static int vmt_flushed(Vmt *m, VmtNode *n, char *err, size_t errlen) { pthread_mutex_lock(&n->mu); const int rc = vmt_flush(m, n, err, errlen); pthread_mutex_unlock(&n->mu); return rc; }
-void vmt_tick(Vmt *m, uint64_t older_ms) {
+static void vmt_due(Vmt *m, uint64_t after, uint64_t every) {        /* ms since the last write, since the first one that waits. UINT64_MAX: never */
+    VmtOwes all = {NULL, 0, 0, 0}; uint64_t *did = NULL; uint32_t ndid = 0;
     pthread_mutex_lock(&m->mu);
     uint64_t *l = m->late;
     const uint32_t c = m->nlate;
@@ -314,7 +321,12 @@ void vmt_tick(Vmt *m, uint64_t older_ms) {
         if (!n) continue;
         pthread_rwlock_rdlock(&m->names);
         pthread_mutex_lock(&n->mu);
-        if (n->npart && sys_mono_ms() - n->since >= older_ms) { const int rc = vmt_flush(m, n, err, sizeof err); if (rc && rc != VU_E_BUSY) n->bad = rc; }
+        const uint64_t now = sys_mono_ms();
+        if (n->npart && (now - n->last >= after || now - n->since >= every)) {
+            const int rc = vmt_flush_as(m, n, &all, err, sizeof err);
+            if (rc && rc != VU_E_BUSY) n->bad = rc;
+            if (!rc) { if (!did) did = (uint64_t *)box_xmalloc((size_t)c * 8); did[ndid++] = l[k]; }
+        }
         again = n->npart != 0;
         pthread_mutex_unlock(&n->mu);
         pthread_rwlock_unlock(&m->names);
@@ -326,8 +338,21 @@ void vmt_tick(Vmt *m, uint64_t older_ms) {
         }
         vmt_put(m, n);
     }
-    free(l);
+    if (all.owes) {
+        char err[300] = "";
+        const int rc = fsg_wait(all.v, all.a, all.b, all.owes, err, sizeof err);
+        for (uint32_t k = 0; rc && k < ndid; k++) { VmtNode *n = vmt_get(m, did[k]); if (!n) continue; pthread_mutex_lock(&n->mu); n->bad = rc; pthread_mutex_unlock(&n->mu); vmt_put(m, n); }      /* whoever has the file open hears of it */
+    }
+    free(did); free(l);
 }
+void vmt_tick(Vmt *m, uint64_t older_ms) { vmt_due(m, UINT64_MAX, older_ms); }
+int vmt_times(Vmt *m, uint64_t *after, uint64_t *every) {
+    const uint64_t now = sys_mono_ms();
+    if (!m->asked || now - m->asked >= 2000) { vcol_autosave_of(m->file, &m->save); m->asked = now; }
+    *after = m->save.on && m->save.after_ms ? m->save.after_ms : UINT64_MAX; *every = m->save.on && m->save.every_ms ? m->save.every_ms : UINT64_MAX;
+    return *after != UINT64_MAX || *every != UINT64_MAX;
+}
+void vmt_autosave(Vmt *m) { uint64_t after, every; if (vmt_times(m, &after, &every)) vmt_due(m, after, every); }      /* else: close, fsync, a full memory and the end still write */
 
 /* ================================================================ open files and folders */
 
@@ -689,6 +714,7 @@ int vmt_open(const char *file, const VmtOpt *o, Vmt **out, char *err, size_t err
     VfsEntry e;
     memset(&v, 0, sizeof v);
     if (o) m->o = *o;
+    m->file = v9_strdup(file);
     *out = NULL;
     v.user = m->o.user;
     pthread_rwlock_init(&m->names, NULL); pthread_mutex_init(&m->mu, NULL); pthread_mutex_init(&m->w.mu, NULL);
@@ -722,7 +748,7 @@ int vmt_close(Vmt *m, char *err, size_t errlen) {
         pthread_mutex_destroy(&s->mu);
     }
     pthread_rwlock_destroy(&m->names); pthread_mutex_destroy(&m->mu);
-    free(m->bucket); free(m->late); free(m);
+    free(m->bucket); free(m->late); free(m->file); free(m);
     return rc;
 }
 #endif

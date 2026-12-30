@@ -2314,7 +2314,7 @@ static int vak_walk(VaoEnts *l, const char *disk, const char *path, uint64_t fla
             return VU_OK;
         }
         for (int64_t k = 0; k < n; k++) {
-            if (!skip || strncmp(name[k], skip, strlen(skip))) {
+            if ((!skip || strncmp(name[k], skip, strlen(skip))) && !vos_is_temp(name[k])) {      /* what a writer is working at is nobody else's: it may never be committed */
                 char *a = vac_join(disk, name[k]), *b = vac_join(path, name[k]);
                 if (!vax_name_ok(name[k], strlen(name[k])) || strlen(b) > VAC_PATH_MOST) vac_note(r, b, VU_E_LIMIT, "the name or the path is too long");
                 else vak_walk(l, a, b, flags, skip, 0, depth + 1, r, err, errlen);

@@ -627,6 +627,8 @@ export function config(what: 'list' | 'check' | 'out' | 'take' | 'drop' | 'tidy'
 export function pack(what: 'pack' | 'list' | 'check' | 'unpack' | 'join', options: object): Promise<any>;
 /** A Vcol file that lies in another one: its use and tables, whether all of it is right, a name to read it by in this process. See utils/nested/nested.h */
 export function nested(what: 'info' | 'verify' | 'open' | 'close', options: { path?: string; place?: string; name?: string; untrusted?: boolean }): Promise<any>;
+/** When waiting changes are saved: for a file (kept beside it, so they go with it), or as the default of this account without path. Times in ms, 0: this one is off. See utils/autosave/autosave.h */
+export function autosave(what: 'show' | 'on' | 'off' | 'set' | 'reset', options?: { path?: string; after_ms?: number; every_ms?: number }): Promise<{ on: boolean; after_ms: number; every_ms: number; own: boolean; kept: 'file' | 'account' | 'default'; path: string | null }>;
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 export function excel(what: 'sheets' | 'import' | 'export', options: object): Promise<any>;
 export type PartitionSplit = { by?: 'rows'; rows?: number; files?: number } | { by: 'sizes'; sizes: number[] } | { by: 'shuffle'; files: number; seed?: number }

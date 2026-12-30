@@ -1,10 +1,12 @@
 /* The file system (backend/fs): random calls against a simple model in memory, then every kind of thing by itself, damaged files, and the core of a mount without a kernel.
- *   fs [HOW_MANY [SEED [PART]]]      PART m: model, s: single things, d: damaged ones, c: core of a mount, w: writers at the same time, n: the NFS server that macOS mounts, p: the call of the packages; else all. VCOL_FS_KERNELS=wide: the same with the wide loops */
+ *   fs [HOW_MANY [SEED [PART]]]      PART m: model, s: single things, d: damaged ones, c: core of a mount, w: writers at the same time, n: the NFS server that macOS mounts, p: the call of the packages, y: many entries in one step; else all. VCOL_FS_KERNELS=wide: the same with the wide loops */
 #include "../backend/vcol.h"
 #include "../backend/utils/utils.h"
 #include "../backend/fs/fs.h"
 #include "../backend/fs/mount/mount.h"
+#include "../backend/utils/autosave/autosave.h"
 #include "../backend/porting/tools/fs/fs.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +16,9 @@
 #endif
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #ifndef MSG_NOSIGNAL
@@ -247,6 +252,111 @@ static void single(void) {
     OK(vfs_close(v, ER));
 }
 
+/* ================================================================ many entries in one step: as if each had been a call */
+
+#define MANY 2600
+static void item_bytes(uint32_t k, uint8_t *b, uint64_t *n) {         /* what file k holds: sizes around every limit, some twice, some only zeros */
+    static const uint32_t size[] = {0, 1, 256, 257, 700, 5000, 131072, 200000, 262144, 262145, 1100000};
+    const uint32_t same = k % 7 == 3 ? k - k % 70 : k;
+    uint64_t x = same * 2654435761u + 7;
+    *n = size[same % 211 < 200 ? same % 6 : 6 + same % 5];
+    for (uint64_t i = 0; i < *n; i++) { x = x * 6364136223846793005ull + 1442695040888963407ull; b[i] = same % 13 == 5 ? 0 : same % 3 ? (uint8_t)('a' + (x >> 60)) : (uint8_t)(x >> 56); }
+}
+static void together(void) {
+    static const uint8_t to[] = "../a";
+    Vfs *v = NULL;
+    VfsItem *it = calloc(MANY + 64, sizeof *it);
+    uint8_t **b = calloc(MANY + 64, sizeof *b), *w = malloc(1200000);
+    uint64_t n, got;
+    uint32_t m = 0, done = 9;
+    VfsEntry e;
+    VfsReport r;
+    char p[64];
+    gone(path);
+    OK(vfs_make(path, VFS_LINUX, 0, ER)); OK(vfs_open(path, NULL, &v, ER));
+    if (!v) return;
+#define ADD(k_, p_, b_, n_, l_) do { it[m].kind = (k_); it[m].path = strdup(p_); it[m].p = (b_); it[m].n = (n_); it[m++].letters = (l_); } while (0)
+    for (int k = 0; k < 9; k++) { snprintf(p, sizeof p, "/d%d", k); ADD(VFS_FOLDER, p, NULL, 0, k ? 0700 : -1); }
+    for (uint32_t k = 0; k < MANY; k++) {
+        b[k] = malloc(1200000); item_bytes(k, b[k], &n); b[k] = realloc(b[k], n + 1);
+        snprintf(p, sizeof p, "/d%u/f%u.txt", k % 9, k); ADD(VFS_FILE, p, b[k], n, k % 2 ? 0640 : -1);
+    }
+    ADD(VFS_LINK, "/d1/link", to, 4, -1); ADD(VFS_FOLDER, "/d1", NULL, 0, 0755); ADD(0, "/d2", NULL, 0, 0500);
+    OK(vfs_many(v, it, m, &done, ER)); CHECK(done == m, "%u of %u are in", done, m);
+    for (int again = 0; again < 2; again++) {
+        for (uint32_t k = 0; k < MANY; k++) {
+            item_bytes(k, w, &n); snprintf(p, sizeof p, "/d%u/f%u.txt", k % 9, k);
+            uint8_t *q = malloc(n + 10);
+            OK(vfs_read(v, p, 0, q, n + 10, &got, ER)); CHECK(got == n && !memcmp(q, w, n), "%s has other bytes", p);
+            free(q);
+            if (k < 20) { OK(vfs_stat(v, p, &e, ER)); CHECK((e.perm & 0777) == (k % 2 ? 0640 : 0644), "%s: %o", p, (unsigned)e.perm); }
+        }
+        OK(vfs_stat(v, "/d1", &e, ER)); CHECK((e.perm & 0777) == 0700, "a folder that was there keeps its letters: %o", (unsigned)e.perm);
+        OK(vfs_stat(v, "/d2", &e, ER)); CHECK((e.perm & 0777) == 0500, "letters alone: %o", (unsigned)e.perm);
+        OK(vfs_stat(v, "/d1/link", &e, ER)); CHECK(e.kind == VFS_LINK && e.target_len == 4, "the link");
+        OK(vfs_check(v, 1, &r, ER)); CHECK(r.files == MANY && r.blobs < 80, "%llu files, %llu blobs", (unsigned long long)r.files, (unsigned long long)r.blobs);
+        if (!again) {                                                 /* all once more, and twice with other bytes: the old ones are read while new ones are there already */
+            OK(vfs_many(v, it, m - 3, &done, ER));
+            for (int z = 0; z < 2; z++) { for (uint32_t k = 9; k < m - 3; k++) if (it[k].n > 60000) for (uint64_t i = 0; i < it[k].n; i += 40000) b[k - 9][i] ^= 1; OK(vfs_many(v, it, m - 3, &done, ER)); CHECK(done == m - 3, "%u", done); }
+            OK(vfs_check(v, 1, NULL, ER));
+            OK(vfs_join(v, NULL, NULL, ER)); OK(vfs_clean(v, NULL, ER)); OK(vfs_close(v, ER)); OK(vfs_open(path, NULL, &v, ER)); }
+    }
+    /* one that cannot be: those before it are in, it and those behind it are not */
+    static const uint8_t old[90000] = {1}, new_[90001] = {1, 2};
+    VfsItem few[] = {{VFS_FOLDER, "/z", NULL, 0, -1}, {VFS_FILE, "/z/a", old, sizeof old, -1}, {VFS_FILE, "/z/a", new_, sizeof new_, -1}, {VFS_FILE, "/z", old, 5, -1}, {VFS_FILE, "/z/b", old, 5, -1}};
+    NO(VU_E_ARG, vfs_many(v, few, 5, &done, ER)); CHECK(done == 3, "%u are in, not 3", done);
+    OK(vfs_read(v, "/z/a", 0, w, 100000, &got, ER)); CHECK(got == sizeof new_ && !memcmp(w, new_, got), "the same name twice"); NO(VU_E_NOTFOUND, vfs_stat(v, "/z/b", &e, ER));
+    few[0].path = "/no/where"; NO(VU_E_NOTFOUND, vfs_many(v, few, 5, &done, ER)); CHECK(!done, "%u", done);
+    few[0].kind = 9; NO(VU_E_ARG, vfs_many(v, few, 5, &done, ER)); OK(vfs_many(v, few, 0, &done, ER)); NO(VU_E_ARG, vfs_many(v, NULL, 1, NULL, ER));
+    /* a tenant that is full, and one that must not see what others have */
+    const VfsTenant full = {.name = "full", .bytes_most = 3000}, other = {.name = "other"};
+    uint64_t id;
+    OK(vfs_tenant_add(v, &full, &id, ER)); OK(vfs_tenant_add(v, &other, &id, ER));
+    VfsItem mine[] = {{VFS_FILE, "/other/a", old, 2000, -1}, {VFS_FILE, "/full/a", old, 2000, -1}, {VFS_FILE, "/other/b", old, 2000, -1}, {VFS_FILE, "/full/b", old, 2000, -1}, {VFS_FILE, "/other/c", old, 2000, -1}};
+    NO(VU_E_FULL, vfs_many(v, mine, 5, &done, ER)); CHECK(done == 3, "%u are in, not 3", done);
+    NO(VU_E_NOTFOUND, vfs_stat(v, "/full/b", &e, ER)); OK(vfs_check(v, 1, NULL, ER));
+    OK(vfs_close(v, ER));
+    for (uint32_t k = 0; k < m; k++) free((void *)(uintptr_t)it[k].path);
+    for (uint32_t k = 0; k < MANY; k++) free(b[k]);
+    free(it); free(b); free(w);
+#ifndef _WIN32
+    /* killed at any moment: whole files only, the first ones without a gap, and all that was told as done */
+    for (int round = 0; round < 12; round++) {
+        int fd[2];
+        uint32_t told = 0, x;
+        gone(path); OK(vfs_make(path, VFS_LINUX, 0, ER));
+        if (pipe(fd)) break;
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (!pid) {
+            char name[40][16];
+            static uint8_t z[40][3000];
+            VfsItem y[40];
+            Vfs *c = NULL;
+            if (vfs_open(path, NULL, &c, ER)) _exit(1);
+            for (uint32_t k = 0;; k += 40) {
+                for (uint32_t i = 0; i < 40; i++) { snprintf(name[i], 16, "/k%u", k + i); memset(z[i], (int)((k + i) % 251 + 1), 3000); y[i] = (VfsItem){VFS_FILE, name[i], z[i], 100 + (k + i) % 2900, -1}; }
+                if (vfs_many(c, y, 40, NULL, ER)) _exit(1);
+                x = k + 40;
+                if (write(fd[1], &x, 4) != 4) _exit(1);
+            }
+        }
+        close(fd[1]);
+        poll(NULL, 0, 30 + (int)(rng() % 250)); kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+        while (read(fd[0], &x, 4) == 4) told = x;
+        close(fd[0]);
+        OK(vfs_open(path, NULL, &v, ER)); if (!v) return;
+        OK(vfs_check(v, 1, &r, ER)); CHECK(r.files >= told && r.files % 40 == 0, "%llu files, %u were told", (unsigned long long)r.files, told);
+        for (uint32_t k = 0; k < r.files; k++) {
+            uint8_t z[3000]; int same_ = 1;
+            snprintf(p, sizeof p, "/k%u", k); OK(vfs_read(v, p, 0, z, 3000, &got, ER));
+            for (uint64_t i = 0; i < got; i++) same_ &= z[i] == k % 251 + 1;
+            CHECK(got == 100 + k % 2900 && same_, "%s after the kill", p);
+        }
+        OK(vfs_close(v, ER)); v = NULL;
+    }
+#endif
+}
 /* ================================================================ writers at the same time: every change that was told as done is there, whichever handle did it */
 
 #define WRITERS 4
@@ -362,6 +472,24 @@ static void core(void) {
     OK(vfs_open(path, NULL, &v, ER));
     if (v) { VfsReport r; OK(vfs_check(v, 1, &r, ER)); CHECK(r.files == 1, "%llu files are left, not 1", (unsigned long long)r.files); OK(vfs_close(v, ER)); }
     free(b); free(w);
+}
+
+/* what waits is saved by the times of the file (utils/autosave), many files in one flush */
+static uint64_t kept(const char *name) { Vfs *v = NULL; VfsEntry e; VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1; uint64_t n = 0; OK(vfs_open(path, &o, &v, ER)); if (v) { if (!vfs_stat(v, name, &e, ER)) n = e.size; vfs_close(v, ER); } return n; }
+static void times(const char *f, ...) { char q[2000], a[1500]; WJBuf o = {NULL, 0, 0}; va_list l; va_start(l, f); vsnprintf(a, sizeof a, f, l); va_end(l); snprintf(q, sizeof q, "{\"path\":\"%s\",%s}", path, a); OK(vcol_autosave(q, strlen(q), &o, ER)); free(o.p); }
+static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static void saved(void) {
+    uint64_t from = now_ms(); int slow = 0, early = 0;
+    Vmt *m = NULL; VmtAttr a[20]; VmtHandle *h[20]; char n[30]; gone(path);
+    OK(vfs_make(path, VFS_LINUX, 0, ER)); times("\"do\":\"set\",\"after_ms\":1000,\"every_ms\":0"); OK(vmt_open(path, NULL, &m, ER)); if (!m) return;
+    from = now_ms(); for (int k = 0; k < 20; k++) { snprintf(n, sizeof n, "f%d", k); OK(vmt_make(m, 1, n, VFS_FILE, 0644, NULL, &a[k], ER)); OK(vmt_begin(m, a[k].no, VMT_WRITE, &h[k], ER)); OK(vmt_write(m, h[k], 0, hello, 5, ER)); }
+    if (now_ms() - from < 900) { vmt_autosave(m); CHECK(now_ms() - from > 900 || !kept("/f3"), "saved at once"); early = kept("/f7") != 0; }      /* a slow computer may be past the second already */
+    { VcolAutosave s; vcol_autosave_of(path, &s); CHECK(s.own && s.on && s.after_ms == 1000 && !s.every_ms, "the times of the file"); }
+    usleep(1200000); from = now_ms(); OK(vmt_write(m, h[7], 5, hello, 5, ER)); vmt_autosave(m); slow = now_ms() - from > 900;
+    CHECK(kept("/f3") == 5 && kept("/f19") == 5, "not saved a second after the last change"); CHECK(slow || early || !kept("/f7"), "saved right after a change");
+    times("\"do\":\"set\",\"after_ms\":0,\"every_ms\":2000"); usleep(1000000); OK(vmt_write(m, h[7], 10, hello, 5, ER)); usleep(1100000); vmt_autosave(m); CHECK(kept("/f7") == 15, "not saved while the work goes on: %d", (int)kept("/f7"));
+    times("\"do\":\"off\""); usleep(2100000); OK(vmt_write(m, h[7], 15, hello, 5, ER)); vmt_autosave(m); usleep(2100000); vmt_autosave(m); CHECK(kept("/f7") == 15, "saved though it is off");
+    OK(vmt_sync(m, h[7], ER)); CHECK(kept("/f7") == 20, "fsync"); OK(vmt_write(m, h[8], 5, hello, 5, ER)); for (int k = 0; k < 20; k++) OK(vmt_end(m, h[k], ER)); OK(vmt_close(m, ER)); CHECK(kept("/f8") == 10, "not there after the end"); times("\"do\":\"reset\"");
 }
 
 #ifndef _WIN32
@@ -493,6 +621,10 @@ static void port(void) {
     OK(say(SAY("\"do\":\"read\",\"path\":\"/a/f\""), NULL, 0)); CHECK(!strcmp(said, "hello"), "read: %s", said);
     OK(say(SAY("\"do\":\"read\",\"path\":\"/a/f\",\"start\":1,\"count\":3"), NULL, 0)); CHECK(!strcmp(said, "ell"), "a part: %s", said);
     OK(say(SAY("\"do\":\"list\",\"path\":\"/a\""), NULL, 0)); CHECK(strstr(said, "\"name\":\"f\"") && strstr(said, "\"name\":\"g\"") && !strstr(said, "hello"), "list: %s", said);
+    OK(say(SAY("\"do\":\"many\",\"entries\":[{\"path\":\"/b\",\"kind\":\"folder\"},{\"path\":\"/b/x\",\"size\":2},{\"path\":\"/b/y\",\"size\":3},{\"path\":\"/b/l\",\"kind\":\"link\",\"target\":\"x\"}]"), hello, 5)); CHECK(!strcmp(said, "{\"done\":4}"), "many: %s", said);
+    OK(say(SAY("\"do\":\"read\",\"path\":\"/b/y\""), NULL, 0)); CHECK(!strcmp(said, "llo"), "the second of many: %s", said);
+    NO(VU_E_ARG, say(SAY("\"do\":\"many\",\"entries\":[{\"path\":\"/b/x\",\"size\":2}]"), hello, 5)); NO(VU_E_ARG, say(SAY("\"do\":\"many\",\"entries\":[{\"path\":\"/b/x\",\"size\":9}]"), hello, 5));
+    OK(say(SAY("\"do\":\"remove\",\"path\":\"/b\",\"all\":true"), NULL, 0));
     OK(say(SAY("\"do\":\"user_add\",\"name\":\"anna\""), NULL, 0)); OK(say(SAY("\"do\":\"rule_add\",\"path\":\"/a\",\"principal\":\"anna\",\"effect\":\"deny\",\"rights\":[\"read\",\"write\"]"), NULL, 0));
     OK(say(SAY("\"do\":\"rules\",\"path\":\"/a\""), NULL, 0)); CHECK(strstr(said, "\"deny\"") && strstr(said, "[\"read\",\"write\"]"), "rules: %s", said);
     OK(say(SAY("\"do\":\"version_save\",\"path\":\"/a/f\""), NULL, 0)); OK(say(SAY("\"do\":\"cut\",\"path\":\"/a/f\",\"size\":0"), NULL, 0)); OK(say(SAY("\"do\":\"version_read\",\"path\":\"/a/f\",\"no\":1"), NULL, 0)); CHECK(!strcmp(said, "hello"), "a version: %s", said);
@@ -505,17 +637,19 @@ static void port(void) {
 int main(int n, char **a) {
     const uint64_t many = n > 1 ? strtoull(a[1], NULL, 0) : 1500;
     if (n > 2) rs = strtoull(a[2], NULL, 0) * 2654435761u + 1;
-    const char *of = n > 3 ? a[3] : "msktwdcnp";
+    const char *of = n > 3 ? a[3] : "msktwdcnpya";
     snprintf(path, sizeof path, "%s/fs_%d.vcol", getenv("TMPDIR") ? getenv("TMPDIR") : ".", (int)getpid());
     if (strchr(of, 's')) { CHECK(vfs_kernels_check(rs, 20000, ER) >= 0, "%s", er); single(); }
     if (strchr(of, 'k')) crowded(0);
     if (strchr(of, 't')) crowded(1);
     if (strchr(of, 'c')) core();
+    if (strchr(of, 'a')) saved();
     if (strchr(of, 'w')) { writers(0); writers(1); }
 #ifndef _WIN32
     if (strchr(of, 'n')) nfs();
 #endif
     if (strchr(of, 'p')) port();
+    if (strchr(of, 'y')) together();
     if (strchr(of, 'm')) model(many);
     if (strchr(of, 'd')) damaged(many / 5);
     gone(path);
