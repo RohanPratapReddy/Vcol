@@ -260,6 +260,11 @@ class Rows(list):
     names, total, changed = (), None, 0
 
 
+def result(answer):
+    """the message with the result: the last word of an answer may be one of its own that has none"""
+    return [one(m, 10) for m in answer if one(m, 10) is not None][-1]
+
+
 def rows(answer):
     o = Rows()
     for m in answer:
@@ -593,7 +598,7 @@ def texts(d):
 
     def do(what, ask):
         x = p.ask(DO, (1, p.file), (2, what), (3, json.dumps(ask)), (5, 1))
-        return json.loads(one(one(x[-1], 10), 2).decode())
+        return json.loads(one(result(x), 2).decode())
 
     def text(**ask):
         return do(40, ask)
@@ -1213,7 +1218,7 @@ def story(p, do=4, **j):                 # 1 state, 2 on, 3 off, 4 the list
 
 
 def history(d):                          # on, off, the list, going back and forth, and who may see it
-    s = Service(d)
+    s = Service(d, env={"USER": ""})        # a service has no such name: then it is that of the account
     p = Page(s)
     p.open("h.vcol", create=True)
     p.sql("CREATE TABLE t (id INT PRIMARY KEY, a TEXT)", CHANGE)
@@ -1295,7 +1300,9 @@ def history(d):                          # on, off, the list, going back and for
             q.ask(DO, (1, q.file), (2, 29), (3, user), (4, word), (5, change))
         if may:
             q.sql("INSERT INTO t VALUES (20, 'n')", CHANGE)
-            assert next(e for e in story(q)["entries"] if e["how"] == "SQL INSERT")["who"] == "boss" and story(q, 3)["on"] is False
+            e = story(q)["entries"]
+            assert next(x for x in e if x["how"] == "SQL INSERT")["who"] == "boss", e[:4]
+            assert story(q, 3)["on"] is False
             q.close()
             q = Page(s, secret=p.secret)     # nobody is signed in: the account the file belongs to
             q.open("h.vcol")

@@ -8,6 +8,7 @@
 
 /* never over a file that is there */
 static int mv_name(const char *from, const char *to, char *err, size_t errlen) {
+    if (name_kind(to)) return name_says(name_kind(to), to, err, errlen);      /* whatever name_own says: that is about the old name */
 #if defined(_WIN32)
     if (MoveFileExA(from, to, MOVEFILE_WRITE_THROUGH)) return VU_OK;
     errno = GetLastError() == ERROR_ALREADY_EXISTS || GetLastError() == ERROR_FILE_EXISTS ? EEXIST : GetLastError() == ERROR_NOT_SAME_DEVICE ? EXDEV : EACCES;
@@ -70,10 +71,11 @@ static int mv_held(const char *path, const char *to, char *err, size_t errlen) {
     }
     w5box_unlock(&l); free(p); return rc;
 }
-int vdb_move(const char *path, const char *to, char *err, size_t errlen) {
+static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
     VU_ERR; VHead h; V9Stat st, was; char e[300];
     if (!path || !*path || !to || !*to || vt_is(path) || vt_is(to)) return vu_fail(err, errlen, VU_E_ARG, "two names of files are needed");
     if (vt_tx) return vu_fail(err, errlen, VU_E_ARG, "not inside a transaction");
+    { const int own = name_own; name_own = 0; const int no = vcol_name_free(to, err, errlen); name_own = own; if (no) return no; }
     if (v9_stat(path, &was)) return VU_SYS(path);
     if (!V9_ISREG(was.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a file", path);
     if (!v9_stat(to, &st)) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", to);
@@ -103,5 +105,11 @@ int vdb_move(const char *path, const char *to, char *err, size_t errlen) {
         w5box_unlock(&l);
     }
     if (!rc && vhs_is(to)) (void)vhs_note(to, VHS_RENAME, e, sizeof e);
+    return rc;
+}
+int vdb_move(const char *path, const char *to, char *err, size_t errlen) {
+    name_own++;                                                       /* data that have a kept name since before it was kept get another one by this call only */
+    const int rc = mv_go(path, to, err, errlen);
+    name_own--;
     return rc;
 }

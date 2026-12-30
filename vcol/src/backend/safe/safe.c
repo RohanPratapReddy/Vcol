@@ -745,6 +745,7 @@ static int sig5_check(const uint8_t *b, uint64_t len, const char *const *keys, u
 typedef struct { int fd; char tmp[4200]; const char *path; } NewFile;
 static int new_file(NewFile *o, const char *path, int mode, char *err, size_t errlen) {
     uint8_t q[8];
+    if (vcol_name_free(path, err, errlen)) return -1;
     if (v9_random_bytes(q, 8)) return box_fail(err, errlen, "no random bytes");
     o->path = path;
     if ((size_t)snprintf(o->tmp, sizeof o->tmp, "%s.tmp-%02x%02x%02x%02x%02x%02x%02x%02x", path, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]) >= sizeof o->tmp) return box_fail(err, errlen, "the path is too long");

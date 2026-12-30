@@ -77,7 +77,6 @@ static uint64_t vd_at(const Vdb *d);
 static int vd_anew(const Vdb *d, uint64_t *at, int rc);
 int vhs_note(const char *path, uint32_t ops, char *err, size_t errlen);      /* utils/history */
 /* who runs what, for the history: the outermost command counts. S: SQL, D: documents, K: keys */
-static __thread struct { const struct Vdb *by; const char *text; char kind; } hst_cmd;      /* kind: S SQL, D documents, K keys, C clean-up, O switched on, I import, B backup, A the database app */
 #define HST_ENTER(d, t, k) const int hst_mine_ = !hst_cmd.kind; if (hst_mine_) { hst_cmd.by = (d); hst_cmd.text = (t); hst_cmd.kind = (k); }
 #define HST_LEAVE() do { if (hst_mine_) memset(&hst_cmd, 0, sizeof hst_cmd); } while (0)
 static __thread int vt_code;                                         /* the class of the last refusal: the functions of vcol.c say only -1 */
@@ -1192,7 +1191,7 @@ static void vt_unlock(W5Lock *l) {
     VTx *x = vt_tx;
     if (!x || x->lock != l) return;
     if (x->told && x->r) {
-        free(hst_due); hst_due = v9_strdup(x->file);
+        hst_due_set(x->file);
         free(vt_sent.file); vt_sent.file = v9_strdup(x->file); vt_sent.gen = x->r->gen;
         vt_sent.txn = x->r->walfd >= 0 && x->r->wal_txn > x->r->wal_first ? x->r->wal_txn - 1 : 0;
     }
@@ -1398,6 +1397,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
     vt_pend_free(x);
     if (rc || (!x->touched && !(close_wal && r->salt))) return rc;
     vt_saved++;
+    if (x->touched && !x->moves) hst_due_set(x->file);               /* before anybody can see it: others wait for its entry */
     if (r->plain) { if (v9_heed.f) v9_heed.f(v9_heed.ctx, x->file, NULL); return pt_publish(x, err, errlen); }
     if (x->live && !x->live->last) return vt_publish_live(x, err, errlen);
     if ((rc = vrep_may_write(x->file, err, errlen))) return rc;       /* a replica changes only by what the primary sends */
@@ -3516,6 +3516,7 @@ static int vdb_init_go(const char *path, const char *database, const VHead *k, c
     VU_ERR;
     vt_code = 0;
     if (!path || !*path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
+    if (vcol_name_free(path, err, errlen)) return VU_E_ARG;
     const char *dn = database ? database : "main";
     int rc = vr_name_ok(dn, err, errlen);
     if (rc) return rc;
@@ -3603,6 +3604,7 @@ static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, 
     vt_code = 0;
     if (!path || !out || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
     *out = NULL;
+    if (!name_own && name_kind(path) == NAME_CONFIG) return name_says(NAME_CONFIG, path, err, errlen);
     const size_t pl = strlen(path);
     if (pl > 6 && !strcasecmp(path + pl - 6, ".qvcol")) {             /* its data lies beside it */
         char *p = (char *)edit_xmalloc(pl); memcpy(p, path, pl - 6); strcpy(p + pl - 6, ".vcol"); uint8_t id[16]; V9Stat s0; int r0 = VU_OK;
@@ -6516,6 +6518,7 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     Vdb *d = NULL;
     VNames made = {0};
     CvOut c = {.o = o, .kind = o->kind, .err = err, .errlen = errlen};
+    if (vcol_name_free(to, err, errlen)) { free(to); return VU_E_ARG; }
     if (!v9_stat(to, &st) && (!o->replace || !V9_ISREG(st.st_mode) || mongo)) rc = vu_fail(err, errlen, VU_E_EXISTS, V9_ISDIR(st.st_mode) ? "%s: it exists already, and a folder is never replaced" : "%s: it exists already", to);
     if (!rc && !(tmp = tmp_name(to, "stage"))) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes");
     if (!rc && o->read) {

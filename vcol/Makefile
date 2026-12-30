@@ -127,6 +127,7 @@ check-system: $(B)/locks $(B)/sys $(B)/apart $(B)/cluster $(B)/programs $(B)/vco
 	mkdir -p $(B)/cluster.tmp && $(B)/cluster $(B)/cluster.tmp 5 20
 	mkdir -p $(B)/programs.tmp && $(B)/programs $(B)/programs.tmp
 	cd $(REPO) && python3 $(TOP)/src/tests/cli.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/names.py $(B)/vcol
 	$(MAKE) -f $(TOP)/Makefile --no-print-directory check-addons
 	cd $(REPO) && python3 $(TOP)/src/tests/app.py $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/leftovers.py $(B)/vcol
@@ -204,14 +205,14 @@ spirv:
 	sh $(TOP)/src/backend/kernels/gpu/spirv.sh
 
 # trees, graphs and state machines: both readers on files made by hand (SPEC 19.16 to 19.18); files: from and to other programs (19.22); code: words that nothing runs (19.23)
-$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/blocks $(B)/excel $(B)/history: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
+$(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/history: $(B)/%: $(TOP)/src/tests/%.c $(TOP)/src/tests/trees.c $(TOP)/src/tests/graphs.c $(TOP)/src/tests/machines.c $(TOP)/src/tests/changes.c $(B)/vcol.o $(B)/check.o $(RUST)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o $(B)/check.o -o $@ $(LIBS)
 
 vectors: $(B)/make_vectors
 	mkdir -p $(REPO)/.dmp/conformance
 	cd $(REPO) && rm -f .dmp/conformance/*.vcol .dmp/conformance/*.json && $(B)/make_vectors .dmp/conformance
 
-check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
+check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)/machines $(B)/changes $(B)/runs $(B)/ids $(B)/files $(B)/code $(B)/join $(B)/lists $(B)/parts $(B)/names $(B)/blocks $(B)/excel $(B)/kernels $(B)/card $(B)/workers $(B)/partset $(B)/first $(B)/tables $(B)/history $(B)/seal_libs $(B)/commands $(B)/threads $(B)/make_vectors
 	if [ ! -f $(REPO)/.dmp/conformance/numeric.vcol ]; then mkdir -p $(REPO)/.dmp/conformance && cd $(REPO) && $(B)/make_vectors .dmp/conformance; fi
 	cd $(REPO) && $(B)/test
 	$(B)/kernels
@@ -235,6 +236,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && $(B)/excel .
 	cd $(B) && TMPDIR=$(B) $(B)/lists
 	cd $(B) && TMPDIR=$(B) $(B)/parts
+	cd $(B) && TMPDIR=$(B) $(B)/names
 	cd $(B) && TMPDIR=$(B) $(B)/ids
 	cd $(B) && TMPDIR=$(B) $(B)/files
 	cd $(B) && TMPDIR=$(B) $(B)/code

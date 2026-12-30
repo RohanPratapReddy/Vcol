@@ -546,6 +546,7 @@ static char *xl_sheet_name(const W5Xlsx *x, const char *want, uint32_t part) {
     }
 }
 W5Xlsx *w5_xlsx_new(const char *path, FILE *f, int cut, char *err, size_t errlen) {
+    if (!f && vcol_name_free(path, err, errlen)) return NULL;
     W5Xlsx *x = (W5Xlsx *)conv_xrealloc(NULL, sizeof *x); memset(x, 0, sizeof *x); x->path = v9_strdup(path); x->f = f; x->cut = cut;
     if (!f) { x->own = 1; if (!(x->f = v9_fopen(path, "wb"))) { conv_fail(err, errlen, "%s: %s", path, strerror(errno)); free(x->path); free(x); return NULL; } }
     return x;

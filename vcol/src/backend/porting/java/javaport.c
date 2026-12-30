@@ -586,6 +586,7 @@ FN(jbyteArray) jn_table_fields(ARGS, jlong t, jint col) { JP; WJBuf b = {0}; jp_
 FN(void) jn_table_dump(ARGS, jlong t, jbyteArray path, jobjectArray columns, jlongArray rows, jlong limit, jint flags) {
     JP; uint32_t nc; uint64_t n; const char *p = jp_must(j, path), **c = jp_texts(j, columns, &nc); uint64_t *r = rows ? jp_longs(j, rows, &n) : NULL;
     if (!r) n = 0;
+    if (OK) { char no[600]; const int r = vcol_name_free(p, no, sizeof no); if (r) jp_fail(j, r, "%s", no); }
     FILE *f = OK ? fopen(p, "wb") : NULL;
     if (OK && !f) { int e = errno; jp_fail(j, vu_classify(e, NULL), "%.300s: %s", p, strerror(e)); }
     if (f) {

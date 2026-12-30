@@ -171,6 +171,15 @@ static void hst_trim(Hst *h, uint64_t most, HstLast *l) {
 }
 
 /* ---- who, where, how. An address of the network is never written: who came over it is the name of a key */
+#ifndef _WIN32
+#include <pwd.h>
+static void hst_account(char *o, size_t cap) {                        /* services and containers have no USER */
+    const char *a = getenv("USER"); struct passwd p, *is = NULL; char b[4096];
+    if (a && *a) snprintf(o, cap, "%s", a);
+    else if (!getpwuid_r(geteuid(), &p, b, sizeof b, &is) && is && *is->pw_name) snprintf(o, cap, "%s", is->pw_name);
+    else snprintf(o, cap, "uid:%lu", (unsigned long)geteuid());
+}
+#endif
 static void hst_who(char who[200], char host[200], char how[64]) {
     const Vdb *d = hst_cmd.by; const char *u = d && d->user ? d->user : d && d->ident ? d->ident : d ? rg_cap_who(d) : NULL;
 #ifdef _WIN32
@@ -178,7 +187,7 @@ static void hst_who(char who[200], char host[200], char how[64]) {
     if (u) snprintf(who, 200, "%s", u); else if (!GetUserNameA(who, &m)) who[0] = 0;
 #else
     char name[200] = ""; if (gethostname(name, sizeof name - 1)) name[0] = 0;
-    const char *a = getenv("USER"); snprintf(who, 200, "%s", u ? u : a ? a : "");
+    char a[200] = ""; if (!u) hst_account(a, sizeof a); snprintf(who, 200, "%s", u ? u : a);
 #endif
     snprintf(host, 200, "%s", d && d->no_files && !(d->page && !d->ident) ? "network" : name);      /* page without ident: the database app of this computer */
     how[0] = 0;
@@ -268,7 +277,7 @@ static void hst_close(const char *path) {
     for (uint32_t k = hst_nall; k-- > 0;) if (!hist || !strcmp(hst_all[k].path, hist)) hst_put_away(k);
     pthread_mutex_unlock(&hst_m); free(hist);
 }
-static int hst_note_in(const char *path, uint32_t ops, char *err, size_t errlen) {
+static int hst_note_in(const char *path, uint32_t ops, int late, char *err, size_t errlen) {
     char *hist = vhs_name(path); uint8_t head[HDR_READ]; Hst h; HstLast l; HstSum sum = {0, 0, 0}; VReg *r = NULL; uint64_t end = 0; const int64_t now = (int64_t)vu_now_ms();
     memset(&h, 0, sizeof h);
     pthread_mutex_lock(&hst_m);
@@ -284,7 +293,8 @@ static int hst_note_in(const char *path, uint32_t ops, char *err, size_t errlen)
         if (!rc && (!(r = vr_load(path, 0, err, errlen)) || vr_all(r, 1, err, errlen))) rc = vu_classify(0, err);
         if (!rc) { end = r->end; if (!v9_stat(path, &st)) end = (uint64_t)st.st_size; }
         const uint64_t txn = r && r->walfd >= 0 ? r->wal_txn : 0, wal = r ? r->wal_end : 0;
-        if (!rc && (ops || !l.held || l.gen != r->gen || l.salt != r->salt || l.wal != wal)) {
+        if (!rc && late && hst_due_others(path)) {}                   /* saved while this was read. The entry of that change is still to come, and holds all of it */
+        else if (!rc && (ops || !l.held || l.gen != r->gen || l.salt != r->salt || l.wal != wal)) {
             const uint64_t idx = hst_mod(l.ever, most); char who[200], host[200], how[64], t[40]; hst_time(now, t);
             h.rc = 0; hst_trim(&h, most, &l); hst_compare(&h, path, r, &l, idx, &sum); if (hst_cmd.kind == 'I' && sum.n) sum.ops |= VHS_IMPORT; hst_who(who, host, how);
             const int none = (ops & VHS_UNKNOWN) != 0;               /* nobody knows whose it is */
@@ -316,8 +326,10 @@ int vhs_note(const char *path, uint32_t ops, char *err, size_t errlen) {
     if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
     if (hst_busy || vt_tx) return VU_OK;                              /* a change goes on in this thread: the next entry has it all */
     if (!vhs_is(path)) return VU_OK;
+    const int late = !ops && (!hst_self || hst_cmd.kind == 'C');      /* no change of a user is written down here, only what is found: whoever made it comes first */
+    if (late) hst_due_wait(path);
     const VSnap *snap = vt_snap; const int code = vt_code; vt_snap = NULL; hst_busy++; hst_own++;
-    const int rc = hst_note_in(path, ops, err, errlen);
+    const int rc = hst_note_in(path, ops, late, err, errlen);
     hst_own--; hst_busy--; vt_snap = snap; vt_code = code;
     return rc;
 }

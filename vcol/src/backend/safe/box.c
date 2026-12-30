@@ -796,7 +796,8 @@ static int bx_folders(BxGot *g, const char *rel, int up) {
         if (!*q && up) break;
         char *some = vac_dupn(rel, (uint64_t)(q - rel)), *path = vac_join(g->t.dir, some);
         V9Stat st;
-        if (sys_mkdir(path, 0777)) {
+        if (name_kind(some)) { vat_note(&g->t, rel, VU_E_ARG, "%s", vat_kept(some)); ok = 0; }
+        else if (sys_mkdir(path, 0777)) {
             const int why = errno;
             if (why != EEXIST || sys_is_link(path) || vak_lstat(path, &st) || !S_ISDIR(st.st_mode)) {
                 vat_note(&g->t, rel, why == EEXIST ? VU_E_EXISTS : sys_classify(why), "%s", why == EEXIST ? "something is there that is no folder: it is left out" : sys_strerror(why));
@@ -812,11 +813,12 @@ static void bx_file_end(BxGot *g, int bad) {
     const char *now = g->tmp ? g->tmp : g->path;
     if (g->fd >= 0) {
         struct stat st;
+        if (!bad && !name_fits(now, g->path)) { vat_note(&g->t, g->rel, VU_E_ARG, "%s", vat_kept(g->path)); bad = 1; }
         if (!bad) vat_finish(&g->t, now, g->rel, &g->f, g->fd);
         if (!bad && !(g->t.o->flags & VAC_RESTORE) && !(g->f.mode & 0200) && !fstat(g->fd, &st)) (void)!fchmod(g->fd, st.st_mode & 07577);
         if (v9_close_fd(g->fd) && !bad) { vat_note(&g->t, g->rel, sys_classify(errno), "%s", sys_strerror(errno)); bad = 1; }
         if (!bad) vat_times(now, g->f.mtime, 0);
-        if (!bad && g->tmp && sys_rename(g->tmp, g->path)) { vat_note(&g->t, g->rel, sys_classify(errno), "%s", sys_strerror(errno)); bad = 1; }
+        if (!bad && g->tmp && vat_named(g->tmp, g->path, g->t.o->flags)) { vat_note(&g->t, g->rel, sys_classify(errno), "%s", sys_strerror(errno)); bad = 1; }
         if (bad) sys_unlink(now); else if (g->r) { g->r->files++; g->r->bytes += g->size; }
     }
     free(g->rel); free(g->path); free(g->tmp);
@@ -829,6 +831,7 @@ static int bx_get_entry(BxGot *g, const VacEntry *e, char *err, size_t errlen) {
     if (!*e->path) return file ? bx_odd(err, errlen) : VU_OK;         /* the root */
     int ok = 1;
     if (!vat_name_ok(e->path)) { vat_note(&g->t, e->path, VU_E_UNSUPPORTED, "no name for a file on this system"); ok = 0; }
+    else if (!file && name_kind(e->path)) { vat_note(&g->t, e->path, VU_E_ARG, "%s", vat_kept(e->path)); ok = 0; }
     else if (vac_map_get(&g->seen, e->path)) { if (file || e->kind == VAC_SYMLINK) { vat_note(&g->t, e->path, VU_E_EXISTS, "another file with this name came already"); ok = 0; } else return VU_OK; }
     else vac_map_put(&g->seen, e->path, 1);
     if (ok) ok = bx_folders(g, e->path, e->kind != VAC_FOLDER);
@@ -839,8 +842,8 @@ static int bx_get_entry(BxGot *g, const VacEntry *e, char *err, size_t errlen) {
     g->state = 1; g->size = 0; g->rel = vac_dup(e->path);
     g->f = (VaxFile){.kind = VAC_FILE, .mode = e->mode, .mtime = e->mtime, .uid = e->uid, .gid = e->gid};
     if (!ok) return VU_OK;
-    const int over = (g->t.o->flags & VAC_OVER) != 0;
     g->path = vac_join(g->t.dir, e->path);
+    const int over = (g->t.o->flags & VAC_OVER) != 0 || name_kind(g->path);
     if (over) g->tmp = tmp_name(g->path, "new");
     g->fd = sys_open(over ? g->tmp : g->path, O_WRONLY | O_CREAT | O_EXCL | O_BINARY | O_CLOEXEC | O_NOFOLLOW, (int)(e->mode & 0777) | 0200);
     if (g->fd < 0) { const int no = errno; vat_note(&g->t, e->path, no == EEXIST ? VU_E_EXISTS : sys_classify(no), "%s", no == EEXIST ? "it is there already" : sys_strerror(no)); }

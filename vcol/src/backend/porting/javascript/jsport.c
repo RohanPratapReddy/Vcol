@@ -864,6 +864,7 @@ static void read_dump(napi_env env, JsJob *j, napi_value *a) {
     j->version = js_none(env, a[5]) ? -1 : (int64_t)(js_u64(env, j, a[5], 0) & INT64_MAX); j->i[1] = js_flag(env, a[6]); j->i[2] = js_flag(env, a[7]);
 }
 static void run_dump(JsJob *j) {
+    { char no[600]; const int r = vcol_name_free(j->s[0], no, sizeof no); if (r) { js_fail(j, r, "%s", no); return; } }
     FILE *f = fopen(j->s[0], "wb");
     if (!f) { int e = errno; js_fail(j, vu_classify(e, NULL), "%.300s: %s", j->s[0], strerror(e)); return; }
     js_w5(j, w5_dump(TABLE, j->nnames ? j->names : NULL, j->nnames, j->rows, j->nrows, j->version, j->i[0], j->i[1], j->i[2], f, E));

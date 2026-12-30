@@ -51,6 +51,7 @@
 #include "logging/logging.c"                     /* what the library does, for the program that uses it; its output into a database file is below */
 #include "logging/hooks.h"                       /* how the modules below use it */
 #include "logging/checks.h"                      /* test builds: locks, leaks and owners of the modules below are watched */
+#include "utils/os/names.c"                      /* names that data never get */
 #include "utils/os/vfile.c"                      /* files that are compared and decrypted while they are read, and changes that can be taken back: under every module below */
 #include "core/zstd.c"
 /* ---- codecs: how values are stored */

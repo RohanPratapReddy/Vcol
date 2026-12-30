@@ -217,6 +217,7 @@ int vfs_make(const char *file, int mode, uint64_t perm, char *err, size_t errlen
     if (!perm) perm = fsp_usual(mode, VFS_FOLDER); else if (mode == VFS_LINUX && !(perm & FSP_IFMT)) perm |= FSP_IFDIR;
     if (!vfs_perm_ok(mode, perm, VFS_FOLDER)) return FST_ARG("these are no rights for a folder");
     struct stat st;
+    if (vcol_name_free(file, err, errlen)) return VU_E_ARG;
     if (!stat(file, &st)) return vu_fail(err, errlen, VU_E_EXISTS, "%s is there already", file);
     Vdb *d = NULL;
     VdbOpt o;

@@ -1788,6 +1788,7 @@ W5StreamWriter *w5sw_open_opt(const char *path, const W5Write *opts, const W5Str
     if (so.mode < W5SW_NEW || so.mode > W5SW_DELETE) { edit_fail(err, errlen, "unknown mode"); return NULL; }
     if (so.mode == W5SW_UPSERT && (!so.key || !*so.key)) { edit_fail(err, errlen, "an upsert needs the name of the key column"); return NULL; }
     V9Stat st;
+    if (vcol_name_free(path, err, errlen)) return NULL;
     int there = path_stat(path, &st) == 0;
     if (!vt_is(path) && vr_is(path)) { edit_fail(err, errlen, "%s: this is a database file: name one of its tables", path); return NULL; }
     if (!there && (so.mode == W5SW_UPDATE || so.mode == W5SW_DELETE)) { edit_fail(err, errlen, "%s: %s", path, strerror(errno)); return NULL; }

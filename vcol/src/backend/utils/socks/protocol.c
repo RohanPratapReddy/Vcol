@@ -239,6 +239,7 @@ static int vso_file_read(const VsoFile *f, uint8_t *p, uint64_t n, uint64_t off,
 static int vso_target_ok(const char *path, int mode, char *err, size_t errlen) {      /* may a file that comes over the network get this name? */
     const int there = vu_exists(path);
     if (mode != VU_CREATE && mode != VU_REPLACE) return vu_fail(err, errlen, VU_E_ARG, "the mode is VU_CREATE or VU_REPLACE");
+    if (vcol_name_free(path, err, errlen)) return VU_E_ARG;
     if (there < 0) return VU_SYS(path);
     if (!there) return VU_OK;
     if (mode == VU_CREATE) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", path);

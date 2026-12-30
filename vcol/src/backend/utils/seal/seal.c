@@ -2025,6 +2025,7 @@ int vsl_seal(const char *path, const VslSeal *o, char *err, size_t errlen) {
     VU_ERR;
     VlogHook c_ = vlog_in(-1, VCOL_SUB_SEAL, err, errlen);
     int rc_ = vsl_seal_ok(path, o, err, errlen);
+    if (!rc_ && !o->out) rc_ = name_change(path, err, errlen);
     if (!rc_) rc_ = plk_is_name(path) ? vsl_set_seal(path, o, err, errlen) : vsl_seal_go(path, o, NULL, err, errlen);
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
@@ -2165,6 +2166,7 @@ int vsl_unseal(const char *path, const char *out, const VslOpen *o, int force, i
     VlogHook c_ = vlog_in(-1, VCOL_SUB_SEAL, err, errlen);
     int rc_ = !path || vt_is(path) ? vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed, not a table inside one") : vsl_open_ok(o, err, errlen);
     if (!rc_ && !force && !o->nkeys && !o->nown) rc_ = vu_fail(err, errlen, VU_E_ARG, "a password or a key is needed");
+    if (!rc_ && !out) rc_ = name_change(path, err, errlen);
     if (!rc_) rc_ = plk_is_name(path) ? vsl_set_unseal(path, out, o, force, &i, err, errlen) : vsl_unseal_go(path, out, o, force, replace, &i, err, errlen);
     if (was) *was = i;
     VLOG_DONE(c_, rc_, path, 0);

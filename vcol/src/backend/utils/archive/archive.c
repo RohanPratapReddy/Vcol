@@ -2965,10 +2965,10 @@ static int vak_make(const char *tmp, const char *dir, Vac *src, const VacPack *o
 }
 static int vak_place(const char *tmp, const char *file, char *err, size_t errlen) {      /* gets its name in one step, and never in the place of another file */
     int rc = VU_OK;
-    if (sys_link(tmp, file)) {
+    if (name_gate(file) || sys_link(tmp, file)) {
         V9Stat st;
         if (errno == EEXIST || !vak_lstat(file, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: there already", file);
-        else if (sys_rename(tmp, file)) rc = vu_fail(err, errlen, sys_classify(errno), "%s: %s", file, sys_strerror(errno));      /* a disk without hard links */
+        else if (name_gate(file) || sys_rename(tmp, file)) rc = vu_fail(err, errlen, sys_classify(errno), "%s: %s", file, sys_strerror(errno));      /* a disk without hard links */
     }
     vak_unlink(tmp);
     return rc;
@@ -2977,6 +2977,7 @@ int vac_create(const char *dir, const char *file, const VacPack *o, VacReport *r
     VU_ERR;
     V9Stat st;
     if (!dir || !file || !*file) return vu_fail(err, errlen, VU_E_ARG, "a folder and the name of the archive are needed");
+    if (vcol_name_free(file, err, errlen)) return VU_E_ARG;
     if (o && o->flags & VAC_FEC) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "an archive cannot have repair bytes yet");
     if (!vak_lstat(file, &st)) return vu_fail(err, errlen, VU_E_EXISTS, "%s: there already", file);
     if (v9_stat(dir, &st)) return vu_fail(err, errlen, sys_classify(errno), "%s: %s", dir, sys_strerror(errno));
@@ -2996,7 +2997,7 @@ int vac_repack(const char *file, const char *into, const VacPack *o, char *err, 
     memset(&how, 0, sizeof how);
     if (o) { how.limits = o->limits; how.threads = o->threads; }
     Vac *a = NULL;
-    int rc = vac_open(file, &how, &a, err, errlen);
+    int rc = vcol_name_free(into ? into : file, err, errlen) ? VU_E_ARG : vac_open(file, &how, &a, err, errlen);
     if (rc) return rc;
     if ((rc = vac_hold(a, 1, err, errlen)) < 0) { char e[200]; vac_close(a, e, sizeof e); return rc; }
     char *tmp = tmp_name(into ? into : file, "new");
@@ -3352,10 +3353,19 @@ static void vat_finish(Vat *t, const char *path, const char *rel, const VaxFile 
 #endif
     (void)path;
 }
+static const char *vat_kept(const char *path) { return name_kind(path) == NAME_PACKAGE ? NAME_SAYS_PACKAGE : NAME_SAYS_CONFIG; }
+/* tmp gets its name; without VAC_OVER never in the place of another file */
+static int vat_named(const char *tmp, const char *path, int flags) {
+    V9Stat st;
+    if (flags & VAC_OVER) return sys_rename(tmp, path);
+    if (!sys_link(tmp, path)) { sys_unlink(tmp); return 0; }
+    if (errno == EEXIST || !vak_lstat(path, &st)) { errno = EEXIST; return -1; }
+    return sys_rename(tmp, path);                                     /* a disk without hard links */
+}
 static int vat_open(Vat *t, const VatEnt *e, char **path, char **tmp) {      /* -> fd. With VAC_OVER into a file beside it */
     const VaxFile *f = &t->ix->file[e->file];
     *path = vac_join(t->dir, e->rel); *tmp = NULL;
-    const int over = (t->o->flags & VAC_OVER) != 0;
+    const int over = (t->o->flags & VAC_OVER) != 0 || name_kind(*path);      /* a kept name only when all of it is there and is of that kind */
     if (over) *tmp = tmp_name(*path, "new");
     const int fd = sys_open(over ? *tmp : *path, O_WRONLY | O_CREAT | O_EXCL | O_BINARY | O_CLOEXEC | O_NOFOLLOW, (int)(f->mode & 0777) | 0200);
     if (fd < 0) { const int no = errno; vat_note(t, e->rel, no == EEXIST ? VU_E_EXISTS : sys_classify(no), "%s", no == EEXIST ? "it is there already" : sys_strerror(no)); }
@@ -3365,6 +3375,7 @@ static void vat_close(Vat *t, const VatEnt *e, int fd, char *path, char *tmp, in
     const VaxFile *f = &t->ix->file[e->file];
     const char *now = tmp ? tmp : path;
     if (fd >= 0) {
+        if (!bad && !name_fits(now, path)) { vat_note(t, e->rel, VU_E_ARG, "%s", vat_kept(path)); bad = 1; }
         if (!bad) vat_finish(t, now, e->rel, f, fd);
 #ifndef _WIN32
         struct stat st;                                               /* it was opened writable for us: that goes unless the archive says so */
@@ -3374,7 +3385,7 @@ static void vat_close(Vat *t, const VatEnt *e, int fd, char *path, char *tmp, in
         if (bad) sys_unlink(now);
         else {
             vat_times(now, f->mtime, 0);
-            if (tmp && sys_rename(tmp, path)) { vat_note(t, e->rel, sys_classify(errno), "%s", sys_strerror(errno)); sys_unlink(tmp); bad = 1; }
+            if (tmp && vat_named(tmp, path, t->o->flags)) { vat_note(t, e->rel, sys_classify(errno), "%s", sys_strerror(errno)); sys_unlink(tmp); bad = 1; }
         }
         if (!bad) { pthread_mutex_lock(&t->mu); if (t->r) { t->r->files++; t->r->bytes += vax_content(t->ix, f->content)->size; } pthread_mutex_unlock(&t->mu); }
     } else bad = 1;
@@ -3507,6 +3518,9 @@ static int vac_get_go(Vac *a, const char *const *paths, uint64_t n, const char *
             if (vac_map_get(&no, up)) { e->bad = 1; if (e->file == VAC_NONE) vac_map_put(&no, e->rel, 1); free(up); continue; }
             free(up);
             if (!vat_name_ok(e->rel)) { vac_note(report, e->rel, VU_E_UNSUPPORTED, "this system cannot have such a name"); e->bad = 1; if (e->file == VAC_NONE) vac_map_put(&no, e->rel, 1); continue; }
+            if ((e->file == VAC_NONE || t.ix->file[e->file].kind == VAC_SYMLINK) && name_kind(e->rel)) {      /* files show it by their bytes */
+                vac_note(report, e->rel, VU_E_ARG, "%s", vat_kept(e->rel)); e->bad = 1; if (e->file == VAC_NONE) vac_map_put(&no, e->rel, 1); continue;
+            }
             if (e->file != VAC_NONE) continue;
             char *path = vac_join(dir, e->rel);
             V9Stat st;
@@ -3538,7 +3552,7 @@ static int vac_get_go(Vac *a, const char *const *paths, uint64_t n, const char *
                 uint64_t folder, file;
                 char why[100];
                 const uint64_t *z = vac_map_get(&t.place, f->target);
-                if (z && !vax_path(t.ix, f->target, &folder, &file, why, sizeof why) && t.e[*z].file == file && !t.e[*z].bad) continue;
+                if (z && !vax_path(t.ix, f->target, &folder, &file, why, sizeof why) && t.e[*z].file == file && !t.e[*z].bad && !name_kind(t.e[*z].rel)) continue;      /* a kept name may be refused later, and this file has another one */
             }
             const VaxContent *x = vax_content(t.ix, f->content);
             const uint64_t at = (uint64_t)(x - t.ix->content);
@@ -3566,8 +3580,9 @@ static int vac_get_go(Vac *a, const char *const *paths, uint64_t n, const char *
                 char *from = y ? vac_join(dir, y->rel) : NULL;
                 uint64_t folder, file;
                 char why[100];
-                if (!y || vax_path(t.ix, f->target, &folder, &file, why, sizeof why) || y->file != file) {}      /* it was written as a file */
+                if (!y || vax_path(t.ix, f->target, &folder, &file, why, sizeof why) || y->file != file || name_kind(y->rel)) {}      /* it was written as a file */
                 else if (y->bad) { vac_note(report, e->rel, VU_E_NOTFOUND, "its file '%s' was not written", f->target); }
+                else if (!name_fits(from, path)) vac_note(report, e->rel, VU_E_ARG, "%s", vat_kept(path));
                 else if (vat_place(&t, e, path)) {
                     if (t.o->flags & VAC_OVER) sys_unlink(path);
                     if (sys_link(from, path)) vac_note(report, e->rel, sys_classify(errno), "%s", sys_strerror(errno)); else if (report) report->files++;

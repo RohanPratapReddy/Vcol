@@ -418,6 +418,7 @@ static int vfi_open(const char *path, int flags, ...) {
 #ifndef _WIN32
     if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = va_arg(a, int); va_end(a); }
 #endif
+    if (flags & O_CREAT && name_gate(path)) return -1;
     const int k = vfi_find(path, &f), writes = (flags & (O_WRONLY | O_RDWR | O_CREAT)) != 0;
     if (!k && (flags & (O_WRONLY | O_RDWR | O_CREAT)) == O_RDWR && vun_side(path) != strlen(path)) {      /* a log beside a file that somebody else is changing: only the old one, and only to read */
         const int old = vun_old(path, &f);
@@ -911,6 +912,7 @@ static int vfi_ftruncate(int fd, uint64_t size) {
 }
 static int vfi_rename(const char *from, const char *to) {
     if (vfi_is(from) || vfi_is(to)) { errno = EROFS; return -1; }
+    if (name_gate(to)) return -1;
     int bad = 0, e = 0;
     if (vun_open()) {
         pthread_mutex_lock(&vfi_undo_mu);
@@ -936,6 +938,8 @@ static int vfi_rename(const char *from, const char *to) {
     }
     return 0;
 }
+static int vfi_link(const char *from, const char *to) { return name_gate(to) ? -1 : v9_link(from, to); }
+static FILE *vfi_fopen(const char *path, const char *mode) { return *mode != 'r' && name_gate(path) ? NULL : v9_fopen(path, mode); }
 static int vfi_unlink(const char *path) {
     if (vfi_is(path)) { errno = EROFS; return -1; }
     int bad = 0, e = 0;
@@ -1121,7 +1125,9 @@ static void vun_mode(VunChange *u, const V9Stat *st) {
 }
 int vun_begin(const char *master, VunChange **out, char *err, size_t errlen) {
     *out = NULL;
-    int rc = vun_mend(master, err, errlen);
+    int rc = name_change(master, err, errlen);
+    if (rc) return rc;
+    rc = vun_mend(master, err, errlen);
     if (rc < 0) return rc;
     char *full = vun_full(master);
     if (!full) return vfi_sys(err, errlen, master);
@@ -1499,7 +1505,9 @@ int vun_before(const char *path, char **name) {
 #undef v9_stat
 #undef v9_fstat
 #undef v9_close_fd
+#undef v9_fopen
 #define v9_open vfi_open
+#define v9_fopen vfi_fopen
 #define v9_stat(path, st) vfi_stat((path), (st))
 #define v9_fstat(fd, st) vfi_fstat((fd), (st))
 #define v9_dup(fd) vfi_dup(fd)
@@ -1510,5 +1518,6 @@ int vun_before(const char *path, char **name) {
 #define v9_mmap_ro(fd, off, len) vfi_mmap((fd), (off), (len))
 #define v9_realpath(path, out) vfi_realpath((path), (out))
 #define v9_rename_replace(from, to) vfi_rename((from), (to))
+#define v9_link(from, to) vfi_link((from), (to))
 #define v9_unlink(path) vfi_unlink(path)
 #endif

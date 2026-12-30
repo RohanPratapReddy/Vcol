@@ -2071,13 +2071,17 @@ static PyObject *table_dump_impl(PyVcolTable *self, PyObject *args, PyObject *kw
         Py_DECREF(seq);
     }
 
+    char err[512] = "";
+    if (vcol_name_free(path, err, sizeof err)) {
+        if (cnames) { for (uint32_t i = 0; i < nc; i++) free(cnames[i]); free(cnames); }
+        set_vcol_err(err); return NULL;
+    }
     FILE *fp = v9_fopen(path, "wb");
     if (!fp) {
         if (cnames) { for (uint32_t i = 0; i < nc; i++) free(cnames[i]); free(cnames); }
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
         return NULL;
     }
-    char err[512] = "";
     int rc;
     TABLE_BEGIN
     rc = w5_dump(self->set, (const char *const *)cnames, nc, NULL, 0, (int64_t)limit, jsonl, row_id, escape, fp, err, sizeof err);
@@ -2346,8 +2350,8 @@ static int dump_vcol_to_file(const char *src, const char *dst, PyObject *cols_ob
     Py_BEGIN_ALLOW_THREADS
     W5Many *s = w5set_open(src, 2, err, errlen);
     if (s) {
-        FILE *fp = v9_fopen(dst, "wb");
-        if (!fp) snprintf(err, errlen, "cannot open '%s' for writing", dst);
+        FILE *fp = vcol_name_free(dst, err, errlen) ? NULL : v9_fopen(dst, "wb");
+        if (!fp && !*err) snprintf(err, errlen, "cannot open '%s' for writing", dst);
         else {
             rc = w5_dump(s, (const char *const *)cnames, nc, NULL, 0, (int64_t)limit, jsonl, row_id, escape, fp, err, errlen);
             if (fclose(fp) != 0 && !rc) { snprintf(err, errlen, "error closing '%s'", dst); rc = -1; }
@@ -2620,6 +2624,7 @@ static PyObject *py_to_tsv(PyObject *Py_UNUSED(self), PyObject *args, PyObject *
     uint64_t total = w5set_rows(s);
     uint64_t nrows = (limit >= 0 && (uint64_t)limit < total) ? (uint64_t)limit : total;
 
+    if (vcol_name_free(dst, err, sizeof err)) { free(cids); w5set_close(s); set_vcol_err(err); return NULL; }
     FILE *fp = v9_fopen(dst, "wb");
     if (!fp) { free(cids); w5set_close(s); PyErr_SetFromErrnoWithFilename(PyExc_OSError, dst); return NULL; }
     int rc = 0;
@@ -2752,6 +2757,7 @@ static PyObject *py_to_json(PyObject *Py_UNUSED(self), PyObject *args, PyObject 
     uint64_t total = w5set_rows(s);
     uint64_t nrows = (limit >= 0 && (uint64_t)limit < total) ? (uint64_t)limit : total;
 
+    if (vcol_name_free(dst, err, sizeof err)) { free(cids); w5set_close(s); set_vcol_err(err); return NULL; }
     FILE *fp = v9_fopen(dst, "wb");
     if (!fp) { free(cids); w5set_close(s); PyErr_SetFromErrnoWithFilename(PyExc_OSError, dst); return NULL; }
     int rc = 0;
@@ -2923,8 +2929,8 @@ static PyObject *py_to_flatbuffer(PyObject *Py_UNUSED(self), PyObject *args, PyO
             memcpy(fb.p + dir_slot, &dir_off, 4);
             memcpy(fb.p + dir_off, col_offs, (size_t)nc * 4);
             free(col_offs);
-            FILE *fp = v9_fopen(dst, "wb");
-            if (!fp) { snprintf(err, sizeof err, "cannot open '%s'", dst); rc = -1; }
+            FILE *fp = vcol_name_free(dst, err, sizeof err) ? NULL : v9_fopen(dst, "wb");
+            if (!fp) { if (!*err) snprintf(err, sizeof err, "cannot open '%s'", dst); rc = -1; }
             else {
                 if (fwrite(fb.p, 1, fb.n, fp) != fb.n) { snprintf(err, sizeof err, "write error"); rc = -1; }
                 if (fclose(fp) != 0 && !rc) { snprintf(err, sizeof err, "close error"); rc = -1; }
@@ -4203,8 +4209,8 @@ static PyObject *py_dump(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kw
         uint64_t *rows = NULL, m = 0;
         rc = nwhere ? apply_where(s, where, nwhere, &rows, &m, err, sizeof err) : 0;
         if (!rc) {
-            FILE *fp = v9_fopen(out_path, "wb");
-            if (!fp) { snprintf(err, sizeof err, "cannot open '%s' for writing", out_path); rc = -1; }
+            FILE *fp = vcol_name_free(out_path, err, sizeof err) ? NULL : v9_fopen(out_path, "wb");
+            if (!fp) { if (!*err) snprintf(err, sizeof err, "cannot open '%s' for writing", out_path); rc = -1; }
             else {
                 rc = w5_dump(s, (const char *const *)cnames, nc, nwhere ? rows : NULL, m,
                              (int64_t)limit, jsonl, row_id, escape, fp, err, sizeof err);

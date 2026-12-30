@@ -572,11 +572,53 @@ static void may_letters(uint8_t bits, char out[9]) { for (int k = 0; k < 8; k++)
 static void hst_after(const char *path);                             /* utils/history/history.c */
 static __thread struct { int mutex; char *path; } hst_lock[8]; static __thread uint32_t hst_nlock;      /* which plain file a lock of this thread belongs to */
 static __thread char *hst_due;                                        /* a database file that this thread has just committed to */
+struct Vdb;
+static __thread struct { const struct Vdb *by; const char *text; char kind; } hst_cmd;      /* kind: S SQL, D documents, K keys, C clean-up, O switched on, I import, B backup, A the database app */
+/* Between a commit and its entry in the history the lock is free already. Who closes a handle or cleans up in that moment would find the change of somebody else and write it down as his own: he waits
+ * until it has its entry. He holds no lock then, and nobody waits for him */
+static struct { char *path; uint32_t n; } hst_open_due[64]; static uint32_t hst_nopen_due;
+static pthread_mutex_t hst_due_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t hst_due_c = PTHREAD_COND_INITIALIZER;
+static void hst_due_count(const char *path, int more) {
+    pthread_mutex_lock(&hst_due_m);
+    uint32_t k = 0; while (k < hst_nopen_due && strcmp(hst_open_due[k].path, path)) k++;
+    if (more && k < hst_nopen_due) hst_open_due[k].n++;
+    else if (more && k < 64) { hst_open_due[k].path = v9_strdup(path); hst_open_due[k].n = 1; hst_nopen_due++; }      /* more than 64 files at the same moment: nobody waits for the rest */
+    else if (!more && k < hst_nopen_due && !--hst_open_due[k].n) { free(hst_open_due[k].path); hst_open_due[k] = hst_open_due[--hst_nopen_due]; pthread_cond_broadcast(&hst_due_c); }
+    pthread_mutex_unlock(&hst_due_m);
+}
+static void hst_due_set(const char *path) {
+    if (hst_due && !strcmp(hst_due, path)) return;
+    if (hst_due) { hst_due_count(hst_due, 0); free(hst_due); }
+    hst_due = v9_strdup(path); hst_due_count(path, 1);
+}
+static __thread uint32_t hst_self;                                    /* 1: the entry that is written now is that of a change of this thread */
+static int hst_due_others(const char *path) {
+    pthread_mutex_lock(&hst_due_m);
+    uint32_t k = 0; while (k < hst_nopen_due && strcmp(hst_open_due[k].path, path)) k++;
+    const int yes = k < hst_nopen_due && hst_open_due[k].n > hst_self;
+    pthread_mutex_unlock(&hst_due_m);
+    return yes;
+}
+/* two seconds at most */
+static void hst_due_wait(const char *path) {
+    struct timespec end; clock_gettime(CLOCK_REALTIME, &end); end.tv_sec += 2;
+    pthread_mutex_lock(&hst_due_m);
+    for (int late = 0; !late;) {
+        uint32_t k = 0; while (k < hst_nopen_due && strcmp(hst_open_due[k].path, path)) k++;
+        if (k == hst_nopen_due || hst_open_due[k].n <= hst_self) break;
+        late = pthread_cond_timedwait(&hst_due_c, &hst_due_m, &end) != 0;
+    }
+    pthread_mutex_unlock(&hst_due_m);
+}
 static __thread int hst_busy;                                         /* an entry is being written: the locks taken for it make none */
 static __thread int hst_own;                                          /* > 0: utils/history writes; nobody else changes a history */
 static int may_go(const char *path, uint32_t need, char *err, size_t errlen) {
     static const char *const what[8] = {"reading", "changing it", "appending", "adding columns, tables or entries", "deleting", "updating", "keeping versions", "changing its partitions"};
     VHead k;
+    if (!name_own && !(perm_look && need == VCOL_MAY_READ)) {        /* data that were called so before these names were kept: a package's name still allows reading */
+        const int is = name_kind(path);
+        if (is && (is == NAME_CONFIG || need & ~(uint32_t)VCOL_MAY_READ)) { name_says(is, path, err, errlen); return -1; }
+    }
     if (!hst_own && need & ~(uint32_t)VCOL_MAY_READ) {
         char *h = vt_is(path) ? vt_file(path) : NULL; const int no = hdr_head(h ? h : path, &k) > 0 && k.history;
         if (no) box_fail(err, errlen, "%s: a history (.vcol.hist) is only written by Vcol itself, when the file beside it changes", h ? h : path);
@@ -629,8 +671,9 @@ void w5box_unlock(W5Lock *l) {
     if (l->mutex >= 0) { VCOL_FUNLOCK(l->mutex); v9_close_fd(l->mutex); }
     l->fd = l->mutex = -1;
     vt_tell_log();
-    if (hst_due) { free(mine); mine = hst_due; hst_due = NULL; }
-    if (mine) { hst_after(mine); free(mine); }
+    const int due = hst_due != NULL;
+    if (due) { free(mine); mine = hst_due; hst_due = NULL; }
+    if (mine) { hst_self = (uint32_t)due; hst_after(mine); hst_self = 0; if (due) hst_due_count(mine, 0); free(mine); }
     errno = e;
 }
 

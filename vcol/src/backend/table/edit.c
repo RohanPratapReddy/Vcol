@@ -703,6 +703,7 @@ static int write_whole(const char *path, const WrTabs *a, const W5Write *w, char
 }
 static int write_file(const char *path, const WrTabs *a, const W5Write *w, char *err, size_t errlen) {
     V9Stat st;
+    if (vcol_name_free(path, err, errlen)) return -1;
     if (vr_is(path)) return edit_fail(err, errlen, "%s: this is a database file: name a table, or remove the file first", path);
     if (v9_stat(path, &st)) return write_whole(path, a, w, err, errlen);
     W5Write own = *w;
@@ -785,7 +786,7 @@ int w5_write_stamped(const char *path, const W5In *in, uint32_t n, const W5Write
 }
 int w5_fec_add(const char *path, uint8_t p, char *err, size_t errlen) { W5Lock l; if (vt_is(path) || vr_is(path)) return edit_fail(err, errlen, "a database file cannot have error correction yet"); seal_pass++; const int no = lock_wait(path, &l, err, errlen); seal_pass--; if (no) return -1; if (seal_hides(path) == 3) { w5box_unlock(&l); return edit_fail(err, errlen, "a database file cannot have error correction yet"); } int rc = mark_begin_as(path, VCK_PROTECT) < 0 ? edit_fail(err, errlen, "%s: %s", path, strerror(errno)) : fec_add_held(path, p, err, errlen); mark_end(); w5box_unlock(&l); return rc; }
 int w5_fec_repair(const char *path, int fix, uint32_t *n, char *err, size_t errlen) { if (fix != 1) return fec_repair_held(path, fix, n, err, errlen); W5Lock l; if (lock_as_is(path, &l, err, errlen)) return -1; int rc = fec_mend(path, n, err, errlen); w5box_unlock(&l); return rc; }
-int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_as_is(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
+int w5box_repair(const char *path, int fix, const char *backup, char *status, size_t slen, uint64_t *cut, char *err, size_t errlen) { W5Lock l; if (fix && ((backup && vcol_name_free(backup, err, errlen)) || name_change(path, err, errlen))) return -1; if (vr_is(path)) return vr_repair(path, fix, backup, status, slen, cut, err, errlen); if (lock_as_is(path, &l, err, errlen)) return -1; int rc = repair_held(path, fix, backup, status, slen, cut, err, errlen); w5box_unlock(&l); return rc; }
 /* makes a change to the table *sp shows; the caller holds the lock. *sp is closed */
 /* late: the caller has no lock yet; it is taken here once everything is encoded. A file that moved meanwhile is fine for rows at the end as long as its columns are
    the same; otherwise 2 is returned, nothing is done and the caller starts again with the lock */

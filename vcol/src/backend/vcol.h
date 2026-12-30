@@ -81,6 +81,10 @@
 /* byte 53 */
 #define VCOL_SORT_PROGRAMS 1
 #define VCOL_SORT_HISTORY  2                /* NAME.vcol.hist: a database file inside; what a file of data says about types, rows and columns is about the history there (SPEC.md 20.14) */
+#define VCOL_SORT_DATASET  3                /* .dvcol, descriptions and charts. Not read by this release, like the next three */
+#define VCOL_SORT_CONFIG   4                /* Config.vcol */
+#define VCOL_SORT_PACKAGE  5                /* NAME.pkg.vcol */
+#define VCOL_SORT_PART     6                /* a part of a package */
 #define VCOL_HIST_WIDTH    54               /* bytes of the index: 1, 2, 4, 8 */
 #define VCOL_HIST_USE      55               /* of what: 0 dataset, 1 database, 2 versions, 3 file system, 4 archive, 5 partition set */
 #define VCOL_HIST_MOST     56               /* most entries, 0: 2^64 */
@@ -2112,6 +2116,9 @@ typedef struct { uint64_t lo, hi; uint32_t col; uint8_t kind, unit; uint16_t zer
 typedef struct { uint64_t off, len, row_start, nrows; uint32_t group, footer_crc, flags, reserved; W5Page page; uint32_t nb, table; W5Bound b[W5SEG_BOUNDS]; } W5Seg;   /* table: 1 + the id of the table that these rows belong to, 0: the file has no table list */   /* flags: 0 data, 1 a change not yet folded in, 2 history */
 typedef struct { uint64_t gen, prev, entries_off, rows, end; uint32_t ngroups, nseg; W5Seg *seg; struct W5Tabs *tabs; } W5Trailer;      /* tabs: of a file with several tables; then ngroups is how many, rows those of all of them, and seg the segments of all of them */
 
+/* May a file of data, or one that another program is to read, be called so? 0, or VU_E_ARG (-1): "Config.vcol" is the name of the settings of a folder and "*.pkg.vcol" that of packages. Asks also where
+ * a link leads to and what is there already. Whoever writes a file for somebody else without the calls below (fopen) asks this first */
+int vcol_name_free(const char *path, char *err, size_t errlen);
 int w5box_is(const char *path);                                       /* 1: a container, 0: not, -1: cannot read */
 int w5box_trailer(const char *path, W5Trailer *t, char *err, size_t errlen);
 void w5box_trailer_free(W5Trailer *t);
