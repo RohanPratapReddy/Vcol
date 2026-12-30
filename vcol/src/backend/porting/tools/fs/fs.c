@@ -1,26 +1,26 @@
 /* fs.c: part of vcol.c, which includes it behind fs/ and porting/tools/archive/archive.c (ap_n, ap_i, ap_s). See fs.h */
 #include "fs.h"
 
-enum { PF_MAKE = 1, PF_OPEN, PF_CLOSE, PF_STAT, PF_LIST, PF_FOLDER, PF_PUT, PF_WRITE, PF_READ, PF_CUT, PF_REMOVE, PF_MOVE, PF_LINK, PF_NAME, PF_TIME, PF_ATTRS, PF_ATTR, PF_ATTR_SET, PF_ATTR_REMOVE,
-       PF_VERSIONS, PF_VERSION_SAVE, PF_VERSION_READ, PF_VERSION_RESTORE, PF_VERSION_DROP, PF_VERSIONS_KEEP, PF_PERM, PF_OWNER, PF_POLICY, PF_RULES, PF_RULE_ADD, PF_RULE_REMOVE, PF_WHY,
-       PF_USERS, PF_USER_ADD, PF_USER_SUSPEND, PF_MEMBERS, PF_MEMBER_ADD, PF_MEMBER_REMOVE, PF_TENANTS, PF_TENANT_ADD, PF_TENANT_LIMITS, PF_TENANT_SUSPEND, PF_TENANT_REMOVE,
-       PF_LOG, PF_DATA_FILES, PF_CHECK, PF_CLEAN, PF_JOIN, PF_ALIKE, PF_CARE, PF_CARE_STATE, PF_CARE_STOP };
+enum { PFS_MAKE = 1, PFS_OPEN, PFS_CLOSE, PFS_STAT, PFS_LIST, PFS_FOLDER, PFS_PUT, PFS_WRITE, PFS_READ, PFS_CUT, PFS_REMOVE, PFS_MOVE, PFS_LINK, PFS_NAME, PFS_TIME, PFS_ATTRS, PFS_ATTR, PFS_ATTR_SET, PFS_ATTR_REMOVE,
+       PFS_VERSIONS, PFS_VERSION_SAVE, PFS_VERSION_READ, PFS_VERSION_RESTORE, PFS_VERSION_DROP, PFS_VERSIONS_KEEP, PFS_PERM, PFS_OWNER, PFS_POLICY, PFS_RULES, PFS_RULE_ADD, PFS_RULE_REMOVE, PFS_WHY,
+       PFS_USERS, PFS_USER_ADD, PFS_USER_SUSPEND, PFS_MEMBERS, PFS_MEMBER_ADD, PFS_MEMBER_REMOVE, PFS_TENANTS, PFS_TENANT_ADD, PFS_TENANT_LIMITS, PFS_TENANT_SUSPEND, PFS_TENANT_REMOVE,
+       PFS_LOG, PFS_DATA_FILES, PFS_CHECK, PFS_CLEAN, PFS_JOIN, PFS_ALIKE, PFS_CARE, PFS_CARE_STATE, PFS_CARE_STOP };
 typedef struct { const char *name; int what, change, bytes; const char *need; } PfOp;      /* change: the file is opened for writing. bytes: it takes some. need: what has to be there; "file" and "handle" alone are special */
 static const PfOp pf_ops[] = {
-    {"make", PF_MAKE, 1, 0, "file"}, {"open", PF_OPEN, 1, 0, "file"}, {"close", PF_CLOSE, 0, 0, "handle"},
-    {"stat", PF_STAT, 0, 0, "path"}, {"list", PF_LIST, 0, 0, "path"}, {"folder", PF_FOLDER, 1, 0, "path"}, {"put", PF_PUT, 1, 1, "path"}, {"write", PF_WRITE, 1, 1, "path start"}, {"read", PF_READ, 0, 0, "path"},
-    {"cut", PF_CUT, 1, 0, "path size"}, {"remove", PF_REMOVE, 1, 0, "path"}, {"move", PF_MOVE, 1, 0, "path to"}, {"link", PF_LINK, 1, 0, "path target"}, {"name", PF_NAME, 1, 0, "path to"},
-    {"time", PF_TIME, 1, 0, "path mtime_ms"}, {"attrs", PF_ATTRS, 0, 0, "path"}, {"attr", PF_ATTR, 0, 0, "path name"}, {"attr_set", PF_ATTR_SET, 1, 1, "path name"}, {"attr_remove", PF_ATTR_REMOVE, 1, 0, "path name"},
-    {"versions", PF_VERSIONS, 0, 0, "path"}, {"version_save", PF_VERSION_SAVE, 1, 0, "path"}, {"version_read", PF_VERSION_READ, 0, 0, "path no"}, {"version_restore", PF_VERSION_RESTORE, 1, 0, "path no"},
-    {"version_drop", PF_VERSION_DROP, 1, 0, "path"}, {"versions_keep", PF_VERSIONS_KEEP, 1, 0, "most"}, {"perm", PF_PERM, 1, 0, "path mode perm"}, {"owner", PF_OWNER, 1, 0, "path owner"},
-    {"policy", PF_POLICY, 1, 0, "path policy"}, {"rules", PF_RULES, 0, 0, "path"}, {"rule_add", PF_RULE_ADD, 1, 0, "path principal effect rights"}, {"rule_remove", PF_RULE_REMOVE, 1, 0, "path id"},
-    {"why", PF_WHY, 0, 0, "path"}, {"users", PF_USERS, 0, 0, ""}, {"user_add", PF_USER_ADD, 1, 0, "name"}, {"user_suspend", PF_USER_SUSPEND, 1, 0, "who suspended"}, {"members", PF_MEMBERS, 0, 0, ""},
-    {"member_add", PF_MEMBER_ADD, 1, 0, "member of"}, {"member_remove", PF_MEMBER_REMOVE, 1, 0, "member of"}, {"tenants", PF_TENANTS, 0, 0, ""}, {"tenant_add", PF_TENANT_ADD, 1, 0, "name"},
-    {"tenant_limits", PF_TENANT_LIMITS, 1, 0, "id bytes_most entries_most"}, {"tenant_suspend", PF_TENANT_SUSPEND, 1, 0, "id suspended"}, {"tenant_remove", PF_TENANT_REMOVE, 1, 0, "id"},
-    {"log", PF_LOG, 1, 0, ""}, {"data_files", PF_DATA_FILES, 1, 0, "most"}, {"check", PF_CHECK, 0, 0, ""}, {"clean", PF_CLEAN, 1, 0, ""}, {"join", PF_JOIN, 1, 0, ""}, {"alike", PF_ALIKE, 1, 0, ""},
-    {"care", PF_CARE, 0, 0, "file"}, {"care_state", PF_CARE_STATE, 0, 0, "care"}, {"care_stop", PF_CARE_STOP, 0, 0, "care"}
+    {"make", PFS_MAKE, 1, 0, "file"}, {"open", PFS_OPEN, 1, 0, "file"}, {"close", PFS_CLOSE, 0, 0, "handle"},
+    {"stat", PFS_STAT, 0, 0, "path"}, {"list", PFS_LIST, 0, 0, "path"}, {"folder", PFS_FOLDER, 1, 0, "path"}, {"put", PFS_PUT, 1, 1, "path"}, {"write", PFS_WRITE, 1, 1, "path start"}, {"read", PFS_READ, 0, 0, "path"},
+    {"cut", PFS_CUT, 1, 0, "path size"}, {"remove", PFS_REMOVE, 1, 0, "path"}, {"move", PFS_MOVE, 1, 0, "path to"}, {"link", PFS_LINK, 1, 0, "path target"}, {"name", PFS_NAME, 1, 0, "path to"},
+    {"time", PFS_TIME, 1, 0, "path mtime_ms"}, {"attrs", PFS_ATTRS, 0, 0, "path"}, {"attr", PFS_ATTR, 0, 0, "path name"}, {"attr_set", PFS_ATTR_SET, 1, 1, "path name"}, {"attr_remove", PFS_ATTR_REMOVE, 1, 0, "path name"},
+    {"versions", PFS_VERSIONS, 0, 0, "path"}, {"version_save", PFS_VERSION_SAVE, 1, 0, "path"}, {"version_read", PFS_VERSION_READ, 0, 0, "path no"}, {"version_restore", PFS_VERSION_RESTORE, 1, 0, "path no"},
+    {"version_drop", PFS_VERSION_DROP, 1, 0, "path"}, {"versions_keep", PFS_VERSIONS_KEEP, 1, 0, "most"}, {"perm", PFS_PERM, 1, 0, "path mode perm"}, {"owner", PFS_OWNER, 1, 0, "path owner"},
+    {"policy", PFS_POLICY, 1, 0, "path policy"}, {"rules", PFS_RULES, 0, 0, "path"}, {"rule_add", PFS_RULE_ADD, 1, 0, "path principal effect rights"}, {"rule_remove", PFS_RULE_REMOVE, 1, 0, "path id"},
+    {"why", PFS_WHY, 0, 0, "path"}, {"users", PFS_USERS, 0, 0, ""}, {"user_add", PFS_USER_ADD, 1, 0, "name"}, {"user_suspend", PFS_USER_SUSPEND, 1, 0, "who suspended"}, {"members", PFS_MEMBERS, 0, 0, ""},
+    {"member_add", PFS_MEMBER_ADD, 1, 0, "member of"}, {"member_remove", PFS_MEMBER_REMOVE, 1, 0, "member of"}, {"tenants", PFS_TENANTS, 0, 0, ""}, {"tenant_add", PFS_TENANT_ADD, 1, 0, "name"},
+    {"tenant_limits", PFS_TENANT_LIMITS, 1, 0, "id bytes_most entries_most"}, {"tenant_suspend", PFS_TENANT_SUSPEND, 1, 0, "id suspended"}, {"tenant_remove", PFS_TENANT_REMOVE, 1, 0, "id"},
+    {"log", PFS_LOG, 1, 0, ""}, {"data_files", PFS_DATA_FILES, 1, 0, "most"}, {"check", PFS_CHECK, 0, 0, ""}, {"clean", PFS_CLEAN, 1, 0, ""}, {"join", PFS_JOIN, 1, 0, ""}, {"alike", PFS_ALIKE, 1, 0, ""},
+    {"care", PFS_CARE, 0, 0, "file"}, {"care_state", PFS_CARE_STATE, 0, 0, "care"}, {"care_stop", PFS_CARE_STOP, 0, 0, "care"}
 };
-#define PF_NAMES " do file handle path user read_only wait_ms idle_ms level mode perm after most text data64 start count size all to replace target name mtime_ms no gap_ms owner group policy own_grants" \
+#define PFS_NAMES " do file handle path user read_only wait_ms idle_ms level mode perm after most text data64 start count size all to replace target name mtime_ms no gap_ms owner group policy own_grants" \
     " principal effect rights reach from_ms to_ms id who kind tenant signin suspended member of bytes_most entries_most what quick care every_s alike join clean check "
 
 /* ================================================================ what is open, by number: one that was closed is an error and no crash */
@@ -206,7 +206,7 @@ static void pf_id(WJBuf *b, const char *key, uint64_t id) { vu_s(b, "{"); ap_n(b
 
 /* ================================================================ the calls */
 
-#define PF_PIECE (1u << 20)
+#define PFS_PIECE (1u << 20)
 static int pf_read(LpOpt *o, Vfs *v, const char *path, uint64_t no, WJBuf *b, char *err, size_t errlen) {      /* no: of this version, 0: of the file */
     const uint64_t start = pf_n(o, "start");
     const int64_t count = lp_in(o, o->x, "count", -1, -1, INT64_MAX);
@@ -215,9 +215,9 @@ static int pf_read(LpOpt *o, Vfs *v, const char *path, uint64_t no, WJBuf *b, ch
     int rc = o->rc;
     if (rc) return rc;
     if (no) {                                                         /* a version never changes: in pieces */
-        uint8_t *p = (uint8_t *)box_xmalloc(PF_PIECE);
+        uint8_t *p = (uint8_t *)box_xmalloc(PFS_PIECE);
         for (uint64_t at = 0; at < want; at += got) {
-            const uint64_t n = want - at < PF_PIECE ? want - at : PF_PIECE;
+            const uint64_t n = want - at < PFS_PIECE ? want - at : PFS_PIECE;
             if ((rc = vfs_version_read(v, path, no, start + at, p, n, &got, err, errlen))) break;
             wjb_put(b, p, got);
             if (got < n) break;
@@ -270,57 +270,57 @@ static int pf_with(LpOpt *o, const PfOp *op, Vfs *v, const void *data, uint64_t 
     int rc = o->rc;
     if (rc) return rc;
     memset(&r, 0, sizeof r);
-#define PF_LISTED(call) do { vu_s(b, "["); rc = (call); vu_s(b, "]"); return rc; } while (0)
-#define PF_MADE(key, call) do { if (o->rc) return o->rc; if (!(rc = (call))) pf_id(b, key, made); return rc; } while (0)
+#define PFS_LISTED(call) do { vu_s(b, "["); rc = (call); vu_s(b, "]"); return rc; } while (0)
+#define PFS_MADE(key, call) do { if (o->rc) return o->rc; if (!(rc = (call))) pf_id(b, key, made); return rc; } while (0)
     switch (op->what) {
-    case PF_STAT: { VfsEntry e; if (!(rc = vfs_stat(v, path, &e, err, errlen))) { vu_s(b, "{"); pf_entry(b, &e); } return rc; }
-    case PF_LIST: { const char *after = lp_text(o, "after"); if (o->rc) return o->rc; PF_LISTED(vfs_list(v, path, after, pf_see, &l, err, errlen)); }
-    case PF_FOLDER: { const int mode = pf_word(o, "mode", pf_mode, 0, 3, -1); const uint64_t perm = pf_n(o, "perm"); return o->rc ? o->rc : vfs_folder(v, path, mode, perm, err, errlen); }
-    case PF_PUT: case PF_WRITE: case PF_ATTR_SET: {
+    case PFS_STAT: { VfsEntry e; if (!(rc = vfs_stat(v, path, &e, err, errlen))) { vu_s(b, "{"); pf_entry(b, &e); } return rc; }
+    case PFS_LIST: { const char *after = lp_text(o, "after"); if (o->rc) return o->rc; PFS_LISTED(vfs_list(v, path, after, pf_see, &l, err, errlen)); }
+    case PFS_FOLDER: { const int mode = pf_word(o, "mode", pf_mode, 0, 3, -1); const uint64_t perm = pf_n(o, "perm"); return o->rc ? o->rc : vfs_folder(v, path, mode, perm, err, errlen); }
+    case PFS_PUT: case PFS_WRITE: case PFS_ATTR_SET: {
         const uint8_t *p = NULL;
         uint8_t *own = NULL;
         uint64_t n = 0;
         const uint64_t start = pf_n(o, "start");
         if (!(rc = o->rc) && !(rc = pf_bytes(o, data, nd, &p, &n, &own)))
-            rc = op->what == PF_PUT ? vfs_put(v, path, p, n, err, errlen) : op->what == PF_WRITE ? vfs_write(v, path, start, p, n, err, errlen) : vfs_attr_set(v, path, name, p, n, err, errlen);
+            rc = op->what == PFS_PUT ? vfs_put(v, path, p, n, err, errlen) : op->what == PFS_WRITE ? vfs_write(v, path, start, p, n, err, errlen) : vfs_attr_set(v, path, name, p, n, err, errlen);
         free(own);
         return rc;
     }
-    case PF_READ: return pf_read(o, v, path, 0, b, err, errlen);
-    case PF_VERSION_READ: return no ? pf_read(o, v, path, no, b, err, errlen) : lp_bad(o, "no", "the number of a version");
-    case PF_CUT: { const uint64_t size = pf_n(o, "size"); return o->rc ? o->rc : vfs_cut(v, path, size, err, errlen); }
-    case PF_REMOVE: { const int all = lp_flag(o, "all"); return o->rc ? o->rc : all ? pf_remove(v, path, 0, err, errlen) : vfs_remove(v, path, err, errlen); }
-    case PF_MOVE: { const int over = lp_flag(o, "replace"); return o->rc ? o->rc : vfs_move(v, path, to, over, err, errlen); }
-    case PF_LINK: { const char *t = lp_text(o, "target"); return o->rc ? o->rc : vfs_link(v, path, (const uint8_t *)t, strlen(t), err, errlen); }
-    case PF_NAME: return vfs_name(v, path, to, err, errlen);
-    case PF_TIME: { const int64_t t = pf_ns(o, "mtime_ms"); return o->rc ? o->rc : vfs_time(v, path, t, err, errlen); }
-    case PF_ATTRS: PF_LISTED(vfs_attr_list(v, path, pf_attr, &l, err, errlen));
-    case PF_ATTR: {
+    case PFS_READ: return pf_read(o, v, path, 0, b, err, errlen);
+    case PFS_VERSION_READ: return no ? pf_read(o, v, path, no, b, err, errlen) : lp_bad(o, "no", "the number of a version");
+    case PFS_CUT: { const uint64_t size = pf_n(o, "size"); return o->rc ? o->rc : vfs_cut(v, path, size, err, errlen); }
+    case PFS_REMOVE: { const int all = lp_flag(o, "all"); return o->rc ? o->rc : all ? pf_remove(v, path, 0, err, errlen) : vfs_remove(v, path, err, errlen); }
+    case PFS_MOVE: { const int over = lp_flag(o, "replace"); return o->rc ? o->rc : vfs_move(v, path, to, over, err, errlen); }
+    case PFS_LINK: { const char *t = lp_text(o, "target"); return o->rc ? o->rc : vfs_link(v, path, (const uint8_t *)t, strlen(t), err, errlen); }
+    case PFS_NAME: return vfs_name(v, path, to, err, errlen);
+    case PFS_TIME: { const int64_t t = pf_ns(o, "mtime_ms"); return o->rc ? o->rc : vfs_time(v, path, t, err, errlen); }
+    case PFS_ATTRS: PFS_LISTED(vfs_attr_list(v, path, pf_attr, &l, err, errlen));
+    case PFS_ATTR: {
         uint8_t *p = (uint8_t *)box_xmalloc(VFS_ATTR_MOST);           /* none is larger */
         uint64_t n = 0;
         if (!(rc = vfs_attr_get(v, path, name, p, VFS_ATTR_MOST, &n, err, errlen))) wjb_put(b, p, n < VFS_ATTR_MOST ? n : VFS_ATTR_MOST);
         free(p);
         return rc;
     }
-    case PF_ATTR_REMOVE: return vfs_attr_remove(v, path, name, err, errlen);
-    case PF_VERSIONS: PF_LISTED(vfs_versions(v, path, pf_version, &l, err, errlen));
-    case PF_VERSION_SAVE: PF_MADE("no", vfs_version_save(v, path, &made, err, errlen));
-    case PF_VERSION_RESTORE: return vfs_version_restore(v, path, no, err, errlen);
-    case PF_VERSION_DROP: return vfs_version_drop(v, path, no, err, errlen);
-    case PF_VERSIONS_KEEP: { const uint64_t gap = (uint64_t)lp_in(o, o->x, "gap_ms", 60000, 0, INT64_MAX); if (!o->rc && most > VFS_VERSIONS_MOST) lp_bad(o, "most", "a number up to 1000"); return o->rc ? o->rc : vfs_versions_keep(v, (uint32_t)most, gap, err, errlen); }
-    case PF_PERM: { const int mode = pf_word(o, "mode", pf_mode, 0, 3, -1); const uint64_t perm = pf_n(o, "perm"); return o->rc ? o->rc : vfs_perm(v, path, mode, perm, err, errlen); }
-    case PF_OWNER: { const uint64_t owner = pf_somebody(o, v, "owner", err, errlen), group = pf_somebody(o, v, "group", err, errlen); return o->rc ? o->rc : vfs_owner(v, path, owner, group, err, errlen); }
-    case PF_POLICY: { const uint64_t p = pf_n(o, "policy"); const int own = lp_flag(o, "own_grants"); return o->rc ? o->rc : vfs_policy(v, path, p, own, err, errlen); }
-    case PF_RULES: PF_LISTED(vfs_rules(v, path, pf_rule, &l, err, errlen));
-    case PF_RULE_ADD: {
+    case PFS_ATTR_REMOVE: return vfs_attr_remove(v, path, name, err, errlen);
+    case PFS_VERSIONS: PFS_LISTED(vfs_versions(v, path, pf_version, &l, err, errlen));
+    case PFS_VERSION_SAVE: PFS_MADE("no", vfs_version_save(v, path, &made, err, errlen));
+    case PFS_VERSION_RESTORE: return vfs_version_restore(v, path, no, err, errlen);
+    case PFS_VERSION_DROP: return vfs_version_drop(v, path, no, err, errlen);
+    case PFS_VERSIONS_KEEP: { const uint64_t gap = (uint64_t)lp_in(o, o->x, "gap_ms", 60000, 0, INT64_MAX); if (!o->rc && most > VFS_VERSIONS_MOST) lp_bad(o, "most", "a number up to 1000"); return o->rc ? o->rc : vfs_versions_keep(v, (uint32_t)most, gap, err, errlen); }
+    case PFS_PERM: { const int mode = pf_word(o, "mode", pf_mode, 0, 3, -1); const uint64_t perm = pf_n(o, "perm"); return o->rc ? o->rc : vfs_perm(v, path, mode, perm, err, errlen); }
+    case PFS_OWNER: { const uint64_t owner = pf_somebody(o, v, "owner", err, errlen), group = pf_somebody(o, v, "group", err, errlen); return o->rc ? o->rc : vfs_owner(v, path, owner, group, err, errlen); }
+    case PFS_POLICY: { const uint64_t p = pf_n(o, "policy"); const int own = lp_flag(o, "own_grants"); return o->rc ? o->rc : vfs_policy(v, path, p, own, err, errlen); }
+    case PFS_RULES: PFS_LISTED(vfs_rules(v, path, pf_rule, &l, err, errlen));
+    case PFS_RULE_ADD: {
         VfsRule x;
         memset(&x, 0, sizeof x);
         x.principal = pf_somebody(o, v, "principal", err, errlen); x.effect = pf_word(o, "effect", pf_effect, 1, 4, 0); x.reach = pf_word(o, "reach", pf_reach, 1, 4, VFS_BOTH); x.mask = (uint16_t)pf_bits(o, "rights", pf_right, 16);
         x.from = lp_in(o, o->x, "from_ms", VFS_EVER_FROM, INT64_MIN, INT64_MAX); x.to = lp_in(o, o->x, "to_ms", VFS_EVER_TO, INT64_MIN, INT64_MAX);
-        PF_MADE("id", vfs_rule_add(v, path, &x, &made, err, errlen));
+        PFS_MADE("id", vfs_rule_add(v, path, &x, &made, err, errlen));
     }
-    case PF_RULE_REMOVE: return vfs_rule_remove(v, path, id, err, errlen);
-    case PF_WHY: {
+    case PFS_RULE_REMOVE: return vfs_rule_remove(v, path, id, err, errlen);
+    case PFS_WHY: {
         VfsWhy w;
         const uint64_t who = pf_somebody(o, v, "who", err, errlen);
         if (o->rc || (rc = vfs_why(v, path, who, &w, err, errlen))) return o->rc ? o->rc : rc;
@@ -328,51 +328,51 @@ static int pf_with(LpOpt *o, const PfOp *op, Vfs *v, const void *data, uint64_t 
         pf_words(b, "grant", w.grant, pf_right, 16); vu_s(b, ","); pf_words(b, "limit", w.limit, pf_right, 16); vu_s(b, ","); pf_words(b, "deny", w.deny, pf_right, 16); vu_s(b, "}");
         return VU_OK;
     }
-    case PF_USERS: PF_LISTED(vfs_principals(v, pf_user, &l, err, errlen));
-    case PF_USER_ADD: {
+    case PFS_USERS: PFS_LISTED(vfs_principals(v, pf_user, &l, err, errlen));
+    case PFS_USER_ADD: {
         VfsPrincipal p;
         memset(&p, 0, sizeof p);
         p.name = name; p.kind = pf_word(o, "kind", pf_who, 1, 4, VFS_USER); p.tenant = pf_n(o, "tenant"); p.signin = pf_n(o, "signin");
-        PF_MADE("id", vfs_principal_add(v, &p, &made, err, errlen));
+        PFS_MADE("id", vfs_principal_add(v, &p, &made, err, errlen));
     }
-    case PF_USER_SUSPEND: { const uint64_t who = pf_somebody(o, v, "who", err, errlen); return o->rc ? o->rc : vfs_principal_suspend(v, who, suspended, err, errlen); }
-    case PF_MEMBERS: PF_LISTED(vfs_members(v, pf_member, &l, err, errlen));
-    case PF_MEMBER_ADD: case PF_MEMBER_REMOVE: {
+    case PFS_USER_SUSPEND: { const uint64_t who = pf_somebody(o, v, "who", err, errlen); return o->rc ? o->rc : vfs_principal_suspend(v, who, suspended, err, errlen); }
+    case PFS_MEMBERS: PFS_LISTED(vfs_members(v, pf_member, &l, err, errlen));
+    case PFS_MEMBER_ADD: case PFS_MEMBER_REMOVE: {
         const VfsMember m = {pf_somebody(o, v, "member", err, errlen), pf_somebody(o, v, "of", err, errlen), lp_in(o, o->x, "from_ms", VFS_EVER_FROM, INT64_MIN, INT64_MAX), lp_in(o, o->x, "to_ms", VFS_EVER_TO, INT64_MIN, INT64_MAX)};
-        return o->rc ? o->rc : op->what == PF_MEMBER_ADD ? vfs_member_add(v, &m, err, errlen) : vfs_member_remove(v, m.member, m.of, err, errlen);
+        return o->rc ? o->rc : op->what == PFS_MEMBER_ADD ? vfs_member_add(v, &m, err, errlen) : vfs_member_remove(v, m.member, m.of, err, errlen);
     }
-    case PF_TENANTS: PF_LISTED(vfs_tenants(v, pf_tenant, &l, err, errlen));
-    case PF_TENANT_ADD: {
+    case PFS_TENANTS: PFS_LISTED(vfs_tenants(v, pf_tenant, &l, err, errlen));
+    case PFS_TENANT_ADD: {
         VfsTenant t;
         memset(&t, 0, sizeof t);
         t.name = name; t.bytes_most = pf_n(o, "bytes_most"); t.entries_most = pf_n(o, "entries_most");
-        PF_MADE("id", vfs_tenant_add(v, &t, &made, err, errlen));
+        PFS_MADE("id", vfs_tenant_add(v, &t, &made, err, errlen));
     }
-    case PF_TENANT_LIMITS: { const uint64_t bytes = pf_n(o, "bytes_most"), entries = pf_n(o, "entries_most"); return o->rc ? o->rc : vfs_tenant_limits(v, id, bytes, entries, err, errlen); }
-    case PF_TENANT_SUSPEND: return vfs_tenant_suspend(v, id, suspended, err, errlen);
-    case PF_TENANT_REMOVE: return vfs_tenant_remove(v, id, err, errlen);
-    case PF_LOG: {
+    case PFS_TENANT_LIMITS: { const uint64_t bytes = pf_n(o, "bytes_most"), entries = pf_n(o, "entries_most"); return o->rc ? o->rc : vfs_tenant_limits(v, id, bytes, entries, err, errlen); }
+    case PFS_TENANT_SUSPEND: return vfs_tenant_suspend(v, id, suspended, err, errlen);
+    case PFS_TENANT_REMOVE: return vfs_tenant_remove(v, id, err, errlen);
+    case PFS_LOG: {
         int what = 0;
         if (lp_get(o, o->x, "what")) { what = (int)pf_bits(o, "what", pf_logs, 4); return o->rc ? o->rc : vfs_log(v, what, err, errlen); }
         if ((rc = vfs_logged(v, &what, err, errlen))) return rc;
         vu_s(b, "{"); pf_words(b, "what", (uint32_t)what, pf_logs, 4); vu_s(b, "}");
         return VU_OK;
     }
-    case PF_DATA_FILES: return vfs_data_files(v, most, err, errlen);
-    case PF_CHECK: { const int quick = lp_flag(o, "quick"); if (o->rc) return o->rc; rc = vfs_check(v, !quick, &r, err, errlen); break; }
-    case PF_CLEAN: rc = vfs_clean(v, &r, err, errlen); break;
-    case PF_JOIN: rc = vfs_join(v, NULL, &r, err, errlen); break;
-    case PF_ALIKE: rc = vfs_alike(v, NULL, &r, err, errlen); break;
+    case PFS_DATA_FILES: return vfs_data_files(v, most, err, errlen);
+    case PFS_CHECK: { const int quick = lp_flag(o, "quick"); if (o->rc) return o->rc; rc = vfs_check(v, !quick, &r, err, errlen); break; }
+    case PFS_CLEAN: rc = vfs_clean(v, &r, err, errlen); break;
+    case PFS_JOIN: rc = vfs_join(v, NULL, &r, err, errlen); break;
+    case PFS_ALIKE: rc = vfs_alike(v, NULL, &r, err, errlen); break;
     default: return vu_fail(err, errlen, VU_E_ARG, "unknown call");
     }
     if (!rc) pf_report(b, &r);
     return rc;
-#undef PF_LISTED
-#undef PF_MADE
+#undef PFS_LISTED
+#undef PFS_MADE
 }
 static int pf_care(LpOpt *o, const PfOp *op, WJBuf *b, char *err, size_t errlen) {
     int rc;
-    if (op->what == PF_CARE) {
+    if (op->what == PFS_CARE) {
         const char *file = lp_text(o, "file");
         const VfsCare c = {(uint32_t)lp_in(o, o->x, "every_s", 0, 0, UINT32_MAX), lp_flag(o, "alike"), lp_flag(o, "join"), lp_flag(o, "clean"), lp_flag(o, "check")};
         VfsCaring *x = NULL;
@@ -384,7 +384,7 @@ static int pf_care(LpOpt *o, const PfOp *op, WJBuf *b, char *err, size_t errlen)
     if (o->rc) return o->rc;
     PfOpen *h = pf_take(id, 1);
     if (!h) return vu_fail(err, errlen, VU_E_NOTFOUND, "there is no task %llu", VU_U(id));
-    if (op->what == PF_CARE_STOP) rc = pf_shut(h, err, errlen);
+    if (op->what == PFS_CARE_STOP) rc = pf_shut(h, err, errlen);
     else {
         VfsReport r;
         uint64_t rounds = 0;
@@ -417,13 +417,13 @@ static const PfOp *pf_check(LpOpt *o, const void *data) {            /* what eve
     for (size_t k = 0; t && k < sizeof pf_ops / sizeof *pf_ops; k++) if (!strcmp(pf_ops[k].name, t)) op = &pf_ops[k];
     if (!op) { o->rc = vu_fail(o->err, o->errlen, VU_E_ARG, t ? "'%.60s' is nothing that is done with a file system" : "'do' is needed%.0s", t ? t : ""); return NULL; }
     const uint64_t id = (uint64_t)lp_in(o, o->x, "handle", 0, 1, INT64_MAX);
-    const int alone = op->what == PF_MAKE || op->what == PF_OPEN || op->what == PF_CARE, care = op->what == PF_CARE_STATE || op->what == PF_CARE_STOP;
+    const int alone = op->what == PFS_MAKE || op->what == PFS_OPEN || op->what == PFS_CARE, care = op->what == PFS_CARE_STATE || op->what == PFS_CARE_STOP;
     if (data && !op->bytes) lp_bad(o, "bytes", "for this call");
     if (!o->rc && file && (id || care)) lp_bad(o, "file", "for a call with a handle");
     if (!o->rc && id && (alone || care)) lp_bad(o, "handle", "for this");
-    if (!o->rc && op->what == PF_CLOSE && !id) lp_bad(o, "handle", "given: it comes from 'open'");
+    if (!o->rc && op->what == PFS_CLOSE && !id) lp_bad(o, "handle", "given: it comes from 'open'");
     if (!o->rc && !care && !id && (!file || !*file)) lp_bad(o, "file", "given, nor is a handle");
-    if (!o->rc && lp_get(o, o->x, "user") && (id || alone) && op->what != PF_OPEN) lp_bad(o, "user", "for this: it belongs to 'open', or to a call with a file");
+    if (!o->rc && lp_get(o, o->x, "user") && (id || alone) && op->what != PFS_OPEN) lp_bad(o, "user", "for this: it belongs to 'open', or to a call with a file");
     for (const char *s = op->need; *s && !o->rc;) {
         const size_t n = strcspn(s, " ");
         char key[24];
@@ -439,22 +439,22 @@ int vcol_port_fs(const char *options, uint64_t n, const void *data, uint64_t nda
     LpOpt o;
     WJBuf none = {0}, *b = out ? out : &none;
     const uint64_t was = b->n;
-    int rc = lp_open(&o, options, n, PF_NAMES, err, errlen);
+    int rc = lp_open(&o, options, n, PFS_NAMES, err, errlen);
     const PfOp *op = rc ? NULL : pf_check(&o, data);
     if (!rc && !op) rc = o.rc;
     if (!rc) {
         const char *file = lp_text(&o, "file");
         const uint64_t id = pf_n(&o, "handle");
-        if (op->what == PF_MAKE) { const int mode = pf_word(&o, "mode", pf_mode, 0, 3, VFS_LINUX); const uint64_t perm = pf_n(&o, "perm"); if (!(rc = o.rc)) rc = vfs_make(file, mode, perm, err, errlen); }
-        else if (op->what == PF_CARE || op->what == PF_CARE_STATE || op->what == PF_CARE_STOP) rc = pf_care(&o, op, b, err, errlen);
+        if (op->what == PFS_MAKE) { const int mode = pf_word(&o, "mode", pf_mode, 0, 3, VFS_LINUX); const uint64_t perm = pf_n(&o, "perm"); if (!(rc = o.rc)) rc = vfs_make(file, mode, perm, err, errlen); }
+        else if (op->what == PFS_CARE || op->what == PFS_CARE_STATE || op->what == PFS_CARE_STOP) rc = pf_care(&o, op, b, err, errlen);
         else if (id) {
             PfOpen *h = pf_take(id, 0);
             if (!h) rc = vu_fail(err, errlen, VU_E_NOTFOUND, "there is no open file system %llu", VU_U(id));
-            else { rc = op->what == PF_CLOSE ? pf_shut(h, err, errlen) : pf_with(&o, op, h->v, data, ndata, b, err, errlen); pf_give(h); }
+            else { rc = op->what == PFS_CLOSE ? pf_shut(h, err, errlen) : pf_with(&o, op, h->v, data, ndata, b, err, errlen); pf_give(h); }
         } else {
             Vfs *v = NULL;
             if (!(rc = pf_open(&o, file, op->change, &v, err, errlen))) {
-                if (op->what == PF_OPEN) pf_id(b, "handle", pf_keep(v, NULL));
+                if (op->what == PFS_OPEN) pf_id(b, "handle", pf_keep(v, NULL));
                 else {
                     char e[512] = "";
                     rc = pf_with(&o, op, v, data, ndata, b, err, errlen);

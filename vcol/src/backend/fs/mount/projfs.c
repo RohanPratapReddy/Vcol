@@ -461,6 +461,11 @@ static void *vmj_works(void *who) {
 }
 static int vmj_by_name(const void *a, const void *b) { return vmj_compare(*(wchar_t *const *)a, *(wchar_t *const *)b); }
 static void vmj_list_free(VmjList *l) { for (uint32_t k = 0; k < l->n; k++) free(l->name[k]); free(l->name); free(l->pattern); free(l); }
+static HRESULT vmj_id(GUID *id) {                                     /* a random one (RFC 9562, version 4); not CoCreateGuid, which would need ole32 */
+    if (v9_random_bytes(id, sizeof *id)) return E_FAIL;
+    id->Data3 = (unsigned short)((id->Data3 & 0x0fff) | 0x4000); id->Data4[0] = (unsigned char)((id->Data4[0] & 0x3f) | 0x80);
+    return S_OK;
+}
 static HRESULT CALLBACK vmj_begin(const VmjCall *c, const GUID *id) {
     Vmj *j = (Vmj *)c->own;
     VmtAttr a;
@@ -606,7 +611,7 @@ int vfs_mount(const char *file, const char *folder, const VmtOpt *o, const volat
     if (!CreateDirectoryW(root, NULL)) { rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it cannot be made. The folder must not exist yet; it goes when the mount ends", folder); goto out; }
     made = 1;
     if (j.write && (!(j.more = CreateEventW(NULL, FALSE, FALSE, NULL)) || !(works = !pthread_create(&t, NULL, vmj_works, &j)))) { rc = vu_fail(err, errlen, VU_E_OTHER, "no thread can be started"); goto out; }
-    if (FAILED(r = CoCreateGuid(&id)) || FAILED(r = j.Mark(root, NULL, NULL, &id)) || FAILED(r = j.Start(root, &calls, &j, &opt, &j.context))) { rc = vu_fail(err, errlen, VU_E_OTHER, "the Projected File System: error 0x%08lx (it needs an NTFS disk)", (unsigned long)r); goto out; }
+    if (FAILED(r = vmj_id(&id)) || FAILED(r = j.Mark(root, NULL, NULL, &id)) || FAILED(r = j.Start(root, &calls, &j, &opt, &j.context))) { rc = vu_fail(err, errlen, VU_E_OTHER, "the Projected File System: error 0x%08lx (it needs an NTFS disk)", (unsigned long)r); goto out; }
     if (ready) ready(who);
     while (!(stop && *stop) && WaitForSingleObject(end, 250) == WAIT_TIMEOUT) ;
     InterlockedExchange(&j.closing, 1);                               /* nobody changes anything any more */

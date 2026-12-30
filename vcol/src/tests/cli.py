@@ -487,7 +487,7 @@ def packed(v):
     v("partitions", "append", "set.ptn.lku", "q", "q.csv")
     v("partitions", "pack", "set.ptn.lku", "p.vcol", code=DATA)
     v("partitions", "pack", "set.ptn.lku", code=USAGE)
-    one = [f for f in os.listdir(v.dir) if f.startswith("set-tables")][0]
+    one = [f for f in os.listdir(v.dir) if f.startswith("set-tables") and f.endswith(".vcol")][0]
     v("import", "p.csv", one, "-t", "new", code=FAIL)
     v("rm", one, "--drop", "-t", "p", "--yes", code=FAIL)
     v("mv", one, "p", "z", "--rename-table", code=FAIL)
