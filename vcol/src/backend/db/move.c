@@ -1,4 +1,4 @@
-/* move.c: another name for a file (db.h, vdb_move). What belongs to it by its name goes along: the programs and rights (.qvcol), the history (.vcol.hist), signatures (.sig).
+/* move.c: another name for a file (db.h, vdb_move). What belongs to it by its name goes along: the programs and rights (.qvcol), summaries and pages (.dvcol), the history (.vcol.hist), signatures (.sig).
  *
  * The programs come first: they are copied to the new name, then the data get it, then the old copy goes. So there is no moment, and no power cut, in which the data are somewhere without their rights.
  * What a stopped move leaves is the old or the new file, whole and with all that belongs to it, and perhaps second copies under the other name: the next move of the same file takes them over. */
@@ -27,7 +27,7 @@ static int mv_name(const char *from, const char *to, char *err, size_t errlen) {
  * names it moves right after them */
 static const char *const mv_beside[] = {".hist", ".hist.wal", ".sig"};
 #define MV_BESIDE 3
-static int mv_one(const char *a, const char *b) { V9Stat x, y; return !v9_stat(a, &x) && !v9_stat(b, &y) && x.st_ino && x.st_ino == y.st_ino && x.st_dev == y.st_dev; }      /* two names of the same bytes? */
+static int mv_one(const char *a, const char *b) { V9Stat x, y; return vcf_twins(a, b) || (!v9_stat(a, &x) && !v9_stat(b, &y) && x.st_ino && x.st_ino == y.st_ino && x.st_dev == y.st_dev); }      /* two names of the same bytes? */
 static int mv_there(const char *path, const char *end) { char *p = vu_join(path, end); V9Stat st; const int is = !v9_stat(p, &st); free(p); return is; }
 /* step 0: may the new names be taken? 1: second names, 2: the old names go, 3: the second names go again */
 static int mv_with(const char *path, const char *to, int step, char *err, size_t errlen) {
@@ -45,31 +45,35 @@ static int mv_with(const char *path, const char *to, int step, char *err, size_t
     }
     return rc;
 }
-/* the programs that are there already are those of a move that was stopped: the same bytes */
-static int mv_programs(const char *path, const char *to, char *err, size_t errlen) {
-    char *a = qv_path(path), *b = qv_path(to); V9Stat st; int rc = VU_OK;
-    if (v9_stat(b, &st)) rc = qv_copy(path, to, 1, err, errlen);
+/* programs and pages. What is there already is that of a move that was stopped: the same bytes */
+static int mv_programs(const char *path, const char *to, int pages, char *err, size_t errlen) {
+    char *a = pages ? dv_path(path) : qv_path(path), *b = pages ? dv_path(to) : qv_path(to); V9Stat st; int rc = VU_OK; const uint64_t room = pages ? DV_ROOM : QV_ROOM;
+    if (v9_stat(b, &st)) rc = (pages ? dv_copy : qv_copy)(path, to, 1, err, errlen);
     else {
-        uint64_t na = 0, nb = 0; char no[300]; uint8_t *x = v9_stat(a, &st) ? NULL : vd_slurp(a, QV_ROOM, &na, no, sizeof no), *y = vd_slurp(b, QV_ROOM, &nb, no, sizeof no);
+        uint64_t na = 0, nb = 0; char no[300]; uint8_t *x = v9_stat(a, &st) ? NULL : vd_slurp(a, room, &na, no, sizeof no), *y = vd_slurp(b, room, &nb, no, sizeof no);
         if (!x || !y || na != nb || memcmp(x, y, (size_t)na)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", b);
         free(x); free(y);
     }
     free(a); free(b); return rc;
 }
+static void mv_back(const char *p, const char *b) { V9Stat st; if (!v9_stat(p, &st)) v9_unlink(b); }
 /* nobody writes; the file is whole without its log */
 static int mv_held(const char *path, const char *to, char *err, size_t errlen) {
-    char *p = qv_path(path); W5Lock l = {-1, -1}; int rc = lock_name(p, &l, err, errlen) ? vu_classify(0, err) : VU_OK;      /* nor the programs */
+    char *p = qv_path(path), *g = dv_path(path), *p2 = qv_path(to), *g2 = dv_path(to); W5Lock l = {-1, -1}, m = {-1, -1}; int rc = lock_name(p, &l, err, errlen) || lock_name(g, &m, err, errlen) ? vu_classify(0, err) : VU_OK;      /* nor the programs and pages */
     if (!rc && !vt_alone(path)) rc = vu_fail(err, errlen, VU_E_BUSY, "%s: somebody reads it", path);      /* a writer under the new name would not see them */
-    if (!rc && !(rc = mv_with(path, to, 0, err, errlen)) && !(rc = mv_programs(path, to, err, errlen))) {
-        hst_close(path); (void)mv_with(path, to, 1, err, errlen);
-        if ((rc = mv_name(path, to, err, errlen))) { char *b = qv_path(to); V9Stat st; if (!v9_stat(p, &st)) v9_unlink(b); free(b); (void)mv_with(path, to, 3, NULL, 0); }
+    if (!rc && !(rc = mv_with(path, to, 0, err, errlen)) && !(rc = mv_programs(path, to, 0, err, errlen))) {
+        if ((rc = mv_programs(path, to, 1, err, errlen))) mv_back(p, p2);
         else {
-            v9_unlink(p);
-            (void)mv_with(path, to, 2, NULL, 0);
-            char *a = vu_dir_of(path), *b = vu_dir_of(to); v9_fsync_dir(b); if (strcmp(a, b)) v9_fsync_dir(a); free(a); free(b);
+            hst_close(path); (void)mv_with(path, to, 1, err, errlen);
+            if ((rc = mv_name(path, to, err, errlen))) { mv_back(p, p2); mv_back(g, g2); (void)mv_with(path, to, 3, NULL, 0); }
+            else {
+                v9_unlink(p); v9_unlink(g);
+                (void)mv_with(path, to, 2, NULL, 0);
+                char *a = vu_dir_of(path), *b = vu_dir_of(to); v9_fsync_dir(b); if (strcmp(a, b)) v9_fsync_dir(a); free(a); free(b);
+            }
         }
     }
-    w5box_unlock(&l); free(p); return rc;
+    w5box_unlock(&m); w5box_unlock(&l); free(p); free(g); free(p2); free(g2); return rc;
 }
 static int mv_go(const char *path, const char *to, char *err, size_t errlen) {
     VU_ERR; VHead h; V9Stat st, was; char e[300];

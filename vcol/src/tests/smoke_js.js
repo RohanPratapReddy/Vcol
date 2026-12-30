@@ -121,9 +121,14 @@ async function tasks() {
   await v.tables('add', at('many.vcol'), { table: 'A', rows: [{ id: 3 }] });
   assert.deepEqual(await v.tables('list', at('many.vcol')), { tables: [{ name: 'a', id: 0, rows: 2 }, { name: 'A', id: 1, rows: 1 }], named: true });
   assert.deepEqual(await v.history('state', at('many.vcol')), { on: false, exists: false });
+  assert.deepEqual((await v.dataset('save', at('many.vcol'), { revision: 0, objects: [{ number: 0, kind: 'input', name: 'rate', text: { value: 1.5 } }] })).numbers, [1]);
+  assert.equal((await v.dataset('get', at('many.vcol'), { number: 1 })).text.value, 1.5); await assert.rejects(v.dataset('drop', at('many.vcol'), { revision: 0, numbers: [1] }));
   assert.equal((await v.history('on', at('many.vcol'), { most: 300 })).index_bytes, 2);
   assert.equal((await v.history('list', at('many.vcol'))).entries[0].how, 'switched on');
   assert.equal((await v.history('off', at('many.vcol'))).on, false);
+  assert.ok((await v.config('list', at('many.vcol'))).files.length >= 2); assert.equal((await v.config('check', at('many.vcol'))).wrong, 0);
+  await v.pack('pack', { what: [at('many.vcol')], to: at('many.pkg.vcol') }); assert.equal((await v.pack('check', { path: at('many.pkg.vcol') })).wrong, 0);
+  assert.equal((await v.nested('info', { path: at('many.pkg.vcol') })).use, 'package'); assert.equal((await v.nested('verify', { path: at('many.pkg.vcol') })).wrong.length, 0);
   await v.partitions('write', at('s.ptn.lku'), { table: 't', rows: [{ id: 1, x: 'a' }, { id: 2, x: 'b' }, { id: 3, x: 'c' }], split: { rows: 2 }, columnSets: [['id']] });
   assert.deepEqual((await v.partitions('read', at('s.ptn.lku'), { table: 't', ids: [2, 0] })).data, [{ id: 3, x: 'c' }, { id: 1, x: 'a' }]);
   await assert.rejects(v.blocks({ do: 'run', steps: [{ do: 'nothing' }], table: 'a' }, at('d.vcol')));

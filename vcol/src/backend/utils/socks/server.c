@@ -104,11 +104,11 @@ static void vso_entry(WJBuf *o, const char *rel, size_t nrel, const char *name, 
     vu_s(o, "}");
     free(p.p);
 }
-/* the database of a file that stands beside one (its log, its programs); NULL: it is none of those. free it */
+/* the database of a file that stands beside one (its log, its programs, its pages); NULL: it is none of those. free it */
 static char *vso_base(const char *path) {
     const size_t n = strlen(path);
     char *p = vu_dup(path, n);
-    if (n > 6 && !strcmp(p + n - 6, ".qvcol")) { memcpy(p + n - 6, ".vcol", 6); return p; }
+    if (n > 6 && (!strcmp(p + n - 6, ".qvcol") || !strcmp(p + n - 6, ".dvcol"))) { memcpy(p + n - 6, ".vcol", 6); return p; }
     for (char *q = strstr(p, ".vcol"); q; q = strstr(q + 1, ".vcol")) if (q[5] == '.' && !strchr(q, '/') && !strchr(q, '\\')) { q[5] = 0; return p; }
     free(p);
     return NULL;
@@ -130,7 +130,7 @@ static int vso_on_list(VsoTalk *t, char *err, size_t errlen) {
     int rc = vso_path(t->may.root, rel, nrel, 1, &dir, err, errlen), some = 0;
     if (!rc && nrel && !vso_sees(t, dir, 1)) { free(dir); rc = vu_fail(err, errlen, VU_E_PERM, "this user has no rights there"); }
     if (rc) return VSO_TOLD(rc);
-    const int64_t n = sys_names(dir, &name);
+    const int64_t n = vcf_names(dir, &name);
     if (n < 0) { rc = VU_SYS(dir); free(dir); return VSO_TOLD(rc); }
     vu_s(&o, "[");
     for (int64_t k = 0; k < n; k++) {

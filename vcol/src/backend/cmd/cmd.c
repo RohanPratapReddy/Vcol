@@ -10,7 +10,7 @@
 #include "print.c"
 #include "file.c"
 static const char *c_mounted(const char *s) { for (uint32_t k = 0; k < c_nmounts; k++) if (!strcmp(c_mounts[k].real, s)) return c_mounts[k].name; return NULL; }
-static const char *c_alias(const char *s) { const char *m = c_mounted(s); return m ? m : c_ver_path(s); }      /* a sealed file that is read through its seal, or a version (sales.vcol@dev) */
+static const char *c_alias(const char *s) { const char *m = c_mounted(s); return m || (m = c_ver_path(s)) || (m = c_in_path(s)) ? m : c_pkg_path(s); }      /* a sealed file that is read through its seal, or a version (sales.vcol@dev) */
 #include "open.c"
 #include "look.c"
 #include "archive.c"
@@ -19,6 +19,10 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "sets.c"
 #include "tables.c"
 #include "hist.c"
+#include "pages.c"
+#include "config.c"
+#include "pkg.c"
+#include "nested.c"
 #include "more.c"
 #include "dbs.c"
 #include "history.c"
@@ -93,7 +97,7 @@ static const COpt co_cat[] = {O_TABLE, O_COLS, O_WHERE, {'n', "number", CO_FLAG,
     co_versions[] = {O_TABLE, O_LIMIT('n'), {0, "drop-before", CO_NUM, "VERSION", "delete the versions below it"}, {0, "pack", CO_FLAG, NULL, "store them smaller"}, {0, "scopes", CO_FLAG, NULL, "their scopes"}, O_END},
 #define O_KEY(help) {'k', "key", CO_TEXT, "FILE", help}
 #define O_SECRET {0, "secret-file", CO_TEXT, "FILE", "the secret: 32 bytes, or 64 hex digits"}
-    co_verify[] = {O_TABLE, {0, "untrusted", CO_FLAG, NULL, "as a file from somebody else"}, {0, "key", CO_TEXT, "FILE", "it must be signed with this public key"}, O_SECRET, O_END},
+    co_verify[] = {O_TABLE, {0, "deep", CO_FLAG, NULL, "all Vcol files in it too, in cells, archives, file systems and packages"}, {0, "untrusted", CO_FLAG, NULL, "as a file from somebody else"}, {0, "key", CO_TEXT, "FILE", "it must be signed with this public key"}, O_SECRET, O_END},
     co_repair[] = {{0, "fix", CO_FLAG, NULL, "change the file; without it only what is wrong is said"}, {0, "backup", CO_TEXT, "FILE", "a copy before the change"}, {0, "protect", CO_NUM, "PERCENT", "add correction data, 1 to 50 percent"},
         {0, "rescue", CO_FLAG, NULL, "list what unfinished writes left, saved in FILE.rescue-N.vcol.part"}, {0, "add", CO_NUM, "N", "with --rescue: append the rows of number N of that list to FILE"}, O_END},
     co_keygen[] = {{0, "secret", CO_FLAG, NULL, "a secret for seal, not a pair of keys"}, {0, "pq", CO_FLAG, NULL, "keys for seal, check and unseal (ML-DSA and ML-KEM)"}, {0, "strong", CO_FLAG, NULL, "--pq: the larger ones, ML-DSA-87 and ML-KEM-1024"}, O_PASSWORD, O_END},
@@ -128,6 +132,11 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
     co_version[] = {{0, "all", CO_FLAG, NULL, "also what this build can do"}, O_END};
 static const COpt co_hist[] = {{0, "most", CO_NUM, "N", "with on: keep at most N entries, the oldest go (0: no limit; without it 65536)"}, {'t', "table", CO_TEXT, "NAME", "only what touched this table"}, {0, "kind", CO_TEXT, "WORD", "only this kind of change: append, update, delete, create, drop, backup .."}, {0, "who", CO_TEXT, "NAME", "only of this person"},
     {0, "from", CO_TEXT, "TIME", "not older than this (UTC)"}, {0, "to", CO_TEXT, "TIME", "not newer than this (UTC)"}, {0, "limit", CO_NUM, "N", "so many entries (100)"}, {0, "skip", CO_NUM, "N", "without the newest N"}, O_END};
+static const COpt co_pkg[] = {{0, "part", CO_TEXT, "SIZE", "in parts of this size: 100M, 4G. NAME-1-of-n.pkg.vcol"}, {0, "logs", CO_FLAG, NULL, "also the logs of this account, whole; they say who did what"}, {0, "log", CO_TEXT, "FILE", "this log or audit trail; may be given more than once"},
+    {0, "all-logs", CO_FLAG, NULL, "logs and crash reports"}, {0, "no-history", CO_FLAG, NULL, "without the histories"}, {0, "no-versions", CO_FLAG, NULL, "without the versions"}, {0, "repair", CO_NUM, "PCT", "repair bytes, 0 to 50 percent (5)"},
+    {0, "as", CO_TEXT, "NAME", "unpack: the file and all that belongs to it get this name"}, O_STRANGER, O_END};
+static const COpt co_config[] = {{0, "replace", CO_FLAG, NULL, "take: also in place of a different one that is in there"}, O_END};
+static const COpt co_pages[] = {{0, "check", CO_FLAG, NULL, "what is wrong with them: columns and tables that are gone, mistakes in formulas. 1 when something does not work"}, O_END};
 static const COpt co_tables[] = {O_END}, co_unpack[] = {{'t', "table", CO_TEXT, "A,B", "only these tables"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "force", CO_FLAG, NULL, "replace files that exist"}, O_END};
 static const COpt co_pack[] = {{'t', "table", CO_TEXT, "NAME", "only this table of a FILE with several"}, {0, "db", CO_TEXT, "NAME", "this database of a database file (main)"},
         {0, "append", CO_FLAG, NULL, "the file is there: more tables for it"}, {0, "level", CO_NUM, "N", "level of zstd"}, O_FORCE, O_END};
@@ -165,6 +174,9 @@ static const CCmd c_cmds[] = {
     {"step", "Query", "FILE [STATE]", "state machines: what comes next in this state", "vcol step orders.vcol -c machine --row 3 waiting --event paid\nEvery transition that fits, in the order of trying; the first one whose guard says yes is the one.\nNothing is called: guards and actions are names. Without STATE: the start. Without a reason: transitions that need none.", co_step, 1, 2, 0, c_step},
     {"append", "Change", "FILE [SOURCE...]", "add rows from CSV, JSON lines, .vcol or standard input", NULL, co_append, 1, ANY, CF_CHANGES, c_append},
     {"paste", "Change", "FILE SOURCE", "add columns from CSV or JSON lines, row by row", NULL, co_paste, 2, 2, CF_CHANGES, c_paste},
+    {"edit", "Change", "FILE::PLACE COMMAND...", "change a file that lies in another one", "Takes a copy out, runs the command on it (its file is left out, or written as {}) and puts it back whole, when nobody changed it meanwhile.\n"
+        "  vcol edit 'big.vcol::files.data[7]' set total=5 -w \"id = 7\"\n  vcol edit 'backup.vcol::2026/sales.vcol' rm -w \"year < 2020\"\n"
+        "Reading needs no edit: vcol cat 'big.vcol::files.data[7]::orders'", co_none, 2, ANY, CF_CHANGES | CF_RAW, c_edit},
     {"set", "Change", "FILE COLUMN=VALUE...", "change values; COLUMN:=null makes nulls", "vcol set shop.vcol -t orders state=sent -w \"id = 7\"", co_set, 2, ANY, CF_CHANGES, c_set},
     {"rm", "Change", "FILE", "delete rows, columns or a table, never the file", NULL, co_rm, 1, 1, CF_CHANGES, c_rm},
     {"mv", "Change", "FILE [OLD] NEW", "another name for the file, or for a column, a table or a database in it", "vcol mv shop.vcol store.vcol: its programs and rights (.qvcol), its history and its signatures go along.", co_mv, 2, 3, CF_CHANGES, c_mv},
@@ -273,7 +285,24 @@ static const CCmd c_cmds[] = {
         "  vcol net ping   host\n\n"
         "All but serve need --key and --server. Send files (u) only to and from people whose files you would open: they are read there as your own are.\n"
         "The way the two sides meet is our own and was not examined by others yet: keep it behind a VPN or a firewall when it matters.", co_net, 1, 5, CF_CHANGES, c_net},
-    {"history", "Look", "FILE [on|off|state|list]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept beside the file, in FILE.hist, and never inside it.", co_hist, 1, 2, 0, c_hist},
+    {"history", "Look", "FILE [on|off|state|list]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.", co_hist, 1, 2, 0, c_hist},
+    {"config", "Look", "[WHAT] [FOLDER|NAME] [FILE]", "what lies in the Config.vcol of a folder", "Config.vcol holds what belongs to the data beside it: programs, pages, histories, lookup files, signatures and notes. Vcol reads and writes it by itself.\n\n"
+        "  vcol config                             what is in it, and which data each file belongs to\n"
+        "  vcol config check data                  the checks of each kind; 1 when something is wrong\n"
+        "  vcol config out  sales.qvcol copy.qvcol a copy as a file of its own\n"
+        "  vcol config take sales.qvcol            what lies beside the data goes in (--replace: also over a different one)\n"
+        "  vcol config drop sales.qvcol            removes it\n"
+        "  vcol config tidy                        closes the holes", co_config, 0, 3, CF_CHANGES, c_config},
+    {"pkg", "Convert", "[list|check|unpack|join] FILE...", "data and all that belongs to them as one file, to send or keep", "A package holds the data, from Config.vcol what belongs to them (programs, pages, history), their versions, and logs if you say so. It is never changed.\n\n"
+        "  vcol pkg sales.vcol                     makes sales.pkg.vcol. Others can go on working meanwhile\n"
+        "  vcol pkg data -o march.pkg.vcol         a folder: all Vcol files in it and below\n"
+        "  vcol pkg big.vcol --part 2G             big-1-of-4.pkg.vcol ..; all parts in one folder are read as one\n"
+        "  vcol pkg list march.pkg.vcol            what is in it, and which state of the data\n"
+        "  vcol pkg check march.pkg.vcol           every byte; 1 when something is wrong\n"
+        "  vcol pkg unpack march.pkg.vcol [FOLDER] checks all of it first, and writes over nothing\n"
+        "  vcol pkg join big-1-of-4.pkg.vcol big.pkg.vcol\n\n"
+        "A package with one file can be read like that file: vcol head sales.pkg.vcol. Nothing in a package runs; its programs have to be approved after unpacking.", co_pkg, 1, 1000, CF_FILES, c_pkg},
+    {"pages", "Look", "FILE", "its summaries, inputs, sheets and pages", "They lie in Config.vcol, as NAME.dvcol, and go along with cp, mv and backup.\nvcol pages shop.vcol --check", co_pages, 1, 1, 0, c_pages},
     {"tables", "Look", "FILE", "the tables of a file and how many rows they have", "A plain .vcol file can hold several tables, a database file as well. -t NAME says which one a command means.", co_tables, 1, 1, CF_FILES, c_tables_of},
     {"pack", "Convert", "NEW.vcol [NAME=]FILE...", "several files as one plain file with a table for each", "FILE: a .vcol file. It gives all its tables; a table is called like its file, or NAME.\nvcol import data.csv all.vcol -t NAME adds a table from another kind of file, vcol rm all.vcol --drop -t NAME takes one out.", co_pack, 2, ANY, CF_CHANGES, c_pack},
     {"unpack", "Convert", "FILE FOLDER", "every table of a plain file as a file of its own", NULL, co_unpack, 2, 2, CF_CHANGES, c_unpack},
@@ -314,6 +343,10 @@ static const CCmd *c_nth(size_t k) {
     return k < sizeof c_cmds / sizeof *c_cmds ? &c_cmds[k] : NULL;
 }
 static const CCmd *c_cmd(const char *name) { const CCmd *c; for (size_t k = 0; (c = c_nth(k)); k++) if (!strcmp(c->name, name)) return c; return NULL; }
+static int c_cmd_changes(void) {
+    if (c_name && !strcmp(c_name, "query")) return 0;                  /* what it changes is refused where the file is written */
+    const CCmd *c = c_name ? c_cmd(c_name) : NULL; return !c || c->flags & CF_CHANGES;
+}
 
 /* ================================================================ help */
 
@@ -414,6 +447,8 @@ static int c_run(CArgs *a) {
         memmove(a->v + k, a->v + k + 1, (--a->nv - k) * sizeof *a->v);
         break;
     }
+    static const char *const kept[] = {"list", "check", "unpack", "join"}; int packs = a->cmd->run == c_pkg && a->n; for (int k = 0; k < 4 && packs; k++) packs = strcmp(kept[k], a->pos[0]) || (a->n < 2 && vu_exists(a->pos[0]) == 1);
+    if (packs) for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "output")) { c_pkg_to = a->v[k].val; memmove(a->v + k, a->v + k + 1, (--a->nv - k) * sizeof *a->v); break; }      /* the package itself */
     int rc, r = c_dest_open(a, &d);
     if (r) return r;
     if (c_has(a, "metrics")) {                                         /* the library counts while its log runs; VCOL_LOG may have started it */
@@ -422,7 +457,7 @@ static int c_run(CArgs *a) {
         l.size = sizeof l; l.no_output = 1; l.sync = 1;
         if ((r = vcol_log_init(&l, err, sizeof err)) && r != VU_E_EXISTS) c_note("--metrics: %s", err);
     }
-    const int help = c_has(a, "help");
+    const int help = c_has(a, "help"), strange = c_in_strange; for (uint32_t k = 0; k < a->nv; k++) if (!strcmp(a->v[k].o->name, "untrusted")) c_in_strange = 1;
     int seals = 0;
     for (uint32_t k = 0; k < a->nv; k++) seals |= !strncmp(a->v[k].o->name, "seal-", 5);
     const int change = c_has(a, "seal-change"), around = seals && (change || ((a->cmd->flags & CF_CHANGES) && !c_has(a, "untrusted")));
@@ -434,6 +469,10 @@ static int c_run(CArgs *a) {
     c_forget(c_pw_once); c_pw_once = NULL;
     c_seal_done();
     c_ver_done();
+    if (rc && c_in_refused) rc = c_in_refused;
+    c_in_refused = 0;
+    if (!c_name || strcmp(c_name, "edit")) c_in_done();
+    c_pkg_done();
     c_keys_free(&c_sealers);
     if (!help && rc == CX_OK) for (uint32_t k = 0; k < a->nv; k++) {       /* what was asked for and not done is said, also with --quiet */
         const char *n = a->v[k].o->name;
@@ -442,6 +481,7 @@ static int c_run(CArgs *a) {
         else if (!a->v[k].seen) { fprintf(stderr, "vcol %s: --%s was not used: this is the answer for the whole file\n", a->cmd->name, n); if (rc < CX_USAGE) rc = CX_USAGE; }
     }
     if (c_has(a, "metrics")) { WJBuf b = {NULL, 0, 0}; vcol_log_metrics(1, &b); fflush(stdout); fwrite(b.p, 1, (size_t)b.n, stderr); free(b.p); }
+    c_in_strange = strange;
     return c_dest_close(&d, rc);
 }
 /* where this program is, for the locked process: --untrusted starts it again. Not known: files that are not in the safe class are refused then */

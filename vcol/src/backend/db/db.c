@@ -1192,6 +1192,7 @@ static int vt_take_lock(const char *file, W5Lock *l, char *err, size_t errlen) {
     int rc = lock_writers(file, vt_wait_ms ? vt_wait_ms : LOCK_MS, &l->mutex);
     if (!rc) { const int m = vun_mend(file, err, errlen); if (m < 0) w5box_unlock(l); return m < 0 ? m : VU_OK; }
     l->mutex = -1;
+    if (rc == LK_SYS && vfi_is(file)) return vu_fail(err, errlen, VU_E_PERM, "%s lies in another file: here it is only read", file);
     if (rc == LK_SYS) return VU_SYS(file);
     return rc == LK_BUSY ? vu_fail(err, errlen, VU_E_BUSY, "another writer is changing this file") : vu_fail(err, errlen, VU_E_OTHER, "waiting for another writer was cancelled");
 }
@@ -1475,7 +1476,7 @@ static int vt_publish_now(VTx *x, int close_wal, char *err, size_t errlen) {
         r->ngone = m;
     }
     uint64_t salt = 0, was = r->salt;
-    if ((r->flags & 1) && !close_wal) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
+    if ((r->flags & 1) && !close_wal && !cln_whole) { while (!salt) if (v9_random_bytes(&salt, 8)) { rc = vu_fail(err, errlen, VU_E_OTHER, "no random bytes"); goto bad; } if ((rc = vwl_make(x->file, r, salt, err, errlen))) goto bad; }
     r->salt = salt;
     if (x->live && x->live->wal >= 0) { was = 1; if (r->walfd < 0) { r->walfd = x->live->wal; x->live->wal = -1; } }      /* the log of the state before goes now */
     v9_heed.file = news || done ? x->file : NULL; v9_heed.again = done;      /* without news only bytes are moved */
@@ -2619,7 +2620,7 @@ static int vt_values_come(VTx *x, VrDb *d, VrTab *t, const VRules *r, const W5In
 }
 
 static int vt_structured(const char *type) {
-    static const char *const other[] = {"json", "yaml", "table", "vector", "matrix", "tensor", "image", "video", "audio", "av", "struct", "complex"};
+    static const char *const other[] = {"json", "yaml", "table", "vector", "matrix", "tensor", "image", "video", "audio", "av", "struct", "complex", "vcol"};
     for (size_t k = 0; k < sizeof other / sizeof *other; k++) if (!strcmp(type, other[k])) return 0;
     return 1;
 }
@@ -3313,7 +3314,7 @@ static int vr_repair(const char *path, int fix, const char *backup, char *status
         if (bad < 0) { rc = -1; goto out; }
         if (bad && !fix) { snprintf(status, slen, "repairable (header)"); goto out; }
         if (bad) {
-            if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) { rc = -1; goto out; }
+            if (backup && vu_copy_as(path, backup, VU_CREATE, 0, err, errlen)) { rc = -1; goto out; }
             if (vr_mend(path, 1, err, errlen) < 0) { rc = -1; goto out; }
             if (!vr_verify(path, NULL, NULL, NULL, e, sizeof e)) { snprintf(status, slen, "repaired (header)"); goto out; }
             backup = NULL;
@@ -3325,7 +3326,7 @@ static int vr_repair(const char *path, int fix, const char *backup, char *status
             if (vr_verify(path, NULL, NULL, NULL, e, sizeof e)) { snprintf(status, slen, "unrecoverable: %.200s. It is sealed: only a copy can help, or take the seal off (vcol unseal --force) and repair it then", e); goto out; }
             *cut = kept;
             if (!fix) { snprintf(status, slen, "repairable"); goto out; }
-            if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) { rc = -1; goto out; }
+            if (backup && vu_copy_as(path, backup, VU_CREATE, 0, err, errlen)) { rc = -1; goto out; }
             int w = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
             if (w < 0 || v9_ftruncate(w, kept) || v9_fsync(w)) rc = VU_SYS(path);
             if (w >= 0) v9_close_fd(w);
@@ -3351,7 +3352,7 @@ static int vr_repair(const char *path, int fix, const char *backup, char *status
     if (!found) { snprintf(status, slen, "unrecoverable: %.200s", e); goto out; }
     *cut = found;
     if (!fix) { snprintf(status, slen, "repairable"); goto out; }
-    if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) { rc = -1; goto out; }
+    if (backup && vu_copy_as(path, backup, VU_CREATE, 0, err, errlen)) { rc = -1; goto out; }
     {
         int w = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY);
         char *part = NULL;
@@ -3422,7 +3423,6 @@ static void rg_cap_drop(struct RgCap *c);
 static const char *rg_cap_who(const struct Vdb *d);
 static int rg_there(Vdb *d, const char *db);
 static int qv_bring(Vdb *d, const char *from, const char *name, const char *to, int what, char *err, size_t errlen);
-static int qv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
 static void tg_forget(Vdb *d);
 static int tr_begin(Vdb *d, char *err, size_t errlen);
 static int tr_commit(Vdb *d, char *err, size_t errlen);
@@ -4682,7 +4682,7 @@ int64_t vdb_verify(Vdb *d, const char *table, WJBuf *rep, char *err, size_t errl
 /* ---- changes */
 
 /* files of pictures, films and sounds: the code of the type, or 0 */
-static int so_media(const char *type) { return !strcmp(type, "image") ? 0xE1 : !strcmp(type, "video") ? 0xE2 : !strcmp(type, "audio") ? 0xE3 : 0; }
+static int so_media(const char *type) { return !strcmp(type, "image") ? 0xE1 : !strcmp(type, "video") ? 0xE2 : !strcmp(type, "audio") ? 0xE3 : !strcmp(type, "vcol") ? W5T_VCOL : 0; }
 /* types whose values commands give as JSON, beside those of form_is */
 static int so_nested(const char *type) { return !strcmp(type, "tree") || !strcmp(type, "graph") || !strcmp(type, "machine") || !strcmp(type, "matrix") || !strcmp(type, "tensor"); }
 static void so_empty(const VuField *f, W5In *o, W5Keep *keep) {      /* a column without rows */
@@ -5715,13 +5715,13 @@ static int vr_copy(const char *src, const char *dst, char *err, size_t errlen) {
     return rc;
 }
 static int vr_waits(const char *file, char *err, size_t errlen) { VReg *r = vr_look(file, err, errlen); int w = r ? r->salt != 0 : vu_classify(0, err); vr_free(r); return w; }
-static int vdb_backup_go(const char *path, const char *dst, char *err, size_t errlen) {
+static int vdb_backup_go(const char *path, const char *dst, int with, char *err, size_t errlen) {      /* with: also its programs and its pages */
     VU_ERR;
     vt_code = 0;
     if (!path || !dst || vt_is(path) || vt_is(dst)) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (may_go(path, VCOL_MAY_READ, err, errlen)) return VU_E_PERM;
     VuStage g;
-    if (qv_copy(path, dst, 0, err, errlen)) return VU_E_EXISTS;
+    if (with && (qv_copy(path, dst, 0, err, errlen) || dv_copy(path, dst, 0, err, errlen))) return VU_E_EXISTS;
     int rfd = vt_readers(path);                                      /* nothing that this state names is overwritten meanwhile */
     VReg *r = vr_load(path, 0, err, errlen);
     int rc = r ? vu_stage_open(dst, &g, err, errlen) : vu_classify(0, err);
@@ -5729,7 +5729,7 @@ static int vdb_backup_go(const char *path, const char *dst, char *err, size_t er
         rc = vr_build(r, NULL, g.tmp, err, errlen);
         if (!rc) rc = cln_stage(g.tmp, err, errlen);                 /* deleted and replaced values do not leave with a backup, whatever others do with the file meanwhile */
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
-        if (!rc) rc = qv_copy(path, dst, 1, err, errlen);
+        if (!rc && with && !(rc = qv_copy(path, dst, 1, err, errlen))) rc = dv_copy(path, dst, 1, err, errlen);
     }
     vr_free(r);
     if (rfd >= 0) v9_close_fd(rfd);
@@ -5737,7 +5737,7 @@ static int vdb_backup_go(const char *path, const char *dst, char *err, size_t er
 }
 int vdb_backup(const char *path, const char *dst, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(-1, VCOL_SUB_DB, err, errlen);
-    int rc_ = vdb_backup_go(path, dst, err, errlen);
+    int rc_ = vdb_backup_go(path, dst, 1, err, errlen);
     if (!rc_) { char e_[300]; if (vhs_note(path, 8192 /* VHS_BACKUP */, e_, sizeof e_)) VCOL_LOG_WARN(VCOL_SUB_DB, "history: %s", e_); }
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
@@ -6466,7 +6466,8 @@ static int vdb_import_go(const char *dump, const char *dst, const VdbConvert *o,
 }
 int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_IMPORT, VCOL_SUB_IMPORT, err, errlen);
-    int rc_ = vdb_import_go(dump, dst, o, report, err, errlen);
+    int rc_ = vcol_name_free(dst, err, errlen);
+    if (!rc_) rc_ = vdb_import_go(dump, dst, o, report, err, errlen);
     VLOG_DONE(c_, rc_, dst, 0);
     return rc_;
 }
@@ -6557,7 +6558,7 @@ static int vdb_export_go(const char *src, const char *dump, const VdbConvert *o,
     } else if (!rc && !vr_is(src)) {                                 /* a plain file: a copy of it becomes a database for a moment */
         char *x = vu_join(to, "-src"), *stem = vd_stem(src);
         own = tmp_name(x, "stage");
-        rc = own ? vu_copy(src, own, VU_CREATE, err, errlen) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        rc = own ? vu_copy_as(src, own, VU_CREATE, 0, err, errlen) : vu_fail(err, errlen, VU_E_IO, "no random bytes");
         if (!rc) rc = vdb_init(own, NULL, err, errlen);
         if (!rc) { VdbOpt w = {0}; Vdb *v = NULL; char *was = vd_stem(own); if (!pt_named(src) && !(rc = vdb_open(own, &w, &v, err, errlen))) { if (strcmp(was, stem)) rc = vdb_rename(v, was, stem, err, errlen); char e[200]; vdb_close(v, e, sizeof e); } free(was); }
         free(x); free(stem);

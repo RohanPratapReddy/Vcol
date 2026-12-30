@@ -21,7 +21,9 @@ const LATER: u8 = 16;
 const DATABASE: u8 = 32;
 const LOG: u8 = 64;
 /// Byte 53: 0 is a file of data.
-const PROGRAMS: u8 = 1;
+pub(crate) const PROGRAMS: u8 = 1;
+/// NAME.dvcol: descriptions, summaries and pages.
+pub(crate) const DATASET: u8 = 3;
 /// A database file inside: NAME.vcol.hist. What stands from 54 on is about the history.
 const HISTORY: u8 = 2;
 const HIST_WIDTH: usize = 54;
@@ -46,6 +48,9 @@ pub(crate) fn check(h: &[u8]) -> Result<()> {
     need!(s != 0, unsupported("written before the 256-byte header: export it with the program that wrote it"));
     need!(s & ALWAYS != 0 && s < 32, bad("header", "byte 51"));
     need!(p[SORT] != PROGRAMS, unsupported("a file of programs and rights (.qvcol), not one of data"));
+    need!(p[SORT] != DATASET, unsupported("a file of summaries and pages (.dvcol), not one of data"));
+    need!(p[SORT] != 4, unsupported("a file of settings (Config.vcol), not one of data"));
+    need!(p[SORT] != 5 && p[SORT] != 6, unsupported("a package or a part of one (.pkg.vcol), not a file of data"));
     if p[SORT] == HISTORY {
         need!(f == DATABASE && s == ALWAYS | GROWS, bad("header", "a history is a database file that grows, and nothing else"));
         return history(p);
@@ -72,12 +77,13 @@ fn history(p: &[u8]) -> Result<()> {
     zero(&p[SIZE..SIZE + 8], "S3: a file that grows gives no size")?;
     zero(&p[HIST_END..PLACES], "S16: header")
 }
-/// The form of the first bytes of a file of programs: nothing of what a file of data may be, and all is allowed.
-pub(crate) fn programs(h: &[u8]) -> Result<()> {
+/// The form of the first bytes of a file with a list of objects, `sort` in byte 53: nothing of what a file of data may be, and all is allowed.
+pub(crate) fn objects(h: &[u8], sort: u8) -> Result<()> {
     let p = slice(h, 0, LEN as u64)?;
     need!(&p[..34] == HDR_MAGIC, Error::BadMagic { expected: "the first line of a vcol file" });
     need!(&p[34..50] == HDR_VERSION, Error::BadVersion { found: printable(&String::from_utf8_lossy(&p[34..50])) });
-    need!(p[50..56] == [0, ALWAYS, 0xFF, PROGRAMS, 0, 0], bad("header", "it does not say that this is a file of programs"));
+    let what = if sort == PROGRAMS { "it does not say that this is a file of programs" } else { "it does not say that this is a file of summaries and pages" };
+    need!(p[50..56] == [0, ALWAYS, 0xFF, sort, 0, 0], bad("header", what));
     Ok(())
 }
 /// Whether these are the first bytes of a Vcol file.
@@ -98,7 +104,7 @@ pub(crate) fn encrypted(h: &[u8]) -> u8 {
 /// What stands outside of the digest, of signatures and of seals: size, digest, places of the repair bytes and salt. `h` may be longer or shorter than a prefix.
 pub(crate) fn blank(h: &mut [u8]) {
     let data = is(h);
-    if !data && programs(h).is_err() {
+    if !data && objects(h, PROGRAMS).is_err() && objects(h, DATASET).is_err() {
         return;
     }
     let salt = if data && more(h) > 0 { LEN..LEN + 32 } else { 0..0 };
@@ -183,6 +189,7 @@ fn type_bit(t: u32, set: bool) -> Option<usize> {
         return Some(NAMED[(t - 0xE1) as usize].into());
     }
     match (t, t >> 4) {
+        (0xF3, _) => Some(32),
         (0x99, _) => Some(8),
         (0x43, _) if set => Some(25),
         (_, 3) => Some(3),
@@ -233,10 +240,10 @@ pub(crate) fn sealed(file: &[u8], size: u64) -> Vec<u8> {
     resize(&mut h, size);
     h
 }
-/// The prefix of a new file of programs, without its digest and size.
+/// The prefix of a new file with a list of objects, without its digest and size.
 #[cfg(any(test, feature = "writer"))]
-pub(crate) fn new_programs(objects: u64, kinds: &[u8; 32], list: &[u8], contents: &[u8]) -> Vec<u8> {
-    let mut h = [&HDR_MAGIC[..], &HDR_VERSION[..], &[0, ALWAYS, 0xFF, PROGRAMS, 0, 0], kinds].concat();
+pub(crate) fn new_objects(sort: u8, objects: u64, kinds: &[u8; 32], list: &[u8], contents: &[u8]) -> Vec<u8> {
+    let mut h = [&HDR_MAGIC[..], &HDR_VERSION[..], &[0, ALWAYS, 0xFF, sort, 0, 0], kinds].concat();
     h.resize(LEN, 0);
     h[96..104].copy_from_slice(&objects.to_le_bytes());
     h[144..176].copy_from_slice(list);

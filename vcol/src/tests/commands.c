@@ -2,6 +2,7 @@
  * sql [folder] [-v] [-f commands.sql: runs these, one a line, and shows the answers] */
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
+#include "companion.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,7 +176,9 @@ static void conf(const char *name) {
 static void want(const char *what, int rc, const char *is, const char *part) { done++; if (part[0] == '!' ? rc && strstr(is, part + 1) : !rc && strstr(is, part)) return; bad++; printf("NO  %s: %d %s\n    wanted %s\n", what, rc, is, part); }
 static Vdb *again(Vdb *d, const char *p, const VdbOpt *o) { char err[600] = ""; if (d) vdb_close(d, err, sizeof err); d = NULL; if (vdb_open(p, o, &d, err, sizeof err) || vdb_use(d, "main", err, sizeof err)) { printf("cannot open: %s\n", err); exit(1); } return d; }
 static void swap_file(const char *a, const char *b, int flip) {       /* a -> b; flip: with one byte changed */
-    FILE *f = fopen(a, "rb"), *g = fopen(b, "wb"); int c; long n = 0; while (f && g && (c = fgetc(f)) != EOF) fputc(flip && ++n == flip ? c ^ 1 : c, g); if (f) fclose(f); if (g) fclose(g);
+    size_t n; uint8_t *x = co_slurp(a, &n); if (x && flip > 0 && (size_t)flip <= n) x[flip - 1] ^= 1;
+    if (x) co_spill(b, x, n);
+    free(x);
 }
 static int steps = -1;                                                /* how many more, -1: all */
 static int step(void *who, Vdb *d) { char e[200]; if (steps >= 0 && !steps--) return 1; vdb_code_state(d, (WJBuf *)who, e, sizeof e); wjb_put((WJBuf *)who, "\n", 1); return 0; }
@@ -236,8 +239,8 @@ static Vdb *programs(Vdb *d, const char *p, const VdbOpt *o) {
     /* damaged, exchanged, gone */
     char text[1200]; swap_file(q, keep, 0);
     for (int k = 1; k < 400; k += 37) { swap_file(keep, q, k); d = again(d, p, o); snprintf(text, sizeof text, "byte %d", k); a = answer(d, "SELECT one()"); done++; if (strcmp(a, "3")) { bad++; printf("NO  %s: %s\n", text, a); } free(a); }      /* its repair bytes put it right; more damage than that: programs.c */
-    swap_file(keep, q, 0); is(d, "SELECT one()", "3"); unlink(q); is(d, "DELETE FROM p", "!their file is missing"); is(d, "SELECT one()", "!there is no function"); is(d, "SELECT count(*) FROM p", "1"); swap_file(keep, q, 0); is(d, "DROP TRIGGER pt", "+0"); is(d, "DROP TRIGGER pa", "+0"); is(d, "DROP TRIGGER ps", "+0"); unlink(q); is(d, "DELETE FROM p", "+1"); unlink(keep);
-    vdb_close(d, err, sizeof err); gone("sql_test."); d = again(NULL, p, o); free(b.p);
+    swap_file(keep, q, 0); is(d, "SELECT one()", "3"); co_gone(q); is(d, "DELETE FROM p", "!their file is missing"); is(d, "SELECT one()", "!there is no function"); is(d, "SELECT count(*) FROM p", "1"); swap_file(keep, q, 0); is(d, "DROP TRIGGER pt", "+0"); is(d, "DROP TRIGGER pa", "+0"); is(d, "DROP TRIGGER ps", "+0"); co_gone(q); is(d, "DELETE FROM p", "+1"); unlink(keep);
+    vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); d = again(NULL, p, o); free(b.p);
     conf("sql_conf"); return d;
 }
 /* ---- users, roles and what they may do. No: refused, and the answer names it */
@@ -339,20 +342,20 @@ int main(int argc, char **argv) {
 #else
       setenv("VCOL_CONFIG_DIR", c, 1); }
 #endif
-    char p[900], err[600]; snprintf(p, sizeof p, "%s/sql_test.vcol", dir); files_gone(); gone("sql_test."); Vdb *d = NULL; VdbOpt o; memset(&o, 0, sizeof o); o.create = 1;
+    char p[900], err[600]; snprintf(p, sizeof p, "%s/sql_test.vcol", dir); files_gone(); (gone("sql_test."), gone("Config.vcol")); Vdb *d = NULL; VdbOpt o; memset(&o, 0, sizeof o); o.create = 1;
     if (vdb_open(p, &o, &d, err, sizeof err) || vdb_use(d, "main", err, sizeof err)) { printf("cannot open: %s\n", err); return 1; }
-    if (file) { char line[20000]; FILE *f = fopen(file, "r"); while (f && fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; if (!*line) continue; char *a = answer(d, line); printf("%s\n    %s\n", line, a); free(a); } if (f) fclose(f); keys_open(1); vdb_close(d, err, sizeof err); gone("sql_test."); return 0; }
+    if (file) { char line[20000]; FILE *f = fopen(file, "r"); while (f && fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; if (!*line) continue; char *a = answer(d, line); printf("%s\n    %s\n", line, a); free(a); } if (f) fclose(f); keys_open(1); vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); return 0; }
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) {
         if (strcmp(all[k][0], "@new")) { is(d, all[k][0], all[k][1]); continue; }
-        keys_open(1); vdb_close(d, err, sizeof err); files_gone(); gone("sql_test."); d = NULL;             /* the next ones begin with an empty file */
+        keys_open(1); vdb_close(d, err, sizeof err); files_gone(); (gone("sql_test."), gone("Config.vcol")); d = NULL;             /* the next ones begin with an empty file */
         if (vdb_open(p, &o, &d, err, sizeof err) || vdb_use(d, "main", err, sizeof err)) { printf("cannot open: %s\n", err); return 1; }
     }
-    keys_open(1); vdb_close(d, err, sizeof err); files_gone(); gone("sql_test."); d = NULL;
+    keys_open(1); vdb_close(d, err, sizeof err); files_gone(); (gone("sql_test."), gone("Config.vcol")); d = NULL;
     if (vdb_open(p, &o, &d, err, sizeof err) || vdb_use(d, "main", err, sizeof err)) { printf("cannot open: %s\n", err); return 1; }
-    d = streams(d, p, &o); vdb_close(d, err, sizeof err); gone("sql_test."); d = again(NULL, p, &o);
-    d = programs(d, p, &o); vdb_close(d, err, sizeof err); gone("sql_test."); d = again(NULL, p, &o);
-    d = rights(d, p, &o); vdb_close(d, err, sizeof err); gone("sql_test."); d = again(NULL, p, &o);
-    d = back(d, p, &o); vdb_close(d, err, sizeof err); gone("sql_test."); gone("sql_conf/"); gone("sql_conf2/");
+    d = streams(d, p, &o); vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); d = again(NULL, p, &o);
+    d = programs(d, p, &o); vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); d = again(NULL, p, &o);
+    d = rights(d, p, &o); vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); d = again(NULL, p, &o);
+    d = back(d, p, &o); vdb_close(d, err, sizeof err); (gone("sql_test."), gone("Config.vcol")); gone("sql_conf/"); gone("sql_conf2/");
     printf("commands: %d of %d as expected\n", done - bad, done);
     files_gone(); dump_gone(dir);
     return bad != 0;

@@ -5,7 +5,7 @@ enum { QV_TRIGGER = 1, QV_FUNCTION, QV_PROCEDURE, QV_SCRIPT, QV_USER, QV_ROLE, Q
 static const char *const qv_kind[QV_KINDS] = {"", "trigger", "function", "procedure", "script", "user", "role", "grant", "setting", "slots", "search", "sheet", "text"};
 typedef struct { uint8_t kind, lang; uint16_t flags; uint32_t db, tab; char *name, *head, *text; uint32_t nname, nhead, ntext; void *made; } QvObj;      /* db, tab: their numbers, VR_NONE: none. made: the program as steps, run.c */
 typedef struct { uint8_t id[16], hash[32]; uint64_t rev; int64_t ms; uint32_t n; QvObj *o; } QvFile;
-typedef struct { int have, trusted, runs, held; uint64_t size, ino; int64_t mtime; QvFile f; } QvCache;      /* runs: programs of it are running, so it is not read again; held: several changes are collected in f (vdb_code_rights), nothing is written until the end */
+typedef struct { int have, trusted, runs, held, lost; uint64_t size, ino; int64_t mtime; QvFile f; } QvCache;      /* runs: programs of it are running, so it is not read again; held: several changes are collected in f (vdb_code_rights), nothing is written until the end */
 #define QV_MAX (64u << 20)
 #define QV_ROOM (QV_MAX + QV_MAX / 4 + 65536u)                         /* with its repair bytes */
 
@@ -163,7 +163,10 @@ static int qv_look(Vdb *d, QvCache **out, char *err, size_t errlen) {
     if (c->runs || c->held || d->plain) return VU_OK;                           /* programs belong to a database */
     char *p = qv_path(d->file); V9Stat st; int rc = VU_OK, turn = 0; uint8_t id[16];
 again:
-    if (v9_stat(p, &st)) { if (errno != ENOENT) rc = VU_SYS(p); qv_free(&c->f); c->have = 0; free(p); return rc; }
+    if (v9_stat(p, &st)) {                                            /* Config.vcol is damaged: without a user the data can still be read (may_go lets nobody write). Who has rights there is not known, so no user gets in */
+        c->lost = errno == EBADMSG; if (errno != ENOENT && !(c->lost && !d->user && !d->cap)) rc = VU_SYS(p); qv_free(&c->f); c->have = 0; free(p); return rc;
+    }
+    c->lost = 0;
     if (!c->have || c->size != (uint64_t)st.st_size || c->ino != (uint64_t)st.st_ino || c->mtime != vu_mtime_ns(&st)) {
         qv_free(&c->f); c->have = 0;
         if (!(rc = qv_read(p, d->o.read_only, &c->f, err, errlen))) { c->have = 1; c->trusted = 0; c->size = (uint64_t)st.st_size; c->ino = (uint64_t)st.st_ino; c->mtime = vu_mtime_ns(&st); }
@@ -272,7 +275,8 @@ static void qv_say(const QvObj *o, const char *db, const char *tab, int text, WJ
 }
 /* {"revision","approved","hash","objects":[{"kind","name","database","table","off","text"}]} */
 int vdb_code_list(Vdb *d, int text, WJBuf *o, char *err, size_t errlen) {
-    VD_BEGIN(d); QvCache *c; int rc = rg_need(d, NULL, NULL, text || !rg_sees_all(d) ? RG_GRANT : RG_ANY, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;      /* names of programs and of their tables: only for who may see all tables */
+    VD_BEGIN(d); QvCache *c; int rc = rg_need(d, NULL, NULL, text || !rg_sees_all(d) ? RG_GRANT : RG_ANY, err, errlen); if (rc || (rc = qv_look(d, &c, err, errlen))) return rc;
+    if (c->lost) return vu_fail(err, errlen, VU_E_CORRUPT, "%s", vcf_text);      /* names of programs and of their tables: only for who may see all tables */
     VReg *r = vd_look(d, err, errlen); if (!r) return vu_classify(0, err);
     char h[65] = ""; if (c->have) qv_hex(c->f.hash, 32, h);
     vu_f(o, "{\"revision\":%llu,\"approved\":%s,\"hash\":\"%s\",\"objects\":[", VU_U(c->have ? c->f.rev : 0), !c->have || c->trusted ? "true" : "false", h);

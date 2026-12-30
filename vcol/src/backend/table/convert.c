@@ -1538,7 +1538,7 @@ static int scan_sizes(W5Scan *sc, uint32_t k, uint64_t n, uint64_t *add, char *e
         w5v_free(&v);
     }
     uint64_t mean = (sc->seen[k] + sc->seen_rows[k] - 1) / sc->seen_rows[k];
-    if (col >= s->ncols || (d != 0x90 && d != W5T_BYTES && (d < 0xE1 || d > 0xEB || d == 0xE8 || d == 0xE9))) { for (uint64_t r = 0; r < n; r++) add[r] += mean; return 0; }
+    if (col >= s->ncols || (d != 0x90 && d != W5T_BYTES && d != W5T_VCOL && (d < 0xE1 || d > 0xEB || d == 0xE8 || d == 0xE9))) { for (uint64_t r = 0; r < n; r++) add[r] += mean; return 0; }
     OvPieces q = {0};
     int rc = 0;
     uint64_t ng = 1, to = 0;
@@ -1664,7 +1664,7 @@ int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *s
     *out = NULL;
     if (size) *size = 0;
     const uint32_t ct = col < s->ncols ? w5set_col_dtype(s, col) : 0;
-    if (ct == 0x90 || ct == W5T_BYTES || (ct >= 0xE1 && ct <= 0xE6)) {      /* an old value that is kept as a difference */
+    if (ct == 0x90 || ct == W5T_BYTES || ct == W5T_VCOL || (ct >= 0xE1 && ct <= 0xE6)) {      /* an old value that is kept as a difference */
         W5Val w = {0};
         const int one = ov_single(s, col, row, &w, err, errlen);
         if (one < 0) return -1;
@@ -1681,7 +1681,7 @@ int w5blob_open(W5Many *s, uint32_t col, uint64_t row, W5Blob **out, uint64_t *s
     }
     if (ov_one(s, col, row, &r, &lc, &at, err, errlen)) return -1;
     uint32_t i = r->named[lc], d = r->c[i].dtype;
-    if (r->c[i].elem || !(d == 0x90 || d == W5T_BYTES || d == 0xEA || d == 0xEB || d == 0xEC || (d >= 0xE1 && d <= 0xE6))) return edit_fail(err, errlen, "only texts, documents and files can be read in pieces");
+    if (r->c[i].elem || !(d == 0x90 || d == W5T_BYTES || d == W5T_VCOL || d == 0xEA || d == 0xEB || d == 0xEC || (d >= 0xE1 && d <= 0xE6))) return edit_fail(err, errlen, "only texts, documents and files can be read in pieces");
     int bad;
     uint8_t *v = valid_of(r, i, at, 1, err, errlen, &bad);
     if (bad) return -1;
@@ -2242,7 +2242,7 @@ static int aw_column(W5Val *v, const uint8_t *nm, uint64_t nl, struct ArrowSchem
             aw_node(sc, ar, f, nm, nl, n, nulls, 2, bm, AW_TAKE(v->bytes), NULL, 0);
             return 0;
         }
-        aw_node(sc, ar, (v->dtype >= 0xE1 && v->dtype <= 0xE3) || v->dtype == W5T_BYTE || v->dtype == W5T_BYTES ? "Z" : "U", nm, nl, n, nulls, 3, bm, aw_offsets(v->ends, n), AW_TAKE(v->bytes), 0); return 0;
+        aw_node(sc, ar, (v->dtype >= 0xE1 && v->dtype <= 0xE3) || v->dtype == W5T_BYTE || v->dtype == W5T_BYTES || v->dtype == W5T_VCOL ? "Z" : "U", nm, nl, n, nulls, 3, bm, aw_offsets(v->ends, n), AW_TAKE(v->bytes), 0); return 0;
     case W5V_ARRAY: {
         uint64_t *st = varr_starts(v), items = st[n];
         if (v->fixed) {

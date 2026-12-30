@@ -28,6 +28,7 @@ typedef struct VfiFile {
     VfiIo io;
     V9Stat st;
     uint32_t refs;                                                    /* one for the name, one for every handle */
+    void *g; size_t ng;                                               /* a VgdFile: its bytes are encrypted where they stand */
 } VfiFile;
 #define VFI_FD0 (1 << 29)                                              /* no system gives such numbers */
 static pthread_mutex_t vfi_mu = PTHREAD_MUTEX_INITIALIZER;             /* the list and the handles */
@@ -44,18 +45,29 @@ static void vfi_drop(VfiFile *f) {                                      /* witho
     pthread_mutex_unlock(&vfi_mu);
     if (!last) return;
     if (f->io.close) f->io.close(f->io.ctx);
+    if (f->g) { OPENSSL_cleanse(f->g, f->ng); free(f->g); }
     free(f);
 }
 int vfi_is(const char *path) { return path && strchr(path, VFI_MARK) != NULL; }
 /* 0: an ordinary name; 1: *f, held; -1: nothing that exists: a name beside such a file, or a file that is not mounted */
+static VfiFile *vfi_new(const VfiIo *io, const V9Stat *st);
 static int vfi_find(const char *path, VfiFile **f) {
     const char *m = path ? strrchr(path, VFI_MARK) : NULL;
     if (!m) return 0;
-    if (strlen(m + 1) != 32) return -1;
+    const size_t n = strlen(m + 1);
+    const int in = n > 33 && (m[33] == '/' || m[33] == '\\');         /* a file of a folder that is mounted */
+    if (n != 32 && !in) return -1;
     int rc = -1;
     pthread_mutex_lock(&vfi_mu);
     for (VfiFile *q = vfi_files; q && rc < 0; q = q->next) if (!memcmp(q->id, m + 1, 32)) { q->refs++; *f = q; rc = 1; }
     pthread_mutex_unlock(&vfi_mu);
+    if (rc == 1 && in) {
+        VfiFile *d = *f; VfiIo io; V9Stat st; char *rel = vfi_text(m + 34, n - 33, "");
+        for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
+        memset(&io, 0, sizeof io); *f = NULL; rc = -1;
+        if (d->io.inside && d->io.inside(d->io.ctx, rel, &io, &st)) { if ((*f = vfi_new(&io, &st))) rc = 1; else if (io.close) io.close(io.ctx); }
+        free(rel); vfi_drop(d);
+    }
     return rc;
 }
 int vfi_mount(const char *path, const VfiIo *io, char **name) {
@@ -128,6 +140,23 @@ static VfiFile *vfi_of(int fd, int take) {                              /* take:
     if (!f) errno = EBADF;
     return f;
 }
+/* utils/config/config.c: files that lie in the Config.vcol of their folder. 0: this one does not; 1: done; -1: errno, for EBADMSG with vcf_code and vcf_text */
+static int vcf_is(const char *path);                                  /* 1: a name of this kind */
+static int vcf_open(const char *path, int flags, VfiFile **f);
+static int vcf_stat(const char *path, V9Stat *st);
+static int vcf_rename(const char *from, const char *to);
+static int vcf_link(const char *from, const char *to);
+static int vcf_unlink(const char *path);
+static _Thread_local int vcf_code;                                    /* VU_E_ */
+static _Thread_local char vcf_text[400];
+static VfiFile *vfi_new(const VfiIo *io, const V9Stat *st) {          /* without a name: for one handle */
+    VfiFile *f = (VfiFile *)calloc(1, sizeof *f);
+    if (!f) { errno = ENOMEM; return NULL; }
+    f->io = *io; f->io.st = NULL; f->refs = 1;
+    if (st) f->st = *st;
+    return f;
+}
+
 /* ================================================================ 3b. files that are encrypted where they stand */
 
 typedef struct VgdBase { struct VgdBase *next; char *base, *stem; size_t nbase, nstem; uint8_t *key; int on; pthread_mutex_t mu; uint32_t turn; } VgdBase;      /* stem: with .qvcol in place of .vcol. turn: odd while somebody writes */
@@ -145,7 +174,34 @@ static VgdBase *vgd_of_path(const char *path) {
     for (; g && path; g = g->next) if (__atomic_load_n(&g->on, __ATOMIC_ACQUIRE) && (vgd_name(path, g->base, g->nbase) || vgd_name(path, g->stem, g->nstem))) return g;
     return NULL;
 }
-static VgdFile *vgd_of(int fd) { return fd >= 0 && fd < VGD_FDS ? __atomic_load_n(&vgd_fd[fd], __ATOMIC_ACQUIRE) : NULL; }
+/* the bytes of a file as they stand on the disk, also of one that lies in another file */
+static int vfi_close(int fd);
+static int64_t vgd_rd(int fd, void *b, size_t n, uint64_t at) {
+    if (fd < VFI_FD0) return v9_pread(fd, b, n, at);
+    const VfiFile *f = vfi_of(fd, 0);
+    return f ? f->io.pread(f->io.ctx, b, n, at) : -1;
+}
+static int64_t vgd_wr(int fd, const void *b, size_t n, uint64_t at) {
+    if (fd < VFI_FD0) return v9_pwrite(fd, b, n, at);
+    const VfiFile *f = vfi_of(fd, 0);
+    if (f && !f->io.pwrite) errno = EROFS;
+    return f && f->io.pwrite ? f->io.pwrite(f->io.ctx, b, n, at) : -1;
+}
+static int vgd_st(int fd, V9Stat *st) {
+    if (fd < VFI_FD0) return v9_fstat(fd, st);
+    const VfiFile *f = vfi_of(fd, 0);
+    if (!f) return -1;
+    if (f->io.stat) return f->io.stat(f->io.ctx, st);
+    *st = f->st;
+    return 0;
+}
+static int vgd_tr(int fd, uint64_t size) {
+    if (fd < VFI_FD0) return v9_ftruncate(fd, size);
+    const VfiFile *f = vfi_of(fd, 0);
+    if (f && !f->io.cut) errno = EROFS;
+    return f && f->io.cut ? f->io.cut(f->io.ctx, size) : -1;
+}
+static VgdFile *vgd_of(int fd) { if (fd >= VFI_FD0) { const VfiFile *f = vfi_of(fd, 0); return f ? (VgdFile *)f->g : NULL; } return fd >= 0 && fd < VGD_FDS ? __atomic_load_n(&vgd_fd[fd], __ATOMIC_ACQUIRE) : NULL; }
 int vfi_guarded(const char *path) { return vgd_of_path(path) != NULL; }
 void vfi_guard_off(const char *path) { for (VgdBase *g = __atomic_load_n(&vgd_all, __ATOMIC_ACQUIRE); g; g = g->next) if (!strcmp(g->base, path)) __atomic_store_n(&g->on, 0, __ATOMIC_RELEASE); }
 int vfi_guard(const char *path, const uint8_t key[VFI_KEY]) {
@@ -171,11 +227,11 @@ int vfi_guard(const char *path, const uint8_t key[VFI_KEY]) {
 }
 static int64_t vgd_raw(int fd, uint8_t *p, uint64_t n, uint64_t at) {      /* at: as the disk counts */
     uint64_t have = 0;
-    while (have < n) { const int64_t k = v9_pread(fd, p + have, (size_t)(n - have), at + have); if (k < 0) { if (errno == EINTR) continue; return -1; } if (!k) break; have += (uint64_t)k; }
+    while (have < n) { const int64_t k = vgd_rd(fd, p + have, (size_t)(n - have), at + have); if (k < 0) { if (errno == EINTR) continue; return -1; } if (!k) break; have += (uint64_t)k; }
     return (int64_t)have;
 }
 static int vgd_out(int fd, const uint8_t *p, uint64_t n, uint64_t at) {
-    while (n) { const int64_t k = v9_pwrite(fd, p, (size_t)n, at); if (k <= 0) { if (k < 0 && errno == EINTR) continue; if (!k) errno = EIO; return -1; } p += k; n -= (uint64_t)k; at += (uint64_t)k; }
+    while (n) { const int64_t k = vgd_wr(fd, p, (size_t)n, at); if (k <= 0) { if (k < 0 && errno == EINTR) continue; if (!k) errno = EIO; return -1; } p += k; n -= (uint64_t)k; at += (uint64_t)k; }
     return 0;
 }
 static int vgd_mac(const EVP_MD *md, const uint8_t *data, const char *what, const uint8_t *salt, uint8_t *to) {
@@ -207,26 +263,27 @@ static int vgd_take(int fd, const char *path, int writes) {
     if (!g) return fd;
     VgdFile *f = (VgdFile *)calloc(1, sizeof *f);
     if (!f) e = ENOMEM;
-    else if (fd >= VGD_FDS) e = EMFILE;
-    else if (v9_fstat(fd, &st)) e = errno;
+    else if (fd >= VGD_FDS && fd < VFI_FD0) e = EMFILE;
+    else if (vgd_st(fd, &st)) e = errno;
     else if (V9_ISREG(st.st_mode)) {
         if (!st.st_size && writes) {
             pthread_mutex_lock(&g->mu);
-            if (!v9_fstat(fd, &st) && !st.st_size && (vgd_head_new(g->key, head) || vgd_out(fd, head, VGD_HEAD, 0))) e = errno ? errno : EIO;
+            if (!vgd_st(fd, &st) && !st.st_size && (vgd_head_new(g->key, head) || vgd_out(fd, head, VGD_HEAD, 0))) e = errno ? errno : EIO;
             pthread_mutex_unlock(&g->mu);
         }
         const int64_t n = e ? 0 : vgd_raw(fd, head, VGD_HEAD, 0);
         const int k = e || n < 0 ? -1 : vgd_head_is(head, n) ? vgd_keys(g->key, head, f->key) : 2;
         if (k < 0) { if (!e) e = errno; }
         else if (!k) e = EACCES;
+        else if (k == 1 && fd >= VFI_FD0) { VfiFile *v = vfi_of(fd, 0); f->g = g; f->refs = 1; v->g = f; v->ng = sizeof *f; f = NULL; }
         else if (k == 1) { f->g = g; f->refs = 1; __atomic_store_n(&vgd_fd[fd], f, __ATOMIC_RELEASE); f = NULL; }      /* 2: an ordinary file */
     }
     if (f) { OPENSSL_cleanse(f, sizeof *f); free(f); }
-    if (e) { v9_close_fd(fd); errno = e; return -1; }
+    if (e) { if (fd >= VFI_FD0) vfi_close(fd); else v9_close_fd(fd); errno = e; return -1; }
     return fd;
 }
 static void vgd_drop(int fd) {                                        /* before the number can belong to another file */
-    VgdFile *f = vgd_of(fd);
+    VgdFile *f = fd < VFI_FD0 ? vgd_of(fd) : NULL;
     if (!f) return;
     __atomic_store_n(&vgd_fd[fd], (VgdFile *)NULL, __ATOMIC_RELEASE);
     if (!__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL)) { OPENSSL_cleanse(f, sizeof *f); free(f); }
@@ -269,7 +326,7 @@ static int vgd_code(const uint8_t *key, int on, uint64_t at, uint8_t *p, uint64_
     if (!ok) errno = EIO;
     return ok ? 0 : -1;
 }
-static int64_t vgd_size(int fd) { V9Stat st; return v9_fstat(fd, &st) ? -1 : st.st_size < VGD_HEAD ? 0 : (int64_t)st.st_size - VGD_HEAD; }
+static int64_t vgd_size(int fd) { V9Stat st; return vgd_st(fd, &st) ? -1 : st.st_size < VGD_HEAD ? 0 : (int64_t)st.st_size - VGD_HEAD; }
 /* at most VGD_PIECE bytes. How many there are, -1: errno, -2: the file was changed in between */
 static int64_t vgd_get(const VgdFile *f, int fd, uint8_t *to, uint64_t n, uint64_t off) {
     const int64_t size = vgd_size(fd);
@@ -321,7 +378,7 @@ static int vgd_cut(const VgdFile *f, int fd, uint64_t size) {
     const uint64_t less = size < (uint64_t)was ? size : (uint64_t)was, a = less & ~(uint64_t)(VGD_UNIT - 1);
     memset(b, 0, sizeof b);
     if (less > a && vgd_get(f, fd, b, less - a, a) != (int64_t)(less - a)) { errno = EIO; return -1; }
-    if (v9_ftruncate(fd, size + VGD_HEAD)) return -1;
+    if (vgd_tr(fd, size + VGD_HEAD)) return -1;
     if (size > less && less & 15) {                                   /* it was the last block, and is one like all others now, or a longer last one */
         const uint64_t z = size < a + VGD_UNIT ? size : a + VGD_UNIT;
         if (vgd_lay(f, fd, b, a, z, less, size)) return -1;
@@ -363,12 +420,18 @@ static int64_t vgd_pwrite(const VgdFile *f, int fd, const uint8_t *p, uint64_t n
 }
 static int vgd_ftruncate(const VgdFile *f, int fd, uint64_t size) { vgd_begin(f->g); const int bad = vgd_cut(f, fd, size); vgd_end(f->g); return bad; }
 
+/* what the disk has, for reading: nothing is decrypted, no change is taken off */
+static int vfi_bare(const char *path) {
+    VfiFile *f = NULL;
+    const int in = vcf_open(path, O_RDONLY, &f);
+    return in < 0 ? -1 : in ? vfi_fd_new(f) : v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+}
 int vfi_protected(const char *path, const uint8_t *key) {
     uint8_t b[VGD_HEAD], k[96];
-    const int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+    const int fd = vfi_bare(path);
     if (fd < 0) return -1;
     const int64_t n = vgd_raw(fd, b, VGD_HEAD, 0);
-    v9_close_fd(fd);
+    vfi_close(fd);
     if (n < 0) return -1;
     if (!vgd_head_is(b, n)) return n >= (int64_t)VCOL_HDR_PREFIX_LEN && vcol_hdr_prefix_ok(b) ? 0 : 2;
     const int is = key ? vgd_keys(key, b, k) : 1;
@@ -379,8 +442,8 @@ int vfi_recode(const char *path, const char *to, const uint8_t key[VFI_KEY], int
     V9Stat st;
     uint8_t *b = (uint8_t *)malloc(VGD_PIECE), head[VGD_HEAD], k[96];
     int bad = 1, e = ENOMEM, out = -1;
-    const int in = b ? v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY) : -1;
-    if (in >= 0 && !v9_fstat(in, &st)) {
+    const int in = b ? vfi_bare(path) : -1;
+    if (in >= 0 && !vgd_st(in, &st)) {
         const int64_t h = vgd_raw(in, head, VGD_HEAD, 0);
         const int is = h < 0 ? -1 : vgd_head_is(head, h), code = is || on;      /* a side file may be an ordinary one: then taking off is a copy */
         const uint64_t from = is > 0 ? VGD_HEAD : 0, front = on ? VGD_HEAD : 0, size = (uint64_t)st.st_size - from;
@@ -395,12 +458,12 @@ int vfi_recode(const char *path, const char *to, const uint8_t key[VFI_KEY], int
             else bad = (code && vgd_code(k, on, at, b, n, size)) || vgd_out(out, b, n, at + front);
         }
         V9Stat now;
-        if (!bad && (v9_fsync(out) || v9_fstat(in, &now))) bad = 1;
+        if (!bad && (v9_fsync(out) || vgd_st(in, &now))) bad = 1;
         if (!bad && now.st_size != st.st_size) { errno = EBUSY; bad = 1; }
     }
     if (b) { e = errno; OPENSSL_cleanse(b, VGD_PIECE); free(b); }
     OPENSSL_cleanse(k, sizeof k);
-    if (in >= 0) v9_close_fd(in);
+    if (in >= 0) vfi_close(in);
     if (out >= 0) { v9_close_fd(out); if (bad) v9_unlink(to); }
     if (bad) errno = e ? e : EIO;
     return bad ? -1 : 0;
@@ -419,7 +482,8 @@ static int vfi_open(const char *path, int flags, ...) {
     if (flags & O_CREAT) { va_list a; va_start(a, flags); mode = va_arg(a, int); va_end(a); }
 #endif
     if (flags & O_CREAT && name_gate(path)) return -1;
-    const int k = vfi_find(path, &f), writes = (flags & (O_WRONLY | O_RDWR | O_CREAT)) != 0;
+    const int k = vfi_find(path, &f), writes = (flags & (O_WRONLY | O_RDWR | O_CREAT)) != 0, in = k ? 0 : vcf_open(path, flags, &f);
+    if (in) { const int fd = in < 0 ? -1 : vfi_fd_new(f); return fd < 0 ? -1 : vgd_take(fd, path, writes); }
     if (!k && (flags & (O_WRONLY | O_RDWR | O_CREAT)) == O_RDWR && vun_side(path) != strlen(path)) {      /* a log beside a file that somebody else is changing: only the old one, and only to read */
         const int old = vun_old(path, &f);
         if (old > 0) { vfi_drop(f); errno = EACCES; }
@@ -439,9 +503,15 @@ static int vfi_open(const char *path, int flags, ...) {
     if (writes) { vfi_drop(f); errno = EROFS; return -1; }
     return vfi_fd_new(f);
 }
+static int vfi_fstat(int fd, V9Stat *st);
 int vfi_stat(const char *path, V9Stat *st) {
     VfiFile *f = NULL;
     int k = vfi_find(path, &f);
+    const int in = k ? 0 : vcf_stat(path, st);
+    if (in) {
+        if (in > 0 && vgd_of_path(path)) { const int fd = vfi_open(path, O_RDONLY); if (fd < 0) return -1; const int bad = vfi_fstat(fd, st); vfi_close(fd); return bad; }
+        return in < 0 ? -1 : 0;
+    }
     if (!k) {
         const int bad = v9_stat(path, st), e = errno;
         if (!(k = vun_old(path, &f))) {
@@ -461,7 +531,7 @@ int vfi_stat(const char *path, V9Stat *st) {
     return 0;
 }
 static int vfi_fstat(int fd, V9Stat *st) {
-    if (vgd_of(fd)) { if (v9_fstat(fd, st)) return -1; vgd_shorter(st); return 0; }
+    if (vgd_of(fd)) { if (vgd_st(fd, st)) return -1; vgd_shorter(st); return 0; }
     if (fd < VFI_FD0) {                                               /* always looked for: the change may be that of another program, begun after this file was opened */
         const int on = vun_open();
         if (on) pthread_mutex_lock(&vfi_undo_mu);
@@ -476,10 +546,7 @@ static int vfi_fstat(int fd, V9Stat *st) {
         errno = e;
         return bad ? -1 : 0;
     }
-    const VfiFile *f = vfi_of(fd, 0);
-    if (!f) return -1;
-    *st = f->st;
-    return 0;
+    return vgd_st(fd, st);
 }
 static int vfi_dup(int fd) {
     if (fd < VFI_FD0) {
@@ -511,9 +578,9 @@ static int vun_watched(int fd);
 int64_t vfi_plain_pread(int fd, void *buf, size_t n, uint64_t off) { return v9_pread(fd, buf, n, off); }
 static int64_t vfi_pread(int fd, void *buf, size_t n, uint64_t off) {      /* all of it, unless the file ends before */
     vfi_reason[0] = 0;
+    const VgdFile *g = vgd_of(fd);
+    if (g) return vgd_pread(g, fd, (uint8_t *)buf, n, off);
     if (fd < VFI_FD0) {
-        const VgdFile *g = vgd_of(fd);
-        if (g) return vgd_pread(g, fd, (uint8_t *)buf, n, off);
         if (!vun_open()) return v9_pread(fd, buf, n, off);
         if (vun_ask(fd, off, n)) return -1;
         V9Stat st;
@@ -536,11 +603,30 @@ static int64_t vfi_pread(int fd, void *buf, size_t n, uint64_t off) {      /* al
 }
 static void *vfi_mmap(int fd, uint64_t off, size_t len) {              /* readers then ask for pieces, and get compared ones */
     if (fd < VFI_FD0 && !vgd_of(fd) && !vun_watched(fd)) return v9_mmap_ro(fd, off, len);
+    if (fd >= VFI_FD0) { const VfiFile *f = vfi_of(fd, 0); if (f && f->io.map && !f->g) return f->io.map(f->io.ctx, off, len); }
     errno = ENODEV;
     return NULL;
 }
 static char *vfi_realpath(const char *path, char *out) {
-    if (!vfi_is(path)) return v9_realpath(path, out);
+    if (!vfi_is(path)) {
+        V9Stat st;
+        const char *cut = strrchr(path, '/');
+#ifdef _WIN32
+        const char *other = strrchr(path, '\\');
+        if (other && (!cut || other > cut)) cut = other;
+#endif
+        if (!vcf_is(path) || vcf_stat(path, &st) != 1) return v9_realpath(path, out);
+        char *dir = cut ? vfi_text(path, (size_t)(cut - path) + 1, "") : vfi_text(".", 1, ""), at[PATH_MAX], *is = v9_realpath(dir, at);      /* its folder is there, the file is in the Config.vcol of it */
+        const char *name = cut ? cut + 1 : path;
+        free(dir);
+        if (!is) return NULL;
+        const size_t n = strlen(at), slash = n && at[n - 1] != '/' && at[n - 1] != '\\', m = strlen(name);
+        if (n + slash + m + 1 > PATH_MAX) { errno = ENAMETOOLONG; return NULL; }
+        if (!out && !(out = (char *)malloc(n + slash + m + 1))) return NULL;
+        memcpy(out, at, n); if (slash) out[n] = '/';
+        memcpy(out + n + slash, name, m + 1);
+        return out;
+    }
     VfiFile *f = NULL;
     if (vfi_find(path, &f) != 1) { errno = ENOENT; return NULL; }
     vfi_drop(f);
@@ -870,9 +956,9 @@ static int vun_moves(VunFile *f, uint32_t k) {                        /* the nam
     return bad ? -1 : 0;
 }
 static int64_t vfi_pwrite(int fd, const void *buf, size_t n, uint64_t off) {
-    if (fd >= VFI_FD0) { errno = EROFS; return -1; }
     const VgdFile *g = vgd_of(fd);
     if (g) return vgd_pwrite(g, fd, (const uint8_t *)buf, n, off);
+    if (fd >= VFI_FD0) return vgd_wr(fd, buf, n, off);
     if (!vun_open()) return v9_pwrite(fd, buf, n, off);
     uint32_t k;
     int bad = 0;
@@ -888,9 +974,9 @@ static int64_t vfi_pwrite(int fd, const void *buf, size_t n, uint64_t off) {
     return v9_pwrite(fd, buf, n, off);
 }
 static int vfi_ftruncate(int fd, uint64_t size) {
-    if (fd >= VFI_FD0) { errno = EROFS; return -1; }
     const VgdFile *g = vgd_of(fd);
     if (g) return vgd_ftruncate(g, fd, size);
+    if (fd >= VFI_FD0) return vgd_tr(fd, size);
     if (!vun_open()) return v9_ftruncate(fd, size);
     uint32_t k;
     V9Stat st;
@@ -910,9 +996,16 @@ static int vfi_ftruncate(int fd, uint64_t size) {
     if (bad) { errno = e; return -1; }
     return has == 1 ? 0 : v9_ftruncate(fd, size);
 }
+static int vfi_fsync(int fd) {
+    if (fd < VFI_FD0) return v9_fsync(fd);
+    const VfiFile *f = vfi_of(fd, 0);
+    return !f ? -1 : f->io.sync ? f->io.sync(f->io.ctx) : 0;
+}
 static int vfi_rename(const char *from, const char *to) {
     if (vfi_is(from) || vfi_is(to)) { errno = EROFS; return -1; }
     if (name_gate(to)) return -1;
+    const int in = vcf_rename(from, to);
+    if (in) return in < 0 ? -1 : 0;
     int bad = 0, e = 0;
     if (vun_open()) {
         pthread_mutex_lock(&vfi_undo_mu);
@@ -938,10 +1031,12 @@ static int vfi_rename(const char *from, const char *to) {
     }
     return 0;
 }
-static int vfi_link(const char *from, const char *to) { return name_gate(to) ? -1 : v9_link(from, to); }
+static int vfi_link(const char *from, const char *to) { const int in = name_gate(to) ? -1 : vcf_link(from, to); return in < 0 ? -1 : in ? 0 : v9_link(from, to); }
 static FILE *vfi_fopen(const char *path, const char *mode) { return *mode != 'r' && name_gate(path) ? NULL : v9_fopen(path, mode); }
 static int vfi_unlink(const char *path) {
     if (vfi_is(path)) { errno = EROFS; return -1; }
+    const int in = vcf_unlink(path);
+    if (in) return in < 0 ? -1 : 0;
     int bad = 0, e = 0;
     if (vun_open()) {
         uint32_t k;
@@ -1500,6 +1595,12 @@ int vun_before(const char *path, char **name) {
     return 0;
 }
 
+/* for utils/config: files of the disk, whatever Config.vcol says */
+static int vfi_disk_open(const char *path, int flags) { return v9_open(path, flags | O_CLOEXEC | O_BINARY); }
+static int vfi_disk_stat(const char *path, V9Stat *st) { return v9_stat(path, st); }
+static int vfi_disk_rename(const char *from, const char *to) { return v9_rename_replace(from, to); }
+static int vfi_disk_unlink(const char *path) { return v9_unlink(path); }
+
 /* ================================================================ 4. from here on these are meant */
 #undef v9_open
 #undef v9_stat
@@ -1515,6 +1616,7 @@ int vun_before(const char *path, char **name) {
 #define v9_pread(fd, buf, n, off) vfi_pread((fd), (buf), (n), (off))
 #define v9_pwrite(fd, buf, n, off) vfi_pwrite((fd), (buf), (n), (off))
 #define v9_ftruncate(fd, size) vfi_ftruncate((fd), (size))
+#define v9_fsync(fd) vfi_fsync(fd)
 #define v9_mmap_ro(fd, off, len) vfi_mmap((fd), (off), (len))
 #define v9_realpath(path, out) vfi_realpath((path), (out))
 #define v9_rename_replace(from, to) vfi_rename((from), (to))

@@ -24,7 +24,7 @@ typedef struct { XE *e; const char *as; int star; const char *of; } QOut;      /
 enum { QJ_FIRST, QJ_INNER, QJ_LEFT, QJ_RIGHT, QJ_FULL, QJ_CROSS };
 typedef struct { const char *name, *as, *label; QSel *sub; const char **cols; uint32_t ncols; int join, natural, side, brack; XE *on; const char **use; uint32_t nuse; uint64_t version; int shy; } QFrom;      /* version: FOR SYSTEM_TIME AS OF, 0: now. label: what it is called in the query when name has a file in it. side: LATERAL, it sees the tables before it; brack: a join in brackets, whose tables keep their names */
 typedef struct { const char *name; const char **cols; uint32_t ncols; QSel *q; struct QCmd *cmd; } QWith;      /* cmd: a changing command, run before the rest; then q is what it returned */
-enum { QG_SERIES = 1, QG_LIST, QG_LISTTEXT, QG_EACH, QG_EACHTEXT, QG_KEYS, QG_SPLIT, QG_CUT, QG_MATCH, QG_ROWS, QG_JSON, QG_FILE };      /* ROWS: one of qg_shape; JSON: json_table; FILE: one of fl_tabs, code/files.c */
+enum { QG_SERIES = 1, QG_LIST, QG_LISTTEXT, QG_EACH, QG_EACHTEXT, QG_KEYS, QG_SPLIT, QG_CUT, QG_MATCH, QG_ROWS, QG_JSON, QG_FILE, QG_VCOL };      /* ROWS: one of qg_shape; JSON: json_table; FILE: one of fl_tabs, code/files.c */
 static int fl_tab(const char *w); static uint32_t fl_most(int k), fl_least(int k); static void fl_heads(int k, QSel *g);
 enum { QU_NONE, QU_UNION, QU_INTERSECT, QU_EXCEPT };
 struct QSel {
@@ -37,6 +37,7 @@ struct QSel {
     XE *where, *having, **group; uint32_t ngroup;
     uint64_t *sets; uint32_t nsets;                                   /* ROLLUP, CUBE, GROUPING SETS: which of group belong to each */
     int shape; const char **head; XE **as; uint32_t nhead; const char **path;      /* gen QG_ROWS: which one, and its columns. QG_JSON: their names, casts of a value that is put in (NULL: FOR ORDINALITY) and paths */
+    uint32_t *kind;                                                   /* gen QG_VCOL: the types of its columns, from the first value that was read */
     int gen, count;                                                   /* a function that gives a table (QG_), its values are rows[0]; count: WITH ORDINALITY */
     QKey *order; uint32_t norder;
     XE *limit, *offset;
@@ -258,6 +259,7 @@ static int qp_table_fn(const char *w) {
     if (!strcmp(w, "struct_fields")) return QG_EACH;
     if (!strcmp(w, "json_table")) return QG_JSON;
     if (fl_tab(w) >= 0) return QG_FILE;
+    if (!strcmp(w, "vcol_table")) return QG_VCOL;                     /* a table of a Vcol file that is a value */
     static const struct { const char *w; int g; } t[] = {{"generate_series", QG_SERIES}, {"unnest", QG_LIST}, {"json_array_elements", QG_LIST}, {"json_array_elements_text", QG_LISTTEXT}, {"json_each", QG_EACH}, {"json_each_text", QG_EACHTEXT}, {"json_object_keys", QG_KEYS}, {"string_to_table", QG_SPLIT}, {"regexp_split_to_table", QG_CUT}, {"regexp_matches_table", QG_MATCH}};
     for (size_t k = 0; k < sizeof t / sizeof *t; k++) if (!strcmp(w, t[k].w)) return t[k].g;
     return 0;
@@ -682,12 +684,16 @@ static int qp_table(Qp *p, QFrom *f) {                                /* a table
             if (g->gen == QG_JSON) { if (qp_json_table(p, g, &v, &n)) return -1; }
             else if (!sq_take(&p->q, ")")) { do { if (qp_more(p, &v, n, sizeof *v) || !(v[n] = qp_expr(p))) return -1; n++; } while (sq_take(&p->q, ",")); if (qp_want(p, ")")) return -1; }
             const int two = g->gen == QG_SERIES || (g->gen >= QG_SPLIT && g->gen <= QG_MATCH) || g->gen == QG_JSON;
-            if (n < (file >= 0 ? fl_least(file) : two ? 2u : 1u) || n > (file >= 0 ? fl_most(file) : g->gen == QG_SERIES ? 3u : two || g->gen == QG_EACH || g->gen == QG_EACHTEXT ? 2u : 1u)) return QP_NO("%.60s() does not take %u values", a, n);
+            if (n < (file >= 0 ? fl_least(file) : two ? 2u : 1u) || n > (file >= 0 ? fl_most(file) : g->gen == QG_SERIES ? 3u : two || g->gen == QG_EACH || g->gen == QG_EACHTEXT || g->gen == QG_VCOL ? 2u : 1u)) return QP_NO("%.60s() does not take %u values", a, n);
             g->rows[0] = v; g->nrows = 1; g->width = n;
             if (sq_take(&p->q, "with")) { if (qp_want(p, "ordinality")) return -1; g->count = 1; }
             f->sub = g; f->side = 1;
             if (!(f->as = qp_alias(p))) f->as = a;
             if (p->q.bad) return -1;
+            if (g->gen == QG_VCOL) {                                  /* t (a, b): these columns of the table, by their names */
+                if (qp_look(p, "(")) { if (qp_names(p, &f->cols, &f->ncols)) return -1; g->head = f->cols; g->nhead = f->ncols; f->cols = NULL; f->ncols = 0; }
+                return 0;
+            }
             if (qp_look(p, "(")) return qp_names(p, &f->cols, &f->ncols);
             if (g->gen != QG_EACH && g->gen != QG_EACHTEXT && !g->nhead) { if (qp_more(p, &f->cols, 0, sizeof *f->cols)) return -1; f->cols[0] = f->as; f->ncols = 1; }      /* its column is called as the table */
             return 0;
@@ -1387,6 +1393,7 @@ static int qn_view(QRun *r, const QFrom *f, QItem *t) {
     wj_free(&j); free(b.p); d->use = was;
     return rc;
 }
+static int nq_heads(QRun *r, const QPlan *p, uint32_t k, QSel *g);
 static int qn_from(QRun *r, QPlan *p, QScope *s) {
     QSel *q = p->q;
     int rc;
@@ -1403,6 +1410,7 @@ static int qn_from(QRun *r, QPlan *p, QScope *s) {
         t->base = p->ncol; t->as = f->as ? f->as : f->label ? f->label : f->name ? (strrchr(f->name, '.') ? strrchr(f->name, '.') + 1 : f->name) : "";
         if (f->sub) {
             QScope before = *s; before.vis = k; before.agg = before.win = 0;
+            if (f->sub->gen == QG_VCOL && !f->sub->nhead && (rc = nq_heads(r, p, k, f->sub))) break;
             if ((rc = qn_plan(r, f->sub, f->side ? &before : s->up, p->env))) break;
             if (!f->side) q->dep |= f->sub->dep;                      /* it looks at a query around this one */
             const QPlan *in = (const QPlan *)f->sub->plan;
@@ -2869,6 +2877,78 @@ static int qx_shape(QRun *r, const QPlan *p, XCtx *c, const XVal *v, XMem *m, QR
     return rc;
 }
 static int fl_shape(QRun *r, const QPlan *p, XCtx *c, const XVal *v, XMem *m, QRows *o);
+/* ---- VCOL_TABLE(value, 'orders'): the rows of a table in a Vcol file that is a value (utils/nested). Without a list of columns behind its name they are those of the first value in the column */
+static int nq_open(QRun *r, XCtx *c, const XVal *v, uint32_t n, char **name, W5Many **s) {
+    XVal t = xv_null(); char *table = NULL; int rc; *name = NULL; *s = NULL;
+    if (v[0].t != XV_BYTES) return QR_NO(VU_E_DATA, "VCOL_TABLE() takes a value that is a Vcol file");
+    if (n > 1) { if (x_text(c, &v[1], &t)) return c->code; table = vu_dup((const char *)t.v.p, (size_t)t.n); }
+    const VSnap *was = vt_snap; vt_snap = NULL; r->err[0] = 0;        /* another file than the one of this command */
+    if (!(rc = ns_lent(v[0].v.p, v[0].n, "the value", name, r->err, r->errlen))) {
+        char *folder = NULL, *one = NULL;                             /* a package stands for the one file of data in it */
+        if (vcol_package_is(*name)) {
+            if (!(rc = pk_mount(*name, &folder, &one, r->err, r->errlen))) {
+                vfi_unmount(*name); free(*name); *name = folder;      /* what is open there holds the value */
+                if (!one) rc = QR_NO(VU_E_ARG, "VCOL_TABLE(): this package has several files of data: take the one that is meant out of it first");
+                else if (plk_is_name(one)) rc = QR_NO(VU_E_UNSUPPORTED, "VCOL_TABLE(): this package holds a table in many files (.ptn.lku), which SQL does not read in a value: unpack it first");
+            }
+        }
+        if (!rc) rc = ns_table(one ? one : *name, table, s, r->err, r->errlen);
+        free(one);
+    }
+    vt_snap = was; free(table); if (rc) vfi_clean(r->err);
+    return rc;
+}
+static void nq_close(char *name, W5Many *s) { w5set_close(s); if (name) { vfi_unmount(name); free(name); } }
+static int nq_heads(QRun *r, const QPlan *p, uint32_t k, QSel *g) {
+    const XE *a = g->rows[0][0]; uint32_t at = 0; const QItem *t = NULL; int rc = VU_OK, some = 0; QFrame none; memset(&none, 0, sizeof none); XCtx c = qx_ctx(r, &none, r->mem);
+    if (a->op == XO_COL && qn_find(r, p, k, (const QName *)a->own, &at) == 1) { t = &p->it[qn_item(p, at)]; if (t->sub || t->env || !t->part || at - t->base >= t->w - t->parts) t = NULL; }
+    for (uint32_t q = 0; t && q < t->npart && !some && !rc; q++) {
+        W5Many *s = NULL; if ((rc = qx_open(r, t, q, &s)) || !s) continue;
+        const char *cn = t->from ? t->from[at - t->base] : t->col[at - t->base]; const int64_t col = w5set_find_name(s, (const uint8_t *)cn, (uint32_t)strlen(cn));
+        for (uint64_t y = 0, all = w5set_rows(s); col >= 0 && y < all && !some && !rc; y++) {
+            W5Val w; if (w5set_values(s, (uint32_t)col, y, 1, &w, r->err, r->errlen)) { rc = vu_classify(0, r->err); break; }
+            uint64_t off = 0; XVal v[2]; memset(v, 0, sizeof v); rc = qx_cell(r, r->mem, &w, 0, &off, &v[0]); w5v_free(&w);
+            if (rc || v[0].t == XV_NULL) continue;
+            char *name; W5Many *in; if (g->width > 1 && x_eval(&c, g->rows[0][1], &v[1])) { rc = c.code; break; }
+            if (!(rc = nq_open(r, &c, v, g->width, &name, &in)) && in) {
+                const uint32_t n = w5set_ncols(in); if (!(g->head = (const char **)qr_get(r, (n + 1ull) * sizeof *g->head))) rc = QR_BIG();
+                for (uint32_t z = 0; z < n && !rc; z++) { uint32_t nl; const uint8_t *nm = w5set_col_name(in, z, &nl); char *h = (char *)qr_get(r, nl + 1ull); if (!h) rc = QR_BIG(); else { memcpy(h, nm, nl); g->head[z] = h; } }
+                if (!rc) { g->nhead = n; some = 1; }
+            }
+            nq_close(name, in);
+        }
+        w5set_close(s);
+    }
+    return rc || some ? rc : QR_NO(VU_E_ARG, "VCOL_TABLE(): which columns its table has cannot be told before the command runs. Name them: VCOL_TABLE(data, 'orders') t (id, total)");
+}
+static int nq_rows(QRun *r, const QPlan *p, XCtx *c, const XVal *v, XMem *m, QRows *o) {
+    QSel *q = p->q; char *name; W5Many *s; int rc = nq_open(r, c, v, q->width, &name, &s); uint32_t *col = NULL, n = 0; W5Val *w = NULL; uint64_t *off = NULL, nth = 0;
+    if (!rc && s) {
+        col = (uint32_t *)edit_xcalloc((q->nhead + 1ull) * sizeof *col); w = (W5Val *)edit_xcalloc((q->nhead + 1ull) * sizeof *w); off = (uint64_t *)edit_xcalloc((q->nhead + 1ull) * 8);
+        if (!q->kind && !(q->kind = (uint32_t *)qr_get(r, (q->nhead + 1ull) * 4))) rc = QR_BIG();
+        for (uint32_t k = 0; k < q->nhead && !rc; k++) {              /* a column that is missing is null; all values have to agree about the type of each */
+            const int64_t x = w5set_find_name(s, (const uint8_t *)q->head[k], (uint32_t)strlen(q->head[k])); col[k] = UINT32_MAX; if (x < 0) continue;
+            const uint32_t d = w5set_dtype(s, (uint32_t)x); if (!q->kind[k]) q->kind[k] = d;
+            else if (q->kind[k] != d) { char a[40]; snprintf(a, sizeof a, "%s", w5r_type_name(q->kind[k])); rc = QR_NO(VU_E_SCHEMA, "VCOL_TABLE(): column '%s' is %s in one value and %s in another", q->head[k], a, w5r_type_name(d)); }
+            col[k] = n++; off[col[k]] = (uint64_t)x;
+        }
+        uint32_t *ids = (uint32_t *)edit_xcalloc((n + 1ull) * 4); for (uint32_t k = 0; k < n; k++) ids[k] = (uint32_t)off[k];
+        for (uint64_t a = 0, all = w5set_rows(s); a < all && !rc; a += 4096) {
+            const uint64_t z = all - a < 4096 ? all - a : 4096; if ((rc = qr_stop(r))) break;
+            if (n && w5set_read_columns(s, ids, n, a, z, 1, w, r->err, r->errlen)) { rc = vu_classify(0, r->err); vfi_clean(r->err); break; }
+            memset(off, 0, (size_t)n * 8);
+            for (uint64_t y = 0; y < z && !rc; y++) {
+                if ((rc = qr_room(r, m, o))) break;
+                XVal *to = o->v + o->n * o->w; for (uint32_t k = 0; k < q->nhead && !rc; k++) if (col[k] == UINT32_MAX) to[k] = xv_null(); else rc = qx_cell(r, m, &w[col[k]], y, &off[col[k]], &to[k]);
+                if (q->count) to[q->nhead] = xv_int((int64_t)++nth);
+                if (!rc) o->n++;
+            }
+            for (uint32_t k = 0; k < n; k++) w5v_free(&w[k]);
+        }
+        free(ids);
+    }
+    free(col); free(w); free(off); nq_close(name, s); return rc;
+}
 static int qx_gen(QRun *r, const QPlan *p, QFrame *f, XMem *m, QRows *o) {      /* the functions that give tables */
     const QSel *q = p->q; XVal v[4], t[2], at, s; XCtx c = qx_ctx(r, f, m); int rc = VU_OK, cmp;
     for (uint32_t k = 0; k < q->width; k++) { if (x_eval(&c, q->rows[0][k], &v[k])) return c.code; if (v[k].t == XV_NULL) return VU_OK; }
@@ -2891,6 +2971,7 @@ static int qx_gen(QRun *r, const QPlan *p, QFrame *f, XMem *m, QRows *o) {      
         return rc;
     }
     if (q->gen == QG_FILE) return fl_shape(r, p, &c, v, m, o);
+    if (q->gen == QG_VCOL) return nq_rows(r, p, &c, v, m, o);
     if (q->nhead) return qx_shape(r, p, &c, v, m, o);
     if (q->gen >= QG_SPLIT) {
         if (xs_texts(&c, v, 2, t)) return c.code;

@@ -81,8 +81,8 @@
 /* byte 53 */
 #define VCOL_SORT_PROGRAMS 1
 #define VCOL_SORT_HISTORY  2                /* NAME.vcol.hist: a database file inside; what a file of data says about types, rows and columns is about the history there (SPEC.md 20.14) */
-#define VCOL_SORT_DATASET  3                /* .dvcol, descriptions and charts. Not read by this release, like the next three */
-#define VCOL_SORT_CONFIG   4                /* Config.vcol */
+#define VCOL_SORT_DATASET  3                /* NAME.dvcol: descriptions, summaries and pages (utils/dataset) */
+#define VCOL_SORT_CONFIG   4                /* Config.vcol. Not read by this release, like the next two */
 #define VCOL_SORT_PACKAGE  5                /* NAME.pkg.vcol */
 #define VCOL_SORT_PART     6                /* a part of a package */
 #define VCOL_HIST_WIDTH    54               /* bytes of the index: 1, 2, 4, 8 */
@@ -103,7 +103,7 @@
 /* bytes 56..87: bit t % 8 of byte 56 + t / 8 */
 enum { VCOL_T_UINT, VCOL_T_INT, VCOL_T_FLOAT, VCOL_T_BOOL, VCOL_T_CHAR, VCOL_T_COMPLEX, VCOL_T_STRUCT, VCOL_T_ENUM, VCOL_T_BYTE, VCOL_T_FRACTION, VCOL_T_STRING, VCOL_T_NOMINAL, VCOL_T_ORDINAL,
        VCOL_T_IMAGE, VCOL_T_VIDEO, VCOL_T_AUDIO, VCOL_T_CLIP, VCOL_T_VECTOR, VCOL_T_MATRIX, VCOL_T_TENSOR, VCOL_T_GRAPH, VCOL_T_TREE, VCOL_T_MACHINE, VCOL_T_JSON, VCOL_T_YAML, VCOL_T_TIME, VCOL_T_DECIMAL,
-       VCOL_T_TABLE, VCOL_T_CODE, VCOL_T_URL, VCOL_T_EMAIL, VCOL_T_PHONE, VCOL_T_COUNT };
+       VCOL_T_TABLE, VCOL_T_CODE, VCOL_T_URL, VCOL_T_EMAIL, VCOL_T_PHONE, VCOL_T_VCOL, VCOL_T_COUNT };
 /* The header of an image, from B on:
  *    0..7    H            length of prefix, block and header, from byte 0 of the image; a multiple of 8
  *    8..15   length       of this image alone, without what stands behind it
@@ -147,6 +147,10 @@ static inline const char *vcol_hdr_wrong(const uint8_t *p) {
     const uint8_t f = p[VCOL_OFF_FLAGS], s = p[VCOL_OFF_STATE];
     if (!s) return "written before the 256-byte header: export it with the program that wrote it";
     if (p[VCOL_OFF_SORT] == VCOL_SORT_PROGRAMS) return "this file holds programs and rights (.qvcol), not data: open the .vcol beside it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_DATASET) return "this file holds summaries and pages (.dvcol), not data: open the .vcol beside it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_CONFIG) return "this file holds what belongs to the data of its folder (Config.vcol), not data: vcol config shows it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_PACKAGE) return "this is a package (.pkg.vcol): vcol pkg list shows what is in it";
+    if (p[VCOL_OFF_SORT] == VCOL_SORT_PART) return "this is a part of a package: vcol pkg list shows what is in it, when all parts are in one folder";
     if (vcol_hdr_history(p)) return f == VCOL_F_DB && s == (VCOL_S_NEW | VCOL_S_GROWS) && (p[54] == 1 || p[54] == 2 || p[54] == 4 || p[54] == 8) && p[55] <= 5 ? NULL : "bad header of a history";
     if (!(s & VCOL_S_NEW) || s >> 5 || p[53] || p[54] || p[55]) return "bad header";
     if ((f & VCOL_F_ENC) == 2 || f & VCOL_F_FS) return "the file is of a kind that this release does not know";
@@ -154,10 +158,13 @@ static inline const char *vcol_hdr_wrong(const uint8_t *p) {
     return NULL;
 }
 static inline int vcol_hdr_prefix_ok(const uint8_t *p) { return !vcol_hdr_wrong(p); }
-/* p: 56 bytes. Is this a file of programs? */
-static inline int vcol_hdr_programs(const uint8_t *p) {
-    return vcol_hdr_magic_ok(p) && vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN) && !p[VCOL_OFF_FLAGS] && p[VCOL_OFF_STATE] == VCOL_S_NEW && p[VCOL_OFF_MAY] == VCOL_MAY_ALL && p[VCOL_OFF_SORT] == VCOL_SORT_PROGRAMS && !p[54] && !p[55];
+/* p: 56 bytes. Is this a file with a list of objects, of this sort: PROGRAMS or DATASET? */
+static inline int vcol_hdr_objects(const uint8_t *p, int sort) {
+    return vcol_hdr_magic_ok(p) && vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN) && !p[VCOL_OFF_FLAGS] && p[VCOL_OFF_STATE] == VCOL_S_NEW && p[VCOL_OFF_MAY] == VCOL_MAY_ALL && p[VCOL_OFF_SORT] == sort && !p[54] && !p[55];
 }
+static inline int vcol_hdr_programs(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PROGRAMS); }
+static inline int vcol_hdr_packed(const uint8_t *p) { return vcol_hdr_objects(p, VCOL_SORT_PACKAGE) || vcol_hdr_objects(p, VCOL_SORT_PART); }      /* a package, or a part of one */
+static inline int vcol_hdr_listed(const uint8_t *p) { return vcol_hdr_programs(p) || vcol_hdr_objects(p, VCOL_SORT_DATASET) || vcol_hdr_packed(p); }
 /* p: a prefix that is right. 64 when salt and id stand behind it, else 0 */
 static inline uint32_t vcol_hdr_more(const uint8_t *p) { return p[VCOL_OFF_FLAGS] & VCOL_F_PARTITION || p[VCOL_OFF_STATE] & VCOL_S_VERSION ? VCOL_STAMP_LEN : 0; }
 /* where the header of the image begins: B */
@@ -1883,6 +1890,7 @@ enum { W5R_VALUES, W5R_VALID, W5R_ENDS, W5R_UNITS, W5R_INDEX, W5R_UNIQUE, W5R_PA
 #define W5T_CODE 0xF0
 #define W5T_STRUCT 0xF1
 #define W5T_ENUM 0xF2
+#define W5T_VCOL 0xF3                            /* whole Vcol files, one in each row (SPEC-NESTED): W5I_FILES with this code */
 #define W5T_BYTE 0x80                            /* one byte, or n of them, per row */
 #define W5T_BYTES 0x99                           /* any number of bytes */
 /* two numbers, real and imaginary: 0xA1 .. 0xA3 floats, 0xA8 .. 0xAB with sign, 0xAC .. 0xAF without. A fraction of two numbers without sign: 0xB0 .. 0xB3 */
@@ -2100,7 +2108,8 @@ void w5r_ext(const W5R *r, uint32_t k, const uint8_t **name, uint32_t *nl, int64
 int w5r_verify(W5R *r, char *err, size_t errlen);
 int w5r_integrity(const W5R *r, W5Integrity *out);
 
-const char *w5_format_name(uint8_t id);                          /* "png", ... "raw" */
+const char *w5_format_name(uint8_t id);                          /* "png", ... "raw"; of Vcol files W5_USE + what it is: "dataset", "database", "version", "filesystem", "archive", "package" */
+#define W5_USE 240
 uint8_t w5_format_of(const uint8_t *d, uint64_t n);
 
 /* Containers (SPEC section 15): one file holding a sequence of complete version 5 images ("segments") and a trailer that lists them. Appending rows writes a new

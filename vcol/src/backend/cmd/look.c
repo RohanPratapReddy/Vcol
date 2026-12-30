@@ -496,6 +496,7 @@ static int c_ls(CArgs *a) {
         V9Stat st;
         if (n > 1) c_note("%s%s:", k ? "\n" : "", p);
         if (v9_stat(c_path(p), &st)) { rc = c_say(vu_classify(errno, NULL), "%s: %s", p, strerror(errno)); break; }
+        if (!V9_ISDIR(st.st_mode) && c_pkg_is(p)) { rc = c_pkg_list(a, p); continue; }
         if (!V9_ISDIR(st.st_mode) && c_has(a, "untrusted")) { rc = c_ls_stranger(a, p); continue; }
         if (!V9_ISDIR(st.st_mode)) { rc = c_has(a, "table") || (vdb_is(c_path(p)) != 1 && !c_lists(c_path(p))) ? c_schema_out(a, p) : !c_has(a, "db") && vac_is(c_path(p)) ? c_arc_ls(a, p) : c_db_tables(a, p); continue; }
         static const char *const names[] = {"file", "size", "changed", "kind", "permissions"};

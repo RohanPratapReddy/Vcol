@@ -1833,6 +1833,10 @@ __all__ = [
     "Work",
     "work",
     "blocks",
+    "dataset",
+    "config",
+    "package",
+    "nested",
     "excel",
     "partitions",
     "tables",
@@ -2115,6 +2119,40 @@ def blocks(command, path=None):
     blocks({"do": "catalog"}): all functions, steps, conditions, aggregates and charts with their options. Commands and answers: vcol/src/backend/utils/blocks/blocks.h.
     It waits for the answer; work("blocks", path, command=..) does not."""
     return work("blocks", path, command=command).result()
+
+
+def dataset(path, do="list", **options):
+    """What people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages. They lie beside it in NAME.dvcol; nothing in them runs.
+
+    dataset("shop.vcol", check=True): {"revision", "objects": [..], "missing": [..], "problems": [..]}; ("get", number=4); ("uses", number=4): who names it.
+    dataset("shop.vcol", "save", revision=0, objects=[{"number": 0, "kind": "summary", "name": "revenue", "text": {"table": "sales", "formula": "=SUM([price]*[amount])"}}]): revision is that of the
+    list; when somebody was faster it is an error, and nothing is written. ("drop", revision=.., numbers=[4], anyway=True); ("rename", revision=.., number=4, to="income"), also in all that name it.
+    Commands and answers: vcol/src/backend/utils/dataset/dataset.h. It waits; work("dataset", path, command=..) does not."""
+    return work("dataset", path, command={"do": do, **options}).result()
+
+
+def config(path, do="list", **options):
+    """What lies in the Config.vcol of a folder, the one file that holds what belongs to its data: programs, pages, histories, lookup files, signatures. path: the folder or a file in it.
+
+    config("data"); config("data", "check"); config("data", "out", name="shop.qvcol", to="copy.qvcol"); "take", "drop" (name), "tidy". Answers: vcol/src/backend/utils/config/config.h. It waits."""
+    return work("config", path, command={"do": do, **options}).result()
+
+
+def package(do, **options):
+    """NAME.pkg.vcol: data and all that belongs to them as one file, to send or keep. Nothing in it runs.
+
+    package("pack", what=["shop.vcol"], to="shop.pkg.vcol", part=2 << 30, logs=True); package("list", path="shop.pkg.vcol"); ("check", path=..); ("unpack", path=.., to="folder"); ("join", ..).
+    Answers: vcol/src/backend/utils/package/package.h. It waits."""
+    return work("package", command={"do": do, **options}).result()
+
+
+def nested(do, path=None, place=None, **options):
+    """A Vcol file that lies in another one: in a cell of a column of the type vcol, in an archive, a file system or a package.
+
+    nested("info", "big.vcol", "files.data[7]"): use, bytes, tables; ("verify", "big.vcol"): it and all files in it; ("open", ..)["name"]: a name that everything that reads takes in this process,
+    until ("close", name=..). Places can stand behind each other: "2026/sales.vcol::notes.file[3]". Answers: vcol/src/backend/utils/nested/nested.h. It waits."""
+    ask = {"do": do, "path": path, "place": place, **options}
+    return work("nested", command={k: v for k, v in ask.items() if v is not None}).result()
 
 
 def excel(do, path=None, **options):

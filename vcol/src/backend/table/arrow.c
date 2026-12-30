@@ -388,7 +388,7 @@ static void nest_note(const struct ArrowSchema *sc, W5In *c, W5Keep *k) {
             c->kind = W5I_DOCS; c->mode = mode >= 0 && d.node[mode].t == WJ_INT && d.node[mode].v.i == 1; c->yaml = yaml >= 0 && d.node[yaml].t == WJ_TRUE;
         } else if (c->kind == W5I_BYTES && !c->nw && SAYS("file")) {
             const int64_t code = meta_get(&d, m, "code");
-            if (code >= 0 && d.node[code].t == WJ_INT && d.node[code].v.i >= 0xE1 && d.node[code].v.i <= 0xE6) { c->kind = W5I_FILES; c->arr.code = (int)d.node[code].v.i; }
+            if (code >= 0 && d.node[code].t == WJ_INT && ((d.node[code].v.i >= 0xE1 && d.node[code].v.i <= 0xE6) || d.node[code].v.i == W5T_VCOL)) { c->kind = W5I_FILES; c->arr.code = (int)d.node[code].v.i; }
         } else if (c->kind == W5I_LABELS && SAYS("enum")) enum_noted(c, &d, m, k);
         else if (c->kind == W5I_TEXT && SAYS("labels")) {
             const int64_t o = meta_get(&d, m, "ordered");

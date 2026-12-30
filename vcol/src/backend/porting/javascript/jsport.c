@@ -390,7 +390,7 @@ static void js_column_in(napi_env env, JsJob *j, napi_value c, W5In *in) {
         uint64_t *ends;
         in->bytes = js_pieces(env, j, c, &ends, &n); in->ends = ends;
         in->types = js_bytes(env, j, js_prop(env, c, "types"), &in->types_len);
-        if (in->kind == W5I_FILES) in->arr.code = dtype >= 0xE1 && dtype <= 0xE3 ? (int)dtype : 0xE1;
+        if (in->kind == W5I_FILES) in->arr.code = (dtype >= 0xE1 && dtype <= 0xE3) || dtype == W5T_VCOL ? (int)dtype : 0xE1;
         if (in->kind == W5I_DOCS) {
             uint64_t kl;
             in->yaml = !strcmp(kind, "yaml"); in->mode = js_int(env, j, js_prop(env, c, "mode"), 1); in->lossless_yaml = js_flag(env, js_prop(env, c, "losslessYaml"));

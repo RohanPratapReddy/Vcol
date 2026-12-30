@@ -637,7 +637,14 @@ static int xg_change(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {
     return xg_png_out(c, &g, o);
 }
 
+/* vcol_info(x): what a Vcol file is that is a value: use, bytes, tables with their rows, as a document */
+static int xg_vcol(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {
+    WJBuf b = {0}; char why[600] = ""; (void)n; (void)how; if (a->t != XV_BYTES) return x_no(c, VU_E_DATA, "vcol_info() takes a value that is a Vcol file");
+    const int rc = ns_info(a->v.p, a->n, &b, why, sizeof why); if (rc) { free(b.p); return x_no(c, rc, "%s", why); }
+    return xv_buf(c, XV_JSON, &b, o);
+}
 #define X_MEDIA_FNS \
+    {"vcol_info", 1, 1, 0, 0, xg_vcol}, \
     {"media_info", 1, 1, 0, XG_INFO, xg_ask}, {"media_format", 1, 1, 0, XG_FORMAT, xg_ask}, {"image_width", 1, 1, 0, XG_WIDTH, xg_ask}, {"image_height", 1, 1, 0, XG_HEIGHT, xg_ask}, {"image_channels", 1, 1, 0, XG_CHANNELS, xg_ask}, \
     {"video_fps", 1, 1, 0, XG_FPS, xg_ask}, {"video_duration", 1, 1, 0, XG_SECONDS, xg_ask}, {"video_frame_count", 1, 1, 0, XG_FRAMES, xg_ask}, {"audio_sample_rate", 1, 1, 0, XG_RATE, xg_ask}, {"audio_channels", 1, 1, 0, XG_SOUNDS, xg_ask}, {"audio_duration", 1, 1, 0, XG_SECONDS, xg_ask}, \
     {"media_convert", 2, 3, 0, 0, xg_change}, {"media_tensor", 1, 2, 0, 1, xg_change},

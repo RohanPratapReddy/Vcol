@@ -2,6 +2,7 @@
  * threads [folder] [rounds]. Under ThreadSanitizer: make races */
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
+#include "companion.h"
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -144,7 +145,7 @@ int main(int argc, char **argv) {
     char e[600] = "", q[200], want[60]; const char *end[] = {"", ".db", ".wal", ".lock", ".readers", ".readers.next"};
     snprintf(file, sizeof file, "%s/threads_test.vcol", dir); snprintf(kfile, sizeof kfile, "%s/threads_keys.vcol", dir);
     for (int k = 0; k < 12; k++) { char p[960]; snprintf(p, sizeof p, "%s%s", k < 6 ? file : kfile, end[k % 6]); unlink(p); }
-    { char p[960]; snprintf(p, sizeof p, "%s/threads_test.qvcol", dir); unlink(p); /* the whole path: another one does not count */
+    { char p[960]; snprintf(p, sizeof p, "%s/threads_test.qvcol", dir); co_gone(p); /* the whole path: another one does not count */
 #ifdef _WIN32
       char whole[700]; if (!_fullpath(whole, dir, sizeof whole)) return 1;
       snprintf(p, sizeof p, "%s/threads_conf", whole);

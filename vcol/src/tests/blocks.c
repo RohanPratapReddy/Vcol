@@ -4,6 +4,7 @@
 #include "../backend/db/db.h"
 #include "../backend/utils/blocks/blocks.h"
 #include "../backend/utils/utils.h"
+#include "companion.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,7 +323,7 @@ int main(int argc, char **argv) { setvbuf(stdout, NULL, _IOLBF, 0);
     }
     static const char *const files[] = {"t.vcol", "db.vcol", "other.vcol", "shop.sales.vcol"};
     static const char *const beside[] = {"", ".lock", ".readers", ".db", ".wal"};
-    { char q[500]; snprintf(q, sizeof q, "%s/blocks_db.qvcol", dir); remove(q); }
+    { char q[500]; snprintf(q, sizeof q, "%s/blocks_db.qvcol", dir); co_gone(q); }
     for (int k = 0; k < 4; k++) { snprintf(path[k], sizeof path[k], "%s/blocks_%s", dir, files[k]); for (int z = 0; z < 5; z++) { char t[2200]; snprintf(t, sizeof t, "%s%s", path[k], beside[z]); remove(t); } }
     snprintf(path[0], sizeof path[0], "%s/t.vcol", dir); remove(path[0]);
     Vdb *d = NULL, *p = NULL; VdbOpt o; memset(&o, 0, sizeof o); char t[900];

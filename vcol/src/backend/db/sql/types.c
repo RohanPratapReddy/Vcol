@@ -52,7 +52,7 @@ static int so_type(Sq *q, int inside, int deep, WJBuf *src, WJBuf *o) {
     static const struct { const char *w, *t, *more; } sql[] = {{"int", "i4", ""}, {"integer", "i4", ""}, {"int4", "i4", ""}, {"tinyint", "i1", ""}, {"smallint", "i2", ""}, {"int2", "i2", ""}, {"bigint", "i8", ""}, {"int8", "i8", ""}, {"real", "f4", ""}, {"float4", "f4", ""},
         {"float", "f8", ""}, {"float8", "f8", ""}, {"double", "f8", ""}, {"boolean", "bool", ""}, {"bool", "bool", ""}, {"text", "text", ""}, {"varchar", "text", ""}, {"string", "text", ""}, {"json", "json", ""}, {"jsonb", "json", ""}, {"date", "datetime", ",\"unit\":\"D\""},
         {"timestamp", "datetime", ",\"unit\":\"us\""}, {"datetime", "datetime", ",\"unit\":\"us\""}, {"bytea", "bytes", ""}, {"blob", "bytes", ""}};
-    static const char *const whole[] = {"graph", "tree", "machine", "image", "video", "audio", "nominal"};      /* the first three can also stand in a struct */
+    static const char *const whole[] = {"graph", "tree", "machine", "image", "video", "audio", "nominal", "vcol"};      /* the first three can also stand in a struct */
     char w[24], k; int n; if (q->t != SQ_WORD || q->s.n >= sizeof w) return 0;
     snprintf(w, sizeof w, "%s", (const char *)q->s.p); for (char *z = w; *z; z++) *z = (char)tolower((unsigned char)*z);
     if (deep > 60) { sq_no(q, VU_E_LIMIT, "structs stand too deep in each other"); return -1; }

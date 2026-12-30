@@ -10,12 +10,15 @@
 #![forbid(unsafe_code)]
 
 pub mod boxes;
+pub mod config;
+pub mod dataset;
 pub mod error;
 pub mod format;
 pub mod header;
 pub mod integrity;
 mod json;
 pub mod limits;
+pub mod package;
 mod prefix;
 pub mod profile;
 pub mod programs;
@@ -37,10 +40,13 @@ pub mod through;
 pub mod writer;
 
 pub use boxes::{SafeBox, SafeTable};
+pub use config::Config;
+pub use dataset::Dataset;
 pub use error::{Error, Result};
 #[cfg(feature = "aead")]
 pub use keys::{Password, SealKey};
 pub use limits::Limits;
+pub use package::{Package, Part};
 #[cfg(feature = "aead")]
 pub use proven::ProvenFile;
 pub use programs::Programs;

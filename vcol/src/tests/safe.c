@@ -4,6 +4,7 @@
 #include "../backend/vcol.h"
 #include "../backend/utils/utils.h"
 #include "../backend/utils/checks/check.h"
+#include "../backend/utils/config/config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,12 @@ int vcol_safe_parts_table(const VcolSafeParts *f, uint64_t k, uint64_t *rows, ui
 int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen) { (void)f; (void)out; (void)n; (void)off; (void)err; (void)errlen; return -1; }
 void vcol_safe_parts_close(VcolSafeParts *f) { (void)f; }
 int vcol_safe_programs(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen) { (void)p; (void)n; (void)digest; (void)err; (void)errlen; return -1; }
+int vcol_safe_dataset(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen) { (void)p; (void)n; (void)digest; (void)err; (void)errlen; return -1; }
+int vcol_safe_here(void) { return 0; }
+int vcol_safe_config(VcolSafeRead r, void *c, uint64_t n, VcolSafeConfig *o, char *err, size_t errlen) { (void)r; (void)c; (void)n; (void)o; (void)err; (void)errlen; return -1; }
+int vcol_safe_list(const uint8_t *p, size_t n, uint64_t files, uint64_t low, uint64_t end, int package, char *err, size_t errlen) { (void)p; (void)n; (void)files; (void)low; (void)end; (void)package; (void)err; (void)errlen; return -1; }
+int vcol_safe_package(VcolSafeRead r, void *c, uint64_t n, VcolSafePackage *o, char *err, size_t errlen) { (void)r; (void)c; (void)n; (void)o; (void)err; (void)errlen; return -1; }
+int vcol_safe_part(VcolSafeRead r, void *c, uint64_t n, VcolSafePart *o, char *err, size_t errlen) { (void)r; (void)c; (void)n; (void)o; (void)err; (void)errlen; return -1; }
 int vcol_lepton_here(void) { return 0; }
 uint64_t vcol_lepton_pack(const uint8_t *p, uint64_t n, uint8_t *out) { (void)p; (void)n; (void)out; return 0; }
 int vcol_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size) { (void)p; (void)n; (void)out; (void)size; return -1; }

@@ -48,7 +48,7 @@ static inline unsigned elem_size(uint32_t e) {
     }
     return 0;
 }
-static inline int dtype_ok(uint32_t d) { return elem_size(d) || d == 0x90 || (d >= 0xE1 && d <= 0xF2) || d == 0x80 || d == 0x99 || (d >= 0xA1 && d <= 0xA3) || (d >= 0xA8 && d <= 0xAF) || (d >= 0xB0 && d <= 0xB3) || (d >= 0xC0004000u && d <= 0xC0004012u); }
+static inline int dtype_ok(uint32_t d) { return elem_size(d) || d == 0x90 || (d >= 0xE1 && d <= 0xF3) || d == 0x80 || d == 0x99 || (d >= 0xA1 && d <= 0xA3) || (d >= 0xA8 && d <= 0xAF) || (d >= 0xB0 && d <= 0xB3) || (d >= 0xC0004000u && d <= 0xC0004012u); }
 static inline int zero(const uint8_t *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) if (p[i]) return 0; return 1; }
 
 /* ------------------------------------------------------------------ the open file */
@@ -1625,7 +1625,7 @@ static inline V5File *open_common(V5File *f, int profile, char *err, size_t errl
         uint64_t xo = v5f_r32(x + 32), xl = v5f_r32(x + 36);
         if (v5f_r32(x) != i || (c->parent != V5_NONE && c->parent >= i) || c->space >= f->ns || (c->elem && !elem_size(c->elem)) || (c->role > 33 && c->role != 37 && (c->role < 47 || c->role > 80)) || c->rank > 8 || c->quality > 5 || c->order > 2 ||
             xo > plen[2] || xl > plen[2] - xo || (xl && xo < 40 * nc) || xl < 4ull * c->rank) FAIL("bad column metadata of column %u", i);
-        if ((c->dtype == 0x90 || c->dtype == 0x99 || c->dtype == 0xEA || c->dtype == 0xEB || c->dtype == 0xF1) && c->elem) FAIL("a text column with numbers of its own");
+        if ((c->dtype == 0x90 || c->dtype == 0x99 || c->dtype == 0xEA || c->dtype == 0xEB || c->dtype == 0xF1 || c->dtype == 0xF3) && c->elem) FAIL("a text column with numbers of its own");
         c->extra = part[2] + xo; c->extra_len = (uint32_t)xl;
         c->rows = r64(part[3] + 24ull * c->space + 8);
         if (c->nulls > c->rows) FAIL("bad null count");
@@ -1925,6 +1925,9 @@ static void fec_points(uint64_t fs, uint64_t base, uint64_t per, uint64_t cap, u
     if (b < a) b = a;
     o[0] = fs; o[1] = base + a * per - fs; o[2] = base + a * per; o[3] = (b - a) * per; o[4] = base + b * per; o[5] = size - o[4];
 }
+/* files with a list: where it begins, and what stands behind it */
+static uint64_t hdr_list_at(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST : hdr_g64(h + 288); }
+static uint64_t hdr_list_end(const uint8_t *h) { return vcol_hdr_packed(h) ? VCOL_HDR_FIRST + (vcol_hdr_objects(h, VCOL_SORT_PACKAGE) ? hdr_g64(h + 280) : 0) : hdr_g64(h + 304); }
 /* size and places in h as they have to be for the file fd, which has size bytes now. h: what hdr_get gave. 0: done, 1: the block of repair bytes makes no sense, -1: errno */
 static int hdr_fit_to(int fd, uint8_t h[HDR_READ], uint64_t size) {
     uint8_t ft[FEC5_FOOTER], hd[32], lf[FOOT];
@@ -1937,8 +1940,8 @@ static int hdr_fit_to(int fd, uint8_t h[HDR_READ], uint64_t size) {
     if (hdr_rd(fd, hd, sizeof hd, fs)) return -1;
     const uint64_t k = fec_r16(hd + 6), m = fec_r16(hd + 8), shard = fec_r32(hd + 12), n = fec_r32(hd + 24), cap = k * shard, per = m * shard;
     if (memcmp(hd, "FEC5", 4) || !cap || !m || k + m > 255 || shard % 8 || fec_r64(hd + 16) != de || !de || n != (de - 1) / cap + 1 || n > fl / per) return 1;
-    if (vcol_hdr_programs(h)) {                                      /* its list and its contents */
-        meta = hdr_g64(h + 288); data = hdr_g64(h + 304);
+    if (vcol_hdr_listed(h)) {                                        /* its list and its contents */
+        meta = hdr_list_at(h); data = hdr_list_end(h);
         if (meta != VCOL_HDR_FIRST || data < meta || data > de) return 1;
     } else if (!hdr_short(h)) {
         meta = hdr_span(h);
@@ -2185,11 +2188,11 @@ static int fec_add_kept(const char *path, uint8_t fec_pct, const FecKept *q, uin
     /* The size and the places of the repair bytes go into the prefix BEFORE the stripes are hashed and encoded: they are in the first one */
     {
         uint8_t h[HDR_READ];
-        const int is = hdr_get_any(fd, h), code = is > 0 && vcol_hdr_programs(h);
+        const int is = hdr_get_any(fd, h), code = is > 0 && vcol_hdr_listed(h);
         int wrong = is < 0;
         if (is > 0 && !hdr_grows(h)) {
             const uint64_t eof = fec_start + FEC5_HDR + total_dir + total_parity + FEC5_FOOTER, per = (uint64_t)m_per * shard_size;
-            uint64_t o[6], meta = code ? hdr_g64(h + 288) : hdr_short(h) ? 0 : hdr_span(h), data = code ? hdr_g64(h + 304) : 0;
+            uint64_t o[6], meta = code ? hdr_list_at(h) : hdr_short(h) ? 0 : hdr_span(h), data = code ? hdr_list_end(h) : 0;
             uint8_t lf[FOOT];
             if (!code && meta && meta + FOOT <= data_end && !hdr_rd(fd, lf, sizeof lf, meta)) { data = fec_r64(lf + 24); meta += FOOT; }
             if (hdr_short(h) || (data >= meta && data <= data_end)) {

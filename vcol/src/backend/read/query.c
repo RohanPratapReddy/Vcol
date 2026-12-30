@@ -180,6 +180,12 @@ int w5v_json(const W5Val *v, uint64_t r, int ascii, WJBuf *o) {
             wj_free(&d);
             return rc;
         }
+        if (v->dtype == W5T_VCOL) {                                  /* a whole file is not a thing to look at in a text: what it is, its size and its digest */
+            uint8_t sha[32]; char t[160]; const uint8_t f = file_form(W5T_VCOL, v->bytes + a, n); v9_sha256(v->bytes + a, (size_t)n, sha);
+            int l = snprintf(t, sizeof t, "{\"use\": \"%s\", \"bytes\": %llu, \"sha256\": \"", w5_format_name(f), (unsigned long long)n);
+            for (int k = 0; k < 32; k++) l += snprintf(t + l, sizeof t - (size_t)l, "%02x", sha[k]);
+            wjb_put(o, t, (uint64_t)l); wjb_put(o, "\"}", 2); return 0;
+        }
         if (v->formats || v->dtype == W5T_BYTE || v->dtype == W5T_BYTES) { b64(v->bytes + a, n, o); return 0; }
         return wj_quote(v->bytes + a, n, ascii, o);
     }
@@ -1960,7 +1966,7 @@ static int r_verify(W5R *r, int bytes, char *err, size_t errlen) {      /* bytes
             if (v.formats) {
                 int fk = w5r_kid(r, i, rd2_FORMAT);
                 for (uint64_t q = 0; q < n && fk >= 0; q++) {
-                    uint8_t want = v.valid && !v.valid[q] ? 0 : w5_format_of(v.bytes + (q ? v.ends[q - 1] : 0), v.ends[q] - (q ? v.ends[q - 1] : 0));
+                    uint8_t want = v.valid && !v.valid[q] ? 0 : file_form(c->dtype, v.bytes + (q ? v.ends[q - 1] : 0), v.ends[q] - (q ? v.ends[q - 1] : 0));
                     if (want != v.formats[q]) { w5v_free(&v); return rd2_fail(err, errlen, "a format id does not fit its file"); }
                 }
             }
@@ -1989,6 +1995,7 @@ const char *w5_format_name(uint8_t id) {
     case 8: return "svg"; case 9: return "heic"; case 10: return "tiff"; case 16: return "mp4"; case 17: return "mkv"; case 18: return "webm"; case 19: return "mov";
     case 20: return "avi"; case 32: return "wav"; case 33: return "flac"; case 34: return "opus"; case 35: return "mp3"; case 36: return "aac"; case 37: return "ogg"; case 38: return "aiff";
     case 0: return NULL;
+    case W5_USE + 1: return "dataset"; case W5_USE + 2: return "database"; case W5_USE + 3: return "version"; case W5_USE + 4: return "filesystem"; case W5_USE + 5: return "archive"; case W5_USE + 6: return "package";
     }
     return "raw";
 }

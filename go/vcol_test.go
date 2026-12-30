@@ -419,8 +419,27 @@ func TestWork(t *testing.T) {
 	if b, err := Tables(ctx, "list", many, nil); err != nil || string(b) != `{"tables":[{"name":"a","id":0,"rows":2},{"name":"A","id":1,"rows":2}],"named":true}` {
 		t.Fatalf("Tables: %s, %v", b, err)
 	}
+	if b, err := Dataset(ctx, many, map[string]any{"do": "save", "revision": 0, "objects": []any{map[string]any{"number": 0, "kind": "input", "name": "rate", "text": map[string]any{"value": 2}}}}); err != nil || !strings.Contains(string(b), `"numbers":[1]`) {
+		t.Fatalf("Dataset save: %s, %v", b, err)
+	}
+	if b, err := Dataset(ctx, many, map[string]any{"do": "get", "number": 1}); err != nil || !strings.Contains(string(b), `"value":2`) {
+		t.Fatalf("Dataset get: %s, %v", b, err)
+	}
 	if b, err := History(ctx, "on", many, map[string]any{"most": 300}); err != nil || !strings.Contains(string(b), `"index_bytes":2`) {
 		t.Fatalf("History on: %s, %v", b, err)
+	}
+	if b, err := Config(ctx, many, map[string]any{"do": "check"}); err != nil || !strings.Contains(string(b), `"wrong":0`) {
+		t.Fatalf("Config check: %s, %v", b, err)
+	}
+	box := many + ".pkg.vcol"
+	if b, err := Package(ctx, map[string]any{"do": "pack", "what": []string{many}, "to": box}); err != nil {
+		t.Fatalf("Package pack: %s, %v", b, err)
+	}
+	if b, err := Package(ctx, map[string]any{"do": "check", "path": box}); err != nil || !strings.Contains(string(b), `"wrong":0`) {
+		t.Fatalf("Package check: %s, %v", b, err)
+	}
+	if b, err := Nested(ctx, map[string]any{"do": "info", "path": box}); err != nil || !strings.Contains(string(b), `"use":"package"`) {
+		t.Fatalf("Nested info: %s, %v", b, err)
 	}
 	if b, err := History(ctx, "list", many, nil); err != nil || !strings.Contains(string(b), "switched on") {
 		t.Fatalf("History list: %s, %v", b, err)

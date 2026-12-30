@@ -9,6 +9,8 @@ static int c_verify(CArgs *a) {
     for (uint32_t k = 0; !rc && k < a->n; k++) {
         const char *f = a->pos[k];
         char err[512] = "";
+        if (c_has(a, "deep")) { rc = c_deep(a, f, &bad); continue; }
+        if (c_pkg_is(f)) { const int no = c_pkg_check(a, f); if (no == CX_NONE) bad = 1; else rc = no; continue; }
         int db = vdb_is(c_path(f)) == 1;
         const int trust = t && c_has(a, "untrusted");                  /* it is judged, or its seal is checked, before anything of it is read */
         if (!t && c_has(a, "untrusted") && (db || use || c_hides(c_path(f)))) {      /* every table of it */
@@ -444,7 +446,9 @@ static int c_seal_cmd(CArgs *a, int open) {
     if (!f) return open ? c_unseal_new(a) : c_seal_new(a);
     if (a->n != 2) return c_usage("--secret-file needs the name of the new file");
     if (c_has(a, "key") || c_has(a, "to") || c_has(a, "from") || c_has(a, "hide") || c_has(a, "password") || c_has(a, "password-file")) return c_usage("--secret-file goes alone: it is the older way, with no seal inside");
-    int rc = c_secret(f, s);
+    int rc = vcol_name_free(c_path(a->pos[1]), err, sizeof err);
+    if (rc) return c_say(rc, "%s", err);
+    rc = c_secret(f, s);
     if (!rc && vu_exists(c_path(a->pos[1])) == 1 && !c_has(a, "force")) rc = c_say(VU_E_EXISTS, "%s: it exists already (--force replaces it)", a->pos[1]);
     if (!rc && (open ? w5_unseal : w5_seal)(c_path(a->pos[0]), c_path(a->pos[1]), s, err, sizeof err)) rc = c_w5(err);
     memset(s, 0, sizeof s);

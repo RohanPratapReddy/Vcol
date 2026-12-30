@@ -67,6 +67,7 @@ static int hdr_type_of(uint32_t d, int timed) {
                                       VCOL_T_TREE, VCOL_T_GRAPH, VCOL_T_MACHINE, VCOL_T_CODE, VCOL_T_STRUCT, VCOL_T_ENUM};
         return t[d - 0xE1];
     }
+    if (d == W5T_VCOL) return VCOL_T_VCOL;
     if (d == 0x99) return VCOL_T_BYTE;
     if (d == 0x43 && timed) return VCOL_T_TIME;
     switch (d >> 4) {
@@ -169,10 +170,10 @@ static int hdr_get(int fd, uint8_t h[HDR_READ]) {
     if (hdr_rd(fd, h, (uint64_t)st.st_size < HDR_READ ? (uint64_t)st.st_size : HDR_READ, 0)) return -1;
     return vcol_hdr_prefix_ok(h) && (uint64_t)st.st_size >= vcol_hdr_at(h);
 }
-/* the same, but a file of programs has a right prefix too: for what only looks after size and repair bytes */
+/* the same, but a file with a list of objects has a right prefix too: for what only looks after size and repair bytes */
 static int hdr_get_any(int fd, uint8_t h[HDR_READ]) {
     const int is = hdr_get(fd, h); V9Stat st;
-    return is || !vcol_hdr_programs(h) ? is : v9_fstat(fd, &st) ? -1 : (uint64_t)st.st_size >= VCOL_HDR_FIRST;
+    return is || !vcol_hdr_listed(h) ? is : v9_fstat(fd, &st) ? -1 : (uint64_t)st.st_size >= VCOL_HDR_FIRST;
 }
 /* how many bytes the digest covers, 0: H cannot be right */
 static uint64_t hdr_span(const uint8_t h[HDR_READ]) {
@@ -249,4 +250,23 @@ static int hdr_version(const char *path) {
     VHead k;
     if (hdr_head(path, &k) <= 0 || !(k.state & VCOL_S_VERSION)) return 0;
     return k.state & VCOL_S_DIFF ? 2 : 1;
+}
+
+/* ================================================================ Vcol files as values */
+
+/* What a Vcol file is that lies in a cell, from its first bytes: 1 dataset, 2 database, 3 version, 4 file system, 5 archive, 6 package; 0: it cannot lie there, and *why says it */
+static uint8_t hdr_use(const uint8_t *p, uint64_t n, const char **why) {
+    const char *no = NULL; uint8_t use = 0;
+    if (n < VCOL_HDR_PREFIX_LEN || !vcol_hdr_magic_ok(p) || !vcol_hdr_version_ok(p + VCOL_HDR_MAGIC_LEN)) no = "this is no Vcol file";
+    else if (vcol_hdr_objects(p, VCOL_SORT_PACKAGE)) use = 6;
+    else if (vcol_hdr_history(p)) no = "a history (.vcol.hist) alone is no value: put the file in as a package";
+    else if (!(no = vcol_hdr_wrong(p))) {
+        const uint8_t f = p[VCOL_OFF_FLAGS], s = p[VCOL_OFF_STATE];
+        if (s & VCOL_S_DIFF) no = "a version that holds only differences is no value: put the file in as a package, with its versions";
+        else if (f & VCOL_F_PARTITION) no = "one file of a set is no value: put the set in as a package";
+        else if (f & VCOL_F_LOG) no = "this is a log, not data";
+        else use = f & VCOL_F_ARCHIVE ? 5 : s & VCOL_S_VERSION ? 3 : f & VCOL_F_DB ? 2 : 1;
+    }
+    if (why) *why = no;
+    return use;
 }

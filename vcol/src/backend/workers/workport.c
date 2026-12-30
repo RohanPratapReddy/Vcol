@@ -2,11 +2,11 @@
 #include "workport.h"
 #include "../utils/socks/socks.h"
 
-enum { WP_SQL = 1, WP_DOC, WP_READ, WP_COUNT, WP_STAT, WP_VERSIONS, WP_ROWS, WP_CALL, WP_ARCHIVE, WP_FAMILY, WP_NET, WP_KEY, WP_STEP, WP_BLOCKS, WP_EXCEL, WP_SETS, WP_TABLES, WP_HISTORY, WP_FN };
+enum { WP_SQL = 1, WP_DOC, WP_READ, WP_COUNT, WP_STAT, WP_VERSIONS, WP_ROWS, WP_CALL, WP_ARCHIVE, WP_FAMILY, WP_NET, WP_KEY, WP_STEP, WP_BLOCKS, WP_EXCEL, WP_SETS, WP_TABLES, WP_HISTORY, WP_DATASET, WP_ASK, WP_FN };
 /* how: who does it. WP_CALL: wk_do_call with op, a WK_. need: P path, L its line, 2 to, f from, k key, q sql, m command, c columns, v version, d rows or from, r rows or start and count; w: it may wait */
 typedef struct { const char *name; int how, op; const char *need; } WpOp;
 static const WpOp wp_ops[] = {
-    {"sql", WP_SQL, 0, "Pqw"}, {"doc", WP_DOC, 0, "Pmw"}, {"key", WP_KEY, 0, "PLw"}, {"step", WP_STEP, 0, "Pw"}, {"blocks", WP_BLOCKS, 0, ""}, {"excel", WP_EXCEL, 0, "w"}, {"partitions", WP_SETS, 0, "Pw"}, {"tables", WP_TABLES, 0, "Pw"}, {"history", WP_HISTORY, 0, "Pw"}, {"read", WP_READ, 0, "P"}, {"count", WP_COUNT, 0, "P"}, {"stat", WP_STAT, 0, "P"}, {"versions", WP_VERSIONS, 0, "P"},
+    {"sql", WP_SQL, 0, "Pqw"}, {"doc", WP_DOC, 0, "Pmw"}, {"key", WP_KEY, 0, "PLw"}, {"step", WP_STEP, 0, "Pw"}, {"blocks", WP_BLOCKS, 0, ""}, {"excel", WP_EXCEL, 0, "w"}, {"partitions", WP_SETS, 0, "Pw"}, {"tables", WP_TABLES, 0, "Pw"}, {"history", WP_HISTORY, 0, "Pw"}, {"dataset", WP_DATASET, 0, "Pw"}, {"config", WP_ASK, 0, "Pw"}, {"package", WP_ASK, 1, "w"}, {"nested", WP_ASK, 2, "w"}, {"read", WP_READ, 0, "P"}, {"count", WP_COUNT, 0, "P"}, {"stat", WP_STAT, 0, "P"}, {"versions", WP_VERSIONS, 0, "P"},
     {"check", WP_CALL, WK_CHECK, "P"}, {"verify", WP_CALL, WK_VERIFY, "P"}, {"digest", WP_CALL, WK_DIGEST, "P"},
     {"write", WP_ROWS, WK_WRITE, "PLdw"}, {"append", WP_ROWS, WK_APPEND, "PLdw"}, {"upsert", WP_ROWS, WK_UPSERT, "PLdkw"}, {"delete", WP_CALL, WK_DELETE, "PLrw"},
     {"drop_columns", WP_CALL, WK_DROP_COLUMNS, "PLcw"}, {"rename_column", WP_CALL, WK_RENAME_COLUMN, "PLf2w"}, {"compact", WP_CALL, WK_COMPACT, "PLw"}, {"clean", WP_CALL, WK_CLEAN, "PLw"},
@@ -348,6 +348,22 @@ static int64_t wp_blocks(WpTask *e, char *err, size_t errlen) {      /* see util
     if (d) (void)vdb_close(d, x, sizeof x);
     return rc;
 }
+static int64_t wp_dataset(WpTask *e, char *err, size_t errlen) {     /* see utils/dataset/dataset.h. The data is only read */
+    Vdb *d = NULL; char x[200];
+    if (!e->data.n) return vu_fail(err, errlen, VU_E_ARG, "'command' is not given: {\"do\": ..}");
+    const int guard = e->guard; e->guard |= 2;
+    int rc = wp_open(e, &d, err, errlen);
+    if (!rc) { wjb_put(&e->data, "", 1); e->data.n--; rc = vcol_dataset_at(d, guard, (const char *)e->data.p, &e->out, err, errlen); }
+    if (d) (void)vdb_close(d, x, sizeof x);
+    return rc;
+}
+/* config, package, nested: "command" says all of it, also the names of files. So a task that may not name files, or not change them, cannot be one of these; vcol net does not take them either */
+static int64_t wp_ask(WpTask *e, char *err, size_t errlen) {
+    if (!e->data.n) return vu_fail(err, errlen, VU_E_ARG, "'command' is not given: {\"do\": ..}");
+    if (e->guard || e->cap) return vu_fail(err, errlen, VU_E_PERM, "this task names files, which is not allowed here");
+    wjb_put(&e->data, "", 1); e->data.n--; const char *ask = (const char *)e->data.p;
+    return !e->op->op ? vcol_config(e->path, ask, e->data.n, &e->out, err, errlen) : e->op->op == 1 ? vcol_package(ask, e->data.n, &e->out, err, errlen) : vcol_nested(ask, e->data.n, &e->out, err, errlen);
+}
 static int64_t wp_excel(WpTask *e, char *err, size_t errlen) {
     if (e->excel == 1) return w5_xlsx_sheets(e->from, &e->out, err, errlen) ? vu_classify(0, err) : 0;
     return e->excel == 2 ? vdb_excel_in(e->from, e->path, &e->x, &e->out, err, errlen) : vdb_excel_out(e->path, e->c.to, &e->x, &e->out, err, errlen);
@@ -364,6 +380,8 @@ static int64_t wp_run(void *ctx, char *err, size_t errlen) {
     case WP_KEY: return wp_key(e, err, errlen);
     case WP_STEP: return wp_step(e, err, errlen);
     case WP_BLOCKS: return wp_blocks(e, err, errlen);
+    case WP_DATASET: return wp_dataset(e, err, errlen);
+    case WP_ASK: return wp_ask(e, err, errlen);
     case WP_EXCEL: return wp_excel(e, err, errlen);
     case WP_READ: return wp_read(e, err, errlen);
     case WP_COUNT: if ((rc = vu_count(e->at, &n, err, errlen))) return rc; wp_n(&e->out, n); return 0;
@@ -545,7 +563,7 @@ static int wp_options(WpTask *e, WkJob *j) {
     if (e->op->how == WP_ROWS && e->table && c->op == WK_WRITE && vdb_is(e->path) == 1) return o->rc = vu_fail(o->err, o->errlen, VU_E_ARG, "a table of a database is not written as a whole: append, or sql");
     if (e->op->how == WP_ROWS && e->table && (lp_flag(o, "versioned") || e->w.version_label || scope)) return o->rc = vu_fail(o->err, o->errlen, VU_E_ARG, "a table of a database takes keep_days, not versioned, label or scope");
     if (e->op->how == WP_ROWS && !e->table && e->database) return lp_bad(o, "table", "given");
-    if (e->op->how == WP_BLOCKS) { c->path = e->path; return o->rc; }
+    if (e->op->how == WP_BLOCKS || e->op->how == WP_ASK) { c->path = e->path; return o->rc; }      /* package and nested have none */
     if (e->op->how == WP_EXCEL) {
         const char *what = lp_text(o, "do"); VdbExcel *x = &e->x; e->excel = !what ? 0 : !strcmp(what, "sheets") ? 1 : !strcmp(what, "import") ? 2 : !strcmp(what, "export") ? 3 : 0;
         x->sheet = lp_text(o, "sheet"); x->every = lp_flag(o, "every"); x->plain = lp_flag(o, "plain"); x->no_names = lp_flag(o, "no_names"); x->cut = lp_flag(o, "cut"); x->replace = lp_flag(o, "replace"); x->table = e->table; x->database = e->database;

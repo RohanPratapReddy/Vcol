@@ -272,7 +272,7 @@ static void jp_column_in(Jp *j, jobjectArray c, W5In *in) {
         uint64_t *ends, nk;
         in->bytes = jp_pieces(j, c, &ends, &n); in->ends = ends;
         in->types = jp_col_bytes(j, c, JP_COL_TYPES, &in->types_len);
-        if (in->kind == W5I_FILES) in->arr.code = dtype >= 0xE1 && dtype <= 0xE3 ? (int)dtype : 0xE1;
+        if (in->kind == W5I_FILES) in->arr.code = (dtype >= 0xE1 && dtype <= 0xE3) || dtype == W5T_VCOL ? (int)dtype : 0xE1;
         if (in->kind == W5I_DOCS) { in->yaml = m[JP_M_KIND] == JP_YAML; in->mode = m[JP_M_MODE]; in->lossless_yaml = m[JP_M_LOSSLESS]; in->key = jp_col_bytes(j, c, JP_COL_KEY, &nk); in->key_len = (uint32_t)nk; }
     }
     }

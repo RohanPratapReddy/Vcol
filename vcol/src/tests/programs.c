@@ -3,6 +3,7 @@
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
 #include "../backend/db/nosql/nosql.h"
+#include "companion.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -70,7 +71,7 @@ static void changes(Vdb *d) {
     ok(vdb_code_import(d, "CREATE FUNCTION i1() RETURNS int BEGIN RETURN 1; END;\nCREATE TRIGGER tr BEFORE INSERT ON other BEGIN SET NEW.a = i1(); END;\nCREATE OR REPLACE SCRIPT s AS 'SELECT 1; -- it''s'", -1, err, sizeof err), "an import"); ok(run(d, "INSERT INTO other (a) VALUES (7)"), "insert"); is(num(d, "SELECT a FROM other") == 1, "its trigger runs"); no(vdb_code_import(d, "CREATE TRIGGER x BEFORE INSERT ON nowhere BEGIN NULL; END", -1, err, sizeof err), "nowhere", "a table that is not there");
     o.n = 0; ok(vdb_code_changes(d, &o, err, sizeof err), "changes"); has("\"known\":true,\"approved\":true", "what is made here is approved"); has("\"objects\":[]", "nothing new");
 }
-static void copy_of(const char *a, const char *b) { char c[2200]; snprintf(c, sizeof c, "cp '%s' '%s'", a, b); if (system(c)) printf("no copy\n"); }
+static void copy_of(const char *a, const char *b) { co_copy(a, b); }
 static long long revision(Vdb *d) { o.n = 0; ok(vdb_code_list(d, 1, &o, err, sizeof err), "list"); const char *p = strstr(str(), "\"revision\":"); return p ? atoll(p + 11) : -1; }
 #define RIGHTS(t, v) vdb_code_rights(d, t, v, err, sizeof err)
 static void rights(Vdb *d) {                                          /* several GRANT and REVOKE as one change */
@@ -192,8 +193,8 @@ static void sheets(void) {                                           /* saved vi
 }
 /* ---- texts of commands in the .qvcol: saved, run, moved to where they belong */
 #define TEXT(...) (snprintf(ask, sizeof ask, __VA_ARGS__), o.n = 0, vdb_code_text(d, ask, &o, err, sizeof err))
-static uint8_t *slurp(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); uint8_t *b = NULL; *n = 0; if (!f) return NULL; fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); rewind(f); b = malloc(*n + 1); if (fread(b, 1, *n, f) != *n) *n = 0; fclose(f); return b; }
-static void spill(const char *p, const uint8_t *b, size_t n) { FILE *f = fopen(p, "wb"); fwrite(b, 1, n, f); fclose(f); }
+static uint8_t *slurp(const char *p, size_t *n) { return co_slurp(p, n); }
+static void spill(const char *p, const uint8_t *b, size_t n) { co_spill(p, b, n); }
 static void quoted(WJBuf *a, const WJBuf *t) { wjb_put(a, "\"", 1); for (uint64_t k = 0; k < t->n; k++) { const char c = (char)t->p[k]; if (c == '\n') wjb_put(a, "\\n", 2); else { if (c == '"' || c == '\\') wjb_put(a, "\\", 1); wjb_put(a, &c, 1); } } wjb_put(a, "\"", 1); }
 static void many(Vdb *d, const char *name, int from, int to, int key) {      /* rows and keys, commands of all kinds between them */
     WJBuf t = {0}, a = {0}; vu_putf(&t, "-- %s\n", name);
@@ -204,7 +205,7 @@ typedef struct { const char *from, *to; int n; } Copied;
 static int copied(void *p, Vdb *d) { Copied *c = (Copied *)p; (void)d; if (!c->n++) { size_t n; uint8_t *b = slurp(c->from, &n); spill(c->to, b, n); free(b); } return 0; }
 static void texts(void) {
     static char ask[6000]; char q[1100], v[1100], e[600]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(q, sizeof q, "%s/shop.qvcol", dir); snprintf(v, sizeof v, "%s/shop.vcol", dir);
-    { static const char *const left[] = {"shop", "alone", "send", "got"}, *const end[] = {".vcol", ".qvcol", ".vcol-wal", ".vcol.readers", ".vcol.lock", ".qvcol.lock"}; char p[1200]; for (int k = 0; k < 4; k++) for (int z = 0; z < 6; z++) { snprintf(p, sizeof p, "%s/%s%s", dir, left[k], end[z]); unlink(p); } }      /* of a run before */
+    { static const char *const left[] = {"shop", "alone", "send", "got"}, *const end[] = {".vcol", ".qvcol", ".vcol-wal", ".vcol.readers", ".vcol.lock", ".qvcol.lock"}; char p[1200]; for (int k = 0; k < 4; k++) for (int z = 0; z < 6; z++) { snprintf(p, sizeof p, "%s/%s%s", dir, left[k], end[z]); if (z == 1) co_gone(p); else unlink(p); } }      /* of a run before */
     ok(vdb_open(q, &how, &d, err, sizeof err), "open by the .qvcol: both come"); is(!access(v, F_OK), "the .vcol is there"); no(TEXT("{\"do\":\"run\"}"), "no text", "nothing to run");
     ok(TEXT("{\"do\":\"save\",\"text\":\"-- tables\\nCREATE TABLE people (id int PRIMARY KEY, name text);\\nCREATE TABLE seen (n int);\\n-- some rows\\nINSERT INTO people VALUES (1, 'Ann'), (2, 'Bo; b');\\nKEY set colour 'dark red';\\n{\\\"insert\\\": \\\"docs\\\", \\\"documents\\\": [{\\\"x\\\": 1}]};\\nCREATE TRIGGER late AFTER INSERT ON people FOR EACH ROW BEGIN INSERT INTO seen VALUES (NEW.id); END;\\nCREATE USER kim PASSWORD 'long enough';\\nGRANT select ON people TO kim;\\nINSERT INTO people VALUES (3, 'Cy');\\nCREATE SHEET s ON people AS '{}';\\nSELECT count(*) FROM people;\"}"), "save");
     { size_t n; uint8_t *b = slurp(q, &n); is(b && n > 320 && !memcmp(b, "volumetric columnar storage format", 34) && b[53] == 1, "the header of a .vcol, with its mark"); is(n && !memcmp(b + n - 8, "CEFVCEFV", 8), "repair bytes"); free(b); Vdb *x; is(vdb_open(q, NULL, &x, e, sizeof e) == 0, "by its path"); vdb_close(x, e, sizeof e); }
@@ -282,7 +283,7 @@ static char *cell(Vdb *d, const char *sql) { static char v[4][300]; static int a
 #define CELL(q, want) do { const char *g_ = cell(d, q); all++; if (strcmp(g_, want)) { bad++; printf("NO  %s\n    wanted: %s\n    got: %s\n", q, want, g_); } err[0] = 0; } while (0)
 static int gone(Vdb *d) { o.n = 0; const int rc = vdb_code_text(d, "{\"do\":\"get\",\"name\":\"f\"}", &o, err, sizeof err); const int is_ = rc && strstr(err, "no text"); err[0] = 0; return is_; }
 static void calcs(void) {
-    char v[1100], q[1100]; static char ask[4000]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/calc.vcol", dir); snprintf(q, sizeof q, "%s/calc.qvcol", dir); away(v); unlink(q);
+    char v[1100], q[1100]; static char ask[4000]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/calc.vcol", dir); snprintf(q, sizeof q, "%s/calc.qvcol", dir); away(v); co_gone(q);
     ok(vdb_open(v, &how, &d, err, sizeof err), "open");
     ok(run(d, "CREATE TABLE orders (id int PRIMARY KEY, item text, state text, amount decimal(10,2), reserved int, \"order date\" date, \"driver's name\" text, flag boolean);"
               "INSERT INTO orders VALUES (1, '  red   pen ', 'open', 10.5, 4, '2026-01-31', 'Ann', NULL), (2, 'blue INK', 'OPEN', 3, 5, '2025-12-01', 'Bo', NULL), (3, 'cup; big', 'closed', 7, 0, NULL, NULL, NULL);"
@@ -325,13 +326,13 @@ static void calcs(void) {
     ok(run(d, "SET CALC KEEP ON"), "keep all"); ok(calc(d, "CALC orders SET more = 5;"), "one more"); has("\"taken\":0", "it stays"); ok(TEXT("{\"do\":\"get\",\"name\":\"f\"}"), "get"); has("\"done\":1", "done"); ok(run(d, "SET CALC KEEP OFF"), "no longer"); ok(TEXT("{\"do\":\"run\",\"name\":\"f\"}"), "run"); has("\"taken\":1", "now it goes"); is(gone(d), "nothing is left"); CELL("SELECT sum(more) FROM orders", "20");
     ok(calc(d, "BEGIN; CALC orders SET more = 6; CALC orders SET more = 1 / 0; COMMIT;"), "a transaction"); has("\"ok\":false", "refused"); CELL("SELECT sum(more) FROM orders", "20"); ok(calc(d, "BEGIN; CALC orders SET more = 6; UPDATE orders SET more = more + 1; COMMIT;"), "a transaction"); has("\"ok\":true", "ran"); CELL("SELECT sum(more) FROM orders", "28");
     /* the room comes back */
-    { struct stat a, b; WJBuf t = {0}; ok(calc(d, "SELECT 1;"), "small"); stat(q, &a); for (int k = 0; k < 400; k++) vu_putf(&t, "CALC orders SET more = %d + LEN(\"a text that takes some room in the file %d\") WHERE [id] = 1;\n", k, k * 7919); wjb_put(&t, "", 1); ok(calc(d, (const char *)t.p), "four hundred"); has("\"taken\":400", "all go"); stat(q, &b); is(b.st_size <= a.st_size, "the file is as small as before"); free(t.p); CELL("SELECT more FROM orders WHERE id = 1", "446"); }
+    { size_t a = 0, b = 0; WJBuf t = {0}; ok(calc(d, "SELECT 1;"), "small"); free(co_slurp(q, &a)); for (int k = 0; k < 400; k++) vu_putf(&t, "CALC orders SET more = %d + LEN(\"a text that takes some room in the file %d\") WHERE [id] = 1;\n", k, k * 7919); wjb_put(&t, "", 1); ok(calc(d, (const char *)t.p), "four hundred"); has("\"taken\":400", "all go"); free(co_slurp(q, &b)); is(a && b && b <= a, "the file is as small as before"); free(t.p); CELL("SELECT more FROM orders WHERE id = 1", "446"); }
     /* a trial changes nothing */
     ok(vdb_code_step(d, "{\"do\":\"start\",\"text\":\"CALC orders SET more = 0; SELECT sum(more) FROM orders;\",\"trial\":true}", (o.n = 0, &o), err, sizeof err), "trial"); { char id[40] = ""; const char *p = strstr(str(), "\"run\":\""); if (p) snprintf(id, sizeof id, "%.32s", p + 7); for (int k = 0; k < 50 && !strstr(str(), "\"state\":\"done\""); k++) { const char *s1 = strstr(str(), "\"seq\":"); const int sq = s1 ? atoi(s1 + 6) : 0; ok(STEP("{\"do\":\"look\",\"run\":\"%s\",\"seq\":%d,\"ms\":2000}", id, sq), "look"); } ok(STEP("{\"do\":\"look\",\"run\":\"%s\",\"seq\":0}", id), "look"); has("\"changed\":4", "four rows"); has("\"rows\":[[0]]", "seen by the next one"); ok(STEP("{\"do\":\"end\",\"run\":\"%s\"}", id), "end"); }
     CELL("SELECT count(*) FROM orders WHERE more = 0", "0"); ok(vdb_close(d, err, sizeof err), "close");
 }
 static void calcs2(void) {                                           /* ALTER, FILL, REPLACE, CLEAN, SPLIT, CONVERT, UNIQUE, TABLE */
-    char v[1100]; static char ask[4000]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/calc2.vcol", dir); away(v); snprintf(ask, sizeof ask, "%s/calc2.qvcol", dir); unlink(ask);
+    char v[1100]; static char ask[4000]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/calc2.vcol", dir); away(v); snprintf(ask, sizeof ask, "%s/calc2.qvcol", dir); co_gone(ask);
     ok(vdb_open(v, &how, &d, err, sizeof err), "open");
 #define RAN(t) (ok(calc(d, t), t), has("\"ok\":true", t))
 #define NOT(t, why) (ok(calc(d, t), t), has("\"ok\":false", t), has(why, t))
@@ -409,7 +410,7 @@ static void faulty(Vdb *d, const char *sql, const char *says, const char *list) 
 #define ROW(t, k, r, x) "{\"database\":\"main\",\"table\":\"" t "\",\"kind\":\"" k "\",\"rule\":\"" r "\",\"text\":\"" x "\""
 #define NONE "{\"faults\":[],\"total\":0,\"more\":false}"
 static void faults(void) {
-    char v[1100]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/faults.vcol", dir); away(v); { char q[1200]; snprintf(q, sizeof q, "%s/faults.qvcol", dir); unlink(q); }
+    char v[1100]; Vdb *d; VdbOpt how; memset(&how, 0, sizeof how); how.create = 1; snprintf(v, sizeof v, "%s/faults.vcol", dir); away(v); { char q[1200]; snprintf(q, sizeof q, "%s/faults.qvcol", dir); co_gone(q); }
     ok(vdb_open(v, &how, &d, err, sizeof err), "open");
     ok(run(d, "CREATE TABLE town (name TEXT PRIMARY KEY); INSERT INTO town VALUES ('Ulm'), ('Bonn');"
               "CREATE TABLE ware (id INT PRIMARY KEY, price DECIMAL(9,2) NOT NULL, size TEXT, town TEXT REFERENCES town (name), CONSTRAINT dear CHECK (price > 0), UNIQUE (size));"
@@ -443,7 +444,7 @@ static void faults(void) {
 }
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    mkdir(argv[1], 0755); { char *full = realpath(argv[1], NULL); if (!full) return 2; snprintf(dir, sizeof dir, "%s", full); free(full); }      /* the folder of the settings has to be a whole path */ snprintf(file, sizeof file, "%s/prog.vcol", dir); static const char *const e[] = {"vcol", "vcol.wal", "vcol.lock", "vcol.lease", "qvcol", "qvcol.lock"}; for (size_t k = 0; k < sizeof e / sizeof *e; k++) { char p[1100]; snprintf(p, sizeof p, "%s/prog.%s", dir, e[k]); unlink(p); }
+    mkdir(argv[1], 0755); { char *full = realpath(argv[1], NULL); if (!full) return 2; snprintf(dir, sizeof dir, "%s", full); free(full); }      /* the folder of the settings has to be a whole path */ snprintf(file, sizeof file, "%s/prog.vcol", dir); static const char *const e[] = {"vcol", "vcol.wal", "vcol.lock", "vcol.lease", "qvcol", "qvcol.lock"}; for (size_t k = 0; k < sizeof e / sizeof *e; k++) { char p[1100]; snprintf(p, sizeof p, "%s/prog.%s", dir, e[k]); if (k == 4) co_gone(p); else unlink(p); }
     if (!getenv("VCOL_CONFIG_DIR")) { static char c[1100]; snprintf(c, sizeof c, "%s/conf", dir); mkdir(c, 0700); setenv("VCOL_CONFIG_DIR", c, 1); }
     if (argc > 2 && !strcmp(argv[2], "calc")) { calcs(); calcs2(); faults(); free(o.p); printf("programs: %d checks, %d mistakes\n", all, bad); return bad != 0; }      /* only the commands with formulas */
     Vdb *d; ok(vdb_init(file, NULL, err, sizeof err), "a file"); ok(vdb_open(file, NULL, &d, err, sizeof err), "open"); ok(run(d, "CREATE TABLE orders (id int PRIMARY KEY, item int, total int, a int, b int); CREATE TABLE stock (id int, n int); CREATE TABLE log (t text); CREATE TABLE other (a int); INSERT INTO orders (id, item, total) VALUES (1, 1, 10), (2, 1, 20)"), "tables");

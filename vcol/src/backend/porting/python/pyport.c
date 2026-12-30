@@ -1154,8 +1154,8 @@ static int parse_one_col(PyObject *name_obj, PyObject *val_obj, W5In *in, W5Keep
         } else if (!strcmp(ks, "files")) {                          /* image, audio or video files as they are */
             PyObject *mo = PyDict_GetItemString(val_obj, "media");
             const char *m = mo ? PyUnicode_AsUTF8(mo) : "image";
-            int code = m ? array_code(m) : 0;
-            if (code < 0xE1 || code > 0xE3) { Py_DECREF(seq); if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "media is image, audio or video"); return -1; }
+            int code = !m ? 0 : !strcmp(m, "vcol") ? W5T_VCOL : array_code(m);
+            if (code != W5T_VCOL && (code < 0xE1 || code > 0xE3)) { Py_DECREF(seq); if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "media is image, audio, video or vcol"); return -1; }
             in->kind = W5I_FILES; in->arr.code = code;
             rc = fill_bytes_col(seq, in, keep, 1);
         } else if (!strcmp(ks, "table")) {                          /* small tables as JSON text, with the types of their columns */
@@ -4434,7 +4434,7 @@ static PyObject *arrays_col(const W5In *c, int masks) {
         if (arrays_put(d, a->shape ? "shape" : "shapes", l) || (c->valid && arrays_put(d, "valid", arrays_view(c->valid, c->rows, 1, "?")))) { Py_DECREF(d); return NULL; }
         return d;
     }
-    if (c->kind == W5I_FILES && c->arr.code >= 0xE1 && c->arr.code <= 0xE3) {      /* bytes as they are */
+    if (c->kind == W5I_FILES && ((c->arr.code >= 0xE1 && c->arr.code <= 0xE3) || c->arr.code == W5T_VCOL)) {      /* bytes as they are */
         static const char *const media[] = {"image", "video", "audio"};
         l = PyList_New((Py_ssize_t)c->rows);
         for (uint64_t r = 0; l && r < c->rows; r++) {
@@ -4445,7 +4445,7 @@ static PyObject *arrays_col(const W5In *c, int masks) {
             if (!t) { Py_CLEAR(l); break; }
             PyList_SET_ITEM(l, (Py_ssize_t)r, t);
         }
-        return l ? Py_BuildValue("{s:s,s:s,s:N}", "kind", "files", "media", media[c->arr.code - 0xE1], "values", l) : NULL;
+        return l ? Py_BuildValue("{s:s,s:s,s:N}", "kind", "files", "media", c->arr.code == W5T_VCOL ? "vcol" : media[c->arr.code - 0xE1], "values", l) : NULL;
     }
     if (c->kind != W5I_TEXT && c->kind != W5I_DOCS) return PyErr_Format(PyExc_TypeError, "a field of kind %d is not given as an array", c->kind);
     if (!(l = arrays_texts(c->bytes, c->ends, c->valid, c->rows))) return NULL;

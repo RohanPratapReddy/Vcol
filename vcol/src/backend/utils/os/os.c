@@ -771,6 +771,7 @@ static void hst_due_wait(const char *path) {
 }
 static __thread int hst_busy;                                         /* an entry is being written: the locks taken for it make none */
 static __thread int hst_own;                                          /* > 0: utils/history writes; nobody else changes a history */
+static int vcf_may(const char *path, int writes, char *err, size_t errlen);      /* utils/config/config.c: is the Config.vcol of this folder right? */
 static int may_go(const char *path, uint32_t need, char *err, size_t errlen) {
     static const char *const what[8] = {"reading", "changing it", "appending", "adding columns, tables or entries", "deleting", "updating", "keeping versions", "changing its partitions"};
     VHead k;
@@ -778,6 +779,7 @@ static int may_go(const char *path, uint32_t need, char *err, size_t errlen) {
         const int is = name_kind(path);
         if (is && (is == NAME_CONFIG || need & ~(uint32_t)VCOL_MAY_READ)) { name_says(is, path, err, errlen); return -1; }
     }
+    if (!hst_own && vcf_may(path, (need & ~(uint32_t)VCOL_MAY_READ) != 0, err, errlen)) return -1;
     if (!hst_own && need & ~(uint32_t)VCOL_MAY_READ) {
         char *h = vt_is(path) ? vt_file(path) : NULL; const int no = hdr_head(h ? h : path, &k) > 0 && k.history;
         if (no) box_fail(err, errlen, "%s: a history (.vcol.hist) is only written by Vcol itself, when the file beside it changes", h ? h : path);

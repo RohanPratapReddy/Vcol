@@ -45,6 +45,27 @@ public final class Workers {
         if (path != null) o.put("path", path);
         return start("blocks", o).join();
     }
+    /** What lies in the Config.vcol of a folder, the file that holds what belongs to its data. path: the folder or a file in it. what: "list", "check", "out" (name, to), "take" (name), "drop" (name) or
+     *  "tidy": utils/config/config.h. It waits. */
+    public static Object config(String what, String path, Map<String, ?> options) { return asked("config", what, path, options); }
+    /** NAME.pkg.vcol, data and all that belongs to them as one file. what: "pack" (what, to, part, logs ..), "list", "check", "unpack" (path, to) or "join": utils/package/package.h. It waits. */
+    public static Object pack(String what, Map<String, ?> options) { return asked("package", what, null, options); }
+    /** A Vcol file that lies in another one. what: "info", "verify", "open" (a name that everything that reads takes in this process) or "close"; options: path, place ("files.data[7]"), name:
+     *  utils/nested/nested.h. It waits. */
+    public static Object nested(String what, Map<String, ?> options) { return asked("nested", what, null, options); }
+    private static Object asked(String op, String what, String path, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>(options);
+        o.put("do", what);
+        return start(op, path == null ? Map.of("command", o) : Map.of("path", path, "command", o)).join();
+    }
+
+    /** What people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages, beside it in NAME.dvcol. what: "list" (check), "get" (number), "uses" (number),
+     *  "save" (revision, objects), "drop" (revision, numbers, anyway) or "rename" (revision; number or table and column; to). Commands and answers: utils/dataset/dataset.h. It waits. */
+    public static Object dataset(String what, String path, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>(options);
+        o.put("do", what);
+        return start("dataset", Map.of("path", path, "command", o)).join();
+    }
     /** Workbooks of Excel. what: "sheets" (from), "import" (from, path; sheet, table, database, every, no_names) or "export" (path, to; tables, columns, count, database, cut, replace). It waits. */
     public static Object excel(String what, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);

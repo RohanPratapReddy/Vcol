@@ -19,7 +19,7 @@ static int vu_fail(char *err, size_t errlen, int code, const char *f, ...) {
 /* a message is always there to look at, also when the caller wants none */
 #define VU_ERR char vu_own[512]; if (!err || !errlen) { err = vu_own; errlen = sizeof vu_own; } err[0] = 0
 #define VU_SYS(what) vu_sys(err, errlen, errno, what)
-static int vu_sys(char *err, size_t errlen, int e, const char *what) { return vu_fail(err, errlen, vu_classify(e, NULL), "%s: %s", what, strerror(e)); }
+static int vu_sys(char *err, size_t errlen, int e, const char *what) { return e == EBADMSG && vcf_code ? vu_fail(err, errlen, vcf_code, "%s: %s", what, vcf_text) : vu_fail(err, errlen, vu_classify(e, NULL), "%s: %s", what, strerror(e)); }
 static inline void vu_s(WJBuf *b, const char *t) { wjb_put(b, t, strlen(t)); }
 static void vu_q(WJBuf *b, const char *t) {                          /* a message may be cut inside a character: what is no UTF-8 becomes '?', else the JSON would lack a value */
     const size_t n = strlen(t); if (!wj_quote((const uint8_t *)t, n, 1, b)) return;
@@ -162,7 +162,7 @@ static void vu_field_like(VuField *f, const VuField *from) {
 }
 static int vu_type_known(const char *t) {
     static const char *const all[] = {"bool", "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f2", "f4", "f8", "char", "text", "json", "yaml", "table", "datetime", "decimal", "nominal", "ordinal",
-                                      "image", "video", "audio", "vector", "matrix", "tensor", "av", "tree", "graph", "machine", "code", "struct", "enum", "bytes", "complex", "fraction"};
+                                      "image", "video", "audio", "vector", "matrix", "tensor", "av", "tree", "graph", "machine", "code", "struct", "enum", "bytes", "complex", "fraction", "vcol"};
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) if (!strcmp(all[k], t)) return 1;
     return 0;
 }
@@ -368,6 +368,7 @@ static void vu_val(const W5In *c, W5Val *v) {
         v->kind = W5V_BYTES; v->bytes = (uint8_t *)(uintptr_t)c->bytes; v->ends = (uint64_t *)(uintptr_t)c->ends;
         v->dtype = c->kind == W5I_TABLE ? W5T_TABLE : W5T_TEXT;
         v->json = c->kind == W5I_TABLE || (c->kind == W5I_DOCS && !c->yaml);
+        if (c->kind == W5I_FILES && c->arr.code == W5T_VCOL) v->dtype = W5T_VCOL;
         if (c->kind == W5I_FILES) v->formats = (uint8_t *)(uintptr_t)c->ends;      /* only says that these are files */
     }
 }
@@ -838,7 +839,17 @@ static int vu_copy_as(const char *src, const char *dst, int mode, int held, char
     if (rc) { vu_stage_abort(&s); return rc; }
     return vu_commit(&s, mode, NULL, held, err, errlen);
 }
-int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen) { VU_ERR; return vu_copy_as(src, dst, mode, 0, err, errlen); }
+static char *dv_path(const char *file);                               /* utils/dataset/file.c: summaries and pages, which go along with the data */
+static int dv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
+static int qv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
+int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen) {
+    VU_ERR; int rc = dv_copy(src, dst, 0, err, errlen);
+    if (!rc && !(rc = vu_copy_as(src, dst, mode, 0, err, errlen))) rc = dv_copy(src, dst, 1, err, errlen);
+    return rc;
+}
+static int vu_along(const char *p, const char *q, char *err, size_t errlen) {      /* p, when it is there, is called q from now on */
+    return v9_rename_replace(p, q) && errno != ENOENT && (errno != EXDEV || vu_copy_as(p, q, VU_REPLACE, 1, err, errlen) || v9_unlink(p)) ? VU_SYS(p) : VU_OK;
+}
 int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen) {
     VU_ERR;
     V9Stat a, b;
@@ -847,13 +858,16 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
     if (!V9_ISREG(a.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: not a file", src);
     int there = !v9_stat(dst, &b);
     if (!strcmp(src, dst) || (there && a.st_ino && a.st_ino == b.st_ino && a.st_dev == b.st_dev)) return vu_fail(err, errlen, VU_E_ARG, "%s and %s are one file", src, dst);
+    if (there && mode == VU_CREATE && vcol_name_free(dst, err, errlen)) return VU_E_ARG;
     if (there && mode == VU_CREATE) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", dst);
     { char no[300]; cln_before(src, no, sizeof no); }                 /* old values go now when they can. It stays in the same hands: no reason to refuse */
     int swap = strcmp(src, dst) > 0;                                 /* always the same order: two moves in opposite directions do not wait for each other */
     W5Lock one, two;
     int rc = vu_lock(swap ? dst : src, 10000, &one, err, errlen);
     if (rc) return rc;
-    if (!(rc = vu_lock(swap ? src : dst, 10000, &two, err, errlen))) {
+    W5Lock three = {-1, -1}; char *pages = dv_path(src);              /* nobody changes its pages while they get another name */
+    if (!v9_stat(pages, &b) && !(rc = dv_copy(src, dst, 0, err, errlen)) && lock_name(pages, &three, err, errlen)) rc = vu_classify(0, err);
+    if (!rc && !(rc = vu_lock(swap ? src : dst, 10000, &two, err, errlen))) {
         int gone = 0, wal = 0, base = vr_is(src) > 0;
         if (base) { wal = vr_waits(src, err, errlen); if (wal < 0) rc = wal; }
         if (!rc && there && may_go(dst, VCOL_MAY_WRITE | VCOL_MAY_DELETE, err, errlen)) rc = VU_E_PERM;
@@ -873,13 +887,15 @@ int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen
             free(x); free(y);
             for (int k = 0; base && k < 2 && !rc; k++) {
                 char *p = k ? qv_path(src) : vu_join(src, ".db"), *q = k ? qv_path(dst) : vu_join(dst, ".db");
-                if (v9_rename_replace(p, q) && errno != ENOENT && (errno != EXDEV || vu_copy_as(p, q, VU_REPLACE, 1, err, errlen) || v9_unlink(p))) rc = VU_SYS(p);
+                rc = vu_along(p, q, err, errlen);
                 free(p); free(q);
             }
         }
+        if (!rc) { char *q = dv_path(dst); rc = vu_along(pages, q, err, errlen); free(q); }
         if (!rc) { char *d = vu_dir_of(dst), *e = vu_dir_of(src); v9_fsync_dir(d); v9_fsync_dir(e); free(d); free(e); }
         vu_unlock(&two);
     }
+    w5box_unlock(&three); free(pages);
     vu_unlock(&one);
     return rc;
 }
@@ -1347,6 +1363,7 @@ int vu_writer_open(const char *path, const VuWriteOpt *o, VuWriter **out, char *
     if (!rc && (w->o.mode < VU_CREATE || w->o.mode > VU_UPSERT)) rc = vu_fail(err, errlen, VU_E_ARG, "unknown mode");
     if (!rc && w->o.mode == VU_UPSERT && !w->key) rc = vu_fail(err, errlen, VU_E_ARG, "an upsert needs the name of the key column");
     if (!rc && w->match && w->o.mode != VU_REPLACE) rc = vu_fail(err, errlen, VU_E_ARG, "if_match is for VU_REPLACE");
+    if (!rc && w->o.mode == VU_CREATE && there) rc = vcol_name_free(path, err, errlen);      /* else the reason would be the wrong one */
     if (!rc && w->o.mode == VU_CREATE && there) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", path);
     int table = vt_is(path);                                          /* inside a database file: its own commit makes the rows appear, not a file that is renamed */
     if (!rc && table && w->match) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "if_match is for files: use a transaction (vdb_begin)");

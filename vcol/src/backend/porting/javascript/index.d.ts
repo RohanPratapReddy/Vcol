@@ -91,7 +91,7 @@ export type ColumnSpec =
   | { kind: 'yaml'; values: Maybe<string>; mode?: 0 | 1 | 2; key?: string; types?: string | object; losslessYaml?: boolean }
   /** Small tables as lists of objects. */
   | { kind: 'table'; values: Maybe<unknown>; raw?: boolean; types?: string | object }
-  | { kind: 'file'; values: Maybe<Uint8Array>; media?: 'image' | 'audio' | 'video' }
+  | { kind: 'file'; values: Maybe<Uint8Array>; media?: 'image' | 'audio' | 'video' | 'vcol' }
   | ({ kind: 'array'; media?: 'image' | 'video' | 'audio' | 'vector' | 'matrix' | 'tensor'; valid?: Uint8Array } & ArraySpec)
   | { kind: 'clips'; video: ArraySpec; audio: ArraySpec; fps?: number; sampleRate?: number; valid?: Uint8Array }
   /** Objects. fields: left out: from the values (number: f8, bigint: i8, boolean, string, Date, Uint8Array, object). called: the name of the type. raw: the values are JSON texts already. */
@@ -618,6 +618,15 @@ export interface WorkTask<T = any> extends Promise<T> {
 /** Formulas, filters, sorting, groups, pivots, lookups and the data of charts, as a spreadsheet has them, over a table of any size: utils/blocks/blocks.h. { do: 'catalog' } names all of it and needs no path.
  * Parameters, goal seek ({ do: 'seek' }), tables of what-if ({ do: 'whatif' }) and conditional formats (formats of run, or into an Excel file with { do: 'excel', to }) are part of it; { sheet: 'north' } is a view saved with Database.sheet(). */
 export function blocks(command: object, path?: string): Promise<any>;
+/** What people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages, beside it in NAME.dvcol. what: 'list' (check), 'get' (number), 'uses' (number),
+ * 'save' (revision, objects), 'drop' (revision, numbers, anyway) or 'rename' (revision; number or table and column; to). See utils/dataset/dataset.h */
+export function dataset(what: 'list' | 'get' | 'uses' | 'save' | 'drop' | 'rename', path: string, options?: object): Promise<any>;
+/** What lies in the Config.vcol of a folder, the file that holds what belongs to its data. path: the folder or a file in it. See utils/config/config.h */
+export function config(what: 'list' | 'check' | 'out' | 'take' | 'drop' | 'tidy', path: string, options?: object): Promise<any>;
+/** NAME.pkg.vcol, data and all that belongs to them as one file, to send or keep. See utils/package/package.h */
+export function pack(what: 'pack' | 'list' | 'check' | 'unpack' | 'join', options: object): Promise<any>;
+/** A Vcol file that lies in another one: its use and tables, whether all of it is right, a name to read it by in this process. See utils/nested/nested.h */
+export function nested(what: 'info' | 'verify' | 'open' | 'close', options: { path?: string; place?: string; name?: string; untrusted?: boolean }): Promise<any>;
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 export function excel(what: 'sheets' | 'import' | 'export', options: object): Promise<any>;
 export type PartitionSplit = { by?: 'rows'; rows?: number; files?: number } | { by: 'sizes'; sizes: number[] } | { by: 'shuffle'; files: number; seed?: number }

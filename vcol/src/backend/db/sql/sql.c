@@ -1077,7 +1077,7 @@ static void sq_out_type(const CvOut *c, const CvOutTab *t, const VuField *f, con
         {"bool", "boolean", "tinyint(1)", "BOOLEAN"}, {"i1", "smallint", "tinyint", "INTEGER"}, {"i2", "smallint", "smallint", "INTEGER"}, {"i4", "integer", "int", "INTEGER"}, {"i8", "bigint", "bigint", "INTEGER"},
         {"u1", "smallint", "tinyint unsigned", "INTEGER"}, {"u2", "integer", "smallint unsigned", "INTEGER"}, {"u4", "bigint", "int unsigned", "INTEGER"}, {"u8", "numeric(20,0)", "bigint unsigned", "TEXT"},
         {"f2", "real", "float", "REAL"}, {"f4", "real", "float", "REAL"}, {"f8", "double precision", "double", "REAL"}, {"json", "json", "json", "TEXT"}, {"yaml", "text", "longtext", "TEXT"},
-        {"image", "bytea", "longblob", "BLOB"}, {"bytes", "bytea", "longblob", "BLOB"}, {"video", "bytea", "longblob", "BLOB"}, {"audio", "bytea", "longblob", "BLOB"}};
+        {"image", "bytea", "longblob", "BLOB"}, {"bytes", "bytea", "longblob", "BLOB"}, {"video", "bytea", "longblob", "BLOB"}, {"audio", "bytea", "longblob", "BLOB"}, {"vcol", "bytea", "longblob", "BLOB"}};
     (void)t;
     if (!strcmp(f->type, "decimal")) { if (pg || my) vu_f(o, "%s(19,%d)", pg ? "numeric" : "decimal", f->places); else vu_s(o, "TEXT"); return; }
     if (!strcmp(f->type, "datetime")) { vu_s(o, f->unit <= 3 ? (pg || my ? "date" : "TEXT") : pg ? (src && (strstr(src, "tz") || strstr(src, "with time zone") || !strncmp(src, "TIMESTAMP", 9)) ? "timestamp with time zone" : "timestamp without time zone") : my ? (f->unit <= 6 ? "datetime" : f->unit == 7 ? "datetime(3)" : "datetime(6)") : "TEXT"); return; }

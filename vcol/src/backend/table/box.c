@@ -799,7 +799,7 @@ static int repair_held(const char *path, int fix, const char *backup, char *stat
         if (bad < 0) return box_fail(err, errlen, "%s", e);
         if (bad && !fix) { snprintf(status, slen, "repairable (header)"); return 0; }
         if (bad) {
-            if (backup && vu_copy(path, backup, VU_CREATE, err, errlen)) return -1;
+            if (backup && vu_copy_as(path, backup, VU_CREATE, 0, err, errlen)) return -1;
             if (hdr_mend(path, box, 1, err, errlen) < 0) return -1;
             if (box ? !w5box_verify_chain(path, NULL, NULL, NULL, e, sizeof e) : !plain_ok(path, 0, e, sizeof e)) { snprintf(status, slen, "repaired (header)"); return 0; }
             backup = NULL;                                           /* it is there, and what follows goes on from here */

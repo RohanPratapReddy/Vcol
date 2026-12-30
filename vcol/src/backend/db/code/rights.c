@@ -506,7 +506,7 @@ int vdb_may(Vdb *d, const char *table, uint32_t rights, char *err, size_t errlen
 int vdb_whole_file(const char *path, const char *who, char *err, size_t errlen) {
     Vdb *d; VdbOpt o; char e[300]; V9Stat st; char *p; memset(&o, 0, sizeof o); o.read_only = 1;
     if (!path || vt_is(path) || !vr_is(path)) return VU_OK;
-    p = qv_path(path); const int no = v9_stat(p, &st); free(p); if (no) return VU_OK;
+    p = qv_path(path); const int no = v9_stat(p, &st) ? errno == ENOENT ? 1 : VU_SYS(p) : 0; free(p); if (no) return no > 0 ? VU_OK : no;
     int rc = vdb_open(path, &o, &d, err, errlen); if (rc) return rc;
     if (!(rc = vdb_as(d, who, err, errlen))) { d->no_files = 1; rc = rg_need(d, NULL, NULL, RG_ALL | RG_GRANT, err, errlen); }
     vdb_close(d, e, sizeof e);

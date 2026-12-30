@@ -1,6 +1,7 @@
 """The program vcol, command by command: python cli.py PATH_OF_VCOL [WRAPPER ...]     (WRAPPER: for example valgrind -q --error-exitcode=99 --leak-check=full)
 
 Only the standard library is needed. Works in a folder of its own below $TMPDIR."""
+import hashlib
 import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -325,7 +326,7 @@ def history(v):
     assert len(got) == 2 and not got[0]["who"], got
     v("history", "h.vcol", "--kind", "nonsense", code=USAGE)
     v("mv", "h.vcol", "i.vcol")
-    assert v.exists("i.vcol") and v.exists("i.vcol.hist") and not v.exists("h.vcol") and not v.exists("h.vcol.hist")
+    assert v.exists("i.vcol") and [r["name"] for r in v.rows("config")] == ["i.vcol.hist"] and not v.exists("h.vcol")
     v("cp", "i.vcol", "j.vcol")
     v("mv", "i.vcol", "j.vcol", code=DATA)
     v("mv", "i.vcol", "h.vcol")
@@ -333,6 +334,172 @@ def history(v):
     v("history", "h.vcol", "sideways", code=USAGE)
     v("sql", "h.vcol.hist", "DELETE FROM files", code=(PERM, DATA, USAGE, FAIL))
     assert int(v.rows("sql", "h.vcol.hist", "SELECT count(*) AS n FROM files")[0]["n"]) == 2
+
+
+def pages(v):
+    """summaries, inputs, sheets and pages beside a file: listed, checked, and along with copies, moves, backups and replicas"""
+    def ask(f, code=OK, **command):
+        v.write("ask", json.dumps({"op": "dataset", "path": f, "command": command}))
+        return json.loads(v("work", "ask", code=code)).get("result")
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE sales (id int, price int)")
+    v("sql", "s.vcol", "INSERT INTO sales VALUES (1, 5), (2, 7)")
+    assert v("pages", "s.vcol") == "number\tkind\tname\ttable\n" and not v.exists("s.dvcol")
+    ask("s.vcol", do="save", revision=0, objects=[{"number": 0, "kind": "summary", "name": "revenue", "text": {"table": "sales", "formula": "=SUM([price])"}},
+        {"number": 0, "kind": "table", "name": "sales", "text": {"columns": []}}])
+    assert v("pages", "s.vcol") == "number\tkind\tname\ttable\n1\tsummary\trevenue\tsales\n2\ttable\tsales\tsales\n" == v("pages", "s.dvcol")
+    v("pages", "s.vcol", "--check")
+    v("cp", "s.vcol", "t.vcol"); v("backup", "s.vcol", "u.vcol"); v("mv", "u.vcol", "w.vcol")
+    assert v("pages", "t.vcol") == v("pages", "w.vcol") == v("pages", "s.vcol") and not v.exists("u.dvcol")
+    v("sql", "s.vcol", "ALTER TABLE sales RENAME COLUMN price TO cost")
+    got = v.rows("pages", "s.vcol", "--check", code=NONE)
+    assert any("no column" in r["why"] or "price" in r["why"] for r in got) and any("perhaps it is called 'cost' now" in r["why"] for r in got), got
+    assert [x["name"] for x in ask("s.vcol", do="rename", revision=1, table="sales", column="price", to="cost")["changed"]] == ["revenue", "sales"]
+    assert v("pages", "s.vcol", "--check") == "number\tkind\tname\twhy\n" and ask("s.vcol", do="get", number=1)["text"]["formula"] == "=SUM([cost])"
+    ask("s.vcol", do="drop", revision=1, numbers=[1], code=BUSY)
+    v.write("s.dvcol", "no such thing")
+    v("pages", "s.vcol", code=BUSY)  # one beside the data and one in Config.vcol
+    v("config", "drop", "s.dvcol", "--yes")
+    v("pages", "s.vcol", code=CORRUPT)
+    assert len(v.rows("cat", "s.vcol", "-t", "sales")) == 2                    # the data does not mind
+
+
+def config(v):
+    """what belongs to the data lies in one Config.vcol: listed, checked, taken out and in; an older folder is read as it is"""
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE t (id int, n int)")
+    v("history", "s.vcol", "on")
+    v("sql", "s.vcol", "CREATE FUNCTION twice(a int) RETURNS int BEGIN RETURN a * 2; END")
+    v("sql", "s.vcol", "INSERT INTO t VALUES (1, 5), (2, 7)")
+    assert sorted(os.listdir(v.dir)) == ["Config.vcol", "s.vcol"], os.listdir(v.dir)
+    assert {r["name"] for r in v.rows("config")} == {"s.qvcol", "s.vcol.hist"}
+    v("config", "check")
+    v("config", "out", "s.qvcol", "copy.qvcol")
+    v("config", "out", "s.qvcol", "copy.qvcol", code=DATA)
+    was = open(v.path("copy.qvcol"), "rb").read()
+    v("config", "drop", "s.qvcol", code=USAGE)
+    v("config", "drop", "s.qvcol", "--yes")
+    v("query", "s.vcol", "SELECT twice(n) FROM t", code=(NOTFOUND, USAGE, DATA, FAIL))
+    v.write("s.qvcol", was)
+    assert v("query", "s.vcol", "SELECT twice(n) AS n FROM t") == "n\n10\n14\n"  # beside the data, and approved as before: the same bytes
+    v("config", "take", "s.qvcol")
+    assert not v.exists("s.qvcol") and v("query", "s.vcol", "SELECT twice(n) AS n FROM t") == "n\n10\n14\n"
+    v.write("s.qvcol", was[:-1] + bytes([was[-1] ^ 1]))
+    v("config", "take", "s.qvcol", code=(BUSY, DATA))
+    os.unlink(v.path("s.qvcol"))
+    v("mv", "s.vcol", "r.vcol")
+    assert {r["name"] for r in v.rows("config")} == {"r.qvcol", "r.vcol.hist"} and len(v.rows("history", "r.vcol")) > 2
+    v("config", "tidy")
+    with open(v.path("Config.vcol"), "r+b") as f:
+        f.seek(4096); f.write(b"x" * 8192)
+    assert len(v.rows("cat", "r.vcol", "-t", "t")) == 2  # refused: the data may be read, and not changed
+    v("sql", "r.vcol", "INSERT INTO t VALUES (3, 1)", code=PERM)
+    v("config", "check", code=CORRUPT)
+
+
+def packages(v):
+    """data with all that belongs to them as one file, its parts, and what is read in place"""
+    v("init", "s.vcol")
+    v("sql", "s.vcol", "CREATE TABLE orders (id int PRIMARY KEY, total int)")
+    v("sql", "s.vcol", "INSERT INTO orders SELECT x, x * 3 FROM generate_series(1, 300) AS g(x)")
+    v("sql", "s.vcol", "CREATE FUNCTION twice(a int) RETURNS int BEGIN RETURN a * 2; END")
+    v.write("p.csv", CSV)
+    v("import", "p.csv", "p.vcol")
+    v.write("app.log", "a line\n")
+    v("pkg", "s.vcol", "--log", "app.log")
+    assert "logs" in v.err and "procedures" in v.err, v.err
+    v("pkg", "s.vcol", code=DATA)  # it is there already
+    assert {r["name"] for r in v.rows("pkg", "list", "s.pkg.vcol")} >= {"s.vcol", "Config.vcol", "logs/app.log", "state.json"}
+    v("pkg", "check", "s.pkg.vcol")
+    assert v("cat", "s.pkg.vcol", "-t", "orders") == v("cat", "s.vcol", "-t", "orders")
+    v("sql", "s.pkg.vcol", "DELETE FROM orders", code=(PERM, FAIL))
+    v("pkg", "unpack", "s.pkg.vcol", "out")
+    assert "approved" in v.err and v("cat", "out/s.vcol", "-t", "orders") == v("cat", "s.vcol", "-t", "orders") and v.exists("out/s.logs/app.log")
+    v("pkg", "unpack", "s.pkg.vcol", "out", code=DATA)
+    v("pkg", "p.vcol", "s.vcol", "-o", "two.pkg.vcol")
+    v("cat", "two.pkg.vcol", code=FAIL)
+    assert "several files" in v.err
+    assert v("cat", "two.pkg.vcol::p.vcol") == v("cat", "p.vcol") and "several files" not in v.err
+    assert v("cat", "two.pkg.vcol::s.vcol::orders") == v("cat", "s.vcol", "-t", "orders")
+    v("pkg", "unpack", "two.pkg.vcol", "o2")
+    v.write("noise.csv", "n\n" + "\n".join(hashlib.sha256(b"%d" % k).hexdigest()[:9] for k in range(60000)))
+    v("import", "noise.csv", "noise.vcol")
+    v("pkg", "noise.vcol", "s.vcol", "-o", "big.pkg.vcol", "--part", "64K")
+    parts = sorted(n for n in os.listdir(v.dir) if n.startswith("big-"))
+    assert len(parts) > 2 and not v.exists("big.pkg.vcol"), parts
+    first = "big-1-of-%d.pkg.vcol" % len(parts)
+    v("pkg", "check", first)
+    assert v("cat", first + "::noise.vcol") == v("cat", "noise.vcol")
+    v("pkg", "join", first, "big.pkg.vcol")
+    v("pkg", "check", "big.pkg.vcol")
+    os.rename(v.path("big-2-of-%d.pkg.vcol" % len(parts)), v.path("big-2.pkg (1).vcol"))
+    v("pkg", "check", first)  # found by what they are, not by name
+    os.unlink(v.path("big-2.pkg (1).vcol"))
+    v("pkg", "check", first, code=(NOTFOUND, CORRUPT))
+    v("import", "p.csv", "x.pkg.vcol", code=USAGE)
+    v("import", "p.csv", "Config.vcol", code=(USAGE, DATA))
+    # a table in many files: all of them, by the name of its lookup file, which lies in Config.vcol
+    v("cp", "p.vcol", "copy.vcol")
+    v("partitions", "pack", "set.ptn.lku", "t=copy.vcol")
+    v("pkg", "set.ptn.lku")
+    v("pkg", "check", "set.pkg.vcol")
+    v("pkg", "unpack", "set.pkg.vcol", "o4")
+    assert v("partitions", "read", "o4/set.ptn.lku", "t") == v("partitions", "read", "set.ptn.lku", "t") != ""
+    # versions and branches: the files of NAME.versions/ and the list of them in Config.vcol
+    v("import", "p.csv", "f.vcol")
+    v("ver", "f.vcol", "init")
+    v("ver", "f.vcol", "branch", "dev")
+    v("set", "f.vcol@dev", "price=1.5", "-w", "id = 2")
+    v("ver", "f.vcol", "commit", "dev", "-m", "another price")
+    old, dev, log = v("cat", "f.vcol@main"), v("cat", "f.vcol@dev"), v("ver", "f.vcol", "log", "dev")
+    assert old != dev
+    v("pkg", "f.vcol")
+    assert "older states" in v.err, v.err
+    v("pkg", "check", "f.pkg.vcol")
+    v("pkg", "unpack", "f.pkg.vcol", "o5")
+    assert v("cat", "o5/f.vcol@main") == old and v("cat", "o5/f.vcol@dev") == dev and v("ver", "o5/f.vcol", "log", "dev") == log
+    v("ver", "o5/f.vcol", "verify")
+    # the audit trail goes along whole, without an event that is half written; its chain can still be checked, and what it says about other files is counted
+    trail = {"VCOL_AUDIT": v.path("trail.jsonl")}
+    for f in ("w.vcol", "other.vcol"):
+        v("init", f, env=trail)
+        v("sql", f, "CREATE TABLE c (id int); INSERT INTO c VALUES (1)", env=trail)
+    whole = open(v.path("trail.jsonl"), "rb").read()
+    v.write("trail.jsonl", whole + b'{"half')
+    v("pkg", "w.vcol", "--log", "trail.jsonl")
+    assert "not about these data" in v.err, v.err
+    v("pkg", "check", "w.pkg.vcol")
+    v("pkg", "unpack", "w.pkg.vcol", "o3")
+    assert open(v.path("o3/w.logs/audit.jsonl"), "rb").read() == whole
+    v("audit", "verify", "o3/w.logs/audit.jsonl")
+    assert not [n for n in os.listdir(v.path("o3")) if n not in ("w.vcol", "w.logs", "Config.vcol")], os.listdir(v.path("o3"))
+
+
+def nested(v):
+    """a Vcol file in an archive, and in that file: read where it is, changed as a whole"""
+    os.makedirs(v.path("d/2026"))
+    v("init", "d/2026/sales.vcol")
+    v("sql", "d/2026/sales.vcol", "CREATE TABLE orders (id int PRIMARY KEY, total int)")
+    v("sql", "d/2026/sales.vcol", "INSERT INTO orders VALUES (7, 1), (8, 2)")
+    v.write("p.csv", CSV)
+    v("import", "p.csv", "d/p.vcol")
+    v("archive", "b.vcol", "pack", "d")
+    at = "b.vcol::2026/sales.vcol"
+    assert v("cat", at + "::orders") == "id\ttotal\n7\t1\n8\t2\n" and v("cat", "b.vcol::p.vcol") == v("cat", "d/p.vcol")
+    assert v("query", at, "SELECT sum(total) AS s FROM orders") == "s\n3\n"
+    v("query", at, "DELETE FROM orders", code=(PERM, USAGE, DATA, FAIL))
+    assert v("query", at, "SELECT count(*) AS n FROM orders") == "n\n2\n"
+    v("sql", at, "DELETE FROM orders", code=PERM)
+    assert "vcol edit" in v.err
+    v("edit", at, "set", "-t", "orders", "total=5", "-w", "id = 7")
+    assert v("cat", at + "::orders") == "id\ttotal\n7\t5\n8\t2\n"
+    v("edit", at, "sql", "{}", "INSERT INTO orders VALUES (9, 9)")
+    assert v("query", at, "SELECT count(*) AS n FROM orders") == "n\n3\n"
+    v("edit", at, "sql", "{}", "INSERT INTO nowhere VALUES (9, 9)", code=NOTFOUND)
+    v("edit", at, "cat", code=USAGE)
+    v("verify", "b.vcol", "--deep")
+    v("cat", "b.vcol::2025/none.vcol", code=NOTFOUND)
+    assert os.listdir(v.dir) and not [n for n in os.listdir(v.dir) if "\x1e" in n]
 
 
 def texts(v):
@@ -491,7 +658,8 @@ def packed(v):
     v("import", "p.csv", one, "-t", "new", code=FAIL)
     v("rm", one, "--drop", "-t", "p", "--yes", code=FAIL)
     v("mv", one, "p", "z", "--rename-table", code=FAIL)
-    os.remove(v.path("set.ptn.lku"))
+    assert not v.exists("set.ptn.lku")
+    v("config", "drop", "set.ptn.lku", "--yes")
     v("partitions", "rebuild", "set.ptn.lku")
     said = json.loads(v("partitions", "list", "set.ptn.lku"))
     assert [(t["name"], t["rows"]) for t in said["tables"]] == [("p", 2), ("q", 2), ("more", 1)] and len(said["files"]) == 1 and not said["warnings"], said
@@ -743,6 +911,12 @@ def replicas(v):
         assert ids("two.vcol") == [1]
         for k in 2, 3, 4: v("sql", "one.vcol", "INSERT INTO t VALUES (%d)" % k)
         level()
+        page = json.dumps({"op": "dataset", "path": "one.vcol", "command": {"do": "save", "revision": 0, "objects": [{"number": 0, "kind": "input", "name": "rate", "text": {"value": 2}}]}})
+        v("work", data=page)
+        end = time.time() + 60
+        while not v.exists("two.dvcol") and time.time() < end: time.sleep(0.05)
+        assert v("pages", "two.vcol") == v("pages", "one.vcol") != "number\tkind\tname\ttable\n"
+        v("work", data=page.replace("one.vcol", "two.vcol").replace("rate", "more").replace('"revision": 0', '"revision": 1'), code=PERM)
         assert ids("two.vcol") == [1, 2, 3, 4] and where("two.vcol")["role"] == "replica" and where("one.vcol")["role"] == "primary"
         v("sql", "two.vcol", "INSERT INTO t VALUES (9)", code=PERM)
         v("replica", "two.vcol", "wait", "1.999999.0", "--seconds", "0", code=BUSY)
@@ -1536,7 +1710,7 @@ def main():
     os.environ["VCOL_CONFIG_DIR"] = os.path.join(base, "conf")  # what is approved here is no business of this account
     os.mkdir(os.environ["VCOL_CONFIG_DIR"], 0o700)
     only = os.environ.get("ONLY", "").split()
-    tests = [t for t in (usage, look, change, database, queries, history, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
+    tests = [t for t in (usage, look, change, database, queries, history, pages, config, packages, nested, texts, alone, convert, spreadsheet, looks, packed, several, options, documents, machines, replicas, trees_graphs, safety, rescue, together, work, archive, branches, version_bytes, permissions, network, network_users, sealed, users, terminal) if not only or t.__name__ in only]
     bad = 0
 
     def one(t):

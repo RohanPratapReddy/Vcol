@@ -252,6 +252,12 @@ pub unsafe extern "C" fn vcol_safe_check(p: *const u8, n: usize, o: *const VcolS
     if unsafe { guarded(err, errlen, run) }.is_some() { 0 } else { -1 }
 }
 
+/// 1: this checker is there. A library without it has the same function in C, and that says 0.
+#[no_mangle]
+pub extern "C" fn vcol_safe_here() -> c_int {
+    1
+}
+
 /// Checks every byte of a file of programs (`NAME.qvcol`), as it lies on the disk. 0: all is right, and `digest` (32 bytes) is the one that stands for all of it; -1: refused, and `err` says why.
 ///
 /// # Safety
@@ -271,6 +277,150 @@ pub unsafe extern "C" fn vcol_safe_programs(p: *const u8, n: usize, digest: *mut
     };
     // SAFETY: the promise of the caller
     if unsafe { guarded(err, errlen, run) }.is_some() { 0 } else { -1 }
+}
+
+/// Checks every byte of a file of summaries and pages (`NAME.dvcol`), as it lies on the disk. 0: all is right, and `digest` (32 bytes) is the one that stands for all of it; 1: the same, but a newer
+/// release has written it, so it may be read and not be changed; -1: refused, and `err` says why.
+///
+/// # Safety
+/// As for `vcol_safe_programs`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_dataset(p: *const u8, n: usize, digest: *mut u8, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let b = unsafe { bytes(p, n as u64) }?;
+        let d = say(vcol_safe::Dataset::open(b))?;
+        if digest.is_null() {
+            return Err("invalid argument".to_string());
+        }
+        // SAFETY: not null, and the caller promises 32 bytes; the digest is not in the memory of the caller
+        unsafe { std::ptr::copy_nonoverlapping(d.digest.as_ptr(), digest, 32) };
+        Ok(c_int::from(d.newer))
+    };
+    // SAFETY: the promise of the caller
+    unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
+}
+
+/// Copies `n` bytes at `off` to `out`. Not 0: they cannot be read.
+pub type Reader = unsafe extern "C" fn(ctx: *mut c_void, out: *mut u8, n: usize, off: u64) -> c_int;
+
+/// One of the two states of a `Config.vcol`.
+#[repr(C)]
+pub struct VcolSafeState {
+    pub generation: u64,
+    pub at: u64,
+    pub size: u64,
+    pub files: u64,
+    pub next: u64,
+    pub end: u64,
+    pub digest: [u8; 32],
+}
+#[repr(C)]
+pub struct VcolSafeConfig {
+    pub id: [u8; 16],
+    /// How many of the next are right: 1 or 2, the newest first.
+    pub n: u64,
+    pub state: [VcolSafeState; 2],
+}
+#[repr(C)]
+pub struct VcolSafePackage {
+    pub id: [u8; 16],
+    pub digest: [u8; 32],
+    pub list: [u8; 32],
+    pub files: u64,
+    pub size: u64,
+    pub end: u64,
+}
+#[repr(C)]
+pub struct VcolSafePart {
+    pub id: [u8; 16],
+    pub whole: [u8; 32],
+    pub piece: [u8; 32],
+    pub number: u32,
+    pub parts: u32,
+    pub at: u64,
+    pub length: u64,
+    pub size: u64,
+}
+/// # Safety
+/// `read` keeps what [`Reader`] says for `ctx`.
+unsafe fn reading(read: Reader, ctx: *mut c_void) -> impl FnMut(u64, u64) -> vcol_safe::Result<Vec<u8>> {
+    move |off, n| {
+        let len = usize::try_from(n).ok().filter(|&n| n <= 1 << 30).ok_or(Error::LimitExceeded { limit: "bytes at once", value: n, max: 1 << 30 })?;
+        let mut b = vec![0; len];
+        // SAFETY: b has room for len bytes, and the caller promises the rest
+        if len > 0 && unsafe { read(ctx, b.as_mut_ptr(), len, off) } != 0 {
+            return Err(Error::Truncated { needed: off.saturating_add(n), available: off });
+        }
+        Ok(b)
+    }
+}
+/// The frame of a `Config.vcol` of `size` bytes: header, roots, lists. 0: right, and `out` says what is in it; -1: not.
+///
+/// # Safety
+/// `read` keeps what [`Reader`] says for `ctx`, `out` can be written, and `err` is null or has room for `errlen` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_config(read: Reader, ctx: *mut c_void, size: u64, out: *mut VcolSafeConfig, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let c = say(vcol_safe::Config::open(size, &mut unsafe { reading(read, ctx) }))?;
+        // SAFETY: the promise of the caller
+        let out = unsafe { out.as_mut() }.ok_or("invalid argument")?;
+        out.id = c.id;
+        out.n = c.states.len() as u64;
+        for (to, s) in out.state.iter_mut().zip(c.states) {
+            *to = VcolSafeState { generation: s.generation, at: s.at, size: s.size, files: s.files, next: s.next, end: s.end, digest: s.digest };
+        }
+        Ok(0)
+    };
+    // SAFETY: the promise of the caller
+    unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
+}
+/// A list of `files` entries, `n` bytes, before it is written: 0: a reader will take it. `package` not 0: that of a package.
+///
+/// # Safety
+/// As for `vcol_safe_programs`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_list(p: *const u8, n: usize, files: u64, low: u64, end: u64, package: c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let b = unsafe { bytes(p, n as u64) }?;
+        say(vcol_safe::config::list(b, files, low, end, package != 0)).map(|_| 0)
+    };
+    // SAFETY: the promise of the caller
+    unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
+}
+/// The frame of a package of `size` bytes: all but the contents of the files. 0 or -1.
+///
+/// # Safety
+/// As for `vcol_safe_config`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_package(read: Reader, ctx: *mut c_void, size: u64, out: *mut VcolSafePackage, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let p = say(vcol_safe::Package::open(size, &mut unsafe { reading(read, ctx) }))?;
+        // SAFETY: the promise of the caller
+        *unsafe { out.as_mut() }.ok_or("invalid argument")? = VcolSafePackage { id: p.id, digest: p.digest, list: p.list, files: p.files, size: p.size, end: p.end };
+        Ok(0)
+    };
+    // SAFETY: the promise of the caller
+    unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
+}
+/// The first bytes of a part of `size` bytes, and that it is whole. 0 or -1.
+///
+/// # Safety
+/// As for `vcol_safe_config`.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_safe_part(read: Reader, ctx: *mut c_void, size: u64, out: *mut VcolSafePart, err: *mut c_char, errlen: usize) -> c_int {
+    let run = || {
+        // SAFETY: the promise of the caller
+        let p = say(vcol_safe::Part::open(size, &mut unsafe { reading(read, ctx) }))?;
+        // SAFETY: the promise of the caller
+        *unsafe { out.as_mut() }.ok_or("invalid argument")? = VcolSafePart { id: p.id, whole: p.whole, piece: p.piece, number: p.number, parts: p.parts, at: p.at, length: p.length, size: p.size };
+        Ok(0)
+    };
+    // SAFETY: the promise of the caller
+    unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
 }
 
 /// The same for a file whose structure is hidden: checks it, and writes the readable image into `out`, which has room for `n` bytes. -> its length, or -1.

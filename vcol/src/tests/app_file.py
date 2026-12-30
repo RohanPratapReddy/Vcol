@@ -127,7 +127,9 @@ def nodes(d):                            # files of this computer are nodes; whi
     q.close()
     os.rename(files + "/b.vcol", files + "/moved.vcol")
     assert "keys of its own" in str(refused(p.ask, NODE, (1, p.file), (2, IS_HERE), (4, "moved.vcol"), (5, "second")))      # without what belongs to it, it does not know its cluster
-    os.rename(files + "/b.qvcol", files + "/moved.qvcol")
+    for x in (["out", "b.qvcol", "moved.qvcol"], ["drop", "b.qvcol", "--yes"]):
+        r = subprocess.run([VCOL, "config", *x], capture_output=True, text=True, cwd=files)
+        assert not r.returncode, r.stderr
     r = node((2, IS_HERE), (4, "moved.vcol"), (5, "second"))
     assert sorted(x["path"] for x in node((2, WHERE))) == ["a.vcol", "moved.vcol"], (r, node((2, WHERE)))
     s.end()

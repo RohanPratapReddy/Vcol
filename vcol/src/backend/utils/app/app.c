@@ -434,6 +434,7 @@ static int wap_place(const WapConn *c, PbIn r, int folder, uint32_t *no, char **
 }
 static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make */
     static const char *const end[] = {".vcol", ".vcolx", ".csv", ".jsonl", ".xlsx", ".sql", ".redis"};
+    if (name_kind_of(name, 0) == NAME_CONFIG) return 0;               /* it is what belongs to the files here */
     for (size_t k = 0; k < (all ? sizeof end / sizeof *end : 2); k++) { const size_t e = strlen(end[k]); if (m > e && !strcmp(name + m - e, end[k])) return 1; }
     return 0;
 }

@@ -150,6 +150,41 @@ func Blocks(ctx context.Context, path string, command map[string]any) (json.RawM
 	return t.Wait(ctx)
 }
 
+// Dataset asks for or changes what people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages. They lie beside it in NAME.dvcol. "do" of the command: list, get, uses,
+// save, drop or rename. Commands and answers: utils/dataset/dataset.h.
+func Dataset(ctx context.Context, path string, command map[string]any) (json.RawMessage, error) {
+	t, err := Work("dataset", map[string]any{"path": path, "command": command})
+	if err != nil {
+		return nil, err
+	}
+	return t.Wait(ctx)
+}
+
+// Config asks for what lies in the Config.vcol of a folder, the file that holds what belongs to its data: programs, pages, histories, lookup files. path: the folder or a file in it. "do" of the command:
+// list, check, out, take, drop or tidy. Commands and answers: utils/config/config.h.
+func Config(ctx context.Context, path string, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "config", map[string]any{"path": path, "command": command})
+}
+
+// Package makes and opens NAME.pkg.vcol: data and all that belongs to them as one file, to send or keep. "do": pack, list, check, unpack or join. Commands and answers: utils/package/package.h.
+func Package(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "package", map[string]any{"command": command})
+}
+
+// Nested asks about a Vcol file that lies in another one: "do": info, verify, open (gives a name that Open and all functions that read take in this process) or close. Its place: "files.data[7]", also
+// several deep with "::" between them. Commands and answers: utils/nested/nested.h.
+func Nested(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "nested", map[string]any{"command": command})
+}
+
+func asked(ctx context.Context, op string, options map[string]any) (json.RawMessage, error) {
+	t, err := Work(op, options)
+	if err != nil {
+		return nil, err
+	}
+	return t.Wait(ctx)
+}
+
 // Excel reads and writes workbooks: do "sheets" (from): the sheets of a workbook; "import" (from, path; sheet, table, database, every, no_names): sheets to a plain file or to tables; "export" (path, to;
 // tables, columns, count, database, cut, replace): every table a sheet. Work("excel", ..) is the same as a task.
 func Excel(ctx context.Context, do string, options map[string]any) (json.RawMessage, error) {

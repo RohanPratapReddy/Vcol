@@ -70,7 +70,7 @@ const rowList = (rows) => (rows instanceof BigUint64Array ? rows : BigUint64Arra
 const UNITS = ['Y', 'M', 'W', 'D', 'h', 'm', 's', 'ms', 'us', 'ns'];                  // the numbers of vcol.h
 const NONE = -(2n ** 63n);                                                            // a date that is not there
 const ARRAYS = { i8: Int8Array, i16: Int16Array, i32: Int32Array, i64: BigInt64Array, u8: Uint8Array, u16: Uint16Array, u32: Uint32Array, u64: BigUint64Array, f32: Float32Array, f64: Float64Array, bool: Uint8Array };
-const MEDIA = { image: 0xe1, video: 0xe2, audio: 0xe3, vector: 0xe4, matrix: 0xe5, tensor: 0xe6 };
+const MEDIA = { image: 0xe1, video: 0xe2, audio: 0xe3, vector: 0xe4, matrix: 0xe5, tensor: 0xe6, vcol: 0xf3 };
 const PIECES = new Set(['text', 'json', 'yaml', 'table', 'file', 'url', 'email', 'phone', 'struct', 'complex', 'fraction', 'bytes']);
 
 function half(x) {                                                                    // a number of 16 bits
@@ -914,6 +914,15 @@ function work(op, o) {
 /** What a frontend like a spreadsheet asks for: formulas, filters, sorting, groups, pivots, lookups and the data of charts, over a table of any size. The file is only read. { do: 'catalog' } names
  * all functions, steps, conditions and charts, and needs no path. Commands and answers: utils/blocks/blocks.h */
 const blocks = (command, path) => work('blocks', { command, ...(path !== undefined && { path }) });
+/** What people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages, beside it in NAME.dvcol. what: 'list' (check), 'get' (number), 'uses' (number),
+ * 'save' (revision, objects), 'drop' (revision, numbers, anyway) or 'rename' (revision; number or table and column; to). See utils/dataset/dataset.h */
+const dataset = (what, path, o) => work('dataset', { path, command: { ...o, do: what } });
+/** What lies in the Config.vcol of a folder (path: it, or a file in it). what: 'list', 'check', 'out' (name, to), 'take' (name), 'drop' (name) or 'tidy'. See utils/config/config.h */
+const config = (what, path, o) => work('config', { path, command: { ...o, do: what } });
+/** NAME.pkg.vcol, data and all that belongs to them as one file. what: 'pack' (what, to, part, logs ..), 'list', 'check', 'unpack' (path, to) or 'join'. See utils/package/package.h */
+const pack = (what, o) => work('package', { command: { ...o, do: what } });
+/** A Vcol file that lies in another one. what: 'info', 'verify', 'open' (a name that everything that reads takes in this process) or 'close'; path, place ('files.data[7]'). See utils/nested/nested.h */
+const nested = (what, o) => work('nested', { command: { ...o, do: what } });
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 const excel = (what, o) => work('excel', { ...o, do: what });
 /** The tables of one plain file. what: 'list', 'add' (table; rows or from), 'drop' (table), 'rename' (table, to), 'pack' (files; append, replace) or 'unpack' (to; tables, replace).
@@ -1071,5 +1080,5 @@ module.exports = {
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, work, blocks, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
+  log, audit, work, blocks, dataset, config, pack, nested, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
 };

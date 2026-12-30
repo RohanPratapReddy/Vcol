@@ -12,6 +12,7 @@ static int c_import(CArgs *a) {
     char err[1024] = "";
     const char *src = a->pos[0], *dst = a->pos[1], *from = c_opt(a, "from");
     int rc, r, kind = c_input_kind(src, from), dump = c_dump_kind(from), there = vu_exists(c_path(dst)), db = there == 1 && vdb_is(c_path(dst)) == 1;
+    if ((r = vcol_name_free(c_path(dst), err, sizeof err))) return c_say(r, "%s", err);      /* before "it exists already": that would be the wrong reason */
     if (there < 0) return c_say(there, "%s: it cannot be read", dst);
     if (dump > 0 || (!from && kind == CI_AUTO && strcmp(src, "-"))) {
         if (!strcmp(src, "-")) return c_usage("a dump has to be a file or a folder");

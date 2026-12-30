@@ -192,6 +192,25 @@ pub fn blocks(path: Option<&str>, command: &str) -> Result<String> {
     let path = path.map_or(String::new(), |p| format!("\"path\":{},", quoted(p)));
     start(&format!("{{\"op\":\"blocks\",{path}\"command\":{command}}}"))?.wait()
 }
+/// What people say about the data of a file: descriptions of its tables, summaries, inputs, sheets and pages. They lie beside it in NAME.dvcol. `command`: a JSON object with `"do"`: `"list"`,
+/// `"get"`, `"uses"`, `"save"`, `"drop"` or `"rename"`. Commands and answers: `utils/dataset/dataset.h`.
+pub fn dataset(path: &str, command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"dataset\",\"path\":{},\"command\":{command}}}", quoted(path)))?.wait()
+}
+/// What lies in the Config.vcol of a folder, the file that holds what belongs to its data: programs, pages, histories, lookup files. `path`: the folder or a file in it. `"do"`: `"list"`, `"check"`,
+/// `"out"`, `"take"`, `"drop"` or `"tidy"`. Commands and answers: `utils/config/config.h`.
+pub fn config(path: &str, command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"config\",\"path\":{},\"command\":{command}}}", quoted(path)))?.wait()
+}
+/// NAME.pkg.vcol: data and all that belongs to them as one file, to send or keep. `"do"`: `"pack"`, `"list"`, `"check"`, `"unpack"` or `"join"`. Commands and answers: `utils/package/package.h`.
+pub fn package(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"package\",\"command\":{command}}}"))?.wait()
+}
+/// A Vcol file that lies in another one. `"do"`: `"info"`, `"verify"`, `"open"` (gives a name that `Table::open` and all functions that read take in this process) or `"close"`. Its `"place"`:
+/// `files.data[7]`, also several deep with `::` between them. Commands and answers: `utils/nested/nested.h`.
+pub fn nested(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"nested\",\"command\":{command}}}"))?.wait()
+}
 /// Workbooks of Excel. `options`: a JSON object with `"do"`: `"sheets"` (from), `"import"` (from, path; sheet, table, database, every, no_names) or `"export"` (path, to; tables, columns, count,
 /// database, cut, replace).
 pub fn excel(options: &str) -> Result<String> {

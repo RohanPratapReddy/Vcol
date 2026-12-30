@@ -805,7 +805,7 @@ pub struct Column {
     /// `None`: no nulls.
     pub valid: Option<Vec<bool>>,
     pub values: Values,
-    /// Writing: `Bytes` are image files, not texts.
+    /// Writing: `Bytes` are image files, not texts; with a form of the kind `vcol`: whole Vcol files, see [`Column::nested`].
     pub files: bool,
     /// Types with parts, and bytes. `values` are `Bytes`: the names of an enum and bytes as they are, and JSON for the others: `{"x": 1.5}`, `{"re": 1, "im": -2}`, `"1/3"`.
     pub form: Option<Form>,
@@ -814,6 +814,10 @@ pub struct Column {
 impl Column {
     pub fn new(name: &str, values: Values) -> Self {
         Self { name: name.to_string(), valid: None, values, files: false, form: None }
+    }
+    /// Whole Vcol files as values, one in each row (`.vcol` or `.pkg.vcol`).
+    pub fn nested(name: &str, values: Vec<Vec<u8>>) -> Self {
+        Self { files: true, form: Some(Form { kind: "vcol".to_string(), json: String::new() }), ..Self::new(name, Values::Bytes(values)) }
     }
     /// A column of a type with parts, or of bytes; see [`Form`].
     pub fn formed(name: &str, kind: &str, json: &str, values: Vec<Vec<u8>>) -> Self {
@@ -1205,12 +1209,12 @@ fn raw_columns(cols: &[Column]) -> Result<RawColumns> {
                     ends.push(bytes.len() as u64);
                 }
                 x.kind = if c.files { vcol_sys::W5I_FILES } else { vcol_sys::W5I_TEXT };
-                x.arr.code = if c.files { 0xE1 } else { 0 };
+                x.arr.code = if !c.files { 0 } else if c.form.as_ref().is_some_and(|f| f.kind == "vcol") { 0xF3 } else { 0xE1 };
                 x.bytes = bytes.as_ptr();
                 x.ends = ends.as_ptr();
             }
         }
-        if let Some(f) = &c.form {
+        if let Some(f) = c.form.as_ref().filter(|f| f.kind != "vcol") {
             if !matches!(c.values, Values::Bytes(_)) {
                 return Err(VcolError(format!("column '{}': values of kind {} are given in Bytes", c.name, f.kind)));
             }
@@ -1336,6 +1340,7 @@ mod tests {
         assert!(workers::blocks(None, "{\"do\":\"catalog\"}").unwrap().contains("\"XLOOKUP\""));
         assert!(workers::excel("{\"do\":\"sheets\",\"from\":\"no such file.xlsx\"}").is_err());
         assert!(workers::blocks(Some("no such file.vcol"), "{\"do\":\"columns\"}").is_err());
+        assert!(workers::dataset("no such file.vcol", "{\"do\":\"list\"}").is_err());
     }
     #[test]
     fn many_tables_in_a_file() {
@@ -1353,6 +1358,11 @@ mod tests {
         assert!(workers::history(&format!("{{\"do\":\"off\",\"path\":{p}}}")).unwrap().contains("\"on\":false,\"exists\":true"));
         assert_eq!(r, "{\"tables\":[{\"name\":\"a\",\"id\":0,\"rows\":2},{\"name\":\"A\",\"id\":1,\"rows\":2}],\"named\":true}");
         assert_eq!(Table::open(table_address(&f, "main", "A").unwrap()).unwrap().rows(), 2);
+        assert!(workers::config(f.to_str().unwrap(), "{\"do\":\"check\"}").unwrap().contains("\"wrong\":0"));
+        let to = workers::quoted(d.join("many.pkg.vcol").to_str().unwrap());
+        workers::package(&format!("{{\"do\":\"pack\",\"what\":[{p}],\"to\":{to}}}")).unwrap();
+        assert!(workers::package(&format!("{{\"do\":\"check\",\"path\":{to}}}")).unwrap().contains("\"wrong\":0"));
+        assert!(workers::nested(&format!("{{\"do\":\"info\",\"path\":{to}}}")).unwrap().contains("\"use\":\"package\""));
         std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]

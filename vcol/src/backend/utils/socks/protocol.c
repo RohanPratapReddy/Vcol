@@ -217,7 +217,7 @@ static int vso_file_open(VsoFile *f, const char *path, int whole, char *err, siz
     }
     if ((rc = vu_stage_open(path, &f->copy, err, errlen))) return rc;
     f->copied = 1;
-    rc = base ? vdb_backup(path, f->copy.tmp, err, errlen) : vu_copy(path, f->copy.tmp, VU_CREATE, err, errlen);
+    rc = base ? vdb_backup_go(path, f->copy.tmp, 0, err, errlen) : vu_copy_as(path, f->copy.tmp, VU_CREATE, 0, err, errlen);      /* nothing beside it: that would stay there */
     if (!rc && ((f->fd = v9_open(f->copy.tmp, (O_RDONLY | O_CLOEXEC) | O_BINARY)) < 0 || vso_etag(f->fd, f))) rc = VU_SYS(path);
     if (rc) vso_file_close(f);
     return rc;

@@ -3,6 +3,7 @@
  *   partset [SEED]      writes into $TMPDIR */
 #include "../backend/vcol.c"
 #include "../backend/utils/checks/check.h"
+#include "companion.h"
 
 static uint64_t seed = 88172645463325252ull, checks, failed;
 static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed * 0x2545F4914F6CDD1Dull; }
@@ -13,15 +14,10 @@ static int64_t want_id[ROWS_MOST]; static double want_x[ROWS_MOST]; static uint6
 
 static void name_of(char o[600], const char *n) { snprintf(o, 600, "%s/partset-%s", dir, n); remove(o); }
 static uint8_t *t_get(const char *p, uint64_t *n) {
-    FILE *f = fopen(p, "rb");
-    if (!f) { printf("%s cannot be read\n", p); exit(2); }
-    fseek(f, 0, SEEK_END); *n = (uint64_t)ftell(f); rewind(f);
-    uint8_t *b = (uint8_t *)malloc(*n + 1);
-    if (!b || fread(b, 1, *n, f) != *n) exit(2);
-    fclose(f);
-    return b;
+    size_t z; uint8_t *b = co_slurp(p, &z); if (!b) { printf("%s cannot be read\n", p); exit(2); }
+    *n = z; return b;
 }
-static void t_put(const char *p, const uint8_t *b, uint64_t n) { FILE *f = fopen(p, "wb"); if (!f || fwrite(b, 1, n, f) != n || fclose(f)) { printf("%s cannot be written\n", p); exit(2); } }
+static void t_put(const char *p, const uint8_t *b, uint64_t n) { co_spill(p, b, n); }
 static void poke(const char *p, uint64_t at, const void *b, uint64_t n) { FILE *f = fopen(p, "r+b"); if (!f || fseek(f, (long)at, SEEK_SET) || fwrite(b, 1, n, f) != n || fclose(f)) { printf("%s cannot be changed\n", p); exit(2); } }
 
 static uint64_t t_end(const char *p) {                                /* without the correction block */
@@ -797,12 +793,12 @@ static void t_packed(int fec) {
     s = NULL; OK(!vpt_open(lku, &rw, &s, e, sizeof e) && vpt_file_state(s, 0) == VPT_F_GOOD && vpt_warning(s, 0) && set_shows(s, 1), "gone back: %s", s && vpt_warning(s, 0) ? vpt_warning(s, 0) : "");
     /* a new salt; then the lookup file is lost */
     if (s) { OK(!vpt_rotate(s, 0, e, sizeof e) && set_shows(s, 1), "a new salt"); vpt_close(s); s = NULL; }
-    OK(!v9_unlink(lku) && !vpt_rebuild(lku, NULL, e, sizeof e) && !vpt_open(lku, &rw, &s, e, sizeof e) && set_shows(s, 1) && vpt_table(s, "a") == 0 && vpt_table(s, "c") == 2, "made again from the file");
+    co_gone(lku); OK(!vpt_rebuild(lku, NULL, e, sizeof e) && !vpt_open(lku, &rw, &s, e, sizeof e) && set_shows(s, 1) && vpt_table(s, "a") == 0 && vpt_table(s, "c") == 2, "made again from the file");
     if (!s) return;
     /* a table loses all its rows, the others stay; then a rebuild has to know that as well */
     const uint64_t ids[7] = {0, 1, 2, 3, 4, 5, 6}; uint64_t row;
     OK(!vpt_delete(s, 0, ids, 7, &w, e, sizeof e) && vpt_tab(s, 0, &row)->rows == 0 && set_shows(s, 1), "an empty table in the file"); vpt_close(s); s = NULL;
-    OK(!v9_unlink(lku) && !vpt_rebuild(lku, NULL, e, sizeof e) && !vpt_open(lku, &rw, &s, e, sizeof e) && set_shows(s, 1) && vpt_table(s, "a") == 0 && vpt_tab(s, 0, &row)->rows == 0, "and once more");
+    co_gone(lku); OK(!vpt_rebuild(lku, NULL, e, sizeof e) && !vpt_open(lku, &rw, &s, e, sizeof e) && set_shows(s, 1) && vpt_table(s, "a") == 0 && vpt_tab(s, 0, &row)->rows == 0, "and once more");
     if (!s) return;
     few[0].rows = few[1].rows = 7; OK(!vpt_append(s, 0, few, 2, &w, e, sizeof e) && vpt_tab(s, 0, &row)->rows == 7 && vpt_tab(s, 0, &row)->next_row == 14, "it takes rows again"); vpt_close(s); s = NULL;
     /* damage is seen */

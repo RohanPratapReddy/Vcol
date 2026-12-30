@@ -848,7 +848,7 @@ type Column struct {
 	Ints   []int64
 	Floats []float64
 	Bytes  [][]byte
-	Files  bool // writing: Bytes are image files, not texts
+	Files  bool // writing: Bytes are image files, not texts; with Kind "vcol": whole Vcol files
 	// Types with parts, and bytes: "struct", "enum", "complex", "fraction" or "bytes". Bytes holds the names of an enum and bytes as they are, and JSON for the others: {"x": 1.5}, {"re": 1, "im": -2}, "1/3".
 	Kind string
 	// What the type consists of, as JSON: {"fields":{"x":"f8","y":"f8"},"called":"Point"}, {"names":["open","paid"]}, {"of":"f8"}, {"size":16}. Reading gives it too.
@@ -1256,9 +1256,12 @@ func (a *arena) columns(cols []Column) (*C.W5In, error) {
 			if c.Files {
 				in[i].kind = C.W5I_FILES
 				in[i].arr.code = 0xE1
+				if c.Kind == "vcol" {
+					in[i].arr.code = 0xF3
+				}
 			}
 			in[i].bytes, in[i].ends = (*C.uint8_t)(unsafe.SliceData(data)), (*C.uint64_t)(unsafe.SliceData(ends))
-			if c.Kind != "" {
+			if c.Kind != "" && c.Kind != "vcol" {
 				if err := a.formed(&in[i], c.Kind, c.Form); err != nil {
 					return nil, err
 				}

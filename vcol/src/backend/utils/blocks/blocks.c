@@ -246,6 +246,22 @@ static const char *bl_one(Bl *b, int64_t o, int *win) {              /* {"column
     else { const char *low = bl_low(b, c); bl_f(&w, *is == 'd' ? "(%s IS NOT NULL AND count(*) OVER (PARTITION BY %s) > 1)" : "(%s IS NOT NULL AND count(*) OVER (PARTITION BY %s) = 1)", x, low); }
     return bl_keep(b, &w);
 }
+/* {"column", "is": "linked", "table", "to", "where"}: a row of the other table that this one points to fulfils the condition. "none": true: it points to none. No row is ever there twice for it. It is what
+ * utils/dataset/run.c makes of a choice in another table; the catalogue does not name it */
+static const char *bl_linked(Bl *b, int64_t o, int deep) {
+    const char *tn = bo_str(b, o, "table"), *to = bo_str(b, o, "to"); const BlCol *c = bl_find_col(b, bo_str(b, o, "column")); const int t = c && tn ? bl_table(b, tn) : -1, none = bo_flag(b, o, "none", 0); if (b->bad) return NULL;
+    if (t < 0 || !to) { bl_no(b, tn ? "there is no table '%.60s'" : "'table' is missing%s", tn ? tn : ""); return NULL; }
+    const BlTab q = b->tab[t]; const int k = bl_col(q.c, q.n, to); if (k < 0) { bl_no(b, "there is no column '%.60s'", to); return NULL; }
+    if (c->win) { bl_no(b, "'%.60s' comes too late for a condition on another table", c->name); return NULL; }
+    WJBuf w = {0}; bl_f(&w, "l%u", ++b->nalias); const char *as = bl_keep(b, &w), *mine = bl_key(b, c->sql, c->cls, q.c[k].cls);
+    BlCol *in = (BlCol *)bl_get(b, (q.n + 1ull) * sizeof *in), *was = b->c; const uint32_t n = b->n; int win = 0; const char *x = "true";
+    for (uint32_t z = 0; z < q.n; z++) { in[z] = q.c[z]; in[z].win = in[z].hide = 0; bl_f(&w, "%s.%i", as, q.c[z].name); in[z].sql = bl_keep(b, &w); }
+    const char *key = bl_key(b, in[k].sql, q.c[k].cls, c->cls); const int64_t when = bo_get(b, o, "where");
+    if (when >= 0) { b->c = in; b->n = q.n; x = bl_when(b, when, deep + 1, &win); b->c = was; b->n = n; if (!x) return NULL; if (win) { bl_no(b, "a condition on another table takes single rows%s", ""); return NULL; } }
+    if (none) bl_f(&w, "(%s IS NULL OR %s NOT IN (SELECT %s FROM %s AS %s WHERE %s IS NOT NULL))", mine, mine, key, q.from, as, key);
+    else bl_f(&w, "coalesce(%s IN (SELECT %s FROM %s AS %s WHERE %s IS NOT NULL AND %s), false)", mine, key, q.from, as, key, x);
+    return bl_keep(b, &w);
+}
 static const char *bl_when(Bl *b, int64_t o, int deep, int *win) {
     WJBuf w = {0}; if (o < 0) { bl_no(b, "'where' is missing"); return NULL; } if (deep > 50) { bl_no(b, "the conditions are too deep"); return NULL; }
     const char *f = bo_is(b, o, WJ_STR) ? bo_text(b, o) : bo_str(b, o, "formula");
@@ -253,6 +269,7 @@ static const char *bl_when(Bl *b, int64_t o, int deep, int *win) {
     int64_t l = bo_is(b, o, WJ_ARR) ? o : bo_get(b, o, "all"); int or = 0; if (l < 0) { l = bo_get(b, o, "any"); or = l >= 0; }
     if (l >= 0) { const uint32_t n = bo_len(b, l); if (!n) return or ? "false" : "true"; vu_s(&w, "("); for (uint32_t k = 0; k < n; k++) { const char *x = bl_when(b, bo_at(b, l, k), deep + 1, win); if (!x) { free(w.p); return NULL; } bl_f(&w, k ? or ? " OR %s" : " AND %s" : "%s", x); } vu_s(&w, ")"); return bl_keep(b, &w); }
     if ((l = bo_get(b, o, "not")) >= 0) { const char *x = bl_when(b, l, deep + 1, win); if (!x) return NULL; bl_f(&w, "NOT coalesce(%s, false)", x); return bl_keep(b, &w); }
+    { const char *is = bo_str(b, o, "is"); if (is && !strcmp(is, "linked")) return bl_linked(b, o, deep); }
     return bl_one(b, o, win);
 }
 /* does a formula in the conditions take whole columns or made ones? Then the query so far gets a name before any of them is written */
@@ -630,7 +647,7 @@ static void bl_chart(Bl *b, int64_t all, WJBuf *out) {
     const uint32_t ny = bo_len(b, y); if (!ny || ny > 100) { bl_no(b, "'y' is missing: {\"column\", \"do\"}"); return; } BlPart *v = (BlPart *)bl_get(b, ny * sizeof *v); int share;
     for (uint32_t k = 0; k < ny; k++) { const int64_t e = bo_at(b, y, k); if (bo_is(b, e, WJ_STR)) { const BlCol *c = bl_find_col(b, bo_text(b, e)); if (!c) return; if (c->cls != 'n') { bl_no(b, "'%.60s' has no numbers", c->name); return; } bl_f(&q, "sum(%s)", c->sql); v[k].sql = bl_keep(b, &q); v[k].name = c->name; v[k].cls = 'n'; } else if (bl_value(b, e, &v[k], &share, NULL, NULL)) return; }
     if (IS("kpi")) {
-        const int64_t cmp = bo_get(b, o, "compare"); bl_f(&q, "SELECT %s", v[0].sql); if (cmp >= 0) { int win = 0; const char *c = bl_when(b, cmp, 0, &win); if (!c || win) { free(q.p); if (c) bl_no(b, "'compare' takes a condition on single rows"); return; } bl_f(&q, ", %s FILTER (WHERE %s)", v[0].sql, c); } bl_from(b, &q, NULL);
+        const int64_t cmp = bo_get(b, o, "compare"); bl_f(&q, "SELECT %s", v[0].sql); if (cmp >= 0) { int win = 0; const char *c = bl_when(b, cmp, 0, &win); if (!c || win) { free(q.p); if (c) bl_no(b, "'compare' takes a condition on single rows"); return; } if (bo_get(b, bo_is(b, y, WJ_ARR) ? bo_at(b, y, 0) : y, "formula") < 0) bl_f(&q, ", %s FILTER (WHERE %s)", v[0].sql, c); else { WJBuf z = {0}; bl_f(&z, "SELECT %s", v[0].sql); bl_from(b, &z, c); bl_f(&q, ", (%s)", bl_keep(b, &z)); } } bl_from(b, &q, NULL);      /* a formula is no aggregate that FILTER could follow */
         if (!(r = bl_ask(b, &q))) return;
         vu_s(out, "{\"kind\":\"kpi\",\"name\":"); vu_q(out, v[0].name); vu_s(out, ",\"value\":"); bl_cell(out, vdb_result_cell(r, 0, 0)); if (cmp >= 0) { const double z = bl_float(vdb_result_cell(r, 0, 0)), w = bl_float(vdb_result_cell(r, 0, 1)); vu_s(out, ",\"compare\":"); bl_cell(out, vdb_result_cell(r, 0, 1)); vu_s(out, ",\"change\":"); bl_num(out, w != 0 ? z / w - 1 : NAN); } vu_s(out, "}"); vdb_result_free(r); return;
     }

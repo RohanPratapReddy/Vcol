@@ -40,6 +40,8 @@
 #include "../utils/blocks/blocks.h"
 #include "../db/tables.h"
 #include "../utils/history/history.h"
+#include "../utils/dataset/dataset.h"
+#include "../utils/config/config.h"
 #include "../utils/socks/socks.h"
 #include "../workers/workers.h"
 #include "../workers/workport.h"
@@ -58,6 +60,22 @@ static uint32_t c_nmounts;
 static W5Write c_write(const CArgs *a, uint64_t *made);
 
 /* ---- versions and branches (ver.c) */
+#include "../utils/package/package.h"
+static int c_cmd_changes(void);                                                   /* 1: the command that runs may change files */
+static const CCmd *c_cmd(const char *name);
+static int c_run(CArgs *a);
+static int c_unknown(const char *s);
+#include "../utils/nested/nested.h"
+static const char *c_in_path(const char *s);                                      /* what a place in a file stands for (nested.c), NULL: it is none */
+static int c_in_table(const char *file, char **at);
+static int c_deep(const CArgs *a, const char *file, int *bad);
+static int c_pkg(CArgs *a);
+static int c_pkg_is(const char *s);
+static int c_pkg_list(const CArgs *a, const char *file);
+static int c_pkg_check(const CArgs *a, const char *file);
+static int c_in_refused;                                               /* why a place was not opened, as an exit code: that counts, and not what the command says without its file */
+static int c_host_only;                                                /* the file in front of :: is asked for, not what is in it */
+static const char *c_pkg_path(const char *s);                                      /* the only file of a package, NULL: it is none */
 static const char *c_ver_path(const char *s);                                      /* the file that a name like sales.vcol@dev stands for, NULL: it is no such name */
 static int c_ver_which(const CArgs *a, const char *file, char **out, CTabs *parts, int *rc);
 

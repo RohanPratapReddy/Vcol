@@ -751,6 +751,7 @@ int vuc_protect(VucStore *c, const char *path, int on, char *err, size_t errlen)
     if (!rc && is == on) rc = vu_fail(err, errlen, VU_E_EXISTS, on ? "%s: it is protected already" : "%s: it is not protected", path);
     if (!rc && !on && vfi_guard(full, key)) rc = VU_SYS(path);
     if (!rc && !vdb_is(full)) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: only database files can be protected (a single table: vcol seal --level 3)", path);
+    if (!rc && on) { char *g = dv_path(full); if (vu_exists(g) > 0) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it holds the summaries and pages of this file, with names and values that everybody could go on reading: move it away first", g); free(g); }
     memset(&o, 0, sizeof o);
     if (!rc && !(rc = vdb_open(full, &o, &d, err, errlen))) { rc = vdb_do(d, VDB_DO_CHECKPOINT, NULL, NULL, NULL, err, errlen) < 0 ? vu_classify(0, err) : VU_OK; const int r = vdb_close(d, rc ? e : err, rc ? sizeof e : errlen); if (!rc) rc = r; }
     if (!rc && !(rc = vt_take_lock(full, &l, err, errlen))) {      /* nobody changes it from here on; who reads it goes on with the old files */
@@ -779,6 +780,7 @@ int vuc_protect(VucStore *c, const char *path, int on, char *err, size_t errlen)
     }
     if (!on) vfi_guard_off(full);
     if (c && !rc) vuc_audit(c, on ? "users.protect" : "users.unprotect", 0, rc);
+    if (!rc && on && vcf_forget(full, VUC_WAIT_MS)) rc = errno == EBUSY ? vu_fail(err, errlen, VU_E_BUSY, "%s is protected now, but somebody reads the Config.vcol beside it, and free room in there still holds its programs as they were: vcol config tidy, as soon as nobody does", path) : VU_SYS(path);
     free(go); vsl_secret_free(key, VFI_KEY);
     return rc;
 }

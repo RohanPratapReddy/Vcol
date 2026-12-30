@@ -102,9 +102,15 @@ public final class SmokeJava {
         Vcol.write(Vcol.tableAddress(at("many.vcol"), "main", "a"), Column.of("id", 1L, 2L));
         Workers.tables("add", at("many.vcol"), Map.of("table", "A", "rows", List.of(Map.of("id", 3))));
         must(String.valueOf(Workers.tables("list", at("many.vcol"), Map.of())).equals("{tables=[{name=a, id=0, rows=2}, {name=A, id=1, rows=1}], named=true}"), "several tables in a file");
+        must(String.valueOf(Workers.dataset("save", at("many.vcol"), Map.of("revision", 0, "objects", List.of(Map.of("number", 0, "kind", "input", "name", "rate", "text", Map.of("value", 2)))))).contains("numbers=[1]"), "an input");
+        must(String.valueOf(Workers.dataset("get", at("many.vcol"), Map.of("number", 1))).contains("value=2"), "its value");
         must(String.valueOf(Workers.history("on", at("many.vcol"), Map.of("most", 300))).contains("index_bytes=2"), "a history");
         must(String.valueOf(Workers.history("list", at("many.vcol"), Map.of())).contains("switched on"), "its list");
         must(String.valueOf(Workers.history("off", at("many.vcol"), Map.of())).contains("on=false, exists=true"), "switched off");
+        must(String.valueOf(Workers.config("check", at("many.vcol"), Map.of())).contains("wrong=0"), "what belongs to the data");
+        Workers.pack("pack", Map.of("what", List.of(at("many.vcol")), "to", at("many.pkg.vcol")));
+        must(String.valueOf(Workers.pack("check", Map.of("path", at("many.pkg.vcol")))).contains("wrong=0"), "a package");
+        must(String.valueOf(Workers.nested("info", Map.of("path", at("many.pkg.vcol")))).contains("use=package"), "a file with files in it");
         Workers.partitions("write", at("s.ptn.lku"), Map.of("table", "t", "rows", List.of(Map.of("id", 1), Map.of("id", 2), Map.of("id", 3)), "split", Map.of("rows", 2)));
         must(String.valueOf(((Map<?, ?>) Workers.partitions("read", at("s.ptn.lku"), Map.of("table", "t", "ids", List.of(2, 0)))).get("data")).equals("[{id=3}, {id=1}]"), "a table in many files");
         must(((List<?>) ((Map<?, ?>) Workers.blocks(null, Map.of("do", "catalog"))).get("functions")).size() > 600, "the functions of blocks");

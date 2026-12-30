@@ -792,7 +792,7 @@ static int old_undo(W5Val *p, const W5Val *v) {
             uint64_t a = r ? p->ends[r - 1] : 0, c = r ? v->ends[r - 1] : 0, at = b.n;
             int none = v->valid && !v->valid[r];
             if (old_unpatch(p->bytes + a, p->ends[r] - a, v->bytes + c, none ? 0 : v->ends[r] - c, &b)) { free(b.p); free(ends); free(formats); return -1; }
-            if (formats) formats[r] = w5_format_of(b.p + at, b.n - at);
+            if (formats) formats[r] = file_form(v->dtype, b.p + at, b.n - at);
         }
         ends[r] = b.n;
     }

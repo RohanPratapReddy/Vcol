@@ -9,8 +9,8 @@ pub(crate) enum Json {
     Null,
     Bool(bool),
     Int(i64),
-    /// Any other number.
-    Number,
+    /// Any other number; one that is too large is infinite.
+    Number(f64),
     Text(String),
     List(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -146,7 +146,11 @@ impl Parser<'_> {
             self.at += usize::from(matches!(self.b.get(self.at), Some(b'+' | b'-')));
             self.digits()?;
         }
-        Ok(self.text[from..self.at].parse().ok().filter(|_| whole).map_or(Json::Number, Json::Int))
+        let t = &self.text[from..self.at];
+        match t.parse().ok().filter(|_| whole) {
+            Some(n) => Ok(Json::Int(n)),
+            None => t.parse().map(Json::Number).map_err(|_| odd()),
+        }
     }
     fn hex(&mut self) -> Result<u32> {
         let s = self.b.get(self.at..self.at + 4).filter(|s| s.iter().all(u8::is_ascii_hexdigit)).ok_or_else(odd)?;

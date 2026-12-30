@@ -42,6 +42,7 @@ static int vr_is(const char *path);                                   /* 1: a da
 static int vr_plain(const char *file);                                /* 1: a file that is no database and that vdb_open reads like one */
 static char *vd_stem(const char *path);                               /* shop.vcol -> shop: the name of the table of a file without a table list. free() */
 static uint64_t vu_stamp(const char *path);                          /* another number after every change of a file */
+static int vu_copy_as(const char *src, const char *dst, int mode, int held, char *err, size_t errlen);      /* utils/utils.c: the file alone, without what belongs to it. held: the caller has its lock */
 static int vt_there(const char *path);                                /* 1: the table has rows, 0: none, -1: no such table or file (errno) */
 static int vt_declared(const char *path, VuSchema *out, char *err, size_t errlen);      /* the columns of a table without rows, as they were declared; none: n = 0 */
 static int vt_inside(const char *path);                               /* 1: this thread is changing that file: it sees its own state and takes no lock */
@@ -122,6 +123,7 @@ static int ov_waits(const W5Many *s);                                 /* 1: chan
 static uint64_t ov_over(const W5Many *s, uint64_t from);              /* the same when those below from are gone */
 static uint64_t ov_ended(const W5Many *s);                            /* the versions below this number were kept for some days (W5Write.keep_days), and these are over. 0: none */
 static int cln_plain(const char *file, const W5Write *given, char *err, size_t errlen);      /* the caller has the lock. given NULL: the usual settings */
+static _Thread_local int cln_whole;                                   /* > 0: the file is a copy that gets another name afterwards: a log beside it would be lost, so none is made */
 static int cln_stage(const char *tmp, char *err, size_t errlen);      /* a copy that nobody else knows yet: old values go out of it */
 static int cln_tables(char *err, size_t errlen);                      /* inside a change of a database that has done nothing else */
 
@@ -166,6 +168,10 @@ static inline void *edit_xmalloc(size_t n);
 static inline int conv_fail(char *err, size_t errlen, const char *f, ...);
 
 /* ---- table/versioning.c */
+static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);      /* utils/nested/nested.c: 0: these bytes are a Vcol file that can lie in a cell, and it opens */
+static int ns_info(const uint8_t *p, uint64_t n, WJBuf *out, char *err, size_t errlen);      /* the same: what such a value is, as JSON */
+static int ns_lent(const uint8_t *p, uint64_t n, const char *path, char **name, char *err, size_t errlen);      /* a name for bytes that stay where they are until vfi_unmount(*name) */
+static int ns_table(const char *file, const char *name, W5Many **s, char *err, size_t errlen);      /* a table of such a file; *s NULL and 0: it has no rows */
 static inline int64_t ov_get(const WJDoc *d, int64_t o, const char *key);
 static char *qv_path(const char *file);                               /* the programs beside a database: shop.qvcol of shop.vcol (db/code/file.c). free() it */
 static inline int ov_is(const WJDoc *d, int64_t x, const char *t);

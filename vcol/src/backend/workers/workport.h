@@ -53,6 +53,10 @@ enum {
  *       do: export   path to [tables columns count database cut replace]
  *   tables         path do ..                          the tables of one plain file: list, add, drop, rename, pack, unpack, with the options as in db/tables.h
  *   history        path do ..                          what was done to a file (NAME.vcol.hist): state, on, off, list, with the options as in utils/history/history.h
+ *   dataset        path command                        summaries, inputs, sheets and pages beside a file (NAME.dvcol): list, get, uses, save, drop, rename: "command" as in utils/dataset/dataset.h
+ *   config         path command                        what lies in the Config.vcol of a folder: list, check, out, take, drop, tidy: "command" as in utils/config/config.h
+ *   package        command                             NAME.pkg.vcol, data and what belongs to them as one file: pack, list, check, unpack, join: "command" as in utils/package/package.h
+ *   nested         command                             a Vcol file that lies in another one: info, verify, open, close: "command" as in utils/nested/nested.h
  *   partitions     path do ..                          tables cut into many files: "do" and its options as in utils/partitions/sets.h
  *   archive        path do ..                          a folder as one file: "do" and its options as in porting/tools/archive/archive.h
  *   family         path do ..                          versions and branches beside a file: "do" and its options as in porting/tools/version/version.h

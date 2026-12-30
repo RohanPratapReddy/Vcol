@@ -1927,6 +1927,7 @@ static int vsl_seal_ok(const char *path, const VslSeal *o, char *err, size_t err
     if (vsl_x_is(path)) return vu_fail(err, errlen, VU_E_ARG, "%s: it is encrypted already", path);
     if (cln_of_set(path)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file of a set: seal the set, by the name of its lookup file (*%s)", path, PLK_EXT);
     if (hide && !strcmp(path, o->out)) return vu_fail(err, errlen, VU_E_ARG, "the new file needs another name");
+    if (hide && vcol_name_free(o->out, err, errlen)) return VU_E_ARG;
     if (hide && !o->replace && vu_exists(o->out) == 1) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", o->out);
     return VU_OK;
 }
@@ -2103,6 +2104,7 @@ static int vsl_unseal_go(const char *path, const char *out, const VslOpen *o, in
     if (v == 1) return vu_fail(err, errlen, VU_E_ARG, "%s: encrypted with a secret file (vcol unseal --secret-file)", path);
     if (v && !out) return vu_fail(err, errlen, VU_E_ARG, "%s: it is encrypted: a name for the new file is needed", path);
     if (out && !strcmp(out, path)) return vu_fail(err, errlen, VU_E_ARG, "the new file needs another name");
+    if (out && vcol_name_free(out, err, errlen)) return VU_E_ARG;
     if (out && !replace && vu_exists(out) == 1) return vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already", out);
     if (v) return vsl_unseal_x(path, out, o, i, err, errlen);
     const int db = vr_is(path);

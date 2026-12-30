@@ -27,13 +27,14 @@ pub(crate) fn end(size: u64, read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>) 
 }
 /// Where a whole file ends without its repair bytes, with rule S3: its first bytes give its size and say where the repair bytes are, so nothing was cut off or put behind it.
 pub(crate) fn whole(size: u64, read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>) -> Result<u64> {
-    whole_as(prefix::fits, size, read)
+    whole_with(prefix::fits, size, read)
 }
-/// The same for a file of programs, whose prefix has been looked at.
-pub(crate) fn whole_programs(b: &[u8]) -> Result<u64> {
-    whole_as(prefix::places, b.len() as u64, &mut from(b))
+/// The same for a file with a list of objects, whose prefix has been looked at.
+pub(crate) fn whole_objects(b: &[u8]) -> Result<u64> {
+    whole_with(prefix::places, b.len() as u64, &mut from(b))
 }
-fn whole_as(fits: fn(&[u8], u64, Option<u64>) -> Result<()>, size: u64, read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>) -> Result<u64> {
+/// The same for a file that is read piece by piece. `fits` compares its first bytes, its size and the place of its repair bytes.
+pub(crate) fn whole_with(fits: fn(&[u8], u64, Option<u64>) -> Result<()>, size: u64, read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>) -> Result<u64> {
     let end = end(size, read)?;
     let block = match end {
         Some(_) => Some(u64_at(&read(size - FOOTER, FOOTER)?, 8)?),

@@ -48,6 +48,15 @@ def main():
             one.append({"x": [4]})
             assert one.load()["x"] == [1, 2, 3, 4]
         assert vcol.history(many, "state") == {"on": False, "exists": False}
+        said = vcol.dataset(many, "save", revision=0, objects=[{"number": 0, "kind": "summary", "name": "all_x", "text": {"table": "third", "formula": "=SUM([x])"}}])
+        assert said == {"revision": 1, "numbers": [1], "reported": []}, said
+        assert vcol.dataset(many, "get", number=1)["text"]["formula"] == "=SUM([x])" and vcol.dataset(many, check=True)["problems"] == []
+        try:
+            vcol.dataset(many, "drop", revision=0, numbers=[1])
+            raise AssertionError("an old state was changed")
+        except Exception as e:
+            assert "revision 1" in str(e), e
+        assert vcol.dataset(many, "drop", revision=1, numbers=[1]) == {"revision": 2} and vcol.dataset(many)["objects"] == []
         try:
             vcol.work("history", many, do="list").result()
             raise AssertionError("a list without a history")
@@ -62,6 +71,17 @@ def main():
         assert [["drop", "rename"][k] in e["ops"] for k, e in enumerate(vcol.history(many)["entries"][:2])] == [True, True], vcol.history(many)
         assert len(vcol.history(many, kind="drop", who=None)["entries"]) == 1
         assert vcol.history(many, "off")["on"] is False
+        assert vcol.config(d, "check")["wrong"] == 0 and any(f["name"].startswith("many.") for f in vcol.config(many)["files"]), vcol.config(many)
+        box = os.path.join(d, "many.pkg.vcol")
+        assert vcol.package("pack", what=[many], to=box)["files"] >= 2 and vcol.package("check", path=box)["wrong"] == 0
+        assert "many.vcol" in [f["name"] for f in vcol.package("list", path=box)["files"]]
+        assert vcol.nested("info", box)["use"] == "package" and vcol.nested("verify", box)["wrong"] == []
+        name = vcol.nested("open", box, "many.vcol::third")["name"]
+        with vcol.VColio(name) as inner:
+            assert inner.load()["x"] == [1, 2, 3, 4]
+        assert vcol.nested("close", name=name) is not None
+        vcol.package("unpack", path=box, to=os.path.join(d, "out of it"))
+        assert open(os.path.join(d, "out of it", "many.vcol"), "rb").read() == open(many, "rb").read()
         assert len(vcol.tables(many, "unpack", to=os.path.join(d, "apart"))["tables"]) == 3
         assert vcol.tables(many, "pack", files=[path], append=True)["tables"]
         assert [t["name"] for t in vcol.tables(many)][:3] == ["Orders", "third", "fifth"]

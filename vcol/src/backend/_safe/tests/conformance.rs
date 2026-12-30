@@ -153,7 +153,7 @@ fn a_signature_without_a_key_is_an_error() {
 fn types_that_are_not_known_are_refused() {
     use vcol_safe::format::is_type;
     // bytes, complex numbers, fractions, the labels, structs, enums (SPEC-SAFE 4, SPEC 19.24)
-    let known = |t: u32| matches!(t, 0x99 | 0xA1..=0xA3 | 0xA8..=0xAF | 0xB0..=0xB3 | 0xE1..=0xEC | 0xF1 | 0xF2);
+    let known = |t: u32| matches!(t, 0x99 | 0xA1..=0xA3 | 0xA8..=0xAF | 0xB0..=0xB3 | 0xE1..=0xEC | 0xF1..=0xF3);
     for t in 0x91..=0xFF {
         assert_eq!(is_type(t), known(t), "{t:#x}");
     }

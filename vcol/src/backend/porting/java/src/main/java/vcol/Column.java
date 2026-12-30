@@ -25,7 +25,9 @@ public final class Column {
 
     /** What files and arrays hold, with the types of vcol.h. */
     public enum Media {
-        IMAGE(0xE1), VIDEO(0xE2), AUDIO(0xE3), VECTOR(0xE4), MATRIX(0xE5), TENSOR(0xE6);
+        IMAGE(0xE1), VIDEO(0xE2), AUDIO(0xE3), VECTOR(0xE4), MATRIX(0xE5), TENSOR(0xE6),
+        /** Whole Vcol files, one in each row. */
+        VCOL(0xF3);
         final int type;
         Media(int type) { this.type = type; }
     }
@@ -142,7 +144,7 @@ public final class Column {
     public static Column email(String name, List<String> values) { return strings(name, Kind.EMAIL, values); }
     public static Column phone(String name, List<String> values) { return strings(name, Kind.PHONE, values); }
 
-    /** Whole files. media: IMAGE, VIDEO or AUDIO. */
+    /** Whole files. media: IMAGE, VIDEO, AUDIO or VCOL. */
     public static Column files(String name, Media media, List<byte[]> values) {
         Column c = pieces(name, Kind.FILE, values.toArray(new byte[0][]));
         c.meta[M_DTYPE] = media.type;

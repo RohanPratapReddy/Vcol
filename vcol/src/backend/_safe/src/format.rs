@@ -26,6 +26,8 @@ pub const BYTE: u32 = 0x80;
 pub const BYTES: u32 = 0x99;
 pub const STRUCT: u32 = 0xF1;
 pub const ENUM: u32 = 0xF2;
+/// Whole Vcol files, one in each row.
+pub const VCOL: u32 = 0xF3;
 pub const DECIMAL: u32 = 0xC000_4000;
 
 /// The bytes `off .. off + len`.
@@ -83,7 +85,7 @@ pub fn is_decimal(t: u32) -> bool {
     (DECIMAL..=DECIMAL + 18).contains(&t)
 }
 pub fn is_type(t: u32) -> bool {
-    width_of(t).is_some() || matches!(t, TEXT | BYTE | BYTES | ENUM) || (0xE1..=0xEC).contains(&t) || is_decimal(t) || has_fields(t)
+    width_of(t).is_some() || matches!(t, TEXT | BYTE | BYTES | ENUM | VCOL) || (0xE1..=0xEC).contains(&t) || is_decimal(t) || has_fields(t)
 }
 /// The type of the parts of a complex number.
 pub fn complex_part(t: u32) -> Option<u32> {

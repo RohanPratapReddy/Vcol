@@ -262,6 +262,11 @@ static void hst_put_away(uint32_t k) {                               /* hst_m is
 static HstOpen *hst_get(const char *hist, char *err, size_t errlen) {      /* hst_m is held */
     V9Stat st; if (v9_stat(hist, &st)) { VU_SYS(hist); return NULL; }
     for (uint32_t k = 0; k < hst_nall; k++) if (!strcmp(hst_all[k].path, hist)) { if (hst_all[k].pid == (int)v9_getpid() && hst_all[k].ino == (uint64_t)st.st_ino) return &hst_all[k]; hst_put_away(k); break; }
+    if (vcf_is(hist) && !vfi_disk_stat(hist, &st)) {                  /* from earlier, beside the data: it goes into Config.vcol, unless somebody is at it */
+        W5Lock l; char e[300];
+        if (!lock_name(hist, &l, e, sizeof e)) { if (vt_alone(hist) && vcf_take(hist)) VCOL_LOG_WARN(VCOL_SUB_DB, "history: %s: %s", hist, errno == EBADMSG ? vcf_text : strerror(errno)); w5box_unlock(&l); }
+        if (v9_stat(hist, &st)) { VU_SYS(hist); return NULL; }
+    }
     uint8_t head[HDR_READ]; if (hst_head(hist, head, err, errlen)) return NULL;
     if (hst_nall == 8) hst_put_away(0);
     HstOpen *o = &hst_all[hst_nall]; Hst h; memset(o, 0, sizeof *o);
@@ -359,7 +364,7 @@ static int hst_resize(const char *hist, uint64_t most, char *err, size_t errlen)
     if (!rc) rc = hst_head(hist, head, err, errlen);
     const uint64_t old = rc ? 0 : hdr_g64(head + VCOL_HIST_MOST);
     if (!rc && old != most) {
-        rc = vu_copy(hist, tmp, VU_CREATE, err, errlen);
+        rc = vu_copy_as(hist, tmp, VU_CREATE, 0, err, errlen);
         if (!rc && !(rc = hst_open(tmp, &h, err, errlen))) {
             hst_last(&h, head, &l);
             if (!h.rc && most && l.held > most) { HstLast t = l; const uint64_t k = l.held - most; const uint64_t a = hst_mod(l.ever - l.held, old), b = hst_mod(l.ever - l.held + k - 1, old); const VdbCell c[2] = {hc_u(a), hc_u(b)};

@@ -23,7 +23,7 @@ pub enum Type {
     /// i64 since 1970 in the unit `UNITS[n]`; the smallest number is a null.
     Datetime(u8),
     Text,
-    /// Files: 0xE1 images, 0xE2 videos, 0xE3 sound.
+    /// Files: 0xE1 images, 0xE2 videos, 0xE3 sound, 0xF3 Vcol files.
     File(u8),
     /// Arrays of one shape, 0xE1 .. 0xE6, with this element type.
     Array(u8, u32),
@@ -55,6 +55,7 @@ fn array_name(k: u8) -> &'static str {
         0xE3 => "audio",
         0xE4 => "vector",
         0xE5 => "matrix",
+        0xF3 => "Vcol",
         _ => "tensor",
     }
 }
@@ -137,7 +138,7 @@ fn type_of(i: usize, l: &Layout) -> Result<Type> {
     let (rank, plain) = (c.shape.len(), c.shape.is_empty() && c.tail.is_empty());
     let w = width_of(c.elem).unwrap_or(0) as u8;
     match c.dtype {
-        TEXT | BYTES | 0xE1..=0xE3 if c.elem == 0 => {
+        TEXT | BYTES | VCOL | 0xE1..=0xE3 if c.elem == 0 => {
             need!(plain && c.parts.is_empty(), no("a text with something of its own"));
             Ok(match c.dtype { TEXT => Type::Text, BYTES => Type::Bytes, k => Type::File(k as u8) })
         }
@@ -352,7 +353,7 @@ pub fn check(l: &mut Layout, area: &[u8], lim: &Limits) -> Result<Vec<Visible>> 
         let slot = &mut kids[c.parent as usize][usize::from(c.role)];
         need!(slot.is_none(), no("a second part of one kind"));
         *slot = Some(i as u32);
-        need!(c.role == 1 || (p.elem == 0 && matches!(p.dtype, TEXT | BYTES | 0xE1..=0xE3)), no("ends or bytes of a column that has none"));
+        need!(c.role == 1 || (p.elem == 0 && matches!(p.dtype, TEXT | BYTES | VCOL | 0xE1..=0xE3)), no("ends or bytes of a column that has none"));
         if c.role == 3 {
             need!(c.space != 0 && !std::mem::replace(&mut taken[c.space as usize], true), no("bytes in a row space of others"));
         } else {

@@ -41,7 +41,7 @@ static char *vvr_lku_of(const char *path) {
 static void vvr_drop_file(const char *path) {                         /* a file of our own, that no row names, and what stands beside it */
     static const char *const more[] = {"", ".db", ".lease"};
     for (size_t k = 0; k < sizeof more / sizeof *more; k++) { char *x = vvr_cat(path, more[k], ""); v9_unlink(x); free(x); }
-    char *q = qv_path(path); v9_unlink(q); free(q);
+    char *q = qv_path(path), *p = dv_path(path); v9_unlink(q); v9_unlink(p); free(q); free(p);
     tmp_beside(path);
 }
 static char *vvr_tmp(const Vvr *v, const char *kind) { char *a = vvr_cat(v->dir, v->sub, "/new"), *t = tmp_name(a, kind); free(a); return t; }

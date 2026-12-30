@@ -101,6 +101,9 @@ int sys_classify(int e) {
 #ifdef ESTALE
     case ESTALE: return VU_E_IO;
 #endif
+#ifdef EBADMSG
+    case EBADMSG: return VU_E_CORRUPT;
+#endif
     case ENOSYS: return VU_E_UNSUPPORTED;
 #ifdef EOPNOTSUPP
 #if EOPNOTSUPP != ENOSYS

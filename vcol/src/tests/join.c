@@ -223,25 +223,25 @@ static int64_t ask(Vdb *d, const char *q) {
     vdb_result_free(r);
     return v;
 }
-static int tell(Vdb *d, const char *q) { VdbResult *r = NULL; const int rc = vdb_exec(d, q, NULL, 0, NULL, &r, er, sizeof er) < 0; vdb_result_free(r); return rc; }
+static int said_no(Vdb *d, const char *q) { VdbResult *r = NULL; const int rc = vdb_exec(d, q, NULL, 0, NULL, &r, er, sizeof er) < 0; vdb_result_free(r); return rc; }
 static Vdb *small_open(const char *p, int create) { VdbOpt o; memset(&o, 0, sizeof o); o.create = create; o.wait_ms = 20000; Vdb *d = NULL; return vdb_open(p, &o, &d, er, sizeof er) < 0 ? NULL : d; }
 static void small_rows(const char *p) {
     char q[600]; int64_t sum[2] = {0, 0}, rows[2] = {0, 0};
     remove(p);
     Vdb *d = small_open(p, 1);
-    CHECK(d && !tell(d, "CREATE TABLE a (x bigint, s text)") && !tell(d, "CREATE TABLE b (x bigint, f double precision)") && vdb_wal(d, 1, er, sizeof er) >= 0, "a database with a log");
+    CHECK(d && !said_no(d, "CREATE TABLE a (x bigint, s text)") && !said_no(d, "CREATE TABLE b (x bigint, f double precision)") && vdb_wal(d, 1, er, sizeof er) >= 0, "a database with a log");
     if (!d) return;
-    tell(d, "INSERT INTO a VALUES (0, 'first')"); tell(d, "INSERT INTO b VALUES (0, 0)"); rows[0] = rows[1] = 1;
+    said_no(d, "INSERT INTO a VALUES (0, 'first')"); said_no(d, "INSERT INTO b VALUES (0, 0)"); rows[0] = rows[1] = 1;
     vdb_close(d, er, sizeof er);
     const uint64_t was = bytes_of(p);
     if (!(d = small_open(p, 0))) { CHECK(0, "open again"); return; }
     Vdb *other = small_open(p, 0);                                   /* reads all the time, also what is joined below */
     for (int k = 1; k <= 330; k++) {
         const int back = k % 50 == 0;
-        if (k % 10 == 0) tell(d, "BEGIN");
-        snprintf(q, sizeof q, "INSERT INTO a VALUES (%d, 'text %d')", k, k % 7); CHECK(!tell(d, q), "a row");
-        if (k % 5 == 0) { snprintf(q, sizeof q, "INSERT INTO b VALUES (%d, 0.5)", k * 3); CHECK(!tell(d, q), "a row"); }
-        if (k % 10 == 0) CHECK(!tell(d, back ? "ROLLBACK" : "COMMIT"), "the end of a transaction");
+        if (k % 10 == 0) said_no(d, "BEGIN");
+        snprintf(q, sizeof q, "INSERT INTO a VALUES (%d, 'text %d')", k, k % 7); CHECK(!said_no(d, q), "a row");
+        if (k % 5 == 0) { snprintf(q, sizeof q, "INSERT INTO b VALUES (%d, 0.5)", k * 3); CHECK(!said_no(d, q), "a row"); }
+        if (k % 10 == 0) CHECK(!said_no(d, back ? "ROLLBACK" : "COMMIT"), "the end of a transaction");
         if (!back) { rows[0]++; sum[0] += k; if (k % 5 == 0) { rows[1]++; sum[1] += k * 3; } }
         if (other && k % 40 == 0) CHECK(ask(other, "SELECT COUNT(*) FROM a") == rows[0], "another handle sees %lld rows", (long long)rows[0]);
     }
@@ -263,7 +263,7 @@ static void small_rows(const char *p) {
         const pid_t c = fork();
         if (!c) {
             close(pp[0]);
-            for (int at = 0;;) { Vdb *h = small_open(p, 0); if (!h) _exit(1); for (int k = 0; k < 20; k++, at++) { if (tell(h, "INSERT INTO a VALUES (1000000, 'killed')") || write(pp[1], "x", 1) != 1) _exit(1); } vdb_close(h, er, sizeof er); }
+            for (int at = 0;;) { Vdb *h = small_open(p, 0); if (!h) _exit(1); for (int k = 0; k < 20; k++, at++) { if (said_no(h, "INSERT INTO a VALUES (1000000, 'killed')") || write(pp[1], "x", 1) != 1) _exit(1); } vdb_close(h, er, sizeof er); }
         }
         close(pp[1]); usleep(60000 + (useconds_t)(rng() % 200000)); kill(c, SIGKILL); waitpid(c, NULL, 0);
         int64_t told = 0; char b[4096]; ssize_t g; while ((g = read(pp[0], b, sizeof b)) > 0) told += g; close(pp[0]);

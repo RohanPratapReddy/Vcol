@@ -4,6 +4,7 @@
 #include "../backend/vcol.h"
 #include "../backend/db/db.h"
 #include "../backend/utils/seal/seal.h"
+#include "companion.h"
 #include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
@@ -21,7 +22,7 @@ enum { NODES = 4, KEYS = 1500 };
 static const char *dir = "."; static atomic_int bad, done, over;
 typedef struct { Vdb *d; VdbKeys *s; VdbKeyConn *c; char id[33]; } Node;
 static void path_of(int k, char *p, size_t n) { snprintf(p, n, "%s/cl_%c.vcol", dir, 'a' + k); }
-static void gone(int k) { char w[8], p[1300]; DIR *d = opendir(dir); struct dirent *e; snprintf(w, sizeof w, "cl_%c.", 'a' + k); while (d && (e = readdir(d))) if (!strncmp(e->d_name, w, 5)) { snprintf(p, sizeof p, "%s/%s", dir, e->d_name); unlink(p); } if (d) closedir(d); }
+static void gone(int k) { char w[8], p[1300]; DIR *d = opendir(dir); struct dirent *e; snprintf(w, sizeof w, "cl_%c.", 'a' + k); snprintf(p, sizeof p, "%s/%sqvcol", dir, w); co_gone(p); while (d && (e = readdir(d))) if (!strncmp(e->d_name, w, 5)) { snprintf(p, sizeof p, "%s/%s", dir, e->d_name); unlink(p); } if (d) closedir(d); }
 static int enter(Node *x, int k, int sync) {
     char p[1000], e[600] = ""; VdbOpt o; VdbKeyOpt q; memset(&o, 0, sizeof o); memset(&q, 0, sizeof q); o.create = 1; o.wait_ms = 20000; q.sync = sync; memset(x, 0, sizeof *x); path_of(k, p, sizeof p);
     if (vdb_open(p, &o, &x->d, e, sizeof e) || vdb_key_open(x->d, &q, &x->s, e, sizeof e) || !(x->c = vdb_key_connect(x->s))) { printf("NO  open %s: %s\n", p, e); bad++; return -1; }
@@ -76,7 +77,7 @@ static void simple(void) {
 }
 /* ---- names, and addresses that are encrypted */
 static void yes(int ok, const char *what) { done++; if (!ok) { bad++; printf("NO  %s\n", what); } }
-static int in_file(int k, const char *part) { char p[1100]; path_of(k, p, sizeof p); memcpy(p + strlen(p) - 4, "qvcol", 6); FILE *f = fopen(p, "rb"); if (!f) return -1; char *t = (char *)calloc(1, 200001); const size_t n = fread(t, 1, 200000, f), m = strlen(part); int r = 0; fclose(f); for (size_t z = 0; z + m <= n && !r; z++) r = !memcmp(t + z, part, m); free(t); return r; }
+static int in_file(int k, const char *part) { char p[1100]; path_of(k, p, sizeof p); memcpy(p + strlen(p) - 4, "qvcol", 6); size_t nf; uint8_t *f = co_slurp(p, &nf); if (!f) return -1; char *t = (char *)calloc(1, 200001); const size_t n = nf < 200000 ? nf : 200000, m = strlen(part); int r = 0; memcpy(t, f, n); free(f); for (size_t z = 0; z + m <= n && !r; z++) r = !memcmp(t + z, part, m); free(t); return r; }
 static void names(void) {
     Node x[2]; char p[1000]; for (int k = 0; k < 2; k++) { gone(k); if (enter(&x[k], k, VDB_R_EACH)) return; name_it(&x[k]); }
     path_of(1, p, sizeof p); want(&x[0], "CLUSTER MODE files", "+OK"); wantf(&x[0], "-ERR a name", "CLUSTER MEET %s 10.0.0.1", p); wantf(&x[0], "-ERR there is", "CLUSTER MEET %s NODE-A", p); wantf(&x[0], "+OK", "CLUSTER MEET %s west", p);

@@ -23,6 +23,7 @@ static int c_lists(const char *p) {
 static int c_norows;                                                   /* the last table that c_which found has no rows: there is nothing to open */
 /* the database and the table that are meant. parts: a list of its partitions, or NULL */
 static int c_which(const CArgs *a, const char *file, char **out, CTabs *parts) {
+    if (c_in_table(file, out)) return c_opt(a, "table") || c_opt(a, "db") ? c_usage("%s names a table already: leave --table and --db out", file) : CX_OK;
     char err[512] = "", *own = NULL;
     int rc = CX_OK, r;
     *out = NULL; c_norows = 0;

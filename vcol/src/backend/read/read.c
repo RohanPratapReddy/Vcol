@@ -53,6 +53,8 @@ static inline void *xcalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) 
 static inline void *xrealloc(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) { fputs("vcol: out of memory\n", stderr); abort(); } return p; }
 
 static inline int is_media(uint32_t d) { return d >= 0xE1 && d <= 0xE6; }
+/* the number of a format, as W5Val.formats has it */
+static uint8_t file_form(uint32_t d, const uint8_t *p, uint64_t n) { if (d != W5T_VCOL) return w5_format_of(p, n); const uint8_t use = hdr_use(p, n, NULL); return use ? (uint8_t)(W5_USE + use) : 255; }
 static inline int rd_kid(const W5R *r, uint32_t i, int role) {
     if (role < NFAST) return r->rd_kid[(uint64_t)i * NFAST + role];
     for (uint32_t q = r->kstart[i]; q < r->kstart[i + 1]; q++) if (r->c[r->kids[q]].role == role) return (int)r->kids[q];
@@ -158,7 +160,7 @@ static inline int check_col(W5R *r, uint32_t i, char *err, size_t errlen) {
             break;
         }
         case VALID: NEED(k->elem == 0x50 && !k->rank && k->space == c->space, "bad validity column"); break;
-        case FORMAT: NEED(k->elem == 0x50 && !k->rank && k->space == c->space && is_media(d) && !c->elem, "bad format column"); break;
+        case FORMAT: NEED(k->elem == 0x50 && !k->rank && k->space == c->space && (is_media(d) || d == W5T_VCOL) && !c->elem, "bad format column"); break;
         case INDEX: NEED((k->elem == 0x50 || k->elem == 0x51 || k->elem == 0x52) && !k->rank && k->space == c->space, "bad index column"); break;
         case BASE: case DELTA: case STEP: {
             int base = rd_kid(r, i, BASE);
@@ -370,7 +372,7 @@ const char *w5r_type_name(uint32_t d) {
     case 0x50: return "u1"; case 0x51: return "u2"; case 0x52: return "u4"; case 0x53: return "u8";
     case 0x61: return "f2"; case 0x62: return "f4"; case 0x63: return "f8";
     case 0x70: case 0x71: case 0x72: return "char";
-    case 0x80: case 0x99: return "bytes"; case 0xF1: return "struct"; case 0xF2: return "enum";
+    case 0x80: case 0x99: return "bytes"; case 0xF1: return "struct"; case 0xF2: return "enum"; case 0xF3: return "vcol";
     case 0xA1: case 0xA2: case 0xA3: case 0xA8: case 0xA9: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF: return "complex"; case 0xB0: case 0xB1: case 0xB2: case 0xB3: return "fraction";
     case 0x90: return "text"; case 0xE1: return "image"; case 0xE2: return "video"; case 0xE3: return "audio"; case 0xE4: return "vector"; case 0xE5: return "matrix";
     case 0xE6: return "tensor"; case 0xE7: return "av"; case 0xE8: return "nominal"; case 0xE9: return "ordinal"; case 0xEA: return "json"; case 0xEB: return "yaml"; case 0xEC: return "table"; case 0xED: return "tree"; case 0xEE: return "graph"; case 0xEF: return "machine"; case 0xF0: return "code";
@@ -836,7 +838,7 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
     }
     if (d == T_TEXT || d == T_JSON || d == T_YAML) { o->json = d == T_JSON; return rd_strings(r, i, start, count, 1, o, err, errlen); }
     if (d == W5T_BYTES) return rd_strings(r, i, start, count, 0, o, err, errlen);
-    if (is_media(d) && !c->elem) {
+    if ((is_media(d) || d == W5T_VCOL) && !c->elem) {
         if (rd_strings(r, i, start, count, 0, o, err, errlen)) return -1;
         o->formats = (uint8_t *)xmalloc(count + 1);
         int f = rd_kid(r, i, FORMAT);
@@ -844,10 +846,11 @@ static inline int rd_values(W5R *r, uint32_t i, uint64_t start, uint64_t count, 
             uint8_t *x = raw1(r, (uint32_t)f, start, count, err, errlen);
             if (!x) return -1;
             memcpy(o->formats, x, count); free(x);
+            if (d == W5T_VCOL) { for (uint64_t k = 0; k < count; k++) { NEED(o->formats[k] <= 6, "a Vcol file of a use that this release does not know"); if (o->formats[k]) o->formats[k] += W5_USE; } return 0; }
             if (r->lepton && r->lepton[i]) return jpeg_back(r, o, err, errlen);
             if (r->jpeg && r->jpeg[i]) return jpeg_stays(o, err, errlen);
         } else
-            for (uint64_t k = 0; k < count; k++) o->formats[k] = o->valid && !o->valid[k] ? 0 : w5_format_of(o->bytes + (k ? o->ends[k - 1] : 0), o->ends[k] - (k ? o->ends[k - 1] : 0));
+            for (uint64_t k = 0; k < count; k++) o->formats[k] = o->valid && !o->valid[k] ? 0 : file_form(d, o->bytes + (k ? o->ends[k - 1] : 0), o->ends[k] - (k ? o->ends[k - 1] : 0));
         return 0;
     }
     o->valid = valid_of(r, i, start, count, err, errlen, &bad);

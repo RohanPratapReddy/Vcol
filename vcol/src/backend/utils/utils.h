@@ -165,7 +165,7 @@ uint32_t vu_pack_plan(const uint64_t *sizes, uint32_t n, uint64_t target, uint32
 /* folds the waiting changes in when there are at least min_changes, or when they take min_share of the file (0: that test is off) -> 1: done, 0: not needed, < 0 */
 int vu_compact_if(const char *path, uint64_t min_changes, double min_share, const W5Write *w, char *err, size_t errlen);
 
-int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen);        /* byte for byte. VU_CREATE or VU_REPLACE; dst appears whole */
+int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen);        /* byte for byte. VU_CREATE or VU_REPLACE; dst appears whole. Its summaries and pages (NAME.dvcol) go along; when dst has some already: VU_E_EXISTS, and nothing is copied. vu_move too */
 int vu_move(const char *src, const char *dst, int mode, char *err, size_t errlen);        /* also from one file system to another */
 int vu_touch(const char *path, char *err, size_t errlen);                                 /* sets the time of a file to now */
 int vu_remove(const char *path, int missing_ok, char *err, size_t errlen);                /* waits for a writer. Its .lock file stays: others may be waiting on it. Its history (NAME.vcol.hist) goes with it */
@@ -343,6 +343,7 @@ VcolSafeParts *vcol_safe_parts_open(const char *path, const VcolSafeOpt *o, Vcol
 int vcol_safe_parts_read(const VcolSafeParts *f, void *out, size_t n, uint64_t off, char *err, size_t errlen);             /* checked bytes of the image */
 void vcol_safe_parts_close(VcolSafeParts *f);
 int vcol_safe_programs(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen);                           /* a whole .qvcol, every byte. 0: right, and the digest that stands for all of it. C code reads it only then */
+int vcol_safe_dataset(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen);                            /* the same for a .dvcol. 1: right too, but a newer release has written it: only for reading */
 int vcol_safe_parts_table(const VcolSafeParts *f, uint64_t k, uint64_t *rows, uint64_t *columns, char *name, size_t room);      /* 0; 1: no more tables; -1: no room. name: database 0x1F table */
 
 /* ================================================================ 8b. masking, personal data, ages */

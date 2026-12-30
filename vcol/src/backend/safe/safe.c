@@ -169,10 +169,11 @@ static inline int parse(const char *t, size_t n, uint64_t *size, uint8_t d[32], 
 }
 static inline int check(const uint8_t d[32], uint64_t size, const char *sig_path, const char *pub, char fp[65], char *err, size_t errlen) {
     char text[MAX_SIG + 2];
-    FILE *f = v9_fopen(sig_path, "rb");
-    if (!f) return sign_fail(err, errlen, "%s: %s", sig_path, strerror(errno));
-    size_t n = fread(text, 1, MAX_SIG + 1, f);
-    fclose(f);
+    const int fd = v9_open(sig_path, (O_RDONLY | O_CLOEXEC) | O_BINARY);      /* it may lie in Config.vcol */
+    if (fd < 0) return sign_fail(err, errlen, "%s: %s", sig_path, strerror(errno));
+    const int64_t have = v9_pread(fd, text, MAX_SIG + 1, 0);
+    const size_t n = have > 0 ? (size_t)have : 0;
+    v9_close_fd(fd);
     uint64_t s_size = 0;
     uint8_t s_d[32], sig[64], m[52];
     char s_key[65];
@@ -246,7 +247,7 @@ static int sf_no(char *err, size_t errlen, const char *f, ...) {
 }
 #define SF_NEED(ok, ...) do { if (!(ok)) return sf_no(err, errlen, __VA_ARGS__); } while (0)
 static int sf_num(uint32_t d) { return (d >= 0x40 && d <= 0x43) || (d >= 0x50 && d <= 0x53) || (d >= 0x61 && d <= 0x63); }
-static int sf_strings(const V5Col *c) { return (c->dtype == 0x90 || (c->dtype >= 0xE1 && c->dtype <= 0xE3)) && !c->elem; }      /* text and files: rows of any length */
+static int sf_strings(const V5Col *c) { return (c->dtype == 0x90 || c->dtype == W5T_VCOL || (c->dtype >= 0xE1 && c->dtype <= 0xE3)) && !c->elem; }      /* text and files: rows of any length */
 enum { SF_VALID = 0, SF_ENDS = 1, SF_BYTES = 2 };
 
 /* structure only: header, metadata, programs. kids: 3 numbers per column, its validity, ends and bytes (V5_NONE) */
@@ -1083,6 +1084,12 @@ int vcol_lepton_here(void) { return 0; }
 uint64_t vcol_lepton_pack(const uint8_t *p, uint64_t n, uint8_t *out) { (void)p; (void)n; (void)out; return 0; }
 int vcol_lepton_unpack(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t size) { (void)p; (void)n; (void)out; (void)size; return -1; }
 int vcol_safe_programs(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen) { (void)p; (void)n; (void)digest; return sf_none(err, errlen); }
+int vcol_safe_dataset(const uint8_t *p, size_t n, uint8_t digest[32], char *err, size_t errlen) { (void)p; (void)n; (void)digest; return sf_none(err, errlen); }
+int vcol_safe_here(void) { return 0; }
+int vcol_safe_config(VcolSafeRead read, void *ctx, uint64_t size, VcolSafeConfig *out, char *err, size_t errlen) { (void)read; (void)ctx; (void)size; (void)out; return sf_none(err, errlen); }
+int vcol_safe_list(const uint8_t *p, size_t n, uint64_t files, uint64_t low, uint64_t end, int package, char *err, size_t errlen) { (void)p; (void)n; (void)files; (void)low; (void)end; (void)package; return sf_none(err, errlen); }
+int vcol_safe_package(VcolSafeRead read, void *ctx, uint64_t size, VcolSafePackage *out, char *err, size_t errlen) { (void)read; (void)ctx; (void)size; (void)out; return sf_none(err, errlen); }
+int vcol_safe_part(VcolSafeRead read, void *ctx, uint64_t size, VcolSafePart *out, char *err, size_t errlen) { (void)read; (void)ctx; (void)size; (void)out; return sf_none(err, errlen); }
 #endif
 static void sf_opt(VcolSafeOpt *q, const W5SafeOpt *o, uint64_t len) {
     *q = (VcolSafeOpt){.max_file_bytes = o->limits.max_file_bytes ? o->limits.max_file_bytes : len, .max_rows = o->limits.max_rows, .max_columns = o->limits.max_columns, .max_decoded = o->limits.max_decoded,

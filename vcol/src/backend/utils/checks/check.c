@@ -695,6 +695,7 @@ static int v5c_type_bit(uint32_t d, int set) {
     static const int8_t special[18] = {13, 14, 15, 17, 18, 19, 16, 11, 12, 23, 24, 27, 21, 20, 22, 28, 6, 7}, family[16] = {-1, -1, -1, 3, 1, 0, 2, 4, 8, 10, 5, 9, -1, -1, -1, -1};
     if (d >= 0xC0004000u) return d <= 0xC0004012u ? 26 : -1;
     if (d >= 0xE1 && d <= 0xF2) return special[d - 0xE1];
+    if (d == 0xF3) return 32;
     if (d == 0x99) return 8;
     if (d == 0x43 && set) return 25;
     return d < 0x100 ? family[d >> 4] : -1;
@@ -793,14 +794,14 @@ static void open_file(V5cCtx *c, V5cFile *f) {
         uint64_t o = 4 + i * e + idw, ln = v5c_num(c, ct, o + iw, nw);
         uint32_t dtype = widen(v5c_num(c, ct, o + iw + nw, dw), dw);
         NEED(c, v5c_num(c, ct, o, iw) == i && v5c_num(c, names, pos2, iw) == i && ln > 0 && ln < 65536, "bad column entry");
-        NEED(c, WIDTH(dtype) || dtype == 0x80 || dtype == 0x90 || dtype == 0x99 || (dtype >= 0xE1 && dtype <= 0xF2) || (dtype >= 0xA1 && dtype <= 0xA3) || (dtype >= 0xA8 && dtype <= 0xB3) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
+        NEED(c, WIDTH(dtype) || dtype == 0x80 || dtype == 0x90 || dtype == 0x99 || (dtype >= 0xE1 && dtype <= 0xF3) || (dtype >= 0xA1 && dtype <= 0xA3) || (dtype >= 0xA8 && dtype <= 0xB3) || (dtype >= 0xC0004000u && dtype <= 0xC0004012u), "bad column entry");
         V5cBuf name = sub(names, pos2 + iw, pos2 + iw + ln);
         pos2 += iw + ln;
         NEED(c, 40 * i + 40 <= cm.n, "truncated structure");
         const uint8_t *x = cm.p + 40 * i;
         uint64_t ident = v5c_le(x, 4), parent = v5c_le(x + 4, 4), space = v5c_le(x + 8, 4), elem = v5c_le(x + 12, 4), nulls = v5c_le(x + 24, 8), xo = v5c_le(x + 32, 4), xl = v5c_le(x + 36, 4);
         unsigned role = x[16], rank = x[17], quality = x[18], order = x[19];
-        NEED(c, (dtype != 0x90 && dtype != 0x99 && dtype != 0xF1 && dtype != 0xEA && dtype != 0xEB) || !elem, "a text column with numbers of its own");
+        NEED(c, (dtype != 0x90 && dtype != 0x99 && dtype != 0xF1 && dtype != 0xF3 && dtype != 0xEA && dtype != 0xEB) || !elem, "a text column with numbers of its own");
         NEED(c, ident == i && (parent == NONE || parent < i) && space < sp.n / 24 && (!elem || WIDTH((uint32_t)elem)) && (role <= 33 || role == 37 || (role >= 47 && role <= 80)) && rank <= 8 && quality <= 5 && order <= 2 &&
              xo + xl <= cm.n && (!xl || xo >= 40 * nc) && xl >= 4ull * rank, "bad column metadata");
         V5cCol *q = &f->cols[i].c;
@@ -3016,7 +3017,7 @@ int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
     for (uint32_t i = 0; i < f->nc; i++) {
         const V5cCol *q = &f->cols[i].c, *p = q->parent == NONE ? NULL : &f->cols[q->parent].c;
         uint64_t tail = q->extra_len - 4ull * q->rank;
-        int bytes = q->dtype == 0x90 || q->dtype == 0x99 || (q->dtype >= 0xE1 && q->dtype <= 0xE3);
+        int bytes = q->dtype == 0x90 || q->dtype == 0x99 || q->dtype == 0xF3 || (q->dtype >= 0xE1 && q->dtype <= 0xE3);
         around[i] = NONE;
         NEED(&c, q->stages == 1, "safe S12");
         NEED(&c, !q->quality && !q->order && v5c_zero(f->part[2].p + 40ull * i + 20, 4) && tail <= (q->dtype == 0xF1 || q->dtype == 0xF2 ? 1u << 20 : 4096u), "safe 3: column");
@@ -3048,7 +3049,7 @@ int v5c_safe(V5cFile *f, int no_nan, char *err, size_t errlen) {
             NEED(&c, q->elem == q->dtype && q->dtype == (q->role == 2 ? 0x53 : 0x50) && !q->rank && !tail && !q->nulls, "safe 3: part");
             part[4ull * q->parent + q->role] = i;
             if (q->role == 1) valid = 1;
-            else NEED(&c, (p->dtype == 0x90 || p->dtype == 0x99 || (p->dtype >= 0xE1 && p->dtype <= 0xE3)) && !p->elem, "safe 3: part");
+            else NEED(&c, (p->dtype == 0x90 || p->dtype == 0x99 || p->dtype == 0xF3 || (p->dtype >= 0xE1 && p->dtype <= 0xE3)) && !p->elem, "safe 3: part");
             if (q->role == 3) { NEED(&c, q->space && !space[q->space], "safe 3: space"); space[q->space] = 1; }
             else NEED(&c, !q->space, "safe 3: space");
         }

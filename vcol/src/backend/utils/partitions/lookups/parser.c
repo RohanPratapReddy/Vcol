@@ -871,6 +871,7 @@ int plk_open(const char *path, int flags, Plk **out, char *err, size_t errlen) {
         if (lock_name(path, &p->lock, err, errlen)) { rc = vu_classify(errno, err); if (!rc) rc = VU_E_BUSY; }
         else p->locked = 1;
     }
+    if (!rc && p->writer && vcf_take(path)) rc = VU_SYS(path);            /* what lies beside from earlier goes into Config.vcol */
     if (!rc && (p->fd = v9_open(path, (p->writer ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_BINARY)) < 0) rc = VU_SYS(path);
     if (!rc) rc = plk_load(p, flags, err, errlen);
     if (!rc && p->writer) {                                           /* a record that a crash left half goes, so that the next one stands right behind the last whole one */

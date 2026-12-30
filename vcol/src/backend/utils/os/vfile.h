@@ -19,6 +19,8 @@
  *    The last bytes of a file, when it does not end at a multiple of 16, are covered by a key stream of their place. Two processes with the key may use such a file at once, but one that reads just those
  *    last bytes while another one appends can get wrong ones; the checksums of Vcol find that, and the read fails.
  *
+ * 5. FILES THAT LIE IN Config.vcol (utils/config/config.h): whoever opens, asks for, renames or removes "sales.qvcol" gets the one in there, and what is new goes there. It has no other name for that.
+ *
  * Internal, not installed. */
 #ifndef VCOL_VFILE_H
 #define VCOL_VFILE_H
@@ -28,13 +30,21 @@ extern "C" {
 #endif
 
 #define VFI_MARK '\x1e'                                                /* in such a name: the real one, this, 32 hex digits */
-typedef struct {
+typedef struct VfiIo {
     int64_t (*pread)(void *ctx, void *out, size_t n, uint64_t off);   /* as many bytes as it likes, 0: the end, -1: with a reason in vfi_why. Several threads call it at once */
     void (*close)(void *ctx);
     void *ctx;
     uint64_t size;
     int (*member)(void *ctx, const char *path, char **name);         /* NULL, or: this one names other files. 1: *name (free it) is what to open in place of path; 0: path itself */
     const V9Stat *st;                                                  /* NULL, or: it stands on no disk of this machine, and these are its times and its number; path is only a text then */
+    /* NULL, or: a file that lies in another one of this disk (utils/config) and can grow there. pwrite as pread; the others 0, or -1 with errno */
+    int64_t (*pwrite)(void *ctx, const void *buf, size_t n, uint64_t off);
+    int (*cut)(void *ctx, uint64_t size);
+    int (*sync)(void *ctx);
+    int (*stat)(void *ctx, V9Stat *st);                               /* it says how long the file is now, in place of size and st */
+    void *(*map)(void *ctx, uint64_t off, size_t len);
+    /* NULL, or: it is a folder (utils/package). Behind the name of vfi_mount and a / stand its files: rel, with / between folders. 1: *io and *st are of that file, 0: there is none */
+    int (*inside)(void *ctx, const char *rel, struct VfiIo *io, V9Stat *st);
 } VfiIo;
 int vfi_mount(const char *path, const VfiIo *io, char **name);          /* path: the file it stands for, whose times and number it shows. 0, or -1 with errno; then io->close was not called. free(*name) */
 void vfi_unmount(const char *name);                                    /* files that are open under it stay readable until they are closed */

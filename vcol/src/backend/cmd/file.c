@@ -50,7 +50,7 @@ static void c_json_line(const WJBuf *b) {                              /* one JS
 /* ---- database files */
 static uint32_t c_days;                                               /* --keep-days of a command with SQL or documents: for the handle */
 static const char *c_beside(const char *file) {                       /* shop.qvcol: its data is in shop.vcol */
-    const size_t n = strlen(file); if (n < 7 || strcmp(file + n - 6, ".qvcol")) return file;
+    const size_t n = strlen(file); if (n < 7 || (strcmp(file + n - 6, ".qvcol") && strcmp(file + n - 6, ".dvcol"))) return file;
     char *p = c_dup(file, n); strcpy(p + n - 6, ".vcol"); return p;  /* until the program ends */
 }
 static Vdb *c_db(const char *file, int read_only, int *rc) {

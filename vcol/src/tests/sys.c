@@ -7,6 +7,7 @@
 #include "../backend/logging/crash/crash.h"
 #include "../backend/utils/sys/sys.h"
 #include "../backend/utils/replication/replication.h"
+#include "companion.h"
 #include <dirent.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -212,7 +213,7 @@ static void replicate(int wal) {
     CHECK(now() - z < 15, "a replica is not the same byte for byte");
     for (int k = 0; k < 2; k++) {                                    /* its programs come along */
         char p[820], q[100]; size_t n = 0; snprintf(p, sizeof p, "%.*s.qvcol", (int)strlen(k ? three : two) - 5, k ? three : two);
-        for (int m = 0; m < 200; m++) { FILE *h = fopen(p, "rb"); n = h ? fread(q, 1, sizeof q, h) : 0; if (h) fclose(h); if (n == 12) break; usleep(20000); }
+        for (int m = 0; m < 200; m++) { uint8_t *b = co_slurp(p, &n); if (b) memcpy(q, b, n < sizeof q ? n : sizeof q); free(b); if (n == 12) break; usleep(20000); }
         CHECK(n == 12 && !memcmp(q, "programs two", 12), "the programs of a replica: %d bytes", (int)n);
     }
     printf("    the same byte for byte after %.0f ms\n", (now() - z) * 1e3);

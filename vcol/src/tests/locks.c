@@ -6,6 +6,7 @@
 #include "../backend/db/db.h"
 #include "../backend/db/nosql/nosql.h"
 #include "../backend/logging/logging.h"
+#include "companion.h"
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -478,7 +479,7 @@ static void part_moved(void) {                                       /* a databa
         if (k & 2) { FILE *f = fopen(to, "w"); fputs("old", f); fclose(f); }
         CHECK(!vu_move(db, to, k & 2 ? VU_REPLACE : VU_CREATE, e, sizeof e), "move: %s", e);
         vdb_close(d, e, sizeof e); d = NULL;
-        CHECK(access(was, F_OK) && !access(is, F_OK), "the programs did not come along"); remove(is);
+        { size_t n = 0, m = 0; uint8_t *a = co_slurp(was, &m), *b = co_slurp(is, &n); CHECK(!a && b && n == 8 && !memcmp(b, "programs", 8), "the programs did not come along"); free(a); free(b); } co_gone(is);
         CHECK(access(db, F_OK) && !vdb_open(to, NULL, &d, e, sizeof e) && vdb_rows(d, "a", e, sizeof e) == 11 && vdb_note_get(d, "a", &o, &stale, e, sizeof e) == 1, "after the move: %s", e);
         CHECK(d && !add(d, "a", 1, e) && vdb_rows(d, "a", e, sizeof e) == 12, "write after the move: %s", e);
         free(o.p); vdb_close(d, e, sizeof e);

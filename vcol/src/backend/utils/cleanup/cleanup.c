@@ -463,6 +463,7 @@ static int cln_db(const char *file, char *err, size_t errlen) {
     vt_code = 0;
     if (vt_enter(file, &l, err, errlen)) rc = vt_code ? vt_code : vu_classify(0, err);
     else {
+        if (cln_whole) vt_tx->moves = 1;                              /* as a checkpoint */
         const int bad = cln_tables(err, errlen);
         if (vt_leave(&l, bad, err, errlen)) rc = bad ? bad : vt_code ? vt_code : vu_classify(0, err);
     }
@@ -587,7 +588,7 @@ int cln_beside(const char *file, const char *next, char *err, size_t errlen) {
 static int cln_stage(const char *tmp, char *err, size_t errlen) {
     char e[400] = "";
     if (cln_waits(tmp, e, sizeof e) != 1) return VU_OK;               /* also a damaged file: a copy of it as it is may be all that is left of it */
-    int rc = cln_go(tmp, LOCK_MS, err, errlen);
+    cln_whole++; int rc = cln_go(tmp, LOCK_MS, err, errlen); cln_whole--;
     cv_sweep(tmp);                                                    /* its lock files */
     if (rc == VU_E_CORRUPT) { err[0] = 0; rc = VU_OK; }
     return rc;

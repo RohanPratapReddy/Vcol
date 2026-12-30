@@ -613,9 +613,13 @@ def texts(d):
         return [int(r[0]) for r in p.sql("SELECT id FROM t ORDER BY id", CHANGE)]
 
     def ends(r):
-        while r["state"] == "running":
+        had = {}                                                              # a result is sent once, it can come while the run still goes on
+        while True:
+            for c in r["commands"]:
+                had[c["line"]] = {**had.get(c["line"], {}), **c}
+            if r["state"] != "running":
+                return {**r, "commands": [had[c["line"]] for c in r["commands"]]}
             r = step(do="look", run=r["run"], seq=r["seq"], ms=5000)
-        return r
     line = "INSERT INTO t VALUES (%d, 0);\n"
     rev = text(do="save", text="".join(line % k for k in range(1, 6)) + "SELECT count(*) FROM t;\n")["revision"]
     # chosen ones, at once and as a run that is looked at
@@ -1225,7 +1229,7 @@ def history(d):                          # on, off, the list, going back and for
     assert story(p, 1) == {"on": False, "exists": False}
     refused(story, p)                    # there is none
     x = story(p, 2, most=300)
-    assert x["on"] and x["most"] == 300 and x["index_bytes"] == 2 and os.path.exists(os.path.join(d, "h.vcol.hist")), x
+    assert x["on"] and x["most"] == 300 and x["index_bytes"] == 2 and os.path.exists(os.path.join(d, "Config.vcol")) and not os.path.exists(os.path.join(d, "h.vcol.hist")), x
     assert "path" not in x and d not in json.dumps(x), x
     refused(story, p, 2, most=1)
     refused(lambda: story(p, 1, path="/etc/passwd"))
@@ -1544,17 +1548,19 @@ def permitted(d):
 
 def protected(d):
     """a database that only the service can read, made there and made of an ordinary one"""
-    data, files, master, users = with_users(d, ("boss", "all"))
+    data, files, master, users = with_users(d, ("boss", "all, grant"))
     s = Service(files, more=("--master-file", master), data=data)
     p = Page(s)
     login(p, "boss")
     word = "a word to look for"
+    hidden = []                                                              # plain.vcol is protected from here on: no word is left in Config.vcol
 
     def fill(q):
         q.sql("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", CHANGE)
         for k in range(40):
             q.sql("INSERT INTO t SELECT g + %d, '%s ' || g FROM generate_series(0, 99) AS s(g)" % (k * 100, word), CHANGE)
         q.sql("UPDATE t SET x = 'changed' WHERE id < 10; DELETE FROM t WHERE id >= 3990", CHANGE)
+        q.sql("CREATE FUNCTION told() RETURNS text BEGIN RETURN '%s'; END" % word, CHANGE)
 
     def clean(name):
         for f in os.listdir(files):
@@ -1562,6 +1568,8 @@ def protected(d):
                 b = open(os.path.join(files, f), "rb").read()
                 assert not b or b.startswith(b"VCOLPROT"), (f, b[:16])
                 assert word.encode() not in b and b"VCLF" not in b
+        config = open(os.path.join(files, "Config.vcol"), "rb").read()           # its programs lie there, encrypted as beside it
+        assert (name + ".qvcol").encode() in config and (word.encode() not in config or name != "plain" and os.path.exists(os.path.join(files, "plain.vcol")) and not hidden), (name, (name + ".qvcol").encode() in config, config.count(word.encode()), len(config))
     p.file = one(one(p.ask(OPEN, (2, "new.vcol"), (3, 1), (5, 1))[0], 5), 1)
     fill(p)
     clean("new")
@@ -1575,8 +1583,11 @@ def protected(d):
     assert "3990" in other(plain).stdout and other(os.path.join(files, "new.vcol")).returncode
     users("protect", plain)
     users("protect", plain, ok=False)
+    hidden.append(1)
     clean("plain")
     assert other(plain).returncode and not [f for f in os.listdir(files) if "protect" in f]
+    r = subprocess.run([VCOL, "pkg", plain], capture_output=True, text=True, timeout=60)      # not without the users file, and nothing half is left
+    assert r.returncode and not [f for f in os.listdir(files) if "pkg" in f], (r, os.listdir(files))
     s = Service(files, more=("--master-file", master), data=data)
     p = Page(s)
     login(p, "boss")

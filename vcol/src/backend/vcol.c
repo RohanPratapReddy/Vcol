@@ -75,6 +75,9 @@
 #include "write/related.c"
 #include "write/lossy.c"
 #include "write/semantic.c"
+static int pk_mount(const char *path, char **folder, char **one, char *err, size_t errlen);      /* utils/package/package.c */
+int plk_is_name(const char *path);                                    /* utils/partitions/lookups */
+static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);      /* utils/nested/nested.c */
 #include "write/build.c"
 #include "read/index.c"
 #include "write/write.c"
@@ -89,6 +92,9 @@
 #include "utils/graphs/code.c"                       /* methods that nothing runs, after all of these */
 /* ---- tables of several segments: locks, changes, versions, conversions */
 #include "internal.h"
+#include "utils/config/config.h"
+#include "utils/package/package.h"
+#include "utils/nested/nested.h"
 #include "utils/os/os.c"
 #include "table/box.c"
 #include "table/edit.c"
@@ -110,11 +116,13 @@
 #include "utils/seal/libs.c"
 /* ---- the utils (utils/utils.h) */
 #include "utils/utils.c"
+#include "utils/config/config.c"                    /* Config.vcol: what belongs to the data of a folder, in one file. utils/os/vfile.c asks it */
 #include "utils/forms.c"                             /* schemas and JSON values of structs, enums, bytes, complex numbers and fractions */
 #include "table/xlsx.c"                               /* Excel files, in and out */
 #include "workers/workers.h"                       /* tasks: the clean-up below runs as such */
 /* ---- database files (db/db.h): many databases and tables in one file, rules, transactions, conversions */
 #include "db/db.c"
+#include "utils/dataset/file.c"                    /* the bytes of NAME.dvcol, which goes along with the data */
 #include "db/plain.c"                              /* a plain file read as a database */
 #include "db/excel.c"                              /* sheets of Excel to tables, and back */
 #include "db/tidy.c"                               /* old values of UPDATE and DELETE go when a file is left alone or closed */
@@ -156,8 +164,11 @@
 #include "porting/tools/archive/archive.c"       /* folders as archives, for the same */
 #include "porting/tools/version/version.c"       /* versions, branches and permissions, for the same */
 #include "utils/blocks/blocks.c"                  /* formulas, filters, lookups and charts for a frontend like a spreadsheet */
+#include "utils/dataset/dataset.c"                /* descriptions, summaries, inputs, sheets and pages of a file */
 #include "utils/partitions/sets.c"               /* tables cut into many files, as commands */
 #include "utils/history/history.c"                    /* what was done to a file, beside it */
+#include "utils/config/ask.c"                         /* what is in Config.vcol, in and out of it */
+#include "utils/package/package.c"                    /* NAME.pkg.vcol: data and what belongs to them, to send or keep */
 #include "db/move.c"                                  /* another name for a file */
 #include "db/tables.c"                            /* the tables of one plain file, as commands */
 #include "workers/workport.c"                    /* tasks for all languages and for the program vcol */
@@ -173,6 +184,7 @@
 #include "fs/people.c"
 #include "fs/fs.c"
 #include "fs/jobs.c"
+#include "utils/nested/nested.c"                      /* Vcol files that lie in others */
 #include "fs/mount/mount.c"
 #include "fs/mount/fuse.c"
 #include "fs/mount/nfs.c"

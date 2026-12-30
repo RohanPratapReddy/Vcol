@@ -2481,14 +2481,24 @@ static inline int column_in(W5B *b, const W5In *in, const At *at) {
     case W5I_ARRAY:
         return array_col(b, at, in, &in->arr, n, in->valid);
     case W5I_FILES: {
-        if (in->arr.code != 0xE1 && in->arr.code != 0xE2 && in->arr.code != 0xE3) return bld_fail(b, "column '%.*s': files are images, videos or sound", (int)nl, nm);
+        const int whole = in->arr.code == W5T_VCOL;
+        if (in->arr.code != 0xE1 && in->arr.code != 0xE2 && in->arr.code != 0xE3 && !whole) return bld_fail(b, "column '%.*s': files are images, videos, sound or Vcol files", (int)nl, nm);
+        uint64_t large = 0;                                            /* bytes of files from 1 MiB on: they are compressed already, and are opened where they stand */
+        for (uint64_t r = 0; whole && r < n; r++) {
+            const uint64_t a = r ? in->ends[r - 1] : 0, len = in->ends[r] - a; char why[400] = "";
+            if (in->valid && !in->valid[r]) continue;
+            if (nested_right(in->bytes + a, len, why, sizeof why)) return bld_fail(b, "column '%.*s', row %llu: %s", (int)nl, nm, (unsigned long long)r, why);
+            if (len >= 1u << 20) large += len;
+        }
         if (count(b, at->space, n, nm, nl)) return -1;
         uint32_t i = add_at(b, at, (uint32_t)in->arr.code, NULL, NULL, 0, NULL);
         valid_col(b, i, at->space, in->valid, n);
         if (b->opt->safe) { strings(b, i, at->space, in->bytes, in->ends, n, in->valid); return (int)i; }
-        if (b->plain || !jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
+        const uint32_t was = b->ncols;
+        if (b->plain || whole || !jpeg_files(b, i, at->space, in, n)) strings(b, i, at->space, in->bytes, in->ends, n, in->valid);
+        if (whole && n && large > in->ends[n - 1] / 2) for (uint32_t j = was; j < b->ncols; j++) if (b->cols[j].role == W5R_UNITS || b->cols[j].role == W5R_UNIQUE) b->cols[j].plain = 1;
         W5A f = owned(b, n, 1, 'u');
-        for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : w5_format_of(in->bytes + a, in->ends[r] - a); }
+        for (uint64_t r = 0; r < n; r++) { uint64_t a = r ? in->ends[r - 1] : 0; f.p[r] = in->valid && !in->valid[r] ? 0 : whole ? hdr_use(in->bytes + a, in->ends[r] - a, NULL) : w5_format_of(in->bytes + a, in->ends[r] - a); }
         uint32_t fl;
         const uint8_t *fnm = KID(b, i, "format", &fl);
         add_data(b, fnm, fl, 0x50, i, at->space, W5R_FORMAT, f);

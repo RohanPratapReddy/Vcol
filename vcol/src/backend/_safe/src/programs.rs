@@ -69,7 +69,7 @@ pub struct Programs<'a> {
 }
 
 /// Digest of all contents: of the digests of the objects, in the order of the list.
-fn contents(list: &[u8]) -> Hash {
+pub(crate) fn contents(list: &[u8]) -> Hash {
     let leaves: Vec<u8> = list.chunks_exact(ENTRY as usize).flat_map(|e| e[32..64].iter().copied()).collect();
     hash(Some(2), &leaves)
 }
@@ -80,8 +80,8 @@ impl<'a> Programs<'a> {
     /// `b`: the file as it lies on the disk.
     pub fn open(b: &'a [u8]) -> Result<Programs<'a>> {
         need!(b.len() as u64 >= START, Error::Truncated { needed: START, available: b.len() as u64 });
-        prefix::programs(b)?;
-        let end = repair::whole_programs(b)?;
+        prefix::objects(b, prefix::PROGRAMS)?;
+        let end = repair::whole_objects(b)?;
         need!(end <= MAX_BYTES, Error::LimitExceeded { limit: "bytes of programs", value: end, max: MAX_BYTES });
         let file = slice(b, 0, end)?;
         // the header: everything below is read from what this digest covers
@@ -152,7 +152,7 @@ pub fn write(id: [u8; 16], revision: u64, time: u64, objects: &[Object<'_>]) -> 
         crate::integrity::pad8(&mut data);
         kinds[o.kind as usize / 8] |= 1 << (o.kind as u8 % 8);
     }
-    let mut h = prefix::new_programs(objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
+    let mut h = prefix::new_objects(prefix::PROGRAMS, objects.len() as u64, &kinds, &sha256(&list), &contents(&list));
     h.extend(id);
     for n in [revision, time, START, list.len() as u64, at, data.len() as u64] {
         h.extend(n.to_le_bytes());
