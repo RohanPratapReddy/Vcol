@@ -45,7 +45,7 @@ export interface About {
         <div class="wait">{{ a.error() ? 'It could not be looked at.' : 'Looking ..' }}</div>
       }
     </div>
-    <div class="foot"><span class="said">Copies are compared by their bytes. Nothing is changed by looking</span><button type="button" class="btn" (click)="u().joint.typeAt('vcol stat ' + u().hub.arg(at()), at())">Open in the terminal</button><button type="button" class="btn main" [disabled]="!own()" (click)="u().joint.openIn(own()!, at())">Open</button></div>
+    <div class="foot"><span class="said">Copies are compared by their bytes. Nothing is changed by looking</span><button type="button" class="btn" (click)="u().joint.typeAt('vcol stat ' + u().hub.arg(at()), at())">Open in the terminal</button><button type="button" class="btn main" [disabled]="!own() && a.value()?.file?.what !== 'other'" (click)="u().joint.open(at())">Open</button></div>
   `,
 })
 export class AboutPage {

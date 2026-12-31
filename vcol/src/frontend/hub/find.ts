@@ -35,7 +35,7 @@ interface Group {
   template: `
     <div class="shade" (pointerdown)="close()"></div>
     <div class="find" role="dialog" aria-modal="true" aria-label="Find anything">
-      <div class="line field" [style]="'height: 40px; border-color: var(--blu)'"><v-icon name="search" /><input #box type="text" [style]="'flex: 1; border: 0; background: none; outline: 0; font: inherit'" aria-label="Find anything, in all files" autocomplete="off" role="combobox" aria-controls="find-list" aria-expanded="true" [attr.aria-activedescendant]="flat().length ? 'find-' + at() : null" [value]="text()" (input)="text.set(box.value)" (keydown)="key($event)" /></div>
+      <div class="find-box"><v-icon name="search" /><input #box type="text" aria-label="Find anything, in all files" autocomplete="off" role="combobox" aria-controls="find-list" aria-expanded="true" [attr.aria-activedescendant]="flat().length ? 'find-' + at() : null" [value]="text()" (input)="text.set(box.value)" (keydown)="key($event)" /></div>
       <v-seg name="Which use" [of]="parts()" [(value)]="part" [width]="122" />
       <div class="find-list" id="find-list" role="listbox">
         @for (g of shown(); track g.use) {

@@ -8,6 +8,7 @@ import { copyText } from '../common/data';
 import { Shell } from '../common/frame/shell';
 import type { Joined, Page, Use } from '../common/frame/use';
 import { Place, aboveOf, nameOf } from '../common/wire/link';
+import { FAR } from '../schema-viewer/src/app/state/servers';
 import type { ArchiveUse } from '../archive/archive';
 import type { ExplorerUse } from '../explorer/explorer';
 import type { DatasetUse } from '../spreadsheet/spreadsheet';
@@ -84,7 +85,7 @@ export class Joint implements Joined {
     return { database: this.database, dataset: this.dataset, versions: this.versions, archive: this.archive, explorer: this.explorer, terminal: this.term }[id];
   }
   sign(p: Page): IconName {
-    return p.use === this.home && p.key.startsWith('folder:') ? 'folder' : p.use === this.home && p.key.startsWith('about:') ? 'doc' : p.use === this.home && p.key === 'people' ? 'people' : p.use === this.home && p.key === 'check' ? 'check' : p.use === this.home && p.key.startsWith('server:') ? 'server' : signOf(p.use.id);
+    return p.use === this.home && p.key.startsWith('folder:') ? 'folder' : p.use === this.home && (p.key.startsWith('about:') || p.key.startsWith('view:')) ? 'doc' : p.use === this.home && p.key === 'people' ? 'people' : p.use === this.home && p.key === 'check' ? 'check' : p.use === this.home && p.key.startsWith('server:') ? 'server' : signOf(p.use.id);
   }
   /** The use that a file of this kind opens in. */
   own(f: Pick<Known, 'what'> | undefined): UseId | null {
@@ -106,7 +107,8 @@ export class Joint implements Joined {
     if (!f) f = (await this.shell.try(() => this.hub.ask<Known>({ do: 'what' }, at))) ?? undefined;
     const id = this.own(f);
     if (id) return this.openIn(id, at);
-    this.home.about(at);
+    if (f?.what === 'other' && at.folder < FAR) this.home.view(at);
+    else this.home.about(at);
     return true;
   }
   async choose(title = 'Open'): Promise<void> {
@@ -128,6 +130,7 @@ export class Joint implements Joined {
   }
   menu(): readonly MenuItem[] {
     return [
+      ...(this.shell.use() === this.home ? [{ label: 'Open ..', note: 'Ctrl O', icon: 'open' as const, run: () => void this.choose() }] : []),
       { label: 'Keep several files together ..', icon: 'keepit', run: () => this.home.together() },
       { label: 'People and rights', icon: 'people', run: () => this.home.people() },
       { label: 'Is everything whole?', icon: 'check', run: () => this.home.checks() },

@@ -1,7 +1,10 @@
 import { Component, computed, inject, input } from '@angular/core';
-import { count, plural } from '../../common/data';
+import { count, moment, plural, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
-import { Kv } from '../../common/ui/parts';
+import { Icon } from '../../common/ui/icon';
+import { Kv, Rows } from '../../common/ui/parts';
+import { nameOf } from '../../common/wire/link';
+import type { RowOf } from '../../common/ui/parts';
 import { cellText } from './cell';
 import { ApprovalPage } from '../../schema-viewer/src/app/views/approval-page';
 import { ClusterPage } from '../../schema-viewer/src/app/views/cluster-page';
@@ -58,12 +61,22 @@ export class DatabaseWindows {}
 /** One page of the database app. Only the one that is looked at is drawn: the app has one place for what is shown. */
 @Component({
   selector: 'h-db-page',
-  imports: [ApprovalPage, Bottom, ClusterPage, CodePage, ExportPage, FilesPage, HistoryPage, ImportPage, LiveList, NewFile, NewTable, OverviewPage, Panes, PeoplePage, QueryDock, QueryPage, ServerPage, SettingsPage, ShortcutsPage, UsersPage],
+  imports: [Icon, Rows, ApprovalPage, Bottom, ClusterPage, CodePage, ExportPage, FilesPage, HistoryPage, ImportPage, LiveList, NewFile, NewTable, OverviewPage, Panes, PeoplePage, QueryDock, QueryPage, ServerPage, SettingsPage, ShortcutsPage, UsersPage],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
-    @if (shown()) {
+    @if (shown() && nothing()) {
+      <div class="center">
+        <span class="ring"><v-icon name="db" /></span>
+        <h1>No database is open</h1>
+        <p>Tables, queries and programs in one file. You can look at everything before you change something.</p>
+        <div class="line"><button type="button" class="btn main" (click)="u().choose()">Open a database</button><button type="button" class="btn" (click)="work.area.set('new-file')">New database</button></div>
+        @if (known().length) {
+          <div class="wide"><h2 [style]="'margin-bottom: 8px'">Last changed</h2><v-rows [of]="known()" [key]="170" /></div>
+        }
+      </div>
+    } @else if (shown()) {
       @let f = work.files.active();
-      <div class="db work" [style]="'flex: 1; min-height: 0'">
+      <div class="db" [style]="'display: flex; flex: 1; min-height: 0'"><div class="work">
         @if (work.note(); as n) {
           <div class="notice" role="alert"><p>{{ n }}</p><button type="button" class="button" (click)="work.note.set(null)">Close</button></div>
         }
@@ -106,13 +119,11 @@ export class DatabaseWindows {}
                     <div class="empty-work"><p>Choose a table in the list.</p><button type="button" class="button" (click)="work.area.set('new-table')">New table</button></div>
                   }
                 }
-              } @else {
-                <div class="empty-work"><p>No database is open.</p><button type="button" class="button" (click)="u().choose()">Open a database</button><button type="button" class="button" (click)="work.area.set('new-file')">New database</button></div>
               }
             }
           }
         }
-      </div>
+      </div></div>
       @if (table(); as t) {
         <div class="foot"><span class="said">table in {{ t.file.name }}</span><button type="button" class="btn" (click)="query(t)">Query ..</button><button type="button" class="btn main" (click)="u().joint.home.goOn($event)">Go on with it in ..</button></div>
       } @else if (code()?.kind === 'query') {
@@ -132,6 +143,8 @@ export class DatabasePage {
     const p = this.shell.now();
     return !!p && p.use === this.u() && (this.tab() ? p.inputs['tab'] === this.tab() : !p.inputs['tab'] && p.inputs['area'] === this.area());
   });
+  protected readonly nothing = computed(() => !this.tab() && this.area() === 'work' && !this.work.files.active());
+  protected readonly known = computed<readonly RowOf[]>(() => this.u().joint.hub.files().filter((f) => f.what === 'database').sort((a, b) => b.mtime - a.mtime).slice(0, 6).map((f) => ({ icon: 'db', name: nameOf(f.path), value: moment(f.mtime), note: size(f.size), go: true, run: () => void this.u().joint.open(f) })));
   protected readonly table = computed(() => {
     const t = this.tab();
     return t instanceof TableTab ? t : null;

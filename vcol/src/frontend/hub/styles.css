@@ -11,5 +11,10 @@
 @import '../common/styles/parts.css' layer(common);
 @import '../common/styles/viewers.css' layer(common);
 @import '../common/styles/sheets.css' layer(common);
+@import '../common/styles/narrow.css' layer(common);
 @import './cut.css' layer(cut);
 @import './database.css' layer(db);
+
+/* the commands of the database app stand in the bar of this window */
+.tools > .db { display: flex; height: auto; }
+.tools > .db > .run-bar { height: 32px; padding: 0; border: 0; }

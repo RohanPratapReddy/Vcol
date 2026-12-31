@@ -1,9 +1,11 @@
 import { Injector, Signal, computed, inject, runInInjectionContext, signal } from '@angular/core';
 import { plural } from '../common/data';
 import { Shell } from '../common/frame/shell';
-import { Found, LeftGroup, Page, Side, Tool, Use } from '../common/frame/use';
+import { Found, LeftGroup, Mode, Page, Side, Tool, Use } from '../common/frame/use';
 import { chooseFile } from '../common/ui/files';
 import type { MenuItem } from '../common/ui/menu';
+import { commandOf, openViewed, sidesOf } from '../common/view/view-page';
+import { Viewed, Way } from '../common/view/viewed';
 import { DESK } from '../common/wire/desk';
 import { Link, Place, nameOf } from '../common/wire/link';
 import type { OpenFile } from '../schema-viewer/src/app/state/files';
@@ -39,7 +41,7 @@ export class HomeUse extends Use {
   }
   override readonly title = computed(() => {
     const k = this.shell.now()?.key ?? '';
-    return k.startsWith('folder:') || k.startsWith('about:') || k.startsWith('server:') ? this.shell.now()!.title() : 'Vcol';
+    return k.startsWith('view:') || k.startsWith('folder:') || k.startsWith('about:') || k.startsWith('server:') ? this.shell.now()!.title() : 'Vcol';
   });
   override readonly panes = computed(() => ['Places']);
   private readonly places = computed(() => [...this.link.folders().map((name, folder) => ({ name, folder })), ...this.hub.servers.all().map((s) => ({ name: s.name, folder: FAR + s.no }))]);
@@ -73,6 +75,9 @@ export class HomeUse extends Use {
       ...(last.length ? [{ title: 'Last opened', rows: last.filter((w, k) => last.findIndex((x) => same(x.at, w.at)) === k).slice(0, 8).map((w) => ({ key: `last:${w.at!.folder}:${w.at!.path}`, icon: USES.find((u) => u[0] === w.use)?.[2] ?? ('doc' as const), name: nameOf(w.at!.path), run: () => void this.joint.openIn(w.use, w.at!) })) }] : []),
     ];
   });
+  /** Files that are no .vcol open to be looked at; changing them is asked for. */
+  private readonly change = signal(false);
+  override readonly mode: Mode = { words: ['Look', 'Change'], change: this.change, turn: (on) => this.change.set(on), shown: () => this.shell.now()?.inputs['v'] instanceof Viewed };
   override readonly tools: Signal<readonly (Tool | '|')[]> = computed<readonly (Tool | '|')[]>(() => {
     const k = this.shell.now()?.key;
     return [
@@ -88,6 +93,7 @@ export class HomeUse extends Use {
     if (p?.use !== this) return [];
     if (p.key === 'start') return this.hub.looked() && this.hub.vcol().length ? [{ title: 'Now', view: NowSide, inputs: { u: this } }] : [];
     if (p.key.startsWith('folder:')) return this.picked()[0] ? [{ title: this.picked().length > 1 ? plural(this.picked().length, 'file') : nameOf(this.picked()[0]!.path), view: FolderSide, inputs: { u: this } }] : [];
+    if (p.inputs['v'] instanceof Viewed) return sidesOf(p.inputs['v']);
     const s = p.inputs['side'] as (() => Side | null) | undefined;
     const x = s?.();
     return x ? [x] : [];
@@ -95,6 +101,7 @@ export class HomeUse extends Use {
   override readonly command: Signal<string> = computed(() => {
     const p = this.shell.now();
     if (p?.use !== this) return '';
+    if (p.inputs['v'] instanceof Viewed) return commandOf(p.inputs['v']);
     const at = this.at();
     if (at) return `vcol file ${this.path(at) ? `${this.path(at)}/` : ''}*`;
     if (p.key.startsWith('about:')) return `vcol stat ${this.hub.arg(p.inputs['at'] as Place)}`;
@@ -125,6 +132,20 @@ export class HomeUse extends Use {
   folder(at: Place): void {
     this.picked.set([]);
     this.shell.open(new Page(this, `folder:${at.folder}:${at.path}`, at.path ? nameOf(at.path) : this.hub.servers.nameOf(at.folder), FolderPage, { u: this, at }));
+  }
+  /** Shows what is in a file that belongs to no use, or the bytes of any file. */
+  view(at: Place, want?: Way): void {
+    const f = this.hub.of(at);
+    const names = at.path.split('/');
+    openViewed(this.shell, this, new Viewed(this.link, this.shell, { folder: at.folder, path: at.path }, '', [this.hub.servers.nameOf(at.folder), ...names], {
+      app: 'hub',
+      holds: this.hub.servers.nameOf(at.folder),
+      saves: 'Saving writes the file itself',
+      keeps: ['The file of before stays only if you kept it as a version', 'The file is written anew as a whole.'],
+      why: () => (at.path.endsWith('.vcol') ? 'A file of Vcol is only looked at this way. Its own page changes it' : this.change() ? null : 'The file is open in "Look". Switch to "Change" at the top right to write'),
+      up: (k) => this.folder({ folder: at.folder, path: names.slice(0, k).join('/') }),
+      saved: () => void this.hub.look(),
+    }, f?.size ?? 0, f?.mtime ?? 0), want);
   }
   about(at: Place): void {
     this.shell.open(new Page(this, `about:${at.folder}:${at.path}`, nameOf(at.path), AboutPage, { u: this, at }));

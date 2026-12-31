@@ -6,6 +6,7 @@ import type { IconName } from '../../common/ui/icons';
 import { Col, List } from '../../common/ui/list';
 import { Seg } from '../../common/ui/parts';
 import { Place, nameOf } from '../../common/wire/link';
+import { FAR } from '../../schema-viewer/src/app/state/servers';
 import type { HomeUse } from '../home';
 import { Known, SIGN, UseId, WORD, What, changedWords, inIt } from '../state';
 
@@ -58,7 +59,7 @@ export class FolderPage {
   ];
   protected menu(m: { readonly event: MouseEvent; readonly row: Known }): void {
     const l = this.u().picked().includes(m.row) ? this.u().picked() : [m.row];
-    this.shell.menu(m.event, l.length === 1 ? [{ label: 'Open', note: 'Enter', icon: SIGN[l[0]!.what], run: () => this.u().joint.open(l[0]!) }, { label: 'All about this file ..', icon: 'doc' as const, run: () => this.u().about(l[0]!) }, ...this.u().waysOf(l[0]!).map((x, k) => (k ? x : { ...x, line: true }))] : [{ label: 'Keep them together ..', icon: 'keepit' as const, run: () => this.u().together(l) }, { label: 'Put them into an archive ..', icon: 'box' as const, run: () => void this.u().joint.intoArchive(l) }]);
+    this.shell.menu(m.event, l.length === 1 ? [{ label: 'Open', note: 'Enter', icon: SIGN[l[0]!.what], run: () => this.u().joint.open(l[0]!) }, ...(l[0]!.folder < FAR ? [...(l[0]!.what === 'other' || l[0]!.what === 'import' ? [{ label: 'Open as text', icon: 'text' as const, run: () => this.u().view(l[0]!, 'text') }] : []), { label: 'Open as bytes', icon: 'hex' as const, run: () => this.u().view(l[0]!, 'hex') }] : []), { label: 'All about this file ..', icon: 'doc' as const, run: () => this.u().about(l[0]!) }, ...this.u().waysOf(l[0]!).map((x, k) => (k ? x : { ...x, line: true }))] : [{ label: 'Keep them together ..', icon: 'keepit' as const, run: () => this.u().together(l) }, { label: 'Put them into an archive ..', icon: 'box' as const, run: () => void this.u().joint.intoArchive(l) }]);
   }
   protected keep(): void {
     const l = this.u().picked();

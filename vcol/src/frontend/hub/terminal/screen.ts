@@ -28,8 +28,10 @@ const PLAIN: Look = { ink: null, ground: null, bold: false, pale: false, under: 
 const blank = (l: Look = PLAIN): Cell => ({ ...PLAIN, ground: l.ground, text: ' ' });
 const CUBE = [0, 95, 135, 175, 215, 255];
 const FIRST = ['#1b1f23', '#b42318', '#2b611c', '#7a4b00', '#1d4ed8', '#7327b0', '#0a5f5a', '#ced4da', '#6c757d', '#ff9c94', '#a3db87', '#ffcf5c', '#8ab8ff', '#d6adff', '#56d6c9', '#f8f9fa'];
-function colour(n: number): string {
-  if (n < 16) return FIRST[n]!;
+/** The six colours of old programs, dark ones on a light window and light ones on a dark one. */
+const both = (n: number): string => `light-dark(${FIRST[n % 8]} ${FIRST[(n % 8) + 8]})`.replace(' ', ', ');
+function colour(n: number, ink = false): string {
+  if (n < 16) return ink && n % 8 && n % 8 < 7 ? both(n) : ink && n % 8 === 7 ? 'var(--ink)' : FIRST[n]!;
   if (n > 231) return `rgb(${[0, 0, 0].map(() => 8 + 10 * (n - 232)).join(' ')})`;
   const k = n - 16;
   return `rgb(${CUBE[Math.floor(k / 36)]} ${CUBE[Math.floor(k / 6) % 6]} ${CUBE[k % 6]})`;
@@ -209,8 +211,8 @@ export class Screen {
       else if (n === 22) l.bold = l.pale = false;
       else if (n === 24) l.under = false;
       else if (n === 27) l.turned = false;
-      else if (n >= 30 && n <= 37) l.ink = colour(n - 30);
-      else if (n >= 90 && n <= 97) l.ink = colour(n - 82);
+      else if (n >= 30 && n <= 37) l.ink = colour(n - 30, true);
+      else if (n >= 90 && n <= 97) l.ink = colour(n - 82, true);
       else if (n >= 40 && n <= 47) l.ground = colour(n - 40);
       else if (n >= 100 && n <= 107) l.ground = colour(n - 92);
       else if (n === 39) l.ink = null;
@@ -218,7 +220,7 @@ export class Screen {
       else if (n === 38 || n === 48 || n === 58) {
         const own = v[k]!.length > 1;
         const p = own ? v[k]!.slice(1) : v.slice(k + 1, k + 5).map((x) => x[0] ?? 0);
-        const c = p[0] === 5 ? colour(Math.min(255, Math.max(0, p[1] ?? 0))) : `rgb(${p.slice(own && p.length > 4 ? 2 : 1, own && p.length > 4 ? 5 : 4).map((x) => Math.min(255, Math.max(0, x || 0))).join(' ')})`;
+        const c = p[0] === 5 ? colour(Math.min(255, Math.max(0, p[1] ?? 0)), n === 38) : `rgb(${p.slice(own && p.length > 4 ? 2 : 1, own && p.length > 4 ? 5 : 4).map((x) => Math.min(255, Math.max(0, x || 0))).join(' ')})`;
         if (n === 38) l.ink = c;
         else if (n === 48) l.ground = c;
         if (!own) k += p[0] === 5 ? 2 : 4;
