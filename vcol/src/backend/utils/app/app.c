@@ -66,7 +66,7 @@ typedef struct Wap {
     const WapServe *o; pthread_mutex_t mu; pthread_cond_t gone; uint32_t n, pages; uint64_t alone; char on[WAP_CONNS]; int closing;      /* alone: since when nobody is there */
     char code[33], secret[65], host[32], origin[48]; uint64_t code_until; WapFolder *folder; uint32_t nfolder;
     pthread_mutex_t wm; WapWork *work; uint64_t works; WapFile *left; char again[65], *door;      /* wm: the list of work; left: files whose page has gone, with mu; again: who shows this gets a new code; door: the file in which it stands, while somebody may need it */
-    int host_side, desk; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
+    int host_side, desk; char *drop; int drop_lock; char *hide; uint8_t run[16]; pthread_mutex_t em; struct WapEnd *ends; struct WapConn *conn; WapWaits *waits;      /* host.c; em: ends, conn and waits */
     pthread_mutex_t sm; struct WapServer *server; uint32_t nserver, server_next;      /* far.c: the servers of this person; sm: all of them */
     pthread_mutex_t mm; pthread_cond_t mcond; struct WapMount *mount;      /* use/disk.c: file systems that are folders of this computer as long as this service runs */
     struct { char state[65], *code, *iss; int no; } away[WAP_CONNS];      /* by slot: what the page of a provider has brought back. no: it said no */
@@ -88,7 +88,7 @@ static int wap_out(WapConn *c, WJBuf *o, int end) {
     if (!c->broken && vso_say(c->l, VSO_M_SAID, 0, o->p, o->n, e, sizeof e)) { c->broken = 1; vso_fd_stop(c->fd); }
     const int bad = c->broken; pthread_mutex_unlock(&c->lm); return bad ? -1 : 0;
 }
-static void wap_mute(const Wap *a, char *text) { if (a->hide) vso_hide(text, a->hide); for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
+static void wap_mute(const Wap *a, char *text) { if (a->hide) vso_hide(text, a->hide); if (a->drop) vso_hide(text, a->drop); for (uint32_t k = 0; k < a->nfolder; k++) vso_hide(text, a->folder[k].root); }
 static int wap_fail_for(WapConn *c, WJBuf *o, uint64_t id, int64_t rc, char *text, const WJBuf *rows) {
     if (c->root) vso_hide(text, c->root);
     wap_mute(c->a, text);
@@ -120,6 +120,7 @@ static int wap_reach(void *ctx, const char *path, char *err, size_t errlen);
 static int wap_reach_own(void *ctx, const char *path, char *err, size_t errlen);
 static int wap_whose(struct Wap *a, Vdb *d, const char *who, int prog, char *err, size_t errlen) { const int far = who && *who; d->no_files = 1; d->page = !far || prog; if (!far && !d->cap) { d->reach = wap_reach; d->reach_ctx = a; } return far ? vdb_as(d, who, err, errlen) : VU_OK; }      /* with users: wap_bound */
 /* the permissions of who asks, NULL: there are no users, and the rights are those of the account or of the key */
+static char *wdr_text(const WapConn *c, const char *text);             /* use/bring.c */
 static const char *wap_text_of(const WapConn *c) { return c->l ? c->text : c->a->o->users ? c->now.permissions : NULL; }
 static void wap_bound(WapLane *l) { rg_cap_drop(l->d->cap); l->d->cap = rg_cap_hold(l->cap); l->d->capu = l->f->user; if (l->cap && !*l->f->who) { l->d->reach = wap_reach_own; l->d->reach_ctx = l->f; } }
 /* the rights in this file are others now: cap is taken over. Results of before are not shown any more, and a handle that only reads is opened again when it is needed */
@@ -199,10 +200,11 @@ static void wap_do(WapLane *l, const WapJob *j, WJBuf *o) {
     if (b) OPENSSL_cleanse(b, strlen(b));
     free(a); free(b); free(json.p);
 }
+#include "drop.c"
 /* the history of the file (utils/history). It tells of all tables, so it is for who may read all of them; it is switched only on the computer where the file is */
 /* the folder of this service in which a whole path is, and what stands behind it; < 0: in none */
 static int wap_inside(const struct Wap *a, const char *path, const char **rel) {
-    int at = -1; size_t most = 0;
+    int at = -1; size_t most = 0; if (wdr_in(__atomic_load_n(&a->drop, __ATOMIC_ACQUIRE), path, rel)) return WAP_DROP;
     for (uint32_t k = 0; k < a->nfolder; k++) { const char *root = a->folder[k].root; const size_t n = strlen(root); if (n >= most && !strncmp(path, root, n) && (path[n] == '/' || path[n] == '\\')) { at = (int)k; most = n; *rel = path + n + 1; } }
     return at;
 }
@@ -210,7 +212,7 @@ static int wap_reach(void *ctx, const char *path, char *err, size_t errlen) {   
     const struct Wap *a = (const struct Wap *)ctx; const char *rel = ""; const int k = wap_inside(a, path, &rel); char *t, *full; int rc;
     if (k < 0) return vu_fail(err, errlen, VU_E_PERM, "a node of this cluster is in none of the folders that vcol app was started with");
     t = vu_dup(rel, strlen(rel)); for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
-    rc = vso_path(a->folder[k].root, t, strlen(t), 0, &full, err, errlen); free(t); free(full);
+    { const char *root = wap_root_of(a, (uint64_t)k, t); rc = root ? vso_path(root, t, strlen(t), 0, &full, err, errlen) : vu_fail(err, errlen, VU_E_PERM, "a broken name"); if (!rc) free(full); } free(t);
     return rc;
 }
 /* the same for who has signed in. The rights of a file count for its whole cluster (cl_link), so each node has to give this user all that this file does: else a cluster would open what is closed */
@@ -440,9 +442,9 @@ static int wap_place(const WapConn *c, PbIn r, int folder, uint32_t *no, char **
     uint64_t at = 0; int bad = 0; *rel = NULL; *out = NULL;
     while (pb_next(&r)) { if (r.f == 1) at = r.v; else if (r.f == 2) { free(*rel); bad |= !(*rel = wap_text(&r)); } }
     if (!*rel) *rel = vu_dup("", 0);
-    if (bad || r.bad || (c->l ? at != 0 : at >= c->a->nfolder)) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    const char *root = c->l ? c->root : wap_root_of(c->a, at, *rel); if (bad || r.bad || (c->l && at) || !root) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
     *no = (uint32_t)at;
-    return vso_path(c->l ? c->root : c->a->folder[at].root, *rel, strlen(*rel), folder, out, err, errlen);
+    return vso_path(root, *rel, strlen(*rel), folder, out, err, errlen);
 }
 static int wap_viewable(const char *name);
 static int wap_shown(const char *name, size_t m, int all) {            /* the files that pages may see. all: also those that exports make; 2: every file that a view opens (view.c) */
@@ -478,7 +480,7 @@ static int wap_list(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t
     free(name); free(dir); free(rel); return rc;
 }
 static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_t errlen) {
-    char *path, *rel; uint32_t no, k = 0, whole = 0; uint64_t as = 0; int create = 0, protect = 0; Vdb *d = NULL; VucStore *u = c->a->o->users; RgCap *cap = NULL; const char *own = wap_text_of(c);
+    char *path, *rel; uint32_t no, k = 0, whole = 0; uint64_t as = 0; int create = 0, protect = 0; Vdb *d = NULL; VucStore *u = c->a->o->users; RgCap *cap = NULL; char *own = wdr_text(c, wap_text_of(c));
     int rc = wap_place(c, r, 0, &no, &path, &rel, err, errlen);
     while (pb_next(&r)) if (r.f == 3) create = r.v != 0; else if (r.f == 4 && c->l) as = r.v; else if (r.f == 5) protect = r.v != 0;
     while (k < WAP_FILES && c->file[k]) k++;
@@ -504,7 +506,7 @@ static int wap_begin(WapConn *c, WJBuf *o, uint64_t id, PbIn r, char *err, size_
         if (d) vdb_close(d, NULL, 0);
     }
     if (rc && protect && path && vu_exists(path) == 0) vfi_guard_off(path);
-    rg_cap_drop(cap); free(path); free(rel); return rc;
+    rg_cap_drop(cap); free(path); free(own); free(rel); return rc;
 }
 #include "last.c"
 #include "host.c"
@@ -556,11 +558,11 @@ static int wap_renew(WapConn *c, char *err, size_t errlen) {
     int rc = vuc_now(c->a->o->users, c->user, n, err, errlen);
     if (!rc && strcmp(n->permissions, c->now.permissions)) {
         for (uint32_t k = 0; k < WAP_FILES && !rc; k++) {
-            WapFile *f = c->file[k]; RgCap *cap;
-            if (!f || f->line || (rc = rg_cap_make(n->permissions, f->path, &cap, err, errlen))) continue;
+            WapFile *f = c->file[k]; RgCap *cap; char *text; if (!f || f->line) continue;
+            text = wdr_text(c, n->permissions); if ((rc = rg_cap_make(text, f->path, &cap, err, errlen))) { free(text); continue; }
             pthread_mutex_lock(&f->mu);
             if (cap) rg_cap_name(cap, n->name);
-            rg_cap_drop(f->cap); f->cap = cap; f->turn++; free(f->given); f->given = vu_dup(n->permissions, strlen(n->permissions));
+            rg_cap_drop(f->cap); f->cap = cap; f->turn++; free(f->given); f->given = text;
             if (f->works) __atomic_store_n(&f->lane[2].stop, 1, __ATOMIC_RELEASE);      /* long work asked for its rights when it began: it ends, and may be begun again */
             for (int z = 0; z < WAP_LANES; z++) pthread_cond_signal(&f->lane[z].some);
             pthread_mutex_unlock(&f->mu);
@@ -744,7 +746,7 @@ static void wap_left_see(Wap *a) {
     for (WapFile *f = a->left; f; f = f->next) {
         if (!f->given || f->left == 2) continue;
         const int rc = vuc_now(a->o->users, f->user, n, e, sizeof e);
-        if (rc == VU_E_BUSY || (!rc && !strcmp(n->permissions, f->given))) continue;
+        if (rc == VU_E_BUSY || (!rc && !strncmp(n->permissions, f->given, strlen(n->permissions)) && (!f->given[strlen(n->permissions)] || f->folder == WAP_DROP))) continue;
         pthread_mutex_lock(&f->mu); f->left = 2; __atomic_store_n(&f->lane[2].stop, 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&f->mu);
     }
     pthread_mutex_unlock(&a->mu); free(n);
@@ -962,7 +964,7 @@ static int wap_folder(Wap *a, const char *path, uint32_t *no, char *err, size_t 
     a->folder[n].root = vu_dup(full, strlen(full)); a->folder[n].name = vk()->utf8((const uint8_t *)s, strlen(s)) ? vu_dup(s, strlen(s)) : vu_dup("folder", 6);
     __atomic_store_n(&a->nfolder, n + 1, __ATOMIC_RELEASE); if (no) *no = n; return VU_OK;
 }
-static void wap_folders_free(Wap *a) { for (uint32_t k = 0; k < a->nfolder; k++) { free(a->folder[k].root); free(a->folder[k].name); } free(a->folder); }
+static void wap_folders_free(Wap *a) { wdr_end(a); for (uint32_t k = 0; k < a->nfolder; k++) { free(a->folder[k].root); free(a->folder[k].name); } free(a->folder); }
 static void wap_ready(Wap *a) { pthread_mutex_init(&a->mu, NULL); pthread_mutex_init(&a->wm, NULL); pthread_mutex_init(&a->em, NULL); pthread_mutex_init(&a->sm, NULL); pthread_cond_init(&a->gone, NULL); pthread_mutex_init(&a->mm, NULL); pthread_cond_init(&a->mcond, NULL); }
 static void wap_over(Wap *a) {                                         /* closing is set, and nobody new comes */
     pthread_mutex_lock(&a->mu);

@@ -35,7 +35,7 @@ vcol import shop.sql shop.vcol --from postgres
 vcol export shop.vcol shop.sql --to postgres
 ```
 
-Dumps of PostgreSQL, MySQL, SQLite, MongoDB and Redis are read and written. Make the dump with the tools of that database; Vcol never connects to it. The answer of an export lists under `not_carried_over` what has no place there.
+Dumps of PostgreSQL, MySQL, SQLite, MongoDB and Redis are read and written. Make the dump with the tools of that database; Vcol never connects to it. A database file of SQLite (`vcol import shop.db shop.vcol`) is read without a dump and without SQLite, unless a program still has it open. The answer of an export lists under `not_carried_over` what has no place there.
 
 ## Documents
 

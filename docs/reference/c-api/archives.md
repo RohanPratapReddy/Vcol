@@ -130,7 +130,9 @@ typedef struct {
     VacGo go; void *who;
 } VacPack;
 
-/* packs what is in the folder dir (dir itself is the root and gives no name). file must not be there yet
+/* dir may also be a .zip, .tar, .tar.gz or .tar.zst of another program: what is in it is packed, and the
+ * report names what was left out (links and names that lead out of it, what is protected or damaged)
+ * packs what is in the folder dir (dir itself is the root and gives no name). file must not be there yet
  * (VU_E_EXISTS). It is written beside itself, checked, and takes its name at the end: a crash or an error
  * leaves nothing under that name. An archive inside dir that is just being written is left out */
 int vac_create(const char *dir, const char *file, const VacPack *o, VacReport *report, char *err,

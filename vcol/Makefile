@@ -134,6 +134,8 @@ check-system: $(B)/locks $(B)/beside $(B)/sys $(B)/apart $(B)/cluster $(B)/progr
 	cd $(REPO) && python3 $(TOP)/src/tests/names.py $(B)/vcol
 	$(MAKE) -f $(TOP)/Makefile --no-print-directory check-addons
 	cd $(REPO) && python3 $(TOP)/src/tests/app.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/app_use.py $(B)/vcol
+	cd $(REPO) && python3 $(TOP)/src/tests/foreign.py $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/leftovers.py $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/forbidden.py $(B)/vcol.o
 

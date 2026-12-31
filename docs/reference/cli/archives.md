@@ -23,6 +23,7 @@ put FROM [PATH], rm PATH..., mv OLD NEW, info, test, clean, repack [NEW]
 
 ```text
 vcol archive docs.vcol pack docs                    every file comes back byte for byte; that is proved before the file is there
+vcol archive old.vcol pack old.zip                  what is in a .zip, .tar, .tar.gz or .tar.zst
 vcol archive docs.vcol cat notes/plan.md            only what it needs is unpacked
 vcol archive docs.vcol find "**/*.md"              * stays in one folder, ** does not
 vcol archive docs.vcol put plan.md notes/plan.md    adds or replaces; put - PATH reads standard input

@@ -133,12 +133,23 @@ static int wu_foreign(const char *path) {
     (void)path; return 0;
 #endif
 }
+static int wu_whole(const WuAsk *q, const char *path, const char *to, int over);      /* bring.c */
+static int wu_waits(const char *path) {                               /* a database with changes that are only in its log */
+    if (vdb_is(path) != 1) return 0;
+    char *w = vu_join(path, ".wal"), *n = vu_join(path, ".wal.new"); const int is = vu_exists(w) || vu_exists(n); free(w); free(n); return is;
+}
+static int wu_bytes(const WuAsk *q, const char *path, WJBuf *out) {   /* of a database: with what still waits in its log */
+    if (!wu_waits(path)) return wu_load(q, path, WU_WHOLE, out);
+    char *dir = wap_aside(path, WU_ERR(q)), *t = dir ? vu_path(dir, "all.vcol") : NULL; int rc = dir ? wu_whole(q, path, t, 0) : VU_E_IO; if (!rc) rc = wu_load(q, t, WU_WHOLE, out);
+    if (dir) { wap_sweep(dir, 2); free(dir); }
+    free(t); return rc;
+}
 static int wu_files(WuAsk *q, WJBuf *out) {
     char *path = NULL, *other = NULL, *in = wu_text(q, "inside"); int rc; V9Stat st;
     if (wu_is(q, "write")) {                                          /* a small text that a page made: a list, a file of a repository */
         if (wu_yes(q, "folders")) {
             char *up = vu_dup(q->rel, strlen(q->rel)), *cut = strrchr(up, '/'); if (cut) *cut = 0; else *up = 0;
-            rc = q->folder < q->a->nfolder ? VU_OK : vu_fail(WU_ERR(q), VU_E_ARG, "which file?");
+            rc = wap_root_of(q->a, q->folder, q->rel) ? VU_OK : vu_fail(WU_ERR(q), VU_E_ARG, "which file?");
             for (char *p = up; !rc && *p;) {                          /* one after the other, each looked at before it is made */
                 char *next = strchr(p, '/'), *dir = NULL; if (next) *next = 0;
                 if (!(rc = wu_file(q, q->folder, up, RG_CREATE, WU_DIR_WAY, &dir)) && v9_mkdir(dir) && errno != EEXIST) rc = vu_fail(WU_ERR(q), VU_E_IO, "%s cannot be made", up);
@@ -157,7 +168,7 @@ static int wu_files(WuAsk *q, WJBuf *out) {
     } else if ((rc = wu_own(q, wu_is(q, "mend") ? WU_CHANGE : RG_SELECT, WU_THERE, &path))) {}
     else if (wu_is(q, "facts")) { if (v9_stat(path, &st)) rc = vu_fail(WU_ERR(q), VU_E_IO, "it cannot be read"); else vu_f(out, "{\"size\":%llu,\"mtime\":%lld,\"what\":\"%s\"}", VU_U(st.st_size), (long long)st.st_mtime * 1000, wu_word(wu_kind(path, NULL))); }
     else if (wu_is(q, "from")) vu_f(out, "{\"foreign\":%s}", wu_foreign(path) ? "true" : "false");
-    else if (wu_is(q, "read")) { q->bytes = 1; WuSink s = {q, out, NULL, 0, WU_WHOLE, 0}; rc = in ? wu_inside(q, path, in, &s) : wu_load(q, path, WU_WHOLE, out); }
+    else if (wu_is(q, "read")) { q->bytes = 1; WuSink s = {q, out, NULL, 0, WU_WHOLE, 0}; rc = in ? wu_inside(q, path, in, &s) : wu_bytes(q, path, out); }
     else if (wu_is(q, "same")) rc = wu_same(q, path, out);
     else if (wu_is(q, "mend")) rc = wu_mend(q, path, out);
     else if (wu_is(q, "out")) {

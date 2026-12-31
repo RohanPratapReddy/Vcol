@@ -47,11 +47,16 @@ static int dta_check(VcolData *v, WJBuf *o, char *err, size_t errlen) {
 /* ================================================================ changing */
 
 typedef struct { uint64_t row, seq, at, n; uint32_t col; int k; } DtaChange;      /* rows behind those of the table are new ones */
-typedef struct { DtaChange *c; uint64_t n, cap; WJBuf b; } DtaChanges;
+typedef struct { DtaChange *c; uint64_t n, cap; WJBuf b; int typed, pick; uint64_t wrong; } DtaChanges;      /* pick: what the file cannot have is left out and counted, not refused */
 static int dta_find(const DtaForm *f, const uint8_t *p, uint64_t n, uint32_t *near) { for (uint32_t z = 0; z < f->n; z++) { const uint32_t k = (*near + z) % f->n; if (strlen(f->c[k].name) == n && !memcmp(f->c[k].name, p, (size_t)n)) { *near = k + 1; return (int)k; } } return -1; }
+static int dta_typed(DtaType t, const uint8_t *p, uint64_t n) {       /* "typed": what a person wrote into a cell of a JSON file, read by the type of its column */
+    DtaValue x; if (t.t == DT_BOOL) return (n == 4 && !memcmp(p, "true", 4)) || (n == 5 && !memcmp(p, "false", 5)) ? 'b' : 's';
+    if ((t.t != DT_INT && t.t != DT_UINT && t.t != DT_FLOAT) || !dta_fit(t, 'n', p, n, &x)) return 's';
+    WJDoc d; wj_init(&d); const int64_t at = wj_parse(&d, p, n); const int ok = at >= 0 && d.node[at].t != WJ_STR && d.node[at].t != WJ_ARR && d.node[at].t != WJ_OBJ && d.node[at].t != WJ_TRUE && d.node[at].t != WJ_FALSE && d.node[at].t != WJ_NULL; wj_free(&d); return ok ? 'n' : 's';
+}
 static int dta_given(const VcolData *v, DtaChanges *s, const WJDoc *d, uint64_t x, uint64_t row, uint32_t col, char *err, size_t errlen) {      /* a value of the call */
     const WJNode *w = &d->node[x]; const int json = v->format == DTA_JSON; const uint64_t at = s->b.n; int k = 0;
-    if (w->t == WJ_STR) { const uint8_t *p = d->text + w->v.s.a; const uint64_t n = w->v.s.b; if (v->now->c[col].is.t == DT_BYTES) { if (cv_unb64(p, n, &s->b)) return vu_fail(err, errlen, VU_E_DATA, "column '%.200s' holds bytes, which are given in base64", v->now->c[col].name); k = 'x'; } else { if (n && !wj_utf8(p, n)) return vu_fail(err, errlen, VU_E_DATA, "a value is no text in UTF-8"); wjb_put(&s->b, p, n); k = json || !n ? 's' : 'u'; } }
+    if (w->t == WJ_STR) { const uint8_t *p = d->text + w->v.s.a; const uint64_t n = w->v.s.b; if (v->now->c[col].is.t == DT_BYTES) { if (cv_unb64(p, n, &s->b)) return vu_fail(err, errlen, VU_E_DATA, "column '%.200s' holds bytes, which are given in base64", v->now->c[col].name); k = 'x'; } else { if (n && !wj_utf8(p, n)) return vu_fail(err, errlen, VU_E_DATA, "a value is no text in UTF-8"); wjb_put(&s->b, p, n); k = json || !n ? 's' : 'u'; if (json && s->typed) k = dta_typed(v->now->c[col].is, p, n); } }
     else if (w->t != WJ_NULL) {
         if (!json && (w->t == WJ_ARR || w->t == WJ_OBJ)) return vu_fail(err, errlen, VU_E_DATA, "a cell of this file cannot hold a list or an object");
         if (wj_dump(d, x, 0, &s->b)) return vu_fail(err, errlen, VU_E_DATA, "a value is no text in UTF-8");
@@ -105,12 +110,13 @@ static int dta_apply(VcolData *v, DtaChanges *s, uint64_t rows, uint64_t adds, c
     DtaCells *more = (DtaCells *)edit_xcalloc((nc + 1ull) * sizeof *more); W5Val val;
     /* first all of it is checked, then the table is changed */
     for (int go = 0; go < 2 && !rc; go++) for (uint64_t k = 0; k < m && !rc;) {
+        if (go && !k && s->wrong) { uint64_t left = 0; for (uint64_t z = 0; z < m; z++) if (s->c[z].row != UINT64_MAX) s->c[left++] = s->c[z]; s->n = m = left; if (!m) break; }
         const uint32_t col = s->c[k].col; DtaCells c; W5In in; W5Keep keep = {NULL, 0, 0}; uint64_t e = k, *at; memset(&c, 0, sizeof c); while (e < m && s->c[e].col == col) e++;
         at = (uint64_t *)edit_xmalloc((size_t)(e - k) * 8 + 8); uint64_t n = 0;
         for (uint64_t z = k; z < e; z++) if (!go || s->c[z].row < rows) { at[n++] = s->c[z].row; dta_put(&c, s->c[z].k, DTA_AT(&s->c[z]), s->c[z].n, 0, 0); }
         if (n && !(rc = dta_in(&c, &f->c[col], &in, &keep, err, errlen))) {
             if (go) { made = 0; perm_pass++; bad = w5_update_rows(f->table, at, n, &in, 1, &w, err, errlen); perm_pass--; rc = dta_write_done(v, bad, with, made, err, errlen); }
-            else { char why[300]; vu_val(&in, &val); if (f->c[col].is.t == DT_JSON) val.json = 1; for (uint64_t z = 0; z < n && !rc; z++) if ((rc = dta_allow(v, f, col, at[z] < rows ? at[z] : at[z] - ngone, &val, z, why, sizeof why))) rc = vu_fail(err, errlen, rc, "row %llu, column '%.200s': %s", VU_U(at[z]), f->c[col].name, why); }
+            else { char why[300]; vu_val(&in, &val); if (f->c[col].is.t == DT_JSON) val.json = 1; for (uint64_t z = 0; z < n && !rc; z++) if ((rc = dta_allow(v, f, col, at[z] < rows ? at[z] : at[z] - ngone, &val, z, why, sizeof why))) { if (s->pick) { s->c[k + z].row = UINT64_MAX; s->wrong++; rc = VU_OK; } else rc = vu_fail(err, errlen, rc, "row %llu, column '%.200s': %s", VU_U(at[z]), f->c[col].name, why); } }
         }
         dta_drop(&c); w5b_keep_free(&keep); free(at); k = e;
     }
@@ -132,7 +138,7 @@ static int dta_apply(VcolData *v, DtaChanges *s, uint64_t rows, uint64_t adds, c
 #undef DTA_AT
 }
 static int dta_change(VcolData *v, LpOpt *q) {
-    char *err = q->err; const size_t errlen = q->errlen; const WJDoc *d = &q->d; DtaChanges s; uint64_t rows = 0, adds = 0, *gone = NULL, ngone = 0; uint32_t near = 0; memset(&s, 0, sizeof s);
+    char *err = q->err; const size_t errlen = q->errlen; const WJDoc *d = &q->d; DtaChanges s; uint64_t rows = 0, adds = 0, *gone = NULL, ngone = 0; uint32_t near = 0; memset(&s, 0, sizeof s); s.typed = lp_flag(q, "typed");
     const int64_t cells = ov_get(d, q->x, "cells"), add = ov_get(d, q->x, "add"), rem = ov_get(d, q->x, "remove"); int rc = dta_table_rows(v, &rows, err, errlen), with = 0; if (rc) return rc;
     for (int z = 0; z < 3; z++) { const int64_t x = z == 0 ? cells : z == 1 ? add : rem; if (x >= 0 && d->node[x].t != WJ_ARR) return lp_bad(q, z == 0 ? "cells" : z == 1 ? "add" : "remove", "a list"); }
     if (cells >= 0) { uint64_t x = (uint64_t)cells + 1; for (uint32_t k = 0; k < d->node[cells].n && !rc; k++, x = wj_next(d, x)) {

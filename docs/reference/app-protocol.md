@@ -31,6 +31,21 @@ Each `Ask` has a number of its own, `id`, which is not 0. `quiet` says that the 
 
 `Query` runs commands of SQL. With `change` it goes to the thread that changes, where `BEGIN` and `COMMIT` hold; without it only reading is possible. Values from people go into `param`, never into the text.
 
+### Files that the page brings
+
+`Use` with `of` = `drop` takes files from the computer of the person. They lie in the folder with the number 900, which is in no list, under a random name for each time: `ID/photos/a.png`. All messages that open files take this folder and path.
+
+| `do` | Asks | Answer |
+|---|---|---|
+| `limits` | | `file`, `all`, `files`, `part`, `free` |
+| `begin` | `name`, `size`, and `in` to add to what was brought before | `in`, `folder`, `path` |
+| `part` | `path` of the message, `at`, and the bytes in `data`. The same part again does no harm | `got` |
+| `end` | `path` of the message | `size`, `is` (`vcol`, `sqlite`, `dump`, `zip`, `tar`, `table`, `file`), `kind`, `as`, `sure`, and `from` for a dump |
+| `keep` | `path`, `to_folder`, `to_path`, `replace` | `bytes`: the copy is in a folder of the service |
+| `list`, `close` | `close`: `in` | what is there; `true` |
+
+They go when the page goes. With users, only the page that brought them has rights on them, and nobody gets rights on anything else that way. `archive` and `database` have `from`: a `.zip` or `.tar` becomes an archive at `to_path`, a dump or an SQLite file a database. No statement of a dump is run.
+
 ## Answers
 
 Each `Say` has the `id` of its question. An answer can come in several parts; the last one has `end`. Answers to different questions come in any order. With `id` 0 the service speaks by itself.

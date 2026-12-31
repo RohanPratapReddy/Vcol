@@ -2989,6 +2989,7 @@ static int vak_place(const char *tmp, const char *file, char *err, size_t errlen
     vak_unlink(tmp);
     return rc;
 }
+static int vaf_create(const char *src, const char *file, const VacPack *o, VacReport *report, char *err, size_t errlen);
 int vac_create(const char *dir, const char *file, const VacPack *o, VacReport *report, char *err, size_t errlen) {
     VU_ERR;
     V9Stat st;
@@ -2997,7 +2998,7 @@ int vac_create(const char *dir, const char *file, const VacPack *o, VacReport *r
     if (o && o->flags & VAC_FEC) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "an archive cannot have repair bytes yet");
     if (!vak_lstat(file, &st)) return vu_fail(err, errlen, VU_E_EXISTS, "%s: there already", file);
     if (v9_stat(dir, &st)) return vu_fail(err, errlen, sys_classify(errno), "%s: %s", dir, sys_strerror(errno));
-    if (!V9_ISDIR(st.st_mode)) return vu_fail(err, errlen, VU_E_ARG, "%s: this is no folder", dir);
+    if (!V9_ISDIR(st.st_mode)) return vaf_create(dir, file, o, report, err, errlen);      /* a .zip or .tar */
     char *tmp = tmp_name(file, "new"), *in = vac_join(dir, "");
     if (sys_is_link(dir)) { char *t = vac_join(dir, "."); free(in); in = t; }      /* the folder it leads to */
     int rc = vak_make(tmp, in, NULL, o, report, err, errlen);
@@ -3655,3 +3656,4 @@ int vac_get(Vac *a, const char *const *paths, uint64_t n, const char *dir, const
     return rc;
 }
 #endif
+#include "foreign.c"

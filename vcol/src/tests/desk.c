@@ -4,10 +4,13 @@
 #include "../backend/utils/app/desk.h"
 #include "../backend/utils/users/ucred.h"
 #include "../backend/utils/seal/seal.h"
+#ifndef _WIN32                                                        /* there vcol.h has threads of its own */
 #include <pthread.h>
-#ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#define setenv(name, value, over) _putenv_s(name, value)
+#define realpath(path, out) _fullpath(out, path, 0)
 #endif
 static char e[1000], dir[600]; static int checks, bad;
 #define OK(c, ...) do { checks++; if (!(c)) { bad++; printf("NO line %d: ", __LINE__); printf(__VA_ARGS__); printf(" [%s]\n", e); } } while (0)

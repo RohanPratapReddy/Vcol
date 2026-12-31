@@ -34,6 +34,13 @@ static int wu_pack(WuAsk *q, WJBuf *out) {                            /* at: the
 static int wu_arc(WuAsk *q, WJBuf *out) {
     static const char reads[] = " list info find grep read stat test unpack ", changes[] = " put move remove clean repack ";
     if (wu_is(q, "pack")) return wu_pack(q, out);
+    if (wu_is(q, "from")) {                                           /* a .zip or .tar as an archive of ours */
+        char *from = NULL, *to = NULL; VacPack p; VacReport r; memset(&p, 0, sizeof p); memset(&r, 0, sizeof r); p.go = wu_go; p.who = q; int no = wu_own(q, RG_SELECT, WU_THERE, &from); if (!no) no = wu_other(q, RG_CREATE, WU_NEW, &to);
+        if (!no && !wap_ends(q->to, ".vcol")) no = vu_fail(WU_ERR(q), VU_E_ARG, "the name has to end with .vcol");
+        if (!no && !(no = vac_create(from, to, &p, &r, WU_ERR(q)))) ap_report(out, &r);
+        if (no) { char *d = from ? vu_dir_of(from) : NULL; if (d) { vso_hide(q->err, d); free(d); } }
+        vac_report_free(&r); free(from); free(to); return no;
+    }
     char *path = NULL, *other = NULL, *dir = NULL, *made = NULL; const int is = wu_is(q, "is"), change = wu_in(changes, q->what), put = wu_is(q, "put"); int rc; char e[300];
     if (!is && !change && !wu_in(reads, q->what)) return wu_unknown(q);
     if ((rc = wu_own(q, change ? WU_CHANGE : RG_SELECT, WU_THERE, &path))) return rc;

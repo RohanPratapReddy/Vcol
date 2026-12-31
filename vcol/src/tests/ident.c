@@ -10,6 +10,11 @@
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define mkdir(path, mode) _mkdir(path)
+#define setenv(name, value, over) _putenv_s(name, value)
+#endif
 static int all, bad, safe; static char dir[600], er[900];
 #define IS(x, ...) do { all++; if (!(x)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" (%s)\n", er); fflush(stdout); } } while (0)
 #define OK(x) do { er[0] = 0; const int rc_ = (x); IS(!rc_, "%s: %d", #x, rc_); } while (0)

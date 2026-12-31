@@ -8,10 +8,11 @@
 typedef struct { uint64_t folder, user; char *rel; } WuAs;
 typedef struct WuState WuState;
 struct WuState { pthread_mutex_t mu; WuAs as[WU_ASMANY]; uint32_t next; char *sums_of; uint64_t sums_at, sums[5];
-    struct WhbKnown *known; uint32_t nknown; struct WhbHeld *held; uint64_t holds; };      /* places.c */
-static void whb_state_free(WuState *s); static void whb_lend(const WuAsk *q, const char *path);      /* of one connection; its two threads share it */
-static WuState *wu_state_new(void) { WuState *s = (WuState *)edit_xcalloc(sizeof *s); pthread_mutex_init(&s->mu, NULL); return s; }
-static void wu_state_free(WuState *s) { if (!s) return; for (int k = 0; k < WU_ASMANY; k++) free(s->as[k].rel); free(s->sums_of); whb_state_free(s); pthread_mutex_destroy(&s->mu); free(s); }
+    struct WhbKnown *known; uint32_t nknown; struct WhbHeld *held; uint64_t holds;
+    pthread_mutex_t dmu; char *drops; struct WdrOne *drop; uint32_t ndrop; struct WdrFile *coming; };      /* places.c */
+static void whb_state_free(WuState *s); static void wdr_state_free(WuState *s); static void whb_lend(const WuAsk *q, const char *path);      /* of one connection; its two threads share it */
+static WuState *wu_state_new(void) { WuState *s = (WuState *)edit_xcalloc(sizeof *s); pthread_mutex_init(&s->mu, NULL); pthread_mutex_init(&s->dmu, NULL); return s; }
+static void wu_state_free(WuState *s) { if (!s) return; for (int k = 0; k < WU_ASMANY; k++) free(s->as[k].rel); free(s->sums_of); whb_state_free(s); wdr_state_free(s); pthread_mutex_destroy(&s->mu); pthread_mutex_destroy(&s->dmu); free(s); }
 static uint64_t wu_as(const WuAsk *q, int set, uint64_t user) {       /* set: 1 it becomes user, 0: who is it */
     WuState *s = q->state; uint64_t was = 0; int at = -1; pthread_mutex_lock(&s->mu);
     for (int k = 0; k < WU_ASMANY; k++) if (s->as[k].rel && s->as[k].folder == q->folder && !strcmp(s->as[k].rel, q->rel)) { at = k; was = s->as[k].user; }
@@ -207,6 +208,7 @@ static void wap_mounts_end(Wap *a) {
     while (l) { struct WapMount *m = l; l = m->next; wu_mount_free(m); }      /* everything is written then */
 }
 static int wu_mount(WuAsk *q, const char *path) {
+    if (q->to_folder >= q->a->nfolder) return vu_fail(WU_ERR(q), VU_E_ARG, "which folder?");
     char *dir = NULL, e[300]; uint64_t own, user; Vfs *v = NULL; int both, rc = q->user && !q->manage ? vu_fail(WU_ERR(q), VU_E_PERM, "a folder of this computer is made by the account of this service: only who may manage the users does that") : wu_other(q, RG_ALL, WU_DIR, &dir); if (rc) return rc;
     if ((rc = wu_vfs_who(q, path, 0, &v, &own, &user, &both))) { free(dir); return rc; }
     struct WapMount *m = (struct WapMount *)edit_xcalloc(sizeof *m); WuPeople name = {NULL, 0, user, NULL, 0, NULL}; WJBuf none = {NULL, 0, 0}; name.b = &none; if (!vfs_as(v, VFS_ADMIN, e, sizeof e)) (void)vfs_principals(v, wu_person, &name, e, sizeof e);

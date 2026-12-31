@@ -53,6 +53,7 @@ static int dta_take(VcolData *v, uint64_t size, char *err, size_t errlen) {     
     free(own); v->source = vu_dup(v->path, strlen(v->path)); v->loose = 1; return VU_OK;
 }
 #include "editor/editor.c"
+#include "editor/find.c"
 
 typedef void (*DtaSeen)(const char *dir, const char *name, void *who);
 #ifdef _WIN32
@@ -188,7 +189,7 @@ static int dta_state(VcolData *v, WJBuf *o, char *err, size_t errlen) {
     if (v->format == DTA_CSV || v->format == DTA_EXCEL) vu_f(o, ",\"header\":%s", v->header ? "true" : "false");
     if (v->as) vu_f(o, ",\"as\":\"%s\"", v->as);
     if (v->format == DTA_EXCEL) { const XlBook *b = &v->book; vu_s(o, ",\"sheet\":"); vu_q(o, v->sheet < b->n ? b->s[v->sheet].name : ""); vu_s(o, ",\"sheets\":["); int any = 0; for (uint32_t k = 0; k < b->n; k++) if (b->s[k].grid) { if (any++) vu_s(o, ","); vu_q(o, b->s[k].name); } vu_s(o, "]"); }
-    vu_s(o, "}"); return VU_OK;
+    vu_s(o, ",\"finds\":true}"); return VU_OK;
 }
 static int dta_rows(VcolData *v, LpOpt *q, WJBuf *o) {
     char *err = q->err; const size_t errlen = q->errlen; const uint64_t at = (uint64_t)lp_in(q, q->x, "at", 0, 0, INT64_MAX); uint64_t n = (uint64_t)lp_in(q, q->x, "count", 100, 0, 10000); const DtaForm *f = v->now; if (q->rc) return q->rc;
@@ -202,12 +203,12 @@ static int dta_rows(VcolData *v, LpOpt *q, WJBuf *o) {
 }
 int vcol_data(VcolData *v, const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
     VU_ERR; if (!v || !ask || !out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    enum { DTJ_STATE, DTJ_ROWS, DTJ_LEFT, DTJ_CHECK, DTJ_CHANGE, DTJ_COLUMN, DTJ_UNDO, DTJ_REDO, DTJ_SAVE, DTJ_ALL };
-    static const struct { const char *name, *with; } job[DTJ_ALL] = {{"state", " do "}, {"rows", " do at count "}, {"left", " do "}, {"check", " do "}, {"change", " do cells add remove "}, {"column", " do add drop rename to "}, {"undo", " do "}, {"redo", " do "}, {"save", " do path backup replace links anyway "}};
-    LpOpt q; const uint64_t had = out->n; int k = 0, rc = lp_open(&q, ask, n, " do at count cells add remove drop rename to path backup replace links anyway ", err, errlen); const char *what = rc ? NULL : lp_text(&q, "do");
+    enum { DTJ_STATE, DTJ_ROWS, DTJ_LEFT, DTJ_FIND, DTJ_CHECK, DTJ_CHANGE, DTJ_COLUMN, DTJ_UNDO, DTJ_REDO, DTJ_REPLACE, DTJ_SAVE, DTJ_ALL };
+    static const struct { const char *name, *with; } job[DTJ_ALL] = {{"state", " do "}, {"rows", " do at count "}, {"left", " do "}, {"find", " do find case from back "}, {"check", " do "}, {"change", " do cells add remove typed "}, {"column", " do add drop rename to "}, {"undo", " do "}, {"redo", " do "}, {"replace", " do find with case column "}, {"save", " do path backup replace links anyway "}};
+    LpOpt q; const uint64_t had = out->n; uint64_t cells = 0, wrong = 0; int k = 0, rc = lp_open(&q, ask, n, " do at count cells add remove typed find case from back with column drop rename to path backup replace links anyway ", err, errlen); const char *what = rc ? NULL : lp_text(&q, "do");
     if (!rc && !(rc = q.rc)) {
         while (what && k < DTJ_ALL && strcmp(what, job[k].name)) k++;
-        if (!what || k == DTJ_ALL) rc = lp_bad(&q, "do", "state, rows, left, check, change, column, undo, redo or save"); else rc = lp_known(&q, q.x, job[k].with);
+        if (!what || k == DTJ_ALL) rc = lp_bad(&q, "do", "state, rows, left, find, check, change, column, undo, redo, replace or save"); else rc = lp_known(&q, q.x, job[k].with);
         if (!rc && k >= DTJ_CHANGE) rc = dta_sync(v, err, errlen);
         if (!rc && k >= DTJ_CHECK && k != DTJ_UNDO && k != DTJ_REDO) rc = dta_sound(v, err, errlen);
         if (!rc && k >= DTJ_CHANGE && k < DTJ_SAVE && !v->change) rc = vu_fail(err, errlen, VU_E_PERM, "%s", v->why);
@@ -215,6 +216,8 @@ int vcol_data(VcolData *v, const char *ask, uint64_t n, WJBuf *out, char *err, s
         if (!rc) switch (k) {
             case DTJ_ROWS: rc = dta_rows(v, &q, out); break;
             case DTJ_LEFT: { char *top = NULL; DtaLeft l = {out, 0}; if (!(rc = dta_home(&top, err, errlen))) { vu_s(out, "["); dta_each(top, dta_left_one, &l); vu_s(out, "]"); } free(top); break; }
+            case DTJ_FIND: rc = dta_finds(v, &q, out); break;
+            case DTJ_REPLACE: rc = dta_replace(v, &q, &cells, &wrong); break;
             case DTJ_CHECK: rc = dta_check(v, out, err, errlen); break;
             case DTJ_CHANGE: rc = dta_change(v, &q); break;
             case DTJ_COLUMN: rc = dta_column(v, &q); break;
@@ -224,7 +227,8 @@ int vcol_data(VcolData *v, const char *ask, uint64_t n, WJBuf *out, char *err, s
             default: break;
         }
         if (k >= DTJ_CHANGE) dta_note(v);
-        if (!rc && k != DTJ_ROWS && k != DTJ_LEFT && k != DTJ_CHECK) rc = dta_state(v, out, err, errlen);
+        if (!rc && k != DTJ_ROWS && k != DTJ_LEFT && k != DTJ_CHECK && k != DTJ_FIND) rc = dta_state(v, out, err, errlen);
+        if (!rc && k == DTJ_REPLACE) { out->n--; vu_f(out, ",\"cells\":%llu,\"wrong\":%llu}", VU_U(cells), VU_U(wrong)); }
     }
     if (rc) out->n = had;
     lp_close(&q); return rc;

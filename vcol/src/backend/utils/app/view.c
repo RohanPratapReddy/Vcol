@@ -35,8 +35,8 @@ static int wap_of_vcol(const char *name) { return strstr(name, ".vcol") || strst
 static int wap_view_file(Wap *a, const char *text, uint64_t folder, const char *rel, uint32_t need, int make, char **path, char *err, size_t errlen) {
     V9Stat st; uint32_t whole = 0; int rc; *path = NULL;
     if (folder >= WAP_FAR) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "files on servers are not opened this way: get the file first");
-    if (folder >= a->nfolder || !rel || !*rel) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
-    if ((rc = vso_path(a->folder[folder].root, rel, strlen(rel), 1, path, err, errlen))) return rc;
+    const char *root = rel && *rel ? wap_root_of(a, folder, rel) : NULL; if (!root) return vu_fail(err, errlen, VU_E_ARG, "a broken question");
+    if ((rc = vso_path(root, rel, strlen(rel), 1, path, err, errlen))) return rc;
     const int is = !v9_stat(*path, &st);
     if (!wap_viewable(wap_tail(rel)) || strstr(rel, ".take-")) rc = vu_fail(err, errlen, VU_E_PERM, "this file is not shown here");
     else if (is && !V9_ISREG(st.st_mode)) rc = vu_fail(err, errlen, VU_E_ARG, "%s: this is no file", rel);
@@ -274,7 +274,7 @@ static int wap_view(WapConn *c, uint64_t id, uint32_t kind, const uint8_t *p, ui
     if (kind != 33 && kind != 36 && kind != 38 && !(kind == 35 && wapx_what(pb_in(p, n)) == WAPX_GIT) && c->a->o->users && !c->now.manage) return vu_fail(err, errlen, VU_E_PERM, "other programs run as the account of this service: only who may manage the users starts them");
     wap_views(c);
     WapSide *s = &c->views->side[kind == 36 ? wu_long(pb_in(p, n)) ? 7 : 6 : kind == 38 ? 5 : kind == 35 ? wapx_side(pb_in(p, n)) : kind == 34]; const char *text = wap_text_of(c); int rc = VU_OK;
-    WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = text ? vu_dup(text, strlen(text)) : NULL; if (c->a->o->users) { j->user = c->user; j->manage = c->now.manage; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
+    WapAsked *j = (WapAsked *)edit_xcalloc(sizeof *j); j->id = id; j->n = n; j->p = (uint8_t *)edit_xmalloc((size_t)n + 1); if (n) memcpy(j->p, p, (size_t)n); j->text = wdr_text(c, text); if (c->a->o->users) { j->user = c->user; j->manage = c->now.manage; j->name = vu_dup(c->now.name, strlen(c->now.name)); } j->save = kind == 34 || (kind == 33 && wap_side_saves(pb_in(p, n)));
     pthread_mutex_lock(&s->mu);
     if (s->n >= WAP_JOBS) rc = vu_fail(err, errlen, VU_E_LIMIT, "too many questions wait already");
     else if (!s->on && pthread_create(&s->t, NULL, wap_side_run, s)) rc = vu_fail(err, errlen, VU_E_FULL, "no more threads");

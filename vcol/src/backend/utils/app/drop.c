@@ -1,0 +1,53 @@
+/* drop.c: part of app.c. Files that a page gets from the computer of the person (dropped on it, or chosen there) and brings here, so that all that looks into files finds them: Use of "drop" (use/bring.c).
+ *
+ * They lie in a private folder in the cache of this account, which is folder WAP_DROP for the pages and in no list of folders. Below it is one folder for each time something was brought, with a name of 128 random
+ * bits: only the page that brought it hears that name, and who knows it may do everything with what is in there. It goes when the page goes; what a killed service left goes when the next one makes such a folder */
+#define WAP_DROP 900
+static pthread_mutex_t wdr_mu = PTHREAD_MUTEX_INITIALIZER;
+static void wap_sweep(const char *dir, int deep);
+static int wdr_id(const char *rel) { return rel && strspn(rel, "0123456789abcdef") == 32 && rel[32] == '/' && rel[33]; }
+/* the folder behind a number; NULL: there is none, or this name is not one for it */
+static const char *wap_root_of(const struct Wap *a, uint64_t folder, const char *rel) {
+    if (folder == WAP_DROP) return wdr_id(rel) ? __atomic_load_n(&a->drop, __ATOMIC_ACQUIRE) : NULL;
+    return folder < a->nfolder ? a->folder[folder].root : NULL;
+}
+static int wdr_in(const char *root, const char *path, const char **rel) { const size_t n = root ? strlen(root) : 0; if (!n || strncmp(path, root, n) || (path[n] != '/' && path[n] != '\\')) return 0; *rel = path + n + 1; return 1; }
+static void wdr_old(const char *top) {                                /* folders of services that are gone: nobody holds their lock */
+    char **name = NULL; const int64_t n = sys_names(top, &name);
+    for (int64_t k = 0; k < n; k++) {
+        if (strlen(name[k]) == 16 && strspn(name[k], "0123456789abcdef") == 16) {
+            char *dir = vu_path(top, name[k]), *lock = vu_path(dir, "lock"); V9Stat st; int dead = 0; const int fd = v9_open(lock, (O_RDWR | O_CLOEXEC) | O_BINARY);
+            if (fd >= 0) { if (!VCOL_FLOCK(fd, 1, "drop")) { dead = 1; VCOL_FUNLOCK(fd); } v9_close_fd(fd); }
+            else if (!sys_is_link(dir) && !v9_stat(dir, &st) && V9_ISDIR(st.st_mode)) dead = time(NULL) - st.st_mtime > 86400;      /* killed before it had a lock; a new one gets it in a moment */
+            if (dead) wap_sweep(dir, 80);
+            free(dir); free(lock);
+        }
+        free(name[k]);
+    }
+    if (n >= 0) free(name);
+}
+static int wdr_home(struct Wap *a, char *err, size_t errlen) {
+    int rc = VU_OK; pthread_mutex_lock(&wdr_mu);
+    if (!a->drop) {
+        char *c = NULL, *top = NULL, *dir = NULL, id[17], full[PATH_MAX]; uint8_t r[8];
+        if (!(rc = vos_dir(VOS_CACHE, 1, &c, err, errlen))) {
+            top = vu_path(c, "drop"); if (v9_mkdir_own(top) && errno != EEXIST) rc = vu_fail(err, errlen, VU_E_IO, "there is no place for files from this page: %s", strerror(errno));
+            if (!rc) { wdr_old(top); if (v9_random_bytes(r, 8)) rc = vu_fail(err, errlen, VU_E_IO, "no random bytes"); }
+            if (!rc) { for (int k = 0; k < 8; k++) snprintf(id + 2 * k, 3, "%02x", r[k]); dir = vu_path(top, id); if (v9_mkdir_own(dir) || !v9_realpath(dir, full)) rc = vu_fail(err, errlen, VU_E_IO, "there is no place for files from this page: %s", strerror(errno)); }
+            if (!rc) {
+#ifdef _WIN32
+                for (char *p = full; *p; p++) if (*p == '\\') *p = '/';
+#endif
+                char *lock = vu_path(full, "lock"); a->drop_lock = v9_open(lock, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600); free(lock);
+                if (a->drop_lock < 0 || VCOL_FLOCK(a->drop_lock, 1, "drop")) { rc = vu_fail(err, errlen, VU_E_IO, "there is no place for files from this page"); if (a->drop_lock >= 0) v9_close_fd(a->drop_lock); a->drop_lock = -1; wap_sweep(full, 1); }
+                else __atomic_store_n(&a->drop, vu_dup(full, strlen(full)), __ATOMIC_RELEASE);
+            }
+        }
+        free(c); free(top); free(dir);
+    }
+    pthread_mutex_unlock(&wdr_mu); return rc;
+}
+static void wdr_end(struct Wap *a) {                                  /* the service ends, and nobody asks any more */
+    if (!a->drop) return;
+    VCOL_FUNLOCK(a->drop_lock); v9_close_fd(a->drop_lock); wap_sweep(a->drop, 80); free(a->drop); a->drop = NULL;
+}

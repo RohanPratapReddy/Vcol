@@ -282,6 +282,7 @@ static const CCmd c_cmds[] = {
     {"archive", "Archives", "FILE [WHAT ...]", "a whole folder as one small file, read and changed while it stays packed", "pack FOLDER, unpack FOLDER [PATH...], list [PATH], find PATTERN, grep TEXT [PATH], cat PATH...,\n"
         "put FROM [PATH], rm PATH..., mv OLD NEW, info, test, clean, repack [NEW]\n\n"
         "  vcol archive docs.vcol pack docs                    every file comes back byte for byte; that is proved before the file is there\n"
+        "  vcol archive old.vcol pack old.zip                  what is in a .zip, .tar, .tar.gz or .tar.zst\n"
         "  vcol archive docs.vcol cat notes/plan.md            only what it needs is unpacked\n"
         "  vcol archive docs.vcol find \"**/*.md\"              * stays in one folder, ** does not\n"
         "  vcol archive docs.vcol put plan.md notes/plan.md    adds or replaces; put - PATH reads standard input\n"

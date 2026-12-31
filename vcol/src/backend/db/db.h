@@ -189,7 +189,7 @@ typedef struct {
                                                  * of others and from encrypted plain files. Its keys, checks and defaults go along where they still hold, else the report names them */
     int replace;                                /* export: a file of that name is replaced when the dump is whole; a folder never */
 } VdbConvert;
-/* a dump into a database file: SQL text of pg_dump, mysqldump or sqlite3 (.dump), a folder or .bson file of mongodump, JSON lines of mongoexport, a Redis append-only file.
+/* a dump into a database file: SQL text of pg_dump, mysqldump or sqlite3 (.dump), a database file of SQLite itself, a folder or .bson file of mongodump, JSON lines of mongoexport, a Redis append-only file.
  * dst: a new file, or one that exists and gets further databases. All of it, or nothing. No statement of a dump is ever run.
  * report: JSON; statements that were left out go to dst.import/other.sql, word for word */
 int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen);

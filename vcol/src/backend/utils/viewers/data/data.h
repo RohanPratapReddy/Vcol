@@ -21,6 +21,9 @@ void vcol_data_close(VcolData *v);                                    /* the pri
  *   rows     at count                  {"at","rows":[[..]]}: for a terminal; at most 10000
  *   change   cells:[{"row","column","value"}] add:[{column:value}] remove:[row]       all of them or none, undone together. Rows count from 0 and are those before the change, in all three. A value that the type of the column
  *                                      cannot hold, but the format can, gives the column a wider type (text; JSON in a JSON file). Bytes of Parquet are given in base64
+ *            typed:true: a text for a column of numbers or of true and false is read as one, as a person writes it into a cell (in CSV and Excel it is always so)
+ *   find     find case from:{"row","column"} back      {"row","column","name"} of the next cell with this text, from that cell on (back: before it), or null. "next":{"row","column"} with row null: go on there, one call looks for about a second
+ *   replace  find with case column     in all cells, or one column. The state, with "cells" (changed) and "wrong" (those whose new text would not fit the type of the column, or that have a formula: they stay)
  *   column   add | drop | rename to    another column at the end, one less, another name. Not in Excel and Parquet
  *   check                              {"cells","added","removed","wrong":[{"row","column","why"}]}: what would be saved, and what the format cannot hold (at most 100). 
  *   left                               [{"path","table","since"}]: changes that were never saved because the program was killed, for 30 days: the table can be looked at and exported

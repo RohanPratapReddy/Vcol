@@ -15,6 +15,14 @@ $ vcol archive docs.vcol pack docs
 
 Every file comes back byte for byte; that is tried before the archive gets its name. Similar files are packed together, and packed files such as `.zip`, `.docx` and `.png` are opened and packed better where that can be undone exactly. Owners and other attributes are kept with `--owners` and `--xattr`.
 
+A `.zip`, `.tar`, `.tar.gz` or `.tar.zst` of another program can stand in place of the folder:
+
+```bash
+vcol archive old.vcol pack old.zip
+```
+
+Links and names that lead out of the archive, protected entries and damaged ones are left out, and the answer names them. `.7z`, `.rar`, `.xz` and `.bz2` are not read: unpack them first.
+
 ## Reading single files
 
 ```bash

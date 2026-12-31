@@ -1,5 +1,5 @@
 """What the pages of the five uses ask (Use 36, Term 37), over the real connection. app_use.py VCOL [TEST ..]"""
-import math, sys
+import glob, math, sys
 from app import *
 import app
 
@@ -785,6 +785,25 @@ def users(d):                            # with a file of users: nobody gets by 
     seen = Use(r, "places", "")("files")["files"]
     assert [sorted(f) for f in seen] == [sorted(["folder", "path", "what", "size", "mtime", "versions", "changed"])] and seen[0]["path"] == "b.vcol", seen
     assert Use(r, "places", "")("find", text="zebra")["hits"] == []
+    # what a page brings is for that page alone, and opens nothing else
+    k = Use(r, "drop")("begin", name="mine.csv", size=6)
+    t = Use(r, "drop", k["path"], 900)
+    t("part", at=0, data=b"a\nzeb\n")
+    t("end")
+    assert Use(r, "file", k["path"], 900)("read", bytes_=True) == b"a\nzeb\n"
+    for w in (q,):                                                     # boss may do all with every file
+        refused(Use(w, "file", k["path"], 900), "read", bytes_=True)
+    for w in (Use(r, "places", "", 900), Use(r, "places", k["path"], 900)):
+        assert [f["path"] for f in w("files")["files"]] == ["b.vcol"] and w("find", text="zebra")["hits"] == []
+    refused(t, "keep", to="own/taken.csv")
+    refused(Use(r, "file", "own/mine.txt"), "read", bytes_=True)
+    r.ask(33, (1, 1), (2, 1), (3, 900), (4, k["path"]))
+    k = Use(q, "drop")("begin", name="b.txt", size=1)
+    t = Use(q, "drop", k["path"], 900)
+    t("part", at=0, data=b"b")
+    t("end")
+    t("keep", to="own/taken.txt")
+    refused(t, "keep", to="closed/taken.txt")
     Use(q, "seal", "own/k.key")("keygen", to="own/k.pub")
     Use(q, "archive", "own/z.vcol")("pack", to="own")                  # a right on something in a folder is none on the whole of it
     Use(q, "archive", "own/z.vcol")("unpack", to="own/again")
@@ -1050,11 +1069,218 @@ def terminal(d):                         # vcol tui in a page
     s.end()
 
 
+def drop(d):                             # files from the computer of the person: brought here, opened by everything that opens files, kept, and gone with the page
+    import io, sqlite3, zipfile
+
+    def until(f, wait=20):
+        end = time.monotonic() + wait
+        while not f() and time.monotonic() < end:
+            time.sleep(0.05)
+        assert f()
+    cache = os.path.join(d, "cache")
+    s, p, at = begin(d, env={"VCOL_CACHE_DIR": cache})
+    left = lambda: [x for x in glob.glob(os.path.join(cache, "drop", "*", "*")) if not x.endswith("lock")]
+
+    def bring(q, name, b, to=None, part=1 << 20):
+        a = Use(q, "drop")("begin", name=name, size=len(b), **({"in": to} if to else {}))
+        assert a["folder"] == 900 and a["path"] == a["in"] + "/" + name and re.fullmatch("[0-9a-f]{32}", a["in"]), a
+        f = Use(q, "drop", a["path"], 900)
+        for k in range(0, len(b), part):
+            assert f("part", at=k, data=b[k:k + part])["got"] == min(k + part, len(b))
+        return a, f("end")
+    m = Use(p, "drop")("limits")
+    assert m["file"] == 16 << 30 and m["all"] == 32 << 30 and m["files"] == 20000 and m["part"] == 1 << 20 and m["free"] > 0, m
+    big = os.urandom((2 << 20) + 77)
+    a, e = bring(p, "photos/x/big.bin", big)
+    assert e["size"] == len(big) and e["is"] == "file", e
+    here = a["in"]
+    assert Use(p, "file", a["path"], 900)("read", bytes_=True) == big and len(left()) == 1
+    _, e = bring(p, "photos/none.txt", b"", to=here)
+    assert e["size"] == 0
+    _, e = bring(p, "n.md", b"# Hi\n\nfind the needle\n", to=here)
+    assert e["is"] == "file" and e["kind"] == "markdown", e
+    # what goes wrong: order, sizes, names
+    f = Use(p, "drop")
+    b = f("begin", name="w.txt", size=6, **{"in": here})
+    w = Use(p, "drop", b["path"], 900)
+    refused(w, "part", at=3, data=b"def")
+    refused(w, "end")
+    refused(w, "keep", to="w.txt")
+    w("part", at=0, data=b"abc")
+    w("part", at=0, data=b"abc")
+    refused(w, "part", at=3, data=b"defg")
+    assert w("part", at=3, data=b"def")["got"] == 6 and w("end")["size"] == 6
+    refused(w, "part", at=0, data=b"x")
+    for name in ("../x", "/etc/x", "a/../../x", "a\\b", "", "s.key", "w.txt", "w.txt/y"):
+        assert d not in str(refused(f, "begin", name=name, size=1, **{"in": here})), name
+    refused(f, "begin", name="x", size=(16 << 30) + 1)
+    refused(f, "begin", name="x", size=-1)
+    refused(f, "begin", name="x", size=1, **{"in": "0" * 32})
+    for path in (here, here + "/../lock", "lock", "../x", here + "/../../x"):
+        refused(Use(p, "file", path, 900), "read", bytes_=True)
+    assert [(x["in"], x["files"]) for x in f("list")] == [(here, 4)]
+    # what is it?
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as x:
+        x.writestr("a/b.txt", b"in the box")
+        x.writestr("../bad.txt", b"no")
+    db = os.path.join(d, "one.db")
+    c = sqlite3.connect(db)
+    c.execute("create table people(id integer primary key, name text)")
+    c.executemany("insert into people values(?, ?)", [(k, "name %d" % k) for k in range(500)])
+    c.commit()
+    c.close()
+    subprocess.run([VCOL, "archive", os.path.join(d, "box.vcol"), "pack", at("")], check=True, capture_output=True)
+    raw = lambda n: open(os.path.join(d, n), "rb").read()
+    dump = b"CREATE TABLE t (id int primary key, n text);\nINSERT INTO t VALUES (1,'a'),(2,'b');\nCREATE VIEW v AS SELECT 1;\n"
+    table = b"id,name\n" + b"".join(b"%d,name %d\n" % (k, k) for k in range(5000))
+    has = {}
+    for name, b, is_ in (("z.zip", z.getvalue(), "zip"), ("one.db", raw("one.db"), "sqlite"), ("box.vcol", raw("box.vcol"), "vcol"), ("d.sql", dump, "dump"), ("t.csv", table, "table")):
+        has[name], e = bring(p, name, b, to=here)
+        assert e["is"] == is_, (name, e)
+    # a .zip as an archive, a database file and a dump as databases
+    r = Use(p, "archive", has["z.zip"]["path"], 900)("from", to="z.vcol")
+    assert r["files"] == 1 and [n["path"] for n in r["notes"]] == ["../bad.txt"], r
+    assert Use(p, "archive", "z.vcol")("read", name="a/b.txt", bytes_=True) == b"in the box"
+    refused(Use(p, "archive", has["z.zip"]["path"], 900), "from", to="z.vcol")
+    refused(Use(p, "archive", has["t.csv"]["path"], 900), "from", to="no.vcol")
+    r = Use(p, "database", has["one.db"]["path"], 900)("from", to="one.vcol")
+    assert [(t["table"], t["rows_written"]) for t in r["tables"]] == [("people", 500)], r
+    refused(Use(p, "database", has["d.sql"]["path"], 900), "from", to="d.vcol")      # it does not say where it is from
+    r = Use(p, "database", has["d.sql"]["path"], 900)("from", to="d.vcol", kind="postgres")
+    assert [(t["table"], t["rows_written"]) for t in r["tables"]] == [("t", 2)] and r["other_statements"] == 1, r
+    assert os.path.exists(at("d.vcol.import", "other.sql")) and not os.path.exists(at("one.vcol.import"))
+    assert d not in str(refused(Use(p, "database", has["t.csv"]["path"], 900), "from", to="no.vcol")) and not os.path.exists(at("no.vcol"))
+    import tarfile
+    t = io.BytesIO()
+    with tarfile.open(fileobj=t, mode="w:gz") as x:
+        i = tarfile.TarInfo("a/b.txt")
+        i.size = 10
+        x.addfile(i, io.BytesIO(b"in the tar"))
+    has["t.tar.gz"], e = bring(p, "t.tar.gz", t.getvalue(), to=here)
+    assert e["is"] == "tar" and Use(p, "archive", has["t.tar.gz"]["path"], 900)("from", to="tar.vcol")["files"] == 1
+    assert Use(p, "archive", "tar.vcol")("read", name="a/b.txt", bytes_=True) == b"in the tar"
+    # into the folder of what was brought, too
+    q = [(1, "archive"), (2, 900), (3, has["z.zip"]["path"]), (4, json.dumps({"do": "from"})), (5, 900), (6, here + "/z2.vcol")]
+    assert used(p.ask(36, *q))["files"] == 1 and Use(p, "archive", here + "/z2.vcol", 900)("read", name="a/b.txt", bytes_=True) == b"in the box"
+    # the viewers, the search, and a table
+    v = lambda do, *g: json.loads(one(one(p.ask(33, (2, do), *g)[-1], 10, b""), 2, b"null") or b"null")
+    st = v(1, (1, 1), (3, 900), (4, has["t.csv"]["path"]), (7, 1))
+    assert st["state"]["folder"] == 900 and st["state"]["path"] == has["t.csv"]["path"] and st["state"]["finds"], st
+    tab = lambda do, **o: v(2, (1, 1), (11, json.dumps({"do": do, **o})))
+    assert tab("find", find="NAME 4999") == {"row": 4999, "column": 1, "name": "name"} and tab("find", find="NAME 4999", case=True) is None
+    r = tab("replace", find="name", **{"with": "N"})
+    assert r["cells"] == 5000 and r["wrong"] == 0 and r["changed"], r
+    tab("save")
+    assert Use(p, "file", has["t.csv"]["path"], 900)("read", bytes_=True) == table.replace(b"name ", b"N ")
+    v(3, (1, 1), (7, 1))
+    # kept: a copy in a folder of the service
+    k = Use(p, "drop", has["t.csv"]["path"], 900)
+    n = k("keep", to="mine.csv")["bytes"]
+    assert n == os.path.getsize(at("mine.csv")) and open(at("mine.csv"), "rb").read() == table.replace(b"name ", b"N ")
+    refused(k, "keep", to="mine.csv")
+    k("keep", to="mine.csv", replace=True)
+    refused(k, "keep", to="mine.vcol")
+    refused(k, "keep", to="../out.csv")
+    k = Use(p, "drop", has["box.vcol"]["path"], 900)
+    assert k("keep", to="box2.vcol")["bytes"] == len(raw("box.vcol")) and subprocess.run([VCOL, "archive", at("box2.vcol"), "test"], capture_output=True).returncode == 0
+    assert Use(p, "file", has["box.vcol"]["path"], 900)("read", bytes_=True) == raw("box.vcol")
+    # another page: it has none of them in its list; closed, and gone with the page
+    q = Page(s, secret=p.secret)
+    assert Use(q, "drop")("list") == []
+    refused(Use(q, "drop"), "close", **{"in": here})
+    b, _ = bring(q, "b.txt", b"b")
+    assert len(left()) == 2
+    q.close()
+    until(lambda: len(left()) == 1)
+    f("close", **{"in": here})
+    assert left() == [] and f("list") == []
+    refused(Use(p, "file", a["path"], 900), "read", bytes_=True)
+    # a service that is killed leaves them; the next one takes them away
+    bring(p, "c.txt", b"c")
+    s.p.kill()
+    s.p.wait()
+    assert len(left()) == 1
+    s, p, at = begin(d, env={"VCOL_CACHE_DIR": cache})
+    Use(p, "drop")("limits")
+    assert left() == [] and len(glob.glob(os.path.join(cache, "drop", "*"))) == 1
+    bring(p, "c.txt", b"c")
+    s.end()
+    assert glob.glob(os.path.join(cache, "drop", "*")) == []
+
+
+def cells(d):                            # searching and replacing in the cells of a table that is a file of another program
+    s, p, at = begin(d)
+    put(at("t.csv"), "id,name,x\n1,Ärger ärger,1.5\n2,\"a,b\",2.5\n12,,3\n".encode())
+    put(at("j.json"), b'[{"n":1,"s":"1","b":true},{"n":21,"s":"x1","b":false}]')
+    v = lambda do, *g: json.loads(one(one(p.ask(33, (2, do), *g)[-1], 10, b""), 2, b"null") or b"null")
+    tab = lambda no, do, **o: v(2, (1, no), (11, json.dumps({"do": do, **o})))
+    v(1, (1, 1), (3, 0), (4, "t.csv"), (7, 1))
+    spot = lambda a: a and (a["row"], a["column"])
+    assert spot(tab(1, "find", find="2")) == (1, 0), tab(1, "find", find="2")
+    assert spot(tab(1, "find", find="2", **{"from": {"row": 1, "column": 1}})) == (1, 2)
+    assert spot(tab(1, "find", find="2", **{"from": {"row": 2, "column": 0}})) == (2, 0) and tab(1, "find", find="2", **{"from": {"row": 2, "column": 1}}) is None
+    assert spot(tab(1, "find", find="2", back=True)) == (2, 0) and spot(tab(1, "find", find="2", back=True, **{"from": {"row": 2, "column": 0}})) == (1, 2)
+    assert tab(1, "find", find="2", back=True, **{"from": {"row": 1, "column": 0}}) is None and spot(tab(1, "find", find="ÄRGER")) == (0, 1)
+    for o in ({"find": ""}, {"find": "x", "from": 3}, {"find": "x", "from": {"row": 0, "column": 9}}, {"find": "x", "with": "y"}, {}):
+        refused(tab, 1, "find", **o)
+    r = tab(1, "replace", find="ärger", **{"with": "Öl"})
+    assert (r["cells"], r["wrong"]) == (1, 0), r
+    r = tab(1, "replace", find="2", column="id", **{"with": "x"})
+    assert (r["cells"], r["wrong"]) == (0, 2), r
+    r = tab(1, "replace", find="2", column=0, **{"with": "7"})
+    assert (r["cells"], r["wrong"]) == (2, 0), r
+    tab(1, "save")
+    assert open(at("t.csv"), encoding="utf-8").read() == "id,name,x\n1,Öl Öl,1.5\n7,\"a,b\",2.5\n17,,3\n"
+    tab(1, "undo")
+    tab(1, "undo")
+    tab(1, "save")
+    assert "Ärger ärger" in open(at("t.csv"), encoding="utf-8").read() and "\n12," in open(at("t.csv"), encoding="utf-8").read()
+    v(1, (1, 2), (3, 0), (4, "j.json"), (7, 1))
+    tab(2, "change", typed=True, cells=[{"row": r, "column": c, "value": x} for r, c, x in ((0, "n", "42"), (0, "s", "42"), (1, "b", "true"))])
+    r = tab(2, "replace", find="1", **{"with": "3"})
+    assert (r["cells"], r["wrong"]) == (2, 0), r
+    r = tab(2, "replace", find="true", **{"with": "maybe"})
+    assert (r["cells"], r["wrong"]) == (0, 2), r
+    tab(2, "save")
+    assert json.load(open(at("j.json"))) == [{"n": 42, "s": "42", "b": True}, {"n": 23, "s": "x3", "b": True}]
+    tab(2, "change", typed=True, cells=[{"row": 0, "column": "n", "value": "none"}])      # JSON takes a text everywhere
+    tab(2, "save")
+    assert json.load(open(at("j.json")))[0]["n"] == "none"
+    # a sheet of Excel: the text and the number are changed, the file stays one that is read
+    subprocess.run([VCOL, "import", at("t.csv"), os.path.join(d, "t.vcol")], check=True, capture_output=True)
+    subprocess.run([VCOL, "export", os.path.join(d, "t.vcol"), at("t.xlsx")], check=True, capture_output=True)
+    v(1, (1, 4), (3, 0), (4, "t.xlsx"), (7, 1))
+    assert spot(tab(4, "find", find="a,B")) == (1, 1)
+    r = tab(4, "replace", find="12", **{"with": "13"})
+    assert (r["cells"], r["wrong"]) == (1, 0), r
+    r = tab(4, "replace", find="ä", **{"with": "y" * 20000})           # a cell of Excel has room for 32767 characters: it stays, the others are changed
+    assert (r["cells"], r["wrong"]) == (0, 1) and spot(tab(4, "find", find="ärger")) == (0, 1), r
+    assert tab(4, "replace", find="a,b", **{"with": "<&>"})["cells"] == 1
+    tab(4, "save")
+    v(3, (1, 4), (7, 1))
+    v(1, (1, 4), (3, 0), (4, "t.xlsx"), (7, 1))
+    assert spot(tab(4, "find", find="13")) == (2, 0) and spot(tab(4, "find", find="<&>")) == (1, 1)
+    # many rows: the last one is found, and one question never takes long
+    put(at("m.csv"), b"id,name\n" + b"".join(b"%d,name %d\n" % (k, k) for k in range(400000)))
+    v(1, (1, 3), (3, 0), (4, "m.csv"), (7, 1))
+    ask, a, turns = {}, {"row": None, "next": None}, 0
+    while a and a["row"] is None:
+        t = time.monotonic()
+        a = tab(3, "find", find="NAME 399999", **ask)
+        assert time.monotonic() - t < 10 and turns < 60
+        ask, turns = {"from": a.get("next")}, turns + 1
+    assert spot(a) == (399999, 1)
+    r = tab(3, "replace", find="name 39", **{"with": "N"})
+    assert r["cells"] == 11111, r
+    s.end()
+
+
 def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, tools, terminal)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, tools, terminal, drop, cells)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

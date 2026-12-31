@@ -107,6 +107,8 @@ message Extern { uint32 program = 1; uint32 do = 2; uint32 folder = 3; string pa
 // service puts those in, and refuses them here. folder, path: the file; to_folder, to_path: a second one; data: bytes that come in. Done.json, or for bytes: Bytes with size and data, then Done, value: how many. Progress; Cancel ends it.
 // of may also be seal, sign, set, folder, age, many, about, tree, machine, graphs, copies, addons (use/tool.c): the words of porting/tools/connect/{connect,parts}.h and partitions/sets.h, where every other file is an object:
 //    keys {"folder","path"[,"password"]} or {"password"}. {"do":"can"}: [{"do","changes","long"}]. A secret goes in and never comes back. age: {"do":"tidy","rules":[{..,"to":{"folder","path"}}]}
+// drop: files from the computer of the person, which the page sends (use/bring.c). They lie in the folder 900 under a path "ID/name"; ID is random and known to this page alone. {"do":"limits"}, "begin" {"name","size"[,"in":ID]}, "part" {"at"} with
+//    data, "end": what it is, "keep": a copy at to_folder, to_path, "list", "close" {"in"}. They go with the page. archive {"do":"from"}: a .zip or .tar becomes an archive at to; database {"do":"from"[,"kind","name"]}: a dump or an SQLite file a database
 // Two threads: what is short never waits for what is long
 message Use { string of = 1; uint32 folder = 2; string path = 3; string ask = 4; uint32 to_folder = 5; string to_path = 6; bytes data = 7; }
 // `vcol tui` for one file in a terminal of its own on the computer of the service (use/term.c). do: 1 open: folder, path, cols, rows, ask (what changes something is asked first; else it only looks); its output comes as Bytes under the id

@@ -6583,6 +6583,7 @@ static char *cv_rule_text(const VRules *r, const char *name, const char *key) { 
 #include "exec/exec.c"
 #include "nosql/nosql.c"
 #include "sql/sql.c"
+#include "sql/sqlite.c"
 #include "sql/query.c"
 #include "nosql/doc.c"
 #include "nosql/keys.c"
@@ -6723,7 +6724,16 @@ static int vdb_import_go(const char *dump, const char *dst, const VdbConvert *o,
 int vdb_import(const char *dump, const char *dst, const VdbConvert *o, WJBuf *report, char *err, size_t errlen) {
     VlogHook c_ = vlog_in(VCOL_OP_IMPORT, VCOL_SUB_IMPORT, err, errlen);
     int rc_ = vcol_name_free(dst, err, errlen);
-    if (!rc_) rc_ = vdb_import_go(dump, dst, o, report, err, errlen);
+    if (!rc_ && dump && *dump && dst && *dst && !vt_is(dst) && sqd_is(dump)) {      /* the database file itself: its text first */
+        VdbConvert x; char *tmp = tmp_name(dst, "sql"), *name = vd_stem(dump); if (o) x = *o; else memset(&x, 0, sizeof x);
+        if (x.kind != VDB_AUTO && x.kind != VDB_SQLITE) rc_ = vu_fail(err, errlen, VU_E_ARG, "%s: this is a database file of SQLite", dump);
+        x.kind = VDB_SQLITE; if (!x.target && !x.database) x.database = name;
+        if (!rc_ && !tmp) rc_ = vu_fail(err, errlen, VU_E_IO, "no random bytes");
+        if (!rc_) rc_ = sqd_dump(dump, tmp, err, errlen);
+        if (!rc_) rc_ = vdb_import_go(tmp, dst, &x, report, err, errlen);
+        if (tmp) (void)v9_unlink(tmp);
+        free(tmp); free(name);
+    } else if (!rc_) rc_ = vdb_import_go(dump, dst, o, report, err, errlen);
     VLOG_DONE(c_, rc_, dst, 0);
     return rc_;
 }

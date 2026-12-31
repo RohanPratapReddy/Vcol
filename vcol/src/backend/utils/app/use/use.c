@@ -8,6 +8,7 @@
  *   older.c    versions                                        pages.c    tables, pages and sheets of a dataset
  *   flow.c     rows from and to other files                doubt.c    what may be wrong in a table
  *   tool.c     seals, keys, sets of files, folders as one table, trees, live copies and more: what the languages have as tasks
+ *   bring.c    files from the computer of the person, and dumps
  *   part.c     a smaller file with some pages, pages of another file
  *   places.c   what the hub knows about all files              term.c     Term (37): vcol tui in a terminal of its own */
 typedef struct {
@@ -53,9 +54,9 @@ enum { WU_THERE, WU_NEW, WU_OVER, WU_ANY, WU_KEY, WU_KEY_NEW, WU_DIR, WU_DIR_NEW
 static int wu_file(const WuAsk *q, uint64_t folder, const char *rel, uint32_t need, int how, char **path) {
     V9Stat st; uint32_t whole = 0; int rc; *path = NULL; const int dir = how >= WU_DIR;
     if (folder >= WAP_FAR) return vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "files on servers are not opened this way: get the file first");
-    if (folder >= q->a->nfolder || (!dir && (!rel || !*rel))) return vu_fail(WU_ERR(q), VU_E_ARG, "which file?");
+    const char *root = wap_root_of(q->a, folder, rel); if (!root || (!dir && (!rel || !*rel))) return vu_fail(WU_ERR(q), VU_E_ARG, "which file?");
     if (!rel) rel = "";
-    if ((rc = vso_path(q->a->folder[folder].root, rel, strlen(rel), 1, path, WU_ERR(q)))) return rc;
+    if ((rc = vso_path(root, rel, strlen(rel), 1, path, WU_ERR(q)))) return rc;
     const int is = !v9_stat(*path, &st);
     if ((*rel && !wap_viewable(wap_tail(rel)) && !((how == WU_KEY || how == WU_KEY_NEW) && wap_ends(rel, ".key"))) || strstr(rel, ".take-")) rc = vu_fail(WU_ERR(q), VU_E_PERM, "this file is not shown here");
     else if (is && (dir ? !V9_ISDIR(st.st_mode) : !V9_ISREG(st.st_mode))) rc = vu_fail(WU_ERR(q), VU_E_ARG, dir ? "%s: this is no folder" : "%s: this is no file", rel);
@@ -84,8 +85,9 @@ static int wu_kind(const char *path, int *closed) {
 static const char *wu_word(int kind) { static const char *const w[] = {"other", "dataset", "database", "dataset", "fs", "archive", "other", "fs"}; return w[kind]; }
 /* whole paths of the folders of this service in an answer become names below them. For answers of the engine that say where something was written */
 static void wu_mute(const Wap *a, WJBuf *t) {
-    for (uint32_t k = 0; k < a->nfolder; k++) {
-        WJBuf r = {NULL, 0, 0}, o = {NULL, 0, 0}; wj_quote((const uint8_t *)a->folder[k].root, strlen(a->folder[k].root), 0, &r); if (r.n < 3) { free(r.p); continue; }
+    for (uint32_t k = 0; k <= a->nfolder; k++) {
+        const char *root = k < a->nfolder ? a->folder[k].root : a->drop; if (!root) break;
+        WJBuf r = {NULL, 0, 0}, o = {NULL, 0, 0}; wj_quote((const uint8_t *)root, strlen(root), 0, &r); if (r.n < 3) { free(r.p); continue; }
         const uint8_t *s = r.p + 1; const uint64_t n = r.n - 2; uint64_t had = 0;
         for (uint64_t at = 0; at + n < t->n;) {
             if (t->p[at] != s[0] || memcmp(t->p + at, s, (size_t)n) || (t->p[at + n] != '/' && t->p[at + n] != '\\')) { at++; continue; }
@@ -150,6 +152,7 @@ static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const
 #include "doubt.c"
 #include "part.c"
 #include "places.c"
+#include "bring.c"
 #include "tool.c"
 #include "term.c"
 
@@ -158,28 +161,19 @@ static int wu_config(WuAsk *q, WJBuf *out) {
     WJBuf w = {NULL, 0, 0}; char *path = NULL, *other = NULL; const int change = !wu_in(" list check out ", q->what); int rc = wu_own(q, change ? WU_CHANGE : RG_SELECT, WU_THERE, &path);
     if (!rc && !wu_in(" list check out take drop tidy aside move ", q->what)) rc = wu_unknown(q);
     if (!rc && wu_is(q, "out")) rc = wu_target(q, &other);
-    if (!rc && wu_in(" aside move ", q->what)) {                      /* it gets the name of other data in the same folder, or one that belongs to none: out, in again under that name, and the first one goes */
-        char *name = wu_text(q, "name"), *of = wu_text(q, "of"), *dir = vu_dir_of(path), *tmp = NULL, *as = NULL, *there = NULL; WJBuf x = {NULL, 0, 0}; const char *end = NULL;
+    if (!rc && wu_in(" aside move ", q->what)) {                      /* another name for it: that of other data in the same folder, or one that belongs to none */
+        char *name = wu_text(q, "name"), *of = wu_text(q, "of"), *as = NULL; WJBuf x = {NULL, 0, 0}; const char *end = NULL;
         static const char *const ends[] = {".vcol.hist", ".vcol.sig", ".vcol.db", ".ptn.lku", ".ver.lku", ".dvcol", ".qvcol"};
         for (size_t k = 0; name && k < sizeof ends / sizeof *ends && !end; k++) if (wap_ends(name, ends[k])) end = ends[k];
         if (!end || strchr(name, '/') || strchr(name, '\\')) rc = vu_fail(WU_ERR(q), VU_E_ARG, "which one?");
         else if (wu_is(q, "move") && (!of || strchr(of, '/') || strchr(of, '\\') || !wap_ends(of, ".vcol"))) rc = vu_fail(WU_ERR(q), VU_E_ARG, "to which data?");
         if (!rc) {
-            if (wu_is(q, "move")) as = vu_dup(of, strlen(of) - 5); else { as = (char *)edit_xmalloc(strlen(name) + 40); sprintf(as, "%.*s-aside-%lld", (int)(strlen(name) - strlen(end)), name, (long long)time(NULL)); }
-            char *z = vu_join(as, end); free(as); as = z; there = vu_path(dir, as);
-            if (vu_exists(there)) rc = vu_fail(WU_ERR(q), VU_E_EXISTS, "%s is there already", as);
+            char *z; if (wu_is(q, "move")) z = vu_dup(of, strlen(of) - 5); else { z = (char *)edit_xmalloc(strlen(name) + 40); sprintf(z, "%.*s-aside-%lld", (int)(strlen(name) - strlen(end)), name, (long long)time(NULL)); }
+            as = vu_join(z, end); free(z);
+            vu_s(&w, "{\"do\":\"rename\""); wu_q(&w, "name", name); wu_q(&w, "to", as); vu_s(&w, "}"); rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
         }
-        if (!rc && !(tmp = wap_aside(path, WU_ERR(q)))) rc = VU_E_IO;
-        if (!rc) {
-            char *t = vu_path(tmp, as); vu_s(&w, "{\"do\":\"out\""); wu_q(&w, "name", name); wu_q(&w, "to", t); vu_s(&w, "}"); rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
-            if (!rc) { WJBuf b = {NULL, 0, 0}; if (!(rc = wu_load(q, t, 1ull << 30, &b))) rc = wu_store(q, there, b.p, b.n); free(b.p); }      /* it goes into Config.vcol by itself; where it does not it lies beside the data, and `take` brings it in */
-            w.n = x.n = 0; vu_s(&w, "{\"do\":\"take\""); wu_q(&w, "name", as); vu_s(&w, "}"); V9Stat st; if (!rc && !vfi_disk_stat(there, &st)) rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
-            w.n = x.n = 0; vu_s(&w, "{\"do\":\"drop\""); wu_q(&w, "name", name); vu_s(&w, "}"); if (!rc) rc = vcol_config(path, (const char *)w.p, w.n, &x, WU_ERR(q));
-            if (!rc) { vu_s(out, "{"); wu_q(out, "name", as); vu_s(out, "}"); }
-            free(t);
-        }
-        if (tmp) { wap_sweep(tmp, 2); free(tmp); }
-        free(name); free(of); free(dir); free(as); free(there); free(x.p);
+        if (!rc) { vu_s(out, "{"); wu_q(out, "name", as); vu_s(out, "}"); }
+        free(name); free(of); free(as); free(x.p);
     } else if (!rc && !(rc = wu_words(q, &w, " replace ", " path to where "))) {
         if (other) wu_q(&w, "to", other);
         if (wu_yes(q, "replace") && wu_is(q, "take")) wu_b(&w, "replace", 1);
@@ -191,7 +185,7 @@ static int wu_package(WuAsk *q, WJBuf *out) {
     WJBuf w = {NULL, 0, 0}; char *path = NULL, *other = NULL; const int pack = wu_is(q, "pack"), dir = wu_is(q, "unpack"); int rc;
     if (!wu_in(" pack list check unpack join ", q->what)) return wu_unknown(q);
     V9Stat st; char *root = NULL; int folder = 0;                     /* what is packed may be a folder */
-    if (pack && q->folder < q->a->nfolder && !vso_path(q->a->folder[q->folder].root, q->rel, strlen(q->rel), 1, &root, WU_ERR(q))) folder = !v9_stat(root, &st) && V9_ISDIR(st.st_mode);
+    if (pack && wap_root_of(q->a, q->folder, q->rel) && !vso_path(wap_root_of(q->a, q->folder, q->rel), q->rel, strlen(q->rel), 1, &root, WU_ERR(q))) folder = !v9_stat(root, &st) && V9_ISDIR(st.st_mode);
     free(root); *q->err = 0; rc = wu_own(q, pack ? RG_ALL : RG_SELECT, folder ? WU_DIR : WU_THERE, &path);
     if (!rc && (pack || wu_is(q, "join"))) rc = wu_target(q, &other); else if (!rc && dir) rc = wu_other(q, RG_CREATE, WU_DIR_NEW, &other);
     if (!rc && !(rc = wu_words(q, &w, " replace ", " path what to log "))) {
@@ -221,12 +215,12 @@ static int wu_read(PbIn r, WuAsk *q) {
 static int wu_long(PbIn r) {
     static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find fetch hold let ";
     int yes = 0; char *of = NULL;
-    while (pb_next(&r)) if (r.f == 1 && r.w == 2) { free(of); of = wap_text(&r); } else if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; const WuTool *t = of && w && wt_of(of, NULL) ? wt_of(of, w) : NULL; yes = of && wt_of(of, NULL) ? t && (t->flags & WT_LONG) : w && wu_in(many, w); free(w); wj_free(&d); }
+    while (pb_next(&r)) if (r.f == 1 && r.w == 2) { free(of); of = wap_text(&r); } else if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; const WuTool *t = of && w && wt_of(of, NULL) ? wt_of(of, w) : NULL; yes = of && wt_of(of, NULL) ? t && (t->flags & WT_LONG) : w && (wu_in(many, w) || ((!strcmp(w, "from") || !strcmp(w, "keep")) && of && strcmp(of, "file"))); free(w); wj_free(&d); }
     free(of); return yes;
 }
 static int wu_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64_t *value, WJBuf *out, char *err, size_t errlen) {
     static const struct { const char *of; int (*does)(WuAsk *q, WJBuf *out); } does[] = {
-        {"file", wu_files}, {"archive", wu_arc}, {"fs", wu_disk}, {"versions", wu_older}, {"pages", wu_pages}, {"blocks", wu_blocks}, {"places", wu_places}, {"config", wu_config}, {"package", wu_package}, {"perms", wu_perms}};
+        {"file", wu_files}, {"archive", wu_arc}, {"fs", wu_disk}, {"versions", wu_older}, {"pages", wu_pages}, {"blocks", wu_blocks}, {"places", wu_places}, {"config", wu_config}, {"package", wu_package}, {"perms", wu_perms}, {"drop", wu_drop}, {"database", wu_base}};
     WuAsk q; memset(&q, 0, sizeof q); q.c = c; q.a = c->a; q.id = j->id; q.text = j->text; q.user = j->user; q.name = j->name; q.state = c->views->state; q.manage = j->manage; q.stop = stop; q.err = err; q.errlen = errlen; *err = 0; wj_init(&q.d); q.x = -1;
     int rc = wu_read(pb_in(j->p, j->n), &q) ? vu_fail(err, errlen, VU_E_ARG, "a broken question") : VU_OK;
     if (!rc && ((q.x = wj_parse(&q.d, (const uint8_t *)q.json, strlen(q.json))) < 0 || q.d.node[q.x].t != WJ_OBJ || !(q.what = wu_text(&q, "do")) || strchr(q.what, ' '))) rc = vu_fail(err, errlen, VU_E_ARG, "ask has to be a JSON object with `do`");
