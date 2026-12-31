@@ -1956,7 +1956,8 @@ static int sw_out(W5StreamWriter *sw, char *err, size_t errlen) {
     sw->later = later_begin(threads, sw_behind, b);
     return 0;
 }
-int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen) { return sw_ready(sw, err, errlen) || sw_out(sw, err, errlen) ? -1 : sw_wait(sw, err, errlen); }
+/* the caller waits for it anyway: it is written on its own thread, which may be told how far it is (vcol_progress) */
+int w5sw_flush(W5StreamWriter *sw, char *err, size_t errlen) { return sw_ready(sw, err, errlen) || sw_wait(sw, err, errlen) ? -1 : sw_write(sw, err, errlen); }
 
 static int same_bytes(const void *a, uint64_t an, const void *b, uint64_t bn) { return an == bn && (!an || !memcmp(a, b, an)); }
 static int same_arr(const W5Arr *a, const W5Arr *b, int vary) {
@@ -2067,7 +2068,7 @@ static int sw_push(W5StreamWriter *sw, const uint64_t *ids, uint64_t nids, const
     }
     if (!same && sw->nc && sw->o.mode != W5SW_UPDATE) return edit_fail(err, errlen, "%u columns, the rows before had %u", nc, sw->nc);
     if (same < 2) {
-        if (sw_out(sw, err, errlen) || sw_wait(sw, err, errlen)) return -1;
+        if (sw_wait(sw, err, errlen) || sw_write(sw, err, errlen)) return -1;
         sw_drop(sw);
         sw->c = (SwCol *)edit_xcalloc(nc * sizeof *sw->c); sw->nc = nc;
         for (uint32_t k = 0; k < nc; k++) sw_head(&sw->c[k], &in[k]);

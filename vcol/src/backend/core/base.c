@@ -420,7 +420,7 @@ static void v9_part_add(V9Part *p, uint64_t n) {
 static void v9_part_to(V9Part *p, uint64_t n) { if (p->w) { const uint64_t d = __atomic_load_n(&p->done, __ATOMIC_RELAXED); if (d < n) v9_part_add(p, n - d); } }      /* at least so far */
 static void v9_part_back(V9Part *p, uint64_t n) { if (p && p->w) __atomic_sub_fetch(&p->done, n, __ATOMIC_RELAXED); }      /* it is done once more */
 static void v9_part_room(V9Part *p, uint64_t n) { if (p->w) p->room = n; }      /* the next step that begins here is n of it, 0: steps in it tell nothing */
-static void v9_part_end(V9Part *p) { if (p->w && p->up) { V9Part *u = p->up; const uint64_t at = p->base + u->room; p->w->in = u; p->w = NULL; u->room = 0; v9_part_to(u, at); return; } if (p->w) { p->w->in = NULL; p->w->see(p->w->ctx, NULL, 0, 0); p->w = NULL; } }      /* no step: this one has ended, well or not */
+static void v9_part_end(V9Part *p) { if (p->w && p->up) { V9Part *u = p->up; const uint64_t at = p->base + u->room; p->w->in = u; p->w = NULL; u->room = 0; v9_part_to(u, at); return; } if (p->w) { if (__atomic_load_n(&p->done, __ATOMIC_RELAXED)) v9_part_told(p); p->w->in = NULL; p->w->see(p->w->ctx, NULL, 0, 0); p->w = NULL; } }      /* what other threads did last is told as well. No step: this one has ended, well or not */
 /* what one thread does of a step, `all` of its total, in stages that take so many percent of it each and may be cut into jobs */
 typedef struct { V9Part *p; uint64_t all, given, of; } V9Share;      /* of: the work of it that v9_share_some counts */
 static V9_THREAD_LOCAL V9Share *v9_share;                              /* the next image that this thread writes is this share */
