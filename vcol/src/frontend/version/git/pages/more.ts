@@ -430,7 +430,7 @@ function between(was: Stored, now: Stored): { readonly said: string; readonly ba
         }
       </div>
       <h2>Put together</h2>
-      <p class="mut" [style]="'margin: 6px 0 12px'">The {{ plural(c().info()?.packs ?? 0, 'pack') }} become one, and what no branch, tag or work folder leads to any more goes.</p>
+      <p class="mut" [style]="'margin: 6px 0 12px'">All packs become one, and what no branch, tag or work folder leads to any more goes.</p>
       <button type="button" class="btn main" [disabled]="busy()" (click)="clean()">Put together</button>
       <h2 [style]="'margin: 32px 0 10px'">Older states of branches and tags <span class="mut">to go back to, if one was deleted or moved by mistake</span></h2>
       <v-list [whole]="true" name="Older states" [rows]="old.value() ?? []" [cols]="cols" [(chosen)]="chosen" [none]="old.isLoading() ? 'Reading ..' : 'There is none.'" />
@@ -489,7 +489,7 @@ export class Room extends GitPage {
   selector: 'g-room-side',
   imports: [Kv],
   template: `
-    <section class="part"><v-kv [of]="[['Program', u().program()?.found ?? ''], ['Version', u().program()?.version ?? ''], ['State', u().program()?.on ? 'on' : 'off']]" /></section>
+    <section class="part"><v-kv [of]="[['Program', u().program()?.found ? 'git, on this computer' : 'none'], ['Version', u().program()?.version || 'not told'], ['State', u().program()?.on ? 'on' : 'off']]" /></section>
     <section class="part"><h3>Private copy</h3><p class="small">Lies in the folder for caches of the account of the service. Holds only what is in {{ u().holds }}, too, and is made anew when it is missing.</p><button type="button" class="btn" (click)="away()">Remove it now</button></section>
   `,
 })

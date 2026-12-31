@@ -107,10 +107,11 @@ export class VersionUse extends Use {
 
   home(): void {
     this.shell.open(new Page(this, 'all', 'Versions', Overview, { u: this }));
+    this.alone('all');
     this.place.set(null);
     void this.look();
   }
-  async look(): Promise<void> {
+  override async look(): Promise<void> {
     if (this.looking()) return;
     this.looking.set(true);
     const found: Place[] = [];
@@ -134,7 +135,12 @@ export class VersionUse extends Use {
     } else void f.again();
     this.place.set(at);
     f.all();
+    this.alone(this.shell.now()?.key ?? '');
     return f;
+  }
+  /** One list is open at a time: that of all files, or that of one. */
+  private alone(key: string): void {
+    for (const p of this.shell.pages()) if (p.use === this && p.key !== key && (p.key === 'all' || p.key.startsWith('ver:list:'))) void this.shell.close(p, true);
   }
   async choose(title = 'Open'): Promise<void> {
     const p = await chooseFile(this.shell, { title, end: '.vcol' });

@@ -58,7 +58,7 @@ export interface Talk {
 export interface Said {
   readonly by: string;
   readonly ms: number;
-  readonly as?: 'yes' | 'no' | 'close' | 'open' | '';
+  readonly as?: 'yes' | 'no' | 'close' | 'open' | 'merged' | '';
   readonly text: string;
   readonly path?: string;
   readonly line?: number;
@@ -66,7 +66,7 @@ export interface Said {
 }
 export interface WholeTalk extends Talk {
   readonly said: readonly Said[];
-  readonly commits: number;
+  readonly commits: readonly Commit[];
   readonly may: boolean;
   readonly why: string;
 }
@@ -243,7 +243,9 @@ export class Code {
     return i ? [...i.branches, ...i.tags].filter((r) => r.commit === id).map((r) => r.name) : [];
   }
   ask<R>(q: { readonly do: string } & Readonly<Record<string, unknown>>, to?: Place, stop?: AbortSignal): Promise<R> {
-    return this.link.git<R>(this.place, { folder: this.folder, ...q }, { to, stop });
+    const r = this.link.git<R>(this.place, { folder: this.folder, ...q }, { to, stop });
+    // Git keeps the title as the first line of the text: here the text is what follows it
+    return q.do !== 'log' ? r : r.then((l) => (l as unknown as readonly Commit[]).map((c) => ({ ...c, text: c.text.startsWith(c.title) ? c.text.slice(c.title.length).trim() : c.text })) as unknown as R);
   }
   async load(): Promise<void> {
     const info = await this.ask<Info>({ do: 'info' });

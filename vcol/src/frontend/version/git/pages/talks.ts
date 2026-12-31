@@ -61,7 +61,7 @@ function votes(said: readonly Said[]): readonly (readonly [string, 'yes' | 'no']
   imports: [Kv, Icon],
   template: `
     @if (all.value(); as t) {
-      <section class="part"><h2 [style]="'margin-bottom: 8px'">{{ t.title }}</h2><v-kv [of]="[['By', t.by], ['Since', moment(t.ms)], ['Commits', '' + t.commits], ['Words', '' + t.words]]" /></section>
+      <section class="part"><h2 [style]="'margin-bottom: 8px'">{{ t.title }}</h2><v-kv [of]="[['By', t.by], ['Since', moment(t.ms)], ['Commits', '' + t.commits.length], ['Words', '' + t.words]]" /></section>
       <section class="part"><h3>Said</h3>
         @for (v of votes(t.said); track v[0]) {
           <div class="line" [style]="'min-height: 28px; margin: 0'"><v-icon name="person" /><span [style]="'flex: 1'">{{ v[0] }}</span><b [class]="v[1] === 'yes' ? 'grn' : 'amb'">{{ v[1] }}</b></div>
@@ -69,6 +69,8 @@ function votes(said: readonly Said[]): readonly (readonly [string, 'yes' | 'no']
           <p class="small">Nobody has said yes or no yet.</p>
         }
       </section>
+    } @else {
+      <p class="mut part">Choose a proposal to see it here.</p>
     }
   `,
 })
@@ -104,9 +106,9 @@ const stateOf = (p: Parameters<typeof both>[0]): TalkState => both(p, 'talk', ()
                   <button type="button" class="link" (click)="s.look.set('changes')">{{ w.path }}{{ w.line ? ', line ' + w.line : '' }}</button>
                 }
                 @if (w.as) {
-                  <b [class]="w.as === 'yes' ? 'grn' : 'amb'">{{ { yes: 'said yes', no: 'said no', close: 'closed it', open: 'opened it again' }[w.as] }}</b>
+                  <b [class]="w.as === 'yes' || w.as === 'merged' ? 'grn' : 'amb'">{{ { yes: 'said yes', no: 'said no', close: 'closed it', open: 'opened it again', merged: 'merged it' }[w.as] }}</b>
                 }
-              </div><p>{{ w.text }}</p></div>
+              </div>@if (w.text) {<p>{{ w.text }}</p>}</div>
             }
             @if (t.state === 'open') {
               <label><b>Your words</b><textarea #w class="field gap" [style]="'width: 100%'" rows="4" placeholder="Write what you think .." [value]="text()" (input)="text.set(w.value)"></textarea></label>
@@ -165,11 +167,14 @@ export class OneTalk extends GitPage {
   protected readonly at = signal<{ readonly path: string; readonly line: number } | null>(null);
   private readonly n = signal(0);
   protected readonly all = resource({ params: () => ({ n: this.number(), t: this.c().talks() }), loader: ({ params: p }) => this.c().ask<WholeTalk>({ do: 'talk', number: p.n }) });
-  protected readonly commits = computed(() => (this.s.whole() ? onlyIn(this.c(), this.s.whole()!.from, this.s.whole()!.into) : []));
+  protected readonly commits = computed(() => this.s.whole()?.commits ?? []);
   protected readonly patch = resource({
-    params: () => (this.s.whole() ? { from: this.s.whole()!.from, into: this.s.whole()!.into, i: this.c().info() } : undefined),
+    params: () => (this.s.whole() ? { from: this.s.whole()!.from, into: this.s.whole()!.into, i: this.c().info(), done: this.s.whole()!.state === 'merged' ? this.s.whole()!.commits : null } : undefined),
     loader: ({ params: p }) => {
       const c = this.c();
+      // what a merged one has brought: its branch may be gone or have gone on
+      const first = p.done?.at(-1)?.parents[0];
+      if (p.done) return first ? c.ask<{ patch: string }>({ do: 'diff', from: first, to: p.done[0]!.id }) : Promise.resolve({ patch: '' });
       const theirs = new Set(onlyIn(c, p.into, '-').map((k) => k.id));
       const base = onlyIn(c, p.from, '-').find((k) => theirs.has(k.id))?.id;
       return c.tip(p.from) ? c.ask<{ patch: string }>({ do: 'diff', from: base ?? p.into, to: p.from }) : Promise.resolve({ patch: '' });
@@ -224,9 +229,9 @@ export class OneTalk extends GitPage {
           <p class="small">Only you see these ticks.</p>
         </section>
       } @else {
-        <section class="part"><h2 [class]="t.may ? 'grn' : 'amb'" [style]="'margin-bottom: 8px'">{{ t.state !== 'open' ? 'It is ' + t.state : t.may ? 'Yes' : 'Not yet' }}</h2>
+        <section class="part"><h2 [class]="t.state === 'merged' || (t.may && t.state === 'open') ? 'grn' : 'amb'" [style]="'margin-bottom: 8px'">{{ t.state !== 'open' ? 'It is ' + t.state : t.may ? 'Yes' : 'Not yet' }}</h2>
           @if (t.state === 'open') {
-            <div class="line" [style]="'min-height: 28px; margin: 0'"><v-icon [name]="yes() >= wants() ? 'tick' : 'warn'" [class]="yes() >= wants() ? 'grn' : 'amb'" /><span>{{ yes() }} of {{ wants() }} others said yes</span></div>
+            <div class="line" [style]="'min-height: 28px; margin: 0'"><v-icon [name]="yes() >= wants() ? 'tick' : 'warn'" [class]="yes() >= wants() ? 'grn' : 'amb'" /><span>{{ wants() ? yes() + ' of ' + wants() + (wants() === 1 ? ' other' : ' others') + ' said yes' : yes() ? plural(yes(), 'other') + ' said yes' : 'nobody has to say yes' }}</span></div>
             <div class="line" [style]="'min-height: 28px; margin: 0'"><v-icon [name]="no() ? 'warn' : 'tick'" [class]="no() ? 'amb' : 'grn'" /><span>{{ no() ? no() + ' said no' : 'nobody said no' }}</span></div>
             @if (t.why) {
               <p class="small">{{ t.why }}</p>
@@ -234,7 +239,7 @@ export class OneTalk extends GitPage {
             <button type="button" class="btn main gap" [disabled]="!t.may" (click)="u().merge(t.from, t.into, t.number)">Merge ..</button>
           }
         </section>
-        <section class="part"><v-kv [of]="[['From', t.from], ['Into', t.into], ['Commits', '' + t.commits], ['Files', files()]]" />
+        <section class="part"><v-kv [of]="[['From', t.from], ['Into', t.into], ['Commits', '' + t.commits.length], ['Files', files()]]" />
           @if (t.state === 'open') {
             <button type="button" class="link" (click)="u().merge(t.into, t.from)">Bring {{ t.into }} into {{ t.from }} ..</button><button type="button" class="link amb" (click)="close(t)">Close without merging ..</button><p class="small">A yes holds for the commits that are there now. New ones ask for a new yes.</p>
           } @else if (t.state === 'closed') {
@@ -249,6 +254,7 @@ export class OneTalkSide extends GitSide {
   protected readonly s = computed(() => stateOf(this.page()));
   protected readonly icon = iconOf;
   protected readonly goTo = goTo;
+  protected readonly plural = plural;
   protected readonly wants = computed(() => this.c().guarded(this.s().whole()!.into));
   protected readonly yes = computed(() => votes(this.s().whole()!.said).filter((v) => v[1] === 'yes' && v[0] !== this.s().whole()!.by).length);
   protected readonly no = computed(() => votes(this.s().whole()!.said).filter((v) => v[1] === 'no').length);

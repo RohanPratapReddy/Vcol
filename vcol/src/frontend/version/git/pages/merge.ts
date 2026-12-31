@@ -70,7 +70,7 @@ function told(s: State, c: Conflict): readonly [number, number] {
         </div>
         @if (spot(); as x) {
           @if (x.base !== null) {
-            <div class="box pad" [style]="'margin-bottom: 10px'"><b>Before</b> <span class="mut">where both began</span><pre class="mono gap" [style]="'white-space: pre-wrap'">@for (l of x.base.split(nl); track $index) {<span>@for (w of words(l); track $index) {<span [class]="w.look">{{ w.t }}</span>}{{ nl }}</span>}</pre></div>
+            <div class="box pad" [style]="'margin-bottom: 10px'"><b>Before</b>&ngsp;<span class="mut">where both began</span><pre class="mono gap" [style]="'white-space: pre-wrap'">@for (l of x.base.split(nl); track $index) {<span>@for (w of words(l); track $index) {<span [class]="w.look">{{ w.t }}</span>}{{ nl }}</span>}</pre></div>
           }
           <div class="two" [style]="'gap: 10px'">
             @for (s of sides(); track s[0]) {
@@ -87,7 +87,7 @@ function told(s: State, c: Conflict): readonly [number, number] {
         </div>
         @if (spot() && answer(); as a) {
           <h3 [style]="'margin: 20px 0 8px'">What comes out</h3>
-          <div [style]="'display: flex; height: 160px'"><v-source [style]="'flex: 1'" name="What comes out" [text]="a.text" [first]="1" [writes]="a.how === 'own'" (change)="own($event.now)" /></div>
+          <div [style]="'display: flex; height: 160px'"><v-source [style]="'flex: 1'" name="What comes out" [text]="a.text" [first]="1" [writes]="a.how === 'own'" (edited)="own($event.now)" /></div>
           <p class="small gap">{{ a.how === 'own' ? 'Written by you. ' : '' }}The lines above and below it fit together by themselves.</p>
         }
       } @else {

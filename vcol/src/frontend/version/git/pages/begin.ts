@@ -83,7 +83,7 @@ export async function takeIn(u: GitUse, shell: Shell, from: { readonly folder: n
     <v-win title="Use the Git of this computer?" [width]="740" (closed)="shell.shut()">
       <p [style]="'line-height: 21px'">Vcol comes without Git and does not fetch it. If you have installed it, Vcol can use it to keep the history of source code. It is run as a program of its own, only when you do something in this window.</p>
       <h3 [style]="'margin: 20px 0 8px'">Found here</h3>
-      <div class="box pale pad line"><span class="mono" [style]="'flex: 1'">{{ u().program()?.found || 'none was found' }}</span><b>{{ u().program()?.version ? 'Git ' + u().program()!.version : '' }}</b></div>
+      <div class="box pale pad line"><span class="mono" [style]="'flex: 1'">{{ !u().program()?.found ? 'none was found' : u().program()!.found === true ? 'git, on this computer' : u().program()!.found }}</span><b>{{ u().program()?.version ? 'Git ' + u().program()!.version : '' }}</b></div>
       <p class="small gap">Another place is given with the command <code>vcol external link git PATH</code>, never from a page.</p>
       <h3 [style]="'margin: 20px 0 6px'">What it will not do</h3>
       <p class="mut">It does not go to the network. Programs and settings that lie in the code, as hooks, are not used.</p>

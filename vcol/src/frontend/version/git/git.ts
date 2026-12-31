@@ -17,7 +17,8 @@ import { Desks, DeskSide, FindCode, GiveTake, Room, RoomSide, Rules, RulesSide, 
 import { NewTalk, NewTalkSide, OneTalk, OneTalkSide, TalkSide, Talks } from './pages/talks';
 
 export interface Program {
-  readonly found: string | null;
+  /** Where it is, is not told to a page: only that it is there. */
+  readonly found: string | boolean | null;
   readonly name: string;
   readonly on: boolean;
   readonly version?: string;

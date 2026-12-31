@@ -160,7 +160,7 @@ interface Blame {
             @for (l of lines(); track $index) {
               <div class="code-line" [class.marked]="who() && chosen() >= 0 && l.by === chosen()">
                 @if (who()) {
-                  <button type="button" class="by" [class.first]="l.first" (click)="chosen.set(l.by)">
+                  <button type="button" class="by" [class.first]="l.first" [attr.aria-label]="l.first ? null : 'The same commit as the line above'" [tabIndex]="l.first ? 0 : -1" (click)="chosen.set(l.by)">
                     @if (l.first && l.c; as c) {
                       <span class="mono">{{ short(c.id) }}</span><span class="cut">{{ c.name }}</span><span class="mut">{{ day(c.ms).slice(5) }}</span>
                     }
@@ -260,7 +260,7 @@ export class OneFileSide extends GitSide {
         } @else if (look()) {
           <div [style]="'flex: 1; min-height: 0; overflow: auto'"><g-diff [of]="diff()" /></div>
         } @else {
-          <v-source [style]="'flex: 1'" [name]="path()" [text]="text()" [writes]="true" [wraps]="false" [changed]="lines()" (change)="text.set($event.now)" />
+          <v-source [style]="'flex: 1'" [name]="path()" [text]="text()" [writes]="true" [wraps]="false" [changed]="lines()" (edited)="text.set($event.now)" />
         }
         <div class="two" [style]="'flex: none; grid-template-columns: 2fr 1fr; margin-top: 14px'"><label><b>What was done</b><input #t class="field" [style]="'width: 100%; margin-top: 6px'" [value]="title()" (input)="title.set(t.value)" /></label><label><b>Save on</b><input #b class="field" [style]="'width: 100%; margin-top: 6px'" [value]="on()" (input)="on.set(b.value)" list="branches" /></label></div>
         <datalist id="branches">@for (x of c().info()?.branches; track x.name) {<option [value]="x.name"></option>}</datalist>
