@@ -11,6 +11,6 @@ const run = (...a) => execFileSync(process.execPath, a, { cwd: root, stdio: 'inh
 run('tools/scope.mjs');
 if (how !== 'dev') {
   run('tools/build.mjs', app);
-  run('schema-viewer/tools/licences.mjs', '--at', join(root, 'src-tauri'));
+  run('tools/licences.mjs');
 }
 run('node_modules/@tauri-apps/cli/tauri.js', how === 'dev' ? 'dev' : 'build', ...(app === 'hub' ? [] : ['--config', `src-tauri/apps/${app}.json`]));
