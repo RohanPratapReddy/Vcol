@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { copyText, count, kindOf, plural, size, sum } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { chooseFile } from '../../common/ui/files';
@@ -14,24 +15,22 @@ type Answer = 'mine' | 'replace' | 'both';
 /** What goes where, how far it is, and what needs an answer afterwards. */
 @Component({
   selector: 'a-unpack',
-  imports: [Rows, Choice, Tick, Meter, Icon],
+  imports: [LendSide, Rows, Choice, Tick, Meter, Icon],
   template: `
     @switch (step()) {
       @case ('ask') {
-        <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-          <div>
-            <div class="head"><h1>Unpack</h1><span class="mut">what goes where</span></div>
-            <v-rows [of]="rows()" [key]="216" />
-            <h2 [style]="'margin: 28px 0 10px'">If a file is there already</h2>
-            <v-choice name="If a file is there already" [of]="there" [(value)]="replace" />
-            <h2 [style]="'margin: 28px 0 10px'">It will look like this</h2>
-            <div class="box pad">
-              @for (r of like(); track $index) {
-                <div class="line" [style]="'margin: 0; min-height: 27px'" [style.padding-left.px]="22 * $index"><v-icon name="folder" /><span [class.strong]="$index === like().length - 1">{{ r }}</span></div>
-              }
-            </div>
+        <div class="body">
+          <div class="head"><h1>Unpack</h1><span class="mut">what goes where</span></div>
+          <v-rows [of]="rows()" [key]="216" />
+          <h2 [style]="'margin: 28px 0 10px'">If a file is there already</h2>
+          <v-choice name="If a file is there already" [of]="there" [(value)]="replace" />
+          <h2 [style]="'margin: 28px 0 10px'">It will look like this</h2>
+          <div class="box pad">
+            @for (r of like(); track $index) {
+              <div class="line" [style]="'margin: 0; min-height: 27px'" [style.padding-left.px]="22 * $index"><v-icon name="folder" /><span [class.strong]="$index === like().length - 1">{{ r }}</span></div>
+            }
           </div>
-          <div class="box" [style]="'align-self: start'">
+          <ng-template vSide="More">
             <section class="part"><h3>Also give back</h3><p class="small">Times, and rights such as "may be started", always come back.</p><v-tick [(value)]="owners" note="Only if they were kept in this archive.">owner and group</v-tick></section>
             <section class="part"><h3>For your safety</h3><v-tick [(value)]="links">links may lead out of the folder</v-tick><v-tick [(value)]="setuid">keep the setuid bits</v-tick><p class="small">Leave both off unless you made the archive yourself.</p>
               @if (programs().length) {
@@ -39,7 +38,7 @@ type Answer = 'mine' | 'replace' | 'both';
               }
             </section>
             <section class="part"><p class="small">Names that lead out of the folder are refused always, whatever is ticked here.</p></section>
-          </div>
+          </ng-template>
         </div>
         <div class="foot"><span class="said">Every file is checked while it is written</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!into()" (click)="go()">Unpack {{ files(number()) }}</button></div>
       }

@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { LendSide } from '../frame/lend';
 import { count, day, plural, size, sum } from '../data';
 import { Shell } from '../frame/shell';
 import { Icon } from '../ui/icon';
@@ -17,32 +18,30 @@ function week(d: Date): number {
 /** The file as it is now becomes a version with a name. */
 @Component({
   selector: 'v-ver-keep',
-  imports: [Choice, Tick, Kv],
+  imports: [LendSide, Choice, Tick, Kv],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-      <div>
-        <div class="head"><h1>Keep {{ f.name }} as it is now</h1><span class="mut">so you can come back to it, compare, or read it later</span></div>
-        <h3>Name of the {{ f.word }}</h3>
-        <input #n class="field" [style]="'width: 560px; max-width: 100%; margin: 8px 0'" autofocus aria-label="Name" [value]="name()" (input)="name.set(n.value)" (keydown.enter)="keep()" />
-        <div class="line"><span class="mut">or one of these</span>
-          @for (s of some; track s) {
-            <button type="button" class="btn" (click)="name.set(s)">{{ s }}</button>
-          }
-        </div>
-        <h3 [style]="'margin: 24px 0 8px'">Note</h3>
-        <textarea #t class="field" [style]="'width: 100%; height: 84px; padding: 10px 14px'" aria-label="Note" [value]="note()" (input)="note.set(t.value)"></textarea>
-        <h3 [style]="'margin: 24px 0 8px'">By</h3>
-        <input #b class="field" [style]="'width: 200px'" aria-label="By" [value]="by()" (input)="by.set(b.value)" />
-        <h2 [style]="'margin: 28px 0 10px'">How long</h2>
-        <v-choice name="How long" [of]="[[false, 'until it is cleaned away', 'you are asked before anything goes'], [true, 'for good', 'for the end of a month or a year, for the tax office']]" [(value)]="good" />
+    <div class="body">
+      <div class="head"><h1>Keep {{ f.name }} as it is now</h1><span class="mut">so you can come back to it, compare, or read it later</span></div>
+      <h3>Name of the {{ f.word }}</h3>
+      <input #n class="field" [style]="'width: 560px; max-width: 100%; margin: 8px 0'" autofocus aria-label="Name" [value]="name()" (input)="name.set(n.value)" (keydown.enter)="keep()" />
+      <div class="line"><span class="mut">or one of these</span>
+        @for (s of some; track s) {
+          <button type="button" class="btn" (click)="name.set(s)">{{ s }}</button>
+        }
       </div>
-      <div class="box" [style]="'align-self: start'">
-        <section class="part"><h3>What goes into it</h3><v-kv [of]="what()" /></section>
+      <h3 [style]="'margin: 24px 0 8px'">Note</h3>
+      <textarea #t class="field" [style]="'width: 100%; height: 84px; padding: 10px 14px'" aria-label="Note" [value]="note()" (input)="note.set(t.value)"></textarea>
+      <h3 [style]="'margin: 24px 0 8px'">By</h3>
+      <input #b class="field" [style]="'width: 200px'" aria-label="By" [value]="by()" (input)="by.set(b.value)" />
+      <h2 [style]="'margin: 28px 0 10px'">How long</h2>
+      <v-choice name="How long" [of]="[[false, 'until it is cleaned away', 'you are asked before anything goes'], [true, 'for good', 'for the end of a month or a year, for the tax office']]" [(value)]="good" />
+      <ng-template vSide="What goes into it">
+        <section class="part"><v-kv [of]="what()" /></section>
         <section class="part"><h3>Room</h3><v-kv [of]="[['A full copy', bytes()]]" /><p class="small">Only what is different is written. It opens as quickly as the others.</p></section>
         <section class="part"><v-tick [(value)]="full" note="For a version that you want to carry away as one file.">write a full copy</v-tick></section>
-      </div>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ f.sort === 'database' || f.sort === 'dataset' ? 'Unique values, links and other rules are tested first' : 'Everything is read once more while it is kept' }}</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!name().trim() || busy() || !f.status()?.changed" (click)="keep()">Keep</button></div>
   `,

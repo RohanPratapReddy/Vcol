@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { Kind, kindOf, percent, plural, size, sum } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { chooseFile } from '../../common/ui/files';
@@ -12,32 +13,30 @@ import type { Report } from '../model';
 /** A folder becomes one file; it appears only when all of it is proved. */
 @Component({
   selector: 'a-new-archive',
-  imports: [Rows, Tick, Meter, Icon],
+  imports: [LendSide, Rows, Tick, Meter, Icon],
   template: `
     @switch (step()) {
       @case ('ask') {
-        <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-          <div>
-            <div class="head"><h1>Pack a folder</h1><span class="mut">into one file that can be read without unpacking it</span></div>
-            <v-rows [of]="rows()" [key]="136" />
-            <h2 [style]="'margin: 28px 0 10px'">Smaller or faster</h2>
-            <v-tick [(value)]="together" note="less: one file opens faster">files with much in common are packed together, up to 16 MB</v-tick>
-            <v-tick [(value)]="lepton" note="slower to unpack">JPEG a fifth smaller</v-tick>
-            <v-tick [(value)]="sha" note="to compare with other lists">a fingerprint for every file</v-tick>
-            @if (kinds().length) {
-              <h2 [style]="'margin: 28px 0 10px'">What is in the folder</h2>
-              @for (k of kinds(); track k[0]) {
-                <div class="line" [style]="'margin: 0; min-height: 30px'"><span class="half" [style]="'width: 126px'">{{ k[0] }}</span><v-meter [style]="'width: 300px'" [name]="k[0]" [part]="k[1]" [all]="bytes()" /><span class="num" [style]="'width: 90px'">{{ size(k[1]) }}</span><span class="mut">{{ k[2] }}</span></div>
-              }
-              <p class="small">How small it will be is known only after packing. Packing takes time, unpacking is quick.</p>
+        <div class="body">
+          <div class="head"><h1>Pack a folder</h1><span class="mut">into one file that can be read without unpacking it</span></div>
+          <v-rows [of]="rows()" [key]="136" />
+          <h2 [style]="'margin: 28px 0 10px'">Smaller or faster</h2>
+          <v-tick [(value)]="together" note="less: one file opens faster">files with much in common are packed together, up to 16 MB</v-tick>
+          <v-tick [(value)]="lepton" note="slower to unpack">JPEG a fifth smaller</v-tick>
+          <v-tick [(value)]="sha" note="to compare with other lists">a fingerprint for every file</v-tick>
+          @if (kinds().length) {
+            <h2 [style]="'margin: 28px 0 10px'">What is in the folder</h2>
+            @for (k of kinds(); track k[0]) {
+              <div class="line" [style]="'margin: 0; min-height: 30px'"><span class="half" [style]="'width: 126px'">{{ k[0] }}</span><v-meter [style]="'width: 300px'" [name]="k[0]" [part]="k[1]" [all]="bytes()" /><span class="num" [style]="'width: 90px'">{{ size(k[1]) }}</span><span class="mut">{{ k[2] }}</span></div>
             }
-          </div>
-          <div class="box" [style]="'align-self: start'">
+            <p class="small">How small it will be is known only after packing. Packing takes time, unpacking is quick.</p>
+          }
+          <ng-template vSide="More">
             <section class="part"><h3>Documents</h3><v-tick [(value)]="open">open office files to pack them better</v-tick><p class="small">They come back byte for byte. That is proved before the archive is there.</p></section>
             <section class="part"><h3>Keep</h3><p class="small">Times and rights are always kept.</p><v-tick [(value)]="owners">owner and group</v-tick></section>
             <section class="part"><h3>Afterwards</h3><v-tick [(value)]="test">test the whole archive</v-tick></section>
             <section class="part"><p class="small">The folder is never deleted by this. Do that yourself, after the test.</p></section>
-          </div>
+          </ng-template>
         </div>
         <div class="foot"><span class="said">The folder itself is only read</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!folder() || !target()" (click)="go()">Pack</button></div>
       }

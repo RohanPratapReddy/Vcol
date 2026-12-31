@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { LendSide } from '../frame/lend';
 import { count, day, percent, plural } from '../data';
 import { Shell } from '../frame/shell';
 import { ask } from '../ui/ask';
@@ -100,29 +101,31 @@ interface Pair {
 /** What the trial does to the numbers. */
 @Component({
   selector: 'v-ver-numbers',
-  imports: [Rows, Pick, Tick, Ways],
+  imports: [LendSide, Rows, Pick, Tick, Ways],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 32px'">
-      <div>
-        <div class="head"><h1>{{ trial() }} and the original</h1><span class="mut">what the trial does to the numbers</span></div>
-        @if (facts.error(); as e) {
-          <p class="amb">{{ e.message }}</p>
+    <div class="body">
+      <div class="head"><h1>{{ trial() }} and the original</h1><span class="mut">what the trial does to the numbers</span></div>
+      @if (facts.error(); as e) {
+        <p class="amb">{{ e.message }}</p>
+      }
+      <v-list [whole]="true" name="Numbers" [height]="40" [rows]="numbers()" [cols]="cols" [picks]="false" [none]="facts.isLoading() ? 'Counting ..' : 'No column has numbers.'" />
+      @if (groups.value()?.length && by()) {
+        <h2 [style]="'margin: 28px 0 14px'">{{ sumOf() }} for each {{ by() }}</h2>
+        @for (g of bars(); track g.name) {
+          <div [style]="'display: grid; grid-template-columns: 110px minmax(0, 1fr) 90px; align-items: center; margin-bottom: 14px'"><b class="cut">{{ g.name }}</b><div><div [style]="'height: 14px; border-radius: 0 3px 3px 0; background: var(--field)'" [style.width.%]="g.wa"></div><div [style]="'height: 14px; margin-top: 3px; border-radius: 0 3px 3px 0; background: var(--s1)'" [style.width.%]="g.wb"></div></div><div class="num" [style]="'padding-left: 10px; font-size: 12px; line-height: 17px'"><div class="mut">{{ show(g.a) }}</div><div>{{ show(g.b) }}</div></div></div>
         }
-        <v-list [whole]="true" name="Numbers" [height]="40" [rows]="numbers()" [cols]="cols" [picks]="false" [none]="facts.isLoading() ? 'Counting ..' : 'No column has numbers.'" />
-        @if (groups.value()?.length && by()) {
-          <h2 [style]="'margin: 28px 0 14px'">{{ sumOf() }} for each {{ by() }}</h2>
-          @for (g of bars(); track g.name) {
-            <div [style]="'display: grid; grid-template-columns: 110px minmax(0, 1fr) 90px; align-items: center; margin-bottom: 14px'"><b class="cut">{{ g.name }}</b><div><div [style]="'height: 14px; border-radius: 0 3px 3px 0; background: var(--field)'" [style.width.%]="g.wa"></div><div [style]="'height: 14px; margin-top: 3px; border-radius: 0 3px 3px 0; background: var(--s1)'" [style.width.%]="g.wb"></div></div><div class="num" [style]="'padding-left: 10px; font-size: 12px; line-height: 17px'"><div class="mut">{{ show(g.a) }}</div><div>{{ show(g.b) }}</div></div></div>
-          }
-          <div class="line"><span [style]="'width: 12px; height: 12px; border-radius: 2px; background: var(--field)'"></span><span class="mut">original</span><span [style]="'width: 12px; height: 12px; border-radius: 2px; background: var(--s1)'"></span><span class="mut">trial copy</span></div>
-        }
-        <h2 [style]="'margin: 28px 0 10px'">What was changed for it</h2>
+        <div class="line"><span [style]="'width: 12px; height: 12px; border-radius: 2px; background: var(--field)'"></span><span class="mut">original</span><span [style]="'width: 12px; height: 12px; border-radius: 2px; background: var(--s1)'"></span><span class="mut">trial copy</span></div>
+      }
+      <h2 [style]="'margin: 28px 0 10px'">What was changed for it</h2>
+      @if (what().length) {
         <v-rows [of]="what()" />
-      </div>
-      <div class="box" [style]="'align-self: start'">
-        <section class="part"><h3>Table</h3><v-pick name="Table" [of]="tables()" [(value)]="t" /><h3>Numbers to compare</h3>
+      } @else if (!all.isLoading()) {
+        <p class="mut">Nothing yet that is kept as a version of it.</p>
+      }
+      <ng-template vSide="Numbers to compare">
+        <section class="part"><h3>Table</h3><v-pick name="Table" [of]="tables()" [(value)]="t" /><div class="gap"></div>
           @for (n of columns(); track n) {
             <v-tick [value]="!off().has(n)" (valueChange)="turn(n)">{{ n }}</v-tick>
           }
@@ -133,7 +136,7 @@ interface Pair {
             <button type="button" class="link" (click)="f.pull(trial())">Bring the trial up to date ..</button>
           }
         </section>
-      </div>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">Compared as both are now</span><button type="button" class="btn" (click)="f.openTrial(trial())">Open the trial copy</button><button type="button" class="btn main" (click)="f.show('over', 'Take over', { trial: trial() })">Take it over ..</button></div>
   `,
@@ -200,7 +203,7 @@ export class TrialNumbers {
 /** The trial goes into the original: counted first, then decided, then done. */
 @Component({
   selector: 'v-ver-over',
-  imports: [Rows, Choice, Icon, Kv, Ways],
+  imports: [LendSide, Rows, Choice, Icon, Kv, Ways],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
@@ -232,36 +235,38 @@ export class TrialNumbers {
       </div>
       <div class="foot"><span class="said">{{ open() ? open() + ' not decided yet' : 'All are decided' }}</span><button type="button" class="btn" (click)="stop()">Give it up ..</button><button type="button" class="btn main" [disabled]="!!open() || busy()" (click)="finish()">Finish</button></div>
     } @else {
-      <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-        <div>
-          <div class="head"><h1>Take {{ trial() }} over into {{ into() }}</h1><span class="mut">counted only, nothing is changed yet</span></div>
-          @if (plan.error(); as e) {
-            <p class="amb">{{ e.message }}</p>
-          } @else if (plan.value(); as p) {
+      <div class="body">
+        <div class="head"><h1>Take {{ trial() }} over into {{ into() }}</h1><span class="mut">counted only, nothing is changed yet</span></div>
+        @if (plan.error(); as e) {
+          <p class="amb">{{ e.message }}</p>
+        } @else if (plan.value(); as p) {
+            @if (p.same) {
+              <p class="mut">Nothing. The trial copy has no version of its own yet.</p>
+            } @else {
             <table class="plain"><thead><tr><th>Table</th><th [style]="'text-align: right'">Comes in</th><th [style]="'text-align: right'">For you to decide</th></tr></thead>
               <tbody>
                 @for (t of p.tables; track t.name) {
                   <tr><td>{{ t.name }}</td><td class="num" [style]="'text-align: right'">{{ count(t.in) }}</td><td class="num" [style]="'text-align: right'">{{ count(t.ask) }}</td></tr>
                 }
               </tbody></table>
-            @if (p.conflicts) {
-              <div class="note plain"><b>{{ p.conflicts }} {{ p.conflicts === 1 ? 'was' : 'were' }} changed in both</b><span>You decide them one by one after you begin. Until all is decided the original stays as it is.</span></div>
             }
-          } @else {
-            <p class="wait">Counting ..</p>
+          @if (p.conflicts) {
+            <div class="note plain"><b>{{ p.conflicts }} {{ p.conflicts === 1 ? 'was' : 'were' }} changed in both</b><span>You decide them one by one after you begin. Until all is decided the original stays as it is.</span></div>
           }
-          <h2 [style]="'margin: 28px 0 10px'">What stays</h2>
-          @for (s of stays; track s) {
-            <div class="line"><v-icon name="tick" class="grn" /><span>{{ s }}</span></div>
-          }
-        </div>
-        <div class="box" [style]="'align-self: start'">
-          <section class="part"><h3>If both changed a value</h3><v-choice name="If both changed a value" [of]="[['ask', 'I decide each one'], ['ours', 'always the original'], ['theirs', 'always the trial copy']]" [(value)]="prefer" /></section>
+        } @else {
+          <p class="wait">Counting ..</p>
+        }
+        <h2 [style]="'margin: 28px 0 10px'">What stays</h2>
+        @for (s of stays; track s) {
+          <div class="line"><v-icon name="tick" class="grn" /><span>{{ s }}</span></div>
+        }
+        <ng-template vSide="If both changed a value">
+          <section class="part"><v-choice name="If both changed a value" [of]="[['ask', 'I decide each one'], ['ours', 'always the original'], ['theirs', 'always the trial copy']]" [(value)]="prefer" /></section>
           <section class="part"><h3>Name of the new version</h3><input #n class="field" aria-label="Name" [value]="name()" (input)="name.set(n.value)" /></section>
           <section class="part"><h3>Keep it</h3><v-choice name="How long" [of]="[[false, 'until it is cleaned away'], [true, 'for good']]" [(value)]="good" /></section>
-        </div>
+        </ng-template>
       </div>
-      <div class="foot"><span class="said">Rules and links are tested at the end</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="busy() || !plan.value()" (click)="begin()">Begin</button></div>
+      <div class="foot"><span class="said">Rules and links are tested at the end</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="busy() || !plan.value() || plan.value()!.same" (click)="begin()">Begin</button></div>
     }
   `,
 })
@@ -293,7 +298,7 @@ export class TakeOver {
       const [r, d] = await Promise.all([f.ask<Taken>({ do: 'merge', version: p.t, into: f.main(), dry: true, prefer: p.prefer }), it?.stands != null ? f.compare(it.stands, it.newest) : null]);
       const ask = (r.details as { conflicts?: readonly Clash[] } | undefined)?.conflicts ?? [];
       const tables = (d?.details?.tables ?? []).map((t) => ({ name: tableName(t), in: t.cells + t.rows_in + t.rows_out, ask: ask.filter((c) => c.table === t.table && c.database === (t.database ?? '')).length }));
-      return { conflicts: r.conflicts, tables };
+      return { conflicts: r.conflicts, tables, same: it?.stands != null && it.stands === it.newest };
     },
   });
   protected readonly row = resource({

@@ -1,4 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { LendSide } from '../frame/lend';
+import { ask } from '../ui/ask';
 import { count, day, moment, plural, size } from '../data';
 import { Shell } from '../frame/shell';
 import { iconOf } from '../ui/icon-of';
@@ -12,35 +14,33 @@ import type { VersionsPlace } from './place';
 /** One table, some of its rows, or one folder comes back from an older version. */
 @Component({
   selector: 'v-ver-back',
-  imports: [Pick, Choice, Rows, Kv, Icon],
+  imports: [LendSide, Pick, Choice, Rows, Kv, Icon],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-      <div>
-        <div class="head"><h1>{{ f.sort === 'fs' ? 'Bring a folder back' : 'Bring back from an earlier version' }}</h1><span class="mut">{{ f.sort === 'fs' ? 'from an earlier state' : 'one table, or only some of its rows' }}</span></div>
+    <div class="body">
+      <div class="head"><h1>{{ f.sort === 'fs' ? 'Bring a folder back' : 'Bring back from an earlier version' }}</h1><span class="mut">{{ f.sort === 'fs' ? 'from an earlier state' : 'one table, or only some of its rows' }}</span></div>
+      @if (f.sort === 'fs') {
+        <div class="line"><span>Folder</span><v-pick name="Folder" [of]="folders()" [(value)]="folder" /><span>as it was on</span><v-pick name="State" [of]="versions()" [(value)]="v" /></div>
+        <div class="gap"><v-list [whole]="true" name="Files" [height]="42" [rows]="changes()" [cols]="fileCols()" [icon]="icon" [iconLook]="look" [none]="files.isLoading() ? 'Comparing ..' : 'Nothing is different.'" /></div>
+        <h2 [style]="'margin: 28px 0 10px'">What was changed since then</h2>
+        <v-choice name="What was changed since then" [of]="[['stays', 'stays as it is now', 'only what is missing comes back'], ['back', 'becomes as it was', 'the file of now becomes an older state of itself'], ['both', 'both', 'the old one gets the date in its name']]" [(value)]="how" />
+      } @else {
+        <div class="line"><span>From</span><v-pick name="Version" [of]="versions()" [(value)]="v" /><span>table</span><v-pick name="Table" [of]="tables()" [(value)]="t" /></div>
+        <h2 [style]="'margin: 28px 0 10px'">What comes back</h2>
+        <v-choice name="What comes back" [of]="ways()" [(value)]="how" />
+        <h2 [style]="'margin: 28px 0 10px'">The first of them</h2>
+        <v-list [whole]="true" name="Rows" [rows]="plan.value()?.rows ?? []" [cols]="rowCols()" [picks]="false" [none]="plan.isLoading() ? 'Counting ..' : 'No row is gone.'" />
+      }
+      @if (problem()) {
+        <p class="amb gap">{{ problem() }}</p>
+      }
+      <ng-template [vSide]="f.sort === 'fs' ? 'Rights' : 'Will it fit?'">
         @if (f.sort === 'fs') {
-          <div class="line"><span>Folder</span><v-pick name="Folder" [of]="folders()" [(value)]="folder" /><span>as it was on</span><v-pick name="State" [of]="versions()" [(value)]="v" /></div>
-          <div class="gap"><v-list [whole]="true" name="Files" [height]="42" [rows]="changes()" [cols]="fileCols()" [icon]="icon" [iconLook]="look" [none]="files.isLoading() ? 'Comparing ..' : 'Nothing is different.'" /></div>
-          <h2 [style]="'margin: 28px 0 10px'">What was changed since then</h2>
-          <v-choice name="What was changed since then" [of]="[['stays', 'stays as it is now', 'only what is missing comes back'], ['back', 'becomes as it was', 'the file of now becomes an older state of itself'], ['both', 'both', 'the old one gets the date in its name']]" [(value)]="how" />
-        } @else {
-          <div class="line"><span>From</span><v-pick name="Version" [of]="versions()" [(value)]="v" /><span>table</span><v-pick name="Table" [of]="tables()" [(value)]="t" /></div>
-          <h2 [style]="'margin: 28px 0 10px'">What comes back</h2>
-          <v-choice name="What comes back" [of]="ways()" [(value)]="how" />
-          <h2 [style]="'margin: 28px 0 10px'">The first of them</h2>
-          <v-list [whole]="true" name="Rows" [rows]="plan.value()?.rows ?? []" [cols]="rowCols()" [picks]="false" [none]="plan.isLoading() ? 'Counting ..' : 'No row is gone.'" />
-        }
-        @if (problem()) {
-          <p class="amb gap">{{ problem() }}</p>
-        }
-      </div>
-      <div class="box" [style]="'align-self: start'">
-        @if (f.sort === 'fs') {
-          <section class="part"><h3>Rights of what comes back</h3><v-choice name="Rights" [of]="[[false, 'as in the folder now'], [true, 'as they were then']]" [(value)]="rights" /></section>
+          <section class="part"><h3>Of what comes back</h3><v-choice name="Rights" [of]="[[false, 'as in the folder now'], [true, 'as they were then']]" [(value)]="rights" /></section>
           <section class="part"><h3>May you do this?</h3><p class="small">It is tested for every file. What you may not write is left out, and named.</p></section>
         } @else if (plan.value(); as p) {
-          <section class="part"><h3>Will it fit?</h3>
+          <section class="part">
             @for (c of p.tests; track c.text) {
               <div class="line"><v-icon [name]="c.ok ? 'tick' : 'warn'" [class]="c.ok ? 'grn' : 'amb'" /><span>{{ c.text }}</span></div>
             }
@@ -48,7 +48,7 @@ import type { VersionsPlace } from './place';
           <section class="part"><h3>Afterwards</h3><v-kv [of]="[['Rows now', count(p.now)], ['Rows then', count(p.then)]]" /></section>
           <section class="part"><h3>Programs</h3><p class="small">Programs that wait for new rows do not run for rows that come back.</p></section>
         }
-      </div>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">What is there now is kept first, as a {{ f.word }}</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!number() || busy() || !fits()" (click)="go()">{{ word() }}</button></div>
   `,
@@ -119,8 +119,12 @@ export class Back {
     this.busy.set(false);
     if (!r) return;
     await f.again();
-    this.shell.say(`${plural(r.done, f.files ? 'file' : 'row')} came back${r.notes?.length ? `, ${r.notes.length} could not: ${r.notes[0]!.error}` : ''}`);
+    const back = `${plural(r.done, f.files ? 'file' : 'row')} came back`;
     this.close();
+    // a note can also be about a file that is back, only without its old rights: each one says itself what it is
+    const n = r.notes ?? [];
+    if (n.length) void ask(this.shell, back, [`${plural(n.length, 'note')}:`, ...n.slice(0, 12).map((x) => `${x.path}: ${x.error}`), ...(n.length > 12 ? [`and ${n.length - 12} more`] : [])], [['Close', true]]);
+    else this.shell.say(back);
   }
   protected close(): void {
     const p = this.shell.now();
@@ -136,22 +140,20 @@ interface Form {
 /** All forms that one file had. */
 @Component({
   selector: 'v-ver-file',
-  imports: [Rows, Choice, Kv],
+  imports: [LendSide, Rows, Choice, Kv],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @let f = this.f();
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-      <div>
-        <div class="head"><h1>{{ name(path()) }}</h1><span class="mut">{{ above() ? 'in the folder ' + above() : '' }}</span></div>
-        <v-list [whole]="true" name="Its forms" [height]="42" [rows]="forms.value() ?? []" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" [none]="forms.isLoading() ? 'Looking ..' : 'It was in none.'" (opened)="f.view($event.v.version, $event.file)" />
-        <h2 [style]="'margin: 28px 0 10px'">Where to</h2>
-        <v-choice name="Where to" [of]="ways()" [(value)]="where" />
-      </div>
+    <div class="body">
+      <div class="head"><h1>{{ name(path()) }}</h1><span class="mut">{{ above() ? 'in the folder ' + above() : '' }}</span></div>
+      <v-list [whole]="true" name="Its forms" [height]="42" [rows]="forms.value() ?? []" [cols]="cols()" [icon]="icon" [(chosen)]="chosen" [none]="forms.isLoading() ? 'Looking ..' : 'It was in none.'" (opened)="f.view($event.v.version, $event.file)" />
+      <h2 [style]="'margin: 28px 0 10px'">Where to</h2>
+      <v-choice name="Where to" [of]="ways()" [(value)]="where" />
       @if (one(); as o) {
-        <div class="box" [style]="'align-self: start'">
-          <section class="part"><h3>As it was in {{ f.called(o.v.version) }}</h3><v-kv [of]="[['Size', size(o.file.size)], ['Changed on', moment(o.file.mtime_ms ?? 0)]]" /></section>
+        <ng-template [vSide]="'As it was in ' + f.called(o.v.version)">
+          <section class="part"><v-kv [of]="[['Size', size(o.file.size)], ['Changed on', moment(o.file.mtime_ms ?? 0)]]" /></section>
           <section class="part"><p class="small">It is checked while it is read.</p></section>
-        </div>
+        </ng-template>
       }
     </div>
     <div class="foot"><span class="said">Only this one file is unpacked</span>

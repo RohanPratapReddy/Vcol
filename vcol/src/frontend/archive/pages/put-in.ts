@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { moment, plural, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
@@ -20,32 +21,30 @@ interface Row {
 /** Files from the disk, beside what the archive has under their names. */
 @Component({
   selector: 'a-put-in',
-  imports: [Icon, Kv],
+  imports: [LendSide, Icon, Kv],
   template: `
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-      <div>
-        <div class="head"><h1>Put files into {{ into() || u().archive()!.name }}</h1></div>
-        <table class="plain">
-          <thead><tr><th>File</th><th [style]="'text-align: right'">New</th><th [style]="'text-align: right'">In the archive</th><th>What happens</th></tr></thead>
-          <tbody>
-            @for (r of rows(); track r.name) {
-              <tr [style.background]="r === row() ? 'var(--cho)' : null" (click)="at.set($index)"><td><v-icon [name]="icon(r.name)" /> {{ r.name }}</td><td class="num" [style]="'text-align: right'">{{ size(r.size) }}</td><td class="mut" [style]="'text-align: right'">{{ r.was ? size(r.was.size) : '' }}</td><td>{{ r.does === 'same' ? 'the same, left out' : r.does }}</td></tr>
-            }
-          </tbody>
-        </table>
-        @if (gone().length) {
-          <div class="note"><b>The old {{ gone().length === 1 ? gone()[0]!.name : plural(gone().length, 'file') }} {{ gone().length === 1 ? 'is' : 'are' }} gone afterwards.</b><span>Keep this packing first if you may need the old one. Then you can still get it from there.</span></div>
-          <button type="button" class="btn" (click)="keep()">Keep this packing first</button>
-        }
-      </div>
+    <div class="body">
+      <div class="head"><h1>Put files into {{ into() || u().archive()!.name }}</h1></div>
+      <table class="plain">
+        <thead><tr><th>File</th><th [style]="'text-align: right'">New</th><th [style]="'text-align: right'">In the archive</th><th>What happens</th></tr></thead>
+        <tbody>
+          @for (r of rows(); track r.name) {
+            <tr [style.background]="r === row() ? 'var(--cho)' : null" (click)="at.set($index)"><td><v-icon [name]="icon(r.name)" /> {{ r.name }}</td><td class="num" [style]="'text-align: right'">{{ size(r.size) }}</td><td class="mut" [style]="'text-align: right'">{{ r.was ? size(r.was.size) : '' }}</td><td>{{ r.does === 'same' ? 'the same, left out' : r.does }}</td></tr>
+          }
+        </tbody>
+      </table>
+      @if (gone().length) {
+        <div class="note"><b>The old {{ gone().length === 1 ? gone()[0]!.name : plural(gone().length, 'file') }} {{ gone().length === 1 ? 'is' : 'are' }} gone afterwards.</b><span>Keep this packing first if you may need the old one. Then you can still get it from there.</span></div>
+        <button type="button" class="btn" (click)="keep()">Keep this packing first</button>
+      }
       @if (row(); as r) {
-        <div class="box" [style]="'align-self: start'">
+        <ng-template [vSide]="r.name">
           @if (r.was; as w) {
             <section class="part"><h3>In the archive</h3><v-kv [of]="[['Size', size(w.size)], ['Changed', moment(w.mtime_ms ?? 0)]]" /></section>
           }
           <section class="part"><h3>The new one</h3><v-kv [of]="[['Size', size(r.size)], ['Changed', moment(r.mtime)]]" /></section>
           <section class="part"><h3>Where to</h3><input #f class="field" aria-label="Where to" [value]="into()" (change)="into.set(f.value.trim())" /><h3>Under the name</h3><input #n class="field" aria-label="Under the name" [value]="r.name" (change)="rename(r, n.value)" /></section>
-        </div>
+        </ng-template>
       }
     </div>
     <div class="foot"><span class="said">Nothing is changed before you press the button</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!todo().length || busy()" (click)="put()">Put {{ plural(todo().length, 'file') }} in</button></div>

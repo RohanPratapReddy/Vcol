@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { LendSide } from '../frame/lend';
 import { count, day, percent, plural, said, size, sum } from '../data';
 import { Shell } from '../frame/shell';
 import { askText } from '../ui/ask';
@@ -114,34 +115,32 @@ export class Join {
 /** First a look at what would go. */
 @Component({
   selector: 'v-ver-clean',
-  imports: [Icon, Pick],
+  imports: [LendSide, Icon, Pick],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
-    <div class="body" [style]="'display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 32px'">
-      <div>
-        <div class="head"><h1>Clean</h1><span class="mut">a look first: this would go</span></div>
-        @if (plan.error(); as e) {
-          <p class="amb">{{ e.message }}</p>
-        } @else if (plan.value(); as p) {
-          @if (p.versions) {
-            <div class="line"><v-icon name="trash" /><span class="half">{{ versions(p.versions) }}</span><span class="mut">thrown away or joined, and in no list any more</span><span class="num">{{ size(p.details?.bytes ?? 0) }}</span></div>
-          } @else {
-            <p class="mut">Nothing. There is nothing that nobody needs.</p>
-          }
+    <div class="body">
+      <div class="head"><h1>Clean</h1><span class="mut">a look first: this would go</span></div>
+      @if (plan.error(); as e) {
+        <p class="amb">{{ e.message }}</p>
+      } @else if (plan.value(); as p) {
+        @if (p.versions) {
+          <div class="line"><v-icon name="trash" /><span class="half">{{ versions(p.versions) }}</span><span class="mut">thrown away or joined, and in no list any more</span><span class="num">{{ size(p.details?.bytes ?? 0) }}</span></div>
         } @else {
-          <p class="wait">Looking ..</p>
+          <p class="mut">Nothing. There is nothing that nobody needs.</p>
         }
-        <h2 [style]="'margin: 28px 0 10px'">This stays</h2>
-        @for (s of stays; track s) {
-          <div class="line"><v-icon name="tick" class="grn" /><span>{{ s }}</span></div>
-        }
-      </div>
-      <div class="box" [style]="'align-self: start'">
+      } @else {
+        <p class="wait">Looking ..</p>
+      }
+      <h2 [style]="'margin: 28px 0 10px'">This stays</h2>
+      @for (s of stays; track s) {
+        <div class="line"><v-icon name="tick" class="grn" /><span>{{ s }}</span></div>
+      }
+      <ng-template vSide="What is cleaned">
         <section class="part"><h3>Never younger than</h3><v-pick name="Days" [of]="[[0, 'any age'], [7, '7 days'], [30, '30 days'], [90, '90 days'], [365, 'a year']]" [(value)]="days" /></section>
         @if (!f().files) {
           <section class="part"><h3>Data that has to be gone</h3><p class="small">If the law or a person asks for it, rows can be taken out of every version.</p><button type="button" class="link" (click)="f().show('purge', 'Take data out')">Take data out ..</button></section>
         }
-      </div>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ plan.value()?.versions ? versions(plan.value()!.versions) + ', ' + size(plan.value()!.details?.bytes ?? 0) + '. They cannot be brought back' : 'Nothing is deleted yet' }}</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!plan.value()?.versions || busy()" (click)="go()">Clean</button></div>
   `,
