@@ -347,7 +347,7 @@ static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
     if (d->read) lgx_word_path(&a, "read=", d->read);
     { char *p = vu_path(l->work, "package.json"); lgx_word_path(&a, "read=", p); free(p); }
 #ifdef __APPLE__
-    { char *p = lgx_xcode(); if (p) lgx_word_path(&a, "read=", p); free(p); }
+    { char *p = lgx_xcode(); if (p) lgx_word_path(&a, "read=", p); free(p); static const char agreed[] = "/Library/Preferences/com.apple.dt.Xcode.plist"; if (!access(agreed, R_OK)) lgx_word_path(&a, "read=", agreed); }      /* where root's yes to the licence of Xcode is kept: without it xcrun says that nobody agreed */
 #endif
     for (int t = 0; t < LGX_TOOLS; t++) if (l->t[t].path) lgx_word_path(&a, "read=", l->t[t].root ? l->t[t].root : l->t[t].path);
     for (uint32_t k = 0; k < l->c.nsource; k++) if (l->c.source[k].lang < 0 && &l->c.source[k] == lgx_source(l, l->c.source[k].name)) { const char *at = lgx_stored(l, &l->c.source[k]); if (at) lgx_word_path(&a, "read=", at); }
