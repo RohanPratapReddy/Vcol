@@ -159,6 +159,10 @@ export abstract class Use {
   showHit(_h: PatternHit): unknown {
     return null;
   }
+  /** What it can do with files that were brought in, besides showing them. */
+  takes(): { readonly word: string; readonly run: (files: readonly Place[]) => unknown } | null {
+    return null;
+  }
   find(_text: string): readonly Found[] | Promise<readonly Found[]> {
     return [];
   }

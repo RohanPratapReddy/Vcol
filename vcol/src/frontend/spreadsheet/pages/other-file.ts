@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { Shell } from '../../common/frame/shell';
 import { ask } from '../../common/ui/ask';
 import { Pick } from '../../common/ui/parts';
@@ -48,6 +49,8 @@ const HOW = { same: 'same name, same type', name: 'same name', place: 'same plac
   `,
 })
 export class OtherFile {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   private readonly shell = inject(Shell);
   protected readonly how = HOW;
@@ -61,8 +64,7 @@ export class OtherFile {
     this.answers.update((l) => l.map((x, i) => (i === k ? v : x)));
   }
   private close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected look(): void {
     this.close();

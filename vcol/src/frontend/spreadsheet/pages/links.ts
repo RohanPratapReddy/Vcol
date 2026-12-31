@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { LendSide } from '../../common/frame/lend';
 import { count, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
@@ -199,6 +200,8 @@ export class LinkSide {
   `,
 })
 export class NewLink {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   readonly from = input<Far | null>(null);
   readonly to = input<Far | null>(null);
@@ -250,8 +253,7 @@ export class NewLink {
     this.b.set(a);
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected async save(): Promise<void> {
     const n = await this.u().keep([{ number: 0, kind: 'link', name: this.name().trim() || 'link', text: { from: this.a(), to: this.b(), about: this.reads() } }], 'The link is saved');

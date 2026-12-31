@@ -13,9 +13,9 @@ const HIGH = 20;
     <div #box class="term-box" (pointerup)="focus($event)" (wheel)="wheel($event)">
       <textarea #keys class="term-keys" autocomplete="off" autocapitalize="off" spellcheck="false" [attr.aria-label]="'Terminal ' + s.title" (keydown)="key($event)" (input)="typed()" (compositionstart)="mixing = true" (compositionend)="mixing = false; typed()" (paste)="paste($event)"></textarea>
       @for (r of s.screen.rows(); track $index) {
-        <div class="term-row">@for (c of r; track $index) {<span [class.cur]="c.cursor" [class.u]="c.under" [class.wide]="c.wide" [style.color]="c.ink" [style.background]="c.ground" [style.font-weight]="c.bold ? 700 : null" [style.opacity]="c.pale ? 0.75 : null">{{ c.text }}</span>}</div>
+        <div class="term-row">@for (c of r; track $index) {<span [class.cur]="c.cursor" [class.u]="c.under" [class.wide]="c.wide" [class.one]="c.one" [class.line-sign]="c.line" [style.width.ch]="c.line ? c.long : null" [style.color]="c.ink" [style.background]="c.line ?? c.ground" [style.font-weight]="c.bold ? 700 : null" [style.opacity]="c.pale ? 0.75 : null">{{ c.text }}</span>}</div>
       }
-      <span #probe class="unseen" aria-hidden="true">0000000000</span>
+      <span #probe class="term-probe" aria-hidden="true">0000000000</span>
     </div>
     @if (s.over(); as t) {
       <div class="box pad pale line term-over"><span>{{ t }}</span><button type="button" class="btn main" (click)="again()">Begin again</button></div>

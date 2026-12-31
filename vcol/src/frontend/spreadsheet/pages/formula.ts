@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { Shell } from '../../common/frame/shell';
 import { Choice, Pick } from '../../common/ui/parts';
 import { Grid, GridCol } from '../grid';
@@ -44,6 +45,8 @@ const LOOKS: readonly (readonly [Look, string])[] = [[{}, '1,234.56, as it is'],
   `,
 })
 export class FormulaPage {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   readonly table = input.required<string>();
   readonly name = input('');
@@ -87,8 +90,7 @@ export class FormulaPage {
     });
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected async add(): Promise<void> {
     const u = this.u();

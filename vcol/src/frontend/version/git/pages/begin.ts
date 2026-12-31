@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, resource, signal } from '@angular/core';
+import { Page } from '../../../common/frame/use';
 import { moment, plural, size, sum } from '../../../common/data';
 import { Shell } from '../../../common/frame/shell';
 import { askText } from '../../../common/ui/ask';
@@ -129,6 +130,8 @@ interface Goes {
   `,
 })
 export class NewHistory {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<GitUse>();
   readonly folder = input.required<string>();
@@ -173,8 +176,7 @@ export class NewHistory {
     await u.openCode(this.folder());
   }
   protected shut(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 const keepsCopy = signal(true);

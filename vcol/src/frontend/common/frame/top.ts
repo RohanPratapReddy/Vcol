@@ -1,4 +1,5 @@
 import { Component, ElementRef, computed, inject, resource, signal, viewChild } from '@angular/core';
+import { Drops } from '../drop/drops';
 import { Icon } from '../ui/icon';
 import { Menu, MenuItem } from '../ui/menu';
 import { patterns } from '../find/patterns';
@@ -65,6 +66,7 @@ function flat(items: readonly MenuItem[]): Found[] {
   `,
 })
 export class Top {
+  private readonly drops = inject(Drops);
   protected readonly shell = inject(Shell);
   protected readonly open = signal<'' | 'menu' | 'files'>('');
   protected readonly text = signal('');
@@ -91,7 +93,7 @@ export class Top {
   protected readonly menu = computed(() => {
     const u = this.shell.use();
     const at = u?.place();
-    const own: readonly MenuItem[] = [...(u?.menu() ?? []), ...(u && at && u.searchedAs() ? [{ label: 'Search with a pattern ..', icon: 'search' as const, run: () => patterns(this.shell, u, at) }] : []), ...(u && at ? [{ label: 'Seal and sign ..', icon: 'lock' as const, run: () => protect(this.shell, u, at) }, { label: 'Tables in many files ..', icon: 'table' as const, run: () => sets(this.shell, u, at) }, { label: 'A folder as one table ..', icon: 'folder' as const, run: () => folderTable(this.shell, u, at) }] : [])];
+    const own: readonly MenuItem[] = [...(u?.menu() ?? []), { label: 'Open files of this computer ..', icon: 'open' as const, line: !!u?.menu().length, run: () => void this.drops.choose() }, { label: 'Open a folder of this computer ..', icon: 'folderin' as const, run: () => void this.drops.choose(true) }, ...(this.drops.many() ? [{ label: `Files from this computer (${this.drops.many()})`, icon: 'doc' as const, run: () => this.drops.list() }] : []), ...(u && at && u.searchedAs() ? [{ label: 'Search with a pattern ..', icon: 'search' as const, run: () => patterns(this.shell, u, at) }] : []), ...(u && at ? [{ label: 'Seal and sign ..', icon: 'lock' as const, run: () => protect(this.shell, u, at) }, { label: 'Tables in many files ..', icon: 'table' as const, run: () => sets(this.shell, u, at) }, { label: 'A folder as one table ..', icon: 'folder' as const, run: () => folderTable(this.shell, u, at) }] : [])];
     const more = this.shell.joined()?.menu() ?? [];
     return own.length && more.length ? [...own, { ...more[0]!, line: true }, ...more.slice(1)] : [...own, ...more];
   });

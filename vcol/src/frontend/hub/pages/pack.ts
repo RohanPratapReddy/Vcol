@@ -1,6 +1,7 @@
 import { Component, WritableSignal, computed, effect, inject, input, linkedSignal, resource, signal, untracked } from '@angular/core';
 import { count, plural, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
+import { Page } from '../../common/frame/use';
 import type { Side } from '../../common/frame/use';
 import { ask, askText } from '../../common/ui/ask';
 import { chooseFiles } from '../../common/ui/files';
@@ -53,6 +54,8 @@ const FOLDERS: Readonly<Record<string, string>> = { database: 'data', dataset: '
   `,
 })
 export class PackPage {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   private readonly link = inject(Link);
   readonly u = input.required<HomeUse>();
@@ -105,8 +108,7 @@ export class PackPage {
     this.rows.update((all) => [...all, ...files.map((at) => this.row({ at, use: this.u().joint.own(this.u().hub.of(at)) ?? 'archive', what: nameOf(at.path), from: this.u().hub.of(at)?.what ?? 'file' }))]);
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected async go(): Promise<void> {
     const at = this.into();

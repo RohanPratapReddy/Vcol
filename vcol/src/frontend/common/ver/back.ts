@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { ask } from '../ui/ask';
 import { count, day, moment, plural, size } from '../data';
@@ -54,6 +55,8 @@ import type { VersionsPlace } from './place';
   `,
 })
 export class Back {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   readonly version = input.required<number>();
@@ -127,8 +130,7 @@ export class Back {
     else this.shell.say(back);
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }
 

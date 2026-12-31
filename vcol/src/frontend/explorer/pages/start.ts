@@ -1,5 +1,6 @@
 import { Component, computed, input } from '@angular/core';
 import { moment, size } from '../../common/data';
+import { Bring } from '../../common/drop/drop';
 import { Icon } from '../../common/ui/icon';
 import { RowOf, Rows } from '../../common/ui/parts';
 import { nameOf } from '../../common/wire/link';
@@ -7,13 +8,14 @@ import type { ExplorerUse } from '../explorer';
 
 @Component({
   selector: 'x-start',
-  imports: [Icon, Rows],
+  imports: [Bring, Icon, Rows],
   template: `
     <div class="center">
       <span class="ring"><v-icon name="drive" /></span>
       <h1>No file system is open</h1>
       <p>Folders, files and their rights in one file. Everybody sees what they may see.</p>
       <div class="line"><button type="button" class="btn main" (click)="u().choose()">Open a file system</button><button type="button" class="btn" (click)="u().make()">New file system</button></div>
+      <v-bring />
       @if (rows().length) {
         <div class="wide"><h2 [style]="'margin-bottom: 8px'">Last changed</h2><v-rows [of]="rows()" [key]="170" /></div>
       }

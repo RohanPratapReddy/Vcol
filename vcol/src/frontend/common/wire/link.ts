@@ -13,7 +13,7 @@ export const aboveOf = (path: string): string => path.slice(0, Math.max(0, path.
 export const under = (above: string, name: string): string => (above ? `${above}/${name}` : name);
 
 /** Which part of the engine a question is for (backend/utils/app/use.c). */
-export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons';
+export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'drop' | 'database' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons';
 export interface UseOptions {
   /** Another file on the disk: what is packed, where it is unpacked. */
   readonly to?: Place;
@@ -22,7 +22,7 @@ export interface UseOptions {
   readonly on?: WorkOptions['on'];
 }
 /** What a viewer works with (backend/utils/viewing). */
-export type ViewKind = 'markdown' | 'text' | 'hex' | 'docx' | 'pdf';
+export type ViewKind = 'markdown' | 'text' | 'hex' | 'docx' | 'pdf' | 'data';
 export interface ViewOpen {
   readonly at?: Place;
   /** A file inside the file at `at`: in an archive, a file system, or a cell. */
@@ -31,6 +31,8 @@ export interface ViewOpen {
   readonly change?: boolean;
   readonly make?: boolean;
   readonly password?: string;
+  /** How a table is read: separator, header, sheet. */
+  readonly more?: object;
   /** What LibreOffice made to be looked at. */
   readonly copy?: string;
 }
@@ -104,6 +106,7 @@ export class Link extends Connection {
     if (o.change) w.bool(7, true);
     if (o.make) w.bool(8, true);
     if (o.password) w.text(10, o.password);
+    if (o.more) w.text(11, JSON.stringify(o.more));
     if (o.copy) w.text(12, o.copy);
     const b = await this.json<{ kind: ViewKind; state: S }>(ASK.VIEW, w);
     return { view: no, kind: b.kind, state: b.state };

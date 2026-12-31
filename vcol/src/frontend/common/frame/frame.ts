@@ -1,6 +1,7 @@
 import { NgComponentOutlet, NgTemplateOutlet } from '@angular/common';
 import { Component, ElementRef, HostListener, afterRenderEffect, booleanAttribute, computed, inject, input, viewChild } from '@angular/core';
 import { clock, plural } from '../data';
+import { DropPlace } from '../drop/drop';
 import { Icon } from '../ui/icon';
 import { Menu } from '../ui/menu';
 import { Link } from '../wire/link';
@@ -13,7 +14,7 @@ import { Top } from './top';
 /** The window of every app: with one use as an app by itself, with several and the bar at the left as the hub. */
 @Component({
   selector: 'v-frame',
-  imports: [NgComponentOutlet, NgTemplateOutlet, Icon, Menu, Left, PageBox, Top],
+  imports: [NgComponentOutlet, NgTemplateOutlet, DropPlace, Icon, Menu, Left, PageBox, Top],
   host: { class: 'app', '[class.beside]': 'bar()' },
   template: `
     @if (bar()) {
@@ -139,6 +140,7 @@ import { Top } from './top';
       <span class="end" role="status">{{ shell.use()?.status() }}</span>
     </footer>
 
+    <v-drop />
     @if (shell.menuAt(); as m) {
       <v-menu [items]="m.items" [at]="m" (closed)="shell.menuAt.set(null)" />
     }

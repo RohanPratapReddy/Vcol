@@ -315,8 +315,8 @@ export class DatasetUse extends Use {
   check(table: string): void {
     this.open(`check:${table}`, table, CheckTable, { table });
   }
-  import(): void {
-    this.open('import', 'Import', ImportData);
+  import(from?: Place): void {
+    this.open(from ? `import:${from.folder}:${from.path}` : 'import', 'Import', ImportData, { from: from ?? null });
   }
   paste(text: string): void {
     this.open('paste', this.d()?.tables().length ? 'New table' : 'new', PasteTable, { text });

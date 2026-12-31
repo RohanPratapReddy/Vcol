@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { Shell } from '../../common/frame/shell';
 import { askText } from '../../common/ui/ask';
 import { chooseFile } from '../../common/ui/files';
@@ -24,6 +25,8 @@ import type { PermMode } from '../model';
   `,
 })
 export class MakeFs {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   protected readonly at = signal<Place | null>(null);
@@ -58,8 +61,7 @@ export class MakeFs {
     await this.shell.try(() => this.u().openFile(at));
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 @Component({

@@ -10,6 +10,11 @@ export interface Run {
   readonly under: boolean;
   readonly cursor: boolean;
   readonly wide: boolean;
+  /** A sign that the font may not have: it gets the room of one letter, whatever font it comes from. */
+  readonly one: boolean;
+  /** The lines of a frame are drawn, so that they meet: the picture of them, for so many letters. */
+  readonly line: string | null;
+  readonly long: number;
 }
 interface Look {
   ink: string | null;
@@ -35,6 +40,14 @@ function colour(n: number, ink = false): string {
   if (n > 231) return `rgb(${[0, 0, 0].map(() => 8 + 10 * (n - 232)).join(' ')})`;
   const k = n - 16;
   return `rgb(${CUBE[Math.floor(k / 36)]} ${CUBE[Math.floor(k / 6) % 6]} ${CUBE[k % 6]})`;
+}
+/** Where the lines of a sign go: 1 left, 2 right, 4 up, 8 down. */
+const ARMS: Readonly<Record<string, number>> = { '─': 3, '│': 12, '┌': 10, '┐': 9, '└': 6, '┘': 5, '├': 14, '┤': 13, '┬': 11, '┴': 7, '┼': 15, '╭': 10, '╮': 9, '╯': 5, '╰': 6 };
+const STROKE = 'linear-gradient(currentColor, currentColor)';
+function lines(arms: number): string {
+  const across = arms & 3 ? `${STROKE} ${arms & 1 ? 'left' : 'right'} center / ${(arms & 3) === 3 ? '100%' : 'calc(50% + 0.5px)'} 1px no-repeat` : '';
+  const down = arms & 12 ? `${STROKE} center ${arms & 4 ? 'top' : 'bottom'} / 1px ${(arms & 12) === 12 ? '100%' : 'calc(50% + 0.5px)'} no-repeat` : '';
+  return [across, down].filter(Boolean).join(', ');
 }
 const ZERO = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
 /** How many places it takes: the ranges that terminals agree on. */
@@ -245,8 +258,12 @@ export class Screen {
         const wide = width(c.text) === 2;
         const [ink, ground] = c.turned ? [c.ground ?? 'var(--surf)', c.ink ?? 'var(--ink)'] : [c.ink, c.ground];
         const key = `${ink}|${ground}|${c.bold}|${c.pale}|${c.under}|${cursor}`;
-        if (key === last && !wide && !out.at(-1)!.wide) out[out.length - 1] = { ...out.at(-1)!, text: out.at(-1)!.text + c.text };
-        else out.push({ text: c.text, ink, ground, bold: c.bold, pale: c.pale, under: c.under, cursor, wide });
+        const arms = ARMS[c.text] ?? 0;
+        const one = !wide && !arms && c.text >= '\u2190';
+        const o = out.at(-1);
+        if (key === last && arms === 3 && o!.text.startsWith('─')) out[out.length - 1] = { ...o!, text: o!.text + c.text, long: o!.long + 1 };
+        else if (key === last && !wide && !one && !arms && !o!.wide && !o!.one && !o!.line) out[out.length - 1] = { ...out.at(-1)!, text: out.at(-1)!.text + c.text };
+        else out.push({ text: c.text, ink, ground, bold: c.bold, pale: c.pale, under: c.under, cursor, wide, one, line: arms ? `${lines(arms)}${ground ? `, ${ground}` : ''}` : null, long: 1 });
         last = key;
       }
       const old = was[y];

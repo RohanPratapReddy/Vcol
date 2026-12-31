@@ -310,6 +310,7 @@ export class WriteFile extends GitPage {
   }
   protected async save(propose: boolean): Promise<void> {
     this.busy.set(true);
+    this.u().status.set('Saving ..');
     const c = this.c();
     const q = { do: 'write', branch: this.on(), seen: this.seen(), changes: [{ path: this.path(), text: this.text() }], text: this.title(), by: { name: this.u().user() } };
     const r = await this.shell.try(async () => {

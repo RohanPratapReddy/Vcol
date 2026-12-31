@@ -1,5 +1,6 @@
 import { Component, computed, inject, input } from '@angular/core';
 import { count, plural, size } from '../../common/data';
+import { Bring } from '../../common/drop/drop';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
 import { Col, List } from '../../common/ui/list';
@@ -11,7 +12,7 @@ import { shown } from '../values';
 /** Before a file is open. */
 @Component({
   selector: 'd-start',
-  imports: [Icon],
+  imports: [Bring, Icon],
   template: `
     <div class="body">
       <div class="head"><h1>Datasets</h1><span class="mut">tables, sheets and pages in one file</span></div>
@@ -20,6 +21,7 @@ import { shown } from '../values';
         <button type="button" class="box pad" (click)="u().import()"><v-icon name="import" /><h2>Import</h2><span class="mut">spreadsheet, CSV, JSON lines, Parquet</span></button>
         <button type="button" class="box pad" (click)="u().paste('')"><v-icon name="grid" /><h2>Make a table</h2><span class="mut">paste rows, or name the columns and type</span></button>
       </div>
+      <v-bring />
       @if (u().known().length) {
         <h2 class="gap">Last changed</h2>
         <div class="rows gap">
@@ -45,7 +47,7 @@ export class StartData {
 @Component({
   selector: 'd-home',
   imports: [List, Icon],
-  host: { '(paste)': 'pasted($event)', '(dragover)': '$event.preventDefault()', '(drop)': 'dropped($event)' },
+  host: { '(paste)': 'pasted($event)' },
   template: `
     @let d = u().d()!;
     @if (!d.tables().length) {
@@ -161,13 +163,5 @@ export class Home {
   }
   protected async fromClipboard(): Promise<void> {
     this.u().paste(await navigator.clipboard.readText().catch(() => ''));
-  }
-  protected async dropped(e: DragEvent): Promise<void> {
-    e.preventDefault();
-    const f = e.dataTransfer?.files[0];
-    if (!f) return;
-    // a page is never told where a dropped file lies, so only its text can be taken
-    if (/\.(csv|tsv|txt)$/i.test(f.name) && f.size < 16 << 20) this.u().paste(await f.text());
-    else this.shell.say(`Choose ${f.name} with "Import": the browser does not say where a dropped file lies`, 'Import', () => this.u().import());
   }
 }

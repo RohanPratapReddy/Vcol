@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { count, plural, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { chooseFile } from '../../common/ui/files';
@@ -28,10 +29,6 @@ interface How {
   readonly empty: readonly string[];
 }
 const KINDS = [['xlsx', 'Spreadsheet'], ['csv', 'CSV'], ['jsonl', 'JSON lines'], ['parquet', 'Parquet']] as const;
-const closed = (u: DatasetUse): void => {
-  const p = u.shell.now();
-  if (p) void u.shell.close(p, true);
-};
 /** The file that gets the tables: the open one, or a new one that the person names. */
 async function target(u: DatasetUse, first: string): Promise<Place | null> {
   const d = u.d();
@@ -99,6 +96,8 @@ async function target(u: DatasetUse, first: string): Promise<Place | null> {
   `,
 })
 export class ImportData {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   private readonly shell = inject(Shell);
   private readonly link = inject(Link);
@@ -107,7 +106,8 @@ export class ImportData {
   protected readonly count = count;
   protected readonly plural = plural;
   protected readonly kinds = KINDS;
-  protected readonly at = signal<Place | null>(null);
+  readonly from = input<Place | null>(null);
+  protected readonly at = linkedSignal(() => this.from());
   protected readonly how = signal<How>({ header: true, dates: 'ymd', comma: false, empty: [] });
   protected readonly names = signal<ReadonlyMap<number, string>>(new Map());
   protected readonly source = resource({
@@ -163,7 +163,7 @@ export class ImportData {
   }
   protected readonly ready = computed(() => this.taken().size > 0 && (this.source.value()?.sheets ?? []).every((s, k) => !this.taken().has(k) || !this.bad(k, s)));
   protected close(): void {
-    closed(this.u());
+    void this.u().shell.close(this.thisPage, true);
   }
   protected async go(): Promise<void> {
     const u = this.u();
@@ -216,6 +216,8 @@ export class ImportData {
   `,
 })
 export class PasteTable {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   readonly text = input('');
   private readonly shell = inject(Shell);
@@ -281,7 +283,7 @@ export class PasteTable {
     effect(() => this.u().status.set(this.text() ? 'A look at what you pasted, nothing is written yet' : 'A new table, nothing is written yet'));
   }
   protected close(): void {
-    closed(this.u());
+    void this.u().shell.close(this.thisPage, true);
   }
   protected async make(): Promise<void> {
     const u = this.u();

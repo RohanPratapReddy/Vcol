@@ -6,7 +6,7 @@ import { CODE, VcolError, messageOf } from '../wire/connection';
 import { Link, Place, Program, ViewKind, nameOf } from '../wire/link';
 
 /** The ways to look at a file. */
-export type Way = 'read' | 'source' | 'both' | 'text' | 'pages' | 'slides' | 'picture' | 'sound' | 'film' | 'hex' | 'entropy';
+export type Way = 'read' | 'source' | 'both' | 'text' | 'pages' | 'slides' | 'picture' | 'sound' | 'film' | 'table' | 'hex' | 'entropy';
 /** How somebody wants files to be shown at first. The hub sets it; an app by itself leaves it. */
 export interface Taste {
   readonly first: Partial<Readonly<Record<Kind, Way>>>;
@@ -16,7 +16,7 @@ export interface Taste {
   readonly letters: string;
 }
 export const taste = signal<Taste>({ first: {}, signs: false, wraps: true, per: 16, letters: 'ascii' });
-export const WAYS: Readonly<Record<Way, string>> = { read: 'Read', source: 'Source', both: 'Both', text: 'Text', pages: 'Pages', slides: 'Slides', picture: 'Picture', sound: 'Sound', film: 'Film', hex: 'Hex', entropy: 'Entropy' };
+export const WAYS: Readonly<Record<Way, string>> = { read: 'Read', source: 'Source', both: 'Both', text: 'Text', pages: 'Pages', slides: 'Slides', picture: 'Picture', sound: 'Sound', film: 'Film', table: 'Table', hex: 'Hex', entropy: 'Entropy' };
 
 /** What an app says about the files that it shows: where they lie, and what saving means there. */
 export interface Keeper {
@@ -85,7 +85,9 @@ function waysOf(k: Kind, name: string): readonly Way[] {
     case 'picture': return ['picture', 'hex'];
     case 'sound': return ['sound', 'hex'];
     case 'film': return ['film', 'hex'];
-    case 'text': case 'table': return ['text', 'hex'];
+    case 'table': return ending(name) === 'parquet' ? ['table', 'hex'] : ['table', 'text', 'hex'];
+    case 'sheet': return /^xls[xm]$/.test(ending(name)) ? ['table', 'hex'] : ['hex', 'entropy'];
+    case 'text': return ending(name) === 'json' ? ['table', 'text', 'hex'] : ['text', 'hex'];
     default: return ['hex', 'entropy'];
   }
 }
@@ -96,10 +98,14 @@ export class Viewed {
   readonly kind = signal<Kind>('other');
   readonly way = signal<Way>('hex');
   readonly ways = computed<readonly Way[]>(() => {
-    const w = waysOf(this.kind(), this.name);
+    const w = waysOf(this.kind(), this.name).filter((x) => x !== 'table' || !this.plain());
     return this.entropy() && !w.includes('entropy') ? [...w, 'entropy'] : w;
   });
   readonly entropy = signal(false);
+  /** Its name says that it is a table, and what is in it does not. */
+  readonly plain = signal(false);
+  /** How a table is read, when the person has said it. */
+  reads: Readonly<Record<string, unknown>> = {};
   readonly change = signal(false);
   readonly problem = signal('');
   /** The service of a viewer needs to be there first. */
@@ -110,6 +116,7 @@ export class Viewed {
   readonly paper: Session<PaperState>;
   readonly pdf: Session<PdfState>;
   readonly notes: Session<NoteState>;
+  readonly data: Session<DataState>;
   private readonly began = new Map<ViewKind, Promise<void>>();
   /** What the right pane shows besides; set by the page that is shown. */
   readonly at = signal(0);
@@ -117,13 +124,16 @@ export class Viewed {
   readonly openIn = signal(false);
   /** The same for saving it as another kind. */
   readonly saveAs = signal(false);
-  readonly unsaved = computed(() => [this.text, this.hex, this.paper, this.pdf, this.notes].some((s) => s.state()?.changed));
+  readonly unsaved = computed(() => this.sessions().some((s) => s.state()?.changed));
   /** What each way of looking says at the bottom; the one that is shown counts. */
   private readonly says = signal<{ readonly hex?: string; readonly entropy?: string; readonly rest?: string }>({});
   readonly status = computed(() => {
     const w = this.way();
     return this.says()[w === 'hex' || w === 'entropy' ? w : 'rest'] ?? '';
   });
+  private sessions(): readonly Session[] {
+    return [this.text, this.hex, this.paper, this.pdf, this.notes, this.data] as readonly Session[];
+  }
   tell(text: string, of: 'hex' | 'entropy' | 'rest' = 'rest'): void {
     if (untracked(this.says)[of] !== text) this.says.update((s) => ({ ...s, [of]: text }));
   }
@@ -148,6 +158,7 @@ export class Viewed {
     this.paper = new Session(link);
     this.pdf = new Session(link);
     this.notes = new Session(link);
+    this.data = new Session(link);
   }
 
   /** Looks what it is. Its name says it for media; else what is in it counts more. */
@@ -168,9 +179,13 @@ export class Viewed {
         // then its name has to do
       }
     }
+    // a table is opened to see whether it is one: a .json can be anything
+    if (['table', 'sheet', 'text'].includes(k) && waysOf(k, this.name).includes('table') && (!want || want === 'table')) await this.session('data').catch(() => this.plain.set(true));
     this.kind.set(k);
     if (want === 'entropy') this.entropy.set(true);
-    const way = want ?? taste().first[k];
+    // one record in a .json is mostly settings, not a table
+    const alone = k === 'text' && !this.plain() && (this.data.state()?.rows ?? 0) < 2;
+    const way = want ?? (k === 'text' && !alone && this.data.state() ? undefined : (taste().first[k] ?? (alone ? 'text' : undefined)));
     this.way.set(way && this.ways().includes(way) ? way : this.ways()[0]!);
     this.ready.set(true);
   }
@@ -179,8 +194,8 @@ export class Viewed {
   session(kind: ViewKind, password?: string): Promise<void> {
     let p = this.began.get(kind);
     if (!p) {
-      const s = { text: this.text, hex: this.hex, docx: this.paper, pdf: this.pdf, markdown: this.notes }[kind] as Session;
-      p = s.open({ at: this.place, inside: this.inside || undefined, kind, change: this.keeper.why() === null, password });
+      const s = { text: this.text, hex: this.hex, docx: this.paper, pdf: this.pdf, markdown: this.notes, data: this.data }[kind] as Session;
+      p = s.open({ at: this.place, inside: this.inside || undefined, kind, change: this.keeper.why() === null, password, ...(kind === 'data' && Object.keys(this.reads).length ? { more: this.reads } : {}) });
       p.catch(() => this.began.delete(kind));
       this.began.set(kind, p);
     }
@@ -201,6 +216,7 @@ export class Viewed {
   sessionOf(way: Way): Session | null {
     const k = this.kind();
     if (way === 'hex') return this.hex;
+    if (way === 'table') return this.data;
     if (k === 'markdown') return this.notes;
     if (way === 'text' && (k === 'text' || k === 'table')) return this.text;
     if (way === 'pages') return k === 'pdf' ? this.pdf : k === 'document' ? this.paper : null;
@@ -239,7 +255,7 @@ export class Viewed {
   }
   /** After a save the other ways to look at it show the old bytes: they open anew when they are wanted. */
   private renew(saved: Session): void {
-    for (const [kind, s] of [['text', this.text], ['hex', this.hex], ['docx', this.paper], ['pdf', this.pdf], ['markdown', this.notes]] as const) {
+    for (const [kind, s] of [['text', this.text], ['hex', this.hex], ['docx', this.paper], ['pdf', this.pdf], ['markdown', this.notes], ['data', this.data]] as const) {
       if ((s as Session) === saved || !s.view || s.state()?.changed) continue;
       s.close();
       this.began.delete(kind);
@@ -255,13 +271,13 @@ export class Viewed {
     if (this.unsaved()) {
       const k = await ask(this.shell, `Close ${this.name}?`, ['There are changes that are not saved.'], [['Stay'], ['Throw my changes away'], ['Save', true]]);
       if (k < 1) return false;
-      if (k === 2) for (const s of [this.text, this.hex, this.paper, this.pdf, this.notes] as readonly Session[]) if (s.state()?.changed && !(await this.save(s))) return false;
+      if (k === 2) for (const s of this.sessions()) if (s.state()?.changed && !(await this.save(s))) return false;
     }
     this.end();
     return true;
   }
   end(): void {
-    for (const s of [this.text, this.hex, this.paper, this.pdf, this.notes] as readonly Session[]) s.close();
+    for (const s of this.sessions()) s.close();
     this.began.clear();
     for (const f of this.ends) f();
   }
@@ -270,7 +286,7 @@ export class Viewed {
   /** All of its bytes, for what the browser shows itself. */
   async whole(most: number): Promise<Uint8Array<ArrayBuffer>> {
     if (this.bytes > most) throw new VcolError(CODE.LIMIT, 'It is too large to be shown in the page. Take it out, or open it with another program.');
-    return this.link.useBytes('file', this.place, { do: 'read', inside: this.inside });
+    return this.link.useBytes('file', this.place, { do: 'read', ...(this.inside ? { inside: this.inside } : {}) });
   }
   pick(o: { readonly title: string; readonly word?: string; readonly value?: string; readonly note?: string; readonly button?: string; readonly secret?: boolean }): Promise<string | undefined> {
     return askText(this.shell, o);
@@ -298,6 +314,19 @@ export interface TextState extends State {
   readonly tabs: boolean;
   readonly lines: number;
   readonly all: boolean;
+}
+export interface DataState extends State {
+  readonly format: string;
+  readonly rows: number;
+  readonly columns: readonly { readonly name: string; readonly type: string }[];
+  readonly separator?: string;
+  readonly header?: boolean;
+  readonly as?: string;
+  readonly sheet?: string;
+  readonly sheets?: readonly string[];
+  /** It can find and replace. */
+  readonly finds?: boolean;
+  readonly wrong?: readonly { readonly row: number; readonly column: string; readonly why: string }[];
 }
 export interface HexState extends State {
   readonly size: number;

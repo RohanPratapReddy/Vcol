@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { LendSide } from '../../common/frame/lend';
 import { Kind, kindOf, percent, plural, size, sum } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
@@ -77,6 +78,8 @@ import type { Report } from '../model';
   `,
 })
 export class NewArchive {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ArchiveUse>();
   readonly from = input<Place | null>(null);
@@ -160,12 +163,10 @@ export class NewArchive {
     }
   }
   protected async show(): Promise<void> {
-    const p = this.shell.now();
-    if (p) await this.shell.close(p, true);
+    await this.shell.close(this.thisPage, true);
     await this.shell.try(() => this.u().openFile(this.target()!));
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }

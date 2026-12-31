@@ -109,3 +109,7 @@ dialog.win::backdrop { background: rgb(15 18 21 / 28%); }
 .uses > [aria-current='true'] .icon { color: var(--ink); }
 .uses > i { width: 40px; height: 1px; margin: 4px 0; background: var(--line); }
 .uses > .gap { flex: 1; }
+
+/* while files are held over the window */
+.drop-over { position: fixed; z-index: 45; inset: 10px; display: grid; border: 2px dashed var(--blu); border-radius: 10px; background: color-mix(in oklab, var(--surf) 94%, transparent); pointer-events: none; }
+.drop-over .center { justify-content: center; padding: 24px; }

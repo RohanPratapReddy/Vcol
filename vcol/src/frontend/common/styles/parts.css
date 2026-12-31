@@ -123,9 +123,14 @@ table.plain td.cut { max-width: 0; }
 
 /* ---- the terminal: a grid of characters */
 .term { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--surf); }
-.term-box { flex: 1; min-height: 0; overflow: hidden; padding: 6px 12px; outline: none; cursor: text; font: 600 12.5px/20px var(--mono); font-variant-ligatures: none; }
+.term-box { flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 6px 12px; outline: none; cursor: text; font: 600 12.5px/20px var(--mono); font-variant-ligatures: none; }
 .term-row { height: 20px; white-space: pre; user-select: text; }
+/* ten digits, to measure how wide one is: it has to keep its own width */
+.term-probe { position: absolute; visibility: hidden; white-space: pre; }
+.term-row > span { display: inline-block; height: 20px; vertical-align: top; }
 .term-row .wide { display: inline-block; overflow: hidden; width: 2ch; }
+.term-row .one { display: inline-block; width: 1ch; height: 20px; vertical-align: top; text-align: center; }
+.term-row .line-sign { display: inline-block; overflow: hidden; height: 20px; vertical-align: top; -webkit-text-fill-color: transparent; }
 .term-row .u { box-shadow: inset 0 -1px var(--line); }
 .term-row .cur { background: var(--ink) !important; color: var(--surf) !important; }
 .term-box:not(:focus-within) .cur { outline: 1px solid var(--field); background: none !important; color: inherit !important; }

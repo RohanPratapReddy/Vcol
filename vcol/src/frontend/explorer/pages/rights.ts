@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
 import { Shell } from '../../common/frame/shell';
-import type { Page } from '../../common/frame/use';
+import { Page } from '../../common/frame/use';
 import { Icon } from '../../common/ui/icon';
 import { Col, List } from '../../common/ui/list';
 import { Choice, Pick, Tick } from '../../common/ui/parts';
@@ -160,6 +160,8 @@ export function pickOf(p: Page): ReturnType<typeof signal<ReadonlySet<Right>>> {
   `,
 })
 export class NewRule {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   readonly path = input.required<string>();
@@ -186,8 +188,7 @@ export class NewRule {
     this.u().rights(this.path());
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 @Component({

@@ -1,5 +1,7 @@
 import { Component, computed, effect, inject, input, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { moment, plural, size, sum } from '../../common/data';
+import { Drops } from '../../common/drop/drops';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
 import { iconOf } from '../../common/ui/icon-of';
@@ -34,6 +36,9 @@ import { outside } from '../model';
   `,
 })
 export class PutInto {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
+  private readonly drops = inject(Drops);
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   readonly files = input.required<readonly Place[]>();
@@ -46,6 +51,7 @@ export class PutInto {
   protected readonly icon = iconOf;
   protected readonly where = computed(() => outside(this.folder()).replaceAll('/', ' / ') || this.u().fs()!.name);
   protected readonly from = computed(() => {
+    if (this.files().some((f) => this.drops.of(f))) return 'this computer';
     const f = this.files()[0]!;
     return [this.shell.folderName(f.folder), ...aboveOf(f.path).split('/').filter(Boolean)].join(' / ');
   });
@@ -92,7 +98,6 @@ export class PutInto {
     if (ok) this.close();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }

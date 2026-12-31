@@ -167,7 +167,7 @@ export class VersionUse extends Use {
       { label: 'Overview of all versions', icon: 'home', line: true, run: () => this.home() },
       { label: 'Room and checks', icon: 'care', run: f?.has() ? () => f.show('room', 'Room and checks') : null },
       { label: 'Older states inside the file', icon: 'clock', run: f && !f.files ? () => this.inside(f.place) : null, why: 'Only files with tables have them' },
-      { label: 'Git: code in this file ..', note: 'new window', icon: 'code', line: true, run: f?.sort === 'fs' ? () => openGit(this, f.place) : null, why: 'For source code that lies in a file system' },
+      { label: 'Git: code in this file ..', note: 'new window', icon: 'code', line: true, run: f?.sort === 'fs' && f.place.folder < this.link.folders().length ? () => openGit(this, f.place) : null, why: f?.sort === 'fs' ? 'A file from this computer is only open in this window. Save it to a folder of the service first' : 'For source code that lies in a file system' },
       { label: 'Close', note: 'Ctrl+W', icon: 'cross', line: true, run: f ? () => this.shut(f) : null },
     ];
   }

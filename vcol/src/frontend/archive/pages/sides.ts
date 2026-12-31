@@ -15,7 +15,7 @@ import type { Item } from '../model';
         <h3>In this archive</h3>
         <v-kv [of]="[['Files', count(i.files)], ['Folders', count(i.folders)], ['Unpacked', size(i.bytes)], ['Packed', size(i.size)]]" />
         <v-meter name="Packed" [part]="i.size" [all]="i.bytes" />
-        <p class="small">packed to {{ percent(i.size, i.bytes) }} of its size</p>
+        <p class="small">{{ i.size > i.bytes ? 'too small to become smaller: the archive itself takes a few kB' : 'packed to ' + percent(i.size, i.bytes) + ' of its size' }}</p>
       </section>
       <section class="part"><v-kv [of]="[['Changed', moment(a.mtime()) || '-'], ['Last tested', tested()], ['Encrypted', i.encrypted ? 'yes' : 'no'], ['Sealed by', i.sealed_by || 'nobody']]" /></section>
       <section class="part"><button type="button" class="btn main" (click)="u().unpack([])">Unpack all</button><button type="button" class="btn" (click)="u().test()">Test</button></section>

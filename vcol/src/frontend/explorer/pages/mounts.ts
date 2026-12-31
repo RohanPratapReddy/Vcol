@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { plural, said } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { chooseFile } from '../../common/ui/files';
@@ -27,6 +28,8 @@ import type { Mounted } from '../model';
   `,
 })
 export class Connect {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   protected readonly to = signal<Place | null>(null);
@@ -56,8 +59,7 @@ export class Connect {
     this.u().showMounts();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 @Component({

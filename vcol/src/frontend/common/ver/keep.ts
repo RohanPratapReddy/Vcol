@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { count, day, plural, size, sum } from '../data';
 import { Shell } from '../frame/shell';
@@ -47,6 +48,8 @@ function week(d: Date): number {
   `,
 })
 export class KeepNow {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   protected readonly name = signal('');
@@ -90,8 +93,7 @@ export class KeepNow {
     f.all();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 

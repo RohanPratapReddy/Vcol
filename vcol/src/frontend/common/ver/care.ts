@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { count, day, percent, plural, said, size, sum } from '../data';
 import { Shell } from '../frame/shell';
@@ -63,6 +64,8 @@ export class Good {
   `,
 })
 export class Join {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   protected readonly name = signal('');
@@ -107,8 +110,7 @@ export class Join {
     this.close();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }
 
@@ -146,6 +148,8 @@ export class Join {
   `,
 })
 export class Clean {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   protected readonly days = signal(30);
@@ -167,8 +171,7 @@ export class Clean {
     this.close();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }
 

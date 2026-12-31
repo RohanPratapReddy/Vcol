@@ -11,7 +11,7 @@ import type { Use } from './use';
 /** What every one of the programs does when it begins, and before it ends. */
 export function begin(shell: Shell, link: Link, locked: (on: boolean) => void = () => undefined): void {
   let first: readonly Place[] = [];
-  const unsaved = (): boolean => shell.pages().some((p) => p.mark());
+  const unsaved = (): boolean => shell.pages().some((p) => p.mark()) || shell.kept() > 0;
   onBegan((b) => {
     locked(b.locked);
     if (b.brought.problem) shell.say(b.brought.problem);

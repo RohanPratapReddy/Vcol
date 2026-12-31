@@ -40,11 +40,11 @@ export const byName = (a: { readonly name: string }, b: { readonly name: string 
 export const ending = (name: string): string => (/\.([^./]+)$/.exec(name)?.[1] ?? '').toLowerCase();
 
 /** What a page calls a file, by its name alone. */
-export type Kind = 'picture' | 'sound' | 'film' | 'table' | 'text' | 'markdown' | 'document' | 'pdf' | 'slides' | 'sheet' | 'program' | 'packed' | 'vcol' | 'other';
+export type Kind = 'picture' | 'sound' | 'film' | 'table' | 'text' | 'markdown' | 'document' | 'pdf' | 'slides' | 'sheet' | 'program' | 'packed' | 'vcol' | 'database' | 'other';
 const KINDS: readonly (readonly [Kind, string])[] = [
   ['picture', 'jpg jpeg png gif webp bmp avif svg ico tif tiff heic'], ['sound', 'mp3 flac wav ogg oga opus m4a aac wma aiff'], ['film', 'mp4 mkv webm mov avi m4v mpg mpeg wmv ogv'],
-  ['table', 'csv tsv parquet'], ['markdown', 'md markdown'], ['document', 'docx doc odt rtf'], ['pdf', 'pdf'], ['slides', 'pptx ppt odp'], ['sheet', 'xlsx xls ods'],
-  ['program', 'exe dll so sh bat cmd ps1 msi app deb rpm jar'], ['packed', 'zip gz xz zst 7z rar tar bz2'], ['vcol', 'vcol qvcol dvcol'],
+  ['table', 'csv tsv tab jsonl ndjson parquet'], ['markdown', 'md markdown'], ['document', 'docx doc odt rtf'], ['pdf', 'pdf'], ['slides', 'pptx ppt odp'], ['sheet', 'xlsx xlsm xls ods'],
+  ['program', 'exe dll so sh bat cmd ps1 msi app deb rpm jar'], ['packed', 'zip gz tgz xz zst tzst 7z rar tar bz2'], ['vcol', 'vcol qvcol dvcol'], ['database', 'db db3 sqlite sqlite3'],
   ['text', 'txt log json xml html htm css js ts c h cpp hpp rs go py java kt rb php sql yml yaml toml ini conf cfg tex srt'],
 ];
 const known = new Map(KINDS.flatMap(([k, all]) => all.split(' ').map((e) => [e, k] as const)));

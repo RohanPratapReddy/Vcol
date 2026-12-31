@@ -75,6 +75,8 @@ export class Shell {
   readonly problems = signal<readonly Problem[]>([]);
   readonly jobs = signal<readonly Job[]>([]);
   readonly going = computed(() => this.jobs().filter((j) => j.state === 'runs').length);
+  /** Copies of files of this computer that were changed and not saved back. */
+  readonly kept = signal(0);
   private jobNo = 0;
   private timer = 0;
 
@@ -216,10 +218,16 @@ export class Shell {
     }
   }
 
+  /** Shows a file that no use takes. */
+  other: ((at: Place) => Promise<void>) | null = null;
   /** Files that were named when the program began. */
   arrive(files: readonly Place[]): void {
     void (async () => {
-      for (const f of files) for (const u of this.uses()) if (await this.try(() => u.openFile(f))) break;
+      for (const f of files) {
+        let open = false;
+        for (const u of this.uses()) if ((open = (await this.try(() => u.openFile(f))) ?? true)) break;
+        if (!open) await this.other?.(f);
+      }
     })();
   }
   folderName(n: number): string {

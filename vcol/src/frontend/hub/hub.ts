@@ -105,7 +105,7 @@ export class HubApp {
     effect(() => {
       const t = this.hub.settings().text;
       const md: Way = t.md === 'md' ? 'read' : t.md === 'text' ? 'source' : 'hex';
-      taste.set({ first: { markdown: md, text: t.txt, table: t.txt, picture: t.picture }, signs: t.signs, wraps: t.wraps, per: t.per, letters: t.letters });
+      taste.set({ first: { markdown: md, text: t.txt, picture: t.picture }, signs: t.signs, wraps: t.wraps, per: t.per, letters: t.letters });
     });
     effect(() => {
       const u = this.shell.use();

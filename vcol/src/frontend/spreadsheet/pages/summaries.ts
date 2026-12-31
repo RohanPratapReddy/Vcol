@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal, viewChild } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { LendSide } from '../../common/frame/lend';
 import { copyText, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
@@ -147,6 +148,8 @@ const LOOKS: readonly (readonly [Look, string])[] = [[{}, 'as it is'], [{ places
   `,
 })
 export class EditSummary {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   readonly number = input(0);
   readonly table = input('');
@@ -205,8 +208,7 @@ export class EditSummary {
     return n ? `${plural(n, 'thing')} ${n === 1 ? 'uses' : 'use'} it and will show the new value` : 'Nothing uses it yet';
   });
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected async save(): Promise<void> {
     const text: SummaryOf = { title: this.title().trim(), table: this.from(), formula: this.text(), ...(this.about().trim() ? { about: this.about().trim() } : {}), ...(Object.keys(this.look()).length ? { look: this.look() } : {}) };

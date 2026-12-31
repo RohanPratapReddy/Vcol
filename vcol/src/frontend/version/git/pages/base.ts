@@ -1,18 +1,19 @@
 import { Directive, inject, input } from '@angular/core';
 import { Shell } from '../../../common/frame/shell';
-import type { Page } from '../../../common/frame/use';
+import { Page } from '../../../common/frame/use';
 import type { GitUse } from '../git';
 import type { Code } from '../model';
 
 /** What every page of the code has. */
 @Directive()
 export abstract class GitPage {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   protected readonly shell = inject(Shell);
   readonly u = input.required<GitUse>();
   readonly c = input.required<Code>();
   protected shut(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }
 /** The right pane of a page. What both share is kept by the page. */

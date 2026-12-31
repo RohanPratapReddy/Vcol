@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { count, ending, plural, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { chooseFile } from '../../common/ui/files';
@@ -127,6 +128,8 @@ interface ConfigFile {
   `,
 })
 export class Share {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   readonly u = input.required<DatasetUse>();
   readonly want = input<Want>('');
   private readonly shell = inject(Shell);
@@ -181,8 +184,7 @@ export class Share {
     effect(() => this.u().status.set(this.said()));
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
   protected async go(w: Want): Promise<void> {
     const u = this.u();

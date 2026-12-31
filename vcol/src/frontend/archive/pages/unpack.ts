@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { LendSide } from '../../common/frame/lend';
 import { copyText, count, kindOf, plural, size, sum } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
@@ -85,6 +86,8 @@ type Answer = 'mine' | 'replace' | 'both';
   `,
 })
 export class Unpack {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ArchiveUse>();
   readonly items = input.required<readonly Item[]>();
@@ -217,7 +220,6 @@ export class Unpack {
     void copyText(this.notes().map((n) => `${n.path}\t${n.error}`).join('\n')).then(() => this.shell.say('Copied'));
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }

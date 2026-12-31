@@ -4,7 +4,7 @@ import { ask, askText } from '../common/ui/ask';
 import { chooseFiles } from '../common/ui/files';
 import type { IconName } from '../common/ui/icons';
 import type { MenuItem } from '../common/ui/menu';
-import { copyText } from '../common/data';
+import { copyText, kindOf } from '../common/data';
 import { Shell } from '../common/frame/shell';
 import type { Joined, Page, Use } from '../common/frame/use';
 import { Place, aboveOf, nameOf } from '../common/wire/link';
@@ -106,8 +106,12 @@ export class Joint implements Joined {
     let f = this.hub.of(at);
     if (!f) f = (await this.shell.try(() => this.hub.ask<Known>({ do: 'what' }, at))) ?? undefined;
     const id = this.own(f);
+    if (f?.what === 'import' && at.folder < FAR) {
+      await this.shell.other?.(at);
+      return true;
+    }
     if (id) return this.openIn(id, at);
-    if (f?.what === 'other' && at.folder < FAR) this.home.view(at);
+    if (f?.what === 'other' && at.folder < FAR) await (kindOf(at.path) === 'packed' || kindOf(at.path) === 'database' ? this.shell.other?.(at) : this.home.view(at));
     else this.home.about(at);
     return true;
   }

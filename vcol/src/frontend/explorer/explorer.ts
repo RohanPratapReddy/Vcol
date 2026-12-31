@@ -402,6 +402,10 @@ export class ExplorerUse extends Use {
   async newFolder(): Promise<void> {
     if (await this.shell.window<boolean>(NewFolder, { u: this })) await this.again();
   }
+  override takes() {
+    const fs = this.fs();
+    return fs && this.change() ? { word: `Put into ${fs.name} ..`, run: (files: readonly Place[]) => this.putIn(files) } : null;
+  }
   async putIn(files?: readonly Place[]): Promise<void> {
     if (!this.change()) return this.shell.say('The file system is open in "Look". Switch to "Change" at the top right first');
     const all = files ?? (await chooseFiles(this.shell, { title: `Put into ${outside(this.folder()) || this.fs()!.name}`, many: true, button: 'Choose' }));

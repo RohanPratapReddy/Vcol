@@ -11,6 +11,7 @@ import { Media, MediaSide } from './media';
 import { AllowSide, MediaAs, MediaAsSide, Office, OfficeSide, OpenIn, OpenInSide, SaveAs } from './other';
 import { OnlyWords, Paper, PaperSide } from './paper';
 import { Pdf, PdfSide } from './pdf';
+import { TableSide, TableView } from './table';
 import { Txt, TxtSide } from './txt';
 import { Viewed, Way } from './viewed';
 
@@ -18,7 +19,7 @@ const MEDIA = ['picture', 'sound', 'film'];
 /** One file in a tab, in every way that it can be looked at. What was opened once stays, so nothing typed gets lost by looking at the bytes. */
 @Component({
   selector: 'v-view-page',
-  imports: [ViewHead, Md, Txt, Hex, Entropy, Paper, OnlyWords, Pdf, Media, Office, OpenIn, SaveAs, MediaAs],
+  imports: [ViewHead, Md, Txt, Hex, Entropy, Paper, OnlyWords, Pdf, Media, Office, OpenIn, SaveAs, MediaAs, TableView],
   host: { class: 'sheet', '[style.height.%]': '100' },
   template: `
     @if (v().openIn()) {
@@ -42,6 +43,7 @@ const MEDIA = ['picture', 'sound', 'film'];
                 @case ('hex') { <v-hex [v]="v()" /> }
                 @case ('entropy') { <v-entropy [v]="v()" /> }
                 @case ('md') { <v-md [v]="v()" /> }
+                @case ('table') { <v-table [v]="v()" /> }
                 @case ('text') { <v-txt [v]="v()" /> }
                 @case ('words') { <v-only-words [v]="v()" /> }
                 @case ('paper') { <v-paper [v]="v()" /> }
@@ -77,7 +79,7 @@ export class ViewPage {
 }
 function partOf(v: Viewed, w: Way): string {
   const k = v.kind();
-  if (w === 'hex' || w === 'entropy') return w;
+  if (w === 'hex' || w === 'entropy' || w === 'table') return w;
   if (MEDIA.includes(k)) return 'media';
   if (k === 'markdown') return 'md';
   if (k === 'pdf') return w === 'text' ? 'words' : 'pdf';
@@ -97,6 +99,7 @@ export function sidesOf(v: Viewed): readonly Side[] {
     case 'hex': return one('Bytes', HexSide);
     case 'entropy': return one('What this says', EntropySide);
     case 'md': return one('In this text', MdSide);
+    case 'table': return one('This table', TableSide);
     case 'text': return one('This text', TxtSide);
     case 'media': return one(v.kind() === 'picture' ? 'This picture' : v.kind() === 'sound' ? 'This recording' : 'This film', MediaSide);
     case 'office': return one('This file', OfficeSide);
@@ -104,10 +107,11 @@ export function sidesOf(v: Viewed): readonly Side[] {
     default: return one('In this file', v.kind() === 'pdf' ? PdfSide : PaperSide);
   }
 }
+const WORDS: Readonly<Record<string, string>> = { md: 'md', table: 'data', text: 'text', words: 'docx', paper: 'docx', pdf: 'pdf', media: 'media' };
 /** The command that shows the same in a terminal. */
 export function commandOf(v: Viewed): string {
   const where = v.inside ? `${v.place.path.split('/').pop()} ${v.inside}` : v.name;
-  return v.way() === 'entropy' ? `vcol hex ${where} --entropy` : v.way() === 'hex' ? `vcol hex ${where}` : v.kind() === 'markdown' ? `vcol md ${where}` : `vcol view ${where}`;
+  return v.way() === 'entropy' ? `vcol hex ${where} --entropy` : v.way() === 'hex' ? `vcol hex ${where}` : `vcol ${WORDS[partOf(v, v.way())] ?? 'hex'} ${where}`;
 }
 /** Opens a file in a tab of `use`, or brings the tab to the front that shows it already. */
 export function openViewed(shell: Shell, use: Use, v: Viewed, want?: Way): Page {

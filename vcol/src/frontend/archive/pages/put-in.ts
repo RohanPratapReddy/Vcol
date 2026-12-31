@@ -1,6 +1,8 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { LendSide } from '../../common/frame/lend';
 import { moment, plural, size } from '../../common/data';
+import { Drops } from '../../common/drop/drops';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
 import { iconOf } from '../../common/ui/icon-of';
@@ -51,6 +53,8 @@ interface Row {
   `,
 })
 export class PutIn {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ArchiveUse>();
   readonly files = input.required<readonly Place[]>();
@@ -100,10 +104,17 @@ export class PutIn {
     });
     effect(() => this.u().status.set(`${plural(this.todo().length, 'file')} to be put into ${this.into() || this.u().archive()?.name}`));
   }
+  private readonly drops = inject(Drops);
   private readonly asked = new Set<string>();
   private async look(files: readonly Place[]): Promise<void> {
     const m = new Map<string, { size: number; mtime: number }>();
-    for (const at of new Set(files.map((f) => `${f.folder}:${aboveOf(f.path)}`))) {
+    // copies of files of this computer lie in no folder that can be listed
+    const here = files.filter((f) => this.drops.of(f));
+    for (const f of here) {
+      const d = await this.shell.try(() => this.u().link.use<{ size: number; mtime: number }>('file', f, { do: 'facts' }));
+      if (d) m.set(`${f.folder}:${f.path}`, d);
+    }
+    for (const at of new Set(files.filter((f) => !here.includes(f)).map((f) => `${f.folder}:${aboveOf(f.path)}`))) {
       const folder = Number(at.slice(0, at.indexOf(':')));
       for (const e of (await this.shell.try(() => this.u().link.list(folder, at.slice(at.indexOf(':') + 1), 'every'))) ?? []) m.set(`${folder}:${e.path}`, { size: e.size, mtime: e.mtime });
     }
@@ -121,7 +132,7 @@ export class PutIn {
     try {
       for (const r of this.todo()) await a.ask({ do: 'put', name: under(this.into(), r.name), only_if: r.was?.content ?? 0 }, { to: r.from });
       this.shell.say(`${plural(this.todo().length, 'file')} ${this.todo().length === 1 ? 'is' : 'are'} in ${a.name}`);
-      const p = this.shell.now();
+      const p = this.thisPage;
       await this.u().again();
       if (p) await this.shell.close(p);
     } catch (e) {
@@ -134,7 +145,6 @@ export class PutIn {
     }
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }

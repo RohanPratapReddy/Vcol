@@ -255,6 +255,10 @@ export class ArchiveUse extends Use {
   unpack(items: readonly Item[] = this.shell.now()?.key === 'contents' ? this.picked() : []): void {
     this.shell.open(new Page(this, `unpack:${Date.now()}`, 'Unpack', Unpack, { u: this, items }));
   }
+  override takes() {
+    const a = this.archive();
+    return a && this.change() ? { word: `Put into ${a.name} ..`, run: (files: readonly Place[]) => this.putIn(files) } : null;
+  }
   async putIn(files?: readonly Place[], as?: string): Promise<void> {
     if (!this.change()) return this.shell.say('The archive is open in "Look". Switch to "Change" at the top right first');
     const all = files ?? (await chooseFiles(this.shell, { title: `Put files into ${this.folder() || this.archive()!.name}`, many: true, button: 'Choose' }));

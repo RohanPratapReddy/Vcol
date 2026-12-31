@@ -46,7 +46,6 @@ export class Tile {
 @Component({
   selector: 'a-contents',
   imports: [Path, Seg, List, Tile],
-  host: { '(dragover)': '$event.preventDefault()' },
   template: `
     @if (u().archive(); as a) {
       @if (a.boxed()) {

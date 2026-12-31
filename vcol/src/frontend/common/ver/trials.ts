@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { Page } from '../frame/use';
 import { LendSide } from '../frame/lend';
 import { count, day, percent, plural } from '../data';
 import { Shell } from '../frame/shell';
@@ -292,6 +293,8 @@ export class TrialNumbers {
   `,
 })
 export class TakeOver {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   readonly trial = input('');
@@ -412,7 +415,6 @@ export class TakeOver {
     this.close();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p);
+    void this.shell.close(this.thisPage);
   }
 }

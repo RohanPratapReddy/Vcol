@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, resource, signal } from '@angular/core';
+import { Page } from '../../common/frame/use';
 import { count, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { Col, List } from '../../common/ui/list';
@@ -121,6 +122,8 @@ export class PersonSide {
   `,
 })
 export class NewPerson {
+  /** This page itself: another one can be in front when the work is done. */
+  private readonly thisPage = inject(Page);
   private readonly shell = inject(Shell);
   readonly u = input.required<ExplorerUse>();
   protected readonly kind = signal<'user' | 'group' | 'role'>('user');
@@ -149,7 +152,6 @@ export class NewPerson {
     this.u().showPeople();
   }
   protected close(): void {
-    const p = this.shell.now();
-    if (p) void this.shell.close(p, true);
+    void this.shell.close(this.thisPage, true);
   }
 }

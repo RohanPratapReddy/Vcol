@@ -1,5 +1,6 @@
 import { Component, booleanAttribute, computed, effect, inject, input, signal } from '@angular/core';
 import { moment, size } from '../data';
+import { Drops } from '../drop/drops';
 import { Shell } from '../frame/shell';
 import { DESK, desk } from '../wire/desk';
 import { Link, Place, nameOf, under } from '../wire/link';
@@ -29,6 +30,9 @@ type Want = 'file' | 'folder' | 'new';
         @if (desktop) {
           <button type="button" class="btn" [style]="'margin-right: auto'" (click)="system()">Another folder ..</button>
         }
+        @if (!desktop && want() === 'file') {
+          <button type="button" class="btn" [style]="'margin-right: auto'" (click)="mine()">From this computer ..</button>
+        }
         <button type="button" class="btn" (click)="shell.shut()">Cancel</button>
         <button type="button" class="btn main" [disabled]="!ready()" (click)="take()">{{ button() }}</button>
       </ng-container>
@@ -38,6 +42,7 @@ type Want = 'file' | 'folder' | 'new';
 export class FilesWindow {
   protected readonly shell = inject(Shell);
   private readonly link = inject(Link);
+  private readonly drops = inject(Drops);
   readonly title = input.required<string>();
   readonly want = input<Want>('file');
   readonly many = input(false, { transform: booleanAttribute });
@@ -124,6 +129,11 @@ export class FilesWindow {
       this.shell.shut([one ? { folder: a.folder, path: one.path } : a]);
     } else if (this.want() === 'new') this.shell.shut([{ folder: a.folder, path: under(a.path, this.full()) }]);
     else this.shell.shut([...this.chosen()].filter((e) => !e.folder).map((e) => ({ folder: a.folder, path: e.path })));
+  }
+  /** Files that lie in no folder of the service: copies of them. */
+  protected async mine(): Promise<void> {
+    const all = await this.drops.pick(this.many());
+    if (all.length) this.shell.shut(all);
   }
   /** The window of the system: a folder that was not offered yet, or files. */
   protected async system(): Promise<void> {
