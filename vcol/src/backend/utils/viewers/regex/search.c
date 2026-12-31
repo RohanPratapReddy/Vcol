@@ -15,6 +15,7 @@ typedef struct {
     const char *r_path, *r_base, *r_table, *r_column, *r_tag; uint64_t r_at, r_line, r_row; int resume;
     SrxFile *f; uint64_t nf, cf;
     const char *show;                                                 /* how a Word or PDF file is opened */
+    const VcolSearchMay *may;                                         /* for whom. NULL: for the account of this program */
     char *err; size_t errlen;
 } Srx;
 typedef struct { Srx *s; const VcolRegex *re; int enc, one; uint64_t skip, limit, n; const char *path, *base, *table, *column; uint64_t row, page; WJBuf out; } SrxHits;      /* one: the first hit is enough */
@@ -26,10 +27,12 @@ static int srx_capital(const char *p, uint64_t n, int regex) {        /* a capit
     for (uint64_t k = 0; k < n && !yes; k += w) {
         const uint32_t c = rgx_get_utf8((const uint8_t *)p + k, n - k, &w);
         if (regex && c == '\\' && k + 1 < n) {
-            const char d = p[k + 1]; w = 2; if (strchr("pPxuUb", d) && k + 2 < n && p[k + 2] == '{') while (k + w < n && p[k + w - 1] != '}') w++;
+            const char d = p[k + 1]; w = 2; if ((d == 'k' || d == 'g') && k + 2 < n && strchr("<{'", p[k + 2])) { w = 3; while (k + w < n && !strchr(">}'", p[k + w])) w++; continue; }
+            if (strchr("pPxuUb", d) && k + 2 < n && p[k + 2] == '{') while (k + w < n && p[k + w - 1] != '}') w++;
             else if (d == 'x') w = 4; else if (d == 'u') w = 6; else if (d == 'p' || d == 'P') w = 3;
             continue;
         }
+        if (regex && c == '(' && k + 3 < n && !memcmp(p + k, "(?P=", 4)) { while (k + w < n && p[k + w] != ')') w++; continue; }
         if (regex && c == '(' && k + 2 < n && p[k + 1] == '?') { while (k + w < n && !strchr(":)=!>", p[k + w])) w++; continue; }      /* flags and names of groups */
         uint32_t a = 0, z = lu.n; while (a < z) { const uint32_t h = (a + z) / 2; if (lu.r[h][1] < c) a = h + 1; else z = h; }
         yes = a < lu.n && lu.r[a][0] <= c;
@@ -181,12 +184,46 @@ static int srx_one(Srx *s, SrxHits *h, SrxFrom *f, uint64_t at, uint64_t line, u
 }
 
 /* ---------------------------------------------------------------- many files */
-typedef struct { SrxFile *f; uint8_t *p; uint64_t n; int bad, use, state; char why[200]; SrxHits h; SrxFrom from; VcolRegexDone d; } SrxJob;      /* use: it is searched. state: what the search said */
+static int srx_words(Srx *s, const char *real, const char *path, int *is);
+#define SRX_GAVE_UP "the pattern needs too many steps here: only what comes before was searched"
+/* may a file of this name, which begins with these bytes, be one that a viewer shows by its words? */
+static int srx_doc_like(const Srx *s, const char *name, const uint8_t *p, uint64_t n) {
+#if defined VCOL_VIEWERS_H && defined VCOL_LINKER_H
+    if (s->fixed >= 0 || s->binary || n < 8) return 0;
+    if (!memcmp(p, "%PDF", 4)) return 1;
+    return (!memcmp(p, "PK\3\4", 4) || !memcmp(p, "\xD0\xCF\x11\xE0", 4) || !memcmp(p, "{\\rtf", 5)) && lkn_in("docx docm dotx dotm doc dot rtf odt ott pptx pptm ppsx ppt pps odp", lkn_end(name));
+#else
+    (void)s; (void)name; (void)p; (void)n; return 0;
+#endif
+}
+#if defined VCOL_VIEWERS_H && defined VCOL_LINKER_H
+static int vwr_home(char **out, char *err, size_t errlen);            /* utils/viewing/viewing.c: the private folder of copies; what a killed program left there goes when it is old */
+/* A file of an archive or file system, searched by its words. The viewers open files on the disk, so it is copied into a folder that only this account can open, and the copy goes at once. p: its bytes, or NULL: f reads them */
+static void srx_doc(Srx *s, const SrxFrom *f, const uint8_t *p, uint64_t n, const char *name, int *is) {
+    LkCopy c; char *home = NULL, *in = NULL, why[400] = "", no[200]; uint8_t r[8]; int fd = -1, rc = vwr_home(&home, why, sizeof why); memset(&c, 0, sizeof c); *is = 0; c.name = lkn_clean(name);
+    if (!rc && v9_random_bytes(r, 8)) rc = vu_fail(why, sizeof why, VU_E_IO, "no random bytes");
+    if (!rc) { for (int k = 0; k < 8; k++) snprintf(c.id + 2 * k, 3, "%02x", r[k]); c.dir = vu_path(home, c.id); in = vu_path(c.dir, "files"); c.path = vu_path(in, c.name); if (v9_mkdir_own(c.dir) || v9_mkdir_own(in) || (fd = v9_open(c.path, (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0400)) < 0) rc = vu_sys(why, sizeof why, errno, c.dir); }
+    if (!rc && p) { if (wall(fd, p, n, 0)) rc = vu_sys(why, sizeof why, errno, c.path); }
+    else if (!rc) {
+        uint8_t *b = (uint8_t *)edit_xmalloc(1u << 20); uint64_t at = 0, got = 1; SrxFrom g = *f; g.skip = 0; g.err = why; g.errlen = sizeof why;
+        while (!rc && got && !(rc = srx_read(&g, at, b, 1u << 20, &got)) && got) { if (at + got > VCOL_LINK_MOST) rc = vu_fail(why, sizeof why, VU_E_LIMIT, "too large to be searched by its words"); else if (wall(fd, b, got, at)) rc = vu_sys(why, sizeof why, errno, c.path); at += got; }
+        free(b);
+    }
+    if (fd >= 0 && v9_close_fd(fd) && !rc) rc = vu_sys(why, sizeof why, errno, c.path);
+    if (!rc && (rc = srx_words(s, c.path, name, is)) && s->err[0]) snprintf(why, sizeof why, "%s", s->err);
+    if (rc) { srx_skipped(s, name, why); s->resume = 0; *is = 1; }
+    s->words = 0; if (c.dir) (void)lkc_drop(&c, no, sizeof no);
+    lkc_free(&c); free(home); free(in);
+}
+#else
+static void srx_doc(Srx *s, const SrxFrom *f, const uint8_t *p, uint64_t n, const char *name, int *is) { (void)s; (void)f; (void)p; (void)n; (void)name; *is = 0; }
+#endif
+typedef struct { SrxFile *f; uint8_t *p; uint64_t n; int bad, use, state; char why[200]; SrxHits h; SrxFrom from; VcolRegexDone d; int doc; } SrxJob;      /* use: it is searched. doc: perhaps by its words. state: what the search said */
 typedef struct { Srx *s; SrxJob *j; uint32_t n, first, step; } SrxPart;
 static int64_t srx_part(void *ctx, char *err, size_t errlen) {
     const SrxPart *a = (const SrxPart *)ctx; VcolRegexRun *run[4] = {NULL, NULL, NULL, NULL}; (void)err; (void)errlen;
     for (uint32_t k = a->first; k < a->n; k += a->step) {
-        SrxJob *j = &a->j[k]; if (!j->use) continue;
+        SrxJob *j = &a->j[k]; if (!j->use || j->doc) continue;
         VcolRegexRun **r = &run[j->h.enc]; if (!*r) *r = vcol_regex_run(j->h.re);
         if (vcol_regex_is(*r, j->p + j->from.skip, j->n - j->from.skip)) j->state = srx_one(a->s, &j->h, &j->from, 0, 1, j->n, &j->d);      /* most files have nothing */
     }
@@ -196,6 +233,7 @@ static int64_t srx_part(void *ctx, char *err, size_t errlen) {
 static int srx_big(Srx *s, SrxFrom *f, const char *path, uint64_t size) {      /* or one that is gone on with */
     uint8_t *head = (uint8_t *)edit_xmalloc(SRX_LOOK); uint64_t n = 0, got = 1; int rc = 0, enc; char why[300] = ""; f->err = why; f->errlen = sizeof why; f->path = path; f->skip = 0;
     while (!rc && n < SRX_LOOK && got) { rc = srx_read(f, n, head + n, SRX_LOOK - n, &got); n += got; }
+    if (!rc && (f->kind == 'a' || f->kind == 'f') && srx_doc_like(s, path, head, n)) { int is; srx_doc(s, f, NULL, 0, path, &is); if (is) { free(head); s->left = s->left > size ? s->left - size : 0; return VU_OK; } }
     const int text = rc ? 0 : srx_kind(s, head, n, &enc, &f->skip); free(head);
     if (rc) { srx_skipped(s, path, why); s->resume = 0; return VU_OK; }
     if (!text) { s->resume = 0; return VU_OK; }
@@ -203,7 +241,7 @@ static int srx_big(Srx *s, SrxFrom *f, const char *path, uint64_t size) {      /
     if (!h.re) { srx_skipped(s, path, "this pattern cannot be asked of this encoding"); return VU_OK; }
     rc = srx_one(s, &h, f, at, line, size, &d); const uint64_t went = d.at > at ? d.at - at : 0; s->bytes += went; s->left = s->left > went ? s->left - went : 0; s->files++; const int full = rc == SRX_FULL || (!rc && !d.end);
     if (full) srx_next(s, &h, d.at, d.line);
-    if (rc < 0) srx_skipped(s, path, why);
+    if (rc < 0) srx_skipped(s, path, rc == VCOL_RX_LIMIT ? SRX_GAVE_UP : why);
     srx_take(s, &h); return VU_OK;
 }
 static int srx_files(Srx *s, SrxFrom *f) {                            /* s->f, in their order */
@@ -221,7 +259,7 @@ static int srx_files(Srx *s, SrxFrom *f) {                            /* s->f, i
             SrxJob *x = &j[i]; memset(x, 0, sizeof *x); x->f = &s->f[k + i]; x->p = room + bytes; uint64_t got = 1; f->path = x->f->path; f->err = x->why; f->errlen = sizeof x->why; f->skip = 0;
             while (!x->bad && x->n < x->f->size && got) { x->bad = srx_read(f, x->n, x->p + x->n, x->f->size - x->n, &got); x->n += got; }
             bytes += x->f->size + 64; if (x->bad) continue;
-            int enc; uint64_t skip; if (!srx_kind(s, x->p, x->n, &enc, &skip)) continue;
+            x->doc = srx_doc_like(s, x->f->path, x->p, x->n); int enc; uint64_t skip; if (!srx_kind(s, x->p, x->n, &enc, &skip)) continue;
             x->h.enc = enc; x->h.path = x->f->path; if (!(x->h.re = srx_regex(s, &x->h.enc))) { x->bad = 1; snprintf(x->why, sizeof x->why, "this pattern cannot be asked of this encoding"); continue; }
             x->from = (SrxFrom){'m', x->p, x->n, skip, -1, NULL, NULL, x->f->path, NULL, 0}; x->d.end = 1; x->use = 1;
         }
@@ -234,7 +272,13 @@ static int srx_files(Srx *s, SrxFrom *f) {                            /* s->f, i
         for (uint32_t i = 0; i < n; i++) {
             SrxJob *x = &j[i]; if (rc || s->stop) { free(x->h.out.p); continue; }
             s->files++; s->bytes += x->n; s->left = s->left > x->n ? s->left - x->n : 0; if (x->bad) srx_skipped(s, x->f->path, x->why[0] ? x->why : "it cannot be read");
+            if (x->doc) {
+                if (s->what != SRX_COUNT && s->nhit >= s->most) { SrxHits h; memset(&h, 0, sizeof h); h.path = x->f->path; srx_next(s, &h, 0, 1); continue; }
+                int is; srx_doc(s, NULL, x->p, x->n, x->f->path, &is); if (is) { s->files--; continue; }
+                if (x->use) x->state = srx_one(s, &x->h, &x->from, 0, 1, x->n, &x->d);      /* no document after all */
+            }
             if (!x->use) continue;
+            if (x->state == VCOL_RX_LIMIT) srx_skipped(s, x->f->path, SRX_GAVE_UP);
             if (s->what != SRX_COUNT && x->h.n) {
                 const uint64_t rest = s->most - s->nhit;
                 if (!rest) { srx_next(s, &x->h, 0, 1); free(x->h.out.p); continue; }
@@ -288,12 +332,12 @@ static int srx_vfs_walk(Srx *s, Vfs *v, const char *dir, const char *const *name
 }
 
 /* ---------------------------------------------------------------- documents, by their words */
-static int srx_words(Srx *s, const char *path, int *is) {
+static int srx_words(Srx *s, const char *real, const char *path, int *is) {      /* real: the file, path: what the hits call it */
     *is = 0;
 #ifdef VCOL_VIEWERS_H
-    uint8_t b[8]; const int fd = v9_open(path, O_RDONLY | O_CLOEXEC | O_BINARY); if (fd < 0) return VU_OK;
+    uint8_t b[8]; const int fd = v9_open(real, O_RDONLY | O_CLOEXEC | O_BINARY); if (fd < 0) return VU_OK;
     const int64_t n = v9_pread(fd, b, 8, 0); v9_close_fd(fd); if (n < 8 || (memcmp(b, "PK\3\4", 4) && memcmp(b, "%PDF", 4) && memcmp(b, "\xD0\xCF\x11\xE0", 4) && memcmp(b, "{\\rtf", 5))) return VU_OK;
-    VcolShow *v = NULL; char why[300] = ""; if (vcol_show_open(path, 0, s->show, s->show ? strlen(s->show) : 0, &v, why, sizeof why)) return VU_OK;      /* then as bytes */
+    VcolShow *v = NULL; char why[300] = ""; if (vcol_show_open(real, 0, s->show, s->show ? strlen(s->show) : 0, &v, why, sizeof why)) return VU_OK;      /* then as bytes */
     const char *kind = vcol_show_kind(v); const int pdf = !strcmp(kind, "pdf"); if (!pdf && strcmp(kind, "docx")) { vcol_show_close(v); return VU_OK; }
     *is = 1; s->words = 1; uint64_t pages = 1; int rc = VU_OK; WJBuf o = {0}; WJDoc d; int64_t x;
     if (pdf) { static const char ask[] = "{\"do\":\"state\"}"; rc = vcol_show(v, ask, sizeof ask - 1, &o, s->err, s->errlen); wj_init(&d); if (!rc && (x = wj_parse(&d, o.p, o.n)) >= 0) pages = (uint64_t)vu_get_int(&d, x, "pages", 0); wj_free(&d); }
@@ -304,7 +348,7 @@ static int srx_words(Srx *s, const char *path, int *is) {
         wj_init(&d); x = wj_parse(&d, o.p, o.n); const int64_t t = x < 0 ? -1 : vu_get(&d, x, "text");
         if (t >= 0 && d.node[t].t == WJ_STR) {
             SrxHits h; memset(&h, 0, sizeof h); h.path = path; h.page = pdf ? page : 0; h.re = srx_regex(s, &h.enc); SrxFrom f; memset(&f, 0, sizeof f); f.kind = 'm'; f.p = d.text + d.node[t].v.s.a; f.n = d.node[t].v.s.b; VcolRegexDone e;
-            const int full = srx_one(s, &h, &f, at, line, f.n, &e) == SRX_FULL; s->bytes += f.n;
+            const int st = srx_one(s, &h, &f, at, line, f.n, &e), full = st == SRX_FULL; s->bytes += f.n; if (st == VCOL_RX_LIMIT) srx_skipped(s, path, SRX_GAVE_UP);
             if (full) { s->stop = 1; s->next.n = 0; vu_s(&s->next, "{"); srx_where(&s->next, s, &h); vu_f(&s->next, "\"row\":%llu,\"at\":%llu,\"line\":%llu}", VU_U(page - 1), VU_U(e.at), VU_U(e.line)); }
             srx_take(s, &h);
         }
@@ -312,7 +356,7 @@ static int srx_words(Srx *s, const char *path, int *is) {
     }
     free(o.p); vcol_show_close(v); return rc;
 #else
-    (void)s; (void)path; return VU_OK;
+    (void)s; (void)real; (void)path; return VU_OK;
 #endif
 }
 
@@ -332,7 +376,29 @@ static int srx_rows(Srx *s, const VcolRegex *re, const uint8_t *p, const uint64_
     for (uint32_t k = 1; k < t; k++) if (task[k]) { if (wk_wait(task[k], WK_FOREVER, no, sizeof no) < 0) rc = vu_fail(s->err, s->errlen, VU_E_OTHER, "the search was stopped"); wk_free(task[k]); }
     return rc;
 }
-static int srx_column(Srx *s, W5Many *m, uint32_t col, const char *base, const char *table, const char *column) {
+/* numbers, dates and single characters as texts, written as in JSON but without quotes. *valid: which rows have one */
+static void srx_texts(const W5Val *v, uint64_t n, WJBuf *b, uint64_t **ends, uint8_t **valid) {
+    *ends = (uint64_t *)edit_xmalloc((size_t)(n + 1) * 8); *valid = (uint8_t *)edit_xmalloc((size_t)n + 1);
+    for (uint64_t k = 0; k < n; k++) {
+        const uint64_t at = b->n; int is = !v->valid || v->valid[k];
+        if (is && v->kind == W5V_CHAR) { uint32_t c; uint8_t u[4]; memcpy(&c, v->data + 4 * k, 4); if (c < RGX_ODD) wjb_put(b, u, rgx_put(0, c, u)); }
+        else if (is) {
+            is = !w5v_json(v, k, 0, b) && !(b->n - at == 4 && !memcmp(b->p + at, "null", 4)); if (!is) b->n = at;
+            else if (b->n - at >= 2 && b->p[at] == '"') { memmove(b->p + at, b->p + at + 1, (size_t)(b->n - at - 2)); b->n -= 2; }
+        }
+        (*valid)[k] = (uint8_t)is; (*ends)[k] = b->n;
+    }
+}
+static int srx_no_number(const VcolRegex *re) {                       /* every hit has a letter that no number and no date has */
+    if (!re->has_lit) return 0;
+    for (uint32_t k = 0; k < re->lit.n; k++) { const uint8_t c = re->lit.b[k]; if (!c || (!strchr("0123456789+-.,:[] eETZNaInfityruls", c) && !(re->lit.fold[k] && strchr("ETZNI", c - 32)))) return 1; }
+    return 0;
+}
+static void srx_cell_skipped(Srx *s, const SrxHits *h) {
+    if (s->skipped.n > 256 << 10) return;
+    vu_s(&s->skipped, s->skipped.n ? ",{" : "{"); srx_where(&s->skipped, s, h); vu_f(&s->skipped, "\"row\":%llu,\"error\":", VU_U(h->row)); vu_q(&s->skipped, SRX_GAVE_UP); vu_s(&s->skipped, "}");
+}
+static int srx_column(Srx *s, W5Many *m, uint32_t col, const char *base, const char *table, const char *column, int asked) {      /* asked: by its name */
     const uint64_t rows = w5set_rows(m); uint64_t row = 0, step = 4096; int rc = VU_OK; SrxHits h; memset(&h, 0, sizeof h); h.path = NULL; h.base = base; h.table = table; h.column = column; h.enc = s->fixed < 0 ? 0 : s->fixed; h.re = srx_regex(s, &h.enc);
     uint64_t at = 0, line = 1, sum = 0; if (s->resume) { row = s->r_row; at = s->r_at; line = s->r_line; s->resume = 0; }
     if (!h.re) return VU_OK;
@@ -340,9 +406,12 @@ static int srx_column(Srx *s, W5Many *m, uint32_t col, const char *base, const c
     while (!rc && !s->stop && row < rows) {
         if (!s->left) { h.row = row; srx_next(s, &h, at, line); break; }
         const uint64_t n = rows - row < step ? rows - row : step; W5Val v; memset(&v, 0, sizeof v); if ((rc = w5set_values(m, col, row, n, &v, s->err, s->errlen))) break;
-        if (v.kind != W5V_BYTES && v.kind != W5V_LABELS) { w5v_free(&v); break; }      /* numbers, dates, pictures as arrays */
-        yes = (uint8_t *)edit_xrealloc(yes, (size_t)n + 1); uint8_t *mine = NULL; const uint8_t *valid = v.valid; uint64_t bytes = 0; const uint32_t *code = (const uint32_t *)(const void *)v.data;
-        if (v.kind == W5V_BYTES) {
+        const int plain = v.kind == W5V_NUMBERS || v.kind == W5V_DATETIME || v.kind == W5V_DECIMAL || v.kind == W5V_CHAR || (v.kind == W5V_ARRAY && asked && !v.formats); WJBuf made = {0}; uint64_t *mends = NULL; uint8_t *mvalid = NULL;
+        if ((!plain && v.kind != W5V_BYTES && v.kind != W5V_LABELS) || (plain && v.kind != W5V_CHAR && srx_no_number(h.re))) { w5v_free(&v); break; }      /* pictures, sound, film */
+        if (plain) srx_texts(&v, n, &made, &mends, &mvalid);
+        yes = (uint8_t *)edit_xrealloc(yes, (size_t)n + 1); uint8_t *mine = NULL; const uint8_t *valid = plain ? mvalid : v.valid, *const vb = plain ? made.p ? made.p : (const uint8_t *)"" : v.bytes; const uint64_t *const ve = plain ? mends : v.ends; uint64_t bytes = 0; const uint32_t *code = (const uint32_t *)(const void *)v.data;
+        if (plain) { bytes = n ? ve[n - 1] : 0; rc = srx_rows(s, h.re, vb, ve, n, valid, yes); }
+        else if (v.kind == W5V_BYTES) {
             bytes = n ? v.ends[n - 1] : 0;
             if (!s->binary && s->fixed < 0 && !v.json && bytes && memchr(v.bytes, 0, (size_t)bytes)) {      /* cells with zero bytes are no texts */
                 mine = (uint8_t *)edit_xmalloc((size_t)n); for (uint64_t k = 0; k < n; k++) { const uint64_t a = k ? v.ends[k - 1] : 0, z = v.ends[k] - a < SRX_LOOK ? v.ends[k] - a : SRX_LOOK; mine[k] = (!valid || valid[k]) && !(z && memchr(v.bytes + a, 0, (size_t)z)); }
@@ -351,18 +420,18 @@ static int srx_column(Srx *s, W5Many *m, uint32_t col, const char *base, const c
             rc = srx_rows(s, h.re, v.bytes, v.ends, n, valid, yes);
         } else {
             if (!level || had != v.lbytes || nhad != v.nlevels) { level = (uint8_t *)edit_xrealloc(level, (size_t)v.nlevels + 1); had = v.lbytes; nhad = v.nlevels; rc = srx_rows(s, h.re, v.lbytes, v.lends, v.nlevels, NULL, level); bytes = nhad ? v.lends[nhad - 1] : 0; }
-            for (uint64_t k = 0; k < n && !rc; k++) yes[k] = (!valid || valid[k]) && code[k] < v.nlevels && level[code[k]];
+            for (uint64_t k = 0; k < n && !rc; k++) yes[k] = (!valid || valid[k]) && code[k] < v.nlevels ? level[code[k]] : 0;
         }
         s->bytes += bytes; s->left = s->left > bytes ? s->left - bytes : 0;
         for (uint64_t k = 0; k < n && !rc && !s->stop; k++, at = 0, line = 1) {
             if (!yes[k]) continue;
-            if (s->what == SRX_COUNT && !s->versions && !s->every) { sum++; continue; }
-            const int labels = v.kind == W5V_LABELS; const uint64_t i = labels ? code[k] : k; const uint64_t *e = labels ? v.lends : v.ends; const uint64_t a = i ? e[i - 1] : 0;
-            SrxFrom f; memset(&f, 0, sizeof f); f.kind = 'm'; f.p = (labels ? v.lbytes : v.bytes) + a; f.n = e[i] - a; f.err = s->err; f.errlen = s->errlen; h.row = row + k; h.n = 0; h.one = !s->every; VcolRegexDone d;
-            const int st = srx_one(s, &h, &f, at, line, f.n, &d); if (st == SRX_FULL) srx_next(s, &h, d.at, d.line); else if (st < 0) rc = st;
+            if (s->what == SRX_COUNT && !s->versions && !s->every && yes[k] == 1) { sum++; continue; }
+            const int labels = v.kind == W5V_LABELS; const uint64_t i = labels ? code[k] : k; const uint64_t *e = labels ? v.lends : ve; const uint64_t a = i ? e[i - 1] : 0;
+            SrxFrom f; memset(&f, 0, sizeof f); f.kind = 'm'; f.p = (labels ? v.lbytes : vb) + a; f.n = e[i] - a; f.err = s->err; f.errlen = s->errlen; h.row = row + k; h.n = 0; h.one = !s->every; VcolRegexDone d;
+            const int st = srx_one(s, &h, &f, at, line, f.n, &d); if (st == SRX_FULL) srx_next(s, &h, d.at, d.line); else if (st == VCOL_RX_LIMIT) srx_cell_skipped(s, &h); else if (st < 0) rc = st;
             if (s->what == SRX_COUNT) sum += h.n; else srx_take(s, &h);
         }
-        free(mine); w5v_free(&v); row += n; at = 0; line = 1;
+        free(mine); free(made.p); free(mends); free(mvalid); w5v_free(&v); row += n; at = 0; line = 1;
         if (bytes > 2 * SRX_CELLS && step > 64) step /= 4; else if (bytes < SRX_CELLS / 2 && step < 1u << 20) step *= 2;
     }
     if (sum) { h.n = sum; srx_take(s, &h); }
@@ -374,7 +443,7 @@ static int srx_columns(Srx *s, W5Many *m, const char *base, const char *table, c
     if (s->resume && s->r_column) { const int64_t x = w5set_find_name(m, (const uint8_t *)s->r_column, (uint32_t)strlen(s->r_column)); if (x < 0) return vu_fail(s->err, s->errlen, VU_E_CONFLICT, "the column %s, where the search stopped, is not there any more: begin again", s->r_column); c = (uint32_t)x; }
     for (; !rc && !s->stop && c < n; c++) {
         uint32_t l = 0; const uint8_t *p = w5set_col_name(m, c, &l); char *t = vu_dup((const char *)p, l);
-        if (srx_in_list(want, nwant, t)) rc = srx_column(s, m, c, base, table, t);
+        if (srx_in_list(want, nwant, t)) rc = srx_column(s, m, c, base, table, t, nwant > 0);
         free(t);
     }
     s->files++; return rc;
@@ -405,10 +474,45 @@ static char *srx_like_file(const char *path) {                        /* what a 
     const char *a = path; for (const char *p = path; *p; p++) if (*p == '/' || *p == '\\') a = p + 1;
     const size_t n = strlen(a); return vu_dup(a, n > 5 && !strcmp(a + n - 5, ".vcol") ? n - 5 : n);
 }
+/* ---- who may */
+static int srx_as(const Srx *s, Vdb *d, const char *path) {           /* d belongs to whoever asks */
+    const VcolSearchMay *m = s->may; int rc = VU_OK; if (!m) return rc;
+    if (m->who) { d->no_files = 1; rc = vdb_as(d, m->who, s->err, s->errlen); }
+    if (!rc && m->name) rc = vdb_login(d, m->name, m->password ? m->password : "", s->err, s->errlen);
+    if (!rc && m->permissions) { rg_cap_drop(d->cap); d->cap = NULL; rc = rg_cap_make(m->permissions, path, &d->cap, s->err, s->errlen); }
+    return rc;
+}
+static void srx_shut(const Srx *s, Vdb *d) { if (!d) return; if (s->may && d->cap) { rg_cap_drop(d->cap); d->cap = NULL; } (void)vdb_close(d, NULL, 0); }
+/* the file itself, before anything of it is read. kind as in srx_place */
+static int srx_may(Srx *s, int kind, const char *path) {
+    const VcolSearchMay *m = s->may; int rc = VU_OK;
+    if (m && m->reach && (rc = m->reach(m->ctx, path, s->err, s->errlen))) return rc;
+    if (m && m->permissions) {
+        char *real = *path == '/' && !strstr(path, "/../") && !strstr(path, "/./") && !strstr(path, "//") ? vu_dup(path, strlen(path)) : mde_real(path); if (!real) return vu_sys(s->err, s->errlen, errno, path);
+        rg_strokes(real); uint32_t whole = 0; const uint32_t any = rg_text_on(m->permissions, real, 0, &whole); free(real);
+        if (!((kind == 't' ? any : whole) & RG_SELECT)) return vu_fail(s->err, s->errlen, VU_E_PERM, "this user has no right to select%s", kind == 't' ? " anything in this file" : " on the whole file");
+    }
+    if (kind == 't') return VU_OK;                                    /* its tables are asked one by one */
+    if ((rc = vcol_may(path, VCOL_MAY_READ, s->err, s->errlen))) return rc;      /* the permissions of the file itself */
+    if (m && vfi_protected(path, NULL) == 1) return vu_fail(s->err, s->errlen, VU_E_PERM, "a protected database is searched as 'table', where the rights of its users count");
+    if (vt_is(path) || !vr_is(path)) return VU_OK;
+    char *beside = qv_path(path); V9Stat st; const int none = v9_stat(beside, &st) && errno == ENOENT; free(beside); if (none) return VU_OK;
+    VdbOpt o; memset(&o, 0, sizeof o); o.read_only = 1; Vdb *d = NULL; if (!(rc = vdb_open(path, &o, &d, s->err, s->errlen)) && !(rc = srx_as(s, d, path))) rc = rg_need(d, NULL, NULL, RG_ALL | RG_GRANT, s->err, s->errlen);      /* its bytes, or its files, are all of it */
+    srx_shut(s, d); return rc;
+}
+/* 0: yes, 1: no, and it is left out, < 0: no, and it was asked for by name */
+static int srx_may_table(Srx *s, Vdb *gate, const char *base, const char *table, int named) {
+    char why[300] = ""; if (!rg_sees(gate, base, table)) return 1;    /* not even its name is told */
+    if (!rg_need(gate, base, table, RG_SELECT, why, sizeof why)) return 0;
+    if (named) return vu_fail(s->err, s->errlen, VU_E_PERM, "%s", why);
+    srx_skipped(s, table ? table : base, why); return 1;
+}
 static int srx_tables(Srx *s, const char *path, const char *called, const uint64_t *state, int states) {      /* called: the file that was asked for; path may be a version of it */
     LpOpt *q = &s->q; const char *only = lp_text(q, "database"); uint32_t nt = 0, nc = 0; const char *const *tables = q->rc ? NULL : lp_texts(q, "tables", &nt), *const *columns = q->rc ? NULL : lp_texts(q, "columns", &nc); int rc = q->rc, some = 0;
-    VdbOpt o; memset(&o, 0, sizeof o); o.read_only = 1; Vdb *d = NULL; WJBuf l = {0}; WJDoc a; wj_init(&a); int64_t la = -1; const int plain = !vdb_is(path); W5FileTables ft; memset(&ft, 0, sizeof ft); const int alone = plain && path != called && !w5file_tables(path, &ft, s->err, s->errlen) && !ft.named; w5file_tables_free(&ft);
-    if (!rc && !(rc = vdb_open(path, &o, &d, s->err, s->errlen)) && !(rc = vdb_db_list(d, &l, s->err, s->errlen))) rc = srx_names(&l, &a, &la, s->err, s->errlen);
+    VdbOpt o; memset(&o, 0, sizeof o); o.read_only = 1; Vdb *d = NULL, *other = NULL; WJBuf l = {0}; WJDoc a; wj_init(&a); int64_t la = -1; const int plain = !vdb_is(path); W5FileTables ft; memset(&ft, 0, sizeof ft); const int alone = plain && path != called && !w5file_tables(path, &ft, s->err, s->errlen) && !ft.named; w5file_tables_free(&ft);
+    /* an older version has no rights of its own: those of the file as it is now count */
+    if (!rc && path != called && !(rc = vdb_open(called, &o, &other, s->err, s->errlen))) rc = srx_as(s, other, called);
+    if (!rc && !(rc = vdb_open(path, &o, &d, s->err, s->errlen)) && (path != called || !(rc = srx_as(s, d, path))) && !(rc = vdb_db_list(d, &l, s->err, s->errlen))) rc = srx_names(&l, &a, &la, s->err, s->errlen);
     uint64_t x = la < 0 ? 0 : (uint64_t)la + 1;
     for (uint32_t k = 0; !rc && !s->stop && k < a.node[la].n; k++, x = wj_next(&a, x)) {
         char *base = srx_name_of(&a, x); WJBuf t = {0}; WJDoc b; wj_init(&b); int64_t lb = -1;
@@ -417,7 +521,7 @@ static int srx_tables(Srx *s, const char *path, const char *called, const uint64
             uint64_t y = lb < 0 ? 0 : (uint64_t)lb + 1;
             for (uint32_t i = 0; !rc && !s->stop && i < b.node[lb].n; i++, y = wj_next(&b, y)) {
                 char *table = srx_name_of(&b, y), *shown = alone ? srx_like_file(called) : v9_strdup(table);
-                if (srx_in_list(tables, nt, shown) && !(s->resume && s->r_table && strcmp(s->r_table, shown))) { some = 1; rc = srx_table(s, d, path, plain ? NULL : base, table, shown, state, states, columns, nc); }
+                if (srx_in_list(tables, nt, shown) && !(s->resume && s->r_table && strcmp(s->r_table, shown))) { const int no = srx_may_table(s, other ? other : d, base, alone ? NULL : table, nt > 0); if (no != 1) some = 1; rc = no < 0 ? no : VU_OK; if (!no) rc = srx_table(s, d, path, plain ? NULL : base, table, shown, state, states, columns, nc); }
                 free(table); free(shown);
             }
         }
@@ -425,7 +529,7 @@ static int srx_tables(Srx *s, const char *path, const char *called, const uint64
     }
     if (!rc && !some && (only || nt)) rc = vu_fail(s->err, s->errlen, VU_E_NOTFOUND, "%s: no such table", path);
     if (!rc && s->resume) rc = vu_fail(s->err, s->errlen, VU_E_CONFLICT, "the table where the search stopped is not there any more: begin again");
-    free((void *)tables); free((void *)columns); wj_free(&a); free(l.p); if (d) (void)vdb_close(d, NULL, 0);
+    free((void *)tables); free((void *)columns); wj_free(&a); free(l.p); if (path == called) srx_shut(s, d); else { if (d) (void)vdb_close(d, NULL, 0); srx_shut(s, other); }
     return rc;
 }
 
@@ -435,9 +539,9 @@ static int srx_place(Srx *s, int kind, const char *real, const char *shown, cons
     LpOpt *q = &s->q; int rc = VU_OK; SrxFrom f; memset(&f, 0, sizeof f); f.fd = -1;
     if (kind == 't') return srx_tables(s, real, shown, state, states);
     if (kind == 'p') {
-        int is = 0; s->words = 0; if (s->fixed < 0 && !s->binary && ((rc = srx_words(s, real, &is)) || is)) return rc;
+        int is = 0; s->words = 0; if (s->fixed < 0 && !s->binary && ((rc = srx_words(s, real, shown, &is)) || is)) return rc;
         V9Stat st; f.kind = 'd'; if ((f.fd = v9_open(real, O_RDONLY | O_CLOEXEC | O_BINARY)) < 0) return vu_sys(s->err, s->errlen, errno, real);
-        if (v9_fstat(f.fd, &st)) rc = vu_sys(s->err, s->errlen, errno, real); else if (S_ISDIR(st.st_mode)) rc = vu_fail(s->err, s->errlen, VU_E_ARG, "%s: this is a folder; a file is wanted", shown);
+        if (v9_fstat(f.fd, &st)) rc = vu_sys(s->err, s->errlen, errno, real); else if (V9_ISDIR(st.st_mode)) rc = vu_fail(s->err, s->errlen, VU_E_ARG, "%s: this is a folder; a file is wanted", shown);
         else rc = srx_big(s, &f, shown, (uint64_t)st.st_size);
         v9_close_fd(f.fd); return rc;
     }
@@ -447,7 +551,8 @@ static int srx_place(Srx *s, int kind, const char *real, const char *shown, cons
         if (!(rc = vac_open(real, NULL, &f.a, s->err, s->errlen)) && !(rc = vac_list(f.a, in ? in : "", 0, srx_vac_see, &w, s->err, s->errlen))) rc = srx_files(s, &f);
         if (f.a) (void)vac_close(f.a, NULL, 0);
     } else {
-        VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1; o.user = (uint64_t)lp_in(q, q->x, "user", 0, 0, INT64_MAX); f.kind = 'f'; rc = q->rc; VfsEntry e;
+        VfsOpt o; memset(&o, 0, sizeof o); o.read_only = 1; f.kind = 'f'; o.user = (uint64_t)lp_in(q, q->x, "user", 0, 0, INT64_MAX); rc = q->rc;
+        if (!rc && s->may) { if (o.user) rc = vu_fail(s->err, s->errlen, VU_E_PERM, "'user' is not said in the question: the program knows who asks"); else if (!s->may->user && !s->may->all_files) rc = vu_fail(s->err, s->errlen, VU_E_PERM, "this user is not known in this file system"); o.user = s->may->all_files ? 0 : s->may->user; } VfsEntry e;
         if (!rc && !(rc = vfs_open(real, &o, &f.v, s->err, s->errlen))) {
             char *dir = in && *in && strcmp(in, "/") ? (char *)edit_xmalloc(strlen(in) + 3) : NULL; if (dir) { snprintf(dir, strlen(in) + 3, "%s%s", *in == '/' ? "" : "/", in); size_t n = strlen(dir); while (n > 1 && dir[n - 1] == '/') dir[--n] = 0; }
             if (dir && (rc = vfs_stat(f.v, dir, &e, s->err, s->errlen)) == VU_OK && e.kind == VFS_FILE) srx_add(s, dir, "", 0, e.size);
@@ -485,8 +590,10 @@ static int srx_search(Srx *s) {
         SrxHits h; memset(&h, 0, sizeof h); h.enc = s->fixed == 1 ? 1 : 0; if (s->fixed > 1) return lp_bad(q, "encoding", "for a text in the question, which is UTF-8"); h.re = srx_regex(s, &h.enc);
         SrxFrom f; memset(&f, 0, sizeof f); f.kind = 'm'; f.p = (const uint8_t *)on; f.n = strlen(on); VcolRegexDone d; rc = srx_one(s, &h, &f, s->resume ? s->r_at : 0, s->r_line ? s->r_line : 1, f.n, &d); s->resume = 0; s->bytes = f.n;
         if (rc == SRX_FULL) { srx_next(s, &h, d.at, d.line); rc = 0; }
+        if (rc == VCOL_RX_LIMIT) { srx_skipped(s, "", SRX_GAVE_UP); rc = 0; }
         srx_take(s, &h); return rc;
     }
+    if ((rc = srx_may(s, kind, path))) return rc;
     s->versions = lp_flag(q, "versions"); const WJNode *b = lp_get(q, q->x, "version"); uint64_t state = 0; char num[32]; const char *name = NULL; const int isnum = srx_number(b, &state); if (q->rc) return q->rc;
     if (b) { if (isnum) { snprintf(num, sizeof num, "%llu", VU_U(state)); name = num; } else if (!(name = lp_node_text(q, b, "version"))) return q->rc; }
     if (name && s->versions) return vu_fail(s->err, s->errlen, VU_E_ARG, "version or versions, not both");
@@ -518,10 +625,11 @@ static int srx_replace(Srx *s, WJBuf *o) {
     int enc = s->fixed == 1 ? 1 : 0; const VcolRegex *re = srx_regex(s, &enc); if (s->fixed > 1 || !re) return lp_bad(q, "encoding", "for a text in the question, which is UTF-8");
     VcolRegexRun *r = vcol_regex_run(re); const uint64_t n = strlen(text); const VcolRegexText t = {(const uint8_t *)text, n, -1, 0}; VcolRegexHit h = {UINT64_MAX, UINT64_MAX, 0, 0}; uint64_t done = 0, sum = 0, *at = (uint64_t *)edit_xmalloc(((size_t)vcol_regex_groups(re) + 1) * 16); WJBuf b = {0}; int rc = VU_OK;
     const int plain = (s->flags & VCOL_RX_PLAIN) != 0;
-    while (!rc && vcol_regex_next(r, &t, &h) == VCOL_RX_HIT) {
+    for (int f; !rc && (f = vcol_regex_next(r, &t, &h)) != VCOL_RX_NONE; ) {
+        if (f != VCOL_RX_HIT) { rc = vu_fail(s->err, s->errlen, VU_E_LIMIT, "the pattern needs too many steps in this text: nothing was replaced"); break; }
         wjb_put(&b, text + done, h.from - done); done = h.to; sum++;
         if (plain) { wjb_put(&b, with, strlen(with)); continue; }
-        if (vcol_regex_parts(r, &t, &h, at)) { rc = vu_fail(s->err, s->errlen, VU_E_LIMIT, "the groups of a hit need too much memory"); break; }
+        if (vcol_regex_parts(r, &t, &h, at)) { rc = vu_fail(s->err, s->errlen, VU_E_LIMIT, "the groups of a hit need too much memory or too many steps"); break; }
         const char *why = vcol_regex_replace(re, (const uint8_t *)text, at, with, strlen(with), srx_put, &b); if (why) rc = vu_fail(s->err, s->errlen, VU_E_ARG, "'with': %s", why);
     }
     if (!rc) { wjb_put(&b, text + done, n - done); vu_s(o, "{\"text\":"); (void)wj_quote(b.p ? b.p : (const uint8_t *)"", b.n, 0, o); vu_f(o, ",\"n\":%llu}", VU_U(sum)); }
@@ -535,10 +643,11 @@ static int srx_check(Srx *s, WJBuf *o) {
     vu_s(o, "{\"good\":true,\"groups\":["); for (uint32_t k = 1; k <= vcol_regex_groups(re); k++) { if (k > 1) vu_s(o, ","); const char *t = vcol_regex_name(re, k); if (t) vu_q(o, t); else vu_s(o, "null"); }
     vu_f(o, "],\"in_line\":%s}", vcol_regex_in_line(re) ? "true" : "false"); vcol_regex_free(re); return VU_OK;
 }
-int vcol_search(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
+int vcol_search(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) { return vcol_search_as(NULL, ask, n, out, err, errlen); }
+int vcol_search_as(const VcolSearchMay *may, const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
     static const char *const what[] = {"check", "find", "count", "replace"}; char own[512]; if (!err || errlen < 2) { err = own; errlen = sizeof own; } err[0] = 0;
     if (!out) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
-    Srx s; memset(&s, 0, sizeof s); s.err = err; s.errlen = errlen; const uint64_t had = out->n;
+    Srx s; memset(&s, 0, sizeof s); s.err = err; s.errlen = errlen; s.may = may; const uint64_t had = out->n;
     int rc = lp_open(&s.q, ask, n, " do pattern case word regex ascii dotall spaced across hex encoding on text with path archive disk table database tables columns in name user version versions most bytes next binary per_line groups wide size threads program ", err, errlen);
     const char *w = rc ? NULL : s.q.x < 0 ? "" : lp_text(&s.q, "do"); s.what = -1; if (!rc && !(rc = s.q.rc)) { for (int k = 0; k < 4; k++) if (w && !strcmp(w, what[k])) s.what = k; if (s.what < 0) rc = vu_fail(err, errlen, VU_E_ARG, "'do' is check, find, count or replace"); }
     if (!rc) rc = srx_how(&s);

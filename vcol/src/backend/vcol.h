@@ -191,7 +191,9 @@ static inline uint32_t vcol_hdr_at(const uint8_t *p) { return VCOL_HDR_PREFIX_LE
 #undef far
 #endif
 #undef FAR
-#define FAR                                     /* windows.h makes it `far`, which is gone now; zlib.h uses it */
+#define FAR                                     /* windows.h makes them `far` and `near`, which are gone now; zlib.h and shlobj.h use them */
+#undef NEAR
+#define NEAR
 #include <malloc.h>
 #include <direct.h>
 #include <errno.h>

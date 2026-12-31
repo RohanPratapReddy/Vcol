@@ -1,9 +1,10 @@
 /* program.c: the tree becomes a program, once forward and once backward, and the characters become classes: two characters that no set of the pattern tells apart are one. Part of ../regex.c
  *
  * A repeat of one character, {2,1000000}, is one step with a counter, so it costs nothing, however large the numbers are. A repeat of more than that is written out, up to RGX_STEPS steps. */
-enum { RGO_SET, RGO_COUNT, RGO_SPLIT, RGO_JUMP, RGO_SAVE, RGO_LOOK, RGO_HIT };
+enum { RGO_SET, RGO_COUNT, RGO_SPLIT, RGO_JUMP, RGO_SAVE, RGO_LOOK, RGO_HIT, RGO_REF, RGO_SUB, RGO_OUT };
 #define RGX_STEPS 60000u
-typedef struct { uint8_t op, lazy, kind; uint32_t x, y, set; } RgxIns; /* SET: set, then the next step. COUNT: set, x .. y times (x >= 1). SPLIT: x is tried first. SAVE: x. LOOK: kind, set. HIT: x: which pattern */
+typedef struct { uint8_t op, lazy, kind; uint32_t x, y, set; } RgxIns; /* SET: set, then the next step. COUNT: set, x .. y times (x >= 1). SPLIT: x is tried first. SAVE: x. LOOK: kind, set; RGL_BIT, RGL_NO_BIT: x: which look of rich.c. HIT: x: which pattern.
+                                                                       * REF: the group x again, y as RgxNode.min. SUB: what stands up to OUT is matched by itself, x: the step behind OUT; kind: RGL_ATOMIC or a look, y .. set: characters that a look behind can have */
 typedef struct { RgxIns *i; uint32_t n, cap; } RgxProg;
 #define RGX_LIT 64
 typedef struct { uint8_t b[RGX_LIT], fold[RGX_LIT]; uint32_t n, i1, i2; } RgxLit;      /* bytes that have to be there. fold: 32 where a letter is meant, capital or small; b is the small one then */
@@ -11,7 +12,11 @@ typedef struct { uint8_t b[RGX_LIT], fold[RGX_LIT]; uint32_t n, i1, i2; } RgxLit
 static uint32_t rgx_rare(uint8_t b);                                  /* skip.c */
 static void rgx_lit_pick(RgxLit *l);
 
+#define RGX_LOOKS 32
+typedef struct { RgxProg p; int behind, nested; } RgxAround;          /* a look at more than one character. nested: there are others in it */
 struct VcolRegex {
+    int rich, hard; RgxProg full; VcolRegex *loose;                   /* rich.c. rich: there are looks at more than one character, or hard: \\1 (?> ) *+. full: with groups inside of looks. loose: a pattern that fits wherever this one does, and more */
+    RgxAround *around; uint32_t naround, *ref, nref; uint8_t *dirty; uint64_t ahead, behind;      /* ref: the groups that a \\1 means. dirty: steps from which one can be reached. ahead, behind: so many bytes looks go over a hit */
     int enc, in_line, looks, simple;                          /* looks: the program has steps that look at both sides. simple: the bytes of `lit` are the whole pattern */
     uint32_t flags, ngroup, npattern; char **name;
     RgxProg go, back;
@@ -75,7 +80,8 @@ static int rgx_classes(VcolRegex *re, const RgxParse *q) {            /* 0: too 
 }
 
 /* ---------------------------------------------------------------- steps */
-typedef struct { const RgxParse *q; RgxProg *o; int back, large; } RgxEmit;
+enum { RGX_STRICT, RGX_LOOSE, RGX_FULL };
+typedef struct { const RgxParse *q; RgxProg *o; int back, large, mode; uint32_t any; } RgxEmit;      /* any: the set that stands for a \1 in the loose one */
 static uint32_t rgx_put_ins(RgxEmit *e, int op, uint32_t x, uint32_t y, uint32_t set) {
     RgxProg *o = e->o; if (o->n >= RGX_STEPS) { e->large = 1; return 0; }
     if (o->n == o->cap) { o->cap = o->cap ? 2 * o->cap : 64; o->i = (RgxIns *)edit_xrealloc(o->i, (size_t)o->cap * sizeof *o->i); }
@@ -88,7 +94,7 @@ static int rgx_nullable(const RgxParse *q, uint32_t k) {
     case RGN_CAT: for (uint32_t c = a->kid; c; c = q->node[c].next) if (!rgx_nullable(q, c)) return 0; return 1;
     case RGN_ALT: for (uint32_t c = a->kid; c; c = q->node[c].next) if (rgx_nullable(q, c)) return 1; return 0;
     case RGN_REP: return !a->min || rgx_nullable(q, a->kid);
-    case RGN_GROUP: return rgx_nullable(q, a->kid);
+    case RGN_GROUP: case RGN_ATOMIC: return rgx_nullable(q, a->kid);
     default: return 1;
     }
 }
@@ -123,6 +129,7 @@ static void rgx_rep(RgxEmit *e, const RgxNode *a) {
         free(s);
     }
 }
+static void rgx_chars(const RgxParse *q, uint32_t k, uint64_t *lo, uint64_t *hi);
 static void rgx_emit(RgxEmit *e, uint32_t k) {
     const RgxNode a = e->q->node[k];
     if (e->large) return;
@@ -145,13 +152,24 @@ static void rgx_emit(RgxEmit *e, uint32_t k) {
         while (last != UINT32_MAX) { const uint32_t b = e->o->i[last].x; e->o->i[last].x = e->o->n; last = b; }
         break; }
     case RGN_REP: rgx_rep(e, &a); break;
-    case RGN_GROUP: if (!e->back) rgx_put_ins(e, RGO_SAVE, 2 * a.a, 0, 0); rgx_emit(e, a.kid); if (!e->back) rgx_put_ins(e, RGO_SAVE, 2 * a.a + 1, 0, 0); break;
+    case RGN_GROUP: if (!e->back && e->mode != RGX_LOOSE) rgx_put_ins(e, RGO_SAVE, 2 * a.a, 0, 0); rgx_emit(e, a.kid); if (!e->back && e->mode != RGX_LOOSE) rgx_put_ins(e, RGO_SAVE, 2 * a.a + 1, 0, 0); break;
     case RGN_LOOK: { const uint32_t s = rgx_put_ins(e, RGO_LOOK, 0, 0, a.min); if (!e->large) e->o->i[s].kind = (uint8_t)a.a; break; }
     case RGN_HIT: rgx_put_ins(e, RGO_HIT, a.a, 0, 0); break;
+    case RGN_REF:
+        if (e->mode != RGX_LOOSE) { rgx_put_ins(e, RGO_REF, a.a, a.min, 0); break; }
+        { const uint32_t s = rgx_split(e, 0); rgx_put_ins(e, RGO_SET, 0, 0, e->any); rgx_put_ins(e, RGO_JUMP, s, 0, 0); rgx_ways(e, s, s + 1, e->o->n); } break;
+    case RGN_ATOMIC: case RGN_AROUND: {
+        const int no = a.a == RGL_NOT_BEHIND || a.a == RGL_NOT_AHEAD, look = a.t == RGN_AROUND;
+        if (e->mode == RGX_LOOSE) { if (!look) rgx_emit(e, a.kid); break; }
+        if (look && a.min != RGX_INF && (e->mode == RGX_STRICT || no || !a.max)) { const uint32_t s = rgx_put_ins(e, RGO_LOOK, a.min, 0, 0); if (!e->large) e->o->i[s].kind = no ? RGL_NO_BIT : RGL_BIT; break; }
+        uint64_t lo = 0, hi = 0; if (look) rgx_chars(e->q, a.kid, &lo, &hi);
+        const uint32_t s = rgx_put_ins(e, RGO_SUB, 0, lo < RGX_INF ? (uint32_t)lo : RGX_INF, hi < RGX_INF ? (uint32_t)hi : RGX_INF); if (e->large) break;
+        e->o->i[s].kind = (uint8_t)(look ? a.a : RGL_ATOMIC); rgx_emit(e, a.kid); rgx_put_ins(e, RGO_OUT, 0, 0, 0); if (!e->large) e->o->i[s].x = e->o->n;
+        break; }
     default: break;
     }
 }
-static int rgx_program(const RgxParse *q, uint32_t top, int back, RgxProg *o) { RgxEmit e = {q, o, back, 0}; rgx_emit(&e, top); return !e.large; }
+static int rgx_program(const RgxParse *q, uint32_t top, int back, int mode, uint32_t any, RgxProg *o) { RgxEmit e = {q, o, back, 0, mode, any}; rgx_emit(&e, top); return !e.large; }
 
 /* ---------------------------------------------------------------- what stands on both sides of a place */
 static int rgx_looks(const VcolRegex *re, const RgxIns *i, uint32_t left, uint32_t right) {
@@ -176,11 +194,11 @@ static int rgx_looks(const VcolRegex *re, const RgxIns *i, uint32_t left, uint32
 }
 static void rgx_sides(VcolRegex *re) {                                /* classes between which no look tells a difference */
     const uint32_t n = re->nclass + 2; re->side = (uint32_t *)edit_xcalloc((size_t)n * 4); uint32_t nl = 0;
-    for (uint32_t k = 0; k < re->go.n; k++) if (re->go.i[k].op == RGO_LOOK) nl++;
+    for (uint32_t g = 0; g <= re->naround; g++) { const RgxProg *o = g ? &re->around[g - 1].p : &re->go; for (uint32_t k = 0; k < o->n; k++) if (o->i[k].op == RGO_LOOK && o->i[k].kind < RGL_BIT) nl++; }
     re->looks = nl > 0; if (!nl) return;
     uint64_t *sig = (uint64_t *)edit_xcalloc((size_t)n * 8);
-    for (uint32_t k = 0; k < re->go.n; k++) {
-        const RgxIns *i = &re->go.i[k]; if (i->op != RGO_LOOK) continue;
+    for (uint32_t g = 0; g <= re->naround; g++) for (uint32_t k = 0; k < (g ? re->around[g - 1].p.n : re->go.n); k++) {
+        const RgxIns *i = g ? &re->around[g - 1].p.i[k] : &re->go.i[k]; if (i->op != RGO_LOOK || i->kind >= RGL_BIT) continue;
         for (uint32_t c = 0; c < n; c++) {
             const uint64_t v = i->kind < RGL_WORD ? (c == re->nclass) + 2u * (c == re->low['\n']) + 4u * (c == re->low['\r']) : (uint64_t)rgx_in(re, i->set, c) + 8;
             sig[c] = (sig[c] ^ (v + 1)) * 1099511628211ull; sig[c] ^= sig[c] >> 29;
@@ -198,10 +216,24 @@ static uint64_t rgx_widest(const RgxParse *q, int enc, uint32_t k) {  /* bytes, 
     case RGN_SET: { if (enc == 1) return 1; const RgxSpan *s = &q->set[a->a]; const uint32_t top = s->n ? q->range[s->at + s->n - 1][1] : 0; if (enc) return top > 0xFFFF ? 4 : 2; return top < 0x80 ? 1 : top < 0x800 ? 2 : top < 0x10000 ? 3 : 4; }
     case RGN_CAT: for (uint32_t c = a->kid; c; c = q->node[c].next) w = rgx_plus_n(w, rgx_widest(q, enc, c)); return w;
     case RGN_ALT: for (uint32_t c = a->kid; c; c = q->node[c].next) { const uint64_t v = rgx_widest(q, enc, c); if (v > w) w = v; } return w;
-    case RGN_GROUP: return rgx_widest(q, enc, a->kid);
+    case RGN_GROUP: case RGN_ATOMIC: return rgx_widest(q, enc, a->kid);
+    case RGN_REF: return UINT64_MAX;
     case RGN_REP: w = rgx_widest(q, enc, a->kid); return !w || !a->max ? 0 : a->max == RGX_INF || w == UINT64_MAX || w > UINT64_MAX / a->max ? UINT64_MAX : w * a->max;
     default: return 0;
     }
+}
+static void rgx_chars(const RgxParse *q, uint32_t k, uint64_t *lo, uint64_t *hi) {      /* characters, at least and at most */
+    const RgxNode *a = &q->node[k]; uint64_t l, h; *lo = *hi = 0;
+    switch (a->t) {
+    case RGN_SET: *lo = *hi = 1; break;
+    case RGN_CAT: for (uint32_t c = a->kid; c; c = q->node[c].next) { rgx_chars(q, c, &l, &h); *lo += l; *hi = rgx_plus_n(*hi, h); } break;
+    case RGN_ALT: *lo = UINT64_MAX; for (uint32_t c = a->kid; c; c = q->node[c].next) { rgx_chars(q, c, &l, &h); if (l < *lo) *lo = l; if (h > *hi) *hi = h; } break;
+    case RGN_GROUP: case RGN_ATOMIC: rgx_chars(q, a->kid, lo, hi); break;
+    case RGN_REF: *hi = UINT64_MAX; break;
+    case RGN_REP: rgx_chars(q, a->kid, &l, &h); *lo = l * a->min; *hi = !h || !a->max ? 0 : a->max == RGX_INF || h > UINT64_MAX / a->max ? UINT64_MAX : h * a->max; break;
+    default: break;
+    }
+    if (*lo > RGX_INF) *lo = RGX_INF;
 }
 typedef struct { const RgxParse *q; int enc; RgxLit now, best; uint64_t before, best_before, at; int broken, all; } RgxLits;      /* before: of `now`, at: where the walk is. all: nothing but these bytes was met */
 static uint32_t rgx_lit_worth(const RgxLit *l, uint64_t before) { uint32_t v = 0; for (uint32_t k = 0; k < l->n; k++) v += rgx_rare(l->b[k]) + (l->fold[k] ? 0 : 1) + 2; return before == UINT64_MAX ? v / 4 : before > 64 ? v / 2 : v; }
@@ -222,7 +254,8 @@ static void rgx_lit_walk(RgxLits *s, uint32_t k) {
         for (uint32_t i = 0; i < n; i++) { s->now.b[s->now.n] = u[i]; s->now.fold[s->now.n++] = fold && (n == 1 || u[i]) ? 32 : 0; }
         s->at = rgx_plus_n(s->at, n); break; }
     case RGN_CAT: for (uint32_t c = a->kid; c; c = s->q->node[c].next) rgx_lit_walk(s, c); break;
-    case RGN_GROUP: rgx_lit_walk(s, a->kid); s->all = 0; break;       /* the groups have to be found too */
+    case RGN_GROUP: case RGN_ATOMIC: rgx_lit_walk(s, a->kid); s->all = 0; break;      /* the groups have to be found too */
+    case RGN_REF: s->all = 0; s->at = UINT64_MAX; rgx_lit_end(s); break;
     case RGN_REP:
         s->all = 0; rgx_lit_end(s);
         if (a->min) {                                                 /* its first turn has to be there */
@@ -230,7 +263,7 @@ static void rgx_lit_walk(RgxLits *s, uint32_t k) {
         }
         s->at = rgx_plus_n(s->at, rgx_widest(s->q, s->enc, k)); rgx_lit_end(s); break;
     case RGN_ALT: s->all = 0; s->at = rgx_plus_n(s->at, rgx_widest(s->q, s->enc, k)); rgx_lit_end(s); break;
-    case RGN_LOOK: s->all = 0; break;
+    case RGN_LOOK: case RGN_AROUND: s->all = 0; break;
     default: break;
     }
 }
@@ -252,7 +285,8 @@ static void rgx_firsts(VcolRegex *re) {
         case RGO_SET: case RGO_COUNT: for (uint32_t c = 0; c < nc; c++) if (rgx_in(re, i->set, c)) yes[c] = 1; break;
         case RGO_SPLIT: stack[n++] = i->x; stack[n++] = i->y; break;
         case RGO_JUMP: stack[n++] = i->x; break;
-        case RGO_HIT: empty = 1; break;
+        case RGO_HIT: case RGO_REF: empty = 1; break;
+        case RGO_SUB: stack[n++] = i->kind == RGL_ATOMIC ? pc + 1 : i->x; break;
         default: stack[n++] = pc + 1; break;
         }
     }

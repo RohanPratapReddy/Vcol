@@ -216,7 +216,7 @@ static int mda_make(const MdaMake *m, MdaSink *k) {
     if (!strcmp(m->as, "same")) { rc = mda_same(m, t, k); xta_free(t); return rc; }
     if ((rc = mda_ready(v, m->in, k->err, k->errlen))) { xta_free(t); return rc; }
     if (v->is.kind == XG_IMAGE) {
-        MdiNotes notes; const MdiView w = mda_drawn(v, NULL); uint32_t W, H, ch; mdi_size(&w, w.n, &W, &H, &ch); memset(&notes, 0, sizeof notes); if (!now->stripped && mdi_holds(m->as)) mdi_notes(m->in->p, m->in->n, W, H, strcmp(m->as, "gif") && strcmp(m->as, "webp") ? ch : 3, &notes);
+        MdiNotes notes; MdiPix like; const MdiView w = mda_drawn(v, &like); uint32_t W, H, ch; mdi_size(&w, w.n, &W, &H, &ch); memset(&notes, 0, sizeof notes); if (!now->stripped && mdi_holds(m->as)) mdi_notes(m->in->p, m->in->n, W, H, strcmp(m->as, "gif") && strcmp(m->as, "webp") ? ch : 3, &notes);
         const MdiHow how = {m->as, m->quality, &notes, t}; rc = mdi_out(&w, &how, k); mdi_notes_free(&notes);
     } else if (v->is.kind == XG_SOUND || m->sound) {
         const MdsView w = mda_heard(v, m->in); uint64_t n; uint32_t ch; double rate; mds_shape(&w, w.n, &n, &ch, &rate); const int bits = v->pcm.own && v->pcm.kind == 1 ? !strcmp(v->is.format, "flac") && v->is.bits > 16 ? 24 : 16 : v->pcm.kind == 4 ? 8 : v->pcm.kind == 2 || v->pcm.kind == 3 ? 16 : v->pcm.kind == 1 ? 32 : (int)v->pcm.bits;      /* as fine as the file was */
@@ -312,7 +312,7 @@ static int mda_frame(VcolMedia *v, const MdaIn *in, LpOpt *q, WJBuf *o) {
     if (v->is.kind == XG_SOUND) return vu_fail(err, errlen, VU_E_ARG, "a sound has no pictures; 'cover' gives the one that lies in the file");
     if ((rc = mda_ready(v, in, err, errlen))) return rc;
     if (v->packed) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the pictures of this film are packed as %s, which only the browser or a program of your own unpacks", v->is.codec ? v->is.codec : "something unknown");
-    MdfRun r = mda_run(v, in, NULL); MdiView w; uint32_t W, H, ch; if (v->is.kind == XG_IMAGE) w = mda_drawn(v, NULL); else { const MdfTime *t = &mda_now(v)->tim; const uint64_t many = mdf_many(t); const double j = (double)at / 1000 * t->fps + 1e-6; if ((rc = mdf_view(&r, j >= (double)many ? many - 1 : (uint64_t)j, &w, err, errlen))) { mdf_done(&r); return rc; } }
+    MdfRun r = mda_run(v, in, NULL); MdiView w; MdiPix like; uint32_t W, H, ch; if (v->is.kind == XG_IMAGE) w = mda_drawn(v, &like); else { const MdfTime *t = &mda_now(v)->tim; const uint64_t many = mdf_many(t); const double j = (double)at / 1000 * t->fps + 1e-6; if ((rc = mdf_view(&r, j >= (double)many ? many - 1 : (uint64_t)j, &w, err, errlen))) { mdf_done(&r); return rc; } }
     MdiStage *s = (MdiStage *)edit_xcalloc(((size_t)w.n + 2) * sizeof *s); if (w.n) memcpy(s, w.s, w.n * sizeof *s); w.s = s; mdi_size(&w, w.n, &W, &H, &ch);
     if (across || down || x || y) {
         const int64_t a = across ? across : (int64_t)W - x, d = down ? down : (int64_t)H - y; if (x >= W || y >= H) rc = vu_fail(err, errlen, VU_E_ARG, "nothing of the picture lies there: it is %u x %u", W, H);

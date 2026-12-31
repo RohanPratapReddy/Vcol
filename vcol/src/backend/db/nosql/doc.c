@@ -2390,7 +2390,7 @@ static int mc_one(Vdb *d, const char *json, uint64_t n, int hard, int *again, WJ
                     if (own || !d->nchg || 1) { rc = VU_OK; err[0] = 0; vt_code = 0; o = mv(M_OBJ); if (MC("findAndModify") || MC("findandmodify")) { if (!mv_setz(q, &o, "value", mv(M_NULL))) rc = MQ_BIG(); } else if (!mv_setz(q, &o, "n", mv_i(0)) || (MC("update") && !mv_setz(q, &o, "nModified", mv_i(0)))) rc = MQ_BIG(); }
                 } else if (rc == VU_E_NOTFOUND && !own && into) rc = MQ_NO(VU_E_NOTFOUND, "collection '%s' does not exist: inside a transaction none is made", into);
                 if (redo == 2) *again = 2;
-                if (!rc && own && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT || (rc == VU_E_EXISTS && asked < 3); }
+                if (!rc && own && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT ? 1 : rc == VU_E_EXISTS && !hard ? asked < 1 ? 1 : 2 : 0; }      /* somebody else may have put the same _id there meanwhile: once more, then with the lock, where it is true */
             }
             if (own && d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
             else if (!own && rc) { vd_cut(d, had); if (d->in) d->broken = 1; }

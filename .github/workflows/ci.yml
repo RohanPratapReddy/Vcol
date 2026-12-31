@@ -20,7 +20,7 @@ jobs:
     name: C library (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -86,8 +86,8 @@ jobs:
             export ZSTD_CFLAGS="$ZSTD_CFLAGS -I$OSSL_PREFIX/include"
             export ZSTD_LIBS="$ZSTD_LIBS -L$OSSL_PREFIX/lib"
           fi
-          make -f vcol/Makefile all ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
-          make -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          make -j3 -f vcol/Makefile all ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
+          make -j3 -f vcol/Makefile check ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           if [ "$RUNNER_OS" = "Linux" ]; then
             make -f vcol/Makefile check-system ZSTD_CFLAGS="$ZSTD_CFLAGS" ZSTD_LIBS="$ZSTD_LIBS"
           fi

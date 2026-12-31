@@ -1,19 +1,20 @@
 /* parse.c: a pattern becomes a tree. Part of ../regex.c */
-enum { RGN_EMPTY, RGN_SET, RGN_CAT, RGN_ALT, RGN_REP, RGN_GROUP, RGN_LOOK, RGN_HIT };
-enum { RGL_BEGIN, RGL_END, RGL_LINE, RGL_LINE_END, RGL_LINE_CR, RGL_LINE_END_CR, RGL_WORD, RGL_NO_WORD, RGL_WORD_BEGIN, RGL_WORD_END, RGL_APART, RGL_BEHIND, RGL_NOT_BEHIND, RGL_AHEAD, RGL_NOT_AHEAD };
+enum { RGN_EMPTY, RGN_SET, RGN_CAT, RGN_ALT, RGN_REP, RGN_GROUP, RGN_LOOK, RGN_HIT, RGN_REF, RGN_AROUND, RGN_ATOMIC };
+enum { RGL_BEGIN, RGL_END, RGL_LINE, RGL_LINE_END, RGL_LINE_CR, RGL_LINE_END_CR, RGL_WORD, RGL_NO_WORD, RGL_WORD_BEGIN, RGL_WORD_END, RGL_APART, RGL_BEHIND, RGL_NOT_BEHIND, RGL_AHEAD, RGL_NOT_AHEAD, RGL_BIT, RGL_NO_BIT, RGL_ATOMIC };
 #define RGX_INF UINT32_MAX
 #define RGX_REPEAT 1000000u                                           /* {n} at most */
 #define RGX_DEEP 200                                                  /* ( in ( in ( .. */
 #define RGX_PATTERN (1u << 20)                                        /* bytes of a pattern */
 #define RGX_SETS 6000u                                                /* different sets of characters in a pattern */
 #define RGX_GROUPS 1000u
-typedef struct { uint8_t t, lazy; uint32_t a, kid, next, min, max; } RgxNode;      /* a: the set, the number of the group, of the look or of the pattern. kid 0: none */
+typedef struct { uint8_t t, lazy; uint32_t a, kid, next, min, max; } RgxNode;      /* a: the set, the number of the group, of the look or of the pattern. kid 0: none.
+                                                                       * REF: a the group, min: 1 case does not count, 2 only in ASCII. AROUND: a look at more than one character: a its kind, min its number (rich.c), max: it has groups */
 typedef struct { uint32_t at, n; } RgxSpan;                           /* a set: ranges in `range` */
 typedef struct {
     const uint8_t *p, *e, *begin; uint32_t flags; int deep; VcolRegexErr *err; int bad;
     RgxNode *node; uint32_t n, cap;
     uint32_t (*range)[2]; uint32_t nrange, crange; RgxSpan *set; uint32_t nset, cset, *hash, chash;
-    char **name; uint32_t ngroup, cname;
+    char **name; uint32_t ngroup, cname, group0; int refs;              /* group0: groups of the patterns before this one */
 } RgxParse;
 
 static uint32_t rgx_fail(RgxParse *q, int code, const uint8_t *at, const char *why) {
@@ -122,7 +123,7 @@ static uint32_t rgx_escape(RgxParse *q, int in_set, int *byte) {
         *byte = c == 'x' && v < 256; return v; }
     default:
         if (q->bad) return 0;
-        if (c >= '1' && c <= '9') { rgx_fail(q, VCOL_RX_CANNOT, at, "back references are not possible: with them no search could promise to end in time"); return 0; }
+        if (c >= '1' && c <= '9') { rgx_fail(q, VCOL_RX_CANNOT, at, "inside [ ] no group can be meant"); return 0; }
         if (c == 'Z') { rgx_fail(q, VCOL_RX_CANNOT, at, "\\Z is not known here. The end of the text is \\z, and \\n?\\z takes a last line end too"); return 0; }
         if (c < 128 && (isalnum((int)c) || !c)) { rgx_fail(q, VCOL_RX_BAD, at, in_set ? "this escape is not known inside [ ]" : "this escape is not known"); return 0; }
         return c;
@@ -206,19 +207,34 @@ static void rgx_flags(RgxParse *q, const uint8_t *at, int c, int on) {
     static const struct { char c; uint32_t f; } all[] = {{'i', VCOL_RX_NOCASE}, {'m', VCOL_RX_LINES}, {'s', VCOL_RX_DOTALL}, {'x', VCOL_RX_SPACED}, {'a', VCOL_RX_ASCII}, {'U', VCOL_RX_SHORT}};
     if (c == 'u') { c = 'a'; on = !on; }
     for (uint32_t k = 0; k < sizeof all / sizeof *all; k++) if (all[k].c == c) { if (on) q->flags |= all[k].f; else q->flags &= ~all[k].f; return; }
-    rgx_fail(q, VCOL_RX_BAD, at, "behind (? stands : = ! <= <! <name> P<name> or one of the letters i m s x a u U");
+    rgx_fail(q, VCOL_RX_BAD, at, "behind (? stands : = ! <= <! > <name> P<name> or one of the letters i m s x a u U");
+}
+/* the group that is meant: a number, -2 (the one before the last), or a name; up to `end`, 0: digits only. 0: wrong */
+static uint32_t rgx_ref(RgxParse *q, const uint8_t *at, char end) {
+    const uint8_t *a = q->p; uint64_t v = 0; int back = 0;
+    if (end) { while (q->p < q->e && *q->p != (uint8_t)end) q->p++; if (q->p >= q->e || q->p == a) return rgx_fail(q, VCOL_RX_BAD, at, "the group that is meant: \\1, \\k<name>, \\g{1}, \\g{-1} or (?P=name)"); }
+    else { if (q->p < q->e && *q->p == '-') q->p++; while (q->p < q->e && isdigit(*q->p) && q->p - a < 5) q->p++; }
+    const uint8_t *z = q->p; if (end) q->p++;
+    if (*a == '-' && z - a > 1) { back = 1; a++; }
+    int digits = a < z; for (const uint8_t *p = a; p < z; p++) if (!isdigit(*p) || z - a > 5) digits = 0; else v = 10 * v + (uint64_t)(*p - '0');
+    uint32_t g = 0;
+    if (digits) { if (back) g = v && v <= q->ngroup - q->group0 ? q->ngroup + 1 - (uint32_t)v : 0; else if (v && v <= RGX_GROUPS) g = q->group0 + (uint32_t)v; }
+    else if (!back) for (uint32_t k = q->group0 + 1; k <= q->ngroup; k++) if (q->name[k] && strlen(q->name[k]) == (size_t)(z - a) && !memcmp(q->name[k], a, (size_t)(z - a))) g = k;
+    if (!g) return rgx_fail(q, VCOL_RX_BAD, at, "there is no such group in front of it");
+    const uint32_t k = rgx_node(q, RGN_REF, g, 0); q->node[k].min = !(q->flags & VCOL_RX_NOCASE) ? 0 : (q->flags & VCOL_RX_ASCII) || rgx_is_bytes(q) ? 3 : 1; q->node[k].max = (uint32_t)(at - q->begin); q->refs = 1; return k;
 }
 static uint32_t rgx_group(RgxParse *q) {                              /* behind ( */
-    const uint8_t *open = q->p - 1; const uint32_t had = q->flags; uint32_t no = 0, kind = 0;
+    int atomic = 0; const uint8_t *open = q->p - 1; const uint32_t had = q->flags; uint32_t no = 0, kind = 0;
     if (q->p < q->e && *q->p == '?' && !(q->flags & VCOL_RX_HEX)) {
         q->p++;
         if (rgx_at(q, "#")) { while (q->p < q->e && *q->p != ')') q->p++; if (q->p >= q->e) return rgx_fail(q, VCOL_RX_BAD, open, ") is missing"); q->p++; return rgx_node(q, RGN_EMPTY, 0, 0); }
         if (rgx_at(q, ":")) q->p++;
         else if (rgx_at(q, "<=")) { q->p += 2; kind = RGL_BEHIND; } else if (rgx_at(q, "<!")) { q->p += 2; kind = RGL_NOT_BEHIND; }
         else if (rgx_at(q, "=")) { q->p++; kind = RGL_AHEAD; } else if (rgx_at(q, "!")) { q->p++; kind = RGL_NOT_AHEAD; }
-        else if (rgx_at(q, ">")) return rgx_fail(q, VCOL_RX_CANNOT, open, "(?> ) is not possible: nothing is ever tried and taken back here, so it is not needed for speed");
-        else if (rgx_at(q, "(") || rgx_at(q, "R") || rgx_at(q, "|") || rgx_at(q, "&") || rgx_at(q, "P=") || rgx_at(q, "P>"))
-            return rgx_fail(q, VCOL_RX_CANNOT, open, "conditions, recursion and references to groups are not possible: with them no search could promise to end in time");
+        else if (rgx_at(q, ">")) { q->p++; atomic = 1; }
+        else if (rgx_at(q, "P=")) { q->p += 2; return rgx_ref(q, open, ')'); }
+        else if (rgx_at(q, "(") || rgx_at(q, "R") || rgx_at(q, "|") || rgx_at(q, "&") || rgx_at(q, "P>"))
+            return rgx_fail(q, VCOL_RX_CANNOT, open, "conditions, recursion and calls of groups are not possible");
         else if (rgx_at(q, "<") || rgx_at(q, "P<") || rgx_at(q, "'")) {
             const uint8_t z = *q->p == '\'' ? '\'' : '>', *a; q->p += *q->p == 'P' ? 2 : 1; a = q->p;
             while (q->p < q->e && (isalnum(*q->p) || *q->p == '_') && *q->p < 128) q->p++;
@@ -247,10 +263,10 @@ static uint32_t rgx_group(RgxParse *q) {                              /* behind 
     if (no) return rgx_node(q, RGN_GROUP, no, k);
     if (kind) {
         const uint32_t one = rgx_single(q, k);
-        if (!one) return rgx_fail(q, VCOL_RX_CANNOT, open, "a look ahead or behind can be at one character only: with more no search could promise to end in time");
+        if (!one) return rgx_node(q, RGN_AROUND, kind, k);
         return rgx_look(q, (int)kind, q->node[one].a);
     }
-    return rgx_node(q, RGN_CAT, 0, k);
+    return rgx_node(q, atomic ? RGN_ATOMIC : RGN_CAT, 0, k);
 }
 /* 0: nothing here. *fixed: it cannot be repeated */
 static uint32_t rgx_atom(RgxParse *q, int *fixed) {
@@ -271,7 +287,7 @@ static uint32_t rgx_atom(RgxParse *q, int *fixed) {
     }
     uint32_t c = rgx_take(q);
     switch (c) {
-    case '(': { const uint32_t n = q->n; const uint32_t k = rgx_group(q); if (!q->bad && k == n && q->node[k].t == RGN_EMPTY) *fixed = 1; else if (!q->bad && q->node[k].t == RGN_LOOK) *fixed = 1; return k; }
+    case '(': { const uint32_t n = q->n; const uint32_t k = rgx_group(q); if (!q->bad && k == n && q->node[k].t == RGN_EMPTY) *fixed = 1; else if (!q->bad && (q->node[k].t == RGN_LOOK || q->node[k].t == RGN_AROUND)) *fixed = 1; return k; }
     case '[': rgx_class(q, &s, &said); if (q->bad) { free(s.r); return 0; } if (!said) rgx_no_line(q, &s); return rgx_set_node(q, &s, 1);
     case '.':
         if (!(q->flags & VCOL_RX_DOTALL)) { rgx_set_add(&s, '\n', '\n'); if (q->flags & VCOL_RX_CRLF) rgx_set_add(&s, '\r', '\r'); }
@@ -299,7 +315,8 @@ static uint32_t rgx_atom(RgxParse *q, int *fixed) {
         const uint32_t one = rgx_set_node(q, &s, 1); q->node[two].next = one; return rgx_node(q, RGN_ALT, 0, two);
     }
     if (c == 'X' || c == 'G' || c == 'K') { return rgx_fail(q, VCOL_RX_CANNOT, at, "\\X, \\G and \\K are not possible here"); }
-    if (c == 'k' || c == 'g') return rgx_fail(q, VCOL_RX_CANNOT, at, "back references are not possible: with them no search could promise to end in time");
+    if (c >= '1' && c <= '9') return rgx_ref(q, at, 0);
+    if (c == 'k' || c == 'g') { q->p++; const int d = q->p < q->e ? *q->p : 0, open = d == '{' || d == '<' || d == '\''; if (open) q->p++; else if (c == 'k') return rgx_fail(q, VCOL_RX_BAD, at, "behind \\k stands <name>"); return rgx_ref(q, at, d == '{' ? '}' : d == '<' ? '>' : open ? '\'' : 0); }
     if (c == 'A' || c == 'z') { q->p++; *fixed = 1; return rgx_look(q, c == 'A' ? RGL_BEGIN : RGL_END, 0); }
     if (c == 'b' || c == 'B') {
         q->p++; *fixed = 1; int kind = c == 'B' ? RGL_NO_WORD : RGL_WORD;
@@ -337,11 +354,11 @@ static uint32_t rgx_cat(RgxParse *q) {
         const uint8_t *r = q->p;
         if (rgx_repeat(q, &min, &max)) {
             if (fixed) return rgx_fail(q, VCOL_RX_BAD, r, "what stands in front of it has no length and cannot be repeated");
-            int lazy = (q->flags & VCOL_RX_HEX) != 0;
+            int lazy = (q->flags & VCOL_RX_HEX) != 0, keep = 0;
             if (!lazy && q->p < q->e && *q->p == '?') { lazy = 1; q->p++; }
-            else if (!lazy && q->p < q->e && *q->p == '+') return rgx_fail(q, VCOL_RX_CANNOT, q->p, "*+ ++ ?+ are not possible: nothing is ever tried and taken back here, so they are not needed for speed");
-            if (q->flags & VCOL_RX_SHORT) lazy = !lazy;
-            k = rgx_node(q, RGN_REP, 0, k); q->node[k].min = min; q->node[k].max = max; q->node[k].lazy = (uint8_t)lazy;
+            else if (!lazy && q->p < q->e && *q->p == '+') { keep = 1; q->p++; }      /* what it took it keeps */
+            if ((q->flags & VCOL_RX_SHORT) && !keep) lazy = !lazy;
+            k = rgx_node(q, RGN_REP, 0, k); q->node[k].min = min; q->node[k].max = max; q->node[k].lazy = (uint8_t)lazy; if (keep) k = rgx_node(q, RGN_ATOMIC, 0, k);
             const uint8_t *two = q->p; uint32_t a, b; if (rgx_repeat(q, &a, &b)) return rgx_fail(q, VCOL_RX_BAD, two, "it is repeated already. (?: ) around it repeats it once more");
         }
         if (q->bad) return 0;
@@ -370,11 +387,12 @@ static uint32_t rgx_plain(RgxParse *q) {
 }
 /* one of the patterns, with a look around it when only words count, and what says that it was found */
 static uint32_t rgx_whole(RgxParse *q, const char *s, uint64_t n, uint32_t flags, uint32_t which) {
-    q->begin = q->p = (const uint8_t *)s; q->e = q->p + n; q->flags = flags; q->deep = 0;
+    q->begin = q->p = (const uint8_t *)s; q->e = q->p + n; q->flags = flags; q->deep = 0; q->group0 = q->ngroup; const uint32_t mine = q->n;
     if (n > RGX_PATTERN) return rgx_fail(q, VCOL_RX_LARGE, q->p, "the pattern is longer than 1 MiB");
     uint32_t k = flags & VCOL_RX_PLAIN ? rgx_plain(q) : rgx_alt(q);
     if (!q->bad && q->p < q->e) return rgx_fail(q, VCOL_RX_BAD, q->p, "( is missing for this )");
     if (q->bad) return 0;
+    for (uint32_t i = mine; q->refs && i < q->n; i++) if (q->node[i].t == RGN_REF && q->node[i].a > q->ngroup) return rgx_fail(q, VCOL_RX_BAD, q->begin + q->node[i].max, "there is no such group in the pattern");
     k = rgx_node(q, RGN_CAT, 0, k); const uint32_t end = rgx_node(q, RGN_HIT, which, 0); uint32_t first = k; q->flags = flags;
     if (flags & VCOL_RX_WORD) { const uint32_t w = rgx_word_set(q), a = rgx_look(q, RGL_APART, w), z = rgx_look(q, RGL_APART, w); q->node[a].next = k; q->node[k].next = z; q->node[z].next = end; first = a; }
     else q->node[k].next = end;

@@ -22,6 +22,10 @@
 #ifdef far
 #undef far
 #endif
+#undef FAR
+#define FAR
+#undef NEAR
+#define NEAR
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>

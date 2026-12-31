@@ -140,6 +140,17 @@ static void *reads(void *a) {                                        /* while th
     if (ks && vdb_key_close(ks, e, sizeof e)) no("close the keys", e);
     leave(d); return NULL;
 }
+/* the same new documents at the same moment by everybody: one of them makes each, the others change it, and no one is told that it is there more than once */
+#define UPS 8
+static atomic_int came;
+static void *ups(void *a) {
+    Vdb *d = enter(file); char q[200]; (void)a;
+    for (int k = 0; k < 40; k++) {
+        atomic_fetch_add(&came, 1); while (atomic_load(&came) < UPS * (k + 1)) usleep(20);
+        snprintf(q, sizeof q, "{\"update\":\"ups\",\"updates\":[{\"q\":{\"_id\":\"%d\"},\"u\":{\"$inc\":{\"n\":1}},\"upsert\":true}]}", k); if (d) doc(d, q, NULL);
+    }
+    leave(d); return NULL;
+}
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "."; if (argc > 2) rounds = atoi(argv[2]);
     char e[600] = "", q[200], want[60]; const char *end[] = {"", ".db", ".wal", ".lock", ".readers", ".readers.next"};
@@ -185,6 +196,11 @@ int main(int argc, char **argv) {
     char val[30]; const int m = snprintf(val, sizeof val, "%lld", all * 10); snprintf(want, sizeof want, "$%d\r\n%s\r\n", m, val);
     if (c) { key(c, "get", "n", NULL, want); key(c, "llen", "l", NULL, ":0\r\n"); vdb_key_leave(c); }
     if (vdb_key_close(keys, e, sizeof e)) no("close the keys", e);
+    doc(d, "{\"create\":\"ups\"}", NULL); for (int k = 0; k < UPS; k++) pthread_create(&t[k], NULL, ups, NULL);
+    for (int k = 0; k < UPS; k++) pthread_join(t[k], NULL);
+    r = (WJBuf){0}; snprintf(want, sizeof want, "\"n\":{\"$numberInt\":\"%d\"}", UPS * 40);
+    if (!doc(d, "{\"aggregate\":\"ups\",\"pipeline\":[{\"$group\":{\"_id\":null,\"n\":{\"$sum\":\"$n\"}}}],\"cursor\":{}}", &r) && !strstr((const char *)r.p, want)) no("documents made by everybody at once", (const char *)r.p);
+    free(r.p);
     int made = 0; atomic_store(&still, 1); for (int k = 0; k < 4; k++) pthread_create(&t[k], NULL, reads, (void *)(intptr_t)k);
     for (int k = 0; k < 12; k++) { VdbResult *x = NULL; sql(d, "UPDATE account SET left_ = left_ + 0 WHERE id = 1", NULL); made += !vdb_exec(d, "VACUUM", NULL, 0, NULL, &x, e, sizeof e); vdb_result_free(x); }
     atomic_store(&still, 0); for (int k = 0; k < 4; k++) pthread_join(t[k], NULL);

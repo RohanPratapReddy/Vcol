@@ -294,7 +294,7 @@ static int c_search(CArgs *a) {
             if (z >= 0 && j.node[z].t == WJ_OBJ) wj_dump(&j, (uint64_t)z, 0, &next);
             some |= j.node[l].n != 0; if (!count) left -= j.node[l].n < left ? j.node[l].n : left;
             if (json) c_json_line(&o); else { uint64_t y = (uint64_t)l + 1; for (uint64_t k = 0; k < j.node[l].n; k++, y = wj_next(&j, y)) c_search_line(&j, (int64_t)y, a->pos[i], count); }
-            uint64_t y = (uint64_t)s + 1; for (uint64_t k = 0; k < j.node[s].n; k++, y = wj_next(&j, y)) { char *n = c_member_text(&j, (int64_t)y, "path"), *e = c_member_text(&j, (int64_t)y, "error"); c_note("left out: %s: %s", n ? n : "", e ? e : ""); free(n); free(e); }
+            uint64_t y = (uint64_t)s + 1; for (uint64_t k = 0; k < j.node[s].n; k++, y = wj_next(&j, y)) { char *n = c_member_text(&j, (int64_t)y, "path"), *t = n ? NULL : c_member_text(&j, (int64_t)y, "table"), *u = n ? NULL : c_member_text(&j, (int64_t)y, "column"), *e = c_member_text(&j, (int64_t)y, "error"); char w[40] = ""; if (c_member(&j, (int64_t)y, "row") >= 0) snprintf(w, sizeof w, "[%llu]", (unsigned long long)c_member_num(&j, (int64_t)y, "row")); c_note("left out: %s%s%s%s%s: %s", n ? n : a->pos[i], t ? "::" : "", t ? t : "", u ? "." : "", u ? u : "", e ? e : ""); if (*w) c_note("  in row %s", w); free(n); free(t); free(u); free(e); }
             wj_free(&j);
         } while (next.n && left && !c_stop);
         free(q.p); free(o.p); free(next.p);

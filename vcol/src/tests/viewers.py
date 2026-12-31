@@ -838,11 +838,14 @@ def search(p):
         o = ''
         for _ in range(R.randint(1, 3)):
             if R.random() < .15: o += R.choice([r'\b', r'\B', '(?=a)', '(?!b)', '(?<=a)', '(?<!b)'])
+            if rich and R.random() < .3: o += R.choice(['(?=ab|c.b)', '(?!b.*c)', '(?<=ab)', '(?<!c.)', r'(?=\w+ )', r'(\w)\%d', '(?>a+|ab)', 'a*+', '[ab]++', '(?:ab?){1,3}+'])
             o += atom(d)
             if R.random() < .4: o += R.choice(['*', '+', '?', '{2}', '{1,3}', '{0,2}', '{2,}', '{3,7}']) + ('?' if R.random() < .3 else '')
         return o
     while time.time() < end and bad < 20:
-        pat = '|'.join(cat(2) for _ in range(R.choice([1, 1, 2]))); pat = R.choice(['', '', '^']) + '(?:' + pat + ')' + R.choice(['', '', '$']); case = R.random() < .6
+        rich = n % 3 == 2; pat = '|'.join(cat(2) for _ in range(R.choice([1, 1, 2]))); parts = pat.split('\\%d')
+        for k in range(1, len(parts)): parts[0] += '\\%d' % len(re.findall(r'(?<!\\)\((?!\?)', parts[0])) + '(?:)' + parts[k]
+        pat = parts[0]; pat = R.choice(['', '', '^']) + '(?:' + pat + ')' + R.choice(['', '', '$']); case = R.random() < .6
         text = '\n'.join(''.join(R.choice('aaaabbbbcc  1_éßS€😀ABK') for _ in range(R.choice([1, 5, 20, 40]))) for _ in range(R.randint(1, 4)))
         want, at = [], 0; rx = re.compile(pat, 0 if case else re.I)
         for no, line in enumerate(text.split('\n')):
@@ -857,6 +860,8 @@ def search(p):
         ok(rc == 0 and [[h['line'], h['at'], h['n']] for h in a['hits']] == want, 'as Python', pat, case, text, want, a)
     for pat, text in ((r'(a+)+$', 'a' * 50000 + 'b'), (r'(a|aa)+c', 'a' * 50000), ('(x+x+)+y', 'x' * 20000), ('a?' * 200 + 'a' * 200, 'a' * 200), ('(.*)(.*)(.*)(.*)(.*)z', 'y' * 20000)):
         rc, a = p.ask({'do': 'find', 'pattern': pat, 'on': text}, '/'); ok(rc == 0 and p.ms < 1500 * SLOW, 'no explosion', pat[:30], p.ms, a)
+    for pat, text in ((r'(a*)*\1b', 'a' * 30000), (r'(.*)(.*)\2\1x', 'ab' * 5000), (r'(?>a*)*(?=(a+)+$)b', 'a' * 20000), (r'(\w+)\s+\1\b.*z', 'word words ' * 3000)):
+        rc, a = p.ask({'do': 'find', 'pattern': pat, 'on': text}, '/'); ok(p.ms < 3000 * SLOW, 'counted steps', pat, p.ms, rc, a)
     f = put('search/a.log', ''.join('line %d %s\n' % (k, 'needle %d' % k if k % 50 == 7 else 'hay ' * 9) for k in range(60000)).encode())
     rc, a = p.ask({'do': 'count', 'pattern': r'needle \d+$', 'path': f}, '/'); ok(rc == 0 and a['hits'] == 1200, 'a file', a)
     q = [json.dumps({'do': d, 'pattern': x, 'path': f, 'most': 50, 'threads': t}) for d in ('find', 'count') for x in (r'needle \d+', 'e.*5', ['hay', 'needle 7'], '(?i)LINE 5') for t in (0, 1)]
@@ -1017,6 +1022,16 @@ def inside(p):
         change(host, 't.txt', 'change', lambda w: 'Xline' in w('show', line=1, count=1)['text'], changes=[{'from': [1, 0], 'to': [1, 0], 'text': 'X'}])
         change(host, 'c.csv', 'change', lambda w: w('rows', at=0, count=9)['rows'][1] == [2, 'zz'], cells=[{'row': 1, 'column': 'n', 'value': 'zz'}])
         change(host, 'p.png', 'turn', lambda w: w('state')['w'] == 6, degrees=90)
+    # searching inside: Word and PDF by their words, as on the disk, and no copy stays behind
+    cache = os.path.join(DIR, 'own', 'cache'); had = sorted(x for x, _, _ in os.walk(cache))
+    for host, how in ((A, 'archive'), (F, 'disk')):
+        for word, name in (('word', 'b.docx'), ('Hello', 'f.pdf')):
+            rc, a = p.ask({'do': 'find', 'pattern': word, how: host, 'name': '*' + name[1:]}, '/'); rc2, b = p.ask({'do': 'find', 'pattern': word, 'path': os.path.join(d, name)}, '/')
+            ok(rc == rc2 == 0 and len(a['hits']) == len(b['hits']) > 0 and [h['text'] for h in a['hits']] == [h['text'] for h in b['hits']], 'the words of ' + name + ' inside', a, b)
+    left = [os.path.join(x, n) for x, _, names in os.walk(cache) for n in names if n.endswith(('.docx', '.pdf'))]; ok(not left, 'no copies', left)
+    T = os.path.join(DIR, 'nums.vcol'); os.path.exists(T) and os.remove(T); r = vc('import', put('nums.csv', b'id,day,x,yes\n1,2026-12-30,1.25,true\n2,2025-01-07,77.5,false\n312,2024-02-29,0.5,true\n'), T); ok(r.returncode == 0, 'made', r)
+    for pat, rows in ((r'^2026-12', [0]), (r'^77\.5', [1]), (r'^31\d$', [2]), ('false', [1]), ('nothing', [])):
+        rc, a = p.ask({'do': 'find', 'pattern': pat, 'table': T}, '/'); ok(rc == 0 and [h['row'] for h in a['hits']] == rows, 'numbers and dates', pat, a)
     v = p.open(C, place='note[0]')
     if ok(isinstance(v, View), 'a cell', v): ok('Cell' in v('text')['text'], 'its text'); v.close()
     v, w = p.open(A, place='t.txt', change=True), p.open(A, place='t.txt', change=True)                  # two at once: the second one must not write over the first

@@ -14,16 +14,18 @@ typedef struct {
     RgxList cur, next; uint32_t *seen, gen; RgxTodo *todo; uint32_t ctodo;
     int starts, slots, all, full; uint64_t most, *now, *best;         /* starts: where hits began counts. slots: numbers per row, 0: none. all: a hit ends nothing */
     int hit; uint64_t hit_start; uint32_t hit_which;
+    const uint64_t *bits; uint64_t nbits;                             /* rich.c: for each look nbits words: at which places it is true */
 } RgxSim;
 typedef struct { uint32_t pc, c, len; } RgxKey;
 typedef struct { uint32_t at, n, side, hash; int open; } RgxState;    /* open: hits may still begin */
 typedef struct {
     const RgxProg *g; int back; uint32_t *tr, ctr; RgxState *st; uint32_t n, cap; RgxKey *key; uint32_t nkey, ckey, *hash, chash, *start;
-    uint64_t since, built; int slow, off; uint64_t rest;              /* off: given up, for `rest` more bytes */
+    uint64_t since, built; int slow, off, every; uint64_t rest;       /* off: given up, for `rest` more bytes. every: it is asked at every place whether a hit ends there, wherever it began (rich.c) */
 } RgxDfa;
 struct VcolRegexRun {
     const VcolRegex *re; RgxSim sim; RgxDfa go, back;
     const uint8_t *lit_p; uint64_t lit_n, lit_at, lit_go; uint32_t lit_tries, first_tries; uint64_t lit_gain, first_gain; int no_lit, no_first;
+    struct RgxRich *rich;                                             /* rich.c */
 };
 #ifndef RGX_CACHE
 #define RGX_CACHE (4u << 20)                                          /* bytes of the table, for each direction */
@@ -74,7 +76,7 @@ static int rgx_explore(RgxSim *m, const RgxProg *g, int back, uint32_t pc0, uint
             if (i->op == RGO_SPLIT) { m->todo[n++] = (RgxTodo){i->y, UINT32_MAX, 0}; pc = i->x; continue; }
             if (i->op == RGO_JUMP) { pc = i->x; continue; }
             if (i->op == RGO_SAVE) { if (m->slots && i->x < (uint32_t)m->slots) { m->todo[n++] = (RgxTodo){0, i->x, m->now[i->x]}; m->now[i->x] = pos; } pc++; continue; }
-            if (i->op == RGO_LOOK) { if (!(back ? rgx_looks(m->re, i, right, left) : rgx_looks(m->re, i, left, right))) break; pc++; continue; }
+            if (i->op == RGO_LOOK) { if (i->kind >= RGL_BIT ? (int)(m->bits[i->x * m->nbits + (pos >> 6)] >> (pos & 63) & 1) != (i->kind == RGL_BIT) : !(back ? rgx_looks(m->re, i, right, left) : rgx_looks(m->re, i, left, right))) break; pc++; continue; }
             m->hit = 1; m->hit_start = start; m->hit_which = i->x; if (m->slots) memcpy(m->best, m->now, (size_t)m->slots * 8);
             if (m->all) break;
             return 1;
@@ -126,8 +128,8 @@ static void rgx_dfa_clear(RgxDfa *d, const VcolRegex *re) {
     for (uint32_t k = 0; k < re->nclass + 2; k++) d->start[k] = RGX_NEW;
     for (uint32_t k = 0; k < re->stride; k++) d->tr[k] = RGX_STOP;    /* 0: the dead one */
 }
-static void rgx_dfa_init(RgxDfa *d, const VcolRegex *re, const RgxProg *g, int back) {
-    d->g = g; d->back = back; if (re->nclass > 1500) { d->off = 2; return; }
+static void rgx_dfa_init(RgxDfa *d, const VcolRegex *re, const RgxProg *g, int back, int every) {
+    d->g = g; d->back = back; d->every = every; if (re->nclass > 1500 && !every) { d->off = 2; return; }
     d->cap = 16; d->st = (RgxState *)edit_xmalloc(d->cap * sizeof *d->st); d->ctr = d->cap * re->stride; d->tr = (uint32_t *)edit_xmalloc((size_t)d->ctr * 4);
     d->chash = 64; d->hash = (uint32_t *)edit_xcalloc((size_t)d->chash * 4); d->start = (uint32_t *)edit_xmalloc(((size_t)re->nclass + 2) * 4); rgx_dfa_clear(d, re);
 }
@@ -159,21 +161,21 @@ static uint32_t rgx_dfa_state(RgxDfa *d, const VcolRegex *re, const RgxList *l, 
 static uint32_t rgx_side(const VcolRegex *re, uint32_t cls) { return re->looks ? re->side[cls] : 0; }
 static uint32_t rgx_dfa_start(VcolRegexRun *r, RgxDfa *d, uint32_t left) {
     const VcolRegex *re = r->re; const uint32_t side = rgx_side(re, left); if (d->start[side] != RGX_NEW) return d->start[side];
-    RgxSim *m = &r->sim; int cleared = 0; m->next.n = 0; if (d->back) { const int s = m->slots; m->slots = 0; rgx_open(m, 0, 0); m->slots = s; }
-    const uint32_t v = rgx_dfa_state(d, re, &m->next, !d->back, side, &cleared); return d->start[side] = v;
+    RgxSim *m = &r->sim; int cleared = 0; m->next.n = 0; if (d->back && !d->every) { const int s = m->slots; m->slots = 0; rgx_open(m, 0, 0); m->slots = s; }
+    const uint32_t v = rgx_dfa_state(d, re, &m->next, !d->back || d->every, side, &cleared); return d->start[side] = v;
 }
 /* the way from state v over the class. RGX_NEW: given up */
 static uint32_t rgx_dfa_make(VcolRegexRun *r, RgxDfa *d, uint32_t v, uint32_t cls, uint64_t pos) {
     const VcolRegex *re = r->re; RgxSim *m = &r->sim; const RgxState s = d->st[(v & RGX_ID) / re->stride]; int cleared = 0;
     if (m->cur.cap < s.n) { m->cur.cap = s.n + 64; m->cur.p = (RgxEnt *)edit_xrealloc(m->cur.p, (size_t)m->cur.cap * sizeof *m->cur.p); }
     for (uint32_t k = 0; k < s.n; k++) m->cur.p[k] = (RgxEnt){d->key[s.at + k].pc, d->key[s.at + k].c, d->key[s.at + k].len, 0, 0, 0};
-    m->cur.n = s.n; m->starts = 0; m->slots = 0; m->all = d->back; d->built++;
+    m->cur.n = s.n; m->starts = 0; m->slots = 0; m->all = d->back || d->every; d->built++;
     rgx_step(m, d->g, d->back, s.side, cls, s.open, 0);
-    const int hit = m->hit; uint32_t to = cls == re->nclass ? RGX_STOP : rgx_dfa_state(d, re, &m->next, s.open && !hit, rgx_side(re, cls), &cleared);
+    const int hit = m->hit; uint32_t to = cls == re->nclass ? RGX_STOP : rgx_dfa_state(d, re, &m->next, s.open && (d->every || !hit), rgx_side(re, cls), &cleared);
     to |= hit ? RGX_HITS : 0;
     if (!cleared) { d->tr[(v & RGX_ID) + cls] = to; return to; }
     const uint64_t went = pos > d->since ? pos - d->since : d->since - pos; d->since = pos; d->slow = went < 10 * d->built ? d->slow + 1 : 0; d->built = 0;
-    if (d->slow >= 3) { d->slow = 0; d->off = 1; d->rest = 1u << 20; return RGX_NEW; }
+    if (d->slow >= 3 && !d->every) { d->slow = 0; d->off = 1; d->rest = 1u << 20; return RGX_NEW; }
     return to;
 }
 static int rgx_dfa_on(RgxDfa *d) { return !d->off; }
@@ -224,6 +226,7 @@ static uint64_t rgx_back(VcolRegexRun *r, const VcolRegexText *t, uint64_t end, 
     }
 }
 static int rgx_walk(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int only, VcolRegexHit *h);
+static int rgx_find(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int only, VcolRegexHit *h);
 
 static int rgx_go(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int only, VcolRegexHit *h) {
     const VcolRegex *re = r->re; RgxDfa *d = &r->go; uint64_t p = from, quiet = from, end = 0, low = 0; uint32_t w, c; int found = 0;
@@ -289,6 +292,7 @@ static int rgx_walk(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int 
     rgx_dfa_rest(&r->go, p - from);
     return found ? VCOL_RX_HIT : VCOL_RX_NONE;
 }
+#include "rich.c"
 static int rgx_find(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int only, VcolRegexHit *h) {
     const VcolRegex *re = r->re; h->from = h->to = h->again = from; h->which = 0; r->sim.t = t;
     if (from > t->n) return VCOL_RX_NONE;
@@ -298,22 +302,23 @@ static int rgx_find(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, int 
         if (s) { h->again = q; return VCOL_RX_MORE; }
         h->from = r->lit_at; h->to = h->from + re->lit.n; return VCOL_RX_HIT;
     }
+    if (re->rich) return rgx_rich(r, t, from, only, h);
     return rgx_dfa_on(&r->go) ? rgx_go(r, t, from, only, h) : rgx_walk(r, t, from, only, h);
 }
 
 /* ---------------------------------------------------------------- what others call */
 VcolRegexRun *vcol_regex_run(const VcolRegex *re) {
-    VcolRegexRun *r = (VcolRegexRun *)edit_xcalloc(sizeof *r); r->re = re; const uint32_t n = re->go.n > re->back.n ? re->go.n : re->back.n;
+    VcolRegexRun *r = (VcolRegexRun *)edit_xcalloc(sizeof *r); r->re = re; uint32_t n = re->go.n > re->back.n ? re->go.n : re->back.n; for (uint32_t k = 0; k < re->naround; k++) if (re->around[k].p.n > n) n = re->around[k].p.n;
     r->sim.re = re; r->sim.seen = (uint32_t *)edit_xcalloc((size_t)n * 4); r->sim.todo = (RgxTodo *)edit_xmalloc(((size_t)n * 2 + 8) * sizeof *r->sim.todo);
-    if (!re->simple) { rgx_dfa_init(&r->go, re, &re->go, 0); rgx_dfa_init(&r->back, re, &re->back, 1); }
+    if (re->rich) rgx_rich_new(r); else if (!re->simple) { rgx_dfa_init(&r->go, re, &re->go, 0, 0); rgx_dfa_init(&r->back, re, &re->back, 1, 0); }
     return r;
 }
 void vcol_regex_run_free(VcolRegexRun *r) {
     if (!r) return;
-    free(r->sim.cur.p); free(r->sim.cur.row); free(r->sim.next.p); free(r->sim.next.row); free(r->sim.seen); free(r->sim.todo); free(r->sim.now); free(r->sim.best); rgx_dfa_free(&r->go); rgx_dfa_free(&r->back); free(r);
+    free(r->sim.cur.p); free(r->sim.cur.row); free(r->sim.next.p); free(r->sim.next.row); free(r->sim.seen); free(r->sim.todo); free(r->sim.now); free(r->sim.best); rgx_dfa_free(&r->go); rgx_dfa_free(&r->back); if (r->rich) rgx_rich_free(r); free(r);
 }
-int vcol_regex_find(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, VcolRegexHit *hit) { r->lit_p = NULL; return rgx_find(r, t, from, 0, hit); }
-int vcol_regex_is(VcolRegexRun *r, const uint8_t *p, uint64_t n) { const VcolRegexText t = {p, n, -1, 0}; VcolRegexHit h; r->lit_p = NULL; return rgx_find(r, &t, 0, 1, &h) == VCOL_RX_HIT; }
+int vcol_regex_find(VcolRegexRun *r, const VcolRegexText *t, uint64_t from, VcolRegexHit *hit) { rgx_fresh(r); return rgx_find(r, t, from, 0, hit); }
+int vcol_regex_is(VcolRegexRun *r, const uint8_t *p, uint64_t n) { const VcolRegexText t = {p, n, -1, 0}; VcolRegexHit h; rgx_fresh(r); return rgx_find(r, &t, 0, 1, &h); }      /* VCOL_RX_MORE cannot come */
 /* the search goes on in the same text: what is known about its bytes stays */
 static int rgx_next_at(VcolRegexRun *r, const VcolRegexText *t, uint64_t at, int step, uint64_t last, VcolRegexHit *hit) {      /* step: not at `at`, a character later. last: where an empty hit does not count */
     for (;;) {
@@ -324,11 +329,12 @@ static int rgx_next_at(VcolRegexRun *r, const VcolRegexText *t, uint64_t at, int
     }
 }
 static int rgx_next(VcolRegexRun *r, const VcolRegexText *t, VcolRegexHit *hit) { const uint64_t last = hit->to; return rgx_next_at(r, t, last == UINT64_MAX ? 0 : last, last != UINT64_MAX && hit->from == last, last, hit); }
-int vcol_regex_next(VcolRegexRun *r, const VcolRegexText *t, VcolRegexHit *hit) { if (hit->to == UINT64_MAX) r->lit_p = NULL; return rgx_next(r, t, hit); }
+int vcol_regex_next(VcolRegexRun *r, const VcolRegexText *t, VcolRegexHit *hit) { if (hit->to == UINT64_MAX) rgx_fresh(r); return rgx_next(r, t, hit); }
 int vcol_regex_parts(VcolRegexRun *r, const VcolRegexText *t, const VcolRegexHit *hit, uint64_t *at) {
     const VcolRegex *re = r->re; RgxSim *m = &r->sim; const uint32_t n = 2 * (re->ngroup + 1); uint64_t p = hit->from; uint32_t w, left;
     for (uint32_t k = 0; k < n; k++) at[k] = UINT64_MAX;
     at[0] = hit->from; at[1] = hit->to; if (!re->ngroup) return 0;
+    if (re->rich) return rgx_rich_parts(r, t, hit, at);
     if (!m->now) { m->now = (uint64_t *)edit_xmalloc((size_t)n * 8); m->best = (uint64_t *)edit_xmalloc((size_t)n * 8); }
     m->t = t; m->starts = 1; m->slots = (int)n; m->all = 0; m->full = 0; m->most = 32u << 20; m->cur.n = 0; left = rgx_left(re, t, p, &w); int found = 0;
     for (int first = 1; first || m->cur.n; first = 0) {
@@ -350,12 +356,12 @@ uint64_t vcol_regex_rows(VcolRegexRun *r, const uint8_t *p, const uint64_t *ends
             if (ends[k] <= at) { uint64_t a = k, step = 1; while (a + step < rows && ends[a + step] <= at) { a += step; step *= 2; } uint64_t z = a + step < rows ? a + step : rows - 1; while (a + 1 < z) { const uint64_t h = a + (z - a) / 2; if (ends[h] <= at) a = h; else z = h; } k = z; }
             const uint64_t from = k ? ends[k - 1] : 0;
             if (at + re->lit.n > ends[k]) { at++; continue; }         /* it lies over the border */
-            if ((!valid || valid[k]) && (re->simple || vcol_regex_is(r, p + from, ends[k] - from))) { yes[k] = 1; some++; }
+            if (!valid || valid[k]) { const int is = re->simple ? 1 : vcol_regex_is(r, p + from, ends[k] - from); yes[k] = is == 1 ? 1 : is ? 2 : 0; some += is == 1; }
             at = ends[k++];
         }
         return some;
     }
-    for (uint64_t k = 0; k < rows; k++) { const uint64_t a = k ? ends[k - 1] : 0; if ((!valid || valid[k]) && vcol_regex_is(r, p + a, ends[k] - a)) { yes[k] = 1; some++; } }
+    for (uint64_t k = 0; k < rows; k++) { const uint64_t a = k ? ends[k - 1] : 0; if (!valid || valid[k]) { const int is = vcol_regex_is(r, p + a, ends[k] - a); yes[k] = is == 1 ? 1 : is ? 2 : 0; some += is == 1; } }
     return some;
 }
 const char *vcol_regex_replace(const VcolRegex *re, const uint8_t *text, const uint64_t *at, const char *with, uint64_t n, void (*put)(void *who, const uint8_t *p, uint64_t n), void *who) {

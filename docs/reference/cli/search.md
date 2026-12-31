@@ -121,8 +121,8 @@ A pattern in files of any kind, archives, file systems, tables and versions. _In
 vcol search PATTERN FILE...
 ```
 
-What a file is stands in its first bytes: nobody has to say it. Word and PDF files are searched by their words. Ends with 1 when there is none.
-(a|b) [a-z] \\d \\w \\p{L} ^ $ \\b \* + ? {2,5} (?i); no \\1. The time does not explode with any pattern.
+What a file is stands in its first bytes: nobody has to say it. Word and PDF files are searched by their words, also inside archives and file systems. In tables, numbers, dates and true/false count too. Ends with 1 when there is none.
+(a|b) [a-z] \\d \\w \\p{L} ^ $ \\b \* + ? {2,5} (?i) (?=..) (?\<=..) \\1 (?\>..) \*+. No pattern hangs: one with \\1, (?\>) or \*+ that needs too many steps ends and says so.
 
 ```text
 vcol search timeout server.log

@@ -10,6 +10,16 @@
 #include "engine/skip.c"                                              /* 32 bytes at a time */
 #include "engine/run.c"                                               /* the search */
 
+/* what helps to search with a program that is there */
+static void rgx_ready(VcolRegex *re, const RgxParse *q, uint32_t top) {
+    re->in_line = re->enc < 2;
+    for (uint32_t g = 0; g <= re->naround; g++) for (uint32_t k = 0; k < (g ? re->around[g - 1].p.n : re->go.n) && re->in_line; k++) {
+        const RgxIns *i = g ? &re->around[g - 1].p.i[k] : &re->go.i[k];
+        if ((i->op == RGO_SET || i->op == RGO_COUNT) && rgx_in(re, i->set, re->low['\n'])) re->in_line = 0;
+        if (i->op == RGO_LOOK && i->kind == RGL_END && re->in_line) re->in_line = 2;
+    }
+    rgx_sides(re); rgx_lits(re, q, top); rgx_firsts(re);
+}
 static VcolRegex *rgx_make(const char *const *pattern, const uint64_t *n, uint32_t count, uint32_t flags, VcolRegexErr *err) {
     VcolRegexErr own; if (!err) err = &own;
     memset(err, 0, sizeof *err); RgxParse q; memset(&q, 0, sizeof q); q.err = err; q.name = (char **)edit_xcalloc(sizeof *q.name * 8); q.cname = 8;
@@ -22,13 +32,14 @@ static VcolRegex *rgx_make(const char *const *pattern, const uint64_t *n, uint32
         for (uint32_t c = 10; c < 14; c += 3) { RgxSet s = {NULL, 0, 0}; rgx_set_add(&s, c, c); (void)rgx_intern(&q, &s); free(s.r); }
         break;
     }
+    uint32_t any = 0; const int stays = q.bad ? 0 : rgx_no_ends(&q); if (q.refs) { RgxSet s = {NULL, 0, 0}; if (stays) rgx_set_add(&s, 10, 10); rgx_set_tidy(&s); rgx_set_not(&s, enc == 1); any = rgx_intern(&q, &s); free(s.r); }
     if (q.bad) goto out;
     re = (VcolRegex *)edit_xcalloc(sizeof *re); re->enc = enc; re->flags = flags; re->npattern = count; re->ngroup = q.ngroup; re->name = q.name; q.name = NULL;
-    if (!rgx_program(&q, top, 0, &re->go) || !rgx_program(&q, top, 1, &re->back) || !rgx_classes(re, &q)) {
-        err->code = VCOL_RX_LARGE; snprintf(err->text, sizeof err->text, "the pattern is too large: a repeat of more than one character is written out, up to %u steps", RGX_STEPS); vcol_regex_free(re); re = NULL; goto out;
+    const int rich = rgx_rich_make(re, &q, top, any);                 /* 0: nothing of that, 1: done, -1: too large */
+    if (rich < 0 || (!rich && (!rgx_program(&q, top, 0, RGX_STRICT, 0, &re->go) || !rgx_program(&q, top, 1, RGX_STRICT, 0, &re->back))) || !rgx_classes(re, &q)) {
+        err->code = VCOL_RX_LARGE; snprintf(err->text, sizeof err->text, "the pattern is too large: a repeat of more than one character is written out, up to %u steps%s", RGX_STEPS, rich < 0 ? "; and at most 32 looks ahead and behind" : ""); vcol_regex_free(re); re = NULL; goto out;
     }
-    re->in_line = enc < 2; for (uint32_t k = 0; k < re->go.n && re->in_line; k++) { const RgxIns *i = &re->go.i[k]; if ((i->op == RGO_SET || i->op == RGO_COUNT) && rgx_in(re, i->set, re->low['\n'])) re->in_line = 0; if (i->op == RGO_LOOK && i->kind == RGL_END) re->in_line = 2; }
-    rgx_sides(re); rgx_lits(re, &q, top); rgx_firsts(re);
+    rgx_ready(re, &q, top); if (re->loose) { rgx_classes(re->loose, &q); rgx_ready(re->loose, &q, top); }
 out:
     for (uint32_t k = 1; q.name && k <= q.ngroup; k++) free(q.name[k]);
     free(q.name); free(q.node); free(q.range); free(q.set); free(q.hash); return re;
@@ -38,7 +49,8 @@ VcolRegex *vcol_regex_new(const char *pattern, uint64_t n, uint32_t flags, VcolR
 void vcol_regex_free(VcolRegex *re) {
     if (!re) return;
     for (uint32_t k = 1; re->name && k <= re->ngroup; k++) free(re->name[k]);
-    free(re->name); free(re->go.i); free(re->back.i); free(re->member); free(re->page); free(re->block); free(re->side); free(re);
+    free(re->name); free(re->go.i); free(re->back.i); free(re->full.i); for (uint32_t k = 0; k < re->naround; k++) free(re->around[k].p.i);
+    free(re->around); free(re->ref); free(re->dirty); vcol_regex_free(re->loose); free(re->member); free(re->page); free(re->block); free(re->side); free(re);
 }
 uint32_t vcol_regex_groups(const VcolRegex *re) { return re->ngroup; }
 const char *vcol_regex_name(const VcolRegex *re, uint32_t group) { return group && group <= re->ngroup ? re->name[group] : NULL; }

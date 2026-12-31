@@ -1760,7 +1760,7 @@ def permitted(d):
 
 def protected(d):
     """a database that only the service can read, made there and made of an ordinary one"""
-    data, files, master, users = with_users(d, ("boss", "all, grant"))
+    data, files, master, users = with_users(d, ("boss", "all, grant"), ("ann", 'select on "FILES/new.vcol#main.t"'), ("low", 'select on "FILES/plain.vcol"'))
     s = Service(files, more=("--master-file", master), data=data)
     p = Page(s)
     login(p, "boss")
@@ -1809,6 +1809,37 @@ def protected(d):
         p.sql("INSERT INTO t VALUES (9999, 'late')", CHANGE)
         clean(name[:-5])
     s.end()
+    # searching: a protected database too, for who has signed in, table by table; and no word of it is left on the disk
+    s = Service(files, more=("--master-file", master), data=data)
+    p = Page(s)
+    login(p, "boss")
+    p.open("new.vcol")
+    p.sql("CREATE TABLE other (x TEXT)", CHANGE)
+    p.sql("INSERT INTO other VALUES ('a word to look for, of the boss')", CHANGE)
+    look = lambda q, of=4, name="new.vcol", **o: json.loads(one(one(q.ask(38, (1, of), (2, 0), (3, name), (4, json.dumps({"do": "count", "pattern": word, **o})))[-1], 10, b""), 2))
+    found = lambda r: {x.get("table"): x["hits"] for x in r["in"]}
+    assert found(look(p)) == {"t": 3980, "other": 1}, look(p)
+    ann, low = Page(s, secret=p.secret), Page(s, secret=p.secret)
+    login(ann, "ann")
+    login(low, "low")
+    a = look(ann)
+    assert found(a) == {"t": 3980} and "other" not in json.dumps(a), a
+    for o in ({"tables": "other"}, {"tables": ["t", "other"]}, {"user": 1, "tables": "other"}):
+        try:
+            r = look(ann, **o)
+            assert "other" not in found(r), r
+        except Fail:
+            pass
+    fails(-4, lambda: look(ann, of=1))                                       # its bytes are more than its table
+    fails(-4, lambda: look(low))
+    assert found(look(low, name="plain.vcol")) == {"t": 3980}
+    s.end()
+    clean("new")
+    clean("plain")
+    for at, _, names in os.walk(d):                                          # caches, states, logs
+        for n in names:
+            if not n.startswith("approved-"):                                # the programs that this account approved, whose text it has seen
+                assert word.encode() not in open(os.path.join(at, n), "rb").read(), (at, n)
     users("unprotect", plain)
     assert "3991" in other(plain).stdout
     assert open(plain, "rb").read(8) != b"VCOLPROT"

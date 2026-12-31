@@ -3,6 +3,7 @@
  * One thread: a window goes over the text. What is not decided at its end comes again at the beginning of the next one, and a window in which nothing was decided grows, up to `longest`.
  * Several: when no hit can go over the end of a line, a large piece is cut at ends of lines and all parts are searched at the same time. The hits come in the same order and are the same: a part begins behind \n, which it is told. */
 #define RGX_SIDE (64u << 10)                                          /* bytes of a line on both sides of a hit */
+#define RGX_BEHIND (1u << 20)                                         /* the most that a look behind sees of what a window has left behind */
 #define RGX_PART (2u << 20)
 #define RGX_THREADS 16
 typedef struct {
@@ -50,16 +51,19 @@ static int rgx_each_say(RgxEach *s, VcolRegexRun *run, const VcolRegexText *t, u
     l.in = t; l.hit = *h; l.run = run; l.line = line; const uint64_t from = rgx_from_line(enc, t->p, h->from, RGX_SIDE); if (z > h->to + RGX_SIDE) z = h->to + RGX_SIDE;
     l.at = base + from; l.text = t->p + from; l.n = z - from; a.from += base; a.to += base; a.again = 0; return s->see(s->who_see, &a, &l);
 }
+/* so much of the text before a place is kept: for the line that is shown, and for looks behind */
+static uint64_t rgx_side_of(const VcolRegex *re, uint64_t longest) { const uint64_t n = re->behind < RGX_BEHIND ? re->behind : RGX_BEHIND, m = n < longest / 4 ? n : longest / 4; return m > RGX_SIDE ? (m + 1) & ~1ull : RGX_SIDE; }
 static int rgx_each_one(RgxEach *s, VcolRegexRun *run, uint64_t block, uint64_t longest, VcolRegexDone *done) {
-    uint64_t at = s->base + (done->at - s->base), last = UINT64_MAX, want = block; int rc = 0; const int enc = s->re->enc;
+    uint64_t at = s->base + (done->at - s->base), last = UINT64_MAX, want = block; int rc = 0; const int enc = s->re->enc; const uint64_t side = rgx_side_of(s->re, longest);
     while (!rc) {
         if (s->n < at - s->base + block / 2 && want < at - s->base + block) want = at - s->base + block;
         if ((rc = rgx_each_fill(s, want))) break;
         if (at > s->base + s->n) at = s->base + s->n;                 /* it begins behind the end */
-        const int whole = s->end || s->n >= longest; const VcolRegexText t = {s->b, s->n, s->before, !whole}; uint64_t again = UINT64_MAX; int over = 0; run->lit_p = NULL;
+        const int whole = s->end || s->n >= longest; const VcolRegexText t = {s->b, s->n, s->before, !whole}; uint64_t again = UINT64_MAX; int over = 0; rgx_fresh(run);
         for (;;) {
             VcolRegexHit h; const int f = rgx_find(run, &t, at - s->base, 0, &h);
             if (f == VCOL_RX_NONE) { over = 1; break; }
+            if (f == VCOL_RX_LIMIT) { rc = f; break; }
             if (f == VCOL_RX_MORE) { again = h.again; break; }
             const uint64_t from = s->base + h.from, to = s->base + h.to; const int empty = from == to;
             if (!(empty && to == last)) {
@@ -81,7 +85,7 @@ static int rgx_each_one(RgxEach *s, VcolRegexRun *run, uint64_t block, uint64_t 
         if (over) again = s->n;                                       /* longer than a hit may be: it goes on behind it */
         if (at < s->base + again) at = s->base + again;
         if (at >= s->stop) break;
-        uint64_t keep = rgx_from_line(enc, s->b, again, RGX_SIDE); if (over) keep = again;
+        uint64_t keep = rgx_from_line(enc, s->b, again, side); if (over) keep = again; if (s->re->behind) { const uint64_t low = again > side ? again - side : 0; if (low < keep) keep = enc >= 2 ? low & ~1ull : low; }
         if (!keep && s->n >= want) { want = 2 * want < longest ? 2 * want : longest; if (s->n >= longest) keep = again ? again : s->n, at = s->base + keep; }
         if (keep) rgx_each_drop(s, keep);
         if (want < s->n + block / 2) want = s->n + block / 2 < longest ? s->n + block / 2 : longest;
@@ -90,10 +94,10 @@ static int rgx_each_one(RgxEach *s, VcolRegexRun *run, uint64_t block, uint64_t 
     done->at = at; done->line = s->line; return rc;
 }
 
-typedef struct { const VcolRegex *re; VcolRegexRun *run; VcolRegexText t; int per_line, last; struct RgxFound { uint64_t from, to, line; uint32_t which; } *f; uint64_t n, cap, lines, begin; } RgxPart;      /* begin: what stands before it was searched already, and is there to be shown */
+typedef struct { const VcolRegex *re; VcolRegexRun *run; VcolRegexText t; int per_line, last, limit; struct RgxFound { uint64_t from, to, line; uint32_t which; } *f; uint64_t n, cap, lines, begin; } RgxPart;      /* begin: what stands before it was searched already, and is there to be shown */
 static int64_t rgx_part(void *ctx, char *err, size_t errlen) {
-    RgxPart *a = (RgxPart *)ctx; VcolRegexHit h = {UINT64_MAX, UINT64_MAX, 0, 0}; uint64_t counted = a->begin, line = 0; (void)err; (void)errlen; a->n = 0; a->run->lit_p = NULL;
-    for (int f = rgx_next_at(a->run, &a->t, a->begin, 0, UINT64_MAX, &h); f == VCOL_RX_HIT; ) {
+    RgxPart *a = (RgxPart *)ctx; VcolRegexHit h = {UINT64_MAX, UINT64_MAX, 0, 0}; uint64_t counted = a->begin, line = 0; (void)err; (void)errlen; a->n = 0; a->limit = 0; rgx_fresh(a->run); int f;
+    for (f = rgx_next_at(a->run, &a->t, a->begin, 0, UINT64_MAX, &h); f == VCOL_RX_HIT; ) {
         if (h.from == a->t.n && !a->last) break;                      /* this place belongs to the next part */
         line += rgx_lines(a->t.p + counted, h.from - counted); counted = h.from;
         if (a->n == a->cap) { a->cap = a->cap ? 2 * a->cap : 256; a->f = (struct RgxFound *)edit_xrealloc(a->f, (size_t)a->cap * sizeof *a->f); }
@@ -102,7 +106,7 @@ static int64_t rgx_part(void *ctx, char *err, size_t errlen) {
         const uint64_t z = rgx_to_line(0, a->t.p, h.to, a->t.n) + 1; if (z > a->t.n) break;      /* the rest of the line does not count */
         f = rgx_next_at(a->run, &a->t, z, 0, UINT64_MAX, &h);
     }
-    a->lines = line + rgx_lines(a->t.p + counted, a->t.n - counted); return 0;
+    a->limit = f == VCOL_RX_LIMIT; a->lines = line + rgx_lines(a->t.p + counted, a->t.n - counted); return 0;
 }
 static int rgx_each_many(RgxEach *s, uint32_t threads, VcolRegexDone *done, int *rest) {      /* *rest: there is a line that is too long: the other way goes on at done->at */
     RgxPart *a = (RgxPart *)edit_xcalloc(threads * sizeof *a); WkTask **task = (WkTask **)edit_xcalloc(threads * sizeof *task); int rc = 0; char no[64]; const uint64_t want = (uint64_t)threads * RGX_PART;
@@ -123,6 +127,7 @@ static int rgx_each_many(RgxEach *s, uint32_t threads, VcolRegexDone *done, int 
         for (uint32_t k = 0; k < parts && !rc; k++) {
             const uint64_t base = s->base + (uint64_t)(a[k].t.p - s->b); done->at = base; done->line = s->line;
             for (uint64_t i = 0; i < a[k].n && !rc; i++) { const VcolRegexHit h = {a[k].f[i].from, a[k].f[i].to, a[k].f[i].which, 0}; done->at = base + h.from; done->line = s->line + a[k].f[i].line; rc = rgx_each_say(s, a[k].run, &a[k].t, base, &h, s->line + a[k].f[i].line); }
+            if (!rc && a[k].limit) rc = VCOL_RX_LIMIT;
             if (!rc) s->line += a[k].lines;
         }
         if (rc) break;
@@ -137,10 +142,10 @@ int vcol_regex_each(const VcolRegex *re, const VcolRegexEach *o, VcolRegexRead r
     static const VcolRegexEach none; VcolRegexDone own; RgxEach s; memset(&s, 0, sizeof s); if (!o) o = &none; if (!done) done = &own;
     s.re = re; s.o = o; s.read = read; s.who_read = who_read; s.see = see; s.who_see = who_see; s.line = o->line ? o->line : 1; s.before = -1; s.stop = o->most && o->most < UINT64_MAX - o->from ? o->from + o->most : UINT64_MAX;
     memset(done, 0, sizeof *done); done->at = o->from; done->line = s.line; const uint64_t longest = o->longest >= 4096 ? o->longest : 64ull << 20, block = o->block >= 4096 ? o->block < longest ? o->block : longest : 1u << 20; int rc = 0;
-    s.base = s.counted = o->from; if (o->from) { uint64_t back = o->from < RGX_SIDE ? o->from : RGX_SIDE; if (re->enc >= 2 && (back & 1)) back--; s.base -= back; if (s.base) s.before = 0; }      /* the line up to there is shown with the first hit */
+    s.base = s.counted = o->from; if (o->from) { const uint64_t side = rgx_side_of(re, longest); uint64_t back = o->from < side ? o->from : side; if (re->enc >= 2 && (back & 1)) back--; s.base -= back; if (s.base) s.before = 0; }      /* the line up to there is shown with the first hit */
     int go = 1;
     if (o->threads != 1 && re->in_line == 1) {
-        rc = rgx_each_fill(&s, RGX_PART + RGX_SIDE); uint32_t threads = o->threads > 0 ? (uint32_t)o->threads : rgx_cores(); if (threads > RGX_THREADS) threads = RGX_THREADS;
+        rc = rgx_each_fill(&s, RGX_PART + (s.counted - s.base) + RGX_SIDE); uint32_t threads = o->threads > 0 ? (uint32_t)o->threads : rgx_cores(); if (threads > RGX_THREADS) threads = RGX_THREADS;
         if (!rc && !s.end && threads > 1) { int rest = 0; rc = rgx_each_many(&s, threads, done, &rest); go = rest; }
     }
     if (!rc && go) { VcolRegexRun *run = vcol_regex_run(re); rc = rgx_each_one(&s, run, block, longest, done); vcol_regex_run_free(run); }
