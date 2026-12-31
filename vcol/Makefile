@@ -189,7 +189,7 @@ check-git: $(B)/git
 $(B)/dev: $(TOP)/src/tests/dev.c $(B)/vcol.o $(RUST)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $(WARN) $(ZSTD_CFLAGS) $< $(B)/vcol.o -o $@ $(LIBS)
 check-dev: $(B)/dev cli
-	for p in f c t l k i s b r g p n x; do rm -rf $(B)/dev.tmp && mkdir -p $(B)/dev.tmp && $(B)/dev $$p "$$(cd $(B) && pwd)/dev.tmp" "$$(cd $(B) && pwd)/vcol" || exit 1; done
+	for p in f c t l k i s b r g p n x u; do rm -rf $(B)/dev.tmp && mkdir -p $(B)/dev.tmp && $(B)/dev $$p "$$(cd $(B) && pwd)/dev.tmp" "$$(cd $(B) && pwd)/vcol" || exit 1; done
 # the viewers of utils/viewers (tests/viewers.py), every part in a new folder. OFFICE, FFMPEG: whole paths of LibreOffice and ffmpeg, for what goes through them; without them those parts say so
 VIEWS = md hex text docx pdf data media damage_notes damage_tables damage_pictures damage_sounds search threads leaks office films inside
 $(B)/viewers: $(TOP)/src/tests/viewers.c $(B)/vcol.o $(RUST)

@@ -28,7 +28,7 @@ extern "C" {
 #define VCOL_CODE_TEXT (16u << 20)                                    /* so much of what a program says is kept */
 
 /* v: the file system, opened as the user who asks; NULL for the first four. ask: a JSON object -> out: JSON. "do":
- *   tools                              [{"name","on","path","version","site"}], as vcol_git has it for one: gcc g++ clang clang++ rust go python node make cmake ninja curl xz. rust has cargo with it, node has npm
+ *   tools                              [{"name","on","path","version","site","why"}], as vcol_git has it for one: gcc g++ clang clang++ rust go python node make cmake ninja curl xz. rust has cargo with it, node has npm. why: null, or why a linked one does not start, such as that its file is another one now: `on` again is a new yes
  *   on       name path                 links one; name "all": those that are found, a list as `tools`
  *   off      name
  *   builders | allow user | forbid user      who may build over a server: a list of names. Nobody at first
@@ -52,6 +52,11 @@ extern "C" {
  * "far":true with "user" is said by a server for somebody who has signed in, never by that person: then only check, build, test, run, task, look, keep, languages, config and plan, only for a user of `builders`, with a copy
  *   of their own, all locks and no network. All runs go into the audit trail of the process, if there is one. vcol_external_watch (utils/viewers/external/external.h) ends a run, as with the others */
 int vcol_code(Vfs *v, const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
+/* For Vcol's own parts (glue that joins a library of the user to an add-on), never for a page or a server: one compiler that the user has linked, once, on folders of the disk.
+ * ask: {"tool":"gcc|g++|clang|clang++|rust","words":[..],"source","library","out","limit_s":300}. words: what stands behind the compiler, as they are, without a shell. It starts in `source`; `source` and `library` (may be
+ *   missing) can only be read, `out` is there already, lies in neither and is the only place that stays; no network; where the system has no locks it does not run at all
+ * out: {"ok","code","ms","ended": null | why,"text","more","locks"}. A compiler that ends with an error is ok false, no error of the call. VU_E_UNSUPPORTED: not linked (err says how), or no locks */
+int vcol_code_glue(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
 #ifdef __cplusplus
 }
 #endif

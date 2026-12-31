@@ -1,6 +1,6 @@
 /* Code in a file system with the compilers of this computer (backend/utils/versioning/external/code). What is not installed is left out, and said.
  *   dev PART DIR VCOL      c C and everything around it, f the file code.yaml, t trust, l the locks, k what goes back, i install, s for others over a server, b broken off, two at once
- *                          r Rust, g Go, p Python, n JavaScript, x damaged input, w the network: libraries fetched for real (only by hand)
+ *                          r Rust, g Go, p Python, n JavaScript, x damaged input, u the glue of add-ons, w the network: libraries fetched for real (only by hand)
  * DIR is empty, VCOL the program vcol, which sets the locks. The folders for choices and copies are in DIR, so that nothing of the user is touched */
 #include "../backend/vcol.h"
 #include "../backend/utils/utils.h"
@@ -195,10 +195,35 @@ static void damaged(void) {                                           /* what co
     shut(v);
 }
 
+static void disk(const char *name, const char *text) { char p[500]; snprintf(p, sizeof p, "%s/%s", dir, name); FILE *f = fopen(p, "wb"); CHECK(f != NULL, "%s", p); if (f) { fputs(text, f); fclose(f); } }
+static int there(const char *name) { char p[500]; snprintf(p, sizeof p, "%s/%s", dir, name); return access(p, F_OK) == 0; }
+static int glue(const char *f, ...) { char t[4000]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a); free(got.p); memset(&got, 0, sizeof got); *er = 0; const int rc = vcol_code_glue(t, strlen(t), &got, ER); wjb_put(&got, "", 1); return rc; }
+static void glued(void) {                                             /* the call for Vcol's own glue: folders of the disk, one compiler */
+    static const char *const sub[] = {"src", "lib", "out", "lib/in"}; for (int k = 0; k < 4; k++) { char p[500]; snprintf(p, sizeof p, "%s/%s", dir, sub[k]); mkdir(p, 0700); }
+    disk("lib/shop.hpp", "#pragma once\n#include <string>\ninline double price(double a, double r) { return a * (1 + r); }\n"); disk("src/glue.cpp", "#include \"shop.hpp\"\n#include <cstdio>\nint main() { std::printf(\"%g\\n\", price(100, 0.2)); }\n"); disk("src/bad.cpp", "int main() { return x; }\n"); disk("secret.h", "#define SECRET 1\n");
+#define G(tool, words, more) glue("{\"tool\":\"" tool "\",\"words\":[" words "],\"source\":\"%s/src\",\"library\":\"%s/lib\",\"out\":\"%s/" more, dir, dir, dir)
+    CHECK(G("g++", "\"glue.cpp\"", "out\"}") == VU_E_UNSUPPORTED && strstr(er, "vcol dev on g++"), "%s", er);
+    if (have("g++") && have("gcc")) {
+        char w[2000]; snprintf(w, sizeof w, "{\"tool\":\"g++\",\"words\":[\"glue.cpp\",\"-I%s/lib\",\"-o\",\"%s/out/glue\"],\"source\":\"%s/src\",\"library\":\"%s/lib\",\"out\":\"%s/out\"}", dir, dir, dir, dir, dir);
+        CHECK(!glue("%s", w), "%s", er); HAS("\"ok\":true"); HAS("\"locks\":[\"files\",\"network\"]"); CHECK(there("out/glue"), "no program"); char c[600]; snprintf(c, sizeof c, "%s/out/glue", dir); FILE *f = popen(c, "r"); char l[40] = ""; if (f) { if (!fgets(l, sizeof l, f)) *l = 0; pclose(f); } CHECK(!strcmp(l, "120\n"), "it says %s", l);
+        CHECK(!G("g++", "\"bad.cpp\"", "out\"}"), "%s", er); HAS("\"ok\":false"); HAS("bad.cpp:1");
+        CHECK(!G("g++", "\"-c\",\"glue.cpp\",\"-I../lib\",\"-o\",\"../lib/in/no.o\"", "out\"}"), "%s", er); HAS("\"ok\":false"); CHECK(!there("lib/in/no.o"), "it wrote into the library");
+        CHECK(!G("g++", "\"-c\",\"glue.cpp\",\"-I../lib\",\"-o\",\"no.o\"", "out\"}"), "%s", er); HAS("\"ok\":false"); CHECK(!there("src/no.o"), "it wrote into the source");
+        CHECK(!G("g++", "\"-c\",\"glue.cpp\",\"-I../lib\",\"-include\",\"../secret.h\",\"-o\",\"../out/a.o\"", "out\"}"), "%s", er); HAS("\"ok\":false"); CHECK(!there("out/a.o"), "it read what is nobody's business");
+        CHECK(!G("g++", "\"-c\",\"glue.cpp; touch ../out/shell\",\"-o\",\"../out/b.o\"", "out\"}"), "%s", er); HAS("\"ok\":false"); CHECK(!there("out/shell"), "a shell");
+        CHECK(G("g++", "\"glue.cpp\"", "src\"}") == VU_E_ARG, "out is the source: %s", er); CHECK(G("g++", "\"glue.cpp\"", "lib/in\"}") == VU_E_ARG, "out in the library: %s", er); CHECK(G("g++", "\"glue.cpp\"", "nowhere\"}") == VU_E_ARG, "no out: %s", er); CHECK(G("g++", "", "out\"}") == VU_E_ARG, "no words: %s", er);
+        CHECK(G("python", "\"a.py\"", "out\"}") == VU_E_ARG, "Python is no compiler: %s", er); CHECK(G("g++", "\"glue.cpp\"", "out\",\"net\":true}") == VU_E_ARG, "an unknown word: %s", er);
+        if (have("rust")) { disk("src/g.rs", "pub extern \"C\" fn twice(a: f64) -> f64 { a * 2.0 }\nfn main() { println!(\"{}\", twice(21.0)); }\n"); CHECK(!G("rust", "\"g.rs\",\"-o\",\"../out/rs\"", "out\"}"), "%s", er); HAS("\"ok\":true"); CHECK(there("out/rs"), "no program of Rust"); }
+    }
+    /* a compiler that is another file than at the yes: it does not start, the list says why, and a new yes helps */
+    char p[500]; snprintf(p, sizeof p, "%s/mine", dir); mkdir(p, 0700); disk("mine/curl", "#!/bin/sh\necho curl 9.9.9\n"); snprintf(p, sizeof p, "%s/mine/curl", dir); chmod(p, 0755); DO(NULL, "{\"do\":\"on\",\"name\":\"curl\",\"path\":\"%s\"}", p); HAS("9.9.9");
+    disk("mine/curl", "#!/bin/sh\necho curl 9.9.10 and more\n"); DO(NULL, "{\"do\":\"tools\"}"); HAS("\"name\":\"curl\",\"on\":false"); HAS("\"name\":\"xz\""); HAS("sync"); HASNT("9.9.10"); DO(NULL, "{\"do\":\"on\",\"name\":\"curl\",\"path\":\"%s\"}", p); HAS("9.9.10");
+}
+
 int main(int c, char **v) {
     if (c < 4 || *v[2] != '/' || *v[3] != '/') { fprintf(stderr, "dev PART DIR VCOL: whole paths, or the choices of the user would be used\n"); return 2; }
     char t[400]; snprintf(dir, sizeof dir, "%s", v[2]); snprintf(file, sizeof file, "%s/code.vcol", dir); static const char *const var[] = {"VCOL_CACHE_DIR", "VCOL_CONFIG_DIR", "VCOL_STATE_DIR"}; for (int k = 0; k < 3; k++) { snprintf(t, sizeof t, "%s/%s", dir, var[k]); mkdir(t, 0700); setenv(var[k], t, 1); }
     vcol_box_program(v[3]); CHECK(!ask(NULL, "{\"do\":\"tools\"}"), "%s", er); HASNT("\"on\":true");
-    switch (*v[1]) { case 'c': in_c(); break; case 'f': file_(); break; case 't': trusting(); break; case 'l': locks(); break; case 'k': keeping(); break; case 'i': install(); break; case 's': others(); break; case 'b': broken(); break; case 'r': rust(); break; case 'g': go_(); break; case 'p': python(); break; case 'n': node(); break; case 'x': damaged(); break; case 'w': network(); break; default: return 2; }
+    switch (*v[1]) { case 'c': in_c(); break; case 'f': file_(); break; case 't': trusting(); break; case 'l': locks(); break; case 'k': keeping(); break; case 'i': install(); break; case 's': others(); break; case 'b': broken(); break; case 'r': rust(); break; case 'g': go_(); break; case 'p': python(); break; case 'n': node(); break; case 'x': damaged(); break; case 'u': glued(); break; case 'w': network(); break; default: return 2; }
     printf("dev %s: %d checks, %d wrong\n", v[1], good_, bad_); return bad_ != 0;
 }

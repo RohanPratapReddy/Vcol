@@ -252,8 +252,8 @@ static int lgx_languages_say(Lgx *l, WJBuf *o) {
     if (lib.n) { vu_s(&t, "libraries:\n"); wjb_put(&t, lib.p, lib.n); }
     vu_s(o, "],\"text\":"); wj_quote(t.p, t.n, 0, o); vu_s(o, "}"); free(t.p); free(lib.p); return VU_OK;
 }
-static int lgx_tools(WJBuf *o, char *err, size_t errlen) {
-    vu_s(o, "["); for (int t = 0; t < LGX_TOOLS; t++) { char *p = NULL; GT_TRY(xtn_choice(&lgx_tool[t].k, &p, err, errlen)); if (t) vu_s(o, ","); char *f = p ? NULL : lgx_find(t); const char *at = p ? p : f; char number[40] = ""; if (p) { Lgx x; char no[300]; memset(&x, 0, sizeof x); x.err = no; x.errlen = sizeof no; (void)lgx_version(&x, t, p, number); } vu_f(o, "{\"name\":\"%s\",\"on\":%s", lgx_tool[t].k.name, p ? "true" : "false"); lgx_key(o, "path", at); lgx_key(o, "version", *number ? number : NULL); lgx_key(o, "site", lgx_tool[t].k.site); vu_s(o, "}"); free(p); free(f); }
+static int lgx_tools(WJBuf *o) {
+    vu_s(o, "["); for (int t = 0; t < LGX_TOOLS; t++) { char *p = NULL, not[600] = ""; if (xtn_choice(&lgx_tool[t].k, &p, not, sizeof not) && !*not) snprintf(not, sizeof not, "it cannot be read"); if (t) vu_s(o, ","); char *f = p ? NULL : lgx_find(t); const char *at = p ? p : f; char number[40] = ""; if (p) { Lgx x; char no[300]; memset(&x, 0, sizeof x); x.err = no; x.errlen = sizeof no; (void)lgx_version(&x, t, p, number); } vu_f(o, "{\"name\":\"%s\",\"on\":%s", lgx_tool[t].k.name, p ? "true" : "false"); lgx_key(o, "path", at); lgx_key(o, "version", *number ? number : NULL); lgx_key(o, "site", lgx_tool[t].k.site); lgx_key(o, "why", *not ? not : NULL); vu_s(o, "}"); free(p); free(f); }      /* why: linked, but another program than at the yes: that one does not stop the list */
     vu_s(o, "]"); return VU_OK;
 }
 static int lgx_switch(LpOpt *q, int on, WJBuf *o) {
@@ -266,7 +266,39 @@ static int lgx_switch(LpOpt *q, int on, WJBuf *o) {
         if (!p) { if (all) continue; return vu_fail(err, errlen, VU_E_NOTFOUND, "%s was not found on this computer. Vcol does not come with it; it is at %s. If it is somewhere else, say 'path'", name, lgx_tool[t].k.site); }
         int rc = xtn_ok(p, err, errlen); if (!rc) rc = xtn_version(&lgx_tool[t].k, p, lgx_tool[t].ask, said, sizeof said, err, errlen); if (!rc) rc = xtn_choose(&lgx_tool[t].k, p, err, errlen); free(p); if (rc && !all) return rc;      /* all: one that is no real one is left out */
     }
-    return lgx_tools(o, err, errlen);
+    return lgx_tools(o);
+}
+
+/* ================================================================ something of Vcol's own, from folders of the disk */
+
+static int lgx_inside(const char *top, const char *p) { const size_t n = strlen(top); return !strncmp(top, p, n) && (!p[n] || p[n] == '/' || p[n] == '\\' || (n && (top[n - 1] == '/' || top[n - 1] == '\\'))); }
+int vcol_code_glue(const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen) {
+    VU_ERR; LpOpt q; int rc = lp_open(&q, ask, n, " tool words source library out limit_s ", err, errlen); static const char *const need[] = {"source", "library", "out"}; const char *dir[3] = {NULL, NULL, NULL}, **words = NULL; char *real[3] = {NULL, NULL, NULL}; int t = -1, ok = 0;
+    Lgx l; memset(&l, 0, sizeof l); l.q = &q; l.err = err; l.errlen = errlen; l.start = sys_mono_ms(); l.limit_ms = 300000; l.folder = "the glue";
+    if (!rc) {
+        const char *tool = lp_text(&q, "tool"); for (int k = 0; k < 3; k++) dir[k] = lp_text(&q, need[k]);
+        const int64_t w = ov_get(&q.d, q.x, "words"); const int64_t most = lp_in(&q, q.x, "limit_s", 300, 1, 3600); rc = q.rc; if (!rc) l.limit_ms = (uint64_t)most * 1000;
+        if (!rc) { t = tool ? lgx_tool_of(tool) : -1; if (t != LT_GCC && t != LT_GXX && t != LT_CLANG && t != LT_CLANGXX && t != LT_RUST) rc = lp_bad(&q, "tool", "one of: gcc g++ clang clang++ rust"); }
+        for (int k = 0; k < 3 && !rc; k++) { V9Stat st; if (!dir[k]) { if (k != 1) rc = lp_bad(&q, need[k], "given"); continue; } real[k] = mde_real(dir[k]); if (!real[k] || v9_stat(real[k], &st) || !V9_ISDIR(st.st_mode)) rc = lp_bad(&q, need[k], "a folder that is there"); }
+        for (int k = 0; k < 2 && !rc; k++) if (real[k] && (lgx_inside(real[k], real[2]) || lgx_inside(real[2], real[k]))) rc = lp_bad(&q, "out", "a folder of its own, apart from source and library");
+        if (!rc && (w < 0 || q.d.node[w].t != WJ_ARR || !q.d.node[w].n || q.d.node[w].n > 4000)) rc = lp_bad(&q, "words", "a list of 1 to 4000 words");
+        if (!rc) { words = (const char **)edit_xcalloc((q.d.node[w].n + 2ull) * sizeof *words); uint64_t c = (uint64_t)w + 1; for (uint32_t k = 0; k < q.d.node[w].n && !rc; k++, c = wj_next(&q.d, c)) { if (q.d.node[c].t != WJ_STR || memchr(q.d.text + q.d.node[c].v.s.a, 0, (size_t)q.d.node[c].v.s.b)) rc = lp_bad(&q, "words", "texts"); else words[k + 1] = lgx_keep(&l, (const char *)q.d.text + q.d.node[c].v.s.a, (size_t)q.d.node[c].v.s.b); } }
+    }
+    if (!rc) { char why[600]; rc = lgx_have(&l, t, NULL, NULL, &ok, why, sizeof why); if (!rc && !ok) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s", why); }
+    if (!rc && t == LT_RUST) { char why[600]; int c = 0; rc = lgx_have(&l, LT_GCC, NULL, NULL, &c, why, sizeof why); if (!rc && !c) rc = lgx_have(&l, LT_CLANG, NULL, NULL, &c, why, sizeof why); if (!rc && !c) rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "Rust needs gcc or clang to link: %s", why); }
+    if (!rc) { uint8_t h[32]; WJBuf b = {NULL, 0, 0}; vu_f(&b, "glue\n%s", real[2]); sha256(b.p, b.n, h); lgx_hex(h, 16, l.id); memcpy(l.tid, l.id, sizeof l.tid); free(b.p); rc = lgx_open(&l); }      /* a second one into the same folder at the same time gets VU_E_BUSY */
+    if (!rc) {
+        const char *const into[] = {real[2], NULL}; LgxDone r; LgxDo d; memset(&d, 0, sizeof d); words[0] = l.t[t].path; d.words = words; d.in = real[0]; d.write = into; d.read = real[1];
+        free(l.src); l.src = vu_dup(real[0], strlen(real[0]));       /* lgx_go lets it be read, and only that */
+        rc = lgx_go(&l, &d, &r);
+        if (!rc) {
+            vu_f(out, "{\"ok\":%s,\"code\":%d,\"ms\":%llu", !r.code && !*r.ended ? "true" : "false", r.code, VU_U(r.ms)); lgx_key(out, "ended", *r.ended ? r.ended : NULL); vu_s(out, ",\"text\":"); gt_quote(out, r.text.p, r.text.n);
+            vu_f(out, ",\"more\":%s,\"locks\":[%s%s%s]}", r.more ? "true" : "false", l.held & 1 ? "\"files\"" : "", l.held == 3 ? "," : "", l.held & 2 ? "\"network\"" : ""); free(r.text.p);
+        }
+    }
+    lgx_close(&l); free((void *)words); for (int k = 0; k < 3; k++) free(real[k]);
+    if (rc) out->n = 0;
+    lp_close(&q); return rc;
 }
 
 /* ================================================================ */
@@ -278,7 +310,7 @@ int vcol_code(Vfs *v, const char *ask, uint64_t n, WJBuf *out, char *err, size_t
     VU_ERR; LpOpt q; int rc = lp_open(&q, ask, n, " do folder name path user all plan language state strict less far file args input limit_s to replace ", err, errlen); size_t k = 0; const char *what = rc ? NULL : lp_text(&q, "do"); if (!rc) rc = q.rc;
     if (!rc) { while (k < sizeof jobs / sizeof *jobs && (!what || strcmp(what, jobs[k].name))) k++; rc = k == sizeof jobs / sizeof *jobs ? lp_bad(&q, "do", "one of those in code.h") : lp_known(&q, q.x, jobs[k].keys); }
     if (!rc && !jobs[k].folder) {
-        const char *user = lp_text(&q, "user"); rc = q.rc; if (rc) {} else if (!strcmp(what, "tools")) rc = lgx_tools(out, err, errlen); else if (*what == 'o') rc = lgx_switch(&q, !strcmp(what, "on"), out); else if (!strcmp(what, "builders")) rc = lgx_builders(out, NULL, NULL, err, errlen);
+        const char *user = lp_text(&q, "user"); rc = q.rc; if (rc) {} else if (!strcmp(what, "tools")) rc = lgx_tools(out); else if (*what == 'o') rc = lgx_switch(&q, !strcmp(what, "on"), out); else if (!strcmp(what, "builders")) rc = lgx_builders(out, NULL, NULL, err, errlen);
         else if (!user || !*user || strlen(user) > 200) rc = lp_bad(&q, "user", "given"); else { const WJBuf yes = {NULL, 0, 0}; if (!(rc = lgx_list_set("builders", user, *what == 'a' ? &yes : NULL, err, errlen))) rc = lgx_builders(out, NULL, NULL, err, errlen); }
         lp_close(&q); return rc;
     }

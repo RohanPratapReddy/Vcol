@@ -20,6 +20,8 @@ vcol dev my.vcol trust /code               # look at the files first, see below
 vcol dev my.vcol run /code --file hello.c
 ```
 
+After an update a compiler is another file than the one you said yes to. It then does not start, and `vcol dev tools` says so. Switch it on once more: `vcol dev on gcc`.
+
 `check`, `build`, `test` and `run` do what is usual for the language: `cargo test` where a `Cargo.toml` is, `go build` where a `go.mod` is, `make` where a `Makefile` is.
 
 ## Trust

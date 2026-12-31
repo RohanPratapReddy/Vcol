@@ -38,7 +38,7 @@ static int c_dev_ran(const CArgs *a, const WJBuf *o) {               /* the answ
     wj_free(&j); return good ? CX_OK : CX_NONE;
 }
 static int c_dev_self(CArgs *a, const char *what) {                  /* what needs no file */
-    static const char *const keys[] = {"name", "on", "version", "path", "site", NULL}; WJBuf q = {0}, o = {0}; int rc; const int on = !strcmp(what, "on"), off = !strcmp(what, "off"), tools = on || off || !strcmp(what, "tools"), list = !strcmp(what, "tools") || !strcmp(what, "builders"), clean = !strcmp(what, "clean");
+    static const char *const keys[] = {"name", "on", "version", "path", "site", "why", NULL}; WJBuf q = {0}, o = {0}; int rc; const int on = !strcmp(what, "on"), off = !strcmp(what, "off"), tools = on || off || !strcmp(what, "tools"), list = !strcmp(what, "tools") || !strcmp(what, "builders"), clean = !strcmp(what, "clean");
     if (a->n && a->n != (list || clean ? 1u : 2u) && !(on && a->n == 3)) return c_usage("vcol dev %s%s", what, on ? " NAME [PATH], or on all" : off ? " NAME, or off all" : list || clean ? " stands alone" : " USER");
     if (!strcmp(what, "allow") && !c_sure("%s will be able to build and run trusted code on this computer, as this account and locked in, over the network.", a->pos[1])) return CX_NONE;
     if (clean && !c_sure("All copies of code and everything that was installed for it go, for all files. The files themselves stay as they are.")) return CX_NONE;
