@@ -1,4 +1,4 @@
-import { Component, computed, inject, input, signal } from '@angular/core';
+import { Component, computed, inject, input, signal, untracked } from '@angular/core';
 import { plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { Pick, Seg } from '../../common/ui/parts';
@@ -21,9 +21,9 @@ import { PageDraft } from './page';
       <div class="three gap">
         @for (x of shown(); track x.key) {
           <section class="box pad" tabindex="0" (dblclick)="large(x)" (keydown.enter)="large(x)" (keydown.e)="edit(x)" (keydown.p)="copy(x)">
-            <p class="line"><b class="cut">{{ x.title }}</b></p><p class="mut">{{ x.word }}, page {{ d.title(x.page) }}</p>
+            <p class="mut">{{ x.word }}, page {{ d.title(x.page) }}</p>
             <div [style]="'max-height: 260px; overflow: hidden'"><d-block [v]="x.v" [b]="x.b" /></div>
-            <div class="line"><button type="button" class="link" (click)="large(x)">Open the page</button><button type="button" class="link" (click)="edit(x)">Change</button><button type="button" class="link" (click)="copy(x)">Put it on a page</button></div>
+            <div class="line gap"><button type="button" class="link" (click)="large(x)">Open the page</button><button type="button" class="link" (click)="edit(x)">Change</button><button type="button" class="link" (click)="copy(x)">Put it on a page</button></div>
           </section>
         } @empty {
           <p class="mut">No chart yet.</p>
@@ -42,7 +42,7 @@ export class Charts {
   protected readonly kind = signal<'all' | 'chart' | 'cross'>('all');
   protected readonly by = signal<'page' | 'title'>('page');
   protected readonly all = computed(() => this.u().d()!.pages().flatMap((page) => {
-    const v = new PageDraft(this.u(), this.u().d()!, page);
+    const v = untracked(() => new PageDraft(this.u(), this.u().d()!, page));
     return v.blocks().filter((b) => b.kind === 'chart' || b.kind === 'cross').map((b) => ({ key: `${page.number}.${b.id}`, page, v, b, title: v.titleOf(b), word: b.kind === 'cross' ? 'pivot table' : formWord(b.chart?.kind ?? '') }));
   }));
   protected readonly shown = computed(() => {

@@ -517,5 +517,5 @@ export function inWords(d: Drawing, title: string, look: Look, unit?: string, se
   const name = (p: (typeof all)[number]): string => `${place(p.x, unit, one)}${series ? ` in ${place(p.s)}` : ''}`;
   if (all.length <= 6 && !series) return `${title}: ${all.map((p) => `${name(p)} ${say(p.v)}`).join(', ')}.${d.series!.length === 1 ? ` Together ${say(all.reduce((a, p) => a + p.v, 0))}.` : ''}`;
   const [hi, lo] = [all.reduce((a, p) => (p.v > a.v ? p : a)), all.reduce((a, p) => (p.v < a.v ? p : a))];
-  return `${title}. The largest is ${name(hi)} with ${say(hi.v)}, the smallest is ${name(lo)} with ${say(lo.v)}.`;
+  return `${title ? `${title}. ` : ''}The largest is ${name(hi)} with ${say(hi.v)}, the smallest is ${name(lo)} with ${say(lo.v)}.`;
 }

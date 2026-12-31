@@ -1,5 +1,5 @@
 import { Injector, Signal, computed, signal } from '@angular/core';
-import { copyText, count, plural } from '../common/data';
+import { copyText, count, plural, size } from '../common/data';
 import { Shell } from '../common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../common/frame/use';
 import { ask, askText } from '../common/ui/ask';
@@ -69,7 +69,7 @@ export class DatasetUse extends Use {
       { title: 'Tables', add: { word: 'New table', run: () => this.paste('') }, rows: d.tables().map((t) => ({ key: `table:${t.name}`, icon: 'table' as const, name: t.name, right: count(t.rows), look: 'teal', run: () => this.table(t.name), menu: () => this.tableMenu(t.name) })) },
       { title: 'Pages', add: { word: 'New page', run: () => this.newPage() }, rows: d.pages().map((o) => row(o)) },
       { title: 'Sheets', rows: d.sheets().map((o) => row(o, this.sheetRows(o))) },
-      { title: 'Summaries', add: { word: 'New summary', run: () => this.editSummary(0) }, rows: d.summaries().map((o) => row(o, shown(this.now().get(o.number), 'number', { ...o.text.look, unit: '' }))) },
+      { title: 'Summaries', add: { word: 'New summary', run: () => this.editSummary(0) }, rows: d.summaries().map((o) => row(o, shown(this.now().get(o.number), 'number', { ...this.lookOf(o.number), unit: '' }))) },
       { title: 'Inputs', add: { word: 'New input', run: () => void this.newInput() }, rows: d.inputs().map((o) => row(o, shown(d.parameters()[o.name], undefined, o.text.look))) },
       { title: 'Links', add: { word: 'New link', run: () => this.newLink() }, rows: d.links().map((o) => ({ ...row(o), name: `${o.text.from[0]} to ${o.text.to[0]}` })) },
     ].filter((g) => g.rows.length || g.add);
@@ -163,7 +163,7 @@ export class DatasetUse extends Use {
       void this.look();
     }
   }
-  private async look(): Promise<void> {
+  override async look(): Promise<void> {
     const found: { place: Place; size: number; mtime: number }[] = [];
     for (let f = 0; f < this.link.folders().length; f++) for (const e of (await this.shell.try(() => this.link.list(f, ''))) ?? []) if (!e.folder && e.path.endsWith('.vcol')) found.push({ place: { folder: f, path: e.path }, size: e.size, mtime: e.mtime });
     found.sort((a, b) => b.mtime - a.mtime);
@@ -416,15 +416,24 @@ export class DatasetUse extends Use {
     d.tried.update((t) => ({ ...t, [o.name]: typeof o.text.value === 'number' ? n : v }));
     void this.figures();
   }
+  override usual(): string | null {
+    const v = this.draft();
+    return !this.d() ? null : v && 'dirty' in v && v.dirty() ? 'Not saved yet' : 'Everything is saved';
+  }
   lookOf(number: number): ReturnType<typeof measureLook> {
     return measureLook(this.d()!, '', { summary: number });
   }
 
   override files(): readonly MenuItem[] {
+    return this.known().slice(0, 12).map((k) => ({ label: nameOf(k.place.path), note: size(k.size), icon: 'tab' as const, run: () => this.openFile(k.place) }));
+  }
+  override menu(): readonly MenuItem[] {
     const d = this.d();
     return [
+      { label: 'Open a dataset ..', note: 'Ctrl O', icon: 'open', run: () => this.choose() },
       { label: 'Import ..', icon: 'import', run: () => this.import() },
       { label: 'New table ..', icon: 'grid', run: d ? () => this.paste('') : null },
+      { label: 'Read it again', note: 'F5', icon: 'refresh', run: d ? () => this.again() : null },
       { label: 'What if', icon: 'input', line: true, run: d ? () => this.whatIf() : null },
       { label: 'All charts', icon: 'chart', run: d ? () => this.charts() : null },
       { label: 'Lookup tables', icon: 'search', run: d ? () => this.lookups() : null },

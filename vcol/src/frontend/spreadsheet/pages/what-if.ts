@@ -144,7 +144,7 @@ export class WhatIf {
     const l = this.in(this.a().input)?.text.look ?? {};
     return shown(v, 'number', { ...l, places: l.percent ? 2 : 4 });
   }
-  protected readonly look = computed(() => this.u().d()!.object('summary', this.of())?.text.look ?? {});
+  protected readonly look = computed(() => this.u().lookOf(this.of()));
   protected readonly resultName = computed(() => this.results().find(([n]) => n === this.of())?.[1] ?? '');
   protected result(v: Val): string {
     return shown(v, 'number', this.look());

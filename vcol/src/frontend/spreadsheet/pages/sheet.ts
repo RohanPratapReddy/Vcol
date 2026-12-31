@@ -5,7 +5,7 @@ import { askText } from '../../common/ui/ask';
 import { Icon } from '../../common/ui/icon';
 import { Draft } from '../draft';
 import { CellAt, Grid, GridCol } from '../grid';
-import { Cond, Dataset, SheetOf, Step, measureLook } from '../model';
+import { Column, Cond, Dataset, SheetOf, Step, measureLook } from '../model';
 import type { Measure } from '../model';
 import { Rows } from '../rows';
 import type { DatasetUse } from '../spreadsheet';
@@ -90,11 +90,17 @@ export class SheetDraft extends Draft<SheetOf> {
     } else this.u.status.set(this.at() >= 0 ? `Looking at step ${this.at() + 1} of ${steps.length}` : `${this.title()}: ${plural(steps.length, 'step')}`);
   }
   put(word: string, steps: readonly Step[], more: Partial<SheetOf> = {}): void {
-    this.set(word, { ...this.text(), ...more, steps });
+    // all columns: they are left out, an empty list means none
+    const all = steps.map((s): Step => {
+      if (s.do !== 'unique' || (s['columns'] as readonly string[] | undefined)?.length) return s;
+      const { columns: _, ...rest } = s as Step & { readonly columns?: unknown };
+      return rest;
+    });
+    this.set(word, { ...this.text(), ...more, steps: all });
   }
   /** Columns that are there before a step. */
-  before(k: number): Promise<readonly string[]> {
-    return this.d.rowsOf(this.text().table, this.steps().slice(0, k).filter((x) => !x.off && !isMark(x) && !unready(x)), { start: 0, count: 1 }).then((g) => g.columns.map((c) => c.name)).catch(() => this.d.table(this.text().table)?.columns.map((c) => c.name) ?? []);
+  private before(k: number): Promise<readonly Column[]> {
+    return this.d.rowsOf(this.text().table, this.steps().slice(0, k).filter((x) => !x.off && !isMark(x) && !unready(x)), { start: 0, count: 1 }).then((g) => g.columns).catch(() => this.d.table(this.text().table)?.columns ?? []);
   }
   add(what: string): void {
     const k = STEPS.find((s) => s.do === what);
@@ -107,7 +113,7 @@ export class SheetDraft extends Draft<SheetOf> {
       return;
     }
     void this.before(this.steps().length).then((columns) => {
-      this.put(k.word.toLowerCase(), [...this.steps(), k.first(this.d, columns)]);
+      this.put(k.word.toLowerCase(), [...this.steps(), k.first(this.d, columns.map((c) => c.name), columns.filter((c) => c.type === 'number').map((c) => c.name))]);
       this.at.set(this.steps().length - 1);
       this.edits.set(true);
     });
@@ -175,7 +181,7 @@ export class SheetDraft extends Draft<SheetOf> {
     @if (v().rows.totals()?.length) {
       <div class="foot">
         @for (t of v().rows.totals()!; track $index) {
-          <span><span class="mut">{{ t.name }}</span> <b class="num">{{ say(t) }}</b></span>
+          <span><span class="mut">{{ t.name }}</span>&ngsp;<b class="num">{{ say(t) }}</b></span>
         }
       </div>
     }

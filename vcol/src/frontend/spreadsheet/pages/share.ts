@@ -55,7 +55,7 @@ interface ConfigFile {
           <div class="line"><span>Name</span><input #n class="field" aria-label="Name" [value]="name()" (input)="name.set(n.value)" /><span class="mut">.pkg.vcol</span></div>
           <div class="two gap">
             <section><h2>What goes along</h2>
-              <v-tick [value]="true" off [note]="size(d.facts()?.bytes ?? 0)">Data: {{ tablesWord() }}</v-tick><v-tick [value]="true" off [note]="bytes('dvcol')">Pages, sheets, summaries</v-tick>
+              <v-tick [value]="true" off [note]="size(d.facts()?.bytes ?? 0)">Data: {{ tablesWord() }}</v-tick><v-tick [value]="true" off [note]="bytes('pages')">Pages, sheets, summaries</v-tick>
               <v-tick [(value)]="versions" [note]="bytes('versions') + ', with values that were deleted since'">Old versions</v-tick><v-tick [(value)]="history" [note]="bytes('history') + ', with names, computers and times'">History</v-tick>
               <v-tick [value]="false" off note="made anew when needed">Lookup files</v-tick><v-tick [value]="false" off note="is always emptied first">Log of changes not yet written</v-tick>
               <v-tick [(value)]="logs" note="what was done, by whom, when">Audit trail and other logs</v-tick><v-tick [(value)]="crashes" note="only for asking for help">Crash reports</v-tick>
@@ -140,7 +140,7 @@ export class Share {
   private readonly mine = computed(() => (this.config.value()?.files ?? []).filter((f) => f.of === this.u().d()!.name));
   protected readonly beside = computed(() => {
     const d = this.u().d()!;
-    return this.mine().map((f) => ({ name: f.name, bytes: f.bytes, word: { dvcol: 'pages and sheets', qvcol: 'programs and rights', versions: 'old versions', history: 'history' }[f.kind] ?? f.kind, what: f.kind === 'dvcol' ? `${plural(d.pages().length, 'page')}, ${plural(d.sheets().length, 'sheet')}, ${plural(d.summaries().length, 'summary', 'summaries')}, ${plural(d.inputs().length, 'input')}` : f.kind === 'versions' ? 'with values deleted since' : f.kind === 'history' ? 'names, computers, times' : '' }));
+    return this.mine().map((f) => ({ name: f.name, bytes: f.bytes, word: ({ pages: 'pages and sheets', programs: 'programs and rights', versions: 'old versions', history: 'history' } as Readonly<Record<string, string>>)[f.kind] ?? f.kind, what: f.kind === 'pages' ? `${plural(d.pages().length, 'page')}, ${plural(d.sheets().length, 'sheet')}, ${plural(d.summaries().length, 'summary', 'summaries')}, ${plural(d.inputs().length, 'input')}` : f.kind === 'versions' ? 'with values deleted since' : f.kind === 'history' ? 'names, computers, times' : '' }));
   });
   protected bytes(kind: string): string {
     return size(this.mine().filter((f) => f.kind === kind).reduce((a, f) => a + f.bytes, 0));

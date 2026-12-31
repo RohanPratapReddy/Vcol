@@ -1,4 +1,5 @@
 import { Component, computed, input, resource, signal } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { moment } from '../../common/data';
 import { Seg, Tick } from '../../common/ui/parts';
 import { Block, Drawing, unitOf } from '../model';
@@ -9,9 +10,10 @@ import type { PageDraft } from './page';
 /** The page as it goes to paper: always light, buttons left out, choices as a line of text. */
 @Component({
   selector: 'd-paper',
-  imports: [BlockView, Seg, Tick],
+  host: { class: 'sheet', '[style.flex]': '1' },
+  imports: [LendSide, BlockView, Seg, Tick],
   template: `
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'flex-direction: row'">
       <div class="body printed" [style]="'flex: 1; background: var(--bar)'">
         <article class="paperpage" data-theme="light" [class.greys]="grey()" [style.max-width.px]="wide()">
           @for (p of pages(); track p.title) {
@@ -43,14 +45,14 @@ import type { PageDraft } from './page';
         </article>
         <p class="mut gap unprinted">A block is never cut between two sheets. Choices stand as a line of text, buttons are left out.</p>
       </div>
-      <aside class="right" [style]="'width: 300px; overflow: auto; border-left: 1px solid var(--line)'">
+      <ng-template vSide="Paper">
         <section class="part"><h3>Size</h3><v-seg name="Size" [width]="80" [of]="[['A4', 'A4'], ['A3', 'A3'], ['letter', 'Letter']]" [(value)]="size" /></section>
         <section class="part"><h3>Direction</h3><v-seg name="Direction" [width]="110" [of]="[['portrait', 'upright'], ['landscape', 'across']]" [(value)]="way" /></section>
         <section class="part"><h3>What to print</h3><v-seg name="What to print" [width]="86" [of]="whats()" [(value)]="what" /></section>
         <section class="part"><h3>Also</h3><v-tick [(value)]="choices">Choices, as a line of text</v-tick><v-tick [(value)]="from">Where the numbers come from</v-tick><v-tick [(value)]="tables">Charts as tables, too</v-tick><v-tick [(value)]="file">File and day</v-tick></section>
         <section class="part"><h3>Colours</h3><v-seg name="Colours" [width]="110" [of]="[[false, 'as on screen'], [true, 'grey']]" [(value)]="grey" /></section>
         <section class="part"><p class="small">Paper is always light. A PDF is made by the browser: choose "Save as PDF" there. Size and direction are proposed to the window of the printer, which counts in the end.</p></section>
-      </aside>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">Print: {{ size() }}</span><button type="button" class="btn" (click)="v().paper.set(false)">Cancel</button><button type="button" class="btn main" (click)="print()">Print</button></div>
   `,

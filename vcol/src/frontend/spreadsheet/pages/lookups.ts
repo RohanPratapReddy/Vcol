@@ -40,7 +40,7 @@ const WAYS: readonly { readonly title: string; readonly note: string; readonly l
       <div class="two">
         @for (w of ways; track w.title) {
           <section class="box pad"><h3>{{ w.title }}</h3><p class="mut">{{ w.note }}</p>
-            <div class="two gap"><p>{{ w.look }} <span class="mut">gives</span> <b>{{ w.found }}</b></p><table class="plain">@for (r of w.rows; track $index) {<tr [style.background]="r[1] === w.found ? 'var(--cho)' : null"><td>{{ r[0] }}</td><td>{{ r[1] }}</td></tr>}</table></div>
+            <div class="two gap"><p>{{ w.look }} <span class="mut">gives</span>&ngsp;<b>{{ w.found }}</b></p><table class="plain">@for (r of w.rows; track $index) {<tr [style.background]="r[1] === w.found ? 'var(--cho)' : null"><td>{{ r[0] }}</td><td>{{ r[1] }}</td></tr>}</table></div>
             <p class="mono text gap">{{ w.formula }}</p>
           </section>
         }

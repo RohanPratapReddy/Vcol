@@ -444,7 +444,9 @@ export class Dataset {
       const far = this.tableObj(l.text.to[0])?.text.look?.[column];
       if (far && !this.table(table)?.columns.some((c) => c.name === column)) return far;
     }
-    return {};
+    // a column of groups that a summary has worked out
+    const s = this.table(table)?.columns.some((c) => c.name === column) ? undefined : this.summaries().find((o) => o.name === column);
+    return s ? measureLook(this, table, { summary: s.number }) : {};
   }
   title(o: Obj): string {
     return o.text.title || o.name;
@@ -579,7 +581,11 @@ export function measureWord(d: Dataset, m: Measure): string {
 }
 export function measureLook(d: Dataset, table: string, m: Measure | undefined): Look {
   if (!m) return {};
-  if ('summary' in m) return d.object('summary', m.summary)?.text.look ?? {};
+  if ('summary' in m) {
+    const s = d.object('summary', m.summary)?.text;
+    // what comes out of a division has no end: two places, unless it was said
+    return s?.look ?? (/\/|AVERAGE|MEAN|STDEV|VAR/i.test(s?.formula ?? '') ? { places: 2 } : {});
+  }
   if ('do' in m) return m.do.startsWith('count') ? {} : m.do === 'percent_of_total' ? { percent: true, places: 1 } : { places: 2, ...d.look(table, m.column ?? '') };
   return { places: 2 };
 }

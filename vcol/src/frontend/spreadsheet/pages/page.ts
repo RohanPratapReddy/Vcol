@@ -361,7 +361,7 @@ function bothOf(base: PageOf, mine: PageOf, theirs: PageOf): PageOf {
               @if (isSet(c)) {
                 <span class="set">{{ c.title ?? c.column[1] }}: {{ v().wordOf(c) }}<button type="button" [attr.aria-label]="'Take ' + (c.title ?? c.column[1]) + ' back'" (click)="v().choose(c.id, c.start ?? null)"><v-icon name="cross" /></button></span>
               } @else {
-                <span><span class="mut">{{ c.title ?? c.column[1] }}:</span> <b>{{ v().wordOf(c) }}</b></span>
+                <span><span class="mut">{{ c.title ?? c.column[1] }}:</span>&ngsp;<b>{{ v().wordOf(c) }}</b></span>
               }
             }
             @for (m of v().marks(); track $index) {
@@ -422,7 +422,7 @@ function bothOf(base: PageOf, mine: PageOf, theirs: PageOf): PageOf {
         <div class="foot"><span class="said">Every number leads to its rows</span><button type="button" class="btn" (click)="sheet()">Save as sheet</button></div>
       }
       @if (u().makes() && v().dirty()) {
-        <div class="foot"><span class="said">{{ v().title() }}: {{ plural(v().changes(), 'change') }}, not saved yet</span><button type="button" class="btn" (click)="v().undo()">Undo</button><button type="button" class="btn main" (click)="v().save()">Save page</button></div>
+        <div class="foot"><span class="said">{{ v().title() }}: {{ v().changes() ? plural(v().changes(), 'change') + ', ' : '' }}not saved yet</span><button type="button" class="btn" (click)="v().undo()">Undo</button><button type="button" class="btn main" (click)="v().save()">Save page</button></div>
       }
     }
   `,

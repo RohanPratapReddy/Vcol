@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, input, resource, signal } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { plural, said, size } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { ask } from '../../common/ui/ask';
@@ -23,13 +24,13 @@ interface Config {
   /** Files beside Config.vcol that have a part of the same name in it. */
   readonly beside?: readonly (string | { readonly name: string })[];
 }
-const WORDS: Readonly<Record<string, string>> = { dvcol: 'pages and sheets', qvcol: 'programs and rights', versions: 'old versions', history: 'history', wal: 'changes on their way', index: 'lookup files' };
+const WORDS: Readonly<Record<string, string>> = { pages: 'pages and sheets', programs: 'programs and rights', versions: 'old versions', history: 'history', partitions: 'list of its parts', signature: 'signature', notes: 'notes', other: 'something else', wal: 'changes on their way', index: 'lookup files' };
 
 @Component({
   selector: 'd-config',
-  imports: [List, Choice],
+  imports: [LendSide, List, Choice],
   template: `
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'display: flex; flex: 1; flex-direction: row; min-height: 0'">
       <div class="body" [style]="'flex: 1'">
         @if (twice(); as t) {
           <div class="head"><h1>{{ t }} is there twice</h1><span class="mut">once in Config.vcol, once beside it</span></div>
@@ -50,14 +51,14 @@ const WORDS: Readonly<Record<string, string>> = { dvcol: 'pages and sheets', qvc
         <p>Copy a data file with "vcol cp" or "Share", then its part goes along.</p>
         <p>Without this file all data can still be read. Pages, versions and history are gone then.</p>
       </div>
-      <aside class="right" [style]="'width: 300px; overflow: auto; border-left: 1px solid var(--line)'">
+      <ng-template [vSide]="one() ? (one()!.of ?? one()!.name) + ': ' + (words[one()!.kind] ?? one()!.kind) : 'Config.vcol'">
         @if (one(); as f) {
           <section class="part"><h3>{{ f.of ?? f.name }}: {{ words[f.kind] ?? f.kind }}</h3><p class="mut">{{ size(f.bytes) }}, changed {{ time(f.changed) }}</p></section>
           <section class="part"><h3>Take out as a file of its own</h3><p class="mut">For programs that do not know Config.vcol. The part stays here as well.</p><button type="button" class="btn" (click)="take(f)">Take out</button></section>
         } @else {
           <section class="part"><p class="mut">Choose a part to see what it is.</p></section>
         }
-      </aside>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ plural(count_(), 'file') }} in this folder, {{ size(all()) }}</span><button type="button" class="btn" [disabled]="!found.value()?.exists" (click)="check()">Check it</button></div>
   `,
@@ -69,7 +70,7 @@ export class ConfigPage {
   protected readonly words = WORDS;
   protected readonly size = size;
   protected readonly plural = plural;
-  protected readonly time = (s: number): string => said(s * 1000);
+  protected readonly time = (ms: number): string => said(ms);
   protected readonly found = resource({ params: () => this.u().d()?.place, loader: ({ params }) => this.link.use<Config>('config', params, { do: 'list' }) });
   protected readonly files = computed(() => this.found.value()?.files ?? []);
   protected readonly alone = computed(() => this.files().filter((f) => f.alone));
@@ -77,7 +78,7 @@ export class ConfigPage {
   protected readonly count_ = computed(() => new Set(this.files().map((f) => f.of)).size);
   protected readonly chosen = signal<ReadonlySet<Part>>(new Set());
   protected readonly one = computed(() => [...this.chosen()][0] ?? null);
-  protected readonly cols: readonly Col<Part>[] = [{ title: 'Belongs to', text: (f) => f.of ?? f.name }, { title: 'What', text: (f) => WORDS[f.kind] ?? f.kind, look: 'mut' }, { title: 'Last change', text: (f) => said(f.changed * 1000), look: 'mut', width: 170 }, { title: 'Size', text: (f) => size(f.bytes), look: 'num', right: true, width: 110 }];
+  protected readonly cols: readonly Col<Part>[] = [{ title: 'Belongs to', text: (f) => f.of ?? f.name }, { title: 'What', text: (f) => WORDS[f.kind] ?? f.kind, look: 'mut' }, { title: 'Last change', text: (f) => said(f.changed), look: 'mut', width: 170 }, { title: 'Size', text: (f) => size(f.bytes), look: 'num', right: true, width: 110 }];
   private readonly later = signal<readonly string[]>([]);
   protected readonly twice = computed(() => (this.found.value()?.beside ?? []).map((b) => (typeof b === 'string' ? b : b.name)).find((n) => !this.later().includes(n)) ?? '');
   protected readonly way = signal<'keep' | 'take' | 'leave'>('keep');

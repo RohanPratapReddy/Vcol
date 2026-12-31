@@ -212,7 +212,9 @@ export class TablePage {
     effect(() => {
       const a = this.area();
       const n = a ? (a.r1 - a.r0 + 1) * (a.c1 - a.c0 + 1) : 0;
+      const s = untracked(this.u().status);
       if (n > 1) this.u().status.set(`${plural(n, 'cell')} chosen`);
+      else if (/ cells chosen$/.test(s)) this.u().status.set(untracked(() => this.v().dirty()) ? 'Not saved yet' : 'Everything is saved');
     });
     // others wrote, or the file was read again
     effect(() => {

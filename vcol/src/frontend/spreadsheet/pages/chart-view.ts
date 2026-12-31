@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal, viewChild } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { copyText, count } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { askText } from '../../common/ui/ask';
@@ -14,10 +15,10 @@ import type { PageDraft } from './page';
 /** One chart, large: look closer at a part of it, measure it, read its numbers. */
 @Component({
   selector: 'd-chart-view',
-  imports: [Chart, Seg, Tick],
-  host: { '(keydown)': 'key($event)' },
+  imports: [LendSide, Chart, Seg, Tick],
+  host: { class: 'sheet', '[style.flex]': '1', '(keydown)': 'key($event)' },
   template: `
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'flex-direction: row'">
       <div class="body" [style]="'flex: 1'">
         <div class="head"><h1>{{ v().titleOf(b()) }}{{ look().unit ? ', in ' + look().unit : '' }}</h1><span class="mut">one chart, large</span><button type="button" class="link end" (click)="v().large.set(0)">Back to the page</button></div>
         <div class="line"><button type="button" class="btn" [disabled]="!all()" (click)="zoom(0.5)">Look closer</button><button type="button" class="btn" (click)="note()">Write a note</button><button type="button" class="btn" (click)="picture()">Save as picture</button></div>
@@ -41,9 +42,7 @@ import type { PageDraft } from './page';
         <p>{{ words() }}</p>
         <p class="small">These words are read aloud to people who do not see the chart. They are made from the numbers.</p>
       </div>
-      <aside class="right" [style]="'width: 300px; overflow: auto; border-left: 1px solid var(--line)'">
-        <section class="part"><v-seg name="At the right" [width]="90" [of]="[['part', 'The part'], ['numbers', 'Numbers']]" [(value)]="tab" /></section>
-        @if (tab() === 'part') {
+      <ng-template vSide="The part">
           @if (stats(); as s) {
             <section class="part"><h3>{{ s.title }}</h3>
               <dl class="kv wide"><dt>{{ units() }}</dt><dd class="num">{{ count(s.n) }}</dd>
@@ -67,7 +66,8 @@ import type { PageDraft } from './page';
           @if (dated()) {
             <section class="part"><h3>Shown by</h3><v-seg name="Shown by" [width]="66" [of]="[['day', 'day'], ['week', 'week'], ['month', 'month']]" [value]="unit()" (valueChange)="unit.set($event)" /></section>
           }
-        } @else {
+      </ng-template>
+      <ng-template vSide="Numbers">
           <section class="part" [style]="'padding: 8px 0'">
             <table class="plain">
               <thead><tr><th></th>@for (s of part()?.series ?? []; track $index) {<th [style]="'text-align: right'">{{ name(s.name) }}</th>}</tr></thead>
@@ -83,8 +83,7 @@ import type { PageDraft } from './page';
               <p class="small">The others keep their colours.</p>
             </section>
           }
-        }
-      </aside>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ closer() ? count(part()?.x?.values?.length ?? 0) + ' of ' + count(size()) + ' ' + units() : count(size()) + ' ' + units() }}</span><button type="button" class="btn" [disabled]="!closer()" (click)="frame.set([0, size() - 1])">All</button><button type="button" class="btn main" (click)="rows(null)">Show the rows</button></div>
   `,
@@ -95,7 +94,7 @@ export class ChartView {
   private readonly shell = inject(Shell);
   private readonly drawing = viewChild<Chart>('chart');
   protected readonly count = count;
-  protected readonly tab = signal<'part' | 'numbers'>('part');
+  protected readonly tab = computed(() => (this.v().u.sideAt() === 1 ? 'numbers' : 'part'));
   protected readonly at = signal(-1);
   protected readonly out = signal<ReadonlySet<string>>(new Set());
   protected readonly dated = computed(() => !!unitOf(this.b().chart?.x));

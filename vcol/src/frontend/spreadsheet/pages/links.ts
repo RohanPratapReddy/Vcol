@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { count, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
@@ -71,10 +72,10 @@ const nounOf = (table: string): string => (table.endsWith('s') ? table.slice(0, 
       </svg>
       <h2 class="gap">In words</h2>
       @for (l of d.links(); track l.number) {
-        <button type="button" class="line" (click)="u().linked.set(l.number)"><v-icon name="link" /><span><b class="teal">{{ l.text.from[0] }}</b>.{{ l.text.from[1] }} <span class="mut">belongs to</span> <b class="teal">{{ l.text.to[0] }}</b>.{{ l.text.to[1] }}</span><span class="mut">{{ l.text.about }}</span></button>
+        <button type="button" class="line" (click)="u().linked.set(l.number)"><v-icon name="link" /><span><b class="teal">{{ l.text.from[0] }}</b>.{{ l.text.from[1] }} <span class="mut">belongs to</span>&ngsp;<b class="teal">{{ l.text.to[0] }}</b>.{{ l.text.to[1] }}</span><span class="mut">{{ l.text.about }}</span></button>
       }
       @for (p of offers(); track $index) {
-        <div class="line"><v-icon name="link" /><span><b class="teal">{{ p[0][0] }}</b>.{{ p[0][1] }} <span class="mut">could belong to</span> <b class="teal">{{ p[1][0] }}</b>.{{ p[1][1] }}</span><span class="mut">Same name, same type.</span><button type="button" class="link" (click)="u().newLink(p[0], p[1])">Take it</button><button type="button" class="link" (click)="no(p)">No</button></div>
+        <div class="line"><v-icon name="link" /><span><b class="teal">{{ p[0][0] }}</b>.{{ p[0][1] }} <span class="mut">could belong to</span>&ngsp;<b class="teal">{{ p[1][0] }}</b>.{{ p[1][1] }}</span><span class="mut">Same name, same type.</span><button type="button" class="link" (click)="u().newLink(p[0], p[1])">Take it</button><button type="button" class="link" (click)="no(p)">No</button></div>
       }
       <p class="mut gap">A line can also be drawn from column to column with the mouse.</p>
     </div>
@@ -159,23 +160,22 @@ export class LinkSide {
 
 @Component({
   selector: 'd-new-link',
-  imports: [Pick, Grid, Kv],
+  imports: [LendSide, Pick, Grid, Kv],
   template: `
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'flex-direction: row'">
       <div class="sheet" [style]="'flex: 1; min-width: 0'">
         <div class="part">
           <div class="head"><h1>New link</h1><span class="mut">Works without a mouse.</span></div>
           <div class="line"><span [style]="'width: 90px'">Each row of</span><v-pick name="Table" [of]="tables()" [value]="a()[0]" (valueChange)="a.set([$event, columns($event)[0]?.[0] ?? ''])" /><span>column</span><v-pick name="Column" [of]="columns(a()[0])" [value]="a()[1]" (valueChange)="a.set([a()[0], $event])" /></div>
           <div class="line"><span [style]="'width: 90px'">belongs to</span><v-pick name="Belongs to" [of]="tables()" [value]="b()[0]" (valueChange)="b.set([$event, columns($event)[0]?.[0] ?? ''])" /><span>column</span><v-pick name="Its column" [of]="columns(b()[0])" [value]="b()[1]" (valueChange)="b.set([b()[0], $event])" /></div>
           <div class="line"><span [style]="'width: 90px'">Name</span><input #n class="field" [style]="'width: 320px'" aria-label="Name" [value]="name()" (input)="name.set(n.value)" /></div>
-          <p class="gap"><span class="mut">Reads as</span> <b>{{ reads() }}</b></p>
+          <p class="gap"><span class="mut">Reads as</span>&ngsp;<b>{{ reads() }}</b></p>
           <h2 class="gap">First rows with it</h2>
         </div>
         <d-grid name="First rows" [menus]="false" [rows]="rows" [cols]="cols()" />
       </div>
-      <aside class="right" [style]="'width: 300px; border-left: 1px solid var(--line)'">
+      <ng-template vSide="Check">
         <section class="part">
-          <h3>Check</h3>
           @if (fit.value(); as f) {
             <v-kv [of]="[['Rows of ' + a()[0], count(f.rows)], ['found in ' + b()[0], count(f.rows - f.alone)], ['Found twice in ' + b()[0], count(f.twice), f.twice ? 'amb' : '']]" />
             @if (f.twice) {
@@ -183,6 +183,9 @@ export class LinkSide {
               <button type="button" class="btn gap" (click)="turn()">Turn it round</button>
             } @else {
               <p class="grn half">This link is safe</p>
+              @if (f.alone) {
+                <p class="note">{{ plural(f.alone, 'row') }} of {{ a()[0] }} {{ f.alone === 1 ? 'finds' : 'find' }} nothing in {{ b()[0] }}. Perhaps other columns belong together.</p>
+              }
             }
           } @else if (!ready()) {
             <p class="mut">Choose two tables and their columns.</p>
@@ -190,7 +193,7 @@ export class LinkSide {
             <p class="mut">{{ fit.error() ? 'These two columns cannot be compared.' : 'Counting ..' }}</p>
           }
         </section>
-      </aside>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ fit.value() ? plural(rows.total(), 'row') + ' stay ' + plural(rows.total(), 'row') : '' }}</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!fit.value() || fit.value()!.twice > 0" (click)="save()">Save link</button></div>
   `,
@@ -210,8 +213,15 @@ export class NewLink {
     const t = this.u().d()!.tables()[k];
     return [t?.name ?? '', t?.columns[0]?.name ?? ''];
   }
-  protected readonly a = linkedSignal<Far>(() => this.from() ?? this.at(0));
-  protected readonly b = linkedSignal<Far>(() => this.to() ?? this.at(1));
+  /** Two tables with a column of the same name, best the key of the second one. */
+  private readonly pair = computed<readonly [Far, Far]>(() => {
+    const d = this.u().d()!;
+    const all = d.tables().flatMap((x) => d.tables().filter((y) => y !== x).flatMap((y) => x.columns.filter((c) => y.columns.some((z) => z.name === c.name)).map((c) => [x.name, y.name, c.name] as const)));
+    const best = all.find(([x, y, c]) => d.key(y).includes(c) && !d.key(x).includes(c)) ?? all[0];
+    return best ? [[best[0], best[2]], [best[1], best[2]]] : [this.at(0), this.at(1)];
+  });
+  protected readonly a = linkedSignal<Far>(() => this.from() ?? this.pair()[0]);
+  protected readonly b = linkedSignal<Far>(() => this.to() ?? this.pair()[1]);
   protected readonly name = linkedSignal(() => `${this.b()[1]} of the ${nounOf(this.a()[0])}`);
   protected readonly ready = computed(() => !!this.a()[1] && !!this.b()[1] && this.a()[0] !== this.b()[0]);
   protected readonly reads = computed(() => (this.ready() ? `Each ${nounOf(this.a()[0])} has one ${nounOf(this.b()[0])}. One ${nounOf(this.b()[0])} may have many ${this.a()[0]}.` : ''));

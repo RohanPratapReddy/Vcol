@@ -75,7 +75,7 @@ export class StartData {
           <section class="block">
             <h2>Links</h2>
             @for (l of d.links(); track l.number) {
-              <button type="button" class="line" (click)="u().links(l.number)"><v-icon name="link" /><span><b class="teal">{{ l.text.from[0] }}</b>.{{ l.text.from[1] }} <span class="mut">belongs to</span> <b class="teal">{{ l.text.to[0] }}</b>.{{ l.text.to[1] }}</span><span class="mut">{{ l.text.about }}</span></button>
+              <button type="button" class="line" (click)="u().links(l.number)"><v-icon name="link" /><span><b class="teal">{{ l.text.from[0] }}</b>.{{ l.text.from[1] }} <span class="mut">belongs to</span>&ngsp;<b class="teal">{{ l.text.to[0] }}</b>.{{ l.text.to[1] }}</span><span class="mut">{{ l.text.about }}</span></button>
             }
           </section>
         }
@@ -152,7 +152,7 @@ export class Home {
       { title: 'Name', text: (o) => o.name, look: 'mono', width: 120 },
       { title: 'Formula', text: (o) => o.text.formula.replace(/^=/, ''), look: 'mono', grow: 3 },
       { title: 'Over all rows of', text: (o) => o.text.table, look: 'teal', grow: 2 },
-      { title: 'Value now', text: (o) => shown(this.u().now().get(o.number), 'number', o.text.look), look: 'num', right: true, grow: 2 },
+      { title: 'Value now', text: (o) => shown(this.u().now().get(o.number), 'number', this.u().lookOf(o.number)), look: 'num', right: true, grow: 2 },
     ];
   });
   protected pasted(e: ClipboardEvent): void {

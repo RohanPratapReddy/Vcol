@@ -1,4 +1,5 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal, viewChild } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { copyText, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { Icon } from '../../common/ui/icon';
@@ -48,8 +49,8 @@ export class Summaries {
     { title: 'Title', text: (o) => this.u().d()!.title(o) },
     { title: 'Name', text: (o) => o.name, look: 'mono' },
     { title: 'Formula', text: (o) => o.text.formula.replace(/^=/, ''), look: 'mono', grow: 2 },
-    { title: 'Value now', text: (o) => shown(this.u().now().get(o.number), 'number', o.text.look), look: 'num', right: true },
-    { title: 'Used in', text: (o) => plural(this.uses.value()?.get(o.number)?.length ?? 0, 'thing'), look: 'mut' },
+    { title: 'Value now', text: (o) => shown(this.u().now().get(o.number), 'number', this.u().lookOf(o.number)), look: 'num', right: true },
+    { title: 'Used in', text: (o) => (this.uses.value()?.get(o.number)?.length ? plural(this.uses.value()!.get(o.number)!.length, 'thing') : 'nothing yet'), look: 'mut' },
   ]);
   protected pick(s: ReadonlySet<Obj<'summary'>>): void {
     const o = [...s][0];
@@ -65,7 +66,7 @@ export class Summaries {
       return { by, rows: g.rows };
     },
   });
-  protected readonly trialCols = computed<readonly Col<readonly Val[]>[]>(() => [{ title: this.trial.value()?.by ?? '', text: (r) => shown(r[0], 'text', { empty: 'empty' }), width: 200 }, { title: this.one()?.text.title ?? '', text: (r) => shown(r[1], 'number', this.one()?.text.look), look: 'num', right: true, width: 180 }]);
+  protected readonly trialCols = computed<readonly Col<readonly Val[]>[]>(() => [{ title: this.trial.value()?.by ?? '', text: (r) => shown(r[0], 'text', { empty: 'empty' }), width: 200 }, { title: this.one() ? this.u().d()!.title(this.one()!) : '', text: (r) => shown(r[1], 'number', this.one() ? this.u().lookOf(this.one()!.number) : {}), look: 'num', right: true, width: 180 }]);
 }
 
 @Component({
@@ -94,7 +95,7 @@ export class SummarySide {
   private readonly shell = inject(Shell);
   protected readonly uses = resource({ params: () => ({ n: this.u().summary(), r: this.u().d()!.revision() }), loader: ({ params }) => this.u().d()!.uses(params.n) });
   protected value(o: Obj<'summary'>): string {
-    return shown(this.u().now().get(o.number), 'number', o.text.look);
+    return shown(this.u().now().get(o.number), 'number', this.u().lookOf(o.number));
   }
   protected go(n: number): void {
     const o = this.u().d()!.objects().find((x) => x.number === n);
@@ -111,10 +112,10 @@ export class SummarySide {
 const LOOKS: readonly (readonly [Look, string])[] = [[{}, 'as it is'], [{ places: 0 }, '1,234'], [{ places: 2 }, '1,234.00'], [{ places: 2, unit: 'EUR' }, '1,234.00 EUR'], [{ percent: true, places: 1 }, '12.3 %']];
 @Component({
   selector: 'd-edit-summary',
-  imports: [FormulaField, Pick, List],
+  imports: [LendSide, FormulaField, Pick, List],
   template: `
     @let d = u().d()!;
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'flex-direction: row'">
       <div class="body" [style]="'flex: 1'">
         <div class="head"><h1>{{ title() || 'New summary' }}</h1><span class="mut">a summary of {{ from() }}</span></div>
         <div class="line"><span [style]="'width: 140px'">Title</span><input #t class="field" [style]="'width: 290px'" aria-label="Title" [value]="title()" (input)="title.set(t.value)" /><span class="mut">what people read</span></div>
@@ -131,9 +132,8 @@ const LOOKS: readonly (readonly [Look, string])[] = [[{}, 'as it is'], [{ places
           <v-list name="For each" whole [picks]="false" [rows]="r.rows" [cols]="cols()" />
         }
       </div>
-      <aside class="right" [style]="'width: 300px; overflow: auto; border-left: 1px solid var(--line)'">
+      <ng-template vSide="Put in">
         <section class="part">
-          <h3>Put in</h3>
           @for (g of parts(); track g.title) {
             <p class="mut half gap">{{ g.title }}</p>
             @for (x of g.of; track x) {
@@ -141,7 +141,7 @@ const LOOKS: readonly (readonly [Look, string])[] = [[{}, 'as it is'], [{ places
             }
           }
         </section>
-      </aside>
+      </ng-template>
     </div>
     <div class="foot"><span class="said">{{ users() }}</span><button type="button" class="btn" (click)="close()">Cancel</button><button type="button" class="btn main" [disabled]="!fine() || !!badName() || !title().trim()" (click)="save()">Save summary</button></div>
   `,

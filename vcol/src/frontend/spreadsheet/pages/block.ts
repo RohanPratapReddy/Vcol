@@ -5,7 +5,7 @@ import { Icon } from '../../common/ui/icon';
 import { VcolError } from '../../common/wire/connection';
 import type { At } from '../behind';
 import { Chart, Hit } from '../chart';
-import { Block, By, Column, Drawing, Got, columnOfBy, dimWord, listOf, measureLook, unitOf } from '../model';
+import { Block, By, Column, Drawing, Got, Measure, columnOfBy, dimWord, listOf, measureLook, unitOf } from '../model';
 import { inWords } from '../plot';
 import { Look, Val, asNumber, numberText, place, shown } from '../values';
 import { CrossView } from './cross';
@@ -64,7 +64,7 @@ function parse(text: string, value: (name: string) => string): readonly { readon
           @case ('number') {
             @let n = number();
             <button type="button" class="mut" (click)="v().whereFrom(x, [], say(n.value))">{{ heading() }}</button>
-            <div><span class="big">{{ bare(n.now) }}</span> <span class="mut">{{ look().unit }}</span></div>
+            <div><span class="big">{{ bare(n.now) }}</span>&ngsp;<span class="mut">{{ look().unit }}</span></div>
             <p class="mut">{{ n.below }}</p>
             @if (n.line; as l) {
               <d-chart [of]="l" [chart]="{ kind: 'line', x: { column: x.date ?? '', unit: x.line } }" [drawn]="{ names: 'none', ends: false }" [look]="look()" [high]="90" />
@@ -344,7 +344,7 @@ export class BlockView {
     const a = { rows: got.rows.values, columns: got.columns?.values, cells: got.cells };
     const d = this.v().d;
     const lookIn = (k?: number): Look => d.object('input', k ?? 0)?.text.look ?? {};
-    const out = d.object('summary', b.of ?? 0)?.text.look ?? {};
+    const out = measureLook(d, b.table ?? '', typeof b.of === 'number' ? { summary: b.of } : (b.of as Measure | undefined));
     const name = (k?: number): string => (d.object('input', k ?? 0) ? d.title(d.object('input', k!)!) : '');
     const line = (c: readonly Val[] | Val): readonly Val[] => (Array.isArray(c) ? (c as readonly Val[]) : [c as Val]);
     return { rows: [[name(b.rows?.input), ...(a.columns?.length ? a.columns.map((c) => `${name(b.columns?.input)} ${shown(c, undefined, lookIn(b.columns?.input))}`) : [this.v().titleOf(b)])], ...a.rows.map((r, k) => [shown(r, undefined, lookIn(b.rows?.input)), ...line(a.cells[k] ?? null).map((c) => shown(c, 'number', out))])] };

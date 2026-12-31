@@ -7,15 +7,14 @@ import { Choice, Pick, Rows, Seg, Tick } from '../../common/ui/parts';
 import { Block, ChoiceOf, Drawn, Far, columnOfBy, unitOf } from '../model';
 import { patternOf, colourOf } from '../plot';
 import { Val, asNumber, place } from '../values';
+import { PeriodWindow, daysOf } from './period';
 import { Win } from '../../common/ui/win';
 import type { PageDraft } from './page';
-
-const TIMES: readonly (readonly [string, string])[] = [['', 'All'], ['today', 'Today'], ['last_days:7', 'Last 7 days'], ['last_days:30', 'Last 30 days'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_quarter', 'This quarter'], ['this_year', 'This year'], ['last_year', 'Last year'], ['from', 'From .. to ..']];
 
 /** One choice of a page, for the one who reads. */
 @Component({
   selector: 'd-choice',
-  imports: [Tick, Pick, Icon],
+  imports: [Tick, Icon, PeriodWindow],
   template: `
     @let c = of();
     <div class="line"><h3>{{ c.title ?? c.column[1] }}</h3>
@@ -26,10 +25,12 @@ const TIMES: readonly (readonly [string, string])[] = [['', 'All'], ['today', 'T
     </div>
     @switch (c.kind) {
       @case ('period') {
-        <v-pick class="gap" [name]="c.title ?? c.column[1]" [of]="times" [value]="time()" (valueChange)="setTime($event)" />
-        <div class="line gap"><input #a class="field" type="date" aria-label="From" [value]="ends()[0]" (change)="setEnds(a.value, b.value)" /><span class="mut">to</span><input #b class="field" type="date" aria-label="To" [value]="ends()[1]" (change)="setEnds(a.value, b.value)" /></div>
-        @if (time().startsWith('last_days')) {
-          <p class="small">"{{ v().wordOf(c) }}" moves on with the date, "From .. to" stays.</p>
+        <button type="button" class="field gap period-now" aria-haspopup="dialog" [attr.aria-label]="(c.title ?? c.column[1]) + ': ' + v().wordOf(c)" (click)="period($event)"><span class="cut">{{ v().wordOf(c) }}</span><v-icon name="choose" /></button>
+        @if (ends()[0] || ends()[1]) {
+          <button type="button" class="line period-ends" (click)="period($event)"><span class="num">{{ ends()[0] || '..' }}</span><span class="mut">to</span><span class="num">{{ ends()[1] || '..' }}</span></button>
+        }
+        @if (open(); as o) {
+          <d-period [value]="value()" [at]="o" (chosen)="v().choose(c.id, $any($event))" (closed)="open.set(null)" />
         }
       }
       @case ('range') {
@@ -82,9 +83,8 @@ export class ChoiceView {
   readonly of = input.required<ChoiceOf>();
   private readonly shell = inject(Shell);
   protected readonly count = count;
-  protected readonly times = TIMES;
   protected readonly search = signal('');
-  private readonly value = computed<Val>(() => this.v().chosen()[this.of().id] ?? null);
+  protected readonly value = computed<Val>(() => this.v().chosen()[this.of().id] ?? null);
   protected readonly list = computed<readonly Val[]>(() => (Array.isArray(this.value()) ? (this.value() as readonly Val[]) : this.value() !== null && typeof this.value() !== 'object' ? [this.value()] : []));
   protected readonly text = computed(() => (typeof this.value() === 'string' ? (this.value() as string) : ''));
   /** Numbers: all rows of the page, whatever else is chosen, so that a value never disappears under the hand. */
@@ -128,25 +128,11 @@ export class ChoiceView {
     this.v().choose(this.of().id, (this.values.value()?.values ?? []).map(([k]) => k).filter((k) => !this.has(k)));
   }
   // time
-  private readonly own = signal(false);
-  protected readonly time = computed(() => {
-    const p = this.value() as { value?: string; count?: number; from?: string } | null;
-    if (!p) return this.own() ? 'from' : '';
-    return p.value ? `${p.value}${p.count ? `:${p.count}` : ''}` : 'from';
-  });
-  protected readonly ends = computed<readonly [string, string]>(() => {
-    const p = this.value() as { from?: string; to?: string } | null;
-    return [p?.from ?? '', p?.to ?? ''];
-  });
-  protected setTime(t: string): void {
-    this.own.set(t === 'from');
-    if (t === 'from') return;
-    const [value, n] = t.split(':');
-    this.v().choose(this.of().id, t ? { value: value!, ...(n ? { count: Number(n) } : {}) } : null);
-  }
-  protected setEnds(from: string, to: string): void {
-    if (from && to && from > to) [from, to] = [to, from];
-    this.v().choose(this.of().id, from || to ? { ...(from ? { from } : {}), ...(to ? { to } : {}) } : null);
+  protected readonly open = signal<{ readonly right: number; readonly top: number } | null>(null);
+  protected readonly ends = computed(() => daysOf(this.value()));
+  protected period(e: Event): void {
+    const box = (e.currentTarget as HTMLElement).closest('section')!.getBoundingClientRect();
+    this.open.set({ right: Math.round(innerWidth - box.left + 8), top: Math.round(box.top) });
   }
   // numbers
   protected readonly span = resource({
@@ -203,7 +189,7 @@ export class ChoiceView {
     @if (v().u.makes()) {
       <section class="part"><v-rows [key]="200" [of]="[{ icon: 'add', name: 'Add a choice', go: true, run: add }]" /></section>
     } @else if (v().choices().length) {
-      <section class="part"><span class="mut">for this page</span> <button type="button" class="btn" [disabled]="!v().limited()" (click)="v().first()">Clear all</button></section>
+      <section class="part line"><span class="mut">for this page</span><button type="button" class="link end" [disabled]="!v().limited()" (click)="v().first()">Clear all</button></section>
     }
   `,
 })

@@ -1,4 +1,5 @@
-import { Component, computed, effect, inject, input, linkedSignal, resource, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, input, linkedSignal, resource, signal, untracked } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { count, plural } from '../../common/data';
 import { Shell } from '../../common/frame/shell';
 import { askText } from '../../common/ui/ask';
@@ -8,7 +9,7 @@ import { Pick, Tick } from '../../common/ui/parts';
 import { ownSteps, withFar } from '../behind';
 import { Block, By, ChartOf, Cond, Drawing, Drawn, LineOf, Measure, Step, columnOfBy, dimWord, doesWord, listOf, measureWord, say, unitOf } from '../model';
 import { Val, asNumber, nameFrom, shown } from '../values';
-import { NEW } from './add-block';
+import { NEW, pictures } from './add-block';
 import { BlockView } from './block';
 import { RulesForm } from './cond';
 import type { PageDraft } from './page';
@@ -31,11 +32,12 @@ export const formWord = (kind: string): string => FORMS.find((f) => f.kind === k
 /** The settings of a chart, one row each. Whatever is changed, the picture below follows with real numbers. */
 @Component({
   selector: 'd-new-block',
-  imports: [BlockView, Pick, Tick, RulesForm, Icon],
+  host: { class: 'sheet', '[style.flex]': '1' },
+  imports: [LendSide, BlockView, Pick, Tick, RulesForm, Icon],
   template: `
     @let d = v().d;
     @let x = b();
-    <div class="view-main" [style]="'display: flex; flex: 1; min-height: 0'">
+    <div class="view-main" [style]="'flex-direction: row'">
       <div class="body" [style]="'flex: 1'" (keydown.escape)="open.set('')">
         <div class="head"><h1>{{ fresh ? word() : v().titleOf(first()) }}</h1><span class="mut">One row for each setting. The title is made from them.</span></div>
         @switch (x.kind) {
@@ -185,11 +187,11 @@ export const formWord = (kind: string): string => FORMS.find((f) => f.kind === k
           }
           @case ('whatif') {
             <div class="line"><span [style]="'width: 140px'">What is</span><v-pick name="What is" [of]="allSummaries()" [value]="x.of ?? 0" (valueChange)="put({ of: $event })" /></div>
-            <div class="line"><span [style]="'width: 140px'">when</span><v-pick name="when" [of]="inputs()" [value]="x.rows?.input ?? 0" (valueChange)="axis('rows', { input: $event })" /><span>goes from</span><input #f class="field" type="number" step="any" aria-label="from" [value]="x.rows?.from ?? 0" (change)="axis('rows', { from: +f.value })" /><span>to</span><input #t class="field" type="number" step="any" aria-label="to" [value]="x.rows?.to ?? 1" (change)="axis('rows', { to: +t.value })" /><span>in steps of</span><input #s class="field" type="number" step="any" min="0" aria-label="step" [value]="x.rows?.step ?? 1" (change)="axis('rows', { step: +s.value || 1 })" /></div>
+            <div class="line"><span [style]="'width: 140px'">when</span><v-pick name="when" [style]="'flex: none'" [of]="inputs()" [value]="x.rows?.input ?? 0" (valueChange)="axis('rows', { input: $event })" /><span [style]="'white-space: nowrap'">goes from</span><input #f class="field" type="number" step="any" aria-label="from" [value]="x.rows?.from ?? 0" (change)="axis('rows', { from: +f.value })" /><span>to</span><input #t class="field" type="number" step="any" aria-label="to" [value]="x.rows?.to ?? 1" (change)="axis('rows', { to: +t.value })" /><span [style]="'white-space: nowrap'">in steps of</span><input #s class="field" type="number" step="any" min="0" aria-label="step" [value]="x.rows?.step ?? 1" (change)="axis('rows', { step: +s.value || 1 })" /></div>
           }
           @case ('picture') {
-            <div class="line"><span [style]="'width: 140px'">From</span><v-pick name="From" [of]="tables()" [value]="x.table ?? ''" (valueChange)="put({ table: $event, column: '', row: {} })" /></div>
-            <div class="line"><span [style]="'width: 140px'">Column</span><v-pick name="Column" [of]="names()" [value]="x.column ?? ''" (valueChange)="put({ column: $event })" /></div>
+            <div class="line"><span [style]="'width: 140px'">From</span><v-pick name="From" [of]="albums()" [value]="x.table ?? ''" (valueChange)="put({ table: $event, column: '', row: {} })" /></div>
+            <div class="line"><span [style]="'width: 140px'">Column</span><v-pick name="Column" [of]="album()" [value]="x.column ?? ''" (valueChange)="put({ column: $event })" /></div>
             @for (k of d.key(x.table ?? ''); track k) {
               <div class="line"><span [style]="'width: 140px'">where {{ k }} is</span><input #kv class="field" [attr.aria-label]="k" [value]="$any(x.row?.[k] ?? '')" (change)="put({ row: keyed(k, kv.value) })" /></div>
             }
@@ -215,7 +217,7 @@ export const formWord = (kind: string): string => FORMS.find((f) => f.kind === k
           <div class="dblock lined"><d-block [v]="v()" [b]="made()" /></div>
         }
       </div>
-      <aside class="right" [style]="'width: 300px; overflow: auto; border-left: 1px solid var(--line)'">
+      <ng-template [vSide]="x.kind === 'calculation' && x.lines?.[line()] ? 'Line: ' + (x.lines![line()]!.title ?? x.lines![line()]!.name) : 'Block'">
         @if (x.kind === 'calculation' && x.lines?.[line()]; as l) {
           <section class="part"><h3>Title</h3><input #t class="field" aria-label="Title" [value]="l.title ?? ''" (change)="setLine({ title: t.value.trim() || undefined })" />
             <h3 class="gap">Name in formulas</h3><input #n class="field mono" aria-label="Name in formulas" [value]="l.name" (change)="rename(n.value)" />
@@ -234,9 +236,9 @@ export const formWord = (kind: string): string => FORMS.find((f) => f.kind === k
           <section class="part"><h3>Title</h3><input #t class="field" aria-label="Title" placeholder="made from the settings" [value]="x.title ?? ''" (change)="put({ title: t.value.trim() || undefined })" /></section>
           <section class="part"><p class="small">Tab goes from row to row, Enter opens a list, Escape closes it.</p></section>
         }
-      </aside>
+      </ng-template>
     </div>
-    <div class="foot"><span class="said">{{ v().title() }}: {{ fresh ? 'a new block' : 'a block is being changed' }}, not saved yet</span><button type="button" class="btn" (click)="v().edits.set(null)">Cancel</button><button type="button" class="btn main" (click)="done()">{{ fresh ? 'Add to page' : 'Take it' }}</button></div>
+    <div class="foot"><span class="said">{{ v().title() }}: {{ fresh ? 'a new block' : 'a block is being changed' }}, not saved yet{{ lacks() ? '. ' + lacks() : '' }}</span><button type="button" class="btn" (click)="v().edits.set(null)">Cancel</button><button type="button" class="btn main" [disabled]="!!lacks()" [title]="lacks()" (click)="done()">{{ fresh ? 'Add to page' : 'Take it' }}</button></div>
   `,
 })
 export class NewBlock {
@@ -313,6 +315,8 @@ export class NewBlock {
   protected readonly allSummaries = computed(() => this.v().d.summaries().map((s) => [s.number, this.v().d.title(s)] as const));
   protected readonly inputs = computed(() => this.v().d.inputs().map((s) => [s.number, this.v().d.title(s)] as const));
   protected readonly tables = computed(() => this.v().d.tables().map((t) => [t.name, t.name] as const));
+  protected readonly albums = computed(() => [...new Set(pictures(this.v().d).map((p) => p[0]))].map((t) => [t, t] as const));
+  protected readonly album = computed(() => [['', 'choose a column'], ...pictures(this.v().d).filter((p) => p[0] === this.b().table).map((p) => [p[1], p[1]])] as unknown as (readonly [string, string])[]);
   protected readonly names = computed(() => [['', 'choose a column'], ...this.known().map((c) => [c.name, c.name])] as unknown as (readonly [string, string])[]);
   protected readonly datesOf = computed(() => (this.v().d.table(this.v().d.object('summary', this.b().summary ?? 0)?.text.table ?? '')?.columns ?? []).filter((c) => c.type.startsWith('date')).map((c) => c.name));
   protected readonly lineOf = computed(() => [['', 'none'], ...(this.datesOf().length ? [['month', 'month'], ['week', 'week'], ['day', 'day']] : [])] as unknown as (readonly [string, string])[]);
@@ -495,7 +499,16 @@ export class NewBlock {
   constructor() {
     // the title of the pane says what is open
     effect(() => this.v().u.status.set(`${this.v().title()}: ${this.fresh ? 'a new block' : 'a block is changed'}, not saved yet`));
+    inject(DestroyRef).onDestroy(() => this.v().u.status.set(this.v().u.usual() ?? ''));
   }
+  /** What is still missing before the block can stand on a page. */
+  protected readonly lacks = computed(() => {
+    const b = this.b();
+    if (b.kind === 'picture') return !b.column ? 'Choose the column with the pictures' : this.v().d.key(b.table ?? '').some((k) => (b.row?.[k] ?? '') === '') ? 'Say which row it is' : '';
+    if (b.kind === 'text') return b.text?.trim() ? '' : 'Write something first';
+    if (b.kind === 'calculation') return b.lines?.length ? '' : 'Add a line first';
+    return '';
+  });
   protected async done(): Promise<void> {
     const b = this.made();
     const c = b.chart;

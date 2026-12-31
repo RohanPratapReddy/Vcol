@@ -1,4 +1,5 @@
 import { Component, computed, input } from '@angular/core';
+import { LendSide } from '../../common/frame/lend';
 import { Icon } from '../../common/ui/icon';
 import type { IconName } from '../../common/ui/icons';
 import { Block, Dataset } from '../model';
@@ -6,6 +7,8 @@ import type { PageDraft } from './page';
 
 /** Its number until it stands on the page. */
 export const NEW = 99999;
+/** Columns that may hold pictures: whatever is neither a number, a date nor text. */
+export const pictures = (d: Dataset): readonly (readonly [string, string])[] => d.tables().flatMap((t) => t.columns.filter((c) => c.type === 'any' || c.type === 'object').map((c) => [t.name, c.name] as const));
 /** What a new block of this kind begins with. */
 export function firstOf(d: Dataset, kind: string): Block {
   const s = d.summaries()[0];
@@ -31,7 +34,7 @@ export function firstOf(d: Dataset, kind: string): Block {
     case 'whatif':
       return { ...base, rows: { input: d.inputs()[0]?.number ?? 0, from: 0, to: 0.2, step: 0.05 }, of: s?.number ?? 0 };
     case 'picture':
-      return { ...base, table: t?.name ?? '', column: '', row: {} };
+      return { ...base, table: pictures(d)[0]?.[0] ?? '', column: pictures(d)[0]?.[1] ?? '', row: {} };
     case 'text':
       return { ...base, width: 12, text: '' };
     default:
@@ -45,8 +48,10 @@ const KINDS: readonly (readonly [string, readonly (readonly [string, string, str
 ];
 @Component({
   selector: 'd-add-block',
-  imports: [Icon],
+  imports: [LendSide, Icon],
+  host: { class: 'sheet', '[style.flex]': '1' },
   template: `
+    <ng-template vSide="" />
     <div class="body">
       <div class="head"><h1>Add a block</h1><span class="mut">Choose what it is, its settings come next.</span></div>
       <div class="three">
@@ -78,6 +83,7 @@ export class AddBlock {
     if (k === 'sheet') return d.sheets().length ? '' : 'save a sheet first';
     if (k === 'input') return d.inputs().length ? '' : 'make an input first, at the left';
     if (k === 'whatif') return d.inputs().length && d.summaries().length ? '' : 'needs an input and a summary';
+    if (k === 'picture') return pictures(d).length ? '' : 'no table has a column with pictures';
     return d.tables().length || k === 'text' || k === 'line' ? '' : 'there is no table';
   }
   protected readonly have = computed(() => this.v().d.pages().flatMap((p) => p.text.rows.flat().filter((b) => ['chart', 'cross', 'sheet', 'number'].includes(b.kind)).map((b) => {

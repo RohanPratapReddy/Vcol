@@ -20,7 +20,7 @@ interface InCell {
   imports: [List],
   template: `
     <div class="part line"><b>{{ table() }}</b><span class="mut">&gt;</span><span>row {{ count(row() + 1) }}</span><span class="mut">&gt;</span><b>{{ column() }}</b><span class="mut">{{ found.value()?.kind ? found.value()!.kind + ', ' + size(found.value()!.bytes) + ', read only' : '' }}</span>
-      <span class="end"><button type="button" class="btn" [disabled]="!found.value()" (click)="out()">Take out</button> <button type="button" class="btn" [disabled]="!d.writable()" (click)="back()">Put a changed one back</button></span></div>
+      <span class="end"><button type="button" class="btn" [disabled]="!found.value()" (click)="out()">Take out</button>&ngsp;<button type="button" class="btn" [disabled]="!d.writable()" (click)="back()">Put a changed one back</button></span></div>
     @if (found.error(); as e) {
       <div class="body"><div class="note">{{ e.message }}</div></div>
     } @else if (found.value(); as f) {
