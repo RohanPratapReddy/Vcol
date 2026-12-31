@@ -28,7 +28,7 @@ static uint32_t rnd(uint32_t n) { seed ^= seed << 13; seed ^= seed >> 7; seed ^=
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 #define IS(x, ...) do { all++; if (!(x)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" (%s)\n", err); fflush(stdout); } } while (0)
 #define OK(x) do { err[0] = 0; const int rc_ = (x); IS(!rc_, "%s: %d", #x, rc_); } while (0)
-static const char *in(const char *n) { static _Thread_local char b[4][800]; static _Thread_local int k; k = (k + 1) % 4; snprintf(b[k], sizeof b[k], "%s/%.190s", dir, n); return b[k]; }
+static const char *in(const char *n) { static _Thread_local char b[4][1000]; static _Thread_local int k; k = (k + 1) % 4; snprintf(b[k], sizeof b[k], "%.799s/%.190s", dir, n); return b[k]; }
 static int others(const char *what, int say) {                      /* files on their way that lie here */
     DIR *d = opendir(dir); int n = 0; struct dirent *e;
     while (d && (e = readdir(d))) if (strstr(e->d_name, ".tx-") || strstr(e->d_name, ".part-") || strstr(e->d_name, ".next-")) { n++; if (say) printf("  %s: %s\n", what, e->d_name); }
@@ -299,9 +299,9 @@ int fsync(int fd) { if (fails(fd)) return -1; const int r = (int)syscall(SYS_fsy
 int fdatasync(int fd) { const int r = (int)syscall(SYS_fdatasync, fd); if (!r) TAPED(S_FLUSH, 0, NULL, 0); return r; }
 int ftruncate(int fd, off_t n) { const int r = (int)syscall(SYS_ftruncate, fd, n); if (!r) TAPED(S_SIZE, (uint64_t)n, NULL, 0); return r; }
 int rename(const char *a, const char *b) {
-    if (!tape || !ours(b)) return (int)syscall(SYS_rename, a, b);
+    if (!tape || !ours(b)) return (int)syscall(SYS_renameat, AT_FDCWD, a, AT_FDCWD, b);
     pthread_mutex_lock(&mu); struct stat st; const int is = !syscall(SYS_newfstatat, AT_FDCWD, a, &st, 0), x = which(a), y = which(b); int k = is ? known(&st) : -1; forget(b);
-    const int r = (int)syscall(SYS_rename, a, b), e = errno;
+    const int r = (int)syscall(SYS_renameat, AT_FDCWD, a, AT_FDCWD, b), e = errno;
     if (!r && y >= 0) {
         if (k < 0 && (k = added(st.st_ino)) >= 0) { uint8_t *p = malloc((size_t)st.st_size + 1); const int fd = open(b, O_RDONLY); const ssize_t n = fd < 0 ? 0 : syscall(SYS_pread64, fd, p, (size_t)st.st_size, 0); if (fd >= 0) close(fd); if (n > 0) put(S_WRITE, k, 0, 0, p, (size_t)n); free(p); }      /* never seen before: nobody flushed it either */
         if (x >= 0) put(S_RENAME, x, y, 0, NULL, 0); else if (k >= 0) put(S_NAME, k, y, 0, NULL, 0);
@@ -309,9 +309,9 @@ int rename(const char *a, const char *b) {
     pthread_mutex_unlock(&mu); errno = e; return r;
 }
 int unlink(const char *a) {
-    if (!tape || !ours(a)) return (int)syscall(SYS_unlink, a);
+    if (!tape || !ours(a)) return (int)syscall(SYS_unlinkat, AT_FDCWD, a, 0);
     pthread_mutex_lock(&mu); const int x = which(a); struct stat st; const int k = syscall(SYS_newfstatat, AT_FDCWD, a, &st, 0) ? -1 : known(&st);
-    const int r = (int)syscall(SYS_unlink, a), e = errno; if (!r) { if (k >= 0) nameless[k] = 1; if (x >= 0) put(S_GONE, x, 0, 0, NULL, 0); }
+    const int r = (int)syscall(SYS_unlinkat, AT_FDCWD, a, 0), e = errno; if (!r) { if (k >= 0) nameless[k] = 1; if (x >= 0) put(S_GONE, x, 0, 0, NULL, 0); }
     pthread_mutex_unlock(&mu); errno = e; return r;
 }
 typedef struct { struct { uint8_t *p; size_t n; } f[OBJ]; int name[NAMES]; } Disk;

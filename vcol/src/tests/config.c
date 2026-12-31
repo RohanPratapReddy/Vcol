@@ -93,14 +93,20 @@ typedef struct { uint64_t at; size_t n; uint8_t *p; int kind; } Step;   /* kind 
 static Step *step; static size_t nstep; static int tape = 0; static pthread_mutex_t tape_mu = PTHREAD_MUTEX_INITIALIZER;
 static int taped(int fd) { if (!tape) return 0; char l[64], p[2000]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd); const ssize_t n = readlink(l, p, sizeof p - 1); if (n < 0) return 0; p[n] = 0; return strstr(p, "/Config.vcol") != NULL && !strstr(p, "Config.vcol."); }
 static void tape_put(int kind, uint64_t at, const void *p, size_t n) { pthread_mutex_lock(&tape_mu); step = realloc(step, (nstep + 1) * sizeof *step); step[nstep] = (Step){at, n, p ? malloc(n + 1) : NULL, kind}; if (p) memcpy(step[nstep].p, p, n); nstep++; pthread_mutex_unlock(&tape_mu); }
+#ifdef __linux__
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { const ssize_t r = syscall(SYS_pwrite64, fd, p, n, at); if (r > 0 && taped(fd)) tape_put(0, (uint64_t)at, p, (size_t)r); return r; }
 int fsync(int fd) { const int r = (int)syscall(SYS_fsync, fd); if (!r && taped(fd)) tape_put(1, 0, NULL, 0); return r; }
 int fdatasync(int fd) { const int r = (int)syscall(SYS_fdatasync, fd); if (!r && taped(fd)) tape_put(1, 0, NULL, 0); return r; }
 int ftruncate(int fd, off_t n) { const int r = (int)syscall(SYS_ftruncate, fd, n); if (!r && taped(fd)) tape_put(2, (uint64_t)n, NULL, 0); return r; }
+#define TAPE 1
+#else
+#define TAPE 0                                                         /* what goes to the disk is only seen on Linux */
+#endif
 typedef struct { uint8_t *p; size_t n; } Disk;
 static void put(Disk *k, const Step *s, size_t most) { size_t n = s->n < most ? s->n : most; if (s->kind == 2) { if (s->at > k->n) { k->p = realloc(k->p, s->at + 1); memset(k->p + k->n, 0, s->at - k->n); } k->n = s->at; return; } if (!n) return; if (s->at + n > k->n) { k->p = realloc(k->p, s->at + n + 1); memset(k->p + k->n, 0, s->at + n - k->n); k->n = s->at + n; } memcpy(k->p + s->at, s->p, n); }
 static uint32_t dice(void) { static uint32_t x = 2463534242u; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }
 static void cuts(void) {
+    if (!TAPE) { (void)taped; (void)tape_put; printf("  power cuts: only on Linux\n"); return; }
     Vdb *d = shop("c", 1); OK(vdb_close(d, err, sizeof err)); int cases = 0, wrong = 0; fresh("t"); { size_t z; uint8_t *f = slurp(in("c/shop.vcol"), &z); spit(in("t/shop.vcol"), f, z); free(f); }
     for (int turn = 0; turn < 14; turn++) {
         size_t na, nb; uint8_t *a = contents("c", &na); Disk was; was.p = slurp(in("c/Config.vcol"), &was.n); for (size_t k = 0; k < nstep; k++) free(step[k].p); nstep = 0; tape = 1;

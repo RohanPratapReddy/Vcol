@@ -9,6 +9,7 @@ static int co_ask(const char *p, const char *what, const char *to) {
     char q[3000], e[600], at[1100]; const char *n = strrchr(p, '/'); WJBuf w = {0};
     if (n) snprintf(at, sizeof at, "%.*s", (int)(n - p), p); else strcpy(at, ".");
     snprintf(q, sizeof q, "{\"do\":\"%s\",\"name\":\"%s\"%s%s%s}", what, n ? n + 1 : p, to ? ",\"to\":\"" : "", to ? to : "", to ? "\"" : "");
+    for (char *c = q; *c; c++) if (*c == '\\') *c = '/';            /* a folder of Windows: no escapes in JSON */
     const int rc = vcol_config(at, q, strlen(q), &w, e, sizeof e); free(w.p); return rc;
 }
 static uint8_t *co_disk(const char *p, size_t *n) {
