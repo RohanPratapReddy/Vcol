@@ -179,6 +179,7 @@ check-addons: check-hosts $(B)/addons $(B)/vcol
 	cd $(REPO) && python3 $(TOP)/src/tests/addons.py $(B)/vcol $(B)/rust/release/examples
 	cd $(REPO) && python3 $(TOP)/src/tests/addon_functions.py $(B)/vcol $(B)/rust/release/examples
 	cd $(REPO) && python3 $(TOP)/src/tests/start_lists.py $(B)/vcol $(B)/rust/release/examples
+	cd $(REPO) && python3 $(TOP)/src/tests/own_commands.py $(B)/vcol
 
 # columns in the memory of a graphics card: a made one, and the real one if there is one
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)

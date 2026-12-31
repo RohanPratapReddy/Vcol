@@ -9,7 +9,7 @@ static const char c_setup_help[] =
     "  settings.json    settings of the program\n"
     "  addon.json       libraries and programs that are linked: vcol addon add and vcol external link write into it, and you may change it\n"
     "                   by hand; vcol addon sync then checks what you changed and asks\n"
-    "  commands.json    short commands of your own\n"
+    "  commands.json    commands under your own names, made of several, or frozen (vcol commands)\n"
     "  allowlist.json   what Vcol may start; everything else is blocked (vcol lists)\n"
     "  denylist.json    what Vcol never starts, also when allowlist.json has it (vcol lists)\n"
     "A file that is there is never written over, so it can run again after every update.\n\n"

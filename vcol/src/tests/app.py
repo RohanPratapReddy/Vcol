@@ -292,6 +292,28 @@ check_all = True
 CHANGE = (4, 1)
 
 
+def frozen(d):
+    """commands.json holds what a page asks too: frozen commands of SQL and of documents"""
+    data = os.path.join(d, "own")
+    os.mkdir(data, 0o700)
+    env = {**os.environ, "VCOL_DATA_DIR": data, "VCOL_CONFIG_DIR": data}
+    for name in "delete", "drop table":
+        subprocess.run([VCOL, "commands", "freeze", "--use", "sql", name], env=env, check=True, capture_output=True)
+    s = Service(d, data=data)
+    p = Page(s)
+    p.open("f.vcol", create=True)
+    p.sql("CREATE TABLE t (a int); INSERT INTO t VALUES (1)", CHANGE)
+    for text in "DELETE FROM t", "SELECT 1; DELETE FROM t", "WITH x AS (SELECT 1) DELETE FROM t", "DROP TABLE t":
+        try:
+            p.sql(text, CHANGE)
+            raise AssertionError("it went through: " + text)
+        except Fail as e:
+            assert "frozen" in str(e), e
+    assert p.sql("SELECT count(*) FROM t")[0][0] == 1
+    p.close()
+    s.end()
+
+
 def values(d):
     s = Service(d)
     p = Page(s)
@@ -2322,7 +2344,7 @@ def last(d):                             # what was open the last time: kept for
         assert os.stat(os.path.join(state, "app-last", names[0])).st_mode & 0o777 == 0o600
 
 
-TESTS = {f.__name__: f for f in (values, autosave, pages, rights, signin, code, build, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search, last)}
+TESTS = {f.__name__: f for f in (values, frozen, autosave, pages, rights, signin, code, build, nodes, permitted, protected, idle, oauth, broken, together, texts, ends, works, limits, types, keys, folder, pieces, stay, workers, left, history, views, search, last)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

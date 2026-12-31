@@ -1036,6 +1036,8 @@ static int pg_there(QRun *r, const char *name);
 static int tg_flush(Vdb *d, uint32_t from, char *err, size_t errlen);
 typedef struct { XMem *mem; XVal **row; uint64_t n; const VuSchema *c; const QItem *it; } TgBack;      /* RETURNING: triggers put what they set into these rows, whose columns are those of c or of it */
 static int vdb_exec_go(Vdb *d, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen);
+static VdbGate vd_gate;                                               /* set before threads begin */
+void vdb_gate_set(VdbGate g) { vd_gate = g; }
 static int vdb_doc_go(Vdb *d, const char *command, uint64_t len, WJBuf *reply, char *err, size_t errlen);
 static int qr_locked(QRun *r, QSel *q, QFrame *up, XMem *m, QRows *out);
 

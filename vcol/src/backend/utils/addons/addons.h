@@ -93,6 +93,18 @@ int vcol_lists_may(const char *dir, const char *private_dir, const char *name, c
 int vcol_lists_change(const char *dir, const char *private_dir, int what, const char *name, const char *note, int *changed, char *err, size_t errlen);
 int vcol_lists_show(const char *dir, const char *private_dir, char **out, char *err, size_t errlen);
 int vcol_lists_make(const char *dir, int deny, int *made, char *err, size_t errlen);
+/* commands.json (_safe/addons/src/commands.rs); everything else asks through utils/settings/settings.h */
+typedef struct VcolBook VcolBook;
+int vcol_commands_open(const char *dir, VcolBook **out, char *err, size_t errlen);
+void vcol_commands_close(VcolBook *b);
+int vcol_commands_may(const VcolBook *b, int use, uint32_t n, const char *const *w, int own, int *ask, char *err, size_t errlen);
+int vcol_commands_text(const VcolBook *b, int use, const uint8_t *text, size_t n, int own, char *err, size_t errlen);
+int vcol_commands_holds(const VcolBook *b, int use);
+int vcol_commands_plan(const VcolBook *b, int use, uint32_t n, const char *const *w, char **out, char *err, size_t errlen);
+int vcol_commands_is(const VcolBook *b, int use, const char *word, size_t n);
+int vcol_commands_show(const VcolBook *b, const char *known, char **out, char *err, size_t errlen);
+int vcol_commands_change(const char *dir, int what, const char *use, const char *name, const char *note, const char *run, int keep_going, const char *known, int *changed, char *err, size_t errlen);
+int vcol_commands_make(const char *dir, int *made, char *err, size_t errlen);
 int vcol_addon_json_make(const char *settings, int *made, char *err, size_t errlen);                                       /* one of the numbers above -> VU_E_ */
 void vcol_addons_clock(int64_t *now, int32_t *offset);
 

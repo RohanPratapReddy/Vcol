@@ -12,6 +12,7 @@ static int64_t c_member(const WJDoc *d, int64_t o, const char *key) {
     return r;
 }
 static char *c_member_text(const WJDoc *d, int64_t o, const char *key) { int64_t x = c_member(d, o, key); return x >= 0 && d->node[x].t == WJ_STR ? c_dup((const char *)d->text + d->node[x].v.s.a, (size_t)d->node[x].v.s.b) : NULL; }
+static char *c_node_text(const WJDoc *d, int64_t x) { return x >= 0 && d->node[x].t == WJ_STR ? c_dup((const char *)d->text + d->node[x].v.s.a, (size_t)d->node[x].v.s.b) : c_dup("", 0); }
 static uint64_t c_member_num(const WJDoc *d, int64_t o, const char *key) { int64_t x = c_member(d, o, key); return x >= 0 && d->node[x].t == WJ_INT && d->node[x].v.i > 0 ? (uint64_t)d->node[x].v.i : 0; }
 static void c_out_node(COut *o, const WJDoc *d, int64_t x) {
     if (x < 0 || d->node[x].t == WJ_NULL) { c_out(o, CT_NULL, NULL, 0); return; }

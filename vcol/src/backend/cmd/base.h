@@ -75,6 +75,7 @@ typedef struct {
     FILE *file;                                                                    /* --output, else NULL: stdout */
     const char *(*path)(const char *utf8);                                         /* the file that a name stands for (a sealed file, a version), NULL: only itself */
     struct { const char *plan; double lo, hi, best; int first, now; } all;         /* how far the whole command is (c_whole) */
+    int yes_all;                                                                      /* --yes for every step of a command of somebody's own */
 } CState;
 static CState c_own = {"vcol", NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, {NULL, 0, 1, 0, -1, -1}}, *c_st = &c_own;
 #define c_colour (c_st->colour)

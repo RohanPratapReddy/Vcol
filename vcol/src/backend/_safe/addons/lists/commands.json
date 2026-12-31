@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "default": {
+    "vcol": "allow",
+    "sql": "allow",
+    "doc": "allow",
+    "key": "allow",
+    "fs": "allow",
+    "dataset": "allow",
+    "ver": "allow",
+    "archive": "allow"
+  },
+  "vcol": [],
+  "sql": [],
+  "doc": [],
+  "key": [],
+  "fs": [],
+  "dataset": [],
+  "ver": [],
+  "archive": []
+}

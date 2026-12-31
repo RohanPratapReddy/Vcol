@@ -4,7 +4,7 @@ enum { QL_AUTO, QL_SQL, QL_DOC, QL_KEY };
 typedef struct {
     const CArgs *a;
     Vdb *d; const char *file;
-    int lang, form, types, pretty, timing, go_on;               /* go_on: behind an error with the next command */
+    int lang, form, types, pretty, timing, go_on, own /* a step of somebody's own command runs */;               /* go_on: behind an error with the next command */
     VdbKeys *r; VdbKeyConn *rc;                                     /* it has d for itself while it is open */
     char *use;                                                         /* the database that was in use before: the keys use db0, db1 .. */
     VdbCell *par; uint32_t npar;
@@ -114,6 +114,7 @@ static void c_q_timed(const CQuery *q, const struct timespec *t) {
 }
 /* a text of several commands: may the next one run? one: its first word tells whether it only says where the others work */
 static int c_q_turn(CQuery *q, int always) {
+    if (q->own) return 1;                                              /* a command of somebody's own counts as one */
     q->at++;
     if (!vdb_open_change(q->d)) q->begun = 0;
     if (q->opts && q->good) vdb_keep_days(q->d, q->at == q->good ? 0 : q->days, 1);
@@ -139,6 +140,7 @@ static int c_q_is_use(const char *s) {                               /* USE name
     return (s[0] | 32) == 'u' && (s[1] | 32) == 's' && (s[2] | 32) == 'e' && (s[3] == ' ' || s[3] == '\t' || s[3] == '\n' || s[3] == '\r');
 }
 static int c_q_doc(CQuery *q, const char *s, uint64_t n);
+static int c_q_typed(CQuery *q, int lang, const char *s, int *rc);
 static int c_q_sql(CQuery *q, const char *s) {                       /* SQL, and between it documents, keys and commands for the cluster */
     int rc = CX_OK, whole, empty;
     char err[1024];
@@ -150,16 +152,22 @@ static int c_q_sql(CQuery *q, const char *s) {                       /* SQL, and
         if (!empty) {
             char *one = c_dup(s, (size_t)(e - s));                     /* one at a time, so that an error does not hide where the next one begins */
             VdbResult *r = NULL;
+            int x;
+            if (c_q_typed(q, QL_SQL, one, &x) || c_q_typed(q, QL_DOC, one, &x)) {
+                free(one);
+                if (x) { rc = x; if (!q->go_on || c_stop) { c_q_failed(q, *e && e[1 + strspn(e + 1, " \t\r\n;")]); return rc; } }
+                s = *e ? e + 1 : e; continue;
+            }
             if (c_q_isdoc(one)) {
                 const char *w = one; while (*w != '{' && strncmp(w, "db", 2) && strncmp(w, "show", 4)) w += *w == '-' ? strcspn(w, "\n") : 1;      /* behind the comments */
-                const int x = c_q_doc(q, w, strlen(w)); free(one);
+                x = c_q_doc(q, w, strlen(w)); free(one);
                 if (x) { rc = x; if (!q->go_on || c_stop) { c_q_failed(q, *e && e[1 + strspn(e + 1, " \t\r\n;")]); return rc; } }
                 s = *e ? e + 1 : e; continue;
             }
             if (!c_q_turn(q, c_q_is_use(one))) { free(one); s = *e ? e + 1 : e; continue; }
             err[0] = 0;
             clock_gettime(CLOCK_MONOTONIC, &t);
-            int x = vdb_exec(q->d, one, q->par, q->npar, NULL, &r, err, sizeof err);
+            x = vdb_exec(q->d, one, q->par, q->npar, NULL, &r, err, sizeof err);
             free(one);
             if (!x) c_q_ran(q);
             if (x) { rc = whole < 0 && x == VU_E_CORRUPT ? c_say(VU_E_ARG, "a quote or a comment has no end") : c_say(x, "%s", err); if (!q->go_on || c_stop) { c_q_failed(q, *e && e[1 + strspn(e + 1, " \t\r\n;")]); return rc; } } else { c_q_result(q, r); vdb_result_free(r); c_q_timed(q, &t); }
@@ -173,6 +181,7 @@ static int c_q_doc(CQuery *q, const char *s, uint64_t n) {
     WJBuf cmd = {NULL, 0, 0};
     int rc = CX_OK, k;
     char err[1024];
+    if (c_q_typed(q, QL_DOC, s, &rc)) return rc;
     memset(&j, 0, sizeof j);
     j.p = s; j.e = s + n;
     while (!c_stop && (k = c_doc_next(&j, vdb_using(q->d) ? vdb_using(q->d) : "main", &cmd))) {
@@ -231,10 +240,12 @@ static int c_q_keys_close(CQuery *q) {
     return r ? c_say(r, "%s", err) : CX_OK;
 }
 static void c_q_mail(CQuery *q) { WJBuf b = {NULL, 0, 0}; if (q->rc && vdb_key_mail(q->rc, &b)) c_key_answer(&b, q->form); free(b.p); }
+static int c_q_own(CQuery *q, int lang, uint32_t argc, const char *const *argv);
 static int c_q_key(CQuery *q, uint32_t n, const char *const *w, const uint64_t *len) {
     char err[1024] = "";
     WJBuf b = {NULL, 0, 0};
     struct timespec t;
+    if (!q->own && n && vcol_command_is(VCMD_KEY, w[0], strlen(w[0]))) return c_q_own(q, QL_KEY, n, w);
     int rc = c_q_keys_open(q);
     if (rc) return rc;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -268,34 +279,76 @@ static int c_q_text(CQuery *q, const char *s, uint64_t n) {            /* comman
     return rc;
 }
 /* -p 42  -p 1.5  -p Ann  -p text:42  -p null:  -p true  -p json:{..}  -p date:2026-12-24  -p decimal:9.99  -p int:, float: */
-static int c_q_params(const CArgs *a, CQuery *q) {
+static int c_q_param(CQuery *q, const char *s) {
     static const struct { const char *name; int type; } kinds[] = {{"text:", VDB_T_TEXT}, {"json:", VDB_T_JSON}, {"date:", VDB_T_DATE}, {"decimal:", VDB_T_DECIMAL}, {"int:", VDB_T_INT}, {"float:", VDB_T_FLOAT}, {"null:", VDB_T_NULL}};
-    for (uint32_t k = 0; k < a->nv; k++) {
-        if (strcmp(a->v[k].o->name, "param")) continue;
-        const char *s = a->v[k].val;
-        a->v[k].seen = 1;
-        char *end = NULL;
-        int type = -1;
-        VdbCell c;
-        memset(&c, 0, sizeof c);
-        for (size_t z = 0; z < sizeof kinds / sizeof *kinds; z++) if (!strncmp(s, kinds[z].name, strlen(kinds[z].name))) { type = kinds[z].type; s += strlen(kinds[z].name); break; }
-        if (type < 0 && (!strcmp(s, "true") || !strcmp(s, "false"))) { type = VDB_T_BOOL; c.i = *s == 't'; }
-        const char *digit = *s == '-' ? s + 1 : s;
-        if (type == VDB_T_INT || (type < 0 && *digit >= '0' && *digit <= '9')) {
-            errno = 0;
-            c.i = strtoll(s, &end, 10);
-            if (!errno && end != s && !*end) type = VDB_T_INT; else if (type == VDB_T_INT) return c_usage("--param: '%s' is no whole number", s);
-        }
-        if (type == VDB_T_FLOAT || (type < 0 && *digit >= '0' && *digit <= '9')) {
-            c.i = 0; c.f = strtod(s, &end);
-            if (end != s && !*end) type = VDB_T_FLOAT; else if (type == VDB_T_FLOAT) return c_usage("--param: '%s' is no number", s);
-        }
-        if (type < 0) type = VDB_T_TEXT;
-        c.type = type;
-        if (type != VDB_T_INT && type != VDB_T_FLOAT && type != VDB_T_BOOL && type != VDB_T_NULL) { c.p = s; c.n = strlen(s); }
-        q->par = (VdbCell *)c_more(q->par, (q->npar + 1) * sizeof *q->par); q->par[q->npar++] = c;
+    char *end = NULL;
+    int type = -1;
+    VdbCell c;
+    memset(&c, 0, sizeof c);
+    for (size_t z = 0; z < sizeof kinds / sizeof *kinds; z++) if (!strncmp(s, kinds[z].name, strlen(kinds[z].name))) { type = kinds[z].type; s += strlen(kinds[z].name); break; }
+    if (type < 0 && (!strcmp(s, "true") || !strcmp(s, "false"))) { type = VDB_T_BOOL; c.i = *s == 't'; }
+    const char *digit = *s == '-' ? s + 1 : s;
+    if (type == VDB_T_INT || (type < 0 && *digit >= '0' && *digit <= '9')) {
+        errno = 0;
+        c.i = strtoll(s, &end, 10);
+        if (!errno && end != s && !*end) type = VDB_T_INT; else if (type == VDB_T_INT) return c_usage("--param: '%s' is no whole number", s);
     }
+    if (type == VDB_T_FLOAT || (type < 0 && *digit >= '0' && *digit <= '9')) {
+        c.i = 0; c.f = strtod(s, &end);
+        if (end != s && !*end) type = VDB_T_FLOAT; else if (type == VDB_T_FLOAT) return c_usage("--param: '%s' is no number", s);
+    }
+    if (type < 0) type = VDB_T_TEXT;
+    c.type = type;
+    if (type != VDB_T_INT && type != VDB_T_FLOAT && type != VDB_T_BOOL && type != VDB_T_NULL) { c.p = s; c.n = strlen(s); }
+    q->par = (VdbCell *)c_more(q->par, (q->npar + 1) * sizeof *q->par); q->par[q->npar++] = c;
     return CX_OK;
+}
+static int c_q_params(const CArgs *a, CQuery *q) {
+    int rc = CX_OK;
+    for (uint32_t k = 0; !rc && k < a->nv; k++) if (!strcmp(a->v[k].o->name, "param")) { a->v[k].seen = 1; rc = c_q_param(q, a->v[k].val); }
+    return rc;
+}
+/* commands of somebody's own (commands.json): argv[0] is one. Values of SQL go in as $1, $2: they never become a part of the command */
+static int c_q_own(CQuery *q, int lang, uint32_t argc, const char *const *argv) {
+    const int use = lang == QL_SQL ? VCMD_SQL : lang == QL_DOC ? VCMD_DOC : VCMD_KEY, was = q->own;
+    char err[1200] = "", *plan = NULL;
+    int rc = vcol_command_plan(use, argc, argv, &plan, err, sizeof err);
+    if (rc || !plan) return c_say(rc ? rc : VU_E_NOTFOUND, "%s", rc ? err : argv[0]);
+    WJDoc j; wj_init(&j);
+    const int64_t x = wj_parse(&j, (const uint8_t *)plan, strlen(plan)), l = x < 0 ? -1 : c_member(&j, x, "steps"), ask = x < 0 ? -1 : c_member(&j, x, "ask"), go = x < 0 ? -1 : c_member(&j, x, "keep_going");
+    char *note = x < 0 ? NULL : c_member_text(&j, x, "note");
+    VdbCell *par = q->par; const uint32_t npar = q->npar;
+    if (ask >= 0 && j.node[ask].t == WJ_TRUE && !c_sure("%s%s%s", argv[0], note && *note ? ": " : "", note ? note : "")) rc = CX_NONE;
+    else {
+        if (lang == QL_SQL) { q->par = NULL; q->npar = 0; for (uint32_t k = 1; !rc && k < argc; k++) rc = c_q_param(q, argv[k]); }
+        q->own = 1; const int step = vcol_command_step(1); int first = rc;
+        uint64_t s = (uint64_t)l + 1; const uint64_t n = l < 0 ? 0 : j.node[l].n;
+        for (uint64_t k = 0; k < n && !c_stop && (!first || (go >= 0 && j.node[go].t == WJ_TRUE)); k++, s = wj_next(&j, s)) {
+            const uint32_t m = (uint32_t)j.node[s].n; char **w = (char **)c_get((m + 1) * sizeof *w); uint64_t *z = (uint64_t *)c_get((m + 1) * sizeof *z), c = s + 1;
+            for (uint32_t i = 0; i < m; i++, c = wj_next(&j, c)) { w[i] = c_node_text(&j, (int64_t)c); z[i] = strlen(w[i]); }
+            const int r = lang == QL_SQL ? c_q_sql(q, w[0]) : lang == QL_DOC ? c_q_doc(q, w[0], z[0]) : c_q_key(q, m, (const char *const *)w, z);
+            if (r && !first) { first = r; if (n > 1) c_note("%s: step %llu of %llu failed", argv[0], (unsigned long long)k + 1, (unsigned long long)n); }
+            for (uint32_t i = 0; i < m; i++) free(w[i]);
+            free(w); free(z);
+        }
+        rc = first; vcol_command_step(step); q->own = was;
+        if (lang == QL_SQL) { free(q->par); q->par = par; q->npar = npar; }
+    }
+    free(note); wj_free(&j); vcol_addon_free(plan);
+    return rc;
+}
+/* one command as it was typed. 1: it is one of somebody's own and has run, *rc says how */
+static int c_q_typed(CQuery *q, int lang, const char *s, int *rc) {
+    s += strspn(s, " \t\r\n"); const size_t n = strcspn(s, " \t\r\n;");
+    *rc = CX_OK; if (q->own || !vcol_command_is(lang == QL_SQL ? VCMD_SQL : VCMD_DOC, s, n)) return 0;
+    char **w; uint64_t *l; uint32_t m;
+    if (!c_q_turn(q, 0)) return 1;
+    size_t all = strlen(s); while (all && strchr(" \t\r\n;", s[all - 1])) all--;
+    char *one = c_dup(s, all);
+    *rc = c_key_words(one, &w, &l, &m) ? c_say(VU_E_ARG, "a quote has no end") : c_q_own(q, lang, m, (const char *const *)w);
+    for (uint32_t k = 0; k < m; k++) free(w[k]);
+    free(w); free(l); free(one);
+    return 1;
 }
 static int c_q_open(CQuery *q, const CArgs *a, const char *file, int lang) {
     char err[512] = "";
@@ -352,7 +405,9 @@ static int c_q_run(CArgs *a, int lang) {
     if (c_has(a, "from") && c_num(a, "from", 0) < 1) return c_usage("--from N: the first command is number 1");
     if (c_has(a, "for-good") && (!c_has(a, "keep-days") || c_num(a, "for-good", 0) < 1)) return c_usage("--for-good N goes with --keep-days: command number N keeps nothing");
     if (c_has(a, "stdin") && !words) return c_usage("--stdin is the last argument of a command: %s key FILE -x SET name", c_st->program);
-    if (!words) {
+    const int own = file || a->n < 2 || lang == QL_KEY ? 0 : lang != QL_DOC && vcol_command_is(VCMD_SQL, a->pos[1], strlen(a->pos[1])) ? QL_SQL : vcol_command_is(VCMD_DOC, a->pos[1], strlen(a->pos[1])) ? QL_DOC : 0;
+    if (own) lang = own;
+    else if (!words) {
         if (a->n > 2) return c_usage("the command has to be one argument: put it into quotes, or use --file (- is standard input)");
         if (a->n == 2 && strcmp(a->pos[1], "-")) c_put(&text, a->pos[1]);
         else {
@@ -381,6 +436,7 @@ static int c_q_run(CArgs *a, int lang) {
             free(b.p);
         }
         if (rc) {}
+        else if (own) rc = c_q_own(&q, own, a->n - 1, a->pos + 1);
         else if (words) {
             uint32_t n = a->n - 1;
             const char **w = (const char **)c_get((n + 1) * sizeof *w);

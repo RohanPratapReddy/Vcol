@@ -194,6 +194,33 @@ static const COpt co_perms[] = {{0, "allow", CO_TEXT, "LETTERS", "these too, lik
     {0, "drop-versions", CO_FLAG, NULL, "--internal off: the versions inside the file go"}, {0, "unsign", CO_FLAG, NULL, "a signature covers the permissions: take it off"},
     {0, "now", CO_FLAG, NULL, "take w away although deleted values still wait to leave the file"}, O_END};
 static int c_help(CArgs *a);
+static int c_commands(CArgs *a);
+static const char c_commands_help[] =
+    "commands.json lies in config/, beside addon.json (vcol setup --where). In it commands get names of your own, several become one, and some are\n"
+    "frozen. --use says where a command belongs: vcol (this program, when nothing is said), sql, doc, key (the languages of databases), fs, dataset,\n"
+    "ver (versions), archive.\n\n"
+    "  vcol commands                                              what stands in it\n"
+    "  vcol commands known [USE]                                  the names that Vcol has\n"
+    "  vcol commands add show cat                                 vcol show sales.vcol is vcol cat sales.vcol\n"
+    "  vcol commands add neat backup {1} {1}.bak --then vacuum {1}      two steps: vcol neat sales.vcol\n"
+    "  vcol commands add --use sql today \"SELECT * FROM sales WHERE day = $1\"      vcol sql shop.vcol today 2026-12-31\n"
+    "  vcol commands add --use fs drop-off put {1} /in            vcol fs docs.vcol drop-off report.pdf\n"
+    "  vcol commands remove neat                                  one of your own goes\n"
+    "  vcol commands freeze rm --note \"ask Ann\"                   vcol rm is refused; two words: \"db drop\"\n"
+    "  vcol commands freeze --use sql \"drop table\"                also behind WITH, EXPLAIN and in new triggers\n"
+    "  vcol commands unfreeze rm                                  asks first\n"
+    "  vcol commands ask vacuum, unask vacuum                     a question comes before it\n"
+    "  vcol commands defaultdeny [--use USE]                      only what has an entry works; vcol commands allow cat gives it one, unallow takes it\n"
+    "  vcol commands defaultallow [--use USE]                     all that is not frozen works again; asks first\n"
+    "  vcol commands reset                                        as Vcol came with it; the old file is kept as .old; asks first\n\n"
+    "{1}, {2} are the values that are typed behind the name, {2=10} has one when none is typed, {*} is all the others. Without any of these, what is\n"
+    "typed goes behind the command. In SQL values are $1, $2. Options of vcol commands add stand before the name.\n"
+    "The steps run in order, and end at the first that fails (--keep-going: they all run); what is done stays done. A step is always a command of\n"
+    "Vcol itself. An own command may have the name of one of Vcol, and is then run in its place; help, version, setup, lists, completion and\n"
+    "commands stay as they are. What is frozen stays frozen in steps too.\n"
+    "This holds what is typed in vcol, vcol-query and vcol tui, and the SQL, documents and keys of vcol app. Programs that use the library, and\n"
+    "whoever may change this file, are not held: rights inside of a file are vcol users and GRANT.";
+static const COpt co_commands[] = {{0, "use", CO_TEXT, "USE", "vcol, sql, doc, key, fs, dataset, ver or archive"}, {0, "note", CO_TEXT, "TEXT", "why, for people"}, {0, "keep-going", CO_FLAG, NULL, "add: the steps behind one that failed run too"}, {0, NULL, 0, NULL, NULL}};
 static int c_version(CArgs *a);
 static int c_completion(CArgs *a);
 #define ANY UINT32_MAX
@@ -423,6 +450,7 @@ static const CCmd c_cmds[] = {
     {"completion", "Program", "bash|zsh|fish|powershell", "a script that lets Tab complete commands", "bash: eval \"$(vcol completion bash)\"   zsh: the same with zsh\nfish: vcol completion fish | source\nPowerShell: vcol completion powershell | Out-String | Invoke-Expression", co_none, 1, 1, 0, c_completion},
     {"icon", "Program", "[on|app|off|state]", "the logo of Vcol as the icon of .vcol files, and opening them with Vcol", "on      files that end with .vcol get the logo as their icon: for this user, on this computer\napp     the same, and: .vcol and .qvcol files open with vcol app, which also stands in the start menu\noff     takes away what \"on\" and \"app\" wrote\nstate   on, app or off\n\nNot on macOS: there only an app can do it.", co_none, 0, 1, 0, c_icon},
     {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
+    {"commands", "Program", "[WHAT [NAME] ...]", "names of your own for commands, several as one, and commands that are frozen", c_commands_help, co_commands, 0, ANY, 0, c_commands},
     {"setup", "Program", "[FOLDER]", "the folder config/ with the files that you can change", c_setup_help, co_setup, 0, 1, 0, c_setup},
 };
 /* the commands in the order of vcol help. Those of the query program (db/cli) stand before "step" */
@@ -456,8 +484,10 @@ static int c_unknown(const char *name) {                               /* the ne
     }
     return best ? c_usage("there is no command '%s'. Is it '%s'?", name, best) : c_usage("there is no command '%s'", name);
 }
+static int c_own_help(const char *name);                               /* utils/cmd/commands.c, below */
+static void c_own_list(FILE *f, const char *cur);
 static int c_help(CArgs *a) {
-    if (a && a->n) { const CCmd *c = c_cmd(a->pos[0]); if (c) return c_help_of(c); c_name = NULL; return c_unknown(a->pos[0]); }
+    if (a && a->n) { const CCmd *c = c_cmd(a->pos[0]); if (c_own_help(a->pos[0])) return CX_OK; if (c) return c_help_of(c); c_name = NULL; return c_unknown(a->pos[0]); }
     FILE *f = c_file ? c_file : stdout;
     const char *group = "";
     fputs("vcol COMMAND [OPTIONS] FILE ...    works on .vcol files, and on nothing else\n", f);
@@ -466,6 +496,7 @@ static int c_help(CArgs *a) {
         if (strcmp(group, c->group)) fprintf(f, "\n%s\n", group = c->group);
         fprintf(f, "  %-12s%s\n", c->name, c->what);
     }
+    c_own_list(f, NULL);
     fputs("\nvcol help COMMAND says more. In a database file -t names the table: vcol head shop.vcol -t orders\n"
           "Ends with 0: done, 1: nothing found, or different, 2: wrong use, 3: failed, 4: not there, 5: busy, try again, 6: damaged, 7: not allowed, 8: the data does not fit\n", f);
     return CX_OK;
@@ -500,7 +531,7 @@ static void c_offer(const char *before, const char *s, const char *cur) {
 }
 static int c_complete(int argc, char **argv) {
     const char *cur = argc && argv[0][0] == '=' ? argv[0] + 1 : "";
-    if (argc < 2) { for (size_t k = 0; c_nth(k); k++) c_offer("", c_nth(k)->name, cur); return CX_OK; }
+    if (argc < 2) { for (size_t k = 0; c_nth(k); k++) c_offer("", c_nth(k)->name, cur); c_own_list(NULL, cur); return CX_OK; }
     const CCmd *c = c_cmd(argv[1]);
     const char *last = argv[argc - 1];
     if (!c) return CX_OK;
@@ -532,6 +563,8 @@ static int c_complete(int argc, char **argv) {
 
 /* ================================================================ main */
 
+static int c_run(CArgs *a);
+#include "../utils/cmd/commands.c"
 static int c_run(CArgs *a) {
     char err[512] = "";
     CDest d;
@@ -556,7 +589,8 @@ static int c_run(CArgs *a) {
     for (uint32_t k = 0; k < a->nv; k++) seals |= !strncmp(a->v[k].o->name, "seal-", 5);
     const int change = c_has(a, "seal-change"), around = seals && (change || ((a->cmd->flags & CF_CHANGES) && !c_has(a, "untrusted")));
     c_seal_args = seals && !around ? a : NULL;
-    rc = help ? CX_OK : c_ver_names(a);
+    rc = help ? CX_OK : c_held(a);
+    if (!rc && !help) rc = c_ver_names(a);
     if (!rc) rc = help ? c_help_of(a->cmd) : around ? c_seal_run(a) : !seals || c_has(a, "untrusted") ? c_go(a) : c_seal_mounts(a);
     if (!help && !rc && seals && !around && !c_has(a, "untrusted")) rc = c_go(a);
     c_seal_args = NULL;
@@ -603,30 +637,23 @@ static void c_self(const char *said) {
     if (p[0]) vcol_box_program(p);
 }
 int main(int argc, char **argv) {
-    CArgs a;
     int rc;
     c_own.path = c_alias;
     vq_join(&c_own);
     c_start(&argc, &argv);
-    memset(&a, 0, sizeof a);
     c_self(argc ? argv[0] : "");
     c_addon_start();
     if (argc < 2) { c_help(NULL); rc = CX_USAGE; }
     else if (!strcmp(argv[1], "__box")) return vcol_box_serve();      /* safe/box.c: nothing else is done in this process */
     else if (!strcmp(argv[1], "__addon")) return vcol_addon_launch(argc - 2, argv + 2);      /* utils/addons/launch.c: the same */
     else if (!strcmp(argv[1], "__work")) return vcol_work_launch(argc - 2, argv + 2);      /* utils/addons/work.c: the same for compilers */
-    else if (!strcmp(argv[1], "__complete")) rc = c_complete(argc - 2, argv + 2);
-    else if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) rc = c_help(NULL);
+    else if (!strcmp(argv[1], "__complete")) { c_commands_start(); rc = c_complete(argc - 2, argv + 2); }
+    else if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) { c_commands_start(); rc = c_help(NULL); }
     else if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) rc = c_version(NULL);
     else {
-        const CCmd *c = c_cmd(argv[1]);
-        if (!c) rc = argv[1][0] == '-' ? c_usage("the command comes first: vcol cat %s ..", argv[1]) : c_unknown(argv[1]);
-        else {
-            c_name = c->name;
-            if (!(rc = c_parse(&a, c, argc - 2, argv + 2))) rc = c_run(&a);
-        }
+        c_commands_start();                                          /* commands.json: names of somebody's own, and what is frozen */
+        rc = c_command_line(argc - 1, argv + 1);
     }
-    free(a.v); free((void *)a.pos);
     wk_end();                                                        /* tasks that go on */
     cln_end();                                                       /* old values leave the files this command changed */
     if (fflush(stdout) || ferror(stdout)) { if (errno != EPIPE) fprintf(stderr, "vcol: the output cannot be written: %s\n", strerror(errno)); if (rc <= CX_NONE) rc = CX_FAIL; }

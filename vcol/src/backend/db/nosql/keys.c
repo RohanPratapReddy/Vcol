@@ -2378,6 +2378,11 @@ static int vdb_key_go(VdbKeyConn *c, uint32_t argc, const char *const *argv, con
     return rc;
 }
 int vdb_key(VdbKeyConn *c, uint32_t argc, const char *const *argv, const uint64_t *len, WJBuf *reply, char *err, size_t errlen) {
+    if (vd_gate && argc && argv && argv[0]) {                          /* the name and the word behind it: no name is longer */
+        char w[132]; size_t m = 0;
+        for (uint32_t k = 0; k < 2 && k < argc && argv[k]; k++) { size_t z = len ? (size_t)len[k] : strlen(argv[k]); if (k) w[m++] = ' '; if (z > 64) z = 64; memcpy(w + m, argv[k], z); m += z; }
+        const int no = vd_gate(3, w, m, err, errlen); if (no) return no;
+    }
     VlogHook c_ = vlog_in(VCOL_OP_STATEMENT, VCOL_SUB_KEY, err, errlen);
     HST_ENTER(c && c->st ? c->st->d : NULL, NULL, 'K');
     int rc_ = vdb_key_go(c, argc, argv, len, reply, err, errlen);

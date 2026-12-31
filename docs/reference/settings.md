@@ -64,7 +64,7 @@ Settings of a database for one connection are made with SQL:
 
 ### The folder `config/`
 
-`vcol setup` makes it, with `settings.json`, `addon.json`, `commands.json`, `allowlist.json` and `denylist.json`. Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program, when `settings.json` is in it; else the folder that `vcol setup` named last; else the folder for settings above. A folder that is not yours, or that others can write into, is passed over. `vcol setup --where` shows which one counts and why. In this version only `addon.json` is read; the other two are made empty, for later.
+`vcol setup` makes it, with `settings.json`, `addon.json`, `commands.json`, `allowlist.json` and `denylist.json`. Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program, when `settings.json` is in it; else the folder that `vcol setup` named last; else the folder for settings above. A folder that is not yours, or that others can write into, is passed over. `vcol setup --where` shows which one counts and why. `settings.json` is not read yet; it is made for later.
 
 On Linux the variables `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed. New folders can only be opened by the account that made them.
 
@@ -91,6 +91,48 @@ They say which programs Vcol may start. It starts nothing, except what stands in
 
 A list that is damaged, or that other accounts can write to, blocks everything. One that is missing counts as the one built into the program. [`vcol lists`](cli/safety.md#vcol-lists) changes both.
 
+### commands.json
+
+Commands under your own names, and commands that are frozen. [`vcol commands`](cli/program.md#vcol-commands) shows and changes it. It is read when `vcol` starts.
+
+```json
+{
+  "version": 1,
+  "default": {"vcol": "allow", "sql": "allow"},
+  "vcol": [
+    {"name": "show", "run": ["cat"]},
+    {"name": "neat", "run": [["backup", "{1}", "{1}.bak"], ["vacuum", "{1}"]], "ask": true, "note": "copy, then clean"},
+    {"name": "rm", "frozen": true, "note": "ask Ann"}
+  ],
+  "sql": [
+    {"name": "today", "run": "SELECT * FROM sales WHERE day = $1"},
+    {"name": "drop table", "frozen": true}
+  ]
+}
+```
+
+There is one list for each use: `vcol`, `sql`, `doc`, `key`, `fs`, `dataset`, `ver`, `archive`.
+
+| Field | Meaning |
+|---|---|
+| `name` | what is typed. One word for a command of your own. To freeze: also two words (`db drop`), in SQL up to four |
+| `run` | what runs: a list of words, or a list of such lists for several steps. In `sql` and `doc`: a text, or a list of texts. Without `run` the entry is about the command of Vcol with this name |
+| `frozen` | `true`: refused, also as a step |
+| `ask` | `true`: a question comes first |
+| `keep_going` | `true`: the steps behind one that failed run too |
+| `note` | for people; shown with a refusal and in `vcol help` |
+
+`default` is `"allow"` or `"deny"`, for all uses or for each. With `"deny"` only commands with an entry work.
+
+Values: `{1}`, `{2}` are what is typed behind the name, `{2=10}` has a value when none is typed, `{*}` is all the rest. If none of these is there, what is typed goes behind the command. In SQL they are `$1`, `$2`; they are bound as values and never become a part of the command.
+
+- A step is always a command of Vcol, never another entry and never another program.
+- Your command may have the name of one of Vcol and then takes its place, also in your scripts. `help`, `version`, `setup`, `lists`, `completion` and `commands` stay as they are.
+- `deleteOne`, `deleteMany` and `remove` all count as `delete`; it is the same for `insert` and `update`.
+- When the file cannot be understood, or other accounts can write to it, Vcol runs only the six commands above. An entry with only `run` that is wrong does not count, and the others do.
+
+This is about what you type in `vcol`, `vcol-query` and `vcol tui`, and about SQL, documents and keys in `vcol app`. It is no lock against people: SDKs do not read the file, programs stored in a database file are not looked into, and whoever may change the file can change it. Rights are [`vcol users`](cli/safety.md) and `GRANT`.
+
 ## Environment variables
 
 They are read once, at the first use of the library.
@@ -108,6 +150,7 @@ They are read once, at the first use of the library.
 | `VCOL_UNTESTED` | `qat` or `vulkan`: allows hardware on which the project has not tested yet |
 | `VCOL_AUTHOR` | Name of who makes a version |
 | `VCOL_NODE_KEY` | Key of this computer in a cluster of keys |
+| `VCOL_COMMANDS=plain` | A name of Vcol keeps its meaning, also when `commands.json` gives it another one. For programs that read what `vcol` writes; what is frozen stays frozen |
 | `VCOL_LOG`, `VCOL_LOG_DIR` | Levels of the log, and its folder |
 | `VCOL_LOG_MAX_DAYS`, `VCOL_LOG_MAX_FILES`, `VCOL_LOG_MAX_FILE_MB`, `VCOL_LOG_MAX_TOTAL_MB`, `VCOL_LOG_COMPRESS_DAYS` | How long and how much of it is kept |
 | `VCOL_AUDIT`, `VCOL_AUDIT_KEY`, `VCOL_AUDIT_ACTOR` | File, key and name for the audit trail |

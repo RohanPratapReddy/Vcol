@@ -1,6 +1,7 @@
 //! The functions for C. utils/addons/addons.h declares the same structs, numbers and functions by hand: change both together.
 //! All `unsafe` of this crate is here: borrowing what the caller has, and writing answers into its memory. Nothing that an add-on says passes here before its type was checked.
 #![deny(unsafe_op_in_unsafe_fn)]
+use crate::commands::Book;
 use crate::conditions::{Asker, Now, Place};
 use crate::message::{Answer, Open, Packet};
 use crate::picture::{Found, Picture};
@@ -671,6 +672,166 @@ pub unsafe extern "C" fn vcol_lists_make(dir: *const c_char, deny: c_int, made: 
         guarded(&mut why, err, errlen, || {
             let m = made.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
             *m = crate::lists::make(Path::new(needed(dir)?), if deny == 0 { crate::lists::Which::Allow } else { crate::lists::Which::Deny })?.into();
+            Ok(())
+        });
+    }
+    why
+}
+/// commands.json (commands.rs), read once: a book for the functions below. `dir`: the folder of settings, null: there is none. 0, or why not; then `out` is null.
+///
+/// # Safety
+/// `dir` ends with a zero or is null; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_open(dir: *const c_char, out: *mut *mut Book, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let o = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *o = std::ptr::null_mut();
+            *o = Box::into_raw(Box::new(crate::commands::read(text(dir)?.map(Path::new))?));
+            Ok(())
+        });
+    }
+    why
+}
+/// # Safety
+/// `b` came from `vcol_commands_open` and is not used any more, or is null.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_close(b: *mut Book) {
+    // SAFETY: the promise of the caller
+    if !b.is_null() { drop(unsafe { Box::from_raw(b) }); }
+}
+/// # Safety
+/// `b` is an open book; `words` has `n` texts that end with a zero.
+unsafe fn words<'a>(b: *const Book, words: *const *const c_char, n: u32) -> Result<(&'a Book, Vec<&'a str>)> {
+    // SAFETY: the promise of the caller
+    let b = unsafe { b.as_ref() }.ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+    // SAFETY: as above
+    Ok((b, (0..n as usize).map(|k| unsafe { needed(*words.add(k)) }).collect::<Result<_>>()?))
+}
+/// May the command of Vcol with these words run (`use`: 0 vcol, 1 sql, 2 doc, 3 key, 4 fs, 5 dataset, 6 ver, 7 archive)? `own` 1: it is a step of an entry. `ask`: 1 when a question has to come first.
+/// 0, or why not.
+///
+/// # Safety
+/// As `words`; `ask` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_may(b: *const Book, r#use: c_int, n: u32, w: *const *const c_char, own: c_int, ask: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let (b, w) = words(b, w, n)?;
+            let a = ask.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *a = b.may_words(which(r#use)?, &w, own != 0)?.into();
+            Ok(())
+        });
+    }
+    why
+}
+fn which(u: c_int) -> Result<usize> { usize::try_from(u).ok().filter(|u| *u < crate::commands::USES.len()).ok_or_else(|| Refusal::Invalid("invalid argument".into())) }
+/// The same for a command of a language: 1 SQL, 2 a document {"delete": ..}, 3 the first words of a command for keys. Bytes that are no UTF-8 are read as signs that no name has.
+///
+/// # Safety
+/// `b` is an open book; `text` has `n` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_text(b: *const Book, r#use: c_int, text: *const u8, n: usize, own: c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let b = b.as_ref().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            let t: &[u8] = if n == 0 || text.is_null() { &[] } else { std::slice::from_raw_parts(text, n) };
+            b.may_text(which(r#use)?, &String::from_utf8_lossy(t), own != 0)
+        });
+    }
+    why
+}
+/// Does anything have to be asked for this use? 1: yes.
+///
+/// # Safety
+/// `b` is an open book or null.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_holds(b: *const Book, r#use: c_int) -> c_int {
+    // SAFETY: the promise of the caller
+    unsafe { b.as_ref() }.is_some_and(|b| which(r#use).is_ok_and(|u| b.holds(u))).into()
+}
+/// Is this word a command of somebody's own? 1: yes.
+///
+/// # Safety
+/// `b` is an open book or null; `word` has `n` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_is(b: *const Book, r#use: c_int, word: *const u8, n: usize) -> c_int {
+    if word.is_null() || n == 0 || n > 200 { return 0; }
+    // SAFETY: the promise of the caller
+    let (b, w) = unsafe { (b.as_ref(), std::slice::from_raw_parts(word, n)) };
+    b.is_some_and(|b| std::str::from_utf8(w).is_ok_and(|w| which(r#use).is_ok_and(|u| b.is(u, w)))).into()
+}
+/// What the words mean when their first one is a command of somebody's own: JSON as commands::plan_json says, for `vcol_addon_free`. `out` null: it is none. 0, or why not.
+///
+/// # Safety
+/// As `words`; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_plan(b: *const Book, r#use: c_int, n: u32, w: *const *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let o = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *o = std::ptr::null_mut();
+            let (b, w) = words(b, w, n)?;
+            match b.plan(which(r#use)?, &w)? { Some(p) => give(o, crate::commands::plan_json(&p)), None => Ok(()) }
+        });
+    }
+    why
+}
+/// All entries as JSON (commands::show), for `vcol_addon_free`. `known`: a line for each use, "fs make ls ..". 0, or why not.
+///
+/// # Safety
+/// `b` is an open book; `known` ends with a zero; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_show(b: *const Book, known: *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let o = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            give(o, crate::commands::show(b.as_ref().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, needed(known)?))
+        });
+    }
+    why
+}
+/// `what`: 1 freeze, 2 unfreeze, 3 add, 4 remove, 5 ask, 6 unask, 7 allow, 8 unallow, 9 defaultallow, 10 defaultdeny, 11 as Vcol came with it. `use`: its word; "" with 9 and 10: all. `run`: JSON, for 3.
+/// `changed`: 0 when it was so already. 0, or why not.
+///
+/// # Safety
+/// The texts end with a zero; `note` and `run` may be null; `changed` can be written.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vcol_commands_change(dir: *const c_char, what: c_int, r#use: *const c_char, name: *const c_char, note: *const c_char, run: *const c_char, keep_going: c_int, known: *const c_char, changed: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let c = changed.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *c = crate::commands::change(Path::new(needed(dir)?), crate::commands::Change::from_number(what)?, needed(r#use)?, needed(name)?, text(note)?, text(run)?, keep_going != 0, needed(known)?)?.into();
+            Ok(())
+        });
+    }
+    why
+}
+/// Makes commands.json as Vcol comes with it, if there is none. `made`: 1 when it was made now. 0, or why not.
+///
+/// # Safety
+/// `dir` ends with a zero; `made` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_commands_make(dir: *const c_char, made: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let m = made.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *m = crate::commands::make(Path::new(needed(dir)?))?.into();
             Ok(())
         });
     }

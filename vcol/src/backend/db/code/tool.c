@@ -387,6 +387,7 @@ static int tr_commit(Vdb *d, char *err, size_t errlen) { VdTrial *t = (VdTrial *
 static int tr_rollback(Vdb *d, char *err, size_t errlen) { VdTrial *t = (VdTrial *)d->trial; if (!t->in) return vu_fail(err, errlen, VU_E_ARG, "no transaction is open"); const int rc = vdb_rollback(d, " now", err, errlen); if (!rc) tr_close(d); return rc; }
 static int vdb_exec_in(Vdb *d, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen);
 static int vdb_exec_go(Vdb *d, const char *sql, const VdbCell *params, uint32_t nparams, const char **rest, VdbResult **out, char *err, size_t errlen) {
+    if (vd_gate && sql) { if (out) *out = NULL; const int no = vd_gate(1, sql, strlen(sql), err, errlen); if (no) return no; }
     VdTrial *t = d ? (VdTrial *)d->trial : NULL; if (!t || t->in || d->frame || !d->in) return vdb_exec_in(d, sql, params, nparams, rest, out, err, errlen);
     int rc = vdb_savepoint(d, " one", err, errlen); char e[300]; if (rc) return rc;      /* a command alone fails alone */
     const int ran = t->ran; t->ran = 0; rc = vdb_exec_in(d, sql, params, nparams, rest, out, err, errlen);

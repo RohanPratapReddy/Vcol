@@ -22,6 +22,7 @@
 
 pub mod author;
 pub mod columns;
+pub mod commands;
 pub mod conditions;
 pub mod description;
 #[allow(unsafe_code)]

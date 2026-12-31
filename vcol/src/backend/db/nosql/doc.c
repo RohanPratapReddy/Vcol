@@ -2433,6 +2433,7 @@ static int vdb_doc_go(Vdb *d, const char *command, uint64_t n, WJBuf *reply, cha
     VD_BEGIN(d);
     if (!command || !reply) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
     if (n > (64u << 20)) return vu_fail(err, errlen, VU_E_LIMIT, "a command can have 64 MiB");
+    if (vd_gate) { const int no = vd_gate(2, command, n, err, errlen); if (no) return no; }
     char own[512] = "";
     if (errlen < 2) { err = own; errlen = sizeof own; }
     int hard = 0, turn = 0; double until = -1;

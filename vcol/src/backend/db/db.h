@@ -289,6 +289,11 @@ int vdb_login(Vdb *d, const char *name, const char *password, char *err, size_t 
 int vdb_may(Vdb *d, const char *table, uint32_t rights, char *err, size_t errlen);
 int vdb_whole_file(const char *path, const char *who, char *err, size_t errlen);
 
+/* A program that lets people type commands can have each one looked at before it runs: lang 1 SQL (the text from this command on), 2 a document command as JSON, 3 the first words of a command for
+ * keys. Not 0: it is refused with err. For the whole process; NULL: none (utils/settings/settings.h) */
+typedef int (*VdbGate)(int lang, const void *text, uint64_t n, char *err, size_t errlen);
+void vdb_gate_set(VdbGate g);
+
 #ifdef __cplusplus
 }
 #endif

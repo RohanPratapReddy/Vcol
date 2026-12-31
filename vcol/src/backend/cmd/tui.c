@@ -47,6 +47,7 @@ static int c_tui(CArgs *a) {
     fflush(stdout); fflush(stderr);
 #ifdef _WIN32
     wchar_t *w[8]; intptr_t r;
+    _putenv_s("VCOL_COMMANDS", "plain");                              /* as below */
     if (me) { wchar_t *v = c_tui_wide(me, 0); _wputenv_s(L"VCOL", v); free(v); }
     wchar_t *prog = c_tui_wide(arg[0], 0);
     for (int k = 0; k < n; k++) w[k] = c_tui_wide(arg[k], 1);
@@ -61,6 +62,7 @@ static int c_tui(CArgs *a) {
     errno = e;
 #else
     if (me) setenv("VCOL", me, 1);
+    setenv("VCOL_COMMANDS", "plain", 1);                              /* the interface reads what vcol ls writes, whatever ls is called in commands.json */
     execvp(arg[0], (char *const *)(uintptr_t)arg);                    /* comes back only when it cannot be started */
     const int e = errno;
     free(beside); free(me);

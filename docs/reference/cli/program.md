@@ -63,6 +63,41 @@ vcol version
 |---|---|
 | `--all` | also what this build can do |
 
+## `vcol commands`
+
+Names of your own for commands, several commands as one, and commands that are frozen. All of it stands in `commands.json`, which you can also write by hand ([its fields](../settings.md#commandsjson)).
+
+```sh
+vcol commands add show cat                          # vcol show sales.vcol
+vcol commands add neat backup {1} {1}.bak --then vacuum {1}
+vcol commands add --use sql today "SELECT * FROM sales WHERE day = $1"
+vcol commands freeze rm --note "ask Ann"
+vcol commands freeze --use sql "drop table"
+vcol commands                                       # what stands in it
+```
+
+| Command | What it does |
+|---|---|
+| `add NAME COMMAND [WORD...] [--then COMMAND ...]` | a command of your own; options (`--use`, `--note`, `--keep-going`) stand before `NAME` |
+| `remove NAME` | takes one of your own out |
+| `freeze NAME`, `unfreeze NAME` | the command is refused; `"db drop"` freezes only this part of `vcol db` |
+| `ask NAME`, `unask NAME` | a question comes first; `--yes` answers it |
+| `defaultdeny`, `defaultallow` | only what has an entry works, or everything that is not frozen |
+| `allow NAME`, `unallow NAME` | an entry for a command of Vcol, for `defaultdeny` |
+| `known [USE]` | the names that Vcol has |
+| `reset` | the file as Vcol came with it; the old one is kept as `commands.json.old` |
+
+`--use` says where the command belongs:
+
+| `--use` | You type |
+|---|---|
+| `vcol` (the default) | `vcol NAME ...` |
+| `sql`, `doc`, `key` | `vcol sql FILE NAME VALUE...`, or `NAME VALUE...` in `vcol shell` and in texts of commands |
+| `fs`, `ver`, `archive` | `vcol fs FILE NAME ...` |
+| `dataset` | `vcol dataset FOLDER NAME ...` |
+
+The steps run in order and end at the first that does not end with 0. What the steps before it did stays done.
+
 ## `vcol setup`
 
 The folder `config/` with the files that you can change.
@@ -73,7 +108,7 @@ vcol setup [FOLDER]
 
 Makes the folder `config/` beside this program, or in `FOLDER/config`, with these files:
 `settings.json` (settings of the program), `addon.json` (libraries and programs that are linked, see [add-ons](../../guides/add-ons.md#addonjson)),
-`commands.json` (short commands of your own), `allowlist.json` and `denylist.json` (what Vcol may start, see [`vcol lists`](safety.md#vcol-lists)). A file that is there is never written over, so it can run again after every update. The installers run it.
+`commands.json` (commands under your own names, see [`vcol commands`](#vcol-commands)), `allowlist.json` and `denylist.json` (what Vcol may start, see [`vcol lists`](safety.md#vcol-lists)). A file that is there is never written over, so it can run again after every update. The installers run it.
 
 ```text
 vcol setup                  beside this program

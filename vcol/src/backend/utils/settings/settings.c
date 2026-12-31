@@ -4,7 +4,7 @@
 #include "../addons/addons.h"
 
 static const char *const vst_files[] = {"settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json"};
-static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json and commands.json; the others come from the port */
+static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json; the others come from the port */
 static const char vst_named[] = "settings-at";                        /* in the account's folder: the one that vcol setup has made */
 
 /* may it be taken? NULL: yes; else why not. A folder that others can change could hold an addon.json that starts their programs */
@@ -143,6 +143,7 @@ int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen
         int m = 0;
         if (k == 1) {
             if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, "addon.json", dir, &m, err, errlen)) && !m && vcol_addon_json_make(dir, &m, err, errlen)) rc = VU_E_IO;
+        } else if (k == 2) { if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_commands_make(dir, &m, err, errlen)) rc = VU_E_IO;
         } else if (k > 2) { if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_lists_make(dir, k == 4, &m, err, errlen)) rc = VU_E_IO; }
         else rc = vst_make_file(dir, vst_files[k], vst_empty, &m, err, errlen);
         WJBuf *b = m ? &made : &kept; if (b->n > 1) vu_s(b, ","); vu_f(b, "\"%s\"", vst_files[k]);
@@ -189,3 +190,26 @@ int vcol_settings_lists(char **out, char *err, size_t errlen) {
     const int rc = vcol_addons_code(vcol_lists_show(dir, own, out, err, errlen));
     free(dir); free(own); return rc;
 }
+
+/* ---- commands.json. Read once, when the program starts; from then on it is only looked at, so every thread may ask */
+static VcolBook *vst_book;
+static __thread int vst_step;                                         /* a step of an entry runs: "deny" as the default does not hold it, "frozen" does */
+static int vst_gate(int use, const void *text, uint64_t n, char *err, size_t errlen) { return vcol_commands_text(vst_book, use, (const uint8_t *)text, (size_t)n, vst_step, err, errlen) ? VU_E_PERM : VU_OK; }
+int vcol_commands_start(char *err, size_t errlen) {
+    char *dir, *own; VcolBook *b = NULL; vst_two(&dir, &own);
+    const int rc = vcol_addons_code(vcol_commands_open(dir, &b, err, errlen));
+    free(dir); free(own); if (rc) return rc;
+    vcol_commands_close(vst_book); vst_book = b;
+    vdb_gate_set(vcol_commands_holds(b, VCMD_SQL) || vcol_commands_holds(b, VCMD_DOC) || vcol_commands_holds(b, VCMD_KEY) ? vst_gate : NULL);
+    return VU_OK;
+}
+int vcol_command_step(int on) { const int was = vst_step; vst_step = on; return was; }
+int vcol_command_may(int use, uint32_t n, const char *const *w, int *ask, char *err, size_t errlen) { *ask = 0; return vst_book && vcol_commands_may(vst_book, use, n, w, vst_step, ask, err, errlen) ? VU_E_PERM : VU_OK; }
+int vcol_command_is(int use, const char *word, size_t n) { return vst_book && !vst_step && vcol_commands_is(vst_book, use, word, n); }
+int vcol_command_plan(int use, uint32_t n, const char *const *w, char **out, char *err, size_t errlen) { *out = NULL; return !vst_book || vst_step ? VU_OK : vcol_addons_code(vcol_commands_plan(vst_book, use, n, w, out, err, errlen)); }
+int vcol_command_set(int what, const char *use, const char *name, const char *note, const char *run, int keep_going, const char *known, int *changed, char *err, size_t errlen) {
+    char *dir = NULL; int rc = vst_find(1, &dir, NULL, NULL, err, errlen); *changed = 0;
+    if (!rc) rc = vcol_addons_code(vcol_commands_change(dir, what, use, name, note, run, keep_going, known, changed, err, errlen));
+    free(dir); return rc;
+}
+int vcol_command_list(const char *known, char **out, char *err, size_t errlen) { *out = NULL; return vst_book ? vcol_addons_code(vcol_commands_show(vst_book, known, out, err, errlen)) : vu_fail(err, errlen, VU_E_ARG, "commands.json was not read"); }

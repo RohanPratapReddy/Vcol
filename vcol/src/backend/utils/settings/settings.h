@@ -5,7 +5,7 @@
  *       config/
  *         settings.json      settings of the program
  *         addon.json         libraries and programs that are linked; people may change it (_safe/addons/src/wishes.rs reads and writes it)
- *         commands.json      short commands of the user's own
+ *         commands.json      commands under names of your own, made of several, or frozen
  *         allowlist.json     what Vcol may start: everything else is blocked
  *         denylist.json      what Vcol never starts, also when it stands in allowlist.json
  *         links/             a symbolic link for each of them
@@ -40,6 +40,19 @@ int vcol_may_start(const char *name, const char *program, char *err, size_t errl
 /* vcol lists: what as in vcol_lists_change (utils/addons/addons.h) */
 int vcol_settings_list(int what, const char *name, const char *note, int *changed, char *err, size_t errlen);
 int vcol_settings_lists(char **out, char *err, size_t errlen);           /* JSON of vcol_lists_show, for vcol_addon_free */
+
+/* commands.json (.dmp/design/commands.md; the translator is _safe/addons/src/commands.rs). Only programs in which people type commands use it: vcol and vcol-query. The library in other programs does not
+ * read it. start: reads it, and from then on holds the commands of databases to it (vdb_gate_set). 0 or VU_E_: the file cannot be understood, and then the program should run nothing that could be frozen. */
+enum { VCMD_VCOL, VCMD_SQL, VCMD_DOC, VCMD_KEY, VCMD_FS, VCMD_DATASET, VCMD_VER, VCMD_ARCHIVE, VCMD_USES };
+int vcol_commands_start(char *err, size_t errlen);
+int vcol_command_step(int on);                                           /* what this thread runs now is a step of an entry. -> what it was before */
+int vcol_command_may(int use, uint32_t n, const char *const *w, int *ask, char *err, size_t errlen);      /* 0 or VU_E_PERM. ask: 1: a question comes first */
+int vcol_command_is(int use, const char *word, size_t n);                /* 1: a command of somebody's own */
+/* what its words mean: JSON {"ask", "keep_going", "yes", "note", "steps": [[words], ..]}, for vcol_addon_free. NULL: it is none */
+int vcol_command_plan(int use, uint32_t n, const char *const *w, char **out, char *err, size_t errlen);
+/* what: 1 freeze, 2 unfreeze, 3 add, 4 remove, 5 ask, 6 unask, 7 allow, 8 unallow, 9 defaultallow, 10 defaultdeny, 11 reset. known: a line for each use, "fs make ls .." */
+int vcol_command_set(int what, const char *use, const char *name, const char *note, const char *run, int keep_going, const char *known, int *changed, char *err, size_t errlen);
+int vcol_command_list(const char *known, char **out, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }
