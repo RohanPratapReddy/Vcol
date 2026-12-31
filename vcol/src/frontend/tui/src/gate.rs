@@ -38,6 +38,10 @@ pub fn effect(a: &[String]) -> Effect {
         "check" => !has(r, ' ', "--remember") && !has(r, ' ', "--forget"),
         "perms" => r.iter().all(|w| !w.starts_with("--") || matches!(w.as_str(), "--json" | "--quiet")),
         "history" => { let x = without(&short, &["--limit", "--skip", "--who", "--kind", "--from", "--to"]); let b = bare(&x); (b.len() <= 1 || b[1..] == ["state"]) && !has(r, ' ', "--most") }
+        "config" => matches!(b.first().copied().unwrap_or(""), "" | "list" | "check"),
+        "id" => b.len() == 1,
+        "filelog" => matches!(word, "" | "state" | "list") && !has(r, ' ', "--most"),
+        "describe" => matches!(word, "" | "list" | "get"),
         "work" => r.iter().any(|w| w == "--state"),
         "icon" => b == ["state"],
         "addon" => matches!(b.first().copied().unwrap_or(""), "list" | "table"),
@@ -136,12 +140,12 @@ mod tests {
     fn e(t: &str) -> Effect { effect(&crate::run::words(t).unwrap()) }
     #[test]
     fn looks() {
-        for t in ["ls .", "cat a.vcol -t x -w 'id = 1'", "ver a.vcol log main --json", "ver a.vcol branch", "ver a.vcol label --json", "ver a.vcol stash list", "archive a.vcol list notes", "fs a.vcol why /x anna", "partitions list s.ptn.lku", "partitions limits s.ptn.lku", "set a.vcol x=1 --row 1 --dry-run", "dataset d list --at 2", "history a.vcol state --json", "history a.vcol --json --limit 5", "perms a.vcol --json", "versions a.vcol -t x", "scope a.vcol -t x --json", "rules a.vcol -t x --db main", "repair a.vcol", "work --state", "replica a.vcol status", "db a.vcol list", "rm --help"] { assert_eq!(e(t), Effect::Look, "{t}") }
+        for t in ["ls .", "config list x --json", "config check", "id a.vcol", "filelog a.vcol", "filelog a.vcol state", "describe a.vcol get 1", "cat a.vcol -t x -w 'id = 1'", "ver a.vcol log main --json", "ver a.vcol branch", "ver a.vcol label --json", "ver a.vcol stash list", "archive a.vcol list notes", "fs a.vcol why /x anna", "partitions list s.ptn.lku", "partitions limits s.ptn.lku", "set a.vcol x=1 --row 1 --dry-run", "dataset d list --at 2", "history a.vcol state --json", "history a.vcol --json --limit 5", "perms a.vcol --json", "versions a.vcol -t x", "scope a.vcol -t x --json", "rules a.vcol -t x --db main", "repair a.vcol", "work --state", "replica a.vcol status", "db a.vcol list", "rm --help"] { assert_eq!(e(t), Effect::Look, "{t}") }
         for t in ["sql a.vcol 'select 1'", "key a.vcol 'get a'"] { assert_eq!(e(t), Effect::Ask) }
     }
     #[test]
     fn changes() {
-        for t in ["cat a.vcol -o b", "cat a.vcol -qo b", "ls --output=b", "ls a --seal-change", "set a.vcol x=1 --row 1", "rm a.vcol --all", "ver a.vcol branch dev", "ver a.vcol branch dev --delete", "ver a.vcol label big 3", "ver a.vcol stash", "ver a.vcol stash save", "ver a.vcol merge dev", "ver a.vcol clean --purge -w 'a = 1' --dry-run --purge", "archive a.vcol rm x", "archive a.vcol pack x", "fs a.vcol rm /x", "fs a.vcol log off", "partitions add s t f", "partitions limits s --limit-rows 5", "history a.vcol on", "history a.vcol off", "perms a.vcol --deny d", "versions a.vcol --pack", "scope a.vcol north -w 'a = 1'", "rules a.vcol -t x -f r.json", "note a.vcol --remove", "repair a.vcol --fix", "check a.vcol --remember", "blocks a.vcol '{\"do\":\"excel\"}'", "blocks a.vcol -f x.json", "programs a.vcol --approve", "text a.qvcol --clear", "app .", "net serve d", "net put h f", "mount a b", "work x", "nothing", "icon on", "addon on x", "db a.vcol drop b", "vacuum a.vcol", "import a b"] { assert_eq!(e(t), Effect::Change, "{t}") }
+        for t in ["cat a.vcol -o b", "config tidy", "config drop a.dvcol", "config out a.dvcol b", "id new a.vcol", "filelog a.vcol on", "filelog a.vcol discard", "describe a.vcol drop 1", "cat a.vcol -qo b", "ls --output=b", "ls a --seal-change", "set a.vcol x=1 --row 1", "rm a.vcol --all", "ver a.vcol branch dev", "ver a.vcol branch dev --delete", "ver a.vcol label big 3", "ver a.vcol stash", "ver a.vcol stash save", "ver a.vcol merge dev", "ver a.vcol clean --purge -w 'a = 1' --dry-run --purge", "archive a.vcol rm x", "archive a.vcol pack x", "fs a.vcol rm /x", "fs a.vcol log off", "partitions add s t f", "partitions limits s --limit-rows 5", "history a.vcol on", "history a.vcol off", "perms a.vcol --deny d", "versions a.vcol --pack", "scope a.vcol north -w 'a = 1'", "rules a.vcol -t x -f r.json", "note a.vcol --remove", "repair a.vcol --fix", "check a.vcol --remember", "blocks a.vcol '{\"do\":\"excel\"}'", "blocks a.vcol -f x.json", "programs a.vcol --approve", "text a.qvcol --clear", "app .", "net serve d", "net put h f", "mount a b", "work x", "nothing", "icon on", "addon on x", "db a.vcol drop b", "vacuum a.vcol", "import a b"] { assert_eq!(e(t), Effect::Change, "{t}") }
     }
     #[test]
     fn keeping() {
