@@ -135,7 +135,8 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
         {0, "listen", CO_TEXT, "ADDRESS", "serve: host:port; :8266 is every address of this machine (127.0.0.1:8266)"}, {0, "clients", CO_TEXT, "FILE", "serve: who is let in, and what they may do"}, {0, "users", CO_FLAG, NULL, "serve: in place of --clients the users of vcol users that have a --net-key, with their permissions"},
         {0, "users-key", CO_TEXT, "FILE", "serve --users: NAME.key opens the file of users"}, {0, "users-master-file", CO_TEXT, "FILE", "serve --users: read its password (or that of --users-key) from FILE"},
         {0, "connections", CO_NUM, "N", "serve: at most so many (256)"}, {0, "file-size", CO_NUM, "SIZE", "serve: files that are sent here are at most so large (1T)"},
-        {0, "force", CO_FLAG, NULL, "get, put: replace the file when it exists"}, O_PASSWORD, O_END},
+        {0, "force", CO_FLAG, NULL, "get, put: replace the file when it exists"}, O_TABLE, O_COLS, O_WHERE, O_LIMIT('n'), O_PASSWORD, O_END},
+    co_tidy[] = {{0, "days", CO_TEXT, "N", "older than so many days, by the time of the last change"}, {0, "remove", CO_FLAG, NULL, "delete them"}, {0, "move", CO_TEXT, "FOLDER", "move them there, with their folders"}, {0, "compact", CO_FLAG, NULL, "write their changes into the columns"}, {0, "dry-run", CO_FLAG, NULL, "only say what would happen"}, O_END},
     co_replica[] = {{0, "force", CO_FLAG, NULL, "promote: also a copy that was shut out because another one took over"}, {0, "seconds", CO_NUM, "N", "wait: at most so long (30)"}, O_END},
     co_version[] = {{0, "all", CO_FLAG, NULL, "also what this build can do"}, O_END};
 static const COpt co_hist[] = {{0, "most", CO_NUM, "N", "with on: keep at most N entries, the oldest go (0: no limit; without it 65536)"}, {'t', "table", CO_TEXT, "NAME", "only what touched this table"}, {0, "kind", CO_TEXT, "WORD", "only this kind of change: append, update, delete, create, drop, backup .."}, {0, "who", CO_TEXT, "NAME", "only of this person"},
@@ -228,8 +229,11 @@ static const CCmd c_cmds[] = {
     {"checkpoint", "Databases", "FILE", "what is in the WAL goes into the file", NULL, co_none, 1, 1, 0, c_checkpoint},
     {"rules", "Databases", "FILE [JSON]", "show or replace the rules of a table: keys, checks, defaults", NULL, co_rules, 1, 2, CF_CHANGES, c_rules},
     {"note", "Databases", "FILE [JSON]", "what is kept beside the file about a table or the database", NULL, co_note, 1, 2, CF_CHANGES, c_note_cmd},
-    {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, read, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.\n\n"
+    {"dataset", "Databases", "FOLDER [WHAT ...]", "a folder of files as one table with its states", "list, read, add FILE..., remove FILE..., compact, vacuum, files. Files are named from FOLDER on.\n\n"
+        "  vcol dataset logs files -w \"day >= 2026-12-01\"      files below folders such as day=2026-12-30, by these names alone\n"
         "  vcol dataset sales read -w \"price >= 10\" --sort \"day desc, id\" --rows 20      row: its number in the whole dataset", co_dataset, 1, ANY, 0, c_dataset},
+    {"tidy", "Databases", "FOLDER [PATTERN]", "remove, move or compact files by their age", "Without --remove, --move or --compact it only lists them; without --yes nothing is changed. Files of a dataset, of partitions or of versions are never touched.\n\n"
+        "  vcol tidy logs \"*.vcol\" --days 30 --move old --yes", co_tidy, 1, 2, CF_CHANGES, c_tidy},
     {"log", "Versions", "FILE", "the versions that were kept (--keep)", NULL, co_log, 1, 1, 0, c_log},
     {"restore", "Versions", "FILE VERSION | FILE --undo", "back to what it was before a change", NULL, co_restore, 1, 2, CF_CHANGES, c_restore},
     {"fold", "Versions", "FILE", "write changes into the columns, for faster reading", NULL, co_fold, 1, 1, CF_CHANGES, c_fold},
@@ -319,6 +323,7 @@ static const CCmd c_cmds[] = {
         "  vcol net sql    host shop.vcol \"select count(*) from orders\"      runs there\n"
         "  vcol net work   host '{\"op\":\"append\",\"path\":\"sales.vcol\",\"rows\":[{\"id\":7}]}'      any task of vcol work that touches files there only\n"
         "  vcol net follow host shop.vcol copy.vcol two        a live copy (there once: vcol replica shop.vcol init one)\n"
+        "  vcol net cat    host sales.vcol -c id,price -n 20   its rows, without the file: only the parts that are needed come here\n"
         "  vcol net ping   host\n\n"
         "All but serve need --key and --server. Send files (u) only to and from people whose files you would open: they are read there as your own are.\n"
         "The way the two sides meet is our own and was not examined by others yet: keep it behind a VPN or a firewall when it matters.", co_net, 1, 5, CF_CHANGES, c_net},

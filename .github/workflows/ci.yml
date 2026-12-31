@@ -302,6 +302,7 @@ jobs:
           python vcol/src/tests/smoke.py
           python vcol/src/tests/smoke_db.py
           python vcol/src/tests/smoke_work.py
+          python vcol/src/tests/smoke_connect.py
           python vcol/src/tests/smoke_forms.py
       - name: optional numpy / pandas / pyarrow adapters
         shell: bash

@@ -17,6 +17,14 @@ Every `add` and `remove` makes a new state, and a reader sees one state. `--at` 
 
 Use a [set of partitions](partitions.md) instead when rows are changed or found by key.
 
+## Folders named after values
+
+Folders like `log/day=2026-12-30/region=eu` keep the values in their names. `vcol dataset log files` lists every file with these values, and `-w` finds files without opening any:
+
+```bash
+vcol dataset log files -w "day >= 2026-12-30"
+```
+
 ## Compacting
 
 Many small files are slow to read. `vcol dataset sales compact` joins them up to a size, and `vcol dataset sales vacuum` deletes what no newer state needs; `--dry-run` only says what would go.

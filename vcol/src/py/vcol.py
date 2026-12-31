@@ -1839,6 +1839,21 @@ __all__ = [
     "package",
     "nested",
     "autosave",
+    "seals",
+    "users",
+    "replica",
+    "folder",
+    "mount",
+    "lease",
+    "channel",
+    "tidy",
+    "nodes",
+    "far",
+    "machine",
+    "graphs",
+    "about",
+    "files",
+    "addon",
     "view",
     "link",
     "excel",
@@ -2207,6 +2222,111 @@ def search(do, **options):
     """Patterns in texts, files, archives, file systems, tables and their versions. search("find", pattern="err(or)?", path="server.log"); in place of path: archive, disk, table, or on for a text.
     do: check, find, count or replace. See vcol/src/backend/utils/viewers/regex/regex.h. It waits."""
     return work("search", command=_said(do, None, options)).result()
+
+
+def seals(do, path=None, **options):
+    """Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. "keygen" (key, pub), "seal" (path, key; to, level, out), "info", "check", "unseal" (path, key), "open" (path, key): a name that everything that reads takes, "close" (seal) or "forget".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("seal", command=_said(do, path, options)).result()
+
+
+def users(do, path=None, **options):
+    """The encrypted file of users: "place", "init", "list", "add", "set", "remove", "check" (user, password), "rekey", "providers", "provider", "remove_provider", "protect", "unprotect" (path) and "unlock" (path); all but place with key.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("users", command=_said(do, path, options)).result()
+
+
+def replica(do, path=None, **options):
+    """Live copies of a database file: "init" (path, node), "status", "wait", "promote", "leave", "serve" (path, socket) and "follow" (path, node, socket) until "stop" (replica), "list".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("replica", command=_said(do, path, options)).result()
+
+
+def folder(do, path=None, **options):
+    """A folder of files as one table with its states: "list", "read", "add", "remove", "compact", "vacuum"; "files" below folders such as day=2026-12-30, and "name" for such a folder.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("folder", command=_said(do, path, options)).result()
+
+
+def mount(do, path=None, **options):
+    """The file system in a .vcol file as a folder of this computer: "open" (path, at), "close" (mount or at), "list".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("mount", command=_said(do, path, options)).result()
+
+
+def lease(do, path=None, **options):
+    """A lock that runs out by itself: "take" (path, ms), "renew", "check", "drop" (lease).
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("lease", command=_said(do, path, options)).result()
+
+
+def channel(do, path=None, **options):
+    """Values from task to task, first in, first out: "new" (size), "send" (channel, value, ms), "receive" (channel, ms), "close", "free".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("channel", command=_said(do, path, options)).result()
+
+
+def tidy(path, rules, apply=False, **options):
+    """Files by their age: path, rules [{files, days, then: "remove", "move" (to), "compact" or "tell"}]; only with apply something is changed. Files of a dataset or of a set are never touched.
+
+    tidy("logs", [{"files": "*.vcol", "days": 30, "then": "move", "to": "old"}]). See vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("tidy", command={"path": os.fspath(path), "rules": rules, "apply": bool(apply), **options}).result()
+
+
+def nodes(do, path=None, **options):
+    """Parts of one tree or graph of a table, without reading its whole column: "tree", "children", "subtree", "values", "graph", "near", "touching"; path, column, row, node.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("nodes", command=_said(do, path, options)).result()
+
+
+def far(do, **options):
+    """A file on another computer, read there in place: "open" (address, key, server, path) gives a name that everything that reads takes, until "close" (far).
+
+    f = far("open", address="host", key="me.key", server="server.pub", path="sales.vcol"); VColio(f["name"]); far("close", far=f["far"]). See vcol/src/backend/porting/tools/connect/connect.h. It waits."""
+    return work("net", do=do, **options).result()
+
+
+def machine(do, path=None, **options):
+    """A state machine in a cell, what its definition says; nothing is run: "next" (path, column, row, state; event, value or waited_ms) or "doubts".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/parts.h. It waits."""
+    return work("machine", command=_said(do, path, options)).result()
+
+
+def graphs(do, path=None, **options):
+    """Trees and graphs of other programs: "in" (from, path), "out" (path, to), "of" (edges, nodes, path): a graph from tables, "tree" (parents, path). Nothing in such a file is run.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/parts.h. It waits."""
+    return work("graphs", command=_said(do, path, options)).result()
+
+
+def about(do, path=None, **options):
+    """About a table or a file: "schema", "personal", "compare" (with), "check" (schema), "advice", "note", "set_note", "undo", "split" (to, rows), "domain", "phone", "yaml", "keygen" (key, pub), "crash" (to), "crash_off".
+
+    Options and answers: vcol/src/backend/porting/tools/connect/parts.h. It waits."""
+    return work("about", command=_said(do, path, options)).result()
+
+
+def files(do, path=None, **options):
+    """Many files at the same time: "check", "verify", "digest" or "count"; paths, or path (a folder) with pattern.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/parts.h. It waits."""
+    return work("files", command=_said(do, path, options)).result()
+
+
+def addon(do, path=None, **options):
+    """The add-ons that the user has: "list", "table", "test", "off", "remove" (name) or "run" (name, operation, path). Only the program vcol takes one in or switches it on.
+
+    Options and answers: vcol/src/backend/porting/tools/connect/parts.h. It waits."""
+    return work("addon", command=_said(do, path, options)).result()
 
 
 def excel(do, path=None, **options):

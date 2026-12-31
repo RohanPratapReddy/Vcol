@@ -122,6 +122,9 @@ public final class SmokeJava {
         Object view = ((Map<?, ?>) Workers.view("open", Map.of("path", at("disk.vcol"), "place", "notes/a.txt", "kind", "text"))).get("view");
         Workers.view("ask", Map.of("view", view, "ask", Map.of("do", "find", "find", "again"))); Workers.view("close", Map.of("view", view));
         must(String.valueOf(Workers.search("find", Map.of("pattern", "b+", "on", "a\nabbbc\n"))).contains("line=2"), "a pattern in a text");
+        must(String.valueOf(Workers.folder("name", Map.of("values", Map.of("day", "2026-12-30")))).contains("day=2026-12-30") && String.valueOf(Workers.users("place", Map.of())).contains("exists"), "folder, users");
+        must(String.valueOf(Workers.tidy(Map.of("path", ".", "rules", java.util.List.of(Map.of("files", "nothing", "days", 1))))).contains("files"), "tidy");
+        try { Workers.far("close", Map.of("far", 99)); must(false, "far"); } catch (RuntimeException e) { must(String.valueOf(e).contains("no far") || String.valueOf(e.getCause()).contains("no far"), "far says why"); }
         must(String.valueOf(Workers.office("state", Map.of())).contains("LibreOffice") && String.valueOf(Workers.ffmpeg("state", Map.of())).contains("FFmpeg"), "programs of the user");
         Workers.partitions("write", at("s.ptn.lku"), Map.of("table", "t", "rows", List.of(Map.of("id", 1), Map.of("id", 2), Map.of("id", 3)), "split", Map.of("rows", 2)));
         must(String.valueOf(((Map<?, ?>) Workers.partitions("read", at("s.ptn.lku"), Map.of("table", "t", "ids", List.of(2, 0)))).get("data")).equals("[{id=3}, {id=1}]"), "a table in many files");

@@ -184,6 +184,8 @@ static int nested_right(const uint8_t *p, uint64_t n, char *err, size_t errlen);
 #include "utils/package/package.c"                    /* NAME.pkg.vcol: data and what belongs to them, to send or keep */
 #include "db/move.c"                                  /* another name for a file */
 #include "db/tables.c"                            /* the tables of one plain file, as commands */
+#include "porting/tools/connect/connect.c"       /* seals, users, live copies, folders of files, mounts, leases, channels, nodes, for all languages */
+#include "porting/tools/connect/parts.c"         /* state machines, graphs of other programs, about a table, add-ons, for the same */
 #include "workers/workport.c"                    /* tasks for all languages and for the program vcol */
 #include "porting/rust/rsport.c"
 /* ---- a file system inside a database file (fs/fs.h), after archives, permissions, the log and the workers */

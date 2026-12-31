@@ -1602,6 +1602,8 @@ mod tests {
         let n: String = v.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
         workers::view(&format!(r#"{{"do":"close","view":{n}}}"#)).unwrap();
         assert!(workers::search(r#"{"do":"find","pattern":"b+","on":"a\nabbbc\n"}"#).unwrap().contains("\"line\":2"));
+        assert!(workers::folder(r#"{"do":"name","values":{"day":"2026-12-30"}}"#).unwrap().contains("day=2026-12-30") && workers::users(r#"{"do":"place"}"#).unwrap().contains("exists"));
+        assert!(workers::far(r#"{"do":"close","far":99}"#).unwrap_err().to_string().contains("no far"));
         assert!(workers::office(r#"{"do":"state"}"#).unwrap().contains("LibreOffice") && workers::ffmpeg(r#"{"do":"state"}"#).unwrap().contains("FFmpeg"));
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(format!("{}.lock", p.display()));

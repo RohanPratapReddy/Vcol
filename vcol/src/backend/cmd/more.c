@@ -195,6 +195,22 @@ static int c_dataset(CArgs *a) {
         }
         c_out_close(&o);
         vu_ds_close(&d);
+    } else if (!strcmp(what, "files") && a->n == 2) {                  /* by the values in the names of folders: day=2026-12-30 */
+        static const char *const head[] = {"path", "bytes", "values"};
+        CWhere w; VuFile *f = NULL; uint32_t n = 0; COut o;
+        if ((rc = c_where(a, &w))) return rc;
+        if (!(r = vu_list(dir, NULL, &f, &n, err, sizeof err))) {
+            if (w.n) n = vu_prune(f, n, w.t, w.n);
+            c_out_open(&o, c_form(a), 3, head);
+            for (uint32_t k = 0; k < n; k++) {
+                VuPart *p = NULL; const uint32_t m = vu_part_parse(f[k].path, &p); WJBuf b = {NULL, 0, 0};
+                for (uint32_t q = 0; q < m; q++) { if (q) c_put(&b, ", "); c_put(&b, p[q].key); c_put(&b, "="); c_put(&b, p[q].val ? p[q].val : "null"); }
+                c_out(&o, CT_TEXT, f[k].path, strlen(f[k].path)); c_outf(&o, CT_NUMBER, "%llu", (unsigned long long)f[k].size); c_out(&o, b.n ? CT_TEXT : CT_NULL, (const char *)b.p, (size_t)b.n);
+                free(b.p); vu_part_free(p, m);
+            }
+            c_out_close(&o); vu_files_free(f, n);
+        }
+        c_where_free(&w);
     } else if (!strcmp(what, "read") && a->n == 2) {
         CWhere w;
         WJBuf b = {NULL, 0, 0};
@@ -227,7 +243,28 @@ static int c_dataset(CArgs *a) {
         r = vu_ds_vacuum(dir, (uint32_t)c_num(a, "states", 1), (int64_t)c_num(a, "older", 24) * 3600000, apply, &b, err, sizeof err);
         if (r >= 0) { c_json_line(&b); if (!apply) c_note("nothing was removed: --yes does it"); }
         free(b.p);
-    } else return c_usage("list, read, add FILE..., remove FILE..., compact or vacuum");
+    } else return c_usage("list, read, add FILE..., remove FILE..., compact, vacuum or files");
     if (r < 0) rc = c_say(r, "%s", err);
     return rc;
+}
+/* ---- files by age */
+static int c_tidy(CArgs *a) {
+    const int gone = c_has(a, "remove"), pack = c_has(a, "compact"), apply = c_yes && !c_has(a, "dry-run"); const char *to = c_opt(a, "move"), *days = c_opt(a, "days"); char err[512] = "", *end;
+    if (!days) return c_usage("--days N: how old, by the time of the last change");
+    const double age = strtod(days, &end); if (*end || end == days || !(age >= 0 && age <= 1e6)) return c_usage("--days takes a number, such as 30 or 0.5");
+    if (gone + pack + (to != NULL) > 1) return c_usage("--remove, --move FOLDER or --compact: one of them");
+    char *folder = to ? c_dup(c_path(to), strlen(c_path(to))) : NULL; const char *dir = c_path(a->pos[0]); WJBuf q = {NULL, 0, 0}, b = {NULL, 0, 0};
+    c_put(&q, "{\"path\":"); wj_quote((const uint8_t *)dir, strlen(dir), 0, &q); c_put(&q, ",\"rules\":[{\"files\":"); const char *pat = a->n > 1 ? a->pos[1] : "**.vcol"; wj_quote((const uint8_t *)pat, strlen(pat), 0, &q);
+    char num[64]; snprintf(num, sizeof num, ",\"days\":%.9f,\"then\":", age); c_put(&q, num); c_put(&q, gone ? "\"remove\"" : pack ? "\"compact\"" : folder ? "\"move\",\"to\":" : "\"tell\""); if (folder) wj_quote((const uint8_t *)folder, strlen(folder), 0, &q);
+    c_put(&q, apply ? "}],\"apply\":true}" : "}]}");
+    int rc = vcol_tidy((const char *)q.p, q.n, &b, err, sizeof err); if (rc) rc = c_say(rc, "%s", err);
+    else {
+        static const char *const head[] = {"path", "then", "done", "error"}; WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, b.p, b.n), l = x < 0 ? -1 : c_member(&d, x, "files"); COut o; uint32_t bad = 0;
+        c_out_open(&o, c_form(a), 4, head); uint64_t at = (uint64_t)l + 1;
+        for (uint32_t k = 0; l >= 0 && k < d.node[l].n; k++, at = wj_next(&d, at)) { c_out_node(&o, &d, c_member(&d, (int64_t)at, "path")); c_out_node(&o, &d, c_member(&d, (int64_t)at, "then")); c_out_node(&o, &d, c_member(&d, (int64_t)at, "done")); const int64_t e = c_member(&d, (int64_t)at, "error"); bad += e >= 0 && d.node[e].t == WJ_STR; c_out_node(&o, &d, e); }
+        c_out_close(&o); wj_free(&d);
+        if (!apply && (gone || pack || folder)) c_note("nothing was changed: --yes does it");
+        if (bad && apply) rc = c_say(VU_E_BUSY, "%s left as they are", c_n(bad, "file"));
+    }
+    free(q.p); free(b.p); free(folder); return rc;
 }

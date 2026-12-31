@@ -7,6 +7,7 @@
  *   arc.c      archives                                        disk.c     file systems
  *   older.c    versions                                        pages.c    tables, pages and sheets of a dataset
  *   flow.c     rows from and to other files                doubt.c    what may be wrong in a table
+ *   tool.c     seals, keys, sets of files, folders as one table, trees, live copies and more: what the languages have as tasks
  *   part.c     a smaller file with some pages, pages of another file
  *   places.c   what the hub knows about all files              term.c     Term (37): vcol tui in a terminal of its own */
 typedef struct {
@@ -48,7 +49,7 @@ static int wu_words(const WuAsk *q, WJBuf *w, const char *drop, const char *refu
 }
 
 /* ---- files on the disk */
-enum { WU_THERE, WU_NEW, WU_OVER, WU_DIR, WU_DIR_NEW };               /* a file that is there; a new one; also in the place of one that is no Vcol file; a folder; one that need not be there */
+enum { WU_THERE, WU_NEW, WU_OVER, WU_ANY, WU_KEY, WU_KEY_NEW, WU_DIR, WU_DIR_NEW, WU_DIR_SOME, WU_DIR_WAY };               /* a file that is there; a new one; also in the place of one that is no Vcol file; one that the engine looks for itself; a file with keys, a new one: they are never shown; a folder, one that need not be there: the rights are those on all of it; both again where a right on something in it is enough, because each file is looked at, or the folder is only on the way */
 static int wu_file(const WuAsk *q, uint64_t folder, const char *rel, uint32_t need, int how, char **path) {
     V9Stat st; uint32_t whole = 0; int rc; *path = NULL; const int dir = how >= WU_DIR;
     if (folder >= WAP_FAR) return vu_fail(WU_ERR(q), VU_E_UNSUPPORTED, "files on servers are not opened this way: get the file first");
@@ -56,13 +57,13 @@ static int wu_file(const WuAsk *q, uint64_t folder, const char *rel, uint32_t ne
     if (!rel) rel = "";
     if ((rc = vso_path(q->a->folder[folder].root, rel, strlen(rel), 1, path, WU_ERR(q)))) return rc;
     const int is = !v9_stat(*path, &st);
-    if ((*rel && !wap_viewable(wap_tail(rel))) || strstr(rel, ".take-")) rc = vu_fail(WU_ERR(q), VU_E_PERM, "this file is not shown here");
+    if ((*rel && !wap_viewable(wap_tail(rel)) && !((how == WU_KEY || how == WU_KEY_NEW) && wap_ends(rel, ".key"))) || strstr(rel, ".take-")) rc = vu_fail(WU_ERR(q), VU_E_PERM, "this file is not shown here");
     else if (is && (dir ? !V9_ISDIR(st.st_mode) : !V9_ISREG(st.st_mode))) rc = vu_fail(WU_ERR(q), VU_E_ARG, dir ? "%s: this is no folder" : "%s: this is no file", rel);
-    else if (!is && (how == WU_THERE || how == WU_DIR)) rc = vu_fail(WU_ERR(q), VU_E_NOTFOUND, "%s is not there", rel);
-    else if (is && (how == WU_NEW || (how == WU_OVER && (wap_of_vcol(wap_tail(rel)) || vu_is_vcol(*path) == 1)))) rc = vu_fail(WU_ERR(q), VU_E_EXISTS, "%s is there already", rel);
+    else if (!is && (how == WU_THERE || how == WU_KEY || how == WU_DIR || how == WU_DIR_SOME)) rc = vu_fail(WU_ERR(q), VU_E_NOTFOUND, "%s is not there", rel);
+    else if (is && (how == WU_NEW || how == WU_KEY_NEW || (how == WU_OVER && (wap_of_vcol(wap_tail(rel)) || vu_is_vcol(*path) == 1)))) rc = vu_fail(WU_ERR(q), VU_E_EXISTS, "%s is there already", rel);
     else if (q->text) {
         if (is && how == WU_OVER) need |= RG_DROP;
-        (void)rg_text_on(q->text, *path, dir, &whole);
+        const uint32_t any = rg_text_on(q->text, *path, dir, &whole); if (how >= WU_DIR_SOME) whole = any;
         if ((whole & need) != need) rc = vu_fail(WU_ERR(q), VU_E_PERM, "this user has no right for that on %s as a whole", *rel ? rel : "the folder");
     }
     if (!rc && is && !dir && q->a->o->users) rc = vuc_guard(q->a->o->users, *path, 0, WU_ERR(q));
@@ -149,6 +150,7 @@ static int wu_split(const WuAsk *q, const char *inside, uint64_t *version, const
 #include "doubt.c"
 #include "part.c"
 #include "places.c"
+#include "tool.c"
 #include "term.c"
 
 /* ---- settings, packages, rights of a file: the engine does it all */
@@ -218,8 +220,9 @@ static int wu_read(PbIn r, WuAsk *q) {
 /* which questions take long: they have a thread of their own, so that nobody who only looks waits for them */
 static int wu_long(PbIn r) {
     static const char *const many = " check tidy test clean repack pack unpack join alike verify rebuild purge squash complete export import copy part out mend merge revert finish bring bring_table bring_files count proof take check_table cell_out cell_put database commit init below find fetch hold let ";
-    int yes = 0; while (pb_next(&r)) if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; yes = w && wu_in(many, w); free(w); wj_free(&d); }
-    return yes;
+    int yes = 0; char *of = NULL;
+    while (pb_next(&r)) if (r.f == 1 && r.w == 2) { free(of); of = wap_text(&r); } else if (r.f == 4 && r.w == 2) { WJDoc d; wj_init(&d); const int64_t x = wj_parse(&d, r.s, r.v); char *w = x >= 0 && d.node[x].t == WJ_OBJ ? vj_dup(&d, ov_get(&d, x, "do")) : NULL; const WuTool *t = of && w && wt_of(of, NULL) ? wt_of(of, w) : NULL; yes = of && wt_of(of, NULL) ? t && (t->flags & WT_LONG) : w && wu_in(many, w); free(w); wj_free(&d); }
+    free(of); return yes;
 }
 static int wu_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64_t *value, WJBuf *out, char *err, size_t errlen) {
     static const struct { const char *of; int (*does)(WuAsk *q, WJBuf *out); } does[] = {
@@ -230,8 +233,9 @@ static int wu_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64
     if (!rc) {
         size_t k = 0; while (k < sizeof does / sizeof *does && strcmp(does[k].of, q.of)) k++;
         V9Work w = {stop, wu_tell, &q}, *was = v9_work; v9_work = &w;
-        rc = k < sizeof does / sizeof *does ? does[k].does(&q, out) : vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this service knows no such use", q.of);
-        v9_work = was; whb_lend(&q, NULL);
+        const vcol_span span = vcol_trace_start_span(k < sizeof does / sizeof *does ? does[k].of : wt_of(q.of, NULL) ? "tool" : "unknown");      /* a name of ours, no text of a page */
+        rc = k < sizeof does / sizeof *does ? does[k].does(&q, out) : wt_of(q.of, NULL) ? wu_tool(&q, out) : vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: this service knows no such use", q.of);
+        vcol_trace_end_span(&span); v9_work = was; whb_lend(&q, NULL);
     }
     if (!rc && q.bytes) {
         const uint64_t all = out->n; uint64_t at = 0; *value = (int64_t)all;

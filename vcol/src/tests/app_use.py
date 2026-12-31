@@ -785,6 +785,22 @@ def users(d):                            # with a file of users: nobody gets by 
     seen = Use(r, "places", "")("files")["files"]
     assert [sorted(f) for f in seen] == [sorted(["folder", "path", "what", "size", "mtime", "versions", "changed"])] and seen[0]["path"] == "b.vcol", seen
     assert Use(r, "places", "")("find", text="zebra")["hits"] == []
+    Use(q, "seal", "own/k.key")("keygen", to="own/k.pub")
+    Use(q, "archive", "own/z.vcol")("pack", to="own")                  # a right on something in a folder is none on the whole of it
+    Use(q, "archive", "own/z.vcol")("unpack", to="own/again")
+    Use(q, "file", "own/new/deep/x.txt")("write", data=b"x", folders=True)
+    assert {x["path"] for x in Use(q, "file", "")("below")} >= {"a.vcol", "own/mine.txt"} and not [x for x in Use(q, "file", "")("below") if x["path"].startswith(("b.vcol", "closed"))]
+    Use(q, "package", "own/copy.vcol")("pack", to="own/p.pkg.vcol")
+    for of, path, do, k in [("seal", "a.vcol", "seal", {"key": {"path": "own/k.key"}}), ("seal", "b.vcol", "info", {}), ("seal", "closed/k.key", "keygen", {"to": "own/z.pub"}), ("about", "b.vcol", "schema", {}), ("about", "a.vcol", "compare", {"to": "b.vcol"}),
+                            ("about", "a.vcol", "split", {"to": "closed/p", "rows": 1}), ("folder", "", "files", {}), ("folder", "closed", "list", {}), ("many", "", "count", {}), ("age", "", "tidy", {"rules": []}), ("set", "closed/x.ptn.lku", "create", {}),
+                            ("copies", "a.vcol", "promote", {}), ("addons", "", "list", {}), ("seal", "a.vcol", "forget", {}), ("archive", "own/all.vcol", "pack", {"to": ""}),
+                            ("package", "", "pack", {"to": "own/all.pkg.vcol"}), ("archive", "own/z.vcol", "unpack", {"to": ""}), ("package", "own/p.pkg.vcol", "unpack", {"to": ""})]:
+        try:
+            r = Use(q, of, path)(do, **k)
+        except Fail as e:
+            assert e.code == -4, (of, do, str(e))
+        else:
+            raise AssertionError("%s %s %s: it went through: %s" % (of, path, do, r))
     s.end()
 
 
@@ -891,6 +907,88 @@ def places(d):                           # what the hub asks: all files together
     s.end()
 
 
+def tools(d):                            # seals, keys, sets, folders as one table and the rest of use/tool.c; no secret comes back
+    s, p, at = begin(d)
+    fails(-1, lambda: Use(p, "seal", "../k.key")("keygen", to="k.pub"))
+    r = Use(p, "seal", "k.key")("keygen", to="k.pub", password="open sesame")
+    assert set(r) == {"fingerprint"} and "sesame" not in json.dumps(r), r
+    refused(Use(p, "seal", "k.key"), "keygen", to="k2.pub")              # never over one that is there
+    refused(Use(p, "seal", "k.txt"), "keygen", to="k2.pub")              # its name would not hide it
+    refused(Use(p, "file", "k.key"), "read")
+    can = {x["do"]: x for x in Use(p, "seal")("can")}
+    assert can["seal"] == {"do": "seal", "changes": True, "long": True} and not can["info"]["changes"], can
+    put(at("a.csv"), b"id,x\n" + b"".join(b"%d,v%d\n" % (k, k) for k in range(100)))
+    assert run_(["import", at("a.csv"), at("a.vcol")]).returncode == 0
+    was = open(at("a.vcol"), "rb").read()
+    a, pub, key = Use(p, "seal", "a.vcol"), {"path": "k.pub"}, {"path": "k.key", "password": "open sesame"}
+    refused(a, "seal", key=[key], out=at("x"))
+    refused(a, "seal", key=at("k.key"))                                  # a whole path is no name here
+    a("seal", key=[key])
+    i = a("info")
+    assert i["number"] >= 1, i
+    assert a("check", key=key), i
+    refused(a, "check", key={"path": "k.key", "password": "wrong"})
+    a("unseal", key=key)
+    assert Use(p, "about", "a.vcol")("schema")["columns"][0]["name"] == "id"
+    # a signature
+    Use(p, "sign", "s.key")("keygen", to="s.pub")
+    sign = Use(p, "sign", "a.vcol")
+    assert sign("sign", to="a.sig", key={"path": "s.key"}) == {"signature": "a.sig"}
+    assert sign("check", to="a.sig", key={"path": "s.pub"})["ok"]
+    shutil.copy(at("a.vcol"), at("b.vcol"))
+    assert run_(["append", at("b.vcol"), at("a.vcol")]).returncode == 0
+    refused(Use(p, "sign", "b.vcol"), "check", to="a.sig", key={"path": "s.pub"})
+    # a set of files
+    os.mkdir(at("sets"))
+    z = Use(p, "set", "sets/all.ptn.lku")
+    assert z("write", to="a.vcol", table="t", split={"by": "rows", "rows": 30})["rows"] == 100
+    l = z("list")
+    assert l["tables"][0]["rows"] == 100 and len(l["files"]) == 4 and d not in json.dumps(l), l
+    assert [r["id"] for r in z("read", table="t", start=98, count=5)["data"]] == [98, 99]
+    z("append", table="t", rows=[{"id": 100, "x": "new"}])
+    assert z("delete", table="t", ids=[0]) == {"rows": 1}
+    assert z("export", to="out.vcol", table="t") == {"rows": 100}
+    z("pack", files=[{"path": "a.vcol", "name": "second"}])
+    assert [t["name"] for t in z("list")["tables"]] == ["t", "second"]
+    refused(z, "pack", files=[at("a.vcol")])
+    refused(Use(p, "set", "a.vcol"), "list")
+    # a folder as one table
+    os.mkdir(at("ds"))
+    for n in "ab":
+        shutil.copy(at("a.vcol"), at("ds/%s.vcol" % n))
+    f = Use(p, "folder", "ds")
+    f("add", files=["a.vcol", "b.vcol"])
+    assert sum(x["rows"] for x in f("list")["files"]) == 200
+    refused(f, "add", files=["../a.vcol"])
+    f("compact")
+    assert len(f("list")["files"]) == 1
+    m = Use(p, "many", "")("verify", pattern="*.vcol")
+    assert m["bad"] == 0 and m["good"] >= 3 and "a.vcol" in {x["path"] for x in m["files"]}, m
+    os.utime(at("out.vcol"), (1e9, 1e9))
+    os.mkdir(at("old"))
+    t = Use(p, "age", "")
+    rule = {"files": "out.vcol", "days": 30, "then": "move", "to": {"path": "old"}}
+    assert [x["path"] for x in t("tidy", rules=[rule])["files"]] == ["out.vcol"] and os.path.exists(at("out.vcol"))
+    t("tidy", rules=[rule], apply=True)
+    assert os.path.exists(at("old/out.vcol")) and not os.path.exists(at("out.vcol"))
+    refused(t, "tidy", rules=[{**rule, "to": d}])
+    # about a table; trees, graphs
+    b = Use(p, "about", "a.vcol")
+    assert b("check")["ok"] and b("split", to="part", rows=60) == {"parts": 2} and os.path.exists(at("part-00001.vcol"))
+    refused(b, "split", to="part", rows=60)
+    assert b("compare", to="part-00000.vcol") is not None
+    put(at("g.graphml"), b'<graphml><graph edgedefault="directed"><node id="a"/><node id="b"/><edge source="a" target="b"/></graph></graphml>')
+    assert Use(p, "graphs", "g.graphml")("in", to="g.vcol")["rows"] == 1
+    col = Use(p, "about", "g.vcol")("schema")["columns"][0]["name"]
+    assert len(Use(p, "tree", "g.vcol")("graph", column=col, row=0)["edges"]) == 1
+    Use(p, "graphs", "g.vcol")("out", to="g2.graphml")
+    assert os.path.exists(at("g2.graphml"))
+    assert Use(p, "addons")("list") is not None
+    fails(-14, lambda: Use(p, "seal", "a.vcol")("melt"))
+    assert not [n for n in os.listdir(at("")) if n.endswith((".tmp", ".new"))]
+    s.end()
+
+
 def terminal(d):                         # vcol tui in a page
     s, p, at = begin(d)
     put(at("a.csv"), b"n,name\n1,ann\n")
@@ -956,7 +1054,7 @@ def inside_of(at):
     return at("")
 
 
-TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, terminal)}
+TESTS = {f.__name__: f for f in (files, archives, disks, versions, back, tables, flows, doubts, pages_of, beside, users, places, tools, terminal)}
 if __name__ == "__main__":
     bad = 0
     for name in sys.argv[2:] or TESTS:

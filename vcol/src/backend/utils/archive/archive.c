@@ -16,7 +16,7 @@
 typedef int vac_archive_part_of_vcol_c;
 #else
 #include "archive.h"
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/xattr.h>
 #endif
 

@@ -174,7 +174,7 @@ static int c_safe(const CArgs *a, CSafe *x) {
     memset(x, 0, sizeof *x);
     x->untrusted = c_has(a, "untrusted"); x->sealed = secret != NULL;
     if (!x->untrusted && (c_has(a, "seal-trust") || c_has(a, "seal-set"))) return c_usage("--seal-trust and --seal-set belong to --untrusted");
-    if (key && !x->untrusted) return c_usage("--key belongs to --untrusted. For a signature in a file of its own there is vcol check");
+    if (key && !x->untrusted && strcmp(a->cmd->name, "net")) return c_usage("--key belongs to --untrusted. For a signature in a file of its own there is vcol check");
     if ((x->sealed || x->untrusted) && c_has(a, "at")) return c_usage("--at does not go with --untrusted or --secret-file");
     if (secret) { int rc = c_secret(secret, x->sec); if (rc) return rc; x->o.secret = x->sec; }
     if (key) { const char *p = c_path(key); x->key = c_dup(p, strlen(p)); x->keys[0] = x->key; x->o.keys = x->keys; x->o.nkeys = 1; }

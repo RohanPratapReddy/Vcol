@@ -130,11 +130,21 @@ A folder of files as one table with its states.
 vcol dataset FOLDER [WHAT ...]
 ```
 
-list, add FILE..., remove FILE..., compact, vacuum. Files are named from FOLDER on.
+list, read, add FILE..., remove FILE..., compact, vacuum, files. Files are named from FOLDER on.
+
+```text
+vcol dataset logs files -w "day >= 2026-12-01"      files below folders such as day=2026-12-30, by these names alone
+vcol dataset sales read -w "price >= 10" --sort "day desc, id" --rows 20      row: its number in the whole dataset
+```
 
 | Option | Meaning |
 |---|---|
-| `--at STATE` | list: an older state |
+| `--at STATE` | list, read: an older state |
+| `-c, --columns A,B` | only these columns |
+| `-w, --where CONDITION` | only these rows: "price >= 10 and state = 'new'" |
+| `--sort A,B` | in the order of these columns: "name, price desc" |
+| `--skip N` | read: not the first N rows |
+| `--rows N` | read: at most N rows (1000) |
 | `--id NAME` | add: a delivery that counts only once |
 | `--digest` | add: with the SHA-256 of the files |
 | `--size BYTES` | compact: up to this size, like 256M |
@@ -264,6 +274,7 @@ vcol net get    host sales.vcol                     the file comes here, or to -
 vcol net sql    host shop.vcol "select count(*) from orders"      runs there
 vcol net work   host '{"op":"append","path":"sales.vcol","rows":[{"id":7}]}'      any task of vcol work that touches files there only
 vcol net follow host shop.vcol copy.vcol two        a live copy (there once: vcol replica shop.vcol init one)
+vcol net cat    host sales.vcol -c id,price -n 20   its rows, without the file: only the parts that are needed come here
 vcol net ping   host
 ```
 
@@ -282,6 +293,11 @@ The way the two sides meet is our own and was not examined by others yet: keep i
 | `--connections N` | serve: at most so many (256) |
 | `--file-size SIZE` | serve: files that are sent here are at most so large (1T) |
 | `--force` | get, put: replace the file when it exists |
+| `-t, --table [DB.]TABLE` | which table of a file with several |
+| `--db NAME` | which database of the file |
+| `-c, --columns A,B` | only these columns |
+| `-w, --where CONDITION` | only these rows: "price >= 10 and state = 'new'" |
+| `-n, --rows N` | at most N rows |
 | `--password` | ask for the password of the key |
 | `--password-file FILE` | read the password from FILE, - is standard input |
 

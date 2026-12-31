@@ -646,6 +646,36 @@ export function office(what: 'state' | 'on' | 'off' | 'kinds' | 'convert' | 'vie
 export function ffmpeg(what: string, options?: { path?: string; [key: string]: unknown }): Promise<any>;
 /** Patterns in texts, files, archives, file systems, tables and their versions. See utils/viewers/regex/regex.h */
 export function search(what: 'check' | 'find' | 'count' | 'replace', options: { pattern: string | string[]; path?: string; archive?: string; disk?: string; table?: string; on?: string; [key: string]: unknown }): Promise<any>;
+/** Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. what: 'keygen' (key, pub), 'seal' (path, key; to, level, out), 'info', 'check', 'unseal' (path, key), 'open' (path, key): a name that everything that reads takes, 'close' (seal) or 'forget'. See porting/tools/connect/connect.h */
+export function seals(what: string, options?: Record<string, unknown>): Promise<any>;
+/** The encrypted file of users: 'place', 'init', 'list', 'add', 'set', 'remove', 'check' (user, password), 'rekey', 'providers', 'provider', 'remove_provider', 'protect', 'unprotect' (path) and 'unlock' (path); all but place with key. See porting/tools/connect/connect.h */
+export function users(what: string, options?: Record<string, unknown>): Promise<any>;
+/** Live copies of a database file: 'init' (path, node), 'status', 'wait', 'promote', 'leave', 'serve' (path, socket) and 'follow' (path, node, socket) until 'stop' (replica), 'list'. See porting/tools/connect/connect.h */
+export function replica(what: string, options?: Record<string, unknown>): Promise<any>;
+/** A folder of files as one table with its states: 'list', 'read', 'add', 'remove', 'compact', 'vacuum'; 'files' below folders such as day=2026-12-30, and 'name' for such a folder. See porting/tools/connect/connect.h */
+export function folder(what: string, options?: Record<string, unknown>): Promise<any>;
+/** The file system in a .vcol file as a folder of this computer: 'open' (path, at), 'close' (mount or at), 'list'. See porting/tools/connect/connect.h */
+export function mount(what: string, options?: Record<string, unknown>): Promise<any>;
+/** A lock that runs out by itself: 'take' (path, ms), 'renew', 'check', 'drop' (lease). See porting/tools/connect/connect.h */
+export function lease(what: string, options?: Record<string, unknown>): Promise<any>;
+/** Values from task to task, first in, first out: 'new' (size), 'send' (channel, value, ms), 'receive' (channel, ms), 'close', 'free'. See porting/tools/connect/connect.h */
+export function channel(what: string, options?: Record<string, unknown>): Promise<any>;
+/** Files by their age: path, rules [{files, days, then: 'remove', 'move' (to), 'compact' or 'tell'}]; only with apply something is changed. Files of a dataset or of a set are never touched. See porting/tools/connect/connect.h */
+export function tidy(path: string, rules: { files?: string; days: number; then?: 'remove' | 'move' | 'compact' | 'tell'; to?: string }[], options?: { apply?: boolean; now_ms?: number }): Promise<{ files: { path: string; then: string; done: boolean; error: string | null }[] }>;
+/** Parts of one tree or graph of a table, without reading its whole column: 'tree', 'children', 'subtree', 'values', 'graph', 'near', 'touching'; path, column, row, node. See porting/tools/connect/connect.h */
+export function nodes(what: string, options?: Record<string, unknown>): Promise<any>;
+/** A file on another computer, read there in place: 'open' (address, key, server, path) gives a name that everything that reads takes, until 'close' (far). See porting/tools/connect/connect.h */
+export function far(what: 'open' | 'close', options: { address?: string; key?: string; password?: string; server?: string; path?: string; far?: number }): Promise<any>;
+/** A state machine in a cell, what its definition says; nothing is run: 'next' (path, column, row, state; event, value or waited_ms) or 'doubts'. See porting/tools/connect/parts.h */
+export function machine(what: string, options?: Record<string, unknown>): Promise<any>;
+/** Trees and graphs of other programs: 'in' (from, path), 'out' (path, to), 'of' (edges, nodes, path): a graph from tables, 'tree' (parents, path). Nothing in such a file is run. See porting/tools/connect/parts.h */
+export function graphs(what: string, options?: Record<string, unknown>): Promise<any>;
+/** About a table or a file: 'schema', 'personal', 'compare' (with), 'check' (schema), 'advice', 'note', 'set_note', 'undo', 'split' (to, rows), 'domain', 'phone', 'yaml', 'keygen' (key, pub), 'crash' (to), 'crash_off'. See porting/tools/connect/parts.h */
+export function about(what: string, options?: Record<string, unknown>): Promise<any>;
+/** The add-ons that the user has: 'list', 'table', 'test', 'off', 'remove' (name) or 'run' (name, operation, path). Only the program vcol takes one in or switches it on. See porting/tools/connect/parts.h */
+/** see porting/tools/connect/parts.h */
+export function files(what: 'check' | 'verify' | 'digest' | 'count', options: { paths?: string[]; path?: string; pattern?: string }): Promise<{ good: number; bad: number; files: { path: string; error: string | null; sha256?: string; bytes?: number; rows?: number }[] }>;
+export function addon(what: string, options?: Record<string, unknown>): Promise<any>;
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 export function excel(what: 'sheets' | 'import' | 'export', options: object): Promise<any>;
 export type PartitionSplit = { by?: 'rows'; rows?: number; files?: number } | { by: 'sizes'; sizes: number[] } | { by: 'shuffle'; files: number; seed?: number }

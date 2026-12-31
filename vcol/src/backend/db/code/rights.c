@@ -171,10 +171,14 @@ static int rg_rule_is(const RgRule *r, const char *path, int folder) {
     if (n > 1 && !strcmp(r->file + n - 2, "/*") && (!strncmp(r->file, path, n - 1) || (folder && m == n - 2 && !strncmp(r->file, path, m)))) return 1;
     return folder ? !strncmp(r->file, path, m) && r->file[m] == '/' : !strcmp(r->file, path);
 }
+static int rg_rule_all(const RgRule *r, const char *path) {            /* a folder: is the rule about everything in it, and not only about something? */
+    const size_t n = r->file ? strlen(r->file) : 0, m = strlen(path);
+    return !r->file || !strcmp(r->file, "*") || (n > 1 && !strcmp(r->file + n - 2, "/*") && (!strncmp(r->file, path, n - 1) || (m == n - 2 && !strncmp(r->file, path, m))));
+}
 /* all rights that the text gives on anything of this file or folder; *whole: those on all of it */
 static uint32_t rg_text_on(const char *text, const char *path, int folder, uint32_t *whole) {
     RgRule r; char e[300]; uint32_t any = 0; int k; if (whole) *whole = 0;
-    while ((k = rg_rule(&text, &r, e, sizeof e)) > 0) { if (rg_rule_is(&r, path, folder)) { any |= r.bits; if (whole && !r.db) *whole |= r.bits; } rg_rule_free(&r); }
+    while ((k = rg_rule(&text, &r, e, sizeof e)) > 0) { if (rg_rule_is(&r, path, folder)) { any |= r.bits; if (whole && !r.db && (!folder || rg_rule_all(&r, path))) *whole |= r.bits; } rg_rule_free(&r); }
     rg_rule_free(&r); return k < 0 ? (whole ? *whole = 0 : 0) : any & (RG_ALL | RG_GRANT);
 }
 static void rg_cap_name(RgCap *c, const char *name) { free(c->name); c->name = v9_strdup(name); }      /* before anybody else holds it */

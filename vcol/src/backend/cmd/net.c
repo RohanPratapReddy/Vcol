@@ -80,7 +80,7 @@ static int c_net_result(const WJBuf *b) {                              /* of a t
 }
 static int c_net(CArgs *a) {
     static const struct { const char *name; uint32_t least, most; const char *use; } sub[] = {{"ping", 1, 1, "ADDRESS"}, {"ls", 1, 2, "ADDRESS [FOLDER]"}, {"stat", 2, 2, "ADDRESS PATH"}, {"get", 2, 3, "ADDRESS PATH [HERE]"},
-        {"put", 2, 3, "ADDRESS HERE [PATH]"}, {"sql", 3, 3, "ADDRESS PATH COMMAND"}, {"work", 2, 2, "ADDRESS TASK"}, {"follow", 4, 4, "ADDRESS PATH COPY NODE"}};
+        {"put", 2, 3, "ADDRESS HERE [PATH]"}, {"sql", 3, 3, "ADDRESS PATH COMMAND"}, {"work", 2, 2, "ADDRESS TASK"}, {"follow", 4, 4, "ADDRESS PATH COPY NODE"}, {"cat", 2, 2, "ADDRESS PATH"}};
     const char *what = a->pos[0], *at = a->n > 1 ? a->pos[1] : NULL, *p = a->n > 2 ? a->pos[2] : NULL, *q = a->n > 3 ? a->pos[3] : NULL;
     const int n = (int)(sizeof sub / sizeof *sub), mode = c_has(a, "force") ? VU_REPLACE : VU_CREATE;
     char err[512] = "", fp[65], size[24];
@@ -92,7 +92,7 @@ static int c_net(CArgs *a) {
     int k = 0, r, rc;
     if (!strcmp(what, "serve")) return c_net_serve(a);
     while (k < n && strcmp(sub[k].name, what)) k++;
-    if (k == n) return c_usage("'%s' is none of serve, ping, ls, stat, get, put, sql, work, follow", what);
+    if (k == n) return c_usage("'%s' is none of serve, ping, ls, stat, get, put, sql, work, follow, cat", what);
     if (a->n - 1 < sub[k].least || a->n - 1 > sub[k].most) return c_usage("vcol net %s %s", what, sub[k].use);
     if (!c_opt(a, "server")) return c_usage("--server says whom you expect there: its file NAME.pub, or its fingerprint (net serve shows it)");
     if ((r = vso_who(strlen(c_opt(a, "server")) == 64 ? c_opt(a, "server") : c_path(c_opt(a, "server")), fp, err, sizeof err))) return c_say(r, "%s", err);
@@ -116,7 +116,15 @@ static int c_net(CArgs *a) {
         vso_close(c); vsl_key_free(key);
         return rc;
     }
-    if (!r) switch (k) {
+    if (k == 8 && !r) {                                                /* the rows here, and only the parts of the file that hold them over the network */
+        char *name = NULL;
+        if (!(r = vso_mount(c, p, &name, err, sizeof err))) {
+            char *real = c_dup(p, strlen(p)); CArgs one = *a; const char *pos[1] = {real}; one.pos = pos; one.n = 1;
+            c_mounts[c_nmounts++] = (CMount){real, name};
+            rc = c_rows_cmd(&one, SH_CAT);
+            c_nmounts--; char size2[24]; c_note("%s over the network", c_size(vso_moved(c), size2)); vso_unmount(name); free(real);
+        }
+    } else if (!r) switch (k) {
     case 0: if (!(r = vso_ping(c, &ms, err, sizeof err))) { c_note("%.1f ms", ms); c_put(&b, vso_about(c)); c_json_line(&b); } break;
     case 1: if (!(r = vso_list(c, p ? p : "", &b, err, sizeof err))) rc = c_net_list(a, &b); break;
     case 2: if (!(r = vso_stat(c, p, &b, err, sizeof err))) c_json_line(&b); break;

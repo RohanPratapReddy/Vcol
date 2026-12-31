@@ -5,6 +5,8 @@
 #include "../utils/viewers/linker.h"
 #include "../utils/viewers/regex/regex.h"
 #include "../utils/viewers/external/external.h"
+#include "../porting/tools/connect/connect.h"
+#include "../porting/tools/connect/parts.h"
 
 enum { WP_SQL = 1, WP_DOC, WP_READ, WP_COUNT, WP_STAT, WP_VERSIONS, WP_ROWS, WP_CALL, WP_ARCHIVE, WP_FAMILY, WP_NET, WP_KEY, WP_STEP, WP_BLOCKS, WP_EXCEL, WP_SETS, WP_TABLES, WP_HISTORY, WP_DATASET, WP_ASK, WP_FN };
 /* how: who does it. WP_CALL: wk_do_call with op, a WK_. need: P path, L its line, 2 to, f from, k key, q sql, m command, c columns, v version, d rows or from, r rows or start and count; w: it may wait */
@@ -17,11 +19,12 @@ static const WpOp wp_ops[] = {
     {"restore", WP_CALL, WK_RESTORE, "PLvw"}, {"drop_versions", WP_CALL, WK_DROP_VERSIONS, "PLvw"}, {"fec_add", WP_CALL, WK_FEC_ADD, "PLw"}, {"fec_repair", WP_CALL, WK_FEC_REPAIR, "PLw"},
     {"sign", WP_CALL, WK_SIGN, "PLkw"}, {"check_sign", WP_CALL, WK_CHECK_SIGN, "Pk"}, {"copy", WP_CALL, WK_COPY, "P2w"}, {"backup", WP_CALL, WK_DB_BACKUP, "P2w"}, {"move", WP_CALL, WK_DB_MOVE, "P2w"},
     {"import", WP_CALL, WK_DB_IMPORT, "PLfw"}, {"export", WP_CALL, WK_DB_EXPORT, "P2w"}, {"archive", WP_ARCHIVE, 0, "w"}, {"family", WP_FAMILY, 0, "Pw"},
+    {"seal", WP_ASK, 10, "w"}, {"users", WP_ASK, 11, "w"}, {"replica", WP_ASK, 12, "w"}, {"folder", WP_ASK, 13, "w"}, {"mount", WP_ASK, 14, "w"}, {"lease", WP_ASK, 15, "w"}, {"channel", WP_ASK, 16, "w"}, {"tidy", WP_ASK, 17, "w"}, {"nodes", WP_ASK, 18, ""}, {"machine", WP_ASK, 19, ""}, {"graphs", WP_ASK, 20, "w"}, {"about", WP_ASK, 21, "w"}, {"addon", WP_ASK, 22, "w"}, {"files", WP_ASK, 23, "w"},
     {"net", WP_NET, 0, "w"}
 };
 static const WpOp wp_op_fn = {"call", WP_FN, 0, "w"};               /* vcol_port_call; not among those of VCOL_WORK_START */
 #define WP_NAMES " op path database table sql params command columns start count version deep rows from to key password percent fix replace kind target tables strict " \
-    "level versioned label keep_days scope order priority first next guard as cap address server task how late proto sheet every no_names tables cut plain files append most who limit skip" AP_NAMES VP_NAMES VPQ_NAMES
+    "level versioned label keep_days scope order priority first next guard as cap address server task how late proto sheet every no_names tables cut plain files append far paths most who limit skip" AP_NAMES VP_NAMES VPQ_NAMES
 
 typedef struct WpTask {
     uint64_t id; struct WpTask *next;                                /* all of them, the newest first */
@@ -326,6 +329,8 @@ static int64_t wp_net_do(WpTask *e, char *err, size_t errlen) {      /* its opti
     n.what = lp_text(o, "do"); n.address = lp_text(o, "address"); n.key = lp_text(o, "key"); n.password = lp_text(o, "password"); n.server = lp_text(o, "server");
     n.path = lp_text(o, "path"); n.to = lp_text(o, "to"); n.from = lp_text(o, "from"); n.replace = lp_flag(o, "replace");
     if (e->data.n) { n.task = (const char *)e->data.p; n.ntask = e->data.n; }
+    if (n.what && !strcmp(n.what, "open")) return vcol_far_open(n.address, n.key, n.password, n.server, n.path, &e->out, err, errlen);
+    if (n.what && !strcmp(n.what, "close")) { const int64_t far = lp_in(o, o->x, "far", 0, 1, INT64_MAX); return far ? vcol_far_close(far, err, errlen) : vu_fail(err, errlen, VU_E_ARG, "'far' is the number that open gave"); }
     return vso_do(&n, &e->out, err, errlen);
 }
 static int64_t wp_key(WpTask *e, char *err, size_t errlen) {         /* a command for keys, from another node of a cluster (db/nosql/cluster.c) */
@@ -366,6 +371,10 @@ static int64_t wp_ask(WpTask *e, char *err, size_t errlen) {
     if (!e->data.n) return vu_fail(err, errlen, VU_E_ARG, "'command' is not given: {\"do\": ..}");
     if (e->guard || e->cap) return vu_fail(err, errlen, VU_E_PERM, "this task names files, which is not allowed here");
     wjb_put(&e->data, "", 1); e->data.n--; const char *ask = (const char *)e->data.p;
+    if (e->op->op >= 10) {
+        static int (*const calls[])(const char *, uint64_t, WJBuf *, char *, size_t) = {vcol_seal, vcol_users, vcol_replica, vcol_folder, vcol_mount, vcol_lease, vcol_channel, vcol_tidy, vcol_nodes, vcol_machine, vcol_graphs, vcol_about, vcol_addon_do, vcol_files};
+        return calls[e->op->op - 10](ask, e->data.n, &e->out, err, errlen);
+    }
     if (e->op->op == 4) return vcol_view(ask, e->data.n, &e->out, err, errlen);
     if (e->op->op == 5) return vcol_link(ask, e->data.n, &e->out, err, errlen);
     if (e->op->op == 8) return vcol_search(ask, e->data.n, &e->out, err, errlen);
@@ -376,8 +385,7 @@ static int64_t wp_excel(WpTask *e, char *err, size_t errlen) {
     if (e->excel == 1) return w5_xlsx_sheets(e->from, &e->out, err, errlen) ? vu_classify(0, err) : 0;
     return e->excel == 2 ? vdb_excel_in(e->from, e->path, &e->x, &e->out, err, errlen) : vdb_excel_out(e->path, e->c.to, &e->x, &e->out, err, errlen);
 }
-static int64_t wp_run(void *ctx, char *err, size_t errlen) {
-    WpTask *e = (WpTask *)ctx;
+static int64_t wp_one(WpTask *e, char *err, size_t errlen) {
     uint64_t n = 0;
     int rc;
     VU_ERR;
@@ -405,6 +413,13 @@ static int64_t wp_run(void *ctx, char *err, size_t errlen) {
     case WP_ROWS: return wp_rows(e, err, errlen);
     default: return wp_call(e, err, errlen);
     }
+}
+static int64_t wp_run(void *ctx, char *err, size_t errlen) {          /* a span of the trace, by the name of the task */
+    WpTask *e = (WpTask *)ctx;
+    const vcol_span s = vcol_trace_start_span(e->op->name);
+    const int64_t rc = wp_one(e, err, errlen);
+    vcol_trace_end_span(&s);
+    return rc;
 }
 static void wp_done(void *tag, int64_t rc, const char *err) {
     WpTask *e = (WpTask *)tag;
@@ -744,7 +759,7 @@ int vcol_port_work(int what, const char *options, uint64_t n, WJBuf *out, char *
         case VCOL_WORK_WAIT: case VCOL_WORK_NEXT: rc = wp_wait(id, box ? box : 1, ms, out, err, errlen); break;
         case VCOL_WORK_CANCEL: rc = wp_cancel(id, out, err, errlen); break;
         case VCOL_WORK_FORGET: rc = wp_forget(id, err, errlen); break;
-        case VCOL_WORK_END: wk_end(); ap_end(); cln_end(); break;
+        case VCOL_WORK_END: wk_end(); cn_end(); ap_end(); cln_end(); break;
         case VCOL_WORK_STATE: if (out) wk_state(out); break;
         case VCOL_WORK_LIMITS: {
             const int64_t a = lp_in(&o, o.x, "calculate", 0, 0, 64), b = lp_in(&o, o.x, "wait", 0, 0, 128), c = lp_in(&o, o.x, "bytes", 0, 0, INT64_MAX), d = lp_in(&o, o.x, "end_ms", -1, -1, INT64_MAX / 2);

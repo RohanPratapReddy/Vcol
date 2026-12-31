@@ -27,6 +27,29 @@ Reading, writing, SQL, import, export, backup, checks and packages are tasks. Th
 
 Tasks that change one file run one after the other, in the order in which they were started. All others run side by side.
 
+## Tasks for everything around a file
+
+These tasks take a `command` with a `do` in it. Python, JavaScript, Java, Go and Rust have a function of the same name for each. The words of every command are in `porting/tools/connect/connect.h` and `parts.h`.
+
+| Task | What it does |
+|---|---|
+| `seal` | makes keys, seals, checks and unseals files |
+| `users` | the file of users and sign-in at other services |
+| `replica` | live copies of a database |
+| `folder`, `tidy`, `files` | a folder as one table; files by age; checking, hashing or counting many files at once |
+| `mount` | a file system in a `.vcol` as a folder of this computer |
+| `nodes`, `graphs`, `machine` | parts of trees and graphs, other formats of them, steps of a state machine |
+| `about` | columns, rules, personal data, comparing, notes, taking a change back, crash reports |
+| `addon` | add-ons that are there already. Taking one in needs a person: `vcol addon` |
+| `lease`, `channel` | locks that run out, and values passed between tasks |
+
+```python
+vcol.files("verify", "sales")                 # every file of a folder, several at a time
+name = vcol.seals("open", "sealed.vcol", key="you.key")["name"]
+```
+
+What stays open, such as a mount or a live copy, has a number and ends with its `close` or `stop`, or with the program.
+
 ## Results
 
 ```text

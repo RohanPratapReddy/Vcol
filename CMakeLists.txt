@@ -225,6 +225,7 @@ install(FILES vcol/src/backend/logging/crash/crash.h DESTINATION ${CMAKE_INSTALL
 install(FILES vcol/src/backend/porting/tools/archive/archive.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/archive)
 install(FILES vcol/src/backend/porting/tools/fs/fs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/fs)
 install(FILES vcol/src/backend/porting/tools/logs/logs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/logs)
+install(FILES vcol/src/backend/porting/tools/connect/connect.h vcol/src/backend/porting/tools/connect/parts.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/connect)
 install(FILES vcol/src/backend/porting/tools/version/version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/porting/tools/version)
 install(FILES vcol/src/backend/workers/workport.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/workers)
 install(FILES vcol/src/backend/utils/blocks/blocks.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/utils/blocks)

@@ -26,6 +26,7 @@ Each `Ask` has a number of its own, `id`, which is not 0. `quiet` says that the 
 | Long work | `Take` and `Part` (send a file), `Work`, `Jobs`, `Follow` |
 | Other computers | `Servers`, `Server`, `Node` |
 | About a file | `History`, `Autosave` |
+| Archives, file systems, versions, seals, sets of files and more | `Use`, with `of` for the part and JSON in `ask` |
 | Users | `Users`, `UserSet`, `UserRemove` |
 
 `Query` runs commands of SQL. With `change` it goes to the thread that changes, where `BEGIN` and `COMMIT` hold; without it only reading is possible. Values from people go into `param`, never into the text.

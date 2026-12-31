@@ -936,6 +936,35 @@ const office = (what, o) => work('office', { command: { ...o, do: what } });
 const ffmpeg = (what, o) => work('ffmpeg', { command: { ...o, do: what } });
 /** Patterns in texts, files, archives, file systems, tables and their versions. See utils/viewers/regex/regex.h */
 const search = (what, o) => work('search', { command: { ...o, do: what } });
+/** Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. what: 'keygen' (key, pub), 'seal' (path, key; to, level, out), 'info', 'check', 'unseal' (path, key), 'open' (path, key): a name that everything that reads takes, 'close' (seal) or 'forget'. See porting/tools/connect/connect.h */
+const seals = (what, o) => work('seal', { command: { ...o, do: what } });
+/** The encrypted file of users: 'place', 'init', 'list', 'add', 'set', 'remove', 'check' (user, password), 'rekey', 'providers', 'provider', 'remove_provider', 'protect', 'unprotect' (path) and 'unlock' (path); all but place with key. See porting/tools/connect/connect.h */
+const users = (what, o) => work('users', { command: { ...o, do: what } });
+/** Live copies of a database file: 'init' (path, node), 'status', 'wait', 'promote', 'leave', 'serve' (path, socket) and 'follow' (path, node, socket) until 'stop' (replica), 'list'. See porting/tools/connect/connect.h */
+const replica = (what, o) => work('replica', { command: { ...o, do: what } });
+/** A folder of files as one table with its states: 'list', 'read', 'add', 'remove', 'compact', 'vacuum'; 'files' below folders such as day=2026-12-30, and 'name' for such a folder. See porting/tools/connect/connect.h */
+const folder = (what, o) => work('folder', { command: { ...o, do: what } });
+/** The file system in a .vcol file as a folder of this computer: 'open' (path, at), 'close' (mount or at), 'list'. See porting/tools/connect/connect.h */
+const mount = (what, o) => work('mount', { command: { ...o, do: what } });
+/** A lock that runs out by itself: 'take' (path, ms), 'renew', 'check', 'drop' (lease). See porting/tools/connect/connect.h */
+const lease = (what, o) => work('lease', { command: { ...o, do: what } });
+/** Values from task to task, first in, first out: 'new' (size), 'send' (channel, value, ms), 'receive' (channel, ms), 'close', 'free'. See porting/tools/connect/connect.h */
+const channel = (what, o) => work('channel', { command: { ...o, do: what } });
+/** Files by their age: path, rules [{files, days, then: 'remove', 'move' (to), 'compact' or 'tell'}]; only with apply something is changed. Files of a dataset or of a set are never touched. See porting/tools/connect/connect.h */
+const tidy = (path, rules, o) => work('tidy', { command: { ...o, path, rules } });
+/** Parts of one tree or graph of a table, without reading its whole column: 'tree', 'children', 'subtree', 'values', 'graph', 'near', 'touching'; path, column, row, node. See porting/tools/connect/connect.h */
+const nodes = (what, o) => work('nodes', { command: { ...o, do: what } });
+/** A file on another computer, read there in place: 'open' (address, key, server, path) gives a name that everything that reads takes, until 'close' (far). See porting/tools/connect/connect.h */
+const far = (what, o) => work('net', { ...o, do: what });
+/** A state machine in a cell, what its definition says; nothing is run: 'next' (path, column, row, state; event, value or waited_ms) or 'doubts'. See porting/tools/connect/parts.h */
+const machine = (what, o) => work('machine', { command: { ...o, do: what } });
+/** Trees and graphs of other programs: 'in' (from, path), 'out' (path, to), 'of' (edges, nodes, path): a graph from tables, 'tree' (parents, path). Nothing in such a file is run. See porting/tools/connect/parts.h */
+const graphs = (what, o) => work('graphs', { command: { ...o, do: what } });
+/** About a table or a file: 'schema', 'personal', 'compare' (with), 'check' (schema), 'advice', 'note', 'set_note', 'undo', 'split' (to, rows), 'domain', 'phone', 'yaml', 'keygen' (key, pub), 'crash' (to), 'crash_off'. See porting/tools/connect/parts.h */
+const about = (what, o) => work('about', { command: { ...o, do: what } });
+/** The add-ons that the user has: 'list', 'table', 'test', 'off', 'remove' (name) or 'run' (name, operation, path). Only the program vcol takes one in or switches it on. See porting/tools/connect/parts.h */
+const files = (what, o) => work('files', { command: { ...o, do: what } });
+const addon = (what, o) => work('addon', { command: { ...o, do: what } });
 /** Workbooks of Excel. what: 'sheets' (from), 'import' (from, path; sheet, table, database, every, noNames) or 'export' (path, to; tables, columns, count, database, cut, replace) */
 const excel = (what, o) => work('excel', { ...o, do: what });
 /** The tables of one plain file. what: 'list', 'add' (table; rows or from), 'drop' (table), 'rename' (table, to), 'pack' (files; append, replace) or 'unpack' (to; tables, replace).
@@ -1093,5 +1122,5 @@ module.exports = {
   fecAdd, fecAddSync, fecVerify, fecVerifySync, fecRepair, fecRepairSync, keygen, keygenSync, sign, signSync, checkSignature, checkSignatureSync,
   signInside, signInsideSync, signRemove, signRemoveSync, seal, sealSync, unseal, unsealSync,
   importDump, importDumpSync, exportDump, exportDumpSync, backup, backupSync, isDatabase, isDatabaseSync,
-  log, audit, work, blocks, dataset, config, pack, nested, autosave, view, link, office, ffmpeg, search, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
+  log, audit, work, blocks, dataset, config, pack, nested, autosave, view, link, office, ffmpeg, search, seals, users, replica, folder, mount, lease, channel, tidy, nodes, far, machine, graphs, about, files, addon, excel, tables, history, partitions, permissions, permissionsSync, setPermissions, setPermissionsSync, version, capabilities, formatName, tableAddress,
 };

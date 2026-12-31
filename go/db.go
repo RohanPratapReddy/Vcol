@@ -301,7 +301,9 @@ func (d *Db) ImportPrograms(text string, revision int64) error {
 }
 
 // ChangeRights takes GRANT and REVOKE commands, one after the other as one change: all of them, or none.
-func (d *Db) ChangeRights(text string, revision int64) error { return d.code(C.VDB_DO_CODE_RIGHTS, text, revision) }
+func (d *Db) ChangeRights(text string, revision int64) error {
+	return d.code(C.VDB_DO_CODE_RIGHTS, text, revision)
+}
 
 func (d *Db) code(what C.int, a string, revision int64) error {
 	var b *string

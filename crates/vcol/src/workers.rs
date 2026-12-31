@@ -237,6 +237,79 @@ pub fn ffmpeg(command: &str) -> Result<String> {
 pub fn search(command: &str) -> Result<String> {
     start(&format!("{{\"op\":\"search\",\"command\":{command}}}"))?.wait()
 }
+/// Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. what: `keygen` (key, pub), `seal` (path, key; to, level, out), `info`, `check`, `unseal`
+/// (path, key), `open` (path, key): a name that everything that reads takes, `close` (seal) or `forget`. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn seals(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"seal\",\"command\":{command}}}"))?.wait()
+}
+/// The encrypted file of users: `place`, `init`, `list`, `add`, `set`, `remove`, `check` (user, password), `rekey`, `providers`, `provider`, `remove_provider`, `protect`,
+/// `unprotect` (path) and `unlock` (path); all but place with key. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn users(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"users\",\"command\":{command}}}"))?.wait()
+}
+/// Live copies of a database file: `init` (path, node), `status`, `wait`, `promote`, `leave`, `serve` (path, socket) and `follow` (path, node, socket) until `stop`
+/// (replica), `list`. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn replica(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"replica\",\"command\":{command}}}"))?.wait()
+}
+/// A folder of files as one table with its states: `list`, `read`, `add`, `remove`, `compact`, `vacuum`; `files` below folders such as day=2026-12-30, and `name` for such a
+/// folder. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn folder(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"folder\",\"command\":{command}}}"))?.wait()
+}
+/// The file system in a .vcol file as a folder of this computer: `open` (path, at), `close` (mount or at), `list`. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn mount(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"mount\",\"command\":{command}}}"))?.wait()
+}
+/// A lock that runs out by itself: `take` (path, ms), `renew`, `check`, `drop` (lease). Commands and answers: `porting/tools/connect/connect.h`.
+pub fn lease(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"lease\",\"command\":{command}}}"))?.wait()
+}
+/// Values from task to task, first in, first out: `new` (size), `send` (channel, value, ms), `receive` (channel, ms), `close`, `free`. Commands and answers:
+/// `porting/tools/connect/connect.h`.
+pub fn channel(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"channel\",\"command\":{command}}}"))?.wait()
+}
+/// Files by their age: path, rules [{files, days, then: `remove`, `move` (to), `compact` or `tell`}]; only with apply something is changed. Files of a dataset or of a set
+/// are never touched. Commands and answers: `porting/tools/connect/connect.h`.
+pub fn tidy(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"tidy\",\"command\":{command}}}"))?.wait()
+}
+/// Parts of one tree or graph of a table, without reading its whole column: `tree`, `children`, `subtree`, `values`, `graph`, `near`, `touching`; path, column, row, node.
+/// Commands and answers: `porting/tools/connect/connect.h`.
+pub fn nodes(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"nodes\",\"command\":{command}}}"))?.wait()
+}
+/// A file on another computer, read there in place: `open` (address, key, server, path) gives a name that everything that reads takes, until `close` (far). Commands and
+/// answers: `porting/tools/connect/connect.h`.
+pub fn far(options: &str) -> Result<String> {
+    let inside = options.trim().strip_prefix('{').ok_or_else(|| DbError { code: -1, message: "the options have to be a JSON object".to_string() })?;
+    start(&format!("{{\"op\":\"net\",{inside}"))?.wait()
+}
+/// A state machine in a cell, what its definition says; nothing is run: `next` (path, column, row, state; event, value or waited_ms) or `doubts`. Commands and answers:
+/// `porting/tools/connect/parts.h`.
+pub fn machine(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"machine\",\"command\":{command}}}"))?.wait()
+}
+/// Trees and graphs of other programs: `in` (from, path), `out` (path, to), `of` (edges, nodes, path): a graph from tables, `tree` (parents, path). Nothing in such a file is
+/// run. Commands and answers: `porting/tools/connect/parts.h`.
+pub fn graphs(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"graphs\",\"command\":{command}}}"))?.wait()
+}
+/// About a table or a file: `schema`, `personal`, `compare` (with), `check` (schema), `advice`, `note`, `set_note`, `undo`, `split` (to, rows), `domain`, `phone`, `yaml`,
+/// `keygen` (key, pub), `crash` (to), `crash_off`. Commands and answers: `porting/tools/connect/parts.h`.
+pub fn about(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"about\",\"command\":{command}}}"))?.wait()
+}
+/// The add-ons that the user has: `list`, `table`, `test`, `off`, `remove` (name) or `run` (name, operation, path). Only the program vcol takes one in or switches it on.
+/// Commands and answers: `porting/tools/connect/parts.h`.
+pub fn addon(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"addon\",\"command\":{command}}}"))?.wait()
+}
+/// Many files at the same time: "check", "verify", "digest" or "count"; paths, or path (a folder) with pattern. Commands and answers: `porting/tools/connect/parts.h`.
+pub fn files(command: &str) -> Result<String> {
+    start(&format!("{{\"op\":\"files\",\"command\":{command}}}"))?.wait()
+}
 /// Workbooks of Excel. `options`: a JSON object with `"do"`: `"sheets"` (from), `"import"` (from, path; sheet, table, database, every, no_names) or `"export"` (path, to; tables, columns, count,
 /// database, cut, replace).
 pub fn excel(options: &str) -> Result<String> {

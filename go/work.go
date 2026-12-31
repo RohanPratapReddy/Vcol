@@ -209,6 +209,94 @@ func Search(ctx context.Context, command map[string]any) (json.RawMessage, error
 	return asked(ctx, "search", map[string]any{"command": command})
 }
 
+// Seals: Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. what: "keygen" (key, pub), "seal" (path, key; to, level, out), "info", "check",
+// "unseal" (path, key), "open" (path, key): a name that everything that reads takes, "close" (seal) or "forget". Commands and answers: porting/tools/connect/connect.h.
+func Seals(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "seal", map[string]any{"command": command})
+}
+
+// Users: The encrypted file of users: "place", "init", "list", "add", "set", "remove", "check" (user, password), "rekey", "providers", "provider", "remove_provider",
+// "protect", "unprotect" (path) and "unlock" (path); all but place with key. Commands and answers: porting/tools/connect/connect.h.
+func Users(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "users", map[string]any{"command": command})
+}
+
+// Replica: Live copies of a database file: "init" (path, node), "status", "wait", "promote", "leave", "serve" (path, socket) and "follow" (path, node, socket) until "stop"
+// (replica), "list". Commands and answers: porting/tools/connect/connect.h.
+func Replica(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "replica", map[string]any{"command": command})
+}
+
+// Folder: A folder of files as one table with its states: "list", "read", "add", "remove", "compact", "vacuum"; "files" below folders such as day=2026-12-30, and "name" for
+// such a folder. Commands and answers: porting/tools/connect/connect.h.
+func Folder(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "folder", map[string]any{"command": command})
+}
+
+// Mount: The file system in a .vcol file as a folder of this computer: "open" (path, at), "close" (mount or at), "list". Commands and answers:
+// porting/tools/connect/connect.h.
+func Mount(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "mount", map[string]any{"command": command})
+}
+
+// Lease: A lock that runs out by itself: "take" (path, ms), "renew", "check", "drop" (lease). Commands and answers: porting/tools/connect/connect.h.
+func Lease(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "lease", map[string]any{"command": command})
+}
+
+// Channel: Values from task to task, first in, first out: "new" (size), "send" (channel, value, ms), "receive" (channel, ms), "close", "free". Commands and answers:
+// porting/tools/connect/connect.h.
+func Channel(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "channel", map[string]any{"command": command})
+}
+
+// Tidy: Files by their age: path, rules [{files, days, then: "remove", "move" (to), "compact" or "tell"}]; only with apply something is changed. Files of a dataset or of a
+// set are never touched. Commands and answers: porting/tools/connect/connect.h.
+func Tidy(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "tidy", map[string]any{"command": command})
+}
+
+// Nodes: Parts of one tree or graph of a table, without reading its whole column: "tree", "children", "subtree", "values", "graph", "near", "touching"; path, column, row,
+// node. Commands and answers: porting/tools/connect/connect.h.
+func Nodes(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "nodes", map[string]any{"command": command})
+}
+
+// Far: A file on another computer, read there in place: "open" (address, key, server, path) gives a name that everything that reads takes, until "close" (far). Commands and
+// answers: porting/tools/connect/connect.h.
+func Far(ctx context.Context, options map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "net", options)
+}
+
+// Machine: A state machine in a cell, what its definition says; nothing is run: "next" (path, column, row, state; event, value or waited_ms) or "doubts". Commands and
+// answers: porting/tools/connect/parts.h.
+func Machine(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "machine", map[string]any{"command": command})
+}
+
+// Graphs: Trees and graphs of other programs: "in" (from, path), "out" (path, to), "of" (edges, nodes, path): a graph from tables, "tree" (parents, path). Nothing in such a
+// file is run. Commands and answers: porting/tools/connect/parts.h.
+func Graphs(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "graphs", map[string]any{"command": command})
+}
+
+// About: About a table or a file: "schema", "personal", "compare" (with), "check" (schema), "advice", "note", "set_note", "undo", "split" (to, rows), "domain", "phone",
+// "yaml", "keygen" (key, pub), "crash" (to), "crash_off". Commands and answers: porting/tools/connect/parts.h.
+func About(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "about", map[string]any{"command": command})
+}
+
+// Addon: The add-ons that the user has: "list", "table", "test", "off", "remove" (name) or "run" (name, operation, path). Only the program vcol takes one in or switches it
+// on. Commands and answers: porting/tools/connect/parts.h.
+func Addon(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "addon", map[string]any{"command": command})
+}
+
+// Files: many files at the same time: "check", "verify", "digest" or "count"; paths, or path (a folder) with pattern. Commands and answers: porting/tools/connect/parts.h.
+func Files(ctx context.Context, command map[string]any) (json.RawMessage, error) {
+	return asked(ctx, "files", map[string]any{"command": command})
+}
+
 func asked(ctx context.Context, op string, options map[string]any) (json.RawMessage, error) {
 	t, err := Work(op, options)
 	if err != nil {

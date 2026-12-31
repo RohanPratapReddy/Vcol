@@ -18,6 +18,7 @@ Change tables and files.
 | [`merge`](#vcol-merge) | one file with the rows of several |
 | [`split`](#vcol-split) | several files with N rows each |
 | [`touch`](#vcol-touch) | the time of a file becomes now |
+| [`tidy`](#vcol-tidy) | remove, move or compact files by their age |
 
 ## `vcol append`
 
@@ -218,6 +219,28 @@ The time of a file becomes now.
 ```text
 vcol touch FILE...
 ```
+
+## `vcol tidy`
+
+Remove, move or compact files by their age.
+
+```text
+vcol tidy FOLDER [PATTERN]
+```
+
+Without --remove, --move or --compact it only lists them; without --yes nothing is changed. Files of a dataset, of partitions or of versions are never touched.
+
+```text
+vcol tidy logs "*.vcol" --days 30 --move old --yes
+```
+
+| Option | Meaning |
+|---|---|
+| `--days N` | older than so many days, by the time of the last change |
+| `--remove` | delete them |
+| `--move FOLDER` | move them there, with their folders |
+| `--compact` | write their changes into the columns |
+| `--dry-run` | only say what would happen |
 
 ---
 

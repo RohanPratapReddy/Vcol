@@ -141,7 +141,7 @@ static int wu_files(WuAsk *q, WJBuf *out) {
             rc = q->folder < q->a->nfolder ? VU_OK : vu_fail(WU_ERR(q), VU_E_ARG, "which file?");
             for (char *p = up; !rc && *p;) {                          /* one after the other, each looked at before it is made */
                 char *next = strchr(p, '/'), *dir = NULL; if (next) *next = 0;
-                if (!(rc = wu_file(q, q->folder, up, RG_CREATE, WU_DIR_NEW, &dir)) && v9_mkdir(dir) && errno != EEXIST) rc = vu_fail(WU_ERR(q), VU_E_IO, "%s cannot be made", up);
+                if (!(rc = wu_file(q, q->folder, up, RG_CREATE, WU_DIR_WAY, &dir)) && v9_mkdir(dir) && errno != EEXIST) rc = vu_fail(WU_ERR(q), VU_E_IO, "%s cannot be made", up);
                 free(dir); if (!next) break;
                 *next = '/'; p = next + 1;
             }
@@ -153,7 +153,7 @@ static int wu_files(WuAsk *q, WJBuf *out) {
         if (!rc && !(rc = wu_store(q, path, q->data, q->ndata))) vu_f(out, "{\"bytes\":%llu}", VU_U(q->ndata));
     } else if (wu_is(q, "below")) {
         const int64_t most = wu_int(q, "most", 200000); WuBelow b = {q, out, 0, most > 0 && most < 1000000 ? (uint64_t)most : 1000000};
-        if (!(rc = wu_own(q, RG_SELECT, WU_DIR, &path))) { vu_s(out, "["); wu_below(&b, path, "", 64); vu_s(out, "]"); rc = wu_left(q); }
+        if (!(rc = wu_own(q, RG_SELECT, WU_DIR_SOME, &path))) { vu_s(out, "["); wu_below(&b, path, "", 64); vu_s(out, "]"); rc = wu_left(q); }
     } else if ((rc = wu_own(q, wu_is(q, "mend") ? WU_CHANGE : RG_SELECT, WU_THERE, &path))) {}
     else if (wu_is(q, "facts")) { if (v9_stat(path, &st)) rc = vu_fail(WU_ERR(q), VU_E_IO, "it cannot be read"); else vu_f(out, "{\"size\":%llu,\"mtime\":%lld,\"what\":\"%s\"}", VU_U(st.st_size), (long long)st.st_mtime * 1000, wu_word(wu_kind(path, NULL))); }
     else if (wu_is(q, "from")) vu_f(out, "{\"foreign\":%s}", wu_foreign(path) ? "true" : "false");

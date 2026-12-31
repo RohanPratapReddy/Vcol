@@ -28,6 +28,7 @@
 #include "base.h"
 #include "../db/cli/cli.h"
 #include "../utils/archive/archive.h"
+#include "../porting/tools/connect/connect.h"
 #include "../utils/graphs/graph.h"
 #include "../utils/graphs/code.h"
 #include "../utils/statemachine/statemachine.h"

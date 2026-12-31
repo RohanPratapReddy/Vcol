@@ -201,6 +201,28 @@ def change(v):
     assert [r["rows"] for r in v.rows("dataset", "ds")] == [12]
     v("dataset", "ds", "vacuum", "--older", "0", "-y")
     assert len([x for x in os.listdir(v.path("ds")) if x.endswith(".vcol")]) == 1
+    # folders with a value in their name; files by their age
+    for day in "29", "30":
+        os.makedirs(v.path("log/day=2026-12-" + day))
+        v("cp", "p.vcol", "log/day=2026-12-%s/a.vcol" % day)
+    assert [r["values"] for r in v.rows("dataset", "log", "files")] == ["day=2026-12-29", "day=2026-12-30"]
+    assert [r["path"] for r in v.rows("dataset", "log", "files", "-w", "day >= 2026-12-30")] == ["day=2026-12-30/a.vcol"]
+    old = v.path("log/day=2026-12-29/a.vcol")
+    os.utime(old, (1e9, 1e9))
+    assert [(r["path"], r["then"]) for r in v.rows("tidy", "log", "--days", "30")] == [("day=2026-12-29/a.vcol", "tell")]
+    v("tidy", "log", "--days", "30", "--move", "kept")
+    assert os.path.exists(old)
+    v("tidy", "log", "*.vcol", "--days", "30", "--move", "kept", "-y")
+    assert os.path.exists(old)                                         # * does not go into folders
+    v("tidy", "log", "--days", "30", "--move", "kept", "-y")
+    assert not os.path.exists(old) and os.path.exists(v.path("kept/day=2026-12-29/a.vcol"))
+    for f in os.listdir(v.path("ds")):
+        if f.endswith(".vcol"):
+            os.utime(v.path("ds/" + f), (1e9, 1e9))
+    v("tidy", "ds", "--days", "30", "--remove", "-y", code=BUSY)
+    assert v.rows("dataset", "ds")[0]["rows"] == 12
+    v("tidy", "log", code=USAGE)
+    v("tidy", "log", "--days", "1", "--remove", "--compact", code=USAGE)
 
 
 def database(v):
@@ -1868,6 +1890,9 @@ def network(v):
         net("get", "a.vcol")
         with open(v.path("a.vcol"), "rb") as f, open(v.path("data/a.vcol"), "rb") as g:
             assert f.read() == g.read()
+        assert [json.loads(x) for x in net("cat", "a.vcol", "--json").splitlines()] == v.rows("cat", "a.vcol")
+        assert len(net("cat", "a.vcol", "-n", "1", "--json").splitlines()) == 1
+        net("cat", "none.vcol", code=NOTFOUND)
         net("get", "a.vcol", code=DATA)
         net("get", "a.vcol", "--force")
         net("put", "outside.vcol", "sales/new.vcol")

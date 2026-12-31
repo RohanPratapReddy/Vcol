@@ -67,9 +67,43 @@ public final class Workers {
     public static Object ffmpeg(String what, Map<String, ?> options) { return asked("ffmpeg", what, null, options); }
     /** Patterns in texts, files, archives, file systems, tables and their versions: check, find, count, replace. See utils/viewers/regex/regex.h. */
     public static Object search(String what, Map<String, ?> options) { return asked("search", what, null, options); }
-    private static Object asked(String op, String what, String path, Map<String, ?> options) {
+    /** Seals of files: who wrote it, unchanged since, and hidden or encrypted if wanted. what: "keygen" (key, pub), "seal" (path, key; to, level, out), "info", "check", "unseal" (path, key), "open" (path, key): a name that everything that reads takes, "close" (seal) or "forget". See porting/tools/connect/connect.h. It waits. */
+    public static Object seals(String what, Map<String, ?> options) { return asked("seal", what, null, options); }
+    /** The encrypted file of users: "place", "init", "list", "add", "set", "remove", "check" (user, password), "rekey", "providers", "provider", "remove_provider", "protect", "unprotect" (path) and "unlock" (path); all but place with key. See porting/tools/connect/connect.h. It waits. */
+    public static Object users(String what, Map<String, ?> options) { return asked("users", what, null, options); }
+    /** Live copies of a database file: "init" (path, node), "status", "wait", "promote", "leave", "serve" (path, socket) and "follow" (path, node, socket) until "stop" (replica), "list". See porting/tools/connect/connect.h. It waits. */
+    public static Object replica(String what, Map<String, ?> options) { return asked("replica", what, null, options); }
+    /** A folder of files as one table with its states: "list", "read", "add", "remove", "compact", "vacuum"; "files" below folders such as day=2026-12-30, and "name" for such a folder. See porting/tools/connect/connect.h. It waits. */
+    public static Object folder(String what, Map<String, ?> options) { return asked("folder", what, null, options); }
+    /** The file system in a .vcol file as a folder of this computer: "open" (path, at), "close" (mount or at), "list". See porting/tools/connect/connect.h. It waits. */
+    public static Object mount(String what, Map<String, ?> options) { return asked("mount", what, null, options); }
+    /** A lock that runs out by itself: "take" (path, ms), "renew", "check", "drop" (lease). See porting/tools/connect/connect.h. It waits. */
+    public static Object lease(String what, Map<String, ?> options) { return asked("lease", what, null, options); }
+    /** Values from task to task, first in, first out: "new" (size), "send" (channel, value, ms), "receive" (channel, ms), "close", "free". See porting/tools/connect/connect.h. It waits. */
+    public static Object channel(String what, Map<String, ?> options) { return asked("channel", what, null, options); }
+    /** Files by their age: path, rules [{files, days, then: "remove", "move" (to), "compact" or "tell"}]; only with apply something is changed. Files of a dataset or of a set are never touched. See porting/tools/connect/connect.h. It waits. */
+    public static Object tidy(Map<String, ?> options) { return asked("tidy", null, null, options); }
+    /** Parts of one tree or graph of a table, without reading its whole column: "tree", "children", "subtree", "values", "graph", "near", "touching"; path, column, row, node. See porting/tools/connect/connect.h. It waits. */
+    public static Object nodes(String what, Map<String, ?> options) { return asked("nodes", what, null, options); }
+    /** A file on another computer, read there in place: "open" (address, key, server, path) gives a name that everything that reads takes, until "close" (far). See porting/tools/connect/connect.h. It waits. */
+    public static Object far(String what, Map<String, ?> options) {
         Map<String, Object> o = new LinkedHashMap<>(options);
         o.put("do", what);
+        return start("net", o).join();
+    }
+    /** A state machine in a cell, what its definition says; nothing is run: "next" (path, column, row, state; event, value or waited_ms) or "doubts". See porting/tools/connect/parts.h. It waits. */
+    public static Object machine(String what, Map<String, ?> options) { return asked("machine", what, null, options); }
+    /** Trees and graphs of other programs: "in" (from, path), "out" (path, to), "of" (edges, nodes, path): a graph from tables, "tree" (parents, path). Nothing in such a file is run. See porting/tools/connect/parts.h. It waits. */
+    public static Object graphs(String what, Map<String, ?> options) { return asked("graphs", what, null, options); }
+    /** About a table or a file: "schema", "personal", "compare" (with), "check" (schema), "advice", "note", "set_note", "undo", "split" (to, rows), "domain", "phone", "yaml", "keygen" (key, pub), "crash" (to), "crash_off". See porting/tools/connect/parts.h. It waits. */
+    public static Object about(String what, Map<String, ?> options) { return asked("about", what, null, options); }
+    /** The add-ons that the user has: "list", "table", "test", "off", "remove" (name) or "run" (name, operation, path). Only the program vcol takes one in or switches it on. See porting/tools/connect/parts.h. It waits. */
+    public static Object addon(String what, Map<String, ?> options) { return asked("addon", what, null, options); }
+    /** Many files at the same time: "check", "verify", "digest" or "count"; paths, or path (a folder) with pattern. See porting/tools/connect/parts.h. It waits. */
+    public static Object files(String what, Map<String, ?> options) { return asked("files", what, null, options); }
+    private static Object asked(String op, String what, String path, Map<String, ?> options) {
+        Map<String, Object> o = new LinkedHashMap<>(options);
+        if (what != null) o.put("do", what);
         return start(op, path == null ? Map.of("command", o) : Map.of("path", path, "command", o)).join();
     }
 

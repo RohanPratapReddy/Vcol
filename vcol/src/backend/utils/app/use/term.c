@@ -1,5 +1,11 @@
 /* term.c: part of use.c. `vcol tui` of this service in a terminal of its own, seen in the page: nothing else is started, and no shell. Its keys come as Term (37), what it writes goes as pieces of Say.bytes under the number of the question that opened it, and Done says that it has ended.
  * Each has a thread that reads. Where the keys are put, nobody waits: what the program does not take yet is kept, up to a bound */
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <spawn.h>
+#endif
 #define WTM_MOST 8                                                    /* at the same time, for one page */
 #define WTM_KEYS (1u << 20)
 #define WTM_PIECE 65536
@@ -89,19 +95,27 @@ static int wtm_start(WapTerm *t, const char *const *arg, char *err, size_t errle
     if (!bad) { memcpy(name, s, strlen(s) + 1); bad = pipe(t->wake) != 0; }
     if (bad) { if (t->fd >= 0) close(t->fd); free(env); return vu_fail(err, errlen, VU_E_FULL, "no terminal could be made: %s", strerror(errno)); }
     for (int z = 0; z < 2; z++) { (void)fcntl(t->wake[z], F_SETFD, FD_CLOEXEC); (void)fcntl(t->wake[z], F_SETFL, O_NONBLOCK); }
-    wtm_set(t->fd, t->cols, t->rows); long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 4096) most = 4096;
-    sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was); const pid_t pid = fork();
-    if (!pid) {                                                       /* from here to execve only calls that are allowed after a fork of one thread among many */
-        struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = SIG_DFL; for (int z = 1; z < 32; z++) (void)sigaction(z, &a, NULL);
-        setsid(); const int fd = open(name, O_RDWR); if (fd < 0) _exit(127);
-#ifdef TIOCSCTTY
-        (void)ioctl(fd, TIOCSCTTY, 0);
+    wtm_set(t->fd, t->cols, t->rows); pid_t pid = 0; int e = ENOTSUP;
+#ifdef POSIX_SPAWN_SETSID
+    /* a session of its own; the first terminal that it opens becomes the one it is controlled by. No signal of ours is blocked or ignored in it, and nothing that is open here goes over */
+    posix_spawn_file_actions_t f; posix_spawnattr_t a; sigset_t none, all; sigemptyset(&none); sigfillset(&all); sigdelset(&all, SIGKILL); sigdelset(&all, SIGSTOP); posix_spawn_file_actions_init(&f); posix_spawnattr_init(&a);
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID; e = posix_spawn_file_actions_addopen(&f, 0, name, O_RDWR, 0);
+    if (!e) e = posix_spawn_file_actions_adddup2(&f, 0, 1);
+    if (!e) e = posix_spawn_file_actions_adddup2(&f, 0, 2);
+#ifdef __APPLE__
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#elif defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
+    if (!e) e = posix_spawn_file_actions_addclosefrom_np(&f, 3);
+#else
+    long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 4096) most = 4096;
+    for (int z = 3; z < (int)most && !e; z++) if (fcntl(z, F_GETFD) >= 0) e = posix_spawn_file_actions_addclose(&f, z);
 #endif
-        dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); for (int z = 3; z < (int)most; z++) close(z);
-        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); execve(arg[0], (char *const *)(uintptr_t)arg, env); _exit(127);
-    }
-    const int e = errno; pthread_sigmask(SIG_SETMASK, &was, NULL); free(env);
-    if (pid < 0) { close(t->fd); close(t->wake[0]); close(t->wake[1]); return vu_fail(err, errlen, VU_E_FULL, "vcol tui cannot be started: %s", strerror(e)); }
+    posix_spawnattr_setflags(&a, flags); posix_spawnattr_setsigmask(&a, &none); posix_spawnattr_setsigdefault(&a, &all);
+    if (!e) e = posix_spawn(&pid, arg[0], &f, &a, (char *const *)(uintptr_t)arg, env);
+    posix_spawn_file_actions_destroy(&f); posix_spawnattr_destroy(&a);
+#endif
+    free(env);
+    if (e) { close(t->fd); close(t->wake[0]); close(t->wake[1]); return vu_fail(err, errlen, VU_E_FULL, "vcol tui cannot be started: %s", strerror(e)); }
     t->pid = pid; (void)fcntl(t->fd, F_SETFL, fcntl(t->fd, F_GETFL) | O_NONBLOCK); return VU_OK;
 }
 static void wtm_shut(WapTerm *t) { close(t->fd); close(t->wake[0]); close(t->wake[1]); }

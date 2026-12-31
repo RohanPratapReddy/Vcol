@@ -453,6 +453,15 @@ func TestFileSystem(t *testing.T) {
 	if b, err := Search(ctx, map[string]any{"do": "find", "pattern": "b+", "on": "a\nabbbc\n"}); err != nil || !strings.Contains(string(b), `"line":2`) {
 		t.Fatal(string(b), err)
 	}
+	if b, err := Folder(ctx, map[string]any{"do": "name", "values": map[string]any{"day": "2026-12-30"}}); err != nil || !strings.Contains(string(b), "day=2026-12-30") {
+		t.Fatalf("Folder: %s, %v", b, err)
+	}
+	if _, err := Far(ctx, map[string]any{"do": "close", "far": 99}); err == nil || !strings.Contains(err.Error(), "no far") {
+		t.Fatalf("Far: %v", err)
+	}
+	if b, err := Users(ctx, map[string]any{"do": "place"}); err != nil || !strings.Contains(string(b), "exists") {
+		t.Fatalf("Users: %s, %v", b, err)
+	}
 	if b, err := Office(ctx, map[string]any{"do": "state"}); err != nil || !strings.Contains(string(b), "LibreOffice") {
 		t.Fatalf("Office: %s, %v", b, err)
 	}

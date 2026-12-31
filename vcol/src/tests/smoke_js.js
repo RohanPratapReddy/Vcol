@@ -118,6 +118,12 @@ async function disk() {
   fs.writeFileSync(at('note.md'), '# Title\n\nSome *text*.\n'); assert.equal((await v.view('kind', { path: at('note.md') })).kind, 'markdown');
   const { view } = await v.view('open', { path: p, place: 'notes/a.txt', kind: 'text' }); await v.view('ask', { view, ask: { do: 'find', find: 'again' } }); await v.view('close', { view });
   fs.writeFileSync(at('find.log'), 'a\nneedle 12\n'); const r = await v.search('find', { pattern: 'needle \\d+', path: at('find.log') }); assert.equal(r.hits.length, 1); assert.equal(r.hits[0].line, 2);
+  {
+    const c = (await v.channel('new', { size: 2 })).channel, late = v.channel('receive', { channel: c });
+    await v.channel('send', { channel: c, value: { a: [1, null] } }); assert.deepEqual(await late, { value: { a: [1, null] } }); await v.channel('free', { channel: c });
+    assert.equal((await v.folder('name', { values: { day: '2026-12-30' } })).name, 'day=2026-12-30'); assert.equal(typeof (await v.users('place')).exists, 'boolean');
+    await assert.rejects(v.far('close', { far: 99 }), /no far/); assert.deepEqual(await v.replica('list'), []); assert.deepEqual((await v.tidy('.', [{ files: 'nothing', days: 1 }])).files, []);
+  }
   assert.equal((await v.office('state')).name, 'LibreOffice'); assert.equal((await v.ffmpeg('state')).name, 'FFmpeg');
 }
 async function tasks() {

@@ -37,7 +37,8 @@ int main(void) {
     }
     char e[400];
     IS(vcol_name_free("Config.vcol", e, sizeof e) == VU_E_ARG && strstr(e, NAME_SAYS_CONFIG)); IS(vcol_name_free("d/a.pkg.vcol", e, sizeof e) == VU_E_ARG && strstr(e, NAME_SAYS_PACKAGE));
-    IS(vcol_name_free("config.vcol", e, sizeof e) == VU_OK); IS(vcol_name_free("Config.vcol", NULL, 0) == VU_E_ARG); IS(vcol_name_free(NULL, e, sizeof e) == VU_OK);
+    IS(vcol_name_free("no such folder/config.vcol", e, sizeof e) == VU_OK);      /* here one may be a Config.vcol that is there: Windows and macOS */
+    IS(vcol_name_free("Config.vcol", NULL, 0) == VU_E_ARG); IS(vcol_name_free(NULL, e, sizeof e) == VU_OK);
     IS(vu_classify(0, NAME_SAYS_CONFIG) == VU_E_ARG && vu_classify(0, NAME_SAYS_PACKAGE) == VU_E_ARG);
     errno = 77; vcol_name_free("free.vcol", e, sizeof e); IS(errno == 77);
     /* the file that is there says what it is */
