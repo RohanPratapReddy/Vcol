@@ -1,5 +1,6 @@
 import { Injector, Type, computed, effect, inject, runInInjectionContext, signal, untracked } from '@angular/core';
 import { count, plural } from '../../common/data';
+import type { PatternHit } from '../../common/find/patterns';
 import { Shell } from '../../common/frame/shell';
 import { Found, LeftGroup, Mode, Page, Side, Tool, Use } from '../../common/frame/use';
 import { chooseFiles } from '../../common/ui/files';
@@ -231,7 +232,19 @@ export class DatabaseUse extends Use {
     this.area('work');
   }
   async choose(): Promise<void> {
-    for (const at of await chooseFiles(this.shell, { title: 'Open a database', many: true, button: 'Open' })) await this.openFile(at);
+    for (const at of await chooseFiles(this.shell, { title: 'Open a database', many: true, every: false, button: 'Open' })) await this.openFile(at);
+  }
+  override searchedAs() {
+    return this.place() ? (4 as const) : null;
+  }
+  override showHit(h: PatternHit): void {
+    const f = this.work.files.active();
+    if (!f || !h.table) return;
+    this.work.openTable(f, h.database || (f.databases()?.find((d) => f.table(d.name, h.table!))?.name ?? 'main'), h.table, false);
+    // when it was open already, nothing changes in the app and its page has to come to the front from here
+    const t = this.work.now();
+    const p = this.shell.pages().find((x) => !!t && tabOf(x) === t);
+    if (p) this.shell.go(p);
   }
   async openFile(at: Place): Promise<boolean> {
     if (!(await this.work.openFile(at.folder, at.path))) return false;

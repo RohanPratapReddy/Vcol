@@ -105,7 +105,7 @@ export class PutIn {
     const m = new Map<string, { size: number; mtime: number }>();
     for (const at of new Set(files.map((f) => `${f.folder}:${aboveOf(f.path)}`))) {
       const folder = Number(at.slice(0, at.indexOf(':')));
-      for (const e of (await this.shell.try(() => this.u().link.list(folder, at.slice(at.indexOf(':') + 1), true))) ?? []) m.set(`${folder}:${e.path}`, { size: e.size, mtime: e.mtime });
+      for (const e of (await this.shell.try(() => this.u().link.list(folder, at.slice(at.indexOf(':') + 1), 'every'))) ?? []) m.set(`${folder}:${e.path}`, { size: e.size, mtime: e.mtime });
     }
     this.disk.set(m);
   }

@@ -8,6 +8,9 @@ typedef struct {
     VdbKeys *r; VdbKeyConn *rc;                                     /* it has d for itself while it is open */
     char *use;                                                         /* the database that was in use before: the keys use db0, db1 .. */
     VdbCell *par; uint32_t npar;
+    long at, begun, from, good;                                        /* the number of the command that runs; the one that opened the transaction, 0: none is open; --from; --for-good */
+    int opts; uint32_t days;                                           /* opts: a whole text runs (c_q_run), so these count; days: --keep-days */
+    int failed;
     long first;                                                        /* keys: the database to begin with (--db 3 or db3) */
 } CQuery;
 
@@ -109,27 +112,57 @@ static void c_q_timed(const CQuery *q, const struct timespec *t) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     c_note("%.3f ms", (double)(now.tv_sec - t->tv_sec) * 1e3 + (double)(now.tv_nsec - t->tv_nsec) / 1e6);
 }
+/* a text of several commands: may the next one run? one: its first word tells whether it only says where the others work */
+static int c_q_turn(CQuery *q, int always) {
+    q->at++;
+    if (!vdb_open_change(q->d)) q->begun = 0;
+    if (q->opts && q->good) vdb_keep_days(q->d, q->at == q->good ? 0 : q->days, 1);
+    return q->at >= q->from || always;
+}
+static void c_q_ran(CQuery *q) { if (!q->begun && vdb_open_change(q->d)) q->begun = q->at; }
+/* the first command that failed, and where to go on. more: others stand behind it */
+static void c_q_failed(CQuery *q, int more) {
+    if (!q->opts || q->go_on || q->failed) return;
+    q->failed = 1;
+    if (q->at < 2 && !more) return;
+    const long on = q->begun ? q->begun : q->at, first = q->from > 1 ? q->from : 1;
+    if (c_has(q->a, "tx") || on <= first) c_note("command %ld failed, nothing of the others was done%s", q->at, first > 1 ? " now" : "");
+    else c_note("command %ld failed. %s %ld %s done: --from %ld goes on there", q->at, on - 1 > first ? "Those up to number" : "Number", on - 1, on - 1 > first ? "are" : "is", on);
+}
+static int c_q_is_use(const char *s) {                               /* USE name: it runs also when the commands around it are left out */
+    for (;;) {
+        s += strspn(s, " \t\r\n");
+        if (*s == '-' && s[1] == '-') s += strcspn(s, "\n");
+        else if (*s == '/' && s[1] == '*') { const char *e = strstr(s, "*/"); if (!e) return 0; s = e + 2; }
+        else break;
+    }
+    return (s[0] | 32) == 'u' && (s[1] | 32) == 's' && (s[2] | 32) == 'e' && (s[3] == ' ' || s[3] == '\t' || s[3] == '\n' || s[3] == '\r');
+}
 static int c_q_doc(CQuery *q, const char *s, uint64_t n);
 static int c_q_sql(CQuery *q, const char *s) {                       /* SQL, and between it documents, keys and commands for the cluster */
     int rc = CX_OK, whole, empty;
     char err[1024];
+    const char *const text = s; const double all = (double)strlen(s) + 1;
     while (*s && !c_stop) {
         struct timespec t;
         const char *e = c_sql_end(s, &whole, &empty);
+        c_slice((double)(s - text) / all, (double)(e + 1 - text) / all);
         if (!empty) {
             char *one = c_dup(s, (size_t)(e - s));                     /* one at a time, so that an error does not hide where the next one begins */
             VdbResult *r = NULL;
             if (c_q_isdoc(one)) {
                 const char *w = one; while (*w != '{' && strncmp(w, "db", 2) && strncmp(w, "show", 4)) w += *w == '-' ? strcspn(w, "\n") : 1;      /* behind the comments */
                 const int x = c_q_doc(q, w, strlen(w)); free(one);
-                if (x) { rc = x; if (!q->go_on || c_stop) return rc; }
+                if (x) { rc = x; if (!q->go_on || c_stop) { c_q_failed(q, *e && e[1 + strspn(e + 1, " \t\r\n;")]); return rc; } }
                 s = *e ? e + 1 : e; continue;
             }
+            if (!c_q_turn(q, c_q_is_use(one))) { free(one); s = *e ? e + 1 : e; continue; }
             err[0] = 0;
             clock_gettime(CLOCK_MONOTONIC, &t);
             int x = vdb_exec(q->d, one, q->par, q->npar, NULL, &r, err, sizeof err);
             free(one);
-            if (x) { rc = whole < 0 && x == VU_E_CORRUPT ? c_say(VU_E_ARG, "a quote or a comment has no end") : c_say(x, "%s", err); if (!q->go_on || c_stop) return rc; } else { c_q_result(q, r); vdb_result_free(r); c_q_timed(q, &t); }
+            if (!x) c_q_ran(q);
+            if (x) { rc = whole < 0 && x == VU_E_CORRUPT ? c_say(VU_E_ARG, "a quote or a comment has no end") : c_say(x, "%s", err); if (!q->go_on || c_stop) { c_q_failed(q, *e && e[1 + strspn(e + 1, " \t\r\n;")]); return rc; } } else { c_q_result(q, r); vdb_result_free(r); c_q_timed(q, &t); }
         }
         s = *e ? e + 1 : e;
     }
@@ -146,11 +179,13 @@ static int c_q_doc(CQuery *q, const char *s, uint64_t n) {
         struct timespec t;
         err[0] = 0;
         clock_gettime(CLOCK_MONOTONIC, &t);
-        if (k < 0) { rc = c_say(VU_E_ARG, "%s", j.err); break; }       /* where the next one would begin nobody knows */
+        if (k > 0 && !c_q_turn(q, k == 2)) continue;
+        if (k < 0) { q->at++; rc = c_say(VU_E_ARG, "%s", j.err); break; }       /* where the next one would begin nobody knows */
         if (k == 2) { char *db = c_dup((const char *)cmd.p, (size_t)cmd.n); int r = vdb_use(q->d, db, err, sizeof err); free(db); if (r) rc = c_say(r, "%s", err); }
         else {
             WJBuf b = {NULL, 0, 0};
             int r = vdb_doc(q->d, (const char *)cmd.p, cmd.n, &b, err, sizeof err);
+            if (r >= 0) c_q_ran(q);
             if (r < 0) rc = c_say(r, "%s", err);
             else if (c_doc_answer(&b, q->types, q->pretty, q->form)) rc = CX_DATA;
             free(b.p);
@@ -159,6 +194,7 @@ static int c_q_doc(CQuery *q, const char *s, uint64_t n) {
         if (rc && !q->go_on && !(j.loose && k == 1)) break;
         if (rc && !q->go_on && j.at >= j.nmore) break;                 /* the end of a bulkWrite with ordered: false */
     }
+    if (rc && q->lang == QL_DOC) { while (j.p < j.e && (*j.p == ' ' || *j.p == '\n' || *j.p == '\r' || *j.p == '\t' || *j.p == ';')) j.p++; c_q_failed(q, j.p < j.e); }
     js_done(&j);
     free(cmd.p);
     return c_stop && !rc ? c_say(VU_E_OTHER, "stopped") : rc;
@@ -212,7 +248,7 @@ static int c_q_key(CQuery *q, uint32_t n, const char *const *w, const uint64_t *
 static int c_q_key_line(CQuery *q, const char *line) {
     char **w; uint64_t *l; uint32_t n;
     int rc = CX_OK;
-    if (c_key_words(line, &w, &l, &n)) rc = c_say(VU_E_ARG, "a quote has no end"); else if (n && w[0][0] != '#') rc = c_q_key(q, n, (const char *const *)w, l);
+    if (c_key_words(line, &w, &l, &n)) rc = c_say(VU_E_ARG, "a quote has no end"); else if (n && w[0][0] != '#' && c_q_turn(q, !strcasecmp(w[0], "select"))) rc = c_q_key(q, n, (const char *const *)w, l);
     for (uint32_t k = 0; k < n; k++) free(w[k]);
     free(w); free(l);
     return rc;
@@ -226,8 +262,8 @@ static int c_q_text(CQuery *q, const char *s, uint64_t n) {            /* comman
         char *one = c_dup(s, l);
         int r = c_q_key_line(q, one);
         free(one);
-        if (r) { rc = r; if (!q->go_on) break; }
         s += l + (s[l] != 0);
+        if (r) { rc = r; if (!q->go_on) { c_q_failed(q, s[strspn(s, " \t\r\n")] != 0); break; } }
     }
     return rc;
 }
@@ -267,9 +303,10 @@ static int c_q_open(CQuery *q, const CArgs *a, const char *file, int lang) {
     memset(q, 0, sizeof *q);
     q->a = a; q->file = file; q->lang = lang; q->form = c_form(a); q->go_on = c_has(a, "keep-going"); q->types = c_has(a, "types"); q->pretty = c_has(a, "pretty"); q->timing = c_has(a, "time");
     if ((rc = c_q_params(a, q))) { free(q->par); return rc; }
-    if (lang == QL_KEY && c_has(a, "keep-days")) { free(q->par); return c_usage("--keep-days is for SQL and documents; for keys there is --keep"); }
-    if (lang != QL_KEY) c_days = (uint32_t)c_num(a, "keep-days", 0);
+    if (lang == QL_KEY && c_has(a, "keep-days") && c_has(a, "keep")) { free(q->par); return c_usage("--keep is for good, --keep-days N for N days: one of them"); }
+    q->days = (uint32_t)c_num(a, "keep-days", 0);
     if (!(q->d = c_db(file, c_has(a, "read-only"), &rc))) { free(q->par); return rc; }
+    vdb_keep_days(q->d, q->days, 1);
     vdb_limits(q->d, c_num(a, "memory", 0), &c_stop);
     if (c_opt(a, "user")) {
         char *pw = c_password_as(a, "user", "password-file", 0, &rc);
@@ -311,6 +348,9 @@ static int c_q_run(CArgs *a, int lang) {
     if (file && a->n > 1) return c_usage("a command, or --file: not both");
     if (words && (rc = c_q_alone(a->pos[1]))) return rc;
     if (c_has(a, "label") && !c_has(a, "keep")) return c_usage("--label is a text for the version that --keep makes");
+    if (words && (c_has(a, "from") || c_has(a, "for-good"))) return c_usage("--from and --for-good count the commands of a text: --file, or one argument");
+    if (c_has(a, "from") && c_num(a, "from", 0) < 1) return c_usage("--from N: the first command is number 1");
+    if (c_has(a, "for-good") && (!c_has(a, "keep-days") || c_num(a, "for-good", 0) < 1)) return c_usage("--for-good N goes with --keep-days: command number N keeps nothing");
     if (c_has(a, "stdin") && !words) return c_usage("--stdin is the last argument of a command: %s key FILE -x SET name", c_st->program);
     if (!words) {
         if (a->n > 2) return c_usage("the command has to be one argument: put it into quotes, or use --file (- is standard input)");
@@ -327,6 +367,7 @@ static int c_q_run(CArgs *a, int lang) {
     }
     if ((rc = c_q_open(&q, a, a->pos[0], lang))) { free(text.p); return rc; }
     int tx = c_has(a, "tx");
+    q.opts = 1; q.from = (long)c_num(a, "from", 1); q.good = (long)c_num(a, "for-good", 0);
     if (q.npar && lang != QL_SQL) rc = c_usage("--param is for SQL");
     else if (tx && lang == QL_KEY) rc = c_usage("--tx is for SQL and documents; keys have MULTI and EXEC");
     else if (tx && q.go_on) rc = c_usage("--tx means all or nothing, so it does not go with --keep-going");

@@ -498,7 +498,7 @@ static int vvm_differs(const VvdChain *from, uint32_t x, const VvdChain *to, uin
     return rc;
 }
 /* the step: p->st, p->from and the conflicts */
-static int vvm_plan(VvmPlan *p, char *err, size_t errlen) {
+static int vvm_plan_go(VvmPlan *p, char *err, size_t errlen) {
     const VvdState *c = vvd_top(p->c), *a = vvd_top(p->a), *b = vvd_top(p->b);
     uint8_t *used = (uint8_t *)box_xcalloc((size_t)b->n + 1), *seen = (uint8_t *)box_xcalloc((size_t)c->n + 1);
     int rc = VU_OK;
@@ -576,6 +576,12 @@ static int vvm_plan(VvmPlan *p, char *err, size_t errlen) {
     }
     for (uint32_t k = 0; k < p->st.n && rc >= 0; k++) if (vvd_tab_find(&p->st, p->st.t[k].db, p->st.t[k].name) != (int64_t)k) rc = vu_fail(err, errlen, VU_E_CONFLICT, "both sides have a table '%s', and they are not the same one: rename one of them first", p->st.t[k].name);
     free(used); free(seen);
+    return rc;
+}
+static int vvm_plan(VvmPlan *p, char *err, size_t errlen) {
+    V9Part tell; v9_part_begin(&tell, "comparing", 2 * vvd_rows_of(vvd_top(p->c)) + vvd_rows_of(vvd_top(p->a)) + vvd_rows_of(vvd_top(p->b)));
+    const int rc = vvm_plan_go(p, err, errlen);
+    v9_part_end(&tell);
     return rc;
 }
 static int vvm_open_src(void *ctx, uint32_t k, VvdSrc *out, char *err, size_t errlen) {
@@ -747,7 +753,9 @@ static int vvm_step_do(Vvr *v, const VvmStep *s, uint64_t tip, const char *work,
     int rc = s->c == VVL_NONE ? VU_OK : vvr_chain(v, s->c, &c, err, errlen);
     if (!rc) rc = work ? vvd_chain_open(&work, 1, NULL, &a, err, errlen) : vvr_chain(v, tip, &a, err, errlen);
     if (!rc) rc = vvr_chain(v, s->b, &b, err, errlen);
+    V9Part *const tell = v9_part_here();                             /* that of vvm_go: 1000 for each step */
     if (!rc) {
+        if (tell) v9_part_room(tell, 450);
         p->c = &c; p->a = &a; p->b = &b;
         c.kind = a.kind;
         rc = vvm_plan(p, err, errlen);
@@ -755,6 +763,7 @@ static int vvm_step_do(Vvr *v, const VvmStep *s, uint64_t tip, const char *work,
     if (!rc && out && !p->open) {
         char *path = NULL;
         VvdState *st = &p->st;
+        if (tell) v9_part_room(tell, 300);
         rc = vvd_flatten_as(v->kind, st, vvm_open_src, p, a.path, out, err, errlen);
         if (!rc) rc = vvm_fix(p, v->kind, out, err, errlen);
         if (!rc && v->kind == VVR_DATABASE) {                         /* two sides that are right by themselves can break a rule together */
@@ -782,8 +791,11 @@ static int vvm_go(Vvr *v, VvmWait *w, int dry, VvrResult *r, char *err, size_t e
     int rc = VU_OK;
     char *path = NULL;
     if (w->op == VVM_STASH && (rc = vvr_work_locked(v, w->branch, &path, err, errlen))) return rc;
+    const uint32_t first = w->at;
+    V9Part tell; v9_part_begin(&tell, "merging", 1000ull * (w->nstep - first));      /* comparing 450, writing 300, saving 250 */
     for (; w->at < w->nstep && !rc; w->at++) {
         const VvmStep s = w->step[w->at];
+        v9_part_to(&tell, 1000ull * (w->at - first));
         VvmPlan p;
         memset(&p, 0, sizeof p);
         p.all = w->all; p.in = w->con; p.nin = w->listed;
@@ -813,6 +825,7 @@ static int vvm_go(Vvr *v, VvmWait *w, int dry, VvrResult *r, char *err, size_t e
             const VvrSave sv = {.branch = w->branch, .content = tmp, .parent = w->tip, .second = s.second, .again = s.again, .note = w->note && w->op != VVM_REBASE ? w->note : note,
                                 .author = w->author && *w->author ? w->author : w->op == VVM_REBASE ? who : NULL, .force = w->op == VVM_MERGE, .loose = 1};
             uint64_t n = VVL_NONE;
+            v9_part_to(&tell, 1000ull * (w->at - first) + 750); v9_part_room(&tell, 250);
             rc = vvr_save(v, &sv, &n, err, errlen);
             if (!rc) { w->tip = n; w->made++; }
             if (rc == 1) rc = VU_OK;                                  /* this change is there already */
@@ -825,6 +838,7 @@ static int vvm_go(Vvr *v, VvmWait *w, int dry, VvrResult *r, char *err, size_t e
         vvm_con_free(w->con, w->listed);                              /* the answers were for this step; `all` stays */
         w->con = NULL; w->listed = w->ncon = 0;
     }
+    v9_part_end(&tell);
     if (!rc && !dry && w->op != VVM_STASH) {
         if (vvl_branches(v->p, NULL)[w->branch].newest != w->start) rc = vu_fail(err, errlen, VU_E_CONFLICT, "the branch moved on meanwhile: begin again");
         else if (w->tip != w->start && !(rc = vvr_point(v, w->branch, w->tip, 0, err, errlen)) && w->op == VVM_REBASE) {

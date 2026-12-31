@@ -1,6 +1,7 @@
 import { Injector, Signal, TemplateRef, Type, WritableSignal, computed, signal } from '@angular/core';
 import type { IconName } from '../ui/icons';
 import type { MenuItem } from '../ui/menu';
+import type { As, PatternHit } from '../find/patterns';
 import type { Place } from '../wire/link';
 
 export interface LeftRow {
@@ -149,6 +150,14 @@ export abstract class Use {
   }
   files(): readonly MenuItem[] {
     return [];
+  }
+  /** What its open file is searched as with patterns; null: not at all. */
+  searchedAs(): As | null {
+    return null;
+  }
+  /** Goes to a place that was found so. */
+  showHit(_h: PatternHit): unknown {
+    return null;
   }
   find(_text: string): readonly Found[] | Promise<readonly Found[]> {
     return [];

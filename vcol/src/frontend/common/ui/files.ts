@@ -44,6 +44,8 @@ export class FilesWindow {
   readonly button = input('Open');
   readonly first = input('');
   readonly end = input('');
+  /** Files of every kind, not only those that Vcol makes or reads as tables. */
+  readonly every = input(true);
   readonly start = input<Place | null>(null);
   protected readonly desktop = DESK;
   protected readonly at = signal<Place | null>(null);
@@ -88,7 +90,7 @@ export class FilesWindow {
       let over = false;
       clean(() => (over = true));
       this.busy.set(true);
-      void this.shell.try(() => this.link.list(a.folder, a.path, true)).then((e) => {
+      void this.shell.try(() => this.link.list(a.folder, a.path, this.every() ? 'every' : true)).then((e) => {
         if (over) return;
         this.busy.set(false);
         if (e) this.entries.set(e);
@@ -143,6 +145,8 @@ export interface FilesAsk {
   readonly first?: string;
   /** How its name has to end. */
   readonly end?: string;
+  /** false: only files that Vcol makes or reads as tables. */
+  readonly every?: boolean;
   readonly start?: Place | null;
 }
 export async function chooseFiles(shell: Shell, o: FilesAsk): Promise<readonly Place[]> {

@@ -1,6 +1,10 @@
 import { Component, ElementRef, computed, inject, resource, signal, viewChild } from '@angular/core';
 import { Icon } from '../ui/icon';
 import { Menu, MenuItem } from '../ui/menu';
+import { patterns } from '../find/patterns';
+import { folderTable } from '../sets/folder';
+import { sets } from '../sets/sets';
+import { protect } from '../guard/protect';
 import { Shell } from './shell';
 import type { Found } from './use';
 
@@ -85,7 +89,9 @@ export class Top {
   });
 
   protected readonly menu = computed(() => {
-    const own = this.shell.use()?.menu() ?? [];
+    const u = this.shell.use();
+    const at = u?.place();
+    const own: readonly MenuItem[] = [...(u?.menu() ?? []), ...(u && at && u.searchedAs() ? [{ label: 'Search with a pattern ..', icon: 'search' as const, run: () => patterns(this.shell, u, at) }] : []), ...(u && at ? [{ label: 'Seal and sign ..', icon: 'lock' as const, run: () => protect(this.shell, u, at) }, { label: 'Tables in many files ..', icon: 'table' as const, run: () => sets(this.shell, u, at) }, { label: 'A folder as one table ..', icon: 'folder' as const, run: () => folderTable(this.shell, u, at) }] : [])];
     const more = this.shell.joined()?.menu() ?? [];
     return own.length && more.length ? [...own, { ...more[0]!, line: true }, ...more.slice(1)] : [...own, ...more];
   });

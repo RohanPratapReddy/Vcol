@@ -58,6 +58,7 @@ static int c_sum(CArgs *a) {
     int rc = CX_OK, r, bad = 0;
     FILE *f = c_file ? c_file : stdout;
     for (uint32_t k = 0; !rc && k < a->n; k++) {
+        c_slice_file(a, 0, k);
         if (!c_has(a, "check")) { if ((r = vu_digest(c_path(a->pos[k]), hex, NULL, err, sizeof err))) rc = c_say(r, "%s", err); else fprintf(f, "%s  %s\n", hex, a->pos[k]); continue; }
         WJBuf b = {NULL, 0, 0};
         if ((rc = c_slurp(a->pos[k], 64ull << 20, &b))) { free(b.p); break; }

@@ -181,7 +181,7 @@ static int c_dest_open(const CArgs *a, CDest *d) {
     memset(d, 0, sizeof *d);
     d->name = c_opt(a, "output");
     c_quiet = c_has(a, "quiet"); c_yes = c_has(a, "yes"); c_wide = c_has(a, "wide"); c_no_header = c_has(a, "no-header");
-    c_see_start(c_has(a, "progress"));
+    c_see_start(c_has(a, "progress")); c_plan(a);
     if (when && strcmp(when, "auto") && strcmp(when, "always") && strcmp(when, "never")) return c_usage("--color auto, always or never");
     c_colour = when && *when == 'a' && when[1] == 'l' ? 1 : when && *when == 'n' ? 0 : !d->name && !(no && *no) && c_tty(stdout) && c_can_colour();
     if (!d->name || !strcmp(d->name, "-")) return CX_OK;

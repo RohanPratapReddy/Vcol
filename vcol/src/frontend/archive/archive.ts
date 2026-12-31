@@ -1,5 +1,7 @@
 import { Injector, computed, signal } from '@angular/core';
 import { count, kindOf, plural, size } from '../common/data';
+import { TxtModel } from '../common/view/txt';
+import type { PatternHit } from '../common/find/patterns';
 import { Shell } from '../common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../common/frame/use';
 import { ask, askText } from '../common/ui/ask';
@@ -223,6 +225,16 @@ export class ArchiveUse extends Use {
       if (!n.delete(path)) n.add(path);
       return n;
     });
+  }
+  override searchedAs() {
+    return this.archive() ? (2 as const) : null;
+  }
+  override async showHit(h: PatternHit): Promise<void> {
+    const i = this.item(h.path ?? '');
+    if (!i) return;
+    await this.show(i, h.line ? 'text' : undefined);
+    const v = this.shell.now()?.inputs['v'];
+    if (v instanceof Viewed && h.line) TxtModel.of(v).goto.set(h.line);
   }
   search(what: 'names' | 'inside' | 'twice' = 'names'): void {
     if (!this.archive()) return;

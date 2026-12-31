@@ -93,6 +93,27 @@ export class NewTrial {
   }
 }
 
+/** To which version a copy goes back. */
+@Component({
+  selector: 'v-ver-set-back',
+  imports: [Win, Pick],
+  template: `
+    <v-win [title]="'Set ' + name() + ' back'" [width]="560" (closed)="shell.shut()">
+      <h3>It stands again at</h3>
+      <v-pick name="Version" [of]="versions()" [(value)]="at" />
+      <p class="gap">What came after it leaves {{ name() }}, and so do changes that are not kept yet. This cannot be undone here.</p>
+      <ng-container foot><button type="button" class="btn" (click)="shell.shut()">Leave it</button><button type="button" class="btn main" [disabled]="!versions().length" (click)="shell.shut(at())">Set it back</button></ng-container>
+    </v-win>
+  `,
+})
+export class SetBack {
+  protected readonly shell = inject(Shell);
+  readonly f = input.required<VersionsPlace>();
+  readonly name = input.required<string>();
+  protected readonly versions = computed(() => this.f().list().map((v) => [v.version, `${this.f().called(v.version)}, ${day(v.time)}`] as const));
+  protected readonly at = linkedSignal(() => this.versions()[0]?.[0] ?? 0);
+}
+
 interface Pair {
   readonly name: string;
   readonly a: number;

@@ -41,6 +41,7 @@ static void lib_fork_watch(void);                                     /* once: a
 static int vr_is(const char *path);                                   /* 1: a database file (trailer version 5) */
 static int vr_plain(const char *file);                                /* 1: a file that is no database and that vdb_open reads like one */
 static char *vd_stem(const char *path);                               /* shop.vcol -> shop: the name of the table of a file without a table list. free() */
+static int pt_less(W5Many *s, const W5In *in, uint32_t n, W5In **out, uint32_t *nout, W5Keep *keep, char *err, size_t errlen);      /* the columns of s, or in, without a row */
 static uint64_t vu_stamp(const char *path);                          /* another number after every change of a file */
 static int vfs_along(const char *from, const char *to, int what, char *err, size_t errlen);      /* fs/files.c: data files beside a file system */
 static int vfs_beside(const char *path);

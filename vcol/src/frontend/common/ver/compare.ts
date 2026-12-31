@@ -307,14 +307,21 @@ export class Compare {
         <v-rows [of]="tables()" />
       }
       <p class="small gap">They are saved in the file already. Only a {{ f.word }} of them does not exist yet.</p>
+      @if (f.aside().length) {
+        <h2 [style]="'margin: 28px 0 10px'">Put aside</h2>
+        @for (a of f.aside(); track a.name) {
+          <div class="line"><span class="half">{{ a.note || 'without a note' }}</span><span class="mut">{{ said(a.time) }}{{ a.branch === f.main() ? '' : ', from ' + a.branch }}</span><button type="button" class="link" (click)="f.bringAside(a)">Bring them back</button><button type="button" class="link amb" (click)="f.dropAside(a)">Throw away ..</button></div>
+        }
+      }
     </div>
-    <div class="foot"><span class="said">{{ f.standing() }}</span><button type="button" class="btn" [disabled]="!f.status()?.changed" (click)="drop()">Take them all back ..</button><button type="button" class="btn main" [disabled]="!f.status()?.changed" (click)="f.keepNow()">Keep now ..</button></div>
+    <div class="foot"><span class="said">{{ f.standing() }}</span><button type="button" class="btn" [disabled]="!f.status()?.changed" (click)="drop()">Take them all back ..</button><button type="button" class="btn" [disabled]="!f.status()?.changed || f.files" (click)="f.putAside()">Put them aside ..</button><button type="button" class="btn main" [disabled]="!f.status()?.changed" (click)="f.keepNow()">Keep now ..</button></div>
   `,
 })
 export class Unkept {
   private readonly shell = inject(Shell);
   readonly f = input.required<VersionsPlace>();
   protected readonly since = computed(() => said(this.f().newest()?.time ?? 0));
+  protected readonly said = said;
   protected readonly sign = (c: FileChange) => SIGNS[c.what][0];
   protected readonly look = (c: FileChange): string => SIGNS[c.what][1];
   protected readonly files = resource({ params: () => (this.f().files && this.f().newest() ? this.f().newest()!.version : undefined), loader: ({ params: v }) => this.f().between(v, NOW) });

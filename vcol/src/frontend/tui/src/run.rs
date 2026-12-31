@@ -47,6 +47,18 @@ pub fn program() -> PathBuf {
     if let Some(p) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name))).filter(|p| p.is_file()) { return p }
     name.into()
 }
+/// What lies in the Config.vcol of a folder: lookup files of sets and of versions are no files of their own any more
+pub fn kept(folder: &str) -> Vec<String> {
+    let a = ["config".into(), "list".into(), crate::gate::path(if folder.is_empty() { "." } else { folder }), "--json".into()]; let o = one(&program(), &a, None, false, &Arc::new(Live::default()));
+    crate::view::all(&o.out).iter().map(|x| x.get("name").show()).filter(|x| !x.is_empty()).collect()
+}
+/// Such a file is there, by itself or in the Config.vcol beside it
+pub fn there(path: &str) -> bool {
+    let p = std::path::Path::new(path); let Some(name) = p.file_name() else { return p.exists() };
+    p.exists() || kept(&p.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()).iter().any(|x| **x == *name.to_string_lossy())
+}
+/// The file has versions and branches
+pub fn versioned(path: &str) -> bool { path.ends_with(".vcol") && there(&format!("{}.ver.lku", path.strip_suffix(".vcol").unwrap_or(path))) }
 impl<E: Send + 'static> Runner<E> {
     pub fn new(to: Sender<E>, wrap: fn(u64, Out) -> E) -> Self { Runner { program: program(), to, wrap, live: HashMap::new(), next: 1 } }
     /// Starts vcol with these words. `whole`: a change, it is never stopped because it says too much

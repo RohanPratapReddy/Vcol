@@ -38,7 +38,7 @@ Options
 fn main() {
     let (mut path, mut mode, mut lines, mut only) = (String::new(), None, false, false);
     for a in std::env::args().skip(1) { match a.as_str() { "--" if !only => only = true, "-h" | "--help" if !only => { print!("{HELP}"); return } "--version" if !only => { println!("vcol-tui {}", env!("CARGO_PKG_VERSION")); return } "--ask" if !only => mode = Some(Mode::Ask), "--look" if !only => mode = Some(Mode::Look), "--plain" if !only => lines = true, x if x.starts_with('-') && !only => { eprintln!("vcol tui: there is no option {x}\nTry: vcol tui --help"); std::process::exit(2) } x if path.is_empty() => path = x.into(), _ => { eprintln!("vcol tui: one folder or file"); std::process::exit(2) } } }
-    if path.is_empty() { path = ".".into() } if !std::path::Path::new(path.split('@').next().unwrap_or("")).exists() { eprintln!("vcol tui: {path}: there is no such file or folder"); std::process::exit(4) }
+    if path.is_empty() { path = ".".into() } if !run::there(path.split('@').next().unwrap_or("")) { eprintln!("vcol tui: {path}: there is no such file or folder"); std::process::exit(4) }
     let set = settings::Settings::read(); let (to, from) = mpsc::channel::<Ev>();
     if lines || !term::is_terminal() || std::env::var("TERM").is_ok_and(|t| t == "dumb") { let a = App::new(to.clone(), set, mode, true); plain::run(a, to, from, &path); return }
     let old = std::panic::take_hook(); std::panic::set_hook(Box::new(move |i| { term::end(); old(i) }));

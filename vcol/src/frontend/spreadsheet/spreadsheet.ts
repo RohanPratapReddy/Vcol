@@ -1,5 +1,6 @@
 import { Injector, Signal, computed, signal } from '@angular/core';
 import { copyText, count, plural, size } from '../common/data';
+import type { PatternHit } from '../common/find/patterns';
 import { Shell } from '../common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../common/frame/use';
 import { ask, askText } from '../common/ui/ask';
@@ -150,7 +151,7 @@ export class DatasetUse extends Use {
     if (v instanceof SheetDraft) return `vcol dataset run ${d.name} "${v.title()}"`;
     if (v instanceof PageDraft) return `vcol dataset run ${d.name} "${v.title()}"`;
     if (p?.key === 'config') return `vcol config list ${d.name}`;
-    if (p?.key === 'share') return `vcol package pack ${d.name}`;
+    if (p?.key === 'share') return `vcol pkg ${d.name}`;
     return `vcol dataset list ${d.name}`;
   });
 
@@ -246,6 +247,12 @@ export class DatasetUse extends Use {
       return a === 1 || (a === 2 && (await v.save()));
     };
     return p;
+  }
+  override searchedAs() {
+    return this.d() ? (4 as const) : null;
+  }
+  override showHit(h: PatternHit): void {
+    if (h.table !== undefined) this.table(h.table);
   }
   table(name: string, view = 'Rows'): void {
     const v = this.held(`table:${name}`, () => new TableDraft(this, this.d()!, name, new Edits()));

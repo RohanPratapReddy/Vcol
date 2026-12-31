@@ -448,11 +448,12 @@ export class Connection {
     this.send(kind, body, () => undefined).promise.catch(() => undefined);
   }
 
-  /** `all`: also the files that exports make, not only .vcol. */
-  async list(folder: number, path: string, all = false): Promise<readonly Entry[]> {
+  /** `all`: also the files that exports make, not only .vcol. 'every': all files that can be looked at; on servers it is the same as `all`. */
+  async list(folder: number, path: string, all: boolean | 'every' = false): Promise<readonly Entry[]> {
     let found: readonly Entry[] = [];
     const w = new PbWriter().uint(1, folder).text(2, path);
     if (all) w.bool(3, true);
+    if (all === 'every') w.bool(4, true);
     await this.send(ASK.LIST, w, (b) => {
       if (b.is === 'entries') found = b.entries;
     }).promise;

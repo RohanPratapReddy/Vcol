@@ -152,10 +152,49 @@ static struct { const char *step; double begun, last; uint64_t done; int shown; 
 static int c_see_own;                                                 /* 1: the command tells how far it is by itself, not what the library does for it (utils/cmd/fs.c) */
 static int c_seen(void) { return c_see_how; }
 static void c_see_off(void) { if (c_at.shown) { fputs("\r                                                  \r", stderr); fflush(stderr); c_at.shown = 0; } }      /* that line goes */
+/* The whole of a command. plan: its steps in their order, each with the share of the time it usually takes ("reading 40 packing 60"); steps that do not come at all give theirs to the others.
+ * lo..hi: the part of the whole that runs now, one of several files or commands. It never goes back, and 100 percent is only said by the end of the command. No plan: the whole is not known */
+#define c_all (c_st->all)
+static void c_slice(double lo, double hi) { c_all.lo = lo; c_all.hi = hi; c_all.first = c_all.now = -1; if (c_all.best < lo) c_all.best = lo; }
+/* file k of those that stand from first on in the command: as large a part as its bytes are */
+static void c_slice_file(const CArgs *a, uint32_t first, uint32_t k) {
+    static double all; static const CArgs *of; static double at; V9Stat st;
+    if (a->n <= first + 1) return;
+    if (of != a || k == first) { all = at = 0; of = a; for (uint32_t z = first; z < a->n; z++) all += v9_stat(c_path(a->pos[z]), &st) ? 1 : (double)st.st_size + 1; }
+    const double n = v9_stat(c_path(a->pos[k]), &st) ? 1 : (double)st.st_size + 1;
+    c_slice(at / all, (at + n) / all);
+    at += n;
+}
+/* the steps of the commands, and which part of the time each takes about: measured with tables of a million rows */
+static void c_plan(const CArgs *a) {
+    c_all.plan = NULL; c_all.best = 0; c_slice(0, 1);
+    if (!a->cmd) return;
+    static const struct { const char *name, *plan; } p[] = {{"import", "reading 40 packing 60"}, {"append", "reading 40 packing 60"}, {"paste", "reading 40 packing 60"}, {"pack", "reading 40 packing 60"}, {"merge", "reading 60 packing 40"},
+        {"export", "working 100"}, {"verify", "checking 100"}, {"sum", "checking 100"}, {"backup", "copying 100"}, {"cp", "reading 40 packing 60 copying 100"}, {"fold", "packing 100"}, {"vacuum", "packing 60 copying 40"},
+        {"set", "searching 40 packing 60"}, {"rm", "searching 40 packing 60"}, {"restore", "comparing 40 packing 60"}, {"cat", "searching 30 reading 70"}, {"head", "searching 30 reading 70"}, {"tail", "searching 30 reading 70"},
+        {"find", "searching 30 reading 70"}, {"grep", "searching 100"}, {"archive", "packing 100 working 100"}, {"partitions", "searching 40 reading 60 packing 100"}, {"dataset", "searching 40 reading 60 packing 100"}, {"fs", "copying 100"},
+        {"net", "copying 100 running 100"}, {"ver", "comparing 50 writing 50 copying 10"}, {"sql", "running 100"}, {"query", "running 100"}, {"doc", "running 100"}};
+    for (size_t k = 0; k < sizeof p / sizeof *p; k++) if (!strcmp(p[k].name, a->cmd->name)) c_all.plan = p[k].plan;
+    static const char *const joins[] = {"merge", "rebase", "pick", "revert", "finish"};
+    if (!strcmp(a->cmd->name, "ver") && a->n > 1) for (size_t k = 0; k < sizeof joins / sizeof *joins; k++) if (!strcmp(a->pos[1], joins[k])) c_all.plan = "merging 85 writing 15";
+}
+static double c_whole(const char *step, double part) {               /* 0 to 0.99, or -1 */
+    if (!c_all.plan) return -1;
+    char w[24]; int n = 0, k = 0, me = -1; double share[8], sum = 0, before = 0;
+    for (const char *p = c_all.plan; k < 8 && sscanf(p, "%23s %lf%n", w, &share[k], &n) == 2; p += n, k++) if (!strcmp(w, step) && (me < 0 || k <= c_all.now)) me = k;
+    if (me < 0) return c_all.best > 0 ? c_all.best : -1;
+    if (c_all.first < 0) c_all.first = me;
+    if (me < c_all.first) return c_all.best;
+    c_all.now = me;
+    for (int z = c_all.first; z < k; z++) { sum += share[z]; if (z < me) before += share[z]; }
+    const double x = c_all.lo + (c_all.hi - c_all.lo) * (before + share[me] * part) / sum;
+    if (x > c_all.best) c_all.best = x < 0.99 ? x : 0.99;
+    return c_all.best;
+}
 /* who NULL: the command itself. step NULL: it has ended. At most four times a second; on a terminal only from half a second on, so short work shows nothing */
 static void c_see(void *who, const char *step, uint64_t done, uint64_t total) {
     if (!c_see_how || (who && c_see_own)) return;
-    if (!step || !total) { c_see_off(); c_at.step = NULL; return; }
+    if (!step || !total) { c_see_off(); if (c_at.step) (void)c_whole(c_at.step, 1); c_at.step = NULL; return; }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
@@ -163,8 +202,10 @@ static void c_see(void *who, const char *step, uint64_t done, uint64_t total) {
     if (done > total) done = total;
     if (!done || done < c_at.done || now - c_at.last < 0.25) return;             /* never back */
     c_at.done = done; c_at.last = now;
-    if (c_see_how == 2) fprintf(stderr, "{\"progress\":\"%s\",\"done\":%llu,\"total\":%llu}\n", step, (unsigned long long)done, (unsigned long long)total);
-    else { fprintf(stderr, "\r%s: %u %%   ", step, (unsigned)((double)done / (double)total * 100)); c_at.shown = 1; }
+    const double part = (double)done / (double)total, whole = c_whole(step, part);
+    if (c_see_how == 2 && whole >= 0) fprintf(stderr, "{\"progress\":\"%s\",\"done\":%llu,\"total\":%llu,\"whole\":%.1f}\n", step, (unsigned long long)done, (unsigned long long)total, whole * 100);
+    else if (c_see_how == 2) fprintf(stderr, "{\"progress\":\"%s\",\"done\":%llu,\"total\":%llu}\n", step, (unsigned long long)done, (unsigned long long)total);
+    else { if (whole >= 0) fprintf(stderr, "\r%u %% (%s)      ", (unsigned)(whole * 100), step); else fprintf(stderr, "\r%s: %u %% of this step   ", step, (unsigned)(part * 100)); c_at.shown = 1; }
     fflush(stderr);
 }
 static void c_see_start(int lines) {

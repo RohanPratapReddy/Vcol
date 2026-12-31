@@ -40,6 +40,7 @@ typedef struct WpTask {
     WkCall c; W5Write w; VdbConvert conv; uint64_t version;
     vcol_work_fn fn; vcol_work_over told; uintptr_t ctx;             /* WP_FN: its result goes to told, so it is forgotten from the begin */
     int over, forgotten;
+    uint32_t far;                                                    /* 1 + how far it is, of 1000; 0: not known */
     uint64_t mail;                                                   /* the box it goes to with "next"; 0: none */
     uint64_t order;                                                  /* in which they were done */
     int64_t rc; char err[512]; WJBuf out;                            /* the result as JSON; none: {"result":rc} */
@@ -385,6 +386,10 @@ static int64_t wp_excel(WpTask *e, char *err, size_t errlen) {
     if (e->excel == 1) return w5_xlsx_sheets(e->from, &e->out, err, errlen) ? vu_classify(0, err) : 0;
     return e->excel == 2 ? vdb_excel_in(e->from, e->path, &e->x, &e->out, err, errlen) : vdb_excel_out(e->path, e->c.to, &e->x, &e->out, err, errlen);
 }
+static void wp_far(void *ctx, const char *step, uint64_t done, uint64_t total) {
+    WpTask *e = (WpTask *)ctx;
+    if (step && total && !strcmp(step, "running")) __atomic_store_n(&e->far, 1 + (uint32_t)((double)done / (double)total * 1000), __ATOMIC_RELAXED);      /* the other steps are only parts of a task */
+}
 static int64_t wp_one(WpTask *e, char *err, size_t errlen) {
     uint64_t n = 0;
     int rc;
@@ -416,8 +421,11 @@ static int64_t wp_one(WpTask *e, char *err, size_t errlen) {
 }
 static int64_t wp_run(void *ctx, char *err, size_t errlen) {          /* a span of the trace, by the name of the task */
     WpTask *e = (WpTask *)ctx;
+    const int see = !v9_work && e->op->how != WP_FN;
     const vcol_span s = vcol_trace_start_span(e->op->name);
+    if (see) vcol_progress(wp_far, ctx);
     const int64_t rc = wp_one(e, err, errlen);
+    if (see) vcol_progress(NULL, NULL);
     vcol_trace_end_span(&s);
     return rc;
 }
@@ -679,7 +687,7 @@ static void wp_sleep(double until) {                                 /* the lock
 /* id 0: the next one for the box */
 static int wp_wait(uint64_t id, uint64_t box, int64_t ms, WJBuf *out, char *err, size_t errlen) {
     const double until = wk_until(ms);
-    uint64_t open = 0;
+    uint64_t open = 0; uint32_t far = 0;
     WpTask *e;
     WP_LOCK();
     for (;;) {
@@ -691,14 +699,14 @@ static int wp_wait(uint64_t id, uint64_t box, int64_t ms, WJBuf *out, char *err,
             for (WpTask *x = wp.all; x; x = x->next) if (x->mail == box && !x->forgotten) { open++; if (x->over && (!e || x->order < e->order)) e = x; }
             if (e || !open) break;
         }
-        if (!ms || (until > 0 && mono_now() >= until)) { if (id) e = NULL; break; }
+        if (!ms || (until > 0 && mono_now() >= until)) { if (id) { far = __atomic_load_n(&e->far, __ATOMIC_RELAXED); e = NULL; } break; }
         wp_sleep(until);
     }
     if (e) wp_cut(e);
     WP_UNLOCK();
     if (e) { if (out) wp_say(e, out); wp_free(e); return VU_OK; }
     if (!out) return VU_OK;
-    if (id) { vu_s(out, "{\"task\":"); wp_n(out, id); vu_s(out, ",\"over\":false}"); }
+    if (id) { vu_s(out, "{\"task\":"); wp_n(out, id); vu_s(out, ",\"over\":false"); if (far) { vu_s(out, ",\"far\":"); wp_n(out, far - 1); } vu_s(out, "}"); }
     else { vu_s(out, "{\"open\":"); wp_n(out, open); vu_s(out, "}"); }
     return VU_OK;
 }

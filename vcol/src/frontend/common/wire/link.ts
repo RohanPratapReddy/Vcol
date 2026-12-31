@@ -13,7 +13,7 @@ export const aboveOf = (path: string): string => path.slice(0, Math.max(0, path.
 export const under = (above: string, name: string): string => (above ? `${above}/${name}` : name);
 
 /** Which part of the engine a question is for (backend/utils/app/use.c). */
-export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'perms' | 'blocks';
+export type UseOf = 'places' | 'file' | 'archive' | 'fs' | 'versions' | 'pages' | 'git' | 'package' | 'config' | 'perms' | 'blocks' | 'seal' | 'sign' | 'set' | 'folder' | 'many' | 'age' | 'about' | 'tree' | 'machine' | 'graphs' | 'copies' | 'addons';
 export interface UseOptions {
   /** Another file on the disk: what is packed, where it is unpacked. */
   readonly to?: Place;
@@ -131,6 +131,13 @@ export class Link extends Connection {
   /** Something about a text that is no file, such as Markdown that is being written. */
   viewText<R>(kind: 'markdown' | 'text' | 'hex', ask: object): Promise<R> {
     return this.json(ASK.VIEW, new PbWriter().uint(2, 5).text(6, kind).text(11, JSON.stringify(ask)));
+  }
+
+  /** Searching with patterns. `of`: 0 for a question about no file; the others are in common/find/patterns.ts. */
+  async search<R>(of: number, at: Place | null, ask: { readonly do: string } & Readonly<Record<string, unknown>>, stop?: AbortSignal): Promise<R> {
+    const w = new PbWriter().uint(1, of).text(4, JSON.stringify(ask));
+    if (at) w.uint(2, at.folder).text(3, at.path);
+    return (await this.long<R>(ASK.SEARCH, w, { stop })) as R;
   }
 
   /** Files that are open in another program of this computer. */

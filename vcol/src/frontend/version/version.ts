@@ -146,6 +146,10 @@ export class VersionUse extends Use {
     const p = await chooseFile(this.shell, { title, end: '.vcol' });
     if (p) await this.openFile(p);
   }
+  override searchedAs() {
+    const s = this.one()?.sort;
+    return s === 'archive' ? 2 : s === 'fs' ? 3 : s ? 4 : null;
+  }
   async openFile(at: Place): Promise<boolean> {
     if (!at.path.endsWith('.vcol')) return false;
     const b = await this.link.use<Brief>('versions', at, { do: 'brief' });

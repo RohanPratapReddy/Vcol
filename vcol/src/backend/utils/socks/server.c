@@ -404,15 +404,17 @@ static int vso_on_work(VsoTalk *t, char *err, size_t errlen) {
         if (sscanf((const char *)o.p, "{\"task\":%llu", &id) != 1) rc = vu_fail(err, errlen, VU_E_OTHER, "the task has no number");
     }
     free(q.p);
-    for (int k = 1; !rc; k++) {                                      /* every ten seconds a sign of life. Whoever has gone needs no answer: what only reads is ended, a change that has begun is finished */
-        const int n = snprintf(ask, sizeof ask, "{\"task\":%llu,\"ms\":10000}", id);
+    for (int k = 1, quiet = 0; !rc; k++) {                           /* every ten seconds a sign of life, and each second how far it is, when that is known. Whoever has gone needs no answer: what only reads is ended, a change that has begun is finished */
+        const int n = snprintf(ask, sizeof ask, "{\"task\":%llu,\"ms\":1000}", id);
         o.n = 0;
         if ((rc = vcol_port_work(VCOL_WORK_WAIT, ask, (uint64_t)n, &o, err, errlen))) break;
         wjb_put(&o, "", 1);
         o.n--;
         const char *over = strstr((const char *)o.p, "\"over\":");      /* in front of every text of the task */
         if (!over || strncmp(over, "\"over\":false", 12)) break;
-        if (vso_say(t->l, VSO_M_WAIT, (uint64_t)k, NULL, 0, no, sizeof no)) {
+        const char *far = strstr((const char *)o.p, "\"far\":");
+        if (!far && ++quiet % 10) continue;
+        if (vso_say(t->l, VSO_M_WAIT, far ? VSO_FAR | strtoul(far + 6, NULL, 10) : (uint64_t)k, NULL, 0, no, sizeof no)) {
             const int m = snprintf(ask, sizeof ask, "{\"task\":%llu}", id);
             (void)vcol_port_work(VCOL_WORK_CANCEL, ask, (uint64_t)m, NULL, no, sizeof no);
             (void)vcol_port_work(VCOL_WORK_FORGET, ask, (uint64_t)m, NULL, no, sizeof no);

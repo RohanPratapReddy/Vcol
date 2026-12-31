@@ -662,7 +662,7 @@ def alone(v):
     run("sql", "s.vcol", "SELECT 1", "--seal-key", "x", code=USAGE)
     run("missing.vcol", "SELECT 1", code=NOTFOUND)
     assert run.err.startswith("vcol-query query: ")
-    run("key", "s.vcol", "SET a 1", "--keep-days", "3", code=USAGE)
+    run("key", "s.vcol", "--keep-days", "3", "--keep", "SET a 1", code=USAGE)
     run("--nix", code=USAGE)
 
 
@@ -1176,7 +1176,34 @@ def rescue(v):
     v("sql", "s.vcol", "CREATE TABLE c (id int, w int); INSERT INTO c VALUES (1, 5), (2, 6)")
     v("sql", "s.vcol", "UPDATE c SET w = 7 WHERE id = 1", "--keep-days", "3")
     assert v.rows("log", "s.vcol", "-t", "c")[0]["until"]
-    v("key", "s.vcol", "SET a 1", "--keep-days", "3", code=USAGE)
+    # every row, in a table of a database file and in a plain file
+    v("rm", "s.vcol", "-t", "c", "--all", "--keep-days", "3")
+    assert v.rows("cat", "s.vcol", "-t", "c") == [] and v.rows("log", "s.vcol", "-t", "c")[0]["rows"] == 2
+    v("restore", "s.vcol", "2", "-t", "c", "--keep")
+    assert [r["w"] for r in v.rows("cat", "s.vcol", "-t", "c")] == [7, 6]
+    v("rm", "p.vcol", "--all", "--keep")
+    assert v.rows("cat", "p.vcol") == [] and v.rows("log", "p.vcol")
+    v("verify", "p.vcol")
+    v("restore", "p.vcol", str(v.rows("log", "p.vcol")[0]["version"]), "-y")
+    assert len(v.rows("cat", "p.vcol")) == 9
+    # keys
+    v("key", "s.vcol", "SET a 1")
+    v("key", "s.vcol", "--keep-days", "3", "SET a 2")
+    assert v.rows("log", "s.vcol", "-t", "db0.keys")[0]["until"]
+    v("key", "s.vcol", "--keep-days", "3", "FLUSHALL")
+    v("restore", "s.vcol", str(v.rows("log", "s.vcol", "-t", "db0.keys")[0]["version"]), "-t", "db0.keys", "-y")
+    assert "2" in v("key", "s.vcol", "GET a")
+    # several commands, one of which can keep nothing
+    v.write("z.csv", "id,x\n1,p\n2,q\n3,r\n")
+    v("import", "z.csv", "s.vcol", "-t", "z")
+    v("fold", "s.vcol", "-t", "z", "--storage", '{"safe":true}')
+    text = "UPDATE c SET w = w + 1 WHERE id = 1; DELETE FROM z WHERE id = 1; UPDATE c SET w = w + 1 WHERE id = 2"
+    had = len(v.rows("log", "s.vcol", "-t", "c"))
+    v("sql", "s.vcol", text, "--keep-days", "3", code=FAIL)
+    assert "command 2 failed" in v.err and "--from 2 goes on there" in v.err and len(v.rows("cat", "s.vcol", "-t", "z")) == 3
+    v("sql", "s.vcol", text, "--keep-days", "3", "--from", "2", "--for-good", "2")
+    assert [r["w"] for r in v.rows("cat", "s.vcol", "-t", "c")] == [8, 7] and len(v.rows("cat", "s.vcol", "-t", "z")) == 2
+    assert len(v.rows("log", "s.vcol", "-t", "c")) == had + 2 and not v.rows("log", "s.vcol", "-t", "z")
 
 
 def together(v):
@@ -1891,7 +1918,8 @@ def network(v):
         assert "a.vcol" in names and "sales" in names and "secret.txt" not in names and "link.vcol" not in names, names
         assert [json.loads(x)["path"] for x in net("ls", "--json", who="reader").splitlines()] == ["b.vcol"]
         # there and back
-        net("get", "a.vcol")
+        net("get", "a.vcol", "--progress")
+        assert '"progress":"copying"' in v.err and '"whole":' in v.err, v.err
         with open(v.path("a.vcol"), "rb") as f, open(v.path("data/a.vcol"), "rb") as g:
             assert f.read() == g.read()
         assert [json.loads(x) for x in net("cat", "a.vcol", "--json").splitlines()] == v.rows("cat", "a.vcol")
@@ -2068,8 +2096,12 @@ def kept_triggers(v):
     assert table() == [(1, 10, 20), (2, 20, 40), (3, 30, 60)]
     v("set", "s.vcol", "-t", "t", "v=1", "-w", "id = 1", "--yes")      # and without --keep nothing is kept
     assert "version" not in v.err
-    v("rm", "s.vcol", "-t", "t", "--all", "--keep", "--yes", code=FAIL)
-    assert "loses all its rows" in v.err and len(table()) == 3
+    had = v.rows("cat", "s.vcol", "-t", "t")
+    v("rm", "s.vcol", "-t", "t", "--all", "--keep", "--yes")          # every row, and back
+    assert had and v.rows("cat", "s.vcol", "-t", "t") == []
+    v("restore", "s.vcol", str(v.rows("log", "s.vcol", "-t", "t")[0]["version"]), "-t", "t", "--keep")
+    assert v.rows("cat", "s.vcol", "-t", "t") == had
+    assert len(table()) == 3
 
 
 def many_files(v):
@@ -2137,8 +2169,10 @@ def how_far(v):
         for x in said:
             assert 0 <= x["done"] <= x["total"], x
             if x["done"]:
-                assert x["done"] >= last.get(x["progress"], 0) or x["progress"] == "packing", said
+                assert x["done"] >= last.get(x["progress"], 0) or x["progress"] in ("packing", "running"), said
             last[x["progress"]] = x["done"]
+        whole = [x["whole"] for x in said if "whole" in x]            # of the whole command: it never goes back, and the end is not said before it is there
+        assert whole == sorted(whole) and all(0 <= w <= 99 for w in whole) and (len(whole) == len(said) or args[0] in ("fs", "partitions")), said
         return set(last)
 
     assert "reading" in steps("import", "big.csv", "big.vcol", "--progress") and "packing" in steps("import", "big.csv", "b2.vcol", env={"VCOL_PROGRESS": "json"})
@@ -2146,6 +2180,16 @@ def how_far(v):
     assert "checking" in steps("verify", "big.vcol", "--progress") and "copying" in steps("cp", "big.vcol", "b4.vcol", "--progress")
     assert "packing" in steps("partitions", "add", "s.ptn.lku", "t", "big.vcol", "--rows", "200000", "--progress")
     assert "searching" in steps("partitions", "read", "s.ptn.lku", "t", "--sort", "note", "--count", "3", "--progress")
+    v("init", "s.vcol")
+    v("import", "big.csv", "s.vcol", "-t", "t")
+    assert steps("sql", "s.vcol", "SELECT max(length(note)) FROM t; SELECT count(*) FROM t WHERE note LIKE '%9%'", "--progress") == {"running"}
+    v("ver", "big.vcol", "init")
+    v("ver", "big.vcol", "branch", "dev")
+    v("set", "big.vcol@dev", "name=a", "-w", "id = 5")
+    v("ver", "big.vcol", "commit", "dev", "-m", "a")
+    v("set", "big.vcol@main", "name=b", "-w", "id = 500000")
+    v("ver", "big.vcol", "commit", "main", "-m", "b")
+    assert "merging" in steps("ver", "--progress", "big.vcol", "merge", "dev", "--into", "main")
     v("fs", "f.vcol", "make")
     assert steps("fs", "f.vcol", "put", "big.csv", "/a.csv", "--progress") == {"copying"} and steps("fs", "f.vcol", "get", "/a.csv", "a.csv", "--progress") == {"copying"}
     assert open(v.path("a.csv")).read() == open(v.path("big.csv")).read()

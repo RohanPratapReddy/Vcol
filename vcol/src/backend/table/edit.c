@@ -852,9 +852,15 @@ static int same_columns(const W5Many *a, const W5Many *b) {
     for (uint32_t c = 0; c < a->ncols; c++) if (a->col_group[c] != b->col_group[c] || a->col_local[c] != b->col_local[c]) return 0;
     return 1;
 }
+static int ov_left(const W5Many *s) {                                /* 1: a version is there that is not over */
+    const uint64_t ended = ov_ended(s);
+    for (uint32_t k = 0; s && s->ov && k < s->ov->nlog; k++) if (s->ov->log[k].ver && s->ov->log[k].ver >= ended) return 1;
+    return 0;
+}
 static int ov_waits(const W5Many *s) {
     int yes = 0;
     for (uint32_t k = 0; s && s->ov && k < s->ov->nlog && !yes; k++) { const OvLog *g = &s->ov->log[k]; yes = !g->ver && !g->hist && g->xr != OV_BASE && (g->kind == OV_UPDATE || g->kind == OV_DELETE || g->kind == OV_DROP); }
+    if (s && s->ov && !s->rows) return !ov_left(s);                  /* all rows were deleted and kept: everything stays until the last version is over */
     return yes || ov_ended(s);
 }
 static __thread int64_t ov_now;                                      /* 0: the clock. Else the time that counts here: during one clean-up nothing more may end */
@@ -949,7 +955,7 @@ static int commit_go(const char *path, W5Many **sp, const Change *c, const W5Wri
     if (w->safe && (w->versioned || (w->keep_days && (c->nset || c->ndel || c->ndrop)))) { edit_fail(err, errlen, "a safe file holds no old values: no versions, and keep_days is 0"); goto out; }
     if (w->keep_days && !w->versioned && (c->nset || c->ndel || c->ndrop)) { own.versioned = 1; own.scope = NULL; own.scope_name = NULL; w = &own; }
     if (may_go(path, change_needs(c, w), err, errlen)) goto out;      /* the change as a whole, before its first byte */
-    const int ended = ov_ended(s) != 0;                              /* there is something to clean up, whatever this change does */
+    const int ended = s->rows ? ov_ended(s) != 0 : ov_waits(s);                              /* there is something to clean up, whatever this change does */
     uint8_t pct = w->fec_pct ? w->fec_pct : w5_fec_pct(path);
     W5Write fw = *w;
     fw.fec_pct = pct;                                                /* an append cuts the error correction off: the fold is told what there was */
@@ -1265,10 +1271,46 @@ static int append_once(const char *path, W5Many **sp, const W5In *in, uint32_t n
     Change c = {.what = "append", .rows = in, .nrows_cols = n};
     return commit(path, sp, &c, w, late, gen, err, errlen);
 }
+/* a plain file whose rows are all gone (fold_none) gets rows: it is written as the ordinary file it was. -> 1: it is none of these */
+static int append_none(const char *path, const W5In *in, uint32_t n, const W5Write *w, char *err, size_t errlen) {
+    if (vt_is(path) || !in || !n || !in[0].rows) return 1;
+    char e[200];
+    W5Many *s = w5set_open_few(path, 1, e, sizeof e);
+    const int none = s && !s->rows && !s->ov;                        /* only a list of tables holds one without rows */
+    w5set_close(s);
+    if (!none) return 1;
+    W5Lock l;
+    if (lock_wait(path, &l, err, errlen)) return -1;
+    int rc = -1;
+    char *tmp = NULL;
+    VHead head = hdr_plain;
+    W5Many *was = NULL, *now = NULL;
+    W5Write o = *w;
+    o.versioned = 0; o.keep_days = 0; o.fec_pct = w->fec_pct ? w->fec_pct : w5_fec_pct(path);
+    if (may_go(path, VCOL_MAY_WRITE | VCOL_MAY_APPEND, err, errlen) || !(was = w5set_open_ex(path, 2, 0, err, errlen))) goto out;
+    if (was->rows || was->ov) { rc = 1; goto out; }                  /* another program was first */
+    if (hdr_head(path, &head) <= 0) { edit_fail(err, errlen, "%s: bad header", path); goto out; }
+    if (n != w5set_ncols(was)) { edit_fail(err, errlen, "appended columns must have the same names and types"); goto out; }
+    if (!(tmp = tmp_name(path, "new"))) { edit_fail(err, errlen, "no random bytes"); goto out; }
+    if (parts_new(tmp, in, n, &o, NULL, 0, &head, err, errlen) || !(now = w5set_open(tmp, 2, err, errlen))) goto out;
+    for (uint32_t c = 0; c < n; c++) {
+        uint32_t a, b; const uint8_t *x = w5set_col_name(was, c, &a), *y = w5set_col_name(now, c, &b);
+        if (a != b || memcmp(x, y, a) || w5set_col_dtype(was, c) != w5set_col_dtype(now, c)) { edit_fail(err, errlen, "appended columns must have the same names and types, in the same order"); goto out; }
+    }
+    w5set_close(was); w5set_close(now); was = now = NULL;            /* no handle on the file while it is replaced (Windows) */
+    rc = rename_held(tmp, path) ? edit_fail(err, errlen, "%s: %s", path, strerror(errno)) : 0;
+out:
+    w5set_close(was); w5set_close(now);
+    if (tmp && rc) v9_unlink(tmp);
+    free(tmp);
+    w5box_unlock(&l);
+    return rc;
+}
 static int w5_append_go(const char *path, const W5In *in, uint32_t n, const W5Write *w, uint64_t *gen, char *err, size_t errlen) {
     W5Lock l;
     W5Many *s;
     if (vt_is(path)) { int first = vt_first(path, in, n, w, err, errlen); if (first <= 0) return first; }
+    else { const int none = append_none(path, in, n, w, err, errlen); if (none <= 0) return none; }
     if (!w->versioned && !(vt_is(path) && vt_strict(path))) {                                             /* writers encode at the same time and only the last step waits for the others */
         if ((s = w5set_open_few(path, 1, err, errlen))) {             /* else: read in the middle of another append, or no table at all */
             int rc = append_once(path, &s, in, n, w, &l, gen, err, errlen);
@@ -1392,6 +1434,23 @@ int w5_update(const char *path, uint64_t start, const W5In *in, uint32_t n, cons
 }
 static int w5_delete_rows_go(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen);
 static int free_delete(const char *path, const W5Op *o, uint32_t n, const W5Write *w, char *err, size_t errlen) { (void)n; return w5_delete_rows_go(path, o->rows, o->nrows, w, err, errlen); }
+/* every row goes. With its old values kept the table is changed like any other: its images stay below the one that says that all rows are gone, until the last version is over (fold_go) */
+static int delete_all(const char *path, W5Many **sp, const W5Write *w, char *err, size_t errlen) {
+    W5Write o = *w;
+    if (vt_is(path) && vt_opts(path, &o, err, errlen)) return -1;
+    if (!o.versioned && !o.keep_days) return vt_is(path) ? vt_clear(path, sp, w, err, errlen) : edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    if (ov_waits(*sp)) {                                             /* what was to go already must not stay for the sake of these rows */
+        W5Write f = *w;
+        f.versioned = 0; f.keep_days = 0; f.fec_pct = vt_is(path) ? 0 : w5_fec_pct(path);
+        if (fold(path, sp, &f, 0, 0, err, errlen) || !(*sp = w5set_open_ex(path, 2, 0, err, errlen))) return -1;
+    }
+    const uint64_t n = (*sp)->rows;
+    uint64_t *p = row_range(0, n);
+    Change c = {.what = "delete", .del = p, .ndel = n};
+    const int rc = commit(path, sp, &c, w, NULL, NULL, err, errlen);
+    free(p);
+    return rc;
+}
 static int w5_delete_rows_go(const char *path, const uint64_t *row_ids, uint64_t n, const W5Write *opts, char *err, size_t errlen) {
     if (!path || (!row_ids && n)) return edit_fail(err, errlen, "invalid argument");
     if (!n) return 0;
@@ -1406,7 +1465,7 @@ static int w5_delete_rows_go(const char *path, const uint64_t *row_ids, uint64_t
     qsort(d, n, 8, cmp_u64s);
     for (uint64_t q = 0; q < n; q++) if (d[q] < s->rows && (!m || d[q] != d[m - 1])) d[m++] = d[q];      /* rows that are not there are no error, as before */
     int rc = 0;
-    if (m == s->rows) rc = vt_is(path) ? vt_clear(path, &s, &w, err, errlen) : edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    if (m && m == s->rows) rc = delete_all(path, &s, &w, err, errlen);
     else if (m) { Change c = {.what = "delete", .del = d, .ndel = m}; rc = commit(path, &s, &c, &w, NULL, NULL, err, errlen); }
     free(d);
     w5set_close(s);
@@ -1436,7 +1495,7 @@ static int w5_delete_go(const char *path, uint64_t start, uint64_t count, const 
     if (!s) return -1;
     int rc = 0;
     if (start > s->rows || count > s->rows - start) rc = edit_fail(err, errlen, "rows out of range");
-    else if (count && count == s->rows) rc = vt_is(path) ? vt_clear(path, &s, w, err, errlen) : edit_fail(err, errlen, "a file keeps at least one row: delete the file instead");
+    else if (count && count == s->rows) rc = delete_all(path, &s, w, err, errlen);
     else if (count) {
         uint64_t *p = row_range(start, count);
         Change c = {.what = "delete", .del = p, .ndel = count};

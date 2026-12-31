@@ -9,6 +9,7 @@ static int c_verify(CArgs *a) {
     for (uint32_t k = 0; !rc && k < a->n; k++) {
         const char *f = a->pos[k];
         char err[512] = "";
+        c_slice_file(a, 0, k);
         if (c_has(a, "deep")) { rc = c_deep(a, f, &bad); continue; }
         if (c_pkg_is(f)) { const int no = c_pkg_check(a, f); if (no == CX_NONE) bad = 1; else rc = no; continue; }
         int db = vdb_is(c_path(f)) == 1;

@@ -270,6 +270,7 @@ static int c_rows_cmd(CArgs *a, int which) {
     for (uint32_t k = first; !rc && k < a->n; k++) {
         CTabs t;
         char *db = NULL, *view;
+        c_slice_file(a, first, k);
         
         if ((view = vq_view(a, a->pos[k], &db))) {
             uint64_t n = 0;

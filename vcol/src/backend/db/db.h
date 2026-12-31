@@ -97,6 +97,8 @@ int vdb_change(Vdb *d, const char *table, const W5Op *ops, uint32_t n, char *err
 void vdb_keep(Vdb *d, const W5Write *w);
 /* the table becomes what it was before the change `version` (w5_versions lists them), or only the scope of it. No trigger runs: computed columns have to agree. Outside of a transaction */
 int vdb_restore(Vdb *d, const char *table, uint64_t version, const char *scope, const W5Write *w, char *err, size_t errlen);
+/* from the next command on: VdbOpt.keep_days of this handle; 0: nothing is kept any more. keys: also what commands for keys replace and delete, which that option leaves out */
+void vdb_keep_days(Vdb *d, uint32_t days, int keys);
 int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen);       /* immediate: takes the writers' lock now, so the commit cannot conflict */
 int vdb_savepoint(Vdb *d, const char *name, char *err, size_t errlen);
 int vdb_release(Vdb *d, const char *name, char *err, size_t errlen);
@@ -122,6 +124,7 @@ int vdb_move(const char *path, const char *to, char *err, size_t errlen);
 int vdb_backup(const char *path, const char *dst, char *err, size_t errlen);              /* one state of the whole file, WAL included, while others go on */
 /* {"bytes","live","dead","waiting","wal","generation","databases","tables","deleted"}; dead: what vdb_vacuum gives back, new rows do not go there; waiting: dead bytes that still hold
  * old values because somebody reads; deleted: about how many of the live bytes belong to deleted rows, which become dead when the table is written again */
+int vdb_open_change(const Vdb *d);                                    /* 1: a transaction is open */
 int vdb_state(Vdb *d, WJBuf *out, char *err, size_t errlen);
 
 /* ================================================================ 5. the companion file, path.db */

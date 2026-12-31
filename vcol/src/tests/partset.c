@@ -572,16 +572,55 @@ static void t_days_db(void) {
     W5Many *m = w5set_open_at(a, 2, 1, e, sizeof e);
     OK(m && w5set_rows(m) == 3, "as it was");
     if (m) w5set_close(m);
-    OK(t_run(d, "DELETE FROM t"), "all rows cannot be kept");
+    OK(!t_run(d, "CREATE TABLE u (a INTEGER, b TEXT)") && !t_run(d, "INSERT INTO u VALUES (1, 'zero-wkpq93'), (2, 'more-hjxt28')") && !t_run(d, "DELETE FROM u"), "all rows go");
+    char *u = vdb_address(p, "main", "u");
+    m = w5set_open_at(u, 2, 1, e, sizeof e);
+    OK(versions_of(u, &until) == 1 && until > wall_ms() && vdb_rows(d, "u", e, sizeof e) == 0 && m && w5set_rows(m) == 2, "all rows are kept");
+    if (m) w5set_close(m);
+    OK(!vdb_vacuum(d, NULL, e, sizeof e) && versions_of(u, NULL) == 1, "a vacuum keeps them");
+    m = NULL;
     OK(!vdb_vacuum(d, NULL, e, sizeof e) && versions_of(a, NULL) == 2, "vacuum keeps them");
     ov_now = wall_ms() + (int64_t)6 * 86400000;
-    OK(!versions_of(a, NULL) && !vdb_vacuum(d, NULL, e, sizeof e), "over");
+    OK(!versions_of(a, NULL) && !versions_of(u, NULL) && !vdb_vacuum(d, NULL, e, sizeof e), "over");
     ov_now = 0;
-    OK(!vdb_close(d, e, sizeof e) && !versions_of(a, NULL) && !t_inside(p, "qzkw81", 6) && !t_inside(p, "vjxm47", 6), "gone");
+    OK(!vdb_close(d, e, sizeof e) && !versions_of(a, NULL) && !t_inside(p, "qzkw81", 6) && !t_inside(p, "vjxm47", 6) && !t_inside(p, "wkpq93", 6) && !t_inside(p, "hjxt28", 6), "gone");
+    { d = NULL; const VdbOpt again = {.idle_ms = UINT32_MAX}; OK(!vdb_open(p, &again, &d, e, sizeof e) && vdb_rows(d, "u", e, sizeof e) == 0 && !t_run(d, "INSERT INTO u VALUES (3, 'x')") && !vdb_close(d, e, sizeof e), "a table without rows, with its columns"); }
+    free(u);
     m = w5set_open_table(p, "main", "t", 2, e, sizeof e);
     OK(m && w5set_rows(m) == 2, "the table");
     if (m) w5set_close(m);
     free(a); remove(p);
+}
+
+/* a plain file that loses all its rows, and keeps them for some days */
+static void t_days_all(void) {
+    char p[600];
+    const int64_t day = 86400000;
+    W5Write w = opts(), plain = opts();
+    int64_t until = 0;
+    name_of(p, "days-all.vcol");
+    noisy(p, 3000, 0);
+    const int64_t gone = t_set1(p, 11, &plain);                       /* not kept: it must not stay because of the others */
+    const int64_t there = want_id[5];
+    OK(w5_delete(p, 0, rows, &plain, e, sizeof e), "without keeping them a file has a row");
+    w.keep_days = 5;
+    OK(!w5_delete(p, 0, rows, &w, e, sizeof e), "all rows: %s", e);
+    OK(!T_HOLDS(p, gone) && T_HOLDS(p, there) && !cln_waits(p, e, sizeof e), "what was to go is gone, the others are there");
+    OK(versions_of(p, &until) == 1 && until > wall_ms() + 4 * day && row_at(p, 1, 5, there) == 1, "as it was");
+    OK(!w5_compact(p, &plain, e, sizeof e) && versions_of(p, NULL) == 1 && row_at(p, 1, 5, there) == 1, "a fold keeps them");
+    OK(!w5_restore(p, 1, NULL, &w, e, sizeof e) && good(p), "restored: %s", e);
+    OK(!w5_delete(p, 0, rows, &w, e, sizeof e), "again");
+    ov_now = wall_ms() + 6 * day;
+    OK(cln_waits(p, e, sizeof e) == 1 && !cln_file(p, e, sizeof e), "over: %s", e);
+    OK(!T_HOLDS(p, there) && !versions_of(p, NULL) && !cln_waits(p, e, sizeof e), "nothing is left");
+    ov_now = 0;
+    W5Many *m = w5set_open(p, 2, e, sizeof e);
+    OK(m && !w5set_rows(m) && w5set_ncols(m) == 2, "a file without rows, with its columns: %s", e);
+    w5set_close(m);
+    W5In in[2];
+    t_two(in, want_id, want_x, rows);
+    OK(!w5_append(p, in, 2, &plain, NULL, e, sizeof e) && good(p), "rows come again: %s", e);
+    remove(p);
 }
 
 /* ================================================================ old values in a set */
@@ -834,7 +873,7 @@ int main(int argc, char **argv) {
     t_checkpoint(0); t_checkpoint(1); printf("checkpoints: %llu\n", (unsigned long long)checks);
     t_rescue(); printf("rescue files: %llu\n", (unsigned long long)checks);
     t_fields(); t_clean(0); t_clean(20); printf("clean-up: %llu\n", (unsigned long long)checks);
-    t_days(0); t_days(1); t_days_db(); printf("kept for days: %llu\n", (unsigned long long)checks);
+    t_days(0); t_days(1); t_days_db(); t_days_all(); printf("kept for days: %llu\n", (unsigned long long)checks);
     t_set_clean(0); t_set_clean(1); printf("old values in sets: %llu\n", (unsigned long long)checks);
     t_packed(0); clear(dir); (void)vu_mkdirs(dir, e, sizeof e); e[0] = 0; t_packed(20); printf("several tables in a member: %llu\n", (unsigned long long)checks);
     t_set(VPT_ROWS_EVEN, 0); t_set(VPT_ROWS_EVEN, 1); t_set(VPT_ROWS_SHUFFLED, 0); t_set(VPT_ROWS_MAP, 0);

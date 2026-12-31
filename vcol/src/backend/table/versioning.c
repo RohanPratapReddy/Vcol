@@ -1949,6 +1949,30 @@ out:
     free(want); free(again); free(rf.p); free(runs.p); w5b_keep_free(&runs.keep); in_free(&l); free(meta.p); pack_free(&pk); w5set_close(h);
     return rc;
 }
+/* a plain file without a row and without a version that needs its images: the columns alone, as a list of one table, which may be empty. Closes *sp */
+static int fold_none(const char *path, W5Many **sp, const VHead *head, uint8_t pct, char *err, size_t errlen) {
+    W5Keep keep = {0}; W5In *less = NULL; uint32_t n = 0;
+    char *tmp = tmp_name(path, "new"), *of = v9_strdup(path);
+    if (of && strlen(of) > 21 && !memcmp(of + strlen(of) - 21, ".new-", 5)) of[strlen(of) - 21] = 0;      /* a clean-up writes beside the file (tmp_name): the table has the name of the file */
+    char *name = of ? vd_stem(of) : NULL;
+    free(of);
+    if (!tmp || !name) { free(tmp); free(name); return edit_fail(err, errlen, "no random bytes"); }
+    int rc = pt_less(*sp, NULL, 0, &less, &n, &keep, err, errlen);
+    if (!rc) {
+        const VHead *was = w5_head;
+        W5Write w; w5_write_defaults(&w); w.fec_pct = pct;
+        const W5TableIn one = {name, less, n, &w, 0};
+        const WrTabs a = {&one, 1, 1};
+        w5_head = head;
+        rc = write_tabs(tmp, &a, &w, err, errlen);
+        w5_head = was;
+    }
+    w5set_close(*sp); *sp = NULL;                                    /* no handle on the file while it is replaced (Windows) */
+    if (!rc && rename_held(tmp, path)) rc = edit_fail(err, errlen, "%s: %s", path, strerror(errno));
+    if (rc) v9_unlink(tmp);
+    free(tmp); free(name); free(less); w5b_keep_free(&keep);
+    return rc ? -1 : 0;
+}
 /* writes the table *sp shows again as one segment (a large one as pieces, table/parts.c), with the history that is still wanted after it. forget: versions below it are dropped (0: none).
    deep: 0, or write all history again, packed, with at most this many differences in a row. The caller holds the lock; *sp is closed */
 static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t forget, uint32_t deep, char *err, size_t errlen) {
@@ -1972,11 +1996,17 @@ static int fold_go(const char *path, W5Many **sp, const W5Write *given, uint64_t
     VHead head = hdr_plain;                                          /* permissions, and in a partition file salt and id, stay. Its rows keep their ids, by which its set finds them */
     if (!vt_is(path)) { const int is = hdr_head(path, &head); if (is <= 0) return edit_fail(err, errlen, "%s: %s", path, is ? strerror(errno) : "bad header"); }
     const int stamped = head.stamped;
+    W5Write hold = *given; hold.versioned = 0; hold.keep_days = 0;
+    const uint64_t asked = forget;
     forget = ov_over(s, forget);                  /* versions that were kept for some days go with every rewrite */
     for (uint32_t i = 0; o && i < o->nlog; i++) if (o->log[i].ver && o->log[i].ver >= forget) { first = i; break; }
     if (o) scopes = scopes_text(s, &sc);
     tail = scopes || (o && first < o->nlog);
     if (w5_name_from && tail) { edit_fail(err, errlen, "a table with versions or scopes keeps the names of its columns: drop them first"); goto out; }
+    if (!s->rows) {                                                  /* all rows were deleted, and kept. As long as a version needs them everything stays as it is; then the table is empty */
+        rc = asked && ov_left(s) ? edit_fail(err, errlen, "a table without rows: its versions go all together, or not at all") : ov_left(s) ? 0 : vt_is(path) ? vt_clear(path, sp, &hold, err, errlen) : s->ov ? fold_none(path, sp, &head, pct, err, errlen) : 0;
+        goto out;
+    }
     if (!scopes) sc.n = 0;                                           /* "{}" is not worth an image */
     if (!deep && (rc = parts_fold(path, sp, given, first, tail, &sc, &head, pct, err, errlen)) != 1) goto out;      /* only the pieces that have old values */
     if (!vt_is(path) && !stamped) head.ident = 1;                    /* a file from before there were uids gets one when all of it is written anew */

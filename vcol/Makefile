@@ -242,7 +242,7 @@ check: $(B)/test $(B)/cross $(B)/safe $(B)/safe_rust $(B)/trees $(B)/graphs $(B)
 	cd $(B) && TMPDIR=$(B) $(B)/first
 	cd $(B) && TMPDIR=$(B) $(B)/history
 	cd $(B) && TMPDIR=$(B) $(B)/desk
-	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; mkdir -p uid.tmp; ./uid $(B)/uid.tmp; fi
+	if [ -n "$(FORKS)" ]; then set -e; cd $(B); export TMPDIR=$(B); rm -rf late.tmp; mkdir -p dataset.tmp config.tmp late.tmp; ./dataset $(B)/dataset.tmp; ./config $(B)/config.tmp; ./late $(B)/late.tmp all 3; rm -rf uid.tmp; mkdir uid.tmp; ./uid $(B)/uid.tmp; fi
 	cd $(B) && TMPDIR=$(B) $(B)/tables $(REPO)/.dmp/conformance/*.vcol
 	mkdir -p $(B)/commands.tmp && $(B)/commands $(B)/commands.tmp
 	$(B)/threads $(B)/commands.tmp

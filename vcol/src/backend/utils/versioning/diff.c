@@ -867,6 +867,7 @@ static void vvd_hash_val(const W5Val *v, const uint64_t seed[2], uint64_t *h) {
     free(st);
 }
 static int vvd_hash(W5Many *s, const uint32_t *cols, uint32_t nc, uint64_t start, uint64_t n, const uint64_t seed[2], uint64_t *h, char *err, size_t errlen) {
+    { V9Part *const tell = v9_part_here(); if (tell && !strcmp(tell->step, "comparing")) v9_part_add(tell, n); }
     memset(h, 0, (size_t)n * 16);
     for (uint64_t at = 0; at < n;) {
         const uint64_t m = n - at < VVD_BATCH ? n - at : VVD_BATCH;
@@ -1275,7 +1276,7 @@ static void vvd_come(VvdList *l, int what, uint32_t ti, uint32_t col, const uint
 enum { VVD_NOTHING = 1, VVD_TOO_MUCH = 2 };
 /* what leads from the top of a to the top of b: into a new diff file at path (NULL: only counted). *to: the state of b, with what changed; vvd_state_free. stamp: bytes 256 .. 319.
  * -> VU_OK, VVD_NOTHING: there is no difference, VVD_TOO_MUCH: more than should be laid over: make a complete version. force: also when nothing is different */
-static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[64], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
+static int vvd_make_go(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[64], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
     const VvdState *sa = vvd_top(a), *sb = vvd_top(b);
     VvdList list = {0};
     Vdb *out = NULL;
@@ -1392,6 +1393,13 @@ static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, cons
     if (rc) vvd_state_free(to);
     return rc ? rc : big ? VVD_TOO_MUCH : any || force ? VU_OK : VVD_NOTHING;
 }
+static uint64_t vvd_rows_of(const VvdState *s) { uint64_t n = 0; for (uint32_t k = 0; k < s->n; k++) if (!s->t[k].parts) n += s->t[k].rows; return n; }
+static int vvd_make(const VvdChain *a, const VvdChain *b, const char *path, const uint8_t stamp[64], const VvdVer *ver, int force, VvdState *to, char *err, size_t errlen) {
+    V9Part tell; v9_part_begin(&tell, "comparing", vvd_rows_of(vvd_top(a)) + vvd_rows_of(vvd_top(b)));
+    const int rc = vvd_make_go(a, b, path, stamp, ver, force, to, err, errlen);
+    v9_part_end(&tell);
+    return rc;
+}
 
 /* ================================================================ a chain as one complete ordinary file */
 
@@ -1442,6 +1450,7 @@ static int vvd_pour(const VvdSrc *x, const char *addr, int append, char *err, si
         if (!(rc = vvd_src_rows(x, at, m, &l, err, errlen)) && w5sw_push(w, l.c, l.n, err, errlen)) rc = vpt_w5(err, VU_E_IO);
         in_free(&l);
         at += m;
+        { V9Part *const tell = v9_part_here(); if (tell && !strcmp(tell->step, "writing")) v9_part_add(tell, m); }
     }
     if (w) { if (rc) w5sw_abort(w); else if (w5sw_finish(w, NULL, err, errlen)) rc = vpt_w5(err, VU_E_IO); }
     return rc;
@@ -1495,7 +1504,7 @@ static int vvd_table_new(const VvdChain *c, Vdb *d, const char *path, uint32_t k
     return rc;
 }
 /* path must not be there. of: a file whose kind it has: an archive stays one */
-static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx, const char *of, const char *path, char *err, size_t errlen) {
+static int vvd_flatten_go(int kind, const VvdState *st, VvdOpen open, void *ctx, const char *of, const char *path, char *err, size_t errlen) {
     int rc = VU_OK;
     VvdSrc x = {0};
     if (kind == VVR_TABLE) {
@@ -1546,6 +1555,14 @@ static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx,
     }
     free(late);
     { char e[300] = ""; const int q = vdb_close(d, e, sizeof e); if (q && !rc) rc = vu_fail(err, errlen, q, "%s", e); }
+    return rc;
+}
+static int vvd_flatten_as(int kind, const VvdState *st, VvdOpen open, void *ctx, const char *of, const char *path, char *err, size_t errlen) {
+    uint64_t all = 0;
+    for (uint32_t k = 0; k < st->n; k++) if (!st->t[k].parts) all += st->t[k].rows;
+    V9Part tell; v9_part_begin(&tell, "writing", all);
+    const int rc = vvd_flatten_go(kind, st, open, ctx, of, path, err, errlen);
+    v9_part_end(&tell);
     return rc;
 }
 static int vvd_flatten(const VvdChain *c, const char *path, char *err, size_t errlen) { return vvd_flatten_as(c->kind, vvd_top(c), vvd_open_src, (void *)c, c->path, path, err, errlen); }

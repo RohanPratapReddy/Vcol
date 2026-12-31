@@ -20,13 +20,14 @@
 
 #define O_END {0, NULL, 0, NULL, NULL}
 #define O_DAYS {0, "keep-days", CO_NUM, "N", "what the commands delete or replace can be got back for N days (vcol log, vcol restore)"}
+#define O_STEPS {0, "from", CO_NUM, "N", "begin with command number N of the text"}, {0, "for-good", CO_NUM, "N", "with --keep-days: command number N keeps nothing"}
 #define O_LANGUAGE {0, "db", CO_TEXT, "NAME", "the database to begin with"}, {0, "keep-going", CO_FLAG, NULL, "go on with the next command behind an error"}, {0, "time", CO_FLAG, NULL, "how long each command took"}, \
     {0, "read-only", CO_FLAG, NULL, "nothing can be changed"}, {0, "user", CO_TEXT, "NAME", "log in as NAME (SET RIGHTS passwords); the password is asked for"}, {0, "password-file", CO_TEXT, "FILE", "or read from FILE"}, {0, "memory", CO_NUM, "SIZE", "what a command may take, like 1G (256M)"}
 #define O_FROM_FILE {'f', "file", CO_TEXT, "FILE", "the commands are in FILE, - is standard input"}, {0, "tx", CO_FLAG, NULL, "all of the commands, or none of them"}
 #define O_PARAM {'p', "param", CO_TEXT, "VALUE", "a value for $1 or ?; again for the next one. text:42 is a text, null: is null"}
 #define O_DOCS {0, "types", CO_FLAG, NULL, "documents with the types of their numbers"}, {0, "pretty", CO_FLAG, NULL, "documents over several lines"}
-static const COpt vo_query[] = {O_FROM_FILE, O_PARAM, O_DOCS, O_DAYS, O_LANGUAGE, O_END}, vo_sql[] = {O_FROM_FILE, O_PARAM, O_DAYS, O_LANGUAGE, O_END}, vo_doc[] = {O_FROM_FILE, O_DOCS, O_DAYS, O_LANGUAGE, O_END},
-    vo_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_CHANGE, O_LANGUAGE, O_END},
+static const COpt vo_query[] = {O_FROM_FILE, O_PARAM, O_DOCS, O_DAYS, O_STEPS, O_LANGUAGE, O_END}, vo_sql[] = {O_FROM_FILE, O_PARAM, O_DAYS, O_STEPS, O_LANGUAGE, O_END}, vo_doc[] = {O_FROM_FILE, O_DOCS, O_DAYS, O_STEPS, O_LANGUAGE, O_END},
+    vo_key[] = {{'f', "file", CO_TEXT, "FILE", "the commands are in FILE, one in a line"}, {'x', "stdin", CO_FLAG, NULL, "the last argument comes from standard input"}, O_CHANGE, O_STEPS, O_LANGUAGE, O_END},
     vo_shell[] = {{0, "doc", CO_FLAG, NULL, "begin with documents"}, {0, "key", CO_FLAG, NULL, "begin with keys"}, O_PARAM, O_DOCS, O_LANGUAGE, {0, "history", CO_TEXT, "FILE", "keep what is typed in FILE"}, O_END};
 static const COpt vo_programs[] = {{0, "text", CO_FLAG, NULL, "with their texts"}, {0, "changes", CO_FLAG, NULL, "only what is new, changed or gone since they were approved here"}, {0, "approve", CO_FLAG, NULL, "show them, ask, and let them run on this computer"}, O_END};
 #define O_NAME {0, "name", CO_TEXT, "NAME", "which text of the file (main)"}

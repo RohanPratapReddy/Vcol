@@ -965,7 +965,7 @@ typedef struct VTx {
     VPend *pend; uint32_t npend;
     int left;                                                        /* old bytes are still there: somebody reads */
     int purge;                                                       /* W5_PURGE_: what a change does with the old values */
-    uint32_t keep_days;                                              /* of the handle (VdbOpt) */
+    uint32_t keep_days; int keep_keys;                               /* of the handle (VdbOpt), vdb_keep_days */
     int moves;                                                       /* a checkpoint that was asked for: nothing is new */
     int told;                                                        /* a commit was made: the replicas are told once the lock is gone */
     VLive *live;                                                     /* a transaction that changes tables */
@@ -1769,7 +1769,7 @@ static int vt_opts(const char *path, W5Write *w, char *err, size_t errlen) {
             wj_free(&j);
         }
     }
-    if (!rc && vt_tx && !w->versioned && !w->keep_days && !vt_is_keys(d->name, t->name)) w->keep_days = vt_tx->keep_days;      /* a version somebody asked for does not end */
+    if (!rc && vt_tx && !w->versioned && !w->keep_days && (vt_tx->keep_keys || !vt_is_keys(d->name, t->name))) w->keep_days = vt_tx->keep_days;      /* a version somebody asked for does not end */
     if (own) vr_free(r);
     return rc ? -1 : 0;
 }
@@ -3177,7 +3177,7 @@ static int vt_clear(const char *path, W5Many **sp, const W5Write *w, char *err, 
     W5Write o = *w;
     if (may_go(path, VCOL_MAY_DELETE, err, errlen)) { vt_code = VU_E_PERM; return -1; }
     if (vt_opts(path, &o, err, errlen)) return -1;
-    if (o.versioned || o.keep_days) { VT_NO(VU_E_UNSUPPORTED, "a table that loses all its rows cannot keep them, neither as a version nor for some days"); return -1; }
+    if (s->rows && (o.versioned || o.keep_days)) { VT_NO(VU_E_UNSUPPORTED, "a table that loses all its rows cannot keep them, neither as a version nor for some days"); return -1; }
     if (vt_need_tx(path, &d, &t, err, errlen) || vt_may_write(vt_tx->r, path, t, &r, err, errlen) || vt_logs(r, t, err, errlen)) return -1;
     VuSchema c;
     int rc = vt_schema(s, &c);
@@ -3503,6 +3503,7 @@ typedef struct { uint8_t id[16]; uint64_t gen, rows, bytes; } MCapped;      /* w
 struct Vdb {
     char *file, *use; VdbOpt o;
     int pid, in, now, mutex;                                         /* in: a transaction is open; now: it has the writers' lock */
+    int keep_keys;                                                   /* vdb_keep_days */
     VSnap snap; VReg *was;                                           /* the state at its begin */
     VLive *live; VReg *was0; VSnap snap0; VChg *chg0; uint32_t nchg0;      /* live: it has created or changed tables, so was is its own newest state. The rest: as it was before that */
     VNoted *notes; uint32_t nnotes;
@@ -3873,7 +3874,7 @@ static int vd_enter(Vdb *d, int ddl, W5Lock *l, char *err, size_t errlen) {
     old_left = old_many = 0;
     if (lock_given >= 0) { v9_close_fd(lock_given); lock_given = -1; }
     if (rc) { d->now = 0; vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; return vt_class(err); }      /* the lock of an immediate transaction is gone: from here on it is one like others */
-    vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1; vt_tx->purge = d->o.purge_now ? W5_PURGE_NOW : W5_PURGE_LATER; vt_tx->keep_days = d->o.keep_days;
+    vt_tx->normal = d->o.durability == VDB_NORMAL; vt_tx->later = 1; vt_tx->purge = d->o.purge_now ? W5_PURGE_NOW : W5_PURGE_LATER; vt_tx->keep_days = d->o.keep_days; vt_tx->keep_keys = d->keep_keys;
     if (ddl && (rc = need && may_go(d->file, need, err, errlen) ? VU_E_PERM : vt_to_file(vt_tx, err, errlen))) { vt_leave(l, rc, err, errlen); vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; }
     return rc;
 }
@@ -5231,6 +5232,8 @@ void vdb_keep(Vdb *d, const W5Write *w) {
     if (!d) return;
     d->keep = w && (w->versioned || w->keep_days); d->label = w ? w->version_label : NULL; d->scope = w ? w->scope_name : NULL; d->days = w ? w->keep_days : 0; d->made = w ? w->version_made : NULL;
 }
+void vdb_keep_days(Vdb *d, uint32_t days, int keys) { if (d) { d->o.keep_days = days; d->keep_keys = days && keys; if (d->in && vt_tx && d->file && vt_tx->file && !strcmp(vt_tx->file, d->file)) { vt_tx->keep_days = days; vt_tx->keep_keys = d->keep_keys; } } }
+int vdb_open_change(const Vdb *d) { return d && d->in; }
 static void fl_unlink(Vdb *d, uint32_t k);                            /* code/files.c */
 int vdb_begin(Vdb *d, int immediate, char *err, size_t errlen) {
     VD_BEGIN(d);

@@ -989,6 +989,7 @@ typedef struct {
     uint64_t *no; uint32_t *in;                                       /* number: for changes, the row numbers and the partitions they are in */
     int (*flow)(void *own, uint64_t n); void *own; uint8_t *need;     /* flow: gets the rows by the piece instead of all at once, they go afterwards. need: it reads only these columns (and those of the conditions), NULL: all */
     struct QNear *near;                                               /* only the first rows in the order of a column are wanted, NULL: no */
+    uint64_t left, joins, joined;                                     /* how far it is (qr_count): rows to be read, rows to be joined to it, and how many of them are */
     W5Many **set; uint64_t skip;                                      /* set: every file stays open there, by partition. skip: so many rows that pass are left out first */
 } QItem;
 typedef struct { XE *e; uint64_t mask; int late; } QCond;             /* mask: the tables it looks at; late: with a subquery or a value from outside */
@@ -1007,7 +1008,7 @@ static int qm_number(XCtx *c, const XE *e, XVal *out);
 static int pg_function(XCtx *c, const XE *e, XVal *out);
 
 typedef struct QFrame { const QPlan *p; const XVal *row, *slot; struct QFrame *up; } QFrame;
-typedef struct { Vdb *d; XMem *mem; const XVal *param; uint32_t nparam; int64_t now; const volatile int *stop; double until; int deep, views; char *err; size_t errlen; int locks, again, renew, none; XVal *lam; QScope *lam_at; } QRun;      /* until: mono_now() at which it gives up, 0: never */
+typedef struct { Vdb *d; XMem *mem; const XVal *param; uint32_t nparam; int64_t now; const volatile int *stop; double until; int deep, views; char *err; size_t errlen; int locks, again, renew, none; XVal *lam; QScope *lam_at; V9Part *tell; double each, some; } QRun;      /* until: mono_now() at which it gives up, 0: never */
 #define QR_NO(code, ...) vu_fail(r->err, r->errlen, (code), __VA_ARGS__)
 #define QR_BIG() QR_NO(VU_E_LIMIT, "the command needs more memory than it may use")
 
@@ -1764,6 +1765,39 @@ static int qx_open(QRun *r, const QItem *t, uint32_t q, W5Many **s) {      /* a 
     d->use = use;
     return !*s && r->err[0] ? vu_classify(0, r->err) : VU_OK;
 }
+/* ---- how far a command is: a row of a table that is read counts one, and so does a row that is looked up in the next table of a join. Nobody looks: nothing is counted */
+#define QR_WHOLE 1000000u
+static uint64_t qr_count(QRun *r, const QSel *q, int deep) {
+    uint64_t sum = 0, first = 0;
+    const QPlan *p = q ? (const QPlan *)q->plan : NULL;
+    if (!p || deep > 20) return 0;
+    if (q->left || q->right) return qr_count(r, q->left, deep + 1) + qr_count(r, q->right, deep + 1);
+    for (uint32_t k = 0; k < p->nit; k++) {
+        QItem *t = &p->it[k]; uint64_t n = 0;
+        if (t->sub) n = qr_count(r, t->sub, deep + 1);
+        else if (t->env) n = t->env->q ? qr_count(r, t->env->q, deep + 1) : 0;
+        else if (!t->cached && !t->made && !t->left) {
+            for (uint32_t z = 0; z < t->npart; z++) { W5Many *s = NULL; if (!qx_open(r, t, z, &s) && s) { n += w5set_rows(s); w5set_close(s); } r->err[0] = 0; }
+            t->left = n;
+        }
+        if (!k) first = n; else if (!t->side) sum += t->joins = first;
+        sum += n;
+    }
+    return sum;
+}
+static void qr_far(QRun *r, V9Part *tell, const QSel *q, uint32_t to) {      /* reading what q needs brings the command to `to` of QR_WHOLE */
+    if (!tell || !tell->w || tell->total != QR_WHOLE) return;
+    const uint64_t n = qr_count(r, q, 0);
+    r->tell = n ? tell : NULL; r->each = n ? (double)(to - tell->done) / (double)n : 0;
+}
+static void qr_read(QRun *r, uint64_t *left, uint64_t n) {
+    if (n > *left) n = *left;
+    *left -= n;
+    if (!r->tell || !n) return;
+    r->some += (double)n * r->each;
+    const uint64_t x = (uint64_t)r->some;
+    if (x) { r->some -= (double)x; v9_part_add(r->tell, x); }
+}
 /* ---- ORDER BY a column LIMIT n: not every row has to be looked at. A limit T is guessed, so that about need rows lie before it: from the bounds of the chunks when the rows are more
  * or less in order, else from the values of the column. The search then gives exactly the rows up to T, each of them is tested as any other. When as many pass as are wanted, no row
  * behind T can be among the first; when not, the same begins again with more, and at last with all. So a bad guess costs time, never a row. In here everything rises: descending
@@ -1931,6 +1965,7 @@ static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, Q
             if (now && qx_near(r, p, at, t, cols, safe, s, &ids, &some)) { uint64_t z = 0; while (z < some && ids[z] < a) z++; memmove(ids, ids + z, (size_t)(some - z) * 8); rows = some - z; a = 0; if (!rows) break; }
             uint64_t n = rows - a < 4096 ? rows - a : 4096;
             if ((rc = qr_stop(r))) break;
+            qr_read(r, &t->left, n);
             if (nuse && (ids ? w5set_take(s, some_cols, nuse, ids + a, n, v, r->err, r->errlen) : w5set_read_columns(s, some_cols, nuse, a, n, 1, v, r->err, r->errlen))) { rc = vu_classify(0, r->err); break; }
             for (uint32_t z = t->w, y = nuse; z-- > 0 && y < t->w;) { if (use[z]) v[z] = v[--y]; else memset(&v[z], 0, sizeof v[z]); }      /* each to its place */
             memset(off, 0, (size_t)t->w * 8);
@@ -1961,6 +1996,7 @@ static int qx_table(QRun *r, const QPlan *p, uint32_t at, QFrame *up, XMem *m, Q
         if (t->set) t->set[q] = s; else w5set_close(s);
     }
     if (t->flow && !rc && o->n) { rc = t->flow(t->own, o->n); o->n = o->cap = 0; o->v = NULL; }
+    qr_read(r, &t->left, t->left);                                    /* others were not needed */
     xm_free(&tmp);
     return rc;
 }
@@ -2018,7 +2054,7 @@ static int qx_join(QRun *r, const QPlan *p, uint32_t k, QFrame *f, XVal *row, XM
     for (uint64_t q = 0; q < left->n && !rc; q++) {
         const uint64_t *tup = qt_at(left, q);
         int found = 0, all = !nh, null = 0;
-        if (!(q & 1023) && (rc = qr_stop(r))) break;
+        if (!(q & 1023)) { if ((rc = qr_stop(r))) break; if (r->tell && t->joins) { uint64_t now = (uint64_t)((double)q / (double)left->n * (double)t->joins), more = now > t->joined ? now - t->joined : 0; ((QItem *)(uintptr_t)t)->joined += more; qr_read(r, &more, more); } }
         qt_fill(p, tup, k, row);
         key.n = 0;
         for (uint32_t z = 0; z < nh && !rc; z++) { XVal v; if (x_eval(&c, lk[z], &v)) { rc = c.code; break; } int w = x_class(&v); null |= !w; if (w && cls[z] && w != cls[z]) all = 1; qk_put(&key, &v, 1); }      /* other types on both sides: every pair is tested */
@@ -3834,7 +3870,11 @@ static int qc_rows(QRun *r, const QCmd *q, VdbResult *s) {
     qw_named(p, q->ncol, s);
     if (!row) rc = QR_BIG();
     if (!rc) rc = qx_limits(r, sel, &f, r->mem, &skip, &most);
+    V9Part *const tell = v9_part_here();
+    if (!rc) qr_far(r, tell, sel, QR_WHOLE / 10 * 4);
     if (!rc) rc = qx_from(r, p, &f, row, r->mem, &tup);
+    r->tell = NULL;
+    if (tell && tell->total == QR_WHOLE) { v9_part_to(tell, QR_WHOLE / 10 * 4); v9_part_room(tell, QR_WHOLE / 10 * 6); }      /* writing it is the rest */
     uint64_t *i = (uint64_t *)edit_xmalloc((size_t)tup.n * 8 + 8), *no = (uint64_t *)edit_xmalloc((size_t)tup.n * 8 + 8), n = 0;
     uint32_t *part = (uint32_t *)edit_xmalloc((size_t)tup.n * 4 + 4);
     uint8_t *seen = (uint8_t *)edit_xcalloc((size_t)it->rows.n + 1);
@@ -3955,7 +3995,7 @@ static int qc_insert(QRun *r, const QCmd *q, VdbResult *s, int alone) {
     QCalc calc; memset(&calc, 0, sizeof calc); XE **only = NULL;
     if (!rc) rc = qz_open(t.ru, &t.c, &calc, r->mem, 0, r->err, r->errlen);
     for (uint32_t k = 0; k < w && !rc; k++) rc = qw_default(r, &c, &t, k, &dflt[k]);
-    if (!rc && q->q) { if (!(rc = qn_plan(r, q->q, NULL, NULL))) rc = qx_run(r, q->q, NULL, r->mem, &src); n = src.n; if (!rc && src.w > nc) rc = QR_NO(VU_E_ARG, "%u values for %u columns", src.w, nc); if (!rc && src.w < nc && (q->ncol)) rc = QR_NO(VU_E_ARG, "%u values for %u columns", src.w, nc); }
+    if (!rc && q->q) { V9Part *const tell = v9_part_here(); if (!(rc = qn_plan(r, q->q, NULL, NULL))) { qr_far(r, tell, q->q, QR_WHOLE / 10 * 5); rc = qx_run(r, q->q, NULL, r->mem, &src); } r->tell = NULL; if (tell && tell->total == QR_WHOLE) { v9_part_to(tell, QR_WHOLE / 10 * 5); v9_part_room(tell, QR_WHOLE / 10 * 5); } n = src.n; if (!rc && src.w > nc) rc = QR_NO(VU_E_ARG, "%u values for %u columns", src.w, nc); if (!rc && src.w < nc && (q->ncol)) rc = QR_NO(VU_E_ARG, "%u values for %u columns", src.w, nc); }
     else n = 1;
     if (!rc && !(full = (XVal *)xm_get(r->mem, (n * w + 1) * sizeof *full))) rc = QR_BIG();
     skip = (uint8_t *)edit_xcalloc((size_t)n + 1); want = (uint8_t *)edit_xcalloc((size_t)n + 1); give = (uint64_t *)edit_xmalloc((size_t)n * 8 + 8);
@@ -5135,11 +5175,12 @@ static int qx_one(Vdb *d, const char *sql, const VdbCell *params, uint32_t npara
             if (!rc && own && !d->in) rc = vdb_begin(d, change && hard && !p.locks, err, errlen);      /* hard 2: it has begun already, and has its locks on rows */
             int begun = own && d->in;
             r->locks = LINE_THERE && d->in && !d->only && !d->o.read_only; r->again = !own || change;
+            V9Part tell; v9_part_begin(&tell, "running", QR_WHOLE);
             if (!rc && nwith) { rc = qm_with(r, &p, with, nwith); if (!rc && c.q && qm_attach(&p, c.q, with, nwith, rec)) rc = p.q.bad; if (!rc) for (uint32_t k = 0; k < nwith; k++) if (all && with[k].cmd) s->changed += with[k].cmd->nset; }
             if (!rc && p.into) { char e[8]; if (begun) vdb_rollback(d, NULL, e, sizeof e); else d->nest = 1; rc = qd_make(r, p.into, 0, c.q, s); if (!begun) d->nest = 0; }
             else if (!rc) {
                 const uint64_t others = s->changed;
-                if (read) { if (!(rc = qn_plan(r, c.q, NULL, NULL))) rc = qx_run(r, c.q, NULL, &s->mem, &s->rows); if (!rc) { s->name = ((const QPlan *)c.q->plan)->name; s->ncol = ((const QPlan *)c.q->plan)->nout; } }
+                if (read) { if (!(rc = qn_plan(r, c.q, NULL, NULL))) { qr_far(r, &tell, c.q, c.q->norder ? QR_WHOLE / 10 * 8 : QR_WHOLE); rc = qx_run(r, c.q, NULL, &s->mem, &s->rows); } if (!rc) { s->name = ((const QPlan *)c.q->plan)->name; s->ncol = ((const QPlan *)c.q->plan)->nout; } }
                 else { rc = qm_change(r, &c, s, own && !nwith); if (all) s->changed += others; }
             }
             if (!rc && change) rc = tg_flush(d, mark, err, errlen);
@@ -5149,6 +5190,7 @@ static int qx_one(Vdb *d, const char *sql, const VdbCell *params, uint32_t npara
                 if (!rc && change) { rc = vdb_commit(d, err, errlen); *again = rc == VU_E_CONFLICT ? 1 : rc == VU_E_EXISTS && qm_ready(&c, with, nwith) ? 2 : 0; }
                 if (d->in) { char e[8]; vdb_rollback(d, NULL, e, sizeof e); }
             } else if (rc) { vd_cut(d, had); }      /* the command is undone, what was before it stays */
+            v9_part_end(&tell);
             d->floor = floor;
         }
     }

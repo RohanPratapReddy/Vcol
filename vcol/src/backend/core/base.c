@@ -394,23 +394,33 @@ static V9_THREAD_LOCAL V9Work *v9_work;
 static int v9_step(uint64_t done, uint64_t total) { V9Work *w = v9_work; if (!w) return 0; if (w->tell) w->tell(w->ctx, done, total); if (w->see && total && !w->in) w->see(w->ctx, "working", done, total); return v9_told(w->stop); }      /* 1: end it */
 /* a step that several threads do together. All of them add what they have done, but only the thread that began it tells: nobody is called from two threads. A step inside a step is part of it.
  * Where nobody looks nothing is counted */
-struct V9Part { V9Work *w; const char *step; uint64_t total, done; };
+struct V9Part { V9Work *w; const char *step; uint64_t total, done; V9Part *up; uint64_t base, room; };      /* room: so much of it is what the next step inside of it does; up, base: of such a step, whose it is and where it began there */
 static void v9_part_begin(V9Part *p, const char *step, uint64_t total) {
     V9Work *w = v9_work;
     memset(p, 0, sizeof *p);
-    if (!w || !w->see || w->in || !total) return;
-    p->w = w; p->step = step; p->total = total; w->in = p;
+    if (!w || !w->see || !total || (w->in && !w->in->room)) return;
+    p->w = w; p->step = step; p->total = total; p->up = w->in; w->in = p;
+    if (p->up) { p->base = __atomic_load_n(&p->up->done, __ATOMIC_RELAXED); return; }
     w->see(w->ctx, step, 0, total);
 }
 static V9Part *v9_part_here(void) { return v9_work ? v9_work->in : NULL; }      /* the one that this thread began */
+static void v9_part_told(V9Part *p) {                                /* only the thread that began it */
+    for (; p->up; p = p->up) {                                       /* what is done of the inner one is done of the outer one */
+        const uint64_t d = __atomic_load_n(&p->done, __ATOMIC_RELAXED), at = p->base + (uint64_t)((double)(d < p->total ? d : p->total) / (double)p->total * (double)p->up->room);
+        if (__atomic_load_n(&p->up->done, __ATOMIC_RELAXED) < at) __atomic_store_n(&p->up->done, at, __ATOMIC_RELAXED);
+    }
+    const uint64_t d = __atomic_load_n(&p->done, __ATOMIC_RELAXED);
+    p->w->see(p->w->ctx, p->step, d < p->total ? d : p->total, p->total);
+}
 static void v9_part_add(V9Part *p, uint64_t n) {
     if (!p || !p->w) return;
-    const uint64_t d = __atomic_add_fetch(&p->done, n, __ATOMIC_RELAXED);
-    if (v9_work == p->w) p->w->see(p->w->ctx, p->step, d < p->total ? d : p->total, p->total);
+    __atomic_add_fetch(&p->done, n, __ATOMIC_RELAXED);
+    if (v9_work == p->w) v9_part_told(p);
 }
 static void v9_part_to(V9Part *p, uint64_t n) { if (p->w) { const uint64_t d = __atomic_load_n(&p->done, __ATOMIC_RELAXED); if (d < n) v9_part_add(p, n - d); } }      /* at least so far */
 static void v9_part_back(V9Part *p, uint64_t n) { if (p && p->w) __atomic_sub_fetch(&p->done, n, __ATOMIC_RELAXED); }      /* it is done once more */
-static void v9_part_end(V9Part *p) { if (p->w) { p->w->in = NULL; p->w->see(p->w->ctx, NULL, 0, 0); p->w = NULL; } }      /* no step: this one has ended, well or not */
+static void v9_part_room(V9Part *p, uint64_t n) { if (p->w) p->room = n; }      /* the next step that begins here is n of it, 0: steps in it tell nothing */
+static void v9_part_end(V9Part *p) { if (p->w && p->up) { V9Part *u = p->up; const uint64_t at = p->base + u->room; p->w->in = u; p->w = NULL; u->room = 0; v9_part_to(u, at); return; } if (p->w) { p->w->in = NULL; p->w->see(p->w->ctx, NULL, 0, 0); p->w = NULL; } }      /* no step: this one has ended, well or not */
 /* what one thread does of a step, `all` of its total, in stages that take so many percent of it each and may be cut into jobs */
 typedef struct { V9Part *p; uint64_t all, given, of; } V9Share;      /* of: the work of it that v9_share_some counts */
 static V9_THREAD_LOCAL V9Share *v9_share;                              /* the next image that this thread writes is this share */

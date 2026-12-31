@@ -49,6 +49,9 @@ import type { VersionsPlace } from './place';
           <p class="small">Nothing has changed since {{ f.called(f.newest()?.version ?? 0) }}.</p>
         }
       </section>
+      @if (f.aside().length) {
+        <section class="part"><h3>Put aside</h3><p class="small">{{ f.aside().length === 1 ? 'Changes that wait' : f.aside().length + ' times changes that wait' }} until you bring them back.</p><button type="button" class="link" (click)="f.show('unkept', 'Not kept yet')">Look at them ..</button></section>
+      }
       @if (f.status()?.merge) {
         <section class="part"><h3 class="amb">To decide</h3><p class="small">A trial copy is being taken over and waits for you.</p><button type="button" class="btn" (click)="f.show('over', 'To decide', { branch: f.status()!.branch })">Go on</button></section>
       }
@@ -141,6 +144,13 @@ export class CompareSide {
         <button type="button" class="link" (click)="f().openTrial(t.name)">Open it</button>
         <button type="button" class="link" (click)="f().show('over', 'Take over', { trial: t.name })">Take it over into the original ..</button>
         <button type="button" class="link" (click)="f().pull(t.name)">Bring it up to date ..</button>
+        <button type="button" class="link" (click)="f().moveUp(t.name)">Let it begin from the original of now ..</button>
+        <button type="button" class="link" (click)="f().setBack(t.name)">Set it back ..</button>
+        <button type="button" class="link" [disabled]="t.open" (click)="f().standard(t.name)">{{ t.open ? 'Programs take it when they name no copy' : 'Take it when no copy is named' }}</button>
+        @if (t.open) {
+          <button type="button" class="link" (click)="f().standard(f().main())">Take the original again</button>
+        }
+        <button type="button" class="link" (click)="f().lock(t.name, !t.protected)">{{ t.protected ? 'Unlock it' : 'Lock it: changes only by taking over' }}</button>
         <button type="button" class="link" (click)="f().renameTrial(t.name)">Rename ..</button>
         <button type="button" class="link amb" (click)="f().dropTrial(t.name)">Throw it away ..</button>
       </section>

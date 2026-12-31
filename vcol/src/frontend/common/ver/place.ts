@@ -8,7 +8,7 @@ import type { MenuItem } from '../ui/menu';
 import { Link, Place, nameOf } from '../wire/link';
 import { Keeper, Viewed, Way } from '../view/viewed';
 import { openViewed } from '../view/view-page';
-import { Family, FileOf, NOW, Sort, Status, Taken, Version } from './family';
+import { Aside, Family, FileOf, NOW, Sort, Status, Taken, Version } from './family';
 import { Clean, Good, Join, Purge, Room } from './care';
 import { Compare, Unkept } from './compare';
 import { Back, FileBefore } from './back';
@@ -18,7 +18,7 @@ import { OneValue } from './value';
 import { TwoFiles } from './two-files';
 import { CompareSide, GoodSide, JoinSide, ListSide, RoomSide, TrialSide } from './sides';
 import { List } from './list';
-import { NewTrial, TakeOver, TrialNumbers, Trials } from './trials';
+import { NewTrial, SetBack, TakeOver, TrialNumbers, Trials } from './trials';
 
 const PAGES = () => ({ list: List, compare: Compare, unkept: Unkept, open: OlderOpen, value: OneValue, keep: KeepNow, back: Back, file: FileBefore, trials: Trials, numbers: TrialNumbers, over: TakeOver, good: Good, join: Join, clean: Clean, room: Room, purge: Purge, two: TwoFiles }) as const;
 export type VerPage = keyof ReturnType<typeof PAGES>;
@@ -29,6 +29,7 @@ export class VersionsPlace extends Family {
   readonly shell: Shell;
   readonly chosen = signal<Version | null>(null);
   readonly trial = signal('');
+  readonly aside = signal<readonly Aside[]>([]);
   /** What a comparison shows: numbers about it, or the rows. */
   readonly look = signal<'numbers' | 'rows'>('numbers');
   readonly page = computed(() => (this.shell.now()?.inputs['f'] === this ? sheetOf(this.shell.now()!) : null));
@@ -43,7 +44,10 @@ export class VersionsPlace extends Family {
     void this.again();
   }
   async again(): Promise<void> {
-    await this.shell.try(() => this.load());
+    await this.shell.try(async () => {
+      await this.load();
+      this.aside.set(this.files || !this.list().length ? [] : ((await this.ask<{ readonly details?: readonly Aside[] }>({ do: 'stashes' })).details ?? []));
+    });
     const c = this.chosen();
     this.chosen.set((c && this.find(c.version)) ?? null);
   }
@@ -197,6 +201,51 @@ export class VersionsPlace extends Family {
     await this.again();
     if (r.waits) this.show('over', 'To decide', { branch: name });
     else this.shell.say(r.versions || r.forward ? `${name} has everything of the original now` : 'It was up to date');
+  }
+  /** What the trial changed is put on top of the original of now, as if it had begun today. */
+  async moveUp(name: string): Promise<void> {
+    if ((await ask(this.shell, `Let ${name} begin from the original of now?`, [`Its ${this.word}s are written anew on top of what is newest in the original.`, 'If both changed the same value, you decide which one counts.'], [['Leave it'], ['Do it', true]])) !== 1) return;
+    const r = await this.shell.try(() => this.ask<Taken>({ do: 'rebase', onto: this.main(), into: name, author: this.me() }));
+    if (!r) return;
+    await this.again();
+    if (r.waits) this.show('over', 'To decide', { branch: name });
+    else this.shell.say(`${name} begins from the original of now`);
+  }
+  /** A copy, or the original, stands at an earlier version again. */
+  async setBack(name: string): Promise<void> {
+    const v = await this.shell.window<number>(SetBack, { f: this, name });
+    if (v === undefined) return;
+    if ((await this.shell.try(() => this.ask({ do: 'reset', name, from: String(v), force: true }).then(() => true))) === undefined) return;
+    await this.again();
+    this.shell.say(`${name} stands at ${this.called(v)} again`);
+  }
+  async lock(name: string, on: boolean): Promise<void> {
+    await this.shell.try(() => this.ask({ do: on ? 'protect' : 'unprotect', name }));
+    await this.again();
+  }
+  async standard(name: string): Promise<void> {
+    if ((await this.shell.try(() => this.ask({ do: 'switch', name }).then(() => true))) === undefined) return;
+    await this.again();
+    this.shell.say(`Programs that name no copy take ${name} now`);
+  }
+  async putAside(): Promise<void> {
+    const note = await askText(this.shell, { title: 'Put the changes aside', word: 'What are they?', note: `${this.name} is as in its newest ${this.word} afterwards. The changes can be brought back at any time.`, button: 'Put them aside' });
+    if (note === undefined) return;
+    if ((await this.shell.try(() => this.ask({ do: 'stash', branch: this.main(), note }).then(() => true))) === undefined) return;
+    await this.again();
+    this.shell.say('They are put aside');
+  }
+  async bringAside(a: Aside): Promise<void> {
+    const r = await this.shell.try(() => this.ask<Taken>({ do: 'unstash', branch: a.branch, name: a.name }));
+    if (!r) return;
+    await this.again();
+    if (r.waits) this.show('over', 'To decide', { branch: a.branch });
+    else this.shell.say('The changes are back');
+  }
+  async dropAside(a: Aside): Promise<void> {
+    if ((await ask(this.shell, 'Throw these changes away?', [a.note || 'They have no note.', 'They cannot be brought back.'], [['Keep them'], ['Throw them away', true]])) !== 1) return;
+    await this.shell.try(() => this.ask({ do: 'unstash_drop', name: a.name }));
+    await this.again();
   }
   async dropTrial(name: string): Promise<void> {
     if ((await ask(this.shell, `Throw the trial copy ${name} away?`, ['The original stays as it is.', 'What was tried stays in the room of cleaning until the next cleaning.'], [['Keep it'], ['Throw it away', true]])) !== 1) return;

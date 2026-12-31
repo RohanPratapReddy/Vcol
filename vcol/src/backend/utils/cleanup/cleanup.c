@@ -321,7 +321,17 @@ static int cln_compare(const char *was, const char *now, int committed, uint64_t
     uint32_t na = 0, nb = 0;
     ClnSum sa, sb;
     int rc = -1;
-    W5Many *a = cln_open(was, 0, committed, e, sizeof e), *b = a ? cln_open(now, 0, 0, e, sizeof e) : NULL;
+    W5Many *a = cln_open(was, 0, committed, e, sizeof e);
+    if (a && !w5set_rows(a) && !cln_versions(a, &va, &na, &sa, e, sizeof e) && !na) {      /* no row and no version that is not over: only the columns are left, and nothing else may be */
+        const uint32_t cols = w5set_ncols(a);
+        w5set_close(a); free(va); va = NULL;
+        if (vt_is(now) && !vt_there(now)) { VuSchema c; memset(&c, 0, sizeof c); if (!(rc = vt_declared(now, &c, e, sizeof e)) && c.n != cols) { rc = 1; box_fail(e, sizeof e, "%u columns became %u", cols, c.n); } vu_schema_free(&c); }
+        else { W5Many *b = cln_open(now, 0, 0, e, sizeof e); rc = !b ? -1 : 0; if (b && (w5set_rows(b) || w5set_ncols(b) != cols)) { rc = 1; box_fail(e, sizeof e, "the columns are not the same"); } w5set_close(b); }
+        a = NULL;
+        goto told;
+    }
+    free(va); va = NULL; na = 0;
+    W5Many *b = a ? cln_open(now, 0, 0, e, sizeof e) : NULL;
     if (!b || cln_versions(a, &va, &na, &sa, e, sizeof e) || cln_versions(b, &vb, &nb, &sb, e, sizeof e)) goto out;
     rc = 1;
     if (na != nb) { box_fail(e, sizeof e, "%u versions became %u", na, nb); goto out; }
@@ -338,6 +348,7 @@ static int cln_compare(const char *was, const char *now, int committed, uint64_t
 out:
     w5set_close(a); w5set_close(b);
     free(va); free(vb);
+told:
     if (!rc) return VU_OK;
     if (rc > 0) return vu_fail(err, errlen, VU_E_CONFLICT, "written again it does not show the same, so nothing was changed: %s", e);
     const int code = vu_classify(0, e);

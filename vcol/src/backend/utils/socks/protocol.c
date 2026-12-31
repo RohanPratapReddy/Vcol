@@ -40,6 +40,7 @@ enum { VSO_M_PING = 1, VSO_M_LIST, VSO_M_STAT, VSO_M_READ, VSO_M_WORK, VSO_M_FOL
 #define VSO_READ_MOST (4u << 20)                                      /* the answer to a VSO_M_READ */
 #define VSO_TEXT_MOST (64u << 20)                                     /* a task */
 #define VSO_ANSWER_MOST (1ull << 30)                                  /* the result of one */
+#define VSO_FAR (1ull << 63)                                          /* in a VSO_M_WAIT: the rest of the number is how far the task is, of 1000. Else it only counts */
 #define VSO_SILENT_MS 60000                                           /* a side that has to say something and does not is given up; a long task sends VSO_M_WAIT */
 typedef struct { uint32_t kind; uint64_t a, n; } VsoMsg;
 
@@ -465,6 +466,7 @@ static void vso_take_want(const VsoTake *t, WJBuf *o) {
     }
 }
 /* the pieces that vso_take_want has named, or all of them, and VSO_M_END. What has come before an error stays */
+static void vso_moves(uint64_t n) { V9Part *const p = v9_part_here(); if (p && !strcmp(p->step, "copying")) v9_part_add(p, n); }      /* vso_get and vso_put; on the server nobody looks */
 static int vso_take_hear(VsoTake *t, VsoLink *l, int all, WJBuf *in, const volatile int *stop, int *told, char *err, size_t errlen) {
     const uint8_t *p = NULL;
     uint64_t left = 0, at = 0;
@@ -488,6 +490,7 @@ static int vso_take_hear(VsoTake *t, VsoLink *l, int all, WJBuf *in, const volat
             if (wall(t->fd, p, n, off)) { rc = VU_SYS(t->g.path); break; }
             sha_update(&s, p, n);
             p += n; left -= n; at += n; off += n; need -= n;
+            vso_moves(n);
         }
         sha_final(&s, h);
         if (!rc && memcmp(h, x->h, 32)) rc = vu_fail(err, errlen, VU_E_CORRUPT, "a piece of the file came with other bytes than the plan says");
@@ -560,6 +563,7 @@ static int vso_give(VsoLink *l, const VsoFile *f, const VsoPlan *p, const uint8_
             else if (!(rc = vso_file_read(f, b, n, at, err, errlen)) && (rc = vso_say(l, VSO_M_DATA, at, b, n, err, errlen))) *net = 1;
             at += n;
             if (!rc && sent) *sent += n;
+            if (!rc) vso_moves(n);
         }
     }
     free(b);

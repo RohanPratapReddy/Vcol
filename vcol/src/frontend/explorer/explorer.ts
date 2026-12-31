@@ -1,5 +1,7 @@
 import { Injector, computed, signal } from '@angular/core';
 import { byName, count, kindOf, plural, size } from '../common/data';
+import { TxtModel } from '../common/view/txt';
+import type { PatternHit } from '../common/find/patterns';
 import { Shell } from '../common/frame/shell';
 import { Found, LeftGroup, LeftRow, Mode, Page, Side, Tool, Use } from '../common/frame/use';
 import { ask, askText } from '../common/ui/ask';
@@ -449,6 +451,15 @@ export class ExplorerUse extends Use {
     this.go(above);
     const i = fs.item(path);
     if (i && open) await this.show(i);
+  }
+  override searchedAs() {
+    return this.fs() ? (3 as const) : null;
+  }
+  override async showHit(h: PatternHit): Promise<void> {
+    if (!h.path) return;
+    await this.reveal(h.path, true);
+    const v = this.shell.now()?.inputs['v'];
+    if (v instanceof Viewed && h.line) TxtModel.of(v).goto.set(h.line);
   }
   override key(e: KeyboardEvent): boolean {
     const ctrl = e.ctrlKey || e.metaKey;

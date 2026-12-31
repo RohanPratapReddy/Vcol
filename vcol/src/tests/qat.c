@@ -51,6 +51,12 @@ static int checks, failed;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static const char *place(const char *name) { static char p[4][500]; static int k; k = (k + 1) % 4; const char *d = getenv("TMPDIR"); snprintf(p[k], sizeof p[k], "%s/qat_%d_%s.vcol", d ? d : ".", (int)getpid(), name); return p[k]; }
 static uint8_t *bytes(const char *path, size_t *n) { FILE *f = fopen(path, "rb"); if (!f) { *n = 0; return NULL; } fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); rewind(f); uint8_t *b = (uint8_t *)malloc(*n + 1); if (b) *n = fread(b, 1, *n, f); fclose(f); return b; }
+/* two files made of the same data: everything is the same but the counter in the uid and the digest over it */
+static int twins(uint8_t *f, uint8_t *g, size_t n) {
+    if (n < VCOL_HDR_BLOCK || !memcmp(f + VCOL_OFF_UID + 32, g + VCOL_OFF_UID + 32, 32)) return 0;
+    memcpy(g + VCOL_OFF_UID + 32, f + VCOL_OFF_UID + 32, 32); memcpy(g + VCOL_OFF_HDR_SHA, f + VCOL_OFF_HDR_SHA, 32);
+    return !memcmp(f, g, n);
+}
 static W5In in[4]; static int64_t *num; static double *real; static uint8_t *text; static uint64_t *ends;
 static void table(void) {
     static const char *const word[] = {"apple ", "pear tree ", "the quick brown fox ", "vcol ", "accelerator ", "12:30 ", "\xc3\xbc" "ber "};
@@ -129,7 +135,7 @@ int main(int argc, char **argv) {
     OK(!put(a, 3, 2, 0, err), "%s", err); back(a, "without");
     if (accel_start(err, sizeof err)) { printf("no device: %s\n", err); unlink(a); return argc > 1 ? 1 : 3; }
     for (int level = 1; level <= 12; level++) for (int threads = 1; threads <= 8; threads *= 8) { OK(!put(b, level, threads, 1, err), "level %d: %s", level, err); char what[40]; snprintf(what, sizeof what, "level %d, %d threads", level, threads); back(b, what); }
-    uint8_t *x, *y = bytes(a, &n[1]); OK(!put(b, 3, 2, 0, err), "%s", err); x = bytes(b, &n[0]); OK(x && y && n[0] == n[1] && !memcmp(x, y, n[0]), "without qat the bytes are others than before"); free(x); free(y);
+    uint8_t *x, *y = bytes(a, &n[1]); unlink(b); /* else it keeps the uid of its first content */ OK(!put(b, 3, 2, 0, err), "%s", err); x = bytes(b, &n[0]); OK(x && y && n[0] == n[1] && twins(x, y, n[0]), "without qat the bytes are others than before"); free(x); free(y);
     W5Write w; w5_write_defaults(&w); w.safe = w.qat = 1; OK(w5_write(b, in, 1, &w, err, sizeof err) && strstr(err, "qat"), "a safe file with qat: %s", err);
     fflush(stdout);
     if (!fork()) { OK(put(b, 3, 1, 1, err) && strstr(err, "forked"), "after a fork: %s", err); exit(failed != 0); }

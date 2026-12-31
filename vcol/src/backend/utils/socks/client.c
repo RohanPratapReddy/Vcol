@@ -27,7 +27,16 @@ static int vso_connect(VsoClient *c, char *err, size_t errlen) {
 }
 static int vso_answer(VsoClient *c, VsoMsg *m, uint64_t most, char *err, size_t errlen) {      /* the next message that is no sign of life. A broken connection is dropped */
     int rc;
-    do rc = vso_hear(c->l, m, &c->in, most, VSO_SILENT_MS, NULL, err, errlen); while (!rc && m->kind == VSO_M_WAIT);
+    V9Part tell; memset(&tell, 0, sizeof tell);
+    for (;;) {
+        rc = vso_hear(c->l, m, &c->in, most, VSO_SILENT_MS, NULL, err, errlen);
+        if (rc || m->kind != VSO_M_WAIT) break;
+        if (!(m->a & VSO_FAR)) continue;
+        if (!tell.w) v9_part_begin(&tell, "running", 1000);
+        const uint64_t far = m->a & ~VSO_FAR;
+        v9_part_to(&tell, far < 1000 ? far : 1000);
+    }
+    v9_part_end(&tell);
     if (rc > 0) rc = vu_fail(err, errlen, VU_E_IO, "%s: the server has ended the connection", c->address);
     if (rc && (m->kind != VSO_M_NO || rc == VU_E_LIMIT)) vso_drop(c); else c->last = sys_mono_ms();
     return rc;
@@ -110,6 +119,7 @@ int vso_get(VsoClient *c, const char *path, const char *to, int mode, uint64_t *
     if (rc) return rc;
     const int base = vu_exists(to) > 0;
     memset(&t, 0, sizeof t);
+    V9Part tell; memset(&tell, 0, sizeof tell);
     pthread_mutex_lock(&c->mu);
     for (int k = 0, round = 0;; k++, round++) {
         const uint64_t was = t.moved;
@@ -129,6 +139,12 @@ int vso_get(VsoClient *c, const char *path, const char *to, int mode, uint64_t *
                 if (base) vso_take_base(&t, to, NULL);
             }
         }
+        if (!rc) {                                                   /* what is here already counts as done */
+            uint64_t here = 0;
+            for (uint32_t z = 0; z < t.plan.n; z++) if (t.have[z]) here += t.plan.p[z].len;
+            if (!tell.w) v9_part_begin(&tell, "copying", t.plan.size);
+            v9_part_to(&tell, here);
+        }
         if (!rc && all) rc = vso_take_hear(&t, c->l, 1, &c->in, NULL, &told, err, errlen);
         else if (!rc) {
             WJBuf w = {NULL, 0, 0};
@@ -143,6 +159,7 @@ int vso_get(VsoClient *c, const char *path, const char *to, int mode, uint64_t *
         if (!rc || (rc != VU_E_IO && rc != VU_E_CONFLICT) || k + 1 >= VSO_TRIES || round >= 100) break;      /* a file that changes all the time is given up some day */
         v9_sleep_ms(200 << (2 * k));
     }
+    v9_part_end(&tell);
     c->moved = t.moved;
     pthread_mutex_unlock(&c->mu);
     const uint64_t size = t.plan.size;
@@ -170,6 +187,7 @@ int vso_put(VsoClient *c, const char *from, const char *path, int mode, uint64_t
     wjb_put(&q, id, 16); vu_s(&q, mode == VU_REPLACE ? "1" : "0"); wjb_put(&q, &n, 2); vu_s(&q, path);
     vso_plan_text(&p, &q);
     rc = vso_file_read(&f, NULL, 0, 0, err, errlen);                 /* did it stay the same while it was looked at? */
+    V9Part tell; memset(&tell, 0, sizeof tell);
     pthread_mutex_lock(&c->mu);
     for (int k = 0; !rc; k++) {
         int net = 0;
@@ -179,6 +197,8 @@ int vso_put(VsoClient *c, const char *from, const char *path, int mode, uint64_t
         const uint64_t missing = m.kind == VSO_M_YES ? vso_want_bytes(&p, c->in.p, c->in.n) : UINT64_MAX;
         if (missing == UINT64_MAX) { rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: an answer that makes no sense", c->address); vso_drop(c); break; }
         if (missing < least) { least = missing; k = 0; }             /* it gets on */
+        if (!tell.w) v9_part_begin(&tell, "copying", f.size);
+        if (f.size > missing) v9_part_to(&tell, f.size - missing);
         if ((rc = vso_give(c->l, &f, &p, c->in.p, c->in.n, NULL, &moved, &net, err, errlen)) && !net) { vso_drop(c); break; }      /* the file here: the server throws away what it has */
         rc = vso_answer(c, &m, 0, err, errlen);                      /* also when it takes nothing any more: it may have said why */
         if (!rc && (net || m.kind != VSO_M_YES)) rc = vu_fail(err, errlen, VU_E_IO, "%s: the connection broke", c->address);
@@ -188,6 +208,7 @@ int vso_put(VsoClient *c, const char *from, const char *path, int mode, uint64_t
         v9_sleep_ms(200 << (2 * k));
     }
     if (rc == VU_E_IO && least != UINT64_MAX && !c->l) { char t[300]; snprintf(t, sizeof t, "%.299s", err); vu_fail(err, errlen, rc, "%s. Whether the file is there is not known: look before you send it again", t); }
+    v9_part_end(&tell);
     c->moved = moved;
     pthread_mutex_unlock(&c->mu);
     if (!rc && bytes) *bytes = f.size;

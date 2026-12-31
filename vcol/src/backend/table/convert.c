@@ -1439,9 +1439,8 @@ static int w5_apply_go(const char *path, const W5Op *ops, uint32_t nops, const W
     if (del.n > 8) qsort(d, del.n / 8, 8, cmp_u64s);
     for (uint64_t q = 0; q < del.n / 8; q++) if (!q || d[q] != d[nd - 1]) d[nd++] = d[q];
     if (nd == s->rows && !np && enc_ahead) { rc = 0; goto out; }
-    if (nd == s->rows && !np && vt_is(path)) { rc = vt_clear(path, &s, &w, err, errlen); goto out; }
-    if (nd == s->rows && !np && w5_emptied) { w5_emptied = 2; rc = 0; goto out; }
-    if (nd == s->rows && !np) { edit_fail(err, errlen, "a file keeps at least one row: delete the file instead"); goto out; }
+    if (nd && nd == s->rows && !np && !(w5_emptied && !vt_is(path))) { rc = delete_all(path, &s, &w, err, errlen); goto out; }
+    if (nd && nd == s->rows && !np && w5_emptied) { w5_emptied = 2; rc = 0; goto out; }
     /* new values, column by column: of a cell given more than once the last one, and none for rows that go. Columns given by the same operations are one part */
     SetPart *parts = (SetPart *)kalloc(&keep, (nset + 1) * sizeof *parts);
     W5In *sets = (W5In *)kalloc(&keep, (nset + 1) * sizeof *sets);

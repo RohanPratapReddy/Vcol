@@ -126,6 +126,14 @@ export interface Taken {
   readonly forward: boolean;
   readonly details?: { readonly count?: number; readonly versions?: readonly number[]; readonly bytes?: number; readonly rows?: number };
 }
+/** Changes that were put aside to go on without them. */
+export interface Aside {
+  readonly name: string;
+  readonly branch: string;
+  readonly version: number;
+  readonly time: number;
+  readonly note: string;
+}
 /** The file as it is now, in place of a version. */
 export const NOW = 0;
 type Ask = { readonly do: string } & Readonly<Record<string, unknown>>;
