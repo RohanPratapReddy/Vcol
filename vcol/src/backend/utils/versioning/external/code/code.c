@@ -243,7 +243,7 @@ static int lgx_dir(const char *path, char *err, size_t errlen) { return v9_mkdir
 static int lgx_quiet(const char *work) {                              /* until nothing of an older run is there any more. 0: quiet */
 #ifndef _WIN32
     char *p = vu_path(work, "alive"); const int fd = v9_open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); free(p); if (fd < 0) return -1;
-    int no = -1; for (int k = 0; k < 500 && (no = flock(fd, LOCK_EX | LOCK_NB)); k++) v9_sleep_ms(20);
+    int no = -1; for (int k = 0; k < 1500 && (no = flock(fd, LOCK_EX | LOCK_NB)); k++) v9_sleep_ms(20);
     close(fd); return no;
 #else
     (void)work; return 0;                                             /* the job has ended all of it before the launcher ended */

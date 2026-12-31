@@ -41,6 +41,9 @@ enum { LW_FILES = 1, LW_NETWORK = 2 };
 #include <poll.h>
 #include <dirent.h>
 #include <sys/file.h>
+#ifdef __linux__
+#include <sys/sysinfo.h>
+#endif
 
 /* ================================================================ Linux */
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -140,9 +143,14 @@ static int lw_lock(const LwAsk *a, int *held) { *held = 0; return a->less ? 0 : 
 /* ================================================================ looking after it */
 
 typedef struct { pid_t pid, up; uint64_t kib, threads; int ours; } LwOne;
-/* all processes below `top`, with memory and threads -> how many. l: free() */
-static int lw_below(pid_t top, LwOne **out) {
-    LwOne *l = NULL; int n = 0, room = 0;
+static int lw_by_pid(const void *a, const void *b) { const pid_t x = ((const LwOne *)a)->pid, y = ((const LwOne *)b)->pid; return (x > y) - (x < y); }
+static int lw_find(const LwOne *l, int n, pid_t pid) { int a = 0, b = n; while (a < b) { const int m = a + (b - a) / 2; if (l[m].pid < pid) a = m + 1; else b = m; } return a < n && l[a].pid == pid ? a : -1; }
+#ifdef __linux__
+static int lw_under(pid_t up, pid_t top, const LwOne *l, int n) { for (int turn = 0; turn < 64 && up > 1; turn++) { if (up == top) return 1; int k = n - 1; while (k >= 0 && l[k].pid != up) k--; if (k < 0) return 0; up = l[k].up; } return 0; }
+#endif
+/* last: also puts them behind all others. All processes below `top`, with memory and threads -> how many. l: free() */
+static int lw_below(pid_t top, LwOne **out, int last) {
+    LwOne *l = NULL; int n = 0, room = 0; (void)last;
 #if defined(__linux__)
     DIR *d = opendir("/proc"); struct dirent *e; static long page; if (!page) page = sysconf(_SC_PAGESIZE) / 1024;
     while (d && (e = readdir(d))) {
@@ -151,6 +159,7 @@ static int lw_below(pid_t top, LwOne **out) {
         const ssize_t k = read(fd, b, sizeof b - 1); close(fd); if (k <= 0) continue;
         b[k] = 0; const char *s = strrchr(b, ')'); char state; long up, threads, rss; if (!s || sscanf(s + 1, " %c %ld %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld %*d %*u %*u %ld", &state, &up, &threads, &rss) != 4) continue;
         if (n == room) { LwOne *m = (LwOne *)realloc(l, (size_t)(room = room ? room * 2 : 512) * sizeof *l); if (!m) break; l = m; }
+        if (last && up != 1 && lw_under((pid_t)up, top, l, n)) setpriority(PRIO_PROCESS, (id_t)atol(e->d_name), 19);
         l[n++] = (LwOne){(pid_t)atol(e->d_name), (pid_t)up, state == 'Z' ? 0 : (uint64_t)rss * (uint64_t)page, (uint64_t)threads, 0};
     }
     if (d) closedir(d);
@@ -160,14 +169,26 @@ static int lw_below(pid_t top, LwOne **out) {
 #else
     (void)top; (void)room;
 #endif
-    int m = 0; for (int more = 1; more;) { more = 0; for (int k = 0; k < n; k++) if (!l[k].ours) { int is = l[k].up == top; for (int i = 0; i < n && !is; i++) is = l[i].ours && l[i].pid == l[k].up; if (is) { l[k].ours = 1; more = 1; } } }
-    for (int k = 0; k < n; k++) if (l[k].ours) l[m++] = l[k];
+    int m = 0; if (n > 1) qsort(l, (size_t)n, sizeof *l, lw_by_pid);
+    for (int k = 0; k < n; k++) {                                     /* up to one that is known; then all of the way are known. 1: ours, 2: not, 3: on the way (numbers used anew could make a ring) */
+        int i = k, is = 0; while (i >= 0 && !l[i].ours) { l[i].ours = 3; if (l[i].up == top) { is = 1; break; } i = lw_find(l, n, l[i].up); }
+        if (!is) is = i >= 0 && l[i].ours == 1;
+        for (i = k; i >= 0 && l[i].ours == 3;) { l[i].ours = is ? 1 : 2; i = l[i].up == top ? -1 : lw_find(l, n, l[i].up); }
+    }
+    for (int k = 0; k < n; k++) if (l[k].ours == 1) l[m++] = l[k];
     *out = l; return m;
+}
+static unsigned long lw_all(void) {                                   /* threads of the whole computer: one call, however many there are. 0: this system does not say. Linux counts to 65535 here and begins again; then the looks in turn are left */
+#ifdef __linux__
+    struct sysinfo s; return sysinfo(&s) ? 0 : s.procs;
+#else
+    return 0;
+#endif
 }
 static void lw_end(pid_t it) {                                        /* until nothing is left */
     kill(-it, SIGKILL);
     for (int turn = 0; turn < 500; turn++) {
-        LwOne *l; int st, left = 0; const int n = lw_below(getpid(), &l); for (int k = 0; k < n; k++) if (l[k].threads) { kill(l[k].pid, SIGKILL); left++; }
+        LwOne *l; int st, left = 0; const int n = lw_below(getpid(), &l, 1); for (int k = 0; k < n; k++) if (l[k].threads) { kill(l[k].pid, SIGKILL); left++; }
         free(l); while (waitpid(-1, &st, WNOHANG) > 0) {}
         if (!left) return;
         const struct timespec t = {0, turn < 50 ? 1000000 : 10000000}; nanosleep(&t, NULL);
@@ -205,6 +226,7 @@ static int lw_look(const LwAsk *a, int life) {                        /* S. life
 #ifdef __linux__
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) return la_no("this system cannot hold together what a program starts: %s", strerror(errno));
 #endif
+    unsigned long before = lw_all();
     const pid_t it = fork(); if (it < 0) return la_no("no process: %s", strerror(errno));
     if (!it) {
         close(life); setpgid(0, 0);
@@ -218,8 +240,11 @@ static int lw_look(const LwAsk *a, int life) {                        /* S. life
         struct pollfd p = {life, POLLIN, 0}; int st; pid_t r; const int gone = poll(&p, 1, 30) > 0;
         while ((r = waitpid(-1, &st, WNOHANG)) > 0) if (r == it) { state = st; over = 1; code = WIFEXITED(state) ? WEXITSTATUS(state) : 128 + (WIFSIGNALED(state) ? WTERMSIG(state) : 0); }
         if (gone) { over = 1; break; }
-        static int turn; if (over || turn++ % 7) continue;            /* looked at about five times in a second */
-        LwOne *l; uint64_t kib = 0, threads = 0; const int n = lw_below(getpid(), &l); for (int k = 0; k < n; k++) { kib += l[k].kib; threads += l[k].threads; } free(l);
+        /* looked at about five times in a second; and at once when this computer has that many threads more than before. One that multiplies without end leaves us hardly any time of the processor, so its group goes behind all others from then on.
+         * Not SIGSTOP: a program that waits with WUNTRACED sees its children stopped, and a harmless one may be meant (the threads can be those of somebody else) */
+        static int turn; const unsigned long all = lw_all(); const int many = all > before + (unsigned long)a->threads; if (over || (turn++ % 7 && !many)) continue;
+        if (many) { setpriority(PRIO_PGRP, (id_t)it, 19); before = all; }
+        LwOne *l; uint64_t kib = 0, threads = 0; const int n = lw_below(getpid(), &l, many); for (int k = 0; k < n; k++) { kib += l[k].kib; threads += l[k].threads; } free(l);
         if (kib >> 10 > a->memory) { la_no("it needs more than %llu MiB of memory", (unsigned long long)a->memory); over = 1; code = 124; }
         else if (threads > (uint64_t)a->threads) { la_no("it has more than %d threads and processes", a->threads); over = 1; code = 124; }
     }
