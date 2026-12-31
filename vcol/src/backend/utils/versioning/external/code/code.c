@@ -325,6 +325,15 @@ static char **lgx_env(Lgx *l, const LgxDo *d) {
     LGX_ADD(e, n, NULL); free(home); free(tmp); free(cargo); free(go); free(gomod); free(gocache); free(py); free(npm); return e;
 }
 static void lgx_word_path(XtnArgs *a, const char *key, const char *path) { xtn_mine(a, vu_join(key, path)); }
+#ifdef __APPLE__
+/* the Xcode that xcode-select (only root sets it) points to, whatever the name of its folder: /Applications/Xcode_16.4.app, Xcode-beta.app. xcrun, cc and the linker load their parts from it. The folder of the program itself: free(). NULL: none, or the
+ * small package in /Library/Developer, which the launcher lets them read anyway */
+static char *lgx_xcode(void) {
+    char *p = realpath("/var/db/xcode_select_link", NULL), *end = p ? strstr(p, ".app/Contents/Developer") : NULL;
+    if (!end || end[sizeof ".app/Contents/Developer" - 1]) { free(p); return NULL; }
+    end[4] = 0; return p;
+}
+#endif
 /* one program, to its end. r->text: free(). An error: it could not be run at all, or was stopped */
 static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
     LX_E; XtnArgs a; XtnRun w; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); memset(r, 0, sizeof *r); if (!l->room.dir) GT_TRY(xtn_enter(&l->room, err, errlen)); if (!l->prog && !(l->prog = bx_program())) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the program vcol is needed, which sets the locks, and nobody has said where it is (VCOL_BOX, or box_program)");
@@ -335,6 +344,9 @@ static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
     if (d->write) lgx_word_path(&a, "read=", l->src);
     if (d->read) lgx_word_path(&a, "read=", d->read);
     { char *p = vu_path(l->work, "package.json"); lgx_word_path(&a, "read=", p); free(p); }
+#ifdef __APPLE__
+    { char *p = lgx_xcode(); if (p) lgx_word_path(&a, "read=", p); free(p); }
+#endif
     for (int t = 0; t < LGX_TOOLS; t++) if (l->t[t].path) lgx_word_path(&a, "read=", l->t[t].root ? l->t[t].root : l->t[t].path);
     for (uint32_t k = 0; k < l->c.nsource; k++) if (l->c.source[k].lang < 0 && &l->c.source[k] == lgx_source(l, l->c.source[k].name)) { const char *at = lgx_stored(l, &l->c.source[k]); if (at) lgx_word_path(&a, "read=", at); }
     xtn_num(&a, "net=", d->net, ""); xtn_num(&a, "less=", l->less, ""); xtn_num(&a, "memory=", (int64_t)(l->c.memory ? l->c.memory : 4096), ""); xtn_num(&a, "threads=", l->c.threads ? l->c.threads : 1024, ""); xtn_num(&a, "parent=", v9_getpid(), ""); xtn_arg(&a, "--"); xtn_args(&a, d->words); free(tmp); free(home);
