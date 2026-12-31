@@ -29,7 +29,7 @@ static const char *wap_tail(const char *rel) { const char *s = strrchr(rel, '/')
 /* all files but keys, what is on its way, and what belongs to the files here. Hidden names and links: vso_path */
 static int wap_viewable(const char *name) { return name_kind_of(name, 0) != NAME_CONFIG && !wap_ends(name, ".key") && !strstr(name, ".take-"); }
 /* files of Vcol and what lies beside them (.wal, .lock, .hist ..) are only looked at this way: they are changed by what knows them */
-static int wap_of_vcol(const char *name) { return strstr(name, ".vcol") || strstr(name, ".qvcol") || strstr(name, ".dvcol") || wap_ends(name, ".vcolx") || wap_ends(name, ".lku") || wap_ends(name, ".sig"); }
+static int wap_of_vcol(const char *name) { return strstr(name, ".vcol") || strstr(name, ".qvcol") || strstr(name, ".dvcol") || strstr(name, ".avcol") || strstr(name, ".vvcol") || strstr(name, ".fvcol") || wap_ends(name, ".vcolx") || wap_ends(name, ".lku") || wap_ends(name, ".sig"); }
 
 /* a name from the page -> the file, when it may be used so. need: RG_ of it as a whole; make: 1: it need not be there, 2: and one that is there may go */
 static int wap_view_file(Wap *a, const char *text, uint64_t folder, const char *rel, uint32_t need, int make, char **path, char *err, size_t errlen) {

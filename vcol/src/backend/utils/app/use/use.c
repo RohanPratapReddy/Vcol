@@ -163,7 +163,7 @@ static int wu_config(WuAsk *q, WJBuf *out) {
     if (!rc && wu_is(q, "out")) rc = wu_target(q, &other);
     if (!rc && wu_in(" aside move ", q->what)) {                      /* another name for it: that of other data in the same folder, or one that belongs to none */
         char *name = wu_text(q, "name"), *of = wu_text(q, "of"), *as = NULL; WJBuf x = {NULL, 0, 0}; const char *end = NULL;
-        static const char *const ends[] = {".vcol.hist", ".vcol.sig", ".vcol.db", ".ptn.lku", ".ver.lku", ".dvcol", ".qvcol"};
+        static const char *const ends[] = {".vcol.hist", ".vcol.sig", ".vcol.log", ".vcol.db", ".ptn.lku", ".ver.lku", ".dvcol", ".avcol", ".vvcol", ".fvcol", ".qvcol"};
         for (size_t k = 0; name && k < sizeof ends / sizeof *ends && !end; k++) if (wap_ends(name, ends[k])) end = ends[k];
         if (!end || strchr(name, '/') || strchr(name, '\\')) rc = vu_fail(WU_ERR(q), VU_E_ARG, "which one?");
         else if (wu_is(q, "move") && (!of || strchr(of, '/') || strchr(of, '\\') || !wap_ends(of, ".vcol"))) rc = vu_fail(WU_ERR(q), VU_E_ARG, "to which data?");

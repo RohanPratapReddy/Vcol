@@ -1020,6 +1020,19 @@ def tools(d):                            # seals, keys, sets, folders as one tab
     assert r["revision"] == 1 and n("get", of="archive", number=r["numbers"][0])["text"] == {"title": "Big ones"}, r
     refused(n, "save", of="archive", revision=0, objects=[{"kind": "search", "name": "late"}])
     refused(n, "list", of="archive", path=at("a.vcol"))
+    # it belongs to the data: no file of its own on the pages, and only what knows it writes it
+    c = Use(p, "config", "paper.vcol")
+    assert "paper.avcol" in [f["name"] for f in c("list")["files"]], c("list")
+    c("out", name="paper.avcol", to="copy.avcol")
+    put(at("copy.vvcol"), b"")
+    put(at("copy.fvcol"), b"")
+    assert not [f["path"] for f in Use(p, "places", "")("files")["files"] if f["path"].endswith((".avcol", ".vvcol", ".fvcol", ".vcol.log"))]
+    for end in ("avcol", "vvcol", "fvcol"):
+        refused(Use(p, "file", "copy." + end), "write", data=b"x", replace=True)
+        refused(Use(p, "file", "new." + end), "write", data=b"x")
+    was = c("aside", name="paper.avcol")["name"]
+    assert was.startswith("paper-aside-") and was.endswith(".avcol") and n("list", of="archive")["objects"] == []
+    assert c("move", name=was, of="paper.vcol") == {"name": "paper.avcol"} and len(n("list", of="archive")["objects"]) == 1
     assert n("drop", of="archive", revision=1, numbers=r["numbers"])["revision"] == 2
     g = Use(p, "filelog", "a.vcol")
     assert not g("state")["on"] and g("on")["on"] and g("list", **{"from": 0})["whole"]

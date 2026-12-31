@@ -22,7 +22,7 @@ static int whb_what(const char *path, const char *name, int *closed) {
     return WHB_OTHER;
 }
 static int whb_beside(const char *name) {                             /* it belongs to another file, or is about to become one */
-    static const char *const end[] = {".vcol.db", ".vcol.wal", ".vcol.lock", ".vcol.lock.next", ".vcol.readers", ".vcol.hist", ".vcol.sig", ".vcol.ckpt", ".ptn.lku", ".ver.lku", ".dvcol", ".qvcol"};
+    static const char *const end[] = {".vcol.db", ".vcol.wal", ".vcol.lock", ".vcol.lock.next", ".vcol.readers", ".vcol.hist", ".vcol.sig", ".vcol.log", ".vcol.ckpt", ".ptn.lku", ".ver.lku", ".dvcol", ".avcol", ".vvcol", ".fvcol", ".qvcol"};
     for (size_t k = 0; k < sizeof end / sizeof *end; k++) if (wap_ends(name, end[k])) return 1;
     return *name == '.' || !wap_viewable(name);
 }
@@ -56,7 +56,7 @@ static void whb_at(WJBuf *w, const WhbFile *f) { wu_n(w, "folder", f->folder); w
 
 /* ---- what is known about one */
 static uint64_t whb_stamp(const WhbFile *f) {                         /* another number when it, or something beside it, has changed */
-    static const char *const end[] = {".vcol", ".vcol.wal", ".vcol.db", ".ver.lku", ".dvcol", ".qvcol"}; const size_t n = strlen(f->path) - (wap_ends(f->path, ".vcol") ? 5 : 0); uint64_t h = 1469598103934665603ull; char *dir = vu_dir_of(f->path), *p = (char *)edit_xmalloc(n + 16); V9Stat st;
+    static const char *const end[] = {".vcol", ".vcol.wal", ".vcol.db", ".ver.lku", ".dvcol", ".avcol", ".vvcol", ".fvcol", ".qvcol"}; const size_t n = strlen(f->path) - (wap_ends(f->path, ".vcol") ? 5 : 0); uint64_t h = 1469598103934665603ull; char *dir = vu_dir_of(f->path), *p = (char *)edit_xmalloc(n + 16); V9Stat st;
     for (size_t k = 0; k <= sizeof end / sizeof *end; k++) {
         char *conf = NULL; const char *at = p; if (k < sizeof end / sizeof *end) { memcpy(p, f->path, n); strcpy(p + n, end[k]); } else at = conf = vu_path(dir, "Config.vcol");
         const int none = v9_stat(at, &st) != 0; const uint64_t x[3] = {none, none ? 0 : (uint64_t)st.st_size, none ? 0 : (uint64_t)vu_mtime_ns(&st)};

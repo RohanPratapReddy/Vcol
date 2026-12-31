@@ -2453,13 +2453,13 @@ int vpt_write_tables(VptSet *s, const char *file, const W5TableIn *in, uint32_t 
     W5Write dw;
     if (!w) { w5_write_defaults(&dw); w = &dw; }
     if (w->forget_order) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "forget_order: a partition file has to know the order its rows were given in");
-    uint64_t bytes = 0, cols = 0;
+    uint64_t cols = 0;
     VptName *nm = (VptName *)box_xcalloc(((size_t)n + 1) * sizeof *nm);
     for (uint32_t k = 0; k < n && !rc; k++) {
         const W5TableIn *t = &in[k];
         if (!t->name || !*t->name || !t->in || !t->n) { rc = vu_fail(err, errlen, VU_E_ARG, "a table needs a name and columns"); break; }
         if (!t->in[0].rows) { rc = vu_fail(err, errlen, VU_E_ARG, "table '%s' has no rows: a set takes tables with rows", t->name); break; }
-        for (uint32_t c = 0; c < t->n && !rc; c++) { if (t->in[c].rows != t->in[0].rows) rc = vu_fail(err, errlen, VU_E_ARG, "table '%s': column %u has %llu rows, the first %llu", t->name, c, (unsigned long long)t->in[c].rows, (unsigned long long)t->in[0].rows); bytes += vpt_in_bytes(&t->in[c]); }
+        for (uint32_t c = 0; c < t->n && !rc; c++) { if (t->in[c].rows != t->in[0].rows) rc = vu_fail(err, errlen, VU_E_ARG, "table '%s': column %u has %llu rows, the first %llu", t->name, c, (unsigned long long)t->in[c].rows, (unsigned long long)t->in[0].rows); }
         if (!rc) rc = vpt_names_ok(t->in, t->n, err, errlen);
         if (!rc && vpt_table(s, t->name) >= 0) rc = vu_fail(err, errlen, VU_E_EXISTS, "the set has a table '%s' already", t->name);
         nm[k] = (VptName){(const uint8_t *)t->name, (uint32_t)strlen(t->name), k}; cols += t->n;
