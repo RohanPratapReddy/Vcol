@@ -1,0 +1,3 @@
+.db :not(svg, svg *),
+.db :not(svg, svg *)::before,
+.db :not(svg, svg *)::after { all: revert; }
