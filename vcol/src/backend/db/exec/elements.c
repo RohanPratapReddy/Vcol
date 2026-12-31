@@ -147,9 +147,10 @@ static int xea_binary(XCtx *c, const XVal *a, uint32_t n, int how, XVal *o) {
 /* ---------------------------------------------------------------- over one or more dimensions */
 
 typedef struct { double v; uint64_t i; } XeaKey;
-static int xea_up(const void *a, const void *b) { const XeaKey *x = (const XeaKey *)a, *y = (const XeaKey *)b; const int p = isnan(x->v), q = isnan(y->v); return p != q ? p - q : !p && x->v != y->v ? (x->v < y->v ? -1 : 1) : x->i < y->i ? -1 : x->i > y->i; }      /* gaps last, equal ones in their order */
-static int xea_down(const void *a, const void *b) { const XeaKey *x = (const XeaKey *)a, *y = (const XeaKey *)b; const int p = isnan(x->v), q = isnan(y->v); return p != q ? p - q : !p && x->v != y->v ? (x->v > y->v ? -1 : 1) : x->i < y->i ? -1 : x->i > y->i; }
-static int xea_less(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return isnan(x) || isnan(y) ? isnan(x) - isnan(y) : (x > y) - (x < y); }
+/* isnan is -1 on Windows (MinGW), not 1: != 0 wherever it is calculated with */
+static int xea_up(const void *a, const void *b) { const XeaKey *x = (const XeaKey *)a, *y = (const XeaKey *)b; const int p = isnan(x->v) != 0, q = isnan(y->v) != 0; return p != q ? p - q : !p && x->v != y->v ? (x->v < y->v ? -1 : 1) : x->i < y->i ? -1 : x->i > y->i; }      /* gaps last, equal ones in their order */
+static int xea_down(const void *a, const void *b) { const XeaKey *x = (const XeaKey *)a, *y = (const XeaKey *)b; const int p = isnan(x->v) != 0, q = isnan(y->v) != 0; return p != q ? p - q : !p && x->v != y->v ? (x->v > y->v ? -1 : 1) : x->i < y->i ? -1 : x->i > y->i; }
+static int xea_less(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return isnan(x) || isnan(y) ? (isnan(x) != 0) - (isnan(y) != 0) : (x > y) - (x < y); }
 enum { XEA_STD, XEA_VARI, XEA_MEDIAN, XEA_QUANTILE, XEA_LOGSUM, XEA_NORM, XEA_ANY, XEA_ALL, XEA_COUNT, XEA_PTP, XEA_SKEW, XEA_KURT, XEA_NSUM, XEA_NMEAN, XEA_NMIN, XEA_NMAX, XEA_NSTD, XEA_NMEDIAN };
 static double xea_fold(int how, double *v, uint64_t m, double p) {
     double s = 0, w = 0;

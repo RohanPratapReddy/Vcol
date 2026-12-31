@@ -2667,7 +2667,7 @@ static inline int num_cmp(const W5In *c, uint64_t a, uint64_t b) {
     int ma = c->valid && !c->valid[a], mb = c->valid && !c->valid[b];
     if (c->nk == 'f') {
         double u = ma ? INFINITY : w5a_f(x, a), v = mb ? INFINITY : w5a_f(x, b);
-        int un = isnan(u), vn = isnan(v);
+        int un = isnan(u) != 0, vn = isnan(v) != 0;      /* it is -1 on Windows (MinGW) */
         return un != vn ? un - vn : (u > v) - (u < v);
     }
     if (c->nk == 'i') {

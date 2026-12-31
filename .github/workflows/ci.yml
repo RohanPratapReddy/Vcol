@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}      # runs of a branch end; of those that wait, the newest stays
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
