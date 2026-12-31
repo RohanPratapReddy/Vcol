@@ -459,7 +459,8 @@ def pages(v):
     ask("s.vcol", do="drop", revision=1, numbers=[1], code=BUSY)
     v.write("s.dvcol", "no such thing")
     v("pages", "s.vcol", code=BUSY)  # one beside the data and one in Config.vcol
-    v("config", "drop", "s.dvcol", "--yes")
+    v("config", "drop", "s.dvcol", "--yes", code=PERM)  # it belongs to its data
+    os.unlink(v.path("Config.vcol"))
     v("pages", "s.vcol", code=CORRUPT)
     assert len(v.rows("cat", "s.vcol", "-t", "sales")) == 2                    # the data does not mind
 
@@ -478,7 +479,9 @@ def config(v):
     v("config", "out", "s.qvcol", "copy.qvcol", code=DATA)
     was = open(v.path("copy.qvcol"), "rb").read()
     v("config", "drop", "s.qvcol", code=USAGE)
-    v("config", "drop", "s.qvcol", "--yes")
+    v("config", "drop", "s.qvcol", "--yes", code=PERM)  # it belongs to its data
+    v("config", "rename", "s.qvcol", "aside.qvcol")
+    v("config", "drop", "aside.qvcol", "--yes")
     v("query", "s.vcol", "SELECT twice(n) FROM t", code=(NOTFOUND, USAGE, DATA, FAIL))
     v.write("s.qvcol", was)
     assert v("query", "s.vcol", "SELECT twice(n) AS n FROM t") == "n\n10\n14\n"  # beside the data, and approved as before: the same bytes
@@ -759,7 +762,8 @@ def packed(v):
     v("rm", one, "--drop", "-t", "p", "--yes", code=FAIL)
     v("mv", one, "p", "z", "--rename-table", code=FAIL)
     assert not v.exists("set.ptn.lku")
-    v("config", "drop", "set.ptn.lku", "--yes")
+    v("config", "drop", "set.ptn.lku", "--yes", code=PERM)
+    os.unlink(v.path("Config.vcol"))
     v("partitions", "rebuild", "set.ptn.lku")
     said = json.loads(v("partitions", "list", "set.ptn.lku"))
     assert [(t["name"], t["rows"]) for t in said["tables"]] == [("p", 2), ("q", 2), ("more", 1)] and len(said["files"]) == 1 and not said["warnings"], said

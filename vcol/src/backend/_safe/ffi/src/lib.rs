@@ -321,7 +321,9 @@ pub struct VcolSafeState {
 }
 #[repr(C)]
 pub struct VcolSafeConfig {
-    pub id: [u8; 16],
+    pub id: [u8; 32],
+    /// 0: from before there were uids, 2: with them.
+    pub form: u64,
     /// How many of the next are right: 1 or 2, the newest first.
     pub n: u64,
     pub state: [VcolSafeState; 2],
@@ -371,6 +373,7 @@ pub unsafe extern "C" fn vcol_safe_config(read: Reader, ctx: *mut c_void, size: 
         // SAFETY: the promise of the caller
         let out = unsafe { out.as_mut() }.ok_or("invalid argument")?;
         out.id = c.id;
+        out.form = if c.form == vcol_safe::config::Form::Uid { 2 } else { 0 };
         out.n = c.states.len() as u64;
         for (to, s) in out.state.iter_mut().zip(c.states) {
             *to = VcolSafeState { generation: s.generation, at: s.at, size: s.size, files: s.files, next: s.next, end: s.end, digest: s.digest };
@@ -380,16 +383,21 @@ pub unsafe extern "C" fn vcol_safe_config(read: Reader, ctx: *mut c_void, size: 
     // SAFETY: the promise of the caller
     unsafe { guarded(err, errlen, run) }.unwrap_or(-1)
 }
-/// A list of `files` entries, `n` bytes, before it is written: 0: a reader will take it. `package` not 0: that of a package.
+/// A list of `files` entries, `n` bytes, before it is written: 0: a reader will take it. `form`: 0 an older `Config.vcol`, 1 a package, 2 a `Config.vcol` with uids.
 ///
 /// # Safety
 /// As for `vcol_safe_programs`.
 #[no_mangle]
-pub unsafe extern "C" fn vcol_safe_list(p: *const u8, n: usize, files: u64, low: u64, end: u64, package: c_int, err: *mut c_char, errlen: usize) -> c_int {
+pub unsafe extern "C" fn vcol_safe_list(p: *const u8, n: usize, files: u64, low: u64, end: u64, form: c_int, err: *mut c_char, errlen: usize) -> c_int {
     let run = || {
         // SAFETY: the promise of the caller
         let b = unsafe { bytes(p, n as u64) }?;
-        say(vcol_safe::config::list(b, files, low, end, package != 0)).map(|_| 0)
+        let form = match form {
+            0 => vcol_safe::config::Form::Old,
+            1 => vcol_safe::config::Form::Package,
+            _ => vcol_safe::config::Form::Uid,
+        };
+        say(vcol_safe::config::list(b, files, low, end, form)).map(|_| 0)
     };
     // SAFETY: the promise of the caller
     unsafe { guarded(err, errlen, run) }.unwrap_or(-1)

@@ -414,6 +414,19 @@ int vhs_off(const char *path, char *err, size_t errlen) {
     if (!rc && (rc = hst_switch(hist, 1, err, errlen)) > 0) rc = VU_OK;
     hst_own--; hst_busy--; free(hist); return rc;
 }
+/* It goes, and is switched off. *freed 0: its bytes still stand in the free room of Config.vcol, because somebody reads that; the next `vcol config tidy` takes them out */
+static int vhs_discard(const char *path, int *freed, char *err, size_t errlen) {
+    W5Lock l; V9Stat st; *freed = 1;
+    if (vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
+    if (!vhs_is(path)) return VU_OK;
+    if (vt_tx) return vu_fail(err, errlen, VU_E_ARG, "a change of a file is open in this thread");
+    char *hist = vhs_name(path), *wal = vu_join(hist, ".wal"); int rc = VU_OK;
+    hst_busy++; hst_own++; hst_close(path);
+    if (lock_name(hist, &l, err, errlen)) rc = vu_classify(0, err);
+    else { if (v9_unlink(hist) || (!v9_stat(wal, &st) && v9_unlink(wal))) rc = VU_SYS(hist); w5box_unlock(&l); }
+    if (!rc && vcf_forget(path, 2000)) { if (errno == EBUSY) *freed = 0; else rc = VU_SYS(hist); }
+    hst_own--; hst_busy--; free(hist); free(wal); return rc;
+}
 int vhs_on(const char *path, uint64_t most, char *err, size_t errlen) {
     VU_ERR; V9Stat st;
     if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
@@ -502,8 +515,9 @@ static int vhq_do(LpOpt *o, WJBuf *out, char *err, size_t errlen) {
     if (!what || !strcmp(what, "state")) {}
     else if (!strcmp(what, "on")) { const int64_t m = lp_in(o, o->x, "most", -1, 0, INT64_MAX); if (!(rc = o->rc)) rc = vhs_on(path, m < 0 ? VHS_SAME : (uint64_t)m, err, errlen); }
     else if (!strcmp(what, "off")) rc = vhs_off(path, err, errlen);
+    else if (!strcmp(what, "discard")) { int freed; rc = vhs_discard(path, &freed, err, errlen); if (!rc) vu_f(out, "{\"on\":false,\"exists\":false,\"freed\":%s}", freed ? "true" : "false"); return rc; }
     else if (!strcmp(what, "list")) { if ((rc = hst_list(o, path, out, err, errlen))) out->n = at; return rc; }
-    else return lp_bad(o, "do", "state, on, off or list");
+    else return lp_bad(o, "do", "state, on, off, discard or list");
     if (!rc) { if (!vhs_is(path)) vu_s(out, "{\"on\":false,\"exists\":false}"); else rc = vhs_state(path, out, err, errlen); }
     if (rc) out->n = at;
     return rc;

@@ -8,7 +8,7 @@ What belongs to the data beside it.
 |---|---|
 | first bytes | as a `.vcol`, byte 53 = 4 |
 | name | exactly `Config.vcol`, one for each folder |
-| commands | `vcol config`, `vcol config out`, `take`, `drop`, `check`, `tidy` |
+| commands | `vcol config`, `vcol config out`, `take`, `rename`, `drop`, `check`, `tidy` |
 | safe to delete | no: with it go rights, histories, lists of versions and lists of sets |
 
 
@@ -36,14 +36,14 @@ Who moves `sales.vcol` by hand leaves its descriptions behind. `vcol mv` and `vc
 ## Order in the file
 
 ```text
-| header 320 | zeros | root A at 4096 | root B at 8192 | files and lists from 12288 .. |
+| header 384 | zeros | root A at 4096 | root B at 8192 | files and lists from 12288 .. |
 ```
 
 There are two roots, written by turns. After a power cut the last good one counts, so there is the old or the new state and never a mixture.
 
 ## Header
 
-Written once and never changed. It has a random id and a digest. Bytes: [`Config.vcol` and packages](layouts/config-and-packages.md).
+Written once and never changed. It has a uid and a digest. Bytes: [`Config.vcol` and packages](layouts/config-and-packages.md).
 
 ## Entries
 
@@ -54,7 +54,7 @@ Written once and never changed. It has a random id and a digest. Bytes: [`Config
 | 3 | `.qvcol` | 7 | `.vcol.db` |
 | 4 | `.dvcol` | 255 | any other description, such as `.vcol.save` |
 
-Each entry has its name, place, length, time of the last change and a digest. At most 100,000 files, with names of at most 1,000 bytes.
+Each entry has its name, place, length, time of the last change, a digest, and the uid of the data file that it belongs to. By this uid the programs, pages, history and notes of a data file are found, also when somebody has renamed the file by hand. At most 100,000 files, with names of at most 1,000 bytes.
 
 ## What never goes in
 

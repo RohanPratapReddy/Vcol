@@ -3,10 +3,11 @@
 static int c_config(CArgs *a) {
     static const char *const cols[] = {"name", "kind", "bytes", "belongs to"}, *const right[] = {"name", "right", "why"};
     const char *what = a->n ? a->pos[0] : "list", *at = a->n > 1 ? c_path(a->pos[1]) : "."; char err[1024] = ""; WJBuf ask = {0}, out = {0}; WJDoc j; COut o; int r = CX_OK;
-    static const char *const known[] = {"list", "check", "tidy", "out", "take", "drop"}; int k = 0; while (k < 6 && strcmp(known[k], what)) k++;
-    if (k == 6) { if (a->n > 1) return c_say(VU_E_ARG, "config: %s is none of list, check, tidy, out, take, drop", what); at = c_path(what); k = 0; }      /* a folder alone: list */
+    static const char *const known[] = {"list", "check", "tidy", "out", "take", "drop", "rename"}; int k = 0; while (k < 7 && strcmp(known[k], what)) k++;
+    if (k == 7) { if (a->n > 1) return c_say(VU_E_ARG, "config: %s is none of list, check, tidy, out, take, drop, rename", what); at = c_path(what); k = 0; }      /* a folder alone: list */
     if (k > 2 && a->n < 2) return c_say(VU_E_ARG, "config %s: which file?", known[k]);
-    if (a->n > 2 && k != 3) return c_say(VU_E_ARG, "config %s: one name", known[k]);
+    if (k == 6 && a->n < 3) return c_say(VU_E_ARG, "config rename: which new name?");
+    if (a->n > 2 && k != 3 && k != 6) return c_say(VU_E_ARG, "config %s: one name", known[k]);
     c_put(&ask, "{\"do\":\""); c_put(&ask, known[k]); c_put(&ask, "\"");
     if (k > 2) {
         const char *n = at;
@@ -18,10 +19,11 @@ static int c_config(CArgs *a) {
         }
         c_put(&ask, ",\"name\":"); wj_quote((const uint8_t *)n, strlen(n), 0, &ask);
     }
-    if (a->n > 2) { const char *t = c_path(a->pos[2]); c_put(&ask, ",\"to\":"); wj_quote((const uint8_t *)t, strlen(t), 0, &ask); }
+    if (a->n > 2) { const char *t = k == 6 ? a->pos[2] : c_path(a->pos[2]); c_put(&ask, ",\"to\":"); wj_quote((const uint8_t *)t, strlen(t), 0, &ask); }
     if (c_has(a, "replace")) c_put(&ask, ",\"replace\":true");
+    if (c_has(a, "gone")) { if (k != 2) { free(ask.p); return c_usage("--gone goes with tidy"); } c_put(&ask, ",\"gone\":true"); }
     c_put(&ask, "}");
-    if (k == 5 && !c_sure("%s will be gone for good: nothing else has it", at)) { free(ask.p); return CX_USAGE; }
+    if ((k == 5 && !c_sure("%s will be gone for good: nothing else has it", at)) || (c_has(a, "gone") && !c_sure("what belongs to data that are not in this folder any more will be gone for good"))) { free(ask.p); return CX_USAGE; }
     r = vcol_config(at, (const char *)ask.p, ask.n, &out, err, sizeof err); free(ask.p);
     if (r) { free(out.p); return c_say(r, "%s", err); }
     wj_init(&j); const int64_t top = wj_parse(&j, out.p, out.n);

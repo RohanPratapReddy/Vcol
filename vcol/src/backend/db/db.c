@@ -5980,6 +5980,7 @@ static int vdb_backup_go(const char *path, const char *dst, int with, char *err,
     if (!rc) {
         rc = vr_build(r, NULL, g.tmp, err, errlen);
         if (!rc) rc = cln_stage(g.tmp, err, errlen);                 /* deleted and replaced values do not leave with a backup, whatever others do with the file meanwhile */
+        if (!rc && with && id_beside(path, dst)) rc = id_other(path, g.tmp, err, errlen);      /* elsewhere it keeps the uid: it takes the place of this file one day */
         if (!rc && with && (beside = vfs_along(path, dst, 1, err, errlen)) < 0) { rc = beside; beside = 0; }      /* before the copy has its name: under that name it is whole */
         if (rc) vu_stage_abort(&g); else rc = vu_stage_commit(&g, VU_CREATE, NULL, err, errlen);
         if (!rc && beside && (rc = vfs_along_whole(dst, err, errlen))) v9_unlink(dst);

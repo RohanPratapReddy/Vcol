@@ -99,7 +99,7 @@ static int dv_save(const char *p, DvFile *f, char *err, size_t errlen) {
 static int dv_copy(const char *from, const char *to, int what, char *err, size_t errlen) {
     char *a = dv_path(from), *b = dv_path(to); V9Stat st; int rc = VU_OK;
     if (!v9_stat(a, &st)) {
-        if (what) rc = vu_copy_as(a, b, VU_CREATE, 1, err, errlen);
+        if (what) { if (v9_stat(b, &st)) rc = vu_copy_as(a, b, VU_CREATE, 1, err, errlen); }      /* it is there already: a copy that keeps the uid of a sealed file in the same folder has the same ones */
         else if (!v9_stat(b, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this file exists", b);
     }
     free(a); free(b);

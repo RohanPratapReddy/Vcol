@@ -60,6 +60,7 @@ static int qv_copy(const char *from, const char *to, int what, char *err, size_t
     char *a = qv_path(from), *b = qv_path(to); V9Stat st; uint64_t n = 0; int rc = VU_OK; uint8_t *p;
     if (!v9_stat(a, &st)) {
         if (!what) { if (!v9_stat(b, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: this file exists", b); }
+        else if (!v9_stat(b, &st)) rc = VU_OK;                       /* a copy that keeps the uid, as in dv_copy */
         else if (!(p = vd_slurp(a, QV_ROOM, &n, err, errlen))) rc = vu_classify(0, err);
         else {
             VuStage g;

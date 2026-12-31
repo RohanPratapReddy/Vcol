@@ -34,7 +34,11 @@ static uint8_t *slurp_at(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); i
 static int conf(const char *p, const char *what, const char *to) { char q[3000], e[600], at[1000]; const char *n = strrchr(p, '/'); WJBuf w = {0}; snprintf(at, sizeof at, "%.*s", (int)(n - p), p); snprintf(q, sizeof q, "{\"do\":\"%s\",\"name\":\"%s\"%s%s%s}", what, n + 1, to ? ",\"to\":\"" : "", to ? to : "", to ? "\"" : ""); const int rc = vcol_config(at, q, strlen(q), &w, e, sizeof e); free(w.p); return rc; }
 static uint8_t *slurp(const char *p, size_t *n) { char t[1100]; if (!access(p, F_OK)) return slurp_at(p, n); snprintf(t, sizeof t, "%s.out", p); remove(t); if (conf(p, "out", t)) return NULL; uint8_t *b = slurp_at(t, n); remove(t); return b; }
 static int present(const char *p) { size_t n; uint8_t *b = slurp(p, &n); free(b); return b != NULL; }
-static void gone(const char *p) { remove(p); (void)conf(p, "drop", NULL); }
+/* nothing takes away what belongs to a data file: here the data is somewhere else for a moment */
+static void gone(const char *p) {
+    char v[1200], x[1210]; const char *n = strrchr(p, '.'); snprintf(v, sizeof v, "%.*s.vcol", (int)(n - p), p); snprintf(x, sizeof x, "%s-aside", v); const int is = !rename(v, x);
+    remove(p); (void)conf(p, "drop", NULL); if (is) (void)rename(x, v);
+}
 static void spit(const char *p, const uint8_t *b, size_t n) { FILE *f = fopen(p, "wb"); if (f) { fwrite(b, 1, n, f); fclose(f); } }
 
 #define SALES "\"table\":\"sales\""

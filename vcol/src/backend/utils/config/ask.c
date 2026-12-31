@@ -1,8 +1,14 @@
 /* ask.c: vcol_config, see config.h: what is in the Config.vcol of a folder, and bringing single files in and out. Part of vcol.c, behind all modules whose files lie in there */
-#define VCA_NAMES " do name to replace "
+#define VCA_NAMES " do name to replace gone "
 
-/* the file without the ending that says what it is: the data it belongs to */
+/* the data a file belongs to: the one with the uid that stands in the list, whatever it is called now; else by the name, without the ending that says what it is */
 static char *vca_data(const char *dir, const VcfEnt *e, int *there) {
+    if (!vcf_no_uid(e->uid)) {
+        char *cfg = vu_join(dir, VCF_NAME), *first = NULL, *p; uint8_t is[VCOL_UID_LEN];
+        if (!(p = vcf_data(cfg, e->name, is)) || memcmp(is, e->uid, VCOL_UID_LEN)) { free(p); p = NULL; if (vcf_uid_here(cfg, e->uid, NULL, &first)) p = vu_join(dir, first); }
+        free(cfg); free(first);
+        if (p) { *there = 1; return p; }
+    }
     static const char *const other[] = {".vcol", ".ptn.lku", ".vcolx", ""};
     size_t cut = strlen(e->name); char *p = NULL; *there = 0;
     if (e->kind == VCF_PLK) { *there = 1; return NULL; }              /* a set says itself where its files are */
@@ -15,6 +21,15 @@ static char *vca_data(const char *dir, const VcfEnt *e, int *there) {
     free(stem); free(at); return p;
 }
 static const char *vca_kind(int k) { static const char *const t[] = {"other", "partitions", "versions", "programs", "pages", "history", "signature", "notes"}; return k >= 1 && k <= 7 ? t[k] : t[0]; }
+/* the path under which it is found now: like its data are called */
+static char *vca_path(const char *dir, const VcfEnt *e) {
+    int there; char *d = vcf_no_uid(e->uid) ? NULL : vca_data(dir, e, &there), *p = NULL;
+    if (d && there) {
+        const size_t n = strlen(d); const char *end = vcf_end(e->kind); const int whole = e->kind >= VCF_HIST, cut = !whole && n > 5 && !strcmp(d + n - 5, ".vcol") ? 5 : 0;
+        p = (char *)edit_xmalloc(n + 16); memcpy(p, d, n - (size_t)cut); strcpy(p + n - (size_t)cut, whole ? end + 5 : end);
+    }
+    free(d); return p ? p : vu_join(dir, e->name);
+}
 /* what the readers of its kind say of it */
 static int vca_right(const char *path, const VcfEnt *e, char *err, size_t errlen) {
     int rc = VU_OK; uint64_t n = 0;
@@ -42,7 +57,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
     int rc = o->rc; VcfState *s = NULL; V9Stat st; char why[600];
     if (rc) return rc;
     if (!what) what = "list";
-    const int one = !strcmp(what, "out") || !strcmp(what, "take") || !strcmp(what, "drop");
+    const int one = !strcmp(what, "out") || !strcmp(what, "take") || !strcmp(what, "drop") || !strcmp(what, "rename");
     if (one && (!name || !*name || strcmp(vcf_last(name), name))) return vu_fail(err, errlen, VU_E_ARG, "'name' is the name of a file in this folder, like sales.qvcol");
     if (!strcmp(what, "take")) {
         char *p = vu_join(dir, name), *c = NULL; W5Lock l = {-1, -1};
@@ -80,12 +95,49 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
         if (fd >= 0) vfi_close(fd);
         if (!rc) { vu_s(out, "{\"out\":"); vu_q(out, p); vu_s(out, "}"); }
         free(p);
+    } else if (!strcmp(what, "rename")) {                             /* it belongs from now on to the data that the new name stands for, or to none */
+        if (!to || !*to || strcmp(vcf_last(to), to)) rc = vu_fail(err, errlen, VU_E_ARG, "'to' is a name in the same folder, like sales.dvcol");
+        else {
+            char *p = vca_path(dir, e), *q = vu_join(dir, to); W5Lock l = {-1, -1}, l2 = {-1, -1}; VcfOp m; memset(&m, 0, sizeof m); m.op = VCF_MOVE; m.no = e->no; m.to = to; m.excl = 1;
+            const int swap = strcmp(p, q) > 0;                        /* two locks, always in the same order */
+            if (!vcf_is(q) || vcf_kind(to, NULL) != e->kind || (e->kind == VCF_OTHER && !vcf_save(to) != !vcf_save(name))) rc = vu_fail(err, errlen, VU_E_ARG, "%s: the ending says what it is, and stays: %s", to, name);
+            else if (!vfi_disk_stat(q, &st)) rc = vu_fail(err, errlen, VU_E_EXISTS, "%s: it exists already, beside the data", to);
+            else {
+                if (e->kind == VCF_HIST) { char *f = vu_dup(p, strlen(p) - 5); hst_close(f); free(f); }
+                if (lock_name(swap ? q : p, &l, err, errlen) || (strcmp(p, q) && lock_name(swap ? p : q, &l2, err, errlen))) rc = vu_classify(0, err);
+                else if (vcf_commit(cfg, &m, 1)) rc = errno == EEXIST ? vu_fail(err, errlen, VU_E_EXISTS, "%s: there is one already", to) : VU_SYS(q);
+                w5box_unlock(&l2); w5box_unlock(&l);
+            }
+            free(p); free(q);
+        }
+        if (!rc) { vu_s(out, "{\"renamed\":"); vu_q(out, name); vu_s(out, ",\"to\":"); vu_q(out, to); vu_s(out, "}"); }
     } else if (!strcmp(what, "drop")) {
-        char *p = vu_join(dir, name); W5Lock l = {-1, -1}; VcfOp d; memset(&d, 0, sizeof d); d.op = VCF_DROP; d.name = name;
+        int there = 1; char *p = vca_path(dir, e), *of = vca_data(dir, e, &there); W5Lock l = {-1, -1}; VcfOp d; memset(&d, 0, sizeof d); d.op = VCF_DROP; d.no = e->no;
+        for (uint32_t k = 0; k < s->n && there; k++) {                /* the same bytes under another name: nothing is lost */
+            const VcfEnt *x = &s->e[k]; if (x == e || x->kind != e->kind || x->len != e->len) continue;
+            const int f1 = vcf_entry_fd(cfg, e->name), f2 = vcf_entry_fd(cfg, x->name); if (f1 >= 0 && f2 >= 0 && vcf_equal(f1, f2)) there = 0;
+            if (f1 >= 0) vfi_close(f1);
+            if (f2 >= 0) vfi_close(f2);
+        }
+        if (e->kind != VCF_HIST && there) {                           /* user, 2026-12-30: only histories and logs can be thrown away */
+            rc = of ? vu_fail(err, errlen, VU_E_PERM, "%s belongs to %s and cannot be thrown away. It goes together with it", name, vcf_last(of)) : vu_fail(err, errlen, VU_E_PERM, "%s belongs to the data of this folder and cannot be thrown away", name);
+            free(p); free(of); vcf_let(s); return rc;
+        }
+        free(of);
         if (e->kind == VCF_HIST) { char *f = vu_dup(p, strlen(p) - 5); hst_close(f); free(f); }
         if (lock_name(p, &l, err, errlen)) rc = vu_classify(0, err); else if (vcf_commit(cfg, &d, 1)) rc = VU_SYS(p);
         w5box_unlock(&l); free(p);
         if (!rc) { vu_s(out, "{\"dropped\":"); vu_q(out, name); vu_s(out, "}"); }
+    } else if (!strcmp(what, "tidy") && lp_flag(o, "gone")) {         /* what belongs to data that are not in this folder any more */
+        VcfOp *d = (VcfOp *)edit_xcalloc(((s ? s->n : 0) + 1ull) * sizeof *d); uint32_t m = 0; vu_s(out, "{\"gone\":[");
+        for (uint32_t k = 0; s && k < s->n; k++) {
+            int there; char *of = vca_data(dir, &s->e[k], &there); free(of); if (there) continue;
+            if (s->e[k].kind == VCF_HIST) { char *p = vu_join(dir, s->e[k].name), *f = vu_dup(p, strlen(p) - 5); hst_close(f); free(f); free(p); }
+            if (m) vu_s(out, ",");
+            vu_q(out, s->e[k].name); d[m].op = VCF_DROP; d[m++].no = s->e[k].no;
+        }
+        if (m && vcf_commit(cfg, d, m)) rc = VU_SYS(cfg);
+        free(d); vu_s(out, "]}");
     } else if (!strcmp(what, "tidy")) {
         int lk = -1, did = 0; const uint64_t was = is ? (uint64_t)st.st_size : 0;
         if (is) { const int no = lock_writers(cfg, LOCK_MS, &lk); if (no) rc = no == LK_SYS ? VU_SYS(cfg) : vu_fail(err, errlen, VU_E_BUSY, "%s: somebody is writing it", cfg); else { did = vcf_tidy(cfg, 1); if (did < 0) rc = VU_SYS(cfg); lock_drop(lk); } }
@@ -93,7 +145,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
     } else if (!strcmp(what, "check")) {
         uint32_t wrong = 0; vu_s(out, "{\"files\":[");
         for (uint32_t k = 0; s && k < s->n; k++) {
-            char *p = vu_join(dir, s->e[k].name); const int bad = vca_right(p, &s->e[k], why, sizeof why); wrong += bad != 0;
+            char *p = vca_path(dir, &s->e[k]); const int bad = vca_right(p, &s->e[k], why, sizeof why); wrong += bad != 0;
             vu_s(out, k ? ",{\"name\":" : "{\"name\":"); vu_q(out, s->e[k].name); vu_f(out, ",\"ok\":%s", bad ? "false" : "true"); if (bad) { vu_s(out, ",\"why\":"); vu_q(out, why); } vu_s(out, "}"); free(p);
         }
         vu_f(out, "],\"wrong\":%u}", wrong);
@@ -110,7 +162,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
         for (int64_t k = 0; k < n; k++) { char *p = vu_join(dir, in[k]); V9Stat f; if (vcf_is(p) && !vfi_disk_stat(p, &f) && V9_ISREG(f.st_mode)) { if (some++) vu_s(out, ","); vu_q(out, in[k]); } free(p); free(in[k]); }
         if (n >= 0) free(in);
         vu_s(out, "]}");
-    } else rc = lp_bad(o, "do", "list, check, out, take, drop or tidy");
+    } else rc = lp_bad(o, "do", "list, check, out, take, rename, drop or tidy");
     vcf_let(s);
     return rc;
 }

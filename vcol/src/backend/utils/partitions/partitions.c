@@ -3501,7 +3501,7 @@ static int vpt_make_table(VptMake *m, const VptFound *f, VptRec *r, uint64_t n, 
 int vpt_rebuild(const char *lookup_path, const VptRebuild *o, char *err, size_t errlen) {
     VU_ERR;
     if (!lookup_path || !plk_is_name(lookup_path)) return vu_fail(err, errlen, VU_E_ARG, "a lookup file is named '<any name>%s'", PLK_EXT);
-    if (vu_exists(lookup_path)) return vu_fail(err, errlen, VU_E_EXISTS, "%s is there: put it aside first, it is never overwritten", lookup_path);
+    if (vu_exists(lookup_path)) return vu_fail(err, errlen, VU_E_EXISTS, "%s is there, and it is never overwritten: put it aside first, `vcol config rename` gives it another name", lookup_path);
     char real[PATH_MAX + 1], *dir = vu_dir_of(lookup_path);
     const char *rdir = v9_realpath(dir, real) ? real : dir;
     VptFound *f = NULL;

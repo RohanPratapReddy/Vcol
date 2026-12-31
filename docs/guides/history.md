@@ -33,7 +33,7 @@ It is a file of its own, `items.vcol.hist`, in the `Config.vcol` of the folder. 
 
 ## Privacy
 
-Names of accounts and times of work are personal data in many places. Tell people that you keep them. `vcol history items.vcol off` ends it. The history can be changed by everybody who can write the file; for a trail that shows such changes see the [audit trail](monitoring.md#audit-trail).
+Names of accounts and times of work are personal data in many places. Tell people that you keep them. `vcol history items.vcol off` ends it and keeps what is there; `vcol history items.vcol discard` removes that as well. The history can be changed by everybody who can write the file; for a trail that shows such changes see the [audit trail](monitoring.md#audit-trail).
 
 ---
 

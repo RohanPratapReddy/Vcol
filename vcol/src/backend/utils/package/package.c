@@ -183,10 +183,10 @@ static void pk_own(PkOwns *o, const char *name, const char *src) {
 }
 /* a new Config.vcol at path with these files. The history is taken as a backup takes a database; the others are replaced as a whole when they change */
 static int pk_conf_new(PkPack *k, const PkOwns *o, const char *path) {
-    uint8_t id[16], h[VCOL_HDR_FIRST], r[VCF_ROOT]; char *err = k->err; const size_t errlen = k->errlen; int rc = VU_OK; uint64_t at = VCF_FIRST; WJBuf l = {0}; VcfEnt *e = (VcfEnt *)edit_xcalloc((o->n + 1ull) * sizeof *e);
-    const int out = v9_open(path, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600); if (out < 0 || v9_random_bytes(id, 16)) rc = VU_SYS(path);
+    uint8_t h[VCOL_HDR_BLOCK], r[VCF_ROOT]; char *err = k->err; const size_t errlen = k->errlen; int rc = VU_OK; uint64_t at = VCF_FIRST; WJBuf l = {0}; VcfEnt *e = (VcfEnt *)edit_xcalloc((o->n + 1ull) * sizeof *e);
+    const int out = v9_open(path, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, 0600); if (out < 0 || vcf_head_put(h)) rc = VU_SYS(path);
     for (uint32_t z = 0; z < o->n && !rc; z++) {
-        int own; const char *src = o->p[z].src; char *tmp = NULL; V9Stat st; e[z].kind = vcf_kind(o->p[z].name, &own); e[z].own = (uint8_t)own; e[z].no = z + 1; e[z].name = o->p[z].name; e[z].gen = 1; e[z].place = at;
+        int own; const char *src = o->p[z].src; char *tmp = NULL; V9Stat st; e[z].kind = vcf_kind(o->p[z].name, &own); e[z].own = (uint8_t)own; e[z].no = z + 1; e[z].name = o->p[z].name; e[z].gen = 1; e[z].place = at; { char *d = vcf_data(src, vcf_last(src), e[z].uid); free(d); }
         if (e[z].kind == VCF_HIST) { if (!(tmp = tmp_name(path, "hist"))) rc = VU_SYS(path); else { hst_own++; rc = vdb_backup_go(src, tmp, 0, err, errlen); hst_own--; } src = tmp; pk_tell(k, "history"); }
         else if (e[z].kind == VCF_DV) pk_tell(k, "pages"); else if (e[z].kind == VCF_QV) pk_tell(k, "programs"); else if (e[z].kind == VCF_DB) pk_tell(k, "notes");
         const int fd = rc ? -1 : v9_open(src, (O_RDONLY | O_CLOEXEC) | O_BINARY);
@@ -196,7 +196,7 @@ static int pk_conf_new(PkPack *k, const PkOwns *o, const char *path) {
         if (tmp) { v9_unlink(tmp); free(tmp); }
     }
     if (!rc) {
-        vcf_list_put(e, o->n, &l); vcf_head_put(h, id); vcf_root_put(r, id, 1, at, &l, o->n, o->n + 1ull, at + VCF_UP(l.n ? l.n : 1));
+        vcf_list_put(e, o->n, 2, &l); vcf_root_put(r, 2, h + VCOL_OFF_UID + 32, 1, at, &l, o->n, o->n + 1ull, at + VCF_UP(l.n ? l.n : 1));
         if (v9_ftruncate(out, at) || vgd_out(out, h, sizeof h, 0) || vgd_out(out, l.p, l.n, at) || vgd_out(out, r, sizeof r, 2 * VCF_PAGE)) rc = VU_SYS(path);
     }
     if (out >= 0) v9_close_fd(out);
@@ -342,7 +342,7 @@ static int pk_write(PkPack *k, const char *to, uint64_t part, int pct, WJBuf *ou
         VcfEnt *e = (VcfEnt *)edit_xcalloc((k->n + 1ull) * sizeof *e); char why[300]; sha_init_big(&all); sha_update(&all, &two, 1);
         for (uint32_t z = 0; z < k->n; z++) { const PkItem *i = &k->i[z]; e[z].kind = i->kind; e[z].no = z + 1; e[z].name = i->name; e[z].place = i->at; e[z].len = e[z].room = i->len; memcpy(e[z].sha, i->sha, 32); sha_update(&all, i->sha, 32); }
         for (uint32_t z = 0; z < k->n; z++) if (e[z].place + e[z].room > end) end = e[z].place + e[z].room;
-        vcf_list_put(e, k->n, &l); free(e); pk_head(h, VCOL_SORT_PACKAGE, id); hdr_p64(h + 96, k->n); v9_sha256(l.p, (size_t)l.n, h + 144); sha_final(&all, h + 176); hdr_p64(h + 272, PK_START); hdr_p64(h + 280, l.n);
+        vcf_list_put(e, k->n, 1, &l); free(e); pk_head(h, VCOL_SORT_PACKAGE, id); hdr_p64(h + 96, k->n); v9_sha256(l.p, (size_t)l.n, h + 144); sha_final(&all, h + 176); hdr_p64(h + 272, PK_START); hdr_p64(h + 280, l.n);
         if (vcol_safe_list(l.p, (size_t)l.n, k->n, PK_START + l.n, end, 1, why, sizeof why)) rc = vu_fail(err, errlen, VU_E_ARG, "these files cannot go into one package: %s", why);
         else { static const uint8_t none[1]; pk_sign(h, end, whole); if (s.end < end) rc = ps_put(&s, none, 1, end - 1) ? VU_SYS(to) : VU_OK; if (!rc && (ps_put(&s, l.p, l.n, PK_START) || ps_put(&s, h, sizeof h, 0))) rc = VU_SYS(to); }
     }

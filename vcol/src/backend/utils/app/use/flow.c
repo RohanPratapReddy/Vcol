@@ -344,7 +344,7 @@ static int wu_cell_do(const WuAsk *q, WJBuf *out) {
     WuData o, in; char *table = NULL, *dir = NULL, *file = NULL, *to = NULL, *inner = wu_text(q, "inner"); uint64_t bytes = 0; const int put = wu_is(q, "cell_put"); int closed, rc = wu_open(q, put, &o, &table); if (rc) { free(table); free(inner); return rc; }
     if (put) { if (!(rc = wu_cell_put(q, &o, table))) vu_s(out, "{\"done\":1}"); goto out; }
     if ((rc = wu_cell_at(q, &o, table, &dir, &file, &bytes))) goto out;
-    if (wu_is(q, "cell_out")) { if (!(rc = wu_target(q, &to))) rc = vu_copy(file, to, wu_yes(q, "replace") ? VU_REPLACE : VU_CREATE, WU_ERR(q)); if (!rc) { vu_s(out, "{"); wu_n(out, "bytes", bytes); vu_s(out, "}"); char *lock = vu_join(to, ".lock"); v9_unlink(lock); free(lock); } goto out; }
+    if (wu_is(q, "cell_out")) { if (!(rc = wu_target(q, &to))) rc = vu_copy_as(file, to, wu_yes(q, "replace") ? VU_REPLACE : VU_CREATE, 0, WU_ERR(q)); if (!rc) { vu_s(out, "{"); wu_n(out, "bytes", bytes); vu_s(out, "}"); char *lock = vu_join(to, ".lock"); v9_unlink(lock); free(lock); } goto out; }
     const int kind = wu_kind(file, &closed);
     if (wu_is(q, "cell")) {
         static const char *const word[] = {"", "dataset", "database", "versions", "files", "archive", "package", "files"}; vu_s(out, "{"); wu_q(out, "kind", closed ? "encrypted file" : word[kind]); wu_n(out, "bytes", bytes); wu_n(out, "level", 2); vu_s(out, ",\"tables\":");

@@ -1,7 +1,7 @@
 //! `NAME.pkg.vcol`: data to be sent or kept, with everything that belongs to them, and its parts `NAME-1-of-n.pkg.vcol` (SPEC-CONFIG 6 and 7). Never changed once it is written.
 //!
 //! Here the frame is looked at. The contents of the files, and the pieces, are read once anyway by whoever unpacks them, who compares their digests on the way.
-use crate::config::{head, list, Read, ENTRY, MAX_FILES, START};
+use crate::config::{head, list, Form, Read, ENTRY, MAX_FILES, START};
 use crate::error::{bad, extent, need, Error, Result};
 use crate::format::{is_zero, u32_at, u64_at, zero};
 use crate::integrity::{sha256, Hash};
@@ -72,7 +72,7 @@ impl Package {
         need!(at == START && bytes <= files * (ENTRY + 1000) && START + bytes <= end, extent("the list is not where it has to be"));
         let l = read(START, bytes)?;
         need!(sha256(&l)[..] == h[144..176], Error::DigestMismatch { region: "list" });
-        let places = list(&l, files, START + bytes, end, true)?;
+        let places = list(&l, files, START + bytes, end, Form::Package)?;
         need!(contents(&l[..(files * ENTRY) as usize])[..] == h[176..208], Error::DigestMismatch { region: "contents" });
         // nothing stands between the files
         let mut from = START + bytes;

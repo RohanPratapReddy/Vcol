@@ -49,7 +49,7 @@ static int dta_clone(const char *from, const char *to) {              /* the sam
 static int dta_take(VcolData *v, uint64_t size, char *err, size_t errlen) {      /* the file as source */
     char *own = vu_path(v->dir, "source"); (void)v9_unlink(own); free(v->source); v->source = own; v->loose = 0;
     if (!dta_clone(v->path, own)) return VU_OK;
-    if (size <= DTA_COPY) { const int rc = vu_copy(v->path, own, VU_CREATE, err, errlen); if (rc != VU_E_FULL) return rc; }
+    if (size <= DTA_COPY) { const int rc = vu_copy_as(v->path, own, VU_CREATE, 0, err, errlen); if (rc != VU_E_FULL) return rc; }
     free(own); v->source = vu_dup(v->path, strlen(v->path)); v->loose = 1; return VU_OK;
 }
 #include "editor/editor.c"

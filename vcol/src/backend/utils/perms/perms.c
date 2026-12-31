@@ -81,6 +81,55 @@ static int hdr_id_put(const char *path, const uint8_t id[VCOL_PART_ID_LEN], char
     return rc;
 }
 
+/* 1: a file with repair bytes that has damage now. New repair bytes over it would make the damage last */
+static int id_hurt(const char *path) {
+    uint8_t h[HDR_READ]; uint32_t n = 0; char e[300]; const int fd = v9_open(path, (O_RDONLY | O_CLOEXEC) | O_BINARY), is = fd < 0 ? 0 : hdr_get(fd, h); if (fd >= 0) v9_close_fd(fd);
+    return is == 1 && !(h[VCOL_OFF_FLAGS] & VCOL_F_DB) && w5_fec_pct(path) && (fec_process(path, 0, &n, e, sizeof e) || n);
+}
+/* The copy at tmp of the file src, which nobody else knows yet, gets a uid of its own. One that has none, or that is sealed, signed or damaged, stays as it is */
+static int id_other(const char *src, const char *tmp, char *err, size_t errlen) {
+    uint8_t h[HDR_READ], d[32]; VcolPerms p; char e[300]; V9Stat st;
+    if (prm_read(tmp, &p, h, e, sizeof e)) { vt_code = 0; return VU_OK; }      /* not one of ours, or its header is damaged: a copy of it as it is */
+    if (!vcol_hdr_ident(h) || p.sealed || p.signed_ || id_hurt(tmp)) { vt_code = 0; return VU_OK; }
+    { char *sig = vu_join(src, ".sig"); const int is = !v9_stat(sig, &st); free(sig); if (is) return VU_OK; }
+    const int fd = v9_open(tmp, (O_RDWR | O_CLOEXEC) | O_BINARY); if (fd < 0) return VU_SYS(tmp);
+    int rc = hdr_sum(fd, h, d) || vcol_uid_new(d, h + VCOL_OFF_UID) ? VU_SYS(tmp) : VU_OK;
+    if (!rc) rc = prm_store(tmp, fd, h, 1, err, errlen);
+    v9_close_fd(fd);
+    return rc;
+}
+/* are both in one folder? Then they share one Config.vcol */
+static int id_beside(const char *a, const char *b) {
+    char *p = vcf_of(a), *q = vcf_of(b); p[strlen(p) - (sizeof VCF_NAME - 1)] = 0; q[strlen(q) - (sizeof VCF_NAME - 1)] = 0; V9Stat x, y;
+    const int is = !strcmp(p, q) || (!v9_stat(*p ? p : ".", &x) && !v9_stat(*q ? q : ".", &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev && x.st_ino); free(p); free(q); return is;
+}
+
+/* A copy becomes a file of its own: a new uid, everything else stays. What belongs to it in the Config.vcol beside it is copied, first the uid, then that. Not a sealed or a signed file: what was said about
+ * it speaks about this uid as well */
+static int id_new(const char *path, char *err, size_t errlen) {
+    uint8_t h[HDR_READ], was[VCOL_UID_LEN], d[32]; VcolPerms p; W5Lock l;
+    int rc = vfi_is(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: it lies in another file", path) : prm_read(path, &p, h, err, errlen);
+    if (rc) return rc;
+    if (!vcol_hdr_ident(h)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file without a uid. It gets one when all of it is written anew (vcol compact)", path);
+    if (p.sealed || p.signed_) return vu_fail(err, errlen, VU_E_PERM, "%s: it is %s. Take that off first", path, p.sealed ? "sealed" : "signed");
+    { char *sig = vu_join(path, ".sig"); V9Stat st; const int is = !v9_stat(sig, &st); free(sig); if (is) return vu_fail(err, errlen, VU_E_PERM, "%s: it is signed (%s.sig). Take that off first", path, vcf_last(path)); }
+    if (id_hurt(path)) return vu_fail(err, errlen, VU_E_CORRUPT, "%s: it is damaged. Repair it first (vcol repair)", path);
+    const int db = vr_is(path);
+    if (db) rc = vt_take_lock(path, &l, err, errlen);
+    else if (box_lock_ms(path, &l, LOCK_MS, err, errlen)) { rc = vu_classify(0, err); if (!rc) rc = VU_E_BUSY; }
+    if (rc) return rc;
+    const int fd = v9_open(path, (O_RDWR | O_CLOEXEC) | O_BINARY), is = fd < 0 ? -1 : hdr_get(fd, h);
+    rc = is < 0 ? VU_SYS(path) : is && vcol_hdr_ident(h) ? VU_OK : vu_fail(err, errlen, VU_E_CORRUPT, "%s: no Vcol file", path);
+    memcpy(was, h + VCOL_OFF_UID, VCOL_UID_LEN);
+    if (!rc && (hdr_sum(fd, h, d) || vcol_uid_new(d, h + VCOL_OFF_UID))) rc = VU_SYS(path);      /* the first hash: what the header was when this file began */
+    if (!rc) { perm_pass++; rc = prm_store(path, fd, h, 1, err, errlen); perm_pass--; }
+    if (fd >= 0) v9_close_fd(fd);
+    w5box_unlock(&l);
+    if (!rc) { char *cfg = vcf_of(path); if (vcf_share(cfg, was, path)) rc = VU_SYS(cfg); free(cfg); }
+    if (vlog_audit_on()) vaud_call("file.uid", VCOL_SUB_UTILS, path, 0, rc);
+    return rc;
+}
+
 /* the versions inside: none may be there when no more are to be made. drop: they go */
 static int prm_inner_of(const char *path, int drop, char *err, size_t errlen) {
     W5VersionInfo *v = NULL;

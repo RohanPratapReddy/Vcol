@@ -84,8 +84,71 @@ static void whole(void) {
     Vdb *q = NULL; OK(vdb_open(in("old/shop.vcol"), NULL, &q, err, sizeof err)); OK(run(q, "UPDATE orders SET total = 5 WHERE id = 9")); OK(vdb_close(q, err, sizeof err)); OK(conf("old", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
     /* moved with the data, gone with it */
     OK(vdb_move(in("w/shop.vcol"), in("w/store.vcol"), err, sizeof err)); OK(conf("w", "{\"do\":\"list\"}")); HAS("store.dvcol"); HAS("store.qvcol"); HAS("store.vcol.hist"); HASNT("shop.");
-    OK(conf("w", "{\"do\":\"drop\",\"name\":\"store.dvcol\"}")); OK(conf("w", "{\"do\":\"list\"}")); HASNT("store.dvcol");
+    NO(conf("w", "{\"do\":\"drop\",\"name\":\"store.dvcol\"}"), VU_E_PERM, "belongs to store.vcol"); NO(conf("w", "{\"do\":\"drop\",\"name\":\"store.qvcol\"}"), VU_E_PERM, "store.vcol"); OK(conf("w", "{\"do\":\"list\"}")); HAS("store.dvcol");
     free(a);
+}
+
+/* ---- which data a file belongs to */
+static void uid_of(const char *name, uint8_t u[VCOL_UID_LEN]) { size_t n; uint8_t *b = slurp(in(name), &n); memset(u, 0, VCOL_UID_LEN); if (b && n >= VCOL_HDR_BLOCK && vcol_hdr_ident(b)) memcpy(u, b + VCOL_OFF_UID, VCOL_UID_LEN); free(b); }
+static int same_uid(const char *a, const char *b) { uint8_t x[VCOL_UID_LEN], y[VCOL_UID_LEN], z[VCOL_UID_LEN] = {0}; uid_of(a, x); uid_of(b, y); return memcmp(x, z, sizeof x) && !memcmp(x, y, sizeof x); }
+static void byte_copy(const char *a, const char *b) { size_t n; uint8_t *p = slurp(in(a), &n); IS(p, "%s", a); spit(in(b), p, n); free(p); }
+static int has_page(const char *file, const char *page) { char q[60]; o.n = 0; if (vcol_dataset(in(file), "{\"do\":\"list\"}", &o, err, sizeof err)) return -1; snprintf(q, sizeof q, "\"name\":\"%s\"", page); return strstr(str(), q) != NULL; }
+static int entries(const char *file) { char q[1600]; o.n = 0; snprintf(q, sizeof q, "{\"path\":\"%s\",\"do\":\"list\",\"limit\":1000}", in(file)); if (vcol_history(q, strlen(q), &o, err, sizeof err)) return -1; int n = 0; for (const char *p = str(); (p = strstr(p, "\"at\":")); p++) n++; return n; }
+static int twice_in(const char *file) { Vdb *d = NULL; if (vdb_open(in(file), NULL, &d, err, sizeof err)) return -1; const int rc = run(d, "SELECT twice(2)"); vdb_close(d, err, sizeof err); return rc == 0; }
+/* the same file as a program from before there were uids wrote it */
+static uint32_t g4(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t g8(const uint8_t *p) { return g4(p) | (uint64_t)g4(p + 4) << 32; }
+static void p4(uint8_t *p, uint32_t v) { for (int k = 0; k < 4; k++) p[k] = (uint8_t)(v >> 8 * k); }
+static void p8(uint8_t *p, uint64_t v) { p4(p, (uint32_t)v); p4(p + 4, (uint32_t)(v >> 32)); }
+static void older(const char *name) {
+    size_t n; uint8_t *b = slurp(in(name), &n); if (!b) { IS(0, "%s", name); return; }
+    uint8_t *r = b + 4096; if (g8(b + 8192 + 8) > g8(r + 8)) r = b + 8192;
+    const uint64_t files = g8(r + 32), at = g8(r + 16), size = g8(r + 24); uint8_t *l = b + at, *was = malloc(size + 1); memcpy(was, l, size); const uint64_t names = files * 160, m = size - names;
+    for (uint64_t k = 0; k < files; k++) { memmove(l + k * 96, was + k * 160, 96); l[k * 96 + 1] = 1; p4(l + k * 96 + 8, (uint32_t)(g4(was + k * 160 + 8) - files * 64)); }
+    memcpy(l + files * 96, was + names, m); p8(r + 24, files * 96 + m);
+    memcpy(r, "VBR1", 4); memset(r + 96, 0, 32); memset(r + 96, 9, 16); v9_sha256(l, (size_t)(files * 96 + m), r + 64); v9_sha256(r, 128, r + 128);
+    memset(r == b + 4096 ? b + 8192 : b + 4096, 0, 160); b[51] = 3; memset(b + 256, 0, 128); memset(b + 256, 9, 16); memset(b + 112, 0, 32); { uint8_t h[32]; v9_sha256(b, 320, h); memcpy(b + 112, h, 32); }
+    spit(in(name), b, n); free(b); free(was);
+}
+static void uids(void) {
+    Vdb *d = shop("u", 1); OK(vdb_close(d, err, sizeof err)); int n = entries("u/shop.vcol"); IS(n > 0, "a history: %d", n);
+    /* renamed by hand: all of it is found, and the next change writes the new name */
+    IS(!rename(in("u/shop.vcol"), in("u/new.vcol")), "renamed"); IS(has_page("u/new.vcol", "i1") == 1, "the pages"); IS(entries("u/new.vcol") == n, "the history"); IS(twice_in("u/new.vcol") == 1, "the program");
+    OK(conf("u", "{\"do\":\"list\"}")); HAS("\"of\":\"new.vcol\""); HASNT("\"of\":\"shop.vcol\""); HASNT("\"alone\":true"); OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
+    OK(conf("u", "{\"do\":\"tidy\",\"gone\":true}")); HAS("\"gone\":[]"); OK(pages(NULL, in("u/new.vcol"), 2)); OK(conf("u", "{\"do\":\"list\"}")); HAS("\"name\":\"new.dvcol\""); HASNT("shop.dvcol"); HAS("shop.qvcol");
+    OK(vdb_open(in("u/new.vcol"), NULL, &d, err, sizeof err)); OK(run(d, "UPDATE orders SET total = 5 WHERE id = 9; CREATE FUNCTION thrice(a int) RETURNS int BEGIN RETURN a * 3; END")); OK(vdb_close(d, err, sizeof err));
+    IS(entries("u/new.vcol") > n, "the history goes on"); OK(conf("u", "{\"do\":\"list\"}")); HASNT("shop."); IS(!there("u/new.dvcol") && !there("u/new.vcol.hist"), "nothing beside");
+    /* copied by hand: the copy may read what is there. Before its first change it becomes a file of its own, and what belonged to it goes along */
+    n = entries("u/new.vcol"); byte_copy("u/new.vcol", "u/twin.vcol"); IS(same_uid("u/new.vcol", "u/twin.vcol"), "a copy"); IS(has_page("u/twin.vcol", "i2") == 1, "it reads them"); IS(same_uid("u/new.vcol", "u/twin.vcol"), "reading changes nothing");
+    OK(pages(NULL, in("u/twin.vcol"), 3)); IS(!same_uid("u/new.vcol", "u/twin.vcol"), "two files now"); IS(has_page("u/twin.vcol", "i3") == 1 && has_page("u/twin.vcol", "i2") == 1, "with the pages from before"); IS(has_page("u/new.vcol", "i3") == 0 && has_page("u/new.vcol", "i2") == 1, "the first one keeps its own");
+    IS(twice_in("u/twin.vcol") == 1 && twice_in("u/new.vcol") == 1, "both have the programs"); IS(entries("u/twin.vcol") >= n && entries("u/new.vcol") == n, "both have a history");
+    OK(vdb_open(in("u/twin.vcol"), NULL, &d, err, sizeof err)); OK(run(d, "DELETE FROM orders WHERE id < 100")); OK(vdb_close(d, err, sizeof err)); IS(rows_of(in("u/new.vcol"), "") != rows_of(in("u/twin.vcol"), ""), "two files");
+    OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0"); IS(entries("u/new.vcol") == n, "a change of one is not in the history of the other");
+    /* two files change their names with each other */
+    IS(!rename(in("u/new.vcol"), in("u/x.vcol")) && !rename(in("u/twin.vcol"), in("u/new.vcol")) && !rename(in("u/x.vcol"), in("u/twin.vcol")), "swapped"); IS(has_page("u/new.vcol", "i3") == 1 && has_page("u/twin.vcol", "i3") == 0, "each has its own");
+    OK(pages(NULL, in("u/new.vcol"), 4)); OK(pages(NULL, in("u/twin.vcol"), 5)); IS(has_page("u/new.vcol", "i4") == 1 && has_page("u/new.vcol", "i3") == 1 && has_page("u/twin.vcol", "i5") == 1 && has_page("u/twin.vcol", "i4") == 0 && has_page("u/twin.vcol", "i2") == 1, "also after changes");
+    OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
+    /* two copies, and neither has the name that is known: nobody guesses */
+    byte_copy("u/new.vcol", "u/a.vcol"); IS(!rename(in("u/new.vcol"), in("u/b.vcol")), "renamed"); IS(has_page("u/a.vcol", "i4") == 1 && has_page("u/b.vcol", "i4") == 1, "reading"); { const int rc = pages(NULL, in("u/a.vcol"), 6); IS(rc && strstr(err, "a.vcol") && strstr(err, "b.vcol"), "refused, and both are named"); }
+    remove(in("u/a.vcol")); OK(pages(NULL, in("u/b.vcol"), 6)); IS(has_page("u/b.vcol", "i6") == 1, "one of them is gone");
+    /* copies that the program makes: files of their own from the start, each with what belonged to the first one. A backup elsewhere stands for the same file */
+    OK(vu_copy(in("u/b.vcol"), in("u/cp.vcol"), VU_CREATE, err, sizeof err)); IS(!same_uid("u/b.vcol", "u/cp.vcol"), "a copy has its own uid"); IS(has_page("u/cp.vcol", "i6") == 1, "the pages of the copy"); IS(entries("u/cp.vcol") < 0, "its history begins anew"); err[0] = 0;
+    OK(pages(NULL, in("u/cp.vcol"), 8)); IS(has_page("u/cp.vcol", "i8") == 1 && has_page("u/b.vcol", "i8") == 0, "two files");
+    OK(vdb_backup(in("u/b.vcol"), in("u/back.vcol"), err, sizeof err)); IS(!same_uid("u/b.vcol", "u/back.vcol") && has_page("u/back.vcol", "i6") == 1 && twice_in("u/back.vcol") == 1, "a backup in the same folder");
+    fresh("w2"); OK(vdb_backup(in("u/b.vcol"), in("w2/back.vcol"), err, sizeof err)); IS(same_uid("u/b.vcol", "w2/back.vcol") && has_page("w2/back.vcol", "i6") == 1 && twice_in("w2/back.vcol") == 1, "a backup elsewhere"); OK(conf("u", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
+    /* another name: it belongs to other data, or to none */
+    fresh("v"); d = shop("v", 1); OK(vdb_close(d, err, sizeof err)); OK(vdb_init(in("v/other.vcol"), NULL, err, sizeof err)); OK(conf("v", "{\"do\":\"rename\",\"name\":\"shop.dvcol\",\"to\":\"other.dvcol\"}")); HAS("\"renamed\""); IS(has_page("v/other.vcol", "i1") == 1 && has_page("v/shop.vcol", "i1") != 1, "moved");
+    NO(conf("v", "{\"do\":\"rename\",\"name\":\"other.dvcol\",\"to\":\"other.qvcol\"}"), VU_E_ARG, "ending"); NO(conf("v", "{\"do\":\"rename\",\"name\":\"no.dvcol\",\"to\":\"x.dvcol\"}"), VU_E_NOTFOUND, "no.dvcol"); OK(pages(NULL, in("v/shop.vcol"), 7));
+    NO(conf("v", "{\"do\":\"rename\",\"name\":\"other.dvcol\",\"to\":\"shop.dvcol\"}"), VU_E_EXISTS, "shop.dvcol"); OK(conf("v", "{\"do\":\"rename\",\"name\":\"shop.dvcol\",\"to\":\"shop-aside-1.dvcol\"}")); IS(has_page("v/shop.vcol", "i7") != 1, "put aside");
+    OK(conf("v", "{\"do\":\"list\"}")); HAS("shop-aside-1.dvcol"); OK(conf("v", "{\"do\":\"drop\",\"name\":\"shop-aside-1.dvcol\"}")); remove(in("v/other.vcol")); OK(conf("v", "{\"do\":\"tidy\",\"gone\":true}")); HAS("other.dvcol"); HASNT("shop."); OK(conf("v", "{\"do\":\"list\"}")); HASNT("other."); HAS("shop.qvcol");
+    /* thrown away, and nothing of it is left */
+    { char q[1600]; snprintf(q, sizeof q, "{\"path\":\"%s\",\"do\":\"discard\"}", in("v/shop.vcol")); o.n = 0; OK(vcol_history(q, strlen(q), &o, err, sizeof err)); HAS("\"freed\":true"); } IS(entries("v/shop.vcol") < 0, "no history"); err[0] = 0; OK(conf("v", "{\"do\":\"list\"}")); HASNT(".hist");
+    { size_t z; uint8_t *f = slurp(in("v/Config.vcol"), &z); int hit = 0; for (size_t k = 0; f && k + 7 < z; k++) hit |= !memcmp(f + k, "changes", 7); IS(f && !hit, "its bytes are gone too"); free(f); }
+    /* from before there were uids: read as it is, by the names; the next change writes it anew */
+    d = shop("y", 1); OK(vdb_close(d, err, sizeof err)); n = entries("y/shop.vcol"); older("y/Config.vcol"); OK(conf("y", "{\"do\":\"check\"}")); HAS("\"wrong\":0"); HAS("shop.dvcol"); IS(has_page("y/shop.vcol", "i1") == 1 && entries("y/shop.vcol") == n && twice_in("y/shop.vcol") == 1, "read");
+    { size_t z; uint8_t *f = slurp(in("y/Config.vcol"), &z); IS(f && f[51] == 3, "reading leaves it as it is"); free(f); } { char q[1600]; snprintf(q, sizeof q, "%s", in("y/shop.vcol")); OK(pages(NULL, q, 2)); }
+    { size_t z; uint8_t *f = slurp(in("y/Config.vcol"), &z); IS(f && (f[51] == 35 || f[51] == 3), "written"); printf("  an older one after a change: %s\n", f && f[51] == 35 ? "new" : "still as it was, somebody had it open"); free(f); }
+    IS(has_page("y/shop.vcol", "i2") == 1 && has_page("y/shop.vcol", "i1") == 1 && entries("y/shop.vcol") >= n && twice_in("y/shop.vcol") == 1, "all of it"); OK(conf("y", "{\"do\":\"check\"}")); HAS("\"wrong\":0");
 }
 
 /* the writes to one file, as the disk gets them */
@@ -265,6 +328,6 @@ int main(int argc, char **argv) {
     if (!getenv("VCOL_CONFIG_DIR")) { static char c[1100]; snprintf(c, sizeof c, "%s/conf", dir); mkdir(c, 0700); setenv("VCOL_CONFIG_DIR", c, 1); }
     w5_write_defaults(&plain); const char *only = argc > 2 ? argv[2] : NULL;
 #define PART(n) if (!only || !strcmp(only, #n)) n()
-    PART(whole); PART(cuts); PART(damage); PART(many); PART(package); PART(parts); PART(logged); PART(nested); PART(edits); PART(inset);
+    PART(whole); PART(uids); PART(cuts); PART(damage); PART(many); PART(package); PART(parts); PART(logged); PART(nested); PART(edits); PART(inset);
     free(o.p); printf("config: %d checks, %d mistakes\n", all, bad); return bad != 0;
 }

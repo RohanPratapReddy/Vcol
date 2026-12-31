@@ -170,7 +170,7 @@ static const COpt co_open[] = {{0, "app", CO_TEXT, "ID", "this program, one of t
 static const COpt co_pkg[] = {{0, "part", CO_TEXT, "SIZE", "in parts of this size: 100M, 4G. NAME-1-of-n.pkg.vcol"}, {0, "logs", CO_FLAG, NULL, "also the logs of this account, whole; they say who did what"}, {0, "log", CO_TEXT, "FILE", "this log or audit trail; may be given more than once"},
     {0, "all-logs", CO_FLAG, NULL, "logs and crash reports"}, {0, "no-history", CO_FLAG, NULL, "without the histories"}, {0, "no-versions", CO_FLAG, NULL, "without the versions"}, {0, "repair", CO_NUM, "PCT", "repair bytes, 0 to 50 percent (5)"},
     {0, "as", CO_TEXT, "NAME", "unpack: the file and all that belongs to it get this name"}, O_STRANGER, O_END};
-static const COpt co_config[] = {{0, "replace", CO_FLAG, NULL, "take: also in place of a different one that is in there"}, O_END};
+static const COpt co_config[] = {{0, "replace", CO_FLAG, NULL, "take: also in place of a different one that is in there"}, {0, "gone", CO_FLAG, NULL, "tidy: removes what belongs to data that are not in the folder any more"}, O_END};
 static const COpt co_pages[] = {{0, "check", CO_FLAG, NULL, "what is wrong with them: columns and tables that are gone, mistakes in formulas. 1 when something does not work"}, O_END};
 static const COpt co_tables[] = {O_END}, co_unpack[] = {{'t', "table", CO_TEXT, "A,B", "only these tables"}, {0, "level", CO_NUM, "N", "level of zstd"}, {0, "force", CO_FLAG, NULL, "replace files that exist"}, O_END};
 static const COpt co_pack[] = {{'t', "table", CO_TEXT, "NAME", "only this table of a FILE with several"}, {0, "db", CO_TEXT, "NAME", "this database of a database file (main)"},
@@ -327,7 +327,7 @@ static const CCmd c_cmds[] = {
         "  vcol net ping   host\n\n"
         "All but serve need --key and --server. Send files (u) only to and from people whose files you would open: they are read there as your own are.\n"
         "The way the two sides meet is our own and was not examined by others yet: keep it behind a VPN or a firewall when it matters.", co_net, 1, 5, CF_CHANGES, c_net},
-    {"history", "Look", "FILE [on|off|state|list]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.", co_hist, 1, 2, 0, c_hist},
+    {"history", "Look", "FILE [on|off|state|list|discard]", "what was done to a file, the newest first", "A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.", co_hist, 1, 2, 0, c_hist},
     {"autosave", "Look", "[FILE] [on|off|reset|show]", "when changes that wait are saved", "Changes wait in memory where a file system is mounted, and in the app until they are saved. Without FILE: the default for all files that have no times of their own.\n"
         "The times of a file go with it, into copies, backups and packages; the default is one of this account.\n\n"
         "  vcol autosave shop.vcol                 how it is\n"
@@ -340,8 +340,9 @@ static const CCmd c_cmds[] = {
         "  vcol config check data                  the checks of each kind; 1 when something is wrong\n"
         "  vcol config out  sales.qvcol copy.qvcol a copy as a file of its own\n"
         "  vcol config take sales.qvcol            what lies beside the data goes in (--replace: also over a different one)\n"
-        "  vcol config drop sales.qvcol            removes it\n"
-        "  vcol config tidy                        closes the holes", co_config, 0, 3, CF_CHANGES, c_config},
+        "  vcol config rename a.dvcol b.dvcol      from now on it belongs to b.vcol\n"
+        "  vcol config drop old.dvcol              removes it: a history, or what belongs to data that are not there any more\n"
+        "  vcol config tidy                        closes the holes (--gone: removes all that belongs to data that are not there any more)", co_config, 0, 3, CF_CHANGES, c_config},
     {"pkg", "Convert", "[list|check|unpack|join] FILE...", "data and all that belongs to them as one file, to send or keep", "A package holds the data, from Config.vcol what belongs to them (programs, pages, history), their versions, and logs if you say so. It is never changed.\n\n"
         "  vcol pkg sales.vcol                     makes sales.pkg.vcol. Others can go on working meanwhile\n"
         "  vcol pkg data -o march.pkg.vcol         a folder: all Vcol files in it and below\n"

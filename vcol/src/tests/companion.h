@@ -22,7 +22,12 @@ static inline uint8_t *co_slurp(const char *p, size_t *n) {
     snprintf(t, sizeof t, "%s.out", p); remove(t); if (co_ask(p, "out", t)) return NULL;
     b = co_disk(t, n); remove(t); return b;
 }
-static inline void co_gone(const char *p) { remove(p); (void)co_ask(p, "drop", NULL); }
+/* nothing takes away what belongs to a data file: here the data is somewhere else for a moment */
+static inline void co_gone(const char *p) {
+    char v[1200], x[1210]; const char *n = strrchr(p, '.'); snprintf(v, sizeof v, "%.*s.vcol", (int)(n - p), p); snprintf(x, sizeof x, "%s-aside", v); const int is = !rename(v, x);
+    remove(p); if (co_ask(p, "drop", NULL) && strlen(p) > 8 && !strcmp(p + strlen(p) - 8, ".ptn.lku")) { static int no; char to[300]; const char *b = strrchr(p, '/'); b = b ? b + 1 : p; snprintf(to, sizeof to, "%.*s-aside-%d.ptn.lku", (int)(strlen(b) - 8), b, ++no); (void)co_ask(p, "rename", to); }      /* a lookup file is only put aside */
+    if (is) (void)rename(x, v);
+}
 static inline void co_spill(const char *p, const void *b, size_t n) { co_gone(p); FILE *f = fopen(p, "wb"); if (f) { fwrite(b, 1, n, f); fclose(f); } }
 static inline void co_copy(const char *a, const char *b) { size_t n; uint8_t *x = co_slurp(a, &n); if (x) co_spill(b, x, n); else printf("no copy\n"); free(x); }
 #endif

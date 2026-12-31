@@ -7,15 +7,17 @@ static const struct { const char *end; uint8_t kind, own; } vcf_ends[] = {{".ptn
 #define VCF_NAME "Config.vcol"
 #define VCF_PAGE 4096ull
 #define VCF_FIRST (3 * VCF_PAGE)
-#define VCF_ENTRY 96u
+#define VCF_ENTRY 96u                                                 /* in the list of a package, and in a Config.vcol from before there were uids */
+#define VCF_ENTRY_UID 160u
+#define VCF_WIDE(form) ((form) == 2 ? VCF_ENTRY_UID : VCF_ENTRY)
 #define VCF_ROOT 160u
 #define VCF_FILES 100000u
 #define VCF_UP(n) (((n) + VCF_PAGE - 1) & ~(VCF_PAGE - 1))
 #define VCF_SMALL (1u << 20)                                          /* lookup files up to here are read as a whole, and hold nobody up */
 #define VCF_READ_MS 2000
 
-typedef struct { uint8_t kind, own, sha[32]; uint32_t no; uint64_t place, len, room, ms, gen; char *name; } VcfEnt;
-typedef struct { uint32_t refs; uint8_t id[16]; uint64_t gen, at, size, next, end; uint32_t n; VcfEnt *e; } VcfState;      /* never changed once it is there */
+typedef struct { uint8_t kind, own, sha[32], uid[VCOL_UID_LEN]; uint32_t no; uint64_t place, len, room, ms, gen; char *name; } VcfEnt;
+typedef struct { uint32_t refs; int form; uint8_t id[32]; uint64_t gen, at, size, next, end; uint32_t n; VcfEnt *e; } VcfState;      /* never changed once it is there */
 
 static int vt_alone(const char *file);                                 /* db/db.c: nobody holds its .readers */
 static int vcf_fail(int code, const char *f, ...) {
@@ -92,11 +94,12 @@ static VcfState *vcf_state_in(const uint8_t *b, const VcolSafeConfig *c, const V
     v9_sha256(b, (size_t)s->size, sha);
     if (memcmp(sha, s->digest, 32)) { errno = EAGAIN; return NULL; }
     VcfState *t = (VcfState *)edit_xcalloc(sizeof *t);
-    t->refs = 1; memcpy(t->id, c->id, 16); t->gen = s->gen; t->at = s->at; t->size = s->size; t->next = s->next; t->end = s->end; t->n = (uint32_t)s->files;
+    t->refs = 1; memcpy(t->id, c->id, 32); t->form = (int)c->form; t->gen = s->gen; t->at = s->at; t->size = s->size; t->next = s->next; t->end = s->end; t->n = (uint32_t)s->files;
     t->e = (VcfEnt *)edit_xcalloc(((size_t)t->n + 1) * sizeof *t->e);
     for (uint32_t k = 0; k < t->n; k++) {
-        const uint8_t *p = b + (size_t)k * VCF_ENTRY; VcfEnt *e = &t->e[k]; const uint32_t at = vcf_g4(p + 8), m = vcf_g4(p + 12);
+        const uint8_t *p = b + (size_t)k * VCF_WIDE(t->form); VcfEnt *e = &t->e[k]; const uint32_t at = vcf_g4(p + 8), m = vcf_g4(p + 12);
         e->kind = p[0]; e->own = p[2]; e->no = vcf_g4(p + 4); e->place = vcf_g(p + 16); e->len = vcf_g(p + 24); e->room = vcf_g(p + 32); e->ms = vcf_g(p + 40); e->gen = vcf_g(p + 48); memcpy(e->sha, p + 64, 32);
+        if (t->form == 2) memcpy(e->uid, p + 96, VCOL_UID_LEN);
         e->name = (char *)edit_xmalloc((size_t)m + 1); memcpy(e->name, b + at, m); e->name[m] = 0;
     }
     return t;
@@ -270,6 +273,117 @@ static int vcf_alone(const char *cfg, VcfBusy *b) {
 
 /* ================================================================ one commit */
 
+/* ================================================================ which data a file belongs to: their uid counts, the name is the last one that is known */
+
+#define VCF_MOST_NAMES 10000                                          /* more files of a folder are not looked at */
+/* Lookup files say themselves which files are theirs, and a folder has their name; a signature speaks about bytes, not about a file: these are found by their names alone, and have no uid */
+static int vcf_by_uid(uint8_t kind) { return kind == VCF_QV || kind == VCF_DV || kind == VCF_HIST || kind == VCF_DB; }
+static int vcf_no_uid(const uint8_t *u) { for (int k = 0; k < VCOL_UID_LEN; k++) if (u[k]) return 0; return 1; }
+static const char *vcf_end(uint8_t kind) { for (size_t k = 0; k < sizeof vcf_ends / sizeof *vcf_ends; k++) if (vcf_ends[k].kind == kind) return vcf_ends[k].end; return ""; }
+/* the uid of a data file. 1: it has one. 0: there is no such file, it is from before there were uids, nobody can see it because all of it is encrypted, or it is a replica */
+static int vcf_uid_of(const char *path, uint8_t uid[VCOL_UID_LEN]) {
+    uint8_t h[HDR_READ]; const int fd = vfi_disk_open(path, O_RDONLY);
+    memset(uid, 0, VCOL_UID_LEN);
+    if (fd < 0) return 0;
+    const int is = hdr_get(fd, h) == 1 && vcol_hdr_ident(h) && !vcol_hdr_history(h) && !hdr_ident_wrong(h);
+    v9_close_fd(fd);
+    if (!is || rp_twin(path)) return 0;
+    memcpy(uid, h + VCOL_OFF_UID, VCOL_UID_LEN);
+    return 1;
+}
+/* the data file that a file called name is for, in the folder of cfg. NULL: none is there; *uid: its uid, or zeros */
+static char *vcf_data(const char *cfg, const char *name, uint8_t uid[VCOL_UID_LEN]) {
+    const uint8_t kind = vcf_kind(name, NULL); V9Stat st;
+    memset(uid, 0, VCOL_UID_LEN);
+    if (!vcf_by_uid(kind)) return NULL;
+    const size_t d = (size_t)(vcf_last(cfg) - cfg), cut = strlen(name) - strlen(vcf_end(kind)); const int whole = kind >= VCF_HIST;      /* sales.vcol.hist: the name of the data stands in it */
+    char *p = (char *)edit_xmalloc(d + cut + 12); memcpy(p, cfg, d); memcpy(p + d, name, cut); strcpy(p + d + cut, ".vcol");
+    if (whole) p[d + cut + 5] = 0;                                    /* ".vcol" is what the ending began with */
+    if (!vfi_disk_stat(p, &st) && V9_ISREG(st.st_mode)) { (void)vcf_uid_of(p, uid); return p; }
+    p[d + cut] = 0;
+    if (!whole && cut && !vfi_disk_stat(p, &st) && V9_ISREG(st.st_mode)) { (void)vcf_uid_of(p, uid); return p; }
+    free(p); return NULL;
+}
+/* how many files with this uid the folder has, but for the one called no; *first: the first of them */
+static int vcf_uid_here(const char *cfg, const uint8_t uid[VCOL_UID_LEN], const char *no, char **first) {
+    char **name = NULL, *dir = v9_strdup(cfg); int found = 0; uint8_t is[VCOL_UID_LEN];
+    dir[vcf_last(cfg) - cfg] = 0;
+    const int64_t n = sys_names(*dir ? dir : ".", &name);
+    for (int64_t k = 0; k < n; k++) {
+        const size_t m = strlen(name[k]);
+        if (k < VCF_MOST_NAMES && found < 2 && m > 5 && !strcmp(name[k] + m - 5, ".vcol") && strcmp(name[k], VCF_NAME) && !(no && !strcmp(name[k], no))) {
+            char *p = vu_join(dir, name[k]);
+            if (vcf_uid_of(p, is) && !memcmp(is, uid, VCOL_UID_LEN) && !found++ && first) *first = v9_strdup(name[k]);
+            free(p);
+        }
+        free(name[k]);
+    }
+    if (n >= 0) free(name);
+    free(dir);
+    return found;
+}
+/* Where the file called name stands in the list, n: it does not. uid: of its data, or zeros. An entry with this name whose data are another file of this folder is not meant */
+static uint32_t vcf_look(const VcfEnt *e, uint32_t n, const char *cfg, const char *name, uint8_t uid[VCOL_UID_LEN]) {
+    const uint8_t kind = vcf_kind(name, NULL); uint32_t by = 0;
+    while (by < n && strcmp(e[by].name, name)) by++;
+    memset(uid, 0, VCOL_UID_LEN);
+    char *data = vcf_data(cfg, name, uid); free(data);
+    if (!vcf_by_uid(kind) || vcf_no_uid(uid)) return by;
+    if (by < n && (!memcmp(e[by].uid, uid, VCOL_UID_LEN) || vcf_no_uid(e[by].uid))) return by;      /* zeros: from before there were uids, or of a replica that is the primary now */
+    for (uint32_t k = 0; k < n; k++) if (e[k].kind == kind && !memcmp(e[k].uid, uid, VCOL_UID_LEN)) return k;
+    return by < n && !vcf_no_uid(e[by].uid) && vcf_uid_here(cfg, e[by].uid, NULL, NULL) ? n : by;
+}
+/* an entry from before there were uids gets that of its data, unless another one has it */
+static void vcf_uid_first(const char *cfg, VcfEnt *e, uint32_t n, uint32_t at) {
+    uint8_t uid[VCOL_UID_LEN]; char *data = vcf_data(cfg, e[at].name, uid); free(data);
+    if (vcf_no_uid(uid)) return;
+    for (uint32_t k = 0; k < n; k++) if (k != at && e[k].kind == e[at].kind && !memcmp(e[k].uid, uid, VCOL_UID_LEN)) return;
+    memcpy(e[at].uid, uid, VCOL_UID_LEN);
+}
+/* Entry no has got its name. Another one with this name, for other data, is now called like its data are; one whose data are not there goes. The same uid twice (a move that was stopped): the older one goes */
+static void vcf_name_free(const char *cfg, VcfEnt *e, uint32_t *n, uint32_t no, char **own, uint32_t *nown) {
+    for (int turn = 0; turn < 8; turn++) {
+        uint32_t me = 0, z = 0; char *data = NULL;
+        while (me < *n && e[me].no != no) me++;
+        if (me == *n) return;
+        while (z < *n && (z == me || (strcmp(e[z].name, e[me].name) && (e[z].kind != e[me].kind || vcf_no_uid(e[me].uid) || memcmp(e[z].uid, e[me].uid, VCOL_UID_LEN))))) z++;
+        if (z == *n) return;
+        if (vcf_no_uid(e[z].uid) || !memcmp(e[z].uid, e[me].uid, VCOL_UID_LEN) || !vcf_uid_here(cfg, e[z].uid, NULL, &data)) { memmove(e + z, e + z + 1, (*n - z - 1) * sizeof *e); (*n)--; continue; }
+        const char *end = vcf_end(e[z].kind); const size_t m = strlen(data) - (e[z].kind >= VCF_HIST ? 0 : 5); char *name = (char *)edit_xmalloc(strlen(data) + 48);
+        memcpy(name, data, m); strcpy(name + m, e[z].kind >= VCF_HIST ? end + 5 : end);
+        if (!strcmp(name, e[me].name) || turn > 5) snprintf(name + m, 47, "-%u%s", e[z].no, end);      /* two copies of one file: a name that nobody has */
+        free(data); e[z].name = own[(*nown)++] = name; no = e[z].no;
+    }
+}
+static int id_new(const char *path, char *err, size_t errlen);         /* utils/perms/perms.c */
+/* Before what belongs to the data of path is changed. Are these data a copy that somebody made by hand, so that two files have one uid? The one with the name in the list keeps what is there; the other one
+ * becomes a file of its own, and what belonged to it is copied. When nobody can say which one is the copy, nobody guesses. 0, or -1 with errno */
+static int vcf_part(const char *path) {
+    if (!vcf_is(path)) return 0;
+    char *cfg = vcf_of(path), *data = NULL, *twin = NULL; const char *name = vcf_last(path); VcfState *s = NULL; V9Stat st; int rc = 0; uint8_t uid[VCOL_UID_LEN], is[VCOL_UID_LEN]; char err[500] = "";
+    if (!vcf_by_uid(vcf_kind(name, NULL)) || vcf_get(cfg, &s, NULL, &st) != 1 || s->form != 2) goto out;      /* what is wrong with it is said by whoever writes it */
+    data = vcf_data(cfg, name, uid);
+    if (!data || vcf_no_uid(uid)) goto out;
+    {
+        const VcfEnt *x = NULL; int mine = 0, others = 0;
+        for (uint32_t k = 0; k < s->n; k++) if (!strcmp(s->e[k].name, name) && vcf_no_uid(s->e[k].uid)) mine = 1;
+        for (uint32_t k = 0; k < s->n; k++) if (vcf_by_uid(s->e[k].kind) && !memcmp(s->e[k].uid, uid, VCOL_UID_LEN)) {
+            char *d = vcf_data(cfg, s->e[k].name, is); const int same = d && !strcmp(d, data);
+            if (same) mine = 1; else if (d && !memcmp(is, uid, VCOL_UID_LEN)) others = 1; else x = &s->e[k];
+            free(d);
+        }
+        if (mine || (!others && !x)) goto out;                        /* its own, or nobody has anything yet */
+        if (!others) {                                                /* renamed. Unless there is a second one */
+            if (vcf_uid_here(cfg, uid, vcf_last(data), &twin)) rc = vcf_fail(VU_E_CONFLICT, "%s and %s are copies of the same file, and neither has the name that %s is known for: `vcol id new FILE` says which one is the copy", vcf_last(data), twin, x->name);
+            goto out;
+        }
+        if (id_new(data, err, sizeof err)) { rc = vcf_fail(VU_E_CONFLICT, "%s is a copy of another file here, and could not become a file of its own (%.300s): `vcol id new %s` does it", vcf_last(data), err, vcf_last(data)); goto out; }
+    }
+out:;
+    const int no = errno; vcf_let(s); free(cfg); free(data); free(twin); errno = no;
+    return rc;
+}
+
 enum { VCF_PUT = 1, VCF_DROP, VCF_MOVE, VCF_GROW, VCF_LEN };
 typedef struct {
     int op, fd, excl, own; const char *name, *to;                     /* PUT: n bytes of fd as name; excl: not over another one. DROP: name. MOVE: name is called to */
@@ -281,25 +395,28 @@ static uint64_t vcf_room(VcfBusy *b, uint64_t n) {                    /* the fir
     vcf_busy(b, at, at + n);
     return at;
 }
-static void vcf_list_put(const VcfEnt *e, uint32_t n, WJBuf *o) {
-    uint64_t at = (uint64_t)n * VCF_ENTRY;
+static void vcf_list_put(const VcfEnt *e, uint32_t n, int form, WJBuf *o) {      /* form: 2 a Config.vcol, 0 an older one, 1 a package */
+    uint64_t at = (uint64_t)n * VCF_WIDE(form);
     for (uint32_t k = 0; k < n; k++) {
-        uint8_t p[VCF_ENTRY]; memset(p, 0, sizeof p); const uint32_t m = (uint32_t)strlen(e[k].name);
-        p[0] = e[k].kind; p[1] = 1; p[2] = e[k].own; vcf_p4(p + 4, e[k].no); vcf_p4(p + 8, (uint32_t)at); vcf_p4(p + 12, m); vcf_p(p + 16, e[k].place); vcf_p(p + 24, e[k].len); vcf_p(p + 32, e[k].room); vcf_p(p + 40, e[k].ms); vcf_p(p + 48, e[k].gen);
+        uint8_t p[VCF_ENTRY_UID]; memset(p, 0, sizeof p); const uint32_t m = (uint32_t)strlen(e[k].name);
+        p[0] = e[k].kind; p[1] = form == 2 ? 2 : 1; p[2] = e[k].own; vcf_p4(p + 4, e[k].no); vcf_p4(p + 8, (uint32_t)at); vcf_p4(p + 12, m); vcf_p(p + 16, e[k].place); vcf_p(p + 24, e[k].len); vcf_p(p + 32, e[k].room); vcf_p(p + 40, e[k].ms); vcf_p(p + 48, e[k].gen);
         if (!e[k].own) memcpy(p + 64, e[k].sha, 32);
-        wjb_put(o, p, sizeof p); at += m;
+        if (form == 2) memcpy(p + 96, e[k].uid, VCOL_UID_LEN);
+        wjb_put(o, p, VCF_WIDE(form)); at += m;
     }
     for (uint32_t k = 0; k < n; k++) wjb_put(o, e[k].name, strlen(e[k].name));
 }
-static void vcf_root_put(uint8_t r[VCF_ROOT], const uint8_t id[16], uint64_t gen, uint64_t at, const WJBuf *l, uint32_t files, uint64_t next, uint64_t end) {
-    memset(r, 0, VCF_ROOT); memcpy(r, "VBR1", 4); vcf_p(r + 8, gen); vcf_p(r + 16, at); vcf_p(r + 24, l->n); vcf_p(r + 32, files); vcf_p(r + 40, next); vcf_p(r + 48, end);
-    v9_sha256(l->p ? l->p : (const uint8_t *)"", (size_t)l->n, r + 64); memcpy(r + 96, id, 16); v9_sha256(r, 128, r + 128);
+static void vcf_root_put(uint8_t r[VCF_ROOT], int form, const uint8_t id[32], uint64_t gen, uint64_t at, const WJBuf *l, uint32_t files, uint64_t next, uint64_t end) {
+    memset(r, 0, VCF_ROOT); memcpy(r, form == 2 ? "VBR2" : "VBR1", 4); vcf_p(r + 8, gen); vcf_p(r + 16, at); vcf_p(r + 24, l->n); vcf_p(r + 32, files); vcf_p(r + 40, next); vcf_p(r + 48, end);
+    v9_sha256(l->p ? l->p : (const uint8_t *)"", (size_t)l->n, r + 64); memcpy(r + 96, id, 32); v9_sha256(r, 128, r + 128);
 }
-static void vcf_head_put(uint8_t h[VCOL_HDR_FIRST], const uint8_t id[16]) {
+/* the header of a new one, with a new uid. 0, or -1: no random numbers */
+static int vcf_head_put(uint8_t h[VCOL_HDR_BLOCK]) {
     uint8_t d[32];
-    hdr_new(h, NULL); h[VCOL_OFF_STATE] = 3; h[VCOL_OFF_SORT] = VCOL_SORT_CONFIG; memset(h + VCOL_OFF_SIZE, 0, 8); memset(h + VCOL_OFF_HDR_SHA, 0, 32); memset(h + 208, 0, 48);
-    memset(h + VCOL_HDR_PREFIX_LEN, 0, VCOL_HDR_FIRST - VCOL_HDR_PREFIX_LEN); memcpy(h + VCOL_HDR_PREFIX_LEN, id, 16);
-    v9_sha256(h, VCOL_HDR_FIRST, d); memcpy(h + VCOL_OFF_HDR_SHA, d, 32);
+    hdr_new(h, &hdr_whole); h[VCOL_OFF_STATE] |= VCOL_S_GROWS; h[VCOL_OFF_SORT] = VCOL_SORT_CONFIG;
+    if (hdr_uid_make(h, VCOL_HDR_BLOCK)) return -1;
+    hdr_digest(h, VCOL_HDR_BLOCK, d); memcpy(h + VCOL_OFF_HDR_SHA, d, 32);
+    return 0;
 }
 /* n bytes of `from` at a go to `to` at b; sum: also their digest */
 static int vcf_bytes(int from, uint64_t a, int to, uint64_t b, uint64_t n, uint8_t *sum) {
@@ -318,18 +435,21 @@ static int vcf_bytes(int from, uint64_t a, int to, uint64_t b, uint64_t n, uint8
 }
 /* a file with nothing in it, or (from) all that s has, without holes; it takes the place of the one that is there. The caller has the lock */
 static int vcf_make(const char *cfg, const VcfState *s, int from, uint32_t mode, int tight) {
-    uint8_t h[VCOL_HDR_FIRST], r[VCF_ROOT], id[16]; WJBuf l = {0}; VcfEnt *e = NULL; uint64_t at = VCF_FIRST; int bad = 0;
-    if (s) memcpy(id, s->id, 16); else if (v9_random_bytes(id, 16)) { errno = EIO; return -1; }
+    uint8_t h[VCOL_HDR_BLOCK], r[VCF_ROOT]; WJBuf l = {0}; VcfEnt *e = NULL; uint64_t at = VCF_FIRST; int bad = 0;
+    if (s && s->form == 2) {                                         /* it stays the same file */
+        if (vgd_raw(from, h, sizeof h, 0) != (int64_t)sizeof h) { errno = EIO; return -1; }
+    } else if (vcf_head_put(h)) { errno = EIO; return -1; }
     char *tmp = tmp_name(cfg, "new"); if (!tmp) { errno = EIO; return -1; }
     const int fd = v9_open(tmp, (O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC) | O_BINARY, (int)(mode | 0600));
     if (fd < 0) { const int no = errno; free(tmp); errno = no; return -1; }
     if (s) {
         e = (VcfEnt *)edit_xmalloc(((size_t)s->n + 1) * sizeof *e); memcpy(e, s->e, s->n * sizeof *e);
         for (uint32_t k = 0; k < s->n && !bad; k++) { const uint64_t room = tight ? VCF_UP(e[k].len ? e[k].len : 1) : e[k].room; bad = vcf_bytes(from, e[k].place, fd, at, e[k].len, NULL); e[k].place = at; e[k].room = room; at += room; }
-        vcf_list_put(e, s->n, &l);
+        for (uint32_t k = 0; k < s->n && s->form != 2; k++) vcf_uid_first(cfg, e, s->n, k);
+        vcf_list_put(e, s->n, 2, &l);
     }
     const uint64_t gen = s ? s->gen + 1 : 1;
-    vcf_head_put(h, id); vcf_root_put(r, id, gen, at, &l, s ? s->n : 0, s ? s->next : 1, at + VCF_UP(l.n ? l.n : 1));
+    vcf_root_put(r, 2, h + VCOL_OFF_UID + 32, gen, at, &l, s ? s->n : 0, s ? s->next : 1, at + VCF_UP(l.n ? l.n : 1));
     bad = bad || vgd_out(fd, h, sizeof h, 0) || v9_ftruncate(fd, at + l.n) || vgd_out(fd, l.p, l.n, at) || vgd_out(fd, r, sizeof r, VCF_PAGE * (1 + gen % 2)) || sys_flush(fd);
 #ifndef _WIN32
     if (!bad && s) { struct stat m; if (!fstat(from, &m) && fchmod(fd, m.st_mode & 0777)) bad = 1; }
@@ -384,6 +504,12 @@ static int vcf_commit(const char *cfg, VcfOp *op, uint32_t nop) {
         if (!vfi_disk_stat(cfg, &st)) { vcf_fail(VU_E_EXISTS, "config.vcol stands where %s has to be: give it another name", VCF_NAME); goto out; }
         if (vcf_make(cfg, NULL, -1, mode, 0)) goto out;
         if ((is = vcf_get(cfg, &now, &old, &st)) != 1) { if (!is) errno = ENOENT; goto out; }
+    } else if (now->form != 2 && vcf_alone(cfg, NULL) == 2) {        /* from before there were uids: all of it is written anew, when nobody has it open. Until then it stays as it is */
+        const int was = vfi_disk_open(cfg, O_RDONLY), no = was < 0 || vcf_make(cfg, now, was, 0600, 0);
+        if (was >= 0) v9_close_fd(was);
+        if (no) goto out;
+        vcf_let(now); vcf_let(old); now = old = NULL;
+        if ((is = vcf_get(cfg, &now, &old, &st)) != 1) { if (!is) errno = ENOENT; goto out; }
     }
     if ((fd = vfi_disk_open(cfg, O_RDWR)) < 0) goto out;
 #ifndef _WIN32
@@ -402,33 +528,34 @@ static int vcf_commit(const char *cfg, VcfOp *op, uint32_t nop) {
         }
         n = now->n; next = now->next;
         e = (VcfEnt *)edit_xmalloc(((size_t)n + nop + 1) * sizeof *e); memcpy(e, now->e, n * sizeof *e);
-        own = (char **)edit_xcalloc(((size_t)nop + 1) * sizeof *own);
+        own = (char **)edit_xcalloc(((size_t)nop * 10 + 1) * sizeof *own);
         for (uint32_t k = 0; k < nop; k++) {
-            VcfOp *o = &op[k]; uint32_t at = 0;
-            while (at < n && (o->name ? strcmp(e[at].name, o->name) != 0 : e[at].no != o->no)) at++;
+            VcfOp *o = &op[k]; uint32_t at = 0; uint8_t uid[VCOL_UID_LEN] = {0};
+            if (o->name) at = vcf_look(e, n, cfg, o->name, uid); else while (at < n && e[at].no != o->no) at++;
             const int there = at < n;
             if (o->op == VCF_PUT) {
                 if (there && o->excl) { errno = EEXIST; goto out; }
-                if (there) { memmove(e + at, e + at + 1, (n - at - 1) * sizeof *e); n--; }
+                if (there) { if (vcf_no_uid(uid)) memcpy(uid, e[at].uid, VCOL_UID_LEN); memmove(e + at, e + at + 1, (n - at - 1) * sizeof *e); n--; }
                 if (next > UINT32_MAX - 1) { errno = EFBIG; goto out; }
                 VcfEnt *x = &e[n++]; int self; memset(x, 0, sizeof *x);
-                x->kind = vcf_kind(o->name, &self); x->own = (uint8_t)self; x->no = (uint32_t)next++; x->name = own[nown++] = v9_strdup(o->name); x->len = o->n; x->room = VCF_UP(o->n ? o->n : 1); x->place = vcf_room(&busy, x->room); x->ms = o->ms; x->gen = gen;
-                o->no = x->no; o->at = x->place;
+                x->kind = vcf_kind(o->name, &self); x->own = (uint8_t)self; x->no = (uint32_t)next++; x->name = own[nown++] = v9_strdup(o->name); x->len = o->n; x->room = VCF_UP(o->n ? o->n : 1); x->place = vcf_room(&busy, x->room); x->ms = o->ms; x->gen = gen; memcpy(x->uid, uid, VCOL_UID_LEN);
+                o->no = x->no; o->at = x->place; vcf_name_free(cfg, e, &n, x->no, own, &nown);
             } else if (!there) { errno = ENOENT; goto out; }
             else if (o->op == VCF_DROP) { memmove(e + at, e + at + 1, (n - at - 1) * sizeof *e); n--; }
             else if (o->op == VCF_MOVE) {
-                for (uint32_t z = 0; z < n; z++) if (z != at && !strcmp(e[z].name, o->to)) { if (o->excl) { errno = EEXIST; goto out; } memmove(e + z, e + z + 1, (n - z - 1) * sizeof *e); n--; at -= z < at; break; }
+                const uint32_t z = vcf_look(e, n, cfg, o->to, uid);
+                if (z < n && z != at) { if (o->excl) { errno = EEXIST; goto out; } memmove(e + z, e + z + 1, (n - z - 1) * sizeof *e); n--; at -= z < at; }
                 int self; const uint8_t kind = vcf_kind(o->to, &self);
                 if (self != e[at].own) { errno = EINVAL; goto out; }
-                e[at].kind = kind; e[at].name = own[nown++] = v9_strdup(o->to); e[at].gen = gen;
+                e[at].kind = kind; e[at].name = own[nown++] = v9_strdup(o->to); e[at].gen = gen; memcpy(e[at].uid, uid, VCOL_UID_LEN); vcf_name_free(cfg, e, &n, e[at].no, own, &nown);
             } else if (o->op == VCF_GROW) { o->at = e[at].place; e[at].room = VCF_UP(o->room); e[at].place = vcf_room(&busy, e[at].room); e[at].gen = gen; const uint64_t was = o->at; o->at = e[at].place; o->room = e[at].room; o->ms = was; }
             else { if (o->n > e[at].room) { errno = EINVAL; goto out; } e[at].len = o->n; e[at].ms = o->ms; e[at].gen = gen; }
         }
         if (!n && free_of == 2) { bad = vfi_disk_unlink(cfg); goto out; }      /* the last one is gone: the folder looks as if nothing had ever been there */
         /* would a reader take it? Asked before anything is written */
         uint64_t end = VCF_FIRST; for (uint32_t k = 0; k < n; k++) if (e[k].place + e[k].room > end) end = e[k].place + e[k].room;
-        vcf_list_put(e, n, &l);
-        if (vcol_safe_list(l.p ? l.p : (const uint8_t *)"", (size_t)l.n, n, VCF_FIRST, end, 0, why, sizeof why)) { vcf_fail(VU_E_ARG, "%s: this cannot go in: %s", cfg, why); goto out; }
+        vcf_list_put(e, n, now->form, &l);
+        if (vcol_safe_list(l.p ? l.p : (const uint8_t *)"", (size_t)l.n, n, VCF_FIRST, end, now->form, why, sizeof why)) { vcf_fail(VU_E_ARG, "%s: this cannot go in: %s", cfg, why); goto out; }
         const uint64_t room = VCF_UP(l.n ? l.n : 1), at = spare_room >= room ? spare_at : vcf_room(&busy, room);
         if (at + room > end) end = at + room;
         if ((!alone || !old) && last > end) end = last;               /* who reads may still need what lies there */
@@ -438,8 +565,8 @@ static int vcf_commit(const char *cfg, VcfOp *op, uint32_t nop) {
             VcfEnt *x = NULL; for (uint32_t z = 0; z < n; z++) if (e[z].no == op[k].no) x = &e[z];
             if (x && vcf_bytes(op[k].fd, 0, fd, x->place, x->len, x->own ? NULL : x->sha)) goto out;
         }
-        l.n = 0; vcf_list_put(e, n, &l);
-        vcf_root_put(r, now->id, gen, at, &l, n, next, end);
+        l.n = 0; vcf_list_put(e, n, now->form, &l);
+        vcf_root_put(r, now->form, now->id, gen, at, &l, n, next, end);
         if (vgd_out(fd, l.p, l.n, at) || (!l.n && (uint64_t)st.st_size < at && v9_ftruncate(fd, at)) || sys_flush(fd) || vgd_out(fd, r, sizeof r, VCF_PAGE * (1 + gen % 2)) || sys_flush(fd)) goto out;
         bad = 0;
         if (free_of == 2 && old) { const uint64_t keep = end > now->end ? end : now->end; V9Stat s2; if (!v9_fstat(fd, &s2) && (uint64_t)s2.st_size > keep) (void)!v9_ftruncate(fd, keep); }
@@ -459,10 +586,32 @@ out:;
     return bad ? -1 : 0;
 }
 
+static int vcf_entry_fd(const char *cfg, const char *name);            /* below */
+/* What belongs to the file `was` belongs from now on to `data` too, as a copy: a file with a new uid. cfg: the Config.vcol of both. 0, or -1 */
+static int vcf_share(const char *cfg, const uint8_t was[VCOL_UID_LEN], const char *data) {
+    VcfState *s = NULL; V9Stat st; int rc = 0; uint32_t m = 0; const char *base = vcf_last(data); const size_t n = strlen(base), stem = n > 5 && !strcmp(base + n - 5, ".vcol") ? n - 5 : n;
+    const int is = vcf_get(cfg, &s, NULL, &st); if (is != 1) return is;
+    VcfOp *op = (VcfOp *)edit_xcalloc(((size_t)s->n + 1) * sizeof *op); char **name = (char **)edit_xcalloc(((size_t)s->n + 1) * sizeof *name);
+    for (uint32_t k = 0; k < s->n && !rc; k++) {
+        const VcfEnt *e = &s->e[k];
+        if (!vcf_by_uid(e->kind) || memcmp(e->uid, was, VCOL_UID_LEN)) continue;
+        name[m] = (char *)edit_xmalloc(n + 24); memcpy(name[m], base, e->kind >= VCF_HIST ? n : stem); strcpy(name[m] + (e->kind >= VCF_HIST ? n : stem), e->kind >= VCF_HIST ? vcf_end(e->kind) + 5 : vcf_end(e->kind));
+        if (vcf_kind(name[m], NULL) != e->kind) { free(name[m]); continue; }      /* a file with no ending has no history */
+        const int fd = vcf_entry_fd(cfg, e->name);
+        if (fd < 0) { rc = -1; free(name[m]); break; }
+        op[m].op = VCF_PUT; op[m].name = name[m]; op[m].fd = fd; op[m].n = e->len; op[m].ms = e->ms; op[m++].mode = 0777;
+    }
+    if (!rc && m) rc = vcf_commit(cfg, op, m);
+    const int no = errno;
+    for (uint32_t k = 0; k < m; k++) { vfi_close(op[k].fd); free(name[k]); }
+    free(op); free(name); vcf_let(s); errno = no;
+    return rc;
+}
+
 /* ================================================================ one file in it, open */
 
 typedef struct Vcw {
-    struct Vcw *next; uint32_t refs; char *cfg; uint8_t id[16]; uint32_t no; int fd, wfd, gone, wrote; VcfHold *hold; uint64_t place, room, len, done; V9Stat st; pthread_mutex_t mu;      /* done: how long the others think it is */
+    struct Vcw *next; uint32_t refs; char *cfg; uint8_t id[32]; uint32_t no; int fd, wfd, gone, wrote; VcfHold *hold; uint64_t place, room, len, done; V9Stat st; pthread_mutex_t mu;      /* done: how long the others think it is */
     uint8_t *mem;                                                     /* or all of it: nobody is held up then */
 } Vcw;
 typedef struct { Vcw *w; int writes; } VcwHand;
@@ -486,7 +635,7 @@ static void vcf_st(const uint8_t id[16], const VcfEnt *e, const V9Stat *c, uint6
 static void vcw_new(Vcw *w) {                                         /* with w->mu: what others have done to it since. Not while something here is still to be told */
     VcfState *s; V9Stat st;
     if (w->gone || w->mem || w->len != w->done || vcf_get(w->cfg, &s, NULL, &st) != 1) return;
-    const VcfEnt *e = memcmp(s->id, w->id, 16) ? NULL : vcf_find_no(s, w->no);
+    const VcfEnt *e = memcmp(s->id, w->id, 32) ? NULL : vcf_find_no(s, w->no);
     if (!e) w->gone = 1;                                              /* another one has its name. Who has it open keeps it, as with any file */
     else { if (e->place != w->place || e->room != w->room) vcf_hold_at(w->hold, e->place, e->room, 0); w->place = e->place; w->room = e->room; w->len = w->done = e->len; vcf_st(s->id, e, &st, e->len, &w->st); }
     vcf_let(s);
@@ -614,7 +763,7 @@ static Vcw *vcw_part(const char *cfg, const char *name, int writes) {      /* in
     const VcfEnt *e = vcf_find(s, name);
     if (!e) { vcf_let(s); errno = ENOENT; return NULL; }
     pthread_mutex_lock(&vcw_mu);
-    for (Vcw *q = vcw_all; q && !w; q = q->next) if (q->no == e->no && !memcmp(q->id, s->id, 16) && !strcmp(q->cfg, cfg)) { w = q; w->refs++; }
+    for (Vcw *q = vcw_all; q && !w; q = q->next) if (q->no == e->no && !memcmp(q->id, s->id, 32) && !strcmp(q->cfg, cfg)) { w = q; w->refs++; }
     pthread_mutex_unlock(&vcw_mu);
     vcf_let(s);
     if (!w) {
@@ -625,7 +774,7 @@ static Vcw *vcw_part(const char *cfg, const char *name, int writes) {      /* in
         if ((w->fd = vfi_disk_open(cfg, O_RDONLY)) < 0 || vcf_get(cfg, &s, NULL, &st) != 1) { const int no = errno; vcf_hold_at(w->hold, 0, 0, 1); errno = no; goto bad; }               /* as it is now that nobody can take it away */
         if (!(e = vcf_find(s, name)) || v9_fstat(w->fd, &s2) || s2.st_ino != st.st_ino) { vcf_hold_at(w->hold, 0, 0, 1); vcf_let(s); errno = ENOENT; goto bad; }
         vcf_hold_at(w->hold, e->place, e->room, 1);
-        memcpy(w->id, s->id, 16); w->no = e->no; w->place = e->place; w->room = e->room; w->len = w->done = e->len; vcf_st(s->id, e, &st, e->len, &w->st);
+        memcpy(w->id, s->id, 32); w->no = e->no; w->place = e->place; w->room = e->room; w->len = w->done = e->len; vcf_st(s->id, e, &st, e->len, &w->st);
         vcf_let(s);
         pthread_mutex_lock(&vcw_mu); w->next = vcw_all; vcw_all = w; pthread_mutex_unlock(&vcw_mu);
     }
@@ -656,24 +805,30 @@ static VfiFile *vcf_file(Vcw *w, int writes) {                        /* takes o
     return f;
 }
 static int vcf_hand(Vcw *w, int writes) { VfiFile *f = vcf_file(w, writes); return f ? vfi_fd_new(f) : -1; }
+static int vcf_entry_fd(const char *cfg, const char *name) { Vcw *w = vcw_whole(cfg, name); return w ? vcf_hand(w, 0) : -1; }
 /* What is beside and in there, too, has to be the same: nobody guesses which one counts. 1: it lies in there, 0: it does not, -1 */
 static int vcf_which(const char *path, const char *cfg, VcfState **s, const VcfEnt **e, V9Stat *st) {
     V9Stat b; *e = NULL;
     const int is = vcf_get(cfg, s, NULL, st);
     if (is < 1) return is;
-    if (!(*e = vcf_find(*s, vcf_last(path)))) { vcf_let(*s); *s = NULL; return 0; }
+    { uint8_t uid[VCOL_UID_LEN]; const uint32_t at = vcf_look((*s)->e, (*s)->n, cfg, vcf_last(path), uid); if (at == (*s)->n) { vcf_let(*s); *s = NULL; return 0; } *e = &(*s)->e[at]; }
     if (vfi_disk_stat(path, &b)) return 1;
     Vcw *w = vcw_whole(cfg, (*e)->name); const int in = w ? vcf_hand(w, 0) : -1, out = vfi_disk_open(path, O_RDONLY), same = in >= 0 && out >= 0 && vcf_equal(in, out);
     if (in >= 0) vfi_close(in);
     if (out >= 0) v9_close_fd(out);
     if (same || (vfi_disk_stat(path, &b) && errno == ENOENT)) return 1;
     vcf_let(*s); *s = NULL; *e = NULL;
-    return vcf_fail(VU_E_CONFLICT, "%s stands beside %s and inside it, and they differ: `vcol config take` or `vcol config drop` says which one counts", vcf_last(path), VCF_NAME);
+    return vcf_fail(VU_E_CONFLICT, "%s stands beside %s and inside it, and they differ: `vcol config take --replace` takes the one beside; or delete that one", vcf_last(path), VCF_NAME);
 }
 static int vcf_open(const char *path, int flags, VfiFile **f) {
     if (!vcf_is(path)) return 0;
     char *cfg = vcf_of(path); VcfState *s = NULL; const VcfEnt *e; V9Stat st; Vcw *w = NULL; const int writes = (flags & (O_WRONLY | O_RDWR)) != 0;
-    int is = vcf_which(path, cfg, &s, &e, &st);
+    int is = writes && vcf_part(path) ? -1 : vcf_which(path, cfg, &s, &e, &st);
+    if (is == 1 && writes && e->own && s->form == 2 && strcmp(e->name, vcf_last(path))) {      /* the data were renamed by hand: from now on it is called like them */
+        VcfOp o; memset(&o, 0, sizeof o); o.op = VCF_MOVE; o.name = o.to = vcf_last(path);
+        vcf_let(s); s = NULL;
+        is = vcf_commit(cfg, &o, 1) ? -1 : vcf_which(path, cfg, &s, &e, &st);
+    }
     if (is == 1) {
         if (flags & O_CREAT && flags & O_EXCL) { errno = EEXIST; is = -1; }
         else if (writes && !e->own) { errno = EROFS; is = -1; }       /* a new one takes its place, always */
@@ -696,7 +851,7 @@ static int vcf_stat(const char *path, V9Stat *st) {
     if (is == 1) {
         uint64_t len = e->len;
         pthread_mutex_lock(&vcw_mu);
-        for (Vcw *q = vcw_all; q; q = q->next) if (q->no == e->no && !memcmp(q->id, s->id, 16) && !strcmp(q->cfg, cfg)) { pthread_mutex_lock(&q->mu); if (q->len != q->done) len = q->len; pthread_mutex_unlock(&q->mu); }      /* what this program has just written */
+        for (Vcw *q = vcw_all; q; q = q->next) if (q->no == e->no && !memcmp(q->id, s->id, 32) && !strcmp(q->cfg, cfg)) { pthread_mutex_lock(&q->mu); if (q->len != q->done) len = q->len; pthread_mutex_unlock(&q->mu); }      /* what this program has just written */
         pthread_mutex_unlock(&vcw_mu);
         vcf_st(s->id, e, &c, len, st);
     }
@@ -707,6 +862,7 @@ static int vcf_stat(const char *path, V9Stat *st) {
 static int vcf_put(const char *cfg, const char *name, int fd, int excl) {
     V9Stat st; VcfOp o; memset(&o, 0, sizeof o);
     if (vgd_st(fd, &st)) return -1;
+    { char *p = vu_dup(cfg, strlen(cfg) - (sizeof VCF_NAME - 1)), *q = vu_join(p, name); const int bad = vcf_part(q), no = errno; free(p); free(q); errno = no; if (bad) return -1; }
     o.op = VCF_PUT; o.name = name; o.fd = fd; o.excl = excl; o.n = (uint64_t)st.st_size; o.ms = (uint64_t)vu_now_ms(); o.mode = st.st_mode & 0777;
 #ifdef _WIN32
     o.mode = 0777;
@@ -729,7 +885,7 @@ static int vcf_rename(const char *from, const char *to) {
     const int a = vcf_is(from), b = vcf_is(to);
     if (!a && !b) return 0;
     char *ca = vcf_of(from), *cb = vcf_of(to); V9Stat st; VcfState *s = NULL; const VcfEnt *e; int rc = -1;
-    const int in = a ? vcf_which(from, ca, &s, &e, &st) : 0; vcf_let(s);
+    const int in = (a && vcf_part(from)) || (b && vcf_part(to)) ? -1 : a ? vcf_which(from, ca, &s, &e, &st) : 0; vcf_let(s);
     if (in < 0) goto out;
     if (b && !vcol_safe_here() && vfi_disk_stat(cb, &st)) { rc = 0; goto out; }
     if (!in && !b) { rc = 0; goto out; }
@@ -776,10 +932,11 @@ static int vcf_link(const char *from, const char *to) {               /* a secon
 }
 static int vcf_unlink(const char *path) {
     if (!vcf_is(path)) return 0;
-    char *cfg = vcf_of(path); VcfState *s = NULL; V9Stat st; int rc = 0;
+    if (vcf_part(path)) return -1;
+    char *cfg = vcf_of(path); VcfState *s = NULL; V9Stat st; int rc = 0; uint8_t uid[VCOL_UID_LEN];
     const int is = vcf_get(cfg, &s, NULL, &st);
     if (is < 0) rc = -1;
-    else if (is && vcf_find(s, vcf_last(path))) {
+    else if (is && vcf_look(s->e, s->n, cfg, vcf_last(path), uid) < s->n) {
         VcfOp o; memset(&o, 0, sizeof o); o.op = VCF_DROP; o.name = vcf_last(path);
         rc = vfi_disk_unlink(path) && errno != ENOENT ? -1 : vcf_commit(cfg, &o, 1) ? -1 : 1;      /* the one beside first: it must not come to life again */
     }

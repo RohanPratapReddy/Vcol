@@ -467,7 +467,7 @@ static int gt_pack(Gt *g, const char *list, int all) {                /* what th
     if (!rc && gt_is_id(h)) {
         char t[60]; snprintf(name, sizeof name, "pack-%.40s", h); snprintf(t, sizeof t, "packs/%s.pack", name); char *file = vu_join(base, t + 10);      /* "-HASH.pack" */
         char *copy = vu_join(gt_temp(g), ".pack");                    /* what would be refused elsewhere must not get in: checked before it is stored */
-        if (!(rc = vu_copy(file, copy, VU_CREATE, g->err, g->errlen)) && !(rc = gt_pack_check(g, name, copy)) && !(rc = gt_copy_in(g, file, gt_in(g, g->store, t)))) { if (all) g->s.npack = 0; gt_pack_add(g, name); }
+        if (!(rc = vu_copy_as(file, copy, VU_CREATE, 0, g->err, g->errlen)) && !(rc = gt_pack_check(g, name, copy)) && !(rc = gt_copy_in(g, file, gt_in(g, g->store, t)))) { if (all) g->s.npack = 0; gt_pack_add(g, name); }
         (void)v9_unlink(file); free(file); free(copy);
     }
     free(base); return rc;

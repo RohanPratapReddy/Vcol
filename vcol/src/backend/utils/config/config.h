@@ -15,12 +15,12 @@ extern "C" {
 /* _safe/src/config.rs and package.rs look at every frame before the code here does; ffi/src/lib.rs declares the same by hand. read: 0, or not 0 when these bytes cannot be read */
 typedef int (*VcolSafeRead)(void *ctx, uint8_t *out, size_t n, uint64_t off);
 typedef struct { uint64_t gen, at, size, files, next, end; uint8_t digest[32]; } VcolSafeState;
-typedef struct { uint8_t id[16]; uint64_t n; VcolSafeState state[2]; } VcolSafeConfig;      /* the newest first */
+typedef struct { uint8_t id[32]; uint64_t form, n; VcolSafeState state[2]; } VcolSafeConfig;      /* the newest first. form: 0 from before there were uids, 2 with them */
 typedef struct { uint8_t id[16], digest[32], list[32]; uint64_t files, size, end; } VcolSafePackage;
 typedef struct { uint8_t id[16], whole[32], piece[32]; uint32_t number, parts; uint64_t at, length, size; } VcolSafePart;
 int vcol_safe_here(void);                                             /* 0: this library was built without the checker in Rust. Then everything stays beside the data */
 int vcol_safe_config(VcolSafeRead read, void *ctx, uint64_t size, VcolSafeConfig *out, char *err, size_t errlen);
-int vcol_safe_list(const uint8_t *p, size_t n, uint64_t files, uint64_t low, uint64_t end, int package, char *err, size_t errlen);
+int vcol_safe_list(const uint8_t *p, size_t n, uint64_t files, uint64_t low, uint64_t end, int form, char *err, size_t errlen);
 int vcol_safe_package(VcolSafeRead read, void *ctx, uint64_t size, VcolSafePackage *out, char *err, size_t errlen);
 int vcol_safe_part(VcolSafeRead read, void *ctx, uint64_t size, VcolSafePart *out, char *err, size_t errlen);
 
@@ -29,8 +29,9 @@ int vcol_safe_part(VcolSafeRead read, void *ctx, uint64_t size, VcolSafePart *ou
  *   check                     every file in it, with the checks of its own kind: {"files":[{"name","ok","why"}],"wrong":n}
  *   out   name to             a copy of it as a file of its own
  *   take  name                what lies beside goes in now. In place of a different one in there only with "replace":true
- *   drop  name                removes it. Nothing else has it then
- *   tidy                      closes the holes, when nobody reads it */
+ *   rename name to            another name, with the same ending: from then on it belongs to the data that this name stands for
+ *   drop  name                removes it. Nothing else has it then. Only a history, and what belongs to data that are not there any more, and what is there twice: everything else is part of its data (VU_E_PERM)
+ *   tidy                      closes the holes, when nobody reads it. With "gone":true it removes what belongs to data that are not in the folder any more: {"gone":[names]} */
 int vcol_config(const char *where, const char *ask, uint64_t n, WJBuf *out, char *err, size_t errlen);
 #ifdef __cplusplus
 }

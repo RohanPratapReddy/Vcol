@@ -107,6 +107,13 @@ static int rp_state_get(const char *file, RpState *s, char *err, size_t errlen) 
     free(b); free(p);
     return rc;
 }
+/* Is this file a replica, or was it a primary? It is the same as another one byte for byte, its uid too, so what belongs to it goes by its name */
+static int rp_twin(const char *file) {
+    char *p = vu_join(file, ".repl"), e[300]; V9Stat st; const int no = errno, code = vt_code; RpState s; int is = 0;
+    if (!vfi_disk_stat(p, &st)) is = rp_state_get(file, &s, e, sizeof e) || s.role != RP_PRIMARY;
+    free(p); errno = no; vt_code = code;
+    return is;
+}
 static int rp_state_put(const char *file, const RpState *s, char *err, size_t errlen) {      /* by the process that has the lock below */
     char *p = vu_join(file, ".repl");
     WJBuf o = {0};

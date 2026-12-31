@@ -22,7 +22,7 @@ items.vcol.hist	history	31336	items.vcol
 items.vcol.save	autosave	59	items.vcol
 ```
 
-`vcol config check` tests it. `out` copies a file out of it, `take` puts one in, `drop` removes one.
+`vcol config check` tests it. `out` copies a file out of it, `take` puts one in, `rename` gives one to other data. `drop` removes one: a history, or what belongs to data that are not there any more; everything else is part of its data. You may rename a data file by hand in its folder: what belongs to it is still found. A copy that you make by hand gets its own programs, pages and history before their first change.
 
 ## Making a package
 

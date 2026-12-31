@@ -830,16 +830,18 @@ static int vu_copy_bytes(const char *src, const char *dst, int shared, char *err
     v9_close_fd(in);
     return rc;
 }
-static int vu_copy_as(const char *src, const char *dst, int mode, int held, char *err, size_t errlen) {
+static int vu_copy_to(const char *src, const char *dst, int mode, int held, int own, char *err, size_t errlen) {      /* own: with a uid of its own */
     if (mode != VU_CREATE && mode != VU_REPLACE) return vu_fail(err, errlen, VU_E_ARG, "the mode is VU_CREATE or VU_REPLACE");
     VuStage s;
     if (!held && may_go(src, VCOL_MAY_READ, err, errlen)) return VU_E_PERM;
     int rc = vu_stage_open(dst, &s, err, errlen);
     if (!rc) rc = !held && vr_is(src) ? vr_copy(src, s.tmp, err, errlen) : vu_copy_bytes(src, s.tmp, !held, err, errlen);      /* a database file: with what is in its WAL */
     if (!rc && !held) rc = cln_stage(s.tmp, err, errlen);             /* deleted and replaced values do not leave with a copy */
+    if (!rc && own) rc = id_other(src, s.tmp, err, errlen);
     if (rc) { vu_stage_abort(&s); return rc; }
     return vu_commit(&s, mode, NULL, held, err, errlen);
 }
+static int vu_copy_as(const char *src, const char *dst, int mode, int held, char *err, size_t errlen) { return vu_copy_to(src, dst, mode, held, 0, err, errlen); }
 static char *dv_path(const char *file);                               /* utils/dataset/file.c: summaries and pages, which go along with the data */
 static int dv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
 static int qv_copy(const char *from, const char *to, int what, char *err, size_t errlen);
@@ -847,7 +849,7 @@ static void asv_along(const char *from, const char *to, int gone);    /* utils/a
 int vu_copy(const char *src, const char *dst, int mode, char *err, size_t errlen) {
     VU_ERR; int rc = dv_copy(src, dst, 0, err, errlen);
     if (!rc && vr_is(src) > 0 && vfs_beside(src)) return mode == VU_CREATE ? vdb_backup(src, dst, err, errlen) : vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it is copied under a new name only", src);
-    if (!rc && !(rc = vu_copy_as(src, dst, mode, 0, err, errlen)) && !(rc = dv_copy(src, dst, 1, err, errlen))) asv_along(src, dst, 0);
+    if (!rc && !(rc = vu_copy_to(src, dst, mode, 0, 1, err, errlen)) && !(rc = dv_copy(src, dst, 1, err, errlen))) asv_along(src, dst, 0);
     return rc;
 }
 static int vu_along(const char *p, const char *q, char *err, size_t errlen) {      /* p, when it is there, is called q from now on */

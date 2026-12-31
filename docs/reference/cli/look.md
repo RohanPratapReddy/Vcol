@@ -237,7 +237,7 @@ vcol diff FILE OTHER | FILE --from VERSION
 What was done to a file, the newest first.
 
 ```text
-vcol history FILE [on|off|state|list]
+vcol history FILE [on|off|state|list|discard]
 ```
 
 A file has no history until 'vcol history FILE on'. It is kept in the Config.vcol of the folder, as FILE.hist, and never inside the file.
@@ -293,13 +293,15 @@ vcol config                             what is in it, and which data each file 
 vcol config check data                  the checks of each kind; 1 when something is wrong
 vcol config out  sales.qvcol copy.qvcol a copy as a file of its own
 vcol config take sales.qvcol            what lies beside the data goes in (--replace: also over a different one)
-vcol config drop sales.qvcol            removes it
-vcol config tidy                        closes the holes
+vcol config rename a.dvcol b.dvcol      from now on it belongs to b.vcol
+vcol config drop old.dvcol              removes it: a history, or what belongs to data that are not there any more
+vcol config tidy                        closes the holes (--gone: removes all that belongs to data that are not there any more)
 ```
 
 | Option | Meaning |
 |---|---|
 | `--replace` | take: also in place of a different one that is in there |
+| `--gone` | tidy: removes what belongs to data that are not in the folder any more |
 
 ## `vcol pages`
 
