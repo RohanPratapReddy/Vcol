@@ -19,6 +19,9 @@ export const ACTIONS = [
   { id: 'settings', group: 'Go to', name: 'Settings', key: 'Ctrl+,', where: 'app' },
   { id: 'find', group: 'Go to', name: 'Find a table or program', key: 'Ctrl+K', where: 'app' },
   { id: 'list', group: 'Go to', name: 'List at the left', key: 'Ctrl+B', where: 'app' },
+  { id: 'commands', group: 'Window', name: 'Search everything: tables, programs, commands, settings', key: 'Alt+K', where: 'app' },
+  { id: 'beside', group: 'Window', name: 'Two tables side by side', key: 'Alt+J', where: 'app' },
+  { id: 'layouts', group: 'Window', name: 'Layouts', key: 'Alt+L', where: 'app' },
   { id: 'open', group: 'File', name: 'Open', key: 'Ctrl+O', where: 'app' },
   { id: 'save', group: 'File', name: 'Save', key: 'Ctrl+S', where: 'app' },
   { id: 'export', group: 'File', name: 'Export', key: 'Ctrl+E', where: 'app' },
@@ -73,5 +76,7 @@ export function holderOf(own: OwnKeys, id: ActionId, key: string): (typeof ACTIO
 /** The action of a key press in one of these places. */
 export function actionOf(own: OwnKeys, e: KeyboardEvent, where: Where): ActionId | null {
   const key = keyName(e);
-  return (key && ACTIONS.find((a) => a.where === where && keyOf(own, a.id) === key)?.id) || null;
+  const mine = key ? ACTIONS.filter((a) => a.where === where && keyOf(own, a.id) === key) : [];
+  // a key that a person has chosen comes before one that was delivered later
+  return (mine.find((a) => own[a.id]) ?? mine[0])?.id ?? null;
 }

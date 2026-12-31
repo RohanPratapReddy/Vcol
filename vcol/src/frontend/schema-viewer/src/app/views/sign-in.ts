@@ -1,4 +1,5 @@
 import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
+import { DESK } from '../wire/desk';
 import { Provider } from '../state/provider';
 import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
 
@@ -9,7 +10,11 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
   template: `
     <h1>{{ link.me() ? 'Choose a new password' : 'Sign in to Vcol' }}</h1>
     @if (link.state() === 'refused') {
-      <p>This page has no connection. Start <code>vcol app</code> again: it opens a new page.</p>
+      @if (DESK) {
+        <p>There is no connection to the service any more. Close Vcol and start it again.</p>
+      } @else {
+        <p>This page has no connection. Start <code>vcol app</code> again: it opens a new page.</p>
+      }
     } @else {
       @if (link.state() !== 'signing') {
         <p role="status">No connection to the service. Trying again.</p>
@@ -68,6 +73,7 @@ import { CODE, Connection, VcolError, messageOf } from '../wire/connection';
   `,
 })
 export class SignIn implements OnDestroy {
+  protected readonly DESK = DESK;
   protected readonly link = inject(Connection);
   protected readonly provider = inject(Provider);
   protected readonly name = signal('');

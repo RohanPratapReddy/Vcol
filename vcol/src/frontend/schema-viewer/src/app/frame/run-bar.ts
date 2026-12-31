@@ -28,7 +28,7 @@ interface Later {
   imports: [Icon, FilterPanel, Menu, SortPanel],
   host: { class: 'run-bar', role: 'toolbar', 'aria-label': 'Commands' },
   template: `
-    <button type="button" class="boxed" [title]="'Open (' + prefs.key('open') + ')'" aria-label="Open" (click)="work.area.set('files')"><v-icon name="open" /></button>
+    <button type="button" class="boxed" [title]="'Open (' + prefs.key('open') + ')'" aria-label="Open" (click)="work.pick()"><v-icon name="open" /></button>
     <button type="button" class="boxed" [title]="'Save (' + prefs.key('save') + ')'" aria-label="Save" [disabled]="!canSave()" (click)="save()"><v-icon name="save" /></button>
     <button type="button" class="boxed" [title]="'Save as: ' + later" aria-label="Save as" disabled><v-icon name="save-as" /></button>
     <button type="button" class="boxed" [title]="'Export (' + prefs.key('export') + '), same place and format as last time'" aria-label="Export" [disabled]="!work.files.up(work.files.active())" (click)="exports.again()"><v-icon name="export" /></button>

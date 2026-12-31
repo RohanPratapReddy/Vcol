@@ -3,6 +3,8 @@ import { RIGHTS_MODES } from '../data/rights';
 import { Autosave, timeWords } from '../state/autosave';
 import { Cluster } from '../state/cluster';
 import { FileSettings } from '../state/file-settings';
+import { Layouts } from '../state/layouts';
+import { Notices } from '../state/notices';
 import { Colours, OWN_COLOURS, Prefs, SIZES, Theme } from '../state/prefs';
 import { Workspace } from '../state/workspace';
 
@@ -123,10 +125,12 @@ import { Workspace } from '../state/workspace';
           <label class="setting-switch"><input type="checkbox" role="switch" [checked]="prefs.pinMenu()" (change)="prefs.pinMenu.set(!prefs.pinMenu())" /><span>Pin menu: it stays open</span></label>
           <label class="setting-switch"><input type="checkbox" role="switch" [checked]="prefs.panels()" (change)="prefs.panels.set(!prefs.panels())" /><span>Open the results when something runs</span></label>
           <label class="setting-switch"><input type="checkbox" role="switch" [checked]="prefs.bars()" (change)="prefs.bars.set(!prefs.bars())" /><span>Always show scroll bars</span></label>
+          <label class="setting-switch"><input type="checkbox" role="switch" [checked]="prefs.tell()" [disabled]="!notices.can" (click)="$event.preventDefault(); notices.turn()" /><span>Tell me on the desktop when a job is over</span></label>
+          <small>{{ notices.words() }}</small>
         </fieldset>
         <div class="form-foot">
           <button type="button" class="button" (click)="work.area.set('shortcuts')">Shortcuts</button>
-          <button type="button" class="button" (click)="prefs.reset()">Reset layout</button>
+          <button type="button" class="button" (click)="layouts.standard()">Reset layout</button>
         </div>
       </section>
     </div>
@@ -135,6 +139,8 @@ import { Workspace } from '../state/workspace';
 export class SettingsPage {
   protected readonly work = inject(Workspace);
   protected readonly prefs = inject(Prefs);
+  protected readonly layouts = inject(Layouts);
+  protected readonly notices = inject(Notices);
   protected readonly file = inject(FileSettings);
   protected readonly cluster = inject(Cluster);
   protected readonly saves = inject(Autosave);

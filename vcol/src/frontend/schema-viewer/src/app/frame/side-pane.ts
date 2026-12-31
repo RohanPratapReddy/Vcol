@@ -4,6 +4,7 @@ import { count, plural } from '../data/format';
 import { OpenFile } from '../state/files';
 import { Prefs } from '../state/prefs';
 import { FAR, Servers, stateWords } from '../state/servers';
+import { Moving } from '../state/moving';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
 import type { IconName } from '../ui/icons';
@@ -32,7 +33,7 @@ interface Line {
   imports: [Icon, NgTemplateOutlet, ProgramsList],
   host: { class: 'side-pane', role: 'navigation', '[attr.aria-label]': "work.side() === 'programs' ? 'Programs' : 'Databases'" },
   template: `
-    <div class="side-head">
+    <div class="side-head" (pointerdown)="$event.pointerType !== 'touch' && moving.start($event, { what: 'list', name: 'List' })">
       <button type="button" class="side-tab" [class.chosen]="work.side() === 'databases'" [attr.aria-pressed]="work.side() === 'databases'" (click)="work.side.set('databases')">Databases</button>
       <button type="button" class="side-tab" [class.chosen]="work.side() === 'programs'" [attr.aria-pressed]="work.side() === 'programs'" (click)="work.side.set('programs')">Programs</button>
       <button type="button" class="plain small" [title]="'Hide (' + prefs.key('list') + ')'" aria-label="Hide the list" (click)="prefs.side.set(false)"><v-icon name="close" /></button>
@@ -73,7 +74,7 @@ interface Line {
       @if (near()) {
         <div class="side-group">
           <span>This computer</span>
-          <button type="button" class="plain small" title="Open a file" aria-label="Open a file" (click)="work.area.set('files')"><v-icon name="plus" /></button>
+          <button type="button" class="plain small" title="Open a file" aria-label="Open a file" (click)="work.pick()"><v-icon name="plus" /></button>
         </div>
         <div role="tree" aria-label="Files and tables" (keydown)="key($event)"><ng-container *ngTemplateOutlet="list; context: { from: 0, to: border() }" /></div>
       } @else {
@@ -98,6 +99,7 @@ interface Line {
 })
 export class SidePane {
   protected readonly work = inject(Workspace);
+  protected readonly moving = inject(Moving);
   protected readonly prefs = inject(Prefs);
   protected readonly servers = inject(Servers);
   protected readonly near = computed(() => this.work.files.open().some((f) => !f.far));

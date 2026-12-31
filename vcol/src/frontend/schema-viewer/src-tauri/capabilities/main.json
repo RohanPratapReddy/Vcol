@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The page may call the commands of src/main.rs and nothing else: no files, no programs, no network",
+  "windows": ["main"],
+  "permissions": ["allow-begin", "allow-unlock", "allow-ask", "allow-choose-files", "allow-choose-folder", "allow-piece", "allow-notify", "allow-heard", "allow-quit"]
+}

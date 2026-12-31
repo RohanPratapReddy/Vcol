@@ -1,3 +1,4 @@
+import { DESK } from '../wire/desk';
 import { Component, effect, inject } from '@angular/core';
 import { Job, JobAction, Jobs } from '../state/jobs';
 
@@ -8,7 +9,7 @@ import { Job, JobAction, Jobs } from '../state/jobs';
   template: `
     <div class="jobs-head">
       <h1>Jobs</h1>
-      <p class="mid">They go on while you work, also when you close this tab. Only a file that is still being sent needs it open.</p>
+      <p class="mid">{{ DESK ? 'They go on while you work. Closing Vcol stops them.' : 'They go on while you work, also when you close this tab. Only a file that is still being sent needs it open.' }}</p>
       <button type="button" class="button" [disabled]="!jobs.finished().length" (click)="jobs.clear()">Clear finished</button>
     </div>
     @for (j of jobs.going(); track j.id) {
@@ -50,6 +51,7 @@ import { Job, JobAction, Jobs } from '../state/jobs';
   `,
 })
 export class JobsPage {
+  protected readonly DESK = DESK;
   protected readonly jobs = inject(Jobs);
   protected readonly words = { waiting: '', running: '', done: 'Done', stopped: 'Stopped', failed: 'Failed' } as const;
   protected readonly looks = { waiting: '', running: '', done: 'good-text', stopped: 'warn-text', failed: 'bad-text' } as const;

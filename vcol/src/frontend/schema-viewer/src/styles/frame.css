@@ -138,7 +138,8 @@
   background: var(--bg);
 }
 
-.toggles button {
+.toggles > button,
+.toggles > .anchor > button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -147,7 +148,8 @@
   border-radius: 4px;
 }
 
-.toggles button:not(:disabled):hover,
+.toggles > button:not(:disabled):hover,
+.toggles > .anchor > button:not(:disabled):hover,
 .toggles [aria-pressed='true'] {
   background: var(--sel);
 }

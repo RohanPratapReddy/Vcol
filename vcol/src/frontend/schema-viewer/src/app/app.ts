@@ -23,7 +23,12 @@ import { QuestionWindow } from './views/question';
 import { RenameWindow } from './views/rename';
 import { PasswordWindow, ServerPage } from './views/server-page';
 import { StartPage } from './views/start-page';
-import { TablePage } from './views/table-page';
+import { Panes } from './views/panes';
+import { DropPlaces } from './views/drop-places';
+import { Everything } from './views/everything';
+import { FileDrop } from './views/file-drop';
+import { LayoutWindow } from './views/layout-window';
+import { NoticesPane } from './views/notices';
 import { ApprovalPage } from './views/approval-page';
 import { CodePage } from './views/code-page';
 import { CallingWindow, RenameProgram } from './views/program-windows';
@@ -42,7 +47,11 @@ import { AccountWindow } from './views/account';
 import { PeoplePage } from './views/people-page';
 import { SignIn } from './views/sign-in';
 import { TurnOnWindow } from './views/turn-on';
+import { Desk } from './state/desk';
+import { Unlock } from './views/unlock';
 import { Jobs } from './state/jobs';
+import { Last } from './state/last';
+import { Moving } from './state/moving';
 import { Queries } from './state/queries';
 import { Servers } from './state/servers';
 import { Connection } from './wire/connection';
@@ -53,21 +62,28 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
 
 @Component({
   selector: 'v-app',
-  imports: [AccountWindow, PeoplePage, SignIn, TurnOnWindow, ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, TablePage],
+  imports: [Unlock, AccountWindow, PeoplePage, SignIn, TurnOnWindow, ApprovalPage, Bottom, CallingWindow, ClusterPage, ClusterWindows, CodePage, LiveList, LoginWindow, PersonWindow, SettingsPage, ShortcutsPage, UsersPage, QueryDock, QueryPage, RenameProgram, RunBar, SidePane, StatusBar, TabBar, TopBar, ExportPage, FilesPage, FolderWindow, HistoryPage, ImportPage, JobsPage, NewFile, NewTable, OverviewPage, QuestionWindow, RenameWindow, ServerPage, PasswordWindow, StartPage, Panes, DropPlaces, Everything, FileDrop, LayoutWindow, NoticesPane],
   host: { class: 'app', '(document:keydown)': 'key($event)', '(window:beforeunload)': 'leaving($event)' },
   template: `
-    @if (link.covered()) {
+    @if (desk.locked()) {
+      @defer (on immediate) {
+        <v-unlock />
+      }
+    } @else if (link.covered()) {
       @defer (on immediate) {
         <v-sign-in />
       } @error {
         <div class="message"><p>This page could not be loaded: there is no connection to the service.</p></div>
       }
     } @else {
-    <v-top-bar />
+    <v-top-bar (everything)="everything.set(true)" />
     <section class="bare" aria-label="Commands">
       <v-run-bar />
     </section>
-    <div class="middle">
+    <div class="middle" [class.list-right]="prefs.at() === 'right'">
+      @if (moving.now()?.what === 'list') {
+        <v-drop-places />
+      }
       @if (prefs.side() && !WHOLE.has(work.area())) {
         <v-side-pane [style.width.px]="prefs.width()" />
         <section class="bare" aria-label="Width of the list">
@@ -82,12 +98,15 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
             [attr.aria-valuemax]="side.most"
             (pointerdown)="drag($event)"
             (dblclick)="prefs.resize(side.first)"
-            (keydown.arrowLeft)="prefs.resize(prefs.width() - 16)"
-            (keydown.arrowRight)="prefs.resize(prefs.width() + 16)"
+            (keydown.arrowLeft)="prefs.resize(prefs.width() - 16 * toward())"
+            (keydown.arrowRight)="prefs.resize(prefs.width() + 16 * toward())"
           ></div>
         </section>
       }
       <main class="work">
+        @if (moving.now()?.what === 'table') {
+          <v-drop-places />
+        }
         @if (link.state() === 'lost') {
           <div class="notice" role="alert">
             <p><b>No connection to the service.</b> {{ waiting() }}</p>
@@ -113,9 +132,14 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
         }
         @if (link.state() === 'refused') {
           <div class="message">
-            <h1>This page has no connection</h1>
-            <p>The address of the app works once and for 30 seconds, and only in the tab that opened it.</p>
-            <p>Start <code>vcol app</code> again: it opens a new page.</p>
+            @if (desk.on) {
+              <h1>Vcol could not begin</h1>
+              <p>Close it and start it again.</p>
+            } @else {
+              <h1>This page has no connection</h1>
+              <p>The address of the app works once and for 30 seconds, and only in the tab that opened it.</p>
+              <p>Start <code>vcol app</code> again: it opens a new page.</p>
+            }
           </div>
         } @else if (work.area() === 'files') {
           <v-files-page />
@@ -185,7 +209,7 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
           }
           <v-tab-bar />
           @if (work.tab(); as t) {
-            <v-table-page [tab]="t" />
+            <v-panes [tab]="t" />
             @if (queries.docked().length) {
               <v-bottom name="the query" [first]="360"><v-query-dock /></v-bottom>
             }
@@ -220,7 +244,13 @@ const WHOLE: ReadonlySet<Area> = new Set<Area>(['approval', 'overview', 'users',
     <v-folder />
     <v-password />
     <v-login />
+    @if (everything() && top(); as bar) {
+      <v-everything [titles]="bar.titles()" (closed)="everything.set(false)" />
+    }
     @defer (on idle) {
+      <v-layout-window />
+      <v-file-drop />
+      <v-notices />
       <v-person />
       <v-cluster-window />
       <v-turn-on />
@@ -236,6 +266,7 @@ export class App {
   protected readonly code = inject(Code);
   protected readonly queries = inject(Queries);
   private readonly jobs = inject(Jobs);
+  protected readonly desk = inject(Desk);
   private readonly exports = inject(Exports);
   private readonly rights = inject(Rights);
   protected readonly servers = inject(Servers);
@@ -259,7 +290,13 @@ export class App {
     return `${next}${t ? ' You see the rows as they were.' : ''}${kept}`;
   });
   protected readonly side = SIDE;
-  private readonly top = viewChild(TopBar);
+  protected readonly top = viewChild(TopBar);
+  protected readonly moving = inject(Moving);
+  /** The search over everything is open. */
+  protected readonly everything = signal(false);
+  /** 1: the list is at the left and grows to the right. */
+  protected readonly toward = (): number => (this.prefs.at() === 'right' ? -1 : 1);
+  private readonly own = inject(Desk).on || matchMedia('(display-mode: standalone), (display-mode: minimal-ui)').matches;
   private readonly now = signal(Date.now());
   /** The page as a heading, for screen readers. */
   protected readonly heading = computed(() => {
@@ -273,13 +310,22 @@ export class App {
   protected readonly waiting = computed(() => {
     const s = Math.ceil((this.link.retryAt() - this.now()) / 1000);
     const next = s > 0 ? `Trying again in ${plural(s, 'second')}, attempt ${this.link.attempt()}.` : `Trying again, attempt ${this.link.attempt()}.`;
-    return `${next} What you see may be out of date. When vcol app has ended, start it again.`;
+    return `${next} What you see may be out of date.${this.desk.on ? '' : ' When vcol app has ended, start it again.'}`;
   });
 
   constructor() {
     // they know what to do with jobs that began in another page
     inject(Imports);
     inject(Autosave); // it looks after what waits in all tables
+    inject(Last);
+    // a window of its own is known by its title. A tab keeps the plain one: titles of tabs go into the history of the browser
+    effect(() => {
+      const f = this.work.files.active();
+      const t = this.work.area() === 'work' ? this.work.now() : null;
+      document.title = this.own && f ? `${t ? `${this.heading()} - ` : ''}${f.name} - Vcol` : 'Vcol';
+    });
+    this.desk.start();
+    this.desk.why = () => (this.unsafe() ? 'There are changes that are not saved, or jobs that need this window. Closing drops them.' : this.jobs.going().length ? 'A job is still running. Closing stops it, and nothing half done stays behind.' : null);
     this.link.start();
     this.work.showSide = () => this.prefs.side.set(true);
     effect(() => {
@@ -295,7 +341,11 @@ export class App {
 
   protected leaving(e: Event): void {
     if (this.link.going) return; // it was asked already
-    if (this.work.unsaved().length || this.rights.open() || this.jobs.bound()) e.preventDefault(); // the browser asks
+    if (!this.desk.on && this.unsafe()) e.preventDefault(); // the browser asks
+  }
+
+  private unsafe(): boolean {
+    return this.work.unsaved().length > 0 || !!this.rights.open() || this.jobs.bound();
   }
 
   /** What a key of this place does; null: nothing now. */
@@ -324,7 +374,10 @@ export class App {
       case 'programs': return f ? () => this.top()?.showPrograms() : null;
       case 'find': return () => this.top()?.focusSearch();
       case 'list': return () => this.prefs.side.set(!this.prefs.side());
-      case 'open': return () => w.area.set('files');
+      case 'open': return () => w.pick();
+      case 'commands': return () => this.everything.set(!this.everything());
+      case 'beside': return () => (w.area.set('work'), w.turnBeside());
+      case 'layouts': return () => this.top()?.showLayouts();
       case 'export': return w.files.up(f) ? () => this.exports.again() : null;
       case 'export-as': return w.files.up(f) ? () => this.exports.open() : null;
       case 'save': return () => this.save();
@@ -357,9 +410,10 @@ export class App {
     if (e.button) return;
     e.preventDefault();
     const bar = e.currentTarget as HTMLElement;
-    const from = e.clientX - this.prefs.width();
+    const way = this.toward();
+    const from = e.clientX - way * this.prefs.width();
     bar.setPointerCapture(e.pointerId);
-    const move = (m: PointerEvent): void => this.prefs.resize(m.clientX - from);
+    const move = (m: PointerEvent): void => this.prefs.resize(way * (m.clientX - from));
     const up = (): void => {
       bar.removeEventListener('pointermove', move);
       bar.removeEventListener('lostpointercapture', up);

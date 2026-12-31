@@ -3,6 +3,7 @@ import { NgTemplateOutlet } from '@angular/common';
 import { plural, size, when } from '../data/format';
 import { FAR, Server, Servers, rightWords, stateWords } from '../state/servers';
 import { Workspace } from '../state/workspace';
+import { Desk } from '../state/desk';
 import { Icon } from '../ui/icon';
 import { Menu, MenuItem } from '../ui/menu';
 import { Connection, VcolError, messageOf } from '../wire/connection';
@@ -29,6 +30,9 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
     <h1>Files and servers</h1>
     <div class="files-head">
       <button type="button" class="button" (click)="work.area.set('new-file')">New file</button>
+      @if (desk.on) {
+        <button type="button" class="button main" (click)="work.pick()">Open</button>
+      }
       <button type="button" class="button" (click)="work.addServer()">Add server</button>
     </div>
     @for (s of shelves(); track s.folder) {
@@ -99,12 +103,17 @@ const last = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
         </table>
       }
     </ng-template>
-    <p class="files-note">Only the folders that vcol app was started with are shown. For others: vcol app FOLDER</p>
+    @if (desk.on) {
+      <p class="files-note">These are the folders that you have opened files from. Others: Open.</p>
+    } @else {
+      <p class="files-note">Only the folders that vcol app was started with are shown. For others: vcol app FOLDER</p>
+    }
   `,
 })
 export class FilesPage {
   protected readonly work = inject(Workspace);
   protected readonly servers = inject(Servers);
+  protected readonly desk = inject(Desk);
   protected readonly S = SERVER;
   protected readonly FAR = FAR;
   protected readonly far = this.work.far;

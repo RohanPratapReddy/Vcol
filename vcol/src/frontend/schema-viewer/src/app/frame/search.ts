@@ -1,20 +1,9 @@
 import { Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
-import type { ProgramInfo } from '../data/code';
-import { count } from '../data/format';
+import { Found, find } from '../data/find';
 import { Code } from '../state/code';
-import { OpenFile } from '../state/files';
 import { Prefs } from '../state/prefs';
 import { Workspace } from '../state/workspace';
 import { Icon } from '../ui/icon';
-
-interface Found {
-  readonly file: OpenFile;
-  readonly database: string;
-  readonly name: string;
-  readonly view: boolean;
-  readonly program?: ProgramInfo;
-  readonly note: string;
-}
 
 const MOST = 12;
 
@@ -77,25 +66,7 @@ export class Search {
 
   protected readonly found = computed<readonly Found[]>(() => {
     const s = this.text().trim().toLowerCase();
-    if (!s) return [];
-    const files = this.work.files.open();
-    const out: (Found & { rank: number })[] = [];
-    for (const file of files) {
-      for (const p of file.programs()?.objects ?? []) {
-        const k = p.name.toLowerCase().indexOf(s);
-        if (k >= 0) out.push({ file, database: p.database, name: p.name, view: false, program: p, note: files.length > 1 ? `${file.name}, ${p.kind}` : p.kind, rank: k ? 1 : 0 });
-      }
-      for (const [database, c] of file.contents()) {
-        const where = files.length > 1 ? `${file.name}, ${database}` : database;
-        const add = (name: string, view: boolean, note: string): void => {
-          const k = name.toLowerCase().indexOf(s);
-          if (k >= 0) out.push({ file, database, name, view, note, rank: k ? 1 : 0 });
-        };
-        for (const t of c.tables) add(t.name, false, `${where}, ${count(t.rows)}`);
-        for (const v of c.views) add(v, true, `${where}, view`);
-      }
-    }
-    return out.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name)).slice(0, MOST);
+    return s ? find(this.work.files.open(), [s], MOST) : [];
   });
 
   focus(): void {

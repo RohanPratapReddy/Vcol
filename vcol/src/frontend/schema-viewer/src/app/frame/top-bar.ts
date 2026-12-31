@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal, viewChild } from '@angular/core';
+import { Component, computed, inject, output, signal, viewChild } from '@angular/core';
 import { Prefs, SIZES, Theme } from '../state/prefs';
 import type { ActionId } from '../state/keys';
 import { Cluster } from '../state/cluster';
@@ -10,6 +10,7 @@ import { plural } from '../data/format';
 import { Code, How } from '../state/code';
 import { Exports } from '../state/exports';
 import { Imports } from '../state/imports';
+import { Layouts } from '../state/layouts';
 import { Queries } from '../state/queries';
 import { Servers, savesThere } from '../state/servers';
 import { TableTab, Workspace } from '../state/workspace';
@@ -18,7 +19,7 @@ import { Icon } from '../ui/icon';
 import { LATER, Menu, MenuItem } from '../ui/menu';
 import { Search } from './search';
 
-interface Title {
+export interface Title {
   readonly name: string;
   readonly items: readonly MenuItem[];
   readonly line?: boolean;
@@ -85,6 +86,12 @@ interface Title {
       </button>
       <span class="bar-line"></span>
       <button type="button" title="Hide all panels" aria-label="Hide all panels" (click)="hideAll()"><v-icon name="pane-none" /></button>
+      <span class="anchor">
+        <button type="button" class="narrow-toggle" [title]="'Layouts (' + prefs.key('layouts') + ')'" aria-label="Layouts" aria-haspopup="menu" [attr.aria-expanded]="opened() === 'layouts'" (click)="showLayouts()"><v-icon name="fold" /></button>
+        @if (opened() === 'layouts') {
+          <v-menu class="to-left" [items]="layoutItems()" (closed)="opened.set(null)" />
+        }
+      </span>
     </div>
     <button type="button" class="boxed theme" [title]="themeWord()" [attr.aria-label]="themeWord()" (click)="prefs.turn()">
       <v-icon [name]="prefs.dark() ? 'sun' : 'moon'" />
@@ -102,7 +109,10 @@ export class TopBar {
   private readonly rights = inject(Rights);
   private readonly cluster = inject(Cluster);
   private readonly settings = inject(FileSettings);
+  private readonly layouts = inject(Layouts);
   private readonly link = inject(Connection);
+  /** Somebody asks for the search over everything. */
+  readonly everything = output<void>();
   protected readonly later = LATER;
   protected readonly shown = signal(false);
   protected readonly row = computed(() => this.shown() || this.prefs.pinMenu());
@@ -131,16 +141,16 @@ export class TopBar {
         ...(f === now ? { icon: 'check' as const } : {}),
         run: () => this.work.files.active.set(f),
       })),
-      { label: 'Open', icon: 'open', note: this.prefs.key('open'), line: this.work.files.open().length > 0, run: () => this.work.area.set('files') },
+      { label: 'Open', icon: 'open', note: this.prefs.key('open'), line: this.work.files.open().length > 0, run: () => this.work.pick() },
       { label: 'New file', icon: 'plus', run: () => this.work.area.set('new-file') },
       ...(now ? [{ label: 'Close file', run: () => this.work.closeFile(now) }] : []),
     ];
   });
 
-  protected readonly titles = computed<Title[]>(() => {
+  readonly titles = computed<Title[]>(() => {
     const now = this.work.files.active();
     const k = (id: ActionId): { note: string } => ({ note: this.prefs.key(id) });
-    const open = { label: 'Open file', ...k('open'), run: () => this.work.area.set('files') };
+    const open = { label: 'Open file', ...k('open'), run: () => this.work.pick() };
     const t = this.work.tab();
     const e = t && this.work.area() === 'work' && !t.gone() ? t.edits : null;
     const may = !!t && !!e && !e.table();
@@ -209,12 +219,32 @@ export class TopBar {
           { label: 'Larger text', line: true, ...(this.prefs.size() === 'largest' ? {} : { run: () => this.prefs.size.set(SIZES[SIZES.indexOf(this.prefs.size()) + 1]!) }) },
           { label: 'Smaller text', ...(this.prefs.size() === 'small' ? {} : { run: () => this.prefs.size.set(SIZES[SIZES.indexOf(this.prefs.size()) - 1]!) }) },
           { label: 'Pin menu', line: true, ...(this.prefs.pinMenu() ? { icon: 'check' as const } : {}), run: () => this.prefs.pinMenu.set(!this.prefs.pinMenu()) },
-          { label: 'Reset layout', run: () => this.prefs.reset() },
+          { label: 'Search everything', ...k('commands'), line: true, run: () => this.everything.emit() },
+          item('Two tables side by side', this.work.tables().length > 0, () => this.work.turnBeside(), { ...k('beside'), ...(this.work.pair() ? { icon: 'check' as const } : {}) }),
+          ...this.layouts.all().map((l): MenuItem => ({ label: `Layout: ${l.name}`, run: () => this.layouts.use(l) })),
+          { label: 'Save this layout', run: () => this.layouts.naming.set(true) },
+          { label: 'Reset layout', run: () => this.layouts.standard() },
         ],
       },
       { name: 'Help', items: [] },
     ];
   });
+
+  protected readonly layoutItems = computed<MenuItem[]>(() => {
+    const now = this.layouts.now();
+    const all = this.layouts.all();
+    return [
+      ...all.map((l): MenuItem => ({ label: l.name, ...(l.name === now ? { icon: 'check' as const } : {}), run: () => this.layouts.use(l) })),
+      { label: 'Save this layout', icon: 'save', line: all.length > 0, run: () => this.layouts.naming.set(true) },
+      { label: 'Two tables side by side', note: this.prefs.key('beside'), ...(this.work.pair() ? { icon: 'check' as const } : {}), ...(this.work.tables().length ? { run: () => this.work.turnBeside() } : {}) },
+      { label: 'List at the right', ...(this.prefs.at() === 'right' ? { icon: 'check' as const } : {}), run: () => this.prefs.at.set(this.prefs.at() === 'right' ? 'left' : 'right') },
+      { label: 'Back to standard', line: true, run: () => this.layouts.standard() },
+    ];
+  });
+
+  showLayouts(): void {
+    this.opened.set(this.opened() === 'layouts' ? null : 'layouts');
+  }
 
   private userItems(): MenuItem[] {
     const f = this.work.files.active();

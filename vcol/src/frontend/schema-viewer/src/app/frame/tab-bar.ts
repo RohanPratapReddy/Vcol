@@ -1,5 +1,6 @@
 import { Component, inject } from '@angular/core';
 import { Tab, TableTab, Workspace } from '../state/workspace';
+import { Moving } from '../state/moving';
 import { Icon } from '../ui/icon';
 
 @Component({
@@ -10,7 +11,7 @@ import { Icon } from '../ui/icon';
     <div class="tab-list" (keydown)="key($event)">
       <span class="unseen" role="tablist" aria-label="Open tabs" [attr.aria-owns]="owns()"></span>
       @for (t of work.tabs(); track t.id) {
-        <div class="tab" [class.chosen]="t === work.now()" (auxclick)="$event.button === 1 && work.closeTab(t)">
+        <div class="tab" [class.chosen]="t === work.now()" (auxclick)="$event.button === 1 && work.closeTab(t)" (pointerdown)="grab($event, t)">
           <button
             type="button"
             role="tab"
@@ -31,6 +32,12 @@ import { Icon } from '../ui/icon';
 })
 export class TabBar {
   protected readonly work = inject(Workspace);
+  private readonly moving = inject(Moving);
+
+  /** A table can be drawn beside or below the one that is shown. */
+  protected grab(e: PointerEvent, t: Tab): void {
+    if (t instanceof TableTab && !t.gone() && e.pointerType !== 'touch') this.moving.start(e, { what: 'table', name: t.name, tab: t });
+  }
 
   /** The close buttons lie between the tabs, and a list of tabs may hold nothing but tabs. */
   protected readonly owns = (): string => this.work.tabs().map((_, k) => `tab-${k}`).join(' ');

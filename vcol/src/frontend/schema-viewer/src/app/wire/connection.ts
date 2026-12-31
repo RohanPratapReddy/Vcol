@@ -1,3 +1,5 @@
+import { DESK, Data, deskPipe } from './desk';
+import { Pipe, webPipe } from './pipe';
 import { Injectable, computed, signal } from '@angular/core';
 import {
   ASK, AskKind, Batch, Body, Changed, DoNumber, Entry, Fault, Head, Param, Progress, Tail, decodeSay, encodeAsk, encodeValue,
@@ -94,7 +96,7 @@ export interface Source {
   readonly name: string;
   readonly size: number;
   /** Their names have / between them. */
-  readonly files: readonly { readonly path: string; readonly data: Blob }[];
+  readonly files: readonly { readonly path: string; readonly data: Data }[];
   readonly folder: boolean;
 }
 
@@ -143,6 +145,26 @@ function store(secret: string): void {
   }
 }
 
+/** What `vcol app` says to the page that it opens, behind the code in the address. */
+export interface Arrival {
+  /** There was no browser on this computer that can open a window of its own. */
+  readonly tab: boolean;
+  /** Files that were named at the start; programs: a .qvcol was. */
+  readonly files: readonly { readonly folder: number; readonly path: string; readonly programs: boolean }[];
+}
+
+function arrival(words: string): Arrival {
+  const files = [...words.matchAll(/-([oq])(\d{1,2})\.((?:[0-9a-f]{2})+)/g)].flatMap(([, kind, folder, hex]) => {
+    try {
+      const path = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(hex!.match(/../g)!, (x) => parseInt(x, 16)));
+      return [{ folder: Number(folder), path, programs: kind === 'q' }];
+    } catch {
+      return []; // a name that is no text cannot be shown either
+    }
+  });
+  return { tab: /-t$/.test(words), files };
+}
+
 /** What a person does with the page. */
 const DOINGS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
 
@@ -184,10 +206,11 @@ export class Connection {
   readonly put = signal('');
   /** The page is about to load anew, and nobody has to be asked. */
   going = false;
+  arrival: Arrival = { tab: false, files: [] };
   private touched = 0;
   private told = 0;
 
-  private socket: WebSocket | null = null;
+  private socket: Pipe | null = null;
   private secret = '';
   private last = 0;
   private timer = 0;
@@ -197,10 +220,11 @@ export class Connection {
   serverMoved: (s: FarServer) => void = () => undefined;
 
   start(): void {
-    const code = location.hash.slice(1);
+    const [, code = '', words = ''] = /^#([0-9a-f]{32})((?:-[a-z0-9.]+)*)$/.exec(location.hash) ?? [];
     // the code counts once; it does not stay in the address bar or the history
-    if (code) history.replaceState(null, '', location.pathname);
-    if (/^[0-9a-f]{32}$/.test(code)) this.connect(code);
+    if (location.hash) history.replaceState(null, '', location.pathname);
+    if (!DESK) this.arrival = arrival(words);
+    if (code || DESK) this.connect(code);
     else if ((this.secret = stored())) this.connect();
     else this.state.set('refused');
   }
@@ -225,10 +249,7 @@ export class Connection {
   private connect(code = ''): void {
     clearTimeout(this.timer);
     this.drop();
-    const s = new WebSocket(`ws://${location.host}/ws`, 'vcol-app-1');
-    s.binaryType = 'arraybuffer';
-    this.socket = s;
-    s.onopen = () => {
+    const opened = (): void => {
       const hello = code ? new PbWriter().text(1, code) : new PbWriter().text(2, this.secret);
       this.send(ASK.HELLO, hello, (b) => {
         if (b.is !== 'welcome') return;
@@ -254,12 +275,7 @@ export class Connection {
         },
       );
     };
-    s.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-      if (s === this.socket) this.hear(new Uint8Array(e.data));
-    };
-    s.onclose = () => {
-      if (s === this.socket) this.lost();
-    };
+    this.socket = (DESK ? deskPipe : webPipe)({ opened, said: (b) => this.hear(b), closed: () => this.lost() });
   }
 
   private cover(): void {
@@ -383,7 +399,8 @@ export class Connection {
     try {
       say = decodeSay(bytes);
     } catch {
-      this.socket?.close(); // nothing after a broken message can be trusted
+      this.drop(); // nothing after a broken message can be trusted
+      this.lost();
       return;
     }
     if (!say.id) {
@@ -416,7 +433,7 @@ export class Connection {
     const promise = new Promise<void>((ok, bad) => {
       const s = this.socket;
       if (stop?.aborted) return bad(new VcolError(CODE.STOPPED, 'Stopped.'));
-      if (!s || s.readyState !== WebSocket.OPEN) return bad(new VcolError(CODE.LOST, 'No connection to the service.'));
+      if (!s || !s.open) return bad(new VcolError(CODE.LOST, 'No connection to the service.'));
       const abort = (): void => {
         if (waits) {
           if (this.waiting.has(id)) this.tell(ASK.CANCEL, new PbWriter().uint(1, id));
@@ -497,6 +514,15 @@ export class Connection {
       if (b.is === 'done') json = b.json;
     }).promise;
     return parse(json) as R;
+  }
+
+  /** What was open the last time; the page's own text. Without a text: what was kept. */
+  async lastTime(json?: string): Promise<string> {
+    let kept = '';
+    await this.send(ASK.LAST, json === undefined ? new PbWriter() : new PbWriter().text(1, json), (b) => {
+      if (b.is === 'done') kept = b.json;
+    }).promise;
+    return kept;
   }
 
   /** When what waits is saved by itself (utils/autosave). It is refused for files of other computers. */

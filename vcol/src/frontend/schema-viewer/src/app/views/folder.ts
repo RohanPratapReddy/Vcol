@@ -35,6 +35,9 @@ import { SERVER } from '../wire/messages';
           }
         </ul>
         <div class="dialog-foot">
+          @if (places.askForFolder; as ask) {
+            <button type="button" class="link" (click)="places.choosing.set(null); ask(c.done)">Another folder</button>
+          }
           <button type="button" class="button" (click)="places.choosing.set(null)">Cancel</button>
           <button type="button" class="button main" [disabled]="at() === null || !!problem()" (click)="done()">Choose this folder</button>
         </div>

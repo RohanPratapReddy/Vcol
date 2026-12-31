@@ -1,8 +1,9 @@
-import { Component, computed, inject } from '@angular/core';
+import { Component, DestroyRef, computed, inject } from '@angular/core';
 import { count, plural, size } from '../data/format';
 import { TYPES } from '../data/ddl';
 import { typeOf } from '../data/schema';
-import { FORMATS, Found, FoundColumn, FoundTable, ImportDraft, Imports, oneFile } from '../state/imports';
+import { FORMATS, Found, FoundColumn, FoundTable, ImportDraft, Imports, loneFile, oneFile } from '../state/imports';
+import { Desk } from '../state/desk';
 import { rowOf, whyOf } from '../state/jobs';
 import { Workspace } from '../state/workspace';
 import { Sql } from '../ui/sql';
@@ -286,6 +287,17 @@ export class ImportPage {
     const files = [...(pick.files ?? [])].map((data) => ({ path: data.webkitRelativePath, data }));
     pick.value = '';
     if (files.length) void this.imports.folder(d, files[0]!.path.split('/')[0]!, files);
+  }
+
+  constructor() {
+    const desk = inject(Desk);
+    desk.take = (name, files, folder) => {
+      const d = this.d();
+      if (!d || d.running() || !this.work.files.up(d.file)) return;
+      if (folder) void this.imports.folder(d, name, files);
+      else void this.imports.choose(d, loneFile(name, files[0]!.data));
+    };
+    inject(DestroyRef).onDestroy(() => (desk.take = null));
   }
 
   protected retype(d: ImportDraft, k: number, type: string): void {

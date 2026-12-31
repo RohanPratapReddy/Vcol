@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<mime-info xmlns='http://www.freedesktop.org/standards/shared-mime-info'>
+  <mime-type type='application/x-vcol'>
+    <comment>Vcol file</comment>
+    <glob pattern='*.vcol'/>
+    <glob pattern='*.vcolx'/>
+  </mime-type>
+  <mime-type type='application/x-vcol-programs'>
+    <comment>Programs of a Vcol file</comment>
+    <glob pattern='*.qvcol'/>
+  </mime-type>
+</mime-info>

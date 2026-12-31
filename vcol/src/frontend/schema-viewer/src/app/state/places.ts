@@ -30,6 +30,9 @@ export class Places {
     return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
   });
 
+  /** The desktop program has a window of the system for it. */
+  askForFolder: ((done: (place: string) => void) => void) | null = null;
+
   constructor() {
     effect(() => {
       if (this.link.ready()) untracked(() => void this.look());
@@ -58,6 +61,7 @@ export class Places {
 
   /** Asks for a folder, also for one far below. */
   choose(place: string, done: (place: string) => void, far: boolean | number = false): void {
+    if (this.askForFolder && !far) return this.askForFolder(done);
     this.choosing.set({ place, done, far });
   }
 

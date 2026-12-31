@@ -1,4 +1,4 @@
-import { Component, computed, inject, input, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, computed, inject, input, signal, viewChild } from '@angular/core';
 import { count, plural, size, when } from '../data/format';
 import { columnLines, ruleLines } from '../data/schema';
 import { NO_FILTER } from '../data/sql';
@@ -22,7 +22,7 @@ import { ValuePane } from './value-pane';
         <button
           type="button"
           role="tab"
-          [id]="'page-' + p.name"
+          [id]="(active() ? 'page-' : 'beside-') + p.name"
           [attr.aria-selected]="tab().page() === p.name"
           [class.chosen]="tab().page() === p.name"
           [tabindex]="tab().page() === p.name ? 0 : -1"
@@ -89,14 +89,14 @@ import { ValuePane } from './value-pane';
                 <v-save-bar [tab]="tab()" />
               </div>
             </div>
-            @if (work.valueOpen()) {
+            @if (work.valueOpen() && active()) {
               <v-value-pane [tab]="tab()" />
             }
           </div>
         }
         @case ('columns') {
           <div class="lines-page">
-            @if (work.form(); as f) {
+            @if (active() && work.form(); as f) {
               <v-column-form [tab]="tab()" [column]="f === 'change' ? (columns()[tab().line()]?.name ?? null) : null" />
             }
             <table class="lines chooses">
@@ -113,7 +113,7 @@ import { ValuePane } from './value-pane';
         }
         @case ('rules') {
           <div class="lines-page">
-            @if (work.form()) {
+            @if (active() && work.form()) {
               <v-rule-form [tab]="tab()" />
             }
             @if (rules().length) {
@@ -126,7 +126,7 @@ import { ValuePane } from './value-pane';
                 </tbody>
               </table>
               <p class="lines-note">A new rule is tested on all rows first. If one row breaks it, nothing changes.</p>
-            } @else if (!work.form()) {
+            } @else if (!active() || !work.form()) {
               <div class="message"><h2>{{ tab().name }} has no rules</h2></div>
             }
             @if (tab().info()?.read_only; as why) {
@@ -165,6 +165,9 @@ export class TablePage {
   protected readonly link = inject(Connection);
   protected readonly exports = inject(Exports);
   private readonly history = inject(History);
+  /** Of two tables side by side the one that is used now. */
+  protected readonly active = computed(() => this.work.now() === this.tab());
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   protected readonly grid = viewChild(Grid);
   protected readonly busy = signal<string | null>(null);
   protected readonly said = signal<string | null>(null);
@@ -267,6 +270,6 @@ export class TablePage {
     const next = all[(at + step + all.length) % all.length]!;
     e.preventDefault();
     this.open(next.name);
-    document.getElementById(`page-${next.name}`)?.focus();
+    this.host.querySelector<HTMLElement>(`[id$="-${next.name}"][role=tab]`)?.focus();
   }
 }

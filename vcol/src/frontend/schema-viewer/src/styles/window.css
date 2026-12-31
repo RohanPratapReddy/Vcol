@@ -1,0 +1,405 @@
+/* ---- the list at the other side */
+
+.middle {
+  position: relative;
+}
+
+.middle.list-right {
+  flex-direction: row-reverse;
+}
+
+.work {
+  position: relative;
+}
+
+.side-head,
+.pane-grip {
+  cursor: grab;
+}
+
+.narrow-toggle.narrow-toggle {
+  width: 22px;
+}
+
+.menu.to-left {
+  right: 0;
+  left: auto;
+}
+
+/* ---- two tables */
+
+.panes {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.panes.below {
+  flex-direction: column;
+}
+
+.panes > .table-page {
+  flex: 1;
+  min-width: 0;
+}
+
+.pane {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pane > .table-page {
+  flex: 1;
+  min-width: 0;
+}
+
+.pane-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 6px 0 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--pale);
+  font-size: calc(13px * var(--text-size));
+}
+
+.pane-head .anchor {
+  display: inline-flex;
+}
+
+/* the one that is used now: a line, and its name is darker */
+.pane.now > .pane-head {
+  background: var(--sel);
+  box-shadow: inset 0 2px var(--ink);
+}
+
+.pane-grip {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+  padding-left: 12px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.pane-grip > .mid {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.panes > .splitter.flat {
+  width: auto;
+  height: 1px;
+  cursor: row-resize;
+}
+
+.panes > .splitter.flat::after {
+  inset: -4px 0;
+}
+
+.pane-free {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 24px;
+  overflow: auto;
+}
+
+/* ---- moving a pane */
+
+.drop-places {
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  cursor: grabbing;
+}
+
+.drop-place {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pale) 82%, transparent);
+  font-weight: 600;
+}
+
+.drop-place.at-left,
+.drop-place.at-right {
+  inset: 8px auto 8px 8px;
+  width: 26%;
+}
+
+.drop-place.at-right {
+  inset: 8px 8px 8px auto;
+}
+
+.drop-place.at-top,
+.drop-place.at-bottom {
+  inset: 8px calc(26% + 16px) auto;
+  height: 26%;
+}
+
+.drop-place.at-bottom {
+  inset: auto calc(26% + 16px) 8px;
+}
+
+.drop-place.over {
+  border-style: solid;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+}
+
+.moved-pane {
+  position: fixed;
+  z-index: 21;
+  display: flex;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--panel-line);
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  font-size: calc(13px * var(--text-size));
+  pointer-events: none;
+  transform: translate(14px, 14px);
+  white-space: nowrap;
+}
+
+.moved-pane.before {
+  transform: translate(calc(-100% - 8px), 14px);
+}
+
+/* ---- a file from the desktop */
+
+.file-drop {
+  position: fixed;
+  z-index: 30;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  pointer-events: none;
+}
+
+.file-drop > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 32px 56px;
+  border: 2px dashed var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.file-drop b {
+  font-size: calc(18px * var(--text-size));
+}
+
+.found-file {
+  display: flex;
+  margin-top: 10px;
+  text-align: left;
+}
+
+/* ---- notices at the lower right */
+
+.notes {
+  position: fixed;
+  z-index: 15;
+  right: 16px;
+  bottom: 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(360px, calc(100vw - 32px));
+}
+
+.note {
+  padding: 14px 16px;
+  border: 1px solid var(--panel-line);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+}
+
+.note p {
+  margin-top: 4px;
+  font-size: calc(13px * var(--text-size));
+}
+
+.note-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+/* ---- the search over everything */
+
+.everything {
+  flex-direction: column;
+  width: min(640px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 100px));
+  margin: 64px auto auto;
+  padding: 0;
+  border: 1px solid var(--panel-line);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+}
+
+.everything[open] {
+  display: flex;
+}
+
+.everything::backdrop {
+  background: rgb(15 18 21 / 25%);
+}
+
+.everything-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.everything-head input {
+  flex: 1;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+  font-size: calc(15px * var(--text-size));
+}
+
+.everything-head input::placeholder {
+  color: var(--mid);
+  opacity: 1;
+}
+
+.everything-list {
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 8px 10px;
+}
+
+.everything h2 {
+  padding: 8px 8px 4px;
+  color: var(--mid);
+  font-size: calc(12px * var(--text-size));
+  font-weight: 600;
+}
+
+.everything .search-found {
+  height: 30px;
+  font-size: calc(13.5px * var(--text-size));
+  white-space: nowrap;
+}
+
+.everything .search-found > .mid {
+  overflow: hidden;
+  font-size: calc(12px * var(--text-size));
+  text-overflow: ellipsis;
+}
+
+.everything kbd {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--mid);
+  font: inherit;
+  font-size: calc(12px * var(--text-size));
+}
+
+/* ---- the last time, layouts */
+
+.last-time {
+  margin-bottom: 28px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+.last-time ul,
+.layout-list {
+  margin: 14px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.last-time li + li {
+  margin-top: 10px;
+}
+
+.last-time li > p {
+  margin-left: 26px;
+  overflow: hidden;
+  font-size: calc(13px * var(--text-size));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layout-form label {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.layout-list {
+  max-height: 200px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+}
+
+.layout-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+}
+
+/* ---- narrow windows */
+
+@media (max-width: 700px) {
+  .list-right > .side-pane {
+    inset: 0 0 0 auto;
+    border-right: 0;
+    border-left: 1px solid var(--line);
+  }
+
+  .panes {
+    flex-direction: column;
+  }
+
+  .pane + .splitter {
+    display: none;
+  }
+
+  .pane + .splitter + .pane {
+    border-top: 1px solid var(--border);
+  }
+}

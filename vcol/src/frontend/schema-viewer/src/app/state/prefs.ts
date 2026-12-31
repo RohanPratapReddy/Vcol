@@ -1,3 +1,4 @@
+import { keep, kept } from './keep';
 import { Injectable, effect, signal } from '@angular/core';
 import { ACTIONS, ActionId, keyOf, problemOf } from './keys';
 
@@ -13,6 +14,8 @@ interface Stored {
   readonly theme: Theme;
   readonly side: boolean;
   readonly width: number;
+  /** Where the list stands. */
+  readonly at: 'left' | 'right';
   readonly pin: boolean;
   readonly size: Size;
   readonly code: Size;
@@ -21,12 +24,16 @@ interface Stored {
   /** The results open by themselves when something runs. */
   readonly panels: boolean;
   readonly bars: boolean;
+  /** Tells on the desktop how a job ended when the page is not looked at. */
+  readonly tell: boolean;
+  /** A normal tab is all right: the notice about it stays away. */
+  readonly tab: boolean;
   /** Only those that differ from the delivered ones. */
   readonly keys: Readonly<Partial<Record<ActionId, string>>>;
 }
 
 const NAME = 'vcol-app';
-const FIRST: Stored = { theme: 'system', side: true, width: 240, pin: false, size: 'normal', code: 'normal', colours: 'standard', own: {}, panels: true, bars: false, keys: {} };
+const FIRST: Stored = { theme: 'system', side: true, width: 240, at: 'left', pin: false, size: 'normal', code: 'normal', colours: 'standard', own: {}, panels: true, bars: false, tell: false, tab: false, keys: {} };
 export const SIDE = { least: 180, most: 520, first: FIRST.width } as const;
 
 /**
@@ -41,6 +48,7 @@ export class Prefs {
   readonly theme = signal<Theme>(this.stored.theme);
   readonly side = signal(this.stored.side);
   readonly width = signal(this.stored.width);
+  readonly at = signal(this.stored.at);
   readonly pinMenu = signal(this.stored.pin);
   readonly size = signal(this.stored.size);
   readonly code = signal(this.stored.code);
@@ -48,6 +56,8 @@ export class Prefs {
   readonly own = signal(this.stored.own);
   readonly panels = signal(this.stored.panels);
   readonly bars = signal(this.stored.bars);
+  readonly tell = signal(this.stored.tell);
+  readonly tab = signal(this.stored.tab);
   readonly keys = signal(this.stored.keys);
   private readonly system = matchMedia('(prefers-color-scheme: dark)');
   private readonly systemDark = signal(this.system.matches);
@@ -74,8 +84,8 @@ export class Prefs {
       }
     });
     effect(() => {
-      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), pin: this.pinMenu(), size: this.size(), code: this.code(), colours: this.colours(), own: this.own(), panels: this.panels(), bars: this.bars(), keys: this.keys() };
-      document.cookie = `${NAME}=${encodeURIComponent(JSON.stringify(all))}; path=/; max-age=31536000; samesite=strict`;
+      const all: Stored = { theme: this.theme(), side: this.side(), width: this.width(), at: this.at(), pin: this.pinMenu(), size: this.size(), code: this.code(), colours: this.colours(), own: this.own(), panels: this.panels(), bars: this.bars(), tell: this.tell(), tab: this.tab(), keys: this.keys() };
+      keep(NAME, JSON.stringify(all));
     });
   }
 
@@ -100,19 +110,21 @@ export class Prefs {
   reset(): void {
     this.side.set(FIRST.side);
     this.width.set(FIRST.width);
+    this.at.set(FIRST.at);
     this.pinMenu.set(FIRST.pin);
   }
 }
 
 function read(): Stored {
   try {
-    const raw = document.cookie.split('; ').find((c) => c.startsWith(`${NAME}=`));
+    const raw = kept(NAME);
     if (!raw) return FIRST;
-    const x = JSON.parse(decodeURIComponent(raw.slice(NAME.length + 1))) as Partial<Stored>;
+    const x = JSON.parse(raw) as Partial<Stored>;
     return {
       theme: x.theme === 'light' || x.theme === 'dark' ? x.theme : 'system',
       side: x.side !== false,
       width: typeof x.width === 'number' && x.width >= SIDE.least && x.width <= SIDE.most ? x.width : FIRST.width,
+      at: x.at === 'right' ? 'right' : 'left',
       pin: x.pin === true,
       size: SIZES.includes(x.size!) ? x.size! : 'normal',
       code: SIZES.includes(x.code!) ? x.code! : 'normal',
@@ -120,6 +132,8 @@ function read(): Stored {
       own: Object.fromEntries(OWN_COLOURS.flatMap(([n]) => (/^#[0-9a-f]{6}$/.test(x.own?.[n] ?? '') ? [[n, x.own![n]!]] : []))),
       panels: x.panels !== false,
       bars: x.bars === true,
+      tell: x.tell === true,
+      tab: x.tab === true,
       keys: Object.fromEntries(ACTIONS.flatMap((a) => (typeof x.keys?.[a.id] === 'string' && !problemOf(x.keys[a.id]!) ? [[a.id, x.keys[a.id]!]] : []))),
     };
   } catch {

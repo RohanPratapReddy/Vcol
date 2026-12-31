@@ -33,17 +33,17 @@ const reasonOf = (e: unknown): string => (e instanceof VcolError && e.quiet && !
           <button type="button" class="button" (click)="making.set(true)">New key</button>
         </span>
       </div>
-      <small>Stays on this computer. Keys (NAME.key) in the folders that vcol app was started with are listed too.</small>
+      <small>Stays on this computer. Keys (NAME.key) in the folders of the page Files are listed too.</small>
       @if (key() === 'path:') {
         <label>Path of the key<input #kp class="field code" type="text" spellcheck="false" autocomplete="off" placeholder="~/keys/me.key" [value]="path()" (input)="path.set(kp.value); fresh()" /></label>
-        <small>The whole path on this computer. The page never reads the key itself; only vcol app does.</small>
+        <small>The whole path on this computer. The page never reads the key itself.</small>
         <label>Password of the key<input #kw class="field" type="password" autocomplete="off" [value]="password()" (input)="password.set(kw.value); fresh()" /></label>
-        <small>Empty when it has none. Asked for once every time vcol app is started. It is not stored.</small>
+        <small>Empty when it has none. Asked for once after every start. It is not stored.</small>
       }
       @if (chosen(); as x) {
         @if (x.locked) {
           <label>Password of the key<input #w class="field" type="password" autocomplete="off" [value]="password()" (input)="password.set(w.value); fresh()" /></label>
-          <small>Asked for once every time vcol app is started. It is not stored.</small>
+          <small>Asked for once after every start. It is not stored.</small>
         } @else {
           <p class="key-line">
             <span>Whoever runs the server puts this line into its list of clients. With rw at the end you may also write, with rwp also change, approve and run programs.</span>
@@ -215,7 +215,7 @@ export class ServerPage {
       <v-dialog [title]="'Connect to ' + s.name" (closed)="leave()">
         <form (submit)="$event.preventDefault(); go()">
           <label>Password of {{ s.key }}.key<input #w class="field" type="password" autocomplete="off" [value]="password()" (input)="password.set(w.value)" /></label>
-          <p class="mid">It is asked for once every time vcol app is started, and it is not stored.</p>
+          <p class="mid">It is asked for once after every start, and it is not stored.</p>
           @if (problem(); as p) {
             <p class="bad-text" role="alert">{{ p }}</p>
           }

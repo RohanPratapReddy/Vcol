@@ -1,3 +1,4 @@
+import type { Data } from '../wire/desk';
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { plural } from '../data/format';
 import type { TableInfo } from '../data/schema';
@@ -58,10 +59,11 @@ interface ImportData {
 }
 
 /** One file that was chosen. */
-export const oneFile = (f: File): Source => ({ name: f.name, size: f.size, files: [{ path: f.name, data: f }], folder: false });
+export const oneFile = (f: File): Source => loneFile(f.name, f);
+export const loneFile = (name: string, data: Data): Source => ({ name, size: data.size, files: [{ path: name, data }], folder: false });
 
 /** The folder that mongodump makes: a folder for each database, with a file for each collection. What else lies there is not sent. */
-export function dumpFolder(name: string, files: readonly { readonly path: string; readonly data: File }[]): Source {
+export function dumpFolder(name: string, files: readonly { readonly path: string; readonly data: Data }[]): Source {
   const mine = files.flatMap(({ path, data }) => {
     const parts = path.split('/').filter(Boolean);
     const file = parts.at(-1) ?? '';
@@ -216,7 +218,7 @@ export class Imports {
   }
 
   /** A folder that was chosen or dropped. */
-  async folder(d: ImportDraft, name: string, files: readonly { readonly path: string; readonly data: File }[]): Promise<void> {
+  async folder(d: ImportDraft, name: string, files: readonly { readonly path: string; readonly data: Data }[]): Promise<void> {
     try {
       await this.choose(d, dumpFolder(name, files));
     } catch (e) {

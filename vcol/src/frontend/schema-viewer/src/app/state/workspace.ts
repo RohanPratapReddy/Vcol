@@ -51,6 +51,18 @@ const idOf = (f: OpenFile, database: string, name: string): string => JSON.strin
 export type Tab = TableTab | CodeTab;
 export type Area = 'work' | 'files' | 'new-file' | 'new-table' | 'approval' | 'overview' | 'history' | 'import' | 'export' | 'jobs' | 'server' | 'users' | 'cluster' | 'settings' | 'shortcuts' | 'people';
 
+/** Two tables at the same time. A place without one waits for the table that is opened next. */
+export interface Beside {
+  readonly first: TableTab | null;
+  readonly second: TableTab | null;
+  /** Beside each other, else one below the other. */
+  readonly row: boolean;
+  /** Of the first one, in hundredths. */
+  readonly share: number;
+}
+export const SHARE = { least: 15, most: 85, first: 50 } as const;
+export type Edge = 'left' | 'right' | 'top' | 'bottom';
+
 export interface Question {
   readonly title: string;
   readonly text: string;
@@ -72,6 +84,15 @@ export class Workspace {
   private readonly rights = inject(Rights);
   readonly tabs = signal<readonly Tab[]>([]);
   readonly now = signal<Tab | null>(null);
+  readonly beside = signal<Beside | null>(null);
+  /** The same, as long as one of the two is the open tab: text and other pages have the whole place. */
+  readonly pair = computed(() => {
+    const b = this.beside();
+    const t = this.now();
+    return b && t && (b.first === t || b.second === t) ? b : null;
+  });
+  /** The place that a table goes to when both are taken: the one that was used last. */
+  private near: 'first' | 'second' = 'first';
   readonly tables = computed(() => this.tabs().filter((t) => t instanceof TableTab));
   /** The open tab when it is a table. */
   readonly tab = computed(() => {
@@ -97,6 +118,15 @@ export class Workspace {
   readonly marked = signal<{ readonly folder: number; readonly path: string } | null>(null);
   /** The question that stands over everything else. */
   readonly asking = signal<Question | null>(null);
+  /** The desktop program has a window of the system for it. */
+  askForFiles: (() => void) | null = null;
+
+  /** Somebody wants to open a file. */
+  pick(): void {
+    if (this.askForFiles) this.askForFiles();
+    else this.area.set('files');
+  }
+
   /** The table that gets another name. */
   readonly renaming = signal<TableTab | null>(null);
   /** The form that stands above the lines of "Columns" or "Rules". */
@@ -303,9 +333,49 @@ export class Workspace {
   show(t: Tab): void {
     this.panel.set(null);
     if (this.now() !== t) this.form.set(null);
+    const b = this.beside();
+    if (b && t instanceof TableTab) {
+      if (b.first !== t && b.second !== t) {
+        this.near = !b.first ? 'first' : !b.second ? 'second' : this.near;
+        this.beside.set({ ...b, [this.near]: t });
+      } else this.near = b.first === t ? 'first' : 'second';
+    }
     this.now.set(t);
     this.files.active.set(t.file);
     this.area.set('work');
+  }
+
+  /** The table that was looked at before this one, or any other. */
+  private otherThan(t: TableTab): TableTab | null {
+    const b = this.beside();
+    const there = b && (b.first === t ? b.second : b.first);
+    return there ?? this.tables().filter((x) => x !== t && !x.gone()).at(-1) ?? null;
+  }
+
+  /** Puts a table at this edge; what was shown takes the other half. */
+  put(t: TableTab, edge: Edge): void {
+    const now = this.tab();
+    const other = now && now !== t ? now : this.otherThan(t);
+    const ahead = edge === 'left' || edge === 'top';
+    this.beside.set({ first: ahead ? t : other, second: ahead ? other : t, row: edge === 'left' || edge === 'right', share: this.beside()?.share ?? SHARE.first });
+    this.near = ahead ? 'second' : 'first';
+    this.show(t);
+  }
+
+  /** Two tables, or only one again. */
+  turnBeside(): void {
+    const t = this.tab();
+    if (this.beside() && this.pair()) this.beside.set(null);
+    else if (t) this.put(t, 'left');
+    else {
+      const any = this.tables().at(-1);
+      if (any) this.put(any, 'left');
+      else this.note.set('Open a table first. Then a second one can stand beside it.');
+    }
+  }
+
+  share(n: number): void {
+    this.beside.update((b) => b && { ...b, share: Math.round(Math.max(SHARE.least, Math.min(SHARE.most, n)) * 10) / 10 });
   }
 
   closeTab(t: Tab): void {
@@ -322,9 +392,12 @@ export class Workspace {
     } else t.end();
     const rest = all.filter((x) => x !== t);
     this.tabs.set(rest);
+    const b = this.beside();
+    const pair = b && (b.first === t || b.second === t) ? (b.first === t ? b.second : b.first) : null;
+    if (b && (b.first === t || b.second === t)) this.beside.set(null);
     if (this.now() === t) {
       this.panel.set(null);
-      this.now.set(rest[Math.min(at, rest.length - 1)] ?? null);
+      this.now.set(pair ?? rest[Math.min(at, rest.length - 1)] ?? null);
     }
   }
 
