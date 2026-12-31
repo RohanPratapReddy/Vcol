@@ -231,6 +231,7 @@ __marimo__/
 !vcol/src/backend/utils/viewers/hex/tables/**
 vcol/src/backend/utils/viewers/hex/tables/make_tables
 vcol/src/backend/utils/viewers/hex/tables/make_tables.exe
+
 # fuzz / build outputs
 vcol/fuzz/fuzz_vcol9
 vcol/fuzz/replay9
@@ -252,3 +253,47 @@ vcol/tests/filter_check_asan
 
 # Root C build directory
 /.dmp/build/
+
+# ---------------------------------------------------------------- builds, in every folder
+# packages and caches of the frontends (dist/, build/ and target/ are named above)
+node_modules/
+.angular/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+.npm/
+
+# desktop programs (Tauri): what it writes beside the source
+vcol/src/frontend/**/src-tauri/gen/
+vcol/src/frontend/**/src-tauri/licences.txt
+
+# made by the frontend build from other files of this repository
+vcol/src/frontend/hub/database.css
+vcol/src/backend/utils/app/apps.h
+vcol/src/backend/utils/app/pages.h
+
+# compiled C, C++ and Rust, programs and packages
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.dSYM/
+*.gcda
+*.gcno
+*.profraw
+*.class
+*.tgz
+*.deb
+*.rpm
+*.msi
+*.dmg
+*.AppImage
+
+# editors and systems
+.DS_Store
+Thumbs.db
+*.swp
