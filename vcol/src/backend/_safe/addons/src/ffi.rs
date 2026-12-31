@@ -837,6 +837,82 @@ pub unsafe extern "C" fn vcol_commands_make(dir: *const c_char, made: *mut c_int
     }
     why
 }
+/* ---------------------------------------------------------------- settings.json (settings.rs) */
+
+/// settings.json, read once. `dir`: the folder of settings, null: there is none, so all defaults. 0, or why not; then `out` is null.
+///
+/// # Safety
+/// `dir` ends with a zero or is null; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_settings_open(dir: *const c_char, out: *mut *mut crate::settings::Book, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let o = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *o = std::ptr::null_mut();
+            *o = Box::into_raw(Box::new(crate::settings::read(text(dir)?.map(Path::new))?));
+            Ok(())
+        });
+    }
+    why
+}
+/// `var` 0: the value of a setting ("log.level", "log.slowMs.commit") as a text; else what stands in for the variable of this name. NULL: the default counts. It lives as long as the book.
+///
+/// # Safety
+/// `b` is an open book or null; `name` ends with a zero.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_settings_text(b: *const crate::settings::Book, var: c_int, name: *const c_char) -> *const c_char {
+    if name.is_null() { return std::ptr::null(); }
+    // SAFETY: the promise of the caller
+    let (b, n) = unsafe { (b.as_ref(), CStr::from_ptr(name)) };
+    b.zip(n.to_str().ok()).and_then(|(b, n)| if var != 0 { b.var(n) } else { b.text(n) }).map_or(std::ptr::null(), CStr::as_ptr)
+}
+/// JSON as settings::show says, for `vcol_addon_free`. `only`: one name or the beginning of names, "": all. 0, or why not.
+///
+/// # Safety
+/// `b` is an open book; `only` ends with a zero; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_settings_show(b: *const crate::settings::Book, only: *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let o = out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            give(o, crate::settings::show(b.as_ref().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, needed(only)?)?)
+        });
+    }
+    why
+}
+/// `what`: 1 set (`w`: names and values in turn), 2 back to the default (`w`: names), 3 fill, 4 as Vcol came with it, 5 make it when there is none. `changed`: how many are different now. 0, or why not.
+///
+/// # Safety
+/// `dir` and the `n` texts of `w` end with a zero; `changed` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_settings_change(dir: *const c_char, what: c_int, n: u32, w: *const *const c_char, changed: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let bad = || Refusal::Invalid("invalid argument".into());
+            let c = changed.as_mut().ok_or_else(bad)?;
+            let d = Path::new(needed(dir)?);
+            let l = if n == 0 { &[][..] } else if w.is_null() { return Err(bad()) } else { std::slice::from_raw_parts(w, n as usize) };
+            let l = l.iter().map(|x| needed(*x)).collect::<Result<Vec<_>>>()?;
+            let many = match what {
+                1 if !l.is_empty() && l.len() % 2 == 0 => crate::settings::set(d, &l.chunks(2).map(|x| (x[0], Some(x[1]))).collect::<Vec<_>>())?,
+                2 if !l.is_empty() => crate::settings::set(d, &l.iter().map(|x| (*x, None)).collect::<Vec<_>>())?,
+                3 => crate::settings::fill(d)?,
+                4 => crate::settings::reset(d)?.into(),
+                5 => crate::settings::make(d)?.into(),
+                _ => return Err(bad()),
+            };
+            *c = c_int::try_from(many).unwrap_or(c_int::MAX);
+            Ok(())
+        });
+    }
+    why
+}
 /// # Safety
 /// `s` came from one of the functions above, or is null.
 #[no_mangle]

@@ -35,6 +35,7 @@ pub mod keystore;
 pub mod libraries;
 pub mod lists;
 pub mod secrets;
+pub mod settings;
 pub mod picture;
 pub mod process;
 pub mod programs;

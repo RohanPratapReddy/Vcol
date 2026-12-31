@@ -93,6 +93,13 @@ int vcol_lists_may(const char *dir, const char *private_dir, const char *name, c
 int vcol_lists_change(const char *dir, const char *private_dir, int what, const char *name, const char *note, int *changed, char *err, size_t errlen);
 int vcol_lists_show(const char *dir, const char *private_dir, char **out, char *err, size_t errlen);
 int vcol_lists_make(const char *dir, int deny, int *made, char *err, size_t errlen);
+/* settings.json (_safe/addons/src/settings.rs); everything else asks through utils/settings/settings.h. text: var 0: a setting, 1: what stands in for a variable; NULL: the default counts.
+ * change: what 1 set (w: names and values in turn), 2 back to the default (w: names), 3 add those that are missing, 4 as Vcol came with it, 5 make it when there is none */
+typedef struct VcolSettings VcolSettings;
+int vcol_settings_open(const char *dir, VcolSettings **out, char *err, size_t errlen);
+const char *vcol_settings_text(const VcolSettings *b, int var, const char *name);
+int vcol_settings_show(const VcolSettings *b, const char *only, char **out, char *err, size_t errlen);
+int vcol_settings_change(const char *dir, int what, uint32_t n, const char *const *w, int *changed, char *err, size_t errlen);
 /* commands.json (_safe/addons/src/commands.rs); everything else asks through utils/settings/settings.h */
 typedef struct VcolBook VcolBook;
 int vcol_commands_open(const char *dir, VcolBook **out, char *err, size_t errlen);

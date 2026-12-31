@@ -318,7 +318,7 @@ static int c_q_own(CQuery *q, int lang, uint32_t argc, const char *const *argv) 
     const int64_t x = wj_parse(&j, (const uint8_t *)plan, strlen(plan)), l = x < 0 ? -1 : c_member(&j, x, "steps"), ask = x < 0 ? -1 : c_member(&j, x, "ask"), go = x < 0 ? -1 : c_member(&j, x, "keep_going");
     char *note = x < 0 ? NULL : c_member_text(&j, x, "note");
     VdbCell *par = q->par; const uint32_t npar = q->npar;
-    if (ask >= 0 && j.node[ask].t == WJ_TRUE && !c_sure("%s%s%s", argv[0], note && *note ? ": " : "", note ? note : "")) rc = CX_NONE;
+    if (ask >= 0 && j.node[ask].t == WJ_TRUE && !c_sure_own("%s%s%s", argv[0], note && *note ? ": " : "", note ? note : "")) rc = CX_NONE;
     else {
         if (lang == QL_SQL) { q->par = NULL; q->npar = 0; for (uint32_t k = 1; !rc && k < argc; k++) rc = c_q_param(q, argv[k]); }
         q->own = 1; const int step = vcol_command_step(1); int first = rc;
@@ -357,7 +357,7 @@ static int c_q_open(CQuery *q, const CArgs *a, const char *file, int lang) {
     q->a = a; q->file = file; q->lang = lang; q->form = c_form(a); q->go_on = c_has(a, "keep-going"); q->types = c_has(a, "types"); q->pretty = c_has(a, "pretty"); q->timing = c_has(a, "time");
     if ((rc = c_q_params(a, q))) { free(q->par); return rc; }
     if (lang == QL_KEY && c_has(a, "keep-days") && c_has(a, "keep")) { free(q->par); return c_usage("--keep is for good, --keep-days N for N days: one of them"); }
-    q->days = (uint32_t)c_num(a, "keep-days", 0);
+    q->days = c_has(a, "keep") ? 0 : c_keep_days(a); if (!q->days && c_old_kept(a)) q->days = 36500;      /* for ever, as far as a file can say it */
     if (!(q->d = c_db(file, c_has(a, "read-only"), &rc))) { free(q->par); return rc; }
     vdb_keep_days(q->d, q->days, 1);
     vdb_limits(q->d, c_num(a, "memory", 0), &c_stop);
@@ -490,7 +490,7 @@ static int c_programs(CArgs *a) {
     else if (ok && fine) c_note("they are approved already");
     else if (ok) {
         char *h = hash >= 0 ? c_dup((const char *)j.text + j.node[hash].v.s.a, (size_t)j.node[hash].v.s.b) : c_dup("", 0);
-        if (!c_sure("These %s may read and change %s whenever it is used on this computer", c_n(n, "program"), a->pos[0])) rc = CX_FAIL; else if ((r = vdb_code_approve(d, h, err, sizeof err))) rc = c_say(r, "%s", err); else c_note("approved");
+        if (!c_sure_own("These %s may read and change %s whenever it is used on this computer", c_n(n, "program"), a->pos[0])) rc = CX_FAIL; else if ((r = vdb_code_approve(d, h, err, sizeof err))) rc = c_say(r, "%s", err); else c_note("approved");
         free(h);
     } else if (n && !fine) c_note("they do not run here before they are approved: --approve");
     wj_free(&j); free(b.p);

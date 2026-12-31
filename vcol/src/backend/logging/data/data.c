@@ -120,8 +120,7 @@ const char *vlog_env(const char *name) {
 #elif !defined(_WIN32)
     if (issetugid()) return NULL;
 #endif
-    const char *s = getenv(name);
-    return s && *s ? s : NULL;
+    return sys_env(name);
 }
 
 void vlog_record_start(vcol_log_record *r, const VlogPlace *at) {

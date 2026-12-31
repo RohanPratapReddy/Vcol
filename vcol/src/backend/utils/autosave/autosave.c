@@ -37,10 +37,16 @@ static int64_t asv_read(const char *p, WJDoc *j, uint8_t **text, char *err, size
     if (x < 0 || j->node[x].t != WJ_OBJ) { vu_fail(err, errlen, VU_E_CORRUPT, "%s: this is no JSON object. Repair or delete it", p); return -2; }
     return x;
 }
+/* what settings.json says goes before a default that an older version wrote into autosave.json */
+static void asv_said(VcolAutosave *o) {
+    const int64_t a = sys_setting_num("autosave.afterMs", o->after_ms), e = sys_setting_num("autosave.everyMs", o->every_ms);
+    o->on = sys_setting_on("autosave.on", o->on); o->after_ms = a && a < VCOL_AUTOSAVE_LEAST ? VCOL_AUTOSAVE_LEAST : (uint32_t)a; o->every_ms = e && e < VCOL_AUTOSAVE_LEAST ? VCOL_AUTOSAVE_LEAST : (uint32_t)e;
+}
 static void asv_look(const WJDoc *j, int64_t x, const char *real, VcolAutosave *o) {
     *o = asv_first;
+    if (x >= 0) asv_get(j, ov_get(j, x, "default"), o);
+    asv_said(o);
     if (x < 0) return;
-    asv_get(j, ov_get(j, x, "default"), o);
     const int64_t f = real ? ov_get(j, x, "files") : -1, mine = f >= 0 && j->node[f].t == WJ_OBJ ? ov_get(j, f, real) : -1;
     if (mine >= 0) { asv_get(j, mine, o); o->own = 1; }
 }
@@ -68,8 +74,8 @@ static int asv_out(const char *p, const WJBuf *o, int mode, char *err, size_t er
 /* a: what it is from now on, NULL: no times of its own. from: the entry of this file goes (NULL: of none) */
 static int asv_write(const char *p, const WJDoc *j, int64_t x, const char *real, const char *from, const VcolAutosave *a, char *err, size_t errlen) {
     WJBuf o = {NULL, 0, 0}; int top = 0, any = 0; const int64_t f = x < 0 ? -1 : ov_get(j, x, "files"), d = x < 0 ? -1 : ov_get(j, x, "default");
-    vu_s(&o, "{\"default\":"); if (!real && a) asv_say(&o, a); else if (!real || d < 0) asv_say(&o, &asv_first); else wj_dump(j, (uint64_t)d, 0, &o);
-    vu_s(&o, ",\"files\":{"); asv_members(j, f, real ? real : "", from, &o, &any);
+    vu_s(&o, "{"); if (!real && a) { vu_s(&o, "\"default\":"); asv_say(&o, a); vu_s(&o, ","); } else if (real && d >= 0) { vu_s(&o, "\"default\":"); wj_dump(j, (uint64_t)d, 0, &o); vu_s(&o, ","); }
+    vu_s(&o, "\"files\":{"); asv_members(j, f, real ? real : "", from, &o, &any);
     if (real && a) { vu_s(&o, any ? "," : ""); wj_quote((const uint8_t *)real, strlen(real), 0, &o); vu_s(&o, ":"); asv_say(&o, a); }
     vu_s(&o, "}"); top = 1; asv_members(j, x, "files", "default", &o, &top); vu_s(&o, "}\n");
     const int rc = asv_out(p, &o, 0600, err, errlen);
@@ -107,7 +113,7 @@ static int asv_here(const char *real, const char *from, const VcolAutosave *a, i
 /* how it is, and where that is said: 0 the default, 1 the file, 2 this account */
 static int asv_where(const char *real, VcolAutosave *o) {
     char e[300] = "", *p = asv_file(0, e, sizeof e), *own = real ? asv_own(real) : NULL; WJDoc j; uint8_t *t = NULL; int at = 0;
-    *o = asv_first;
+    *o = asv_first; asv_said(o);
     if (p) { const int64_t x = asv_read(p, &j, &t, e, sizeof e); asv_look(&j, x, real, o); at = o->own ? 2 : 0; wj_free(&j); free(t); }
     if (own && !at) { t = NULL; asv_in(own, &j, &t, o, e, sizeof e); at = o->own; wj_free(&j); free(t); }
     free(p); free(own); return at;
@@ -156,6 +162,12 @@ int vcol_autosave(const char *options, uint64_t n, WJBuf *out, char *err, size_t
             if (every >= 0) a.every_ms = (uint32_t)every;
             if (k == 1 && !a.after_ms && !a.every_ms) { a.after_ms = asv_first.after_ms; a.every_ms = asv_first.every_ms; }      /* on, and nothing would ever be saved */
             if (k && real) { at = asv_set(real, k == 4 ? NULL : &a, err, errlen); if (at < 0) rc = at; else if (k == 4) at = asv_where(real, &a); }
+            else if (k && vcol_settings_loaded()) {                 /* a program with settings.json: the default stands there */
+                char n[2][24]; if (k == 4) a = asv_first;
+                snprintf(n[0], sizeof n[0], "%u", a.after_ms); snprintf(n[1], sizeof n[1], "%u", a.every_ms);
+                const char *const w[] = {"autosave.on", a.on ? "true" : "false", "autosave.afterMs", n[0], "autosave.everyMs", n[1]}; int changed;
+                if (!(rc = vcol_settings_put(1, 6, w, &changed, err, errlen)) && !(rc = asv_here(NULL, NULL, NULL, 0, err, errlen))) at = asv_where(NULL, &a);
+            }
             else if (k && !(rc = asv_here(NULL, NULL, k == 4 ? NULL : &a, 1, err, errlen))) at = asv_where(NULL, &a);
         }
     }

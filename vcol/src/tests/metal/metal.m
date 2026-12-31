@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 #include "../../backend/vcol.h"
+/* kernels ask for their variables as the library does; here there is no settings.json */
+static const char *sys_env(const char *name) { const char *s = getenv(name); return s && *s ? s : NULL; }
 #include "../../backend/kernels/kernel.c"
 #include "jobs.h"
 #import <Foundation/Foundation.h>

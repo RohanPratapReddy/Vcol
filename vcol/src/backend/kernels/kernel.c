@@ -46,7 +46,7 @@ static void vk_fill(void) {
 #ifdef VK_RISCV
     if (cpu_can(CPU_RVV)) { vk_all[VK_RVV] = vk_all[VK_PLAIN]; vk_rvv(&vk_all[VK_RVV]); }      /* there, but only for those who ask: it never ran on a real processor */
 #endif
-    const char *want = getenv("VCOL_KERNELS");
+    const char *want = sys_env("VCOL_KERNELS");
     if (want && *want) for (int k = 0; k < VK_KINDS; k++) if (vk_all[k].name && !strcmp(vk_all[k].name, want)) vk_best = &vk_all[k];
 }
 static inline const VKernels *vk(void) { pthread_once(&vk_once, vk_fill); return vk_best; }

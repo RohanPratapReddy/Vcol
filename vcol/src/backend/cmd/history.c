@@ -31,7 +31,7 @@ static int c_log(CArgs *a) {
 static int c_undo(CArgs *a) {
     char err[512] = "", *part = NULL;
     const char *f = a->pos[0];
-    if (a->n > 1 || c_has(a, "table") || c_has(a, "db") || c_has(a, "scope") || c_keeps(a) || c_has(a, "label")) return c_usage("--undo takes a FILE and nothing else");
+    if (a->n > 1 || c_has(a, "table") || c_has(a, "db") || c_has(a, "scope") || c_has(a, "keep") || c_num(a, "keep-days", 0) || c_has(a, "label")) return c_usage("--undo takes a FILE and nothing else");
     if (!c_sure("%s: its last change is taken back", f)) return CX_USAGE;
     const int r = vrc_undo(c_path(f), &part, err, sizeof err);
     if (r) return c_say(r, "%s", err);

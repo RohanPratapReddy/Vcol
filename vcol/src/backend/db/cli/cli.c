@@ -73,11 +73,12 @@ static int vq_run(const CCmd *c, int argc, char **argv) {
     c_name = c->name;
     char no[1400] = ""; int ask = 0; const char *const w[1] = {c->name};
     int rc = c_parse(&a, c, argc, argv);
-    if (!rc && !c_has(&a, "help") && (rc = vcol_commands_start(no, sizeof no))) rc = c_say(VU_E_PERM, "%s. Until that is repaired nobody knows what is frozen (vcol commands)", no);
+    if (!rc && !c_has(&a, "help") && (rc = vcol_settings_start(no, sizeof no))) rc = c_say(VU_E_PERM, "%s. Until that is repaired nobody knows what is switched off (vcol settings)", no);
+    else if (!rc && !c_has(&a, "help") && (rc = vcol_commands_start(no, sizeof no))) rc = c_say(VU_E_PERM, "%s. Until that is repaired nobody knows what is frozen (vcol commands)", no);
     else if (!rc && !c_has(&a, "help") && (rc = vcol_command_may(VCMD_VCOL, 1, w, &ask, no, sizeof no))) rc = c_say(rc, "%s", no);
     if (!rc && c_has(&a, "help")) rc = c_help_of(c);
     else if (!rc && !(rc = c_dest_open(&a, &d))) {
-        rc = ask && !c_sure("vcol %s", c->name) ? CX_NONE : c->run(&a);
+        rc = ask && !c_sure_own("vcol %s", c->name) ? CX_NONE : c->run(&a);
         for (uint32_t k = 0; !rc && k < a.nv; k++) if (!a.v[k].seen) c_note("--%s did nothing here", a.v[k].o->name);
         rc = c_dest_close(&d, rc);
     }

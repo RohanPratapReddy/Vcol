@@ -3,7 +3,15 @@
 #define C_HOLD 256                                                     /* rows a table waits for before the widths of its columns are fixed */
 #define C_CELL 48                                                      /* a longer value is cut in a table, except with --wide */
 
-static int c_form(const CArgs *a) { return c_has(a, "json") ? CP_JSON : c_has(a, "csv") ? CP_CSV : c_has(a, "tsv") ? CP_TSV : c_has(a, "grid") ? CP_TABLE : CP_AUTO; }
+static int c_form(const CArgs *a) {
+    static const char *const w[] = {"grid", "json", "csv", "tsv"}; static const int is[] = {CP_TABLE, CP_JSON, CP_CSV, CP_TSV}; const char *s;
+    for (int k = 0; k < 4; k++) if (c_has(a, w[k])) return is[k];
+    if (!c_file && c_tty(stdout) && (s = vcol_setting("output.format"))) for (int k = 0; k < 4; k++) if (!strcmp(s, w[k])) return is[k];      /* settings.json is for people: a pipe gets what it always got */
+    return CP_AUTO;
+}
+/* old values: --keep and --keep-days, else "versions" in settings.json. days 0: for ever */
+static int c_old_kept(const CArgs *a) { return c_has(a, "keep") || (c_has(a, "keep-days") ? c_num(a, "keep-days", 0) != 0 : vcol_setting_on("versions.keepOldValues", 0)); }
+static uint32_t c_keep_days(const CArgs *a) { return c_has(a, "keep-days") ? (uint32_t)c_num(a, "keep-days", 0) : !c_has(a, "keep") && vcol_setting_on("versions.keepOldValues", 0) ? (uint32_t)vcol_setting_num("versions.keepDays", 30) : 0; }
 
 static const char *c_size(uint64_t b, char out[24]) {
     static const char *const u[] = {"B", "KB", "MB", "GB", "TB", "PB", "EB"};
@@ -175,12 +183,12 @@ static void c_out_close(COut *o) {
 /* ================================================================ --output and the other options for every command */
 
 static int c_dest_open(const CArgs *a, CDest *d) {
-    const char *when = c_opt(a, "color"), *no = getenv("NO_COLOR");
+    const char *when = c_has(a, "color") ? c_opt(a, "color") : vcol_setting("output.color"), *no = getenv("NO_COLOR");
     char err[512] = "";
     int r;
     memset(d, 0, sizeof *d);
     d->name = c_opt(a, "output");
-    c_quiet = c_has(a, "quiet"); c_yes = c_has(a, "yes") || c_st->yes_all; c_wide = c_has(a, "wide"); c_no_header = c_has(a, "no-header");
+    c_quiet = c_has(a, "quiet"); c_yes = c_has(a, "yes") || c_st->yes_all; c_wide = c_has(a, "wide") || vcol_setting_on("output.wide", 0); c_no_header = c_has(a, "no-header");
     c_see_start(c_has(a, "progress")); c_plan(a);
     if (when && strcmp(when, "auto") && strcmp(when, "always") && strcmp(when, "never")) return c_usage("--color auto, always or never");
     c_colour = when && *when == 'a' && when[1] == 'l' ? 1 : when && *when == 'n' ? 0 : !d->name && !(no && *no) && c_tty(stdout) && c_can_colour();

@@ -8,7 +8,7 @@ static inline int threads_for(int said) {
     if (said > 0) return said > THREADS_MOST ? THREADS_MOST : said;
     if (threads_here > 0) return threads_here;
     if (tl_limit) return tl_limit > THREADS_ALONE ? THREADS_ALONE : (int)tl_limit;
-    const char *e = getenv("VCOL_THREADS");
+    const char *e = sys_env("VCOL_THREADS");
     if (e && *e) { const long n = strtol(e, NULL, 10); if (n >= 1) return n > THREADS_ALONE ? THREADS_ALONE : (int)n; }
     const int n = cpus_allowed();
     return n > THREADS_ALONE ? THREADS_ALONE : n;

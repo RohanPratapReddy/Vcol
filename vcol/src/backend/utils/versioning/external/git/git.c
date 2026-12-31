@@ -7,7 +7,7 @@
 #define GT_EMPTY "4b825dc642cb6eb9a060e54bf8d69288fbee4904"            /* the tree without files, which every Git knows */
 #define GT_STATES 50u                                                 /* so many older states stay */
 #define GT_BY 200u                                                    /* letters of a name or address */
-#define GT_OLD_MS (30 * 86400000ll)                                   /* a private copy that nobody used goes after so long */
+#define GT_OLD_MS (sys_setting_num("versions.copiesDays", 30) * 86400000ll)                                   /* a private copy that nobody used goes after so long */
 #ifdef _WIN32
 #define GT_NOTHING "NUL"
 #else

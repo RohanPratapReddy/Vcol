@@ -352,6 +352,13 @@ int64_t sys_names(const char *dir, char ***out) {
 
 /* ================================================================ the process, time */
 
+static const char *(*sys_ask)(int var, const char *name);
+void sys_settings_from(const char *(*ask)(int, const char *)) { __atomic_store_n(&sys_ask, ask, __ATOMIC_RELEASE); }
+static const char *sys_asked(int var, const char *name) { const char *(*const f)(int, const char *) = __atomic_load_n(&sys_ask, __ATOMIC_ACQUIRE); return f ? f(var, name) : NULL; }
+const char *sys_env(const char *name) { const char *s = getenv(name); return s && *s ? s : sys_asked(1, name); }
+const char *sys_setting(const char *key) { return sys_asked(0, key); }
+int64_t sys_setting_num(const char *key, int64_t none) { const char *s = sys_asked(0, key); return s ? strtoll(s, NULL, 10) : none; }
+int sys_setting_on(const char *key, int none) { const char *s = sys_asked(0, key); return s ? *s == 't' : none; }
 int sys_privileged(void) {
 #if defined(_WIN32)
     return 0;

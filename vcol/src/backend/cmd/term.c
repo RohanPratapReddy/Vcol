@@ -260,16 +260,17 @@ static int c_usage(const char *format, ...) {
     return CX_USAGE;
 }
 static void c_note(const char *format, ...) { if (c_quiet) return; va_list ap; va_start(ap, format); c_tell("", format, ap); va_end(ap); }
-static int c_sure(const char *format, ...) {
-    if (c_yes) return 1;
-    va_list ap;
-    va_start(ap, format); c_tell("", format, ap); va_end(ap);
+static int c_sure_as(int yes, const char *format, va_list ap) {
+    if (yes) return 1;
+    c_tell("", format, ap);
     if (!c_tty(stdin) || !c_tty(stderr)) { fputs("Nothing was done. In a script, say --yes\n", stderr); return 0; }
     fputs("Go on? [y/N] ", stderr); fflush(stderr);
     char t[16];
     if (!fgets(t, sizeof t, stdin) || (t[0] != 'y' && t[0] != 'Y')) { fputs("Nothing was done\n", stderr); return 0; }
     return 1;
 }
+static int c_sure_own(const char *format, ...) { va_list ap; va_start(ap, format); const int r = c_sure_as(c_yes, format, ap); va_end(ap); return r; }
+static int c_sure(const char *format, ...) { va_list ap; va_start(ap, format); const int r = c_sure_as(c_yes || vcol_setting("permissions.confirm"), format, ap); va_end(ap); return r; }      /* its other word is "never" */
 
 /* "1 row", "2 rows", for messages. Two at a time */
 static const char *c_n(uint64_t n, const char *what) {

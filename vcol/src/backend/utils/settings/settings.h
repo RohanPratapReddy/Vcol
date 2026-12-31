@@ -3,7 +3,7 @@
  *     Vcol/
  *       vcol, LICENSE, NOTICE, README.md
  *       config/
- *         settings.json      settings of the program
+ *         settings.json      settings of the program (_safe/addons/src/settings.rs has the table of them all)
  *         addon.json         libraries and programs that are linked; people may change it (_safe/addons/src/wishes.rs reads and writes it)
  *         commands.json      commands under names of your own, made of several, or frozen
  *         allowlist.json     what Vcol may start: everything else is blocked
@@ -22,6 +22,7 @@
 #ifndef VCOL_SETTINGS_H
 #define VCOL_SETTINGS_H
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,6 +36,19 @@ int vcol_settings_where(char **out, char *err, size_t errlen);
 /* makes FOLDER/config with the five files and links/, where they are missing; a file that is there is never written over. folder NULL: that of this program. Names it for other programs of this
  * account (3 above) unless it is the account's folder itself. out: malloc'ed JSON {"folder", "made": [names], "kept": [names], "named": true|false} */
 int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen);
+/* settings.json (.dmp/design/settings.md). The programs vcol, vcol-query, vcol-ver and the service of vcol app read it when they start; the library in other programs does so only when they call
+ * vcol_settings_start, so that a file of this account never changes what a program of somebody else does. Then everything in the library that has a setting asks for it. A variable of the system goes
+ * before the file, and what a caller says before both. start: 0 or VU_E_: the file cannot be understood, and then nobody knows what is switched off in it */
+int vcol_settings_start(char *err, size_t errlen);
+int vcol_settings_loaded(void);
+const char *vcol_setting(const char *key);                               /* as a text; NULL: the default counts */
+const char *vcol_setting_var(const char *name);                          /* a variable, else what the file says instead of it */
+int64_t vcol_setting_num(const char *key, int64_t none);
+int vcol_setting_on(const char *key, int none);
+int vcol_settings_put(int what, uint32_t n, const char *const *w, int *changed, char *err, size_t errlen);      /* as vcol_settings_change (utils/addons/addons.h), and it counts at once */
+int vcol_settings_json(const char *only, char **out, char *err, size_t errlen);      /* JSON of vcol_settings_show, for vcol_addon_free */
+/* is this part switched on ("utilities.git": git)? 0 or VU_E_PERM */
+int vcol_utility(const char *part, char *err, size_t errlen);
 /* May Vcol start this now (allowlist.json, denylist.json; _safe/addons/src/lists.rs has the names)? Everything that starts a program asks first. program: its file, NULL when it is not known. 0 or VU_E_ */
 int vcol_may_start(const char *name, const char *program, char *err, size_t errlen);
 /* vcol lists: what as in vcol_lists_change (utils/addons/addons.h) */

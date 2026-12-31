@@ -26,10 +26,11 @@ static void c_app_file(CApp *c, uint32_t folder, const char *name) {
     if (prog) c_put(&c->more, "2e76636f6c");                          /* .vcol */
 }
 static int c_app(CArgs *a) {
-    char err[512] = "", *own[17]; const int none = c_has(a, "no-browser"); CApp c = {c_has(a, "browser") || (isatty(1) && !none), c_has(a, "tab"), {NULL, 0, 0}};      /* a script that reads the address opens it itself */
+    const char *how = c_has(a, "no-browser") || c_has(a, "browser") || c_has(a, "tab") ? NULL : vcol_setting("app.opens"); if (!how) how = "";      /* settings.json: browser, tab or nothing */
+    char err[512] = "", *own[17]; const int none = c_has(a, "no-browser") || *how == 'n'; CApp c = {c_has(a, "browser") || (isatty(1) && !none), c_has(a, "tab") || *how == 't', {NULL, 0, 0}};      /* a script that reads the address opens it itself */
     uint32_t n = 0; WapServe s; int rc = CX_OK;
     memset(&s, 0, sizeof s);
-    if (isatty(1) && !none && !c_has(a, "browser") && !c_has(a, "tab") && !c_has(a, "port") && !c_has(a, "idle") && !c_has(a, "key") && !c_has(a, "master-file") && !c_has(a, "of")) {
+    if (isatty(1) && !none && !*how && !vcol_setting("app.port") && !vcol_setting("app.start") && !c_has(a, "browser") && !c_has(a, "tab") && !c_has(a, "port") && !c_has(a, "idle") && !c_has(a, "key") && !c_has(a, "master-file") && !c_has(a, "of")) {
         const char **path = (const char **)c_get((a->n + 1) * sizeof *path); for (uint32_t k = 0; k < a->n; k++) path[k] = c_path(a->pos[k]);
         path[a->n] = "."; const int gone = c_desk(path, a->n ? a->n : 1); free(path);
         if (!gone) { c_note("Vcol opens in a window of its own (--browser: in a browser instead)"); return CX_OK; }
@@ -44,10 +45,10 @@ static int c_app(CArgs *a) {
         if (at < n) free(own[n]); else n++;
         if (!dir) { const char *name = a->pos[k]; for (const char *q = name; *q; q++) if (*q == '/' || *q == '\\') name = q + 1; c_app_file(&c, at, name); }
     }
-    s.folder = (const char *const *)own; s.nfolder = n; s.stop = &c_stop; s.ready = c_app_ready; s.said = c_app_said; s.ctx = &c; s.idle_ms = (uint32_t)c_num(a, "idle", 0) * 1000;
+    s.folder = (const char *const *)own; s.nfolder = n; s.stop = &c_stop; s.ready = c_app_ready; s.said = c_app_said; s.ctx = &c; s.idle_ms = (uint32_t)c_num(a, "idle", (uint64_t)vcol_setting_num("app.idleSeconds", 0)) * 1000;
     if (c_num(a, "port", 0) > 65535) { free(c.more.p); while (n) free(own[--n]); return c_usage("--port: 1 to 65535"); }
-    s.port = (uint16_t)c_num(a, "port", 0);
-    static const char *const apps[] = {"databases", "hub", "archive", "files", "versions", "dataset"}; const char *of = c_opt(a, "of"); size_t w = 0;
+    s.port = (uint16_t)c_num(a, "port", (uint64_t)vcol_setting_num("app.port", 0));
+    static const char *const apps[] = {"databases", "hub", "archive", "files", "versions", "dataset"}; const char *of = c_has(a, "of") ? c_opt(a, "of") : vcol_setting("app.start"); size_t w = 0;
     while (of && w < sizeof apps / sizeof *apps && strcmp(of, apps[w])) w++;
     if (w == sizeof apps / sizeof *apps) { free(c.more.p); while (n) free(own[--n]); return c_usage("--of: databases, hub, archive, files, versions or dataset"); }
     s.of = w ? apps[w] : NULL;

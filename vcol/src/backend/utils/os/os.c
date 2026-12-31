@@ -94,6 +94,7 @@ int vos_dir(int kind, int make, char **out, char *err, size_t errlen) {
     *out = NULL;
     if (kind < 0 || kind >= VOS_DIRS) return vos_fail(err, errlen, VU_E_ARG, "no such kind of folder");
     char *d = sys_privileged() ? NULL : vos_env(vars[kind]);
+    if (!d && (kind == VOS_LOGS || kind == VOS_TMP)) { const char *s = sys_env(vars[kind]); if (s && vos_absolute(s)) d = v9_strdup(s); }      /* settings.json */
     if (!d) d = vos_usual(kind);
     if (!d) return vos_fail(err, errlen, VU_E_NOTFOUND, "no folder is known for this: set %s to a whole path", vars[kind]);
     int rc = make ? vos_make(d, err, errlen) : VU_OK;
@@ -415,7 +416,7 @@ static inline int map_file(const char *path, box_Map *m, char *err, size_t errle
 static inline void unmap(box_Map *m) { if (m->n) map_gone(m->copied, m->p, m->n); v9_close_fd(m->fd); }
 
 static int same_file(int fd, const char *path) { V9Stat a, b; return !v9_fstat(fd, &a) && !v9_stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev; }
-#define LOCK_MS 10000
+#define LOCK_MS ((uint32_t)sys_setting_num("database.waitSeconds", 10) * 1000u)
 #define LOCK_READ_MS 120000                                          /* readers of a database that cannot say which state they read, while something holds both of their files */
 static __thread int lock_given = -1;                                 /* the writers' lock of the file, when this thread has it already (vdb_begin) */
 static __thread const volatile int *lock_stop;                       /* a flag of the caller that ends the waiting when it is not 0 */
@@ -835,9 +836,15 @@ static void hst_due_wait(const char *path) {
 static __thread int hst_busy;                                         /* an entry is being written: the locks taken for it make none */
 static __thread int hst_own;                                          /* > 0: utils/history writes; nobody else changes a history */
 static int vcf_may(const char *path, int writes, char *err, size_t errlen);      /* utils/config/config.c: is the Config.vcol of this folder right? */
+/* settings.json, permissions.readOnly: asked by may_go for everything that is changed in a file, and by what makes or changes one without may_go. Copies and exports are no changes. 0 or VU_E_PERM */
+static int ro_is(const char *path, char *err, size_t errlen) {
+    if (hst_own || !sys_setting_on("permissions.readOnly", 0)) return 0;
+    box_fail(err, errlen, "%s: Vcol changes no file here: permissions.readOnly is true in settings.json", path); return VU_E_PERM;
+}
 static int may_go(const char *path, uint32_t need, char *err, size_t errlen) {
     static const char *const what[8] = {"reading", "changing it", "appending", "adding columns, tables or entries", "deleting", "updating", "keeping versions", "changing its partitions"};
     VHead k;
+    if (need & ~(uint32_t)VCOL_MAY_READ && ro_is(path, err, errlen)) return -1;
     if (!name_own && !(perm_look && need == VCOL_MAY_READ)) {        /* data that were called so before these names were kept: a package's name still allows reading */
         const int is = name_kind(path);
         if (is && (is == NAME_CONFIG || need & ~(uint32_t)VCOL_MAY_READ)) { name_says(is, path, err, errlen); return -1; }

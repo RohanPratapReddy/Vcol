@@ -1,0 +1,185 @@
+// Settings of Vcol. Change them here, or with: vcol settings set log.level info
+// A line that is missing counts as it stands here. Never in here: passwords and keys
+{
+  "version": 1,
+
+  /* How it looks: windows, pages, terminal */
+  // Colours of all windows, pages and of vcol tui; system: as the computer has it [system | light | dark]
+  "appearance.theme": "system",
+  // colorblind: without red against green; own: appearance.ownColors [standard | colorblind | own]
+  "appearance.colors": "standard",
+  // Colours of code, like {"command": "#7a3ff2"}: command, table, number, text, program, variable
+  "appearance.ownColors": {},
+  // Text of windows and pages [small | normal | large | largest]
+  "appearance.textSize": "normal",
+  // Commands and tables of windows and pages [small | normal | large | largest]
+  "appearance.codeSize": "normal",
+
+  /* vcol tui */
+  // vcol tui: none leaves the colours of the terminal as they are [all | none]
+  "terminal.colors": "all",
+  // ascii for old terminals and fonts [all | ascii]
+  "terminal.signs": "all",
+  // Lines between rows and columns [all | columns | none]
+  "terminal.tableLines": "all",
+  // Lines of the bar of keys at the bottom [all | two | one]
+  "terminal.keyBar": "all",
+  // ^Q or Ctrl+Q [short | full]
+  "terminal.keyNames": "short",
+  // Clicks and the wheel; false: the terminal marks and copies as usual
+  "terminal.mouse": true,
+  // The list on the left; auto: when there is room [auto | always | never]
+  "terminal.leftSide": "auto",
+  // What is allowed after the start: only looking, or changes after a question [look | ask]
+  "terminal.start": "look",
+  // So long a change made there can be taken back [30 days | 7 days | 90 days | for ever | not at all]
+  "terminal.oldValues": "30 days",
+  // Commands and files from before, also for the next time
+  "terminal.remember": true,
+  // h j k l move, as in vim
+  "terminal.viKeys": false,
+
+  /* What commands print */
+  // Colours in what commands print (--color) [auto | always | never]
+  "output.color": "auto",
+  // How rows look on a terminal (--grid, --json, --csv, --tsv). Scripts and pipes always get the same [auto | grid | json | csv | tsv]
+  "output.format": "auto",
+  // Do not cut long values in a table (--wide)
+  "output.wide": false,
+
+  /* The log of the program */
+  // What goes into the log of the program: this and everything worse [off | error | warn | info | debug | trace]
+  "log.level": "off",
+  // Another level for some parts, like {"wal": "trace", "sql": "off"}: core reader writer safe sign seal utils db wal sql doc key import export port log
+  "log.parts": {},
+  // screen: standard error [files | screen]
+  "log.to": "files",
+  // Whole path; empty: the folder of this account for logs
+  "log.folder": "",
+  // How a line of the files looks [json | text | logfmt]
+  "log.format": "json",
+  // Names of files, tables and columns only as a hash
+  "log.hideNames": false,
+  // Also the texts of errors. They can quote a value of a table
+  "log.errorTexts": false,
+  // Older files go; -1: never
+  "log.keepDays": 30,
+  // The oldest go; -1: any number
+  "log.maxFiles": 100,
+  // Then a new file begins; -1: never
+  "log.maxFileMb": 50,
+  // All together; the oldest go; -1: any size
+  "log.maxTotalMb": 1024,
+  // -1: never
+  "log.compressAfterDays": 1,
+  // A warning when it took longer, like {"commit": 200}: open open_safe read write append update commit wal_flush checkpoint fold statement import export
+  "log.slowMs": {},
+  // Folder for a report when the program breaks down, or "stderr"; empty: none
+  "log.crashReports": "",
+
+  /* A trail that can be proven */
+  // Every change, chained so that nothing can be taken out; empty: none
+  "audit.file": "",
+  // Who stands in it; empty: the user of the system
+  "audit.actor": "",
+
+  /* Log and history of single files */
+  // The log beside a file (vcol filelog FILE)
+  "fileLog.keepDays": 30,
+  // The oldest entries go
+  "fileLog.maxMb": 16,
+  // Every .vcol file that is changed gets a history (vcol history), not only those where it was switched on
+  "history.always": false,
+  // Of a new history; 0: any number
+  "history.maxEntries": 65536,
+
+  /* Databases: when what waits goes into the file, and how */
+  // What waits in FILE.wal goes into the file when it is so large. Larger: commits get slower
+  "database.checkpointMb": 4,
+  // .. or after so many commits
+  "database.checkpointCommits": 1000,
+  // .. or after so long, while a program has the file open; 0: only by size and number
+  "database.checkpointSeconds": 0,
+  // normal: faster with a WAL, but a power cut may take the last commits [full | normal]
+  "database.durability": "full",
+  // So long a change waits for others that write
+  "database.waitSeconds": 10,
+  // Old values leave the file when nobody wrote for so long; 0: 2 seconds, and more for a large file
+  "database.idleSeconds": 0,
+  // One command may use so much
+  "database.memoryMb": 256,
+
+  /* Saving by itself */
+  // Changes that wait in memory are saved by themselves; a file can have times of its own (vcol autosave)
+  "autosave.on": true,
+  // So long after the last change; 1000 is the least; 0: not by this
+  "autosave.afterMs": 1000,
+  // Also while the work goes on; 0: not by this
+  "autosave.everyMs": 5000,
+
+  /* Versions */
+  // A change keeps what it deletes or replaces, as with --keep or --keep-days
+  "versions.keepOldValues": false,
+  // .. for so long; 0: for ever
+  "versions.keepDays": 30,
+  // Who stands in new versions (vcol ver)
+  "versions.author": "",
+  // Of new families: after so many differences in a row a version is stored whole
+  "versions.maxDiffs": 16,
+  // .. and when a difference is larger than this part of the whole
+  "versions.maxPercent": 50,
+  // vcol ver FILE clean leaves what is younger
+  "versions.cleanDays": 30,
+  // Private copies for git and code that nobody used so long go
+  "versions.copiesDays": 30,
+
+  /* vcol app */
+  // vcol app: a window of its own, the browser as a window, a normal tab, or only the address [window | browser | tab | nothing]
+  "app.opens": "window",
+  // Which app comes first (--of) [databases | hub | archive | files | versions | dataset]
+  "app.start": "databases",
+  // 0: any free one
+  "app.port": 0,
+  // It ends so long after the last page has gone
+  "app.idleSeconds": 30,
+
+  /* What is allowed, and what is asked */
+  // never: no question before data are deleted or replaced, as with --yes. What lets a program start is always asked [ask | never]
+  "permissions.confirm": "ask",
+  // Vcol changes no .vcol file and makes none, except copies, backups and exports
+  "permissions.readOnly": false,
+  // false: every file is read as one from somebody else: slower, with less memory
+  "permissions.trustFiles": true,
+
+  /* Parts that can be switched off. false: it does not start, also not from a page */
+  // vcol app
+  "utilities.app": true,
+  // vcol tui, also inside of vcol app
+  "utilities.terminal": true,
+  // vcol net: servers, and other computers
+  "utilities.network": true,
+  // LibreOffice, when you linked it
+  "utilities.office": true,
+  // ffmpeg, when you linked it
+  "utilities.media": true,
+  // git, when you linked it
+  "utilities.git": true,
+  // vcol dev: compilers that you linked
+  "utilities.code": true,
+  // Add-ons that you added
+  "utilities.addons": true,
+  // File systems as a folder of this computer
+  "utilities.mount": true,
+
+  /* The computer */
+  // 0: as many as there are processors
+  "runtime.threads": 0,
+  // Most memory that one block of a file may ask for; 0: as Vcol has it
+  "runtime.memoryMb": 0,
+  // false: files are read, not mapped into memory
+  "runtime.mapFiles": true,
+  // Instructions of the processor, plain, sse2, avx2, avx512 or neon; empty: the best there are
+  "runtime.kernels": "",
+  // Whole path of a folder for what is only needed for a moment; empty: that of the system
+  "runtime.scratchFolder": ""
+}

@@ -4,7 +4,6 @@
 #include "../addons/addons.h"
 
 static const char *const vst_files[] = {"settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json"};
-static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json; the others come from the port */
 static const char vst_named[] = "settings-at";                        /* in the account's folder: the one that vcol setup has made */
 
 /* may it be taken? NULL: yes; else why not. A folder that others can change could hold an addon.json that starts their programs */
@@ -145,7 +144,7 @@ int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen
             if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, "addon.json", dir, &m, err, errlen)) && !m && vcol_addon_json_make(dir, &m, err, errlen)) rc = VU_E_IO;
         } else if (k == 2) { if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_commands_make(dir, &m, err, errlen)) rc = VU_E_IO;
         } else if (k > 2) { if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_lists_make(dir, k == 4, &m, err, errlen)) rc = VU_E_IO; }
-        else rc = vst_make_file(dir, vst_files[k], vst_empty, &m, err, errlen);
+        else if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_settings_change(dir, 5, 0, NULL, &m, err, errlen)) rc = VU_E_IO;
         WJBuf *b = m ? &made : &kept; if (b->n > 1) vu_s(b, ","); vu_f(b, "\"%s\"", vst_files[k]);
     }
     vu_s(&made, "]"); vu_s(&kept, "]");
@@ -174,7 +173,20 @@ done:
 
 /* ---- allowlist.json, denylist.json. A program that runs with the rights of somebody else, or for an account without a folder, has only the lists that Vcol came with */
 static void vst_two(char **dir, char **own) { char e[300]; *dir = *own = NULL; if (sys_privileged()) return; if (vst_find(0, dir, NULL, NULL, e, sizeof e)) *dir = NULL; if (vos_dir(VOS_CONFIG, 0, own, e, sizeof e)) *own = NULL; }
+/* settings.json, "utilities": parts that are switched off. NULL: this one belongs to none */
+static const char *vst_part(const char *name) {
+    static const char *const w[][2] = {{"libreoffice", "office"}, {"ffmpeg", "media"}, {"git", "git"}, {"mount", "mount"}, {"tui", "terminal"}, {"terminal", "terminal"}, {"desktop", "app"}};
+    if (!strncmp(name, "addon:", 6)) return "addons";
+    if (!strncmp(name, "dev:", 4)) return "code";
+    for (size_t k = 0; k < sizeof w / sizeof *w; k++) if (!strcmp(name, w[k][0])) return w[k][1];
+    return NULL;
+}
+int vcol_utility(const char *part, char *err, size_t errlen) {
+    char key[64]; snprintf(key, sizeof key, "utilities.%s", part);
+    return sys_setting_on(key, 1) ? VU_OK : vu_fail(err, errlen, VU_E_PERM, "this is switched off: %s is false in settings.json (vcol settings set %s true)", key, key);
+}
 int vcol_may_start(const char *name, const char *program, char *err, size_t errlen) {
+    const char *part = name ? vst_part(name) : NULL; const int off = part ? vcol_utility(part, err, errlen) : VU_OK; if (off) return off;
     char *dir, *own; vst_two(&dir, &own);
     const int why = vcol_lists_may(dir, own, name, program, err, errlen);
     free(dir); free(own); return why ? VU_E_PERM : VU_OK;
@@ -190,6 +202,31 @@ int vcol_settings_lists(char **out, char *err, size_t errlen) {
     const int rc = vcol_addons_code(vcol_lists_show(dir, own, out, err, errlen));
     free(dir); free(own); return rc;
 }
+
+/* ---- settings.json. Read when the program starts, and again when it has changed the file itself. What was read before stays: other threads may hold its texts */
+static VcolSettings *vst_now;
+static const char *vst_ask(int var, const char *name) { return vcol_settings_text(__atomic_load_n(&vst_now, __ATOMIC_ACQUIRE), var, name); }
+int vcol_settings_start(char *err, size_t errlen) {
+    char *dir, *own; VcolSettings *b = NULL; const int in = vlog_inside; vlog_inside = 1;      /* the log asks for its settings: it begins behind this */
+    vst_two(&dir, &own); const int rc = vcol_addons_code(vcol_settings_open(dir, &b, err, errlen)); vlog_inside = in;
+    free(dir); free(own); if (rc) return rc;
+    __atomic_store_n(&vst_now, b, __ATOMIC_RELEASE); sys_settings_from(vst_ask); return VU_OK;
+}
+int vcol_settings_loaded(void) { return __atomic_load_n(&vst_now, __ATOMIC_ACQUIRE) != NULL; }
+int vcol_settings_put(int what, uint32_t n, const char *const *w, int *changed, char *err, size_t errlen) {
+    char *dir = NULL; int rc = vst_find(1, &dir, NULL, NULL, err, errlen); *changed = 0;
+    if (!rc) rc = vcol_addons_code(vcol_settings_change(dir, what, n, w, changed, err, errlen));
+    if (!rc) rc = vcol_settings_start(err, errlen);
+    free(dir); return rc;
+}
+int vcol_settings_json(const char *only, char **out, char *err, size_t errlen) {
+    *out = NULL; if (!vcol_settings_loaded()) { const int rc = vcol_settings_start(err, errlen); if (rc) return rc; }
+    return vcol_addons_code(vcol_settings_show(__atomic_load_n(&vst_now, __ATOMIC_ACQUIRE), only ? only : "", out, err, errlen));
+}
+const char *vcol_setting(const char *key) { return sys_setting(key); }
+const char *vcol_setting_var(const char *name) { return sys_env(name); }
+int64_t vcol_setting_num(const char *key, int64_t none) { return sys_setting_num(key, none); }
+int vcol_setting_on(const char *key, int none) { return sys_setting_on(key, none); }
 
 /* ---- commands.json. Read once, when the program starts; from then on it is only looked at, so every thread may ask */
 static VcolBook *vst_book;

@@ -13,8 +13,8 @@ static void c_known(WJBuf *b) {                                       /* a line 
     c_put(b, "\ndataset list read add remove compact vacuum files\nver"); for (size_t k = 0; k < VV_NCMD; k++) { c_put(b, " "); c_put(b, vv_cmds[k].name); }
     c_put(b, "\narchive list pack unpack find grep cat put rm mv info test clean repack\n"); wjb_put(b, "", 1); b->n--;
 }
-static int c_always(const char *s) { static const char *const w[] = {"commands", "help", "version", "completion", "setup", "lists"}; for (size_t k = 0; k < sizeof w / sizeof *w; k++) if (!strcmp(w[k], s)) return 1; return 0; }
-static void c_commands_start(void) { if (vcol_commands_start(c_book_bad, sizeof c_book_bad) && !*c_book_bad) snprintf(c_book_bad, sizeof c_book_bad, "commands.json cannot be read"); }
+static int c_always(const char *s) { static const char *const w[] = {"commands", "help", "version", "completion", "setup", "lists", "settings"}; for (size_t k = 0; k < sizeof w / sizeof *w; k++) if (!strcmp(w[k], s)) return 1; return 0; }
+static void c_commands_start(void) { if (vcol_settings_start(c_set_bad, sizeof c_set_bad) && !*c_set_bad) snprintf(c_set_bad, sizeof c_set_bad, "settings.json cannot be read"); if (c_tty(stderr)) c_settings_wrong(); if (vcol_commands_start(c_book_bad, sizeof c_book_bad) && !*c_book_bad) snprintf(c_book_bad, sizeof c_book_bad, "commands.json cannot be read"); }
 static int c_use_of(const char *cmd) { for (int k = VCMD_FS; k < VCMD_USES; k++) if (!strcmp(c_uses[k], cmd)) return k; return 0; }
 
 /* may it run? In rm FILE and db FILE drop the word behind the file says what is done, in users add the first one does */
@@ -23,10 +23,13 @@ static int c_held(const CArgs *a) {
     const uint32_t at = !strncmp(a->cmd->use, "FILE", 4) || !strncmp(a->cmd->use, "FOLDER", 6);
     const char *w[2] = {a->cmd->name, a->n > at ? a->pos[at] : NULL}; const int use = c_use_of(a->cmd->name);
     if (c_always(w[0])) return CX_OK;
+    static const char *const part[][2] = {{"app", "app"}, {"icon", "app"}, {"tui", "terminal"}, {"net", "network"}, {"dev", "code"}, {"mount", "mount"}};
+    if (*c_set_bad) return c_say(VU_E_PERM, "%s. Until that is repaired nobody knows what is switched off, so only vcol settings, commands, help, lists, setup and version work", c_set_bad);
+    for (size_t k = 0; k < sizeof part / sizeof *part; k++) if (!strcmp(part[k][0], w[0]) && (rc = vcol_utility(part[k][1], err, sizeof err))) return c_say(rc, "%s", err);
     if (*c_book_bad) return c_say(VU_E_PERM, "%s. Until that is repaired nobody knows what is frozen, so only vcol commands, help, lists, setup and version work", c_book_bad);
     if ((rc = vcol_command_may(VCMD_VCOL, w[1] ? 2 : 1, w, &ask, err, sizeof err))) return c_say(rc, "%s", err);
     if (use) { const char *const v[1] = {w[1] ? w[1] : "list"}; if ((w[1] || use != VCMD_VER) && (rc = vcol_command_may(use, 1, v, &more, err, sizeof err))) return c_say(rc, "%s", err); }
-    return (ask || more) && !c_sure("vcol %s%s%s", w[0], use && w[1] ? " " : "", use && w[1] ? w[1] : "") ? CX_NONE : CX_OK;
+    return (ask || more) && !c_sure_own("vcol %s%s%s", w[0], use && w[1] ? " " : "", use && w[1] ? w[1] : "") ? CX_NONE : CX_OK;
 }
 static char *c_steps_text(const WJDoc *j, int64_t l, int lang) {      /* for people: the steps in one line */
     WJBuf b = {NULL, 0, 0}; uint64_t s = (uint64_t)l + 1;
@@ -39,7 +42,7 @@ static int c_steps(const char *name, char *plan, int use, const char *file) {
     const int64_t x = wj_parse(&j, (const uint8_t *)plan, strlen(plan)), l = x < 0 ? -1 : c_member(&j, x, "steps"), ask = c_member(&j, x, "ask"), go = c_member(&j, x, "keep_going"), yes = c_member(&j, x, "yes");
     char *note = c_member_text(&j, x, "note"); const int all = c_st->yes_all, step = vcol_command_step(0); const uint64_t n = l < 0 ? 0 : j.node[l].n;
     c_name = name; c_yes = c_st->yes_all = all || (yes >= 0 && j.node[yes].t == WJ_TRUE);
-    if (ask >= 0 && j.node[ask].t == WJ_TRUE) { char *t = c_steps_text(&j, l, 0); if (!c_sure("vcol %s%s%s: %s", name, note && *note ? ", " : "", note ? note : "", t)) rc = CX_NONE; free(t); }
+    if (ask >= 0 && j.node[ask].t == WJ_TRUE) { char *t = c_steps_text(&j, l, 0); if (!c_sure_own("vcol %s%s%s: %s", name, note && *note ? ", " : "", note ? note : "", t)) rc = CX_NONE; free(t); }
     if (!rc) {
         uint64_t s = (uint64_t)l + 1; (void)vcol_command_step(1);
         for (uint64_t k = 0; k < n && !c_stop && (!rc || (go >= 0 && j.node[go].t == WJ_TRUE)); k++, s = wj_next(&j, s)) {
@@ -180,11 +183,11 @@ static int c_commands(CArgs *a) {
         }
         c_put(&run, text ? "]" : "]]"); wjb_put(&run, "", 1);
         const CCmd *over = u ? NULL : c_cmd(name); if (over) snprintf(line, sizeof line, "vcol %s then no longer means what Vcol means by it, but the new command; also in your scripts.", over->name);
-        if (over && !c_always(name) && !c_sure("%s", line)) { free(run.p); return CX_NONE; }
+        if (over && !c_always(name) && !c_sure_own("%s", line)) { free(run.p); return CX_NONE; }
     }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
-    if (w[k].ask) { snprintf(line, sizeof line, w[k].ask, name); if (!c_sure("%s", line)) return CX_NONE; }
+    if (w[k].ask) { snprintf(line, sizeof line, w[k].ask, name); if (!c_sure_own("%s", line)) return CX_NONE; }
     c_known(&known);
     rc = vcol_command_set(w[k].what, w[k].names ? u ? use : "vcol" : use ? use : "", name, note, (const char *)run.p, c_has(a, "keep-going"), (const char *)known.p, &changed, err, sizeof err);
     free(known.p); free(run.p); if (rc) return c_say(rc, "%s", err);

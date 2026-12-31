@@ -606,7 +606,7 @@ static int c_mount(CArgs *a) {
         vfs_close(f.v, f.err, sizeof f.err);
         if (rc) return rc;
     }
-    if (o.allow_other && !c_sure("Every user of this computer will be able to do in %s whatever %s may do.", a->pos[1], user ? user : "the administrator of this file system")) return CX_NONE;
+    if (o.allow_other && !c_sure_own("Every user of this computer will be able to do in %s whatever %s may do.", a->pos[1], user ? user : "the administrator of this file system")) return CX_NONE;
     c_stoppable = 1;
     r = vfs_mount(file, a->pos[1], &o, &c_stop, c_mount_ready, (void *)(uintptr_t)a->pos[1], f.err, sizeof f.err);
     c_stoppable = 0;

@@ -26,7 +26,7 @@ static int td_any(VReg *r) {
     return 0;
 }
 /* ---- the task. All of it is under td_mu, which is never held while a file is touched */
-typedef struct TdFile { char *file; uint32_t refs, tries; int waits, running, busy, soon, wanted, no_companion, leased; double due; struct TdFile *next; } TdFile;
+typedef struct TdFile { double fold; char *file; uint32_t refs, tries; int waits, running, busy, soon, wanted, no_companion, leased; double due; struct TdFile *next; } TdFile;
 static TdFile *td_all;
 static pthread_mutex_t td_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t td_cv = PTHREAD_COND_INITIALIZER;
@@ -43,44 +43,51 @@ static int td_gate(void *ctx, int on) {
     VCOL_UNLOCK(&td_mu);
     return no;
 }
-static int td_run(TdFile *f, const char *file, int no_companion, int leased) {      /* -> 0: nothing waits any more */
+static int td_run(TdFile *f, const char *file, int no_companion, int leased, int clean, int fold) {      /* clean: old values go; fold: what is in the WAL goes into the file. -> 0: nothing waits any more */
     char e[300]; W5Lock l; V9Stat st;
     if (v9_stat(file, &st) || vrep_may_write(file, NULL, 0)) return 0;      /* it was removed: no lock file for it */
     vt_code = 0; vt_wait_ms = 1; vt_no_companion = no_companion; vt_leased = leased;
-    int rc = cln_apart(file, 1, td_gate, f, e, sizeof e);
+    int rc = clean ? cln_apart(file, 1, td_gate, f, e, sizeof e) : 0;
     vt_wait_ms = 1;
     if (!rc) rc = td_gate(f, 1);
     if (!rc) {
         cln_small = 1;
         rc = vt_enter(file, &l, e, sizeof e);
-        if (!rc) rc = vt_leave(&l, cln_tables(e, sizeof e), e, sizeof e);
+        if (!rc) {
+            VTx *x = vt_tx; int no = clean ? cln_tables(e, sizeof e) : 0;
+            if (!no && fold && x->r->walfd >= 0 && x->r->wal_txn > x->r->wal_first && !x->touched) { x->moves = 1; no = vt_to_file(x, e, sizeof e); }      /* as vdb_checkpoint */
+            rc = vt_leave(&l, no, e, sizeof e);
+        }
         cln_small = 0;
         td_gate(f, 0);
     }
     vt_wait_ms = 0; vt_no_companion = 0; vt_leased = 0; vt_code = 0;
     return rc;
 }
+static double td_when(const TdFile *f) { return f->waits && (f->fold <= 0 || f->due < f->fold) ? f->due : f->fold; }      /* one of them is there */
 static int64_t td_step(void *none, char *err, size_t errlen) {       /* one look, one file at most */
     (void)none; (void)err; (void)errlen;
     if (wk_stopped()) return 0;
     VCOL_LOCK(&td_mu, "old values");
     TdFile *f = NULL;
-    for (TdFile *g = td_all; g; g = g->next) if (g->waits && (!f || g->due < f->due)) f = g;
+    for (TdFile *g = td_all; g; g = g->next) if ((g->waits || g->fold > 0) && (!f || td_when(g) < td_when(f))) f = g;
     const double now = mono_now();
-    if (f && f->due <= now && f->wanted) f->due = now + 0.1;         /* somebody is about to write */
-    if (!f || f->due > now) {
-        const double left = f ? f->due - now : 3600;
+    if (f && td_when(f) <= now && f->wanted) { if (f->waits && f->due <= now) f->due = now + 0.1; if (f->fold > 0 && f->fold <= now) f->fold = now + 0.1; }      /* somebody is about to write */
+    if (!f || td_when(f) > now) {
+        const double left = f ? td_when(f) - now : 3600;
         const int64_t rc = wk_later(left > 3600 ? 3600000 : (uint32_t)(left * 1000) + 1);
         VCOL_UNLOCK(&td_mu);
         return rc;
     }
-    f->running = 1; f->waits = f->soon = 0;                          /* f stays while it is running: td_drop waits */
+    const int clean = f->waits && f->due <= now, fold = f->fold > 0 && f->fold <= now;
+    f->running = 1; if (clean) f->waits = f->soon = 0; if (fold) f->fold = 0;      /* f stays while it is running: td_drop waits */
     int no_companion = f->no_companion, leased = f->leased;          /* others may set them as soon as the lock is gone; the name never changes */
     VCOL_UNLOCK(&td_mu);
-    int rc = td_run(f, f->file, no_companion, leased);
+    int rc = td_run(f, f->file, no_companion, leased, clean, fold);
     VCOL_LOCK(&td_mu, "old values");
     f->running = 0;
-    if (!rc) f->tries = 0;
+    if (rc && fold && f->fold <= 0) f->fold = mono_now() + 1;
+    if (!clean) {} else if (!rc) f->tries = 0;
     else if (++f->tries < 12) { f->waits = 1; f->due = mono_now() + 0.25 * (double)(1u << (f->tries < 8 ? f->tries : 8)); }      /* others write: later. After that closing has to do it */
     pthread_cond_broadcast(&td_cv);
     VCOL_UNLOCK(&td_mu);
@@ -119,7 +126,8 @@ static void td_watch(void) {
 /* a change by this handle is done. old: it left old values */
 static void td_note(Vdb *d, int old, uint64_t size) {
     d->wrote = 1;
-    if (d->o.idle_ms == UINT32_MAX || (!old && !d->idle)) return;
+    const int64_t every = td_wal_left ? sys_setting_num("database.checkpointSeconds", 0) : 0; td_wal_left = 0;
+    if (d->o.idle_ms == UINT32_MAX || (!old && !d->idle && !every)) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, td_watch);
     /* the larger the file, the longer a rewrite may take, and the longer nobody must have written: 1 ms for 4 KiB */
@@ -135,6 +143,7 @@ static void td_note(Vdb *d, int old, uint64_t size) {
     f->waits |= old;
     if (old_many) { f->soon = 1; f->due = mono_now(); } else if (!f->soon) f->due = mono_now() + wait;      /* a file that is never quiet has its turn too */
     old_many = 0;
+    if (every && f->fold <= 0) f->fold = mono_now() + (double)every;
     while (td_state == 2) VCOL_COND_WAIT(&td_cv, &td_mu);
     if (td_state) wk_kick(td_task);
     else { TD_SET(1); if (td_start()) TD_SET(0); }                   /* no thread to be had, or the program ends: closing does it */

@@ -148,6 +148,7 @@ int vvr_kind(const Vvr *v) { return v->kind; }
 typedef struct { Vvr *v; PlkLog l; WJBuf t; uint64_t t0, f, ver, b, lab, c; int open; } VvrRec;      /* f ..: bytes of the sections after what is in l */
 /* the writer's handle takes the place of v->p until vvr_rec_end: rows must be looked up again behind this */
 static int vvr_rec_begin(Vvr *v, VvrRec *r, char *err, size_t errlen) {
+    { const int no = ro_is(v->lku, err, errlen); if (no) return no; }
     memset(r, 0, sizeof *r);
     Vvl *p = NULL;
     const int rc = vvl_open(v->lku, 1, &p, err, errlen);
@@ -468,6 +469,7 @@ static int vvr_whole(const char *path, char *err, size_t errlen) {
     return vfs_beside(path) ? vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s: a file system with data files beside it (%s.data) cannot have versions as files yet: they would not hold what lies there. It keeps versions of its files itself: vcol fs FILE keep N", path, path) : VU_OK;
 }
 int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t errlen) {
+    { const int no = path ? ro_is(path, err, errlen) : 0; if (no) return no; }
     VU_ERR;
     static const VvrInit none = {.ecc = UINT32_MAX};
     if (!o) o = &none;
@@ -535,7 +537,7 @@ int vvr_init(const char *path, const VvrInit *o, Vvr **out, char *err, size_t er
         VvlBase w;
         memset(&w, 0, sizeof w);
         memcpy(w.family, id.family, 16);
-        w.next_version = 2; w.most_diffs = o->most_diffs ? o->most_diffs : 16; w.most_percent = o->most_percent ? o->most_percent : 50; w.ecc = o->ecc == UINT32_MAX ? 50 : o->ecc;
+        w.next_version = 2; w.most_diffs = o->most_diffs ? o->most_diffs : (uint32_t)sys_setting_num("versions.maxDiffs", 16); w.most_percent = o->most_percent ? o->most_percent : (uint32_t)sys_setting_num("versions.maxPercent", 50); w.ecc = o->ecc == UINT32_MAX ? 50 : o->ecc;
         w.files = f; w.nfiles = 2; w.versions = &x; w.nversions = 1; w.branches = &b; w.nbranches = 1; w.texts = (const uint8_t *)t.p; w.ntexts = t.n;
         rc = vvl_write(lku, &w, err, errlen);
     }

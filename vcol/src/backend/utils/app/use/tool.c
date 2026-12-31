@@ -102,6 +102,35 @@ static int wt_sign(const WuAsk *q, const char *path, const char *other, WJBuf *o
     free(rel); if (pw) { OPENSSL_cleanse(pw, strlen(pw)); free(pw); }
     free(key); return rc;
 }
+/* settings.json: {"do":"show"[,"only"]} -> {"settings":[..],"wrong":[..]} as vcol_settings_show says; {"do":"set","set":{"appearance.theme":"dark", "terminal.mouse":null}}: null is the default -> {"changed"}.
+ * A page changes only how things look; what is allowed, kept or logged is changed with vcol settings or in the file. With users the file belongs to the account of the service: only who may manage them changes it */
+static int wu_settings(WuAsk *q, WJBuf *out) {
+    static const char *const mine[] = {"appearance.", "terminal."}; const int boss = !q->a->o->users || q->manage; int rc = VU_OK;
+    if (wu_is(q, "show")) {
+        char *only = wu_text(q, "only"), *j = NULL;
+        if (!boss && (!only || strncmp(only, "appearance", 10))) { free(only); only = vu_dup("appearance", 10); }
+        if (!(rc = vcol_settings_json(only, &j, WU_ERR(q)))) vu_s(out, j);
+        vcol_addon_free(j); free(only); return rc;
+    }
+    if (!wu_is(q, "set")) return wu_unknown(q);
+    if (!boss) return vu_fail(WU_ERR(q), VU_E_PERM, "the settings belong to the account of this service: only who may manage the users changes them");
+    const int64_t x = ov_get(&q->d, q->x, "set"); if (x < 0 || q->d.node[x].t != WJ_OBJ || !q->d.node[x].n || q->d.node[x].n > 64) return vu_fail(WU_ERR(q), VU_E_ARG, "'set' has to be an object with names of settings");
+    char *w[128] = {0}, *back[64] = {0}; uint32_t n = 0, nb = 0; int one = 0, two = 0; uint64_t at = (uint64_t)x + 1; const uint64_t end = wj_next(&q->d, (uint64_t)x);
+    while (at < end && !rc && n < 128 && nb < 64) {
+        const uint64_t v = wj_next(&q->d, at); char *k = vj_dup(&q->d, (int64_t)at); int ok = 0;
+        for (int z = 0; k && z < 2; z++) ok |= !strncmp(k, mine[z], strlen(mine[z]));
+        if (!ok) { rc = vu_fail(WU_ERR(q), VU_E_PERM, "'%.60s' is not changed from a page: vcol settings set does it", k ? k : ""); free(k); }
+        else if (q->d.node[v].t == WJ_NULL) back[nb++] = k;
+        else { WJBuf t = {NULL, 0, 0}; w[n++] = k; if (!(w[n] = vj_dup(&q->d, (int64_t)v))) { wj_dump(&q->d, v, 0, &t); wjb_put(&t, "", 1); w[n] = (char *)t.p; } n++; }
+        at = wj_next(&q->d, v);
+    }
+    if (!rc && n) rc = vcol_settings_put(1, n, (const char *const *)w, &one, WU_ERR(q));
+    if (!rc && nb) rc = vcol_settings_put(2, nb, (const char *const *)back, &two, WU_ERR(q));
+    for (uint32_t k = 0; k < n; k++) free(w[k]);
+    for (uint32_t k = 0; k < nb; k++) free(back[k]);
+    if (!rc) vu_f(out, "{\"changed\":%d}", one + two);
+    return rc;
+}
 static int wu_tool(WuAsk *q, WJBuf *out) {
     const WuTool *t = wt_of(q->of, q->what); char *path = NULL, *other = NULL; int rc = VU_OK; if (wu_is(q, "can")) { wt_can(q->of, out); return VU_OK; }
     if (!t) return wu_unknown(q);

@@ -62,7 +62,7 @@ static int c_start_lists(CArgs *a) {
     if (note && w[k].what != 1 && w[k].what != 3) return c_usage("--note goes with allow and deny");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
-    if (w[k].ask) { snprintf(line, sizeof line, w[k].ask, name); if (!c_sure("%s", line)) return CX_NONE; }
+    if (w[k].ask) { snprintf(line, sizeof line, w[k].ask, name); if (!c_sure_own("%s", line)) return CX_NONE; }
     const int rc = vcol_settings_list(w[k].what, name, note, &changed, err, sizeof err); if (rc) return c_say(rc, "%s", err);
     snprintf(line, sizeof line, changed ? w[k].did : w[k].was, name); c_note("%s", line);
 #pragma GCC diagnostic pop

@@ -24,9 +24,10 @@ typedef int vdb_part_of_vcol_c;
 #define VWL_REC 32u
 #define VWL_SEG 32u                                                  /* before the image of a segment record */
 #define VWL_TAB 40u                                                  /* per changed table in a commit record */
-#define VWL_MAX_BYTES (4ull << 20)                                   /* every commit reads the WAL first: with 16 MiB one of 2000 rows took nearly twice as long */
+#define VWL_MAX_BYTES ((uint64_t)sys_setting_num("database.checkpointMb", 4) << 20)                                   /* every commit reads the WAL first: with 16 MiB one of 2000 rows took nearly twice as long */
 #define VWL_ONE_READ (16ull << 20)
-#define VWL_MAX_TXN 1000u
+#define VD_MEMORY ((uint64_t)sys_setting_num("database.memoryMb", 256) << 20)      /* of one command */
+#define VWL_MAX_TXN ((uint64_t)sys_setting_num("database.checkpointCommits", 1000))
 #define VWL_SMALL (1ull << 20)                                       /* larger changes go straight to the file */
 
 typedef struct { uint64_t off; uint32_t n, crc; int dirty; } VrPage;
@@ -1468,6 +1469,7 @@ static int vt_tidy(VTx *x, char *err, size_t errlen) {
 int vhs_is(const char *path);                                         /* utils/history/history.c */
 static int team_joins(VTx *x);
 static int team_join(VTx *x, char *err, size_t errlen);
+static __thread int td_wal_left;                                      /* the last commit of this thread stands in the WAL: db/tidy.c moves it when database.checkpointSeconds are over */
 static int vt_publish_as(VTx *x, int close_wal, char *err, size_t errlen) {
     VReg *r = x->r;
     int rc = x->failed ? vu_fail(err, errlen, VU_E_OTHER, "an earlier step of this change failed") : vt_references(x, err, errlen), done = 0;
@@ -1507,7 +1509,7 @@ static int vt_publish_as(VTx *x, int close_wal, char *err, size_t errlen) {
         for (uint32_t k = 0; k < r->ndb; k++) { r->db[k].bumped = 0; for (uint32_t q = 0; q < r->db[k].nt; q++) r->db[k].t[q].staged = r->db[k].t[q].bumped = 0; }
         x->touched = 0; done = 1; if (!x->moves) x->told = 1;        /* it is a commit now, whatever becomes of the rest */
         vt_counted(x, 1);
-        if (r->wal_end < VWL_MAX_BYTES && r->wal_txn - r->wal_first < VWL_MAX_TXN && !close_wal) return VU_OK;
+        if (r->wal_end < VWL_MAX_BYTES && r->wal_txn - r->wal_first < VWL_MAX_TXN && !close_wal) { td_wal_left = 1; return VU_OK; }
     }
     vcol_timer clock = {0, VCOL_OP_CHECKPOINT};
     if (r->walfd >= 0) clock = vlog_clock(VCOL_OP_CHECKPOINT);
@@ -3756,7 +3758,7 @@ static int vdb_init_head(const char *path, const char *database, const VHead *k,
     VLOG_DONE(c_, rc_, path, 0);
     return rc_;
 }
-int vdb_init(const char *path, const char *database, char *err, size_t errlen) { return vdb_init_head(path, database, NULL, err, errlen); }
+int vdb_init(const char *path, const char *database, char *err, size_t errlen) { const int no = path ? ro_is(path, err, errlen) : 0; return no ? no : vdb_init_head(path, database, NULL, err, errlen); }
 int vdb_init_stamped(const char *path, const char *database, const W5Stamp *stamp, char *err, size_t errlen) {
     if (!stamp || !hdr_id_ok(stamp->id, VCOL_KIND_DB)) return vu_fail(err, errlen, VU_E_ARG, "a damaged partition id, or not that of a database file");
     const VHead k = hdr_set_new(VCOL_F_PARTITION, 0, stamp->id);
@@ -3795,6 +3797,8 @@ static int vdb_open_go(const char *path, const VdbOpt *o, Vdb **out, char *err, 
     Vdb *d = (Vdb *)edit_xcalloc(sizeof *d);
     d->file = v9_strdup(path); d->mutex = d->rowfd = -1; d->pid = v9_getpid();
     if (o) d->o = *o;
+    if (sys_setting("database.durability")) d->o.durability = VDB_NORMAL;      /* it has only two words */
+    if (!d->o.idle_ms) d->o.idle_ms = (uint32_t)sys_setting_num("database.idleSeconds", 0) * 1000u;
     if (r->plain) d->o.read_only = d->plain = 1;
     for (uint32_t k = 0; k < r->ndb && !rc; k++) if (!(rc = vr_db_in(r, &r->db[k], err, errlen)) && (r->ndb == 1 || !strcmp(r->db[k].name, "main"))) d->use = v9_strdup(r->db[k].name);
     vr_free(r);

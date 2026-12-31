@@ -216,6 +216,7 @@ static int fsk_ext(Vfs *v, const char *name, uint32_t len, uint64_t *id, char *e
 /* ================================================================ opening */
 
 int vfs_make(const char *file, int mode, uint64_t perm, char *err, size_t errlen) {
+    { const int no = file ? ro_is(file, err, errlen) : 0; if (no) return no; }
     VU_ERR;
     if (!file || mode < VFS_LINUX || mode > VFS_MASK16) return FST_ARG("invalid argument");
     if (!perm) perm = fsp_usual(mode, VFS_FOLDER); else if (mode == VFS_LINUX && !(perm & FSP_IFMT)) perm |= FSP_IFDIR;

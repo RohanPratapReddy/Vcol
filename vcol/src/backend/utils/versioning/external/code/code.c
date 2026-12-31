@@ -7,7 +7,7 @@
 #endif
 #define LGX_FILES_MOST 500000u                                        /* files of a folder, */
 #define LGX_BYTES_MOST (16ull << 30)                                  /* and their bytes */
-#define LGX_OLD_MS (30 * 86400000ll)                                  /* a copy that nobody used goes after so long */
+#define LGX_OLD_MS (sys_setting_num("versions.copiesDays", 30) * 86400000ll)                                  /* a copy that nobody used goes after so long */
 #define LGX_FAR 2                                                     /* so many runs for others at the same time */
 #include "kinds.c"
 #include "config.c"
@@ -309,7 +309,7 @@ static char **lgx_env(Lgx *l, const LgxDo *d) {
     for (size_t k = 0; k < sizeof homes / sizeof *homes; k++) lgx_env_set(&e, &n, homes[k], xtn_plain(home));
     for (size_t k = 0; k < sizeof temps / sizeof *temps; k++) lgx_env_set(&e, &n, temps[k], xtn_plain(tmp));
     for (size_t k = 0; k < sizeof set / sizeof *set; k++) lgx_env_set(&e, &n, set[k][0], set[k][1]);
-    lgx_env_set(&e, &n, "CARGO_HOME", cargo); lgx_env_set(&e, &n, "GOPATH", go); lgx_env_set(&e, &n, "GOMODCACHE", gomod); lgx_env_set(&e, &n, "GOCACHE", gocache); lgx_env_set(&e, &n, "npm_config_cache", npm); lgx_env_set(&e, &n, "GOFLAGS", d->fetch ? "-modcacherw" : "-modcacherw -mod=readonly"); lgx_env_set(&e, &n, "GOPROXY", d->fetch ? "https://proxy.golang.org" : "off");
+    lgx_env_set(&e, &n, "CARGO_HOME", cargo); lgx_env_set(&e, &n, "GOPATH", go); lgx_env_set(&e, &n, "GOMODCACHE", gomod); lgx_env_set(&e, &n, "GOCACHE", gocache); lgx_env_set(&e, &n, "npm_config_cache", npm); lgx_env_set(&e, &n, "GOFLAGS", d->fetch ? "-modcacherw -buildvcs=false" : "-modcacherw -buildvcs=false -mod=readonly"); lgx_env_set(&e, &n, "GOPROXY", d->fetch ? "https://proxy.golang.org" : "off");
     /* Cargo, Go and Node look for settings in every folder above the code, up to that of the user. The locks let nobody read those, and then they end with an error: ~/.cargo/config.toml, ~/go.work, ~/package.json. So they stop
      * at the work folder. The first name is an inner one of Cargo; without it there would be the error again, and nothing would be open. Node: the package.json of lgx_open */
     lgx_env_set(&e, &n, "__CARGO_TEST_ROOT", l->work);

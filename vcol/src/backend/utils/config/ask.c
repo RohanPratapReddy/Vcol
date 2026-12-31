@@ -58,6 +58,7 @@ static int vca_do(LpOpt *o, const char *cfg, const char *dir, WJBuf *out, char *
     int rc = o->rc; VcfState *s = NULL; V9Stat st; char why[600];
     if (rc) return rc;
     if (!what) what = "list";
+    if (strcmp(what, "list") && strcmp(what, "check") && strcmp(what, "out") && (rc = ro_is("Config.vcol", err, errlen))) return rc;
     const int one = !strcmp(what, "out") || !strcmp(what, "take") || !strcmp(what, "drop") || !strcmp(what, "rename");
     if (one && (!name || !*name || strcmp(vcf_last(name), name))) return vu_fail(err, errlen, VU_E_ARG, "'name' is the name of a file in this folder, like sales.qvcol");
     if (!strcmp(what, "take")) {

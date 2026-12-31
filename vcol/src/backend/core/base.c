@@ -208,11 +208,11 @@ static uint64_t g_limit = 1ull << 32;
 static int g_no_mmap, g_untrusted;
 static pthread_once_t env_once = PTHREAD_ONCE_INIT;
 static inline void env_init(void) {
-    const char *e = getenv("VCOL_LIMIT_MB");
+    const char *e = sys_env("VCOL_LIMIT_MB");
     if (e && *e) { char *end; unsigned long long mb = strtoull(e, &end, 10); if (*end == 0 && mb > 0 && mb < (1ull << 40)) v9_atomic_store_u64(&g_limit, (uint64_t)(mb << 20)); }
-    e = getenv("VCOL_NO_MMAP");
+    e = sys_env("VCOL_NO_MMAP");
     if (e && *e && *e != '0') v9_atomic_store_i32(&g_no_mmap, 1);
-    e = getenv("VCOL_UNTRUSTED");
+    e = sys_env("VCOL_UNTRUSTED");
     if (e && *e && *e != '0') {
         v9_atomic_store_i32(&g_untrusted, 1); v9_atomic_store_i32(&g_no_mmap, 1);
         if (v9_atomic_load_u64(&g_limit) > 256ull << 20) v9_atomic_store_u64(&g_limit, 256ull << 20);

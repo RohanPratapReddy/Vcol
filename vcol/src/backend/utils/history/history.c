@@ -400,6 +400,7 @@ static void vhs_gone(const char *path) {
     free(hist);
 }
 int vhs_off(const char *path, char *err, size_t errlen) {
+    { const int no = path ? ro_is(path, err, errlen) : 0; if (no) return no; }
     VU_ERR;
     if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
     if (!vhs_is(path)) return VU_OK;
@@ -422,6 +423,7 @@ static int vhs_discard(const char *path, int *freed, char *err, size_t errlen) {
     hst_own--; hst_busy--; free(hist); free(wal); return rc;
 }
 int vhs_on(const char *path, uint64_t most, char *err, size_t errlen) {
+    { const int no = path ? ro_is(path, err, errlen) : 0; if (no) return no; }
     VU_ERR; V9Stat st;
     if (!path || vt_is(path)) return vu_fail(err, errlen, VU_E_ARG, "a path of a file is needed");
     if (vt_tx) return vu_fail(err, errlen, VU_E_ARG, "a change of a file is open in this thread");
@@ -431,7 +433,7 @@ int vhs_on(const char *path, uint64_t most, char *err, size_t errlen) {
     if (most == 1) return vu_fail(err, errlen, VU_E_ARG, "a history holds at least 2 entries");
     char *hist = vhs_name(path); const int there = vhs_is(path); int rc, same = 1;
     hst_busy++; hst_own++;
-    if (!there) rc = hst_make(path, hist, most == VHS_SAME ? 65536 : most, err, errlen);
+    if (!there) rc = hst_make(path, hist, most == VHS_SAME ? (uint64_t)sys_setting_num("history.maxEntries", 65536) : most, err, errlen);
     else { rc = most == VHS_SAME ? VU_OK : hst_resize(hist, most, err, errlen); if (!rc && (rc = same = hst_switch(hist, 0, err, errlen)) > 0) rc = VU_OK; }
     hst_own--; hst_busy--; free(hist);
     if (rc) return rc;
@@ -525,6 +527,10 @@ int vcol_history(const char *options, uint64_t n, WJBuf *out, char *err, size_t 
 /* the lock of a file was given back */
 static void hst_after(const char *path) {
     char e[400];
-    if (hst_busy || vt_tx || !vhs_is(path)) return;
+    if (hst_busy || vt_tx) return;
+    if (!vhs_is(path)) {                                              /* history.always: from the first change on */
+        const size_t n = strlen(path);
+        if (n < 6 || strcmp(path + n - 5, ".vcol") || !sys_setting_on("history.always", 0) || name_kind(path) || vhs_on(path, VHS_SAME, e, sizeof e)) return;
+    }
     if (vhs_note(path, 0, e, sizeof e)) VCOL_LOG_WARN(VCOL_SUB_DB, "history: %s", e);
 }

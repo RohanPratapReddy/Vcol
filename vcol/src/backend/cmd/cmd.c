@@ -39,6 +39,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "../utils/cmd/addon.c"
 #include "../utils/cmd/setup.c"
 #include "../utils/cmd/lists.c"
+#include "../utils/cmd/settings.c"
 #include "users.c"
 #include "../utils/cmd/fs.c"
 #include "../utils/versioning/external/cli.c"
@@ -220,6 +221,7 @@ static const char c_commands_help[] =
     "commands stay as they are. What is frozen stays frozen in steps too.\n"
     "This holds what is typed in vcol, vcol-query and vcol tui, and the SQL, documents and keys of vcol app. Programs that use the library, and\n"
     "whoever may change this file, are not held: rights inside of a file are vcol users and GRANT.";
+static const COpt co_settings[] = {{0, "changed", CO_FLAG, NULL, "only those that are not as Vcol came with them"}, {0, "names", CO_FLAG, NULL, "only their names"}, {0, NULL, 0, NULL, NULL}};
 static const COpt co_commands[] = {{0, "use", CO_TEXT, "USE", "vcol, sql, doc, key, fs, dataset, ver or archive"}, {0, "note", CO_TEXT, "TEXT", "why, for people"}, {0, "keep-going", CO_FLAG, NULL, "add: the steps behind one that failed run too"}, {0, NULL, 0, NULL, NULL}};
 static int c_version(CArgs *a);
 static int c_completion(CArgs *a);
@@ -451,6 +453,7 @@ static const CCmd c_cmds[] = {
     {"icon", "Program", "[on|app|off|state]", "the logo of Vcol as the icon of .vcol files, and opening them with Vcol", "on      files that end with .vcol get the logo as their icon: for this user, on this computer\napp     the same, and: .vcol and .qvcol files open with vcol app, which also stands in the start menu\noff     takes away what \"on\" and \"app\" wrote\nstate   on, app or off\n\nNot on macOS: there only an app can do it.", co_none, 0, 1, 0, c_icon},
     {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
     {"commands", "Program", "[WHAT [NAME] ...]", "names of your own for commands, several as one, and commands that are frozen", c_commands_help, co_commands, 0, ANY, 0, c_commands},
+    {"settings", "Program", "[WHAT] [NAME [VALUE]] ...", "how it looks, what it logs and keeps, what it may do", c_settings_help, co_settings, 0, ANY, 0, c_settings},
     {"setup", "Program", "[FOLDER]", "the folder config/ with the files that you can change", c_setup_help, co_setup, 0, 1, 0, c_setup},
 };
 /* the commands in the order of vcol help. Those of the query program (db/cli) stand before "step" */

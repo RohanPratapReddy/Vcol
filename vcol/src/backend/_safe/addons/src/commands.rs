@@ -25,9 +25,9 @@ const SQL: usize = 1;
 const DOC: usize = 2;
 const KEY: usize = 3;
 /// These always work and keep their meaning, or nobody could repair the file any more.
-pub const ALWAYS: &[&str] = &["commands", "help", "version", "completion", "setup", "lists"];
+pub const ALWAYS: &[&str] = &["commands", "help", "version", "completion", "setup", "lists", "settings"];
 /// No step: what they change decides what may start, and that is asked for each time.
-const NO_STEP: &[&str] = &["commands", "setup", "lists", "addon"];
+const NO_STEP: &[&str] = &["commands", "setup", "lists", "addon", "settings"];
 const MOST: usize = 10_000;
 /// The first words of commands in SQL. They are looked for inside of others too: WITH .. DELETE, EXPLAIN DELETE, CREATE TRIGGER .. BEGIN DELETE.
 const VERBS: &[&str] = &["select", "insert", "update", "delete", "merge", "truncate", "drop", "create", "alter", "call", "values", "copy", "grant", "revoke", "refresh", "replace", "execute", "do", "attach", "detach", "import", "export", "vacuum", "restore"];

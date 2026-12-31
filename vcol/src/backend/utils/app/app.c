@@ -787,6 +787,7 @@ static int wap_ask(WapConn *c, const WJBuf *q, WJBuf *o, int *known) {
     if (kind == 39 && !c->l) { WJBuf j = {NULL, 0, 0}; if (!(rc = wap_last(c, pb_in(p, n), &j, err, sizeof err))) { const int gone = wap_done(c, o, id, 0, &j); free(j.p); return gone; } return wap_fail(c, o, id, rc, err); }
     PbIn in = pb_in(p, n); uint64_t no = 0, change = 0, one = 0;
     if (!c->l) wap_far_sweep(c);
+    if (!c->l && wap_is_far(c, kind, in) && (rc = vcol_utility("network", err, sizeof err))) return wap_fail(c, o, id, rc, err);
     if (c->a->o->users && !c->now.manage && wap_is_far(c, kind, in)) { char e[] = "servers are only for who may manage the users: the keys to them belong to this account"; return wap_fail(c, o, id, VU_E_PERM, e); }
     if (kind != 3 && kind != 4 && kind != 25 && kind != 26 && kind != 28) { while (pb_next(&in)) { if (in.f == 1) no = in.v; if (in.f == 2) one = in.v; if ((kind == 6 && in.f == 4) || (kind == 10 && in.f == 5)) change = in.v; } if (kind == 29) change = one == 2 || one == 3; if (kind == 31) change = one != 5; if (kind == 32) change = 0; if (in.bad) rc = vu_fail(err, sizeof err, VU_E_ARG, "a broken question"); }
     WapFile *f = kind == 9 || kind == 24 || (kind > 24 && kind != 29 && kind != 31 && kind != 32) ? NULL : wap_of(c, no);
@@ -1004,6 +1005,8 @@ static void wap_addons_check(const WapServe *o) {
 int wap_serve(const WapServe *o, char *err, size_t errlen) {
     VU_ERR; Wap a; VsoFd l[VSO_LISTENS]; uint32_t nl = 0; int rc = VU_OK; char at[128];
     if (!o || !o->nfolder || !o->stop || !o->ready) return vu_fail(err, errlen, VU_E_ARG, "invalid argument");
+    if (!vcol_settings_loaded() && (rc = vcol_settings_start(err, errlen))) return rc;      /* the window of the desktop: vcol has read it already */
+    if ((rc = vcol_utility("app", err, errlen))) return rc;
     if (o->of && !wap_real(o->of)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "this program was built without the pages of the app '%s'", o->of);
     memset(&a, 0, sizeof a); a.o = o; a.folder = (WapFolder *)edit_xcalloc((size_t)o->nfolder * sizeof *a.folder);
     for (uint32_t k = 0; k < o->nfolder && !rc; k++) rc = wap_folder(&a, o->folder[k], NULL, err, errlen);

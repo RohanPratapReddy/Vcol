@@ -220,7 +220,7 @@ static int wu_long(PbIn r) {
 }
 static int wu_run(WapConn *c, const WapAsked *j, const volatile int *stop, int64_t *value, WJBuf *out, char *err, size_t errlen) {
     static const struct { const char *of; int (*does)(WuAsk *q, WJBuf *out); } does[] = {
-        {"file", wu_files}, {"archive", wu_arc}, {"fs", wu_disk}, {"versions", wu_older}, {"pages", wu_pages}, {"blocks", wu_blocks}, {"places", wu_places}, {"config", wu_config}, {"package", wu_package}, {"perms", wu_perms}, {"drop", wu_drop}, {"database", wu_base}};
+        {"file", wu_files}, {"settings", wu_settings}, {"archive", wu_arc}, {"fs", wu_disk}, {"versions", wu_older}, {"pages", wu_pages}, {"blocks", wu_blocks}, {"places", wu_places}, {"config", wu_config}, {"package", wu_package}, {"perms", wu_perms}, {"drop", wu_drop}, {"database", wu_base}};
     WuAsk q; memset(&q, 0, sizeof q); q.c = c; q.a = c->a; q.id = j->id; q.text = j->text; q.user = j->user; q.name = j->name; q.state = c->views->state; q.manage = j->manage; q.stop = stop; q.err = err; q.errlen = errlen; *err = 0; wj_init(&q.d); q.x = -1;
     int rc = wu_read(pb_in(j->p, j->n), &q) ? vu_fail(err, errlen, VU_E_ARG, "a broken question") : VU_OK;
     if (!rc && ((q.x = wj_parse(&q.d, (const uint8_t *)q.json, strlen(q.json))) < 0 || q.d.node[q.x].t != WJ_OBJ || !(q.what = wu_text(&q, "do")) || strchr(q.what, ' '))) rc = vu_fail(err, errlen, VU_E_ARG, "ask has to be a JSON object with `do`");

@@ -498,7 +498,7 @@ def setup(h):
     for n in "settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json":
         assert oct(os.stat(c + "/" + n).st_mode & 0o777) == "0o600", n
     assert oct(os.stat(c).st_mode & 0o777) == "0o700"
-    assert json.load(open(c + "/settings.json")) == {"version": 1}
+    assert '"log.level": "off"' in open(c + "/settings.json").read()
     # what was linked before stays linked, with a link of its own here
     w = wishes_of(h, c)
     assert [x["name"] for x in w["addons"]] == ["plain"], w

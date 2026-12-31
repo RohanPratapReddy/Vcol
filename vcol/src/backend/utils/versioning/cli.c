@@ -31,6 +31,7 @@
 #endif
 #endif
 #include "versioning.h"
+#include "../settings/settings.h"
 
 /* ================================================================ options */
 
@@ -225,7 +226,7 @@ static int vv_onoff(const Vv *a, int o, int *on) {
 }
 static const char *vv_name(const char *s) { return s && *s == '@' ? s + 1 : s; }      /* @dev is dev */
 static const char *vv_pos(const Vv *a, uint32_t k) { return k + 2 < a->n ? vv_name(a->pos[k + 2]) : NULL; }      /* argument k behind WHAT */
-static const char *vv_author(const Vv *a) { return a->opt[VO_AUTHOR] ? a->opt[VO_AUTHOR] : getenv("VCOL_AUTHOR"); }
+static const char *vv_author(const Vv *a) { return a->opt[VO_AUTHOR] ? a->opt[VO_AUTHOR] : vcol_setting_var("VCOL_AUTHOR"); }
 /* -t db.table and --db: free *own */
 static void vv_table(const Vv *a, const char **db, const char **table, char **own) {
     *db = a->opt[VO_DB]; *table = a->opt[VO_TABLE]; *own = NULL;
@@ -841,7 +842,7 @@ static int vv_care(Vv *a) {
         return 0;
     }
     uint64_t days;
-    if ((rc = vv_count(a, VO_DAYS, 100000, UINT32_MAX, &days))) return rc;
+    if ((rc = vv_count(a, VO_DAYS, 100000, (uint64_t)vcol_setting_num("versions.cleanDays", UINT32_MAX), &days))) return rc;
     const VvrClean o = {.days = (uint32_t)days, .dry = a->opt[VO_DRY] != NULL, .deep = a->opt[VO_DEEP] != NULL};
     if ((rc = vvr_clean(a->v, &o, &r, a->err, sizeof a->err))) { free(r.json.p); return VV_BAD(a, rc); }
     if (a->opt[VO_JSON]) vv_raw(a, &r.json);
@@ -987,6 +988,7 @@ int main(int argc, char **argv) {
 #else
     signal(SIGPIPE, SIG_DFL);
 #endif
+    { char e[1200] = ""; if (vcol_settings_start(e, sizeof e)) { fprintf(stderr, "vcol-ver: %s. Repair it, or vcol settings reset\n", e); return 7; } }
     int rc = vv_main(argc - 1, (const char *const *)(argv + 1), "vcol-ver", stdout, 0);
     if (fflush(stdout) || ferror(stdout)) { fputs("vcol-ver: the output cannot be written\n", stderr); if (rc <= 1) rc = 3; }
     return rc;

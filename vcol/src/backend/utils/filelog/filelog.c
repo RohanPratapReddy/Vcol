@@ -2,10 +2,10 @@
 #include "filelog.h"
 #define FLG_NAMES " do path limit level from to "
 enum { FLG_BLOCK = 80, FLG_RECORD = 16, FLG_OFF = 464, FLG_PIECE = 64 << 10, FLG_ROOM = 1 << 20, FLG_FILES = 256 };
-#define FLG_MOST (16ull << 20)
-#define FLG_LEFT (12ull << 20)                                        /* so much stays when it was larger than that */
+#define FLG_MOST ((uint64_t)sys_setting_num("fileLog.maxMb", 16) << 20)
+#define FLG_LEFT (FLG_MOST / 4 * 3)                                        /* so much stays when it was larger than that */
 #define FLG_READ (32ull << 20)
-#define FLG_DAYS 30
+#define FLG_DAYS (uint64_t)sys_setting_num("fileLog.keepDays", 30)
 #define FLG_WAIT 5.0
 enum { FLG_INFO = 1, FLG_WARN = 2, FLG_ERROR = 3 };
 static const char *const flg_level[] = {"", "info", "warning", "error"};

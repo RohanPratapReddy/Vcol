@@ -6,6 +6,7 @@
  * Locks, in this order: vlog_admin (start, stop, outputs), VlogState.lock (flush; in sync mode every record), VlogSinks.lock. No function of an output is called with anything
  * else held. Threads that write or flush are counted in vlog_busy before they look at the state, so stopping knows when the memory can go. */
 #include "logging.h"
+#include "../utils/os/os.h"
 #include "levels/levels.c"
 #include "format/format.c"
 #include "errors/error.c"
@@ -265,7 +266,8 @@ static int vlog_start(const vcol_log_config *user, int by_env, char *err, size_t
         return vlog_say(err, errlen, VU_E_ARG, "the name of the program can have letters, digits, - and _");
     const int64_t lim[] = {c.limits.max_age_days, c.limits.max_files, c.limits.max_total_bytes, c.limits.max_file_bytes, c.limits.compress_after_days};
     for (int k = 0; k < 5; k++) if (lim[k] < -1) return vlog_say(err, errlen, VU_E_ARG, "a limit is a number, 0 (not set) or -1 (none)");
-    const char *dir = c.dir ? c.dir : c.no_env ? NULL : vlog_env("VCOL_LOG_DIR"), *levels = c.level || c.no_env ? NULL : vlog_env("VCOL_LOG");
+    char *usual = NULL; int form = 0;
+    const char *dir = c.dir ? c.dir : c.no_env ? NULL : by_env ? vlog_env("VCOL_LOG_DIR") : getenv("VCOL_LOG_DIR"), *levels = c.level || c.no_env ? NULL : vlog_env("VCOL_LOG");
 
     VlogState *g = (VlogState *)calloc(1, sizeof *g);
     if (!g) return vlog_say(err, errlen, VU_E_OTHER, "out of memory");
@@ -282,9 +284,14 @@ static int vlog_start(const vcol_log_config *user, int by_env, char *err, size_t
     vlog_watch_forks();
     int rc = 0;
     vlog_building = g;
-    if (dir) rc = vcol_log_to_dir(dir, 0, 0, err, errlen);
+    if (by_env) {                                                      /* settings.json: files, in the folder of this account when no other is named */
+        const char *f = sys_setting("log.format"), *own = getenv("VCOL_LOG_DIR"), *by = getenv("VCOL_LOG"); form = !f ? 0 : *f == 't' ? VCOL_FMT_TEXT : *f == 'l' ? VCOL_FMT_LOGFMT : VCOL_FMT_JSON;
+        if (sys_setting("log.to")) { if (!own || !*own) dir = NULL; }
+        else if (!dir && (!by || !*by)) { char no[200]; if (!vos_dir(VOS_LOGS, 1, &usual, no, sizeof no)) dir = usual; }
+    }
+    if (dir) rc = vcol_log_to_dir(dir, 0, form, err, errlen);
     else if (!c.no_output) rc = vcol_log_to_console(0, 0, 0, err, errlen);
-    vlog_building = NULL;
+    vlog_building = NULL; free(usual);
     if (!rc && !g->sync && pthread_create(&g->thread, NULL, vlog_writer, g)) rc = vlog_say(err, errlen, VU_E_OTHER, "the thread that writes the log could not be started");
     if (rc) { vlog_sinks_close(&g->sinks); vlog_state_free(g); return rc; }
     __atomic_store_n(&vlog_state, g, __ATOMIC_SEQ_CST);
@@ -320,7 +327,8 @@ static void vlog_env_once(void) {
             if (!vcol_log_levels(s, why, sizeof why)) {                /* sync: a program that knows nothing of the log does not call vcol_log_shutdown either */
                 vcol_log_config c;
                 memset(&c, 0, sizeof c);
-                c.size = sizeof c; c.sync = 1;
+                c.size = sizeof c; c.sync = 1; c.hide_names = sys_setting_on("log.hideNames", 0); c.with_error_text = sys_setting_on("log.errorTexts", 0);
+                for (int op = 0; op < VCOL_OPS; op++) { char key[64]; snprintf(key, sizeof key, "log.slowMs.%s", vcol_op_name(op)); const int64_t ms = sys_setting_num(key, 0); if (ms > 0) vcol_latency_threshold(op, (uint64_t)ms * 1000000u); }
                 if (vlog_start(&c, 1, why, sizeof why)) vcol_log_all_off(); else why[0] = 0;
             }
             if (why[0]) fprintf(stderr, "vcol: VCOL_LOG is ignored: %s\n", why);

@@ -40,7 +40,7 @@ static int c_dev_ran(const CArgs *a, const WJBuf *o) {               /* the answ
 static int c_dev_self(CArgs *a, const char *what) {                  /* what needs no file */
     static const char *const keys[] = {"name", "on", "version", "path", "site", "why", NULL}; WJBuf q = {0}, o = {0}; int rc; const int on = !strcmp(what, "on"), off = !strcmp(what, "off"), tools = on || off || !strcmp(what, "tools"), list = !strcmp(what, "tools") || !strcmp(what, "builders"), clean = !strcmp(what, "clean");
     if (a->n && a->n != (list || clean ? 1u : 2u) && !(on && a->n == 3)) return c_usage("vcol dev %s%s", what, on ? " NAME [PATH], or on all" : off ? " NAME, or off all" : list || clean ? " stands alone" : " USER");
-    if (!strcmp(what, "allow") && !c_sure("%s will be able to build and run trusted code on this computer, as this account and locked in, over the network.", a->pos[1])) return CX_NONE;
+    if (!strcmp(what, "allow") && !c_sure_own("%s will be able to build and run trusted code on this computer, as this account and locked in, over the network.", a->pos[1])) return CX_NONE;
     if (clean && !c_sure("All copies of code and everything that was installed for it go, for all files. The files themselves stay as they are.")) return CX_NONE;
     c_dev_start(&q, what, NULL); if (clean) c_put(&q, ",\"all\":true"); else if (a->n > 1) c_set_text(&q, tools ? "name" : "user", a->pos[1]); if (a->n > 2) c_set_text(&q, "path", a->pos[2]);
     c_put(&q, "}"); if (!(rc = c_dev_ask(NULL, &q, &o)) && !clean) {
@@ -72,14 +72,14 @@ static int c_dev(CArgs *a) {
         c_dev_start(&q, "plan", folder); c_put(&q, "}"); if (!(rc = c_dev_ask(f.v, &q, &o))) {
             WJDoc j; wj_init(&j); const int64_t x = wj_parse(&j, o.p, o.n), ready = c_member(&j, x, "ready"); char *number = c_member_text(&j, x, "plan"); const int done = ready >= 0 && j.node[ready].t == WJ_TRUE;
             c_list(CP_AUTO, &o, "steps", steps); fflush(stdout);
-            if (done) c_note("everything is there"); else if (!c_sure("What is not done yet will be fetched from the network, and kept for this account. Nothing of the code runs.")) rc = CX_NONE; else { c_dev_start(&q, w, folder); c_set_text(&q, "plan", number ? number : ""); c_put(&q, "}"); if (!(rc = c_dev_ask(f.v, &q, &o))) { c_note("done:"); c_list(c_form(a), &o, "steps", steps); } }
+            if (done) c_note("everything is there"); else if (!c_sure_own("What is not done yet will be fetched from the network, and kept for this account. Nothing of the code runs.")) rc = CX_NONE; else { c_dev_start(&q, w, folder); c_set_text(&q, "plan", number ? number : ""); c_put(&q, "}"); if (!(rc = c_dev_ask(f.v, &q, &o))) { c_note("done:"); c_list(c_form(a), &o, "steps", steps); } }
             free(number); wj_free(&j); }
     } else if (!rc && !strcmp(w, "trust")) {
         WJBuf more = {0}; if (c_has(a, "strict")) c_put(&more, ",\"strict\":true"); if (c_has(a, "less")) c_put(&more, ",\"less\":true"); c_put(&more, "}"); c_dev_start(&q, w, folder); wjb_put(&q, more.p, more.n);
         if (!(rc = c_dev_ask(f.v, &q, &o))) {
             WJDoc j; wj_init(&j); const int64_t x = wj_parse(&j, o.p, o.n); char *state = c_member_text(&j, x, "state"); c_note("These files decide what a build does. Look at them (vcol fs FILE cat PATH):"); c_dev_names(&j, x, "files", "  "); c_dev_names(&j, x, "changed", "  changed since the last time: ");
-            if (c_has(a, "less") && !c_sure("--less: where this system has no locks, the code can do everything that you can.")) rc = CX_NONE;
-            else if (!c_sure("The code in %s will be able to run on this computer, locked into a copy of its own without the network.", folder)) rc = CX_NONE; else { c_dev_start(&q, w, folder); c_set_text(&q, "state", state ? state : ""); wjb_put(&q, more.p, more.n); rc = c_dev_ask(f.v, &q, &o); }
+            if (c_has(a, "less") && !c_sure_own("--less: where this system has no locks, the code can do everything that you can.")) rc = CX_NONE;
+            else if (!c_sure_own("The code in %s will be able to run on this computer, locked into a copy of its own without the network.", folder)) rc = CX_NONE; else { c_dev_start(&q, w, folder); c_set_text(&q, "state", state ? state : ""); wjb_put(&q, more.p, more.n); rc = c_dev_ask(f.v, &q, &o); }
             free(state); wj_free(&j); }
         free(more.p);
     } else if (!rc) {

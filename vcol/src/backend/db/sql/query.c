@@ -966,7 +966,7 @@ int vdb_sql_check(const char *sql, uint32_t *params, char *err, size_t errlen) {
     XMem m = {0}; QSel *s;
     VU_ERR;
     if (!sql) return vu_fail(err, errlen, VU_E_ARG, "no command");
-    m.max = 256ull << 20;
+    m.max = VD_MEMORY;
     int rc = qp_parse(sql, strlen(sql), &m, &s, params, err, errlen);
     xm_free(&m);
     return rc;
@@ -3575,7 +3575,7 @@ static int vdb_query_go(Vdb *d, const char *sql, const VdbCell *params, uint32_t
     if (!err || errlen < 2) { err = own; errlen = sizeof own; }
     *out = NULL;
     VdbResult *s = (VdbResult *)edit_xcalloc(sizeof *s);
-    s->mem.max = d->mem_max ? d->mem_max : 256ull << 20;
+    s->mem.max = d->mem_max ? d->mem_max : VD_MEMORY;
     QRun r; memset(&r, 0, sizeof r);
     r.d = d; r.mem = &s->mem; r.now = vu_now_ms() * 1000; r.err = err; r.errlen = errlen; r.stop = d->stop;
     QSel *q; uint32_t need = 0; int mine = 0;
@@ -5338,7 +5338,7 @@ static int qm_ready(const QCmd *c, const QWith *w, uint32_t n) { int hit = c->on
 static int qx_one(Vdb *d, const char *sql, const VdbCell *params, uint32_t nparams, int hard, int *again, const char **rest, VdbResult **out, char *err, size_t errlen) {
     uint64_t n = strlen(sql); const uint32_t mark = d->nev;
     VdbResult *s = (VdbResult *)edit_xcalloc(sizeof *s);
-    s->mem.max = d->mem_max ? d->mem_max : 256ull << 20;
+    s->mem.max = d->mem_max ? d->mem_max : VD_MEMORY;
     QRun run, *r = &run; memset(r, 0, sizeof *r);
     r->d = d; r->mem = &s->mem; r->now = vu_now_ms() * 1000; r->err = err; r->errlen = errlen; r->stop = d->stop;
     if (d->session && ((QSession *)d->session)->wait) r->until = mono_now() + ((QSession *)d->session)->wait / 1000.0;

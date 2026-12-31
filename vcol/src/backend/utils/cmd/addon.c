@@ -43,7 +43,7 @@ static const char c_addon_help[] =
     "devices=gpu,npu: it may use the graphics card or a chip for networks, which makes decoding and detection faster but lets it reach the driver.\n"
     "locks=all-but-files,network,programs,memory: locks that may be missing. You are asked twice for the last two.";
 
-static int c_addon_ask(const char *name, const char *operation) { return c_sure("The add-on %s wants to do %s. Its owner has set that it asks first.", name, operation); }
+static int c_addon_ask(const char *name, const char *operation) { return c_sure_own("The add-on %s wants to do %s. Its owner has set that it asks first.", name, operation); }
 /* who asks the port, and where the launcher is. For every command of this program: a query can need an add-on too */
 static void c_addon_start(void) {
 #ifdef _WIN32
@@ -101,8 +101,8 @@ static int c_addon_add_as(const CArgs *a, const char *path, const char *with, co
     if (was >= 0 && d.node[was].t == WJ_OBJ) { fprintf(stderr, "It takes the place of this one, whose conditions are not taken over:\n"); c_addon_line(&d, was, "version", "version"); c_addon_line(&d, was, "conditions", "you set"); }
     fflush(stderr);
     c_addon_list(a, out, "table", c_addon_rows);
-    yes = c_sure("Vcol will start this program for the commands above, whenever a query needs them.");
-    if (yes && second) second = c_sure("It gets more than others: hardware, programs of its own, or fewer locks (see above). A mistake in it can then do more harm.");
+    yes = c_sure_own("Vcol will start this program for the commands above, whenever a query needs them.");
+    if (yes && second) second = c_sure_own("It gets more than others: hardware, programs of its own, or fewer locks (see above). A mistake in it can then do more harm.");
     if (!yes || (d.node[two].t == WJ_TRUE && !second)) { vcol_addon_accept(look, 0, 0, NULL, 0); rc = CX_NONE; }
     else if ((why = vcol_addon_accept(look, 1, second, err, sizeof err))) rc = c_addon_bad(why, err);
     else if (off && (why = vcol_addon_change(2, name ? name : "", NULL, NULL, err, sizeof err))) rc = c_addon_bad(why, err);
@@ -179,7 +179,7 @@ static int c_addon_sync(const CArgs *a) {
         if (round < 2 && strstr(out, "\"take over\"")) {
             const int missing = strstr(out, "\"missing\":true") != NULL;
             vcol_addon_free(out); out = NULL;
-            if (missing && !c_sure("addon.json is missing, so no add-on starts. Write all add-ons of the registry into a new one?")) return CX_NONE;
+            if (missing && !c_sure_own("addon.json is missing, so no add-on starts. Write all add-ons of the registry into a new one?")) return CX_NONE;
             if ((why = vcol_addon_sync(3, NULL, &out, err, sizeof err))) return c_addon_bad(why, err);
             if (strcmp(out, "0")) c_note("%s add-on(s) of the registry were written into addon.json", out);
             vcol_addon_free(out); out = NULL;
@@ -207,7 +207,7 @@ static int c_addon_sync(const CArgs *a) {
             free(path); free(with); free(cond); done++;
         } else if (!strcmp(what, "set")) {
             t = c_member_text(&d, (int64_t)c, "conditions");
-            if (wide >= 0 && d.node[wide].t == WJ_TRUE && !c_sure("addon.json lets %s do more than now: %s", nm, t && *t ? t : "no conditions")) r = CX_NONE;
+            if (wide >= 0 && d.node[wide].t == WJ_TRUE && !c_sure_own("addon.json lets %s do more than now: %s", nm, t && *t ? t : "no conditions")) r = CX_NONE;
             else if ((why = vcol_addon_change(4, nm, t ? t : "", NULL, err, sizeof err))) r = c_addon_bad(why, err);
             else { c_note("the conditions of %s are now those of addon.json", nm); done++; }
         } else if (!strcmp(what, "on") || !strcmp(what, "off")) {
@@ -216,7 +216,7 @@ static int c_addon_sync(const CArgs *a) {
             if ((why = vcol_addon_change(3, nm, NULL, NULL, err, sizeof err))) r = c_addon_bad(why, err); else { c_note("%s was taken out of addon.json: it is removed here as well", nm); done++; }
         } else if (!strcmp(what, "confirm")) {
             t = c_member_text(&d, (int64_t)c, "why");
-            if (!c_sure("%s\nIs the file that is there now the one you want to use?", t ? t : nm)) r = CX_NONE;
+            if (!c_sure_own("%s\nIs the file that is there now the one you want to use?", t ? t : nm)) r = CX_NONE;
             else if ((why = vcol_addon_sync(5, nm, NULL, err, sizeof err))) r = c_addon_bad(why, err);
             else { c_note("%s is confirmed again: a new number and hash were drawn", nm); done++; }
         } else if (!strcmp(what, "link")) {
@@ -265,7 +265,7 @@ static int c_addon_allow(const CArgs *a) {
     rc = vdb_addon_yes(d, name, 0, err, sizeof err);
     if (rc >= 0 && rc == !off) { c_note(off ? "it may not do that anyway" : "it may do that already"); rc = 1; }
     else if (rc >= 0) {
-        if (!off && !c_sure("Views, pages and sheets stored in %s may then call the functions of your add-on %s whenever they are read, with the values that they choose.", a->pos[1], name)) { (void)vdb_close(d, x, sizeof x); return CX_NONE; }
+        if (!off && !c_sure_own("Views, pages and sheets stored in %s may then call the functions of your add-on %s whenever they are read, with the values that they choose.", a->pos[1], name)) { (void)vdb_close(d, x, sizeof x); return CX_NONE; }
         if ((rc = vdb_addon_yes(d, name, off ? 3 : 1, err, sizeof err)) >= 0) c_note(off ? "what is stored in %s may not call %s any more" : "what is stored in %s may call %s", a->pos[1], name);
     }
     (void)vdb_close(d, x, sizeof x);
@@ -300,13 +300,13 @@ static int c_addon(CArgs *a) {
         c_note("%s is switched %s", name, what);
         return CX_OK;
     case 6:
-        if (!c_sure("The add-on %s, its conditions and Vcol's copy of it go away. The program that it was copied from stays.", name)) return CX_NONE;
+        if (!c_sure_own("The add-on %s, its conditions and Vcol's copy of it go away. The program that it was copied from stays.", name)) return CX_NONE;
         if ((why = vcol_addon_change(3, name, NULL, NULL, err, sizeof err))) return c_addon_bad(why, err);
         c_note("%s is removed", name);
         return CX_OK;
     case 7:
         if ((why = vcol_addon_change(5, name, a->pos[2], &wider, err, sizeof err))) return c_addon_bad(why, err);
-        if (wider && !c_sure("With these conditions %s may do more than now: %s", name, a->pos[2])) return CX_NONE;
+        if (wider && !c_sure_own("With these conditions %s may do more than now: %s", name, a->pos[2])) return CX_NONE;
         if ((why = vcol_addon_change(4, name, a->pos[2], NULL, err, sizeof err))) return c_addon_bad(why, err);
         c_note("the conditions of %s are changed", name);
         return CX_OK;

@@ -10,6 +10,7 @@
 #if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 1
 #endif
+#include "../utils/settings/settings.h"
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -94,6 +95,7 @@ static int c_say(int code, const char *format, ...);                            
 static int c_w5(const char *err);                                                  /* the same for functions that only return -1 */
 static int c_usage(const char *format, ...);
 static void c_note(const char *format, ...);                                       /* for people, on stderr; not with --quiet */
+static int c_sure_own(const char *format, ...);                                    /* the same, and permissions.confirm of settings.json does not answer it: what lets more start or run */
 static int c_sure(const char *format, ...);                                        /* 1: yes. Without a terminal only --yes says so */
 static char *c_password(const CArgs *a, int again, int *rc);                        /* from --password-file or a question; NULL with *rc CX_OK: none */
 static char *c_password_as(const CArgs *a, const char *asks, const char *from, int again, int *rc);      /* the same for two other options */

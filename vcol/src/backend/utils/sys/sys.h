@@ -34,6 +34,13 @@ int sys_is_link(const char *path);                                    /* 1: a li
 /* the names in a folder, sorted, without . and ..; free every one and the list. -> number, or -1 */
 int64_t sys_names(const char *dir, char ***out);
 
+/* ---- settings.json (utils/settings), for the modules below it. Nothing is read here: utils/settings hands over how to ask, and until then there are only variables and defaults.
+ * sys_env: a variable of the system, else what settings.json says instead of it; NULL: neither, or it is empty. The others: a setting by its name, `none` where the default counts */
+void sys_settings_from(const char *(*ask)(int var, const char *name));
+const char *sys_env(const char *name);
+const char *sys_setting(const char *key);
+int64_t sys_setting_num(const char *key, int64_t none);
+int sys_setting_on(const char *key, int none);
 int sys_privileged(void);                                             /* 1: this program runs with more rights than its user (setuid): the environment is not to be trusted */
 uint64_t sys_mono_ms(void);
 

@@ -9,6 +9,7 @@ class Place:
     def __init__(s, d): s.d = d; s.open = []; s.env = {'XDG_CONFIG_HOME': d + '/conf', 'XDG_DATA_HOME': d + '/data', 'XDG_STATE_HOME': d + '/state', 'HOME': d}   # nothing of the person who runs the tests is touched
     def vcol(s, *a, code=0, input=None):
         r = subprocess.run([V, *a], cwd=s.d, input=input, capture_output=True, text=True, timeout=30, env={**os.environ, **s.env}); assert code is None or r.returncode == code, (a, r.returncode, r.stdout[-300:], r.stderr[-300:]); return r.stdout
+    def set(s, name): return s.vcol('settings', 'get', name).strip()
     def rows(s, *a): return [json.loads(l) for l in s.vcol(*a, '--json').splitlines()]
     def tui(s, *a, **k): t = Tui(T, V, *a, cwd=s.d, env={**s.env, **k.pop('env', {})}.items(), **k); s.open.append(t); return t
     def soon(s, t, what, most=6):
@@ -63,10 +64,10 @@ def every_row_comes_back(p):
 @test
 def keeping_is_a_setting(p):
     os.makedirs(p.d + '/conf/vcol'); p.write('conf/vcol/tui.conf', 'old values = not at all\nbegins = ask first\n'); p.base(); t = p.tui('s.vcol').press('x').has('rm s.vcol', 'keep the old values').lacks('keep-days').press('k').has('49 rows'); assert p.rows('log', 's.vcol', '-t', 'orders')[0]['until'] is None; t.press('x', 'n')
-    t.press('f9', 'end', 'up', 'up').has('(•) not at all').press('space').has('(•) 30 days'); assert 'old values = 30 days' in open(p.d + '/conf/vcol/tui.conf').read()
+    t.press('f9', 'end', 'up', 'up').has('(•) not at all').press('space').has('(•) 30 days'); assert p.set('terminal.oldValues') == '30 days' and p.set('terminal.start') == 'ask' and not os.path.exists(p.d + '/conf/vcol/tui.conf')   # the old file went over
 @test
 def grid_lines(p):
-    p.base(); t = p.tui('s.vcol').has('│ Oslo'); c = lambda: open(p.d + '/conf/vcol/tui.conf').read(); t.press('ctrl+g').has('no lines').lacks('│ Oslo'); assert 'tables = no lines' in c(); t.press('ctrl+g').has('│ Oslo', 'all lines'); assert 'tables = all lines' in c()
+    p.base(); t = p.tui('s.vcol').has('│ Oslo'); c = lambda: p.set('terminal.tableLines'); t.press('ctrl+g').has('no lines').lacks('│ Oslo'); assert c() == 'none'; t.press('ctrl+g').has('│ Oslo', 'all lines'); assert c() == 'all'
     t.press('tab').type('lines off').press('enter').lacks('│ Oslo'); t.press('tab').type('lines columns').press('enter').has('only between', '│ Oslo'); t.press('ctrl+g').has('no lines').press('ctrl+g').has('only between columns'); t.press('/').type('lines').has('This program').press('enter').has('no lines'); t = p.tui('s.vcol').has('n0').lacks('│ Oslo')
 @test
 def percent(p):
@@ -153,7 +154,7 @@ def look_without_colours(p):
     t = p.tui('.', ground='ffff/ffff/ffff'); assert t.screen.g[31][60][1][1] == 'd' or sum(t.screen.g[0][0][1][1]) > 600, t.screen.g[0][0]
 @test
 def settings_are_kept(p):
-    t = p.tui('.').press('f9').has('Colours').press('down', 'down', 'space').has('(•) only between columns'); assert 'tables = only between columns' in open(p.d + '/conf/vcol/tui.conf').read()
+    t = p.tui('.').press('f9').has('Colours').press('down', 'down', 'space').has('(•) only between columns'); assert p.set('terminal.tableLines') == 'columns'
 @test
 def ends_well(p):
     p.table(); t = p.tui('t.vcol').press('ctrl+q'); t.wait(); assert t.code == 0 and b'\x1b[?1049l' in t.raw and b'\x1b[?25h' in t.raw; t = p.tui('t.vcol'); assert t.end() is not None and b'\x1b[?1049l' in t.raw
@@ -193,7 +194,7 @@ def keys_at_the_bottom(p):
     t.press('ctrl+p').has('Commands', 'Esc close').press('esc').press('f1').has('Database, tab Query', 'On every screen'); t.press('alt+2').has('Where', 'On every screen')
     t.press('f').type('unpack').press('enter').has('Archive, Contents', 'only with unpack'); t.press('alt+3').has('Commands', 'only with unpack').press('home').has('vcol '); t.press('f').press('enter').has('ls').press('enter').has('vcol ls').press('esc')
     t.press('f1', 'alt+4').has('I want to ..', 'change something, not only look').press('down').has('find a command')
-    t.press('f9').has('Bar of keys').press('down', 'down', 'down', 'space').has('(•) two lines').press('down', 'space').has('(•) Ctrl+Q', 'Ctrl+Q Quit').press('left').has('(•) ^Q'); assert 'key bar = two lines' in open(p.d + '/conf/vcol/tui.conf').read(); t.press('r').has('(•) ^Q', 'all keys')
+    t.press('f9').has('Bar of keys').press('down', 'down', 'down', 'space').has('(•) two lines').press('down', 'space').has('(•) Ctrl+Q', 'Ctrl+Q Quit').press('left').has('(•) ^Q'); assert p.set('terminal.keyBar') == 'two'; t.press('r').has('(•) ^Q', 'all keys')
     for w, h in ((120, 40), (80, 24), (60, 16), (40, 10), (30, 8)): t = p.tui('s.vcol', w=w, h=h); assert not t.screen.bad and 'F1' in t.text().split('\n')[-1] + t.text().split('\n')[-2] + t.text(), (w, h, t.text()); t.press('ctrl+p', 'esc', 'f1', 'f9'); assert not t.screen.bad, (w, h)
 def click(t, what, by=0):
     for y, l in enumerate(t.text().split('\n')):
