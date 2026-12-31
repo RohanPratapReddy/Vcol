@@ -82,21 +82,28 @@ void vcol_addon_attach_done(const char *stage) {
     const char *base = stage ? strrchr(stage, '/') : NULL;
     if (base && !strncmp(base, "/vcol-attach-", 13)) vlb_remove(stage, 0);
 }
-/* a program on PATH, as a whole path without links: interpreters are used where they are, never copied */
+/* Is this the program itself? Managers of versions (mise, asdf, rbenv, pyenv) put stand-ins on PATH: a script, or a link to the manager, which would be started in place of the language */
+static int vlb_itself(const char *real, const char *name) {
+    const char *base = strrchr(real, '/'); base = base ? base + 1 : real; char h[2] = ""; size_t n = strlen(name); while (n && strchr("0123456789.", name[n - 1])) n--;
+    if (strncmp(base, name, n)) return 0;
+    const int fd = open(real, O_RDONLY | O_CLOEXEC); if (fd < 0) return errno == EACCES;
+    const ssize_t r = read(fd, h, 2); close(fd); return r == 2 && !(h[0] == '#' && h[1] == '!');
+}
+/* a program on PATH, as a whole path without links: interpreters are used where they are, never copied. -1: none, -2: only stand-ins */
 static int vlb_which(const char *name, char *out, size_t outlen) {
     const char *path = getenv("PATH");
-    if (!path || outlen < PATH_MAX) return -1;
+    int found = -1; if (!path || outlen < PATH_MAX) return -1;
     for (const char *p = path; *p;) {
         const char *e = strchr(p, ':'); const size_t n = e ? (size_t)(e - p) : strlen(p);
         char c[PATH_MAX];
         if (n && n + strlen(name) + 2 < sizeof c) {
             memcpy(c, p, n); c[n] = '/'; strcpy(c + n + 1, name);
-            if (!access(c, X_OK) && v9_realpath(c, out)) return 0;
+            if (!access(c, X_OK) && v9_realpath(c, out)) { if (vlb_itself(out, name)) return 0; found = -2; }
         }
         if (!e) break;
         p = e + 1;
     }
-    return -1;
+    *out = 0; return found;
 }
 
 /* ---------------------------------------------------------------- words of the user */
@@ -116,6 +123,14 @@ static int vlb_str(const WJDoc *d, int64_t i, char *out, size_t outlen) {       
     memcpy(out, d->text + d->node[i].v.s.a, d->node[i].v.s.b); out[d->node[i].v.s.b] = 0;
     return 0;
 }
+/* the default of an input for the glue: a number, true or false, as such or as text. 1: there, 0: none, -1: something else */
+static int vlb_def(const WJDoc *d, int64_t i, char *out, size_t outlen) {
+    *out = 0; if (i < 0 || d->node[i].t == WJ_NULL) return 0;
+    if (d->node[i].t == WJ_ARR || d->node[i].t == WJ_OBJ) return -1;
+    if (d->node[i].t == WJ_STR) { if (vlb_str(d, i, out, outlen)) return -1; }
+    else { WJBuf b = {NULL, 0, 0}; wj_dump(d, (uint64_t)i, 0, &b); const int fits = b.n && b.n < outlen; if (fits) { memcpy(out, b.p, b.n); out[b.n] = 0; } free(b.p); if (!fits) return -1; }
+    return !strcmp(out, "true") || !strcmp(out, "false") || strspn(out, "0123456789.eE-+") == strlen(out) ? 1 : -1;
+}
 static int vlb_form(const char *s, const char *first, const char *rest, size_t most) {   /* s has exactly this form: one of `first`, then any of `rest` */
     const size_t n = strlen(s);
     if (!n || n > most || !strchr(first, s[0])) return 0;
@@ -128,7 +143,7 @@ static int vlb_form(const char *s, const char *first, const char *rest, size_t m
 /* a type of the words -> its type in C++ (cpp 1) or Rust (cpp 0), its kind and inner; NULL: not possible in glue yet */
 static const char *vlb_type(const char *t, int cpp, int *kind, int *inner) {
     static const struct { const char *word, *cpp, *rust; int kind, inner; } ty[] = {{"number", "double", "f64", 1, 0}, {"whole", "int64_t", "i64", 2, 0}, {"text", "std::string", "String", 4, 0},
-        {"yesno", "bool", "bool", 5, 0}, {"bytes", NULL, "Vec<u8>", 8, 0}, {"list of number", "std::vector<double>", "Vec<f64>", 9, 1}, {"list of whole", NULL, "Vec<i64>", 9, 2}};
+        {"yesno", "bool", "bool", 5, 0}, {"bytes", NULL, "Vec<u8>", 8, 0}, {"list of number", "std::vector<double>", "Vec<f64>", 9, 1}, {"list of whole", "std::vector<int64_t>", "Vec<i64>", 9, 2}};
     for (size_t k = 0; k < sizeof ty / sizeof *ty; k++) if (!strcmp(t, ty[k].word)) { *kind = ty[k].kind; *inner = ty[k].inner; return cpp ? ty[k].cpp : ty[k].rust; }
     return NULL;
 }
@@ -172,16 +187,17 @@ static int vlb_glue(int lang, const WJDoc *d, int64_t x, const char *addon, cons
             def[0] = 0;
             const int64_t dv = vlb_member(d, (int64_t)i, "default");
             if (d->node[i].t != WJ_OBJ || vlb_str(d, vlb_member(d, (int64_t)i, "name"), in, sizeof in) || vlb_str(d, vlb_member(d, (int64_t)i, "type"), t, sizeof t) || !vlb_form(in, VLB_LOW VLB_UP "_", VLB_LOW VLB_UP VLB_DIG "_", 30)
-                || (dv >= 0 && d->node[dv].t != WJ_NULL && (vlb_str(d, dv, def, sizeof def) || !vlb_form(def, VLB_DIG "-.", VLB_DIG ".eE-+", 40)))) {
+                || vlb_def(d, dv, def, sizeof def) < 0) {
                 free(args.p); free(decl.p); free(table.p);
-                return vlb_no(err, errlen, VU_E_ARG, "%s: input %u needs a plain \"name\" and a \"type\"; a \"default\" is a number given as text", name, j + 1);
+                return vlb_no(err, errlen, VU_E_ARG, "%s: input %u needs a plain \"name\" and a \"type\"; a \"default\" is a number, true or false", name, j + 1);
             }
             const char *it = vlb_type(t, cpp, &kind, &inner);
             if (!it) { free(args.p); free(decl.p); free(table.p); return vlb_no(err, errlen, VU_E_ARG, "%s: the type \"%s\" of %s is not possible in glue yet", name, t, in); }
-            if (cpp) snprintf(line, sizeof line, "    auto x%u = a.get<%s>(%u);\n", j, it, j);
+            if (cpp && lang == 5 && kind == 4) snprintf(line, sizeof line, "    auto s%u = a.get<%s>(%u); const char *x%u = vh::cstr(s%u);\n", j, it, j, j, j);
+            else if (cpp) snprintf(line, sizeof line, "    auto x%u = a.get<%s>(%u);\n", j, it, j);
             else snprintf(line, sizeof line, "a.get::<%s>(%u)?", it, j);
             wjb_put(cpp ? &decl : &args, line, strlen(line));
-            if (cpp) { snprintf(line, sizeof line, "%sx%u%s", j ? ", " : "", j, lang == 5 && kind == 4 ? ".c_str()" : ""); wjb_put(&args, line, strlen(line)); }
+            if (cpp) { snprintf(line, sizeof line, "%sx%u", j ? ", " : "", j); wjb_put(&args, line, strlen(line)); }
             else if (j + 1 < nin) wjb_put(&args, ", ", 2);
             if (cpp) snprintf(line, sizeof line, "%s{\"%s\", %d, %d, %s%s%s, false}", j ? ", " : "", in, kind, inner, *def ? "\"" : "nullptr", def, *def ? "\"" : "");
             else snprintf(line, sizeof line, "%svh::In { name: \"%s\", kind: %d, inner: %d, default: %s%s%s, repeated: false }", j ? ", " : "", in, kind, inner, *def ? "Some(\"" : "None", def, *def ? "\")" : "");
@@ -192,7 +208,7 @@ static int vlb_glue(int lang, const WJDoc *d, int64_t x, const char *addon, cons
         if (!nin) { snprintf(line, sizeof line, cpp ? "    {\"%s\", {" : "        vh::Fn { name: \"%s\", inputs: vec![", name); wjb_put(&table, line, strlen(line)); }
         snprintf(line, sizeof line, cpp ? "}, %d, %d, f%u},\n" : "], out: %d, out_inner: %d, call: f%u },\n", okind, oinner, k);
         wjb_put(&table, line, strlen(line));
-        if (cpp) snprintf(line, sizeof line, "static void f%u(const vh::Args &a, vh::Out &o) {\n%.*s    vh::put(o, %s(%.*s));\n}\n", k, (int)decl.n, decl.p ? (const char *)decl.p : "", call, (int)args.n, args.p ? (const char *)args.p : "");
+        if (cpp) snprintf(line, sizeof line, "static void f%u(const vh::Args &a, vh::Out &o) {\n%.*s    vh::put(o, vh::call([](auto &&...y) -> decltype(%s(std::forward<decltype(y)>(y)...)) { return %s(std::forward<decltype(y)>(y)...); }%s%.*s));\n}\n", k, (int)decl.n, decl.p ? (const char *)decl.p : "", call, call, args.n ? ", " : "", (int)args.n, args.p ? (const char *)args.p : "");
         else snprintf(line, sizeof line, "fn f%u(a: &vh::Args, o: &mut vh::Out) -> Result<(), String> { o.put(%s(%.*s)) }\n", k, call, (int)args.n, args.p ? (const char *)args.p : "");
         ok = strlen(line) < sizeof line - 1;
         free(args.p); free(decl.p);
@@ -231,7 +247,9 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
     const int L = langs[li].lang;
     if (!vlb_form(name, VLB_LOW, VLB_LOW VLB_DIG, 40)) return vlb_no(err, errlen, VU_E_ARG, "the name of an add-on with functions has small letters and digits and begins with a letter: it begins its functions in formulas (SHOP.PRICE)");
     char interp[PATH_MAX] = "", real[PATH_MAX], path[PATH_MAX];
-    if (langs[li].program && vlb_which(langs[li].program, interp, sizeof interp))
+    const int which = langs[li].program ? vlb_which(langs[li].program, interp, sizeof interp) : 0;
+    if (which == -2) return vlb_no(err, errlen, VU_E_NOTFOUND, "the %s on PATH is only a stand-in of a manager of versions (mise, asdf, rbenv, pyenv). Put the folder of the real one first in PATH, as its manager names it (mise where %s)", langs[li].program, langs[li].program);
+    if (which)
         return vlb_no(err, errlen, VU_E_NOTFOUND, "%s is not on this computer (not on PATH). Vcol brings the host for %s, not the language: install it yourself; Vcol fetches nothing", langs[li].program, lang);
     if (!v9_realpath(from, real)) return vlb_no(err, errlen, VU_E_NOTFOUND, "%s: %s", from, strerror(errno));
     uint64_t size = 0;
@@ -256,6 +274,14 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
     struct stat st; lstat(real, &st);
     if (mkdir(lib, 0700)) rc = vlb_no(err, errlen, VU_E_IO, "%s: %s", lib, strerror(errno));
     else if (snprintf(path, sizeof path, "%s/%s", lib, base) >= (int)sizeof path || vlb_copy(real, S_ISDIR(st.st_mode) ? lib : path, 0)) rc = vlb_no(err, errlen, VU_E_IO, "the library could not be copied");
+    if (!rc && L == 1 && S_ISDIR(st.st_mode)) {                       /* a package given by its own folder keeps its name: its parts find each other by it (from .rates import vat) */
+        char init[PATH_MAX + 16];
+        if (snprintf(init, sizeof init, "%s/__init__.py", real) < (int)sizeof init && !access(init, R_OK)) {
+            vlb_remove(lib, 0);
+            if (!vlb_form(base, VLB_UP VLB_LOW "_", VLB_UP VLB_LOW VLB_DIG "_", 100)) rc = vlb_no(err, errlen, VU_E_ARG, "%s is a package of Python, and its folder has no name that Python can load", base);
+            else if (mkdir(lib, 0700) || vlb_copy(real, path, 0)) rc = vlb_no(err, errlen, VU_E_IO, "the library could not be copied");
+        }
+    }
     /* functions.json: what the host reads. modules: what it loads, found by name */
     WJBuf fj = {NULL, 0, 0}, mods = {NULL, 0, 0};
     char full[64]; snprintf(full, sizeof full, "%s-%s", name, langs[li].suffix);
@@ -343,7 +369,13 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
                 WJDoc a; wj_init(&a);
                 const int64_t r = wj_parse(&a, out.p, out.n), okn = vlb_member(&a, r, "ok"), txt = vlb_member(&a, r, "text");
                 if (okn < 0 || a.node[okn].t != WJ_TRUE) {
-                    char said[400] = ""; vlb_str(&a, txt, said, sizeof said);
+                    char said[400] = "";                              /* the first error, not the first warning; cut between two letters */
+                    if (txt >= 0 && a.node[txt].t == WJ_STR) {
+                        const char *t = (const char *)a.text + a.node[txt].v.s.a, *from_ = t; const size_t tn = (size_t)a.node[txt].v.s.b;
+                        for (size_t z = 0; z + 5 < tn; z++) if (!memcmp(t + z, "error", 5)) { from_ = t + z; while (from_ > t && from_[-1] != '\n') from_--; break; }
+                        size_t m = tn - (size_t)(from_ - t); if (m > sizeof said - 1) { m = sizeof said - 1; while (m && ((uint8_t)from_[m] & 0xC0) == 0x80) m--; }
+                        memcpy(said, from_, m); said[m] = 0;
+                    }
                     rc = vlb_no(err, errlen, VU_E_ARG, "the compiler refused the glue: %s", *said ? said : "(it said nothing)");
                 }
                 wj_free(&a);

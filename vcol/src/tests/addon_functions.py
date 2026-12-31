@@ -510,9 +510,336 @@ def work_sockets(h):
     st.close(); dg.close()
 
 
+# ---------------------------------------------------------------- the audit of 2026-12-31 (.dmp/design/addon-audit.md)
+def result(r):
+    assert "error" not in r, r
+    return r["result"]
+
+
+PY2 = '''
+from __future__ import annotations
+import os
+from decimal import Decimal
+from typing import Optional
+print("hello while loading")
+def loud(a: float) -> float:
+    print("hi"); os.write(1, b"raw bytes to fd 1"); return a * 2
+def cut(a: float) -> int: return a
+def tab(a: str, sep: str = "\\t", q: str = 'say "x"\\n') -> str: return a + sep + q
+def big(a: int) -> int: return a * 10 ** 18
+def maybe(a: float, rate: float | None = None) -> Optional[float]: return None if a < 0 else a * (2 if rate is None else rate)
+def money(a: Decimal) -> Decimal: return a
+def third(a: float) -> Decimal: return Decimal(a) / 3
+def leave(a: float) -> float: raise SystemExit("bye")
+def listen(a: float) -> float:
+    import sys
+    return float(len(sys.stdin.read())) + a
+'''
+
+
+def python_exact(h):
+    if not have("python3"):
+        return SKIPPED.append("python_exact: no python3")
+    attach(h, "python", h.write("py/pricing.py", PY2))
+    assert result(h.try_("PRICING.LOUD", "2")) == 4
+    assert "no whole number" in h.try_("PRICING.CUT", "2.7")["error"]
+    assert result(h.try_("PRICING.CUT", "3")) == 3
+    assert result(h.try_("PRICING.TAB", "a")) == 'a\tsay "x"\n'
+    assert "too large" in h.try_("PRICING.BIG", "100")["error"]
+    assert result(h.try_("PRICING.MAYBE", "3")) == 6 and result(h.try_("PRICING.MAYBE", "-3")) is None
+    assert result(h.try_("PRICING.MONEY", "12.34")) == 12.34
+    assert "places" in h.try_("PRICING.THIRD", "1")["error"]
+    assert "bye" in h.try_("PRICING.LEAVE", "1")["error"]
+    assert result(h.try_("PRICING.LISTEN", "1")) == 1                 # what it reads is empty, never a message of Vcol
+    h.table([1, 100, 2])
+    got = rows(h.sql("SELECT id, pricing.tab(name) AS t, CASE WHEN id <> 1 THEN pricing.big(net) END AS b FROM t ORDER BY id"))
+    assert [r["b"] for r in got] == [10 ** 18, None, 2 * 10 ** 18] and got[0]["t"] == 'n0\tsay "x"\n', got      # the one bad row is not used
+
+
+def rows(out):
+    return out[0]["rows"] if isinstance(out[0], dict) and "rows" in out[0] else out
+
+
+def python_package(h):
+    if not have("python3"):
+        return SKIPPED.append("python_package: no python3")
+    h.write("pricing/__init__.py", "from .rates import vat\n")
+    h.write("pricing/rates.py", "from . import base\ndef vat(a: float) -> float: return a * base.RATE\n")
+    h.write("pricing/base.py", "RATE = 1.5\n")
+    attach(h, "python", h.dir + "/pricing")
+    assert result(h.try_("PRICING.VAT", "2")) == 3
+
+
+def words_defaults(h):
+    """defaults given as numbers, not as texts"""
+    if not have("python3"):
+        return SKIPPED.append("words_defaults: no python3")
+    w = {"func": [{"name": "F", "call": "pricing.f", "in": [{"name": "a", "type": "number"}, {"name": "b", "type": "number", "default": 0.5}, {"name": "c", "type": "yesno", "default": True}], "out": "number"},
+                  {"name": "G", "call": "pricing.g", "in": [{"name": "a", "type": "number"}, {"name": "b", "type": "number", "default": "null"}], "out": "number"}]}
+    attach(h, "python", h.write("py/pricing.py", "def f(a, b, c): return a * b if c else -1.0\ndef g(a, b=7): return a * b\n"), "--words", h.write("w.json", json.dumps(w)))
+    assert result(h.try_("PRICING.F", "3")) == 1.5
+    assert result(h.try_("PRICING.G", "3")) == 21                     # left out: the default of the library itself
+
+
+def lazy_inputs(h):
+    shop(h)
+    h.table([0, 5, 10])
+    got = rows(h.sql("SELECT id, CASE WHEN id > 0 THEN shop.price(10 / id, 0) END AS p, CASE WHEN name = '7' THEN shop.price(CAST(name AS float), 0) ELSE 1 END AS q FROM t ORDER BY id"))
+    assert [(r["p"], r["q"]) for r in got] == [(None, 1), (10, 1), (5, 1)], got
+    out = h.sql("SELECT shop.price(10 / id, 0) AS p FROM t", code=None)
+    assert "division by zero" in out, out                             # where the value is used the error stays
+
+
+def large_blocks(h):
+    """60 texts of 1 MB each go to the add-on in blocks of about 4 MiB"""
+    shop(h)
+    h.table([1])
+    n = "a" * 1000
+    h.write("b.sql", "CREATE TABLE b (id int primary key, s text); " + "; ".join("INSERT INTO b VALUES (%d, repeat('%s', 1000))" % (k, n) for k in range(60)))
+    h("sql", "s.vcol", "-f", "b.sql")
+    got = rows(h.sql("SELECT id, length(shop.label(s)) AS n FROM b ORDER BY id"))
+    assert len(got) == 60 and all(r["n"] > 10 ** 6 for r in got), got[:3]
+
+
+def stored(h):
+    """a view that calls an add-on waits for a yes for its file"""
+    shop(h)
+    h.table([1, 2])
+    h.sql("CREATE VIEW v AS SELECT id, shop.price(net, 0) AS p FROM t")
+    assert "vcol addon allow" in h.sql("SELECT * FROM v", code=None)
+    h("addon", "allow", "s.vcol", "other", "--yes")
+    assert "vcol addon allow" in h.sql("SELECT * FROM v", code=None)  # the yes for another add-on is none
+    h("addon", "allow", "s.vcol", "shop", "--yes")
+    assert [r["p"] for r in rows(h.sql("SELECT * FROM v ORDER BY id"))] == [1, 2]
+    h("addon", "allow", "s.vcol", "SHOP", "--off")
+    assert "vcol addon allow" in h.sql("SELECT * FROM v", code=None)
+    assert rows(h.sql("SELECT shop.price(net, 0) AS p FROM t ORDER BY id"))[0]["p"] == 1      # what the user writes needs none
+
+
+JS2 = '''
+console.log("hello while loading");
+export function price(net, rate = 0.2) { console.log("hi"); return net * (1 + rate); }
+export function cut(a) { return a; }
+export function money(a) { return a; }
+export function text(a) { return a > 1 ? 5 : "ok"; }
+export function thrown(a) { throw "just a text"; }
+'''
+
+
+def javascript_exact(h):
+    if not have("node"):
+        return SKIPPED.append("javascript_exact: no node")
+    h.write("js/pricing.mjs", JS2)
+    h.write("js/pricing.d.mts", "export declare function price(net: number, rate?: number): number;\nexport declare function text(a: number): string;\nexport declare function thrown(a: number): number;\n")
+    f = lambda n, i, o: {"name": n.upper(), "call": "pricing.mjs." + n, "in": [{"name": "a", "type": i}], "out": o}
+    attach(h, "javascript", h.dir + "/js", "--words", h.write("w.json", json.dumps({"func": [f("cut", "number", "whole"), f("money", "decimal(2)", "decimal(2)")]})))
+    assert abs(result(h.try_("PRICING.PRICE", "100")) - 120) < 1e-9 and result(h.try_("PRICING.PRICE", "100", "1")) == 200
+    assert "no whole number" in h.try_("PRICING.CUT", "2.7")["error"]
+    assert result(h.try_("PRICING.MONEY", "12.34")) == 12.34 and result(h.try_("PRICING.MONEY", "-0.05")) == -0.05
+    assert "number where a text" in h.try_("PRICING.TEXT", "2")["error"] and result(h.try_("PRICING.TEXT", "1")) == "ok"
+    assert h.try_("PRICING.THROWN", "2")["error"] == "just a text"
+
+
+JAVA2 = '''
+public final class P {
+    static { System.out.println("loading"); }
+    public static double loud(double a) { System.out.println("hi"); return a; }
+    public static double sum(double first, double... more) { double s = first; for (double x : more) s += x; return s; }
+    public static double half(long a) { return a / 2.0; }
+    public static double total(double[] v) { double s = 0; for (double x : v) s += x; return s; }
+    public static int small(int a) { return a; }
+}
+'''
+
+
+def java_exact(h):
+    if not (have("java") and have("javac") and have("jar")):
+        return SKIPPED.append("java_exact: no java, javac or jar")
+    src = h.write("j/P.java", JAVA2)
+    subprocess.run(["javac", "-proc:none", "-d", h.dir + "/c", src], check=True)
+    subprocess.run(["jar", "cf", h.dir + "/p.jar", "-C", h.dir + "/c", "."], check=True)
+    n = lambda name, **k: dict({"name": name, "type": "number"}, **k)
+    w = [{"name": "SUM", "call": "P.sum", "in": [n("a"), n("b", repeated=True)], "out": "number"}, {"name": "HALF", "call": "P.half", "in": [{"name": "a", "type": "whole", "default": 5}], "out": "whole"},
+         {"name": "TOTAL", "call": "P.total", "in": [n("v")], "out": "number", "kind": "all"}]
+    attach(h, "java", h.dir + "/p.jar", "--set", "memory=4096", "--words", h.write("w.json", json.dumps({"func": w})))
+    assert result(h.try_("PRICING.LOUD", "2")) == 2
+    assert result(h.try_("PRICING.SUM", "1", "2", "3", "4")) == 10
+    assert "no whole number" in h.try_("PRICING.HALF")["error"] and result(h.try_("PRICING.HALF", "4")) == 2
+    assert result(h.try_("PRICING.TOTAL", "1", "2", "3.5")) == 6.5
+    assert "too large" in h.try_("PRICING.SMALL", "5000000000")["error"]
+
+
+KT = '''
+package tax
+fun net(gross: Double, rate: Double): Double { println("hi"); require(gross >= 0) { "below zero" }; return gross / (1 + rate) }
+fun shout(s: String): String = s.uppercase()
+fun maybe(a: Long): Long? = if (a < 0) null else a * 2
+'''
+
+
+def kotlin(h):
+    kc = shutil.which("kotlinc")
+    if not (have("java") and kc):
+        return SKIPPED.append("kotlin: no java or kotlinc")
+    src = h.write("k/Rates.kt", KT)
+    subprocess.run([kc, src, "-include-runtime", "-d", h.dir + "/rates.jar"], check=True, capture_output=True)
+    attach(h, "kotlin", h.dir + "/rates.jar", "--set", "memory=4096")
+    assert abs(result(h.try_("PRICING.NET", "120", "0.2")) - 100) < 1e-9
+    assert "below zero" in h.try_("PRICING.NET", "-1", "0.2")["error"]
+    assert result(h.try_("PRICING.SHOUT", "grüße")) == "GRÜSSE"
+    assert result(h.try_("PRICING.MAYBE", "4")) == 8 and result(h.try_("PRICING.MAYBE", "-4")) is None
+
+
+RB = '''
+puts "loading"
+module TaxRates
+  def self.net(gross, rate = 0.25) = (puts "hi"; raise ArgumentError, "below zero" if gross < 0; gross / (1 + rate))
+  def self.shout(s) = s.upcase
+  def self.cut(a) = a
+  def self.day(d) = d + 1
+  def self.bytes(a) = "\\xff"
+  def self.quit(a) = exit
+end
+'''
+
+
+def ruby(h):
+    rb = shutil.which("ruby")
+    if not rb:
+        return SKIPPED.append("ruby: no ruby")
+    f = lambda n, o, *i: {"name": n.upper(), "call": "TaxRates." + n, "in": list(i), "out": o}
+    a = lambda t: {"name": "a", "type": t}
+    w = {"func": [f("net", "number", a("number"), {"name": "rate", "type": "number", "default": "null"}), f("shout", "text", a("text")), f("cut", "whole", a("number")), f("day", "date", a("date")), f("bytes", "text", a("number")), f("quit", "number", a("number"))]}
+    attach(h, "ruby", h.write("rb/tax_rates.rb", RB), "--words", h.write("w.json", json.dumps(w)))
+    assert abs(result(h.try_("PRICING.NET", "125")) - 100) < 1e-9 and result(h.try_("PRICING.NET", "120", "1")) == 60
+    assert "below zero" in h.try_("PRICING.NET", "-1")["error"]
+    assert result(h.try_("PRICING.SHOUT", "grüße")) == "GRÜSSE"
+    assert "no whole number" in h.try_("PRICING.CUT", "2.7")["error"]
+    assert result(h.try_("PRICING.DAY", "20000")) == 20001
+    assert "UTF-8" in h.try_("PRICING.BYTES", "1")["error"] and "SystemExit" in h.try_("PRICING.QUIT", "1")["error"]
+
+
+def stand_in(h):
+    """a manager of versions on PATH is not taken for the language"""
+    real = h.write("mgr/manager", b"\x7fELF no program")
+    os.chmod(real, 0o755)
+    os.makedirs(h.dir + "/shims")
+    os.symlink(real, h.dir + "/shims/ruby")
+    h.write("rb/x.rb", "module X; end")
+    was = h.env["PATH"]
+    h.env["PATH"] = h.dir + "/shims"
+    attach(h, "ruby", h.dir + "/rb", code=None)
+    h.env["PATH"] = was
+    assert "stand-in" in h.err, h.err
+
+
+CPP2 = '''
+#pragma once
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+namespace pricing {
+inline long twice(int a) { return 2L * a; }
+inline double half(long a) { return a / 2.0; }
+inline double loud(double a) { std::printf("hi\\n"); std::fflush(stdout); return a; }
+inline double bad(double) { std::string s(199, 'x'); throw std::runtime_error(s + "\\xC3\\xA9\\xC3\\xA9"); }
+template <class T> T larger(T a, T b) { return a < b ? b : a; }
+inline std::vector<int64_t> upto(long n) { std::vector<int64_t> v; for (long k = 0; k < n; k++) v.push_back(k); return v; }
+inline std::string raw(double) { return "\\xff"; }
+}
+'''
+RS2 = '''
+pub fn upto(a: i64) -> Vec<i64> { (0..a).collect() }
+pub fn loud(a: f64) -> f64 { println!("hi"); a }
+'''
+
+
+def glue(h, lang, lib, tool, extra, funcs):
+    path = shutil.which(tool)
+    if tool == "rust":
+        import glob
+        path = (sorted(glob.glob(os.path.expanduser("~/.rustup/toolchains/*/bin/rustc"))) or [shutil.which("rustc")])[-1]
+        h("dev", "on", "gcc", shutil.which("gcc"), code=None)
+    h("dev", "on", tool, path, code=None)
+    attach(h, lang, lib, "--words", h.write(lang + ".json", json.dumps(dict(extra, func=funcs))), code=None)
+    assert "becomes the add-on" in h.err, h.out + h.err
+
+
+def cpp_exact(h):
+    if not have("g++"):
+        return SKIPPED.append("cpp_exact: no g++")
+    f = lambda n, o, *i: {"name": n.upper(), "call": "pricing::" + n, "in": [{"name": "a%d" % k, "type": t} for k, t in enumerate(i)], "out": o}
+    glue(h, "cpp", os.path.dirname(h.write("cpp/pricing.hpp", CPP2)), "g++", {"header": "pricing.hpp"},
+         [f("twice", "whole", "whole"), f("half", "whole", "whole"), f("loud", "number", "number"), f("bad", "number", "number"), f("larger", "whole", "whole", "whole"), f("upto", "list of whole", "whole"), f("raw", "text", "number")])
+    assert result(h.try_("PRICING.TWICE", "21")) == 42 and "out of the range" in h.try_("PRICING.TWICE", "5000000000")["error"]
+    assert result(h.try_("PRICING.HALF", "4")) == 2 and "no whole number" in h.try_("PRICING.HALF", "5")["error"]
+    assert result(h.try_("PRICING.LOUD", "3")) == 3
+    assert h.try_("PRICING.BAD", "1")["error"] == "x" * 199
+    assert result(h.try_("PRICING.LARGER", "5000000000", "3")) == 5000000000
+    assert "UTF-8" in h.try_("PRICING.RAW", "1")["error"]
+    h.try_("PRICING.UPTO", "3")
+
+
+def rust_exact(h):
+    if not have("rustc"):
+        return SKIPPED.append("rust_exact: no rustc")
+    f = lambda n, i, o: {"name": n.upper(), "call": "pricing::" + n, "in": [{"name": "a", "type": i}], "out": o}
+    glue(h, "rust", h.write("rs/pricing.rs", RS2), "rust", {}, [f("upto", "whole", "list of whole"), f("loud", "number", "number")])
+    h.try_("PRICING.UPTO", "3")
+    assert result(h.try_("PRICING.LOUD", "3")) == 3
+    attach(h, "rust", h.write("rs/other.rs", "pub fn f(a: f64) -> f64 { let x: i64 = a; 1.0 }"), "--words", h.write("o.json", json.dumps({"func": [dict(f("f", "number", "number"), call="other::f")]})), code=None)
+    assert "mismatched types" in h.err, h.err                         # what the compiler says is shown
+
+
+def allow_formulas(cfg, text, **more):
+    j = json.loads(text)
+    for e in j["addons"]:
+        e["for"] = ["viewers", "functions"]
+        e.update(more)
+    open(cfg, "w").write(json.dumps(j))
+
+
+def limits(h):
+    """the limits of addon.json hold for LibreOffice and ffmpeg in formulas too"""
+    if not shutil.which("ffmpeg"):
+        return SKIPPED.append("limits: no ffmpeg")
+    h.table([1])
+    cfg, text = linked(h, "ffmpeg")
+    q = "SELECT ffmpeg.filter(x'00', 'hflip') AS r FROM t"
+    for lim, why in (({"for-users": "nobody"}, "not for this account"), ({"until": "2020-01-01"}, "allowed until"), ({"ask": "yes"}, "cannot be kept")):
+        allow_formulas(cfg, text, limits=lim)
+        out = h.sql(q, code=None)
+        assert why in out, (lim, out)
+    allow_formulas(cfg, text)
+    out = h.sql(q, code=None)
+    assert "kind of picture" in out, out
+    j = json.loads(text)
+    j["addons"][0].pop("for")
+    open(cfg, "w").write(json.dumps(j))
+    out = h.sql(q, code=None)
+    assert '"functions"' in out, out                                  # an entry without "for" is no second yes
+
+
+def office_types(h):
+    if not (shutil.which("soffice") or shutil.which("libreoffice")):
+        return SKIPPED.append("office_types: no LibreOffice")
+    h.table([5, 5, 7])
+    cfg, text = linked(h, "libreoffice")
+    allow_formulas(cfg, text)
+    got = rows(h.sql("SELECT id, office.text(net, '000') AS t, office.date(2026, 12, 31) AS d, office.pi() AS p, office.isodd(net) AS o, office.upper('a  b' || chr(10) || '<&' || chr(9) || 'c') AS u, office.rept('x', 0) AS e FROM t ORDER BY id"))
+    assert [r["t"] for r in got] == ["005", "005", "007"], got
+    r = got[1]
+    assert r["d"].startswith("2026-12-31") and abs(r["p"] - 3.14159265358979) < 1e-14 and r["o"] is True and r["u"] == "A  B\n<&\tC" and r["e"] == "", r
+    for bad in ("office.com.microsoft.webservice(name)", "office.org.libreoffice.rand.nv()", "office.randarray(1, 1)"):
+        out = h.sql("SELECT %s FROM t" % bad, code=None)
+        assert "not offered" in out, (bad, out)
+
+
 def main():
     tests = [by_hand, in_sql, blanks_and_errors, where_and_limit, wrong_answers, hanging, missing, never_code, formulas,
-             python, javascript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper, work_sockets]
+             python, javascript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper, work_sockets,
+             python_exact, python_package, words_defaults, lazy_inputs, large_blocks, stored, javascript_exact, java_exact, kotlin, ruby, stand_in, cpp_exact, rust_exact, limits, office_types]
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
     base, bad = tempfile.mkdtemp(prefix="af"), 0

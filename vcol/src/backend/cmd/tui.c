@@ -43,6 +43,7 @@ static int c_tui(CArgs *a) {
     if (c_has(a, "plain")) arg[n++] = "--plain";
     if (a->n) { arg[n++] = "--"; arg[n++] = a->pos[0]; }
     arg[n] = NULL;
+    { char e[600] = ""; const int no = vcol_may_start("tui", arg[0], e, sizeof e); if (no) { free(beside); free(me); return c_say(no, "%s", e); } }
     fflush(stdout); fflush(stderr);
 #ifdef _WIN32
     wchar_t *w[8]; intptr_t r;

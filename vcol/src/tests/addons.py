@@ -495,7 +495,7 @@ def setup(h):
     r = subprocess.run([v + "/vcol", "setup"], cwd=h.dir, env=h.env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
     c = v + "/config"
-    for n in "settings.json", "addon.json", "commands.json":
+    for n in "settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json":
         assert oct(os.stat(c + "/" + n).st_mode & 0o777) == "0o600", n
     assert oct(os.stat(c).st_mode & 0o777) == "0o700"
     assert json.load(open(c + "/settings.json")) == {"version": 1}

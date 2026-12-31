@@ -1021,6 +1021,8 @@ static int vho_call(XCtx *c, int host, const char *fn, uint32_t na, const XVal *
 static int qfa_run(XCtx *c, QAdd *a, XMem *m, const XE *e, const XVal *args, const uint8_t *use, uint64_t rows, XVal *res, const char **why);
 static void qfa_collect(const XE *e, QAdd **list, const XE **of, uint32_t *n, uint32_t most);
 static uint64_t qfa_next(uint64_t before);
+#define QFA_BYTES ((uint64_t)4 << 20)                                 /* the inputs of one block (functions.rs BLOCK_BYTES) */
+static const char qfa_late[] = "its inputs could not be worked out ahead";      /* as a reason: this row is worked out alone, if its value is used at all */
 
 static void *qr_get(QRun *r, uint64_t n) { void *p = xm_get(r->mem, n); if (p) memset(p, 0, (size_t)n); return p; }
 /* Names: a bare one is read in small letters. The column or table with that very spelling comes first; when there is none, the one that differs in capital letters alone (files made
@@ -3122,26 +3124,34 @@ static int qx_run(QRun *r, QSel *q, QFrame *up, XMem *m, QRows *out) {
             blk_size = qfa_next(blk_size); const uint64_t rows = n - j < blk_size ? n - j : blk_size; xm_clear(&blk);
             uint8_t *use = (uint8_t *)xm_get(&blk, rows + 1);
             if (!use) { rc = QR_BIG(); break; }
-            XVal **args = (XVal **)xm_get(&blk, nadd * sizeof *args);
+            XVal **args = (XVal **)xm_get(&blk, nadd * sizeof *args); uint8_t *late = (uint8_t *)xm_get(&blk, (rows + 1) * nadd); uint64_t bytes = 0, took = 0;
+            if (!late) { rc = QR_BIG(); break; }
+            memset(late, 0, (size_t)((rows + 1) * nadd));
             for (uint32_t z = 0; z < nadd && args && !rc; z++) if (!(args[z] = (XVal *)xm_get(&blk, (rows * adde[z]->n + 1) * sizeof **args))) rc = QR_BIG();
             if (!args && !rc) rc = QR_BIG();
-            for (uint64_t jj = 0; jj < rows && !rc; jj++) {
+            for (uint64_t jj = 0; jj < rows && !rc && bytes < QFA_BYTES; jj++, took++) {      /* large texts and pictures: fewer rows */
                 const uint64_t kk = top ? top[j + jj] : idx ? idx[j + jj] : j + jj, aa = p->grouped ? first[kk] : kk;
                 qt_fill(p, aa == UINT64_MAX || !p->nit ? NULL : qt_at(&t, aa), p->nit, row);
                 f.slot = p->grouped ? slot + kk * p->nslot : NULL;
                 if (idx) memcpy(row + p->ncol, wv + (j + jj) * p->nwin, p->nwin * sizeof *row);
                 XCtx c = qx_ctx(r, &f, &blk); use[jj] = 1;
                 if (q->having && !idx) { const int ok = x_true(&c, q->having); if (ok < 0) { rc = c.code; break; } use[jj] = (uint8_t)ok; }
-                for (uint32_t z = 0; z < nadd && use[jj] && !rc; z++) for (uint32_t y = 0; y < adde[z]->n && !rc; y++) if (x_eval(&c, adde[z]->a[y], &args[z][jj * adde[z]->n + y])) rc = c.code;
+                for (uint32_t z = 0; z < nadd && use[jj]; z++) for (uint32_t y = 0; y < adde[z]->n; y++) {
+                    XVal *to = &args[z][jj * adde[z]->n + y];
+                    if (x_eval(&c, adde[z]->a[y], to)) { late[z * rows + jj] = 1; c.code = 0; c.none = 0; r->err[0] = 0; vt_code = 0; break; }      /* CASE WHEN n > 0 THEN f(1 / n): an error counts only where the value is used, and there it comes again */
+                    bytes += 8 + (to->t == XV_TEXT || to->t == XV_BYTES || to->t == XV_JSON ? to->n : 0);
+                }
             }
+            const uint64_t whole = rows;
             for (uint32_t z = 0; z < nadd && !rc; z++) {
-                QAdd *a = adds[z]; XCtx c = qx_ctx(r, &f, m);
-                a->ready = 0;
+                QAdd *a = adds[z]; XCtx c = qx_ctx(r, &f, m); uint8_t *mine = late + z * whole;
+                a->ready = 0; for (uint64_t jj = 0; jj < took; jj++) mine[jj] = (uint8_t)(use[jj] && !mine[jj]);
                 if (!(a->res = (XVal *)xm_get(&blk, (rows + 1) * sizeof *a->res)) || !(a->why = (const char **)xm_get(&blk, (rows + 1) * sizeof *a->why))) { rc = QR_BIG(); break; }
-                if (qfa_run(&c, a, m, adde[z], args[z], use, rows, a->res, a->why)) { rc = c.code ? c.code : VU_E_OTHER; break; }
-                a->base = j; a->n = rows; a->ready = 1;
+                if (qfa_run(&c, a, m, adde[z], args[z], mine, took, a->res, a->why)) { rc = c.code ? c.code : VU_E_OTHER; break; }
+                for (uint64_t jj = 0; jj < took; jj++) if (use[jj] && !mine[jj]) a->why[jj] = qfa_late;
+                a->base = j; a->n = took; a->ready = 1;
             }
-            blk_end = j + rows;
+            blk_end = j + took;
             if (rc) break;
         }
         for (uint32_t z = 0; z < nadd; z++) adds[z]->cur = j;
@@ -3181,15 +3191,29 @@ static int qx_run(QRun *r, QSel *q, QFrame *up, XMem *m, QRows *out) {
  * The processes end with the command (x_done); a plan that outlives it finds its function anew */
 static __thread VcolAddonFn **qfa_fns; static __thread uint32_t qfa_nfns, qfa_capfns; static __thread uint64_t qfa_gen = 1;
 static void qfa_end(void) { for (uint32_t k = 0; k < qfa_nfns; k++) vcol_addon_fn_close(qfa_fns[k]); free(qfa_fns); qfa_fns = NULL; qfa_nfns = qfa_capfns = 0; qfa_gen++; }
+/* May what is stored in this file call the functions of the add-on `prefix`? The yes of this account, for this file and this add-on, in the list of what is approved (section 8 of the design).
+ * what: 0 is it there, 1 say it, 3 take it back. 1: yes, 0: no, < 0 */
+static int qfa_yes(Vdb *d, const char *prefix, int what, char *err, size_t errlen) {
+    HdrOf of; char t[120]; uint8_t h[32]; memset(&of, 0, sizeof of); if (d->plain) hdr_of_path(d->file, &of); else { const int rc = qv_of(d, &of, err, errlen); if (rc) return rc; }
+    int n = snprintf(t, sizeof t, "vcol: functions of the add-on\n%.63s", prefix); for (int k = 0; k < n; k++) if (t[k] >= 'A' && t[k] <= 'Z') t[k] = (char)(t[k] + 32);
+    v9_sha256((const uint8_t *)t, (uint64_t)n, h);
+    return qv_trust(what, &of, h, NULL, NULL, err, errlen);
+}
+int vdb_addon_yes(Vdb *d, const char *prefix, int what, char *err, size_t errlen) {
+    VD_BEGIN(d); int rc = rg_need(d, NULL, NULL, RG_GRANT, err, errlen); if (rc) return rc;
+    if (!prefix || !*prefix || strlen(prefix) > 63) return vu_fail(err, errlen, VU_E_ARG, "the beginning of the functions of an add-on, like shop for SHOP.PRICE");
+    return qfa_yes(d, prefix, what, err, errlen);
+}
+static char *qfa_me(Vdb *d) { WJBuf me = {0}; if (d) rg_me(d, &me); if (!me.n) { free(me.p); return NULL; } wjb_put(&me, "", 1); return (char *)me.p; }      /* the account that asks, for free() */
 static int qfa_find(QRun *r, QAdd *a, char *err, size_t errlen) {
     char e[300]; int why = 0;
     if (vcol_addons_ready(e, sizeof e)) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s() needs the add-ons, and they cannot be read: %s", a->name, e);
     char prefix[64]; const char *dot = strchr(a->name, '.'); const size_t pn = dot ? (size_t)(dot - a->name) : 0; snprintf(prefix, sizeof prefix, "%.*s", (int)(pn < 63 ? pn : 63), a->name);
     if (vfc_taken(prefix)) return vu_fail(err, errlen, VU_E_ARG, "%s() cannot be a function of an add-on: functions of Vcol begin with %s. as well, and those count", a->name, prefix);
-    WJBuf me = {0}; if (r && r->d) { rg_me(r->d, &me); wjb_put(&me, "", 1); }
-    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); ask.account = me.n > 1 ? (const char *)me.p : NULL; vcol_addons_clock(&ask.now, &ask.offset);
+    char *me = qfa_me(r ? r->d : NULL);
+    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); ask.account = me; vcol_addons_clock(&ask.now, &ask.offset);
     VcolAddonFn *f = vcol_addon_fn_find(a->name, &ask, &a->info, &why, e, sizeof e);
-    free(me.p);
+    free(me);
     if (!f) return vu_fail(err, errlen, why == VCOL_ADDON_NOBODY ? VU_E_ARG : vcol_addons_code(why), "%s", e);
     if (qfa_nfns == qfa_capfns) { qfa_capfns = qfa_capfns ? qfa_capfns * 2 : 8; qfa_fns = (VcolAddonFn **)edit_xrealloc(qfa_fns, qfa_capfns * sizeof *qfa_fns); }
     qfa_fns[qfa_nfns++] = f; x_done_more = qfa_end;
@@ -3201,8 +3225,13 @@ static int qfa_bind(QRun *r, XE *e) {
     if (!a) return QR_BIG();
     a->how = QS_ADDON; a->name = o->name;
     { char prefix[16]; const char *dot = strchr(a->name, '.'); snprintf(prefix, sizeof prefix, "%.*s", dot && dot - a->name < 15 ? (int)(dot - a->name) : 0, a->name);
+      if (r->d && (r->views || vfc_stored)) {                         /* it stands in the file, and the file may come from anywhere */
+          char pre[64]; snprintf(pre, sizeof pre, "%.*s", dot && dot - a->name < 63 ? (int)(dot - a->name) : 0, a->name);
+          if ((rc = qfa_yes(r->d, pre, 0, r->err, r->errlen)) < 0) return rc;
+          if (!rc) return QR_NO(VU_E_PERM, "%s stored in this file calls %s(), a function of an add-on. That needs a yes once for this file: vcol addon allow FILE %s", r->views ? "a view" : "a formula", a->name, pre);
+      }
       if ((a->host = vho_host(prefix))) {                             /* the user's LibreOffice or ffmpeg: checked here, started per block */
-          char *nm = NULL, said[300]; if ((rc = vho_ready(a->host, r->err, r->errlen))) return rc;
+          char *nm = NULL, said[300]; VhoMay may; char *me = qfa_me(r->d); rc = vho_ready(a->host, me, &may, r->err, r->errlen); free(me); vcol_addon_free(may.prog); if (rc) return rc;
           if (a->host == 2 && strcasecmp(dot + 1, "filter")) return QR_NO(VU_E_ARG, "ffmpeg has one function here: FFMPEG.FILTER(picture or sound, filter, options)");
           if (a->host == 1) { if (vcol_addon_program_check(1, dot + 1, NULL, &nm, said, sizeof said)) return QR_NO(VU_E_ARG, "%s", said); { const XVal h = qs_text(r, nm); a->hname = (const char *)h.v.p; } vcol_addon_free(nm); if (!a->hname) return QR_BIG(); }
           if (a->host == 2 && (e->n < 2 || e->n > 3)) return QR_NO(VU_E_ARG, "FFMPEG.FILTER takes a picture or sound, the name of a filter, and its options");
@@ -3273,10 +3302,13 @@ static int qfa_run(XCtx *c, QAdd *a, XMem *m, const XE *e, const XVal *args, con
     WJBuf b = {0}; int rc = 0;
     for (uint32_t z = 0; z < ncol && !rc; z++) {
         uint8_t kd, in, fl; qfa_type(i, z, &kd, &in, &fl); VfcCol col; vfc_begin(&col, kd, in, ns);
-        XVal d = xv_null();
-        if (z >= e->n) { const char *t = vcol_addon_fn_default(a->f, z); if (t && strcmp(t, "null")) { size_t l = strlen(t); if (l >= 2 && t[0] == '"' && t[l - 1] == '"') { t++; l -= 2; } d = xv_bytes(XV_TEXT, t, l); } }
-        for (uint32_t s = 0; s < ns && !rc; s++) rc = qfa_put(c, &col, z < e->n ? &args[(uint64_t)sent[s] * e->n + z] : &d);
-        vfc_end(&col, &b);
+        XVal d = xv_null(); char *own = NULL;
+        if (z >= e->n) { size_t l = 0; const char *t = vfc_default(vcol_addon_fn_default(a->f, z), &l, &own); if (t) d = xv_bytes(XV_TEXT, t, l); }
+        for (uint32_t s = 0; s < ns && !rc; s++) {
+            if (!(rc = qfa_put(c, &col, z < e->n ? &args[(uint64_t)sent[s] * e->n + z] : &d)) || rows == 1 || z >= e->n) continue;
+            rc = 0; c->code = 0; c->none = 0; c->err[0] = 0; vfc_blank(&col); why[sent[s]] = qfa_late;      /* it does not fit this type: said when its value is used */
+        }
+        vfc_end(&col, &b); free(own);
     }
     const uint8_t *out = NULL; uint64_t outn = 0; char err[300];
     if (!rc && (rc = vcol_addon_fn_call(a->f, b.p, b.n, ncol, ns, 0, &out, &outn, err, sizeof err))) { free(b.p); return x_no(c, vcol_addons_code(rc), "%s", err); }
@@ -3289,7 +3321,7 @@ static int qfa_run(XCtx *c, QAdd *a, XMem *m, const XE *e, const XVal *args, con
         for (uint32_t k = 0; k < nf && restn - at >= 8; k++) {
             const uint32_t row = vfc_r32(rest + at), l = vfc_r32(rest + at + 4); at += 8; if (restn - at < l) break;
             char *w = (char *)xm_get(m, (uint64_t)l + 1); if (!w) break; memcpy(w, rest + at, l); w[l] = 0; at += l;
-            if (row < ns) { why[sent[row]] = w; res[sent[row]] = xv_null(); }
+            if (row < ns && why[sent[row]] != qfa_late) { why[sent[row]] = w; res[sent[row]] = xv_null(); }
         }
     }
     return 0;
@@ -3298,8 +3330,8 @@ static int qfa_call(XCtx *c, const XE *e, XVal *out) {
     QAdd *a = (QAdd *)e->own;
     if (a->ready && a->cur >= a->base && a->cur - a->base < a->n) {    /* worked out with its block */
         const uint64_t k = a->cur - a->base;
-        if (a->why[k]) return x_no(c, VU_E_DATA, "%s(): %s", a->name, a->why[k]);
-        *out = a->res[k]; return 0;
+        if (a->why[k] && a->why[k] != qfa_late) return x_no(c, VU_E_DATA, "%s(): %s", a->name, a->why[k]);
+        if (!a->why[k]) { *out = a->res[k]; return 0; }
     }
     XVal *args = (XVal *)xm_get(c->mem, (uint64_t)e->n * sizeof *args + 8); const uint8_t use = 1; const char *why = NULL;
     if (!args) return x_no(c, VU_E_LIMIT, "the command needs more memory than it may use");

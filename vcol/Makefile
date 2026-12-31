@@ -54,7 +54,7 @@ SAFE = $(TOP)/src/backend/_safe
 RUST = $(B)/rust/$(if $(RUST_TARGET),$(RUST_TARGET)/)release/libvcol_safe_ffi.a
 SYSLIBS := $(LIBS)
 override LIBS := $(RUST) $(LIBS)
-$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs $(SAFE)/addons/src/*.rs $(SAFE)/fs/src/*.rs $(SAFE)/wire/src/*.rs $(SAFE)/door/src/*.rs) $(SAFE)/wire/Cargo.toml $(SAFE)/door/Cargo.toml $(SAFE)/addons/Cargo.toml $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
+$(RUST): $(wildcard $(SAFE)/src/*.rs $(SAFE)/ffi/src/*.rs $(SAFE)/addons/src/*.rs $(SAFE)/addons/lists/*.json $(SAFE)/fs/src/*.rs $(SAFE)/wire/src/*.rs $(SAFE)/door/src/*.rs) $(SAFE)/wire/Cargo.toml $(SAFE)/door/Cargo.toml $(SAFE)/addons/Cargo.toml $(SAFE)/Cargo.toml $(SAFE)/ffi/Cargo.toml $(SAFE)/Cargo.lock
 	cargo build --release --locked -p vcol-safe-ffi $(if $(RUST_TARGET),--target $(RUST_TARGET)) --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 
 all: lib cli
@@ -178,6 +178,7 @@ check-addons: check-hosts $(B)/addons $(B)/vcol
 	cargo build --release --locked -p vcol-addons --examples --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 	cd $(REPO) && python3 $(TOP)/src/tests/addons.py $(B)/vcol $(B)/rust/release/examples
 	cd $(REPO) && python3 $(TOP)/src/tests/addon_functions.py $(B)/vcol $(B)/rust/release/examples
+	cd $(REPO) && python3 $(TOP)/src/tests/start_lists.py $(B)/vcol $(B)/rust/release/examples
 
 # columns in the memory of a graphics card: a made one, and the real one if there is one
 $(B)/card: $(TOP)/src/tests/card.c $(TOP)/src/tests/card.h $(MODULES) $(RUST)

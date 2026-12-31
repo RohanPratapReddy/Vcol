@@ -35,9 +35,42 @@ _EPOCH = _dt.date(1970, 1, 1)
 _EPOCH_T = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 _KINDS = {"row": 1, "all": 2, "list": 3}
 _functions = []
+_WIDE = _dec.Context(prec=80)
+_pipe = None                                                         # (from Vcol, to Vcol) once a library can no longer reach them
+
+
+def _take_pipe():
+    """The messages keep the standard input and output for themselves. What a library prints goes to the standard error, which Vcol notes; what it reads is empty."""
+    global _pipe
+    if _pipe is None:
+        import os as _os
+        o = _os.dup(1)
+        _os.dup2(2, 1)
+        i = _os.dup(0)
+        r, w = _os.pipe()
+        _os.close(w)
+        _os.dup2(r, 0)
+        _os.close(r)
+        _pipe = (_os.fdopen(i, "rb"), _os.fdopen(o, "wb"))
+    return _pipe
+
+
+def _plain(t):
+    """float | None and Optional[float] -> float: every result and every input may be blank"""
+    a = [x for x in getattr(t, "__args__", ()) if x is not type(None)]
+    return a[0] if len(a) == 1 and len(getattr(t, "__args__", ())) == 2 and getattr(t, "__origin__", None) is not dict else t
+
+
+def signature(f):
+    """with the types themselves, also where the file says `from __future__ import annotations` and they are texts"""
+    try:
+        return _inspect.signature(f, eval_str=True)
+    except (NameError, SyntaxError, AttributeError, TypeError):      # a type that is not there while it runs, or a Python before 3.10
+        return _inspect.signature(f)
 
 
 def _type_of(t):
+    t = _plain(t)
     if t is _inspect.Parameter.empty or t is float:
         return (_NUMBER, 0)
     if t is bool:
@@ -63,7 +96,7 @@ def function(name=None, *, same=False, kind="row", places=2, blank="skip"):
         raise ValueError("kind is row, all or list")
 
     def take(f):
-        sig = _inspect.signature(f)
+        sig = signature(f)
         inputs = []
         for p in sig.parameters.values():
             a = p.annotation
@@ -119,7 +152,7 @@ def parse_type(s):
 
 def register(name, call, inputs, result, kind="row", same=False, about=""):
     """For hosts that know the types from words, not from annotations. inputs: [(name, "number", default or None, repeated)]."""
-    ins = [(n, parse_type(t), d, bool(r), False) for (n, t, d, r) in inputs]
+    ins = [(n, parse_type(t), d if d is None or isinstance(d, str) else default_text(d), bool(r), False) for (n, t, d, r) in inputs]
     _functions.append({"name": name.upper(), "inputs": ins, "result": parse_type(result), "kind": _KINDS[kind], "same": same, "about": about[:200], "call": call})
 
 
@@ -198,7 +231,7 @@ def _read_columns(b, count):
                 elif kind == _DATE: v = _EPOCH + _dt.timedelta(days=_st.unpack_from("<q", b, p)[0])
                 elif kind == _TIME: v = _EPOCH_T + _dt.timedelta(microseconds=_st.unpack_from("<q", b, p)[0])
                 elif kind == _YESNO: v = b[p] != 0
-                else: v = _dec.Decimal(int.from_bytes(b[p:p + 16], "little", signed=True)).scaleb(-inner)
+                else: v = _dec.Decimal(int.from_bytes(b[p:p + 16], "little", signed=True)).scaleb(-inner, _WIDE)
                 vals.append(v)
             at += s * rows
         else:
@@ -219,59 +252,112 @@ def _read_columns(b, count):
     return cols
 
 
-def _write_column(t, vals):
+def _exact(v, what):
+    """A whole number, or an error: nothing is rounded in silence."""
+    import operator as _op
+    try:
+        return _op.index(v)                                          # int, bool, whole numbers of numpy
+    except TypeError:
+        pass
+    if isinstance(v, (str, bytes, bytearray)) or not hasattr(v, "__int__") or int(v) != v:
+        raise TypeError("%r is no whole number, and %s was described" % (v, what))
+    return int(v)
+
+
+def _encode(t, v):
+    """One value as bytes. What does not fit its type exactly is an error of its row."""
     kind, inner = t
-    rows = len(vals)
+    if kind == _NUMBER:
+        if isinstance(v, (str, bytes, bytearray)):
+            raise TypeError("a text where a number was described")
+        return _st.pack("<d", float(v))
+    if kind == _WHOLE:
+        n = _exact(v, "a whole number")
+        if not -(1 << 63) <= n < 1 << 63:
+            raise OverflowError("%d is too large for a whole number of 64 bits" % n)
+        return _st.pack("<q", n)
+    if kind == _DATE:
+        if isinstance(v, _dt.datetime):
+            if v.time() != _dt.time():
+                raise ValueError("%s has a time, and a date was described" % v)
+            v = v.date()
+        return _st.pack("<q", v.toordinal() - _EPOCH.toordinal())
+    if kind == _TIME:
+        if not isinstance(v, _dt.datetime):
+            v = _dt.datetime(v.year, v.month, v.day)
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=_dt.timezone.utc)
+        d = v - _EPOCH_T
+        return _st.pack("<q", (d.days * 86400 + d.seconds) * 1000000 + d.microseconds)
+    if kind == _YESNO:
+        if _exact(v, "yes or no") not in (0, 1):
+            raise ValueError("%r is neither yes nor no" % (v,))
+        return _u8(1 if v else 0)
+    if kind == _DECIMAL:
+        with _dec.localcontext() as c:
+            c.prec = 80
+            d = _dec.Decimal(v).scaleb(inner)
+            n = d.to_integral_value(rounding=_dec.ROUND_HALF_UP)
+            if n != d and not isinstance(v, float):                  # a float has no places of its own: it is rounded to those described; a Decimal says what it means
+                raise ValueError("%s has more than %d places" % (v, inner))
+        return int(n).to_bytes(16, "little", signed=True)
+    if kind == _LIST:
+        if inner == _NUMBER:
+            return b"".join(_encode((_NUMBER, 0), x) for x in v)
+        return b"".join(_encode((_YESNO if inner == _YESNO else _WHOLE, 0), x) for x in v)
+    if kind == _TEXT:
+        if not isinstance(v, str):
+            raise TypeError("%s where a text was described" % type(v).__name__)
+        return v.encode()
+    if not isinstance(v, (bytes, bytearray, memoryview)):
+        raise TypeError("%s where bytes were described" % type(v).__name__)
+    return bytes(v)
+
+
+def _write_column(t, vals):
+    """vals: what _encode gave, None for a blank"""
+    kind, inner = t
+    rows, s = len(vals), _size(kind)
     blank = bytearray((rows + 7) // 8)
     anyb = False
-    data = []
-    offs, body = [0], []
     for r, v in enumerate(vals):
         if v is None:
             blank[r // 8] |= 1 << (r % 8)
             anyb = True
-        s = _size(kind)
-        if s:
-            if v is None: data.append(b"\0" * s)
-            elif kind == _NUMBER: data.append(_st.pack("<d", float(v)))
-            elif kind == _WHOLE: data.append(_st.pack("<q", int(v)))
-            elif kind == _DATE: data.append(_st.pack("<q", (v.date() if isinstance(v, _dt.datetime) else v).toordinal() - _EPOCH.toordinal()))
-            elif kind == _TIME:
-                if v.tzinfo is None: v = v.replace(tzinfo=_dt.timezone.utc)
-                d = v - _EPOCH_T
-                data.append(_st.pack("<q", (d.days * 86400 + d.seconds) * 1000000 + d.microseconds))
-            elif kind == _YESNO: data.append(_u8(1 if v else 0))
-            else: data.append(int(_dec.Decimal(v).scaleb(inner).to_integral_value()).to_bytes(16, "little", signed=True))
-        elif kind == _LIST:
-            fmt = {_NUMBER: "d", _WHOLE: "q", _DATE: "q", _TIME: "q", _YESNO: "B"}[inner]
-            piece = b"" if v is None else _st.pack("<%d%s" % (len(v), fmt), *v)
-            body.append(piece)
-            offs.append(offs[-1] + len(piece))
-        else:
-            piece = b"" if v is None else v.encode() if kind == _TEXT else bytes(v)
-            body.append(piece)
-            offs.append(offs[-1] + len(piece))
-    head = _u8(kind) + _u8(1 if anyb else 0) + _u8(inner) + b"\0" + _u32(rows)
-    tail = b"".join(data) if _size(kind) else b"".join(_u32(o) for o in offs) + b"".join(body)
-    return head + (bytes(blank) if anyb else b"") + tail
+    body = b"".join((b"\0" * s) if v is None else v for v in vals)
+    offs = b""
+    if not s:
+        at, o = 0, [0]
+        for v in vals:
+            at += len(v or b"")
+            o.append(at)
+        offs = _st.pack("<%dI" % len(o), *o)
+    return _u8(kind) + _u8(1 if anyb else 0) + _u8(inner) + b"\0" + _u32(rows) + (bytes(blank) if anyb else b"") + offs + body
+
+
+def _said(e):
+    return ("%s: %s" % (type(e).__name__, e))[:200].encode("utf-8", "replace").decode()
 
 
 def _call(f, cols, rows):
     """-> (result column, [(row, text)])"""
-    failed = []
+    failed, t = [], f["result"]
     if f["kind"] == 1:
         out = []
+        left = [i[2] == "null" for i in f["inputs"]]                 # an input that was left out, whose default is nothing: the library's own default counts
         for r in range(rows):
             try:
-                out.append(f["call"](*[c[r] for c in cols]))
-            except Exception as e:                                   # noqa: BLE001: whatever the library says is the text of that row
+                a = [c[r] for c in cols]
+                while a and a[-1] is None and len(a) <= len(left) and left[len(a) - 1]:
+                    a.pop()
+                v = f["call"](*a)
+                out.append(None if v is None else _encode(t, v))
+            except (Exception, SystemExit) as e:                     # noqa: BLE001: whatever the library says is the text of that row
                 out.append(None)
-                failed.append((r, ("%s: %s" % (type(e).__name__, e))[:200]))
-        return _write_column(f["result"], out), failed
+                failed.append((r, _said(e)))
+        return _write_column(t, out), failed
     v = f["call"](*cols)
-    if f["kind"] == 2:
-        return _write_column(f["result"], [v]), failed
-    return _write_column(f["result"], list(v)), failed
+    return _write_column(t, [None if x is None else _encode(t, x) for x in ([v] if f["kind"] == 2 else v)]), failed
 
 
 def _serve(i, o):
@@ -297,8 +383,8 @@ def _serve(i, o):
             cols, pieces = pieces, None
         try:
             col, failed = _call(f, cols, rows)
-        except Exception as e:                                       # noqa: BLE001: the whole block failed
-            _send(o, _FAILED, _u32(0xFFFFFFFF) + _text(("%s: %s" % (type(e).__name__, e))[:200]))
+        except (Exception, SystemExit) as e:                         # noqa: BLE001: the whole block failed
+            _send(o, _FAILED, _u32(0xFFFFFFFF) + _text(_said(e)))
             continue
         for (r, t) in failed:
             _send(o, _FAILED, _u32(r) + _text(t))
@@ -306,6 +392,8 @@ def _serve(i, o):
 
 
 _ABOUT = b""
+if _sys.argv[1:] in (["describe"], ["serve"], ["look"], ["check"]):                                # before the libraries are loaded, which may print as well
+    _take_pipe()
 
 
 def main(name, version, licence="", look=None):
@@ -314,7 +402,9 @@ def main(name, version, licence="", look=None):
     words = _sys.argv[1:]
     if words == ["look"] and look is not None:
         import json as _json
-        _sys.stdout.write(_json.dumps(look))
+        o = _take_pipe()[1]
+        o.write(_json.dumps(look).encode())
+        o.flush()
         raise SystemExit(0)
     base = name.split("-")[0]
     if not base.isalnum() or not base[0].isalpha() or name.lower() != name:
@@ -322,7 +412,7 @@ def main(name, version, licence="", look=None):
     if not _functions:
         raise SystemExit("vcol_addon: no function is marked with @vcol_addon.function")
     _ABOUT = _describe(name, version, licence)
-    i, o = _sys.stdin.buffer, _sys.stdout.buffer
+    i, o = _take_pipe()
     if words == ["describe"]:
         _send(o, _DESCRIPTION, _ABOUT)
         raise SystemExit(0)

@@ -65,7 +65,7 @@ static int qv_fits(Vdb *d, const HdrOf *of, char *err, size_t errlen) {
     const int rc = qv_id(d, is.id, err, errlen); return rc ? rc : !memcmp(is.id, of->id, 16);
 }
 
-/* ---- what is approved: lines "id of the data file, hash of its programs". what: 0 is it there, 1 add it, 2 add it and take out was (NULL: none) */
+/* ---- what is approved: lines "id of the data file, hash of its programs". what: 0 is it there, 1 add it, 2 add it and take out was (NULL: none), 3 take it out */
 static void qv_hex(const uint8_t *p, int n, char *o) { for (int k = 0; k < n; k++) sprintf(o + 2 * k, "%02x", p[k]); }
 static uint32_t qv_line(const HdrOf *of, const uint8_t hash[32], char *o) {      /* data with a uid: "<uid> <digest>", others: "<id> <digest>" */
     const int is = hdr_of_is(of), n = is ? 2 * VCOL_UID_LEN : 32; qv_hex(is ? of->uid : of->id, n / 2, o); o[n] = ' '; qv_hex(hash, 32, o + n + 1); strcpy(o + n + 65, "\n"); return (uint32_t)n + 66;
@@ -83,11 +83,11 @@ static int qv_trust(int what, const HdrOf *of, const uint8_t hash[32], const Hdr
     WJBuf o = {0};
     for (uint64_t at = 0; !rc && at < n;) {
         const uint8_t *e = (const uint8_t *)memchr(t + at, '\n', (size_t)(n - at)); const uint64_t w = e ? (uint64_t)(e - t) + 1 - at : n - at;
-        if (w == nl && !memcmp(t + at, line, nl)) hit = 1;
+        if (w == nl && !memcmp(t + at, line, nl)) { hit = 1; if (what == 3) { at += w; continue; } }
         else if (was && what == 2 && w == no && !memcmp(t + at, old, no)) { at += w; continue; }
         wjb_put(&o, t + at, w); at += w;
     }
-    if (!rc && what && (!hit || was)) {
+    if (!rc && what && (what == 3 ? hit : !hit || was)) {
         if (!hit) wjb_put(&o, line, nl);
         VuStage g;
         if (!(rc = vu_stage_open(p, &g, err, errlen))) {

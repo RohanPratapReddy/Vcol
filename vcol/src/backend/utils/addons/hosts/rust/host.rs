@@ -38,7 +38,7 @@ pub mod vh {
     }
     impl Put for f64 { fn put(self, o: &mut Out) -> Result<(), String> { if o.kind != NUMBER { return Err("a number where another type was described".into()) } o.fixed(&self.to_le_bytes()); Ok(()) } }
     impl Put for f32 { fn put(self, o: &mut Out) -> Result<(), String> { f64::from(self).put(o) } }
-    impl Put for i64 { fn put(self, o: &mut Out) -> Result<(), String> { match o.kind { WHOLE => o.fixed(&self.to_le_bytes()), NUMBER => o.fixed(&(self as f64).to_le_bytes()), _ => return Err("a whole number where another type was described".into()) } Ok(()) } }
+    impl Put for i64 { fn put(self, o: &mut Out) -> Result<(), String> { match o.kind { WHOLE => o.fixed(&self.to_le_bytes()), NUMBER if self.unsigned_abs() <= 1 << 53 => o.fixed(&(self as f64).to_le_bytes()), NUMBER => return Err(format!("{self} is too large to be an exact number")), _ => return Err("a whole number where another type was described".into()) } Ok(()) } }
     impl Put for i32 { fn put(self, o: &mut Out) -> Result<(), String> { i64::from(self).put(o) } }
     impl Put for u32 { fn put(self, o: &mut Out) -> Result<(), String> { i64::from(self).put(o) } }
     impl Put for usize { fn put(self, o: &mut Out) -> Result<(), String> { i64::try_from(self).map_err(|_| "too large".to_string())?.put(o) } }
@@ -46,19 +46,32 @@ pub mod vh {
     impl Put for String { fn put(self, o: &mut Out) -> Result<(), String> { self.as_str().put(o) } }
     impl Put for &str { fn put(self, o: &mut Out) -> Result<(), String> { if o.kind != TEXT { return Err("a text where another type was described".into()) } o.piece(self.as_bytes()); Ok(()) } }
     impl Put for Vec<f64> { fn put(self, o: &mut Out) -> Result<(), String> { if o.kind != LIST || o.inner != NUMBER { return Err("a list of numbers where another type was described".into()) } let b: Vec<u8> = self.iter().flat_map(|x| x.to_le_bytes()).collect(); o.piece(&b); Ok(()) } }
+    impl Put for Vec<i64> { fn put(self, o: &mut Out) -> Result<(), String> { if o.kind != LIST || o.inner != WHOLE { return Err("a list of whole numbers where another type was described".into()) } let b: Vec<u8> = self.iter().flat_map(|x| x.to_le_bytes()).collect(); o.piece(&b); Ok(()) } }
+    impl Put for u64 { fn put(self, o: &mut Out) -> Result<(), String> { i64::try_from(self).map_err(|_| "too large for a whole number of 64 bits".to_string())?.put(o) } }
     impl Put for Vec<u8> { fn put(self, o: &mut Out) -> Result<(), String> { if o.kind != BYTES { return Err("bytes where another type was described".into()) } o.piece(&self); Ok(()) } }
     impl<T: Put> Put for Option<T> { fn put(self, o: &mut Out) -> Result<(), String> { match self { Some(v) => v.put(o), None => { o.hole(); Ok(()) } } } }
     impl<T: Put, E: std::fmt::Display> Put for Result<T, E> { fn put(self, o: &mut Out) -> Result<(), String> { match self { Ok(v) => v.put(o), Err(e) => Err(e.to_string()) } } }
 
+    // the messages keep the standard input and output for themselves: what a library prints goes to the standard error, which Vcol notes, and what it reads is empty
+    extern "C" { fn dup(fd: i32) -> i32; fn dup2(from: i32, to: i32) -> i32; }
+    static PIPE: std::sync::OnceLock<(std::fs::File, std::fs::File)> = std::sync::OnceLock::new();
+    fn pipe() -> &'static (std::fs::File, std::fs::File) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        PIPE.get_or_init(|| {
+            let (r, w) = std::io::pipe().unwrap_or_else(|_| std::process::exit(1)); drop(w);
+            // SAFETY: 0, 1 and 2 are open: Vcol started this process with them; the new numbers belong to nobody else
+            unsafe { let (i, o) = (dup(0), dup(1)); if i < 0 || o < 0 || dup2(2, 1) < 0 || dup2(r.as_raw_fd(), 0) < 0 { std::process::exit(1) } (std::fs::File::from_raw_fd(i), std::fs::File::from_raw_fd(o)) }
+        })
+    }
     fn w32(o: &mut Vec<u8>, v: u32) { o.extend_from_slice(&v.to_le_bytes()) }
     fn text(o: &mut Vec<u8>, t: &str) { w32(o, t.len() as u32); o.extend_from_slice(t.as_bytes()) }
     fn send(kind: u8, body: &[u8]) {
-        let mut s = std::io::stdout().lock(); let mut at = 0;
-        loop { let n = (body.len() - at).min(1 << 20); let more = at + n < body.len(); let _ = s.write_all(&[kind | if more { 128 } else { 0 }, 0, 0, 0]); let _ = s.write_all(&(n as u32).to_le_bytes()); let _ = s.write_all(&body[at..at + n]); at += n; if !more { break } }
-        let _ = s.flush();
+        let mut s = &pipe().1; let mut at = 0; let mut all = Vec::with_capacity(body.len() + 8);
+        loop { let n = (body.len() - at).min(1 << 20); let more = at + n < body.len(); all.extend_from_slice(&[kind | if more { 128 } else { 0 }, 0, 0, 0]); all.extend_from_slice(&(n as u32).to_le_bytes()); all.extend_from_slice(&body[at..at + n]); at += n; if !more { break } }
+        if s.write_all(&all).is_err() { std::process::exit(1) }
     }
     fn receive() -> Option<(u8, Vec<u8>)> {
-        let mut i = std::io::stdin().lock(); let mut body = Vec::new();
+        let mut i = &pipe().0; let mut body = Vec::new();
         loop { let mut h = [0u8; 8]; i.read_exact(&mut h).ok()?; let n = u32::from_le_bytes(h[4..].try_into().unwrap()) as usize; let at = body.len(); body.resize(at + n, 0); i.read_exact(&mut body[at..]).ok()?; if h[0] & 128 == 0 { return Some((h[0] & 127, body)) } }
     }
     fn describe(name: &str, version: &str, licence: &str, f: &[Fn]) -> Vec<u8> {
@@ -87,7 +100,7 @@ pub mod vh {
             Some("describe") => return send(64, &about),
             Some("check") => return,
             Some("look") => { let r: Vec<String> = f.iter().map(|x| format!("{{\"call\":\"{0}\",\"name\":\"{0}\",\"from\":\"word\"}}", x.name)).collect(); print!("{{\"ready\":[{}],\"word\":[],\"not\":[]}}", r.join(",")); return }
-            Some("serve") => {}
+            Some("serve") => { pipe(); }
             _ => { eprintln!("this is glue of Vcol for a library in Rust"); std::process::exit(2) }
         }
         std::panic::set_hook(Box::new(|_| {}));                     // a panic is reported as the error of its row, not on the standard error

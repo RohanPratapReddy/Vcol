@@ -847,7 +847,7 @@ int vfs_mount(const char *file, const char *folder, const VmtOpt *o, const volat
     from = (char *)box_xmalloc(z);
     snprintf(from, z, "127.0.0.1:%s", seen);
     const char *const argv[] = {"/sbin/mount_nfs", "-o", opt, from, at, NULL};
-    rc = vmn_run(argv, err, errlen);
+    if (!(rc = vcol_may_start("mount", argv[0], err, errlen))) rc = vmn_run(argv, err, errlen);      /* unmounting is always allowed */
     vmn_mounted(s);
     if (rc) goto out;
     mounted = 1;

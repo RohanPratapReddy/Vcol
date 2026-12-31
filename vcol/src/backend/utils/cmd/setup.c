@@ -1,15 +1,17 @@
 /* setup.c: the command vcol setup. cmd/cmd.c includes it behind addon.c.
  *
- * It makes config/ of an installation with settings.json, addon.json and commands.json, where they are missing, and never writes over one that is there (utils/settings/settings.h). The installers
+ * It makes config/ of an installation with settings.json, addon.json, commands.json, allowlist.json and denylist.json, where they are missing, and never writes over one that is there (utils/settings/settings.h). The installers
  * call it; it can be run again at any time. */
 #include "../settings/settings.h"
 
 static const char c_setup_help[] =
-    "Makes the folder config/ beside this program, or in FOLDER/config, with three files that are empty at first:\n"
+    "Makes the folder config/ beside this program, or in FOLDER/config, with these files:\n"
     "  settings.json    settings of the program\n"
     "  addon.json       libraries and programs that are linked: vcol addon add and vcol external link write into it, and you may change it\n"
     "                   by hand; vcol addon sync then checks what you changed and asks\n"
     "  commands.json    short commands of your own\n"
+    "  allowlist.json   what Vcol may start; everything else is blocked (vcol lists)\n"
+    "  denylist.json    what Vcol never starts, also when allowlist.json has it (vcol lists)\n"
     "A file that is there is never written over, so it can run again after every update.\n\n"
     "  vcol setup                  beside this program\n"
     "  vcol setup ~/Vcol           in ~/Vcol/config\n"
@@ -23,7 +25,7 @@ static void c_setup_row(WJBuf *b, const char *what, const char *value) {
     c_put(b, "{\"what\":"); (void)wj_quote((const uint8_t *)what, strlen(what), 0, b); c_put(b, ",\"value\":"); (void)wj_quote((const uint8_t *)value, strlen(value), 0, b); c_put(b, "}");
 }
 static int c_setup_where(const CArgs *a) {
-    static const char *const keys[] = {"what", "value", NULL}, *const files[] = {"settings.json", "addon.json", "commands.json"};
+    static const char *const keys[] = {"what", "value", NULL}, *const files[] = {"settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json"};
     char err[512] = "", *out = NULL;
     int rc = vcol_settings_where(&out, err, sizeof err);
     if (rc) return c_say(rc, "%s", err);
@@ -34,7 +36,7 @@ static int c_setup_where(const CArgs *a) {
     c_put(&b, "[");
     c_setup_row(&b, "folder", folder ? folder : "?"); c_setup_row(&b, "because", how ? how : "?");
     const int64_t f = x < 0 ? -1 : c_member(&d, x, "files");
-    for (size_t k = 0; k < 3; k++) { const int64_t v = f < 0 ? -1 : c_member(&d, f, files[k]); c_setup_row(&b, files[k], v >= 0 && d.node[v].t == WJ_TRUE ? "there" : "missing (vcol setup makes it)"); }
+    for (size_t k = 0; k < sizeof files / sizeof *files; k++) { const int64_t v = f < 0 ? -1 : c_member(&d, f, files[k]); c_setup_row(&b, files[k], v >= 0 && d.node[v].t == WJ_TRUE ? "there" : "missing (vcol setup makes it)"); }
     const int64_t p = x < 0 ? -1 : c_member(&d, x, "passed over");
     if (p >= 0 && d.node[p].t == WJ_ARR) {
         uint64_t c = (uint64_t)p + 1;

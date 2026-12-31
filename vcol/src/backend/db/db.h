@@ -219,6 +219,8 @@ int vdb_excel_out(const char *src, const char *book, const VdbExcel *o, WJBuf *r
  * vdb_code_check: {"ok":true,"kind","name"} or {"ok":false,"line","column","length","message"}; nothing is saved, nothing runs */
 int vdb_code_list(Vdb *d, int text, WJBuf *out, char *err, size_t errlen);
 int vdb_code_approve(Vdb *d, const char *hash, char *err, size_t errlen);
+/* may views, pages and sheets stored in this file call the functions of the add-on `prefix` (shop for SHOP.PRICE), for this account? what: 0 is it said, 1 say yes, 3 take it back. 1: yes, 0: no, < 0 VU_E_ */
+int vdb_addon_yes(Vdb *d, const char *prefix, int what, char *err, size_t errlen);
 int vdb_code_put(Vdb *d, const char *text, int64_t revision, char *err, size_t errlen);
 int vdb_code_drop(Vdb *d, const char *kind, const char *name, int64_t revision, char *err, size_t errlen);
 int vdb_code_check(const char *text, WJBuf *out, char *err, size_t errlen);

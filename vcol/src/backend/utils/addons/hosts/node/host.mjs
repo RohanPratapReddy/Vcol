@@ -12,6 +12,9 @@ const T = { number: 1, whole: 2, decimal: 3, text: 4, yesno: 5, date: 6, time: 7
 const SIZE = { 1: 8, 2: 8, 6: 8, 7: 8, 3: 16, 5: 1 };
 const KIND = { row: 1, all: 2, list: 3 };
 const fns = [];
+// the messages keep the standard output for themselves: what a library prints (console.log) goes to the standard error, which Vcol notes
+const toVcol = process.stdout.write.bind(process.stdout);
+process.stdout.write = process.stderr.write.bind(process.stderr);
 
 function parseType(s) {
   s = String(s).trim();
@@ -54,11 +57,16 @@ function send(kind, body) {
   let at = 0;
   do {
     const n = Math.min(body.length - at, 1 << 20), more = at + n < body.length;
-    process.stdout.write(Buffer.concat([u8(kind | (more ? 128 : 0)), Buffer.alloc(3), u32(n), body.subarray(at, at + n)]));
+    toVcol(Buffer.concat([u8(kind | (more ? 128 : 0)), Buffer.alloc(3), u32(n), body.subarray(at, at + n)]));
     at += n;
   } while (at < body.length);
-  if (body.length === 0) process.stdout.write(Buffer.concat([u8(kind), Buffer.alloc(3), u32(0)]));
+  if (body.length === 0) toVcol(Buffer.concat([u8(kind), Buffer.alloc(3), u32(0)]));
 }
+// What JavaScript cannot hold exactly comes as Inexact, and the row that uses it is an error: never rounded in silence
+class Inexact { constructor(why) { this.why = why; } }
+const timeOf = (us) => (us % 1000n === 0n ? new Date(Number(us / 1000n)) : new Inexact('a time with microseconds: a Date of JavaScript has milliseconds'));
+const decimalOf = (x, places) => { if (x > 2n ** 53n || x < -(2n ** 53n)) return new Inexact('a decimal with more digits than a number of JavaScript holds'); return Number(`${x}e-${places}`); };
+const given = (v) => { if (v instanceof Inexact) throw new RangeError(v.why); return plain(v); };
 function readColumns(b, count) {
   const cols = []; let at = 0;
   for (let c = 0; c < count; c++) {
@@ -68,7 +76,7 @@ function readColumns(b, count) {
     if (s) {
       for (let r = 0; r < rows; r++) {
         const p = at + s * r;
-        v.push(kind === 1 ? b.readDoubleLE(p) : kind === 2 ? b.readBigInt64LE(p) : kind === 6 ? new Date(Number(b.readBigInt64LE(p)) * 86400000) : kind === 7 ? new Date(Number(b.readBigInt64LE(p) / 1000n)) : kind === 5 ? b[p] !== 0 : (b.readBigInt64LE(p) + (b.readBigInt64LE(p + 8) << 64n)).toString());
+        v.push(kind === 1 ? b.readDoubleLE(p) : kind === 2 ? b.readBigInt64LE(p) : kind === 6 ? new Date(Number(b.readBigInt64LE(p)) * 86400000) : kind === 7 ? timeOf(b.readBigInt64LE(p)) : kind === 5 ? b[p] !== 0 : decimalOf(b.readBigUInt64LE(p) + (b.readBigInt64LE(p + 8) << 64n), inner));
       }
       at += s * rows;
     } else {
@@ -77,7 +85,7 @@ function readColumns(b, count) {
       for (let r = 0; r < rows; r++) {
         const piece = body.subarray(offs[r], offs[r + 1]);
         if (kind === 4) v.push(piece.toString('utf8'));
-        else if (kind === 9) { const a = []; const w = SIZE[inner]; for (let k = 0; k + w <= piece.length; k += w) a.push(inner === 1 ? piece.readDoubleLE(k) : inner === 5 ? piece[k] !== 0 : Number(piece.readBigInt64LE(k))); v.push(a); }
+        else if (kind === 9) { const a = []; const w = SIZE[inner]; for (let k = 0; k + w <= piece.length; k += w) a.push(inner === 1 ? piece.readDoubleLE(k) : inner === 5 ? piece[k] !== 0 : plain(piece.readBigInt64LE(k))); v.push(a); }
         else v.push(new Uint8Array(piece));
       }
     }
@@ -86,35 +94,36 @@ function readColumns(b, count) {
   }
   return cols;
 }
-function writeColumn([kind, inner], vals) {
-  const rows = vals.length, blank = Buffer.alloc((rows + 7) >> 3); let any = false; const data = [], offs = [0], body = [];
-  vals.forEach((v, r) => {
-    if (v === null || v === undefined) { blank[r >> 3] |= 1 << (r & 7); any = true; }
-    const s = SIZE[kind], none = v === null || v === undefined;
-    if (s) {
-      const b = Buffer.alloc(s);
-      if (!none) {
-        if (kind === 1) { if (typeof v !== 'number') throw new Error(`${typeof v} where a number was described`); b.writeDoubleLE(v); }
-        else if (kind === 2) { const x = typeof v === 'bigint' ? v : Number.isSafeInteger(v) ? BigInt(v) : null; if (x === null) throw new Error(`${v} is no whole number`); b.writeBigInt64LE(x); }
-        else if (kind === 6) b.writeBigInt64LE(BigInt(Math.floor(v.getTime() / 86400000)));
-        else if (kind === 7) b.writeBigInt64LE(BigInt(v.getTime()) * 1000n);
-        else if (kind === 5) b[0] = v ? 1 : 0;
-        else { const x = BigInt(Math.round(Number(v) * 10 ** inner)); b.writeBigInt64LE(BigInt.asIntN(64, x)); b.writeBigInt64LE(x < 0n ? -1n : 0n, 8); }
-      }
-      data.push(b);
-    } else {
-      let piece = Buffer.alloc(0);
-      if (!none) {
-        if (kind === 4) piece = Buffer.from(String(v), 'utf8');
-        else if (kind === 9) { const w = SIZE[inner]; piece = Buffer.alloc(w * v.length); v.forEach((x, k) => (inner === 1 ? piece.writeDoubleLE(x, k * w) : inner === 5 ? (piece[k] = x ? 1 : 0) : piece.writeBigInt64LE(BigInt(x), k * w))); }
-        else piece = Buffer.from(v);
-      }
-      body.push(piece); offs.push(offs[offs.length - 1] + piece.length);
-    }
-  });
-  const head = Buffer.concat([u8(kind), u8(any ? 1 : 0), u8(inner), u8(0), u32(rows)]);
-  const tail = SIZE[kind] ? Buffer.concat(data) : Buffer.concat([...offs.map(u32), ...body]);
-  return Buffer.concat([head, any ? blank : Buffer.alloc(0), tail]);
+const said = (e) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e)).slice(0, 200);
+const need = (ok, v, what) => { if (!ok) throw new TypeError(`${v === null ? 'null' : typeof v} where ${what} was described`); };
+function whole(v) { const x = typeof v === 'bigint' ? v : Number.isSafeInteger(v) ? BigInt(v) : null; if (x === null) throw new RangeError(`${String(v)} is no whole number that is exact`); if (x !== BigInt.asIntN(64, x)) throw new RangeError(`${x} is too large for a whole number of 64 bits`); return x; }
+function tenths(v, places) {                                         // a decimal as a whole number of its last place. A text or bigint says what it means and must fit; a number is rounded to the places described
+  if (typeof v === 'number') { if (!Number.isFinite(v) || Math.abs(v) >= 1e21) throw new RangeError(`${v} is no decimal`); v = v.toFixed(Math.min(places, 100)); }
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(typeof v === 'bigint' ? String(v) : typeof v === 'string' ? v : ''); if (!m) throw new TypeError('no decimal: a number, a bigint or a text like "12.50"');
+  const f = (m[3] || '').replace(/0+$/, ''); if (f.length > places) throw new RangeError(`${v} has more than ${places} places`);
+  const x = BigInt(m[2] + f.padEnd(places, '0')) * (m[1] === '-' ? -1n : 1n); if (x !== BigInt.asIntN(128, x)) throw new RangeError(`${v} is too large`); return x;
+}
+function encode([kind, inner], v) {                                  // one value as bytes; what does not fit its type is an error of its row
+  if (kind === 4) { need(typeof v === 'string', v, 'a text'); return Buffer.from(v, 'utf8'); }
+  if (kind === 8) { need(v instanceof Uint8Array || v instanceof ArrayBuffer, v, 'bytes (Uint8Array)'); return Buffer.from(v); }
+  if (kind === 9) { need(Array.isArray(v) || ArrayBuffer.isView(v), v, 'a list'); return Buffer.concat(Array.from(v, (x) => encode([inner === 1 || inner === 5 ? inner : 2, 0], x))); }
+  const b = Buffer.alloc(SIZE[kind]);
+  if (kind === 1) { need(typeof v === 'number', v, 'a number'); b.writeDoubleLE(v); }
+  else if (kind === 2) b.writeBigInt64LE(whole(v));
+  else if (kind === 5) { need(typeof v === 'boolean', v, 'yes or no'); b[0] = v ? 1 : 0; }
+  else if (kind === 3) { const x = tenths(v, inner); b.writeBigInt64LE(BigInt.asIntN(64, x)); b.writeBigInt64LE(BigInt.asIntN(64, x >> 64n), 8); }
+  else {
+    need(v instanceof Date && !Number.isNaN(v.getTime()), v, 'a date (Date)');
+    if (kind === 6 && v.getTime() % 86400000 !== 0) throw new RangeError(`${v.toISOString()} has a time, and a date was described (midnight in UTC)`);
+    b.writeBigInt64LE(kind === 6 ? BigInt(v.getTime() / 86400000) : BigInt(v.getTime()) * 1000n);
+  }
+  return b;
+}
+const packed = (t, v) => (v === null || v === undefined ? null : encode(t, v));
+function writeColumn([kind, inner], vals) {                          // vals: what packed() gave
+  const rows = vals.length, blank = Buffer.alloc((rows + 7) >> 3), none = Buffer.alloc(SIZE[kind] || 0); let any = false, at = 0; const offs = Buffer.alloc(SIZE[kind] ? 0 : 4 * (rows + 1));
+  const body = vals.map((v, r) => { if (v === null) { blank[r >> 3] |= 1 << (r & 7); any = true; } const p = v ?? none; at += p.length; if (offs.length) offs.writeUInt32LE(at, 4 * (r + 1)); return p; });
+  return Buffer.concat([u8(kind), u8(any ? 1 : 0), u8(inner), u8(0), u32(rows), any ? blank : Buffer.alloc(0), offs, ...body]);
 }
 
 // ---------------------------------------------------------------- finding
@@ -131,7 +140,7 @@ async function find(cfg) {
       const call = `${m}.${n}`; seen.add(call);
       const w = words.get(call), t = types.get(n);
       try {
-        if (w) { if (w.on === false) continue; fns.push({ name: (w.name || n).toUpperCase(), call: f, inputs: (w.in || []).map((i) => ({ name: i.name, t: parseType(i.type), def: i.default ?? null, rep: !!i.repeated })), out: parseType(w.out), kind: KIND[w.kind || 'row'], same: !!w.same, about: '' }); ready.push({ call, name: (w.name || n).toUpperCase(), from: 'word' }); }
+        if (w) { if (w.on === false) continue; fns.push({ name: (w.name || n).toUpperCase(), call: f, inputs: (w.in || []).map((i) => ({ name: i.name, t: parseType(i.type), def: i.default === undefined || i.default === null ? null : typeof i.default === 'string' ? i.default : JSON.stringify(i.default), rep: !!i.repeated })), out: parseType(w.out), kind: KIND[w.kind || 'row'], same: !!w.same, about: '' }); ready.push({ call, name: (w.name || n).toUpperCase(), from: 'word' }); }
         else if (t) { fns.push({ name: n.toUpperCase(), call: f, inputs: t.in.map(([a, b, d]) => ({ name: a, t: parseType(b), def: d, rep: false })), out: parseType(t.out), kind: 1, same: false, about: '' }); ready.push({ call, name: n.toUpperCase(), from: 'types' }); }
         else word.push({ call, why: `JavaScript says no types: give them, or a .d.ts beside it (${f.length} inputs)` });
       } catch (e) { word.push({ call, why: `the word for it is wrong: ${e.message}` }); }
@@ -168,20 +177,20 @@ async function serve(cfg) {
       if (f.kind === 1) {
         out = [];
         for (let r = 0; r < rows; r++) {
-          try { out.push(await f.call(...cols.map((c, k) => plain(c[r])))); }
-          catch (e) { out.push(null); failed.push([r, `${e.name}: ${e.message}`.slice(0, 200)]); }
+          try { out.push(packed(f.out, await f.call(...cols.map((c, k) => { const v = given(c[r]); return v === null && f.inputs[Math.min(k, f.inputs.length - 1)]?.def === 'null' ? undefined : v; })))); }      // left out: the default of the library counts
+          catch (e) { out.push(null); failed.push([r, said(e)]); }
         }
-      } else { const v = await f.call(...cols); out = f.kind === 2 ? [v] : Array.from(v); }
+      } else { const v = await f.call(...cols.map((c) => c.map(given))); out = (f.kind === 2 ? [v] : Array.from(v)).map((x) => packed(f.out, x)); }
       for (const [r, t] of failed) send(FAILED, Buffer.concat([u32(r), text(t)]));
       send(COLUMNS, Buffer.concat([u16(1), writeColumn(f.out, out)]));
-    } catch (e) { send(FAILED, Buffer.concat([u32(0xffffffff), text(`${e.name}: ${e.message}`.slice(0, 200))])); }
+    } catch (e) { send(FAILED, Buffer.concat([u32(0xffffffff), text(said(e))])); }
   }
 }
 
 const cfg = JSON.parse(readFileSync(join(HERE, 'functions.json'), 'utf8'));
 const look = await find(cfg);
 const word = process.argv[2];
-if (word === 'look') process.stdout.write(JSON.stringify(look));
+if (word === 'look') toVcol(JSON.stringify(look));
 else if (word === 'describe') { if (!fns.length) { process.stderr.write('no function is ready: vcol addon look\n'); process.exit(1); } send(DESCRIPTION, describe(cfg)); }
 else if (word === 'check') process.exit(0);
 else if (word === 'serve') await serve(cfg);

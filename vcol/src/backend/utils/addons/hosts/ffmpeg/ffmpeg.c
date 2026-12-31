@@ -13,10 +13,9 @@ static const char *vho_sniff(const uint8_t *p, uint64_t n, int *sound) {      /*
     if (n >= 4 && !memcmp(p, "fLaC", 4)) { *sound = 1; return "input.flac"; }
     return NULL;
 }
-static int vho_ffmpeg(XCtx *c, uint32_t na, const XVal *args, const uint8_t *use, uint64_t rows, XMem *m, XVal *res, const char **why) {
-    char *prog = NULL; int rc; static const char *const audio = " volume atempo highpass lowpass bandpass aecho areverse afade dynaudnorm loudnorm equalizer bass treble silenceremove aresample ";
+static int vho_ffmpeg(XCtx *c, const VhoMay *may, uint32_t na, const XVal *args, const uint8_t *use, uint64_t rows, XMem *m, XVal *res, const char **why) {
+    const char *prog = may->prog; int rc = 0; static const char *const audio = " volume atempo highpass lowpass bandpass aecho areverse afade dynaudnorm loudnorm equalizer bass treble silenceremove aresample ";
     if (na < 2 || na > 3) return x_no(c, VU_E_ARG, "FFMPEG.FILTER takes a picture or sound, the name of a filter and its options");
-    if ((rc = xtn_use(&ffm_kind, &prog, c->err, c->errlen))) { c->code = rc; return -1; }
     for (uint64_t k = 0; k < rows && !rc; k++) {
         res[k] = xv_null(); why[k] = NULL; if (!use[k]) continue;
         const XVal *v = &args[k * na]; XVal name, opt; char *filter = NULL, e[300], look[64]; int sound = 0;
@@ -24,7 +23,7 @@ static int vho_ffmpeg(XCtx *c, uint32_t na, const XVal *args, const uint8_t *use
         if (x_text(c, &args[k * na + 1], &name) || (na > 2 && args[k * na + 2].t != XV_NULL && x_text(c, &args[k * na + 2], &opt))) { rc = -1; break; }
         char *nm = vu_dup(name.v.p, (size_t)name.n), *op = na > 2 && args[k * na + 2].t != XV_NULL ? vu_dup(opt.v.p, (size_t)opt.n) : NULL; const int bad = vcol_addon_program_check(2, nm, op, &filter, e, sizeof e);
         snprintf(look, sizeof look, " %s ", nm); const int af = strstr(audio, look) != NULL; free(nm); free(op);
-        if (bad) { rc = x_no(c, VU_E_ARG, "%s", e); break; }
+        if (bad) { char *t = (char *)xm_get(m, strlen(e) + 1); if (!t) { rc = x_no(c, VU_E_LIMIT, "the command needs more memory than it may use"); break; } strcpy(t, e); why[k] = t; continue; }
         const char *file = vho_sniff(v->v.p, v->n, &sound);
         if (!file) { vcol_addon_free(filter); why[k] = "FFMPEG.FILTER knows this kind of picture or sound not: PNG, JPEG, BMP, WebP, TIFF, WAV, FLAC"; continue; }
         if (sound != af) { vcol_addon_free(filter); why[k] = af ? "a filter for sound, given a picture" : "a filter for pictures, given a sound"; continue; }
@@ -32,7 +31,7 @@ static int vho_ffmpeg(XCtx *c, uint32_t na, const XVal *args, const uint8_t *use
         if ((rc = xtn_enter(&r, c->err, c->errlen))) { vcol_addon_free(filter); break; }
         in = xtn_at(&r, "in", file); out = xtn_at(&r, "out", sound ? "result.wav" : "result.png");
         if (!(rc = vu_put_file(in, v->v.p, v->n, VU_CREATE, 0, c->err, c->errlen))) {
-            XtnArgs a; XtnRun w; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); w.limit_ms = 300000;
+            XtnArgs a; XtnRun w; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); w.limit_ms = vho_time(may); w.memory = may->memory; w.formula = 1;
             xtn_args(&a, (const char *const[]){prog, "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", NULL}); ffm_input(&a, &w, in);
             xtn_args(&a, (const char *const[]){sound ? "-af" : "-vf", filter, NULL});
             if (!sound) xtn_args(&a, (const char *const[]){"-frames:v", "1", "-c:v", "png", "-f", "image2", NULL}); else xtn_args(&a, (const char *const[]){"-c:a", "pcm_s16le", "-f", "wav", NULL});
@@ -45,19 +44,23 @@ static int vho_ffmpeg(XCtx *c, uint32_t na, const XVal *args, const uint8_t *use
         }
         vcol_addon_free(filter); free(in); free(out); xtn_leave(&r);
     }
-    free(prog);
     if (rc && !c->code) c->code = rc;
     return rc ? -1 : 0;
 }
 /* the one door for db/sql/query.c. host 1 office (fn: the name of Calc), 2 ffmpeg */
 static int vho_call(XCtx *c, int host, const char *fn, uint32_t na, const XVal *args, const uint8_t *use, uint64_t rows, XMem *m, XVal *res, const char **why) {
-    return host == 1 ? vho_office(c, fn, na, args, use, rows, m, res, why) : vho_ffmpeg(c, na, args, use, rows, m, res, why);
+    const QRun *r = (const QRun *)c->run; char *me = qfa_me(r ? r->d : NULL); VhoMay may; int rc = vho_ready(host, me, &may, c->err, c->errlen); free(me);
+    if (rc) c->code = rc; else if (!(rc = xtn_ok(may.prog, c->err, c->errlen))) rc = host == 1 ? vho_office(c, &may, fn, na, args, use, rows, m, res, why) : vho_ffmpeg(c, &may, na, args, use, rows, m, res, why); else c->code = rc;
+    vcol_addon_free(may.prog);
+    return rc ? -1 : 0;
 }
-/* may this host be used in formulas: its program is linked, and "functions" stands in its "for" (the second yes). 0, or why not */
-static int vho_ready(int host, char *err, size_t errlen) {
-    char *dir = NULL, *p = NULL, e[300]; int state = 0, rc = xtn_settings(&dir, err, errlen); const char *entry = host == 1 ? "office" : "ffmpeg";
-    if (!rc && vcol_addon_program(dir, entry, "functions", &state, &p, e, sizeof e)) rc = vu_fail(err, errlen, VU_E_DATA, "%s", e);
-    vcol_addon_free(p); free(dir); if (rc) return rc;
-    if (state != 1) return vu_fail(err, errlen, VU_E_ARG, "%s needs the %s of this computer for formulas. Whoever has it links it (vcol external link %s) and adds \"functions\" to its \"for\" in config/addon.json, then: vcol addon sync", host == 1 ? "OFFICE.." : "FFMPEG.FILTER", host == 1 ? "LibreOffice" : "ffmpeg", host == 1 ? "libreoffice" : "ffmpeg");
-    return VU_OK;
+/* may this host be used in formulas by this account, now: its program is linked, "functions" stands in its "for" (the second yes), and its limits allow it. 0, or why not */
+static int vho_ready(int host, const char *account, VhoMay *m, char *err, size_t errlen) {
+    char *dir = NULL, e[300]; memset(m, 0, sizeof *m); int state = 0, rc = xtn_settings(&dir, err, errlen); const char *entry = host == 1 ? "office" : "ffmpeg";
+    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); ask.account = account; vcol_addons_clock(&ask.now, &ask.offset);
+    if (!rc && vcol_addon_program(dir, entry, "functions", &state, &m->prog, e, sizeof e)) rc = vu_fail(err, errlen, VU_E_DATA, "%s", e);
+    if (!rc && state != 1) rc = vu_fail(err, errlen, VU_E_ARG, "%s needs the %s of this computer for formulas. Whoever has it links it (vcol external link %s) and adds \"functions\" to its \"for\" in config/addon.json, then: vcol addon sync", host == 1 ? "OFFICE.." : "FFMPEG.FILTER", host == 1 ? "LibreOffice" : "ffmpeg", host == 1 ? "libreoffice" : "ffmpeg");
+    if (!rc && vcol_addon_program_may(dir, entry, &ask, &m->memory, &m->seconds, e, sizeof e)) rc = vu_fail(err, errlen, VU_E_PERM, "%s", e);
+    free(dir); if (rc) { vcol_addon_free(m->prog); m->prog = NULL; }
+    return rc;
 }

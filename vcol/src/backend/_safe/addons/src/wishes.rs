@@ -228,7 +228,7 @@ pub fn parse(dir: &Path, b: &[u8]) -> Result<Wishes> {
     w.wrong.sort_by_key(|x| x.line);
     Ok(w)
 }
-fn read_bytes(p: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_bytes(p: &Path) -> Result<Option<Vec<u8>>> {
     match fs::metadata(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(p, e)),
@@ -316,7 +316,17 @@ impl Doc {
         &mut self.entries[k]
     }
 }
-fn write_new(p: &Path, b: &[u8]) -> Result<()> {
+/// Whoever changes a file of this folder holds this until it is written.
+pub(crate) fn hold(dir: &Path) -> Result<fs::File> {
+    crate::registry::make_dir(dir)?;
+    let links = dir.join(LINKS);
+    crate::registry::make_dir(&links)?;
+    let l = links.join(".lock");
+    let held = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&l).map_err(|e| io(&l, e))?;
+    held.lock().map_err(|e| io(&l, e))?;
+    Ok(held)
+}
+pub(crate) fn write_new(p: &Path, b: &[u8]) -> Result<()> {
     let t = p.with_extension(format!("json.{}-{}", std::process::id(), crate::registry::nanos()));
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -328,12 +338,7 @@ fn write_new(p: &Path, b: &[u8]) -> Result<()> {
 /// Changes addon.json: read anew, `f`, written beside it and put in its place in one step. Entries that `f` does not touch stay as they were, with their order and their notes. A file that is no JSON
 /// is never written over. Two programs at once wait for each other; one that saved in the meantime is read again, three times at most.
 pub fn edit<T>(dir: &Path, f: impl Fn(&mut Doc) -> Result<T>) -> Result<T> {
-    crate::registry::make_dir(dir)?;
-    let links = dir.join(LINKS);
-    crate::registry::make_dir(&links)?;
-    let l = links.join(".lock");
-    let held = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&l).map_err(|e| io(&l, e))?;
-    held.lock().map_err(|e| io(&l, e))?;
+    let _held = hold(dir)?;
     let p = dir.join(FILE);
     for _ in 0..3 {
         let before = stamp(&p);
@@ -368,7 +373,8 @@ pub fn program(dir: &Path, private: Option<&Path>, name: &str, use_: &str) -> Re
     if let Some(x) = w.wrong_with(name) { return invalid(format!("{} line {}: {}", dir.join(FILE).display(), x.line, x.why)); }
     let Some(e) = w.find(name) else { return Ok(Program::Missing) };
     if e.kind != Kind::Program { return invalid(format!("{} line {}: {name} has to be of \"type\": \"program\"", dir.join(FILE).display(), e.line)); }
-    if !e.on || e.uses.as_ref().is_some_and(|u| !u.iter().any(|x| x == use_)) { return Ok(Program::Off); }
+    // formulas need the second yes: an entry that says nothing about its use was not asked about them
+    if !e.on || e.uses.as_ref().map_or(use_ == "functions", |u| !u.iter().any(|x| x == use_)) { return Ok(Program::Off); }
     let at = match (&e.path, &e.link) {
         (Some(p), Some(l)) => { if !leads_to(dir, l, p)? { return Err(Refusal::NotAllowed(format!("the link {l} of {name} leads elsewhere than its path {}. vcol addon sync makes it anew", p.display()))); } p.clone() }
         (Some(p), None) => p.clone(),
@@ -377,6 +383,17 @@ pub fn program(dir: &Path, private: Option<&Path>, name: &str, use_: &str) -> Re
     };
     if let Some(p) = private { crate::secrets::check(p, name, &at, e.hash)?; }
     Ok(Program::On(at))
+}
+/// May this program work out formulas here and now? Its `limits` hold as those of any add-on; -> memory in bytes and seconds that they allow. A limit that cannot be kept here is a no, not a limit that is passed over.
+pub fn program_may(dir: &Path, name: &str, place: &crate::conditions::Place, now: &crate::conditions::Now) -> Result<(Option<u64>, Option<u32>)> {
+    let w = current(dir)?;
+    let Some(c) = w.find(name).and_then(|e| e.limits.as_ref()) else { return Ok((None, None)) };
+    if !crate::functions::allowed_use(c) { return Err(Refusal::NotAllowed(format!("{name} may not be used here: its limits name uses, and functions is not among them"))); }
+    c.allows(name, place, now)?;
+    for (set, word) in [(c.ask == Some(true), "ask"), (c.per_hour.is_some(), "per-hour"), (c.processes.is_some(), "processes"), (c.threads.is_some(), "threads")] {
+        if set { return Err(Refusal::NotAllowed(format!("{name} may not be used in formulas: its limit '{word}' cannot be kept there"))); }
+    }
+    Ok((c.memory, c.seconds))
 }
 /// Which locks its owner lets go for a program (`"limits": {"locks": "all-but-.."}`): bits 1 files, 2 network, 4 programs, 8 memory. Only for viewers and converting; functions never get fewer.
 pub fn program_without(dir: &Path, name: &str) -> Result<u8> {

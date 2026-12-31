@@ -1,6 +1,7 @@
 """Nothing in Vcol may run what a file says (SPEC 19.23). This looks for the ways it could: names in the sources of the library, the ports and the Python package,
-and names that the compiled library asks the system for.   forbidden.py [OBJECT_FILE...]"""
+and names that the compiled library asks the system for. Which names, and who may use one and why, stands in _safe/addons/lists/denylist.json and allowlist.json.   forbidden.py [OBJECT_FILE...]"""
 import io
+import json
 import os
 import re
 import subprocess
@@ -10,33 +11,32 @@ import tokenize
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.dirname(HERE)
 REPO = os.path.dirname(os.path.dirname(SRC))
-CALL = r"(?<![\w.>])(?:%s)\s*\("
-C = re.compile(CALL % r"system|popen|_popen|exec[lv]p?e?|execveat|fexecve|v?fork|posix_spawnp?|mprotect|dlmopen|WinExec|ShellExecute\w*|CreateProcess\w*|VirtualProtect\w*|_w?spawn\w+|_w?exec[lv]\w*"
-               + r"|\bPROT_EXEC\b|\bPAGE_EXECUTE\w*|\bMAP_JIT\b|\bPy_(?:CompileString|Eval)\w*|\bPyEval_EvalCode\w*|\bPyRun_\w+|\bPyMarshal_\w+|\bPy(?:Unstable_)?Code_New\w*|\bPyFunction_New\w*|\bPyImport_ExecCode\w*")
-PYTHON = {"eval", "exec", "compile", "__import__", "marshal", "pickle", "cPickle", "cloudpickle", "dill", "jsonpickle", "shelve", "CodeType", "FunctionType", "LambdaType", "import_module", "run_module", "run_path", "runpy",
-          "exec_module", "subprocess", "os.system", "popen", "execv", "execve", "spawnv", "fork"}
-OTHER = {".rs": re.compile(r"\bprocess::Command\b|\bCommand::new\b|\blibc::(?:exec\w+|fork|system|popen|posix_spawn\w*|mprotect)\b"), ".go": re.compile(r'"os/exec"|"plugin"|\bsyscall\.(?:Exec|ForkExec|Mprotect)\b'),
-         ".java": re.compile(r"\bProcessBuilder\b|\bRuntime\.getRuntime\(\)\.exec|\bdefineClass\b|\bObjectInputStream\b"), ".js": re.compile(r"\bchild_process\b|(?<![\w.])eval\s*\(|\bnew\s+Function\b|require\(['\"]vm['\"]\)")}
-# exact places that may, with the reason
-MAY = {("backend", "docker.c"): "a program of its own, no part of the library: starts the program vcol in a container", ("crates", "build.rs"): "compiles the library when the crate is built", ("sdks", "setup.py"): "builds the package", ("sdks", "libzstd.py"): "builds zstd for wheels"}
-# exact names in exact files: the locked process that unpacks files from others (SPEC-SAFE) is the program vcol itself, which the caller names; the other is what its filter forbids
-# and vcol app opens the browser with the address it has just made (the user, 2026-12-28: the ban is on running what is stored in a file). That is in the program, not in the library
-# add-ons (the user, 2026-12-29): decoders that the owner of the account has registered by hand, never anything that a file names. The port in Rust starts only the program vcol; that one sets the locks
-# and becomes the add-on. launch.c is in the program too, not in the library
-# mounting (the user, 2026-12-29): fuse.c starts fusermount3, nfs.c starts mount_nfs and umount of macOS. Always from fixed paths of the system, never what a file names
-MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posix_spawnp"), ("browse.c", "ShellExecuteExW"), ("browse.c", "CreateProcessW"),      # the browser, or vcol-desktop beside this program
-           
-            ("process.rs", "Command::new"), ("launch.c", "execve"), ("launch.c", "fork"), ("launch.c", "CreateProcessW"),
-            ("fuse.c", "posix_spawn"), ("nfs.c", "posix_spawn"),
-            ("tui.c", "execvp"), ("tui.c", "_wspawnvp"),                        # vcol tui (the user, 2026-12-29) becomes the program vcol-tui beside vcol or in PATH; a file names nothing of it. In the program, not in the library
-            ("term.c", "posix_spawn"), ("term.c", "CreateProcessW"),        # the terminal of a page: only this program itself with "tui"
-            ("extern.c", "posix_spawn"), ("extern.c", "CreateProcessW"),        # LibreOffice, ffmpeg and git of the user, only after they were switched on
-            ("work.c", "execve"), ("work.c", "fork"), ("work.c", "CreateProcessW"),      # compilers of the user (the user, 2026-12-31): only linked ones, only for a folder that the user has said yes to, locked in. In the program, not in the library
-            ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW"),        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
-            ("host.py", "import_module")}        # the host of vcol addon attach loads the library that the user attached, by its file name, in the add-on's own locked process; never in Vcol, never code from a file of data
-MAY_ASK = {"posix_spawn", "posix_spawnp"}                                               # so the library asks the system for it; the sources above say that nobody else does
-SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",
-           "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"}
+LISTS = os.path.join(SRC, "backend", "_safe", "addons", "lists")
+KINDS = {".c": "c", ".h": "c", ".hpp": "c", ".cpp": "c", ".py": "python", ".rs": "rust", ".go": "go", ".java": "java", ".kt": "java", ".js": "javascript", ".mjs": "javascript", ".ts": "javascript", ".rb": "ruby"}
+
+
+def one(name):
+    """a name of denylist.json as a pattern: * stands for the rest of a word"""
+    return re.escape(name).replace(r"\*", r"\w*")
+
+
+def load():
+    """What is forbidden, and what may: denylist.json and allowlist.json as Vcol comes with them ("code"). Never the lists of this computer's user"""
+    with open(os.path.join(LISTS, "denylist.json"), encoding="utf-8") as f:
+        deny = {e["language"]: e for e in json.load(f)["code"]}
+    with open(os.path.join(LISTS, "allowlist.json"), encoding="utf-8") as f:
+        allow = json.load(f)["code"]
+    symbols = set(deny.pop("symbols of the compiled library")["words"])
+    find = {}
+    for language, e in deny.items():
+        parts = [r"(?<![\w.>])(?:%s)\s*\(" % "|".join(map(one, e["calls"]))] if e.get("calls") else []
+        parts += [(r"\b" if w[0].isalnum() or w[0] == "_" else "") + one(w) + (r"\b" if w[-1].isalnum() or w[-1] == "_" else "") for w in e.get("words", [])]
+        find[language] = re.compile("|".join(parts))
+    assert set(find) == set(KINDS.values()) and all(e.get("note") for e in allow), "denylist.json lacks a language, or an entry of allowlist.json its reason"
+    return find, set(deny["python"]["words"]), symbols, {(e["file"], e["name"]) for e in allow}
+
+
+FIND, PYTHON, SYMBOLS, MAY = load()
 
 
 def without_text(s):
@@ -44,39 +44,57 @@ def without_text(s):
     return re.sub(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', lambda m: m.group(0) if m.group(0)[0] == '"' else "\n" * m.group(0).count("\n"), s, flags=re.S)
 
 
+def without_hashes(s):
+    """Ruby without the lines and ends that are comments"""
+    return re.sub(r"(?m)(^|\s)#(?!\{).*$", r"\1", s)
+
+
 def main():
-    found, files = [], 0
+    found, files, used = [], 0, set()
+
+    def may(path, what):
+        """an exception goes for one name in one file: by its whole path in the repository, or by the name of the file"""
+        rel = os.path.relpath(path, REPO).replace(os.sep, "/")
+        rel = rel[len("vcol/src/"):] if rel.startswith("vcol/src/") else rel
+        for key in ((rel, "*"), (os.path.basename(path), what)):
+            if key in MAY:
+                used.add(key)
+                return True
+        return False
+
     for top in (os.path.join(SRC, "backend"), os.path.join(REPO, "sdks"), os.path.join(REPO, "crates")):
         for folder, inside, names in os.walk(top):
             inside[:] = [d for d in inside if d not in ("target", "node_modules", "__pycache__", "tests", "test", "fuzz", "examples", "benches")]
             for name in names:
-                kind = os.path.splitext(name)[1]
-                if (os.path.basename(top), name) in MAY or kind not in (".c", ".h", ".py", *OTHER):
+                kind, path = os.path.splitext(name)[1], os.path.join(folder, name)
+                if kind not in KINDS or name == "hosts_data.h" or may(path, ""):      # hosts_data.h: the bytes of the hosts, which are looked at themselves
                     continue
-                path = os.path.join(folder, name)
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
                 files += 1
                 if kind == ".py":
                     was = ""
                     for t in tokenize.generate_tokens(io.StringIO(text).readline):
-                        if t.type == tokenize.NAME and t.string in PYTHON and not (was == "." and t.string in ("compile", "eval")) and (name, t.string) not in MAY_NAME:      # re.compile, DataFrame.eval
+                        if t.type == tokenize.NAME and t.string in PYTHON and not (was == "." and t.string in ("compile", "eval")) and not may(path, t.string):      # re.compile, DataFrame.eval
                             found.append((path, t.start[0], t.string))
                         was = t.string
                     continue
-                text = without_text(text)
-                for m in (C if kind in (".c", ".h") else OTHER[kind]).finditer(text):
-                    if (name, m.group(0).strip(" (")) in MAY_NAME:
+                text = without_hashes(text) if kind == ".rb" else without_text(text)
+                for m in FIND[KINDS[kind]].finditer(text):
+                    if may(path, m.group(0).strip(" (")):
                         continue
-                    if kind not in (".c", ".h") or text[max(0, m.start() - 1)] not in '"':
+                    if KINDS[kind] != "c" or text[max(0, m.start() - 1)] not in '"':
                         found.append((path, text.count("\n", 0, m.start()) + 1, m.group(0)))
     for path in sys.argv[1:]:
         for line in subprocess.run(["nm", "-u", path], check=True, capture_output=True, text=True).stdout.splitlines():
             name = line.split()[-1].split("@")[0]
-            if name in SYMBOLS - MAY_ASK:
+            if name in SYMBOLS:                                       # posix_spawn is not among them: the sources above say who asks for it
                 found.append((path, 0, "asks for " + name))
     for path, line, what in found:
         print("%s:%d: %s" % (os.path.relpath(path, REPO), line, what))
+    for file, what in sorted(MAY - used):
+        found.append((os.path.join(LISTS, "allowlist.json"), 0, "nothing needs the exception %s in %s any more" % (what, file)))
+        print("allowlist.json: nothing needs the exception '%s' in %s any more" % (what, file))
     print("forbidden names: %d files, %d object files, %d found" % (files, len(sys.argv) - 1, len(found)))
     return bool(found) or files < 100
 

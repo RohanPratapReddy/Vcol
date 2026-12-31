@@ -944,7 +944,7 @@ int vcol_blocks_at(Vdb *open, int guard, const char *options, uint64_t n, WJBuf 
         const int64_t p = vu_get(&q, 0, "path"); if ((guard & 1) || p < 0 || q.node[p].t != WJ_STR) rc = vu_fail(err, errlen, VU_E_ARG, guard & 1 ? "no file is named, or in the wrong place: beside the command" : "'path' is missing");
         else { path = vu_dup((const char *)q.text + q.node[p].v.s.a, q.node[p].v.s.b); VdbOpt o; memset(&o, 0, sizeof o); o.read_only = 1; rc = vdb_open(path, &o, &d, err, errlen); }
     }
-    if (!rc && !(rc = sh_fill(d, &q, name, &w, err, errlen))) rc = bl_answer(d, guard, (const char *)w.p, w.n, NULL, out, err, errlen);
+    if (!rc && !(rc = sh_fill(d, &q, name, &w, err, errlen))) { const int was = vfc_stored; vfc_stored = 1; rc = bl_answer(d, guard, (const char *)w.p, w.n, NULL, out, err, errlen); vfc_stored = was; }
     if (d && !open) (void)vdb_close(d, x, sizeof x);
     free(name); free(path); free(w.p); wj_free(&q); return rc;
 }

@@ -605,6 +605,7 @@ static int bx_run(const char *file, const W5SafeOpt *o, VcolSafeFound *found, ui
     for (uint32_t k = 0; k < ntext; k++) len += strlen(text[k]) + 1;
     int rc = len > BX_TEXT_MOST ? vu_fail(err, errlen, VU_E_LIMIT, "too many paths in one call") : bx_source(&r, file, o, found, err, errlen);
     a.len = (uint32_t)len; a.size = r.size;
+    if (!rc) rc = vcol_may_start("box", program, err, errlen);
     if (!rc) rc = bx_start(&r, program, &a, text, err, errlen);
     uint8_t *p = rc ? NULL : (uint8_t *)edit_xmalloc(BX_FRAME_MOST), *b = rc ? NULL : (uint8_t *)edit_xmalloc(BX_FRAME);
     while (!rc) {

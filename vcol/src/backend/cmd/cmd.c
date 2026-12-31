@@ -38,6 +38,7 @@ static const char *c_alias(const char *s) { const char *m = c_mounted(s); return
 #include "net.c"
 #include "../utils/cmd/addon.c"
 #include "../utils/cmd/setup.c"
+#include "../utils/cmd/lists.c"
 #include "users.c"
 #include "../utils/cmd/fs.c"
 #include "../utils/versioning/external/cli.c"
@@ -133,7 +134,7 @@ static const COpt co_paste[] = {O_TABLE, {0, "from", CO_TEXT, "FORMAT", "csv or 
         {0, "states", CO_NUM, "N", "vacuum: keep the newest N (1)"}, {0, "older", CO_NUM, "HOURS", "vacuum: only what was replaced that long ago (24)"}, {0, "dry-run", CO_FLAG, NULL, "vacuum: only say what would go"}, O_END},
     co_step[] = {O_TABLE, {'c', "columns", CO_TEXT, "COLUMN", "the column of machines, when there are several"}, {0, "row", CO_TEXT, "N", "its row (0)"}, {0, "event", CO_TEXT, "NAME", "this event came"}, {0, "value", CO_TEXT, "JSON", "this value came"}, {0, "waited", CO_TEXT, "TIME", "so long in this state: 90, 1500ms, 2h"},
         {0, "previous", CO_TEXT, "STATE", "the state before, for transitions that go back"}, {0, "to", CO_TEXT, "STATE", "the state that the event names"}, {0, "doubts", CO_FLAG, NULL, "what looks like a mistake in the machine; ends with 1 if anything does"}, O_READ, O_END},
-    co_addon[] = {O_ADDON, O_END}, co_setup[] = {{0, "where", CO_FLAG, NULL, "which config/ counts, and why"}, O_END}, co_fs[] = {O_FS, O_END},
+    co_addon[] = {O_ADDON, O_END}, co_lists[] = {{0, "note", CO_TEXT, "TEXT", "allow, deny: why, for whoever reads the list"}, O_END}, co_setup[] = {{0, "where", CO_FLAG, NULL, "which config/ counts, and why"}, O_END}, co_fs[] = {O_FS, O_END},
     co_dev[] = {{0, "file", CO_TEXT, "PATH", "check, build, test, run: only this file"}, {0, "input", CO_TEXT, "FILE", "run: what the program reads, - is standard input"}, {0, "limit", CO_NUM, "SECONDS", "at most so long"}, {0, "force", CO_FLAG, NULL, "keep: also over a file that is there"}, {0, "strict", CO_FLAG, NULL, "trust: every changed file asks again, not only those that decide what a build does"},
         {0, "less", CO_FLAG, NULL, "trust: also run where this system has no locks"}, {0, "user", CO_TEXT, "NAME", "as this user of the file system"}, O_END}, co_mount[] = {O_MOUNT, O_END},
     co_net[] = {{0, "key", CO_TEXT, "FILE", "your private key, NAME.key"}, {0, "server", CO_TEXT, "FILE", "whom you expect there: its NAME.pub, or its fingerprint"},
@@ -319,6 +320,7 @@ static const CCmd c_cmds[] = {
     {"mount", "Databases", "FILE FOLDER", "such a file as a folder or drive of this computer", NULL, co_mount, 2, 2, 0, c_mount},
     {"unmount", "Databases", "FOLDER", "ends that", NULL, co_none, 1, 1, 0, c_unmount},
     {"mounts", "Databases", "", "what is mounted", NULL, co_none, 0, 0, 0, c_mounts_all},
+    {"lists", "Safety", "[WHAT] [NAME]", "which programs Vcol may start, and which never", c_lists_help, co_lists, 0, 2, 0, c_start_lists},
     {"addon", "Safety", "WHAT ...", "decoders, finders and functions that you bring along", c_addon_help, co_addon, 1, 67, 0, c_addon},
     {"net", "Databases", "WHAT ...", "Vcol files on another machine, encrypted",
         "Both sides have keys: vcol keygen NAME --pq. The server lists the fingerprints it lets in, a line for each: FINGERPRINT RIGHTS [FOLDER].\n"
@@ -421,7 +423,7 @@ static const CCmd c_cmds[] = {
     {"completion", "Program", "bash|zsh|fish|powershell", "a script that lets Tab complete commands", "bash: eval \"$(vcol completion bash)\"   zsh: the same with zsh\nfish: vcol completion fish | source\nPowerShell: vcol completion powershell | Out-String | Invoke-Expression", co_none, 1, 1, 0, c_completion},
     {"icon", "Program", "[on|app|off|state]", "the logo of Vcol as the icon of .vcol files, and opening them with Vcol", "on      files that end with .vcol get the logo as their icon: for this user, on this computer\napp     the same, and: .vcol and .qvcol files open with vcol app, which also stands in the start menu\noff     takes away what \"on\" and \"app\" wrote\nstate   on, app or off\n\nNot on macOS: there only an app can do it.", co_none, 0, 1, 0, c_icon},
     {"version", "Program", "", "the version of this program", NULL, co_version, 0, 0, 0, c_version},
-    {"setup", "Program", "[FOLDER]", "the folder config/ with settings.json, addon.json and commands.json", c_setup_help, co_setup, 0, 1, 0, c_setup},
+    {"setup", "Program", "[FOLDER]", "the folder config/ with the files that you can change", c_setup_help, co_setup, 0, 1, 0, c_setup},
 };
 /* the commands in the order of vcol help. Those of the query program (db/cli) stand before "step" */
 static const CCmd *c_nth(size_t k) {

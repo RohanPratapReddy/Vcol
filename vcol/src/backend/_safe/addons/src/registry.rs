@@ -163,7 +163,7 @@ impl Entry {
     fn left(&self) -> bool { self.rows().any(|_| true) || (!self.description.functions.is_empty() && crate::functions::allowed_use(&self.owner)) }
     pub fn launch(&self, limits: Limits, threads: u32, devices: u8, words: Vec<String>) -> Result<Launch> {
         let folder = self.dir()?;
-        Ok(Launch { program: folder.join(&self.program), folder, with: self.with.as_ref().map(PathBuf::from), helpers: !self.description.helpers.is_empty(), without: self.owner.without, threads, devices, limits, words })
+        Ok(Launch { name: self.description.name.to_string(), program: folder.join(&self.program), folder, with: self.with.as_ref().map(PathBuf::from), helpers: !self.description.helpers.is_empty(), without: self.owner.without, threads, devices, limits, words })
     }
     /// The copy is the one that was added. The whole SHA-256 once in a process, after that sizes and times.
     pub fn unchanged(&self) -> Result<()> {

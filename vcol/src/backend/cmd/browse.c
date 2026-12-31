@@ -81,6 +81,11 @@ static int c_tab(const char *url) {
 /* without: the address for a normal tab when there is no program for a window; the page then says why. tab: a normal tab is wanted -> CB_ */
 static int c_browse(const char *url, const char *without, int tab) {
     if (!c_browse_ok(url) || !c_browse_ok(without)) return CB_NONE;
+    { char e[600] = ""; const char *prog = NULL;
+#ifndef _WIN32
+      prog = getenv("BROWSER"); if (prog && !*prog) prog = NULL;
+#endif
+      if (vcol_may_start("browser", prog, e, sizeof e)) { c_note("%s", e); return CB_NONE; } }
 #ifndef _WIN32
     const char *own = getenv("BROWSER"); if (own && *own) { const char *const v[] = {own, url, NULL}; return c_spawn(v) ? CB_NONE : CB_TAB; }
     if (!c_screen()) return CB_NONE;
@@ -100,7 +105,7 @@ static int c_desk_path(wchar_t *out, size_t chars) {                  /* 0: it i
 }
 static int c_desk(const char *const *path, uint32_t n) {              /* 0: it runs. Names have no quotation marks on Windows; a \ before the last one would take it away */
     wchar_t me[4096], *line = (wchar_t *)c_get(32768 * sizeof *line); size_t at; int rc = -1;
-    if (!c_desk_path(me, 4096)) {
+    char e[600]; if (!c_desk_path(me, 4096) && !vcol_may_start("desktop", NULL, e, sizeof e)) {
         at = (size_t)swprintf(line, 32768, L"\"%ls\"", me); rc = 0;
         for (uint32_t k = 0; k < n && !rc; k++) {
             wchar_t w[4096]; const int got = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path[k], -1, w, 4090);
@@ -123,6 +128,7 @@ static int c_desk_path(char *out, size_t room) {
 }
 static int c_desk(const char *const *path, uint32_t n) {
     char me[4096]; if ((!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) || c_desk_path(me, sizeof me)) return -1;
+    { char e[600]; if (vcol_may_start("desktop", me, e, sizeof e)) return -1; }
     const char **v = (const char **)c_get((n + 2) * sizeof *v); v[0] = me; for (uint32_t k = 0; k < n; k++) v[k + 1] = path[k];
     int rc = c_spawn(v), is = 0; free(v);
     for (int k = 0; !rc && k < 14; k++) {                             /* where WebKitGTK is missing it ends at once, and the browser is taken */

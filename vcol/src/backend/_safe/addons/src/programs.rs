@@ -5,14 +5,16 @@ use crate::words::printable;
 use crate::{invalid, Result};
 
 /// Functions of Calc that reach out of the sheet: the network, files, other programs, or what the computer knows about itself.
-const CALC_NEVER: &[&str] = &["WEBSERVICE", "FILTERXML", "HYPERLINK", "INDIRECT", "DDE", "INFO", "CELL", "OFFSET", "ENCODEURL", "STYLE", "CURRENT", "SHEET", "SHEETS", "ROW", "COLUMN", "FORMULA", "ISFORMULA", "RAND", "RANDBETWEEN", "NOW", "TODAY", "RAND.NV", "RANDBETWEEN.NV"];
+const CALC_NEVER: &[&str] = &["WEBSERVICE", "FILTERXML", "HYPERLINK", "INDIRECT", "DDE", "INFO", "CELL", "OFFSET", "ENCODEURL", "STYLE", "CURRENT", "SHEET", "SHEETS", "ROW", "COLUMN", "FORMULA", "ISFORMULA", "RAND", "RANDBETWEEN", "NOW", "TODAY", "RAND.NV", "RANDBETWEEN.NV", "RANDARRAY"];
 
 /// A function of Calc by its fixed English name: capitals, digits, dots, `_`. -> the same in capitals.
 pub fn calc_name(name: &str) -> Result<String> {
     let up = name.to_ascii_uppercase();
     let good = (1..=64).contains(&up.len()) && up.as_bytes()[0].is_ascii_alphabetic() && up.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_');
     if !good { return invalid(format!("'{}' is no name of a function of LibreOffice Calc", printable(name, 40))); }
-    if CALC_NEVER.contains(&up.as_str()) { return invalid(format!("OFFICE.{up} is not offered: it looks beyond the values it is given, or gives another value each time")); }
+    // files write some of them with the name of their maker: COM.MICROSOFT.WEBSERVICE, ORG.LIBREOFFICE.RAND.NV
+    let never = CALC_NEVER.contains(&up.as_str()) || up.match_indices('.').any(|(k, _)| CALC_NEVER.contains(&&up[k + 1..]));
+    if never { return invalid(format!("OFFICE.{up} is not offered: it looks beyond the values it is given, or gives another value each time")); }
     Ok(up)
 }
 
@@ -51,7 +53,7 @@ mod tests {
     fn calc() {
         assert_eq!(calc_name("euroconvert").unwrap(), "EUROCONVERT");
         assert_eq!(calc_name("NORM.DIST").unwrap(), "NORM.DIST");
-        for bad in ["WEBSERVICE", "indirect", "A;B", "", "1X", "X(Y)", "A B"] { assert!(calc_name(bad).is_err(), "{bad}"); }
+        for bad in ["WEBSERVICE", "com.microsoft.webservice", "ORG.LIBREOFFICE.RAND.NV", "COM.MICROSOFT.RANDARRAY", "indirect", "A;B", "", "1X", "X(Y)", "A B"] { assert!(calc_name(bad).is_err(), "{bad}"); }
     }
     #[test]
     fn filters() {

@@ -147,7 +147,7 @@ static int wtm_ask(WapConn *c, WapTerm **all, uint64_t id, PbIn r, char *err, si
     if (!rc && does == WTM_OPEN) {
         WapTerm *t = (WapTerm *)edit_xcalloc(sizeof *t); t->c = c; t->no = no; t->id = id; t->cols = (uint32_t)cols; t->rows = (uint32_t)rows; pthread_mutex_init(&t->mu, NULL);
         const char *const arg[] = {prog, "tui", ask ? "--ask" : "--", ask ? "--" : path, ask ? path : NULL, NULL};
-        if (!(rc = wtm_start(t, arg, err, errlen))) {
+        if (!(rc = vcol_may_start("terminal", prog, err, errlen)) && !(rc = wtm_start(t, arg, err, errlen))) {
             if (!pthread_create(&t->t, NULL, wtm_run, t)) all[room] = t;
             else {
 #ifdef _WIN32

@@ -64,9 +64,32 @@ Settings of a database for one connection are made with SQL:
 
 ### The folder `config/`
 
-`vcol setup` makes it, with `settings.json`, `addon.json` and `commands.json`. Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program, when `settings.json` is in it; else the folder that `vcol setup` named last; else the folder for settings above. A folder that is not yours, or that others can write into, is passed over. `vcol setup --where` shows which one counts and why. In this version only `addon.json` is read; the other two are made empty, for later.
+`vcol setup` makes it, with `settings.json`, `addon.json`, `commands.json`, `allowlist.json` and `denylist.json`. Which one counts: `VCOL_CONFIG_DIR`; else `config/` beside the program, when `settings.json` is in it; else the folder that `vcol setup` named last; else the folder for settings above. A folder that is not yours, or that others can write into, is passed over. `vcol setup --where` shows which one counts and why. In this version only `addon.json` is read; the other two are made empty, for later.
 
 On Linux the variables `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed. New folders can only be opened by the account that made them.
+
+### allowlist.json and denylist.json
+
+They say which programs Vcol may start. It starts nothing, except what stands in `allowlist.json`; and what stands in `denylist.json` it never starts, also when the other list has it.
+
+```json
+{
+  "version": 1,
+  "default": "allow",
+  "programs": [
+    {"name": "addon:*", "note": "only add-ons that you added and switched on, locked in"}
+  ],
+  "code": []
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `default` | `"allow"`: the entries count. `"deny"`, in either file: nothing starts at all. This is noted beside your keys, and from then on the lists are not even read, until `vcol lists defaultallow` |
+| `programs` | `name`, and a `note` for people. In `allowlist.json` the names that `vcol lists` shows, `addon:NAME`, `dev:NAME`, `addon:*`, `dev:*`. In `denylist.json` also the whole path of a program, or the name of its file |
+| `code` | which names Vcol's own source may use, and where. It is checked when Vcol is built, and does nothing while it runs |
+
+A list that is damaged, or that other accounts can write to, blocks everything. One that is missing counts as the one built into the program. [`vcol lists`](cli/safety.md#vcol-lists) changes both.
 
 ## Environment variables
 

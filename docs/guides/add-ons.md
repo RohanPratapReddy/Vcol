@@ -63,10 +63,12 @@ LibreOffice, ffmpeg and git stand in it as `office`, `ffmpeg` and `git`.
 
 ## Functions in formulas and SQL
 
-An add-on can also offer functions. They are called by the name of the add-on and the function: `=SHOP.PRICE([net], 0.2)` in a formula, `SELECT shop.price(net) FROM t` in SQL. `vcol addon functions` lists them; `vcol addon try SHOP.PRICE 100` calls one by hand. SQL sends rows in blocks (256 at first, up to 8,192), so one process does the work of many rows.
+An add-on can also offer functions. They are called by the name of the add-on and the function: `=SHOP.PRICE([net], 0.2)` in a formula, `SELECT shop.price(net) FROM t` in SQL. `vcol addon functions` lists them; `vcol addon try SHOP.PRICE 100` calls one by hand. SQL sends rows in blocks (256 at first, up to 8,192, and about 4 MiB at most), so one process does the work of many rows.
 
 - A blank input is passed over unless the function says it takes blanks; a missing optional input gets its default.
 - An error in one row is `#VALUE!` in a formula; in SQL the command ends with the text of the add-on.
+- A row whose value is never used (`CASE WHEN .. END`) is no error, even when its inputs cannot be worked out.
+- Views, pages and sheets that are stored in a file may call an add-on only after you said yes for that file: `vcol addon allow shop.vcol shop`. What you type yourself needs no yes.
 - An add-on that is missing or switched off stops the whole formula: Vcol never puts in a value of its own.
 - No function takes program code, and add-ons whose names begin like PY, PYTHON, EXEC, EVAL, CODE or SCRIPT cannot have functions.
 
@@ -81,16 +83,20 @@ For Python there is a small helper, `sdks/python/vcol_addon.py`: mark functions 
 | Python | annotations | where an input or the result has none |
 | JavaScript, TypeScript | a `.d.ts` beside the module (simple lines) | for everything else |
 | Java, Kotlin | public static methods of the jar | for a name with several meanings |
-| Ruby | names only | always (not tested by the project) |
+| Ruby | names only; `tax_rates.rb` needs `module TaxRates` | always |
 | C, C++, Rust | nothing: built from your words with your compiler (`vcol dev on g++`, `on rust`) | always |
 
-The words are a JSON file (`--words`), with a list `func`: `{"name": "NET", "call": "pricing::net", "in": [{"name": "gross", "type": "number"}], "out": "number"}`; for C and C++ also `"header"` and `"link": ["-lpricing"]`. Vcol installs nothing: run pip, npm, gem or cargo yourself, before. Not yet: objects, libraries that call each other, Windows.
+The words are a JSON file (`--words`), with a list `func`: `{"name": "NET", "call": "pricing::net", "in": [{"name": "gross", "type": "number"}], "out": "number"}`; for C and C++ also `"header"` and `"link": ["-lpricing"]`. A result has to fit its type exactly: 2.7 for a whole number, a text for a number or a value that is too large is an error of its row, never rounded or cut. An input with `"default": "null"` that is left out is not passed at all, so the default of the library itself counts. What the library prints does no harm; it goes to the log.
+
+JavaScript has only numbers of 53 bits, and dates in milliseconds: a value that does not fit is an error of its row. When `ruby` or `python3` on PATH is only a stand-in of mise, asdf, rbenv or pyenv, `attach` says so: put the folder of the real program first. Vcol installs nothing: run pip, npm, gem or cargo yourself, before. Not yet: objects, libraries that call each other, Windows.
 
 ## LibreOffice and ffmpeg in formulas
 
 When you have linked LibreOffice or ffmpeg (`vcol external link libreoffice`) and also want them in formulas, add `"functions"` to their `"for"` in `addon.json` and run `vcol addon sync`. Then `=OFFICE.SQRT([x])` uses a function of your LibreOffice Calc, and `=FFMPEG.FILTER([picture], "scale", "w=640:h=-1")` runs one filter of your ffmpeg over a picture or a sound.
 
 - Only filters that touch nothing but the picture or sound are offered, and Calc functions that reach outside (WEBSERVICE, INDIRECT, HYPERLINK and the like) are refused.
+- The `"limits"` in `addon.json` count for formulas too. `ask`, `per-hour`, `processes` and `threads` cannot be kept there, so an entry with one of them is not used in formulas.
+- Results of Calc keep their type: a text stays a text (`005`), a date a date. Numbers have the 15 digits that Calc writes.
 - Both run behind the locks: their own folder, no network (LibreOffice only its pipe), and nothing else written.
 - The first OFFICE call makes a profile for LibreOffice and takes about a minute; later ones about a second.
 
@@ -98,6 +104,7 @@ When you have linked LibreOffice or ffmpeg (`vcol external link libreoffice`) an
 
 - It has no network, no access to your files, and little memory. On Linux the system enforces it; on other systems less can be locked, and `vcol addon list` says what is missing.
 - Conditions limit when, where and for what it is used, how long and how often.
+- An add-on starts only when `allowlist.json` has it and `denylist.json` does not: [`vcol lists`](../reference/cli/safety.md#vcol-lists).
 - `devices=gpu` lets it use the graphics card, and thereby its driver.
 - **Whether you may use a decoder is between you and those who made it or have patents on it.** See [External programs](../legal/external-programs.md).
 

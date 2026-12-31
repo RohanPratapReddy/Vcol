@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "default": "allow",
+  "programs": [],
+  "code": [
+    {"language": "c", "calls": ["system", "popen", "_popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "WinExec", "ShellExecute*", "CreateProcess*", "VirtualProtect*", "_spawn*", "_wspawn*", "spawnl*", "spawnv*", "_exec*", "_wexec*"], "words": ["PROT_EXEC", "PAGE_EXECUTE*", "MAP_JIT", "Py_CompileString*", "Py_Eval*", "PyEval_EvalCode*", "PyRun_*", "PyMarshal_*", "PyCode_New*", "PyUnstable_Code_New*", "PyFunction_New*", "PyImport_ExecCode*"]},
+    {"language": "python", "words": ["eval", "exec", "compile", "__import__", "marshal", "pickle", "cPickle", "cloudpickle", "dill", "jsonpickle", "shelve", "CodeType", "FunctionType", "LambdaType", "import_module", "run_module", "run_path", "runpy", "exec_module", "subprocess", "popen", "execv", "execve", "spawnv", "fork"]},
+    {"language": "rust", "words": ["process::Command", "Command::new", "libc::exec*", "libc::fork", "libc::system", "libc::popen", "libc::posix_spawn*", "libc::mprotect"]},
+    {"language": "go", "words": ["\"os/exec\"", "\"plugin\"", "syscall.Exec", "syscall.ForkExec", "syscall.Mprotect"]},
+    {"language": "java", "words": ["ProcessBuilder", "Runtime.getRuntime().exec", "defineClass", "ObjectInputStream"]},
+    {"language": "javascript", "calls": ["eval"], "words": ["child_process", "new Function", "\"vm\"", "'vm'", "node:vm"]},
+    {"language": "ruby", "calls": ["system", "exec", "spawn", "fork", "popen*", "eval", "instance_eval", "class_eval", "module_eval"], "words": ["Open3", "IO.popen", "Marshal", "Kernel.exec", "Kernel.system", "Kernel.spawn", "Process.spawn", "RubyVM"]},
+    {"language": "symbols of the compiled library", "words": ["system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "mprotect", "dlmopen", "pkey_mprotect", "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"]}
+  ]
+}

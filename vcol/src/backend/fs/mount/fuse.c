@@ -358,6 +358,7 @@ static int vmf_run(const char *const *argv, int fd, char *err, size_t errlen) { 
 static int vmf_mount(const char *folder, const char *options, int *out, char *err, size_t errlen) {
     int s[2];
     const char *argv[] = {vmf_helper(), "-o", options, "--", folder, NULL};
+    { const int no = argv[0] ? vcol_may_start("mount", argv[0], err, errlen) : VU_OK; if (no) return no; }      /* unmounting is always allowed */
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s)) return vu_fail(err, errlen, VU_E_OTHER, "socketpair: %s", sys_strerror(errno));
     int rc = vmf_run(argv, s[0], err, errlen);
     close(s[0]);

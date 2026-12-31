@@ -336,7 +336,9 @@ static char *lgx_xcode(void) {
 #endif
 /* one program, to its end. r->text: free(). An error: it could not be run at all, or was stopped */
 static int lgx_go(Lgx *l, const LgxDo *d, LgxDone *r) {
-    LX_E; XtnArgs a; XtnRun w; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); memset(r, 0, sizeof *r); if (!l->room.dir) GT_TRY(xtn_enter(&l->room, err, errlen)); if (!l->prog && !(l->prog = bx_program())) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the program vcol is needed, which sets the locks, and nobody has said where it is (VCOL_BOX, or box_program)");
+    LX_E; { const char *as = "built"; for (int t = 0; t < LGX_TOOLS; t++) if (l->t[t].path && !strcmp(l->t[t].path, d->words[0])) as = lgx_tool[t].k.name;      /* else something that was built, or that came with a library */
+      GT_TRY(xtn_may(as, d->words[0], err, errlen)); }
+    XtnArgs a; XtnRun w; memset(&a, 0, sizeof a); memset(&w, 0, sizeof w); memset(r, 0, sizeof *r); if (!l->room.dir) GT_TRY(xtn_enter(&l->room, err, errlen)); if (!l->prog && !(l->prog = bx_program())) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "the program vcol is needed, which sets the locks, and nobody has said where it is (VCOL_BOX, or box_program)");
     const uint64_t gone = sys_mono_ms() - l->start; if (gone >= l->limit_ms) return vu_fail(err, errlen, VU_E_LIMIT, "it was not done after %llu seconds ('limits' in code.yaml, or limit_s, gives it longer)", VU_U(l->limit_ms / 1000));
     xtn_arg(&a, l->prog); xtn_arg(&a, "__work"); lgx_word_path(&a, "dir=", d->in); char *alive = vu_path(l->work, "alive"), *tmp = vu_path(l->work, "tmp"), *home = vu_path(l->work, "home"), *said = NULL; lgx_word_path(&a, "hold=", alive); lgx_word_path(&a, "write=", tmp); lgx_word_path(&a, "write=", home); free(alive);
     if (!d->write) lgx_word_path(&a, "write=", l->src); else for (int k = 0; d->write[k]; k++) lgx_word_path(&a, "write=", d->write[k]);

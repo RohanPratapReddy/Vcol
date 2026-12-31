@@ -73,7 +73,7 @@ static const BlFn *bl_addon(Bl *b, const char *name) {
     if (vfc_taken(prefix)) return NULL;
     const int host = vho_host(prefix);
     if (host) {                                                       /* the user's LibreOffice or ffmpeg (utils/addons/hosts): values in, one value out */
-        char *nm = NULL; if (vho_ready(host, e, sizeof e)) { bl_no(b, "%s", e); return NULL; }
+        char *nm = NULL, *me = qfa_me(b->d); VhoMay may; const int no = vho_ready(host, me, &may, e, sizeof e); free(me); vcol_addon_free(may.prog); if (no) { bl_no(b, "%s", e); return NULL; }
         if (host == 2 && strcasecmp(dot + 1, "filter")) { bl_no(b, "ffmpeg has one function here: FFMPEG.FILTER(picture or sound, filter, options)"); return NULL; }
         if (host == 1 && vcol_addon_program_check(1, dot + 1, NULL, &nm, e, sizeof e)) { bl_no(b, "%s", e); return NULL; }
         vcol_addon_free(nm);
@@ -84,8 +84,8 @@ static const BlFn *bl_addon(Bl *b, const char *name) {
         return g;
     }
     if (vcol_addons_ready(e, sizeof e)) { bl_no(b, "%.60s needs the add-ons, and they cannot be read: %s", name, e); return NULL; }
-    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); vcol_addons_clock(&ask.now, &ask.offset);
-    VcolAddonFnInfo i; VcolAddonFn *f = vcol_addon_fn_find(name, &ask, &i, &why, e, sizeof e);
+    VcolAddonAsk ask; memset(&ask, 0, sizeof ask); vcol_addons_clock(&ask.now, &ask.offset); char *me = qfa_me(b->d); ask.account = me;
+    VcolAddonFnInfo i; VcolAddonFn *f = vcol_addon_fn_find(name, &ask, &i, &why, e, sizeof e); free(me);
     if (!f) { bl_no(b, "%s", e); return NULL; }
     vcol_addon_fn_close(f);                                           /* only looked at: no process was started */
     if (i.kind != 1) { bl_no(b, "%.60s works over a whole column, and such functions of add-ons are not possible in formulas yet", name); return NULL; }

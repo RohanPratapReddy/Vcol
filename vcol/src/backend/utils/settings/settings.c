@@ -3,8 +3,8 @@
 #include "settings.h"
 #include "../addons/addons.h"
 
-static const char *const vst_files[] = {"settings.json", "addon.json", "commands.json"};
-static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json and commands.json; addon.json comes from the port */
+static const char *const vst_files[] = {"settings.json", "addon.json", "commands.json", "allowlist.json", "denylist.json"};
+static const char vst_empty[] = "{\n  \"version\": 1\n}\n";               /* settings.json and commands.json; the others come from the port */
 static const char vst_named[] = "settings-at";                        /* in the account's folder: the one that vcol setup has made */
 
 /* may it be taken? NULL: yes; else why not. A folder that others can change could hold an addon.json that starts their programs */
@@ -122,10 +122,10 @@ static int vst_make_file(const char *dir, const char *name, const char *text, in
     else { *made = 1; if (wall(fd, text, strlen(text), 0)) rc = VU_SYS(p); if (v9_close_fd(fd) && !rc) rc = VU_SYS(p); if (rc) (void)v9_unlink(p); }
     free(p); return rc;
 }
-/* addon.json from the folder that counted before, when there was one: what was linked stays linked */
-static int vst_carry(const char *from, const char *to, int *made, char *err, size_t errlen) {
-    char *a = from ? vu_path(from, "addon.json") : NULL; uint8_t *b = NULL; uint64_t n = 0; int rc = VU_OK; *made = 0;
-    if (a && vu_exists(a) == 1 && !vu_get_file(a, 4u << 20, &b, &n, err, errlen)) rc = vst_make_file(to, "addon.json", (const char *)b, made, err, errlen);
+/* a file from the folder that counted before, when there was one: what was linked stays linked, what was blocked stays blocked */
+static int vst_carry(const char *from, const char *name, const char *to, int *made, char *err, size_t errlen) {
+    char *a = from ? vu_path(from, name) : NULL; uint8_t *b = NULL; uint64_t n = 0; int rc = VU_OK; *made = 0;
+    if (a && vu_exists(a) == 1 && !vu_get_file(a, 4u << 20, &b, &n, err, errlen)) rc = vst_make_file(to, name, (const char *)b, made, err, errlen);
     free(a); free(b); return rc;
 }
 int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen) {
@@ -142,8 +142,9 @@ int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen
     for (size_t k = 0; k < sizeof vst_files / sizeof *vst_files && !rc; k++) {
         int m = 0;
         if (k == 1) {
-            if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, dir, &m, err, errlen)) && !m && vcol_addon_json_make(dir, &m, err, errlen)) rc = VU_E_IO;
-        } else rc = vst_make_file(dir, vst_files[k], vst_empty, &m, err, errlen);
+            if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, "addon.json", dir, &m, err, errlen)) && !m && vcol_addon_json_make(dir, &m, err, errlen)) rc = VU_E_IO;
+        } else if (k > 2) { if (!(rc = vst_carry(before && strcmp(before, dir) ? before : NULL, vst_files[k], dir, &m, err, errlen)) && !m && vcol_lists_make(dir, k == 4, &m, err, errlen)) rc = VU_E_IO; }
+        else rc = vst_make_file(dir, vst_files[k], vst_empty, &m, err, errlen);
         WJBuf *b = m ? &made : &kept; if (b->n > 1) vu_s(b, ","); vu_f(b, "\"%s\"", vst_files[k]);
     }
     vu_s(&made, "]"); vu_s(&kept, "]");
@@ -168,4 +169,23 @@ int vcol_settings_setup(const char *folder, char **out, char *err, size_t errlen
 done:
     free(o.p); free(made.p); free(kept.p); free(base); free(dir); free(links); free(before); free(account);
     return rc;
+}
+
+/* ---- allowlist.json, denylist.json. A program that runs with the rights of somebody else, or for an account without a folder, has only the lists that Vcol came with */
+static void vst_two(char **dir, char **own) { char e[300]; *dir = *own = NULL; if (sys_privileged()) return; if (vst_find(0, dir, NULL, NULL, e, sizeof e)) *dir = NULL; if (vos_dir(VOS_CONFIG, 0, own, e, sizeof e)) *own = NULL; }
+int vcol_may_start(const char *name, const char *program, char *err, size_t errlen) {
+    char *dir, *own; vst_two(&dir, &own);
+    const int why = vcol_lists_may(dir, own, name, program, err, errlen);
+    free(dir); free(own); return why ? VU_E_PERM : VU_OK;
+}
+int vcol_settings_list(int what, const char *name, const char *note, int *changed, char *err, size_t errlen) {
+    char *dir = NULL, *own = NULL; int rc = vst_find(1, &dir, NULL, NULL, err, errlen); *changed = 0;
+    if (!rc) rc = vos_dir(VOS_CONFIG, 1, &own, err, errlen);
+    if (!rc) rc = vcol_addons_code(vcol_lists_change(dir, own, what, name, note, changed, err, errlen));
+    free(dir); free(own); return rc;
+}
+int vcol_settings_lists(char **out, char *err, size_t errlen) {
+    char *dir, *own; vst_two(&dir, &own); *out = NULL;
+    const int rc = vcol_addons_code(vcol_lists_show(dir, own, out, err, errlen));
+    free(dir); free(own); return rc;
 }

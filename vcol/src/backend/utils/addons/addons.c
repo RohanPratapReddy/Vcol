@@ -97,7 +97,12 @@ int vcol_addon_tell(int what, const char *name, char **out, char *err, size_t er
 int vcol_addon_change(int what, const char *name, const char *conditions, int *wider, char *err, size_t errlen) { (void)what; (void)name; (void)conditions; (void)wider; return ad_none(err, errlen); }
 int vcol_addon_show(const VcolAddonAsk *a, char **out, char *err, size_t errlen) { (void)a; (void)out; return ad_none(err, errlen); }
 void vcol_addon_free(char *s) { (void)s; }
+int vcol_lists_may(const char *dir, const char *private_dir, const char *name, const char *program, char *err, size_t errlen) { (void)dir; (void)private_dir; (void)program; vu_fail(err, errlen, VU_E_PERM, "'%s' is not started: this library was compiled without the parts in Rust, which read allowlist.json and denylist.json", name); return VCOL_ADDON_NOT_ALLOWED; }
+int vcol_lists_change(const char *dir, const char *private_dir, int what, const char *name, const char *note, int *changed, char *err, size_t errlen) { (void)dir; (void)private_dir; (void)what; (void)name; (void)note; *changed = 0; return ad_none(err, errlen); }
+int vcol_lists_show(const char *dir, const char *private_dir, char **out, char *err, size_t errlen) { (void)dir; (void)private_dir; (void)out; return ad_none(err, errlen); }
+int vcol_lists_make(const char *dir, int deny, int *made, char *err, size_t errlen) { (void)dir; (void)deny; *made = 0; return ad_none(err, errlen); }
 int vcol_addon_program_check(int what, const char *name, const char *options, char **out, char *err, size_t errlen) { (void)what; (void)name; (void)options; (void)out; return ad_none(err, errlen); }
+int vcol_addon_program_may(const char *settings, const char *name, const VcolAddonAsk *a, uint32_t *memory, uint32_t *seconds, char *err, size_t errlen) { (void)settings; (void)name; (void)a; *memory = *seconds = 0; return ad_none(err, errlen); }
 int vcol_addon_program_locks(const char *settings, const char *name, uint32_t *without, char *err, size_t errlen) { (void)settings; (void)name; *without = 0; return ad_none(err, errlen); }
 VcolAddonFn *vcol_addon_fn_find(const char *full, const VcolAddonAsk *a, VcolAddonFnInfo *info, int *why, char *err, size_t errlen) { (void)full; (void)a; (void)info; *why = ad_none(err, errlen); return NULL; }
 const char *vcol_addon_fn_default(VcolAddonFn *f, uint32_t input) { (void)f; (void)input; return NULL; }

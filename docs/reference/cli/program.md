@@ -12,7 +12,7 @@ Help and setup.
 | [`completion`](#vcol-completion) | a script that lets Tab complete commands |
 | [`icon`](#vcol-icon) | the logo of Vcol as the icon of .vcol files |
 | [`version`](#vcol-version) | the version of this program |
-| [`setup`](#vcol-setup) | the folder `config/` with settings.json, addon.json and commands.json |
+| [`setup`](#vcol-setup) | the folder `config/` with the files that you can change |
 
 ## `vcol help`
 
@@ -65,15 +65,15 @@ vcol version
 
 ## `vcol setup`
 
-The folder `config/` with settings.json, addon.json and commands.json.
+The folder `config/` with the files that you can change.
 
 ```text
 vcol setup [FOLDER]
 ```
 
-Makes the folder `config/` beside this program, or in `FOLDER/config`, with three files that are empty at first:
-`settings.json` (settings of the program), `addon.json` (libraries and programs that are linked, see [add-ons](../../guides/add-ons.md#addonjson)) and
-`commands.json` (short commands of your own). A file that is there is never written over, so it can run again after every update. The installers run it.
+Makes the folder `config/` beside this program, or in `FOLDER/config`, with these files:
+`settings.json` (settings of the program), `addon.json` (libraries and programs that are linked, see [add-ons](../../guides/add-ons.md#addonjson)),
+`commands.json` (short commands of your own), `allowlist.json` and `denylist.json` (what Vcol may start, see [`vcol lists`](safety.md#vcol-lists)). A file that is there is never written over, so it can run again after every update. The installers run it.
 
 ```text
 vcol setup                  beside this program

@@ -27,6 +27,7 @@ static const char c_addon_help[] =
     "  vcol addon try SHOP.PRICE 100 0.2                   calls one by hand, with values read as its inputs say (-- before -1)\n"
     "  vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks\n"
     "  vcol addon attach shop python ./pricing java ./tax.jar   libraries as add-ons shop-python, shop-java: SHOP.NET(..) in formulas\n"
+    "  vcol addon allow shop.vcol shop             what is stored in this file (views, pages) may call SHOP..; --off takes it back\n"
     "  vcol addon attach shop cpp ./libpricing --words pricing.json   C, C++ and Rust always need words; built with your compiler (vcol dev)\n"
     "  vcol addon look shop-python                         what its host found: ready, needs a word, not possible, and why\n\n"
     "Languages: python, javascript, typescript, java, kotlin, ruby, c, cpp, rust. Vcol brings a small host for each, not the language, and\n"
@@ -257,11 +258,24 @@ static int c_addon_run(const CArgs *a) {
     free(b.p); free(out);
     return CX_OK;
 }
+/* vcol addon allow FILE NAME: views, pages and sheets stored in this file may call the functions of NAME, for this account */
+static int c_addon_allow(const CArgs *a) {
+    char err[512] = "", x[200]; const char *name = a->pos[2]; Vdb *d = NULL; const int off = c_has(a, "off"); VdbOpt o; memset(&o, 0, sizeof o); o.read_only = 1;
+    int rc = vdb_open(c_path(a->pos[1]), &o, &d, err, sizeof err); if (rc) return c_say(rc, "%s", err);
+    rc = vdb_addon_yes(d, name, 0, err, sizeof err);
+    if (rc >= 0 && rc == !off) { c_note(off ? "it may not do that anyway" : "it may do that already"); rc = 1; }
+    else if (rc >= 0) {
+        if (!off && !c_sure("Views, pages and sheets stored in %s may then call the functions of your add-on %s whenever they are read, with the values that they choose.", a->pos[1], name)) { (void)vdb_close(d, x, sizeof x); return CX_NONE; }
+        if ((rc = vdb_addon_yes(d, name, off ? 3 : 1, err, sizeof err)) >= 0) c_note(off ? "what is stored in %s may not call %s any more" : "what is stored in %s may call %s", a->pos[1], name);
+    }
+    (void)vdb_close(d, x, sizeof x);
+    return rc < 0 ? c_say(rc, "%s", err) : CX_OK;
+}
 static int c_addon(CArgs *a) {
     static const struct { const char *name; uint32_t least, most; const char *use; } sub[] = {{"add", 1, 1, "PATH [--with PROGRAM] [--set CONDITIONS]"}, {"list", 0, 0, ""}, {"table", 0, 1, "[NAME]"}, {"test", 1, 1, "NAME"},
         {"on", 1, 1, "NAME"}, {"off", 1, 1, "NAME"}, {"remove", 1, 1, "NAME"}, {"set", 2, 2, "NAME CONDITIONS"}, {"run", 3, 3, "NAME OPERATION FILE"},
         {"sync", 0, 1, "[NAME]"}, {"unlink", 1, 1, "NAME"}, {"functions", 0, 1, "[NAME]"}, {"try", 1, 65, "ADDON.FUNCTION [VALUE ..]"},
-        {"attach", 3, 19, "NAME LANGUAGE PATH [LANGUAGE PATH ..] [--words FILE]"}, {"look", 1, 1, "NAME"}};
+        {"attach", 3, 19, "NAME LANGUAGE PATH [LANGUAGE PATH ..] [--words FILE]"}, {"look", 1, 1, "NAME"}, {"allow", 2, 2, "FILE NAME [--off]"}};
     static const char *const fns[] = {"name", "kind", "inputs", "result", "state", "about", NULL};
     static const char *const list[] = {"name", "version", "state", "utilities", "conditions", "locks", "hardware", "starts programs", "licence", "source", "sha256", "addon.json", NULL}, *const tests[] = {"result", NULL};
     const char *what = a->pos[0], *name = a->n > 1 ? a->pos[1] : NULL;
@@ -269,7 +283,7 @@ static int c_addon(CArgs *a) {
     char err[512] = "", *out = NULL;
     int k = 0, why, wider = 0;
     while (k < n && strcmp(sub[k].name, what)) k++;
-    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run, sync, unlink, functions, try, attach, look", what);
+    if (k == n) return c_usage("'%s' is none of add, list, table, test, on, off, remove, set, run, sync, unlink, functions, try, attach, look, allow", what);
     if (a->n - 1 < sub[k].least || a->n - 1 > sub[k].most) return c_usage("vcol addon %s %s", what, sub[k].use);
     if ((why = vcol_addons_ready(err, sizeof err))) return c_addon_bad(why, err);
     switch (k) {
@@ -313,6 +327,7 @@ static int c_addon(CArgs *a) {
     }
     case 13: return c_addon_attach(a);
     case 14: return c_addon_look(a, name);
+    case 15: return c_addon_allow(a);
     default:
         if ((why = vcol_addon_sync(4, name, NULL, err, sizeof err))) return c_addon_bad(why, err);
         c_note("%s is unlinked: out of addon.json, and Vcol's copy of it is gone. What it was copied from stays", name);

@@ -102,7 +102,7 @@ cmake --build build --parallel
 cmake --install build --prefix ~/Vcol
 ```
 
-`config/` holds `settings.json`, `addon.json` and `commands.json`; an update never writes over them. See [`vcol setup`](../reference/cli/program.md#vcol-setup).
+`config/` holds `settings.json`, `addon.json`, `commands.json`, `allowlist.json` and `denylist.json`; an update never writes over them. See [`vcol setup`](../reference/cli/program.md#vcol-setup).
 
 With Make, on Linux, macOS, BSD and MSYS2:
 

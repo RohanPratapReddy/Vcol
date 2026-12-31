@@ -32,6 +32,7 @@ pub mod json;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod keystore;
 pub mod libraries;
+pub mod lists;
 pub mod secrets;
 pub mod picture;
 pub mod process;

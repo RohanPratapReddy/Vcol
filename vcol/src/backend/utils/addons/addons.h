@@ -85,8 +85,14 @@ int vcol_addons_code(int why);
 int vcol_addon_sync(int what, const char *name, char **out, char *err, size_t errlen);
 int vcol_addon_program(const char *settings, const char *name, const char *use, int *state, char **out, char *err, size_t errlen);
 int vcol_addon_program_locks(const char *settings, const char *name, uint32_t *without, char *err, size_t errlen);      /* bits 1 files 2 network 4 programs 8 memory that the owner lets go */
+int vcol_addon_program_may(const char *settings, const char *name, const VcolAddonAsk *a, uint32_t *memory, uint32_t *seconds, char *err, size_t errlen);      /* its limits, for formulas: account, now, offset of a. memory in MiB and seconds they allow, 0: nothing said */
 int vcol_addon_program_check(int what, const char *name, const char *options, char **out, char *err, size_t errlen);      /* 1 a function of Calc, 2 one ffmpeg filter with options: out for vcol_addon_free */
 int vcol_addon_program_set(const char *settings, const char *name, const char *path, const char *uses, char *err, size_t errlen);
+/* allowlist.json and denylist.json (_safe/addons/src/lists.rs); the rest of Vcol asks vcol_may_start (utils/settings/settings.h) */
+int vcol_lists_may(const char *dir, const char *private_dir, const char *name, const char *program, char *err, size_t errlen);
+int vcol_lists_change(const char *dir, const char *private_dir, int what, const char *name, const char *note, int *changed, char *err, size_t errlen);
+int vcol_lists_show(const char *dir, const char *private_dir, char **out, char *err, size_t errlen);
+int vcol_lists_make(const char *dir, int deny, int *made, char *err, size_t errlen);
 int vcol_addon_json_make(const char *settings, int *made, char *err, size_t errlen);                                       /* one of the numbers above -> VU_E_ */
 void vcol_addons_clock(int64_t *now, int32_t *offset);
 

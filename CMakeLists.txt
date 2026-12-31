@@ -219,16 +219,19 @@ install(FILES "${VCOL_SAFE_LIB}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(VCOL_FOLDER)
     install(FILES LICENSE NOTICE README.md DESTINATION .)
-    # config/ with three empty files; one that is there is never written over (vcol setup does the same)
+    # config/ with its files, empty at first, and the two lists of what may start; one that is there is never written over (vcol setup does the same)
+    install(CODE "set(_lists \"${CMAKE_CURRENT_SOURCE_DIR}/vcol/src/backend/_safe/addons/lists\")")
     install(CODE [[
         set(_c "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/config")
         file(MAKE_DIRECTORY "${_c}/links")
         if(NOT CMAKE_HOST_WIN32)
             execute_process(COMMAND chmod 700 "${_c}" "${_c}/links")
         endif()
-        foreach(_f settings.json commands.json addon.json)
+        foreach(_f settings.json commands.json addon.json allowlist.json denylist.json)
             if(NOT EXISTS "${_c}/${_f}")
-                if(_f STREQUAL "addon.json")
+                if(EXISTS "${_lists}/${_f}")
+                    configure_file("${_lists}/${_f}" "${_c}/${_f}" COPYONLY)
+                elseif(_f STREQUAL "addon.json")
                     file(WRITE "${_c}/${_f}" "{
   "version": 1,
   "addons": []

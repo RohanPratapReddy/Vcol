@@ -71,7 +71,18 @@ static __int128 vfc_get_dec(const VfcView *v, uint32_t row) { __int128 d = 0; if
 /* The beginnings of names that built-in functions have (T.TEST, NORM.DIST, TENSOR..): an add-on with such a name has no functions in formulas and SQL. Filled from names.c */
 static int vfc_taken(const char *prefix);
 /* utils/addons/hosts: OFFICE.. and FFMPEG.FILTER, the user's LibreOffice and ffmpeg in formulas (addon-office-ffmpeg.md). host: 1 office, 2 ffmpeg; 0: none of the two */
-static int vho_ready(int host, char *err, size_t errlen);
+typedef struct { char *prog; uint32_t memory, seconds; } VhoMay;      /* its program (vcol_addon_free), and what its limits allow: MiB and seconds, 0: nothing said */
+static int vho_ready(int host, const char *account, VhoMay *m, char *err, size_t errlen);
+/* Formulas and views that stand in a file: while this is set, or a view is read, a function of an add-on needs the yes of this account for this file (qfa_yes in db/sql/query.c) */
+static __thread int vfc_stored;
+/* A default as the description has it: JSON. *n: its length; NULL: a blank. *own: for free(). A text that is no JSON counts as it stands (older add-ons wrote it bare) */
+static const char *vfc_default(const char *t, size_t *n, char **own) {
+    *own = NULL; if (!t || !*t || !strcmp(t, "null")) return NULL;
+    *n = strlen(t); if (*t != '"') return t;
+    WJDoc j; wj_init(&j); const int64_t x = wj_parse(&j, (const uint8_t *)t, *n);
+    if (x >= 0 && j.node[x].t == WJ_STR) { *n = (size_t)j.node[x].v.s.b; *own = (char *)edit_xmalloc(*n + 1); memcpy(*own, j.text + j.node[x].v.s.a, *n); (*own)[*n] = 0; t = *own; }
+    wj_free(&j); return t;
+}
 static int vho_host(const char *prefix) { return !strcasecmp(prefix, "office") ? 1 : !strcasecmp(prefix, "ffmpeg") ? 2 : 0; }
 
 /* vcol addon try SHOP.PRICE 100 0.2, and the same call of the SDKs: the values as texts, read as the types of the inputs say. *out: {"name", "result"} or {"name", "error"}, for free().
@@ -92,15 +103,16 @@ int vcol_addon_try(const char *full, const char *const *values, uint32_t n, char
         ncol = n; while (ncol < i.inputs && (i.flags[ncol] & 1)) ncol++;
         for (uint32_t z = 0; z < ncol && !rc; z++) {
             const uint32_t j = z < i.inputs ? z : i.inputs - 1; const uint8_t kd = i.types[2 * j], in = i.types[2 * j + 1];
-            const char *v = z < n ? values[z] : vcol_addon_fn_default(f, z); char *end = NULL; VfcCol c; vfc_begin(&c, kd, in, 1);
-            if (!v || !*v || !strcasecmp(v, "blank") || !strcmp(v, "null")) vfc_blank(&c);      /* defaults are JSON text: null is a blank; the text null is "null" */
+            size_t dn = 0; char *own = NULL, *end = NULL; const char *v = z < n ? values[z] : vfc_default(vcol_addon_fn_default(f, z), &dn, &own); VfcCol c; vfc_begin(&c, kd, in, 1);
+            if (!v || (z < n && (!*v || !strcasecmp(v, "blank") || !strcmp(v, "null")))) vfc_blank(&c);
+            else if (z >= n && (kd == VFC_TEXT || kd == VFC_BYTES)) vfc_piece(&c, v, (uint32_t)dn);
             else if (kd == VFC_NUMBER) { const double d = strtod(v, &end); if (*end) rc = vu_fail(err, errlen, VU_E_ARG, "'%.40s' is no number", v); vfc_fixed(&c, &d, 8); }
             else if (kd == VFC_WHOLE || kd == VFC_DATE || kd == VFC_TIME) { const long long x = strtoll(v, &end, 10); if (*end) rc = vu_fail(err, errlen, VU_E_ARG, "'%.40s' is no whole number%s", v, kd == VFC_WHOLE ? "" : kd == VFC_DATE ? " (days since 1970)" : " (microseconds since 1970)"); const int64_t y = x; vfc_fixed(&c, &y, 8); }
             else if (kd == VFC_DECIMAL) { const double d = strtod(v, &end); if (*end) rc = vu_fail(err, errlen, VU_E_ARG, "'%.40s' is no number", v); double s = d; for (uint8_t k = 0; k < in; k++) s *= 10; const __int128 x = (__int128)llround(s); vfc_fixed(&c, &x, 16); }
             else if (kd == VFC_YESNO) { const uint8_t y = !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcmp(v, "1"); vfc_fixed(&c, &y, 1); }
             else if (kd == VFC_TEXT || kd == VFC_BYTES) { size_t l = strlen(v); if (l >= 2 && v[0] == '"' && v[l - 1] == '"') { v++; l -= 2; } vfc_piece(&c, v, (uint32_t)l); }
             else rc = vu_fail(err, errlen, VU_E_UNSUPPORTED, "the input %u of %s takes a list, which try cannot give yet", z + 1, full);
-            vfc_end(&c, &b);
+            vfc_end(&c, &b); free(own);
         }
     } else if (!rc) {                                                 /* all, list: the values are one column of the first input */
         const uint8_t kd = i.types[0], in = i.types[1]; VfcCol c; vfc_begin(&c, kd, in, n); ncol = 1; rows = n;

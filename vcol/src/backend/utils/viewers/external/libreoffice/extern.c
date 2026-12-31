@@ -237,7 +237,7 @@ static void xtn_num(XtnArgs *a, const char *before, int64_t n, const char *behin
 static void xtn_args_free(XtnArgs *a) { for (uint32_t k = 0; k < a->m; k++) free(a->mine[k]); free(a->mine); free(a->v); memset(a, 0, sizeof *a); }
 
 /* in: a file that it reads as its input, NULL: nothing. heard: what it writes to its output, piece by piece; not 0: enough, it is ended. done, total: how far it is, for whoever started this work (v9_step) */
-typedef struct { const char *in; int (*heard)(void *ctx, const uint8_t *p, size_t n); void *ctx; uint64_t limit_ms, done, total; const char *reads[4]; int nreads; const char *writes[2]; int nwrites; } XtnRun;      /* reads: files it may read besides its room, such as the film it is given by name; writes: folders it may change besides its room (the profile of utils/addons/hosts/office) */
+typedef struct { const char *in; int (*heard)(void *ctx, const uint8_t *p, size_t n); void *ctx; uint64_t limit_ms, done, total; const char *reads[4]; int nreads; const char *writes[2]; int nwrites; int formula; uint32_t memory; } XtnRun;      /* reads: files it may read besides its room, such as the film it is given by name; writes: folders it may change besides its room (the profile of utils/addons/hosts/office); formula: all locks, whatever the owner lets go for viewers; memory: MiB, 0: 2048 */
 static int xtn_into(void *ctx, const uint8_t *p, size_t n) { WJBuf *b = (WJBuf *)ctx; if (b->n + n > 64u << 20) return 1; wjb_put(b, p, n); return 0; }
 
 /* what it may know of the environment. Its home and its folder for temporary files are its own, and the way to the network leads nowhere: files can name pictures that lie elsewhere, and whoever put them there would hear of it */
@@ -377,7 +377,7 @@ static int xtn_wrap(const XtnRoom *r, const char *name, const char *const *argv,
     const char *entry = xtn_entry_named(name); memset(a, 0, sizeof *a); if (!entry) return VU_OK;
     char *prog = bx_program(), *dir = NULL, e[300]; uint32_t without = 0; int rc = VU_OK;
     if (!prog) return vu_fail(err, errlen, VU_E_UNSUPPORTED, "%s runs behind the locks that the program vcol sets, and nobody has said where it is (VCOL_BOX)", name);
-    if (!xtn_settings(&dir, err, errlen) && vcol_addon_program_locks(dir, entry, &without, e, sizeof e)) without = 0;      /* what cannot be read lets nothing go */
+    if (!w->formula && !xtn_settings(&dir, err, errlen) && vcol_addon_program_locks(dir, entry, &without, e, sizeof e)) without = 0;      /* what cannot be read lets nothing go */
     free(dir);
     char *root = xtn_root(argv[0]), *hold = xtn_at(r, "tmp", "hold");
     xtn_mine(a, prog); xtn_arg(a, "__work"); xtn_mine(a, vu_join("dir=", r->dir)); xtn_mine(a, vu_join("write=", r->dir)); xtn_mine(a, vu_join("hold=", hold));
@@ -391,13 +391,20 @@ static int xtn_wrap(const XtnRoom *r, const char *name, const char *const *argv,
     }
     for (int k = 0; k < w->nreads && k < 4; k++) if (w->reads[k]) xtn_mine(a, vu_join("read=", w->reads[k]));
     for (int k = 0; k < w->nwrites && k < 2; k++) if (w->writes[k]) xtn_mine(a, vu_join("write=", w->writes[k]));
-    xtn_num(a, "net=", !strcmp(entry, "office") ? 2 : 0, ""); xtn_num(a, "less=", without != 0, ""); xtn_num(a, "memory=", 2048, ""); xtn_num(a, "threads=", 256, ""); xtn_num(a, "parent=", v9_getpid(), "");
+    xtn_num(a, "net=", !strcmp(entry, "office") ? 2 : 0, ""); xtn_num(a, "less=", without != 0, ""); xtn_num(a, "memory=", w->memory ? w->memory : 2048, ""); xtn_num(a, "threads=", 256, ""); xtn_num(a, "parent=", v9_getpid(), "");
     xtn_arg(a, "--"); xtn_args(a, argv); free(root); free(hold);
     return rc;
 }
 /* runs it to its end. name: how it is called in messages */
+/* allowlist.json, denylist.json: name as in XtnKind; argv[0] is the program itself, not yet the launcher */
+static int xtn_may(const char *name, const char *program, char *err, size_t errlen) {
+    char as[80]; const char *e = !strcmp(name, "LibreOffice") ? "libreoffice" : !strcmp(name, "FFmpeg") || !strcmp(name, "ffprobe") ? "ffmpeg" : !strcmp(name, "Git") || !strcmp(name, "git") ? "git" : NULL;
+    if (!e) { snprintf(as, sizeof as, "dev:%s", name); e = as; }
+    return vcol_may_start(e, program, err, errlen);
+}
 static int xtn_run(const XtnRoom *r, const char *name, const char *const *argv, XtnRun *w, char *err, size_t errlen) {
-    XtnArgs locked; int rc = xtn_wrap(r, name, argv, w, &locked, err, errlen); if (rc) return rc;
+    XtnArgs locked; int rc = xtn_may(name, argv[0], err, errlen); if (rc) return rc;
+    rc = xtn_wrap(r, name, argv, w, &locked, err, errlen); if (rc) return rc;
     const int office = xtn_entry_named(name) && !strcmp(xtn_entry_named(name), "office");
     if (office) xtn_office_pipes();
     char **env = xtn_env(r), said[500]; int code = 0, how = XTN_WELL; rc = xtn_go(r, locked.v ? locked.v : argv, env, w, &code, &how, err, errlen);

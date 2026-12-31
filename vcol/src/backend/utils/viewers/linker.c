@@ -168,7 +168,7 @@ static int lkd_run(const LkApp *a, const char *file, char *err, size_t errlen) {
         wjb_put(&w, "", 1); v[n++] = (char *)w.p;
     }
     if (!put) v[n++] = vu_dup(file, strlen(file));
-    v[n] = NULL; const int bad = n > 1 || !put ? lka_start((const char *const *)v) : EINVAL; rc = bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started: %s", a->name, strerror(bad)) : VU_OK;
+    v[n] = NULL; rc = vcol_may_start("open-with", v[0], err, errlen); const int bad = rc ? 0 : n > 1 || !put ? lka_start((const char *const *)v) : EINVAL; if (!rc) rc = bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started: %s", a->name, strerror(bad)) : VU_OK;
     for (uint32_t k = 0; k < n; k++) free(v[k]);
     free(url); return rc;
 }
@@ -178,6 +178,7 @@ static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) 
     if (!strncmp(file, "/mnt/", 5) && isalpha((uint8_t)file[5]) && file[6] == '/') { vu_f(&w, "%c:", toupper((uint8_t)file[5])); vu_s(&w, file + 6); } else { vu_s(&w, "//wsl.localhost/"); vu_s(&w, getenv("WSL_DISTRO_NAME")); vu_s(&w, file); }
     for (uint64_t k = 0; k < w.n; k++) if (w.p[k] == '/') w.p[k] = '\\';
     wjb_put(&w, "", 1); const char *const pick[] = {"/mnt/c/Windows/System32/rundll32.exe", "shell32.dll,OpenAs_RunDLL", (const char *)w.p, NULL}, *const usual[] = {"/mnt/c/Windows/explorer.exe", (const char *)w.p, NULL};
+    { const int no = vcol_may_start("open-with", NULL, err, errlen); if (no) { free(w.p); return no; } }
     const int bad = lka_start(!strcmp(a->id, "system:choose") ? pick : usual); free(w.p); return bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "Windows cannot be asked: %s", strerror(bad)) : VU_OK;
 }
 #elif defined(__APPLE__)
@@ -197,7 +198,7 @@ static void lka_find(const char *name, char **type, LkApps *s) {      /* Launch 
     if (e) CFRelease(e);
 }
 #pragma clang diagnostic pop
-static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) { const char *const v[] = {"/usr/bin/open", "-a", a->id, file, NULL}; const int bad = lka_start(v); return bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started: %s", a->name, strerror(bad)) : VU_OK; }
+static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) { const char *const v[] = {"/usr/bin/open", "-a", a->id, file, NULL}; const int no = vcol_may_start("open-with", a->id, err, errlen); if (no) return no; const int bad = lka_start(v); return bad ? vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started: %s", a->name, strerror(bad)) : VU_OK; }
 #else
 static wchar_t *lkw_wide(const char *s) { const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0); wchar_t *o = (wchar_t *)edit_xcalloc(((size_t)(n > 0 ? n : 0) + 1) * sizeof *o); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s, -1, o, n); return o; }
 static char *lkw_utf8(const wchar_t *s) { const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL); char *o = (char *)edit_xcalloc((size_t)(n > 0 ? n : 0) + 1); if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s, -1, o, n, NULL, NULL); return o; }
@@ -222,6 +223,7 @@ static int lkw_each(const char *end, LkApps *s, const char *want, const wchar_t 
 }
 static void lka_find(const char *name, char **type, LkApps *s) { *type = vu_join(".", lkn_end(name)); (void)lkw_each(lkn_end(name), s, NULL, NULL); (void)lka_add(s, "system:choose", "Choose another program"); (void)lka_add(s, "system:usual", "The usual program"); }
 static int lka_open(const LkApp *a, const char *file, char *err, size_t errlen) {
+    { const int no = vcol_may_start("open-with", NULL, err, errlen); if (no) return no; }
     wchar_t *w = lkw_wide(file); int ok; for (wchar_t *p = w; *p; p++) if (*p == L'/') *p = L'\\';
     if (!strncmp(a->id, "system:", 7)) ok = (INT_PTR)ShellExecuteW(NULL, !strcmp(a->id, "system:choose") ? L"openas" : L"open", w, NULL, NULL, SW_SHOWNORMAL) > 32; else ok = lkw_each(lkn_end(file), NULL, a->id, w);
     free(w); return ok ? VU_OK : vu_fail(err, errlen, VU_E_NOTFOUND, "%s: it cannot be started", a->name);

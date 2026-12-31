@@ -557,6 +557,26 @@ pub unsafe extern "C" fn vcol_addon_program(settings: *const c_char, name: *cons
     }
     why
 }
+/// May a program of addon.json work out formulas for this account, now (its `limits`)? `memory` in MiB and `seconds`: what they allow, 0: they say nothing. 0, or why not.
+///
+/// # Safety
+/// `settings` and `name` end with a zero, `a` as in `vcol_addon_fn_find`; `memory` and `seconds` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_addon_program_may(settings: *const c_char, name: *const c_char, a: *const VcolAddonAsk, memory: *mut u32, seconds: *mut u32, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let bad = || Refusal::Invalid("invalid argument".into());
+            let (a, memory, seconds) = (a.as_ref().ok_or_else(bad)?, memory.as_mut().ok_or_else(bad)?, seconds.as_mut().ok_or_else(bad)?);
+            let (m, s) = crate::wishes::program_may(Path::new(needed(settings)?), needed(name)?, &place(a)?, &Now::new(a.now, a.offset))?;
+            *memory = m.map_or(0, |m| u32::try_from(m >> 20).unwrap_or(u32::MAX).max(1));
+            *seconds = s.unwrap_or(0);
+            Ok(())
+        });
+    }
+    why
+}
 /// Links a program in addon.json, with its link (`path`), or unlinks it (null). `uses`: "viewers" or "versions", for a new entry; may be null. 0, or why not.
 ///
 /// # Safety
@@ -594,6 +614,63 @@ pub unsafe extern "C" fn vcol_addon_json_make(settings: *const c_char, made: *mu
                 Err(e) => return Err(crate::io(&p, e)),
             };
             if let Some(m) = made.as_mut() { *m = new.into(); }
+            Ok(())
+        });
+    }
+    why
+}
+/// allowlist.json and denylist.json (lists.rs): may Vcol start this? `dir`: the folder of settings, `private`: that of the account; null: there is none. `program`: its file, or null. 0, or why not.
+///
+/// # Safety
+/// The texts end with a zero or are null; `name` is there.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lists_may(dir: *const c_char, private: *const c_char, name: *const c_char, program: *const c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe { guarded(&mut why, err, errlen, || crate::lists::may(text(dir)?.map(Path::new), text(private)?.map(Path::new), needed(name)?, text(program)?.map(Path::new))); }
+    why
+}
+/// `what`: 1 allow, 2 take out of allowlist.json, 3 deny, 4 take out of denylist.json, 5 defaultallow, 6 defaultdeny, 7 both as Vcol came with them. `name`: for 1 to 4; `note`: for 1 and 3, or null.
+/// `changed`: 0 when it was so already. 0, or why not.
+///
+/// # Safety
+/// The texts end with a zero; `name` and `note` may be null; `changed` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lists_change(dir: *const c_char, private: *const c_char, what: c_int, name: *const c_char, note: *const c_char, changed: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let c = changed.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *c = crate::lists::change(Path::new(needed(dir)?), Path::new(needed(private)?), crate::lists::Change::from_number(what)?, text(name)?.unwrap_or(""), text(note)?)?.into();
+            Ok(())
+        });
+    }
+    why
+}
+/// What counts now, as JSON (lists::show); for `vcol_addon_free`. 0, or why not.
+///
+/// # Safety
+/// The texts end with a zero or are null; `out` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lists_show(dir: *const c_char, private: *const c_char, out: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe { guarded(&mut why, err, errlen, || give(out.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?, crate::lists::show(text(dir)?.map(Path::new), text(private)?.map(Path::new)))); }
+    why
+}
+/// Makes allowlist.json (`deny` 0) or denylist.json (1) as Vcol comes with it, if there is none. `made`: 1 when it was made now. 0, or why not.
+///
+/// # Safety
+/// `dir` ends with a zero; `made` can be written.
+#[no_mangle]
+pub unsafe extern "C" fn vcol_lists_make(dir: *const c_char, deny: c_int, made: *mut c_int, err: *mut c_char, errlen: usize) -> c_int {
+    let mut why = 0;
+    // SAFETY: the promise of the caller
+    unsafe {
+        guarded(&mut why, err, errlen, || {
+            let m = made.as_mut().ok_or_else(|| Refusal::Invalid("invalid argument".into()))?;
+            *m = crate::lists::make(Path::new(needed(dir)?), if deny == 0 { crate::lists::Which::Allow } else { crate::lists::Which::Deny })?.into();
             Ok(())
         });
     }

@@ -50,6 +50,8 @@ impl Drop for WorkDir {
 /// What the launcher has to know. No text of a query and no name of a file of the user is among it.
 #[derive(Debug, Clone)]
 pub struct Launch {
+    /// For allowlist.json and denylist.json: addon:NAME.
+    pub name: String,
     /// The folder with Vcol's copy of the add-on, and the wrapper in it.
     pub folder: PathBuf,
     pub program: PathBuf,
@@ -83,6 +85,9 @@ fn starter() -> &'static Mutex<Sender<Job>> {
 }
 fn start(l: &Launch, work: &WorkDir) -> Result<Child> {
     let launcher = registry::launcher()?;
+    let (settings, private) = (registry::settings(), registry::folder()?.parent().map(Path::to_path_buf));
+    let name = format!("addon:{}", l.name);
+    for p in [Some(&l.program), l.with.as_ref()].into_iter().flatten() { crate::lists::may(settings.as_deref(), private.as_deref(), &name, Some(p))?; }
     let mut c = Command::new(launcher);
     c.arg("__addon").arg(pair("folder", &l.folder)).arg(pair("work", work.path())).arg(pair("run", &l.program));
     if let Some(w) = &l.with { c.arg(pair("with", w)); }

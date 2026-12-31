@@ -52,7 +52,7 @@ public final class Host {
         if (c == '[') { at++; List<Object> l = new ArrayList<>(); ws(); if (src.charAt(at) == ']') { at++; return l; } while (true) { l.add(value()); ws(); if (src.charAt(at++) == ']') return l; } }
         if (c == '"') { StringBuilder b = new StringBuilder(); at++; while (src.charAt(at) != '"') { char d = src.charAt(at++); if (d == '\\') { char e = src.charAt(at++); if (e == 'u') { b.append((char) Integer.parseInt(src.substring(at, at + 4), 16)); at += 4; } else b.append(switch (e) { case 'n' -> '\n'; case 't' -> '\t'; case 'r' -> '\r'; case 'b' -> '\b'; case 'f' -> '\f'; default -> e; }); } else b.append(d); } at++; return b.toString(); }
         if (src.startsWith("true", at)) { at += 4; return true; } if (src.startsWith("false", at)) { at += 5; return false; } if (src.startsWith("null", at)) { at += 4; return null; }
-        int s = at; while (at < src.length() && "+-0123456789.eE".indexOf(src.charAt(at)) >= 0) at++; return Double.parseDouble(src.substring(s, at));
+        int s = at; while (at < src.length() && "+-0123456789.eE".indexOf(src.charAt(at)) >= 0) at++; String n = src.substring(s, at); if (n.matches("-?[0-9]{1,18}")) return Long.parseLong(n); return Double.parseDouble(n);
     }
     static String q(String s) { StringBuilder b = new StringBuilder("\""); for (char c : s.toCharArray()) { if (c == '"' || c == '\\') b.append('\\').append(c); else if (c < 32) b.append(String.format("\\u%04x", (int) c)); else b.append(c); } return b.append('"').toString(); }
 
@@ -99,36 +99,70 @@ public final class Host {
         }
         return cols;
     }
-    static byte[] write(Ty t, Object[] vals) {
-        ByteArrayOutputStream data = new ByteArrayOutputStream(), body = new ByteArrayOutputStream(); int rows = vals.length; byte[] blank = new byte[(rows + 7) / 8]; boolean any = false;
-        List<Integer> offs = new ArrayList<>(List.of(0)); ByteBuffer e = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
-        for (int r = 0; r < rows; r++) {
-            Object v = vals[r]; if (v == null) { blank[r >> 3] |= (byte) (1 << (r & 7)); any = true; }
-            int s = size(t.kind()); e.clear();
-            if (s > 0) {
-                if (v == null) e.put(new byte[s]);
-                else switch (t.kind()) {
-                    case NUMBER -> e.putDouble(((Number) v).doubleValue());
-                    case WHOLE -> { if (v instanceof Double || v instanceof Float) throw new ArithmeticException("a number with places where a whole number was described"); e.putLong(((Number) v).longValue()); }
-                    case DATE -> e.putLong(((LocalDate) v).toEpochDay());
-                    case TIME -> { Instant i = (Instant) v; e.putLong(Math.addExact(Math.multiplyExact(i.getEpochSecond(), 1000000L), i.getNano() / 1000)); }
-                    case YESNO -> e.put((byte) (((Boolean) v) ? 1 : 0));
-                    default -> { java.math.BigInteger x = ((BigDecimal) v).setScale(t.inner(), java.math.RoundingMode.UNNECESSARY).unscaledValue(); e.putLong(x.longValue()); e.putLong(x.shiftRight(64).longValue()); }
-                }
-                data.write(e.array(), 0, s);
-            } else {
-                byte[] p = new byte[0];
-                if (v != null) {
-                    if (t.kind() == TEXT) p = v.toString().getBytes(StandardCharsets.UTF_8);
-                    else if (t.kind() == LIST) { if (v instanceof double[] d) { ByteBuffer x = ByteBuffer.allocate(8 * d.length).order(ByteOrder.LITTLE_ENDIAN); for (double y : d) x.putDouble(y); p = x.array(); } else { long[] d = (long[]) v; ByteBuffer x = ByteBuffer.allocate(8 * d.length).order(ByteOrder.LITTLE_ENDIAN); for (long y : d) x.putLong(y); p = x.array(); } }
-                    else p = (byte[]) v;
-                }
-                body.writeBytes(p); offs.add(offs.get(offs.size() - 1) + p.length);
+    /** One value as bytes; null: a blank. What does not fit its type exactly is an error of its row: never rounded in silence. */
+    static byte[] encode(Ty t, Object v) {
+        if (v == null) return null;
+        ByteBuffer e = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        switch (t.kind()) {
+            case NUMBER -> { if (!(v instanceof Number n)) throw no(v, "a number"); e.putDouble(n.doubleValue()); }
+            case WHOLE -> e.putLong(whole(v));
+            case DATE -> { if (!(v instanceof LocalDate d)) throw no(v, "a date (LocalDate)"); e.putLong(d.toEpochDay()); }
+            case TIME -> { if (!(v instanceof Instant i)) throw no(v, "a time (Instant)"); e.putLong(Math.addExact(Math.multiplyExact(i.getEpochSecond(), 1000000L), i.getNano() / 1000)); }
+            case YESNO -> { if (!(v instanceof Boolean b)) throw no(v, "yes or no"); e.put((byte) (b ? 1 : 0)); }
+            case DECIMAL -> {
+                java.math.BigInteger x = v instanceof BigDecimal d ? d.setScale(t.inner(), java.math.RoundingMode.UNNECESSARY).unscaledValue()
+                    : v instanceof Double || v instanceof Float ? BigDecimal.valueOf(((Number) v).doubleValue()).setScale(t.inner(), java.math.RoundingMode.HALF_UP).unscaledValue()      // it has no places of its own
+                    : BigDecimal.valueOf(whole(v)).setScale(t.inner()).unscaledValue();
+                if (x.bitLength() > 127) throw new ArithmeticException(v + " is too large");
+                e.putLong(x.longValue()); e.putLong(x.shiftRight(64).longValue());
             }
+            case TEXT -> { if (!(v instanceof CharSequence) && !(v instanceof Character) && !(v instanceof Enum<?>)) throw no(v, "a text"); return v.toString().getBytes(StandardCharsets.UTF_8); }
+            case LIST -> {
+                int n; java.util.function.IntFunction<Object> at;
+                if (v.getClass().isArray()) { n = Array.getLength(v); at = k -> Array.get(v, k); } else if (v instanceof List<?> l) { n = l.size(); at = l::get; } else throw no(v, "a list");
+                Ty one = new Ty(t.inner() == NUMBER || t.inner() == YESNO ? t.inner() : WHOLE, 0); ByteArrayOutputStream o = new ByteArrayOutputStream();
+                for (int k = 0; k < n; k++) { Object x = at.apply(k); if (x == null) throw new IllegalArgumentException("a blank inside a list"); o.writeBytes(encode(one, x)); }
+                return o.toByteArray();
+            }
+            default -> { if (!(v instanceof byte[] b)) throw no(v, "bytes"); return b; }
         }
+        return Arrays.copyOf(e.array(), e.position());
+    }
+    static IllegalArgumentException no(Object v, String what) { return new IllegalArgumentException(v.getClass().getSimpleName() + " where " + what + " was described"); }
+    static long whole(Object v) {
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) return ((Number) v).longValue();
+        if (v instanceof java.math.BigInteger b) return b.longValueExact();
+        if (v instanceof BigDecimal d) return d.longValueExact();
+        if (v instanceof Number n && n.doubleValue() == Math.rint(n.doubleValue()) && Math.abs(n.doubleValue()) <= 9007199254740992.0) return n.longValue();
+        if (v instanceof Number) throw new ArithmeticException(v + " is no whole number");
+        throw no(v, "a whole number");
+    }
+    static byte[] write(Ty t, byte[][] vals) {                       // vals: what encode gave
+        ByteArrayOutputStream body = new ByteArrayOutputStream(), offs = new ByteArrayOutputStream(); int rows = vals.length, s = size(t.kind()); byte[] blank = new byte[(rows + 7) / 8], none = new byte[s]; boolean any = false;
+        u32(offs, 0);
+        for (int r = 0; r < rows; r++) { if (vals[r] == null) { blank[r >> 3] |= (byte) (1 << (r & 7)); any = true; } body.writeBytes(vals[r] == null ? none : vals[r]); u32(offs, body.size()); }
         ByteArrayOutputStream o = new ByteArrayOutputStream(); u8(o, t.kind()); u8(o, any ? 1 : 0); u8(o, t.inner()); u8(o, 0); u32(o, rows); if (any) o.writeBytes(blank);
-        if (size(t.kind()) > 0) o.writeBytes(data.toByteArray()); else { for (int x : offs) u32(o, x); o.writeBytes(body.toByteArray()); }
-        return o.toByteArray();
+        if (s == 0) o.writeBytes(offs.toByteArray());
+        o.writeBytes(body.toByteArray()); return o.toByteArray();
+    }
+    static String said(Throwable t) { Throwable c = t instanceof InvocationTargetException i && i.getCause() != null ? i.getCause() : t; String s = c.getClass().getSimpleName() + ": " + c.getMessage(); return s.length() > 200 ? s.substring(0, 200) : s; }
+    static void failed(long row, Throwable t) throws IOException { ByteArrayOutputStream o = new ByteArrayOutputStream(); u32(o, row); text(o, said(t)); send(FAILED, o.toByteArray()); }
+    /** the values of one row as the method takes them; repeated ones go into its last parameter, which is an array */
+    static Object[] args(Fn f, Class<?>[] pt, List<Object[]> cols, int r) {
+        Object[] a = new Object[pt.length]; boolean rep = !f.in().isEmpty() && f.in().get(f.in().size() - 1).rep(); int own = rep ? pt.length - 1 : pt.length;
+        if (!rep && cols.size() != pt.length) throw new IllegalArgumentException("the method takes " + pt.length + " inputs, its description has " + cols.size());
+        for (int k = 0; k < own; k++) a[k] = fit(cols.get(k)[r], pt[k]);
+        if (rep) {
+            Class<?> c = pt[own].getComponentType(); if (c == null) throw new IllegalArgumentException("repeated inputs need an array as the last parameter");
+            a[own] = Array.newInstance(c, cols.size() - own); for (int k = own; k < cols.size(); k++) Array.set(a[own], k - own, fit(cols.get(k)[r], c));
+        }
+        return a;
+    }
+    /** a whole column as the method takes it: a list, or an array of its type */
+    static Object column(Object[] v, Class<?> c) {
+        if (c.isAssignableFrom(List.class)) return Arrays.asList(v);
+        if (!c.isArray()) throw new IllegalArgumentException("a column goes into an array or a List");
+        Object a = Array.newInstance(c.getComponentType(), v.length); for (int k = 0; k < v.length; k++) Array.set(a, k, fit(v[k], c.getComponentType())); return a;
     }
     static byte[] readMessage(DataInputStream in, int[] kind) throws IOException {
         ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -148,6 +182,7 @@ public final class Host {
 
     @SuppressWarnings("unchecked")
     public static void main(String[] a) throws Exception {
+        System.setOut(System.err); System.setIn(InputStream.nullInputStream());      // the messages keep the standard input and output for themselves: what a library prints is noted by Vcol
         String source = System.getProperty("jdk.launcher.sourcefile");    // started as `java wrapper.java`, as vcol addon attach lays it out
         Path here = source != null ? Paths.get(source).toAbsolutePath().getParent() : Paths.get(Host.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         if (!Files.isDirectory(here)) here = here.getParent();
@@ -161,10 +196,10 @@ public final class Host {
         Map<String, List<Method>> byName = new TreeMap<>();
         for (URL u : urls) try (JarFile j = new JarFile(new File(u.toURI()))) {
             for (JarEntry e : Collections.list(j.entries())) {
-                String n = e.getName(); if (!n.endsWith(".class") || n.contains("$") || n.startsWith("META-INF") || n.endsWith("module-info.class")) continue;
+                String n = e.getName(); if (!n.endsWith(".class") || n.contains("$") || n.startsWith("META-INF") || n.endsWith("module-info.class") || (n.startsWith("kotlin/") && j.getEntry("kotlin/KotlinVersion.class") != null)) continue;      // the library of Kotlin itself, which -include-runtime puts into the file
                 Class<?> c; try { c = Class.forName(n.substring(0, n.length() - 6).replace('/', '.'), false, loader); } catch (Throwable t) { never.add("{\"call\":" + q(n) + ",\"why\":" + q("it cannot be loaded: " + t) + "}"); continue; }
                 if (!Modifier.isPublic(c.getModifiers())) continue;
-                for (Method m : c.getDeclaredMethods()) if (Modifier.isPublic(m.getModifiers()) && Modifier.isStatic(m.getModifiers()) && !m.isSynthetic()) byName.computeIfAbsent(c.getName() + "." + m.getName(), k -> new ArrayList<>()).add(m);
+                for (Method m : c.getDeclaredMethods()) if (Modifier.isPublic(m.getModifiers()) && Modifier.isStatic(m.getModifiers()) && !m.isSynthetic() && !m.getName().contains("-") && !m.getName().contains("$")) byName.computeIfAbsent(c.getName() + "." + m.getName(), k -> new ArrayList<>()).add(m);
             }
         }
         for (var en : byName.entrySet()) {
@@ -203,17 +238,20 @@ public final class Host {
             ByteBuffer bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN); int index = bb.getInt(), rows = bb.getInt(), count = bb.getShort() & 0xffff; boolean more = bb.get() != 0; bb.get();
             Fn f = fns.get(index); List<Object[]> cols = read(bb, count);
             if (f.kind() != 1) { if (pieces == null) pieces = cols; else for (int k = 0; k < cols.size(); k++) { Object[] x = pieces.get(k), y = cols.get(k), z = Arrays.copyOf(x, x.length + y.length); System.arraycopy(y, 0, z, x.length, y.length); pieces.set(k, z); } if (more) continue; cols = pieces; pieces = null; rows = cols.isEmpty() ? 0 : cols.get(0).length; }
-            Class<?>[] pt = f.m().getParameterTypes(); Object[] res;
+            Class<?>[] pt = f.m().getParameterTypes(); byte[][] res;
             try {
                 if (f.kind() == 1) {
-                    res = new Object[rows];
-                    for (int r = 0; r < rows; r++) {
-                        try { Object[] args = new Object[pt.length]; for (int k = 0; k < pt.length && k < cols.size(); k++) args[k] = fit(cols.get(k)[r], pt[k]); res[r] = f.m().invoke(null, args); }
-                        catch (Throwable t) { Throwable c = t instanceof InvocationTargetException i ? i.getCause() : t; res[r] = null; ByteArrayOutputStream o = new ByteArrayOutputStream(); u32(o, r); String s = c.getClass().getSimpleName() + ": " + c.getMessage(); text(o, s.length() > 200 ? s.substring(0, 200) : s); send(FAILED, o.toByteArray()); }
-                    }
-                } else { Object v = f.m().invoke(null, cols.toArray()); res = f.kind() == 2 ? new Object[] {v} : v instanceof double[] d ? Arrays.stream(d).boxed().toArray() : (Object[]) v; }
+                    res = new byte[rows][];
+                    for (int r = 0; r < rows; r++) { try { res[r] = encode(f.out(), f.m().invoke(null, args(f, pt, cols, r))); } catch (Throwable t) { res[r] = null; failed(r, t); } }
+                } else {
+                    if (cols.size() != pt.length) throw new IllegalArgumentException("the method takes " + pt.length + " columns, not " + cols.size());
+                    Object[] whole = new Object[pt.length]; for (int k = 0; k < whole.length; k++) whole[k] = column(cols.get(k), pt[k]);
+                    Object v = f.m().invoke(null, whole);
+                    if (f.kind() == 2) res = new byte[][] {encode(f.out(), v)};
+                    else { if (v instanceof List<?> l) v = l.toArray(); int n = Array.getLength(v); res = new byte[n][]; for (int k = 0; k < n; k++) res[k] = encode(f.out(), Array.get(v, k)); }
+                }
                 ByteArrayOutputStream o = new ByteArrayOutputStream(); o.write(1); o.write(0); o.writeBytes(write(f.out(), res)); send(COLUMNS, o.toByteArray());
-            } catch (Throwable t) { Throwable c = t instanceof InvocationTargetException i ? i.getCause() : t; ByteArrayOutputStream o = new ByteArrayOutputStream(); u32(o, 0xffffffffL); String s = c.getClass().getSimpleName() + ": " + c.getMessage(); text(o, s.length() > 200 ? s.substring(0, 200) : s); send(FAILED, o.toByteArray()); }
+            } catch (Throwable t) { failed(0xffffffffL, t); }
         }
     }
 }

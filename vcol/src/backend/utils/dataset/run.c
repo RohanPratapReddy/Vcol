@@ -247,7 +247,8 @@ static char *dr_steps(DvRun *r, const char *table, const DrObj *o, int64_t steps
 static int dr_ask(DvRun *r, const char *table, const char *steps, const char *what, const char *params, WJBuf *out) {
     WJBuf q = {0}; if (wk_stopped()) return DR_BAD(r, WK_GONE, "cancelled");
     vu_s(&q, "{\"table\":"); vu_q(&q, table); vu_s(&q, ",\"memory\":256,\"parameters\":"); vu_s(&q, params ? params : r->params); vu_s(&q, ",\"steps\":"); vu_s(&q, steps ? steps : "[]"); vu_s(&q, ","); vu_s(&q, what); vu_s(&q, "}");
-    const int rc = vcol_blocks_at(r->v->d, 3, (const char *)q.p, q.n, out, r->q->err, r->q->errlen); free(q.p); return rc;
+    const int was = vfc_stored; vfc_stored = 1;                           /* what a page says comes from its file */
+    const int rc = vcol_blocks_at(r->v->d, 3, (const char *)q.p, q.n, out, r->q->err, r->q->errlen); vfc_stored = was; free(q.p); return rc;
 }
 /* one member of an answer, as it stands there; also of an object in it */
 static char *dr_of(Dv *v, const WJBuf *a, const char *key) { WJDoc j; wj_init(&j); char *t = NULL; const int64_t r = wj_parse(&j, a->p, a->n), x = r < 0 ? -1 : vu_get(&j, r, key); if (x >= 0) { WJBuf w = {0}; wj_dump(&j, (uint64_t)x, 0, &w); t = dv_keep(v, &w); } wj_free(&j); return t; }

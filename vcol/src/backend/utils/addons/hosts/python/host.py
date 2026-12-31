@@ -21,6 +21,7 @@ _PY = {float: "number", int: "whole", str: "text", bool: "yesno", bytes: "bytes"
 
 
 def _word(t):
+    t = va._plain(t)
     if t in _PY:
         return _PY[t]
     import datetime
@@ -47,7 +48,7 @@ def main():
     for m in cfg.get("modules", []):
         try:
             mod = importlib.import_module(m)
-        except Exception as e:                                       # noqa: BLE001: whatever stops it, the user sees it
+        except (Exception, SystemExit) as e:                         # noqa: BLE001: whatever stops it, the user sees it
             never.append({"call": m, "why": "it cannot be loaded: %s: %s" % (type(e).__name__, str(e)[:160])})
             continue
         for n, obj in inspect.getmembers(mod, callable):
@@ -67,7 +68,7 @@ def main():
                     word.append({"call": call, "why": "the word for it is wrong: %s" % e})
                 continue
             try:
-                sig = inspect.signature(obj)
+                sig = va.signature(obj)
             except (TypeError, ValueError):
                 word.append({"call": call, "why": "Python does not say its inputs (a function written in C): give them"})
                 continue

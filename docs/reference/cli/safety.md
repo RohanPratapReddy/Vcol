@@ -19,6 +19,7 @@ Check, sign, seal and repair.
 | [`perms`](#vcol-perms) | what may be done with a file: read, append, delete .. |
 | [`audit`](#vcol-audit) | is an audit trail whole and unchanged? |
 | [`users`](#vcol-users) | who may sign in, in one encrypted file |
+| [`lists`](#vcol-lists) | which programs Vcol may start, and which never |
 | [`addon`](#vcol-addon) | decoders, finders and functions that you bring along |
 
 ## `vcol verify`
@@ -279,6 +280,35 @@ The file is decrypted only in memory. Whoever loses its password or key loses th
 | `--on` | set: the account works |
 | `--off` | it does not; provider: take it away |
 
+## `vcol lists`
+
+Which programs Vcol may start, and which never.
+
+```text
+vcol lists [WHAT] [NAME]
+```
+
+Vcol starts no program, except what stands in `allowlist.json`; and what stands in `denylist.json` it never starts, also when the
+other list has it. Both lie in `config/`, beside `addon.json` ([the files](../settings.md#allowlistjson-and-denylistjson)).
+
+```text
+vcol lists                          what may start now, and what not, and why
+vcol lists allow addon:shop         into allowlist.json; asks first
+vcol lists unallow browser          out of allowlist.json: blocked from now on
+vcol lists deny dev:gcc --note "not here"      into denylist.json
+vcol lists undeny dev:gcc           out of denylist.json; asks first
+vcol lists defaultdeny              everything is blocked at once, and the lists are not even read any more
+vcol lists defaultallow             the lists count again; asks first. What stands in neither stays blocked
+vcol lists reset                    both lists as Vcol came with them; the old ones are kept as .old; asks first
+```
+
+`defaultdeny` also blocks the process that unpacks packed files from others. Unmounting is always possible.
+The lists decide what Vcol itself starts. What a compiler or an add-on starts then is held by its locks.
+
+| Option | Meaning |
+|---|---|
+| `--note TEXT` | allow, deny: why, for whoever reads the list |
+
 ## `vcol addon`
 
 Decoders, finders and functions that you bring along.
@@ -304,6 +334,7 @@ vcol addon functions [NAME]                         functions for formulas and S
 vcol addon try SHOP.PRICE 100 0.2                   calls one by hand, with values read as its inputs say (-- before -1)
 vcol addon sync [NAME]                              after you changed config/addon.json by hand: checks it and asks
 vcol addon attach shop python ./pricing java ./tax.jar   libraries as add-ons shop-python, shop-java: SHOP.NET(..) in formulas
+vcol addon allow shop.vcol shop [--off]             what is stored in this file (views, pages) may call SHOP..; --off takes it back
 vcol addon attach shop cpp ./libpricing --words pricing.json   C, C++ and Rust always need words; built with your compiler (vcol dev)
 vcol addon look shop-python                         what its host found: ready, needs a word, not possible, and why
 ```
@@ -325,7 +356,7 @@ locks=all-but-files,network,programs,memory: locks that may be missing. You are 
 |---|---|
 | `--with PROGRAM` | add: the interpreter that runs the wrapper, like /usr/bin/python3 |
 | `--set CONDITIONS` | add: when, where and how it may be used, like 'until=2027-06-30 use=video'; again for more |
-| `--off` | add: register it, but do not switch it on |
+| `--off` | add: register it, but do not switch it on; allow: take it back |
 | `--words FILE` | attach: what the functions of a library take and give (JSON), for C, C++, Rust, or where types are missing |
 | `--show` | run: only the command that it would become |
 | `--from SECONDS` | run: from here |
