@@ -6,40 +6,7 @@
  * from them and built with the user's own compiler through vcol_code_glue: under its locks, the library only to read, no network. The words become source text, so each is checked
  * strictly here: names, calls, types and linker words have a fixed form, nothing else passes.
  * Nothing is downloaded, installed or built by a package manager: the user does that, Vcol takes what is there. Interpreters of the system are not copied. */
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"
-#endif
-#if defined(__has_embed)
-#define VLB_HOSTS 1
-static const char vlb_py[] = {
-#embed "hosts/python/host.py"
-, 0};
-static const char vlb_pyhelp[] = {
-#embed "../../../../../sdks/python/vcol_addon.py"
-, 0};
-static const char vlb_node[] = {
-#embed "hosts/node/host.mjs"
-, 0};
-static const char vlb_java[] = {
-#embed "hosts/java/Host.java"
-, 0};
-static const char vlb_ruby[] = {
-#embed "hosts/ruby/host.rb"
-, 0};
-static const char vlb_cpp[] = {
-#embed "hosts/cpp/values.hpp"
-, 0};
-static const char vlb_rust[] = {
-#embed "hosts/rust/host.rs"
-, 0};
-#else
-#define VLB_HOSTS 0                                                   /* a compiler without #embed: this build carries no hosts, and attach says so */
-static const char vlb_py[] = "", vlb_pyhelp[] = "", vlb_node[] = "", vlb_java[] = "", vlb_ruby[] = "", vlb_cpp[] = "", vlb_rust[] = "";
-#endif
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
+#include "hosts/hosts_data.h"                                         /* the hosts as bytes, for every compiler: written by hosts/make_hosts.c (make hosts), checked by make check-hosts */
 
 #define VLB_MOST ((uint64_t)2 << 30)                                  /* 2 GiB of library, unless the owner says more */
 
@@ -262,7 +229,6 @@ int vcol_addon_attach(const char *lang, const char *name, const char *from, cons
     while (li < sizeof langs / sizeof *langs && strcmp(langs[li].word, lang)) li++;
     if (li == sizeof langs / sizeof *langs) return vlb_no(err, errlen, VU_E_ARG, "'%s' is none of python, javascript, typescript, java, kotlin, ruby, c, cpp, rust", lang);
     const int L = langs[li].lang;
-    if (!VLB_HOSTS) return vlb_no(err, errlen, VU_E_UNSUPPORTED, "this build of Vcol carries no hosts for libraries (its compiler has no #embed)");
     if (!vlb_form(name, VLB_LOW, VLB_LOW VLB_DIG, 40)) return vlb_no(err, errlen, VU_E_ARG, "the name of an add-on with functions has small letters and digits and begins with a letter: it begins its functions in formulas (SHOP.PRICE)");
     char interp[PATH_MAX] = "", real[PATH_MAX], path[PATH_MAX];
     if (langs[li].program && vlb_which(langs[li].program, interp, sizeof interp))

@@ -62,8 +62,9 @@ $(B)/lib/libvcol.so $(B)/test $(B)/cross $(B)/make_vectors $(B)/safe $(B)/vcol $
 
 # vcol.c includes all the others: one unit for the compiler
 MODULES = $(wildcard $(TOP)/src/backend/*.[ch] $(foreach d,core workers db/code utils/app/use utils/viewers/regex utils/viewers/regex/engine kernels kernels/cpu kernels/cpu/intel kernels/cpu/amd kernels/cpu/arm kernels/cpu/apple kernels/cpu/risc_v kernels/gpu kernels/gpu/nvidia kernels/gpu/amd kernels/gpu/intel kernels/gpu/apple kernels/accelerators kernels/router kernels/router/batch kernels/router/chunk kernels/router/stream kernels/threads kernels/threads/parallel kernels/threads/concurrent codec parse write read table safe utils utils/sys utils/os utils/replication utils/checkpoints utils/recovery utils/cleanup utils/partitions utils/history utils/partitions/lookups utils/archive utils/archive/algo utils/seal utils/seal/mlkem utils/seal/mlkem/src utils/seal/mlkem/src/fips202 utils/seal/mldsa utils/seal/mldsa/src utils/seal/mldsa/src/fips202 utils/seal/argon2 utils/seal/argon2/blake2 utils/blocks utils/dataset utils/config utils/notes utils/filelog utils/identity utils/autosave utils/package utils/nested utils/viewers utils/viewers/md utils/viewers/md/viewer utils/viewers/md/editor utils/viewers/hex utils/viewers/hex/viewer utils/viewers/hex/viewer/exotic utils/viewers/hex/viewer/exotic/base utils/viewers/hex/viewer/exotic/structured utils/viewers/hex/viewer/exotic/text utils/viewers/hex/editor utils/viewers/text utils/viewers/text/viewer utils/viewers/text/editor utils/viewers/docx utils/viewers/docx/viewer utils/viewers/docx/editor utils/viewers/pdf utils/viewers/pdf/viewer utils/viewers/pdf/editor utils/viewers/data utils/viewers/data/formats utils/viewers/data/viewer utils/viewers/data/editor utils/viewers/media utils/viewers/media/images utils/viewers/media/audios utils/viewers/media/videos utils/viewing utils/viewers/external utils/viewers/external/libreoffice utils/viewers/external/ffmpeg utils/graphs utils/statemachine utils/versioning utils/versioning/external utils/versioning/external/git utils/versioning/external/code utils/versioning/lookups utils/perms utils/socks utils/app utils/users utils/settings utils/addons logging logging/audit logging/crash logging/data logging/db logging/errors logging/format logging/latency logging/leaks logging/levels logging/locks logging/queue logging/race logging/retention logging/sinks logging/telemetry logging/warnings db db/exec db/exec/codecs db/sql db/nosql fs fs/permissions fs/mount porting/tools/fs porting/tools/archive porting/tools/logs porting/tools/version porting/tools/connect porting/golang porting/rust,$(TOP)/src/backend/$(d)/*.[ch])) $(TOP)/src/backend/utils/viewers/hex/tables/tables_data.h
-# the hosts of utils/addons/hosts are C files and texts that attach.c carries along (#embed)
-MODULES += $(wildcard $(TOP)/src/backend/utils/addons/hosts/*/*) $(REPO)/sdks/python/vcol_addon.py
+# the hosts of utils/addons/hosts are C files and texts that attach.c carries along, as bytes in hosts_data.h (every compiler, also without #embed)
+HOSTS_DIR = $(TOP)/src/backend/utils/addons/hosts
+MODULES += $(wildcard $(HOSTS_DIR)/*/*) $(HOSTS_DIR)/hosts_data.h $(REPO)/sdks/python/vcol_addon.py
 $(B)/vcol.o: $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $(PICFLAG) -c $(TOP)/src/backend/vcol.c -o $@
@@ -162,7 +163,16 @@ $(B)/addons: $(TOP)/src/tests/addons.c $(MODULES)
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) $(WARN) $(ZSTD_CFLAGS) $< -o $@ $(SYSLIBS)
 # add-ons from the command line to the locks, with one that tries what it must not do
-check-addons: $(B)/addons $(B)/vcol
+# hosts_data.h belongs into git: `make hosts` writes it after a host or vcol_addon.py changed, check-hosts stops when it was forgotten
+$(B)/make_hosts: $(HOSTS_DIR)/make_hosts.c
+	@mkdir -p $(B)
+	$(CC) -O2 -Wall -Wextra -Werror -std=c11 $< -o $@
+hosts: $(B)/make_hosts
+	$(B)/make_hosts $(HOSTS_DIR) $(REPO)/sdks/python/vcol_addon.py $(HOSTS_DIR)/hosts_data.h
+check-hosts: $(B)/make_hosts
+	$(B)/make_hosts --check $(HOSTS_DIR) $(REPO)/sdks/python/vcol_addon.py $(HOSTS_DIR)/hosts_data.h
+
+check-addons: check-hosts $(B)/addons $(B)/vcol
 	$(B)/addons
 	cargo test --release --locked -p vcol-addons --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
 	cargo build --release --locked -p vcol-addons --examples --manifest-path $(SAFE)/Cargo.toml --target-dir $(B)/rust
@@ -425,4 +435,4 @@ clean:
 	rm -rf $(B)
 
 
-.PHONY: install-folder ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system check-git check-dev check-viewers check-addons rust-check asan races watch fuzz fuzz-safe replay install clean
+.PHONY: hosts check-hosts install-folder ptx spirv all lib cli vcol-ver vcol-docker check-docker vectors check check-system check-git check-dev check-viewers check-addons rust-check asan races watch fuzz fuzz-safe replay install clean
