@@ -32,7 +32,8 @@ MAY_NAME = {("box.c", "posix_spawn"), ("box.c", "PROT_EXEC"), ("browse.c", "posi
             ("term.c", "posix_spawn"), ("term.c", "CreateProcessW"),        # the terminal of a page: only this program itself with "tui"
             ("extern.c", "posix_spawn"), ("extern.c", "CreateProcessW"),        # LibreOffice, ffmpeg and git of the user, only after they were switched on
             ("work.c", "execve"), ("work.c", "fork"), ("work.c", "CreateProcessW"),      # compilers of the user (the user, 2026-12-31): only linked ones, only for a folder that the user has said yes to, locked in. In the program, not in the library
-            ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW")}        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
+            ("linker.c", "posix_spawnp"), ("linker.c", "ShellExecuteW"),        # "open with": a program that the user picks from the list of this computer; never one that a file names, and never a file that runs itself
+            ("host.py", "import_module")}        # the host of vcol addon attach loads the library that the user attached, by its file name, in the add-on's own locked process; never in Vcol, never code from a file of data
 MAY_ASK = {"posix_spawn", "posix_spawnp"}                                               # so the library asks the system for it; the sources above say that nobody else does
 SYMBOLS = {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe", "execveat", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "mprotect", "dlmopen", "pkey_mprotect",
            "PyMarshal_ReadObjectFromString", "PyEval_EvalCode", "Py_CompileString", "PyRun_StringFlags", "PyCode_New", "PyUnstable_Code_New", "PyFunction_New", "PyImport_ExecCodeModule"}
@@ -59,7 +60,7 @@ def main():
                 if kind == ".py":
                     was = ""
                     for t in tokenize.generate_tokens(io.StringIO(text).readline):
-                        if t.type == tokenize.NAME and t.string in PYTHON and not (was == "." and t.string in ("compile", "eval")):      # re.compile, DataFrame.eval
+                        if t.type == tokenize.NAME and t.string in PYTHON and not (was == "." and t.string in ("compile", "eval")) and (name, t.string) not in MAY_NAME:      # re.compile, DataFrame.eval
                             found.append((path, t.start[0], t.string))
                         was = t.string
                     continue

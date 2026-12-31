@@ -131,7 +131,6 @@ static int vlb_which(const char *name, char *out, size_t outlen) {
     }
     return -1;
 }
-#endif
 
 /* ---------------------------------------------------------------- words of the user */
 static int64_t vlb_member(const WJDoc *d, int64_t obj, const char *key) {
@@ -244,6 +243,7 @@ static int vlb_glue(int lang, const WJDoc *d, int64_t x, const char *addon, cons
     return 0;
 }
 
+#endif
 /* ---------------------------------------------------------------- the folder */
 /* lang: python, node (also javascript, typescript), java (also kotlin), ruby, c, cpp (c++), rust. from: the library, a file or a folder. words: a JSON file of the user, or NULL.
  * -> *stage: the folder to give to vcol addon add (free it with vcol_addon_attach_done, then free()), *with: the interpreter or NULL (free()), *addon: NAME-LANG (free()) */

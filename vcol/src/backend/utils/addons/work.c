@@ -13,7 +13,7 @@
  *   Windows    -                  -                  job object                           nothing
  *   others     -                  -                  S                                    as macOS
  *
- * Words: dir= (where it starts) write= read= (may be there often; to read is also to run) net= (0 none, 1 the network, 2 only local sockets of the file system, as LibreOffice needs them) sock= (a folder where it may only make sockets, nothing else; at most 4) less= (0, 1) memory= (MiB of all together) threads= hold= parent= -- words..   The environment goes over as it is.
+ * Words: dir= (where it starts) write= read= (may be there often; to read is also to run) net= (0 none, 1 the network, 2 only its own local stream sockets, which it may make and wait on but never connect to, as LibreOffice needs them) sock= (a folder where it may only make sockets, nothing else; at most 4) less= (0, 1) memory= (MiB of all together) threads= hold= parent= -- words..   The environment goes over as it is.
  * First line on the error output: "locks" and those that hold. less=1: one that cannot be set is left out; else nothing runs. What is said by the launcher begins with "vcol: "; the program says all of its own on the output */
 enum { LW_READS = 64, LW_WRITES = 16, LW_SOCKS = 4, LW_WORDS = 20000 };
 typedef struct { const char *dir, *read[LW_READS], *write[LW_WRITES], *sock[LW_SOCKS], *hold; int nread, nwrite, nsock, net, less, threads, n; uint64_t memory; long parent; char **words; } LwAsk;
@@ -93,7 +93,14 @@ static int lw_calls(const LwAsk *a) {
     lw_if(&r, BPF_JEQ, SYS_clone, 0, 4); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JSET, 0x7E020000u, 0, 1); lw_say(&r, EPERM); lw_let(&r);
     /* a pair of datagram sockets could still write to a socket with a name */
     lw_if(&r, BPF_JEQ, SYS_socketpair, 0, 6); lw_load(&r, LW_ARG(1)); lw_op(&r, BPF_ALU | BPF_AND | BPF_K, 0xF, 0, 0); lw_if(&r, BPF_JEQ, 2 /* SOCK_DGRAM */, 0, 1); lw_say(&r, EPERM); lw_let(&r); lw_let(&r);
-    if (a->net == 2) { lw_if(&r, BPF_JEQ, SYS_socket, 0, 4); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, 1 /* AF_UNIX */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r); }      /* only sockets of this computer; behind those with a path may be other services: see addon-office-ffmpeg.md section 4 */
+    /* net=2: it may make a socket of its own and wait on it (LibreOffice's pipe), but never reach one outside: behind a socket with a path may be the session bus,
+       which starts programs outside the locks, or Docker, and Landlock does not stop connect() there. So: only AF_UNIX streams, and every connect() finds nobody
+       (as a dead pipe would). Without connect, a stream socket cannot send anywhere; datagrams, which could send to a path, are not made at all */
+    if (a->net == 2) {
+        lw_if(&r, BPF_JEQ, SYS_socket, 0, 7); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, 1 /* AF_UNIX */, 0, 3); lw_load(&r, LW_ARG(1)); lw_op(&r, BPF_ALU | BPF_AND | BPF_K, 0xF, 0, 0);
+        lw_if(&r, BPF_JEQ, 1 /* SOCK_STREAM */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r);
+        lw_not(&r, SYS_connect, ECONNREFUSED);
+    }
     else if (a->net) { lw_if(&r, BPF_JEQ, SYS_socket, 0, 6); lw_load(&r, LW_ARG(0)); lw_if(&r, BPF_JEQ, AF_INET, 3, 0); lw_if(&r, BPF_JEQ, AF_INET6, 2, 0); lw_if(&r, BPF_JEQ, 16 /* AF_NETLINK: names of hosts */, 1, 0); lw_say(&r, EAFNOSUPPORT); lw_let(&r); }      /* never sockets with names in the file system: behind them are services of this computer */
     else { static const int net[] = {SYS_socket, SYS_connect, SYS_bind, SYS_listen}; for (size_t k = 0; k < sizeof net / sizeof *net; k++) lw_not(&r, net[k], EPERM); }
     lw_let(&r); const struct sock_fprog p = {r.n, r.f}; return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p, 0, 0) ? -1 : 0;
@@ -114,7 +121,7 @@ static int lw_lock(const LwAsk *a, int *held) {
     fputs("(version 1)\n(deny default)\n(allow sysctl-read)\n(allow signal (target same-sandbox))\n(allow process-fork)\n(allow process-info* (target same-sandbox))\n(allow file-read-metadata)\n(allow file-map-executable)\n(allow file-ioctl (literal \"/dev/null\"))\n(allow file-read* file-write-data (literal \"/dev/null\"))\n"
           "(allow file-read* process-exec (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/System\") (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\") (subpath \"/opt/homebrew\") (subpath \"/nix/store\"))\n"
           "(allow file-read* (literal \"/\") (subpath \"/private/var/db/dyld\") (subpath \"/private/var/db/xcode_select_link\") (subpath \"/private/etc/ssl\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n", f);
-    if (a->net == 2) fputs("(allow system-socket)\n(allow network-bind network-inbound (local unix-socket))\n(allow network-outbound (remote unix-socket))\n", f);
+    if (a->net == 2) fputs("(allow system-socket)\n(allow network-bind network-inbound (local unix-socket))\n", f);      /* as on Linux: its own socket, no way to one outside */
     else if (a->net) fputs("(allow network-outbound (remote ip))\n(allow system-socket)\n(allow file-read* (literal \"/private/etc/resolv.conf\") (literal \"/private/etc/hosts\"))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n(allow mach-lookup (global-name \"com.apple.trustd\") (global-name \"com.apple.SystemConfiguration.configd\"))\n", f);
     for (int k = 0; k < a->nwrite + a->nread; k++) {
         const int w = k < a->nwrite; char *real = realpath(w ? a->write[k] : a->read[k - a->nwrite], NULL); if (!real) { fclose(f); free(t); return la_no("%s: %s", w ? a->write[k] : a->read[k - a->nwrite], strerror(errno)); }

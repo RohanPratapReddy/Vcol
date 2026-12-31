@@ -465,9 +465,54 @@ def python_helper(h):
     assert [r["g"] for r in got] == [20, None, 60], got
 
 
+PROBE = r"""
+import socket, sys, os
+out = sys.argv[1]
+said = []
+def tried(what, f):
+    try:
+        f(); said.append(what + " reached")
+    except OSError as e:
+        said.append(what + " refused " + (e.strerror or str(e)))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+tried("outside stream", lambda: s.connect(out + "/stream"))
+tried("datagram", lambda: socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"x", out + "/dgram"))
+tried("packet", lambda: socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET).connect(out + "/stream"))
+tried("tcp", lambda: socket.create_connection(("127.0.0.1", 9), 1))
+own = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+own.bind(os.path.join(os.getcwd(), "own")); own.listen(1)
+said.append("own listens")
+print("|".join(said))
+"""
+
+
+def work_sockets(h):
+    """net=2 (LibreOffice): its own socket, but no way to one outside, such as the session bus or Docker"""
+    import socket
+    room, out = os.path.join(h.dir, "room"), os.path.join(h.dir, "outside")
+    os.makedirs(room); os.makedirs(out)
+    with open(os.path.join(room, "probe.py"), "w") as f:
+        f.write(PROBE)
+    st = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); st.bind(os.path.join(out, "stream")); st.listen(4); st.setblocking(False)
+    dg = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); dg.bind(os.path.join(out, "dgram")); dg.setblocking(False)
+    p = subprocess.run([VCOL, "__work", "dir=" + room, "write=" + room, "hold=" + os.path.join(room, "hold"), "memory=512", "threads=8", "net=2", "--", shutil.which("python3"), "-I", os.path.join(room, "probe.py"), out],
+                       capture_output=True, text=True, timeout=60, env=h.env)
+    assert p.returncode == 0, (p.returncode, p.stderr[-400:])
+    assert p.stderr.startswith("locks") and "network" in p.stderr.splitlines()[0], p.stderr[:200]
+    said = p.stdout.strip().split("|")
+    assert all("refused" in x for x in said[:4]), said
+    assert said[4] == "own listens", said
+    for what, f in (("stream", st.accept), ("datagram", lambda: dg.recv(10))):
+        try:
+            f(); raise AssertionError("something reached the %s socket outside" % what)
+        except BlockingIOError:
+            pass
+    st.close(); dg.close()
+
+
 def main():
     tests = [by_hand, in_sql, blanks_and_errors, where_and_limit, wrong_answers, hanging, missing, never_code, formulas,
-             python, javascript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper]
+             python, javascript, java, cpp, rust, refused_words, no_words_for_c, office_unlinked, office, ffmpeg, python_helper, work_sockets]
     if sys.argv[3:]:
         tests = [t for t in tests if t.__name__ in sys.argv[3:]]
     base, bad = tempfile.mkdtemp(prefix="af"), 0
